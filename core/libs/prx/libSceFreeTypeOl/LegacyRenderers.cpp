@@ -19,6 +19,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <mutex>
+#include <new>
 #include <unordered_map>
 
 extern "C" {
@@ -44,10 +45,15 @@ unsigned char* LegacyRasterPoolFor(FT_Renderer render) {
     unsigned char* pool = static_cast<unsigned char*>(memory->alloc(memory, LegacyRasterPoolSize));
     if (!pool) return nullptr;
     unsigned char* existing = nullptr;
-    {
+    bool inserted = false;
+    try {
         std::lock_guard lock(gLegacyRasterPoolMutex);
-        const auto inserted = gLegacyRasterPools.emplace(render, pool);
-        if (!inserted.second) existing = inserted.first->second;
+        const auto result = gLegacyRasterPools.emplace(render, pool);
+        inserted = result.second;
+        if (!inserted) existing = result.first->second;
+    } catch (const std::bad_alloc&) {
+        memory->free(memory, pool);
+        return nullptr;
     }
     if (existing) {
         memory->free(memory, pool);
@@ -107,10 +113,12 @@ bool LegacyFloorCeilSpan( FT_Pos    low,
                       FT_ULong     mode_tag,
                       FT_Pointer   data )
   {
+    FT_Raster_Set_Mode_Func  set_mode = render->clazz->raster_class->raster_set_mode;
 
-    return render->clazz->raster_class->raster_set_mode( render->raster,
-                                                         mode_tag,
-                                                         data );
+    if ( !set_mode )
+      return FT_Err_Ok;
+
+    return set_mode( render->raster, mode_tag, data );
   }
 
 
@@ -207,7 +215,9 @@ bool LegacyFloorCeilSpan( FT_Pos    low,
       FT_Int64 rounded_xMin, rounded_yMin, rounded_xMax, rounded_yMax;
 
       if ( !LegacyFloorCeilSpan( cbox.xMin, cbox.xMax, rounded_xMin, rounded_xMax ) ||
-           !LegacyFloorCeilSpan( cbox.yMin, cbox.yMax, rounded_yMin, rounded_yMax ) )
+           !LegacyFloorCeilSpan( cbox.yMin, cbox.yMax, rounded_yMin, rounded_yMax ) ||
+           !LegacySpan::Shiftable<FT_Int>( rounded_xMin ) ||
+           !LegacySpan::Shiftable<FT_Int>( rounded_yMin ) )
       {
         FT_ERROR(( "LegacySmoothRenderGeneric: glyph too large:"
                    " xMin = %lld, xMax = %lld, yMin = %lld, yMax = %lld\n",
@@ -508,6 +518,26 @@ static FT_Error
 
       if ( width >= limit || rows >= limit )
         return FT_Err_Raster_Overflow;
+
+      if ( width != 0 && rows != 0 )
+      {
+        const std::int64_t pitch = target->pitch;
+        const std::uint64_t row_bytes = ( params->flags & FT_RASTER_FLAG_AA )
+            ? width : ( width + 7 ) / 8;
+
+        if ( pitch == 0 )
+          return FT_Err_Invalid_Argument;
+
+        if ( pitch < -32767 || pitch > 32768 )
+          return FT_Err_Raster_Overflow;
+
+        const std::uint64_t magnitude = pitch < 0
+            ? static_cast<std::uint64_t>( -static_cast<std::int64_t>( pitch ) )
+            : static_cast<std::uint64_t>( pitch );
+
+        if ( magnitude < row_bytes )
+          return FT_Err_Invalid_Argument;
+      }
     }
 
     return legacy_ft_standard_raster.raster_render( raster, params );
@@ -651,6 +681,13 @@ static FT_Error
       }
 
       if ( width_pixels >= limit || height_pixels >= limit )
+      {
+        error = FT_Err_Raster_Overflow;
+        goto Exit;
+      }
+
+      if ( !LegacySpan::Negatable<FT_Pos>( cbox.xMin ) ||
+           !LegacySpan::Negatable<FT_Pos>( cbox.yMin ) )
       {
         error = FT_Err_Raster_Overflow;
         goto Exit;

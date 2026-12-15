@@ -3336,14 +3336,16 @@ extern const FT_Raster_Funcs legacy_ft_standard_raster;
     }
   }
 
-  static void
+  static int
   ft_black_set_mode( black_PRaster  raster,
                      unsigned long  mode,
-                     const char*    palette )
+                     void*          args )
   {
 #ifdef FT_RASTER_OPTION_ANTI_ALIASING
 
-    if ( mode == FT_MAKE_TAG( 'p', 'a', 'l', '5' ) )
+    const char*  palette = (const char*)args;
+
+    if ( mode == FT_MAKE_TAG( 'p', 'a', 'l', '5' ) && palette )
     {
 
       raster->grays[0] = palette[0];
@@ -3353,11 +3355,15 @@ extern const FT_Raster_Funcs legacy_ft_standard_raster;
       raster->grays[4] = palette[4];
     }
 
+    return 0;
+
 #else
 
     FT_UNUSED( raster );
     FT_UNUSED( mode );
-    FT_UNUSED( palette );
+    FT_UNUSED( args );
+
+    return 0;
 
 #endif
   }

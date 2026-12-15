@@ -563,6 +563,127 @@ static void TestRaster5SpanEdges() {
     }
 }
 
+static void TestOutlineApiPitch() {
+    Libraries libraries;
+    sceFreeTypeOlFtaAddModuleRaster5_nid_no_patch(&libraries.guest);
+    void* module = FT_Get_Module_nid_postfix(&libraries.guest, "raster5");
+    REQUIRE(module != nullptr);
+    REQUIRE(FT_Set_Renderer_nid_postfix(&libraries.guest, module, 0, nullptr) == 0);
+    const struct {
+        int width;
+        int height;
+        int pitch;
+        unsigned long pixelMode;
+        FT_Error expected;
+    } cases[] = {
+        {16, 16, 16, FT_PIXEL_MODE_GRAY, 0},
+        {16, 16, 40000, FT_PIXEL_MODE_GRAY, FT_Err_Raster_Overflow},
+        {16, 16, -40000, FT_PIXEL_MODE_GRAY, FT_Err_Raster_Overflow},
+        {16, 16, 32768, FT_PIXEL_MODE_GRAY, 0},
+        {16, 16, -32767, FT_PIXEL_MODE_GRAY, 0},
+        {16, 16, -32768, FT_PIXEL_MODE_GRAY, FT_Err_Raster_Overflow},
+        {16, 16, 4, FT_PIXEL_MODE_GRAY, FT_Err_Invalid_Argument},
+        {16, 16, 0, FT_PIXEL_MODE_GRAY, FT_Err_Invalid_Argument},
+        {16, 16, 2, FT_PIXEL_MODE_MONO, 0},
+        {16, 16, 40000, FT_PIXEL_MODE_MONO, FT_Err_Raster_Overflow},
+        {16, 16, -40000, FT_PIXEL_MODE_MONO, FT_Err_Raster_Overflow},
+        {16, 16, 32768, FT_PIXEL_MODE_MONO, 0},
+        {16, 16, -32767, FT_PIXEL_MODE_MONO, 0},
+        {16, 16, -32768, FT_PIXEL_MODE_MONO, FT_Err_Raster_Overflow},
+        {16, 16, 1, FT_PIXEL_MODE_MONO, FT_Err_Invalid_Argument},
+        {16, 16, 0, FT_PIXEL_MODE_MONO, FT_Err_Invalid_Argument},
+    };
+    for (const auto& entry : cases) {
+        OutlineData outline{};
+        outline.points[0] = {0, 0};
+        outline.points[1] = {static_cast<FT_Pos>(entry.width) * 64, 0};
+        outline.points[2] = {0, static_cast<FT_Pos>(entry.height) * 64};
+        outline.pointCount = 3;
+        outline.contours[0] = 2;
+        outline.contourCount = 1;
+        for (int index = 0; index < 3; ++index) outline.tags[index] = FT_CURVE_TAG_ON;
+        FT_Outline native{};
+        native.n_points = outline.pointCount;
+        native.n_contours = outline.contourCount;
+        native.points = outline.points;
+        native.tags = outline.tags;
+        native.contours = outline.contours;
+        const int absPitch = entry.pitch < 0 ? -entry.pitch : entry.pitch;
+        const std::size_t bytes = static_cast<std::size_t>(absPitch ? absPitch : 1) * static_cast<std::size_t>(entry.height);
+        std::vector<unsigned char> pixels(bytes, 0);
+        FT_Bitmap bitmap{};
+        bitmap.rows = static_cast<unsigned>(entry.height);
+        bitmap.width = static_cast<unsigned>(entry.width);
+        bitmap.pitch = entry.pitch;
+        bitmap.buffer = pixels.data();
+        bitmap.num_grays = 256;
+        bitmap.pixel_mode = static_cast<unsigned char>(entry.pixelMode);
+        REQUIRE(FT_Outline_Get_Bitmap(libraries.guest.host, &native, &bitmap) == entry.expected);
+    }
+}
+
+static void TestRendererSetMode() {
+    Libraries libraries;
+    sceFreeTypeOlFtaAddModuleSmoothLcd_nid_no_patch(&libraries.guest);
+    sceFreeTypeOlFtaAddModuleSmoothLcdv_nid_no_patch(&libraries.guest);
+    sceFreeTypeOlFtaAddModuleRaster5_nid_no_patch(&libraries.guest);
+    FreeType::GuestParameter parameter{};
+    parameter.tag = (static_cast<std::uint64_t>('p') << 24) | (static_cast<std::uint64_t>('a') << 16) |
+                    (static_cast<std::uint64_t>('l') << 8) | static_cast<std::uint64_t>('5');
+    unsigned char palette[5] = {0, 64, 128, 192, 255};
+    parameter.data = palette;
+    for (const char* name : {"smooth-lcd", "smooth-lcdv", "raster5"}) {
+        void* module = FT_Get_Module_nid_postfix(&libraries.guest, name);
+        REQUIRE(module != nullptr);
+        REQUIRE(FT_Set_Renderer_nid_postfix(&libraries.guest, module, 1, &parameter) == 0);
+    }
+}
+
+static void TestCoordinateLimits() {
+    Libraries libraries;
+    sceFreeTypeOlFtaAddModuleSmoothLcd_nid_no_patch(&libraries.guest);
+    sceFreeTypeOlFtaAddModuleSmoothLcdv_nid_no_patch(&libraries.guest);
+    sceFreeTypeOlFtaAddModuleRaster5_nid_no_patch(&libraries.guest);
+    const FT_Pos posMin = std::numeric_limits<FT_Pos>::min();
+    const FT_Pos intMin = static_cast<FT_Pos>(std::numeric_limits<FT_Int>::min());
+    const struct {
+        const char* module;
+        FT_Pos x;
+        FT_Pos y;
+        FT_Render_Mode mode;
+        FT_Error expected;
+    } cases[] = {
+        {"raster5", posMin, 0, FT_RENDER_MODE_NORMAL, FT_Err_Raster_Overflow},
+        {"raster5", 0, posMin, FT_RENDER_MODE_NORMAL, FT_Err_Raster_Overflow},
+        {"raster5", static_cast<FT_Pos>(posMin + 64), 0, FT_RENDER_MODE_NORMAL, 0},
+        {"smooth-lcd", intMin, 0, FT_RENDER_MODE_LCD, FT_Err_Raster_Overflow},
+        {"smooth-lcd", 0, intMin, FT_RENDER_MODE_LCD, FT_Err_Raster_Overflow},
+        {"smooth-lcd", posMin, 0, FT_RENDER_MODE_LCD, FT_Err_Raster_Overflow},
+        {"smooth-lcd", static_cast<FT_Pos>(intMin + 64), 0, FT_RENDER_MODE_LCD, 0},
+        {"smooth-lcdv", intMin, 0, FT_RENDER_MODE_LCD_V, FT_Err_Raster_Overflow},
+        {"smooth-lcdv", static_cast<FT_Pos>(intMin + 64), 0, FT_RENDER_MODE_LCD_V, 0},
+    };
+    for (const auto& entry : cases) {
+        FT_Renderer renderer = Renderer(libraries.guest.host, entry.module);
+        OutlineData outline{};
+        outline.points[0] = {entry.x, entry.y};
+        outline.points[1] = {static_cast<FT_Pos>(entry.x + 640), entry.y};
+        outline.points[2] = {entry.x, static_cast<FT_Pos>(entry.y + 640)};
+        outline.pointCount = 3;
+        outline.contours[0] = 2;
+        outline.contourCount = 1;
+        for (int index = 0; index < 3; ++index) outline.tags[index] = FT_CURVE_TAG_ON;
+        FT_GlyphSlot_InternalRec internal{};
+        FT_GlyphSlotRec slot = MakeSlot(libraries.guest.host, outline, internal);
+        const FT_Error error = renderer->clazz->render_glyph(renderer, &slot, entry.mode, nullptr);
+        REQUIRE(error == entry.expected);
+        if (error == 0) {
+            REQUIRE(slot.bitmap.buffer != nullptr);
+            REQUIRE(FT_Bitmap_Done(libraries.guest.host, &slot.bitmap) == 0);
+        }
+    }
+}
+
 static void TestSpanArithmetic() {
     constexpr std::int64_t kMax = std::numeric_limits<std::int64_t>::max();
     constexpr std::int64_t kMin = std::numeric_limits<std::int64_t>::min();
@@ -590,6 +711,16 @@ static void TestSpanArithmetic() {
     REQUIRE(!LegacySpan::FloorCeil<std::int64_t>(kMin, kMax, roundedLow, roundedHigh));
     REQUIRE(LegacySpan::FloorCeil<std::int64_t>(kMin, kMax - 63, roundedLow, roundedHigh));
     REQUIRE(roundedLow == kMin);
+
+    REQUIRE(LegacySpan::Negatable<std::int32_t>(static_cast<std::int64_t>(kMin32) + 1));
+    REQUIRE(!LegacySpan::Negatable<std::int32_t>(kMin32));
+    REQUIRE(LegacySpan::Negatable<std::int64_t>(kMin + 1));
+    REQUIRE(!LegacySpan::Negatable<std::int64_t>(kMin));
+
+    REQUIRE(LegacySpan::Shiftable<std::int32_t>(static_cast<std::int64_t>(kMin32) + 1));
+    REQUIRE(!LegacySpan::Shiftable<std::int32_t>(kMin32));
+    REQUIRE(LegacySpan::Shiftable<std::int32_t>(kMax32));
+    REQUIRE(!LegacySpan::Shiftable<std::int32_t>(static_cast<std::int64_t>(kMax32) + 1));
 
     std::uint64_t span = 0;
     REQUIRE(LegacySpan::Span<std::int64_t>(kMin, kMax, span));
@@ -1069,6 +1200,9 @@ int main() {
     TestRaster5SpanEdges();
     TestSpanArithmetic();
     TestOutlineApiLimits();
+    TestOutlineApiPitch();
+    TestRendererSetMode();
+    TestCoordinateLimits();
     TestRasterPoolFailure();
     TestOutlineApiBeforeRender();
     TestRasterPoolReentrancy();

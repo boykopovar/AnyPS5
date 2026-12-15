@@ -37,4 +37,15 @@ constexpr bool Span(Pos low, Pos high, std::uint64_t& span) {
     return true;
 }
 
+template <typename Pos>
+constexpr bool Negatable(std::int64_t value) {
+    return value > static_cast<std::int64_t>(std::numeric_limits<Pos>::min());
+}
+
+template <typename Int>
+constexpr bool Shiftable(std::int64_t value) {
+    return value > static_cast<std::int64_t>(std::numeric_limits<Int>::min()) &&
+           value <= static_cast<std::int64_t>(std::numeric_limits<Int>::max());
+}
+
 }
