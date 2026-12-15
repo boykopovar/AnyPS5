@@ -295,6 +295,7 @@ int APS5_VABI scePthreadSetschedparam(Pthread thread, int policy, const KernelSc
     if (!live) return SCE_KERNEL_ERROR_ESRCH;
     thread->schedPolicy.store(policy, std::memory_order_relaxed);
     thread->priority.store(requested.sched_priority, std::memory_order_relaxed);
+    ApplyHostThreadPriority(thread, requested.sched_priority);
     return 0;
 }
 
@@ -364,6 +365,7 @@ int APS5_VABI sched_setparam_nid_postfix(int pid, const KernelSchedParam* param)
         throw std::runtime_error("sched_setparam: the thread's policy " + std::to_string(policy) + " is neither SCHED_FIFO nor SCHED_RR, for which the answer of a PS5 is unmeasured");
     if (!InSchedRange(policy, requested.sched_priority)) return SchedFailure(PosixThread::GUEST_EPERM);
     thread->priority.store(requested.sched_priority, std::memory_order_relaxed);
+    ApplyHostThreadPriority(thread, requested.sched_priority);
     return 0;
 }
 

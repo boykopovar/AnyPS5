@@ -2,6 +2,7 @@
 #include "../include/Pthread.hpp"
 #include "../include/Cancel.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/PrimedSharedMutex.hpp"
 #include "prx/libkernel/KernelErrors.hpp"
 #include "prx/libkernel/Time/include/TimedWait.hpp"
 #include <cstdint>
@@ -16,7 +17,7 @@ namespace {
 constexpr int sceBusy = static_cast<int>(0x80020010u);
 constexpr int sceTimedOut = static_cast<int>(0x8002003cu);
 constexpr int sceSemValueMax = 0x7fffffff;
-std::shared_mutex semRegistryMutex;
+PrimedSharedMutex semRegistryMutex;
 std::unordered_map<PthreadSemPrivate*, std::shared_ptr<PthreadSemPrivate>> semRegistry;
 
 PthreadSem destroyedSem() {
