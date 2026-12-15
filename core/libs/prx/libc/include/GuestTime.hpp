@@ -24,3 +24,4 @@ static_assert(offsetof(GuestTm, tm_zone) == 48);
 static_assert(sizeof(GuestTm) == 56);
 
 extern "C" void LibcSetProcessTimeSource_nid_no_patch(std::uint64_t (APS5_VABI* source)());
+extern "C" void LibcSetRelativeSleep_nid_no_patch(void (APS5_VABI* sleep)(std::uint64_t nanos));
