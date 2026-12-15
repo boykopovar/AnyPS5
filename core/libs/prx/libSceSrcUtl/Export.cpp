@@ -218,10 +218,7 @@ int APS5_VABI sceSrcUtilityFinalize(void* handle) {
         return SRC_UTILITY_ERROR_INVALID_HANDLE;
     }
     sceAjmInstanceDestroy(ajmContext, ajmInstance);
-    if (ownsContext != 0) {
-        sceAjmModuleUnregister(ajmContext, AJM_CODEC_SRC);
-        sceAjmFinalize(ajmContext);
-    }
+    if (ownsContext != 0) sceAjmFinalize(ajmContext);
     const std::uint64_t clearedMagic = 0;
     if (!CopyOutPreserveErrno(static_cast<std::byte*>(handle) + SRC_UTILITY_MAGIC_OFFSET, &clearedMagic, sizeof(clearedMagic))) {
         return SRC_UTILITY_ERROR_INVALID_HANDLE;
@@ -317,13 +314,8 @@ int APS5_VABI sceSrcUtilityInitialize(std::uint32_t channels, std::uint32_t mode
     if (status != 0) return status;
     std::uint32_t ajmContext = 0;
     if (sceAjmInitialize(0, &ajmContext) != 0) return SRC_UTILITY_ERROR_AJM;
-    if (sceAjmModuleRegister(ajmContext, AJM_CODEC_SRC, 0) != 0) {
-        sceAjmFinalize(ajmContext);
-        return SRC_UTILITY_ERROR_AJM;
-    }
     const int initStatus = InitializeHandle(handle, ajmContext, true, channels, mode, inputRate, outputRate);
     if (initStatus != 0) {
-        sceAjmModuleUnregister(ajmContext, AJM_CODEC_SRC);
         sceAjmFinalize(ajmContext);
         return initStatus;
     }
@@ -334,12 +326,7 @@ int APS5_VABI sceSrcUtilityInitializeEx(std::uint32_t* context) {
     if (context == nullptr) return SRC_UTILITY_ERROR_INVALID_POINTER;
     std::uint32_t ajmContext = 0;
     if (sceAjmInitialize(0, &ajmContext) != 0) return SRC_UTILITY_ERROR_AJM;
-    if (sceAjmModuleRegister(ajmContext, AJM_CODEC_SRC, 0) != 0) {
-        sceAjmFinalize(ajmContext);
-        return SRC_UTILITY_ERROR_AJM;
-    }
     if (!CopyOutPreserveErrno(context, &ajmContext, sizeof(ajmContext))) {
-        sceAjmModuleUnregister(ajmContext, AJM_CODEC_SRC);
         sceAjmFinalize(ajmContext);
         return SRC_UTILITY_ERROR_INVALID_POINTER;
     }

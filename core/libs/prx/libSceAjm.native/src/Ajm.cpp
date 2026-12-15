@@ -65,6 +65,7 @@ constexpr std::uint32_t CODEC_SRC = 19;
 constexpr std::uint32_t CODEC_PCM = 23;
 constexpr std::uint32_t CODEC_OPUS = 24;
 constexpr std::uint32_t REGISTERABLE_CODECS = 0x1C0701F;
+constexpr std::uint32_t SYSTEM_CODECS = (1u << CODEC_SRC) | (1u << AJM_CODEC_AC3_ENCODER);
 
 constexpr std::uint32_t M4AAC_CONFIG_ADTS = 1;
 constexpr std::uint32_t M4AAC_CONFIG_RAW = 2;
@@ -226,6 +227,10 @@ std::map<std::uint32_t, std::uint32_t>& g_registeredCodecs = *new std::map<std::
 
 bool Registerable(std::uint32_t codec) {
     return codec < 32 && ((REGISTERABLE_CODECS >> codec) & 1u);
+}
+
+bool SystemCodec(std::uint32_t codec) {
+    return codec < 32 && ((SYSTEM_CODECS >> codec) & 1u);
 }
 
 bool Registered(std::uint32_t context, std::uint32_t codec) {
@@ -2420,11 +2425,11 @@ int APS5_VABI sceAjmMemoryUnregister(uint32_t context, void* ptr) {
 
 int APS5_VABI sceAjmInstanceCreate(uint32_t context, uint32_t codec, uint64_t flags, uint32_t* instance) {
     if (!instance) return SCE_AJM_ERROR_INVALID_PARAMETER;
-    if (!Registerable(codec)) NotImplemented_nid_no_patch("sceAjmInstanceCreate (a codec id sceAjmModuleRegister refuses)");
+    if (!Registerable(codec) && !SystemCodec(codec)) NotImplemented_nid_no_patch("sceAjmInstanceCreate (a codec id sceAjmModuleRegister refuses)");
     if ((flags & 0x380u) >= 0x180u || (flags & 0x2400u) == 0x2000u || (flags & INSTANCE_RESERVED_FLAGS) != 0) return SCE_AJM_ERROR_INVALID_FLAGS;
     if (context == 0 || context >= g_nextContext.load(std::memory_order_relaxed)) return SCE_AJM_ERROR_INVALID_CONTEXT;
     std::lock_guard lock(g_lock);
-    if (!Registered(context, codec)) return SCE_AJM_ERROR_CODEC_NOT_REGISTERED;
+    if (!SystemCodec(codec) && !Registered(context, codec)) return SCE_AJM_ERROR_CODEC_NOT_REGISTERED;
     auto created = std::make_unique<Instance>();
     created->context = context;
     created->codec = codec;

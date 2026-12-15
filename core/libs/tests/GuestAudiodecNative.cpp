@@ -219,6 +219,7 @@ void CheckDecoderRelease(void* context, std::uint32_t ajmi, std::uint32_t ajm) {
         Require(sceAudiodecDeleteDecoderEx(context, instance) == 0, "delete using selected service");
         Require(sceAjmInstanceDestroy(owner, instance) == static_cast<int>(0x80930003u), "backend released decoder");
         Require(sceAudiodecDeleteDecoderEx(context, instance) == static_cast<int>(0x807f000fu), "map missing instance");
+        Require(sceAjmModuleUnregister(owner, codec) == 0, "unregister decoder codec");
     }
     for (std::uint32_t codec : {6u, 9u, 20u, 25u, 0x3ffffu}) {
         std::uint32_t onlyAjm[] = {0, ajm};
