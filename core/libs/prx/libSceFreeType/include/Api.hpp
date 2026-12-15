@@ -32,6 +32,8 @@ int APS5_VABI FT_Reference_Face_nid_postfix(FreeType::GuestFaceRec* face);
 int APS5_VABI FT_Done_Face_nid_postfix(FreeType::GuestFaceRec* face);
 int APS5_VABI FT_Attach_File_nid_postfix(FreeType::GuestFaceRec* face, const char* filepathname);
 int APS5_VABI FreeTypeAttachStream_nid_no_patch(FreeType::GuestFaceRec* face, const FreeType::GuestOpenArgs* parameters);
+int APS5_VABI FreeTypeClassicKernValidate_nid_no_patch(FreeType::GuestFaceRec* face, std::uint32_t validationFlags, const std::uint8_t** ckernTable);
+void APS5_VABI FreeTypeClassicKernFree_nid_no_patch(FreeType::GuestFaceRec* face, const std::uint8_t* table);
 int APS5_VABI FreeTypeNewLibrary_nid_no_patch(FreeType::GuestMemoryRec* memory, FreeType::GuestLibrary** alibrary);
 int APS5_VABI FreeTypeReferenceLibrary_nid_no_patch(FreeType::GuestLibrary* library);
 std::int64_t APS5_VABI FT_Get_PS_Font_Value_nid_postfix(FreeType::GuestFaceRec* face, std::int32_t key, std::uint32_t index, void* value, std::int64_t valueLength);
