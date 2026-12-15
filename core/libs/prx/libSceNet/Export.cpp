@@ -1037,6 +1037,7 @@ auto native_transfer(const NativeSocketHandle& socket, int flags, bool send, TOp
         descriptor.fd = socket.value;
         descriptor.events = send ? POLLWRNORM : POLLRDNORM;
         const int ready = WSAPoll(&descriptor, 1, milliseconds);
+        KernelReapRaisedDeliveries_nid_no_patch();
         if (ready < 0) return transferred > 0 ? static_cast<Result>(transferred) : static_cast<Result>(-1);
     }
 #else
@@ -1955,7 +1956,11 @@ static int disconnect_datagram(const Sock& socket) {
 #else
     sockaddr unspecified{};
     unspecified.sa_family = AF_UNSPEC;
-    if (::connect(value, &unspecified, sizeof(unspecified)) != 0) return fail(native_error());
+    if (::connect(value, &unspecified, sizeof(unspecified)) != 0) {
+        const int error = native_error();
+        peer_length = sizeof(peer);
+        if (::getpeername(value, reinterpret_cast<sockaddr*>(&peer), &peer_length) == 0 || errno != ENOTCONN) return fail(error);
+    }
 #endif
     sockaddr_storage current{};
     NativeLength current_length = sizeof(current);
@@ -3661,14 +3666,15 @@ int APS5_VABI sceNetEpollWait(int eid, NetEpollEvent* events, int maxevents, int
 #endif
         const auto now = std::chrono::steady_clock::now();
         if (timeout > 0 && now >= deadline) return 0;
-        int wait_ms = 100;
+        int wait_ms = 10;
         if (timeout == 0) wait_ms = 0;
         else if (timeout > 0) {
             const auto remaining = std::chrono::duration_cast<std::chrono::microseconds>(deadline - now).count();
-            wait_ms = static_cast<int>(std::min<std::int64_t>(100, (remaining + 999) / 1000));
+            wait_ms = static_cast<int>(std::min<std::int64_t>(10, (remaining + 999) / 1000));
         }
 #ifdef _WIN32
         const int ready_count = WSAPoll(descriptors.data(), static_cast<ULONG>(descriptors.size()), wait_ms);
+        KernelReapRaisedDeliveries_nid_no_patch();
         for (std::size_t index = 0; index < descriptors.size(); ++index)
             if (!watches[index].kernelOwner)
                 descriptors[index].revents = closed_stream_events(watches[index].socket, descriptors[index].revents, descriptors[index].events);
