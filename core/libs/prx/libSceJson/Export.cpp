@@ -1,4 +1,5 @@
 #include "prx/libSceJson/include/Api.hpp"
+#include <array>
 #include <cerrno>
 #include <charconv>
 #include <clocale>
@@ -787,48 +788,73 @@ void ToString(const Value& value, String& out) {
     }
 }
 
+constexpr std::array<bool, 256> MakeJsonEscapeLut() {
+    std::array<bool, 256> lut{};
+    for (int c = 0; c < 0x20; ++c) lut[c] = true;
+    lut[static_cast<unsigned char>('"')] = true;
+    lut[static_cast<unsigned char>('/')] = true;
+    lut[static_cast<unsigned char>('\\')] = true;
+    lut[static_cast<unsigned char>(0x7f)] = true;
+    return lut;
+}
+
+constexpr auto kJsonEscapeLut = MakeJsonEscapeLut();
+
+void ReserveAdditional(String& out, std::size_t extra) {
+    if (extra > MaxStringSize - out.size) throw std::length_error("sce::Json: string too long");
+    const std::size_t needed = out.size + extra;
+    if (needed > out.capacity) Reserve(out, needed);
+}
+
 void AppendEscaped(String& out, const String& text) {
+    if (text.size == 0) return;
+    ReserveAdditional(out, text.size);
+    const char* const data = Data(text);
+    std::size_t spanStart = 0;
     for (std::size_t index = 0; index < text.size; ++index) {
-        const auto character = static_cast<unsigned char>(Data(text)[index]);
+        const auto character = static_cast<unsigned char>(data[index]);
+        if (!kJsonEscapeLut[character]) continue;
+        if (index > spanStart) Append(out, data + spanStart, index - spanStart);
         switch (character) {
         case '\b':
-            Append(out, "\\b");
+            Append(out, "\\b", 2);
             break;
         case '\t':
-            Append(out, "\\t");
+            Append(out, "\\t", 2);
             break;
         case '\n':
-            Append(out, "\\n");
+            Append(out, "\\n", 2);
             break;
         case '\f':
-            Append(out, "\\f");
+            Append(out, "\\f", 2);
             break;
         case '\r':
-            Append(out, "\\r");
+            Append(out, "\\r", 2);
             break;
         case '"':
-            Append(out, "\\\"");
+            Append(out, "\\\"", 2);
             break;
         case '/':
-            Append(out, "\\/");
+            Append(out, "\\/", 2);
             break;
         case '\\':
-            Append(out, "\\\\");
+            Append(out, "\\\\", 2);
             break;
         default:
-            if (character < 0x20 || character == 0x7f) {
+            {
                 static constexpr char Hex[] = "0123456789abcdef";
                 const char escape[6] = {'\\', 'u', '0', '0', Hex[character >> 4], Hex[character & 0xf]};
                 Append(out, escape, sizeof(escape));
-            } else {
-                Append(out, static_cast<char>(character));
             }
             break;
         }
+        spanStart = index + 1;
     }
+    if (text.size > spanStart) Append(out, data + spanStart, text.size - spanStart);
 }
 
 void AppendQuoted(String& out, const String& text) {
+    if (text.size <= MaxStringSize - 2) ReserveAdditional(out, text.size + 2);
     Append(out, '"');
     AppendEscaped(out, text);
     Append(out, '"');
@@ -934,6 +960,16 @@ int Get(InputStream& stream) {
         stream.pushedBack = false;
         return stream.character;
     }
+    if (stream.read == ReadBuffer) {
+        auto* reader = static_cast<BufferReader*>(stream.context);
+        stream.status = 0;
+        if (reader->current == reader->end) {
+            stream.character = 0xff;
+            return stream.character;
+        }
+        stream.character = static_cast<unsigned char>(*reader->current++);
+        return stream.character;
+    }
     char character = static_cast<char>(0xff);
     stream.status = stream.read(character, stream.context);
     stream.character = static_cast<unsigned char>(character);
@@ -951,6 +987,27 @@ bool BufferExhausted(const InputStream& stream) {
 }
 
 void SkipWhitespace(InputStream& stream) {
+    if (!stream.pushedBack && stream.read == ReadBuffer) {
+        auto* reader = static_cast<BufferReader*>(stream.context);
+        const char* cur = reader->current;
+        const char* const end = reader->end;
+        while (cur != end) {
+            const char c = *cur;
+            if (c != ' ' && c != '\t' && c != '\n' && c != '\r') {
+                reader->current = cur + 1;
+                stream.status = 0;
+                stream.character = static_cast<unsigned char>(c);
+                stream.pushedBack = true;
+                return;
+            }
+            ++cur;
+        }
+        reader->current = end;
+        stream.status = 0;
+        stream.character = 0xff;
+        stream.pushedBack = true;
+        return;
+    }
     for (;;) {
         const int character = Get(stream);
         if (stream.status < 0) return;
@@ -1039,6 +1096,27 @@ bool ParseCodePoint(String& out, InputStream& stream) {
 
 bool ParseString(String& out, InputStream& stream) {
     for (;;) {
+        if (!stream.pushedBack && stream.read == ReadBuffer) {
+            auto* reader = static_cast<BufferReader*>(stream.context);
+            const char* const start = reader->current;
+            const char* const end = reader->end;
+            const char* cur = start;
+            while (cur != end) {
+                const auto uc = static_cast<unsigned char>(*cur);
+                if (uc < 0x20 || uc == '"' || uc == '\\') break;
+                ++cur;
+            }
+            if (cur > start) {
+                Append(out, start, static_cast<std::size_t>(cur - start));
+                reader->current = cur;
+            }
+            if (cur != end && *cur == '"') {
+                reader->current = cur + 1;
+                stream.status = 0;
+                stream.character = '"';
+                return true;
+            }
+        }
         if (BufferExhausted(stream)) AllocationFailed();
         const int character = Get(stream);
         if (stream.status < 0) return false;
