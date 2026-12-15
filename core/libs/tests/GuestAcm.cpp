@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cerrno>
+#include <cfenv>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -61,6 +62,47 @@ static void TestForwardTransformExecution() {
     Require(std::memcmp(writeOnly, spectrum, 512 * sizeof(float)) == 0);
     Require(munmap(writeOnly, pageSize) == 0);
 #endif
+    Require(sceAcmContextDestroy(context) == 0);
+}
+
+static void TestHalfOutputRounding() {
+    std::uint32_t context = 0;
+    Require(sceAcmContextCreate(&context) == 0);
+    alignas(128) std::byte commands[512]{};
+    alignas(128) float impulse[512]{};
+    alignas(128) float dc[512]{};
+    alignas(128) std::uint16_t spectrum[512]{};
+    alignas(128) std::uint16_t pcm[512]{};
+    const void* sources[] = {impulse, dc};
+    void* outputs[] = {spectrum, pcm};
+    AcmBatchInfo info{commands, 0, sizeof(commands)};
+    Require(sceAcm_FFT(&info, 512, 1, 0, sources, 1, outputs, 1) == 0);
+    Require(sceAcm_IFFT(&info, 512, 1, 0, sources + 1, 1, outputs + 1, 0) == 0);
+    struct Case {
+        float value;
+        std::uint16_t expected;
+    };
+    constexpr Case cases[] = {
+        {-0x1p-26f, 0x8000}, {0x1p-25f, 0x0000}, {-0x1p-25f, 0x8000},
+        {0x1.8p-25f, 0x0001}, {0x1.8p-24f, 0x0002}, {-0x1.8p-24f, 0x8002},
+        {0x1.ff8p-15f, 0x03FF}, {0x1.ffcp-15f, 0x0400}, {-0x1.ffcp-15f, 0x8400},
+    };
+    const int saved = std::fegetround();
+    Require(saved >= 0);
+    for (int mode : {FE_TONEAREST, FE_UPWARD, FE_DOWNWARD, FE_TOWARDZERO}) {
+        Require(std::fesetround(mode) == 0);
+        for (const auto& [value, expected] : cases) {
+            impulse[0] = value;
+            dc[0] = value * 512.0f;
+            spectrum[0] = pcm[0] = 0x7E00;
+            std::uint32_t id = 0;
+            Require(sceAcmBatchStartBuffer(context, commands, info.offset, nullptr, &id) == 0);
+            Require(sceAcmBatchWait(context, id, 0) == 0);
+            Require(std::fegetround() == mode);
+            Require(spectrum[0] == expected && pcm[0] == expected);
+        }
+    }
+    Require(std::fesetround(saved) == 0);
     Require(sceAcmContextDestroy(context) == 0);
 }
 
@@ -525,6 +567,7 @@ static void TestAudio3dChainEncoders() {
 
 int main() {
     TestForwardTransformExecution();
+    TestHalfOutputRounding();
     TestInverseTransformExecution();
     TestInverseTransformExecution(true);
     TestInverseTransformExecution(true, true);
