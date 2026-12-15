@@ -1,5 +1,6 @@
 import contextlib
 import io
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -70,6 +71,25 @@ class RunTests(unittest.TestCase):
             "mutex_mixed": {"wall_ns": 1000.5, "cpu_0": 900.0, "late_us_p50": 3.5},
             "spin_contended": {"wall_ns": 2000.0, "cpu_0": 1800.0, "late_us_p50": 7.0},
         })
+
+    def test_malformed_metric_names_executable_and_line(self):
+        stdout = MARKER + "\nmutex_mixed wall_ns=1\nmutex_mixed wall_ns=2 extra\n"
+        with mock.patch.object(bench.subprocess, "run", return_value=completed(stdout)):
+            with self.assertRaises(ValueError) as raised:
+                bench.run(Path("bench.exe"), "", 1, "")
+        message = str(raised.exception)
+        self.assertIn("bench.exe", message)
+        self.assertIn("line 3", message)
+
+    def test_nonfinite_metric_is_rejected(self):
+        stdout = MARKER + "\nmutex_mixed wall_ns=nan cpu_0=1\n"
+        with mock.patch.object(bench.subprocess, "run", return_value=completed(stdout)):
+            with self.assertRaises(ValueError) as raised:
+                bench.run(Path("bench.exe"), "", 1, "")
+        message = str(raised.exception)
+        self.assertIn("bench.exe", message)
+        self.assertIn("non-finite", message)
+        self.assertIn("line 2", message)
 
     def test_lines_that_are_not_metrics_are_skipped(self):
         stdout = "\n".join([
@@ -168,7 +188,14 @@ class MainTests(unittest.TestCase):
     def test_a_zero_base_value_reports_a_zero_ratio(self):
         lines = self.run_main([self.rows(0.0, 50.0), self.rows(10.0, 25.0)])
         table = [line for line in lines if line.startswith("mutex_mixed")][0]
-        self.assertEqual(float(table.split()[-1]), 0.0)
+        self.assertEqual(table.split()[-1], "-")
+
+    def test_zero_baselines_do_not_distort_the_median_ratio(self):
+        lines = self.run_main([self.rows(100, 50, 0), self.rows(100, 50, 5),
+                               self.rows(100, 50, 0), self.rows(100, 50, 2),
+                               self.rows(100, 50, 4), self.rows(100, 50, 16)])
+        row = next(line for line in lines if "late_us_p50" in line)
+        self.assertEqual(float(row.split()[-1]), 2.0)
 
     def test_the_header_names_every_column(self):
         lines = self.run_main([self.rows(100.0, 90.0), self.rows(100.0, 90.0)])
@@ -185,10 +212,94 @@ class MainTests(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertIn("scenario or metric set differs", error)
 
+    def test_a_missing_cpu_metric_is_reported(self):
+        sample = {"mutex_mixed": {"wall_ns": 100.0}}
+        code, error = self.exit_main([sample, sample])
+        self.assertEqual(code, 2)
+        self.assertIn("cpu_* metric", error)
+        self.assertNotIn("Traceback", error)
+
     def test_a_different_metric_set_exits_with_code_two(self):
         code, error = self.exit_main([self.rows(100.0, 90.0), self.rows(100.0, 90.0, late=3.5)])
         self.assertEqual(code, 2)
         self.assertIn("scenario or metric set differs", error)
+
+
+class ClosedPipeTests(unittest.TestCase):
+    def bench_script(self, folder):
+        if os.name == "nt":
+            path = folder / "bench.cmd"
+            path.write_text("@echo off\r\necho guest_kernel_sync_contention: ok\r\n"
+                            "echo mutex_mixed wall_ns=1000 cpu_0=900 late_us_p50=10 late_us_p99=20 early=5\r\n",
+                            encoding="utf-8")
+        else:
+            path = folder / "bench"
+            path.write_text("#!/bin/sh\necho guest_kernel_sync_contention: ok\n"
+                            "echo mutex_mixed wall_ns=1000 cpu_0=900 late_us_p50=10 late_us_p99=20 early=5\n",
+                            encoding="utf-8")
+            path.chmod(0o755)
+        return path
+
+    def test_closed_output_pipe_keeps_the_exit_status_without_a_traceback(self):
+        with tempfile.TemporaryDirectory() as directory:
+            script = self.bench_script(Path(directory))
+            read_fd, write_fd = os.pipe()
+            os.close(read_fd)
+            try:
+                result = subprocess.run([sys.executable, str(Path(bench.__file__)), "--base", str(script),
+                                         "--change", str(script), "--runs", "1"],
+                                        stdout=write_fd, stderr=subprocess.PIPE)
+            finally:
+                os.close(write_fd)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertNotIn(b"Traceback", result.stderr)
+            self.assertNotIn(b"Exception ignored", result.stderr)
+
+    def test_write_stdout_ignores_absent_stdout(self):
+        original = bench.sys.stdout
+        try:
+            bench.sys.stdout = None
+            bench.write_stdout("output")
+        finally:
+            bench.sys.stdout = original
+
+    def test_write_stdout_discards_pending_output_when_the_null_device_open_fails(self):
+        class BrokenPipe:
+            def write(self, text):
+                raise BrokenPipeError(32, "broken pipe")
+
+        original = bench.sys.stdout
+        try:
+            broken = BrokenPipe()
+            bench.sys.stdout = broken
+            with mock.patch.object(bench.os, "open", side_effect=OSError(24, "too many open files")):
+                bench.write_stdout("output")
+            self.assertIsNot(bench.sys.stdout, broken)
+            bench.sys.stdout.flush()
+        finally:
+            bench.sys.stdout = original
+
+    def test_write_stdout_discards_pending_output_when_the_redirect_fails(self):
+        class BrokenPipe:
+            def write(self, text):
+                raise BrokenPipeError(32, "broken pipe")
+
+            def fileno(self):
+                return 1
+
+        original = bench.sys.stdout
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        try:
+            broken = BrokenPipe()
+            bench.sys.stdout = broken
+            with mock.patch.object(bench.os, "open", return_value=devnull), \
+                    mock.patch.object(bench.os, "dup2", side_effect=OSError(22, "invalid argument")) as dup2:
+                bench.write_stdout("output")
+            dup2.assert_called_once_with(devnull, 1)
+            self.assertIsNot(bench.sys.stdout, broken)
+            bench.sys.stdout.flush()
+        finally:
+            bench.sys.stdout = original
 
 
 if __name__ == "__main__":

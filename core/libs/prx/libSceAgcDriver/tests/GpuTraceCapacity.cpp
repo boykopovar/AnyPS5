@@ -1,4 +1,6 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
+#include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Resources.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PerformanceTrace.hpp"
 #include "execution/VulkanTestDevice.hpp"
 #include <SDL_stdinc.h>
@@ -10,6 +12,7 @@
 #include <fstream>
 #include <iostream>
 #include <iterator>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -41,10 +44,26 @@ std::string ReadGzip(const std::filesystem::path& path) {
     return inflated;
 }
 
+void RecordBatch(AgcDriver::VulkanDevice& device) {
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    const auto context = device.graphicsContext();
+    AgcDriver::Graphics::Buffer buffer(context, 64 * 1024, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+    AgcDriver::Graphics::Recorder recorder(context);
+    recorder.Activate();
+    const auto timing = recorder.BeginGpuTiming(0x12340);
+    Check(timing != AgcDriver::Graphics::Recorder::NoTiming, "the recorder did not allocate a program timing range");
+    context.Function<PFN_vkCmdFillBuffer>("vkCmdFillBuffer")(recorder.Commands(), buffer.Handle(), 0, VK_WHOLE_SIZE, 0);
+    recorder.EndGpuTiming(timing);
+    recorder.Submit();
+    recorder.Sync();
+}
+
 int Run(int argc, char** argv) {
-    Check(argc == 2, "expected the requested GPU trace capacity");
-    const auto capacity = AgcDriver::TraceThread::ParseCapacity(argv[1]);
-    Check(SDL_setenv("APS5_TRACE_EVENTS", argv[1], 1) == 0 && SDL_setenv("APS5_TRACE_FRAMES", "0:1", 1) == 0, "could not configure the GPU trace window");
+    Check(argc == 2, "expected the requested GPU trace capacity or batch detail");
+    const bool batchDetail = std::string_view(argv[1]) == "batch-detail";
+    const char* capacityText = batchDetail ? "128" : argv[1];
+    const auto capacity = AgcDriver::TraceThread::ParseCapacity(capacityText);
+    Check(SDL_setenv("APS5_TRACE_EVENTS", capacityText, 1) == 0 && SDL_setenv("APS5_TRACE_FRAMES", "0:1", 1) == 0, "could not configure the GPU trace window");
     const auto count = capacity == 1 ? 2 : capacity;
     const auto directory = std::filesystem::temp_directory_path() / ("aps5-gpu-capacity-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     std::filesystem::create_directories(directory);
@@ -69,7 +88,11 @@ int Run(int argc, char** argv) {
     }
     AgcDriver::PerformanceTrace::Present(1, 1, device.get());
     Check(device->CalibrateClock(gpu, cpu), "GPU clock calibration disappeared");
-    for (std::size_t index = 0; index < count; ++index) AgcDriver::PerformanceTrace::GpuRange("gpu-capacity-probe", gpu, gpu + 1000, index + 1);
+    if (batchDetail) {
+        RecordBatch(*device);
+    } else {
+        for (std::size_t index = 0; index < count; ++index) AgcDriver::PerformanceTrace::GpuRange("gpu-capacity-probe", gpu, gpu + 1000, index + 1);
+    }
     std::this_thread::sleep_for(std::chrono::milliseconds(1));
     AgcDriver::PerformanceTrace::Present(1, 1, device.get());
     AgcDriver::PerformanceTrace::StopOutput();
@@ -78,6 +101,16 @@ int Run(int argc, char** argv) {
         if (entry.path().extension() == ".gz") trace = ReadGzip(entry.path());
     }
     Check(!trace.empty(), "the runtime did not write a GPU trace capture");
+    if (batchDetail) {
+        for (const auto* slice : {"Recorder.Batch.open", "Recorder.Batch.seal", "Recorder.Batch.submit.queue_order", "Recorder.Batch.wait.locked", "batch", "program 0x12340"}) {
+            const auto start = trace.find(std::string{"\"name\":\""} + slice + "\"");
+            Check(start != std::string::npos, std::string{"the trace is missing "} + slice + "; capture: " + path);
+            const auto line = trace.substr(start, trace.find('\n', start) - start);
+            Check(line.find("\"batch\":1}") != std::string::npos, std::string{"the slice has the wrong batch id: "} + slice + "; capture: " + path);
+        }
+        std::filesystem::remove_all(directory);
+        return 0;
+    }
     constexpr std::string_view name = "\"name\":\"gpu-capacity-probe\"";
     std::size_t retained = 0;
     for (auto at = trace.find(name); at != std::string::npos; at = trace.find(name, at + name.size())) ++retained;

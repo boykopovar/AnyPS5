@@ -131,9 +131,8 @@ void RequireStale(std::uint64_t address, std::uint32_t expected) {
 }
 
 void RequireUntouched(std::uint64_t address, std::uint32_t expected) {
-    const auto result = DriverTestAccess::Validate(address, expected);
-    Require(result == EntryOutcome::Equal || result == EntryOutcome::FlushingImage,
-            "pending image capture: unchanged data was reported different or inaccessible");
+    Require(DriverTestAccess::Validate(address, expected) == EntryOutcome::Equal,
+            "pending image capture: a layer without pending GPU writes did not validate as equal");
 }
 
 void Run(AgcDriver::VulkanDevice& device) {

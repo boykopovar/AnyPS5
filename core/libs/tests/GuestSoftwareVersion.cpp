@@ -15,7 +15,13 @@ static_assert(offsetof(SceKernelProsperoSystemSwVersion, versionString) == 0x08)
 static_assert(offsetof(SceKernelProsperoSystemSwVersion, version) == 0x24);
 static_assert(sizeof(SceKernelProsperoSystemSwVersion) == 0x28);
 
-static void Require(bool value) { if (!value) std::abort(); }
+[[noreturn]] static void FailRequirement(const char* expression, const char* file, int line) {
+    std::fprintf(stderr, "%s:%d: requirement failed: %s\n", file, line, expression);
+    std::fflush(stderr);
+    std::abort();
+}
+
+#define Require(value) ((value) ? static_cast<void>(0) : FailRequirement(#value, __FILE__, __LINE__))
 
 static void SetGuestFirmwareVersion(const char* value) {
 #ifdef _WIN32

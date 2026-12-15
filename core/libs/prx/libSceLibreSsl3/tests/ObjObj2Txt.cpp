@@ -1,14 +1,80 @@
 #include "prx/libSceLibreSsl3/libSceLibreSsl3.hpp"
+#include "tests/GuardedBuffer.hpp"
 #include <array>
+#include <cerrno>
+#include <climits>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <cstdlib>
 #include <source_location>
+#include <stdexcept>
+#include <string>
 namespace {
 void Require(bool condition, std::source_location location = std::source_location::current()) {
     if (condition) return;
     std::fprintf(stderr, "LibreSSL3 OBJ_obj2txt check failed at line %u\n", location.line());
     std::abort();
+}
+
+const auto* const Unmapped = reinterpret_cast<const unsigned char*>(static_cast<std::uintptr_t>(0x10));
+
+template<typename TAction> void RequireRejected(TAction action, const char* reason, std::source_location location = std::source_location::current()) {
+    errno = 71;
+    try {
+        action();
+    } catch (const std::invalid_argument& error) {
+        Require(std::string(error.what()) == std::string("OBJ_obj2txt: ") + reason, location);
+        Require(errno == 71, location);
+        return;
+    }
+    Require(false, location);
+}
+
+void TestGuestPointers() {
+    const std::array<unsigned char, 3> keyUsage{0x55, 0x1d, 0x0f};
+    std::array<char, 32> buffer{};
+    RequireRejected([&] { OBJ_obj2txt_nid_postfix(buffer.data(), buffer.size(), reinterpret_cast<const Asn1Object_nid_no_patch*>(Unmapped), 1); }, "unreadable object");
+
+    Asn1Object_nid_no_patch object{};
+    object.length = 3;
+    object.data = Unmapped;
+    RequireRejected([&] { OBJ_obj2txt_nid_postfix(buffer.data(), buffer.size(), &object, 1); }, "unreadable encoded data");
+    object.length = INT_MAX;
+    RequireRejected([&] { OBJ_obj2txt_nid_postfix(buffer.data(), buffer.size(), &object, 1); }, "unreadable encoded data");
+
+    GuardedBuffer tail;
+    unsigned char* const edge = tail.At(2);
+    edge[0] = 0x55;
+    edge[1] = 0x1d;
+    object.length = 3;
+    object.data = edge;
+    RequireRejected([&] { OBJ_obj2txt_nid_postfix(buffer.data(), buffer.size(), &object, 1); }, "unreadable encoded data");
+
+    const std::array<unsigned char, 3> unknownOid{0x2a, 0x03, 0x07};
+    object.data = unknownOid.data();
+    object.longName = reinterpret_cast<const char*>(Unmapped);
+    RequireRejected([&] { OBJ_obj2txt_nid_postfix(buffer.data(), buffer.size(), &object, 0); }, "unreadable name");
+    Require(OBJ_obj2txt_nid_postfix(buffer.data(), buffer.size(), &object, 1) == 7);
+    Require(std::strcmp(buffer.data(), "1.2.3.7") == 0);
+
+    GuardedBuffer nameTail;
+    char* const name = nameTail.At<char>(4);
+    std::memcpy(name, "own", 4);
+    object.longName = name;
+    Require(OBJ_obj2txt_nid_postfix(buffer.data(), buffer.size(), &object, 0) == 3);
+    Require(std::strcmp(buffer.data(), "own") == 0);
+
+    GuardedBuffer output;
+    char* const exact = output.At<char>(8);
+    object.longName = nullptr;
+    Require(OBJ_obj2txt_nid_postfix(exact, 8, &object, 1) == 7);
+    Require(std::strcmp(exact, "1.2.3.7") == 0);
+    object.data = keyUsage.data();
+    output.ReadOnly();
+    RequireRejected([&] { OBJ_obj2txt_nid_postfix(exact, 8, &object, 1); }, "unwritable buffer");
+    RequireRejected([&] { OBJ_obj2txt_nid_postfix(exact, 8, nullptr, 1); }, "unwritable buffer");
+    Require(std::strcmp(exact, "1.2.3.7") == 0);
 }
 }
 
@@ -114,5 +180,6 @@ int main() {
     object.longName = "negative";
     Require(OBJ_obj2txt_nid_postfix(buffer.data(), buffer.size(), &object, 0) == 0);
     Require(buffer[0] == '\0');
+    TestGuestPointers();
     std::puts("libSceLibreSsl3 OBJ_obj2txt tests passed");
 }

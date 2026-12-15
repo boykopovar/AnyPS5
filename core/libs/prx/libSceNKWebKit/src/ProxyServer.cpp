@@ -26,7 +26,11 @@
 
 #include "prx/libSceNKWebKit/include/ProxyServerExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
+#include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 
+#include <algorithm>
+#include <cerrno>
 #include <cstdint>
 #include <limits>
 #include <stdexcept>
@@ -38,7 +42,30 @@ namespace {
 using NKWebKit::ProxyAbi::ProxyServer;
 using NKWebKit::ProxyAbi::ProxyServerVector;
 using NKWebKit::WtfAbi::String;
+using NKWebKit::WtfAbi::StringImpl;
 using NKWebKit::WtfAbi::StringView;
+
+struct ErrnoGuard {
+    int savedErrno = errno;
+    ~ErrnoGuard() noexcept { errno = savedErrno; }
+};
+
+bool Readable(const void* source, std::size_t bytes) {
+    if (bytes == 0) return true;
+    if (source == nullptr) return false;
+    const auto address = reinterpret_cast<std::uintptr_t>(source);
+    if (bytes - 1 > std::numeric_limits<std::uintptr_t>::max() - address) return false;
+    const ErrnoGuard savedErrno;
+    GuestArena::GuestArenaPrepareHostRead_nid_no_patch(source, bytes);
+    return GuestReadable_nid_no_patch(source, bytes);
+}
+
+template <typename T>
+bool CopyIn(T& out, const void* source) {
+    if (!Readable(source, sizeof(T))) return false;
+    const ErrnoGuard savedErrno;
+    return GuestCopyIn_nid_no_patch(&out, source, sizeof(T));
+}
 
 constexpr std::size_t MaxStringLength = std::numeric_limits<std::int32_t>::max();
 
@@ -63,6 +90,34 @@ struct Builder {
         if (is8Bit && !(view.length == 1 && characters[0] <= 0xFF)) is8Bit = false;
         text.append(characters, view.length);
     }
+
+    void AppendGuest(const void* source, unsigned length, bool sourceIs8Bit) {
+        if (!length) return;
+        if (length > MaxStringLength - text.size()) throw std::length_error("WebCore::toString: longer than WTF::String::MaxLength");
+        constexpr unsigned ChunkLength = 4096;
+        if (sourceIs8Bit) {
+            unsigned char characters[ChunkLength];
+            for (unsigned offset = 0; offset < length; offset += ChunkLength) {
+                const unsigned count = std::min(ChunkLength, length - offset);
+                const int savedErrno = errno;
+                const bool copied = GuestCopyIn_nid_no_patch(characters, static_cast<const unsigned char*>(source) + offset, count);
+                errno = savedErrno;
+                if (!copied) throw std::invalid_argument("WebCore::toString: unreadable proxy server host characters");
+                for (unsigned index = 0; index < count; ++index) text.push_back(characters[index]);
+            }
+            return;
+        }
+        char16_t characters[ChunkLength];
+        for (unsigned offset = 0; offset < length; offset += ChunkLength) {
+            const unsigned count = std::min(ChunkLength, length - offset);
+            const int savedErrno = errno;
+            const bool copied = GuestCopyIn_nid_no_patch(characters, static_cast<const char16_t*>(source) + offset, count * sizeof(char16_t));
+            errno = savedErrno;
+            if (!copied) throw std::invalid_argument("WebCore::toString: unreadable proxy server host characters");
+            if (is8Bit && !(count == 1 && characters[0] <= 0xFF)) is8Bit = false;
+            text.append(characters, count);
+        }
+    }
 };
 
 void AppendProxyServer(Builder& builder, const ProxyServer& proxyServer) {
@@ -79,7 +134,22 @@ void AppendProxyServer(Builder& builder, const ProxyServer& proxyServer) {
         break;
     }
     builder.Append(u" ");
-    if (proxyServer.hostName) builder.Append(NKWebKit::WtfAbi::ViewOf(proxyServer.hostName));
+    if (proxyServer.hostName) {
+        StringImpl impl{};
+        if (!CopyIn(impl, proxyServer.hostName))
+            throw std::invalid_argument("WebCore::toString: unreadable proxy server host");
+        if (impl.length > MaxStringLength - builder.text.size())
+            throw std::length_error("WebCore::toString: longer than WTF::String::MaxLength");
+        if (impl.length && !impl.data)
+            throw std::invalid_argument("WebCore::toString: proxy server host has no characters");
+        const bool is8BitHost = (impl.hashAndFlags & 4) != 0;
+        const std::size_t unit = is8BitHost ? sizeof(std::uint8_t) : sizeof(std::uint16_t);
+        const std::size_t bytes = static_cast<std::size_t>(impl.length) * unit;
+        const ErrnoGuard savedErrno;
+        if (bytes != 0 && !Readable(impl.data, bytes))
+            throw std::invalid_argument("WebCore::toString: unreadable proxy server host characters");
+        builder.AppendGuest(impl.data, impl.length, is8BitHost);
+    }
     builder.Append(u":");
     const std::string port = std::to_string(proxyServer.port);
     builder.Append(std::u16string(port.begin(), port.end()));
@@ -99,15 +169,25 @@ extern "C" {
 
 String APS5_VABI _ZN7WebCore8toStringERKN3WTF6VectorINS_11ProxyServerELm0ENS0_15CrashOnOverflowELm16ENS0_10FastMallocEEE(const ProxyServerVector* proxyServers) {
     if (!proxyServers) throw std::invalid_argument("WebCore::toString: null proxy server vector");
+    ProxyServerVector vector{};
+    if (!CopyIn(vector, proxyServers))
+        throw std::invalid_argument("WebCore::toString: unreadable proxy server vector");
     Builder builder;
-    if (!proxyServers->size) {
+    if (!vector.size) {
         builder.Append(u"DIRECT");
         return MakeString(builder);
     }
-    if (!proxyServers->buffer) throw std::invalid_argument("WebCore::toString: null proxy server buffer");
-    for (unsigned index = 0; index < proxyServers->size; ++index) {
+    if (!vector.buffer) throw std::invalid_argument("WebCore::toString: null proxy server buffer");
+    const auto address = reinterpret_cast<std::uintptr_t>(vector.buffer);
+    for (unsigned index = 0; index < vector.size; ++index) {
         if (index) builder.Append(u"; ");
-        AppendProxyServer(builder, proxyServers->buffer[index]);
+        const auto offset = static_cast<std::size_t>(index) * sizeof(ProxyServer);
+        if (offset > std::numeric_limits<std::uintptr_t>::max() - address)
+            throw std::invalid_argument("WebCore::toString: unreadable proxy server");
+        ProxyServer server{};
+        if (!CopyIn(server, reinterpret_cast<const void*>(address + offset)))
+            throw std::invalid_argument("WebCore::toString: unreadable proxy server");
+        AppendProxyServer(builder, server);
     }
     return MakeString(builder);
 }

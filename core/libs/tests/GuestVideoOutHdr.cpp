@@ -237,6 +237,11 @@ int main() {
     AgcDriverSetSurfaceHdr10_nid_postfix(false);
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
 
+    VideoOutOutputStatus outputStatus{};
+    Require(sceVideoOutGetOutputStatus(handle, &outputStatus) == 0, "sceVideoOutGetOutputStatus failed");
+    const std::uint32_t expectedWidth = outputStatus.resolution == 2 ? 3840 : 1920;
+    const std::uint32_t expectedHeight = outputStatus.resolution == 2 ? 2160 : 1080;
+
     auto status = Status(handle);
     Require(status.dynamicRange == 1 && status.flags == 0, "an SDR host reports HDR output");
     Require(status.refreshRate == 3, "default SDR refresh rate must be 59.94Hz");
@@ -295,7 +300,7 @@ int main() {
     Require(ToneMap().max_tone_map_luminance == 1000.0f && Status(handle).dynamicRange == 2, "the undescribed display luminance is not reported");
     VideoOutResolutionStatus hdrResolution{};
     Require(sceVideoOutGetResolutionStatus(handle, &hdrResolution) == 0, "sceVideoOutGetResolutionStatus failed in HDR mode");
-    Require(hdrResolution.fullWidth == 1920 && hdrResolution.fullHeight == 1080, "resolution dimensions changed in HDR mode");
+    Require(hdrResolution.fullWidth == expectedWidth && hdrResolution.fullHeight == expectedHeight, "resolution dimensions changed in HDR mode");
     Require(hdrResolution.refreshRate == 3, "resolution refresh rate changed in HDR mode");
 
     ValidateHdrModeEnumerationAndNegativePointers(handle);

@@ -383,6 +383,26 @@ static void CheckWritingAfterStringDestroyed(FontHandle font) {
     Require(steps(&writing) == text.size() - 1 && sceFontWritingRefersRenderStepCharacter(&writing, &letter) == fresh + text.size() - 1);
     Require(steps(&copy) == text.size());
     Require(sceFontDestroyString(&string) == SCE_FONT_OK);
+    const std::uint32_t rtlCodes[]{0x62F, 0x62E, 0x648, 0x644};
+    ParsedCodes rtl{rtlCodes, 4, 0, font};
+    FontTextSource rtlSource{};
+    Require(sceFontTextSourceInit(&rtlSource, rtlCodes, 4, ParseCodes, &rtl) == SCE_FONT_OK);
+    heldBlockLimit = heldBlocks.size() + 2;
+    Require(sceFontCreateString(&memory, &rtlSource, nullptr, &string) == SCE_FONT_ERROR_ALLOCATION_FAILED && !string);
+    heldBlockLimit = SIZE_MAX;
+    rtl.at = 0;
+    Require(sceFontCreateString(&memory, &rtlSource, nullptr, &string) == SCE_FONT_OK);
+    std::uint32_t visualCount = 0;
+    auto* logical = sceFontStringRefersTextCharacters(string, &visualCount);
+    auto* full = sceFontStringRefersRenderCharacters(string, nullptr, nullptr, &visualCount);
+    Require(full && visualCount == 4 && HeldBlockOf(full) && HeldBlockOf(full + 3) == HeldBlockOf(full));
+    heldBlockLimit = heldBlocks.size();
+    Require(!sceFontStringRefersRenderCharacters(string, logical + 1, logical + 2, &visualCount) && !visualCount);
+    heldBlockLimit = SIZE_MAX;
+    auto* part = sceFontStringRefersRenderCharacters(string, logical + 1, logical + 2, &visualCount);
+    Require(part && visualCount == 2 && HeldBlockOf(part) && HeldBlockOf(part + 1) == HeldBlockOf(part));
+    Require(sceFontStringRefersRenderCharacters(string, nullptr, nullptr, &visualCount) == full);
+    Require(sceFontDestroyString(&string) == SCE_FONT_OK);
     for (const HeldBlock& block : heldBlocks) {
         Require(block.released);
         std::free(block.pointer);
@@ -523,6 +543,112 @@ static void CheckTextCodes(const FontMemory* memory, FontHandle font) {
         Require(sceFontCreateString(memory, &codeSource, nullptr, &codeString) == SCE_FONT_OK && codeString != nullptr);
         Require(sceFontStringGetWritingForm(codeString) == form.expected);
         Require(sceFontDestroyString(&codeString) == SCE_FONT_OK);
+    }
+
+    const auto checkArabic = [&](const std::uint32_t* input, const std::uint32_t* expected,
+                                 const unsigned* logical, std::uint32_t length, int form) {
+        ParsedCodes codesIn{input, length, 0, font};
+        FontTextSource src{};
+        FontString str = nullptr;
+        Require(sceFontTextSourceInit(&src, parsed.text, 3, ParseCodes, &codesIn) == SCE_FONT_OK);
+        Require(sceFontTextSourceSetWritingForm(&src, form) == SCE_FONT_OK);
+        Require(sceFontCreateString(memory, &src, nullptr, &str) == SCE_FONT_OK);
+        std::uint32_t n = 0;
+        auto* text = sceFontStringRefersTextCharacters(str, &n);
+        Require(text && n == length);
+        auto* render = sceFontStringRefersRenderCharacters(str, text, text + n - 1, &n);
+        FontWriting writing{};
+        Require(n == length && sceFontWritingInit(&writing, str, render) == SCE_FONT_OK);
+        for (unsigned i = 0; i < length; ++i) {
+            const auto* step = sceFontWritingRefersRenderStep(&writing);
+            Require(step && step->glyphCode == expected[i] && step->advanceY == 0);
+            const FontWritingLetterStep* letter = nullptr;
+            Require(sceFontWritingRefersRenderStepCharacter(&writing, &letter) == text + logical[i]);
+            Require(letter && letter->Components.textsIndex == logical[i] && letter->Components.glyphsIndex == i);
+            Require(text[i].characterCode == input[i] && text[i].textOrder == input + i);
+        }
+        int level = 0;
+        Require(sceFontCharacterGetBidiLevel(text, &level) == SCE_FONT_OK && (level & 1));
+        Require(!sceFontWritingRefersRenderStep(&writing));
+        Require(sceFontWritingInit(&writing, str, text) == SCE_FONT_OK);
+        Require(sceFontWritingRefersRenderStep(&writing));
+        Require(sceFontWritingRefersRenderStepCharacter(&writing, nullptr) == text);
+        for (unsigned i = 1; i < length; ++i) {
+            Require(sceFontWritingRefersRenderStep(&writing));
+            Require(sceFontWritingRefersRenderStepCharacter(&writing, nullptr) == text + i);
+        }
+        Require(!sceFontWritingRefersRenderStep(&writing));
+        if (length == 6) {
+            auto* digits = sceFontStringRefersRenderCharacters(str, text + 4, text + 5, &n);
+            Require(n == 2 && sceFontWritingInit(&writing, str, digits) == SCE_FONT_OK);
+            for (int j : {4, 5}) {
+                Require(sceFontWritingRefersRenderStep(&writing));
+                Require(sceFontWritingRefersRenderStepCharacter(&writing, nullptr) == text + j);
+            }
+            Require(!sceFontWritingRefersRenderStep(&writing));
+            auto* part = sceFontStringRefersRenderCharacters(str, text + 1, text + 4, &n);
+            Require(n == 4 && sceFontWritingInit(&writing, str, part) == SCE_FONT_OK);
+            for (int j : {4, 3, 2, 1}) {
+                Require(sceFontWritingRefersRenderStep(&writing));
+                Require(sceFontWritingRefersRenderStepCharacter(&writing, nullptr) == text + j);
+            }
+        }
+        Require(sceFontDestroyString(&str) == SCE_FONT_OK);
+    };
+    const std::uint32_t boost[]{0x62A, 0x639, 0x632, 0x64A, 0x632};
+    const std::uint32_t boostVisual[]{0xFEB0, 0xFEF3, 0xFEB0, 0xFECC, 0xFE97};
+    const unsigned reverseFive[]{4, 3, 2, 1, 0};
+    checkArabic(boost, boostVisual, reverseFive, 5, 0x12);
+    const std::uint32_t scan[]{0x641, 0x62D, 0x635, ' ', '1', '2'};
+    const std::uint32_t scanVisual[]{'1', '2', ' ', 0xFEBA, 0xFEA4, 0xFED3};
+    const unsigned scanOrder[]{4, 5, 3, 2, 1, 0};
+    checkArabic(scan, scanVisual, scanOrder, 6, 0x11);
+    const std::uint32_t icon[]{0x641, 0x62D, 0x635, 0x1F680};
+    const std::uint32_t iconVisual[]{0x1F680, 0xFEBA, 0xFEA4, 0xFED3};
+    const unsigned iconOrder[]{3, 2, 1, 0};
+    checkArabic(icon, iconVisual, iconOrder, 4, 0x11);
+    const std::uint32_t enter[]{0x62F, 0x62E, 0x648, 0x644};
+    const std::uint32_t enterVisual[]{0x644, 0xFEEE, 0xFEA7, 0x62F};
+    checkArabic(enter, enterVisual, iconOrder, 4, 0x11);
+    const std::uint32_t finalLigature[]{0x62F, ' ', 0x644, 0x627};
+    const std::uint32_t finalVisual[]{0, 0xFEFB, ' ', 0x62F};
+    checkArabic(finalLigature, finalVisual, iconOrder, 4, 0x11);
+    const std::uint32_t brackets[]{0x62F, '(', 0x62F, ')'};
+    const std::uint32_t bracketVisual[]{'(', 0x62F, ')', 0x62F};
+    checkArabic(brackets, bracketVisual, iconOrder, 4, 0x11);
+
+    const std::vector<std::uint32_t> longRtl(3000, 0x62F);
+    for (bool warm : {false, true}) {
+        ParsedCodes input{longRtl.data(), longRtl.size(), 0, font};
+        FontTextSource src{};
+        FontString str = nullptr;
+        Require(sceFontTextSourceInit(&src, parsed.text, 3, ParseCodes, &input) == SCE_FONT_OK);
+        Require(sceFontCreateString(memory, &src, nullptr, &str) == SCE_FONT_OK);
+        std::uint32_t n = 0;
+        auto* text = sceFontStringRefersTextCharacters(str, &n);
+        Require(text && n == longRtl.size());
+        const auto select = [&](unsigned offset) {
+            const auto* view = sceFontStringRefersRenderCharacters(str, text + offset, text + longRtl.size() - 1, &n);
+            Require(view && n == longRtl.size() - offset);
+            return view;
+        };
+        const auto* full = select(0);
+        const auto* prior = warm ? select(1) : nullptr;
+        const auto* target = select(2);
+        Require(target[0].textOrder == longRtl.data() + 2999 && target[2997].textOrder == longRtl.data() + 2);
+        const auto* again = select(1);
+        if (warm) Require(again == prior);
+        Require(select(2) == target && select(0) == full);
+        if (warm) {
+            FontWriting cursor{};
+            Require(sceFontWritingInit(&cursor, str, prior) == SCE_FONT_OK);
+            for (unsigned i = 2999; i > 0; --i) {
+                Require(sceFontWritingRefersRenderStep(&cursor));
+                Require(sceFontWritingRefersRenderStepCharacter(&cursor, nullptr) == text + i);
+            }
+            Require(!sceFontWritingRefersRenderStep(&cursor));
+        }
+        Require(sceFontDestroyString(&str) == SCE_FONT_OK);
     }
 
     FontTextCodes codes;

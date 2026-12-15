@@ -1,7 +1,7 @@
 #ifndef CODEGEN_CODEGENEXCEPTION_HPP
 #define CODEGEN_CODEGENEXCEPTION_HPP
 
-#include <domain/Types.hpp>
+#include <domain/AddressTypes.hpp>
 #include <stdexcept>
 #include <string>
 

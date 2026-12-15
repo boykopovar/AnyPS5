@@ -23,6 +23,7 @@
 #include <unistd.h>
 #endif
 #include "prx/libc/include/CallTrace.hpp"
+#include "prx/libc/include/PageZeroAlias.hpp"
 #include "prx/libc/include/LogFile.hpp"
 #include "prx/libc/include/general/AsmMacros.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
@@ -424,10 +425,10 @@ void SnapshotModules() {
         const char* name = slash == nullptr ? path : slash + 1;
         std::uint64_t first = std::numeric_limits<std::uint64_t>::max();
         for (int index = 0; index < info->dlpi_phnum; ++index)
-            if (info->dlpi_phdr[index].p_type == PT_LOAD) first = std::min<std::uint64_t>(first, info->dlpi_phdr[index].p_vaddr & ~(modules.pageSize - 1));
+            if (info->dlpi_phdr[index].p_type == PT_LOAD && !IsPageZeroAlias(*info, info->dlpi_phdr[index])) first = std::min<std::uint64_t>(first, info->dlpi_phdr[index].p_vaddr & ~(modules.pageSize - 1));
         for (int index = 0; index < info->dlpi_phnum && modules.count < std::size(modules.segments); ++index) {
             const auto& header = info->dlpi_phdr[index];
-            if (header.p_type != PT_LOAD || header.p_memsz == 0) continue;
+            if (header.p_type != PT_LOAD || header.p_memsz == 0 || IsPageZeroAlias(*info, header)) continue;
             auto& segment = modules.segments[modules.count++];
             segment.base = info->dlpi_addr + first;
             segment.start = info->dlpi_addr + header.p_vaddr;
@@ -599,6 +600,14 @@ void RecordCallSite(const ImportRecord* record, const std::uint64_t returnAddres
     for (std::size_t probe = 0; probe < CallSiteProbeLimit; ++probe) {
         CallSiteRecord& site = sites[(begin + probe) & (CallSiteCapacity - 1)];
         unsigned char state = site.state.load(std::memory_order_acquire);
+        while (state != 2) {
+            if (state == 1) {
+                std::this_thread::yield();
+                state = site.state.load(std::memory_order_acquire);
+                continue;
+            }
+            if (site.state.compare_exchange_strong(state, 1, std::memory_order_acq_rel)) break;
+        }
         if (state == 2) {
             if (site.import == record && site.returnAddress == returnAddress) {
                 site.calls.fetch_add(1, std::memory_order_relaxed);
@@ -606,19 +615,6 @@ void RecordCallSite(const ImportRecord* record, const std::uint64_t returnAddres
             }
             continue;
         }
-        if (state == 1) {
-            while (state == 1) {
-                std::this_thread::yield();
-                state = site.state.load(std::memory_order_acquire);
-            }
-            if (state == 2 && site.import == record && site.returnAddress == returnAddress) {
-                site.calls.fetch_add(1, std::memory_order_relaxed);
-                return;
-            }
-            if (state != 0) continue;
-        }
-        unsigned char empty = 0;
-        if (!site.state.compare_exchange_strong(empty, 1, std::memory_order_acq_rel)) continue;
         site.import = record;
         site.returnAddress = returnAddress;
         const auto consumer = LocateImage(reinterpret_cast<const void*>(returnAddress));

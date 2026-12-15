@@ -2,6 +2,7 @@ import argparse
 import bisect
 import codecs
 import collections
+import decimal
 import gzip
 import heapq
 import html
@@ -11,7 +12,7 @@ import os
 import re
 import sys
 import zlib
-from io import BufferedReader, TextIOWrapper
+from io import BufferedReader, StringIO, TextIOWrapper
 from pathlib import Path
 
 from performance_compare import CONTEXT, OPTIONAL_INTEGERS, OPTIONAL_STRINGS, unique_json_object
@@ -41,6 +42,9 @@ ALLOCATION_POOLS = ("buffer_pool", "reference_storage", "staging_shadow", "host_
 ALLOCATION_FIELDS = ("allocations", "allocated_bytes", "frees", "freed_bytes")
 MIB = 1024 * 1024
 COUNTER_MAX = 2 ** 64 - 1
+TRANSFER_REASONS = ("buffer_upload", "input_mirror", "resident_mirror", "resident_mirror_readback", "staging_copy_in",
+                    "staging_copy_back", "buffer_write_back", "storage_image_write_back", "detile_upload", "host_import_bound",
+                    "draw_input", "draw_input_mirror", "color_target_upload", "color_target_write_back", "present_upload")
 
 
 def allocation_maps(record, field):
@@ -84,7 +88,7 @@ def allocation_text(record):
     return "Allocations / frees: " + ", ".join(f"{markdown_text(name)} {allocation_cell(pools[name])}" for name in allocation_pools([pools]))
 
 
-SUBMIT_CAUSES = ("label_deadline", "batch_cap", "guest_wait", "end_of_submission", "open_work", "other")
+SUBMIT_CAUSES = ("label_deadline", "batch_cap", "guest_wait", "end_of_submission", "open_work", "label_read", "other")
 
 
 def per_present_counts(record, field, required):
@@ -121,6 +125,48 @@ def submit_wait_text(record):
     if waits is not None:
         parts.append(f"waits for GPU writes {waits['count']:.1f} per present, {waits['ms']:.2f} ms per present")
     return "; ".join(parts) or None
+
+
+def validate_transfer_bytes(record):
+    if "transfer_bytes" not in record:
+        return
+    transfers = record["transfer_bytes"]
+    if not isinstance(transfers, dict) or any(not isinstance(name, str) or type(value) is not int or not 0 <= value <= COUNTER_MAX for name, value in transfers.items()):
+        raise ValueError(f"transfer_bytes must map names to integers from 0 to {COUNTER_MAX}")
+    unknown = sorted(set(transfers) - {*TRANSFER_REASONS, "total"})
+    if unknown:
+        raise ValueError(f"transfer_bytes has unknown reasons: {', '.join(map(repr, unknown))}")
+    if "total" not in transfers:
+        raise ValueError("transfer_bytes has no total")
+    if transfers["total"] != sum(value for name, value in transfers.items() if name != "total"):
+        raise ValueError("transfer_bytes total must equal the sum of its reasons")
+
+
+def transfer_mib_per_present(record):
+    validate_transfer_bytes(record)
+    transfers = record.get("transfer_bytes")
+    if transfers is None:
+        return None
+    presents = record.get("presents")
+    if type(presents) is not int or presents < 0:
+        raise ValueError("presents must be a non-negative integer")
+    scale = 1.0 / (presents * MIB) if presents else 0.0
+    result = {name: value * scale for name, value in transfers.items() if name != "total"}
+    result["total"] = sum(value for name, value in transfers.items() if name != "total") * scale
+    return result
+
+
+def transfer_reasons(rates):
+    return [name for name in TRANSFER_REASONS if any(rate and rate.get(name) for rate in rates)]
+
+
+def transfer_text(record):
+    rates = transfer_mib_per_present(record)
+    if rates is None:
+        return None
+    largest = sorted(((name, value) for name, value in rates.items() if name != "total" and value), key=metric_rank)[:3]
+    detail = ", ".join(f"{markdown_text(name)} {value:.2f}" for name, value in largest)
+    return f"bytes moved {rates['total']:.2f} MiB per present" + (f" ({detail})" if detail else "")
 
 
 def is_wait(name):
@@ -183,7 +229,7 @@ def _event_args(event, index):
 
 
 class Trace:
-    def __init__(self, document):
+    def __init__(self, document, *, include_batches=True):
         self.threads = {}
         self.slices = collections.defaultdict(list)
         self.presents = []
@@ -224,7 +270,8 @@ class Trace:
                     batch = args["batch"]
                     if isinstance(batch, bool) or not isinstance(batch, (int, str)):
                         raise ValueError(f"trace event {index}: args.batch must be an integer or a string")
-                    self.batched.append((tid, ts, dur, name, batch))
+                    if include_batches:
+                        self.batched.append((tid, ts, dur, name, batch))
             elif phase == "i" and event.get("name") == "present":
                 args = _event_args(event, index)
                 self.presents.append((_event_number(event, "ts", index), args.get("present")))
@@ -280,6 +327,20 @@ class Trace:
             bounds.append(self.window_end)
         return bounds
 
+    def summary_end(self, summary):
+        if not summary:
+            return None
+        window = summary["window"]
+        if not isinstance(window, dict):
+            raise ValueError("window must be an object")
+        ms = interval_number(window["ms"], "window.ms")
+        if self.window_end is not None and round(self.window_end / 1000, 3) == ms:
+            return self.window_end
+        end = ms * 1000.0
+        if not math.isfinite(end):
+            raise ValueError("window.ms is too large to convert to microseconds")
+        return end
+
     def frames(self, end):
         starts = [ts for ts, _ in self.presents]
         if end is None:
@@ -290,7 +351,7 @@ class Trace:
         return [(index, bounds[index], bounds[index + 1], self.presents[index][1]) for index in range(len(bounds) - 1)]
 
 
-def load_trace(path):
+def load_trace(path, *, include_batches=True):
     compressed = str(path).lower().endswith(".gz")
     opener = gzip.open if compressed else open
     with opener(path, "rb") as source, TextIOWrapper(
@@ -302,7 +363,12 @@ def load_trace(path):
             document = json.load(handle, object_pairs_hook=unique_json_object)
         except RecursionError as error:
             raise ValueError(f"{path}: trace JSON nesting is too deep: {error}") from error
-        return Trace(document)
+        except ValueError as error:
+            raise ValueError(f"{path}: {error}") from error
+        try:
+            return Trace(document, include_batches=include_batches)
+        except ValueError as error:
+            raise ValueError(f"{error} (input: {path})") from error
 
 
 def resolve_summary_path(path):
@@ -320,30 +386,42 @@ def resolve_summary_path(path):
     return resolved
 
 
-def _iter_summary_records(path, label=None):
+def _iter_summary_records(path, label=None, max_bytes=None):
     display = label if label is not None else path
     try:
-        with Path(path).open(encoding="utf-8-sig") as handle:
-            for number, line in enumerate(handle, 1):
-                if not line.strip():
-                    continue
-                try:
-                    record = json.loads(line, object_pairs_hook=unique_json_object)
-                except json.JSONDecodeError as error:
-                    raise ValueError(f"{display}:{number}: invalid JSON: {error.msg}") from error
-                except RecursionError as error:
-                    raise ValueError(f"{display}:{number}: JSON nesting is too deep") from error
-                except ValueError as error:
-                    raise ValueError(f"{display}:{number}: {error}") from error
-                if not isinstance(record, dict):
-                    raise ValueError(f"{display}:{number}: summary record must be an object")
-                yield number, record
+        with (Path(path).open("rb") if max_bytes is not None else Path(path).open(encoding="utf-8-sig")) as handle:
+            remaining = max_bytes
+            number = 0
+            while True:
+                raw = handle.readline(-1 if remaining is None else remaining + 1)
+                if not raw:
+                    break
+                if remaining is not None:
+                    remaining -= len(raw)
+                    if remaining < 0:
+                        raise ValueError(f"{display}: summary exceeds {max_bytes} bytes")
+                line = raw if remaining is None else raw.decode("utf-8-sig" if number == 0 else "utf-8")
+                for line in StringIO(line, newline=None) if "\r" in line else (line,):
+                    number += 1
+                    if not line.strip():
+                        continue
+                    try:
+                        record = json.loads(line, object_pairs_hook=unique_json_object)
+                    except json.JSONDecodeError as error:
+                        raise ValueError(f"{display}:{number}: invalid JSON: {error.msg}") from error
+                    except RecursionError as error:
+                        raise ValueError(f"{display}:{number}: JSON nesting is too deep") from error
+                    except ValueError as error:
+                        raise ValueError(f"{display}:{number}: {error}") from error
+                    if not isinstance(record, dict):
+                        raise ValueError(f"{display}:{number}: summary record must be an object")
+                    yield number, record
     except UnicodeDecodeError as error:
         raise ValueError(f"{display}: {error}") from error
 
 
-def load_summary_lines(path, numbered=False, label=None):
-    records = _iter_summary_records(path, label=label)
+def load_summary_lines(path, numbered=False, label=None, max_bytes=None):
+    records = _iter_summary_records(path, label=label, max_bytes=max_bytes)
     return list(records) if numbered else [record for _, record in records]
 
 
@@ -386,7 +464,6 @@ def load_stacks(path):
 
 def persistent_peaks(values):
     parent = list(range(len(values)))
-    peak = list(range(len(values)))
     active = [False] * len(values)
 
     def find(index):
@@ -396,7 +473,7 @@ def persistent_peaks(values):
         return index
 
     peaks = []
-    for index in sorted(range(len(values)), key=lambda position: (-values[position], position)):
+    for index in sorted(range(len(values)), key=values.__getitem__, reverse=True):
         active[index] = True
         for neighbour in (index - 1, index + 1):
             if not 0 <= neighbour < len(values) or not active[neighbour]:
@@ -404,18 +481,22 @@ def persistent_peaks(values):
             first, second = find(index), find(neighbour)
             if first == second:
                 continue
-            low, high = sorted((first, second), key=lambda root: (-values[peak[root]], peak[root]))[::-1]
-            peaks.append((peak[low], values[peak[low]] - values[index]))
+            high, low = first, second
+            if values[second] > values[first] or (values[second] == values[first] and second < first):
+                high, low = second, first
+            peaks.append((low, values[low] - values[index]))
             parent[low] = high
     if values:
-        top = peak[find(0)]
+        top = find(0)
         peaks.append((top, values[top] - min(values)))
     return sorted((entry for entry in peaks if entry[1] > 0), key=lambda entry: (-entry[1], entry[0]))
 
 
 def recorded_span(trace, tid, frames, full_at):
+    if not trace.slices.get(tid):
+        return {}
     kept = [frame for frame in frames if frame[2] <= full_at]
-    if not kept or tid not in trace.slices:
+    if not kept:
         return {}
     start, until = frames[0][1], kept[-1][2]
     span_us = until - start
@@ -476,18 +557,13 @@ def slowest_frames(trace, frames, worst):
 
 
 def digest(trace, summary=None, stacks=None, worst=5, top=10):
-    window_end = None
+    window_end = trace.summary_end(summary)
     if summary:
-        window = summary["window"]
-        if not isinstance(window, dict):
-            raise ValueError("window must be an object")
-        window_end = interval_number(window["ms"], "window.ms") * 1000.0
-        if not math.isfinite(window_end):
-            raise ValueError("window.ms is too large to convert to microseconds")
         validate_device_allocations(summary)
         submits_per_present(summary)
         gpu_write_waits_per_present(summary)
         validate_cpu(summary)
+        validate_transfer_bytes(summary)
     frames = trace.frames(window_end)
     span_us = frames[-1][2] - frames[0][1] if frames else 0.0
     count = max(len(frames), 1)
@@ -541,9 +617,10 @@ def digest(trace, summary=None, stacks=None, worst=5, top=10):
     result["threads"] = threads
     result["top_slices_ms_per_frame"] = [{"name": name, "ms": us / 1000.0 / count} for name, us in totals.most_common(top)]
     starts = [ts for ts, _ in trace.presents]
+    longest = sorted(waits, reverse=True) if top is None else heapq.nlargest(top, waits)
     result["longest_waits"] = [{"name": name, "thread": thread, "ms": dur / 1000.0, "at_ms": ts / 1000.0,
                                 "present": trace.presents[bisect.bisect_right(starts, ts) - 1][1] if starts and ts >= starts[0] else None}
-                               for dur, name, thread, ts in sorted(waits, reverse=True)[:top]]
+                               for dur, name, thread, ts in longest]
 
     gpu = {tid for tid, name in trace.threads.items() if name == "gpu"}
     batches = [entry for entry in trace.batched if entry[0] in gpu and entry[3] == "batch"]
@@ -645,6 +722,9 @@ def markdown(result):
         submitted = submit_wait_text(summary)
         if submitted:
             lines.append(submitted[0].upper() + submitted[1:])
+        moved = transfer_text(summary)
+        if moved:
+            lines.append(moved[0].upper() + moved[1:])
         lines.append(f"{markdown_text(summary['gpu'])}, {markdown_text(summary['driver'])}, {markdown_text(summary['os'])}, {markdown_text(summary['resolution'])}, commit {markdown_text(summary['commit'])}"
                      f"{' (dirty)' if summary.get('dirty') else ''}, dropped: {'yes' if summary['trace_dropped'] else 'no'}")
         lines.append("")
@@ -773,6 +853,7 @@ def validate_interval(record):
     submits_per_present(record)
     gpu_write_waits_per_present(record)
     validate_cpu(record)
+    validate_transfer_bytes(record)
     if "trace_dropped" in record and type(record["trace_dropped"]) is not bool:
         raise ValueError("trace_dropped must be a boolean")
     for field in INTERVAL_IDENTITY_STRINGS:
@@ -810,7 +891,9 @@ def digest_intervals(lines):
                "graphics_track": line.get("graphics_track"), "device_allocations": line.get("device_allocations"),
                "device_allocations_per_present": line.get("device_allocations_per_present"), "submits": line.get("submits"),
                "submits_per_present": submits_per_present(line), "gpu_write_waits": line.get("gpu_write_waits"),
-               "gpu_write_waits_per_present": gpu_write_waits_per_present(line)}
+               "gpu_write_waits_per_present": gpu_write_waits_per_present(line),
+               "transfer_bytes": line.get("transfer_bytes"),
+               "transfer_mib_per_present": transfer_mib_per_present(line)}
         row.update({field: line[field] for field in CPU_FIELDS if field in line})
         rows.append(row)
     first = lines[0] if lines else {}
@@ -882,6 +965,14 @@ def markdown_intervals(result):
             cells = ["-"] * (len(names) + 1) if rate is None else [f"{rate['total']:.1f}", *(f"{rate.get(name, 0.0):.1f}" for name in names)]
             cells += ["-", "-"] if wait is None else [f"{wait['count']:.1f}", f"{wait['ms']:.2f}"]
             lines.append("| " + " | ".join([str(index), *cells]) + " |")
+    rates = [row["transfer_mib_per_present"] for row in rows]
+    if any(rate is not None for rate in rates):
+        names = transfer_reasons(rates)
+        lines += ["", "| " + " | ".join(["#", "moved MiB per present", *(table_cell(name) for name in names)]) + " |",
+                  "|---|---|" + "---|" * len(names)]
+        for index, rate in enumerate(rates, 1):
+            cells = ["-"] * (len(names) + 1) if rate is None else [f"{rate['total']:.2f}", *(f"{rate.get(name, 0.0):.2f}" for name in names)]
+            lines.append("| " + " | ".join([str(index), *cells]) + " |")
     p99 = [row["frame_ms"]["p99"] for row in rows]
     gpu = [row["gpu_busy_ms_per_present"] for row in rows]
     lines += ["", "```", f"p99 ms  {sparkline(p99)}  0-{max(p99):.1f}", f"gpu ms  {sparkline(gpu)}  0-{max(gpu):.1f}"]
@@ -889,6 +980,228 @@ def markdown_intervals(result):
         process = [row.get("process_cpu_ms_per_present") for row in rows]
         lines.append(f"cpu ms  {sparkline(process)}  0-{max(value for value in process if value is not None):.1f}")
     lines.append("```")
+    return "\n".join(lines) + "\n"
+
+
+def positive_budget(value):
+    budget = float(value)
+    if not math.isfinite(budget) or not 0 < budget < 1e300:
+        raise argparse.ArgumentTypeError("frame budget must be positive and finite below 1e300")
+    return budget
+
+
+def frame_duration_ms(start, end):
+    return float((decimal.Decimal(str(end)) - decimal.Decimal(str(start))) / 1000)
+
+
+def hitch_runs(frames, budget, top):
+    runs = []
+    slow = 0
+    current = None
+    for _, begin, end, present in frames:
+        duration = frame_duration_ms(begin, end)
+        if duration <= budget:
+            current = None
+            continue
+        slow += 1
+        if current is None:
+            current = {"first": present, "at_ms": begin / 1000, "frames": 0, "excess_ms": 0, "peak_ms": 0}
+            runs.append(current)
+        current["last"] = present
+        current["frames"] += 1
+        current["peak_ms"] = max(current["peak_ms"], duration)
+        current["excess_ms"] += duration - budget
+    return {"over_budget": slow, "runs": len(runs),
+            "hitches": heapq.nlargest(top, runs, key=lambda run: run["excess_ms"])}
+
+
+def exclusive_segments(tid, slices, begin, end):
+    active = {}
+    finishes = []
+    waiting = 0
+    source = iter(enumerate(slices))
+    upcoming = next(source, None)
+    while finishes or upcoming:
+        start = upcoming[1][0] if upcoming else math.inf
+        now = min(start, finishes[0][0] if finishes else math.inf)
+        if now >= end:
+            break
+        while finishes and finishes[0][0] <= now:
+            _, index = heapq.heappop(finishes)
+            waiting -= is_wait(active.pop(index))
+        while upcoming and upcoming[1][0] == now:
+            index, (_, duration, name, _, _) = upcoming
+            finish = now + duration
+            if finish > max(now, begin):
+                active[index] = name
+                waiting += is_wait(name)
+                heapq.heappush(finishes, (finish, index))
+            upcoming = next(source, None)
+        if now >= begin or active:
+            name = active[next(reversed(active))] if active else None
+            yield max(begin, now), tid, name, bool(waiting)
+    if active:
+        yield end, tid, None, False
+
+
+def phase_deltas(trace, costs, counts, top):
+    entries = []
+    for (tid, name, waiting), values in costs.items():
+        normal, slow = [value / count / 1000 if count else None for value, count in zip(values, counts)]
+        entries.append({"thread": trace.name(tid), "tid": tid, "name": name, "wait": waiting,
+                        "within_ms": normal, "over_ms": slow,
+                        "delta_ms": slow - normal if all(counts) else None})
+    metric = "delta_ms" if all(counts) else "over_ms" if counts[1] else "within_ms"
+    return heapq.nlargest(top, entries, key=lambda item: item[metric])
+
+
+def wait_context(trace, waits, top):
+    return [{"thread": trace.name(tid), "tid": tid, "name": name, "ms": sum(values) / 1000,
+             "gpu_ms": values[0] / 1000, "other_cpu_only_ms": values[1] / 1000,
+             "neither_ms": values[2] / 1000}
+            for (tid, name), values in heapq.nlargest(top, waits.items(), key=lambda item: sum(item[1]))]
+
+
+def concurrency_times(trace, frames, budget, top):
+    begin, end = frames[0][1], frames[-1][2]
+    streams = [exclusive_segments(tid, slices, begin, end) for tid, slices in trace.slices.items()]
+    boundaries = ((start, None, None, frame_duration_ms(start, stop) > budget) for _, start, stop, _ in frames)
+    streams.append(boundaries)
+    streams.append(iter([(end, None, None, False)]))
+    clocks = [0.0, 0.0]
+    context = [0.0, 0.0, 0.0]
+    counts = [0, 0]
+    costs = collections.defaultdict(lambda: [0.0, 0.0])
+    waits = collections.defaultdict(lambda: [0.0, 0.0, 0.0])
+    overlap = collections.Counter()
+    active = {}
+    busy = gpu = 0
+    previous = begin
+    slow = False
+    for now, tid, name, flag in heapq.merge(*streams, key=lambda event: event[0]):
+        span = now - previous
+        if span:
+            clocks[slow] += span
+            context[0 if gpu else 1 if busy else 2] += span
+            overlap[slow, busy, bool(gpu)] += span
+        previous = now
+        if tid is None:
+            if now < end:
+                slow = flag
+                counts[slow] += 1
+            continue
+        if tid in active:
+            label, waiting, device, baseline, prior = active.pop(tid)
+            gpu -= device
+            busy -= not device and not waiting
+            if clocks != baseline:
+                totals = costs[tid, label, waiting]
+                for index in range(2):
+                    totals[index] += clocks[index] - baseline[index]
+                if waiting:
+                    totals = waits[tid, label]
+                    for index in range(3):
+                        totals[index] += context[index] - prior[index]
+        if name is not None:
+            device = trace.name(tid) == "gpu"
+            waiting = flag and not device
+            active[tid] = (name, waiting, device, clocks.copy(), context.copy())
+            gpu += device
+            busy += not device and not waiting
+    return {"concurrency": [{"over": over, "busy_threads": workers, "gpu": device, "ms": span / 1000}
+                            for (over, workers, device), span in sorted(overlap.items())],
+            "phases": phase_deltas(trace, costs, counts, top), "waits": wait_context(trace, waits, top)}
+
+
+def batch_delays(trace, frames, top):
+    recorded = {}
+    batches = {}
+    duplicates = set()
+    starts = [frame[1] for frame in frames]
+    for tid, ts, duration, name, batch in trace.batched:
+        if trace.name(tid) != "gpu":
+            if batch not in recorded or ts + duration > recorded[batch][0]:
+                recorded[batch] = (ts + duration, tid, name, ts)
+        elif name == "batch":
+            if batch in batches:
+                duplicates.add(batch)
+            batches[batch] = (ts, ts + duration)
+    gaps = []
+    negative = []
+    unmatched = 0
+    for batch, (start, end) in batches.items():
+        if batch in duplicates:
+            continue
+        if batch not in recorded:
+            unmatched += 1
+            continue
+        finish, tid, name, begin = recorded[batch]
+        cpu = bisect.bisect_right(starts, finish) - 1
+        gpu = bisect.bisect_right(starts, start) - 1
+        inside = min(cpu, gpu) >= 0 and max(start, finish) < frames[-1][2]
+        row = {"batch": batch, "thread": trace.name(tid), "tid": tid, "name": name,
+               "cpu_end_ms": finish / 1000, "gpu_start_ms": start / 1000,
+               "gap_ms": (start - finish) / 1000, "frame_shift": gpu - cpu if inside else None}
+        if start < finish:
+            row.update(cpu_start_ms=begin / 1000, gpu_end_ms=end / 1000, gpu_finished_before_cpu=end <= begin)
+            negative.append(row)
+        else:
+            gaps.append(row)
+    return {"matched": len(gaps) + len(negative), "gpu_only": unmatched,
+            "cpu_only": len(recorded.keys() - batches.keys()), "ambiguous": len(duplicates),
+            "negative": len(negative), "gpu_finished_before_cpu": sum(row["gpu_finished_before_cpu"] for row in negative),
+            "gaps": heapq.nlargest(top, gaps, key=lambda row: row["gap_ms"]),
+            "negative_gaps": heapq.nsmallest(top, negative, key=lambda row: row["gap_ms"])}
+
+
+def frame_diagnostics(trace, end, budget, top):
+    frames = [frame for frame in trace.frames(end) if frame[2] > frame[1]]
+    if not frames:
+        raise ValueError("--budget-ms needs at least one positive frame interval")
+    return {"budget_ms": budget, "frames": len(frames), **hitch_runs(frames, budget, top),
+            **concurrency_times(trace, frames, budget, top), "batches": batch_delays(trace, frames, top)}
+
+
+def diagnostic_markdown(report):
+    batches = report["batches"]
+    lines = ["", f"## Frame budget of {report['budget_ms']:g} ms",
+             f"{report['over_budget']} of {report['frames']} frames over budget in {report['runs']} runs.",
+             "Only retained slices are measured. Gaps do not establish idle time.", ""]
+    for run in report["hitches"]:
+        lines.append(f"- Presents {markdown_text(run['first'])} to {markdown_text(run['last'])} at {run['at_ms']:.3f} ms "
+                     f"({run['frames']} frames), {run['excess_ms']:.3f} ms over budget, peak {run['peak_ms']:.3f} ms")
+    sections = [
+        ("Exclusive ms per frame", report["phases"],
+         ("thread", "tid", "name", "wait", "within_ms", "over_ms", "delta_ms")),
+        ("Recorded CPU and GPU overlap", report["concurrency"], ("over", "busy_threads", "gpu", "ms")),
+        ("Wait time by concurrent activity (GPU takes priority)", report["waits"],
+         ("thread", "tid", "name", "ms", "gpu_ms", "other_cpu_only_ms", "neither_ms")),
+        ("Nonnegative gaps from last tagged CPU slice end to GPU batch start", batches["gaps"],
+         ("batch", "thread", "tid", "name", "cpu_end_ms", "gpu_start_ms", "gap_ms", "frame_shift")),
+        ("Negative gaps by magnitude (check CPU tags)", batches["negative_gaps"],
+         ("batch", "thread", "tid", "name", "cpu_start_ms", "cpu_end_ms", "gpu_start_ms", "gpu_end_ms",
+          "gap_ms", "frame_shift", "gpu_finished_before_cpu"))]
+    for title, rows, fields in sections:
+        lines.extend(["", f"### {title}", ""])
+        if rows is batches["gaps"]:
+            lines.extend([f"Matched IDs: {batches['matched']}. Negative gaps: {batches['negative']}. "
+                          f"CPU-only IDs: {batches['cpu_only']}. Unique GPU-only IDs: {batches['gpu_only']}. "
+                          f"Duplicate GPU IDs: {batches['ambiguous']}.",
+                          "CPU tags can persist across scopes. Gaps do not measure submission latency.", ""])
+        if rows is batches["negative_gaps"]:
+            lines.extend(["The GPU started before the last tagged CPU slice ended. "
+                          f"In {batches['gpu_finished_before_cpu']} of {batches['negative']} cases the GPU had "
+                          "already finished when that slice began.", ""])
+        if rows:
+            lines.extend(["| " + " | ".join(field.replace("_", " ") for field in fields) + " |",
+                          "|" + "---|" * len(fields)])
+            for row in rows:
+                values = [json.dumps(row[field], ensure_ascii=False) if field == "batch" else row[field]
+                          for field in fields]
+                lines.append("| " + " | ".join("-" if value is None else f"{value:.3f}" if isinstance(value, float)
+                                               else table_cell(value) for value in values) + " |")
+        else:
+            lines.append("No rows to display.")
     return "\n".join(lines) + "\n"
 
 
@@ -912,8 +1225,11 @@ def main(arguments=None):
     parser.add_argument("--frames", type=nonnegative_integer, default=5, help="slowest frames to list (default 5)")
     parser.add_argument("--top", type=nonnegative_integer, default=10, help="entries per list (default 10)")
     parser.add_argument("--json", action="store_true", help="print the digest as JSON")
+    parser.add_argument("--budget-ms", type=positive_budget, help="analyse frame overruns, exclusive costs, overlap, waits and batch gaps")
     options = parser.parse_args(arguments)
     interval_input = options.trace.lower().endswith(".jsonl")
+    if options.budget_ms is not None and interval_input:
+        parser.error("--budget-ms requires an event trace")
     if options.summary and interval_input:
         parser.error("--summary requires an event trace, not interval summaries")
     if options.summary:
@@ -951,7 +1267,12 @@ def main(arguments=None):
         result = digest(trace, summary, stacks, options.frames, options.top)
         if options.thread:
             result["thread_filter"] = sorted(set(options.thread))
+        if options.budget_ms is not None:
+            end = trace.summary_end(summary)
+            result["diagnostics"] = frame_diagnostics(trace, end, options.budget_ms, options.top)
         output = json.dumps(result, indent=1) + "\n" if options.json else markdown(result)
+        if not options.json and "diagnostics" in result:
+            output += diagnostic_markdown(result["diagnostics"])
     except KeyError as error:
         parser.exit(2, f"FAIL: the summary line has no {error} field\n")
     sys.stdout.write(output)

@@ -10,6 +10,7 @@
 #include "prx/libkernel/Apr/include/AprCommandBuffer.hpp"
 #include "prx/libkernel/Time/include/Time.hpp"
 #include "prx/libc/include/GuestHeap.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -18,6 +19,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -176,22 +178,22 @@ static void* OriginalBufferBase(const Apr::CommandBufferObject* buffer, void* ba
     return base;
 }
 
-static int Append(Apr::CommandBufferObject* buffer, const void* command, uint32_t bytes) {
+static int Append(Apr::CommandBufferObject* buffer, const void* command, uint32_t bytes, std::uint16_t clearFlags = 0) {
     if (!buffer->base) return SCE_KERNEL_ERROR_EPERM;
     const int capacity = EnsureCommandCapacity(buffer, bytes);
     if (capacity != 0) return capacity;
     std::memcpy(buffer->base + buffer->offset, command, bytes);
     buffer->offset += bytes;
     ++buffer->numCommands;
-    buffer->recording |= Apr::HostEncoded;
+    buffer->recording = static_cast<std::uint16_t>((buffer->recording | Apr::HostEncoded) & ~clearFlags);
     return 0;
 }
 
 template<class TCommand>
-static int AppendCommand(Apr::CommandBufferObject* buffer, Apr::Opcode opcode, TCommand command) {
+static int AppendCommand(Apr::CommandBufferObject* buffer, Apr::Opcode opcode, TCommand command, std::uint16_t clearFlags = 0) {
     if (!buffer) return static_cast<int>(0x80020016);
     command.header = {opcode, sizeof(command)};
-    return Append(buffer, &command, sizeof(command));
+    return Append(buffer, &command, sizeof(command), clearFlags);
 }
 
 static bool ValidCounter(std::uint32_t counter) {
@@ -245,6 +247,22 @@ static int AppendRead(Apr::CommandBufferObject* buffer, Apr::Opcode opcode, std:
 
 static std::uint64_t NopBytes(std::uint32_t dwords) {
     return std::uint64_t{dwords} * 4u;
+}
+
+static bool UsableObject(Apr::CommandBufferObject* buffer) {
+    Apr::CommandBufferObject local{};
+    return CopyGuestIn(local, buffer) && GuestWritable_nid_no_patch(buffer, sizeof(local));
+}
+
+static void RequireWritableObject(Apr::CommandBufferObject* buffer, std::optional<GuestArena::HostWrite>& guard, const char* function) {
+    if (UsableObject(buffer)) return;
+    guard.emplace(buffer, sizeof(Apr::CommandBufferObject));
+    if (!guard->Open() || !UsableObject(buffer)) GuestFault_nid_no_patch(function);
+}
+
+static void LoadConstructibleCommandBuffer(Apr::CommandBufferObject* buffer, Apr::CommandBufferObject& local, const char* function) {
+    if (!CopyGuestIn(local, buffer) || !GuestWritable_nid_no_patch(buffer, sizeof(local))) GuestFault_nid_no_patch(function);
+    if (ReleaseExpandedCommandBuffer(buffer) && !CopyGuestIn(local, buffer)) GuestFault_nid_no_patch(function);
 }
 
 static int AppendNop(Apr::CommandBufferObject& buffer, std::uint32_t header, const std::uint32_t* data) {
@@ -444,9 +462,11 @@ std::uint64_t APS5_VABI sceAmprMeasureCommandSizeWriteKernelEventQueueOnCompleti
 
 int APS5_VABI sceAmprAprCommandBufferConstructor(Apr::CommandBufferObject* buffer, uint64_t* gatherState, uint64_t* scatterState) {
     if (!buffer || !gatherState || !scatterState) return SCE_KERNEL_ERROR_EINVAL;
-    ReleaseExpandedCommandBuffer(buffer);
-    buffer->type = Apr::BufferType::Apr;
-    buffer->recording &= static_cast<std::uint16_t>(~Apr::HostEncoded);
+    Apr::CommandBufferObject local{};
+    LoadConstructibleCommandBuffer(buffer, local, __func__);
+    local.type = Apr::BufferType::Apr;
+    local.recording &= static_cast<std::uint16_t>(~Apr::HostEncoded);
+    if (!CopyGuestOut(buffer, local)) GuestFault_nid_no_patch(__func__);
     const std::uint64_t zero = 0;
     if (!CopyGuestOut(gatherState, zero) || !CopyGuestOut(scatterState, zero)) return SCE_KERNEL_ERROR_EFAULT;
     return 0;
@@ -469,10 +489,12 @@ int APS5_VABI sceAmprAprCommandBufferMapDirectBegin(Apr::CommandBufferObject* bu
 
 int APS5_VABI sceAmprAprCommandBufferMapEnd(Apr::CommandBufferObject* buffer) {
     if (!buffer) return SCE_KERNEL_ERROR_EINVAL;
-    if (!InMap(buffer)) return SCE_KERNEL_ERROR_EPERM;
-    const int result = AppendCommand(buffer, Apr::Opcode::MapEnd, Apr::MapEndCommand{});
-    if (result == 0) buffer->recording &= static_cast<std::uint16_t>(~Apr::MapActive);
-    return result;
+    Apr::CommandBufferObject local{};
+    if (!CopyGuestIn(local, buffer)) GuestFault_nid_no_patch(__func__);
+    if ((local.recording & Apr::MapActive) == 0u) return SCE_KERNEL_ERROR_EPERM;
+    if (!local.base) return SCE_KERNEL_ERROR_EPERM;
+    if (!GuestWritable_nid_no_patch(buffer, sizeof(local))) GuestFault_nid_no_patch(__func__);
+    return AppendCommand(buffer, Apr::Opcode::MapEnd, Apr::MapEndCommand{}, Apr::MapActive);
 }
 
 int APS5_VABI sceAmprAprCommandBufferReadFile(Apr::CommandBufferObject* buffer, uint64_t* gatherState, uint64_t* scatterState, uint32_t fileId, void* destination, uint64_t size, uint64_t offset) {
@@ -489,10 +511,10 @@ int APS5_VABI sceAmprAprCommandBufferReadFile(Apr::CommandBufferObject* buffer, 
         return reinterpret_cast<void*>(reinterpret_cast<std::uintptr_t>(buffer) + member);
     };
     const auto load = [&](auto& value, std::size_t member) {
-        if (!GuestCopyIn_nid_no_patch(&value, field(member), sizeof(value))) NotImplemented_nid_no_patch(function);
+        if (!GuestCopyIn_nid_no_patch(&value, field(member), sizeof(value))) GuestFault_nid_no_patch(function);
     };
     const auto store = [&](const auto& value, std::size_t member) {
-        if (!GuestCopyOut_nid_no_patch(field(member), &value, sizeof(value))) NotImplemented_nid_no_patch(function);
+        if (!GuestCopyOut_nid_no_patch(field(member), &value, sizeof(value))) GuestFault_nid_no_patch(function);
     };
     std::uintptr_t base;
     load(base, offsetof(Apr::CommandBufferObject, base));
@@ -523,7 +545,7 @@ int APS5_VABI sceAmprAprCommandBufferReadFile(Apr::CommandBufferObject* buffer, 
         (static_cast<std::uint32_t>(offset) & 0xfffc0000u) | static_cast<std::uint32_t>(address >> 32u),
         static_cast<std::uint32_t>(offset >> 32u)
     };
-    if (!GuestCopyOut_nid_no_patch(reinterpret_cast<void*>(base + current), command.data(), bytes)) NotImplemented_nid_no_patch(function);
+    if (!GuestCopyOut_nid_no_patch(reinterpret_cast<void*>(base + current), command.data(), bytes)) GuestFault_nid_no_patch(function);
     load(count, offsetof(Apr::CommandBufferObject, numCommands));
     store(count + 1u, offsetof(Apr::CommandBufferObject, numCommands));
     store(current + bytes, offsetof(Apr::CommandBufferObject, offset));
@@ -537,7 +559,12 @@ int APS5_VABI sceAmprAprCommandBufferReadFileGather(Apr::CommandBufferObject* bu
     (void)mapState;
     (void)scatterGatherState;
     if (!ValidReadLength(size) || !ValidReadOffset(offset)) return SCE_KERNEL_ERROR_EINVAL;
-    if (!buffer || (buffer->recording & Apr::ScatterGatherValid) == 0u) return SCE_KERNEL_ERROR_EINVAL;
+    if (!buffer) return SCE_KERNEL_ERROR_EINVAL;
+    Apr::CommandBufferObject local{};
+    if (!CopyGuestIn(local, buffer)) GuestFault_nid_no_patch(__func__);
+    if ((local.recording & Apr::ScatterGatherValid) == 0u) return SCE_KERNEL_ERROR_EINVAL;
+    if (!local.base) return SCE_KERNEL_ERROR_EPERM;
+    if (!GuestWritable_nid_no_patch(buffer, sizeof(local))) GuestFault_nid_no_patch(__func__);
     const Apr::CompactReadFileGatherCommand command{
         static_cast<std::uint32_t>(Apr::Opcode::CompactReadFileGather) | static_cast<std::uint32_t>(offset >> 32u) << 8u,
         static_cast<std::uint32_t>(size - 1u), static_cast<std::uint32_t>(offset)};
@@ -559,9 +586,12 @@ int APS5_VABI sceAmprAprCommandBufferReadFileScatter(Apr::CommandBufferObject* b
 }
 
 int APS5_VABI sceAmprAprCommandBufferResetGatherScatterState(Apr::CommandBufferObject* buffer) {
-    const int result = AppendCommand(buffer, Apr::Opcode::ResetGatherScatterState, Apr::ResetGatherScatterStateCommand{});
-    if (result == 0) buffer->recording &= static_cast<std::uint16_t>(~Apr::ScatterGatherValid);
-    return result;
+    if (!buffer) return SCE_KERNEL_ERROR_EINVAL;
+    Apr::CommandBufferObject local{};
+    if (!CopyGuestIn(local, buffer)) GuestFault_nid_no_patch(__func__);
+    if (!local.base) return SCE_KERNEL_ERROR_EPERM;
+    if (!GuestWritable_nid_no_patch(buffer, sizeof(local))) GuestFault_nid_no_patch(__func__);
+    return AppendCommand(buffer, Apr::Opcode::ResetGatherScatterState, Apr::ResetGatherScatterStateCommand{}, Apr::ScatterGatherValid);
 }
 
 void* APS5_VABI sceAmprCommandBufferClearBuffer(Apr::CommandBufferObject* buffer) {
@@ -604,7 +634,8 @@ int APS5_VABI sceAmprCommandBufferConstructMarker(Apr::CommandBufferObject* buff
 }
 
 int APS5_VABI sceAmprCommandBufferConstructNop(Apr::CommandBufferObject* buffer, std::int16_t type, const void* payload, std::uint32_t payloadBytes, const std::uint32_t* word) {
-    if (!buffer) return SCE_KERNEL_ERROR_EINVAL;
+    std::optional<GuestArena::HostWrite> objectGuard;
+    RequireWritableObject(buffer, objectGuard, __func__);
     if (!buffer->base) return SCE_KERNEL_ERROR_EPERM;
     if (payloadBytes > (word ? 56u : 60u)) return SCE_KERNEL_ERROR_EINVAL;
     if (payloadBytes != 0u && !payload) throw std::invalid_argument("sceAmprCommandBufferConstructNop: null payload");
@@ -670,14 +701,16 @@ uint32_t APS5_VABI sceAmprCommandBufferGetType(const Apr::CommandBufferObject* b
 }
 
 int APS5_VABI sceAmprCommandBufferNop(Apr::CommandBufferObject* buffer, std::uint32_t dwords) {
-    if (!buffer) return SCE_KERNEL_ERROR_EINVAL;
+    std::optional<GuestArena::HostWrite> objectGuard;
+    RequireWritableObject(buffer, objectGuard, __func__);
     if (!buffer->base) return SCE_KERNEL_ERROR_EPERM;
     if (dwords == 0u || dwords > 16u) return SCE_KERNEL_ERROR_EINVAL;
     return AppendNop(*buffer, Apr::NopHeader(dwords - 1u), nullptr);
 }
 
 int APS5_VABI sceAmprCommandBufferNopWithData(Apr::CommandBufferObject* buffer, std::uint32_t dwords, const std::uint32_t* data) {
-    if (!buffer) return SCE_KERNEL_ERROR_EINVAL;
+    std::optional<GuestArena::HostWrite> objectGuard;
+    RequireWritableObject(buffer, objectGuard, __func__);
     if (!buffer->base) return SCE_KERNEL_ERROR_EPERM;
     if (dwords > 15u) return SCE_KERNEL_ERROR_EINVAL;
     return AppendNop(*buffer, Apr::NopHeader(dwords), data);
@@ -892,8 +925,10 @@ std::uint64_t APS5_VABI sceAmprMeasureCommandSizeWriteKernelEventQueue_04_00(std
 
 int APS5_VABI sceAmprAmmCommandBufferConstructor(Apr::CommandBufferObject* buffer) {
     if (!buffer) return SCE_KERNEL_ERROR_EINVAL;
-    ReleaseExpandedCommandBuffer(buffer);
-    buffer->recording &= static_cast<std::uint16_t>(~Apr::HostEncoded);
+    Apr::CommandBufferObject local{};
+    LoadConstructibleCommandBuffer(buffer, local, __func__);
+    local.recording &= static_cast<std::uint16_t>(~Apr::HostEncoded);
+    if (!CopyGuestOut(buffer, local)) GuestFault_nid_no_patch(__func__);
     return 0;
 }
 
@@ -922,9 +957,12 @@ int APS5_VABI sceAmprAmmCommandBufferMapDirectWithGpuMaskId(Apr::CommandBufferOb
 
 int APS5_VABI sceAmprAmmCommandBufferUnmap(Apr::CommandBufferObject* buffer, std::uint64_t address, std::uint64_t size) {
     if (!buffer) return SCE_KERNEL_ERROR_EINVAL;
-    if (!buffer->base) return SCE_KERNEL_ERROR_EPERM;
+    Apr::CommandBufferObject local{};
+    if (!CopyGuestIn(local, buffer)) GuestFault_nid_no_patch(__func__);
+    if (!local.base) return SCE_KERNEL_ERROR_EPERM;
     const auto command = Apr::EncodeAmmUnmap(address, size);
     if (!command) return SCE_KERNEL_ERROR_EINVAL;
+    if (!GuestWritable_nid_no_patch(buffer, sizeof(local))) GuestFault_nid_no_patch(__func__);
     return AppendAmm(buffer, &*command, sizeof(*command));
 }
 
@@ -1042,16 +1080,22 @@ int APS5_VABI sceAmprAmmCommandBufferAllocatePaForPrt(Apr::CommandBufferObject* 
 
 int APS5_VABI sceAmprAmmCommandBufferRemapIntoPrt(Apr::CommandBufferObject* buffer, std::uint64_t address, std::uint64_t source, std::uint64_t size, std::int32_t protection, std::uint32_t opcode) {
     if (!buffer) return SCE_KERNEL_ERROR_EINVAL;
-    if (!buffer->base) return SCE_KERNEL_ERROR_EPERM;
+    Apr::CommandBufferObject local{};
+    if (!CopyGuestIn(local, buffer)) GuestFault_nid_no_patch(__func__);
+    if (!local.base) return SCE_KERNEL_ERROR_EPERM;
     if (!ValidRemap(address, source, size, protection)) return SCE_KERNEL_ERROR_EINVAL;
+    if (!GuestWritable_nid_no_patch(buffer, sizeof(local))) GuestFault_nid_no_patch(__func__);
     const Apr::AmmRemapCommand command{{Apr::Opcode::AmmRemapIntoPrt, sizeof(command)}, address, source, size, protection, static_cast<std::int32_t>(opcode ? opcode : 1011u)};
     return AppendAmm(buffer, &command, sizeof(command));
 }
 
 int APS5_VABI sceAmprAmmCommandBufferUnmapToPrt(Apr::CommandBufferObject* buffer, std::uint64_t address, std::uint64_t size) {
     if (!buffer) return SCE_KERNEL_ERROR_EINVAL;
-    if (!buffer->base) return SCE_KERNEL_ERROR_EPERM;
+    Apr::CommandBufferObject local{};
+    if (!CopyGuestIn(local, buffer)) GuestFault_nid_no_patch(__func__);
+    if (!local.base) return SCE_KERNEL_ERROR_EPERM;
     if (!ValidMapRange(address, size)) return SCE_KERNEL_ERROR_EINVAL;
+    if (!GuestWritable_nid_no_patch(buffer, sizeof(local))) GuestFault_nid_no_patch(__func__);
     const Apr::AmmUnmapCommand command{{Apr::Opcode::AmmUnmapToPrt, sizeof(command)}, address, size};
     return AppendAmm(buffer, &command, sizeof(command));
 }

@@ -1,12 +1,26 @@
+import os
+import subprocess
+import tempfile
 import sys
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import check_test_registration
 
 
 class CheckTestRegistrationTests(unittest.TestCase):
+    def test_cache_decode_errors_name_the_cache(self):
+        with tempfile.TemporaryDirectory() as directory:
+            cache = Path(directory) / "CMakeCache.txt"
+            cache.write_bytes(b"\xff\xfe")
+            for function in (check_test_registration.ninja, check_test_registration.skipped_libraries,
+                             check_test_registration.source_directory):
+                with self.subTest(function=function.__name__), self.assertRaises(ValueError) as caught:
+                    function(directory)
+                self.assertIn(str(cache), str(caught.exception))
+
     def test_cpp_source_blanks_comments_and_keeps_line_breaks(self):
         text = "int a; // note\n/* block */ int b;\n"
         masked = check_test_registration.cpp_source(text)
@@ -139,6 +153,173 @@ class CheckTestRegistrationTests(unittest.TestCase):
             "        run: python3 tools/test_disabled.py\n"
         )
         self.assertEqual(list(check_test_registration.workflow_run_lines(content)), ["python3 tools/test_truthy.py"])
+    def test_unittest_classes_reads_local_test_methods(self):
+        suites = self._classes(
+            "import unittest\n"
+            "class Sample(unittest.TestCase):\n"
+            "    def test_one(self):\n        pass\n"
+            "    def helper(self):\n        pass\n"
+            "class Helper:\n"
+            "    def test_thing(self):\n        pass\n"
+        )
+        self.assertEqual(suites, {"Sample": {"test_one"}})
+
+    def test_unittest_classes_collects_methods_from_a_local_base(self):
+        suites = self._classes(
+            "import unittest\n"
+            "class Base(unittest.TestCase):\n"
+            "    def test_shared(self):\n        pass\n"
+            "class Derived(Base):\n"
+            "    def test_own(self):\n        pass\n"
+        )
+        self.assertEqual(suites["Base"], {"test_shared"})
+        self.assertEqual(suites["Derived"], {"test_shared", "test_own"})
+
+    def test_unittest_classes_reports_an_imported_base_as_unresolved(self):
+        suites = self._classes(
+            "from helpers import SharedTestCase\n"
+            "class Sample(SharedTestCase):\n"
+            "    def test_one(self):\n        pass\n"
+        )
+        self.assertEqual(suites, {"Sample": None})
+
+    def test_unittest_classes_accepts_only_known_class_decorators(self):
+        self.assertEqual(self._classes(
+            "import unittest\n"
+            "def enrich(cls):\n    return cls\n"
+            "@enrich\n"
+            "class Sample(unittest.TestCase):\n"
+            "    def test_one(self):\n        pass\n"
+        ), {"Sample": None})
+        self.assertEqual(self._classes(
+            "import unittest\n"
+            "@unittest.skip('later')\n"
+            "class Sample(unittest.TestCase):\n"
+            "    def test_one(self):\n        pass\n"
+        ), {"Sample": {"test_one"}})
+
+    def test_unittest_classes_resolves_metaclass_type_only_when_it_is_the_builtin(self):
+        self.assertEqual(self._classes(
+            "import unittest\n"
+            "class Sample(unittest.TestCase, metaclass=type):\n"
+            "    def test_one(self):\n        pass\n"
+        ), {"Sample": {"test_one"}})
+        self.assertEqual(self._classes(
+            "import unittest\n"
+            "def build():\n    return object\n"
+            "type = build()\n"
+            "class Sample(unittest.TestCase, metaclass=type):\n"
+            "    def test_one(self):\n        pass\n"
+        ), {"Sample": None})
+
+    def test_unittest_classes_treats_a_base_init_subclass_as_unresolved(self):
+        self.assertEqual(self._classes(
+            "import unittest\n"
+            "class Sample(unittest.TestCase):\n"
+            "    def __init_subclass__(cls):\n        pass\n"
+            "    def test_one(self):\n        pass\n"
+        ), {"Sample": {"test_one"}})
+        inherited = self._classes(
+            "import unittest\n"
+            "class Base(unittest.TestCase):\n"
+            "    def __init_subclass__(cls):\n        pass\n"
+            "    def test_shared(self):\n        pass\n"
+            "class Derived(Base):\n"
+            "    def test_own(self):\n        pass\n"
+        )
+        self.assertEqual(inherited["Base"], {"test_shared"})
+        self.assertIsNone(inherited["Derived"])
+
+    def test_unittest_classes_omits_a_class_without_test_methods(self):
+        suites = self._classes(
+            "import unittest\n"
+            "class Sample(unittest.TestCase):\n"
+            "    def helper(self):\n        pass\n"
+        )
+        self.assertEqual(suites, {})
+
+    def test_unrun_scripts_match_a_whole_path_and_a_trailing_suffix_only(self):
+        files = ["tools/tests/test_a.py", "tools/tests/helper.py", "core/libs/tests/GuestThing.cpp"]
+        scripts, unrun = check_test_registration._unrun_scripts_from(files, ["test_a.py"])
+        self.assertEqual(scripts, ["tools/tests/test_a.py"])
+        self.assertEqual(unrun, [])
+        self.assertEqual(check_test_registration._unrun_scripts_from(files, ["tools/tests/test_a.py"])[1], [])
+        self.assertEqual(check_test_registration._unrun_scripts_from(files, [])[1], ["tools/tests/test_a.py"])
+        self.assertEqual(check_test_registration._unrun_scripts_from(files, ["other/tests/test_a.py"])[1],
+                         ["tools/tests/test_a.py"])
+        boundary = ["tools/tests/test_a.py", "tools/mytests/test_a.py"]
+        self.assertEqual(check_test_registration._unrun_scripts_from(boundary, ["tests/test_a.py"])[1],
+                         ["tools/mytests/test_a.py"])
+
+    def _classes(self, source):
+        import tempfile
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "test_sample.py"
+            path.write_text(source, encoding="utf-8")
+            return check_test_registration.unittest_classes(path)
+
+
+class ClosedPipeTests(unittest.TestCase):
+    def test_closed_output_pipe_keeps_the_exit_status_without_a_traceback(self):
+        root = Path(__file__).resolve().parents[2]
+        tool = root / "tools" / "check_test_registration.py"
+        for options in (["--scripts"], ["--scripts", "--json"]):
+            with self.subTest(options=options):
+                read_fd, write_fd = os.pipe()
+                os.close(read_fd)
+                try:
+                    result = subprocess.run([sys.executable, str(tool), *options], cwd=root,
+                                            stdout=write_fd, stderr=subprocess.PIPE)
+                finally:
+                    os.close(write_fd)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stderr, b"")
+
+    def test_write_stdout_ignores_absent_stdout(self):
+        original = check_test_registration.sys.stdout
+        try:
+            check_test_registration.sys.stdout = None
+            check_test_registration.write_stdout("output")
+        finally:
+            check_test_registration.sys.stdout = original
+
+    def test_write_stdout_discards_pending_output_when_the_null_device_open_fails(self):
+        class BrokenPipe:
+            def write(self, text):
+                raise BrokenPipeError(32, "broken pipe")
+
+        original = check_test_registration.sys.stdout
+        try:
+            broken = BrokenPipe()
+            check_test_registration.sys.stdout = broken
+            with patch.object(check_test_registration.os, "open", side_effect=OSError(24, "too many open files")):
+                check_test_registration.write_stdout("output")
+            self.assertIsNot(check_test_registration.sys.stdout, broken)
+            check_test_registration.sys.stdout.flush()
+        finally:
+            check_test_registration.sys.stdout = original
+
+    def test_write_stdout_discards_pending_output_when_the_redirect_fails(self):
+        class BrokenPipe:
+            def write(self, text):
+                raise BrokenPipeError(32, "broken pipe")
+
+            def fileno(self):
+                return 1
+
+        original = check_test_registration.sys.stdout
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        try:
+            broken = BrokenPipe()
+            check_test_registration.sys.stdout = broken
+            with patch.object(check_test_registration.os, "open", return_value=devnull), \
+                    patch.object(check_test_registration.os, "dup2", side_effect=OSError(22, "invalid argument")) as dup2:
+                check_test_registration.write_stdout("output")
+            dup2.assert_called_once_with(devnull, 1)
+            self.assertIsNot(check_test_registration.sys.stdout, broken)
+            check_test_registration.sys.stdout.flush()
+        finally:
+            check_test_registration.sys.stdout = original
 
 
 if __name__ == "__main__":

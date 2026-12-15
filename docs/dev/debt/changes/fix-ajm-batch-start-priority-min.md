@@ -1,0 +1,4 @@
+# libSceAjm.native
+
+## change [sceAjmBatchStart](../../../core/libs/prx/libSceAjm.native/src/Ajm.cpp)
+- [sceAjmBatchStart](../../../core/libs/prx/libSceAjm.native/src/Ajm.cpp) - accepts priorities 10 to 100 for a valid non-empty batch and returns 0x8093000E ("priority is invalid") outside that range, leaving AjmBatchError zeroed; an empty batch returns 0x80930005 first. Firmware 13.590.001 in a payload process accepted 20 to 100 and returned 0x8093000E for 0 to 19, but retail PS5 titles using FMOD/Unity (Eternights PPSA08270 `libfmod.prx` at 0xf92c9 and `eboot.bin` at 0x189ca24, Anger Foot PPSA29043, Cocoon PPSA08766, Tevi PPSA21112, Soul Hackers 2 PPSA03743, SAMURAI MAIDEN PPSA04132, Love is all around PPSA22999/PPSA31909) hardcode priority 10 (`0xa`) and abort ATRAC9 decoding on 0x8093000E. Exact game-vs-payload priority lower bound, context-vs-priority check order, and malformed batch handling remain unverified on console.

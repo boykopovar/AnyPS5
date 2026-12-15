@@ -108,7 +108,7 @@ std::vector<std::uint32_t> SpirvModule::Finalize() const {
     module.insert(module.end(), entryPoints.begin(), entryPoints.end());
     module.insert(module.end(), executionModes.begin(), executionModes.end());
     const auto appendKept = [&](const std::vector<std::uint32_t>& section, std::initializer_list<std::uint32_t> opcodes) {
-        if (droppedTargets.empty()) {
+        if (droppedTargets.Empty()) {
             module.insert(module.end(), section.begin(), section.end());
             return;
         }
@@ -116,7 +116,7 @@ std::vector<std::uint32_t> SpirvModule::Finalize() const {
             const auto count = section[offset] >> spv::WordCountShift;
             if (count == 0u || count > section.size() - offset) throw std::runtime_error("SpirvModule malformed debug or annotation instruction");
             const auto opcode = section[offset] & spv::OpCodeMask;
-            const bool dropped = count >= 2u && std::ranges::find(opcodes, opcode) != opcodes.end() && droppedTargets.contains(section[offset + 1u]);
+            const bool dropped = count >= 2u && std::ranges::find(opcodes, opcode) != opcodes.end() && droppedTargets.Contains(section[offset + 1u]);
             if (!dropped) module.insert(module.end(), section.begin() + static_cast<std::ptrdiff_t>(offset), section.begin() + static_cast<std::ptrdiff_t>(offset + count));
             offset += count;
         }
@@ -151,12 +151,13 @@ void SpirvModule::BeginCapture() {
     capturing = true;
 }
 
-std::vector<std::uint32_t> SpirvModule::EndCapture() {
+void SpirvModule::EndCapture(std::vector<std::uint32_t>& words) {
     if (!capturing) throw std::runtime_error("SpirvModule::EndCapture without a capture");
     std::swap(functionInstructions, capturedInstructions);
     std::swap(ballots, capturedBallots);
     capturing = false;
-    return std::move(capturedInstructions);
+    words.clear();
+    std::swap(words, capturedInstructions);
 }
 
 void SpirvModule::AppendCaptured(std::span<const std::uint32_t> words) {
@@ -192,6 +193,8 @@ void SpirvModule::indexResults() const {
             break;
         }
     }
+    resultIndex.moduleScope.resize(nextId);
+    resultIndex.functionTypes.resize(nextId);
     for (std::size_t index = 0; index < sections.size(); ++index) {
         const auto& section = *sections[index];
         const bool function = index >= 4u;
@@ -202,38 +205,31 @@ void SpirvModule::indexResults() const {
             if (count == 0u || count > section.size() - offset) throw std::runtime_error("SpirvModule malformed instruction while indexing results");
             const auto opcode = static_cast<spv::Op>(section[offset] & spv::OpCodeMask);
             if (function) {
-                if (opcode == spv::OpFunction && count >= 3u) resultIndex.moduleScope.insert(section[offset + 2u]);
-                if (entry && opcode == spv::OpLabel && count >= 2u) resultIndex.functionLabels.insert(section[offset + 1u]);
+                if (opcode == spv::OpFunction && count >= 3u) resultIndex.moduleScope.at(section[offset + 2u]) = true;
                 bool hasResult = false;
                 bool hasType = false;
                 spv::HasResultAndType(opcode, &hasResult, &hasType);
-                if (entry && hasResult && hasType && count >= 3u) resultIndex.functionTypes.emplace(section[offset + 2u], section[offset + 1u]);
+                if (entry && hasResult && hasType && count >= 3u) resultIndex.functionTypes.at(section[offset + 2u]) = section[offset + 1u];
             } else {
                 bool hasResult = false;
                 bool hasType = false;
                 spv::HasResultAndType(opcode, &hasResult, &hasType);
-                if (hasResult && count > (hasType ? 2u : 1u)) resultIndex.moduleScope.insert(section[offset + (hasType ? 2u : 1u)]);
+                if (hasResult && count > (hasType ? 2u : 1u)) resultIndex.moduleScope.at(section[offset + (hasType ? 2u : 1u)]) = true;
             }
             offset += count;
         }
     }
 }
 
-const std::unordered_set<std::uint32_t>& SpirvModule::ModuleScopeResults() const {
+const std::vector<bool>& SpirvModule::ModuleScopeResults() const {
     indexResults();
     return resultIndex.moduleScope;
 }
 
 std::optional<std::uint32_t> SpirvModule::FunctionResultType(std::uint32_t id) const {
     indexResults();
-    const auto found = resultIndex.functionTypes.find(id);
-    if (found == resultIndex.functionTypes.end()) return std::nullopt;
-    return found->second;
-}
-
-bool SpirvModule::FunctionLabel(std::uint32_t id) const {
-    indexResults();
-    return resultIndex.functionLabels.contains(id);
+    const auto type = resultIndex.functionTypes.at(id);
+    return type != 0u ? std::optional(type) : std::nullopt;
 }
 
 bool SpirvModule::computeValueType(std::uint32_t type) const {
@@ -268,9 +264,9 @@ bool SpirvModule::computeValueType(std::uint32_t type) const {
 }
 
 bool SpirvModule::ValueType(std::uint32_t type) const {
-    if (const auto found = resultIndex.valueTypes.find(type); found != resultIndex.valueTypes.end()) return found->second;
+    if (const auto* found = resultIndex.valueTypes.Find(type)) return *found;
     const bool value = computeValueType(type);
-    resultIndex.valueTypes.emplace(type, value);
+    resultIndex.valueTypes.Emplace(type, value);
     return value;
 }
 
@@ -278,51 +274,65 @@ void SpirvModule::indexAnnotations() const {
     if (resultIndex.annotationsScanned > annotations.size()) {
         resultIndex.annotationsScanned = 0;
         resultIndex.decorations.clear();
-        resultIndex.decorationWords.clear();
+        resultIndex.lastDecoration.Clear();
     }
     while (resultIndex.annotationsScanned < annotations.size()) {
         const auto offset = resultIndex.annotationsScanned;
         const auto count = annotations[offset] >> spv::WordCountShift;
         if (count == 0u || count > annotations.size() - offset) throw std::runtime_error("SpirvModule malformed annotation");
         const auto opcode = annotations[offset] & spv::OpCodeMask;
-        if (opcode == spv::OpDecorate && count >= 3u && !droppedTargets.contains(annotations[offset + 1u])) resultIndex.decorations[annotations[offset + 1u]].push_back(annotations[offset + 2u]);
-        if ((opcode == spv::OpDecorate || opcode == spv::OpDecorateId || opcode == spv::OpDecorateString) && count >= 3u && !droppedTargets.contains(annotations[offset + 1u])) {
-            std::vector<std::uint32_t> words{opcode};
-            words.insert(words.end(), annotations.begin() + static_cast<std::ptrdiff_t>(offset + 2u), annotations.begin() + static_cast<std::ptrdiff_t>(offset + count));
-            resultIndex.decorationWords[annotations[offset + 1u]].push_back(std::move(words));
+        if ((opcode == spv::OpDecorate || opcode == spv::OpDecorateId || opcode == spv::OpDecorateString) && count >= 3u) {
+            const auto target = annotations[offset + 1u];
+            const auto* previous = resultIndex.lastDecoration.Find(target);
+            resultIndex.decorations.push_back({offset, previous != nullptr ? *previous : 0u});
+            resultIndex.lastDecoration.Set(target, resultIndex.decorations.size());
         }
         resultIndex.annotationsScanned += count;
     }
 }
 
-std::vector<std::uint32_t> SpirvModule::DecorationKey(std::uint32_t target) const {
+template<typename TVisitor>
+void SpirvModule::visitDecorations(std::uint32_t target, const TVisitor& visit) const {
     indexAnnotations();
-    const auto found = resultIndex.decorationWords.find(target);
-    if (found == resultIndex.decorationWords.end()) return {};
-    auto sorted = found->second;
-    std::ranges::sort(sorted);
-    sorted.erase(std::unique(sorted.begin(), sorted.end()), sorted.end());
-    std::vector<std::uint32_t> key;
-    for (const auto& words : sorted) {
-        key.push_back(static_cast<std::uint32_t>(words.size()));
+    if (droppedTargets.Contains(target)) return;
+    const auto* last = resultIndex.lastDecoration.Find(target);
+    for (auto next = last != nullptr ? *last : std::size_t{0}; next != 0u; next = resultIndex.decorations[next - 1u].previous) visit(resultIndex.decorations[next - 1u].offset);
+}
+
+void SpirvModule::AppendDecorationKey(std::uint32_t target, std::vector<std::uint32_t>& key) const {
+    auto& offsets = resultIndex.keyOffsets;
+    offsets.clear();
+    visitDecorations(target, [&](std::size_t offset) { offsets.push_back(offset); });
+    const auto opcode = [&](std::size_t offset) { return annotations[offset] & spv::OpCodeMask; };
+    const auto operands = [&](std::size_t offset) { return std::span<const std::uint32_t>(annotations).subspan(offset + 2u, (annotations[offset] >> spv::WordCountShift) - 2u); };
+    const auto less = [&](std::size_t left, std::size_t right) {
+        if (opcode(left) != opcode(right)) return opcode(left) < opcode(right);
+        return std::ranges::lexicographical_compare(operands(left), operands(right));
+    };
+    const auto equal = [&](std::size_t left, std::size_t right) { return opcode(left) == opcode(right) && std::ranges::equal(operands(left), operands(right)); };
+    std::ranges::sort(offsets, less);
+    offsets.erase(std::unique(offsets.begin(), offsets.end(), equal), offsets.end());
+    const auto start = key.size();
+    key.push_back(0u);
+    for (const auto offset : offsets) {
+        const auto words = operands(offset);
+        key.push_back(static_cast<std::uint32_t>(words.size() + 1u));
+        key.push_back(opcode(offset));
         key.insert(key.end(), words.begin(), words.end());
     }
-    return key;
+    key[start] = static_cast<std::uint32_t>(key.size() - start - 1u);
 }
 
 bool SpirvModule::Decorated(std::uint32_t target, std::uint32_t decoration) const {
-    indexAnnotations();
-    const auto found = resultIndex.decorations.find(target);
-    return found != resultIndex.decorations.end() && std::ranges::find(found->second, decoration) != found->second.end();
+    bool found = false;
+    visitDecorations(target, [&](std::size_t offset) {
+        found = found || ((annotations[offset] & spv::OpCodeMask) == spv::OpDecorate && annotations[offset + 2u] == decoration);
+    });
+    return found;
 }
 
-void SpirvModule::RemoveDecorationsAndNames(const std::unordered_set<std::uint32_t>& targets) {
-    indexAnnotations();
-    for (const auto target : targets) {
-        droppedTargets.insert(target);
-        resultIndex.decorations.erase(target);
-        resultIndex.decorationWords.erase(target);
-    }
+void SpirvModule::RemoveDecorationsAndNames(std::span<const std::uint32_t> targets) {
+    for (const auto target : targets) droppedTargets.Emplace(target, true);
 }
 
 std::size_t SpirvModule::FunctionSize() const {
@@ -330,7 +340,7 @@ std::size_t SpirvModule::FunctionSize() const {
     return functionInstructions.size();
 }
 
-void SpirvModule::ReplaceFunctionRange(std::size_t offset, std::size_t words, std::vector<std::uint32_t> replacement, std::unordered_set<std::uint32_t> removed) {
+void SpirvModule::ReplaceFunctionRange(std::size_t offset, std::size_t words, std::vector<std::uint32_t> replacement, std::vector<std::uint32_t> removed) {
     if (offset > functionInstructions.size() || words > functionInstructions.size() - offset) throw std::runtime_error("SpirvModule replaced range lies outside the entry function");
     functionReplacements.push_back({offset, words, std::move(replacement), std::move(removed)});
 }
@@ -344,9 +354,9 @@ void SpirvModule::ApplyFunctionReplacements() {
         const auto& previous = functionReplacements[index - 1u];
         if (previous.offset + previous.words > functionReplacements[index].offset) throw std::runtime_error("SpirvModule replaced ranges overlap");
     }
-    std::unordered_map<std::uint32_t, std::size_t> owners;
+    SpirvIdTable<std::size_t> owners;
     for (std::size_t index = 0; index < functionReplacements.size(); ++index) {
-        for (const auto id : functionReplacements[index].removed) owners.emplace(id, index);
+        for (const auto id : functionReplacements[index].removed) owners.Emplace(id, index);
     }
     std::vector<bool> kept(functionReplacements.size(), true);
     const auto imports = SpirvInstructions::ExtInstImportsOf(extInstImports);
@@ -358,9 +368,9 @@ void SpirvModule::ApplyFunctionReplacements() {
             const auto instruction = stream.subspan(offset, count);
             const auto use = [&](std::size_t operand) {
                 if (operand >= instruction.size()) return;
-                const auto found = owners.find(instruction[operand]);
-                if (found == owners.end() || found->second == self || !kept[found->second]) return;
-                kept[found->second] = false;
+                const auto* owner = owners.Find(instruction[operand]);
+                if (owner == nullptr || *owner == self || !kept[*owner]) return;
+                kept[*owner] = false;
                 changed = true;
             };
             if (!SpirvInstructions::VisitIdOperands(instruction, 1u, imports, use)) {
@@ -392,7 +402,7 @@ void SpirvModule::ApplyFunctionReplacements() {
         rebuilt.insert(rebuilt.end(), functionInstructions.begin() + static_cast<std::ptrdiff_t>(copied), functionInstructions.begin() + static_cast<std::ptrdiff_t>(replacement.offset));
         rebuilt.insert(rebuilt.end(), replacement.replacement.begin(), replacement.replacement.end());
         copied = replacement.offset + replacement.words;
-        droppedTargets.insert(replacement.removed.begin(), replacement.removed.end());
+        RemoveDecorationsAndNames(replacement.removed);
     }
     rebuilt.insert(rebuilt.end(), functionInstructions.begin() + static_cast<std::ptrdiff_t>(copied), functionInstructions.end());
     functionInstructions = std::move(rebuilt);
