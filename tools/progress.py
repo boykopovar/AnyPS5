@@ -14,6 +14,7 @@ from concurrent.futures import ProcessPoolExecutor
 from fractions import Fraction
 from html import escape
 from pathlib import Path
+from urllib.parse import quote
 
 tokenizer_spec = importlib.util.spec_from_file_location("anyps5_cpp_tokenizer", Path(__file__).with_name("nid_names.py"))
 tokenizer = importlib.util.module_from_spec(tokenizer_spec)
@@ -70,7 +71,7 @@ def source_branch():
 
 def source_url():
     repo = os.environ.get("GITHUB_REPOSITORY", "boykopovar/AnyPS5").strip() or "boykopovar/AnyPS5"
-    return f"https://github.com/{repo}/blob/{source_branch()}"
+    return f"https://github.com/{repo}/blob/{quote(source_branch(), safe='/')}"
 
 
 SOURCE_BRANCH = source_branch()
@@ -1630,7 +1631,8 @@ def gfx1013_comparison_values(snapshot):
 def report(base, head):
     lines = compare("System libraries", "Library", "functions", base["libraries"], head["libraries"])
     lines += library_report(base["libraries"], head["libraries"])
-    lines += compare("GPU shader instructions", "Encoding", "instructions", base["shaders"], head["shaders"])
+    if not base["shaders"].get("unavailable") and not head["shaders"].get("unavailable"):
+        lines += compare("GPU shader instructions", "Encoding", "instructions", base["shaders"], head["shaders"])
     before, after = gfx1013_comparison_values(base), gfx1013_comparison_values(head)
     if before != after:
         measures = ("Instruction forms decoded", "Instruction forms with a translator case", "DPP forms decoded")
@@ -1918,7 +1920,7 @@ def main(argv=None):
         except FileNotFoundError as error:
             if args.require_shader_source or error.filename != str(OPCODES):
                 parser.error(f"{args.root or ROOT} is not a source tree: {error.filename} not found")
-            shaders = {"done": 0, "total": 0, "percent": 0, "groups": [], "extra": []}
+            shaders = {"done": 0, "total": 0, "percent": 0, "groups": [], "extra": [], "unavailable": True}
         except OSError as error:
             parser.error(f"{args.root or ROOT} is not a source tree: {error.filename}: {error.strerror}")
         except ValueError as error:

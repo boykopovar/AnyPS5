@@ -1153,6 +1153,28 @@ class ProgressTests(unittest.TestCase):
                 self.assertEqual(progress.main(["--compare", str(base_out / "progress.json"), str(head_out / "progress.json")]), 0)
             self.assertIn("scePadOpen", stdout.getvalue())
 
+            full_path = Path(directory) / "full.json"
+            base_payload = json.loads((base_out / "progress.json").read_text(encoding="utf-8"))
+            full_payload = {
+                "libraries": base_payload["libraries"],
+                "shaders": {
+                    "done": 1, "todo": 1, "total": 2, "percent": 50.0,
+                    "groups": [{"name": "SOP2", "done": 1, "todo": 1,
+                                "done_names": ["S_ADD_U32"], "todo_names": ["S_SUB_U32"]}],
+                    "extra": [],
+                },
+            }
+            full_path.write_text(json.dumps(full_payload), encoding="utf-8")
+            for pair in ((full_path, head_out / "progress.json"), (head_out / "progress.json", full_path)):
+                stdout = io.StringIO()
+                with patch("sys.stdout", stdout):
+                    self.assertEqual(progress.main(["--compare", str(pair[0]), str(pair[1])]), 0)
+                text = stdout.getvalue()
+                self.assertIn("scePadOpen", text)
+                self.assertNotIn("GPU shader instructions", text)
+                self.assertNotIn("S_ADD_U32", text)
+                self.assertNotIn("S_SUB_U32", text)
+
     def test_root_with_an_unreadable_tree_is_not_a_source_tree(self):
         opcodes = progress.OPCODES.relative_to(progress.ROOT)
         with tempfile.TemporaryDirectory() as directory:
@@ -1594,13 +1616,15 @@ class SourceBranchTests(unittest.TestCase):
     def test_summary_uses_github_ref_and_progress_branch(self):
         libraries = {"done": 1, "todo": 1, "total": 2, "percent": 50, "groups": [{"name": "libShared", "shared_sources": "libExample"}]}
         shaders = {"done": 1, "todo": 1, "total": 2, "percent": 50, "groups": [{"name": "SOP2", "done": 1, "todo": 1}], "extra": []}
-        with patch.dict(os.environ, {"GITHUB_REPOSITORY": "simnJS/AnyPS5", "GITHUB_REF_NAME": "AnyKyty"}, clear=False):
+        with patch.dict(os.environ, {"GITHUB_REPOSITORY": "simnJS/AnyPS5", "GITHUB_REF_NAME": "AnyKyty", "PROGRESS_BRANCH": ""}, clear=False):
             html_out = progress.summary(libraries, shaders)
         self.assertIn("https://github.com/simnJS/AnyPS5/blob/AnyKyty/tools/progress.py", html_out)
         self.assertIn("https://github.com/simnJS/AnyPS5/blob/AnyKyty/core/libs/prx/libExample", html_out)
         self.assertIn("after relevant pushes to <code>AnyKyty</code>", html_out)
         with patch.dict(os.environ, {"PROGRESS_BRANCH": "refs/heads/custom"}, clear=False):
             self.assertEqual(progress.source_branch(), "custom")
+        with patch.dict(os.environ, {"GITHUB_REPOSITORY": "simnJS/AnyPS5", "PROGRESS_BRANCH": "feature/#123"}, clear=False):
+            self.assertEqual(progress.source_url(), "https://github.com/simnJS/AnyPS5/blob/feature/%23123")
 
 
 if __name__ == "__main__":
