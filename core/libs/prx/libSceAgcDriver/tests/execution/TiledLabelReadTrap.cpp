@@ -7,6 +7,7 @@ int main() { std::puts("skipped, this test drives the Windows label read traps o
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestTextureResource.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/TextureSwizzleEquations.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureTiling.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/GuestArena.hpp"
@@ -19,6 +20,7 @@ int main() { std::puts("skipped, this test drives the Windows label read traps o
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -46,7 +48,7 @@ constexpr std::uint32_t TileR64KBX = 0x1b;
 constexpr std::uint32_t Type2D = 9;
 constexpr std::size_t Block = 0x10000;
 constexpr std::size_t RegionBytes = 0x100000;
-constexpr std::size_t Regions = 8;
+constexpr std::size_t Regions = 9;
 constexpr std::uint32_t Threads = 8;
 constexpr std::uint32_t Untouched = 0xdeadbeefu;
 constexpr std::uint32_t Stored = 0x12345678u;
@@ -159,6 +161,29 @@ bool Untrapped(const Image& image) {
     return !PageInaccessible(image.texels) && !Pending(image);
 }
 
+// Where the dispatch's texels (x = 0..7 on row `y`) sit in the guest image: from addrlib's GFX10
+// swizzle equations and the block extents of the two modes, not from the driver's retiler, so a
+// wrong tile-address conversion moves results away from these places.
+std::vector<std::size_t> Expected(const Image& image, std::uint32_t y) {
+    const auto* equation = AgcDriver::Graphics::FindTextureSwizzleEquation(image.tile, sizeof(std::uint32_t));
+    Require(equation != nullptr, "no swizzle equation for the test image's tile mode");
+    const std::uint32_t blockBytes = image.tile == TileR64KBX ? 0x10000u : 0x1000u;
+    const std::uint32_t blockSide = image.tile == TileR64KBX ? 128u : 32u;
+    const std::uint32_t blocksPerRow = (image.width + blockSide - 1u) / blockSide;
+    std::vector<std::size_t> indices;
+    for (std::uint32_t x = 0; x < Threads; ++x) {
+        std::uint64_t offset = static_cast<std::uint64_t>((y / blockSide) * blocksPerRow + x / blockSide) * blockBytes;
+        for (std::uint32_t bit = 0; bit < 16; ++bit) {
+            const auto mask = equation->bits[bit];
+            const auto selected = (x & (mask & 0xfffu)) ^ ((y << 12u) & (mask & 0xfff000u));
+            offset |= static_cast<std::uint64_t>(std::popcount(selected) & 1u) << bit;
+        }
+        indices.push_back(static_cast<std::size_t>(offset / sizeof(std::uint32_t)));
+    }
+    std::sort(indices.begin(), indices.end());
+    return indices;
+}
+
 std::vector<std::uint32_t> Read(const Image& image) {
     std::vector<std::uint32_t> copy(BytesOf(image) / sizeof(std::uint32_t));
     std::memcpy(copy.data(), image.texels, copy.size() * sizeof(std::uint32_t));
@@ -217,7 +242,7 @@ Image Neighbour(const ArenaRegion& region) {
     return {region.At(224 * 1024), 32, 32, TileD4KBX};
 }
 
-std::vector<std::size_t> TrapsInsteadOfStoring(const ArenaRegion& region) {
+void TrapsInsteadOfStoring(const ArenaRegion& region) {
     const auto image = Large(region);
     const auto traps = StorageTexture::OccasionalLabelTraps();
     const auto stores = StorageTexture::OccasionalLabelStores();
@@ -227,26 +252,37 @@ std::vector<std::size_t> TrapsInsteadOfStoring(const ArenaRegion& region) {
     Require(Trapped(image), "a tiled storage image a label trapped is not pending behind inaccessible pages");
     const auto texels = Read(image);
     Require(Untrapped(image), "the first CPU read of a trapped tiled image did not store it and give back its pages");
-    const auto stored = Holding(texels, Stored);
-    Require(stored.size() == Threads, "a CPU read of a trapped tiled image sees " + std::to_string(stored.size()) + " of the dispatch's " + std::to_string(Threads) + " texels");
-    RequireOnly(texels, Stored, stored, "a CPU read of a trapped tiled image");
-    return stored;
+    RequireOnly(texels, Stored, Expected(image, 0), "a CPU read of a trapped tiled image");
 }
 
-void EvictionStoresFirst(const ArenaRegion& region, const std::vector<std::size_t>& expected) {
+void EvictionStoresFirst(const ArenaRegion& region) {
     const auto image = Large(region);
     WriteThenLabel(image, StoreCode, "evicted tiled image");
     Require(Trapped(image), "a label did not trap the tiled image before its eviction");
     const auto texture = StorageTexture::FindPending(AddressOf(image.texels), BytesOf(image));
     Require(texture != nullptr, "the trapped tiled image is not pending");
     texture->Flush("cache eviction");
-    Require(Untrapped(image), "evicting a trapped tiled image left it pending or its pages trapped");
-    AgcDriver::GuestMemory::FlushGpuWrites(AddressOf(image.texels), BytesOf(image));
-    RequireOnly(Read(image), Stored, expected, "the eviction of a trapped tiled image");
+    Require(!Pending(image), "evicting a trapped tiled image left it pending");
+    // A raw read, nothing flushed or published first: the pages stay trapped until the eviction's
+    // store has landed in the import.
+    RequireOnly(Read(image), Stored, Expected(image, 0), "the eviction of a trapped tiled image");
+    Require(Untrapped(image), "a read after the eviction of a trapped tiled image left its pages trapped");
 }
 
-void StoreOverTrappedStoresItFirst(const ArenaRegion& region, const std::vector<std::size_t>& expected) {
+void PageReadStoresWholeImage(const ArenaRegion& region) {
     const auto image = Large(region);
+    WriteThenLabel(image, StoreCode, "trapped tiled image read from its last page");
+    Require(Trapped(image), "a label did not trap the tiled image before a read of its last page");
+    // The results sit in the first 64 KiB block; the first read touches the last page only.
+    const auto last = BytesOf(image) / sizeof(std::uint32_t) - 1u;
+    Require(std::atomic_ref<std::uint32_t>(image.texels[last]).load() == Untouched, "a read of the last page of a trapped tiled image sees a dispatch result there");
+    Require(Untrapped(image), "a read of the last page of a trapped tiled image did not store it and give back its pages");
+    RequireOnly(Read(image), Stored, Expected(image, 0), "a raw read after a trapped tiled image was stored for one page");
+}
+
+void StoreOverTrappedStoresItFirst(const ArenaRegion& region) {
+    const auto image = Large(region);
+    const auto expected = Expected(image, 0);
     WriteThenLabel(image, StoreCode, "tiled image under a later store");
     Require(Trapped(image), "a label did not trap the tiled image before the store over it");
     const Image over{image.texels, 32, 8, 0};
@@ -273,9 +309,9 @@ void SharedBlockKeepsBothResults(const ArenaRegion& region) {
     Require(Trapped(image), "storing an image in a trapped image's 64 KiB block took the trap off the trapped image without storing it");
     const auto texels = Read(image);
     Require(Untrapped(image), "a read of a trapped image whose block another image was stored into did not store it");
-    const auto stored = Holding(texels, Stored);
-    Require(stored.size() == Threads && stored.front() * sizeof(std::uint32_t) >= 192 * 1024, "a read of a trapped image whose last block another image was stored into sees " + std::to_string(stored.size()) + " of its " + std::to_string(Threads) + " results there");
-    RequireOnly(texels, Stored, stored, "a read of a trapped image whose block another image was stored into");
+    const auto expected = Expected(image, 208);
+    Require(expected.front() * sizeof(std::uint32_t) >= 192 * 1024, "the tail dispatch's texels do not sit in the trapped image's last 64 KiB block");
+    RequireOnly(texels, Stored, expected, "a read of a trapped image whose block another image was stored into");
     Require(Holding(Read(neighbour), Written).size() == Threads, "the trapped image's store lost the results of the image stored into its block");
 }
 
@@ -291,10 +327,10 @@ void SharingImageStoresAtLabel(const ArenaRegion& region) {
     Require(StorageTexture::OccasionalLabelTraps() == traps, "a label trapped a tiled image sharing a 64 KiB block with another pending image");
     Require(StorageTexture::OccasionalLabelStores() == stores + 1u, "a label did not store a tiled image sharing a 64 KiB block with another pending image");
     Require(Untrapped(image), "a tiled image sharing a 64 KiB block was left pending or trapped by its label");
-    Require(Holding(Read(image), Stored).size() == Threads, "the label store of a tiled image sharing a block lost the dispatch's results");
+    RequireOnly(Read(image), Stored, Expected(image, 0), "the label store of a tiled image sharing a block");
 }
 
-void DroppedTrapIsSetAgain(const ArenaRegion& region, const std::vector<std::size_t>& expected) {
+void DroppedTrapIsSetAgain(const ArenaRegion& region) {
     const auto image = Large(region);
     WriteThenLabel(image, StoreCode, "dropped trap");
     Require(Trapped(image), "a label did not trap the tiled image before its trap was dropped");
@@ -302,7 +338,7 @@ void DroppedTrapIsSetAgain(const ArenaRegion& region, const std::vector<std::siz
     Require(!PageInaccessible(image.texels) && Pending(image), "dropping a trap did not leave the tiled image pending behind readable pages");
     LabelOnly("dropped trap");
     Require(Trapped(image), "a label left a tiled image whose trap was dropped pending behind readable pages");
-    RequireOnly(Read(image), Stored, expected, "a read of a tiled image trapped again after its trap was dropped");
+    RequireOnly(Read(image), Stored, Expected(image, 0), "a read of a tiled image trapped again after its trap was dropped");
     Require(Untrapped(image), "a read of a tiled image trapped again did not store it");
 }
 
@@ -315,13 +351,11 @@ void DroppedTrapSharingBlockIsStored(const ArenaRegion& region) {
     Require(!PageInaccessible(image.texels) && Pending(image), "dropping a trap did not leave the tiled image pending behind readable pages");
     WriteThenLabel(neighbour, WriteCode, "dropped trap next to a new image");
     Require(Untrapped(image), "a label left a tiled image whose trap was dropped, next to another pending image in its block, pending");
-    const auto texels = Read(image);
-    Require(Holding(texels, Stored).size() == Threads, "the label store of a tiled image whose trap was dropped lost its results");
-    RequireOnly(texels, Stored, Holding(texels, Stored), "the label store of a tiled image whose trap was dropped");
+    RequireOnly(Read(image), Stored, Expected(image, 208), "the label store of a tiled image whose trap was dropped");
     Require(Holding(Read(neighbour), Written).size() == Threads, "the image next to a tiled image whose trap was dropped lost its results");
 }
 
-void RewriteBeforeReadIsStored(const ArenaRegion& region, const std::vector<std::size_t>& expected) {
+void RewriteBeforeReadIsStored(const ArenaRegion& region) {
     const auto image = Large(region);
     WriteThenLabel(image, StoreCode, "rewritten trapped image");
     Require(Trapped(image), "a label did not trap the tiled image before its rewrite");
@@ -330,7 +364,7 @@ void RewriteBeforeReadIsStored(const ArenaRegion& region, const std::vector<std:
     const auto texels = Read(image);
     Require(Untrapped(image), "a read of a rewritten trapped image did not store it");
     Require(Holding(texels, Stored).empty(), "a read of a rewritten trapped image sees the results of the write before its trap");
-    RequireOnly(texels, Written, expected, "a read of a rewritten trapped image");
+    RequireOnly(texels, Written, Expected(image, 0), "a read of a rewritten trapped image");
 }
 
 void StoresAtLabel(const ArenaRegion& region, const std::string& why) {
@@ -341,7 +375,7 @@ void StoresAtLabel(const ArenaRegion& region, const std::string& why) {
     Require(StorageTexture::OccasionalLabelTraps() == traps, why + " a label trapped a tiled image");
     Require(StorageTexture::OccasionalLabelStores() == stores + 1u, why + " a label did not store an armed tiled image");
     Require(Untrapped(image), why + " a label left a tiled image pending");
-    Require(Holding(Read(image), Stored).size() == Threads, why + " the label store lost the dispatch's results");
+    RequireOnly(Read(image), Stored, Expected(image, 0), why + " the label store");
 }
 
 }
@@ -377,14 +411,15 @@ int main() {
         } else if (unimported) {
             StoresAtLabel(*regions[0], "with APS5_NO_HOST_IMPORT set");
         } else {
-            const auto stored = TrapsInsteadOfStoring(*regions[0]);
-            EvictionStoresFirst(*regions[1], stored);
-            StoreOverTrappedStoresItFirst(*regions[2], stored);
+            TrapsInsteadOfStoring(*regions[0]);
+            EvictionStoresFirst(*regions[1]);
+            StoreOverTrappedStoresItFirst(*regions[2]);
             SharedBlockKeepsBothResults(*regions[3]);
             SharingImageStoresAtLabel(*regions[4]);
-            DroppedTrapIsSetAgain(*regions[5], stored);
-            RewriteBeforeReadIsStored(*regions[6], stored);
+            DroppedTrapIsSetAgain(*regions[5]);
+            RewriteBeforeReadIsStored(*regions[6]);
             DroppedTrapSharingBlockIsStored(*regions[7]);
+            PageReadStoresWholeImage(*regions[8]);
         }
         AgcDriverWaitIdle_nid_postfix();
         regions.clear();
