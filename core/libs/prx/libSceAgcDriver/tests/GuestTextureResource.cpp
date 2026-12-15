@@ -1,3 +1,4 @@
+#include "AllocationCounter.hpp"
 #include "GraphicsTests.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DccMetadata.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestTextureResource.hpp"
@@ -97,11 +98,56 @@ void rejectFields(const Fields& f, std::string_view reason) {
 
 }
 
+static void RunRememberedRejectionTests() {
+    Fields invalid;
+    invalid.cornerSample = true;
+    const auto invalidWords = pack(invalid);
+    std::string thrown;
+    try {
+        DecodeTextureResource(invalidWords);
+    } catch (const std::runtime_error& error) {
+        thrown = error.what();
+    }
+    Require(!thrown.empty(), "a corner-sampled T# must be rejected");
+
+    const auto before = RememberedTextureRejectionCount();
+    const auto first = TryDecodeTextureResource(invalidWords);
+    Require(first.rejection != nullptr && *first.rejection == thrown, "TryDecodeTextureResource must report the decoder's own rejection message");
+    const auto remembered = RememberedTextureRejectionCount();
+    Require(remembered == (before >= RememberedTextureRejections ? 1u : before + 1u), "a rejected T# must be remembered once");
+    const auto repeat = TryDecodeTextureResource(invalidWords);
+    Require(repeat.rejection == first.rejection, "a repeated rejected T# must return the remembered rejection");
+    Require(RememberedTextureRejectionCount() == remembered, "a repeated rejected T# must not be remembered twice");
+
+    const auto valid = TryDecodeTextureResource(pack(Fields{}));
+    Require(valid.rejection == nullptr && valid.resource.baseAddress == DecodeTextureResource(pack(Fields{})).baseAddress, "a valid T# must decode as DecodeTextureResource does");
+    Require(RememberedTextureRejectionCount() == remembered, "a valid T# must not be remembered");
+
+    ShaderRecompiler::SetGcnGuestShaders(true);
+    const auto gcn = TryDecodeTextureResource(invalidWords);
+    ShaderRecompiler::SetGcnGuestShaders(false);
+    Require(gcn.rejection != nullptr && gcn.rejection != first.rejection, "the remembered rejection of an RDNA T# must not answer for the same words decoded as a PS4 T#");
+
+    for (std::uint64_t base = 1; base <= RememberedTextureRejections + 1u; ++base) {
+        Fields distinct = invalid;
+        distinct.base40 = base;
+        Require(TryDecodeTextureResource(pack(distinct)).rejection != nullptr, "a corner-sampled T# must be rejected at every base address");
+        Require(RememberedTextureRejectionCount() <= RememberedTextureRejections, "remembered T# rejections must stay within their bound");
+    }
+    const auto again = TryDecodeTextureResource(invalidWords);
+    Require(again.rejection != nullptr && *again.rejection == thrown, "a T# rejected again after the remembered rejections were dropped must report the same message");
+}
+
 static void RunR128TextureTests() {
     constexpr std::array<std::uint32_t, 8> streamed{0xa0c18800u, 0xcad00000u, 0x01ffc1ffu, 0x905b2facu, 0u, 0u, 0u, 0u};
     const auto view = DecodeTextureResource(streamed);
     Require(view.baseAddress == 0xa0c1880000ull && view.format == 173u && view.tileMode == TextureTileMode::kStandard4KB && view.width == 512u && view.height == 512u && view.baseLevel == 0u && view.lastLevel == 9u && view.mipCount == 10u && view.allocatedMipCount == 10u && view.minLod == 0u,
         "a 128-bit BC3 T# (2048x2048, levels 2..11, words 4-7 zero) must read as the 512x512 chain of its 10 resident levels, got " + std::to_string(view.width) + "x" + std::to_string(view.height) + " levels " + std::to_string(view.baseLevel) + ".." + std::to_string(view.lastLevel) + " of " + std::to_string(view.mipCount));
+    auto pitched = streamed;
+    pitched[5] = 1u;
+    const auto pitchedView = DecodeTextureResource(pitched);
+    Require(pitchedView.baseAddress == view.baseAddress && pitchedView.width == view.width && pitchedView.height == view.height && pitchedView.baseLevel == view.baseLevel && pitchedView.lastLevel == view.lastLevel && pitchedView.mipCount == view.mipCount && pitchedView.allocatedMipCount == view.allocatedMipCount,
+        "ARRAY_PITCH 1 on the streamed 2D T# must still read as its 512x512 chain of resident levels, since only 3D images read ARRAY_PITCH, got " + std::to_string(pitchedView.width) + "x" + std::to_string(pitchedView.height) + " of " + std::to_string(pitchedView.mipCount));
     auto chainWords = streamed;
     chainWords[3] &= ~(0xfu << 12u);
     chainWords[5] = 11u << 4u;
@@ -143,7 +189,35 @@ static void RunR128TextureTests() {
     Require(DecodeTextureResource(pack(clamped)).minLod == 0u, "a MIN_LOD clamp below the base level must vanish when read from the resident levels");
 }
 
+void RunGuestTextureResourceMessageTests() {
+#ifdef APS5_AGC_ALLOCATION_COUNT
+    Fields linear;
+    linear.depth = 4;
+    Fields oneDArray;
+    oneDArray.typeRaw = 12;
+    oneDArray.height = 1;
+    oneDArray.depth = 3;
+    Fields volume;
+    volume.typeRaw = 10;
+    volume.height = 4;
+    volume.depth = 4;
+    Fields multisample;
+    multisample.typeRaw = 14;
+    multisample.lastLevel = 1;
+    multisample.maxMip = 1;
+    const std::array<std::array<std::uint32_t, 8>, 4> descriptors{pack(linear), pack(oneDArray), pack(volume), pack(multisample)};
+    for (const auto& words : descriptors) static_cast<void>(DecodeTextureResource(words));
+    BeginAllocationCount_nid_no_patch();
+    for (std::uint32_t pass = 0; pass < 16; ++pass) {
+        for (const auto& words : descriptors) static_cast<void>(DecodeTextureResource(words));
+    }
+    const auto allocations = EndAllocationCount_nid_no_patch();
+    Require(allocations == 0, "a guest texture descriptor that decodes must build no failure message: 64 decodes allocated " + std::to_string(allocations) + " times");
+#endif
+}
+
 void RunGuestTextureResourceTests() {
+    RunGuestTextureResourceMessageTests();
     Fields base;
     const auto baseWords = pack(base);
     Require(!IsNullTextureResource(baseWords), "a nonzero 2D texture was classified as null");
@@ -223,6 +297,16 @@ void RunGuestTextureResourceTests() {
     auto missingFmaskMetadata = fmask;
     missingFmaskMetadata.metaCompress = true;
     rejectFields(missingFmaskMetadata, "FMASK CMASK compression is not implemented");
+    for (const auto& [format, surface] : std::array<std::pair<std::uint32_t, std::uint32_t>, 4>{{{162u, 11u}, {164u, 20u}, {167u, 62u}, {168u, 62u}}}) {
+        auto wide = fmask;
+        wide.format = format;
+        Require(DecodeTextureResource(pack(wide)).format == surface, "a 16-sample FMASK format did not use an integer Z surface of its storage width");
+        wide.dstSelX = 4u;
+        wide.dstSelY = 5u;
+        wide.dstSelZ = 6u;
+        wide.dstSelW = 7u;
+        Require(DecodeTextureResource(pack(wide)).format == surface, "a 16-sample FMASK view with identity selectors was refused");
+    }
     Require(result.dstSelX == 4 && result.dstSelY == 5 && result.dstSelZ == 6 && result.dstSelW == 7, "decoded destination selectors changed");
 
     Fields wide = base;
@@ -494,7 +578,8 @@ void RunGuestTextureResourceTests() {
     Fields singleSampleType = multisampled;
     singleSampleType.lastLevel = 0;
     singleSampleType.maxMip = 0;
-    rejectFields(singleSampleType, "same sample count");
+    const auto oneFragment = DecodeTextureResource(pack(singleSampleType));
+    Require(oneFragment.dimension == TextureDimension::k2D && oneFragment.samples == 1 && oneFragment.width == 297 && oneFragment.height == 297 && oneFragment.mipCount == 1, "a one-fragment multisampled descriptor did not decode as the single-sample 2D image it describes");
     Fields offsetLevel = multisampled;
     offsetLevel.baseLevel = 1;
     rejectFields(offsetLevel, "same sample count");
@@ -598,9 +683,56 @@ void RunGuestTextureResourceTests() {
     badPrt.prtDefColor = true;
     rejectFields(badPrt, "partially resident default color");
 
-    Fields badPitch = base;
-    badPitch.arrayPitch = 1;
-    rejectFields(badPitch, "nonzero array pitch");
+    const auto sameDecode = [](const Fields& left, const Fields& right) {
+        const auto a = DecodeTextureResource(pack(left));
+        const auto b = DecodeTextureResource(pack(right));
+        return a.baseAddress == b.baseAddress && a.width == b.width && a.height == b.height && a.depthOrLastArray == b.depthOrLastArray && a.baseArray == b.baseArray
+            && a.mipCount == b.mipCount && a.baseLevel == b.baseLevel && a.lastLevel == b.lastLevel && a.tileMode == b.tileMode && a.dimension == b.dimension && a.format == b.format;
+    };
+    for (std::uint32_t pitch = 1; pitch < 16u; ++pitch) {
+        Fields flatPitch = base;
+        flatPitch.arrayPitch = pitch;
+        Require(sameDecode(flatPitch, base), "ARRAY_PITCH changed a 2D T#, where only 3D images read it");
+        Fields arrayPitch = base;
+        arrayPitch.typeRaw = 13;
+        arrayPitch.depth = 3;
+        arrayPitch.baseArray = 1;
+        Fields arrayWithPitch = arrayPitch;
+        arrayWithPitch.arrayPitch = pitch;
+        Require(sameDecode(arrayWithPitch, arrayPitch), "ARRAY_PITCH changed a 2D array T#, where only 3D images read it");
+    }
+
+    Fields volume = base;
+    volume.typeRaw = 10;
+    volume.width = 32;
+    volume.height = 32;
+    volume.depth = 15;
+    volume.maxMip = 5;
+    volume.lastLevel = 5;
+    Fields uavVolume = volume;
+    uavVolume.arrayPitch = 1;
+    const auto uav = DecodeTextureResource(pack(uavVolume));
+    Require(uav.dimension == TextureDimension::k3D && uav.depthOrLastArray == 15u && uav.baseArray == 0u && uav.baseLevel == 0u, "a 3D T# in UAV mode at level 0 lost its 16 slices");
+    Require(sameDecode(uavVolume, volume), "a 3D T# in UAV mode at level 0 and slice 0 must decode as its SRV mode does");
+    uavVolume.baseLevel = 1;
+    rejectFields(uavVolume, "UAV mode (ARRAY_PITCH 1) binds a level other than 0");
+    uavVolume.baseLevel = 0;
+    uavVolume.baseArray = 2;
+    rejectFields(uavVolume, "nonzero base array");
+    uavVolume.baseArray = 0;
+    uavVolume.arrayPitch = 2;
+    rejectFields(uavVolume, "ARRAY_PITCH other than 0 (SRV) or 1 (UAV)");
+
+    Fields gcnPitch = base;
+    gcnPitch.arrayPitch = 1;
+    ShaderRecompiler::SetGcnGuestShaders(true);
+    try {
+        rejectFields(gcnPitch, "nonzero array pitch");
+    } catch (...) {
+        ShaderRecompiler::SetGcnGuestShaders(false);
+        throw;
+    }
+    ShaderRecompiler::SetGcnGuestShaders(false);
 
     Fields badMsaa = base;
     badMsaa.msaaDepth = true;
@@ -758,8 +890,18 @@ void RunGuestTextureResourceTests() {
     Require(!ArrayLayersServeView(twoSlices, layered(TextureDimension::k2D, 0, 1)), "a 2D view of a later layer must not be served by the array's first layer");
     Require(ArrayLayersServeView(layered(TextureDimension::k2D, 0), layered(TextureDimension::k2D, 0)), "a 2D texture must view the same 2D surface");
     Require(!ArrayLayersServeView(layered(TextureDimension::k2D, 0), twoSlices), "a 2D surface must not serve a 2D array view");
+    Require(ArrayLayersServeView(layered(TextureDimension::k2D, 0), layered(TextureDimension::k2DArray, 0)), "a 2D surface must serve a one-slice 2D array view");
+    Require(!ArrayLayersServeView(layered(TextureDimension::k2D, 0), layered(TextureDimension::k2DArray, 1, 1)), "a 2D surface must not serve a 2D array view of a later slice");
+    Require(!ArrayLayersServeView(layered(TextureDimension::k2D, 0), layered(TextureDimension::k2DArray, 0, 1)), "a 2D surface must not serve a one-slice 2D array view whose base slice is not 0");
+    Require(!ArrayLayersServeView(layered(TextureDimension::k2D, 0), layered(TextureDimension::k1DArray, 0)), "a 2D surface must not serve a one-slice 1D array view");
     Require(!ArrayLayersServeView(layered(TextureDimension::k3D, 1), layered(TextureDimension::k2D, 0)), "a 3D surface's first slice must not serve a 2D texture");
     Require(!ArrayLayersServeView(layered(TextureDimension::kCube, 5), layered(TextureDimension::k2D, 0)), "a cube's first face must not serve a 2D texture");
+    Require(StorageDimension(layered(TextureDimension::k2DArray, 0)) == TextureDimension::k2D, "a one-slice 2D array must store as its 2D surface");
+    Require(StorageDimension(layered(TextureDimension::k2DArray, 1)) == TextureDimension::k2DArray, "a 2D array of two slices must store as a 2D array");
+    Require(StorageDimension(layered(TextureDimension::k2DArray, 1, 1)) == TextureDimension::k2DArray, "a one-slice view of a later slice must store as a 2D array");
+    Require(StorageDimension(layered(TextureDimension::k2DArray, 0, 1)) == TextureDimension::k2DArray, "a 2D array whose base slice is not 0 must store as a 2D array");
+    Require(StorageDimension(layered(TextureDimension::k1DArray, 0)) == TextureDimension::k1DArray, "a one-slice 1D array must store as a 1D array");
+    Require(StorageDimension(layered(TextureDimension::k2D, 0)) == TextureDimension::k2D, "a 2D surface must store as a 2D surface");
 
     Fields streamed = base;
     streamed.minLodWarn = 0xabc;
@@ -809,4 +951,21 @@ void RunGuestTextureResourceTests() {
     Require(gcnResult.baseAddress == 0x100000u, "a PS4 T# took MTYPE_L2 above its 38-bit base as address bits");
     Require(gcnNull, "a PS4 T# with a zero base and MTYPE_L2 set was not classified as null");
     Require(gcnAllocation && *gcnAllocation == gcnResult.baseAddress, "a PS4 T# with MTYPE_L2 set looked up its allocation at an address other than its 38-bit base");
+
+    const std::array<std::pair<std::uint32_t, TextureTileMode>, 4> gcnOneDArrayModes{{{5u, TextureTileMode::kGcnThin1D}, {9u, TextureTileMode::kGcnDisplay1D}, {13u, TextureTileMode::kGcnThin1D}, {14u, TextureTileMode::kGcnThin2D}}};
+    for (const auto& [tilingIndex, expectedMode] : gcnOneDArrayModes) {
+        const std::array<std::uint32_t, 8> gcnOneDArray{0x00001000u, 0x00a000c0u, 0x0000003fu, 0xc0000facu | (tilingIndex << 20u), 0x000fe000u, 3u << 13u, 0u, 0u};
+        auto gcnTwoDArray = gcnOneDArray;
+        gcnTwoDArray[3] = (gcnOneDArray[3] & 0x0fffffffu) | 0xd0000000u;
+        ShaderRecompiler::SetGcnGuestShaders(true);
+        const auto oneD = DecodeTextureResource(ShaderRecompiler::GcnImageWords(std::span<const std::uint32_t, 8>(gcnOneDArray)));
+        const auto twoD = DecodeTextureResource(ShaderRecompiler::GcnImageWords(std::span<const std::uint32_t, 8>(gcnTwoDArray)));
+        ShaderRecompiler::SetGcnGuestShaders(false);
+        Require(oneD.dimension == TextureDimension::k1DArray && oneD.tileMode == expectedMode && oneD.width == 64u && oneD.height == 1u && oneD.depthOrLastArray == 3u && oneD.gcnPitch == 128u, "a PS4 1D array T# with a tiled PS4 tile mode index decoded incorrectly");
+        const auto oneDGeometry = DescribeSurface(oneD);
+        const auto twoDGeometry = DescribeSurface(twoD);
+        Require(oneDGeometry.layers == 4u && oneDGeometry.layers == twoDGeometry.layers && oneDGeometry.layerBytes == twoDGeometry.layerBytes && oneDGeometry.guestBytes == twoDGeometry.guestBytes && oneDGeometry.mips.size() == twoDGeometry.mips.size() && oneDGeometry.mips[0].tiledSize == twoDGeometry.mips[0].tiledSize && oneDGeometry.mips[0].pitchBytes == twoDGeometry.mips[0].pitchBytes, "a PS4 1D array was not laid out like the height-1 2D array the PS4 tile mode table describes");
+    }
+
+    RunRememberedRejectionTests();
 }

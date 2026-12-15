@@ -1,4 +1,5 @@
 #include "prx/libkernel/include/Api.hpp"
+#include <cerrno>
 #include <cstdint>
 #include <cstddef>
 #include <cstring>
@@ -37,6 +38,7 @@
 #endif
 
 extern "C" std::int32_t ModuleIdForImage_nid_no_patch(const void* native);
+extern "C" bool ModuleHandleNamesImage_nid_no_patch(std::int32_t handle, const void* native);
 
 namespace {
 
@@ -523,12 +525,13 @@ int FillModuleInfo(KernelModule handle, TInfo* info, bool titleOnly) {
     if (!GuestCopyIn_nid_no_patch(&size, &info->st_size, sizeof(size))) return SCE_KERNEL_ERROR_EFAULT;
     if (size != sizeof(TInfo)) return SCE_KERNEL_ERROR_EINVAL;
     for (const auto& image : GuestImages()) {
-        if (ModuleIdForImage_nid_no_patch(image.native) != handle) continue;
+        if (!ModuleHandleNamesImage_nid_no_patch(handle, image.native)) continue;
         if (titleOnly && SystemImage(image)) return SCE_KERNEL_ERROR_EPERM;
         TInfo result{};
         result.st_size = sizeof(TInfo);
 #if defined(_WIN32) || defined(__APPLE__)
         if (!Fill(image.address, result)) return SCE_KERNEL_ERROR_ESRCH;
+        if constexpr (std::is_same_v<TInfo, ModuleInfoEx>) result.id = handle;
 #else
         ImageSearch<TInfo> search{image.address, &result, false};
         dl_iterate_phdr(FindImage<TInfo>, &search);
@@ -639,8 +642,15 @@ std::int32_t APS5_VABI sceKernelGetLibkernelTextLocation_nid_postfix(void** addr
 #endif
     if (!found || info.segment_count == 0)
         throw std::runtime_error("sceKernelGetLibkernelTextLocation: the main program has no segments");
-    *address = reinterpret_cast<void*>(static_cast<std::uintptr_t>(info.segments[0].address));
-    *size = info.segments[0].size;
+    void* localAddress = reinterpret_cast<void*>(static_cast<std::uintptr_t>(info.segments[0].address));
+    std::size_t localSize = info.segments[0].size;
+    const int savedErrno = errno;
+    if (!GuestCopyOut_nid_no_patch(address, &localAddress, sizeof(localAddress)) ||
+        !GuestCopyOut_nid_no_patch(size, &localSize, sizeof(localSize))) {
+        errno = savedErrno;
+        throw std::invalid_argument("sceKernelGetLibkernelTextLocation: unmapped argument");
+    }
+    errno = savedErrno;
     return 0;
 }
 
@@ -650,7 +660,13 @@ std::int32_t APS5_VABI sceKernelInternalMemoryGetModuleSegmentInfo_nid_postfix(I
     std::size_t size = 0;
     const auto status = sceKernelGetLibkernelTextLocation_nid_postfix(&address, &size);
     if (status != 0) return status;
-    *result = {reinterpret_cast<std::uintptr_t>(address), size};
+    const InternalSegmentInfo localResult{reinterpret_cast<std::uintptr_t>(address), size};
+    const int savedErrno = errno;
+    if (!GuestCopyOut_nid_no_patch(result, &localResult, sizeof(localResult))) {
+        errno = savedErrno;
+        throw std::invalid_argument("sceKernelInternalMemoryGetModuleSegmentInfo: unmapped result");
+    }
+    errno = savedErrno;
     return 0;
 }
 

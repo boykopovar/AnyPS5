@@ -7,6 +7,7 @@
 #include <cstddef>
 #include "SceTypes.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 
 namespace {
 
@@ -30,11 +31,23 @@ bool CopyOut(void* dst, const void* src, std::size_t size) {
     return ok;
 }
 
+bool CanWrite(void* dst, std::size_t size) {
+    const int saved = errno;
+    bool ok = false;
+    {
+        const GuestArena::HostWrite write(dst, size);
+        ok = write.Open() && GuestWritable_nid_no_patch(dst, size);
+    }
+    errno = saved;
+    return ok;
+}
+
 }
 
 extern "C" {
 
-int APS5_VABI sceVisionManagerApplyCalibrateHmdResult() {
+int APS5_VABI sceVisionManagerApplyCalibrateHmdResult(void* argument1) {
+    if (argument1 == nullptr) return ErrorInvalidArgument;
     NotImplemented_nid_no_patch(__func__);
     return 0;
 }
@@ -53,7 +66,8 @@ int APS5_VABI sceVisionManagerFinalize() {
     return 0;
 }
 
-int APS5_VABI sceVisionManagerGenerateRegisterUserData() {
+int APS5_VABI sceVisionManagerGenerateRegisterUserData(void* argument1, void* argument2) {
+    if (argument1 == nullptr || argument2 == nullptr) return ErrorInvalidArgument;
     NotImplemented_nid_no_patch(__func__);
     return 0;
 }
@@ -63,7 +77,8 @@ int APS5_VABI sceVisionManagerGenerateRegisterUserDataFinalize() {
     return 0;
 }
 
-int APS5_VABI sceVisionManagerGenerateRegisterUserDataInitialize() {
+int APS5_VABI sceVisionManagerGenerateRegisterUserDataInitialize(void* buffer, std::uint32_t size) {
+    if (buffer == nullptr || size < 0x100000u) return ErrorInvalidArgument;
     NotImplemented_nid_no_patch(__func__);
     return 0;
 }
@@ -73,12 +88,15 @@ int APS5_VABI sceVisionManagerGetCalibrateTrackingLedInfo() {
     return 0;
 }
 
-int APS5_VABI sceVisionManagerGetCalibrateTrackingLedNecessity() {
+int APS5_VABI sceVisionManagerGetCalibrateTrackingLedNecessity(void* argument1, void* argument2) {
+    if (argument1 == nullptr || argument2 == nullptr) return ErrorInvalidArgument;
     NotImplemented_nid_no_patch(__func__);
     return 0;
 }
 
-int APS5_VABI sceVisionManagerGetHitCountOfRegisterUserData() {
+int APS5_VABI sceVisionManagerGetHitCountOfRegisterUserData(void* argument1, void* argument2, std::uint64_t argument3, void* argument4) {
+    (void)argument3;
+    if (argument1 == nullptr || argument2 == nullptr || argument4 == nullptr) return ErrorInvalidArgument;
     NotImplemented_nid_no_patch(__func__);
     return 0;
 }
@@ -98,12 +116,17 @@ int APS5_VABI sceVisionManagerGetNumOfRegisterUserDataSlot(std::uint64_t version
     return CopyOut(count, &value, sizeof(value)) ? 0 : ErrorInvalidArgument;
 }
 
-int APS5_VABI sceVisionManagerGetRegisterUserDataSize() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceVisionManagerGetRegisterUserDataSize(std::uint64_t version, std::uint64_t* size) {
+    std::uint64_t value = 0;
+    if (version == RegisterUserDataVersion) value = 0x2200;
+    else if (version == LibraryVersion) value = 0x79e0;
+    else return ErrorInvalidArgument;
+    if (size == nullptr) return ErrorInvalidArgument;
+    return CopyOut(size, &value, sizeof(value)) ? 0 : ErrorInvalidArgument;
 }
 
-int APS5_VABI sceVisionManagerGetRegisterUserDataVersion() {
+int APS5_VABI sceVisionManagerGetRegisterUserDataVersion(void* argument1, void* argument2, void* argument3) {
+    if (argument1 == nullptr || argument2 == nullptr || argument3 == nullptr) return ErrorInvalidArgument;
     NotImplemented_nid_no_patch(__func__);
     return 0;
 }
@@ -113,7 +136,8 @@ int APS5_VABI sceVisionManagerGetResultOfCalibrateHmd() {
     return 0;
 }
 
-int APS5_VABI sceVisionManagerGetResultOfCalibrateStereoCamera() {
+int APS5_VABI sceVisionManagerGetResultOfCalibrateStereoCamera(void* argument1, void* argument2) {
+    if (argument1 == nullptr || argument2 == nullptr) return ErrorInvalidArgument;
     NotImplemented_nid_no_patch(__func__);
     return 0;
 }
@@ -123,7 +147,8 @@ int APS5_VABI sceVisionManagerGetResultOfCalibrateTrackingLed() {
     return 0;
 }
 
-int APS5_VABI sceVisionManagerGetResultOfFindFace() {
+int APS5_VABI sceVisionManagerGetResultOfFindFace(void* argument1, void* argument2, void* argument3, void* argument4) {
+    if (argument1 == nullptr || argument2 == nullptr || argument3 == nullptr || argument4 == nullptr) return ErrorInvalidArgument;
     NotImplemented_nid_no_patch(__func__);
     return 0;
 }
@@ -161,14 +186,14 @@ int APS5_VABI sceVisionManagerGetStoreCameraImgYPtr() {
 
 int APS5_VABI sceVisionManagerGetWorkingMemorySize(std::uint32_t* first, std::uint32_t* second, std::uint32_t* third) {
     if (first == nullptr || second == nullptr || third == nullptr) return ErrorInvalidArgument;
+    if (!CanWrite(first, sizeof(*first)) || !CanWrite(second, sizeof(*second)) || !CanWrite(third, sizeof(*third)))
+        return ErrorInvalidArgument;
     const std::uint32_t valFirst = 0;
     const std::uint32_t valSecond = 0x1600000;
     const std::uint32_t valThird = 0x4200000;
-    const int savedErrno = errno;
-    const bool copiedFirst = GuestCopyOut_nid_no_patch(first, &valFirst, sizeof(valFirst));
-    const bool copiedSecond = GuestCopyOut_nid_no_patch(second, &valSecond, sizeof(valSecond));
-    const bool copiedThird = GuestCopyOut_nid_no_patch(third, &valThird, sizeof(valThird));
-    errno = savedErrno;
+    const bool copiedFirst = CopyOut(first, &valFirst, sizeof(valFirst));
+    const bool copiedSecond = CopyOut(second, &valSecond, sizeof(valSecond));
+    const bool copiedThird = CopyOut(third, &valThird, sizeof(valThird));
     if (!copiedFirst || !copiedSecond || !copiedThird) return ErrorInvalidArgument;
     return 0;
 }
@@ -242,12 +267,14 @@ int APS5_VABI sceVisionManagerRequestHeadDetection() {
     return 0;
 }
 
-int APS5_VABI sceVisionManagerRequestInitializeRegisterUserData() {
+int APS5_VABI sceVisionManagerRequestInitializeRegisterUserData(void* argument1) {
+    if (argument1 == nullptr) return ErrorInvalidArgument;
     NotImplemented_nid_no_patch(__func__);
     return 0;
 }
 
-int APS5_VABI sceVisionManagerRequestOpen() {
+int APS5_VABI sceVisionManagerRequestOpen(void* argument1) {
+    if (argument1 == nullptr) return ErrorInvalidArgument;
     NotImplemented_nid_no_patch(__func__);
     return 0;
 }
@@ -272,17 +299,20 @@ int APS5_VABI sceVisionManagerRequestStoreCameraImgY() {
     return 0;
 }
 
-int APS5_VABI sceVisionManagerSetCallbackForUpdateCalibrateHmdResult() {
+int APS5_VABI sceVisionManagerSetCallbackForUpdateCalibrateHmdResult(void* argument1) {
+    if (argument1 == nullptr) return ErrorInvalidArgument;
     NotImplemented_nid_no_patch(__func__);
     return 0;
 }
 
-int APS5_VABI sceVisionManagerSetCallbackForUpdateCalibrateStereoCameraResult() {
+int APS5_VABI sceVisionManagerSetCallbackForUpdateCalibrateStereoCameraResult(void* argument1) {
+    if (argument1 == nullptr) return ErrorInvalidArgument;
     NotImplemented_nid_no_patch(__func__);
     return 0;
 }
 
-int APS5_VABI sceVisionManagerSetCallbackForUpdateCalibrateTrackingLedResult() {
+int APS5_VABI sceVisionManagerSetCallbackForUpdateCalibrateTrackingLedResult(void* argument1) {
+    if (argument1 == nullptr) return ErrorInvalidArgument;
     NotImplemented_nid_no_patch(__func__);
     return 0;
 }
@@ -302,7 +332,8 @@ int APS5_VABI sceVisionManagerSetCallbackForUpdateRecog() {
     return 0;
 }
 
-int APS5_VABI sceVisionManagerSetCallbackForUpdateRunningStatus() {
+int APS5_VABI sceVisionManagerSetCallbackForUpdateRunningStatus(void* argument1, void* argument2) {
+    if (argument1 == nullptr || argument2 == nullptr) return ErrorInvalidArgument;
     NotImplemented_nid_no_patch(__func__);
     return 0;
 }
@@ -323,6 +354,7 @@ extern "C" {
 
 int APS5_VABI libSceVisionManagerUnknown__minus_R5dI6KjYpY_nid_no_patch(const std::uint32_t* input, std::uint32_t* output) {
     if (input == nullptr || output == nullptr) return ErrorInvalidArgument;
+    if (!CanWrite(output, sizeof(std::uint32_t) * 8)) return ErrorInvalidArgument;
     std::uint32_t localInput[2] = {};
     if (!CopyIn(localInput, input, sizeof(localInput))) return ErrorInvalidArgument;
     std::uint32_t localOutput[8] = {};

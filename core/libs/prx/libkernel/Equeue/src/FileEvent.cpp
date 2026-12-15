@@ -3,6 +3,8 @@
 #include "prx/libc/include/HostThread.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libkernel/File/include/File.hpp"
+#include "prx/libkernel/File/include/RandomDevice.hpp"
+#include "prx/libkernel/Semaphore/include/Ksem.hpp"
 #include "prx/libkernel/Socket/include/SocketRuntime.hpp"
 
 #include <atomic>
@@ -20,6 +22,7 @@
 #include <windows.h>
 #include <io.h>
 #include "prx/libkernel/File/include/DirectoryDescriptor.hpp"
+#include "prx/libc/include/WindowsVerbatimPath.hpp"
 #elif defined(__APPLE__)
 #include <fcntl.h>
 #include <sys/event.h>
@@ -41,6 +44,7 @@
 namespace {
 
 constexpr int GUEST_EBADF = 9;
+constexpr int GUEST_ENODEV = 19;
 constexpr int GUEST_EINVAL = 22;
 #ifdef __APPLE__
 static_assert(NOTE_DELETE == 0x0001 && NOTE_WRITE == 0x0002 && NOTE_EXTEND == 0x0004 && NOTE_ATTRIB == 0x0008 &&
@@ -357,7 +361,10 @@ void RunHostWatch(std::shared_ptr<VnodeWatch> watch, HostWatch host) {
 int OpenHostWatch(int descriptor, std::uint32_t notes, HostWatch& host) {
     if (const auto directory = File::DirectoryDescriptorPath(descriptor)) {
         host.directory = true;
-        host.target = ::CreateFileW(directory->wstring().c_str(), FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES,
+        std::error_code pathError;
+        const auto verbatim = NativeVerbatimPath_nid_no_patch(*directory, pathError);
+        const auto& openPath = pathError ? *directory : verbatim;
+        host.target = ::CreateFileW(openPath.c_str(), FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES,
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
     } else {
         const auto handle = reinterpret_cast<HANDLE>(::_get_osfhandle(descriptor));
@@ -715,11 +722,14 @@ int VnodeDescriptorError(int descriptor) {
     if (descriptor < 0) {
         return GUEST_EBADF;
     }
-    if (GuestSockets::IsOpen(descriptor)) {
+    if (GuestSockets::IsOpen(descriptor) || IsKsemDescriptor_nid_no_patch(descriptor)) {
         return GUEST_EINVAL;
     }
     if (!DescriptorIsOpen_nid_no_patch(descriptor)) {
         return GUEST_EBADF;
+    }
+    if (File::IsRandomDevice(descriptor) || File::IsNullDevice(descriptor)) {
+        return GUEST_ENODEV;
     }
     return IsKqueueDescriptor_nid_no_patch(descriptor) ? GUEST_EINVAL : 0;
 }
@@ -737,10 +747,10 @@ void SetVnodeNotes(KernelEqueueEvent& event, std::uint32_t fflags) {
 }
 
 int AddVnodeEvent(const KernelEqueueRef& queue, int descriptor, std::uint32_t fflags, std::uint16_t flags, void* udata) {
-    RequireVnodeNotes(fflags);
     if (const int error = VnodeDescriptorError(descriptor)) {
         return error;
     }
+    RequireVnodeNotes(fflags);
     HostWatch host;
     if (const int error = OpenHostWatch(descriptor, fflags, host)) {
         return error;
@@ -791,10 +801,10 @@ int APS5_VABI sceKernelAddFileEvent(KernelEqueue eq, int fd, int watch, void* ud
         return SCE_KERNEL_ERROR_EBADF;
     }
     const auto notes = static_cast<std::uint32_t>(watch);
-    RequireVnodeNotes(notes);
     if (const int error = VnodeDescriptorError(fd)) {
         return SceKernelError(error);
     }
+    RequireVnodeNotes(notes);
     const int edited = queue->EditEvent(static_cast<std::uintptr_t>(fd), EVFILT_VNODE, [notes, udata](KernelEqueueEvent& event) {
         event.event.udata = udata;
         SetVnodeNotes(event, notes);

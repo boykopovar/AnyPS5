@@ -2,12 +2,14 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <initializer_list>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
 #include <string>
 #include <unordered_set>
 
+#include "prx/libSceFont/include/FontInternal.hpp"
 #include "prx/libSceFont/include/FontTypes.hpp"
 
 namespace {
@@ -82,6 +84,10 @@ bool IsRightToLeft(const WritingLine& line) {
     return line.form == WRITING_FORM_HORIZONTAL_RTL;
 }
 
+bool TraverseBackwards(const WritingLine& line) {
+    return IsRightToLeft(line) && (!line.first || !(line.first->attribute & 0xFF00));
+}
+
 bool SpaceAfter(const WritingOrder& order) {
     return (order.attribute & WRITING_ATTRIBUTE_SPACE_AFTER) != 0;
 }
@@ -95,11 +101,11 @@ bool IsSpaced(const WritingOrder& before, const WritingOrder& after) {
 }
 
 float HeadSpace(const WritingLine& line, const WritingOrder& order) {
-    return IsRightToLeft(line) ? order.metrics.advanceX - order.metrics.Extent.left : order.metrics.Extent.left;
+    return TraverseBackwards(line) ? order.metrics.advanceX - order.metrics.Extent.left : order.metrics.Extent.left;
 }
 
 float TailSpace(const WritingLine& line, const WritingOrder& order) {
-    return IsRightToLeft(line) ? order.metrics.Extent.right : order.metrics.advanceX - order.metrics.Extent.right;
+    return TraverseBackwards(line) ? order.metrics.Extent.right : order.metrics.advanceX - order.metrics.Extent.right;
 }
 
 void ResetOrders(WritingLine& line) {
@@ -233,9 +239,15 @@ extern "C" {
 
 int APS5_VABI sceFontCreateWritingLine(const FontMemory* memory, std::int32_t writingForm, const void* writingLineDetail, void** pWritingLine) {
     if (!memory) return SCE_FONT_ERROR_INVALID_PARAMETER;
-    if (!IsMemoryValid(memory)) return SCE_FONT_ERROR_INVALID_MEMORY;
+    FontMemory probed{};
+    if (!Font::CopyInGuest(probed, memory) || !probed.iface) return SCE_FONT_ERROR_INVALID_MEMORY;
+    FontMemoryInterface iface{};
+    if (!Font::CopyInGuest(iface, probed.iface)) return SCE_FONT_ERROR_INVALID_MEMORY;
+    FontMemory validated = probed;
+    validated.iface = &iface;
+    if (!IsMemoryValid(&validated)) return SCE_FONT_ERROR_INVALID_MEMORY;
     if (!pWritingLine || writingLineDetail || (writingForm != WRITING_FORM_HORIZONTAL_RTL && writingForm != WRITING_FORM_HORIZONTAL_LTR)) return SCE_FONT_ERROR_INVALID_PARAMETER;
-    void* allocation = memory->iface->alloc(memory->mspace_handle, sizeof(WritingLine));
+    void* allocation = iface.alloc(probed.mspace_handle, sizeof(WritingLine));
     if (!allocation) return SCE_FONT_ERROR_ALLOCATION_FAILED;
     auto* line = std::construct_at(static_cast<WritingLine*>(allocation));
     line->memory = memory;
@@ -246,20 +258,31 @@ int APS5_VABI sceFontCreateWritingLine(const FontMemory* memory, std::int32_t wr
             lines.insert(line);
         } catch (...) {
             std::destroy_at(line);
-            memory->iface->dealloc(memory->mspace_handle, allocation);
+            iface.dealloc(probed.mspace_handle, allocation);
             throw;
         }
     }
-    *pWritingLine = line;
+    if (!Font::CopyOutGuest(pWritingLine, static_cast<void*>(line))) {
+        {
+            std::lock_guard lock(linesMutex);
+            lines.erase(line);
+        }
+        std::destroy_at(line);
+        iface.dealloc(probed.mspace_handle, allocation);
+        return SCE_FONT_ERROR_INVALID_PARAMETER;
+    }
     return SCE_FONT_OK;
 }
 
 int APS5_VABI sceFontDestroyWritingLine(void** pWritingLine) {
-    if (!pWritingLine || !*pWritingLine) return SCE_FONT_ERROR_INVALID_PARAMETER;
-    auto* line = static_cast<WritingLine*>(*pWritingLine);
+    if (!pWritingLine) return SCE_FONT_ERROR_INVALID_PARAMETER;
+    void* handle = nullptr;
+    if (!Font::CopyInGuest(handle, pWritingLine) || !handle) return SCE_FONT_ERROR_INVALID_PARAMETER;
+    auto* line = static_cast<WritingLine*>(handle);
     {
         std::lock_guard lock(linesMutex);
         if (!lines.contains(line) || !IsMemoryValid(line->memory)) return SCE_FONT_ERROR_INVALID_WRITING;
+        if (!Font::CopyOutGuest(pWritingLine, static_cast<void*>(nullptr))) return SCE_FONT_ERROR_INVALID_PARAMETER;
         lines.erase(line);
     }
     const FontMemory* memory = line->memory;
@@ -267,7 +290,6 @@ int APS5_VABI sceFontDestroyWritingLine(void** pWritingLine) {
     line->kind = 0;
     std::destroy_at(line);
     memory->iface->dealloc(memory->mspace_handle, line);
-    *pWritingLine = nullptr;
     return SCE_FONT_OK;
 }
 
@@ -292,6 +314,11 @@ int APS5_VABI sceFontWritingLineWritesOrder(void* writingLine, std::uint64_t wri
         if (!lines.contains(line)) return SCE_FONT_ERROR_INVALID_WRITING;
     }
     if (!IsMemoryValid(line->memory)) return SCE_FONT_ERROR_INVALID_PARAMETER;
+    FontWritingMetrics localMetrics{};
+    if (writingMetrics) {
+        const bool copied = GuestCopyIn_nid_no_patch(&localMetrics, writingMetrics, sizeof(localMetrics));
+        if (!copied) return SCE_FONT_ERROR_INVALID_PARAMETER;
+    }
     if (line->cursor) ResetOrders(*line);
     void* allocation = line->memory->iface->alloc(line->memory->mspace_handle, sizeof(WritingOrder));
     if (!allocation) return SCE_FONT_ERROR_ALLOCATION_FAILED;
@@ -299,7 +326,7 @@ int APS5_VABI sceFontWritingLineWritesOrder(void* writingLine, std::uint64_t wri
     if (!line->last) line->first = order;
     order->orderer = writingOrderer;
     order->attribute = writingAttribute;
-    if (writingMetrics) order->metrics = *writingMetrics;
+    if (writingMetrics) order->metrics = localMetrics;
     Link(*line, order, level);
     if (!order->prev) line->head = order;
     if (!order->next) line->tail = order;
@@ -328,7 +355,7 @@ const FontWritingLineStep* APS5_VABI sceFontWritingLineRefersRenderStep(void* wr
         line->step.Metrics = {};
         line->renderMetrics = {};
     }
-    const bool rightToLeft = IsRightToLeft(*line);
+    const bool rightToLeft = TraverseBackwards(*line);
     WritingOrder* next = nullptr;
     if (rightToLeft) {
         next = line->cursor ? line->cursor->prev : line->tail;
@@ -347,7 +374,7 @@ const FontWritingLineStep* APS5_VABI sceFontWritingLineRefersRenderStep(void* wr
     } else {
         const WritingOrder* stepped = next->prev;
         if (stepped && IsSpaced(*stepped, *next))
-            line->steppedSpace += stepped->metrics.advanceX - stepped->metrics.Extent.right + next->metrics.Extent.left;
+            line->steppedSpace += TailSpace(*line, *stepped) + HeadSpace(*line, *next);
     }
     line->cursor = next;
     line->step.Metrics = next->metrics;
@@ -360,12 +387,12 @@ const FontWritingLineStep* APS5_VABI sceFontWritingLineRefersRenderStep(void* wr
 
 int APS5_VABI sceFontWritingLineGetRenderMetrics(void* writingLine, FontWritingMetrics* writingMetrics) {
     if (!writingMetrics) return SCE_FONT_ERROR_INVALID_PARAMETER;
-    *writingMetrics = {};
+    if (!Font::CopyOutGuest(writingMetrics, FontWritingMetrics{})) return SCE_FONT_ERROR_INVALID_PARAMETER;
     if (!writingLine) return SCE_FONT_ERROR_INVALID_PARAMETER;
     auto* line = static_cast<WritingLine*>(writingLine);
     std::lock_guard lock(linesMutex);
     if (!lines.contains(line)) return SCE_FONT_ERROR_INVALID_WRITING;
-    *writingMetrics = line->renderMetrics;
+    if (!Font::CopyOutGuest(writingMetrics, line->renderMetrics)) return SCE_FONT_ERROR_INVALID_PARAMETER;
     return SCE_FONT_OK;
 }
 
@@ -379,26 +406,42 @@ int APS5_VABI sceFontWritingLineGetOrderingSpace(void* writingLine, float* advan
         else if (line->form != WRITING_FORM_HORIZONTAL_RTL && line->form != WRITING_FORM_HORIZONTAL_LTR) error = SCE_FONT_ERROR_INVALID_PARAMETER;
     }
     if (error != SCE_FONT_OK) {
-        if (advanceSpace) *advanceSpace = 0.0f;
-        if (headSpace) *headSpace = 0.0f;
-        if (inlineSpace) *inlineSpace = 0.0f;
-        if (tailSpace) *tailSpace = 0.0f;
+        for (float* space : {advanceSpace, headSpace, inlineSpace, tailSpace}) {
+            if (space) Font::CopyOutGuest(space, 0.0f);
+        }
         return error;
     }
     if (headSpace && !tailSpace) Unsupported(__func__, "a head space pointer without a tail space pointer is not modelled");
-    if (advanceSpace) *advanceSpace = line->advanceX;
+    if (advanceSpace && !Font::CopyOutGuest(advanceSpace, line->advanceX)) return SCE_FONT_ERROR_INVALID_PARAMETER;
     if (headSpace) {
         const WritingOrder* leading = IsRightToLeft(*line) ? line->tail : line->head;
         const WritingOrder* trailing = IsRightToLeft(*line) ? line->head : line->tail;
-        if (IsRightToLeft(*line)) {
-            *headSpace = leading ? leading->metrics.Extent.right : 0.0f;
-            *tailSpace = trailing ? trailing->metrics.advanceX - trailing->metrics.Extent.left : 0.0f;
+        float head = 0.0f;
+        float tail = 0.0f;
+        if (IsRightToLeft(*line) && !TraverseBackwards(*line)) {
+            float x = 0, left = 0, right = 0;
+            bool ink = false;
+            for (auto* run = line->head; run; run = run->next) {
+                const auto& box = run->metrics.Extent;
+                if (box.left != box.right) {
+                    if (!ink || x + box.left < left) left = x + box.left;
+                    if (!ink || x + box.right > right) right = x + box.right;
+                    ink = true;
+                }
+                x += run->metrics.advanceX;
+            }
+            head = right;
+            tail = x - left;
+        } else if (IsRightToLeft(*line)) {
+            head = leading ? leading->metrics.Extent.right : 0.0f;
+            tail = trailing ? trailing->metrics.advanceX - trailing->metrics.Extent.left : 0.0f;
         } else {
-            *headSpace = leading ? leading->metrics.Extent.left : 0.0f;
-            *tailSpace = trailing ? trailing->metrics.advanceX - trailing->metrics.Extent.right : 0.0f;
+            head = leading ? leading->metrics.Extent.left : 0.0f;
+            tail = trailing ? trailing->metrics.advanceX - trailing->metrics.Extent.right : 0.0f;
         }
+        if (!Font::CopyOutGuest(headSpace, head) || !Font::CopyOutGuest(tailSpace, tail)) return SCE_FONT_ERROR_INVALID_PARAMETER;
     }
-    if (inlineSpace) *inlineSpace = line->orderingSpace;
+    if (inlineSpace && !Font::CopyOutGuest(inlineSpace, line->orderingSpace)) return SCE_FONT_ERROR_INVALID_PARAMETER;
     return SCE_FONT_OK;
 }
 

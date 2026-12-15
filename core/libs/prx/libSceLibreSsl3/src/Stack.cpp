@@ -58,6 +58,10 @@
 
 #include "prx/libSceLibreSsl3/include/Api.hpp"
 #include "prx/libc/include/Api.hpp"
+#include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
+#include <cerrno>
+#include <cstdint>
 #include <limits>
 #include <stdexcept>
 
@@ -86,26 +90,81 @@ LibreSslStack* APS5_VABI sk_new_nid_postfix(StackCompare compare) {
     return stack;
 }
 
+void* APS5_VABI sk_pop_nid_disambig1_nid_postfix(LibreSslStack* stack) {
+    if (!stack) return nullptr;
+    LibreSslStack guestStack{};
+    int savedErrno = errno;
+    bool copied = GuestCopyIn_nid_no_patch(&guestStack, stack, sizeof(guestStack));
+    errno = savedErrno;
+    if (!copied) throw std::invalid_argument("sk_pop: unreadable stack");
+    if (guestStack.num <= 0) return nullptr;
+    if (!guestStack.data) throw std::invalid_argument("sk_pop: null element array");
+    const auto base = reinterpret_cast<std::uintptr_t>(guestStack.data);
+    const auto offset = static_cast<std::size_t>(guestStack.num - 1) * sizeof(char*);
+    if (base > std::numeric_limits<std::uintptr_t>::max() - offset - sizeof(char*)) {
+        throw std::invalid_argument("sk_pop: unreadable element array");
+    }
+    char* element = nullptr;
+    savedErrno = errno;
+    copied = GuestCopyIn_nid_no_patch(&element, reinterpret_cast<const char*>(base + offset), sizeof(element));
+    errno = savedErrno;
+    if (!copied) throw std::invalid_argument("sk_pop: unreadable element array");
+    const int count = guestStack.num - 1;
+    savedErrno = errno;
+    copied = GuestCopyOut_nid_no_patch(&stack->num, &count, sizeof(count));
+    errno = savedErrno;
+    if (!copied) throw std::invalid_argument("sk_pop: unwritable stack");
+    return element;
+}
+
 int APS5_VABI sk_push_nid_postfix(LibreSslStack* stack, void* element) {
     if (!stack) throw std::invalid_argument("sk_push: null stack");
-    if (stack->num < 0) throw std::invalid_argument("sk_push: negative element count");
-    if (static_cast<long long>(stack->numAlloc) <= static_cast<long long>(stack->num) + 1) {
-        if (stack->numAlloc > std::numeric_limits<int>::max() / 2) throw std::length_error("sk_push: element array cannot double");
-        auto** const grown = static_cast<char**>(reallocarray_nid_postfix(stack->data, stack->numAlloc, 2 * sizeof(char*)));
-        if (!grown) return 0;
-        stack->data = grown;
-        stack->numAlloc *= 2;
+    LibreSslStack guestStack{};
+    if (!GuestCopyIn_nid_no_patch(&guestStack, stack, sizeof(guestStack)) || !GuestWritable_nid_no_patch(stack, sizeof(*stack))) {
+        throw std::invalid_argument("sk_push: invalid stack");
     }
-    if (!stack->data) throw std::invalid_argument("sk_push: null element array");
-    stack->data[stack->num] = static_cast<char*>(element);
-    ++stack->num;
-    stack->sorted = 0;
-    return stack->num;
+    if (guestStack.num < 0) throw std::invalid_argument("sk_push: negative element count");
+    if (static_cast<long long>(guestStack.numAlloc) <= static_cast<long long>(guestStack.num) + 1) {
+        if (guestStack.numAlloc > std::numeric_limits<int>::max() / 2) throw std::length_error("sk_push: element array cannot double");
+        if (guestStack.data && !GuestWritable_nid_no_patch(guestStack.data, sizeof(char*))) {
+            throw std::invalid_argument("sk_push: unwritable element array");
+        }
+        auto** const grown = static_cast<char**>(reallocarray_nid_postfix(guestStack.data, guestStack.numAlloc, 2 * sizeof(char*)));
+        if (!grown) return 0;
+        guestStack.data = grown;
+        guestStack.numAlloc *= 2;
+    }
+    if (!guestStack.data) throw std::invalid_argument("sk_push: null element array");
+    const auto base = reinterpret_cast<std::uintptr_t>(guestStack.data);
+    const auto offset = static_cast<std::size_t>(guestStack.num) * sizeof(char*);
+    if (base > std::numeric_limits<std::uintptr_t>::max() - offset - sizeof(char*)) {
+        throw std::invalid_argument("sk_push: unwritable element array");
+    }
+    auto* const slot = reinterpret_cast<void*>(base + offset);
+    {
+        struct ErrnoRestore {
+            int saved = errno;
+            ~ErrnoRestore() { errno = saved; }
+        } const restoreErrno;
+        const GuestArena::HostWrite slotWrite(slot, sizeof(char*));
+        if (!slotWrite.Open() || !GuestWritable_nid_no_patch(slot, sizeof(char*))) {
+            throw std::invalid_argument("sk_push: unwritable element array");
+        }
+        guestStack.data[guestStack.num] = static_cast<char*>(element);
+    }
+    ++guestStack.num;
+    guestStack.sorted = 0;
+    if (!GuestCopyOut_nid_no_patch(stack, &guestStack, sizeof(guestStack))) {
+        throw std::invalid_argument("sk_push: unwritable stack");
+    }
+    return guestStack.num;
 }
 
 void APS5_VABI sk_free_nid_postfix(LibreSslStack* stack) {
     if (!stack) return;
-    free_nid_postfix(stack->data);
+    LibreSslStack guestStack{};
+    if (!GuestCopyIn_nid_no_patch(&guestStack, stack, sizeof(guestStack))) throw std::invalid_argument("sk_free: unreadable stack");
+    free_nid_postfix(guestStack.data);
     free_nid_postfix(stack);
 }
 

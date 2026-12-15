@@ -1,22 +1,56 @@
 #include "prx/libc/include/Api.hpp"
+#include "prx/libc/include/GuestArena.hpp"
+#ifndef _WIN32
+#include "prx/libc/include/GuestWriteWatch.hpp"
+#endif
 #include "prx/libScePosixForWebKit/include/Api.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <cstdint>
 #include <climits>
 #include <cstring>
 #include <cstdio>
 #include <cstdlib>
 #include <functional>
+#include <source_location>
 #include <stdexcept>
 #include <string>
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 extern "C" char* suboptarg_nid_postfix;
 
-static void Require(bool condition) {
+static std::uintptr_t g_hostWriteAddr = 0;
+static std::size_t g_hostWriteBytes = 0;
+static std::size_t g_hostWriteHits = 0;
+static std::uintptr_t g_hostReadBegin = 0;
+static std::uintptr_t g_hostReadEnd = 0;
+static std::size_t g_hostReadHits = 0;
+static bool g_hostReadUnexpected = false;
+
+static void HostReadHook(std::uintptr_t address, std::size_t bytes) {
+    ++g_hostReadHits;
+    if (bytes != 1 || address < g_hostReadBegin || address >= g_hostReadEnd) g_hostReadUnexpected = true;
+}
+
+static void HostWriteHook(std::uintptr_t address, std::size_t bytes) {
+    if (address == g_hostWriteAddr && bytes == g_hostWriteBytes) ++g_hostWriteHits;
+    errno = EIO;
+}
+
+static void ThrowingHostWriteHook(std::uintptr_t, std::size_t) {
+    throw std::runtime_error("host write hook failure");
+}
+
+static void Require(bool condition, std::source_location location = std::source_location::current()) {
     if (!condition) {
-        std::fputs("Guest string check failed\n", stderr);
+        std::fprintf(stderr, "%s:%u: guest string check failed in %s\n", location.file_name(), static_cast<unsigned>(location.line()), location.function_name());
         std::abort();
     }
 }
@@ -258,6 +292,68 @@ static void CheckSscanfS() {
     Require(sscanf_s_nid_postfix("x", "%d", &number) == 0);
 }
 
+namespace {
+std::uintptr_t dirnameReadBegin = 0;
+std::size_t dirnameReadHits = 0;
+bool dirnameReadUnexpected = false;
+}
+
+static void CheckDirnameGuestPath() {
+    std::size_t page = 0;
+    char* memory = nullptr;
+#ifdef _WIN32
+    SYSTEM_INFO info{};
+    GetSystemInfo(&info);
+    page = info.dwPageSize;
+    memory = static_cast<char*>(VirtualAlloc(nullptr, 2 * page, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    Require(memory != nullptr);
+    DWORD previous = 0;
+    Require(VirtualProtect(memory + page, page, PAGE_NOACCESS, &previous) != 0);
+#else
+    const long size = sysconf(_SC_PAGESIZE);
+    Require(size > 0);
+    page = static_cast<std::size_t>(size);
+    memory = static_cast<char*>(mmap(nullptr, 2 * page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    Require(memory != MAP_FAILED);
+    Require(mprotect(memory + page, page, PROT_NONE) == 0);
+#endif
+    char* path = memory + page - 3;
+    std::memcpy(path, "/a", 3);
+    *__error_nid_postfix() = 71;
+    dirnameReadBegin = reinterpret_cast<std::uintptr_t>(path);
+    dirnameReadHits = 0;
+    dirnameReadUnexpected = false;
+    GuestArena::GuestArenaSetHostReadHook_nid_no_patch([](std::uintptr_t address, std::size_t bytes) {
+        if (bytes != 1 || dirnameReadHits >= 3 || address != dirnameReadBegin + dirnameReadHits) dirnameReadUnexpected = true;
+        ++dirnameReadHits;
+        errno = EIO;
+    });
+    const char* result = dirname_nid_postfix(path);
+    GuestArena::GuestArenaSetHostReadHook_nid_no_patch(nullptr);
+    Require(dirnameReadHits == 3 && !dirnameReadUnexpected);
+    Require(std::strcmp(result, "/") == 0 && *__error_nid_postfix() == 71);
+    const std::string deep = std::string(500, 'd') + "/leaf";
+    Require(std::strcmp(dirname_nid_postfix(deep.c_str()), std::string(500, 'd').c_str()) == 0);
+    const char* previousResult = dirname_nid_postfix("keep/value");
+    path[2] = 'b';
+    *__error_nid_postfix() = 0;
+    Require(dirname_nid_postfix(path) == nullptr && *__error_nid_postfix() == 14 && std::strcmp(previousResult, "keep") == 0);
+    GuestArena::GuestArenaSetHostReadHook_nid_no_patch([](std::uintptr_t, std::size_t) {
+        throw std::runtime_error("host read hook failure");
+    });
+    *__error_nid_postfix() = 0;
+    const char* failed = dirname_nid_postfix("throwing/read");
+    GuestArena::GuestArenaSetHostReadHook_nid_no_patch(nullptr);
+    Require(failed == nullptr && *__error_nid_postfix() == 14 && std::strcmp(previousResult, "keep") == 0);
+    *__error_nid_postfix() = 0;
+    Require(dirname_nid_postfix(reinterpret_cast<const char*>(0x10)) == nullptr && *__error_nid_postfix() == 14 && std::strcmp(previousResult, "keep") == 0);
+#ifdef _WIN32
+    VirtualFree(memory, 0, MEM_RELEASE);
+#else
+    munmap(memory, 2 * page);
+#endif
+}
+
 static bool CheckDirnameLengths() {
     const std::string longLeaf(4096, 'x');
     const std::string longestParent(1023, 'p');
@@ -300,6 +396,61 @@ static bool CheckDirnameLengths() {
         }
     }
     return passed;
+}
+
+static void CheckBasenameGuestPath() {
+    std::size_t page = 0;
+    char* memory = nullptr;
+#ifdef _WIN32
+    SYSTEM_INFO info{};
+    GetSystemInfo(&info);
+    page = info.dwPageSize;
+    memory = static_cast<char*>(VirtualAlloc(nullptr, 2 * page, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    Require(memory != nullptr);
+    DWORD previous = 0;
+    Require(VirtualProtect(memory + page, page, PAGE_NOACCESS, &previous) != 0);
+#else
+    const long size = sysconf(_SC_PAGESIZE);
+    Require(size > 0);
+    page = static_cast<std::size_t>(size);
+    memory = static_cast<char*>(mmap(nullptr, 2 * page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    Require(memory != MAP_FAILED);
+    Require(mprotect(memory + page, page, PROT_NONE) == 0);
+#endif
+    char* path = memory + page - 4;
+    std::memcpy(path, "a/b", 4);
+    char buffer[1024];
+    *__error_nid_postfix() = 71;
+    g_hostReadBegin = reinterpret_cast<std::uintptr_t>(path);
+    g_hostReadEnd = g_hostReadBegin + 4;
+    g_hostReadHits = 0;
+    g_hostReadUnexpected = false;
+    g_hostWriteAddr = reinterpret_cast<std::uintptr_t>(buffer);
+    g_hostWriteBytes = 2;
+    g_hostWriteHits = 0;
+    GuestArena::GuestArenaSetHostReadHook_nid_no_patch(&HostReadHook);
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&HostWriteHook);
+    const char* result = basename_r_nid_postfix(path, buffer);
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+    GuestArena::GuestArenaSetHostReadHook_nid_no_patch(nullptr);
+    Require(g_hostReadHits == 4 && !g_hostReadUnexpected);
+    Require(g_hostWriteHits == 1);
+    Require(result == buffer && std::strcmp(buffer, "b") == 0 && *__error_nid_postfix() == 71);
+    std::strcpy(buffer, "kept");
+    *__error_nid_postfix() = 71;
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&ThrowingHostWriteHook);
+    result = basename_r_nid_postfix(path, buffer);
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+    Require(result == nullptr && *__error_nid_postfix() == 14 && std::strcmp(buffer, "kept") == 0);
+    char* partial = memory + page - 2;
+    std::memcpy(partial, "ke", 2);
+    *__error_nid_postfix() = 0;
+    Require(basename_r_nid_postfix("abc", partial) == nullptr && *__error_nid_postfix() == 14 && std::memcmp(partial, "ke", 2) == 0);
+#ifdef _WIN32
+    VirtualFree(memory, 0, MEM_RELEASE);
+#else
+    munmap(memory, 2 * page);
+#endif
 }
 
 static void CheckBcopy() {
@@ -365,7 +516,45 @@ static void CheckStrtonum() {
     fails("-9999999999999999999999999999999999", LLONG_MIN, LLONG_MAX, "too small", 34);
     fails("9999999999999999999999999999999999", LLONG_MIN, LLONG_MAX, "too large", 34);
     *__error_nid_postfix() = 34;
-    Require(strtonum_nid_postfix("42", 0, 100, nullptr) == 42 && *__error_nid_postfix() == 34);
+    errno = 34;
+    Require(strtonum_nid_postfix("42", 0, 100, nullptr) == 42 && *__error_nid_postfix() == 34 && errno == 34);
+    std::size_t page = 0;
+    char* memory = nullptr;
+#ifdef _WIN32
+    SYSTEM_INFO info{};
+    GetSystemInfo(&info);
+    page = info.dwPageSize;
+    memory = static_cast<char*>(VirtualAlloc(nullptr, 2 * page, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    Require(memory != nullptr);
+    DWORD previous = 0;
+    Require(VirtualProtect(memory + page, page, PAGE_NOACCESS, &previous) != 0);
+#else
+    const long size = sysconf(_SC_PAGESIZE);
+    Require(size > 0);
+    page = static_cast<std::size_t>(size);
+    memory = static_cast<char*>(mmap(nullptr, 2 * page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    Require(memory != MAP_FAILED);
+    Require(mprotect(memory + page, page, PROT_NONE) == 0);
+#endif
+    const std::array<const char**, 2> badErrors = {
+        reinterpret_cast<const char**>(std::uintptr_t{0x10}),
+        reinterpret_cast<const char**>(memory + page)
+    };
+    for (const char** badError : badErrors) {
+        *__error_nid_postfix() = 71;
+        errno = 71;
+        Require(strtonum_nid_postfix("42", 0, 100, badError) == 0);
+        Require(*__error_nid_postfix() == 14 && errno == 14);
+        *__error_nid_postfix() = 71;
+        errno = 71;
+        Require(strtonum_nid_postfix("invalid", 0, 100, badError) == 0);
+        Require(*__error_nid_postfix() == 14 && errno == 14);
+    }
+#ifdef _WIN32
+    VirtualFree(memory, 0, MEM_RELEASE);
+#else
+    munmap(memory, 2 * page);
+#endif
 }
 
 static void CheckStrnlenSBounds() {
@@ -397,6 +586,7 @@ int main() {
     CheckStrtonum();
     CheckBcopy();
     if (!CheckDirnameLengths()) return 1;
+    CheckBasenameGuestPath();
     CheckCharacterConversionInSearches();
     CheckStrnlenSBounds();
     CheckBoundsCheckedFunctions();
@@ -420,8 +610,11 @@ int main() {
     Require(std::strcmp(dirname_nid_postfix(absolute), "/one") == 0);
     char rootChild[] = "/file";
     Require(std::strcmp(dirname_nid_postfix(rootChild), "/") == 0);
+    const char* parent = dirname_nid_postfix("a/long/parent/child");
+    Require(std::strcmp(dirname_nid_postfix(parent + 2), "long") == 0);
     char onlySlashes[] = "////";
     Require(std::strcmp(dirname_nid_postfix(onlySlashes), "/") == 0);
+    CheckDirnameGuestPath();
     Require(std::strcmp(basename_nid_postfix(nullptr), ".") == 0);
     Require(std::strcmp(basename_nid_postfix(""), ".") == 0);
     Require(std::strcmp(basename_nid_postfix("////"), "/") == 0);
@@ -440,6 +633,13 @@ int main() {
     Require(basename_r_nid_postfix(("/a/" + longest).c_str(), baseBuffer) == baseBuffer && std::strlen(baseBuffer) == 1023);
     *__error_nid_postfix() = 0;
     Require(basename_r_nid_postfix(longName.c_str(), baseBuffer) == nullptr && *__error_nid_postfix() == 63);
+    *__error_nid_postfix() = 0;
+    Require(basename_r_nid_postfix("/one/plain", reinterpret_cast<char*>(0x10)) == nullptr && *__error_nid_postfix() == 14);
+    *__error_nid_postfix() = 0;
+    std::memcpy(baseBuffer, "kept", 5);
+    Require(basename_r_nid_postfix(reinterpret_cast<const char*>(0x10), baseBuffer) == nullptr && *__error_nid_postfix() == 14 && std::strcmp(baseBuffer, "kept") == 0);
+    const std::string deep = std::string(5000, 'd') + "/leaf";
+    Require(basename_r_nid_postfix(deep.c_str(), baseBuffer) == baseBuffer && std::strcmp(baseBuffer, "leaf") == 0);
     const unsigned char loopbackBytes[4] = {127, 0, 0, 1};
     unsigned int loopback;
     std::memcpy(&loopback, loopbackBytes, sizeof(loopback));
@@ -549,21 +749,22 @@ int main() {
     Require(inetAton("1.2.3.4 trailing", "1.2.3.4"));
     Require(inetAton("1.2.3.4\n", "1.2.3.4"));
     Require(__inet_aton_nid_postfix("1.2.3.4", nullptr) == 1);
-    bool atonNullThrew = false;
-    try {
-        unsigned char address[4] = {0xA5, 0xA5, 0xA5, 0xA5};
-        __inet_aton_nid_postfix(nullptr, address);
-    } catch (const std::invalid_argument&) {
-        atonNullThrew = true;
-    }
-    Require(atonNullThrew);
-    bool addrNullThrew = false;
-    try {
-        __inet_addr_nid_postfix(nullptr);
-    } catch (const std::invalid_argument&) {
-        addrNullThrew = true;
-    }
-    Require(addrNullThrew);
+    errno = 71;
+    Require(__inet_aton_nid_postfix("1.2.3.4", reinterpret_cast<void*>(0x10)) == 0 && errno == 71);
+    const auto inetFaults = [](auto&& call) {
+        errno = 71;
+        try {
+            call();
+        } catch (const std::runtime_error& error) {
+            const std::string message = error.what();
+            return message.starts_with("__inet_aton_nid_postfix") && message.find("faults on") != std::string::npos && errno == 71;
+        }
+        return false;
+    };
+    unsigned char nullTextAddress[4] = {0xA5, 0xA5, 0xA5, 0xA5};
+    Require(inetFaults([&] { __inet_aton_nid_postfix(nullptr, nullTextAddress); }));
+    Require(nullTextAddress[0] == 0xA5 && nullTextAddress[3] == 0xA5);
+    Require(inetFaults([] { __inet_addr_nid_postfix(nullptr); }));
     for (const char* invalid : {"", " 1.2.3.4", "1.2.3.4.5", "256.1.1.1", "1.2.3.256", "1.2.65536", "08", "1..2", "a.b.c.d",
              "1.2.3.4x", "0x", "1.2.3.", "-1"}) {
         unsigned char address[4] = {0xA5, 0xA5, 0xA5, 0xA5};
@@ -845,5 +1046,145 @@ int main() {
     Require(modeBuffer[0] == 'w');
     strmode_nid_postfix(0, modeBuffer);
     Require(std::memcmp(modeBuffer, "?--------- ", 11) == 0);
+    *__error_nid_postfix() = 71;
+    strmode_nid_postfix(0100644, reinterpret_cast<char*>(std::uintptr_t{0x10}));
+    Require(*__error_nid_postfix() == 71);
+    char modeRow[16];
+    std::memset(modeRow, '!', sizeof(modeRow));
+    strmode_nid_postfix(0106755, modeRow + 1);
+    Require(modeRow[0] == '!' && std::memcmp(modeRow + 1, "-rwsr-sr-x ", 12) == 0 && modeRow[13] == '!');
+    {
+        auto rejects = [](auto&& call) {
+            errno = 71;
+            try {
+                call();
+            } catch (const std::runtime_error&) {
+                Require(errno == 71);
+                return;
+            }
+            Require(false);
+        };
+        const std::size_t pageSize =
+#ifdef _WIN32
+            4096;
+#else
+            static_cast<std::size_t>(sysconf(_SC_PAGESIZE) > 0 ? sysconf(_SC_PAGESIZE) : 4096);
+#endif
+        void* roPage = nullptr;
+        char* roCursor = nullptr;
+#ifdef _WIN32
+        roPage = VirtualAlloc(nullptr, pageSize, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        Require(roPage != nullptr);
+#else
+        roPage = mmap(nullptr, pageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        Require(roPage != MAP_FAILED);
+#endif
+        std::memcpy(roPage, "ro,rw", 6);
+        roCursor = static_cast<char*>(roPage);
+        auto* roPtrSlot = reinterpret_cast<char**>(static_cast<char*>(roPage) + 64);
+        *roPtrSlot = roCursor;
+#ifdef _WIN32
+        DWORD oldProtect = 0;
+        Require(VirtualProtect(roPage, pageSize, PAGE_READONLY, &oldProtect) != 0);
+#else
+        Require(mprotect(roPage, pageSize, PROT_READ) == 0);
+#endif
+        char* const roTokens[] = {const_cast<char*>("ro"), const_cast<char*>("rw"), nullptr};
+        char opts[] = "ro,rw";
+        char* cur = opts;
+        char* val = opts;
+        auto* badPtr = reinterpret_cast<char*>(std::uintptr_t{0x10});
+        auto* badPtrPtr = reinterpret_cast<char**>(std::uintptr_t{0x10});
+        auto* badTokens = reinterpret_cast<char* const*>(std::uintptr_t{0x10});
+        char* badTokArray[] = {badPtr, nullptr};
+        rejects([&] { getsubopt_nid_postfix(badPtrPtr, roTokens, &val); });
+        Require(val == opts);
+        rejects([&] { getsubopt_nid_postfix(&badPtr, roTokens, &val); });
+        Require(val == opts && badPtr == reinterpret_cast<char*>(std::uintptr_t{0x10}));
+        rejects([&] { getsubopt_nid_postfix(&cur, roTokens, badPtrPtr); });
+        Require(cur == opts && std::strcmp(opts, "ro,rw") == 0);
+        rejects([&] { getsubopt_nid_postfix(&cur, badTokens, &val); });
+        Require(cur == opts && val == opts && std::strcmp(opts, "ro,rw") == 0);
+        rejects([&] { getsubopt_nid_postfix(&cur, badTokArray, &val); });
+        Require(cur == opts && val == opts && std::strcmp(opts, "ro,rw") == 0);
+        rejects([&] { getsubopt_nid_postfix(roPtrSlot, roTokens, &val); });
+        Require(val == opts);
+        rejects([&] { getsubopt_nid_postfix(&cur, roTokens, roPtrSlot); });
+        Require(cur == opts && std::strcmp(opts, "ro,rw") == 0);
+        char* roOptCur = roCursor;
+        rejects([&] { getsubopt_nid_postfix(&roOptCur, roTokens, &val); });
+        Require(roOptCur == roCursor && val == opts);
+
+#ifdef _WIN32
+        void* rwPage = VirtualAlloc(nullptr, pageSize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        Require(rwPage != nullptr);
+#else
+        void* rwPage = mmap(nullptr, pageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        Require(rwPage != MAP_FAILED);
+#endif
+        struct SubOptState {
+            char* cursor;
+            char* value;
+            char text[32];
+        };
+        char* const rwTokens[] = {const_cast<char*>("size"), const_cast<char*>("ro"), nullptr};
+        auto* state = static_cast<SubOptState*>(rwPage);
+        std::strcpy(state->text, "ro,rw");
+        state->cursor = state->text;
+        state->value = state->text;
+
+        g_hostWriteAddr = reinterpret_cast<std::uintptr_t>(roPtrSlot);
+        g_hostWriteBytes = sizeof(*roPtrSlot);
+        g_hostWriteHits = 0;
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&HostWriteHook);
+        rejects([&] { getsubopt_nid_postfix(&state->cursor, roTokens, roPtrSlot); });
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+        Require(errno == 71 && g_hostWriteHits == 1);
+
+        state->cursor = roCursor;
+        g_hostWriteAddr = reinterpret_cast<std::uintptr_t>(roCursor + 2);
+        g_hostWriteBytes = 1;
+        g_hostWriteHits = 0;
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&HostWriteHook);
+        rejects([&] { getsubopt_nid_postfix(&state->cursor, roTokens, &state->value); });
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+        Require(errno == 71 && g_hostWriteHits == 1);
+
+        std::strcpy(state->text, "size=1024,ro");
+        state->cursor = state->text;
+        state->value = nullptr;
+        g_hostWriteAddr = reinterpret_cast<std::uintptr_t>(&state->value);
+        g_hostWriteBytes = sizeof(state->value);
+        g_hostWriteHits = 0;
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&HostWriteHook);
+        errno = EINVAL;
+        Require(getsubopt_nid_postfix(&state->cursor, rwTokens, &state->value) == 0);
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+        Require(errno == EINVAL && g_hostWriteHits == 2);
+        Require(state->value != nullptr && std::strcmp(state->value, "1024") == 0 && std::strcmp(state->cursor, "ro") == 0);
+#ifndef _WIN32
+        if (GuestWriteWatch::GuestWriteWatchAvailable_nid_postfix()) {
+            std::strcpy(state->text, "size=2048,ro");
+            state->cursor = state->text;
+            state->value = nullptr;
+            GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(rwPage, pageSize);
+            if (GuestWriteWatch::GuestWriteWatchCovers_nid_postfix(reinterpret_cast<std::uintptr_t>(rwPage), pageSize)) {
+                const auto ignore = [](void*, std::uintptr_t, std::uintptr_t) {};
+                GuestWriteWatch::GuestWriteWatchCollect_nid_postfix(reinterpret_cast<std::uintptr_t>(rwPage), pageSize, ignore, nullptr);
+                GuestWriteWatch::GuestWriteWatchCollect_nid_postfix(reinterpret_cast<std::uintptr_t>(rwPage), pageSize, ignore, nullptr);
+                Require(getsubopt_nid_postfix(&state->cursor, rwTokens, &state->value) == 0);
+                Require(state->value != nullptr && std::strcmp(state->value, "2048") == 0 && std::strcmp(state->cursor, "ro") == 0);
+            }
+            GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(rwPage, pageSize);
+        }
+#endif
+#ifdef _WIN32
+        VirtualFree(rwPage, 0, MEM_RELEASE);
+        VirtualFree(roPage, 0, MEM_RELEASE);
+#else
+        munmap(rwPage, pageSize);
+        munmap(roPage, pageSize);
+#endif
+    }
     return CheckMemcpyOverlap() ? 0 : 1;
 }

@@ -1,4 +1,5 @@
 #include "prx/libkernel/include/Api.hpp"
+#include "prx/libkernel/Pthread/include/Barrier.hpp"
 #include "SceTypes.hpp"
 #include <array>
 #include <atomic>
@@ -71,6 +72,9 @@ int main() {
     DestroyWhileWaiting();
     PthreadBarrierattrPrivate* missing = nullptr;
     int pshared = -1;
+    PthreadBarrierPrivate* nullBarrier = nullptr;
+    Require(pthread_barrier_wait_nid_postfix(nullptr) == GUEST_EINVAL);
+    Require(pthread_barrier_wait_nid_postfix(&nullBarrier) == GUEST_EINVAL);
     Require(pthread_barrierattr_init_nid_postfix(nullptr) == GUEST_EINVAL);
     Require(pthread_barrierattr_destroy_nid_postfix(nullptr) == GUEST_EINVAL);
     Require(pthread_barrierattr_destroy_nid_postfix(&missing) == GUEST_EINVAL);

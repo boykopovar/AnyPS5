@@ -47,6 +47,24 @@ foreach(mode IN ITEMS prepare materialize recompile)
     endif()
 endforeach()
 
+set(directory "${CAPTURE}/José 測試")
+set(request "－－spv")
+set(toolDirectory "${CAPTURE}/entry ＂")
+file(REMOVE_RECURSE "${directory}" "${toolDirectory}")
+file(MAKE_DIRECTORY "${directory}")
+file(COPY_FILE "${CAPTURE}/inactive.req" "${directory}/${request}")
+get_filename_component(toolName "${TOOL}" NAME)
+file(COPY "${TOOL}" DESTINATION "${toolDirectory}")
+foreach(tool IN ITEMS "${TOOL}" "${toolDirectory}/${toolName}")
+    file(REMOVE "${directory}/${request}.spv")
+    execute_process(COMMAND "${tool}" --spv "${request}"
+        WORKING_DIRECTORY "${directory}" RESULT_VARIABLE code OUTPUT_VARIABLE output ERROR_VARIABLE errors)
+    if(NOT code STREQUAL "0" OR NOT EXISTS "${directory}/${request}.spv")
+        message(FATAL_ERROR "${tool} did not replay a request under a Unicode path: ${code}\n${output}${errors}")
+    endif()
+endforeach()
+file(REMOVE_RECURSE "${directory}" "${toolDirectory}")
+
 execute_process(COMMAND "${TOOL}" --prepare "${CAPTURE}/invalid.req" RESULT_VARIABLE code OUTPUT_VARIABLE output ERROR_VARIABLE errors)
 if(NOT code STREQUAL "0" OR NOT output MATCHES "prepared: [0-9]+ SPIR-V words")
     message(FATAL_ERROR "preparation of the synthetic request failed: ${code}\n${output}${errors}")
@@ -70,6 +88,26 @@ endif()
 execute_process(COMMAND "${TOOL}" --maintenance8 --materialize "${CAPTURE}/inactive.req" RESULT_VARIABLE code OUTPUT_VARIABLE output ERROR_VARIABLE errors)
 if(NOT code STREQUAL "0" OR NOT output MATCHES "materialized: [0-9]+ SPIR-V words")
     message(FATAL_ERROR "prepared replay with maintenance8 failed: ${code}\n${output}${errors}")
+endif()
+
+foreach(case IN ITEMS "unused;unused" "float;float" "all_bits;all bits")
+    list(GET case 0 file)
+    list(GET case 1 label)
+    execute_process(COMMAND "${TOOL}" --mem "${CAPTURE}/pixel_${file}.req" WORKING_DIRECTORY "${CAPTURE}" OUTPUT_VARIABLE output ERROR_VARIABLE errors)
+    if(NOT output MATCHES "pixel: 3 interpolators, SPI_PS_INPUT_ADDR 0x00001002, front face ${label}[\r\n]"
+            OR NOT output MATCHES "SPI_PS_INPUT_CNTL_0 = 0x00000000"
+            OR NOT output MATCHES "SPI_PS_INPUT_CNTL_1 = 0x00000401"
+            OR NOT output MATCHES "SPI_PS_INPUT_CNTL_2 = 0x00000423"
+            OR output MATCHES "SPI_PS_INPUT_CNTL_3")
+        message(FATAL_ERROR "--mem did not print the pixel inputs of pixel_${file}.req\n${output}${errors}")
+    endif()
+endforeach()
+
+execute_process(COMMAND "${TOOL}" --mem "${CAPTURE}/vertex.req" WORKING_DIRECTORY "${CAPTURE}" OUTPUT_VARIABLE output ERROR_VARIABLE errors)
+if(NOT output MATCHES "vertex: 1 fetched resources, fetch embedded yes"
+        OR NOT output MATCHES "resource 0: V# 22f7e3f8 00280010 000006b7 00032fac, attribute 5, VGPR 12 count 3, fetch index 1"
+        OR output MATCHES "resource 1:")
+    message(FATAL_ERROR "--mem did not print the vertex fetch resources\n${output}${errors}")
 endif()
 
 foreach(mode IN ITEMS --prepare --materialize)

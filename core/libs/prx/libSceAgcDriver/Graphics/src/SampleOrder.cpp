@@ -6,13 +6,16 @@
 #include "prx/libSceAgcDriver/Graphics/include/Resources.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureDetiler.hpp"
 #include "prx/libSceAgcDriver/Graphics/shaders/SampleOrderDepth_spv.h"
+#include "prx/libSceAgcDriver/Graphics/shaders/SampleOrderDepthSingle_spv.h"
 #include "prx/libSceAgcDriver/Graphics/shaders/SampleOrderR16_spv.h"
 #include "prx/libSceAgcDriver/Graphics/shaders/SampleOrderR32_spv.h"
 #include "prx/libSceAgcDriver/Graphics/shaders/SampleOrderR8_spv.h"
 #include "prx/libSceAgcDriver/Graphics/shaders/SampleOrderRG32_spv.h"
 #include "prx/libSceAgcDriver/Graphics/shaders/SampleOrderRGBA32_spv.h"
 #include "prx/libSceAgcDriver/Graphics/shaders/SampleOrderStencilBits_spv.h"
+#include "prx/libSceAgcDriver/Graphics/shaders/SampleOrderStencilBitsSingle_spv.h"
 #include "prx/libSceAgcDriver/Graphics/shaders/SampleOrderStencilExport_spv.h"
+#include "prx/libSceAgcDriver/Graphics/shaders/SampleOrderStencilExportSingle_spv.h"
 #include "prx/libSceAgcDriver/Graphics/shaders/SampleOrderVertex_spv.h"
 #include <algorithm>
 #include <array>
@@ -154,6 +157,8 @@ private:
     }
 };
 
+constexpr std::array<VkDynamicState, 4> depthOrderDynamicStates{VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR, VK_DYNAMIC_STATE_STENCIL_WRITE_MASK, VK_DYNAMIC_STATE_STENCIL_REFERENCE};
+
 class SampleOrders {
 public:
     explicit SampleOrders(const Context& context) : context(context) {
@@ -175,16 +180,27 @@ public:
         write.pImageInfo = &imageInfo;
         context.Function<PFN_vkUpdateDescriptorSets>("vkUpdateDescriptorSets")(context.device, 1, &write, 0, nullptr);
         const StoragePush push{map, {region.width, region.height}, target.samples};
-        context.Resolved(&DeviceFunctions::cmdBindPipeline, "vkCmdBindPipeline")(commands, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+        context.BindComputePipeline(commands, pipeline);
         context.Resolved(&DeviceFunctions::cmdBindDescriptorSets, "vkCmdBindDescriptorSets")(commands, VK_PIPELINE_BIND_POINT_COMPUTE, storagePipelineLayout, 0, 1, &set, 0, nullptr);
         context.Resolved(&DeviceFunctions::cmdPushConstants, "vkCmdPushConstants")(commands, storagePipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
         context.Resolved(&DeviceFunctions::cmdDispatch, "vkCmdDispatch")(commands, ((region.width + 1u) / 2u + 7u) / 8u, ((region.height + 1u) / 2u + 7u) / 8u, 1);
     }
 
-    void Depth(VkCommandBuffer commands, const SampleOrderTarget& target, const std::array<std::uint32_t, 4>& map, VkExtent2D region, const SampleOrderPass& order, std::vector<std::shared_ptr<void>>& kept) {
+    void Depth(CommandState& recording, const SampleOrderTarget& target, const std::array<std::uint32_t, 4>& map, VkExtent2D region, const SampleOrderPass& order, std::vector<std::shared_ptr<void>>& kept) {
+        const bool stencil = target.method != SampleOrderMethod::Depth;
+        const auto copy = Save(recording.Commands(), target, region, order);
+        kept.push_back(copy);
+        drawDepth(recording, target, map, region, order, copy->depthView, stencil ? copy->stencilView : copy->depthView, kept);
+    }
+
+    void Restore(CommandState& recording, const SampleOrderTarget& target, const std::array<std::uint32_t, 4>& map, VkExtent2D region, const CopyImage& copy, std::vector<std::shared_ptr<void>>& kept) {
+        const bool stencil = target.method != SampleOrderMethod::Depth;
+        drawDepth(recording, target, map, region, SampleOrderPass{}, copy.depthView, stencil ? copy.stencilView : copy.depthView, kept);
+    }
+
+    std::shared_ptr<CopyImage> Save(VkCommandBuffer commands, const SampleOrderTarget& target, VkExtent2D region, const SampleOrderPass& order) {
         const bool stencil = target.method != SampleOrderMethod::Depth;
         auto copy = copyFor(target.format, target.samples, target.extent, stencil);
-        kept.push_back(copy);
         const VkImageAspectFlags aspects = VK_IMAGE_ASPECT_DEPTH_BIT | (stencil ? VK_IMAGE_ASPECT_STENCIL_BIT : 0u);
         const VkImageAspectFlags layoutAspects = VK_IMAGE_ASPECT_DEPTH_BIT | (HasStencil(target.format) ? VK_IMAGE_ASPECT_STENCIL_BIT : 0u);
         if (!copy->general) {
@@ -212,9 +228,33 @@ public:
         context.Function<PFN_vkCmdCopyImage>("vkCmdCopyImage")(commands, target.image, located ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL, copy->image, VK_IMAGE_LAYOUT_GENERAL, 1, &region3d);
         if (located) transitionLocated(context, commands, target.image, target.format, info, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, fragmentStages, depthAccess);
         RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, fragmentStages, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | depthAccess);
+        return copy;
+    }
+
+    void Import(CommandState& recording, const SampleOrderTarget& target, VkImageView samples, std::vector<std::shared_ptr<void>>& kept) {
+        constexpr std::uint32_t sameSamplesDrawn = KeptSampleOrder | 0x88888888u;
+        constexpr std::array<std::uint32_t, 4> map{sameSamplesDrawn, sameSamplesDrawn, sameSamplesDrawn, sameSamplesDrawn};
+        drawDepth(recording, target, map, target.extent, SampleOrderPass{}, samples, samples, kept);
+    }
+
+    void ImportStencil(CommandState& recording, const SampleOrderTarget& target, VkImageView samples, std::vector<std::shared_ptr<void>>& kept) {
+        constexpr std::uint32_t sameSamplesDrawn = KeptSampleOrder | 0x88888888u;
+        constexpr std::array<std::uint32_t, 4> map{sameSamplesDrawn, sameSamplesDrawn, sameSamplesDrawn, sameSamplesDrawn};
+        drawDepth(recording, target, map, target.extent, SampleOrderPass{}, VK_NULL_HANDLE, samples, kept);
+    }
+
+    Context context;
+
+private:
+    void drawDepth(CommandState& recording, const SampleOrderTarget& target, const std::array<std::uint32_t, 4>& map, VkExtent2D region, const SampleOrderPass& order, VkImageView depthSource, VkImageView stencilSource, std::vector<std::shared_ptr<void>>& kept) {
+        const auto commands = recording.Commands();
+        const bool stencil = target.method != SampleOrderMethod::Depth;
+        const auto& locations = order.locations;
+        const bool located = order.located;
+        const VkSampleLocationsInfoEXT info{VK_STRUCTURE_TYPE_SAMPLE_LOCATIONS_INFO_EXT, nullptr, static_cast<VkSampleCountFlagBits>(target.samples), {1, 1}, target.samples, locations.data()};
         const auto& pass = depthPass(target.format, target.samples, target.method, located, locations);
         const auto set = allocate(sampledSetLayout, {{VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, setsPerPool * 2u}});
-        std::array<VkDescriptorImageInfo, 2> images{{{VK_NULL_HANDLE, copy->depthView, VK_IMAGE_LAYOUT_GENERAL}, {VK_NULL_HANDLE, stencil ? copy->stencilView : copy->depthView, VK_IMAGE_LAYOUT_GENERAL}}};
+        std::array<VkDescriptorImageInfo, 2> images{{{VK_NULL_HANDLE, depthSource, VK_IMAGE_LAYOUT_GENERAL}, {VK_NULL_HANDLE, stencilSource, VK_IMAGE_LAYOUT_GENERAL}}};
         std::array<VkWriteDescriptorSet, 2> writes{};
         for (std::uint32_t binding = 0; binding < writes.size(); ++binding) {
             writes[binding].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
@@ -224,7 +264,8 @@ public:
             writes[binding].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
             writes[binding].pImageInfo = &images[binding];
         }
-        context.Function<PFN_vkUpdateDescriptorSets>("vkUpdateDescriptorSets")(context.device, stencil ? 2u : 1u, writes.data(), 0, nullptr);
+        const std::uint32_t firstWrite = depthSource == VK_NULL_HANDLE ? 1u : 0u;
+        context.Function<PFN_vkUpdateDescriptorSets>("vkUpdateDescriptorSets")(context.device, (stencil ? 2u : 1u) - firstWrite, writes.data() + firstWrite, 0, nullptr);
         const std::array<VkImageView, 1> views{target.view};
         auto framebuffer = std::make_shared<Framebuffer>(context, pass.renderPass, views, region);
         kept.push_back(framebuffer);
@@ -243,27 +284,25 @@ public:
         context.Resolved(&DeviceFunctions::cmdBeginRenderPass, "vkCmdBeginRenderPass")(commands, &begin, VK_SUBPASS_CONTENTS_INLINE);
         const VkViewport viewport{0.0f, 0.0f, static_cast<float>(region.width), static_cast<float>(region.height), 0.0f, 1.0f};
         const VkRect2D scissor{{0, 0}, region};
-        context.Resolved(&DeviceFunctions::cmdSetViewport, "vkCmdSetViewport")(commands, 0, 1, &viewport);
-        context.Resolved(&DeviceFunctions::cmdSetScissor, "vkCmdSetScissor")(commands, 0, 1, &scissor);
-        context.Resolved(&DeviceFunctions::cmdBindDescriptorSets, "vkCmdBindDescriptorSets")(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, sampledPipelineLayout, 0, 1, &set, 0, nullptr);
+        recording.SetViewport(context, viewport);
+        recording.SetScissor(context, scissor);
+        const auto slots = CommandState::DynamicSlots(depthOrderDynamicStates);
         const auto draw = [&](VkPipeline pipeline, std::uint32_t bit, std::uint32_t writeMask, std::uint32_t reference) {
-            context.Resolved(&DeviceFunctions::cmdBindPipeline, "vkCmdBindPipeline")(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
-            context.Resolved(&DeviceFunctions::cmdSetStencilWriteMask, "vkCmdSetStencilWriteMask")(commands, VK_STENCIL_FACE_FRONT_AND_BACK, writeMask);
-            context.Resolved(&DeviceFunctions::cmdSetStencilReference, "vkCmdSetStencilReference")(commands, VK_STENCIL_FACE_FRONT_AND_BACK, reference);
+            recording.BindPipeline(context, pipeline, slots);
+            context.Resolved(&DeviceFunctions::cmdBindDescriptorSets, "vkCmdBindDescriptorSets")(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, sampledPipelineLayout, 0, 1, &set, 0, nullptr);
+            recording.SetStencilWriteMask(context, VK_STENCIL_FACE_FRONT_AND_BACK, writeMask);
+            recording.SetStencilReference(context, VK_STENCIL_FACE_FRONT_AND_BACK, reference);
             const DepthPush push{map, bit};
             context.Resolved(&DeviceFunctions::cmdPushConstants, "vkCmdPushConstants")(commands, sampledPipelineLayout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(push), &push);
             context.Resolved(&DeviceFunctions::cmdDraw, "vkCmdDraw")(commands, 3, 1, 0, 0);
         };
-        draw(pass.depth, 0u, 0xffu, 0u);
+        if (depthSource != VK_NULL_HANDLE) draw(pass.depth, 0u, 0xffu, 0u);
         if (target.method == SampleOrderMethod::DepthStencilBits) {
             for (std::uint32_t bit = 0; bit < 8u; ++bit) draw(pass.stencilBits, bit, 1u << bit, 0xffu);
         }
         context.Resolved(&DeviceFunctions::cmdEndRenderPass, "vkCmdEndRenderPass")(commands);
     }
 
-    Context context;
-
-private:
     struct Ring {
         std::vector<VkDescriptorPool> pools;
         std::vector<std::uint64_t> serials;
@@ -281,12 +320,7 @@ private:
     using CopyKey = std::tuple<VkFormat, std::uint32_t, std::uint32_t, std::uint32_t, bool>;
 
     VkShaderModule module(const std::uint32_t* code, std::size_t bytes) {
-        VkShaderModuleCreateInfo info{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
-        info.codeSize = bytes;
-        info.pCode = code;
-        VkShaderModule created = VK_NULL_HANDLE;
-        Check(context.Function<PFN_vkCreateShaderModule>("vkCreateShaderModule")(context.device, &info, nullptr, &created), "vkCreateShaderModule sample order");
-        return created;
+        return CreateShaderModule(context, code, bytes, "vkCreateShaderModule sample order");
     }
 
     void destroyModule(VkShaderModule shader) {
@@ -399,8 +433,8 @@ private:
                 raster.lineWidth = 1.0f;
                 VkPipelineMultisampleStateCreateInfo multisample{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
                 multisample.rasterizationSamples = static_cast<VkSampleCountFlagBits>(samples);
-                multisample.sampleShadingEnable = VK_TRUE;
-                multisample.minSampleShading = 1.0f;
+                multisample.sampleShadingEnable = samples > 1u ? VK_TRUE : VK_FALSE;
+                multisample.minSampleShading = samples > 1u ? 1.0f : 0.0f;
                 VkPipelineSampleLocationsStateCreateInfoEXT sampleLocations{VK_STRUCTURE_TYPE_PIPELINE_SAMPLE_LOCATIONS_STATE_CREATE_INFO_EXT};
                 sampleLocations.sampleLocationsEnable = VK_TRUE;
                 sampleLocations.sampleLocationsInfo = {VK_STRUCTURE_TYPE_SAMPLE_LOCATIONS_INFO_EXT, nullptr, static_cast<VkSampleCountFlagBits>(samples), {1, 1}, samples, locations.data()};
@@ -419,10 +453,9 @@ private:
                 depthStencil.stencilTestEnable = stencil ? VK_TRUE : VK_FALSE;
                 depthStencil.front = replace;
                 depthStencil.back = replace;
-                const std::array<VkDynamicState, 4> dynamicStates{VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR, VK_DYNAMIC_STATE_STENCIL_WRITE_MASK, VK_DYNAMIC_STATE_STENCIL_REFERENCE};
                 VkPipelineDynamicStateCreateInfo dynamic{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
-                dynamic.dynamicStateCount = static_cast<std::uint32_t>(dynamicStates.size());
-                dynamic.pDynamicStates = dynamicStates.data();
+                dynamic.dynamicStateCount = static_cast<std::uint32_t>(depthOrderDynamicStates.size());
+                dynamic.pDynamicStates = depthOrderDynamicStates.data();
                 VkGraphicsPipelineCreateInfo info{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
                 info.stageCount = static_cast<std::uint32_t>(stages.size());
                 info.pStages = stages.data();
@@ -446,9 +479,13 @@ private:
                 Check(created, "vkCreateGraphicsPipelines sample order");
                 return pipeline;
             };
-            if (method == SampleOrderMethod::DepthStencilExport) pass.depth = create(SAMPLE_ORDER_STENCILEXPORT_SPV, sizeof(SAMPLE_ORDER_STENCILEXPORT_SPV), true);
-            else pass.depth = create(SAMPLE_ORDER_DEPTH_SPV, sizeof(SAMPLE_ORDER_DEPTH_SPV), true);
-            if (method == SampleOrderMethod::DepthStencilBits) pass.stencilBits = create(SAMPLE_ORDER_STENCILBITS_SPV, sizeof(SAMPLE_ORDER_STENCILBITS_SPV), false);
+            const bool single = samples == 1u;
+            const auto exported = single ? std::span<const std::uint32_t>(SAMPLE_ORDER_STENCILEXPORTSINGLE_SPV) : std::span<const std::uint32_t>(SAMPLE_ORDER_STENCILEXPORT_SPV);
+            const auto plain = single ? std::span<const std::uint32_t>(SAMPLE_ORDER_DEPTHSINGLE_SPV) : std::span<const std::uint32_t>(SAMPLE_ORDER_DEPTH_SPV);
+            const auto bits = single ? std::span<const std::uint32_t>(SAMPLE_ORDER_STENCILBITSSINGLE_SPV) : std::span<const std::uint32_t>(SAMPLE_ORDER_STENCILBITS_SPV);
+            if (method == SampleOrderMethod::DepthStencilExport) pass.depth = create(exported.data(), exported.size_bytes(), true);
+            else pass.depth = create(plain.data(), plain.size_bytes(), true);
+            if (method == SampleOrderMethod::DepthStencilBits) pass.stencilBits = create(bits.data(), bits.size_bytes(), false);
         } catch (...) {
             destroyPass(pass);
             throw;
@@ -638,8 +675,9 @@ SampleOrderPass SampleOrderPassFor(const Context& context, const State& state, c
     return {order, state.renderExtent, SampleLocations(state), ReordersSamples(order) && ValidateSampleLocations(context, state)};
 }
 
-void RecordSampleOrder(const Context& context, VkCommandBuffer commands, const SampleOrderPass& pass, std::span<const SampleOrderTarget> targets, bool toHost, std::vector<std::shared_ptr<void>>& kept) {
+void RecordSampleOrder(const Context& context, CommandState& recording, const SampleOrderPass& pass, std::span<const SampleOrderTarget> targets, bool toHost, std::vector<std::shared_ptr<void>>& kept) {
     if (targets.empty() || !ReordersSamples(pass.order)) return;
+    const auto commands = recording.Commands();
     auto& reorder = ordersFor(context);
     const auto map = mapFor(pass.order, toHost);
     RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, reorderStages, anyWrite, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
@@ -648,7 +686,7 @@ void RecordSampleOrder(const Context& context, VkCommandBuffer commands, const S
         const auto region = regionOf(pass, target.extent);
         if (region.width == 0 || region.height == 0) continue;
         if (target.method == SampleOrderMethod::Storage) reorder.Storage(commands, target, map, region);
-        else reorder.Depth(commands, target, map, region, pass, kept);
+        else reorder.Depth(recording, target, map, region, pass, kept);
         if (target.keep != nullptr) kept.push_back(target.keep);
     }
     RecordMemoryBarrier(context, commands, reorderStages, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, anyAccess);
@@ -662,8 +700,65 @@ void RecordDepthSampleLocations(const Context& context, VkCommandBuffer commands
     transitionLocated(context, commands, depth.image, depth.format, info, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, anyAccess);
 }
 
-std::array<std::span<const std::uint32_t>, 9> SampleOrderShaderModules() {
-    return {SAMPLE_ORDER_R8_SPV, SAMPLE_ORDER_R16_SPV, SAMPLE_ORDER_R32_SPV, SAMPLE_ORDER_RG32_SPV, SAMPLE_ORDER_RGBA32_SPV, SAMPLE_ORDER_VERTEX_SPV, SAMPLE_ORDER_DEPTH_SPV, SAMPLE_ORDER_STENCILEXPORT_SPV, SAMPLE_ORDER_STENCILBITS_SPV};
+void RecordDepthSampleImport(const Context& context, CommandState& recording, const SampleOrderTarget& target, VkImageView samples, std::vector<std::shared_ptr<void>>& kept) {
+    Require(target.image != VK_NULL_HANDLE && target.view != VK_NULL_HANDLE && samples != VK_NULL_HANDLE && target.samples > 1u, "a depth sample import needs a multisampled depth attachment and a sampled source");
+    Require(target.method == SampleOrderMethod::Depth && exactDepth(target.format), "a depth sample import writes only depth, through FragDepth into an exactly stored depth format");
+    const auto commands = recording.Commands();
+    RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, reorderStages, anyWrite, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
+    ordersFor(context).Import(recording, target, samples, kept);
+    if (target.keep != nullptr) kept.push_back(target.keep);
+    RecordMemoryBarrier(context, commands, reorderStages, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT, anyAccess);
+}
+
+void RecordStencilSampleImport(const Context& context, CommandState& recording, const SampleOrderTarget& target, VkImageView samples, std::vector<std::shared_ptr<void>>& kept) {
+    Require(target.image != VK_NULL_HANDLE && target.view != VK_NULL_HANDLE && samples != VK_NULL_HANDLE && target.samples > 1u, "a stencil sample import needs a multisampled depth and stencil attachment and a sampled source");
+    Require(target.method == SampleOrderMethod::DepthStencilBits && HasStencil(target.format), "a stencil sample import sets the bits of a stencil plane that holds zero");
+    const auto commands = recording.Commands();
+    RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, reorderStages, anyWrite, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
+    ordersFor(context).ImportStencil(recording, target, samples, kept);
+    if (target.keep != nullptr) kept.push_back(target.keep);
+    RecordMemoryBarrier(context, commands, reorderStages, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT, anyAccess);
+}
+
+std::string MaskedDepthRestoreRefusal(const Context& context, const State& state) {
+    if (!state.depth) return "the draw has no depth target";
+    if (state.samples != 1u || state.depth->samples != 1u) return "putting back the masked pixels of a multisampled depth target is not implemented";
+    if (state.renderLayers != 1u) return "putting back the masked pixels of a layered depth target is not implemented";
+    const auto host = HostDepthFormat(context, state.depth->format);
+    if (!exactDepth(host)) return "depth format " + std::to_string(host) + " is not written back exactly through FragDepth";
+    if (!depthSampleable(context, host, 1u)) return "depth format " + std::to_string(host) + " cannot be sampled";
+    return {};
+}
+
+std::shared_ptr<void> RecordMaskedDepthSave(const Context& context, CommandState& recording, const SampleOrderTarget& target, VkExtent2D extent) {
+    Require(target.image != VK_NULL_HANDLE && target.view != VK_NULL_HANDLE && target.samples == 1u, "a depth target whose masked pixels are put back needs a single-sampled image");
+    const VkExtent2D region{std::min(extent.width, target.extent.width), std::min(extent.height, target.extent.height)};
+    Require(region.width != 0u && region.height != 0u, "a depth target whose masked pixels are put back has no area");
+    const auto commands = recording.Commands();
+    RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, anyWrite, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
+    auto copy = ordersFor(context).Save(commands, target, region, SampleOrderPass{});
+    RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, anyAccess);
+    if (Recorder::Active() != nullptr) Recorder::CountBarriers(Recorder::CommandClass::Draw, 3);
+    return copy;
+}
+
+void RecordMaskedDepthRestore(const Context& context, CommandState& recording, const SampleOrderTarget& target, VkExtent2D extent, std::uint8_t quadPixelMask, const std::shared_ptr<void>& saved, std::vector<std::shared_ptr<void>>& kept) {
+    Require(saved != nullptr && target.image != VK_NULL_HANDLE && target.view != VK_NULL_HANDLE && target.samples == 1u, "a depth target whose masked pixels are put back has no saved copy or no single-sampled image");
+    const VkExtent2D region{std::min(extent.width, target.extent.width), std::min(extent.height, target.extent.height)};
+    constexpr std::uint32_t sameSampleDrawn = KeptSampleOrder | 0x88888888u;
+    std::array<std::uint32_t, 4> map{};
+    for (std::uint32_t pixel = 0; pixel < map.size(); ++pixel) map[pixel] = ((quadPixelMask >> pixel) & 1u) != 0u ? KeptSampleOrder : sameSampleDrawn;
+    const auto commands = recording.Commands();
+    RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, reorderStages, anyWrite, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
+    ordersFor(context).Restore(recording, target, map, region, *std::static_pointer_cast<CopyImage>(saved), kept);
+    kept.push_back(saved);
+    if (target.keep != nullptr) kept.push_back(target.keep);
+    RecordMemoryBarrier(context, commands, reorderStages, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT, anyAccess);
+    if (Recorder::Active() != nullptr) Recorder::CountBarriers(Recorder::CommandClass::Draw, 2);
+}
+
+std::array<std::span<const std::uint32_t>, 12> SampleOrderShaderModules() {
+    return {SAMPLE_ORDER_R8_SPV, SAMPLE_ORDER_R16_SPV, SAMPLE_ORDER_R32_SPV, SAMPLE_ORDER_RG32_SPV, SAMPLE_ORDER_RGBA32_SPV, SAMPLE_ORDER_VERTEX_SPV, SAMPLE_ORDER_DEPTH_SPV, SAMPLE_ORDER_STENCILEXPORT_SPV, SAMPLE_ORDER_STENCILBITS_SPV, SAMPLE_ORDER_DEPTHSINGLE_SPV, SAMPLE_ORDER_STENCILEXPORTSINGLE_SPV, SAMPLE_ORDER_STENCILBITSSINGLE_SPV};
 }
 
 void ClearSampleOrders(VkDevice device) {

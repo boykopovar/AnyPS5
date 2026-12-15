@@ -57,6 +57,39 @@ std::FILE* OpenForWriting(const std::string& path) {
     return _wfopen(NativePath(path).c_str(), L"w");
 }
 
+std::string ModuleBasename(HMODULE module) {
+    std::wstring path(MAX_PATH, L'\0');
+    for (;;) {
+        const DWORD length = GetModuleFileNameW(module, path.data(), static_cast<DWORD>(path.size()));
+        if (length == 0) return "?";
+        if (length < path.size()) {
+            path.resize(length);
+            try {
+                const auto name = std::filesystem::path(path).filename().u8string();
+                return std::string(name.begin(), name.end());
+            } catch (const std::filesystem::filesystem_error&) {
+                return "?";
+            }
+        }
+        if (path.size() >= 32768) return "?";
+        path.resize(path.size() * 2);
+    }
+}
+
+struct SampleLocation {
+    std::string module;
+    std::uint64_t offset;
+};
+
+SampleLocation LocateSample(std::uint64_t address, std::map<std::uint64_t, std::string>& loaded) {
+    HMODULE module = nullptr;
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, reinterpret_cast<LPCWSTR>(address), &module)) return {"?", address};
+    auto name = ModuleBasename(module);
+    const auto base = reinterpret_cast<std::uint64_t>(module);
+    loaded.emplace(base, name);
+    return {std::move(name), address - base};
+}
+
 // Debug aid: APS5_SAMPLE_WORKER=<file> samples the calling thread every millisecond and, every 20 s,
 // writes "module+offset self inclusive" lines to <file> for offline symbolization with nm.
 struct Sampler {
@@ -185,14 +218,10 @@ struct Sampler {
     }
 
     static std::string frameName(std::uint64_t address, std::map<std::uint64_t, std::string>& loaded) {
-        HMODULE module = nullptr;
-        char name[MAX_PATH] = "?";
-        if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, reinterpret_cast<LPCSTR>(address), &module)) GetModuleFileNameA(module, name, sizeof(name));
-        const char* base = std::strrchr(name, '\\');
-        if (module != nullptr) loaded.emplace(reinterpret_cast<std::uint64_t>(module), base ? base + 1 : name);
-        char frame[MAX_PATH + 32];
-        std::snprintf(frame, sizeof(frame), "%s+0x%llx", base ? base + 1 : name, static_cast<unsigned long long>(address - reinterpret_cast<std::uint64_t>(module)));
-        return frame;
+        const auto location = LocateSample(address, loaded);
+        char offset[32];
+        std::snprintf(offset, sizeof(offset), "+0x%llx", static_cast<unsigned long long>(location.offset));
+        return location.module + offset;
     }
 
     static void writeModules(std::FILE* file, const std::map<std::uint64_t, std::string>& loaded) {
@@ -210,12 +239,8 @@ struct Sampler {
         std::fprintf(file, "# %llu samples\n", static_cast<unsigned long long>(samples));
         std::map<std::uint64_t, std::string> loaded;
         for (const auto& [address, count] : counts) {
-            HMODULE module = nullptr;
-            char name[MAX_PATH] = "?";
-            if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, reinterpret_cast<LPCSTR>(address), &module)) GetModuleFileNameA(module, name, sizeof(name));
-            const char* base = std::strrchr(name, '\\');
-            if (module != nullptr) loaded.emplace(reinterpret_cast<std::uint64_t>(module), base ? base + 1 : name);
-            std::fprintf(file, "%s 0x%llx %llu %llu\n", base ? base + 1 : name, static_cast<unsigned long long>(address - reinterpret_cast<std::uint64_t>(module)), static_cast<unsigned long long>(count.first), static_cast<unsigned long long>(count.second));
+            const auto location = LocateSample(address, loaded);
+            std::fprintf(file, "%s 0x%llx %llu %llu\n", location.module.c_str(), static_cast<unsigned long long>(location.offset), static_cast<unsigned long long>(count.first), static_cast<unsigned long long>(count.second));
         }
         writeModules(file, loaded);
         std::fclose(file);
@@ -296,12 +321,8 @@ struct ProcessSampler {
             std::fprintf(file, "thread %lu samples %llu\n", static_cast<unsigned long>(id), static_cast<unsigned long long>(thread.samples));
             for (std::size_t i = 0; i < hot.size() && i < 40; ++i) {
                 const auto address = hot[i].first;
-                HMODULE module = nullptr;
-                char name[MAX_PATH] = "?";
-                if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, reinterpret_cast<LPCSTR>(address), &module)) GetModuleFileNameA(module, name, sizeof(name));
-                const char* base = std::strrchr(name, '\\');
-                if (module != nullptr) loaded.emplace(reinterpret_cast<std::uint64_t>(module), base ? base + 1 : name);
-                std::fprintf(file, "  %s 0x%llx %llu %llu\n", base ? base + 1 : name, static_cast<unsigned long long>(address - reinterpret_cast<std::uint64_t>(module)), static_cast<unsigned long long>(hot[i].second.first), static_cast<unsigned long long>(hot[i].second.second));
+                const auto location = LocateSample(address, loaded);
+                std::fprintf(file, "  %s 0x%llx %llu %llu\n", location.module.c_str(), static_cast<unsigned long long>(location.offset), static_cast<unsigned long long>(hot[i].second.first), static_cast<unsigned long long>(hot[i].second.second));
             }
         }
         Sampler::writeModules(file, loaded);

@@ -1,3 +1,4 @@
+#include "SpirvBackend/SpirvAnalysis.hpp"
 #include "SpirvBackend/SpirvEmitterHelpers.hpp"
 #include "SpirvBackend/SpirvEmitterInstructions.hpp"
 #include <functional>
@@ -101,15 +102,84 @@ std::uint32_t AccessNarrowedWindow(SpirvEmitterState& state, std::uint32_t index
     return value;
 }
 
+std::uint32_t SelectedWindowLoad(SpirvEmitterState& state, std::uint32_t index) {
+    const auto& slots = state.vectorWindowSlots.at(state.laneHalf);
+    auto value = state.module.AllocateId();
+    state.module.AddFunction(spv::OpLoad, TypeU32(state), value, slots.at(0));
+    for (std::size_t slot = 1; slot < slots.size(); ++slot) {
+        const auto loaded = state.module.AllocateId();
+        state.module.AddFunction(spv::OpLoad, TypeU32(state), loaded, slots[slot]);
+        const auto hit = Binary(state, spv::OpIEqual, TypeBool(state), index, ConstantU32(state, static_cast<std::uint32_t>(slot)));
+        const auto selected = state.module.AllocateId();
+        state.module.AddFunction(spv::OpSelect, TypeU32(state), selected, hit, loaded, value);
+        value = selected;
+    }
+    return value;
+}
+
+void SelectedWindowStore(SpirvEmitterState& state, std::uint32_t index, std::uint32_t value) {
+    const auto& slots = state.vectorWindowSlots.at(state.laneHalf);
+    for (std::size_t slot = 0; slot < slots.size(); ++slot) {
+        const auto old = state.module.AllocateId();
+        state.module.AddFunction(spv::OpLoad, TypeU32(state), old, slots[slot]);
+        const auto hit = Binary(state, spv::OpIEqual, TypeBool(state), index, ConstantU32(state, static_cast<std::uint32_t>(slot)));
+        const auto merged = state.module.AllocateId();
+        state.module.AddFunction(spv::OpSelect, TypeU32(state), merged, hit, value, old);
+        state.module.AddFunction(spv::OpStore, slots[slot], merged);
+    }
+}
+
 std::uint32_t DirectWindowElement(SpirvValueEmitContext& ctx, const IrValue& inst) {
     auto& state = ctx.state;
     const IrValue* index = inst.Argument(0)->Resolve();
+    if (state.vectorWindowSelects) return index->HasImmediate() ? state.vectorWindowSlots.at(state.laneHalf).at(index->ImmediateU32()) : 0u;
     if (state.vectorWindowIndexed == 0u) return VectorWindowElement(state, ctx.Arg(inst, 0u), index);
     if (!index->HasImmediate()) return 0u;
     if (index->ImmediateU32() < state.vectorWindowIndexed) return VectorWindowElement(state, ctx.Arg(inst, 0u), index);
     return state.vectorWindowSlots.at(state.laneHalf).at(index->ImmediateU32() - state.vectorWindowIndexed);
 }
 
+}
+
+std::uint32_t SplitStateWord(SpirvEmitterState& state, std::uint32_t element) {
+    const auto pointer = state.module.AllocateId();
+    state.module.AddFunction(spv::OpAccessChain, TypeStorageBufferElementPointer(state), pointer, state.splitStateVariable, ConstantU32(state, 0u), element);
+    return pointer;
+}
+
+std::uint32_t LoadSplitStateWord(SpirvEmitterState& state, std::uint32_t element) {
+    const auto value = state.module.AllocateId();
+    state.module.AddFunction(spv::OpLoad, TypeU32(state), value, SplitStateWord(state, element));
+    return value;
+}
+
+std::uint32_t SplitSliceGroup(SpirvEmitterState& state) {
+    const auto launched = EmitInputComponentU32(state, StageInputKind::WorkgroupId, 0u);
+    const auto listed = EmitINotEqual32(state, LoadSplitStateWord(state, ConstantU32(state, SplitStateGroupListDword)), ConstantU32(state, 0u));
+    const auto entry = LoadSplitStateWord(state, EmitAddU32(state, LoadSplitStateWord(state, ConstantU32(state, SplitStateGroupListOffsetDword)), launched));
+    return EmitSelectU32(state, listed, entry, launched);
+}
+
+std::uint32_t SplitStateElement(SpirvEmitterState& state, std::uint32_t slot) {
+    if (!state.splitState) throw std::runtime_error("split state is accessed in a program that has no split state buffer");
+    const auto capacity = LoadSplitStateWord(state, ConstantU32(state, SplitStateCapacityDword));
+    const auto group = SplitSliceGroup(state);
+    const auto index = state.module.AllocateId();
+    state.module.AddFunction(spv::OpLoad, TypeU32(state), index, InputVariableForKind(state, StageInputKind::LocalInvocationIndex));
+    const auto invocation = EmitAddU32(state, EmitBinaryU32(state, spv::OpIMul, group, ConstantU32(state, MeshWindowInvocations(state))), index);
+    const auto lane = EmitAddU32(state, EmitBinaryU32(state, spv::OpIMul, invocation, ConstantU32(state, state.laneCount)), ConstantU32(state, state.laneHalf));
+    return EmitAddU32(state, EmitAddU32(state, EmitBinaryU32(state, spv::OpIMul, slot, capacity), lane), ConstantU32(state, SplitStateHeaderDwords));
+}
+
+void EmitLoadSplitState(SpirvValueEmitContext& ctx, const IrValue& inst) {
+    ctx.Define(inst, LoadSplitStateWord(ctx.state, SplitStateElement(ctx.state, ctx.Arg(inst, 0u))));
+}
+
+void EmitStoreSplitState(SpirvValueEmitContext& ctx, const IrValue& inst) {
+    auto& state = ctx.state;
+    const auto slot = ctx.Arg(inst, 0u);
+    const auto value = ctx.Arg(inst, 1u);
+    EmitIfCondition(state, ctx.Arg(inst, 2u), [&] { state.module.AddFunction(spv::OpStore, SplitStateWord(state, SplitStateElement(state, slot)), value); });
 }
 
 void EmitLoadVectorWindow(SpirvValueEmitContext& ctx, const IrValue& inst) {
@@ -133,6 +203,10 @@ void EmitLoadVectorWindow(SpirvValueEmitContext& ctx, const IrValue& inst) {
         return;
     }
     const auto pointer = DirectWindowElement(ctx, inst);
+    if (pointer == 0u && state.vectorWindowSelects) {
+        ctx.Define(inst, SelectedWindowLoad(state, ctx.Arg(inst, 0u)));
+        return;
+    }
     ctx.Define(inst, pointer != 0u ? load(pointer) : AccessNarrowedWindow(state, ctx.Arg(inst, 0u), load));
 }
 
@@ -155,6 +229,7 @@ void EmitStoreVectorWindow(SpirvValueEmitContext& ctx, const IrValue& inst) {
         return;
     }
     if (const auto pointer = DirectWindowElement(ctx, inst); pointer != 0u) (void)store(pointer);
+    else if (state.vectorWindowSelects) SelectedWindowStore(state, ctx.Arg(inst, 0u), value);
     else (void)AccessNarrowedWindow(state, ctx.Arg(inst, 0u), store);
 }
 
