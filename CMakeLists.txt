@@ -1336,11 +1336,9 @@ if(BUILD_TESTING)
                 ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_title_run.py --shard ${shard}/4)
             set_tests_properties(${title_run_test_name} PROPERTIES TIMEOUT 30)
         endforeach()
-        foreach(observation_class ShortObservationTests LongObservationTests)
-            add_test(NAME title_run_observation_${observation_class} COMMAND ${Python3_EXECUTABLE}
-                ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_title_run_observation.py ${observation_class})
-            set_tests_properties(title_run_observation_${observation_class} PROPERTIES TIMEOUT 30)
-        endforeach()
+        add_test(NAME title_run_observation COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_title_run_observation.py)
+        set_tests_properties(title_run_observation PROPERTIES TIMEOUT 30)
         foreach(performance_capture_class WindowParsing CaptureEnvironment CompletedCapture InvalidSummaries InvalidTraces BoundsAndLinks LossEvidence)
             add_test(NAME performance_capture_${performance_capture_class} COMMAND ${Python3_EXECUTABLE}
                 ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_performance_capture.py ${performance_capture_class})
