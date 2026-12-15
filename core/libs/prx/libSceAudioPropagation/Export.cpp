@@ -272,7 +272,7 @@ bool validAttributeShape(const Attribute& attribute) {
 template <typename Callback>
 std::int32_t withValidatedAttributes(const Attribute* attributes, std::uint32_t count, const char* function, Callback&& onAllValidated) {
     if (attributes == nullptr) return ErrorNullPointer;
-    if (count == 0) return 0;
+    if (count == 0) return ErrorInvalidArgument;
     constexpr std::uint32_t kStackCap = 64;
     std::array<Attribute, kStackCap> stackAttrs{};
     std::vector<Attribute> heapAttrs;
@@ -930,7 +930,7 @@ std::int32_t APS5_VABI sceAudioPropagationSystemCreate(const SystemOptions* opti
     require(address % alignof(SystemState) == 0, __func__);
     if (localMemory.size_cpu_mem < requiredMemory.size_cpu_mem) return ErrorInsufficientMemory;
     if (localMemory.size_gpu_mem != 0 && !localMemory.p_gpu_mem) return ErrorNullPointer;
-    require(localMemory.size_gpu_mem == 0, __func__);
+    if ((localOptions.flags & 1u) != 0 && localMemory.size_gpu_mem != 0) require(false, __func__);
     auto& state = registry();
     std::lock_guard lock(state.mutex);
     require(!state.systems.contains(address), __func__);
@@ -1008,7 +1008,7 @@ std::int32_t APS5_VABI sceAudioPropagationSystemDestroy(AudioPropagationHandle s
 std::int32_t APS5_VABI sceAudioPropagationSystemSetAttributes(AudioPropagationHandle system, const Attribute* attributes, std::uint32_t count) {
     auto& state = registry();
     std::lock_guard lock(state.mutex);
-    requireSystem(state, system, __func__);
+    if (!liveSystem(state, system)) return ErrorInvalidHandle;
     const auto flags = reinterpret_cast<const SystemState*>(system)->flags;
     std::int32_t result = 0;
     const auto validation = withValidatedAttributes(attributes, count, __func__, [&](const Attribute* validated, std::uint32_t validatedCount) {
@@ -1044,7 +1044,7 @@ std::int32_t APS5_VABI sceAudioPropagationSystemSetAttributes(AudioPropagationHa
 std::int32_t APS5_VABI sceAudioPropagationSystemRegisterMaterial(AudioPropagationHandle system, const AudioPropagationStructDescriptor* material, AudioPropagationHandle* outMaterial) {
     auto& state = registry();
     std::lock_guard lock(state.mutex);
-    requireSystem(state, system, __func__);
+    if (!liveSystem(state, system)) return ErrorInvalidHandle;
     if (!material || !outMaterial) return ErrorNullPointer;
     AudioPropagationStructDescriptor descriptor{};
     if (!copyGuestIn(descriptor, material)) return ErrorNullPointer;
@@ -1141,7 +1141,7 @@ std::int32_t APS5_VABI sceAudioPropagationSystemSetRays(AudioPropagationHandle s
 std::int32_t APS5_VABI sceAudioPropagationRoomCreate(AudioPropagationHandle system, AudioPropagationHandle* outRoom) {
     auto& state = registry();
     std::lock_guard lock(state.mutex);
-    requireSystem(state, system, __func__);
+    if (!liveSystem(state, system)) return ErrorInvalidHandle;
     if (!outRoom) return ErrorNullPointer;
     auto& slots = state.systemRoomSlots[system];
     const auto freeSlot = std::find(slots.begin(), slots.end(), 0);
@@ -1192,7 +1192,9 @@ std::int32_t APS5_VABI sceAudioPropagationPortalDestroy(AudioPropagationHandle s
 std::int32_t APS5_VABI sceAudioPropagationPortalSetAttributes(AudioPropagationHandle portal, const Attribute* attributes, std::uint32_t count) {
     auto& state = registry();
     std::lock_guard lock(state.mutex);
-    const auto& obj = requireObject(state, portal, Kind::Portal, __func__);
+    const auto found = state.objects.find(portal);
+    if (found == state.objects.end() || found->second.kind != Kind::Portal || !liveSystem(state, found->second.system)) return ErrorInvalidHandle;
+    const auto& obj = found->second;
     std::int32_t result = 0;
     const auto validation = withValidatedAttributes(attributes, count, __func__, [&](const Attribute* validated, std::uint32_t validatedCount) {
         for (std::uint32_t index = 0; index < validatedCount && result == 0; ++index) {
@@ -1254,7 +1256,7 @@ std::int32_t APS5_VABI sceAudioPropagationPortalSetAttributes(AudioPropagationHa
 std::int32_t APS5_VABI sceAudioPropagationSourceCreate(AudioPropagationHandle system, AudioPropagationHandle* outSource) {
     auto& state = registry();
     std::lock_guard lock(state.mutex);
-    requireSystem(state, system, __func__);
+    if (!liveSystem(state, system)) return ErrorInvalidHandle;
     if (!outSource) return ErrorNullPointer;
     auto& slots = state.systemSourceSlots[system];
     const auto freeSlot = std::find(slots.begin(), slots.end(), 0);
@@ -1300,7 +1302,9 @@ std::int32_t APS5_VABI sceAudioPropagationSourceDestroy(AudioPropagationHandle s
 std::int32_t APS5_VABI sceAudioPropagationSourceSetAttributes(AudioPropagationHandle source, const Attribute* attributes, std::uint32_t count) {
     auto& state = registry();
     std::lock_guard lock(state.mutex);
-    const auto system = requireObject(state, source, Kind::Source, __func__).system;
+    const auto foundSource = state.objects.find(source);
+    if (foundSource == state.objects.end() || foundSource->second.kind != Kind::Source || !liveSystem(state, foundSource->second.system)) return ErrorInvalidHandle;
+    const auto system = foundSource->second.system;
     auto& sourceState = state.sources.at(source);
     const auto flags = reinterpret_cast<const SystemState*>(system)->flags;
     std::int32_t result = 0;
@@ -1487,8 +1491,7 @@ std::int32_t APS5_VABI sceAudioPropagationPathGetNumPoints(AudioPropagationHandl
     auto& state = registry();
     std::lock_guard lock(state.mutex);
     const auto found = state.objects.find(path);
-    if (found == state.objects.end()) return ErrorInvalidHandle;
-    require(found->second.kind == Kind::Path && liveSystem(state, found->second.system), __func__);
+    if (found == state.objects.end() || found->second.kind != Kind::Path || !liveSystem(state, found->second.system)) return ErrorInvalidHandle;
     if (count == nullptr) return ErrorNullPointer;
     const auto& sourceState = state.sources.at(found->second.parentSource);
     if (!copyGuestOut(count, sourceState.paths[found->second.pathSlot].data.pointCount)) return ErrorNullPointer;
