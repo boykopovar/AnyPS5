@@ -174,6 +174,12 @@ void Advance(std::uint64_t seconds) {
     Require(sceRtcSetCurrentTick(&tick) == 0);
 }
 
+Header HeaderAt(const Header* headers, std::size_t index) {
+    Header header{};
+    std::memcpy(&header, reinterpret_cast<const std::uint8_t*>(headers) + index * sizeof(header), sizeof(header));
+    return header;
+}
+
 std::string_view Value(const Response& response, std::string_view name) {
     for (std::size_t i = 0; i < response.headerCount; ++i) {
         if (name == response.headers[i].name) return response.headers[i].value;
@@ -736,9 +742,9 @@ void TestMemoryPool() {
     Require(poolRequired > nextRequestSize);
     Require(staleResponse.statusCode == 200 && staleResponse.contentLength == 4 && staleResponse.headerCount == 4);
     Require(staleResponse.headers == reinterpret_cast<const Header*>(revalidationPool.data() + nextRequestSize));
-    Require(std::strcmp(staleResponse.headers[0].name, "Cache-Control") == 0);
-    Require(std::strcmp(staleResponse.headers[2].name, "Warning") == 0);
-    Require(std::strcmp(staleResponse.headers[2].value, "110 - \"Response is Stale\"") == 0);
+    Require(std::strcmp(HeaderAt(staleResponse.headers, 0).name, "Cache-Control") == 0);
+    Require(std::strcmp(HeaderAt(staleResponse.headers, 2).name, "Warning") == 0);
+    Require(std::strcmp(HeaderAt(staleResponse.headers, 2).value, "110 - \"Response is Stale\"") == 0);
     Require(sceHttpCacheDeleteRequest(pooledRevalidation) == 0);
     Require(sceHttpCacheTerm(exchange.cache) == 0);
 }

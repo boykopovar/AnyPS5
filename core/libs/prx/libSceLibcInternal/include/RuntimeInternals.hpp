@@ -73,5 +73,9 @@ int APS5_VABI _Putfld_nid_postfix();
 int APS5_VABI _Putstr_nid_postfix();
 int APS5_VABI _Puttxt_nid_postfix();
 int APS5_VABI _Readloc_nid_postfix();
+int APS5_VABI iswctype_nid_disambig1_nid_postfix(std::uint32_t character, std::uint64_t descriptor);
+std::uint32_t APS5_VABI towctrans_nid_disambig1_nid_postfix(std::uint32_t character, std::uint64_t descriptor);
+std::uint64_t APS5_VABI wctrans_nid_disambig1_nid_postfix(const char* property);
+std::uint64_t APS5_VABI wctype_nid_disambig1_nid_postfix(const char* property);
 
 }
