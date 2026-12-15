@@ -1,3 +1,4 @@
+#include "prx/libkernel/include/LibKernelSysProviders.hpp"
 #include "prx/libkernel_sys/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libkernel/KernelErrors.hpp"
@@ -23,7 +24,7 @@ int APS5_VABI scePthreadMain(void) {
 }
 
 int APS5_VABI pthread_getstack_np_nid_postfix(void** stackAddress, std::size_t* stackSize) {
-    const Pthread thread = pthread_self_nid_postfix();
+    const Pthread thread = pthread_self_nid_no_patch();
     const void* address = thread->stackAddress;
     const std::size_t size = thread->stackSize;
     if (!GuestCopyOut_nid_no_patch(stackAddress, &address, sizeof(address))) return 14;

@@ -363,6 +363,9 @@ static void FileFlagsRoundTrip() {
     Require(_fcntl_nid_postfix(file, GetLock, &imageProbe) == 0 && imageProbe.type == 2);
     Require(_fcntl_nid_postfix(file, SetDescriptorFlags, 1) == 0 && _fcntl_nid_postfix(file, GetDescriptorFlags) == 1);
     Require(_fcntl_nid_postfix(file, SetDescriptorFlags, 0) == 0);
+    Require(fcntl_nid_postfix(file, SetDescriptorFlags, 1) == 0 && fcntl_nid_postfix(file, GetDescriptorFlags) == 1);
+    Require(fcntl_nid_postfix(file, SetDescriptorFlags, 0) == 0 && fcntl_nid_postfix(file, GetDescriptorFlags) == 0);
+    Require(fcntl_nid_postfix(file, GetFlags) >= 0);
     lock.type = 2;
     Require(fcntl_nid_postfix(file, SetLock, &lock) == 0);
     lock.type = 7;
