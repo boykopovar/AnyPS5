@@ -425,7 +425,7 @@ public:
     bool CopyBackLane() const;
     bool CopyBackAfterBatch(const LaneBuffer& source, const LaneBuffer& destination, std::span<const VkBufferCopy> regions, std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges, std::shared_ptr<void> sourceOwner);
     struct TransferStatistics {
-        std::uint64_t submits, copies, bytes, refused, copyBacks, copyBackBytes, copyBackRefused, copyBackWaits, mirrorsBehindCopyBack;
+        std::uint64_t submits, copies, bytes, refused, copyBacks, copyBackBytes, copyBackRefused, copyBackWaits, mirrorsBehindCopyBack, copyBackImports;
     };
     static TransferStatistics TransferCounts();
     // Whether the OPEN (unsubmitted) batch writes the range: a wait on such a range must submit it.
@@ -675,6 +675,7 @@ public:
     static void SetQueuedLabelRecorder(void (*recorder)());
     static void FailNextSubmitsForTest(unsigned count);
     static void FailNextOpensForTest(unsigned count);
+    static void FailNextCopyBackSubmitsForTest(unsigned count);
     static void FailNextDiscardRegistrationsForTest(unsigned count);
     static void FailNextSecondaryRetentionsForTest(unsigned count);
     // Whether the lock-free pending-write snapshot (open, in-flight and finishing batches) overlaps
@@ -1279,7 +1280,9 @@ private:
     bool copyBackReached(const Batch& batch) const;
     std::uint64_t copyBackHazard(const Batch& batch);
     void submitCopyBack(Batch& batch);
-    void waitCopyBack(const Batch& batch) const noexcept;
+    VkResult waitTransfer(std::uint64_t value, const char* what) const noexcept;
+    VkResult waitCopyBack(const Batch& batch) const noexcept;
+    bool transferIdle(VkResult waited) const noexcept;
     bool fenceless = false;
     mutable std::uint64_t reachedSerial = 0;
     VkSemaphore submitHold = VK_NULL_HANDLE;

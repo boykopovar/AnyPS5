@@ -175,13 +175,15 @@ void laterUsersWaitForCopyBack(AgcDriver::VulkanDevice& device, Recorder& record
     const auto scene = copyBackScene(context, bytes, 0x62u);
     BatchHold gate(context.device);
     const auto before = Recorder::TransferCounts();
+    std::uint64_t writer = 0;
     {
         std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
         gate.ArmTransfer(recorder);
         recordWriterAndCopyBack(context, recorder, scene);
-        recorder.Submit();
+        writer = recorder.SubmitAndEpoch();
     }
-    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    Require(recorder.HasTimeline() && writer != 0, "the writer batch has no timeline serial to wait for");
+    Require(recorder.WaitSerialFor(writer, 10'000'000'000ull), "the main-queue writer did not finish while its copy-back was held");
     std::shared_ptr<Buffer> readback;
     {
         std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
@@ -201,6 +203,61 @@ void laterUsersWaitForCopyBack(AgcDriver::VulkanDevice& device, Recorder& record
     }
     Require(holds(scene.destination, scene.expected), "the held copy-back did not land");
     Require(holds(readback, scene.expected), "the later reader did not see the copied-back bytes");
+}
+
+void landedCopyBackStillImported(AgcDriver::VulkanDevice& device, Recorder& recorder) {
+    const auto context = device.graphicsContext();
+    constexpr std::size_t bytes = 1u << 20u;
+    const auto scene = copyBackScene(context, bytes, 0x64u);
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        recordWriterAndCopyBack(context, recorder, scene);
+        recorder.Sync();
+    }
+    Require(holds(scene.destination, scene.expected), "the copy-back did not land");
+    const auto before = Recorder::TransferCounts();
+    std::shared_ptr<Buffer> readback;
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        recorder.NotePendingRead(scene.range.first, bytes, Recorder::ReadKind::GpuCopy);
+        readback = readerCopy(context, recorder, scene.destination, bytes);
+        recorder.Submit();
+        Require(Recorder::TransferCounts().copyBackImports == before.copyBackImports + 1, "the first batch after a landed copy-back did not take its dependency on the transfer queue");
+        Require(Recorder::TransferCounts().copyBackWaits == before.copyBackWaits, "a landed copy-back counted as one the batch had to wait for");
+        recorder.Sync();
+    }
+    Require(holds(readback, scene.expected), "the reader of a landed copy-back did not see its bytes");
+}
+
+void failedCopyBackSubmitKeepsBatch(AgcDriver::VulkanDevice& device, Recorder& recorder) {
+    const auto context = device.graphicsContext();
+    constexpr std::size_t bytes = 1u << 20u;
+    const auto scene = copyBackScene(context, bytes, 0x65u);
+    BatchHold gate(context.device);
+    const auto before = Recorder::TransferCounts();
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        gate.Arm(recorder);
+        recordWriterAndCopyBack(context, recorder, scene);
+        Recorder::FailNextCopyBackSubmitsForTest(1);
+        bool failed = false;
+        try {
+            recorder.Submit();
+        } catch (const std::runtime_error&) {
+            failed = true;
+        }
+        Recorder::FailNextCopyBackSubmitsForTest(0);
+        Require(failed, "a failed copy-back submission did not reach the caller");
+        Require(!recorder.Reap(), "the held batch whose copy-back failed is no longer tracked");
+    }
+    Require(Recorder::TransferCounts().submits == before.submits, "a failed copy-back submission was counted");
+    Require(gate.Release() == VK_SUCCESS, "cannot release the batch hold");
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        recorder.Sync();
+        Require(recorder.Reap(), "the batch whose copy-back failed did not retire");
+    }
+    Require(unread(scene.destination, bytes), "a copy-back that was never submitted wrote its destination");
 }
 
 void noCopyBackLane(AgcDriver::VulkanDevice& device, Recorder& recorder) {
@@ -252,6 +309,7 @@ void mirroredInputs(AgcDriver::VulkanDevice& device, Recorder& recorder, bool tr
             recorder.KeepDrawSnapshot(at, span, generation, registry, host, Use::Vertex);
             const auto mirror = recorder.ReusableDrawSnapshot(at, span, Use::Vertex, nullptr, 0, nullptr, 0, nullptr, true);
             Require(mirror != nullptr && mirror != host && !mirror->Mapped(), "a reused draw input came back without its device-local mirror");
+            if (!transferQueue) RecordMemoryBarrier(context, recorder.Commands(), VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
             readbacks.push_back(readerCopy(context, recorder, mirror, span));
         }
         recorder.Sync();
@@ -303,6 +361,8 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv) {
         Require(recorder->CopyBackLane(), "the recorder has no copy-back lane although it has a transfer lane");
         copyBackFollowsLastWriter(*device, *recorder);
         laterUsersWaitForCopyBack(*device, *recorder);
+        landedCopyBackStillImported(*device, *recorder);
+        failedCopyBackSubmitKeepsBatch(*device, *recorder);
         RuntimeSwitches::Assign(RuntimeSwitch::TransferQueue, false);
         Require(!recorder->TransferLane(), "turning the switch off left the transfer lane on");
         mirroredInputs(*device, *recorder, false);

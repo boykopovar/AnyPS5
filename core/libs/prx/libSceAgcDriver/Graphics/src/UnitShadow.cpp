@@ -449,16 +449,24 @@ bool recordCopiesOnCpu(const UnitShadow& shadow, const std::vector<SlabCopies>& 
 // Records the copies as one command group into the active recorder's open batch (a waited batch
 // without one). `ranges` are the guest ranges copied, for the note and the hazard tracker.
 std::vector<SlabCopies> copyBackAfterBatch(Recorder& recorder, const UnitShadow& shadow, const std::vector<SlabCopies>& copies) {
-    std::vector<SlabCopies> left;
+    std::vector<std::uint8_t> accepted(copies.size(), 0);
     const Recorder::LaneBuffer destination{shadow.importBuffer, shadow.importMemory, shadow.importBytes, true};
-    for (const auto& entry : copies) {
-        std::vector<std::pair<std::uint64_t, std::uint64_t>> guest;
-        for (const auto& region : entry.regions) {
-            const auto address = shadow.importBase + region.dstOffset - shadow.importLead;
-            guest.emplace_back(address, address + region.size);
+    try {
+        for (std::size_t i = 0; i < copies.size(); ++i) {
+            const auto& entry = copies[i];
+            std::vector<std::pair<std::uint64_t, std::uint64_t>> guest;
+            for (const auto& region : entry.regions) {
+                const auto address = shadow.importBase + region.dstOffset - shadow.importLead;
+                guest.emplace_back(address, address + region.size);
+            }
+            const Recorder::LaneBuffer source{entry.slab->buffer, entry.slab->memory, SlabBytes(*entry.slab), false};
+            accepted[i] = recorder.CopyBackAfterBatch(source, destination, entry.regions, guest, entry.slab) ? 1 : 0;
         }
-        const Recorder::LaneBuffer source{entry.slab->buffer, entry.slab->memory, SlabBytes(*entry.slab), false};
-        if (!recorder.CopyBackAfterBatch(source, destination, entry.regions, guest, entry.slab)) left.push_back(entry);
+    } catch (...) {
+    }
+    std::vector<SlabCopies> left;
+    for (std::size_t i = 0; i < copies.size(); ++i) {
+        if (accepted[i] == 0) left.push_back(copies[i]);
     }
     return left;
 }
