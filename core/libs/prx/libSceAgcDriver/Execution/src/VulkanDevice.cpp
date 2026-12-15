@@ -2643,6 +2643,8 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly) :
     state->shaderCullDistance = enabled.shaderCullDistance == VK_TRUE;
     if (enabled.shaderClipDistance) state->capabilities.push_back(spv::CapabilityClipDistance);
     if (enabled.shaderCullDistance) state->capabilities.push_back(spv::CapabilityCullDistance);
+    enabled.imageCubeArray = available.imageCubeArray == VK_TRUE && state->nonSeamlessCubeMap ? VK_TRUE : VK_FALSE;
+    if (enabled.imageCubeArray) state->capabilities.push_back(spv::CapabilitySampledCubeArray);
     if (enabled.shaderStorageImageWriteWithoutFormat) state->capabilities.push_back(spv::CapabilityStorageImageWriteWithoutFormat);
     if (enabled.shaderStorageImageReadWithoutFormat) state->capabilities.push_back(spv::CapabilityStorageImageReadWithoutFormat);
     state->storageImageWithoutFormat = enabled.shaderStorageImageWriteWithoutFormat == VK_TRUE && enabled.shaderStorageImageReadWithoutFormat == VK_TRUE;
@@ -3336,7 +3338,7 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly) :
 
 void VulkanDevice::startJournalReplay() {
     if (!state->journalReplayPending.exchange(false, std::memory_order_acq_rel)) return;
-    state->journalReplay = Graphics::StartPipelineJournalReplay(graphicsContext(), Graphics::PipelineJournalDeviceFingerprint(state->properties), {[this](const ShaderRecompiler::RecompileResult& shader, bool pushConstants) { return ReplayComputePipeline(shader, pushConstants); }});
+    state->journalReplay = Graphics::StartPipelineJournalReplay(graphicsContext(), JournalDeviceFingerprint(), {[this](const ShaderRecompiler::RecompileResult& shader, bool pushConstants) { return ReplayComputePipeline(shader, pushConstants); }});
 }
 
 VulkanDevice::~VulkanDevice() = default;
@@ -7397,7 +7399,7 @@ ComputePipelineCapture VulkanDevice::computePipelineCapture(const ShaderRecompil
 }
 
 std::uint64_t VulkanDevice::JournalDeviceFingerprint() const {
-    return Graphics::PipelineJournalDeviceFingerprint(state->properties);
+    return Graphics::PipelineJournalDeviceFingerprint(state->properties, Target());
 }
 
 ComputePipelineCapture VulkanDevice::DescribeComputePipeline(const ShaderRecompiler::RecompileResult& shader, bool pushConstants) {
