@@ -130,10 +130,11 @@ std::size_t AsyncComputePipelineWords() {
     return words;
 }
 
-std::chrono::milliseconds AsyncDispatchWait() {
-    static const std::chrono::milliseconds wait = [] {
+std::optional<std::chrono::milliseconds> AsyncDispatchWait() {
+    static const std::optional<std::chrono::milliseconds> wait = []() -> std::optional<std::chrono::milliseconds> {
         const char* text = std::getenv("APS5_ASYNC_DISPATCH_WAIT_MS");
-        return std::chrono::milliseconds(text != nullptr ? std::strtoll(text, nullptr, 10) : 1000);
+        if (text == nullptr) return std::nullopt;
+        return std::chrono::milliseconds(std::strtoll(text, nullptr, 10));
     }();
     return wait;
 }
@@ -199,8 +200,10 @@ std::chrono::steady_clock::duration takeBackgroundWait() {
         budget.windowStart = now;
         budget.spent = {};
     }
-    const std::chrono::steady_clock::duration allowance = 2 * AsyncDispatchWait();
-    return budget.spent < allowance ? std::min<std::chrono::steady_clock::duration>(AsyncDispatchWait(), allowance - budget.spent) : std::chrono::steady_clock::duration{};
+    const auto wait = AsyncDispatchWait();
+    if (!wait) return {};
+    const std::chrono::steady_clock::duration allowance = 2 * *wait;
+    return budget.spent < allowance ? std::min<std::chrono::steady_clock::duration>(*wait, allowance - budget.spent) : std::chrono::steady_clock::duration{};
 }
 
 void spendBackgroundWait(std::chrono::steady_clock::duration waited) {
@@ -230,11 +233,26 @@ BackgroundWaitScope::~BackgroundWaitScope() {
 }
 
 bool AwaitBackgroundJob(std::mutex& mutex, const bool& finished, bool& waited, bool expected) {
+    bool waitForJob = false;
     {
         std::lock_guard lock(mutex);
         if (finished == expected) return true;
-        if (waited || !HostThreadSlot<bool, BackgroundWaitTag>::Get() || AsyncDispatchWait().count() <= 0) return false;
-        waited = true;
+        if (!HostThreadSlot<bool, BackgroundWaitTag>::Get()) return false;
+        const auto wait = AsyncDispatchWait();
+        if (!wait) waitForJob = true;
+        else {
+            if (waited || wait->count() <= 0) return false;
+            waited = true;
+        }
+    }
+    if (waitForJob) {
+        while (true) {
+            {
+                std::lock_guard lock(mutex);
+                if (finished == expected) return true;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
     }
     const auto allowed = takeBackgroundWait();
     if (allowed <= std::chrono::steady_clock::duration{}) return false;
