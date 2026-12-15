@@ -347,8 +347,7 @@ int main() {
             runChecks(AgcDriver::PresentationWindow{&headless, extensions, createSurface, drawableSize, 3840, 2160, nullptr});
         } else {
 #ifdef _WIN32
-            const auto residentDevice = OpenVulkanTestDevice();
-            if (!residentDevice) return VulkanTestSkipped;
+            if (!OpenVulkanTestDevice()) return VulkanTestSkipped;
             HiddenWindow hidden(1084, 610);
             std::uint32_t width = 0;
             std::uint32_t height = 0;
