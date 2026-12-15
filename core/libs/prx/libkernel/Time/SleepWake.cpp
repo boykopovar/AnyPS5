@@ -34,13 +34,18 @@ bool Enabled() {
 }
 
 void Sleep(std::uint64_t nanos) {
+    Sleep(nanos, nanos);
+}
+
+bool Sleep(std::uint64_t nanos, std::uint64_t requestedNanos) {
     ThreadState& state = State();
     bool woken = false;
-    if (nanos != 0 && nanos <= MAX_WAKEABLE_NANOS && !state.sleeping && Enabled()) {
+    bool early = false;
+    if (nanos != 0 && requestedNanos <= MAX_WAKEABLE_NANOS && !state.sleeping && Enabled()) {
         if (TimedWait::NowNanos() - state.lastSleepEndNanos >= nanos) state.earlyWakes = 0;
         if (state.earlyWakes < EARLY_WAKES_PER_RUN) {
             state.sleeping = true;
-            const bool early = TimedWait::SleepNanosUnlessChanged(nanos, completions, completions.load(std::memory_order_seq_cst));
+            early = TimedWait::SleepNanosUnlessChanged(nanos, completions, completions.load(std::memory_order_seq_cst));
             state.sleeping = false;
             if (early) ++state.earlyWakes;
             woken = true;
@@ -48,6 +53,7 @@ void Sleep(std::uint64_t nanos) {
     }
     if (!woken) TimedWait::SleepNanos(nanos);
     state.lastSleepEndNanos = TimedWait::NowNanos();
+    return early;
 }
 
 }
