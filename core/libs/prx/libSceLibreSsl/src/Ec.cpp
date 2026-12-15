@@ -495,6 +495,7 @@ EcPrivateKey::EcPrivateKey(const NamedCurve& named) : curve(named) {
 
 EcPrivateKey::~EcPrivateKey() {
     mbedtls_mpi_free(&value);
+    if (guestValue) BN_free_nid_postfix(guestValue);
 }
 
 EcKey::~EcKey() {
@@ -1616,6 +1617,23 @@ void APS5_VABI EC_KEY_free_nid_postfix(EcKey* key) {
 const EcGroup* APS5_VABI EC_KEY_get0_group_nid_postfix(const EcKey* key) {
     if (key == nullptr) APS5_INVALID_ARG_EX;
     return key->group;
+}
+
+const Bignum* APS5_VABI EC_KEY_get0_private_key_nid_postfix(const EcKey* key) {
+    if (key == nullptr) APS5_INVALID_ARG_EX;
+    if (key->privateKey == nullptr) return nullptr;
+    EcPrivateKey& privateKey = *key->privateKey;
+    const std::size_t length = mbedtls_mpi_size(&privateKey.value);
+    std::vector<unsigned char> bytes(length);
+    if (length != 0 && mbedtls_mpi_write_binary(&privateKey.value, bytes.data(), length) != 0)
+        throw std::runtime_error("EC_KEY_get0_private_key: mbedtls failed");
+    if (privateKey.guestValue == nullptr) {
+        privateKey.guestValue = BN_new_nid_postfix();
+        if (privateKey.guestValue == nullptr) return nullptr;
+    }
+    if (BN_bin2bn_nid_postfix(bytes.data(), static_cast<int>(length), privateKey.guestValue) == nullptr)
+        throw std::runtime_error("EC_KEY_get0_private_key: cannot store the private key");
+    return privateKey.guestValue;
 }
 
 int APS5_VABI EC_KEY_set_group_nid_postfix(EcKey* key, const EcGroup* group) {

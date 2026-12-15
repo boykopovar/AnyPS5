@@ -54,6 +54,8 @@ struct EcPoint {
     mbedtls_ecp_point point;
 };
 
+struct Bignum;
+
 struct EcPrivateKey {
     explicit EcPrivateKey(const NamedCurve& named);
     ~EcPrivateKey();
@@ -63,6 +65,7 @@ struct EcPrivateKey {
 
     const NamedCurve curve;
     mbedtls_mpi value;
+    Bignum* guestValue = nullptr;
 };
 
 struct EcKey {

@@ -301,11 +301,6 @@ void APS5_VABI DES_set_odd_parity_nid_postfix(unsigned char* key) {
     CopyGuestOut(key, copy, sizeof(copy), __func__);
 }
 
-int APS5_VABI EC_KEY_get0_private_key_nid_postfix(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
 int APS5_VABI EC_KEY_set_private_key_nid_postfix(void) {
     NotImplemented_nid_no_patch(__func__);
     return 0;
