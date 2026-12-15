@@ -3,14 +3,12 @@
 #include "prx/libc/include/General.hpp"
 
 #include <cmath>
-#include <stdexcept>
-#include <string>
 
 namespace {
 
 void StoreExponent(const char* function, int* exponent, int value) {
     if (!GuestCopyOut_nid_no_patch(exponent, &value, sizeof(value)))
-        throw std::invalid_argument(std::string(function) + ": unwritable exponent");
+        GuestFault_nid_no_patch(function);
 }
 
 template <typename T, typename THypot>

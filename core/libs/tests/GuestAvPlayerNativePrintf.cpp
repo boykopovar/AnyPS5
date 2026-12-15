@@ -1,11 +1,16 @@
 #include "prx/libSceAvPlayer.native/include/Api.hpp"
 #include "prx/libSceAvPlayer/include/Api.hpp"
+#include "prx/libc/include/FileStream.hpp"
 #include <array>
 #include <atomic>
+#include <cerrno>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
+#include <mutex>
+#include <stdexcept>
 #include <thread>
 #ifdef _WIN32
 #include "prx/libc/include/WindowsFormatting.hpp"
@@ -124,6 +129,37 @@ static void CheckReentrantCallbackReplacement() {
     Require(sceAvPlayerSetLogCallback(nullptr, nullptr) == 0);
 }
 
+static void CheckFallbackWaitsForTheStandardOutputGate() {
+    std::fflush(stdout);
+    const auto lease = AcquireFileStreamLease_nid_no_patch(&_Stdout_nid_postfix, true);
+    Require(lease.Valid());
+    const auto& gate = lease.Gate();
+    std::unique_lock<std::recursive_mutex> held(*gate);
+    const long holders = gate.use_count();
+    std::atomic<bool> finished{false};
+    int result = 0;
+    int error = 0;
+    bool threw = false;
+    std::thread logger([&] {
+        try {
+            result = sceAvPlayerPrintf("closed %d\n", 3);
+        } catch (const std::exception&) {
+            threw = true;
+        }
+        error = errno;
+        finished.store(true, std::memory_order_release);
+    });
+    while (gate.use_count() == holders && !finished.load(std::memory_order_acquire)) std::this_thread::yield();
+    const bool waiting = !finished.load(std::memory_order_acquire);
+    const bool closed = _Stdout_nid_postfix.Close() == 0;
+    held.unlock();
+    logger.join();
+    if (!waiting || !closed || threw || result != -1 || error != 9) {
+        std::fputs("a fallback log that started while the guest standard output was closing did not wait for its gate\n", stderr);
+        std::abort();
+    }
+}
+
 int main() {
     CheckConcurrentCallbackReplacement();
     CheckReentrantCallbackReplacement();
@@ -150,4 +186,6 @@ int main() {
 
     Require(sceAvPlayerPrintf(nullptr) == -1);
     Require(PrintFormatted(nullptr) == -1);
+
+    CheckFallbackWaitsForTheStandardOutputGate();
 }

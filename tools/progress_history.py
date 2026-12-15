@@ -352,9 +352,9 @@ def daily(points):
         return ""
     step, peak = scale(max(max(change for _, _, change, _ in bars), 1))
     lowest = min(min(change for _, _, change, _ in bars), 0)
-    height, top = 214, 34
-    base = top + 150 * peak / (peak - lowest)
-    py = lambda v: base - v / (peak - lowest) * 150
+    height, top, plot_height = 214, 34, 150
+    base = top + plot_height * peak / (peak - lowest)
+    py = lambda v: base - v / (peak - lowest) * plot_height
     slot = (WIDTH - LEFT - RIGHT) / len(bars)
     period = "per day" if all(days == 1 for _, _, _, days in bars) else "between measurements"
     heading = f"System library functions implemented {period}"
@@ -370,7 +370,9 @@ def daily(points):
         span = day if days == 1 else f"{start} to {day}"
         x, y = LEFT + index * slot, py(max(change, 0))
         out.append(f'<rect x="{x + slot * 0.15:.1f}" y="{y:.1f}" width="{slot * 0.7:.1f}" height="{abs(py(change) - base):.1f}" '
-                   f'fill="{LIBRARY_SERIES[2]}"><title>{span}: {change:+,} implemented</title></rect>')
+                   f'fill="{LIBRARY_SERIES[2]}"/>')
+        out.append(f'<rect x="{x}" y="{top}" width="{slot}" height="{plot_height}" fill="transparent">'
+                   f'<title>{span}: {change:+,} implemented</title></rect>')
         label = labelled(date.fromisoformat(day), len(bars))
         if label:
             out.append(f'<text x="{x + slot / 2:.1f}" y="{top + 168}" text-anchor="middle" font-size="11" fill="{MUTED}">{label}</text>')
@@ -403,6 +405,7 @@ def page(points, ref="HEAD"):
         'body{font-family:sans-serif;max-width:1000px;margin:auto;padding:16px;'
         'background:var(--history-background);color:var(--history-text)}svg{max-width:100%;height:auto}'
         'a{color:var(--history-link)}a:visited{color:var(--history-visited)}'
+        '.history-table{overflow-x:auto}'
         'table{border-collapse:collapse}th,td{border:1px solid var(--history-grid);padding:2px 8px}'
         'td+td,th+th{text-align:right}</style>',
         '</head><body class="history-theme">',
@@ -425,10 +428,12 @@ def page(points, ref="HEAD"):
         'so points within each series are comparable across days. The bars and the Functions implemented column show the net change '
         'in implemented library functions from one point to the next; the first point is n/a. Hover a day for the exact numbers. <a href="history.json">history.json</a> records the '
         'shader metric for each point. <a href="progress.html">Back to the current progress</a>.</p>',
+        '<div class="history-table" role="region" aria-label="Daily progress" tabindex="0">',
         '<table><tr><th>Date</th><th>System library functions</th><th>%</th><th>Functions implemented</th>'
         + "".join(f'<th>{escape(labels[metric])}</th><th>%</th>' for metric in metrics) + '</tr>',
         rows,
         '</table>',
+        '</div>',
         '</body></html>',
     ]) + "\n"
 

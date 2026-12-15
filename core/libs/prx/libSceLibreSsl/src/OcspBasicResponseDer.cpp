@@ -1496,7 +1496,7 @@ T LoadGuest(const T* source, const char* function) {
     const int savedErrno = errno;
     const bool ok = GuestCopyIn_nid_no_patch(&value, source, sizeof(T));
     errno = savedErrno;
-    if (!ok) NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
+    if (!ok) GuestFault_nid_no_patch(function);
     return value;
 }
 
@@ -1508,7 +1508,7 @@ std::vector<unsigned char> LoadGuestBytes(const unsigned char* source, std::size
         const int savedErrno = errno;
         const bool ok = GuestCopyIn_nid_no_patch(chunk, source + done, count);
         errno = savedErrno;
-        if (!ok) NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
+        if (!ok) GuestFault_nid_no_patch(function);
         bytes.insert(bytes.end(), chunk, chunk + count);
         done += count;
     }
@@ -1541,7 +1541,7 @@ void LibreSslExtensionValueFree_nid_no_patch(LibreSslExtensionValue type, void* 
 extern "C" {
 
 LibreSslOcspBasicResponse* APS5_VABI OCSP_response_get1_basic_nid_postfix(LibreSslOcspResponse* response) {
-    if (!response) throw std::invalid_argument(std::string(__func__) + ": null response");
+    if (!response) GuestFault_nid_no_patch(__func__);
     const LibreSslOcspResponse fields = LoadGuest(response, __func__);
     const auto* guestBytes = static_cast<const LibreSslOcspResponseBytes*>(fields.responseBytes);
     if (!guestBytes) {
@@ -1553,9 +1553,9 @@ LibreSslOcspBasicResponse* APS5_VABI OCSP_response_get1_basic_nid_postfix(LibreS
         LibreSslPutError_nid_no_patch(OcspLibrary, 0xfff, NotBasicResponse);
         return nullptr;
     }
-    if (!bytes.response) throw std::invalid_argument(std::string(__func__) + ": null response octets");
+    if (!bytes.response) GuestFault_nid_no_patch(__func__);
     const Asn1String octets = LoadGuest(bytes.response, __func__);
-    if (!octets.data && octets.length) throw std::invalid_argument(std::string(__func__) + ": null response data");
+    if (!octets.data && octets.length) GuestFault_nid_no_patch(__func__);
     const std::vector<unsigned char> data = octets.length > 0 ? LoadGuestBytes(octets.data, static_cast<std::size_t>(octets.length), __func__) : std::vector<unsigned char>{};
     const unsigned char* p = octets.length > 0 ? data.data() : octets.data;
     void* decoded = nullptr;
