@@ -329,8 +329,8 @@ public:
             std::shared_ptr<void> colorUpload;
             recordCommands(context, [&](VkCommandBuffer commands, Recorder* recorder) {
                 if (!upload) {
-                    recordToGeneral(commands, image);
-                    const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+                    recordToGeneral(commands, image, target.layers);
+                    const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, target.layers};
                     context.Resolved(&DeviceFunctions::cmdClearColorImage, "vkCmdClearColorImage")(commands, image, VK_IMAGE_LAYOUT_GENERAL, &initial, 1, &range);
                     RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
                     if (recorder != nullptr) Recorder::CountBarriers(Recorder::CommandClass::Draw, 2);
@@ -342,7 +342,7 @@ public:
                     if (recorder != nullptr) Recorder::CountBarriers(Recorder::CommandClass::Draw, 2);
                     return;
                 }
-                recordToGeneral(commands, image, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT);
+                recordToGeneral(commands, image, target.layers, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT);
                 RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_HOST_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
                 const auto bytes = static_cast<std::uint64_t>(target.extent.width) * target.extent.height * target.samples * target.elementBytes;
                 for (std::uint64_t offset = 0; offset < bytes; offset += stride) {
@@ -390,7 +390,7 @@ public:
             info.format = target.format;
             info.extent = {target.extent.width, target.extent.height, 1};
             info.mipLevels = 1;
-            info.arrayLayers = 1;
+            info.arrayLayers = target.layers;
             info.samples = static_cast<VkSampleCountFlagBits>(target.samples);
             info.tiling = VK_IMAGE_TILING_OPTIMAL;
             info.usage = imageUsage;
@@ -458,7 +458,7 @@ public:
         if (allocation.memory) MemoryAccounting::Free(context, allocation.memory);
     }
 
-    void recordToGeneral(VkCommandBuffer commands, VkImage destination, VkPipelineStageFlags destinationStage = VK_PIPELINE_STAGE_TRANSFER_BIT, VkAccessFlags destinationAccess = VK_ACCESS_TRANSFER_WRITE_BIT) {
+    void recordToGeneral(VkCommandBuffer commands, VkImage destination, std::uint32_t layers = 1u, VkPipelineStageFlags destinationStage = VK_PIPELINE_STAGE_TRANSFER_BIT, VkAccessFlags destinationAccess = VK_ACCESS_TRANSFER_WRITE_BIT) {
         VkImageMemoryBarrier toGeneral{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
         toGeneral.dstAccessMask = destinationAccess;
         toGeneral.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
@@ -466,7 +466,7 @@ public:
         toGeneral.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
         toGeneral.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
         toGeneral.image = destination;
-        toGeneral.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        toGeneral.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, layers};
         context.Resolved(&DeviceFunctions::cmdPipelineBarrier, "vkCmdPipelineBarrier")(commands, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, destinationStage, 0, 0, nullptr, 0, nullptr, 1, &toGeneral);
     }
 
@@ -474,7 +474,7 @@ public:
         if ((usage & VK_IMAGE_USAGE_STORAGE_BIT) != 0) return;
         const auto storable = allocate(usage | VK_IMAGE_USAGE_STORAGE_BIT, storageFlags);
         const auto source = image;
-        recordToGeneral(recorder.Commands(PassBreak::Copy), storable.image);
+        recordToGeneral(recorder.Commands(PassBreak::Copy), storable.image, target.layers);
         RecordMemoryBarrier(context, recorder.Commands(), VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
         VkImageCopy region{};
         region.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
@@ -672,7 +672,7 @@ public:
             context.detiler->BeginBatch();
             CommandBatch batch(context);
             const auto commands = batch.Handle();
-            recordToGeneral(commands, snapshot.image);
+            recordToGeneral(commands, snapshot.image, target.layers);
             RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
             VkImageCopy region{};
             region.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
@@ -767,7 +767,7 @@ public:
         note(target.cmaskAddress, target.cmaskBytes, cmaskFill);
     }
 
-    std::shared_ptr<Texture> Sampled(VkComponentMapping components, VkImageViewType viewType = VK_IMAGE_VIEW_TYPE_2D) {
+    std::shared_ptr<Texture> Sampled(VkComponentMapping components, VkImageViewType viewType = VK_IMAGE_VIEW_TYPE_2D, std::uint32_t baseLayer = 0, std::uint32_t layerCount = VK_REMAINING_ARRAY_LAYERS) {
         Require(sampleable, "the device cannot sample the multisampled color target's format at its sample count");
         Require(cmask.Refusal().empty(), cmask.Refusal());
         Require(htileRefusal.empty(), htileRefusal);
@@ -781,9 +781,9 @@ public:
             RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
             Recorder::CountBarriers(Recorder::CommandClass::Draw, 1);
         });
-        const std::array<std::uint32_t, 5> key{static_cast<std::uint32_t>(components.r), static_cast<std::uint32_t>(components.g), static_cast<std::uint32_t>(components.b), static_cast<std::uint32_t>(components.a), static_cast<std::uint32_t>(viewType)};
+        const std::array<std::uint32_t, 7> key{static_cast<std::uint32_t>(components.r), static_cast<std::uint32_t>(components.g), static_cast<std::uint32_t>(components.b), static_cast<std::uint32_t>(components.a), static_cast<std::uint32_t>(viewType), baseLayer, layerCount};
         auto& texture = textures[key];
-        if (texture == nullptr) texture = std::make_shared<Texture>(context, image, target.format, VK_IMAGE_ASPECT_COLOR_BIT, components, viewType, 0, std::shared_ptr<OwnedImage>{}, orderFormat != VK_FORMAT_UNDEFINED ? VK_IMAGE_USAGE_SAMPLED_BIT : VkImageUsageFlags{0});
+        if (texture == nullptr) texture = std::make_shared<Texture>(context, image, target.format, VK_IMAGE_ASPECT_COLOR_BIT, components, viewType, baseLayer, std::shared_ptr<OwnedImage>{}, orderFormat != VK_FORMAT_UNDEFINED ? VK_IMAGE_USAGE_SAMPLED_BIT : VkImageUsageFlags{0}, layerCount);
         return {shared_from_this(), texture.get()};
     }
 
@@ -870,7 +870,7 @@ public:
             viewInfo.format = format;
             viewInfo.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
             Check(context.Function<PFN_vkCreateImageView>("vkCreateImageView")(context.device, &viewInfo, nullptr, &created.view), "vkCreateImageView multisampled resolve copy");
-            recordCommands(context, [&](VkCommandBuffer commands, Recorder*) { recordToGeneral(commands, created.image, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT); });
+            recordCommands(context, [&](VkCommandBuffer commands, Recorder*) { recordToGeneral(commands, created.image, 1u, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT); });
         } catch (...) {
             destroy(created);
             throw;
@@ -1040,7 +1040,7 @@ private:
     VkDeviceSize allocationBytes = 0;
     std::optional<GuestMemory::UnchangedQuery> fmaskRange;
     std::map<std::array<std::uint32_t, 5>, std::unique_ptr<Texture>> fmaskTextures;
-    std::map<std::array<std::uint32_t, 5>, std::shared_ptr<Texture>> textures;
+    std::map<std::array<std::uint32_t, 7>, std::shared_ptr<Texture>> textures;
     std::vector<std::shared_ptr<Texture>> retiredTextures;
     std::unique_ptr<FirstSampleCopy> firstSampleCopy;
     std::unique_ptr<FirstSampleCopy> packedResolve;
@@ -1712,13 +1712,18 @@ MultisampleTarget& createFilled(const Context& context, const GuestTextureResour
     use.elementBytes = BytesPerElement(resource.format);
     use.pipeBankXor = resource.pipeBankXor;
     use.samples = resource.samples;
+    if (resource.dimension == TextureDimension::k2DMsaaArray) {
+        use.layers = resource.depthOrLastArray - resource.baseArray + 1u;
+        use.arraySlice = resource.baseArray;
+        use.arrayLastSlice = resource.depthOrLastArray;
+    }
     const bool gcn = ColorTileModeIsGcn(use.tileMode);
     if (gcn) {
         const auto surfaceBytes = DescribeSurface(resource).guestBytes;
         if (surfaceBytes % use.samples != 0) refuse("whose PS4 surface of " + std::to_string(surfaceBytes) + " bytes does not hold whole samples");
         use.bytes = static_cast<std::size_t>(surfaceBytes / use.samples);
     }
-    const auto bytes = MultisampledColorBytes(use);
+    const auto bytes = MultisampledColorBytes(use) * use.layers;
     if (bytes == 0) refuse("whose " + std::to_string(use.elementBytes) + "-byte elements have no modeled multisampled color footprint");
     if (!gcn) use.bytes = ColorTargetLayout(use.extent.width, use.extent.height, use.tileMode, use.elementBytes).Bytes();
     char range[64];
@@ -2182,14 +2187,27 @@ std::shared_ptr<Texture> MultisampleTargetTexture(const Context& context, const 
         const auto& rendered = target->target;
         if (rendered.eqaaFragments != 0) throw std::runtime_error(eqaaReadRefusal("sampling", rendered, resource));
         const bool sameShape = rendered.extent.width == resource.width && rendered.extent.height == resource.height && rendered.samples == resource.samples && rendered.mip == 0;
-        if (sameShape && rendered.format == format) return target->Sampled(components, viewType);
-        if (sameShape && redBlueSwapped(rendered.format, format)) return target->Sampled(swapRedBlue(components), viewType);
-        if (sameShape && rendered.elementBytes == BytesPerElement(resource.format) && target->Reinterpretable(format)) return target->SampledAs(format, components, viewType);
+        if (sameShape) {
+            const bool contained = resource.baseArray >= rendered.arraySlice && resource.depthOrLastArray <= rendered.arrayLastSlice;
+            if (contained) {
+                const std::uint32_t base = resource.baseArray - rendered.arraySlice;
+                const std::uint32_t count = resource.depthOrLastArray - resource.baseArray + 1u;
+                if (rendered.format == format) return target->Sampled(components, viewType, base, count);
+                if (redBlueSwapped(rendered.format, format)) return target->Sampled(swapRedBlue(components), viewType, base, count);
+                if (rendered.elementBytes == BytesPerElement(resource.format) && target->Reinterpretable(format)) return target->SampledAs(format, components, viewType);
+            } else if (target->fromTexture && !target->drawn) {
+                RetireMultisampleColorTarget(target->active);
+                continue;
+            } else {
+                Require(false, "a multisampled array view outside the resident target's slice range is not implemented");
+            }
+        }
         other = target.get();
     }
+    discardRetiredTargets();
     if (other == nullptr) {
         Require(Recorder::Active() != nullptr, "a multisampled texture is only sampled by recorded draws and dispatches");
-        return createFilled(context, resource, format, "sampling", false).Sampled(components, viewType);
+        return createFilled(context, resource, format, "sampling", false).Sampled(components, viewType, 0, resource.depthOrLastArray - resource.baseArray + 1u);
     }
     char text[320];
     std::snprintf(text, sizeof(text), "AGC graphics: sampling multisampled color target 0x%llx (%ux%u, %u samples, vk format %d) as a %ux%u texture of %u samples and guest format %u (vk %d) is not implemented", static_cast<unsigned long long>(resource.baseAddress), other->target.extent.width, other->target.extent.height, other->target.samples, static_cast<int>(other->target.format), resource.width, resource.height, resource.samples, resource.format, static_cast<int>(format));

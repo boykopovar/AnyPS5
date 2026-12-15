@@ -100,6 +100,7 @@ TextureDimension resolveDimension(std::uint32_t raw) {
         case 12: return TextureDimension::k1DArray;
         case 13: return TextureDimension::k2DArray;
         case 14: return TextureDimension::k2DMsaa;
+        case 15: return TextureDimension::k2DMsaaArray;
         default: throw std::runtime_error("AGC graphics: guest texture descriptor uses an unsupported image type " + std::to_string(raw));
     }
 }
@@ -297,7 +298,7 @@ GuestTextureResource DecodeTextureResource(std::span<const std::uint32_t> descri
     }
     std::uint32_t samples = 1;
     if (dimension == TextureDimension::k2DMsaa && baseLevel == 0 && lastLevel == 0 && maxMip == 0) dimension = TextureDimension::k2D;
-    if (dimension == TextureDimension::k2DMsaa) {
+    if (dimension == TextureDimension::k2DMsaa || dimension == TextureDimension::k2DMsaaArray) {
         requireDescribed(baseLevel == 0 && lastLevel >= 1u && lastLevel <= 4u && maxMip == lastLevel, "guest multisampled texture descriptor does not hold the same sample count of 2 to 16 in its last level and its last mip, which is not implemented");
         samples = 1u << lastLevel;
         lastLevel = 0;
@@ -329,6 +330,9 @@ GuestTextureResource DecodeTextureResource(std::span<const std::uint32_t> descri
             break;
         case TextureDimension::k2DMsaa:
             Require(depth == 0 && baseArray == 0, "guest multisampled 2D texture descriptor has a nonzero depth or base array");
+            break;
+        case TextureDimension::k2DMsaaArray:
+            Require(baseArray <= depth, "guest multisampled 2D array texture descriptor has a base array past its last array slice");
             break;
         case TextureDimension::k3D:
             // word4 DEPTH holds the depth minus one; BASE_ARRAY has no meaning for volumes.
@@ -517,7 +521,7 @@ bool MatchesGuestDimension(ShaderRecompiler::DescriptorImageShape shape, Texture
         case ShaderRecompiler::DescriptorImageShape::Image3D: return dimension == TextureDimension::k3D;
         case ShaderRecompiler::DescriptorImageShape::Image1DArray: return dimension == TextureDimension::k1DArray;
         case ShaderRecompiler::DescriptorImageShape::Image2DMultisample: return dimension == TextureDimension::k2DMsaa;
-        case ShaderRecompiler::DescriptorImageShape::Image2DMultisampleArray: return dimension == TextureDimension::k2DMsaa;
+        case ShaderRecompiler::DescriptorImageShape::Image2DMultisampleArray: return dimension == TextureDimension::k2DMsaa || dimension == TextureDimension::k2DMsaaArray;
     }
     throw std::runtime_error("AGC graphics: MatchesGuestDimension encountered an unknown descriptor image shape");
 }

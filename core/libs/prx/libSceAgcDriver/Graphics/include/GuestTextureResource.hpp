@@ -81,7 +81,8 @@ enum class TextureDimension {
     kCube,
     k3D,
     k1DArray,
-    k2DMsaa
+    k2DMsaa,
+    k2DMsaaArray
 };
 
 struct GuestTextureResource {

@@ -1,0 +1,5 @@
+# shader
+
+## change [`image_get_resinfo` on a 2D MSAA or 2D MSAA-array T#]
+
+- [`image_get_resinfo` on a 2D MSAA or 2D MSAA-array T#](../../../core/shader/recompiler/Optimization/src/ResourceMaterializer.cpp) - a 2D MSAA T# with 2, 4 or 8 fragments returns (width, height, 0, 1) under DIM 1D and 2D_MSAA, and under DIM 2D when the program only queries the image, as measured in the entry below. [ImageResinfoDimension](../../../core/libs/prx/libSceAgcDriver/tests/execution/ImageResinfoDimension.cpp) checks it through Vulkan on RDNA3 (RX 7700 XT). A 2D MSAA-array T# with 2, 4 or 8 fragments returns (width, height, DEPTH - BASE_ARRAY + 1, 1) under DIM 2D_MSAA_ARRAY; the same test checks it through Vulkan on RX 9070 XT for slice ranges 0..3, 0..0, 1..3 and 3..3, with the slice count independent of the fragment count. A 16-fragment T# is still refused as an invalid descriptor.
