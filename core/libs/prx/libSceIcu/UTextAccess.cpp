@@ -18,6 +18,9 @@
 #include <cstdint>
 #include <cstring>
 
+using Icu::UText;
+using Icu::UTextFuncs;
+
 static_assert(sizeof(UText) == 144);
 static_assert(offsetof(UText, magic) == 0);
 static_assert(offsetof(UText, flags) == 4);

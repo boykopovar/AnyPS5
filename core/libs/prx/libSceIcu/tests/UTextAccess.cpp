@@ -1,4 +1,5 @@
 #include "prx/libSceIcu/libSceIcu.hpp"
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -13,6 +14,8 @@ void Require(bool value, const std::string& message) {
 }
 
 constexpr std::int32_t ZeroError = 0;
+constexpr std::int32_t IllegalArgument = 1;
+constexpr std::int32_t BufferOverflow = 15;
 constexpr std::int32_t NoWritePermission = 30;
 constexpr std::int32_t NotTerminated = -124;
 constexpr std::uint32_t Magic = 0x345ad82c;
@@ -42,6 +45,110 @@ UText* Prepare(std::uint8_t* storage) {
     const auto size = static_cast<std::int32_t>(StructSize);
     std::memcpy(storage + 12, &size, sizeof(size));
     return reinterpret_cast<UText*>(storage);
+}
+
+void CheckUtf8Iteration() {
+    constexpr char bytes[] = "A\xc2\xa2\xe2\x82\xac\xf0\x9f\x98\x80\xe1\x80X\0";
+    constexpr std::int64_t blockSize = sizeof(bytes) - 1;
+    constexpr std::array<std::int32_t, 7> points = {0x41, 0xa2, 0x20ac, 0x1f600, 0xfffd, 0x58, 0};
+    constexpr std::array<std::int64_t, 8> offsets = {0, 1, 3, 6, 10, 12, 13, blockSize};
+    constexpr std::int64_t blocks = 20;
+    std::string input;
+    for (std::int64_t block = 0; block < blocks; ++block) input.append(bytes, blockSize);
+
+    alignas(16) std::uint8_t storage[StructSize];
+    auto* text = Prepare(storage);
+    std::int32_t status = ZeroError;
+    Require(utext_openUTF8_nid_postfix(text, input.data(), input.size(), &status) == text && status == ZeroError,
+        "UTF-8 open did not initialize the caller's text");
+    Require(utext_nativeLength_nid_postfix(text) == blocks * blockSize, "UTF-8 native length counts bytes");
+    Require(utext_isWritable_nid_postfix(text) == 0, "UTF-8 storage must be read-only");
+    for (std::int64_t block = 0; block < blocks; ++block) {
+        for (std::size_t i = 0; i < points.size(); ++i) {
+            Require(utext_next32_nid_postfix(text) == points[i], "UTF-8 forward iteration returned a wrong code point");
+            Require(utext_getNativeIndex_nid_postfix(text) == block * blockSize + offsets[i + 1],
+                "UTF-8 forward iteration left a wrong byte index");
+        }
+    }
+    Require(utext_next32_nid_postfix(text) == -1, "UTF-8 forward iteration went past the end");
+    for (std::int64_t block = blocks; block > 0; --block) {
+        for (std::size_t i = points.size(); i > 0; --i) {
+            Require(utext_previous32_nid_postfix(text) == points[i - 1], "UTF-8 reverse iteration returned a wrong code point");
+            Require(utext_getNativeIndex_nid_postfix(text) == (block - 1) * blockSize + offsets[i - 1],
+                "UTF-8 reverse iteration left a wrong byte index");
+        }
+    }
+    Require(utext_previous32_nid_postfix(text) == -1, "UTF-8 reverse iteration went before the start");
+
+    for (const std::int64_t block : {0, 7, 19}) {
+        for (std::size_t i = 0; i < points.size(); ++i) {
+            const auto start = block * blockSize + offsets[i];
+            const auto end = block * blockSize + offsets[i + 1];
+            for (auto index = start; index < end; ++index) {
+                utext_setNativeIndex_nid_postfix(text, index);
+                Require(utext_getNativeIndex_nid_postfix(text) == start, "UTF-8 seek did not align to a code point");
+                Require(utext_current32_nid_postfix(text) == points[i], "UTF-8 seek selected a wrong code point");
+            }
+        }
+    }
+
+    std::array<char16_t, 9> output{};
+    constexpr std::array<char16_t, 9> expected = {0x41, 0xa2, 0x20ac, 0xd83d, 0xde00, 0xfffd, 0x58, 0, 0};
+    Require(utext_extract_nid_postfix(text, 0, blockSize, nullptr, 0, &status) == 8 && status == BufferOverflow,
+        "UTF-8 extract did not report the required UTF-16 capacity");
+    status = ZeroError;
+    Require(utext_extract_nid_postfix(text, 0, blockSize, output.data(), output.size(), &status) == 8 &&
+        status == ZeroError && output == expected && utext_getNativeIndex_nid_postfix(text) == blockSize,
+        "UTF-8 extract returned incorrect UTF-16, status or final byte index");
+    Require(utext_close(text) == text, "UTF-8 close did not retain the caller's storage");
+}
+
+void CheckUtf8Ownership() {
+    constexpr char source[] = "A\xf0\x9f\x98\x80Z";
+    alignas(16) std::uint8_t storage[StructSize];
+    alignas(16) std::uint8_t cloneStorage[StructSize];
+    auto* text = Prepare(storage);
+    std::int32_t status = ZeroError;
+    Require(utext_openUTF8_nid_postfix(text, source, -1, &status) == text && status == ZeroError,
+        "UTF-8 open rejected a NUL-terminated source");
+    Require(utext_isLengthExpensive_nid_postfix(text) != 0, "UTF-8 open measured a NUL-terminated source eagerly");
+    Require(utext_nativeLength_nid_postfix(text) == 6 && utext_isLengthExpensive_nid_postfix(text) == 0,
+        "UTF-8 length did not cache the NUL-terminated byte count");
+    utext_setNativeIndex_nid_postfix(text, 3);
+    auto* shallow = utext_clone_nid_postfix(Prepare(cloneStorage), text, 0, 1, &status);
+    Require(status == ZeroError && shallow != nullptr && utext_equals_nid_postfix(text, shallow),
+        "a shallow UTF-8 clone did not retain its source and position");
+    Require(utext_next32_nid_postfix(shallow) == 0x1f600 && utext_getNativeIndex_nid_postfix(shallow) == 5 &&
+        utext_getNativeIndex_nid_postfix(text) == 1, "a shallow UTF-8 clone did not iterate independently");
+    utext_close(shallow);
+
+    std::array<char, 197> ownedSource;
+    ownedSource.fill('q');
+    std::memcpy(ownedSource.data(), source, sizeof(source) - 1);
+    ownedSource.back() = 'Z';
+    Require(utext_openUTF8_nid_postfix(text, ownedSource.data(), ownedSource.size(), &status) == text &&
+        status == ZeroError,
+        "UTF-8 reopen did not reuse the caller's text");
+    utext_setNativeIndex_nid_postfix(text, 1);
+    auto* deep = utext_clone_nid_postfix(nullptr, text, 1, 0, &status);
+    Require(status == ZeroError && deep != nullptr, "a deep UTF-8 clone could not allocate its text");
+    utext_close(text);
+    ownedSource.fill(0);
+    Require(utext_nativeLength_nid_postfix(deep) == ownedSource.size() && utext_getNativeIndex_nid_postfix(deep) == 1 &&
+        utext_next32_nid_postfix(deep) == 0x1f600 &&
+        utext_char32At_nid_postfix(deep, ownedSource.size() - 1) == 'Z',
+        "a deep UTF-8 clone lost its position or shared its source bytes");
+    Require(utext_close(deep) == nullptr, "UTF-8 close did not release a heap-allocated text");
+
+    Require(utext_openUTF8_nid_postfix(text, nullptr, 0, &status) == text && status == ZeroError &&
+        utext_next32_nid_postfix(text) == -1, "UTF-8 open did not accept null as an empty string");
+    Require(utext_openUTF8_nid_postfix(text, nullptr, -1, &status) == nullptr && status == IllegalArgument &&
+        utext_nativeLength_nid_postfix(text) == 0, "invalid UTF-8 open replaced the previous text");
+    const auto invalidLength = static_cast<std::int64_t>(INT32_MAX) + 1;
+    status = ZeroError;
+    Require(utext_openUTF8_nid_postfix(text, source, invalidLength, &status) == nullptr && status == IllegalArgument,
+        "UTF-8 open accepted a length beyond INT32_MAX");
+    utext_close(text);
 }
 
 }
@@ -173,5 +280,7 @@ int main() {
     RequireNothingExtracted(boundaryHandle, 33, 40, "a start past the 32-unit chunk boundary");
     Require(utext_nativeLength_nid_postfix(boundaryHandle) == 32, "the 32-unit string measured the wrong length");
     utext_close(boundaryHandle);
+    CheckUtf8Iteration();
+    CheckUtf8Ownership();
     return 0;
 }

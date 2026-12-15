@@ -32,7 +32,10 @@ struct URelativeDateTimeFormatter;
 struct UResourceBundle;
 struct USet;
 struct UStringSearch;
+namespace Icu {
 struct UText;
+} // namespace Icu
+using UText = Icu::UText;
 
 using UCalendarDateFields = std::int32_t;
 using UDate = double;
