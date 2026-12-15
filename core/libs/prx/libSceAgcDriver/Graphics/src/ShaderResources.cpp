@@ -74,6 +74,32 @@
 namespace AgcDriver::Graphics {
 namespace {
 
+bool dynamicDrawBuffers() {
+    static const bool enabled = std::getenv("APS5_DYNAMIC_DRAW_SETS") != nullptr;
+    return enabled;
+}
+
+constexpr std::array<std::uint32_t, 32> ZeroDynamicOffsets{};
+
+template <typename Descriptions, typename TypeOf>
+bool makeBuffersDynamic(const Context& context, bool updateAfterBind, Descriptions& descriptions, TypeOf typeOf) {
+    if (!dynamicDrawBuffers() || updateAfterBind) return false;
+    std::uint64_t storage = 0;
+    for (auto& item : descriptions) {
+        if (typeOf(item).descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER) storage += typeOf(item).descriptorCount;
+    }
+    if (storage == 0 || storage > context.limits.maxDescriptorSetStorageBuffersDynamic || storage > ZeroDynamicOffsets.size()) return false;
+    for (auto& item : descriptions) {
+        if (typeOf(item).descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER) typeOf(item).descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC;
+    }
+    return true;
+}
+
+bool bufferDescriptor(VkDescriptorType type) {
+    return type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER || type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC;
+}
+
+
 bool overlap(std::uint64_t first, std::size_t firstSize, std::uint64_t second, std::size_t secondSize) {
     return first < second + secondSize && second < first + firstSize;
 }
@@ -3889,6 +3915,10 @@ void ShaderResources::buildPrepare(std::span<const CompiledShader> shaders, cons
         splitSets = SplitsSets(context, shaders);
         std::array<std::vector<VkDescriptorSetLayoutBinding>, 2> descriptions;
         bool tablesUpdateAfterBind = false;
+        dynamicBuffers = makeBuffersDynamic(context, updateAfterBind || std::any_of(bindings.begin(), bindings.end(), [](const Binding& binding) { return (binding.flags & VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT) != 0; }), bindings, [](Binding& binding) -> VkDescriptorSetLayoutBinding& { return binding.layout; });
+        for (const auto& binding : bindings) {
+            if (binding.layout.descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC) dynamicBufferCounts[setOf(binding)] += binding.layout.descriptorCount;
+        }
         for (const auto& binding : bindings) {
             const auto set = setOf(binding);
             descriptions[set].push_back(binding.layout);
@@ -3968,7 +3998,7 @@ void ShaderResources::buildPrepare(std::span<const CompiledShader> shaders, cons
             // The set is sized from the plan: every image element becomes exactly one descriptor
             // when stage B looks it up.
             std::vector<VkDescriptorPoolSize> sizes;
-            if (storageBuffers != 0) sizes.push_back({VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, static_cast<std::uint32_t>(storageBuffers)});
+            if (storageBuffers != 0) sizes.push_back({dynamicBuffers ? VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, static_cast<std::uint32_t>(storageBuffers)});
             const auto tableDescriptors = tableBindings[0] != std::numeric_limits<std::size_t>::max() ? tableDescriptorCount(0) : 0u;
             if (plannedSampledImages + tableDescriptors != 0) sizes.push_back({VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, plannedSampledImages + tableDescriptors});
             const auto storageTableDescriptors = storageTableBindings[0] != std::numeric_limits<std::size_t>::max() ? bindings[storageTableBindings[0]].layout.descriptorCount : 0u;
@@ -4089,6 +4119,13 @@ DescribedSetLayouts DescribeSetLayouts(const Context& context, std::span<const C
         }
     }
     updateAfterBind = updateAfterBind || tablesUpdateAfterBind;
+    {
+        std::vector<VkDescriptorSetLayoutBinding*> all;
+        for (auto& set : descriptions) {
+            for (auto& binding : set) all.push_back(&binding);
+        }
+        makeBuffersDynamic(context, updateAfterBind, all, [](VkDescriptorSetLayoutBinding* binding) -> VkDescriptorSetLayoutBinding& { return *binding; });
+    }
     for (std::size_t set = 0; set < descriptions.size(); ++set) {
         auto& key = set == 0 ? result.mainKey : result.fragmentKey;
         for (const auto& binding : descriptions[set]) key.insert(key.end(), {binding.binding, static_cast<std::uint32_t>(binding.descriptorType), binding.descriptorCount, binding.stageFlags});
@@ -4171,7 +4208,7 @@ void ShaderResources::buildComplete() {
             std::size_t imageCount = 0;
             for (const auto& binding : bindings) {
                 bufferCount += binding.allocations.size();
-                if (binding.layout.descriptorType != VK_DESCRIPTOR_TYPE_STORAGE_BUFFER) imageCount += binding.flags != 0 ? binding.imageAllocations.size() : binding.layout.descriptorCount;
+                if (!bufferDescriptor(binding.layout.descriptorType)) imageCount += binding.flags != 0 ? binding.imageAllocations.size() : binding.layout.descriptorCount;
             }
             auto& buffers = descriptorBuffers;
             auto& images = descriptorImages;
@@ -4238,6 +4275,7 @@ void ShaderResources::buildComplete() {
                 write.descriptorType = binding.layout.descriptorType;
                 switch (binding.layout.descriptorType) {
                     case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
+                    case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC:
                         write.pBufferInfo = buffers.data() + buffers.size();
                         for (std::size_t element = 0; element < binding.allocations.size(); ++element) {
                             const auto index = binding.allocations[element];
@@ -5926,7 +5964,7 @@ bool ShaderResources::reresolveElements(const std::vector<std::size_t>& elements
                 }
                 continue;
             }
-            if (binding.layout.descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER) continue;
+            if (bufferDescriptor(binding.layout.descriptorType)) continue;
             for (const auto index : binding.imageAllocations) {
                 if (binding.layout.descriptorType == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE && index != std::numeric_limits<std::size_t>::max()) indexImagePositions.push_back({index, position, false});
                 ++position;
@@ -5968,6 +6006,7 @@ bool ShaderResources::reresolveElements(const std::vector<std::size_t>& elements
             const auto view = textureSrgb[i] ? current->SrgbView(textureFirstLayer[i], textureBaseLevel[i]) : entry->table ? (textureFirstLayer[i] ? current->FirstLayerView() : current->View()) : textureBaseLevel[i] ? current->BaseLevelView() : textureFirstLayer[i] ? current->FirstLayerView() : current->View();
             descriptorImages[entry->position] = {VK_NULL_HANDLE, view, current->Layout()};
         }
+        ++drawSetBase;
         rebound = true;
         countIndex(IndexRebound);
     }
@@ -7314,6 +7353,7 @@ std::uint32_t SetDescriptorLimit(const Context& context, VkDescriptorType type, 
     const bool sampledUpdateAfterBind = updateAfterBind && context.sampledImageUpdateAfterBind;
     switch (type) {
         case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER: return storageUpdateAfterBind ? indexed.maxDescriptorSetUpdateAfterBindStorageBuffers : limits.maxDescriptorSetStorageBuffers;
+        case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC: return limits.maxDescriptorSetStorageBuffersDynamic;
         case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE: return sampledUpdateAfterBind ? indexed.maxDescriptorSetUpdateAfterBindSampledImages : limits.maxDescriptorSetSampledImages;
         case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE: return limits.maxDescriptorSetStorageImages;
         case VK_DESCRIPTOR_TYPE_SAMPLER: return sampledUpdateAfterBind ? indexed.maxDescriptorSetUpdateAfterBindSamplers : limits.maxDescriptorSetSamplers;
@@ -7323,8 +7363,8 @@ std::uint32_t SetDescriptorLimit(const Context& context, VkDescriptorType type, 
 
 // What one chain pool holds; a set needing more of any type gets a dedicated pool.
 constexpr std::uint32_t ChainPoolSets = 1024;
-constexpr std::array<VkDescriptorPoolSize, 4> ChainPoolSizes{{{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 4096}, {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1024}, {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1024}, {VK_DESCRIPTOR_TYPE_SAMPLER, 512}}};
-constexpr std::array<VkDescriptorPoolSize, 4> ChainPoolCreateSizes{{{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 4096 + 2}, {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1024}, {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1024}, {VK_DESCRIPTOR_TYPE_SAMPLER, 512}}};
+constexpr std::array<VkDescriptorPoolSize, 5> ChainPoolSizes{{{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 4096}, {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC, 4096}, {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1024}, {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1024}, {VK_DESCRIPTOR_TYPE_SAMPLER, 512}}};
+constexpr std::array<VkDescriptorPoolSize, 5> ChainPoolCreateSizes{{{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 4096 + 2}, {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC, 4096}, {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1024}, {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1024}, {VK_DESCRIPTOR_TYPE_SAMPLER, 512}}};
 }
 
 DescriptorCache::SetAllocation DescriptorCache::Allocate(VkDescriptorSetLayout layout, std::span<const VkDescriptorPoolSize> sizes, bool updateAfterBind, std::optional<std::uint32_t> variableCount) {
@@ -9972,12 +10012,131 @@ std::shared_ptr<ShaderResources::DrawBindings> ShaderResources::PrepareDrawBindi
     }
     if (result == nullptr && !rebound && faultRecord == nullptr) return {};
     if (result == nullptr) result = std::make_shared<DrawBindings>();
-    writeDrawSets(*result, faultRecord);
+    thread_local std::vector<std::size_t> selected;
+    selected.clear();
+    if (dynamicBuffers) {
+        for (const auto& snapshot : result->snapshots) selected.push_back(snapshot.allocation);
+    }
+    writeDrawSets(*result, selected, faultRecord);
     recorder.Keep(result);
     for (const auto& snapshot : result->snapshots) {
         if (snapshot.buffer != nullptr) recorder.KeepBytes(snapshot.buffer.get(), snapshot.buffer->Bytes().size());
     }
     return result;
+}
+
+bool ShaderResources::writeCachedDrawSets(DrawBindings& result, std::span<const std::size_t> selected) const {
+    static const bool enabled = std::getenv("APS5_NO_CACHED_DRAW_SETS") == nullptr;
+    if (!enabled || !dynamicBuffers || context.descriptorCache == nullptr) return false;
+    std::call_once(dynamicSlotsOnce, [&] {
+        constexpr auto none = std::numeric_limits<std::size_t>::max();
+        slotAllocation.assign(descriptorBuffers.size(), none);
+        std::array<std::vector<std::tuple<std::uint32_t, std::uint32_t, std::size_t>>, 2> order;
+        auto nextWrite = descriptorWrites.begin();
+        bool usable = true;
+        for (const auto& binding : bindings) {
+            const auto set = setOf(binding);
+            const auto original = set == 0 ? _set : fragment.set;
+            while (nextWrite != descriptorWrites.end() && nextWrite->dstBinding == binding.layout.binding && nextWrite->dstSet == original) {
+                const auto& write = *nextWrite++;
+                if (write.descriptorType != VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC) continue;
+                if (write.pBufferInfo == nullptr || binding.allocations.size() != write.descriptorCount) {
+                    usable = false;
+                    continue;
+                }
+                const auto offset = static_cast<std::size_t>(write.pBufferInfo - descriptorBuffers.data());
+                for (std::size_t element = 0; element < binding.allocations.size(); ++element) {
+                    slotAllocation[offset + element] = binding.allocations[element];
+                    order[set].emplace_back(write.dstBinding, write.dstArrayElement + static_cast<std::uint32_t>(element), offset + element);
+                }
+            }
+        }
+        for (std::size_t set = 0; set < order.size(); ++set) {
+            std::sort(order[set].begin(), order[set].end());
+            for (const auto& entry : order[set]) dynamicSlots[set].push_back(std::get<2>(entry));
+            if (dynamicSlots[set].size() != dynamicBufferCounts[set]) usable = false;
+        }
+        dynamicSlotsUsable = usable;
+    });
+    if (!dynamicSlotsUsable) return false;
+    const auto retired = RetiredImportSerial();
+    if (cachedDrawSetsBase != drawSetBase || cachedDrawSetsRetired != retired) {
+        cachedDrawSets.clear();
+        cachedDrawSetsBase = drawSetBase;
+        cachedDrawSetsRetired = retired;
+    }
+    struct Scratch {
+        std::vector<std::pair<VkBuffer, VkDeviceSize>> key;
+        std::vector<const std::shared_ptr<Buffer>*> owners;
+    };
+    auto& scratch = HostThreadLocal<Scratch, Scratch>();
+    auto& key = scratch.key;
+    auto& owners = scratch.owners;
+    key.clear();
+    owners.clear();
+    std::uint64_t hash = drawSetBase * 0x9e3779b97f4a7c15ull;
+    DrawBindings::DynamicOffsets dynamicOffsets{};
+    bool offsetsUsed = false;
+    for (std::size_t set = 0; set < dynamicSlots.size(); ++set) {
+        for (std::size_t slot = 0; slot < dynamicSlots[set].size(); ++slot) {
+            const auto position = dynamicSlots[set][slot];
+            auto info = descriptorBuffers[position];
+            const std::shared_ptr<Buffer>* owner = nullptr;
+            const auto allocation = slotAllocation[position];
+            const auto chosen = std::find(selected.begin(), selected.end(), allocation);
+            if (chosen != selected.end()) {
+                const auto& snapshot = result.snapshots[static_cast<std::size_t>(chosen - selected.begin())];
+                info = wholeDwordRange({snapshot.buffer != nullptr ? snapshot.buffer->Handle() : snapshot.handle, snapshot.offset, snapshot.bytes}, allocations[allocation].written);
+                if (snapshot.buffer != nullptr) owner = &snapshot.buffer;
+            }
+            const bool whole = info.range == VK_WHOLE_SIZE;
+            if (!whole && info.offset > std::numeric_limits<std::uint32_t>::max()) return false;
+            dynamicOffsets[set][slot] = whole ? 0u : static_cast<std::uint32_t>(info.offset);
+            offsetsUsed = offsetsUsed || dynamicOffsets[set][slot] != 0u;
+            key.emplace_back(info.buffer, whole ? (info.offset | (VkDeviceSize{1} << 63u)) : info.range);
+            owners.push_back(owner);
+            hash = (hash ^ reinterpret_cast<std::uintptr_t>(info.buffer)) * 0x100000001b3ull;
+            hash = (hash ^ key.back().second) * 0x100000001b3ull;
+        }
+    }
+    const auto share = [&](const std::shared_ptr<DrawBindings>& sets) {
+        if (offsetsUsed) result.dynamicOffsets = std::make_unique<DrawBindings::DynamicOffsets>(dynamicOffsets);
+        else result.dynamicOffsets.reset();
+        result.cache = nullptr;
+        result.allocation = {};
+        result.fragmentAllocation = {};
+        result.allocation.set = sets->allocation.set;
+        result.fragmentAllocation.set = sets->fragmentAllocation.set;
+        result.layout = VK_NULL_HANDLE;
+        result.fragmentLayout = VK_NULL_HANDLE;
+        result.sharedSets = sets;
+    };
+    static std::atomic<std::uint64_t> asked{0}, served{0};
+    asked.fetch_add(1, std::memory_order_relaxed);
+    if (const auto found = cachedDrawSets.find(hash); found != cachedDrawSets.end() && found->second.key == key) {
+        bool alive = true;
+        for (std::size_t index = 0; alive && index < owners.size(); ++index) {
+            if (owners[index] == nullptr) continue;
+            const auto& held = found->second.owners[index];
+            if (held.owner_before(*owners[index]) || owners[index]->owner_before(held)) alive = false;
+        }
+        if (alive) {
+            served.fetch_add(1, std::memory_order_relaxed);
+            share(found->second.sets);
+            return true;
+        }
+    }
+    if ((asked.load(std::memory_order_relaxed) & 0x3ffffu) == 0) std::fprintf(stderr, "[cached-draw-sets] %llu asked, %llu served%c", static_cast<unsigned long long>(asked.load()), static_cast<unsigned long long>(served.load()), 10);
+    auto sets = std::make_shared<DrawBindings>();
+    writeDrawSets(*sets, selected, nullptr, &result.snapshots, true);
+    if (cachedDrawSets.size() >= 64) cachedDrawSets.clear();
+    auto& entry = cachedDrawSets[hash];
+    entry.key = key;
+    entry.owners.clear();
+    for (const auto* owner : owners) entry.owners.push_back(owner != nullptr ? std::weak_ptr<Buffer>(*owner) : std::weak_ptr<Buffer>());
+    entry.sets = sets;
+    share(sets);
+    return true;
 }
 
 namespace {
@@ -9988,43 +10147,35 @@ std::uint64_t ShaderResources::DrawSetWrites() {
     return drawSetWrites.load(std::memory_order_relaxed);
 }
 
-void ShaderResources::writeDrawSets(DrawBindings& result, const BdaResources* faultRecord) const {
+void ShaderResources::writeDrawSets(DrawBindings& result, std::span<const std::size_t> selected, const BdaResources* faultRecord, const std::vector<DrawBindings::Snapshot>* snapshotsFrom, bool zeroDynamic) const {
     drawSetWrites.fetch_add(1, std::memory_order_relaxed);
     Require(context.descriptorCache != nullptr, "draw snapshots require a descriptor cache");
-    std::array<bool, 2> described{};
-    for (const auto& binding : bindings) described[setOf(binding)] = true;
-    thread_local std::array<std::vector<VkDescriptorPoolSize>, 2>* countsSlot = nullptr;
-    bool counted = false;
-    const auto sizesOf = [&](std::size_t set) {
-        auto& counts = ShaderRecompiler::ThreadOwned(countsSlot);
-        if (!counted) {
-            counted = true;
-            for (auto& sizes : counts) sizes.clear();
-            for (const auto& binding : bindings) {
-                const auto count = (binding.flags & VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT) != 0 ? std::max(1u, static_cast<std::uint32_t>(binding.imageAllocations.size())) : binding.layout.descriptorCount;
-                if (count == 0) continue;
-                auto& sizes = counts[setOf(binding)];
-                const auto held = std::find_if(sizes.begin(), sizes.end(), [&](const VkDescriptorPoolSize& entry) { return entry.type == binding.layout.descriptorType; });
-                if (held != sizes.end()) held->descriptorCount += count;
-                else sizes.push_back({binding.layout.descriptorType, count});
-            }
-            for (auto& sizes : counts) std::sort(sizes.begin(), sizes.end(), [](const VkDescriptorPoolSize& a, const VkDescriptorPoolSize& b) { return a.type < b.type; });
+    if (faultRecord == nullptr && snapshotsFrom == nullptr && writeCachedDrawSets(result, selected)) return;
+    std::call_once(drawSetCountsOnce, [&] {
+        for (const auto& binding : bindings) {
+            const auto set = setOf(binding);
+            drawSetDescribed[set] = true;
+            const auto count = (binding.flags & VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT) != 0 ? std::max(1u, static_cast<std::uint32_t>(binding.imageAllocations.size())) : binding.layout.descriptorCount;
+            if (count == 0) continue;
+            auto& sizes = drawSetCounts[set];
+            const auto held = std::find_if(sizes.begin(), sizes.end(), [&](const VkDescriptorPoolSize& entry) { return entry.type == binding.layout.descriptorType; });
+            if (held != sizes.end()) held->descriptorCount += count;
+            else sizes.push_back({binding.layout.descriptorType, count});
         }
-        return std::span<const VkDescriptorPoolSize>(counts[set]);
-    };
+        for (auto& sizes : drawSetCounts) std::sort(sizes.begin(), sizes.end(), [](const VkDescriptorPoolSize& a, const VkDescriptorPoolSize& b) { return a.type < b.type; });
+    });
+    const auto& described = drawSetDescribed;
+    const auto& counts = drawSetCounts;
+    const auto sizesOf = [&](std::size_t set) { return std::span<const VkDescriptorPoolSize>(counts[set]); };
     const auto variableOf = [&](std::size_t set) { return tableBindings[set] != std::numeric_limits<std::size_t>::max() ? std::optional<std::uint32_t>(std::max(1u, static_cast<std::uint32_t>(bindings[tableBindings[set]].imageAllocations.size()))) : std::nullopt; };
     result.cache = context.descriptorCache;
-    const auto take = [&](VkDescriptorSetLayout setLayout, std::size_t set, DescriptorCache::SetAllocation& slot) {
-        const auto variable = variableOf(set);
-        if (!result.cache->TakeRewritten(setLayout, variable, slot)) slot = result.cache->Allocate(setLayout, sizesOf(set), updateAfterBind, variable);
-        Require(slot.set != VK_NULL_HANDLE, "draw snapshot descriptor allocation failed");
-    };
+    const auto allocate = [&](VkDescriptorSetLayout setLayout, std::size_t set) { return result.cache->AllocateRewritten(setLayout, sizesOf(set), updateAfterBind, variableOf(set)); };
     if (described[0] || splitSets) {
-        take(_layout, 0, result.allocation);
+        result.allocation = allocate(_layout, 0);
         result.layout = _layout;
     }
     if (described[1] || splitSets) {
-        take(fragment.layout, 1, result.fragmentAllocation);
+        result.fragmentAllocation = allocate(fragment.layout, 1);
         result.fragmentLayout = fragment.layout;
     }
     thread_local std::vector<VkDescriptorBufferInfo>* buffersSlot = nullptr;
@@ -10038,8 +10189,9 @@ void ShaderResources::writeDrawSets(DrawBindings& result, const BdaResources* fa
     writes = descriptorWrites;
     thread_local std::vector<std::size_t>* indicesSlot = nullptr;
     auto& snapshotIndices = ShaderRecompiler::ThreadOwned(indicesSlot);
-    snapshotIndices.assign(allocations.size(), result.snapshots.size());
-    for (std::size_t index = 0; index < result.snapshots.size(); ++index) snapshotIndices[result.snapshots[index].allocation] = index;
+    const auto& snapshotSource = snapshotsFrom != nullptr ? *snapshotsFrom : result.snapshots;
+    snapshotIndices.assign(allocations.size(), snapshotSource.size());
+    for (std::size_t index = 0; index < snapshotSource.size(); ++index) snapshotIndices[snapshotSource[index].allocation] = index;
     auto nextWrite = writes.begin();
     for (const auto& binding : bindings) {
         const auto original = setOf(binding) == 0 ? _set : fragment.set;
@@ -10051,14 +10203,21 @@ void ShaderResources::writeDrawSets(DrawBindings& result, const BdaResources* fa
             write.pBufferInfo = buffers.data() + offset;
             for (std::size_t element = 0; element < binding.allocations.size(); ++element) {
                 const auto snapshotIndex = snapshotIndices[binding.allocations[element]];
-                if (snapshotIndex == result.snapshots.size()) continue;
-                const auto& snapshot = result.snapshots[snapshotIndex];
+                if (snapshotIndex == snapshotSource.size()) continue;
+                const auto& snapshot = snapshotSource[snapshotIndex];
                 buffers[offset + element] = wholeDwordRange({snapshot.buffer != nullptr ? snapshot.buffer->Handle() : snapshot.handle, snapshot.offset, snapshot.bytes}, allocations[binding.allocations[element]].written);
             }
         }
     }
     Require(nextWrite == writes.end(), "draw snapshot writes disagree with their descriptor bindings");
-    context.Resolved(&DeviceFunctions::updateDescriptorSets, "vkUpdateDescriptorSets")(context.device, static_cast<std::uint32_t>(writes.size()), writes.data(), 0, nullptr);
+    if (zeroDynamic) {
+        for (const auto& slots : dynamicSlots) {
+            for (const auto position : slots) {
+                if (buffers[position].range != VK_WHOLE_SIZE) buffers[position].offset = 0;
+            }
+        }
+    }
+    if (!writes.empty()) context.Resolved(&DeviceFunctions::updateDescriptorSets, "vkUpdateDescriptorSets")(context.device, static_cast<std::uint32_t>(writes.size()), writes.data(), 0, nullptr);
 }
 
 ShaderResources::DrawUse::~DrawUse() {
@@ -10077,7 +10236,7 @@ std::shared_ptr<ShaderResources::DrawUse> ShaderResources::BeginDrawUse(Recorder
     use->record->NoteUse(recorder.Device() == context.device ? recorder.OpenSerial() : std::numeric_limits<std::uint64_t>::max());
     if (separateBindings) {
         use->bindings = std::make_shared<DrawBindings>();
-        writeDrawSets(*use->bindings, use->record.get());
+        writeDrawSets(*use->bindings, {}, use->record.get());
         recorder.Keep(use->bindings);
     }
     return use;
@@ -10096,6 +10255,14 @@ void ShaderResources::CompleteDrawUse(DrawUse& use) const {
     release();
 }
 
+void ShaderResources::BindDrawBindings(VkCommandBuffer commands, VkPipelineLayout layout, const DrawBindings& bindings, VkPipelineBindPoint bindPoint) const {
+    const auto set = bindings.allocation.set;
+    const auto fragmentSet = bindings.fragmentAllocation.set;
+    const auto offsets = [&](std::size_t index) { return bindings.dynamicOffsets != nullptr ? (*bindings.dynamicOffsets)[index].data() : ZeroDynamicOffsets.data(); };
+    if (set != VK_NULL_HANDLE) context.Resolved(&DeviceFunctions::cmdBindDescriptorSets, "vkCmdBindDescriptorSets")(commands, bindPoint, layout, 0, 1, &set, dynamicBufferCounts[0], offsets(0));
+    if (fragmentSet != VK_NULL_HANDLE) context.Resolved(&DeviceFunctions::cmdBindDescriptorSets, "vkCmdBindDescriptorSets")(commands, bindPoint, layout, ShaderRecompiler::RuntimeAbi::FragmentDescriptorSet, 1, &fragmentSet, dynamicBufferCounts[1], offsets(1));
+}
+
 void ShaderResources::BindDrawUse(VkCommandBuffer commands, VkPipelineLayout layout, const DrawUse* use) const {
     PrepareDrawUse(use);
     RecordDrawUse(commands, layout, use);
@@ -10110,8 +10277,8 @@ void ShaderResources::RecordDrawUse(VkCommandBuffer commands, VkPipelineLayout l
     const bool own = use == nullptr || use->bindings == nullptr;
     const auto set = own ? _set : use->bindings->allocation.set;
     const auto fragmentSet = own ? fragment.set : use->bindings->fragmentAllocation.set;
-    if (set != VK_NULL_HANDLE) context.Resolved(&DeviceFunctions::cmdBindDescriptorSets, "vkCmdBindDescriptorSets")(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &set, 0, nullptr);
-    if (fragmentSet != VK_NULL_HANDLE) context.Resolved(&DeviceFunctions::cmdBindDescriptorSets, "vkCmdBindDescriptorSets")(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, ShaderRecompiler::RuntimeAbi::FragmentDescriptorSet, 1, &fragmentSet, 0, nullptr);
+    if (set != VK_NULL_HANDLE) context.Resolved(&DeviceFunctions::cmdBindDescriptorSets, "vkCmdBindDescriptorSets")(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &set, dynamicBufferCounts[0], ZeroDynamicOffsets.data());
+    if (fragmentSet != VK_NULL_HANDLE) context.Resolved(&DeviceFunctions::cmdBindDescriptorSets, "vkCmdBindDescriptorSets")(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, ShaderRecompiler::RuntimeAbi::FragmentDescriptorSet, 1, &fragmentSet, dynamicBufferCounts[1], ZeroDynamicOffsets.data());
 }
 
 void ShaderResources::prepareFaultSlot() const {
@@ -10119,6 +10286,7 @@ void ShaderResources::prepareFaultSlot() const {
     const auto* recorder = Recorder::Active();
     bda->NoteUse(recorder != nullptr && recorder->Device() == context.device ? recorder->OpenSerial() : std::numeric_limits<std::uint64_t>::max());
     if (!bda->TakeFaultSlot(context)) return;
+    ++drawSetBase;
     std::vector<VkWriteDescriptorSet> writes;
     writes.reserve(faultDescriptors.size());
     for (const auto& fault : faultDescriptors) {
@@ -10148,8 +10316,8 @@ void ShaderResources::requireGuestBuffers(std::span<const MovedBuffer> moved) co
 void ShaderResources::Bind(VkCommandBuffer commands, VkPipelineBindPoint bindPoint, VkPipelineLayout layout) const {
     requireGuestBuffers();
     prepareFaultSlot();
-    if (_set != VK_NULL_HANDLE) context.Resolved(&DeviceFunctions::cmdBindDescriptorSets, "vkCmdBindDescriptorSets")(commands, bindPoint, layout, 0, 1, &_set, 0, nullptr);
-    if (fragment.set != VK_NULL_HANDLE) context.Resolved(&DeviceFunctions::cmdBindDescriptorSets, "vkCmdBindDescriptorSets")(commands, bindPoint, layout, ShaderRecompiler::RuntimeAbi::FragmentDescriptorSet, 1, &fragment.set, 0, nullptr);
+    if (_set != VK_NULL_HANDLE) context.Resolved(&DeviceFunctions::cmdBindDescriptorSets, "vkCmdBindDescriptorSets")(commands, bindPoint, layout, 0, 1, &_set, dynamicBufferCounts[0], ZeroDynamicOffsets.data());
+    if (fragment.set != VK_NULL_HANDLE) context.Resolved(&DeviceFunctions::cmdBindDescriptorSets, "vkCmdBindDescriptorSets")(commands, bindPoint, layout, ShaderRecompiler::RuntimeAbi::FragmentDescriptorSet, 1, &fragment.set, dynamicBufferCounts[1], ZeroDynamicOffsets.data());
 }
 
 namespace {
@@ -10294,7 +10462,9 @@ void ShaderResources::MarkGpuWrites(Recorder& recorder, const DrawBindings* draw
     } else if (drawBindings != nullptr && !drawBindings->snapshots.empty() && !guestMemory.HoldsLease()) {
         recorder.NotePendingReads(readsLeftInPlace(*drawBindings), kind);
     } else {
-        recorder.NotePendingReads(guestMemory.InPlaceReads(), kind);
+        thread_local std::vector<std::pair<std::uint64_t, std::uint64_t>> inPlace;
+        guestMemory.InPlaceReads(inPlace);
+        recorder.NotePendingReads(inPlace, kind);
     }
     const auto inRun = std::exchange(afterRunSelf, nullptr);
     if (SkipWriteBack()) return;
@@ -10394,6 +10564,7 @@ bool ShaderResources::RebaseSpace() {
     }
     for (const auto position : tableDescriptors) descriptorBuffers[position] = bda->Table();
     rebound = true;
+    ++drawSetBase;
     return true;
 }
 
