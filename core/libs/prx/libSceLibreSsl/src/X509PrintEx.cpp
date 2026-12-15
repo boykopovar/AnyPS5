@@ -101,7 +101,7 @@ struct BignumWords {
     std::int32_t flags;
 };
 
-static_assert(sizeof(LibreSslX509) == 32);
+static_assert(sizeof(LibreSslX509) == 112);
 static_assert(sizeof(LibreSslX509CertInfo) == 104);
 static_assert(offsetof(LibreSslX509CertInfo, key) == 48);
 static_assert(offsetof(LibreSslX509CertInfo, extensions) == 72);
