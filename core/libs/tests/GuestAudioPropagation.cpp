@@ -341,6 +341,417 @@ void TestQueryInfo() {
     Require(sceAudioPropagationAudioPathQueryInfo(paths[0], pathInfo) == ErrorInvalidHandle, "path info after system destroy");
 }
 
+struct MeasuredPathQuery {
+    AudioPropagation::AudioPathInfo info{};
+    std::array<AudioPropagation::AudioPathPointInfo, 4> points{};
+};
+
+MeasuredPathQuery QueryMeasuredPath(AudioPropagationHandle path) {
+    struct Storage {
+        AudioPropagation::AudioPathInfo info;
+        AudioPropagation::AudioPathPointInfo points[4];
+    } storage{};
+    std::memset(&storage, 0xCD, sizeof(storage));
+    Require(sceAudioPropagationAudioPathQueryInfo(path, &storage.info) == 0, "query measured path");
+    MeasuredPathQuery result{};
+    result.info = storage.info;
+    for (std::size_t index = 0; index < 4; ++index) result.points[index] = storage.points[index];
+    return result;
+}
+
+AudioPropagation::AudioPath MeasuredThreePointPath(float x0, float x1, float x2, float g0, float g1, float g2, std::uint32_t flags = 0) {
+    AudioPropagation::AudioPath path{};
+    path.desc = {AudioPropagation::PathId, sizeof(path)};
+    path.pointCount = 3;
+    path.flags = flags;
+    for (auto& point : path.points) {
+        point.desc = {AudioPropagation::PathPointId, sizeof(point)};
+        point.gain = 1.0f;
+    }
+    path.points[0].position[0] = x0;
+    path.points[1].position[0] = x1;
+    path.points[2].position[0] = x2;
+    path.points[0].gain = g0;
+    path.points[1].gain = g1;
+    path.points[2].gain = g2;
+    return path;
+}
+
+void TestMeasuredContracts() {
+    const AudioPropagation::SystemOptions options{{AudioPropagation::SystemOptionsId, AudioPropagation::SystemOptionsSize}, 2, 2, 6, 1, 256, 343.0f, 343.0f, 0, {}};
+    auto memory = Memory();
+    Require(sceAudioPropagationSystemQueryMemory(&options, &memory) == 0, "measured contracts memory query");
+    std::vector<std::uint64_t> arenaStorage((memory.size_cpu_mem + 7) / 8);
+    auto* arena = reinterpret_cast<std::uint8_t*>(arenaStorage.data());
+    AudioPropagationHandle system = 0;
+    auto badMemory = memory;
+    badMemory.p_cpu_mem = arena;
+    badMemory.size_cpu_mem = memory.size_cpu_mem;
+    badMemory.desc.size--;
+    Require(sceAudioPropagationSystemCreate(&options, &badMemory, &system) == AudioPropagation::ErrorInvalidDescriptor, "system create bad memory descriptor");
+    memory.p_cpu_mem = arena;
+    Require(sceAudioPropagationSystemCreate(&options, &memory, &system) == 0, "measured contracts system create");
+
+    AudioPropagationHandle source = 0;
+    AudioPropagationHandle otherSource = 0;
+    AudioPropagationHandle roomA = 0;
+    AudioPropagationHandle roomB = 0;
+    Require(sceAudioPropagationSourceCreate(system, &source) == 0 && sceAudioPropagationSourceCreate(system, &otherSource) == 0, "measured sources create");
+    Require(sceAudioPropagationRoomCreate(system, &roomA) == 0 && sceAudioPropagationRoomCreate(system, &roomB) == 0, "measured rooms create");
+
+    AudioPropagation::PortalParams portalParams{};
+    portalParams.desc = {AudioPropagation::PortalParamsId, AudioPropagation::PortalParamsSize};
+    portalParams.rooms[0] = roomA;
+    portalParams.rooms[1] = roomB;
+    AudioPropagationHandle portal = 0;
+    auto badPortalParams = portalParams;
+    badPortalParams.desc.id = AudioPropagation::RayId;
+    Require(sceAudioPropagationPortalCreate(system, &badPortalParams, &portal) == AudioPropagation::ErrorInvalidDescriptor, "portal create bad descriptor");
+    badPortalParams = portalParams;
+    badPortalParams.rows[3][0] = -0.5f;
+    Require(sceAudioPropagationPortalCreate(system, &badPortalParams, &portal) == AudioPropagation::ErrorInvalidArgument, "portal create negative row3");
+    badPortalParams = portalParams;
+    badPortalParams.rows[3][1] = std::numeric_limits<float>::quiet_NaN();
+    Require(sceAudioPropagationPortalCreate(system, &badPortalParams, &portal) == 0 && portal != 0, "portal create accepts NaN row3");
+    Require(sceAudioPropagationPortalDestroy(system, portal) == 0, "measured portal destroy");
+
+    std::uint8_t materialBytes[AudioPropagation::MaterialSize]{};
+    auto* material = reinterpret_cast<AudioPropagationStructDescriptor*>(materialBytes);
+    *material = {AudioPropagation::MaterialId, AudioPropagation::MaterialSize};
+    AudioPropagationHandle materialA = 0;
+    AudioPropagationHandle materialB = 0;
+    AudioPropagationHandle materialC = 0;
+    Require(sceAudioPropagationSystemRegisterMaterial(system, material, &materialA) == 0, "measured material A");
+    Require(sceAudioPropagationSystemRegisterMaterial(system, material, &materialB) == 0, "measured material B");
+    Require(sceAudioPropagationSystemRegisterMaterial(system, material, &materialC) == AudioPropagation::ErrorLimitReached, "measured material limit");
+    Require(sceAudioPropagationSystemUnregisterMaterial(materialA) == 0, "measured material A unregister");
+    Require(sceAudioPropagationSystemRegisterMaterial(system, material, &materialC) == 0, "measured material reuse");
+    auto materialInfo = AudioPropagation::MaterialInfo{};
+    Require(sceAudioPropagationMaterialQueryInfo(materialC, &materialInfo) == 0 && materialInfo.index == 0, "measured material reused slot");
+    Require(sceAudioPropagationSystemUnregisterMaterial(0xdeadbeefull) == AudioPropagation::ErrorInvalidHandle, "measured material bad unregister");
+    Require(sceAudioPropagationSystemUnregisterMaterial(materialC) == 0, "measured material C unregister");
+    Require(sceAudioPropagationSystemUnregisterMaterial(materialC) == AudioPropagation::ErrorInvalidHandle, "measured material unregister twice");
+
+    AudioPropagationHandle path0 = 0;
+    AudioPropagationHandle path1 = 0;
+    Require(sceAudioPropagationSourceGetAudioPath(source, 0, &path0) == 0 && sceAudioPropagationSourceGetAudioPath(source, 1, &path1) == 0, "measured paths");
+    auto basePath = MeasuredThreePointPath(0.0f, 1.0f, 2.0f, 1.0f, 1.0f, 1.0f);
+    Require(sceAudioPropagationSourceSetAudioPath(roomA, &basePath, 1.0f) == AudioPropagation::ErrorInvalidHandle, "measured path rejects room handle");
+    Require(sceAudioPropagationSourceSetAudioPath(source, &basePath, 1.0f) == AudioPropagation::ErrorInvalidHandle, "measured path rejects source handle");
+    Require(sceAudioPropagationSourceSetAudioPath(0, &basePath, 1.0f) == AudioPropagation::ErrorInvalidHandle, "measured path rejects zero handle");
+    auto badPath = basePath;
+    badPath.pointCount = 2;
+    Require(sceAudioPropagationSourceSetAudioPath(path0, &badPath, 1.0f) == AudioPropagation::ErrorInvalidArgument, "measured path pointCount 2");
+    badPath.pointCount = 4;
+    Require(sceAudioPropagationSourceSetAudioPath(path0, &badPath, 1.0f) == AudioPropagation::ErrorInvalidArgument, "measured path pointCount 4");
+    badPath = basePath;
+    badPath.points[0].desc.size--;
+    Require(sceAudioPropagationSourceSetAudioPath(path0, &badPath, 1.0f) == AudioPropagation::ErrorInvalidDescriptor, "measured path point descriptor");
+    badPath = basePath;
+    badPath.points[0].desc.id = AudioPropagation::MaterialId;
+    badPath.points[0].material = 0xdeadbeefull;
+    Require(sceAudioPropagationSourceSetAudioPath(path0, &badPath, 1.0f) == AudioPropagation::ErrorInvalidDescriptor, "measured path descriptor precedes material");
+    badPath = basePath;
+    badPath.points[0].material = roomA;
+    Require(sceAudioPropagationSourceSetAudioPath(path0, &badPath, 1.0f) == AudioPropagation::ErrorInvalidArgument, "measured path bad material");
+    badPath = basePath;
+    badPath.points[1].position[2] = std::numeric_limits<float>::infinity();
+    Require(sceAudioPropagationSourceSetAudioPath(path0, &badPath, 1.0f) == AudioPropagation::ErrorInvalidArgument, "measured path nonfinite position");
+    badPath.flags = AudioPropagation::PathInvalid;
+    Require(sceAudioPropagationSourceSetAudioPath(path0, &badPath, 1.0f) == AudioPropagation::ErrorInvalidArgument, "measured path validates positions before flags");
+    Require(sceAudioPropagationSourceSetAudioPath(path0, &basePath, -0.1f) == AudioPropagation::ErrorInvalidArgument, "measured path gain below zero");
+    Require(sceAudioPropagationSourceSetAudioPath(path0, &basePath, 1.1f) == AudioPropagation::ErrorInvalidArgument, "measured path gain above one");
+    Require(sceAudioPropagationSourceSetAudioPath(path0, nullptr, 1.0f) == AudioPropagation::ErrorNullPointer, "measured path null data");
+    Require(sceAudioPropagationSourceSetAudioPath(path0, &basePath, 1.0f) == 0, "measured path base configuration");
+    auto flagsPath = MeasuredThreePointPath(10.0f, 11.0f, 12.0f, 1.0f, 1.0f, 1.0f, AudioPropagation::PathInvalid);
+    Require(sceAudioPropagationSourceSetAudioPath(path0, &flagsPath, 0.5f) == 0, "measured path flags one");
+    auto queried = QueryMeasuredPath(path0);
+    Require(queried.info.flags == AudioPropagation::PathInvalid && std::fabs(queried.info.gain - 0.5f) < 1e-6f &&
+            queried.info.pointCount == 3 && queried.points[0].position[0] == 0.0f && queried.points[2].position[0] == 2.0f,
+            "measured path flags one early return multiplies gain only");
+    auto flag4Path = MeasuredThreePointPath(0.0f, 3.0f, 6.0f, 1.0f, 1.0f, 1.0f, 4);
+    Require(sceAudioPropagationSourceSetAudioPath(path0, &flag4Path, 0.25f) == 0, "measured path unknown flag bits");
+    queried = QueryMeasuredPath(path0);
+    Require(queried.info.flags == 4 && std::fabs(queried.info.gain - 0.25f) < 1e-6f && queried.points[1].position[0] == 3.0f, "measured path accepts extra flag bits");
+    auto weirdGains = MeasuredThreePointPath(0.0f, 1.0f, 2.0f, -0.5f, std::numeric_limits<float>::quiet_NaN(), 2.0f);
+    weirdGains.points[3].desc = {AudioPropagation::MaterialId, 16};
+    Require(sceAudioPropagationSourceSetAudioPath(path1, &weirdGains, 0.5f) == 0, "measured path ignores point gains and fourth point");
+    queried = QueryMeasuredPath(path1);
+    Require(queried.info.pointCount == 3 && queried.points[0].gain == -0.5f && std::isnan(queried.points[1].gain) &&
+            queried.points[2].gain == 2.0f && std::isnan(queried.info.gain), "measured path stores unusual point gains");
+    AudioPropagationHandle freshPath = 0;
+    Require(sceAudioPropagationSourceGetAudioPath(otherSource, 0, &freshPath) == 0, "measured fresh path handle");
+    auto onePoint = MeasuredThreePointPath(0.0f, 1.0f, 2.0f, 1.0f, 1.0f, 1.0f, 0);
+    onePoint.pointCount = 1;
+    Require(sceAudioPropagationSourceSetAudioPath(freshPath, &onePoint, 1.0f) == AudioPropagation::ErrorInvalidArgument, "measured path pointCount error");
+    queried = QueryMeasuredPath(freshPath);
+    Require(queried.info.flags == 0 && queried.info.pointCount == 0, "measured path pointCount error writes flags only");
+
+    Require(sceAudioPropagationSourceSetAudioPaths(source, &basePath, 0) == AudioPropagation::ErrorInvalidArgument, "measured plural rejects zero count");
+    std::array<AudioPropagation::PathEntry, 2> entries{};
+    entries[0] = {{AudioPropagation::PathEntryId, AudioPropagation::PathEntrySize}, path0, &basePath, 1.0f, 0};
+    entries[1] = {{AudioPropagation::PathEntryId, AudioPropagation::PathEntrySize}, path1, &basePath, -0.5f, 0};
+    Require(sceAudioPropagationSourceSetAudioPaths(source, entries.data(), 2) == AudioPropagation::ErrorInvalidArgument, "measured plural bad gain rejected");
+    queried = QueryMeasuredPath(path0);
+    Require(queried.points[1].position[0] == 3.0f && queried.info.flags == 4, "measured plural bad gain is atomic");
+    entries[1].gain = 1.0f;
+    entries[1].data = nullptr;
+    Require(sceAudioPropagationSourceSetAudioPaths(source, entries.data(), 2) == AudioPropagation::ErrorNullPointer, "measured plural null data rejected");
+    queried = QueryMeasuredPath(path0);
+    Require(queried.points[1].position[0] == 3.0f, "measured plural null data is atomic");
+    entries[1].data = &basePath;
+    auto contentB = MeasuredThreePointPath(20.0f, 21.0f, 22.0f, 0.5f, 0.5f, 0.5f);
+    entries[0] = {{AudioPropagation::PathEntryId, AudioPropagation::PathEntrySize}, path0, &contentB, 1.0f, 0};
+    entries[1] = {{AudioPropagation::PathEntryId, AudioPropagation::PathEntrySize}, 0xdeadbeefull, &basePath, 1.0f, 0};
+    Require(sceAudioPropagationSourceSetAudioPaths(source, entries.data(), 2) == AudioPropagation::ErrorInvalidHandle, "measured plural bad handle rejected");
+    queried = QueryMeasuredPath(path0);
+    Require(queried.points[0].position[0] == 20.0f && queried.points[2].position[0] == 22.0f, "measured plural applies earlier entry before bad handle");
+    auto contentC = MeasuredThreePointPath(30.0f, 31.0f, 32.0f, 0.25f, 0.25f, 0.25f);
+    entries[0] = {{AudioPropagation::PathEntryId, AudioPropagation::PathEntrySize}, path0, &contentB, 1.0f, 0};
+    entries[1] = {{AudioPropagation::PathEntryId, AudioPropagation::PathEntrySize}, path0, &contentC, 1.0f, 0};
+    Require(sceAudioPropagationSourceSetAudioPaths(source, entries.data(), 2) == 0, "measured plural duplicate entries");
+    queried = QueryMeasuredPath(path0);
+    Require(queried.points[0].position[0] == 30.0f && std::fabs(queried.info.gain - (0.25f * 0.25f * 0.25f)) < 1e-6f, "measured plural last duplicate wins");
+    entries[0] = {{AudioPropagation::PathEntryId, AudioPropagation::PathEntrySize}, path1, &contentB, 1.0f, 0};
+    badPath = basePath;
+    badPath.desc.size = 0x20;
+    entries[1] = {{AudioPropagation::PathEntryId, AudioPropagation::PathEntrySize}, path0, &badPath, 1.0f, 0};
+    Require(sceAudioPropagationSourceSetAudioPaths(source, entries.data(), 2) == AudioPropagation::ErrorInvalidDescriptor, "measured plural bad data descriptor rejected");
+    queried = QueryMeasuredPath(path1);
+    Require(queried.points[0].position[0] == 20.0f, "measured plural applies earlier entry before bad data descriptor");
+    entries[0] = {{AudioPropagation::PathEntryId, AudioPropagation::PathEntrySize}, path0, &basePath, 1.0f, 0};
+    entries[1] = {{AudioPropagation::PathEntryId, AudioPropagation::PathEntrySize}, path1, &basePath, 1.0f, 0};
+    entries[0].desc.size = 0x20;
+    Require(sceAudioPropagationSourceSetAudioPaths(source, entries.data(), 2) == AudioPropagation::ErrorInvalidDescriptor, "measured plural bad entry descriptor rejected");
+    entries[0].desc.size = AudioPropagation::PathEntrySize;
+    entries[1].data = &contentB;
+    entries[1].path = freshPath;
+    Require(sceAudioPropagationSourceSetAudioPaths(source, entries.data(), 2) == 0, "measured plural updates path of another source");
+    queried = QueryMeasuredPath(freshPath);
+    Require(queried.points[0].position[0] == 20.0f, "measured plural allowed other source path");
+
+    AudioPropagation::Attribute attribute{};
+    AudioPropagationHandle badRoomHandle = 0xdeadbeefull;
+    attribute = {7, 0, &badRoomHandle, sizeof(badRoomHandle), 0, 0};
+    Require(sceAudioPropagationSourceSetAttributes(source, &attribute, 1) == AudioPropagation::ErrorInvalidHandle, "measured attribute 7 bad handle");
+    attribute = {7, 0, &source, sizeof(source), 0, 0};
+    Require(sceAudioPropagationSourceSetAttributes(source, &attribute, 1) == AudioPropagation::ErrorInvalidHandle, "measured attribute 7 non-room handle");
+    attribute = {7, 0, &roomA, sizeof(roomA), 0, 0};
+    Require(sceAudioPropagationSourceSetAttributes(source, &attribute, 1) == 0, "measured attribute 7 room");
+    AudioPropagationHandle zeroHandle = 0;
+    attribute = {7, 0, &zeroHandle, sizeof(zeroHandle), 0, 0};
+    Require(sceAudioPropagationSourceSetAttributes(source, &attribute, 1) == 0, "measured attribute 7 zero");
+    std::uint32_t sourceFlag[2]{3, 0};
+    attribute = {9, 0, sourceFlag, sizeof(sourceFlag), 0, 0};
+    Require(sceAudioPropagationSourceSetAttributes(source, &attribute, 1) == AudioPropagation::ErrorInvalidArgument, "measured attribute 9 value 3");
+    sourceFlag[0] = 1;
+    Require(sceAudioPropagationSourceSetAttributes(source, &attribute, 1) == 0, "measured attribute 9 value 1");
+    std::uint32_t id6Value[4]{};
+    attribute = {6, 0, id6Value, sizeof(id6Value), 0, 0};
+    Require(sceAudioPropagationSourceSetAttributes(source, &attribute, 1) == AudioPropagation::ErrorInvalidArgument, "measured attribute 6 gate");
+
+    std::array<std::uint8_t, 0x6d0> id10Bytes{};
+    attribute = {10, 0, id10Bytes.data(), id10Bytes.size(), 0, 0};
+    Require(sceAudioPropagationSourceSetAttributes(source, &attribute, 1) == 0, "measured attribute 10 zero");
+    attribute.valueSize = 0x6cf;
+    Require(sceAudioPropagationSourceSetAttributes(source, &attribute, 1) == AudioPropagation::ErrorInvalidArgument, "measured attribute 10 wrong size");
+    attribute.valueSize = id10Bytes.size();
+    const auto id10Float = [&](std::size_t offset, float value) {
+        std::memcpy(id10Bytes.data() + offset, &value, sizeof(value));
+    };
+    const auto id10Uint = [&](std::size_t offset, std::uint32_t value) {
+        std::memcpy(id10Bytes.data() + offset, &value, sizeof(value));
+    };
+    id10Float(0x10, std::numeric_limits<float>::quiet_NaN());
+    Require(sceAudioPropagationSourceSetAttributes(source, &attribute, 1) == AudioPropagation::ErrorInvalidArgument, "measured attribute 10 NaN");
+    id10Float(0x10, 0.0f);
+    id10Float(0x20, -1.0f);
+    Require(sceAudioPropagationSourceSetAttributes(source, &attribute, 1) == AudioPropagation::ErrorInvalidArgument, "measured attribute 10 negative field");
+    id10Float(0x20, 0.0f);
+    for (std::uint32_t kind = 0; kind < 16; ++kind) {
+        id10Uint(0x28, kind);
+        const bool allowed = kind == 0 || kind == 1 || kind == 2 || kind == 4 || kind == 5 || kind == 6 || kind == 8 || kind == 9 || kind == 10;
+        const auto expected = allowed ? 0 : AudioPropagation::ErrorInvalidArgument;
+        Require(sceAudioPropagationSourceSetAttributes(source, &attribute, 1) == expected, "measured attribute 10 enum");
+    }
+    id10Uint(0x28, 0);
+    std::uint64_t id10Material = 0xdeadbeefull;
+    std::memcpy(id10Bytes.data() + 0x30, &id10Material, sizeof(id10Material));
+    Require(sceAudioPropagationSourceSetAttributes(source, &attribute, 1) == AudioPropagation::ErrorInvalidArgument, "measured attribute 10 bad material");
+    id10Material = materialB;
+    std::memcpy(id10Bytes.data() + 0x30, &id10Material, sizeof(id10Material));
+    Require(sceAudioPropagationSourceSetAttributes(source, &attribute, 1) == 0, "measured attribute 10 valid material");
+
+    struct VectorValue {
+        std::uint8_t reserved[0x10];
+        const void* entries;
+        std::uint32_t count;
+        std::uint32_t reserved1;
+    };
+    static_assert(sizeof(VectorValue) == 32);
+    struct FloatListEntry {
+        const float* values;
+        std::uint32_t count;
+        std::uint32_t reserved;
+    };
+    static_assert(sizeof(FloatListEntry) == 16);
+    struct ElementEntry {
+        const void* elements;
+        std::uint32_t count;
+        std::uint32_t reserved;
+    };
+    static_assert(sizeof(ElementEntry) == 16);
+    struct ElementValue {
+        float values[6];
+        std::uint32_t type;
+    };
+    static_assert(sizeof(ElementValue) == 0x1c);
+    std::array<float, 36> floatValues{};
+    floatValues.fill(1.0f);
+    std::array<FloatListEntry, 6> floatEntries{};
+    for (auto& entry : floatEntries) entry = {floatValues.data(), 1, 0};
+    VectorValue vectorValue{};
+    vectorValue.entries = floatEntries.data();
+    vectorValue.count = 6;
+    attribute = {11, 0, &vectorValue, sizeof(vectorValue), 0, 0};
+    Require(sceAudioPropagationSourceSetAttributes(source, &attribute, 1) == AudioPropagation::ErrorInvalidArgument, "measured attribute 11 disabled gate");
+    {
+        auto flagOptions = options;
+        flagOptions.flags = 8;
+        auto flagMemory = Memory();
+        Require(sceAudioPropagationSystemQueryMemory(&flagOptions, &flagMemory) == 0, "measured flags8 memory query");
+        std::vector<std::uint64_t> flagStorage((flagMemory.size_cpu_mem + 7) / 8);
+        flagMemory.p_cpu_mem = flagStorage.data();
+        AudioPropagationHandle flagSystem = 0;
+        AudioPropagationHandle flagSource = 0;
+        Require(sceAudioPropagationSystemCreate(&flagOptions, &flagMemory, &flagSystem) == 0 && sceAudioPropagationSourceCreate(flagSystem, &flagSource) == 0, "measured flags8 create");
+        Require(sceAudioPropagationSourceSetAttributes(flagSource, &attribute, 1) == 0, "measured attribute 11 base");
+        std::uint32_t outerCount = 6;
+        for (const std::uint32_t count : {0u, 1u, 2u, 5u, 6u, 7u, 8u}) {
+            vectorValue.count = count;
+            attribute.value = &vectorValue;
+            const auto expected = count == 6 ? 0 : AudioPropagation::ErrorInvalidArgument;
+            Require(sceAudioPropagationSourceSetAttributes(flagSource, &attribute, 1) == expected, "measured attribute 11 outer count");
+        }
+        vectorValue.count = 6;
+        for (const std::uint32_t count : {0u, 1u, 2u, 36u, 37u}) {
+            floatEntries[0].count = count;
+            const auto expected = (count >= 1 && count <= 36) ? 0 : AudioPropagation::ErrorInvalidArgument;
+            Require(sceAudioPropagationSourceSetAttributes(flagSource, &attribute, 1) == expected, "measured attribute 11 entry count");
+        }
+        floatEntries[0].count = 1;
+        floatValues[0] = std::numeric_limits<float>::quiet_NaN();
+        Require(sceAudioPropagationSourceSetAttributes(flagSource, &attribute, 1) == AudioPropagation::ErrorInvalidArgument, "measured attribute 11 NaN");
+        floatValues[0] = 1.0f;
+        vectorValue.entries = nullptr;
+        Require(sceAudioPropagationSourceSetAttributes(flagSource, &attribute, 1) == AudioPropagation::ErrorNullPointer, "measured attribute 11 null entries");
+        vectorValue.entries = floatEntries.data();
+        floatEntries[0].values = nullptr;
+        Require(sceAudioPropagationSourceSetAttributes(flagSource, &attribute, 1) == AudioPropagation::ErrorNullPointer, "measured attribute 11 null values");
+        floatEntries[0].values = floatValues.data();
+        Require(sceAudioPropagationSourceSetAttributes(flagSource, &attribute, 1) == 0, "measured attribute 11 restore");
+        Require(sceAudioPropagationSystemDestroy(flagSystem) == 0, "measured flags8 destroy");
+    }
+
+    std::array<ElementValue, 3> elements{};
+    for (auto& element : elements) {
+        for (float& value : element.values) value = 1.0f;
+        element.values[3] = 1.0f;
+        element.type = 0;
+    }
+    std::array<ElementEntry, 6> elementEntries{};
+    for (auto& entry : elementEntries) entry = {elements.data(), 1, 0};
+    VectorValue elementValue{};
+    elementValue.entries = elementEntries.data();
+    elementValue.count = 1;
+    attribute = {12, 0, &elementValue, sizeof(elementValue), 0, 0};
+    Require(sceAudioPropagationSourceSetAttributes(source, &attribute, 1) == AudioPropagation::ErrorInvalidArgument, "measured attribute 12 disabled gate");
+    {
+        auto flagOptions = options;
+        flagOptions.flags = 16;
+        auto flagMemory = Memory();
+        Require(sceAudioPropagationSystemQueryMemory(&flagOptions, &flagMemory) == 0, "measured flags16 memory query");
+        std::vector<std::uint64_t> flagStorage((flagMemory.size_cpu_mem + 7) / 8);
+        flagMemory.p_cpu_mem = flagStorage.data();
+        AudioPropagationHandle flagSystem = 0;
+        AudioPropagationHandle flagSource = 0;
+        Require(sceAudioPropagationSystemCreate(&flagOptions, &flagMemory, &flagSystem) == 0 && sceAudioPropagationSourceCreate(flagSystem, &flagSource) == 0, "measured flags16 create");
+        Require(sceAudioPropagationSourceSetAttributes(flagSource, &attribute, 1) == 0, "measured attribute 12 base");
+        for (const std::uint32_t count : {0u, 1u, 2u, 3u, 6u, 7u}) {
+            elementValue.count = count;
+            const auto expected = (count >= 1 && count <= 6) ? 0 : AudioPropagation::ErrorInvalidArgument;
+            Require(sceAudioPropagationSourceSetAttributes(flagSource, &attribute, 1) == expected, "measured attribute 12 outer count");
+        }
+        elementValue.count = 1;
+        for (const std::uint32_t count : {0u, 1u, 2u, 3u, 4u}) {
+            elementEntries[0].count = count;
+            const auto expected = (count >= 1 && count <= 3) ? 0 : AudioPropagation::ErrorInvalidArgument;
+            Require(sceAudioPropagationSourceSetAttributes(flagSource, &attribute, 1) == expected, "measured attribute 12 entry count");
+        }
+        elementEntries[0].count = 1;
+        for (std::uint32_t type = 0; type <= 5; ++type) {
+            elements[0].type = type;
+            const auto expected = type <= 3 ? 0 : AudioPropagation::ErrorInvalidArgument;
+            Require(sceAudioPropagationSourceSetAttributes(flagSource, &attribute, 1) == expected, "measured attribute 12 type");
+        }
+        elements[0].type = 0;
+        elements[0].values[3] = 1e-30f;
+        Require(sceAudioPropagationSourceSetAttributes(flagSource, &attribute, 1) == 0, "measured attribute 12 tiny field");
+        elements[0].values[3] = -0.0f;
+        Require(sceAudioPropagationSourceSetAttributes(flagSource, &attribute, 1) == AudioPropagation::ErrorInvalidArgument, "measured attribute 12 negative zero field");
+        elements[0].values[3] = std::numeric_limits<float>::quiet_NaN();
+        Require(sceAudioPropagationSourceSetAttributes(flagSource, &attribute, 1) == AudioPropagation::ErrorInvalidArgument, "measured attribute 12 NaN field");
+        elements[0].values[3] = 1.0f;
+        elements[0].values[0] = std::numeric_limits<float>::infinity();
+        Require(sceAudioPropagationSourceSetAttributes(flagSource, &attribute, 1) == AudioPropagation::ErrorInvalidArgument, "measured attribute 12 infinite field");
+        elements[0].values[0] = 1.0f;
+        elementValue.entries = nullptr;
+        Require(sceAudioPropagationSourceSetAttributes(flagSource, &attribute, 1) == AudioPropagation::ErrorNullPointer, "measured attribute 12 null entries");
+        elementValue.entries = elementEntries.data();
+        elementEntries[1].elements = nullptr;
+        elementValue.count = 1;
+        Require(sceAudioPropagationSourceSetAttributes(flagSource, &attribute, 1) == 0, "measured attribute 12 ignores entry beyond outer count");
+        elementValue.count = 2;
+        Require(sceAudioPropagationSourceSetAttributes(flagSource, &attribute, 1) == AudioPropagation::ErrorNullPointer, "measured attribute 12 null second elements");
+        elementEntries[1].elements = elements.data();
+        Require(sceAudioPropagationSourceSetAttributes(flagSource, &attribute, 1) == 0, "measured attribute 12 second entry valid");
+        Require(sceAudioPropagationSystemDestroy(flagSystem) == 0, "measured flags16 destroy");
+    }
+
+    struct PortalListValue {
+        const AudioPropagationHandle* handles;
+        std::uint32_t count;
+        std::uint8_t enabled;
+        std::uint8_t reserved[3];
+    };
+    static_assert(sizeof(PortalListValue) == 16);
+    AudioPropagationHandle portal2 = 0;
+    Require(sceAudioPropagationPortalCreate(system, &portalParams, &portal2) == 0, "measured portal for attribute 8");
+    AudioPropagationHandle portalList[1]{portal2};
+    PortalListValue portalListValue{};
+    portalListValue.enabled = 0;
+    attribute = {8, 0, &portalListValue, sizeof(portalListValue), 0, 0};
+    Require(sceAudioPropagationSourceSetAttributes(source, &attribute, 1) == 0, "measured attribute 8 disabled");
+    portalListValue.enabled = 1;
+    portalListValue.handles = nullptr;
+    portalListValue.count = 1;
+    Require(sceAudioPropagationSourceSetAttributes(source, &attribute, 1) == AudioPropagation::ErrorNullPointer, "measured attribute 8 null handles");
+    portalListValue.handles = portalList;
+    portalListValue.count = 0;
+    Require(sceAudioPropagationSourceSetAttributes(source, &attribute, 1) == AudioPropagation::ErrorInvalidArgument, "measured attribute 8 zero count");
+    portalListValue.count = 33;
+    Require(sceAudioPropagationSourceSetAttributes(source, &attribute, 1) == AudioPropagation::ErrorInvalidArgument, "measured attribute 8 too many portals");
+    AudioPropagationHandle badPortalList[1]{0xdeadbeefull};
+    portalListValue.handles = badPortalList;
+    portalListValue.count = 1;
+    Require(sceAudioPropagationSourceSetAttributes(source, &attribute, 1) == AudioPropagation::ErrorInvalidHandle, "measured attribute 8 bad portal");
+    portalListValue.handles = portalList;
+    Require(sceAudioPropagationSourceSetAttributes(source, &attribute, 1) == 0, "measured attribute 8 enabled portal list");
+    Require(sceAudioPropagationPortalDestroy(system, portal2) == 0, "measured portal2 destroy");
+
+    Require(sceAudioPropagationSystemDestroy(system) == 0, "measured contracts system destroy");
+}
+
 }
 
 int main() {
@@ -405,16 +816,16 @@ int main() {
     errno = 72;
     Require(sceAudioPropagationSystemCreate(&options, reinterpret_cast<const AudioPropagationSystemMemory*>(0x10), &system) == AudioPropagation::ErrorNullPointer, "create with unreadable memory");
     Require(errno == 72, "errno preserved for unreadable create memory");
-    RequireThrows<std::invalid_argument>([&] { sceAudioPropagationSystemCreate(&options, &memory, &system); }, "create without cpu memory");
+    Require(sceAudioPropagationSystemCreate(&options, &memory, &system) == AudioPropagation::ErrorNullPointer, "create without cpu memory");
     memory.p_cpu_mem = arena + 1;
     RequireThrows<std::invalid_argument>([&] { sceAudioPropagationSystemCreate(&options, &memory, &system); }, "misaligned cpu memory");
     memory.p_cpu_mem = arena;
     memory.size_gpu_mem = 16;
-    RequireThrows<std::invalid_argument>([&] { sceAudioPropagationSystemCreate(&options, &memory, &system); }, "unrequested gpu memory");
+    Require(sceAudioPropagationSystemCreate(&options, &memory, &system) == AudioPropagation::ErrorNullPointer, "unrequested gpu memory");
     memory.size_gpu_mem = 0;
     const auto required = memory.size_cpu_mem;
     memory.size_cpu_mem = required - 1;
-    RequireThrows<std::invalid_argument>([&] { sceAudioPropagationSystemCreate(&options, &memory, &system); }, "cpu memory too small");
+    Require(sceAudioPropagationSystemCreate(&options, &memory, &system) == AudioPropagation::ErrorInsufficientMemory, "cpu memory too small");
     memory.size_cpu_mem = required;
     Require(sceAudioPropagationSystemCreate(&options, &memory, &system) == 0, "create failed");
     Require(system == reinterpret_cast<std::uintptr_t>(arena), "system handle is not its memory");
@@ -509,16 +920,17 @@ int main() {
     std::uint8_t materialBytes[AudioPropagation::MaterialSize]{};
     auto* material = reinterpret_cast<AudioPropagationStructDescriptor*>(materialBytes);
     AudioPropagationHandle materialHandle = 0;
-    RequireThrows<std::invalid_argument>([&] { sceAudioPropagationSystemRegisterMaterial(system, material, &materialHandle); }, "material without descriptor");
+    Require(sceAudioPropagationSystemRegisterMaterial(system, material, &materialHandle) == AudioPropagation::ErrorInvalidDescriptor, "material without descriptor");
+    Require(sceAudioPropagationSystemRegisterMaterial(system, nullptr, &materialHandle) == AudioPropagation::ErrorNullPointer, "missing material descriptor");
     AudioPropagationHandle unreadableHandle = 0x12345678u;
     errno = 73;
-    RequireThrows<std::invalid_argument>([&] { sceAudioPropagationSystemRegisterMaterial(system, reinterpret_cast<const AudioPropagationStructDescriptor*>(0x10), &unreadableHandle); }, "unreadable material descriptor");
+    Require(sceAudioPropagationSystemRegisterMaterial(system, reinterpret_cast<const AudioPropagationStructDescriptor*>(0x10), &unreadableHandle) == AudioPropagation::ErrorNullPointer, "unreadable material descriptor");
     Require(errno == 73, "errno preserved for unreadable material descriptor");
     Require(unreadableHandle == 0x12345678u, "unreadable material descriptor modified output handle");
     *material = {AudioPropagation::MaterialId, AudioPropagation::MaterialSize};
     Require(sceAudioPropagationSystemRegisterMaterial(system, material, &materialHandle) == 0 && materialHandle != 0, "register material failed");
     Require(sceAudioPropagationSystemUnregisterMaterial(materialHandle) == 0, "unregister material failed");
-    RequireThrows<std::invalid_argument>([&] { sceAudioPropagationSystemUnregisterMaterial(materialHandle); }, "unregister twice");
+    Require(sceAudioPropagationSystemUnregisterMaterial(materialHandle) == AudioPropagation::ErrorInvalidHandle, "unregister twice");
 
     AudioPropagationHandle rooms[2]{};
     Require(sceAudioPropagationRoomCreate(system, &rooms[0]) == 0 && sceAudioPropagationRoomCreate(system, &rooms[1]) == 0, "room create failed");
@@ -530,7 +942,9 @@ int main() {
     portalParams.rooms[0] = rooms[0];
     portalParams.rooms[1] = materialHandle;
     AudioPropagationHandle portal = 0;
-    RequireThrows<std::invalid_argument>([&] { sceAudioPropagationPortalCreate(system, &portalParams, &portal); }, "portal to a non-room");
+    Require(sceAudioPropagationPortalCreate(system, &portalParams, &portal) == AudioPropagation::ErrorInvalidHandle, "portal to a non-room");
+    Require(sceAudioPropagationPortalCreate(system, nullptr, &portal) == AudioPropagation::ErrorNullPointer, "portal without params");
+    Require(sceAudioPropagationPortalCreate(system, &portalParams, nullptr) == AudioPropagation::ErrorNullPointer, "portal without output");
     portalParams.rooms[1] = rooms[1];
     Require(sceAudioPropagationPortalCreate(system, &portalParams, &portal) == 0, "portal create failed");
     const AudioPropagation::Attribute portalAttributes[4]{attribute, attribute, attribute, attribute};
@@ -739,8 +1153,8 @@ int main() {
     Require(sceAudioPropagationSystemRegisterMaterial(system, material, &pathMaterial) == 0, "path material creation");
     AudioPropagation::AudioPath configured{};
     configured.desc = {AudioPropagation::PathId, sizeof(configured)};
-    configured.pointCount = 2;
-    configured.flags = AudioPropagation::PathInvalid;
+    configured.pointCount = 3;
+    configured.flags = 0;
     for (auto& point : configured.points) {
         point.desc = {AudioPropagation::PathPointId, sizeof(point)};
         point.gain = 1.0f;
@@ -749,31 +1163,33 @@ int main() {
     configured.points[0].opaque[0] = std::byte{0x7f};
     configured.opaque[0] = std::byte{0x55};
     configured.points[0].position[0] = 3.0f;
-    Require(sceAudioPropagationSourceSetAudioPath(path, &configured, 1.0f) == 0, "path configuration");
+    configured.points[2].position[0] = 1.0f;
+    Require(sceAudioPropagationSourceSetAudioPath(path, &configured, 0.0f) == 0, "path configuration");
     configured.pointCount = 0;
-    Require(sceAudioPropagationPathGetNumPoints(path, &count) == 0 && count == 2, "path configuration aliases caller memory");
-    configured.pointCount = 2;
+    Require(sceAudioPropagationPathGetNumPoints(path, &count) == 0 && count == 3, "path configuration aliases caller memory");
+    configured.pointCount = 3;
     auto badPath = configured;
     badPath.desc.size--;
-    RequireThrows<std::invalid_argument>([&] { sceAudioPropagationSourceSetAudioPath(path, &badPath, 1.0f); }, "wrong path size");
+    Require(sceAudioPropagationSourceSetAudioPath(path, &badPath, 1.0f) == AudioPropagation::ErrorInvalidDescriptor, "wrong path size");
     badPath = configured;
     badPath.pointCount = AudioPropagation::MaxPathPoints + 1;
-    RequireThrows<std::invalid_argument>([&] { sceAudioPropagationSourceSetAudioPath(path, &badPath, 1.0f); }, "too many path points");
+    Require(sceAudioPropagationSourceSetAudioPath(path, &badPath, 1.0f) == AudioPropagation::ErrorInvalidArgument, "too many path points");
     badPath = configured;
     badPath.points[0].material = rooms[0];
-    RequireThrows<std::invalid_argument>([&] { sceAudioPropagationSourceSetAudioPath(path, &badPath, 1.0f); }, "room used as a path material");
+    Require(sceAudioPropagationSourceSetAudioPath(path, &badPath, 1.0f) == AudioPropagation::ErrorInvalidArgument, "room used as a path material");
     AudioPropagationHandle staleMaterial = 0;
     Require(sceAudioPropagationSystemRegisterMaterial(system, material, &staleMaterial) == 0, "temporary path material creation");
     Require(sceAudioPropagationSystemUnregisterMaterial(staleMaterial) == 0, "temporary path material cleanup");
     badPath.points[0].material = staleMaterial;
-    RequireThrows<std::invalid_argument>([&] { sceAudioPropagationSourceSetAudioPath(path, &badPath, 1.0f); }, "unregistered path material");
+    Require(sceAudioPropagationSourceSetAudioPath(path, &badPath, 1.0f) == AudioPropagation::ErrorInvalidArgument, "unregistered path material");
     badPath = configured;
     badPath.points[0].position[0] = std::numeric_limits<float>::infinity();
-    RequireThrows<std::invalid_argument>([&] { sceAudioPropagationSourceSetAudioPath(path, &badPath, 1.0f); }, "nonfinite point position");
-    RequireThrows<std::invalid_argument>([&] { sceAudioPropagationSourceSetAudioPath(path, &configured, std::numeric_limits<float>::quiet_NaN()); }, "nonfinite path gain");
-    RequireThrows<std::invalid_argument>([&] { sceAudioPropagationSourceSetAudioPath(path, nullptr, 1.0f); }, "null path data");
-    RequireThrows<std::invalid_argument>([&] { sceAudioPropagationSourceSetAudioPath(path, reinterpret_cast<const AudioPropagation::AudioPath*>(0x10), 1.0f); }, "unreadable path data");
-    Require(sceAudioPropagationPathGetNumPoints(path, &count) == 0 && count == 2, "rejected update changed path state");
+    Require(sceAudioPropagationSourceSetAudioPath(path, &badPath, 1.0f) == AudioPropagation::ErrorInvalidArgument, "nonfinite point position");
+    Require(sceAudioPropagationSourceSetAudioPath(path, &configured, std::numeric_limits<float>::quiet_NaN()) == AudioPropagation::ErrorInvalidArgument, "nonfinite path gain");
+    Require(sceAudioPropagationSourceSetAudioPath(path, nullptr, 1.0f) == AudioPropagation::ErrorNullPointer, "null path data");
+    errno = 71;
+    Require(sceAudioPropagationSourceSetAudioPath(path, reinterpret_cast<const AudioPropagation::AudioPath*>(0x10), 1.0f) == AudioPropagation::ErrorNullPointer && errno == 71, "unreadable path data");
+    Require(sceAudioPropagationPathGetNumPoints(path, &count) == 0 && count == 3, "rejected update changed path state");
 
     AudioPropagation::Ray rays[AudioPropagation::SystemRayCount]{};
     for (auto& ray : rays) ray.desc = {AudioPropagation::RayId, AudioPropagation::RaySize};
@@ -831,18 +1247,18 @@ int main() {
     Require(sceAudioPropagationSourceCalculateAudioPaths(source, rays, 7, 1, found.data(), 3) == AudioPropagation::ErrorInvalidArgument, "path calculation with seven ray results");
     found[2].desc.size--;
     RequireThrows<std::invalid_argument>([&] { sceAudioPropagationSourceCalculateAudioPaths(source, rays, 0, 1, found.data(), 3); }, "path calculation into an output of the wrong size");
-    Require(found[0].pointCount == 2 && found[0].flags == 0, "path calculation wrote outputs before checking all of them");
-    Require(sceAudioPropagationPathGetNumPoints(path, &count) == 0 && count == 2, "rejected calculation cleared the owned path");
+    Require(found[0].pointCount == 3 && found[0].flags == 0, "path calculation wrote outputs before checking all of them");
+    Require(sceAudioPropagationPathGetNumPoints(path, &count) == 0 && count == 3, "rejected calculation cleared the owned path");
     found[2].desc.size++;
     RequireThrows<std::invalid_argument>([&] { sceAudioPropagationSourceCalculateAudioPaths(source, rays, 0, 1, reinterpret_cast<void*>(0x10), 3); }, "path calculation into unreadable outputs");
     Require(sceAudioPropagationSourceCalculateAudioPaths(source, rays, 0, 1, found.data(), 2) == 0, "path calculation without requested rays");
-    Require(sceAudioPropagationPathGetNumPoints(path, &count) == 0 && count == 2, "zero-ray calculation changed the owned path");
+    Require(sceAudioPropagationPathGetNumPoints(path, &count) == 0 && count == 3, "zero-ray calculation changed the owned path");
     for (std::size_t index = 0; index < 2; ++index) {
         Require(found[index].pointCount == 0 && found[index].flags == AudioPropagation::PathInvalid, "path calculation without rays found a path");
         Require(found[index].desc.id == AudioPropagation::PathId && found[index].desc.size == sizeof(AudioPropagation::AudioPath), "path calculation changed an output descriptor");
         Require(found[index].points[0].position[0] == 3.0f && found[index].opaque[0] == std::byte{0x55}, "path calculation changed the rest of an output");
     }
-    Require(found[2].pointCount == 2 && found[2].flags == 0, "path calculation wrote past its output capacity");
+    Require(found[2].pointCount == 3 && found[2].flags == 0, "path calculation wrote past its output capacity");
 
     {
         std::array<AudioPropagation::AudioPath, 6> calcOut{};
@@ -949,7 +1365,7 @@ int main() {
                 "the second route is stored in its own slot");
         auto manualPath = configured;
         manualPath.flags = 0;
-        Require(sceAudioPropagationSourceSetAudioPath(secondRoute, &manualPath, 1.0f) == 0, "install a manual path in slot 1");
+        Require(sceAudioPropagationSourceSetAudioPath(secondRoute, &manualPath, 0.0f) == 0, "install a manual path in slot 1");
         Require(sceAudioPropagationSourceCalculateAudioPaths(source, rays, 0, 1, calcOut.data(), 1) == 0,
                 "zero rays report an empty calculation");
         Require(calcOut[0].pointCount == 0 && calcOut[0].flags == AudioPropagation::PathInvalid, "zero rays write an empty output");
@@ -998,45 +1414,42 @@ int main() {
         Require(sceAudioPropagationRoomDestroy(system, roomB) == 0, "destroy room B");
     }
 
-    AudioPropagation::AudioPath onePoint = configured;
-    onePoint.pointCount = 1;
     std::array<AudioPropagation::PathEntry, 2> entries{};
-    entries[0] = {{AudioPropagation::PathEntryId, AudioPropagation::PathEntrySize}, path, &onePoint, 0.5f, 0};
-    entries[1] = {{AudioPropagation::PathEntryId, AudioPropagation::PathEntrySize}, lastPath, &found[0], 1.0f, 0};
-    Require(sceAudioPropagationSourceSetAudioPaths(source, nullptr, 0) == 0, "empty audio paths failed");
+    entries[0] = {{AudioPropagation::PathEntryId, AudioPropagation::PathEntrySize}, path, &configured, 0.0f, 0};
+    entries[1] = {{AudioPropagation::PathEntryId, AudioPropagation::PathEntrySize}, lastPath, &configured, 0.0f, 0};
+    Require(sceAudioPropagationSourceSetAudioPaths(source, nullptr, 0) == AudioPropagation::ErrorNullPointer, "empty audio paths without entries");
     Require(sceAudioPropagationSourceSetAudioPaths(source, entries.data(), 2) == 0, "audio paths failed");
-    Require(sceAudioPropagationPathGetNumPoints(path, &count) == 0 && count == 1, "audio paths did not set the first path");
-    Require(sceAudioPropagationPathGetNumPoints(lastPath, &count) == 0 && count == 0, "audio paths did not set the second path");
-    entries[0].data = &configured;
+    Require(sceAudioPropagationPathGetNumPoints(path, &count) == 0 && count == 3, "audio paths did not set the first path");
+    Require(sceAudioPropagationPathGetNumPoints(lastPath, &count) == 0 && count == 3, "audio paths did not set the second path");
     entries[1].desc.size--;
-    RequireThrows<std::invalid_argument>([&] { sceAudioPropagationSourceSetAudioPaths(source, entries.data(), 2); }, "audio path entry of the wrong size");
-    Require(sceAudioPropagationPathGetNumPoints(path, &count) == 0 && count == 1, "rejected audio paths set an earlier entry");
+    Require(sceAudioPropagationSourceSetAudioPaths(source, entries.data(), 2) == AudioPropagation::ErrorInvalidDescriptor, "audio path entry of the wrong size");
+    Require(sceAudioPropagationPathGetNumPoints(path, &count) == 0 && count == 3, "rejected audio paths set an earlier entry");
     entries[1].desc.size++;
     entries[1].path = path;
-    RequireThrows<std::invalid_argument>([&] { sceAudioPropagationSourceSetAudioPaths(source, entries.data(), 2); }, "audio path entries naming one path twice");
+    Require(sceAudioPropagationSourceSetAudioPaths(source, entries.data(), 2) == 0, "duplicate audio path entries");
     AudioPropagationHandle pathOwner = 0;
     AudioPropagationHandle ownedPath = 0;
     Require(sceAudioPropagationSourceCreate(system, &pathOwner) == 0 && sceAudioPropagationSourceGetAudioPath(pathOwner, 0, &ownedPath) == 0, "path owner source create failed");
     entries[1].path = ownedPath;
-    RequireThrows<std::invalid_argument>([&] { sceAudioPropagationSourceSetAudioPaths(source, entries.data(), 2); }, "audio path entry for a path of another source");
-    Require(sceAudioPropagationPathGetNumPoints(ownedPath, &count) == 0 && count == 0, "rejected audio paths set another source's path");
+    Require(sceAudioPropagationSourceSetAudioPaths(source, entries.data(), 2) == 0, "audio path entry for a path of another source");
+    Require(sceAudioPropagationPathGetNumPoints(ownedPath, &count) == 0 && count == 3, "audio paths did not set another source's path");
     Require(sceAudioPropagationSourceDestroy(system, pathOwner) == 0, "path owner source destroy failed");
     entries[1].path = lastPath;
     badPath = configured;
     badPath.points[0].material = rooms[0];
     entries[1].data = &badPath;
-    RequireThrows<std::invalid_argument>([&] { sceAudioPropagationSourceSetAudioPaths(source, entries.data(), 2); }, "audio path entry naming a room instead of a material");
+    Require(sceAudioPropagationSourceSetAudioPaths(source, entries.data(), 2) == AudioPropagation::ErrorInvalidArgument, "audio path entry naming a room instead of a material");
     badPath = configured;
     badPath.pointCount = AudioPropagation::MaxPathPoints + 1;
     entries[1].data = &badPath;
-    RequireThrows<std::invalid_argument>([&] { sceAudioPropagationSourceSetAudioPaths(source, entries.data(), 2); }, "audio path entry with too many points");
-    entries[1].data = &found[0];
+    Require(sceAudioPropagationSourceSetAudioPaths(source, entries.data(), 2) == AudioPropagation::ErrorInvalidArgument, "audio path entry with too many points");
+    entries[1].data = &configured;
     entries[1].gain = -1.0f;
-    RequireThrows<std::invalid_argument>([&] { sceAudioPropagationSourceSetAudioPaths(source, entries.data(), 2); }, "audio path entry with a negative gain");
-    entries[1].gain = 1.0f;
-    RequireThrows<std::invalid_argument>([&] { sceAudioPropagationSourceSetAudioPaths(source, nullptr, 1); }, "audio paths without entries");
-    Require(sceAudioPropagationPathGetNumPoints(path, &count) == 0 && count == 1, "rejected audio paths changed path state");
-    Require(sceAudioPropagationSourceSetAudioPaths(source, entries.data(), 2) == 0 && sceAudioPropagationPathGetNumPoints(path, &count) == 0 && count == 2, "audio paths did not replace a path");
+    Require(sceAudioPropagationSourceSetAudioPaths(source, entries.data(), 2) == AudioPropagation::ErrorInvalidArgument, "audio path entry with a negative gain");
+    entries[1].gain = 0.0f;
+    Require(sceAudioPropagationSourceSetAudioPaths(source, nullptr, 1) == AudioPropagation::ErrorNullPointer, "audio paths without entries");
+    Require(sceAudioPropagationPathGetNumPoints(path, &count) == 0 && count == 3, "rejected audio paths changed path state");
+    Require(sceAudioPropagationSourceSetAudioPaths(source, entries.data(), 2) == 0 && sceAudioPropagationPathGetNumPoints(path, &count) == 0 && count == 3, "audio paths did not replace a path");
 
     std::vector<std::uint64_t> otherArenaStorage(arenaStorage.size());
     auto* otherArena = reinterpret_cast<std::uint8_t*>(otherArenaStorage.data());
@@ -1054,9 +1467,9 @@ int main() {
     Require(sceAudioPropagationSystemRegisterMaterial(otherSystem, material, &foreignMaterial) == 0, "foreign material create failed");
     badPath = configured;
     badPath.points[0].material = foreignMaterial;
-    RequireThrows<std::invalid_argument>([&] { sceAudioPropagationSourceSetAudioPath(path, &badPath, 1.0f); }, "material from another system");
+    Require(sceAudioPropagationSourceSetAudioPath(path, &badPath, 1.0f) == AudioPropagation::ErrorInvalidArgument, "material from another system");
     Require(sceAudioPropagationSystemUnregisterMaterial(foreignMaterial) == 0, "foreign material cleanup");
-    Require(sceAudioPropagationPathGetNumPoints(path, &count) == 0 && count == 2, "cross-system rejection changed path state");
+    Require(sceAudioPropagationPathGetNumPoints(path, &count) == 0 && count == 3, "cross-system rejection changed path state");
     AudioPropagationHandle secondSource = 0;
     Require(sceAudioPropagationSourceCreate(system, &secondSource) == 0, "second source create failed");
 
@@ -1174,7 +1587,7 @@ int main() {
     Require(sceAudioPropagationPortalDestroy(system, portal) == 0, "portal destroy failed");
     Require(sceAudioPropagationSourceDestroy(system, source) == 0, "source destroy failed");
     Require(sceAudioPropagationPathGetNumPoints(path, &count) == AudioPropagation::ErrorInvalidHandle, "path survived source destruction");
-    RequireThrows<std::invalid_argument>([&] { sceAudioPropagationSourceSetAudioPath(lastPath, &configured, 1.0f); }, "path update after source destruction");
+    Require(sceAudioPropagationSourceSetAudioPath(lastPath, &configured, 1.0f) == AudioPropagation::ErrorInvalidHandle, "path update after source destruction");
     Require(sceAudioPropagationRoomDestroy(system, rooms[0]) == 0, "room destroy failed");
 
     AudioPropagationHandle lateSource = 0;
@@ -1458,8 +1871,9 @@ int main() {
         const auto tooLong = makePath(atomicCalc, 5000.0f, 2500.0f, 0.0f);
         RequireThrows<std::runtime_error>([&] { sceAudioPropagationSourceSetAudioPath(second, &tooLong, 1.0f); },
                 "a single path with an unsupported render delay fails");
+        const auto replacementPath = makePath(atomicCalc, 2.0f, 1.0f, 0.0f);
         const AudioPropagation::PathEntry rejectedUpdates[] = {
-            {{AudioPropagation::PathEntryId, AudioPropagation::PathEntrySize}, atomicCalc.path, &directPath, 1.0f, 0},
+            {{AudioPropagation::PathEntryId, AudioPropagation::PathEntrySize}, atomicCalc.path, &replacementPath, 1.0f, 0},
             {{AudioPropagation::PathEntryId, AudioPropagation::PathEntrySize}, second, &tooLong, 1.0f, 0},
         };
         RequireThrows<std::runtime_error>([&] { sceAudioPropagationSourceSetAudioPaths(atomicCalc.source, rejectedUpdates, 2); },
@@ -1768,6 +2182,7 @@ int main() {
     }
 
     TestQueryInfo();
+    TestMeasuredContracts();
 
     std::puts("AudioPropagation tests passed");
     return 0;

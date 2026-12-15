@@ -13,6 +13,8 @@ namespace AudioPropagation {
 inline constexpr std::int32_t ErrorInvalidArgument = static_cast<std::int32_t>(0x8A700001);
 inline constexpr std::int32_t ErrorInvalidHandle = static_cast<std::int32_t>(0x8A700002);
 inline constexpr std::int32_t ErrorNullPointer = static_cast<std::int32_t>(0x8A700003);
+inline constexpr std::int32_t ErrorInsufficientMemory = static_cast<std::int32_t>(0x8A700004);
+inline constexpr std::int32_t ErrorLimitReached = static_cast<std::int32_t>(0x8A700006);
 inline constexpr std::int32_t ErrorInvalidDescriptor = static_cast<std::int32_t>(0x8A700007);
 
 inline constexpr std::uint32_t MaterialId = 0x010107d1;
@@ -202,7 +204,7 @@ static_assert(offsetof(PathEntry, gain) == 32);
 
 inline constexpr AudioPropagationHandle DefaultMaterialHandle = 0x4000000200000000ull;
 
-#pragma pack(push, 4)
+inline constexpr std::size_t MaterialInfoWireSize = 0x4c;
 struct MaterialInfo {
     AudioPropagationHandle system;
     std::uint32_t id;
@@ -214,9 +216,7 @@ struct MaterialInfo {
     std::uint32_t reserved2;
     std::uint32_t index;
 };
-#pragma pack(pop)
-
-static_assert(sizeof(MaterialInfo) == 0x4c);
+static_assert(MaterialInfoWireSize == 0x4c);
 static_assert(offsetof(MaterialInfo, system) == 0x00);
 static_assert(offsetof(MaterialInfo, id) == 0x08);
 static_assert(offsetof(MaterialInfo, size) == 0x10);
@@ -225,6 +225,7 @@ static_assert(offsetof(MaterialInfo, reserved1) == 0x27);
 static_assert(offsetof(MaterialInfo, parameters) == 0x28);
 static_assert(offsetof(MaterialInfo, reserved2) == 0x44);
 static_assert(offsetof(MaterialInfo, index) == 0x48);
+static_assert(offsetof(MaterialInfo, index) + sizeof(std::uint32_t) == MaterialInfoWireSize);
 
 struct PortalInfo {
     AudioPropagationHandle system;
