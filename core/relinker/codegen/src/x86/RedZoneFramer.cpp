@@ -1532,6 +1532,7 @@ void frameSegment(
             std::size_t resolved = 0;
             bool tables = false;
             bool opaque = false;
+            std::set<std::uint8_t> dispatchRegisters;
             const auto relativeDispatch = [&](const std::size_t k) {
                 const auto& jump = body[k].Info;
                 if (!legacyOneByte(at(k), body[k], 0xff) || (jump.ModRmByte >> 6) != 3 || ((jump.ModRmByte >> 3) & 7) != 4) return false;
@@ -1539,8 +1540,12 @@ void frameSegment(
                 for (std::size_t j = k; j > 0 && k - j < 4; --j) {
                     const auto& info = body[j - 1].Info;
                     const bool wide = (info.RexPrefix & 8) != 0 && info.HasModRm && (info.ModRmByte >> 6) == 3;
-                    if (wide && legacyOneByte(at(j - 1), body[j - 1], 0x01) && rmRegister(info) == target) return true;
-                    if (wide && legacyOneByte(at(j - 1), body[j - 1], 0x03) && regRegister(info) == target) return true;
+                    const bool added = wide && ((legacyOneByte(at(j - 1), body[j - 1], 0x01) && rmRegister(info) == target) || (legacyOneByte(at(j - 1), body[j - 1], 0x03) && regRegister(info) == target));
+                    if (added) {
+                        dispatchRegisters.insert(rmRegister(info));
+                        dispatchRegisters.insert(regRegister(info));
+                        return true;
+                    }
                     if (namesRegister(at(j - 1), body[j - 1], target)) return false;
                 }
                 return false;
@@ -1579,6 +1584,7 @@ void frameSegment(
                         continue;
                     }
                     if (address >= static_cast<std::int64_t>(ph.MappedAddress + start) && address < static_cast<std::int64_t>(ph.MappedAddress + fdeEnd)) { referenced = false; break; }
+                    if (!dispatchRegisters.contains(regRegister(info))) continue;
                     const auto readable = std::find_if(storeGuards->TableSegments.begin(), storeGuards->TableSegments.end(), [&](const Domain::ProgramHeader& header) {
                         return address >= static_cast<std::int64_t>(header.MappedAddress) && static_cast<std::uint64_t>(address) - header.MappedAddress < header.FileSize && header.Offset <= fileBytes.size() && header.FileSize <= fileBytes.size() - header.Offset;
                     });
