@@ -158,7 +158,9 @@ void NumericIPv4() {
             for (const int flags : {12, 14, 10}) {
                 hints.flags = flags;
                 GuestResolver::AddressInfo* result = nullptr;
-                Require(getaddrinfo_nid_postfix(name, "443", &hints, &result) == 0 && result);
+                const int error = getaddrinfo_nid_postfix(name, "443", &hints, &result);
+                if (error || !result) std::fprintf(stderr, "getaddrinfo(%s) family=%d flags=%d returned %d\n", name, family, flags, error);
+                Require(error == 0 && result);
                 for (auto* entry = result; entry; entry = entry->next) {
                     Require(entry->family == 2 && entry->addressLength == 16);
                     Require(std::equal(expected.begin(), expected.end(), static_cast<const unsigned char*>(entry->address)));
@@ -173,6 +175,19 @@ void NumericIPv4() {
     for (const auto* name : {"127.1 ", "127.0.0.1\t", "127.1 extra", "127.08", "127.16777216", "1.2.3.256"}) {
         GuestResolver::AddressInfo* result = reinterpret_cast<GuestResolver::AddressInfo*>(1);
         Require(getaddrinfo_nid_postfix(name, "443", &hints, &result) == 8 && !result);
+    }
+    GuestResolver::AddressInfo* result = nullptr;
+    Require(getaddrinfo_nid_postfix("127.1 ", "65536", &hints, &result) == 9 && !result);
+    hints.family = 28;
+    Require(getaddrinfo_nid_postfix("127.1", "443", &hints, &result) == 8 && !result);
+    hints.flags |= 0x800;
+    for (const auto* name : {"0177.1", "127.1 "}) {
+        Require(getaddrinfo_nid_postfix(name, "443", &hints, &result) == 0 && result);
+        Require(result->family == 28 && result->addressLength == 28);
+        const std::array<unsigned char, 16> mapped{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 127, 0, 0, 1};
+        Require(std::equal(mapped.begin(), mapped.end(), static_cast<const unsigned char*>(result->address) + 8));
+        Require(result->canonicalName && std::strcmp(result->canonicalName, name) == 0);
+        freeaddrinfo_nid_postfix(result);
     }
 }
 
