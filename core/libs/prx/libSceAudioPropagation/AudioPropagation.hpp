@@ -326,6 +326,10 @@ std::int32_t APS5_VABI sceAudioPropagationSourceQueryAudioPaths(AudioPropagation
 std::int32_t APS5_VABI sceAudioPropagationMaterialQueryInfo(AudioPropagationHandle material, AudioPropagation::MaterialInfo* info);
 std::int32_t APS5_VABI sceAudioPropagationAudioPathQueryInfo(AudioPropagationHandle path, AudioPropagation::AudioPathInfo* info);
 std::int32_t APS5_VABI sceAudioPropagationPortalQueryInfo(AudioPropagationHandle portal, AudioPropagation::PortalInfo* info, std::size_t size);
+int APS5_VABI libSceAudioPropagationUnknown_fOTrQvqzABM_nid_no_patch(AudioPropagationHandle system, AudioPropagationHandle* handles, std::size_t size);
+int APS5_VABI libSceAudioPropagationUnknown_TrQMW7ARZXY_nid_no_patch(AudioPropagationHandle system, AudioPropagationHandle* handles, std::size_t size);
+int APS5_VABI libSceAudioPropagationUnknown_mdH4mANi9GI_nid_no_patch(AudioPropagationHandle system, AudioPropagationHandle* handles, std::uint32_t capacity);
+int APS5_VABI libSceAudioPropagationUnknown_o0gGIp1vd6A_nid_no_patch(AudioPropagationHandle system, AudioPropagationHandle* handles, std::uint32_t capacity);
 
 }
 

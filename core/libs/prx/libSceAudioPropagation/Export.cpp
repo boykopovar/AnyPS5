@@ -152,6 +152,8 @@ struct Registry {
     std::unordered_map<AudioPropagationHandle, AudioPropagationHandle> sourceRooms;
     std::unordered_map<AudioPropagationHandle, std::vector<AudioPropagationHandle>> systemSourceSlots;
     std::unordered_map<AudioPropagationHandle, std::vector<AudioPropagationHandle>> systemMaterialSlots;
+    std::unordered_map<AudioPropagationHandle, std::vector<AudioPropagationHandle>> systemRoomSlots;
+    std::unordered_map<AudioPropagationHandle, std::vector<AudioPropagationHandle>> systemPortalSlots;
     std::mutex reportMutex;
     std::condition_variable reportChanged;
     std::array<std::array<ReportRegistration, 8>, 2> reportHandlers{};
@@ -541,21 +543,32 @@ AudioPropagationHandle createObjectLocked(Registry& state, AudioPropagationHandl
     return handle;
 }
 
-AudioPropagationHandle createObject(AudioPropagationHandle system, Kind kind, AudioPropagationHandle* out, const char* function) {
-    auto& state = registry();
-    std::lock_guard lock(state.mutex);
-    return createObjectLocked(state, system, kind, out, function);
-}
-
-void destroyObject(AudioPropagationHandle system, AudioPropagationHandle handle, Kind kind, const char* function) {
+std::int32_t destroyObject(AudioPropagationHandle system, AudioPropagationHandle handle, Kind kind) {
     auto& state = registry();
     std::lock_guard lock(state.mutex);
     const auto orphan = state.orphans.find(handle);
     if (orphan != state.orphans.end() && orphan->second.kind == kind && orphan->second.system == system) {
+        if (kind == Kind::Room) {
+            const auto slotsIt = state.systemRoomSlots.find(system);
+            if (slotsIt != state.systemRoomSlots.end()) {
+                for (auto& slot : slotsIt->second) {
+                    if (slot == handle) slot = 0;
+                }
+            }
+        }
+        if (kind == Kind::Portal) {
+            const auto slotsIt = state.systemPortalSlots.find(system);
+            if (slotsIt != state.systemPortalSlots.end()) {
+                for (auto& slot : slotsIt->second) {
+                    if (slot == handle) slot = 0;
+                }
+            }
+        }
         state.orphans.erase(orphan);
-        return;
+        return 0;
     }
-    require(requireObject(state, handle, kind, function).system == system, function);
+    const auto found = state.objects.find(handle);
+    if (found == state.objects.end() || found->second.kind != kind || found->second.system != system || !liveSystem(state, found->second.system)) return ErrorInvalidHandle;
     if (kind == Kind::Source) {
         const auto sourceIt = state.sources.find(handle);
         if (sourceIt != state.sources.end()) {
@@ -574,8 +587,20 @@ void destroyObject(AudioPropagationHandle system, AudioPropagationHandle handle,
     }
     if (kind == Kind::Portal) {
         state.portalAttrs.erase(handle);
+        const auto slotsIt = state.systemPortalSlots.find(system);
+        if (slotsIt != state.systemPortalSlots.end()) {
+            for (auto& slot : slotsIt->second) {
+                if (slot == handle) slot = 0;
+            }
+        }
     }
     if (kind == Kind::Room) {
+        const auto slotsIt = state.systemRoomSlots.find(system);
+        if (slotsIt != state.systemRoomSlots.end()) {
+            for (auto& slot : slotsIt->second) {
+                if (slot == handle) slot = 0;
+            }
+        }
         std::erase_if(state.sourceRooms, [&](const auto& entry) { return entry.second == handle; });
         const auto sysAttrIt = state.systemAttrs.find(system);
         if (sysAttrIt != state.systemAttrs.end() && sysAttrIt->second.room == handle) {
@@ -588,6 +613,7 @@ void destroyObject(AudioPropagationHandle system, AudioPropagationHandle handle,
         }
     }
     state.objects.erase(handle);
+    return 0;
 }
 
 std::int32_t checkedRayCount(std::uint32_t* count, std::uint32_t expected, const char* function) {
@@ -930,6 +956,8 @@ std::int32_t APS5_VABI sceAudioPropagationSystemCreate(const SystemOptions* opti
     state.systemLocks.emplace(address, std::make_shared<SystemLockState>());
     state.systemSourceSlots[address] = std::vector<AudioPropagationHandle>(localOptions.maxSources, 0);
     state.systemMaterialSlots[address] = std::vector<AudioPropagationHandle>(localOptions.maxMaterials, 0);
+    state.systemRoomSlots[address] = std::vector<AudioPropagationHandle>(32, 0);
+    state.systemPortalSlots[address] = std::vector<AudioPropagationHandle>(32, 0);
     return 0;
 }
 
@@ -938,8 +966,10 @@ std::int32_t APS5_VABI sceAudioPropagationSystemDestroy(AudioPropagationHandle s
     std::shared_ptr<SystemLockState> systemLock;
     {
         std::lock_guard lock(state.mutex);
-        requireSystem(state, system, __func__);
-        systemLock = state.systemLocks.at(system);
+        if (!liveSystem(state, system)) return ErrorInvalidHandle;
+        const auto foundLock = state.systemLocks.find(system);
+        if (foundLock == state.systemLocks.end()) return ErrorInvalidHandle;
+        systemLock = foundLock->second;
     }
     {
         std::unique_lock systemGuard(systemLock->mutex);
@@ -968,6 +998,8 @@ std::int32_t APS5_VABI sceAudioPropagationSystemDestroy(AudioPropagationHandle s
     state.systemAttrs.erase(system);
     state.systemSourceSlots.erase(system);
     state.systemMaterialSlots.erase(system);
+    state.systemRoomSlots.erase(system);
+    state.systemPortalSlots.erase(system);
     reinterpret_cast<SystemState*>(system)->magic = 0;
     state.systems.erase(system);
     return 0;
@@ -1107,12 +1139,21 @@ std::int32_t APS5_VABI sceAudioPropagationSystemSetRays(AudioPropagationHandle s
 }
 
 std::int32_t APS5_VABI sceAudioPropagationRoomCreate(AudioPropagationHandle system, AudioPropagationHandle* outRoom) {
-    return createObject(system, Kind::Room, outRoom, __func__) != 0 ? 0 : ErrorNullPointer;
+    auto& state = registry();
+    std::lock_guard lock(state.mutex);
+    requireSystem(state, system, __func__);
+    if (!outRoom) return ErrorNullPointer;
+    auto& slots = state.systemRoomSlots[system];
+    const auto freeSlot = std::find(slots.begin(), slots.end(), 0);
+    if (freeSlot == slots.end()) return ErrorLimitReached;
+    const auto handle = createObjectLocked(state, system, Kind::Room, outRoom, __func__);
+    if (handle == 0) return ErrorNullPointer;
+    *freeSlot = handle;
+    return 0;
 }
 
 std::int32_t APS5_VABI sceAudioPropagationRoomDestroy(AudioPropagationHandle system, AudioPropagationHandle room) {
-    destroyObject(system, room, Kind::Room, __func__);
-    return 0;
+    return destroyObject(system, room, Kind::Room);
 }
 
 std::int32_t APS5_VABI sceAudioPropagationPortalCreate(AudioPropagationHandle system, const PortalParams* params, AudioPropagationHandle* outPortal) {
@@ -1127,8 +1168,12 @@ std::int32_t APS5_VABI sceAudioPropagationPortalCreate(AudioPropagationHandle sy
     for (const auto room : localParams.rooms) {
         if (!isRoomInSystem(state, room, system)) return ErrorInvalidHandle;
     }
+    auto& slots = state.systemPortalSlots[system];
+    const auto freeSlot = std::find(slots.begin(), slots.end(), 0);
+    if (freeSlot == slots.end()) return ErrorLimitReached;
     const auto handle = createObjectLocked(state, system, Kind::Portal, outPortal, __func__);
     if (handle == 0) return ErrorNullPointer;
+    *freeSlot = handle;
     PortalAttributes portalAttr{};
     portalAttr.rows[0] = {localParams.rows[0][0], localParams.rows[0][1], localParams.rows[0][2], localParams.rows[0][3]};
     portalAttr.rows[1] = {localParams.rows[3][0], localParams.rows[3][1], localParams.rows[3][2], localParams.rows[3][3]};
@@ -1141,8 +1186,7 @@ std::int32_t APS5_VABI sceAudioPropagationPortalCreate(AudioPropagationHandle sy
 }
 
 std::int32_t APS5_VABI sceAudioPropagationPortalDestroy(AudioPropagationHandle system, AudioPropagationHandle portal) {
-    destroyObject(system, portal, Kind::Portal, __func__);
-    return 0;
+    return destroyObject(system, portal, Kind::Portal);
 }
 
 std::int32_t APS5_VABI sceAudioPropagationPortalSetAttributes(AudioPropagationHandle portal, const Attribute* attributes, std::uint32_t count) {
@@ -1208,10 +1252,14 @@ std::int32_t APS5_VABI sceAudioPropagationPortalSetAttributes(AudioPropagationHa
 }
 
 std::int32_t APS5_VABI sceAudioPropagationSourceCreate(AudioPropagationHandle system, AudioPropagationHandle* outSource) {
-    require(outSource != nullptr, __func__);
     auto& state = registry();
     std::lock_guard lock(state.mutex);
     requireSystem(state, system, __func__);
+    if (!outSource) return ErrorNullPointer;
+    auto& slots = state.systemSourceSlots[system];
+    const auto freeSlot = std::find(slots.begin(), slots.end(), 0);
+    if (freeSlot == slots.end()) return ErrorLimitReached;
+    const auto slotIndex = static_cast<std::size_t>(freeSlot - slots.begin());
     const auto capacity = reinterpret_cast<const SystemState*>(system)->pathCapacityPerSource;
     AudioPropagationHandle source = 0;
     createObjectLocked(state, system, Kind::Source, &source, __func__);
@@ -1233,9 +1281,7 @@ std::int32_t APS5_VABI sceAudioPropagationSourceCreate(AudioPropagationHandle sy
             created.paths[builtCount].data.flags = PathInvalid;
         }
         state.sources.emplace(source, std::move(created));
-        auto& slots = state.systemSourceSlots[system];
-        const auto freeSlot = std::find(slots.begin(), slots.end(), 0);
-        if (freeSlot != slots.end()) *freeSlot = source;
+        slots[slotIndex] = source;
     } catch (...) {
         for (std::uint32_t idx = 0; idx < builtCount; ++idx) {
             state.objects.erase(created.pathHandles[idx]);
@@ -1248,8 +1294,7 @@ std::int32_t APS5_VABI sceAudioPropagationSourceCreate(AudioPropagationHandle sy
 }
 
 std::int32_t APS5_VABI sceAudioPropagationSourceDestroy(AudioPropagationHandle system, AudioPropagationHandle source) {
-    destroyObject(system, source, Kind::Source, __func__);
-    return 0;
+    return destroyObject(system, source, Kind::Source);
 }
 
 std::int32_t APS5_VABI sceAudioPropagationSourceSetAttributes(AudioPropagationHandle source, const Attribute* attributes, std::uint32_t count) {
@@ -1444,7 +1489,7 @@ std::int32_t APS5_VABI sceAudioPropagationPathGetNumPoints(AudioPropagationHandl
     const auto found = state.objects.find(path);
     if (found == state.objects.end()) return ErrorInvalidHandle;
     require(found->second.kind == Kind::Path && liveSystem(state, found->second.system), __func__);
-    require(count != nullptr, __func__);
+    if (count == nullptr) return ErrorNullPointer;
     const auto& sourceState = state.sources.at(found->second.parentSource);
     if (!copyGuestOut(count, sourceState.paths[found->second.pathSlot].data.pointCount)) return ErrorNullPointer;
     return 0;
@@ -1959,7 +2004,7 @@ int APS5_VABI sceAudioPropagationResetAttributes(Attribute* attributes, std::uin
             constexpr std::array<std::size_t, 8> sizes{16, 16, 16, 16, 24, 8, 16, 8};
             if (attribute.valueSize != sizes[attribute.id]) return ErrorInvalidArgument;
         } else if (attribute.id == 10) {
-            NotImplemented_nid_no_patch(__func__);
+            if (attribute.valueSize != 0x6d0) return ErrorInvalidArgument;
         } else if (attribute.id != 0x10000 || attribute.valueSize != 16) {
             return ErrorInvalidArgument;
         }
@@ -2007,6 +2052,24 @@ int APS5_VABI sceAudioPropagationResetAttributes(Attribute* attributes, std::uin
     }
     for (std::uint32_t index = 0; index < count; ++index) {
         const Attribute& attribute = attrBuf[index];
+        if (attribute.id == 10) {
+            std::array<std::uint8_t, 0x6d0> reset{};
+            std::uint32_t descriptorId = 0x010107da;
+            std::uint64_t descriptorSize = 0x6d0;
+            std::memcpy(reset.data(), &descriptorId, sizeof(descriptorId));
+            std::memcpy(reset.data() + 8, &descriptorSize, sizeof(descriptorSize));
+            const float one = 1.0f;
+            for (std::uint32_t entry = 0; entry < 36; ++entry) {
+                const std::size_t base = 0x10 + static_cast<std::size_t>(entry) * 0x30;
+                std::memcpy(reset.data() + base + 0x08, &one, sizeof(one));
+                std::memcpy(reset.data() + base + 0x14, &one, sizeof(one));
+            }
+            const int savedErrno = errno;
+            const bool copied = GuestCopyOut_nid_no_patch(const_cast<void*>(attribute.value), reset.data(), reset.size());
+            errno = savedErrno;
+            if (!copied) return ErrorNullPointer;
+            continue;
+        }
         std::array<std::uint32_t, 4> value{};
         std::size_t bytes = 0;
         switch (attribute.id) {
@@ -2235,6 +2298,65 @@ int APS5_VABI sceAudioPropagationSystemUnlock(AudioPropagationHandle system) {
         }
     }
     return 0;
+}
+
+
+int APS5_VABI libSceAudioPropagationUnknown_fOTrQvqzABM_nid_no_patch(AudioPropagationHandle system, AudioPropagationHandle* handles, std::size_t size) {
+    auto& state = registry();
+    std::lock_guard lock(state.mutex);
+    if (!liveSystem(state, system) || !handles) return ErrorInvalidHandle;
+    const auto& slots = state.systemSourceSlots[system];
+    const std::size_t writable = size / sizeof(AudioPropagationHandle);
+    std::size_t count = 0;
+    for (const auto handle : slots) {
+        if (handle == 0) continue;
+        if (count < writable && !copyGuestOut(handles + count, handle)) return ErrorNullPointer;
+        ++count;
+    }
+    return static_cast<int>(count);
+}
+
+int APS5_VABI libSceAudioPropagationUnknown_TrQMW7ARZXY_nid_no_patch(AudioPropagationHandle system, AudioPropagationHandle* handles, std::size_t size) {
+    auto& state = registry();
+    std::lock_guard lock(state.mutex);
+    if (!liveSystem(state, system) || !handles) return ErrorInvalidHandle;
+    const auto& slots = state.systemMaterialSlots[system];
+    const std::size_t writable = size / sizeof(AudioPropagationHandle);
+    std::size_t count = 0;
+    for (const auto handle : slots) {
+        if (handle == 0) continue;
+        if (count < writable && !copyGuestOut(handles + count, handle)) return ErrorNullPointer;
+        ++count;
+    }
+    return static_cast<int>(count);
+}
+
+int APS5_VABI libSceAudioPropagationUnknown_mdH4mANi9GI_nid_no_patch(AudioPropagationHandle system, AudioPropagationHandle* handles, std::uint32_t capacity) {
+    auto& state = registry();
+    std::lock_guard lock(state.mutex);
+    if (!liveSystem(state, system)) return ErrorInvalidHandle;
+    const auto& slots = state.systemPortalSlots[system];
+    std::uint32_t count = 0;
+    for (const auto handle : slots) {
+        if (handle == 0) continue;
+        if (handles && count < capacity && !copyGuestOut(handles + count, handle)) return ErrorNullPointer;
+        ++count;
+    }
+    return static_cast<int>(count);
+}
+
+int APS5_VABI libSceAudioPropagationUnknown_o0gGIp1vd6A_nid_no_patch(AudioPropagationHandle system, AudioPropagationHandle* handles, std::uint32_t capacity) {
+    auto& state = registry();
+    std::lock_guard lock(state.mutex);
+    if (!liveSystem(state, system)) return ErrorInvalidHandle;
+    const auto& slots = state.systemRoomSlots[system];
+    std::uint32_t count = 0;
+    for (const auto handle : slots) {
+        if (handle == 0) continue;
+        if (handles && count < capacity && !copyGuestOut(handles + count, handle)) return ErrorNullPointer;
+        ++count;
+    }
+    return static_cast<int>(count);
 }
 
 }
