@@ -509,35 +509,36 @@ static FT_Error
     if ( params && params->target )
     {
       const FT_Bitmap* target = params->target;
-      const std::uint64_t limit = ( params->flags & FT_RASTER_FLAG_AA ) ? 16384 : 32768;
       const std::uint64_t width = target->width;
       const std::uint64_t rows  = target->rows;
+
+      if ( width == 0 || rows == 0 )
+        return legacy_ft_standard_raster.raster_render( raster, params );
 
       if ( width > 0xFFFF || rows > 0xFFFF )
         return FT_Err_Invalid_Argument;
 
+      const std::uint64_t limit = ( params->flags & FT_RASTER_FLAG_AA ) ? 16384 : 32768;
+
       if ( width >= limit || rows >= limit )
         return FT_Err_Raster_Overflow;
 
-      if ( width != 0 && rows != 0 )
-      {
-        const std::int64_t pitch = target->pitch;
-        const std::uint64_t row_bytes = ( params->flags & FT_RASTER_FLAG_AA )
-            ? width : ( width + 7 ) / 8;
+      const std::int64_t pitch = target->pitch;
+      const std::uint64_t row_bytes = ( params->flags & FT_RASTER_FLAG_AA )
+          ? width : ( width + 7 ) / 8;
 
-        if ( pitch == 0 )
-          return FT_Err_Invalid_Argument;
+      if ( pitch == 0 )
+        return FT_Err_Invalid_Argument;
 
-        if ( pitch < -32767 || pitch > 32768 )
-          return FT_Err_Raster_Overflow;
+      if ( pitch < -32767 || pitch > 32768 )
+        return FT_Err_Raster_Overflow;
 
-        const std::uint64_t magnitude = pitch < 0
-            ? static_cast<std::uint64_t>( -static_cast<std::int64_t>( pitch ) )
-            : static_cast<std::uint64_t>( pitch );
+      const std::uint64_t magnitude = pitch < 0
+          ? static_cast<std::uint64_t>( -static_cast<std::int64_t>( pitch ) )
+          : static_cast<std::uint64_t>( pitch );
 
-        if ( magnitude < row_bytes )
-          return FT_Err_Invalid_Argument;
-      }
+      if ( magnitude < row_bytes )
+        return FT_Err_Invalid_Argument;
     }
 
     return legacy_ft_standard_raster.raster_render( raster, params );
@@ -550,6 +551,41 @@ const FT_Raster_Funcs legacy_ft_raster5_guarded = {
     legacy_ft_standard_raster.raster_set_mode,
     LegacyRaster5GuardedRender,
     legacy_ft_standard_raster.raster_done
+};
+
+static FT_Error
+  LegacySmoothGuardedRender( FT_Raster                 raster,
+                             const FT_Raster_Params*   params )
+  {
+    if ( params && params->target &&
+         !( params->flags & FT_RASTER_FLAG_DIRECT ) )
+    {
+      const FT_Bitmap* target = params->target;
+      const std::uint64_t width = target->width;
+      const std::uint64_t rows  = target->rows;
+
+      if ( width != 0 && rows != 0 )
+      {
+        const std::int64_t pitch = target->pitch;
+        const std::uint64_t magnitude = pitch < 0
+            ? static_cast<std::uint64_t>( -static_cast<std::int64_t>( pitch ) )
+            : static_cast<std::uint64_t>( pitch );
+
+        if ( pitch == 0 || magnitude < width )
+          return FT_Err_Invalid_Argument;
+      }
+    }
+
+    return legacy_ft_grays_raster.raster_render( raster, params );
+  }
+
+const FT_Raster_Funcs legacy_ft_grays_guarded = {
+    FT_GLYPH_FORMAT_OUTLINE,
+    legacy_ft_grays_raster.raster_new,
+    legacy_ft_grays_raster.raster_reset,
+    legacy_ft_grays_raster.raster_set_mode,
+    LegacySmoothGuardedRender,
+    legacy_ft_grays_raster.raster_done
 };
 
 static FT_Error
@@ -780,7 +816,7 @@ FT_DEFINE_RENDERER(ft_smooth_lcd_renderer_class,
     (FT_Renderer_TransformFunc)LegacySmoothTransform,
     (FT_Renderer_GetCBoxFunc)LegacySmoothGetCBox,
     (FT_Renderer_SetModeFunc)LegacySmoothSetMode,
-    (FT_Raster_Funcs*)&legacy_ft_grays_raster)
+    (FT_Raster_Funcs*)&legacy_ft_grays_guarded)
 
 FT_DEFINE_RENDERER(ft_smooth_lcdv_renderer_class,
     FT_MODULE_RENDERER,
@@ -797,7 +833,7 @@ FT_DEFINE_RENDERER(ft_smooth_lcdv_renderer_class,
     (FT_Renderer_TransformFunc)LegacySmoothTransform,
     (FT_Renderer_GetCBoxFunc)LegacySmoothGetCBox,
     (FT_Renderer_SetModeFunc)LegacySmoothSetMode,
-    (FT_Raster_Funcs*)&legacy_ft_grays_raster)
+    (FT_Raster_Funcs*)&legacy_ft_grays_guarded)
 
 FT_DEFINE_RENDERER(ft_raster5_renderer_class,
     FT_MODULE_RENDERER,

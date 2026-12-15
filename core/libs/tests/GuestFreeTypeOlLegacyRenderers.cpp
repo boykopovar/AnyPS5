@@ -565,35 +565,56 @@ static void TestRaster5SpanEdges() {
 
 static void TestOutlineApiPitch() {
     Libraries libraries;
+    sceFreeTypeOlFtaAddModuleSmoothLcd_nid_no_patch(&libraries.guest);
+    sceFreeTypeOlFtaAddModuleSmoothLcdv_nid_no_patch(&libraries.guest);
     sceFreeTypeOlFtaAddModuleRaster5_nid_no_patch(&libraries.guest);
-    void* module = FT_Get_Module_nid_postfix(&libraries.guest, "raster5");
-    REQUIRE(module != nullptr);
-    REQUIRE(FT_Set_Renderer_nid_postfix(&libraries.guest, module, 0, nullptr) == 0);
     const struct {
+        const char* module;
         int width;
         int height;
         int pitch;
         unsigned long pixelMode;
         FT_Error expected;
     } cases[] = {
-        {16, 16, 16, FT_PIXEL_MODE_GRAY, 0},
-        {16, 16, 40000, FT_PIXEL_MODE_GRAY, FT_Err_Raster_Overflow},
-        {16, 16, -40000, FT_PIXEL_MODE_GRAY, FT_Err_Raster_Overflow},
-        {16, 16, 32768, FT_PIXEL_MODE_GRAY, 0},
-        {16, 16, -32767, FT_PIXEL_MODE_GRAY, 0},
-        {16, 16, -32768, FT_PIXEL_MODE_GRAY, FT_Err_Raster_Overflow},
-        {16, 16, 4, FT_PIXEL_MODE_GRAY, FT_Err_Invalid_Argument},
-        {16, 16, 0, FT_PIXEL_MODE_GRAY, FT_Err_Invalid_Argument},
-        {16, 16, 2, FT_PIXEL_MODE_MONO, 0},
-        {16, 16, 40000, FT_PIXEL_MODE_MONO, FT_Err_Raster_Overflow},
-        {16, 16, -40000, FT_PIXEL_MODE_MONO, FT_Err_Raster_Overflow},
-        {16, 16, 32768, FT_PIXEL_MODE_MONO, 0},
-        {16, 16, -32767, FT_PIXEL_MODE_MONO, 0},
-        {16, 16, -32768, FT_PIXEL_MODE_MONO, FT_Err_Raster_Overflow},
-        {16, 16, 1, FT_PIXEL_MODE_MONO, FT_Err_Invalid_Argument},
-        {16, 16, 0, FT_PIXEL_MODE_MONO, FT_Err_Invalid_Argument},
+        {"raster5", 16, 16, 16, FT_PIXEL_MODE_GRAY, 0},
+        {"raster5", 16, 16, 40000, FT_PIXEL_MODE_GRAY, FT_Err_Raster_Overflow},
+        {"raster5", 16, 16, -40000, FT_PIXEL_MODE_GRAY, FT_Err_Raster_Overflow},
+        {"raster5", 16, 16, 32768, FT_PIXEL_MODE_GRAY, 0},
+        {"raster5", 16, 16, -32767, FT_PIXEL_MODE_GRAY, 0},
+        {"raster5", 16, 16, -32768, FT_PIXEL_MODE_GRAY, FT_Err_Raster_Overflow},
+        {"raster5", 16, 16, 4, FT_PIXEL_MODE_GRAY, FT_Err_Invalid_Argument},
+        {"raster5", 16, 16, 0, FT_PIXEL_MODE_GRAY, FT_Err_Invalid_Argument},
+        {"raster5", 16, 16, 2, FT_PIXEL_MODE_MONO, 0},
+        {"raster5", 16, 16, 40000, FT_PIXEL_MODE_MONO, FT_Err_Raster_Overflow},
+        {"raster5", 16, 16, -40000, FT_PIXEL_MODE_MONO, FT_Err_Raster_Overflow},
+        {"raster5", 16, 16, 32768, FT_PIXEL_MODE_MONO, 0},
+        {"raster5", 16, 16, -32767, FT_PIXEL_MODE_MONO, 0},
+        {"raster5", 16, 16, -32768, FT_PIXEL_MODE_MONO, FT_Err_Raster_Overflow},
+        {"raster5", 16, 16, 1, FT_PIXEL_MODE_MONO, FT_Err_Invalid_Argument},
+        {"raster5", 16, 16, 0, FT_PIXEL_MODE_MONO, FT_Err_Invalid_Argument},
+        {"raster5", 70000, 0, 4, FT_PIXEL_MODE_GRAY, 0},
+        {"raster5", 0, 20000, 4, FT_PIXEL_MODE_GRAY, 0},
+        {"raster5", 16, 0, 0, FT_PIXEL_MODE_GRAY, 0},
+        {"smooth-lcd", 16, 16, 16, FT_PIXEL_MODE_GRAY, 0},
+        {"smooth-lcd", 16, 16, -16, FT_PIXEL_MODE_GRAY, 0},
+        {"smooth-lcd", 16, 16, 0, FT_PIXEL_MODE_GRAY, FT_Err_Invalid_Argument},
+        {"smooth-lcd", 16, 16, 4, FT_PIXEL_MODE_GRAY, FT_Err_Invalid_Argument},
+        {"smooth-lcd", 16, 16, 8, FT_PIXEL_MODE_GRAY, FT_Err_Invalid_Argument},
+        {"smooth-lcd", 16, 16, -8, FT_PIXEL_MODE_GRAY, FT_Err_Invalid_Argument},
+        {"smooth-lcd", 70000, 0, 4, FT_PIXEL_MODE_GRAY, 0},
+        {"smooth-lcd", 0, 20000, 4, FT_PIXEL_MODE_GRAY, 0},
+        {"smooth-lcdv", 16, 16, 16, FT_PIXEL_MODE_GRAY, 0},
+        {"smooth-lcdv", 16, 16, -16, FT_PIXEL_MODE_GRAY, 0},
+        {"smooth-lcdv", 16, 16, 0, FT_PIXEL_MODE_GRAY, FT_Err_Invalid_Argument},
+        {"smooth-lcdv", 16, 16, 4, FT_PIXEL_MODE_GRAY, FT_Err_Invalid_Argument},
+        {"smooth-lcdv", 16, 16, 8, FT_PIXEL_MODE_GRAY, FT_Err_Invalid_Argument},
+        {"smooth-lcdv", 16, 16, -8, FT_PIXEL_MODE_GRAY, FT_Err_Invalid_Argument},
+        {"smooth-lcdv", 0, 20000, 4, FT_PIXEL_MODE_GRAY, 0},
     };
     for (const auto& entry : cases) {
+        void* module = FT_Get_Module_nid_postfix(&libraries.guest, entry.module);
+        REQUIRE(module != nullptr);
+        REQUIRE(FT_Set_Renderer_nid_postfix(&libraries.guest, module, 0, nullptr) == 0);
         OutlineData outline{};
         outline.points[0] = {0, 0};
         outline.points[1] = {static_cast<FT_Pos>(entry.width) * 64, 0};
@@ -609,7 +630,7 @@ static void TestOutlineApiPitch() {
         native.tags = outline.tags;
         native.contours = outline.contours;
         const int absPitch = entry.pitch < 0 ? -entry.pitch : entry.pitch;
-        const std::size_t bytes = static_cast<std::size_t>(absPitch ? absPitch : 1) * static_cast<std::size_t>(entry.height);
+        const std::size_t bytes = static_cast<std::size_t>(absPitch ? absPitch : 1) * static_cast<std::size_t>(entry.height ? entry.height : 1);
         std::vector<unsigned char> pixels(bytes, 0);
         FT_Bitmap bitmap{};
         bitmap.rows = static_cast<unsigned>(entry.height);
@@ -618,7 +639,10 @@ static void TestOutlineApiPitch() {
         bitmap.buffer = pixels.data();
         bitmap.num_grays = 256;
         bitmap.pixel_mode = static_cast<unsigned char>(entry.pixelMode);
-        REQUIRE(FT_Outline_Get_Bitmap(libraries.guest.host, &native, &bitmap) == entry.expected);
+        const FT_Error error = FT_Outline_Get_Bitmap(libraries.guest.host, &native, &bitmap);
+        if (error != entry.expected)
+            std::fprintf(stderr, "pitch case %s %dx%d pitch=%d got=%d want=%d\n", entry.module, entry.width, entry.height, entry.pitch, error, entry.expected);
+        REQUIRE(error == entry.expected);
     }
 }
 
