@@ -1615,11 +1615,15 @@ std::string computeEntryName() {
 }
 
 void verifyNeutralSwitchesKeepKey(const std::filesystem::path& self) {
-    clearEnvironment("APS5_TRACE_SPECIALIZATION_VARIANTS");
+    constexpr const char* switches[] = {"APS5_TRACE_SPECIALIZATION_VARIANTS", "APS5_VERIFY_MASKED_RESULT_MEMO", "APS5_NO_MASKED_RESULT_MEMO"};
+    for (const char* name : switches) {
+        clearEnvironment(name);
+        require(std::getenv(name) == nullptr, std::string("could not clear ") + name);
+    }
     const auto command = "--entry-name " + computeEntryName();
-    for (const char* name : {"APS5_TRACE_SPECIALIZATION_VARIANTS", "APS5_VERIFY_MASKED_RESULT_MEMO", "APS5_NO_MASKED_RESULT_MEMO"}) {
-        if (std::getenv(name) != nullptr) continue;
+    for (const char* name : switches) {
         setEnvironment(name, "1");
+        require(std::getenv(name) != nullptr, std::string("could not set ") + name);
         const auto status = RunSelf(self, command.c_str());
         clearEnvironment(name);
         require(status == 0, std::string(name) + "=1 changed the shader disk-cache key");
@@ -3348,7 +3352,11 @@ int main(int argc, char** argv) {
         if (argc == 3 && std::string_view(argv[1]) == "--specialized-switch") return runSwitchedSpecialized(argv[2]);
         if (argc == 2 && std::string_view(argv[1]).starts_with("--load-plan")) return runPlanLoadingProcess(argv[1]);
         if (argc == 3 && std::string_view(argv[1]) == "--entry-name") return computeEntryName() == argv[2] ? 0 : 1;
-        verifyNeutralSwitchesKeepKey(ArgumentPath(argv, 0));
+        if (argc == 2 && std::string_view(argv[1]) == "--neutral-switches") {
+            verifyNeutralSwitchesKeepKey(ArgumentPath(argv, 0));
+            return 0;
+        }
+        require(RunSelf(ArgumentPath(argv, 0), "--neutral-switches") == 0, "the neutral switch check failed");
         verifySpecializationConstantNames();
         const auto directory = std::filesystem::temp_directory_path() / ("aps5-shader-disk-cache-test-" + std::to_string(std::random_device{}()));
         std::filesystem::remove_all(directory);
