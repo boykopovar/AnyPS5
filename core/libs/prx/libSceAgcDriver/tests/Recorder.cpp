@@ -8421,26 +8421,47 @@ void keptInputMirrorTests(const Device& device) {
     constexpr std::size_t indexBytes = block;
     const auto indexAt = address + 2 * block;
     auto* indices = reinterpret_cast<std::uint32_t*>(indexAt);
-    for (std::uint32_t i = 0; i < indexBytes / sizeof(std::uint32_t); ++i) indices[i] = i % 1000u;
+    for (std::uint32_t i = 0; i < indexBytes / sizeof(std::uint32_t); ++i) indices[i] = 10u + i % 1000u;
     indices[100] = 5000u;
     const auto drawIndices = [&] { return CopyDrawInput(context, &cache, indexAt, indexBytes, 4, Use::Index32); };
     auto indexFirst = drawIndices();
     Require(!indexFirst.reused, "the first index copy was reused");
-    KeepDrawInput(&cache, indexAt, indexFirst, Use::Index32, 5000u, 0u);
+    KeepDrawInput(&cache, indexAt, indexFirst, Use::Index32, 5000u, 10u);
     indexFirst.buffer.reset();
     const auto indexMirrored = drawIndices();
-    Require(indexMirrored.reused && !indexMirrored.buffer->Mapped() && indexMirrored.derived == 5000u, "a reused index input was not mirrored with its highest index");
+    Require(indexMirrored.reused && !indexMirrored.buffer->Mapped() && indexMirrored.derived == 5000u && indexMirrored.lowest == 10u, "a reused index input was not mirrored with its index range");
     settle();
-    indices[100] = 7u;
-    indices[200] = 0u;
+    indices[100] = 17u;
+    indices[200] = 3u;
     indices[300] = 9000u;
     const auto indexRefreshed = drawIndices();
-    Require(indexRefreshed.reused && indexRefreshed.buffer == indexMirrored.buffer && indexRefreshed.derived == 9000u && indexRefreshed.lowest == 0u, "a refreshed index input kept its old highest index");
+    Require(indexRefreshed.reused && indexRefreshed.buffer == indexMirrored.buffer && indexRefreshed.derived == 9000u && indexRefreshed.lowest == 3u, "a refreshed index input kept its old index range");
     Require(drawInputHolds(context, cache, indexRefreshed.buffer, indexAt, indexBytes), "a refreshed index mirror does not hold the guest indices");
     settle();
     indices[300] = 1u;
     const auto indexLowered = drawIndices();
-    Require(indexLowered.reused && indexLowered.derived == 999u, "a refreshed index input did not lower its highest index when the highest one was overwritten");
+    Require(indexLowered.reused && indexLowered.derived == 1009u, "a refreshed index input did not lower its highest index when the highest one was overwritten");
+    settle();
+
+    constexpr std::size_t restartBytes = block;
+    const auto restartAt = address + 3 * block;
+    auto* shorts = reinterpret_cast<std::uint16_t*>(restartAt);
+    for (std::uint32_t i = 0; i < restartBytes / sizeof(std::uint16_t); ++i) shorts[i] = static_cast<std::uint16_t>(20u + i % 500u);
+    shorts[50] = 0xffffu;
+    const auto drawRestart = [&] { return CopyDrawInput(context, &cache, restartAt, restartBytes, 2, Use::Index16Restart); };
+    auto restartFirst = drawRestart();
+    Require(!restartFirst.reused, "the first restart index copy was reused");
+    KeepDrawInput(&cache, restartAt, restartFirst, Use::Index16Restart, 520u, 20u);
+    restartFirst.buffer.reset();
+    const auto restartMirrored = drawRestart();
+    Require(restartMirrored.reused && !restartMirrored.buffer->Mapped() && restartMirrored.derived == 520u, "a reused restart index input was not mirrored with its index range");
+    settle();
+    shorts[60] = 0xffffu;
+    shorts[70] = 700u;
+    shorts[80] = 5u;
+    const auto restartRefreshed = drawRestart();
+    Require(restartRefreshed.reused && restartRefreshed.buffer == restartMirrored.buffer && restartRefreshed.derived == 701u && restartRefreshed.lowest == 5u, "a refreshed restart index input has the wrong index range (the restart value counted, or the old range kept)");
+    Require(drawInputHolds(context, cache, restartRefreshed.buffer, restartAt, restartBytes), "a refreshed restart index mirror does not hold the guest indices");
     settle();
 }
 
@@ -22610,8 +22631,8 @@ int main(int argc, char** argv) {
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--kept-input-mirrors-only") {
-            if (!Recorder::KeepInputMirrors() || !Recorder::DrawInputMirrors()) {
-                std::cout << "skipped, APS5_KEEP_INPUT_MIRRORS is not set, is not built for this platform, or mirrors are off\n";
+            if (!Recorder::KeepInputMirrors() || !Recorder::DrawInputMirrors() || DrawPipelineEnabled()) {
+                std::cout << "skipped, APS5_KEEP_INPUT_MIRRORS is not set, is not built for this platform, mirrors are off or APS5_DRAW_PIPELINE is set\n";
                 return 77;
             }
             if (!device.GetContext().HostMemoryType(~0u)) {

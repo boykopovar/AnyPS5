@@ -265,7 +265,7 @@ public:
     static constexpr std::size_t DrawInputMirrorBudget = std::size_t{512} << 20u;
     static bool DrawInputMirrors();
     static bool KeepInputMirrors();
-    enum class MirrorDrop : std::uint8_t { Registry = 0, Remap, Changed, Replaced, GrownWindow, Budget, Owned, NotSole, Count };
+    enum class MirrorDrop : std::uint8_t { Registry = 0, Remap, Changed, Replaced, GrownWindow, Budget, Owned, NotSole, Failed, Count };
     struct InputMirrorCounts {
         std::uint64_t made = 0;
         std::uint64_t madeBytes = 0;

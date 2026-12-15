@@ -1049,13 +1049,13 @@ DrawProfile& Profile() {
     return profile;
 }
 
-// Adds one draw's phases to the totals and prints the [draws] and [rescache] lines every 10 s.
 void reportInputMirrors() {
+    if (!Recorder::KeepInputMirrors()) return;
     static Recorder::InputMirrorCounts seen{};
     const auto now = Recorder::InputMirrorTotals();
     const auto delta = [](std::uint64_t current, std::uint64_t previous) { return static_cast<unsigned long long>(current - previous); };
     char line[512];
-    int n = std::snprintf(line, sizeof(line), "[draw] input mirrors (10 s)%s: made %llu (%.1f MiB), refused %llu, refreshed %llu in %llu spans (%.1f MiB), unchanged after a store %llu; dropped:", Recorder::KeepInputMirrors() ? "" : " (kept across stores off)", delta(now.made, seen.made), static_cast<double>(now.madeBytes - seen.madeBytes) / 1048576.0, delta(now.refused, seen.refused), delta(now.refreshed, seen.refreshed), delta(now.refreshedSpans, seen.refreshedSpans), static_cast<double>(now.refreshedBytes - seen.refreshedBytes) / 1048576.0, delta(now.unchangedRefreshes, seen.unchangedRefreshes));
+    int n = std::snprintf(line, sizeof(line), "[draw] input mirrors (10 s): made %llu (%.1f MiB), refused %llu, refreshed %llu in %llu spans (%.1f MiB), unchanged after a store %llu; dropped:", delta(now.made, seen.made), static_cast<double>(now.madeBytes - seen.madeBytes) / 1048576.0, delta(now.refused, seen.refused), delta(now.refreshed, seen.refreshed), delta(now.refreshedSpans, seen.refreshedSpans), static_cast<double>(now.refreshedBytes - seen.refreshedBytes) / 1048576.0, delta(now.unchangedRefreshes, seen.unchangedRefreshes));
     for (std::size_t i = 0; i < now.drops.size() && n > 0 && static_cast<std::size_t>(n) < sizeof(line); ++i) {
         n += std::snprintf(line + n, sizeof(line) - static_cast<std::size_t>(n), "%s %s %llu", i == 0 ? "" : ",", Recorder::MirrorDropName(static_cast<Recorder::MirrorDrop>(i)), delta(now.drops[i], seen.drops[i]));
     }
@@ -1063,6 +1063,7 @@ void reportInputMirrors() {
     seen = now;
 }
 
+// Adds one draw's phases to the totals and prints the [draws] and [rescache] lines every 10 s.
 void reportDraw(const std::array<double, PhaseCount>& us, const ShaderResources::BuildTiming* built, const DrawOutcome& outcome) {
     auto& profile = Profile();
     std::lock_guard lock(profile.mutex);

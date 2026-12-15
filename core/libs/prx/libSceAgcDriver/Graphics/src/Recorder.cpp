@@ -4202,7 +4202,7 @@ InputMirrorCounters& MirrorCounters() {
     return counters;
 }
 
-constexpr std::array<const char*, static_cast<std::size_t>(Recorder::MirrorDrop::Count)> MirrorDropNames{"registry", "remap", "changed", "replaced", "grown window", "budget", "owned", "not sole"};
+constexpr std::array<const char*, static_cast<std::size_t>(Recorder::MirrorDrop::Count)> MirrorDropNames{"registry", "remap", "changed", "replaced", "grown window", "budget", "owned", "not sole", "failed"};
 
 struct SnapshotRefreshScratch {
     std::vector<std::uint64_t> generations;
@@ -4380,6 +4380,8 @@ bool Recorder::refreshDrawInput(std::map<DrawSnapshotKey, DrawSnapshot>::iterato
     auto& snapshot = entry->second;
     const auto host = snapshot.buffer->Bytes();
     if (held >= guestBytes || host.size() < guestBytes) return false;
+    GuestMemory::GuardRead(address + held, guestBytes - held);
+    GuestMemory::FlushGpuWrites(address + held, guestBytes - held);
     const auto& found = DifferingSnapshotSpans(host.subspan(held, guestBytes - held), address + held, snapshot.generation);
     std::vector<std::pair<std::size_t, std::size_t>> differing(found.begin(), found.end());
     auto& counters = MirrorCounters();
@@ -4395,7 +4397,12 @@ bool Recorder::refreshDrawInput(std::map<DrawSnapshotKey, DrawSnapshot>::iterato
         offset += held;
         GuestMemory::CopyGuestBytes(host.data() + offset, reinterpret_cast<const void*>(address + offset), length);
     }
-    patchDrawInputMirror(snapshot, differing);
+    try {
+        patchDrawInputMirror(snapshot, differing);
+    } catch (...) {
+        dropDrawInputMirror(entry, MirrorDrop::Failed);
+        throw;
+    }
     if (use != SnapshotUse::Vertex) {
         const bool restart = use == SnapshotUse::Index16Restart || use == SnapshotUse::Index32Restart;
         const std::uint32_t indexSize = use == SnapshotUse::Index16 || use == SnapshotUse::Index16Restart ? 2u : 4u;
@@ -4488,8 +4495,16 @@ std::shared_ptr<Buffer> Recorder::ReusableDrawSnapshot(std::uint64_t address, st
         GuestMemory::Read(address + start, found->second.buffer->Bytes().subspan(start, found->second.from - start), 1);
         const std::array<std::pair<std::size_t, std::size_t>, 1> filled{{{start, found->second.from - start}}};
         found->second.from = start;
-        if (generation != 0 && KeepInputMirrors() && found->second.mirror != nullptr) patchDrawInputMirror(found->second, filled);
-        else dropDrawInputMirror(found, MirrorDrop::GrownWindow);
+        if (generation != 0 && KeepInputMirrors() && found->second.mirror != nullptr) {
+            try {
+                patchDrawInputMirror(found->second, filled);
+            } catch (...) {
+                dropDrawInputMirror(found, MirrorDrop::Failed);
+                throw;
+            }
+        } else {
+            dropDrawInputMirror(found, MirrorDrop::GrownWindow);
+        }
     }
     auto& recency = drawSnapshotPools[SnapshotPool(use)].recency;
     recency.splice(recency.end(), recency, found->second.recent);
