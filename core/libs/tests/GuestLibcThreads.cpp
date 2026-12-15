@@ -730,8 +730,9 @@ static void WriteWatchedNullHandle() {
 }
 #endif
 
-static void RunThrdAbortChild(const char* probe, const char* variant) {
-    if (freopen_nid_postfix(probe, "w", __stderrp_nid_postfix) != __stderrp_nid_postfix) std::exit(2);
+static void RunThrdAbortChild(const char* probeDirectory, const char* variant) {
+    AddPathAlias_nid_no_patch("/guest-thrd-abort", probeDirectory);
+    if (freopen_nid_postfix("/guest-thrd-abort/probe.txt", "w", __stderrp_nid_postfix) != __stderrp_nid_postfix) std::exit(2);
     _Thrd_abort_nid_postfix(std::string_view(variant) == "null" ? nullptr : "message");
 }
 
@@ -770,9 +771,11 @@ static bool Aborted(int status) {
 
 static void CheckThrdAbort(const char* executable) {
     const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
-    const std::filesystem::path probe = std::filesystem::temp_directory_path() /
-        ("anyps5-thrd-abort-" + std::to_string(stamp) + ".txt");
-    const std::string path = probe.string();
+    const std::filesystem::path probeDirectory = std::filesystem::temp_directory_path() /
+        ("anyps5-thrd-abort-" + std::to_string(stamp));
+    Require(std::filesystem::create_directory(probeDirectory));
+    const std::filesystem::path probe = probeDirectory / "probe.txt";
+    const std::string path = probeDirectory.string();
     auto content = [&probe] {
         std::ifstream stream(probe, std::ios::binary);
         std::string text{std::istreambuf_iterator<char>(stream), std::istreambuf_iterator<char>()};
@@ -783,7 +786,7 @@ static void CheckThrdAbort(const char* executable) {
     Require(content().starts_with("message\n"));
     Require(Aborted(SpawnSelf(executable, "--thrd-abort-child", path.c_str(), "null")));
     Require(content().starts_with("\n"));
-    Require(std::filesystem::remove(probe));
+    Require(std::filesystem::remove_all(probeDirectory));
 }
 
 int main(int argc, char** argv) {
