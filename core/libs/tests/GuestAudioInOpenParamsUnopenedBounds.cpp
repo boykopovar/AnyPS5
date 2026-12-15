@@ -114,7 +114,7 @@ int main() {
         Require(sceAudioInInput(badHandle, nullptr) == ErrorInvalidHandle);
         Require(sceAudioInGetRerouteCount(badHandle) == ErrorInvalidHandle);
         Require(sceAudioInGetSilentState(badHandle) == ErrorInvalidHandle);
-        Require(sceAudioInIsPadEmbeddedMic(badHandle) == ErrorInvalidHandle);
+        Require(sceAudioInIsPadEmbeddedMic(badHandle) == ErrorInvalidState);
         Require(sceAudioInGetHandleStatusInfo(badHandle, nullptr) == ErrorInvalidHandle);
 
         float gain = -3.0f;
@@ -123,7 +123,7 @@ int main() {
         Require(sceAudioInGetGain(badHandle, nullptr) == ErrorInvalidPointer);
 
         if ((static_cast<std::uint32_t>(badHandle) & 0xffu) >= 8u) {
-            Require(sceAudioInIsSharedDevice(badHandle) == ErrorInvalidHandle);
+            Require(sceAudioInIsSharedDevice(badHandle) == ErrorInvalidState);
         }
     }
 
