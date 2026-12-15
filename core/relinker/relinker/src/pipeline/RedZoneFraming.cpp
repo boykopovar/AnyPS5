@@ -2,6 +2,7 @@
 #include <relinker/analysis/UnusedNidFilter/EhFrameReader.hpp>
 #include <io/BufferUtils.hpp>
 #include <algorithm>
+#include <cstdlib>
 #include <iterator>
 #include <limits>
 #include <sstream>
@@ -23,7 +24,7 @@ std::vector<Codegen::RedZoneDisplacement> FrameImageRedZone(std::vector<std::uin
     }
     Codegen::RedZoneFrameReport report;
     std::vector<Codegen::RedZoneDisplacement> displacements;
-    auto framed = Codegen::FrameRedZoneFunctions(bytes, codeSegments, functions, trampolines, report, displacements, tables);
+    auto framed = Codegen::FrameRedZoneFunctions(bytes, codeSegments, functions, trampolines, report, displacements, tables, std::getenv("APS5_RELINK_RELOCATE_RED_ZONE") != nullptr);
     for (const auto& moved : displacements) {
         if (moved.Offset > bytes.size() || moved.Bytes.size() > bytes.size() - moved.Offset)
             throw Domain::RelinkerException("Red-zone displacement exceeds source image", moved.Offset);
@@ -36,7 +37,9 @@ std::vector<Codegen::RedZoneDisplacement> FrameImageRedZone(std::vector<std::uin
     { std::ostringstream text; text << "Red-zone framing: " << report.Functions << " functions, " << report.RedZoneFunctions << " leaf functions keep values below RSP, " << report.Framed << " framed (" << report.FramedWithoutFramePointer << " without a frame pointer, " << report.MovedOperands << " rsp operands moved, " << report.StubbedOperands << " in " << report.OperandStubs << " operand stubs; " << report.Exits << " exits) in " << label << '\n'; message(text.str()); }
     if (report.FramedByCall != 0) { std::ostringstream text; text << "Red-zone framing: " << report.FramedByCall << " leaves without pushes framed through their entry, as their exits were too short to patch, in " << label << '\n'; message(text.str()); }
     if (report.WidenedPrologues != 0 || report.WidenedExits != 0) { std::ostringstream text; text << "Red-zone framing: " << report.WidenedPrologues << " prologues widened over the instructions after them and " << report.WidenedExits << " exits over the instructions before them, as they were shorter than a jump (" << report.WidenedOperands << " rsp operands moved into their stubs) in " << label << '\n'; message(text.str()); }
+    if (report.Relocated != 0) { std::ostringstream text; text << "Red-zone framing: " << report.Relocated << " leaves the in-place framing refused relocated whole into framed stubs (" << report.RelocatedOperands << " rsp operands moved) in " << label << '\n'; message(text.str()); }
     for (const auto& [reason, count] : report.Skipped) { std::ostringstream text; text << "Red-zone framing: skipped " << count << ": " << reason << " in " << label << '\n'; message(text.str()); }
+    for (const auto& [reason, count] : report.NotRelocated) { std::ostringstream text; text << "Red-zone framing: not relocated " << count << ": " << reason << " in " << label << '\n'; message(text.str()); }
     trampolines.insert(trampolines.end(), std::make_move_iterator(framed.begin()), std::make_move_iterator(framed.end()));
     return displacements;
 }
