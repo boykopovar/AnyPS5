@@ -50,11 +50,15 @@ void APS5_VABI SSL_SESSION_free_nid_postfix(LibreSslSession* session) {
     free_nid_postfix(session);
 }
 
+void LibreSslClearSession_nid_no_patch(LibreSslSsl* ssl) {
+    SSL_SESSION_free_nid_postfix(static_cast<LibreSslSession*>(ssl->session));
+    ssl->session = nullptr;
+}
+
 int APS5_VABI SSL_set_session_nid_postfix(LibreSslSsl* ssl, LibreSslSession* session) {
     if (!ssl) APS5_INVALID_ARG_EX;
     if (!session) {
-        SSL_SESSION_free_nid_postfix(static_cast<LibreSslSession*>(ssl->session));
-        ssl->session = nullptr;
+        LibreSslClearSession_nid_no_patch(ssl);
         return 1;
     }
     std::atomic_ref<std::int32_t>(session->references).fetch_add(1);
