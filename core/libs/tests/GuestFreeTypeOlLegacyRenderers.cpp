@@ -532,7 +532,8 @@ static void TestRaster5SpanEdges() {
     Libraries libraries;
     sceFreeTypeOlFtaAddModuleRaster5_nid_no_patch(&libraries.guest);
     FT_Renderer renderer = Renderer(libraries.guest.host, "raster5");
-    constexpr int extreme = 0x7FFFFFFF;
+    const long long extreme = static_cast<long long>(std::numeric_limits<FT_Pos>::max());
+    const long long least = static_cast<long long>(std::numeric_limits<FT_Pos>::min());
     const struct {
         long long xMin;
         long long xMax;
@@ -541,8 +542,11 @@ static void TestRaster5SpanEdges() {
         {-64, extreme - 64, FT_Err_Invalid_Argument},
         {-1, extreme - 1, FT_Err_Raster_Overflow},
         {-65, extreme - 64, FT_Err_Invalid_Argument},
-        {-0x7FFFFFFF, 0x7FFFFFFF, FT_Err_Raster_Overflow},
-        {0, 0x7FFFFFFF, FT_Err_Raster_Overflow},
+        {least, extreme, FT_Err_Raster_Overflow},
+        {0, extreme, FT_Err_Raster_Overflow},
+        {least, extreme - 63, FT_Err_Invalid_Argument},
+        {0, 64 * 16384, FT_Err_Raster_Overflow},
+        {0, 64 * 16383, 0},
     };
     for (const auto& entry : cases) {
         OutlineData outline{};
@@ -604,13 +608,18 @@ static void TestOutlineApiLimits() {
     const struct {
         int width;
         int height;
+        unsigned long pixelMode;
         FT_Error expected;
     } cases[] = {
-        {16384, 2, FT_Err_Raster_Overflow},
-        {8, 20000, FT_Err_Raster_Overflow},
-        {65535, 2, FT_Err_Raster_Overflow},
-        {65536, 2, FT_Err_Invalid_Argument},
-        {16383, 2, 0},
+        {16384, 2, FT_PIXEL_MODE_GRAY, FT_Err_Raster_Overflow},
+        {8, 20000, FT_PIXEL_MODE_GRAY, FT_Err_Raster_Overflow},
+        {65535, 2, FT_PIXEL_MODE_GRAY, FT_Err_Raster_Overflow},
+        {65536, 2, FT_PIXEL_MODE_GRAY, FT_Err_Invalid_Argument},
+        {16383, 2, FT_PIXEL_MODE_GRAY, 0},
+        {32767, 2, FT_PIXEL_MODE_MONO, 0},
+        {32768, 2, FT_PIXEL_MODE_MONO, FT_Err_Raster_Overflow},
+        {65535, 2, FT_PIXEL_MODE_MONO, FT_Err_Raster_Overflow},
+        {65536, 2, FT_PIXEL_MODE_MONO, FT_Err_Invalid_Argument},
     };
     for (const auto& entry : cases) {
         OutlineData outline{};
@@ -627,7 +636,7 @@ static void TestOutlineApiLimits() {
         native.points = outline.points;
         native.tags = outline.tags;
         native.contours = outline.contours;
-        const int pitch = ((entry.width + 3) / 4) * 4;
+        const int pitch = entry.pixelMode == FT_PIXEL_MODE_MONO ? ((entry.width + 15) >> 4) << 1 : ((entry.width + 3) / 4) * 4;
         std::vector<unsigned char> pixels(static_cast<std::size_t>(pitch) * static_cast<std::size_t>(entry.height), 0);
         FT_Bitmap bitmap{};
         bitmap.rows = static_cast<unsigned>(entry.height);
@@ -635,7 +644,7 @@ static void TestOutlineApiLimits() {
         bitmap.pitch = pitch;
         bitmap.buffer = pixels.data();
         bitmap.num_grays = 256;
-        bitmap.pixel_mode = FT_PIXEL_MODE_GRAY;
+        bitmap.pixel_mode = static_cast<unsigned char>(entry.pixelMode);
         REQUIRE(FT_Outline_Get_Bitmap(libraries.guest.host, &native, &bitmap) == entry.expected);
     }
 }
