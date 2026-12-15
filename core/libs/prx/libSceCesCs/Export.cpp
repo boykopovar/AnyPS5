@@ -714,10 +714,9 @@ bool isSjisSingle(uint8_t byte) {
     return byte < 0x80 || (byte >= 0xA1 && byte <= 0xDF);
 }
 
-const void* contextProfile(const void* context) {
-    const void* profile = nullptr;
-    std::memcpy(&profile, context, sizeof(profile));
-    return profile;
+bool contextProfile(const void* context, const void*& profile) {
+    profile = nullptr;
+    return CesGuest::CopyIn(&profile, context, sizeof(profile));
 }
 
 constexpr uint8_t EUC_KR_TAG[8] = {'E', 'U', 'C', 'K', 'R', '9', '4', 0};
@@ -802,7 +801,8 @@ int encodeMbcs(const void* profile, uint32_t code, uint8_t* mbcs, uint32_t& leng
 
 int setContextReplacement(void* context, uint32_t value, uint8_t kind) {
     if (!context) return CES_ERROR_INVALID_PARAMETER;
-    const void* profile = contextProfile(context);
+    const void* profile = nullptr;
+    if (!contextProfile(context, profile)) return CES_ERROR_INVALID_PARAMETER;
     if (!isMbcs(profile)) return CES_ERROR_INVALID_PARAMETER;
     if (kind == 1 && (value > 0xFFFF || (value > 0xFF && (value >> 8) < 0x80))) return CES_ERROR_ILLEGAL_CODE;
     if (kind == 2 && value != 0) {
@@ -1349,13 +1349,28 @@ uint32_t encodeUtf16(uint32_t code, uint16_t* utf16) {
     return 2;
 }
 
+constexpr uint32_t SourceWindow = 6;
+
+template<typename Unit>
+bool copyGuestSourceWindow(const Unit* source, uint32_t sourceMax, Unit* window, uint32_t& copied) {
+    const uint32_t wanted = std::min(sourceMax, SourceWindow);
+    copied = wanted;
+    if (!CesGuest::CopyIn(window, source, copied * sizeof(Unit))) {
+        const auto address = reinterpret_cast<std::uintptr_t>(source);
+        copied = std::min<uint32_t>(wanted, static_cast<uint32_t>((0x1000 - address % 0x1000) / sizeof(Unit)));
+        if (copied == 0 || !CesGuest::CopyIn(window, source, copied * sizeof(Unit))) return false;
+    }
+    return true;
+}
+
 template<typename Source, typename Target, typename Decode, typename Encode>
 int convertString(const void* context, const Source* source, uint32_t sourceMax, uint32_t* sourceLen, Target* target, uint32_t targetMax, uint32_t* targetLen, bool counting, Decode decode, Encode encode, bool allowEmptyContext = false) {
-    if (sourceLen) *sourceLen = 0;
-    if (targetLen) *targetLen = 0;
-    if (target && targetMax > 0) target[0] = 0;
+    if (sourceLen && !CesGuest::Store(sourceLen, uint32_t{0})) return CES_ERROR_INVALID_DST_BUFFER;
+    if (targetLen && !CesGuest::Store(targetLen, uint32_t{0})) return CES_ERROR_INVALID_DST_BUFFER;
+    if (target && targetMax > 0 && !CesGuest::Store(target, Target{0})) return CES_ERROR_INVALID_DST_BUFFER;
     if (!context) return CES_ERROR_INVALID_PARAMETER;
-    const void* profile = contextProfile(context);
+    const void* profile = nullptr;
+    if (!contextProfile(context, profile)) return CES_ERROR_INVALID_PARAMETER;
     if (allowEmptyContext && !profile && source && target && targetMax > 0) return 0;
     if (!isMbcs(profile)) return CES_ERROR_INVALID_PARAMETER;
     if (!source) return CES_ERROR_INVALID_SRC_BUFFER;
@@ -1363,11 +1378,21 @@ int convertString(const void* context, const Source* source, uint32_t sourceMax,
     uint32_t read = 0;
     uint32_t written = 0;
     int result = 0;
-    while ((sourceMax == 0 || read < sourceMax) && source[read] != 0) {
+    while (sourceMax == 0 || read < sourceMax) {
+        const uint32_t available = sourceMax == 0 ? UINT32_MAX - read : sourceMax - read;
+        const uint32_t wanted = std::min(available, SourceWindow);
+        Source window[SourceWindow]{};
+        uint32_t copied = 0;
+        if (!copyGuestSourceWindow(source + read, available, window, copied)) {
+            result = CES_ERROR_INVALID_SRC_BUFFER;
+            break;
+        }
+        if (window[0] == 0) break;
         uint32_t length = 0;
         uint32_t code = 0;
-        const uint32_t available = sourceMax == 0 ? UINT32_MAX - read : sourceMax - read;
-        if ((result = decode(profile, source + read, available, length, code)) != 0) break;
+        result = decode(profile, window, copied, length, code);
+        if (result == CES_ERROR_SRC_BUFFER_END && copied < wanted) result = CES_ERROR_INVALID_SRC_BUFFER;
+        if (result != 0) break;
         Target encoded[4];
         uint32_t size = 0;
         if ((result = encode(profile, code, encoded, size)) != 0) break;
@@ -1376,29 +1401,26 @@ int convertString(const void* context, const Source* source, uint32_t sourceMax,
                 result = CES_ERROR_DST_BUFFER_END;
                 break;
             }
-            std::memcpy(target + written, encoded, size * sizeof(Target));
+            if (!CesGuest::CopyOut(target + written, encoded, size * sizeof(Target))) {
+                result = CES_ERROR_INVALID_DST_BUFFER;
+                break;
+            }
         }
         read += length;
         written += size;
     }
-    if (!counting && written < targetMax) target[written] = 0;
-    if (sourceLen) *sourceLen = read;
-    if (targetLen) *targetLen = written;
+    if (!counting && written < targetMax && !CesGuest::Store(target + written, Target{0})) result = CES_ERROR_INVALID_DST_BUFFER;
+    if (sourceLen && !CesGuest::Store(sourceLen, read)) return CES_ERROR_INVALID_DST_BUFFER;
+    if (targetLen && !CesGuest::Store(targetLen, written)) return CES_ERROR_INVALID_DST_BUFFER;
     return result;
 }
-
-constexpr uint32_t SourceWindow = 6;
 
 template<typename Unit, typename Decode>
 int decodeGuestSource(const Unit* source, uint32_t sourceMax, uint32_t& length, uint32_t& code, Decode decode) {
     Unit window[SourceWindow]{};
+    uint32_t copied = 0;
+    if (!copyGuestSourceWindow(source, sourceMax, window, copied)) return CES_ERROR_INVALID_SRC_BUFFER;
     const uint32_t wanted = std::min(sourceMax, SourceWindow);
-    uint32_t copied = wanted;
-    if (!CesGuest::CopyIn(window, source, copied * sizeof(Unit))) {
-        const auto address = reinterpret_cast<std::uintptr_t>(source);
-        copied = std::min<uint32_t>(wanted, static_cast<uint32_t>((0x1000 - address % 0x1000) / sizeof(Unit)));
-        if (copied == 0 || !CesGuest::CopyIn(window, source, copied * sizeof(Unit))) return CES_ERROR_INVALID_SRC_BUFFER;
-    }
     const int result = decode(window, copied, length, code);
     return result == CES_ERROR_SRC_BUFFER_END && copied < wanted ? CES_ERROR_INVALID_SRC_BUFFER : result;
 }
@@ -1586,30 +1608,43 @@ int encodeIso2022(const void* profile, Iso2022State& state, uint32_t code, uint8
 template<typename Source, typename Decode>
 int toIso2022(const void* context, const Source* source, uint32_t sourceMax, uint32_t* sourceLen, uint8_t* iso, uint32_t isoMax, uint32_t* isoLen, Decode decode) {
     if (!context) return CES_ERROR_INVALID_PARAMETER;
-    const void* profile = contextProfile(context);
+    const void* profile = nullptr;
+    if (!contextProfile(context, profile)) return CES_ERROR_INVALID_PARAMETER;
     if (!isIso2022(profile)) return CES_ERROR_INVALID_PARAMETER;
     if (!source) return CES_ERROR_INVALID_SRC_BUFFER;
     Iso2022State state = iso2022Start(profile);
     uint32_t read = 0;
     uint32_t written = 0;
     const auto fail = [&](int result) {
-        if (sourceLen) *sourceLen = read;
-        if (isoLen) *isoLen = written;
+        if (sourceLen && !CesGuest::Store(sourceLen, read)) return static_cast<int>(CES_ERROR_INVALID_DST_BUFFER);
+        if (isoLen && !CesGuest::Store(isoLen, written)) return static_cast<int>(CES_ERROR_INVALID_DST_BUFFER);
         return result;
     };
     const auto emit = [&](const uint8_t* encoded, uint32_t size) {
         if (iso) {
             if (written + size > isoMax) return CES_ERROR_DST_BUFFER_END;
-            std::memcpy(iso + written, encoded, size);
+            if (!CesGuest::CopyOut(iso + written, encoded, size)) return CES_ERROR_INVALID_DST_BUFFER;
         }
         written += size;
         return 0;
     };
-    while (read < sourceMax && source[read] != 0) {
+    while (read < sourceMax) {
+        const uint32_t available = sourceMax - read;
+        const uint32_t wanted = std::min(available, SourceWindow);
+        Source window[SourceWindow]{};
+        uint32_t copied = 0;
+        if (!copyGuestSourceWindow(source + read, available, window, copied)) return fail(CES_ERROR_INVALID_SRC_BUFFER);
+        if (window[0] == 0) break;
         uint32_t length = 0;
         uint32_t code = 0;
-        if (const int result = decode(source + read, sourceMax - read, length, code); result != 0) return fail(result == CES_ERROR_INVALID_ENCODE && code >= 0xD800 && code <= 0xDFFF ? CES_ERROR_ILLEGAL_CODE : result);
-        if (code == 0x1B) return fail(read + length < sourceMax && source[read + length] != 0 ? CES_ERROR_ILLEGAL_CODE : CES_ERROR_SRC_BUFFER_END);
+        int result = decode(window, copied, length, code);
+        if (result == CES_ERROR_SRC_BUFFER_END && copied < wanted) result = CES_ERROR_INVALID_SRC_BUFFER;
+        if (result != 0) return fail(result == CES_ERROR_INVALID_ENCODE && code >= 0xD800 && code <= 0xDFFF ? CES_ERROR_ILLEGAL_CODE : result);
+        if (code == 0x1B) {
+            if (read + length >= sourceMax) return fail(CES_ERROR_SRC_BUFFER_END);
+            if (length >= copied) return fail(CES_ERROR_INVALID_SRC_BUFFER);
+            return fail(window[length] != 0 ? CES_ERROR_ILLEGAL_CODE : CES_ERROR_SRC_BUFFER_END);
+        }
         uint8_t encoded[8];
         uint32_t size = 0;
         if (const int result = encodeIso2022(profile, state, code, encoded, size); result != 0) return fail(result);
@@ -1620,15 +1655,16 @@ int toIso2022(const void* context, const Source* source, uint32_t sourceMax, uin
     uint32_t tailSize = iso2022ShiftIn(state, tail);
     tailSize += iso2022Designate(state, iso2022Start(profile).set, tail + tailSize);
     if (const int result = emit(tail, tailSize); result != 0) return fail(result);
-    if (sourceLen) *sourceLen = read;
-    if (isoLen) *isoLen = written;
+    if (sourceLen && !CesGuest::Store(sourceLen, read)) return CES_ERROR_INVALID_DST_BUFFER;
+    if (isoLen && !CesGuest::Store(isoLen, written)) return CES_ERROR_INVALID_DST_BUFFER;
     return 0;
 }
 
 template<typename Target, typename Encode>
 int fromIso2022(const void* context, const uint8_t* iso, uint32_t isoMax, uint32_t* isoLen, Target* target, uint32_t targetMax, uint32_t* targetLen, Encode encode) {
     if (!context) return CES_ERROR_INVALID_PARAMETER;
-    const void* profile = contextProfile(context);
+    const void* profile = nullptr;
+    if (!contextProfile(context, profile)) return CES_ERROR_INVALID_PARAMETER;
     if (!isIso2022(profile)) return CES_ERROR_INVALID_PARAMETER;
     if (!iso) return CES_ERROR_INVALID_SRC_BUFFER;
     Iso2022State state = iso2022Start(profile);
@@ -1636,14 +1672,22 @@ int fromIso2022(const void* context, const uint8_t* iso, uint32_t isoMax, uint32
     uint32_t consumed = 0;
     uint32_t written = 0;
     const auto fail = [&](int result) {
-        if (isoLen) *isoLen = consumed;
-        if (targetLen) *targetLen = written;
+        if (isoLen && !CesGuest::Store(isoLen, consumed)) return static_cast<int>(CES_ERROR_INVALID_DST_BUFFER);
+        if (targetLen && !CesGuest::Store(targetLen, written)) return static_cast<int>(CES_ERROR_INVALID_DST_BUFFER);
         return result;
     };
-    while (read < isoMax && iso[read] != 0) {
+    while (read < isoMax) {
+        const uint32_t available = isoMax - read;
+        const uint32_t wanted = std::min(available, SourceWindow);
+        uint8_t window[SourceWindow]{};
+        uint32_t copied = 0;
+        if (!copyGuestSourceWindow(iso + read, available, window, copied)) return fail(CES_ERROR_INVALID_SRC_BUFFER);
+        if (window[0] == 0) break;
         uint32_t length = 0;
         uint32_t code = 0;
-        if (const int result = decodeIso2022(profile, state, iso + read, isoMax - read, length, code); result != 0) return fail(result);
+        int result = decodeIso2022(profile, state, window, copied, length, code);
+        if (result == CES_ERROR_SRC_BUFFER_END && copied < wanted) result = CES_ERROR_INVALID_SRC_BUFFER;
+        if (result != 0) return fail(result);
         read += length;
         if (code == ISO2022_NO_CHARACTER) continue;
         consumed = read;
@@ -1652,12 +1696,12 @@ int fromIso2022(const void* context, const uint8_t* iso, uint32_t isoMax, uint32
         if (size == 0) return fail(CES_ERROR_UNASSIGNED_CODE);
         if (target) {
             if (written + size > targetMax) return fail(CES_ERROR_DST_BUFFER_END);
-            std::memcpy(target + written, encoded, size * sizeof(Target));
+            if (!CesGuest::CopyOut(target + written, encoded, size * sizeof(Target))) return fail(CES_ERROR_INVALID_DST_BUFFER);
         }
         written += size;
     }
-    if (isoLen) *isoLen = consumed;
-    if (targetLen) *targetLen = written;
+    if (isoLen && !CesGuest::Store(isoLen, consumed)) return CES_ERROR_INVALID_DST_BUFFER;
+    if (targetLen && !CesGuest::Store(targetLen, written)) return CES_ERROR_INVALID_DST_BUFFER;
     return 0;
 }
 
@@ -2321,7 +2365,8 @@ int APS5_VABI sceCesMbcsUcsContextInit(void* context, const void* profile) {
 
 int APS5_VABI sceCesMbcsUcsContextInitCopy(void* context, const void* source) {
     if (!context || !source) return CES_ERROR_INVALID_PARAMETER;
-    const void* profile = contextProfile(source);
+    const void* profile = nullptr;
+    if (!contextProfile(source, profile)) return CES_ERROR_INVALID_PARAMETER;
     if (!CesGuest::CopyOut(context, &profile, sizeof(profile))) return CES_ERROR_INVALID_PARAMETER;
     setContextReplacementEntry(context, contextReplacement(source));
     return 0;
@@ -2360,28 +2405,26 @@ int APS5_VABI sceCesGbUcsProfileSetSbcs(void* p, const void* sbcs) {
 }
 
 int APS5_VABI sceCesIso2022JpUcsProfileSetSbcs(void* p, const void* sbcs) {
-    const int savedErrno = errno;
-    if (!p || !sbcs || !isIso2022(p)) {
-        errno = savedErrno;
-        return CES_ERROR_INVALID_PROFILE;
-    }
+    if (!p || !sbcs) return CES_ERROR_INVALID_PROFILE;
+    uint8_t tag[8]{};
+    const int readErrno = errno;
+    const bool tagCopied = GuestCopyIn_nid_no_patch(tag, p, sizeof(tag));
+    errno = readErrno;
+    if (!tagCopied || !isIso2022(tag)) return CES_ERROR_INVALID_PROFILE;
     const std::initializer_list<const uint8_t*> accepted = {
         singleByteProfile(SingleByte::Ascii),
         singleByteProfile(SingleByte::JisX0201Roman),
         singleByteProfile(SingleByte::JisX0201)
     };
     if (std::find(accepted.begin(), accepted.end(), static_cast<const uint8_t*>(sbcs)) == accepted.end()) {
-        errno = savedErrno;
         return CES_ERROR_INVALID_PROFILE;
     }
     const uint8_t index = sbcProfileIndex(sbcs);
-    if (index == 0) {
-        errno = savedErrno;
-        return CES_ERROR_INVALID_PROFILE;
-    }
-    static_cast<uint8_t*>(p)[8] = index;
-    errno = savedErrno;
-    return 0;
+    if (index == 0) return CES_ERROR_INVALID_PROFILE;
+    const int writeErrno = errno;
+    const bool copied = GuestCopyOut_nid_no_patch(static_cast<uint8_t*>(p) + 8, &index, sizeof(index));
+    errno = writeErrno;
+    return copied ? 0 : CES_ERROR_INVALID_PROFILE;
 }
 
 void* APS5_VABI sceCesUcsProfileInitEucJpCp51932(void* sheet) {
@@ -2544,6 +2587,11 @@ int APS5_VABI sceCesSJisToUcs2(const void* profile, const uint8_t* sjisBuffer, u
 }
 
 int APS5_VABI sceCesSJisToUtf8(const void* profile, const uint8_t* sjisBuffer, uint32_t sjisMax, uint32_t* sjisSize, uint8_t* utf8Buffer, uint32_t utf8Max, uint32_t* utf8Length) {
+    if (!profile || (!sjisBuffer && isSjis(profile))) {
+        if (sjisSize && !CesGuest::Store(sjisSize, uint32_t{0})) return CES_ERROR_INVALID_DST_BUFFER;
+        if (utf8Length && !CesGuest::Store(utf8Length, uint32_t{0})) return CES_ERROR_INVALID_DST_BUFFER;
+        return !profile ? CES_ERROR_INVALID_PROFILE : CES_ERROR_INVALID_SRC_BUFFER;
+    }
     if (!utf8Buffer) {
         uint8_t encoded[4];
         uint32_t length = 0;
@@ -2673,7 +2721,10 @@ int APS5_VABI sceCesSJisCodeToJisX0208(uint16_t sjisCode, uint8_t* ku, uint8_t* 
     if (!ku || !ten) return CES_ERROR_INVALID_DST_BUFFER;
     int row = 0;
     int cell = 0;
-    if (!sjisToJis(static_cast<uint8_t>(sjisCode >> 8), static_cast<uint8_t>(sjisCode), row, cell) || row > 94) return CES_ERROR_INVALID_ENCODE;
+    if (!sjisToJis(static_cast<uint8_t>(sjisCode >> 8), static_cast<uint8_t>(sjisCode), row, cell) || row > 94) {
+        if (!CesGuest::Store(ku, uint8_t{0}) || !CesGuest::Store(ten, uint8_t{0})) return CES_ERROR_INVALID_DST_BUFFER;
+        return sjisCode == 0x0020 ? CES_ERROR_UNSUPPORTED_CODE : CES_ERROR_INVALID_ENCODE;
+    }
     if (!CesGuest::Store(ku, static_cast<uint8_t>(row))) return CES_ERROR_INVALID_DST_BUFFER;
     if (!CesGuest::Store(ten, static_cast<uint8_t>(cell))) return CES_ERROR_INVALID_DST_BUFFER;
     return 0;
@@ -2681,7 +2732,13 @@ int APS5_VABI sceCesSJisCodeToJisX0208(uint16_t sjisCode, uint8_t* ku, uint8_t* 
 
 int APS5_VABI sceCesJisX0208ToSJisCode(uint8_t ku, uint8_t ten, uint16_t* sjisCode) {
     if (!sjisCode) return CES_ERROR_INVALID_DST_BUFFER;
-    if (ku < 1 || ku > 94 || ten < 1 || ten > 94) return CES_ERROR_INVALID_ENCODE;
+    if (ku < 1 || ku > 94 || ten < 1 || ten > 94) {
+        const bool measuredZero = (ku == 0 && ten == 1) || (ku == 1 && (ten == 0 || ten == 95)) || (ku == 93 && ten == 95);
+        const bool measuredCode = ku == 95 && ten == 1;
+        if (!measuredZero && !measuredCode) return CES_ERROR_INVALID_ENCODE;
+        if (!CesGuest::Store(sjisCode, static_cast<uint16_t>(measuredCode ? 0xF040 : 0))) return CES_ERROR_INVALID_DST_BUFFER;
+        return CES_ERROR_ILLEGAL_CODE;
+    }
     uint8_t lead = 0;
     uint8_t trail = 0;
     jisToSjis(ku, ten, lead, trail);
@@ -2961,19 +3018,35 @@ void* APS5_VABI sceCesUcsProfileInitGb18030_2022(void* sheet) {
 }
 
 int APS5_VABI sceCesGbUcsProfileSet4ByteCharRange(void* profile, int range) {
-    if (!profile || isEucCn(profile) || isGbk(profile)) return CES_ERROR_INVALID_PROFILE;
-    if (!isGb18030(profile)) throw std::runtime_error("sceCesGbUcsProfileSet4ByteCharRange: a profile other than the GB 18030, GBK and EUC-CN ones is not implemented");
+    if (!profile) return CES_ERROR_INVALID_PROFILE;
+    uint8_t tag[8]{};
+    const int readErrno = errno;
+    const bool tagCopied = GuestCopyIn_nid_no_patch(tag, profile, sizeof(tag));
+    errno = readErrno;
+    if (!tagCopied || isEucCn(tag) || isGbk(tag)) return CES_ERROR_INVALID_PROFILE;
+    if (!isGb18030(tag)) throw std::runtime_error("sceCesGbUcsProfileSet4ByteCharRange: a profile other than the GB 18030, GBK and EUC-CN ones is not implemented");
     if (!gb18030Range(range)) return CES_ERROR_INVALID_PARAMETER;
-    static_cast<uint8_t*>(profile)[GB_RANGE_BYTE] = static_cast<uint8_t>(range);
-    return 0;
+    const uint8_t value = static_cast<uint8_t>(range);
+    const int writeErrno = errno;
+    const bool copied = GuestCopyOut_nid_no_patch(static_cast<uint8_t*>(profile) + GB_RANGE_BYTE, &value, sizeof(value));
+    errno = writeErrno;
+    return copied ? 0 : CES_ERROR_INVALID_PROFILE;
 }
 
 int APS5_VABI sceCesGbUcsProfileSetUdaMapping(void* profile, int udaMapping) {
-    if (!profile || isEucCn(profile)) return CES_ERROR_INVALID_PROFILE;
-    if (!isGb(profile)) throw std::runtime_error("sceCesGbUcsProfileSetUdaMapping: a profile other than the GB 18030, GBK and EUC-CN ones is not implemented");
+    if (!profile) return CES_ERROR_INVALID_PROFILE;
+    uint8_t tag[8]{};
+    const int readErrno = errno;
+    const bool tagCopied = GuestCopyIn_nid_no_patch(tag, profile, sizeof(tag));
+    errno = readErrno;
+    if (!tagCopied || isEucCn(tag)) return CES_ERROR_INVALID_PROFILE;
+    if (!isGb(tag)) throw std::runtime_error("sceCesGbUcsProfileSetUdaMapping: a profile other than the GB 18030, GBK and EUC-CN ones is not implemented");
     if (udaMapping != 0 && udaMapping != 1) return CES_ERROR_INVALID_PARAMETER;
-    static_cast<uint8_t*>(profile)[GB_UDA_BYTE] = static_cast<uint8_t>(udaMapping);
-    return 0;
+    const uint8_t value = static_cast<uint8_t>(udaMapping);
+    const int writeErrno = errno;
+    const bool copied = GuestCopyOut_nid_no_patch(static_cast<uint8_t*>(profile) + GB_UDA_BYTE, &value, sizeof(value));
+    errno = writeErrno;
+    return copied ? 0 : CES_ERROR_INVALID_PROFILE;
 }
 
 int APS5_VABI sceCesEucCnToUcs2(const void* profile, const uint8_t* eucBuffer, uint32_t eucMax, uint32_t* eucSize, uint16_t* ucs2) {
@@ -3378,7 +3451,8 @@ int APS5_VABI sceCesIso2022UcsContextInit(void* context, const void* profile) {
 
 int APS5_VABI sceCesIso2022UcsContextInitCopy(void* context, const void* source) {
     if (!context || !source) return CES_ERROR_INVALID_PARAMETER;
-    const void* profile = contextProfile(source);
+    const void* profile = nullptr;
+    if (!contextProfile(source, profile)) return CES_ERROR_INVALID_PARAMETER;
     if (!CesGuest::CopyOut(context, &profile, sizeof(profile))) return CES_ERROR_INVALID_PARAMETER;
     return 0;
 }

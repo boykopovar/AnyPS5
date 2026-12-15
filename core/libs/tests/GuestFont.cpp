@@ -2,6 +2,10 @@
 #include "prx/libSceFont/include/Api.hpp"
 #include "prx/libSceFont/include/FontDriver.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
+#ifndef _WIN32
+#include "prx/libc/include/GuestWriteWatch.hpp"
+#endif
 #include "tests/FontFixture.hpp"
 #include <array>
 #include <cerrno>
@@ -42,6 +46,21 @@ static void Check(bool value, int line) {
     }
 }
 #define Require(value) Check((value), __LINE__)
+
+namespace {
+
+std::uintptr_t g_detachBufferAddr = 0;
+std::uintptr_t g_detachSizeAddr = 0;
+std::size_t g_detachBufferHits = 0;
+std::size_t g_detachSizeHits = 0;
+
+void DetachHostWriteHook(std::uintptr_t address, std::size_t bytes) {
+    if (address == g_detachBufferAddr && bytes == sizeof(void*)) ++g_detachBufferHits;
+    if (address == g_detachSizeAddr && bytes == sizeof(std::uint32_t)) ++g_detachSizeHits;
+    errno = EIO;
+}
+
+}
 
 static void CheckAttributeGuestMemory(FontHandle font) {
 #ifdef _WIN32
@@ -364,6 +383,26 @@ static void CheckWritingAfterStringDestroyed(FontHandle font) {
     Require(steps(&writing) == text.size() - 1 && sceFontWritingRefersRenderStepCharacter(&writing, &letter) == fresh + text.size() - 1);
     Require(steps(&copy) == text.size());
     Require(sceFontDestroyString(&string) == SCE_FONT_OK);
+    const std::uint32_t rtlCodes[]{0x62F, 0x62E, 0x648, 0x644};
+    ParsedCodes rtl{rtlCodes, 4, 0, font};
+    FontTextSource rtlSource{};
+    Require(sceFontTextSourceInit(&rtlSource, rtlCodes, 4, ParseCodes, &rtl) == SCE_FONT_OK);
+    heldBlockLimit = heldBlocks.size() + 2;
+    Require(sceFontCreateString(&memory, &rtlSource, nullptr, &string) == SCE_FONT_ERROR_ALLOCATION_FAILED && !string);
+    heldBlockLimit = SIZE_MAX;
+    rtl.at = 0;
+    Require(sceFontCreateString(&memory, &rtlSource, nullptr, &string) == SCE_FONT_OK);
+    std::uint32_t visualCount = 0;
+    auto* logical = sceFontStringRefersTextCharacters(string, &visualCount);
+    auto* full = sceFontStringRefersRenderCharacters(string, nullptr, nullptr, &visualCount);
+    Require(full && visualCount == 4 && HeldBlockOf(full) && HeldBlockOf(full + 3) == HeldBlockOf(full));
+    heldBlockLimit = heldBlocks.size();
+    Require(!sceFontStringRefersRenderCharacters(string, logical + 1, logical + 2, &visualCount) && !visualCount);
+    heldBlockLimit = SIZE_MAX;
+    auto* part = sceFontStringRefersRenderCharacters(string, logical + 1, logical + 2, &visualCount);
+    Require(part && visualCount == 2 && HeldBlockOf(part) && HeldBlockOf(part + 1) == HeldBlockOf(part));
+    Require(sceFontStringRefersRenderCharacters(string, nullptr, nullptr, &visualCount) == full);
+    Require(sceFontDestroyString(&string) == SCE_FONT_OK);
     for (const HeldBlock& block : heldBlocks) {
         Require(block.released);
         std::free(block.pointer);
@@ -398,7 +437,13 @@ static void CheckTextCodes(const FontMemory* memory, FontHandle font) {
     Require(sceFontCharacterGetBidiLevel(characters, reinterpret_cast<int*>(0x10)) == SCE_FONT_ERROR_INVALID_PARAMETER && errno == 71);
     Require(sceFontCharacterGetTextFontCode(characters, reinterpret_cast<FontHandle*>(0x10), &characterCode) == SCE_FONT_ERROR_INVALID_PARAMETER && errno == 71);
     Require(sceFontCharacterGetTextFontCode(characters, &characterFont, reinterpret_cast<std::uint32_t*>(0x10)) == SCE_FONT_ERROR_INVALID_PARAMETER && errno == 71);
+    characterFont = font;
+    characterCode = 'A';
+    Require(sceFontCharacterGetTextFontCode(reinterpret_cast<const FontTextCharacter*>(0x10), &characterFont, &characterCode) == SCE_FONT_ERROR_INVALID_PARAMETER && characterFont == nullptr && characterCode == 0 && errno == 71);
+    Require(sceFontCharacterGetTextFontCode(reinterpret_cast<const FontTextCharacter*>(0x10), nullptr, nullptr) == SCE_FONT_ERROR_INVALID_PARAMETER && errno == 71);
     Require(sceFontCharacterGetTextOrder(characters, reinterpret_cast<void**>(0x10)) == SCE_FONT_ERROR_INVALID_PARAMETER && errno == 71);
+    textOrder = characters;
+    Require(sceFontCharacterGetTextOrder(reinterpret_cast<const FontTextCharacter*>(0x10), &textOrder) == SCE_FONT_ERROR_INVALID_PARAMETER && textOrder == nullptr && errno == 71);
     Require(sceFontStringGetWritingForm(string) == 0x12);
     Require(sceFontStringGetTerminateCode(string) == 0 && sceFontStringGetTerminateOrder(string) == parsed.text + 3);
     ParsedText line{"AV\nA", 0, font};
@@ -500,6 +545,112 @@ static void CheckTextCodes(const FontMemory* memory, FontHandle font) {
         Require(sceFontDestroyString(&codeString) == SCE_FONT_OK);
     }
 
+    const auto checkArabic = [&](const std::uint32_t* input, const std::uint32_t* expected,
+                                 const unsigned* logical, std::uint32_t length, int form) {
+        ParsedCodes codesIn{input, length, 0, font};
+        FontTextSource src{};
+        FontString str = nullptr;
+        Require(sceFontTextSourceInit(&src, parsed.text, 3, ParseCodes, &codesIn) == SCE_FONT_OK);
+        Require(sceFontTextSourceSetWritingForm(&src, form) == SCE_FONT_OK);
+        Require(sceFontCreateString(memory, &src, nullptr, &str) == SCE_FONT_OK);
+        std::uint32_t n = 0;
+        auto* text = sceFontStringRefersTextCharacters(str, &n);
+        Require(text && n == length);
+        auto* render = sceFontStringRefersRenderCharacters(str, text, text + n - 1, &n);
+        FontWriting writing{};
+        Require(n == length && sceFontWritingInit(&writing, str, render) == SCE_FONT_OK);
+        for (unsigned i = 0; i < length; ++i) {
+            const auto* step = sceFontWritingRefersRenderStep(&writing);
+            Require(step && step->glyphCode == expected[i] && step->advanceY == 0);
+            const FontWritingLetterStep* letter = nullptr;
+            Require(sceFontWritingRefersRenderStepCharacter(&writing, &letter) == text + logical[i]);
+            Require(letter && letter->Components.textsIndex == logical[i] && letter->Components.glyphsIndex == i);
+            Require(text[i].characterCode == input[i] && text[i].textOrder == input + i);
+        }
+        int level = 0;
+        Require(sceFontCharacterGetBidiLevel(text, &level) == SCE_FONT_OK && (level & 1));
+        Require(!sceFontWritingRefersRenderStep(&writing));
+        Require(sceFontWritingInit(&writing, str, text) == SCE_FONT_OK);
+        Require(sceFontWritingRefersRenderStep(&writing));
+        Require(sceFontWritingRefersRenderStepCharacter(&writing, nullptr) == text);
+        for (unsigned i = 1; i < length; ++i) {
+            Require(sceFontWritingRefersRenderStep(&writing));
+            Require(sceFontWritingRefersRenderStepCharacter(&writing, nullptr) == text + i);
+        }
+        Require(!sceFontWritingRefersRenderStep(&writing));
+        if (length == 6) {
+            auto* digits = sceFontStringRefersRenderCharacters(str, text + 4, text + 5, &n);
+            Require(n == 2 && sceFontWritingInit(&writing, str, digits) == SCE_FONT_OK);
+            for (int j : {4, 5}) {
+                Require(sceFontWritingRefersRenderStep(&writing));
+                Require(sceFontWritingRefersRenderStepCharacter(&writing, nullptr) == text + j);
+            }
+            Require(!sceFontWritingRefersRenderStep(&writing));
+            auto* part = sceFontStringRefersRenderCharacters(str, text + 1, text + 4, &n);
+            Require(n == 4 && sceFontWritingInit(&writing, str, part) == SCE_FONT_OK);
+            for (int j : {4, 3, 2, 1}) {
+                Require(sceFontWritingRefersRenderStep(&writing));
+                Require(sceFontWritingRefersRenderStepCharacter(&writing, nullptr) == text + j);
+            }
+        }
+        Require(sceFontDestroyString(&str) == SCE_FONT_OK);
+    };
+    const std::uint32_t boost[]{0x62A, 0x639, 0x632, 0x64A, 0x632};
+    const std::uint32_t boostVisual[]{0xFEB0, 0xFEF3, 0xFEB0, 0xFECC, 0xFE97};
+    const unsigned reverseFive[]{4, 3, 2, 1, 0};
+    checkArabic(boost, boostVisual, reverseFive, 5, 0x12);
+    const std::uint32_t scan[]{0x641, 0x62D, 0x635, ' ', '1', '2'};
+    const std::uint32_t scanVisual[]{'1', '2', ' ', 0xFEBA, 0xFEA4, 0xFED3};
+    const unsigned scanOrder[]{4, 5, 3, 2, 1, 0};
+    checkArabic(scan, scanVisual, scanOrder, 6, 0x11);
+    const std::uint32_t icon[]{0x641, 0x62D, 0x635, 0x1F680};
+    const std::uint32_t iconVisual[]{0x1F680, 0xFEBA, 0xFEA4, 0xFED3};
+    const unsigned iconOrder[]{3, 2, 1, 0};
+    checkArabic(icon, iconVisual, iconOrder, 4, 0x11);
+    const std::uint32_t enter[]{0x62F, 0x62E, 0x648, 0x644};
+    const std::uint32_t enterVisual[]{0x644, 0xFEEE, 0xFEA7, 0x62F};
+    checkArabic(enter, enterVisual, iconOrder, 4, 0x11);
+    const std::uint32_t finalLigature[]{0x62F, ' ', 0x644, 0x627};
+    const std::uint32_t finalVisual[]{0, 0xFEFB, ' ', 0x62F};
+    checkArabic(finalLigature, finalVisual, iconOrder, 4, 0x11);
+    const std::uint32_t brackets[]{0x62F, '(', 0x62F, ')'};
+    const std::uint32_t bracketVisual[]{'(', 0x62F, ')', 0x62F};
+    checkArabic(brackets, bracketVisual, iconOrder, 4, 0x11);
+
+    const std::vector<std::uint32_t> longRtl(3000, 0x62F);
+    for (bool warm : {false, true}) {
+        ParsedCodes input{longRtl.data(), longRtl.size(), 0, font};
+        FontTextSource src{};
+        FontString str = nullptr;
+        Require(sceFontTextSourceInit(&src, parsed.text, 3, ParseCodes, &input) == SCE_FONT_OK);
+        Require(sceFontCreateString(memory, &src, nullptr, &str) == SCE_FONT_OK);
+        std::uint32_t n = 0;
+        auto* text = sceFontStringRefersTextCharacters(str, &n);
+        Require(text && n == longRtl.size());
+        const auto select = [&](unsigned offset) {
+            const auto* view = sceFontStringRefersRenderCharacters(str, text + offset, text + longRtl.size() - 1, &n);
+            Require(view && n == longRtl.size() - offset);
+            return view;
+        };
+        const auto* full = select(0);
+        const auto* prior = warm ? select(1) : nullptr;
+        const auto* target = select(2);
+        Require(target[0].textOrder == longRtl.data() + 2999 && target[2997].textOrder == longRtl.data() + 2);
+        const auto* again = select(1);
+        if (warm) Require(again == prior);
+        Require(select(2) == target && select(0) == full);
+        if (warm) {
+            FontWriting cursor{};
+            Require(sceFontWritingInit(&cursor, str, prior) == SCE_FONT_OK);
+            for (unsigned i = 2999; i > 0; --i) {
+                Require(sceFontWritingRefersRenderStep(&cursor));
+                Require(sceFontWritingRefersRenderStepCharacter(&cursor, nullptr) == text + i);
+            }
+            Require(!sceFontWritingRefersRenderStep(&cursor));
+        }
+        Require(sceFontDestroyString(&str) == SCE_FONT_OK);
+    }
+
     FontTextCodes codes;
     std::memset(&codes, 0xa5, sizeof(codes));
     Require(sceFontCharactersRefersTextCodes(characters, nullptr, &codes) == &codes);
@@ -536,6 +687,8 @@ static void CheckTextCodes(const FontMemory* memory, FontHandle font) {
     errno = 71;
     Require(sceFontCharactersRefersTextCodes(characters, nullptr, reinterpret_cast<FontTextCodes*>(0x10)) == nullptr);
     Require(errno == 71);
+    Require(sceFontCharactersRefersTextCodes(reinterpret_cast<const FontTextCharacter*>(0x10), nullptr, &codes) == nullptr);
+    Require(errno == 71 && codes.text.order == parsed.text + 1);
     Require(sceFontTextCodesStepNext(nullptr) == nullptr && sceFontTextCodesStepBack(nullptr) == nullptr);
     bool threw = false;
     try {
@@ -624,6 +777,17 @@ static void CheckRenderEffects(FontHandle font, FontRenderer renderer) {
     Require(sceFontSetupRenderEffectWeight(font, 1.02f, 0.98f, 1) == SCE_FONT_ERROR_INVALID_PARAMETER);
     Require(sceFontSetupRenderEffectWeight(font, 1.02f, 0.98f, 0) == SCE_FONT_OK);
     Require(sceFontGetRenderEffectWeight(font, &weightX, &weightY, &mode) == SCE_FONT_OK && approximately(weightX, 1.02f) && approximately(weightY, 0.98f) && mode == 0);
+    Require(sceFontGetRenderEffectWeight(nullptr, reinterpret_cast<float*>(0x10), nullptr, nullptr) == SCE_FONT_ERROR_INVALID_FONT_HANDLE);
+    Require(sceFontGetRenderEffectWeight(font, nullptr, nullptr, nullptr) == SCE_FONT_ERROR_INVALID_PARAMETER);
+    errno = 71;
+    Require(sceFontGetRenderEffectWeight(font, reinterpret_cast<float*>(0x10), &weightY, &mode) == SCE_FONT_ERROR_INVALID_PARAMETER);
+    Require(errno == 71);
+    errno = 71;
+    Require(sceFontGetRenderEffectWeight(font, &weightX, reinterpret_cast<float*>(0x10), &mode) == SCE_FONT_ERROR_INVALID_PARAMETER);
+    Require(errno == 71);
+    errno = 71;
+    Require(sceFontGetRenderEffectWeight(font, &weightX, &weightY, reinterpret_cast<std::uint32_t*>(0x10)) == SCE_FONT_ERROR_INVALID_PARAMETER);
+    Require(errno == 71);
     Require(sceFontSetupRenderEffectWeight(font, 1.5f, 0.5f, 0) == SCE_FONT_OK);
     Require(sceFontGetRenderEffectWeight(font, &weightX, &weightY, nullptr) == SCE_FONT_OK && approximately(weightX, 1.04f) && approximately(weightY, 0.96f));
     Require(sceFontSetupRenderEffectSlant(nullptr, 0.0f) == SCE_FONT_ERROR_INVALID_FONT_HANDLE);
@@ -913,6 +1077,60 @@ int main() {
     for (std::size_t offset = 4; offset < 24; ++offset) Require(callerCache[offset] == 0);
     Require(sceFontDettachDeviceCacheBuffer(library, &cacheBuffer, &cacheSize) == SCE_FONT_ERROR_NOT_ATTACHED_CACHE_BUFFER);
 
+    {
+#ifdef _WIN32
+        const std::size_t pageSize = 4096;
+        void* mapping = VirtualAlloc(nullptr, pageSize, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        Require(mapping != nullptr);
+#else
+        const long configuredPageSize = sysconf(_SC_PAGESIZE);
+        const std::size_t pageSize = static_cast<std::size_t>(configuredPageSize > 0 ? configuredPageSize : 4096);
+        void* mapping = mmap(nullptr, pageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        Require(mapping != MAP_FAILED);
+#endif
+        auto* base = static_cast<char*>(mapping);
+        auto* mappedBuffer = reinterpret_cast<void**>(base);
+        auto* mappedSize = reinterpret_cast<std::uint32_t*>(base + 64);
+        *mappedBuffer = reinterpret_cast<void*>(0x1234);
+        *mappedSize = 777;
+        g_detachBufferAddr = reinterpret_cast<std::uintptr_t>(mappedBuffer);
+        g_detachSizeAddr = reinterpret_cast<std::uintptr_t>(mappedSize);
+        g_detachBufferHits = 0;
+        g_detachSizeHits = 0;
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&DetachHostWriteHook);
+        errno = 71;
+        Require(sceFontDettachDeviceCacheBuffer(library, mappedBuffer, reinterpret_cast<std::uint32_t*>(static_cast<std::uintptr_t>(0x10))) == SCE_FONT_ERROR_INVALID_PARAMETER);
+        Require(errno == 71);
+        Require(g_detachBufferHits == 1);
+        g_detachBufferHits = 0;
+        g_detachSizeHits = 0;
+        errno = 71;
+        Require(sceFontDettachDeviceCacheBuffer(library, mappedBuffer, mappedSize) == SCE_FONT_ERROR_NOT_ATTACHED_CACHE_BUFFER);
+        Require(errno == 71);
+        Require(g_detachBufferHits == 2 && g_detachSizeHits == 2);
+        Require(*mappedBuffer == nullptr && *mappedSize == 0);
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+#ifndef _WIN32
+        if (GuestWriteWatch::GuestWriteWatchAvailable_nid_postfix()) {
+            GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(mapping, pageSize);
+            if (GuestWriteWatch::GuestWriteWatchCovers_nid_postfix(reinterpret_cast<std::uintptr_t>(mapping), pageSize)) {
+                const auto ignore = [](void*, std::uintptr_t, std::uintptr_t) {};
+                Require(sceFontAttachDeviceCacheBuffer(library, callerCache.data(), static_cast<std::uint32_t>(callerCache.size())) == SCE_FONT_OK);
+                *mappedBuffer = nullptr;
+                *mappedSize = 0;
+                GuestWriteWatch::GuestWriteWatchCollect_nid_postfix(reinterpret_cast<std::uintptr_t>(mapping), pageSize, ignore, nullptr);
+                GuestWriteWatch::GuestWriteWatchCollect_nid_postfix(reinterpret_cast<std::uintptr_t>(mapping), pageSize, ignore, nullptr);
+                Require(sceFontDettachDeviceCacheBuffer(library, mappedBuffer, mappedSize) == SCE_FONT_OK);
+                Require(*mappedBuffer == callerCache.data() && *mappedSize == callerCache.size());
+            }
+            GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(mapping, pageSize);
+        }
+        munmap(mapping, pageSize);
+#else
+        VirtualFree(mapping, 0, MEM_RELEASE);
+#endif
+    }
+
     Require(sceFontAttachDeviceCacheBuffer(library, nullptr, 0x2000) == SCE_FONT_OK);
     cacheBuffer = nullptr;
     cacheSize = 0;
@@ -935,6 +1153,15 @@ int main() {
     Require(sceFontAttachDeviceCacheBuffer(library, nullptr, 0x2000) == SCE_FONT_OK);
     Require(sceFontDettachDeviceCacheBuffer(library, nullptr, nullptr) == SCE_FONT_OK);
     Require(sceFontDettachDeviceCacheBuffer(library, nullptr, nullptr) == SCE_FONT_ERROR_NOT_ATTACHED_CACHE_BUFFER);
+
+    Require(sceFontAttachDeviceCacheBuffer(library, nullptr, 0x2000) == SCE_FONT_OK);
+    Require(sceFontDettachDeviceCacheBuffer(library, nullptr, nullptr) == SCE_FONT_OK);
+    const int allocationsBeforeCallerDetach = allocations;
+    Require(sceFontAttachDeviceCacheBuffer(library, callerCache.data(), static_cast<std::uint32_t>(callerCache.size())) == SCE_FONT_OK);
+    cacheBuffer = nullptr;
+    cacheSize = 0;
+    Require(sceFontDettachDeviceCacheBuffer(library, &cacheBuffer, &cacheSize) == SCE_FONT_OK && cacheBuffer == callerCache.data() && cacheSize == callerCache.size());
+    Require(allocations == allocationsBeforeCallerDetach);
 
     FontHandle font = reinterpret_cast<FontHandle>(&memory);
     Require(sceFontOpenFontSet(library, SystemFontSet, 1, nullptr, &font) == SCE_FONT_ERROR_NO_SUPPORT_FUNCTION && font == nullptr);
@@ -1018,6 +1245,13 @@ int main() {
     }
     Require(sceFontGetTypographicDesign(nullptr, 1, &setting) == SCE_FONT_ERROR_INVALID_FONT_HANDLE && setting == 0);
     Require(sceFontGetTypographicDesign(nullptr, 1, nullptr) == SCE_FONT_ERROR_INVALID_FONT_HANDLE);
+    errno = 71;
+    Require(sceFontGetScriptLanguage(font, 0x100, reinterpret_cast<int*>(0x10)) == SCE_FONT_ERROR_INVALID_PARAMETER);
+    Require(sceFontGetScriptLanguage(nullptr, 0x100, reinterpret_cast<int*>(0x10)) == SCE_FONT_ERROR_INVALID_FONT_HANDLE);
+    Require(sceFontGetTypographicDesign(font, 1, reinterpret_cast<int*>(0x10)) == SCE_FONT_ERROR_INVALID_PARAMETER);
+    Require(sceFontGetTypographicDesign(font, 2, reinterpret_cast<int*>(0x10)) == SCE_FONT_ERROR_INVALID_PARAMETER);
+    Require(sceFontGetTypographicDesign(nullptr, 1, reinterpret_cast<int*>(0x10)) == SCE_FONT_ERROR_INVALID_FONT_HANDLE);
+    Require(errno == 71);
     Require(sceFontSetTypographicDesign(nullptr, 1, 2) == SCE_FONT_ERROR_INVALID_FONT_HANDLE);
     Require(sceFontSetTypographicDesign(font, 65537, 0) == SCE_FONT_ERROR_INVALID_PARAMETER);
     for (const auto selector : {1, 17, 65537, 65538, 65539}) {
@@ -1235,6 +1469,8 @@ int main() {
     kerning = {1.0f, 1.0f, 1.0f, 1.0f};
     Require(sceFontGetRenderScaledKerning(font, 'A', 'B', &kerning) == SCE_FONT_OK && KerningIs(kerning, 0.0f));
     Require(sceFontGetRenderScaledKerning(font, 'A', 'V', nullptr) == SCE_FONT_ERROR_INVALID_PARAMETER);
+    errno = EBUSY;
+    Require(sceFontGetRenderScaledKerning(font, 'A', 'V', reinterpret_cast<FontKerning*>(std::uintptr_t{0x10})) == SCE_FONT_ERROR_INVALID_PARAMETER && errno == EBUSY);
     kerning = {1.0f, 1.0f, 1.0f, 1.0f};
     Require(sceFontGetRenderScaledKerning(nullptr, 'A', 'V', &kerning) == SCE_FONT_ERROR_INVALID_FONT_HANDLE && KerningIs(kerning, 0.0f));
     kerning = {1.0f, 1.0f, 1.0f, 1.0f};
@@ -1283,6 +1519,7 @@ int main() {
     Require(sceFontWritingInit(&writing, string, characters) == SCE_FONT_OK);
     Require(sceFontWritingRefersRenderStepCharacter(&writing, &out.letter) == nullptr && out.letter == nullptr);
     Require(sceFontWritingRefersRenderStep(&writing) != nullptr);
+    Require(sceFontWritingRefersRenderStepCharacter(&writing, reinterpret_cast<const FontWritingLetterStep**>(0x10)) == nullptr);
     Require(sceFontWritingRefersRenderStepCharacter(&writing, nullptr) == characters);
     Require(sceFontWritingRefersRenderStepCharacter(&writing, &out.letter) == nullptr && out.letter == nullptr);
     Require(sceFontWritingInit(&writing, string, characters) == SCE_FONT_OK);
@@ -1315,6 +1552,9 @@ int main() {
     errno = 71;
     Require(sceFontCharacterGetSyllableStringState(&character, reinterpret_cast<int*>(0x10)) == SCE_FONT_ERROR_INVALID_PARAMETER);
     Require(errno == 71);
+    syllableState = -1;
+    Require(sceFontCharacterGetSyllableStringState(reinterpret_cast<const FontTextCharacter*>(0x10), &syllableState) == SCE_FONT_ERROR_INVALID_PARAMETER);
+    Require(syllableState == 0 && errno == 71);
 
     const auto* glyphs0 = sceFontSelectGlyphsFt(0);
     Require(glyphs0 != nullptr);

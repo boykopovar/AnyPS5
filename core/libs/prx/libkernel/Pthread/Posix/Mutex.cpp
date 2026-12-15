@@ -79,14 +79,20 @@ int APS5_VABI pthread_mutex_destroy_nid_postfix(PthreadMutex* mutex) {
 }
 
 int APS5_VABI pthread_mutex_init_nid_postfix(PthreadMutex* mutex, const PthreadMutexattr* attr) {
+    PthreadMutexattr handle = nullptr;
     if (attr) {
-        PthreadMutexattr handle = nullptr;
         if (!GuestCopyIn_nid_no_patch(&handle, attr, sizeof(handle))) return PosixThread::GUEST_EFAULT;
-        if (handle && (handle->type < MutexType::ErrorCheck || handle->type > MutexType::Adaptive)) return POSIX_EINVAL;
+        PthreadMutexattrPrivate attributes{};
+        if (handle && !GuestCopyIn_nid_no_patch(&attributes, handle, sizeof(attributes))) return PosixThread::GUEST_EFAULT;
+        if (handle && (attributes.type < MutexType::ErrorCheck || attributes.type > MutexType::Adaptive)) return POSIX_EINVAL;
     }
     if (mutex && !_slotUsable(mutex)) return PosixThread::GUEST_EFAULT;
     const int result = scePthreadMutexInit(mutex, attr, nullptr);
-    if (result == 0 && (!attr || !*attr)) (*mutex)->_type = MutexType::ErrorCheck;
+    if (result == 0 && !handle) {
+        PthreadMutex created = nullptr;
+        if (!GuestCopyIn_nid_no_patch(&created, mutex, sizeof(created))) return PosixThread::GUEST_EFAULT;
+        created->_type = MutexType::ErrorCheck;
+    }
     return PosixThread::ToErrno(result);
 }
 
@@ -110,8 +116,14 @@ int APS5_VABI pthread_mutex_trylock_nid_postfix(PthreadMutex* mutex) {
 }
 
 int APS5_VABI pthread_mutex_unlock_nid_postfix(PthreadMutex* mutex) {
-    _initializeStatic(mutex, __func__);
-    return PosixThread::ToErrno(scePthreadMutexUnlock(mutex));
+    if (!mutex) throw std::runtime_error("pthread_mutex_unlock: null mutex");
+    PthreadMutex probe = nullptr;
+    if (!MutexOperations::ProbeSlot(mutex, &probe)) return PosixThread::GUEST_EFAULT;
+    if (_isStaticInitializer(probe)) {
+        if (!GuestWritable_nid_no_patch(mutex, sizeof(*mutex))) return PosixThread::GUEST_EFAULT;
+        _initializeStatic(mutex, __func__);
+    }
+    return PosixThread::ToErrno(MutexOperations::Unlock(mutex));
 }
 
 int APS5_VABI pthread_mutex_reltimedlock_np_nid_postfix(PthreadMutex* mutex, KernelUseconds usec) {

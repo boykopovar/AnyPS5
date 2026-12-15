@@ -1,16 +1,14 @@
 #include "prx/libSceIcu/Utf16Search.hpp"
+#include "prx/libSceIcu/UtfBuffer.hpp"
 #include "unicode/ustring.h"
 #include "prx/libc/include/General.hpp"
-#include "prx/libc/include/GuestArena.hpp"
 #include <algorithm>
-#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
 #include <string>
-#include <vector>
 
 namespace {
 
@@ -18,51 +16,36 @@ bool Lead(char16_t value) { return value >= 0xd800 && value <= 0xdbff; }
 bool Trail(char16_t value) { return value >= 0xdc00 && value <= 0xdfff; }
 bool Surrogate(char16_t value) { return value >= 0xd800 && value <= 0xdfff; }
 
-std::vector<char16_t> ReadOperand(const char16_t* operand, std::int32_t count, const char* caller) {
-    constexpr std::uintptr_t Chunk = 0x1000;
-    const auto address = reinterpret_cast<std::uintptr_t>(operand);
-    const std::size_t limit = count >= 0 ? static_cast<std::size_t>(count) * sizeof(char16_t) : 0;
-    std::vector<unsigned char> bytes;
-    bool done = false;
-    while (!done) {
-        const std::size_t offset = bytes.size();
-        std::size_t amount = Chunk - (address + offset) % Chunk;
-        if (count >= 0) {
-            amount = (std::min)(amount, limit - offset);
-            if (!amount) break;
-        }
-        bytes.resize(offset + amount);
-        const int saved = errno;
-        const bool copied = GuestCopyIn_nid_no_patch(bytes.data() + offset, reinterpret_cast<const void*>(address + offset), amount);
-        errno = saved;
-        if (!copied) throw std::invalid_argument(std::string(caller) + ": unreadable operand");
-        if (count >= 0) {
-            done = bytes.size() == limit;
-            continue;
-        }
-        for (std::size_t scanned = offset & ~std::size_t{1}; scanned + sizeof(char16_t) <= bytes.size(); scanned += sizeof(char16_t)) {
-            char16_t unit = 0;
-            std::memcpy(&unit, bytes.data() + scanned, sizeof(unit));
-            if (unit != 0) continue;
-            bytes.resize(scanned + sizeof(char16_t));
-            done = true;
-            break;
-        }
-    }
-    std::vector<char16_t> units(bytes.size() / sizeof(char16_t) + (bytes.empty() ? 1 : 0));
-    if (!bytes.empty()) std::memcpy(units.data(), bytes.data(), bytes.size());
-    return units;
-}
-
 char16_t* Find(const char16_t* text, std::int32_t count, const char16_t* needle, std::int32_t needleCount,
                bool last, const char* caller) {
-    const auto sub = ReadOperand(needle, needleCount, caller);
-    const auto subLength = needleCount >= 0 ? needleCount : static_cast<std::int32_t>(sub.size() - 1);
-    if (subLength == 0) return const_cast<char16_t*>(text);
-    const auto units = ReadOperand(text, count, caller);
-    const char16_t* found = last ? u_strFindLast(units.data(), count, sub.data(), needleCount)
-                                 : u_strFindFirst(units.data(), count, sub.data(), needleCount);
-    return found ? const_cast<char16_t*>(text) + (found - units.data()) : nullptr;
+    Icu::SmallBuffer<char16_t> sub;
+    if (!Icu::ReadGuestSource(needle, needleCount, sub)) {
+        throw std::invalid_argument(std::string(caller) + ": unreadable operand");
+    }
+    if (sub.Empty()) return const_cast<char16_t*>(text);
+    Icu::SmallBuffer<char16_t> units;
+    if (!Icu::ReadGuestSource(text, count, units)) {
+        throw std::invalid_argument(std::string(caller) + ": unreadable operand");
+    }
+    if (count >= 0 && units.Empty()) return nullptr;
+    const bool singleNulNeedle = sub.Size() == 1 && sub.Data()[0] == 0;
+    if (sub.Size() > units.Size() && !(count < 0 && singleNulNeedle)) return nullptr;
+    if (count < 0) {
+        units.EnsureCapacityBytes(units.Size() + 1, units.Size() * sizeof(char16_t));
+        units.Data()[units.Size()] = 0;
+    }
+    const auto textLength = count < 0 ? -1 : count;
+    std::int32_t subLength = -1;
+    if (sub.Size() <= static_cast<std::size_t>((std::numeric_limits<std::int32_t>::max)())) {
+        subLength = static_cast<std::int32_t>(sub.Size());
+    } else {
+        sub.EnsureCapacityBytes(sub.Size() + 1, sub.Size() * sizeof(char16_t));
+        sub.Data()[sub.Size()] = 0;
+    }
+    const char16_t* found = last
+        ? u_strFindLast(units.Data(), textLength, sub.Data(), subLength)
+        : u_strFindFirst(units.Data(), textLength, sub.Data(), subLength);
+    return found ? const_cast<char16_t*>(text) + (found - units.Data()) : nullptr;
 }
 
 bool Paired(const char16_t* text, std::size_t position, std::int32_t count) {
@@ -90,24 +73,46 @@ std::int32_t Compare(const char16_t* first, const char16_t* second, std::int32_t
 
 } // namespace
 
+namespace Icu {
+
+void MoveGuestUnits(char16_t* destination, const char16_t* source, std::size_t count, const char* function) {
+    const auto to = reinterpret_cast<std::uintptr_t>(destination);
+    const auto from = reinterpret_cast<std::uintptr_t>(source);
+    if (count > (UINTPTR_MAX - (std::max)(to, from)) / sizeof(char16_t)) NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
+    const bool backward = to > from && to - from < count * sizeof(char16_t);
+    char16_t chunk[GuestChunkUnits];
+    for (std::size_t done = 0; done < count;) {
+        const auto units = (std::min)(count - done, GuestChunkUnits);
+        const auto offset = backward ? count - done - units : done;
+        if (!GuestCopyIn_nid_no_patch(chunk, source + offset, units * sizeof(char16_t)) ||
+            !GuestCopyOut_nid_no_patch(destination + offset, chunk, units * sizeof(char16_t)))
+            NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
+        done += units;
+    }
+}
+
+} // namespace Icu
+
 extern "C" {
 
 char16_t* APS5_VABI u_memmove_nid_postfix(char16_t* destination, const char16_t* source, std::int32_t count) {
     if (count <= 0) return destination;
     if (!destination || !source) NotImplemented_nid_no_patch(__func__);
-    const auto bytes = static_cast<std::size_t>(count) * sizeof(char16_t);
-    GuestArena::HostWrite access(destination, bytes);
-    if (!access.Open()) NotImplemented_nid_no_patch(__func__);
-    std::memmove(destination, source, bytes);
+    Icu::MoveGuestUnits(destination, source, static_cast<std::size_t>(count), __func__);
     return destination;
 }
 
 char16_t* APS5_VABI u_memset_nid_postfix(char16_t* destination, char16_t value, std::int32_t count) {
     if (count <= 0) return destination;
     if (!destination) NotImplemented_nid_no_patch(__func__);
-    GuestArena::HostWrite access(destination, static_cast<std::size_t>(count) * sizeof(char16_t));
-    if (!access.Open()) NotImplemented_nid_no_patch(__func__);
-    for (std::int32_t position = 0; position < count; ++position) destination[position] = value;
+    const auto total = static_cast<std::size_t>(count);
+    char16_t chunk[Icu::GuestChunkUnits];
+    std::fill_n(chunk, (std::min)(total, Icu::GuestChunkUnits), value);
+    for (std::size_t done = 0; done < total;) {
+        const auto units = (std::min)(total - done, Icu::GuestChunkUnits);
+        if (!GuestCopyOut_nid_no_patch(destination + done, chunk, units * sizeof(char16_t))) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+        done += units;
+    }
     return destination;
 }
 
