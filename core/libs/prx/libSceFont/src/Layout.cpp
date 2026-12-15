@@ -107,7 +107,68 @@ void ApplyRenderSlant(FT_GlyphSlot slot, float slantRatio, FontGlyphMetrics& met
     metrics.Horizontal.bearingX = static_cast<float>(bounds.xMin) * ONE_OVER_64 * scaleX;
 }
 
-int RenderGlyphIndexToSurface(FontObj& obj, std::uint32_t glyphIndex, float slantRatio, FontRenderSurface* surface, float x, float y, FontGlyphMetrics* metrics, FontRenderOutput* result) {
+void UnpackGlyphBitmap(const FT_Bitmap& bitmap, int glyphW, int glyphH, std::vector<std::uint8_t>& outPixels) {
+    outPixels.resize(static_cast<std::size_t>(glyphW) * static_cast<std::size_t>(glyphH));
+    if (glyphW <= 0 || glyphH <= 0 || !bitmap.buffer) return;
+    const int pitch = bitmap.pitch;
+    const auto* source = bitmap.buffer;
+    for (int row = 0; row < glyphH; ++row) {
+        const std::uint8_t* sourceRow = source + static_cast<std::ptrdiff_t>(row) * pitch;
+        std::uint8_t* targetRow = outPixels.data() + static_cast<std::size_t>(row) * static_cast<std::size_t>(glyphW);
+        if (bitmap.pixel_mode == FT_PIXEL_MODE_MONO) {
+            for (int column = 0; column < glyphW; ++column) {
+                targetRow[column] = (sourceRow[column >> 3] & (0x80u >> (column & 7))) ? 0xFF : 0x00;
+            }
+        } else {
+            std::memcpy(targetRow, sourceRow, static_cast<std::size_t>(glyphW));
+        }
+    }
+}
+
+void BlitCoverageToSurface(std::uint8_t* targetBase, int widthByte, int bytesPerPixel, const std::uint8_t* blitSource, int blitPitch, bool blitMono, int destX, int destY, int startRow, int endRow, int startColumn, int endColumn) {
+    const int srcColStart = startColumn - destX;
+    const int cols = endColumn - startColumn;
+    if (blitMono) {
+        for (int row = startRow; row < endRow; ++row) {
+            const std::uint8_t* sourceRow = blitSource + static_cast<std::ptrdiff_t>(row - destY) * blitPitch;
+            std::uint8_t* targetRow = targetBase + static_cast<std::size_t>(row) * static_cast<std::size_t>(widthByte);
+            if (bytesPerPixel == 1) {
+                for (int col = 0; col < cols; ++col) {
+                    const int srcCol = srcColStart + col;
+                    targetRow[startColumn + col] = (sourceRow[srcCol >> 3] & (0x80u >> (srcCol & 7))) ? 0xFF : 0x00;
+                }
+            } else {
+                std::uint8_t* dstRow = targetRow + static_cast<std::size_t>(startColumn) * 4u;
+                for (int col = 0; col < cols; ++col) {
+                    const int srcCol = srcColStart + col;
+                    const std::uint8_t coverage = (sourceRow[srcCol >> 3] & (0x80u >> (srcCol & 7))) ? 0xFF : 0x00;
+                    const std::uint32_t rgba = static_cast<std::uint32_t>(coverage) * 0x01010101u;
+                    std::memcpy(dstRow + static_cast<std::size_t>(col) * 4u, &rgba, sizeof(rgba));
+                }
+            }
+        }
+        return;
+    }
+    if (bytesPerPixel == 1) {
+        const auto copyBytes = static_cast<std::size_t>(cols);
+        for (int row = startRow; row < endRow; ++row) {
+            const std::uint8_t* sourceRow = blitSource + static_cast<std::ptrdiff_t>(row - destY) * blitPitch + srcColStart;
+            std::uint8_t* targetRow = targetBase + static_cast<std::size_t>(row) * static_cast<std::size_t>(widthByte) + startColumn;
+            std::memcpy(targetRow, sourceRow, copyBytes);
+        }
+        return;
+    }
+    for (int row = startRow; row < endRow; ++row) {
+        const std::uint8_t* sourceRow = blitSource + static_cast<std::ptrdiff_t>(row - destY) * blitPitch + srcColStart;
+        std::uint8_t* dstRow = targetBase + static_cast<std::size_t>(row) * static_cast<std::size_t>(widthByte) + static_cast<std::size_t>(startColumn) * 4u;
+        for (int col = 0; col < cols; ++col) {
+            const std::uint32_t rgba = static_cast<std::uint32_t>(sourceRow[col]) * 0x01010101u;
+            std::memcpy(dstRow + static_cast<std::size_t>(col) * 4u, &rgba, sizeof(rgba));
+        }
+    }
+}
+
+int RenderGlyphIndexToSurface(FontObj& obj, std::uint32_t glyphIndex, float slantRatio, FontRenderSurface* surface, float x, float y, FontGlyphMetrics* metrics, FontRenderOutput* result, FontState* state = nullptr) {
     ClearRenderOutputs(metrics, result);
     if (!surface->buffer || surface->width < 0 || surface->height < 0 || surface->widthByte < 0 || surface->pixelSizeByte <= 0) return SCE_FONT_ERROR_NO_SUPPORT_SURFACE;
     const int bytesPerPixel = surface->pixelSizeByte;
@@ -121,37 +182,63 @@ int RenderGlyphIndexToSurface(FontObj& obj, std::uint32_t glyphIndex, float slan
         delta.x += static_cast<FT_Pos>(RoundMulFixed(obj.shift_units_x, static_cast<std::int64_t>(face->size->metrics.x_scale)));
         delta.y += static_cast<FT_Pos>(RoundMulFixed(obj.shift_units_y, static_cast<std::int64_t>(face->size->metrics.y_scale)));
     }
-    FT_Set_Transform(face, nullptr, nullptr);
-    FT_Error error = FT_Load_Glyph(face, glyphIndex, FT_LOAD_NO_HINTING | FT_LOAD_NO_BITMAP | FT_LOAD_VERTICAL_LAYOUT);
-    if (error != 0 || !face->glyph) return SCE_FONT_ERROR_NO_SUPPORT_GLYPH;
-    const FT_GlyphSlot slot = face->glyph;
-    metrics->width = static_cast<float>(slot->metrics.width) / 64.0f;
-    metrics->height = static_cast<float>(slot->metrics.height) / 64.0f;
-    metrics->Horizontal.bearingX = static_cast<float>(slot->metrics.horiBearingX) / 64.0f;
-    metrics->Horizontal.bearingY = static_cast<float>(slot->metrics.horiBearingY) / 64.0f;
-    metrics->Horizontal.advance = static_cast<float>(slot->metrics.horiAdvance) / 64.0f;
-    ApplyRenderSlant(slot, slantRatio, *metrics, 1.0f);
-    if (slot->format == FT_GLYPH_FORMAT_OUTLINE) FT_Outline_Translate(&slot->outline, delta.x, delta.y);
-    error = FT_Render_Glyph(slot, FT_RENDER_MODE_NORMAL);
-    if (error != 0) return SCE_FONT_ERROR_NO_SUPPORT_GLYPH;
-    const int glyphW = static_cast<int>(slot->bitmap.width);
-    const int glyphH = static_cast<int>(slot->bitmap.rows);
-    std::vector<std::uint8_t> bitmap(static_cast<std::size_t>(glyphW) * static_cast<std::size_t>(glyphH));
-    if (glyphW > 0 && glyphH > 0) {
-        const int pitch = slot->bitmap.pitch;
-        const auto* source = slot->bitmap.buffer;
-        for (int row = 0; row < glyphH; ++row) {
-            const std::uint8_t* sourceRow = source + static_cast<std::ptrdiff_t>(row) * pitch;
-            std::uint8_t* targetRow = bitmap.data() + static_cast<std::size_t>(row) * static_cast<std::size_t>(glyphW);
-            if (slot->bitmap.pixel_mode == FT_PIXEL_MODE_MONO) {
-                for (int column = 0; column < glyphW; ++column) targetRow[column] = (sourceRow[column >> 3] & (0x80u >> (column & 7))) ? 0xFF : 0x00;
-            } else {
-                std::memcpy(targetRow, sourceRow, static_cast<std::size_t>(glyphW));
-            }
+    std::uint32_t slantBits = 0;
+    std::memcpy(&slantBits, &slantRatio, sizeof(slantBits));
+    const FT_Fixed xScale = face->size->metrics.x_scale;
+    const FT_Fixed yScale = face->size->metrics.y_scale;
+    const FT_UShort xPpem = face->size->metrics.x_ppem;
+    const FT_UShort yPpem = face->size->metrics.y_ppem;
+    int glyphW = 0;
+    int glyphH = 0;
+    int bitmapLeft = 0;
+    int bitmapTop = 0;
+    const std::uint8_t* blitSource = nullptr;
+    int blitPitch = 0;
+    bool blitMono = false;
+    if (const RenderedGlyphCacheEntry* cached = state ? FindRenderedGlyph(*state, face, glyphIndex, xScale, yScale, xPpem, yPpem, slantBits, delta.x, delta.y) : nullptr) {
+        *metrics = cached->metrics;
+        glyphW = cached->glyphW;
+        glyphH = cached->glyphH;
+        bitmapLeft = cached->bitmapLeft;
+        bitmapTop = cached->bitmapTop;
+        blitSource = cached->pixels.data();
+        blitPitch = glyphW;
+    } else {
+        FT_Set_Transform(face, nullptr, nullptr);
+        FT_Error error = FT_Load_Glyph(face, glyphIndex, FT_LOAD_NO_HINTING | FT_LOAD_NO_BITMAP | FT_LOAD_VERTICAL_LAYOUT);
+        if (error != 0 || !face->glyph) return SCE_FONT_ERROR_NO_SUPPORT_GLYPH;
+        const FT_GlyphSlot slot = face->glyph;
+        metrics->width = static_cast<float>(slot->metrics.width) / 64.0f;
+        metrics->height = static_cast<float>(slot->metrics.height) / 64.0f;
+        metrics->Horizontal.bearingX = static_cast<float>(slot->metrics.horiBearingX) / 64.0f;
+        metrics->Horizontal.bearingY = static_cast<float>(slot->metrics.horiBearingY) / 64.0f;
+        metrics->Horizontal.advance = static_cast<float>(slot->metrics.horiAdvance) / 64.0f;
+        ApplyRenderSlant(slot, slantRatio, *metrics, 1.0f);
+        if (slot->format == FT_GLYPH_FORMAT_OUTLINE) FT_Outline_Translate(&slot->outline, delta.x, delta.y);
+        error = FT_Render_Glyph(slot, FT_RENDER_MODE_NORMAL);
+        if (error != 0) return SCE_FONT_ERROR_NO_SUPPORT_GLYPH;
+        glyphW = static_cast<int>(slot->bitmap.width);
+        glyphH = static_cast<int>(slot->bitmap.rows);
+        bitmapLeft = slot->bitmap_left;
+        bitmapTop = slot->bitmap_top;
+        if (state && glyphW >= 0 && glyphH >= 0 && static_cast<std::size_t>(glyphW) * static_cast<std::size_t>(glyphH) <= 4096) {
+            RenderedGlyphCacheEntry& entry = AcquireRenderedGlyphSlot(*state, face, glyphIndex, xScale, yScale, xPpem, yPpem, slantBits, delta.x, delta.y);
+            entry.glyphW = glyphW;
+            entry.glyphH = glyphH;
+            entry.bitmapLeft = bitmapLeft;
+            entry.bitmapTop = bitmapTop;
+            entry.metrics = *metrics;
+            UnpackGlyphBitmap(slot->bitmap, glyphW, glyphH, entry.pixels);
+            blitSource = entry.pixels.data();
+            blitPitch = glyphW;
+        } else {
+            blitSource = slot->bitmap.buffer;
+            blitPitch = slot->bitmap.pitch;
+            blitMono = slot->bitmap.pixel_mode == FT_PIXEL_MODE_MONO;
         }
     }
-    const int destX = static_cast<int>(std::floor(x)) + slot->bitmap_left;
-    const int destY = static_cast<int>(std::floor(y)) - slot->bitmap_top;
+    const int destX = static_cast<int>(std::floor(x)) + bitmapLeft;
+    const int destY = static_cast<int>(std::floor(y)) - bitmapTop;
     const int clipX0 = std::clamp(static_cast<int>(surface->sc_x0), 0, surface->width);
     const int clipY0 = std::clamp(static_cast<int>(surface->sc_y0), 0, surface->height);
     const int clipX1 = std::clamp(static_cast<int>(surface->sc_x1), 0, surface->width);
@@ -170,13 +257,8 @@ int RenderGlyphIndexToSurface(FontObj& obj, std::uint32_t glyphIndex, float slan
         updateY = startRow;
         updateW = std::max(0, endColumn - startColumn);
         updateH = std::max(0, endRow - startRow);
-        for (int row = startRow; row < endRow; ++row) {
-            const std::uint8_t* sourceRow = bitmap.data() + static_cast<std::size_t>(row - destY) * static_cast<std::size_t>(glyphW);
-            std::uint8_t* targetRow = targetBase + static_cast<std::size_t>(row) * static_cast<std::size_t>(surface->widthByte);
-            for (int column = startColumn; column < endColumn; ++column) {
-                const std::uint8_t coverage = sourceRow[column - destX];
-                std::memset(targetRow + static_cast<std::size_t>(column) * static_cast<std::size_t>(bytesPerPixel), coverage, static_cast<std::size_t>(bytesPerPixel));
-            }
+        if (updateW > 0 && updateH > 0 && blitSource) {
+            BlitCoverageToSurface(targetBase, surface->widthByte, bytesPerPixel, blitSource, blitPitch, blitMono, destX, destY, startRow, endRow, startColumn, endColumn);
         }
     }
     result->stage = nullptr;
@@ -397,14 +479,23 @@ int Font::GetCharGlyphMetrics(FontHandle handle, std::uint32_t code, FontGlyphMe
     const int scaleRc = StyleStateGetScalePixel(style, &scaleW, &scaleH);
     if (scaleRc != SCE_FONT_OK) return finish(scaleRc);
     if (!state->face) return finish(SCE_FONT_ERROR_NO_SUPPORT_FUNCTION);
+    const auto charW = static_cast<FT_F26Dot6>(static_cast<std::int32_t>(scaleW * 64.0f));
+    const auto charH = static_cast<FT_F26Dot6>(static_cast<std::int32_t>(scaleH * 64.0f));
+    std::uint32_t slantBits = 0;
+    if (useCachedStyle) std::memcpy(&slantBits, &style->slant_ratio, sizeof(slantBits));
+    FontGlyphMetrics localMetrics{};
+    if (LookupGlyphMetrics(*state, code, charW, charH, slantBits, useCachedStyle, &localMetrics)) {
+        if (!CopyOutGuest(metrics, localMetrics)) return finish(SCE_FONT_ERROR_INVALID_PARAMETER);
+        if (usedScaleW) *usedScaleW = scaleW;
+        if (usedScaleH) *usedScaleH = scaleH;
+        return finish(SCE_FONT_OK);
+    }
     FT_UInt glyphIndex = 0;
     const FT_Face face = FaceForCode(*state, code, &glyphIndex);
     if (!face) return finish(SCE_FONT_ERROR_NO_SUPPORT_GLYPH);
-    const auto charW = static_cast<FT_F26Dot6>(static_cast<std::int32_t>(scaleW * 64.0f));
-    const auto charH = static_cast<FT_F26Dot6>(static_cast<std::int32_t>(scaleH * 64.0f));
     FT_F26Dot6 usedW = charW;
     FT_F26Dot6 usedH = charH;
-    if (SetCharSizeCompat(face, charW, charH, 72, 72, &usedW, &usedH) != 0) return finish(SCE_FONT_ERROR_NO_SUPPORT_GLYPH);
+    if (SetStateFaceCharSize(*state, face, charW, charH, 72, 72, &usedW, &usedH) != 0) return finish(SCE_FONT_ERROR_NO_SUPPORT_GLYPH);
     FT_Set_Transform(face, nullptr, nullptr);
     if (FT_Load_Glyph(face, glyphIndex, FT_LOAD_NO_HINTING | FT_LOAD_NO_BITMAP | FT_LOAD_VERTICAL_LAYOUT) != 0) return finish(SCE_FONT_ERROR_NO_SUPPORT_GLYPH);
     const auto ratio = [](FT_F26Dot6 requested, FT_F26Dot6 applied) {
@@ -415,7 +506,6 @@ int Font::GetCharGlyphMetrics(FontHandle handle, std::uint32_t code, FontGlyphMe
     const float ratioX = ratio(charW, usedW);
     const float ratioY = ratio(charH, usedH);
     const FT_GlyphSlot slot = face->glyph;
-    FontGlyphMetrics localMetrics{};
     localMetrics.width = static_cast<float>(slot->metrics.width) / 64.0f * ratioX;
     localMetrics.height = static_cast<float>(slot->metrics.height) / 64.0f * ratioY;
     localMetrics.Horizontal.bearingX = static_cast<float>(slot->metrics.horiBearingX) / 64.0f * ratioX;
@@ -428,6 +518,7 @@ int Font::GetCharGlyphMetrics(FontHandle handle, std::uint32_t code, FontGlyphMe
     localMetrics.Vertical.bearingY = static_cast<float>(vertBearingY) / 64.0f * ratioY;
     localMetrics.Vertical.advance = static_cast<float>(slot->metrics.vertAdvance) / 64.0f * ratioY;
     if (useCachedStyle) ApplyRenderSlant(slot, style->slant_ratio, localMetrics, ratioX);
+    StoreGlyphMetrics(*state, code, charW, charH, slantBits, useCachedStyle, localMetrics);
     if (!CopyOutGuest(metrics, localMetrics)) return finish(SCE_FONT_ERROR_INVALID_PARAMETER);
     if (usedScaleW) *usedScaleW = scaleW;
     if (usedScaleH) *usedScaleH = scaleH;
@@ -516,29 +607,41 @@ int Font::RenderCodeWithStyle(FontHandle handle, std::uint32_t code, const Style
         return driver->set_char_with_dpi(target, style->dpi_x ? style->dpi_x : 0x48, style->dpi_y ? style->dpi_y : 0x48, style->scale_w, style->scale_h, &outScaleX, &outScaleY);
     };
     if (setCharSize(obj) != SCE_FONT_OK) return finish(SCE_FONT_ERROR_NO_SUPPORT_GLYPH);
+    FontState* state = TryGetState(handle);
+    if (state) InvalidateStateFaceSizeCache(*state, static_cast<FT_Face>(obj->ft_face));
     std::uint32_t glyphIndex = 0;
-    if (driver->glyph_index(obj, code, &glyphIndex) == SCE_FONT_OK && glyphIndex != 0) return finish(RenderGlyphIndexToSurface(*obj, glyphIndex, style->slant_ratio, surface, x, y, metrics, result));
-    const FontState* state = TryGetState(handle);
+    if (driver->glyph_index(obj, code, &glyphIndex) == SCE_FONT_OK && glyphIndex != 0) return finish(RenderGlyphIndexToSurface(*obj, glyphIndex, style->slant_ratio, surface, x, y, metrics, result, state));
     FT_UInt fallbackIndex = 0;
     const FT_Face fallbackFace = state ? FallbackFaceForCode(*state, code, &fallbackIndex) : nullptr;
     if (!fallbackFace) return finish(SCE_FONT_ERROR_NO_SUPPORT_GLYPH);
     FontObj fallback = *obj;
     fallback.ft_face = fallbackFace;
     if (setCharSize(&fallback) != SCE_FONT_OK) return finish(SCE_FONT_ERROR_NO_SUPPORT_GLYPH);
-    return finish(RenderGlyphIndexToSurface(fallback, fallbackIndex, style->slant_ratio, surface, x, y, metrics, result));
+    InvalidateStateFaceSizeCache(*state, fallbackFace);
+    return finish(RenderGlyphIndexToSurface(fallback, fallbackIndex, style->slant_ratio, surface, x, y, metrics, result, state));
 }
 
 bool Font::BuildTrueOutline(GeneratedGlyph& glyph) {
+    auto* font = GetNativeFont(glyph.owner);
+    std::uint32_t previousFontLock = 0;
+    if (!AcquireFontLock(font, previousFontLock)) return false;
+    struct FontLock {
+        FontHandleNative* font;
+        std::uint32_t previous;
+        ~FontLock() { ReleaseFontLock(font, previous); }
+    };
+    const FontLock fontLock{font, previousFontLock};
+
     FontState* state = TryGetState(glyph.owner);
     if (!state || !state->face) return false;
-    const auto* font = GetNativeFont(glyph.owner);
-    if (font->magic != HANDLE_MAGIC) return false;
     FT_UInt glyphIndex = 0;
     const FT_Face face = FaceForCode(*state, glyph.codepoint, &glyphIndex);
     if (!face) return false;
     const auto charW = static_cast<FT_F26Dot6>(static_cast<std::int32_t>(glyph.glyph.scale_x * 64.0f));
     const auto charH = static_cast<FT_F26Dot6>(static_cast<std::int32_t>(glyph.glyph.base_scale * 64.0f));
-    if (FT_Set_Char_Size(face, charW, charH, 72, 72) != 0) return false;
+    FT_F26Dot6 usedW = charW;
+    FT_F26Dot6 usedH = charH;
+    if (SetStateFaceCharSize(*state, face, charW, charH, 72, 72, &usedW, &usedH) != 0 || usedW != charW || usedH != charH) return false;
     FT_Set_Transform(face, nullptr, nullptr);
     if (FT_Load_Glyph(face, glyphIndex, FT_LOAD_NO_HINTING | FT_LOAD_NO_BITMAP) != 0) return false;
     const FT_GlyphSlot slot = face->glyph;
@@ -548,6 +651,9 @@ bool Font::BuildTrueOutline(GeneratedGlyph& glyph) {
     glyph.outlinePoints.clear();
     glyph.outlineTags.clear();
     glyph.outlineContours.clear();
+    glyph.outlinePoints.reserve(static_cast<std::size_t>(outline.n_points));
+    glyph.outlineTags.reserve(static_cast<std::size_t>(outline.n_points));
+    glyph.outlineContours.reserve(static_cast<std::size_t>(outline.n_contours));
     for (int i = 0; i < outline.n_points; ++i) {
         glyph.outlinePoints.push_back({static_cast<float>(outline.points[i].x) / 64.0f, static_cast<float>(outline.points[i].y) / 64.0f});
         glyph.outlineTags.push_back(FT_CURVE_TAG(outline.tags[i]) == FT_CURVE_TAG_ON ? 1 : 0);
