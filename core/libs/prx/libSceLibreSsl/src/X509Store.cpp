@@ -408,7 +408,21 @@ LibreSslX509Store* APS5_VABI X509_STORE_new_nid_postfix(void) {
 
 void APS5_VABI X509_STORE_free_nid_postfix(LibreSslX509Store* store) {
     if (!store) return;
-    if (std::atomic_ref<std::int32_t>(store->references).fetch_sub(1) - 1 > 0) return;
+    std::atomic_ref<std::int32_t> references(store->references);
+    if (references.fetch_sub(1) - 1 > 0) return;
+    // A rejected free hands the store back whole, so the title still owns one reference.
+    auto* objects = static_cast<Stack*>(store->objects);
+    bool populated = false;
+    try {
+        populated = HoldsElements(objects, __func__);
+    } catch (...) {
+        references.fetch_add(1);
+        throw;
+    }
+    if (populated) {
+        references.fetch_add(1);
+        NotImplemented_nid_no_patch("X509_STORE_free: stored certificates and CRLs");
+    }
     auto* lookupMethods = static_cast<Stack*>(store->lookupMethods);
     if (lookupMethods && lookupMethods->num > 0) {
         char** const lookups = Elements(lookupMethods, __func__);
@@ -416,8 +430,6 @@ void APS5_VABI X509_STORE_free_nid_postfix(LibreSslX509Store* store) {
             FreeLookup(reinterpret_cast<LibreSslX509Lookup*>(lookups[index]), true, __func__);
     }
     FreeStack(lookupMethods);
-    auto* objects = static_cast<Stack*>(store->objects);
-    if (HoldsElements(objects, __func__)) NotImplemented_nid_no_patch("X509_STORE_free: stored certificates and CRLs");
     FreeStack(objects);
     FreeStack(static_cast<Stack*>(store->exData));
     FreeVerifyParam(store->param, __func__);

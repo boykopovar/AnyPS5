@@ -155,6 +155,22 @@ void Unsupported() {
     static_cast<Stack*>(store->objects)->data = nullptr;
     static_cast<Stack*>(store->objects)->num = 1;
     RequireInvalidArgument([&] { X509_STORE_free_nid_postfix(store); }, "null element array");
+    Require(store->references == 1, "a malformed object stack keeps the reference");
+    static_cast<Stack*>(store->objects)->num = 0;
+    X509_STORE_free_nid_postfix(store);
+
+    store = X509_STORE_new_nid_postfix();
+    Require(X509_STORE_add_lookup_nid_postfix(store, X509_LOOKUP_file_nid_postfix()) != nullptr, "a lookup to keep");
+    auto* objects = static_cast<Stack*>(store->objects);
+    LibreSslX509Crl crl {};
+    objects->data[0] = reinterpret_cast<char*>(&crl);
+    objects->num = 1;
+    RequireThrows([&] { X509_STORE_free_nid_postfix(store); }, "a store holding a CRL");
+    Require(store->references == 1 && static_cast<Stack*>(store->lookupMethods)->num == 1,
+        "a refused free keeps the reference and the lookups");
+    objects->data[0] = nullptr;
+    objects->num = 0;
+    X509_STORE_free_nid_postfix(store);
 }
 
 void LookupStack() {
