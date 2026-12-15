@@ -6393,7 +6393,7 @@ void ResolveLabelTrap(std::uintptr_t begin, std::uintptr_t end) {
         LabelDemand::Resolve(begin, end);
         return;
     }
-    ReadbackRings::Hit(begin, end, StorageTexture::FlipSerial());
+    ReadbackRings::Hit(begin, end, StorageTexture::FlipSerial(), !GuestWriteWatch::GuestWriteWatchReadTrapResolvingWrite_nid_postfix());
     const auto bytes = static_cast<std::size_t>(end - begin);
     GuestMemory::FlushGpuWrites(begin, bytes);
     while (LabelTrapResolveWaits(begin, bytes)) {
@@ -7273,10 +7273,8 @@ bool StorageTexture::trapResidentReads(std::uint64_t address, std::size_t bytes)
         if (std::any_of(pending.textures.begin(), pending.textures.end(), shares) || std::any_of(pending.flushing.begin(), pending.flushing.end(), shares)) return false;
     }
     if (DirectMemoryAliased_nid_postfix(static_cast<std::uintptr_t>(address), bytes)) return false;
-    if (ReadbackRings::AtLabel(address, address + bytes, false, FlipSerial()) == ReadbackRings::Decision::Store) {
-        ReadbackRings::Stored(address, address + bytes);
-        return false;
-    }
+    const bool held = ReadbackRings::Enabled() && GuestWriteWatch::GuestWriteWatchHoldsReadTrap_nid_postfix(static_cast<std::uintptr_t>(address), bytes);
+    if (ReadbackRings::AtLabel(address, address + bytes, held, FlipSerial()) == ReadbackRings::Decision::Store) return false;
     if (TrapTextureReads(address, bytes)) return true;
     ReadbackRings::Disarm(address, address + bytes);
     return false;
@@ -7291,14 +7289,23 @@ std::size_t StorageTexture::storeEagerOrTrap(const std::vector<std::pair<std::ui
     std::size_t stored = 0;
     for (const auto& [address, bytes] : eager) {
         const auto end = address + bytes;
-        if (FlushPending(address, bytes, nullptr, reason)) {
+        auto& pending = Pending();
+        const auto same = [&](const StorageTexture* texture) { return texture->descriptor.baseAddress == address && texture->guestBytes == bytes; };
+        std::shared_ptr<StorageTexture> image;
+        {
+            std::lock_guard lock(pending.mutex);
+            if (const auto found = std::find_if(pending.textures.begin(), pending.textures.end(), same); found != pending.textures.end()) image = (*found)->weak_from_this().lock();
+        }
+        const auto before = image != nullptr ? image->writeBacksRecorded.load(std::memory_order_acquire) : 0;
+        static_cast<void>(FlushPending(address, bytes, nullptr, reason));
+        if (image == nullptr) continue;
+        if (image->writeBacksRecorded.load(std::memory_order_acquire) != before) {
             ReadbackRings::Stored(address, end);
             ++stored;
             continue;
         }
-        auto& pending = Pending();
         std::lock_guard lock(pending.mutex);
-        const auto left = std::find_if(pending.textures.begin(), pending.textures.end(), [&](const StorageTexture* texture) { return texture->descriptor.baseAddress == address && texture->guestBytes == bytes && texture->pendingUnitInside(address, bytes); });
+        const auto left = std::find_if(pending.textures.begin(), pending.textures.end(), [&](const StorageTexture* texture) { return texture == image.get() && texture->pendingUnitInside(address, bytes); });
         if (left == pending.textures.end()) continue;
         const auto generation = GuestWriteWatch::GuestWriteWatchReadTrapGeneration_nid_postfix();
         if (TrapTextureReads(address, bytes)) {
@@ -10029,6 +10036,7 @@ void StorageTexture::storeLayers(const std::vector<bool>& layers) {
         settle(true);
         return;
     }
+    writeBacksRecorded.fetch_add(1, std::memory_order_acq_rel);
     if (const auto* import = HostImportFor(context, descriptor.baseAddress, static_cast<std::size_t>(guestBytes))) segments.push_back({import, descriptor.baseAddress, descriptor.baseAddress + guestBytes});
     else segments = importSegments();
     const bool intoShadow = blockUnits && guestBytes > SmallStoreBytes && UnitShadowEnabled();

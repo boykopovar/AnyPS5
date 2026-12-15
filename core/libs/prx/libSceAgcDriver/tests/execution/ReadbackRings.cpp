@@ -375,6 +375,39 @@ void OnlyRecordedCopiesCountTowardTheProbe() {
     Require(Arm(0, false, 2) == ReadbackRings::Decision::Trap && ReadbackRings::Counts().probes == 1, "the probe was not due after one recorded copy-back");
 }
 
+void WriteHitsAreNoReads() {
+    const RingScope scope(true, 1);
+    for (int write = 0; write < 2 * PromoteAfter; ++write) {
+        Require(Arm(0, false, 0) == ReadbackRings::Decision::Trap, "a range only written was not trapped at its label");
+        ReadbackRings::Hit(RangeAt(0), RangeAt(0) + RangeBytes, 0, false);
+    }
+    Require(!PromotedRange(0), "trapped CPU writes promoted a range");
+    ReadFrames(0, PromoteAfter - 1, 0);
+    Require(Arm(0, false, 0) == ReadbackRings::Decision::Trap, "the third label did not trap the range");
+    ReadbackRings::Hit(RangeAt(0), RangeAt(0) + RangeBytes, 0, false);
+    ReadFrames(0, PromoteAfter - 1, 0);
+    Require(!PromotedRange(0), "a trapped CPU write did not end the run of reads");
+    ReadFrames(0, 1, 0);
+    Require(PromotedRange(0), "three trapped reads in a row after a write did not promote the range");
+    Require(StoredEagerly(0, 0), "a promoted range was not copied back eagerly");
+    Require(Arm(0, false, 0) == ReadbackRings::Decision::Trap, "the due probe did not trap the range");
+    ReadbackRings::Hit(RangeAt(0), RangeAt(0) + RangeBytes, 1, false);
+    Require(!PromotedRange(0) && ReadbackRings::Counts().demoted == 1, "a probe a CPU write ended did not demote the range");
+}
+
+void StoresCountOnlyAfterAStoreDecision() {
+    const RingScope scope(true, 2);
+    Promote(0, 0);
+    ReadbackRings::Stored(RangeAt(0), RangeAt(0) + RangeBytes);
+    Require(ReadbackRings::Counts().eagerStores == 0, "a copy-back the rings did not decide was counted as eager");
+    Require(Arm(0, false, 0) == ReadbackRings::Decision::Store, "a promoted range was trapped at its label");
+    ReadbackRings::Stored(RangeAt(0), RangeAt(0) + RangeBytes);
+    ReadbackRings::Stored(RangeAt(0), RangeAt(0) + RangeBytes);
+    Require(ReadbackRings::Counts().eagerStores == 1, "one decided copy-back was not counted exactly once");
+    Require(StoredEagerly(0, 0), "a promoted range was trapped before its probe was due");
+    Require(Arm(0, false, 0) == ReadbackRings::Decision::Trap && ReadbackRings::Counts().probes == 1, "the probe was not due after two counted copy-backs");
+}
+
 void LabelsDemoteAProbeLeftInPlace() {
     constexpr std::uint32_t Interval = 1;
     const RingScope scope(true, Interval);
@@ -523,6 +556,50 @@ void CpuStoreIntoPromotedRingIsKept() {
     }
 }
 
+void CpuWritesDoNotPromote() {
+    const RingScope scope(true, 1000);
+    ArenaSurface surface;
+    const auto begin = AddressOf(surface.Texels());
+    const auto resolves = ReadbackRings::Counts().resolves;
+    for (int frame = 0; frame < 2 * PromoteAfter; ++frame) {
+        StoreThenLabel(surface.Texels(), frame, Frame("CPU writes", frame));
+        Require(Trapped(surface.Texels()), Frame("CPU writes", frame) + ": the label did not trap the image the dispatch wrote");
+        reinterpret_cast<volatile std::uint32_t*>(surface.Texels())[TexelCount - 1] = Written;
+        Require(Untrapped(surface.Texels()), Frame("CPU writes", frame) + ": the CPU write did not store the image and give back its pages");
+    }
+    Require(ReadbackRings::Counts().resolves - resolves == static_cast<std::uint64_t>(2 * PromoteAfter), "the CPU writes did not each resolve a read trap");
+    Require(!ReadbackRings::Promoted(begin, begin + Block), "trapped CPU writes promoted the image");
+}
+
+void CpuOverwriteCountsNoCopyBack() {
+    const RingScope scope(true, 1000);
+    ArenaSurface surface;
+    int frame = 0;
+    const auto expected = Promote(surface.Texels(), frame, "CPU overwrite");
+    std::vector<std::uint32_t> words;
+    Store(words, surface.Texels(), frame);
+    Packet packet{words.data(), static_cast<std::uint32_t>(words.size()), 0, {}};
+    AgcDriver::Submit(&packet, 0);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (!Pending(surface.Texels())) {
+        Require(std::chrono::steady_clock::now() < deadline, Frame("CPU overwrite", frame) + ": the dispatch never left the image pending");
+        std::this_thread::yield();
+    }
+    if (AgcDriver::DriverDetail::DrawPipeline::Depth() != 0) AgcDriver::DriverDetail::DrawPipeline::Queue0().Drain(AgcDriver::DriverDetail::DrawPipeline::DrainReason::Submission);
+    auto* texels = reinterpret_cast<volatile std::uint32_t*>(surface.Texels());
+    for (std::size_t index = 0; index < TexelCount; ++index) texels[index] = Written;
+    Require(Pending(surface.Texels()), Frame("CPU overwrite", frame) + ": the CPU stores dropped the pending image before the label");
+    const auto before = ReadbackRings::Counts();
+    StorageTexture::StoreReadbackBeforeLabel("label");
+    const auto after = ReadbackRings::Counts();
+    Require(Untrapped(surface.Texels()), Frame("CPU overwrite", frame) + ": the label trapped or kept pending an image the CPU overwrote");
+    Require(after.eagerStores == before.eagerStores, Frame("CPU overwrite", frame) + ": a label whose copy-back kept every block for the CPU counted an eager copy-back");
+    const auto texelsRead = Read(surface.Texels());
+    Require(std::all_of(texelsRead.begin(), texelsRead.end(), [](std::uint32_t texel) { return texel == Written; }), Frame("CPU overwrite", frame) + ": the label copy-back overwrote the CPU's stores");
+    ++frame;
+    ReadEagerFrame(surface.Texels(), frame, expected, "CPU overwrite");
+}
+
 void QueuedReadKeepsThePromotedImageTrapped() {
     using AgcDriver::DriverDetail::DrawPipeline;
     if (DrawPipeline::Depth() == 0) {
@@ -627,6 +704,8 @@ int main() {
         LateHitStartsNoStreak();
         FailedTrapResetsTheStreak();
         OnlyRecordedCopiesCountTowardTheProbe();
+        WriteHitsAreNoReads();
+        StoresCountOnlyAfterAStoreDecision();
         LabelsDemoteAProbeLeftInPlace();
         FullTableKeepsPromotedRanges();
         SwitchedOffTracksNothing();
@@ -656,6 +735,8 @@ int main() {
         ProbeEndedByAGpuReaderDemotes();
         StoppedReadsDemoteWhileOtherTrapsChurn();
         CpuStoreIntoPromotedRingIsKept();
+        CpuWritesDoNotPromote();
+        CpuOverwriteCountsNoCopyBack();
         QueuedReadKeepsThePromotedImageTrapped();
         AgcDriverShutdown_nid_postfix();
         std::puts("readback ring tests passed");

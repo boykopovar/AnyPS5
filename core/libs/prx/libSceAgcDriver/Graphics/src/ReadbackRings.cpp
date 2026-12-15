@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <mutex>
+#include <utility>
 #include <vector>
 
 namespace AgcDriver::Graphics::ReadbackRings {
@@ -33,6 +34,7 @@ struct Entry {
     bool armed = false;
     bool promoted = false;
     bool probing = false;
+    bool storeDecided = false;
 };
 
 struct Table {
@@ -105,6 +107,7 @@ Decision AtLabel(std::uint64_t begin, std::uint64_t end, bool alreadyTrapped, st
     std::lock_guard lock(table.mutex);
     auto& entry = findOrAdd(table, begin, end);
     entry.lastUse = ++table.clock;
+    entry.storeDecided = false;
     if (entry.armed && alreadyTrapped) {
         if (entry.probing && !consecutive(entry, flip)) demote(entry);
         return Decision::Trap;
@@ -115,6 +118,7 @@ Decision AtLabel(std::uint64_t begin, std::uint64_t end, bool alreadyTrapped, st
     }
     if (entry.promoted && entry.storesSinceProbe < probeEvery.load(std::memory_order_relaxed)) {
         entry.armed = false;
+        entry.storeDecided = true;
         return Decision::Store;
     }
     if (entry.promoted) {
@@ -127,7 +131,7 @@ Decision AtLabel(std::uint64_t begin, std::uint64_t end, bool alreadyTrapped, st
     return Decision::Trap;
 }
 
-void Hit(std::uint64_t begin, std::uint64_t end, std::uint64_t flip) {
+void Hit(std::uint64_t begin, std::uint64_t end, std::uint64_t flip, bool read) {
     resolves.fetch_add(1, std::memory_order_relaxed);
     if (end <= begin || !Enabled()) return;
     auto& table = Rings();
@@ -135,7 +139,7 @@ void Hit(std::uint64_t begin, std::uint64_t end, std::uint64_t flip) {
     for (auto& entry : table.entries) {
         if (!entry.armed || entry.end <= begin || end <= entry.begin) continue;
         entry.armed = false;
-        const bool inRow = consecutive(entry, flip);
+        const bool inRow = read && consecutive(entry, flip);
         if (entry.probing) {
             entry.probing = false;
             if (!inRow) demote(entry);
@@ -154,7 +158,7 @@ void Stored(std::uint64_t begin, std::uint64_t end) {
     auto& table = Rings();
     std::lock_guard lock(table.mutex);
     auto* entry = find(table, begin, end);
-    if (entry == nullptr || !entry->promoted) return;
+    if (entry == nullptr || !entry->promoted || !std::exchange(entry->storeDecided, false)) return;
     ++entry->storesSinceProbe;
     eagerStores.fetch_add(1, std::memory_order_relaxed);
 }

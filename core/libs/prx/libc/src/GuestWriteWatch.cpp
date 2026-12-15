@@ -719,6 +719,11 @@ public:
         return _dropped.load(std::memory_order_acquire);
     }
 
+    bool Holds(std::uintptr_t begin, std::uintptr_t end) {
+        const std::lock_guard lock(_lock);
+        return std::any_of(_traps.begin(), _traps.end(), [&](const Trap& trap) { return trap.owner == 0 && trap.begin == begin && trap.end == end; });
+    }
+
     void ReleaseReads(std::uintptr_t begin, std::uintptr_t end) {
         if (end <= begin) return;
         const std::lock_guard lock(_lock);
@@ -1435,6 +1440,13 @@ public:
         return true;
     }
 
+    bool HoldsReadTrap(std::uintptr_t begin, std::uintptr_t end) {
+        if (!_available || end <= begin) return false;
+        const Lock lock(_lock);
+        const auto [same, other] = _traps.equal_range(begin);
+        return std::any_of(same, other, [&](const auto& trap) { return trap.second == end; });
+    }
+
     void ReadTraps(std::uintptr_t begin, std::uintptr_t end, void (*trapped)(void*, std::uintptr_t, std::uintptr_t), void* context) {
         if (!_available || end <= begin || !_trapping.load(std::memory_order_acquire)) return;
         std::vector<std::pair<std::uintptr_t, std::uintptr_t>> runs;
@@ -2014,6 +2026,14 @@ const bool g_opened = (Watch::Get(), true);
 #elif defined(APS5_WINDOWS_READ_TRAPS)
 constexpr std::uintptr_t PageBytes = 4096;
 
+thread_local bool resolvingWrite = false;
+
+struct ResolvingWrite {
+    bool previous;
+    explicit ResolvingWrite(bool write) : previous(std::exchange(resolvingWrite, write)) {}
+    ~ResolvingWrite() { resolvingWrite = previous; }
+};
+
 class TrapLock {
 public:
     void lock() {
@@ -2118,6 +2138,11 @@ public:
         return _dropped.load(std::memory_order_acquire);
     }
 
+    bool Holds(std::uintptr_t begin, std::uintptr_t end) {
+        const std::lock_guard lock(_lock);
+        return std::any_of(_traps.begin(), _traps.end(), [&](const Trap& trap) { return trap.owner == 0 && trap.begin == begin && trap.end == end; });
+    }
+
     void ReleaseReads(std::uintptr_t begin, std::uintptr_t end) {
         if (end <= begin) return;
         const std::lock_guard lock(_lock);
@@ -2130,7 +2155,7 @@ public:
         restore(released);
     }
 
-    bool HandleFault(std::uintptr_t address) {
+    bool HandleFault(std::uintptr_t address, bool write = false) {
         if (!_trapping.load(std::memory_order_acquire)) return false;
         const KeepErrors keep;
         const auto page = pageStart(address);
@@ -2164,6 +2189,7 @@ public:
             if (slot == nullptr) SwitchToThread();
         }
         slot->page = page;
+        slot->write = write;
         slot->thread.store(self, std::memory_order_release);
         slot->state.store(Queued, std::memory_order_release);
         ReleaseSemaphore(_wake, 1, nullptr);
@@ -2230,6 +2256,7 @@ private:
         std::atomic<unsigned> state{Free};
         std::atomic<DWORD> thread{0};
         std::uintptr_t page = 0;
+        bool write = false;
         HANDLE done = nullptr;
     };
 
@@ -2305,7 +2332,7 @@ private:
     static LONG CALLBACK fault(EXCEPTION_POINTERS* info) {
         const auto* record = info->ExceptionRecord;
         if (record->ExceptionCode != EXCEPTION_ACCESS_VIOLATION || record->NumberParameters < 2) return EXCEPTION_CONTINUE_SEARCH;
-        return Get().HandleFault(static_cast<std::uintptr_t>(record->ExceptionInformation[1])) ? EXCEPTION_CONTINUE_EXECUTION : EXCEPTION_CONTINUE_SEARCH;
+        return Get().HandleFault(static_cast<std::uintptr_t>(record->ExceptionInformation[1]), record->ExceptionInformation[0] == 1) ? EXCEPTION_CONTINUE_EXECUTION : EXCEPTION_CONTINUE_SEARCH;
     }
 
     void resolveLoop() {
@@ -2318,6 +2345,7 @@ private:
                 if (!slot.state.compare_exchange_strong(expected, Running, std::memory_order_acq_rel)) continue;
                 const auto page = slot.page;
                 waitForResolving(page, page + PageBytes);
+                const ResolvingWrite access(slot.write);
                 resolve(page, page + PageBytes);
                 slot.state.store(Done, std::memory_order_release);
                 ReleaseSemaphore(slot.done, 1, nullptr);
@@ -2458,6 +2486,7 @@ private:
         for (;;) {
             if (_trapping.load(std::memory_order_acquire)) {
                 waitForResolving(first, last);
+                const ResolvingWrite access(true);
                 resolve(first, last);
             }
             const std::lock_guard lock(_lock);
@@ -2908,6 +2937,26 @@ std::uint64_t GuestWriteWatchReadTrapChanges_nid_postfix() {
     return ReadTraps::Get().Changes();
 #else
     return 0;
+#endif
+}
+
+bool GuestWriteWatchHoldsReadTrap_nid_postfix(std::uintptr_t address, std::size_t bytes) {
+#if defined(__APPLE__)
+    return bytes != 0 && address + bytes > address && Watch::Get().HoldsReadTrap(address, address + bytes);
+#elif defined(APS5_LINUX_READ_TRAPS) || defined(APS5_WINDOWS_READ_TRAPS)
+    return bytes != 0 && address + bytes > address && ReadTraps::Get().Holds(address, address + bytes);
+#else
+    static_cast<void>(address);
+    static_cast<void>(bytes);
+    return false;
+#endif
+}
+
+bool GuestWriteWatchReadTrapResolvingWrite_nid_postfix() {
+#if defined(APS5_WINDOWS_READ_TRAPS)
+    return resolvingWrite;
+#else
+    return false;
 #endif
 }
 
