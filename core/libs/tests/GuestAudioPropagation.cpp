@@ -284,6 +284,29 @@ int main() {
     Require(sceAudioPropagationSystemEnumHandles(reinterpret_cast<AudioPropagationHandle*>(0x10), 1) == AudioPropagation::ErrorNullPointer, "enum handles into an unwritable array");
     AudioPropagationHandle twice = 0;
     RequireThrows<std::invalid_argument>([&] { sceAudioPropagationSystemCreate(&options, &memory, &twice); }, "second system in the same memory");
+    {
+        auto gateOptions = options;
+        gateOptions.flags = 4;
+        auto gateMemory = Memory();
+        Require(sceAudioPropagationSystemQueryMemory(&gateOptions, &gateMemory) == 0, "gate system memory query");
+        std::vector<std::uint64_t> gateArena((gateMemory.size_cpu_mem + 7) / 8);
+        gateMemory.p_cpu_mem = gateArena.data();
+        AudioPropagationHandle gateSystem = 0;
+        Require(sceAudioPropagationSystemCreate(&gateOptions, &gateMemory, &gateSystem) == 0, "gate system create");
+        const float validGate = 0.5f;
+        const float lowGate = -0.1f;
+        const float highGate = 1.1f;
+        const AudioPropagation::Attribute validGateAttr{0x20001, 0, &validGate, sizeof(validGate), 0, 0};
+        const AudioPropagation::Attribute lowGateAttr{0x20001, 0, &lowGate, sizeof(lowGate), 0, 0};
+        const AudioPropagation::Attribute highGateAttr{0x20001, 0, &highGate, sizeof(highGate), 0, 0};
+        Require(sceAudioPropagationSystemSetAttributes(gateSystem, &validGateAttr, 1) == 0, "gate attribute with flags enabled");
+        Require(sceAudioPropagationSystemSetAttributes(gateSystem, &lowGateAttr, 1) == AudioPropagation::ErrorInvalidArgument, "gate attribute below range");
+        Require(sceAudioPropagationSystemSetAttributes(gateSystem, &highGateAttr, 1) == AudioPropagation::ErrorInvalidArgument, "gate attribute above range");
+        Require(sceAudioPropagationSystemDestroy(gateSystem) == 0, "gate system destroy");
+    }
+    const float disabledGate = 0.5f;
+    const AudioPropagation::Attribute disabledGateAttr{0x20001, 0, &disabledGate, sizeof(disabledGate), 0, 0};
+    Require(sceAudioPropagationSystemSetAttributes(system, &disabledGateAttr, 1) == AudioPropagation::ErrorInvalidArgument, "gate attribute without flags");
 
     const std::uint64_t value = 0;
     const auto attribute = Attribute(&value, sizeof(value));
@@ -508,17 +531,28 @@ int main() {
     Require(repeated == path, "rejected path lookup changed the output");
     Require(sceAudioPropagationSourceGetAudioPath(source, 0, nullptr) == AudioPropagation::ErrorNullPointer, "null path output");
     {
+        std::array<AudioPropagationHandle, AudioPropagation::MaxPaths> expected{};
+        for (std::uint32_t index = 0; index < count; ++index) {
+            Require(sceAudioPropagationSourceGetAudioPath(source, index, &expected[index]) == 0, "query path handle");
+        }
         std::uint64_t queried[AudioPropagation::MaxPaths + 2];
-        std::fill(std::begin(queried), std::end(queried), 0x5a5a5a5a5a5a5a5aull);
         Require(sceAudioPropagationSourceQueryAudioPaths(0, queried, sizeof(queried)) == AudioPropagation::ErrorInvalidHandle, "query on handle 0");
         Require(sceAudioPropagationSourceQueryAudioPaths(0, nullptr, 0) == AudioPropagation::ErrorInvalidHandle, "query handle checked before the null output");
         Require(sceAudioPropagationSourceQueryAudioPaths(source, nullptr, 0) == AudioPropagation::ErrorNullPointer, "query with a null output");
         for (const std::size_t size : {std::size_t{0}, 3 * sizeof(std::uint64_t) + 7, sizeof(queried)}) {
-            Require(sceAudioPropagationSourceQueryAudioPaths(source, queried, size) == 0, "a source with no paths set did not report 0");
+            std::fill(std::begin(queried), std::end(queried), 0x5a5a5a5a5a5a5a5aull);
+            Require(sceAudioPropagationSourceQueryAudioPaths(source, queried, size) == count, "query did not report the path capacity");
+            const std::size_t writable = std::min<std::size_t>(size / sizeof(std::uint64_t), count);
+            for (std::size_t index = 0; index < writable; ++index) {
+                Require(queried[index] == expected[index], "query wrote the wrong path handle");
+            }
+            for (std::size_t index = writable; index < std::size(queried); ++index) {
+                Require(queried[index] == 0x5a5a5a5a5a5a5a5aull, "query wrote past the requested size");
+            }
         }
-        Require(std::all_of(std::begin(queried), std::end(queried), [](std::uint64_t value) { return value == 0x5a5a5a5a5a5a5a5aull; }), "a query of a source with no paths wrote a handle");
         errno = 71;
-        Require(sceAudioPropagationSourceQueryAudioPaths(source, reinterpret_cast<std::uint64_t*>(0x10), sizeof(queried)) == 0 && errno == 71, "a query with nothing to write touched an unwritable buffer");
+        Require(sceAudioPropagationSourceQueryAudioPaths(source, reinterpret_cast<std::uint64_t*>(0x10), 0) == count && errno == 71, "a zero-size query touched an unwritable buffer");
+        Require(sceAudioPropagationSourceQueryAudioPaths(source, reinterpret_cast<std::uint64_t*>(0x10), sizeof(queried)) == AudioPropagation::ErrorNullPointer && errno == 71, "a query with handles to write accepted an unwritable buffer");
     }
     errno = 71;
     Require(sceAudioPropagationSourceGetAudioPath(source, 0, reinterpret_cast<AudioPropagationHandle*>(0x10)) == AudioPropagation::ErrorNullPointer, "unwritable path output");

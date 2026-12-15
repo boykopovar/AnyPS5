@@ -50,6 +50,7 @@ struct SystemState {
     std::uint32_t maxMaterials;
     std::uint32_t pathCapacityPerSource;
     float propagationSpeed;
+    std::uint32_t flags;
 };
 
 struct SystemLockState {
@@ -111,6 +112,7 @@ struct SourceRender {
 struct SystemAttributes {
     std::array<float, 3> position{0.0f, 0.0f, 0.0f};
     AudioPropagationHandle room = 0;
+    float gateValue = 0.0f;
 };
 
 struct SourceState {
@@ -673,6 +675,7 @@ std::int32_t APS5_VABI sceAudioPropagationSystemCreate(const SystemOptions* opti
         localOptions.maxMaterials,
         localOptions.reflectionOrder == 1 ? 6u : 36u,
         localOptions.propagationSpeed,
+        localOptions.flags,
     })) return ErrorNullPointer;
     state.systems.insert(address);
     state.systemOrder.push_back(address);
@@ -725,6 +728,7 @@ std::int32_t APS5_VABI sceAudioPropagationSystemSetAttributes(AudioPropagationHa
     auto& state = registry();
     std::lock_guard lock(state.mutex);
     requireSystem(state, system, __func__);
+    const auto flags = reinterpret_cast<const SystemState*>(system)->flags;
     std::int32_t result = 0;
     const auto validation = withValidatedAttributes(attributes, count, __func__, [&](const Attribute* validated, std::uint32_t validatedCount) {
         auto& sysAttr = state.systemAttrs[system];
@@ -738,6 +742,15 @@ std::int32_t APS5_VABI sceAudioPropagationSystemSetAttributes(AudioPropagationHa
                     result = ErrorInvalidHandle;
                 } else {
                     sysAttr.room = room;
+                }
+            } else if (attribute.id == 0x20001 && (flags & 4u) != 0) {
+                float value = 0.0f;
+                if (!copyGuestIn(value, static_cast<const float*>(attribute.value))) {
+                    result = ErrorNullPointer;
+                } else if (!(value >= 0.0f && value <= 1.0f)) {
+                    result = ErrorInvalidArgument;
+                } else {
+                    sysAttr.gateValue = value;
                 }
             } else {
                 result = ErrorInvalidArgument;
@@ -1102,8 +1115,12 @@ std::int32_t APS5_VABI sceAudioPropagationSourceQueryAudioPaths(AudioPropagation
     const auto found = state.objects.find(source);
     if (found == state.objects.end() || found->second.kind != Kind::Source || !liveSystem(state, found->second.system)) return ErrorInvalidHandle;
     if (!paths) return ErrorNullPointer;
-    static_cast<void>(size);
-    return 0;
+    const auto& owned = state.sources.at(source).pathHandles;
+    const std::size_t writable = std::min(size / sizeof(std::uint64_t), owned.size());
+    for (std::size_t index = 0; index < writable; ++index) {
+        if (!copyGuestOut(paths + index, owned[index])) return ErrorNullPointer;
+    }
+    return static_cast<int>(owned.size());
 }
 
 std::int32_t APS5_VABI sceAudioPropagationPathGetNumPoints(AudioPropagationHandle path, std::uint32_t* count) {
