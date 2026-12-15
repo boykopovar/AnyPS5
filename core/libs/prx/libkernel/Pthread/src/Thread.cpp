@@ -27,6 +27,7 @@
 #include <cstring>
 #include <functional>
 #include <limits>
+#include <list>
 #include <map>
 #include <mutex>
 #include <unordered_set>
@@ -1090,6 +1091,13 @@ static void finishThread(PthreadPrivate* self, void* retval) {
 #endif
 }
 
+#ifdef _WIN32
+static void HoldStackUntilCollected(PthreadPrivate* self) {
+    std::unique_lock<std::mutex> lk(self->_join_mtx);
+    self->_collected_cv.wait(lk, [self] { return self->_detached.load(std::memory_order_acquire) || self->_joined.load(std::memory_order_acquire); });
+}
+#endif
+
 bool ThreadCancel::Requested() {
     return CurrentGuestState().current && !CurrentGuestState().exiting && CurrentGuestState().cancelState == GUEST_CANCEL_ENABLE && CurrentGuestState().current->cancelPending.load();
 }
@@ -1247,28 +1255,46 @@ extern "C" void APS5_Test_SetFinalThreadReleaseHook(Pthread thread, FinalThreadR
     finalThreadReleaseTestTarget.store(static_cast<PthreadPrivate*>(thread), std::memory_order_release);
 }
 
+static constexpr std::size_t MAX_RETAINED_JOINED_THREADS = 100;
+
+struct RetainedJoinedThread {
+    PthreadPrivate* thread;
+    std::list<Pthread*>::iterator order;
+};
+
 extern "C" void APS5_Test_SetJoinWindowHook(Pthread thread, JoinWindowTestHook hook) {
     joinWindowTestHook.store(hook, std::memory_order_relaxed);
 }
 
 static std::mutex joinedLock;
-static std::map<Pthread*, PthreadPrivate*> joinedThreads;
+static std::list<Pthread*> joinedOrder;
+static std::map<Pthread*, RetainedJoinedThread> joinedThreads;
+
+static PthreadPrivate* ForgetJoinedThread(std::map<Pthread*, RetainedJoinedThread>::iterator found) {
+    PthreadPrivate* const joined = found->second.thread;
+    joinedOrder.erase(found->second.order);
+    joinedThreads.erase(found);
+    return joined;
+}
 
 static void RetainJoinedThread(PthreadPrivate* thread) {
     std::lock_guard lock(joinedLock);
     Pthread* const storage = thread->_handleStorage;
-    const auto found = joinedThreads.find(storage);
-    if (found != joinedThreads.end() && found->second != thread) ReleaseThread(found->second);
-    joinedThreads[storage] = thread;
+    if (const auto found = joinedThreads.find(storage); found != joinedThreads.end()) {
+        PthreadPrivate* const previous = ForgetJoinedThread(found);
+        if (previous != thread) ReleaseThread(previous);
+    }
+    joinedOrder.push_back(storage);
+    joinedThreads.emplace(storage, RetainedJoinedThread{thread, std::prev(joinedOrder.end())});
+    if (joinedThreads.size() > MAX_RETAINED_JOINED_THREADS)
+        ReleaseThread(ForgetJoinedThread(joinedThreads.find(joinedOrder.front())));
 }
 
 static void RecycleJoinedThread(Pthread* storage) {
     std::lock_guard lock(joinedLock);
     const auto found = joinedThreads.find(storage);
     if (found == joinedThreads.end()) return;
-    PthreadPrivate* joined = found->second;
-    joinedThreads.erase(found);
-    ReleaseThread(joined);
+    ReleaseThread(ForgetJoinedThread(found));
 }
 
 #ifdef _WIN32
@@ -1372,6 +1398,7 @@ static unsigned __stdcall StartNativeThread(void* opaque) {
     auto guest = std::move(args->guest);
     args.reset();
     RunThread(std::move(guest));
+    HoldStackUntilCollected(self);
     CurrentGuestState().current = nullptr;
     asm volatile("ldmxcsr %0" : : "m"(self->hostMxcsr));
     ReleaseThread(self);
@@ -1622,6 +1649,7 @@ int APS5_VABI JoinThread_nid_no_patch(Pthread thread, void** retval, const Kerne
         if (thread->_joined.exchange(true, std::memory_order_acq_rel)) return SCE_KERNEL_ERROR_ESRCH;
     }
 #ifdef _WIN32
+    thread->_collected_cv.notify_all();
     if (WaitForSingleObject(thread->nativeHandle, INFINITE) != WAIT_OBJECT_0)
         throw std::system_error(GetLastError(), std::system_category(), "Joining guest thread");
 #else
@@ -1653,6 +1681,7 @@ int APS5_VABI scePthreadDetach(Pthread thread) {
     }
     registered.unlock();
 #ifdef _WIN32
+    thread->_collected_cv.notify_all();
     ReleaseThread(thread);
 #else
     if (const int result = pthread_detach(thread->hostThread); result != 0)
@@ -1673,6 +1702,7 @@ void APS5_VABI scePthreadExit(void* retval) {
     CurrentGuestState().current = nullptr;
     asm volatile("ldmxcsr %0" : : "m"(self->hostMxcsr));
 #ifdef _WIN32
+    HoldStackUntilCollected(self);
     ReleaseThread(self);
     _endthreadex(0);
 #else
