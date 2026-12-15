@@ -36,6 +36,7 @@ alignas(256) constexpr std::array<std::uint32_t, 5> StoreOne{0x34020082u, 0x4a04
 alignas(256) constexpr std::array<std::uint32_t, 5> StoreTwo{0x34020082u, 0x4a040082u, 0xe0701000u, 0x80000201u, 0xbf810000u};
 alignas(256) constexpr std::array<std::uint32_t, 5> StoreThree{0x34020082u, 0x4a040083u, 0xe0701000u, 0x80000201u, 0xbf810000u};
 alignas(256) constexpr std::array<std::uint32_t, 5> StoreFour{0x34020082u, 0x4a040084u, 0xe0701000u, 0x80000201u, 0xbf810000u};
+alignas(256) constexpr std::array<std::uint32_t, 11> StoreThroughTableCode{0x34020082u, 0xf4080100u, 0xfa000000u, 0xf4000200u, 0xfa000010u, 0xbf8cc07fu, 0x4a020208u, 0x4a040081u, 0xe0701000u, 0x80010201u, 0xbf810000u};
 alignas(256) constexpr std::array<std::uint32_t, 5> SkippedCode{0x34020082u, 0x4a040085u, 0xe0701000u, 0x80000201u, 0xbf810000u};
 constexpr std::uint32_t Format32UInt = 20;
 constexpr std::uint32_t Type2D = 9;
@@ -53,6 +54,7 @@ std::array<std::uint32_t*, Builds> Targets{};
 std::uint32_t* Spare = nullptr;
 std::uint32_t* Copied = nullptr;
 std::uint32_t* ImageMemory = nullptr;
+std::uint32_t* TableMemory = nullptr;
 
 std::uint32_t* NewBlock() {
 #ifdef _WIN32
@@ -80,9 +82,9 @@ void Register(const std::uint32_t* code, std::size_t bytes) {
     AgcDriverRegisterShader_nid_postfix(&shader);
 }
 
-void AddBuffer(std::vector<std::uint32_t>& words, std::uint32_t reg, const std::uint32_t* memory) {
+void AddBuffer(std::vector<std::uint32_t>& words, std::uint32_t reg, const std::uint32_t* memory, std::uint32_t bytes = BufferBytes) {
     const auto address = reinterpret_cast<std::uintptr_t>(memory);
-    words.insert(words.end(), {0xc0047600u, reg, static_cast<std::uint32_t>(address), static_cast<std::uint32_t>((address >> 32u) & 0xffffu), BufferBytes, 0x31016facu});
+    words.insert(words.end(), {0xc0047600u, reg, static_cast<std::uint32_t>(address), static_cast<std::uint32_t>((address >> 32u) & 0xffffu), bytes, 0x31016facu});
 }
 
 void AddDispatch(std::vector<std::uint32_t>& words, const std::uint32_t* code) {
@@ -192,7 +194,7 @@ std::uint64_t ReadAfterWrite(bool dependent, bool queue0 = false) {
     return joined;
 }
 
-std::uint64_t WriteAfterAccess(bool afterRead, bool queue0 = false) {
+std::uint64_t WriteAfterAccess(bool afterRead, bool queue0 = false, bool writesMeet = false) {
     Clear();
     auto* const target = afterRead ? Targets[3] : Targets[0];
     for (std::uint32_t lane = 0; lane < Lanes; ++lane) target[lane] = lane + 5u;
@@ -214,8 +216,39 @@ std::uint64_t WriteAfterAccess(bool afterRead, bool queue0 = false) {
     Submit(words, queue0);
     const auto joined = Overlapped() - before;
     if (afterRead) Expect(Copied, 5, "a dispatch reading memory the next unordered one overwrites");
+    if (writesMeet && !afterRead) {
+        AgcDriver::GuestMemory::FlushGpuWrites(reinterpret_cast<std::uintptr_t>(target), BufferBytes);
+        for (std::uint32_t lane = 0; lane < Lanes; ++lane) check(target[lane] == lane + 1u || target[lane] == lane + 2u, "two unordered writers of one buffer left a value neither wrote");
+        return joined;
+    }
     Expect(target, 2, afterRead ? "a dispatch overwriting what the previous unordered one read" : "a dispatch overwriting what the previous unordered one wrote");
     return joined;
+}
+
+std::pair<std::uint64_t, std::uint64_t> OneBuildEachWithOwnData(bool queue0) {
+    constexpr std::uint32_t Repeats = 4;
+    constexpr std::uint32_t TableWords = 16;
+    Clear();
+    auto words = Header();
+    AddUserSgprs(words, 2);
+    const auto address = reinterpret_cast<std::uintptr_t>(Targets[0]);
+    for (std::uint32_t index = 0; index < Repeats; ++index) {
+        auto* table = TableMemory + index * TableWords;
+        table[0] = static_cast<std::uint32_t>(address);
+        table[1] = static_cast<std::uint32_t>((address >> 32u) & 0xffffu);
+        table[2] = BufferBytes * Repeats;
+        table[3] = 0x31016facu;
+        table[4] = index * BufferBytes;
+        AddPointer(words, 0x240u, table);
+        AddDispatch(words, StoreThroughTableCode.data());
+    }
+    const auto before = Overlapped();
+    const auto ownBefore = AgcDriver::Graphics::Recorder::OverlapCounts().ownData;
+    Submit(words, queue0);
+    const auto joined = Overlapped() - before;
+    const auto own = AgcDriver::Graphics::Recorder::OverlapCounts().ownData - ownBefore;
+    for (std::uint32_t index = 0; index < Repeats; ++index) Expect(Targets[0] + index * Lanes, 1, "one build with its own data, dispatch " + std::to_string(index + 1));
+    return {joined, own};
 }
 
 void SameBuildTwice(bool queue0 = false) {
@@ -372,6 +405,7 @@ int main(int argc, char** argv) {
             if (!probe) return VulkanTestSkipped;
         }
         const bool off = argc > 1 && std::string(argv[1]) == "--off";
+        const bool writes = argc > 1 && std::string(argv[1]) == "--writes";
         char skippedHex[32];
         std::snprintf(skippedHex, sizeof(skippedHex), "%llx", static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(SkippedCode.data())));
 #ifdef _WIN32
@@ -381,6 +415,7 @@ int main(int argc, char** argv) {
 #endif
         for (const auto* code : StoreCodes) Register(code, sizeof(StoreOne));
         Register(SkippedCode.data(), sizeof(SkippedCode));
+        Register(StoreThroughTableCode.data(), sizeof(StoreThroughTableCode));
         Register(CopyCode.data(), sizeof(CopyCode));
         Register(BdaReadToBufferCode.data(), sizeof(BdaReadToBufferCode));
         Register(CopyToImageCode.data(), sizeof(CopyToImageCode));
@@ -389,6 +424,7 @@ int main(int argc, char** argv) {
         Spare = NewBlock();
         Copied = NewBlock();
         ImageMemory = NewBlock();
+        TableMemory = NewBlock();
         WarmImage();
 
         std::uint64_t movedChecked = 0;
@@ -411,8 +447,12 @@ int main(int argc, char** argv) {
                 check(dependent == 0, where + "a dispatch reading what the previous unordered one wrote, round " + std::to_string(round + 1) + ": " + std::to_string(dependent) + " joined a run, expected 0");
                 const auto afterRead = WriteAfterAccess(true, queue0);
                 check(afterRead == 0, where + "a dispatch overwriting what the previous unordered one read, round " + std::to_string(round + 1) + ": " + std::to_string(afterRead) + " joined a run, expected 0");
-                const auto afterWrite = WriteAfterAccess(false, queue0);
-                check(afterWrite == 0, where + "a dispatch overwriting what the previous unordered one wrote, round " + std::to_string(round + 1) + ": " + std::to_string(afterWrite) + " joined a run, expected 0");
+                const auto afterWrite = WriteAfterAccess(false, queue0, writes);
+                const std::uint64_t afterWriteExpected = writes ? 1 : 0;
+                check(afterWrite == afterWriteExpected, where + "a dispatch overwriting what the previous unordered one wrote, round " + std::to_string(round + 1) + ": " + std::to_string(afterWrite) + " joined a run, expected " + std::to_string(afterWriteExpected));
+                const auto [ownJoined, ownUsed] = OneBuildEachWithOwnData(queue0);
+                const std::uint64_t ownExpected = writes ? 3 : 0;
+                check(ownJoined == ownExpected && ownUsed == ownExpected, where + "one cached build dispatched four times, round " + std::to_string(round + 1) + ": " + std::to_string(ownJoined) + " joined a run and " + std::to_string(ownUsed) + " took data of their own, expected " + std::to_string(ownExpected));
                 const auto disjoint = ReadAfterWrite(false, queue0);
                 const std::uint64_t disjointExpected = off ? 0 : 1;
                 check(disjoint == disjointExpected, where + "a dispatch reading memory the previous unordered one does not write, round " + std::to_string(round + 1) + ": " + std::to_string(disjoint) + " joined a run, expected " + std::to_string(disjointExpected));
@@ -438,7 +478,7 @@ int main(int argc, char** argv) {
             }
         }
         if (AgcDriver::VulkanDevice::DispatchMoveCounts().checked != 0) check(movedChecked != 0, "moved dispatch overlap test did not exercise a moved dispatch");
-        std::printf("dispatch overlap: %s\n", off ? "no unordered dispatch joined a run with APS5_NO_DISPATCH_OVERLAP" : "unordered dispatches of distinct builds ran in one run, results kept");
+        std::printf("dispatch overlap: %s\n", writes ? "unordered dispatches writing one buffer ran in one run, each keeping its own data" : off ? "no unordered dispatch joined a run with APS5_NO_DISPATCH_OVERLAP" : "unordered dispatches of distinct builds ran in one run, results kept");
 
         LibcRunShutdown_nid_postfix();
         std::puts("dispatch overlap tests passed");

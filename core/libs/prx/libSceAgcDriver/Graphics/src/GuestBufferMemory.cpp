@@ -9750,7 +9750,7 @@ bool GuestBufferMemory::CopiedWritesOverlap(std::uint64_t address, std::size_t b
 }
 
 void GuestBufferMemory::RunAccesses(std::vector<std::array<std::uint64_t, 3>>& out) const {
-    if (HoldsLease()) out.push_back({0, std::numeric_limits<std::uint64_t>::max(), addressStores ? Recorder::RunAccessWritten : 0u});
+    if (HoldsLease()) out.push_back({0, std::numeric_limits<std::uint64_t>::max(), addressStores ? Recorder::RunAccessWritten | Recorder::RunAccessOrdered : 0u});
     const auto add = [&](std::uint64_t begin, std::uint64_t end, std::uint64_t flags) {
         out.push_back({begin, end, flags});
         const auto topology = guestTopology(begin, end);
@@ -9763,8 +9763,16 @@ void GuestBufferMemory::RunAccesses(std::vector<std::array<std::uint64_t, 3>>& o
             if (from != begin || to != end) out.push_back({from, to, flags});
         }
     };
-    for (const auto& region : regions) add(region.begin, region.end, 0);
-    for (const auto& [begin, end] : writes) add(begin, end, Recorder::RunAccessWritten);
+    const bool writesMeet = Recorder::WritesMayOverlap();
+    const auto direct = [&](std::uint64_t begin, std::uint64_t end) {
+        const auto* found = owner(begin, end);
+        return found != nullptr && found->direct != nullptr;
+    };
+    for (const auto& region : regions) {
+        if (writesMeet && std::any_of(writes.begin(), writes.end(), [&](const auto& write) { return write.first <= region.begin && region.end <= write.second && direct(write.first, write.second); })) continue;
+        add(region.begin, region.end, 0);
+    }
+    for (const auto& [begin, end] : writes) add(begin, end, Recorder::RunAccessWritten | (direct(begin, end) ? 0u : Recorder::RunAccessOrdered));
 }
 
 void GuestBufferMemory::MarkStagedWrites() const {

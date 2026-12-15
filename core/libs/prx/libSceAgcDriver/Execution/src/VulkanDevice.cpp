@@ -7036,7 +7036,16 @@ void VulkanDevice::recordDispatch(RecordedDispatch& record) {
     if (overlapCapable) resources.RunAccesses(runAccesses, record.dataRefresh != RecordedDispatch::DataRefresh::None);
     VkAccessFlags covered = 0;
     bool overlapped = false;
-    const std::array<const void*, 2> runOwners{record.resources.get(), resources.MemoryOwner()};
+    std::array<const void*, 2> runOwners{record.resources.get(), resources.MemoryOwner()};
+    if (overlapCapable && unordered && Graphics::Recorder::WritesMayOverlap() && recorder.RunHolds(overlapQueue, runOwners)) {
+        if (auto own = resources.PrepareOwnData(recorder, *record.shader); own != nullptr) {
+            runOwners = {own.get(), own.get()};
+            Graphics::Recorder::CountOwnDispatchData();
+            record.bindings = std::move(own);
+            record.dataRefresh = RecordedDispatch::DataRefresh::None;
+            std::erase_if(runAccesses, [](const auto& access) { return (access[2] & Graphics::Recorder::RunAccessBuffer) != 0; });
+        }
+    }
     const auto commands = overlapCapable && unordered ? recorder.OverlapCommands(overlapQueue, runOwners, runAccesses, &covered, overlapped, Graphics::PassBreak::Dispatch) : recorder.Commands(Graphics::PassBreak::Dispatch, &covered);
     constexpr VkAccessFlags runLeadingCovered = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
     if (overlapCapable && !overlapped && (covered & runLeadingCovered) != runLeadingCovered) covered = 0;
