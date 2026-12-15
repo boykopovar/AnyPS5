@@ -451,10 +451,23 @@ void frameSegment(
             }
         }
     };
+    std::vector<std::pair<std::size_t, std::size_t>> reserved;
     MakeInstructionScanner({}, codeRanges)->VisitCodeSection(seg, 0, seg.size(), [&](const InstructionMatch& match) {
         const auto at = static_cast<std::size_t>(match.Offset);
         if (at > decodedTo) decodeEveryOffset(decodedTo);
-        addTarget(at, decoder.DecodeInstruction(seg.data() + at, match.Length));
+        const auto info = decoder.DecodeInstruction(seg.data() + at, match.Length);
+        addTarget(at, info);
+        if (info.SegmentPrefix == 0x64 && info.Length < kJumpBytes) {
+            auto end = at + info.Length;
+            while (end - at < kJumpBytes && end < seg.size()) {
+                try {
+                    end += decoder.DecodeInstruction(seg.data() + end, seg.size() - end).Length;
+                } catch (const CodegenException&) {
+                    end = std::min(seg.size(), at + kJumpBytes);
+                }
+            }
+            reserved.emplace_back(at, end);
+        }
         decodedTo = at + match.Length;
     });
     if (decodedTo < seg.size()) decodeEveryOffset(decodedTo);
@@ -470,7 +483,8 @@ void frameSegment(
         taken.emplace_back(at, at + site.Length);
     }
     const auto overlapsExisting = [&](const std::size_t begin, const std::size_t end) {
-        return std::any_of(taken.begin(), taken.end(), [&](const auto& range) { return begin < range.second && range.first < end; });
+        const auto overlaps = [&](const auto& range) { return begin < range.second && range.first < end; };
+        return std::any_of(taken.begin(), taken.end(), overlaps) || std::any_of(reserved.begin(), reserved.end(), overlaps);
     };
     const auto targetInside = [&](const std::size_t begin, const std::size_t end) {
         const auto hit = targets.upper_bound(begin);
@@ -492,8 +506,16 @@ void frameSegment(
             if (int3(matches[m]) && std::all_of(matches.begin() + static_cast<std::ptrdiff_t>(m), matches.end(), int3)) break;
             body.push_back({start + static_cast<std::size_t>(matches[m].Offset), matches[m].Length, decoder.DecodeInstruction(code.data() + matches[m].Offset, matches[m].Length)});
         }
-        if (body.size() < 3) continue;
         const auto at = [&](const std::size_t k) { return seg.data() + body[k].Offset; };
+        if (body.size() < 3) {
+            const auto calls = std::any_of(body.begin(), body.end(), [](const Insn& insn) { return insn.Info.FlowKind == ControlFlowKind::Call || insn.Info.FlowKind == ControlFlowKind::IndirectCall; });
+            const auto belowRsp = std::any_of(body.begin(), body.end(), [&](const Insn& insn) { const auto use = memoryUse(seg.data() + insn.Offset, insn); return use.RspBased && use.RspDisp < 0; });
+            if (!calls && belowRsp) {
+                ++report.RedZoneFunctions;
+                skip("leaf too short to frame");
+            }
+            continue;
+        }
         const bool rbpPrologue = body[0].Length == 1 && at(0)[0] == 0x55 && body[1].Length == 3 && std::memcmp(at(1), "\x48\x89\xe5", 3) == 0;
         std::vector<std::uint8_t> pushed;
         std::size_t p = rbpPrologue ? 2 : 0;

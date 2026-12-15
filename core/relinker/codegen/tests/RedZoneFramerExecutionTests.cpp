@@ -408,6 +408,15 @@ std::vector<Leaf> branchingLeaves() {
     };
 }
 
+std::vector<Leaf> calledLeaves() {
+    return {
+        {"leaf without pushes framed through its entry, as a je targets its ret", {
+            0x48, 0x89, 0x7c, 0x24, 0xf0, 0x48, 0x89, 0xf0, 0x48, 0x85, 0xf6, 0x74, 0x05,
+            0x48, 0x8b, 0x44, 0x24, 0xf0, 0xc3,
+        }, kA},
+    };
+}
+
 void writeRel32(std::uint8_t* at, const std::uint64_t target, const std::uint64_t next) {
     const auto displacement = static_cast<std::int64_t>(target) - static_cast<std::int64_t>(next);
     require(displacement >= std::numeric_limits<std::int32_t>::min() && displacement <= std::numeric_limits<std::int32_t>::max(), "a stub jump is out of rel32 range");
@@ -614,6 +623,8 @@ int main() {
         require(widened.WidenedPrologues == 8 && widened.WidenedExits == 9 && widened.WidenedOperands == 12, "the leaves with short prologues and exits were framed with " + std::to_string(widened.WidenedPrologues) + " widened prologues, " + std::to_string(widened.WidenedExits) + " widened exits and " + std::to_string(widened.WidenedOperands) + " rsp operands in them, not 8, 9 and 12");
         const auto branching = runLeaves(branchingLeaves());
         require(branching.Exits == 7, "the branching leaves were framed with " + std::to_string(branching.Exits) + " exits, not 7");
+        const auto called = runLeaves(calledLeaves());
+        require(called.FramedByCall == 1 && called.Exits == 0, "the leaf whose ret a je targets was framed with " + std::to_string(called.FramedByCall) + " leaves framed through their entry and " + std::to_string(called.Exits) + " exits, not 1 and 0");
         verifySkippedLeaves(skippedDirectRspLeaves());
         std::cout << "red-zone framer execution tests passed\n";
         return 0;

@@ -209,7 +209,7 @@ ConversionOutput Conversion::Convert(ConversionInput input, const ConversionOpti
         std::ostringstream message;
         message << "Red-zone framing: " << redZoneCoverage.Unframed << " of " << redZoneCoverage.Leaves << " red-zone leaves left unframed";
         if (redZoneCoverage.ImagesWithoutBounds != 0) message << ", " << redZoneCoverage.ImagesWithoutBounds << " images without function bounds";
-        message << (redZoneCoverage.Complete() ? "; the runtime may write-protect guest memory\n" : "; the runtime keeps guest writes unprotected\n");
+        message << '\n';
         inputProgress.Message(message.str());
         std::static_pointer_cast<Elfpatcher::Windows::WindowsPePatcher>(patcher)->SetRedZoneRecord(RedZoneCoverageRecord(redZoneCoverage));
     }

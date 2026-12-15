@@ -430,6 +430,49 @@ void framesLeavesWithoutPushes() {
     require(sites[1].OriginalBytes.size() == LoadBelowRsp.size() + Ret.size() && sites[1].Body == stubBody(exitBody), "the exit stub does not run the load moved by the shift, raise rsp and return");
 }
 
+void framesLeavesThroughTheirEntryWhenExitsCannotWiden() {
+    const std::vector<std::uint8_t> code{
+        0x48, 0x89, 0x7c, 0x24, 0xf0, 0x48, 0x89, 0xf0, 0x48, 0x85, 0xf6, 0x74, 0x05,
+        0x48, 0x8b, 0x44, 0x24, 0xf0, 0xc3,
+    };
+    const auto input = image({code});
+    Codegen::RedZoneFrameReport report;
+    std::vector<Codegen::RedZoneDisplacement> displacements;
+    const auto sites = Codegen::FrameRedZoneFunctions(input.bytes, input.segments, input.functions, {}, report, displacements);
+    require(report.Framed == 1 && report.FramedByCall == 1 && report.Exits == 0 && sites.size() == 1 && report.Skipped.empty(), "a leaf whose ret a je targets was not framed through its entry");
+    require(sites[0].Address == Base + 0x40 && sites[0].OriginalBytes == StoreBelowRsp, "the entry site of the leaf framed through a call does not cover its store");
+    const std::vector<std::uint8_t> entry{
+        0x48, 0x8d, 0x64, 0x24, 0xf0, 0xe8, 0x09, 0x00, 0x00, 0x00,
+        0x48, 0x8d, 0xa4, 0x24, 0x10, 0x00, 0x00, 0x00, 0xc3,
+        0x48, 0x89, 0x7c, 0x24, 0x08,
+    };
+    require(sites[0].Body == stubBody(entry) && sites[0].ReturnBranchOffset == entry.size(), "the entry stub does not lower rsp, call the leaf, raise rsp and return, with the store moved by the shift and the return address");
+    require(displacements.size() == 1 && displacements[0].Offset == 0x40 + 17 && displacements[0].Bytes == std::vector<std::uint8_t>{0x08}, "the load after the je was not moved by the shift and the return address");
+}
+
+void countsLeavesTooShortToFrame() {
+    const auto input = image({{0x48, 0x89, 0x7c, 0x24, 0xf8, 0xc3}, {0x48, 0x8b, 0x44, 0x24, 0x08, 0xc3}});
+    Codegen::RedZoneFrameReport report;
+    std::vector<Codegen::RedZoneDisplacement> displacements;
+    const auto sites = Codegen::FrameRedZoneFunctions(input.bytes, input.segments, input.functions, {}, report, displacements);
+    require(report.RedZoneFunctions == 1 && report.Framed == 0 && sites.empty() && report.Skipped.at("leaf too short to frame") == 1, "a two-instruction leaf storing below rsp was not counted as a red-zone leaf left unframed");
+}
+
+void leavesInstructionsAShortTlsAccessTakesInPlace() {
+    const auto input = image({
+        {0x48, 0x89, 0x7c, 0x24, 0xf8, 0x64, 0x48, 0x8b, 0x00, 0x48, 0x8b, 0x44, 0x24, 0xf8, 0xc3},
+        {0x48, 0x89, 0x7c, 0x24, 0xf8, 0x64, 0x48, 0x8b, 0x04, 0x25, 0x00, 0x00, 0x00, 0x00, 0x48, 0x8b, 0x44, 0x24, 0xf8, 0xc3},
+    });
+    Codegen::RedZoneFrameReport report;
+    std::vector<Codegen::RedZoneDisplacement> displacements;
+    const auto sites = Codegen::FrameRedZoneFunctions(input.bytes, input.segments, input.functions, {}, report, displacements);
+    require(report.RedZoneFunctions == 2 && report.Framed == 1 && report.Skipped.at("overlaps another stub") == 1, "a leaf whose exit a short TLS access widens over was framed, or a leaf with a full-length TLS access was not");
+    for (const auto& site : sites) {
+        const auto at = site.Address - Base - 0x40;
+        require(at + site.Length <= 5 || at >= 14, "a red-zone site covers bytes a short TLS access takes in");
+    }
+}
+
 void leavesSegmentRelativeAccessesInPlace() {
     const std::vector<std::uint8_t> loadFsZero{0x64, 0x48, 0x8b, 0x04, 0x25, 0x00, 0x00, 0x00, 0x00};
     const std::vector<std::uint8_t> loadGsZero{0x65, 0x48, 0x8b, 0x04, 0x25, 0x10, 0x00, 0x00, 0x00};
@@ -1316,6 +1359,9 @@ int main() {
         widensShortProloguesAndExits();
         widensAShortFramePointerPrologue();
         framesLeavesWithoutPushes();
+        framesLeavesThroughTheirEntryWhenExitsCannotWiden();
+        countsLeavesTooShortToFrame();
+        leavesInstructionsAShortTlsAccessTakesInPlace();
         leavesSegmentRelativeAccessesInPlace();
         skipsFragmentsThatPopWithoutPushing();
         skipsWideningOverBranchTargets();

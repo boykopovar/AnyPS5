@@ -12,7 +12,9 @@ std::vector<Codegen::RedZoneDisplacement> FrameImageRedZone(std::vector<std::uin
     std::vector<Domain::ProgramHeader> codeSegments;
     for (const auto& header : headers) if (header.Type == 1 && (header.Flags & 1) != 0) codeSegments.push_back(header);
     std::vector<Codegen::RedZoneFunction> functions;
-    for (const auto& region : UnusedNidFilter::ReadExceptionFunctions(bytes, headers, {}, {})) functions.push_back({region.Begin, region.End});
+    for (const auto& region : UnusedNidFilter::ReadExceptionFunctions(bytes, headers, {}, {}))
+        if (std::any_of(codeSegments.begin(), codeSegments.end(), [&](const Domain::ProgramHeader& segment) { return region.Begin >= segment.MappedAddress && region.End > region.Begin && region.End - segment.MappedAddress <= segment.FileSize; }))
+            functions.push_back({region.Begin, region.End});
     if (functions.empty()) {
         if (required) throw Domain::RelinkerException("Red-zone framing needs function bounds from the executable's .eh_frame, and it has none");
         ++coverage.ImagesWithoutBounds;
