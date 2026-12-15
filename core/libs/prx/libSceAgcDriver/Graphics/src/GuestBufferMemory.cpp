@@ -7305,6 +7305,11 @@ std::uint64_t atomicStageMax() {
     return bytes;
 }
 
+std::uint64_t residentWrittenMax() {
+    static const std::uint64_t bytes = kibSetting("APS5_RESIDENT_WRITTEN_MAX_KIB", 65536);
+    return bytes;
+}
+
 VkMemoryPropertyFlags copyBufferProperties(bool deviceLocal) {
     return deviceLocal ? VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT : (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
 }
@@ -7385,20 +7390,21 @@ bool deviceLocalHasRoom(const Context& context, std::size_t bytes) {
     return bytes <= room.load(std::memory_order_relaxed);
 }
 
-std::shared_ptr<Buffer> stagingBuffer(const Context& context, std::size_t bytes, VkBufferUsageFlags usage) {
+std::shared_ptr<Buffer> stagingBuffer(const Context& context, std::size_t bytes, VkBufferUsageFlags usage, bool counted = true) {
     const bool room = deviceLocalHasRoom(context, bytes);
-    if ((!room && (deviceLocalFullForTests.load(std::memory_order_relaxed) || RuntimeSwitches::Set(RuntimeSwitch::NoStagePoolReuse))) || liveShadowBytes.load(std::memory_order_relaxed) + bytes > liveShadowLimit.load(std::memory_order_relaxed)) {
+    const auto limit = liveShadowLimit.load(std::memory_order_relaxed);
+    if ((!room && (deviceLocalFullForTests.load(std::memory_order_relaxed) || RuntimeSwitches::Set(RuntimeSwitch::NoStagePoolReuse))) || (counted ? liveShadowBytes.load(std::memory_order_relaxed) + bytes > limit : limit == 0)) {
         Copies().stagingRefused.fetch_add(1, std::memory_order_relaxed);
         return nullptr;
     }
     try {
         if (auto buffer = Buffer::WithinDeviceLocalHeadroom(context, bytes, usage)) {
-            liveShadowBytes.fetch_add(bytes, std::memory_order_relaxed);
+            if (counted) liveShadowBytes.fetch_add(bytes, std::memory_order_relaxed);
             AgcDriver::PerformanceTrace::Allocated(AgcDriver::AllocationPool::StagingShadow, bytes);
             auto* shadow = buffer.get();
-            return std::shared_ptr<Buffer>(shadow, [owner = std::move(buffer), bytes](Buffer*) mutable {
+            return std::shared_ptr<Buffer>(shadow, [owner = std::move(buffer), bytes, counted](Buffer*) mutable {
                 owner.reset();
-                liveShadowBytes.fetch_sub(bytes, std::memory_order_relaxed);
+                if (counted) liveShadowBytes.fetch_sub(bytes, std::memory_order_relaxed);
                 AgcDriver::PerformanceTrace::Freed(AgcDriver::AllocationPool::StagingShadow, bytes);
             });
         }
@@ -7443,6 +7449,7 @@ ResidentRanges& Residents() {
 
 constexpr std::size_t ResidentLimit = 32;
 constexpr std::uint32_t ResidentPromoteAfter = 8;
+constexpr std::uint32_t ResidentRefused = std::numeric_limits<std::uint32_t>::max();
 constexpr std::uint64_t ResidentMinBytes = 65536;
 constexpr std::uint64_t ResidentShadowMaxBytes = std::uint64_t{16} << 20;
 constexpr std::uint64_t ResidentBudgetBytes = std::uint64_t{256} << 20;
@@ -7478,17 +7485,47 @@ void reportResidents(ResidentRanges& residents) {
     }
 }
 
+void residentDevice(ResidentRanges& residents, VkDevice device) {
+    if (residents.device == device) return;
+    residents.ranges.clear();
+    residents.heat.clear();
+    residents.device = device;
 }
 
-std::shared_ptr<Buffer> residentBuffer(const Context& context, std::uint64_t begin, std::uint64_t end) {
-    if (RuntimeSwitches::Set(RuntimeSwitch::NoResidentRanges) || end - begin < ResidentMinBytes || end - begin > ResidentShadowMaxBytes) return nullptr;
+}
+
+bool residentUse(const Context& context, std::uint64_t begin, std::uint64_t end, bool count) {
+    if (RuntimeSwitches::Set(RuntimeSwitch::NoResidentRanges)) return false;
     auto& residents = Residents();
     std::lock_guard lock(residents.mutex);
-    if (residents.device != context.device) {
-        residents.ranges.clear();
-        residents.heat.clear();
-        residents.device = context.device;
+    residentDevice(residents, context.device);
+    if (count) reportResidents(residents);
+    const std::pair key{begin, end};
+    if (residents.ranges.contains(key)) return true;
+    if (!count) {
+        const auto found = residents.heat.find(key);
+        return found != residents.heat.end() && found->second >= ResidentPromoteAfter && found->second != ResidentRefused;
     }
+    auto& heat = residents.heat[key];
+    if (heat < ResidentPromoteAfter) ++heat;
+    return heat >= ResidentPromoteAfter && heat != ResidentRefused;
+}
+
+bool residentHolds(std::uint64_t begin, std::uint64_t end, const std::shared_ptr<Buffer>& buffer) {
+    if (RuntimeSwitches::Set(RuntimeSwitch::NoResidentRanges)) return false;
+    auto& residents = Residents();
+    std::lock_guard lock(residents.mutex);
+    const auto found = residents.ranges.find({begin, end});
+    if (found == residents.ranges.end() || found->second.buffer != buffer) return false;
+    found->second.boundInWindow = true;
+    return true;
+}
+
+std::shared_ptr<Buffer> residentBuffer(const Context& context, std::uint64_t begin, std::uint64_t end, bool only) {
+    if (RuntimeSwitches::Set(RuntimeSwitch::NoResidentRanges) || end - begin < ResidentMinBytes || end - begin > (only ? residentWrittenMax() : ResidentShadowMaxBytes)) return nullptr;
+    auto& residents = Residents();
+    std::lock_guard lock(residents.mutex);
+    residentDevice(residents, context.device);
     reportResidents(residents);
     const auto forget = GuestMemory::ForgetStamp(begin, static_cast<std::size_t>(end - begin));
     const std::pair key{begin, end};
@@ -7502,14 +7539,19 @@ std::shared_ptr<Buffer> residentBuffer(const Context& context, std::uint64_t beg
     }
     auto& heat = residents.heat[key];
     if (heat < ResidentPromoteAfter) ++heat;
-    if (heat < ResidentPromoteAfter || residents.ranges.size() >= ResidentLimit || residentBytes(residents) + (end - begin) > ResidentBudgetBytes) return nullptr;
+    if (heat < ResidentPromoteAfter || (only && heat == ResidentRefused)) return nullptr;
+    const auto refuse = [&]() -> std::shared_ptr<Buffer> {
+        if (only) heat = ResidentRefused;
+        return nullptr;
+    };
+    if (residents.ranges.size() >= ResidentLimit || residentBytes(residents) + (end - begin) > ResidentBudgetBytes) return refuse();
     const auto topology = guestTopology(begin, end);
     if (!singleGuestView(topology, begin, end)) {
         ++residents.refusedAliased;
-        return nullptr;
+        return refuse();
     }
-    auto buffer = stagingBuffer(context, static_cast<std::size_t>(end - begin), gpuCopyUsage(context, true));
-    if (buffer == nullptr) return nullptr;
+    auto buffer = stagingBuffer(context, static_cast<std::size_t>(end - begin), gpuCopyUsage(context, true), !only);
+    if (buffer == nullptr) return refuse();
     residents.ranges[key] = ResidentRange{buffer, {}, 0, forget, 0, 0, true, topology.stamp};
     ++residents.promoted;
     ++residents.bound;
@@ -7835,6 +7877,10 @@ bool GuestBufferMemory::StagingDecisionsCurrent() const {
             if (region.gpuCopy && region.deviceLocal && region.sharedShadow != shared) return false;
         }
     }
+    for (const auto& region : regions) {
+        if (!region.residentOnly) continue;
+        if (region.gpuCopy && region.deviceLocal ? !residentHolds(region.begin, region.end, region.buffer) : region.direct != nullptr && residentUse(context, region.begin, region.end, true)) return false;
+    }
     if (!AdaptiveStagingGate::Enabled()) return true;
     for (const auto& region : regions) {
         if (!(region.gpuCopy && region.deviceLocal) && !region.adaptiveInPlace) continue;
@@ -7844,11 +7890,18 @@ bool GuestBufferMemory::StagingDecisionsCurrent() const {
 }
 
 bool GuestBufferMemory::stagingWanted(const Region& region, bool addressable) const {
-    if (!stagingAllowed || (addressable && !region.overlay) || region.unstaged || !gpuCopiesEnabled() || region.sparse || region.mirror != nullptr) return false;
+    const auto window = stagingWindow(region, addressable);
+    return window == StagingWindow::Shadow || (window == StagingWindow::ResidentOnly && residentUse(context, region.begin, region.end, false));
+}
+
+GuestBufferMemory::StagingWindow GuestBufferMemory::stagingWindow(const Region& region, bool addressable) const {
+    if (!stagingAllowed || (addressable && !region.overlay) || region.unstaged || !gpuCopiesEnabled() || region.sparse || region.mirror != nullptr) return StagingWindow::None;
     const auto bytes = region.end - region.begin;
-    if (!WritesOverlap(region.begin, static_cast<std::size_t>(bytes))) return false;
-    if (region.atomic && atomicStagingEnabled() && bytes <= atomicStageMax()) return true;
-    return writtenShadowEnabled() && bytes >= writtenShadowMin() && bytes <= (region.swept ? std::max(writtenShadowMax(context.discreteGpu), context.discreteGpu ? DiscreteSweptShadowMax : SweptShadowMax) : writtenShadowMax(context.discreteGpu));
+    if (!WritesOverlap(region.begin, static_cast<std::size_t>(bytes))) return StagingWindow::None;
+    if (region.atomic && atomicStagingEnabled() && bytes <= atomicStageMax()) return StagingWindow::Shadow;
+    if (!writtenShadowEnabled() || bytes < writtenShadowMin()) return StagingWindow::None;
+    if (bytes <= (region.swept ? std::max(writtenShadowMax(context.discreteGpu), context.discreteGpu ? DiscreteSweptShadowMax : SweptShadowMax) : writtenShadowMax(context.discreteGpu))) return StagingWindow::Shadow;
+    return context.discreteGpu && !region.swept && !region.overlay && bytes >= ResidentMinBytes && bytes <= residentWrittenMax() ? StagingWindow::ResidentOnly : StagingWindow::None;
 }
 
 bool GuestBufferMemory::overlayCandidate(const Region& inside, bool readOnly) const {
@@ -8033,6 +8086,7 @@ void GuestBufferMemory::UploadPrepare(bool addressable) {
             // device-local buffer that the CPU fallback replaces (none without a recorder to
             // record the copies: UploadFinish then binds the region in place).
             region.adaptiveInPlace = Recorder::Active() != nullptr && stagingWanted(region, addressable) && adaptiveInPlace(region, true);
+            region.residentOnly = Recorder::Active() != nullptr && stagingWindow(region, addressable) == StagingWindow::ResidentOnly;
             bool staged = Recorder::Active() != nullptr && stagingEligible(region, addressable);
             const bool misaligned = !bindableInPlace(HostImportOffset(*entry, region.begin), addressable);
             if (staged) {
@@ -8263,8 +8317,10 @@ void GuestBufferMemory::UploadFinish(bool addressable, std::optional<std::pair<s
             }
             // A staged region (see stagingEligible) is copied out of the import even when aligned;
             // without a recorder to record the copies it binds in place like any other.
+            region.residentOnly = region.residentOnly || (recorder != nullptr && stagingWindow(region, addressable) == StagingWindow::ResidentOnly);
             const bool staged = recorder != nullptr && stagingEligible(region, addressable);
             if (entry != nullptr && !staged && bindableInPlace(HostImportOffset(*entry, region.begin), addressable)) {
+                if (region.residentOnly) static_cast<void>(residentUse(context, region.begin, region.end, true));
                 region.direct = entry;
                 region.runCut = runImport;
                 if (runImport && profile) {
@@ -9047,11 +9103,11 @@ GuestBufferMemory::PassStagingCounts GuestBufferMemory::PassStagingTotals() {
 
 std::shared_ptr<Buffer> GuestBufferMemory::regionShadow(Region& region, bool addressable) const {
     const auto usage = gpuCopyUsage(context, addressable);
-    region.sharedShadow = passStaging && !addressable && RuntimeSwitches::Set(RuntimeSwitch::PassStaging);
+    region.sharedShadow = !region.residentOnly && passStaging && !addressable && RuntimeSwitches::Set(RuntimeSwitch::PassStaging);
     if (region.sharedShadow) return sharedStagingBuffer(context, region.begin, region.end, usage);
-    region.buffer = residentBuffer(context, region.begin, region.end);
+    region.buffer = residentBuffer(context, region.begin, region.end, region.residentOnly);
     region.resident = region.buffer != nullptr;
-    if (region.resident) return region.buffer;
+    if (region.resident || region.residentOnly) return region.buffer;
     return stagingBuffer(context, static_cast<std::size_t>(region.end - region.begin), usage);
 }
 

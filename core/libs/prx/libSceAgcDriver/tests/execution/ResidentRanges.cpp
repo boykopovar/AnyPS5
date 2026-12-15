@@ -32,7 +32,10 @@ namespace {
 constexpr std::uint32_t Lanes = 64;
 constexpr std::uint32_t OutputLane = 64;
 constexpr std::uint32_t ComputeQueue = 0x20;
-constexpr std::size_t BlockBytes = 65536;
+constexpr std::size_t SmallBlockBytes = 65536;
+constexpr std::size_t LargeBlockBytes = std::size_t{16} << 20u;
+
+std::size_t BlockBytes = SmallBlockBytes;
 constexpr std::uint32_t PromoteAfter = 8;
 
 std::uint32_t* Data = nullptr;
@@ -137,8 +140,11 @@ void StoreAfterSkip(std::uint64_t begin, std::uint64_t end, bool copied) {
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
     try {
+        const bool large = argc == 2 && std::string(argv[1]) == "--large";
+        if (large) BlockBytes = LargeBlockBytes;
+        bool discrete = false;
 #ifdef _WIN32
         _putenv_s("APS5_NO_ADAPTIVE_STAGING", "1");
         _putenv_s("APS5_NO_RESOURCE_CACHE", "1");
@@ -153,6 +159,7 @@ int main() {
                 std::puts("skipped, host imports are unavailable: resident ranges not tested");
                 return VulkanTestSkipped;
             }
+            discrete = probe->graphicsContext().discreteGpu;
         }
         if (AgcDriver::Graphics::RuntimeSwitches::Set(AgcDriver::Graphics::RuntimeSwitch::NoResidentRanges)) {
             std::puts("skipped, resident ranges are disabled: resident ranges not tested");
@@ -163,15 +170,23 @@ int main() {
         Data = NewBlock();
 
         SetInputs(100);
-        for (std::uint32_t build = 1; build < PromoteAfter; ++build) {
+        const std::uint32_t promotingBuild = large ? PromoteAfter + 1 : PromoteAfter;
+        for (std::uint32_t build = 1; build < promotingBuild; ++build) {
             const auto counts = Build(100, "build " + std::to_string(build) + " before promotion");
-            check(counts.resident == 0, "build " + std::to_string(build) + " of " + std::to_string(PromoteAfter) + " already made the range resident");
-            check(counts.promoted == 0 && counts.skipped == 0, "build " + std::to_string(build) + " promoted or skipped before the eighth staging");
+            check(counts.resident == 0, "build " + std::to_string(build) + " of " + std::to_string(promotingBuild) + " already made the range resident");
+            check(counts.promoted == 0 && counts.skipped == 0, "build " + std::to_string(build) + " promoted or skipped before the promoting build");
         }
         auto counts = Build(100, "the promoting build");
-        check(counts.resident == 1, "eight stagings of one 64 KiB range left " + std::to_string(counts.resident) + " resident ranges, expected 1");
+        if (large && !discrete) {
+            check(counts.resident == 0 && counts.promoted == 0, "a 16 MiB range became resident on a GPU without separate VRAM");
+            std::puts("resident ranges: a 16 MiB range stayed in place on a GPU without separate VRAM: resident-only staging not tested");
+            LibcRunShutdown_nid_postfix();
+            std::puts("resident ranges tests passed");
+            return 0;
+        }
+        check(counts.resident == 1, std::to_string(promotingBuild) + " builds over one range left " + std::to_string(counts.resident) + " resident ranges, expected 1");
         check(counts.promoted == 1 && counts.copied == 1 && counts.skipped == 0, "the promoting build reported promoted " + std::to_string(counts.promoted) + ", copied " + std::to_string(counts.copied) + ", skipped " + std::to_string(counts.skipped) + ", expected 1 / 1 / 0");
-        std::puts("resident ranges: the eighth staging of a 64 KiB range made it resident and copied it in");
+        std::puts(large ? "resident ranges: the build after eight in-place uses of a 16 MiB range made it resident and copied it in" : "resident ranges: the eighth staging of a 64 KiB range made it resident and copied it in");
 
         for (std::uint32_t round = 1; round <= 3; ++round) {
             counts = Build(100, "unchanged build " + std::to_string(round));

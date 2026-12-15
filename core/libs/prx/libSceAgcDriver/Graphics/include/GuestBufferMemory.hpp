@@ -653,6 +653,7 @@ private:
         // path it would take without staging, in both upload stages.
         bool unstaged = false;
         bool resident = false;
+        bool residentOnly = false;
         bool overlay = false;
         bool adaptiveInPlace = false;
         bool sharedShadow = false;
@@ -703,8 +704,10 @@ private:
     // (see GuestBufferMemory.cpp): staging allowed, not address-based unless an overlay region, a
     // written element inside, and an atomic element or a size within the written-shadow window.
     // Independent of the import, so UploadPrepare and UploadFinish decide alike.
+    enum class StagingWindow { None, Shadow, ResidentOnly };
     bool stagingEligible(const Region& region, bool addressable) const;
     bool stagingWanted(const Region& region, bool addressable) const;
+    StagingWindow stagingWindow(const Region& region, bool addressable) const;
     bool adaptiveInPlace(const Region& region, bool use) const;
     bool overlayCandidate(const Region& inside, bool readOnly) const;
     void resolveOverlays();
