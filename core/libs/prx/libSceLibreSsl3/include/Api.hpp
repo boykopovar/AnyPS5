@@ -443,10 +443,10 @@ LibreSsl3X509Crl* APS5_VABI d2i_X509_CRL_nid_postfix(LibreSsl3X509Crl** output, 
 int APS5_VABI i2d_SSL_SESSION_nid_postfix(LibreSsl3SslSession* session, unsigned char** output);
 int APS5_VABI i2d_X509_nid_postfix(const LibreSsl3Certificate* certificate, unsigned char** output);
 void APS5_VABI sk_free_nid_postfix(LibreSslStack* stack);
+void APS5_VABI sk_pop_free_nid_disambig1_nid_postfix(LibreSslStack* stack, StackElementFree release);
 LibreSslStack* APS5_VABI sk_new_nid_postfix(StackCompare compare);
 void* APS5_VABI sk_pop_nid_disambig1_nid_postfix(LibreSslStack* stack);
 int APS5_VABI sk_push_nid_postfix(LibreSslStack* stack, void* element);
-void APS5_VABI sk_pop_free_nid_disambig1_nid_postfix(LibreSslStack* stack, StackElementFree release);
 std::int64_t APS5_VABI tls_read_nid_postfix(TlsContext* context, void* buffer, std::size_t length);
 std::int64_t APS5_VABI tls_write_nid_postfix(TlsContext* context, const void* buffer, std::size_t length);
 void APS5_VABI EC_KEY_set_asn1_flag_nid_postfix(EcKey* key, int flag);
