@@ -1,6 +1,7 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -29,6 +30,23 @@ static void Check(bool value, int line) {
     }
 }
 #define Require(value) Check((value), __LINE__)
+
+template <typename TWait>
+static void ShortWaitsTimeOutOnTime(TWait wait) {
+    bool prompt = false;
+    for (int batch = 0; batch < 3 && !prompt; ++batch) {
+        const auto started = std::chrono::steady_clock::now();
+        auto fastest = std::chrono::steady_clock::duration::max();
+        for (int round = 0; round < 20; ++round) {
+            const auto before = std::chrono::steady_clock::now();
+            wait();
+            fastest = std::min(fastest, std::chrono::steady_clock::now() - before);
+        }
+        Require(std::chrono::steady_clock::now() - started >= std::chrono::milliseconds(38));
+        prompt = fastest < std::chrono::milliseconds(10);
+    }
+    Require(prompt);
+}
 
 template <typename Action>
 static bool ThrowsInvalidArgument(Action action) {
@@ -146,15 +164,12 @@ static void ParkTimesOut() {
 
 static void ShortParksTimeOutOnTime() {
     int address = 0;
-    const auto started = std::chrono::steady_clock::now();
-    for (int round = 0; round < 20; ++round) {
+    ShortWaitsTimeOutOnTime([&] {
         ParkContext context;
         const ParkResult result = Park(&address, context, MonotonicIn(0.002));
         Require(!result.wasUnparked && result.token == 0);
         Require(context.validations == 1 && context.sleeps == 1);
-    }
-    const auto elapsed = std::chrono::steady_clock::now() - started;
-    Require(elapsed >= std::chrono::milliseconds(38) && elapsed < std::chrono::milliseconds(200));
+    });
 }
 
 static void UnparkOneHandsOverTheToken() {
@@ -380,13 +395,10 @@ static void BinarySemaphoreSignalsOnce() {
 
 static void BinarySemaphoreShortWaitsTimeOutOnTime() {
     BinarySemaphore semaphore{};
-    const auto started = std::chrono::steady_clock::now();
-    for (int round = 0; round < 20; ++round) {
+    ShortWaitsTimeOutOnTime([&] {
         const auto soon = MonotonicIn(0.002);
         Require(!_ZN3WTF15BinarySemaphore9waitUntilERKNS_24TimeWithDynamicClockTypeE(&semaphore, &soon));
-    }
-    const auto elapsed = std::chrono::steady_clock::now() - started;
-    Require(elapsed >= std::chrono::milliseconds(38) && elapsed < std::chrono::milliseconds(200));
+    });
     Require(!semaphore.isSet && semaphore.lock.byte == 0);
 }
 

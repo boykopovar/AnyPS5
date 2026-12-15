@@ -180,11 +180,13 @@ void RequireChineseRows() {
         {"zh-HK", ChineseTraditional}, {"zh_HK.UTF-8", ChineseTraditional}, {"zh-MO", ChineseTraditional}, {"zh-Hant-HK", ChineseTraditional}, {"zh-Hant-MO", ChineseTraditional},
         {"zh-Hans-TW", ChineseSimplified}, {"zh-Hans-HK", ChineseSimplified}, {"zh-Hant-CN", ChineseTraditional},
         {"cmn", ChineseSimplified}, {"cmn-Hans-CN", ChineseSimplified}, {"cmn-Hant", ChineseTraditional}, {"cmn-TW", ChineseTraditional},
-        {"cmn-Hans-TW", ChineseSimplified},
+        {"cmn-HK", ChineseTraditional}, {"cmn-MO", ChineseTraditional},
+        {"cmn-Hans-TW", ChineseSimplified}, {"cmn-Hans-HK", ChineseSimplified},
         {"yue", ChineseTraditional}, {"yue-HK", ChineseTraditional}, {"yue-Hans-CN", ChineseSimplified},
         {"zh-cmn-Hant", ChineseTraditional}, {"zh_cmn_Hant_TW.UTF-8", ChineseTraditional},
         {"zh_cmn_Hant_TW.UTF-8@latin", ChineseTraditional}, {"zh_yue_Hant_HK.UTF-8@cyrillic", ChineseTraditional},
         {"zh-cmn-Hans-TW", ChineseSimplified}, {"zh-cmn-TW", ChineseTraditional},
+        {"zh-cmn-HK", ChineseTraditional}, {"zh_cmn_MO.UTF-8", ChineseTraditional}, {"zh-cmn-Hans-MO", ChineseSimplified},
         {"zh-yue", ChineseTraditional}, {"zh-yue-HK", ChineseTraditional}, {"zh-yue-Hans", ChineseSimplified},
     };
     RequireLanguages(entries);
