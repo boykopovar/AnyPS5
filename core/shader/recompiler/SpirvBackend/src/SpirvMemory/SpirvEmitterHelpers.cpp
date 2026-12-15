@@ -645,7 +645,8 @@ void DefineDescriptors(SpirvEmitterState& state) {
             const auto modes = ResourceMaterializer::RuntimeImageModes(state.program.Info().images.at(binding.resources.front()));
             const auto selected = std::ranges::find_if(modes, [&](const ImageResource& mode) { return DescriptorBindingForImage(mode) == binding.kind; });
             if (selected == modes.end()) FailEmit("static image heap has no runtime mode");
-            const auto& image = *selected;
+            auto image = *selected;
+            image.cubeViewCompatible = false;
             const auto name = "image_" + std::to_string(static_cast<std::uint32_t>(binding.kind));
             state.imageVariables.at(ImageBindingIndex(binding.kind)) = Define(ArrayType(ImageType(state, image)), name.c_str(), spv::StorageClassUniformConstant);
             const auto narrowAtomics = std::ranges::any_of(binding.resources, [&](std::uint32_t resource) {
@@ -653,6 +654,13 @@ void DefineDescriptors(SpirvEmitterState& state) {
                 return candidate.narrowAtomicCompatible && std::ranges::any_of(ResourceMaterializer::RuntimeImageModes(candidate), [&](const ImageResource& mode) { return NarrowImageAtomicBits(mode) != 0u && DescriptorBindingForImage(mode) == binding.kind; });
             });
             if ((image.atomic64 && state.requirements.imageAtomicLocks) || narrowAtomics || std::ranges::any_of(binding.resources, [&](std::uint32_t resource) { return state.program.Info().images.at(resource).targetMerge; })) state.module.AddAnnotation(spv::OpDecorate, state.imageVariables.at(ImageBindingIndex(binding.kind)), spv::DecorationCoherent);
+            for (const auto resource : binding.resources) {
+                const auto candidates = ResourceMaterializer::RuntimeImageModes(state.program.Info().images.at(resource));
+                const auto cube = std::ranges::find_if(candidates, [&](const ImageResource& mode) { return SamplesCubeView(mode) && DescriptorBindingForImage(mode) == binding.kind; });
+                if (cube == candidates.end()) continue;
+                state.cubeImageVariable = Define(ArrayType(ImageType(state, *cube)), "cube_images", spv::StorageClassUniformConstant);
+                break;
+            }
             if (image.dimension == RdnaImageDimension::Dim1D || image.dimension == RdnaImageDimension::Dim1DArray) {
                 state.module.EmitCapability(image.resourceClass == ImageResourceClass::Sampled ? spv::CapabilitySampled1D : spv::CapabilityImage1D);
             }
