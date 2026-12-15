@@ -663,6 +663,47 @@ static void TestRendererSetMode() {
     }
 }
 
+static void TestGuestSetModePalette() {
+    Libraries libraries;
+    sceFreeTypeOlFtaAddModuleSmoothLcd_nid_no_patch(&libraries.guest);
+    sceFreeTypeOlFtaAddModuleSmoothLcdv_nid_no_patch(&libraries.guest);
+    sceFreeTypeOlFtaAddModuleRaster5_nid_no_patch(&libraries.guest);
+    FreeType::GuestParameter parameter{};
+    parameter.tag = (static_cast<std::uint64_t>('p') << 24) | (static_cast<std::uint64_t>('a') << 16) |
+                    (static_cast<std::uint64_t>('l') << 8) | static_cast<std::uint64_t>('5');
+    auto* invalid = reinterpret_cast<void*>(static_cast<std::uintptr_t>(0x10));
+    parameter.data = invalid;
+    for (const char* name : {"smooth-lcd", "smooth-lcdv", "raster5"}) {
+        void* module = FT_Get_Module_nid_postfix(&libraries.guest, name);
+        REQUIRE(module != nullptr);
+        REQUIRE(FT_Set_Renderer_nid_postfix(&libraries.guest, module, 1, &parameter) == FT_Err_Invalid_Argument);
+    }
+    unsigned char palette[5] = {10, 20, 30, 40, 50};
+    parameter.data = palette;
+    void* module = FT_Get_Module_nid_postfix(&libraries.guest, "raster5");
+    REQUIRE(FT_Set_Renderer_nid_postfix(&libraries.guest, module, 1, &parameter) == 0);
+    FT_Renderer renderer = Renderer(libraries.guest.host, "raster5");
+    OutlineData outline = Triangle();
+    FT_GlyphSlot_InternalRec internal{};
+    FT_GlyphSlotRec slot = MakeSlot(libraries.guest.host, outline, internal);
+    REQUIRE(renderer->clazz->render_glyph(renderer, &slot, FT_RENDER_MODE_NORMAL, nullptr) == 0);
+    REQUIRE(slot.bitmap.buffer != nullptr);
+    unsigned colored = 0;
+    for (unsigned row = 0; row < slot.bitmap.rows; ++row) {
+        const unsigned char* line = slot.bitmap.buffer + row * slot.bitmap.pitch;
+        for (unsigned column = 0; column < slot.bitmap.width; ++column) {
+            const unsigned char value = line[column];
+            if (value == 0) continue;
+            ++colored;
+            bool found = false;
+            for (unsigned char entry : palette) found = found || value == entry;
+            REQUIRE(found);
+        }
+    }
+    REQUIRE(colored > 0);
+    REQUIRE(FT_Bitmap_Done(libraries.guest.host, &slot.bitmap) == 0);
+}
+
 static void TestCoordinateLimits() {
     Libraries libraries;
     sceFreeTypeOlFtaAddModuleSmoothLcd_nid_no_patch(&libraries.guest);
@@ -1226,6 +1267,7 @@ int main() {
     TestOutlineApiLimits();
     TestOutlineApiPitch();
     TestRendererSetMode();
+    TestGuestSetModePalette();
     TestCoordinateLimits();
     TestRasterPoolFailure();
     TestOutlineApiBeforeRender();
