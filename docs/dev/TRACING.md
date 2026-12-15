@@ -130,6 +130,42 @@ For an event trace, repeat `--thread <name>` with exact track names to focus the
 Quote a name that contains spaces. This option applies to `aps5-trace-*.json.gz` and uncompressed event traces.
 Use the interval digest without a thread filter for `aps5-summary.jsonl`.
 
+### Investigating missed frame budgets
+
+Run `python tools/trace_digest.py capture.json.gz --budget-ms 16.667 --top 10` for a roughly 60 Hz target.
+Use the target interval for the scene. Add `--json` for the same data under `diagnostics`.
+This requires event timestamps. Summary intervals alone cannot show which scopes overlapped.
+
+1. **Find bursts of slow frames.** Consecutive positive-length frames strictly over budget form a run.
+   Runs are ranked by the sum of their excess milliseconds. Use the start time to locate the burst in
+   `tools/trace_timeline.py`. The last present needs an end marker or matching summary to count as a frame.
+2. **Compare exclusive costs.** Each thread assigns each instant to its most recently started active slice,
+   with shorter slices winning equal starts. A child of an active wait inherits wait status.
+   The two means include frames where that scope did no recorded work. The delta subtracts the within-budget
+   mean from the over-budget mean. If one group is empty, the report ranks by the available mean and leaves
+   the delta blank. Different threads can overlap, so their costs need not sum to frame duration.
+3. **Check parallel work.** The concurrency table partitions elapsed time by budget group, number of
+   non-waiting CPU tracks with open slices and presence of GPU slices. Nested GPU ranges count once.
+4. **Inspect waits.** Each exclusive wait is split into time overlapping GPU activity, time with only other
+   CPU work and time with neither recorded. Coincidence alone cannot identify what woke a thread.
+5. **Follow recorder batches.** Across the capture, match each unique GPU batch ID to the end of the last
+   CPU slice carrying that ID. The signed gap is GPU start minus CPU end. The digest ranks nonnegative gaps
+   (`gaps`, largest first) separately from negative ones (`negative_gaps`, most negative first).
+   Each list gets its own `--top` limit. The CPU tag is thread-local and can persist across scopes.
+   `gpu_finished_before_cpu` counts negative matches where the GPU ended at or before the last tagged
+   CPU slice began. Check these tags before attributing a delay to the GPU.
+   A negative gap means the GPU batch started before the CPU slice ended. It may even have finished
+   before that slice began. CPU slice ends are only a proxy for submission. Frame shift is the GPU frame
+   index minus the CPU frame index when both timestamps fall inside known frames.
+   Each ID with multiple GPU batches counts once as ambiguous, even without a CPU match. GPU-only IDs
+   have exactly one GPU batch and no CPU slice. CPU-only IDs have no GPU batch. The gap table quotes
+   string IDs to distinguish them from integers.
+
+`--top` limits each ranked list. The concurrency table and counts always cover all retained data.
+`--thread` filters the source tracks before analysis, so include `gpu` when studying CPU and GPU overlap.
+Folded counters have no individual slice boundaries. Short folded scopes, dropped events and missing GPU
+timestamps can all leave apparent gaps. See [performance tracing](BUILD.md#performance-trace) for capture limits.
+
 ## Shader registers
 
 `APS5_TRACE_SHADER_REGS=all` prints register snapshots for every shader. Set it to a shader code address in hexadecimal to print one shader's registers.

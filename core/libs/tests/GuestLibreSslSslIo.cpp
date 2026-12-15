@@ -198,6 +198,24 @@ void RequireFault(TAction action, const char* function, std::source_location loc
     Require(false, location);
 }
 
+template <typename TAction>
+void RequireUnmodelled(TAction action, const char* what, std::source_location location = std::source_location::current()) {
+    try {
+        action();
+    } catch (const std::runtime_error& error) {
+        Require(std::string(error.what()).find(what) != std::string::npos, location);
+        return;
+    }
+    Require(false, location);
+}
+
+std::atomic<int> bioCallbackCalls{0};
+
+std::int64_t APS5_VABI CountBioCallback(LibreSsl::Bio*, int, const char*, int, std::int64_t, std::int64_t result) {
+    ++bioCallbackCalls;
+    return result;
+}
+
 unsigned int Library(std::uint64_t code) { return static_cast<unsigned int>(code >> 24) & ErrorLibraryMask; }
 unsigned int Function(std::uint64_t code) { return static_cast<unsigned int>(code >> 12) & 0xfff; }
 unsigned int Reason(std::uint64_t code) { return static_cast<unsigned int>(code) & 0xfff; }
@@ -509,6 +527,92 @@ void TestEchoBothWays() {
         Require(SSL_write_nid_postfix(client.ssl, &byte, -1) == -1);
         RequireQueuedError(76, ErrorInternalError);
     });
+}
+
+void TestHandshakeOverNewSocketBio() {
+    const auto payload = Pattern(4096, 13);
+    Scenario scenario;
+    scenario.server = [&](Tls& tls, int) {
+        std::vector<std::uint8_t> received(payload.size());
+        ReadExact(tls, received.data(), received.size());
+        WriteAll(tls, received.data(), received.size());
+    };
+    Serve(scenario, [&](int fd) {
+        Client client(fd);
+        auto* bio = BIO_new_socket_nid_postfix(fd, 0);
+        Require(bio != nullptr);
+        SSL_set_bio_nid_postfix(client.ssl, bio, bio);
+        Require(SSL_get_fd_nid_postfix(client.ssl) == fd);
+        client.Connect();
+        bioCallbackCalls = 0;
+        bio->callback = CountBioCallback;
+        RequireUnmodelled([&] { SSL_write_nid_postfix(client.ssl, "x", 1); }, "a BIO callback is set");
+        bio->callback = nullptr;
+        Require(bioCallbackCalls == 0);
+        WriteSsl(client.ssl, payload);
+        std::vector<std::uint8_t> received(payload.size());
+        ReadSsl(client.ssl, received.data(), received.size());
+        Require(received == payload && &client.Bio() == bio);
+    });
+}
+
+void TestBioCallbackStopsBeforeTransport() {
+    Listener listener;
+    const int fd = ConnectTo(listener.port);
+    const int peer = accept_nid_postfix(listener.fd, nullptr, nullptr);
+    Require(peer >= 0);
+    MakeNonBlocking(fd);
+    MakeNonBlocking(peer);
+    bioCallbackCalls = 0;
+    {
+        Client client(fd);
+        client.NameHost();
+        client.Bio().callback = CountBioCallback;
+        RequireUnmodelled([&] { SSL_connect_nid_postfix(client.ssl); }, "a BIO callback is set");
+        client.Bio().callback = nullptr;
+        auto* bio = BIO_new_socket_nid_postfix(fd, 0);
+        Require(bio != nullptr);
+        bio->callback = CountBioCallback;
+        SSL_set_bio_nid_postfix(client.ssl, bio, bio);
+        Require(SSL_get_fd_nid_postfix(client.ssl) == fd);
+        RequireUnmodelled([&] { SSL_connect_nid_postfix(client.ssl); }, "a BIO callback is set");
+        bio->callback = nullptr;
+    }
+    Require(bioCallbackCalls == 0);
+    std::uint8_t byte = 0;
+    Require(recv_nid_postfix(peer, &byte, 1, 0) == -1 && *__error_nid_postfix() == WouldBlockCode(), "no byte reached the peer");
+    close_nid_postfix(peer);
+    close_nid_postfix(fd);
+}
+
+void TestFilterBioStopsBeforeTransport() {
+    constexpr int SetSsl = 109;
+    Listener listener;
+    const int fd = ConnectTo(listener.port);
+    const int peer = accept_nid_postfix(listener.fd, nullptr, nullptr);
+    Require(peer >= 0);
+    MakeNonBlocking(fd);
+    MakeNonBlocking(peer);
+    for (const bool newSocketBio : {false, true}) {
+        Client inner(fd);
+        if (newSocketBio) {
+            auto* bio = BIO_new_socket_nid_postfix(fd, 0);
+            Require(bio != nullptr);
+            SSL_set_bio_nid_postfix(inner.ssl, bio, bio);
+        }
+        auto* filter = BIO_new_nid_postfix(BIO_f_ssl_nid_postfix());
+        Require(filter != nullptr);
+        Require(BIO_ctrl_nid_postfix(filter, SetSsl, 0, inner.ssl) == 1 && filter->next == inner.ssl->rbio);
+        Client outer(fd);
+        SSL_set_bio_nid_postfix(outer.ssl, filter, filter);
+        outer.NameHost();
+        Require(SSL_get_fd_nid_postfix(outer.ssl) == fd);
+        RequireUnmodelled([&] { SSL_connect_nid_postfix(outer.ssl); }, "a filter BIO is in front of the socket");
+    }
+    std::uint8_t byte = 0;
+    Require(recv_nid_postfix(peer, &byte, 1, 0) == -1 && *__error_nid_postfix() == WouldBlockCode(), "no byte reached the peer");
+    close_nid_postfix(peer);
+    close_nid_postfix(fd);
 }
 
 void TestPeekPendingAndPartialRead() {
@@ -1557,6 +1661,9 @@ int main(int argc, char** argv) {
     }
     if (data) {
         Run(TestEchoBothWays);
+        Run(TestHandshakeOverNewSocketBio);
+        Run(TestBioCallbackStopsBeforeTransport);
+        Run(TestFilterBioStopsBeforeTransport);
         Run(TestPeekPendingAndPartialRead);
         Run(TestNonBlockingHandshakeAndRead);
         Run(TestWantWriteRetryRules);
