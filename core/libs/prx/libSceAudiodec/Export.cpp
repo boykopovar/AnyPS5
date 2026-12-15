@@ -72,6 +72,8 @@ struct Instance {
     std::size_t minFramePcmBytes = 0;
     std::size_t maxFramePcmBytes = 0;
     Audiodec::CapacityRetry retry;
+    std::vector<std::uint8_t> auBuffer;
+    std::vector<std::uint8_t> pcmBuffer;
 };
 
 std::mutex g_mutex;
@@ -359,18 +361,31 @@ int32_t APS5_VABI sceAudiodecDecode(int32_t handle, AudiodecCtrl* ctrl) {
     std::lock_guard lock(g_mutex);
     Instance* instance = find(handle);
     if (!instance) return ERROR_INVALID_HANDLE;
+    struct BufferCapGuard {
+        Instance* target;
+        ~BufferCapGuard() {
+            constexpr std::size_t MaxRetainedBufferBytes = 64 * 1024;
+            auto shrink = [](std::vector<std::uint8_t>& buf) {
+                if (buf.capacity() > MaxRetainedBufferBytes) std::vector<std::uint8_t>{}.swap(buf);
+            };
+            shrink(target->auBuffer);
+            shrink(target->pcmBuffer);
+        }
+    } capGuard{instance};
     InfoBuffer info{};
     if (const std::int32_t result = loadDecodeInfo(localCtrl, instance->codecType, info); result != 0) return result;
 
     constexpr std::size_t MaxCopyStep = 64 * 1024;
     const auto* au = static_cast<const std::uint8_t*>(auInfo.p_au_addr);
-    std::vector<std::uint8_t> auData;
+    auto& auData = instance->auBuffer;
+    auData.clear();
     for (std::size_t wanted; (wanted = instance->decoder->InputBytes(auData.data(), auData.size(), auInfo.ui_au_size)) > auData.size();) {
         const std::size_t old = auData.size();
         auData.resize(old + std::min(wanted - old, MaxCopyStep));
         if (!copyIn(auData.data() + old, au + old, auData.size() - old)) return ERROR_INVALID_AU_POINTER;
     }
-    std::vector<std::uint8_t> pcmData;
+    auto& pcmData = instance->pcmBuffer;
+    pcmData.clear();
 
     const std::size_t bsiSize = instance->codecType == TYPE_AT9 ? sizeof(info.at9)
         : instance->codecType == TYPE_MP3 ? sizeof(info.mp3) : sizeof(info.m4aac);

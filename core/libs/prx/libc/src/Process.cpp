@@ -1,6 +1,7 @@
 #include "prx/libc/include/Api.hpp"
 #include <csignal>
 #include "prx/libc/include/HostThread.hpp"
+#include "prx/libc/include/SyncTrace.hpp"
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -147,6 +148,7 @@ std::atomic<void (*)()> exitDrain{nullptr};
 void (*previousAbortHandler)(int) = SIG_DFL;
 
 void FlushOnAbort(int number) {
+    SyncTraceReportRing_nid_no_patch();
     LibcRunEndFlush_nid_no_patch();
     if (previousAbortHandler == SIG_IGN) return;
     if (previousAbortHandler != SIG_DFL && previousAbortHandler != SIG_ERR) {
@@ -283,7 +285,7 @@ void APS5_VABI exit_nid_postfix(int code) {
     LibcExit_nid_no_patch(status);
 }
 
-[[noreturn]] void abort_nid_postfix(
+[[noreturn]] void APS5_VABI abort_nid_postfix(
     uint64_t arg0, uint64_t arg1, uint64_t arg2,
     uint64_t arg3, uint64_t arg4, uint64_t arg5
 ) {
@@ -304,7 +306,7 @@ int* APS5_VABI __error_nid_postfix() {
     return &errno;
 }
 
-[[noreturn]] void __stack_chk_fail_nid_postfix() {
+[[noreturn]] void APS5_VABI __stack_chk_fail_nid_postfix() {
     std::abort();
 }
 

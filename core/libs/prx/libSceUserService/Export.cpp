@@ -10,6 +10,7 @@
 #include "SceTypes.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestArena.hpp"
+#include "prx/libc/include/PrimedSharedMutex.hpp"
 #include <cerrno>
 #include <atomic>
 #include <array>
@@ -142,7 +143,7 @@ struct RegisteredEventCallback {
 };
 
 std::vector<std::shared_ptr<RegisteredEventCallback>> eventCallbacks;
-std::shared_mutex eventCallbacksMutex;
+PrimedSharedMutex eventCallbacksMutex;
 struct CallbackInvocation {
  const RegisteredEventCallback* entry;
  CallbackInvocation* previous;
@@ -530,7 +531,8 @@ int APS5_VABI sceUserServiceInitialize(const UserServiceInitParam* params) {
   const int savedErrno = errno;
   const bool copied = GuestCopyIn_nid_no_patch(&localParams, params, sizeof(localParams));
   errno = savedErrno;
-  if (!copied || !ValidThreadPriority(localParams.priority)) {
+  if (!copied) GuestFault_nid_no_patch(__func__);
+  if (!ValidThreadPriority(localParams.priority)) {
    return USER_SERVICE_ERROR_INVALID_ARGUMENT;
   }
  }

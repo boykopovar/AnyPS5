@@ -3337,6 +3337,10 @@ class DiffEntriesTests(unittest.TestCase):
         diff = title_run.diff_entries([{"a": 1, "n": "x"}], [{"a": 1, "n": 2.5}], ["a"], "n")
         self.assertEqual(diff["both"], [{"a": 1, "before": 0, "now": 0}])
 
+    def test_boolean_counts_add_nothing(self):
+        diff = title_run.diff_entries([{"a": 1, "n": True}], [{"a": 1, "n": False}], ["a"], "n")
+        self.assertEqual(diff["both"], [{"a": 1, "before": 0, "now": 0}])
+
     def test_empty_inputs_give_empty_lists(self):
         self.assertEqual(title_run.diff_entries([], [], ["a"], "n"), {"onlyBefore": [], "onlyNow": [], "both": []})
 
@@ -3496,5 +3500,54 @@ class RetryCancellationAndRunTimerTests(unittest.TestCase):
             self.assertEqual(result["seconds"], 0.2)
 
 
+TITLE_RUN_TEST_SHARDS = 4
+
+
+def iter_title_run_cases(suite):
+    for test in suite:
+        if isinstance(test, unittest.TestSuite):
+            yield from iter_title_run_cases(test)
+        else:
+            yield test
+
+
+def title_run_test_shard(shard, shard_count=TITLE_RUN_TEST_SHARDS):
+    if not 0 <= shard < shard_count:
+        raise ValueError("shard index must be within the shard count")
+    suite = unittest.defaultTestLoader.loadTestsFromModule(sys.modules[__name__])
+    cases = sorted(iter_title_run_cases(suite), key=lambda test: test.id())
+    return unittest.TestSuite(cases[shard::shard_count])
+
+
+class TitleRunShardTests(unittest.TestCase):
+    def test_title_run_shards_cover_every_case_once(self):
+        suite = unittest.defaultTestLoader.loadTestsFromModule(sys.modules[__name__])
+        expected = [case.id() for case in iter_title_run_cases(suite)]
+        found = []
+        for shard in range(TITLE_RUN_TEST_SHARDS):
+            cases = list(title_run_test_shard(shard))
+            self.assertTrue(cases)
+            found.extend(case.id() for case in cases)
+        self.assertCountEqual(found, expected)
+        self.assertEqual(len(found), len(set(found)))
+
+    def test_invalid_shard_selection(self):
+        for index, count in ((-1, 4), (4, 4), (0, 0), (0, -1)):
+            with self.subTest(index=index, count=count), self.assertRaises(ValueError):
+                title_run_test_shard(index, count)
+
+
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["--shard"]:
+        if len(sys.argv) != 3:
+            print("usage: test_title_run.py --shard INDEX/COUNT", file=sys.stderr)
+            raise SystemExit(2)
+        try:
+            index, count = map(int, sys.argv[2].split("/"))
+            suite = title_run_test_shard(index, count)
+        except ValueError as error:
+            print(f"invalid shard: {error}", file=sys.stderr)
+            raise SystemExit(2)
+        result = unittest.TextTestRunner().run(suite)
+        raise SystemExit(0 if result.wasSuccessful() else 1)
     unittest.main()

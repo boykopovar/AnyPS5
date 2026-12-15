@@ -58,7 +58,7 @@ inline int SystemServiceHostLanguage() {
 
 inline int SystemServiceConsoleLanguage(std::string_view caller) {
     const char* configured = std::getenv("ANYPS5_LANGUAGE");
-    if (configured == nullptr || configured[0] == '\0') return SYSTEM_SERVICE_PARAM_LANG_ENGLISH_US;
+    if (configured == nullptr || configured[0] == '\0') return SystemServiceHostLanguage();
     const std::string_view text(configured);
     if (SystemServiceLocale::Detail::EqualsIgnoringCase(text, "auto")) return SystemServiceHostLanguage();
     int language = -1;
