@@ -31,6 +31,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/TextureTiling.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/UnitShadow.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/KeptUnits.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/WriteQuerySpans.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PageDigest.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ParallelCompare.hpp"
@@ -5562,12 +5563,13 @@ void StorageTexture::keepGuestNewer(const std::vector<bool>& layers, std::vector
         if (!guarded.empty() && guarded.back().second >= from) guarded.back().second = std::max(guarded.back().second, to);
         else guarded.emplace_back(from, to);
     };
-    for (std::uint32_t layer = 0; layer < trackedLayers; ++layer) {
-        if (!layers[layer] || gpuWrittenAt[layer] == 0) continue;
-        const bool held = !blockUnits && pendingSnapshotHeld[layer] && pendingSnapshot.size() == guestBytes;
-        GuestMemory::CollectWrittenBlocks(layerBegin(layer), static_cast<std::size_t>(layerBytes(layer)), gpuWrittenAt[layer], written, !held);
+    const auto heldAt = [&](std::uint32_t layer) {
+        return !blockUnits && pendingSnapshotHeld[layer] && pendingSnapshot.size() == guestBytes;
+    };
+    ForEachWriteQuerySpan({base, trackedLayerBytes, guestBytes}, layers, gpuWrittenAt, heldAt, [&](const WriteQuerySpan& span) {
+        GuestMemory::CollectWrittenBlocks(span.begin, static_cast<std::size_t>(span.end - span.begin), span.since, written, !span.held);
         for (const auto& [begin, end] : written) {
-            if (!held) {
+            if (!span.held) {
                 guard(begin, end);
                 paged += end - begin;
                 continue;
@@ -5584,7 +5586,7 @@ void StorageTexture::keepGuestNewer(const std::vector<bool>& layers, std::vector
                 at = stop;
             }
         }
-    }
+    });
     if (guarded.empty()) return;
     std::sort(guarded.begin(), guarded.end());
     std::vector<std::pair<std::uint64_t, std::uint64_t>> merged;
