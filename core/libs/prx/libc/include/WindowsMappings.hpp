@@ -65,6 +65,7 @@ public:
         std::vector<std::pair<std::uintptr_t, std::size_t>> created;
         std::lock_guard lock(mutex);
         collectableRanges.clear();
+        cleanPages.reset();
         disown(reinterpret_cast<std::uintptr_t>(address), reinterpret_cast<std::uintptr_t>(address) + bytes);
         const DWORD flags = MEM_RESERVE | MEM_COMMIT | MEM_REPLACE_PLACEHOLDER | (watched ? MEM_WRITE_WATCH : 0);
         const auto cut = [](std::uintptr_t at, std::size_t size, const char* operation) {
@@ -147,6 +148,7 @@ public:
         if (sectionBytes < bytes && (resident || sectionBytes == 0 || bytes - sectionBytes >= pageBytes)) throw std::runtime_error("shared guest mapping extends a whole page past its section");
         std::lock_guard lock(mutex);
         collectableRanges.clear();
+        cleanPages.reset();
         auto cursor = reinterpret_cast<std::uintptr_t>(address);
         if (createdPrivate != nullptr) createdPrivate->reserve(createdPrivate->size() + bytes / pageBytes);
         reset(cursor, bytes);
@@ -249,6 +251,7 @@ public:
             DWORD previous;
             if (!VirtualProtect(reinterpret_cast<void*>(base), runBytes, protection, &previous)) fail("protect shared guest pages");
             collectableRanges.clear();
+            cleanPages.reset();
             for (std::size_t at = 0; at < runBytes; at += pageBytes) {
                 auto& [slot, shared] = pages[at / pageBytes];
                 slot->stored = true;
@@ -269,6 +272,7 @@ public:
         reopenPartialArmed(address, address + bytes);
         forgetArmed(address, address + bytes);
         collectableRanges.clear();
+        cleanPages.reset();
         for (auto it = views.lower_bound(address); it != views.end() && it->first < address + bytes; ++it) {
             it->second.protection = protection;
             it->second.armed = 0;
@@ -322,6 +326,7 @@ public:
     void CompareWhenShared(std::uintptr_t address, std::size_t bytes, bool residentOnly = false) {
         std::lock_guard lock(mutex);
         collectableRanges.clear();
+        cleanPages.reset();
         for (auto it = views.lower_bound(address & ~(pageBytes - 1)); it != views.end() && it->first < address + bytes; ++it) {
             if (residentOnly && !it->second.resident && !it->second.aliasDemoted) continue;
             if (it->second.resident) {
@@ -669,6 +674,7 @@ public:
         for (auto block = first; block < end; block += ownedBlockBytes) {
             ownedWords[block] = nextOwned++;
         }
+        ownedWordsAny.store(!ownedWords.empty(), std::memory_order_release);
         for (auto block = first; block < end; block += ownedBlockBytes) words[(block - first) / ownedBlockBytes] = ownedWords.at(block);
         return true;
     }
@@ -686,6 +692,7 @@ public:
             DWORD granularity = 0;
             if (watchWrites(0, reinterpret_cast<void*>(block), ownedBlockBytes, written.data(), &reported, &granularity) != 0 || reported != 0) {
                 ownedWords.erase(found);
+                ownedWordsAny.store(!ownedWords.empty(), std::memory_order_release);
                 return false;
             }
         }
@@ -694,6 +701,7 @@ public:
 
     void ForgetKnownZero(std::uintptr_t address, std::size_t bytes) {
         if (bytes == 0 || bytes > UINTPTR_MAX - address) return;
+        if (address + bytes <= zeroLow.load(std::memory_order_acquire) || address >= zeroHigh.load(std::memory_order_acquire)) return;
         std::lock_guard lock(mutex);
         forgetZero(address, address + bytes);
     }
@@ -758,6 +766,12 @@ public:
     }
 
     bool Collect(std::uintptr_t address, std::size_t bytes, void** pages, std::size_t* count, bool clear, Collection collection = Collection::All, bool skipRefused = false) {
+        if (collection == Collection::All && bytes != 0 && cleanPagesEnabled() && !ownedWordsAny.load(std::memory_order_acquire) && cleanPages.all(address, address + bytes)) {
+            *count = 0;
+            if ((cleanPageHits.fetch_add(1, std::memory_order_relaxed) & 0xfffffu) == 0xfffffu) std::fprintf(stderr, "[clean-pages] %llu collects answered without the lock, %llu locked%c", static_cast<unsigned long long>(cleanPageHits.load()), static_cast<unsigned long long>(lockedCollects.load()), 10);
+            return true;
+        }
+        lockedCollects.fetch_add(1, std::memory_order_relaxed);
         std::lock_guard lock(mutex);
         const auto end = address + bytes;
         if (clear) disown(address, end);
@@ -906,7 +920,9 @@ private:
                 if (nextClean != cleanRanges.begin()) {
                     const auto clean = std::prev(nextClean);
                     if (cursor < clean->second) {
-                        cursor = std::min(end, clean->second);
+                        const auto stop = std::min(end, clean->second);
+                        if (clear && collection == Collection::All && !skipRefused) cleanPages.markStale(cursor, stop);
+                        cursor = stop;
                         continue;
                     }
                 }
@@ -960,6 +976,8 @@ private:
                     flushClean();
                     return false;
                 }
+                const bool refusedView = view.protection == PAGE_NOACCESS;
+                if (refusedView) flushClean();
                 const bool pinned = view.page->pins != 0;
                 std::uint8_t settled = 0;
                 auto settledEnd = cursor;
@@ -1007,6 +1025,10 @@ private:
                         const auto from = std::max(cursor, base + sub * subpageBytes);
                         const auto to = std::min(settledEnd, base + (sub + 1) * subpageBytes);
                         if (from == base + sub * subpageBytes && to == base + (sub + 1) * subpageBytes) view.seen[sub] = view.page->generation[sub];
+                        if (refusedView) {
+                            remember(cleanRanges, from, to);
+                            continue;
+                        }
                         if (from != cleanEnd) {
                             flushClean();
                             cleanStart = from;
@@ -1338,6 +1360,7 @@ private:
     void disown(std::uintptr_t first, std::uintptr_t end) {
         if (ownedWords.empty() || end <= first) return;
         ownedWords.erase(ownedWords.lower_bound(first & ~(ownedBlockBytes - 1)), ownedWords.lower_bound(end));
+        ownedWordsAny.store(!ownedWords.empty(), std::memory_order_release);
     }
 
     bool ownable(std::uintptr_t block, unsigned flags) {
@@ -1380,6 +1403,8 @@ private:
             const auto chunk = start & ~(chunkBytes - 1);
             const auto stop = std::min(end, chunk + chunkBytes);
             auto& bits = zeroPages[chunk];
+            if (chunk < zeroLow.load(std::memory_order_relaxed)) zeroLow.store(chunk, std::memory_order_release);
+            if (chunk + chunkBytes > zeroHigh.load(std::memory_order_relaxed)) zeroHigh.store(chunk + chunkBytes, std::memory_order_release);
             for (auto bit = (start - chunk) >> 12; bit < (stop - chunk) >> 12; ++bit) {
                 const auto mask = std::uint64_t{1} << (bit & 63);
                 if ((bits[bit >> 6] & mask) != 0) continue;
@@ -2163,11 +2188,161 @@ private:
     }
 
     void forgetClean(std::uintptr_t start, std::uintptr_t end) {
+        cleanPages.clear(start, end);
         forget(cleanRanges, start, end);
     }
 
     void rememberClean(std::uintptr_t start, std::uintptr_t end) {
         remember(cleanRanges, start, end);
+        cleanPages.mark(start, end);
+    }
+
+    struct TickTable {
+        static constexpr std::uintptr_t LeafBits = 16;
+        static constexpr std::size_t TopEntries = std::size_t{1} << 16;
+        std::array<std::atomic<std::atomic<std::uint64_t>*>, TopEntries> top{};
+
+        std::atomic<std::uint64_t>* leaf(std::uintptr_t unit, bool create) {
+            const auto index = unit >> LeafBits;
+            if (index >= TopEntries) return nullptr;
+            auto* found = top[index].load(std::memory_order_acquire);
+            if (found != nullptr || !create) return found;
+            auto* fresh = new std::atomic<std::uint64_t>[std::size_t{1} << LeafBits]();
+            if (top[index].compare_exchange_strong(found, fresh, std::memory_order_acq_rel)) return fresh;
+            delete[] fresh;
+            return found;
+        }
+
+        std::atomic<std::uint64_t>* slot(std::uintptr_t unit, bool create) {
+            auto* entries = leaf(unit, create);
+            return entries == nullptr ? nullptr : &entries[unit & ((std::uintptr_t{1} << LeafBits) - 1)];
+        }
+    };
+
+    struct CleanPages {
+        TickTable pages;
+        TickTable hostBlocks;
+        TickTable hostSupers;
+        TickTable cpuBlocks;
+        TickTable cpuSupers;
+        std::atomic<std::uint64_t> tick{1};
+        std::atomic<std::uint64_t> floor{1};
+
+        void mark(std::uintptr_t start, std::uintptr_t end) {
+            const auto value = tick.fetch_add(1, std::memory_order_acq_rel) + 1;
+            for (auto page = (start + 4095) >> 12; page < (end >> 12); ++page) {
+                if (auto* entry = pages.slot(page, true)) entry->store(value, std::memory_order_release);
+            }
+        }
+
+        void clear(std::uintptr_t start, std::uintptr_t end) {
+            if (end <= start) return;
+            for (auto page = start >> 12; page < ((end + 4095) >> 12); ++page) {
+                if (auto* entry = pages.slot(page, false)) entry->store(0, std::memory_order_release);
+            }
+            dirty(start, end);
+        }
+
+        static void raiseTo(std::atomic<std::uint64_t>* entry, std::uint64_t value) {
+            if (entry == nullptr) return;
+            auto seen = entry->load(std::memory_order_relaxed);
+            while (seen < value && !entry->compare_exchange_weak(seen, value, std::memory_order_acq_rel, std::memory_order_relaxed)) {}
+        }
+
+        void dirty(std::uintptr_t start, std::uintptr_t end, bool cpu = true) {
+            const auto value = tick.fetch_add(1, std::memory_order_acq_rel) + 1;
+            if (end - start >= (std::uintptr_t{1} << 20)) {
+                for (auto super = start >> 20; super < ((end + 0xfffff) >> 20); ++super) {
+                    raiseTo(hostSupers.slot(super, true), value);
+                    if (!cpu) continue;
+                    raiseTo(cpuSupers.slot(super, true), value);
+                }
+                return;
+            }
+            for (auto block = start >> 16; block < ((end + 65535) >> 16); ++block) {
+                raiseTo(hostBlocks.slot(block, true), value);
+                if (!cpu) continue;
+                raiseTo(cpuBlocks.slot(block, true), value);
+            }
+        }
+
+        bool tracked(std::uintptr_t start, std::uintptr_t end) {
+            return all(start, end);
+        }
+
+        void markStale(std::uintptr_t start, std::uintptr_t end) {
+            const auto least = floor.load(std::memory_order_acquire);
+            std::uint64_t value = 0;
+            for (auto page = (start + 4095) >> 12; page < (end >> 12); ++page) {
+                auto* entry = pages.slot(page, true);
+                if (entry == nullptr || entry->load(std::memory_order_acquire) >= least) continue;
+                if (value == 0) value = tick.fetch_add(1, std::memory_order_acq_rel) + 1;
+                entry->store(value, std::memory_order_release);
+            }
+        }
+
+        bool all(std::uintptr_t start, std::uintptr_t end) {
+            const auto least = floor.load(std::memory_order_acquire);
+            for (auto page = start >> 12; page < ((end + 4095) >> 12); ++page) {
+                auto* entry = pages.slot(page, false);
+                if (entry == nullptr || entry->load(std::memory_order_acquire) < least) return false;
+            }
+            return true;
+        }
+
+        bool since(std::uintptr_t start, std::uintptr_t end, std::uint64_t at, bool cpuOnly = false) {
+            if (at < floor.load(std::memory_order_acquire)) return false;
+            auto& supers = cpuOnly ? cpuSupers : hostSupers;
+            auto& blocks = cpuOnly ? cpuBlocks : hostBlocks;
+            for (auto super = start >> 20; super < ((end + 0xfffff) >> 20); ++super) {
+                if (auto* entry = supers.slot(super, false); entry != nullptr && entry->load(std::memory_order_acquire) > at) return false;
+            }
+            for (auto block = start >> 16; block < ((end + 65535) >> 16); ++block) {
+                if (auto* entry = blocks.slot(block, false); entry != nullptr && entry->load(std::memory_order_acquire) > at) return false;
+            }
+            return true;
+        }
+
+        void hostWrite(std::uintptr_t start, std::uintptr_t end, bool cpu = true) {
+            dirty(start, end, cpu);
+        }
+
+        void reset() {
+            const auto now = tick.fetch_add(1, std::memory_order_acq_rel) + 1;
+            floor.store(now + 1, std::memory_order_release);
+        }
+    };
+
+public:
+    std::uint64_t CleanTick() {
+        return cleanPages.tick.load(std::memory_order_acquire);
+    }
+
+    bool CleanSince(std::uintptr_t address, std::size_t bytes, std::uint64_t at) {
+        return bytes != 0 && cleanPagesEnabled() && cleanPages.since(address, address + bytes, at);
+    }
+
+    bool CpuCleanSince(std::uintptr_t address, std::size_t bytes, std::uint64_t at) {
+        return bytes != 0 && cleanPagesEnabled() && cleanPages.since(address, address + bytes, at, true);
+    }
+
+    void NoteDeviceWrite(std::uintptr_t address, std::size_t bytes) {
+        if (bytes != 0) cleanPages.hostWrite(address, address + bytes, false);
+    }
+
+    bool CleanTracked(std::uintptr_t address, std::size_t bytes) {
+        return bytes != 0 && cleanPagesEnabled() && cleanPages.tracked(address, address + bytes);
+    }
+
+    void NoteHostWrite(std::uintptr_t address, std::size_t bytes) {
+        if (bytes != 0) cleanPages.hostWrite(address, address + bytes);
+    }
+
+private:
+
+    static bool cleanPagesEnabled() {
+        static const bool enabled = std::getenv("APS5_NO_CLEAN_PAGES") == nullptr;
+        return enabled;
     }
 
     void invalidate(SharedPage& page, std::uint8_t mask = allSubpages) {
@@ -2274,6 +2449,7 @@ private:
         forgetOwnedPending(address, address + bytes);
         forgetZero(address, address + bytes);
         collectableRanges.clear();
+        cleanPages.reset();
         const auto end = address + bytes;
         privateAllocations.erase(privateAllocations.lower_bound(address), privateAllocations.lower_bound(end));
         forget(zeroViews, address, end);
@@ -2386,6 +2562,10 @@ private:
     std::uint64_t nextOwned = 1;
     Ranges cleanRanges;
     Ranges collectableRanges;
+    CleanPages cleanPages;
+    std::atomic<bool> ownedWordsAny{false};
+    std::atomic<std::uint64_t> cleanPageHits{0};
+    std::atomic<std::uint64_t> lockedCollects{0};
     Ranges privateAllocations;
     Ranges zeroViews;
 #ifdef APS5_COUNT_MAPPING_QUERIES
@@ -2397,6 +2577,8 @@ private:
     static constexpr std::size_t zeroFilterSlots = std::size_t{1} << 20;
     std::unique_ptr<std::atomic<std::uint32_t>[]> zeroFilter = std::make_unique<std::atomic<std::uint32_t>[]>(zeroFilterSlots);
     std::atomic<std::uint64_t> zeroMarks{0};
+    std::atomic<std::uintptr_t> zeroLow{UINTPTR_MAX};
+    std::atomic<std::uintptr_t> zeroHigh{0};
     std::map<std::uintptr_t, View> views;
 
     using Views = std::map<std::uintptr_t, View>;

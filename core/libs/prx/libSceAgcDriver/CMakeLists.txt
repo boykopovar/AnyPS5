@@ -683,6 +683,9 @@ add_library(libSceAgcDriver SHARED EXCLUDE_FROM_ALL
         ${agcDriverSources}
 )
 add_dependencies(libSceAgcDriver agc_trace_revision)
+if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_SYSTEM_PROCESSOR MATCHES "AMD64|x86_64")
+    target_compile_options(libSceAgcDriver PRIVATE -mpopcnt)
+endif()
 
 target_include_directories(libSceAgcDriver PRIVATE
         ${LIBS_INCLUDE_DIR}

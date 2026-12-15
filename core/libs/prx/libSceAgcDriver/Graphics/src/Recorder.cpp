@@ -4666,6 +4666,36 @@ bool Recorder::GuestWritesPendingIn(std::uint64_t address, std::size_t bytes) co
     return PendingWriteOverlaps(address, bytes) || PendingLabelIn(address, bytes) || QueuedStoreOverlaps(address, bytes) || (QueuedLabelsOnThread::Get() && QueuedLabelOverlaps(address, bytes));
 }
 
+namespace {
+
+std::uint64_t cleanInputKey(std::uint64_t address, std::size_t bytes, Recorder::SnapshotUse use, std::size_t from, bool mirrored) {
+    auto key = (address * 0x9e3779b97f4a7c15ull) ^ (static_cast<std::uint64_t>(bytes) * 0xbf58476d1ce4e5b9ull);
+    key ^= (static_cast<std::uint64_t>(from) << 7u) ^ (static_cast<std::uint64_t>(use) << 1u) ^ (mirrored ? 1u : 0u);
+    return key ^ (key >> 29u);
+}
+
+}
+
+std::shared_ptr<Buffer> Recorder::CleanDrawSnapshot(std::uint64_t address, std::size_t bytes, SnapshotUse use, std::uint32_t* derived, std::size_t from, std::uint32_t* lowest, bool mirrored) {
+    const auto found = cleanInputs.find(cleanInputKey(address, bytes, use, from, mirrored));
+    if (found == cleanInputs.end()) return {};
+    const auto& entry = found->second;
+    if (entry.address != address || entry.bytes != bytes || entry.use != use || entry.from != from || entry.mirrored != mirrored) return {};
+    if (entry.registryGeneration != GuestAllocations::GuestAllocationsGeneration_nid_postfix() || !GuestMemory::CleanSince(address + from, bytes - from, entry.tick)) return {};
+    auto buffer = entry.buffer.lock();
+    if (buffer == nullptr) return {};
+    if (derived != nullptr) *derived = entry.derived;
+    if (lowest != nullptr) *lowest = entry.lowest;
+    return buffer;
+}
+
+void Recorder::NoteCleanDrawSnapshot(std::uint64_t address, std::size_t bytes, SnapshotUse use, std::size_t from, bool mirrored, std::uint64_t tick, std::shared_ptr<Buffer> buffer, std::uint32_t derived, std::uint32_t lowest) {
+    if (use == SnapshotUse::Storage || use == SnapshotUse::PaddedVertex || from >= bytes || buffer == nullptr) return;
+    if (!GuestMemory::CleanTracked(address + from, bytes - from)) return;
+    if (cleanInputs.size() >= 16384) cleanInputs.clear();
+    cleanInputs[cleanInputKey(address, bytes, use, from, mirrored)] = CleanInput{address, bytes, from, use, mirrored, tick, GuestAllocations::GuestAllocationsGeneration_nid_postfix(), std::move(buffer), derived, lowest};
+}
+
 std::shared_ptr<Buffer> Recorder::ReusableDrawSnapshot(std::uint64_t address, std::size_t bytes, SnapshotUse use, std::uint32_t* derived, std::uint64_t generation, VkDeviceSize* offset, std::size_t from, std::uint32_t* lowest, bool mirrored) {
     Require(from == 0 || (use == SnapshotUse::Vertex && from < bytes), "only a vertex snapshot starts past its address");
     auto found = use == SnapshotUse::Vertex ? drawSnapshots.lower_bound({address, use, bytes}) : drawSnapshots.find({address, use, bytes});

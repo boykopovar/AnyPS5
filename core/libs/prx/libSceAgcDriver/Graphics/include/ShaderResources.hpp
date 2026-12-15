@@ -782,6 +782,8 @@ private:
         std::uint64_t committedGeneration = 0;
         std::vector<std::pair<std::uint64_t, std::uint64_t>> committed;
         bool committedProved = false;
+        std::uint64_t cleanTick = 0;
+        bool cleanNow = false;
     };
     bool keepsTemplateRecords() const;
     bool recordsEveryTexture() const;
@@ -960,6 +962,7 @@ private:
     bool perUseTextures = false;
     std::vector<DirectRegion> directRegions;
     std::vector<ValidatedSurface> validatedTextures;
+    std::vector<std::uint64_t> storageCleanTicks;
     std::vector<ShaderRecompiler::RegisteredImageView> registeredImageViews;
     // The pending registry's serial at the last Revalidate that proved this object, taken before
     // its checks and kept only when unchanged after them (0: none): while it is still the serial,

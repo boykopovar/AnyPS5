@@ -1963,6 +1963,36 @@ DrawInputCopy CopyDrawInput(const Context& context, Recorder* recorder, std::uin
     copy.from = from;
     std::size_t copied = bytes;
     if (recorder != nullptr && bytes != 0) {
+        static const bool cleanInputs = std::getenv("APS5_NO_CLEAN_INPUTS") == nullptr;
+        static const bool verifyClean = std::getenv("APS5_VERIFY_CLEAN_INPUTS") != nullptr;
+        const auto cleanTick = cleanInputs ? GuestMemory::CleanTick() : 0;
+        if (cleanTick != 0) {
+            copy.buffer = recorder->CleanDrawSnapshot(address, bytes, use, &copy.derived, from, &copy.lowest, !hostOnly);
+            if (copy.buffer != nullptr && verifyClean) {
+                static std::atomic<std::uint64_t> checked{0}, differing{0};
+                std::uint32_t slowDerived = 0, slowLowest = 0;
+                GuestMemory::FlushGpuWrites(address, bytes);
+                const auto generation = GuestMemory::CollectWrites(address, bytes);
+                const auto slow = generation != 0 ? recorder->ReusableDrawSnapshot(address, bytes, use, &slowDerived, 0, nullptr, from, &slowLowest, !hostOnly) : nullptr;
+                if (slow != copy.buffer || slowDerived != copy.derived || slowLowest != copy.lowest) {
+                    differing.fetch_add(1, std::memory_order_relaxed);
+                    static std::atomic<std::uint64_t> stale{0}, unreadable{0};
+                    try {
+                        const auto held = copy.buffer->Bytes();
+                        if (held.size() >= bytes && std::memcmp(held.data() + from, reinterpret_cast<const void*>(address + from), bytes - from) != 0) stale.fetch_add(1, std::memory_order_relaxed);
+                    } catch (const std::exception&) {
+                        unreadable.fetch_add(1, std::memory_order_relaxed);
+                    }
+                    std::fprintf(stderr, "[clean-inputs] differing at %llx bytes %zu use %d: %llu with stale bytes, %llu unreadable%c", static_cast<unsigned long long>(address), bytes, static_cast<int>(use), static_cast<unsigned long long>(stale.load()), static_cast<unsigned long long>(unreadable.load()), 10);
+                }
+                if ((checked.fetch_add(1, std::memory_order_relaxed) & 0x1ffffu) == 0x1ffffu) std::fprintf(stderr, "[clean-inputs] verify: %llu checked, %llu differing%c", static_cast<unsigned long long>(checked.load()), static_cast<unsigned long long>(differing.load()), 10);
+            }
+            if (copy.buffer != nullptr && copy.buffer->Size() < bindingBytes) copy.buffer.reset();
+            if (copy.buffer != nullptr) {
+                copy.reused = true;
+                return copy;
+            }
+        }
         GuestMemory::FlushGpuWrites(address, bytes);
 #ifdef _WIN32
         const bool owned = !RuntimeSwitches::Set(RuntimeSwitch::NoOwnedDrawInputs);
@@ -1981,6 +2011,7 @@ DrawInputCopy CopyDrawInput(const Context& context, Recorder* recorder, std::uin
         if (copy.generation != 0) copy.buffer = recorder->ReusableDrawSnapshot(address, bytes, use, &copy.derived, keepMirrors ? copy.generation : 0, nullptr, from, &copy.lowest, !hostOnly);
         else if (owned) copy.owned = recorder->ArmOwnedDrawInput(address, bytes);
         if (copy.buffer != nullptr && copy.buffer->Size() < bindingBytes) copy.buffer.reset();
+        if (copy.buffer != nullptr && cleanTick != 0) recorder->NoteCleanDrawSnapshot(address, bytes, use, from, !hostOnly, cleanTick, copy.buffer, copy.derived, copy.lowest);
         if (copy.buffer != nullptr) {
             copy.reused = true;
             return copy;

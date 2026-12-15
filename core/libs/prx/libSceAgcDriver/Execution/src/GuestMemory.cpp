@@ -35,6 +35,7 @@
 #include <cpuid.h>
 #endif
 #endif
+#include <condition_variable>
 #include <functional>
 #include <cstdio>
 #include <cstdlib>
@@ -118,6 +119,59 @@ std::uintptr_t userAddressLimit() {
 
 }
 
+namespace {
+
+struct BlockGenerationTable {
+    static constexpr std::uint64_t LeafBits = 20;
+    static constexpr std::uint64_t TopEntries = 4096;
+    std::array<std::atomic<std::atomic<std::uint32_t>*>, TopEntries> top{};
+    std::atomic<std::uint64_t> bumps{0};
+
+    std::atomic<std::uint32_t>* leaf(std::uint64_t block, bool create) {
+        const auto index = block >> LeafBits;
+        if (index >= TopEntries) return nullptr;
+        auto* found = top[index].load(std::memory_order_acquire);
+        if (found != nullptr || !create) return found;
+        auto* fresh = new std::atomic<std::uint32_t>[std::size_t{1} << LeafBits]();
+        if (top[index].compare_exchange_strong(found, fresh, std::memory_order_acq_rel)) return fresh;
+        delete[] fresh;
+        return found;
+    }
+};
+
+BlockGenerationTable& blockGenerations() {
+    static auto* table = new BlockGenerationTable;
+    return *table;
+}
+
+}
+
+bool BlockGenerationsEnabled();
+
+void NoteBlocksWritten(std::uint64_t address, std::uint64_t bytes, std::uint32_t source) {
+    if (bytes == 0 || !BlockGenerationsEnabled()) return;
+    auto& table = blockGenerations();
+    const auto first = address >> 16u;
+    const auto last = (address + bytes - 1) >> 16u;
+    for (auto block = first; block <= last; ++block) {
+        auto* leaf = table.leaf(block, true);
+        if (leaf == nullptr) continue;
+        auto& entry = leaf[block & ((std::uint64_t{1} << BlockGenerationTable::LeafBits) - 1)];
+        auto current = entry.load(std::memory_order_relaxed);
+        while (!entry.compare_exchange_weak(current, ((current & ~0xfu) + 16u) | (source & 0xfu), std::memory_order_acq_rel, std::memory_order_relaxed)) {}
+    }
+    table.bumps.fetch_add(last - first + 1, std::memory_order_relaxed);
+}
+
+std::uint32_t BlockGeneration(std::uint64_t block) {
+    auto* leaf = blockGenerations().leaf(block, false);
+    return leaf == nullptr ? 0u : leaf[block & ((std::uint64_t{1} << BlockGenerationTable::LeafBits) - 1)].load(std::memory_order_acquire);
+}
+
+std::uint64_t BlockBumps() {
+    return blockGenerations().bumps.load(std::memory_order_relaxed);
+}
+
 struct WriteSubscription {
     std::atomic<std::uint64_t> generation{1};
     std::vector<std::uint64_t> blocks;
@@ -172,6 +226,15 @@ bool brokenSource(WriteBumpSource source) {
 }
 
 void bumpSubscriptions(std::uint64_t address, std::uint64_t bytes, WriteBumpSource source) {
+#ifdef _WIN32
+    if (source == WriteBumpSource::Driver || source == WriteBumpSource::Pending) {
+        if (bytes != 0) GuestArena::GuestArenaNoteDeviceWrite_nid_postfix(static_cast<std::uintptr_t>(address), static_cast<std::size_t>(bytes));
+    } else if (source != WriteBumpSource::Cpu && bytes != 0) {
+        GuestArena::GuestArenaNoteHostWrite_nid_postfix(static_cast<std::uintptr_t>(address), static_cast<std::size_t>(bytes));
+    }
+#endif
+    static const bool ignoreGpuSources = std::getenv("APS5_BLOCK_IGNORE_GPU") != nullptr;
+    if (!ignoreGpuSources || (source != WriteBumpSource::Pending && source != WriteBumpSource::Driver)) NoteBlocksWritten(address, bytes, static_cast<std::uint32_t>(source));
     auto& index = Index();
     if (bytes == 0 || index.live.load(std::memory_order_acquire) == 0 || brokenSource(source)) return;
     static const bool timed = std::getenv("APS5_PROFILE_DRAW") != nullptr;
@@ -233,6 +296,14 @@ void releaseSubscription(WriteSubscription* subscription) {
     delete subscription;
 }
 
+}
+
+bool BlockGenerationsEnabled() {
+    static const bool enabled = [] {
+        if (std::getenv("APS5_BLOCK_GENERATIONS") == nullptr) return false;
+        return true;
+    }();
+    return enabled;
 }
 
 bool WriteIndexEnabled() {
@@ -314,6 +385,19 @@ void ResetWriteIndexCounts() {
 }
 
 namespace {
+std::atomic<void (*)(std::uintptr_t, std::size_t)> mappingChangeHook{nullptr};
+std::atomic<void (*)(std::uintptr_t, std::size_t)> importChangeHook{nullptr};
+std::atomic<bool> forgetInvalidator{false};
+
+void ImportChangesOnly(std::uintptr_t address, std::size_t bytes) {
+#ifdef _WIN32
+    if (bytes != 0) GuestArena::GuestArenaNoteHostWrite_nid_postfix(address, bytes);
+#endif
+    NoteBlocksWritten(address, bytes, 8);
+    if (const auto hook = importChangeHook.load(std::memory_order_acquire)) hook(address, bytes);
+}
+std::atomic<void (*)(std::uint64_t)> writtenBlockHook{nullptr};
+std::atomic<void (*)(std::uint64_t, std::uint64_t)> markedRangeHook{nullptr};
 std::atomic<std::uint64_t> forgetCalls{0};
 // See ForgetSerial: odd while a ForgetPages call stores its page states.
 std::atomic<std::uint64_t> forgetActive{0};
@@ -911,6 +995,8 @@ std::size_t ImagePagesSize() {
 }
 
 void ForgetPages(std::uintptr_t address, std::size_t bytes) {
+    ImportChangesOnly(address, bytes);
+    if (const auto hook = mappingChangeHook.load(std::memory_order_acquire)) hook(address, bytes);
     bumpSubscriptions(address, bytes, WriteBumpSource::Forget);
     forgetCalls.fetch_add(1, std::memory_order_relaxed);
     forgetBytes.fetch_add(bytes, std::memory_order_relaxed);
@@ -986,6 +1072,7 @@ void PageStates::initialize() {
         const auto overlaps = [&](const PageSpan& other) { return other.size != 0 && window.base < other.base + other.size && other.base < window.base + window.size; };
         if (overlaps(arena) || overlaps(image)) window = {};
         const bool windowCached = window.allocate(true);
+        forgetInvalidator.store(true, std::memory_order_release);
         GuestAllocations::GuestAllocationsSetInvalidator_nid_postfix(&ForgetPages);
         forgetTracked.store(true, std::memory_order_release);
         if (arenaCached || imageCached || windowCached) GuestArena::GuestArenaSetAccessObserver_nid_postfix(&ForgetInaccessiblePages);
@@ -2190,6 +2277,7 @@ struct WriteTracker {
         }
         if (cpu) leaf.cpuBlocks[block % LeafBlocks] = stampGeneration;
         if (stored) bumpSubscriptions(blockBegin(block), WriteBlockBytes, kind == StampKind::Driver ? WriteBumpSource::Driver : WriteBumpSource::Cpu);
+        if (const auto hook = writtenBlockHook.load(std::memory_order_acquire)) hook(blockBegin(block));
     }
 };
 
@@ -2661,6 +2749,27 @@ void bumpCollectPrefetch() {
 
 Observation Observe(std::uint64_t address, std::size_t bytes) {
     return observe(address, bytes, true);
+}
+
+void SetMarkedRangeHook(void (*hook)(std::uint64_t begin, std::uint64_t end)) {
+    markedRangeHook.store(hook, std::memory_order_release);
+}
+
+void SetWrittenBlockHook(void (*hook)(std::uint64_t blockAddress)) {
+    writtenBlockHook.store(hook, std::memory_order_release);
+}
+
+void SetMappingChangeHook(void (*hook)(std::uintptr_t address, std::size_t bytes)) {
+    mappingChangeHook.store(hook, std::memory_order_release);
+    if (hook != nullptr) {
+        forgetInvalidator.store(true, std::memory_order_release);
+        GuestAllocations::GuestAllocationsSetInvalidator_nid_postfix(&ForgetPages);
+    }
+}
+
+void SetImportChangeHook(void (*hook)(std::uintptr_t address, std::size_t bytes)) {
+    importChangeHook.store(hook, std::memory_order_release);
+    if (hook != nullptr && !forgetInvalidator.load(std::memory_order_acquire)) GuestAllocations::GuestAllocationsSetInvalidator_nid_postfix(&ImportChangesOnly);
 }
 
 std::uint64_t CollectWrites(std::uint64_t address, std::size_t bytes) {
@@ -3815,16 +3924,31 @@ static std::uint64_t markWritten(std::uint64_t address, std::size_t bytes, bool 
 }
 
 std::uint64_t MarkWritten(std::uint64_t address, std::size_t bytes) {
+#ifdef _WIN32
+    if (bytes != 0) GuestArena::GuestArenaNoteDeviceWrite_nid_postfix(static_cast<std::uintptr_t>(address), bytes);
+#endif
+    NoteBlocksWritten(address, bytes, 9);
+    if (const auto hook = markedRangeHook.load(std::memory_order_acquire)) hook(address, address + bytes);
     ForgetKnownZero(address, bytes);
     return markWritten(address, bytes, true);
 }
 
 std::uint64_t MarkPossiblyWritten(std::uint64_t address, std::size_t bytes) {
+#ifdef _WIN32
+    if (bytes != 0) GuestArena::GuestArenaNoteDeviceWrite_nid_postfix(static_cast<std::uintptr_t>(address), bytes);
+#endif
+    NoteBlocksWritten(address, bytes, 10);
+    if (const auto hook = markedRangeHook.load(std::memory_order_acquire)) hook(address, address + bytes);
     ForgetKnownZero(address, bytes);
     return markWritten(address, bytes, false);
 }
 
 std::uint64_t MarkPossiblyWritten(std::uint64_t address, std::size_t bytes, std::uint64_t& order) {
+#ifdef _WIN32
+    if (bytes != 0) GuestArena::GuestArenaNoteDeviceWrite_nid_postfix(static_cast<std::uintptr_t>(address), bytes);
+#endif
+    NoteBlocksWritten(address, bytes, 10);
+    if (const auto hook = markedRangeHook.load(std::memory_order_acquire)) hook(address, address + bytes);
     ForgetKnownZero(address, bytes);
     return markWritten(address, bytes, false, &order);
 }
@@ -3952,6 +4076,40 @@ bool OverwrittenAllSince_nid_no_patch(std::uint64_t address, std::size_t bytes, 
         if (!found->second.covers(from, to, generation)) return false;
     }
     return true;
+}
+
+std::uint64_t CleanTick() {
+#ifdef _WIN32
+    return GuestArena::GuestArenaCleanTick_nid_postfix();
+#else
+    return 0;
+#endif
+}
+
+bool CleanSince(std::uint64_t address, std::size_t bytes, std::uint64_t tick) {
+#ifdef _WIN32
+    return tick != 0 && GuestArena::GuestArenaCleanSince_nid_postfix(static_cast<std::uintptr_t>(address), bytes, tick);
+#else
+    return false;
+#endif
+}
+
+bool CpuCleanSince(std::uint64_t address, std::size_t bytes, std::uint64_t tick) {
+#ifdef _WIN32
+    static const bool cpuOnly = std::getenv("APS5_NO_CPU_CLEAN_PROOFS") == nullptr;
+    if (!cpuOnly) return CleanSince(address, bytes, tick);
+    return tick != 0 && GuestArena::GuestArenaCpuCleanSince_nid_postfix(static_cast<std::uintptr_t>(address), bytes, tick);
+#else
+    return false;
+#endif
+}
+
+bool CleanTracked(std::uint64_t address, std::size_t bytes) {
+#ifdef _WIN32
+    return GuestArena::GuestArenaCleanTracked_nid_postfix(static_cast<std::uintptr_t>(address), bytes);
+#else
+    return false;
+#endif
 }
 
 std::uint64_t TrackerGeneration() {

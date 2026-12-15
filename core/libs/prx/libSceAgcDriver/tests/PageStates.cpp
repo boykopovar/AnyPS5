@@ -501,6 +501,23 @@ void CheckForgetStamps() {
     Require(VirtualFree(block, 0, MEM_RELEASE) != 0, "cannot release forget-stamp fixture");
 }
 
+void CheckForgetAfterImportHook() {
+    constexpr std::size_t bytes = 2 * Unit;
+    auto* block = static_cast<std::byte*>(VirtualAlloc(nullptr, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    Require(block != nullptr, "cannot allocate import-hook fixture");
+    const auto address = reinterpret_cast<std::uint64_t>(block);
+    Require(ForgetTracked(), "page states did not install their forget invalidator");
+    SetImportChangeHook([](std::uintptr_t, std::size_t) {});
+    const auto before = ForgetSerial();
+    {
+        GuestAllocations::Mutation mutation;
+        mutation.Add(block, Unit, true, true, false);
+    }
+    Require(ForgetStamp(address, Unit) > before, "an import hook set after the page states started replaced their forget invalidator");
+    SetImportChangeHook(nullptr);
+    Require(VirtualFree(block, 0, MEM_RELEASE) != 0, "cannot release import-hook fixture");
+}
+
 int main(int argc, char** argv) {
     try {
         Require(GuestArena::GuestArenaAvailable_nid_postfix(), "page-state fixture needs the guest arena");
@@ -508,6 +525,7 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "--metadata") CheckMetadata();
         else if (argc == 2 && std::string_view(argv[1]) == "--runs") CheckRuns();
         else if (argc == 2 && std::string_view(argv[1]) == "--forget-stamps") CheckForgetStamps();
+        else if (argc == 2 && std::string_view(argv[1]) == "--forget-after-import-hook") CheckForgetAfterImportHook();
         else if (argc == 2 && std::string_view(argv[1]) == "--mapper-window") return CheckMapperWindow() ? 0 : 77;
         else CheckBoundaries();
         return 0;

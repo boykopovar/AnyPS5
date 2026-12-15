@@ -63,6 +63,7 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
+#include <x86intrin.h>
 #include "prx/libc/include/GuestAllocations.hpp"
 #ifdef _WIN32
 #include "prx/libSceAgcDriver/Execution/include/HostMemorySplit.hpp"
@@ -5111,6 +5112,33 @@ std::size_t ShaderResources::LookupLogCapacity() {
 // registry mutex), so the pending-image checks are skipped; otherwise one scan answers them for
 // every surface at once. The stamp checks go through one tracker lock, the cache checks through
 // the images' cached flags and one touch of the cache.
+namespace {
+struct FastSections {
+    static bool Enabled() {
+        static const bool enabled = std::getenv("APS5_PROOF_COLLECT_STATS") != nullptr;
+        return enabled;
+    }
+    std::uint64_t last = Enabled() ? __rdtsc() : 0;
+    std::array<std::uint64_t, 6> spent{};
+    void Mark(std::size_t k) {
+        if (last == 0) return;
+        const auto now = __rdtsc();
+        spent[k] += now - last;
+        last = now;
+    }
+    void Done() {
+        if (last == 0) return;
+        Mark(5);
+        static std::array<std::atomic<std::uint64_t>, 7> totals{};
+        for (std::size_t k = 0; k < spent.size(); ++k) totals[k].fetch_add(spent[k], std::memory_order_relaxed);
+        if ((totals[6].fetch_add(1, std::memory_order_relaxed) & 0x3ffffu) == 0x3ffffu) {
+            const double n = static_cast<double>(totals[6].load());
+            std::fprintf(stderr, "[fast-sections] %.0f proofs, ticks each: textures %.0f, storage %.0f, pending %.0f, unchanged %.0f, settle %.0f, rest %.0f%c", n, totals[0].load() / n, totals[1].load() / n, totals[2].load() / n, totals[3].load() / n, totals[4].load() / n, totals[5].load() / n, 10);
+        }
+    }
+};
+}
+
 bool ShaderResources::fastRevalidate(std::uint64_t serialBefore, std::span<const PendingOverlap> refreshed, FastFail& reason, std::vector<PendingOverlap>& overlapping, bool& accepted, const std::vector<std::size_t>* only, bool withStorage) {
     reason = FastFail::Count;
     overlapping.clear();
@@ -5118,6 +5146,7 @@ bool ShaderResources::fastRevalidate(std::uint64_t serialBefore, std::span<const
     if (!EpochRevalidate()) return fastRevalidateEach();
     const auto depthSerial = DepthSurfacesSerial();
     const bool depthMoved = depthSerialSeen != depthSerial;
+    FastSections sections;
     const auto elementCount = only != nullptr ? only->size() : textures.size();
     const auto elementAt = [only](std::size_t k) { return only != nullptr ? (*only)[k] : k; };
     const auto fail = [&reason](FastFail why) {
@@ -5126,6 +5155,12 @@ bool ShaderResources::fastRevalidate(std::uint64_t serialBefore, std::span<const
         return false;
     };
     if (validatedTextures.size() != textures.size()) return fail(FastFail::NoRecord);
+    static const bool cleanProofs = std::getenv("APS5_NO_CLEAN_PROOFS") == nullptr;
+    const auto cleanTick = cleanProofs ? GuestMemory::CleanTick() : 0;
+    if (storageCleanTicks.size() != storageTextures.size()) storageCleanTicks.assign(storageTextures.size(), 0);
+    struct StorageCollectedTag {};
+    auto& storageCollected = ThreadScratch<std::vector<std::size_t>, StorageCollectedTag>();
+    storageCollected.clear();
     const bool unchanged = pendingSerialSeen != 0 && pendingSerialSeen == serialBefore;
     const bool keyProofs = KeyFastPath();
     struct QueriesTag {};
@@ -5163,7 +5198,24 @@ bool ShaderResources::fastRevalidate(std::uint64_t serialBefore, std::span<const
         const auto bytes = static_cast<std::size_t>(surface.bytes);
         if (depthMoved && DepthSurfaceMayServeSampled(context, surface.resource, surface.source != nullptr)) return fail(FastFail::Depth);
         if (!FlushDepthPlanes(address, bytes).empty()) return fail(FastFail::Changed);
-        surface.collected = GuestMemory::CollectWrites(address, bytes);
+        surface.cleanNow = cleanTick != 0 && surface.cleanTick != 0 && (surface.source != nullptr || surface.generation != 0) && GuestMemory::CpuCleanSince(address, bytes, surface.cleanTick);
+        static const bool collectStats = std::getenv("APS5_PROOF_COLLECT_STATS") != nullptr;
+        const auto collectStart = collectStats ? __rdtsc() : 0;
+        surface.collected = surface.cleanNow ? (surface.source != nullptr ? 1 : surface.generation) : GuestMemory::CollectWrites(address, bytes);
+        if (collectStats) {
+            static std::array<std::atomic<std::uint64_t>, 8> stats{};
+            const bool tracked = cleanTick != 0 && surface.cleanTick != 0;
+            stats[surface.cleanNow ? 0 : tracked ? 1 : 2].fetch_add(1, std::memory_order_relaxed);
+            if (!surface.cleanNow) {
+                stats[3].fetch_add(__rdtsc() - collectStart, std::memory_order_relaxed);
+                stats[4].fetch_add(bytes, std::memory_order_relaxed);
+                stats[surface.source != nullptr ? 5 : 6].fetch_add(1, std::memory_order_relaxed);
+            }
+            if ((stats[7].fetch_add(1, std::memory_order_relaxed) & 0x3ffffu) == 0x3ffffu) {
+                const auto collected = stats[1].load() + stats[2].load();
+                std::fprintf(stderr, "[proof-collect] clean %llu, collected %llu (tracked but dirty %llu, untracked %llu; image-backed %llu, snapshot %llu), %.0f ticks and %.0f KiB per collect%c", static_cast<unsigned long long>(stats[0].load()), static_cast<unsigned long long>(collected), static_cast<unsigned long long>(stats[1].load()), static_cast<unsigned long long>(stats[2].load()), static_cast<unsigned long long>(stats[5].load()), static_cast<unsigned long long>(stats[6].load()), collected ? static_cast<double>(stats[3].load()) / collected : 0.0, collected ? static_cast<double>(stats[4].load()) / 1024.0 / collected : 0.0, 10);
+            }
+        }
         if (surface.collected == 0 && surface.generation == 0 && surface.committedGeneration != 0 && surface.source == nullptr && !RuntimeSwitches::Set(RuntimeSwitch::NoExtendedFastProofs)) {
             struct CommittedTag {};
             auto& ranges = ThreadScratch<std::vector<std::pair<std::uint64_t, std::uint64_t>>, CommittedTag>();
@@ -5221,6 +5273,7 @@ bool ShaderResources::fastRevalidate(std::uint64_t serialBefore, std::span<const
             queries.push_back({address, bytes, surface.generation});
         }
     }
+    sections.Mark(0);
     for (std::size_t i = 0; withStorage && i < storageTextures.size(); ++i) {
         if (storageTextures[i] != nullptr && (i >= storageKeys.size() || !storageTextures[i]->ServesKeysAt(storageKeys[i].address, storageKeys[i].alphaOnMsb))) return fail(FastFail::StorageKeys);
         if (i != 0 && storageTextures[i] == storageTextures[i - 1]) continue;
@@ -5233,10 +5286,12 @@ bool ShaderResources::fastRevalidate(std::uint64_t serialBefore, std::span<const
             if (!indexProof) depthGuardRefusals.fetch_add(1, std::memory_order_relaxed);
             return fail(FastFail::Depth);
         }
-        if (GuestMemory::CollectWrites(address, bytes) == 0) {
+        const bool storageClean = cleanTick != 0 && storageCleanTicks[i] != 0 && GuestMemory::CpuCleanSince(address, bytes, storageCleanTicks[i]);
+        if (!storageClean && GuestMemory::CollectWrites(address, bytes) == 0) {
             countCollectRefusal(true, address, bytes);
             return fail(FastFail::Collect);
         }
+        if (!storageClean && (cleanTick != 0 || storageCleanTicks[i] != 0)) storageCollected.push_back(i);
         if (own.dccAddress != 0) {
             // Refresh's unchanged branch (its key compare against the keys the content was
             // uploaded under, through the image's proof; the memory query below), minus its
@@ -5249,6 +5304,7 @@ bool ShaderResources::fastRevalidate(std::uint64_t serialBefore, std::span<const
         queries.push_back({address, bytes, image->GenerationFor(address, bytes)});
         images.push_back(image);
     }
+    sections.Mark(1);
     if (!pending.empty()) {
         if (!StorageTexture::ScanPending(pending)) return fail(FastFail::ClearedView);
         // A foreign image over a view under uncompressed keys is no failure while FindPending
@@ -5289,9 +5345,11 @@ bool ShaderResources::fastRevalidate(std::uint64_t serialBefore, std::span<const
     } else if (unchanged && BuildProfiled()) {
         Revalidations().serialSkips.fetch_add(1, std::memory_order_relaxed);
     }
+    sections.Mark(2);
     if (!GuestMemory::UnchangedSinceAll(queries)) return fail(FastFail::Changed);
     if (!StorageImagesCached(context, images)) return fail(FastFail::Evicted);
     for (const auto* image : images) image->NoteProved();
+    sections.Mark(3);
     for (std::size_t k = 0; k < elementCount; ++k) {
         const auto i = elementAt(k);
         auto& surface = validatedTextures[i];
@@ -5300,8 +5358,16 @@ bool ShaderResources::fastRevalidate(std::uint64_t serialBefore, std::span<const
             else surface.generation = surface.collected;
         }
         surface.keys = scannedKeys[i];
+        if (!surface.cleanNow) surface.cleanTick = !surface.committedProved && !surface.depth && cleanTick != 0 && GuestMemory::CleanTracked(surface.resource.baseAddress, static_cast<std::size_t>(surface.bytes)) ? cleanTick : 0;
+        surface.cleanNow = false;
     }
     if (only == nullptr) depthSerialSeen = depthSerial;
+    for (const auto i : storageCollected) {
+        const auto* image = storageTextures[i].get();
+        storageCleanTicks[i] = cleanTick != 0 && image != nullptr && GuestMemory::CleanTracked(image->Descriptor().baseAddress, static_cast<std::size_t>(image->GuestBytes())) ? cleanTick : 0;
+    }
+    sections.Mark(4);
+    sections.Done();
     return true;
 }
 
