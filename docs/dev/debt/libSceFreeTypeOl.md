@@ -6,7 +6,7 @@ The PS5 3.20 export inventory and verified NID-name database identify 92 exports
 
 Implemented wrappers are in [ModuleWrappers.cpp](../../../core/libs/prx/libSceFreeTypeOl/ModuleWrappers.cpp); the remaining NID aliases are in [Export.cpp](../../../core/libs/prx/libSceFreeTypeOl/Export.cpp).
 
-Eighty-seven exports now forward to the bundled FreeType implementation: built-in add/remove/export helpers for the 21 available module classes, the two generic module registration entry points, nineteen module and format support helpers (including bulk registration via `FT_Add_Default_Modules`), allocator/free, and glyph-slot destruction. Library handles are translated through `GuestLibrary::host`, and glyph-slot destruction operates on the native slot owned by the corresponding `GuestFace`. Focused guest-bridge coverage is in `GuestFreeTypeOlModules.cpp`.
+Eighty-nine exports now forward to the bundled FreeType implementation: built-in add/remove/export helpers for the 21 available module classes, the two generic module registration entry points, nineteen module and format support helpers (including bulk registration via `FT_Add_Default_Modules`), allocator/free, and glyph-slot destruction. Library handles are translated through `GuestLibrary::host`, and glyph-slot destruction operates on the native slot owned by the corresponding `GuestFace`. Focused guest-bridge coverage is in `GuestFreeTypeOlModules.cpp`.
 
 ### Signature and layout provenance
 
@@ -26,9 +26,9 @@ The FreeType guest bridge owns its guest faces in `GuestLibrary::faces`. Native 
 
 ### System dependencies
 
-With `ANYPS5_USE_SYSTEM_DEPS=ON`, the `freetype` CMake target is an `INTERFACE` wrapper around the installed library. Bundled GX/OpenType validation C sources, private FreeType headers and module-class objects are not present. In this mode the 87 module-wrapper NIDs compile as explicit throwing stubs and the other 5 remain unchanged, preserving all 92 export aliases without calling unavailable internals. The bundled-only module regression test is omitted; the existing outline-border tests remain registered. The implementation is built only with bundled FreeType.
+With `ANYPS5_USE_SYSTEM_DEPS=ON`, the `freetype` CMake target is an `INTERFACE` wrapper around the installed library. Bundled GX/OpenType validation C sources, private FreeType headers and module-class objects are not present. In this mode the 87 module-wrapper NIDs compile as explicit throwing stubs and the other 7 remain declared, preserving all 94 export aliases without calling unavailable internals. The bundled-only module regression test is omitted; the existing outline-border tests remain registered. The implementation is built only with bundled FreeType.
 
-Five exports are outside the module-wrapper table. `FT_Attach_Stream`, `FT_CMap_New` and `FT_CMap_Done` are implemented; their console-specific layouts and fault behaviour are recorded under Signature and layout provenance (`FT_Attach_Stream`) and Functional (`FT_CMap_New`, `FT_CMap_Done`). The two below throw:
+Seven exports are outside the module-wrapper table. `FT_Attach_Stream`, `FT_CMap_New`, `FT_CMap_Done` and the two ClassicKern exports are implemented; their console-specific layouts and fault behaviour are recorded under Signature and layout provenance (`FT_Attach_Stream`, ClassicKern) and Functional (`FT_CMap_New`, `FT_CMap_Done`). The two below throw:
 
 - [`FT_Get_Module_Interface`](../../../core/libs/prx/libSceFreeTypeOl/Export.cpp) (`5NYsP564wwY`): native FreeType module interfaces are tables of host function pointers, not guest-callable trampolines.
 - Raster5 add/export/remove/support (`wbyY8kfNfaI`, `6zDeyzjWz-8`, `SKUldaN3e2A`, `Tzm-z36UYKg`): the Sony Raster5 module is absent from the bundled FreeType sources. See its [unimplemented exports](../../../core/libs/prx/libSceFreeTypeOl/Export.cpp).
