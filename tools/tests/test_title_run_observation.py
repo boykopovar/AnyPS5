@@ -116,18 +116,27 @@ class ShortObservationTests(unittest.TestCase):
             self.assertEqual(result["seconds"], 20.0)
             self.assertEqual(result["outcome"], "incomplete")
 
-    def test_short_smoke_observations_remain_incomplete_without_a_summary(self):
+    def test_smoke_observations_across_the_stall_threshold(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            cases = [(1, "present", None, False), (3, "present", None, False), (9, "present", None, False),
-                     (3, "stopped", None, False), (3, "no-present", None, False), (None, "clean", None, False),
-                     (1, "crash", None, False), (11, "present", None, False), (3, "present", 1, False),
-                     (3, "present", None, True)]
-            with concurrent.futures.ThreadPoolExecutor(max_workers=len(cases)) as pool:
-                futures = [pool.submit(run_fixture, root / str(index), *case) for index, case in enumerate(cases)]
+            cases = [
+                (21, "no-present", None, False, "stalled"),
+                (20, "no-present", None, False, "stalled"),
+                (11, "present", None, False, "rendering"),
+                (9, "present", None, False, "incomplete"),
+                (3, "present", None, False, "incomplete"),
+                (3, "stopped", None, False, "incomplete"),
+                (3, "no-present", None, False, "incomplete"),
+                (3, "present", 1, False, "rendering"),
+                (3, "present", None, True, "incomplete"),
+                (1, "present", None, False, "incomplete"),
+                (1, "crash", None, False, "crashed"),
+                (None, "clean", None, False, "exited"),
+            ]
+            with concurrent.futures.ThreadPoolExecutor(max_workers=5) as pool:
+                futures = [pool.submit(run_fixture, root / str(index), *case[:-1]) for index, case in enumerate(cases)]
                 results = [future.result() for future in futures]
-            for (seconds, mode, interval, catalog), (summary, run, path, commit, stdout) in zip(cases, results):
-                expected = "exited" if mode == "clean" else "crashed" if mode == "crash" else "rendering" if seconds == 11 or interval else "incomplete"
+            for (seconds, mode, interval, catalog, expected), (summary, run, path, commit, stdout) in zip(cases, results):
                 with self.subTest(seconds=seconds, mode=mode, interval=interval, catalog=catalog):
                     self.assertEqual(run["outcome"], expected, stdout)
                     self.assertIn(expected, stdout)
@@ -148,22 +157,15 @@ class ShortObservationTests(unittest.TestCase):
                             self.assertTrue(run["frames"])
                             frame = path.parent / "PPSA00001/run1/frames" / run["frames"][-1]
                             self.assertIs(title_run.frame_is_uniform(frame), False)
+                    elif expected == "stalled":
+                        self.assertGreaterEqual(run["seconds"], 20)
+                        self.assertEqual(run["frames"], [])
+                        self.assertNotIn("reason", run)
                     elif expected == "rendering":
                         self.assertEqual(run["fps"], 60.0)
                         self.assertNotIn("reason", run)
                     else:
                         self.assertEqual(run["exit_code"], 0 if mode == "clean" else 7)
-
-
-@unittest.skipUnless(os.name == "posix", "executable script fixture requires POSIX")
-class LongObservationTests(unittest.TestCase):
-    def test_no_presents_after_a_full_stall_observation_remain_stalled(self):
-        with tempfile.TemporaryDirectory() as directory:
-            summary, run, path, commit, stdout = run_fixture(Path(directory) / "case", 21, "no-present")
-            self.assertEqual(run["outcome"], "stalled", stdout)
-            self.assertGreaterEqual(run["seconds"], 20)
-            self.assertEqual(run["frames"], [])
-            self.assertNotIn("reason", run)
 
 
 if __name__ == "__main__":
