@@ -221,6 +221,34 @@ void FreeKeyData() {
         EVP_PKEY_free_nid_disambig1_nid_postfix(tableKey);
     }
 
+    const int cmacBaseline = liveAllocations;
+    LibreSslCmac* cmac = CMAC_CTX_new_nid_postfix();
+    Require(cmac != nullptr);
+    LibreSsl3EvpPkey* cmacKey = EVP_PKEY_new_nid_disambig1_nid_postfix();
+    Require(cmacKey != nullptr && EVP_PKEY_assign_nid_postfix(cmacKey, 894, cmac) == 1);
+    Require(cmacKey->type == 894 && cmacKey->key == cmac && cmacKey->method == nullptr);
+    LibreSsl3EcKey cmacReplacement{};
+    cmacReplacement.references = 2;
+    Require(EVP_PKEY_assign_nid_postfix(cmacKey, 408, &cmacReplacement) == 1);
+    Require(liveAllocations == cmacBaseline + 1 && cmacKey->key == &cmacReplacement && cmacReplacement.references == 2);
+    EVP_PKEY_free_nid_disambig1_nid_postfix(cmacKey);
+    Require(liveAllocations == cmacBaseline && cmacReplacement.references == 1);
+    cmac = CMAC_CTX_new_nid_postfix();
+    cmacKey = EVP_PKEY_new_nid_disambig1_nid_postfix();
+    Require(cmac != nullptr && cmacKey != nullptr && EVP_PKEY_assign_nid_postfix(cmacKey, 894, cmac) == 1);
+    EVP_PKEY_free_nid_disambig1_nid_postfix(cmacKey);
+    Require(liveAllocations == cmacBaseline && ERR_get_error_nid_postfix() == 0);
+    cmac = CMAC_CTX_new_nid_postfix();
+    cmacKey = EVP_PKEY_new_nid_disambig1_nid_postfix();
+    LibreSsl3Rsa* cmacRsa = RSA_new_nid_disambig1_nid_postfix();
+    const int rsaBaseline = liveAllocations;
+    Require(cmac != nullptr && cmacKey != nullptr && cmacRsa != nullptr && EVP_PKEY_assign_nid_postfix(cmacKey, 894, cmac) == 1);
+    Require(EVP_PKEY_set1_RSA_nid_disambig1_nid_postfix(cmacKey, cmacRsa) == 1);
+    Require(liveAllocations < rsaBaseline && cmacKey->type == 6 && cmacKey->key == cmacRsa);
+    EVP_PKEY_free_nid_disambig1_nid_postfix(cmacKey);
+    RSA_free_nid_disambig1_nid_postfix(cmacRsa);
+    Require(liveAllocations == cmacBaseline && ERR_get_error_nid_postfix() == 0);
+
     while (ERR_get_error_nid_postfix() != 0) {}
     for (const int type : {0, -1, 811, 815, 1034, 1087, 12345, std::numeric_limits<int>::max()}) {
         for (void* data : {static_cast<void*>(&guestData), static_cast<void*>(nullptr)}) {

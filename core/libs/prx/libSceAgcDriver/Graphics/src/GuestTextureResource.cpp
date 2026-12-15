@@ -3,6 +3,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/Context.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureTiling.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureFormat.hpp"
+#include "prx/libc/include/PrimedSharedMutex.hpp"
 #include "RdnaDecoder/RdnaDescriptorFormat.hpp"
 #include "RdnaDecoder/RdnaInstructionDecoder.hpp"
 #include <array>
@@ -399,7 +400,7 @@ namespace {
 using RejectionKey = std::array<std::uint32_t, 9>;
 
 struct RememberedRejections {
-    std::shared_mutex mutex;
+    PrimedSharedMutex mutex;
     std::map<RejectionKey, std::shared_ptr<const std::string>> entries;
 };
 

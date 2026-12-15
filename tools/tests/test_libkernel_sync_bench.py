@@ -170,6 +170,13 @@ class MainTests(unittest.TestCase):
         table = [line for line in lines if line.startswith("mutex_mixed")][0]
         self.assertEqual(float(table.split()[-1]), 0.0)
 
+    def test_zero_baselines_do_not_distort_the_median_ratio(self):
+        lines = self.run_main([self.rows(100, 50, 0), self.rows(100, 50, 5),
+                               self.rows(100, 50, 0), self.rows(100, 50, 2),
+                               self.rows(100, 50, 4), self.rows(100, 50, 16)])
+        row = next(line for line in lines if "late_us_p50" in line)
+        self.assertEqual(float(row.split()[-1]), 2.0)
+
     def test_the_header_names_every_column(self):
         lines = self.run_main([self.rows(100.0, 90.0), self.rows(100.0, 90.0)])
         self.assertEqual(lines[0].split(),
