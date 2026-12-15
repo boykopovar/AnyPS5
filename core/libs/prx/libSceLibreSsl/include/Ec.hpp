@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <mutex>
 #include <type_traits>
 #include "mbedtls/bignum.h"
 #include "mbedtls/ecp.h"
@@ -66,6 +67,7 @@ struct EcPrivateKey {
     const NamedCurve curve;
     mbedtls_mpi value;
     Bignum* guestValue = nullptr;
+    std::mutex mutex;
 };
 
 struct EcKey {

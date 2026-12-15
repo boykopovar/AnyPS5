@@ -4,12 +4,15 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <source_location>
 #include <stdexcept>
+#include <thread>
 
 namespace {
 
@@ -87,10 +90,33 @@ void TestGeneratedKey() {
     RequireMatchesPublicKey(key, privateKey);
 
     Require(EC_KEY_generate_key_nid_postfix(key) == 1);
-    Require(EC_KEY_get0_private_key_nid_postfix(key) == privateKey);
     Require(BN_num_bits_nid_postfix(privateKey) > 0);
     RequireMatchesPublicKey(key, privateKey);
+    Require(EC_KEY_get0_private_key_nid_postfix(key) == privateKey);
     EC_KEY_free_nid_postfix(key);
+}
+
+void TestConcurrentFirstCall() {
+    for (int iteration = 0; iteration < 32; iteration++) {
+        EcKey* key = EC_KEY_new_by_curve_name_nid_postfix(P256Nid);
+        Require(key != nullptr);
+        Require(EC_KEY_generate_key_nid_postfix(key) == 1);
+        std::atomic<bool> start{false};
+        const Bignum* first = nullptr;
+        const Bignum* second = nullptr;
+        const auto call = [&](const Bignum*& result) {
+            while (!start.load(std::memory_order_acquire)) std::this_thread::yield();
+            result = EC_KEY_get0_private_key_nid_postfix(key);
+        };
+        std::thread one(call, std::ref(first));
+        std::thread two(call, std::ref(second));
+        start.store(true, std::memory_order_release);
+        one.join();
+        two.join();
+        Require(first != nullptr && first == second);
+        RequireMatchesPublicKey(key, first);
+        EC_KEY_free_nid_postfix(key);
+    }
 }
 
 void TestNullKey() {
@@ -103,6 +129,7 @@ int main() {
     InitializeHeap();
     TestKeysWithoutPrivateKey();
     TestGeneratedKey();
+    TestConcurrentFirstCall();
     TestNullKey();
     std::puts("LibreSSL EC_KEY_get0_private_key tests passed");
     return 0;
