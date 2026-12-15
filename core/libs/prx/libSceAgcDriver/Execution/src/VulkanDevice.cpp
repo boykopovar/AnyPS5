@@ -474,6 +474,51 @@ private:
     bool gcn;
 };
 
+PFN_vkGetPhysicalDeviceMemoryProperties2 realMemoryProperties2 = nullptr;
+
+struct BudgetMemo {
+    std::mutex mutex;
+    VkPhysicalDevice physical = VK_NULL_HANDLE;
+    std::chrono::steady_clock::time_point at{};
+    VkPhysicalDeviceMemoryProperties memory{};
+    VkPhysicalDeviceMemoryBudgetPropertiesEXT budget{};
+};
+
+BudgetMemo& budgetMemo() {
+    static BudgetMemo memo;
+    return memo;
+}
+
+void VKAPI_PTR memoizedMemoryProperties2(VkPhysicalDevice physical, VkPhysicalDeviceMemoryProperties2* properties) {
+    auto* chained = static_cast<VkBaseOutStructure*>(properties->pNext);
+    if (chained != nullptr && (chained->sType != VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT || chained->pNext != nullptr)) {
+        realMemoryProperties2(physical, properties);
+        return;
+    }
+    static const auto window = std::chrono::microseconds([] {
+        const char* text = std::getenv("APS5_BUDGET_QUERY_US");
+        return text != nullptr ? std::strtoll(text, nullptr, 10) : 1000ll;
+    }());
+    auto& memo = budgetMemo();
+    std::lock_guard lock(memo.mutex);
+    const auto now = std::chrono::steady_clock::now();
+    if (memo.physical != physical || window.count() <= 0 || now - memo.at >= window) {
+        VkPhysicalDeviceMemoryBudgetPropertiesEXT budget{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
+        VkPhysicalDeviceMemoryProperties2 fresh{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2, &budget};
+        realMemoryProperties2(physical, &fresh);
+        memo.physical = physical;
+        memo.at = now;
+        memo.memory = fresh.memoryProperties;
+        memo.budget = budget;
+    }
+    properties->memoryProperties = memo.memory;
+    if (chained != nullptr) {
+        auto* out = reinterpret_cast<VkPhysicalDeviceMemoryBudgetPropertiesEXT*>(chained);
+        std::memcpy(out->heapBudget, memo.budget.heapBudget, sizeof(out->heapBudget));
+        std::memcpy(out->heapUsage, memo.budget.heapUsage, sizeof(out->heapUsage));
+    }
+}
+
 std::atomic<unsigned long long> descriptorUse[7 * 4];
 
 void CountDescriptor(int type, int, int usage) {
@@ -3691,7 +3736,7 @@ bool VulkanDevice::CanWaitUnlocked() const {
 
 std::uint64_t VulkanDevice::SubmitAndEpoch() {
     if (!state->recorder) return 0;
-    if (OpportunisticReap()) state->recorder->Reap();
+    if (OpportunisticReap()) state->recorder->ReapIfDue();
     return state->recorder->SubmitAndEpoch();
 }
 
@@ -3811,7 +3856,7 @@ int VulkanDevice::WriteLabelOnGpu(std::uint64_t address, std::span<const std::by
             return submitForEarlyLabel(reap);
         }
     }
-    if (reap) recorder.Reap();
+    if (reap) recorder.ReapIfDue();
     if (recorder.Idle()) return 1;
     const auto unimported = [&] {
         if (const int reason = behindCompletions()) return reason;
@@ -3924,7 +3969,7 @@ void VulkanDevice::DropEarlyLabelReap() {
 
 bool VulkanDevice::AfterRecordedWork(std::function<void()> action, bool reapFirst) {
     if (!state->recorder) return false;
-    if (reapFirst && OpportunisticReap()) state->recorder->Reap();
+    if (reapFirst && OpportunisticReap()) state->recorder->ReapIfDue();
     return state->recorder->AfterRecordedWork(std::move(action));
 }
 
@@ -3938,7 +3983,7 @@ bool VulkanDevice::DumpSamplesOnGpu(std::uint64_t address, std::uint32_t blocks)
     if (!state->recorder) return false;
     auto& recorder = *state->recorder;
     constexpr std::size_t bytes = Pm4::SampleDumpBytes;
-    if (OpportunisticReap()) recorder.Reap();
+    if (OpportunisticReap()) recorder.ReapIfDue();
     if (state->CopiedWriterOverlaps(address, bytes) || (Graphics::Recorder::PendingCompletionLabels() != 0 && recorder.CompletionLabelIn(address, bytes))) return false;
     const auto context = graphicsContext();
     Graphics::StorageTexture::FlushPending(address, bytes, nullptr, "occlusion counter dump", Graphics::PublishScope::PartialUnits);
@@ -3960,7 +4005,7 @@ bool VulkanDevice::FillBuffer(std::uint64_t address, std::size_t bytes, std::spa
     // completion labels landed and their copied writers are delisted, so a batch the idle GPU already
     // finished does not force a wait below. Before the import lookup: a completion may refresh the
     // import table. Debug aid: APS5_NO_OPPORTUNISTIC_REAP=1 skips it.
-    if (OpportunisticReap()) recorder.Reap();
+    if (OpportunisticReap()) recorder.ReapIfDue();
     const auto context = graphicsContext();
     const Graphics::HostImport* import = Graphics::HostImportFor(context, address, bytes);
     if (import == nullptr) import = Graphics::HostImportJoinedFor(context, address, bytes);
@@ -5905,7 +5950,8 @@ Graphics::Context VulkanDevice::buildContext() const {
     context.sampleLocationGridSampleCounts = state->sampleLocationGridSampleCounts;
     context.sampleLocationGridSizes = state->sampleLocationGridSizes;
     context.shaderStencilExport = state->shaderStencilExport;
-    context.memoryProperties2 =state->memoryBudget ? state->InstanceFunction<PFN_vkGetPhysicalDeviceMemoryProperties2>("vkGetPhysicalDeviceMemoryProperties2") : nullptr;
+    if (state->memoryBudget && realMemoryProperties2 == nullptr) realMemoryProperties2 = state->InstanceFunction<PFN_vkGetPhysicalDeviceMemoryProperties2>("vkGetPhysicalDeviceMemoryProperties2");
+    context.memoryProperties2 = state->memoryBudget && realMemoryProperties2 != nullptr ? memoizedMemoryProperties2 : nullptr;
     context.singlePassStorage = state->storageImageWithoutFormat;
     context.cacheReclaim = Graphics::ReleaseTextureCaches;
     return context;

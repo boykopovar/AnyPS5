@@ -6032,7 +6032,7 @@ bool Recorder::Reap() {
 }
 
 std::exception_ptr Recorder::ReapForSubmission() {
-    Reap();
+    ReapIfDue();
     if (!GuestMemory::GpuMutex().HeldByThisThread() || Active() != this || !storageReclaimRequested) return nullptr;
     try {
         storageReclaimRequested = ReclaimCompletedStorageImage(context, *this);
@@ -6040,6 +6040,20 @@ std::exception_ptr Recorder::ReapForSubmission() {
         return std::current_exception();
     }
     return nullptr;
+}
+
+void Recorder::ReapIfDue() {
+    static const auto interval = std::chrono::microseconds([] {
+        const char* text = std::getenv("APS5_REAP_INTERVAL_US");
+        return text != nullptr ? std::strtol(text, nullptr, 10) : 100l;
+    }());
+    if (inFlight.empty()) return;
+    const auto front = inFlight.front()->fence;
+    const auto now = std::chrono::steady_clock::now();
+    if (interval.count() != 0 && front == pendingFront && now - pendingSeen < interval) return;
+    Reap();
+    pendingFront = inFlight.empty() ? VK_NULL_HANDLE : inFlight.front()->fence;
+    pendingSeen = now;
 }
 
 void Recorder::finish(std::unique_ptr<Batch> batch, bool wait, int source, bool releaseNow, bool publishActions) {
