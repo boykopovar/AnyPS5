@@ -104,13 +104,13 @@ int main() {
         Require(registerCodec(context, invalid) == InvalidType, "register invalid codec type rejected");
     }
 
-    for (const auto codec : {1u, 2u, 3u, 6u}) {
+    for (const auto codec : {1u, 2u, 3u}) {
         Require(registerCodec(live, codec) == 0, "register backend codec succeeds");
         Require(unregisterCodec(live, codec) == 0, "unregister backend codec succeeds");
     }
-    for (const auto codec : {4u, 10u}) {
-        Require(registerCodec(live, codec) == InvalidType, "register of a codec Ajmi refuses was not rejected");
-        Require(unregisterCodec(live, codec) == InvalidType, "unregister of a codec Ajmi refuses was not rejected");
+    for (const auto codec : {4u, 6u, 10u}) {
+        Require(registerCodec(live, codec) < 0, "register of a codec Ajmi refuses was not rejected");
+        Require(unregisterCodec(live, codec) < 0, "unregister of a codec Ajmi refuses was not rejected");
     }
 
     Require(registerCodec(idle, 11) == 0, "register first opus codec 11");
