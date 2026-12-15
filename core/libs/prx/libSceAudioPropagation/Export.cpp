@@ -88,6 +88,9 @@ struct MaterialState {
     std::array<float, 6> absorption{};
     bool uniform = true;
     std::shared_ptr<const Dsp::FilterSpectrum> spectrum;
+    std::array<std::uint8_t, 15> opaque{};
+    std::array<std::uint8_t, 28> parameters{};
+    std::uint32_t index = 0;
 };
 
 struct PathRender {
@@ -146,6 +149,7 @@ struct Registry {
     std::unordered_map<AudioPropagationHandle, PortalAttributes> portalAttrs;
     std::unordered_map<AudioPropagationHandle, AudioPropagationHandle> sourceRooms;
     std::unordered_map<AudioPropagationHandle, std::vector<AudioPropagationHandle>> systemSourceSlots;
+    std::unordered_map<AudioPropagationHandle, std::vector<AudioPropagationHandle>> systemMaterialSlots;
     std::mutex reportMutex;
     std::condition_variable reportChanged;
     std::array<std::array<ReportRegistration, 8>, 2> reportHandlers{};
@@ -202,6 +206,13 @@ template <typename T>
 bool copyGuestOut(T* dst, const T& src) {
     const int savedErrno = errno;
     const bool copied = GuestCopyOut_nid_no_patch(dst, &src, sizeof(T));
+    errno = savedErrno;
+    return copied;
+}
+
+bool copyGuestOutBytes(void* dst, const void* src, std::size_t size) {
+    const int savedErrno = errno;
+    const bool copied = GuestCopyOut_nid_no_patch(dst, src, size);
     errno = savedErrno;
     return copied;
 }
@@ -682,6 +693,7 @@ std::int32_t APS5_VABI sceAudioPropagationSystemCreate(const SystemOptions* opti
     state.systemIndices[index] = true;
     state.systemLocks.emplace(address, std::make_shared<SystemLockState>());
     state.systemSourceSlots[address] = std::vector<AudioPropagationHandle>(localOptions.maxSources, 0);
+    state.systemMaterialSlots[address] = std::vector<AudioPropagationHandle>(localOptions.maxMaterials, 0);
     return 0;
 }
 
@@ -719,6 +731,7 @@ std::int32_t APS5_VABI sceAudioPropagationSystemDestroy(AudioPropagationHandle s
     state.systemLocks.erase(system);
     state.systemAttrs.erase(system);
     state.systemSourceSlots.erase(system);
+    state.systemMaterialSlots.erase(system);
     reinterpret_cast<SystemState*>(system)->magic = 0;
     state.systems.erase(system);
     return 0;
@@ -762,9 +775,11 @@ std::int32_t APS5_VABI sceAudioPropagationSystemSetAttributes(AudioPropagationHa
 
 std::int32_t APS5_VABI sceAudioPropagationSystemRegisterMaterial(AudioPropagationHandle system, const AudioPropagationStructDescriptor* material, AudioPropagationHandle* outMaterial) {
     requireDescriptor(material, MaterialId, MaterialSize, __func__);
-    std::array<float, 16> record{};
-    require(GuestCopyIn_nid_no_patch(record.data(), material, sizeof(record)), __func__);
+    std::array<std::uint8_t, MaterialSize> raw{};
+    require(GuestCopyIn_nid_no_patch(raw.data(), material, raw.size()), __func__);
     require(outMaterial != nullptr, __func__);
+    std::array<float, 16> record{};
+    std::memcpy(record.data(), raw.data(), raw.size());
     MaterialState materialState{};
     std::copy(record.begin() + 8, record.begin() + 14, materialState.absorption.begin());
     materialState.uniform = std::all_of(materialState.absorption.begin(), materialState.absorption.end(), [&](float value) { return value == materialState.absorption[0]; });
@@ -774,10 +789,22 @@ std::int32_t APS5_VABI sceAudioPropagationSystemRegisterMaterial(AudioPropagatio
     if (!materialState.uniform && safeAbsorption) {
         materialState.spectrum = Dsp::buildFilterSpectrum(materialState.absorption);
     }
+    std::memcpy(materialState.opaque.data(), raw.data() + 0x10, materialState.opaque.size());
+    std::memcpy(materialState.parameters.data(), raw.data() + 0x20, materialState.parameters.size());
     auto& state = registry();
     std::lock_guard lock(state.mutex);
+    requireSystem(state, system, __func__);
+    auto& slots = state.systemMaterialSlots[system];
+    const auto freeSlot = std::find(slots.begin(), slots.end(), 0);
+    const std::size_t slotIndex = freeSlot != slots.end() ? static_cast<std::size_t>(freeSlot - slots.begin()) : slots.size();
     const auto handle = createObjectLocked(state, system, Kind::Material, outMaterial, __func__);
     if (handle == 0) return ErrorNullPointer;
+    if (slotIndex == slots.size()) {
+        slots.push_back(handle);
+    } else {
+        slots[slotIndex] = handle;
+    }
+    materialState.index = static_cast<std::uint32_t>(slotIndex);
     state.materials[handle] = std::move(materialState);
     return 0;
 }
@@ -790,7 +817,13 @@ std::int32_t APS5_VABI sceAudioPropagationSystemUnregisterMaterial(AudioPropagat
         state.orphans.erase(orphan);
         return 0;
     }
-    requireObject(state, material, Kind::Material, __func__);
+    const auto& object = requireObject(state, material, Kind::Material, __func__);
+    const auto slotsIt = state.systemMaterialSlots.find(object.system);
+    if (slotsIt != state.systemMaterialSlots.end()) {
+        for (auto& slot : slotsIt->second) {
+            if (slot == material) slot = 0;
+        }
+    }
     state.materials.erase(material);
     state.objects.erase(material);
     return 0;
@@ -857,7 +890,11 @@ std::int32_t APS5_VABI sceAudioPropagationPortalCreate(AudioPropagationHandle sy
     const auto handle = createObjectLocked(state, system, Kind::Portal, outPortal, __func__);
     if (handle == 0) return ErrorNullPointer;
     PortalAttributes portalAttr{};
-    std::memcpy(portalAttr.rows.data(), localParams.rows, sizeof(localParams.rows));
+    portalAttr.rows[0] = {localParams.rows[0][0], localParams.rows[0][1], localParams.rows[0][2], localParams.rows[0][3]};
+    portalAttr.rows[1] = {localParams.rows[3][0], localParams.rows[3][1], localParams.rows[3][2], localParams.rows[3][3]};
+    portalAttr.rows[2] = {localParams.rows[1][0], localParams.rows[1][1], localParams.rows[1][2], localParams.rows[1][3]};
+    portalAttr.rows[3] = {localParams.rows[2][0], localParams.rows[2][1], localParams.rows[2][2], localParams.rows[2][3]};
+    portalAttr.position = {portalAttr.rows[0][0], portalAttr.rows[0][1], portalAttr.rows[0][2]};
     portalAttr.rooms = {localParams.rooms[0], localParams.rooms[1]};
     state.portalAttrs[handle] = portalAttr;
     return 0;
@@ -1712,6 +1749,82 @@ int APS5_VABI sceAudioPropagationSystemQueryInfo(AudioPropagationHandle system, 
     errno = savedErrno;
     if (!copied) return ErrorInvalidHandle;
     return 0;
+}
+
+std::int32_t APS5_VABI sceAudioPropagationMaterialQueryInfo(AudioPropagationHandle material, MaterialInfo* info) {
+    auto& state = registry();
+    std::lock_guard lock(state.mutex);
+    const auto found = state.objects.find(material);
+    if (found == state.objects.end() || found->second.kind != Kind::Material || !liveSystem(state, found->second.system)) return ErrorInvalidHandle;
+    if (!info) return ErrorNullPointer;
+    const auto& stored = state.materials.at(material);
+    MaterialInfo local{};
+    local.system = found->second.system;
+    local.id = MaterialId;
+    local.size = MaterialSize;
+    local.opaque = stored.opaque;
+    local.parameters = stored.parameters;
+    local.index = stored.index;
+    return copyGuestOut(info, local) ? 0 : ErrorNullPointer;
+}
+
+std::int32_t APS5_VABI sceAudioPropagationAudioPathQueryInfo(AudioPropagationHandle path, AudioPathInfo* info) {
+    auto& state = registry();
+    std::lock_guard lock(state.mutex);
+    const auto found = state.objects.find(path);
+    if (found == state.objects.end() || found->second.kind != Kind::Path || !liveSystem(state, found->second.system)) return ErrorInvalidHandle;
+    if (!info) return ErrorNullPointer;
+    const auto& sourceState = state.sources.at(found->second.parentSource);
+    const auto& stored = sourceState.paths[found->second.pathSlot];
+    const auto& pathData = stored.data;
+    AudioPathInfo header{};
+    header.system = found->second.system;
+    header.index = found->second.pathSlot;
+    header.pointCount = pathData.pointCount;
+    header.flags = pathData.flags;
+    float gain = stored.gain;
+    for (std::uint32_t index = 0; index < pathData.pointCount && index < MaxPathPoints; ++index) {
+        gain *= pathData.points[index].gain;
+    }
+    header.gain = gain;
+    float length = 0.0f;
+    for (std::uint32_t index = 1; index < pathData.pointCount && index < MaxPathPoints; ++index) {
+        const auto& previous = pathData.points[index - 1].position;
+        const auto& current = pathData.points[index].position;
+        const float dx = current[0] - previous[0];
+        const float dy = current[1] - previous[1];
+        const float dz = current[2] - previous[2];
+        length += std::sqrt(dx * dx + dy * dy + dz * dz);
+    }
+    header.attenuation = length > 0.0f ? 1.0f / length : 0.0f;
+    if (!copyGuestOut(info, header)) return ErrorNullPointer;
+    auto* output = reinterpret_cast<std::byte*>(info) + sizeof(AudioPathInfo);
+    for (std::uint32_t index = 0; index < pathData.pointCount && index < MaxPathPoints; ++index) {
+        const auto& point = pathData.points[index];
+        struct Prefix {
+            float position[4];
+            float gain;
+        };
+        const Prefix prefix{{point.position[0], point.position[1], point.position[2], 0.0f}, point.gain};
+        if (!copyGuestOutBytes(output + static_cast<std::size_t>(index) * sizeof(AudioPathPointInfo), &prefix, sizeof(prefix))) return ErrorNullPointer;
+        const AudioPropagationHandle material = index == 1 && point.material != 0 ? point.material : DefaultMaterialHandle;
+        if (!copyGuestOutBytes(output + static_cast<std::size_t>(index) * sizeof(AudioPathPointInfo) + offsetof(AudioPathPointInfo, material), &material, sizeof(material))) return ErrorNullPointer;
+    }
+    return 0;
+}
+
+std::int32_t APS5_VABI sceAudioPropagationPortalQueryInfo(AudioPropagationHandle portal, PortalInfo* info, std::size_t size) {
+    auto& state = registry();
+    std::lock_guard lock(state.mutex);
+    const auto found = state.objects.find(portal);
+    if (found == state.objects.end() || found->second.kind != Kind::Portal || !liveSystem(state, found->second.system)) return ErrorInvalidHandle;
+    if (!info || size < sizeof(PortalInfo)) return ErrorNullPointer;
+    const auto& stored = state.portalAttrs.at(portal);
+    PortalInfo local{};
+    local.system = found->second.system;
+    local.rows = stored.rows;
+    local.rooms = stored.rooms;
+    return copyGuestOut(info, local) ? 0 : ErrorNullPointer;
 }
 
 int APS5_VABI sceAudioPropagationReportRegisterHandler(std::uint32_t category, ReportHandler handler, void* userData, ReportRegistration** registration) {

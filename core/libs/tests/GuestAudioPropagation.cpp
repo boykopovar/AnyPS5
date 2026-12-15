@@ -175,6 +175,172 @@ void APS5_VABI BlockingReport(const AudioPropagation::ReportInfo*, void* userDat
     while (!probe.release.load(std::memory_order_acquire)) std::this_thread::yield();
 }
 
+
+void TestQueryInfo() {
+    using namespace AudioPropagation;
+    const AudioPropagation::SystemOptions options{{AudioPropagation::SystemOptionsId, AudioPropagation::SystemOptionsSize}, 1, 4, 6, 1, 256, 343.0f, 343.0f, 0, {}};
+    auto memory = Memory();
+    Require(sceAudioPropagationSystemQueryMemory(&options, &memory) == 0, "query info system memory");
+    std::vector<std::uint64_t> arenaStorage((memory.size_cpu_mem + 7) / 8);
+    memory.p_cpu_mem = arenaStorage.data();
+    AudioPropagationHandle system = 0;
+    Require(sceAudioPropagationSystemCreate(&options, &memory, &system) == 0, "query info system create");
+    AudioPropagationHandle source = 0;
+    Require(sceAudioPropagationSourceCreate(system, &source) == 0, "query info source create");
+    AudioPropagationHandle rooms[2]{};
+    Require(sceAudioPropagationRoomCreate(system, &rooms[0]) == 0 && sceAudioPropagationRoomCreate(system, &rooms[1]) == 0, "query info rooms");
+
+    std::array<std::uint8_t, MaterialSize> materialA{};
+    auto* descriptorA = reinterpret_cast<AudioPropagationStructDescriptor*>(materialA.data());
+    descriptorA->id = MaterialId;
+    descriptorA->size = MaterialSize;
+    materialA[4] = 0x12;
+    materialA[5] = 0x34;
+    for (std::size_t i = 0; i < 15; ++i) materialA[0x10 + i] = static_cast<std::uint8_t>(0x90 + i);
+    materialA[0x1f] = 0xEE;
+    for (std::size_t i = 0; i < 28; ++i) materialA[0x20 + i] = static_cast<std::uint8_t>(0xA0 + i);
+    materialA[0x3c] = 0x11;
+    materialA[0x3d] = 0x22;
+    materialA[0x3e] = 0x33;
+    materialA[0x3f] = 0x44;
+    AudioPropagationHandle materialHandleA = 0;
+    Require(sceAudioPropagationSystemRegisterMaterial(system, reinterpret_cast<const AudioPropagationStructDescriptor*>(materialA.data()), &materialHandleA) == 0, "query info material A");
+    std::array<std::uint8_t, MaterialSize> materialB{};
+    auto* descriptorB = reinterpret_cast<AudioPropagationStructDescriptor*>(materialB.data());
+    descriptorB->id = MaterialId;
+    descriptorB->size = MaterialSize;
+    materialB[0x20] = 0x55;
+    AudioPropagationHandle materialHandleB = 0;
+    Require(sceAudioPropagationSystemRegisterMaterial(system, reinterpret_cast<const AudioPropagationStructDescriptor*>(materialB.data()), &materialHandleB) == 0, "query info material B");
+
+    std::array<std::uint8_t, 0x58> materialBytes{};
+    materialBytes.fill(0xCD);
+    auto* materialInfo = reinterpret_cast<MaterialInfo*>(materialBytes.data());
+    Require(sceAudioPropagationMaterialQueryInfo(materialHandleA, materialInfo) == 0, "material query info");
+    Require(materialInfo->system == system && materialInfo->id == MaterialId && materialInfo->reserved0 == 0 && materialInfo->size == MaterialSize, "material info header");
+    Require(std::memcmp(materialInfo->opaque.data(), materialA.data() + 0x10, materialInfo->opaque.size()) == 0, "material info opaque prefix");
+    Require(materialInfo->reserved1 == 0, "material info reserved byte");
+    Require(std::memcmp(materialInfo->parameters.data(), materialA.data() + 0x20, materialInfo->parameters.size()) == 0, "material info parameters");
+    Require(materialInfo->reserved2 == 0 && materialInfo->index == 0, "material info index and reserved tail");
+    Require(std::all_of(materialBytes.begin() + 0x4c, materialBytes.end(), [](std::uint8_t byte) { return byte == 0xCD; }), "material info wrote past its size");
+    Require(sceAudioPropagationMaterialQueryInfo(materialHandleB, materialInfo) == 0 && materialInfo->index == 1 && materialInfo->parameters[0] == 0x55, "second material info");
+    Require(sceAudioPropagationMaterialQueryInfo(0x12345678u, materialInfo) == ErrorInvalidHandle, "material info unknown handle");
+    Require(sceAudioPropagationMaterialQueryInfo(materialHandleA, nullptr) == ErrorNullPointer, "material info null output");
+    Require(sceAudioPropagationMaterialQueryInfo(0x12345678u, nullptr) == ErrorInvalidHandle, "material info handle precedence");
+    errno = 71;
+    Require(sceAudioPropagationMaterialQueryInfo(materialHandleA, reinterpret_cast<MaterialInfo*>(0x10)) == ErrorNullPointer && errno == 71, "material info unwritable output");
+    Require(sceAudioPropagationSystemUnregisterMaterial(materialHandleA) == 0, "unregister material A");
+    Require(sceAudioPropagationMaterialQueryInfo(materialHandleA, materialInfo) == ErrorInvalidHandle, "material info after unregister");
+    std::array<std::uint8_t, MaterialSize> materialC{};
+    auto* descriptorC = reinterpret_cast<AudioPropagationStructDescriptor*>(materialC.data());
+    descriptorC->id = MaterialId;
+    descriptorC->size = MaterialSize;
+    materialC[0x20] = 0x66;
+    AudioPropagationHandle materialHandleC = 0;
+    Require(sceAudioPropagationSystemRegisterMaterial(system, reinterpret_cast<const AudioPropagationStructDescriptor*>(materialC.data()), &materialHandleC) == 0, "query info material C");
+    Require(sceAudioPropagationMaterialQueryInfo(materialHandleC, materialInfo) == 0 && materialInfo->index == 0 && materialInfo->parameters[0] == 0x66, "material slot reuse in query info");
+
+    const float row0[4]{1.0f, 0.0f, 0.0f, 0.0f};
+    const float row1[4]{0.0f, 2.0f, 0.0f, 0.0f};
+    const float row2[4]{0.0f, 0.0f, 3.0f, 0.0f};
+    const float row3[4]{0.5f, 0.25f, 0.125f, 1.0f};
+    PortalParams portalParams{};
+    portalParams.desc = {PortalParamsId, PortalParamsSize};
+    std::memcpy(portalParams.rows[0], row0, sizeof(row0));
+    std::memcpy(portalParams.rows[1], row1, sizeof(row1));
+    std::memcpy(portalParams.rows[2], row2, sizeof(row2));
+    std::memcpy(portalParams.rows[3], row3, sizeof(row3));
+    portalParams.rooms[0] = rooms[0];
+    portalParams.rooms[1] = rooms[1];
+    AudioPropagationHandle portal = 0;
+    Require(sceAudioPropagationPortalCreate(system, &portalParams, &portal) == 0, "query info portal create");
+    std::array<std::uint8_t, 0x70> portalBytes{};
+    portalBytes.fill(0xCD);
+    auto* portalInfo = reinterpret_cast<PortalInfo*>(portalBytes.data());
+    Require(sceAudioPropagationPortalQueryInfo(portal, portalInfo, sizeof(PortalInfo)) == 0, "portal query info");
+    Require(portalInfo->system == system && portalInfo->rooms[0] == rooms[0] && portalInfo->rooms[1] == rooms[1], "portal info handles");
+    Require(std::memcmp(portalInfo->rows[0].data(), row0, sizeof(row0)) == 0 && std::memcmp(portalInfo->rows[1].data(), row3, sizeof(row3)) == 0 &&
+            std::memcmp(portalInfo->rows[2].data(), row1, sizeof(row1)) == 0 && std::memcmp(portalInfo->rows[3].data(), row2, sizeof(row2)) == 0,
+            "portal create stores native row order");
+    Require(std::all_of(portalBytes.begin() + 0x58, portalBytes.end(), [](std::uint8_t byte) { return byte == 0xCD; }), "portal info wrote past its size");
+    const float setRows[4][4]{{4.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 5.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 6.0f, 0.0f}, {1.0f, 2.0f, 3.0f, 1.0f}};
+    std::array<AudioPropagationHandle, 2> swappedRooms{rooms[1], rooms[0]};
+    const AudioPropagation::Attribute portalAttrs[] = {
+        {0x10000, 0, setRows[0], sizeof(setRows[0]), 0, 0},
+        {0x10002, 0, setRows[1], sizeof(setRows[1]), 0, 0},
+        {0x10003, 0, setRows[2], sizeof(setRows[2]), 0, 0},
+        {0x10004, 0, setRows[3], sizeof(setRows[3]), 0, 0},
+        {0x10001, 0, swappedRooms.data(), sizeof(swappedRooms), 0, 0},
+    };
+    Require(sceAudioPropagationPortalSetAttributes(portal, portalAttrs, 5) == 0, "set portal rows for query info");
+    Require(sceAudioPropagationPortalQueryInfo(portal, portalInfo, sizeof(PortalInfo)) == 0, "portal query info after set");
+    for (std::size_t row = 0; row < 4; ++row) {
+        Require(std::memcmp(portalInfo->rows[row].data(), setRows[row], sizeof(setRows[row])) == 0, "portal info set row");
+    }
+    Require(portalInfo->rooms[0] == rooms[1] && portalInfo->rooms[1] == rooms[0], "portal info set rooms");
+    Require(sceAudioPropagationPortalQueryInfo(0x12345678u, portalInfo, sizeof(PortalInfo)) == ErrorInvalidHandle, "portal info unknown handle");
+    Require(sceAudioPropagationPortalQueryInfo(portal, nullptr, sizeof(PortalInfo)) == ErrorNullPointer, "portal info null output");
+    Require(sceAudioPropagationPortalQueryInfo(portal, portalInfo, sizeof(PortalInfo) - 1) == ErrorNullPointer, "portal info small output");
+    Require(sceAudioPropagationPortalQueryInfo(0x12345678u, nullptr, 0) == ErrorInvalidHandle, "portal info handle precedence");
+    errno = 71;
+    Require(sceAudioPropagationPortalQueryInfo(portal, reinterpret_cast<PortalInfo*>(0x10), sizeof(PortalInfo)) == ErrorNullPointer && errno == 71, "portal info unwritable output");
+
+    AudioPropagationHandle paths[2]{};
+    Require(sceAudioPropagationSourceGetAudioPath(source, 0, &paths[0]) == 0 && sceAudioPropagationSourceGetAudioPath(source, 1, &paths[1]) == 0, "query info paths");
+    std::array<std::uint8_t, 0x100> pathBytes{};
+    pathBytes.fill(0xCD);
+    auto* pathInfo = reinterpret_cast<AudioPathInfo*>(pathBytes.data());
+    Require(sceAudioPropagationAudioPathQueryInfo(paths[0], pathInfo) == 0, "fresh path query info");
+    Require(pathInfo->system == system && pathInfo->index == 0 && pathInfo->pointCount == 0 && pathInfo->gain == 0.0f &&
+            pathInfo->attenuation == 0.0f && pathInfo->parameter18 == 0.0f && pathInfo->flags == PathInvalid, "fresh path info fields");
+    Require(std::all_of(pathBytes.begin() + sizeof(AudioPathInfo), pathBytes.end(), [](std::uint8_t byte) { return byte == 0xCD; }), "fresh path info wrote points");
+    Require(sceAudioPropagationAudioPathQueryInfo(paths[1], pathInfo) == 0 && pathInfo->index == 1 && pathInfo->pointCount == 0, "second path index");
+    Require(sceAudioPropagationAudioPathQueryInfo(0x12345678u, pathInfo) == ErrorInvalidHandle, "path info unknown handle");
+    Require(sceAudioPropagationAudioPathQueryInfo(paths[0], nullptr) == ErrorNullPointer, "path info null output");
+    Require(sceAudioPropagationAudioPathQueryInfo(0x12345678u, nullptr) == ErrorInvalidHandle, "path info handle precedence");
+    errno = 71;
+    Require(sceAudioPropagationAudioPathQueryInfo(paths[0], reinterpret_cast<AudioPathInfo*>(0x10)) == ErrorNullPointer && errno == 71, "path info unwritable output");
+
+    AudioPath path{};
+    path.desc = {PathId, sizeof(AudioPath)};
+    path.pointCount = 3;
+    path.flags = 0;
+    for (auto& point : path.points) {
+        point.desc = {PathPointId, sizeof(PathPoint)};
+        point.material = materialHandleB;
+    }
+    path.points[0].position[0] = 0.0f; path.points[0].position[1] = 0.0f; path.points[0].position[2] = 0.0f; path.points[0].gain = 0.5f;
+    path.points[1].position[0] = 3.0f; path.points[1].position[1] = 4.0f; path.points[1].position[2] = 0.0f; path.points[1].gain = 0.25f; path.points[1].material = materialHandleC;
+    path.points[2].position[0] = 3.0f; path.points[2].position[1] = 4.0f; path.points[2].position[2] = 12.0f; path.points[2].gain = 0.125f;
+    Require(sceAudioPropagationSourceSetAudioPath(paths[0], &path, 0.8f) == 0, "set measured path for query info");
+    pathBytes.fill(0xCD);
+    Require(sceAudioPropagationAudioPathQueryInfo(paths[0], pathInfo) == 0, "configured path query info");
+    Require(pathInfo->system == system && pathInfo->index == 0 && pathInfo->pointCount == 3 && pathInfo->flags == 0, "configured path header");
+    Require(std::fabs(pathInfo->gain - 0.0125f) < 1e-7f, "configured path effective gain");
+    Require(std::fabs(pathInfo->attenuation - (1.0f / 17.0f)) < 1e-6f, "configured path attenuation");
+    Require(pathInfo->parameter18 == 0.0f, "configured path field 18");
+    auto* pointInfos = reinterpret_cast<AudioPathPointInfo*>(pathBytes.data() + sizeof(AudioPathInfo));
+    for (std::size_t index = 0; index < 3; ++index) {
+        Require(pointInfos[index].position[0] == path.points[index].position[0] &&
+                pointInfos[index].position[1] == path.points[index].position[1] &&
+                pointInfos[index].position[2] == path.points[index].position[2] &&
+                pointInfos[index].position[3] == 0.0f && pointInfos[index].gain == path.points[index].gain, "path point info values");
+        const AudioPropagationHandle expectedMaterial = index == 1 ? materialHandleC : DefaultMaterialHandle;
+        Require(pointInfos[index].material == expectedMaterial, "path point info material");
+        const std::size_t paddingOffset = sizeof(AudioPathInfo) + index * sizeof(AudioPathPointInfo) + offsetof(AudioPathPointInfo, reserved);
+        Require(std::all_of(pathBytes.begin() + paddingOffset, pathBytes.begin() + paddingOffset + sizeof(std::uint32_t), [](std::uint8_t byte) { return byte == 0xCD; }),
+                "path point info touched padding");
+    }
+    Require(std::all_of(pathBytes.begin() + sizeof(AudioPathInfo) + 3 * sizeof(AudioPathPointInfo), pathBytes.end(), [](std::uint8_t byte) { return byte == 0xCD; }),
+            "path info wrote past its points");
+
+    Require(sceAudioPropagationPortalDestroy(system, portal) == 0, "query info portal destroy");
+    Require(sceAudioPropagationPortalQueryInfo(portal, portalInfo, sizeof(PortalInfo)) == ErrorInvalidHandle, "portal info after destroy");
+    Require(sceAudioPropagationSystemDestroy(system) == 0, "query info system destroy");
+    Require(sceAudioPropagationMaterialQueryInfo(materialHandleB, materialInfo) == ErrorInvalidHandle, "material info after system destroy");
+    Require(sceAudioPropagationAudioPathQueryInfo(paths[0], pathInfo) == ErrorInvalidHandle, "path info after system destroy");
+}
+
 }
 
 int main() {
@@ -1600,6 +1766,8 @@ int main() {
 
         Require(sceAudioPropagationSystemDestroy(batchSystem) == 0, "batch system destroy");
     }
+
+    TestQueryInfo();
 
     std::puts("AudioPropagation tests passed");
     return 0;
