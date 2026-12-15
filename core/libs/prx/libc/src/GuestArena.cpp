@@ -1044,6 +1044,30 @@ bool GuestArenaCollectWrites_nid_postfix(std::uintptr_t address, std::size_t byt
     return WindowsMappings::Get().Collect(address, bytes, pages, count, clear);
 }
 
+std::uint64_t GuestArenaCleanTick_nid_postfix() {
+    return WindowsMappings::Get().CleanTick();
+}
+
+bool GuestArenaCleanSince_nid_postfix(std::uintptr_t address, std::size_t bytes, std::uint64_t tick) {
+    return WindowsMappings::Get().CleanSince(address, bytes, tick);
+}
+
+bool GuestArenaCleanTracked_nid_postfix(std::uintptr_t address, std::size_t bytes) {
+    return WindowsMappings::Get().CleanTracked(address, bytes);
+}
+
+void GuestArenaNoteHostWrite_nid_postfix(std::uintptr_t address, std::size_t bytes) {
+    WindowsMappings::Get().NoteHostWrite(address, bytes);
+}
+
+bool GuestArenaCpuCleanSince_nid_postfix(std::uintptr_t address, std::size_t bytes, std::uint64_t tick) {
+    return WindowsMappings::Get().CpuCleanSince(address, bytes, tick);
+}
+
+void GuestArenaNoteDeviceWrite_nid_postfix(std::uintptr_t address, std::size_t bytes) {
+    WindowsMappings::Get().NoteDeviceWrite(address, bytes);
+}
+
 bool GuestArenaCollectArmedWrites_nid_postfix(std::uintptr_t address, std::size_t bytes, void** pages, std::size_t* count, bool clear) {
     return WindowsMappings::Get().Collect(address, bytes, pages, count, clear, WindowsMappings::Collection::Armed);
 }
