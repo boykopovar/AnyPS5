@@ -160,12 +160,17 @@ public:
         std::vector<VkDescriptorPoolSize> sizes;
         std::optional<std::uint32_t> variableCount;
         std::shared_ptr<const TableDescriptors> table;
+        std::uint64_t owner = 0;
+        std::uint64_t base = 0;
+        std::vector<std::uint32_t> overridden;
     };
     SetAllocation Allocate(VkDescriptorSetLayout layout, std::span<const VkDescriptorPoolSize> sizes, bool updateAfterBind = false, std::optional<std::uint32_t> variableCount = std::nullopt);
     void Free(const SetAllocation& allocation, std::shared_ptr<const TableDescriptors> table = {}) noexcept;
     SetAllocation AllocateRewritten(VkDescriptorSetLayout layout, std::span<const VkDescriptorPoolSize> sizes, bool updateAfterBind = false, std::optional<std::uint32_t> variableCount = std::nullopt);
     bool TakeRewritten(VkDescriptorSetLayout layout, std::optional<std::uint32_t> variableCount, SetAllocation& taken);
     void Recycle(VkDescriptorSetLayout layout, const SetAllocation& allocation) noexcept;
+    SetAllocation AllocateOwned(VkDescriptorSetLayout layout, std::span<const VkDescriptorPoolSize> sizes, bool updateAfterBind, std::optional<std::uint32_t> variableCount, std::uint64_t owner);
+    void ForgetOwner(std::uint64_t owner) noexcept;
     // APS5_PROFILE_DRAW counters: layouts served from the map / created, sets allocated, pools opened.
     struct Stats {
         std::uint64_t layoutHits = 0;
@@ -175,6 +180,8 @@ public:
         std::uint64_t dedicatedPools = 0;
         std::uint64_t keptSets = 0;
         std::uint64_t reusedSets = 0;
+        std::uint64_t recycledHits = 0;
+        std::uint64_t recycledMisses = 0;
     };
     Stats Counters() const;
 
@@ -196,6 +203,7 @@ private:
     std::vector<Pool> updateAfterBindPools;
     std::vector<VkDescriptorPool> dedicated;
     std::map<std::pair<VkDescriptorSetLayout, std::uint32_t>, std::vector<SetAllocation>> recycled;
+    std::map<std::pair<std::uint64_t, VkDescriptorSetLayout>, std::vector<SetAllocation>> owned;
     std::vector<SetAllocation> kept;
     Stats stats;
 };
@@ -321,6 +329,9 @@ public:
         DescriptorCache::SetAllocation fragmentAllocation;
         DescriptorCache::SetAllocation allocation;
         std::vector<Snapshot> snapshots;
+        std::array<std::uint32_t, 2> dynamicCounts{};
+        std::array<std::array<std::uint32_t, 32>, 2> dynamicOffsets{};
+        std::shared_ptr<DrawBindings> sharedSets;
         ~DrawBindings();
     };
     struct MovedBuffer {
@@ -343,6 +354,7 @@ public:
     };
     std::shared_ptr<DrawUse> BeginDrawUse(Recorder& recorder, bool separateBindings) const;
     void CompleteDrawUse(const DrawUse& use) const;
+    void BindDrawBindings(VkCommandBuffer commands, VkPipelineLayout layout, const DrawBindings& bindings, VkPipelineBindPoint bindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS) const;
     void BindDrawUse(VkCommandBuffer commands, VkPipelineLayout layout, const DrawUse* use) const;
     std::shared_ptr<DrawBindings> PrepareDrawBindings(Recorder& recorder, std::span<const MovedBuffer> moved = {}, bool movedOnly = false, const BdaResources* faultRecord = nullptr) const;
     std::optional<std::vector<MovedBuffer>> MovedReadOnlyBuffers(std::span<const CompiledShader> shaders, Recorder& recorder, const ColorTarget* target) const;
@@ -851,9 +863,31 @@ private:
     std::vector<FaultDescriptor> faultDescriptors;
     std::vector<std::size_t> tableDescriptors;
     void prepareFaultSlot() const;
-    void writeDrawSets(DrawBindings& result, const BdaResources* faultRecord) const;
+    void writeDrawSets(DrawBindings& result, std::span<const std::size_t> selected, const BdaResources* faultRecord, const std::vector<DrawBindings::Snapshot>* snapshotsFrom = nullptr, bool zeroDynamic = false) const;
+    bool writeCachedDrawSets(DrawBindings& result, std::span<const std::size_t> selected) const;
+    struct CachedDrawSets {
+        std::vector<std::pair<VkBuffer, VkDeviceSize>> key;
+        std::vector<std::weak_ptr<Buffer>> owners;
+        std::shared_ptr<DrawBindings> sets;
+    };
+    mutable std::unordered_map<std::uint64_t, CachedDrawSets> cachedDrawSets;
+    mutable std::uint64_t cachedDrawSetsBase = 0;
+    mutable std::uint64_t cachedDrawSetsRetired = 0;
+    mutable std::array<std::vector<std::size_t>, 2> dynamicSlots;
+    mutable std::vector<std::size_t> slotAllocation;
+    mutable bool dynamicSlotsUsable = false;
+    mutable std::once_flag dynamicSlotsOnce;
     std::shared_ptr<std::atomic<bool>> ownRecordBusy = std::make_shared<std::atomic<bool>>(false);
     mutable std::vector<VkDescriptorPoolSize> drawPoolSizes;
+    mutable std::uint64_t drawSetOwner = 0;
+    mutable std::uint64_t drawSetBase = 1;
+    bool dynamicBuffers = false;
+    std::array<std::uint32_t, 2> dynamicBufferCounts{};
+    mutable std::once_flag drawSetCountsOnce;
+    mutable std::vector<std::pair<std::uint64_t, std::uint32_t>> proofBlocks;
+    mutable bool proofBlocksValid = false;
+    mutable std::array<std::vector<VkDescriptorPoolSize>, 2> drawSetCounts;
+    mutable std::array<bool, 2> drawSetDescribed{};
     // Guest buffer elements bound read-only: each use of this object skips that many pending-write
     // notes (counted in MarkGpuWrites for the [buffers] line).
     std::size_t readOnlyBuffers = 0;
