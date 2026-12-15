@@ -86,6 +86,7 @@ public:
     static SupplyCounts Supplies();
     [[nodiscard]] std::vector<std::shared_ptr<const ShaderRecompiler::SrtGuestWords>> SuppliedBlocks() const;
     [[nodiscard]] std::size_t Bytes() const;
+    [[nodiscard]] bool ServedKnownValues() const { return servedKnown; }
     struct VouchCounts {
         std::uint64_t calls, blocks, refused, words;
     };
@@ -186,6 +187,7 @@ private:
     std::uint32_t forceSync = 0;
     std::uint64_t branchReadsRefused = 0;
     bool waitBranches = false;
+    bool servedKnown = false;
 };
 
 // The positions, among a dispatch-cache variant's stored words, of the pure flat-SRT leaves a

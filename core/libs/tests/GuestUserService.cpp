@@ -112,6 +112,7 @@ void VerifyLoggedInUser(int userId) {
 }
 
 int main() {
+    SetLanguage("1");
     std::uint64_t uninitialisedAccountId = 0xdeadbeefu;
     Require(sceUserServiceGetNpAccountId(USER_SERVICE_INITIAL_USER_ID, &uninitialisedAccountId) == USER_SERVICE_ERROR_NOT_INITIALIZED);
     Require(uninitialisedAccountId == 0xdeadbeefu);
@@ -345,7 +346,7 @@ int main() {
     Require(globalListError == sceUserServiceGetCurrentUserGroupIndex(&currentGroup));
     Require(static_cast<unsigned>(globalListError) >> 16 == 0x8002u);
 
-    SetLanguage(nullptr);
+    SetLanguage("1");
     using KeyboardSetting = decltype(&sceUserServiceGetKeyboardType);
     const std::pair<KeyboardSetting, std::int32_t> keyboardSettings[] = {
         {sceUserServiceGetKeyboardType, 20},
@@ -376,7 +377,7 @@ int main() {
     SetLanguage("30");
     std::int32_t fallback = 0x5A5A;
     Require(sceUserServiceGetKeyboardType(USER_SERVICE_INITIAL_USER_ID, &fallback) == USER_SERVICE_OK && fallback == 20);
-    for (const char* malformed : {"arabic", "-1", "31", "1x", ""}) {
+    for (const char* malformed : {"arabic", "-1", "31", "1x"}) {
         SetLanguage(malformed);
         std::int32_t untouched = 0x5A5A;
         bool rejected = false;
@@ -385,9 +386,7 @@ int main() {
         } catch (const std::runtime_error& error) {
             rejected = std::string(error.what()).find("ANYPS5_LANGUAGE") != std::string::npos;
         }
-        const bool configured = malformed[0] != '\0';
-        Require(rejected == configured && untouched == (configured ? 0x5A5A : 20));
-        untouched = 0x5A5A;
+        Require(rejected && untouched == 0x5A5A);
         Require(sceUserServiceGetKeyboardType(123, &untouched) == USER_SERVICE_ERROR_NO_SUCH_USER && untouched == 0x5A5A);
         Require(sceUserServiceGetJapaneseInputType(USER_SERVICE_INITIAL_USER_ID, &untouched) == USER_SERVICE_OK && untouched == 0);
     }

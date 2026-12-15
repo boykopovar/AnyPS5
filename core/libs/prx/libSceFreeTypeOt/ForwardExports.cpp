@@ -1,4 +1,5 @@
 #include "prx/libSceFreeType/include/Api.hpp"
+#include "prx/libSceFreeType/include/GuestPfr.hpp"
 #include "prx/libc/include/general/ExportMacros.hpp"
 
 #if defined(_WIN32)
@@ -54,6 +55,16 @@ int APS5_VABI FT_Done_FreeTypeForward_nid_no_patch(FreeType::GuestLibrary* libra
     return FT_Done_FreeType_nid_postfix(library);
 }
 APS5_EXPORT("dH02CpEEcYk", FT_Done_FreeTypeForward_nid_no_patch);
+
+int APS5_VABI FT_ClassicKern_ValidateForward_nid_no_patch(FreeType::GuestFaceRec* face, std::uint32_t validationFlags, const std::uint8_t** ckernTable) {
+    return FT_ClassicKern_Validate_nid_postfix(face, validationFlags, ckernTable);
+}
+APS5_EXPORT("pO0sA7m+UKY", FT_ClassicKern_ValidateForward_nid_no_patch);
+
+void APS5_VABI FT_ClassicKern_FreeForward_nid_no_patch(FreeType::GuestFaceRec* face, const std::uint8_t* table) {
+    FT_ClassicKern_Free_nid_postfix(face, table);
+}
+APS5_EXPORT("exDiYq9Q1GM", FT_ClassicKern_FreeForward_nid_no_patch);
 
 void APS5_VABI FT_Done_GlyphForward_nid_no_patch(FreeType::GuestGlyphRec* glyph) {
     return FT_Done_Glyph_nid_postfix(glyph);
@@ -262,11 +273,6 @@ int APS5_VABI FT_Init_FreeTypeForward_nid_no_patch(FreeType::GuestLibrary** alib
 }
 APS5_EXPORT("GNsiLzm4SH8", FT_Init_FreeTypeForward_nid_no_patch);
 
-void APS5_VABI FT_Library_VersionForward_nid_no_patch(FreeType::GuestLibrary* library, std::int32_t* major, std::int32_t* minor, std::int32_t* patch) {
-    return FT_Library_Version_nid_postfix(library, major, minor, patch);
-}
-APS5_EXPORT("5qqbXOGlHw4", FT_Library_VersionForward_nid_no_patch);
-
 void APS5_VABI FT_List_AddForward_nid_no_patch(FreeType::GuestListRec* list, FreeType::GuestListNodeRec* node) {
     return FT_List_Add_nid_postfix(list, node);
 }
@@ -312,6 +318,18 @@ int APS5_VABI FT_Load_GlyphForward_nid_no_patch(FreeType::GuestFaceRec* face, st
 }
 APS5_EXPORT("M156RuYoUbU", FT_Load_GlyphForward_nid_no_patch);
 
+int APS5_VABI FT_OpenType_ValidateForward_nid_no_patch(FreeType::GuestFaceRec* face, std::uint32_t validationFlags, const std::uint8_t** baseTable,
+                                                     const std::uint8_t** gdefTable, const std::uint8_t** gposTable, const std::uint8_t** gsubTable,
+                                                     const std::uint8_t** jstfTable) {
+    return FT_OpenType_Validate_nid_postfix(face, validationFlags, baseTable, gdefTable, gposTable, gsubTable, jstfTable);
+}
+APS5_EXPORT("g8eLxL9VAhU", FT_OpenType_ValidateForward_nid_no_patch);
+
+void APS5_VABI FT_OpenType_FreeForward_nid_no_patch(FreeType::GuestFaceRec* face, const std::uint8_t* table) {
+    FT_OpenType_Free_nid_postfix(face, table);
+}
+APS5_EXPORT("C-PpdS5zris", FT_OpenType_FreeForward_nid_no_patch);
+
 int APS5_VABI FT_Open_FaceForward_nid_no_patch(FreeType::GuestLibrary* library, const FreeType::GuestOpenArgs* args, std::int64_t faceIndex, FreeType::GuestFaceRec** face) {
     return FT_Open_Face_nid_postfix(library, args, faceIndex, face);
 }
@@ -321,11 +339,6 @@ void APS5_VABI FT_GlyphSlot_ObliqueForward_nid_no_patch(FreeType::GuestGlyphSlot
     return FT_GlyphSlot_Oblique_nid_postfix(slot);
 }
 APS5_EXPORT("wBKAYO7yEXw", FT_GlyphSlot_ObliqueForward_nid_no_patch);
-
-void APS5_VABI FT_GlyphSlot_EmboldenForward_nid_no_patch(FreeType::GuestGlyphSlotRec* slot) {
-    return FT_GlyphSlot_Embolden_nid_postfix(slot);
-}
-APS5_EXPORT("73vg+nRH68g", FT_GlyphSlot_EmboldenForward_nid_no_patch);
 
 int APS5_VABI FT_Load_Sfnt_TableForward_nid_no_patch(FreeType::GuestFaceRec* face, std::uint64_t tag, std::int64_t offset, unsigned char* buffer, std::uint64_t* length) {
     return FT_Load_Sfnt_Table_nid_postfix(face, tag, offset, buffer, length);
@@ -462,11 +475,6 @@ int APS5_VABI FT_Sfnt_Table_InfoForward_nid_no_patch(FreeType::GuestFaceRec* fac
 }
 APS5_EXPORT("oiRP-fp3SN4", FT_Sfnt_Table_InfoForward_nid_no_patch);
 
-int APS5_VABI FT_Outline_Get_BBoxForward_nid_no_patch(FreeType::GuestOutline* outline, FreeType::GuestBBox* boundingBox) {
-    return FT_Outline_Get_BBox_nid_postfix(outline, boundingBox);
-}
-APS5_EXPORT("0Aal-TIC4so", FT_Outline_Get_BBoxForward_nid_no_patch);
-
 int APS5_VABI FT_Get_AdvanceForward_nid_no_patch(FreeType::GuestFaceRec* face, std::uint32_t glyphIndex, std::int32_t flags, std::int64_t* advance) {
     return FT_Get_Advance_nid_postfix(face, glyphIndex, flags, advance);
 }
@@ -542,6 +550,36 @@ int APS5_VABI FT_Stroker_CubicToForward_nid_no_patch(void* stroker, const FreeTy
 }
 APS5_EXPORT("6+yXRlVrjbc", FT_Stroker_CubicToForward_nid_no_patch);
 
+int APS5_VABI FT_TrueTypeGX_ValidateForward_nid_no_patch(FreeType::GuestFaceRec* face, std::uint32_t validationFlags, const std::uint8_t** tables,
+                                                       std::uint32_t tableLength) {
+    return FT_TrueTypeGX_Validate_nid_postfix(face, validationFlags, tables, tableLength);
+}
+APS5_EXPORT("4+SScYDT5Pg", FT_TrueTypeGX_ValidateForward_nid_no_patch);
+
+void APS5_VABI FT_TrueTypeGX_FreeForward_nid_no_patch(FreeType::GuestFaceRec* face, const std::uint8_t* table) {
+    FT_TrueTypeGX_Free_nid_postfix(face, table);
+}
+APS5_EXPORT("4xG87W9dTSg", FT_TrueTypeGX_FreeForward_nid_no_patch);
+
 }
 
 #endif
+
+extern "C" {
+
+int APS5_VABI FT_Get_PFR_AdvanceForward_nid_no_patch(FreeType::GuestFaceRec* face, std::uint32_t index, std::int64_t* advance) {
+    return FreeTypePfrAdvance_nid_no_patch(face, index, advance);
+}
+APS5_EXPORT("NVuvsPgTXto", FT_Get_PFR_AdvanceForward_nid_no_patch);
+
+int APS5_VABI FT_Get_PFR_KerningForward_nid_no_patch(FreeType::GuestFaceRec* face, std::uint32_t left, std::uint32_t right, FreeType::GuestVector* vector) {
+    return FreeTypePfrKerning_nid_no_patch(face, left, right, vector);
+}
+APS5_EXPORT("qBohKqdkAqE", FT_Get_PFR_KerningForward_nid_no_patch);
+
+int APS5_VABI FT_Get_PFR_MetricsForward_nid_no_patch(FreeType::GuestFaceRec* face, std::uint32_t* outline, std::uint32_t* metrics, std::int64_t* xScale, std::int64_t* yScale) {
+    return FreeTypePfrMetrics_nid_no_patch(face, outline, metrics, xScale, yScale);
+}
+APS5_EXPORT("OqaxEkRhr+8", FT_Get_PFR_MetricsForward_nid_no_patch);
+
+}

@@ -1,7 +1,9 @@
 import contextlib
 import io
 import json
+import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -45,6 +47,24 @@ class FrameTimingReportTest(unittest.TestCase):
         frames, rows = frame_timing_report.summarize(LOG, 10.0, 20.0)
         self.assertEqual(frames, 0)
         self.assertEqual(rows, [])
+
+    def test_closed_output_preserves_frame_status(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'frame-timing.log'
+            path.write_text(''.join(LOG), encoding='utf-8')
+            for options in ([], ['--json']):
+                for window, expected in (([], 0), (['--from', '10'], 1)):
+                    with self.subTest(options=options, window=window):
+                        reader, writer = os.pipe()
+                        os.close(reader)
+                        try:
+                            result = subprocess.run(
+                                [sys.executable, frame_timing_report.__file__, str(path), *options, *window],
+                                stdout=writer, stderr=subprocess.PIPE, timeout=10)
+                        finally:
+                            os.close(writer)
+                        self.assertEqual(result.returncode, expected, result.stderr)
+                        self.assertEqual(result.stderr, b'')
 
     def test_cli_window_boundaries(self):
         with tempfile.TemporaryDirectory() as directory:

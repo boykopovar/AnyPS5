@@ -232,6 +232,26 @@ int main() {
     require("bad wake errno", badWakeErrno.load(), 12345);
     require("bad wake waiter count", APS5_Test_GetEventFlagWaiterCount(flag), 0);
     UnmapTimeout(wakeResult);
+
+    std::atomic<int> badTimedWakeResult{0};
+    KernelUseconds* wakeTimeout = MapWritableTimeout();
+    *wakeTimeout = 5'000'000;
+    std::thread badTimedWake([&] {
+        badTimedWakeResult = sceKernelWaitEventFlag(flag, 8, EVF_WAITMODE_OR | EVF_WAITMODE_CLEAR_ALL,
+                                                   nullptr, wakeTimeout);
+    });
+    require("bad timed wake registered", WaitForWaiters(flag, 1), 1);
+    MakeReadOnly(wakeTimeout);
+    require("bad timed wake set", sceKernelSetEventFlag(flag, 8), 0);
+    badTimedWake.join();
+    require("bad timed wake result", static_cast<std::uint32_t>(badTimedWakeResult.load()), efault);
+    require("bad timed wake waiter count", APS5_Test_GetEventFlagWaiterCount(flag), 0);
+    UnmapTimeout(wakeTimeout);
+    require("flag still usable set", sceKernelSetEventFlag(flag, 16), 0);
+    remaining = 0;
+    require("flag still usable poll", sceKernelPollEventFlag(flag, 16, EVF_WAITMODE_OR | EVF_WAITMODE_CLEAR_ALL,
+                                                            &remaining), 0);
+    require("flag still usable pattern", remaining, 16);
     require("delete", sceKernelDeleteEventFlag(flag), 0);
     return 0;
 }

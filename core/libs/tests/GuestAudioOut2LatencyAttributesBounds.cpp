@@ -130,6 +130,24 @@ void TestAudioOut2LoPortSetAttributesExAndPortAttributes() {
     Require(sceAudioOut2PortSetAttributesEx(port, &attrVol, 1) == audioOut2ErrorInvalidHandle);
 }
 
+void TestAudioOut2ContextGuestRecords() {
+    auto* const unmappedAttributes = reinterpret_cast<const AudioOut2Attribute*>(std::uintptr_t{0x10});
+    size_t memorySize = 0;
+    AudioOut2ContextParam ctxParams{};
+    Require(sceAudioOut2ContextResetParam(&ctxParams) == 0);
+    Require(sceAudioOut2ContextQueryMemory(&ctxParams, &memorySize) == 0 && memorySize > 0);
+    std::vector<std::uint8_t> contextBuffer(memorySize);
+    AudioOut2ContextHandle ctx = 0;
+    Require(sceAudioOut2ContextCreate(&ctxParams, contextBuffer.data(), memorySize, &ctx) == 0);
+    Require(sceAudioOut2ContextSetAttributes(ctx, unmappedAttributes, 1) == audioOut2ErrorInvalidParam);
+    AudioOut2Attribute attribute{};
+    attribute.attribute_id = 1;
+    Require(sceAudioOut2ContextSetAttributes(ctx, &attribute, 1) == 0);
+    attribute.attribute_id = 0x100;
+    Require(sceAudioOut2ContextSetAttributes(ctx, &attribute, 1) == audioOut2ErrorInvalidParam);
+    Require(sceAudioOut2ContextDestroy(ctx) == 0);
+}
+
 } // namespace
 
 int main() {
@@ -137,6 +155,7 @@ int main() {
 
     TestAudioOut2Set3DLatencyValidation();
     TestAudioOut2LoPortSetAttributesExAndPortAttributes();
+    TestAudioOut2ContextGuestRecords();
 
     LibcRunShutdown_nid_postfix();
     return 0;
