@@ -155,6 +155,15 @@ int main() {
     Require(sceAppContentUnknown_SWVxsi_ZBlw(mdid.data(), nullptr) == ErrorParameter);
     Require(sceAppContentUnknown_SWVxsi_ZBlw(nullptr, nullptr) == ErrorParameter);
     Require(matchByte == 0x5a);
+    matchByte = 0;
+    Require(sceAppContentUnknown_SWVxsi_ZBlw(mdid.data(), matches) == 0);
+    Require(matchByte == 1);
+    matchByte = 0;
+    errno = EBUSY;
+    Require(sceAppContentUnknown_SWVxsi_ZBlw(reinterpret_cast<const void*>(std::uintptr_t{0x10}), matches) == ErrorParameter);
+    Require(errno == EBUSY && matchByte == 0);
+    Require(sceAppContentUnknown_SWVxsi_ZBlw(mdid.data(), reinterpret_cast<bool*>(std::uintptr_t{0x10})) == ErrorParameter);
+    Require(matchByte == 0);
     const std::string longest(255, 'a');
     const std::string tooLong(256, 'a');
     Require(sceAppContentRequestPatchInstall(nullptr) == ErrorParameter);
@@ -248,9 +257,14 @@ int main() {
     Require(sceAppContentDownloadDataGetAvailableSpaceKb(&download, &availableKb) == 0);
     Require(availableKb == 2047);
     Require(std::filesystem::exists(downloadData / "preserve.bin"));
-    Require(reachesService([&] { sceAppContentDownload0Shrink(1); }));
+    Require(reachesService([&] { sceAppContentDownload0Shrink(0); }));
+    Require(sceAppContentDownload0Shrink(3) == 0);
     Require(sceAppContentDownloadDataGetAvailableSpaceKb(&download, &availableKb) == 0);
     Require(availableKb == 2047);
+    Require(sceAppContentDownload0Shrink(1) == 0);
+    Require(sceAppContentDownloadDataGetAvailableSpaceKb(&download, &availableKb) == 0);
+    Require(availableKb == 1023);
+    Require(std::filesystem::exists(downloadData / "preserve.bin"));
 
     const int32_t expectedParams[] = {3, 23566, -7, 0, 2147483647};
     for (uint32_t id = 0; id < 5; ++id) {

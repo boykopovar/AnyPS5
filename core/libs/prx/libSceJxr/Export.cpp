@@ -72,21 +72,21 @@ std::uintptr_t GuestFieldAddress(const void* base, std::uintptr_t offset, std::s
     return field;
 }
 
+struct ErrnoGuard {
+    int saved = errno;
+    ~ErrnoGuard() { errno = saved; }
+};
+
 bool CopyGuestRange(std::uintptr_t destBase, std::uintptr_t sourceBase, std::size_t size) {
     if (size > std::numeric_limits<std::uintptr_t>::max() - sourceBase) return false;
     if (size > std::numeric_limits<std::uintptr_t>::max() - destBase) return false;
-    std::array<std::uint8_t, 4096> chunk{};
+    ErrnoGuard errnoGuard;
+    std::array<std::uint8_t, 4096> chunk;
     std::size_t offset = 0;
     while (offset < size) {
         const std::size_t batch = std::min(size - offset, chunk.size());
-        const int copyInErrno = errno;
-        const bool inOk = GuestCopyIn_nid_no_patch(chunk.data(), reinterpret_cast<const void*>(sourceBase + offset), batch);
-        errno = copyInErrno;
-        if (!inOk) return false;
-        const int copyOutErrno = errno;
-        const bool outOk = GuestCopyOut_nid_no_patch(reinterpret_cast<void*>(destBase + offset), chunk.data(), batch);
-        errno = copyOutErrno;
-        if (!outOk) return false;
+        if (!GuestCopyIn_nid_no_patch(chunk.data(), reinterpret_cast<const void*>(sourceBase + offset), batch)) return false;
+        if (!GuestCopyOut_nid_no_patch(reinterpret_cast<void*>(destBase + offset), chunk.data(), batch)) return false;
         offset += batch;
     }
     return true;
@@ -306,8 +306,24 @@ std::int64_t APS5_VABI PKCodecFactory_CreateCodec_nid_postfix(const std::uint32_
     return WmpErrUnsupportedFormat;
 }
 
-int APS5_VABI PKCodecFactory_CreateDecoderFromFile_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
+std::int64_t APS5_VABI PKCodecFactory_CreateDecoderFromFile_nid_postfix(const char* filename, void** decoder) {
+    if (!filename) APS5_INVALID_ARG_EX;
+    const char* extension = std::strrchr(filename, '.');
+    if (!extension) return WmpErrUnsupportedFormat;
+    const std::uint32_t* iid = nullptr;
+    auto result = GetImageDecodeIID_nid_postfix(extension, &iid);
+    if (result < 0) return result;
+    Jxr::Stream* stream = nullptr;
+    result = CreateStreamFromFilename_nid_no_patch(&stream, filename, "rb");
+    if (result < 0) return result;
+    result = PKCodecFactory_CreateCodec_nid_postfix(iid, decoder);
+    if (result < 0) return result;
+    auto* created = static_cast<Jxr::ImageDecodeHead*>(*decoder);
+    if (!created || !created->initialize) APS5_INVALID_ARG_EX;
+    result = created->initialize(created, stream);
+    if (result < 0) return result;
+    created->streamOwner = 1;
+    return result;
 }
 
 std::int64_t APS5_VABI PKCodecFactory_CreateFormatConverter_nid_postfix(void** converter) {
@@ -339,7 +355,7 @@ std::int64_t APS5_VABI PKCreateCodecFactory_nid_postfix(void** factory, std::uin
     if (result != WmpErrSuccess) return result;
     auto* value = static_cast<Jxr::CodecFactory*>(raw);
     value->createCodec = &PKCodecFactory_CreateCodec_nid_postfix;
-    value->createDecoderFromFile = Slot<decltype(value->createDecoderFromFile)>(&PKCodecFactory_CreateDecoderFromFile_nid_postfix);
+    value->createDecoderFromFile = &PKCodecFactory_CreateDecoderFromFile_nid_postfix;
     value->createFormatConverter = &PKCodecFactory_CreateFormatConverter_nid_postfix;
     value->release = Slot<decltype(value->release)>(&PKCreateCodecFactory_Release_nid_postfix);
     return WmpErrSuccess;
@@ -631,11 +647,9 @@ std::int64_t APS5_VABI PKImageEncode_WriteSource_nid_postfix(void* encoder, void
 
 std::int64_t APS5_VABI ReadWS_Memory_nid_postfix(Jxr::Stream* stream, void* buffer, std::size_t size) {
     if (!stream) APS5_INVALID_ARG_EX;
+    ErrnoGuard errnoGuard;
     std::array<std::uintptr_t, 4> state{};
-    const int readErrno = errno;
-    const bool readState = GuestCopyIn_nid_no_patch(&state, &stream->state, sizeof(state));
-    errno = readErrno;
-    if (!readState) APS5_INVALID_ARG_EX;
+    if (!GuestCopyIn_nid_no_patch(&state, &stream->state, sizeof(state))) APS5_INVALID_ARG_EX;
     if (state[MemorySize] < state[MemoryPosition]) return WmpErrSuccess;
     if (state[MemoryPosition] + size < state[MemoryPosition]) return WmpErrBufferOverflow;
     if (state[MemorySize] < state[MemoryPosition] + size) size = state[MemorySize] - state[MemoryPosition];
@@ -645,20 +659,15 @@ std::int64_t APS5_VABI ReadWS_Memory_nid_postfix(Jxr::Stream* stream, void* buff
         if (!CopyGuestRange(reinterpret_cast<std::uintptr_t>(buffer), state[MemoryBuffer] + state[MemoryPosition], size)) APS5_INVALID_ARG_EX;
     }
     const std::uintptr_t nextPosition = state[MemoryPosition] + size;
-    const int writeErrno = errno;
-    const bool updated = GuestCopyOut_nid_no_patch(&stream->state[MemoryPosition], &nextPosition, sizeof(nextPosition));
-    errno = writeErrno;
-    if (!updated) APS5_INVALID_ARG_EX;
+    if (!GuestCopyOut_nid_no_patch(&stream->state[MemoryPosition], &nextPosition, sizeof(nextPosition))) APS5_INVALID_ARG_EX;
     return WmpErrSuccess;
 }
 
 std::int64_t APS5_VABI SetPosWS_Memory_nid_postfix(Jxr::Stream* stream, std::size_t position) {
     if (!stream) APS5_INVALID_ARG_EX;
     const std::uintptr_t value = position;
-    const int savedErrno = errno;
-    const bool written = GuestCopyOut_nid_no_patch(&stream->state[MemoryPosition], &value, sizeof(value));
-    errno = savedErrno;
-    if (!written) APS5_INVALID_ARG_EX;
+    ErrnoGuard errnoGuard;
+    if (!GuestCopyOut_nid_no_patch(&stream->state[MemoryPosition], &value, sizeof(value))) APS5_INVALID_ARG_EX;
     return WmpErrSuccess;
 }
 
@@ -686,11 +695,9 @@ std::int64_t APS5_VABI WMPFree_nid_postfix(void** memory) {
 
 std::int64_t APS5_VABI WriteWS_Memory_nid_postfix(Jxr::Stream* stream, const void* buffer, std::size_t size) {
     if (!stream) APS5_INVALID_ARG_EX;
+    ErrnoGuard errnoGuard;
     std::array<std::uintptr_t, 4> state{};
-    const int readErrno = errno;
-    const bool readState = GuestCopyIn_nid_no_patch(&state, &stream->state, sizeof(state));
-    errno = readErrno;
-    if (!readState) APS5_INVALID_ARG_EX;
+    if (!GuestCopyIn_nid_no_patch(&state, &stream->state, sizeof(state))) APS5_INVALID_ARG_EX;
     if (state[MemoryPosition] + size < state[MemoryPosition] || state[MemorySize] < state[MemoryPosition] + size) return WmpErrBufferOverflow;
     if (size != 0) {
         if (!buffer || !state[MemoryBuffer]) APS5_INVALID_ARG_EX;
@@ -698,10 +705,7 @@ std::int64_t APS5_VABI WriteWS_Memory_nid_postfix(Jxr::Stream* stream, const voi
         if (!CopyGuestRange(state[MemoryBuffer] + state[MemoryPosition], reinterpret_cast<std::uintptr_t>(buffer), size)) APS5_INVALID_ARG_EX;
     }
     const std::uintptr_t nextPosition = state[MemoryPosition] + size;
-    const int writeErrno = errno;
-    const bool updated = GuestCopyOut_nid_no_patch(&stream->state[MemoryPosition], &nextPosition, sizeof(nextPosition));
-    errno = writeErrno;
-    if (!updated) APS5_INVALID_ARG_EX;
+    if (!GuestCopyOut_nid_no_patch(&stream->state[MemoryPosition], &nextPosition, sizeof(nextPosition))) APS5_INVALID_ARG_EX;
     return WmpErrSuccess;
 }
 

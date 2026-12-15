@@ -46,6 +46,18 @@ alignas(256) constexpr std::array<std::uint32_t, 17> Code2D_ImplicitLod{
     0xbf810000,
 };
 
+alignas(256) constexpr std::array<std::uint32_t, 17> Code2D_GatherLz{
+    0x34020087, 0xe0301000, 0x80000201, 0xe0301004, 0x80000301, 0xe0301018, 0x80000801, 0xbf8c3f70,
+    0x7e280308, 0x7e2a0302, 0x7e2c0303, 0xf13c0108, 0x00610c14, 0xbf8c3f70, 0xe0701020, 0x80000c01,
+    0xbf810000,
+};
+
+alignas(256) constexpr std::array<std::uint32_t, 17> Code2D_Gather{
+    0x34020087, 0xe0301000, 0x80000201, 0xe0301004, 0x80000301, 0xe0301018, 0x80000801, 0xbf8c3f70,
+    0x7e280308, 0x7e2a0302, 0x7e2c0303, 0xf1200108, 0x00610c14, 0xbf8c3f70, 0xe0701020, 0x80000c01,
+    0xbf810000,
+};
+
 struct Case {
     const char* name;
     double delta;
@@ -134,13 +146,13 @@ void FillFloat() {
     }
 }
 
-void FillInput(double delta, bool unorm) {
+void FillInput(double delta, bool unorm, float offset = 0.5f) {
     Buffer.fill(0xdeadbeefu);
     for (std::uint32_t tid = 0; tid < Threads; ++tid) {
         const auto x = TexelOf(tid);
         const auto k = static_cast<double>(CodeOf(tid));
         const auto reference = static_cast<float>(unorm ? (k + delta) / 65535.0 : k + delta);
-        Buffer[tid * Words] = Bits((static_cast<float>(x) + 0.5f) / static_cast<float>(Size));
+        Buffer[tid * Words] = Bits((static_cast<float>(x) + offset) / static_cast<float>(Size));
         Buffer[tid * Words + 1u] = Bits(0.5f / static_cast<float>(Size));
         Buffer[tid * Words + ReferenceWord] = Bits(reference);
     }
@@ -208,6 +220,14 @@ int main() {
                 Run(*device, code, unorm, CompareLess);
                 Check(std::string("16_UNORM LESS ") + entry.name, true, false);
             }
+            for (const auto& code : {Code2D_GatherLz, Code2D_Gather}) {
+                FillInput(entry.delta, true, 0.75f);
+                Run(*device, code, unorm, CompareEqual);
+                Check(std::string("16_UNORM gather EQUAL ") + entry.name, true, true);
+                FillInput(entry.delta, true, 0.75f);
+                Run(*device, code, unorm, CompareLess);
+                Check(std::string("16_UNORM gather LESS ") + entry.name, true, false);
+            }
         }
 
         for (const auto& entry : FloatCases) {
@@ -217,6 +237,12 @@ int main() {
             FillInput(entry.delta, false);
             Run(*device, Code2D_Lz, floatTexture, CompareLess);
             Check(std::string("32_FLOAT LESS ") + entry.name, false, false);
+            FillInput(entry.delta, false, 0.75f);
+            Run(*device, Code2D_GatherLz, floatTexture, CompareEqual);
+            Check(std::string("32_FLOAT gather EQUAL ") + entry.name, false, true);
+            FillInput(entry.delta, false, 0.75f);
+            Run(*device, Code2D_GatherLz, floatTexture, CompareLess);
+            Check(std::string("32_FLOAT gather LESS ") + entry.name, false, false);
         }
 
         std::puts("16_UNORM and 32_FLOAT comparison reference tests passed");

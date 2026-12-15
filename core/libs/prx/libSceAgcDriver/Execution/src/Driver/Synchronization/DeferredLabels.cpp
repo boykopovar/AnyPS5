@@ -1,8 +1,11 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawPipeline.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Synchronization/DeferredLabels.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Synchronization/LabelDeadlines.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Synchronization/SynchronizationStatistics.hpp"
+#include "prx/libSceAgcDriver/Execution/include/FrameRecorder.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/LabelDemand.hpp"
 #include "prx/libc/include/HostThreadLocal.hpp"
 #include "prx/libc/include/HostThreadSlot.hpp"
 #include "prx/libkernel/Time/include/SleepWake.hpp"
@@ -93,10 +96,26 @@ std::chrono::microseconds Driver::labelFlushBusyDeadline() {
     return value;
 }
 
+std::chrono::microseconds Driver::labelTrappedDeadline() {
+    static const std::chrono::microseconds value = ReadTrappedLabelDeadline(std::getenv("APS5_LABEL_TRAPPED_FLUSH_US"), labelFlushBusyDeadline());
+    return value;
+}
+
+bool Driver::pendingLabelDue(std::chrono::steady_clock::time_point now, std::chrono::microseconds deadline) {
+    const auto pending = Graphics::Recorder::PendingLabelSince();
+    if (!pending.has_value() || now - *pending < deadline) return false;
+    Graphics::LabelDemand::NoteDeadline();
+    const auto uncovered = Graphics::Recorder::PendingUncoveredLabelSince();
+    if (uncovered.has_value() && now - *uncovered >= deadline) return true;
+    if (now - *pending >= std::max(deadline, labelTrappedDeadline())) return true;
+    if (uncovered.has_value() || Graphics::LabelDemand::StillClosed()) return false;
+    Graphics::Recorder::UncoverPendingLabels();
+    return true;
+}
+
 bool Driver::labelFlushDue() {
     if (QueuedLabelTable() && !deferredLabels().labels.empty()) Get().recordQueuedLabelsByTry(GuestMemory::GpuLockThreadTag(), pollLabelRecords);
-    const auto since = Graphics::Recorder::PendingLabelSince();
-    return since.has_value() && std::chrono::steady_clock::now() - *since >= labelFlushDeadline();
+    return pendingLabelDue(std::chrono::steady_clock::now(), labelFlushDeadline());
 }
 
 bool Driver::completionsPending() {
@@ -147,13 +166,16 @@ void Driver::recordDeferredLabels(VulkanDevice* localDevice, std::uint32_t queue
     for (const auto& label : labels) {
         const auto bytes = std::span<const std::byte>(label.bytes).first(label.size);
         const auto stamp = ++eventSerial;
-        const int reason = localDevice != nullptr ? localDevice->WriteLabelOnGpu(label.address, bytes, stamp, queue, first) : 4;
+        const auto kind = label.completion ? LabelWriteKind::Completion : LabelWriteKind::Store;
+        const int reason = localDevice != nullptr ? localDevice->WriteLabelOnGpu(label.address, bytes, stamp, queue, first, kind) : 4;
         first = false;
         countLabelOutcome(reason);
         if (reason != 0 && reason != 5) {
             if (reason != 1 && reason != 7 && localDevice != nullptr) localDevice->WaitIdle();
-            GuestMemory::Write(label.address, bytes, 4);
+            FrameRecorder::StoreGpuBytes(label.address, bytes, 4);
             KernelWakeSleepers_nid_no_patch();
+        } else {
+            FrameRecorder::NoteGpuStore(label.address, bytes);
         }
         noteLabelStore(label.address, bytes, stamp, queue);
     }
@@ -223,6 +245,7 @@ bool Driver::recordQueuedLabelsAfterCapture(std::uint32_t queue, std::span<const
 namespace {
 
 std::atomic<void (*)()> captureCheckHook{nullptr};
+std::atomic<void (*)()> drawEntryHook{nullptr};
 
 struct RecapturingTag {};
 using Recapturing = HostThreadSlot<bool, RecapturingTag>;
@@ -237,8 +260,33 @@ void Driver::runCaptureCheckHook() {
     if (const auto hook = captureCheckHook.load(std::memory_order_acquire)) hook();
 }
 
-bool Driver::capturedMemoryChanged(std::span<const ShaderRecompiler::MemoryRegion> regions, std::span<Graphics::GuestMemorySnapshot> compared, const PreparedShaderState::UserDataLink* linking) {
+void Driver::SetDrawEntryHook(void (*hook)()) {
+    drawEntryHook.store(hook, std::memory_order_release);
+}
+
+void Driver::runDrawEntryHook() {
+    if (const auto hook = drawEntryHook.load(std::memory_order_acquire)) hook();
+}
+
+bool Driver::capturedMemoryChanged(std::span<const ShaderRecompiler::MemoryRegion> regions, std::span<Graphics::GuestMemorySnapshot> compared, const PreparedShaderState::UserDataLink* linking, bool required) {
     if (Recapturing::Get()) return false;
+    if (!required && !unsatisfiedWaitPending()) {
+        ++captureChecksSkipped;
+        return false;
+    }
+    ++captureChecks;
+    if (DrawPipeline::HoldsKnownStores() && compared.empty()) {
+        auto& pipeline = DrawPipeline::Queue0();
+        const auto answered = [&](const ShaderRecompiler::MemoryRegion& region) {
+            if (region.bytes.empty() || !pipeline.Overlaps(region.guestAddress, region.bytes.size())) return false;
+            std::vector<DrawPipeline::Range> unwritten;
+            if (!pipeline.LeavesBytes(region.guestAddress, region.bytes, &unwritten)) return false;
+            return std::none_of(unwritten.begin(), unwritten.end(), [&](const DrawPipeline::Range& part) { return GuestMemory::CompareMapped(part.first, region.bytes.subspan(part.first - region.guestAddress, part.second - part.first)) == GuestMemory::Compare::Differs; });
+        };
+        if (std::any_of(regions.begin(), regions.end(), answered)) {
+            return std::any_of(regions.begin(), regions.end(), [&](const ShaderRecompiler::MemoryRegion& region) { return !region.bytes.empty() && !answered(region) && GuestMemory::CompareMapped(region.guestAddress, region.bytes) == GuestMemory::Compare::Differs; });
+        }
+    }
     const bool mark = compared.size() == regions.size();
     std::vector<VouchedRegions> vouched;
     if (linking != nullptr && vouchedValidation() && !validateLegacy()) linking->VouchRegions(regions, vouched);

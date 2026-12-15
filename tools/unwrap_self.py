@@ -1,13 +1,12 @@
 #!/usr/bin/env python3
-"""unwrap_self -- turn a decrypted SELF or fSELF container into a clean ELF.
+"""unwrap_self -- extract a standalone ELF from an fSELF file.
 
-The relinker reads a plain ELF executable and skips SELF containers with a warning,
-so an eboot.bin or a *.prx taken from a title has to be unwrapped first. Two things
-differ inside a container:
+The relinker accepts ELF and fSELF executables and PRX modules directly.
+Use this script for tools that require a standalone ELF, such as readelf.
 
-  - The inner ELF program headers carry stale offsets. A SELF inserts its own
+  - The inner ELF program headers carry stale offsets. An fSELF container inserts its own
     metadata blocks between the segments, so the segment data sits at the offsets
-    listed in the SELF segment-record table at file offset 0x40, records of 0x20
+    listed in the fSELF segment-record table at file offset 0x40, records of 0x20
     bytes holding flags, data offset, size and the size again. A record with flag
     0x800 holds the data of the program header whose index is in flags bits 20
     and up. Segments the table does not cover are placed by the vaddr to file
@@ -40,6 +39,7 @@ usage: unwrap_self.py <input.self> <output.elf> [--verbose]
 """
 
 import argparse
+import errno
 import io
 import math
 import os
@@ -494,13 +494,13 @@ def unwrap(path, output, verbose=False):
                          item["size"], item["memory"], item["align"])
 
     if verbose:
-        print("%s: %#x bytes, inner ELF at %#x, %d program headers, %d SELF records"
-              % (Path(path).name, len(data), inner, len(headers), len(records)))
+        write_stdout("%s: %#x bytes, inner ELF at %#x, %d program headers, %d SELF records\n"
+                     % (Path(path).name, len(data), inner, len(headers), len(records)))
         for item in headers:
             name = PHDR_NAMES.get(item["type"], "PT_%#x" % item["type"])
             moved = "" if item["new"] == item["offset"] else ", was %#x" % item["offset"]
-            print("  [%2d] %-18s vaddr=%#011x filesz=%#010x offset=%#010x%s"
-                  % (item["index"], name, item["vaddr"], item["size"], item["new"], moved))
+            write_stdout("  [%2d] %-18s vaddr=%#011x filesz=%#010x offset=%#010x%s\n"
+                         % (item["index"], name, item["vaddr"], item["size"], item["new"], moved))
 
     destination.parent.mkdir(parents=True, exist_ok=True)
     temporary_path = destination.parent / (".unwrap-self-" + secrets.token_hex(16))
@@ -514,6 +514,32 @@ def unwrap(path, output, verbose=False):
     finally:
         temporary_path.unlink(missing_ok=True)
     return len(result)
+
+
+def write_stdout(text):
+    if sys.stdout is None:
+        return
+    try:
+        sys.stdout.write(text)
+        sys.stdout.flush()
+    except OSError as error:
+        if not (isinstance(error, BrokenPipeError) or (sys.platform == "win32" and error.errno == errno.EINVAL)):
+            raise
+        redirected = False
+        try:
+            devnull = os.open(os.devnull, os.O_WRONLY)
+        except OSError:
+            devnull = None
+        if devnull is not None:
+            try:
+                os.dup2(devnull, sys.stdout.fileno())
+                redirected = True
+            except (AttributeError, OSError, ValueError):
+                pass
+            finally:
+                os.close(devnull)
+        if not redirected:
+            sys.stdout = io.StringIO()
 
 
 def main(argv=None):
@@ -533,7 +559,7 @@ def main(argv=None):
     except OSError as error:
         print("FAIL: %s: %s" % (arguments.input, error), file=sys.stderr)
         return 2
-    print("wrote %s, %d bytes" % (arguments.output, size))
+    write_stdout("wrote %s, %d bytes\n" % (arguments.output, size))
     return 0
 
 

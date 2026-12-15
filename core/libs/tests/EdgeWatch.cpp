@@ -52,11 +52,11 @@ bool Wait(int descriptor, int milliseconds) {
 
 void Edge(const std::shared_ptr<EdgeWatch::Watch>& watch) {
     Require(Wait(watch->Descriptor(), 5000), "edge did not wake the watch descriptor");
-    Require(watch->TakeEdge(), "readable watch did not yield an edge");
+    Require(watch->TakeEdge() == true, "readable watch did not yield an edge");
 }
 
 void Quiet(const std::shared_ptr<EdgeWatch::Watch>& watch) {
-    Require(!watch->TakeEdge(), "edge repeated without new activity");
+    Require(watch->TakeEdge() == false, "edge repeated without new activity");
     Require(!Wait(watch->Descriptor(), 50), "idle watch descriptor remained readable");
 }
 
@@ -94,7 +94,7 @@ void ReadEdges(bool socket) {
     const bool woke = waiter.get();
     Require(blocked, "blocking wait returned before new activity");
     Require(woke, "blocking wait did not wake after new activity");
-    Require(watch->TakeEdge(), "blocking wait lost the edge");
+    Require(watch->TakeEdge() == true, "blocking wait lost the edge");
     Require(::close(pair.descriptors[1]) == 0, "close writer failed");
     pair.descriptors[1] = -1;
     Edge(watch);
@@ -121,7 +121,7 @@ void WriteEdges() {
         Require(std::chrono::steady_clock::now() < deadline, "socket did not fill");
     } while (result >= 0 || errno == EINTR);
     Require(errno == EAGAIN || errno == EWOULDBLOCK, "socket fill failed");
-    while (watch->TakeEdge()) Require(std::chrono::steady_clock::now() < deadline, "write edge did not clear");
+    while (watch->TakeEdge() == true) Require(std::chrono::steady_clock::now() < deadline, "write edge did not clear");
     Quiet(watch);
     Require(::fcntl(pair.descriptors[0], F_SETFL, O_NONBLOCK) == 0, "cannot make reader nonblocking");
     do {

@@ -52,6 +52,9 @@
 
 namespace {
 
+constexpr std::uint32_t RsaDefaultModSize = 2048;
+constexpr std::uint32_t RsaDefaultExponent = 0x10001;
+
 struct ErrnoGuard {
     int savedErrno = errno;
     ~ErrnoGuard() { errno = savedErrno; }
@@ -64,23 +67,28 @@ extern "C" {
 void APS5_VABI _ZN3rtc9KeyParamsC1ENS_7KeyTypeE_nid_postfix(WebRtcKeyParams* params, std::int32_t keyType) {
     if (!params)
         throw std::invalid_argument("KeyParams constructor requires parameters");
+    if (keyType != WebRtcKeyTypeEcdsa && keyType != WebRtcKeyTypeRsa)
+        throw std::invalid_argument("KeyParams constructor: unknown key type");
+    ErrnoGuard guard;
+    {
+        const GuestArena::HostWrite hostWrite(params, sizeof(*params));
+        if (!hostWrite.Open() || !GuestWritable_nid_no_patch(params, sizeof(*params)))
+            throw std::invalid_argument("KeyParams constructor requires parameters");
+    }
+    auto* typeField = reinterpret_cast<std::int32_t*>(reinterpret_cast<std::uintptr_t>(params) + offsetof(WebRtcKeyParams, type));
     if (keyType == WebRtcKeyTypeEcdsa) {
-        ErrnoGuard guard;
-        {
-            const GuestArena::HostWrite hostWrite(params, sizeof(*params));
-            if (!hostWrite.Open() || !GuestWritable_nid_no_patch(params, sizeof(*params)))
-                throw std::invalid_argument("KeyParams constructor requires parameters");
-        }
-        auto* typeField = reinterpret_cast<std::int32_t*>(reinterpret_cast<std::uintptr_t>(params) + offsetof(WebRtcKeyParams, type));
         auto* curveField = reinterpret_cast<std::int32_t*>(reinterpret_cast<std::uintptr_t>(params) + offsetof(WebRtcKeyParams, curve));
         if (!GuestPtr<std::int32_t>(typeField).CopyOut(WebRtcKeyTypeEcdsa) ||
             !GuestPtr<std::int32_t>(curveField).CopyOut(WebRtcEcNistP256))
             throw std::invalid_argument("KeyParams constructor requires parameters");
         return;
     }
-    if (keyType == WebRtcKeyTypeRsa)
-        NotImplemented_nid_no_patch("KeyParams(KT_RSA): kRsaDefaultModSize is 1024 at M127 and 2048 at M134");
-    throw std::invalid_argument("KeyParams constructor: unknown key type");
+    auto* modSizeField = reinterpret_cast<std::uint32_t*>(reinterpret_cast<std::uintptr_t>(params) + offsetof(WebRtcKeyParams, rsa.modSize));
+    auto* exponentField = reinterpret_cast<std::uint32_t*>(reinterpret_cast<std::uintptr_t>(params) + offsetof(WebRtcKeyParams, rsa.publicExponent));
+    if (!GuestPtr<std::int32_t>(typeField).CopyOut(WebRtcKeyTypeRsa) ||
+        !GuestPtr<std::uint32_t>(modSizeField).CopyOut(RsaDefaultModSize) ||
+        !GuestPtr<std::uint32_t>(exponentField).CopyOut(RsaDefaultExponent))
+        throw std::invalid_argument("KeyParams constructor requires parameters");
 }
 
 }

@@ -427,6 +427,28 @@ static void CheckRackCreateArguments() {
     Status(sceNgs2SystemDestroy(system, nullptr), SCE_NGS2_OK, "system destroy failed");
 }
 
+static std::int32_t APS5_VABI FailedAllocate(Ngs2ContextBufferInfo*) {
+    return static_cast<std::int32_t>(0x8002000Cu);
+}
+
+static void CheckAllocatorFailure() {
+    constexpr int allocationError = static_cast<int>(0x8002000Cu);
+    constexpr uintptr_t sentinel = 0x5a5a;
+    const Ngs2BufferAllocator allocator{FailedAllocate, CountedRelease, 0};
+    uintptr_t handle = sentinel;
+    Returned(sceNgs2SystemCreateWithAllocator(nullptr, &allocator, &handle), allocationError, "sceNgs2SystemCreateWithAllocator", "a failing alloc handler");
+    Require(handle == sentinel && allocations == 0);
+    const auto system = CreateSystem();
+    Returned(sceNgs2RackCreateWithAllocator(system, SCE_NGS2_RACK_ID_SUBMIXER, nullptr, &allocator, &handle), allocationError, "sceNgs2RackCreateWithAllocator", "a failing alloc handler");
+    Require(handle == sentinel && allocations == 0);
+    const Ngs2BufferAllocator working{CountedAllocate, CountedRelease, 0};
+    Returned(sceNgs2RackCreateWithAllocator(system, SCE_NGS2_RACK_ID_SUBMIXER, nullptr, &working, &handle), SCE_NGS2_OK, "sceNgs2RackCreateWithAllocator", "a working alloc handler after a failure");
+    Require(handle != sentinel && allocations == 1);
+    Status(sceNgs2RackDestroy(handle, nullptr), SCE_NGS2_OK, "rack destroy failed");
+    Status(sceNgs2SystemDestroy(system, nullptr), SCE_NGS2_OK, "system destroy failed");
+    Require(allocations == 0);
+}
+
 static void CheckSystemOption() {
     constexpr int outputError = static_cast<int>(0x804A8010u);
     constexpr int sizeError = static_cast<int>(0x804A8013u);
@@ -643,6 +665,7 @@ int main(int argc, char** argv) {
         CheckRackCreateGuestPointers();
         CheckDestroyGuestPointers();
         CheckRackCreateArguments();
+        CheckAllocatorFailure();
         CheckRackInfoGuestPointers();
         CheckResetOption();
         CheckSystemOption();

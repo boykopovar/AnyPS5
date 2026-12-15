@@ -493,6 +493,7 @@ void TimedWaits(const char* name, long benchWaits, KernelUseconds timeout, TWait
     if (!Selected(name)) return;
     const long waits = options.bench ? benchWaits * options.scale : std::max(2L, benchWaits / 20);
     std::vector<std::uint64_t> late;
+    long early = 0;
     const Meter meter;
     for (long index = 0; index < waits; ++index) {
         const std::uint64_t start = WallNanos();
@@ -500,11 +501,15 @@ void TimedWaits(const char* name, long benchWaits, KernelUseconds timeout, TWait
         const std::uint64_t elapsed = WallNanos() - start;
         const std::uint64_t requested = static_cast<std::uint64_t>(timeout) * 1000ULL;
         Require(elapsed + 1000ULL >= requested, "a timed wait returned early");
+        if (elapsed < requested) ++early;
         late.push_back(elapsed > requested ? elapsed - requested : 0);
     }
     std::sort(late.begin(), late.end());
-    char extra[64];
-    std::snprintf(extra, sizeof(extra), " late_us_p50=%.1f late_us_p90=%.1f", static_cast<double>(late[late.size() / 2]) / 1000.0, static_cast<double>(late[late.size() * 9 / 10]) / 1000.0);
+    const auto lateMicros = [&](std::size_t percent) {
+        return static_cast<double>(late[late.size() * percent / 100]) / 1000.0;
+    };
+    char extra[128];
+    std::snprintf(extra, sizeof(extra), " late_us_p50=%.1f late_us_p90=%.1f late_us_p99=%.1f early=%ld", lateMicros(50), lateMicros(90), lateMicros(99), early);
     meter.Report(name, waits, extra);
 }
 

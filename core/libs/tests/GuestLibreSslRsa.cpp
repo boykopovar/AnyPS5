@@ -1097,7 +1097,6 @@ static void TestGenerateKey() {
     rsa->meth = nullptr;
     RequireThrows([&] { RSA_generate_key_ex_nid_postfix(rsa, 512, empty, nullptr); });
     rsa->meth = defaultMethod;
-    RequireThrows([&] { RSA_generate_key_ex_nid_postfix(rsa, 512, empty, &marker); });
     RequireThrows([&] { RSA_generate_key_ex_nid_postfix(rsa, 512, nullptr, nullptr); });
     TestBignum* even = AllocatedBignum(65536);
     RequireThrows([&] { RSA_generate_key_ex_nid_postfix(rsa, 512, reinterpret_cast<Bignum*>(even), nullptr); });
@@ -1207,6 +1206,131 @@ static void UnmapPage(unsigned char* page) {
 #else
     Require(munmap(page, 4096) == 0);
 #endif
+}
+
+struct ProgressCallback {
+    std::uint32_t version;
+    void* argument;
+    void* callback;
+};
+
+struct ProgressCall {
+    int stage;
+    int count;
+};
+
+static std::vector<ProgressCall> progressCalls;
+static ProgressCallback* progressSelf;
+static int progressStop = -1;
+
+static int APS5_VABI RecordNewProgress(int stage, int count, void* callback) {
+    Require(callback == progressSelf);
+    progressCalls.push_back({stage, count});
+    return stage != progressStop;
+}
+
+static void APS5_VABI RecordOldProgress(int stage, int count, void* argument) {
+    Require(argument == &progressCalls);
+    progressCalls.push_back({stage, count});
+}
+
+static void RequireProgressSequence(int checks, std::source_location location = std::source_location::current()) {
+    Require(!progressCalls.empty(), location);
+    Require(progressCalls.back().stage == 3 && progressCalls.back().count == 1, location);
+    int candidate = 0;
+    int rejected = 0;
+    int primeChecksPassed = 0;
+    int firstPrimeDone = 0;
+    for (std::size_t index = 0; index < progressCalls.size(); ++index) {
+        const ProgressCall call = progressCalls[index];
+        const ProgressCall previous = index ? progressCalls[index - 1] : ProgressCall {-1, -1};
+        switch (call.stage) {
+        case 0:
+            Require(call.count == candidate++, location);
+            break;
+        case 1:
+            Require(call.count < checks, location);
+            Require(call.count == 0 ? previous.stage == 0 : previous.stage == 1 && previous.count == call.count - 1, location);
+            if (call.count == checks - 1) ++primeChecksPassed;
+            break;
+        case 2:
+            Require(call.count == rejected++ && previous.stage == 1 && previous.count == checks - 1, location);
+            candidate = 0;
+            break;
+        case 3:
+            Require(call.count == firstPrimeDone++ && previous.stage == 1 && previous.count == checks - 1, location);
+            candidate = 0;
+            break;
+        default:
+            Require(false, location);
+        }
+    }
+    Require(firstPrimeDone == 2 && primeChecksPassed == rejected + 2, location);
+}
+
+static void TestGenerateKeyProgress() {
+    auto* exponent = reinterpret_cast<Bignum*>(AllocatedBignum(65537));
+    ProgressCallback callback {2, nullptr, reinterpret_cast<void*>(RecordNewProgress)};
+    progressSelf = &callback;
+
+    auto* rsa = RSA_new_nid_postfix();
+    progressCalls.clear();
+    progressStop = -1;
+    Require(RSA_generate_key_ex_nid_postfix(rsa, 512, exponent, &callback) == 1);
+    RequireErrors({});
+    RequireConsistentKey(rsa, 65537, 512);
+    RequireProgressSequence(12);
+    RSA_free_nid_postfix(rsa);
+
+    TestBignum* three = AllocatedBignum(3);
+    rsa = RSA_new_nid_postfix();
+    progressCalls.clear();
+    Require(RSA_generate_key_ex_nid_postfix(rsa, 130, reinterpret_cast<Bignum*>(three), &callback) == 1);
+    RequireConsistentKey(rsa, 3, 130);
+    RequireProgressSequence(27);
+    RSA_free_nid_postfix(rsa);
+
+    for (const int stop : {0, 1, 3}) {
+        rsa = RSA_new_nid_postfix();
+        progressCalls.clear();
+        progressStop = stop;
+        Require(RSA_generate_key_ex_nid_postfix(rsa, 512, exponent, &callback) == 0);
+        RequireErrors({RsaBignumFailure});
+        Require(progressCalls.back().stage == stop);
+        for (const ProgressCall call : progressCalls) Require(call.stage != 3 || stop == 3);
+        RSA_free_nid_postfix(rsa);
+    }
+    progressStop = -1;
+
+    ProgressCallback old {1, &progressCalls, reinterpret_cast<void*>(RecordOldProgress)};
+    rsa = RSA_new_nid_postfix();
+    progressCalls.clear();
+    Require(RSA_generate_key_ex_nid_postfix(rsa, 512, exponent, &old) == 1);
+    RequireProgressSequence(12);
+    RSA_free_nid_postfix(rsa);
+
+    ProgressCallback silent {1, nullptr, nullptr};
+    rsa = RSA_new_nid_postfix();
+    Require(RSA_generate_key_ex_nid_postfix(rsa, 512, exponent, &silent) == 1);
+    RequireConsistentKey(rsa, 65537, 512);
+    RSA_free_nid_postfix(rsa);
+
+    ProgressCallback unknown {3, nullptr, reinterpret_cast<void*>(RecordNewProgress)};
+    rsa = RSA_new_nid_postfix();
+    progressCalls.clear();
+    Require(RSA_generate_key_ex_nid_postfix(rsa, 512, exponent, &unknown) == 0);
+    RequireErrors({RsaBignumFailure});
+    Require(progressCalls.empty());
+    RSA_free_nid_postfix(rsa);
+
+    ProgressCallback missing {2, nullptr, nullptr};
+    rsa = RSA_new_nid_postfix();
+    RequireFault([&] { RSA_generate_key_ex_nid_postfix(rsa, 512, exponent, &missing); }, "RSA_generate_key_ex");
+    RequireFault([&] { RSA_generate_key_ex_nid_postfix(rsa, 512, exponent, reinterpret_cast<void*>(std::uintptr_t{0x10})); },
+        "RSA_generate_key_ex");
+    RSA_free_nid_postfix(rsa);
+    BN_free_nid_postfix(exponent);
+    BN_free_nid_postfix(reinterpret_cast<Bignum*>(three));
 }
 
 static void TestGenerateKeyGuestPointers() {
@@ -1322,6 +1446,7 @@ int main() {
     TestVerifyAnyObject();
     TestVerifyBer();
     TestGenerateKey();
+    TestGenerateKeyProgress();
     TestGenerateKeyGuestPointers();
     TestPublicKeyInfoGuestPointers();
     std::puts("libSceLibreSsl RSA tests passed");

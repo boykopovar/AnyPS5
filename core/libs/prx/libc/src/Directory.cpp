@@ -4,6 +4,7 @@
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/FilesystemError.hpp"
+#include "prx/libc/include/GuestFileName.hpp"
 #include "prx/libc/include/AppArchive.hpp"
 #include <dirent.h>
 #include <unistd.h>
@@ -16,6 +17,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <unordered_map>
 #include <vector>
@@ -158,7 +160,7 @@ bool ReadNative(NativeDirectory* native, std::filesystem::path& component, std::
     }
     component = fileName;
     const auto utf8 = component.u8string();
-    name.assign(utf8.begin(), utf8.end());
+    name = GuestFileName::FromHost(std::string(utf8.begin(), utf8.end()));
     inode = fileId != 0 ? WindowsFileNumber_nid_no_patch(fileId) : StableFileNumber(native->seed, fileName);
     return true;
 }
@@ -181,6 +183,7 @@ bool ReadNative(NativeDirectory* native, std::filesystem::path& component, std::
 struct Directory {
     NativeDirectory* native = nullptr;
     std::filesystem::path path;
+    std::optional<bool> followLinks;
     GuestDirectoryEntry entry{};
     std::vector<GuestDirectoryEntry> entries;
     std::vector<GuestDirectoryEntry> pending;
@@ -295,9 +298,20 @@ bool ReadDirectoryEntryName(const GuestDirectoryEntry* const* pointer, std::stri
     }
     return false;
 }
-std::uint8_t DirectoryType(const std::filesystem::path& path) {
+std::uint8_t DirectoryType(Directory& directory, const std::filesystem::path& component) {
+    const auto path = directory.path / component;
     std::error_code error;
-    switch (std::filesystem::symlink_status(path, error).type()) {
+    auto status = std::filesystem::symlink_status(path, error);
+#ifndef _WIN32
+    if (std::filesystem::is_symlink(status)) {
+        if (!directory.followLinks) directory.followLinks = InsideApp0_nid_no_patch(directory.path);
+        if (*directory.followLinks) {
+            const auto target = std::filesystem::status(path, error);
+            if (std::filesystem::is_directory(target) || std::filesystem::is_regular_file(target)) status = target;
+        }
+    }
+#endif
+    switch (status.type()) {
     case std::filesystem::file_type::regular: return 8;
     case std::filesystem::file_type::directory: return 4;
     case std::filesystem::file_type::symlink: return 10;
@@ -311,34 +325,35 @@ std::uint8_t DirectoryType(const std::filesystem::path& path) {
 GuestDirectoryEntry* ReadEntry(Directory& directory, int skip) {
     const int savedError = errno;
     if (directory.descriptorDirectory) {
-        if (directory.pendingCursor >= directory.pending.size()) {
-            directory.pending.clear();
-            directory.pendingCursor = 0;
-            std::array<char, sizeof(GuestDirectoryEntry)> bytes{};
-            const int read = directory.readDescriptor(directory.descriptor, bytes.data(), static_cast<int>(bytes.size()));
-            if (read < 0) {
-                errno = static_cast<int>(static_cast<std::uint32_t>(read) & 0xffffu);
-                return nullptr;
+        for (;;) {
+            if (directory.pendingCursor >= directory.pending.size()) {
+                directory.pending.clear();
+                directory.pendingCursor = 0;
+                std::array<char, sizeof(GuestDirectoryEntry)> bytes{};
+                const int read = directory.readDescriptor(directory.descriptor, bytes.data(), static_cast<int>(bytes.size()));
+                if (read < 0) {
+                    errno = static_cast<int>(static_cast<std::uint32_t>(read) & 0xffffu);
+                    return nullptr;
+                }
+                if (read == 0) { errno = savedError; return nullptr; }
+                for (int offset = 0; offset < read;) {
+                    if (read - offset < 12) { errno = 5; return nullptr; }
+                    GuestDirectoryEntry entry{};
+                    std::uint16_t recordLength = 0;
+                    std::memcpy(&recordLength, bytes.data() + offset + 4, sizeof(recordLength));
+                    if (recordLength < 12 || offset + recordLength > read || recordLength > sizeof(entry)) { errno = 5; return nullptr; }
+                    std::memcpy(&entry, bytes.data() + offset, recordLength);
+                    directory.pending.push_back(entry);
+                    offset += recordLength;
+                }
             }
-            if (read == 0) { errno = savedError; return nullptr; }
-            for (int offset = 0; offset < read;) {
-                GuestDirectoryEntry entry{};
-                std::uint16_t recordLength = 0;
-                std::memcpy(&recordLength, bytes.data() + offset + 4, sizeof(recordLength));
-                if (recordLength < 12 || offset + recordLength > read || recordLength > sizeof(entry)) { errno = 5; return nullptr; }
-                std::memcpy(&entry, bytes.data() + offset, recordLength);
-                directory.pending.push_back(entry);
-                offset += recordLength;
+            while (directory.pendingCursor < directory.pending.size()) {
+                directory.entry = directory.pending[directory.pendingCursor++];
+                if (directory.entry.fileNumber == 0 && skip) continue;
+                errno = savedError;
+                return &directory.entry;
             }
         }
-        while (directory.pendingCursor < directory.pending.size()) {
-            directory.entry = directory.pending[directory.pendingCursor++];
-            if (directory.entry.fileNumber == 0 && skip) continue;
-            errno = savedError;
-            return &directory.entry;
-        }
-        errno = savedError;
-        return nullptr;
     }
     if (directory.indexed) {
         while (directory.cursor < directory.entries.size()) {
@@ -369,7 +384,7 @@ GuestDirectoryEntry* ReadEntry(Directory& directory, int skip) {
             directory.entry.fileNumber = static_cast<std::uint32_t>(inode);
             directory.entry.recordLength = static_cast<std::uint16_t>(8 + ((length + 1 + 3) & ~3));
             directory.entry.nameLength = static_cast<std::uint8_t>(length);
-            directory.entry.type = DirectoryType(directory.path / component);
+            directory.entry.type = DirectoryType(directory, component);
             std::memcpy(directory.entry.name, name.c_str(), length + 1);
             errno = savedError;
             return &directory.entry;
@@ -392,6 +407,7 @@ GuestDirectoryEntry MakeEntry(const std::string& name, std::uint64_t inode, std:
 
 void OpenIndexed(Directory& directory) {
     directory.indexed = true;
+    directory.followLinks.reset();
     std::vector<std::string> names;
     const auto archiveOnly = AppArchiveOnly_nid_no_patch(directory.path);
     if (!archiveOnly) {
@@ -407,7 +423,7 @@ void OpenIndexed(Directory& directory) {
                 break;
             }
             names.push_back(name);
-            directory.entries.push_back(MakeEntry(name, inode, DirectoryType(directory.path / component)));
+            directory.entries.push_back(MakeEntry(name, inode, DirectoryType(directory, component)));
         }
         CloseNative(directory.native);
         directory.native = nullptr;
@@ -669,7 +685,7 @@ std::int64_t APS5_VABI telldir_nid_postfix(void* handle) {
     if (directory->closed) { errno = 9; return -1; }
     if (directory->descriptorDirectory) {
         const auto position = directory->seekDescriptor(directory->descriptor, 0, 1);
-        if (position < 0) return position;
+        if (position < 0) return -1;
         const auto unread = directory->pending.size() - directory->pendingCursor;
         return position >= static_cast<std::int64_t>(unread) ? position - static_cast<std::int64_t>(unread) : 0;
     }

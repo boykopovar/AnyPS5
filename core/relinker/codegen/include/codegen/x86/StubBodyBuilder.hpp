@@ -3,7 +3,7 @@
 
 #include <codegen/CodegenTypes.hpp>
 #include <codegen/x86/Amd64OnlySubstitutionTypes.hpp>
-#include <domain/Types.hpp>
+#include <domain/AddressTypes.hpp>
 #include <array>
 #include <cstddef>
 #include <cstdint>

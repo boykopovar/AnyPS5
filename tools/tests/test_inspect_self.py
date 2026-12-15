@@ -124,6 +124,19 @@ class Tests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(json.loads(out)["magic"], 0xEEF51454)
 
+    def test_closed_output_pipe_keeps_the_exit_status_without_a_traceback(self):
+        source = self.root / "closed.self"
+        source.write_bytes(self.fixture())
+        read_fd, write_fd = os.pipe()
+        os.close(read_fd)
+        try:
+            result = subprocess.run([sys.executable, str(TOOLS / SCRIPT), str(source)],
+                                    stdout=write_fd, stderr=subprocess.PIPE)
+        finally:
+            os.close(write_fd)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stderr, b"")
+
     def test_reports_unknown_magic_and_short_file(self):
         source = self.root / "x.self"
         data = self.fixture()
@@ -136,6 +149,16 @@ class Tests(unittest.TestCase):
         code, out, err = self.run_main(source)
         self.assertEqual((code, out), (2, ""))
         self.assertIn("smaller than the SELF header area", err)
+
+    def test_format_errors_name_the_input(self):
+        source = self.root / "bad.self"
+        source.write_bytes(bytes(0x500))
+        result = self.run_tool(source)
+        self.assertEqual(result.returncode, 2)
+        self.assertEqual(result.stdout, "")
+        self.assertIn("not a SELF container", result.stderr)
+        self.assertIn(str(source), result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
 
     def test_missing_input_is_reported_as_usage_error(self):
         code, out, err = self.run_main(self.root / "absent.self")

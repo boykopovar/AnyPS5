@@ -178,11 +178,9 @@ void APS5_VABI __cxa_vec_dtor_nid_postfix(void* array, std::size_t count, std::s
     if (!destroy) return;
     RequireExecutable(destroy, "__cxa_vec_dtor: invalid destructor callback");
     const CheckedArrayWrite writeGuard(array, count, size);
-    bool unwinding = LibcException::globals.uncaught != 0;
     try {
         while (count) destroy(static_cast<unsigned char*>(array) + --count * size);
     } catch (...) {
-        if (unwinding) LibcException::Terminate();
         __cxa_vec_cleanup_nid_postfix(array, count, size, destroy);
 
         throw;

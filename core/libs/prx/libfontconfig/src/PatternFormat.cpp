@@ -127,7 +127,11 @@
 #include "FontconfigData.hpp"
 
 #include <algorithm>
+#include <array>
+#include <bit>
+#include <charconv>
 #include <cstdarg>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -145,12 +149,21 @@ using PatternOwner = std::unique_ptr<FcPattern, decltype([](FcPattern* p) { FcPa
 
 struct FcStrBuf {
     std::vector<FcChar8> storage;
-    FcChar8* buf = nullptr;
+    FcChar8 inlineStorage[256];
+    FcChar8* buf = inlineStorage;
     int len = 0;
+    int capacity = static_cast<int>(sizeof(inlineStorage));
     bool failed = false;
 };
 
-void FcStrBufInit(FcStrBuf*, FcChar8*, int) {}
+void FcStrBufInit(FcStrBuf* buf, FcChar8* init, int size) {
+    if (init && size > 0) {
+        buf->buf = init;
+        buf->len = 0;
+        buf->capacity = size;
+        buf->failed = false;
+    }
+}
 void FcStrBufDestroy(FcStrBuf*) {}
 
 FcBool FcStrBufData(FcStrBuf* buf, const FcChar8* data, int length) {
@@ -158,21 +171,42 @@ FcBool FcStrBufData(FcStrBuf* buf, const FcChar8* data, int length) {
         buf->failed = true;
         return FcFalse;
     }
-    try {
-        buf->storage.resize(buf->len + length);
-    } catch (const std::bad_alloc&) {
+    const int needed = buf->len + length;
+    if (needed > buf->capacity) {
+        const std::size_t doubled = static_cast<std::size_t>(buf->capacity) * 2;
+        const std::size_t maxCap = static_cast<std::size_t>(std::numeric_limits<int>::max());
+        const int newCap = static_cast<int>(std::min(maxCap, std::max(static_cast<std::size_t>(needed), doubled)));
+        const FcChar8* prevBuf = buf->buf;
+        const bool wasExternal = (prevBuf != buf->storage.data());
+        try {
+            buf->storage.resize(static_cast<std::size_t>(newCap));
+        } catch (const std::bad_alloc&) {
+            buf->failed = true;
+            return FcFalse;
+        }
+        if (wasExternal && buf->len > 0) {
+            std::memcpy(buf->storage.data(), prevBuf, static_cast<std::size_t>(buf->len));
+        }
+        buf->buf = buf->storage.data();
+        buf->capacity = newCap;
+    }
+    if (length) std::memcpy(buf->buf + buf->len, data, static_cast<std::size_t>(length));
+    buf->len = needed;
+    return FcTrue;
+}
+
+FcBool FcStrBufSpan(FcStrBuf* buf, const char* data, std::size_t length) {
+    if (buf->len < 0 || length > static_cast<std::size_t>((std::numeric_limits<int>::max)() - buf->len)) {
         buf->failed = true;
         return FcFalse;
     }
-    if (length) std::memcpy(buf->storage.data() + buf->len, data, length);
-    buf->len += length;
-    buf->buf = buf->storage.data();
-    return FcTrue;
+    return FcStrBufData(buf, reinterpret_cast<const FcChar8*>(data), static_cast<int>(length));
 }
 
 FcBool FcStrBufChar(FcStrBuf* buf, FcChar8 value) { return FcStrBufData(buf, &value, 1); }
 FcBool FcStrBufString(FcStrBuf* buf, const FcChar8* text) {
-    return FcStrBufData(buf, text, std::strlen(reinterpret_cast<const char*>(text)));
+    const auto* cursor = reinterpret_cast<const char*>(text);
+    return FcStrBufSpan(buf, cursor, std::strlen(cursor));
 }
 
 FcChar8* FcStrBufDone(FcStrBuf* buf) {
@@ -220,25 +254,56 @@ FcBool AddFormatValue(FcPattern* pat, const char* name, FcValue value) {
 }
 
 FcBool UnparseString(FcStrBuf* buf, const FcChar8* text, const char* escape) {
-    while (const auto c = *text++) {
-        if (escape && std::strchr(escape, c)) FcStrBufChar(buf, escape[0]);
-        FcStrBufChar(buf, c);
+    const auto* cursor = reinterpret_cast<const char*>(text);
+    if (!escape || !escape[0]) {
+        return FcStrBufSpan(buf, cursor, std::strlen(cursor));
+    }
+    bool escapeMap[256]{};
+    for (const auto* p = reinterpret_cast<const unsigned char*>(escape); *p; ++p) escapeMap[*p] = true;
+    const char escapePrefix = escape[0];
+    const char* spanStart = cursor;
+    while (const auto c = static_cast<unsigned char>(*cursor)) {
+        if (escapeMap[c]) {
+            if (cursor > spanStart) {
+                if (!FcStrBufSpan(buf, spanStart, static_cast<std::size_t>(cursor - spanStart)))
+                    return FcFalse;
+            }
+            const FcChar8 pair[2] = {static_cast<FcChar8>(escapePrefix), static_cast<FcChar8>(c)};
+            if (!FcStrBufData(buf, pair, 2)) return FcFalse;
+            ++cursor;
+            spanStart = cursor;
+            continue;
+        }
+        ++cursor;
+    }
+    if (cursor > spanStart) {
+        if (!FcStrBufSpan(buf, spanStart, static_cast<std::size_t>(cursor - spanStart)))
+            return FcFalse;
     }
     return !buf->failed;
 }
 
 FcBool UnparseValue(FcStrBuf* buf, FcValue value, const char* escape) {
     char temp[1024];
+    int formattedLength = -1;
     switch (value.type) {
     case FcTypeUnknown:
     case FcTypeVoid:
     case FcTypeFTFace: return FcTrue;
     case FcTypeString: return UnparseString(buf, value.u.s, escape);
-    case FcTypeInteger: std::snprintf(temp, sizeof(temp), "%d", value.u.i); break;
-    case FcTypeDouble: std::snprintf(temp, sizeof(temp), "%g", value.u.d); break;
-    case FcTypeBool: std::snprintf(temp, sizeof(temp), "%s", value.u.b == 1 ? "True" : value.u.b == 0 ? "False" : "DontCare"); break;
+    case FcTypeInteger: {
+        const auto conv = std::to_chars(temp, temp + sizeof(temp), value.u.i);
+        return FcStrBufData(buf, reinterpret_cast<const FcChar8*>(temp), static_cast<int>(conv.ptr - temp));
+    }
+    case FcTypeDouble:
+        formattedLength = std::snprintf(temp, sizeof(temp), "%g", value.u.d);
+        break;
+    case FcTypeBool:
+        if (value.u.b == 1) return FcStrBufData(buf, reinterpret_cast<const FcChar8*>("True"), 4);
+        if (value.u.b == 0) return FcStrBufData(buf, reinterpret_cast<const FcChar8*>("False"), 5);
+        return FcStrBufData(buf, reinterpret_cast<const FcChar8*>("DontCare"), 8);
     case FcTypeMatrix:
-        std::snprintf(temp, sizeof(temp), "%g %g %g %g", value.u.m->xx, value.u.m->xy, value.u.m->yx, value.u.m->yy);
+        formattedLength = std::snprintf(temp, sizeof(temp), "%g %g %g %g", value.u.m->xx, value.u.m->xy, value.u.m->yx, value.u.m->yy);
         break;
     case FcTypeLangSet: {
         bool first = true;
@@ -253,26 +318,34 @@ FcBool UnparseValue(FcStrBuf* buf, FcValue value, const char* escape) {
         std::uint32_t first = 0x7fffffff, last = first;
         auto number = [&](std::uint32_t n) {
             char hex[16];
-            std::snprintf(hex, sizeof(hex), "%x", n);
-            FcStrBufString(buf, reinterpret_cast<const FcChar8*>(hex));
+            const auto conv = std::to_chars(hex, hex + sizeof(hex), n, 16);
+            FcStrBufData(buf, reinterpret_cast<const FcChar8*>(hex), static_cast<int>(conv.ptr - hex));
         };
         for (const auto& [page, leaf] : value.u.c->leaves) {
-            for (unsigned i = 0; i < 256; ++i) {
-                if (!(leaf[i / 32] & (1u << (i % 32)))) continue;
-                const auto point = (static_cast<std::uint32_t>(page) << 8) + i;
-                if (point != last + 1) {
-                    if (last != first) { FcStrBufChar(buf, '-'); number(last); }
-                    if (last != 0x7fffffff) FcStrBufChar(buf, ' ');
-                    first = point;
-                    number(point);
+            const auto base = static_cast<std::uint32_t>(page) << 8;
+            for (unsigned wordIndex = 0; wordIndex < 8; ++wordIndex) {
+                std::uint32_t word = leaf[wordIndex];
+                while (word) {
+                    const unsigned bit = static_cast<unsigned>(std::countr_zero(word));
+                    word &= word - 1;
+                    const auto point = base + (wordIndex << 5) + bit;
+                    if (point != last + 1) {
+                        if (last != first) { FcStrBufChar(buf, '-'); number(last); }
+                        if (last != 0x7fffffff) FcStrBufChar(buf, ' ');
+                        first = point;
+                        number(point);
+                    }
+                    last = point;
                 }
-                last = point;
             }
         }
         if (last != first) { FcStrBufChar(buf, '-'); number(last); }
         return !buf->failed;
     }
     default: NotImplemented_nid_no_patch(__func__);
+    }
+    if (formattedLength >= 0 && static_cast<std::size_t>(formattedLength) < sizeof(temp)) {
+        return FcStrBufData(buf, reinterpret_cast<const FcChar8*>(temp), formattedLength);
     }
     return UnparseString(buf, reinterpret_cast<const FcChar8*>(temp), nullptr);
 }

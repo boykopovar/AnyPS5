@@ -282,13 +282,13 @@ int LibreSslAddedObjectShortNameNid_nid_no_patch(const char* name) {
     return found != byShortName.end() && *(*found)->shortName == key ? (*found)->object.nid : 0;
 }
 
-bool LibreSslHasAddedObjectName_nid_no_patch(const char* name, bool longName) {
+int LibreSslAddedObjectLongNameNid_nid_no_patch(const char* name) {
     std::lock_guard lock(mutex);
-    for (const auto& added : objects) {
-        const char* registered = longName ? added->object.longName : added->object.shortName;
-        if (registered && std::strcmp(registered, name) == 0) return true;
+    for (auto added = objects.rbegin(); added != objects.rend(); ++added) {
+        const char* registered = (*added)->object.longName;
+        if (registered && std::strcmp(registered, name) == 0) return (*added)->object.nid;
     }
-    return false;
+    return 0;
 }
 
 int APS5_VABI OBJ_create_nid_postfix(const char* oid, const char* shortName, const char* longName) {

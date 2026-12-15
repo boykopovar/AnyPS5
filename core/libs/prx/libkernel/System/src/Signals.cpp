@@ -6,6 +6,7 @@
 #include "prx/libc/include/JumpBuffer.hpp"
 #include "prx/libkernel/Equeue/Equeue.hpp"
 #include "prx/libkernel/Pthread/Posix/Common.hpp"
+#include "prx/libkernel/Pthread/include/Cancel.hpp"
 #include "prx/libkernel/Pthread/include/Pthread.hpp"
 #include "prx/libkernel/System/include/FaultSignals.hpp"
 #include "prx/libkernel/System/include/RaiseHold.hpp"
@@ -14,7 +15,6 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libkernel/System/include/GuestFpState.hpp"
 #include <algorithm>
-#include <array>
 #include <atomic>
 #include <chrono>
 #include <climits>
@@ -26,18 +26,20 @@
 #include <cstring>
 #include <deque>
 #include <mutex>
+#include <new>
 #include <optional>
 #include <stdexcept>
 #include <string>
 #include <thread>
 #include <unordered_map>
 #ifdef __APPLE__
-#include <new>
+#include <pthread/introspection.h>
 #include <typeinfo>
 #endif
 #ifndef _WIN32
 #include <cerrno>
 #include <fcntl.h>
+#include <sys/mman.h>
 #include <unistd.h>
 #endif
 
@@ -77,10 +79,34 @@ struct ThreadSignals {
     std::atomic<int> raised{0};
 };
 thread_local ThreadSignals* currentSignals = nullptr;
+ThreadSignals* CreateThreadSignals() {
+#ifdef _WIN32
+    return new ThreadSignals();
+#else
+    void* storage = ::mmap(nullptr, sizeof(ThreadSignals), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (storage == MAP_FAILED) throw std::bad_alloc();
+    return new (storage) ThreadSignals();
+#endif
+}
 ThreadSignals& CurrentSignals() {
-    if (currentSignals == nullptr) currentSignals = new ThreadSignals();
+    if (currentSignals == nullptr) currentSignals = CreateThreadSignals();
     return *currentSignals;
 }
+#ifdef __APPLE__
+void AllocateThreadLocals() {
+    __asm__ __volatile__("" : : "r"(&currentSignals) : "memory");
+}
+std::atomic<pthread_introspection_hook_t> previousThreadHook{nullptr};
+void OnThreadEvent(unsigned int event, pthread_t thread, void* address, std::size_t size) {
+    if (event == PTHREAD_INTROSPECTION_THREAD_START) AllocateThreadLocals();
+    if (const auto previous = previousThreadHook.load()) previous(event, thread, address, size);
+}
+[[maybe_unused]] const bool threadHookInstalled = [] {
+    AllocateThreadLocals();
+    previousThreadHook.store(pthread_introspection_hook_install(OnThreadEvent));
+    return true;
+}();
+#endif
 constexpr std::uint64_t HoldCount = 0xffffffffu;
 thread_local std::uint32_t holdReleases[MaxSignal + 1]{};
 static_assert(std::atomic<std::uint32_t>::is_always_lock_free);
@@ -94,6 +120,7 @@ constexpr int GuestEio = 5;
 constexpr int GuestEagain = 35;
 constexpr int GuestErange = 34;
 constexpr std::int32_t GuestSiUser = 0x10001;
+constexpr std::int32_t GuestSiQueue = 0x10002;
 constexpr std::int32_t GuestSiTimer = 0x10003;
 constexpr std::int32_t GuestSiAsyncio = 0x10004;
 constexpr std::int32_t GuestSiKernel = 0x10006;
@@ -146,7 +173,7 @@ bool SignalBlocked(ThreadSignals& self, int guest) {
     if (guest < 1 || guest > MaxSignal) return false;
     return (self.blocked[SignalWord(guest)].load() & SignalBit(guest)) != 0 || HeldByHandler(self, guest);
 }
-bool SignalBlocked(int guest) { return SignalBlocked(CurrentSignals(), guest); }
+bool SignalBlocked(int guest) { return currentSignals != nullptr && SignalBlocked(*currentSignals, guest); }
 // Delivers a raise HoldRaisedException or HoldBlockedDelivery held for this thread once its mask no
 // longer blocks the signal: after a mask change, sigsuspend and the end of a handler whose mask held it.
 bool DeliverHeldRaise(ThreadSignals& self) {
@@ -197,7 +224,7 @@ GuestSiginfo SiginfoOf(int guest, const QueuedSignal& entry) {
     info.signo = guest;
     info.code = entry.code;
     info.pid = info.code == GuestSiKernel || info.code == GuestSiTimer || info.code == GuestSiAsyncio ? 0 : getpid_nid_postfix();
-    if (info.code == GuestSiAsyncio) info.value = entry.value;
+    if (info.code == GuestSiAsyncio || info.code == GuestSiQueue) info.value = entry.value;
     if (info.code == GuestSiTimer) {
         info.error = entry.error;
         info.value = entry.value;
@@ -226,6 +253,7 @@ struct PendingSignals {
 };
 
 constexpr std::size_t MaxQueuedPerSignal = 1024;
+constexpr std::size_t MaxSigqueuePending = 128;
 
 PendingSignals& Pending() {
     static auto* state = new PendingSignals();
@@ -256,6 +284,17 @@ void RunWakeRelay(int reader) {
     }
 }
 
+struct RelaySignalMask {
+    sigset_t creator{};
+    RelaySignalMask() {
+        sigset_t blocked;
+        sigemptyset(&blocked);
+        for (const int asynchronous : {SIGINT, SIGPIPE, SIGTERM}) sigaddset(&blocked, asynchronous);
+        pthread_sigmask(SIG_BLOCK, &blocked, &creator);
+    }
+    ~RelaySignalMask() { pthread_sigmask(SIG_SETMASK, &creator, nullptr); }
+};
+
 void EnsureWakeRelay() {
     auto& pending = Pending();
     if (pending.wakeWriter.load(std::memory_order_acquire) >= 0) return;
@@ -267,7 +306,10 @@ void EnsureWakeRelay() {
         ::close(ends[1]);
         throw std::runtime_error("signal: configuring the wake pipe failed with errno " + std::to_string(failure));
     }
-    Libc::StartHostThread(RunWakeRelay, ends[0]).detach();
+    {
+        const RelaySignalMask inherited;
+        Libc::StartHostThread(RunWakeRelay, ends[0]).detach();
+    }
     pending.wakeWriter.store(ends[1], std::memory_order_release);
 }
 
@@ -281,22 +323,31 @@ void WakeFromHandler(int guest) {
 }
 #endif
 
-void MarkPending(int guest, std::int32_t code) {
+bool MarkPending(int guest, std::int32_t code, std::int64_t value = 0) {
     auto& pending = Pending();
     {
         // under the same lock the waits check the set with: without it a signal raised
         // between the check and the wait is lost and the wait never returns
         std::lock_guard lock(pending.lock);
+        if (code == GuestSiQueue) {
+            std::size_t count = 0;
+            for (const auto& entries : pending.queued) count += entries.size();
+            for (const auto& counted : pending.lwp) count += counted.load(std::memory_order_relaxed);
+            if (count >= MaxSigqueuePending) return false;
+        }
         if (code == GuestSiLwp) {
             NotePendingLwp(guest);
         } else {
             auto& queued = pending.queued[guest];
             const bool merged = code == GuestSiKernel && std::find_if(queued.begin(), queued.end(), [](const QueuedSignal& entry) { return entry.code == GuestSiKernel; }) != queued.end();
-            if (!merged && queued.size() + pending.lwp[guest].load(std::memory_order_relaxed) < MaxQueuedPerSignal) queued.push_back(QueuedSignal{code});
+            const bool full = queued.size() + pending.lwp[guest].load(std::memory_order_relaxed) >= MaxQueuedPerSignal;
+            if (full && code == GuestSiQueue) return false;
+            if (!merged && !full) queued.push_back(QueuedSignal{code, -1, value});
             pending.words[SignalWord(guest)].fetch_or(SignalBit(guest), std::memory_order_relaxed);
         }
     }
     pending.changed.NotifyAll();
+    return true;
 }
 
 void ClearPendingBitIfDrainedLocked(int guest) {
@@ -481,6 +532,9 @@ std::optional<GuestSignalSet> RunHandler(int guest, GuestHandler handler, int fl
     for (int word = 0; word < 4; ++word) interrupted.bits[word] = returnMask != nullptr ? returnMask->bits[word] : BlockedWord(self, word);
     UserUcontext context{};
     const InfoReturn returned = HoldDuring(guest, flags, [&] {
+#ifndef _WIN32
+        const TimedWait::SuspendSafeWaitHidden hidden;
+#endif
         if ((flags & SaSiginfo) != 0) return RunInfoHandler(guest, handler, entry, interrupted, context);
         {
             const GuestFpState::Scope guestFp;
@@ -548,6 +602,9 @@ bool Install(int guest, const GuestSigaction& action) {
         static_cast<void>(CurrentSignals());
     }
 #endif
+#ifdef __linux__
+    if (hostHandler == Dispatch && native == SIGSEGV) InstallPastObjectDelivery();
+#endif
     if (std::signal(native, hostHandler) == SIG_ERR) {
         handlers[guest].store(previous);
         return false;
@@ -565,10 +622,14 @@ void SettleReset(int guest) {
     dispositions[guest].flags &= ~SaSiginfo;
 }
 
-GuestSigaction Disposition(int guest) {
-    std::lock_guard lock(registration);
+GuestSigaction DispositionLocked(int guest) {
     SettleReset(guest);
     return dispositions[guest];
+}
+
+GuestSigaction Disposition(int guest) {
+    std::lock_guard lock(registration);
+    return DispositionLocked(guest);
 }
 
 bool CaughtByGuest(int guest) {
@@ -577,10 +638,6 @@ bool CaughtByGuest(int guest) {
 
 bool IsTimerSignal(int guest) { return guest == GuestSigalrm || guest == GuestSigvtalrm || guest == GuestSigprof; }
 const char* TimerSignalName(int guest) { return guest == GuestSigalrm ? "SIGALRM" : guest == GuestSigvtalrm ? "SIGVTALRM" : "SIGPROF"; }
-
-bool TerminatesWithoutHandler(int guest) {
-    return IsTimerSignal(guest) && Disposition(guest).handler == 0;
-}
 
 [[noreturn]] void TerminateByTimerSignal(int guest, const std::string& cause) {
     std::fprintf(stderr, "%s: %s with the default disposition; the process terminates\n", TimerSignalName(guest), cause.c_str());
@@ -592,13 +649,13 @@ bool TerminatesWithoutHandler(int guest) {
     TerminateByTimerSignal(GuestSigalrm, cause);
 }
 
-bool Deliverable(int guest) {
-    return NativeSignal(guest) != 0 || CaughtByGuest(guest) || TerminatesWithoutHandler(guest);
+bool Deliverable(int guest, const GuestSigaction& action) {
+    return NativeSignal(guest) != 0 || action.handler > 1 || (IsTimerSignal(guest) && action.handler == 0);
 }
 
-bool TakePendingUnblocked(const std::array<bool, MaxSignal + 1>& deliverable, int* guest, QueuedSignal* taken) {
+bool TakePendingUnblockedLocked(int* guest, QueuedSignal* taken) {
     for (int candidate = 1; candidate <= MaxSignal; ++candidate) {
-        if (!deliverable[candidate] || SignalBlocked(candidate)) continue;
+        if (SignalBlocked(candidate) || !Deliverable(candidate, DispositionLocked(candidate))) continue;
         if (!TakePendingLocked(candidate, taken)) continue;
         *guest = candidate;
         return true;
@@ -629,7 +686,7 @@ bool DeliverUnblockedPending() {
     bool caught = false;
     for (int guest = 1; guest <= MaxSignal; ++guest) {
         QueuedSignal entry{};
-        while (!SignalBlocked(guest) && Deliverable(guest) && TakePending(guest, &entry)) {
+        while (!SignalBlocked(guest) && Deliverable(guest, Disposition(guest)) && TakePending(guest, &entry)) {
             if (DeliverPendingSignal(guest, entry)) caught = true;
         }
     }
@@ -647,14 +704,15 @@ int WaitForPendingInSet(const GuestSignalSet& set, bool waitForever, const Kerne
     auto& pending = Pending();
     std::unique_lock lock(pending.lock);
     const std::optional<std::uint64_t> deadline = waitForever ? std::nullopt : SignalWaitDeadline(*timeout);
+    bool timedOut = false;
     for (;;) {
         if (PendingInSet(set, guest, taken)) return 0;
-        if (!deadline) {
-            pending.changed.Wait(lock);
-            continue;
+        if (ThreadCancel::Requested()) {
+            lock.unlock();
+            ThreadCancel::Check();
         }
-        if (pending.changed.WaitUntil(lock, *deadline)) continue;
-        return PendingInSet(set, guest, taken) ? 0 : GuestEagain;
+        if (timedOut) return GuestEagain;
+        timedOut = !ThreadCancel::Wait(pending.changed, lock, deadline);
     }
 }
 
@@ -666,14 +724,14 @@ bool FillSiginfo(GuestSiginfo* info, int guest, const QueuedSignal& entry) {
 void WaitForDeliverableSignal(const GuestSignalSet* returnMask = nullptr, std::optional<GuestSignalSet>* contextMask = nullptr) {
     auto& pending = Pending();
     for (;;) {
-        std::array<bool, MaxSignal + 1> deliverable{};
-        for (int candidate = 1; candidate <= MaxSignal; ++candidate)
-            deliverable[candidate] = !SignalBlocked(candidate) && Deliverable(candidate);
         int guest = 0;
         QueuedSignal entry{};
         {
+            std::unique_lock registered(registration);
             std::unique_lock lock(pending.lock);
-            if (!TakePendingUnblocked(deliverable, &guest, &entry)) {
+            const bool taken = TakePendingUnblockedLocked(&guest, &entry);
+            registered.unlock();
+            if (!taken) {
                 pending.changed.Wait(lock);
                 continue;
             }
@@ -1235,7 +1293,7 @@ int ChangeHold(int how, int guest) {
 }
 
 extern "C" {
-static int RaiseWithCode(int guest, std::int32_t code);
+static int RaiseWithCode(int guest, std::int32_t code, std::int64_t value = 0);
 }
 
 void RaiseBrokenPipeSignal_nid_no_patch() {
@@ -1244,6 +1302,10 @@ void RaiseBrokenPipeSignal_nid_no_patch() {
 
 bool SiginfoFaultHandlerInstalled(int guest) {
     return guest >= 1 && guest <= MaxSignal && siginfoHandlers[guest].load() > 1 && !SignalBlocked(guest);
+}
+
+bool PlainFaultHandlerInstalled(int guest) {
+    return guest >= 1 && guest <= MaxSignal && reinterpret_cast<std::uintptr_t>(handlers[guest].load()) > 1 && !SignalBlocked(guest);
 }
 
 void RunSiginfoFaultHandler(int guest, std::int32_t code, std::uintptr_t address, std::uint32_t trap, void* ucontext) {
@@ -1288,12 +1350,7 @@ GuestHandler APS5_VABI signal_nid_postfix(int guest, GuestHandler handler) {
     DiscardPendingIfIgnored(guest, action);
     return previous;
 }
-int APS5_VABI sigaction_nid_postfix(int guest, const GuestSigaction* action, GuestSigaction* previous) {
-    GuestSigaction requested{};
-    if (action != nullptr) {
-        if (!GuestCopyIn_nid_no_patch(&requested, action, sizeof(requested))) { *__error_nid_postfix() = 14; return -1; }
-        action = &requested;
-    }
+static int ChangeDisposition(int guest, const GuestSigaction* action, GuestSigaction* previous) {
     if (guest < 1 || guest > MaxSignal) { *__error_nid_postfix() = 22; return -1; }
     if (action && action->handler > 1 && (action->flags & ~SaDefinedFlags) != 0) { *__error_nid_postfix() = 22; return -1; }
     if (action && (guest == GuestSigkill || guest == GuestSigstop) && action->handler != 0) { *__error_nid_postfix() = 22; return -1; }
@@ -1305,20 +1362,31 @@ int APS5_VABI sigaction_nid_postfix(int guest, const GuestSigaction* action, Gue
         dispositions[guest] = *action;
         DiscardPendingIfIgnored(guest, *action);
     }
+    if (previous) *previous = old;
+    return 0;
+}
+int APS5_VABI sigaction_nid_postfix(int guest, const GuestSigaction* action, GuestSigaction* previous) {
+    GuestSigaction requested{};
+    if (action != nullptr) {
+        if (!GuestCopyIn_nid_no_patch(&requested, action, sizeof(requested))) { *__error_nid_postfix() = 14; return -1; }
+        action = &requested;
+    }
+    GuestSigaction old{};
+    if (ChangeDisposition(guest, action, &old) != 0) return -1;
     if (previous && !GuestCopyOut_nid_no_patch(previous, &old, sizeof(old))) { *__error_nid_postfix() = 14; return -1; }
     return 0;
 }
 int APS5_VABI _sigaction_nid_postfix(int guest, const GuestSigaction* action, GuestSigaction* previous) {
     return sigaction_nid_postfix(guest, action, previous);
 }
-static int RaiseWithCode(int guest, std::int32_t code) {
+static int RaiseWithCode(int guest, std::int32_t code, std::int64_t value) {
     if (guest == 0) return 0;
     if (guest < 1 || guest > MaxSignal) { *__error_nid_postfix() = 22; return -1; }
     const GuestSigaction action = Disposition(guest);
     KqueueSignalSent(guest);
     if (action.handler == 1 || (action.handler == 0 && guest != GuestSigcont && IgnoredByDefault(guest))) return 0;
     if (SignalBlocked(guest)) {
-        MarkPending(guest, code);
+        if (!MarkPending(guest, code, value)) { *__error_nid_postfix() = GuestEagain; return -1; }
         return 0;
     }
     if (action.handler == 0 && IgnoredByDefault(guest)) return 0;
@@ -1330,7 +1398,7 @@ static int RaiseWithCode(int guest, std::int32_t code) {
         return 0;
     }
     if (!CaughtByGuest(guest)) { *__error_nid_postfix() = 22; return -1; }
-    DeliverPendingSignal(guest, QueuedSignal{code});
+    DeliverPendingSignal(guest, QueuedSignal{code, -1, value});
     DeliverUnblockedPending();
     return 0;
 }
@@ -1343,6 +1411,14 @@ int APS5_VABI kill_nid_postfix(int pid, int guest) {
     if (pid != self && pid != 0 && pid != -self) { *__error_nid_postfix() = 3; return -1; }
     if (guest == 0) return 0;
     return RaiseWithCode(guest, GuestSiUser);
+}
+int APS5_VABI GuestSigqueue_nid_no_patch(int pid, int guest, void* value) {
+    if (guest < 0 || guest > MaxSignal || pid <= 0) { *__error_nid_postfix() = 22; return -1; }
+    if (pid != getpid_nid_postfix()) { *__error_nid_postfix() = 3; return -1; }
+    return RaiseWithCode(guest, GuestSiQueue, static_cast<std::int64_t>(reinterpret_cast<std::uintptr_t>(value)));
+}
+int APS5_VABI sigqueue_nid_disambig1_nid_postfix(int pid, int guest, void* value) {
+    return GuestSigqueue_nid_no_patch(pid, guest, value);
 }
 int APS5_VABI killpg_nid_postfix(int pgrp, int guest) {
     if (pgrp == 1) { *__error_nid_postfix() = 3; return -1; }
@@ -1397,8 +1473,8 @@ int APS5_VABI sigrelse_nid_postfix(int guest) {
 }
 
 int APS5_VABI sigignore_nid_postfix(int guest) {
-    const auto ignore = reinterpret_cast<GuestHandler>(static_cast<std::uintptr_t>(1));
-    return signal_nid_postfix(guest, ignore) == reinterpret_cast<GuestHandler>(static_cast<std::uintptr_t>(-1)) ? -1 : 0;
+    const GuestSigaction ignore{1, 0, {}};
+    return ChangeDisposition(guest, &ignore, nullptr);
 }
 
 int APS5_VABI pthread_sigmask_nid_postfix(int how, const GuestSignalSet* set, GuestSignalSet* previousSet) {
@@ -1409,6 +1485,7 @@ int APS5_VABI pthread_sigmask_nid_postfix(int how, const GuestSignalSet* set, Gu
 }
 
 int APS5_VABI sigtimedwait_nid_postfix(const GuestSignalSet* set, void* info, const KernelTimespec* timeout) {
+    ThreadCancel::Check();
     if (set == nullptr) { *__error_nid_postfix() = 22; return -1; }
     GuestSignalSet requestedSet{};
     if (!GuestCopyIn_nid_no_patch(&requestedSet, set, sizeof(requestedSet))) { *__error_nid_postfix() = 14; return -1; }
@@ -1433,6 +1510,7 @@ int APS5_VABI sigtimedwait_nid_postfix(const GuestSignalSet* set, void* info, co
 }
 
 int APS5_VABI sigwaitinfo_nid_postfix(const GuestSignalSet* set, void* info) {
+    ThreadCancel::Check();
     if (set == nullptr) { *__error_nid_postfix() = 22; return -1; }
     GuestSignalSet requestedSet{};
     if (!GuestCopyIn_nid_no_patch(&requestedSet, set, sizeof(requestedSet))) { *__error_nid_postfix() = 14; return -1; }
@@ -1448,6 +1526,7 @@ int APS5_VABI sigwaitinfo_nid_postfix(const GuestSignalSet* set, void* info) {
 }
 
 int APS5_VABI sigwait_nid_postfix(const GuestSignalSet* set, int* received) {
+    ThreadCancel::Check();
     if (set == nullptr || received == nullptr) return 22;
     GuestSignalSet requestedSet{};
     const int saved = *__error_nid_postfix();
@@ -1480,7 +1559,7 @@ int APS5_VABI pause_nid_postfix(void) {
     return -1;
 }
 
-int APS5_VABI sigsuspend_nid_postfix(const GuestSignalSet* set) {
+static int SuspendWithMask(const GuestSignalSet* set) {
     GuestSignalSet requested{};
     if (set == nullptr || !GuestCopyIn_nid_no_patch(&requested, set, sizeof(requested))) {
         *__error_nid_postfix() = 14;
@@ -1511,8 +1590,13 @@ int APS5_VABI sigsuspend_nid_postfix(const GuestSignalSet* set) {
     return -1;
 }
 
+int APS5_VABI sigsuspend_nid_postfix(const GuestSignalSet* set) {
+    if (set == nullptr) GuestFault_nid_no_patch(__func__);
+    return SuspendWithMask(set);
+}
+
 int APS5_VABI _sigsuspend_nid_postfix(const GuestSignalSet* set) {
-    return sigsuspend_nid_postfix(set);
+    return SuspendWithMask(set);
 }
 
 constexpr std::uintptr_t GuestSigHold = 3;

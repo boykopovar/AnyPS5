@@ -95,6 +95,17 @@ class Tests(unittest.TestCase):
             "after": {"value": "1", "help": "Test new help"},
         }])
 
+    def test_multiline_probe_help_change(self):
+        a, b = self.root / "a", self.root / "b"
+        for path, detail in ((a, "old"), (b, "new")):
+            path.write_text(f"//Test FEATURE\n//\\n{detail}\nFEATURE:INTERNAL=1\n", encoding="utf-8")
+        result = self.run_tool(a, b)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["changed"], [{
+            "name": "FEATURE", "before": {"value": "1", "help": "Test FEATURE\nold"},
+            "after": {"value": "1", "help": "Test FEATURE\nnew"},
+        }])
+
     def test_variable_probe_change_is_reported(self):
         baseline, candidate = self.root / "baseline", self.root / "candidate"
         for cache, value in ((baseline, "1"), (candidate, "")):
@@ -142,6 +153,23 @@ class Tests(unittest.TestCase):
         data = json.loads(self.run_tool(a, b).stdout)
         self.assertEqual([c["name"] for c in data["added"]], ["B", "Y"])
         self.assertEqual([c["name"] for c in data["removed"]], ["A", "M", "Z"])
+
+
+    def test_closed_output_pipe_keeps_the_exit_status_without_a_traceback(self):
+        a, b = self.root / "a", self.root / "b"
+        a.write_text("//Test A\nA:INTERNAL=1\n", encoding="utf-8")
+        b.write_text("//Test A\nA:INTERNAL=2\n", encoding="utf-8")
+        for before, after, code in ((a, b, 1), (a, a, 0)):
+            with self.subTest(code=code):
+                read_fd, write_fd = os.pipe()
+                os.close(read_fd)
+                try:
+                    result = subprocess.run([sys.executable, str(TOOLS / SCRIPT), str(before), str(after)],
+                                            stdout=write_fd, stderr=subprocess.PIPE)
+                finally:
+                    os.close(write_fd)
+                self.assertEqual(result.returncode, code, result.stderr)
+                self.assertEqual(result.stderr, b"")
 
 
 if __name__ == "__main__":

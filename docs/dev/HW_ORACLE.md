@@ -128,7 +128,7 @@ python3 tools/hw-oracle/probe_catalog.py run --results-dir measurements --device
 python3 tools/hw-oracle/probe_catalog.py coverage --results-dir measurements --device-label rx-6750-xt
 ```
 
-`run` measures every default catalog entry; repeat `--probe ID` to select explicit entries. It does not overwrite an existing
+`run` measures the default entries for the target; repeat `--probe ID` to select explicit entries. It does not overwrite an existing
 measurement file. Reports include the hardware-oracle runtime and assembly target, the exact catalog digest, the
 input rows and output words, the payload size and SHA-256, and the user-supplied device label. The ordinary `run`
 command does not check the label against the physical GPU. The assembly target alone does not identify a GPU model or
@@ -226,7 +226,14 @@ measured here; a result that depends on these differences needs a run on RDNA2.
   SOPP opcode 9 (`s_waitcnt lgkmcnt(0)` is `bf89fc07`), not as one of the gfx12 counter waits (`s_wait_kmcnt 0` is
   `bfc70000`). A body that waits for its own memory operations uses `s_wait_loadcnt`, `s_wait_storecnt`, `s_wait_dscnt` or
   `s_wait_kmcnt`.
-- `probe_catalog.py` passes 0 or 1 for both modes, so its probes don't run on gfx12.
+- On gfx12, `probe_catalog.py run` selects default probes with an explicit `gfx12_body`. For example, the half-precision
+  adds use `v_add_f16 v10.l, v4.l, v5.l`. The three probes that require a particular IEEE mode are skipped.
+  Selecting a probe without a gfx12 body by ID fails before dispatch. Reports store the executed body and `null`
+  for both absent modes. The probe digest covers the body and modes for the selected target, so adding a gfx12
+  body preserves existing measurements on older targets.
+- Use `probe_catalog.py coverage --gfx12 --results-dir measurements --device-label rx-9070-xt` to check the
+  gfx12 set offline. This requires gfx12 reports. Without `--gfx12`, coverage checks the full default set.
+  `generate` still writes the original portable bundles.
 - `ds_cmpst_b32` is not accepted, as on gfx11.
 
 ## f64 reciprocal and root tables
