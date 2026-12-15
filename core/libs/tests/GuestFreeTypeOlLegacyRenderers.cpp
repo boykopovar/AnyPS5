@@ -775,6 +775,62 @@ static void TestGuestSetModePalette() {
     REQUIRE(FT_Bitmap_Done(libraries.guest.host, &slot.bitmap) == 0);
 }
 
+static void TestRaster5DirectOffset() {
+    Libraries libraries;
+    sceFreeTypeOlFtaAddModuleRaster5_nid_no_patch(&libraries.guest);
+    void* module = FT_Get_Module_nid_postfix(&libraries.guest, "raster5");
+    REQUIRE(module != nullptr);
+    REQUIRE(FT_Set_Renderer_nid_postfix(&libraries.guest, module, 0, nullptr) == 0);
+    const struct {
+        int width;
+        int rows;
+        int pitch;
+        FT_Vector points[4];
+        unsigned char tags[4];
+        int pointCount;
+        int contour;
+        bool empty;
+    } cases[] = {
+        {37, 14, 40, {{4544, 0}, {5891, 0}, {4544, 1110}, {0, 0}}, {1, 1, 0, 0}, 3, 2, true},
+        {1, 19, 4, {{320, -320}, {327, -320}, {320, 1572}, {0, 0}}, {1, 1, 0, 0}, 3, 2, true},
+        {37, 14, 40, {{2560, 128}, {3072, 128}, {3072, 640}, {2560, 640}}, {1, 1, 1, 1}, 4, 3, true},
+        {37, 14, 40, {{4544, 128}, {5056, 128}, {5056, 640}, {4544, 640}}, {1, 1, 1, 1}, 4, 3, true},
+        {1, 19, 4, {{320, 128}, {832, 128}, {832, 640}, {320, 640}}, {1, 1, 1, 1}, 4, 3, true},
+        {37, 14, 40, {{128, 128}, {640, 128}, {640, 640}, {128, 640}}, {1, 1, 1, 1}, 4, 3, false},
+    };
+    constexpr std::size_t prefix = 64;
+    constexpr std::size_t suffix = 512;
+    for (const auto& entry : cases) {
+        const std::size_t claimed = static_cast<std::size_t>(entry.pitch) * static_cast<std::size_t>(entry.rows);
+        std::vector<unsigned char> storage(prefix + claimed + suffix, 0xCD);
+        for (std::size_t index = 0; index < prefix; ++index) storage[index] = 0xAB;
+        std::memset(storage.data() + prefix, 0, claimed);
+        FT_Outline outline{};
+        unsigned short contourValue = static_cast<unsigned short>(entry.contour);
+        outline.n_points = static_cast<short>(entry.pointCount);
+        outline.n_contours = 1;
+        outline.points = const_cast<FT_Vector*>(entry.points);
+        outline.tags = const_cast<unsigned char*>(entry.tags);
+        outline.contours = &contourValue;
+        FT_Bitmap bitmap{};
+        bitmap.rows = static_cast<unsigned>(entry.rows);
+        bitmap.width = static_cast<unsigned>(entry.width);
+        bitmap.pitch = entry.pitch;
+        bitmap.buffer = storage.data() + prefix;
+        bitmap.num_grays = 256;
+        bitmap.pixel_mode = FT_PIXEL_MODE_GRAY;
+        REQUIRE(FT_Outline_Get_Bitmap(libraries.guest.host, &outline, &bitmap) == 0);
+        for (std::size_t index = 0; index < prefix; ++index) REQUIRE(storage[index] == 0xAB);
+        for (std::size_t index = prefix + claimed; index < storage.size(); ++index) REQUIRE(storage[index] == 0xCD);
+        unsigned long long sum = 0;
+        for (std::size_t index = prefix; index < prefix + claimed; ++index) sum += storage[index];
+        if (entry.empty)
+            REQUIRE(sum == 0);
+        else
+            REQUIRE(sum > 0);
+    }
+}
+
 static void TestCoordinateLimits() {
     Libraries libraries;
     sceFreeTypeOlFtaAddModuleSmoothLcd_nid_no_patch(&libraries.guest);
@@ -1338,6 +1394,7 @@ int main() {
     TestOutlineApiLimits();
     TestOutlineApiPitch();
     TestRaster5DirectFlag();
+    TestRaster5DirectOffset();
     TestRendererSetMode();
     TestGuestSetModePalette();
     TestCoordinateLimits();

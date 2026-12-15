@@ -2584,26 +2584,26 @@ extern const FT_Raster_Funcs legacy_ft_standard_raster;
 
     if ( ras.traceOfs > ras.gray_width )
     {
-      pix   = ras.gTarget + ras.traceG + ras.gray_min_x * 4;
-      grays = ras.grays;
+      Long  last_pixel = ras.target.width - 1;
+      Int   last_cell  = last_pixel >> 2;
+      Int   last_bit   = last_pixel & 3;
+      Bool  over       = 0;
 
-      if ( ras.gray_max_x >= 0 )
+      if ( ras.gray_max_x >= last_cell && last_bit != 3 )
       {
-        Long  last_pixel = ras.target.width - 1;
-        Int   last_cell  = last_pixel >> 2;
-        Int   last_bit   = last_pixel & 3;
-        Bool  over       = 0;
+        ras.gray_max_x = last_cell - 1;
+        over = 1;
+      }
+      else if ( ras.gray_max_x > last_cell )
+        ras.gray_max_x = last_cell;
 
-        if ( ras.gray_max_x >= last_cell && last_bit != 3 )
-        {
-          ras.gray_max_x = last_cell - 1;
-          over = 1;
-        }
-        else if ( ras.gray_max_x > last_cell )
-          ras.gray_max_x = last_cell;
+      if ( ras.gray_min_x < 0 )
+        ras.gray_min_x = 0;
 
-        if ( ras.gray_min_x < 0 )
-          ras.gray_min_x = 0;
+      if ( ras.gray_max_x >= 0 && ras.gray_min_x <= last_cell )
+      {
+        pix   = ras.gTarget + ras.traceG + ras.gray_min_x * 4;
+        grays = ras.grays;
 
         bit  = ras.bTarget + ras.gray_min_x;
         bit2 = bit + ras.gray_width;
@@ -2743,7 +2743,7 @@ extern const FT_Raster_Funcs legacy_ft_standard_raster;
         color = ras.grays[1];
 
       e1 = TRUNC( e1 ) / 2;
-      if ( e1 < ras.target.rows )
+      if ( e1 < ras.target.rows && y >= 0 && y / 2 < ras.target.width )
       {
         pixel = ras.gTarget - e1 * ras.target.pitch + y / 2;
         if ( ras.target.pitch > 0 )
