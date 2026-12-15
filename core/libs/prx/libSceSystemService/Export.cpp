@@ -409,9 +409,8 @@ int APS5_VABI sceSystemServiceGetDisplaySafeAreaInfo(SystemServiceDisplaySafeAre
  if (info == nullptr) {
   return SYSTEM_SERVICE_ERROR_PARAMETER;
  }
- SystemServiceDisplaySafeAreaInfo localInfo{};
- localInfo.ratio = 1.0f;
- const bool copied = GuestCopyOut_nid_no_patch(info, &localInfo, sizeof(localInfo));
+ const float ratio = 1.0f;
+ const bool copied = GuestCopyOut_nid_no_patch(info, &ratio, sizeof(ratio));
  if (!copied) {
   return SYSTEM_SERVICE_ERROR_PARAMETER;
  }
@@ -452,13 +451,9 @@ int APS5_VABI sceSystemServiceGetNoticeScreenSkipFlag(bool* value) {
 }
 
 int APS5_VABI sceSystemServiceGetStatus(SystemServiceStatus* status) {
- if (status == nullptr) {
-  return SYSTEM_SERVICE_ERROR_PARAMETER;
- }
  SystemServiceStatus localStatus{};
- const bool copied = GuestCopyOut_nid_no_patch(status, &localStatus, sizeof(localStatus));
- if (!copied) {
-  return SYSTEM_SERVICE_ERROR_PARAMETER;
+ if (!GuestCopyOut_nid_no_patch(status, &localStatus, sizeof(localStatus))) {
+  GuestFault_nid_no_patch(__func__);
  }
  return SYSTEM_SERVICE_OK;
 }
@@ -707,16 +702,40 @@ int APS5_VABI sceSystemServiceDisableMusicPlayer(void) {
  return SYSTEM_SERVICE_OK;
 }
 
-int APS5_VABI sceSystemServiceOpenChallengeActivity(void) {
+static_assert(sizeof(SystemServiceChallengeActivityParam) == 32);
+static_assert(offsetof(SystemServiceChallengeActivityParam, activityId) == 8);
+static_assert(offsetof(SystemServiceChallengeActivityParam, userId) == 16);
+static_assert(offsetof(SystemServiceChallengeActivityParam, screen) == 20);
+static_assert(offsetof(SystemServiceChallengeActivityParam, cohort) == 24);
+
+int APS5_VABI sceSystemServiceOpenChallengeActivity(const SystemServiceChallengeActivityParam* param) {
+ if (param == nullptr) return SYSTEM_SERVICE_ERROR_PARAMETER;
+ const int savedErrno = errno;
+ std::uint64_t size = 0;
+ SystemServiceChallengeActivityParam local{};
+ const bool copied = GuestCopyIn_nid_no_patch(&size, param, sizeof(size)) && size == sizeof(local) &&
+                     GuestCopyIn_nid_no_patch(&local, param, sizeof(local));
+ errno = savedErrno;
+ if (!copied || local.size != sizeof(local) || local.activityId == nullptr || local.screen > 1) return SYSTEM_SERVICE_ERROR_PARAMETER;
  return SYSTEM_SERVICE_OK;
 }
 
 static_assert(sizeof(SystemServiceTournamentOccurrenceParam) == 32);
-static_assert(offsetof(SystemServiceTournamentOccurrenceParam, occurrenceId) == 8);
+static_assert(offsetof(SystemServiceTournamentOccurrenceParam, tournamentId) == 8);
 static_assert(offsetof(SystemServiceTournamentOccurrenceParam, userId) == 16);
-static_assert(offsetof(SystemServiceTournamentOccurrenceParam, context) == 24);
+static_assert(offsetof(SystemServiceTournamentOccurrenceParam, occurrenceId) == 24);
 
 int APS5_VABI sceSystemServiceOpenTournamentOccurrence(const SystemServiceTournamentOccurrenceParam* param) {
+ if (param == nullptr) return SYSTEM_SERVICE_ERROR_PARAMETER;
+ const int savedErrno = errno;
+ std::uint64_t size = 0;
+ SystemServiceTournamentOccurrenceParam local{};
+ char first = '\0';
+ const bool copied = GuestCopyIn_nid_no_patch(&size, param, sizeof(size)) && size == sizeof(local) &&
+                     GuestCopyIn_nid_no_patch(&local, param, sizeof(local)) && local.size == sizeof(local) &&
+                     local.tournamentId != nullptr && GuestCopyIn_nid_no_patch(&first, local.tournamentId, sizeof(first));
+ errno = savedErrno;
+ if (!copied || first == '\0') return SYSTEM_SERVICE_ERROR_PARAMETER;
  return SYSTEM_SERVICE_OK;
 }
 
