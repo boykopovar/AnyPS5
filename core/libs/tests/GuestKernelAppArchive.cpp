@@ -441,6 +441,8 @@ void Status() {
     Check(sceKernelStat("/app0/Data/Missing.txt", &status) == SCE_KERNEL_ERROR_ENOENT);
     Check(sceKernelStat("/app0/eboot.bin", &status) == 0 && status.st_size == 4);
     Check(sceKernelCheckReachability("/app0/Data/Small.txt") == 0);
+    Check(sceKernelCheckReachability("/app0/Data/Small.txt/") == SCE_KERNEL_ERROR_ENOTDIR);
+    Check(sceKernelCheckReachability("/app0/MaskedFile/") == 0);
     Check(sceKernelCheckReachability("/app0/Data/Missing.txt") == SCE_KERNEL_ERROR_ENOENT);
 }
 
@@ -500,6 +502,12 @@ void CheckArchiveStatfs() {
 }
 
 void Refusals() {
+    for (const char* path : {"/app0/Data/Small.txt/", "/APP0/data/SMALL.TXT///", "/app0/Data/Small.txt\\"}) {
+        Check(sceKernelOpen(path, SCE_KERNEL_O_RDONLY, 0) == SCE_KERNEL_ERROR_ENOTDIR);
+        Check(sceKernelOpen(path, SCE_KERNEL_O_WRONLY | SCE_KERNEL_O_CREAT | SCE_KERNEL_O_EXCL, 0666) == SCE_KERNEL_ERROR_ENOTDIR);
+        Check(fopen_nid_postfix(path, "rb") == nullptr && *__error_nid_postfix() == 20);
+        Check(fopen_nid_postfix(path, "w") == nullptr && *__error_nid_postfix() == 20);
+    }
     Check(sceKernelOpen("/app0/Data/Small.txt", SCE_KERNEL_O_RDWR, 0) == SCE_KERNEL_ERROR_EROFS);
     Check(sceKernelOpen("/app0/Data/Small.txt", SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_TRUNC, 0) == SCE_KERNEL_ERROR_EROFS);
     for (const int lock : {SCE_KERNEL_O_SHLOCK, SCE_KERNEL_O_EXLOCK}) {
@@ -530,7 +538,11 @@ void Refusals() {
     Check(sceKernelStat("/app0/Data/New.txt", &created) == SCE_KERNEL_ERROR_ENOENT);
     Check(sceKernelOpen("/app0/Data/Missing.txt", SCE_KERNEL_O_RDONLY, 0) == SCE_KERNEL_ERROR_ENOENT);
     const int directory = sceKernelOpen("/app0/Data", SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_DIRECTORY, 0);
-    Check(directory >= 0 && sceKernelClose(directory) == 0);
+    Check(directory >= 0);
+    Check(OpenInDirectory_nid_no_patch(directory, "Small.txt/", SCE_KERNEL_O_RDONLY, 0) == SCE_KERNEL_ERROR_ENOTDIR);
+    const int relative = OpenInDirectory_nid_no_patch(directory, "Small.txt", SCE_KERNEL_O_RDONLY, 0);
+    Check(relative >= 0 && sceKernelClose(relative) == 0);
+    Check(sceKernelClose(directory) == 0);
     void* archivedDirectory = opendir_nid_postfix("/app0/sce_sys");
     Check(archivedDirectory != nullptr && closedir_nid_postfix(archivedDirectory) == 0);
     Directories();
