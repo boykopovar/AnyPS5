@@ -2940,14 +2940,14 @@ int APS5_VABI sceNetGetsockopt(int s, int level, int optname, void* optval, uint
     const auto writable = [&](std::size_t size) {
         const auto count = static_cast<std::uint32_t>(std::min<std::size_t>(capacity, size));
         const GuestArena::HostWrite lengthWrite(optlen, sizeof(count));
-        const GuestArena::HostWrite valueWrite(optval, count);
+        const GuestArena::HostWrite valueWrite(count == 0 ? nullptr : optval, count);
         return lengthWrite.Open() && valueWrite.Open() && GuestWritable_nid_no_patch(optlen, sizeof(count)) &&
             GuestWritable_nid_no_patch(optval, count);
     };
     const auto store = [&](const void* data, std::size_t size) {
         const auto count = static_cast<std::uint32_t>(std::min<std::size_t>(capacity, size));
         const GuestArena::HostWrite lengthWrite(optlen, sizeof(count));
-        const GuestArena::HostWrite valueWrite(optval, count);
+        const GuestArena::HostWrite valueWrite(count == 0 ? nullptr : optval, count);
         if (!lengthWrite.Open() || !valueWrite.Open() || !GuestWritable_nid_no_patch(optlen, sizeof(count)) ||
             !GuestWritable_nid_no_patch(optval, count)) return fail(NET_EFAULT);
         if (!GuestCopyOut_nid_no_patch(optlen, &count, sizeof(count))) return fail(NET_EFAULT);
