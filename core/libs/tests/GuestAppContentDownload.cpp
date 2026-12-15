@@ -13,7 +13,6 @@
 #include <filesystem>
 #include <fstream>
 #include <initializer_list>
-#include <stdexcept>
 #include <string>
 
 static void Require(bool condition, const char* message) {
@@ -79,15 +78,11 @@ int main(int argc, char** argv) {
     const auto backing = ResolvePath_nid_no_patch("/download0");
     if (quotaMiB > 18014398509481983ull) {
         const bool existed = std::filesystem::exists(backing);
-        bool overflow = false;
-        try {
-            sceAppContentDownloadDataGetAvailableSpaceKb(&mount, &available);
-        } catch (const std::overflow_error&) {
-            overflow = true;
-        }
-        Require(overflow, "unrepresentable quota did not throw overflow_error");
-        Require(available == 12345, "overflow changed output");
-        Require(std::filesystem::exists(backing) == existed, "overflow created storage");
+        errno = EBUSY;
+        Require(sceAppContentDownloadDataGetAvailableSpaceKb(&mount, &available) == static_cast<int>(0x80D90002u), "unrepresentable quota did not return an error");
+        Require(errno == EBUSY, "unrepresentable quota changed errno");
+        Require(available == 12345, "unrepresentable quota changed output");
+        Require(std::filesystem::exists(backing) == existed, "unrepresentable quota created storage");
     } else {
         Require(sceAppContentDownloadDataGetAvailableSpaceKb(&mount, &available) == 0, "valid quota query failed");
         if (quotaMiB == 0) {
