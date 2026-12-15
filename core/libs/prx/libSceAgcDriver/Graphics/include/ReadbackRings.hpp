@@ -18,7 +18,7 @@ struct Totals {
 
 bool Enabled();
 Decision AtLabel(std::uint64_t begin, std::uint64_t end, bool alreadyTrapped, std::uint64_t flip);
-void Hit(std::uint64_t begin, std::uint64_t end, std::uint64_t flip);
+void Hit(std::uint64_t begin, std::uint64_t end, std::uint64_t flip, bool read = true);
 void Stored(std::uint64_t begin, std::uint64_t end);
 void Rearm(std::uint64_t begin, std::uint64_t end, std::uint64_t flip);
 void StillTrapped(std::uint64_t begin, std::uint64_t end, std::uint64_t flip);

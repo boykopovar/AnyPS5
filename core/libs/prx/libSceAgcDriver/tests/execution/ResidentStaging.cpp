@@ -624,7 +624,7 @@ std::string CpuReadsAfterEveryLabel(const Scene& scene) {
     constexpr int Trapped = 3;
     constexpr int Frames = 6;
     std::string failure;
-    std::uint64_t resolves = 0;
+    std::uint64_t eagerResolves = 0;
     for (int frame = 0; frame < Frames && failure.empty(); ++frame) {
         scene.Reset();
         const bool marked = frame % 2 == 1;
@@ -636,16 +636,66 @@ std::string CpuReadsAfterEveryLabel(const Scene& scene) {
         const auto when = "frame " + std::to_string(frame) + ": ";
         if (failure.empty() && frame < Trapped && (afterLabel.trapped != 1 || afterLabel.landedLabel != 0 || afterLabel.owed != 1)) failure = when + "the label did not keep the owed shadow behind a read trap before the promotion: " + Describe(afterLabel);
         if (failure.empty() && frame >= Trapped && (afterLabel.trapped != 0 || afterLabel.landedLabel != 1 || afterLabel.owed != 0)) failure = when + "the label did not copy the promoted shadow back: " + Describe(afterLabel);
-        if (frame == Trapped) resolves = ReadbackRings::Counts().resolves;
+        const auto resolvesBeforeRead = ReadbackRings::Counts().resolves;
         if (failure.empty()) failure = NodeMismatches(scene.nodes, !marked, marked);
+        if (frame >= Trapped) eagerResolves += ReadbackRings::Counts().resolves - resolvesBeforeRead;
         if (!failure.empty() && failure.rfind("frame ", 0) != 0) failure = when + failure;
     }
     const auto counts = ReadbackRings::Counts();
     if (failure.empty() && counts.promoted == 0) failure = "no range was promoted, though the CPU read the owed shadow after every label";
-    if (failure.empty() && counts.resolves != resolves) failure = "reads of the promoted shadow still resolved " + std::to_string(counts.resolves - resolves) + " read traps";
+    if (failure.empty() && eagerResolves != 0) failure = "reads of the promoted shadow still resolved " + std::to_string(eagerResolves) + " read traps";
     scene.Release();
     return Join({failure, NothingLeftOwed()});
 }
+
+#ifdef _WIN32
+std::string ProbeOutlivesOtherTrapRelease(const Scene& scene) {
+    if (!scene.resident || !scene.traps || !scene.CountsChecked()) return {};
+    namespace ReadbackRings = AgcDriver::Graphics::ReadbackRings;
+    struct Restore {
+        bool rings = RuntimeSwitches::Set(RuntimeSwitch::ReadbackRings);
+        ~Restore() {
+            ReadbackRings::ResetForTests();
+            ReadbackRings::SetProbeIntervalForTests(0);
+            RuntimeSwitches::Assign(RuntimeSwitch::ReadbackRings, rings);
+        }
+    } restore;
+    RuntimeSwitches::Assign(RuntimeSwitch::ReadbackRings, true);
+    ReadbackRings::ResetForTests();
+    ReadbackRings::SetProbeIntervalForTests(1);
+    constexpr int Trapped = 3;
+    std::string failure;
+    for (int frame = 0; frame <= Trapped + 1 && failure.empty(); ++frame) {
+        scene.Reset();
+        const Delta delta;
+        std::vector<std::uint32_t> commands;
+        AppendDraw(commands, scene.targetA.Address(), scene.nodes.Address(), StorePixelCode.data());
+        failure = scene.Wait(commands);
+        const auto afterLabel = delta.Now();
+        const auto when = "frame " + std::to_string(frame) + ": ";
+        const bool trapped = frame != Trapped;
+        if (failure.empty() && trapped && (afterLabel.trapped != 1 || afterLabel.landedLabel != 0 || afterLabel.owed != 1)) failure = when + "the label did not keep the owed shadow behind a read trap: " + Describe(afterLabel);
+        if (failure.empty() && !trapped && (afterLabel.trapped != 0 || afterLabel.landedLabel != 1 || afterLabel.owed != 0)) failure = when + "the label did not copy the promoted shadow back: " + Describe(afterLabel);
+        if (failure.empty() && frame <= Trapped) failure = NodeMismatches(scene.nodes, true, false);
+        if (!failure.empty() && failure.rfind("frame ", 0) != 0) failure = when + failure;
+    }
+    if (failure.empty() && ReadbackRings::Counts().probes != 1) failure = "the probe of the promoted shadow was not due after one copy-back";
+    if (failure.empty()) {
+        const auto other = static_cast<std::uintptr_t>(scene.fills.Address());
+        if (!GuestWriteWatch::GuestWriteWatchTrapReads_nid_postfix(other, scene.fills.bytes)) failure = "cannot trap reads of an unrelated region";
+        GuestWriteWatch::GuestWriteWatchReleaseReads_nid_postfix(other, scene.fills.bytes);
+    }
+    if (failure.empty()) {
+        AgcDriver::Graphics::StorageTexture::StoreReadbackBeforeLabel("readback before label");
+        const auto counts = ReadbackRings::Counts();
+        if (counts.demoted != 0) failure = "a label after another read trap was released demoted the promoted shadow whose probe trap was still in place";
+    }
+    if (failure.empty()) failure = NodeMismatches(scene.nodes, true, false);
+    if (failure.empty() && ReadbackRings::Counts().demoted != 0) failure = "a timely read of the probe demoted the promoted shadow";
+    scene.Release();
+    return Join({failure, NothingLeftOwed()});
+}
+#endif
 
 std::string CpuStoresBetweenSubmits(const Scene& scene) {
     scene.Reset();
@@ -1633,6 +1683,7 @@ void RunAll(const Scene& scene, std::vector<std::string>& failures) {
         {"a draw after a store through a second view into a copied-back range", LandedShadowWithSecondView},
         {"a label after the device lock's holder read a trapped page", LockHolderReadBeforeLabel},
         {"a CPU access through a view past the view list's capacity", UnlistableViewSeesOwedBytes},
+        {"a resident probe while another read trap is released", ProbeOutlivesOtherTrapRelease},
 #endif
         {"overlap queries before, during and after a shadow is owed", OverlapQueriesFollowTheShadow},
         {"a flush over an owed buffer read by the CPU afterwards", FlushLeavesCopyBackToItsReader},

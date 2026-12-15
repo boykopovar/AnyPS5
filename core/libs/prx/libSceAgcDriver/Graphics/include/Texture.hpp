@@ -1141,6 +1141,7 @@ private:
     mutable std::atomic<bool> holdsTakenTraps{false};
     mutable std::vector<std::shared_ptr<const SharedReadTrap>> takenReadTraps;
     mutable std::uint64_t readTrapGeneration = 0;
+    std::atomic<std::uint64_t> writeBacksRecorded{0};
     bool drawnWhole = false;
     bool drawingTarget = false;
     bool pendingFromOthers = false;
