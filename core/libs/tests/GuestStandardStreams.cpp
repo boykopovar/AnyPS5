@@ -21,6 +21,7 @@
 #include <thread>
 #include <stdexcept>
 #include <algorithm>
+#include <csignal>
 #include <string>
 #ifdef _WIN32
 #include <fcntl.h>
@@ -982,7 +983,14 @@ static void RunGuestAssertChild(const char* probe, const char* variant) {
 }
 
 static int SpawnSelf(const char* executable, const char* mode, const char* probe, const char* variant) {
+#ifdef _WIN32
+    std::string program = "\"" + std::string(executable) + "\"";
+    std::string flag = "\"" + std::string(mode) + "\"";
+    std::string path = "\"" + std::string(probe) + "\"";
+    std::string selection = "\"" + std::string(variant) + "\"";
+#else
     std::string program(executable), flag(mode), path(probe), selection(variant);
+#endif
     char* arguments[] = {program.data(), flag.data(), path.data(), selection.data(), nullptr};
 #ifdef _WIN32
     return static_cast<int>(_spawnv(_P_WAIT, executable, arguments));
@@ -995,9 +1003,18 @@ static int SpawnSelf(const char* executable, const char* mode, const char* probe
     }
     int status = 0;
     Require(::waitpid(child, &status, 0) == child);
-    return WIFSIGNALED(status) ? 128 + WTERMSIG(status) : WEXITSTATUS(status);
+    return status;
 #endif
 }
+
+static bool Aborted(int status) {
+#ifdef _WIN32
+    return static_cast<unsigned int>(status) == 0xC0000409u;
+#else
+    return WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT;
+#endif
+}
+
 
 static void CheckGuestAssert(const char* executable) {
     const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
@@ -1010,9 +1027,9 @@ static void CheckGuestAssert(const char* executable) {
         text.erase(std::remove(text.begin(), text.end(), '\r'), text.end());
         return text;
     };
-    Require(SpawnSelf(executable, "--guest-assert-child", path.c_str(), "readable") != 0);
+    Require(Aborted(SpawnSelf(executable, "--guest-assert-child", path.c_str(), "readable")));
     Require(content().starts_with("[libc] guest assertion failed: message (location)\n"));
-    Require(SpawnSelf(executable, "--guest-assert-child", path.c_str(), "unreadable") != 0);
+    Require(Aborted(SpawnSelf(executable, "--guest-assert-child", path.c_str(), "unreadable")));
     Require(content().starts_with("[libc] guest assertion failed: ? (?)\n"));
     Require(std::filesystem::remove(probe));
 }
