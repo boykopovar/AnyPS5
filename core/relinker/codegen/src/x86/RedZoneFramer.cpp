@@ -1803,7 +1803,9 @@ void frameSegment(
         ++report.RedZoneFunctions;
         if (outcome == Outcome::Framed) continue;
         const char* callReason = nullptr;
-        if (p == 0 && attempt(true, callReason) == Outcome::Framed) continue;
+        const auto& last = body.back();
+        const bool terminated = last.Info.FlowKind == ControlFlowKind::Return || last.Info.FlowKind == ControlFlowKind::UnconditionalJump || last.Info.FlowKind == ControlFlowKind::Trap;
+        if (p == 0 && terminated && attempt(true, callReason) == Outcome::Framed) continue;
         static const bool describe = std::getenv("APS5_RELINK_REDZONE_SKIPS") != nullptr;
         if (describe) std::fprintf(stderr, "red-zone skip 0x%llx-0x%llx: %s\n", static_cast<unsigned long long>(ph.MappedAddress + start), static_cast<unsigned long long>(ph.MappedAddress + limit), reason);
         const auto fallBack = [&](const char* why) {

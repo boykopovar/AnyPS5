@@ -431,6 +431,18 @@ void framesLeavesWithoutPushes() {
     require(sites[1].OriginalBytes.size() == LoadBelowRsp.size() + Ret.size() && sites[1].Body == stubBody(exitBody), "the exit stub does not run the load moved by the shift, raise rsp and return");
 }
 
+void refusesFramingThroughTheEntryALeafThatFallsThrough() {
+    const std::vector<std::uint8_t> code{
+        0x48, 0x89, 0x7c, 0x24, 0xf0, 0x48, 0x89, 0xf0, 0x48, 0x85, 0xf6, 0x74, 0x05,
+        0x48, 0x8b, 0x44, 0x24, 0xf0, 0xc3, 0x48, 0x8b, 0x44, 0x24, 0xf0,
+    };
+    const auto input = image({code});
+    Codegen::RedZoneFrameReport report;
+    std::vector<Codegen::RedZoneDisplacement> displacements;
+    Codegen::FrameRedZoneFunctions(input.bytes, input.segments, input.functions, {}, report, displacements);
+    require(report.RedZoneFunctions == 1 && report.FramedByCall == 0, "a leaf that falls through into the code after it was framed through its entry, so that code would run with rsp lowered");
+}
+
 void framesLeavesThroughTheirEntryWhenExitsCannotWiden() {
     const std::vector<std::uint8_t> code{
         0x48, 0x89, 0x7c, 0x24, 0xf0, 0x48, 0x89, 0xf0, 0x48, 0x85, 0xf6, 0x74, 0x05,
@@ -1806,6 +1818,7 @@ int main() {
         widensAShortFramePointerPrologue();
         framesLeavesWithoutPushes();
         framesLeavesThroughTheirEntryWhenExitsCannotWiden();
+        refusesFramingThroughTheEntryALeafThatFallsThrough();
         countsLeavesTooShortToFrame();
         leavesInstructionsAShortTlsAccessTakesInPlace();
         leavesSegmentRelativeAccessesInPlace();
