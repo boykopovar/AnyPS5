@@ -9536,7 +9536,7 @@ void SettleResidentShadowsAtLabel(bool (*trap)(std::uint64_t address, std::size_
             }
         }
         if (keep || recorder == nullptr) continue;
-        static_cast<void>(landResident(shadow, *recorder, ResidentLand::Label));
+        if (landResident(shadow, *recorder, ResidentLand::Label)) ReadbackRings::Stored(shadow->begin, shadow->end);
     }
 }
 
