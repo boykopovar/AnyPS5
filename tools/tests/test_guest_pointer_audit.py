@@ -416,6 +416,12 @@ class CommandLineTests(unittest.TestCase):
         self.assertEqual(json.loads(output), [{"library": "libSceExample", "file": "core/libs/prx/libSceExample/Export.cpp",
                                               "function": "sceExampleCrlf", "parameter": "out", "line": 3, "kinds": ["dereference"]}])
 
+    def test_repeated_library_names_are_reported_once(self):
+        files = {"libSceExample/Export.cpp": "int APS5_VABI sceExampleGet(int* out) { *out = 1; return 0; }\n"}
+        code, output = self.run_main(["--json", "libSceExample", "libSceExample"], files)
+        self.assertEqual(code, 0)
+        self.assertEqual(len(json.loads(output)), 1)
+
     def test_unknown_library_is_a_usage_error(self):
         with contextlib.redirect_stderr(io.StringIO()) as errors, self.assertRaises(SystemExit) as raised:
             self.run_main(["libSceMissing"], {"libSceExample/Export.cpp": ""})
@@ -636,6 +642,18 @@ class SourceCodeBlankingTests(unittest.TestCase):
         entry, = guest_pointer_audit.audit_text(guest_pointer_audit.source_code(source))
         self.assertEqual((entry["function"], entry["parameter"], entry["line"], entry["kinds"]),
                          ("sceExampleSplit", "out", 3, ["dereference"]))
+
+    def test_trailing_return_and_noexcept_parentheses_do_not_hide_parameters(self):
+        for source, expected_fn in (
+            ("auto APS5_VABI sceExampleDecltype(int* q, int* out) -> decltype(0) {\n  *out = 1;\n  return 0;\n}\n",
+             "sceExampleDecltype"),
+            ("int APS5_VABI sceExampleNoexcept(int* out) noexcept(true) {\n  *out = 1;\n  return 0;\n}\n",
+             "sceExampleNoexcept"),
+        ):
+            with self.subTest(expected_fn=expected_fn):
+                entry, = guest_pointer_audit.audit_text(guest_pointer_audit.source_code(source))
+                self.assertEqual((entry["function"], entry["parameter"], entry["line"], entry["kinds"]),
+                                 (expected_fn, "out", 2, ["dereference"]))
 
 
 if __name__ == "__main__":

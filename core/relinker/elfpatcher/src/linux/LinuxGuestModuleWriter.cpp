@@ -72,7 +72,7 @@ void validateRelroCoverage(
 
 }
 
-std::vector<std::uint8_t> GuestModuleWriter::WriteLinux(const Relinker::GuestImage& image, const std::vector<std::string>& dependencies, const std::string& runPath, const bool deferInitialization) const {
+std::vector<std::uint8_t> GuestModuleWriter::WriteLinux(const Relinker::GuestImage& image, const std::vector<std::string>& dependencies, const std::string& runPath, const bool deferInitialization, const std::vector<std::string>& deferredDependencies) const {
     auto bytes = image.Bytes;
     std::vector<Domain::ProgramHeader> headers;
     std::uint64_t end = 0;
@@ -228,6 +228,13 @@ std::vector<std::uint8_t> GuestModuleWriter::WriteLinux(const Relinker::GuestIma
         Io::AppendU64(bytes, 0);
         for (const auto slot : image.InitArray) pointer(slot);
         for (const auto slot : image.FiniArray) pointer(slot);
+        if (deferredDependencies.size() > Relinker::GuestMaximumDeferredDependencies)
+            throw Domain::RelinkerException("Too many deferred guest dependencies: " + std::to_string(deferredDependencies.size()));
+        if (!deferredDependencies.empty()) {
+            Io::AppendU32(bytes, Relinker::GuestDeferredDependenciesMagic);
+            Io::AppendU32(bytes, static_cast<std::uint32_t>(deferredDependencies.size()));
+            for (const auto& name : deferredDependencies) Io::AppendString(bytes, name);
+        }
         const auto entry = symbols.size();
         symbols.resize(entry + 24, 0);
         Io::WriteU32(symbols, entry, addString(exportName));

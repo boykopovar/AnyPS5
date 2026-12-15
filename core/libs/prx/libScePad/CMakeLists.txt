@@ -252,6 +252,18 @@ if(BUILD_TESTING)
 endif()
 
 if(BUILD_TESTING)
+    add_test_executable(guest_pad_report_calls_tests ${LIBS_INCLUDE_DIR}/tests/GuestPadReportCalls.cpp)
+    target_include_directories(guest_pad_report_calls_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_pad_report_calls_tests PRIVATE libScePad libc)
+    configure_windows_unwind(guest_pad_report_calls_tests)
+    add_test(NAME guest_pad_report_calls COMMAND guest_pad_report_calls_tests)
+    if(WIN32)
+        set_tests_properties(guest_pad_report_calls PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libScePad>")
+    endif()
+endif()
+
+if(BUILD_TESTING)
     add_test_executable(guest_pad_angular_velocity_deadband_integration_tests ${LIBS_INCLUDE_DIR}/tests/GuestPadAngularVelocityDeadbandIntegration.cpp)
     target_include_directories(guest_pad_angular_velocity_deadband_integration_tests PRIVATE ${LIBS_INCLUDE_DIR})
     target_link_libraries(guest_pad_angular_velocity_deadband_integration_tests PRIVATE libScePad libc)
@@ -292,6 +304,16 @@ if(BUILD_TESTING)
     add_test(NAME guest_pad_trigger_effect_state_bounds COMMAND guest_pad_trigger_effect_state_bounds_tests)
     if(WIN32)
         set_tests_properties(guest_pad_trigger_effect_state_bounds PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libScePad>")
+    endif()
+
+    add_test_executable(guest_pad_vr_controller_tests ${LIBS_INCLUDE_DIR}/tests/GuestPadVrController.cpp)
+    target_include_directories(guest_pad_vr_controller_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_pad_vr_controller_tests PRIVATE libScePad libc)
+    configure_windows_unwind(guest_pad_vr_controller_tests)
+    add_test(NAME guest_pad_vr_controller COMMAND guest_pad_vr_controller_tests)
+    if(WIN32)
+        set_tests_properties(guest_pad_vr_controller PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libScePad>")
     endif()
 
@@ -352,4 +374,12 @@ if(BUILD_TESTING)
         set_tests_properties(guest_pad_haptics_bounds PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libScePad>")
     endif()
+endif()
+
+if(BUILD_TESTING)
+    add_test_executable(pad_press_expiry_tests tests/PadPressExpiry.cpp src/PadState.cpp)
+    target_include_directories(pad_press_expiry_tests PRIVATE ${LIBS_INCLUDE_DIR} ${ANYPS5_SDL2_INCLUDE_DIR})
+    configure_host_test_executable(pad_press_expiry_tests)
+    add_test(NAME pad_press_expiry COMMAND pad_press_expiry_tests)
+    set_tests_properties(pad_press_expiry PROPERTIES TIMEOUT 20)
 endif()

@@ -192,8 +192,19 @@ void TestOperationsMute() {
     frame->muted = false;
     frame->samplesPerChannel = 961;
     frame->numChannels = 8;
-    RequireThrows<std::runtime_error>([&] { _ZN6webrtc20AudioFrameOperations4MuteEPNS_10AudioFrameE_nid_postfix(frame.get()); });
-    Require(!frame->muted);
+    auto before = std::make_unique<WebRtcAudioFrame>(*frame);
+    _ZN6webrtc20AudioFrameOperations4MuteEPNS_10AudioFrameE_nid_postfix(frame.get());
+    Require(frame->muted);
+    frame->muted = false;
+    Require(std::memcmp(frame.get(), before.get(), sizeof(WebRtcAudioFrame)) == 0);
+
+    frame->samplesPerChannel = SIZE_MAX;
+    frame->numChannels = SIZE_MAX;
+    *before = *frame;
+    _ZN6webrtc20AudioFrameOperations4MuteEPNS_10AudioFrameE_nid_postfix(frame.get());
+    Require(frame->muted);
+    frame->muted = false;
+    Require(std::memcmp(frame.get(), before.get(), sizeof(WebRtcAudioFrame)) == 0);
 }
 
 void TestNullFrame() {

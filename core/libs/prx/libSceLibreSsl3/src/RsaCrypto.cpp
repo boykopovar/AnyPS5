@@ -982,7 +982,23 @@ bool PublicComponents(const LibreSsl3Rsa* rsa, const char* function, const Libre
 
 bool WriteOutput(unsigned char* to, int size, const Number& result, const char* function) {
     if (size > 0 && !to) Reject(std::string(function) + ": null output");
-    return WriteBytes(result, to, static_cast<std::size_t>(size), function);
+    if (size <= 0) return WriteBytes(result, to, static_cast<std::size_t>(size), function);
+    std::vector<unsigned char> bytes(static_cast<std::size_t>(size));
+    struct WipeOnExit {
+        std::vector<unsigned char>& bytes;
+        ~WipeOnExit() { Wipe(bytes.data(), bytes.size()); }
+    } wipe{bytes};
+    if (!WriteBytes(result, bytes.data(), bytes.size(), function)) return false;
+    const int savedErrno = errno;
+    bool written = false;
+    {
+        const GuestArena::HostWrite writeGuard(to, bytes.size());
+        written = writeGuard.Open() && GuestWritable_nid_no_patch(to, bytes.size()) &&
+            GuestCopyOut_nid_no_patch(to, bytes.data(), bytes.size());
+    }
+    errno = savedErrno;
+    if (!written) Reject(std::string(function) + ": unwritable output");
+    return true;
 }
 
 int ModulusByteCount(const LibreSsl3Rsa* rsa, const char* function) {

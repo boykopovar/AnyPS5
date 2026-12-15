@@ -4,6 +4,8 @@
 #include "SceTypes.hpp"
 #include <cstdlib>
 #include <initializer_list>
+#include <stdexcept>
+#include <string_view>
 #ifdef _WIN32
 #include <windows.h>
 #else
@@ -29,8 +31,18 @@ static void CheckClock(const PthreadCondattr* attr, KernelClockid expected) {
     Require(*attr == handle && *__error_nid_postfix() == 123);
 }
 
+template<typename TCall>
+static bool Faults(TCall call) {
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        return std::string_view(error.what()).find("faults on") != std::string_view::npos;
+    }
+    return false;
+}
+
 static void CheckClockRefused(const PthreadCondattr* attr, KernelClockid* clockId) {
-    Require(pthread_condattr_getclock_nid_postfix(attr, clockId) == GuestEfault);
+    Require(Faults([&] { pthread_condattr_getclock_nid_postfix(attr, clockId); }));
 }
 
 class GuardPage {
@@ -98,7 +110,7 @@ static void CheckBadPointers() {
 
         PthreadCondattr attr = nullptr;
         Require(pthread_condattr_init_nid_postfix(&attr) == 0);
-        Require(pthread_condattr_getclock_nid_postfix(&attr, clockOut) == GuestEfault);
+        CheckClockRefused(&attr, clockOut);
         Require(pthread_condattr_getpshared_nid_postfix(&attr, sharedOut) == GuestEfault);
         Require(scePthreadCondattrGetpshared(&attr, sharedOut) == SceEfault);
         CheckClock(&attr, 0);

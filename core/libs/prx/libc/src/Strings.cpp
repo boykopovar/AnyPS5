@@ -898,7 +898,10 @@ long long APS5_VABI atoll_nid_postfix(const char* str) {
 }
 
 std::div_t APS5_VABI div_nid_postfix(int numerator, int denominator) {
-    if (denominator == -1) return {static_cast<int>(0u - static_cast<unsigned int>(numerator)), 0};
+    if (denominator == -1) {
+        if (numerator == std::numeric_limits<int>::min()) GuestFault_nid_no_patch(__func__);
+        return {static_cast<int>(0u - static_cast<unsigned int>(numerator)), 0};
+    }
     return std::div(numerator, denominator);
 }
 
@@ -1369,19 +1372,54 @@ long double APS5_VABI _WStold_nid_postfix(const char16_t* str, char16_t** endptr
     return ParseAsciiPrefix(str, endptr, [pten](const char* text, char** end) { return _Stoldx_nid_postfix(text, end, pten, nullptr); });
 }
 
+}
+
+namespace {
+
+template<class Character>
+std::basic_string<Character> ReadGuestText(const Character* text, const char* caller) {
+    constexpr std::size_t PageBytes = 0x1000;
+    std::basic_string<Character> result;
+    Character chunk[PageBytes / sizeof(Character)];
+    const int savedErrno = errno;
+    for (std::size_t index = 0;; ) {
+        const auto address = reinterpret_cast<std::uintptr_t>(text + index);
+        std::size_t elements = (PageBytes - address % PageBytes) / sizeof(Character);
+        if (elements == 0) elements = 1;
+        if (!GuestCopyIn_nid_no_patch(chunk, text + index, elements * sizeof(Character))) {
+            errno = savedErrno;
+            GuestFault_nid_no_patch(caller);
+        }
+        for (std::size_t i = 0; i < elements; ++i) {
+            if (chunk[i] == Character{}) {
+                errno = savedErrno;
+                return result;
+            }
+            result.push_back(chunk[i]);
+        }
+        index += elements;
+    }
+}
+
+}
+
+extern "C" {
+
 int APS5_VABI wcscoll_nid_postfix(const char16_t* first, const char16_t* second) {
     return wcscmp_nid_postfix(first, second);
 }
 
 size_t APS5_VABI wcsxfrm_nid_postfix(char16_t* destination, const char16_t* source, size_t count) {
-    const size_t length = Length(source);
-    if (count != 0) std::memcpy(destination, source, (length < count ? length + 1 : count) * sizeof(char16_t));
+    const auto text = ReadGuestText(source, __func__);
+    const size_t length = text.size();
+    if (count != 0 && !GuestCopyOut_nid_no_patch(destination, text.c_str(), (length < count ? length + 1 : count) * sizeof(char16_t))) GuestFault_nid_no_patch(__func__);
     return length;
 }
 
 size_t APS5_VABI strxfrm_nid_postfix(char* destination, const char* source, size_t count) {
-    const size_t length = std::strlen(source);
-    if (count != 0) std::memcpy(destination, source, length < count ? length + 1 : count);
+    const auto text = ReadGuestText(source, __func__);
+    const size_t length = text.size();
+    if (count != 0 && !GuestCopyOut_nid_no_patch(destination, text.c_str(), length < count ? length + 1 : count)) GuestFault_nid_no_patch(__func__);
     return length;
 }
 

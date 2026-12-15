@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <stdexcept>
 #include <vector>
 #ifdef _WIN32
 #include <fcntl.h>
@@ -140,13 +141,20 @@ static int APS5_VABI CallVdprintf(int descriptor, const char* format, ...) {
 }
 
 int main() {
-    *__error_nid_postfix() = 0;
-    Require(strndup_nid_postfix(nullptr, 32) == nullptr);
-    Require(*__error_nid_postfix() == 22);
-
-    *__error_nid_postfix() = 0;
-    Require(strdup_nid_postfix(nullptr) == nullptr);
-    Require(*__error_nid_postfix() == 22);
+    const auto faultsOnNullSource = [](auto call, const char* function) {
+        *__error_nid_postfix() = 71;
+        const auto allocationsBefore = allocations;
+        bool faulted = false;
+        try {
+            call();
+        } catch (const std::runtime_error& error) {
+            faulted = std::strstr(error.what(), function) != nullptr && std::strstr(error.what(), "faults on") != nullptr;
+        }
+        return faulted && *__error_nid_postfix() == 71 && allocations == allocationsBefore;
+    };
+    Require(faultsOnNullSource([] { strndup_nid_postfix(nullptr, 32); }, "strndup_nid_postfix"));
+    Require(faultsOnNullSource([] { strndup_nid_postfix(nullptr, 1); }, "strndup_nid_postfix"));
+    Require(faultsOnNullSource([] { strdup_nid_postfix(nullptr); }, "strdup_nid_postfix"));
 
     *__error_nid_postfix() = 0;
     Require(vasprintf_nid_postfix(nullptr, "format", nullptr) == -1);
@@ -169,6 +177,36 @@ int main() {
     Require(CallVasprintf(inaccessibleDestination, "value=%d", 42) == -1);
     Require(*__error_nid_postfix() == 22);
     Require(allocations == allocationsBeforeBadDestination);
+
+#ifdef _WIN32
+    const auto faultsOnArgument = [](const char* format, std::uint32_t gp, std::uint32_t fp, void* overflow, void* registers) {
+        VaList list{};
+        list.gp_offset = gp;
+        list.fp_offset = fp;
+        list.overflow_arg_area = overflow;
+        list.reg_save_area = registers;
+        char* output = nullptr;
+        try {
+            (void)vasprintf_nid_postfix(&output, format, &list);
+        } catch (const std::runtime_error& error) {
+            return std::strstr(error.what(), "called with an input the console module faults on") != nullptr;
+        }
+        return false;
+    };
+    void* const unmapped = reinterpret_cast<void*>(static_cast<std::uintptr_t>(0x10));
+    Require(faultsOnArgument("%d", 0, 0, unmapped, unmapped));
+    Require(faultsOnArgument("%d", 48, 0, unmapped, unmapped));
+    Require(faultsOnArgument("%f", 0, 176, unmapped, unmapped));
+    Require(faultsOnArgument("%Lf", 0, 0, unmapped, unmapped));
+    bool listFaulted = false;
+    try {
+        (void)vasprintf_nid_postfix(&allocated, "value=%d", reinterpret_cast<VaList*>(unmapped));
+    } catch (const std::runtime_error& error) {
+        listFaulted = std::strstr(error.what(), "called with an input the console module faults on") != nullptr;
+    }
+    Require(listFaulted);
+    Require(allocated == nullptr);
+#endif
 
     InitializeHeap();
 

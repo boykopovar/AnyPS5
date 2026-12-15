@@ -1,5 +1,6 @@
 #include "prx/libSceFreeType/include/Api.hpp"
 #include "prx/libSceFreeType/include/GuestObjects.hpp"
+#include "prx/libSceFreeType/include/SmallBuffer.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
@@ -13,7 +14,6 @@
 #include <new>
 #include <stdexcept>
 #include <string>
-#include <vector>
 
 using namespace FreeType;
 
@@ -119,27 +119,25 @@ bool FitsInt32(std::int64_t value) {
 }
 
 struct OutlineArrays {
-    std::vector<GuestVector> points;
-    std::vector<unsigned char> tags;
-    std::vector<std::uint16_t> contours;
+    SmallBuffer<GuestVector, 128> points;
+    SmallBuffer<unsigned char, 128> tags;
+    SmallBuffer<std::uint16_t, 32> contours;
 };
 
-OutlineArrays ReadOutlineArrays(const GuestOutline& outline, const char* function) {
-    OutlineArrays arrays;
-    if (outline.n_contours == 0) return arrays;
-    arrays.points.resize(outline.n_points);
-    arrays.tags.resize(outline.n_points);
-    arrays.contours.resize(outline.n_contours);
+void ReadOutlineArrays(const GuestOutline& outline, OutlineArrays& arrays, const char* function) {
+    if (outline.n_contours == 0) return;
+    arrays.points.ResizeUninitialized(outline.n_points);
+    arrays.tags.ResizeUninitialized(outline.n_points);
+    arrays.contours.ResizeUninitialized(outline.n_contours);
     if (!outline.points || !outline.tags || !outline.contours ||
-        !GuestCopyIn_nid_no_patch(arrays.points.data(), outline.points, arrays.points.size() * sizeof(GuestVector)) ||
-        !GuestCopyIn_nid_no_patch(arrays.tags.data(), outline.tags, arrays.tags.size()) ||
-        !GuestCopyIn_nid_no_patch(arrays.contours.data(), outline.contours, arrays.contours.size() * sizeof(std::uint16_t))) {
+        !GuestCopyIn_nid_no_patch(arrays.points.Data(), outline.points, arrays.points.Size() * sizeof(GuestVector)) ||
+        !GuestCopyIn_nid_no_patch(arrays.tags.Data(), outline.tags, arrays.tags.Size()) ||
+        !GuestCopyIn_nid_no_patch(arrays.contours.Data(), outline.contours, arrays.contours.Size() * sizeof(std::uint16_t))) {
         NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
     }
     for (const std::uint16_t last : arrays.contours) {
         if (last >= outline.n_points) NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
     }
-    return arrays;
 }
 
 bool StrokedPointsFitInt32(const OutlineArrays& arrays) {
@@ -155,11 +153,11 @@ bool StrokedPointsFitInt32(const OutlineArrays& arrays) {
     return true;
 }
 
-std::vector<FT_Vector> NativePoints(const OutlineArrays& arrays, const char* function) {
-    std::vector<FT_Vector> points;
-    points.reserve(arrays.points.size());
-    for (const GuestVector& point : arrays.points) points.push_back({HostCoordinate(point.x, function), HostCoordinate(point.y, function)});
-    return points;
+void BuildNativePoints(const OutlineArrays& arrays, SmallBuffer<FT_Vector, 128>& points, const char* function) {
+    points.ResizeUninitialized(arrays.points.Size());
+    for (std::size_t index = 0; index < arrays.points.Size(); ++index) {
+        points[index] = {HostCoordinate(arrays.points[index].x, function), HostCoordinate(arrays.points[index].y, function)};
+    }
 }
 
 void ExportWide(const GuestStroker& stroker, unsigned borders, GuestOutline* outline, const char* function) {
@@ -203,8 +201,9 @@ void ExportWide(const GuestStroker& stroker, unsigned borders, GuestOutline* out
         throw std::runtime_error(std::string(function) + ": unwritable outline storage");
     }
 
-    const auto nativePoints = std::make_unique_for_overwrite<FT_Vector[]>(points);
-    FT_Outline native{0, 0, nativePoints.get(), tagTail, contourTail, header.flags};
+    SmallBuffer<FT_Vector, 128> nativePoints;
+    nativePoints.ResizeUninitialized(points);
+    FT_Outline native{0, 0, nativePoints.Data(), tagTail, contourTail, header.flags};
     if (borders == 3) FT_Stroker_Export(stroker.host, &native);
     else FT_Stroker_ExportBorder(stroker.host, borders == 1 ? FT_STROKER_BORDER_LEFT : FT_STROKER_BORDER_RIGHT, &native);
     for (std::size_t index = 0; index < points; ++index) pointTail[index] = {nativePoints[index].x, nativePoints[index].y};
@@ -329,17 +328,17 @@ int APS5_VABI FT_Stroker_ParseOutline_nid_postfix(void* stroker, const GuestOutl
     GuestOutline header{};
     if (!outline || !GuestCopyIn_nid_no_patch(&header, outline, sizeof(header))) return FT_Stroker_ParseOutline(NativeStroker(stroker), nullptr, opened);
     OutlineArrays arrays;
-    if (stroker) arrays = ReadOutlineArrays(header, __func__);
-    std::vector<FT_Vector> converted;
+    if (stroker) ReadOutlineArrays(header, arrays, __func__);
+    SmallBuffer<FT_Vector, 128> converted;
     FT_Vector* points = nullptr;
     if constexpr (SharedPoints) {
         if (stroker && !StrokedPointsFitInt32(arrays)) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
-        points = reinterpret_cast<FT_Vector*>(arrays.points.data());
+        points = reinterpret_cast<FT_Vector*>(arrays.points.Data());
     } else if (stroker) {
-        converted = NativePoints(arrays, __func__);
-        points = converted.data();
+        BuildNativePoints(arrays, converted, __func__);
+        points = converted.Data();
     }
-    FT_Outline native{header.n_contours, header.n_points, points, arrays.tags.data(), arrays.contours.data(), header.flags};
+    FT_Outline native{header.n_contours, header.n_points, points, arrays.tags.Data(), arrays.contours.Data(), header.flags};
     ResetStroke(stroker);
     return FT_Stroker_ParseOutline(NativeStroker(stroker), &native, opened);
 }

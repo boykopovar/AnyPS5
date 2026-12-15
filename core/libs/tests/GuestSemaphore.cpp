@@ -7,7 +7,9 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <mutex>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #ifdef _WIN32
@@ -41,6 +43,14 @@ static void RequireInvalidArguments() {
     Require(sceKernelCreateSema(&rejected, nullptr, 0, 0, 1, nullptr) == SCE_KERNEL_ERROR_EINVAL);
     Require(sceKernelCreateSema(&rejected, reinterpret_cast<const char*>(1), 0, 0, 1, nullptr) == SCE_KERNEL_ERROR_EFAULT);
     Require(sceKernelCreateSema(reinterpret_cast<KernelSema*>(1), "bad output", 0, 0, 1, nullptr) == SCE_KERNEL_ERROR_EFAULT);
+    bool nullOutputFaulted = false;
+    try {
+        sceKernelCreateSema(nullptr, "null output", 0, 0, 1, nullptr);
+    } catch (const std::runtime_error& error) {
+        const char* message = error.what();
+        nullOutputFaulted = std::strncmp(message, "sceKernelCreateSema", 19) == 0 && std::strstr(message, "faults on") != nullptr;
+    }
+    Require(nullOutputFaulted);
     Require(sceKernelCreateSema(&rejected, "rejected", 0, 0, -1, nullptr) == SCE_KERNEL_ERROR_EINVAL);
     for (std::uint32_t attr = 3; attr <= 0x320; ++attr) {
         if (attr >= 0x100 && attr <= 0x102) continue;
@@ -217,8 +227,7 @@ static void RequireInvalidWaitPointers() {
     KernelSema sem = nullptr;
     Require(sceKernelCreateSema(&sem, "wait_pointers", 0, 1, 2, nullptr) == SCE_OK);
     auto* bad = reinterpret_cast<KernelUseconds*>(0x10);
-    Require(sceKernelWaitSema(sem, 3, bad) == SCE_KERNEL_ERROR_EINVAL);
-    Require(sceKernelWaitSema(sem, 1, bad) == SCE_OK);
+    Require(sceKernelWaitSema(sem, 3, bad) == SCE_KERNEL_ERROR_EFAULT);
     errno = 12345;
     Require(sceKernelWaitSema(sem, 1, bad) == SCE_KERNEL_ERROR_EFAULT);
     Require(errno == 12345);
@@ -230,8 +239,9 @@ static void RequireInvalidWaitPointers() {
     Require(sceKernelWaitSema(sem, 1, readOnly) == SCE_KERNEL_ERROR_EFAULT);
     Require(errno == 12345);
     Require(WaiterCount(sem) == 0);
-    Require(sceKernelSignalSema(sem, 1) == SCE_OK);
-    Require(sceKernelWaitSema(sem, 1, readOnly) == SCE_OK);
+    Require(sceKernelWaitSema(sem, 3, readOnly) == SCE_KERNEL_ERROR_EFAULT);
+    Require(*readOnly == 1000);
+    Require(sceKernelPollSema(sem, 1) == SCE_OK);
     Require(sceKernelPollSema(sem, 1) == SCE_KERNEL_ERROR_EBUSY);
     UnmapTimeout(readOnly);
 

@@ -393,6 +393,41 @@ void testSizeOutputAcrossPageBoundary() {
     freeSplitPages(pages);
 }
 
+void expectFuseRejected(Shader* output, const Shader* front, const Shader* back, void* scratch, const std::vector<std::uint8_t>& scratchBefore,
+                        std::size_t scratchBytes, const char* message) {
+    Shader outputBefore{};
+    std::memcpy(&outputBefore, output, sizeof(Shader));
+    expectFailure([&] { sceAgcFuseShaderHalves_0200(output, front, back, scratch); });
+    check(std::memcmp(&outputBefore, output, sizeof(Shader)) == 0, message);
+    check(scratchBytes == 0 || std::memcmp(scratchBefore.data(), scratch, scratchBytes) == 0, message);
+}
+
+void testFuseUnusableGuestPointers() {
+    Halves halves;
+    void* readOnly = allocateGuardPage(true);
+    void* unmapped = allocateGuardPage(false);
+    void* split = allocateSplitPages();
+    check(readOnly != nullptr && unmapped != nullptr && split != nullptr, "the guard pages could not be allocated");
+    SizeAlign size{};
+    check(sceAgcGetFusedShaderSize_0080(&size, &halves.front, &halves.back) == 0, "fused size query failed");
+    std::vector<std::uint8_t> storage(size.m_size + 512, 0xcd);
+    auto* scratch = aligned(storage, 256);
+    const std::vector<std::uint8_t> scratchBefore(scratch, scratch + size.m_size);
+    Shader output{};
+    const auto unreadableHalf = static_cast<const Shader*>(unmapped);
+    expectFuseRejected(&output, unreadableHalf, &halves.back, scratch, scratchBefore, size.m_size, "a fusion with an unreadable front half wrote its output");
+    expectFuseRejected(&output, &halves.front, unreadableHalf, scratch, scratchBefore, size.m_size, "a fusion with an unreadable back half wrote its output");
+    expectFuseRejected(static_cast<Shader*>(readOnly), &halves.front, &halves.back, scratch, scratchBefore, size.m_size, "a fusion into a read-only shader wrote the fused registers");
+    expectFuseRejected(&output, &halves.front, &halves.back, readOnly, scratchBefore, 0, "a fusion into read-only register memory wrote the shader");
+    auto* edge = static_cast<std::uint8_t*>(split) + GuardPageSize - sizeof(ShaderRegister);
+    std::vector<std::uint8_t> splitBefore(static_cast<std::uint8_t*>(split), static_cast<std::uint8_t*>(split) + GuardPageSize);
+    expectFuseRejected(&output, &halves.front, &halves.back, edge, scratchBefore, 0, "a fusion into register memory that crosses into a read-only page wrote the shader");
+    check(std::memcmp(split, splitBefore.data(), GuardPageSize) == 0, "a fusion wrote part of register memory that crosses into a read-only page");
+    freeSplitPages(split);
+    freeGuardPage(unmapped);
+    freeGuardPage(readOnly);
+}
+
 void testFrontConstantBuffer() {
     Halves halves;
     setFrontConstants(halves, 0x11110000u);
@@ -583,6 +618,18 @@ void testHullHalves() {
     Shader noBackSpecials = back;
     noBackSpecials.specials = nullptr;
     expectFailure([&] { sceAgcFuseShaderHalves_0200(&refused, &front, &noBackSpecials, scratch.data()); });
+    void* readOnly = allocateGuardPage(true);
+    void* unmapped = allocateGuardPage(false);
+    check(readOnly != nullptr && unmapped != nullptr, "the guard pages could not be allocated");
+    const auto unreadableHalf = static_cast<const Shader*>(unmapped);
+    const std::vector<std::uint8_t> scratchBefore(reinterpret_cast<const std::uint8_t*>(scratch.data()), reinterpret_cast<const std::uint8_t*>(scratch.data()) + scratch.size() * sizeof(ShaderRegister));
+    const std::size_t scratchBytes = scratchBefore.size();
+    expectFuseRejected(&refused, unreadableHalf, &back, scratch.data(), scratchBefore, scratchBytes, "a hull fusion with an unreadable front half wrote its output");
+    expectFuseRejected(&refused, &front, unreadableHalf, scratch.data(), scratchBefore, scratchBytes, "a hull fusion with an unreadable back half wrote its output");
+    expectFuseRejected(static_cast<Shader*>(readOnly), &front, &back, scratch.data(), scratchBefore, scratchBytes, "a hull fusion into a read-only shader wrote the fused registers");
+    expectFuseRejected(&refused, &front, &back, readOnly, scratchBefore, 0, "a hull fusion into read-only register memory wrote the shader");
+    freeGuardPage(unmapped);
+    freeGuardPage(readOnly);
 }
 
 void testUnversionedSize() {
@@ -631,6 +678,7 @@ int main() {
         testRejections();
         testUnusableGuestPointers();
         testSizeOutputAcrossPageBoundary();
+        testFuseUnusableGuestPointers();
         testFrontConstantBuffer();
         for (const bool frontConstants : {false, true}) {
             for (const bool lastWord : {false, true}) testBackConstantBuffer(*device, frontConstants, lastWord);

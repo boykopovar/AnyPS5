@@ -64,10 +64,6 @@ template<typename T> T* ExchangePacked(PackedPtrStorage& storage, T* pointer) {
     return old;
 }
 
-void Ref(SharedTask* task) {
-    if (task) ++task->refCount;
-}
-
 void Deref(SharedTask* task) {
     if (!task || --task->refCount) return;
     task->refCount = 1;

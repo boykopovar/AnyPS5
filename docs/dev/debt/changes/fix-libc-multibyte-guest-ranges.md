@@ -1,0 +1,5 @@
+# libc
+
+## add Functional
+
+- [`mbsrtowcs` and `mbstowcs`](../../../core/libs/prx/libc/src/Multibyte.cpp) (libc) read the source in blocks of up to 4096 bytes through `GuestCopyIn_nid_no_patch`, shrinking to 1024, 256 and then a byte when a block cannot be copied or the hook refuses it, and write wide characters in blocks of up to 512 units through `GuestCopyOut_nid_no_patch`; a refused block write falls back to single units, so a fault still lands on the same byte or unit. An unreadable source, source slot or destination calls `GuestFault_nid_no_patch`, as the console faults on those pointers. A destination that stops accepting writes keeps what was stored. A null source slot is terminal and clears the state. A refused slot write restores the entry state and leaves the slot unchanged, and a refused first output keeps the pending state so a retry completes the character. Measured 6.4-6.8 ns per character over 1000 ASCII characters, against 703-787 with one copy per byte. Closes when: compared with the console.

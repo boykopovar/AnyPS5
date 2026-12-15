@@ -1,7 +1,9 @@
 #include "prx/libSceIcu/libSceIcu.hpp"
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -485,6 +487,141 @@ void TestLcccChars() {
     }, "addLcccChars with a null impl");
 }
 
+template <typename Function>
+void ExpectGuestFault(Function function, const char* what) {
+    try {
+        function();
+    } catch (const std::runtime_error& error) {
+        if (std::strstr(error.what(), " called with an input the console module faults on")) return;
+    }
+    Expect(false, what);
+}
+
+void TestDecompBoundaryAfter() {
+    const auto* impl = NfkcImpl();
+    const auto* nfkd = Nfkd();
+    std::int32_t without = 0;
+    for (std::int32_t c = -2; c <= MaxCodePoint + 2; ++c) {
+        const auto expected = unorm2_hasBoundaryAfter_nid_postfix(nfkd, c) != 0;
+        const auto actual = _ZNK6icu_6815Normalizer2Impl22hasDecompBoundaryAfterEi_nid_postfix(impl, c) != 0;
+        ExpectAt(actual == expected, "hasDecompBoundaryAfter matches the NFKD boundary", c);
+        if (!actual) ++without;
+    }
+    Expect(without > 500, "hasDecompBoundaryAfter saw code points without a boundary");
+
+    const auto norm16 = _ZNK6icu_6815Normalizer2Impl28norm16HasDecompBoundaryAfterEt_nid_postfix;
+    Expect(norm16(impl, 0) != 0, "norm16 0 has a boundary after");
+    Expect(norm16(impl, 0xfc00) != 0, "MIN_NORMAL_MAYBE_YES has a boundary after");
+    Expect(norm16(impl, 0xfe00) != 0, "JAMO_VT has a boundary after");
+    Expect(norm16(impl, 0xfe02) == 0, "MIN_YES_YES_WITH_CC has no boundary after");
+    Expect(norm16(impl, 0xffff) == 0, "the largest norm16 has no boundary after");
+    ExpectThrow<std::invalid_argument>([] { _ZNK6icu_6815Normalizer2Impl22hasDecompBoundaryAfterEi_nid_postfix(nullptr, 'A'); },
+                                       "hasDecompBoundaryAfter with a null impl");
+    ExpectThrow<std::invalid_argument>([] { _ZNK6icu_6815Normalizer2Impl28norm16HasDecompBoundaryAfterEt_nid_postfix(nullptr, 0); },
+                                       "norm16HasDecompBoundaryAfter with a null impl");
+}
+
+struct StartRecorder {
+    std::vector<std::int32_t> starts;
+};
+
+void APS5_VABI RecordStart(USet* set, std::int32_t c) {
+    reinterpret_cast<StartRecorder*>(set)->starts.push_back(c);
+}
+
+void APS5_VABI UnexpectedRange(USet*, std::int32_t, std::int32_t) {
+    std::abort();
+}
+
+Icu::SetAdder Adder(StartRecorder& recorder) {
+    return Icu::SetAdder{reinterpret_cast<USet*>(&recorder), RecordStart, UnexpectedRange, nullptr, nullptr, UnexpectedRange};
+}
+
+void TestPropertyStarts() {
+    const auto addStarts = _ZNK6icu_6815Normalizer2Impl17addPropertyStartsEPK9USetAdderR10UErrorCode_nid_postfix;
+    const auto getFcd16 = _ZNK6icu_6815Normalizer2Impl8getFCD16Ei_nid_postfix;
+    const auto before = _ZNK6icu_6815Normalizer2Impl23hasDecompBoundaryBeforeEi_nid_postfix;
+    const auto after = _ZNK6icu_6815Normalizer2Impl22hasDecompBoundaryAfterEi_nid_postfix;
+    const auto* nfcImpl = _ZN6icu_6818Normalizer2Factory7getImplEPKNS_11Normalizer2E_nid_postfix(Nfc());
+    for (const auto* impl : {nfcImpl, NfkcImpl(), NfkcCasefoldImpl()}) {
+        StartRecorder recorder;
+        const auto adder = Adder(recorder);
+        std::int32_t error = 0x7f;
+        addStarts(impl, &adder, &error);
+        ExpectInt(error, 0x7f, "addPropertyStarts leaves the status");
+        const auto& starts = recorder.starts;
+        Expect(starts.size() > 1000 && starts[0] == 0, "addPropertyStarts adds the range starts");
+        Expect(starts.back() == 0xd7a4, "addPropertyStarts ends with the code point after the Hangul syllables");
+        for (std::int32_t syllable = 0xac00; syllable < 0xd7a4; syllable += 28) {
+            Expect(std::count(starts.begin(), starts.end(), syllable) >= 1 && std::count(starts.begin(), starts.end(), syllable + 1) >= 1,
+                   "addPropertyStarts adds each Hangul LV syllable and the next code point");
+        }
+        std::vector<bool> isStart(MaxCodePoint + 2);
+        for (const auto start : starts) {
+            ExpectAt(start >= 0 && start <= MaxCodePoint + 1, "addPropertyStarts adds code points", start);
+            isStart[start] = true;
+        }
+        for (std::int32_t c = 1; c <= MaxCodePoint; ++c) {
+            if (isStart[c]) continue;
+            ExpectAt(getFcd16(impl, c) == getFcd16(impl, c - 1) && before(impl, c) == before(impl, c - 1) &&
+                         after(impl, c) == after(impl, c - 1),
+                     "code points between starts share their normalization data", c);
+        }
+        StartRecorder repeated;
+        const auto again = Adder(repeated);
+        addStarts(impl, &again, nullptr);
+        Expect(repeated.starts == starts, "addPropertyStarts ignores the status");
+    }
+    ExpectGuestFault([&] { addStarts(nfcImpl, nullptr, nullptr); }, "addPropertyStarts with a null adder");
+    ExpectGuestFault([&] {
+        Icu::SetAdder empty{};
+        addStarts(nfcImpl, &empty, nullptr);
+    }, "addPropertyStarts with a null add function");
+    ExpectThrow<std::invalid_argument>([] {
+        StartRecorder recorder;
+        const auto adder = Adder(recorder);
+        _ZNK6icu_6815Normalizer2Impl17addPropertyStartsEPK9USetAdderR10UErrorCode_nid_postfix(nullptr, &adder, nullptr);
+    }, "addPropertyStarts with a null impl");
+
+    const auto addCanonStarts = _ZNK6icu_6815Normalizer2Impl26addCanonIterPropertyStartsEPK9USetAdderR10UErrorCode_nid_postfix;
+    const auto starter = _ZNK6icu_6815Normalizer2Impl21isCanonSegmentStarterEi_nid_postfix;
+    for (const auto* impl : {nfcImpl, NfkcImpl()}) {
+        StartRecorder recorder;
+        const auto adder = Adder(recorder);
+        std::int32_t error = Success;
+        addCanonStarts(impl, &adder, &error);
+        ExpectInt(error, Success, "addCanonIterPropertyStarts status");
+        const auto& starts = recorder.starts;
+        Expect(starts.size() > 100 && starts[0] == 0 && std::is_sorted(starts.begin(), starts.end()),
+               "addCanonIterPropertyStarts adds increasing range starts");
+        std::vector<bool> isStart(MaxCodePoint + 2);
+        for (const auto start : starts) isStart[start] = true;
+        std::int32_t changes = 0;
+        for (std::int32_t c = 1; c <= MaxCodePoint; ++c) {
+            const bool same = starter(impl, c) == starter(impl, c - 1);
+            ExpectAt(isStart[c] || same, "code points between canonical starts share the segment starter property", c);
+            if (!same) ++changes;
+        }
+        Expect(changes > 100, "addCanonIterPropertyStarts covers segment starter changes");
+
+        StartRecorder untouched;
+        const auto failing = Adder(untouched);
+        error = IllegalArgument;
+        addCanonStarts(impl, &failing, &error);
+        ExpectInt(error, IllegalArgument, "addCanonIterPropertyStarts with a failing status keeps it");
+        Expect(untouched.starts.empty(), "addCanonIterPropertyStarts with a failing status adds nothing");
+        error = IllegalArgument;
+        addCanonStarts(impl, nullptr, &error);
+        ExpectThrow<std::invalid_argument>([&] { addCanonStarts(impl, &failing, nullptr); },
+                                           "addCanonIterPropertyStarts with a null status");
+        ExpectGuestFault([&] {
+            std::int32_t status = Success;
+            addCanonStarts(impl, nullptr, &status);
+        }, "addCanonIterPropertyStarts with a null adder");
+    }
+}
+
+
 }
 
 int main() {
@@ -496,6 +633,8 @@ int main() {
     TestCompositionAndBoundaries();
     TestCanonIterData();
     TestLcccChars();
+    TestDecompBoundaryAfter();
+    TestPropertyStarts();
     std::puts("normalizer2 accessor tests passed");
     return 0;
 }

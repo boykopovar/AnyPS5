@@ -10,7 +10,7 @@ python3 tools/run_report_summary.py path/to/anyps5-report.json
 
 The summary includes the run result, the furthest observed stage, rendering counts, system details, and available missing-function and shader diagnostics. It says when a section was not collected or a list was truncated. The tool writes UTF-8 to stdout. It reads the local report and does not upload it.
 
-The command exits with 0 when it prints a summary, even if the run recorded in the report failed. It exits with 2 when it cannot read or interpret the report. Use the summary's `Result` line or the JSON report's `run.exit` field to check how the game ended.
+The command exits with 0 when it prints a summary, even if the run recorded in the report failed. It exits with 2 when it cannot read or interpret the report. Use the summary's `Result` line or the JSON report's `run.exit` field to check how the app ended.
 
 Windows PowerShell 5.1 writes UTF-16LE by default when you redirect a command with `>`. To save the summary as UTF-8, let `cmd` redirect the output.
 
@@ -26,13 +26,13 @@ observations the runtime left out of the JSON.
 
 ## Triage multiple reports
 
-Pass the report files to `--triage` to print a JSON overview without starting a game:
+Pass the report files to `--triage` to print a JSON overview without starting an app:
 
 ```sh
 python3 tools/run_report_summary.py --triage run-a/anyps5-report.json run-b/anyps5-report.json
 ```
 
-The version 1 `anyps5-run-triage` output includes the input count, unique runs, duplicate reports, and groups by title ID, game content version, build commit, release and modification state. An unknown value stays `null`. These groups describe the supplied reports. They do not establish that the runs used identical hardware or settings.
+The version 1 `anyps5-run-triage` output includes the input count, unique runs, duplicate reports, and groups by title ID, content version, build commit, release and modification state. An unknown value stays `null`. These groups describe the supplied reports. They do not establish that the runs used identical hardware or settings.
 
 Each group counts recorded exit types, stages and stop reasons. Its missing-function list counts the runs that observed each function and the total recorded calls. Missing-function coverage separates complete lists, partial lists and runs that did not collect the data. A recovered or incomplete run, or a run that omitted missing functions, has partial coverage when collection was on. Only a complete empty list is counted in `complete_without_observations`. An absent report contributes no evidence.
 
@@ -45,11 +45,11 @@ Copies with the same run ID and matching triage data count once. If two reports 
 
 ## Switching it off
 
-The report is written by default. Turn it off with the launch flag `--aps5-report=off` or the environment variable `APS5_REPORT=0`. The flag wins over the environment variable, and the environment variable wins over the default (on). There is no ini setting. The flag needs a game converted with a new enough relinker; the environment variable also works with older conversions. The runtime reads the flag from the command line and does not remove it, so the game can see `--aps5-report=...` in its arguments. When the game relaunches itself, the choice is passed on through `APS5_REPORT`.
+The report is written by default. Turn it off with the launch flag `--aps5-report=off` or the environment variable `APS5_REPORT=0`. The flag wins over the environment variable, and the environment variable wins over the default (on). There is no ini setting. The flag needs an app converted with a new enough relinker; the environment variable also works with older conversions. The runtime reads the flag from the command line and does not remove it, so the app can see `--aps5-report=...` in its arguments. When the app relaunches itself, the choice is passed on through `APS5_REPORT`.
 
 ## Where it goes
 
-`anyps5-report.json` is written next to the game's executable. If the report can't be written there, look under `reports/<run id>/` in the AnyPS5 data directory for your operating system.
+`anyps5-report.json` is written next to the app's executable. If the report can't be written there, look under `reports/<run id>/` in the AnyPS5 data directory for your operating system.
 
 - Windows uses `%LOCALAPPDATA%\AnyPS5`.
 - Linux uses `$XDG_DATA_HOME/AnyPS5` when `XDG_DATA_HOME` is an absolute path, otherwise `$HOME/.local/share/AnyPS5`.
@@ -57,7 +57,7 @@ The report is written by default. Turn it off with the launch flag `--aps5-repor
 
 On a clean exit, the success message shows only the report filename. The fallback folder name is the report's `run.id`, a random string of 32 lowercase hex characters.
 
-The report is written once, when the run ends through the guest's `exit` or `_exit`, and on Linux and macOS also when the entry returns or the host calls `std::exit`. On Windows only `exit` and `_exit` write a report: a return from the entry writes none, because exit handlers of a DLL run inside the loader lock. The Windows and macOS code and the junction test have not been run. A run that stops on an exception nothing catches (`std::terminate`), such as a call to a function that is not implemented, writes the report with exit `abort` before the terminate handler runs, or after it when the game installed its own handler. A run that is killed or crashes writes no report.
+The report is written once, when the run ends through the guest's `exit` or `_exit`, and on Linux and macOS also when the entry returns or the host calls `std::exit`. On Windows only `exit` and `_exit` write a report: a return from the entry writes none, because exit handlers of a DLL run inside the loader lock. The Windows and macOS code and the junction test have not been run. A run that stops on an exception nothing catches (`std::terminate`), such as a call to a function that is not implemented, writes the report with exit `abort` before the terminate handler runs, or after it when the app installed its own handler. A run that is killed or crashes writes no report.
 
 ## What `anyps5.modified` means
 
@@ -77,30 +77,30 @@ Every text value in the report goes through the same filter for user names, host
 |---|---|
 | `stage` | The furthest milestone the runtime observed. `unknown` is the starting value. The runtime never claims `converts`: conversion happens in the converter. |
 | `loads` | The entry bridge reached its startup handoff. On Windows this is after loading the startup libraries and resolving required eager imports. Imports can still load later. |
-| `starts` | The entry bridge reached the call to the game's main entry point. |
-| `first-draw` | A real game draw or dispatch was submitted to the GPU. |
-| `presents` | The GPU accepted a game frame for display. This does not prove the frame was visible or not black. |
+| `starts` | The entry bridge reached the call to the app's main entry point. |
+| `first-draw` | The app submitted a draw or dispatch to the GPU. |
+| `presents` | The GPU accepted a frame from the app for display. This does not prove the frame was visible or not black. |
 | `milestones` | Seconds since start for each observed milestone. |
-| `exit` | `clean`, `crash`, `abort` or `killed`. A non-zero exit code from the game is not automatically a crash. |
+| `exit` | `clean`, `crash`, `abort` or `killed`. A non-zero exit code from the app is not automatically a crash. |
 | `exitCode` | The process exit code when known, otherwise null. |
 | `averageFps`, `fpsWindowSeconds` | Frames per second measured from the first presented frame to the last, and the length of that window. Both are null with fewer than two presented frames. |
 | `frameMs` | Frame-time percentiles in milliseconds: `p50`, `p90` and `p99` of the intervals between presented frames, over the most recent 2,048 intervals. Null with fewer than two presented frames, or when milestones are not covered. For `n` sorted intervals, percentile `p` is the value at zero-based position `floor(p * n)`, or the last value when that position is past the end. This is the same math the optional performance trace uses. It is not nearest-rank: with 10 intervals, `p50` is the 6th value and `p90` the 10th, where nearest-rank gives the 5th and the 9th. `tools/presentmon_compare.py` reports nearest-rank, so its `p99` can be one rank lower than this one for the same frames. |
-| `longestFrameMs` | The longest interval between two presented frames over the whole run, in milliseconds. A frame that stays on screen for most of the run, because the game froze or sat on a screen that does not redraw, shows here even when `averageFps` and `frameMs` look ordinary. Null with fewer than two presented frames, or when milestones are not covered. Reports from builds before this field have no `longestFrameMs`. |
+| `longestFrameMs` | The longest interval between two presented frames over the whole run, in milliseconds. A frame that stays on screen for most of the run, because the app froze or sat on a screen that does not redraw, shows here even when `averageFps` and `frameMs` look ordinary. Null with fewer than two presented frames, or when milestones are not covered. Reports from builds before this field have no `longestFrameMs`. |
 | `recovered`, `incomplete` | `incomplete` is true when an observation had to be dropped. |
 
 ## Run recipe
 
 After writing `anyps5-report.json`, the runtime tries to write `anyps5-recipe.json` beside it. The recipe records `run.id`, `anyps5.commit` (the build commit, or null), `argv` (the process arguments), and `environment` (set `ANYPS5_*` variables that pass the name filter). `configFiles` records the filename from `ANYPS5_INPUT_CONFIG` when supplied. The runtime does not discover default input mappings or per-title profiles for this list.
 
-`input` records where the controller input came from. `recording` is `anyps5-pad.txt` when the runtime wrote the run's input beside the report (see below), otherwise null, and `recordingTruncated` is true when that file stopped at its size limit. `script`, `replay` and `record` are the file names, without folders, given in `APS5_PAD_SCRIPT`, `APS5_PAD_REPLAY` and `APS5_PAD_RECORD`, or null; `scriptLoopMs` is `APS5_PAD_SCRIPT_LOOP_MS` when a script loops. `live` is true when `APS5_PAD_INPUT_FILE` or `APS5_PAD_SCRIPT_LIVE` was set, so some input arrived while the game ran and only a recording holds it. `keyboardIgnored` is true when `APS5_NO_PAD_INPUT` was set.
+`input` records where the controller input came from. `recording` is `anyps5-pad.txt` when the runtime wrote the run's input beside the report (see below), otherwise null, and `recordingTruncated` is true when that file stopped at its size limit. `script`, `replay` and `record` are the file names, without folders, given in `APS5_PAD_SCRIPT`, `APS5_PAD_REPLAY` and `APS5_PAD_RECORD`, or null; `scriptLoopMs` is `APS5_PAD_SCRIPT_LOOP_MS` when a script loops. `live` is true when `APS5_PAD_INPUT_FILE` or `APS5_PAD_SCRIPT_LIVE` was set, so some input arrived while the app ran and only a recording holds it. `keyboardIgnored` is true when `APS5_NO_PAD_INPUT` was set.
 
-When the report is on and `APS5_PAD_RECORD` is not set, the runtime keeps every change of the buttons, sticks and analog triggers the game reads from controller port 0, whatever it came from (a controller, the keyboard, a pad script or `APS5_PAD_INPUT_FILE`), and writes it as `anyps5-pad.txt` beside the report, in the format `APS5_PAD_RECORD` writes. Start the game with `APS5_PAD_REPLAY=anyps5-pad.txt` to press the same buttons at the same times from its first read of the controller. The file holds at most 4 MiB; the changes after that are left out, and the replay holds the last state kept. A run whose game never read the controller writes no file, and an older `anyps5-pad.txt` in the folder is removed, so the file beside a report is always from that run. A run that ends without writing its report, such as a crash, writes no input file either.
+When the report is on and `APS5_PAD_RECORD` is not set, the runtime keeps every change of the buttons, sticks and analog triggers the app reads from controller port 0, whatever it came from (a controller, the keyboard, a pad script or `APS5_PAD_INPUT_FILE`), and writes it as `anyps5-pad.txt` beside the report, in the format `APS5_PAD_RECORD` writes. Start the app with `APS5_PAD_REPLAY=anyps5-pad.txt` to press the same buttons at the same times from its first read of the controller. The file holds at most 4 MiB; the changes after that are left out, and the replay holds the last state kept. A run in which the app never read the controller writes no file, and an older `anyps5-pad.txt` in the folder is removed, so the file beside a report is always from that run. A run that ends without writing its report, such as a crash, writes no input file either.
 
 Values pass through the same text filter as the report, so a path or a user name shows as `[redacted]`. A variable whose name contains `TOKEN`, `KEY`, `PASSWORD` or `SECRET` is never written, whatever its value. If writing the recipe fails, the report is still available.
 
 ## Stop
 
-`stop.kind` is `none` and `stop.reason` is `guest-exit` for a run that ended through the exit path. When the host asked the game to quit first, `stop.reason` is `quit-requested`: the message is `The window was closed.` when the window was closed, and says the run was asked to quit without its window being closed when the request came another way, such as SIGTERM from `timeout`, Ctrl+C or a Quit command. A run that ended in `std::terminate` has `stop.reason` `runtime-stop`: `stop.kind` is `missing-function` with the function and its `source` when a function that is not implemented threw, otherwise `other` with the exception's text as the message. The schema lists the other kinds and reasons; this build writes only these.
+`stop.kind` is `none` and `stop.reason` is `guest-exit` for a run that ended through the exit path. When the host asked the app to quit first, `stop.reason` is `quit-requested`: the message is `The window was closed.` when the window was closed, and says the run was asked to quit without its window being closed when the request came another way, such as SIGTERM from `timeout`, Ctrl+C or a Quit command. A run that ended in `std::terminate` has `stop.reason` `runtime-stop`: `stop.kind` is `missing-function` with the function and its `source` when a function that is not implemented threw, otherwise `other` with the exception's text as the message. The schema lists the other kinds and reasons; this build writes only these.
 
 ## What `system` holds
 
@@ -121,7 +121,7 @@ Values pass through the same text filter as the report, so a path or a user name
 - `milestones.firstDraw` is set when a batch that carries a recorded guest draw or dispatch has been accepted by the GPU queue. A guest draw counts in either kind of batch the runtime submits; a guest compute dispatch counts only when it is recorded into the runtime's main batch (a dispatch that is submitted and waited for on its own does not set the milestone). `firstPresent` and `framesPresented` count guest display buffers that the swapchain queue accepted (a suboptimal one too); internal clears, test pixels and rejected presents are not counted. On Windows, `loaded` is recorded before running guest startup initializers or preparing the main entry's arguments. `started` is recorded immediately before passing control to that entry.
 - `missing.functions` counts calls to a function the runtime does not implement. The library is the folder the stub is compiled in; a call from older code that does not say where it is made has a null library. The name is the exported name without the runtime's suffix; a name that does not fit the schema is not listed and is counted in `truncated.functions`.
 - `shaders.compiled` and `failed` count compilations where they happen (once per variant); reuse of a variant, in memory or from the disk cache, counts as a cache hit.
-- `shaders.compileMs` is the total wall time spent in those compilations, failed ones included, in milliseconds. `shaders.slowCompiles` counts compilations that took more than 100 ms. Both are left out when shader coverage is off. These are measured on the machine that ran the game, so compare them only on the same machine.
+- `shaders.compileMs` is the total wall time spent in those compilations, failed ones included, in milliseconds. `shaders.slowCompiles` counts compilations that took more than 100 ms. Both are left out when shader coverage is off. These are measured on the machine that ran the app, so compare them only on the same machine.
 - `shaders.unsupported` lists instructions the recompiler could not translate, by encoding family and numeric opcode (the name is null). It also lists instructions met in shaders that were prepared and never used, so an entry does not by itself mean the run stopped on it; the stop says that.
 - `shaders.imageFormats` counts guest format lookups, internal ones included, with the use shown as `other`, plus the formats the runtime rejected. It measures how often a format was looked up, not how many images used it. `shaders.descriptors` counts the bindings of shaders as they were prepared for a draw; the count measures use, not distinct shaders.
 - `truncated` counts entries (a function, an instruction, a format, a binding kind) that were dropped, once each however many calls they made. When a hook had to give up an observation because the collector was busy, the matching count is at least 1 and the report is marked `incomplete`.

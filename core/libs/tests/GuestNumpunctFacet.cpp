@@ -69,6 +69,17 @@ void RequireThrows(Function function) {
     Require(thrown);
 }
 
+template<class Function>
+void RequireGuestFault(Function function, const char* name) {
+    bool thrown = false;
+    try {
+        function();
+    } catch (const std::runtime_error& error) {
+        thrown = std::strncmp(error.what(), name, std::strlen(name)) == 0 && std::strstr(error.what(), "faults on") != nullptr;
+    }
+    Require(thrown);
+}
+
 const GuestLocale::FacetVtable* NumpunctVtable() {
     return reinterpret_cast<const GuestLocale::FacetVtable*>(&_ZTVSt8numpunctIcE_nid_postfix[2]);
 }
@@ -247,8 +258,8 @@ void CheckDestructors() {
 void CheckNullFacet() {
     const Locinfo locinfo;
     ResetHeapRecord();
-    RequireThrows<std::invalid_argument>([] { _ZNSt8numpunctIcE5_TidyEv_nid_postfix(nullptr); });
-    RequireThrows<std::invalid_argument>([&] { _ZNSt8numpunctIcE5_InitERKSt8_Locinfob_nid_postfix(nullptr, &locinfo.storage, false); });
+    RequireGuestFault([] { _ZNSt8numpunctIcE5_TidyEv_nid_postfix(nullptr); }, "_ZNSt8numpunctIcE5_TidyEv_nid_postfix");
+    RequireGuestFault([&] { _ZNSt8numpunctIcE5_InitERKSt8_Locinfob_nid_postfix(nullptr, &locinfo.storage, false); }, "_ZNSt8numpunctIcE5_InitERKSt8_Locinfob_nid_postfix");
     RequireThrows<std::invalid_argument>([&] { NumpunctInit_nid_no_patch(nullptr, &locinfo.storage, false); });
     RequireThrows<std::invalid_argument>([] { _ZNSt8numpunctIcEC1Em_nid_postfix(nullptr, 0); });
     RequireThrows<std::invalid_argument>([] { _ZNSt8numpunctIcEC2Em_nid_postfix(nullptr, 0); });

@@ -396,7 +396,7 @@ void DefineModule(SpirvEmitterState& state) {
         DefineTessellationExecutionModes(state);
     }
     state.entryLabel = state.module.AllocateId();
-    EmitBaseHeader(state.module, state.program, state.stencilReplayLateStore || state.requirements.imageAtomicLocks || state.requirements.bufferAtomicLocks || state.requirements.narrowImageAtomicLocks);
+    EmitBaseHeader(state.module, state.program, state.stencilReplayLateStore || state.requirements.imageAtomicLocks || state.requirements.bufferAtomicLocks || state.requirements.narrowImageAtomicLocks || state.requirements.gdsAtomicLocks);
     for (const auto capability : state.requirements.capabilities) {
         state.module.EmitCapability(capability);
     }
@@ -412,7 +412,7 @@ void DefineModule(SpirvEmitterState& state) {
         state.module.EmitCapability(spv::CapabilityInt64);
         state.module.EmitCapability(spv::CapabilityInt64Atomics);
     }
-    if (state.requirements.gdsInt64Atomics) {
+    if (state.requirements.gdsInt64Atomics && !state.requirements.gdsAtomicLocks) {
         if (std::find(state.supportedCapabilities.begin(), state.supportedCapabilities.end(), static_cast<std::uint32_t>(spv::CapabilityInt64Atomics)) == state.supportedCapabilities.end()) {
             FailEmit("64-bit GDS atomics need shaderBufferInt64Atomics");
         }
@@ -425,6 +425,12 @@ void DefineModule(SpirvEmitterState& state) {
     if (state.requirements.ldsBufferInt64Atomics) {
         state.module.EmitCapability(spv::CapabilityInt64);
         state.module.EmitCapability(spv::CapabilityInt64Atomics);
+    }
+    if (state.requirements.ldsSharedInt64Atomics) {
+        state.module.EmitCapability(spv::CapabilityInt64);
+        state.module.EmitCapability(spv::CapabilityInt64Atomics);
+        state.module.EmitCapability(spv::CapabilityWorkgroupMemoryExplicitLayoutKHR);
+        state.module.EmitExtension("SPV_KHR_workgroup_memory_explicit_layout");
     }
     if (state.requirements.narrowImageAtomicLocks) {
         for (const auto capability : {spv::CapabilityStorageImageReadWithoutFormat, spv::CapabilityStorageImageWriteWithoutFormat}) {
@@ -527,10 +533,7 @@ void DefineModule(SpirvEmitterState& state) {
         }
         state.module.EmitCapability(spv::CapabilityFloat64);
         state.module.AddExecutionMode(state.mainFunc, spv::ExecutionModeSignedZeroInfNanPreserve, 64u);
-        if (state.float64DenormPreserve) {
-            state.module.EmitCapability(spv::CapabilityDenormPreserve);
-            state.module.AddExecutionMode(state.mainFunc, spv::ExecutionModeDenormPreserve, 64u);
-        }
+        if (state.float64DenormPreserve) EmitF64DenormPreserve(state);
     }
     if (const auto* workgroup = ShaderWorkgroupInput(state)) {
         const auto local = WorkgroupLocalSize(state, *workgroup);

@@ -4,6 +4,7 @@
 #ifndef CORE_LIBS_PRX_LIBSCEFONT_INCLUDE_FONTINTERNAL_HPP
 #define CORE_LIBS_PRX_LIBSCEFONT_INCLUDE_FONTINTERNAL_HPP
 
+#include <array>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
@@ -49,10 +50,61 @@ constexpr std::uint8_t STYLE_FRAME_FLAG_SLANT = 0x02;
 constexpr std::uint8_t STYLE_FRAME_FLAG_WEIGHT = 0x04;
 constexpr float POINTS_PER_INCH = 72.0f;
 
+struct FaceSizeCache {
+    bool valid = false;
+    FT_F26Dot6 charW = 0;
+    FT_F26Dot6 charH = 0;
+    FT_UInt dpiX = 0;
+    FT_UInt dpiY = 0;
+    FT_F26Dot6 usedW = 0;
+    FT_F26Dot6 usedH = 0;
+    FT_Fixed appliedXScale = 0;
+    FT_Fixed appliedYScale = 0;
+    FT_UShort appliedXPpem = 0;
+    FT_UShort appliedYPpem = 0;
+};
+
+struct CmapCacheEntry {
+    bool valid = false;
+    std::uint32_t code = 0;
+    FT_Face face = nullptr;
+    FT_UInt glyphIndex = 0;
+};
+
+struct GlyphMetricsCacheEntry {
+    bool valid = false;
+    bool useCachedStyle = false;
+    std::uint32_t code = 0;
+    FT_F26Dot6 charW = 0;
+    FT_F26Dot6 charH = 0;
+    std::uint32_t slantBits = 0;
+    FontGlyphMetrics metrics{};
+};
+
+struct RenderedGlyphCacheEntry {
+    bool valid = false;
+    FT_Face face = nullptr;
+    std::uint32_t glyphIndex = 0;
+    FT_Fixed xScale = 0;
+    FT_Fixed yScale = 0;
+    FT_UShort xPpem = 0;
+    FT_UShort yPpem = 0;
+    std::uint32_t slantBits = 0;
+    FT_Pos deltaX = 0;
+    FT_Pos deltaY = 0;
+    int glyphW = 0;
+    int glyphH = 0;
+    int bitmapLeft = 0;
+    int bitmapTop = 0;
+    FontGlyphMetrics metrics{};
+    std::vector<std::uint8_t> pixels;
+};
+
 struct FallbackFace {
     std::shared_ptr<const std::vector<unsigned char>> data;
     FT_Face face = nullptr;
     std::uint32_t subFontIndex = 0;
+    FaceSizeCache sizeCache{};
 };
 
 struct FontState {
@@ -61,6 +113,11 @@ struct FontState {
     std::vector<FallbackFace> fallbacks;
     std::map<int, int> scriptLanguages;
     int attribute = 0;
+    FaceSizeCache faceSize{};
+    std::array<CmapCacheEntry, 256> cmapCache{};
+    std::array<GlyphMetricsCacheEntry, 256> metricsCache{};
+    std::array<RenderedGlyphCacheEntry, 64> renderCache{};
+    std::size_t renderCacheCursor = 0;
 
     FontState() = default;
     FontState(const FontState&) = delete;
@@ -113,7 +170,7 @@ FontCtxEntry* AcquireFontCtxEntry(void* ctx, std::uint32_t index, std::uint32_t 
 void ReleaseFontCtxEntryLock(FontCtxEntry* entry, std::uint32_t modeLow, std::uint32_t lockWord);
 FontObj* FindSubFont(FontObj* head, std::uint32_t subFontIndex);
 void* FontContext(const FontLibNative* library, const FontHandleNative* font);
-void ReleaseFontObjectsForHandle(FontHandleNative* font);
+int ReleaseFontObjectsForHandle(FontHandleNative* font);
 
 FontState* TryGetState(FontHandle handle);
 FontState& ResetState(FontHandle handle);
@@ -121,7 +178,14 @@ void RemoveState(FontHandle handle);
 void LoadStateFace(FontState& state, std::shared_ptr<const std::vector<unsigned char>> bytes, std::uint32_t subFontIndex);
 void AddStateFallbackFace(FontState& state, std::shared_ptr<const std::vector<unsigned char>> bytes, std::uint32_t subFontIndex);
 FT_Face FallbackFaceForCode(const FontState& state, std::uint32_t code, FT_UInt* glyphIndex);
+FT_Face FaceForCode(FontState& state, std::uint32_t code, FT_UInt* glyphIndex);
 FT_Face FaceForCode(const FontState& state, std::uint32_t code, FT_UInt* glyphIndex);
+int SetStateFaceCharSize(FontState& state, FT_Face face, FT_F26Dot6 charW, FT_F26Dot6 charH, FT_UInt dpiX, FT_UInt dpiY, FT_F26Dot6* usedW = nullptr, FT_F26Dot6* usedH = nullptr);
+void InvalidateStateFaceSizeCache(FontState& state, FT_Face face);
+bool LookupGlyphMetrics(const FontState& state, std::uint32_t code, FT_F26Dot6 charW, FT_F26Dot6 charH, std::uint32_t slantBits, bool useCachedStyle, FontGlyphMetrics* metrics);
+void StoreGlyphMetrics(FontState& state, std::uint32_t code, FT_F26Dot6 charW, FT_F26Dot6 charH, std::uint32_t slantBits, bool useCachedStyle, const FontGlyphMetrics& metrics);
+const RenderedGlyphCacheEntry* FindRenderedGlyph(const FontState& state, FT_Face face, std::uint32_t glyphIndex, FT_Fixed xScale, FT_Fixed yScale, FT_UShort xPpem, FT_UShort yPpem, std::uint32_t slantBits, FT_Pos deltaX, FT_Pos deltaY);
+RenderedGlyphCacheEntry& AcquireRenderedGlyphSlot(FontState& state, FT_Face face, std::uint32_t glyphIndex, FT_Fixed xScale, FT_Fixed yScale, FT_UShort xPpem, FT_UShort yPpem, std::uint32_t slantBits, FT_Pos deltaX, FT_Pos deltaY);
 
 bool IsSystemFontSet(std::uint32_t fontSetType);
 std::filesystem::path SystemFontDirectory();

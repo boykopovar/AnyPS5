@@ -1686,6 +1686,12 @@ LibreSsl3EvpPkey* NewEcPkey(EcKey* ecKey) {
     return key;
 }
 
+void EcPropertyQueries() {
+    auto* key = NewEcPkey(EC_KEY_new_by_curve_name_nid_postfix(708));
+    Require(EVP_PKEY_bits_nid_postfix(key) == 161);
+    ReleaseKey(key);
+}
+
 void EcdhDerivation() {
     constexpr int P256 = 415;
     constexpr int P384 = 715;
@@ -1823,6 +1829,100 @@ void EcdhDerivation() {
     Require(copied->group != nullptr && copied->group->curve.nid == P256);
     EVP_PKEY_free_nid_disambig1_nid_postfix(source);
     EVP_PKEY_free_nid_disambig1_nid_postfix(destination);
+
+    const auto newBignum = [](std::uint64_t value) {
+        auto* number = BN_new_nid_postfix();
+        Require(number != nullptr && BN_set_word_nid_postfix(number, value) == 1);
+        return number;
+    };
+    const auto byteValue = [](const void* number) {
+        unsigned char value = 0;
+        Require(number != nullptr && BN_num_bits_nid_postfix(static_cast<const Bignum*>(number)) <= 8);
+        BN_bn2bin_nid_postfix(static_cast<const Bignum*>(number), &value);
+        return value;
+    };
+    const auto requireFault = [](auto call) {
+        try {
+            call();
+        } catch (const std::runtime_error& error) {
+            const std::string_view message = error.what();
+            Require(message.starts_with("EVP_PKEY_copy_parameters_nid_postfix") && message.find("faults on") != std::string_view::npos);
+            return;
+        }
+        Require(false);
+    };
+    const auto newTypedKey = [](int type, void* key) {
+        auto* pkey = EVP_PKEY_new_nid_disambig1_nid_postfix();
+        Require(pkey != nullptr);
+        pkey->type = type;
+        pkey->key = key;
+        return pkey;
+    };
+    const auto releaseTypedKey = [](LibreSsl3EvpPkey* pkey) {
+        pkey->key = nullptr;
+        pkey->type = 0;
+        ReleaseKey(pkey);
+    };
+
+    auto* sourceDsa = static_cast<LibreSsl3Dsa*>(calloc_nid_postfix(1, sizeof(LibreSsl3Dsa)));
+    auto* destinationDsa = static_cast<LibreSsl3Dsa*>(calloc_nid_postfix(1, sizeof(LibreSsl3Dsa)));
+    auto* dsaSource = newTypedKey(116, sourceDsa);
+    auto* dsaDestination = newTypedKey(116, destinationDsa);
+    sourceDsa->p = newBignum(23);
+    sourceDsa->q = newBignum(11);
+    Require(EVP_PKEY_copy_parameters_nid_disambig1_nid_postfix(dsaDestination, dsaSource) == 0);
+    ExpectErrors({EvpCode(103)});
+    Require(destinationDsa->p == nullptr);
+    sourceDsa->g = newBignum(4);
+    destinationDsa->q = newBignum(99);
+    Require(EVP_PKEY_copy_parameters_nid_disambig1_nid_postfix(dsaDestination, dsaSource) == 1);
+    ExpectErrors({});
+    Require(byteValue(destinationDsa->p) == 23 && byteValue(destinationDsa->q) == 11 && byteValue(destinationDsa->g) == 4);
+    Require(destinationDsa->p != sourceDsa->p && destinationDsa->q != sourceDsa->q && destinationDsa->g != sourceDsa->g);
+    Require(destinationDsa->pubKey == nullptr && destinationDsa->privKey == nullptr);
+    Require(EVP_PKEY_copy_parameters_nid_disambig1_nid_postfix(dsaSource, dsaSource) == 1);
+    Require(byteValue(sourceDsa->p) == 23 && byteValue(sourceDsa->q) == 11 && byteValue(sourceDsa->g) == 4);
+    dsaDestination->key = nullptr;
+    requireFault([&] { EVP_PKEY_copy_parameters_nid_disambig1_nid_postfix(dsaDestination, dsaSource); });
+    requireFault([&] { EVP_PKEY_copy_parameters_nid_disambig1_nid_postfix(dsaSource, dsaDestination); });
+    for (const void* number : {sourceDsa->p, sourceDsa->q, sourceDsa->g, destinationDsa->p, destinationDsa->q, destinationDsa->g})
+        BN_free_nid_postfix(static_cast<Bignum*>(const_cast<void*>(number)));
+    free_nid_postfix(sourceDsa);
+    free_nid_postfix(destinationDsa);
+    dsaSource->key = nullptr;
+
+    auto* sourceDh = static_cast<LibreSsl3Dh*>(calloc_nid_postfix(1, sizeof(LibreSsl3Dh)));
+    auto* destinationDh = static_cast<LibreSsl3Dh*>(calloc_nid_postfix(1, sizeof(LibreSsl3Dh)));
+    auto* dhSource = newTypedKey(28, sourceDh);
+    auto* dhDestination = newTypedKey(28, destinationDh);
+    sourceDh->p = newBignum(23);
+    Require(EVP_PKEY_copy_parameters_nid_disambig1_nid_postfix(dhDestination, dhSource) == 0);
+    ExpectErrors({EvpCode(103)});
+    sourceDh->g = newBignum(5);
+    sourceDh->q = newBignum(11);
+    destinationDh->p = newBignum(7);
+    Require(EVP_PKEY_copy_parameters_nid_disambig1_nid_postfix(dhDestination, dhSource) == 1);
+    ExpectErrors({});
+    Require(byteValue(destinationDh->p) == 23 && byteValue(destinationDh->g) == 5 && destinationDh->q == nullptr);
+    Require(EVP_PKEY_copy_parameters_nid_disambig1_nid_postfix(dhDestination, dsaSource) == 0);
+    ExpectErrors({EvpCode(101)});
+    for (const void* number : {sourceDh->p, sourceDh->g, sourceDh->q, destinationDh->p, destinationDh->g})
+        BN_free_nid_postfix(static_cast<Bignum*>(const_cast<void*>(number)));
+    free_nid_postfix(sourceDh);
+    free_nid_postfix(destinationDh);
+    releaseTypedKey(dhSource);
+    releaseTypedKey(dhDestination);
+    releaseTypedKey(dsaSource);
+    releaseTypedKey(dsaDestination);
+
+    for (const int type : {894, 950, 952, 855}) {
+        auto* first = newTypedKey(type, nullptr);
+        auto* second = newTypedKey(type, nullptr);
+        Require(EVP_PKEY_copy_parameters_nid_disambig1_nid_postfix(first, second) == 0);
+        ExpectErrors({});
+        releaseTypedKey(first);
+        releaseTypedKey(second);
+    }
 }
 
 template<class T>
@@ -1871,6 +1971,33 @@ bool CompareFaults(const LibreSsl3EvpPkey* first, const LibreSsl3EvpPkey* second
         return std::string_view(error.what()).find("faults on") != std::string_view::npos;
     }
     return false;
+}
+
+void EcKeyComparison() {
+    constexpr int P256 = 415;
+    constexpr int P384 = 715;
+    constexpr char PrivateA[] = "C88F01F510D9AC3F70A292DAA2316DE544E9AAB8AFE84049C62A9C57862D1433";
+    constexpr char PrivateB[] = "C6EF9C5D78AE012A011164ACB397CE2088685D8F06BF9BE0B283AB46476BEE53";
+    auto* first = NewEcPkey(NewEcKey(PrivateA, P256));
+    auto* same = NewEcPkey(NewEcKey(PrivateA, P256));
+    auto* other = NewEcPkey(NewEcKey(PrivateB, P256));
+    auto* otherCurve = NewEcPkey(NewEcKey(PrivateA, P384));
+    auto* noPublic = NewEcPkey(EC_KEY_new_by_curve_name_nid_postfix(P256));
+    auto* noPublicOtherCurve = NewEcPkey(EC_KEY_new_by_curve_name_nid_postfix(P384));
+    Require(EVP_PKEY_cmp_nid_postfix(first, first) == 1);
+    Require(EVP_PKEY_cmp_nid_postfix(first, same) == 1 && EVP_PKEY_cmp_nid_postfix(same, first) == 1);
+    Require(EVP_PKEY_cmp_nid_postfix(first, other) == 0 && EVP_PKEY_cmp_nid_postfix(other, first) == 0);
+    Require(EVP_PKEY_cmp_nid_postfix(first, otherCurve) == 0 && EVP_PKEY_cmp_nid_postfix(otherCurve, first) == 0);
+    Require(EVP_PKEY_cmp_nid_postfix(first, noPublic) == -2 && EVP_PKEY_cmp_nid_postfix(noPublic, first) == -2);
+    Require(EVP_PKEY_cmp_nid_postfix(first, noPublicOtherCurve) == -2 && EVP_PKEY_cmp_nid_postfix(noPublicOtherCurve, first) == -2);
+    LibreSsl3EvpPkey empty{408, 1, nullptr, nullptr, 0};
+    Require(EVP_PKEY_cmp_nid_postfix(first, &empty) == -2 && EVP_PKEY_cmp_nid_postfix(&empty, first) == -2);
+    ReleaseKey(first);
+    ReleaseKey(same);
+    ReleaseKey(other);
+    ReleaseKey(otherCurve);
+    ReleaseKey(noPublic);
+    ReleaseKey(noPublicOtherCurve);
 }
 
 void PartialRsaInCheck() {
@@ -2357,11 +2484,17 @@ void DigestVerifyErrors() {
     auto* hmacKey = EVP_PKEY_new_mac_key_nid_postfix(LibreSsl3PkeyHmac, nullptr,
         reinterpret_cast<const unsigned char*>("secret"), 6);
     Require(hmacKey != nullptr);
-    Require(Throws([&] {
-        EVP_DigestVerifyInit_nid_disambig1_nid_postfix(md, nullptr,
-            AsDigestMethod(EVP_sha256_nid_postfix()), nullptr, hmacKey);
-    }));
-    Require(md->keyContext == nullptr && ERR_get_error_nid_postfix() == 0);
+    auto* hmacMd = EVP_MD_CTX_new_nid_postfix();
+    Require(hmacMd != nullptr);
+    Require(EVP_DigestVerifyInit_nid_disambig1_nid_postfix(hmacMd, nullptr,
+        AsDigestMethod(EVP_sha256_nid_postfix()), nullptr, hmacKey) == 0);
+    Require(hmacMd->keyContext != nullptr);
+    ExpectErrors({EvpCode(150)});
+    Require(EVP_DigestVerifyInit_nid_disambig1_nid_postfix(hmacMd, nullptr,
+        AsDigestMethod(EVP_sha256_nid_postfix()), nullptr, rsaKey) == 0);
+    Require(hmacMd->keyContext != nullptr);
+    ExpectErrors({EvpCode(150)});
+    EVP_MD_CTX_free_nid_postfix(hmacMd);
     EVP_PKEY_free_nid_disambig1_nid_postfix(hmacKey);
 
     LibreSsl3PkeyMethod foreignMethod {};
@@ -2815,6 +2948,8 @@ int main() {
     DigestSignInitWithoutDigest();
     DigestFinalWithoutDigestMethod();
     EcdhDerivation();
+    EcPropertyQueries();
+    EcKeyComparison();
     GuestOutputLengths();
     DigestVerifyRsa();
     DigestVerifyPss();
