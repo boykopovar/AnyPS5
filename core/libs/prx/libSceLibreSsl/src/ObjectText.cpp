@@ -235,6 +235,21 @@ int LibreSslObjectNid_nid_no_patch(const LibreSslAsn1Object* object) {
     return 0;
 }
 
+const LibreSslAsn1Object* LibreSslObjectByNid_nid_no_patch(int nid) {
+    if (nid >= 0 && nid < LibreSslObjectCount) {
+        const LibreSslAsn1Object& object = LibreSslObjects_nid_no_patch[nid];
+        if (nid != 0 && object.nid == 0) {
+            LibreSslPutError_nid_no_patch(ObjectLibrary, AnyFunction, UnknownNid);
+            return nullptr;
+        }
+        return &object;
+    }
+    if (!LibreSslAddedObjectsExist_nid_no_patch()) return nullptr;
+    const LibreSslAsn1Object* object = LibreSslAddedObjectByNid_nid_no_patch(nid);
+    if (!object) LibreSslPutError_nid_no_patch(ObjectLibrary, AnyFunction, UnknownNid);
+    return object;
+}
+
 const char* LibreSslObjectShortName_nid_no_patch(int nid) {
     return Name(nid, false);
 }

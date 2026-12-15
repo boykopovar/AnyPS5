@@ -13,6 +13,7 @@
 #include "prx/libkernel/Socket/include/SocketPoll.hpp"
 #include "prx/libkernel/Socket/include/SocketSelectDeadline.hpp"
 #include "prx/libkernel/Socket/include/SocketRuntime.hpp"
+#include "prx/libkernel/Time/include/TimedWait.hpp"
 
 #include <algorithm>
 #include <array>
@@ -216,6 +217,12 @@ void KernelSetSocketNativeLookup_nid_no_patch(KernelSocketPoll::NativeLookup loo
 bool KernelFindSocketNative_nid_no_patch(int descriptor, std::shared_ptr<void>* owner, std::uintptr_t* native) {
     const auto lookup = g_socketNativeLookup.load();
     return lookup != nullptr && lookup(descriptor, owner, native);
+}
+
+void KernelReapRaisedDeliveries_nid_no_patch() {
+#ifdef _WIN32
+    TimedWait::ReapDeliveryDrain();
+#endif
 }
 
 static int SelectDescriptors(int nfds, void* readfds, void* writefds, void* exceptfds, const void* timeout) {
