@@ -433,6 +433,7 @@ void APS5_VABI X509_EXTENSION_free_nid_postfix(void* extension);
 const LibreSslAsn1Object* APS5_VABI X509_EXTENSION_get_object_nid_disambig1_nid_postfix(const LibreSsl3X509Extension* extension);
 Asn1String* APS5_VABI X509_EXTENSION_get_data_nid_disambig1_nid_postfix(const LibreSsl3X509Extension* extension);
 int APS5_VABI X509_EXTENSION_get_critical_nid_disambig1_nid_postfix(const LibreSsl3X509Extension* extension);
+char* APS5_VABI X509_NAME_oneline_nid_disambig1_nid_postfix(const void* name, char* buffer, int length);
 void* APS5_VABI X509_STORE_CTX_get0_param_nid_postfix(LibreSslX509StoreContext* context);
 int APS5_VABI X509_STORE_load_locations_nid_postfix(LibreSslX509Store* store, const char* file, const char* directory);
 int APS5_VABI X509_VERIFY_PARAM_set_flags_nid_postfix(LibreSslX509VerifyParam* param, std::uint64_t flags);
