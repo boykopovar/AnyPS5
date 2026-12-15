@@ -70,6 +70,12 @@ bool pushOpcode(const Insn& insn) {
     return (info.Opcode >= 0x50 && info.Opcode <= 0x57) || info.Opcode == 0x68 || info.Opcode == 0x6a || info.Opcode == 0x9c || (info.Opcode == 0xff && info.HasModRm && reg == 6);
 }
 
+bool operandSizeOverridden(const std::uint8_t* code, const Insn& insn) {
+    for (std::size_t i = 0; i < insn.Info.OpcodeOffset; ++i)
+        if (code[i] == 0x66) return true;
+    return false;
+}
+
 bool segmentAccess(const DecodedInstructionInfo& info) {
     return info.HasMemoryOperand && (info.SegmentPrefix == 0x64 || info.SegmentPrefix == 0x65);
 }
@@ -556,6 +562,10 @@ std::optional<TrampolineSite> relocateLeaf(
                 return std::nullopt;
             }
             if (pushesOrPops(code, insn) && (push || pop)) {
+                if (operandSizeOverridden(code, insn)) {
+                    refusal = "pushes or pops 16 bits";
+                    return std::nullopt;
+                }
                 if (pop && depth < 8) {
                     refusal = "pops a value its caller pushed";
                     return std::nullopt;
@@ -884,12 +894,14 @@ void frameSegment(
     std::set<std::size_t> targets;
     std::set<std::size_t> foreignTargets;
     const auto addTarget = [&](const std::size_t at, const DecodedInstructionInfo& info) {
-        if (!info.HasBranchTarget || info.HasRipRelativeDisp || info.FlowKind == ControlFlowKind::Call) return;
+        if (!info.HasBranchTarget || info.HasRipRelativeDisp) return;
         const auto target = static_cast<std::int64_t>(at + info.Length) + info.BranchDisp;
         if (target < 0 || static_cast<std::size_t>(target) >= seg.size() || !inFunction(static_cast<std::size_t>(target))) return;
-        targets.insert(static_cast<std::size_t>(target));
         const auto into = owner(static_cast<std::size_t>(target));
-        if (into != static_cast<std::size_t>(target) && into != owner(at)) foreignTargets.insert(static_cast<std::size_t>(target));
+        const bool call = info.FlowKind == ControlFlowKind::Call;
+        if (call && into == static_cast<std::size_t>(target)) return;
+        targets.insert(static_cast<std::size_t>(target));
+        if (into != static_cast<std::size_t>(target) && (call || into != owner(at))) foreignTargets.insert(static_cast<std::size_t>(target));
     };
     std::size_t decodedTo = 0;
     std::set<std::size_t> decodedGaps;
@@ -1275,6 +1287,7 @@ void frameSegment(
             }
         }
         const char* refusal = limit != fdeEnd ? "data inside the function, whose code after the data would run unframed" : nullptr;
+        if (const auto foreign = foreignTargets.upper_bound(start); refusal == nullptr && foreign != foreignTargets.end() && *foreign < fdeEnd) refusal = "branch or call from elsewhere into the body";
         std::size_t operands = 0;
         if (refusal == nullptr) {
             if (auto site = relocateLeaf(seg, ph, start, body, targets, overlapsExisting, refusal, operands)) {

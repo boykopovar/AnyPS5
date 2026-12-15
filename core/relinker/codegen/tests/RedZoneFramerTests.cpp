@@ -1153,6 +1153,30 @@ void skipsLeavesEnteredMidwayFromAnotherFunction() {
     require(report.Skipped.at("branch from another function into the body") == 1, "the jump from another function into the leaf's body was not reported");
 }
 
+void refusesRelocatingLeavesEnteredMidwayFromElsewhere() {
+    std::vector<std::uint8_t> body = StoreBelowRsp;
+    append(body, LoadBelowRsp);
+    for (const std::uint8_t opcode : {std::uint8_t{0xe9}, std::uint8_t{0xe8}}) {
+        const auto input = calledThenUncalled({0x31, 0xc0, opcode, 0x23, 0x00, 0x00, 0x00, 0xc3}, framelessLeaf(FramelessPrologue, body, FramelessExit));
+        Codegen::RedZoneFrameReport report;
+        std::vector<Codegen::RedZoneDisplacement> displacements;
+        const auto sites = Codegen::FrameRedZoneFunctions(input.bytes, input.segments, input.functions, {}, report, displacements, {}, true);
+        require(sites.empty() && report.Framed == 0 && report.Relocated == 0, "a leaf another function jumps or calls into past its entry was relocated, so that entry still ran the original code unframed");
+        require(report.NotRelocated.at("branch or call from elsewhere into the body") == 1, "the jump or call into the leaf's body was not reported as the reason relocation was refused");
+    }
+}
+
+void refusesRelocatingSixteenBitPushesAndPops() {
+    std::vector<std::uint8_t> body = StoreBelowRsp;
+    append(body, {0x66, 0x50, 0x66, 0x58});
+    append(body, LoadBelowRsp);
+    const auto input = image({framelessLeaf({}, body, Ret)});
+    Codegen::RedZoneFrameReport report;
+    std::vector<Codegen::RedZoneDisplacement> displacements;
+    const auto sites = Codegen::FrameRedZoneFunctions(input.bytes, input.segments, input.functions, {}, report, displacements, {}, true);
+    require(sites.empty() && report.Relocated == 0 && report.NotRelocated.at("pushes or pops 16 bits") == 1, "a leaf pushing and popping 16 bits was relocated with 8-byte slots");
+}
+
 void framesALeafAfterAJumpWithoutInt3FromItsOwnFde() {
     std::vector<std::uint8_t> first = FramelessPrologue;
     append(first, StoreBelowRsp);
@@ -1583,6 +1607,8 @@ int main() {
         refusesRelocatingIndirectJumpsAfterPushesAndAllocations();
         refusesRelocatingSwitchDispatches();
         refusesRelocatingLeavesWithCodeAfterData();
+        refusesRelocatingLeavesEnteredMidwayFromElsewhere();
+        refusesRelocatingSixteenBitPushesAndPops();
         relocatesFrameLocalsBelowTheSavedRegisterWithADeeperShift();
         refusesRelocatingStackReadsOfAPushedRegister();
         skipsWideningOverBranchTargets();
