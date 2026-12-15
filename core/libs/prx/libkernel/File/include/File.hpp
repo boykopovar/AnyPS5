@@ -26,6 +26,7 @@ std::int64_t APS5_VABI sceKernelWrite(int d, const void* buf, std::size_t nbytes
 std::int64_t APS5_VABI sceKernelLseek(int d, std::int64_t offset, int whence);
 std::int64_t LseekDescriptorError_nid_no_patch(int d);
 int PosixStatfs_nid_no_patch(const char* path, KernelStatfs* buf);
+bool ArchivePathStatfs_nid_no_patch(const std::filesystem::path& path, KernelStatfs* fs, int* error);
 int PosixUtimesAt_nid_no_patch(int directory, const char* path, const KernelTimeval* times);
 int APS5_VABI sceKernelStat(const char* path, FileStat* sb);
 int APS5_VABI sceKernelUnlink(const char* path);
@@ -93,6 +94,7 @@ std::int64_t WritevAtEnd(int descriptor, const iovec* iov, int iovcnt);
 #ifndef _WIN32
 std::int64_t TransferInParts(int descriptor, const iovec* iov, int iovcnt, const std::int64_t* offset, bool write);
 #endif
+int TruncateOpenedFile(int descriptor);
 }
 
 #endif
