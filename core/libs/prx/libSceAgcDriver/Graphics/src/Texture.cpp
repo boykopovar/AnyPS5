@@ -6574,7 +6574,7 @@ bool StorageTexture::FlushPending(std::uint64_t address, std::size_t bytes, cons
         // shadow, or an earlier flush's) still reach the import as the scope asks.
         const bool units = PublishShadowsOnly(address, bytes, scope, reason, waited || stored);
         if (published != nullptr) *published = units;
-        return stored;
+        return stored || landed;
     }
     if (const auto hook = flushSelectedHookForTest.load(std::memory_order_acquire)) hook();
     if (const auto hook = flushingRangeHookForTest.load(std::memory_order_acquire)) hook(address, bytes);
