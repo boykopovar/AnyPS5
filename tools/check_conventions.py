@@ -96,7 +96,7 @@ CONSTANT = re.compile(rf"\bconstexpr\b[^;=]*?\b([A-Za-z_][A-Za-z0-9_]*)\s*(?:=\s
 NAMESPACE = re.compile(r"\bnamespace\s+((?:[A-Za-z_][A-Za-z0-9_]*\s*::\s*(?:inline\s+)?)*[A-Za-z_][A-Za-z0-9_]*)\s*$|\bnamespace\s*$")
 LINKAGE = re.compile(r'\bextern\s*""\s*$')
 ALIGNMENT_LIMIT = 8192
-HEAP_TABLE = re.compile(r"\bstd::array\s*<\s*void\s*\*\s*,\s*(\d+)\s*>\s*(\w+)|\bvoid\s*\*\s*(?:const\s+)?(\w+)\s*\[\s*(\d+)\s*\]")
+HEAP_TABLE = re.compile(rf"\bstd::array\s*<\s*void\s*\*\s*,\s*{INTEGER}\s*>\s*(\w+)|\bvoid\s*\*\s*(?:const\s+)?(\w+)\s*\[\s*{INTEGER}\s*\]")
 HEAP_REGISTER = re.compile(r"\bApplicationHeapRegister_nid_no_patch\s*\(\s*(\w+)(?:\s*\.\s*data\s*\(\s*\))?\s*\)")
 HEAP_TABLE_ENTRIES = 10
 LINK = re.compile(r"\[[^\]]+\]\((<[^<>\r\n]*>|(?!<)[^)\s]+)")
@@ -264,7 +264,7 @@ class Check:
             plain = stripped.split("\n")
             masked = cpp_text(raw, preserve_comments=True).split("\n")
             assembly = asm_exports(raw) if core and path.startswith("core/libs/prx/") else {}
-            constants, starts, registered = None, None, None
+            constants, starts = None, None
             for number, text in lines:
                 bare = masked[number - 1]
                 if ("//" in bare or "/*" in bare) and not ALLOWED_COMMENT.match(bare) and not license_run(source, expanded, number - 1):
@@ -279,11 +279,6 @@ class Check:
                     alignment = over_aligned(bare, constants, starts[number - 1])
                     if alignment:
                         self.report("alignment", path, number, alignment)
-                if registered is None:
-                    registered = set(HEAP_REGISTER.findall(stripped))
-                table = short_heap_table(plain[number - 1], registered)
-                if table:
-                    self.report("heap-table", path, number, table)
                 if core:
                     title = TITLE.search(text)
                     if title:
@@ -305,6 +300,11 @@ class Check:
                             debt = self.stub_debt()
                         if not listed(debt, match.group(1), path):
                             self.report("silent-stub", path, number, match.group(1))
+            if "ApplicationHeapRegister_nid_no_patch" in stripped:
+                added = {number for number, _ in lines}
+                for first, last, table in short_heap_tables(stripped):
+                    if added.intersection(range(first, last + 1)):
+                        self.report("heap-table", path, first, table)
         self.touched_stubs(debt)
         self.duplicates(exports)
         self.unknown_nids(unknowns, symbols)
@@ -1419,12 +1419,30 @@ def over_aligned(text, constants=((), ()), offset=0):
     return None
 
 
-def short_heap_table(text, registered):
+def class_scope(text, scope):
+    if scope[0] != "block":
+        return False
+    head = re.split(r"[;{}]", text[:scope[1]])[-1]
+    return bool(re.match(r"\s*(?:template\s*<[^>]*>\s*)?(?:struct|class|union)\b", head))
+
+
+def short_heap_tables(text):
+    scopes = brace_scopes(text)
+    tables = []
     for match in HEAP_TABLE.finditer(text):
-        entries, name = (match.group(1), match.group(2)) if match.group(1) else (match.group(4), match.group(3))
-        if name in registered and int(entries) < HEAP_TABLE_ENTRIES:
-            return match.group(0)
-    return None
+        name, entries = (match.group(2), match.group(1)) if match.group(2) else (match.group(3), match.group(4))
+        tables.append((name, integer_literal(entries), match.start(), match.end(), scope_chain(scopes, match.start())[0]))
+    found = set()
+    for call in HEAP_REGISTER.finditer(text):
+        chain = scope_chain(scopes, call.start())
+        visible = [(-chain.index(scope), start if start < call.start() else -start, start, end, entries)
+                   for name, entries, start, end, scope in tables if name == call.group(1) and scope in chain
+                   and (start < call.start() or class_scope(text, scope))]
+        if visible:
+            *_, start, end, entries = max(visible)
+            if entries < HEAP_TABLE_ENTRIES:
+                found.add((text.count("\n", 0, start) + 1, text.count("\n", 0, end) + 1, " ".join(text[start:end].split())))
+    return sorted(found)
 
 
 def function_span(lines, start):
