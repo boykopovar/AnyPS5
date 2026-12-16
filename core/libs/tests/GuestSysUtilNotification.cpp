@@ -6,6 +6,7 @@
 #include "tests/TemporaryFile.hpp"
 
 #include <cerrno>
+#include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -156,6 +157,30 @@ int main() {
     Require(sceSysUtilSendSystemNotificationWithAppName(1, "app") == notSupported, "kind 9 must reach the unsupported host notification handler");
     Require(sceSysUtilSendSystemNotificationWithAppInfo(1, "app", "info") == notSupported, "app info must reach the unsupported host notification handler");
     Require(sceSysUtilSendSystemNotificationWithAppNameRelatedToUser(1, 42, "app") == notSupported, "kind 10 must reach the unsupported host notification handler");
+    static_assert(sizeof(SysUtilNotificationWithParams) == 0x21c);
+    static_assert(offsetof(SysUtilNotificationWithParams, first) == 0);
+    static_assert(offsetof(SysUtilNotificationWithParams, second) == 0xb4);
+    static_assert(offsetof(SysUtilNotificationWithParams, third) == 0x168);
+    SysUtilNotificationWithParams populatedParams{};
+    std::memcpy(populatedParams.first, "first", sizeof("first"));
+    std::memcpy(populatedParams.second, "second", sizeof("second"));
+    std::memcpy(populatedParams.third, "third", sizeof("third"));
+    Require(sceSysUtilSendSystemNotificationWithParams(1, populatedParams) == notSupported, "kind 11 must reach the unsupported host notification handler");
+    const SysUtilNotificationWithParams emptyParams{};
+    Require(sceSysUtilSendSystemNotificationWithParams(0, emptyParams) == notSupported, "empty params with zero type must reach the unsupported host notification handler");
+    Require(sceSysUtilSendSystemNotificationWithParams(-1, emptyParams) == notSupported, "empty params with negative type must reach the unsupported host notification handler");
+    SysUtilNotificationWithParams unterminatedParams{};
+    std::memset(unterminatedParams.first, 'a', sizeof(unterminatedParams.first));
+    std::memset(unterminatedParams.second, 'b', sizeof(unterminatedParams.second));
+    std::memset(unterminatedParams.third, 'c', sizeof(unterminatedParams.third));
+    errno = 71;
+    Require(sceSysUtilSendSystemNotificationWithParams(42, unterminatedParams) == notSupported, "unterminated params must reach the unsupported host notification handler");
+    Require(errno == 71, "unterminated params notification clobbered errno");
+    SysUtilNotificationWithParams mixedParams{};
+    std::memset(mixedParams.second, 'x', sizeof(mixedParams.second) - 1);
+    mixedParams.second[sizeof(mixedParams.second) - 1] = '\0';
+    mixedParams.third[0] = 'z';
+    Require(sceSysUtilSendSystemNotificationWithParams(0x7fffffff, mixedParams) == notSupported, "mixed params with max type must reach the unsupported host notification handler");
     Require(sceSysUtilSendSystemNotificationWithUserName(1, "user") == notSupported, "kind 12 must reach the unsupported host notification handler");
     Require(sceSysUtilSendSystemNotificationWithUserNameInfo(1, "user", "info") == notSupported, "kind 13 must reach the unsupported host notification handler");
     Require(sceSysUtilSendAddressingSystemNotification(1, 2) == notSupported, "kind 14 must reach the unsupported host notification handler");
