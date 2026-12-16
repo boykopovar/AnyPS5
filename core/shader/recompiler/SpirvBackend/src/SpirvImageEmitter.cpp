@@ -685,15 +685,12 @@ std::uint32_t MirroredUnnormalizedCoord(SpirvValueEmitContext& ctx, const Sample
     return result;
 }
 
-std::uint32_t HalfBorderUnnormalizedCoord(SpirvValueEmitContext& ctx, const ImageEmitAccess& access, const SampleSetup& setup, std::uint32_t coord, std::uint32_t axes) {
+std::uint32_t HalfBorderClampedCoord(SpirvValueEmitContext& ctx, const SampleSetup& setup, std::uint32_t coord, std::uint32_t axes, std::uint32_t size) {
     auto& state = ctx.state;
     const auto f32 = TypeF32(state);
     const auto u32 = TypeU32(state);
     const auto boolean = TypeBool(state);
     const auto components = setup.dimensionInfo.spatialComponents;
-    state.module.EmitCapability(spv::CapabilityImageQuery);
-    const auto size = state.module.AllocateId();
-    state.module.AddFunction(spv::OpImageQuerySizeLod, ImageViewSizeType(state, access.image.dimension), size, LoadSampledImageDescriptor(state, access.mem.resource), ConstantU32(state, 0u));
     std::array<std::uint32_t, 2> values{};
     for (std::uint32_t index = 0; index < components; ++index) {
         auto x = coord;
@@ -713,6 +710,14 @@ std::uint32_t HalfBorderUnnormalizedCoord(SpirvValueEmitContext& ctx, const Imag
     const auto result = state.module.AllocateId();
     state.module.AddFunction(spv::OpCompositeConstruct, TypeF32Vector(state, 2), result, values[0], values[1]);
     return result;
+}
+
+std::uint32_t HalfBorderUnnormalizedCoord(SpirvValueEmitContext& ctx, const ImageEmitAccess& access, const SampleSetup& setup, std::uint32_t coord, std::uint32_t axes) {
+    auto& state = ctx.state;
+    state.module.EmitCapability(spv::CapabilityImageQuery);
+    const auto size = state.module.AllocateId();
+    state.module.AddFunction(spv::OpImageQuerySizeLod, ImageViewSizeType(state, access.image.dimension), size, LoadSampledImageDescriptor(state, access.mem.resource), ConstantU32(state, 0u));
+    return HalfBorderClampedCoord(ctx, setup, coord, axes, size);
 }
 
 std::uint32_t HorizontalOffsets(SpirvValueEmitContext& ctx, const ImageEmitAccess& access) {
@@ -2881,6 +2886,9 @@ void EmitSampleOp(SpirvValueEmitContext& ctx, const ImageEmitAccess& access, con
             const auto mask = hasOffset ? foldedMask : operandMask;
             const auto& arguments = hasOffset ? foldedOperands : operands;
             auto lodArgument = arguments[(mask & spv::ImageOperandsBiasMask) != 0u ? 1u : 0u];
+            const auto lodSteps = state.module.AllocateId();
+            state.module.AddFunction(spv::OpExtInst, f32, lodSteps, GlslStd450(state), GLSLstd450Floor, Binary(state, spv::OpFAdd, f32, Binary(state, spv::OpFMul, f32, lodArgument, ConstantF32(state, 0x43800000u)), ConstantF32(state, 0x3f000000u)));
+            lodArgument = Binary(state, spv::OpFDiv, f32, lodSteps, ConstantF32(state, 0x43800000u));
             const auto lodField = [&](std::uint32_t shift) {
                 const auto field = Binary(state, spv::OpBitwiseAnd, u32, Binary(state, spv::OpShiftRightLogical, u32, selector, ConstantU32(state, shift)), ConstantU32(state, 0xfffu));
                 return Binary(state, spv::OpFDiv, f32, Unary(state, spv::OpConvertUToF, f32, field), ConstantF32(state, 0x43800000u));
@@ -2899,6 +2907,7 @@ void EmitSampleOp(SpirvValueEmitContext& ctx, const ImageEmitAccess& access, con
             const auto components = imageInfo.spatialComponents;
             auto unscaled = hasOffset ? FoldedOffsetCoord(ctx, access, setup) : setup.coord;
             if (mirrors) unscaled = MirroredUnnormalizedCoord(ctx, setup, unscaled, state.module.SpecializationConstant(u32, PipelineSpecialization::MirrorUnnormalizedBase + mem.sampler, 0u));
+            if (mirrors) unscaled = HalfBorderClampedCoord(ctx, setup, unscaled, state.module.SpecializationConstant(u32, PipelineSpecialization::HalfBorderUnnormalizedBase + mem.sampler, 0u), size);
             const auto point = Binary(state, spv::OpIEqual, TypeBool(state), mode, ConstantU32(state, 2u));
             std::vector<std::uint32_t> scaledComponents;
             const auto total = imageInfo.coordinateComponents;

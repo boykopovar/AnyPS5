@@ -306,7 +306,7 @@ std::array<double, 4> Reference(const SamplerCase& sampler, std::uint32_t level,
 }
 
 bool ScaledUnnormalized(const std::array<std::uint32_t, 4>& words) {
-    const auto mirrors = [](std::uint32_t clamp) { return clamp == 1u || clamp == 3u || clamp == 7u; };
+    const auto mirrors = [](std::uint32_t clamp) { return clamp == 1u || clamp == 3u || clamp == 5u || clamp == 7u; };
     return !mirrors(words[0] & 7u) && !mirrors((words[0] >> 3u) & 7u) && (words[2] & 0x3fffu) == 0u && ((words[2] >> 26u) & 3u) == 1u && ((words[2] >> 20u) & 3u) == ((words[2] >> 22u) & 3u) && ((words[2] >> 20u) & 3u) <= 1u && ((words[0] >> 29u) & 3u) == 0u;
 }
 

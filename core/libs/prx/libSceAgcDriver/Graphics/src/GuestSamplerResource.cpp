@@ -181,14 +181,14 @@ GuestSamplerResource decodeSamplerResource(std::span<const std::uint32_t> words,
     result.forceDegamma = forceSrgb;
     result.disableDegamma = disableDegamma;
     result.nonSeamlessCube = disableCubeWrap;
+    const auto unnormalizedAddressMode = [&](std::uint32_t clamp) {
+        const bool border = clamp >= 6u || (clamp >= 4u && result.magFilter == VK_FILTER_LINEAR);
+        return border ? VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER : VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    };
     if (forceUnormCoords && !scaledUnnormalized) {
         result.unnormalizedCoordinates = true;
         result.minFilter = result.magFilter;
         result.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
-        const auto unnormalizedAddressMode = [&](std::uint32_t clamp) {
-            const bool border = clamp >= 6u || (clamp >= 4u && result.magFilter == VK_FILTER_LINEAR);
-            return border ? VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER : VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
-        };
         result.addressModeU = unnormalizedAddressMode(clampX);
         result.addressModeV = unnormalizedAddressMode(clampY);
         result.minLod = 0.0f;
@@ -197,8 +197,8 @@ GuestSamplerResource decodeSamplerResource(std::span<const std::uint32_t> words,
         result.anisotropyEnable = false;
         result.maxAnisotropy = 1.0f;
     } else if (forceUnormCoords) {
-        result.addressModeU = clampX == 6u ? VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER : VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
-        result.addressModeV = clampY == 6u ? VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER : VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        result.addressModeU = unnormalizedAddressMode(clampX);
+        result.addressModeV = unnormalizedAddressMode(clampY);
     }
     return result;
 }
