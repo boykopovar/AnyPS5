@@ -145,6 +145,32 @@ int main() {
     Require(sceCustomMusicNetErrnoLoc() == sceNetErrnoLoc(), __LINE__);
     Require(sceCustomMusicNetErrnoLoc() != nullptr, __LINE__);
     RequireSameOutcome(sceCustomMusicNetBind, sceNetBind_nid_postfix, __LINE__, -1, static_cast<const void*>(nullptr), 0U);
+    {
+        const int epoll_a = sceCustomMusicNetEpollCreate("anyps5-music-epoll-a", 0);
+        const int epoll_b = sceCustomMusicNetEpollCreate("anyps5-music-epoll-b", 0);
+        Require(epoll_a >= 0 && epoll_b >= 0 && epoll_a != epoll_b, __LINE__);
+        NetEpollEvent epoll_event{};
+        Require(sceNetEpollWait(epoll_a, &epoll_event, 1, 0) == 0, __LINE__);
+        Require(sceNetEpollDestroy(epoll_a) == 0 && sceNetEpollDestroy(epoll_b) == 0, __LINE__);
+        Require(sceNetEpollDestroy(epoll_a) < 0, __LINE__);
+        const int null_epoll = sceCustomMusicNetEpollCreate(nullptr, 0);
+        Require(null_epoll < 0 && null_epoll == sceNetEpollCreate(nullptr, 0), __LINE__);
+        const int bad_flags_pos = sceCustomMusicNetEpollCreate("anyps5-music-epoll-flags", 1);
+        Require(bad_flags_pos < 0 && bad_flags_pos == sceNetEpollCreate("anyps5-music-epoll-flags", 1), __LINE__);
+        const int bad_flags_neg = sceCustomMusicNetEpollCreate("anyps5-music-epoll-flags", -1);
+        Require(bad_flags_neg < 0 && bad_flags_neg == sceNetEpollCreate("anyps5-music-epoll-flags", -1), __LINE__);
+        const int empty_a = sceCustomMusicNetEpollCreate("", 0);
+        const int empty_b = sceNetEpollCreate("", 0);
+        Require((empty_a < 0) == (empty_b < 0), __LINE__);
+        if (empty_a >= 0) {
+            Require(sceNetEpollDestroy(empty_a) == 0, __LINE__);
+        } else {
+            Require(empty_a == empty_b, __LINE__);
+        }
+        if (empty_b >= 0) {
+            Require(sceNetEpollDestroy(empty_b) == 0, __LINE__);
+        }
+    }
     RequireSameOutcome(sceCustomMusicSelect, select_nid_postfix, __LINE__, -1, static_cast<void*>(nullptr), static_cast<void*>(nullptr), static_cast<void*>(nullptr), static_cast<const void*>(nullptr));
     return 0;
 }
