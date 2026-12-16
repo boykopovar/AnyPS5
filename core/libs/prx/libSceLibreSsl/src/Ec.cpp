@@ -411,12 +411,14 @@
 #include <vector>
 #include "prx/libSceLibreSsl/include/Ec.hpp"
 #include "prx/libSceLibreSsl/include/Error.hpp"
+#include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/HostEntropy.hpp"
 #include "mbedtls/bignum.h"
 #include "mbedtls/ecdh.h"
 #include "mbedtls/ecdsa.h"
 #include "mbedtls/ecp.h"
+#include "mbedtls/platform_util.h"
 
 EcGroup::EcGroup(const NamedCurve& named) : curve(named) {
     mbedtls_ecp_group_init(&group);
@@ -493,8 +495,47 @@ EcPrivateKey::EcPrivateKey(const NamedCurve& named) : curve(named) {
     mbedtls_mpi_init(&value);
 }
 
+namespace {
+void ClearCachedPrivateKey(Bignum* value) {
+    if (value->d && value->dmax > 0) mbedtls_platform_zeroize(value->d, static_cast<std::size_t>(value->dmax) * sizeof(*value->d));
+    BN_free_nid_postfix(value);
+}
+
+void RefreshCachedPrivateKey(EcPrivateKey& privateKey, const char* function) {
+    static_assert(std::endian::native == std::endian::little);
+    static_assert(sizeof(mbedtls_mpi_uint) == sizeof(std::uint64_t));
+    privateKey.guestValueValid = false;
+    const mbedtls_mpi& source = privateKey.value;
+    const mbedtls_mpi_uint* limbs = source.MBEDTLS_PRIVATE(p);
+    std::size_t top = source.MBEDTLS_PRIVATE(n);
+    while (top > 0 && (limbs == nullptr || limbs[top - 1] == 0)) top--;
+    Bignum* target = privateKey.guestValue;
+    if (top > 0 && (!target->d || static_cast<std::size_t>(target->dmax) < top)) {
+        auto* grown = static_cast<std::uint64_t*>(calloc_nid_postfix(top, sizeof(std::uint64_t)));
+        if (grown == nullptr) throw std::runtime_error(std::string(function) + ": cannot store the private key");
+        if (target->d) {
+            if (target->dmax > 0) mbedtls_platform_zeroize(target->d, static_cast<std::size_t>(target->dmax) * sizeof(*target->d));
+            free_nid_postfix(target->d);
+        }
+        target->d = grown;
+        target->dmax = static_cast<int>(top);
+    } else if (target->d && target->dmax > 0) {
+        mbedtls_platform_zeroize(target->d, static_cast<std::size_t>(target->dmax) * sizeof(*target->d));
+    }
+    target->top = 0;
+    target->neg = 0;
+    if (top > 0) {
+        for (std::size_t i = 0; i < top; i++) target->d[i] = static_cast<std::uint64_t>(limbs[i]);
+        target->top = static_cast<int>(top);
+        target->neg = source.MBEDTLS_PRIVATE(s) < 0 ? 1 : 0;
+    }
+    privateKey.guestValueValid = true;
+}
+}
+
 EcPrivateKey::~EcPrivateKey() {
     mbedtls_mpi_free(&value);
+    if (guestValue) ClearCachedPrivateKey(guestValue);
 }
 
 EcKey::~EcKey() {
@@ -1618,6 +1659,28 @@ const EcGroup* APS5_VABI EC_KEY_get0_group_nid_postfix(const EcKey* key) {
     return key->group;
 }
 
+const Bignum* APS5_VABI EC_KEY_get0_private_key_nid_postfix(const EcKey* key) {
+    if (key == nullptr) APS5_INVALID_ARG_EX;
+    if (key->privateKey == nullptr) return nullptr;
+    EcPrivateKey& privateKey = *key->privateKey;
+    const std::lock_guard lock(privateKey.mutex);
+    if (privateKey.guestValue == nullptr) {
+        Bignum* guestValue = BN_new_nid_postfix();
+        if (guestValue == nullptr) return nullptr;
+        privateKey.guestValue = guestValue;
+        try {
+            RefreshCachedPrivateKey(privateKey, __func__);
+        } catch (...) {
+            privateKey.guestValue = nullptr;
+            ClearCachedPrivateKey(guestValue);
+            throw;
+        }
+    } else if (!privateKey.guestValueValid) {
+        RefreshCachedPrivateKey(privateKey, __func__);
+    }
+    return privateKey.guestValue;
+}
+
 int APS5_VABI EC_KEY_set_group_nid_postfix(EcKey* key, const EcGroup* group) {
     if (key == nullptr) APS5_INVALID_ARG_EX;
     if (group) {
@@ -1668,7 +1731,10 @@ int APS5_VABI EC_KEY_generate_key_nid_postfix(EcKey* key) {
     }
     if (!key->privateKey) key->privateKey = new EcPrivateKey(group.curve);
     if (!key->publicKey) key->publicKey = new EcPoint(group.curve);
+    const std::lock_guard lock(key->privateKey->mutex);
+    key->privateKey->guestValueValid = false;
     Check(GroupGenerateKey(&group.group, &key->privateKey->value, &key->publicKey->point, HostRandom, nullptr), __func__);
+    if (key->privateKey->guestValue != nullptr) RefreshCachedPrivateKey(*key->privateKey, __func__);
     return 1;
 }
 
