@@ -289,6 +289,20 @@ class DiffTests(unittest.TestCase):
         self.assertAlmostEqual(rows["S09"]["b_ms_per_frame"], 4.0)
         self.assertAlmostEqual(rows["S09"]["delta_ms_per_frame"], -1.5)
 
+    def test_truncated_gzip_names_the_damaged_input_on_either_side(self):
+        good = write_trace(self.tmp.name, "good.json.gz", events(10000))
+        broken = Path(self.tmp.name) / "partial.json.gz"
+        broken.write_bytes(good.read_bytes()[:-8])
+        for pair in ((good, broken), (broken, good)):
+            with self.subTest(pair=pair):
+                done = subprocess.run([sys.executable, trace_diff.__file__, *map(str, pair), "--json"],
+                                      capture_output=True, text=True, timeout=10)
+                self.assertEqual(done.returncode, 2)
+                self.assertEqual(done.stdout, "")
+                self.assertIn(broken.name, done.stderr)
+                self.assertNotIn(good.name, done.stderr)
+                self.assertNotIn("Traceback", done.stderr)
+
     def test_the_cli_writes_json_and_rejects_a_missing_file(self):
         a = write_trace(self.tmp.name, "a.json.gz", events(10000))
         b = write_trace(self.tmp.name, "b.json.gz", events(12000))

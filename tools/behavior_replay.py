@@ -22,12 +22,19 @@ from performance_compare import unique_json_object
 
 
 def calls(path):
-    with path.open(encoding="utf-8-sig") as source:
-        for i, line in enumerate(source, 1):
-            row = json.loads(line, object_pairs_hook=unique_json_object)
+    with path.open("rb") as source:
+        records = (line for block in source for line in block.splitlines())
+        for i, record in enumerate(records, 1):
+            try:
+                line = record.decode("utf-8-sig" if i == 1 else "utf-8")
+                row = json.loads(line, object_pairs_hook=unique_json_object)
+            except json.JSONDecodeError as error:
+                raise ValueError(f"{path}: line {i}, column {error.colno}: {error.msg}") from error
+            except ValueError as error:
+                raise ValueError(f"{path}: line {i}: {error}") from error
             if (not isinstance(row, dict) or not isinstance(row.get("function"), str) or not row["function"]
                     or not isinstance(row.get("args"), list) or "result" not in row):
-                raise ValueError(f"invalid call on line {i}")
+                raise ValueError(f"{path}: invalid call on line {i}")
             yield row
 
 

@@ -600,7 +600,7 @@ bool SetEntryIssuers(LibreSsl3X509Crl* crl) {
         const LibreSsl3Stack* extensions = entry->extensions;
         for (int extension = 0; extensions && extension < extensions->num; ++extension) {
             const LibreSsl3X509Extension& value = ExtensionAt(*extensions, extension);
-            if (value.critical <= 0 || OBJ_obj2nid_nid_postfix(value.object) == CertificateIssuerNid) continue;
+            if (value.critical <= 0 || OBJ_obj2nid_nid_disambig1_nid_postfix(value.object) == CertificateIssuerNid) continue;
             crl->flags |= CriticalFlag;
             break;
         }
@@ -618,7 +618,7 @@ bool CacheExtensions(LibreSsl3X509Crl* crl) {
     if (crl->baseCrlNumber && !crl->crlNumber) crl->flags |= InvalidFlag;
     for (int index = 0; extensions && index < extensions->num; ++index) {
         const LibreSsl3X509Extension& extension = ExtensionAt(*extensions, index);
-        const int nid = OBJ_obj2nid_nid_postfix(extension.object);
+        const int nid = OBJ_obj2nid_nid_disambig1_nid_postfix(extension.object);
         if (nid == FreshestCrlNid) crl->flags |= FreshestFlag;
         if (extension.critical <= 0) continue;
         if (nid == IssuingDistributionPointNid || nid == AuthorityKeyIdNid || nid == DeltaCrlNid) continue;
