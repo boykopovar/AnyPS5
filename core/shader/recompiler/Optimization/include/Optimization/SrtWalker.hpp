@@ -63,6 +63,8 @@ inline void StoreStamp(const SrtGuestWords& words, const SrtWriteStamp& stamp) {
 using SrtMemoryStamper = SrtWriteStamp (*)(void* userData, std::uint64_t address, std::uint64_t bytes);
 using SrtMemoryUnchanged = bool (*)(void* userData, std::uint64_t address, std::uint64_t bytes, const SrtWriteStamp& stamp);
 using SrtMemorySupplier = bool (*)(void* userData, const std::shared_ptr<const SrtGuestWords>& words);
+using SrtPushWatch = std::uint64_t (*)(void* userData, std::uint64_t address, std::uint64_t bytes);
+using SrtPushUnchanged = bool (*)(void* userData, std::uint64_t address, std::uint64_t bytes, std::uint64_t token);
 inline constexpr std::size_t SrtDescriptorForceSync = std::numeric_limits<std::size_t>::max();
 inline constexpr std::size_t SrtDescriptorEndForceSync = std::numeric_limits<std::size_t>::max() - 1u;
 using SrtDescriptorScope = std::uint64_t (*)(void* userData, std::size_t bytes);
@@ -112,6 +114,8 @@ struct SrtRuntime {
     SrtMemoryStamper stampWrites = nullptr;
     SrtMemoryUnchanged unchangedSince = nullptr;
     SrtMemorySupplier supplyWords = nullptr;
+    SrtPushWatch pushWatch = nullptr;
+    SrtPushUnchanged pushUnchanged = nullptr;
     SrtUserDataUse* userDataUse = nullptr;
     SrtDescriptorScope descriptorScope = nullptr;
     SrtImageViewNormalizer normalizeImageView = nullptr;

@@ -1,5 +1,6 @@
 #include "prx/libSceAgcDriver/Execution/include/ShaderMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libSceAgcDriver/Execution/include/PushChannel.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Dispatch/DispatchCache.hpp"
 #include "prx/libc/include/GuestArena.hpp"
@@ -8131,6 +8132,41 @@ void verifySplitWaterfallImageTable() {
     }
 }
 
+void verifyBindlessTablePushReuse() {
+    using namespace ShaderRecompiler;
+    static TableTexture textures[2];
+    alignas(65536) static TableGuest guest;
+    auto& heap = guest.heap;
+    std::fill(heap.begin(), heap.end(), std::array<std::uint32_t, 8>{});
+    heap[0] = TableT(textures[0].bytes.data(), TableFormat8888UNorm, TableType2D);
+    heap[1] = TableT(textures[1].bytes.data(), TableFormat32UInt, TableType2D);
+    heap[2] = heap[1];
+    heap[3] = heap[0];
+    FillTableSrt(guest, heap.data(), 32u, 4u);
+    auto request = TableRequest(TableWholeCode, TableUserData(guest));
+    request.target.bindlessImages = true;
+    const auto capture = [&] {
+        const auto before = ResourceMaterializer::TableReuse();
+        AgcDriver::ShaderMemory memory({});
+        static_cast<void>(memory.Capture(request));
+        return ResourceMaterializer::TableReuse().pushed - before.pushed;
+    };
+    static_cast<void>(capture());
+    const auto heapAddress = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(heap.data()));
+    AgcDriver::GuestPushPages pages;
+    const bool trapped = pages.Armed(heapAddress, 4u * sizeof(heap[0]));
+    const auto quiet = capture();
+    if (!trapped) {
+        require(quiet == 0u, "bindless table push reuse: a heap table whose pages are not trapped was reused through the push channel");
+        return;
+    }
+    require(quiet != 0u, "bindless table push reuse: a second capture of an unchanged heap table was not reused through the push channel");
+    heap[2] = heap[0];
+    const auto written = capture();
+    require(written < quiet, "bindless table push reuse: a capture after a title write to the heap table was reused through the push channel");
+    require(capture() == quiet, "bindless table push reuse: the heap table re-read after a title write was not reused through the push channel again");
+}
+
 void verifyBindlessHeapLowering() {
     using namespace ShaderRecompiler;
     static TableTexture textures[2];
@@ -15878,6 +15914,7 @@ int main(int argc, char** argv) {
             verifyWaterfallImageTable();
             verifySplitWaterfallImageTable();
             verifyBindlessHeapLowering();
+            verifyBindlessTablePushReuse();
             std::cout << "Image table keys, maps, records and registration passed\n";
             return 0;
         }
@@ -16008,6 +16045,7 @@ int main(int argc, char** argv) {
         verifyWaterfallImageTable();
         verifySplitWaterfallImageTable();
         verifyBindlessHeapLowering();
+        verifyBindlessTablePushReuse();
         verifyDescriptorPhis();
         verifyUniformTableImage();
         verifyUndefinedImageFormats();
