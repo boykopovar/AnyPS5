@@ -1556,12 +1556,11 @@ int APS5_VABI EcDerive(LibreSsl3PkeyContext* context, unsigned char* output, std
     const int degree = EC_GROUP_get_degree_nid_postfix(guestEcKey.group);
     if (degree <= 0) return 0;
     const auto fieldSize = static_cast<std::size_t>((degree + 7) / 8);
-    std::array<unsigned char, 66> secret {};
+    std::vector<unsigned char> secret(fieldSize);
     struct SecretWipe {
-        std::array<unsigned char, 66>& data;
+        std::vector<unsigned char>& data;
         ~SecretWipe() noexcept { std::fill(data.begin(), data.end(), 0); }
     } secretWipe {secret};
-    if (fieldSize > secret.size()) return 0;
     const int result = ECDH_compute_key_nid_postfix(secret.data(), fieldSize, guestPeerEcKey.publicKey, ecKey, nullptr);
     if (result <= 0) return 0;
     const auto copied = std::min(incomingLength, static_cast<std::size_t>(result));
@@ -2173,6 +2172,7 @@ const LibreSsl3PkeyMethod* FindNativePkeyMethod_nid_no_patch(std::int32_t keyTyp
     if (keyType == LibreSsl3PkeyRsaPss) return &RsaPssMethod;
     if (keyType == LibreSsl3PkeyEc) return &EcMethod;
     if (keyType == LibreSsl3PkeyHkdf) return HkdfPkeyMethod_nid_no_patch();
+    if (keyType == LibreSsl3PkeyTls1Prf) return Tls1PrfPkeyMethod_nid_no_patch();
     if (keyType == LibreSsl3PkeyHmac) return &HmacMethod;
     return nullptr;
 }
@@ -2194,12 +2194,10 @@ constexpr std::int32_t PkeyCmac = 894;
 constexpr std::int32_t PkeyDh = 28;
 constexpr std::int32_t PkeyDsa = 116;
 constexpr std::int32_t PkeyEd25519 = 952;
-constexpr std::int32_t PkeyTls1Prf = 1055;
 constexpr std::int32_t PkeyX25519 = 950;
 
 bool IsLibreSslOnlyPkeyMethod(int keyType) {
-    for (const auto supported : {PkeyCmac, PkeyDh, PkeyDsa, PkeyEd25519, PkeyTls1Prf,
-             PkeyX25519}) {
+    for (const auto supported : {PkeyCmac, PkeyDh, PkeyDsa, PkeyEd25519, PkeyX25519}) {
         if (keyType == supported) return true;
     }
     return false;
@@ -2305,7 +2303,8 @@ int APS5_VABI EVP_PKEY_derive_set_peer_nid_postfix(LibreSsl3PkeyContext* context
             if (guestOwnEc.group && guestPeerEc.group) {
                 const auto guestOwnCurve = CopyIn(&guestOwnEc.group->curve, __func__);
                 const auto guestPeerCurve = CopyIn(&guestPeerEc.group->curve, __func__);
-                if (guestOwnCurve.nid != guestPeerCurve.nid) {
+                const bool named = guestOwnCurve.nid != 0 && guestPeerCurve.nid != 0;
+                if (named ? guestOwnCurve.nid != guestPeerCurve.nid : EC_GROUP_cmp_nid_postfix(guestOwnEc.group, guestPeerEc.group, nullptr) != 0) {
                     QueueEvpError(ReasonDifferentParameters);
                     return -1;
                 }

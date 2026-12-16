@@ -11,6 +11,7 @@ const LibreSslAsn1Object& ObjectAt(int nid);
 const LibreSslAsn1Object* ObjectByNid(int nid);
 Asn1Object_nid_no_patch* ObjectFromText(const char* text, int noName);
 int ObjectNid(const LibreSslAsn1Object* object);
+int ShortNameNid(const char* name);
 int CompareObjects(const LibreSslAsn1Object* first, const LibreSslAsn1Object* second);
 
 inline constexpr bool IsNamedCurve(int nid) {
