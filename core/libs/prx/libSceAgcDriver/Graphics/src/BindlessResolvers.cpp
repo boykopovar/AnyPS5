@@ -198,7 +198,7 @@ BindlessResolution DriverBindlessResolver::Commit(const BindlessPrepared& prepar
     resolution.inputAddress = prepared.inputAddress;
     resolution.inputBytes = prepared.inputBytes;
     resolution.perUse = texture->IsDepthCopy() || texture->RefreshedPerUse() || resolution.dcc;
-    resolution.converted = resolution.perUse && !texture->RefreshedPerUse();
+    resolution.converted = resolution.perUse;
     resolution.follows = texture->ViewsStorageImage() && !resolution.perUse ? static_cast<const void*>(texture->StorageSource()) : nullptr;
     if (state->samplerClass != Heap::NoSamplerClass) {
         const bool table = state->samplerClass == Heap::TableSamplerClass;

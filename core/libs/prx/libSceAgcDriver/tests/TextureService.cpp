@@ -8,6 +8,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/ShaderResources.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureDetiler.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/DccMetadata.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureService.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureTiling.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
@@ -23,6 +24,7 @@
 #endif
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -1265,6 +1267,106 @@ std::array<std::uint32_t, 8> GuestDescriptor(std::uint64_t address, std::uint32_
     };
 }
 
+void driverLateBindingTests(const Device& device) {
+    using ShaderRecompiler::ResourceMaterializer;
+    auto context = device.GetContext();
+    AgcDriver::Graphics::TextureDetiler detiler(context);
+    context.detiler = &detiler;
+    GuestBlock block;
+    ShaderRecompiler::ImageResource image{};
+    image.resourceClass = ShaderRecompiler::ImageResourceClass::Sampled;
+    image.dimension = ShaderRecompiler::RdnaImageDimension::Dim2D;
+    image.read = true;
+    const auto modes = ResourceMaterializer::RuntimeImageModes(image);
+    const std::uint64_t Interface = ResourceMaterializer::RegisterBindlessInterface(image, modes);
+    constexpr std::uint32_t Format8888 = 56u;
+    const auto keys = block.Surface(GuestBlock::Surfaces - 1u);
+    const auto keyBytes = AgcDriver::Graphics::DccKeyBytes(GuestBlock::SurfaceBytes);
+    std::memset(reinterpret_cast<void*>(keys), 0xff, keyBytes);
+    auto descriptor = GuestDescriptor(block.Surface(0u), GuestBlock::SurfaceSide, Format8888);
+    const auto meta = keys >> 8u;
+    descriptor[6] |= (1u << 21u) | static_cast<std::uint32_t>((meta & 0xffu) << 24u);
+    descriptor[7] = static_cast<std::uint32_t>(meta >> 8u);
+    std::vector<std::uint32_t> words(descriptor.begin(), descriptor.end());
+    struct ClearTextures {
+        VkDevice device;
+        ~ClearTextures() { AgcDriver::Graphics::ClearCachedTextures(device); }
+    } clearTextures{context.device};
+    const auto capacities = DescriptorHeap::DeviceCapacities(context);
+    BindlessTable table(context, DescriptorHeap::Capacities{std::min(capacities.samplers, 64u), std::min(capacities.sampledImages, 1024u), std::min(capacities.storageImages, 64u)});
+    Recorder recorder(context, device.Timeline());
+    recorder.Activate();
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    TextureService::Options options;
+    options.worker = false;
+    options.lateBinding = true;
+    TextureService service(table, std::make_shared<AgcDriver::Graphics::DriverBindlessResolver>(context), std::make_shared<AgcDriver::Graphics::GuestBindlessMemory>(), options);
+    auto serving = context;
+    serving.textureService = &service;
+    const std::array<BindlessTableRegistration, 1> tables{BindlessTableRegistration{reinterpret_cast<std::uint64_t>(words.data()), 1u, 32u, {BindlessUse{Interface, 0u, {}}}}};
+    AgcDriver::Graphics::PrimeBindlessTables(serving, tables);
+    AgcDriver::Graphics::ServeBindlessTables(serving, recorder, tables);
+    const auto key = Abi::MakeKey(std::span<const std::uint32_t, 8>(descriptor), Interface, 0u);
+    const auto value = service.Find(key);
+    Require(value.has_value() && value->fault == 0u && value->slot != 0u, "a DCC T# over guest memory did not resolve: " + (value.has_value() ? service.Rejection(value->fault).value_or("no rejection") : std::string("no entry")));
+    const auto primed = service.Totals();
+    if (primed.convertedEntries == 0u) {
+        Require(primed.oldPerUse == 1u, "a DCC entry was neither converted nor counted as per-use");
+        recorder.Sync();
+        std::cout << "driver late binding: skipped, the DCC entry's pages cannot be trapped here\n";
+        return;
+    }
+    Require(primed.convertedEntries == 1u && primed.oldPerUse == 0u, "a DCC entry was not classified as converted");
+    AgcDriver::Graphics::ServeBindlessTables(serving, recorder, tables);
+    const auto quiet = service.Totals();
+    Require(quiet.refreshed == primed.refreshed && quiet.reproved == primed.reproved, "a quiet serve re-ran a converted DCC entry");
+    reinterpret_cast<volatile std::uint8_t*>(keys)[5] = 0xffu;
+    AgcDriver::Graphics::ServeBindlessTables(serving, recorder, tables);
+    const auto rewritten = service.Totals();
+    Require(rewritten.reproved - quiet.reproved == 1u, "a title write to a DCC entry's keys did not re-run its conversion once: " + std::to_string(rewritten.reproved - quiet.reproved));
+    const auto after = service.Find(key);
+    Require(after.has_value() && after->fault == 0u && after->slot != 0u, "the re-run DCC entry lost its slot");
+    AgcDriver::Graphics::ServeBindlessTables(serving, recorder, tables);
+    Require(service.Totals().reproved == rewritten.reproved, "a serve after the re-run conversion ran it again");
+    recorder.Sync();
+    std::cout << "driver late binding: a real DCC entry is converted, not re-run by a quiet serve, re-run once by a title write to its keys\n";
+
+    constexpr std::uint32_t Format32Float = 22u;
+    ShaderRecompiler::ImageResource compared = image;
+    compared.depthCompare = true;
+    const auto comparedModes = ResourceMaterializer::RuntimeImageModes(compared);
+    const std::uint64_t ComparedInterface = ResourceMaterializer::RegisterBindlessInterface(compared, comparedModes);
+    const auto depthDescriptor = GuestDescriptor(block.Surface(1u), GuestBlock::SurfaceSide, Format32Float);
+    const auto storage = AgcDriver::Graphics::StorageTexture::Create(context, detiler, AgcDriver::Graphics::DecodeTextureResource(depthDescriptor), 0);
+    Require(storage != nullptr, "no storage image over the depth-compared surface");
+    const std::array<std::uint32_t, 4> half{std::bit_cast<std::uint32_t>(0.5f), std::bit_cast<std::uint32_t>(0.5f), std::bit_cast<std::uint32_t>(0.5f), std::bit_cast<std::uint32_t>(0.5f)};
+    const char* refusal = nullptr;
+    Require(storage->FillClear(half, AgcDriver::Graphics::StorageTexture::WholeImage, refusal), refusal != nullptr ? refusal : "the storage image could not be filled");
+    std::vector<std::uint32_t> depthWords(depthDescriptor.begin(), depthDescriptor.end());
+    const std::array<BindlessTableRegistration, 1> depthTables{BindlessTableRegistration{reinterpret_cast<std::uint64_t>(depthWords.data()), 1u, 32u, {BindlessUse{ComparedInterface, 0u, {}}}}};
+    AgcDriver::Graphics::PrimeBindlessTables(serving, depthTables);
+    AgcDriver::Graphics::ServeBindlessTables(serving, recorder, depthTables);
+    const auto depthKey = Abi::MakeKey(std::span<const std::uint32_t, 8>(depthDescriptor), ComparedInterface, 0u);
+    const auto depthValue = service.Find(depthKey);
+    Require(depthValue.has_value() && depthValue->fault == 0u, "a depth-compared T# over a pending storage image did not resolve: " + (depthValue.has_value() ? service.Rejection(depthValue->fault).value_or("no rejection") : std::string("no entry")));
+    const auto depthTexture = std::static_pointer_cast<AgcDriver::Graphics::Texture>(service.Owner(depthKey));
+    Require(depthTexture != nullptr && depthTexture->IsDepthCopy(), "a depth-compared entry over a pending storage image is not a depth copy");
+    const auto copied = service.Totals();
+    Require(copied.convertedEntries == 2u, "the depth-copy entry was not classified as converted: " + std::to_string(copied.convertedEntries));
+    AgcDriver::Graphics::ServeBindlessTables(serving, recorder, depthTables);
+    const auto copyQuiet = service.Totals();
+    Require(copyQuiet.reproved == copied.reproved && copyQuiet.refreshed == copied.refreshed, "a quiet serve re-ran a converted depth copy");
+    const std::array<std::uint32_t, 4> quarter{std::bit_cast<std::uint32_t>(0.25f), std::bit_cast<std::uint32_t>(0.25f), std::bit_cast<std::uint32_t>(0.25f), std::bit_cast<std::uint32_t>(0.25f)};
+    Require(storage->FillClear(quarter, AgcDriver::Graphics::StorageTexture::WholeImage, refusal), refusal != nullptr ? refusal : "the storage image could not be filled again");
+    AgcDriver::Graphics::ServeBindlessTables(serving, recorder, depthTables);
+    const auto copyWritten = service.Totals();
+    Require(copyWritten.reproved - copyQuiet.reproved == 1u, "a GPU write into a depth copy's source image did not re-run the copy once: " + std::to_string(copyWritten.reproved - copyQuiet.reproved));
+    AgcDriver::Graphics::ServeBindlessTables(serving, recorder, depthTables);
+    Require(service.Totals().reproved == copyWritten.reproved, "a serve after the re-run depth copy ran it again");
+    recorder.Sync();
+    std::cout << "driver late binding: a real depth copy is converted, not re-run by a quiet serve, re-run once by a GPU write into its source image\n";
+}
+
 void driverTests(const Device& device) {
     using ShaderRecompiler::ResourceMaterializer;
     auto context = device.GetContext();
@@ -2056,6 +2158,7 @@ int main(int argc, char** argv) {
         }
         if (mode == "--driver") {
             driverTests(*device);
+            driverLateBindingTests(*device);
             r128Tests(*device);
             return 0;
         }
