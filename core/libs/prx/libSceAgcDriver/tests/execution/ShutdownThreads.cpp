@@ -166,6 +166,16 @@ void ClosingReleasesBackgroundWaiters() {
     auto closing = std::async(std::launch::async, [] { CloseRegistrationPreparation(); });
     const bool closingWaits = closing.wait_for(std::chrono::milliseconds(20)) == std::future_status::timeout;
     const bool stillWaiting = runningDoneFuture.wait_for(std::chrono::milliseconds(20)) == std::future_status::timeout && queuedDoneFuture.wait_for(std::chrono::milliseconds(20)) == std::future_status::timeout;
+    bool dropped = false;
+    const auto dropDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (std::chrono::steady_clock::now() < dropDeadline) {
+        const auto pending = RegistrationPreparationsPending();
+        if (pending.has_value() && *pending == 1) {
+            dropped = true;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
     gate.set_value();
     const bool runningReturned = runningDoneFuture.wait_for(std::chrono::seconds(10)) == std::future_status::ready;
     const bool closingReturned = closing.wait_for(std::chrono::seconds(10)) == std::future_status::ready;
@@ -190,6 +200,7 @@ void ClosingReleasesBackgroundWaiters() {
     Require(waitingBeforeClose, "a waiter for a library prebuild returned before closing");
     Require(closingWaits, "closing returned while a library prebuild was still running");
     Require(stillWaiting, "closing released a waiter for a running or queued library prebuild while closing");
+    Require(dropped, "closing did not drop the queued library prebuild while the running one was held");
     Require(runningReturned && runningResult, "a waiter for a running library prebuild was not told it finished");
     Require(closingReturned, "closing did not return once the running library prebuild ended");
     Require(queuedReturned && !queuedResult, "a waiter for a library prebuild dropped by closing did not return false");
