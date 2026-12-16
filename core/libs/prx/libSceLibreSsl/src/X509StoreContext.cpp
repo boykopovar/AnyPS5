@@ -1,4 +1,5 @@
 #include "prx/libSceLibreSsl/include/Api.hpp"
+#include "prx/libSceLibreSsl/include/Error.hpp"
 #include "prx/libc/include/Api.hpp"
 #include <atomic>
 #include <cstddef>
@@ -103,6 +104,32 @@ LibreSslStack* APS5_VABI X509_STORE_CTX_get1_chain_nid_postfix(LibreSslX509Store
         std::atomic_ref<std::int32_t>(certificate->references).fetch_add(1);
     }
     return copy;
+}
+
+int APS5_VABI X509_verify_cert_nid_postfix(LibreSslX509StoreContext* context) {
+    constexpr int X509Library = 11;
+    constexpr int AnyFunction = 0xfff;
+    constexpr int NoCertSetForUsToVerify = 105;
+    constexpr int ShouldNotHaveBeenCalled = 66;
+    constexpr int InvalidCall = 65;
+    auto* const ctx = Context(context, __func__);
+    if (ctx->cert == nullptr) {
+        LibreSslPutError_nid_no_patch(X509Library, AnyFunction, NoCertSetForUsToVerify);
+        ctx->error = InvalidCall;
+        return -1;
+    }
+    if (ctx->chain != nullptr) {
+        LibreSslPutError_nid_no_patch(X509Library, AnyFunction, ShouldNotHaveBeenCalled);
+        ctx->error = InvalidCall;
+        return -1;
+    }
+    if (ctx->error != InvalidCall) {
+        LibreSslPutError_nid_no_patch(X509Library, AnyFunction, ShouldNotHaveBeenCalled);
+        ctx->error = InvalidCall;
+        return -1;
+    }
+    ctx->error = 0;
+    NotImplemented_nid_no_patch(__func__);
 }
 
 }

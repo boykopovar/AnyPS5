@@ -591,11 +591,6 @@ int APS5_VABI X509_load_crl_file_nid_postfix(void) {
     return 0;
 }
 
-int APS5_VABI X509_verify_cert_nid_postfix(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
 const char* APS5_VABI X509_verify_cert_error_string_nid_postfix(std::int64_t error) {
     static constexpr const char* messages[] {
         "ok",
