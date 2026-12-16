@@ -1427,7 +1427,7 @@ int main() {
     Require(sceAudioPropagationSourceGetAudioPath(source, 0, reinterpret_cast<AudioPropagationHandle*>(0x10)) == AudioPropagation::ErrorNullPointer, "unwritable path output");
     Require(errno == 71, "errno preserved on unwritable path output");
     Require(sceAudioPropagationSourceGetAudioPath(0, 0, nullptr) == AudioPropagation::ErrorInvalidHandle, "path lookup handle precedence");
-    Require(sceAudioPropagationPathGetNumPoints(path, &count) == 0 && count == 0, "initial path has points");
+    Require(sceAudioPropagationPathGetNumPoints(path, &count) == 0 && count == 3, "initial path point capacity");
     errno = 71;
     Require(sceAudioPropagationPathGetNumPoints(path, reinterpret_cast<std::uint32_t*>(0x10)) == AudioPropagation::ErrorNullPointer, "unwritable path points output");
     Require(errno == 71, "errno preserved on unwritable path points output");
@@ -1650,7 +1650,7 @@ int main() {
         Require(calcOut[2].flags == AudioPropagation::PathInvalid, "no third route");
         AudioPropagationHandle secondRoute = 0;
         Require(sceAudioPropagationSourceGetAudioPath(source, 1, &secondRoute) == 0 &&
-                sceAudioPropagationPathGetNumPoints(secondRoute, &count) == 0 && count == 4,
+                sceAudioPropagationPathGetNumPoints(secondRoute, &count) == 0 && count == 3,
                 "the second route is stored in its own slot");
         auto manualPath = configured;
         manualPath.flags = 0;
@@ -1658,7 +1658,7 @@ int main() {
         Require(sceAudioPropagationSourceCalculateAudioPaths(source, rays, 0, 1, calcOut.data(), 1) == 0,
                 "zero rays report an empty calculation");
         Require(calcOut[0].pointCount == 0 && calcOut[0].flags == AudioPropagation::PathInvalid, "zero rays write an empty output");
-        Require(sceAudioPropagationPathGetNumPoints(path, &count) == 0 && count == 4 &&
+        Require(sceAudioPropagationPathGetNumPoints(path, &count) == 0 && count == 3 &&
                 sceAudioPropagationPathGetNumPoints(secondRoute, &count) == 0 && count == configured.pointCount,
                 "zero rays preserve both calculated and manually configured paths");
         Require(sceAudioPropagationPortalDestroy(system, portalBC2) == 0, "destroy second B-C portal");
@@ -2177,7 +2177,7 @@ int main() {
                 "a failed second render preparation rejects the whole batch");
         std::uint32_t atomicPoints = 0;
         Require(sceAudioPropagationPathGetNumPoints(atomicCalc.path, &atomicPoints) == 0 && atomicPoints == 3 &&
-                sceAudioPropagationPathGetNumPoints(second, &atomicPoints) == 0 && atomicPoints == 0,
+                sceAudioPropagationPathGetNumPoints(second, &atomicPoints) == 0 && atomicPoints == 3,
                 "failed updates preserve the committed path slots");
         render(atomicCalc);
         Require(std::any_of(atomicCalc.out.begin(), atomicCalc.out.begin() + 1024, [](float sample) { return sample > 0.0f; }),

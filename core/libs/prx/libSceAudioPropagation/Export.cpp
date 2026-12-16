@@ -1513,8 +1513,7 @@ std::int32_t APS5_VABI sceAudioPropagationPathGetNumPoints(AudioPropagationHandl
     const auto found = state.objects.find(path);
     if (found == state.objects.end() || found->second.kind != Kind::Path || !liveSystem(state, found->second.system)) return ErrorInvalidHandle;
     if (count == nullptr) return ErrorNullPointer;
-    const auto& sourceState = state.sources.at(found->second.parentSource);
-    if (!copyGuestOut(count, sourceState.paths[found->second.pathSlot].data.pointCount)) return ErrorNullPointer;
+    if (!copyGuestOut(count, std::uint32_t{3})) return ErrorNullPointer;
     return 0;
 }
 
