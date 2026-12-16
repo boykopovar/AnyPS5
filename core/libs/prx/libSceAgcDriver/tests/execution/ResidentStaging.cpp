@@ -605,6 +605,49 @@ std::string FlushHookBetweenSubmits(const Scene& scene) {
     return failure;
 }
 
+std::string LandedShadowRejoins(const Scene& scene) {
+    scene.Reset();
+    const Delta delta;
+    std::vector<std::uint32_t> first;
+    AppendDraw(first, scene.targetA.Address(), scene.nodes.Address(), StorePixelCode.data());
+    Submit(first);
+    scene.Settle(delta);
+    AgcDriver::GuestMemory::FlushGpuWrites(scene.nodes.Address(), scene.nodes.bytes);
+    const auto flushed = delta.Now();
+    auto failure = NodeMismatches(scene.nodes, true, false);
+    if (failure.empty() && scene.CountsChecked() && (flushed.landedAccess != 1 || flushed.owed != 0)) failure = "the flush for the CPU did not copy the owed shadow back: " + Describe(flushed);
+    if (!failure.empty()) return "a flush for the CPU before the second submit: " + failure;
+    std::vector<std::uint32_t> second;
+    AppendDraw(second, scene.targetB.Address(), scene.nodes.Address(), MarkedStorePixelCode.data());
+    failure = scene.Wait(second);
+    const auto settled = delta.Now();
+    scene.Release();
+    const auto counts = delta.Now();
+    failure = Join({failure, NodeMismatches(scene.nodes, true, true), TargetMismatches(scene.targetA), TargetMismatches(scene.targetB), SwitchOffChecks(scene, counts), NothingLeftOwed()});
+    if (failure.empty() && scene.CountsChecked() && (settled.joined < 1 || settled.deferred != 1)) failure = "the draw after the copy-back did not reuse the landed shadow, so it copied the unchanged range in again: " + Describe(settled);
+    return failure;
+}
+
+std::string LandedShadowAfterCpuStore(const Scene& scene) {
+    scene.Reset();
+    const Delta delta;
+    std::vector<std::uint32_t> first;
+    AppendDraw(first, scene.targetA.Address(), scene.nodes.Address(), StorePixelCode.data());
+    Submit(first);
+    scene.Settle(delta);
+    AgcDriver::GuestMemory::FlushGpuWrites(scene.nodes.Address(), scene.nodes.bytes);
+    scene.nodes.Store(std::size_t{CpuIndex} * 4u, CpuValue);
+    std::vector<std::uint32_t> second;
+    AppendDraw(second, scene.targetB.Address(), scene.nodes.Address(), MarkedStorePixelCode.data());
+    auto failure = scene.Wait(second);
+    const auto settled = delta.Now();
+    scene.Release();
+    const auto counts = delta.Now();
+    failure = Join({failure, NodeMismatches(scene.nodes, true, true, CpuValue), TargetMismatches(scene.targetA), TargetMismatches(scene.targetB), SwitchOffChecks(scene, counts), NothingLeftOwed()});
+    if (failure.empty() && scene.CountsChecked() && settled.joined != 0) failure = "the draw after a CPU store into the landed range joined the shadow instead of copying the range in again: " + Describe(settled);
+    return failure;
+}
+
 std::string SubmitAfterLabelJoins(const Scene& scene) {
     scene.Reset();
     const Delta delta;
@@ -1000,6 +1043,8 @@ void RunAll(const Scene& scene, std::vector<std::string>& failures) {
         {"a CPU read between two submits", CpuReadsBetweenSubmits},
         {"a CPU store between two submits", CpuStoresBetweenSubmits},
         {"a flush for the CPU between two submits", FlushHookBetweenSubmits},
+        {"a draw after the copy-back of an unchanged range", LandedShadowRejoins},
+        {"a draw after a CPU store into a copied-back range", LandedShadowAfterCpuStore},
         {"a fill packet over a range a draw stored to", FillOverOwedRange},
         {"a new build binding an owed range with device memory full", NewBuildJoinsWhenFull},
         {"a copy packet reading a buffer a draw stored to", CopyPacketReadsShaderBytes},
