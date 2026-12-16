@@ -217,19 +217,17 @@ bool CopyGuestCString(const char* source, std::string& destination) {
 
 bool ProbeGuestCString(const char* source, std::string_view& value) {
     auto address = reinterpret_cast<std::uintptr_t>(source);
-    char chunk[256];
     size_t length = 0;
     for (;;) {
-        const std::size_t count = std::min<std::size_t>(sizeof(chunk), 0x1000 - address % 0x1000);
-        if (address > UINTPTR_MAX - count) return false;
-        if (!GuestCopyIn_nid_no_patch(chunk, reinterpret_cast<const void*>(address), count)) return false;
-        if (const void* end = std::memchr(chunk, 0, count)) {
-            length += static_cast<std::size_t>(static_cast<const char*>(end) - chunk);
+        if (address > UINTPTR_MAX - 1) return false;
+        char byte = 0;
+        if (!GuestCopyIn_nid_no_patch(&byte, reinterpret_cast<const void*>(address), 1)) return false;
+        if (byte == '\0') {
             value = std::string_view(source, length);
             return true;
         }
-        length += count;
-        address += count;
+        ++length;
+        ++address;
     }
 }
 
@@ -238,17 +236,12 @@ bool CopyGuestField(const char* source, size_t limit, std::string& destination) 
     if (source == nullptr) return true;
     auto address = reinterpret_cast<std::uintptr_t>(source);
     while (destination.size() < limit) {
-        char chunk[256];
-        const std::size_t count = std::min({sizeof(chunk), limit - destination.size(),
-            static_cast<std::size_t>(0x1000 - address % 0x1000)});
-        if (address > UINTPTR_MAX - count) return false;
-        if (!GuestCopyIn_nid_no_patch(chunk, reinterpret_cast<const void*>(address), count)) return false;
-        if (const void* end = std::memchr(chunk, 0, count)) {
-            destination.append(chunk, static_cast<const char*>(end) - chunk);
-            return true;
-        }
-        destination.append(chunk, count);
-        address += count;
+        if (address > UINTPTR_MAX - 1) return false;
+        char byte = 0;
+        if (!GuestCopyIn_nid_no_patch(&byte, reinterpret_cast<const void*>(address), 1)) return false;
+        if (byte == '\0') return true;
+        destination.push_back(byte);
+        ++address;
     }
     return true;
 }
