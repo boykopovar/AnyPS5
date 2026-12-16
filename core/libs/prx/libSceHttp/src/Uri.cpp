@@ -215,6 +215,24 @@ bool CopyGuestCString(const char* source, std::string& destination) {
     }
 }
 
+bool ProbeGuestCString(const char* source, std::string_view& value) {
+    auto address = reinterpret_cast<std::uintptr_t>(source);
+    char chunk[256];
+    size_t length = 0;
+    for (;;) {
+        const std::size_t count = std::min<std::size_t>(sizeof(chunk), 0x1000 - address % 0x1000);
+        if (address > UINTPTR_MAX - count) return false;
+        if (!GuestCopyIn_nid_no_patch(chunk, reinterpret_cast<const void*>(address), count)) return false;
+        if (const void* end = std::memchr(chunk, 0, count)) {
+            length += static_cast<std::size_t>(static_cast<const char*>(end) - chunk);
+            value = std::string_view(source, length);
+            return true;
+        }
+        length += count;
+        address += count;
+    }
+}
+
 bool CopyGuestField(const char* source, size_t limit, std::string& destination) {
     destination.clear();
     if (source == nullptr) return true;
@@ -532,10 +550,9 @@ int APS5_VABI sceHttpUriUnescape(char* out, size_t* requiredSize, size_t capacit
 int APS5_VABI sceHttpUriMerge(char* merged_url, const char* url, const char* relative_uri, size_t* require, size_t prepare, uint32_t option) {
     if (option != 0 || !url || !relative_uri) return ERROR_INVALID_VALUE;
 
-    std::string urlCopy, relativeCopy;
-    if (!CopyGuestCString(url, urlCopy) || !HttpGuest::CopyText(relative_uri, URI_MAX_LENGTH, relativeCopy))
+    std::string_view urlView, relativeView;
+    if (!ProbeGuestCString(url, urlView) || !ProbeGuestCString(relative_uri, relativeView))
         return ERROR_INVALID_URL;
-    const std::string_view urlView(urlCopy), relativeView(relativeCopy);
 
     UriParts base;
     if (const int result = parseUri(urlView, base); result != 0) return result;
@@ -544,8 +561,8 @@ int APS5_VABI sceHttpUriMerge(char* merged_url, const char* url, const char* rel
         if (const int result = parseUri(relativeView, relative); result != 0) return result;
     }
 
-    const size_t urlLength = std::min(urlCopy.size(), URI_MAX_LENGTH);
-    const size_t relativeLength = std::min(relativeCopy.size(), URI_MAX_LENGTH);
+    const size_t urlLength = std::min(urlView.size(), URI_MAX_LENGTH);
+    const size_t relativeLength = std::min(relativeView.size(), URI_MAX_LENGTH);
     const size_t size = poolSize(base) + 2 + (urlLength + relativeLength) * 2;
     if (!ProbeSize(size, require)) return ERROR_INVALID_VALUE;
     if (!merged_url) return 0;
@@ -564,8 +581,8 @@ int APS5_VABI sceHttpUriMerge(char* merged_url, const char* url, const char* rel
     const size_t slash = path.rfind('/');
     if (slash == std::string::npos) path.push_back('/');
     else path.erase(slash + 1);
-    if (!relativeCopy.empty() && relativeCopy[0] == '/') path.clear();
-    path.append(relativeCopy.data(), std::min(relativeLength, URI_MAX_LENGTH - std::min(path.size(), URI_MAX_LENGTH)));
+    if (!relativeView.empty() && relativeView[0] == '/') path.clear();
+    path.append(relativeView.data(), std::min(relativeLength, URI_MAX_LENGTH - std::min(path.size(), URI_MAX_LENGTH)));
 
     std::string scheme(base.scheme), username(base.username), password(base.password), hostname(base.hostname);
     SceHttpUriElement element;

@@ -96,5 +96,10 @@ int main() {
     std::size_t longRequired = 0;
     Require(sceHttpUriMerge(nullptr, "http://example.com/a", longRelative.c_str(), &longRequired, 0, 0) == 0 &&
             longRequired == 32832);
+
+    const std::string longUserinfo = "//u:" + std::string(20000, 'u') + "@host/x";
+    std::size_t userinfoRequired = 0;
+    Require(sceHttpUriMerge(nullptr, "http://example.com/a", longUserinfo.c_str(), &userinfoRequired, 0, 0) == 0 &&
+            userinfoRequired == 32832);
     return 0;
 }
