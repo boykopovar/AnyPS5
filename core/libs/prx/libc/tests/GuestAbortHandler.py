@@ -12,9 +12,9 @@ def disable_core():
 
 
 abort_cases = [
-    ("message", "constraint failed\n"),
-    ("empty", "\n"),
-    ("constraint", "bsearch_s: bad argument\n"),
+    ("message", "constraint failed"),
+    ("empty", ""),
+    ("constraint", "bsearch_s: bad argument"),
 ]
 
 for mode, expected in abort_cases:
@@ -23,10 +23,15 @@ for mode, expected in abort_cases:
     expected_exit = -signal.SIGABRT if os.name == "posix" else 3
     if result.returncode != expected_exit:
         raise AssertionError(f"{mode}: abort_handler_s did not abort: {result.returncode}\n{result.stderr}")
-    if expected not in result.stderr:
-        raise AssertionError(f"{mode}: missing message: {expected!r}\n{result.stderr}")
-    if "[libc] abort() called from " not in result.stderr:
+    lines = result.stderr.splitlines()
+    trace_index = next(
+        (i for i, line in enumerate(lines) if line.startswith("[libc] abort() called from ")),
+        None,
+    )
+    if trace_index is None:
         raise AssertionError(f"{mode}: missing libc abort trace\n{result.stderr}")
+    if trace_index == 0 or lines[trace_index - 1] != expected:
+        raise AssertionError(f"{mode}: missing message line {expected!r} before abort trace\n{result.stderr}")
 
 null_result = subprocess.run([sys.argv[1], "null"], capture_output=True, text=True, timeout=10)
 if null_result.returncode != 0:
