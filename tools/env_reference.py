@@ -449,6 +449,7 @@ def _computed_decl_anchor(prefixes=PREFIXES):
 
 _CONTROL_HEAD = re.compile(r'(?P<keyword>if|for|while|switch)\b(?:(?<=if)\s*constexpr\b)?\s*(?=\()')
 _DO_HEAD = re.compile(r'do\b')
+_LABEL = re.compile(r'[A-Za-z_]\w*\s*:(?!:)')
 _ELSE_HEAD = re.compile(r'\s*else\b')
 _WHILE_TAIL = re.compile(r'\s*while\b\s*(?=\()')
 
@@ -477,6 +478,9 @@ def _statement_end(code, at):
         end = _statement_end(code, _closing(code, head.end()) + 1)
         other = _ELSE_HEAD.match(code, end + 1) if head.group("keyword") == "if" else None
         return _statement_end(code, other.end()) if other else end
+    label = _LABEL.match(code, at)
+    if label:
+        return _statement_end(code, label.end())
     head = _DO_HEAD.match(code, at)
     if head:
         end = _statement_end(code, head.end())

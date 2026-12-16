@@ -131,6 +131,11 @@ class ShortHeapTableTests(unittest.TestCase):
                 "    ApplicationHeapRegister_nid_no_patch(api);\n}\n")
         self.assertEqual(short_heap_tables(text), [])
 
+    def test_a_labelled_body_ends_with_its_statement(self):
+        text = ("void* api[10]{};\nvoid R() {\n    if (void* api[7] = {}; true) done: {}\n"
+                "    ApplicationHeapRegister_nid_no_patch(api);\n}\n")
+        self.assertEqual(short_heap_tables(text), [])
+
     def test_a_class_after_preprocessor_lines(self):
         text = "#include <array>\nstruct H {\n    void R() { ApplicationHeapRegister_nid_no_patch(api); }\n    void* api[7];\n};\n"
         self.assertEqual(short_heap_tables(text), [(4, 4, "void* api[7]")])
