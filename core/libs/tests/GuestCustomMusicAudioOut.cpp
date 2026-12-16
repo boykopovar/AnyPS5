@@ -1,9 +1,11 @@
 #include "prx/libSceCustomMusicAudioOut/include/Api.hpp"
 #include <array>
+#include <atomic>
 #include <cerrno>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <thread>
 
 namespace {
 
@@ -144,6 +146,53 @@ int main() {
     Require(sceCustomMusicAudioOutInitialize(512, 1, 4) == 0);
     std::array<float, 512 * 2> pcmFloat{};
     Require(sceCustomMusicAudioOutOutput(pcmFloat.data()) == 512);
+    Require(sceCustomMusicAudioOutFinalize() == 0);
+
+    constexpr int kThreadIterations = 64;
+    std::atomic<bool> start{false};
+    std::atomic<int> failures{0};
+    auto worker = [&] {
+        while (!start.load()) {
+            std::this_thread::yield();
+        }
+        for (int i = 0; i < kThreadIterations; ++i) {
+            if (sceCustomMusicAudioOutInitialize(256, 0, 1) != 0) {
+                failures.fetch_add(1);
+            }
+            double threadVolume = 0.0;
+            const int volumeRc = sceCustomMusicAudioOutGetVolume(&threadVolume);
+            if (volumeRc != 0 && volumeRc != kErrNotInit) {
+                failures.fetch_add(1);
+            }
+            std::uint64_t threadTime = 0;
+            const int timeRc = sceCustomMusicAudioOutGetLastOutputTime(&threadTime);
+            if (timeRc != 0 && timeRc != kErrNotInit) {
+                failures.fetch_add(1);
+            }
+            std::array<std::int16_t, 256 * 2> threadPcm{};
+            const int outputRc = sceCustomMusicAudioOutOutput(threadPcm.data());
+            if (outputRc != 256 && outputRc != kErrNotInit) {
+                failures.fetch_add(1);
+            }
+            const int finalizeRc = sceCustomMusicAudioOutFinalize();
+            if (finalizeRc != 0 && finalizeRc != kErrNotInit) {
+                failures.fetch_add(1);
+            }
+        }
+    };
+    std::thread firstWorker(worker);
+    std::thread secondWorker(worker);
+    start.store(true);
+    firstWorker.join();
+    secondWorker.join();
+    Require(failures.load() == 0);
+
+    Require(sceCustomMusicAudioOutInitialize(256, 0, 1) == 0);
+    Require(sceCustomMusicAudioOutGetVolume(&vol) == 0);
+    Require(sceCustomMusicAudioOutGetMuted(&muted) == 0);
+    Require(sceCustomMusicAudioOutGetAllMusicVolume(&vol) == 0);
+    Require(sceCustomMusicAudioOutGetLastOutputTime(&lastTime) == 0);
+    Require(sceCustomMusicAudioOutOutput(pcm.data()) == 256);
     Require(sceCustomMusicAudioOutFinalize() == 0);
 
     return 0;

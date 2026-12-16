@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstddef>
+#include <mutex>
 #include "SceTypes.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestArena.hpp"
@@ -33,6 +34,7 @@ int g_portHandle = -1;
 std::int32_t g_portLevel = DefaultLevel;
 std::int32_t g_allMusicLevel = DefaultLevel;
 bool g_muted = false;
+std::mutex g_stateMutex;
 
 double VolumeFromLevel(std::int32_t level) {
     if (level < 0) {
@@ -83,6 +85,7 @@ void ApplyPortVolume() {
 extern "C" {
 
 int APS5_VABI sceCustomMusicAudioOutInitialize(int a1, int a2, int a3) {
+    const std::lock_guard lock(g_stateMutex);
     if ((a3 != 1 && a3 != 4) || (a2 != 0 && a2 != 1)) {
         return ErrorInvalidArgument;
     }
@@ -112,6 +115,7 @@ int APS5_VABI sceCustomMusicAudioOutInitialize(int a1, int a2, int a3) {
 }
 
 int APS5_VABI sceCustomMusicAudioOutFinalize(void) {
+    const std::lock_guard lock(g_stateMutex);
     if (!g_initialized) {
         return ErrorNotInitialized;
     }
@@ -124,6 +128,7 @@ int APS5_VABI sceCustomMusicAudioOutFinalize(void) {
 }
 
 int APS5_VABI sceCustomMusicAudioOutGetVolume(double* out) {
+    const std::lock_guard lock(g_stateMutex);
     if (!IsValidGuestWrite(out, sizeof(*out))) {
         return ErrorInvalidArgument;
     }
@@ -141,6 +146,7 @@ int APS5_VABI sceCustomMusicAudioOutGetVolume(double* out) {
 }
 
 int APS5_VABI sceCustomMusicAudioOutSetVolume(double v) {
+    const std::lock_guard lock(g_stateMutex);
     v = std::clamp(v, 0.0, 1.0);
     if (!g_initialized) {
         return ErrorNotInitialized;
@@ -151,6 +157,7 @@ int APS5_VABI sceCustomMusicAudioOutSetVolume(double v) {
 }
 
 int APS5_VABI sceCustomMusicAudioOutGetMuted(bool* out) {
+    const std::lock_guard lock(g_stateMutex);
     if (!IsValidGuestWrite(out, sizeof(*out))) {
         return ErrorInvalidArgument;
     }
@@ -168,6 +175,7 @@ int APS5_VABI sceCustomMusicAudioOutGetMuted(bool* out) {
 }
 
 int APS5_VABI sceCustomMusicAudioOutSetMuted(bool m) {
+    const std::lock_guard lock(g_stateMutex);
     if (!g_initialized) {
         return ErrorNotInitialized;
     }
@@ -177,6 +185,7 @@ int APS5_VABI sceCustomMusicAudioOutSetMuted(bool m) {
 }
 
 int APS5_VABI sceCustomMusicAudioOutGetAllMusicVolume(double* out) {
+    const std::lock_guard lock(g_stateMutex);
     if (!IsValidGuestWrite(out, sizeof(*out))) {
         return ErrorInvalidArgument;
     }
@@ -194,6 +203,7 @@ int APS5_VABI sceCustomMusicAudioOutGetAllMusicVolume(double* out) {
 }
 
 int APS5_VABI sceCustomMusicAudioOutSetAllMusicVolume(double v) {
+    const std::lock_guard lock(g_stateMutex);
     v = std::clamp(v, 0.0, 1.0);
     if (!g_initialized) {
         return ErrorNotInitialized;
@@ -205,6 +215,7 @@ int APS5_VABI sceCustomMusicAudioOutSetAllMusicVolume(double v) {
 }
 
 int APS5_VABI sceCustomMusicAudioOutGetLastOutputTime(void* out) {
+    const std::lock_guard lock(g_stateMutex);
     if (!IsValidGuestWrite(out, sizeof(std::uint64_t))) {
         return ErrorInvalidArgument;
     }
@@ -216,6 +227,7 @@ int APS5_VABI sceCustomMusicAudioOutGetLastOutputTime(void* out) {
 }
 
 int APS5_VABI sceCustomMusicAudioOutOutput(void* buf) {
+    const std::lock_guard lock(g_stateMutex);
     if (!g_initialized || g_portHandle < 0) {
         return ErrorNotInitialized;
     }
