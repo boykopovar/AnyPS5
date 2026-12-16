@@ -222,6 +222,8 @@ DroppedDispatches& droppedDispatches() {
     return *dropped;
 }
 
+std::atomic<bool> preparationClosed{false};
+
 }
 
 BackgroundWaitScope::BackgroundWaitScope() : previous(HostThreadSlot<bool, BackgroundWaitTag>::Get()) {
@@ -250,6 +252,7 @@ bool AwaitBackgroundJob(std::mutex& mutex, const bool& finished, bool& waited, b
             {
                 std::lock_guard lock(mutex);
                 if (finished == expected) return true;
+                if (PreparationClosed()) return false;
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
@@ -269,6 +272,14 @@ bool AwaitBackgroundJob(std::mutex& mutex, const bool& finished, bool& waited, b
     }
     spendBackgroundWait(std::chrono::steady_clock::now() - start);
     return done;
+}
+
+void MarkPreparationClosed() {
+    preparationClosed.store(true, std::memory_order_release);
+}
+
+bool PreparationClosed() {
+    return preparationClosed.load(std::memory_order_acquire);
 }
 
 void NoteDispatchDropped(std::uint64_t address) {

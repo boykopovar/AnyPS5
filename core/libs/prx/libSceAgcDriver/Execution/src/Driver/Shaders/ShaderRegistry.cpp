@@ -2494,6 +2494,7 @@ public:
         }
         if (pools[0] != nullptr) pools[0]->Close(false);
         if (pools[1] != nullptr) pools[1]->Close(true);
+        MarkPreparationClosed();
     }
 
 private:
