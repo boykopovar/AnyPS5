@@ -892,7 +892,6 @@ std::int32_t APS5_VABI sceAudioPropagationSystemQueryMemory(const SystemOptions*
     const auto frameSamples = localOptions.frameSamples;
     if (frameSamples != 256 && frameSamples != 512 && frameSamples != 1024 && frameSamples != 2048 && frameSamples != 4096) return ErrorInvalidArgument;
     if (!(localOptions.propagationSpeed > 0x1p-23f) || localOptions.propagationSpeed > 1372.0f || !(localOptions.maxPathLength > 0x1p-23f) || localOptions.maxPathLength > 1372.0f || localOptions.flags > 31 || ((localOptions.flags & 1) && frameSamples != 512)) return ErrorInvalidArgument;
-    if (localOptions.flags & 1) throw std::runtime_error(std::string(__func__) + ": GPU memory requirements depend on an unsupported native runtime query");
     const std::uint64_t sources = localOptions.maxSources;
     const std::uint64_t paths = sources * (localOptions.reflectionOrder == 1 ? 6 : 36);
     const float delaySeconds = localOptions.maxPathLength / localOptions.propagationSpeed;
@@ -907,10 +906,25 @@ std::int32_t APS5_VABI sceAudioPropagationSystemQueryMemory(const SystemOptions*
     if (localOptions.flags & 4) bytes += 2000656;
     if (localOptions.flags & 8) bytes += 288 * paths;
     if (localOptions.flags & 16) bytes += 144 * paths;
+    std::uint64_t gpuBytes = 0;
+    if ((localOptions.flags & 0x21u) != 0) {
+        const std::uint64_t base = sources * 0x90000ull + 0x4000ull;
+        std::uint64_t detailed = 0;
+        if ((localOptions.flags & 0x20u) != 0) {
+            const float delaySamples = std::ceil((localOptions.maxPathLength / localOptions.propagationSpeed) * 48000.0f);
+            const std::uint64_t delay = static_cast<std::uint32_t>(static_cast<std::int64_t>(delaySamples));
+            detailed = ((delay * 4 + 0x1ee7full) & ~0x3ffull) * sources;
+        } else {
+            const std::uint64_t pathsPerSource = localOptions.reflectionOrder == 1 ? 6 : (localOptions.reflectionOrder == 2 ? 36 : 0);
+            detailed = sources * pathsPerSource * 0x25300ull;
+        }
+        detailed = (detailed & ~0x3fffull) + 0x4000ull;
+        gpuBytes = std::max(base, detailed);
+    }
     localMemory.p_cpu_mem = nullptr;
     localMemory.size_cpu_mem = bytes + 5368 - ((bytes & 15) ^ 8);
     localMemory.p_gpu_mem = nullptr;
-    localMemory.size_gpu_mem = 0;
+    localMemory.size_gpu_mem = gpuBytes;
     if (!copyGuestOut(outMemory, localMemory)) return ErrorNullPointer;
     return 0;
 }
@@ -921,14 +935,20 @@ std::int32_t APS5_VABI sceAudioPropagationSystemCreate(const SystemOptions* opti
     if (!copyGuestIn(localOptions, options)) return ErrorNullPointer;
     AudioPropagationSystemMemory localMemory{};
     if (!copyGuestIn(localMemory, memory)) return ErrorNullPointer;
+    if (!localMemory.p_cpu_mem) return ErrorNullPointer;
     if (localMemory.desc.id != SystemMemoryId || localMemory.desc.size != SystemMemorySize) return ErrorInvalidDescriptor;
+    if (localMemory.size_cpu_mem == 0) return ErrorInvalidArgument;
+    if ((localOptions.flags & 0x21u) != 0) {
+        if (localMemory.size_gpu_mem == 0) return ErrorInvalidArgument;
+        if ((localOptions.flags & 0x20u) != 0 && (reinterpret_cast<std::uintptr_t>(localMemory.p_gpu_mem) & 0x7fu) != 0) return ErrorNullPointer;
+    }
     auto requiredMemory = localMemory;
     const auto result = sceAudioPropagationSystemQueryMemory(&localOptions, &requiredMemory);
     if (result != 0) return result;
-    if (!localMemory.p_cpu_mem) return ErrorNullPointer;
     const auto address = reinterpret_cast<std::uintptr_t>(localMemory.p_cpu_mem);
     require(address % alignof(SystemState) == 0, __func__);
     if (localMemory.size_cpu_mem < requiredMemory.size_cpu_mem) return ErrorInsufficientMemory;
+    if (localMemory.size_gpu_mem < requiredMemory.size_gpu_mem) return ErrorInsufficientMemory;
     if (localMemory.size_gpu_mem != 0 && !localMemory.p_gpu_mem) return ErrorNullPointer;
     if ((localOptions.flags & 1u) != 0 && localMemory.size_gpu_mem != 0) require(false, __func__);
     auto& state = registry();
@@ -1801,16 +1821,16 @@ std::int32_t APS5_VABI sceAudioPropagationSourceSetAudioPath(AudioPropagationHan
 }
 
 std::int32_t APS5_VABI sceAudioPropagationSourceRender(AudioPropagationHandle system, RenderInfo* infos, std::uint32_t count) {
-    require(infos != nullptr && count != 0, __func__);
     auto& state = registry();
     std::lock_guard lock(state.mutex);
-    requireSystem(state, system, __func__);
+    if (!liveSystem(state, system)) return ErrorInvalidHandle;
+    if (infos == nullptr) return ErrorNullPointer;
+    if (count == 0) return ErrorInvalidArgument;
     const auto& configuration = *reinterpret_cast<const SystemState*>(system);
-    require(count <= configuration.maxSources && count <= 64, __func__);
+    if (count > configuration.maxSources || count > 64) return ErrorInvalidArgument;
     struct ValidatedRender {
         RenderInfo info{};
         SourceState* sourceState = nullptr;
-        bool anyActive = false;
     };
     std::array<RenderInfo, 64> rawInfos{};
     bool bulkRead = false;
@@ -1819,6 +1839,22 @@ std::int32_t APS5_VABI sceAudioPropagationSourceRender(AudioPropagationHandle sy
         bulkRead = GuestCopyIn_nid_no_patch(rawInfos.data(), infos, static_cast<std::size_t>(count) * sizeof(RenderInfo));
         errno = savedErrno;
     }
+    const auto requiredBytesFor = [&](const RenderInfo& info) -> std::uint64_t {
+        const std::uint64_t frame = configuration.frameSamples;
+        switch (info.format) {
+        case 0: return frame * 16;
+        case 1: return frame * 36;
+        case 2: return frame * 64;
+        case 3: return 0;
+        case 4:
+        case 5: return frame * 32;
+        case 6: return frame * 100;
+        case 7: return frame * 144;
+        case 8:
+        case 9: return frame * static_cast<std::uint64_t>(info.channelCount) * 4;
+        default: return 0;
+        }
+    };
     std::array<ValidatedRender, 64> validated{};
     for (std::uint32_t index = 0; index < count; ++index) {
         RenderInfo info{};
@@ -1827,21 +1863,30 @@ std::int32_t APS5_VABI sceAudioPropagationSourceRender(AudioPropagationHandle sy
         } else if (!copyGuestIn(info, infos + index)) {
             return ErrorNullPointer;
         }
-        requireDescriptor(&info.desc, RenderInfoId, RenderInfoSize, __func__);
-        require(requireObject(state, info.source, Kind::Source, __func__).system == system, __func__);
-        require(info.output != nullptr && info.outputSize != 0, __func__);
-        std::uint32_t channels = 0;
-        switch (info.format) {
-        case 0: channels = 4; break;
-        case 1: channels = 9; break;
-        case 2: channels = 16; break;
-        case 4:
-        case 5: channels = 8; break;
-        default: throw std::runtime_error(std::string(__func__) + ": render format " + std::to_string(info.format) + " is unknown");
+        if (info.output == nullptr) return ErrorNullPointer;
+        const auto foundSource = state.objects.find(info.source);
+        if (foundSource == state.objects.end() || foundSource->second.kind != Kind::Source || foundSource->second.system != system || !liveSystem(state, system)) return ErrorInvalidHandle;
+        if (info.format >= 10) return ErrorInvalidFormat;
+        if (info.outputSize < requiredBytesFor(info)) return ErrorInsufficientMemory;
+        validated[index] = {info, &state.sources.at(info.source)};
+    }
+    const std::uint32_t frame = configuration.frameSamples;
+    auto& scratch = renderScratch();
+    for (std::uint32_t index = 0; index < count; ++index) {
+        const auto& info = validated[index].info;
+        auto& sourceState = *validated[index].sourceState;
+        auto& source = sourceState.render;
+        if (info.output == nullptr) return ErrorNullPointer;
+        if (info.desc.id != RenderInfoId || info.desc.size != RenderInfoSize) return ErrorInvalidDescriptor;
+        if ((info.format == 6 || info.format == 7) && (configuration.flags & 2u) == 0) return ErrorInvalidArgument;
+        if (info.format == 8 || info.format == 9) {
+            if (info.channelCount < 1 || info.channelCount > 36) return ErrorInvalidArgument;
         }
-        const auto requiredBytes = static_cast<std::size_t>(configuration.frameSamples) * channels * sizeof(float);
-        require(info.outputSize >= requiredBytes && info.outputSize % (channels * sizeof(float)) == 0, __func__);
-        auto& sourceState = state.sources.at(info.source);
+        if (info.outputSize < requiredBytesFor(info)) return ErrorInvalidArgument;
+        if (info.format == 3) {
+            if (!copyGuestOut(&(infos + index)->channelCount, std::uint32_t{0})) return ErrorNullPointer;
+            return ErrorInvalidArgument;
+        }
         bool anyActive = false;
         for (const auto& path : sourceState.pathRenders) {
             if (path.active && path.unsupported) throw std::runtime_error(std::string(__func__) + ": rendering " + path.unsupported + " is not measured");
@@ -1852,14 +1897,6 @@ std::int32_t APS5_VABI sceAudioPropagationSourceRender(AudioPropagationHandle sy
             if (configuration.frameSamples != 1024) throw std::runtime_error(std::string(__func__) + ": audio path rendering with " + std::to_string(configuration.frameSamples) + "-sample frames is not measured");
             if (sourceState.render.hasPending && sourceState.render.pendingType > 1) throw std::runtime_error(std::string(__func__) + ": PCM type " + std::to_string(sourceState.render.pendingType) + " is not measured");
         }
-        validated[index] = {info, &sourceState, anyActive};
-    }
-    const std::uint32_t frame = configuration.frameSamples;
-    auto& scratch = renderScratch();
-    for (std::uint32_t index = 0; index < count; ++index) {
-        const auto& item = validated[index];
-        const auto& info = item.info;
-        auto& source = item.sourceState->render;
         const std::uint64_t start = source.written;
         const std::size_t ringStart = static_cast<std::size_t>(start & (HistorySize - 1));
         const std::size_t firstPart = std::min<std::size_t>(frame, HistorySize - ringStart);
@@ -1881,30 +1918,31 @@ std::int32_t APS5_VABI sceAudioPropagationSourceRender(AudioPropagationHandle sy
             if (firstPart < frame) std::memset(source.history.data(), 0, (frame - firstPart) * sizeof(float));
         }
         source.written += frame;
-        if (!item.anyActive) continue;
-        const std::size_t mixBytes = static_cast<std::size_t>(frame) * 4 * sizeof(float);
-        {
-            const int savedErrno = errno;
-            const bool read = GuestCopyIn_nid_no_patch(scratch.mix.data(), info.output, mixBytes);
-            errno = savedErrno;
-            require(read, __func__);
+        if (anyActive) {
+            const std::size_t mixBytes = static_cast<std::size_t>(frame) * 4 * sizeof(float);
+            {
+                const int savedErrno = errno;
+                const bool read = GuestCopyIn_nid_no_patch(scratch.mix.data(), info.output, mixBytes);
+                errno = savedErrno;
+                require(read, __func__);
+            }
+            for (auto& path : sourceState.pathRenders) {
+                const auto from = path.applied;
+                const auto to = path.active ? path.target : std::array<float, 4>{};
+                if (from == std::array<float, 4>{} && to == std::array<float, 4>{}) continue;
+                Dsp::renderPath(source.history, start, frame, path.delay, path.filtered, path.absorption, path.filterSpectrum.get(), from, to, scratch);
+                path.applied = to;
+            }
+            {
+                const int savedErrno = errno;
+                const bool written = GuestCopyOut_nid_no_patch(info.output, scratch.mix.data(), mixBytes);
+                errno = savedErrno;
+                require(written, __func__);
+            }
         }
-        for (auto& path : item.sourceState->pathRenders) {
-            const auto from = path.applied;
-            const auto to = path.active ? path.target : std::array<float, 4>{};
-            if (from == std::array<float, 4>{} && to == std::array<float, 4>{}) continue;
-            Dsp::renderPath(source.history, start, frame, path.delay, path.filtered, path.absorption, path.filterSpectrum.get(), from, to, scratch);
-            path.applied = to;
-        }
-        {
-            const int savedErrno = errno;
-            const bool written = GuestCopyOut_nid_no_patch(info.output, scratch.mix.data(), mixBytes);
-            errno = savedErrno;
-            require(written, __func__);
-        }
-    }
-    for (std::uint32_t index = 0; index < count; ++index) {
-        if (!copyGuestOut(&(infos + index)->channelCount, std::uint32_t{0})) return ErrorNullPointer;
+        std::uint32_t finalChannels = 0;
+        if ((info.format == 8 || info.format == 9) && (configuration.flags & 8u) != 0) finalChannels = info.channelCount;
+        if (!copyGuestOut(&(infos + index)->channelCount, finalChannels)) return ErrorNullPointer;
     }
     return 0;
 }

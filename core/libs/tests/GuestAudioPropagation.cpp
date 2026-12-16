@@ -941,6 +941,104 @@ void TestMeasuredListsAndReset() {
     Require(sceAudioPropagationSystemDestroy(system) == 0, "measured lists system destroy");
 }
 
+void TestMeasuredGpuContracts() {
+    AudioPropagation::SystemOptions options{{AudioPropagation::SystemOptionsId, AudioPropagation::SystemOptionsSize}, 1, 1, 6, 1, 512, 343.0f, 343.0f, 1, {}};
+    auto memory = Memory();
+    Require(sceAudioPropagationSystemQueryMemory(&options, &memory) == 0 && memory.size_cpu_mem == 272096 && memory.size_gpu_mem == 917504, "measured GPU query sizes");
+    std::vector<std::uint64_t> cpuStorage((memory.size_cpu_mem + 7) / 8);
+    std::vector<std::uint64_t> gpuStorage((memory.size_gpu_mem + 7) / 8);
+    AudioPropagationHandle system = 0;
+    auto attempt = [&](AudioPropagationSystemMemory candidate) {
+        return sceAudioPropagationSystemCreate(&options, &candidate, &system);
+    };
+    auto candidate = memory;
+    candidate.p_cpu_mem = nullptr; candidate.size_cpu_mem = memory.size_cpu_mem; candidate.p_gpu_mem = nullptr; candidate.size_gpu_mem = memory.size_gpu_mem;
+    Require(attempt(candidate) == AudioPropagation::ErrorNullPointer, "measured GPU create null cpu memory");
+    candidate = memory;
+    candidate.p_cpu_mem = cpuStorage.data(); candidate.size_cpu_mem = 0; candidate.p_gpu_mem = nullptr; candidate.size_gpu_mem = memory.size_gpu_mem;
+    Require(attempt(candidate) == AudioPropagation::ErrorInvalidArgument, "measured GPU create zero cpu size");
+    candidate = memory;
+    candidate.p_cpu_mem = cpuStorage.data(); candidate.size_cpu_mem = memory.size_cpu_mem; candidate.p_gpu_mem = nullptr; candidate.size_gpu_mem = 0;
+    Require(attempt(candidate) == AudioPropagation::ErrorInvalidArgument, "measured GPU create zero gpu size");
+    candidate = memory;
+    candidate.p_cpu_mem = cpuStorage.data(); candidate.size_cpu_mem = memory.size_cpu_mem; candidate.p_gpu_mem = nullptr; candidate.size_gpu_mem = memory.size_gpu_mem;
+    Require(attempt(candidate) == AudioPropagation::ErrorNullPointer, "measured GPU create null gpu pointer");
+    candidate = memory;
+    candidate.p_cpu_mem = cpuStorage.data(); candidate.size_cpu_mem = memory.size_cpu_mem; candidate.p_gpu_mem = gpuStorage.data(); candidate.size_gpu_mem = 16;
+    Require(attempt(candidate) == AudioPropagation::ErrorInsufficientMemory, "measured GPU create short gpu memory");
+    candidate = memory;
+    candidate.p_cpu_mem = cpuStorage.data(); candidate.size_cpu_mem = 16; candidate.p_gpu_mem = gpuStorage.data(); candidate.size_gpu_mem = memory.size_gpu_mem;
+    Require(attempt(candidate) == AudioPropagation::ErrorInsufficientMemory, "measured GPU create short cpu memory");
+    candidate = memory;
+    candidate.p_cpu_mem = cpuStorage.data(); candidate.size_cpu_mem = memory.size_cpu_mem; candidate.p_gpu_mem = cpuStorage.data(); candidate.size_gpu_mem = memory.size_gpu_mem;
+    RequireThrows<std::invalid_argument>([&] { (void)attempt(candidate); }, "measured GPU create rejects working GPU pointer safely");
+    auto nonGpu = options;
+    nonGpu.flags = 0; nonGpu.frameSamples = 256;
+    auto nonGpuMemory = Memory();
+    Require(sceAudioPropagationSystemQueryMemory(&nonGpu, &nonGpuMemory) == 0, "measured non-GPU query");
+    auto zeroCpu = nonGpuMemory;
+    zeroCpu.p_cpu_mem = cpuStorage.data(); zeroCpu.size_cpu_mem = 0;
+    Require(sceAudioPropagationSystemCreate(&nonGpu, &zeroCpu, &system) == AudioPropagation::ErrorInvalidArgument, "measured non-GPU create zero cpu size");
+}
+
+void TestMeasuredRenderContracts() {
+    const auto create = [](std::uint32_t flags, std::vector<std::uint64_t>& storage, AudioPropagationHandle& system, AudioPropagationHandle& source) {
+        AudioPropagation::SystemOptions options{{AudioPropagation::SystemOptionsId, AudioPropagation::SystemOptionsSize}, 2, 1, 6, 1, 256, 343.0f, 343.0f, flags, {}};
+        auto memory = Memory();
+        Require(sceAudioPropagationSystemQueryMemory(&options, &memory) == 0, "measured render flag query");
+        storage.assign((memory.size_cpu_mem + 7) / 8, 0);
+        memory.p_cpu_mem = storage.data();
+        Require(sceAudioPropagationSystemCreate(&options, &memory, &system) == 0 && sceAudioPropagationSourceCreate(system, &source) == 0, "measured render flag create");
+    };
+    std::vector<std::uint64_t> storage;
+    std::vector<std::uint8_t> output(256 * 144);
+    const auto resetOutput = [&] { std::fill(output.begin(), output.end(), std::uint8_t{0xA5}); };
+    const auto untouched = [&] { return std::all_of(output.begin(), output.end(), [](std::uint8_t v) { return v == 0xA5; }); };
+
+    AudioPropagationHandle system = 0, source = 0;
+    create(2, storage, system, source);
+    {
+        resetOutput();
+        AudioPropagation::RenderInfo info{{AudioPropagation::RenderInfoId, AudioPropagation::RenderInfoSize}, source, reinterpret_cast<float*>(output.data()), 256 * 100, 6, 99};
+        Require(sceAudioPropagationSourceRender(system, &info, 1) == 0 && info.channelCount == 0 && untouched(), "measured flags2 format6 render");
+        resetOutput();
+        info = AudioPropagation::RenderInfo{{AudioPropagation::RenderInfoId, AudioPropagation::RenderInfoSize}, source, reinterpret_cast<float*>(output.data()), 256 * 144, 7, 99};
+        Require(sceAudioPropagationSourceRender(system, &info, 1) == 0 && info.channelCount == 0 && untouched(), "measured flags2 format7 render");
+        info.outputSize = 256 * 100 - 1; info.format = 6;
+        Require(sceAudioPropagationSourceRender(system, &info, 1) == AudioPropagation::ErrorInsufficientMemory, "measured flags2 format6 short output");
+        info.outputSize = 256 * 100 + 4; info.format = 6; info.channelCount = 99;
+        Require(sceAudioPropagationSourceRender(system, &info, 1) == 0 && info.channelCount == 0, "measured flags2 format6 extra bytes");
+        info = AudioPropagation::RenderInfo{{AudioPropagation::RenderInfoId, AudioPropagation::RenderInfoSize}, source, reinterpret_cast<float*>(output.data()), 256 * 7 * 4, 8, 7};
+        Require(sceAudioPropagationSourceRender(system, &info, 1) == 0 && info.channelCount == 0, "measured flags2 format8 clears channel count");
+        Require(sceAudioPropagationSystemDestroy(system) == 0, "measured flags2 destroy");
+    }
+
+    create(8, storage, system, source);
+    {
+        resetOutput();
+        AudioPropagation::RenderInfo info{{AudioPropagation::RenderInfoId, AudioPropagation::RenderInfoSize}, source, reinterpret_cast<float*>(output.data()), 256 * 7 * 4, 8, 7};
+        Require(sceAudioPropagationSourceRender(system, &info, 1) == 0 && info.channelCount == 7 && untouched(), "measured flags8 format8 keeps channel count");
+        resetOutput();
+        info = AudioPropagation::RenderInfo{{AudioPropagation::RenderInfoId, AudioPropagation::RenderInfoSize}, source, reinterpret_cast<float*>(output.data()), 256 * 5 * 4, 9, 5};
+        Require(sceAudioPropagationSourceRender(system, &info, 1) == 0 && info.channelCount == 5 && untouched(), "measured flags8 format9 keeps channel count");
+        info = AudioPropagation::RenderInfo{{AudioPropagation::RenderInfoId, AudioPropagation::RenderInfoSize}, source, reinterpret_cast<float*>(output.data()), 256 * 7 * 4, 8, 0};
+        Require(sceAudioPropagationSourceRender(system, &info, 1) == AudioPropagation::ErrorInvalidArgument, "measured format8 zero channel count");
+        info = AudioPropagation::RenderInfo{{AudioPropagation::RenderInfoId, AudioPropagation::RenderInfoSize}, source, reinterpret_cast<float*>(output.data()), 256 * 37 * 4, 8, 37};
+        Require(sceAudioPropagationSourceRender(system, &info, 1) == AudioPropagation::ErrorInvalidArgument && info.channelCount == 37, "measured format8 oversized channel count");
+        info = AudioPropagation::RenderInfo{{AudioPropagation::RenderInfoId, AudioPropagation::RenderInfoSize}, source, reinterpret_cast<float*>(output.data()), 256 * 7 * 4 - 1, 8, 7};
+        Require(sceAudioPropagationSourceRender(system, &info, 1) == AudioPropagation::ErrorInsufficientMemory && info.channelCount == 7, "measured format8 short output");
+        info = AudioPropagation::RenderInfo{{AudioPropagation::RenderInfoId, AudioPropagation::RenderInfoSize}, source, reinterpret_cast<float*>(output.data()), 256 * 16, 0, 99};
+        Require(sceAudioPropagationSourceRender(system, &info, 1) == 0 && info.channelCount == 0, "measured flags8 format0 clears channel count");
+        Require(sceAudioPropagationSourceRender(system + 16, nullptr, 1) == AudioPropagation::ErrorInvalidHandle, "measured render system error precedence");
+        AudioPropagation::RenderInfo pair[2]{
+            {AudioPropagation::RenderInfoId, AudioPropagation::RenderInfoSize, source, reinterpret_cast<float*>(output.data()), 256 * 16, 0, 99},
+            {AudioPropagation::RenderInfoId, AudioPropagation::RenderInfoSize, source, reinterpret_cast<float*>(output.data()), 256 * 16, 0, 88},
+        };
+        pair[1].desc.id = AudioPropagation::RayId;
+        Require(sceAudioPropagationSourceRender(system, pair, 2) == AudioPropagation::ErrorInvalidDescriptor && pair[0].channelCount == 0 && pair[1].channelCount == 88, "measured sequential render stops at failing entry");
+        Require(sceAudioPropagationSystemDestroy(system) == 0, "measured flags8 destroy");
+    }
+}
 }
 
 int main() {
@@ -996,7 +1094,7 @@ int main() {
     probeOptions.flags = 1;
     Require(sceAudioPropagationSystemQueryMemory(&probeOptions, &probeMemory) == AudioPropagation::ErrorInvalidArgument, "GPU frame size constraint ignored");
     probeOptions.frameSamples = 512;
-    RequireThrows<std::runtime_error>([&] { sceAudioPropagationSystemQueryMemory(&probeOptions, &probeMemory); }, "unknown GPU memory query returned a size");
+    Require(sceAudioPropagationSystemQueryMemory(&probeOptions, &probeMemory) == 0 && probeMemory.size_cpu_mem == 524432 && probeMemory.size_gpu_mem == 1835008, "measured GPU memory query size mismatch");
 
     AudioPropagationHandle system = 0;
     errno = 72;
@@ -1690,7 +1788,7 @@ int main() {
     Require(untouched(), "render wrote past the output size");
     reset();
     infos[0].outputSize = sizeof(float) * (frameValues - 1);
-    RequireThrows<std::invalid_argument>([&] { sceAudioPropagationSourceRender(system, infos, 2); }, "short frame output accepted");
+    Require(sceAudioPropagationSourceRender(system, infos, 2) == AudioPropagation::ErrorInsufficientMemory, "short frame output accepted");
     Require(untouched(), "short output modified a render buffer");
     reset();
     infos[0].outputSize = sizeof(float) * frameValues;
@@ -1713,29 +1811,29 @@ int main() {
     Require(untouched(), "empty sources modified a silent destination mix");
 
     reset();
-    RequireThrows<std::invalid_argument>([&] { sceAudioPropagationSourceRender(system, infos, 0); }, "render without infos");
-    RequireThrows<std::invalid_argument>([&] { sceAudioPropagationSourceRender(system, infos, 3); }, "render exceeds source capacity");
-    RequireThrows<std::invalid_argument>([&] { sceAudioPropagationSourceRender(system, nullptr, 1); }, "render with null infos");
+    Require(sceAudioPropagationSourceRender(system, infos, 0) == AudioPropagation::ErrorInvalidArgument, "render without infos");
+    Require(sceAudioPropagationSourceRender(system, infos, 3) == AudioPropagation::ErrorInvalidArgument, "render exceeds source capacity");
+    Require(sceAudioPropagationSourceRender(system, nullptr, 1) == AudioPropagation::ErrorNullPointer, "render with null infos");
     Require(sceAudioPropagationSourceRender(system, reinterpret_cast<AudioPropagation::RenderInfo*>(0x10), 1) == AudioPropagation::ErrorNullPointer, "render with unreadable infos");
-    RequireThrows<std::invalid_argument>([&] { sceAudioPropagationSourceRender(system + 16, infos, 1); }, "render on an unknown system");
+    Require(sceAudioPropagationSourceRender(system + 16, infos, 1) == AudioPropagation::ErrorInvalidHandle, "render on an unknown system");
     infos[1].desc.id = AudioPropagation::RayId;
-    RequireThrows<std::invalid_argument>([&] { sceAudioPropagationSourceRender(system, infos, 2); }, "render info with a wrong descriptor id");
+    Require(sceAudioPropagationSourceRender(system, infos, 2) == AudioPropagation::ErrorInvalidDescriptor, "render info with a wrong descriptor id");
     Require(untouched(), "rejected render wrote an output");
     reset();
     infos[0].desc.size = 0x28;
-    RequireThrows<std::invalid_argument>([&] { sceAudioPropagationSourceRender(system, infos, 1); }, "render info with a wrong descriptor size");
+    Require(sceAudioPropagationSourceRender(system, infos, 1) == AudioPropagation::ErrorInvalidDescriptor, "render info with a wrong descriptor size");
     reset();
     infos[0].source = rooms[0];
-    RequireThrows<std::invalid_argument>([&] { sceAudioPropagationSourceRender(system, infos, 1); }, "render of a room");
+    Require(sceAudioPropagationSourceRender(system, infos, 1) == AudioPropagation::ErrorInvalidHandle, "render of a room");
     reset();
     infos[0].source = otherSource;
-    RequireThrows<std::invalid_argument>([&] { sceAudioPropagationSourceRender(system, infos, 1); }, "render of another system's source");
+    Require(sceAudioPropagationSourceRender(system, infos, 1) == AudioPropagation::ErrorInvalidHandle, "render of another system's source");
     reset();
     infos[0].output = nullptr;
-    RequireThrows<std::invalid_argument>([&] { sceAudioPropagationSourceRender(system, infos, 1); }, "render without output");
+    Require(sceAudioPropagationSourceRender(system, infos, 1) == AudioPropagation::ErrorNullPointer, "render without output");
     reset();
     infos[0].outputSize = 0;
-    RequireThrows<std::invalid_argument>([&] { sceAudioPropagationSourceRender(system, infos, 1); }, "render with an empty output");
+    Require(sceAudioPropagationSourceRender(system, infos, 1) == AudioPropagation::ErrorInsufficientMemory, "render with an empty output");
     for (const std::uint32_t format : {0u, 1u, 2u, 4u, 5u}) {
         reset();
         infos[0].format = format;
@@ -1744,20 +1842,28 @@ int main() {
         Require(sceAudioPropagationSourceRender(system, infos, 1) == 0, "render in a known format failed");
         Require(untouched(), "empty source modified a mix in a known format");
         infos[0].outputSize -= sizeof(float) * channels;
-        RequireThrows<std::invalid_argument>([&] { sceAudioPropagationSourceRender(system, infos, 1); }, "known format accepted an undersized frame");
+        Require(sceAudioPropagationSourceRender(system, infos, 1) == AudioPropagation::ErrorInsufficientMemory, "known format accepted an undersized frame");
         Require(untouched(), "undersized known-format output modified a mix");
+        reset();
+        infos[0].format = format;
+        infos[0].outputSize = sizeof(float) * (options.frameSamples * channels) + 4;
+        Require(sceAudioPropagationSourceRender(system, infos, 1) == 0 && untouched(), "measured extra render bytes rejected");
     }
     reset();
     infos[0].format = 1;
     infos[0].outputSize = sizeof(float) * (options.frameSamples * 9 + 1);
-    RequireThrows<std::invalid_argument>([&] { sceAudioPropagationSourceRender(system, infos, 1); }, "render of a partial nine-channel frame");
-    Require(untouched(), "render of a partial frame wrote an output");
-    for (const std::uint32_t format : {3u, 6u}) {
-        reset();
-        infos[1].format = format;
-        RequireThrows<std::runtime_error>([&] { sceAudioPropagationSourceRender(system, infos, 2); }, "render with an unknown format");
-        Require(untouched(), "render with an unknown format wrote an output");
-    }
+    Require(sceAudioPropagationSourceRender(system, infos, 1) == 0 && untouched(), "render of a partial nine-channel frame");
+    reset();
+    infos[0].format = 3;
+    infos[0].channelCount = 99;
+    Require(sceAudioPropagationSourceRender(system, infos, 1) == AudioPropagation::ErrorInvalidArgument && infos[0].channelCount == 0 && untouched(), "render format three");
+    reset();
+    infos[0].format = 6;
+    infos[0].outputSize = sizeof(float) * (options.frameSamples * 25);
+    Require(sceAudioPropagationSourceRender(system, infos, 1) == AudioPropagation::ErrorInvalidArgument && untouched(), "render format six without flag");
+    reset();
+    infos[0].format = 10;
+    Require(sceAudioPropagationSourceRender(system, infos, 1) == AudioPropagation::ErrorInvalidFormat && untouched(), "render unknown format");
 
     reset();
     configured.flags = 0;
@@ -1769,7 +1875,7 @@ int main() {
 
     Require(sceAudioPropagationSourceDestroy(system, secondSource) == 0, "second source destroy failed");
     reset();
-    RequireThrows<std::invalid_argument>([&] { sceAudioPropagationSourceRender(system, infos, 2); }, "render of a destroyed source");
+    Require(sceAudioPropagationSourceRender(system, infos, 2) == AudioPropagation::ErrorInvalidHandle, "render of a destroyed source");
     Require(sceAudioPropagationSystemDestroy(otherSystem) == 0, "second system destroy failed");
     Require(sceAudioPropagationSystemEnumHandles(enumeratedSystems, 2) == 1 && enumeratedSystems[0] == system, "destroyed system remained enumerated");
 
@@ -2375,6 +2481,8 @@ int main() {
     TestQueryInfo();
     TestMeasuredContracts();
     TestMeasuredListsAndReset();
+    TestMeasuredGpuContracts();
+    TestMeasuredRenderContracts();
 
     std::puts("AudioPropagation tests passed");
     return 0;

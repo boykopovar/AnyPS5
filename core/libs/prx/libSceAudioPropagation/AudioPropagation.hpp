@@ -14,6 +14,7 @@ inline constexpr std::int32_t ErrorInvalidArgument = static_cast<std::int32_t>(0
 inline constexpr std::int32_t ErrorInvalidHandle = static_cast<std::int32_t>(0x8A700002);
 inline constexpr std::int32_t ErrorNullPointer = static_cast<std::int32_t>(0x8A700003);
 inline constexpr std::int32_t ErrorInsufficientMemory = static_cast<std::int32_t>(0x8A700004);
+inline constexpr std::int32_t ErrorInvalidFormat = static_cast<std::int32_t>(0x8A700005);
 inline constexpr std::int32_t ErrorLimitReached = static_cast<std::int32_t>(0x8A700006);
 inline constexpr std::int32_t ErrorInvalidDescriptor = static_cast<std::int32_t>(0x8A700007);
 
