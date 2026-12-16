@@ -455,10 +455,6 @@ T GuestFmax(T x, T y) {
     return x < y ? y : x;
 }
 
-float GuestBesselSecondKindZero() {
-    return -std::numeric_limits<float>::infinity();
-}
-
 float ScaledSine(float x, float y) {
     const float magnitude = std::fabs(x);
     float result;

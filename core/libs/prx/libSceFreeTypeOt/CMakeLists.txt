@@ -13,6 +13,7 @@ endif()
 configure_windows_unwind(libSceFreeTypeOt)
 
 target_sources(libSceFreeTypeOt PRIVATE ForwardExports.cpp)
+target_sources(libSceFreeTypeOt PRIVATE src/Corner.cpp)
 if(APPLE)
     target_link_options(libSceFreeTypeOt PRIVATE "LINKER:-needed_library,$<TARGET_FILE:libSceFreeType>")
     add_dependencies(libSceFreeTypeOt libSceFreeType)
