@@ -178,7 +178,6 @@ struct JemspaceDeleter {
 }
 extern "C" {
 void* APS5_VABI sceJemspaceCreate(const char* name, std::size_t limit, unsigned flags) {
-    std::lock_guard lock(apiMutex);
     if (flags) {
         std::fwrite("sceJemspaceCreate(): flags must be 0\n", 37, 1, stderr);
         return nullptr;
@@ -194,6 +193,7 @@ void* APS5_VABI sceJemspaceCreate(const char* name, std::size_t limit, unsigned 
             if (byte == '\0') break;
         }
     }
+    std::lock_guard lock(apiMutex);
     auto* s = static_cast<Space*>(malloc_nid_postfix(sizeof(Space)));
     if (!s) {
         std::fputs("sceJemspaceCreate(): Failed to allocate memory\n", stderr);
