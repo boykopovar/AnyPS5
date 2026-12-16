@@ -473,11 +473,6 @@ int APS5_VABI FT_Sfnt_Table_InfoForward_nid_no_patch(FreeType::GuestFaceRec* fac
 }
 APS5_EXPORT("oiRP-fp3SN4", FT_Sfnt_Table_InfoForward_nid_no_patch);
 
-int APS5_VABI FT_Outline_Get_BBoxForward_nid_no_patch(FreeType::GuestOutline* outline, FreeType::GuestBBox* boundingBox) {
-    return FT_Outline_Get_BBox_nid_postfix(outline, boundingBox);
-}
-APS5_EXPORT("0Aal-TIC4so", FT_Outline_Get_BBoxForward_nid_no_patch);
-
 int APS5_VABI FT_Get_AdvanceForward_nid_no_patch(FreeType::GuestFaceRec* face, std::uint32_t glyphIndex, std::int32_t flags, std::int64_t* advance) {
     return FT_Get_Advance_nid_postfix(face, glyphIndex, flags, advance);
 }
