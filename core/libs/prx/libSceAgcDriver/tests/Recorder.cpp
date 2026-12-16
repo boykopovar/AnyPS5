@@ -8312,8 +8312,8 @@ void keptInputMirrorTests(const Device& device) {
     Recorder cache(context);
     const auto settle = [&] {
         cache.Sync();
-        cache.FlushDeferredReleases();
         Recorder::ReleaseFinishedKeeps();
+        cache.FlushDeferredReleases();
     };
     const auto totals = [] { return Recorder::InputMirrorTotals(); };
     const auto dropped = [](const Recorder::InputMirrorCounts& now, const Recorder::InputMirrorCounts& before, Drop reason) { return now.drops[static_cast<std::size_t>(reason)] - before.drops[static_cast<std::size_t>(reason)]; };
