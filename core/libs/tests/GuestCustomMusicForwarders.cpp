@@ -9,6 +9,7 @@
 #include <cstring>
 #include <exception>
 #include <filesystem>
+#include <limits>
 #include <utility>
 #include <stdexcept>
 
@@ -146,5 +147,28 @@ int main() {
     Require(sceCustomMusicNetErrnoLoc() != nullptr, __LINE__);
     RequireSameOutcome(sceCustomMusicNetBind, sceNetBind_nid_postfix, __LINE__, -1, static_cast<const void*>(nullptr), 0U);
     RequireSameOutcome(sceCustomMusicSelect, select_nid_postfix, __LINE__, -1, static_cast<void*>(nullptr), static_cast<void*>(nullptr), static_cast<void*>(nullptr), static_cast<const void*>(nullptr));
+    {
+        const int epoll_wrapper = sceCustomMusicNetEpollCreate("anyps5-music-epoll", 0);
+        Require(epoll_wrapper >= 0, __LINE__);
+        Require(sceCustomMusicNetEpollDestroy(epoll_wrapper) == 0, __LINE__);
+        Require(sceCustomMusicNetEpollAbort(epoll_wrapper, 0) < 0, __LINE__);
+        Require(sceNetEpollAbort(epoll_wrapper, 0) < 0, __LINE__);
+        const int second_destroy = sceCustomMusicNetEpollDestroy(epoll_wrapper);
+        Require(second_destroy < 0 && second_destroy == sceNetEpollDestroy(epoll_wrapper), __LINE__);
+
+        const int epoll_net = sceNetEpollCreate("anyps5-net-epoll", 0);
+        Require(epoll_net >= 0, __LINE__);
+        Require(sceCustomMusicNetEpollDestroy(epoll_net) == 0, __LINE__);
+        Require(sceNetEpollDestroy(epoll_net) < 0, __LINE__);
+
+        for (const int invalid_eid : {-1, 0, std::numeric_limits<int>::min(), std::numeric_limits<int>::max()}) {
+            const int wrapper_error = sceCustomMusicNetEpollDestroy(invalid_eid);
+            const int wrapper_errno = *sceCustomMusicNetErrnoLoc();
+            const int callee_error = sceNetEpollDestroy(invalid_eid);
+            const int callee_errno = *sceNetErrnoLoc();
+            Require(wrapper_error < 0 && wrapper_error == callee_error, __LINE__);
+            Require(wrapper_errno == callee_errno, __LINE__);
+        }
+    }
     return 0;
 }
