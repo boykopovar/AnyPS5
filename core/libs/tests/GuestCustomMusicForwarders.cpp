@@ -3,14 +3,17 @@
 #include "prx/libkernel/File/include/FileFlags.hpp"
 #include "SceTypes.hpp"
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <filesystem>
-#include <utility>
+#include <future>
 #include <stdexcept>
+#include <thread>
+#include <utility>
 
 #include "prx/libSceCustomMusicSysCallWrapper/libSceCustomMusicSysCallWrapper.hpp"
 #include "prx/libSceAudiodec/libSceAudiodec.hpp"
@@ -146,5 +149,38 @@ int main() {
     Require(sceCustomMusicNetErrnoLoc() != nullptr, __LINE__);
     RequireSameOutcome(sceCustomMusicNetBind, sceNetBind_nid_postfix, __LINE__, -1, static_cast<const void*>(nullptr), 0U);
     RequireSameOutcome(sceCustomMusicSelect, select_nid_postfix, __LINE__, -1, static_cast<void*>(nullptr), static_cast<void*>(nullptr), static_cast<void*>(nullptr), static_cast<const void*>(nullptr));
+    RequireSameOutcome(sceCustomMusicNetEpollAbort, sceNetEpollAbort, __LINE__, -1, 0);
+    RequireSameOutcome(sceCustomMusicNetEpollAbort, sceNetEpollAbort, __LINE__, -1, 1);
+    RequireSameOutcome(sceCustomMusicNetEpollAbort, sceNetEpollAbort, __LINE__, 0x7fffffff, 0);
+    {
+        const int reference_epoll = sceNetEpollCreate("custom-music-epoll-ref", 0);
+        const int wrapper_epoll = sceNetEpollCreate("custom-music-epoll-abort", 0);
+        Require(reference_epoll >= 0 && wrapper_epoll >= 0, __LINE__);
+        Require(sceNetEpollAbort(reference_epoll, 0) == 0, __LINE__);
+        Require(sceCustomMusicNetEpollAbort(wrapper_epoll, 0) == 0, __LINE__);
+        NetEpollEvent reference_event {};
+        NetEpollEvent wrapper_event {};
+        const int reference_wait = sceNetEpollWait(reference_epoll, &reference_event, 1, 1000);
+        const int wrapper_wait = sceNetEpollWait(wrapper_epoll, &wrapper_event, 1, 1000);
+        Require(reference_wait < 0 && wrapper_wait == reference_wait, __LINE__);
+        Require(sceNetEpollWait(wrapper_epoll, &wrapper_event, 1, 0) == 0, __LINE__);
+        Require(sceCustomMusicNetEpollAbort(wrapper_epoll, 1) == 0, __LINE__);
+        Require(sceNetEpollWait(wrapper_epoll, &wrapper_event, 1, 1000) == reference_wait, __LINE__);
+        Require(sceNetEpollDestroy(reference_epoll) == 0, __LINE__);
+        Require(sceNetEpollDestroy(wrapper_epoll) == 0, __LINE__);
+        RequireSameOutcome(sceCustomMusicNetEpollAbort, sceNetEpollAbort, __LINE__, wrapper_epoll, 0);
+
+        const int waiting_epoll = sceNetEpollCreate("custom-music-epoll-wait", 0);
+        Require(waiting_epoll >= 0, __LINE__);
+        auto waiter = std::async(std::launch::async, [waiting_epoll] {
+            NetEpollEvent ready {};
+            return sceNetEpollWait(waiting_epoll, &ready, 1, -1);
+        });
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        Require(sceCustomMusicNetEpollAbort(waiting_epoll, 0) == 0, __LINE__);
+        Require(waiter.wait_for(std::chrono::seconds(2)) == std::future_status::ready, __LINE__);
+        Require(waiter.get() == reference_wait, __LINE__);
+        Require(sceNetEpollDestroy(waiting_epoll) == 0, __LINE__);
+    }
     return 0;
 }
