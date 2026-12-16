@@ -57,11 +57,14 @@ def analyze_stutter(trace, budget, jobs=(), report=None):
                 if shader is not None:
                     identities[i].append(shader)
 
+    categories = {}
     for tid, slices in trace.slices.items():
         if trace.name(tid) == "gpu":
             continue
         for ts, dur, name, *_ in slices:
-            kind = category(name)
+            if name not in categories:
+                categories[name] = category(name)
+            kind = categories[name]
             if kind:
                 record(ts, ts + dur, kind)
     misses = Counter()
