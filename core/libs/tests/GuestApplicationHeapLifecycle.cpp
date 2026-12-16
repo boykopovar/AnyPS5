@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <new>
 #include <stdexcept>
 
 namespace {
@@ -29,6 +30,7 @@ std::size_t realignLastBytes = 123;
 std::size_t realignLastAlignment = 0;
 bool initializeShouldThrow = false;
 bool realignReturnNull = false;
+bool posixAlignReturnNull = false;
 
 void APS5_VABI HeapInitialize() {
     ++initializeCalls;
@@ -60,7 +62,7 @@ void* APS5_VABI HeapRealign(void* pointer, std::size_t bytes, std::size_t alignm
 }
 
 int APS5_VABI HeapPosixAlign(void** pointer, std::size_t, std::size_t) {
-    *pointer = heapStorage.data();
+    *pointer = posixAlignReturnNull ? nullptr : heapStorage.data();
     return 0;
 }
 
@@ -160,6 +162,25 @@ void CheckLifecycleAndRealign() {
     lastFreedPointer = nullptr;
     Require(reallocalign_nid_postfix(heapStorage.data(), 0, 16) == nullptr && *__error_nid_postfix() == 77, "reallocalign(ptr, 0, 16) frees and returns null");
     Require(freeCalls == 2 && lastFreedPointer == heapStorage.data() && realignCalls == 3, "reallocalign(ptr, 0, 16) invokes free");
+
+    posixAlignReturnNull = true;
+    void* out = heapStorage.data();
+    *__error_nid_postfix() = 77;
+    Require(posix_memalign_nid_postfix(&out, 16, 0) == 0 && out == nullptr && *__error_nid_postfix() == 77, "posix_memalign(0) accepts null result from custom allocator");
+
+    out = heapStorage.data();
+    bool posixAlignThrew = false;
+    try {
+        static_cast<void>(ApplicationHeapPosixAlign_nid_no_patch(&out, 16, 64));
+    } catch (const std::bad_alloc&) {
+        posixAlignThrew = true;
+    }
+    Require(posixAlignThrew && out == heapStorage.data(), "ApplicationHeapPosixAlign(64) throws std::bad_alloc on null result without overwriting output");
+
+    posixAlignReturnNull = false;
+    out = nullptr;
+    *__error_nid_postfix() = 77;
+    Require(posix_memalign_nid_postfix(&out, 16, 0) == 0 && out == heapStorage.data() && *__error_nid_postfix() == 77, "posix_memalign(0) returns custom non-null result");
 
     ApplicationHeapFinalize_nid_no_patch();
     ApplicationHeapFinalize_nid_no_patch();
