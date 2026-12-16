@@ -4447,6 +4447,9 @@ void cmaskTests() {
     oneDimensionalMipmappedSlice.context[0x3b0] = (4u << 28u) | (255u << 14u);
     oneDimensionalMipmappedSlice.context[0x31b] = (2u << 13u) | 2u;
     expectFailure([&] { DecodeColorBuffer(oneDimensionalMipmappedSlice.context, 0); }, "mipmapped 1D color target");
+    auto dccMipmappedArray = mipmappedArray;
+    dccMipmappedArray.context[0x31c] |= 0x10000000u;
+    expectFailure([&] { DecodeColorBuffer(dccMipmappedArray.context, 0); }, "mipmapped DCC color target");
     auto smallBppMipmapped = mipmapped;
     smallBppMipmapped.context[0x31c] = (mipmapped.context[0x31c] & ~0x7cu) | 4u;
     expectFailure([&] { DecodeColorBuffer(smallBppMipmapped.context, 0); }, "8 or 16 bpp");
