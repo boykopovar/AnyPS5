@@ -1,4 +1,5 @@
 #include "prx/libSceFreeType/include/Api.hpp"
+#include "prx/libSceFreeType/include/GuestPfr.hpp"
 #include "prx/libc/include/general/ExportMacros.hpp"
 
 #if defined(_WIN32)
@@ -555,3 +556,22 @@ APS5_EXPORT("6+yXRlVrjbc", FT_Stroker_CubicToForward_nid_no_patch);
 }
 
 #endif
+
+extern "C" {
+
+int APS5_VABI FT_Get_PFR_AdvanceForward_nid_no_patch(FreeType::GuestFaceRec* face, std::uint32_t index, std::int64_t* advance) {
+    return FreeTypePfrAdvance_nid_no_patch(face, index, advance);
+}
+APS5_EXPORT("NVuvsPgTXto", FT_Get_PFR_AdvanceForward_nid_no_patch);
+
+int APS5_VABI FT_Get_PFR_KerningForward_nid_no_patch(FreeType::GuestFaceRec* face, std::uint32_t left, std::uint32_t right, FreeType::GuestVector* vector) {
+    return FreeTypePfrKerning_nid_no_patch(face, left, right, vector);
+}
+APS5_EXPORT("qBohKqdkAqE", FT_Get_PFR_KerningForward_nid_no_patch);
+
+int APS5_VABI FT_Get_PFR_MetricsForward_nid_no_patch(FreeType::GuestFaceRec* face, std::uint32_t* outline, std::uint32_t* metrics, std::int64_t* xScale, std::int64_t* yScale) {
+    return FreeTypePfrMetrics_nid_no_patch(face, outline, metrics, xScale, yScale);
+}
+APS5_EXPORT("OqaxEkRhr+8", FT_Get_PFR_MetricsForward_nid_no_patch);
+
+}
