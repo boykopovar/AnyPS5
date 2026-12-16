@@ -1584,7 +1584,7 @@ void frameSegment(
                         continue;
                     }
                     if (address >= static_cast<std::int64_t>(ph.MappedAddress + start) && address < static_cast<std::int64_t>(ph.MappedAddress + fdeEnd)) { referenced = false; break; }
-                    if (!dispatchRegisters.contains(regRegister(info))) continue;
+                    const bool dispatched = dispatchRegisters.contains(regRegister(info));
                     const auto readable = std::find_if(storeGuards->TableSegments.begin(), storeGuards->TableSegments.end(), [&](const Domain::ProgramHeader& header) {
                         return address >= static_cast<std::int64_t>(header.MappedAddress) && static_cast<std::uint64_t>(address) - header.MappedAddress < header.FileSize && header.Offset <= fileBytes.size() && header.FileSize <= fileBytes.size() - header.Offset;
                     });
@@ -1596,7 +1596,7 @@ void frameSegment(
                         std::memcpy(&relative, fileBytes.data() + from + entry * 4, sizeof(relative));
                         if (!boundary(address + relative)) break;
                         cases.insert(static_cast<std::size_t>(address + relative - static_cast<std::int64_t>(ph.MappedAddress)));
-                        referenced = true;
+                        if (dispatched) referenced = true;
                     }
                 }
                 tables = !referenced;

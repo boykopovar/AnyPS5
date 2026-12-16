@@ -1713,6 +1713,27 @@ void keepsJumpsUnresolvedWhenOnlyAnotherRegisterAddressesATable() {
     require(report.Guarded == 1 && report.ResolvedJumpTables == 0 && report.GuardedStores == 2 && report.GuardStubs == 2, "data a register outside the dispatch addresses was taken as the jump's table, so a guard widened over a store the jump may reach");
 }
 
+void keepsIslandsOffCasesOfATableReachedThroughACopiedRegister() {
+    const std::vector<std::uint8_t> code{
+        0x48, 0x89, 0x74, 0x24, 0xe0, 0x48, 0xbf, 0, 0, 0, 0, 0, 0, 0, 0,
+        0x89, 0xd0, 0x83, 0xe0, 0x01,
+        0x48, 0x8d, 0x15, 0x1c, 0x00, 0x00, 0x00, 0x48, 0x89, 0xd1, 0x48, 0x63, 0x04, 0x81, 0x48, 0x01, 0xc8, 0xff, 0xe0,
+        0x89, 0x37, 0xc3,
+        0x0f, 0x1f, 0x44, 0x00, 0x00, 0x89, 0x17,
+        0x48, 0x8b, 0x44, 0x24, 0xe0, 0xc3,
+        0xf0, 0xff, 0xff, 0xff, 0xf3, 0xff, 0xff, 0xff,
+    };
+    auto input = image({code});
+    input.functions.front().End -= 8;
+    const Codegen::RedZoneStoreGuards guards{input.segments};
+    Codegen::RedZoneFrameReport report;
+    std::vector<Codegen::RedZoneDisplacement> displacements;
+    const auto sites = Codegen::FrameRedZoneFunctions(input.bytes, input.segments, input.functions, {}, report, displacements, {}, false, &guards);
+    const auto nopCase = input.functions.front().Begin + 42;
+    require(report.Guarded == 1, "the switch reached through a copied table register was not guarded");
+    for (const auto& site : sites) require(site.Address + site.Length <= nopCase || site.Address >= nopCase + 5, "a guard island took the nops a switch case starts with, because the table's cases were dropped when another register held its address");
+}
+
 void keepsIslandsOffTheEntriesOfOtherFunctions() {
     const std::vector<std::uint8_t> leafCode{
         0x48, 0x89, 0x74, 0x24, 0xe0, 0x48, 0x8b, 0x44, 0x24, 0xe0, 0x48, 0x85, 0xff, 0x74, 0x02, 0x53, 0x5b,
@@ -1878,6 +1899,7 @@ int main() {
         skipsSwitchesWhoseTableIsUnknownForWidening();
         keepsJumpsThroughLoadedPointersUnresolved();
         keepsJumpsUnresolvedWhenOnlyAnotherRegisterAddressesATable();
+        keepsIslandsOffCasesOfATableReachedThroughACopiedRegister();
         keepsIslandsOffTheEntriesOfOtherFunctions();
         leavesSwitchesWhoseIndexChangesAfterItsBoundsCheckUnresolved();
         lowersRspAroundStubsOfOtherPatches();
