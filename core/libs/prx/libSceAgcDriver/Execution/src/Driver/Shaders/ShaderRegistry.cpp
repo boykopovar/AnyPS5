@@ -3653,15 +3653,26 @@ void Driver::RegisterShader(const Shader* shader) {
     const auto published = std::make_shared<const ShaderSnapshot>(std::move(snapshot));
     std::lock_guard lock(mutex);
     rethrowFailure();
-    PublishRegisteredShader(shaders, published);
-    if (shaders->find(NullPixelProgramAddress()) == shaders->end()) {
-        PublishRegisteredShader(shaders, std::make_shared<const ShaderSnapshot>(PrepareNullPixelProgram(*localDevice)));
+    try {
+        PublishRegisteredShader(shaders, published);
+        if (shaders->find(NullPixelProgramAddress()) == shaders->end()) {
+            PublishRegisteredShader(shaders, std::make_shared<const ShaderSnapshot>(PrepareNullPixelProgram(*localDevice)));
+        }
+        for (const bool multisampled : {false, true}) {
+            if (shaders->find(DepthCopyPixelProgramAddress(multisampled)) == shaders->end()) PublishRegisteredShader(shaders, std::make_shared<const ShaderSnapshot>(PrepareDepthCopyPixelProgram(multisampled)));
+            if (shaders->find(StencilCopyPixelProgramAddress(multisampled)) == shaders->end()) PublishRegisteredShader(shaders, std::make_shared<const ShaderSnapshot>(PrepareStencilCopyPixelProgram(multisampled)));
+        }
+        transaction.Commit();
+    } catch (...) {
+        auto& prepared = *published->prepared;
+        {
+            std::lock_guard preparedLock(prepared.mutex);
+            prepared.failure = std::current_exception();
+            prepared.pending = false;
+        }
+        prepared.settled.notify_all();
+        throw;
     }
-    for (const bool multisampled : {false, true}) {
-        if (shaders->find(DepthCopyPixelProgramAddress(multisampled)) == shaders->end()) PublishRegisteredShader(shaders, std::make_shared<const ShaderSnapshot>(PrepareDepthCopyPixelProgram(multisampled)));
-        if (shaders->find(StencilCopyPixelProgramAddress(multisampled)) == shaders->end()) PublishRegisteredShader(shaders, std::make_shared<const ShaderSnapshot>(PrepareStencilCopyPixelProgram(multisampled)));
-    }
-    transaction.Commit();
     if (preparation != nullptr) PrepareRegisteredInBackground(published, std::move(preparation));
 }
 

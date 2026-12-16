@@ -262,12 +262,14 @@ bool AwaitBackgroundJob(std::mutex& mutex, const bool& finished, bool& waited, b
     const auto start = std::chrono::steady_clock::now();
     const auto deadline = start + allowed;
     bool done = false;
+    bool closed = false;
     while (true) {
         {
             std::lock_guard lock(mutex);
             done = finished == expected;
+            closed = PreparationClosed();
         }
-        if (done || std::chrono::steady_clock::now() >= deadline) break;
+        if (done || closed || std::chrono::steady_clock::now() >= deadline) break;
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
     spendBackgroundWait(std::chrono::steady_clock::now() - start);
