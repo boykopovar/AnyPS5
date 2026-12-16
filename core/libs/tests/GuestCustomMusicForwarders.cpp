@@ -153,6 +153,7 @@ int main() {
         Require(wrapper_attr != nullptr && callee_attr != nullptr, __LINE__);
         Require(sceCustomMusicPthreadAttrGet(scePthreadSelf(), &wrapper_attr) == scePthreadAttrGet(scePthreadSelf(), &callee_attr), __LINE__);
         Require(sceCustomMusicPthreadAttrDestroy(&wrapper_attr) == scePthreadAttrDestroy(&callee_attr), __LINE__);
+        Require(wrapper_attr == nullptr && callee_attr == nullptr, __LINE__);
         RequireSameOutcome(sceCustomMusicPthreadAttrInit, scePthreadAttrInit, __LINE__, static_cast<PthreadAttr*>(nullptr));
         RequireSameOutcome(sceCustomMusicPthreadAttrDestroy, scePthreadAttrDestroy, __LINE__, static_cast<PthreadAttr*>(nullptr));
         RequireSameOutcome(sceCustomMusicPthreadAttrGet, scePthreadAttrGet, __LINE__, static_cast<Pthread>(nullptr), static_cast<PthreadAttr*>(nullptr));
@@ -161,11 +162,21 @@ int main() {
         PthreadMutex wrapper_mutex = nullptr;
         PthreadMutex callee_mutex = nullptr;
         Require(sceCustomMusicPthreadMutexInit(&wrapper_mutex, nullptr, nullptr) == scePthreadMutexInit(&callee_mutex, nullptr, nullptr), __LINE__);
+        Require(wrapper_mutex != nullptr && callee_mutex != nullptr, __LINE__);
+        const PthreadMutex initialized_wrapper_mutex = wrapper_mutex;
+        const PthreadMutex initialized_callee_mutex = callee_mutex;
         Require(sceCustomMusicPthreadMutexDestroy(&wrapper_mutex) == scePthreadMutexDestroy(&callee_mutex), __LINE__);
+        Require(wrapper_mutex != initialized_wrapper_mutex && callee_mutex != initialized_callee_mutex, __LINE__);
+        Require(wrapper_mutex == callee_mutex, __LINE__);
         PthreadCond wrapper_cond = nullptr;
         PthreadCond callee_cond = nullptr;
         Require(sceCustomMusicPthreadCondInit(&wrapper_cond, nullptr, nullptr) == scePthreadCondInit(&callee_cond, nullptr, nullptr), __LINE__);
+        Require(wrapper_cond != nullptr && callee_cond != nullptr, __LINE__);
+        const PthreadCond initialized_wrapper_cond = wrapper_cond;
+        const PthreadCond initialized_callee_cond = callee_cond;
         Require(sceCustomMusicPthreadCondDestroy(&wrapper_cond) == scePthreadCondDestroy(&callee_cond), __LINE__);
+        Require(wrapper_cond != initialized_wrapper_cond && callee_cond != initialized_callee_cond, __LINE__);
+        Require(wrapper_cond == callee_cond, __LINE__);
         RequireSameOutcome(sceCustomMusicPthreadMutexInit, scePthreadMutexInit, __LINE__, static_cast<PthreadMutex*>(nullptr), static_cast<const PthreadMutexattr*>(nullptr), static_cast<const char*>(nullptr));
         RequireSameOutcome(sceCustomMusicPthreadCondInit, scePthreadCondInit, __LINE__, static_cast<PthreadCond*>(nullptr), static_cast<const PthreadCondattr*>(nullptr), static_cast<const char*>(nullptr));
     }
