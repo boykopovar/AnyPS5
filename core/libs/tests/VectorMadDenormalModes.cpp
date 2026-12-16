@@ -1,3 +1,4 @@
+#include "BdaAbi.hpp"
 #include "Recompiler.hpp"
 #include "RdnaDecoder/RdnaInstructionDecoder.hpp"
 #include "RdnaDecoder/RdnaVectorOpDecoder.hpp"
@@ -77,13 +78,11 @@ void CheckTranslationModes(const std::string& name, std::span<const std::uint32_
         context.SetFloatMode(ShaderFloatMode{floatModeBits, true, false, false});
         context.SetFloat32DenormPreserve(true);
         context.SetFloat32FlushToZero(false);
-        bool threw = false;
-        try {
-            context.TranslateInstruction(instruction);
-        } catch (const std::runtime_error& error) {
-            threw = std::string_view(error.what()).find("needs f32 directed rounding") != std::string_view::npos;
-        }
-        Require(threw, name + ": directed rounding accepted in mode " + std::to_string(floatModeBits));
+        context.TranslateInstruction(instruction);
+        std::size_t rounded = 0u;
+        for (const auto* value : block.Instructions()) rounded += value->Opcode() == IrOpcode::FPInterpolateF32 ? 1u : 0u;
+        Require(rounded == 2u, name + ": expected the product and the sum rounded once each in mode " + std::to_string(floatModeBits) + ", got " + std::to_string(rounded));
+        Require(!HasOpcode(block, IrOpcode::FPMad32) && !HasOpcode(block, IrOpcode::FPFma32) && !HasOpcode(block, IrOpcode::FPAdd32), name + ": a sum rounded to nearest leaked in mode " + std::to_string(floatModeBits));
     }
 }
 
@@ -101,7 +100,7 @@ void CheckRecompile(const std::string& name, std::span<const std::uint32_t> code
     request.target.vulkanVersion = 0x00403000u;
     request.target.spirvVersion = 0x00010600u;
     request.target.subgroupSize = 64;
-    request.target.bdaAbiVersion = 1;
+    request.target.bdaAbiVersion = ShaderRecompiler::BdaAbi::Version;
     request.target.supportedCapabilities = capabilities;
     request.target.supportedExtensions = extensions;
     request.target.maxWorkgroupSize = {1024u, 1024u, 64u};

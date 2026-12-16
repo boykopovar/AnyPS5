@@ -219,6 +219,7 @@ void CheckDecoderRelease(void* context, std::uint32_t ajmi, std::uint32_t ajm) {
         Require(sceAudiodecDeleteDecoderEx(context, instance) == 0, "delete using selected service");
         Require(sceAjmInstanceDestroy(owner, instance) == static_cast<int>(0x80930003u), "backend released decoder");
         Require(sceAudiodecDeleteDecoderEx(context, instance) == static_cast<int>(0x807f000fu), "map missing instance");
+        Require(sceAjmModuleUnregister(owner, codec) == 0, "unregister decoder codec");
     }
     for (std::uint32_t codec : {6u, 9u, 20u, 25u, 0x3ffffu}) {
         std::uint32_t onlyAjm[] = {0, ajm};
@@ -305,7 +306,18 @@ int main(int argc, char** argv) {
     Require(std::all_of(freshLock + 8, freshLock + 16, [](auto b) { return b == 0; }), "Initialize clears both codec flags");
     Require(std::all_of(freshLock + 16, fresh + sizeof(fresh), [](auto b) { return b == 0xa5; }), "Initialize writes nothing past the flags");
     Require(sceAudiodecTerminate(fresh) == 0, "release the caller context");
-    Require(sceAudiodecInitialize(reinterpret_cast<void*>(0x10)) == static_cast<int>(0x80930005u), "Initialize unwritable context");
+    const auto initializeFaults = [](void* value) {
+        try {
+            sceAudiodecInitialize(value);
+        } catch (const std::runtime_error& error) {
+            const char* message = error.what();
+            constexpr const char* name = "sceAudiodecInitialize";
+            return std::strncmp(message, name, std::strlen(name)) == 0 && std::strstr(message, "faults on") != nullptr;
+        }
+        return false;
+    };
+    Require(initializeFaults(reinterpret_cast<void*>(0x10)), "Initialize unwritable context faults");
+    Require(initializeFaults(reinterpret_cast<void*>(UINTPTR_MAX - 0xFu)), "Initialize wrapping context faults");
 
     bool termNullCaught = false;
     try {
@@ -634,8 +646,8 @@ int main(int argc, char** argv) {
     Require(sceAudiodecUnregisterCodec(reference.data(), 3) == 0, "Unregister M4AAC on module context");
 
     std::memset(lock, 0, 16);
-    Require(sceAudiodecRegisterCodec(context, 1) == 0, "RegisterCodec succeeds");
-    Require(sceAudiodecUnregisterCodec(context, 1) == 0, "UnregisterCodec succeeds");
+    Require(sceAudiodecRegisterCodec(reference.data(), 1) == 0, "RegisterCodec succeeds");
+    Require(sceAudiodecUnregisterCodec(reference.data(), 1) == 0, "UnregisterCodec succeeds");
 
     CheckHostWriteGuards(reference);
 

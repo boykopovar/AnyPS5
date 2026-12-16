@@ -32,6 +32,22 @@ const GuestLocale::NumPutVtable& NumPut(const GuestLocale::Facet* self) {
     return *reinterpret_cast<const GuestLocale::NumPutVtable*>(self->vtable);
 }
 
+void StoreConstructedFacet(GuestLocale::Facet* self, const GuestLocale::Facet& facet, const char* function) {
+    const int savedErrno = errno;
+    const bool copied = GuestWritable_nid_no_patch(self, sizeof(facet)) && GuestCopyOut_nid_no_patch(self, &facet, sizeof(facet));
+    errno = savedErrno;
+    if (!copied) GuestFault_nid_no_patch(function);
+}
+
+void InitCharNumPutFacet(GuestLocale::Facet* self, std::size_t refs, const char* function) {
+    if (self == nullptr) GuestFault_nid_no_patch(function);
+    const GuestLocale::Facet facet{
+        reinterpret_cast<const GuestLocale::FacetVtable*>(&_ZTVSt7num_putIcSt19ostreambuf_iteratorIcSt11char_traitsIcEEE_nid_postfix[2]),
+        static_cast<std::uint32_t>(refs),
+        static_cast<std::uint32_t>(static_cast<std::uint64_t>(refs) >> 32)};
+    StoreConstructedFacet(self, facet, function);
+}
+
 }
 
 extern "C" {
@@ -105,5 +121,23 @@ std::size_t APS5_VABI sceLibcInternalWideTimePutGetcat_nid_no_patch(GuestLocale:
     return LibcWideTimePutGetcat_nid_no_patch(facet, locale);
 }
 APS5_EXPORT("bF2uVCqVhBY", sceLibcInternalWideTimePutGetcat_nid_no_patch);
+
+void APS5_VABI _ZNSt7num_putIcSt19ostreambuf_iteratorIcSt11char_traitsIcEEEC1Em_nid_postfix(GuestLocale::Facet* self, std::size_t refs) {
+    InitCharNumPutFacet(self, refs, __func__);
+}
+
+void APS5_VABI _ZNSt7num_putIcSt19ostreambuf_iteratorIcSt11char_traitsIcEEEC2Em_nid_postfix(GuestLocale::Facet* self, std::size_t refs) {
+    InitCharNumPutFacet(self, refs, __func__);
+}
+
+void APS5_VABI _ZNSt7num_putIcSt19ostreambuf_iteratorIcSt11char_traitsIcEEEC1ERKSt8_Locinfom_nid_postfix(GuestLocale::Facet* self, const GuestLocale::LocinfoStorage* info, std::size_t refs) {
+    if (info == nullptr) GuestFault_nid_no_patch(__func__);
+    InitCharNumPutFacet(self, refs, __func__);
+}
+
+void APS5_VABI _ZNSt7num_putIcSt19ostreambuf_iteratorIcSt11char_traitsIcEEEC2ERKSt8_Locinfom_nid_postfix(GuestLocale::Facet* self, const GuestLocale::LocinfoStorage* info, std::size_t refs) {
+    if (info == nullptr) GuestFault_nid_no_patch(__func__);
+    InitCharNumPutFacet(self, refs, __func__);
+}
 
 }

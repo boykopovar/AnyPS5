@@ -1,6 +1,7 @@
 import argparse
 import errno
 import hashlib
+import io
 import json
 import math
 import os
@@ -24,6 +25,7 @@ ENTRY_FIELDS = {"titleId", "contentVersion", "patch", "targets", "id", "name", "
 CATEGORIES = {"compatibility", "fps", "graphics", "memory", "other"}
 TEST_STAGES = {"verification", "conversion", "launch", "gameplay"}
 TEST_RESULTS = {"passed", "failed", "partial"}
+TIMEOUT_OUTPUT_LIMIT = 4096
 
 
 def relative_path(name):
@@ -75,6 +77,20 @@ def command_line(arguments):
     return subprocess.list2cmdline(arguments) if os.name == "nt" else shlex.join(arguments)
 
 
+def timeout_output_tail(value):
+    if isinstance(value, bytes):
+        text = value.decode("utf-8", errors="replace")
+    elif isinstance(value, str):
+        text = value
+    else:
+        text = ""
+    truncated = len(text) > TIMEOUT_OUTPUT_LIMIT
+    if truncated:
+        marker = "[earlier output truncated]\n"
+        text = marker + text[-(TIMEOUT_OUTPUT_LIMIT - len(marker)):]
+    return text, truncated
+
+
 def conversion_arguments(args, patch):
     options = ["--patches", str(patch)]
     if args.skip_sce_module:
@@ -118,12 +134,26 @@ def read_catalog(directory, object_pairs_hook=None, *, strict_numbers=False):
 
 
 def load_catalog(directory, title, version):
-    entries = []
-    for number, entry in enumerate(read_catalog(directory, object_pairs_hook=unique_json_keys, strict_numbers=True), 1):
-        if not isinstance(entry, dict) or (entry.get("titleId"), entry.get("contentVersion")) != (title, version):
-            continue
-        entries.append((number, entry))
+    entries, _ = load_catalog_with_versions(directory, title, version)
     return entries
+
+
+def load_catalog_with_versions(directory, title, version):
+    entries = []
+    versions = set()
+    try:
+        found = read_catalog(directory, object_pairs_hook=unique_json_keys, strict_numbers=True)
+    except (ValueError, RecursionError) as error:
+        raise ValueError(f"{Path(directory) / 'index.json'}: {error}") from error
+    for number, entry in enumerate(found, 1):
+        if not isinstance(entry, dict) or entry.get("titleId") != title:
+            continue
+        content_version = entry.get("contentVersion")
+        if isinstance(content_version, str) and content_version:
+            versions.add(content_version)
+        if content_version == version:
+            entries.append((number, entry))
+    return entries, sorted(versions)
 
 
 def single_line(value, field):
@@ -144,6 +174,10 @@ def validate_metadata(entry):
     if "source" in metadata:
         source = single_line(metadata["source"], "source")
         url = urlsplit(source)
+        try:
+            url.port
+        except ValueError as error:
+            raise ValueError("source must be an HTTPS URL") from error
         if url.scheme != "https" or not url.hostname or any(character.isspace() for character in source):
             raise ValueError("source must be an HTTPS URL")
     if "revision" in metadata and (type(metadata["revision"]) is not int or metadata["revision"] <= 0):
@@ -154,7 +188,7 @@ def validate_metadata(entry):
             raise ValueError("contributors must be a nonempty array")
         for contributor in contributors:
             single_line(contributor, "contributor")
-        if len({contributor.casefold() for contributor in contributors}) != len(contributors):
+        if len({contributor.strip().casefold() for contributor in contributors}) != len(contributors):
             raise ValueError("duplicate contributor")
     if "tested" in metadata:
         records = metadata["tested"]
@@ -179,21 +213,47 @@ def validate_metadata(entry):
     return metadata
 
 
+def write_stdout(text):
+    if sys.stdout is None:
+        return
+    try:
+        sys.stdout.write(text)
+        sys.stdout.flush()
+    except OSError as error:
+        if not (isinstance(error, BrokenPipeError) or (sys.platform == "win32" and error.errno == errno.EINVAL)):
+            raise
+        redirected = False
+        try:
+            devnull = os.open(os.devnull, os.O_WRONLY)
+        except OSError:
+            devnull = None
+        if devnull is not None:
+            try:
+                os.dup2(devnull, sys.stdout.fileno())
+                redirected = True
+            except (AttributeError, OSError, ValueError):
+                pass
+            finally:
+                os.close(devnull)
+        if not redirected:
+            sys.stdout = io.StringIO()
+
+
 def print_metadata(metadata):
     for field, label in (("id", "ID"), ("name", "Name"), ("category", "Category"),
                          ("description", "Description"), ("revision", "Revision"),
                          ("notes", "Notes"), ("source", "Source")):
         if field in metadata:
-            print(f"  {label}: {metadata[field]}")
+            write_stdout(f"  {label}: {metadata[field]}\n")
     for contributor in metadata.get("contributors", []):
-        print(f"  Contributor: {contributor}")
+        write_stdout(f"  Contributor: {contributor}\n")
     for record in metadata.get("tested", []):
         detail = f"{record['stage']} {record['result']}"
         if "environment" in record:
             detail += f" on {record['environment']}"
         if "date" in record:
             detail += f" ({record['date']})"
-        print(f"  Tested: {detail}: {record['evidence']}")
+        write_stdout(f"  Tested: {detail}: {record['evidence']}\n")
 
 
 def validate_entry(directory, entry):
@@ -215,6 +275,25 @@ def validate_entry(directory, entry):
     if type(parsed.get("format")) is not int or parsed["format"] != 1:
         raise ValueError("patch file must have format 1")
     return patch, {name: digest.lower() for name, digest in targets.items()}, metadata
+
+
+def filter_duplicate_verified_ids(matches, records_by_number, emit):
+    id_counts = Counter(catalog_metadata["id"] for _, _, _, _, catalog_metadata in matches
+                        if "id" in catalog_metadata)
+    if not any(count > 1 for count in id_counts.values()):
+        return matches
+    unique = []
+    for match in matches:
+        number, entry, patch, targets, catalog_metadata = match
+        identifier = catalog_metadata.get("id")
+        if identifier is not None and id_counts[identifier] > 1:
+            record = records_by_number[number]
+            record.pop("conversion_options", None)
+            record.update(status="rejected", reason=f"duplicate verified id {identifier!r}")
+            emit(f"Catalog entry {number} ({entry['patch']!r}): rejected: duplicate verified id {identifier!r}")
+        else:
+            unique.append(match)
+    return unique
 
 
 def resolve_path(path):
@@ -260,49 +339,67 @@ def main(argv=None):
     report = {"schemaVersion": 1, "status": "error", "entries": []}
 
     def emit(*values, **options):
-        if not args.json:
+        if args.json:
+            return
+        if options.get("file") is sys.stderr:
             print(*values, **options)
+            return
+        write_stdout(options.get("sep", " ").join(str(value) for value in values) + options.get("end", "\n"))
 
     def finish(code, status, error=None):
         report["status"] = status
         if error is not None:
             report["error"] = str(error)
         if args.json:
-            print(json.dumps(report, sort_keys=True, allow_nan=False))
+            write_stdout(json.dumps(report, sort_keys=True, allow_nan=False) + "\n")
         return code
     prefix = "No verified catalog entries" if args.list_verified else "No recommendation"
     try:
-        metadata = json.loads(args.param_json.read_text(encoding="utf-8-sig"), object_pairs_hook=unique_json_keys, parse_constant=finite_json_number, parse_float=finite_json_number)
+        try:
+            metadata = json.loads(args.param_json.read_text(encoding="utf-8-sig"), object_pairs_hook=unique_json_keys, parse_constant=finite_json_number, parse_float=finite_json_number)
+        except (ValueError, RecursionError) as error:
+            raise ValueError(f"{args.param_json}: {error}") from error
         if not isinstance(metadata, dict):
             raise ValueError("param.json must be an object")
         title = metadata.get("titleId")
         version = metadata.get("contentVersion")
         if not isinstance(title, str) or not title or not isinstance(version, str) or not version:
             raise ValueError("param.json needs nonempty titleId and contentVersion")
-        if not args.input.is_file() or not args.relinker.is_file():
-            raise ValueError("input and relinker must be files")
+        invalid = [str(path) for path in (args.input, args.relinker) if not path.is_file()]
+        if invalid:
+            raise ValueError("input and relinker must be files: " + ", ".join(invalid))
         if args.skip_sce_module and args.sce_module_path:
             raise ValueError("--skip-sce-module conflicts with --sce-module-path")
+        if args.skip_sce_module and args.module_dir:
+            raise ValueError("--skip-sce-module conflicts with --module-dir")
+        if args.skip_sce_module and args.executable:
+            raise ValueError("--skip-sce-module conflicts with --executable")
         if args.timeout_seconds <= 0:
             raise ValueError("timeout-seconds must be positive")
         if args.timeout_seconds > threading.TIMEOUT_MAX:
             raise ValueError(f"timeout-seconds must be at most {threading.TIMEOUT_MAX:.0f}")
         root = resolve_path(args.sce_module_path or args.input.parent)
         if not root.is_dir():
-            raise ValueError("module parent must be a directory")
+            raise ValueError(f"module parent must be a directory: {root}")
         for executable in args.executable:
             confined(root, executable)
         catalog = resolve_path(args.catalog)
         matches = []
         hash_cache = {}
-        entries = load_catalog(catalog, title, version)
+        entries, available_versions = load_catalog_with_versions(catalog, title, version)
         if not entries:
             emit(f"{prefix}: no catalog entry for {title} {version}.")
+            if not args.json and available_versions:
+                shown = available_versions[:10]
+                suffix = f" (+{len(available_versions) - len(shown)} more)" if len(available_versions) > len(shown) else ""
+                emit(f"Available content versions for {title} (unverified): {', '.join(shown)}{suffix}")
             return finish(1, "no_match")
         relinker_errors = False
+        records_by_number = {}
         for number, entry in entries:
             record = {"number": number, "patch": entry.get("patch"), "status": "rejected"}
             report["entries"].append(record)
+            records_by_number[number] = record
             label = f"Catalog entry {number} ({entry.get('patch')!r})"
             try:
                 patch, targets, catalog_metadata = validate_entry(catalog, entry)
@@ -336,8 +433,17 @@ def main(argv=None):
             try:
                 result = subprocess.run(command, capture_output=True, text=True, encoding="utf-8", errors="replace",
                                         timeout=args.timeout_seconds)
-            except subprocess.TimeoutExpired:
+            except subprocess.TimeoutExpired as error:
                 record["reason"] = "verification_timeout"
+                stdout_tail, stdout_truncated = timeout_output_tail(error.stdout)
+                stderr_tail, stderr_truncated = timeout_output_tail(error.stderr)
+                record["verification"] = {
+                    "timeout_seconds": args.timeout_seconds,
+                    "stdout_tail": stdout_tail,
+                    "stdout_truncated": stdout_truncated,
+                    "stderr_tail": stderr_tail,
+                    "stderr_truncated": stderr_truncated,
+                }
                 emit(f"{label}: rejected: relinker verification exceeded {args.timeout_seconds} seconds")
                 continue
             summary = VERIFY_SUMMARY.search(result.stdout)
@@ -365,20 +471,7 @@ def main(argv=None):
             record.update(status="verified", targets=targets, metadata=catalog_metadata,
                           conversion_options=conversion_arguments(args, patch))
             matches.append((number, entry, patch, targets, catalog_metadata))
-        id_counts = Counter(catalog_metadata["id"] for _, _, _, _, catalog_metadata in matches if "id" in catalog_metadata)
-        if any(count > 1 for count in id_counts.values()):
-            unique = []
-            for match in matches:
-                number, entry, patch, targets, catalog_metadata = match
-                identifier = catalog_metadata.get("id")
-                if identifier is not None and id_counts[identifier] > 1:
-                    record = next(record for record in report["entries"] if record["number"] == number)
-                    record.pop("conversion_options", None)
-                    record.update(status="rejected", reason=f"duplicate verified id {identifier!r}")
-                    emit(f"Catalog entry {number} ({entry['patch']!r}): rejected: duplicate verified id {identifier!r}")
-                else:
-                    unique.append(match)
-            matches = unique
+        matches = filter_duplicate_verified_ids(matches, records_by_number, emit)
         if args.list_verified and matches:
             emit(f"Verified catalog entries: {len(matches)}")
             emit("Choose one patch file; listed entries are not combined.")

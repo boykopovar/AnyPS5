@@ -83,12 +83,20 @@ void decoding() {
     const auto stack = maskedStore(kForms[2], false, 1, 2, 0, {0x44, 0x24, 0x08});
     const auto stackOperands = Codegen::DecodeMaskedStore(stack.data(), stack.size());
     require(stackOperands && stackOperands->Memory.StackBase && stackOperands->DisplacementOffset == 6, "RSP-based masked store was not recognised");
+    for (const auto& form : {
+             Form{0x2C, false, "VMASKMOVPS", 4},
+             Form{0x2D, false, "VMASKMOVPD", 8},
+             Form{0x8C, false, "VPMASKMOVD", 4},
+             Form{0x8C, true, "VPMASKMOVQ", 8}}) {
+        const auto load = maskedStore(form, true, 1, 2, 0, {0x07});
+        const auto loadOperands = Codegen::DecodeMaskedStore(load.data(), load.size());
+        require(loadOperands && loadOperands->Load && std::string(loadOperands->Name) == form.Name && loadOperands->ElementSize == form.ElementSize, "Masked load decoding failed");
+    }
     for (const auto& bytes : {
-             Bytes{0xC4, 0xE2, 0x75, 0x2C, 0x07}, Bytes{0xC4, 0xE2, 0x75, 0x2D, 0x07}, Bytes{0xC4, 0xE2, 0x75, 0x8C, 0x07},
              Bytes{0xC4, 0xE2, 0xF5, 0x2E, 0x07}, Bytes{0xC4, 0xE2, 0xF5, 0x2F, 0x07}, Bytes{0xC4, 0xE2, 0x75, 0x2E, 0xC7},
              Bytes{0xC4, 0xE1, 0x75, 0x2E, 0x07}, Bytes{0xC4, 0xE2, 0x74, 0x2E, 0x07}, Bytes{0xC5, 0xF5, 0x2E, 0x07},
              Bytes{0xC4, 0xE2, 0x75, 0x2E}, Bytes{0x66, 0xC4, 0xE2, 0x75, 0x2E, 0x07}})
-        require(!Codegen::DecodeMaskedStore(bytes.data(), bytes.size()), "A load, register form, other map or prefix matched a masked store");
+        require(!Codegen::DecodeMaskedStore(bytes.data(), bytes.size()), "A register form, other map or prefix matched a masked store or load");
     require(rejected(Bytes{0xC4, 0xE2, 0x75, 0x2E, 0x07, 0x00}), "A masked store with trailing bytes was accepted");
     require(rejected(Bytes{0xC4, 0xE2, 0x75, 0x2E, 0x47}), "A truncated masked store was accepted");
 }
@@ -104,6 +112,16 @@ void body() {
         0xF6, 0xC1, 0x02, 0x74, 0x0A, 0xF0, 0x80, 0x48, 0x08, 0x00, 0xF0, 0x80, 0x48, 0x0F, 0x00,
         0x59, 0x58, 0x9D, 0x48, 0x8D, 0xA4, 0x24, 0x80, 0x00, 0x00, 0x00, 0xC4, 0xE2, 0x71, 0x2F, 0x17};
     require(Bytes(lowered.Bytes.begin(), lowered.Bytes.begin() + static_cast<std::ptrdiff_t>(lowered.ReturnBranchOffset)) == expected, "VMASKMOVPD stub does not probe its elements before the store");
+    const auto loadSite = maskedStore(Form{0x2D, false, "VMASKMOVPD", 8}, false, 1, 2, 0, {0x07});
+    Codegen::StubBodyBuilder loadBuilder;
+    Codegen::EmitMaskedStore(loadBuilder, *Codegen::DecodeMaskedStore(loadSite.data(), loadSite.size()));
+    const auto loadLowered = loadBuilder.Finish();
+    const Bytes expectedLoad{
+        0x48, 0x8D, 0x64, 0x24, 0x80, 0x9C, 0x50, 0x51, 0x48, 0x8D, 0x07, 0xC4, 0xE1, 0x79, 0x50, 0xC9,
+        0xF6, 0xC1, 0x01, 0x74, 0x08, 0x80, 0x78, 0x00, 0x00, 0x80, 0x78, 0x07, 0x00,
+        0xF6, 0xC1, 0x02, 0x74, 0x08, 0x80, 0x78, 0x08, 0x00, 0x80, 0x78, 0x0F, 0x00,
+        0x59, 0x58, 0x9D, 0x48, 0x8D, 0xA4, 0x24, 0x80, 0x00, 0x00, 0x00, 0xC4, 0xE2, 0x71, 0x2D, 0x17};
+    require(Bytes(loadLowered.Bytes.begin(), loadLowered.Bytes.begin() + static_cast<std::ptrdiff_t>(loadLowered.ReturnBranchOffset)) == expectedLoad, "VMASKMOVPD load stub does not read-probe its elements before the load");
     const auto segment = maskedStore(kForms[0], true, 9, 2, 0, {0x44, 0x24, 0x08}, {0x64});
     Codegen::StubBodyBuilder segmentBuilder;
     Codegen::EmitMaskedStore(segmentBuilder, *Codegen::DecodeMaskedStore(segment.data(), segment.size()));
@@ -167,7 +185,9 @@ void matching() {
         require(rosetta->MatchSequence(sequence, {}).has_value(), "A masked store sequence could not move out of line");
     }
     const Bytes load{0xC4, 0xE2, 0x75, 0x2C, 0x00};
-    require(!rosetta->Match(load.data(), load.size()), "Rosetta mode lowered a masked load");
+    require(!intel->Match(load.data(), load.size()), "Intel mode lowered a masked load");
+    const auto loadMatch = rosetta->Match(load.data(), load.size());
+    require(loadMatch && loadMatch->InstructionName == "VMASKMOVPS" && loadMatch->Lowering == Codegen::Amd64OnlyLowering::Trampoline && !loadMatch->Optional, "Rosetta mode did not lower a masked load");
 }
 
 #if (defined(__linux__) || defined(__APPLE__)) && defined(__x86_64__)
@@ -299,46 +319,8 @@ const std::array kAddressings{
     Addressing{{0x05, 0x00, 0x00, 0x00, 0x00}, 0, 6, 11},
 };
 
-sigjmp_buf wrapProbe;
-
-void onWrapProbeFault(int, siginfo_t*, void*) {
-    siglongjmp(wrapProbe, 1);
-}
-
-bool hostWraps32BitAddresses(std::uint8_t* boundary, std::uint8_t* code, std::uint8_t* stack) {
-    if (!LoweringExecution::HostExecutes(maskedStore(kForms[0], true, 1, 2, 0, {0x07})))
-        return false;
-    auto site = maskedStore(kForms[0], true, 1, 2, 0, {0x03}, {0x67});
-    site.push_back(0xC3);
-    std::memcpy(code, site.data(), site.size());
-    Machine machine{};
-    std::memset(machine.Ymm[1], 0xFF, sizeof(machine.Ymm[1]));
-    std::memset(machine.Ymm[2], kSentinel, sizeof(machine.Ymm[2]));
-    machine.Gpr[Rbx] = 0xFFFFFFFFFFFFFFF0ull;
-    machine.Flags = 0x002;
-    machine.Stack = reinterpret_cast<std::uint64_t>(stack);
-    machine.Code = reinterpret_cast<std::uint64_t>(code);
-    auto* const upper = boundary + 0x10000;
-    std::memset(upper, kFill, 16);
-    struct sigaction action {};
-    action.sa_sigaction = onWrapProbeFault;
-    action.sa_flags = SA_SIGINFO;
-    sigemptyset(&action.sa_mask);
-    struct sigaction previousSegv {};
-    struct sigaction previousBus {};
-    sigaction(SIGSEGV, &action, &previousSegv);
-    sigaction(SIGBUS, &action, &previousBus);
-    volatile bool wraps = true;
-    if (sigsetjmp(wrapProbe, 1) == 0) {
-        run(machine);
-        wraps = std::memcmp(upper, machine.Ymm[2] + 16, 16) != 0;
-    }
-    sigaction(SIGSEGV, &previousSegv, nullptr);
-    sigaction(SIGBUS, &previousBus, nullptr);
-    return wraps;
-}
-
 void boundaryExecution() {
+    const bool checkFlags = !LoweringExecution::HostTranslatedByRosetta();
     constexpr std::uintptr_t kBoundaryBase = 0xFFFF0000;
     constexpr std::size_t kBoundaryBytes = 0x20000;
 #if defined(MAP_FIXED_NOREPLACE)
@@ -360,12 +342,8 @@ void boundaryExecution() {
     auto* const code = static_cast<std::uint8_t*>(mmap(nullptr, 2 * kPage, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
     require(code != MAP_FAILED, "Cannot map boundary masked store code page");
     auto* const stack = code + 2 * kPage - 128;
-    if (hostWraps32BitAddresses(boundary, code, stack)) {
-        munmap(code, 2 * kPage);
-        munmap(boundary, kBoundaryBytes);
-        std::cout << "skipped: 4 GiB boundary masked store execution, the host wraps 32-bit addresses\n";
-        return;
-    }
+    if (!checkFlags)
+        std::cout << "skipped: 4 GiB boundary masked store RFLAGS preservation check, the host is translated by Rosetta 2\n";
     protectedPage = boundary + 0x10000;
     struct sigaction action {};
     action.sa_sigaction = onFault;
@@ -453,7 +431,8 @@ void boundaryExecution() {
                 require(stack[-8 - 128 + static_cast<int>(at)] == kSentinel, "4 GiB boundary masked store stub wrote into the red zone");
             require(std::memcmp(machine.Ymm, input.Ymm, sizeof(input.Ymm)) == 0, "4 GiB boundary masked store stub changed a vector register");
             require(std::memcmp(machine.Gpr, input.Gpr, sizeof(input.Gpr)) == 0, "4 GiB boundary masked store stub changed a general register");
-            require((machine.Flags & 0x8D5) == (input.Flags & 0x8D5), "4 GiB boundary masked store stub changed the flags");
+            if (checkFlags)
+                require((machine.Flags & 0x8D5) == (input.Flags & 0x8D5), "4 GiB boundary masked store stub changed the flags");
             require(machine.Stack == input.Stack, "4 GiB boundary masked store stub did not restore RSP");
         }
     }
@@ -466,6 +445,7 @@ void boundaryExecution() {
 
 void execution() {
     boundaryExecution();
+    const bool checkFlags = !LoweringExecution::HostTranslatedByRosetta();
     const auto region = static_cast<std::uint8_t*>(mmap(nullptr, (kDataPages + 2) * kPage, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
     require(region != MAP_FAILED, "Cannot map masked store test pages");
     auto* const code = region;
@@ -481,6 +461,8 @@ void execution() {
     sigaction(SIGBUS, &action, &previousBus);
     const auto matcher = Codegen::MakeAmd64OnlyInstructionMatcher(Codegen::Amd64OnlyTarget::Rosetta);
     const std::array<std::uint8_t, 6> patterns{0xFF, 0x00, 0x01, 0x80, 0x55, 0xFE};
+    if (!checkFlags)
+        std::cout << "skipped: masked store RFLAGS preservation check, the host is translated by Rosetta 2\n";
     std::uint64_t runs = 0;
     for (const auto& form : kForms) {
         for (const bool wide : {false, true}) {
@@ -556,7 +538,7 @@ void execution() {
                             require(stack[-8 - 128 + static_cast<int>(at)] == kSentinel, "Masked store stub wrote into the red zone");
                         require(std::memcmp(machine.Ymm, input.Ymm, sizeof(input.Ymm)) == 0, "Masked store stub changed a vector register");
                         require(std::memcmp(machine.Gpr, input.Gpr, sizeof(input.Gpr)) == 0, "Masked store stub changed a general register");
-                        if ((machine.Flags & 0x8D5) != (input.Flags & 0x8D5)) {
+                        if (checkFlags && (machine.Flags & 0x8D5) != (input.Flags & 0x8D5)) {
                             char detail[256];
                             std::snprintf(detail, sizeof(detail), "Masked store stub changed the flags: %s %s, addressing %zu, offset %d, mask pattern 0x%02X, %d fault(s), flags 0x%03llX in, 0x%03llX out",
                                 form.Name, wide ? "256-bit" : "128-bit", mode, offset, static_cast<unsigned>(pattern), static_cast<int>(faults),

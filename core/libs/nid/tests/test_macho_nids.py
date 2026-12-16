@@ -288,6 +288,27 @@ def chain_trie(depth):
     return b"".join(nodes) + bytes(-sum(map(len, nodes)) % 8)
 
 
+def check_freetype_library_version(patcher, directory):
+    assert nid("FT_Library_Version") == "5qqbXOGlHw4"
+    leaked = [
+        ("_FT_Library_Version", 0, 0x100),
+        ("_5qqbXOGlHw4_nid_no_patch_cut", 0, 0x200),
+        ("_sceFreeTypeOtLibraryVersion_nid_no_patch", 0, 0x200),
+    ]
+    result, _ = patch(patcher, directory, "freetype-leak.dylib", build_dylib(leaked, []))
+    assert result.returncode != 0 and "duplicate patched export name: _5qqbXOGlHw4" in result.stdout + result.stderr, (result.returncode, result.stdout, result.stderr)
+    kept = [
+        ("_5qqbXOGlHw4_nid_no_patch_cut", 0, 0x200),
+        ("_sceFreeTypeOtLibraryVersion_nid_no_patch", 0, 0x200),
+    ]
+    result, path = patch(patcher, directory, "freetype-kept.dylib", build_dylib(kept, []))
+    assert result.returncode == 0, (result.stdout, result.stderr)
+    assert exports_of(path.read_bytes()) == {
+        "_5qqbXOGlHw4": (0, 0x200),
+        "_sceFreeTypeOtLibraryVersion_nid_no_patch": (0, 0x200),
+    }, exports_of(path.read_bytes())
+
+
 def check_deep_trie(patcher, directory):
     image = build_dylib([("_puts_nid_postfix", 0, 0x100)], [], trie=chain_trie(200000))
     result, _ = patch(patcher, directory, "deep-trie.dylib", image)
@@ -328,6 +349,16 @@ def check_dylib_name_bounds(patcher, directory):
     assert result.returncode != 0 and "dylib name" in result.stdout + result.stderr, (result.stdout, result.stderr)
     assert path.read_bytes() == image
 
+    for invalid_offset in (0, 8, 12, 16, 20, 23):
+        image = bytearray(build_dylib([], [("_sceKernelFoo", 1)]))
+        command = command_fields(image)[LC_LOAD_DYLIB][-1]
+        struct.pack_into("<I", image, command + 8, invalid_offset)
+        path = Path(directory) / f"dylib-command-name-offset-{invalid_offset}.dylib"
+        path.write_bytes(image)
+        result = subprocess.run([str(patcher), "--exec", str(path)], capture_output=True, text=True, timeout=30)
+        assert result.returncode != 0 and "dylib name out of bounds" in result.stdout + result.stderr, (invalid_offset, result.stdout, result.stderr)
+        assert path.read_bytes() == image
+
 
 def check_short_imports(patcher, directory):
     imports = [("_sceXy", 1), ("_malloc", 2), ("_sceKernelFoo", 1), ("_sceNetRecv", 1)]
@@ -358,6 +389,7 @@ def main():
         check_preserved(patcher, directory)
         check_export_list(patcher, directory)
         check_refusals(patcher, directory)
+        check_freetype_library_version(patcher, directory)
         check_deep_trie(patcher, directory)
     print("NID patcher Mach-O tests passed")
 

@@ -6,6 +6,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
+#include <stdexcept>
 
 namespace {
 
@@ -15,6 +17,17 @@ void ClobberErrno(std::uintptr_t, std::size_t) {
 
 void Require(bool value) {
     if (!value) std::abort();
+}
+
+template <typename TCall>
+bool Faults(TCall call, const char* function) {
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        const char* message = error.what();
+        return std::strstr(message, function) != nullptr && std::strstr(message, "faults on") != nullptr;
+    }
+    return false;
 }
 
 struct ArbitrationParam {
@@ -39,7 +52,7 @@ int main() {
         Require(sceVideoArbitrationAcceptEvent(1) == notInitialized);
         Require(sceVideoArbitrationInitialize(nullptr) == invalidArgument);
         errno = EAGAIN;
-        Require(sceVideoArbitrationInitialize(reinterpret_cast<const void*>(std::uintptr_t{1})) == invalidArgument);
+        Require(Faults([] { static_cast<void>(sceVideoArbitrationInitialize(reinterpret_cast<const void*>(std::uintptr_t{1}))); }, "sceVideoArbitrationInitialize"));
         Require(errno == EAGAIN);
         for (std::uint64_t size : std::array<std::uint64_t, 5>{std::uint64_t{0}, std::uint64_t{0x10}, std::uint64_t{0x17}, std::uint64_t{0x19},
                                    std::uint64_t{0x100000018}}) {

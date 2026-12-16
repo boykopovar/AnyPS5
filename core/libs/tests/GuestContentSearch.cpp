@@ -1,5 +1,6 @@
 #include "prx/libSceContentSearch/include/Api.hpp"
 #include "prx/libSceContentSearch/include/InventoryExports.hpp"
+#include "prx/libSceUserService/UserService.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "ProcessParametersFixture.hpp"
 #include "SceTypes.hpp"
@@ -104,6 +105,7 @@ int main() {
     Require(sceContentSearchInit(&param) == 0);
     Require(sceContentSearchInit(nullptr) == ErrorAlreadyInitialized);
     Require(sceContentSearchInit(&param) == ErrorAlreadyInitialized);
+    Require(sceUserServiceInitialize(nullptr) == USER_SERVICE_OK);
 
     constexpr int ErrorAvEventState = static_cast<int>(0x809D1014u);
     Require(sceContentSearchDisableAvContentCreatedEvent() == ErrorAvEventState);
@@ -187,7 +189,7 @@ int main() {
     Require(updateId == -1 && errno == 71);
     Require(sceContentSearchSearchContent(nullptr, 0, nullptr, 0, 0, 1,
         &count, infos, reinterpret_cast<std::int64_t*>(0x10)) == ErrorInvalidArgument);
-    Require(count == 0 && errno == 71);
+    Require(count == -1 && errno == 71);
     count = -1;
     updateId = -1;
     Require(sceContentSearchSearchContent(&columnSet, 1, &orderBy, 1, 0, 93, &count, infos, &updateId) == ErrorLimitTooBig);
@@ -213,7 +215,7 @@ int main() {
     Require(updateId == -1 && errno == 71);
     Require(sceContentSearchGetNumOfApplication(nullptr, 0, nullptr, 0,
         &count, reinterpret_cast<std::int64_t*>(0x10)) == ErrorInvalidArgument);
-    Require(count == 0 && errno == 71);
+    Require(count == -1 && errno == 71);
     count = -1;
     updateId = -1;
 

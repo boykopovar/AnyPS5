@@ -57,6 +57,24 @@ alignas(256) constexpr std::array<std::uint32_t, 40> TableCode{
     0x34101286u, 0x4a101100u, 0x34101084u, 0xe0781000u, 0x80070408u, 0xe0781400u, 0x80070a08u, 0xbf810000u,
 };
 
+alignas(256) constexpr std::array<std::uint32_t, 41> ResinfoArrayCode{
+    0xf4080100u, 0xfa000000u, 0xf4080200u, 0xfa000010u, 0xf4080700u, 0xfa000020u, 0xf4080300u, 0xfa000030u,
+    0x8f108202u, 0xf4200444u, 0x20000000u, 0x9312b011u, 0xf4300802u, 0x24000000u, 0xf4200506u, 0x20000000u,
+    0x9315b014u, 0xf4300c02u, 0x2a000000u, 0x360200bfu, 0x7e020d01u, 0x060202f0u, 0x100202ffu, 0x3c800000u,
+    0x7e0402ffu, 0x3e000000u, 0x7e060280u, 0xf09c0f08u, 0x01090401u, 0x7e020280u, 0xf0380f28u, 0x018d0a01u,
+    0x7e120202u, 0x34101286u, 0x4a101100u, 0x34101084u, 0xe0781000u, 0x80070408u, 0xe0781400u, 0x80070a08u,
+    0xbf810000u,
+};
+
+alignas(256) constexpr std::array<std::uint32_t, 42> LoadArrayCode{
+    0xf4080100u, 0xfa000000u, 0xf4080200u, 0xfa000010u, 0xf4080700u, 0xfa000020u, 0xf4080300u, 0xfa000030u,
+    0x8f108202u, 0xf4200444u, 0x20000000u, 0x9312b011u, 0xf4300802u, 0x24000000u, 0xf4200506u, 0x20000000u,
+    0x9315b014u, 0xf4300c02u, 0x2a000000u, 0x360200bfu, 0x7e020d01u, 0x060202f0u, 0x100202ffu, 0x3c800000u,
+    0x7e0402ffu, 0x3e000000u, 0x7e060280u, 0xf09c0f08u, 0x01090401u, 0x360200bfu, 0x7e040280u, 0xf0000f28u,
+    0x018d0a01u, 0x7e120202u, 0x34101286u, 0x4a101100u, 0x34101084u, 0xe0781000u, 0x80070408u, 0xe0781400u,
+    0x80070a08u, 0xbf810000u,
+};
+
 alignas(256) constexpr std::array<std::uint32_t, 7> StoreCode{
     0x7e020d00u, 0x082802f7u, 0x7e3c0300u, 0x7e3e0280u, 0xf0201108u, 0x0001141eu, 0xbf810000u,
 };
@@ -157,8 +175,7 @@ void Fill(float* texels, float bias) {
     for (std::uint32_t texel = 0; texel < Wide * Height; ++texel) texels[texel] = bias + static_cast<float>(texel);
 }
 
-ShaderRecompiler::RecompileResult Compile(AgcDriver::VulkanDevice& device, const GuestBlock& table) {
-    const std::span<const std::uint32_t> code(TableCode);
+ShaderRecompiler::RecompileResult Compile(AgcDriver::VulkanDevice& device, const GuestBlock& table, std::span<const std::uint32_t> code = std::span<const std::uint32_t>(TableCode)) {
     const auto srtAddress = AddressOf(Srt.data());
     const std::array<std::uint32_t, 2> userData{static_cast<std::uint32_t>(srtAddress), static_cast<std::uint32_t>(srtAddress >> 32u)};
     const std::span<const std::uint32_t> words(table.Table(), Records * Stride / 4u);
@@ -187,11 +204,11 @@ struct Rows {
     std::vector<std::uint32_t> array;
 };
 
-Rows Dispatch(AgcDriver::VulkanDevice& device, const ShaderRecompiler::RecompileResult& result, std::uint32_t flat, std::uint32_t array) {
+Rows Dispatch(AgcDriver::VulkanDevice& device, const ShaderRecompiler::RecompileResult& result, std::uint32_t flat, std::uint32_t array, const std::uint32_t* code = TableCode.data()) {
     Keys.fill(flat);
     ArrayKeys.fill(array);
     std::fill(Output.begin(), Output.end(), 0xdeadbeefu);
-    device.Dispatch(result, 1, 1, 1, {}, AddressOf(TableCode.data()));
+    device.Dispatch(result, 1, 1, 1, {}, AddressOf(code));
     device.WaitIdle();
     Rows rows{std::vector<std::uint32_t>(Lanes), std::vector<std::uint32_t>(Lanes)};
     for (std::uint32_t lane = 0; lane < Lanes; ++lane) {
@@ -281,6 +298,28 @@ void RunLayers(AgcDriver::VulkanDevice& device, const GuestBlock& block) {
     Require(Shared(before) == 0, "image table array views: a two-layer array entry borrowed the one-layer 2D entry's texture");
 }
 
+void RunResinfoArray(AgcDriver::VulkanDevice& device, const GuestBlock& block) {
+    Prepare(block, 0, 1);
+    SetRecord(block, 0, block.Texels(0), Type2D);
+    SetRecord(block, 1, block.Texels(5), Type2DArray, 1);
+    const auto result = Compile(device, block, ResinfoArrayCode);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    const auto rows = Dispatch(device, result, 0, 1, ResinfoArrayCode.data());
+    Require(rows.flat == Row(block.Texels(0)), "image table array views: the 2D entry beside a dimension query of an array entry sampled the wrong texels");
+    Require(rows.array == std::vector<std::uint32_t>(Lanes, Wide), "image table array views: a 2D array entry's dimension query reported the wrong width");
+}
+
+void RunLoadArray(AgcDriver::VulkanDevice& device, const GuestBlock& block) {
+    Prepare(block, 0, 1);
+    SetRecord(block, 0, block.Texels(0), Type2D);
+    SetRecord(block, 1, block.Texels(5), Type2DArray, 1);
+    const auto result = Compile(device, block, LoadArrayCode);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    const auto rows = Dispatch(device, result, 0, 1, LoadArrayCode.data());
+    Require(rows.flat == Row(block.Texels(0)), "image table array views: the 2D entry beside a texel load of an array entry sampled the wrong texels");
+    Require(rows.array == Row(block.Texels(5)), "image table array views: a 2D array entry's texel load read the wrong texels");
+}
+
 void Store(AgcDriver::VulkanDevice& device, const GuestBlock& block, std::uint32_t texture) {
     std::vector<std::uint32_t> userData(16, 0u);
     const auto image = Image(block.Texels(texture), Type2D);
@@ -353,6 +392,8 @@ int main() {
         RunOtherSurface(*device, block);
         RunOtherSwizzle(*device, block);
         RunLayers(*device, block);
+        RunLoadArray(*device, block);
+        RunResinfoArray(*device, block);
         RunSharedReuse(*device, block);
         std::puts("image table array view tests passed");
         return 0;

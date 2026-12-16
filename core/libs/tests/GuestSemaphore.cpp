@@ -6,8 +6,11 @@
 #include <cerrno>
 #include <chrono>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <mutex>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #ifdef _WIN32
@@ -41,6 +44,14 @@ static void RequireInvalidArguments() {
     Require(sceKernelCreateSema(&rejected, nullptr, 0, 0, 1, nullptr) == SCE_KERNEL_ERROR_EINVAL);
     Require(sceKernelCreateSema(&rejected, reinterpret_cast<const char*>(1), 0, 0, 1, nullptr) == SCE_KERNEL_ERROR_EFAULT);
     Require(sceKernelCreateSema(reinterpret_cast<KernelSema*>(1), "bad output", 0, 0, 1, nullptr) == SCE_KERNEL_ERROR_EFAULT);
+    bool nullOutputFaulted = false;
+    try {
+        sceKernelCreateSema(nullptr, "null output", 0, 0, 1, nullptr);
+    } catch (const std::runtime_error& error) {
+        const char* message = error.what();
+        nullOutputFaulted = std::strncmp(message, "sceKernelCreateSema", 19) == 0 && std::strstr(message, "faults on") != nullptr;
+    }
+    Require(nullOutputFaulted);
     Require(sceKernelCreateSema(&rejected, "rejected", 0, 0, -1, nullptr) == SCE_KERNEL_ERROR_EINVAL);
     for (std::uint32_t attr = 3; attr <= 0x320; ++attr) {
         if (attr >= 0x100 && attr <= 0x102) continue;
@@ -217,8 +228,7 @@ static void RequireInvalidWaitPointers() {
     KernelSema sem = nullptr;
     Require(sceKernelCreateSema(&sem, "wait_pointers", 0, 1, 2, nullptr) == SCE_OK);
     auto* bad = reinterpret_cast<KernelUseconds*>(0x10);
-    Require(sceKernelWaitSema(sem, 3, bad) == SCE_KERNEL_ERROR_EINVAL);
-    Require(sceKernelWaitSema(sem, 1, bad) == SCE_OK);
+    Require(sceKernelWaitSema(sem, 3, bad) == SCE_KERNEL_ERROR_EFAULT);
     errno = 12345;
     Require(sceKernelWaitSema(sem, 1, bad) == SCE_KERNEL_ERROR_EFAULT);
     Require(errno == 12345);
@@ -230,8 +240,9 @@ static void RequireInvalidWaitPointers() {
     Require(sceKernelWaitSema(sem, 1, readOnly) == SCE_KERNEL_ERROR_EFAULT);
     Require(errno == 12345);
     Require(WaiterCount(sem) == 0);
-    Require(sceKernelSignalSema(sem, 1) == SCE_OK);
-    Require(sceKernelWaitSema(sem, 1, readOnly) == SCE_OK);
+    Require(sceKernelWaitSema(sem, 3, readOnly) == SCE_KERNEL_ERROR_EFAULT);
+    Require(*readOnly == 1000);
+    Require(sceKernelPollSema(sem, 1) == SCE_OK);
     Require(sceKernelPollSema(sem, 1) == SCE_KERNEL_ERROR_EBUSY);
     UnmapTimeout(readOnly);
 
@@ -275,6 +286,100 @@ static void RequireInvalidWaitPointers() {
     Require(sceKernelSignalSema(sem, 1) == SCE_OK);
     Require(sceKernelPollSema(sem, 1) == SCE_OK);
     Require(sceKernelDeleteSema(sem) == SCE_OK);
+}
+
+static int errnoMismatches = 0;
+
+static void CheckErrno(const char* call, int result, int expectedResult, int expectedErrno) {
+    const int actual = *__error_nid_postfix();
+    *__error_nid_postfix() = 77;
+    if (result == expectedResult && actual == expectedErrno) return;
+    ++errnoMismatches;
+    std::fprintf(stderr, "%s: result 0x%x errno %d; expected 0x%x errno %d\n", call, static_cast<unsigned>(result), actual, static_cast<unsigned>(expectedResult), expectedErrno);
+    *__error_nid_postfix() = 77;
+}
+
+struct ErrnoWaiter {
+    KernelSema sem = nullptr;
+    int result = SCE_OK;
+    int error = 0;
+};
+
+static void* APS5_VABI WaitKeepingErrno(void* arg) {
+    auto& waiter = *static_cast<ErrnoWaiter*>(arg);
+    KernelUseconds timeout = 5000000;
+    *__error_nid_postfix() = 77;
+    waiter.result = sceKernelWaitSema(waiter.sem, 1, &timeout);
+    waiter.error = *__error_nid_postfix();
+    return nullptr;
+}
+
+static void CheckCanceledWaitErrno(KernelSema sem) {
+    ErrnoWaiter waiter{sem};
+    Pthread thread = nullptr;
+    Require(scePthreadCreate(&thread, nullptr, WaitKeepingErrno, &waiter, "canceled wait") == SCE_OK);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    int waiting = 0;
+    while (waiting == 0 && std::chrono::steady_clock::now() < deadline) {
+        Require(sceKernelCancelSema(sem, 0, &waiting) == SCE_OK);
+        std::this_thread::yield();
+    }
+    Require(waiting == 1);
+    Require(scePthreadJoin(thread, nullptr) == SCE_OK);
+    *__error_nid_postfix() = waiter.error;
+    CheckErrno("wait, canceled", waiter.result, SCE_KERNEL_ERROR_ECANCELED, 85);
+}
+
+static void RequireGuestErrno() {
+    const int saved = *__error_nid_postfix();
+    *__error_nid_postfix() = 77;
+    KernelSema sem = nullptr;
+    CheckErrno("create, initial count above the maximum", sceKernelCreateSema(&sem, "errno", 1, 2, 1, nullptr), SCE_KERNEL_ERROR_EINVAL, 22);
+    CheckErrno("create, maximum 0", sceKernelCreateSema(&sem, "errno", 1, 0, 0, nullptr), SCE_KERNEL_ERROR_EINVAL, 22);
+    CheckErrno("create, maximum -1", sceKernelCreateSema(&sem, "errno", 1, 0, -1, nullptr), SCE_KERNEL_ERROR_EINVAL, 22);
+    CheckErrno("create, initial count -1", sceKernelCreateSema(&sem, "errno", 1, -1, 64, nullptr), SCE_KERNEL_ERROR_EINVAL, 22);
+    CheckErrno("create, attribute 3", sceKernelCreateSema(&sem, "errno", 3, 0, 64, nullptr), SCE_KERNEL_ERROR_EINVAL, 22);
+    CheckErrno("create, null name", sceKernelCreateSema(&sem, nullptr, 1, 0, 64, nullptr), SCE_KERNEL_ERROR_EINVAL, 22);
+    CheckErrno("create, unreadable name", sceKernelCreateSema(&sem, reinterpret_cast<const char*>(1), 1, 0, 64, nullptr), SCE_KERNEL_ERROR_EFAULT, 77);
+    Require(sem == nullptr);
+    CheckErrno("create", sceKernelCreateSema(&sem, "errno", 1, 1, 10, nullptr), SCE_OK, 77);
+
+    KernelUseconds timeout = 1000;
+    CheckErrno("wait, no timeout", sceKernelWaitSema(sem, 1, nullptr), SCE_OK, 77);
+    CheckErrno("wait, 1000 us", sceKernelWaitSema(sem, 1, &timeout), SCE_KERNEL_ERROR_ETIMEDOUT, 60);
+    timeout = 0;
+    CheckErrno("wait, 0 us", sceKernelWaitSema(sem, 1, &timeout), SCE_KERNEL_ERROR_ETIMEDOUT, 60);
+    CheckErrno("signal", sceKernelSignalSema(sem, 1), SCE_OK, 77);
+    timeout = 1000;
+    CheckErrno("wait, 2 of 1", sceKernelWaitSema(sem, 2, &timeout), SCE_KERNEL_ERROR_ETIMEDOUT, 60);
+    for (const int need : {0, -1, 11}) {
+        timeout = 1000;
+        CheckErrno("wait, need out of range", sceKernelWaitSema(sem, need, &timeout), SCE_KERNEL_ERROR_EINVAL, 22);
+        Require(timeout == 1000);
+    }
+    CheckErrno("wait, unreadable timeout", sceKernelWaitSema(sem, 1, reinterpret_cast<KernelUseconds*>(0x10)), SCE_KERNEL_ERROR_EFAULT, 77);
+    CheckErrno("poll", sceKernelPollSema(sem, 1), SCE_OK, 77);
+    CheckErrno("poll, empty", sceKernelPollSema(sem, 1), SCE_KERNEL_ERROR_EBUSY, 16);
+    CheckErrno("poll, need 0", sceKernelPollSema(sem, 0), SCE_KERNEL_ERROR_EINVAL, 77);
+    CheckErrno("signal, above the maximum", sceKernelSignalSema(sem, 20), SCE_KERNEL_ERROR_EINVAL, 22);
+    CheckErrno("signal, count 0", sceKernelSignalSema(sem, 0), SCE_KERNEL_ERROR_EINVAL, 77);
+
+    int waiters = -7;
+    CheckErrno("cancel, above the maximum", sceKernelCancelSema(sem, 11, &waiters), SCE_KERNEL_ERROR_EINVAL, 22);
+    Require(waiters == -7);
+    CheckErrno("cancel, null handle", sceKernelCancelSema(nullptr, 0, &waiters), SCE_KERNEL_ERROR_ESRCH, 3);
+    CheckErrno("cancel, unknown handle", sceKernelCancelSema(reinterpret_cast<KernelSema>(&waiters), 0, &waiters), SCE_KERNEL_ERROR_ESRCH, 3);
+    CheckErrno("cancel", sceKernelCancelSema(sem, 0, &waiters), SCE_OK, 77);
+    CheckCanceledWaitErrno(sem);
+
+    CheckErrno("delete", sceKernelDeleteSema(sem), SCE_OK, 77);
+    CheckErrno("wait, deleted handle", sceKernelWaitSema(sem, 1, &timeout), SCE_KERNEL_ERROR_ESRCH, 3);
+    CheckErrno("wait, null handle", sceKernelWaitSema(nullptr, 1, &timeout), SCE_KERNEL_ERROR_ESRCH, 3);
+    CheckErrno("poll, deleted handle", sceKernelPollSema(sem, 1), SCE_KERNEL_ERROR_ESRCH, 77);
+    CheckErrno("signal, deleted handle", sceKernelSignalSema(sem, 1), SCE_KERNEL_ERROR_ESRCH, 77);
+    CheckErrno("delete, deleted handle", sceKernelDeleteSema(sem), SCE_KERNEL_ERROR_ESRCH, 77);
+    Require(errnoMismatches == 0);
+    *__error_nid_postfix() = saved;
 }
 
 int main() {
@@ -351,4 +456,5 @@ int main() {
     RequireDeleteDuringUse();
     RequireZeroTimeout();
     RequireInvalidWaitPointers();
+    RequireGuestErrno();
 }

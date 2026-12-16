@@ -34,4 +34,19 @@ struct DistPoint {
 static_assert(sizeof(DistPoint) == 32 && offsetof(DistPoint, reasons) == 8 && offsetof(DistPoint, crlIssuer) == 16 &&
     offsetof(DistPoint, dpReasons) == 24);
 
+struct IssuingDistPoint {
+    DistPointName* distpoint;
+    int onlyuser;
+    int onlyCA;
+    Asn1String* onlysomereasons;
+    int indirectCRL;
+    int onlyattr;
+};
+
+static_assert(sizeof(IssuingDistPoint) == 32 && offsetof(IssuingDistPoint, onlyuser) == 8 &&
+    offsetof(IssuingDistPoint, onlyCA) == 12 && offsetof(IssuingDistPoint, onlysomereasons) == 16 &&
+    offsetof(IssuingDistPoint, indirectCRL) == 24 && offsetof(IssuingDistPoint, onlyattr) == 28);
+
+void FreeIssuingDistPoint(void* value);
+
 } // namespace LibreSsl3::Private

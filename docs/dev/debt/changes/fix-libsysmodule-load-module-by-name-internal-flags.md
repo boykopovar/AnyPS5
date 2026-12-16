@@ -1,0 +1,5 @@
+# libSceSysmodule
+
+## change [sceSysmoduleLoadModuleByNameInternal]
+
+- [sceSysmoduleLoadModuleByNameInternal](../../../core/libs/prx/libSceSysmodule/Export.cpp) (libSceSysmodule) - not measured on a console: only flag `0x10000` takes `sceKernelLoadStartModuleForSysmodule`; any other nonzero flag keeps the host's `EINVAL`, the console loader's reaction to other bits being unknown, and no system-module marking is reproduced (the host's helper forwards to `sceKernelLoadStartModule` with flags 0). Firmware 4.03's `libSceSysmodule.sprx`: a null `fname` returns `EINVAL`; else it formats `/<root>/<tier>/lib/<fname>.<ext>` and tries the helper on each candidate, first positive or last error; roots are the `sceKernelGetFsSandboxRandomWord` prefix, `system_ex`, `system`; tiers `priv_ex`, `common_ex`, `priv`, `common`; `.sprx` precedes `.prx`. `args`, `argp`, `flags` and `res` forward, the option pointer stays null. On the host only `/<sandbox>/common/lib/` and `/system/common/lib/` map to `libs/<name>.prx`; the other candidates fail to open and are skipped.

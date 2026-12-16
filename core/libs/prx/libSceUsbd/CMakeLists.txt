@@ -16,4 +16,14 @@ if(BUILD_TESTING)
         set_tests_properties(guest_usbd PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceUsbd>")
     endif()
+
+    add_test_executable(guest_usbd_bounds_tests ${LIBS_INCLUDE_DIR}/tests/GuestUsbdBounds.cpp)
+    target_include_directories(guest_usbd_bounds_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_usbd_bounds_tests PRIVATE libSceUsbd libc)
+    configure_windows_unwind(guest_usbd_bounds_tests)
+    add_test(NAME guest_usbd_bounds COMMAND guest_usbd_bounds_tests)
+    if(WIN32)
+        set_tests_properties(guest_usbd_bounds PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceUsbd>")
+    endif()
 endif()

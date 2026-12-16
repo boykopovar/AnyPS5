@@ -11,6 +11,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <map>
 #include <memory>
 #include <optional>
@@ -50,6 +51,15 @@ public:
     static std::uint64_t GpuNanoseconds();
     static std::uint64_t DriverNanoseconds();
     static std::uint64_t Pipelines();
+    static std::uint64_t PipelinesBuilding();
+
+    class PipelineBuild {
+    public:
+        PipelineBuild();
+        ~PipelineBuild();
+        PipelineBuild(const PipelineBuild&) = delete;
+        PipelineBuild& operator=(const PipelineBuild&) = delete;
+    };
     static bool GpuEnabled();
     static bool DriverEnabled();
 };
@@ -270,6 +280,23 @@ OverlayLayout LayOutOverlay(const OverlayContent& content, VkExtent2D extent, Ov
 std::array<std::array<float, 4>, OverlayColorCount> OverlayPalette(VkFormat format, VkColorSpaceKHR colorSpace);
 std::array<std::array<float, 4>, OverlayColorCount> ColorblindOverlayPalette(std::array<std::array<float, 4>, OverlayColorCount> palette);
 
+class OverlayCpuTemperature {
+public:
+    using Source = std::function<std::optional<int>()>;
+
+    explicit OverlayCpuTemperature(Source source);
+    std::optional<int> Sample();
+
+private:
+    struct State {
+        Source source;
+        std::atomic<int> celsius{-1};
+        std::atomic<bool> reading{false};
+    };
+
+    std::shared_ptr<State> state;
+};
+
 class PerformanceOverlay {
 public:
     PerformanceOverlay(const Graphics::Context& context, std::size_t slots);
@@ -340,6 +367,7 @@ private:
     OverlayDetailSample detailSample;
     DetailState detail;
     std::optional<OverlayStatistics::Clock::time_point> sampledAt;
+    OverlayCpuTemperature cpuTemperature;
     std::uint64_t toggles = 0;
     std::uint32_t page = 0;
 };

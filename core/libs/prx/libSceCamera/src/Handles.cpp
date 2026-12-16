@@ -1,5 +1,6 @@
 #include <limits>
 #include <cerrno>
+#include <cstddef>
 #include <mutex>
 #include <unordered_set>
 #include <stdexcept>
@@ -87,11 +88,13 @@ int APS5_VABI sceCameraGetFrameData(std::int32_t handle, CameraFrameData* frameD
     if (!frameData) return SCE_CAMERA_ERROR_PARAM;
     const int savedErrno = errno;
     const std::uint32_t status[2] = {UINT32_MAX, UINT32_MAX};
-    const bool writeOk = GuestCopyOut_nid_no_patch(frameData->status, status, sizeof(status));
+    const auto statusField = reinterpret_cast<void*>(reinterpret_cast<std::uint8_t*>(frameData) + offsetof(CameraFrameData, status));
+    const bool writeOk = GuestCopyOut_nid_no_patch(statusField, status, sizeof(status));
     errno = savedErrno;
     if (!writeOk) return SCE_CAMERA_ERROR_PARAM;
     std::uint32_t sizeThis = 0;
-    const bool readOk = GuestCopyIn_nid_no_patch(&sizeThis, &frameData->sizeThis, sizeof(sizeThis));
+    const auto sizeField = reinterpret_cast<const std::uint8_t*>(frameData) + offsetof(CameraFrameData, sizeThis);
+    const bool readOk = GuestCopyIn_nid_no_patch(&sizeThis, sizeField, sizeof(sizeThis));
     errno = savedErrno;
     if (!readOk || handle < 1 || sizeThis > MAX_FRAME_DATA_SIZE) return SCE_CAMERA_ERROR_PARAM;
     return SCE_CAMERA_ERROR_NOT_OPEN;

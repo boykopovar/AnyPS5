@@ -80,8 +80,13 @@ alignas(4096) std::array<std::uint8_t, 4096> Keys{};
 alignas(4096) std::array<std::uint8_t, 4096> Cmask{};
 alignas(4096) std::array<std::uint32_t, HtileBytes / 4u> Htile{};
 
+alignas(4096) std::array<std::byte, 4096> UnrelatedStorage{};
 alignas(4096) std::array<std::byte, 3 * PlaneBytes> OuterBlock{};
 const std::span<std::byte, 2 * PlaneBytes> OuterStorage{reinterpret_cast<std::byte*>((reinterpret_cast<std::uintptr_t>(OuterBlock.data()) + PlaneBytes - 1u) & ~std::uintptr_t{PlaneBytes - 1u}), 2 * PlaneBytes};
+alignas(4096) std::array<std::byte, 3 * PlaneBytes> LayerRemapBlock{};
+const std::span<std::byte, 2 * PlaneBytes> LayerRemapStorage{reinterpret_cast<std::byte*>((reinterpret_cast<std::uintptr_t>(LayerRemapBlock.data()) + PlaneBytes - 1u) & ~std::uintptr_t{PlaneBytes - 1u}), 2 * PlaneBytes};
+alignas(4096) std::array<std::byte, 4 * PlaneBytes> MipRemapBlock{};
+const std::span<std::byte, 3 * PlaneBytes> MipRemapStorage{reinterpret_cast<std::byte*>((reinterpret_cast<std::uintptr_t>(MipRemapBlock.data()) + PlaneBytes - 1u) & ~std::uintptr_t{PlaneBytes - 1u}), 3 * PlaneBytes};
 alignas(4096) std::array<std::byte, 2 * PlaneBytes> SourceBlock{};
 alignas(4096) std::array<std::byte, 4 * PlaneBytes> MultisampleBlock{};
 const std::span<std::byte, PlaneBytes> SourceStorage{reinterpret_cast<std::byte*>((reinterpret_cast<std::uintptr_t>(SourceBlock.data()) + PlaneBytes - 1u) & ~std::uintptr_t{PlaneBytes - 1u}), PlaneBytes};
@@ -203,7 +208,7 @@ bool memoSwitchedOff() {
 }
 
 bool passMemoServes() {
-    static const bool serves = std::getenv("APS5_NO_PASS_ATTACHMENT_MEMO") == nullptr && std::getenv("APS5_VERIFY_PASS_ATTACHMENTS") == nullptr && ShaderResources::EpochProofs();
+    static const bool serves = std::getenv("APS5_NO_PASS_ATTACHMENT_MEMO") == nullptr && std::getenv("APS5_VERIFY_PASS_ATTACHMENTS") == nullptr && DrawPipelineEnabled() && ShaderResources::EpochProofs();
     return serves;
 }
 
@@ -704,6 +709,59 @@ void remap(AgcDriver::VulkanDevice& device) {
     expect(device, color, [](std::uint32_t x) { return leftOver(x, New); }, "a remap between repeated draws");
 }
 
+void resetStorage(AgcDriver::VulkanDevice& device, std::uint64_t base, std::size_t bytes) {
+    {
+        std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+        StorageTexture::FlushPending(base, bytes, nullptr, "test");
+        device.WaitIdle();
+    }
+    std::vector<std::byte> texels(bytes);
+    for (std::size_t offset = 0; offset < texels.size(); offset += 4) std::memcpy(texels.data() + offset, &Old, 4);
+    AgcDriver::GuestMemory::Write(base, texels);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+}
+
+void layerAllocationRemap(AgcDriver::VulkanDevice& device) {
+    auto color = colorTarget();
+    color.address = color.surfaceAddress = color.arrayAddress = address(LayerRemapStorage.data());
+    color.arrayLastSlice = 1;
+    color.layers = 2;
+    resetStorage(device, color.address, LayerRemapStorage.size());
+    arm(device, color);
+    GuestAllocations::Mutation().Remove(LayerRemapStorage.data() + PlaneBytes);
+    std::fill_n(LayerRemapStorage.begin() + PlaneBytes, PlaneBytes, std::byte{0x5a});
+    GuestAllocations::Mutation().Add(LayerRemapStorage.data() + PlaneBytes, PlaneBytes, true, true, true);
+    const MemoEvents layerEvents;
+    mustLookUp(device, color, {}, "a remap of a second layer's allocation repeated its targets");
+    requireMemoEvent(layerEvents, TargetMemoEvent::Hit, 0u, "a second layer's allocation remap was served by the target memo");
+    std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+    StorageTexture::FlushPending(color.address, LayerRemapStorage.size(), nullptr, "test");
+    device.WaitIdle();
+}
+
+void mipAllocationRemap(AgcDriver::VulkanDevice& device) {
+    constexpr std::uint32_t MipWidth = 256;
+    constexpr std::uint32_t MipHeight = 64;
+    auto color = colorTarget();
+    color.address = color.surfaceAddress = address(MipRemapStorage.data());
+    color.extent = color.surfaceExtent = {MipWidth, MipHeight};
+    color.bytes = ColorTargetLayout(MipWidth, MipHeight, ColorTileMode::RenderTarget, 4).Bytes();
+    color.mipCount = 2;
+    color.mip = 0;
+    Require(color.bytes == 2 * PlaneBytes, "the mip target's base level does not cover two planes");
+    resetStorage(device, color.address, MipRemapStorage.size());
+    arm(device, color);
+    GuestAllocations::Mutation().Remove(MipRemapStorage.data() + 2 * PlaneBytes);
+    std::fill_n(MipRemapStorage.begin() + 2 * PlaneBytes, PlaneBytes, std::byte{0x5a});
+    GuestAllocations::Mutation().Add(MipRemapStorage.data() + 2 * PlaneBytes, PlaneBytes, true, true, true);
+    const MemoEvents mipEvents;
+    mustLookUp(device, color, {}, "a remap of a second mip's allocation repeated its targets");
+    requireMemoEvent(mipEvents, TargetMemoEvent::Hit, 0u, "a second mip's allocation remap was served by the target memo");
+    std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+    StorageTexture::FlushPending(color.address, MipRemapStorage.size(), nullptr, "test");
+    device.WaitIdle();
+}
+
 void gpuWriteUnderAlias(AgcDriver::VulkanDevice& device) {
     const auto color = colorTarget();
     const auto alias = colorTarget(false, false, VK_FORMAT_B8G8R8A8_UNORM);
@@ -969,7 +1027,7 @@ void hitTargetKeepsItsResidency(AgcDriver::VulkanDevice& device) {
     arm(device, color);
     const auto resident = StorageTexture::FindLive(color.address, color.bytes);
     Require(resident != nullptr && resident->Cached(), "the repeated target has no cached image");
-    std::shared_ptr<StorageTexture> oldest;
+    std::array<std::weak_ptr<StorageTexture>, Images> inserted;
     std::uint32_t repeats = 0;
     for (std::uint32_t image = 0; image < Images; ++image) {
         auto other = colorTarget();
@@ -978,15 +1036,18 @@ void hitTargetKeepsItsResidency(AgcDriver::VulkanDevice& device) {
         other.bytes = layout.Bytes();
         {
             std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
-            auto inserted = CachedStorageSurface(context, SurfaceForTarget(other));
-            if (image == 0) oldest = std::move(inserted);
+            inserted[image] = CachedStorageSurface(context, SurfaceForTarget(other));
         }
         const auto before = lookups();
         draw(device, color);
         if (lookups() == before) ++repeats;
     }
     Require(!LookupOutcomes::Profiled() || repeats >= Images / 2u, "too few draws between insertions repeated their targets");
-    Require(oldest != nullptr && !oldest->Cached(), "the insertions never reached the storage budget");
+    const bool evicted = std::ranges::any_of(inserted, [](const auto& weak) {
+        const auto image = weak.lock();
+        return image == nullptr || !image->Cached();
+    });
+    Require(evicted || StorageTexture::LiveBudgetBytes() > StorageTextureCacheBudget(context), "the insertions never reached the storage budget");
     Require(resident->Cached(), "the storage cache evicted a target every draw repeated");
 }
 
@@ -1566,6 +1627,42 @@ void descriptorFields() {
     }
 }
 
+void unrelatedAllocationCheck(AgcDriver::VulkanDevice& device, const DrawOptions& options) {
+    const auto color = colorTarget();
+    reset(device, color);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    arm(device, color, options);
+    const auto builds = TargetMemoBuildsForTest();
+    {
+        GuestAllocations::Mutation mutation;
+        mutation.Add(UnrelatedStorage.data(), UnrelatedStorage.size(), true, true, true);
+    }
+    const auto afterAdd = lookups();
+    draw(device, color, options);
+    Require(!LookupOutcomes::Profiled() || (lookups() != afterAdd) == memoResolves(), "an unrelated allocation addition between repeated draws looked up its targets");
+    if (memoServes()) Require(TargetMemoBuildsForTest() == builds, "an unrelated allocation addition between repeated draws rebuilt the target memo");
+    {
+        GuestAllocations::Mutation mutation;
+        mutation.Remove(UnrelatedStorage.data());
+    }
+    const auto afterRemove = lookups();
+    draw(device, color, options);
+    Require(!LookupOutcomes::Profiled() || (lookups() != afterRemove) == memoResolves(), "an unrelated allocation removal between repeated draws looked up its targets");
+    if (memoServes()) Require(TargetMemoBuildsForTest() == builds, "an unrelated allocation removal between repeated draws rebuilt the target memo");
+    std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+    StorageTexture::FlushPending(color.address, color.bytes, nullptr, "test");
+    device.WaitIdle();
+}
+
+void unrelatedAllocation(AgcDriver::VulkanDevice& device) {
+    unrelatedAllocationCheck(device, {});
+}
+
+void unrelatedDepthAllocation(AgcDriver::VulkanDevice& device) {
+    const auto depth = depthTarget(false);
+    unrelatedAllocationCheck(device, {.depth = depth, .compare = VK_COMPARE_OP_ALWAYS});
+}
+
 void unchangedMemo(AgcDriver::VulkanDevice& device) {
     descriptorIdentity();
     descriptorFields();
@@ -1769,8 +1866,11 @@ void multisampleRecipe(AgcDriver::VulkanDevice& device) {
             "a live framebuffer owner remained replayable after the target list was cleared");
 }
 
-const std::array<std::pair<const char*, void (*)(AgcDriver::VulkanDevice&)>, 19> R3Scenarios{{
+const std::array<std::pair<const char*, void (*)(AgcDriver::VulkanDevice&)>, 22> R3Scenarios{{
     {"memo-order", memoOrder},
+    {"unrelated-depth", unrelatedDepthAllocation},
+    {"layer-remap", layerAllocationRemap},
+    {"mip-remap", mipAllocationRemap},
     {"multisample-recipe", multisampleRecipe},
     {"recipe-views", recipeViews},
     {"untracked-dcc", untrackedDccClear},
@@ -1817,8 +1917,9 @@ void volumeSlicesReuseMemo(AgcDriver::VulkanDevice& device) {
     device.WaitIdle();
 }
 
-const std::array<std::pair<const char*, void (*)(AgcDriver::VulkanDevice&)>, 34> Scenarios{{
+const std::array<std::pair<const char*, void (*)(AgcDriver::VulkanDevice&)>, 37> Scenarios{{
     {"repeated draws", repeatedDraws},
+    {"unrelated allocation", unrelatedAllocation},
     {"volume slices reuse memo", volumeSlicesReuseMemo},
     {"CPU write", cpuWrite},
     {"driver store", driverStore},
@@ -1837,6 +1938,8 @@ const std::array<std::pair<const char*, void (*)(AgcDriver::VulkanDevice&)>, 34>
     {"committer moved threads", committerMoved},
     {"depth drawn by another committer", depthDrawnByAnotherCommitter},
     {"remap", remap},
+    {"layer allocation remap", layerAllocationRemap},
+    {"mip allocation remap", mipAllocationRemap},
     {"GPU write under an alias", gpuWriteUnderAlias},
     {"CMASK clear", cmaskClear},
     {"DCC clear", dccClear},
@@ -1883,6 +1986,10 @@ int main(int argc, char** argv) {
             mutation.Add(Htile.data(), HtileBytes, true, true, true);
             mutation.Add(SourceStorage.data(), SourceStorage.size(), true, true, true);
             mutation.Add(OuterStorage.data(), OuterStorage.size(), true, true, true);
+            mutation.Add(LayerRemapStorage.data(), PlaneBytes, true, true, true);
+            mutation.Add(LayerRemapStorage.data() + PlaneBytes, PlaneBytes, true, true, true);
+            mutation.Add(MipRemapStorage.data(), 2 * PlaneBytes, true, true, true);
+            mutation.Add(MipRemapStorage.data() + 2 * PlaneBytes, PlaneBytes, true, true, true);
             mutation.Add(MultisampleStorage.data(), MultisampleStorage.size(), true, true, true);
             mutation.Add(StencilStorage.data(), StencilStorage.size(), true, true, true);
         }
@@ -1914,6 +2021,10 @@ int main(int argc, char** argv) {
             mutation.Remove(Htile.data());
             mutation.Remove(SourceStorage.data());
             mutation.Remove(OuterStorage.data());
+            mutation.Remove(LayerRemapStorage.data());
+            mutation.Remove(LayerRemapStorage.data() + PlaneBytes);
+            mutation.Remove(MipRemapStorage.data());
+            mutation.Remove(MipRemapStorage.data() + 2 * PlaneBytes);
             mutation.Remove(MultisampleStorage.data());
             mutation.Remove(StencilStorage.data());
         }

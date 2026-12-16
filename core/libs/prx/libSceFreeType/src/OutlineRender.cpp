@@ -130,7 +130,7 @@ bool IsExecutableAddress(const void* address) {
         "FT_Outline_Render::IsExecutableAddress");
     return mapping && mapping->executable;
 #else
-    NotImplemented_nid_no_patch("FT_Outline_Render::IsExecutableAddress");
+    return false;
 #endif
 }
 

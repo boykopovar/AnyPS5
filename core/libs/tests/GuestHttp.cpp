@@ -486,8 +486,6 @@ static int CheckUriLocales() {
 }
 
 int main(int argc, char** argv) {
-    if (argc == 2 && std::strcmp(argv[1], "--uri-locale") == 0) return CheckUriLocales();
-    Require(argc == 1);
     const std::uint64_t processSize = processParameters.size();
     const std::uint32_t processMagic = 0x4942524f;
     std::uint32_t sdkVersion = 0x1000000;
@@ -495,9 +493,22 @@ int main(int argc, char** argv) {
     std::memcpy(processParameters.data() + 8, &processMagic, sizeof(processMagic));
     std::memcpy(processParameters.data() + 16, &sdkVersion, sizeof(sdkVersion));
     Require(ProcessParametersFixture::Install(processParameters.data(), processParameters.size()));
+    if (argc == 2 && std::strcmp(argv[1], "--uri-locale") == 0) return CheckUriLocales();
+    Require(argc == 1);
     CheckCaList();
-    for (const std::uint32_t version : {0u, 0xffffffu, 0x1000000u}) {
+    for (const std::uint32_t version : {0u, 0x00990000u, 0xffffffu, 0x1000000u, 0x13420001u}) {
         std::memcpy(processParameters.data() + 16, &version, sizeof(version));
+        char escaped[5] = {'x', 'x', 'x', 'x', 'x'};
+        std::size_t size = 0;
+        const bool legacy = version < 0x1000000;
+        Require(sceHttpUriEscape(nullptr, &size, 0, "~") == 0 && size == (legacy ? 4 : 2));
+        Require(sceHttpUriEscape(nullptr, &size, 0, "*") == 0 && size == (legacy ? 2 : 4));
+        Require(sceHttpUriEscape(escaped, nullptr, sizeof(escaped), "~*") == 0);
+        Require(std::memcmp(escaped, legacy ? "%7E*" : "~%2A", sizeof(escaped)) == 0);
+        char partial[] = "xxx";
+        size = 77;
+        Require(sceHttpUriEscape(partial, &size, 2, "*~") == static_cast<int>(0x80431022) && size == 77);
+        Require(Equal(partial, legacy ? "*xx" : "xxx"));
         for (unsigned value = 1; value < 256; ++value) {
             if (value == '%') continue;
             const char input[]{static_cast<char>(value), 0};
@@ -514,14 +525,13 @@ int main(int argc, char** argv) {
     int callbackCount = 0;
     const auto request = sceHttpCreateRequest2(1, "GET", "/", 0);
     Require(sceHttpSetRequestStatusCallback(request, RequestStatusCallback, &callbackCount) == 0);
-    Require(sceHttpSendRequest(request, nullptr, 0) == static_cast<int>(0x80431063u));
+    Require(sceHttpSendRequest(request, nullptr, 0) == static_cast<int>(0x80431001u));
     Require(callbackCount == 0);
     Require(sceHttpSetRequestStatusCallback(request, nullptr, nullptr) == 0);
     Require(sceHttpSetRequestStatusCallback(-1, RequestStatusCallback, &callbackCount) == static_cast<int>(0x80431100u));
     constexpr int outOfMemory = static_cast<int>(0x80431022);
     constexpr int invalidValue = static_cast<int>(0x804311FE);
     constexpr int invalidUrl = static_cast<int>(0x80433060);
-    constexpr int network = static_cast<int>(0x80431063);
     constexpr std::uint32_t buildAll = 0xFF;
 
     const char* url = "https://user:secret@example.com:8443/a/./b/../c?x=1&y=2#top";
@@ -807,6 +817,13 @@ int main(int argc, char** argv) {
     Require(sceHttpGetConnectionStat(conn, &connStat) == 0);
     Require(connStat.words[0] == 0 && connStat.words[1] == 0 && connStat.words[2] == 0 && connStat.words[3] == 0);
     Require(sceHttpGetConnectionStat(conn, nullptr) == invalidValue);
+    const int liveRequest = sceHttpCreateRequest2(conn, "GET", "/", 0);
+    Require(liveRequest > 0);
+    Require(sceHttpSetRequestStatusCallback(liveRequest, RequestStatusCallback, &callbackCount) == 0);
+    Require(sceHttpSendRequest(liveRequest, nullptr, 0) == static_cast<int>(0x80431063u));
+    Require(callbackCount == 0);
+    Require(sceHttpDeleteRequest(liveRequest) == 0);
+    Require(sceHttpSendRequest(liveRequest, nullptr, 0) == invalidId);
     Require(sceHttpDeleteConnection(conn) == 0);
     Require(sceHttpGetConnectionStat(conn, &connStat) == invalidId);
     Require(sceHttpDeleteTemplate(tmpl) == 0);
@@ -903,31 +920,32 @@ int main(int argc, char** argv) {
     Require(sceHttpTerm_nid_postfix(emptyPoolContext) == 0);
 
     char data[16];
-    Require(sceHttpReadData(1, data, sizeof(data)) == network);
+    Require(sceHttpReadData(1, data, sizeof(data)) == beforeInit);
 
     Require(sceHttpCreateRequest2(1, "GET", "/", 0) > 0);
     Require(sceHttpSetInflateGZIPEnabled(1, 0) == 0);
     Require(sceHttpSetInflateGZIPEnabled(1, 1) == 0);
     Require(sceHttpSetInflateGZIPEnabled(1, 2) == invalidValue);
     Require(sceHttpSetInflateGZIPEnabled(1, -1) == invalidValue);
-    Require(sceHttpsEnableOption(1, 0) == 0);
-    Require(sceHttpsLoadCert(1, 0, nullptr, nullptr, nullptr) == 0);
-    Require(sceHttpsUnloadCert(1) == 0);
-    Require(sceHttpSetResponseHeaderMaxSize(1, 8192) == 0);
-    Require(sceHttpSetRecvBlockSize(1, 0x4000) == 0);
-    Require(sceHttpRedirectCacheFlush(1) == 0);
+    Require(sceHttpsEnableOption(1, 0) == beforeInit);
+    Require(sceHttpsLoadCert(1, 0, nullptr, nullptr, nullptr) == beforeInit);
+    Require(sceHttpsUnloadCert(1) == beforeInit);
+    Require(sceHttpSetResponseHeaderMaxSize(1, 8192) == beforeInit);
+    Require(sceHttpSetRecvBlockSize(1, 0x4000) == beforeInit);
+    Require(sceHttpRedirectCacheFlush(1) == beforeInit);
     int authUserArg = 0;
-    Require(sceHttpSetAuthInfoCallback(1, AuthInfo, &authUserArg) == 0);
-    Require(sceHttpReadData(1, data, sizeof(data)) == network);
+    Require(sceHttpSetAuthInfoCallback(1, AuthInfo, &authUserArg) == beforeInit);
+    Require(sceHttpReadData(1, nullptr, sizeof(data)) == beforeInit);
     int httpErrno = -1;
     Require(sceHttpGetLastErrno(1, &httpErrno) == 0);
     Require(httpErrno == 0);
     Require(sceHttpGetLastErrno(1, nullptr) == invalidValue);
-    Require(sceHttpsSetSslVersion(1, 0) == 0);
-    Require(sceHttpSetRedirectCallback(1, nullptr, nullptr) == 0);
-    Require(sceHttpSetCookieRecvCallback(1, nullptr, nullptr) == 0);
-    Require(sceHttpSetCookieSendCallback(1, nullptr, nullptr) == 0);
-    Require(sceHttpAddQuery(1, "a=b") == 0);
+    Require(sceHttpsSetSslVersion(1, 0) == beforeInit);
+    Require(sceHttpSetRedirectCallback(1, nullptr, nullptr) == beforeInit);
+    Require(sceHttpSetCookieRecvCallback(1, nullptr, nullptr) == beforeInit);
+    Require(sceHttpSetCookieSendCallback(1, nullptr, nullptr) == beforeInit);
+    Require(sceHttpAddQuery(1, "a=b") == invalidId);
+    Require(sceHttpAddQuery(1, nullptr) == invalidValue);
     int sslError = -1;
     std::uint32_t sslDetail = 0xFFFFFFFFu;
     Require(sceHttpsGetSslError(1, &sslError, &sslDetail) == 0);
