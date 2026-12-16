@@ -2,6 +2,7 @@
 
 #include "prx/libSceLibreSsl3/include/Api.hpp"
 #include "prx/libSceLibreSsl/include/Api.hpp"
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -17,6 +18,7 @@ int ObjectNid(const LibreSslAsn1Object* object);
 int ShortNameNid(const char* name);
 int LongNameNid(const char* name);
 bool CopyRegisteredObjectEncoding(std::string_view name, bool longName, std::vector<unsigned char>& output);
+bool CopyRegisteredObjectName(const LibreSslAsn1Object* object, std::string& output);
 Asn1Object_nid_no_patch* DuplicateRegisteredObject(int nid);
 int CompareObjects(const LibreSslAsn1Object* first, const LibreSslAsn1Object* second);
 

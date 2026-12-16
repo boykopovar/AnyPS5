@@ -408,6 +408,18 @@ bool CopyRegisteredObjectEncoding(std::string_view name, bool longName, std::vec
     return true;
 }
 
+bool CopyRegisteredObjectName(const LibreSslAsn1Object* object, std::string& output) {
+    if (!object || object->nid < ObjectCount || object->length <= 0 || !object->data) return false;
+    ObjectRegistry& registry = Registry();
+    std::lock_guard lock(registry.mutex);
+    const LibreSslAsn1Object* found = LookupAddedByNid(registry.objects, object->nid);
+    if (!found || CompareObjects(found, object) != 0) return false;
+    const char* name = found->longName ? found->longName : found->shortName;
+    if (!name || *name == '\0') return false;
+    output = name;
+    return true;
+}
+
 Asn1Object_nid_no_patch* DuplicateRegisteredObject(int nid) {
     if (nid < ObjectCount) return nullptr;
     std::string shortName;

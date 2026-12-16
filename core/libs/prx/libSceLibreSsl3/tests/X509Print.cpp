@@ -56,10 +56,17 @@ void InitializeHeap() {
 
 std::string printed;
 int writesBeforeFailure = -1;
+const char* shortWriteMatch = nullptr;
 
 int APS5_VABI Write(LibreSsl::Bio*, const char* data, int size) {
     if (writesBeforeFailure == 0) return -1;
     if (writesBeforeFailure > 0) --writesBeforeFailure;
+    if (shortWriteMatch && size > 1 &&
+        size == static_cast<int>(std::strlen(shortWriteMatch)) &&
+        std::memcmp(data, shortWriteMatch, static_cast<std::size_t>(size)) == 0) {
+        printed.append(data, 1);
+        return 1;
+    }
     printed.append(data, static_cast<std::size_t>(size));
     return size;
 }
@@ -302,6 +309,12 @@ void CheckPrintExDynamicExtensionHeading() {
     const int moduleNid = OBJ_create_nid_disambig1_nid_postfix(
         "1.3.6.1.4.1.99999.1", "aps5-mod-ext", "AnyPS5 Module Extension");
     Require(moduleNid >= 1056, "module OBJ_create assigns dynamic NID");
+    const int shortOnlyNid = OBJ_create_nid_disambig1_nid_postfix(
+        "1.3.6.1.4.1.99999.2", "aps5-mod-short", nullptr);
+    Require(shortOnlyNid == moduleNid + 1, "short-name-only OBJ_create assigns next dynamic NID");
+    const int namelessNid = OBJ_create_nid_disambig1_nid_postfix(
+        "1.3.6.1.4.1.99999.3", nullptr, nullptr);
+    Require(namelessNid == shortOnlyNid + 1, "nameless OBJ_create assigns next dynamic NID");
 
     int parentNid = 0;
     for (int index = 1; index < moduleNid; ++index) {
@@ -315,43 +328,81 @@ void CheckPrintExDynamicExtensionHeading() {
         }
     }
     Require(parentNid == moduleNid, "module and parent OIDs share numeric dynamic NID");
-    const char* const moduleShort = OBJ_nid2sn_nid_disambig1_nid_postfix(moduleNid);
-    const char* const parentShort = OBJ_nid2sn_nid_postfix(parentNid);
-    Require(moduleShort != nullptr && std::strcmp(moduleShort, "aps5-mod-ext") == 0, "module short name matches");
-    Require(parentShort != nullptr && std::strcmp(parentShort, "aps5-par-ext") == 0, "parent short name matches");
+    const int parentShortNid = OBJ_create_nid_postfix(
+        "1.3.6.1.4.1.99998.1000", "aps5-par-short", "AnyPS5 Parent Short");
+    Require(parentShortNid == shortOnlyNid, "parent OID shares short-only dynamic NID");
+    const int parentNamelessNid = OBJ_create_nid_postfix(
+        "1.3.6.1.4.1.99998.1001", "aps5-par-nameless", "AnyPS5 Parent Nameless");
+    Require(parentNamelessNid == namelessNid, "parent OID shares nameless dynamic NID");
+    {
+        const char* const moduleShort = OBJ_nid2sn_nid_disambig1_nid_postfix(moduleNid);
+        const char* const parentShort = OBJ_nid2sn_nid_postfix(parentNid);
+        Require(moduleShort != nullptr && std::strcmp(moduleShort, "aps5-mod-ext") == 0, "module short name matches");
+        Require(parentShort != nullptr && std::strcmp(parentShort, "aps5-par-ext") == 0, "parent short name matches");
+    }
 
     Certificate fixture = MakeCertificate();
     fixture.Wire();
     fixture.issuerStack.numAlloc = 1;
     fixture.subjectStack.numAlloc = 2;
 
-    LibreSsl3X509Extension* const staticExtension =
-        X509V3_EXT_conf_nid_nid_postfix(nullptr, nullptr, 366, "critical,DER:de:ad:be:ef");
-    Require(staticExtension != nullptr, "static OCSP Nonce extension builds");
-    Require(X509_add_ext_nid_postfix(&fixture.certificate, staticExtension, -1) == 1, "static extension attaches");
-    X509_EXTENSION_free_nid_postfix(staticExtension);
-
-    LibreSsl3X509Extension* const dynamicExtension =
-        X509V3_EXT_conf_nid_nid_postfix(nullptr, nullptr, moduleNid, "DER:61:62:63");
-    Require(dynamicExtension != nullptr, "dynamic module extension builds");
-    Require(X509_add_ext_nid_postfix(&fixture.certificate, dynamicExtension, -1) == 1, "dynamic extension attaches");
-    X509_EXTENSION_free_nid_postfix(dynamicExtension);
+    const auto attachExtension = [&](int nid, const char* value, const char* label) {
+        LibreSsl3X509Extension* const extension = X509V3_EXT_conf_nid_nid_postfix(nullptr, nullptr, nid, value);
+        Require(extension != nullptr, label);
+        Require(X509_add_ext_nid_postfix(&fixture.certificate, extension, -1) == 1, label);
+        X509_EXTENSION_free_nid_postfix(extension);
+    };
+    attachExtension(366, "critical,DER:de:ad:be:ef", "static OCSP Nonce extension builds and attaches");
+    attachExtension(moduleNid, "DER:61:62:63", "dynamic module extension builds and attaches");
+    attachExtension(shortOnlyNid, "DER:64:65:66", "short-name-only dynamic extension builds and attaches");
+    attachExtension(namelessNid, "DER:67:68:69", "nameless dynamic extension builds and attaches");
 
     constexpr std::uint64_t NoPubkeyFlag = 1ULL << 7;
     Output output;
     printed.clear();
     Require(X509_print_ex_nid_disambig1_nid_postfix(&output.bio, &fixture.certificate, 0, NoPubkeyFlag) == 1,
-        "X509_print_ex prints certificate with dynamic module extension");
+        "X509_print_ex prints certificate with dynamic module extensions");
     const std::string expected = std::string(Header) + VersionLine + SerialLine + Body +
         "        X509v3 extensions:\n"
         "            OCSP Nonce: critical\n"
         "                DEADBEEF\n"
-        "            1.3.6.1.4.1.99999.1: \n"
-        "                abc\n" +
+        "            AnyPS5 Module Extension: \n"
+        "                abc\n"
+        "            aps5-mod-short: \n"
+        "                def\n"
+        "            1.3.6.1.4.1.99999.3: \n"
+        "                ghi\n" +
         DumpBlock;
-    Require(printed == expected, "dynamic extension heading uses module OID encoding");
-    Require(printed.find("AnyPS5 Parent Extension") == std::string::npos, "parent long name is not printed");
-    Require(printed.find("aps5-par-ext") == std::string::npos, "parent short name is not printed");
+    Require(printed == expected, "dynamic extension headings print module long name, short name, and numeric OID");
+    Require(printed.find("AnyPS5 Parent") == std::string::npos, "parent long names are not printed");
+    Require(printed.find("aps5-par-") == std::string::npos, "parent short names are not printed");
+
+    shortWriteMatch = "AnyPS5 Module Extension";
+    printed.clear();
+    Require(X509_print_ex_nid_disambig1_nid_postfix(&output.bio, &fixture.certificate, 0, NoPubkeyFlag) == 0,
+        "short write on dynamic extension heading fails");
+    shortWriteMatch = nullptr;
+
+    OBJ_cleanup_nid_disambig1_nid_postfix();
+    printed.clear();
+    Require(X509_print_ex_nid_disambig1_nid_postfix(&output.bio, &fixture.certificate, 0, NoPubkeyFlag) == 1,
+        "X509_print_ex prints owned extension copies after module OBJ_cleanup");
+    const std::string expectedAfterCleanup = std::string(Header) + VersionLine + SerialLine + Body +
+        "        X509v3 extensions:\n"
+        "            OCSP Nonce: critical\n"
+        "                DEADBEEF\n"
+        "            1.3.6.1.4.1.99999.1: \n"
+        "                abc\n"
+        "            1.3.6.1.4.1.99999.2: \n"
+        "                def\n"
+        "            1.3.6.1.4.1.99999.3: \n"
+        "                ghi\n" +
+        DumpBlock;
+    Require(printed == expectedAfterCleanup, "cleaned dynamic extensions fall back to numeric OIDs");
+    Require(printed.find("AnyPS5 Module Extension") == std::string::npos, "cleaned module long name is not printed");
+    Require(printed.find("aps5-mod-") == std::string::npos, "cleaned module short names are not printed");
+    Require(printed.find("AnyPS5 Parent") == std::string::npos, "parent long names remain excluded after cleanup");
+    Require(printed.find("aps5-par-") == std::string::npos, "parent short names remain excluded after cleanup");
 
     auto* const stack = reinterpret_cast<LibreSslStack*>(const_cast<LibreSsl3Stack*>(fixture.info.extensions));
     for (int index = 0; index < stack->num; ++index)
@@ -359,7 +410,6 @@ void CheckPrintExDynamicExtensionHeading() {
     sk_free_nid_postfix(stack);
     fixture.info.extensions = nullptr;
 
-    OBJ_cleanup_nid_disambig1_nid_postfix();
     OBJ_cleanup_nid_postfix();
     ERR_clear_error_nid_postfix();
     Require(liveBlocks == 0, "dynamic extension test releases all guest allocations");
