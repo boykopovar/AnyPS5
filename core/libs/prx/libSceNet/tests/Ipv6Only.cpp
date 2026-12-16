@@ -1,6 +1,7 @@
 #include "prx/libkernel/libkernel.hpp"
 #include "prx/libSceNet/libSceNet.hpp"
 #include "SceTypes.hpp"
+#include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include <algorithm>
 #include <array>
@@ -9,6 +10,8 @@
 #include <cstring>
 #include <limits>
 #include <source_location>
+#include <stdexcept>
+#include <string>
 
 static void Require(bool value, std::source_location location = std::source_location::current()) {
     if (value) return;
@@ -182,7 +185,43 @@ static void ExerciseGuestOutputs() {
     Require(sceKernelReleaseDirectMemory(physical, bytes) == 0);
 }
 
+static void RequireNetConfigAddArpNotImplemented(const NetEtherAddr* etherAddress, const std::uint32_t* address) {
+    const auto before = NotImplementedCalls_nid_no_patch();
+    *sceNetErrnoLoc() = 1234;
+    bool threw = false;
+    std::string what;
+    try {
+        (void)sceNetConfigAddArp(etherAddress, address);
+    } catch (const std::runtime_error& error) {
+        threw = true;
+        what = error.what();
+    }
+    Require(threw);
+    Require(what == "sceNetConfigAddArp not implemented");
+    Require(NotImplementedCalls_nid_no_patch() == before + 1);
+    Require(*sceNetErrnoLoc() == 1234);
+}
+
+static void ExerciseNetConfigAddArp() {
+    const NetEtherAddr sampleMac{{0x00, 0x11, 0x22, 0x33, 0x44, 0x55}};
+    const std::uint32_t sampleAddress = 0x0100a8c0u;
+    RequireNetConfigAddArpNotImplemented(&sampleMac, &sampleAddress);
+
+    const NetEtherAddr zeroMac{};
+    const std::uint32_t zeroAddress = 0u;
+    RequireNetConfigAddArpNotImplemented(&zeroMac, &zeroAddress);
+
+    const NetEtherAddr broadcastMac{{0xff, 0xff, 0xff, 0xff, 0xff, 0xff}};
+    const std::uint32_t broadcastAddress = std::numeric_limits<std::uint32_t>::max();
+    RequireNetConfigAddArpNotImplemented(&broadcastMac, &broadcastAddress);
+
+    RequireNetConfigAddArpNotImplemented(nullptr, &sampleAddress);
+    RequireNetConfigAddArpNotImplemented(&sampleMac, nullptr);
+    RequireNetConfigAddArpNotImplemented(nullptr, nullptr);
+}
+
 int main() {
+    ExerciseNetConfigAddArp();
     for (const int type : {1, 2}) {
         const int descriptor = sceNetSocket("ipv6-only", 28, type, 0);
         if (descriptor < 0 && (*sceNetErrnoLoc() == 43 || *sceNetErrnoLoc() == 47)) return 77;
