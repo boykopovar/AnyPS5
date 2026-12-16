@@ -339,6 +339,21 @@ with this syntax checker.
 `tools/compile_database_inventory.py` reads a saved compilation database and prints JSON that groups its records by source directory and file, with the number of variants of each file. Each database entry counts as one variant, including identical commands.
 The JSON keeps each entry's `arguments` or `command` and its `output` field when present. It does not invoke a compiler or a build tool.
 
+To add compile timings, pass the saved Ninja log and the original directory where Ninja ran. For example,
+if Ninja ran in `/original/build` and the two files have since been copied to the current directory, run:
+
+```sh
+python tools/compile_database_inventory.py compile_commands.json --ninja-log .ninja_log --ninja-build-dir /original/build
+```
+
+Relative log outputs resolve from that directory. Relative compilation outputs resolve from each entry's
+`directory`. A matching record gets `ninja_duration_ms` from the last log entry for that output. Check
+`entries_without_output` under `ninja_timings` first. An entry without an explicit `output` gets no timing,
+even if its command contains `-o`. Such entries are excluded from `compile_outputs`, so matching all known
+outputs can still leave gaps. Compare `matched_compile_outputs` with `compile_outputs` for the remaining entries.
+`summed_compile_duration_ms` counts each matched output once. Parallel commands can overlap, so the sum
+can exceed the elapsed build time.
+
 ## Pinned frame replay comparisons
 
 `python tools/frame_replay_compare.py run recipe.json --output replay-results` runs two explicitly supplied Windows or Linux replay runtimes against one capture. The output directory must not exist or overlap an input. Each runtime directory must contain its replay executable, capture-filter executable and project libraries, with ordinary files rather than symlinks, junctions or hardlinks. Keep library search directories inside that runtime. Paths in the recipe resolve relative to the recipe file; tool and library paths inside a runtime use forward slashes.

@@ -102,6 +102,8 @@ def read_log(lines):
         text = line.rstrip("\r\n")
         if PROFILE_OUTPUT_LOSS.search(text):
             raise ValueError(f"line {line_number}: profiling output dropped chunks; A/B phase boundaries and measurements may be incomplete")
+        if not text.startswith(("[ab]", "[present]", "[gputime]", "[draw]", "[syncwait]")):
+            continue
         if text.startswith("[ab] in-run A/B:"):
             if config is not None or phases:
                 raise ValueError("multiple A/B runs in one log; split the captures before comparing phases")
