@@ -1808,13 +1808,10 @@ std::shared_ptr<const ShaderRecompiler::SourceHandle> PrepareAtUse(const ShaderS
                 job->done.notify_all();
             });
         } catch (...) {
-            const auto failure = std::current_exception();
             {
-                std::lock_guard jobLock(job->mutex);
-                if (!job->finished) {
-                    job->failure = failure;
-                    job->finished = true;
-                }
+                std::lock_guard lock(job->mutex);
+                job->failure = std::current_exception();
+                job->finished = true;
             }
             job->done.notify_all();
             {
@@ -2814,9 +2811,8 @@ void LogRegistrationPrepareDeferred() {
 
 void PrepareRegisteredInBackground(std::shared_ptr<const ShaderSnapshot> snapshot, std::shared_ptr<RegisteredPreparation> plan) {
     const auto* preparedKey = snapshot->prepared.get();
-    auto& prepared = *snapshot->prepared;
     try {
-        SubmitRegistrationPreparation([snapshot = std::move(snapshot), plan = std::move(plan)] {
+        SubmitRegistrationPreparation([snapshot, plan = std::move(plan)] {
             PerformanceContext timingContext(FrameTiming::Preparation());
             std::vector<PreparedShaders::Entry> entries;
             std::exception_ptr failure;
@@ -2843,13 +2839,12 @@ void PrepareRegisteredInBackground(std::shared_ptr<const ShaderSnapshot> snapsho
             prepared.settled.notify_all();
         }, preparedKey);
     } catch (...) {
-        const auto failure = std::current_exception();
         {
-            std::lock_guard lock(prepared.mutex);
-            if (prepared.failure == nullptr) prepared.failure = failure;
-            prepared.pending = false;
+            std::lock_guard lock(snapshot->prepared->mutex);
+            snapshot->prepared->failure = std::current_exception();
+            snapshot->prepared->pending = false;
         }
-        prepared.settled.notify_all();
+        snapshot->prepared->settled.notify_all();
         throw;
     }
 }

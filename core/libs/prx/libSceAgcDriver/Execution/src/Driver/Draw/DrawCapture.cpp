@@ -154,13 +154,10 @@ std::shared_ptr<const ShaderRecompiler::RecompileResult> MaterializeInBackground
                 }
             });
         } catch (...) {
-            const auto failure = std::current_exception();
             {
-                std::lock_guard jobLock(job->mutex);
-                if (!job->finished) {
-                    job->failure = failure;
-                    job->finished = true;
-                }
+                std::lock_guard lock(job->mutex);
+                job->failure = std::current_exception();
+                job->finished = true;
             }
             {
                 std::lock_guard lock(pending.mutex);

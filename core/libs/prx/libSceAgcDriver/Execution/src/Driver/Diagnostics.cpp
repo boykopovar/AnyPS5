@@ -223,7 +223,6 @@ DroppedDispatches& droppedDispatches() {
 }
 
 std::atomic<bool> preparationClosed{false};
-std::atomic<bool> backgroundWaitersReleased{false};
 
 }
 
@@ -240,7 +239,6 @@ bool AwaitBackgroundJob(std::mutex& mutex, const bool& finished, bool& waited, b
     {
         std::lock_guard lock(mutex);
         if (finished == expected) return true;
-        if (BackgroundWaitersReleased()) return false;
         if (!HostThreadSlot<bool, BackgroundWaitTag>::Get()) return false;
         const auto wait = AsyncDispatchWait();
         if (!wait) waitForJob = true;
@@ -254,7 +252,7 @@ bool AwaitBackgroundJob(std::mutex& mutex, const bool& finished, bool& waited, b
             {
                 std::lock_guard lock(mutex);
                 if (finished == expected) return true;
-                if (BackgroundWaitersReleased() || PreparationClosed()) return false;
+                if (PreparationClosed()) return false;
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
@@ -264,14 +262,12 @@ bool AwaitBackgroundJob(std::mutex& mutex, const bool& finished, bool& waited, b
     const auto start = std::chrono::steady_clock::now();
     const auto deadline = start + allowed;
     bool done = false;
-    bool released = false;
     while (true) {
         {
             std::lock_guard lock(mutex);
             done = finished == expected;
-            released = BackgroundWaitersReleased();
         }
-        if (done || released || std::chrono::steady_clock::now() >= deadline) break;
+        if (done || std::chrono::steady_clock::now() >= deadline) break;
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
     spendBackgroundWait(std::chrono::steady_clock::now() - start);
@@ -284,14 +280,6 @@ void MarkPreparationClosed() {
 
 bool PreparationClosed() {
     return preparationClosed.load(std::memory_order_acquire);
-}
-
-void ReleaseBackgroundWaiters() {
-    backgroundWaitersReleased.store(true, std::memory_order_release);
-}
-
-bool BackgroundWaitersReleased() {
-    return backgroundWaitersReleased.load(std::memory_order_acquire);
 }
 
 void NoteDispatchDropped(std::uint64_t address) {
