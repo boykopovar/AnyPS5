@@ -11,7 +11,7 @@ import os
 import re
 import sys
 import zlib
-from io import BufferedReader, TextIOWrapper
+from io import BufferedReader, StringIO, TextIOWrapper
 from pathlib import Path
 
 from performance_compare import CONTEXT, OPTIONAL_INTEGERS, OPTIONAL_STRINGS, unique_json_object
@@ -337,21 +337,22 @@ def _iter_summary_records(path, label=None, max_bytes=None):
                     remaining -= len(raw)
                     if remaining < 0:
                         raise ValueError(f"{display}: summary exceeds {max_bytes} bytes")
-                number += 1
                 line = raw if remaining is None else raw.decode("utf-8-sig" if number == 1 else "utf-8")
-                if not line.strip():
-                    continue
-                try:
-                    record = json.loads(line, object_pairs_hook=unique_json_object)
-                except json.JSONDecodeError as error:
-                    raise ValueError(f"{display}:{number}: invalid JSON: {error.msg}") from error
-                except RecursionError as error:
-                    raise ValueError(f"{display}:{number}: JSON nesting is too deep") from error
-                except ValueError as error:
-                    raise ValueError(f"{display}:{number}: {error}") from error
-                if not isinstance(record, dict):
-                    raise ValueError(f"{display}:{number}: summary record must be an object")
-                yield number, record
+                for line in StringIO(line, newline=None) if "\r" in line else (line,):
+                    number += 1
+                    if not line.strip():
+                        continue
+                    try:
+                        record = json.loads(line, object_pairs_hook=unique_json_object)
+                    except json.JSONDecodeError as error:
+                        raise ValueError(f"{display}:{number}: invalid JSON: {error.msg}") from error
+                    except RecursionError as error:
+                        raise ValueError(f"{display}:{number}: JSON nesting is too deep") from error
+                    except ValueError as error:
+                        raise ValueError(f"{display}:{number}: {error}") from error
+                    if not isinstance(record, dict):
+                        raise ValueError(f"{display}:{number}: summary record must be an object")
+                    yield number, record
     except UnicodeDecodeError as error:
         raise ValueError(f"{display}: {error}") from error
 

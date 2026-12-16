@@ -163,6 +163,8 @@ class Window:
         self.status.set("Copied JSON")
 
     def copy_row(self, function=False):
+        if self.tabs.index("current") not in (1, 2, 3):
+            return
         rows = self.selection()
         if rows:
             self.copy([x.get("evidence", {}).get("name", x.get("subject", x.get("name"))) for x in rows] if function else rows)
@@ -284,7 +286,11 @@ class Window:
             self.status.set("Operation in progress. Cancel or wait for completion.")
             return
         self.operation = "guide-section" if command == "analyze" and "--section" in args else command
-        self.source = (args[0], list(args[1:])) if command == "analyze" else None
+        self.source = (args[0], [arg for arg in args[1:] if arg != "--full"]) if command == "analyze" else None
+        if self.operation == "analyze":
+            self.step.set("")
+            self.step.configure(values=[])
+            self.display(self.guide, {})
         if self.operation == "analyze" and not getattr(self, "automatic", False):
             self.analyzed = None
             self.report = {}
@@ -316,8 +322,12 @@ class Window:
             out, err = self.child.communicate()
         except (OSError, ValueError) as error:
             try:
-                self.child.kill()
-                self.child.wait(timeout=2)
+                if getattr(self, "operation", None) == "capture":
+                    self.signal.touch()
+                    self.child.wait(timeout=6)
+                else:
+                    self.child.kill()
+                    self.child.wait(timeout=2)
             except (OSError, subprocess.TimeoutExpired) as cleanup:
                 error = f"{error}. Check process {self.child.pid}: {cleanup}"
             self.inbox.put({"status": "error", "errors": [str(error)]})
@@ -355,17 +365,22 @@ class Window:
             self.evidence_rows = []
             self.display(self.details, data)
             self.tabs.select(2)
-        elif self.operation in ("guide", "readiness"):
-            if self.operation == "guide":
-                sections = list(dict.fromkeys(step[3] for flow in data["workflows"].values()
-                                              for step in flow["steps"] if step[:3] == ["analyze", "INPUT", "--section"]
-                                              and step[3] in engine.SECTIONS))
-                self.step.configure(values=sections)
-                if sections:
-                    self.step.current(0)
-                data = {"investigations": [{"topic": topic, **{k: flow[k] for k in ("question", "check", "unavailable")}}
-                                           for topic, flow in data["workflows"].items()],
-                        "coverage_advice": data["coverage_advice"], "errors": data["errors"]}
+        elif self.operation == "readiness":
+            self.evidence_rows = []
+            self.display(self.details, data)
+            self.tabs.select(2)
+        elif self.operation == "guide":
+            sections = list(dict.fromkeys(step[3] for flow in data["workflows"].values()
+                                          for step in flow["steps"] if step[:3] == ["analyze", "INPUT", "--section"]
+                                          and step[3] in engine.SECTIONS))
+            self.step.configure(values=sections)
+            if sections:
+                self.step.current(0)
+            data = {"investigations": [{"topic": topic, **{k: flow[k] for k in ("question", "check", "unavailable")}}
+                                       for topic, flow in data["workflows"].items()],
+                    "coverage_advice": data["coverage_advice"], "errors": data["errors"],
+                    "status": data["status"], "errors_omitted": data["errors_omitted"],
+                    "advice_omitted": data["advice_omitted"]}
             self.display(self.guide, data)
             self.tabs.select(5)
         elif self.operation == "summary":

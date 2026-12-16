@@ -158,6 +158,10 @@ class DiagnosticsTests(unittest.TestCase):
         self.assertEqual(safe["omitted"], {"/items/0/values": 1, "/other": 1})
         self.assertEqual(safe["items"][0]["secret"], "[redacted]")
 
+        safe = engine.sanitize(engine.bounded({"/private/a": [1, 2], "/private/b": [3, 4, 5]}, 1))
+        self.assertEqual(safe["omitted"], {"/[redacted]": 1, "/redacted-" + engine.identifier("/private/b"): 2})
+        self.assertNotIn("private", json.dumps(safe))
+
     def test_missing_identity(self):
         before = dict(kind="log", artifact="before", findings=[])
         after = dict(kind="log", artifact="after", findings=[])
@@ -173,6 +177,13 @@ class DiagnosticsTests(unittest.TestCase):
         self.assertEqual(row["no_longer_observed_missing"],
                          [dict(library="lib!a", name="b", label="missing/lib!a!b")])
 
+        before["findings"] = []
+        after["findings"] = [dict(category="missing", subject="?!name", evidence=dict(library=x, name="name"))
+                             for x in ("?", None, "")]
+        row = engine.compare_captures(dict(artifacts=[before], errors=[], status="complete"),
+                                      dict(artifacts=[after], errors=[], status="complete"))["comparisons"][0]
+        self.assertEqual([item["library"] for item in row["new_missing"]], [None, "", "?"])
+
     def test_trace_limits(self):
         presents = [dict(name="present", ph="i", ts=i * 10, tid=1, args=dict(present=i)) for i in range(1500)]
         slices = [dict(name="work", ph="X", ts=0, dur=15000, tid=1) for _ in range(1500)]
@@ -185,6 +196,13 @@ class DiagnosticsTests(unittest.TestCase):
         self.assertEqual(result["artifacts"][0]["quality"]["events_lost"], 1500)
         self.trace.write_bytes(gzip.compress(json.dumps(presents[:2] + slices + [marker] * 1500).encode()))
         self.cli("analyze", self.trace, code=3)
+
+        early = dict(marker, ts=1)
+        self.trace.write_bytes(gzip.compress(json.dumps(presents[:2] + slices + [early] * 1500).encode()))
+        self.cli("analyze", self.trace, code=7)
+        late = [dict(slices[0], tid=i, ts=20000) for i in range(1500)]
+        self.trace.write_bytes(gzip.compress(json.dumps(presents + late).encode()))
+        self.cli("analyze", self.trace, "--full", code=3)
 
     def test_summary_companions(self):
         path = self.folder / "aps5-summary.jsonl"
@@ -205,6 +223,14 @@ class DiagnosticsTests(unittest.TestCase):
         item = result["artifacts"][0]
         self.assertIsNone(item["metadata"]["summary"])
         self.assertEqual(item["frames"]["window_ms"], 50)
+
+        path.write_text(json.dumps(dict(SUMMARY, trace_dropped=True)), encoding="utf8")
+        item = self.cli("analyze", self.trace, code=7)["artifacts"][0]
+        self.assertIn("Trace events dropped", item["quality"]["warnings"])
+        path.write_bytes(b'{}\r{}\r\n{}')
+        self.assertEqual(engine.digest.load_summary_lines(path, max_bytes=9), [{}, {}, {}])
+        with self.assertRaisesRegex(ValueError, "exceeds"):
+            engine.digest.load_summary_lines(path, max_bytes=8)
 
     def test_incomplete(self):
         marker = {"name": "trace buffer full", "ph": "i", "ts": 1500, "tid": 1, "args": {"events_lost": 8}}
@@ -306,6 +332,8 @@ class DiagnosticsTests(unittest.TestCase):
             options = diagnostics.arguments(["capture", "--exe", sys.executable, "--output", str(folder),
                                              "--timeout", "1", "--cancel-file", str(cancel)])
             stopped = threading.Event()
+            entered = threading.Event()
+            released = threading.Event()
             child = mock.Mock()
             child.poll.return_value = None
             child.terminate.side_effect = stopped.set
@@ -315,18 +343,22 @@ class DiagnosticsTests(unittest.TestCase):
                 return child
 
             def inspect(*args, **kwargs):
+                entered.set()
                 if mode == "cancel":
                     cancel.touch()
                 if not stopped.wait(3):
                     raise AssertionError("readiness blocked termination")
+                released.set()
                 return {"state": "invalid"}
 
             with mock.patch.object(engine.subprocess, "Popen", side_effect=launch), mock.patch.object(
-                    engine.capture, "inspect_capture", side_effect=inspect) as probe:
+                    engine.capture, "inspect_capture", side_effect=inspect) as probe, mock.patch.object(
+                    engine, "time", time=lambda: 0, monotonic=lambda: 2 if mode == "timeout" and entered.is_set() else 0):
                 with self.assertRaises(engine.DiagnosticError) as caught:
                     engine.launch_capture(options)
                 self.assertEqual(caught.exception.code, 6)
                 self.assertIn("cancelled" if mode == "cancel" else "timed out", str(caught.exception))
+                self.assertTrue(released.wait(3))
                 self.assertTrue(probe.call_args.kwargs["metadata_only"])
                 child.terminate.assert_called_once()
                 child.wait.assert_called_once()
@@ -388,6 +420,7 @@ summary['trace'] = f"aps5-trace-native123-{pid}.json.gz"
             out = self.folder / name
             self.cli("capture", "--exe", sys.executable, "--arg=-c", "--arg=import time,pathlib;time.sleep(1);"
                      "pathlib.Path('orphan').touch()", "--cwd", self.folder, "--output", out, *flags, code=6)
+        self.assertFalse((self.folder / "cancel").exists())
         time.sleep(1.2)
         self.assertFalse((self.folder / "orphan").exists())
 
@@ -404,6 +437,13 @@ summary['trace'] = f"aps5-trace-native123-{pid}.json.gz"
         result = window.inbox.get_nowait()
         self.assertEqual(result["status"], "error")
         self.assertIn("pipe failed", result["errors"])
+        window.operation = "capture"
+        window.signal = self.folder / "stop"
+        window.child.reset_mock()
+        window.collect()
+        self.assertTrue(window.signal.exists())
+        window.child.kill.assert_not_called()
+        self.assertEqual(window.inbox.get_nowait()["status"], "error")
         window.child.communicate.side_effect = None
         window.child.communicate.return_value = (b"[]", b"")
         window.collect()
@@ -434,6 +474,10 @@ summary['trace'] = f"aps5-trace-native123-{pid}.json.gz"
         root.clipboard_append = mock.Mock()
         for action in ("startup", "analyze", "summary", "show_guide", "run_guide_step"):
             window.path.set(str(self.trace))
+            if action == "analyze":
+                window.full.set(True)
+            if action == "summary":
+                self.assertEqual(window.analyzed, (str(self.trace), window.budget()))
             if action != "startup":
                 getattr(window, action)()
             deadline = time.monotonic() + 60
@@ -451,6 +495,11 @@ summary['trace'] = f"aps5-trace-native123-{pid}.json.gz"
             window.run_guide_step()
             self.assertEqual(start.call_count, 1)
             window.path.set(str(self.trace))
+        self.assertIn("errors_omitted", window.guide.get("1.0", "end"))
+        self.assertIn("advice_omitted", window.guide.get("1.0", "end"))
+        window.tabs.select(0)
+        window.copy_row()
+        root.clipboard_append.assert_called_once()
         window.section.set("cpu")
         window.show_section()
         self.assertIn("presenter", window.details.get("1.0", "end"))

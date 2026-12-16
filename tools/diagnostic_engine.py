@@ -320,13 +320,14 @@ def trace_data(item, data, options, summary):
     if isinstance(data, dict):
         item["additional"] = {k: v for k, v in data.items() if k != "traceEvents"}
     quality = item["quality"]
+    dropped = summary and summary.get("trace_dropped")
     if summary and trace.window_end is not None and not math.isclose(
             summary["window"]["ms"] * 1000, trace.window_end, abs_tol=1):
         quality["warnings"].append("Summary duration disagrees with recorded window end")
         summary = None
     if trace.losses:
         quality["events_lost"] = sum(x[2] for x in trace.losses)
-    if trace.losses or summary and summary.get("trace_dropped"):
+    if trace.losses or dropped:
         quality["warnings"].append("Trace events dropped")
         finding(item, "loss", "event_loss", "Dropped events", dict(quality), "high",
                 "Unrecorded work is unknown", "Retry with a shorter capture")
@@ -355,13 +356,21 @@ def trace_data(item, data, options, summary):
     import bisect
 
     frames = trace.frames(end)
-    work = sum(len(frames) + len(trace.slices[tid]) for tid, _, _ in trace.losses if trace.slices.get(tid))
+    first_end = next((frame[2] for frame in frames if frame[2] > frames[0][1]), math.inf)
+    work = 0
+    for tid, timestamp, _ in trace.losses:
+        if trace.slices.get(tid):
+            work += len(frames)
+            if first_end <= timestamp:
+                work += len(trace.slices[tid])
     if work > 2000000:
         raise ValueError("too many frame and loss marker pairs, try a shorter capture")
     ranked = sorted(frames, key=lambda frame: frame[1] - frame[2])[:limit]
     starts = sorted(frame[1] for frame in ranked)
     ends = sorted(frame[2] for frame in ranked)
     for rows in trace.slices.values():
+        if rows:
+            work += bisect.bisect_right(ends, rows[-1][0])
         for start, duration, *_ in rows:
             work += max(0, bisect.bisect_left(starts, start + duration) - bisect.bisect_right(ends, start))
             if work > 2000000:
@@ -534,6 +543,7 @@ def analyze_capture(path, options):
                         item["quality"]["warnings"].append("Multiple matching summaries")
                     if summary:
                         try:
+                            performance.validate(summary)
                             digest.validate_device_allocations(summary)
                             digest.submits_per_present(summary)
                             digest.gpu_write_waits_per_present(summary)
@@ -618,7 +628,7 @@ def compare_captures(before, after):
                     key = (category, evidence["library"], evidence["name"])
                 entries[key] = category + "/" + entry["subject"]
         for field, entries, previous in (("new", new, old), ("no_longer_observed", old, new)):
-            changed = sorted(entries.keys() - previous.keys(), key=lambda k: (entries[k], k))
+            changed = sorted(entries.keys() - previous.keys(), key=lambda k: (entries[k], k[1] is not None, k[1] or "", k[2:]))
             row[field] = [entries[k] for k in changed]
             row[field + "_missing"] = [dict(library=k[1], name=k[2], label=entries[k])
                                         for k in changed if k[0] == "missing"]
@@ -666,6 +676,14 @@ def check_readiness(options):
 
 def launch_capture(options):
     exe, cwd, folder, kind, window, env, removed = capture_plan(options)
+
+    import queue
+    import threading
+
+    stopped = threading.Event()
+    result = queue.Queue()
+    if options.cancel_file and options.cancel_file.exists():
+        raise DiagnosticError(6, "cancelled before launch")
     folder.mkdir(parents=True, exist_ok=False)
     config = {"executable": exe.name, "profile": options.profile, "window": window, "platform": sys.platform,
               "removed": removed, "started": time.time(), "timeout": options.timeout}
@@ -678,14 +696,8 @@ def launch_capture(options):
                                      stdout=out, stderr=err)
         except OSError as error:
             raise DiagnosticError(5, str(error)) from error
-        import queue
-        import threading
-
-        start = time.monotonic()
-        stopped = threading.Event()
         try:
-
-            result = queue.Queue()
+            start = time.monotonic()
 
             def validate():
                 try:
@@ -768,7 +780,9 @@ SENSITIVE = re.compile(r"token|password|secret|authorization|credential|api.?key
 PRIVATE = re.compile(r"(?i)(?:[a-z]:[\\/]|/|\\\\|bearer\s|[\w.+-]+@|gh[pousr]_|github_pat_|sk-)[^\n]*")
 
 
-def sanitize(value, *, report=True):
+def sanitize(value, *, report=True, labels=None):
+    if labels is None:
+        labels = {}
     if isinstance(value, dict):
         result = {}
         for key, child in value.items():
@@ -778,15 +792,22 @@ def sanitize(value, *, report=True):
             label = key if re.fullmatch(r"[a-zA-Z_]+", key) else sanitize(key)
             if label in result:
                 label = "redacted-" + identifier(key)
-            result[label] = "[redacted]" if sensitive else sanitize(child, report=False)
+            while label in result:
+                label += "-"
+            if label != key:
+                labels[id(result), key] = label
+            result[label] = "[redacted]" if sensitive else sanitize(child, report=False, labels=labels)
         if report and isinstance(value.get("omitted"), dict):
             paths = {}
             for pointer, count in value["omitted"].items():
                 if not isinstance(pointer, str) or not pointer.startswith("/") or type(count) is not int:
                     continue
                 node = result
+                parts = []
                 for part in pointer[1:].split("/"):
                     key = part.replace("~1", "/").replace("~0", "~")
+                    key = labels.get((id(node), key), key)
+                    parts.append(key.replace("~", "~0").replace("/", "~1"))
                     if isinstance(node, dict) and key in node:
                         node = node[key]
                     elif isinstance(node, list) and key.isascii() and key.isdigit() and len(key) < 10 and int(key) < len(node):
@@ -795,11 +816,11 @@ def sanitize(value, *, report=True):
                         break
                 else:
                     if isinstance(node, list):
-                        paths[pointer] = count
+                        paths["/" + "/".join(parts)] = count
             result["omitted"] = paths
         return result
     if isinstance(value, list):
-        return [sanitize(v, report=False) for v in value]
+        return [sanitize(v, report=False, labels=labels) for v in value]
     if isinstance(value, str):
         if SENSITIVE.search(value):
             return "[redacted]"
