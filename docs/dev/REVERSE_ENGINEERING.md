@@ -168,6 +168,9 @@ Run `python3 tools/behavior_replay.py reference.jsonl actual.jsonl`. A consisten
 handle 12 in the second capture still matches. Give each lifetime a distinct identity. Use `$pointer` for
 pointers and JSON `null` for a null pointer.
 
+All comparison modes ignore the top-level `tid` and `time_us` fields. If elapsed time is part of the behavior
+you want to compare, record it in both captures in a field such as `elapsed_us`.
+
 The default comparison follows call order. Use `--per-thread` for stable logical thread names when interleaving
 can vary, or `--cases` for independent records with unique string `case` IDs. The report gives the first
 divergence in each mismatching track. Exit status 0 means the measurements match, 1 means they differ,
