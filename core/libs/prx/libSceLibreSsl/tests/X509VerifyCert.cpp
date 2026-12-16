@@ -9,6 +9,12 @@
 #include <cstring>
 #include <exception>
 #include <stdexcept>
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -106,6 +112,41 @@ void NotInitialized() {
     Require(ERR_get_error_nid_postfix() == 0, "another error value queues no other error");
 }
 
+void UnreadableContext() {
+    auto* const context = reinterpret_cast<LibreSslX509StoreContext*>(std::uintptr_t{0x10});
+    ERR_clear_error_nid_postfix();
+    RequireThrows([&] { X509_verify_cert_nid_postfix(context); }, "an unreadable context throws");
+    Require(ERR_peek_error_nid_postfix() == 0, "an unreadable context queues no error");
+}
+
+LibreSslX509StoreContext* ReadOnlyContext() {
+#ifdef _WIN32
+    void* const memory = VirtualAlloc(nullptr, sizeof(LibreSslX509StoreContext), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    Require(memory != nullptr, "read-only context allocation");
+    std::memset(memory, 0, sizeof(LibreSslX509StoreContext));
+    DWORD previous = 0;
+    Require(VirtualProtect(memory, sizeof(LibreSslX509StoreContext), PAGE_READONLY, &previous) != 0,
+        "read-only context protection");
+#else
+    const long pageSize = sysconf(_SC_PAGESIZE);
+    Require(pageSize > 0, "page size");
+    const auto size = static_cast<std::size_t>(pageSize);
+    void* const memory = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    Require(memory != MAP_FAILED, "read-only context allocation");
+    std::memset(memory, 0, sizeof(LibreSslX509StoreContext));
+    Require(mprotect(memory, size, PROT_READ) == 0, "read-only context protection");
+#endif
+    return static_cast<LibreSslX509StoreContext*>(memory);
+}
+
+void UnwritableContext() {
+    auto* const context = ReadOnlyContext();
+    ERR_clear_error_nid_postfix();
+    RequireThrows([&] { X509_verify_cert_nid_postfix(context); }, "an unwritable context throws");
+    Require(context->error == 0, "an unwritable context keeps its error field");
+    Require(ERR_peek_error_nid_postfix() == 0, "an unwritable context queues no error");
+}
+
 void ValidContext() {
     LibreSslX509 certificate{};
     LibreSslX509StoreContext context{};
@@ -128,6 +169,8 @@ int main() {
     NoCertificate();
     ChainAlreadySet();
     NotInitialized();
+    UnreadableContext();
+    UnwritableContext();
     ValidContext();
 
     std::puts("libSceLibreSsl X509_verify_cert tests passed");

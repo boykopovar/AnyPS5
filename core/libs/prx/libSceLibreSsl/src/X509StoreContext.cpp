@@ -112,24 +112,26 @@ int APS5_VABI X509_verify_cert_nid_postfix(LibreSslX509StoreContext* context) {
     constexpr int NoCertSetForUsToVerify = 105;
     constexpr int ShouldNotHaveBeenCalled = 66;
     constexpr int InvalidCall = 65;
-    auto* const ctx = Context(context, __func__);
-    if (ctx->cert == nullptr) {
-        LibreSslPutError_nid_no_patch(X509Library, AnyFunction, NoCertSetForUsToVerify);
-        ctx->error = InvalidCall;
-        return -1;
+    if (!context) GuestFault_nid_no_patch(__func__);
+    LibreSslX509StoreContext ctx{};
+    if (!GuestCopyIn_nid_no_patch(&ctx, context, sizeof(ctx)))
+        throw std::invalid_argument(std::string(__func__) + ": unreadable context");
+    int reason;
+    if (ctx.cert == nullptr) {
+        reason = NoCertSetForUsToVerify;
+    } else if (ctx.chain != nullptr || ctx.error != InvalidCall) {
+        reason = ShouldNotHaveBeenCalled;
+    } else {
+        constexpr int Ok = 0;
+        if (!GuestCopyOut_nid_no_patch(&context->error, &Ok, sizeof(Ok)))
+            throw std::invalid_argument(std::string(__func__) + ": unwritable context");
+        NotImplemented_nid_no_patch(__func__);
     }
-    if (ctx->chain != nullptr) {
-        LibreSslPutError_nid_no_patch(X509Library, AnyFunction, ShouldNotHaveBeenCalled);
-        ctx->error = InvalidCall;
-        return -1;
-    }
-    if (ctx->error != InvalidCall) {
-        LibreSslPutError_nid_no_patch(X509Library, AnyFunction, ShouldNotHaveBeenCalled);
-        ctx->error = InvalidCall;
-        return -1;
-    }
-    ctx->error = 0;
-    NotImplemented_nid_no_patch(__func__);
+    const int error = InvalidCall;
+    if (!GuestCopyOut_nid_no_patch(&context->error, &error, sizeof(error)))
+        throw std::invalid_argument(std::string(__func__) + ": unwritable context");
+    LibreSslPutError_nid_no_patch(X509Library, AnyFunction, reason);
+    return -1;
 }
 
 }
