@@ -27,6 +27,7 @@ static const SharedExport SharedExports[] = {
     {"PEM_read_RSAPrivateKey", "psMmvmdPKds"},
     {"OBJ_create", "VvDiRHz3WQk"},
     {"OBJ_cleanup", "ufDDnJvofro"},
+    {"CONF_modules_load_file", "88QdTuQS0oc"},
 };
 
 static bool EndsWith(const char* value, const char* suffix) {

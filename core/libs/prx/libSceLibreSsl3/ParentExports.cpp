@@ -126,9 +126,6 @@ APS5_EXPORT("7Xaz7BxcERA", SSLv23_server_method_nid_no_patch);
 __asm__(APS5_ASM_FUNCTION("X509_load_crl_file_nid_no_patch") "jmp *__imp_X509_load_crl_file_nid_postfix(%rip)\n");
 APS5_EXPORT("7fES7D9wiJk", X509_load_crl_file_nid_no_patch);
 
-__asm__(APS5_ASM_FUNCTION("CONF_modules_load_file_nid_no_patch") "jmp *__imp_CONF_modules_load_file_nid_postfix(%rip)\n");
-APS5_EXPORT("88QdTuQS0oc", CONF_modules_load_file_nid_no_patch);
-
 __asm__(APS5_ASM_FUNCTION("SSL_library_init_nid_no_patch") "jmp *__imp_SSL_library_init_nid_postfix(%rip)\n");
 APS5_EXPORT("8Ad6pf9G7cY", SSL_library_init_nid_no_patch);
 

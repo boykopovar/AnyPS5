@@ -1159,5 +1159,9 @@ int APS5_VABI sk_CONF_VALUE_num_nid_no_patch(const void* section);
 void* APS5_VABI sk_CONF_VALUE_value_nid_no_patch(const void* section, int index);
 int APS5_VABI CONF_modules_load_nid_no_patch(const void* cnf, const char* appname, std::uint64_t flags);
 int APS5_VABI CONF_module_add_nid_no_patch(const char* name, int (*init)(void*, const void*), void (*finish)(void*));
+int APS5_VABI LibreSslConfModulesLoadFile_nid_no_patch(
+    const char* filename, const char* appname, std::uint64_t flags,
+    int (APS5_VABI* createOid)(const char* oid, const char* shortName, const char* longName),
+    void (APS5_VABI* cleanupOid)(void));
 
 }

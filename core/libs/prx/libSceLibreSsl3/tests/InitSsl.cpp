@@ -24,12 +24,17 @@ void Require(bool condition, std::source_location location = std::source_locatio
 
 constexpr std::uint64_t NoLoadConfig = 0x1;
 constexpr std::uint64_t LoadConfig = 0x2;
+constexpr std::uint64_t DefaultSection = 0x20;
 constexpr std::uint64_t NoOperation = 0x80000000;
 
 constexpr const char* FirstObject =
     "openssl_conf = openssl_init\n[openssl_init]\noid_section = new_oids\n[new_oids]\ninitsslfirst = 1.2.3.4.5\n";
 constexpr const char* SecondObject =
     "openssl_conf = openssl_init\n[openssl_init]\noid_section = new_oids\n[new_oids]\ninitsslsecond = 1.2.3.4.6\n";
+constexpr const char* DirectObject =
+    "openssl_conf = openssl_init\n[openssl_init]\noid_section = new_oids\n[new_oids]\ninitssldirect = Direct Init Object, 1.2.3.4.7\n";
+constexpr const char* PartialBadObject =
+    "openssl_conf = openssl_init\n[openssl_init]\noid_section = new_oids\n[new_oids]\ninitsslgood = 1.2.3.4.8\ninitsslbad = 1.2.x.4\n";
 constexpr const char* BadObject =
     "openssl_conf = openssl_init\n[openssl_init]\noid_section = new_oids\n[new_oids]\ninitsslbad = 1.2.x.4\n";
 
@@ -59,11 +64,21 @@ void QueueEarlierError() {
 }
 
 void LoadsOnce(const CertificateArea& area) {
+    OBJ_cleanup_nid_postfix();
+    OBJ_cleanup_nid_disambig1_nid_postfix();
+    ERR_clear_error_nid_postfix();
+    const int parentNid = OBJ_create_nid_postfix("1.2.3.4.99", "initsslparent", nullptr);
+    Require(parentNid == 956);
+
     area.Write(FirstObject);
     QueueEarlierError();
     Require(OPENSSL_init_ssl_nid_postfix(LoadConfig | NoOperation, nullptr) == 1);
     Require(ERR_get_error_nid_postfix() == 0);
-    Require(OBJ_sn2nid_nid_postfix("initsslfirst") != 0);
+    Require(OBJ_sn2nid_nid_disambig1_nid_postfix("initsslfirst") == 1056);
+    Require(std::strcmp(OBJ_nid2sn_nid_disambig1_nid_postfix(1056), "initsslfirst") == 0);
+    Require(OBJ_sn2nid_nid_postfix("initsslfirst") == 0);
+    Require(OBJ_sn2nid_nid_postfix("initsslparent") == parentNid);
+    Require(OBJ_sn2nid_nid_disambig1_nid_postfix("initsslparent") == 0);
 
     area.Write(SecondObject);
     QueueEarlierError();
@@ -71,7 +86,35 @@ void LoadsOnce(const CertificateArea& area) {
     Require(OPENSSL_init_ssl_nid_postfix(NoLoadConfig, nullptr) == 1);
     Require(ERR_get_error_nid_postfix() != 0);
     Require(ERR_get_error_nid_postfix() == 0);
+    Require(OBJ_sn2nid_nid_disambig1_nid_postfix("initsslsecond") == 0);
     Require(OBJ_sn2nid_nid_postfix("initsslsecond") == 0);
+    Require(OBJ_sn2nid_nid_disambig1_nid_postfix("initsslfirst") == 1056);
+
+    CONF_modules_free_nid_postfix();
+    Require(OBJ_sn2nid_nid_disambig1_nid_postfix("initsslfirst") == 0);
+    Require(OBJ_sn2nid_nid_postfix("initsslparent") == parentNid);
+
+    OPENSSL_load_builtin_modules_nid_postfix();
+    area.Write(DirectObject);
+    Require(CONF_modules_load_file_nid_disambig1_nid_postfix("/etc/ssl/openssl.cnf", nullptr, DefaultSection) == 1);
+    Require(ERR_get_error_nid_postfix() == 0);
+    Require(OBJ_sn2nid_nid_disambig1_nid_postfix("initssldirect") == 1057);
+    Require(OBJ_sn2nid_nid_postfix("initssldirect") == 0);
+    Require(OBJ_sn2nid_nid_postfix("initsslparent") == parentNid);
+    CONF_modules_free_nid_postfix();
+    Require(OBJ_sn2nid_nid_disambig1_nid_postfix("initssldirect") == 0);
+    Require(OBJ_sn2nid_nid_postfix("initsslparent") == parentNid);
+
+    OPENSSL_load_builtin_modules_nid_postfix();
+    area.Write(PartialBadObject);
+    Require(CONF_modules_load_file_nid_disambig1_nid_postfix("/etc/ssl/openssl.cnf", nullptr, DefaultSection) == -1);
+    Require(ERR_get_error_nid_postfix() != 0);
+    ERR_clear_error_nid_postfix();
+    Require(OBJ_sn2nid_nid_disambig1_nid_postfix("initsslgood") == 0);
+    Require(OBJ_sn2nid_nid_postfix("initsslparent") == parentNid);
+    CONF_modules_free_nid_postfix();
+    OBJ_cleanup_nid_postfix();
+    Require(OBJ_sn2nid_nid_postfix("initsslparent") == 0);
 }
 
 void MissingFile() {
@@ -94,6 +137,7 @@ void SettledWithoutConfiguration(const CertificateArea& area) {
     Require(OPENSSL_init_ssl_nid_postfix(LoadConfig, nullptr) == 1);
     Require(OPENSSL_init_ssl_nid_postfix(NoLoadConfig, nullptr) == 1);
     Require(OPENSSL_init_ssl_nid_postfix(0, nullptr) == 1);
+    Require(OBJ_sn2nid_nid_disambig1_nid_postfix("initsslfirst") == 0);
     Require(OBJ_sn2nid_nid_postfix("initsslfirst") == 0);
 }
 

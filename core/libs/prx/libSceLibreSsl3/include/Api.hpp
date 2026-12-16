@@ -562,6 +562,7 @@ int APS5_VABI OBJ_sn2nid_nid_disambig1_nid_postfix(const char* name);
 int APS5_VABI OBJ_obj2nid_nid_disambig1_nid_postfix(const LibreSslAsn1Object* object);
 int APS5_VABI OBJ_create_nid_disambig1_nid_postfix(const char* oid, const char* shortName, const char* longName);
 void APS5_VABI OBJ_cleanup_nid_disambig1_nid_postfix(void);
+int APS5_VABI CONF_modules_load_file_nid_disambig1_nid_postfix(const char* filename, const char* appname, std::uint64_t flags);
 int APS5_VABI SSL_set_quic_transport_params_nid_postfix(LibreSsl3Ssl* ssl, const std::uint8_t* params, std::size_t paramsLength);
 int APS5_VABI SSL_is_quic_nid_postfix(const LibreSsl3Ssl* ssl);
 LibreSsl3X509Pubkey* APS5_VABI X509_get_X509_PUBKEY_nid_postfix(const LibreSsl3Certificate* certificate);

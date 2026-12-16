@@ -396,12 +396,51 @@ int ShortNameNid(const char* name) {
     return 0;
 }
 
-const LibreSslAsn1Object* RegisteredObjectByName(std::string_view name) {
+const LibreSslAsn1Object* RegisteredObjectByShortName(std::string_view name) {
     ObjectRegistry& registry = Registry();
     std::lock_guard lock(registry.mutex);
-    int nid = LookupByNameIndex<ShortNameKey>(registry.byShortName, name);
-    if (!nid) nid = LookupByNameIndex<LongNameKey>(registry.byLongName, name);
+    const int nid = LookupByNameIndex<ShortNameKey>(registry.byShortName, name);
     return nid ? LookupAddedByNid(registry.objects, nid) : nullptr;
+}
+
+const LibreSslAsn1Object* RegisteredObjectByLongName(std::string_view name) {
+    ObjectRegistry& registry = Registry();
+    std::lock_guard lock(registry.mutex);
+    const int nid = LookupByNameIndex<LongNameKey>(registry.byLongName, name);
+    return nid ? LookupAddedByNid(registry.objects, nid) : nullptr;
+}
+
+Asn1Object_nid_no_patch* DuplicateRegisteredObject(int nid) {
+    if (nid < ObjectCount) return nullptr;
+    std::string shortName;
+    std::string longName;
+    bool hasShortName = false;
+    bool hasLongName = false;
+    std::vector<unsigned char> data;
+    {
+        ObjectRegistry& registry = Registry();
+        std::lock_guard lock(registry.mutex);
+        const LibreSslAsn1Object* found = LookupAddedByNid(registry.objects, nid);
+        if (!found) {
+            LibreSslPutError_nid_no_patch(ObjectLibrary, AnyFunction, UnknownNid);
+            return nullptr;
+        }
+        hasShortName = found->shortName != nullptr;
+        hasLongName = found->longName != nullptr;
+        if (hasShortName) shortName = found->shortName;
+        if (hasLongName) longName = found->longName;
+        if (found->length > 0 && found->data) data.assign(found->data, found->data + found->length);
+    }
+    constexpr int DynamicStrings = 0x04;
+    const Asn1Object_nid_no_patch view{
+        hasShortName ? shortName.c_str() : nullptr,
+        hasLongName ? longName.c_str() : nullptr,
+        nid,
+        static_cast<int>(data.size()),
+        data.empty() ? nullptr : data.data(),
+        DynamicStrings,
+    };
+    return DuplicateObject_nid_no_patch(&view);
 }
 
 int LongNameNid(const char* name) {
