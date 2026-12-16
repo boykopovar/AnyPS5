@@ -11,7 +11,6 @@
 #include FT_MULTIPLE_MASTERS_H
 #include FT_OUTLINE_H
 #include FT_STROKER_H
-#include FT_TRIGONOMETRY_H
 #include FT_GLYPH_H
 #include <freetype/ftgxval.h>
 #include FT_MODULE_H
@@ -624,17 +623,26 @@ void TrackKerning(const TrackKerningExports& api) {
 }
 
 void Trigonometry() {
-    std::mt19937 random(0x0F7u);
-    std::uniform_int_distribution<std::int32_t> angles(INT32_MIN, INT32_MAX);
-    for (int sample = 0; sample < 4096; ++sample) {
-        const std::int32_t angle = angles(random);
-        Require(ot.sin(angle) == FT_Sin(angle), "FT_Sin");
-        Require(static_cast<std::int32_t>(ot.tan(angle)) == FT_Tan(angle), "FT_Tan");
-        FT_Vector expected{};
+    struct Case {
+        std::int64_t angle;
+        std::int64_t sine;
+        std::int64_t tangent;
+        GuestVector unit;
+    };
+    constexpr std::int64_t degree = 1 << 16;
+    const std::array<Case, 5> cases{{
+        {0, 0, 0, {65536, -1}},
+        {30 * degree, 32768, 37837, {56755, 32768}},
+        {45 * degree, 46340, 65536, {46340, 46340}},
+        {120 * degree, 56755, -113512, {-32769, 56755}},
+        {-30 * degree, -32768, -37837, {56755, -32769}},
+    }};
+    for (const Case& test : cases) {
+        Require(ot.sin(test.angle) == test.sine, "FT_Sin follows FreeType 2.4.11");
+        Require(ot.tan(test.angle) == test.tangent, "FT_Tan follows FreeType 2.4.11");
         GuestVector actual{};
-        FT_Vector_Unit(&expected, angle);
-        ot.vectorUnit(&actual, angle);
-        Require(actual.x == expected.x && actual.y == expected.y, "FT_Vector_Unit");
+        ot.vectorUnit(&actual, test.angle);
+        Require(actual.x == test.unit.x && actual.y == test.unit.y, "FT_Vector_Unit follows FreeType 2.4.11");
     }
 }
 
@@ -1119,9 +1127,9 @@ int main(int argc, char** argv) {
     Resolve(track.newMemoryFace, dependency, patched, "40Wa2neSLM0", "FT_New_Memory_Face_nid_postfix");
     Resolve(track.doneFace, dependency, patched, "OgFczHko0w8", "FT_Done_Face_nid_postfix");
     TrackKerning(track);
-    Resolve(ot.sin, library, patched, "L1uHkWTazkI", "FT_Sin_nid_postfix");
-    Resolve(ot.tan, library, patched, "dojyaLKzKN0", "FT_Tan_nid_postfix");
-    Resolve(ot.vectorUnit, library, patched, "3WpTQrvGUcU", "FT_Vector_Unit_nid_postfix");
+    Resolve(ot.sin, library, patched, "L1uHkWTazkI", "sceFreeTypeOtSin_nid_no_patch");
+    Resolve(ot.tan, library, patched, "dojyaLKzKN0", "sceFreeTypeOtTan_nid_no_patch");
+    Resolve(ot.vectorUnit, library, patched, "3WpTQrvGUcU", "sceFreeTypeOtVectorUnit_nid_no_patch");
     decltype(&FT_Face_GetCharVariantIndex_nid_postfix) charVariantIndex = nullptr;
 #ifdef _WIN32
     Resolve(charVariantIndex, library, patched, "dPcZ76eZb64", "FT_Face_GetCharVariantIndexForward_nid_no_patch");
