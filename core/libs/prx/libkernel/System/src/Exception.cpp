@@ -11,6 +11,7 @@
 #include "prx/libkernel/System/include/RaiseHold.hpp"
 #include "prx/libkernel/Time/include/TimedWait.hpp"
 #include "prx/libkernel/System/include/FaultSignals.hpp"
+#include "prx/libkernel/System/include/GuestFpState.hpp"
 #include "prx/libkernel/System/include/UserContext.hpp"
 #include <vector>
 #include <algorithm>
@@ -198,8 +199,11 @@ void CallHandler(GuestExceptionHandler handler, int signum, GuestUcontext& ucont
     m.ownedfp = FpOwnedFpu;
     const std::uint32_t mxcsrMask = FpWord(m, MxcsrMaskOffset);
     LogGuestExceptionContext(signum, m);
-    if (siginfo) RunSiginfoFaultHandler(signum, SiginfoCode(signum, trap, hostCode), trap.number == TrapPage ? trap.address : m.rip, trap.number, &ucontext);
-    else handler(signum, &ucontext);
+    {
+        const GuestFpState::Scope guestFp;
+        if (siginfo) RunSiginfoFaultHandler(signum, SiginfoCode(signum, trap, hostCode), trap.number == TrapPage ? trap.address : m.rip, trap.number, &ucontext);
+        else handler(signum, &ucontext);
+    }
     SetFpWord(m, MxcsrOffset, FpWord(m, MxcsrOffset) & (mxcsrMask != 0 ? mxcsrMask : DefaultMxcsrMask));
     SetFpWord(m, MxcsrMaskOffset, mxcsrMask);
 }
@@ -339,7 +343,7 @@ void CALLBACK WaitingEntry(ULONG_PTR parameter) {
     auto* queued = reinterpret_cast<QueuedDelivery*>(parameter);
     const auto handler = queued->handler;
     const int signum = queued->signum;
-    const bool claimed = !queued->taken.exchange(true, std::memory_order_acq_rel);
+    const bool claimed = !queued->thread->_finished.load(std::memory_order_acquire) && !queued->taken.exchange(true, std::memory_order_acq_rel);
     ReleaseQueued(queued);
     if (!claimed) return;
     CONTEXT context{};
@@ -1183,7 +1187,19 @@ void ToHost(const GuestMcontext& m, mcontext_t& host) {
 }
 #endif
 
+class PreservedErrno {
+public:
+    PreservedErrno() : saved(errno) {}
+    ~PreservedErrno() { errno = saved; }
+    PreservedErrno(const PreservedErrno&) = delete;
+    PreservedErrno& operator=(const PreservedErrno&) = delete;
+
+private:
+    int saved;
+};
+
 void Deliver(int signum, siginfo_t*, void* context) {
+    const PreservedErrno preserved;
     if (TimedWait::DeferDelivery(signum)) return;
     if (HoldBlockedDelivery(RaisedSignal)) return;
     const auto handler = Handler(RaisedSignal);
@@ -1286,6 +1302,7 @@ void ChainFault(int hostSignal, siginfo_t* info, void* context) {
 }
 
 void DeliverFault(int hostSignal, siginfo_t* info, void* context) {
+    const PreservedErrno preserved;
     auto& host = static_cast<ucontext_t*>(context)->uc_mcontext;
     Fault fault{};
     const bool deliverable = info->si_code > 0 && Classify(hostSignal, host, fault);

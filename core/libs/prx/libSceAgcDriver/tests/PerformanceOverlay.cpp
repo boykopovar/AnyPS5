@@ -189,6 +189,7 @@ public:
             function<PFN_vkGetPhysicalDeviceProperties>("vkGetPhysicalDeviceProperties")(context.physical, &properties);
             context.limits = properties.limits;
             name = properties.deviceName;
+            software = properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU;
             context.formatProperties = function<PFN_vkGetPhysicalDeviceFormatProperties>("vkGetPhysicalDeviceFormatProperties");
             context.imageFormatProperties = function<PFN_vkGetPhysicalDeviceImageFormatProperties>("vkGetPhysicalDeviceImageFormatProperties");
             context.Function<PFN_vkGetDeviceQueue>("vkGetDeviceQueue")(context.device, family, 0, &context.queue);
@@ -207,6 +208,7 @@ public:
     const std::string& Name() const { return name; }
     std::uint32_t TimestampBits() const { return timestampBits; }
     bool MemoryBudget() const { return memoryBudget; }
+    bool Software() const { return software; }
 
     void VerifySelection() const {
         VkPhysicalDeviceProperties properties{};
@@ -238,6 +240,7 @@ private:
     Context context{};
     std::string name;
     std::uint32_t timestampBits = 0;
+    bool software = false;
     bool memoryBudget = false;
 };
 
@@ -812,18 +815,18 @@ void presentCostReport(const Device& device) {
         return std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - began).count() / calls;
     };
     volatile bool shown = false;
-    const auto hiddenNs = perCall(10'000'000, [&](int) { shown = PerformanceOverlay::Visible(); });
-    const auto passNs = perCall(10'000'000, [](int) { PerformanceTrace::Count(PerformanceTrace::RenderPassScope); });
+    const auto hiddenNs = perCall(1'000'000, [&](int) { shown = PerformanceOverlay::Visible(); });
+    const auto passNs = perCall(1'000'000, [](int) { PerformanceTrace::Count(PerformanceTrace::RenderPassScope); });
     auto& copies = AgcDriver::Graphics::AddressCopyCounters::ThisThread();
-    const auto copyNs = perCall(10'000'000, [&](int) { copies.Count(4096); });
+    const auto copyNs = perCall(1'000'000, [&](int) { copies.Count(4096); });
     PerformanceOverlay::Toggle();
-    const auto pageOneNs = perCall(20'000, [&](int frame) {
+    const auto pageOneNs = perCall(2'000, [&](int frame) {
         overlay.NotePresent(start + std::chrono::microseconds(16667) * frame, extent);
         static_cast<void>(AgcDriver::LayOutOverlay(AgcDriver::ComposeOverlay(overlay.Statistics(), PerformanceCounters::GpuEnabled(), PerformanceCounters::DriverEnabled(), overlay.Details()), extent, PerformanceOverlay::Corner()));
     });
     PerformanceOverlay::Toggle();
     const auto later = start + std::chrono::hours(1);
-    const auto pageTwoNs = perCall(20'000, [&](int frame) {
+    const auto pageTwoNs = perCall(2'000, [&](int frame) {
         overlay.NotePresent(later + std::chrono::microseconds(16667) * frame, extent, AgcDriver::OverlayPresentInfo{0x1000u + static_cast<std::uint64_t>(frame % 2), VK_PRESENT_MODE_FIFO_KHR, 0});
         static_cast<void>(AgcDriver::LayOutOverlay(AgcDriver::ComposeOverlayDetails(overlay.DetailSample()), extent, PerformanceOverlay::Corner()));
     });
@@ -1108,12 +1111,14 @@ void costReport(const Device& device, PerformanceOverlay& overlay) {
     for (int run = 0; run < 100; ++run) static_cast<void>(AgcDriver::ReadVramBudget(context));
     const auto vramUs = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - sampled).count() / 100;
     std::printf("VRAM budget read in %.1f us (%s), once a second while the overlay is shown\n", vramUs, device.MemoryBudget() ? "VK_EXT_memory_budget" : "no VK_EXT_memory_budget");
+    if (device.Software()) std::printf("software Vulkan device: the 3840x2160 overlay cost is not measured\n");
     for (const VkExtent2D extent : {VkExtent2D{1920, 1080}, VkExtent2D{3840, 2160}}) {
+        if (device.Software() && extent.width > 1920) continue;
         Image destination(context, VK_FORMAT_B8G8R8A8_UNORM, extent, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
         const auto content = fullPanel(fixedDetails(extent, extent));
         std::vector<double> gpuMs;
         std::vector<double> cpuMs;
-        for (int run = 0; run < 12; ++run) {
+        for (int run = 0; run < 4; ++run) {
             CommandBatch batch(context);
             const auto commands = batch.Handle();
             context.Function<PFN_vkCmdResetQueryPool>("vkCmdResetQueryPool")(commands, queries, 0, 2);
@@ -1156,7 +1161,7 @@ int main(int argc, char** argv) {
     ColorblindPaletteChangesOnlyGraphAndAccent();
     try {
         const std::string_view mode = argc > 1 ? argv[1] : "";
-        Require(argc <= 2 && (mode.empty() || mode == "device-selection" || mode == "device-selection-cpu"), "unknown performance-overlay test mode");
+        Require(argc <= 2 && (mode.empty() || mode == "device-selection" || mode == "device-selection-cpu" || mode == "cost"), "unknown performance-overlay test mode");
         if (mode == "device-selection-cpu") {
             deviceSelectionTests();
             return 0;
@@ -1176,6 +1181,15 @@ int main(int argc, char** argv) {
         device->VerifySelection();
         if (mode == "device-selection") return 0;
         const auto& context = device->GetContext();
+        if (mode == "cost") {
+            {
+                PerformanceOverlay overlay(context, 1);
+                costReport(*device, overlay);
+            }
+            presentCostReport(*device);
+            std::cout << "performance overlay cost report done\n";
+            return 0;
+        }
         {
             PerformanceOverlay keyboard(context, 1);
             PerformanceOverlay overlay(context, 1);
@@ -1191,12 +1205,10 @@ int main(int argc, char** argv) {
             cornerTest(context, overlay);
             fullPanelTest(*device, overlay);
             pageTwoTest(context, overlay);
-            costReport(*device, overlay);
         }
         notePresentTest(*device);
         pageCycleTest(*device);
         pageTwoSamplerTest(*device);
-        presentCostReport(*device);
         disabledIsUnchangedTest(context);
         keyboardPresentTest(context);
         std::cout << "performance overlay tests passed\n";

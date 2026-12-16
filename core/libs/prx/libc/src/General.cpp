@@ -371,9 +371,23 @@ std::optional<std::filesystem::path> ResolveAlias(const std::string& guestPath, 
     return std::nullopt;
 }
 
+#ifdef _WIN32
+std::optional<std::filesystem::path> FinalDirectoryPath(const std::filesystem::path& path, bool& notDirectory);
+#endif
+std::filesystem::path InitialWorkingDirectory() {
+    const auto current = std::filesystem::current_path();
+#ifdef _WIN32
+    std::error_code error;
+    const auto canonical = std::filesystem::canonical(current, error);
+    if (!error) return canonical;
+    bool notDirectory = false;
+    if (const auto final = FinalDirectoryPath(current, notDirectory)) return *final;
+#endif
+    return std::filesystem::canonical(current);
+}
 struct WorkingDirectory {
     std::mutex mutex;
-    const std::filesystem::path root = std::filesystem::canonical(std::filesystem::current_path());
+    const std::filesystem::path root = InitialWorkingDirectory();
     std::filesystem::path current = root;
 };
 WorkingDirectory& Directories() {
@@ -1446,7 +1460,7 @@ extern "C" [[noreturn]] void (GuestFault_nid_no_patch)(const char* funcName) {
 extern "C" [[noreturn]] void GuestFaultAt_nid_no_patch(const char* funcName, const char* file, int line) {
     std::string message = std::string(funcName) + " called with an input the console module faults on";
     if (file != nullptr && *file != '\0') message += std::string(" at ") + file + ":" + std::to_string(line);
-    throw std::runtime_error(message);
+    throw GuestFaultError(message);
 }
 
 extern "C" std::uint64_t NotImplementedCalls_nid_no_patch() {
