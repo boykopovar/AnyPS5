@@ -1,9 +1,11 @@
+#include "GuardedBuffer.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/LibcxxStreambufTransfer.hpp"
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <source_location>
+#include <stdexcept>
 
 namespace {
 
@@ -105,10 +107,37 @@ void TestConstruction() {
     Require(fixture.before == 0x0123456789abcdef && fixture.after == 0xfedcba9876543210);
 }
 
+void TestRejectedStorage() {
+    GuardedBuffer buffer;
+    const LibcxxStreambufVtable originalVtable{};
+    auto* const slot = buffer.At<const LibcxxStreambufVtable*>(1);
+    *slot = &originalVtable;
+    auto* const split = reinterpret_cast<LibcxxStreambuf*>(slot);
+    auto* const unreadable = reinterpret_cast<LibcxxStreambuf*>(slot + 1);
+    using Lifecycle = void (APS5_VABI*)(LibcxxStreambuf*);
+    const Lifecycle methods[] = {
+        _ZNSt3__115basic_streambufIcNS_11char_traitsIcEEEC2Ev_nid_postfix,
+        _ZNSt3__115basic_streambufIcNS_11char_traitsIcEEED2Ev_nid_postfix,
+    };
+    for (auto method : methods) {
+        for (auto* storage : {split, unreadable}) {
+            bool rejected = false;
+            try {
+                method(storage);
+            } catch (const std::invalid_argument&) {
+                rejected = true;
+            }
+            Require(rejected);
+            Require(*slot == &originalVtable);
+        }
+    }
+}
+
 }
 
 int main() {
     const auto* methods = TestDestruction(_ZNSt3__115basic_streambufIcNS_11char_traitsIcEEED2Ev_nid_postfix);
     TestDestruction(methods->destroy);
     TestConstruction();
+    TestRejectedStorage();
 }

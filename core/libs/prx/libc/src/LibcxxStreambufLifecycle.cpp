@@ -1,5 +1,7 @@
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
+#include "prx/libc/include/GuestPtr.hpp"
 #include "prx/libc/include/LibcxxStreambufTransfer.hpp"
 
 namespace {
@@ -43,18 +45,22 @@ constinit const StreambufVtable BaseVtable{
 
 extern "C" void APS5_VABI _ZNSt3__115basic_streambufIcNS_11char_traitsIcEEEC2Ev_nid_postfix(LibcxxStreambuf* self) {
     if (self == nullptr) APS5_INVALID_ARG_EX;
-    self->vtable = &BaseVtable.methods;
-    _ZNSt3__16localeC1Ev_nid_postfix(&self->locale);
-    self->getStart = nullptr;
-    self->getCurrent = nullptr;
-    self->getEnd = nullptr;
-    self->putStart = nullptr;
-    self->putCurrent = nullptr;
-    self->putEnd = nullptr;
+    const GuestArena::HostWrite write(self, sizeof(*self));
+    if (!write.Open() || !GuestWritable_nid_no_patch(self, sizeof(*self))) APS5_INVALID_ARG_EX;
+
+    LibcxxStreambuf initialized{};
+    initialized.vtable = &BaseVtable.methods;
+    _ZNSt3__16localeC1Ev_nid_postfix(&initialized.locale);
+    if (!GuestPtr<LibcxxStreambuf>(self).CopyOut(initialized)) {
+        _ZNSt3__16localeD1Ev_nid_postfix(&initialized.locale);
+        APS5_INVALID_ARG_EX;
+    }
 }
 
 extern "C" void APS5_VABI _ZNSt3__115basic_streambufIcNS_11char_traitsIcEEED2Ev_nid_postfix(LibcxxStreambuf* self) {
     if (self == nullptr) APS5_INVALID_ARG_EX;
-    self->vtable = &BaseVtable.methods;
-    _ZNSt3__16localeD1Ev_nid_postfix(&self->locale);
+    GuestLocale::LibcxxLocale locale{};
+    if (!GuestPtr<const GuestLocale::LibcxxLocale>(&self->locale).CopyIn(locale) || locale.imp == nullptr ||
+        !GuestPtr<const LibcxxStreambufVtable*>(&self->vtable).CopyOut(&BaseVtable.methods)) APS5_INVALID_ARG_EX;
+    _ZNSt3__16localeD1Ev_nid_postfix(&locale);
 }
