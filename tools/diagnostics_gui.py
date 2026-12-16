@@ -154,6 +154,8 @@ class Window:
         self.status.set("Copied JSON")
 
     def copy_row(self, function=False):
+        if self.tabs.index("current") not in (1, 2, 3):
+            return
         rows = self.selection()
         if rows:
             self.copy([x.get("evidence", {}).get("name", x.get("subject", x.get("name"))) for x in rows] if function else rows)
@@ -250,7 +252,7 @@ class Window:
             self.status.set("Operation in progress. Cancel or wait for completion.")
             return
         self.operation = command
-        self.source = (args[0], list(args[1:])) if command == "analyze" else None
+        self.source = (args[0], [arg for arg in args[1:] if arg != "--full"]) if command == "analyze" else None
         if command == "analyze" and not getattr(self, "automatic", False):
             self.analyzed = None
             self.report = {}
@@ -282,8 +284,12 @@ class Window:
             out, err = self.child.communicate()
         except (OSError, ValueError) as error:
             try:
-                self.child.kill()
-                self.child.wait(timeout=2)
+                if getattr(self, "operation", None) == "capture":
+                    self.signal.touch()
+                    self.child.wait(timeout=6)
+                else:
+                    self.child.kill()
+                    self.child.wait(timeout=2)
             except (OSError, subprocess.TimeoutExpired) as cleanup:
                 error = f"{error}. Check process {self.child.pid}: {cleanup}"
             self.inbox.put({"status": "error", "errors": [str(error)]})
