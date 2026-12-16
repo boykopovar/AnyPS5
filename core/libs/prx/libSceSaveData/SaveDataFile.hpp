@@ -79,8 +79,33 @@ inline bool replace_file_with(const std::filesystem::path& path, const void* dat
 inline bool move_replacing(const std::filesystem::path& source, const std::filesystem::path& destination) {
     if (source.empty() || destination.empty()) return false;
 #ifdef _WIN32
-    return ::MoveFileExW(source.c_str(), destination.c_str(),
-                         MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
+    constexpr DWORD move_flags = MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH;
+    if (::MoveFileExW(source.c_str(), destination.c_str(), move_flags) != 0) {
+        return true;
+    }
+    if (::GetLastError() != ERROR_ACCESS_DENIED) {
+        return false;
+    }
+    const DWORD attributes = ::GetFileAttributesW(destination.c_str());
+    if (attributes == INVALID_FILE_ATTRIBUTES) {
+        return false;
+    }
+    constexpr DWORD non_regular_attributes = FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT;
+    if ((attributes & FILE_ATTRIBUTE_READONLY) == 0 || (attributes & non_regular_attributes) != 0) {
+        return false;
+    }
+    const DWORD cleared_attributes = attributes & ~FILE_ATTRIBUTE_READONLY;
+    const DWORD writable_attributes = cleared_attributes != 0 ? cleared_attributes : FILE_ATTRIBUTE_NORMAL;
+    if (::SetFileAttributesW(destination.c_str(), writable_attributes) == 0) {
+        return false;
+    }
+    if (::MoveFileExW(source.c_str(), destination.c_str(), move_flags) != 0) {
+        return true;
+    }
+    const DWORD retry_error = ::GetLastError();
+    ::SetFileAttributesW(destination.c_str(), attributes);
+    ::SetLastError(retry_error);
+    return false;
 #else
     std::error_code error;
     std::filesystem::rename(source, destination, error);
