@@ -146,5 +146,77 @@ int main() {
     Require(sceCustomMusicNetErrnoLoc() != nullptr, __LINE__);
     RequireSameOutcome(sceCustomMusicNetBind, sceNetBind_nid_postfix, __LINE__, -1, static_cast<const void*>(nullptr), 0U);
     RequireSameOutcome(sceCustomMusicSelect, select_nid_postfix, __LINE__, -1, static_cast<void*>(nullptr), static_cast<void*>(nullptr), static_cast<void*>(nullptr), static_cast<const void*>(nullptr));
+    {
+        static const std::uint8_t kMp3Frame[] = {
+            0xFF, 0xFB, 0x14, 0xC4, 0x00, 0x00, 0x03, 0xB0, 0x21, 0x5E, 0xF4, 0x30, 0x80, 0x30, 0x98, 0x88, 0xA9, 0x83, 0x34, 0x70, 0x00, 0x18, 0x89, 0xCB,
+            0x20, 0x00, 0x3B, 0xBB, 0xB9, 0x9F, 0xD7, 0x0E, 0x06, 0x06, 0x06, 0x2C, 0x3E, 0xEF, 0x83, 0xE7, 0xF1, 0x00, 0x63, 0x83, 0xFD, 0x4E, 0xFC, 0xFF,
+            0x29, 0xE1, 0xF7, 0xD9, 0x87, 0x7E, 0xFF, 0x65, 0x9E, 0x21, 0xAF, 0x46, 0x58, 0xBB, 0x46, 0x58, 0xBA, 0x64, 0x40, 0x21, 0xB2, 0x6C, 0xFA, 0x6C,
+            0xF8, 0x42, 0x0E, 0x7C, 0x1E, 0x8F, 0x0D, 0xBF, 0x1B, 0x02, 0xBC, 0x24, 0x0D, 0x37, 0xCA, 0x9D, 0x52, 0xFD, 0x77, 0xE0, 0x16, 0xBA, 0x02, 0x04,
+        };
+        RequireEq(sceCustomMusicAudiodecDecode(0, nullptr), sceAudiodecDecode(0, nullptr));
+        RequireEq(sceCustomMusicAudiodecDecode(-1, nullptr), sceAudiodecDecode(-1, nullptr));
+        Require(sceAudiodecInitLibrary(2) == 0, __LINE__);
+        AudiodecParamMp3 wrapperParam{sizeof(wrapperParam), 1};
+        AudiodecMp3Info wrapperInfo{};
+        wrapperInfo.ui_size = sizeof(wrapperInfo);
+        AudiodecCtrl wrapperCtrl{&wrapperParam, &wrapperInfo, nullptr, nullptr};
+        const std::int32_t wrapperHandle = sceAudiodecCreateDecoder(&wrapperCtrl, 2);
+        Require(wrapperHandle > 0, __LINE__);
+
+        AudiodecParamMp3 calleeParam{sizeof(calleeParam), 1};
+        AudiodecMp3Info calleeInfo{};
+        calleeInfo.ui_size = sizeof(calleeInfo);
+        AudiodecCtrl calleeCtrl{&calleeParam, &calleeInfo, nullptr, nullptr};
+        const std::int32_t calleeHandle = sceAudiodecCreateDecoder(&calleeCtrl, 2);
+        Require(calleeHandle > 0, __LINE__);
+
+        RequireEq(sceCustomMusicAudiodecDecode(wrapperHandle, nullptr), sceAudiodecDecode(calleeHandle, nullptr));
+        AudiodecCtrl nullParamCtrl{nullptr, &wrapperInfo, nullptr, nullptr};
+        RequireEq(sceCustomMusicAudiodecDecode(wrapperHandle, &nullParamCtrl), sceAudiodecDecode(calleeHandle, &nullParamCtrl));
+        AudiodecCtrl nullBsiCtrl{&wrapperParam, nullptr, nullptr, nullptr};
+        RequireEq(sceCustomMusicAudiodecDecode(wrapperHandle, &nullBsiCtrl), sceAudiodecDecode(calleeHandle, &nullBsiCtrl));
+        RequireEq(sceCustomMusicAudiodecDecode(wrapperHandle, &wrapperCtrl), sceAudiodecDecode(calleeHandle, &calleeCtrl));
+
+        std::array<std::uint8_t, 4096> wrapperOut{};
+        std::array<std::uint8_t, 4096> calleeOut{};
+        AudiodecAuInfo wrapperAu{sizeof(wrapperAu), const_cast<std::uint8_t*>(kMp3Frame), 0};
+        AudiodecPcmItem wrapperPcm{sizeof(wrapperPcm), wrapperOut.data(), static_cast<std::uint32_t>(wrapperOut.size())};
+        wrapperCtrl.pAuInfo = &wrapperAu;
+        wrapperCtrl.pPcmItem = &wrapperPcm;
+        AudiodecAuInfo calleeAu{sizeof(calleeAu), const_cast<std::uint8_t*>(kMp3Frame), 0};
+        AudiodecPcmItem calleePcm{sizeof(calleePcm), calleeOut.data(), static_cast<std::uint32_t>(calleeOut.size())};
+        calleeCtrl.pAuInfo = &calleeAu;
+        calleeCtrl.pPcmItem = &calleePcm;
+        RequireEq(sceCustomMusicAudiodecDecode(wrapperHandle, &wrapperCtrl), sceAudiodecDecode(calleeHandle, &calleeCtrl));
+
+        wrapperAu.ui_au_size = static_cast<std::uint32_t>(sizeof(kMp3Frame));
+        calleeAu.ui_au_size = static_cast<std::uint32_t>(sizeof(kMp3Frame));
+        wrapperPcm.ui_pcm_size = 0;
+        calleePcm.ui_pcm_size = 0;
+        RequireEq(sceCustomMusicAudiodecDecode(wrapperHandle, &wrapperCtrl), sceAudiodecDecode(calleeHandle, &calleeCtrl));
+
+        wrapperPcm.ui_pcm_size = static_cast<std::uint32_t>(wrapperOut.size());
+        calleePcm.ui_pcm_size = static_cast<std::uint32_t>(calleeOut.size());
+        RequireEq(sceCustomMusicAudiodecDecode(calleeHandle + 1, &wrapperCtrl), sceAudiodecDecode(calleeHandle + 1, &calleeCtrl));
+
+        Require(sceCustomMusicAudiodecDecode(wrapperHandle, &wrapperCtrl) == 0, __LINE__);
+        Require(sceAudiodecDecode(calleeHandle, &calleeCtrl) == 0, __LINE__);
+        Require(wrapperAu.ui_au_size == sizeof(kMp3Frame) && wrapperAu.ui_au_size == calleeAu.ui_au_size, __LINE__);
+        Require(wrapperPcm.ui_pcm_size == 1152 * 2 && wrapperPcm.ui_pcm_size == calleePcm.ui_pcm_size, __LINE__);
+        Require(wrapperInfo.ui_header >> 21 == 0x7FF && wrapperInfo.uc_mode == 3 && wrapperInfo.i_result == 0, __LINE__);
+        Require(std::memcmp(wrapperOut.data(), calleeOut.data(), wrapperPcm.ui_pcm_size) == 0, __LINE__);
+
+        wrapperAu.ui_au_size = 10;
+        calleeAu.ui_au_size = 10;
+        wrapperPcm.ui_pcm_size = static_cast<std::uint32_t>(wrapperOut.size());
+        calleePcm.ui_pcm_size = static_cast<std::uint32_t>(calleeOut.size());
+        const int wrapperTrunc = sceCustomMusicAudiodecDecode(wrapperHandle, &wrapperCtrl);
+        const int calleeTrunc = sceAudiodecDecode(calleeHandle, &calleeCtrl);
+        Require(wrapperTrunc < 0 && wrapperTrunc == calleeTrunc, __LINE__);
+
+        Require(sceAudiodecDeleteDecoder(wrapperHandle) == 0, __LINE__);
+        Require(sceAudiodecDeleteDecoder(calleeHandle) == 0, __LINE__);
+        Require(sceAudiodecTermLibrary(2) == 0, __LINE__);
+    }
     return 0;
 }
