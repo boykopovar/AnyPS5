@@ -187,11 +187,6 @@ struct CxaFinalizeTrace {
     void* handleA = nullptr;
 };
 
-void APS5_VABI RecordCxaDestructor(void* context) {
-    auto* calls = static_cast<std::vector<int>*>(context);
-    calls->push_back(static_cast<int>(calls->size() + 1));
-}
-
 void APS5_VABI RecordCxaValue1(void* context) {
     static_cast<CxaFinalizeTrace*>(context)->calls.push_back(1);
 }
@@ -252,16 +247,14 @@ void CheckCxaFinalize() {
     Require(trace.calls == std::vector<int>({10, 4, 1}), "__cxa_finalize drains destructors registered during finalization");
 
     trace.calls.clear();
-    std::vector<int> nullArgCalls;
-    Require(__cxa_atexit_nid_postfix(RecordCxaDestructor, &nullArgCalls, handleA) == 0, "__cxa_atexit registers handleA destructor for null finalize");
+    Require(__cxa_atexit_nid_postfix(RecordCxaValue1, &trace, handleA) == 0, "__cxa_atexit registers handleA destructor for null finalize");
     Require(__cxa_atexit_nid_postfix(RecordCxaValue2, &trace, handleB) == 0, "__cxa_atexit registers handleB destructor for null finalize");
     __cxa_finalize_nid_postfix(nullptr);
-    Require(trace.calls == std::vector<int>({2}) && nullArgCalls == std::vector<int>({1}), "__cxa_finalize(nullptr) runs all remaining destructors in LIFO order");
+    Require(trace.calls == std::vector<int>({2, 1}), "__cxa_finalize(nullptr) runs all remaining destructors in LIFO order");
 
     trace.calls.clear();
-    nullArgCalls.clear();
     __cxa_finalize_nid_postfix(nullptr);
-    Require(trace.calls.empty() && nullArgCalls.empty(), "__cxa_finalize(nullptr) is a no-op when no destructors remain");
+    Require(trace.calls.empty(), "__cxa_finalize(nullptr) is a no-op when no destructors remain");
 }
 
 }
