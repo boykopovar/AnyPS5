@@ -361,10 +361,7 @@ void FreeStack(const LibreSsl3Stack* stack, void (*release)(void*)) {
 void FreeExtension(void* element);
 
 void FreeName(LibreSslX509Name* name) {
-    if (!name) return;
-    FreeStack(reinterpret_cast<const LibreSsl3Stack*>(reinterpret_cast<const LibreSslStack*>(name->entries)), FreeNameEntry);
-    free_nid_postfix(name->canonEnc);
-    free_nid_postfix(name);
+    X509_NAME_free_nid_no_patch(name);
 }
 
 void FreeValidity(LibreSsl3X509Validity* validity) {

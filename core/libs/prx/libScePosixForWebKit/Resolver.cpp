@@ -689,8 +689,19 @@ int APS5_VABI getaddrinfo_nid_postfix(const char* node, const char* service,
     if (numericService && port > std::numeric_limits<std::uint16_t>::max()) return 9;
     if (service && !numericService && hints && (hints->flags & 8)) return 8;
     const char* numericName = nullptr;
-    if (node && hints && (hints->flags & 2)) {
-        std::array<unsigned char, 4> v4{};
+    std::array<unsigned char, 4> v4{};
+    std::array<char, INET6_ADDRSTRLEN> normalized{};
+    const bool mapped = nativeHints.ai_family == AF_INET6 && (nativeHints.ai_flags & AI_V4MAPPED);
+    const bool numericV4 = node && (nativeHints.ai_family != AF_INET6 || mapped) &&
+        NumericAddress(node, v4) && (mapped || !std::strpbrk(node, " \t\n\r\f\v"));
+    const bool invalidNumericHost = node && (nativeHints.ai_flags & AI_NUMERICHOST) && !numericV4 && !std::strchr(node, ':');
+    if (numericV4) {
+        if (nativeHints.ai_flags & AI_CANONNAME) numericName = node;
+        std::snprintf(normalized.data(), normalized.size(), "%s%d.%d.%d.%d", mapped ? "::ffff:" : "", v4[0], v4[1], v4[2], v4[3]);
+        node = normalized.data();
+        nativeHints.ai_flags |= AI_NUMERICHOST;
+        nativeHints.ai_flags &= ~(AI_ADDRCONFIG | AI_V4MAPPED | AI_ALL);
+    } else if (node && hints && (hints->flags & 2)) {
         std::array<unsigned char, 16> v6{};
         const char* scope = std::strchr(node, '%');
         const std::size_t length = scope ? static_cast<std::size_t>(scope - node) : std::strlen(node);
@@ -700,7 +711,7 @@ int APS5_VABI getaddrinfo_nid_postfix(const char* node, const char* service,
             std::memcpy(address.data(), node, length);
             numericV6 = inet_pton(AF_INET6, address.data(), v6.data()) == 1;
         }
-        if ((hints->flags & 4) || NumericAddress(node, v4) || numericV6) numericName = node;
+        if ((hints->flags & 4) || numericV6) numericName = node;
     }
     std::array<addrinfo, 2> queries{nativeHints, nativeHints};
     std::size_t queryCount = 1;
@@ -746,6 +757,7 @@ int APS5_VABI getaddrinfo_nid_postfix(const char* node, const char* service,
             nativeService = numericPort.data();
             queries[query].ai_flags |= AI_NUMERICSERV;
         }
+        if (invalidNumericHost) { failure = 8; break; }
         addrinfo* native = nullptr;
         const auto error = ::getaddrinfo(node, nativeService, &queries[query], &native);
         if (error) {
