@@ -1,0 +1,5 @@
+# libSceLibreSsl
+
+## change [X509_load_crl_file]
+
+- [X509_load_crl_file](../../../core/libs/prx/libSceLibreSsl/src/X509LoadCrlFile.cpp) - not measured on a PS5. The null-file, BIO allocation, file-open, invalid-type and empty-PEM paths follow LibreSSL 2.5.4 [by_file.c](https://github.com/libressl/openbsd/blob/2e2c612066aa993717528a0249c15c51128d61cb/src/lib/libcrypto/x509/by_file.c#L179-L236) and [pem_lib.c](https://github.com/libressl/openbsd/blob/2e2c612066aa993717528a0249c15c51128d61cb/src/lib/libcrypto/pem/pem_lib.c#L171-L184): a null file returns 1 before reading the context or type; BIO allocation or filename control failure queues X509 `ERR_R_SYS_LIB` (11, 0xfff, 2); a type other than PEM (1) or ASN1 (2) queues `X509_R_BAD_X509_FILETYPE` (11, 0xfff, 100); an empty or non-CRL PEM file queues the PEM no-start-line error (9, 0xfff, 108) and then X509 `ERR_R_PEM_LIB` (11, 0xfff, 9). A PEM `X509 CRL` record and any ASN1 file throw because CRL decoding and `X509_STORE_add_crl` installation are not implemented; the lookup context is not read. Closes when: CRL decoding and store insertion are implemented and the console export is measured on PS5.
