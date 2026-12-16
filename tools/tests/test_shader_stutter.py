@@ -26,13 +26,17 @@ class StutterTests(unittest.TestCase):
             trace = Path(directory) / "trace.json.gz"
             jobs = Path(directory) / "jobs.json"
             encoded = gzip.compress(b"[]")
-            for data, records, code in ((encoded, "[]", 0), (encoded, "{}", 2), (encoded[:-8], "[]", 2)):
+            corrupt = encoded[:10] + b"\x07" + encoded[11:]
+            for data, records, code in ((encoded, "[]", 0), (encoded, "{}", 2),
+                                        (encoded[:-8], "[]", 2), (corrupt, "[]", 2)):
                 trace.write_bytes(data)
                 jobs.write_text(records, encoding="utf-8")
                 run = subprocess.run([sys.executable, subject.__file__, trace, "--jobs", jobs],
                                      capture_output=True, text=True)
                 self.assertEqual(run.returncode, code, run.stderr)
                 self.assertNotIn("Traceback", run.stderr)
+                if data == corrupt:
+                    self.assertIn(f"{trace}: invalid gzip data", run.stderr)
 
     def test_pipeline_events(self):
         self.assertEqual(subject.category("Vulkan.ComputePipeline.pipeline_create"), "create")
