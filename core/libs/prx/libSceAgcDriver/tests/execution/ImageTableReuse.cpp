@@ -779,6 +779,7 @@ bool RunRetiredDepthSurface(AgcDriver::VulkanDevice& device, const GuestBlock& b
     Require(AgcDriver::Graphics::DepthSurfaceAt(address) && AgcDriver::Graphics::DepthSurfaceTexture(context, words, resource, {}) == nullptr, "image table reuse: the depth surface of another extent at an entry is not live, or serves the entry, before its retire");
     AgcDriver::Graphics::RetireDepthSurfaces(context.device, address, TextureBytes);
     const auto retiredSerial = AgcDriver::Graphics::DepthSurfacesSerial();
+    Require(retiredSerial != serial, "image table reuse: retiring the depth surface of another extent at an entry did not advance the depth surfaces serial, so an entry proved over it is not proved again");
     Require(!AgcDriver::Graphics::DepthSurfaceAt(address) && AgcDriver::Graphics::DepthSurfaceTexture(context, words, resource, {}) == nullptr, "image table reuse: the depth surface of another extent at an entry is still live, or serves the entry, after its retire");
     const auto retiredStamp = AgcDriver::GuestMemory::NewestStamp(address, planeBytes);
 

@@ -4499,6 +4499,7 @@ void storeStaleStencil(DepthSurface& surface) {
 
 void retire(DepthSurface& surface) {
     surface.retired = true;
+    surfacesSerial.fetch_add(1, std::memory_order_release);
     for (auto* owners : {&depthOwners(), &stencilOwners()}) {
         std::erase_if(*owners, [&](const auto& entry) { return entry.second.surface == &surface; });
     }
