@@ -143,10 +143,7 @@ namespace AgcDriver::Graphics {
         info.borderColor = descriptor.borderColor;
         opaqueBlackBorder = ReadsOpaqueBlackBorder(descriptor);
         info.unnormalizedCoordinates = descriptor.unnormalizedCoordinates ? VK_TRUE : VK_FALSE;
-        if (descriptor.nonSeamlessCube) {
-            if (context.nonSeamlessCubeMap) info.flags |= VK_SAMPLER_CREATE_NON_SEAMLESS_CUBE_MAP_BIT_EXT;
-            else requiresNonSeamlessCube = true;
-        }
+        if (descriptor.nonSeamlessCube && context.nonSeamlessCubeMap) info.flags |= VK_SAMPLER_CREATE_NON_SEAMLESS_CUBE_MAP_BIT_EXT;
         VkSamplerCustomBorderColorCreateInfoEXT custom{VK_STRUCTURE_TYPE_SAMPLER_CUSTOM_BORDER_COLOR_CREATE_INFO_EXT};
         if (descriptor.borderColor == VK_BORDER_COLOR_FLOAT_CUSTOM_EXT) {
             Require(context.customBorderColorSamplers != nullptr, "custom border color samplers are not counted on this device");
@@ -254,11 +251,6 @@ namespace AgcDriver::Graphics {
         return disablesDegamma;
     }
 
-
-    bool Sampler::RequiresNonSeamlessCube() const {
-        return requiresNonSeamlessCube;
-    }
-
     bool ForcesDegammaOn(std::uint32_t guestFormat, std::uint64_t samplerMask, std::span<const std::shared_ptr<Sampler>> samplers) {
         if (IsSrgbTextureFormat(guestFormat) || IgnoresForcedDegamma(guestFormat)) return false;
         for (auto mask = samplerMask; mask != 0u; mask &= mask - 1u) {
@@ -325,13 +317,6 @@ namespace AgcDriver::Graphics {
         return true;
     }
 
-    void RequireNonSeamlessCube(bool cube, std::uint64_t samplerMask, std::span<const std::shared_ptr<Sampler>> samplers) {
-        if (!cube) return;
-        for (auto mask = samplerMask; mask != 0u; mask &= mask - 1u) {
-            const auto element = static_cast<std::uint32_t>(std::countr_zero(mask));
-            if (element < samplers.size() && samplers[element]->RequiresNonSeamlessCube()) Require(false, "a cube texture is sampled through a sampler that disables seamless cube filtering, which needs VK_EXT_non_seamless_cube_map");
-        }
-    }
     void RequireDisablesDegammaOn(std::uint32_t guestFormat, std::uint64_t samplerMask, std::span<const std::shared_ptr<Sampler>> samplers) {
         if (!IsSrgbTextureFormat(guestFormat)) return;
         for (auto mask = samplerMask; mask != 0u; mask &= mask - 1u) {

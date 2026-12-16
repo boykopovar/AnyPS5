@@ -1,5 +1,6 @@
 import argparse
 import collections
+import errno
 import functools
 import importlib.util
 import json
@@ -64,10 +65,9 @@ class Build:
 
     def absolute(self, path):
         absolute = os.path.normpath(path if os.path.isabs(path) else os.path.join(self.path, path))
-        for root in (self.path, self.source):
-            real = real_path(root)
-            if inside(absolute, real) and not inside(absolute, root):
-                return root.rstrip(os.sep) + absolute[len(real.rstrip(os.sep)):]
+        for root in sorted((self.path, self.source), key=len, reverse=True):
+            if inside(absolute, root):
+                return real_path(root).rstrip(os.sep) + absolute[len(root.rstrip(os.sep)):]
         return absolute
 
     def key(self, path):
@@ -75,9 +75,12 @@ class Build:
 
     def repo(self, path):
         absolute = self.absolute(path)
-        if inside(absolute, self.path) or not inside(absolute, self.source):
+        source, build = real_path(self.source), real_path(self.path)
+        if not inside(absolute, source):
             return None
-        return relative(absolute, self.source)
+        if inside(build, source) and inside(absolute, build):
+            return None
+        return relative(absolute, source)
 
     def query(self, targets):
         found = {}
@@ -158,9 +161,10 @@ class Build:
 
     def output(self, path):
         absolute = self.absolute(path)
-        if not inside(absolute, self.path):
+        build = real_path(self.path)
+        if not inside(absolute, build):
             return None
-        return relative(absolute, self.path)
+        return relative(absolute, build)
 
     def target(self, test):
         command = test.get("command") or []
@@ -343,9 +347,17 @@ def select(graph, changed, reasons=None):
     if full:
         return None, full
     tests, closures = graph["tests"], {t: set(f) for t, f in graph["closures"].items()}
-    known = set().union(*closures.values(), *(t["arguments"] for t in tests.values()))
     files = set(changed)
-    dirs = tuple(f.rpartition("/")[0] + "/" for f in changed if "/" in f and (LOCAL.search(f) or f not in known))
+    unknown = {path for path in files if "/" in path and not LOCAL.search(path)}
+    for scope in closures.values():
+        if not unknown:
+            break
+        unknown.difference_update(unknown & scope)
+    for test in tests.values():
+        if not unknown:
+            break
+        unknown.difference_update(test["arguments"])
+    dirs = tuple(f.rpartition("/")[0] + "/" for f in changed if "/" in f and (LOCAL.search(f) or f in unknown))
     affected = {target for target, scope in closures.items()
                 if not files.isdisjoint(scope) or (dirs and any(path.startswith(dirs) for path in scope))}
     picked = set()
@@ -388,6 +400,22 @@ def select(graph, changed, reasons=None):
                 picked.add(extra)
                 todo.append(extra)
     return picked, []
+
+
+def selection_details(graph, changed, picked):
+    if picked is None:
+        return {"executable_outputs": None, "paths_without_exact_match": None}
+    unmatched = set(changed)
+    outputs = set()
+    for name in picked:
+        test = graph["tests"][name]
+        unmatched.difference_update(test["arguments"])
+        unmatched.difference_update(test["registered"])
+        if test["target"] is not None:
+            outputs.add(test["target"])
+    for target in outputs:
+        unmatched.difference_update(graph["closures"][target])
+    return {"executable_outputs": sorted(outputs), "paths_without_exact_match": sorted(unmatched)}
 
 
 def ctest_listing(command, *arguments):
@@ -444,6 +472,101 @@ def escape(name):
     return name.replace("$", "$$").replace(":", "$:").replace(" ", "$ ")
 
 
+def ctest_failed_indices(command):
+    listing = subprocess.run(
+        [*command, "--show-only=human", "--rerun-failed", "-FA", ".*"],
+        capture_output=True, text=True, encoding="utf-8", check=True).stdout
+    indices = re.findall(r"^  Test +# *([1-9][0-9]*): ", listing, re.MULTILINE)
+    total = re.search(r"^Total Tests: *([0-9]+)\s*\Z", listing, re.MULTILINE)
+    if total is None or len(indices) != int(total[1]) or len(set(indices)) != len(indices):
+        raise ValueError("could not read test indices from the CTest rerun listing")
+    return set(indices)
+
+
+def ctest_rerun_arguments(arguments):
+    selectors = argparse.ArgumentParser(prog="select_tests.py ctest", add_help=False, allow_abbrev=False)
+    selectors.add_argument("--rerun-failed", action="store_true")
+    value_options = (
+        ("-L", "--label-regex"),
+        ("-LE", "--label-exclude"),
+        ("-R", "--tests-regex"),
+        ("-E", "--exclude-regex"),
+        ("-I", "--tests-information"),
+        ("--tests-from-file",),
+        ("--exclude-from-file",),
+    )
+    for names in value_options:
+        selectors.add_argument(*names)
+    selectors.add_argument("-U", "--union", nargs="?")
+    value_flags = {name for names in value_options for name in names}
+    tokens = iter(arguments)
+    normalized = []
+    for argument in tokens:
+        if argument in value_flags:
+            value = next(tokens, None)
+            if value is not None:
+                argument = f"{argument}={value}"
+        normalized.append(argument)
+    selectors.add_argument("--preset", action="append", default=[])
+    selectors.add_argument("-C", "--build-config", action="append", default=[])
+    settings, remaining = selectors.parse_known_args(normalized)
+    preset_args = [f"--preset={name}" for name in settings.preset]
+    config_args = [arg for config in settings.build_config for arg in ("-C", config)]
+    index_only_selection = ["-U", "1", "-R", ".*", "-E", ".*"] if preset_args else []
+    registry_args = [*preset_args, *config_args, *index_only_selection]
+    return [*remaining, *registry_args], registry_args
+
+
+def test_references(root, symbol, graph):
+    if not re.fullmatch(r"[a-zA-Z_][a-zA-Z_0-9]*", symbol):
+        raise ValueError("expected one C++ identifier")
+    result = subprocess.run(["git", "grep", "--no-color", "--no-textconv", "--full-name", "--no-column",
+                             "--no-heading", "--no-break", "--no-recurse-submodules", "-n", "-z", "-I",
+                             "-F", "-w", "-e", symbol, "--", ":(glob)core/**/tests/**/*.cpp"],
+                            cwd=root, capture_output=True)
+    if result.returncode not in (0, 1) or result.stderr:
+        raise ValueError(result.stderr.decode("utf-8", "replace").strip() or f"git grep failed ({result.returncode})")
+    lines = collections.defaultdict(list)
+    data = result.stdout
+    position = 0
+    while position < len(data):
+        end = data.index(b"\0", position)
+        path = data[position:end].decode("utf-8")
+        number = data.index(b"\0", end + 1)
+        lines[path].append(int(data[end + 1:number]))
+        position = data.index(b"\n", number + 1) + 1
+    matches = {path: [] for path in lines}
+    if graph is not None and lines:
+        names = collections.defaultdict(list)
+        for name, test in graph["tests"].items():
+            if test["target"] is not None:
+                names[test["target"]].append(name)
+        for target in sorted(names):
+            for path in lines.keys() & graph["closures"][target]:
+                matches[path].append({"output": target, "tests": sorted(names[target])})
+    return {"symbol": symbol, "references": [
+        {"path": path, "lines": lines[path], "executables": matches[path] if graph is not None else None}
+        for path in sorted(lines)],
+        "limits": "Text matches in tracked core/**/tests/**/*.cpp include comments and strings. "
+                  "Saved executable inputs do not establish execution or behavioral coverage."}
+
+
+def write_output(text):
+    try:
+        sys.stdout.write(text)
+        sys.stdout.flush()
+    except OSError as error:
+        if not (isinstance(error, BrokenPipeError) or (sys.platform == "win32" and error.errno == errno.EINVAL)):
+            raise
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        try:
+            os.dup2(devnull, sys.stdout.fileno())
+        except (AttributeError, OSError, ValueError):
+            pass
+        finally:
+            os.close(devnull)
+
+
 def main(argv=None):
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
@@ -457,16 +580,28 @@ def main(argv=None):
     s.add_argument("build")
     s.add_argument("graph")
     s.add_argument("changed", help="file with newline-separated or Git -z NUL-separated changed paths")
-    e = sub.add_parser("explain", help="explain saved-graph selections without a configured build; CTest may add fixtures")
+    e = sub.add_parser("explain", help="show selected tests, executable outputs and paths without exact graph matches offline; CTest may add fixtures")
     e.add_argument("graph", type=Path)
     e.add_argument("changed", type=Path, help="file with newline-separated or Git -z NUL-separated changed paths")
     t = sub.add_parser("targets", help="print the build outputs that the tests matching a ctest regular expression, and the fixtures ctest adds to them, run")
     t.add_argument("build")
     t.add_argument("regex", help="ctest -R regular expression")
+    r = sub.add_parser("references", help="find C++ test references and optional saved graph candidates",
+                       description="Find an identifier in tracked C++ tests without building or running them.")
+    r.add_argument("symbol", help="one identifier, for example sceAudioInGetGain")
+    r.add_argument("--graph", type=Path, help="saved dump from the corresponding source revision and configuration")
     c = sub.add_parser("ctest", help="run ctest on a tree, limited to the selected tests if select wrote any")
     c.add_argument("build")
     c.add_argument("arguments", nargs=argparse.REMAINDER, help="ctest arguments")
     args = parser.parse_args(argv)
+    if args.command == "references":
+        try:
+            graph = load_graph(args.graph) if args.graph is not None else None
+            report = test_references(Path(__file__).resolve().parents[1], args.symbol, graph)
+        except (OSError, ValueError) as error:
+            parser.error(str(error))
+        write_output(json.dumps(report, indent=2, sort_keys=True) + "\n")
+        return 0
     if args.command == "ctest":
         selected = Path(args.build, "select.tests")
         try:
@@ -484,21 +619,36 @@ def main(argv=None):
             parser.error(f"ctest not found: {command[0]}")
         if selection is None:
             return subprocess.run([*command, "--no-tests=error", *args.arguments]).returncode
+        arguments = args.arguments
+        rerun_failed = "--rerun-failed" in arguments
+        registry_args = []
+        if rerun_failed:
+            arguments, registry_args = ctest_rerun_arguments(arguments)
         indices = CTEST_INDEX_PREFIX + ",".join(selection)
-        if selection:
-            command.append("--no-tests=error")
         with ctest_index_file(indices) as index_file:
             if selection:
                 try:
                     listing = ctest_listing(command, "-I", index_file)
+                    names = [test["name"] for test in listing["tests"]]
+                    if collections.Counter(names) != collections.Counter(selection.values()):
+                        parser.error(f"{selected}: CTest registration changed. Run select again and rebuild the selected targets")
+                    if registry_args:
+                        registry = ctest_listing(command, *registry_args, "-FA", ".*", "-I", index_file)
+                        expected = [selection[index] for index in sorted(selection, key=int)]
+                        if [test["name"] for test in registry["tests"]] != expected:
+                            parser.error(f"{selected}: CTest preset or configuration changes the saved test registration")
+                    if rerun_failed:
+                        failed_indices = ctest_failed_indices(command)
+                        selection = {index: name for index, name in selection.items() if index in failed_indices}
                 except subprocess.CalledProcessError as error:
                     parser.error(error.stderr.strip() or str(error))
                 except (ValueError, RecursionError) as error:
                     parser.error(f"could not read the CTest test listing: {error}")
-                names = [test["name"] for test in listing["tests"]]
-                if collections.Counter(names) != collections.Counter(selection.values()):
-                    parser.error(f"{selected}: CTest registration changed. Run select again and rebuild the selected targets")
-            return subprocess.run([*command, *args.arguments, "-I", index_file]).returncode
+            if rerun_failed:
+                Path(index_file).write_text(CTEST_INDEX_PREFIX + ",".join(selection) + "\n", encoding="utf-8")
+            if selection:
+                command.append("--no-tests=error")
+            return subprocess.run([*command, *arguments, "-I", index_file]).returncode
     if args.command == "explain":
         try:
             graph = load_graph(args.graph)
@@ -507,9 +657,10 @@ def main(argv=None):
             picked, full = select(graph, changed, reasons)
         except (OSError, ValueError) as error:
             parser.error(str(error))
-        print(json.dumps({"tests": sorted(picked) if picked is not None else None,
-                          "full_run_paths": full, "reasons": {name: sorted(set(why)) for name, why in reasons.items()}},
-                         indent=2, sort_keys=True))
+        write_output(json.dumps({**selection_details(graph, changed, picked),
+                                 "tests": sorted(picked) if picked is not None else None,
+                                 "full_run_paths": full, "reasons": {name: sorted(set(why)) for name, why in reasons.items()}},
+                                indent=2, sort_keys=True) + "\n")
         return 0
     try:
         build = Build(args.build)
@@ -525,7 +676,9 @@ def main(argv=None):
             parser.error(f"ctest -R {args.regex}: {diagnostic}")
         if not listed:
             parser.error(f"no test matches {args.regex}")
-        wanted = {build.output(path) for test in listed for path in paths(test.get("command") or [])} - {None}
+        wanted = {build.target(test) for test in listed}
+        wanted.update(build.output(path) for test in listed for path in paths(test.get("command") or []))
+        wanted.discard(None)
         for target in build.outputs(sorted(wanted)):
             print(target)
         return 0

@@ -128,6 +128,17 @@ class PresentMonCompareTests(unittest.TestCase):
         self.assertTrue(baseline)
         self.assertEqual(list(presentmon_compare.presentmon_stream(bom + b"\r\n" + csv_data, run)), baseline)
 
+    def test_csv_ignores_empty_data_lines(self):
+        run = self.captured_pair()[0]
+        raw = (self.root / run["capture"]).read_bytes()
+        header, separator, rows = raw.partition(b"\r\n")
+        self.assertTrue(separator)
+        expected = list(presentmon_compare.presentmon_stream(raw, run))
+        first, between, remaining = rows.partition(separator)
+        self.assertTrue(between and remaining)
+        with_blanks = header + separator * 2 + first + separator * 2 + remaining + separator
+        self.assertEqual(list(presentmon_compare.presentmon_stream(with_blanks, run)), expected)
+
     def test_exact_window_and_intervals_from_selected_process_and_swapchain(self):
         runs = self.captured_pair()
         data = self.series(runs)

@@ -1,4 +1,5 @@
 #include "prx/libSceFreeType/include/Api.hpp"
+#include "prx/libSceFreeType/include/GuestPfr.hpp"
 #include "prx/libc/include/general/ExportMacros.hpp"
 
 #if defined(_WIN32)
@@ -54,6 +55,16 @@ int APS5_VABI FT_Done_FreeTypeForward_nid_no_patch(FreeType::GuestLibrary* libra
     return FT_Done_FreeType_nid_postfix(library);
 }
 APS5_EXPORT("dH02CpEEcYk", FT_Done_FreeTypeForward_nid_no_patch);
+
+int APS5_VABI FT_ClassicKern_ValidateForward_nid_no_patch(FreeType::GuestFaceRec* face, std::uint32_t validationFlags, const std::uint8_t** ckernTable) {
+    return FT_ClassicKern_Validate_nid_postfix(face, validationFlags, ckernTable);
+}
+APS5_EXPORT("pO0sA7m+UKY", FT_ClassicKern_ValidateForward_nid_no_patch);
+
+void APS5_VABI FT_ClassicKern_FreeForward_nid_no_patch(FreeType::GuestFaceRec* face, const std::uint8_t* table) {
+    FT_ClassicKern_Free_nid_postfix(face, table);
+}
+APS5_EXPORT("exDiYq9Q1GM", FT_ClassicKern_FreeForward_nid_no_patch);
 
 void APS5_VABI FT_Done_GlyphForward_nid_no_patch(FreeType::GuestGlyphRec* glyph) {
     return FT_Done_Glyph_nid_postfix(glyph);
@@ -204,7 +215,6 @@ std::int64_t APS5_VABI FT_Get_PS_Font_ValueForward_nid_no_patch(FreeType::GuestF
     return FT_Get_PS_Font_Value_nid_postfix(face, key, index, value, valueLength);
 }
 APS5_EXPORT("Ik17GQynFpw", FT_Get_PS_Font_ValueForward_nid_no_patch);
-
 
 void* APS5_VABI FT_Get_RendererForward_nid_no_patch(FreeType::GuestLibrary* library, std::uint32_t format) {
     return FT_Get_Renderer_nid_postfix(library, format);
@@ -546,3 +556,22 @@ APS5_EXPORT("6+yXRlVrjbc", FT_Stroker_CubicToForward_nid_no_patch);
 }
 
 #endif
+
+extern "C" {
+
+int APS5_VABI FT_Get_PFR_AdvanceForward_nid_no_patch(FreeType::GuestFaceRec* face, std::uint32_t index, std::int64_t* advance) {
+    return FreeTypePfrAdvance_nid_no_patch(face, index, advance);
+}
+APS5_EXPORT("NVuvsPgTXto", FT_Get_PFR_AdvanceForward_nid_no_patch);
+
+int APS5_VABI FT_Get_PFR_KerningForward_nid_no_patch(FreeType::GuestFaceRec* face, std::uint32_t left, std::uint32_t right, FreeType::GuestVector* vector) {
+    return FreeTypePfrKerning_nid_no_patch(face, left, right, vector);
+}
+APS5_EXPORT("qBohKqdkAqE", FT_Get_PFR_KerningForward_nid_no_patch);
+
+int APS5_VABI FT_Get_PFR_MetricsForward_nid_no_patch(FreeType::GuestFaceRec* face, std::uint32_t* outline, std::uint32_t* metrics, std::int64_t* xScale, std::int64_t* yScale) {
+    return FreeTypePfrMetrics_nid_no_patch(face, outline, metrics, xScale, yScale);
+}
+APS5_EXPORT("OqaxEkRhr+8", FT_Get_PFR_MetricsForward_nid_no_patch);
+
+}

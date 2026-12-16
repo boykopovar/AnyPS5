@@ -78,7 +78,7 @@ void ResolveService(const char* node) {
 }
 
 int main() {
-#ifdef __linux__
+#if defined(__linux__) || defined(__APPLE__)
     for (const char* node : {"127.0.0.1", "::1"}) {
         GuestResolver::AddressInfo hints{};
         hints.flags = 4;

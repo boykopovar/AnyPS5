@@ -56,30 +56,42 @@ void CopyFromGuest(T& value, const void* address, const char* function) {
         throw std::invalid_argument(std::string(function) + ": unreadable guest record");
 }
 
-std::vector<std::byte> Record(const void* address, std::size_t size, const char* function) {
-    if (address == nullptr) throw std::invalid_argument(std::string(function) + ": null guest record");
-    std::vector<std::byte> copy(size);
-    if (!GuestCopyIn_nid_no_patch(copy.data(), address, copy.size()))
-        throw std::invalid_argument(std::string(function) + ": unreadable guest record");
-    return copy;
-}
+struct GuestRecord {
+    std::array<std::byte, 1024> inlineBytes;
+    std::vector<std::byte> heapBytes;
+    const void* pointer = inlineBytes.data();
+
+    GuestRecord(const void* address, std::size_t size, const char* function) {
+        if (address == nullptr) throw std::invalid_argument(std::string(function) + ": null guest record");
+        std::byte* dest = inlineBytes.data();
+        if (size > inlineBytes.size()) {
+            heapBytes.resize(size);
+            dest = heapBytes.data();
+            pointer = dest;
+        }
+        if (!GuestCopyIn_nid_no_patch(dest, address, size))
+            throw std::invalid_argument(std::string(function) + ": unreadable guest record");
+    }
+
+    const std::byte* data() const { return static_cast<const std::byte*>(pointer); }
+};
 
 JxrTranscodeEncoderFields EncoderFields(const void* encoder, const char* function) {
-    auto record = Record(encoder, JxrTranscodeEncoderSize_nid_no_patch(), function);
+    GuestRecord record(encoder, JxrTranscodeEncoderSize_nid_no_patch(), function);
     JxrTranscodeEncoderFields fields{};
     JxrReadTranscodeEncoder_nid_no_patch(record.data(), &fields);
     return fields;
 }
 
 JxrTranscodeConverterFields ConverterFields(const void* converter, const char* function) {
-    auto record = Record(converter, JxrTranscodeConverterSize_nid_no_patch(), function);
+    GuestRecord record(converter, JxrTranscodeConverterSize_nid_no_patch(), function);
     JxrTranscodeConverterFields fields{};
     JxrReadTranscodeConverter_nid_no_patch(record.data(), &fields);
     return fields;
 }
 
 JxrTranscodeDecoderFields DecoderFields(const void* decoder, const char* function) {
-    auto record = Record(decoder, JxrTranscodeDecoderSize_nid_no_patch(), function);
+    GuestRecord record(decoder, JxrTranscodeDecoderSize_nid_no_patch(), function);
     JxrTranscodeDecoderFields fields{};
     JxrReadTranscodeDecoder_nid_no_patch(record.data(), &fields);
     return fields;

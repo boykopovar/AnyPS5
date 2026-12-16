@@ -10,7 +10,7 @@
 
 namespace XmlDom {
 
-struct Generation {
+struct Generation : std::enable_shared_from_this<Generation> {
     Buffers buffers;
     std::vector<Buffers> lentBuffers;
     bool lent = false;
@@ -18,8 +18,12 @@ struct Generation {
     bool alive = true;
     bool writable = false;
     std::unique_ptr<WritableTree> tree;
+    XmlMemAllocator* allocator = nullptr;
+    void* userData = nullptr;
+    Generation* retiredNext = nullptr;
 };
 
+std::shared_ptr<Generation> NewGeneration();
 int DocumentInitialize(XmlHandle* document, const XmlHandle* initializer);
 void DocumentCreate(XmlHandle* document, XmlMemAllocator* allocator, void* userData, std::shared_ptr<Generation> generation);
 void DocumentCopy(XmlHandle* document, const XmlHandle* other);
@@ -67,5 +71,9 @@ std::uint32_t GenerationNodeType(const Generation& generation, XmlNodeId id);
 bool GenerationHasChildNodes(const Generation& generation, XmlNodeId id);
 bool GenerationHasAttributes(const Generation& generation, XmlNodeId id);
 const char* GenerationNodeName(const Generation& generation, XmlNodeId id);
+XmlNodeId GenerationAppendChild(Generation& generation, XmlNodeId parent, XmlNodeId child);
+XmlNodeId GenerationRemoveChild(Generation& generation, XmlNodeId parent, XmlNodeId child);
+XmlNodeId GenerationInsertBefore(Generation& generation, XmlNodeId parent, XmlNodeId newChild, XmlNodeId refChild);
+void GenerationOwnerDocument(Generation& generation, XmlHandle* result);
 
 }

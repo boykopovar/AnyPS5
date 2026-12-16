@@ -96,7 +96,9 @@ FREETYPEOL_STUB("LonHHN98tMI", sceFreeTypeOlAddModule)
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <iterator>
+#include <stdexcept>
 #include <vector>
 
 using namespace FreeType;
@@ -294,7 +296,7 @@ const void* ExportModule(const FT_Module_Class* native) {
     for (const auto& entry : ExportedModules()) {
         if (entry.native == native) return entry.Guest();
     }
-    NotImplemented_nid_no_patch(native->module_name);
+    throw std::logic_error("sceFreeTypeOlFtaExportModule: the module class is missing from the exported list");
 }
 
 int AddGuestModule(void* library, const void* module, const char* caller) {
@@ -501,6 +503,7 @@ int APS5_VABI sceFreeTypeOlAlloc_nid_postfix(GuestMemoryRec* memory, std::int64_
     if (!copiedMemory || !guestMemory.alloc || size < 0) return 6;
     if (size == 0) return 0;
     void* allocated = guestMemory.alloc(memory, size);
+    if (allocated) std::memset(allocated, 0, static_cast<std::size_t>(size));
     const bool copied = GuestCopyOut_nid_no_patch(output, &allocated, sizeof(allocated));
     if (!copied) {
         if (allocated && guestMemory.free) guestMemory.free(memory, allocated);

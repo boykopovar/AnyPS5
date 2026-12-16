@@ -27,6 +27,12 @@ PUBLIC_HEADER_INPUTS = {"core/libs/tests/test_public_headers.py", "tools/nid_nam
 HEADER_SUFFIXES = (".h", ".hpp", ".hh", ".inl")
 
 
+def phase_start(label, detail=""):
+    suffix = f" ({detail})" if detail else ""
+    print(f"[ci-timing] starting {label}{suffix}", flush=True)
+    return time.perf_counter()
+
+
 def phase_report(label, started, detail=""):
     elapsed = time.perf_counter() - started
     suffix = f" ({detail})" if detail else ""
@@ -78,8 +84,16 @@ def report_ninja_steps(build_dir, previous, phase):
 def build_targets(build_dir, batches, phase):
     previous = ninja_log_entries(build_dir)
     try:
-        for batch in batches:
-            subprocess.run(["cmake", "--build", str(build_dir), "--parallel", "3", "--target", *batch], check=True)
+        for index, batch in enumerate(batches, 1):
+            if len(batches) > 1:
+                label = f"{phase} batch {index}/{len(batches)}"
+                detail = f"requested_targets={len(batch)}"
+                started = phase_start(label, detail)
+            try:
+                subprocess.run(["cmake", "--build", str(build_dir), "--parallel", "3", "--target", *batch], check=True)
+            finally:
+                if len(batches) > 1:
+                    phase_report(label, started, detail)
     finally:
         report_ninja_steps(build_dir, previous, phase)
 
@@ -160,13 +174,42 @@ def scheduled_test_owners(build_dir, selection, targets_by_name):
             if references:
                 owners.update(references)
                 break
-    return owners
+    return owners, len(tests)
 
 
 def broad_guest_change(changed):
     return any(path in BROAD_CHANGES or path.startswith(host_only.BUILD_WIDE_PREFIXES) or path.startswith("core/libs/") and (
         path.endswith(HEADER_SUFFIXES + (".cmake",)) or Path(path).name == "CMakeLists.txt"
     ) for path in changed)
+
+
+def library_build_plan(source_root, targets, changed_paths):
+    if changed_paths is None:
+        return True, set()
+    changed = {Path(path).as_posix() for path in changed_paths if path}
+    if broad_guest_change(changed) or changed & PUBLIC_HEADER_INPUTS:
+        return True, set()
+    core_libs = (source_root / "core" / "libs").resolve()
+    product_sources = {
+        path for path in changed
+        if path.startswith("core/libs/") and not host_only.is_core_libs_test_source(source_root / path, core_libs)
+    }
+    if not product_sources:
+        return False, set()
+    libraries, covered = set(), set()
+    for target in targets.values():
+        if not host_only.is_product_library(target, source_root):
+            continue
+        for source in target.get("sources", []):
+            if source.get("isGenerated"):
+                continue
+            relative = host_only.source_relative_path(source_root, source_root / source["path"])
+            if relative in product_sources:
+                libraries.add(target["name"])
+                covered.add(relative)
+    if product_sources - covered:
+        return True, set()
+    return False, libraries
 
 
 def shared_library_test_inputs(build_dir, source_root, targets, changed_paths):
@@ -211,7 +254,7 @@ def guest_test_targets(source_root, targets, changed_paths=None):
         sources = [source_root / source["path"] for source in target.get("sources", []) if not source.get("isGenerated")]
         if not any(host_only.is_core_libs_test_source(source, source_root / "core" / "libs") for source in sources):
             continue
-        if not host_only.links_guest_libc(target):
+        if not host_only.links_product_library(target, targets, source_root):
             continue
         selected.append(target)
     if changed_paths is None:
@@ -316,57 +359,80 @@ def ctest_resolutions(build_dir, targets_by_name, selected=None):
     return resolutions
 
 
-def run(build_dir, selected, targets_by_name, output_log=None, script_tests=(), changed_wrappers=(), required_inputs=()):
+def run(build_dir, selected, targets_by_name, output_log=None, script_tests=(), changed_wrappers=(), required_inputs=(), library_build=None):
     total = time.perf_counter()
-    started = time.perf_counter()
-    try:
-        build_targets(build_dir, [("libs",)], "libs")
-    finally:
-        phase_report("build libs", started)
+    build_libs, changed_libraries = library_build if library_build is not None else (True, set())
+    if build_libs:
+        label, detail = "build libs", "requested_targets=1"
+        started = phase_start(label, detail)
+        try:
+            build_targets(build_dir, [("libs",)], "libs")
+        finally:
+            phase_report(label, started, detail)
+    elif changed_libraries:
+        label, detail = "build changed library targets", f"requested_targets={len(changed_libraries)}"
+        started = phase_start(label, detail)
+        try:
+            build_targets(build_dir, list(chunks(sorted(changed_libraries, key=str.casefold))), label)
+        finally:
+            phase_report(label, started, detail)
+    else:
+        label, detail = "build libraries", "requested_targets=0, no product source changed"
+        phase_report(label, phase_start(label, detail), detail)
     indices = set()
     if script_tests or changed_wrappers:
-        started = time.perf_counter()
+        started = phase_start("script test discovery")
         indices = set(script_test_indices(build_dir, script_tests, changed_wrappers))
-        phase_report("script test discovery", started, f"{len(indices)} tests")
+        phase_report("script test discovery", started, f"selected_indices={len(indices)}")
     selected_names = set(selected)
     if selected:
         batches = list(chunks(selected))
-        started = time.perf_counter()
+        selected_detail = f"requested_targets={len(selected)}, batches={len(batches)}"
+        started = phase_start("build selected test targets", selected_detail)
         try:
             build_targets(build_dir, batches, "selected test targets")
         finally:
-            phase_report("build selected test targets", started, f"{len(selected)} targets in {len(batches)} batches")
-        started = time.perf_counter()
+            phase_report("build selected test targets", started, selected_detail)
+        started = phase_start("ctest discovery")
         resolutions = ctest_resolutions(build_dir, targets_by_name, selected_names)
-        phase_report("ctest discovery", started, f"{len(resolutions)} tests")
+        phase_report("ctest discovery", started, f"resolved_tests={len(resolutions)}")
         missing = sorted(selected_names - {owner for owner, _ in resolutions.values()})
         if missing:
             raise ValueError("no ctest registration resolved for: " + ", ".join(missing))
         indices.update(index for _, index in resolutions.values())
     if not indices:
-        print("No core/libs test sources changed; the libs build still ran")
-        phase_report("total", total, "0 tests")
+        if build_libs:
+            print("No core/libs test sources changed; the changed product sources were built through the libs target")
+        elif changed_libraries:
+            print("No core/libs test sources changed; the changed product sources were built through their own targets")
+        else:
+            print("No core/libs test sources changed")
+        phase_report("total", total)
         return
     with ctest_index_file("0,0,0," + ",".join(map(str, sorted(indices)))) as selection:
-        started = time.perf_counter()
-        additional = (scheduled_test_owners(build_dir, selection, targets_by_name) | set(required_inputs)) - selected_names
-        phase_report("scheduled test owner discovery", started, f"{len(additional)} targets")
+        started = phase_start("scheduled test owner discovery")
+        owners, scheduled_count = scheduled_test_owners(build_dir, selection, targets_by_name)
+        additional = (owners | set(required_inputs)) - selected_names
+        phase_report("scheduled test owner discovery", started,
+                     f"owner_targets={len(owners)}, additional_owner_targets={len(additional)}")
         if additional:
             batches = list(chunks(sorted(additional, key=str.casefold)))
-            started = time.perf_counter()
+            additional_detail = f"requested_targets={len(additional)}, batches={len(batches)}"
+            started = phase_start("build additional test owners", additional_detail)
             try:
                 build_targets(build_dir, batches, "additional test owners")
             finally:
-                phase_report("build additional test owners", started, f"{len(additional)} targets in {len(batches)} batches")
+                phase_report("build additional test owners", started, additional_detail)
         report_compiler_cache()
-        started = time.perf_counter()
+        ctest_detail = f"scheduled_tests={scheduled_count}, selected_indices={len(indices)}"
+        started = phase_start("ctest", ctest_detail)
         try:
             subprocess.run(["ctest", "--test-dir", str(build_dir), "--output-on-failure", "--timeout", "120",
                             "--parallel", "4", "--no-tests=error", "--repeat", "until-pass:2", "-I", selection,
                             *(["--output-log", str(output_log)] if output_log else [])], check=True)
         finally:
-            phase_report("ctest", started, f"{len(indices)} tests")
-    phase_report("total", total, f"{len(selected_names) + len(additional)} targets, {len(indices)} tests")
+            phase_report("ctest", started, ctest_detail)
+    phase_report("total", total)
 
 
 def main(argv=None):
@@ -402,7 +468,8 @@ def main(argv=None):
                 targets_by_name[name.casefold()] = name
         script_tests = script_test_patterns(changed_paths) if changed_paths is not None else []
         script_tests.extend(re.compile(rf"^{re.escape(name)}$") for name in sorted(library_tests))
-        run(args.build_dir, selected, targets_by_name, args.output_log, script_tests, changed_wrappers, required_inputs)
+        run(args.build_dir, selected, targets_by_name, args.output_log, script_tests, changed_wrappers, required_inputs,
+            library_build_plan(source_root, targets, changed_paths))
     except (OSError, KeyError, TypeError, ValueError, json.JSONDecodeError, subprocess.CalledProcessError) as error:
         print(f"{parser.prog}: {error}", file=sys.stderr)
         return 1
