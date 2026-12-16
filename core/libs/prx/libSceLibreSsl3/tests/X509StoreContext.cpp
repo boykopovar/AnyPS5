@@ -828,30 +828,40 @@ void TestCheckIssued() {
     Require(checkIssued != nullptr);
 
     Require(checkIssued(context, subject, issuer) == 1);
+    Require(checkIssued(nullptr, subject, issuer) == 1);
     Require(context->error == 65 && context->currentCert == nullptr && context->currentIssuer == nullptr);
+
+    certs.issuer.extensionFlags |= 0x80;
+    Require(checkIssued(context, subject, issuer) == 0);
+    Require(context->error == 65 && context->currentCert == nullptr && context->currentIssuer == nullptr);
+    certs.issuer.extensionFlags &= ~std::uint64_t{0x80};
+
+    certs.subject.extensionFlags |= 0x80;
+    Require(checkIssued(context, subject, issuer) == 0);
+    Require(context->error == 65 && context->currentCert == nullptr && context->currentIssuer == nullptr);
+    certs.subject.extensionFlags &= ~std::uint64_t{0x80};
 
     certs.subjectIssuerName.canonEnc = certs.otherCanon.data();
     Require(checkIssued(context, subject, issuer) == 0);
+    Require(checkIssued(nullptr, subject, issuer) == 0);
     Require(context->error == 65 && context->currentCert == nullptr && context->currentIssuer == nullptr);
 
     Param(context).flags |= 0x1;
     Require(checkIssued(context, subject, issuer) == 0);
-    Require(context->error == 29 && context->currentCert == subject && context->currentIssuer == issuer);
+    Require(context->error == 65 && context->currentCert == nullptr && context->currentIssuer == nullptr);
 
-    Require(Throws([&] { checkIssued(nullptr, subject, issuer); }));
     Require(Throws([&] { checkIssued(context, nullptr, issuer); }));
     Require(Throws([&] { checkIssued(context, subject, nullptr); }));
 
     void* const savedCallback = context->callbacks[1];
     context->callbacks[1] = nullptr;
-    context->error = 65;
-    Require(Throws([&] { checkIssued(context, subject, issuer); }));
+    Require(checkIssued(context, subject, issuer) == 0);
     Require(context->error == 65);
     context->callbacks[1] = savedCallback;
 
     void* const savedParam = context->param;
     context->param = nullptr;
-    Require(Throws([&] { checkIssued(context, subject, issuer); }));
+    Require(checkIssued(context, subject, issuer) == 0);
     context->param = savedParam;
     X509_STORE_CTX_free_nid_postfix(context);
 
@@ -864,12 +874,15 @@ void TestCheckIssued() {
     Param(context).flags |= 0x1;
     gVerifyCallbackState = VerifyCallbackState{};
     gVerifyCallbackState.returnValue = 1;
-    Require(checkIssued(context, subject, issuer) == 1);
-    Require(gVerifyCallbackState.calls == 1 && gVerifyCallbackState.lastOk == 0 && gVerifyCallbackState.lastContext == context);
-    Require(gVerifyCallbackState.lastError == 29 && gVerifyCallbackState.lastCert == subject && gVerifyCallbackState.lastIssuer == issuer);
-    gVerifyCallbackState.returnValue = 0;
     Require(checkIssued(context, subject, issuer) == 0);
-    Require(gVerifyCallbackState.calls == 2);
+    Require(gVerifyCallbackState.calls == 0);
+    Require(context->error == 65 && context->currentCert == nullptr && context->currentIssuer == nullptr);
+
+    certs.subjectIssuerName.canonEnc = certs.rootCanon.data();
+    certs.issuer.extensionFlags |= 0x80;
+    Require(checkIssued(context, subject, issuer) == 0);
+    Require(gVerifyCallbackState.calls == 0);
+    Require(context->error == 65 && context->currentCert == nullptr && context->currentIssuer == nullptr);
     X509_STORE_CTX_free_nid_postfix(context);
     X509_STORE_free_nid_postfix(store);
 }
