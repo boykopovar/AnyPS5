@@ -59,12 +59,13 @@ alignas(256) constexpr std::array<std::uint32_t, 12> D16Code{
     0x34020084, 0xe0381000, 0x80001401, 0xbf8c3f70, 0x7e3c0300, 0x7e3e0280, 0xf0201f08, 0x8001141e,
     0x7e3e0281, 0xf0201508, 0x8001141e, 0xbf810000,
 };
-alignas(256) constexpr std::array<std::uint32_t, 5> PackedCode{0x7e3c0300, 0x7e3e0280, 0xf0281108, 0x0001141e, 0xbf810000};
+alignas(256) constexpr std::array<std::uint32_t, 9> PackedCode{0x34020084, 0xe0381000, 0x80001401, 0xbf8c3f70, 0x7e3c0300, 0x7e3e0280, 0xf0281108, 0x0001141e, 0xbf810000};
 alignas(256) constexpr std::array<std::uint32_t, 11> AtomicD16Code{
     0x34020084, 0xe0381000, 0x80001401, 0xbf8c3f70, 0x7e3c0300, 0x7e3e0280, 0xf0441108, 0x0001141e,
     0xf0201108, 0x8001141e, 0xbf810000,
 };
 alignas(256) constexpr std::array<std::uint32_t, 9> PackedWideCode{0x34020084, 0xe0381000, 0x80001401, 0xbf8c3f70, 0x7e3c0300, 0x7e3e0280, 0xf0281308, 0x0001141e, 0xbf810000};
+alignas(256) constexpr std::array<std::uint32_t, 9> PackedFullCode{0x34020084, 0xe0381000, 0x80001401, 0xbf8c3f70, 0x7e3c0300, 0x7e3e0280, 0xf0281f08, 0x0001141e, 0xbf810000};
 alignas(256) constexpr std::array<std::uint32_t, 5> AtomicCode{0x7e3c0300, 0x7e3e0280, 0xf0441108, 0x0001141e, 0xbf810000};
 
 constexpr std::array<std::uint32_t, 24> Edges{
@@ -130,6 +131,8 @@ struct Write {
 constexpr std::array<Write, 2> StoreWrites{{{0u, 0xfu}, {1u, 0x5u}}};
 constexpr std::array<Write, 1> TitleWrites{{{0u, 0x1u}}};
 constexpr std::array<Write, 1> PackedWideWrites{{{0u, 0x3u}}};
+constexpr std::array<Write, 1> PackedSingleWrites{{{0u, 0x1u}}};
+constexpr std::array<Write, 1> PackedFullWrites{{{0u, 0xfu}}};
 
 std::string Hex(std::uint32_t value) {
     char text[16];
@@ -196,10 +199,14 @@ std::uint32_t StoredD16Component(const Format& format, std::uint32_t tid, std::u
     return Saturate(SignExtend(half, 16u), format.bits);
 }
 
-std::uint32_t StoredPackedComponent(const Format& format, std::uint32_t tid, std::uint32_t component) {
+std::uint32_t StoredPackedComponent(const Format& format, std::uint32_t tid, std::uint32_t dmask, std::uint32_t component) {
     const auto shift = component * format.bits;
+    const auto word = shift / 32u;
+    if (((dmask >> word) & 1u) == 0u) return 0u;
+    std::uint32_t index = 0;
+    for (std::uint32_t lower = 0; lower < word; ++lower) index += (dmask >> lower) & 1u;
     const auto mask = format.bits == 32u ? 0xffffffffu : (1u << format.bits) - 1u;
-    return (Value(tid, shift / 32u) >> (shift % 32u)) & mask;
+    return (Value(tid, index) >> (shift % 32u)) & mask;
 }
 
 std::vector<std::uint8_t> Expected(const Format& format, std::span<const Write> writes, bool d16 = false, bool packed = false) {
@@ -208,7 +215,7 @@ std::vector<std::uint8_t> Expected(const Format& format, std::span<const Write> 
         for (const auto& write : writes) {
             auto* texel = bytes.data() + TexelOffset(format, tid, write.row);
             for (std::uint32_t component = 0; component < format.components; ++component) {
-                const auto value = packed ? StoredPackedComponent(format, tid, component) : d16 ? StoredD16Component(format, tid, write.dmask, component) : StoredComponent(format, tid, write.dmask, component);
+                const auto value = packed ? StoredPackedComponent(format, tid, write.dmask, component) : d16 ? StoredD16Component(format, tid, write.dmask, component) : StoredComponent(format, tid, write.dmask, component);
                 std::memcpy(texel + component * format.bits / 8u, &value, format.bits / 8u);
             }
         }
@@ -322,7 +329,7 @@ int main() {
             Store(*device, texels, D16Code, format.format, SwizzleOf(format));
             CheckTexels(texels, format, StoreWrites, "image_store d16", true);
         }
-        RequireRefused(*device, texels, PackedCode, 61u, "storage image descriptor uses an unsupported format", "image_store_pck of 8_8_8_8_SINT");
+        RequireRefused(*device, texels, PackedCode, 73u, "storage image descriptor uses an unsupported format", "image_store_pck of 32_32_32_SINT");
         RequireRefused(*device, texels, AtomicCode, 19u, "atomic image descriptor uses an unsupported format 19", "image_atomic_add of 8_8_SINT");
         RequireRefused(*device, texels, StoreCode, 73u, "storage image descriptor uses an unsupported format", "image_store of 32_32_32_SINT");
         for (const auto index : {2u, 5u, 7u}) {
@@ -332,6 +339,14 @@ int main() {
         for (const auto index : {0u, 1u, 3u}) {
             Store(*device, texels, PackedWideCode, Formats[index].format, SwizzleOf(Formats[index]));
             CheckTexels(texels, Formats[index], PackedWideWrites, "image_store_pck dmask:0x3", false, true);
+        }
+        for (const auto index : {8u, 4u, 6u}) {
+            Store(*device, texels, PackedCode, Formats[index].format, SwizzleOf(Formats[index]));
+            CheckTexels(texels, Formats[index], PackedSingleWrites, "image_store_pck dmask:0x1", false, true);
+            Store(*device, texels, PackedWideCode, Formats[index].format, SwizzleOf(Formats[index]));
+            CheckTexels(texels, Formats[index], PackedWideWrites, "image_store_pck dmask:0x3", false, true);
+            Store(*device, texels, PackedFullCode, Formats[index].format, SwizzleOf(Formats[index]));
+            CheckTexels(texels, Formats[index], PackedFullWrites, "image_store_pck dmask:0xf", false, true);
         }
         Store(*device, texels, AtomicD16Code, Formats[2].format, IdentitySwizzle);
         CheckTexels(texels, Formats[2], TitleWrites, "image_store d16 after image_atomic_add", true);
