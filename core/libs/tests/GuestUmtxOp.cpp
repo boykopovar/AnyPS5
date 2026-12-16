@@ -353,6 +353,20 @@ static void NwakeReadsOnlyTheCountedEntries() {
     Require(Umtx(addresses, UMTX_OP_NWAKE_PRIVATE, 1) == 0);
 }
 
+struct GuestSemaphore {
+    std::uint32_t hasWaiters;
+    std::uint32_t count;
+    std::uint32_t flags;
+};
+
+static void AwaitRegistered(GuestSemaphore& sem) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (std::atomic_ref<std::uint32_t>(sem.hasWaiters).load() == 0) {
+        Require(std::chrono::steady_clock::now() < deadline);
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+}
+
 class GuardedPage {
 public:
     GuardedPage() {
@@ -405,21 +419,18 @@ static void NwakeRejectsAnUnreadableAddressArray() {
 
 static void NwakeLeavesAWaiterAsleepWhenTheFirstBatchIsUnreadable() {
     GuardedPage pages;
-    std::uint32_t word = 1;
-    std::atomic<int> started{0};
+    GuestSemaphore sem{0, 0, 0};
     std::atomic<int> finished{0};
     int result = -2;
     std::thread waiter([&] {
         KernelTimespec failsafe = FailsafeTimeout();
-        ++started;
-        result = Umtx(&word, UMTX_OP_WAIT_UINT_PRIVATE, 1, SizeOf(sizeof(failsafe)), &failsafe);
+        result = Umtx(&sem, UMTX_OP_SEM_WAIT, 0, SizeOf(sizeof(failsafe)), &failsafe);
         ++finished;
     });
-    AwaitCount(started, 1);
-    std::this_thread::sleep_for(SETTLE);
+    AwaitRegistered(sem);
 
     void** const addresses = pages.EndingAtTheGuard<void*>(1);
-    addresses[0] = &word;
+    addresses[0] = &sem;
     Require(FailsWith(Umtx(addresses, UMTX_OP_NWAKE_PRIVATE, 2), GUEST_EFAULT));
     std::this_thread::sleep_for(SETTLE);
     Require(finished.load() == 0);
@@ -433,19 +444,16 @@ static void NwakeWakesTheEarlierBatchesBeforeAnUnreadableOne() {
     constexpr std::size_t batch = 128;
     for (const std::uint64_t count : {std::uint64_t{batch + 1}, std::uint64_t{0x7fffffff}}) {
         GuardedPage pages;
-        std::uint32_t first = 1;
+        GuestSemaphore first{0, 0, 0};
         std::uint32_t other = 1;
-        std::atomic<int> started{0};
         std::atomic<int> finished{0};
         int result = -2;
         std::thread waiter([&] {
             KernelTimespec failsafe = FailsafeTimeout();
-            ++started;
-            result = Umtx(&first, UMTX_OP_WAIT_UINT_PRIVATE, 1, SizeOf(sizeof(failsafe)), &failsafe);
+            result = Umtx(&first, UMTX_OP_SEM_WAIT, 0, SizeOf(sizeof(failsafe)), &failsafe);
             ++finished;
         });
-        AwaitCount(started, 1);
-        std::this_thread::sleep_for(SETTLE);
+        AwaitRegistered(first);
 
         void** const addresses = pages.EndingAtTheGuard<void*>(batch);
         addresses[0] = &first;
@@ -460,27 +468,24 @@ static void NwakeWakesTheEarlierBatchesBeforeAnUnreadableOne() {
 static void NwakeWalksEveryBatchOfAReadableArray() {
     constexpr std::size_t batch = 128;
     for (const std::size_t entries : {batch, batch + 1}) {
-        std::uint32_t first = 1;
-        std::uint32_t last = 1;
-        std::atomic<int> started{0};
+        GuestSemaphore first{0, 0, 0};
+        GuestSemaphore last{0, 0, 0};
         std::atomic<int> finished{0};
         int results[2] = {-2, -2};
         std::vector<void*> addresses(entries, &first);
         addresses.back() = &last;
         std::thread firstWaiter([&] {
             KernelTimespec failsafe = FailsafeTimeout();
-            ++started;
-            results[0] = Umtx(&first, UMTX_OP_WAIT_UINT_PRIVATE, 1, SizeOf(sizeof(failsafe)), &failsafe);
+            results[0] = Umtx(&first, UMTX_OP_SEM_WAIT, 0, SizeOf(sizeof(failsafe)), &failsafe);
             ++finished;
         });
         std::thread lastWaiter([&] {
             KernelTimespec failsafe = FailsafeTimeout();
-            ++started;
-            results[1] = Umtx(&last, UMTX_OP_WAIT_UINT_PRIVATE, 1, SizeOf(sizeof(failsafe)), &failsafe);
+            results[1] = Umtx(&last, UMTX_OP_SEM_WAIT, 0, SizeOf(sizeof(failsafe)), &failsafe);
             ++finished;
         });
-        AwaitCount(started, 2);
-        std::this_thread::sleep_for(SETTLE);
+        AwaitRegistered(first);
+        AwaitRegistered(last);
         Require(Umtx(addresses.data(), UMTX_OP_NWAKE_PRIVATE, entries) == 0);
         AwaitCount(finished, 2);
         firstWaiter.join();
@@ -501,12 +506,6 @@ static void SetCeilingRejectsAnUnreadableMutex() {
     Umutex plain;
     Require(FailsWith(Umtx(&plain, UMTX_OP_SET_CEILING, 0), GUEST_EINVAL));
 }
-
-struct GuestSemaphore {
-    std::uint32_t hasWaiters;
-    std::uint32_t count;
-    std::uint32_t flags;
-};
 
 static void SemWaitReturnsAtOnceWhileTheCountIsNonzero() {
     GuestSemaphore sem{0, 2, 0};
