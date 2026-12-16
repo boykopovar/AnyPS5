@@ -380,6 +380,7 @@ struct Request::State {
     const int id;
     Url url;
     const int version;
+    bool useHttp2 = false;
     int sslContext;
     const std::shared_ptr<Capacity> capacity;
     bool acquired = false;
@@ -391,6 +392,7 @@ struct Request::State {
     std::atomic<bool> deleted{false};
     int streamFailure = 0;
     bool started = false;
+    std::vector<std::uint8_t> partialBody;
     bool callbackActive = false;
     bool inParser = false;
     bool closeSession = false;
@@ -441,7 +443,7 @@ struct Request::State {
     bool ignoresTotalTimeout = false;
 
     State(int id, int version, int context, std::shared_ptr<Capacity> capacity, Settings options, std::string verb, std::string target, bool ignoresOverallTimeout)
-        : id(id), url(Parse(target)), version(version == 3 && !url.secure ? 2 : version), sslContext(context), capacity(std::move(capacity)), settings(std::move(options)), method(std::move(verb)), ignoresTotalTimeout(ignoresOverallTimeout) {
+        : id(id), url(Parse(target)), version(version), sslContext(context), capacity(std::move(capacity)), settings(std::move(options)), method(std::move(verb)), ignoresTotalTimeout(ignoresOverallTimeout) {
         Require(!method.empty() && nghttp2_check_method(reinterpret_cast<const std::uint8_t*>(method.data()), method.size()),
             "sceHttp2CreateRequestWithURL: invalid method");
         Require(version >= 1 && version <= 3, "sceHttp2: unsupported version");
@@ -640,6 +642,7 @@ struct Request::State {
     }
 
     int Connect() {
+        useHttp2 = false;
 #ifdef _WIN32
         const int startup = sceNetSocket("http2-resolver", 2, 1, 0);
         Require(startup >= 0, "sceHttp2: network initialization failed; console error mapping is unknown");
@@ -693,7 +696,7 @@ struct Request::State {
         Require(SslTrustSystemRoots_nid_no_patch(ssl) == 0, "sceHttp2: system CA list unavailable");
         Require(sceSslDisableVerifyOption(ssl, 0x3d) == 0 && sceSslEnableVerifyOption(ssl, settings.verifyFlags) == 0,
             "sceHttp2: SSL verification options rejected");
-        Require(sceSslSetAlpn(ssl, version == 3 ? "h2" : "http/1.1") == 0, "sceHttp2: ALPN setup failed");
+        Require(sceSslSetAlpn(ssl, version == 3 ? "h2,http/1.1" : "http/1.1") == 0, "sceHttp2: ALPN setup failed");
         if (settings.sslCallback) Require(sceSslSetVerifyCallback(ssl, Verify_nid_no_patch, this) == 0, "sceHttp2: SSL callback setup failed");
         const auto handshakeDeadline = Deadline(settings.recvTimeout, ReceiveTimedOut);
         for (;;) {
@@ -706,8 +709,10 @@ struct Request::State {
         if (std::find(HandshakeFailures.begin(), HandshakeFailures.end(), result) != HandshakeFailures.end()) return result;
         Require(result == 0, "sceHttp2: TLS failed; console error mapping is unknown");
         const char* selected = sceSslGetAlpnSelected(ssl);
-        Require(version == 3 ? selected && std::string_view(selected) == "h2" : !selected || std::string_view(selected) == "http/1.1",
+        const bool negotiatedHttp2 = version == 3 && selected && std::string_view(selected) == "h2";
+        Require(negotiatedHttp2 || !selected || std::string_view(selected) == "http/1.1",
             "sceHttp2: server negotiated an unsupported protocol");
+        useHttp2 = negotiatedHttp2;
         return 0;
     }
 
@@ -1213,7 +1218,9 @@ int Request::Send(const void* data, std::size_t size) {
     Require(!state->started, "sceHttp2SendRequest: request reuse is not implemented");
     Require(data || size == 0, "sceHttp2SendRequest: null body");
     const bool disconnected = std::getenv("APS5_NET_DISCONNECTED") != nullptr;
-    Require(disconnected || state->settings.noContentLength || size == state->settings.contentLength, "sceHttp2SendRequest: body length mismatch");
+    const bool declared = !disconnected && !state->settings.noContentLength && !state->cancelled.load();
+    const std::size_t collected = state->partialBody.size();
+    Require(!declared || (collected <= state->settings.contentLength && size <= state->settings.contentLength - collected), "sceHttp2SendRequest: body length mismatch");
     Require(disconnected || state->version != 1 || !state->settings.noContentLength || size == 0, "sceHttp2: HTTP1.0 upload without a length is unsupported");
     std::vector<std::uint8_t> nativeBody;
     if (size) {
@@ -1229,6 +1236,19 @@ int Request::Send(const void* data, std::size_t size) {
             return InvalidValue;
         }
     }
+    if (declared) {
+        const bool complete = collected + size == state->settings.contentLength;
+        if (!complete || collected) {
+            try {
+                state->partialBody.insert(state->partialBody.end(), nativeBody.begin(), nativeBody.end());
+            } catch (const std::bad_alloc&) {
+                return InvalidValue;
+            }
+            if (!complete) return 0;
+            nativeBody = std::move(state->partialBody);
+        }
+    }
+    state->partialBody.clear();
     state->started = true;
     state->totalDeadline = Clock::now() + std::chrono::microseconds(state->settings.timeout);
     try {
@@ -1236,8 +1256,8 @@ int Request::Send(const void* data, std::size_t size) {
             state->Check(state->Total());
             state->Raise(NetworkError, "sceHttp2: network disconnected");
         }
-        const void* payload = size ? nativeBody.data() : data;
-        std::size_t payloadSize = size;
+        const void* payload = nativeBody.empty() ? data : nativeBody.data();
+        std::size_t payloadSize = nativeBody.size();
         for (unsigned redirects = 0;; ++redirects) {
             const int active = state->capacity->active.fetch_add(1);
             state->acquired = true;
@@ -1249,7 +1269,7 @@ int Request::Send(const void* data, std::size_t size) {
             } callbackGuard(state->callbackLock, lock);
             state->networkResult = state->Connect();
             if (state->networkResult < 0) { state->Close(); return state->networkResult; }
-            if (state->version < 3) state->SendHttp1(payload, payloadSize);
+            if (!state->useHttp2) state->SendHttp1(payload, payloadSize);
             else {
                 state->Setup(payload, payloadSize);
                 const auto sendDeadline = Earlier(state->Deadline(state->settings.sendTimeout, SendTimedOut),
@@ -1285,7 +1305,6 @@ int Request::Send(const void* data, std::size_t size) {
             Require(!method.empty() && nghttp2_check_method(reinterpret_cast<const std::uint8_t*>(method.data()), method.size()) && method != "CONNECT",
                 "sceHttp2: redirect callback returned an unsupported method");
             auto target = RedirectTarget(state->url, state->location);
-            Require(state->version != 3 || target.secure, "sceHttp2: cleartext HTTP2 redirect is unsupported");
             const bool differentOrigin = target.secure != state->url.secure || Lower(target.host) != Lower(state->url.host) || target.port != state->url.port;
             const bool dropBody = (retrieve || method != state->method) && (method == "GET" || method == "HEAD");
             std::erase_if(state->settings.headers, [&](const auto& header) {
@@ -1298,8 +1317,14 @@ int Request::Send(const void* data, std::size_t size) {
             state->Close();
             state->method = std::move(method);
             state->url = std::move(target);
+            state->useHttp2 = false;
             state->ready = state->ended = false;
             state->status = state->blockStatus = 0;
+            state->hasAuthChallenge = state->hasProxyAuthChallenge = false;
+            state->blockHeaders.clear();
+            state->allHeaders.clear();
+            state->trailerHeaders.clear();
+            state->trailerBlock = false;
             state->location.clear();
             state->hasLocation = state->hasLength = false;
             state->contentLength = 0;
@@ -1319,6 +1344,8 @@ int Request::Send(const void* data, std::size_t size) {
             state->chunked = state->chunkTerminator = false;
             state->chunkRemaining = state->remaining = 0;
             state->rawHeaders.clear();
+            state->strippedSource.clear();
+            state->strippedHeaders.clear();
             state->http1HeaderBlocks = 0;
         }
         state->upload = nullptr;
@@ -1341,7 +1368,7 @@ int Request::Read(void* data, std::size_t size) {
     if (!size) return 0;
     if (state->ended && state->body.empty()) return 0;
     try {
-        if (state->version < 3 && !state->Inflating() && !state->inflatedGzip) {
+        if (!state->useHttp2 && !state->Inflating() && !state->inflatedGzip) {
             const auto deadline = state->Deadline(state->settings.recvTimeout, ReceiveTimedOut);
             std::array<std::uint8_t, 16384> staging;
             const auto limit = std::min(size, static_cast<std::size_t>(std::numeric_limits<int>::max()));
@@ -1353,7 +1380,7 @@ int Request::Read(void* data, std::size_t size) {
         }
         const auto deadline = state->Deadline(state->settings.recvTimeout, ReceiveTimedOut);
         state->Check(deadline);
-        if (state->version < 3) state->FinishHttp1Gzip(deadline);
+        if (!state->useHttp2) state->FinishHttp1Gzip(deadline);
         else {
             struct CallbackLockGuard {
                 std::unique_lock<std::mutex>*& slot;
@@ -1368,7 +1395,7 @@ int Request::Read(void* data, std::size_t size) {
         if (count && !Http2Guest::CopyOut(data, state->body.data() + state->bodyOffset, count)) throw RequestFailure{InvalidValue};
         state->bodyOffset += count;
         if (state->bodyOffset == state->body.size()) { state->body.clear(); state->bodyOffset = 0; }
-        if (count && !state->ended) CheckNg(nghttp2_session_consume(state->session, state->stream, count));
+        if (state->useHttp2 && count && !state->ended) CheckNg(nghttp2_session_consume(state->session, state->stream, count));
         if (state->ended && state->body.empty()) state->Close();
         return static_cast<int>(count);
     } catch (const RequestFailure& failure) {
@@ -1407,7 +1434,7 @@ int Request::Headers(char** header, std::size_t* size) {
     if (state->networkResult) return state->networkResult;
     Require(header && size && state->ready, "sceHttp2GetAllResponseHeaders: null output or response unavailable");
     if (!GuestWritable_nid_no_patch(header, sizeof(*header)) || !GuestWritable_nid_no_patch(size, sizeof(*size))) return NullPointer;
-    auto& block = state->version < 3 ? state->rawHeaders : state->allHeaders;
+    auto& block = state->useHttp2 ? state->allHeaders : state->rawHeaders;
     char* outputHeader = block.data();
     std::size_t outputSize = block.size();
     if (state->settings.inflateGzip && state->settings.stripGzipHeaders && GzipEncoded(block)) {
@@ -1418,7 +1445,7 @@ int Request::Headers(char** header, std::size_t* size) {
         outputHeader = state->strippedHeaders.data();
         outputSize = state->strippedHeaders.size();
     }
-    if (state->version < 3) ++outputSize;
+    if (!state->useHttp2) ++outputSize;
     return Http2Guest::Store(header, outputHeader) && Http2Guest::Store(size, outputSize) ? 0 : NullPointer;
 }
 
