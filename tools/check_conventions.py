@@ -302,11 +302,7 @@ class Check:
                             debt = self.stub_debt()
                         if not listed(debt, match.group(1), path):
                             self.report("silent-stub", path, number, match.group(1))
-            if "ApplicationHeapRegister_nid_no_patch" in stripped:
-                added = {number for number, _ in lines}
-                for first, last, table in short_heap_tables(stripped):
-                    if added.intersection(range(first, last + 1)):
-                        self.report("heap-table", path, first, table)
+        self.heap_tables()
         self.touched_stubs(debt)
         self.duplicates(exports)
         self.unknown_nids(unknowns, symbols)
@@ -320,6 +316,19 @@ class Check:
                     self.report("comment", path, number)
         if self.changes_debt():
             self.findings = [finding for finding in self.findings if finding[0] != "comment"]
+
+    def heap_tables(self):
+        for path in sorted(set(self.added) | set(self.deletions)):
+            if PurePosixPath(path).suffix not in CPP or path.startswith("3rdparty/") or path not in self.tree:
+                continue
+            stripped = cpp_text(self.show(path))
+            if "ApplicationHeapRegister_nid_no_patch" not in stripped:
+                continue
+            added = {number for number, _ in self.added.get(path, ())}
+            deleted = self.deletions.get(path, ())
+            for first, last, table in short_heap_tables(stripped):
+                if added.intersection(range(first, last + 1)) or any(first <= number < last for number in deleted):
+                    self.report("heap-table", path, first, table)
 
     def touched_stubs(self, debt):
         seen = {(path, line) for rule, path, line, _ in self.findings if rule == "silent-stub"}
@@ -1453,31 +1462,10 @@ def initializer_entries(text, position):
     return items + content, end
 
 
-def statement_end(text, position):
-    depth = 0
-    for index in range(position, len(text)):
-        if text[index] in "([{":
-            depth += 1
-        elif text[index] in ")]}":
-            depth -= 1
-            if depth < 0:
-                return index
-            if depth == 0 and text[index] == "}":
-                return else_end(text, index + 1)
-        elif text[index] == ";" and depth == 0:
-            return else_end(text, index + 1)
-    return len(text)
-
-
-def else_end(text, position):
-    branch = re.match(r"\s*else\b", text[position:])
-    return statement_end(text, position + branch.end()) if branch else position
-
-
 def parameter_body(text, scopes, position):
     """("parameter" or "condition", the brace of the body that follows the parentheses holding position, -1 when none follows,
-    the closing parenthesis), or None when position is not inside parentheses of its block. A for, if, while or switch holds a
-    condition, not parameters."""
+    where the statement or declaration starts), or None when position is not inside parentheses of its block. A for, if, while or
+    switch holds a condition, not parameters."""
     inner = max((start for start, end, _ in scopes if start < position < end), default=-1)
     depth, paren = 0, None
     for index in range(position - 1, inner, -1):
@@ -1490,7 +1478,8 @@ def parameter_body(text, scopes, position):
             depth -= 1
     if paren is None:
         return None
-    kind = "condition" if re.search(r"\b(?:for|if|while|switch)\s*$", text[:paren]) else "parameter"
+    control = re.search(r"\b(?:for|if|while|switch)\s*$", text[:paren])
+    kind, start = ("condition", control.start()) if control else ("parameter", paren)
     depth = 0
     for index in range(paren, len(text)):
         if text[index] == "(":
@@ -1499,8 +1488,8 @@ def parameter_body(text, scopes, position):
             depth -= 1
             if depth == 0:
                 tail = re.match(r"[^;{}]*", text[index + 1:]).end() + index + 1
-                return kind, tail if tail < len(text) and text[tail] == "{" else -1, index
-    return kind, -1, len(text)
+                return kind, tail if tail < len(text) and text[tail] == "{" else -1, start
+    return kind, -1, start
 
 
 def short_heap_tables(text):
@@ -1520,7 +1509,7 @@ def short_heap_tables(text):
             if match.group("c_name"):
                 entries = HEAP_TABLE_ENTRIES
         elif holder is not None:
-            visible_until = statement_end(text, holder[2] + 1)
+            visible_until = env_reference._statement_end(text, holder[2]) + 1
         if entries is None:
             initializer = initializer_entries(text, match.end())
             if initializer is None:

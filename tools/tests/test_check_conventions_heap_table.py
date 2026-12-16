@@ -123,6 +123,14 @@ class ShortHeapTableTests(unittest.TestCase):
                 "    }\n}\n")
         self.assertEqual(short_heap_tables(text), [(2, 2, "void* api[7]")])
 
+    def test_a_do_body_ends_after_its_condition(self):
+        text = ("void R() {\n    if (void* api[7] = {}; true)\n"
+                "        do {} while ((ApplicationHeapRegister_nid_no_patch(api), false));\n}\n")
+        self.assertEqual(short_heap_tables(text), [(2, 2, "void* api[7]")])
+        text = ("void* api[10]{};\nvoid R() {\n    for (void* api[7] = {}; false; ) do {} while (false);\n"
+                "    ApplicationHeapRegister_nid_no_patch(api);\n}\n")
+        self.assertEqual(short_heap_tables(text), [])
+
     def test_a_class_after_preprocessor_lines(self):
         text = "#include <array>\nstruct H {\n    void R() { ApplicationHeapRegister_nid_no_patch(api); }\n    void* api[7];\n};\n"
         self.assertEqual(short_heap_tables(text), [(4, 4, "void* api[7]")])
@@ -188,6 +196,15 @@ class HeapTableRuleTests(unittest.TestCase):
         before = registered("void* api[] = {\n" + entries + "    };")
         after = before.replace(entries, "".join("        nullptr,\n" for _ in range(6)) + "        nullptr\n")
         self.assertEqual(self.findings(before, after), [("heap-table", SOURCE, 2, "void* api[]")])
+
+    def test_a_table_whose_entries_are_only_removed(self):
+        entries = "".join("        nullptr,\n" for _ in range(10))
+        before = registered("void* api[] = {\n" + entries + "    };")
+        after = before.replace(entries, "".join("        nullptr,\n" for _ in range(7)))
+        self.assertEqual(self.findings(before, after), [("heap-table", SOURCE, 2, "void* api[]")])
+
+    def test_a_removal_beside_an_unchanged_short_table(self):
+        self.assertEqual(self.findings("int Removed();\n" + SHORT + "int Removed();\n", SHORT), [])
 
     def test_a_table_in_a_comment_is_not_reported(self):
         self.assertEqual(self.findings("int Existing();\n", "int Existing();\n" + SHORT.replace("    std::array", "    // std::array")),
