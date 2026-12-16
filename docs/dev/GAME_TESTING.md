@@ -164,10 +164,11 @@ Keep AI-generated analysis separate from measured data, and say which is which.
 
 ## Grouping run reports
 
-To see whether several runs hit the same missing function, keep each `anyps5-report.json` in its own folder and run:
+To see whether several runs hit the same missing function, keep each `anyps5-report.json` in its own folder.
+Run this command from the repository root on Linux. On Windows, replace `python3` with `py -3`.
 
 ```sh
-python tools/run_report_summary.py --triage first/anyps5-report.json second/anyps5-report.json
+python3 tools/run_report_summary.py --triage first/anyps5-report.json second/anyps5-report.json
 ```
 
 The JSON groups runs by title ID, content version and build identity (commit, release and modified flag).
