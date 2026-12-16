@@ -1,4 +1,5 @@
 #include "prx/libwebrtc/libwebrtc.hpp"
+#include "prx/libwebrtc/include/NetworkManager.hpp"
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -317,6 +318,61 @@ void TestMakeNetworkKey() {
     RequireFault([&] { _ZN3rtc14MakeNetworkKeyENSt8__sce_v217basic_string_viewIcNS0_11char_traitsIcEEEERKNS_9IPAddressEi_nid_postfix(reinterpret_cast<WebRtcGuestString*>(pages.ReadOnly()), "a", 1, &ip, 1); });
 }
 
+WebRtcNetwork MakeNetwork(std::string_view description, const WebRtcIpAddress& prefix, std::int32_t prefixLength, std::int32_t type, std::int32_t underlyingType, std::uint16_t id) {
+    WebRtcNetwork network;
+    std::memset(&network, 0x6B, sizeof(network));
+    SetString(network.description, description);
+    network.prefix = prefix;
+    network.prefixLength = prefixLength;
+    network.type = type;
+    network.underlyingTypeForVpn = underlyingType;
+    network.id = id;
+    return network;
+}
+
+std::string NetworkText(std::string_view description, const WebRtcIpAddress& prefix, std::int32_t prefixLength, std::int32_t type, std::int32_t underlyingType, std::uint16_t id, std::size_t capacity, std::source_location location = std::source_location::current()) {
+    WebRtcNetwork network = MakeNetwork(description, prefix, prefixLength, type, underlyingType, id);
+    WebRtcGuestString result = Blank();
+    Require(_ZNK3rtc7Network8ToStringB8__sce_v2Ev_nid_postfix(&result, &network) == &result, location);
+    std::string text(WebRtcGuestStringData(result), result.size);
+    Require(result.capacity == capacity, location);
+    Release(result);
+    Release(network.description);
+    return text;
+}
+
+void TestNetworkToString() {
+    Require(NetworkText("Intel Ethernet adapter", V4(192, 168, 1, 0), 24, 1, 0, 3, 47) == "Net[Intel:192.168.1.x/24:Ethernet:id=3]");
+    Require(NetworkText("utun2", V6({0xfd, 0x00, 0x12, 0x34, 0x56, 0x78}), 64, 8, 2, 7, 70) == "Net[utun2:fd00:1234:5678:x:x:x:x:x/64:VPN/Wifi:id=7]");
+    Require(NetworkText("", Address(0, {}), 0, 32, 0, 65535, 31) == "Net[:/0:Wildcard:id=65535]");
+    Require(NetworkText("eth0", V4(10, 0, 0, 0), 8, 3, 0, 1, 31) == "Net[eth0:10.0.0.x/8::id=1]");
+    Require(NetworkText("tun0 vpn", V4(10, 8, 0, 0), 24, 8, 64 + 1, 2, 31) == "Net[tun0:10.8.0.x/24:VPN/:id=2]");
+    Require(NetworkText(" lo", V4(127, 0, 0, 0), -1, 16, 8, 0, 47) == "Net[:127.0.0.x/-1:Loopback:id=0]");
+    const std::string name(40, 'x');
+    Require(NetworkText(name + " modem", V4(10, 1, 2, 0), 16, 512, 0, 9, 105) == "Net[" + name + ":10.1.2.x/16:Cellular5G:id=9]");
+    Require(NetworkText("wwan", V4(1, 2, 3, 4), 32, 4, 0, 5, 47) == "Net[wwan:1.2.3.x/32:Cellular:id=5]");
+    Require(NetworkText("wwan", V4(1, 2, 3, 4), 32, 64, 0, 5, 47) == "Net[wwan:1.2.3.x/32:Cellular2G:id=5]");
+    Require(NetworkText("wwan", V4(1, 2, 3, 4), 32, 128, 0, 5, 47) == "Net[wwan:1.2.3.x/32:Cellular3G:id=5]");
+    Require(NetworkText("wwan", V4(1, 2, 3, 4), 32, 256, 0, 5, 47) == "Net[wwan:1.2.3.x/32:Cellular4G:id=5]");
+    Require(NetworkText("wlan", V4(1, 2, 3, 4), 32, 0, 0, 5, 47) == "Net[wlan:1.2.3.x/32:Unknown:id=5]");
+
+    GuardedPages pages;
+    WebRtcGuestString result = Blank();
+    RequireFault([&] { _ZNK3rtc7Network8ToStringB8__sce_v2Ev_nid_postfix(&result, reinterpret_cast<WebRtcNetwork*>(pages.Guard())); });
+    RequireFault([&] { _ZNK3rtc7Network8ToStringB8__sce_v2Ev_nid_postfix(&result, nullptr); });
+    WebRtcNetwork network = MakeNetwork("eth0", V4(1, 2, 3, 4), 8, 1, 0, 1);
+    RequireFault([&] { _ZNK3rtc7Network8ToStringB8__sce_v2Ev_nid_postfix(reinterpret_cast<WebRtcGuestString*>(pages.ReadOnly()), &network); });
+    WebRtcNetwork unreadable = network;
+    unreadable.description.size = 20;
+    unreadable.description.capacity = 31;
+    unreadable.description.pointer = reinterpret_cast<char*>(pages.Guard());
+    RequireFault([&] { _ZNK3rtc7Network8ToStringB8__sce_v2Ev_nid_postfix(&result, &unreadable); });
+    auto* tail = reinterpret_cast<WebRtcNetwork*>(pages.Guard() - offsetof(WebRtcNetwork, id));
+    pages.WriteReadOnly(pages.pageSize - offsetof(WebRtcNetwork, id), &network, offsetof(WebRtcNetwork, id));
+    RequireFault([&] { _ZNK3rtc7Network8ToStringB8__sce_v2Ev_nid_postfix(&result, tail); });
+    Release(network.description);
+}
+
 std::string FullName(std::string_view name, std::size_t capacity, std::source_location location = std::source_location::current()) {
     WebRtcGuestString result = Blank();
     Require(_ZN6webrtc11field_trial12FindFullNameENSt8__sce_v217basic_string_viewIcNS1_11char_traitsIcEEEE_nid_postfix(&result, name.data(), name.size()) == &result, location);
@@ -452,6 +508,7 @@ int main(int argc, char** argv) {
     TestIpAddressToString();
     TestSocketAddressToSensitiveString();
     TestMakeNetworkKey();
+    TestNetworkToString();
     TestFindFullName();
     TestH264ProfileLevelIdToString();
     Require(*__error_nid_postfix() == savedErrno);
