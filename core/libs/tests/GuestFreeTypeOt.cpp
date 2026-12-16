@@ -32,6 +32,7 @@
 #include <cstring>
 #include <exception>
 #include <random>
+#include <stdexcept>
 #include <string>
 #include <vector>
 #ifdef _WIN32
@@ -293,13 +294,25 @@ void Libraries() {
             "reject a missing renderer");
     for (FreeType::GuestLibrary* queried : {library, static_cast<FreeType::GuestLibrary*>(nullptr)}) {
         std::array<std::int32_t, 3> actual{-1, -1, -1};
-        std::array<FT_Int, 3> expected{-1, -1, -1};
+        const std::array<std::int32_t, 3> expected = queried ? std::array<std::int32_t, 3>{2, 4, 11} : std::array<std::int32_t, 3>{};
         forwarded.version(queried, &actual[0], &actual[1], &actual[2]);
-        FT_Library_Version(queried ? native : nullptr, &expected[0], &expected[1], &expected[2]);
-        Require(actual[0] == expected[0] && actual[1] == expected[1] && actual[2] == expected[2], "library version");
+        Require(actual == expected, "library version");
         std::int32_t minor = -1;
         forwarded.version(queried, nullptr, &minor, nullptr);
         Require(minor == expected[1], "library minor version alone");
+        std::int32_t shared = -1;
+        forwarded.version(queried, &shared, &shared, &shared);
+        Require(shared == expected[2], "library version into one output");
+    }
+    {
+        std::array<std::int32_t, 3> untouched{-1, -1, -1};
+        bool refused = false;
+        try {
+            forwarded.version(reinterpret_cast<FreeType::GuestLibrary*>(std::uintptr_t{1}), &untouched[0], &untouched[1], &untouched[2]);
+        } catch (const std::invalid_argument& error) {
+            refused = std::strcmp(error.what(), "FT_Library_Version: unreadable library") == 0;
+        }
+        Require(refused && untouched == std::array<std::int32_t, 3>{-1, -1, -1}, "library version of an unreadable library");
     }
 
     GuestOutline outline{1, 2, nullptr, nullptr, nullptr, 3};
@@ -1080,7 +1093,7 @@ int main(int argc, char** argv) {
     ValidatorErrors(validatorError);
     ValidatorErrorStoresBeforeFault(validatorError);
     if (forwards) {
-        Resolve(forwarded.version, library, patched, "5qqbXOGlHw4", "FT_Library_Version_nid_postfix");
+        Resolve(forwarded.version, library, patched, "5qqbXOGlHw4", "sceFreeTypeOtLibraryVersion_nid_no_patch");
         Resolve(forwarded.pixelSizes, library, patched, "lJxMIwj81SQ", "FT_Set_Pixel_Sizes_nid_postfix");
         Resolve(forwarded.load, library, patched, "M156RuYoUbU", "FT_Load_Glyph_nid_postfix");
         Resolve(forwarded.hasGlyphNames, library, patched, "x8y0qzLiYOU", "FT_Has_PS_Glyph_Names_nid_postfix");

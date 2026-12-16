@@ -273,11 +273,6 @@ int APS5_VABI FT_Init_FreeTypeForward_nid_no_patch(FreeType::GuestLibrary** alib
 }
 APS5_EXPORT("GNsiLzm4SH8", FT_Init_FreeTypeForward_nid_no_patch);
 
-void APS5_VABI FT_Library_VersionForward_nid_no_patch(FreeType::GuestLibrary* library, std::int32_t* major, std::int32_t* minor, std::int32_t* patch) {
-    return FT_Library_Version_nid_postfix(library, major, minor, patch);
-}
-APS5_EXPORT("5qqbXOGlHw4", FT_Library_VersionForward_nid_no_patch);
-
 void APS5_VABI FT_List_AddForward_nid_no_patch(FreeType::GuestListRec* list, FreeType::GuestListNodeRec* node) {
     return FT_List_Add_nid_postfix(list, node);
 }
