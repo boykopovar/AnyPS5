@@ -37,6 +37,7 @@ struct ResidentShadow {
         std::uint64_t importSerial = 0;
         GuestTopology topology;
         bool published = false;
+        bool current = false;
         std::mutex hostMutex;
         std::vector<std::byte> host;
     };
@@ -369,6 +370,9 @@ bool land(const std::shared_ptr<ResidentShadow>& shadow, Recorder& recorder, Res
         }
     }
     const auto owed = shadow->back.owed;
+    const auto bytes = static_cast<std::size_t>(shadow->end - shadow->begin);
+    static_cast<void>(GuestMemory::CollectWrites(shadow->begin, bytes));
+    const bool unchanged = GuestMemory::UnchangedSince(shadow->begin, bytes, shadow->in.generation);
     try {
         recordCopyBack(*shadow->back.context, *shadow, recorder);
         if (!owed.empty()) {
@@ -385,9 +389,14 @@ bool land(const std::shared_ptr<ResidentShadow>& shadow, Recorder& recorder, Res
         shadow->back.landing = false;
         throw;
     }
-    if (!owed.empty()) {
+    if (!owed.empty() && unchanged) {
         shadow->in.generation = GuestMemory::TrackerGeneration();
+        shadow->in.forgetStamp = GuestMemory::ForgetStamp(shadow->begin, bytes);
         if (shadow->in.note != 0) shadow->in.note = NewestViewNote(recorder, shadow->in.topology.views);
+        shadow->in.current = shadow->in.published;
+    } else if (!owed.empty()) {
+        shadow->in.published = false;
+        shadow->in.current = false;
     }
     {
         std::lock_guard lock(Shadows().mutex);
@@ -819,11 +828,12 @@ std::shared_ptr<ResidentShadow> Joinable(const Context& context, const Recorder&
     if (shadow->device != context.device || shadow->recorderId != recorder.Id() || shadow->buffer == nullptr || shadow->back.snapshot == nullptr || shadow->buffer->Handle() != buffer.Handle()) return nullptr;
     if (shadow->back.source != copySource || shadow->back.sourceBase != copySourceBase) return nullptr;
     if (!shadow->back.owed.empty() && shadow->back.passEnd.expired() && !shadow->back.counted) return nullptr;
-    if (!shadow->in.published || (shadow->in.note == 0 && !shadow->back.counted)) return nullptr;
     const auto topology = StagedRangeTopology(begin, end);
-    if (topology.listing != ViewListing::Listed || topology != shadow->in.topology) return nullptr;
+    if (!shadow->in.published || topology.listing != ViewListing::Listed || topology != shadow->in.topology) return nullptr;
     const auto newest = NewestViewNote(recorder, topology.views);
-    if (newest != shadow->in.note && !(shadow->back.counted && newest == 0)) return nullptr;
+    const bool landed = newest == 0 && shadow->in.current && !shadow->back.counted && shadow->back.owed.empty() && SingleGuestView(topology, begin, end) && shadow->in.forgetStamp == GuestMemory::ForgetStamp(begin, bytes);
+    if (!landed && (shadow->in.note == 0 && !shadow->back.counted)) return nullptr;
+    if (!landed && newest != shadow->in.note && !(shadow->back.counted && newest == 0)) return nullptr;
     if (shadow->in.importSerial == 0 || HostImportSerial(context, begin, bytes, false) != shadow->in.importSerial) return nullptr;
     const auto acceptedGeneration = GuestMemory::TrackerGeneration();
     static_cast<void>(GuestMemory::CollectWrites(begin, bytes));
@@ -935,6 +945,7 @@ void NoteUse(ResidentShadow& shadow, const Context& context, const Recorder& rec
     const bool published = shadow.in.topology.listing == ViewListing::Listed && !WritesOtherView(shadow.in.topology.views, shadow.begin, shadow.end, writes) && !WritesOtherView(shadow.in.topology.views, shadow.begin, shadow.end, reach);
     shadow.in.note = published ? NewestViewNote(recorder, shadow.in.topology.views) : 0;
     shadow.in.published = published;
+    shadow.in.current = false;
     if (shadow.in.generation == 0) {
         shadow.in.generation = GuestMemory::CollectWrites(shadow.begin, bytes);
         shadow.in.aliasGeneration = carriedAliasGeneration.value_or(shadow.in.generation);
