@@ -163,8 +163,9 @@ struct FormNodeValidation {
     bool isPtrContents = false;
     bool isPtrBuffer = false;
     bool isCallback = false;
-    const char* copyName = nullptr;
-    std::size_t copyNameIndex = 0;
+    bool isPtrName = false;
+    const char* name = nullptr;
+    std::size_t nameIndex = 0;
     std::int64_t nameLength = 0;
     std::vector<std::size_t> nameLengthIndices;
     const char* copyContents = nullptr;
@@ -185,12 +186,15 @@ bool CollectFormNodes(const std::vector<curl_forms>& options, std::vector<FormNo
         case CURLFORM_PTRNAME:
             if (node.hasName || !value) return false;
             node.hasName = true;
+            node.isPtrName = true;
+            node.name = value;
+            node.nameIndex = index;
             break;
         case CURLFORM_COPYNAME:
             if (node.hasName || !value) return false;
             node.hasName = true;
-            node.copyName = value;
-            node.copyNameIndex = index;
+            node.name = value;
+            node.nameIndex = index;
             break;
         case CURLFORM_NAMELENGTH:
             if (node.nameLength != 0) return false;
@@ -1440,12 +1444,12 @@ std::int32_t APS5_VABI curl_formadd_nid_postfix(struct guest_curl_httppost** htt
         std::vector<bool> keepOptions(options.size(), false);
         bool readable = true;
         for (const FormNodeValidation& node : nodes) {
-            if (node.copyName) {
-                if (!FormPointerReadable(node.copyName, node.nameLength)) {
+            if (node.name && (!node.isPtrName || node.nameLength != 0)) {
+                if (!FormPointerReadable(node.name, node.nameLength)) {
                     readable = false;
                     break;
                 }
-                keepOptions[node.copyNameIndex] = true;
+                keepOptions[node.nameIndex] = true;
                 for (const std::size_t lengthIndex : node.nameLengthIndices)
                     keepOptions[lengthIndex] = true;
             }

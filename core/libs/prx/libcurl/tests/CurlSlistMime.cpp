@@ -191,6 +191,16 @@ int main() {
             curl_formadd_nid_postfix(&form, &last, CURLFORM_PTRNAME, "abc", CURLFORM_NAMELENGTH, std::int64_t{3},
                 CURLFORM_COPYCONTENTS, unmappedText, CURLFORM_END);
         }));
+        Require(curl_formadd_nid_postfix(&form, &last, CURLFORM_PTRNAME, "a\0b", CURLFORM_NAMELENGTH, std::int64_t{3},
+            CURLFORM_COPYCONTENTS, unmappedText, CURLFORM_END) == CURL_FORMADD_NULL);
+        Require(curl_formadd_nid_postfix(&form, &last, CURLFORM_PTRNAME, "a\0b", CURLFORM_NAMELENGTH, std::int64_t{0},
+            CURLFORM_NAMELENGTH, std::int64_t{3}, CURLFORM_COPYCONTENTS, unmappedText, CURLFORM_END) == CURL_FORMADD_NULL);
+        Require(Faults([&] {
+            curl_formadd_nid_postfix(&form, &last, CURLFORM_PTRNAME, unmappedText, CURLFORM_NAMELENGTH, std::int64_t{3},
+                CURLFORM_COPYCONTENTS, "y", CURLFORM_END);
+        }));
+        Require(curl_formadd_nid_postfix(&form, &last, CURLFORM_PTRNAME, unmappedText,
+            CURLFORM_NAMELENGTH, std::int64_t{3}, CURLFORM_END) == CURL_FORMADD_INCOMPLETE);
         GuardedPage guarded;
         char* const nameEdge = guarded.End() - 3;
         std::memcpy(nameEdge, "abc", 3);
