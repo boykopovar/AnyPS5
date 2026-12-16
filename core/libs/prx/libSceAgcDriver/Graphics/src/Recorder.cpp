@@ -4197,7 +4197,7 @@ struct InputMirrorCounters {
     std::array<std::atomic<std::uint64_t>, static_cast<std::size_t>(Recorder::MirrorDrop::Count)> drops{};
 };
 
-InputMirrorCounters& MirrorCounters() {
+InputMirrorCounters& InputMirrorTally() {
     static InputMirrorCounters counters;
     return counters;
 }
@@ -4259,7 +4259,7 @@ bool Recorder::KeepInputMirrors() {
 }
 
 Recorder::InputMirrorCounts Recorder::InputMirrorTotals() {
-    const auto& counters = MirrorCounters();
+    const auto& counters = InputMirrorTally();
     InputMirrorCounts counts;
     counts.made = counters.made.load(std::memory_order_relaxed);
     counts.madeBytes = counters.madeBytes.load(std::memory_order_relaxed);
@@ -4282,7 +4282,7 @@ void Recorder::dropDrawInputMirror(std::map<DrawSnapshotKey, DrawSnapshot>::iter
     drawSnapshotPools[SnapshotPool(std::get<1>(entry->first))].bytes -= std::get<2>(entry->first);
     drawInputMirrorBytes -= std::get<2>(entry->first);
     entry->second.mirror.reset();
-    MirrorCounters().drops[static_cast<std::size_t>(reason)].fetch_add(1, std::memory_order_relaxed);
+    InputMirrorTally().drops[static_cast<std::size_t>(reason)].fetch_add(1, std::memory_order_relaxed);
     PerformanceTrace::Amount("Graphics.InputMirror.Dropped", 1);
 }
 
@@ -4312,7 +4312,7 @@ std::shared_ptr<Buffer> Recorder::mirrorDrawInput(std::map<DrawSnapshotKey, Draw
     const auto copied = host->Bytes().size();
     auto mirror = Buffer::WithinDeviceLocalHeadroom(context, copied, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
     if (mirror == nullptr) {
-        MirrorCounters().refused.fetch_add(1, std::memory_order_relaxed);
+        InputMirrorTally().refused.fetch_add(1, std::memory_order_relaxed);
         return {};
     }
     for (auto oldest = pool.recency.begin(); drawInputMirrorBytes + bytes > DrawInputMirrorBudget && oldest != pool.recency.end(); ++oldest) {
@@ -4329,8 +4329,8 @@ std::shared_ptr<Buffer> Recorder::mirrorDrawInput(std::map<DrawSnapshotKey, Draw
     Keep(mirror);
     pool.bytes += bytes;
     drawInputMirrorBytes += bytes;
-    MirrorCounters().made.fetch_add(1, std::memory_order_relaxed);
-    MirrorCounters().madeBytes.fetch_add(copied, std::memory_order_relaxed);
+    InputMirrorTally().made.fetch_add(1, std::memory_order_relaxed);
+    InputMirrorTally().madeBytes.fetch_add(copied, std::memory_order_relaxed);
     PerformanceTrace::Amount("Graphics.InputMirror.Made", copied);
     return mirror;
 }
@@ -4359,7 +4359,7 @@ void Recorder::patchDrawInputMirror(DrawSnapshot& entry, std::span<const std::pa
     EndGpuTiming(timing, total);
     Keep(std::move(slice.buffer));
     Keep(entry.mirror);
-    auto& counters = MirrorCounters();
+    auto& counters = InputMirrorTally();
     counters.refreshedSpans.fetch_add(spans.size(), std::memory_order_relaxed);
     counters.refreshedBytes.fetch_add(total, std::memory_order_relaxed);
     PerformanceTrace::Amount("Graphics.InputMirror.Refreshed", total);
@@ -4384,7 +4384,7 @@ bool Recorder::refreshDrawInput(std::map<DrawSnapshotKey, DrawSnapshot>::iterato
     GuestMemory::FlushGpuWrites(address + held, guestBytes - held);
     const auto& found = DifferingSnapshotSpans(host.subspan(held, guestBytes - held), address + held, snapshot.generation);
     std::vector<std::pair<std::size_t, std::size_t>> differing(found.begin(), found.end());
-    auto& counters = MirrorCounters();
+    auto& counters = InputMirrorTally();
     if (differing.empty()) {
         counters.unchangedRefreshes.fetch_add(1, std::memory_order_relaxed);
         return true;
