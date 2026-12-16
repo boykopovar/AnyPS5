@@ -141,6 +141,8 @@ constexpr int X509Library = 11;
 constexpr int AnyFunction = 0xfff;
 constexpr int MallocFailure = 65;
 constexpr int InvalidCall = 65;
+constexpr int VerifyOk = 0;
+constexpr std::uint64_t CbIssuerCheck = 0x1;
 constexpr std::uint64_t UseCheckTime = 0x2;
 constexpr std::uint64_t TrustedFirst = 0x8000;
 constexpr std::uint64_t InheritDefault = 0x1;
@@ -164,11 +166,6 @@ int APS5_VABI NullCallback(int ok, LibreSslX509StoreContext*) {
 
 int APS5_VABI GetIssuer(LibreSsl3X509**, LibreSslX509StoreContext*, LibreSsl3X509*) {
     NotImplemented_nid_no_patch("X509_STORE_CTX_get1_issuer");
-    return 0;
-}
-
-int APS5_VABI CheckIssued(LibreSslX509StoreContext*, LibreSsl3X509*, LibreSsl3X509*) {
-    NotImplemented_nid_no_patch("X509_STORE_CTX: check_issued");
     return 0;
 }
 
@@ -328,6 +325,31 @@ struct SavedErrno {
     int value = errno;
     ~SavedErrno() { errno = value; }
 };
+
+int APS5_VABI CheckIssued(LibreSslX509StoreContext* context, LibreSsl3X509* subject, LibreSsl3X509* issuer) {
+    if (!context) throw std::invalid_argument("X509_STORE_CTX: null context");
+    const int result = X509_check_issued_nid_postfix(reinterpret_cast<LibreSslX509*>(issuer), reinterpret_cast<LibreSslX509*>(subject));
+    if (result == VerifyOk) return 1;
+    auto guestContext = CopyIn(context, __func__);
+    if (!guestContext.param) throw std::invalid_argument("X509_STORE_CTX: null verify parameters");
+    const auto param = CopyIn(static_cast<const LibreSslX509VerifyParam*>(guestContext.param), __func__);
+    if (!(param.flags & CbIssuerCheck)) return 0;
+    if (!guestContext.callbacks[VerifyErrorCallback]) throw std::invalid_argument("X509_STORE_CTX: null verify callback");
+    {
+        SavedErrno savedErrno;
+        const GuestArena::HostWrite write(context, sizeof(LibreSslX509StoreContext));
+        if (!write.Open() || !GuestWritable_nid_no_patch(context, sizeof(LibreSslX509StoreContext)))
+            NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    }
+    guestContext.error = result;
+    guestContext.currentCert = subject;
+    guestContext.currentIssuer = issuer;
+    if (!CopyGuestOutPreservingErrno(context, guestContext))
+        NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    using VerifyCallbackFn = int (APS5_VABI*)(int, LibreSslX509StoreContext*);
+    const auto verifyCallback = reinterpret_cast<VerifyCallbackFn>(guestContext.callbacks[VerifyErrorCallback]);
+    return verifyCallback(0, context);
+}
 
 }
 
