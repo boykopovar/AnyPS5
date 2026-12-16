@@ -713,8 +713,13 @@ int APS5_VABI sceHttpAuthCacheImport(int contextId, const void* buffer, std::siz
 }
 
 int APS5_VABI sceHttpAuthCacheExport(int contextId, void* buffer, std::size_t size, std::size_t* requiredSize) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    if (const int error = CheckHttpContext(contextId)) return error;
+    if (!requiredSize) return ERROR_INVALID_VALUE;
+    constexpr std::array<std::uint8_t, 12> emptyAuthCache{'A', 'P', 'S', '5', 'A', 'C', '1', 0, 0, 0, 0, 0};
+    if (!HttpGuest::Store(requiredSize, emptyAuthCache.size())) return ERROR_INVALID_VALUE;
+    if (!buffer) return 0;
+    if (size < emptyAuthCache.size()) return ERROR_OUT_OF_SIZE;
+    return GuestCopyOut_nid_no_patch(buffer, emptyAuthCache.data(), emptyAuthCache.size()) ? 0 : ERROR_INVALID_VALUE;
 }
 
 int APS5_VABI sceHttpDbgEnableProfile(void) {
