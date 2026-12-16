@@ -498,6 +498,41 @@ static void CheckOperationLifecycle(const std::string& file) {
     REQUIRE(sceFiosOpSyncWait(failed) == SCE_FIOS_ERROR_BAD_PATH);
 }
 
+static void CheckOpBuffer(const std::string& file) {
+    char initialBuffer[16]{};
+    char updatedBuffer[16]{};
+    REQUIRE(sceFiosOpSetBuffer(0, updatedBuffer) == SCE_FIOS_ERROR_BAD_OP);
+    REQUIRE(sceFiosOpSetBuffer(-1, updatedBuffer) == SCE_FIOS_ERROR_BAD_OP);
+    REQUIRE(sceFiosOpSetBuffer(0, nullptr) == SCE_FIOS_ERROR_BAD_OP);
+
+    sceFiosSuspend();
+    const SceFiosOp queued = sceFiosFileRead(nullptr, file.c_str(), initialBuffer, 4, 0);
+    REQUIRE(queued > 0);
+    REQUIRE(sceFiosOpGetBuffer(queued) == initialBuffer);
+    REQUIRE(sceFiosOpSetBuffer(queued, updatedBuffer) == SCE_FIOS_ERROR_BUSY);
+    REQUIRE(sceFiosOpSetBuffer(queued, nullptr) == SCE_FIOS_ERROR_BUSY);
+    REQUIRE(sceFiosOpGetBuffer(queued) == initialBuffer);
+    sceFiosResume();
+
+    REQUIRE(sceFiosOpWait(queued) == SCE_FIOS_OK);
+    REQUIRE(std::memcmp(initialBuffer, "0123", 4) == 0);
+    REQUIRE(sceFiosOpSetBuffer(queued, updatedBuffer) == SCE_FIOS_OK);
+    REQUIRE(sceFiosOpGetBuffer(queued) == updatedBuffer);
+    REQUIRE(sceFiosOpSetBuffer(queued, nullptr) == SCE_FIOS_OK);
+    REQUIRE(sceFiosOpGetBuffer(queued) == nullptr);
+    sceFiosOpDelete(queued);
+    REQUIRE(sceFiosOpSetBuffer(queued, updatedBuffer) == SCE_FIOS_ERROR_BAD_OP);
+    REQUIRE(sceFiosOpGetBuffer(queued) == nullptr);
+
+    const SceFiosOp sizeOp = sceFiosFileGetSize(nullptr, file.c_str());
+    REQUIRE(sizeOp > 0);
+    REQUIRE(sceFiosOpWait(sizeOp) == SCE_FIOS_OK);
+    REQUIRE(sceFiosOpGetBuffer(sizeOp) == nullptr);
+    REQUIRE(sceFiosOpSetBuffer(sizeOp, updatedBuffer) == SCE_FIOS_OK);
+    REQUIRE(sceFiosOpGetBuffer(sizeOp) == updatedBuffer);
+    sceFiosOpDelete(sizeOp);
+}
+
 static void CheckCallbacks(const std::string& file) {
     g_completed = 0;
     g_deleted = 0;
@@ -2251,6 +2286,7 @@ int main(int argc, char** argv) {
     CheckQueries(directory.generic_string(), file);
     CheckPathCompare();
     CheckOperationLifecycle(file);
+    CheckOpBuffer(file);
     CheckOpWaitUntilDelegation(file);
     CheckCallbacks(file);
     CheckNestedCallbacks(file);
