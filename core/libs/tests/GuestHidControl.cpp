@@ -209,6 +209,8 @@ void CheckArguments() {
     Require(sceHidControlPswUpdateIsReady(0, nullptr) == ErrorInvalidArgument, "PswUpdateIsReady null state");
     Require(sceHidControlPswUpdateStart(0, nullptr) == ErrorInvalidArgument, "PswUpdateStart null image");
     Require(sceHidControlPswUpdateGetStatus(0, nullptr) == ErrorInvalidArgument, "PswUpdateGetStatus null status");
+    std::uint32_t status = 0x5a5a5a5a;
+    Require(sceHidControlPswUpdateGetStatus(0, &status) < 0 && status == 0, "PswUpdateGetStatus clears status on ioctl failure");
     std::array<std::uint8_t, 16> chunk{};
     const std::uint64_t oversized = 0x7fd6;
     std::memcpy(chunk.data(), &oversized, sizeof(oversized));
@@ -234,6 +236,8 @@ void CheckGuestPointerFaults() {
     errno = 71;
     Require(sceHidControlGetAuthInformation(1, 0, 1, reinterpret_cast<void*>(0x10)) == ErrorInvalidArgument && errno == 71,
             "GetAuthInformation unmapped output");
+    Require(sceHidControlPswUpdateGetStatus(0, reinterpret_cast<std::uint32_t*>(0x10)) == ErrorInvalidArgument && errno == 71,
+            "PswUpdateGetStatus unmapped status");
     Require(sceHidControlPswUpdateSendData(7, unmappedVersion) == ErrorInvalidArgument && errno == 71,
             "PswUpdateSendData unreadable chunk header");
     Require(sceHidControlPswUpdateSendAppendixData(7, unmappedVersion) == ErrorInvalidArgument && errno == 71,
