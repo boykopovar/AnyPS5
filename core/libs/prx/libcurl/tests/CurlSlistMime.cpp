@@ -2,6 +2,11 @@
 #include "prx/libcurl/libcurl.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
 #include "prx/libc/include/Api.hpp"
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#endif
 #include <cerrno>
 #include <cstdint>
 #include <cstdlib>
@@ -9,7 +14,6 @@
 #include <cstdio>
 #include <initializer_list>
 #include <source_location>
-#include <cstdint>
 #include <stdexcept>
 #include <string>
 
@@ -84,6 +88,36 @@ static bool Throws(Call call) {
     return false;
 }
 
+class GuardedPage {
+public:
+    GuardedPage() {
+#ifdef _WIN32
+        base = static_cast<char*>(VirtualAlloc(nullptr, 2 * 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        Require(base != nullptr);
+        DWORD previous = 0;
+        Require(VirtualProtect(base + 4096, 4096, PAGE_NOACCESS, &previous) != 0);
+#else
+        void* const mapped = mmap(nullptr, 2 * 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        Require(mapped != MAP_FAILED);
+        base = static_cast<char*>(mapped);
+        Require(mprotect(base + 4096, 4096, PROT_NONE) == 0);
+#endif
+    }
+    ~GuardedPage() {
+#ifdef _WIN32
+        VirtualFree(base, 0, MEM_RELEASE);
+#else
+        munmap(base, 2 * 4096);
+#endif
+    }
+    GuardedPage(const GuardedPage&) = delete;
+    GuardedPage& operator=(const GuardedPage&) = delete;
+    char* End() const { return base + 4096; }
+
+private:
+    char* base = nullptr;
+};
+
 int main() {
     ApplicationHeapInitialize_nid_no_patch(ApplicationEmptyProcessParameters_nid_no_patch());
     {
@@ -143,6 +177,42 @@ int main() {
         Require(Faults([&] { curl_formadd_nid_postfix(&form, &last, CURLFORM_COPYNAME, "x", CURLFORM_COPYCONTENTS, unmappedText, CURLFORM_ARRAY, unmappedForms, CURLFORM_END); }));
         Require(Faults([&] { curl_formadd_nid_postfix(&form, &last, CURLFORM_COPYNAME, "x", CURLFORM_NAMELENGTH, std::int64_t{1} << 30, CURLFORM_ARRAY, unmappedForms, CURLFORM_END); }));
         Require(curl_formadd_nid_postfix(&form, &last, CURLFORM_COPYCONTENTS, unmappedText, CURLFORM_COPYCONTENTS, unmappedText, CURLFORM_ARRAY, unmappedForms, CURLFORM_END) == CURL_FORMADD_OPTION_TWICE);
+        Require(curl_formadd_nid_postfix(&form, &last, CURLFORM_COPYCONTENTS, unmappedText, CURLFORM_COPYCONTENTS, unmappedText, CURLFORM_END) == CURL_FORMADD_OPTION_TWICE);
+        Require(curl_formadd_nid_postfix(&form, &last, CURLFORM_COPYNAME, unmappedText, CURLFORM_COPYNAME, unmappedText, CURLFORM_END) == CURL_FORMADD_OPTION_TWICE);
+        Require(curl_formadd_nid_postfix(&form, &last, CURLFORM_COPYNAME, unmappedText, CURLFORM_END) == CURL_FORMADD_INCOMPLETE);
+        Require(curl_formadd_nid_postfix(&form, &last, CURLFORM_COPYCONTENTS, unmappedText, CURLFORM_END) == CURL_FORMADD_INCOMPLETE);
+        Require(curl_formadd_nid_postfix(&form, &last, CURLFORM_COPYNAME, unmappedText, CURLFORM_COPYCONTENTS, "y",
+            CURLFORM_ARRAY, static_cast<const guest_curl_forms*>(nullptr), CURLFORM_END) == CURL_FORMADD_NULL);
+        Require(curl_formadd_nid_postfix(&form, &last, CURLFORM_COPYNAME, "a\0b", CURLFORM_NAMELENGTH, std::int64_t{3},
+            CURLFORM_COPYCONTENTS, unmappedText, CURLFORM_END) == CURL_FORMADD_NULL);
+        GuardedPage guarded;
+        char* const nameEdge = guarded.End() - 3;
+        std::memcpy(nameEdge, "abc", 3);
+        guest_curl_httppost* guardedForm = nullptr;
+        guest_curl_httppost* guardedLast = nullptr;
+        Require(curl_formadd_nid_postfix(&guardedForm, &guardedLast, CURLFORM_COPYNAME, nameEdge,
+            CURLFORM_NAMELENGTH, std::int64_t{0}, CURLFORM_NAMELENGTH, std::int64_t{3},
+            CURLFORM_COPYCONTENTS, "v", CURLFORM_END) == CURL_FORMADD_OK);
+        Require(guardedForm != nullptr && guardedLast == guardedForm && guardedLast->namelength == 3 &&
+            std::memcmp(guardedLast->name, "abc", 3) == 0);
+        char* const contentEdge = guarded.End() - 1;
+        *contentEdge = 'z';
+        Require(curl_formadd_nid_postfix(&guardedForm, &guardedLast, CURLFORM_COPYNAME, "f1",
+            CURLFORM_COPYCONTENTS, contentEdge, CURLFORM_CONTENTSLENGTH, std::int64_t{4096},
+            CURLFORM_CONTENTLEN, std::int64_t{1}, CURLFORM_END) == CURL_FORMADD_OK);
+        Require(guardedLast->contentlen == 1 && std::memcmp(guardedLast->contents, "z", 1) == 0);
+        Require(curl_formadd_nid_postfix(&guardedForm, &guardedLast, CURLFORM_COPYNAME, "f2",
+            CURLFORM_COPYCONTENTS, contentEdge, CURLFORM_CONTENTLEN, std::int64_t{4096},
+            CURLFORM_CONTENTSLENGTH, std::int64_t{1}, CURLFORM_END) == CURL_FORMADD_OK);
+        Require(guardedLast->contentlen == 1 && std::memcmp(guardedLast->contents, "z", 1) == 0);
+        auto* const guardedTail = guardedLast;
+        Require(Faults([&] {
+            curl_formadd_nid_postfix(&guardedForm, &guardedLast, CURLFORM_COPYNAME, "f3",
+                CURLFORM_COPYCONTENTS, contentEdge, CURLFORM_CONTENTSLENGTH, std::int64_t{1},
+                CURLFORM_CONTENTLEN, std::int64_t{0}, CURLFORM_END);
+        }));
+        Require(guardedLast == guardedTail && guardedTail->next == nullptr);
+        curl_formfree_nid_postfix(guardedForm);
         Require(curl_formadd_nid_postfix(&form, &last, CURLFORM_COPYNAME, "x", CURLFORM_NAMELENGTH, std::int64_t{1}, CURLFORM_NAMELENGTH, std::int64_t{2}, CURLFORM_ARRAY, unmappedForms, CURLFORM_END) == CURL_FORMADD_OPTION_TWICE);
         Require(Faults([&] { curl_formadd_nid_postfix(&form, &last, CURLFORM_COPYNAME, "x", CURLFORM_FILE, unmappedText, CURLFORM_NAMELENGTH, std::int64_t{1}, CURLFORM_NAMELENGTH, std::int64_t{2}, CURLFORM_ARRAY, unmappedForms, CURLFORM_END); }));
         Require(curl_formadd_nid_postfix(&form, &last, CURLFORM_COPYNAME, "x", CURLFORM_NAMELENGTH, std::int64_t{1}, CURLFORM_NAMELENGTH, std::int64_t{2}, CURLFORM_FILE, unmappedText, CURLFORM_END) == CURL_FORMADD_OPTION_TWICE);
