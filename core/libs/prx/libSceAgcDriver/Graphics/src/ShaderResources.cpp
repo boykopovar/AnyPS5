@@ -217,7 +217,6 @@ struct CachedTexture {
     std::vector<std::uint64_t> digests;
     std::vector<std::shared_ptr<StorageTexture>> converted;
     std::vector<std::uint64_t> convertedWrites;
-    std::vector<std::uint64_t> convertedDigests;
 };
 
 // Entries in use order (front = most recent) with a hash index by key: a lookup is O(1) and the
@@ -1385,7 +1384,7 @@ std::shared_ptr<Texture> lookupSampledTexture(const Context& context, std::span<
     std::vector<std::byte> recycled;
     if (auto it = findTexture(cache, key); it != cache.entries.end()) {
         if (!it->converted.empty()) {
-            if (it->converted == converting && it->convertedWrites == convertedWrites() && it->surfaceBytes == bytes && (it->generation != 0u ? GuestMemory::UnchangedSince(address, bytes, it->generation) : (it->untracked[0] != 0u && it->untracked == untrackedKey(address, bytes)) || (!it->convertedDigests.empty() && GuestMemory::EqualsCommittedDigestsUnsynced(address, bytes, it->convertedDigests)))) {
+            if (it->converted == converting && it->convertedWrites == convertedWrites() && it->surfaceBytes == bytes && (it->generation != 0u ? GuestMemory::UnchangedSince(address, bytes, it->generation) : it->untracked[0] != 0u && it->untracked == untrackedKey(address, bytes))) {
                 touchTexture(cache, it);
                 logLookup({it->texture.get(), resource, guestBytes, *keys, generation, nullptr});
                 reportTextureCounters();
@@ -1472,11 +1471,6 @@ std::shared_ptr<Texture> lookupSampledTexture(const Context& context, std::span<
         entry.convertedWrites = convertedWrites();
         entry.generation = GuestMemory::CollectWrites(address, bytes);
         if (entry.generation == 0u) entry.untracked = untrackedKey(address, bytes);
-        if (entry.generation == 0u && entry.untracked[0] == 0u) {
-            std::vector<std::byte> guest(bytes);
-            GuestMemory::ReadCommittedUnsynced(address, guest);
-            GuestMemory::PageDigests(address, guest, entry.convertedDigests);
-        }
         entry.accounted = entry.texture->AllocationBytes();
         counters.converted.fetch_add(1, std::memory_order_relaxed);
     } else if (source != nullptr) {

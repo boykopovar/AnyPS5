@@ -1696,8 +1696,7 @@ public:
         return StorageTexture::AnyPendingOverlaps(std::span(ranges).first(target.stencilAddress != 0 ? 2u : 1u), own);
     }
 
-    bool OverwrittenInMemory() {
-        SettleDeferred();
+    bool OverwrittenInMemory() const {
         GuestMemory::CollectWrites(target.address, static_cast<std::size_t>(depthBytes()));
         if (GuestMemory::WrittenSince(target.address, static_cast<std::size_t>(depthBytes()), depthMemory)) return true;
         if (target.stencilAddress == 0) return false;
@@ -2095,74 +2094,10 @@ public:
         }
     }
 
-    std::pair<std::uint64_t, std::size_t> unitRange(std::size_t unit) const {
-        const auto offset = unit * unitBytes;
-        return {target.address + offset, static_cast<std::size_t>(std::min<std::uint64_t>(unitBytes, planeBytes > offset ? planeBytes - offset : 0u))};
-    }
-
-    void DeferStored(const std::vector<bool>& units, const std::shared_ptr<StorageTexture>& mirror) {
-        if (deferredUnits.size() != unitGeneration.size()) deferredUnits.assign(unitGeneration.size(), false);
-        for (std::size_t unit = 0; unit < units.size() && unit < deferredUnits.size(); ++unit) {
-            if (!units[unit]) continue;
-            deferredUnits[unit] = true;
-            const auto [begin, bytes] = unitRange(unit);
-            if (bytes != 0) mirror->ForgetSettled(begin, bytes);
-        }
-        deferredMirror = mirror;
-    }
-
-    void DeferStencilStored(const std::shared_ptr<StorageTexture>& mirror, std::uint64_t begin, std::uint64_t end) {
-        mirror->ForgetSettled(begin, static_cast<std::size_t>(end - begin));
-        deferredStencil = mirror;
-        deferredStencilRange = {begin, end};
-    }
-
-    void SettleDeferred() {
-        if (!deferredUnits.empty()) {
-            const auto mirror = deferredMirror.lock();
-            bool waiting = false;
-            std::uint64_t newest = 0;
-            for (std::size_t unit = 0; mirror != nullptr && unit < deferredUnits.size() && unit < unitGeneration.size(); ++unit) {
-                if (!deferredUnits[unit]) continue;
-                const auto [begin, bytes] = unitRange(unit);
-                const auto settled = bytes != 0 ? mirror->SettledOver(begin, bytes) : std::optional<std::uint64_t>{0u};
-                if (!settled) {
-                    waiting = true;
-                    continue;
-                }
-                deferredUnits[unit] = false;
-                if (*settled == 0u) continue;
-                unitGeneration[unit] = std::max(unitGeneration[unit], *settled);
-                newest = std::max(newest, *settled);
-            }
-            if (newest != 0u) depthMemory = std::max(depthMemory, newest);
-            if (!waiting || mirror == nullptr || deferredUnits.size() != unitGeneration.size()) {
-                deferredUnits.clear();
-                deferredMirror.reset();
-            }
-        }
-        if (const auto mirror = deferredStencil.lock()) {
-            const auto [begin, end] = deferredStencilRange;
-            const auto settled = mirror->SettledOver(begin, static_cast<std::size_t>(end - begin));
-            if (!settled) return;
-            deferredStencil.reset();
-            if (*settled == 0u) return;
-            stencilGeneration = std::max(stencilGeneration, *settled);
-            stencilMemory = std::max(stencilMemory, *settled);
-            if (StencilMirrorable()) TakeStencilBaseline();
-        } else {
-            deferredStencil.reset();
-        }
-    }
-
-    bool OwnMirror(const StorageTexture* texture) const {
-        return texture != nullptr && (texture == mirrorPlane.storage.get() || texture == stencilMirror.storage.get());
-    }
 
     std::vector<bool> WrittenUnits(const GuestTextureResource& resource, std::uint64_t& generation) {
         const auto bytes = static_cast<std::size_t>(MirrorBytes());
         SizeUnits(bytes);
-        SettleDeferred();
         const auto collected = GuestMemory::CollectWrites(resource.baseAddress, bytes);
         generation = GuestMemory::TrackerGeneration();
         std::vector<bool> changed;
@@ -2339,10 +2274,6 @@ public:
     std::vector<std::uint64_t> unitBacking;
     std::uint64_t backingGeneration = 0;
     std::vector<std::uint64_t> unitGeneration;
-    std::vector<bool> deferredUnits;
-    std::weak_ptr<StorageTexture> deferredMirror;
-    std::weak_ptr<StorageTexture> deferredStencil;
-    std::pair<std::uint64_t, std::uint64_t> deferredStencilRange{};
     std::vector<std::uint64_t> unitDrawn;
     std::uint64_t unitBytes = 0;
     std::uint64_t planeBytes = 0;
@@ -5232,7 +5163,6 @@ std::uint64_t KeepNewerDepthUnits(std::uint64_t address, std::size_t bytes, std:
         std::lock_guard gpu(GuestMemory::GpuMutex());
         std::lock_guard lock(surfacesMutex());
         for (const auto& surface : surfaces()) {
-            surface->SettleDeferred();
             if (!surface->AnyStale() || surface->retired || !mirrorable(surface->target) || surface->unitBytes == 0 || surface->planeBytes == 0) continue;
             const auto plane = surface->target.address;
             const auto planeBytes = surface->planeBytes;
@@ -5328,7 +5258,6 @@ std::vector<std::pair<std::uint64_t, std::uint64_t>> storeDepthPlanes(std::uint6
         std::vector<std::pair<std::uint64_t, std::uint64_t>> remaining;
         std::vector<UnmappedPlane> marked;
         for (const auto& surface : surfaces()) {
-            surface->SettleDeferred();
             if (surface->stencilStale && !surface->syncing) {
                 const auto [stencilBegin, stencilEnd] = staleStencilRange(*surface);
                 if (stencilBegin < end && address < stencilEnd) {
@@ -5399,15 +5328,7 @@ std::vector<std::pair<std::uint64_t, std::uint64_t>> storeDepthPlanes(std::uint6
     }
     const auto generation = GuestMemory::TrackerGeneration();
     std::lock_guard lock(surfacesMutex());
-    if (!flush) {
-        for (const auto& entry : storedStencils) {
-            if (std::any_of(surfaces().begin(), surfaces().end(), [&](const auto& candidate) { return candidate.get() == entry.surface; })) entry.surface->DeferStencilStored(entry.mirror, entry.begin, entry.end);
-        }
-        for (const auto& entry : stored) {
-            if (std::any_of(surfaces().begin(), surfaces().end(), [&](const auto& candidate) { return candidate.get() == entry.surface; })) entry.surface->DeferStored(entry.units, entry.mirror);
-        }
-        return ranges;
-    }
+    if (!flush) return ranges;
     for (const auto& entry : storedStencils) {
         if (!entry.flushed || std::none_of(surfaces().begin(), surfaces().end(), [&](const auto& candidate) { return candidate.get() == entry.surface; })) continue;
         GuestMemory::CollectWrites(entry.begin, static_cast<std::size_t>(entry.end - entry.begin));
