@@ -4434,11 +4434,7 @@ void cmaskTests() {
     Require(mipmappedArrayThird.cmaskFastClear && mipmappedArrayThird.cmaskAddress == cmaskChainBase + 2u * 3u * CmaskLayout::Alignment + 0x2000 && mipmappedArrayThird.cmaskBytes == 4096 && mipmappedArrayThird.cmaskSlice == 2u && mipmappedArrayThird.layers == 1u && mipmappedArrayThird.address > mipmappedArrayFirst.address, "slice 2 of a mipmapped fast-clear array did not decode at addrlib's slice size and base mip 0 offset");
     mipmappedArray.context[0x31b] = 1u << 13u;
     mipmappedArray.context[0x207] = 1u << 18u;
-    const auto mipmappedLayered = DecodeColorBuffer(mipmappedArray.context, 0);
-    Require(mipmappedLayered.cmaskAddress == cmaskChainBase + 0x2000 && mipmappedLayered.cmaskSliceBytes == 3u * CmaskLayout::Alignment && mipmappedLayered.layers == 2u, "a layered view of a mipmapped fast-clear array did not step by the CMASK of a whole mip chain");
-    const auto mipmappedLayeredWrites = AgcDriver::Graphics::PipelinedColorMetadataPassWrites({AgcDriver::Graphics::ColorMetadataPass::Mode::EliminateFastClear, {mipmappedLayered}});
-    const auto mipmappedColorStride = (mipmappedArrayThird.MemoryAddress() - mipmappedArrayFirst.MemoryAddress()) / 2u;
-    Require(mipmappedLayeredWrites.size() >= 2 && mipmappedColorStride > mipmappedLayered.bytes && mipmappedLayeredWrites[0] == std::pair<std::uint64_t, std::uint64_t>{mipmappedLayered.MemoryAddress(), mipmappedLayered.MemoryAddress() + mipmappedColorStride + mipmappedLayered.bytes} && mipmappedLayeredWrites[1] == std::pair<std::uint64_t, std::uint64_t>{mipmappedLayered.cmaskAddress, mipmappedLayered.cmaskAddress + 3u * CmaskLayout::Alignment + mipmappedLayered.cmaskBytes}, "the pipelined writes of a layered view of a mipmapped fast-clear array do not cover every layer at the stride of a whole mip chain");
+    expectFailure([&] { DecodeColorBuffer(mipmappedArray.context, 0); }, "layered view of a mipmapped color target");
     auto tailMipmappedArray = tailMipmapped;
     tailMipmappedArray.context[0x3b8] |= 1u;
     expectFailure([&] { DecodeColorBuffer(tailMipmappedArray.context, 0); }, "whose mip 0 is in the packed mip tail");

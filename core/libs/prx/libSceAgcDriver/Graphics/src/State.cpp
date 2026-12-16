@@ -2840,6 +2840,7 @@ ColorTarget DecodeColorBuffer(const Registers& cx, std::uint32_t slot, bool allo
                 Require((info & 0x10000000u) == 0, "CMASK fast clears of a slice or array of a mipmapped DCC color target are unsupported");
                 Require(((attrib3 >> 24u) & 3u) == 1u, "CMASK fast clears of a slice or array of a mipmapped 1D color target are unsupported");
                 Require(!color.mipTail, "CMASK fast clears of a slice or array of a mipmapped color target whose mip 0 is in the packed mip tail are unsupported");
+                Require(color.layers == 1, "CMASK fast clears of a layered view of a mipmapped color target are unsupported");
             }
         }
         const auto cmaskHigh = find(cx, 0x398 + slot);

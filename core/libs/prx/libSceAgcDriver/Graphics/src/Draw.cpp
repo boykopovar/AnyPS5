@@ -6256,11 +6256,8 @@ std::vector<std::pair<std::uint64_t, std::uint64_t>> PipelinedColorMetadataPassW
     for (const auto& color : pass.targets) {
         if (color.samples != 1u || color.bytes == 0) return {};
         const auto slices = std::max({color.depth, color.layers, 1u});
-        const bool mipmappedLayers = color.cmaskAddress != 0 && color.layers > 1u && color.mipCount > 1u && !ColorTileModeIsGcn(color.tileMode);
-        const std::size_t colorStride = mipmappedLayers ? ComputeSurfaceSize(ComputeElementMipLayout(ColorTextureTileMode(color.tileMode), color.elementBytes, color.surfaceExtent.width, color.surfaceExtent.height, color.mipCount), 1) : color.bytes;
-        const std::size_t cmaskStride = mipmappedLayers ? color.cmaskSliceBytes : color.cmaskBytes;
-        writes.emplace_back(color.MemoryAddress(), color.MemoryAddress() + colorStride * (slices - 1u) + color.bytes);
-        if (color.cmaskAddress != 0) writes.emplace_back(color.cmaskAddress, color.cmaskAddress + std::max<std::size_t>(cmaskStride * (slices - 1u) + color.cmaskBytes, 1u));
+        writes.emplace_back(color.MemoryAddress(), color.MemoryAddress() + color.bytes * slices);
+        if (color.cmaskAddress != 0) writes.emplace_back(color.cmaskAddress, color.cmaskAddress + std::max<std::size_t>(color.cmaskBytes * slices, 1u));
         if (color.dccAddress != 0) writes.emplace_back(color.dccAddress, color.dccAddress + std::max<std::size_t>(colorKeyCount(color, color.bytes), 1u));
     }
     return writes;
