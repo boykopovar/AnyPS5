@@ -179,7 +179,7 @@ void ClosingReleasesBackgroundWaiters() {
     gate.set_value();
     const bool runningReturned = runningDoneFuture.wait_for(std::chrono::seconds(10)) == std::future_status::ready;
     const bool closingReturned = closing.wait_for(std::chrono::seconds(10)) == std::future_status::ready;
-    bool queuedReturned = queuedDoneFuture.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
+    bool queuedReturned = queuedDoneFuture.wait_for(std::chrono::milliseconds(500)) == std::future_status::ready;
     if (!queuedReturned) {
         {
             std::lock_guard lock(queued.mutex);
@@ -203,7 +203,7 @@ void ClosingReleasesBackgroundWaiters() {
     Require(dropped, "closing did not drop the queued library prebuild while the running one was held");
     Require(runningReturned && runningResult, "a waiter for a running library prebuild was not told it finished");
     Require(closingReturned, "closing did not return once the running library prebuild ended");
-    Require(queuedReturned && !queuedResult, "a waiter for a library prebuild dropped by closing did not return false");
+    Require(queuedReturned && !queuedResult, "a waiter for a library prebuild dropped by closing did not return false promptly");
     Require(!queuedRan, "closing ran the queued library prebuild");
 }
 
