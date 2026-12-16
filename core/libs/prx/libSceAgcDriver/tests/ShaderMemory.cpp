@@ -8242,8 +8242,10 @@ void verifyBindlessRegistrations() {
     const auto before = allocationCount;
     const auto repeated = tables();
     const auto allocations = allocationCount - before;
-    require(repeated.data() == initial.data(), "bindless registrations: an unchanged table rebuilt its registrations");
-    require(std::getenv("APS5_VERIFY_TABLE_RESOLUTION_REUSE") != nullptr || allocations == 0u, "bindless registrations: a direct hit allocated");
+    const bool reuse = std::getenv("APS5_NO_TABLE_RESOLUTION_REUSE") == nullptr;
+    require(std::ranges::equal(repeated, initial), "bindless registrations: an unchanged table produced different registrations");
+    require((repeated.data() == initial.data()) == reuse, "bindless registrations: a repeated request ignored the reuse mode");
+    if (reuse && std::getenv("APS5_VERIFY_TABLE_RESOLUTION_REUSE") == nullptr) require(allocations == 0u, "bindless registrations: a direct hit allocated");
     snapshot.samplers.front().dwords[3] = 9u;
     std::promise<void> start;
     const auto ready = start.get_future().share();
@@ -8257,7 +8259,9 @@ void verifyBindlessRegistrations() {
     start.set_value();
     const auto direct = workers.front().get();
     for (std::size_t index = 1u; index < workers.size(); ++index) {
-        require(workers[index].get().data() == direct.data(), "bindless registrations: concurrent misses published different runs");
+        const auto concurrent = workers[index].get();
+        require(std::ranges::equal(concurrent, direct), "bindless registrations: concurrent requests produced different runs");
+        require((concurrent.data() == direct.data()) == reuse, "bindless registrations: concurrent requests ignored the reuse mode");
     }
     require(direct.at(0).uses.size() == 1u && initial[0].uses.size() == 1u && direct.at(0).uses.begin()->sampler[3] == 9u && initial[0].uses.begin()->sampler[3] == 4u, "bindless registrations: reused a different direct sampler");
     column.size = 127u;
