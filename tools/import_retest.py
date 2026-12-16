@@ -26,7 +26,7 @@ def read_input(path):
 def tracker_rows(text):
     rows = {}
     for line, raw in enumerate(text.splitlines(), 1):
-        cells = [cell.strip() for cell in raw.strip().strip("|").split("|")]
+        cells = [cell.strip() for cell in raw.strip().removeprefix("|").removesuffix("|").split("|")]
         if len(cells) < 2 or cells[1] not in ("Function", "Data"):
             continue
         name = cells[0].removeprefix("`").removesuffix("`")

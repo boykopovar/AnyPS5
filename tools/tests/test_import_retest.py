@@ -26,6 +26,12 @@ class TrackerTests(unittest.TestCase):
         self.assertIn("CONFLICTING depends on #4", text)
         self.assertNotIn("instructions", text)
 
+    def test_compact_empty_link_cells_survive_the_table_border(self):
+        rows = tracker.tracker_rows("|a|Function||\n|b|Data||")
+        self.assertEqual(rows, tracker.tracker_rows("| a | Function | |\n| b | Data | |"))
+        with self.assertRaises(ValueError):
+            tracker.tracker_rows("|a|Function|||")
+
     def test_repository_links(self):
         rows = tracker.tracker_rows("| a | Function | [x](https://www.github.com/boykopovar/AnyPS5/pull/8) "
                                     "[y](https://github.com/boykopovar/anyps5/pull/7/files) "
