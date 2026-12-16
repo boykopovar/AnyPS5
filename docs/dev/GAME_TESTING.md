@@ -162,6 +162,20 @@ Include, in this order:
 
 Keep AI-generated analysis separate from measured data, and say which is which.
 
+## Grouping run reports
+
+To see whether several runs hit the same missing function, keep each `anyps5-report.json` in its own folder and run:
+
+```sh
+python tools/run_report_summary.py --triage first/anyps5-report.json second/anyps5-report.json
+```
+
+The JSON groups runs by title ID, content version and build identity (commit, release and modified flag).
+Copies with the same run ID and matching triage evidence count once. Conflicting evidence for the same ID
+stops the comparison. Within a group's `missing_functions`, `runs` counts the runs that observed the function
+and `observed_calls` counts calls across those runs. Check `missing_function_coverage` before interpreting an
+empty list. A run with no collection tells you nothing about which functions were missing.
+
 ## Comparing saved smoke runs
 
 Compare two saved smoke-run summaries without a build or extracted titles. For a performance-profile run, compare the
