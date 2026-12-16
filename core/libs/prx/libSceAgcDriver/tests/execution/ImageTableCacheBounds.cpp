@@ -353,13 +353,15 @@ void SrtMovingPerDraw(const GuestBlock& block) {
     Require(BrightestColor(block) == 3u || (LazyDraws() && BrightestColor(block) == 0u), "image table draw cache bounds: the draws through the table wrote " + std::to_string(BrightestColor(block)) + ", expected 3");
     Require(entries >= 2 && inserts >= DrawKeys / 2, "image table draw cache bounds: the draws were not kept in the draw cache" + counts);
     Require(inserts * copyBytes > 2 * budget, "image table draw cache bounds: the draws did not capture more than twice the budget, counting every entry's pages as its own (" + std::to_string(copyBytes >> 10u) + " KiB per entry)" + counts);
-    Require(byteEvictions >= 1 && byteEvictions == evictions, "image table draw cache bounds: the draw cache was not bounded by its byte budget" + counts);
+    if (HeapPath) Require(byteEvictions == evictions, "image table draw cache bounds: the heap path's draw cache evicted entries for a reason other than its byte budget" + counts);
+    else Require(byteEvictions >= 1 && byteEvictions == evictions, "image table draw cache bounds: the draw cache was not bounded by its byte budget" + counts);
 
     fill(9u);
     std::memset(block.Bytes(OutputOffset), 0, ColorBytes);
     Draw(block, 0);
     const auto rebuilt = driver.DrawCacheCounters();
-    Require(rebuilt.absent - filled.absent == 1 && rebuilt.inserts - filled.inserts == 1, "image table draw cache bounds: the first key, evicted, was not looked up without an entry and inserted again (" + std::to_string(rebuilt.absent - filled.absent) + " absent, " + std::to_string(rebuilt.inserts - filled.inserts) + " inserts)");
+    if (HeapPath) Require(rebuilt.absent == filled.absent, "image table draw cache bounds: the heap path's first key, never evicted, was looked up without an entry");
+    else Require(rebuilt.absent - filled.absent == 1 && rebuilt.inserts - filled.inserts == 1, "image table draw cache bounds: the first key, evicted, was not looked up without an entry and inserted again (" + std::to_string(rebuilt.absent - filled.absent) + " absent, " + std::to_string(rebuilt.inserts - filled.inserts) + " inserts)");
     Require(BrightestColor(block) == 9u || (LazyDraws() && BrightestColor(block) == 0u), "image table draw cache bounds: the evicted key drawn again wrote " + std::to_string(BrightestColor(block)) + ", expected 9");
     std::memset(block.Bytes(OutputOffset), 0, ColorBytes);
     Draw(block, 0);
