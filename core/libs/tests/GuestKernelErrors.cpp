@@ -8,8 +8,10 @@
 #include <cerrno>
 #include <chrono>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <limits>
+#include <source_location>
 #include <stdexcept>
 #include <thread>
 #ifdef _WIN32
@@ -40,21 +42,29 @@ static constexpr int PRIO_PROTECT = 2;
 static constexpr int MUTEX_TYPE_ADAPTIVE = 4;
 static constexpr int POSIX_EDEADLK = 11;
 
-static void Require(bool value) { if (!value) std::abort(); }
+[[noreturn]] static void Fail(const char* what, std::source_location where) {
+    std::fprintf(stderr, "failed: %s at line %u\n", what, static_cast<unsigned>(where.line()));
+    std::fflush(stderr);
+    std::abort();
+}
 
-static void WaitForEventFlagWaiters(KernelEventFlag handle, int expected) {
+static void Require(bool value, std::source_location where = std::source_location::current()) {
+    if (!value) Fail("check", where);
+}
+
+static void WaitForEventFlagWaiters(KernelEventFlag handle, int expected, std::source_location where = std::source_location::current()) {
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
     while (APS5_Test_GetEventFlagWaiterCount(handle) != expected) {
-        if (std::chrono::steady_clock::now() >= deadline) Require(false);
+        if (std::chrono::steady_clock::now() >= deadline) Fail("event flag waiter count", where);
         std::this_thread::yield();
     }
 }
 
 template <typename TLock>
-static void RequireTimesOut(TLock lock) {
+static void RequireTimesOut(TLock lock, std::source_location where = std::source_location::current()) {
     const auto start = std::chrono::steady_clock::now();
-    Require(lock(20000) == SCE_KERNEL_ERROR_ETIMEDOUT);
-    Require(std::chrono::steady_clock::now() - start >= std::chrono::milliseconds(15));
+    if (lock(20000) != SCE_KERNEL_ERROR_ETIMEDOUT) Fail("timed lock result", where);
+    if (std::chrono::steady_clock::now() - start < std::chrono::milliseconds(15)) Fail("timed lock duration", where);
 }
 
 struct ReaderHold {

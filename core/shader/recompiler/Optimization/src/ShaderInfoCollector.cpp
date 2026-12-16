@@ -658,6 +658,15 @@ void ShaderInfoCollector::Collect(IrProgram& program, const ShaderStageInputInfo
     if (program.Resources().stage == IrShaderStage::Pixel && !inputInfo.pixel->merges.empty()) AddTargetMerge(*inputInfo.pixel, next);
     if ((program.Resources().stage == IrShaderStage::Vertex || program.Resources().stage == IrShaderStage::Mesh) && inputInfo.vertex != nullptr && inputInfo.vertex->pointList) AddOutput(next, StageOutputKind::PointSize, 0, 0, "gl_PointSize");
     CollectSamplerUses(program, next);
+    bool cubeOffsetsOnly = false;
+    for (const auto& pair : next.sampledPairs) {
+        auto& image = next.images.at(pair.image);
+        const auto& sampler = next.samplers.at(pair.sampler);
+        if (!image.foldTexelOffsetsOnly || image.cubeTexelOffsetsOnly || !sampler.foldTexelOffsetsOnly || FoldsTexelOffsets(sampler)) continue;
+        image.cubeTexelOffsetsOnly = true;
+        cubeOffsetsOnly = true;
+    }
+    if (cubeOffsetsOnly) ResourceMaterializer::PrepareImageModes(next);
     program.Info() = std::move(next);
     program.Metadata().shaderInfoComplete = true;
 }

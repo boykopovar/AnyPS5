@@ -29,6 +29,7 @@
 #include <cerrno>
 #include <condition_variable>
 #include <exception>
+#include <iterator>
 #include <mutex>
 #include <stdexcept>
 #include <system_error>
@@ -340,6 +341,39 @@ void Driver::WaitIdle() {
         rethrowFailure();
         checkStopping();
     }
+    waitVulkanIdle();
+}
+
+void Driver::WaitForVideoOutReopen(std::uint32_t handle, std::uint64_t address, std::size_t bytes) {
+    require(!onWorkerThread(), "worker cannot wait for itself");
+    {
+        std::unique_lock lock(mutex);
+        const auto target = accepted;
+        ++idleWaiters;
+        changed.wait(lock, [&] {
+            if (failure != nullptr || stopping || completed >= target) return true;
+            const auto finished = std::distance(completedOutOfOrder.begin(), completedOutOfOrder.upper_bound(target));
+            auto pending = target - completed - static_cast<std::uint64_t>(finished);
+            for (const auto& [serial, exemption] : reopenExemptions) {
+                if (serial > target) break;
+                if (exemption.flipHandle == handle) continue;
+                if (exemption.bytes != 0) {
+                    const auto other = exemption.address;
+                    const bool overlaps = other < address ? address - other < exemption.bytes : other - address < bytes;
+                    if (overlaps) continue;
+                }
+                --pending;
+            }
+            return pending == 0;
+        });
+        --idleWaiters;
+        rethrowFailure();
+        checkStopping();
+    }
+    waitVulkanIdle();
+}
+
+void Driver::waitVulkanIdle() {
     std::exception_ptr waitFailure;
     {
         std::lock_guard gpuLock(GuestMemory::GpuMutex());
@@ -397,12 +431,20 @@ bool Driver::WaitIdleUnlessTitleWaitsFor(std::chrono::milliseconds timeout) {
 }
 
 bool Driver::WaitSubmissionPacedFor(std::chrono::milliseconds timeout) {
+    return WaitSubmissionPacedFor(timeout, false);
+}
+
+bool Driver::WaitSubmissionPacedFor(std::chrono::milliseconds timeout, bool allowGraphicsLabelWait) {
     require(!onWorkerThread(), "worker cannot wait for itself");
     std::unique_lock lock(mutex);
     const auto deadline = std::chrono::steady_clock::now() + timeout;
     const auto paced = [&] {
         if (failure != nullptr || stopping) return true;
-        return submissionPaced();
+        if (submissionPaced()) return true;
+        if (!allowGraphicsLabelWait) return false;
+        const auto& graphicsWait = awaitedSlots[0];
+        const auto fields = blockedOn(graphicsWait, 0);
+        return fields && (fields->shape >> 32u) == 4 && parkedOnTitle() && awaitedUnchanged(graphicsWait, *fields);
     };
     ++idleWaiters;
     bool done = paced();
