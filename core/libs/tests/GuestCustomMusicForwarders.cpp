@@ -9,6 +9,7 @@
 #include <cstring>
 #include <exception>
 #include <filesystem>
+#include <limits>
 #include <utility>
 #include <stdexcept>
 
@@ -80,7 +81,15 @@ int main() {
         Require(sceKernelClose(byWrapper) == 0 && sceKernelClose(byWrapperOtherMode) == 0, __LINE__);
         Require(sceCustomMusicFileOpenRead(present, SCE_KERNEL_O_CREAT | SCE_KERNEL_O_WRONLY, 0600) >= 0, __LINE__);
         Require(sceKernelClose(sceCustomMusicFileOpenRead(present, 0, 0555)) == 0, __LINE__);
+        const int closeTarget = sceCustomMusicFileOpenRead(present, 0, 0555);
+        Require(closeTarget >= 0, __LINE__);
+        Require(sceCustomMusicFileClose(closeTarget) == 0, __LINE__);
+        const int reclosed = sceCustomMusicFileClose(closeTarget);
+        Require(reclosed < 0 && reclosed == sceKernelClose(closeTarget), __LINE__);
     }
+    RequireSameOutcome(sceCustomMusicFileClose, sceKernelClose, __LINE__, -1);
+    RequireSameOutcome(sceCustomMusicFileClose, sceKernelClose, __LINE__, std::numeric_limits<int>::min());
+    RequireSameOutcome(sceCustomMusicFileClose, sceKernelClose, __LINE__, std::numeric_limits<int>::max());
     Require(sceCustomMusicKernelGettimeofday(&wrapper_tv) == sceKernelGettimeofday(&callee_tv), __LINE__);
     RequireEq(sceCustomMusicKernelGettimeofday(nullptr), sceKernelGettimeofday(nullptr));
     const int pool_a = sceCustomMusicNetPoolCreate("anyps5-music-pool", 0, 0);
