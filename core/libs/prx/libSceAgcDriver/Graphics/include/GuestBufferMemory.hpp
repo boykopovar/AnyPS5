@@ -2,6 +2,7 @@
 #define CORE_LIBS_PRX_LIBSCEAGCDRIVER_GRAPHICS_INCLUDE_GUESTBUFFERMEMORY_HPP
 
 #include "prx/libSceAgcDriver/Graphics/include/Resources.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/StagedResidency.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/UnitShadow.hpp"
 #include "BdaAbi.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
@@ -408,14 +409,10 @@ void ClearSnapshotCopies(VkDevice device);
 std::vector<std::uint64_t> AddressTableKey(std::span<const std::pair<std::uint64_t, std::uint64_t>> writes, std::span<const ShaderRecompiler::BdaAbi::Range> own, bool addressStores = false);
 void ClearImageMirrors(VkDevice device);
 void ClearHostImports(VkDevice device, bool retiringDevice = false);
-void ClearResidentRanges(VkDevice device);
-struct ResidentStatistics {
-    std::size_t resident = 0;
-    std::uint64_t promoted = 0, bound = 0, skipped = 0, copied = 0, invalidated = 0;
-};
-ResidentStatistics ResidentCounts();
-using ResidentCopyHook = void (*)(std::uint64_t begin, std::uint64_t end, bool copied);
-void SetResidentCopyHookForTests(ResidentCopyHook hook);
+GuestTopology StagedRangeTopology(std::uint64_t begin, std::uint64_t end);
+std::shared_ptr<Buffer> StagingShadow(const Context& context, std::size_t bytes, VkBufferUsageFlags usage, bool counted = true);
+std::uint64_t ResidentWrittenMax();
+VkBufferUsageFlags StagingCopyUsage(const Context& context, bool addressable);
 
 struct RetainedAddressSpace {
     std::shared_ptr<const void> space;
