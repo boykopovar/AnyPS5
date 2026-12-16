@@ -3091,6 +3091,19 @@ static void TestEmptyFrameLoaderClient() {
     _ZN7WebCore22EmptyFrameLoaderClient23dispatchDidReceiveTitleERKNS_19StringWithDirectionE();
     _ZN7WebCore22EmptyFrameLoaderClient36transitionToCommittedFromCachedFrameEPNS_11CachedFrameE();
 
+    std::uint8_t worldA[64];
+    std::memset(worldA, 0xA5, sizeof(worldA));
+    std::uint8_t worldB[64];
+    std::memset(worldB, 0x00, sizeof(worldB));
+    _ZN7WebCore22EmptyFrameLoaderClient35dispatchDidClearWindowObjectInWorldERNS_15DOMWrapperWorldE(
+        *reinterpret_cast<WebCore::DOMWrapperWorld*>(worldA));
+    _ZN7WebCore22EmptyFrameLoaderClient35dispatchDidClearWindowObjectInWorldERNS_15DOMWrapperWorldE(
+        *reinterpret_cast<WebCore::DOMWrapperWorld*>(worldB));
+    for (std::size_t i = 0; i < sizeof(worldA); ++i) {
+        Require(worldA[i] == 0xA5);
+        Require(worldB[i] == 0x00);
+    }
+
     const auto reportsNotImplemented = [](const char* symbol, auto call) {
         try {
             call();
@@ -3120,6 +3133,23 @@ static void TestEmptyFrameLoaderClient() {
         [] { _ZN7WebCore22EmptyFrameLoaderClient8setTitleERKNS_19StringWithDirectionERKN3WTF3URLE(); });
 
     Require(!assignIdentifier && !updateCachedLoader && !unableToImplementPolicy && !setTitle);
+
+    const bool didClearWindowObjectThrew = reportsNotImplemented(
+        "_ZN7WebCore22EmptyFrameLoaderClient35dispatchDidClearWindowObjectInWorldERNS_15DOMWrapperWorldE",
+        [&worldA] {
+            _ZN7WebCore22EmptyFrameLoaderClient35dispatchDidClearWindowObjectInWorldERNS_15DOMWrapperWorldE(
+                *reinterpret_cast<WebCore::DOMWrapperWorld*>(worldA));
+        });
+    Require(!didClearWindowObjectThrew);
+
+    bool unimplementedThrew = false;
+    try {
+        _ZN7WebCore22EmptyFrameLoaderClient23createNetworkingContextEv();
+    } catch (const std::runtime_error& error) {
+        unimplementedThrew = std::string(error.what()) ==
+            "_ZN7WebCore22EmptyFrameLoaderClient23createNetworkingContextEv not implemented";
+    }
+    Require(unimplementedThrew);
 }
 
 template <typename Function>
