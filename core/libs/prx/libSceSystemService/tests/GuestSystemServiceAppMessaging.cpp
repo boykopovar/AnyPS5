@@ -94,5 +94,8 @@ int main() {
     Require(sceAppMessagingTryGetEventFlag(0xf, &flags, 0) == 0 && flags == 0x4);
     FreePages(pages);
 
+    Require(sceSystemServiceChangeMemoryClock() == 0);
+    Require(sceSystemServiceChangeMemoryClock() == 0);
+
     std::puts("libSceSystemService AppMessaging tests passed");
 }
