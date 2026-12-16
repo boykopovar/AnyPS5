@@ -72,6 +72,18 @@ class ShortHeapTableTests(unittest.TestCase):
         self.assertEqual(short_heap_tables("void* api[10]{};\nvoid R() {\n    ApplicationHeapRegister_nid_no_patch(api);\n    void* api[3]{};\n}\n"),
                          [])
 
+    def test_an_array_parameter_is_a_pointer(self):
+        self.assertEqual(short_heap_tables("void R(void* api[7]) {\n    ApplicationHeapRegister_nid_no_patch(api);\n}\n"), [])
+        self.assertEqual(short_heap_tables("void R(void* api[7]);\nvoid* api[3]{};\nvoid S() {\n    ApplicationHeapRegister_nid_no_patch(api);\n}\n"),
+                         [(2, 2, "void* api[3]")])
+        self.assertEqual(short_heap_tables(registered("void* api[7]{};", "Run([&] { void* api[3]{}; ApplicationHeapRegister_nid_no_patch(api); });")),
+                         [(3, 3, "void* api[3]")])
+
+    def test_a_nested_class_after_an_access_label(self):
+        use = "        void R() { ApplicationHeapRegister_nid_no_patch(api); }\n"
+        text = "struct Outer {\n    void* api[10];\npublic:\n    struct Inner {\n" + use + "        void* api[7];\n    };\n};\n"
+        self.assertEqual(short_heap_tables(text), [(6, 6, "void* api[7]")])
+
     def test_a_table_at_file_scope(self):
         text = "void* api[7]{};\nvoid RegisterHeap() {\n    ApplicationHeapRegister_nid_no_patch(api);\n}\n"
         self.assertEqual(short_heap_tables(text), [(1, 1, "void* api[7]")])

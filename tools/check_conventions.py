@@ -1423,13 +1423,20 @@ def class_scope(text, scope):
     if scope[0] != "block":
         return False
     head = re.split(r"[;{}]", text[:scope[1]])[-1]
-    return bool(re.match(r"\s*(?:template\s*<[^>]*>\s*)?(?:struct|class|union)\b", head))
+    return bool(re.match(r"\s*(?:(?:public|protected|private)\s*:\s*)*(?:template\s*<[^>]*>\s*)?(?:struct|class|union)\b", head))
+
+
+def in_parameters(text, scopes, position):
+    inner = max((start for start, end, _ in scopes if start < position < end), default=-1)
+    return text.count("(", inner + 1, position) > text.count(")", inner + 1, position)
 
 
 def short_heap_tables(text):
     scopes = brace_scopes(text)
     tables = []
     for match in HEAP_TABLE.finditer(text):
+        if in_parameters(text, scopes, match.start()):
+            continue
         name, entries = (match.group(2), match.group(1)) if match.group(2) else (match.group(3), match.group(4))
         tables.append((name, integer_literal(entries), match.start(), match.end(), scope_chain(scopes, match.start())[0]))
     found = set()
