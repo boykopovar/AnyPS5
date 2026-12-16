@@ -27,6 +27,8 @@ def tracker_rows(text):
     rows = {}
     for line, raw in enumerate(text.splitlines(), 1):
         cells = [cell.strip() for cell in raw.strip().removeprefix("|").removesuffix("|").split("|")]
+        if len(cells) >= 3 and not cells[0] and cells[2] in ("Function", "Data"):
+            raise ValueError(f"invalid import row at line {line}")
         if len(cells) < 2 or cells[1] not in ("Function", "Data"):
             continue
         name = cells[0].removeprefix("`").removesuffix("`")
