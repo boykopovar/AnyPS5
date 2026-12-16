@@ -159,11 +159,6 @@ const void* APS5_VABI _ZNK6webrtc16VideoFrameBuffer7GetI420Ev_nid_postfix(const 
     return nullptr;
 }
 
-int APS5_VABI _ZNK6webrtc22VideoBitrateAllocation8ToStringB8__sce_v2Ev_nid_postfix(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
 int APS5_VABI _ZN3rtc14PlatformThread13SpawnJoinableENSt8__sce_v28functionIFvvEEENS1_17basic_string_viewIcNS1_11char_traitsIcEEEENS_16ThreadAttributesE_nid_postfix(void) {
     NotImplemented_nid_no_patch(__func__);
     return 0;
@@ -232,11 +227,6 @@ int APS5_VABI libwebrtcUnknown44(void) {
 APS5_EXPORT("sGIEeW5HLOg", libwebrtcUnknown45);
 int APS5_VABI libwebrtcUnknown45(void) {
     NotImplemented_nid_no_patch("sGIEeW5HLOg");
-    return 0;
-}
-
-int APS5_VABI _ZNK3rtc7Network8ToStringB8__sce_v2Ev_nid_postfix(void) {
-    NotImplemented_nid_no_patch(__func__);
     return 0;
 }
 

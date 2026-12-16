@@ -335,6 +335,21 @@ void AssignNullKeySetsBaseType() {
     Require(liveAllocations == 0);
 }
 
+void AssignParentRsa() {
+    const int baseline = liveAllocations;
+    LibreSslRsa* first = RSA_new_nid_postfix();
+    LibreSslRsa* second = RSA_new_nid_postfix();
+    Require(first != nullptr && first->meth != nullptr && second != nullptr && second->meth != nullptr);
+    LibreSsl3EvpPkey* key = EVP_PKEY_new_nid_disambig1_nid_postfix();
+    Require(key != nullptr && EVP_PKEY_assign_nid_postfix(key, 6, first) == 1);
+    Require(key->type == 6 && key->key == first && key->method == nullptr);
+    const int withFirst = liveAllocations;
+    Require(EVP_PKEY_assign_nid_postfix(key, 912, second) == 1);
+    Require(key->type == 912 && key->key == second && key->method == nullptr && liveAllocations == withFirst - 1);
+    EVP_PKEY_free_nid_disambig1_nid_postfix(key);
+    Require(liveAllocations == baseline);
+}
+
 std::uintptr_t g_expectedHostWriteAddress = 0;
 std::size_t g_expectedHostWriteHits = 0;
 
@@ -365,7 +380,7 @@ int main() {
     LibreSsl3Rsa rsa{};
     rsa.references = 1;
     Require(EVP_PKEY_assign_nid_postfix(&key, 6, &rsa) == 1);
-    Require(key.type == 6 && key.key == &rsa && key.method == nullptr);
+    Require(key.type == 6 && key.key == &rsa && key.method == FindNativePkeyAsn1Method_nid_no_patch(LibreSsl3PkeyRsa));
     Require(EVP_PKEY_get1_RSA_nid_disambig1_nid_postfix(&key) == &rsa);
     Require(rsa.references == 2);
     Require(EVP_PKEY_get1_RSA_nid_disambig1_nid_postfix(&key) == &rsa);
@@ -507,6 +522,7 @@ int main() {
     Set1RsaGuestPointers();
     FreeKeyData();
     AssignNullKeySetsBaseType();
+    AssignParentRsa();
     {
         const ScopedHostWriteHook hostWriteHook;
         static const LibreSsl3EvpPkey readOnlyKey{1};

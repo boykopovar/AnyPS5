@@ -1164,7 +1164,17 @@ extern "C" {
 char* CurlGuestGetenv_nid_no_patch(const char* variable) {
     thread_local std::string value;
     try {
-        return CopyGuestEnvironment_nid_no_patch(variable, value) ? value.data() : nullptr;
+        if (!CopyGuestEnvironment_nid_no_patch(variable, value)) return nullptr;
+        if (std::strcmp(variable, "HOME") == 0 && !value.empty()) {
+            std::filesystem::path host;
+            bool resolved = false;
+            try {
+                resolved = ResolvePathError_nid_no_patch(value.c_str(), host) == 0;
+            } catch (const std::runtime_error&) {
+            }
+            if (resolved) value = host.string();
+        }
+        return value.data();
     } catch (const std::bad_alloc&) {
         return nullptr;
     }

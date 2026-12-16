@@ -224,37 +224,6 @@ int APS5_VABI sceFreeTypeOtUnknown_4_SScYDT5Pg_nid_no_patch() {
 }
 APS5_EXPORT("4+SScYDT5Pg", sceFreeTypeOtUnknown_4_SScYDT5Pg_nid_no_patch);
 
-int APS5_VABI ft_corner_is_flat_nid_postfix(std::int64_t in_x, std::int64_t in_y, std::int64_t out_x, std::int64_t out_y) {
-    const __int128 ax = static_cast<__int128>(in_x) + static_cast<__int128>(out_x);
-    const __int128 ay = static_cast<__int128>(in_y) + static_cast<__int128>(out_y);
-    const auto hypot = [](__int128 x, __int128 y) -> unsigned __int128 {
-        const auto ux = static_cast<unsigned __int128>(x < 0 ? -x : x);
-        const auto uy = static_cast<unsigned __int128>(y < 0 ? -y : y);
-        return ux > uy ? ux + ((3 * uy) >> 3) : uy + ((3 * ux) >> 3);
-    };
-    const auto inDist = hypot(in_x, in_y);
-    const auto outDist = hypot(out_x, out_y);
-    const auto hypotDist = hypot(ax, ay);
-    const auto sumDist = inDist + outDist;
-    if (sumDist < hypotDist) {
-        return 1;
-    }
-    return (sumDist - hypotDist) < (hypotDist >> 4) ? 1 : 0;
-}
-
-int APS5_VABI ft_corner_orientation_nid_postfix(std::int64_t in_x, std::int64_t in_y, std::int64_t out_x, std::int64_t out_y) {
-    const auto negate = [](std::int64_t value) { return static_cast<std::int64_t>(0 - static_cast<std::uint64_t>(value)); };
-    if (in_y == 0) return static_cast<int>(in_x >= 0 ? out_y : negate(out_y));
-    if (in_x == 0) return static_cast<int>(in_y >= 0 ? negate(out_x) : out_x);
-    if (out_y == 0) return static_cast<int>(out_x >= 0 ? in_y : negate(in_y));
-    if (out_x == 0) return static_cast<int>(out_y >= 0 ? negate(in_x) : in_x);
-    const auto delta = static_cast<std::int64_t>(
-        static_cast<std::uint64_t>(in_x) * static_cast<std::uint64_t>(out_y) -
-        static_cast<std::uint64_t>(in_y) * static_cast<std::uint64_t>(out_x)
-    );
-    return (delta > 0) - (delta < 0);
-}
-
 std::int64_t APS5_VABI FT_MulDiv_No_Round_nid_postfix(std::int64_t a, std::int64_t b, std::int64_t c) {
     return CheckedMulDiv(a, b, c, false, __func__);
 }
