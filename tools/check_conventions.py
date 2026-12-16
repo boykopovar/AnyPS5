@@ -96,7 +96,9 @@ CONSTANT = re.compile(rf"\bconstexpr\b[^;=]*?\b([A-Za-z_][A-Za-z0-9_]*)\s*(?:=\s
 NAMESPACE = re.compile(r"\bnamespace\s+((?:[A-Za-z_][A-Za-z0-9_]*\s*::\s*(?:inline\s+)?)*[A-Za-z_][A-Za-z0-9_]*)\s*$|\bnamespace\s*$")
 LINKAGE = re.compile(r'\bextern\s*""\s*$')
 ALIGNMENT_LIMIT = 8192
-HEAP_TABLE = re.compile(rf"\bstd::array\s*<\s*void\s*\*\s*,\s*{INTEGER}\s*>\s*(\w+)|\bvoid\s*\*\s*(?:const\s+)?(\w+)\s*\[\s*{INTEGER}\s*\]")
+HEAP_TABLE = re.compile(rf"\bstd::array\s*<\s*void\s*\*\s*,\s*(?P<array_size>{INTEGER})\s*>\s*(?:const\b\s*)?(?:&&?\s*)?(?P<array_name>\w+)"
+                        rf"|\bauto\s+(?P<auto_name>\w+)\s*=\s*std::array\s*<\s*void\s*\*\s*,\s*(?P<auto_size>{INTEGER})\s*>"
+                        rf"|\bvoid\s*\*\s*(?:const\s+)?(?P<c_name>\w+)\s*\[\s*(?P<c_size>{INTEGER})?\s*\]")
 HEAP_REGISTER = re.compile(r"\bApplicationHeapRegister_nid_no_patch\s*\(\s*(\w+)(?:\s*\.\s*data\s*\(\s*\))?\s*\)")
 HEAP_TABLE_ENTRIES = 10
 LINK = re.compile(r"\[[^\]]+\]\((<[^<>\r\n]*>|(?!<)[^)\s]+)")
@@ -1422,26 +1424,86 @@ def over_aligned(text, constants=((), ()), offset=0):
 def class_scope(text, scope):
     if scope[0] != "block":
         return False
-    head = re.split(r"[;{}]", text[:scope[1]])[-1]
+    head = re.sub(r"(?m)^[ \t]*#.*$", "", re.split(r"[;{}]", text[:scope[1]])[-1])
     return bool(re.match(r"\s*(?:(?:public|protected|private)\s*:\s*)*(?:template\s*<[^>]*>\s*)?(?:struct|class|union)\b", head))
 
 
-def in_parameters(text, scopes, position):
+def visible_scope(key):
+    return ("namespace", key[1].replace("::{anonymous}", "")) if key and key[0] == "namespace" else key
+
+
+def initializer_entries(text, position):
+    opening = re.match(r"\s*=?\s*\{", text[position:])
+    if not opening:
+        return None
+    depth, items, content = 0, 0, False
+    for character in text[position + opening.end():]:
+        if character in "([{":
+            depth += 1
+        elif character in ")]}":
+            if depth == 0:
+                break
+            depth -= 1
+        elif character == "," and depth == 0:
+            items, content = items + 1, False
+            continue
+        content = content or not character.isspace()
+    return items + content
+
+
+def parameter_body(text, scopes, position):
+    """("parameter" or "condition", the brace of the body that follows the parentheses holding position, -1 when none follows), or
+    None when position is not inside parentheses of its block. A for, if, while or switch holds a condition, not parameters."""
     inner = max((start for start, end, _ in scopes if start < position < end), default=-1)
-    return text.count("(", inner + 1, position) > text.count(")", inner + 1, position)
+    depth, paren = 0, None
+    for index in range(position - 1, inner, -1):
+        if text[index] == ")":
+            depth += 1
+        elif text[index] == "(":
+            if depth == 0:
+                paren = index
+                break
+            depth -= 1
+    if paren is None:
+        return None
+    kind = "condition" if re.search(r"\b(?:for|if|while|switch)\s*$", text[:paren]) else "parameter"
+    depth = 0
+    for index in range(paren, len(text)):
+        if text[index] == "(":
+            depth += 1
+        elif text[index] == ")":
+            depth -= 1
+            if depth == 0:
+                tail = re.match(r"[^;{}]*", text[index + 1:]).end() + index + 1
+                return kind, tail if tail < len(text) and text[tail] == "{" else -1
+    return kind, -1
 
 
 def short_heap_tables(text):
     scopes = brace_scopes(text)
     tables = []
     for match in HEAP_TABLE.finditer(text):
-        if in_parameters(text, scopes, match.start()):
-            continue
-        name, entries = (match.group(2), match.group(1)) if match.group(2) else (match.group(3), match.group(4))
-        tables.append((name, integer_literal(entries), match.start(), match.end(), scope_chain(scopes, match.start())[0]))
+        name = match.group("array_name") or match.group("auto_name") or match.group("c_name")
+        size = match.group("array_size") or match.group("auto_size") or match.group("c_size")
+        scope = visible_scope(scope_chain(scopes, match.start())[0])
+        entries = integer_literal(re.sub(r"[uUlLzZ]+$", "", size)) if size else None
+        holder = parameter_body(text, scopes, match.start())
+        if holder is not None and holder[0] == "parameter":
+            if holder[1] < 0:
+                continue
+            scope = ("block", holder[1])
+            if match.group("c_name"):
+                entries = HEAP_TABLE_ENTRIES
+        elif holder is not None and holder[1] >= 0:
+            scope = ("block", holder[1])
+        if entries is None:
+            entries = initializer_entries(text, match.end())
+            if entries is None:
+                continue
+        tables.append((name, entries, match.start(), match.end(), scope))
     found = set()
     for call in HEAP_REGISTER.finditer(text):
-        chain = scope_chain(scopes, call.start())
+        chain = [visible_scope(key) for key in scope_chain(scopes, call.start())]
         visible = [(-chain.index(scope), start if start < call.start() else -start, start, end, entries)
                    for name, entries, start, end, scope in tables if name == call.group(1) and scope in chain
                    and (start < call.start() or class_scope(text, scope))]

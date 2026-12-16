@@ -79,6 +79,45 @@ class ShortHeapTableTests(unittest.TestCase):
         self.assertEqual(short_heap_tables(registered("void* api[7]{};", "Run([&] { void* api[3]{}; ApplicationHeapRegister_nid_no_patch(api); });")),
                          [(3, 3, "void* api[3]")])
 
+    def test_a_table_in_a_for_initialiser(self):
+        self.assertEqual(short_heap_tables("void R() {\n    for (void* api[7] = {}; ; ) {\n        ApplicationHeapRegister_nid_no_patch(api);\n"
+                                           "        break;\n    }\n}\n"), [(2, 2, "void* api[7]")])
+
+    def test_a_std_array_parameter_keeps_its_size(self):
+        self.assertEqual(short_heap_tables("void R(std::array<void*, 7> api) {\n    ApplicationHeapRegister_nid_no_patch(api.data());\n}\n"),
+                         [(1, 1, "std::array<void*, 7> api")])
+
+    def test_an_array_parameter_shadows_a_global(self):
+        self.assertEqual(short_heap_tables("void* api[3]{};\nvoid R(void* api[10]) {\n    ApplicationHeapRegister_nid_no_patch(api);\n}\n"), [])
+        self.assertEqual(short_heap_tables("void* api[3]{};\nvoid R(void* api[7]) {\n    ApplicationHeapRegister_nid_no_patch(api);\n}\n"), [])
+        self.assertEqual(short_heap_tables("void R(void* api[10]) {\n}\nvoid* api[3]{};\nvoid S() {\n    ApplicationHeapRegister_nid_no_patch(api);\n}\n"),
+                         [(3, 3, "void* api[3]")])
+
+    def test_other_spellings_of_a_table(self):
+        for declaration, table in (
+            ("void* api[] = {a, b, c};", "void* api[]"),
+            ("void* api[]{f(a, b), c,};", "void* api[]"),
+            ("auto api = std::array<void*, 7>{};", "auto api = std::array<void*, 7>"),
+            ("std::array<void*, 7> const api{};", "std::array<void*, 7> const api"),
+        ):
+            with self.subTest(declaration=declaration):
+                self.assertEqual(short_heap_tables(registered(declaration)), [(2, 2, table)])
+        self.assertEqual(short_heap_tables(registered("void* api[] = {a, b, c, d, e, f, g, h, i, j};")), [])
+        self.assertEqual(short_heap_tables("void R(const std::array<void*, 7>& api) {\n    ApplicationHeapRegister_nid_no_patch(api.data());\n}\n"),
+                         [(1, 1, "std::array<void*, 7>& api")])
+
+    def test_a_table_in_an_unnamed_namespace(self):
+        text = "namespace {\nvoid* api[7]{};\n}\nint main() {\n    ApplicationHeapRegister_nid_no_patch(api);\n}\n"
+        self.assertEqual(short_heap_tables(text), [(2, 2, "void* api[7]")])
+
+    def test_a_for_initialiser_ends_with_its_statement(self):
+        text = "void* api[10]{};\nvoid R() {\n    for (void* api[7] = {}; ; ) { break; }\n    ApplicationHeapRegister_nid_no_patch(api);\n}\n"
+        self.assertEqual(short_heap_tables(text), [])
+
+    def test_a_class_after_preprocessor_lines(self):
+        text = "#include <array>\nstruct H {\n    void R() { ApplicationHeapRegister_nid_no_patch(api); }\n    void* api[7];\n};\n"
+        self.assertEqual(short_heap_tables(text), [(4, 4, "void* api[7]")])
+
     def test_a_nested_class_after_an_access_label(self):
         use = "        void R() { ApplicationHeapRegister_nid_no_patch(api); }\n"
         text = "struct Outer {\n    void* api[10];\npublic:\n    struct Inner {\n" + use + "        void* api[7];\n    };\n};\n"
