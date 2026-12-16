@@ -1266,12 +1266,40 @@ std::int32_t APS5_VABI curl_formadd_nid_postfix(struct guest_curl_httppost** htt
         }
     }
     CURL_ARGS_END();
+    std::int64_t nameLength = 0;
+    bool hasNameLength = false;
+    std::int64_t contentsLength = 0;
+    bool hasContentsLength = false;
+    for (const curl_forms& entry : options) {
+        if (entry.option == CURLFORM_NAMELENGTH && !hasNameLength) {
+            nameLength = static_cast<std::int64_t>(reinterpret_cast<std::uintptr_t>(entry.value));
+            hasNameLength = true;
+        } else if ((entry.option == CURLFORM_CONTENTSLENGTH || entry.option == CURLFORM_CONTENTLEN) && !hasContentsLength) {
+            contentsLength = static_cast<std::int64_t>(reinterpret_cast<std::uintptr_t>(entry.value));
+            hasContentsLength = true;
+        }
+    }
     std::size_t faultingOption = options.size();
     for (std::size_t index = 0; index < options.size(); ++index) {
-        if (!IsParseTimeStringOption(options[index].option) || !options[index].value) continue;
-        if (GuestStringReadable(options[index].value)) continue;
-        faultingOption = index;
-        break;
+        const auto option = options[index].option;
+        const char* const value = options[index].value;
+        if (!value) continue;
+        bool readable = true;
+        if (IsParseTimeStringOption(option)) {
+            readable = GuestStringReadable(value);
+        } else if (option == CURLFORM_COPYNAME) {
+            readable = hasNameLength && nameLength != 0
+                ? (nameLength > 0 && GuestReadable_nid_no_patch(value, static_cast<std::size_t>(nameLength)))
+                : GuestStringReadable(value);
+        } else if (option == CURLFORM_COPYCONTENTS) {
+            readable = hasContentsLength && contentsLength != 0
+                ? (contentsLength > 0 && GuestReadable_nid_no_patch(value, static_cast<std::size_t>(contentsLength)))
+                : GuestStringReadable(value);
+        }
+        if (!readable) {
+            faultingOption = index;
+            break;
+        }
     }
     options.push_back({CURLFORM_END, nullptr});
     if (unreadableArray || faultingOption + 1 < options.size()) {
@@ -1318,7 +1346,9 @@ std::int32_t APS5_VABI curl_formadd_nid_postfix(struct guest_curl_httppost** htt
         return CURL_FORMADD_MEMORY;
     }
     FreeHostFormNodes(hostHead);
-    if (!GuestCopyOut_nid_no_patch(link, &guest, sizeof(guest)) || !GuestCopyOut_nid_no_patch(last_post, &guest, sizeof(guest)))
+    auto* guestTail = guest;
+    while (guestTail->next) guestTail = guestTail->next;
+    if (!GuestCopyOut_nid_no_patch(link, &guest, sizeof(guest)) || !GuestCopyOut_nid_no_patch(last_post, &guestTail, sizeof(guestTail)))
         GuestFault_nid_no_patch(__func__);
     return result;
 }
