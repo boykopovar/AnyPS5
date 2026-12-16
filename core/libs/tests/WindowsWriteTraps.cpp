@@ -267,6 +267,7 @@ void RunStoreRace(const char* label, unsigned writers, int rounds) {
         const auto before = notices.load();
         if (GuestWriteWatchArmWrites_nid_postfix(region.Address(), Page) != 1u) break;
         while (notices.load() == before && std::chrono::steady_clock::now() - started < Budget) std::this_thread::yield();
+        if (notices.load() == before) break;
     }
     done.store(true, std::memory_order_relaxed);
     for (auto& thread : threads) thread.join();

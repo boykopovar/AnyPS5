@@ -2458,7 +2458,11 @@ public:
                 if (memory.State == MEM_COMMIT && memory.Protect == PAGE_READWRITE) {
                     const auto pages = (stop - cursor) / PageBytes;
                     _pages.fetch_add(pages, std::memory_order_acq_rel);
-                    if (VirtualProtect(reinterpret_cast<void*>(cursor), stop - cursor, PAGE_READONLY, &previous)) {
+                    if (VirtualProtect(reinterpret_cast<void*>(cursor), stop - cursor, PAGE_READONLY, &previous) && previous != PAGE_READWRITE) {
+                        DWORD restored = 0;
+                        VirtualProtect(reinterpret_cast<void*>(cursor), stop - cursor, previous, &restored);
+                        _pages.fetch_sub(pages, std::memory_order_acq_rel);
+                    } else if (previous == PAGE_READWRITE) {
                         _armed.emplace(cursor, Run{stop, false});
                         _changes.fetch_add(1, std::memory_order_acq_rel);
                         armed += pages;
