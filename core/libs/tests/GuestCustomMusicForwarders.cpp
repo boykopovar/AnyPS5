@@ -95,11 +95,14 @@ static void CheckRemainingForwarders() {
         RequireSameOutcome(sceCustomMusicNetInetPton, sceNetInetPton, __LINE__, 2, static_cast<const char*>(nullptr), wrapper_point.data());
     }
     {
+        const int missing_resolver = sceNetResolverDestroy(-1);
         const int wrapper_resolver = sceCustomMusicNetResolverCreate(nullptr, 0, 0);
         const int callee_resolver = sceNetResolverCreate(nullptr, 0, 0);
-        Require((wrapper_resolver < 0) == (callee_resolver < 0), __LINE__);
-        if (wrapper_resolver >= 0) Require(sceCustomMusicNetResolverDestroy(wrapper_resolver) == 0, __LINE__);
-        if (callee_resolver >= 0) Require(sceNetResolverDestroy(callee_resolver) == 0, __LINE__);
+        Require(wrapper_resolver >= 0 && callee_resolver >= 0, __LINE__);
+        Require(sceCustomMusicNetResolverDestroy(wrapper_resolver) == 0, __LINE__);
+        Require(sceNetResolverDestroy(callee_resolver) == 0, __LINE__);
+        Require(sceNetResolverDestroy(wrapper_resolver) == missing_resolver, __LINE__);
+        Require(sceNetResolverDestroy(callee_resolver) == missing_resolver, __LINE__);
     }
     RequireSameOutcome(sceCustomMusicNetListen, sceNetListen, __LINE__, -1, 0);
     RequireSameOutcome(sceCustomMusicNetSend, sceNetSend, __LINE__, -1, static_cast<const void*>(nullptr), std::size_t{0}, 0);
