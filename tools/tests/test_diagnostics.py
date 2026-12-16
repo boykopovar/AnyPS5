@@ -403,7 +403,7 @@ class DiagnosticsTests(unittest.TestCase):
 
             with mock.patch.object(engine.subprocess, "Popen", side_effect=launch), mock.patch.object(
                     engine.capture, "inspect_capture", side_effect=inspect) as probe, mock.patch.object(
-                    engine, "time", monotonic=lambda: 2 if mode == "timeout" and entered.is_set() else 0):
+                    engine, "time", time=lambda: 0, monotonic=lambda: 2 if mode == "timeout" and entered.is_set() else 0):
                 with self.assertRaises(engine.DiagnosticError) as caught:
                     engine.launch_capture(options)
                 self.assertEqual(caught.exception.code, 6)
