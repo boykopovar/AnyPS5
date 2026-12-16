@@ -146,5 +146,67 @@ int main() {
     Require(sceCustomMusicNetErrnoLoc() != nullptr, __LINE__);
     RequireSameOutcome(sceCustomMusicNetBind, sceNetBind_nid_postfix, __LINE__, -1, static_cast<const void*>(nullptr), 0U);
     RequireSameOutcome(sceCustomMusicSelect, select_nid_postfix, __LINE__, -1, static_cast<void*>(nullptr), static_cast<void*>(nullptr), static_cast<void*>(nullptr), static_cast<const void*>(nullptr));
+    {
+        PthreadAttr wrapper_attr = nullptr;
+        PthreadAttr callee_attr = nullptr;
+        Require(sceCustomMusicPthreadAttrInit(&wrapper_attr) == scePthreadAttrInit(&callee_attr), __LINE__);
+        Require(wrapper_attr != nullptr && callee_attr != nullptr, __LINE__);
+        Require(sceCustomMusicPthreadAttrGet(scePthreadSelf(), &wrapper_attr) == scePthreadAttrGet(scePthreadSelf(), &callee_attr), __LINE__);
+        Require(sceCustomMusicPthreadAttrDestroy(&wrapper_attr) == scePthreadAttrDestroy(&callee_attr), __LINE__);
+        RequireSameOutcome(sceCustomMusicPthreadAttrInit, scePthreadAttrInit, __LINE__, static_cast<PthreadAttr*>(nullptr));
+        RequireSameOutcome(sceCustomMusicPthreadAttrDestroy, scePthreadAttrDestroy, __LINE__, static_cast<PthreadAttr*>(nullptr));
+        RequireSameOutcome(sceCustomMusicPthreadAttrGet, scePthreadAttrGet, __LINE__, static_cast<Pthread>(nullptr), static_cast<PthreadAttr*>(nullptr));
+    }
+    {
+        PthreadMutex wrapper_mutex = nullptr;
+        PthreadMutex callee_mutex = nullptr;
+        Require(sceCustomMusicPthreadMutexInit(&wrapper_mutex, nullptr, nullptr) == scePthreadMutexInit(&callee_mutex, nullptr, nullptr), __LINE__);
+        Require(sceCustomMusicPthreadMutexDestroy(&wrapper_mutex) == scePthreadMutexDestroy(&callee_mutex), __LINE__);
+        PthreadCond wrapper_cond = nullptr;
+        PthreadCond callee_cond = nullptr;
+        Require(sceCustomMusicPthreadCondInit(&wrapper_cond, nullptr, nullptr) == scePthreadCondInit(&callee_cond, nullptr, nullptr), __LINE__);
+        Require(sceCustomMusicPthreadCondDestroy(&wrapper_cond) == scePthreadCondDestroy(&callee_cond), __LINE__);
+        RequireSameOutcome(sceCustomMusicPthreadMutexInit, scePthreadMutexInit, __LINE__, static_cast<PthreadMutex*>(nullptr), static_cast<const PthreadMutexattr*>(nullptr), static_cast<const char*>(nullptr));
+        RequireSameOutcome(sceCustomMusicPthreadCondInit, scePthreadCondInit, __LINE__, static_cast<PthreadCond*>(nullptr), static_cast<const PthreadCondattr*>(nullptr), static_cast<const char*>(nullptr));
+    }
+    {
+        std::array<char, 46> wrapper_point {};
+        std::array<char, 46> callee_point {};
+        Require(sceCustomMusicNetInetPton(2, "192.0.2.5", wrapper_point.data()) == sceNetInetPton(2, "192.0.2.5", callee_point.data()), __LINE__);
+        Require(std::memcmp(wrapper_point.data(), callee_point.data(), 4) == 0, __LINE__);
+        Require(sceCustomMusicNetInetPton(2, "999.0.0.1", wrapper_point.data()) == sceNetInetPton(2, "999.0.0.1", callee_point.data()), __LINE__);
+        RequireSameOutcome(sceCustomMusicNetInetPton, sceNetInetPton, __LINE__, 2, static_cast<const char*>(nullptr), wrapper_point.data());
+    }
+    {
+        const int wrapper_epoll = sceCustomMusicNetEpollCreate("anyps5-music-epoll", 0);
+        const int callee_epoll = sceNetEpollCreate("anyps5-music-epoll", 0);
+        Require((wrapper_epoll < 0) == (callee_epoll < 0), __LINE__);
+        if (wrapper_epoll >= 0) Require(sceCustomMusicNetEpollDestroy(wrapper_epoll) == 0, __LINE__);
+        if (callee_epoll >= 0) Require(sceNetEpollDestroy(callee_epoll) == 0, __LINE__);
+        const int wrapper_resolver = sceCustomMusicNetResolverCreate(nullptr, 0, 0);
+        const int callee_resolver = sceNetResolverCreate(nullptr, 0, 0);
+        Require((wrapper_resolver < 0) == (callee_resolver < 0), __LINE__);
+        if (wrapper_resolver >= 0) Require(sceCustomMusicNetResolverDestroy(wrapper_resolver) == 0, __LINE__);
+        if (callee_resolver >= 0) Require(sceNetResolverDestroy(callee_resolver) == 0, __LINE__);
+    }
+    RequireSameOutcome(sceCustomMusicNetListen, sceNetListen, __LINE__, -1, 0);
+    RequireSameOutcome(sceCustomMusicNetAccept, sceNetAccept, __LINE__, -1, static_cast<void*>(nullptr), static_cast<std::uint32_t*>(nullptr));
+    RequireSameOutcome(sceCustomMusicNetConnect, sceNetConnect, __LINE__, -1, static_cast<const void*>(nullptr), 0U);
+    RequireSameOutcome(sceCustomMusicNetRecv, sceNetRecv, __LINE__, -1, static_cast<void*>(nullptr), std::size_t{0}, 0);
+    RequireSameOutcome(sceCustomMusicNetSend, sceNetSend, __LINE__, -1, static_cast<const void*>(nullptr), std::size_t{0}, 0);
+    RequireSameOutcome(sceCustomMusicNetSetsockopt, sceNetSetsockopt, __LINE__, -1, 0, 0, static_cast<const void*>(nullptr), 0U);
+    RequireSameOutcome(sceCustomMusicNetSocketClose, sceNetSocketClose, __LINE__, -1);
+    RequireSameOutcome(sceCustomMusicNetPoolDestroy, sceNetPoolDestroy, __LINE__, -1);
+    RequireSameOutcome(sceCustomMusicNetEpollDestroy, sceNetEpollDestroy, __LINE__, -1);
+    RequireSameOutcome(sceCustomMusicNetEpollAbort, sceNetEpollAbort, __LINE__, -1, 0);
+    RequireSameOutcome(sceCustomMusicNetEpollControl, sceNetEpollControl, __LINE__, -1, 2, 0, static_cast<const NetEpollEvent*>(nullptr));
+    RequireSameOutcome(sceCustomMusicNetEpollWait, sceNetEpollWait, __LINE__, -1, static_cast<NetEpollEvent*>(nullptr), 0, 0);
+    RequireSameOutcome(sceCustomMusicNetResolverAbort, sceNetResolverAbort, __LINE__, -1, 0);
+    RequireSameOutcome(sceCustomMusicNetResolverDestroy, sceNetResolverDestroy, __LINE__, -1);
+    RequireSameOutcome(sceCustomMusicFileClose, sceKernelClose, __LINE__, -1);
+    RequireSameOutcome(sceCustomMusicFileLseek, sceKernelLseek, __LINE__, -1, std::int64_t{0}, 0);
+    RequireSameOutcome(sceCustomMusicFileRead, sceKernelRead, __LINE__, -1, static_cast<void*>(nullptr), std::size_t{0});
+    RequireSameOutcome(sceCustomMusicAudiodecCreateDecoder, sceAudiodecCreateDecoder, __LINE__, static_cast<AudiodecCtrl*>(nullptr), static_cast<std::uint32_t>(0));
+    RequireSameOutcome(sceCustomMusicAudiodecDecode, sceAudiodecDecode, __LINE__, -1, static_cast<AudiodecCtrl*>(nullptr));
     return 0;
 }
