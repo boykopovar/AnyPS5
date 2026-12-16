@@ -159,7 +159,10 @@ int APS5_VABI _Getmbcurmax_nid_postfix() { return static_cast<int>(LocaleMaxLeng
 int APS5_VABI mbsinit_nid_postfix(const void* state) {
     if (!state) return 1;
     std::int16_t pending = 0;
-    std::memcpy(&pending, static_cast<const unsigned char*>(state) + PendingOffset, sizeof(pending));
+    const int savedErrno = errno;
+    const bool copied = GuestCopyIn_nid_no_patch(&pending, static_cast<const unsigned char*>(state) + PendingOffset, sizeof(pending));
+    errno = savedErrno;
+    if (!copied) GuestFault_nid_no_patch(__func__);
     return pending == 0;
 }
 
