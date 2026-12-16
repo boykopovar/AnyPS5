@@ -750,10 +750,10 @@ void PkeyNewAllocator() {
     errno = 71;
     Require(EVP_PKEY_new_nid_postfix() == nullptr, "EVP_PKEY_new returns null on allocation failure");
     failAllocationAt = 0;
-    Require(errno == 71, "EVP_PKEY_new preserves errno on allocation failure");
+    Require(errno == 12, "EVP_PKEY_new propagates allocator ENOMEM errno on allocation failure");
     Require(allocations == 1 && callocs == 0 && frees == 0,
         "failed EVP_PKEY_new makes one allocation attempt and frees nothing");
-    RequireErrors({}, "failed EVP_PKEY_new leaves error queue unchanged");
+    RequireErrors({MallocFailure}, "failed EVP_PKEY_new queues ERR_R_MALLOC_FAILURE");
 
     GuardedPage page;
     fixedAllocation = page.Base();
