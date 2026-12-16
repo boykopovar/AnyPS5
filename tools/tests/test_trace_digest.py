@@ -152,6 +152,17 @@ class FrameDiagnosticTests(unittest.TestCase):
         counts = trace_digest.batch_delays(trace, trace.frames(None), 0)
         self.assertEqual((counts["gaps"], counts["negative_gaps"], counts["negative"]), ([], [], 273))
 
+    def test_frame_shift_at_present_and_capture_end(self):
+        trace = trace_digest.Trace([*EVENTS, {"ph": "M", "tid": 3, "name": "thread_name", "args": {"name": "gpu"}}])
+        trace.batched = [
+            (1, 8000, 1000, "record", 1), (3, 10000, 100, "batch", 1),
+            (1, 9000, 1000, "record", 2), (3, 11000, 100, "batch", 2),
+            (1, 28000, 1000, "record", 3), (3, 30000, 100, "batch", 3),
+        ]
+        result = trace_digest.batch_delays(trace, trace.frames(None), 3)
+        self.assertEqual({row["batch"]: (row["gap_ms"], row["frame_shift"]) for row in result["gaps"]},
+                         {1: (1, 1), 2: (1, 0), 3: (1, None)})
+
     def test_frame_diagnostics(self):
         with self.assertRaisesRegex(ValueError, "positive frame"):
             trace_digest.frame_diagnostics(trace_digest.Trace([]), None, 10, 3)
