@@ -41,14 +41,14 @@ void CopyIn(void* destination, const void* source, std::size_t bytes, const char
     const int savedErrno = errno;
     const bool copied = source && GuestCopyIn_nid_no_patch(destination, source, bytes);
     errno = savedErrno;
-    if (!copied) NotImplemented_nid_no_patch(function);
+    if (!copied) GuestFault_nid_no_patch(function);
 }
 
 void CopyOut(void* destination, const void* source, std::size_t bytes, const char* function) {
     const int savedErrno = errno;
     const bool copied = destination && GuestCopyOut_nid_no_patch(destination, source, bytes);
     errno = savedErrno;
-    if (!copied) NotImplemented_nid_no_patch(function);
+    if (!copied) GuestFault_nid_no_patch(function);
 }
 
 void RequireWritable(void* destination, std::size_t bytes, const char* function) {
@@ -59,7 +59,7 @@ void RequireWritable(void* destination, std::size_t bytes, const char* function)
         writable = guard.Open() && GuestWritable_nid_no_patch(destination, bytes);
     }
     errno = savedErrno;
-    if (!writable) NotImplemented_nid_no_patch(function);
+    if (!writable) GuestFault_nid_no_patch(function);
 }
 
 template <class T>
@@ -83,14 +83,14 @@ void WriteOrFault(T* destination, const T& value, const char* function) {
 }
 
 std::string ReadText(const char* source, const char* function) {
-    if (!source) NotImplemented_nid_no_patch(function);
+    if (!source) GuestFault_nid_no_patch(function);
     const std::size_t limit = MaxBaseNameLength + 1;
     std::string text;
     std::array<char, Chunk> buffer;
     auto address = reinterpret_cast<std::uintptr_t>(source);
     while (text.size() < limit) {
         const std::size_t count = std::min(Chunk - address % Chunk, limit - text.size());
-        if (address > std::numeric_limits<std::uintptr_t>::max() - count + 1) NotImplemented_nid_no_patch(function);
+        if (address > std::numeric_limits<std::uintptr_t>::max() - count + 1) GuestFault_nid_no_patch(function);
         CopyIn(buffer.data(), reinterpret_cast<const void*>(address), count, function);
         const auto* end = static_cast<const char*>(std::memchr(buffer.data(), 0, count));
         if (end) {
@@ -178,7 +178,7 @@ char* MakeFileName(GuestMemoryRec* memory, const std::string& original, const ch
     errno = savedErrno;
     if (!copied) {
         OtMemFree(memory, name);
-        NotImplemented_nid_no_patch(function);
+        GuestFault_nid_no_patch(function);
     }
     return name;
 }
@@ -246,7 +246,7 @@ int GuessAppended(GuestMemoryRec* memory, const std::string& base, const char* s
     errno = savedErrno;
     if (!copied) {
         OtMemFree(memory, name);
-        NotImplemented_nid_no_patch(function);
+        GuestFault_nid_no_patch(function);
     }
     *resultName = name;
     *resultOffset = 0;
@@ -310,7 +310,7 @@ int APS5_VABI FT_Raccess_Get_HeaderInfo_nid_postfix(GuestRaccessLibrary*, GuestS
 int APS5_VABI FT_Raccess_Get_DataOffsets_nid_postfix(GuestRaccessLibrary* library, GuestStreamRec* stream, std::int64_t mapOffset,
                                                      std::int64_t rdataPos, std::int64_t tag, std::int64_t** offsets, std::int64_t* count) {
     const char* function = __func__;
-    if (!library) NotImplemented_nid_no_patch(function);
+    if (!library) GuestFault_nid_no_patch(function);
     GuestMemoryRec* memory = library->memory;
     int error = FT_Stream_Seek_nid_postfix(stream, static_cast<std::uint64_t>(mapOffset));
     if (error) return error;
@@ -324,12 +324,12 @@ int APS5_VABI FT_Raccess_Get_DataOffsets_nid_postfix(GuestRaccessLibrary* librar
         const std::int64_t refList = FT_Stream_ReadUShort_nid_postfix(stream, &error);
         if (error) return error;
         if (typeTag != tag) continue;
-        if (!count) NotImplemented_nid_no_patch(function);
+        if (!count) GuestFault_nid_no_patch(function);
         const std::int64_t refs = subCount + 1;
         WriteOrFault(count, refs, function);
         error = FT_Stream_Seek_nid_postfix(stream, static_cast<std::uint64_t>(Add(refList, mapOffset, function)));
         if (error) return error;
-        if (!memory) NotImplemented_nid_no_patch(function);
+        if (!memory) GuestFault_nid_no_patch(function);
         auto* ref = static_cast<GuestRForkRef*>(OtMemRealloc(memory, RefSize, 0, refs, nullptr, &error));
         if (error) return error;
         for (std::int64_t index = 0; index < refs; ++index) {
@@ -363,7 +363,7 @@ int APS5_VABI FT_Raccess_Get_DataOffsets_nid_postfix(GuestRaccessLibrary* librar
                 result[index] = Add(rdataPos, static_cast<std::int64_t>(ref[index].offset), function);
             }
             try {
-                if (!offsets) NotImplemented_nid_no_patch(function);
+                if (!offsets) GuestFault_nid_no_patch(function);
                 WriteOrFault(offsets, result, function);
             } catch (...) {
                 OtMemFree(memory, result);
@@ -381,7 +381,7 @@ void APS5_VABI FT_Raccess_Guess_nid_postfix(GuestRaccessLibrary* library, GuestS
                                            std::int64_t* offsets, std::int32_t* errors) {
     const char* function = __func__;
     const GuestRaccessLibrary guestLibrary = Read(library, function);
-    if (!guestLibrary.memory) NotImplemented_nid_no_patch(function);
+    if (!guestLibrary.memory) GuestFault_nid_no_patch(function);
     Read(guestLibrary.memory, function);
     RequireWritable(newNames, RuleCount * sizeof(*newNames), function);
     RequireWritable(offsets, RuleCount * sizeof(*offsets), function);

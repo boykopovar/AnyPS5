@@ -3,6 +3,7 @@
 #include "SceTypes.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "ProcessParametersFixture.hpp"
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -12,6 +13,7 @@
 #include <initializer_list>
 #include <limits>
 #include <stdexcept>
+#include <string>
 
 namespace {
 
@@ -19,6 +21,9 @@ constexpr int BeforeInit = static_cast<int>(0x80431001u);
 constexpr int InvalidId = static_cast<int>(0x80431100u);
 constexpr int InvalidValue = static_cast<int>(0x804311FEu);
 constexpr int UnknownId = 0x7fff0000;
+constexpr int Network = static_cast<int>(0x80431063u);
+constexpr int BeforeSend = static_cast<int>(0x80431065u);
+constexpr int NotFound = static_cast<int>(0x80431025u);
 
 void Require(bool value, const char* what) {
     if (value) return;
@@ -157,8 +162,22 @@ void CheckOfflineSetters(int context) {
 }
 
 void CheckOfflineSettersBeforeInit() {
-    Require(sceHttpSetChunkedTransferEnabled(UnknownId, std::numeric_limits<int>::min()) == 0, "sceHttpSetChunkedTransferEnabled started requiring initialisation");
-    Require(sceHttpsSetMinSslVersion(UnknownId, std::numeric_limits<std::uint32_t>::max()) == 0, "sceHttpsSetMinSslVersion started requiring initialisation");
+    Require(sceHttpSetChunkedTransferEnabled(UnknownId, std::numeric_limits<int>::min()) == BeforeInit, "sceHttpSetChunkedTransferEnabled answered before sceHttpInit");
+    Require(sceHttpsSetMinSslVersion(UnknownId, std::numeric_limits<std::uint32_t>::max()) == BeforeInit, "sceHttpsSetMinSslVersion answered before sceHttpInit");
+    Require(sceHttpsSetSslVersion(UnknownId, 0) == BeforeInit && sceHttpsSetSslCallback(UnknownId, nullptr, nullptr) == BeforeInit, "an SSL setter answered before sceHttpInit");
+    Require(sceHttpsEnableOption(UnknownId, 0x4000u) == BeforeInit && sceHttpsDisableOption(UnknownId, 0x01u) == BeforeInit, "an SSL option answered before sceHttpInit");
+    Require(sceHttpsLoadCert(UnknownId, 0, nullptr, nullptr, nullptr) == BeforeInit && sceHttpsUnloadCert(UnknownId) == BeforeInit, "a certificate call answered before sceHttpInit");
+    Require(sceHttpRedirectCacheFlush(UnknownId) == BeforeInit, "sceHttpRedirectCacheFlush answered before sceHttpInit");
+    Require(sceHttpSetConnectTimeOut(UnknownId, 0) == BeforeInit && sceHttpSetSendTimeOut(UnknownId, 0) == BeforeInit && sceHttpSetRecvTimeOut(UnknownId, 0) == BeforeInit, "a timeout answered before sceHttpInit");
+    Require(sceHttpSetResolveTimeOut(UnknownId, 0) == BeforeInit && sceHttpSetResolveRetry(UnknownId, -1) == BeforeInit, "a resolver setting answered before sceHttpInit");
+    Require(sceHttpSetRecvBlockSize(UnknownId, 0) == BeforeInit && sceHttpSetResponseHeaderMaxSize(UnknownId, 0) == BeforeInit, "a size setting answered before sceHttpInit");
+    Require(sceHttpSetRedirectCallback(UnknownId, nullptr, nullptr) == BeforeInit && sceHttpSetCookieRecvCallback(UnknownId, nullptr, nullptr) == BeforeInit, "a callback setter answered before sceHttpInit");
+    Require(sceHttpSetCookieSendCallback(UnknownId, nullptr, nullptr) == BeforeInit && sceHttpSetAuthInfoCallback(UnknownId, nullptr, nullptr) == BeforeInit, "a callback setter answered before sceHttpInit");
+    Require(sceHttpAddRequestHeader(UnknownId, nullptr, nullptr, 7) == BeforeInit && sceHttpRemoveRequestHeader(UnknownId, nullptr) == BeforeInit, "a header call answered before sceHttpInit");
+    Require(sceHttpAbortRequest(UnknownId) == BeforeInit && sceHttpSetRequestContentLength(UnknownId, 0) == BeforeInit && sceHttpSendRequest(UnknownId, nullptr, 0) == BeforeInit, "a request call answered before sceHttpInit");
+    Require(sceHttpGetStatusCode(UnknownId, nullptr) == BeforeInit && sceHttpReadData(UnknownId, nullptr, 0) == BeforeInit, "a response reader answered before sceHttpInit");
+    Require(sceHttpGetResponseContentLength(UnknownId, nullptr, nullptr) == BeforeInit && sceHttpGetAllResponseHeaders(UnknownId, nullptr, nullptr) == BeforeInit, "a response reader answered before sceHttpInit");
+    Require(sceHttpAddQuery(UnknownId, nullptr) == InvalidValue && sceHttpAddQuery(UnknownId, "a=b") == InvalidId, "sceHttpAddQuery started requiring initialisation");
     Require(sceHttpGetEpollId(UnknownId, nullptr, nullptr) == BeforeInit, "sceHttpGetEpollId answered before sceHttpInit");
     Require(sceHttpSetEpollId(UnknownId, std::numeric_limits<int>::min(), reinterpret_cast<void*>(std::uintptr_t{0x10})) == BeforeInit, "sceHttpSetEpollId answered before sceHttpInit");
     Require(sceHttpSetHttp09Enabled(UnknownId, 1) == BeforeInit, "sceHttpSetHttp09Enabled answered before sceHttpInit");
@@ -301,12 +320,6 @@ void CheckUnobservedOptions(int context) {
     const int pattern = sceHttpCreateTemplate(context, "anyps5-test", 2, 0);
     const int connection = sceHttpCreateConnectionWithURL(pattern, "http://example.com/", 1);
     const int request = sceHttpCreateRequestWithURL(connection, 0, "http://example.com/a", 0);
-    for (const int id : {pattern, connection, request, UnknownId}) {
-        Require(sceHttpSetChunkedTransferEnabled(id, -1) == 0 && sceHttpSetChunkedTransferEnabled(id, 0) == 0 && sceHttpSetChunkedTransferEnabled(id, 1) == 0, "sceHttpSetChunkedTransferEnabled started validating or storing its inputs");
-        Require(sceHttpsSetMinSslVersion(id, 0) == 0 && sceHttpsSetMinSslVersion(id, std::numeric_limits<std::uint32_t>::max()) == 0, "sceHttpsSetMinSslVersion started validating or storing its inputs");
-    }
-    Require(sceHttpAddRequestHeader(request, "X-Test", "value", 0) == 0 && sceHttpRemoveRequestHeader(request, "X-Test") == 0, "offline request header calls failed");
-    Require(sceHttpRemoveRequestHeader(UnknownId, nullptr) == 0, "offline header removal started validating arguments");
     Require(sceHttpCacheRedirectedConnectionEnabled(pattern, 0) == 0 && sceHttpCacheRedirectedConnectionEnabled(request, 1) == 0, "sceHttpCacheRedirectedConnectionEnabled refused a live object");
     Require(sceHttpCacheRedirectedConnectionEnabled(UnknownId, 1) == InvalidId, "sceHttpCacheRedirectedConnectionEnabled took an unknown id");
     Require(sceHttpSetDelayBuildRequestEnabled(pattern, 1) == 0 && sceHttpSetDelayBuildRequestEnabled(request, 0) == 0, "sceHttpSetDelayBuildRequestEnabled refused a live object");
@@ -327,6 +340,132 @@ void CheckUnobservedOptions(int context) {
     Require(sceHttpAbortRequestForce(request) == 0, "sceHttpAbortRequestForce failed on a live request");
     Require(sceHttpDeleteRequest(request) == 0 && sceHttpDeleteConnection(connection) == 0 && sceHttpDeleteTemplate(pattern) == 0, "delete failed");
     Require(sceHttpSetDelayBuildRequestEnabled(request, 1) == InvalidId, "a deleted request still accepted delay build request");
+}
+
+void CheckUnsentRequest(int context) {
+    const int pattern = sceHttpCreateTemplate(context, "anyps5-test", 2, 0);
+    const int connection = sceHttpCreateConnectionWithURL(pattern, "http://example.com/", 1);
+    const int request = sceHttpCreateRequestWithURL(connection, 0, "http://example.com/a", 0);
+    int status = -1;
+    int result = -1;
+    std::uint64_t length = 7;
+    char* headers = nullptr;
+    std::size_t headerSize = 7;
+    char data[8]{};
+    for (int pass = 0; pass < 2; ++pass) {
+        Require(sceHttpGetStatusCode(request, &status) == BeforeSend && status == -1, "sceHttpGetStatusCode did not answer BEFORE_SEND for an unsent request");
+        Require(sceHttpGetResponseContentLength(request, &result, &length) == BeforeSend && result == -1 && length == 7, "sceHttpGetResponseContentLength did not answer BEFORE_SEND for an unsent request");
+        Require(sceHttpGetAllResponseHeaders(request, &headers, &headerSize) == BeforeSend && headers == nullptr && headerSize == 7, "sceHttpGetAllResponseHeaders did not answer BEFORE_SEND for an unsent request");
+        Require(sceHttpReadData(request, data, sizeof(data)) == BeforeSend && data[0] == 0, "sceHttpReadData did not answer BEFORE_SEND for an unsent request");
+        Require(sceHttpAbortRequest(request) == 0, "sceHttpAbortRequest refused a live request");
+    }
+    for (const int id : {pattern, connection, context, UnknownId}) {
+        Require(sceHttpGetStatusCode(id, &status) == InvalidId && sceHttpGetResponseContentLength(id, &result, &length) == InvalidId, "a response reader took an id that is not a request");
+        Require(sceHttpGetAllResponseHeaders(id, &headers, &headerSize) == InvalidId && sceHttpReadData(id, data, sizeof(data)) == InvalidId, "a response reader took an id that is not a request");
+        Require(sceHttpAbortRequest(id) == InvalidId && sceHttpSetRequestContentLength(id, 1) == InvalidId, "a request call took an id that is not a request");
+        Require(sceHttpAddQuery(id, "a=b") == InvalidId && sceHttpSendRequest(id, nullptr, 0) == InvalidId, "a request call took an id that is not a request");
+    }
+    Require(sceHttpGetStatusCode(UnknownId, nullptr) == InvalidValue && sceHttpReadData(UnknownId, nullptr, 1) == InvalidValue, "an output is not checked before the id");
+    Require(sceHttpGetResponseContentLength(UnknownId, &result, nullptr) == InvalidValue && sceHttpGetResponseContentLength(UnknownId, nullptr, &length) == InvalidValue, "an output is not checked before the id");
+    Require(sceHttpGetAllResponseHeaders(UnknownId, nullptr, &headerSize) == InvalidValue && sceHttpGetAllResponseHeaders(UnknownId, &headers, nullptr) == InvalidValue, "an output is not checked before the id");
+    Require(sceHttpSetRequestContentLength(request, 0) == 0 && sceHttpSetRequestContentLength(request, std::numeric_limits<std::uint64_t>::max()) == 0, "sceHttpSetRequestContentLength refused an unsent request");
+    Require(sceHttpAddQuery(request, "a=b") == 0 && sceHttpAddQuery(request, nullptr) == InvalidValue, "sceHttpAddQuery did not check its query");
+    Require(sceHttpSendRequest(request, nullptr, 0) == Network && sceHttpSendRequest(request, "a", 1) == Network, "sceHttpSendRequest did not answer ERROR_NETWORK for a live request");
+    Require(sceHttpGetStatusCode(request, &status) == BeforeSend, "a failed send changed the request");
+    Require(sceHttpDeleteRequest(request) == 0 && sceHttpGetStatusCode(request, &status) == InvalidId && sceHttpAbortRequest(request) == InvalidId, "a deleted request still answered");
+    Require(sceHttpDeleteConnection(connection) == 0 && sceHttpDeleteTemplate(pattern) == 0, "delete failed");
+}
+
+int CountHeaders(int id, const std::string& name, const char* value) {
+    const auto options = FindHttpOptions(id);
+    Require(options.has_value(), "a live object has no options");
+    return static_cast<int>(std::count_if(options->headers.begin(), options->headers.end(), [&name, value](const auto& header) {
+        return header.first == name && (value == nullptr || header.second == value);
+    }));
+}
+
+void CheckRequestHeaders(int context) {
+    const int pattern = sceHttpCreateTemplate(context, "anyps5-test", 2, 0);
+    Require(CountHeaders(pattern, "User-Agent", "anyps5-test") == 1, "a template did not keep its User-Agent header");
+    Require(sceHttpRemoveRequestHeader(pattern, "user-agent") == 0 && sceHttpRemoveRequestHeader(pattern, "User-Agent") == NotFound, "the User-Agent header was not removed once");
+    Require(sceHttpAddRequestHeader(pattern, "X-Test", "one", 1) == 0 && sceHttpAddRequestHeader(pattern, "x-test", "two", 1) == 0, "sceHttpAddRequestHeader did not add to a template");
+    const int connection = sceHttpCreateConnectionWithURL(pattern, "http://example.com/", 1);
+    Require(CountHeaders(connection, "X-Test", "one") == 1 && CountHeaders(connection, "x-test", "two") == 1, "a connection did not copy its template's headers");
+    Require(sceHttpRemoveRequestHeader(connection, "X-TEST") == 0 && sceHttpRemoveRequestHeader(connection, "X-Test") == NotFound, "one removal did not drop every header of that name");
+    Require(sceHttpRemoveRequestHeader(pattern, "X-Test") == 0, "removing a connection's header changed its template");
+    Require(sceHttpAddRequestHeader(connection, "X-Mode", "a", 1) == 0 && sceHttpAddRequestHeader(connection, "X-Mode", "b", 1) == 0, "sceHttpAddRequestHeader did not add to a connection");
+    Require(sceHttpAddRequestHeader(connection, "x-mode", "c", 0) == 0 && CountHeaders(connection, "X-Mode", nullptr) == 0 && CountHeaders(connection, "x-mode", "c") == 1, "an overwrite did not replace every header of that name");
+    const int request = sceHttpCreateRequestWithURL(connection, 0, "http://example.com/a", 0);
+    Require(CountHeaders(request, "x-mode", "c") == 1 && sceHttpRemoveRequestHeader(request, "X-MODE") == 0 && CountHeaders(connection, "x-mode", "c") == 1, "a request did not keep its own copy of its connection's headers");
+    Require(sceHttpAddRequestHeader(request, "X-Mode", "d", 2) == InvalidValue && sceHttpAddRequestHeader(UnknownId, "X-Mode", "d", 2) == InvalidValue, "a mode above 1 was taken or checked after the id");
+    Require(sceHttpAddRequestHeader(UnknownId, "X-Mode", "d", 0) == InvalidId && sceHttpAddRequestHeader(UnknownId, nullptr, nullptr, 1) == InvalidId && sceHttpAddRequestHeader(context, "X", "y", 1) == InvalidId, "sceHttpAddRequestHeader took an unknown id");
+    Require(sceHttpAddRequestHeader(request, nullptr, "d", 1) == InvalidValue && sceHttpAddRequestHeader(request, "X-Null", nullptr, 1) == InvalidValue, "a null name or value was taken");
+    Require(sceHttpAddRequestHeader(connection, "X-Mode", nullptr, 0) == InvalidValue && sceHttpRemoveRequestHeader(connection, "X-Mode") == NotFound, "an overwrite with no value kept the old header");
+    Require(sceHttpRemoveRequestHeader(UnknownId, nullptr) == NotFound && sceHttpRemoveRequestHeader(UnknownId, "X") == InvalidId && sceHttpRemoveRequestHeader(context, "X") == InvalidId, "sceHttpRemoveRequestHeader checked its arguments in another order");
+    const std::string longName(0x1000, 'n');
+    const std::string longValue(0x10000, 'v');
+    Require(sceHttpAddRequestHeader(request, longName.c_str(), longValue.c_str(), 1) == 0 && CountHeaders(request, longName.substr(0, 0xfff), longValue.substr(0, 0xffff).c_str()) == 1, "a long header was not cut to the module's limits");
+    Require(sceHttpRemoveRequestHeader(request, longName.c_str()) == 0, "a long name did not match its stored prefix");
+    const int longAgentTemplate = sceHttpCreateTemplate(context, longValue.c_str(), 2, 0);
+    Require(CountHeaders(longAgentTemplate, "User-Agent", longValue.substr(0, 0xffff).c_str()) == 1, "the initial User-Agent exceeded the header value limit");
+    Require(sceHttpDeleteTemplate(longAgentTemplate) == 0, "delete failed");
+    Require(sceHttpDeleteRequest(request) == 0 && sceHttpDeleteConnection(connection) == 0 && sceHttpDeleteTemplate(pattern) == 0, "delete failed");
+    Require(sceHttpAddRequestHeader(request, "X", "y", 1) == InvalidId && sceHttpRemoveRequestHeader(pattern, "X") == InvalidId, "a deleted object still took a header");
+}
+
+void CheckSetterArguments(int context) {
+    const int pattern = sceHttpCreateTemplate(context, "anyps5-test", 2, 0);
+    const int connection = sceHttpCreateConnectionWithURL(pattern, "http://example.com/", 1);
+    const int request = sceHttpCreateRequestWithURL(connection, 0, "http://example.com/a", 0);
+    for (const int id : {pattern, connection, request}) {
+        for (const auto setter : {sceHttpSetConnectTimeOut, sceHttpSetSendTimeOut, sceHttpSetRecvTimeOut}) {
+            Require(setter(id, 1) == 0 && setter(id, std::numeric_limits<std::uint32_t>::max()) == 0, "a timeout refused a live object");
+            Require(setter(id, 0) == InvalidValue, "a timeout of 0 was taken");
+        }
+        SetSdkVersion(0x016FFFFFu);
+        Require(sceHttpSetResolveTimeOut(id, 1) == 0 && sceHttpSetResolveTimeOut(id, 0) == InvalidValue, "an old title's resolve timeout was checked against one second");
+        SetSdkVersion(0x01700000u);
+        Require(sceHttpSetResolveTimeOut(id, 999999) == InvalidValue && sceHttpSetResolveTimeOut(id, 1000000) == 0, "a resolve timeout under one second was taken");
+        Require(sceHttpSetResolveRetry(id, 1) == 0 && sceHttpSetResolveRetry(id, 0) == InvalidValue && sceHttpSetResolveRetry(id, -1) == InvalidValue, "sceHttpSetResolveRetry took 0 or a negative count");
+        Require(sceHttpSetRecvBlockSize(id, 0) == 0 && sceHttpSetResponseHeaderMaxSize(id, 0) == 0 && sceHttpSetResponseHeaderMaxSize(id, std::numeric_limits<std::uint64_t>::max()) == 0, "a size setting refused a live object");
+        Require(sceHttpSetRedirectCallback(id, nullptr, nullptr) == 0 && sceHttpSetCookieRecvCallback(id, nullptr, nullptr) == 0, "a callback setter refused a live object");
+        Require(sceHttpSetCookieSendCallback(id, nullptr, nullptr) == 0 && sceHttpSetAuthInfoCallback(id, nullptr, nullptr) == 0, "a callback setter refused a live object");
+        SetSdkVersion(0x02FFFFFFu);
+        Require(sceHttpSetChunkedTransferEnabled(id, 2) == 0 && sceHttpSetChunkedTransferEnabled(id, -1) == 0, "an old title's chunked transfer value was checked");
+        SetSdkVersion(0x03000000u);
+        Require(sceHttpSetChunkedTransferEnabled(id, 0) == 0 && sceHttpSetChunkedTransferEnabled(id, 1) == 0, "sceHttpSetChunkedTransferEnabled refused 0 or 1");
+        Require(sceHttpSetChunkedTransferEnabled(id, 2) == InvalidValue && sceHttpSetChunkedTransferEnabled(id, -1) == InvalidValue, "sceHttpSetChunkedTransferEnabled took a value above 1");
+        Require(sceHttpsEnableOption(id, 0x20ffu) == 0 && sceHttpsEnableOption(id, 0x0100u) == InvalidValue && sceHttpsEnableOption(id, 0x4000u) == InvalidValue, "sceHttpsEnableOption did not keep to its flag mask");
+        Require(sceHttpsDisableOption(id, 0x20dau) == 0 && sceHttpsDisableOption(id, 0x0200u) == InvalidValue, "sceHttpsDisableOption did not keep to its flag mask");
+        for (const std::uint32_t verify : {0x01u, 0x04u, 0x20u, 0x25u}) Require(sceHttpsDisableOption(id, verify) == 0, "disabling a verification flag refused a live object");
+    }
+    for (const int id : {UnknownId, context}) {
+        for (const auto setter : {sceHttpSetConnectTimeOut, sceHttpSetSendTimeOut, sceHttpSetRecvTimeOut}) Require(setter(id, 0) == InvalidId, "a timeout checked its value before the id");
+        Require(sceHttpSetResolveTimeOut(id, 1000000) == InvalidId && sceHttpSetResolveTimeOut(id, 0) == InvalidValue, "sceHttpSetResolveTimeOut checked in another order");
+        Require(sceHttpSetResolveRetry(id, 0) == InvalidId && sceHttpSetResolveRetry(id, -1) == InvalidValue, "sceHttpSetResolveRetry checked in another order");
+        Require(sceHttpSetRecvBlockSize(id, 1) == InvalidId && sceHttpSetResponseHeaderMaxSize(id, 1) == InvalidId, "a size setting took an unknown id");
+        Require(sceHttpSetRedirectCallback(id, nullptr, nullptr) == InvalidId && sceHttpSetCookieRecvCallback(id, nullptr, nullptr) == InvalidId, "a callback setter took an unknown id");
+        Require(sceHttpSetCookieSendCallback(id, nullptr, nullptr) == InvalidId && sceHttpSetAuthInfoCallback(id, nullptr, nullptr) == InvalidId, "a callback setter took an unknown id");
+        Require(sceHttpSetChunkedTransferEnabled(id, 1) == InvalidId && sceHttpSetChunkedTransferEnabled(id, 2) == InvalidValue, "sceHttpSetChunkedTransferEnabled checked in another order");
+        Require(sceHttpsEnableOption(id, 0x01u) == InvalidId && sceHttpsEnableOption(id, 0x0100u) == InvalidValue && sceHttpsDisableOption(id, 0x02u) == InvalidId, "an SSL option checked in another order");
+        Require(sceHttpsDisableOption(id, 0x25u) == InvalidId, "disabling a verification flag took an unknown id");
+        Require(sceHttpsSetSslCallback(id, nullptr, nullptr) == InvalidId && sceHttpsSetSslVersion(id, 0) == InvalidId && sceHttpsSetMinSslVersion(id, 0) == InvalidId, "an SSL setter took an unknown id");
+    }
+    for (const int id : {pattern, connection}) {
+        Require(sceHttpsSetSslCallback(id, nullptr, nullptr) == 0 && sceHttpsSetSslVersion(id, 3) == 0 && sceHttpsSetMinSslVersion(id, 0x303u) == 0, "an SSL setter refused a template or connection");
+    }
+    Require(sceHttpsSetSslCallback(request, nullptr, nullptr) == InvalidId, "sceHttpsSetSslCallback took a request");
+    SetSdkVersion(0x01FFFFFFu);
+    Require(sceHttpsSetSslVersion(request, 3) == 0 && sceHttpsSetMinSslVersion(request, 0x303u) == 0, "an old title could not set a request's SSL version");
+    SetSdkVersion(0x02000000u);
+    Require(sceHttpsSetSslVersion(request, 3) == InvalidId && sceHttpsSetMinSslVersion(request, 0x303u) == InvalidId, "a newer title set a request's SSL version");
+    Require(sceHttpRedirectCacheFlush(context) == 0, "sceHttpRedirectCacheFlush refused a live context");
+    for (const int id : {pattern, UnknownId}) {
+        Require(sceHttpRedirectCacheFlush(id) == InvalidId && sceHttpsLoadCert(id, 0, nullptr, nullptr, nullptr) == InvalidId && sceHttpsUnloadCert(id) == InvalidId, "a context call took an id that is not a context");
+    }
+    Require(sceHttpsLoadCert(context, 0, nullptr, nullptr, nullptr) == 0 && sceHttpsUnloadCert(context) == 0, "a certificate call refused a live context");
+    Require(sceHttpDeleteRequest(request) == 0 && sceHttpDeleteConnection(connection) == 0 && sceHttpDeleteTemplate(pattern) == 0, "delete failed");
+    Require(sceHttpSetConnectTimeOut(request, 1) == InvalidId && sceHttpsSetSslCallback(connection, nullptr, nullptr) == InvalidId, "a deleted object still took a setting");
 }
 
 void CheckProxy(int context) {
@@ -366,6 +505,9 @@ int main() {
     CheckUnobservedOptions(context);
     CheckProxy(context);
     CheckOfflineSetters(context);
+    CheckUnsentRequest(context);
+    CheckRequestHeaders(context);
+    CheckSetterArguments(context);
     Require(sceHttpTerm_nid_postfix(context) == 0, "sceHttpTerm failed");
     Require(sceHttpSetDefaultAcceptEncodingGZIPEnabled(context, 1) == BeforeInit, "a gzip default was taken before sceHttpInit");
     CheckTermEndsOptions();

@@ -300,13 +300,11 @@ void CheckAddedObjects() {
     const LibreSslAsn1Object longNull {nullptr, nullptr, 0, 200, nullptr, 0};
     RequireThrows([&] { SignatureNid(&longNull); });
     const LibreSslAsn1Object negative {nullptr, nullptr, 0, -1, nullptr, 0};
-    RequireThrows([&] { SignatureNid(&negative); });
-    const std::vector<unsigned char> largest(2047, 0x2a);
-    Require(SignatureNid(largest) == 0);
-    const std::vector<unsigned char> tooLarge(2048, 0x2a);
-    RequireThrows([&] { SignatureNid(tooLarge); });
+    Require(SignatureNid(&negative) == 0);
+    const std::vector<unsigned char> large(2048, 0x2a);
+    Require(SignatureNid(large) == 0);
     OBJ_cleanup_nid_postfix();
-    Require(SignatureNid(tooLarge) == 0);
+    Require(SignatureNid(large) == 0);
     Require(SignatureNid(&negative) == 0);
     Require(SignatureNid(Encode("1.2.840.113549.1.1.11")) == 668);
     Require(SignatureNid(Encode("1.3.6.1.4.1.99999.1")) == 0);

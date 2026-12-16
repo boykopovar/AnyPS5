@@ -125,7 +125,7 @@ int LongNameNid(const char* text) {
 Asn1Object_nid_no_patch* ObjectFromText(const char* text, int noName) {
     if (text == nullptr) return nullptr;
     if (noName == 0) {
-        if (const int nid = OBJ_sn2nid_nid_postfix(text)) return NamedObject(nid);
+        if (const int nid = OBJ_sn2nid_nid_disambig1_nid_postfix(text)) return NamedObject(nid);
         if (const int nid = LongNameNid(text)) return NamedObject(nid);
     }
     std::vector<unsigned char> content;

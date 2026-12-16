@@ -78,3 +78,28 @@ if(BUILD_TESTING AND NOT ANYPS5_USE_SYSTEM_DEPS)
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceFreeTypeOl>")
     endif()
 endif()
+
+if(BUILD_TESTING)
+    add_test_executable(guest_freetype_ol_classic_kern_tests NO_RUNTIME_DLL_STAGING ${LIBS_INCLUDE_DIR}/tests/GuestFreeTypeOlClassicKern.cpp)
+    target_compile_definitions(guest_freetype_ol_classic_kern_tests PRIVATE ANYPS5_FREETYPE_BUNDLED=$<NOT:$<BOOL:${ANYPS5_USE_SYSTEM_DEPS}>>)
+    target_include_directories(guest_freetype_ol_classic_kern_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_freetype_ol_classic_kern_tests PRIVATE freetype ${CMAKE_DL_LIBS})
+    if(WIN32)
+        target_link_libraries(guest_freetype_ol_classic_kern_tests PRIVATE libc)
+    endif()
+    configure_windows_unwind(guest_freetype_ol_classic_kern_tests)
+    add_custom_target(guest_freetype_ol_classic_kern_libraries DEPENDS
+        libSceFreeTypeOl libSceFreeType ${PATCHED_DIR}/libSceFreeTypeOl.prx ${PATCHED_DIR}/libSceFreeType.prx ${PATCHED_DIR}/libkernel.prx ${LIBC_PATCHED})
+    add_dependencies(guest_freetype_ol_classic_kern_tests guest_freetype_ol_classic_kern_libraries)
+    add_test(NAME guest_freetype_ol_classic_kern COMMAND guest_freetype_ol_classic_kern_tests
+        $<TARGET_FILE:libSceFreeTypeOl> $<TARGET_FILE:libSceFreeType> raw)
+    add_test(NAME guest_freetype_ol_classic_kern_patched COMMAND guest_freetype_ol_classic_kern_tests
+        ${PATCHED_DIR}/libSceFreeTypeOl.prx ${PATCHED_DIR}/libSceFreeType.prx patched)
+    set_tests_properties(guest_freetype_ol_classic_kern guest_freetype_ol_classic_kern_patched PROPERTIES TIMEOUT 20)
+    if(WIN32)
+        set_tests_properties(guest_freetype_ol_classic_kern PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceFreeTypeOl>")
+        set_tests_properties(guest_freetype_ol_classic_kern_patched PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:${PATCHED_DIR}")
+    endif()
+endif()

@@ -1830,13 +1830,15 @@ void FreeUserNotice(UserNotice* userNotice) {
 void FreePolicyQualInfo(PolicyQualInfo* qual) {
     if (!qual) return;
     if (qual->qualId) {
-        const int nid = OBJ_obj2nid_nid_postfix(reinterpret_cast<const LibreSslAsn1Object*>(qual->qualId));
-        if (nid == NidIdQtCps) {
-            ASN1_OCTET_STRING_free_nid_postfix(qual->d.cpsUri);
-        } else if (nid == NidIdQtUnotice) {
-            FreeUserNotice(qual->d.userNotice);
-        } else {
-            ASN1_TYPE_free_nid_postfix(qual->d.other);
+        if (qual->d.other) {
+            const int nid = OBJ_obj2nid_nid_disambig1_nid_postfix(reinterpret_cast<const LibreSslAsn1Object*>(qual->qualId));
+            if (nid == NidIdQtCps) {
+                ASN1_OCTET_STRING_free_nid_postfix(qual->d.cpsUri);
+            } else if (nid == NidIdQtUnotice) {
+                FreeUserNotice(qual->d.userNotice);
+            } else {
+                ASN1_TYPE_free_nid_postfix(qual->d.other);
+            }
         }
         ASN1_OBJECT_free_nid_postfix(qual->qualId);
     }
@@ -2188,7 +2190,7 @@ PolicyQualInfo* NewPolicyQualInfo(std::span<const unsigned char>& input) {
         PutError(FieldMissing);
         return nullptr;
     }
-    const int nid = OBJ_obj2nid_nid_postfix(reinterpret_cast<const LibreSslAsn1Object*>(qual->qualId));
+    const int nid = OBJ_obj2nid_nid_disambig1_nid_postfix(reinterpret_cast<const LibreSslAsn1Object*>(qual->qualId));
     if (nid == NidIdQtCps) {
         qual->d.cpsUri = ReadIa5String(content);
         if (!qual->d.cpsUri) return nullptr;
@@ -3590,7 +3592,7 @@ extern "C" void* APS5_VABI X509V3_EXT_d2i_nid_postfix(LibreSsl3X509Extension* ex
     if (!extension) throw std::invalid_argument(std::string(__func__) + ": null extension");
     if (extension->object && extension->object->length > 0 && !extension->object->data)
         throw std::invalid_argument(std::string(__func__) + ": null extension object data");
-    const int nid = OBJ_obj2nid_nid_postfix(extension->object);
+    const int nid = OBJ_obj2nid_nid_disambig1_nid_postfix(extension->object);
     if (nid == 0) return nullptr;
     for (const Method& method : Methods) {
         if (method.nid != nid) continue;
