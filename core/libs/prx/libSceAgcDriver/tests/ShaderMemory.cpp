@@ -8135,7 +8135,7 @@ void verifySplitWaterfallImageTable() {
 void verifyBindlessTablePushReuse() {
     using namespace ShaderRecompiler;
     static TableTexture textures[2];
-    alignas(65536) static TableGuest guest;
+    alignas(4096) static TableGuest guest;
     auto& heap = guest.heap;
     std::fill(heap.begin(), heap.end(), std::array<std::uint32_t, 8>{});
     heap[0] = TableT(textures[0].bytes.data(), TableFormat8888UNorm, TableType2D);
