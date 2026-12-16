@@ -4439,6 +4439,14 @@ void cmaskTests() {
     const auto mipmappedLayeredWrites = AgcDriver::Graphics::PipelinedColorMetadataPassWrites({AgcDriver::Graphics::ColorMetadataPass::Mode::EliminateFastClear, {mipmappedLayered}});
     const auto mipmappedColorStride = (mipmappedArrayThird.MemoryAddress() - mipmappedArrayFirst.MemoryAddress()) / 2u;
     Require(mipmappedLayeredWrites.size() >= 2 && mipmappedColorStride > mipmappedLayered.bytes && mipmappedLayeredWrites[0] == std::pair<std::uint64_t, std::uint64_t>{mipmappedLayered.MemoryAddress(), mipmappedLayered.MemoryAddress() + mipmappedColorStride + mipmappedLayered.bytes} && mipmappedLayeredWrites[1] == std::pair<std::uint64_t, std::uint64_t>{mipmappedLayered.cmaskAddress, mipmappedLayered.cmaskAddress + 3u * CmaskLayout::Alignment + mipmappedLayered.cmaskBytes}, "the pipelined writes of a layered view of a mipmapped fast-clear array do not cover every layer at the stride of a whole mip chain");
+    auto tailMipmappedArray = tailMipmapped;
+    tailMipmappedArray.context[0x3b8] |= 1u;
+    expectFailure([&] { DecodeColorBuffer(tailMipmappedArray.context, 0); }, "whose mip 0 is in the packed mip tail");
+    auto oneDimensionalMipmappedSlice = mipmapped;
+    oneDimensionalMipmappedSlice.context[0x3b8] &= ~0x03000000u;
+    oneDimensionalMipmappedSlice.context[0x3b0] = (4u << 28u) | (255u << 14u);
+    oneDimensionalMipmappedSlice.context[0x31b] = (2u << 13u) | 2u;
+    expectFailure([&] { DecodeColorBuffer(oneDimensionalMipmappedSlice.context, 0); }, "mipmapped 1D color target");
     auto smallBppMipmapped = mipmapped;
     smallBppMipmapped.context[0x31c] = (mipmapped.context[0x31c] & ~0x7cu) | 4u;
     expectFailure([&] { DecodeColorBuffer(smallBppMipmapped.context, 0); }, "8 or 16 bpp");
