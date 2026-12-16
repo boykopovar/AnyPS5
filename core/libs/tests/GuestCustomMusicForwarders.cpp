@@ -207,6 +207,61 @@ int main() {
     Require(sceCustomMusicNetErrnoLoc() == sceNetErrnoLoc(), __LINE__);
     Require(sceCustomMusicNetErrnoLoc() != nullptr, __LINE__);
     RequireSameOutcome(sceCustomMusicNetBind, sceNetBind_nid_postfix, __LINE__, -1, static_cast<const void*>(nullptr), 0U);
+    {
+        std::array<std::uint8_t, 16> scratchAddr {};
+        RequireSameOutcome(sceCustomMusicNetAccept, sceNetAccept, __LINE__, -1, static_cast<void*>(nullptr), static_cast<std::uint32_t*>(nullptr));
+        RequireSameOutcome(sceCustomMusicNetAccept, sceNetAccept, __LINE__, -1, static_cast<void*>(scratchAddr.data()), static_cast<std::uint32_t*>(nullptr));
+        Require(sceCustomMusicNetAccept(-1, nullptr, nullptr) < 0, __LINE__);
+        Require(sceCustomMusicNetAccept(-1, scratchAddr.data(), nullptr) < 0, __LINE__);
+
+        const int listener = sceNetSocket(nullptr, 2, 1, 6);
+        Require(listener >= 0, __LINE__);
+        RequireSameOutcome(sceCustomMusicNetAccept, sceNetAccept, __LINE__, listener, static_cast<void*>(nullptr), static_cast<std::uint32_t*>(nullptr));
+
+        std::array<std::uint8_t, 16> bindAddr {};
+        bindAddr[0] = 16;
+        bindAddr[1] = 2;
+        bindAddr[4] = 127;
+        bindAddr[7] = 1;
+        Require(sceNetBind_nid_postfix(listener, bindAddr.data(), static_cast<std::uint32_t>(bindAddr.size())) == 0, __LINE__);
+        Require(sceNetListen(listener, 2) == 0, __LINE__);
+
+        std::array<std::uint8_t, 16> boundAddr {};
+        std::uint32_t boundSize = static_cast<std::uint32_t>(boundAddr.size());
+        Require(sceNetGetsockname(listener, boundAddr.data(), &boundSize) == 0 && boundSize == 16, __LINE__);
+
+        const int client1 = sceNetSocket(nullptr, 2, 1, 6);
+        Require(client1 >= 0, __LINE__);
+        Require(sceNetConnect(client1, boundAddr.data(), boundSize) == 0, __LINE__);
+
+        std::array<std::uint8_t, 16> peerAddr {};
+        std::uint32_t peerLen = static_cast<std::uint32_t>(peerAddr.size());
+        const int accepted1 = sceCustomMusicNetAccept(listener, peerAddr.data(), &peerLen);
+        Require(accepted1 >= 0, __LINE__);
+        Require(peerLen == 16, __LINE__);
+        Require(peerAddr[1] == 2 && peerAddr[4] == 127 && peerAddr[5] == 0 && peerAddr[6] == 0 && peerAddr[7] == 1, __LINE__);
+
+        const char ping[] = "ok";
+        char pong[sizeof(ping)] {};
+        Require(sceNetSend(client1, ping, sizeof(ping), 0) == sizeof(ping), __LINE__);
+        Require(sceNetRecv(accepted1, pong, sizeof(pong), 0) == sizeof(ping), __LINE__);
+        Require(std::strcmp(pong, ping) == 0, __LINE__);
+
+        const int client2 = sceNetSocket(nullptr, 2, 1, 6);
+        Require(client2 >= 0, __LINE__);
+        Require(sceNetConnect(client2, boundAddr.data(), boundSize) == 0, __LINE__);
+        const int accepted2 = sceCustomMusicNetAccept(listener, nullptr, nullptr);
+        Require(accepted2 >= 0, __LINE__);
+
+        Require(sceCustomMusicNetAccept(listener, scratchAddr.data(), nullptr) < 0, __LINE__);
+        Require(sceCustomMusicNetAccept(client1, nullptr, nullptr) < 0, __LINE__);
+
+        Require(sceNetSocketClose(accepted2) == 0, __LINE__);
+        Require(sceNetSocketClose(client2) == 0, __LINE__);
+        Require(sceNetSocketClose(accepted1) == 0, __LINE__);
+        Require(sceNetSocketClose(client1) == 0, __LINE__);
+        Require(sceNetSocketClose(listener) == 0, __LINE__);
+    }
     RequireSameOutcome(sceCustomMusicSelect, select_nid_postfix, __LINE__, -1, static_cast<void*>(nullptr), static_cast<void*>(nullptr), static_cast<void*>(nullptr), static_cast<const void*>(nullptr));
     {
         const Pthread self = sceCustomMusicPthreadSelf();
