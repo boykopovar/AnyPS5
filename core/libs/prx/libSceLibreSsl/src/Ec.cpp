@@ -491,6 +491,10 @@ EcPoint::~EcPoint() {
     mbedtls_ecp_point_free(&point);
 }
 
+EcPrivateKey::EcPrivateKey() : curve{0, MBEDTLS_ECP_DP_NONE, 0} {
+    mbedtls_mpi_init(&value);
+}
+
 EcPrivateKey::EcPrivateKey(const NamedCurve& named) : curve(named) {
     mbedtls_mpi_init(&value);
 }
@@ -1681,16 +1685,41 @@ const Bignum* APS5_VABI EC_KEY_get0_private_key_nid_postfix(const EcKey* key) {
     return privateKey.guestValue;
 }
 
+int APS5_VABI EC_KEY_set_private_key_nid_postfix(EcKey* key, const Bignum* privateKey) {
+    if (key == nullptr) APS5_INVALID_ARG_EX;
+    if (privateKey == nullptr) {
+        delete key->privateKey;
+        key->privateKey = nullptr;
+        return 0;
+    }
+    static_assert(std::endian::native == std::endian::little);
+    std::unique_ptr<EcPrivateKey> replacement = key->group
+        ? std::make_unique<EcPrivateKey>(key->group->curve)
+        : std::make_unique<EcPrivateKey>();
+    const std::size_t size = privateKey->top > 0 ? static_cast<std::size_t>(privateKey->top) * sizeof(*privateKey->d) : 0;
+    if (size == 0) Check(mbedtls_mpi_lset(&replacement->value, 0), __func__);
+    else Check(mbedtls_mpi_read_binary_le(&replacement->value, reinterpret_cast<const unsigned char*>(privateKey->d), size), __func__);
+    if (privateKey->neg && mbedtls_mpi_cmp_int(&replacement->value, 0) != 0)
+        replacement->value.MBEDTLS_PRIVATE(s) = -1;
+    delete key->privateKey;
+    key->privateKey = replacement.release();
+    return 1;
+}
+
 int APS5_VABI EC_KEY_set_group_nid_postfix(EcKey* key, const EcGroup* group) {
     if (key == nullptr) APS5_INVALID_ARG_EX;
     if (group) {
         if (key->publicKey) RequireSameCurve(*group, key->publicKey->curve, "EC_KEY_set_group: a curve other than the one of the key's public key");
-        if (key->privateKey) RequireSameCurve(*group, key->privateKey->curve, "EC_KEY_set_group: a curve other than the one of the key's private key");
+        if (key->privateKey && key->privateKey->curve.nid != 0) RequireSameCurve(*group, key->privateKey->curve, "EC_KEY_set_group: a curve other than the one of the key's private key");
     }
     EcGroup* copy = group ? new EcGroup(group->curve, group->group, group->cofactor) : nullptr;
     if (copy) copy->asn1Flag = group->asn1Flag;
     delete key->group;
     key->group = copy;
+    if (copy && key->privateKey && key->privateKey->curve.nid == 0) {
+        const std::lock_guard lock(key->privateKey->mutex);
+        key->privateKey->curve = copy->curve;
+    }
     return copy ? 1 : 0;
 }
 
@@ -1754,6 +1783,11 @@ int APS5_VABI EC_KEY_check_key_nid_postfix(const EcKey* key) {
         return 0;
     }
     if (key->privateKey) {
+        const std::lock_guard lock(key->privateKey->mutex);
+        if (mbedtls_mpi_cmp_int(&key->privateKey->value, 0) <= 0 || mbedtls_mpi_cmp_mpi(&key->privateKey->value, &group.group.N) >= 0) {
+            LibreSslPutError_nid_no_patch(ErrorLibraryEc, 0xfff, EcInvalidPrivateKey, __FILE__, __LINE__);
+            return 0;
+        }
         Point product;
         Check(GroupMul(&group.group, &product.value, &key->privateKey->value, &group.group.G, HostRandom, nullptr), __func__);
         if (mbedtls_ecp_point_cmp(&product.value, &publicKey) != 0) {

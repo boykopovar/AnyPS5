@@ -58,13 +58,14 @@ struct EcPoint {
 struct Bignum;
 
 struct EcPrivateKey {
+    EcPrivateKey();
     explicit EcPrivateKey(const NamedCurve& named);
     ~EcPrivateKey();
 
     EcPrivateKey(const EcPrivateKey&) = delete;
     EcPrivateKey& operator=(const EcPrivateKey&) = delete;
 
-    const NamedCurve curve;
+    NamedCurve curve;
     mbedtls_mpi value;
     Bignum* guestValue = nullptr;
     bool guestValueValid = false;
