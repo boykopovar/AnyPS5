@@ -148,11 +148,68 @@ This requires event timestamps. Summary intervals alone cannot show which scopes
    non-waiting CPU tracks with open slices and presence of GPU slices. Nested GPU ranges count once.
 4. **Inspect waits.** Each exclusive wait is split into time overlapping GPU activity, time with only other
    CPU work and time with neither recorded. Coincidence alone cannot identify what woke a thread.
+5. **Follow recorder batches.** Across the capture, match each unique GPU batch ID to the end of the last
+   CPU slice carrying that ID. The signed gap is GPU start minus CPU end. The digest ranks nonnegative gaps
+   (`gaps`, largest first) separately from negative ones (`negative_gaps`, most negative first).
+   Each list gets its own `--top` limit. The CPU tag is thread-local and can persist across scopes.
+   `gpu_finished_before_cpu` counts negative matches where the GPU ended at or before the last tagged
+   CPU slice began. Check these tags before attributing a delay to the GPU.
+   A negative gap means the GPU batch started before the CPU slice ended. It may even have finished
+   before that slice began. CPU slice ends are only a proxy for submission. Frame shift is the GPU frame
+   index minus the CPU frame index when both timestamps fall inside known frames.
+   Each ID with multiple GPU batches counts once as ambiguous, even without a CPU match. GPU-only IDs
+   have exactly one GPU batch and no CPU slice. CPU-only IDs have no GPU batch. The gap table quotes
+   string IDs to distinguish them from integers.
 
 `--top` limits each ranked list. The concurrency table and counts always cover all retained data.
 `--thread` filters the source tracks before analysis, so include `gpu` when studying CPU and GPU overlap.
 Folded counters have no individual slice boundaries. Short folded scopes, dropped events and missing GPU
 timestamps can all leave apparent gaps. See [performance tracing](BUILD.md#performance-trace) for capture limits.
+
+### Finding the largest changes between two scenes
+
+If the same scene begins at complete frame index 2 in the baseline and 5 in the candidate, compare
+the next ten frames from each start:
+
+```sh
+python tools/trace_diff.py before.json.gz after.json.gz --a-frames 2:10 --b-frames 5:10 --top 3 --json
+```
+
+Inspect `slices` for the three largest absolute changes in milliseconds per frame. A drop from 6 ms
+to 2 ms gives `delta_ms_per_frame` of -4 and ranks ahead of a 3 ms increase. A slice missing on one
+side contributes zero there. Check capture losses before interpreting a missing slice as eliminated work.
+Use `--top 0` to keep the frame and thread comparison with an empty slice list.
+
+### Comparing shader work on slow presents
+
+Capture the same scene twice and choose a frame budget in milliseconds. For example:
+
+```sh
+python tools/shader_stutter.py cold.json.gz --compare warm.json.gz --budget-ms 16.667
+```
+
+Only frames longer than the budget appear in each `slow` list. Both `slow_count_delta` and `overlap_delta_ms`
+subtract the first capture from the second. Compare the frame counts too, since the overlap delta uses
+totals across slow frames. Within a frame, `overlap_ms` counts overlapping shader work once. Adding the
+`by_phase_ms` values can count the same time twice.
+
+Overlap alone cannot establish what delayed a present. Standard traces lack shader identities. For per-shader
+misses, supply `--jobs` and `--compare-jobs` from instrumented runs using each capture's clock. Run
+`python tools/shader_stutter.py --help` for the job fields.
+
+For example, save these instrumented records as `jobs.json` and run
+`python tools/shader_stutter.py cold.json.gz --jobs jobs.json --budget-ms 16` on the matching capture.
+
+```json
+[
+  {"shader":"vs0","queued_us":1000,"start_us":4000,"end_us":9000,"cache":"miss"},
+  {"shader":"vs0","queued_us":10000,"start_us":10000,"end_us":10100,"cache":"hit"}
+]
+```
+
+The miss waits 3 ms in the queue and runs for 5 ms, so `longest_ms.vs0` is 5. Only the part of
+the execution interval inside a slow frame contributes to that frame's `by_phase_ms.job`.
+The hit brings `hit_rate` to 0.5 without adding a second execution interval.
 
 ## Shader registers
 

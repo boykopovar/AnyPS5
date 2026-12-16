@@ -343,7 +343,7 @@ void CALLBACK WaitingEntry(ULONG_PTR parameter) {
     auto* queued = reinterpret_cast<QueuedDelivery*>(parameter);
     const auto handler = queued->handler;
     const int signum = queued->signum;
-    const bool claimed = !queued->taken.exchange(true, std::memory_order_acq_rel);
+    const bool claimed = !queued->thread->_finished.load(std::memory_order_acquire) && !queued->taken.exchange(true, std::memory_order_acq_rel);
     ReleaseQueued(queued);
     if (!claimed) return;
     CONTEXT context{};

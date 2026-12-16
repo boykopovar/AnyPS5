@@ -207,6 +207,17 @@ bool RejectsKeepingErrno(F call) {
     return false;
 }
 
+template <class F>
+bool FaultsKeepingErrno(F call) {
+    errno = 71;
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        return errno == 71 && std::strstr(error.what(), "the console module faults on") != nullptr;
+    }
+    return false;
+}
+
 std::size_t PageSize() {
 #ifdef _WIN32
     SYSTEM_INFO info;
@@ -337,10 +348,10 @@ void GuestPointers() {
     std::array<std::int64_t, 9> offsets{};
     std::array<std::int32_t, 9> errors{};
 
-    Require(RejectsKeepingErrno([&] {
+    Require(FaultsKeepingErrno([&] {
                 FT_Raccess_Guess_nid_postfix(unmappedLibrary, nullptr, mutableBase, newNames.data(), offsets.data(), errors.data());
             }),
-            "guess refuses an unmapped library");
+            "guess faults on an unmapped library, as the console dereference does");
     Require(RejectsKeepingErrno([&] {
                 FT_Raccess_Guess_nid_postfix(&nullMemoryLibrary, nullptr, mutableBase, newNames.data(), offsets.data(), errors.data());
             }),

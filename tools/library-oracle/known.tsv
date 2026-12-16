@@ -40,10 +40,6 @@ agcbuild_DcbGetLodStats_c	diff	more than six arguments; the console's stack argu
 agcbuild_DcbResetQueue_b	diff	the packet differs from the console's; not yet analysed
 agcbuild_DcbWaitRegMem_b	skip	the ninth argument, pollCycles, comes from the caller's stack, which neither the replay nor the measurement sets
 kx_attr_getstack_default	diff	a 1 MiB default stack on purpose, see docs/dev/debt/libkernel.md
-nh_escape_buffer_too_small	diff	a short buffer is left unfilled and the required size written; #12056 fills it as the console does
 nh_ntop_v6	diff	the console leaves stale bytes after the string, which are not modelled
 nh_player_dialog_param_init	diff	returns void, so the console's return register is not a result
 sceHttpUriUnescape	skip	reads the process parameters that only the title loader sets up
-sema_delete_twice	crash	a deleted semaphore handle reaches freed memory; #10558 returns ESRCH
-sema_poll_deleted	hang	a deleted semaphore handle reaches freed memory; #10558 returns ESRCH
-sema_signal_deleted	hang	a deleted semaphore handle reaches freed memory; #10558 returns ESRCH

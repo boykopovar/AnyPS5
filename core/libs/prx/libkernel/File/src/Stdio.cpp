@@ -1456,14 +1456,41 @@ int APS5_VABI flock_nid_postfix(int d, int operation) {
     return 0;
 }
 
+static int ArchiveStatfs(KernelStatfs* fs) {
+    if (const int error = NativeStatfs(AppArchivePath_nid_no_patch(), fs)) return error;
+    fs->f_version = KERNEL_STATFS_VERSION;
+    fs->f_flags |= KERNEL_MNT_RDONLY;
+    return 0;
+}
+
+bool ArchivePathStatfs_nid_no_patch(const std::filesystem::path& path, KernelStatfs* fs, int* error) {
+    if (AppArchivePath_nid_no_patch().empty()) return false;
+    if (AppArchiveOnly_nid_no_patch(path)) {
+        *error = !path.has_filename() && !AppArchiveHasDirectory_nid_no_patch(path) ? GUEST_ENOTDIR : ArchiveStatfs(fs);
+        return true;
+    }
+    for (auto prefix = path.parent_path(); prefix.has_relative_path(); prefix = prefix.parent_path()) {
+        AppArchiveNode node{};
+        if (!AppArchiveLookup_nid_no_patch(prefix, &node)) continue;
+        if (node.Directory || !AppArchiveOnly_nid_no_patch(prefix)) break;
+        *error = GUEST_ENOTDIR;
+        return true;
+    }
+    return false;
+}
+
 int APS5_VABI _fstatfs_nid_postfix(int d, KernelStatfs* buf) {
-    if (File::IsVirtualDirectoryDescriptor(d)) return PosixFailure(GUEST_EOPNOTSUPP);
     if (GuestSockets::IsOpen(d) || IsKqueueDescriptor_nid_no_patch(d) || IsKsemDescriptor(d) || File::IsSharedMemoryDescriptor_nid_no_patch(d)) return PosixFailure(GUEST_EINVAL);
     if (d < 0) return PosixFailure(GUEST_EBADF);
-    File::RefuseArchivedFile(d, "fstatfs");
     KernelStatfs result{};
     result.f_version = KERNEL_STATFS_VERSION;
-    if (const int error = NativeFstatfs(d, &result)) return PosixFailure(error);
+    if (File::IsArchivedFile(d) || AppArchiveMaterializedDescriptor_nid_no_patch(d, nullptr) || File::IsArchiveOnlyDirectoryDescriptor(d)) {
+        if (const int error = ArchiveStatfs(&result)) return PosixFailure(error);
+    } else if (File::IsVirtualDirectoryDescriptor(d)) {
+        const auto directory = File::DirectoryDescriptorPath(d);
+        if (!directory) return PosixFailure(GUEST_EBADF);
+        if (const int error = NativeStatfs(*directory, &result)) return PosixFailure(error);
+    } else if (const int error = NativeFstatfs(d, &result)) return PosixFailure(error);
     if (!GuestCopyOut_nid_no_patch(buf, &result, sizeof(result))) return PosixFailure(GUEST_EFAULT);
     return 0;
 }
@@ -1474,8 +1501,13 @@ int PosixStatfs_nid_no_patch(const char* path, KernelStatfs* buf) {
     if (const int error = PathError(path, copy)) return PosixFailure(error);
     path = copy.c_str();
     std::filesystem::path native;
-    if (const int error = ResolvePathError_nid_no_patch(path, native)) return PosixFailure(error);
-    AppArchiveRefuseOnly_nid_no_patch(native, path, "statfs");
+    if (const int error = ResolvePathError_nid_no_patch(path, native, false, true)) return PosixFailure(error);
+    KernelStatfs result{};
+    int archiveError = 0;
+    if (ArchivePathStatfs_nid_no_patch(native, &result, &archiveError)) {
+        if (archiveError) return PosixFailure(archiveError);
+        return GuestCopyOut_nid_no_patch(buf, &result, sizeof(result)) ? 0 : PosixFailure(GUEST_EFAULT);
+    }
 #ifdef _WIN32
     const auto lookupPath = VerbatimLookupPath(native);
     std::error_code error;
@@ -1486,7 +1518,6 @@ int PosixStatfs_nid_no_patch(const char* path, KernelStatfs* buf) {
         return PosixFailure(GUEST_ENOTDIR);
     }
 #endif
-    KernelStatfs result{};
     result.f_version = KERNEL_STATFS_VERSION;
     if (const int error = NativeStatfs(native, &result)) return PosixFailure(error);
     return GuestCopyOut_nid_no_patch(buf, &result, sizeof(result)) ? 0 : PosixFailure(GUEST_EFAULT);

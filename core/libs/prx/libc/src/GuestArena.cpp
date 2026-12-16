@@ -840,10 +840,30 @@ bool OwnedByGuest(std::uintptr_t address, std::size_t bytes) {
     return arena.Contains(reinterpret_cast<const void*>(address), bytes) && !arena.OverlapsHostRegion(address, bytes);
 }
 
+thread_local bool resolveGuardedReadTraps = false;
+
+struct ResolveGuardedReadTrapsGuard {
+    bool previous = resolveGuardedReadTraps;
+    ResolveGuardedReadTrapsGuard() { resolveGuardedReadTraps = true; }
+    ~ResolveGuardedReadTrapsGuard() { resolveGuardedReadTraps = previous; }
+};
+
 }
 
 bool GuestArenaCopyOwned_nid_no_patch(std::uintptr_t source, void* destination, std::size_t bytes) {
     return OwnedByGuest(source, bytes) && (HasAvx2() ? GuardedCopyAvx2 : GuardedCopy)(source, destination, bytes) == 0;
+}
+
+bool GuestArenaCopyGuarded_nid_no_patch(std::uintptr_t source, void* destination, std::size_t bytes) {
+    if (bytes == 0) return true;
+    static const std::uintptr_t maxAddress = [] {
+        SYSTEM_INFO info{};
+        GetSystemInfo(&info);
+        return reinterpret_cast<std::uintptr_t>(info.lpMaximumApplicationAddress);
+    }();
+    if (source == 0 || destination == nullptr || source > maxAddress || bytes - 1 > maxAddress - source) return false;
+    const ResolveGuardedReadTrapsGuard trapGuard;
+    return (HasAvx2() ? GuardedCopyAvx2 : GuardedCopy)(source, destination, bytes) == 0;
 }
 
 bool GuestArenaCompareOwned_nid_no_patch(std::uintptr_t source, const void* expected, std::size_t bytes, bool* equal) {
@@ -891,6 +911,10 @@ bool GuestArenaRecoverRead_nid_no_patch(EXCEPTION_POINTERS* exception) {
     if (!avx2 && !digest && at != GuardedCopyWideLoad && at != GuardedCopyByteLoad && at != GuardedCompareWideLoad && at != GuardedCompareByteLoad) return false;
     const auto address = static_cast<std::uintptr_t>(record->ExceptionInformation[1]);
     if (address < context->Rcx || address >= context->R9) return false;
+    if (resolveGuardedReadTraps && code == EXCEPTION_ACCESS_VIOLATION &&
+        (GuestArenaHandleRead_nid_postfix(address) || GuestWriteWatch::GuestWriteWatchHandleFault_nid_postfix(address))) {
+        return true;
+    }
     context->Rip = reinterpret_cast<DWORD64>(avx2 ? GuardedReadFailedAvx2 : GuardedReadFailed);
     return true;
 }

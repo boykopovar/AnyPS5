@@ -1,0 +1,5 @@
+# libSceLibreSsl
+
+## change [EVP_aes_128_wrap, EVP_aes_192_wrap, EVP_aes_256_wrap]
+
+- [EVP_aes_128_wrap, EVP_aes_192_wrap, EVP_aes_256_wrap](../../../core/libs/prx/libSceLibreSsl/src/EvpAes.cpp) (libSceLibreSsl) - nothing is checked on the console. The context uses the port's `AesKey` layout with the IV inline and no `EVP_CTRL_COPY` handler, so a title reading it sees different bytes. LibreSSL 2.5.4 has no wrap ciphers, and only libSceLibreSsl3 exports them. The RFC 3394 loops, the descriptors (NIDs 788 to 790 of the vendored `obj_mac.num`, flags `0x111032` with `EVP_CIPH_WRAP_MODE` `0x10002`) and the wrap-allow gate follow the LibreSSL commit that added them, [9651ec05f](https://github.com/libressl/openbsd/blob/9651ec05f00bf3384031fb7428d88d3daf1e1139/src/lib/libcrypto/evp/e_aes.c#L1626-L1628) (`WRAP_FLAGS`, `aes_wrap_init_key`, `aes_wrap_cipher`, [evp.h](https://github.com/libressl/openbsd/blob/9651ec05f00bf3384031fb7428d88d3daf1e1139/src/lib/libcrypto/evp/evp.h#L328)). Bad lengths and failed unwrap integrity return -1.

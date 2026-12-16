@@ -1438,6 +1438,15 @@ void verifyLongHostPaths() {
     CompiledVariant loaded;
     require(ShaderDiskCache::Load(key, loaded), "a long-path persisted cache entry did not load");
     requireSameVariant(variant, loaded, "long-path load round trip");
+    const std::vector<std::byte> specializedKey{std::byte{0x6c}, std::byte{0x6f}, std::byte{0x6e}, std::byte{0x67}};
+    const std::vector<std::uint32_t> specializedWords{0x07230203u, 0x00010600u, 0u, 16u, 0u, 0x00020011u, 1u};
+    files.push_back(entries / EntryName(specializedKey));
+    ShaderDiskCache::StoreSpecialized(specializedKey, specializedWords);
+    ShaderDiskCache::Flush();
+    std::vector<std::uint32_t> specializedLoaded;
+    bool pending = true;
+    require(ShaderDiskCache::LoadSpecialized(specializedKey, specializedLoaded, &pending, specializedWords.size()) && !pending && specializedLoaded == specializedWords,
+            "a long-path specialized entry of the size its module needs did not load from disk");
     const auto packPath = directory / (std::wstring(75, L'p') + L".pack");
     files.push_back(packPath);
     require(WriteFileAtomically(packPath, packBytes({{key, EncodeEntry(key, variant)}})), "cannot publish the long-path cache pack");

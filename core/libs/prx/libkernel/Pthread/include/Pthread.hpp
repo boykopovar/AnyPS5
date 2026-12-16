@@ -185,6 +185,9 @@ struct PthreadPrivate {
         bool _joining = false;
     std::mutex _join_mtx;
     TimedWait::Condition _join_cv;
+#ifdef _WIN32
+    std::condition_variable _collected_cv;
+#endif
     std::atomic<bool> cancelPending{false};
     std::mutex cancelLock;
     TimedWait::Condition* cancelWait = nullptr;
@@ -234,6 +237,7 @@ bool GetLiveGuestThreadAffinity_nid_no_patch(std::int64_t tid, KernelCpumask& ma
 bool GetLiveGuestThreadSched_nid_no_patch(std::int64_t tid, int& policy, int& priority);
 bool SetLiveGuestThreadSched_nid_no_patch(std::int64_t tid, int policy, int priority);
 int SetLiveGuestThreadAffinity_nid_no_patch(std::int64_t tid, KernelCpumask mask);
+void ApplyHostThreadPriority(PthreadPrivate* thread, int priority);
 extern "C" std::size_t GetDefaultStackSize_nid_no_patch();
 extern "C" bool SetDefaultStackSize_nid_no_patch(std::size_t size);
 #if defined(__linux__)
