@@ -52,4 +52,10 @@ if(BUILD_TESTING)
         set_tests_properties(agc_driver_address_draw_space_reuse_held PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
+    add_test(NAME agc_driver_address_draw_space_reuse_queued COMMAND agc_driver_address_draw_space_reuse_tests --queued)
+    set_tests_properties(agc_driver_address_draw_space_reuse_queued PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
+    if(WIN32)
+        set_tests_properties(agc_driver_address_draw_space_reuse_queued PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
 endif()

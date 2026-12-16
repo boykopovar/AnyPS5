@@ -1,3 +1,4 @@
+#include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawPipeline.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Recipe.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
@@ -29,6 +30,7 @@
 #endif
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <chrono>
 #include <cstdint>
@@ -42,6 +44,7 @@
 #include <new>
 #include <span>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace AgcDriver {
@@ -885,6 +888,54 @@ void PendingDepthExpand(Scene& scene) {
     scene.Wait();
 }
 
+void QueuedReadDepthExpand(Scene& scene) {
+    using namespace AgcDriver::Graphics;
+    using AgcDriver::DriverDetail::DrawPipeline;
+    constexpr std::uint8_t Before = 70;
+    constexpr std::uint8_t After = 200;
+    Pages source{BlockBytes};
+    const std::vector<float> depth(BlockBytes / sizeof(float), Level(After));
+    std::memcpy(source.Data(), depth.data(), BlockBytes);
+    source.Register(true);
+    Pages plane{BlockBytes};
+    plane.Register(true);
+    scene.Store(plane, 0, Before);
+    scene.Point(plane.Address());
+    Require(scene.DrawnColor() == Before && scene.DrawnColor() == Before, "address draw space reuse: the draws before the queued read did not read the guest constant");
+    const auto stored = DepthExpandCounts().stored;
+    const Outcomes outcomes;
+    const auto released = std::make_shared<std::atomic<bool>>(false);
+    struct Release {
+        std::shared_ptr<std::atomic<bool>> flag;
+        ~Release() { flag->store(true, std::memory_order_release); }
+    };
+    {
+        const Release release{released};
+        DrawPipeline::Queue0().Enqueue([released] { while (!released->load(std::memory_order_acquire)) std::this_thread::yield(); }, {}, 0, {}, {{plane.Address(), plane.Address() + BlockBytes}}, true);
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        scene.Draw();
+        DepthExpandPass pass{};
+        pass.source.address = source.Address();
+        pass.source.extent = {Width, Height};
+        pass.source.format = VK_FORMAT_D32_SFLOAT;
+        pass.destination = plane.Address();
+        RunDepthExpandPass(AgcDriver::VulkanDeviceTestAccess::ContextOf(scene.device), pass);
+        scene.Draw();
+        Require(DepthExpandCounts().stored == stored, "address draw space reuse: a depth expand was stored into memory a queued draw still reads");
+        RequireReused(outcomes, 2, "the draws around a depth expand into memory a queued draw reads");
+    }
+    DrawPipeline::Queue0().Drain(DrawPipeline::DrainReason::Packet);
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        scene.Draw();
+    }
+    const auto color = scene.Color();
+    Require(color == After, "address draw space reuse: a draw after a queued draw retired read " + std::to_string(color) + " instead of the expanded " + std::to_string(After));
+    Require(DepthExpandCounts().stored == stored + 1, "address draw space reuse: the expanded plane held for a queued draw was stored " + std::to_string(DepthExpandCounts().stored - stored) + " times, expected 1");
+    scene.Point(scene.constants.Address());
+    scene.Wait();
+}
+
 struct Ring {
     Scene& scene;
     std::size_t next = 0;
@@ -1340,6 +1391,10 @@ constexpr std::array<NamedCase, 2> HeldCases{{
     {"held-space-in-use", HeldSpaceInUse},
 }};
 
+constexpr std::array<NamedCase, 1> QueuedCases{{
+    {"queued-read-depth-expand", QueuedReadDepthExpand},
+}};
+
 constexpr std::array<NamedCase, 4> TransitionCases{{
     {"unchanged", UnchangedInputs},
     {"idle-free", IdleFree},
@@ -1353,7 +1408,7 @@ int main(int argc, char** argv) {
     try {
         const std::string mode = argc > 1 ? argv[1] : "";
         const std::string only = mode == "--case" && argc > 2 ? argv[2] : "";
-        Require(mode.empty() || mode == "--off" || mode == "--transitions" || mode == "--verify" || mode == "--held" || !only.empty(), "usage: [--off | --transitions | --verify | --held | --case <name>]");
+        Require(mode.empty() || mode == "--off" || mode == "--transitions" || mode == "--verify" || mode == "--held" || mode == "--queued" || !only.empty(), "usage: [--off | --transitions | --verify | --held | --queued | --case <name>]");
         Require(mode != "--verify" || std::getenv("APS5_VERIFY_ADDRESS_DRAW_REUSE") != nullptr, "address draw space reuse: --verify needs APS5_VERIFY_ADDRESS_DRAW_REUSE=1");
         Require(mode != "--held" || std::getenv("APS5_RELEASE_ON_UNLOCK") != nullptr, "address draw space reuse: --held needs APS5_RELEASE_ON_UNLOCK=1");
         LimitPinWait();
@@ -1370,7 +1425,7 @@ int main(int argc, char** argv) {
             if (mode == "--off") {
                 Disabled(scene);
             } else {
-                const std::span<const NamedCase> cases = mode == "--transitions" ? std::span<const NamedCase>(TransitionCases) : mode == "--held" ? std::span<const NamedCase>(HeldCases) : std::span<const NamedCase>(DefaultCases);
+                const std::span<const NamedCase> cases = mode == "--transitions" ? std::span<const NamedCase>(TransitionCases) : mode == "--held" ? std::span<const NamedCase>(HeldCases) : mode == "--queued" ? std::span<const NamedCase>(QueuedCases) : std::span<const NamedCase>(DefaultCases);
                 bool ran = false;
                 for (const auto& entry : cases) {
                     if (!only.empty() && only != entry.name) continue;
