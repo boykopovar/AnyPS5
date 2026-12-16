@@ -828,6 +828,34 @@ bool Step(_Unwind_Context& context) {
     return true;
 }
 
+#ifdef __APPLE__
+constexpr std::size_t CleanupCapacity = 64;
+thread_local _Unwind_Exception* installedCleanups[CleanupCapacity] {};
+thread_local std::size_t installedCleanupCount {};
+
+void RecordCleanup(_Unwind_Exception* exception) {
+    if (installedCleanupCount == CleanupCapacity) {
+        std::memmove(installedCleanups, installedCleanups + 1, (CleanupCapacity - 1) * sizeof(*installedCleanups));
+        --installedCleanupCount;
+    }
+    installedCleanups[installedCleanupCount++] = exception;
+}
+
+bool HasCleanup(_Unwind_Exception* exception) {
+    return std::find(installedCleanups, installedCleanups + installedCleanupCount, exception) != installedCleanups + installedCleanupCount;
+}
+
+bool TakeCleanup(_Unwind_Exception* exception) {
+    for (std::size_t index = installedCleanupCount; index-- != 0;) {
+        if (installedCleanups[index] != exception) continue;
+        std::memmove(installedCleanups + index, installedCleanups + index + 1, (installedCleanupCount - index - 1) * sizeof(*installedCleanups));
+        --installedCleanupCount;
+        return true;
+    }
+    return false;
+}
+#endif
+
 _Unwind_Reason_Code PhaseTwo(_Unwind_Context context, _Unwind_Exception* exception) {
     for (unsigned depth = 0; depth < 65536; ++depth) {
         Frame frame; Rules rules;
@@ -849,6 +877,9 @@ _Unwind_Reason_Code PhaseTwo(_Unwind_Context context, _Unwind_Exception* excepti
             if (frame.personality) {
                 auto result = CallPersonality(frame.personality, actions, exception, &context);
                 if (result == _URC_INSTALL_CONTEXT) {
+#ifdef __APPLE__
+                    if (!(actions & _UA_HANDLER_FRAME)) RecordCleanup(exception);
+#endif
                     context.registers[7] += context.argumentsSize;
                     LibcRestoreRegisters(context.registers);
                 }
@@ -1079,6 +1110,9 @@ _Unwind_Reason_Code APS5_VABI _Unwind_RaiseException_nid_postfix(_Unwind_Excepti
 }
 
 [[noreturn]] void APS5_VABI _Unwind_Resume_nid_postfix(_Unwind_Exception* exception) {
+#ifdef __APPLE__
+    LibcUnwind::TakeCleanup(exception);
+#endif
 #if defined(__linux__)
     if (!LibcException::Native(exception->exception_class) && !exception->private_1) {
         using Resume = void (*)(_Unwind_Exception*);

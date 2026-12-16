@@ -1,6 +1,7 @@
 #include "prx/libSceLibcInternal/include/Api.hpp"
 #include "prx/libc/include/FilesystemError.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libkernel/File/include/File.hpp"
 #ifdef _WIN32
 #include "prx/libc/include/WindowsVerbatimPath.hpp"
 #endif
@@ -160,7 +161,16 @@ extern "C" int APS5_VABI statvfs_nid_postfix(const char* path, LibcStatvfs* outp
     const auto last = guestPath.back();
     const bool directory = last == '/' || last == '\\' || FinalPathComponentIsDot_nid_no_patch(guestPath.c_str());
     std::filesystem::path native;
-    if (const int error = ResolvePathError_nid_no_patch(guestPath.c_str(), native)) return Fail(error);
+    if (const int error = ResolvePathError_nid_no_patch(guestPath.c_str(), native, false, true)) return Fail(error);
+    KernelStatfs volume{};
+    int archiveError = 0;
+    if (ArchivePathStatfs_nid_no_patch(native, &volume, &archiveError)) {
+        if (archiveError) return Fail(archiveError);
+        const LibcStatvfs result = StatvfsFromStatfs(volume);
+        if (!GuestCopyOut_nid_no_patch(output, &result, sizeof(result))) return Fail(14);
+        errno = saved;
+        return 0;
+    }
 #ifdef __APPLE__
     if (PathVolume(native, directory, output) != 0) return -1;
     errno = saved;

@@ -119,8 +119,8 @@ int APS5_VABI sceKernelSignalSema(KernelSema handle, int count) {
   sem->tokenCount -= waiter->need;
   waiter->released = true;
   it = sem->queue.erase(it);
+  waiter->wake.NotifyOne();
  }
- sem->condition.NotifyAll();
  return KERNEL_SEMA_OK;
 }
 
@@ -195,7 +195,7 @@ int APS5_VABI sceKernelWaitSema(KernelSema handle, int need, KernelUseconds* tim
    if (!waiter->released) {
     sem->queue.remove(waiter);
    }
-   sem->condition.NotifyAll();
+   if (sem->deleted) sem->condition.NotifyAll();
   }
  } waiterGuard{sem.get(), &waiter};
 
@@ -207,10 +207,10 @@ int APS5_VABI sceKernelWaitSema(KernelSema handle, int need, KernelUseconds* tim
  const auto released = [&] { return waiter.released || sem->deleted || sem->cancelGeneration != generation; };
  bool acquired = true;
  if (time == nullptr) {
-  sem->condition.Wait(lock, released);
+  waiter.wake.Wait(lock, released);
  } else {
   const std::uint64_t deadline = TimedWait::DeadlineNanos(requestedTime);
-  acquired = sem->condition.WaitUntil(lock, deadline, released);
+  acquired = waiter.wake.WaitUntil(lock, deadline, released);
   const auto remaining = static_cast<KernelUseconds>(TimedWait::RemainingMicros(deadline));
   if (!GuestCopyOut_nid_no_patch(time, &remaining, sizeof(remaining))) {
    traceWait(!acquired);
@@ -250,9 +250,9 @@ int APS5_VABI sceKernelCancelSema(KernelSema handle, int count, int* threads) {
   if (!GuestCopyOut_nid_no_patch(threads, &waiting, sizeof(waiting))) return SCE_KERNEL_ERROR_EFAULT;
  }
  sem->tokenCount = count < 0 ? sem->initCount : count;
+ for (KernelSemaWaiter* waiter : sem->queue) waiter->wake.NotifyOne();
  sem->queue.clear();
  ++sem->cancelGeneration;
- sem->condition.NotifyAll();
  return KERNEL_SEMA_OK;
 }
 
@@ -270,7 +270,7 @@ int APS5_VABI sceKernelDeleteSema(KernelSema handle) {
 
  std::unique_lock<std::mutex> lock(sem->mutex);
  sem->deleted = true;
- sem->condition.NotifyAll();
+ for (KernelSemaWaiter* waiter : sem->queue) waiter->wake.NotifyOne();
  sem->condition.Wait(lock, [&] { return sem->waiterCount == 0; });
  return KERNEL_SEMA_OK;
 }

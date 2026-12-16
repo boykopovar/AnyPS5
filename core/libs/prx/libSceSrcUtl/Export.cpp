@@ -399,8 +399,13 @@ int APS5_VABI sceSrcUtilitySetPriority(void* handle, std::uint32_t priority) {
     return 0;
 }
 
-int APS5_VABI sceSrcUtilityTerminateEx() {
-    NotImplemented_nid_no_patch(__func__);
+int APS5_VABI sceSrcUtilityTerminateEx(const std::uint32_t* context) {
+    if (context == nullptr) NotImplemented_nid_no_patch(__func__);
+    std::uint32_t ajmContext = 0;
+    if (!CopyInPreserveErrno(&ajmContext, context, sizeof(ajmContext))) GuestFault_nid_no_patch(__func__);
+    const int status = sceAjmModuleUnregister(ajmContext, AJM_CODEC_SRC);
+    if (status != 0) return status;
+    return sceAjmFinalize(ajmContext);
 }
 
 }

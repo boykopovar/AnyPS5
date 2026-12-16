@@ -333,7 +333,15 @@ UnnormalizedProof ProveUnnormalized(const ShaderInfo& info, const ResourceSnapsh
             if ((words[0] & ForceUnnormalizedBit) != 0u || ((words[0] >> 29u) & 3u) > 2u || ((words[2] >> 20u) & 0xfu) != 0u || ((words[2] >> 26u) & 3u) > 1u) fail("2D biased sampling of a one-slice volume requires a normalized point sampler");
         }
         if ((snapshot.samplers[r].dwords[0] & ForceUnnormalizedBit) == 0u) {
-            if (sampler.foldTexelOffsetsOnly) {
+            const auto cubeOnly = [&] {
+                return std::ranges::all_of(info.sampledPairs, [&](const auto& pair) {
+                    if (pair.sampler != r) return true;
+                    const auto& image = info.images.at(pair.image);
+                    const auto& modes = info.runtimeImageModes.at(pair.image);
+                    return image.table == NoTable && modes.at(ResourceMaterializer::RuntimeImageMode(image, snapshot.images.at(pair.image), modes)).cube;
+                });
+            };
+            if (sampler.foldTexelOffsetsOnly && !cubeOnly()) {
                 fail("DescriptorBindingBuilder::Populate normalized guest sampler is used with a texel offset that is not a constant, which image sampling takes only with VK_KHR_maintenance8 and shaderImageGatherExtended");
             }
             continue;

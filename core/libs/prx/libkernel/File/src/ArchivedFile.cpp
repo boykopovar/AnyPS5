@@ -5,6 +5,7 @@
 #include "prx/libc/include/General.hpp"
 
 #include <cerrno>
+#include <limits>
 #include <string>
 #include <system_error>
 
@@ -84,6 +85,15 @@ std::optional<std::int64_t> ReadArchivedIovecs(int fd, const void* iov, int iovc
 }
 
 std::optional<std::int64_t> SeekArchivedFile(int fd, std::int64_t offset, int whence) {
+    AppArchiveNode node{};
+    std::uint64_t current = 0;
+    if (!AppArchiveDescriptor_nid_no_patch(fd, &node, &current)) return std::nullopt;
+    if (offset > 0 && (whence == 1 || whence == 2)) {
+        const std::uint64_t base = whence == 1 ? current : node.Size;
+        if (base > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()) - static_cast<std::uint64_t>(offset)) {
+            return -EOVERFLOW;
+        }
+    }
     std::int64_t position = 0;
     if (!AppArchiveDescriptorSeek_nid_no_patch(fd, offset, whence, &position)) return std::nullopt;
     return position < 0 ? -EINVAL : position;

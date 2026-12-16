@@ -102,6 +102,8 @@ def read_log(lines):
         text = line.rstrip("\r\n")
         if PROFILE_OUTPUT_LOSS.search(text):
             raise ValueError(f"line {line_number}: profiling output dropped chunks; A/B phase boundaries and measurements may be incomplete")
+        if not text.startswith(("[ab]", "[present]", "[gputime]", "[draw]", "[syncwait]")):
+            continue
         if text.startswith("[ab] in-run A/B:"):
             if config is not None or phases:
                 raise ValueError("multiple A/B runs in one log; split the captures before comparing phases")
@@ -324,7 +326,10 @@ def main(arguments=None):
     parser.add_argument("--json", action="store_true", help="print the phases and metrics as JSON")
     options = parser.parse_args(arguments)
     with open_log(options.log) as source:
-        result = split(source, options.program, options.classes)
+        try:
+            result = split(source, options.program, options.classes)
+        except ValueError as error:
+            raise ValueError(f"{error} (input: {options.log})") from error
     sys.stdout.write(json.dumps(result, indent=1) + "\n" if options.json else text_report(result))
     return 0
 

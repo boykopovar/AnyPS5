@@ -256,6 +256,7 @@ VertexPlanScratchState ThreadVertexPlanScratch();
 enum class DrawStopForTest { None = 0, ReturnAfterResolve = 1, ThrowAfterResolve = 2 };
 void SetSpaceKeepFailuresForTest(std::uint32_t count);
 void SetDrawStopAfterResolveForTest(DrawStopForTest stop);
+std::uint64_t ResolvedDrawResourcesForTest();
 void SetPreparedDrawDeviceForTest(PreparedDraw& prepared, VkDevice device);
 void SetPreparedDrawContentKeyForTest(PreparedDraw& prepared, std::vector<std::uint32_t> key);
 const std::vector<std::uint32_t>* PreparedDrawContentKeyForTest(const PreparedDraw& prepared);

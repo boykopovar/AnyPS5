@@ -919,6 +919,10 @@ static void ConstructFailure(LibcxxSystemErrorObject* self, std::string what, co
     ConstructSystemError(self, *code, std::move(what));
     self->base.vtable = &_ZTVNSt3__18ios_base7failureE_nid_postfix.destroy;
 }
+static void APS5_VABI DeleteFailure_nid_no_patch(ExceptionObject* self) noexcept {
+    DestroyMessage(self);
+    _ZdlPv_nid_postfix(self);
+}
 }
 
 extern "C" {
@@ -930,7 +934,7 @@ constinit const LibcException::TypeRecord _ZTINSt3__18ios_base7failureE_nid_post
 };
 constinit const LibcException::ExceptionVtable _ZTVNSt3__18ios_base7failureE_nid_postfix {
     0, &_ZTINSt3__18ios_base7failureE_nid_postfix, LibcException::GuestDestroyMessage_nid_no_patch,
-    LibcException::GuestDeleteMessage_nid_no_patch, LibcException::GuestMessageWhat_nid_no_patch,
+    LibcException::Libcxx::DeleteFailure_nid_no_patch, LibcException::GuestMessageWhat_nid_no_patch,
 };
 void APS5_VABI _ZNSt3__18ios_base7failureC1EPKcRKNS_10error_codeE_nid_postfix(
     LibcException::LibcxxSystemErrorObject* self, const char* what, const LibcException::LibcxxErrorCode* code) {

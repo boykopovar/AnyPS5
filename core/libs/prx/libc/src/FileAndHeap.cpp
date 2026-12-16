@@ -28,6 +28,7 @@
 #include "prx/libc/include/WindowsDescriptor.hpp"
 #include "prx/libc/include/WindowsVerbatimPath.hpp"
 #else
+#include <fcntl.h>
 #include <unistd.h>
 #endif
 
@@ -559,14 +560,17 @@ static std::FILE* OpenDirectoryHandle(const std::filesystem::path& path) {
     return native;
 }
 
-static FileStream* OpenDirectoryStream(const std::filesystem::path& path) {
+static FileStream* OpenDirectoryStream(const std::filesystem::path& path, bool archived = false) {
     const auto release = [](void* pointer) { ::operator delete(pointer); };
     std::unique_ptr<void, decltype(release)> storage(::operator new(sizeof(FileStream)), release);
     auto preallocatedGate = std::make_shared<std::recursive_mutex>();
     auto* native = OpenDirectoryHandle(path);
     if (!native) return nullptr;
     auto* stream = new (storage.get()) FileStream(native, true, FileStream::Registration::Deferred);
-    stream->MarkDirectory();
+    if (archived)
+        stream->MarkArchivedDirectory();
+    else
+        stream->MarkDirectory();
     stream->Register_nid_no_patch(std::move(preallocatedGate));
     storage.release();
     return stream;
@@ -677,7 +681,31 @@ static std::optional<FileStream*> OpenArchivedStream(const std::filesystem::path
     if (!AppArchiveLookup_nid_no_patch(path, &node)) throw std::logic_error("fopen: " + path.string() + " left app0.zar while opening");
     if (parsed.exclusive) { errno = 17; return nullptr; }
     if (parsed.writes) { errno = 30; return nullptr; }
-    if (node.Directory) NotImplemented_nid_no_patch(("fopen of the app0.zar directory " + path.string()).c_str());
+    if (node.Directory) {
+#ifdef _WIN32
+        return OpenDirectoryStream(path, true);
+#else
+        const int placeholder = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
+        if (placeholder < 0) {
+            errno = GuestErrnoFromHost_nid_no_patch(errno);
+            return nullptr;
+        }
+        std::FILE* directory = ::fdopen(placeholder, "r");
+        if (!directory) {
+            const int error = GuestErrnoFromHost_nid_no_patch(errno);
+            ::close(placeholder);
+            errno = error;
+            return nullptr;
+        }
+        std::unique_ptr<std::FILE, int (*)(std::FILE*)> handle(directory, std::fclose);
+        auto preallocatedGate = std::make_shared<std::recursive_mutex>();
+        auto stream = std::make_unique<FileStream>(handle.get(), true, FileStream::Registration::Deferred);
+        stream->MarkArchivedDirectory();
+        stream->Register_nid_no_patch(std::move(preallocatedGate));
+        handle.release();
+        return stream.release();
+#endif
+    }
     const int descriptor = AppArchiveMaterialize_nid_no_patch(node, 0, node.Size);
 #ifdef _WIN32
     std::FILE* native = ::_fdopen(descriptor, "rb");
@@ -1438,6 +1466,32 @@ int APS5_VABI fsetpos_nid_postfix(FileStream* stream, const std::int64_t* positi
     return fseeko_nid_postfix(stream, target, SEEK_SET);
 }
 
+extern "C" std::int64_t LibcFilePosition_nid_no_patch(FileStream* stream, std::int64_t* position) {
+    if (stream == nullptr) GuestFault_nid_no_patch("_Fgpos");
+    const FileStreamOperation_nid_no_patch operation(stream);
+    if (!operation.Open()) return -1;
+    if (position != nullptr && stream->HasLowSurrogate()) NotImplemented_nid_no_patch("_Fgpos with a pending low surrogate");
+    const std::int64_t result = ftello_nid_postfix(stream);
+    if (position == nullptr || result == -1) return result;
+    if (!GuestCopyOut_nid_no_patch(position, &result, sizeof(result))) GuestFault_nid_no_patch("_Fgpos");
+    return 0;
+}
+
+extern "C" int LibcSetFilePosition_nid_no_patch(FileStream* stream, const std::int64_t* position, std::int64_t offset, int way) {
+    if (stream == nullptr) GuestFault_nid_no_patch("_Fspos");
+    const FileStreamOperation_nid_no_patch operation(stream);
+    if (!operation.Open() || fflush_nid_postfix(stream) != 0) return -1;
+    if (way < SEEK_SET || way > SEEK_END) {
+        errno = EINVAL;
+        return -1;
+    }
+    std::int64_t base = 0;
+    if (position != nullptr && !GuestCopyIn_nid_no_patch(&base, position, sizeof(base))) GuestFault_nid_no_patch("_Fspos");
+    const auto target = static_cast<std::int64_t>(static_cast<std::uint64_t>(base) + static_cast<std::uint64_t>(offset));
+    if (way == SEEK_SET && target == -1) return -1;
+    return fseeko_nid_postfix(stream, target, way);
+}
+
 void APS5_VABI rewind_nid_postfix(FileStream* stream) {
     const FileStreamOperation_nid_no_patch operation(stream);
     if (stream && !operation.Valid()) { errno = 9; return; }
@@ -1689,10 +1743,7 @@ void* APS5_VABI reallocalign_nid_postfix(void* ptr, size_t size, size_t alignmen
 void* APS5_VABI calloc_nid_postfix(size_t count, size_t size) {
     const auto allocate = [count, size] { return ApplicationHeapCalloc_nid_no_patch(count, size); };
     if (!ApplicationHeapDefault_nid_no_patch()) return allocationOrNull(allocate);
-    if (size != 0 && count > std::numeric_limits<size_t>::max() / size) {
-        errno = 12;
-        return nullptr;
-    }
+    if (size != 0 && count > std::numeric_limits<size_t>::max() / size) return nullptr;
     return defaultHeapAllocation(count * size, 0, allocate);
 }
 

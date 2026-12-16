@@ -4,6 +4,7 @@
 #include "prx/libc/include/Shutdown.hpp"
 #include "prx/libc/include/CrashText.hpp"
 #include "prx/libc/include/FailureReport.hpp"
+#include "prx/libc/include/HangWatchdogConfig.hpp"
 #include "prx/libc/include/LogFile.hpp"
 #include "prx/libc/include/specifics/linux/GuestFaultCopy.hpp"
 
@@ -547,15 +548,17 @@ void* HangWatchdog(void*) {
 }
 
 void StartHangWatchdog() {
-    const char* value = std::getenv("APS5_HANG_DUMP_SECS");
-    if (value == nullptr || *value == '\0') return;
-    std::uint64_t seconds = 0;
-    for (const char* digit = value; *digit != '\0'; ++digit) {
-        if (*digit < '0' || *digit > '9' || seconds > 86400) return;
-        seconds = seconds * 10 + static_cast<std::uint64_t>(*digit - '0');
-    }
-    if (seconds == 0) return;
+    const auto parsed = Libc::ParseHangDumpSeconds(std::getenv("APS5_HANG_DUMP_SECS"));
     ReportLine line;
+    if (parsed.status == Libc::HangDumpParseStatus::Invalid) {
+        line.Text("[libc] APS5_HANG_DUMP_SECS: ignoring invalid value (expected 1 to ")
+            .Decimal(Libc::MaxHangDumpSeconds)
+            .Text(" seconds, or 0 to disable)")
+            .Write();
+        return;
+    }
+    if (parsed.status != Libc::HangDumpParseStatus::Enabled) return;
+    const std::uint64_t seconds = parsed.seconds;
     const int signal = SIGRTMAX - 1;
     struct sigaction previous{};
     if (signal < SIGRTMIN || sigaction(signal, nullptr, &previous) != 0 || (previous.sa_flags & SA_SIGINFO) != 0 || previous.sa_handler != SIG_DFL) {

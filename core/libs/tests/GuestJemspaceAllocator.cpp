@@ -16,6 +16,10 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#if defined(ANYPS5_JEMSPACE_FAULT_TEST)
+#define JEMALLOC_NO_DEMANGLE
+#include <jemalloc/jemalloc.h>
+#else
 #include "prx/libc/include/General.hpp"
 #ifdef _WIN32
 #include <windows.h>
@@ -27,6 +31,7 @@
 #include <dlfcn.h>
 #include <sys/uio.h>
 #endif
+#endif
 
 
 namespace {
@@ -34,9 +39,240 @@ namespace {
 void Require(bool condition, const char* message) {
     if (!condition) {
         std::fprintf(stderr, "%s\n", message);
-        std::abort();
+        std::exit(EXIT_FAILURE);
     }
 }
+
+#if defined(ANYPS5_JEMSPACE_FAULT_TEST)
+
+constexpr std::size_t Page = 0x4000;
+std::array<std::byte, 6 * Page> mapping{};
+
+std::byte* MappingBase() {
+    const auto address = reinterpret_cast<std::uintptr_t>(mapping.data());
+    const auto padding = -address & (2 * Page - 1);
+    return mapping.data() + padding;
+}
+extent_hooks_t* hooks;
+bool failDestroy;
+bool failUnmap;
+bool relocateFlexible;
+bool relocateAnonymous;
+bool noReservation;
+unsigned frees;
+unsigned mapCalls;
+unsigned reservationCalls;
+unsigned unmapCalls;
+void* lastUnmap;
+
+void* CreateSpace(std::size_t limit = 0) {
+    void* space = sceJemspaceCreate("fault", limit, 0);
+    Require(space && hooks, "Create a space with test hooks");
+    return space;
+}
+
+std::array<std::uint64_t, 5> GetStats(void* space) {
+    std::array<std::uint64_t, 5> stats{};
+    sceJemspaceGetStats(space, stats.data());
+    return stats;
+}
+
+void CheckDestroyFailure() {
+    void* space = CreateSpace();
+    failDestroy = true;
+    Require(sceJemspaceDestroy(space) == 0, "Preserve the observed destroy return");
+    Require(frees == 0, "An arena still owned by jemalloc must retain the hook allocation");
+    failDestroy = false;
+    Require(sceJemspaceDestroy(space) == 0 && frees == 1, "Successful retry releases the hook allocation");
+}
+
+void CheckExtentUnmapFailure() {
+    void* space = CreateSpace();
+    bool zero = false;
+    bool committed = true;
+    void* extent = hooks->alloc(hooks, nullptr, Page, Page, &zero, &committed, 1);
+    Require(extent && zero, "The fake mapper supplies a committed extent");
+    const auto stats = GetStats(space);
+    failUnmap = true;
+    Require(hooks->dalloc(hooks, extent, Page, true, 1), "Failed extent release must let jemalloc retain ownership");
+    Require(GetStats(space) == stats, "Failed release must preserve extent accounting");
+    failUnmap = false;
+    Require(!hooks->dalloc(hooks, extent, Page, true, 1), "Successful extent release must relinquish ownership");
+    const auto after = GetStats(space);
+    Require(after[1] == 0 && after[2] == 0 && after[3] == stats[3] && after[4] == stats[4],
+            "Only successful release may lower current extent accounting");
+    Require(sceJemspaceDestroy(space) == 0, "Destroy the space");
+}
+
+void CheckExtentCommitBudget() {
+    void* space = CreateSpace(Page);
+    bool zero = false;
+    bool committed = false;
+    void* extent = hooks->alloc(hooks, nullptr, 2 * Page, Page, &zero, &committed, 1);
+    Require(extent != nullptr, "Reservations need no commit budget");
+    Require(!hooks->commit(hooks, extent, 2 * Page, 0, Page, 1), "Commit within the budget");
+    const auto stats = GetStats(space);
+    const auto maps = mapCalls;
+    Require(hooks->commit(hooks, extent, 2 * Page, Page, Page, 1), "Commit beyond the budget must fail");
+    Require(mapCalls == maps && GetStats(space) == stats, "Rejected commit must leave mapping and accounting alone");
+    Require(!hooks->decommit(hooks, extent, 2 * Page, 0, Page, 1), "Decommit releases the budget");
+    Require(!hooks->commit(hooks, extent, 2 * Page, Page, Page, 1), "Commit can reuse released budget");
+    Require(sceJemspaceDestroy(space) == 0, "Destroy the space");
+}
+
+void CheckExtentCleanupFailure() {
+    void* space = CreateSpace();
+    relocateFlexible = true;
+    failUnmap = true;
+    bool zero = false;
+    bool committed = true;
+    void* extent = hooks->alloc(hooks, nullptr, Page, 2 * Page, &zero, &committed, 1);
+    Require(mapCalls == 1 && unmapCalls == 1 && reservationCalls == 0,
+            "A refused release must stop before reserving or mapping again");
+    Require(extent == nullptr && GetStats(space)[2] == 0, "A failed extent allocation must not count mapped bytes");
+    Require(sceJemspaceDestroy(space) == 0, "Destroy the space");
+}
+
+void CheckAlignedExtentMapping() {
+    void* space = CreateSpace();
+    relocateFlexible = true;
+    bool zero = false;
+    bool committed = true;
+    Require(hooks->alloc(hooks, nullptr, Page, 2 * Page, &zero, &committed, 1) == nullptr,
+            "An aligned extent must reject a mapping that misses its reservation");
+    Require(unmapCalls == 3 && lastUnmap == MappingBase(), "Release both unsuitable mappings and the reservation");
+    Require(GetStats(space)[2] == 0, "An unsuitable extent must not be counted");
+    Require(sceJemspaceDestroy(space) == 0, "Destroy the space");
+}
+
+void CheckExtentPurge() {
+    void* space = CreateSpace();
+    bool zero = false;
+    bool committed = true;
+    void* extent = hooks->alloc(hooks, nullptr, Page, Page, &zero, &committed, 1);
+    Require(extent != nullptr, "The fake mapper supplies a committed extent");
+    const auto stats = GetStats(space);
+    const auto unmaps = unmapCalls;
+    if (hooks->purge_lazy) {
+        hooks->purge_lazy(hooks, extent, Page, 0, Page, 1);
+    }
+    if (hooks->purge_forced) {
+        hooks->purge_forced(hooks, extent, Page, 0, Page, 1);
+    }
+    Require(unmapCalls == unmaps && GetStats(space) == stats, "Purge must preserve extent ownership and accounting");
+    Require(!hooks->dalloc(hooks, extent, Page, true, 1), "Release the extent after purge");
+    Require(sceJemspaceDestroy(space) == 0, "Destroy the space");
+}
+
+}
+
+extern "C" {
+
+void* JemspaceMapPages_nid_no_patch(void* address, std::size_t bytes, std::size_t alignment, bool committed);
+
+void* APS5_VABI malloc_nid_postfix(std::size_t size) { return std::malloc(size); }
+void APS5_VABI free_nid_postfix(void* pointer) {
+    ++frees;
+    std::free(pointer);
+}
+
+int APS5_VABI sceKernelMunmap(std::uint64_t address, std::size_t) {
+    ++unmapCalls;
+    lastUnmap = reinterpret_cast<void*>(address);
+    return failUnmap ? -1 : 0;
+}
+
+int APS5_VABI sceKernelReserveVirtualRange(void** address, std::size_t, int, std::size_t) {
+    ++reservationCalls;
+    if (noReservation) {
+        *address = nullptr;
+    } else if (!*address) {
+        *address = MappingBase();
+    }
+    return 0;
+}
+
+std::int32_t APS5_VABI sceKernelMapNamedFlexibleMemory(void** address, std::size_t, int, int, const char*) {
+    ++mapCalls;
+    if (relocateFlexible) {
+        *address = MappingBase() + (*address ? 3 : 1) * Page;
+    } else if (!*address) {
+        *address = MappingBase();
+    }
+    return 0;
+}
+
+void* APS5_VABI mmap_nid_postfix(void* address, std::size_t, int, int, int, std::int64_t) {
+    ++mapCalls;
+    return relocateAnonymous ? MappingBase() + Page : address ? address : MappingBase();
+}
+
+int APS5_VABI madvise_nid_postfix(void*, std::size_t, int) { return 0; }
+int APS5_VABI sceKernelSetVirtualRangeName(const void*, std::uint64_t, const char*) { return 0; }
+
+int anyps5_jemspace_mallctl(const char* name, void* result, std::size_t*, void* input, std::size_t) {
+    if (std::strcmp(name, "arenas.create") == 0) {
+        hooks = *static_cast<extent_hooks_t**>(input);
+        *static_cast<unsigned*>(result) = 1;
+        return 0;
+    }
+    if (failDestroy) {
+        return EFAULT;
+    }
+    hooks = nullptr;
+    return 0;
+}
+
+void* anyps5_jemspace_mallocx(std::size_t, int) { std::abort(); }
+void* anyps5_jemspace_rallocx(void*, std::size_t, int) { std::abort(); }
+void anyps5_jemspace_free(void*) JEMALLOC_CXX_THROW { std::abort(); }
+std::size_t anyps5_jemspace_sallocx(const void*, int) { std::abort(); }
+void anyps5_jemspace_malloc_stats_print(void (*)(void*, const char*), void*, const char*) { std::abort(); }
+
+}
+
+namespace {
+
+void CheckFixedPageMapping() {
+    relocateAnonymous = true;
+    void* requested = MappingBase();
+    Require(JemspaceMapPages_nid_no_patch(requested, Page, Page, true) == nullptr,
+            "A relocated fixed mmap must fail");
+    Require(unmapCalls == 1 && lastUnmap == MappingBase() + Page, "Release the unexpected mapping");
+}
+
+void CheckMissingPageReservation() {
+    noReservation = true;
+    Require(JemspaceMapPages_nid_no_patch(nullptr, Page, 2 * Page, false) == nullptr,
+            "A missing aligned reservation must fail");
+    Require(mapCalls == 0 && unmapCalls == 0, "A missing reservation cannot be passed to mmap");
+}
+
+void CheckAlignedPageMapping() {
+    relocateAnonymous = true;
+    Require(JemspaceMapPages_nid_no_patch(nullptr, Page, 2 * Page, false) == nullptr,
+            "An aligned reservation must be replaced at its exact address");
+    Require(unmapCalls == 2 && lastUnmap == MappingBase(), "Release both unexpected mapping and unused reservation");
+}
+
+}
+
+int main(int argc, char** argv) {
+    Require(argc == 2, "Select a Jemspace fault check");
+    const std::string test = argv[1];
+    if (test == "destroy") CheckDestroyFailure();
+    else if (test == "unmap") CheckExtentUnmapFailure();
+    else if (test == "commit") CheckExtentCommitBudget();
+    else if (test == "purge") CheckExtentPurge();
+    else if (test == "fixed_page") CheckFixedPageMapping();
+    else if (test == "no_reservation") CheckMissingPageReservation();
+    else if (test == "aligned_page") CheckAlignedPageMapping();
+    else if (test == "aligned_extent") CheckAlignedExtentMapping();
+    else if (test == "cleanup") CheckExtentCleanupFailure();
+    else Require(false, "Unknown Jemspace fault check");
+}
+
+#else
 
 void* APS5_VABI HostAllocate(std::size_t size) { return std::malloc(size); }
 void APS5_VABI HostFree(void* pointer) { std::free(pointer); }
@@ -378,3 +614,5 @@ int main() {
     CheckPosixMemalignThrowReleases();
 #endif
 }
+
+#endif

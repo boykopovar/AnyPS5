@@ -9,6 +9,8 @@
 #include FT_CID_H
 #include FT_SIZES_H
 #include FT_MODULE_H
+#include FT_PARAMETER_TAGS_H
+#include <freetype/ftgxval.h>
 
 #include <algorithm>
 #include <bit>
@@ -232,6 +234,38 @@ int APS5_VABI FT_Done_FreeType_nid_postfix(GuestLibrary* library) {
     return error;
 }
 
+extern const FT_Module_Class gxv_module_class;
+
+int APS5_VABI FreeTypeClassicKernValidate_nid_no_patch(GuestFaceRec* face, std::uint32_t validationFlags, const std::uint8_t** ckernTable) {
+    const GuestFace* owner = FaceOf(face);
+    if (!owner || !ckernTable) return FT_ClassicKern_Validate(owner ? owner->host : nullptr, validationFlags, nullptr);
+#ifndef ANYPS5_FREETYPE_SYSTEM_DEPS
+    if (owner->library && owner->library->host && FT_Get_Module(owner->library->host, "gxvalid") == nullptr) {
+        static_cast<void>(FT_Add_Module(owner->library->host, &gxv_module_class));
+    }
+#endif
+    FT_Bytes table = nullptr;
+    const FT_Error error = FT_ClassicKern_Validate(owner->host, validationFlags, &table);
+    if (!CopyGuestOut(ckernTable, &table, sizeof(table))) {
+        if (table) FT_ClassicKern_Free(owner->host, table);
+        return FT_Err_Invalid_Argument;
+    }
+    return error;
+}
+
+void APS5_VABI FreeTypeClassicKernFree_nid_no_patch(GuestFaceRec* face, const std::uint8_t* table) {
+    const GuestFace* owner = FaceOf(face);
+    FT_ClassicKern_Free(owner ? owner->host : nullptr, reinterpret_cast<FT_Bytes>(table));
+}
+
+int APS5_VABI FT_ClassicKern_Validate_nid_postfix(GuestFaceRec* face, std::uint32_t validationFlags, const std::uint8_t** ckernTable) {
+    return FreeTypeClassicKernValidate_nid_no_patch(face, validationFlags, ckernTable);
+}
+
+void APS5_VABI FT_ClassicKern_Free_nid_postfix(GuestFaceRec* face, const std::uint8_t* table) {
+    FreeTypeClassicKernFree_nid_no_patch(face, table);
+}
+
 int APS5_VABI FT_Select_Size_nid_postfix(GuestFaceRec* face, std::int32_t strikeIndex) {
     GuestFace* owner = FaceOf(face);
     const FT_Error error = FT_Select_Size(owner ? owner->host : nullptr, strikeIndex);
@@ -276,8 +310,24 @@ int APS5_VABI FT_Open_Face_nid_postfix(GuestLibrary* library, const GuestOpenArg
     if (!CopyGuestIn(&guestArgs, args, sizeof(guestArgs))) GuestFault_nid_no_patch("FT_Open_Face");
     args = &guestArgs;
     if ((args->flags & FT_OPEN_MEMORY) && (args->flags & FT_OPEN_PATHNAME)) return FT_Err_Invalid_Argument;
-    if (args->flags & (FT_OPEN_DRIVER | FT_OPEN_PARAMS)) {
-        throw std::runtime_error("FT_Open_Face: opening with a driver or parameters is not implemented");
+    if (args->flags & FT_OPEN_DRIVER) {
+        NotImplemented_nid_no_patch(__func__);
+    }
+    std::vector<FT_Parameter> parameters;
+    if (args->flags & FT_OPEN_PARAMS) {
+        const auto address = reinterpret_cast<std::uintptr_t>(args->params);
+        if (args->num_params < 0 || (args->num_params > 0 && !address)) return FT_Err_Invalid_Argument;
+        const auto count = static_cast<std::uintptr_t>(args->num_params);
+        if (count > (std::numeric_limits<std::uintptr_t>::max() - address) / sizeof(GuestParameter)) return FT_Err_Invalid_Argument;
+        for (std::uintptr_t i = 0; i < count; ++i) {
+            GuestParameter parameter{};
+            const auto* entry = reinterpret_cast<const void*>(address + i * sizeof(GuestParameter));
+            if (!CopyGuestIn(&parameter, entry, sizeof(parameter))) return FT_Err_Invalid_Argument;
+            if (parameter.tag != FT_PARAM_TAG_IGNORE_TYPOGRAPHIC_FAMILY && parameter.tag != FT_PARAM_TAG_IGNORE_TYPOGRAPHIC_SUBFAMILY) {
+                NotImplemented_nid_no_patch(__func__);
+            }
+            parameters.push_back({static_cast<FT_ULong>(parameter.tag), nullptr});
+        }
     }
     auto face = std::make_unique<GuestFace>();
     FT_Open_Args native{};
@@ -311,6 +361,11 @@ int APS5_VABI FT_Open_Face_nid_postfix(GuestLibrary* library, const GuestOpenArg
         native.flags = FT_OPEN_MEMORY;
         native.memory_base = face->bytes.data();
         native.memory_size = static_cast<FT_Long>(face->bytes.size());
+    }
+    if (args->flags & FT_OPEN_PARAMS) {
+        native.flags |= FT_OPEN_PARAMS;
+        native.num_params = args->num_params;
+        native.params = parameters.data();
     }
     FT_Face host = nullptr;
     const FT_Error error = FT_Open_Face(library->host, &native, static_cast<FT_Long>(OpenFaceIndex(faceIndex)), aface ? &host : nullptr);
@@ -565,6 +620,17 @@ void APS5_VABI FT_GlyphSlot_Embolden_nid_postfix(GuestGlyphSlotRec* slot) {
     if (owner) WriteBackOutline(*owner);
     FT_GlyphSlot_Embolden(owner ? owner->host->glyph : nullptr);
     if (owner) SyncSlot(*owner);
+}
+
+FT_GlyphSlot FreeTypeGlyphSlotHost_nid_no_patch(GuestGlyphSlotRec* slot) {
+    GuestFace* owner = FaceOf(slot);
+    if (!owner) return nullptr;
+    WriteBackOutline(*owner);
+    return owner->host->glyph;
+}
+
+void FreeTypeSyncGlyphSlot_nid_no_patch(GuestGlyphSlotRec* slot) {
+    if (GuestFace* owner = FaceOf(slot)) SyncSlot(*owner);
 }
 
 int APS5_VABI FT_Select_Charmap_nid_postfix(GuestFaceRec* face, std::int32_t encoding) {

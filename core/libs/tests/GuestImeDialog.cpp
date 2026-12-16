@@ -29,6 +29,7 @@ constexpr int ErrorNotInUse = static_cast<int>(0x80bc0107u);
 constexpr int ErrorInvalidMaxTextLength = static_cast<int>(0x80bc0016u);
 constexpr int ErrorInvalidInputTextBuffer = static_cast<int>(0x80bc0017u);
 constexpr int ErrorInvalidAddress = static_cast<int>(0x80bc0031u);
+constexpr int ErrorInternal = static_cast<int>(0x80bc00ffu);
 
 void Require(bool value) { if (!value) std::abort(); }
 
@@ -392,6 +393,22 @@ int main() {
         Require(sceImeDialogTerm() == 0);
         Require(sceImeDialogGetStatus() == StatusNone);
     }
+    errno = 71;
+    Require(sceImeDialogForTestFunction() == ErrorInternal);
+    Require(errno == 71);
+    Require(sceImeDialogGetStatus() == StatusNone);
+    Open(param);
+    errno = 71;
+    Require(sceImeDialogForTestFunction() == ErrorInternal);
+    Require(errno == 71);
+    Require(sceImeDialogGetStatus() == StatusRunning);
+    Require(sceImeDialogAbort() == 0);
+    errno = 71;
+    Require(sceImeDialogForTestFunction() == ErrorInternal);
+    Require(errno == 71);
+    Require(sceImeDialogGetStatus() == StatusFinished);
+    Require(EndStatus() == EndStatusAborted);
+    Close();
     GuestArena::GuestArenaSetHostReadHook_nid_no_patch(nullptr);
     GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
 }
