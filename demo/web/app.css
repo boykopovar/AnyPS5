@@ -65,3 +65,5 @@ progress{height:8px;border-radius:6px}
 .done h3::before{content:"✓";margin-inline-end:10px}
 @media(max-width:790px){.settings{grid-template-columns:1fr}.advanced{margin-inline:16px}.panel-heading{flex-wrap:wrap;gap:4px 12px}.drop h3{font-size:19px}.action-row .button{width:100%}.action-row>p{margin:0}}
 .converter:has(#done:not([hidden])) :is(.settings,.advanced,.options,.action-row){display:none}
+
+#locale{width:auto;max-width:100%;padding-block:6px;min-height:36px}

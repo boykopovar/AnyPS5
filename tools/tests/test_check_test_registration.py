@@ -139,6 +139,110 @@ class CheckTestRegistrationTests(unittest.TestCase):
             "        run: python3 tools/test_disabled.py\n"
         )
         self.assertEqual(list(check_test_registration.workflow_run_lines(content)), ["python3 tools/test_truthy.py"])
+    def test_unittest_classes_reads_local_test_methods(self):
+        suites = self._classes(
+            "import unittest\n"
+            "class Sample(unittest.TestCase):\n"
+            "    def test_one(self):\n        pass\n"
+            "    def helper(self):\n        pass\n"
+            "class Helper:\n"
+            "    def test_thing(self):\n        pass\n"
+        )
+        self.assertEqual(suites, {"Sample": {"test_one"}})
+
+    def test_unittest_classes_collects_methods_from_a_local_base(self):
+        suites = self._classes(
+            "import unittest\n"
+            "class Base(unittest.TestCase):\n"
+            "    def test_shared(self):\n        pass\n"
+            "class Derived(Base):\n"
+            "    def test_own(self):\n        pass\n"
+        )
+        self.assertEqual(suites["Base"], {"test_shared"})
+        self.assertEqual(suites["Derived"], {"test_shared", "test_own"})
+
+    def test_unittest_classes_reports_an_imported_base_as_unresolved(self):
+        suites = self._classes(
+            "from helpers import SharedTestCase\n"
+            "class Sample(SharedTestCase):\n"
+            "    def test_one(self):\n        pass\n"
+        )
+        self.assertEqual(suites, {"Sample": None})
+
+    def test_unittest_classes_accepts_only_known_class_decorators(self):
+        self.assertEqual(self._classes(
+            "import unittest\n"
+            "def enrich(cls):\n    return cls\n"
+            "@enrich\n"
+            "class Sample(unittest.TestCase):\n"
+            "    def test_one(self):\n        pass\n"
+        ), {"Sample": None})
+        self.assertEqual(self._classes(
+            "import unittest\n"
+            "@unittest.skip('later')\n"
+            "class Sample(unittest.TestCase):\n"
+            "    def test_one(self):\n        pass\n"
+        ), {"Sample": {"test_one"}})
+
+    def test_unittest_classes_resolves_metaclass_type_only_when_it_is_the_builtin(self):
+        self.assertEqual(self._classes(
+            "import unittest\n"
+            "class Sample(unittest.TestCase, metaclass=type):\n"
+            "    def test_one(self):\n        pass\n"
+        ), {"Sample": {"test_one"}})
+        self.assertEqual(self._classes(
+            "import unittest\n"
+            "def build():\n    return object\n"
+            "type = build()\n"
+            "class Sample(unittest.TestCase, metaclass=type):\n"
+            "    def test_one(self):\n        pass\n"
+        ), {"Sample": None})
+
+    def test_unittest_classes_treats_a_base_init_subclass_as_unresolved(self):
+        self.assertEqual(self._classes(
+            "import unittest\n"
+            "class Sample(unittest.TestCase):\n"
+            "    def __init_subclass__(cls):\n        pass\n"
+            "    def test_one(self):\n        pass\n"
+        ), {"Sample": {"test_one"}})
+        inherited = self._classes(
+            "import unittest\n"
+            "class Base(unittest.TestCase):\n"
+            "    def __init_subclass__(cls):\n        pass\n"
+            "    def test_shared(self):\n        pass\n"
+            "class Derived(Base):\n"
+            "    def test_own(self):\n        pass\n"
+        )
+        self.assertEqual(inherited["Base"], {"test_shared"})
+        self.assertIsNone(inherited["Derived"])
+
+    def test_unittest_classes_omits_a_class_without_test_methods(self):
+        suites = self._classes(
+            "import unittest\n"
+            "class Sample(unittest.TestCase):\n"
+            "    def helper(self):\n        pass\n"
+        )
+        self.assertEqual(suites, {})
+
+    def test_unrun_scripts_match_a_whole_path_and_a_trailing_suffix_only(self):
+        files = ["tools/tests/test_a.py", "tools/tests/helper.py", "core/libs/tests/GuestThing.cpp"]
+        scripts, unrun = check_test_registration._unrun_scripts_from(files, ["test_a.py"])
+        self.assertEqual(scripts, ["tools/tests/test_a.py"])
+        self.assertEqual(unrun, [])
+        self.assertEqual(check_test_registration._unrun_scripts_from(files, ["tools/tests/test_a.py"])[1], [])
+        self.assertEqual(check_test_registration._unrun_scripts_from(files, [])[1], ["tools/tests/test_a.py"])
+        self.assertEqual(check_test_registration._unrun_scripts_from(files, ["other/tests/test_a.py"])[1],
+                         ["tools/tests/test_a.py"])
+        boundary = ["tools/tests/test_a.py", "tools/mytests/test_a.py"]
+        self.assertEqual(check_test_registration._unrun_scripts_from(boundary, ["tests/test_a.py"])[1],
+                         ["tools/mytests/test_a.py"])
+
+    def _classes(self, source):
+        import tempfile
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "test_sample.py"
+            path.write_text(source, encoding="utf-8")
+            return check_test_registration.unittest_classes(path)
 
 
 if __name__ == "__main__":
