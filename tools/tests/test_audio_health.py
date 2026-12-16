@@ -30,6 +30,20 @@ class AudioTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             subject.telemetry([second, first])
 
+    def test_callback_limits(self):
+        row = dict(time_ms=0, rate=48000, frames=480, queued_frames=0)
+        info = subject.telemetry(iter([
+            dict(row, audio_pts_ms=0, video_pts_ms=5),
+            dict(row, audio_pts_ms=3, video_pts_ms=1),
+            row]))
+        self.assertEqual(info["peak_abs_av_ms"], 5)
+        self.assertEqual(info["last_av_ms"], 2)
+        for rows in ([dict(row, time_ms=-1e308), dict(row, time_ms=1e308)],
+                     [dict(row, audio_pts_ms=-1e308, video_pts_ms=1e308)],
+                     [dict(row, rate=1, queued_frames=10**305)] * 2):
+            with self.subTest(rows=rows), self.assertRaises(ValueError):
+                subject.telemetry(rows)
+
     def test_unknown(self):
         self.assertIsNone(subject.telemetry([])["mean_queue_ms"])
         self.assertEqual(subject.analyze_audio(["noise"])["decoders"], {})

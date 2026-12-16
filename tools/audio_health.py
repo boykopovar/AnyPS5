@@ -20,7 +20,7 @@ def telemetry(rows):
     longest = 0
     late = 0
     frames = depth = count = 0
-    drift = []
+    last_av = peak_av = None
     flags = Counter()
     for row in rows:
         for key in ("rate", "frames", "queued_frames", "first_sample"):
@@ -39,6 +39,8 @@ def telemetry(rows):
                 flags[key] += row[key]
         if previous is not None:
             gap = row["time_ms"] - previous["time_ms"]
+            if not math.isfinite(gap):
+                raise ValueError("invalid callback gap")
             if gap < 0:
                 raise ValueError("callbacks out of order")
             longest = max(longest, gap)
@@ -48,14 +50,19 @@ def telemetry(rows):
                 flags["skipped_indices"] += max(delta, 0)
                 flags["backward_indices"] += max(-delta, 0)
         if "audio_pts_ms" in row and "video_pts_ms" in row:
-            drift.append(row["audio_pts_ms"] - row["video_pts_ms"])
+            last_av = row["audio_pts_ms"] - row["video_pts_ms"]
+            if not math.isfinite(last_av):
+                raise ValueError("invalid A/V difference")
+            peak_av = abs(last_av) if peak_av is None else max(peak_av, abs(last_av))
         depth += row["queued_frames"] * 1000 / row["rate"]
+        if not math.isfinite(depth):
+            raise ValueError("invalid accumulated queue depth")
         frames += row["frames"]
         count += 1
         previous = row
     return dict(callbacks=count, frames=frames, observed=flags, mean_queue_ms=depth / count if count else None,
                 longest_gap_ms=longest if count > 1 else None, gaps_over_period=late,
-                last_av_ms=drift[-1] if drift else None, peak_abs_av_ms=max(map(abs, drift), default=None))
+                last_av_ms=last_av, peak_abs_av_ms=peak_av)
 
 
 def analyze_audio(lines):
