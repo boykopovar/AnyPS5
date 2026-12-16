@@ -28,6 +28,7 @@ static const SharedExport SharedExports[] = {
     {"OBJ_create", "VvDiRHz3WQk"},
     {"OBJ_cleanup", "ufDDnJvofro"},
     {"CONF_modules_load_file", "88QdTuQS0oc"},
+    {"X509_print_ex", "CSQDgq2Ziug"},
 };
 
 static bool EndsWith(const char* value, const char* suffix) {

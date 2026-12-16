@@ -1163,5 +1163,6 @@ int APS5_VABI LibreSslConfModulesLoadFile_nid_no_patch(
     const char* filename, const char* appname, std::uint64_t flags,
     int (APS5_VABI* createOid)(const char* oid, const char* shortName, const char* longName),
     void (APS5_VABI* cleanupOid)(void));
+int APS5_VABI LibreSslX509PrintEx_nid_no_patch(LibreSsl::Bio* bio, const LibreSslX509* certificate, std::uint64_t nameFlags, std::uint64_t certFlags, int firstModuleLocalNid);
 
 }

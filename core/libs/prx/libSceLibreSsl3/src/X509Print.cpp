@@ -272,3 +272,9 @@ extern "C" int APS5_VABI X509_print_nid_postfix(LibreSsl::Bio* bio, const LibreS
     if (!PrintSignatureAlgorithm(bio, fields.sigAlg, fields.signature)) return 0;
     return 1;
 }
+
+extern "C" int APS5_VABI X509_print_ex_nid_disambig1_nid_postfix(LibreSsl::Bio* bio,
+    const LibreSsl3Certificate* certificate, std::uint64_t nameFlags, std::uint64_t certFlags) {
+    return LibreSslX509PrintEx_nid_no_patch(
+        bio, reinterpret_cast<const LibreSslX509*>(certificate), nameFlags, certFlags, LibreSsl3::ObjectCount);
+}
