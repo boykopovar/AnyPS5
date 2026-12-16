@@ -1,6 +1,7 @@
 #ifndef CORE_LIBS_PRX_LIBSCEAGCDRIVER_GRAPHICS_INCLUDE_TEXTURESERVICE_HPP
 #define CORE_LIBS_PRX_LIBSCEAGCDRIVER_GRAPHICS_INCLUDE_TEXTURESERVICE_HPP
 
+#include "prx/libSceAgcDriver/Execution/include/PushChannel.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/BindlessTable.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DeviceImageKeys.hpp"
 #include "BindlessImageAbi.hpp"
@@ -52,6 +53,8 @@ struct BindlessPrepared {
     std::uint64_t address = 0;
     std::uint64_t bytes = 0;
     std::uint64_t generation = 0;
+    std::uint64_t inputAddress = 0;
+    std::uint64_t inputBytes = 0;
     std::shared_ptr<void> state;
 };
 
@@ -66,7 +69,10 @@ struct BindlessResolution {
     std::uint64_t bytes = 0;
     std::uint64_t generation = 0;
     bool perUse = false;
+    bool converted = false;
     bool dcc = false;
+    std::uint64_t inputAddress = 0;
+    std::uint64_t inputBytes = 0;
     const void* follows = nullptr;
 };
 
@@ -82,37 +88,16 @@ public:
     }
 };
 
-class BindlessMemory {
+class BindlessMemory : public PushPages {
 public:
-    virtual ~BindlessMemory() = default;
     virtual bool Read(std::uint64_t address, std::span<std::uint32_t> words) = 0;
-    virtual std::uint64_t Collect(std::uint64_t address, std::size_t bytes) = 0;
-    virtual bool Unchanged(std::uint64_t address, std::size_t bytes, std::uint64_t generation) = 0;
     virtual std::uint64_t MappingSerial() = 0;
     virtual bool Mapped(std::uint64_t address, std::size_t bytes) = 0;
-    virtual std::size_t Arm(std::uint64_t address, std::size_t bytes) {
-        static_cast<void>(address);
-        static_cast<void>(bytes);
-        return 0;
-    }
-    virtual bool Armed(std::uint64_t address, std::size_t bytes) {
-        static_cast<void>(address);
-        static_cast<void>(bytes);
-        return false;
-    }
-    virtual bool Watched(std::uint64_t address, std::size_t bytes) {
-        static_cast<void>(address);
-        static_cast<void>(bytes);
-        return false;
-    }
 };
-
-enum class HeapNotice : std::uint32_t { Title, Host, Cpu, Driver, Device, Release, Mapping, Shared, Count };
 
 class TextureService {
 public:
     static constexpr std::uint64_t PageBytes = 4096u;
-    static constexpr std::uint64_t NoticeBlockBytes = 65536u;
     static constexpr std::size_t MaxRejectionDetails = 64u;
 
     struct Options {
@@ -183,13 +168,14 @@ public:
         std::uint64_t earlyUsed = 0;
         std::uint64_t earlyDropped = 0;
         std::uint64_t followEntries = 0;
+        std::uint64_t convertedEntries = 0;
         std::uint64_t snapshotEntries = 0;
         std::uint64_t sweptEntries = 0;
         std::uint64_t oldEntries = 0;
         std::uint64_t oldPerUse = 0;
         std::uint64_t oldShared = 0;
         std::uint64_t oldOther = 0;
-        std::array<std::uint64_t, static_cast<std::size_t>(HeapNotice::Count)> notices{};
+        PushSubscription::Counts notices{};
         std::uint64_t noticesDirtied = 0;
         std::uint64_t noticesFollowed = 0;
         std::uint64_t dirtyBlocks = 0;
@@ -213,22 +199,10 @@ public:
     TextureService& operator=(const TextureService&) = delete;
 
     static Options OptionsFromEnvironment(std::uint64_t defaultBudgetBytes);
-    static void PushNotice(std::uint64_t begin, std::uint64_t end, HeapNotice kind, const void* image = nullptr);
-    static void NoteDeviceWrite(std::uint64_t begin, std::uint64_t end, const void* image, HeapNotice kind = HeapNotice::Device);
     static std::uint64_t ReprovedTotal();
-    static const TextureService* NoticeOwner();
     void ReleaseNotices();
+    bool Subscribed() const;
     bool LateBinding() const { return options.lateBinding; }
-    class StoreBack {
-    public:
-        explicit StoreBack(const void* image);
-        ~StoreBack();
-        StoreBack(const StoreBack&) = delete;
-        StoreBack& operator=(const StoreBack&) = delete;
-
-    private:
-        const void* previous;
-    };
 
     BindlessTable& Table() { return table; }
     const BindlessTable& Table() const { return table; }
@@ -275,7 +249,7 @@ private:
         std::vector<DeviceImageKeys::Key> perUse;
         std::uint64_t perUseEpoch = ~std::uint64_t{0};
     };
-    enum class Binding : std::uint8_t { Old, Follows, Snapshot };
+    enum class Binding : std::uint8_t { Old, Follows, Snapshot, Converted };
     struct Entry {
         DeviceImageValue value;
         BindlessResolution resolution;
@@ -334,7 +308,8 @@ private:
     void countBinding(const Entry& entry, bool add);
     void rebind(const DeviceImageKeys::Key& key, Entry& entry);
     void drainNotices();
-    void applyNotice(std::uint64_t begin, std::uint64_t end, HeapNotice kind, const void* image);
+    void applyNotice(std::uint64_t begin, std::uint64_t end, PushNotice kind, const void* image);
+    PushSubscription::Counts noticeCounts() const;
     void reproveDirty(Recorder& recorder, Lock& lock);
     void sweep(Lock& lock);
     void hostBytes(Counts& counts) const;
@@ -380,10 +355,9 @@ private:
     std::uint64_t earlyMapping = 0;
     bool stopping = false;
     bool takingMisses = false;
-    std::unordered_map<std::uint64_t, std::vector<const DeviceImageKeys::Key*>> byBlock;
+    std::unique_ptr<PushSubscription> notices;
+    PushBlockIndex<DeviceImageKeys::Key> byBlock;
     std::vector<DeviceImageKeys::Key> dirtyKeys;
-    std::multimap<std::uint64_t, std::uint64_t> sweptSet;
-    std::uint64_t lastSweepBumps = ~std::uint64_t{0};
     std::uint64_t lateLineAt = 0;
     Counts lateReported;
     std::array<std::uint64_t, 5> trapReported{};

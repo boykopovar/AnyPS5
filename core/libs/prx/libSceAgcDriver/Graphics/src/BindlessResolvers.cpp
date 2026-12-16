@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Graphics/include/BindlessResolvers.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/DccMetadata.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestSamplerResource.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestTextureResource.hpp"
@@ -8,8 +9,6 @@
 #include "prx/libSceAgcDriver/Graphics/include/TextureFormat.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureService.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureTiling.hpp"
-#include "prx/libc/include/GuestArena.hpp"
-#include "prx/libc/include/GuestWriteWatch.hpp"
 #include "Optimization/DescriptorBindingBuilder.hpp"
 #include "Optimization/ResourceMaterializer.hpp"
 #include "BindlessImageAbi.hpp"
@@ -74,11 +73,11 @@ bool GuestBindlessMemory::Read(std::uint64_t address, std::span<std::uint32_t> w
 }
 
 std::uint64_t GuestBindlessMemory::Collect(std::uint64_t address, std::size_t bytes) {
-    return GuestMemory::CollectWrites(address, bytes);
+    return pages.Collect(address, bytes);
 }
 
 bool GuestBindlessMemory::Unchanged(std::uint64_t address, std::size_t bytes, std::uint64_t generation) {
-    return generation != 0 && GuestMemory::UnchangedSince(address, bytes, generation);
+    return pages.Unchanged(address, bytes, generation);
 }
 
 std::uint64_t GuestBindlessMemory::MappingSerial() {
@@ -90,26 +89,15 @@ bool GuestBindlessMemory::Mapped(std::uint64_t address, std::size_t bytes) {
 }
 
 std::size_t GuestBindlessMemory::Arm(std::uint64_t address, std::size_t bytes) {
-    return GuestWriteWatch::GuestWriteWatchArmWrites_nid_postfix(static_cast<std::uintptr_t>(address), bytes);
+    return pages.Arm(address, bytes);
 }
 
 bool GuestBindlessMemory::Armed(std::uint64_t address, std::size_t bytes) {
-    if (GuestWriteWatch::GuestWriteWatchWritesArmed_nid_postfix(static_cast<std::uintptr_t>(address), bytes)) return true;
-#ifdef _WIN32
-    return GuestArena::GuestArenaSharedWritesArmed_nid_no_patch(static_cast<std::uintptr_t>(address), bytes);
-#else
-    return false;
-#endif
+    return pages.Armed(address, bytes);
 }
 
 bool GuestBindlessMemory::Watched(std::uint64_t address, std::size_t bytes) {
-#ifdef _WIN32
-    return GuestMemory::Watched(address, bytes);
-#else
-    static_cast<void>(address);
-    static_cast<void>(bytes);
-    return false;
-#endif
+    return pages.Watched(address, bytes);
 }
 
 DriverBindlessResolver::DriverBindlessResolver(const Context& context, InterfaceLookup lookup) : context(context), lookup(lookup != nullptr ? std::move(lookup) : InterfaceLookup(&ShaderRecompiler::ResourceMaterializer::FindBindlessInterface)) {
@@ -183,6 +171,10 @@ BindlessPrepared DriverBindlessResolver::Prepare(const DeviceImageKeys::Key& key
     }
     prepared.address = address;
     prepared.bytes = state->guestBytes;
+    if (state->resource.dccAddress != 0u) {
+        prepared.inputAddress = state->resource.dccAddress;
+        prepared.inputBytes = DccKeyBytes(state->guestBytes);
+    }
     prepared.generation = GuestMemory::CollectWrites(address, static_cast<std::size_t>(state->guestBytes));
     prepared.state = std::move(state);
     return prepared;
@@ -203,7 +195,10 @@ BindlessResolution DriverBindlessResolver::Commit(const BindlessPrepared& prepar
     resolution.bytes = prepared.bytes;
     resolution.generation = prepared.generation;
     resolution.dcc = state->resource.dccAddress != 0u;
+    resolution.inputAddress = prepared.inputAddress;
+    resolution.inputBytes = prepared.inputBytes;
     resolution.perUse = texture->IsDepthCopy() || texture->RefreshedPerUse() || resolution.dcc;
+    resolution.converted = resolution.perUse && !texture->RefreshedPerUse();
     resolution.follows = texture->ViewsStorageImage() && !resolution.perUse ? static_cast<const void*>(texture->StorageSource()) : nullptr;
     if (state->samplerClass != Heap::NoSamplerClass) {
         const bool table = state->samplerClass == Heap::TableSamplerClass;

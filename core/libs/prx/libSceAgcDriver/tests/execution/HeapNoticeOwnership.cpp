@@ -15,7 +15,6 @@ void Require(bool condition, const std::string& message) {
 }
 
 int main() {
-    using AgcDriver::Graphics::TextureService;
     try {
         auto first = OpenVulkanTestDevice();
         if (!first) return VulkanTestSkipped;
@@ -24,19 +23,21 @@ int main() {
             std::cout << "heap notice ownership: skipped, the bindless heap or late binding is off\n";
             return VulkanTestSkipped;
         }
-        Require(TextureService::NoticeOwner() == firstService, "the first device's texture service does not own the write notices");
+        Require(firstService->Subscribed(), "the first device's texture service does not take the write notices");
         Require(firstService->WorkerRunning(), "the first device's texture service has no worker to stop");
         {
             std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
             first->PrepareForReplacement();
         }
-        Require(TextureService::NoticeOwner() == nullptr, "a device prepared for replacement kept the write notices");
+        Require(!firstService->Subscribed(), "a device prepared for replacement kept the write notices");
         Require(!firstService->WorkerRunning(), "a device prepared for replacement kept its texture service's worker, which would commit into the replacement's recorder");
         auto second = OpenVulkanTestDevice();
         Require(second != nullptr && second->BindlessService() != nullptr, "the replacement device has no texture service");
-        Require(TextureService::NoticeOwner() == second->BindlessService(), "the replacement device's texture service did not take the write notices over");
+        Require(second->BindlessService()->Subscribed(), "the replacement device's texture service did not take the write notices");
+        const auto live = AgcDriver::PushChannel::Subscriptions();
         first.reset();
-        Require(TextureService::NoticeOwner() == second->BindlessService(), "tearing down the replaced device took the write notices from the replacement");
+        Require(second->BindlessService()->Subscribed(), "tearing down the replaced device took the write notices from the replacement");
+        Require(AgcDriver::PushChannel::Subscriptions() == live, "tearing down the replaced device changed the live push channel subscriptions");
         std::cout << "heap notice ownership tests passed\n";
         return 0;
     } catch (const std::exception& error) {

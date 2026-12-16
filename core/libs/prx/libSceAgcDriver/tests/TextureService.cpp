@@ -521,7 +521,7 @@ public:
             std::lock_guard lock(mutex);
             for (auto page = address / TextureService::PageBytes; page <= (address + words.size() * 4u - 1u) / TextureService::PageBytes; ++page) fired = armed.erase(page) != 0u || fired;
         }
-        if (fired) TextureService::PushNotice(address & ~(TextureService::PageBytes - 1u), (address + words.size() * 4u + TextureService::PageBytes - 1u) & ~(TextureService::PageBytes - 1u), AgcDriver::Graphics::HeapNotice::Title);
+        if (fired) AgcDriver::PushChannel::Notify(address & ~(TextureService::PageBytes - 1u), (address + words.size() * 4u + TextureService::PageBytes - 1u) & ~(TextureService::PageBytes - 1u), AgcDriver::PushNotice::Title);
         std::memcpy(reinterpret_cast<void*>(address), words.data(), words.size() * 4u);
         return fired;
     }
@@ -589,6 +589,10 @@ public:
         prepared.bytes = TextureService::PageBytes;
         if (!memory.Mapped(prepared.address, static_cast<std::size_t>(prepared.bytes))) throw std::runtime_error("AGC graphics: the test surface is not mapped");
         prepared.generation = memory.Collect(prepared.address, static_cast<std::size_t>(prepared.bytes));
+        if (const auto input = inputs.find(image); input != inputs.end()) {
+            prepared.inputAddress = input->second;
+            prepared.inputBytes = TextureService::PageBytes;
+        }
         prepared.state = std::make_shared<std::uint32_t>(image);
         return prepared;
     }
@@ -606,7 +610,10 @@ public:
         resolution.bytes = prepared.bytes;
         resolution.generation = prepared.generation;
         resolution.dcc = dcc.contains(image);
-        resolution.perUse = resolution.dcc;
+        resolution.perUse = resolution.dcc || converted.contains(image);
+        resolution.converted = converted.contains(image);
+        resolution.inputAddress = prepared.inputAddress;
+        resolution.inputBytes = prepared.inputBytes;
         if (follows.contains(image)) resolution.follows = owners[image].get();
         return resolution;
     }
@@ -627,6 +634,8 @@ public:
     std::set<std::uint32_t> throwing;
     std::set<std::uint32_t> dcc;
     std::set<std::uint32_t> follows;
+    std::set<std::uint32_t> converted;
+    std::map<std::uint32_t, std::uint64_t> inputs;
     const void* Owner(std::uint32_t image) const { return owners[image].get(); }
 
 private:
@@ -1746,7 +1755,7 @@ void lateBindingTests(const Device& device) {
     const auto writeCommits = fixture.resolver->commits.load();
     service.Serve(served, recorder);
     const auto afterWrite = service.Totals();
-    Require(afterWrite.notices[static_cast<std::size_t>(AgcDriver::Graphics::HeapNotice::Title)] - beforeWrite.notices[static_cast<std::size_t>(AgcDriver::Graphics::HeapNotice::Title)] == 1u, "the title write's notice was not drained once");
+    Require(afterWrite.notices[static_cast<std::size_t>(AgcDriver::PushNotice::Title)] - beforeWrite.notices[static_cast<std::size_t>(AgcDriver::PushNotice::Title)] == 1u, "the title write's notice was not drained once");
     Require(afterWrite.reproved - beforeWrite.reproved == perImage && afterWrite.noticesDirtied - beforeWrite.noticesDirtied == perImage, "the title write did not re-prove exactly the entries over its surface: " + std::to_string(afterWrite.reproved - beforeWrite.reproved));
     Require(fixture.resolver->commits.load() - writeCommits == 2u * perImage, "the title write re-resolved entries beyond its surface and the per-use ones");
     Require(fixture.memory->Armed(fixture.resolver->Surface(image), TextureService::PageBytes), "a re-proved entry did not arm its surface again");
@@ -1786,16 +1795,16 @@ void lateBindingTests(const Device& device) {
     Require(service.Totals().reproved == afterRetry.reproved, "a serve after the retried re-proves re-proved entries again");
 
     const auto beforeFollow = service.Totals();
-    TextureService::NoteDeviceWrite(fixture.resolver->Surface(40u), fixture.resolver->Surface(40u) + TextureService::PageBytes, fixture.resolver->Owner(40u));
-    TextureService::NoteDeviceWrite(fixture.resolver->Surface(41u), fixture.resolver->Surface(41u) + TextureService::PageBytes, fixture.resolver->Owner(42u));
-    TextureService::NoteDeviceWrite(fixture.resolver->Surface(50u), fixture.resolver->Surface(50u) + TextureService::PageBytes, fixture.resolver->Owner(50u));
+    AgcDriver::PushChannel::NoteProducerWrite(fixture.resolver->Surface(40u), fixture.resolver->Surface(40u) + TextureService::PageBytes, fixture.resolver->Owner(40u));
+    AgcDriver::PushChannel::NoteProducerWrite(fixture.resolver->Surface(41u), fixture.resolver->Surface(41u) + TextureService::PageBytes, fixture.resolver->Owner(42u));
+    AgcDriver::PushChannel::NoteProducerWrite(fixture.resolver->Surface(50u), fixture.resolver->Surface(50u) + TextureService::PageBytes, fixture.resolver->Owner(50u));
     service.Serve(served, recorder);
     const auto afterFollow = service.Totals();
     Require(afterFollow.noticesFollowed - beforeFollow.noticesFollowed == perImage, "a GPU write into the image an entry views was not followed without a re-prove");
     Require(afterFollow.reproved - beforeFollow.reproved == 2u * perImage, "a GPU write into another image, or over a snapshot entry, did not re-prove the entries over it: " + std::to_string(afterFollow.reproved - beforeFollow.reproved));
 
     const auto beforeStray = service.Totals();
-    TextureService::PushNotice(fixture.resolver->Surface(DistinctImages) + 4u * TextureService::NoticeBlockBytes, fixture.resolver->Surface(DistinctImages) + 5u * TextureService::NoticeBlockBytes, AgcDriver::Graphics::HeapNotice::Title);
+    AgcDriver::PushChannel::Notify(fixture.resolver->Surface(DistinctImages) + 4u * AgcDriver::PushSubscription::BlockBytes, fixture.resolver->Surface(DistinctImages) + 5u * AgcDriver::PushSubscription::BlockBytes, AgcDriver::PushNotice::Title);
     service.Serve(served, recorder);
     const auto afterStray = service.Totals();
     Require(afterStray.reproved == beforeStray.reproved && afterStray.noticesDirtied == beforeStray.noticesDirtied, "a notice for memory no entry holds re-proved an entry");
@@ -1807,10 +1816,10 @@ void lateBindingTests(const Device& device) {
     Require(service.Find(evicted).has_value(), "a rewritten record's new key was not resolved");
 
     std::uint32_t burstImage = 120u;
-    while (fixture.resolver->Surface(burstImage) / TextureService::NoticeBlockBytes != fixture.resolver->Surface(burstImage + 1u) / TextureService::NoticeBlockBytes) ++burstImage;
+    while (fixture.resolver->Surface(burstImage) / AgcDriver::PushSubscription::BlockBytes != fixture.resolver->Surface(burstImage + 1u) / AgcDriver::PushSubscription::BlockBytes) ++burstImage;
     const auto beforeBurst = service.Totals();
     fixture.memory->Touch(fixture.resolver->Surface(burstImage), 16u);
-    for (std::size_t notice = 0; notice < 200000u; ++notice) TextureService::PushNotice(fixture.resolver->Surface(burstImage), fixture.resolver->Surface(burstImage) + 16u, AgcDriver::Graphics::HeapNotice::Cpu);
+    for (std::size_t notice = 0; notice < 200000u; ++notice) AgcDriver::PushChannel::Notify(fixture.resolver->Surface(burstImage), fixture.resolver->Surface(burstImage) + 16u, AgcDriver::PushNotice::Cpu);
     service.Serve(served, recorder);
     const auto afterBurst = service.Totals();
     Require(afterBurst.dirtyBlocks - beforeBurst.dirtyBlocks == 1u, "a burst of notices over one block was not coalesced into one dirty block");
@@ -1819,17 +1828,17 @@ void lateBindingTests(const Device& device) {
 
     const auto beforeStore = service.Totals();
     {
-        const TextureService::StoreBack storing(fixture.resolver->Owner(40u));
-        TextureService::PushNotice(fixture.resolver->Surface(40u), fixture.resolver->Surface(40u) + TextureService::PageBytes, AgcDriver::Graphics::HeapNotice::Driver);
+        const AgcDriver::PushChannel::StoreBack storing(fixture.resolver->Owner(40u));
+        AgcDriver::PushChannel::Notify(fixture.resolver->Surface(40u), fixture.resolver->Surface(40u) + TextureService::PageBytes, AgcDriver::PushNotice::Driver);
     }
     service.Serve(served, recorder);
     const auto afterStore = service.Totals();
     Require(afterStore.reproved == beforeStore.reproved && afterStore.noticesFollowed - beforeStore.noticesFollowed == perImage, "a driver store-back of the image an entry views re-proved the entry");
-    const auto driverNotices = [](const TextureService::Counts& totals) { return totals.notices[static_cast<std::size_t>(AgcDriver::Graphics::HeapNotice::Driver)]; };
-    const auto deviceNotices = [](const TextureService::Counts& totals) { return totals.notices[static_cast<std::size_t>(AgcDriver::Graphics::HeapNotice::Device)]; };
+    const auto driverNotices = [](const TextureService::Counts& totals) { return totals.notices[static_cast<std::size_t>(AgcDriver::PushNotice::Driver)]; };
+    const auto deviceNotices = [](const TextureService::Counts& totals) { return totals.notices[static_cast<std::size_t>(AgcDriver::PushNotice::Device)]; };
     Require(driverNotices(afterStore) - driverNotices(beforeStore) == 1u && deviceNotices(afterStore) == deviceNotices(beforeStore), "a driver store-back notice was not counted as a driver notice");
     fixture.memory->Touch(fixture.resolver->Surface(40u), 16u);
-    TextureService::PushNotice(fixture.resolver->Surface(40u), fixture.resolver->Surface(40u) + TextureService::PageBytes, AgcDriver::Graphics::HeapNotice::Driver);
+    AgcDriver::PushChannel::Notify(fixture.resolver->Surface(40u), fixture.resolver->Surface(40u) + TextureService::PageBytes, AgcDriver::PushNotice::Driver);
     service.Serve(served, recorder);
     Require(service.Totals().reproved - afterStore.reproved == perImage, "a driver store outside a store-back did not re-prove the entries over it");
 
@@ -1845,6 +1854,49 @@ void lateBindingTests(const Device& device) {
     }
     Require(service.Totals().unwaitedPresents == 1u, "a late-binding present was not counted as unwaited");
     std::cout << "late binding: entries armed before their resolve, a quiet serve checks only the per-use entries, a title write re-proves only its surface, a GPU write into the viewed image is followed, a stray notice is ignored, a burst over one block is coalesced, a store-back of the viewed image is followed\n";
+}
+
+void lateBindingConvertedTests(const Device& device) {
+    Fixture fixture(device);
+    Recorder recorder(fixture.context, device.Timeline());
+    recorder.Activate();
+    TextureService::Options options;
+    options.worker = false;
+    options.lateBinding = true;
+    std::vector<std::byte> keyMemory(2u * TextureService::PageBytes, std::byte{0});
+    const auto keys = (reinterpret_cast<std::uint64_t>(keyMemory.data()) + TextureService::PageBytes - 1u) & ~(TextureService::PageBytes - 1u);
+    const auto image = 5u;
+    fixture.resolver->converted = {image};
+    fixture.resolver->inputs = {{image, keys}};
+    TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    const std::array<std::uint64_t, 1> served{service.Register(fixture.Registration())};
+    service.Serve(served, recorder);
+    const auto perImage = Fixture::Records / DistinctImages;
+    const auto primed = service.Totals();
+    Require(primed.convertedEntries == perImage && primed.oldPerUse == 0u, "entries whose conversion is recorded at the source write were not classified as converted: " + std::to_string(primed.convertedEntries));
+    Require(fixture.memory->Armed(keys, TextureService::PageBytes), "a converted entry's input range was not armed before its resolve");
+    const auto quiet = service.Totals();
+    service.Serve(served, recorder);
+    const auto afterQuiet = service.Totals();
+    Require(afterQuiet.refreshed == quiet.refreshed && afterQuiet.reproved == quiet.reproved, "a serve with no notices re-ran the conversion of a converted entry");
+    std::array<std::uint32_t, 4> words{1u, 2u, 3u, 4u};
+    Require(fixture.memory->TitleWrite(keys + 64u, words), "a title write to a converted entry's input range did not fire");
+    service.Serve(served, recorder);
+    const auto afterInput = service.Totals();
+    Require(afterInput.reproved - afterQuiet.reproved == perImage, "a title write to a converted entry's input range did not re-run its conversion: " + std::to_string(afterInput.reproved - afterQuiet.reproved));
+    Require(fixture.memory->Armed(keys, TextureService::PageBytes), "a re-run conversion did not arm its input range again");
+    AgcDriver::PushChannel::NoteProducerWrite(fixture.resolver->Surface(image), fixture.resolver->Surface(image) + TextureService::PageBytes, fixture.resolver->Owner(image));
+    service.Serve(served, recorder);
+    const auto afterSource = service.Totals();
+    Require(afterSource.reproved - afterInput.reproved == perImage && afterSource.noticesFollowed == afterInput.noticesFollowed, "a GPU write into a converted entry's source did not re-run its conversion");
+    service.Serve(served, recorder);
+    Require(service.Totals().reproved == afterSource.reproved, "a serve after a re-run conversion ran it again");
+    fixture.Dispatch(recorder, 0u);
+    Advance(recorder);
+    recorder.Sync();
+    Require(fixture.Check("late binding, converted", [](std::uint32_t) { return true; }) == 0u, "the heap read a wrong texture through converted entries");
+    std::cout << "late binding, converted entries: armed with their inputs, not re-run by a quiet serve, re-run by a write to their input or their source\n";
 }
 
 void lateBindingOldTests(const Device& device) {
@@ -1886,7 +1938,7 @@ void lateBindingSweptTests(const Device& device) {
     const auto afterSweep = sweeping.Totals();
     Require(afterSweep.sweeps - beforeSweep.sweeps == 1u && afterSweep.oldChecked == beforeSweep.oldChecked && afterSweep.reproved == beforeSweep.reproved, "two quiet serves after one ordering point did not sweep exactly once: " + std::to_string(afterSweep.sweeps - beforeSweep.sweeps));
     swept.memory->Touch(swept.resolver->Surface(3u), 64u);
-    TextureService::PushNotice(swept.resolver->Surface(3u), swept.resolver->Surface(3u) + 64u, AgcDriver::Graphics::HeapNotice::Cpu);
+    AgcDriver::PushChannel::Notify(swept.resolver->Surface(3u), swept.resolver->Surface(3u) + 64u, AgcDriver::PushNotice::Cpu);
     sweeping.Serve(sweptServed, third);
     Require(sweeping.Totals().reproved - afterSweep.reproved == Fixture::Records / DistinctImages, "a collect stamp over a swept surface did not re-prove its entries");
     std::cout << "late binding: write-watched entries that could not be armed are swept once per serve and re-proved on a stamp notice\n";
@@ -1905,19 +1957,19 @@ void lateBindingHandOverTests(const Device& device) {
         std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
         retired->Serve(retiredServed, *retiredRecorder);
     }
-    Require(TextureService::NoticeOwner() == retired.get(), "a late-binding service that served entries does not own the write notices");
-    bool refused = false;
-    try {
+    Require(retired->Subscribed(), "a late-binding service that served entries does not take the write notices");
+    const auto liveBefore = AgcDriver::PushChannel::Subscriptions();
+    {
         TextureService second(*retiredFixture->table, retiredFixture->resolver, retiredFixture->memory, options);
-    } catch (const std::exception&) {
-        refused = true;
+        Require(second.Subscribed() && retired->Subscribed(), "a second live late-binding service did not take the write notices alongside the first");
+        Require(AgcDriver::PushChannel::Subscriptions() == liveBefore + 1u, "a second live late-binding service did not add a push channel subscription");
     }
-    Require(refused, "a second live late-binding service was accepted while the first still owns the notices");
+    Require(AgcDriver::PushChannel::Subscriptions() == liveBefore, "tearing down the second service left its push channel subscription");
     {
         std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
         retired->ReleaseNotices();
     }
-    Require(TextureService::NoticeOwner() == nullptr, "releasing the notices left an owner");
+    Require(!retired->Subscribed() && AgcDriver::PushChannel::Subscriptions() == liveBefore - 1u, "releasing the notices left the service subscribed");
     std::array<std::uint32_t, 4> texels{5u, 6u, 7u, 8u};
     static_cast<void>(retiredFixture->memory->TitleWrite(retiredFixture->resolver->Surface(3u), texels));
 
@@ -1925,7 +1977,7 @@ void lateBindingHandOverTests(const Device& device) {
     Recorder recorder(fixture.context, device.Timeline());
     recorder.Activate();
     TextureService current(*fixture.table, fixture.resolver, fixture.memory, options);
-    Require(TextureService::NoticeOwner() == &current, "the replacement service did not take the write notices over");
+    Require(current.Subscribed(), "the replacement service did not take the write notices");
     std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
     const std::array<std::uint64_t, 1> served{current.Register(fixture.Registration(0u, 256u))};
     current.Serve(served, recorder);
@@ -1938,7 +1990,7 @@ void lateBindingHandOverTests(const Device& device) {
     Require(current.Totals().reproved - beforeWrite.reproved == 1u, "the replacement service did not re-prove the one entry over the written surface: " + std::to_string(current.Totals().reproved - beforeWrite.reproved));
     gpu.unlock();
     retired.reset();
-    Require(TextureService::NoticeOwner() == &current, "tearing down the retired service took the notices from the replacement");
+    Require(current.Subscribed(), "tearing down the retired service took the notices from the replacement");
     gpu.lock();
     const auto afterTeardown = current.Totals();
     Require(fixture.memory->TitleWrite(fixture.resolver->Surface(9u), texels), "a title write after the retired service's teardown did not fire");
@@ -2017,6 +2069,7 @@ int main(int argc, char** argv) {
         }
         if (mode == "--late-binding") {
             lateBindingTests(*device);
+            lateBindingConvertedTests(*device);
             lateBindingOldTests(*device);
             lateBindingSweptTests(*device);
             lateBindingHandOverTests(*device);

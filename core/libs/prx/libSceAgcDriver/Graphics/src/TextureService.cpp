@@ -30,146 +30,7 @@ namespace Heap = ShaderRecompiler::BindlessImageAbi;
 
 std::atomic<std::uint64_t> oldPathNanoseconds{0};
 
-constexpr std::uint64_t RegionShift = 40u;
-constexpr std::size_t NoticeRegions = 128u;
-constexpr std::uint64_t RegionBlocks = (std::uint64_t{1} << RegionShift) / TextureService::NoticeBlockBytes;
-constexpr std::uint64_t RegionWords = RegionBlocks / 64u;
-constexpr std::uint64_t SummaryWords = RegionWords / 64u;
-constexpr std::uint64_t TopWords = SummaryWords / 64u;
-
-struct NoticeRegion {
-    std::atomic<std::uint64_t> held[RegionWords];
-    std::atomic<std::uint64_t> dirty[RegionWords];
-    std::atomic<std::uint64_t> summary[SummaryWords];
-    std::atomic<std::uint64_t> top[TopWords];
-};
-
-std::atomic<NoticeRegion*> noticeRegions[NoticeRegions];
-std::atomic<std::uint64_t> dirtyRegions[NoticeRegions / 64u];
-std::atomic<std::uint64_t> noticeCounts[static_cast<std::size_t>(HeapNotice::Count)];
-std::atomic<bool> noticesRegistered{false};
-std::atomic<const TextureService*> noticeOwner{nullptr};
-
-struct DeviceNotice {
-    std::uint64_t begin = 0;
-    std::uint64_t end = 0;
-    const void* image = nullptr;
-    auto operator<=>(const DeviceNotice&) const = default;
-};
-
-std::mutex deviceNoticeMutex;
-std::set<DeviceNotice> deviceNotices;
-thread_local const void* storingImage = nullptr;
-
-NoticeRegion* RegionAt(std::uint64_t region) {
-    return region < NoticeRegions ? noticeRegions[region].load(std::memory_order_acquire) : nullptr;
-}
-
-template <typename Visit>
-void ForRegionWords(std::uint64_t begin, std::uint64_t end, Visit&& visit) {
-    if (end <= begin) return;
-    const auto firstBlock = begin / TextureService::NoticeBlockBytes;
-    const auto lastBlock = (end - 1u) / TextureService::NoticeBlockBytes;
-    for (auto block = firstBlock; block <= lastBlock;) {
-        const auto region = block / RegionBlocks;
-        const auto regionEnd = std::min(lastBlock, (region + 1u) * RegionBlocks - 1u);
-        auto* held = RegionAt(region);
-        if (held != nullptr) {
-            const auto first = block % RegionBlocks;
-            const auto last = regionEnd % RegionBlocks;
-            for (auto word = first / 64u; word <= last / 64u; ++word) {
-                auto mask = ~std::uint64_t{0};
-                if (word == first / 64u) mask &= ~std::uint64_t{0} << (first % 64u);
-                if (word == last / 64u) mask &= ~std::uint64_t{0} >> (63u - last % 64u);
-                if (!visit(region, *held, word, mask)) return;
-            }
-        }
-        block = regionEnd + 1u;
-    }
-}
-
-bool HeldRange(std::uint64_t begin, std::uint64_t end) {
-    bool held = false;
-    ForRegionWords(begin, end, [&](std::uint64_t, NoticeRegion& region, std::uint64_t word, std::uint64_t mask) {
-        held = (region.held[word].load(std::memory_order_relaxed) & mask) != 0u;
-        return !held;
-    });
-    return held;
-}
-
-void HoldRange(std::uint64_t begin, std::uint64_t end) {
-    if (end <= begin) return;
-    for (auto region = begin >> RegionShift; region <= (end - 1u) >> RegionShift && region < NoticeRegions; ++region) {
-        if (noticeRegions[region].load(std::memory_order_acquire) != nullptr) continue;
-        auto* fresh = new NoticeRegion();
-        NoticeRegion* expected = nullptr;
-        if (!noticeRegions[region].compare_exchange_strong(expected, fresh, std::memory_order_acq_rel)) delete fresh;
-    }
-    Require((end - 1u) >> RegionShift < NoticeRegions, "a bindless heap entry lies above the 128 TiB the write notices cover");
-    ForRegionWords(begin, end, [&](std::uint64_t, NoticeRegion& region, std::uint64_t word, std::uint64_t mask) {
-        region.held[word].fetch_or(mask, std::memory_order_relaxed);
-        return true;
-    });
-}
-
-bool MarkDirty(std::uint64_t begin, std::uint64_t end) {
-    bool marked = false;
-    ForRegionWords(begin, end, [&](std::uint64_t index, NoticeRegion& region, std::uint64_t word, std::uint64_t mask) {
-        const auto bits = region.held[word].load(std::memory_order_relaxed) & mask;
-        if (bits == 0u) return true;
-        region.dirty[word].fetch_or(bits, std::memory_order_acq_rel);
-        region.summary[word / 64u].fetch_or(std::uint64_t{1} << (word % 64u), std::memory_order_acq_rel);
-        region.top[word / 4096u].fetch_or(std::uint64_t{1} << ((word / 64u) % 64u), std::memory_order_acq_rel);
-        dirtyRegions[index / 64u].fetch_or(std::uint64_t{1} << (index % 64u), std::memory_order_acq_rel);
-        marked = true;
-        return true;
-    });
-    return marked;
-}
-
-template <typename Visit>
-void TakeDirtyBlocks(Visit&& visit) {
-    for (std::size_t group = 0; group < NoticeRegions / 64u; ++group) {
-        for (auto regions = dirtyRegions[group].exchange(0u, std::memory_order_acq_rel); regions != 0u; regions &= regions - 1u) {
-            const auto index = group * 64u + static_cast<std::size_t>(std::countr_zero(regions));
-            auto* region = RegionAt(index);
-            if (region == nullptr) continue;
-            for (std::uint64_t topWord = 0; topWord < TopWords; ++topWord) {
-                for (auto tops = region->top[topWord].exchange(0u, std::memory_order_acq_rel); tops != 0u; tops &= tops - 1u) {
-                    const auto summaryWord = topWord * 64u + static_cast<std::uint64_t>(std::countr_zero(tops));
-                    for (auto words = region->summary[summaryWord].exchange(0u, std::memory_order_acq_rel); words != 0u; words &= words - 1u) {
-                        const auto word = summaryWord * 64u + static_cast<std::uint64_t>(std::countr_zero(words));
-                        for (auto blocks = region->dirty[word].exchange(0u, std::memory_order_acq_rel); blocks != 0u; blocks &= blocks - 1u) visit(static_cast<std::uint64_t>(index) * RegionBlocks + word * 64u + static_cast<std::uint64_t>(std::countr_zero(blocks)));
-                    }
-                }
-            }
-        }
-    }
-}
-
 std::atomic<std::uint64_t> reprovedTotal{0};
-
-void TrapSink(std::uintptr_t begin, std::uintptr_t end, unsigned reason) {
-    if (!noticesRegistered.load(std::memory_order_acquire)) return;
-    const auto kind = storingImage != nullptr ? HeapNotice::Driver : reason == GuestWriteWatch::GuestWriteTrapHost ? HeapNotice::Host : HeapNotice::Title;
-    if (MarkDirty(begin, end)) noticeCounts[static_cast<std::size_t>(kind)].fetch_add(1u, std::memory_order_relaxed);
-}
-
-void SharedSink(std::uintptr_t begin, std::uintptr_t end) {
-    if (!noticesRegistered.load(std::memory_order_acquire)) return;
-    if (MarkDirty(begin, end)) noticeCounts[static_cast<std::size_t>(HeapNotice::Shared)].fetch_add(1u, std::memory_order_relaxed);
-}
-
-void StampSink(std::uint64_t address, std::uint64_t bytes, GuestMemory::WriteBumpSource source) {
-    using Source = GuestMemory::WriteBumpSource;
-    switch (source) {
-        case Source::Pending: return;
-        case Source::Cpu: TextureService::PushNotice(address, address + bytes, HeapNotice::Cpu); return;
-        case Source::Driver: TextureService::PushNotice(address, address + bytes, HeapNotice::Driver); return;
-        case Source::Release: TextureService::PushNotice(address, address + bytes, HeapNotice::Release); return;
-        default: TextureService::PushNotice(address, address + bytes, HeapNotice::Mapping); return;
-    }
-}
 
 bool LateBindingRequested() {
     static const bool requested = std::getenv("APS5_NO_HEAP_LATE_BINDING") == nullptr;
@@ -205,7 +66,7 @@ double Milliseconds(std::uint64_t nanoseconds) {
     return static_cast<double>(nanoseconds) / 1.0e6;
 }
 
-constexpr std::array<const char*, static_cast<std::size_t>(HeapNotice::Count)> NoticeKindNames{"title", "host", "cpu", "driver", "device", "release", "mapping", "shared"};
+constexpr std::array<const char*, static_cast<std::size_t>(PushNotice::Count)> NoticeKindNames{"title", "host", "cpu", "driver", "device", "release", "mapping", "shared"};
 
 constexpr std::array<const char*, static_cast<std::size_t>(BindlessRefusalKind::Count)> RefusalKindNames{"storage", "msaa", "compare", "unmapped", "no-mode", "sampler", "interface", "other"};
 
@@ -238,6 +99,10 @@ std::string NormalizedReason(std::string_view reason) {
         normalized += reason[index++];
     }
     return normalized;
+}
+
+bool RefreshedEachServe(const BindlessResolution& resolution) {
+    return resolution.perUse && !resolution.converted;
 }
 
 bool KeyMatchesUse(const DeviceImageKeys::Key& key, const BindlessUse& use) {
@@ -323,33 +188,8 @@ TextureService::Options TextureService::OptionsFromEnvironment(std::uint64_t def
     return options;
 }
 
-void TextureService::PushNotice(std::uint64_t begin, std::uint64_t end, HeapNotice kind, const void* image) {
-    if (!noticesRegistered.load(std::memory_order_acquire)) return;
-    if (kind == HeapNotice::Driver && storingImage != nullptr) image = storingImage;
-    if ((kind == HeapNotice::Device || kind == HeapNotice::Driver) && image != nullptr) {
-        NoteDeviceWrite(begin, end, image, kind);
-        return;
-    }
-    if (MarkDirty(begin, end)) noticeCounts[static_cast<std::size_t>(kind)].fetch_add(1u, std::memory_order_relaxed);
-}
-
 std::uint64_t TextureService::ReprovedTotal() {
     return reprovedTotal.load(std::memory_order_relaxed);
-}
-
-void TextureService::NoteDeviceWrite(std::uint64_t begin, std::uint64_t end, const void* image, HeapNotice kind) {
-    if (!noticesRegistered.load(std::memory_order_acquire) || !HeldRange(begin, end)) return;
-    noticeCounts[static_cast<std::size_t>(kind)].fetch_add(1u, std::memory_order_relaxed);
-    std::lock_guard lock(deviceNoticeMutex);
-    deviceNotices.insert(DeviceNotice{begin, end, image});
-}
-
-TextureService::StoreBack::StoreBack(const void* image) : previous(storingImage) {
-    storingImage = image;
-}
-
-TextureService::StoreBack::~StoreBack() {
-    storingImage = previous;
 }
 
 TextureService::TextureService(BindlessTable& table, std::shared_ptr<BindlessResolver> resolver, std::shared_ptr<BindlessMemory> memory, Options options) : table(table), resolver(std::move(resolver)), memory(std::move(memory)), options(options) {
@@ -357,19 +197,7 @@ TextureService::TextureService(BindlessTable& table, std::shared_ptr<BindlessRes
     mappingSerial = this->memory->MappingSerial();
     budgetBytes = this->options.budgetBytes;
     if (this->options.lateBinding) {
-        GuestMemory::SetWriteNoticeListener(&StampSink);
-        GuestWriteWatch::GuestWriteWatchSetWriteTrapSink_nid_postfix(&TrapSink);
-#ifdef _WIN32
-        GuestArena::GuestArenaSetSharedWriteNotice_nid_no_patch(&SharedSink);
-#endif
-        const TextureService* expected = nullptr;
-        Require(noticeOwner.compare_exchange_strong(expected, this, std::memory_order_acq_rel), "only one late-binding texture service may run at a time: write notices go to one owner");
-        noticesRegistered.store(true, std::memory_order_release);
-        TakeDirtyBlocks([](std::uint64_t) {});
-        {
-            std::lock_guard lock(deviceNoticeMutex);
-            deviceNotices.clear();
-        }
+        notices = std::make_unique<PushSubscription>();
         lateLineAt = static_cast<std::uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
     }
     if (!options.worker) return;
@@ -750,7 +578,7 @@ void TextureService::place(const DeviceImageKeys::Key& key, BindlessResolution r
             pinnedBytes += resolution.bytes;
         }
     }
-    const bool perUse = resolution.perUse;
+    const bool perUse = RefreshedEachServe(resolution);
     bool swept = false;
     const auto binding = classify(resolution, swept);
     const auto placed = entries.insert_or_assign(key, Entry{value, std::move(resolution), lastUsed, frame, binding, swept, false}).first;
@@ -797,7 +625,10 @@ void TextureService::replace(const DeviceImageKeys::Key& key, Recorder& recorder
     BindlessResolution fresh;
     std::string refusal = prepared.refusal;
     const bool permanent = prepared.permanent;
-    if (refusal.empty() && !prepared.settled.has_value()) armFor(prepared.address, prepared.bytes);
+    if (refusal.empty() && !prepared.settled.has_value()) {
+        armFor(prepared.address, prepared.bytes);
+        armFor(prepared.inputAddress, prepared.inputBytes);
+    }
     if (refusal.empty()) {
         try {
             fresh = settle(prepared);
@@ -820,10 +651,16 @@ void TextureService::replace(const DeviceImageKeys::Key& key, Recorder& recorder
         auto& kept = found->second.resolution;
         kept.generation = fresh.generation;
         kept.perUse = fresh.perUse;
+        kept.converted = fresh.converted;
         kept.dcc = fresh.dcc;
         kept.follows = fresh.follows;
-        if (!kept.perUse && perUseKeys.erase(key) != 0u) ++perUseEpoch;
-        else if (kept.perUse && perUseKeys.insert(key).second) ++perUseEpoch;
+        const bool refreshed = RefreshedEachServe(kept);
+        unindex(found->first, found->second);
+        kept.inputAddress = fresh.inputAddress;
+        kept.inputBytes = fresh.inputBytes;
+        index(found->first, found->second);
+        if (!refreshed && perUseKeys.erase(key) != 0u) ++perUseEpoch;
+        else if (refreshed && perUseKeys.insert(key).second) ++perUseEpoch;
         rebind(found->first, found->second);
         return;
     }
@@ -873,7 +710,7 @@ void TextureService::replace(const DeviceImageKeys::Key& key, Recorder& recorder
     unindex(found->first, found->second);
     countBinding(found->second, false);
     auto old = std::move(found->second.resolution);
-    const bool perUse = fresh.perUse;
+    const bool perUse = RefreshedEachServe(fresh);
     bool swept = false;
     const auto binding = classify(fresh, swept);
     found->second = Entry{value, std::move(fresh), lastUsed, found->second.createdFrame, binding, swept, false};
@@ -897,7 +734,10 @@ void TextureService::commitPrepared(std::vector<BindlessPrepared>& prepared, Rec
             lock.unlock();
             BindlessResolution resolution;
             std::string refusal = item.refusal;
-            if (refusal.empty() && !item.settled.has_value()) armFor(item.address, item.bytes);
+            if (refusal.empty() && !item.settled.has_value()) {
+                armFor(item.address, item.bytes);
+                armFor(item.inputAddress, item.inputBytes);
+            }
             if (refusal.empty()) {
                 try {
                     resolution = settle(item);
@@ -1458,22 +1298,27 @@ void TextureService::AfterPresentWait(Recorder& recorder, std::uint64_t waitedNa
 
 TextureService::Binding TextureService::classify(const BindlessResolution& resolution, bool& swept) {
     swept = false;
-    if (!options.lateBinding || resolution.owner == nullptr || resolution.bytes == 0u || resolution.perUse) return Binding::Old;
-    const auto binding = resolution.follows != nullptr ? Binding::Follows : Binding::Snapshot;
-    if (memory->Armed(resolution.address, static_cast<std::size_t>(resolution.bytes))) return binding;
-    if (memory->Watched(resolution.address, static_cast<std::size_t>(resolution.bytes))) {
-        swept = true;
-        return binding;
+    if (notices == nullptr || resolution.owner == nullptr || resolution.bytes == 0u || RefreshedEachServe(resolution)) return Binding::Old;
+    const auto binding = resolution.converted ? Binding::Converted : resolution.follows != nullptr ? Binding::Follows : Binding::Snapshot;
+    const auto covered = [&](std::uint64_t address, std::uint64_t bytes) {
+        if (bytes == 0u) return true;
+        switch (notices->Cover(*memory, address, address + bytes)) {
+            case PushCoverage::Trapped: return true;
+            case PushCoverage::Swept: swept = true; return true;
+            default: return false;
+        }
+    };
+    if (!covered(resolution.address, resolution.bytes) || !covered(resolution.inputAddress, resolution.inputBytes)) {
+        swept = false;
+        return Binding::Old;
     }
-    return Binding::Old;
+    return binding;
 }
 
 void TextureService::armFor(std::uint64_t address, std::uint64_t bytes) {
-    if (!options.lateBinding || bytes == 0u) return;
-    HoldRange(address, address + bytes);
-    if (options.sweepWatched && memory->Watched(address, static_cast<std::size_t>(bytes))) return;
+    if (notices == nullptr || bytes == 0u) return;
     const auto started = std::chrono::steady_clock::now();
-    const auto pages = memory->Arm(address, static_cast<std::size_t>(bytes));
+    const auto pages = notices->HoldAndArm(*memory, address, address + bytes, options.sweepWatched);
     const auto elapsed = Elapsed(started);
     std::lock_guard lock(mutex);
     if (pages != 0u) ++totals.armed;
@@ -1481,32 +1326,26 @@ void TextureService::armFor(std::uint64_t address, std::uint64_t bytes) {
 }
 
 void TextureService::index(const DeviceImageKeys::Key& key, const Entry& entry) {
-    if (entry.binding == Binding::Old) return;
-    const auto& resolution = entry.resolution;
-    HoldRange(resolution.address, resolution.address + resolution.bytes);
-    const auto first = resolution.address / NoticeBlockBytes;
-    const auto last = (resolution.address + resolution.bytes - 1u) / NoticeBlockBytes;
-    for (auto block = first; block <= last; ++block) byBlock[block].push_back(&key);
-    if (entry.swept) sweptSet.emplace(resolution.address, resolution.address + resolution.bytes);
+    if (entry.binding == Binding::Old || notices == nullptr) return;
+    const auto add = [&](std::uint64_t begin, std::uint64_t bytes) {
+        if (bytes == 0u) return;
+        notices->Hold(begin, begin + bytes);
+        byBlock.Add(begin, begin + bytes, &key);
+        if (entry.swept) notices->AddSwept(begin, begin + bytes);
+    };
+    add(entry.resolution.address, entry.resolution.bytes);
+    add(entry.resolution.inputAddress, entry.resolution.inputBytes);
 }
 
 void TextureService::unindex(const DeviceImageKeys::Key& key, const Entry& entry) {
     if (entry.binding == Binding::Old) return;
-    const auto& resolution = entry.resolution;
-    const auto first = resolution.address / NoticeBlockBytes;
-    const auto last = (resolution.address + resolution.bytes - 1u) / NoticeBlockBytes;
-    for (auto block = first; block <= last; ++block) {
-        const auto found = byBlock.find(block);
-        if (found == byBlock.end()) continue;
-        std::erase(found->second, &key);
-        if (found->second.empty()) byBlock.erase(found);
-    }
-    if (!entry.swept) return;
-    for (auto [it, stop] = sweptSet.equal_range(resolution.address); it != stop; ++it) {
-        if (it->second != resolution.address + resolution.bytes) continue;
-        sweptSet.erase(it);
-        break;
-    }
+    const auto remove = [&](std::uint64_t begin, std::uint64_t bytes) {
+        if (bytes == 0u) return;
+        byBlock.Remove(begin, begin + bytes, &key);
+        if (entry.swept && notices != nullptr) notices->RemoveSwept(begin, begin + bytes);
+    };
+    remove(entry.resolution.address, entry.resolution.bytes);
+    remove(entry.resolution.inputAddress, entry.resolution.inputBytes);
 }
 
 void TextureService::countBinding(const Entry& entry, bool add) {
@@ -1520,11 +1359,12 @@ void TextureService::countBinding(const Entry& entry, bool add) {
 #else
         const bool shared = false;
 #endif
-        auto* reason = resolution.perUse ? &totals.oldPerUse : shared ? &totals.oldShared : &totals.oldOther;
+        auto* reason = RefreshedEachServe(resolution) ? &totals.oldPerUse : shared ? &totals.oldShared : &totals.oldOther;
         *reason = add ? *reason + 1u : *reason - std::min<std::uint64_t>(*reason, 1u);
     }
     if (entry.binding == Binding::Follows) counter = &totals.followEntries;
     else if (entry.binding == Binding::Snapshot) counter = &totals.snapshotEntries;
+    else if (entry.binding == Binding::Converted) counter = &totals.convertedEntries;
     *counter = add ? *counter + 1u : *counter - std::min<std::uint64_t>(*counter, 1u);
     if (entry.binding != Binding::Old && entry.swept) totals.sweptEntries = add ? totals.sweptEntries + 1u : totals.sweptEntries - std::min<std::uint64_t>(totals.sweptEntries, 1u);
 }
@@ -1543,75 +1383,60 @@ void TextureService::rebind(const DeviceImageKeys::Key& key, Entry& entry) {
     if (wasOld != (binding == Binding::Old)) ++surfaceEpoch;
 }
 
-void TextureService::applyNotice(std::uint64_t begin, std::uint64_t end, HeapNotice kind, const void* image) {
-    if (end <= begin) return;
-    const auto first = begin / NoticeBlockBytes;
-    const auto last = (end - 1u) / NoticeBlockBytes;
-    const auto visit = [&](const std::vector<const DeviceImageKeys::Key*>& keys) {
-        for (const auto* key : keys) {
-            auto found = entries.find(*key);
-            if (found == entries.end() || found->second.dirty) continue;
-            const auto& resolution = found->second.resolution;
-            if (resolution.address >= end || begin >= resolution.address + resolution.bytes) continue;
-            if (kind == HeapNotice::Device && image != nullptr && resolution.follows == image) {
-                ++totals.noticesFollowed;
-                continue;
-            }
-            found->second.dirty = true;
-            dirtyKeys.push_back(*key);
-            ++totals.noticesDirtied;
+void TextureService::applyNotice(std::uint64_t begin, std::uint64_t end, PushNotice kind, const void* image) {
+    byBlock.ForRange(begin, end, [&](const DeviceImageKeys::Key& key) {
+        auto found = entries.find(key);
+        if (found == entries.end() || found->second.dirty) return;
+        const auto& resolution = found->second.resolution;
+        const bool surface = resolution.address < end && begin < resolution.address + resolution.bytes;
+        const bool input = resolution.inputBytes != 0u && resolution.inputAddress < end && begin < resolution.inputAddress + resolution.inputBytes;
+        if (!surface && !input) return;
+        if (kind == PushNotice::Device && image != nullptr && resolution.follows == image) {
+            ++totals.noticesFollowed;
+            return;
         }
-    };
-    if (last - first >= byBlock.size()) {
-        for (const auto& [block, keys] : byBlock) {
-            if (block >= first && block <= last) visit(keys);
-        }
-        return;
-    }
-    for (auto block = first; block <= last; ++block) {
-        if (const auto found = byBlock.find(block); found != byBlock.end()) visit(found->second);
-    }
+        found->second.dirty = true;
+        dirtyKeys.push_back(key);
+        ++totals.noticesDirtied;
+    });
 }
 
 void TextureService::ReleaseNotices() {
-    if (noticeOwner.load(std::memory_order_acquire) != this) return;
-    noticesRegistered.store(false, std::memory_order_release);
-    const TextureService* expected = this;
-    noticeOwner.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel);
+    if (notices != nullptr) notices->Leave();
 }
 
-const TextureService* TextureService::NoticeOwner() {
-    return noticeOwner.load(std::memory_order_acquire);
+bool TextureService::Subscribed() const {
+    return notices != nullptr && notices->Live();
+}
+
+PushSubscription::Counts TextureService::noticeCounts() const {
+    return notices != nullptr ? notices->Notices() : PushSubscription::Counts{};
 }
 
 void TextureService::drainNotices() {
-    if (noticeOwner.load(std::memory_order_acquire) != this) return;
-    std::set<DeviceNotice> devices;
-    {
-        std::lock_guard lock(deviceNoticeMutex);
-        devices.swap(deviceNotices);
-    }
-    for (const auto& notice : devices) applyNotice(notice.begin, notice.end, HeapNotice::Device, notice.image);
-    std::vector<std::uint64_t> blocks;
-    TakeDirtyBlocks([&](std::uint64_t block) { blocks.push_back(block); });
+    if (notices == nullptr || !notices->Live()) return;
+    for (const auto& write : notices->TakeProducerWrites()) applyNotice(write.begin, write.end, PushNotice::Device, write.producer);
+    const auto blocks = notices->TakeDirtyBlocks();
     totals.dirtyBlocks += blocks.size();
     for (const auto block : blocks) {
-        const auto found = byBlock.find(block);
-        if (found == byBlock.end()) continue;
-        memory->Collect(block * NoticeBlockBytes, static_cast<std::size_t>(NoticeBlockBytes));
-        for (const auto* key : found->second) {
-            auto entry = entries.find(*key);
-            if (entry == entries.end() || entry->second.dirty) continue;
+        bool collected = false;
+        byBlock.ForBlock(block, [&](const DeviceImageKeys::Key& key) {
+            if (!collected) {
+                memory->Collect(block * PushSubscription::BlockBytes, static_cast<std::size_t>(PushSubscription::BlockBytes));
+                collected = true;
+            }
+            auto entry = entries.find(key);
+            if (entry == entries.end() || entry->second.dirty) return;
             const auto& resolution = entry->second.resolution;
             const auto bytes = static_cast<std::size_t>(resolution.bytes);
-            if ((entry->second.swept || memory->Armed(resolution.address, bytes)) && memory->Unchanged(resolution.address, bytes, resolution.generation) && resolver->Current(resolution)) {
+            if (entry->second.binding != Binding::Converted && (entry->second.swept || memory->Armed(resolution.address, bytes)) && memory->Unchanged(resolution.address, bytes, resolution.generation) && resolver->Current(resolution)) {
                 ++totals.noticesFiltered;
-                continue;
+                return;
             }
             entry->second.dirty = true;
-            dirtyKeys.push_back(*key);
+            dirtyKeys.push_back(key);
             ++totals.noticesDirtied;
-        }
+        });
     }
 }
 
@@ -1640,18 +1465,12 @@ void TextureService::reproveDirty(Recorder& recorder, Lock& lock) {
 }
 
 void TextureService::sweep(Lock& lock) {
-    if (sweptSet.empty()) return;
-    const auto bumps = GuestMemory::CollectEpochBumps();
-    if (bumps == lastSweepBumps) return;
-    lastSweepBumps = bumps;
-    std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
-    for (const auto& range : sweptSet) {
-        if (!ranges.empty() && range.first <= ranges.back().second) ranges.back().second = std::max(ranges.back().second, range.second);
-        else ranges.push_back(range);
-    }
+    if (notices == nullptr) return;
+    const auto ranges = notices->SweepDue();
+    if (!ranges.has_value()) return;
     lock.unlock();
     const auto started = std::chrono::steady_clock::now();
-    for (const auto& [begin, end] : ranges) memory->Collect(begin, static_cast<std::size_t>(end - begin));
+    for (const auto& [begin, end] : *ranges) memory->Collect(begin, static_cast<std::size_t>(end - begin));
     const auto elapsed = Elapsed(started);
     lock.lock();
     ++totals.sweeps;
@@ -1668,7 +1487,7 @@ std::optional<std::string> TextureService::TakeLateBindingLine(std::uint64_t now
     const auto seconds = static_cast<double>(nowNanoseconds - lateLineAt) / 1.0e9;
     lateLineAt = nowNanoseconds;
     auto now = totals;
-    for (std::size_t kind = 0; kind < now.notices.size(); ++kind) now.notices[kind] = noticeCounts[kind].load(std::memory_order_relaxed);
+    now.notices = noticeCounts();
     const auto& was = lateReported;
     const auto delta = [](std::uint64_t current, std::uint64_t previous) { return static_cast<unsigned long long>(current - std::min(current, previous)); };
     std::string notices;
@@ -1680,8 +1499,8 @@ std::optional<std::string> TextureService::TakeLateBindingLine(std::uint64_t now
     }
     const auto serves = now.serves - was.serves;
     char text[2048];
-    std::snprintf(text, sizeof(text), "[late-binding] %.1f s: entries follow %llu, snapshot %llu (%llu swept), old path %llu (%llu per-use, %llu in shared views, %llu other); notices %s; dirtied %llu, device writes followed %llu, dirty blocks drained %llu (%llu entries in them unchanged); re-proved %llu (%.1f ms); old-path checks %llu; arms %llu (%.1f ms), traps fired %llu (%.2f ms in the handler on the writing thread), host-opened pages %llu, armed pages %llu; sweeps %llu (%.1f ms); serve %.1f ms over %llu calls (%.3f ms each, max %.2f ms); presents without a wait %llu, misses repaired a present late %llu",
-        seconds, static_cast<unsigned long long>(now.followEntries), static_cast<unsigned long long>(now.snapshotEntries), static_cast<unsigned long long>(now.sweptEntries), static_cast<unsigned long long>(now.oldEntries), static_cast<unsigned long long>(now.oldPerUse), static_cast<unsigned long long>(now.oldShared), static_cast<unsigned long long>(now.oldOther), notices.c_str(), delta(now.noticesDirtied, was.noticesDirtied), delta(now.noticesFollowed, was.noticesFollowed), delta(now.dirtyBlocks, was.dirtyBlocks), delta(now.noticesFiltered, was.noticesFiltered), delta(now.reproved, was.reproved), Milliseconds(now.reproveNanoseconds - was.reproveNanoseconds), delta(now.oldChecked, was.oldChecked), delta(now.armed, was.armed), Milliseconds(now.armNanoseconds - was.armNanoseconds), delta(trap[0], trapReported[0]), Milliseconds(trap[1] - std::min(trap[1], trapReported[1])), delta(trap[3], trapReported[3]), static_cast<unsigned long long>(trap[2]), delta(now.sweeps, was.sweeps), Milliseconds(now.sweepNanoseconds - was.sweepNanoseconds), Milliseconds(now.serveNanoseconds - was.serveNanoseconds), static_cast<unsigned long long>(serves), serves == 0u ? 0.0 : Milliseconds(now.serveNanoseconds - was.serveNanoseconds) / static_cast<double>(serves), Milliseconds(now.maxServeNanoseconds), delta(now.unwaitedPresents, was.unwaitedPresents), delta(ring.lateMisses, lateMissesReported));
+    std::snprintf(text, sizeof(text), "[late-binding] %.1f s: entries follow %llu, converted %llu, snapshot %llu (%llu swept), old path %llu (%llu per-use, %llu in shared views, %llu other); notices %s; dirtied %llu, device writes followed %llu, dirty blocks drained %llu (%llu entries in them unchanged); re-proved %llu (%.1f ms); old-path checks %llu; arms %llu (%.1f ms), traps fired %llu (%.2f ms in the handler on the writing thread), host-opened pages %llu, armed pages %llu; sweeps %llu (%.1f ms); serve %.1f ms over %llu calls (%.3f ms each, max %.2f ms); presents without a wait %llu, misses repaired a present late %llu",
+        seconds, static_cast<unsigned long long>(now.followEntries), static_cast<unsigned long long>(now.convertedEntries), static_cast<unsigned long long>(now.snapshotEntries), static_cast<unsigned long long>(now.sweptEntries), static_cast<unsigned long long>(now.oldEntries), static_cast<unsigned long long>(now.oldPerUse), static_cast<unsigned long long>(now.oldShared), static_cast<unsigned long long>(now.oldOther), notices.c_str(), delta(now.noticesDirtied, was.noticesDirtied), delta(now.noticesFollowed, was.noticesFollowed), delta(now.dirtyBlocks, was.dirtyBlocks), delta(now.noticesFiltered, was.noticesFiltered), delta(now.reproved, was.reproved), Milliseconds(now.reproveNanoseconds - was.reproveNanoseconds), delta(now.oldChecked, was.oldChecked), delta(now.armed, was.armed), Milliseconds(now.armNanoseconds - was.armNanoseconds), delta(trap[0], trapReported[0]), Milliseconds(trap[1] - std::min(trap[1], trapReported[1])), delta(trap[3], trapReported[3]), static_cast<unsigned long long>(trap[2]), delta(now.sweeps, was.sweeps), Milliseconds(now.sweepNanoseconds - was.sweepNanoseconds), Milliseconds(now.serveNanoseconds - was.serveNanoseconds), static_cast<unsigned long long>(serves), serves == 0u ? 0.0 : Milliseconds(now.serveNanoseconds - was.serveNanoseconds) / static_cast<double>(serves), Milliseconds(now.maxServeNanoseconds), delta(now.unwaitedPresents, was.unwaitedPresents), delta(ring.lateMisses, lateMissesReported));
     lateReported = now;
     trapReported = trap;
     lateMissesReported = ring.lateMisses;
@@ -1739,7 +1558,7 @@ void TextureService::hostBytes(Counts& counts) const {
 TextureService::Counts TextureService::Totals() const {
     std::lock_guard lock(mutex);
     auto counts = totals;
-    for (std::size_t kind = 0; kind < counts.notices.size(); ++kind) counts.notices[kind] = noticeCounts[kind].load(std::memory_order_relaxed);
+    counts.notices = noticeCounts();
     counts.queued = queueDepth();
     counts.entries = entries.size();
     counts.imageSlots = imageSlots.size();
