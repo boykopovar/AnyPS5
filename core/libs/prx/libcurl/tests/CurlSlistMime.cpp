@@ -199,8 +199,12 @@ int main() {
             curl_formadd_nid_postfix(&form, &last, CURLFORM_PTRNAME, unmappedText, CURLFORM_NAMELENGTH, std::int64_t{3},
                 CURLFORM_COPYCONTENTS, "y", CURLFORM_END);
         }));
+        Require(Faults([&] {
+            curl_formadd_nid_postfix(&form, &last, CURLFORM_PTRNAME, unmappedText, CURLFORM_COPYCONTENTS, "y", CURLFORM_END);
+        }));
         Require(curl_formadd_nid_postfix(&form, &last, CURLFORM_PTRNAME, unmappedText,
             CURLFORM_NAMELENGTH, std::int64_t{3}, CURLFORM_END) == CURL_FORMADD_INCOMPLETE);
+        Require(curl_formadd_nid_postfix(&form, &last, CURLFORM_PTRNAME, unmappedText, CURLFORM_END) == CURL_FORMADD_INCOMPLETE);
         GuardedPage guarded;
         char* const nameEdge = guarded.End() - 3;
         std::memcpy(nameEdge, "abc", 3);
@@ -211,10 +215,23 @@ int main() {
             CURLFORM_COPYCONTENTS, "v", CURLFORM_END) == CURL_FORMADD_OK);
         Require(guardedForm != nullptr && guardedLast == guardedForm && guardedLast->namelength == 3 &&
             std::memcmp(guardedLast->name, "abc", 3) == 0);
+        Require(curl_formadd_nid_postfix(&guardedForm, &guardedLast, CURLFORM_PTRNAME, nameEdge,
+            CURLFORM_NAMELENGTH, std::int64_t{3}, CURLFORM_COPYCONTENTS, "p", CURLFORM_END) == CURL_FORMADD_OK);
+        Require(guardedLast->name == nameEdge && guardedLast->namelength == 3 &&
+            (guardedLast->flags & CURL_HTTPPOST_PTRNAME));
         Require(Faults([&] {
             curl_formadd_nid_postfix(&guardedForm, &guardedLast, CURLFORM_COPYNAME, nameEdge,
                 CURLFORM_NAMELENGTH, std::int64_t{3}, CURLFORM_FILE, "a", CURLFORM_FILE, "b",
                 CURLFORM_COPYNAME, nameEdge, CURLFORM_NAMELENGTH, std::int64_t{4}, CURLFORM_END);
+        }));
+        Require(Faults([&] {
+            curl_formadd_nid_postfix(&guardedForm, &guardedLast, CURLFORM_COPYNAME, "x", CURLFORM_FILE, "a",
+                CURLFORM_FILE, "b", CURLFORM_COPYNAME, "y", CURLFORM_ARRAY, unmappedForms, CURLFORM_END);
+        }));
+        Require(Faults([&] {
+            curl_formadd_nid_postfix(&guardedForm, &guardedLast, CURLFORM_COPYNAME, "x", CURLFORM_FILE, "a",
+                CURLFORM_CONTENTTYPE, "t1", CURLFORM_CONTENTTYPE, "t2", CURLFORM_COPYCONTENTS, "c",
+                CURLFORM_ARRAY, unmappedForms, CURLFORM_END);
         }));
         Require(Faults([&] {
             curl_formadd_nid_postfix(&guardedForm, &guardedLast, CURLFORM_COPYNAME, nameEdge,
@@ -227,6 +244,23 @@ int main() {
         Require(curl_formadd_nid_postfix(&guardedForm, &guardedLast, CURLFORM_COPYNAME, shortNameEdge,
             CURLFORM_FILE, "a", CURLFORM_FILE, "b", CURLFORM_NAMELENGTH, std::int64_t{3}, CURLFORM_END) == CURL_FORMADD_OK);
         Require(std::strcmp(guardedLast->name, "a") == 0 && guardedLast->more != nullptr);
+        Require(curl_formadd_nid_postfix(&guardedForm, &guardedLast, CURLFORM_PTRNAME, shortNameEdge,
+            CURLFORM_NAMELENGTH, std::int64_t{3}, CURLFORM_COPYCONTENTS, "v", CURLFORM_END) == CURL_FORMADD_NULL);
+        Require(curl_formadd_nid_postfix(&guardedForm, &guardedLast, CURLFORM_PTRNAME, shortNameEdge,
+            CURLFORM_NAMELENGTH, std::int64_t{3}, CURLFORM_COPYCONTENTS, unmappedText, CURLFORM_END) == CURL_FORMADD_NULL);
+        Require(curl_formadd_nid_postfix(&guardedForm, &guardedLast, CURLFORM_COPYNAME, shortNameEdge,
+            CURLFORM_NAMELENGTH, std::int64_t{3}, CURLFORM_COPYCONTENTS, "v", CURLFORM_END) == CURL_FORMADD_NULL);
+        Require(curl_formadd_nid_postfix(&guardedForm, &guardedLast, CURLFORM_COPYNAME, shortNameEdge,
+            CURLFORM_NAMELENGTH, std::int64_t{3}, CURLFORM_COPYCONTENTS, unmappedText, CURLFORM_END) == CURL_FORMADD_NULL);
+        std::memcpy(shortNameEdge, "ab", 2);
+        Require(Faults([&] {
+            curl_formadd_nid_postfix(&guardedForm, &guardedLast, CURLFORM_PTRNAME, shortNameEdge,
+                CURLFORM_NAMELENGTH, std::int64_t{3}, CURLFORM_COPYCONTENTS, "v", CURLFORM_END);
+        }));
+        Require(Faults([&] {
+            curl_formadd_nid_postfix(&guardedForm, &guardedLast, CURLFORM_COPYNAME, shortNameEdge,
+                CURLFORM_NAMELENGTH, std::int64_t{3}, CURLFORM_COPYCONTENTS, "v", CURLFORM_END);
+        }));
         Require(curl_formadd_nid_postfix(&guardedForm, &guardedLast, CURLFORM_COPYNAME, "overwritten_file",
             CURLFORM_COPYCONTENTS, unmappedText, CURLFORM_FILECONTENT, "f", CURLFORM_END) == CURL_FORMADD_OK);
         Require(std::strcmp(guardedLast->contents, "f") == 0);

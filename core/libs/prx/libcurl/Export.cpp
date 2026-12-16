@@ -119,15 +119,17 @@ bool IsParseTimeStringOption(CURLformoption option) {
            option == CURLFORM_FILENAME || option == CURLFORM_BUFFER;
 }
 
-bool GuestStringReadable(const char* text) {
+bool GuestStringReadable(const char* text, std::size_t limit = std::numeric_limits<std::size_t>::max()) {
     constexpr std::uintptr_t Page = 4096;
     auto address = reinterpret_cast<std::uintptr_t>(text);
-    for (;;) {
-        const std::size_t span = Page - address % Page;
+    for (std::size_t remaining = limit; remaining > 0;) {
+        const std::size_t span = std::min(remaining, static_cast<std::size_t>(Page - address % Page));
         if (!GuestReadable_nid_no_patch(reinterpret_cast<const void*>(address), span)) return false;
         if (std::memchr(reinterpret_cast<const void*>(address), 0, span)) return true;
         address += span;
+        remaining -= span;
     }
+    return true;
 }
 
 bool IsFormPointerOption(CURLformoption option) {
@@ -163,7 +165,6 @@ struct FormNodeValidation {
     bool isPtrContents = false;
     bool isPtrBuffer = false;
     bool isCallback = false;
-    bool isPtrName = false;
     const char* name = nullptr;
     std::size_t nameIndex = 0;
     std::int64_t nameLength = 0;
@@ -186,7 +187,6 @@ bool CollectFormNodes(const std::vector<curl_forms>& options, std::vector<FormNo
         case CURLFORM_PTRNAME:
             if (node.hasName || !value) return false;
             node.hasName = true;
-            node.isPtrName = true;
             node.name = value;
             node.nameIndex = index;
             break;
@@ -277,6 +277,12 @@ bool CollectFormNodes(const std::vector<curl_forms>& options, std::vector<FormNo
     return true;
 }
 
+bool FormNameReadable(const char* text, std::int64_t length) {
+    return length != 0
+        ? GuestStringReadable(text, static_cast<std::size_t>(length))
+        : GuestStringReadable(text);
+}
+
 bool FormPointerReadable(const char* text, std::int64_t length) {
     return length != 0
         ? (length > 0 && GuestReadable_nid_no_patch(text, static_cast<std::size_t>(length)))
@@ -286,6 +292,7 @@ bool FormPointerReadable(const char* text, std::int64_t length) {
 CURLFORMcode ProbeFormOptions(const std::vector<curl_forms>& options, std::size_t count,
     const std::vector<bool>& keepOptions = {}) {
     static char placeholder[] = "x";
+    static char copyPlaceholder[] = "x";
     static curl_slist placeholderList{placeholder, nullptr};
     std::vector<curl_forms> checked(options.begin(), options.begin() + static_cast<std::ptrdiff_t>(count));
     for (std::size_t index = 0; index < count; ++index) {
@@ -293,14 +300,26 @@ CURLFORMcode ProbeFormOptions(const std::vector<curl_forms>& options, std::size_
         curl_forms& entry = checked[index];
         if (IsFormLengthOption(entry.option) || entry.option == CURLFORM_CONTENTLEN)
             entry.value = entry.value ? reinterpret_cast<const char*>(std::uintptr_t{1}) : nullptr;
-        else if (entry.value && IsFormPointerOption(entry.option))
-            entry.value = entry.option == CURLFORM_CONTENTHEADER ? reinterpret_cast<const char*>(&placeholderList) : placeholder;
+        else if (entry.value && IsFormPointerOption(entry.option)) {
+            if (entry.option == CURLFORM_CONTENTHEADER)
+                entry.value = reinterpret_cast<const char*>(&placeholderList);
+            else if (entry.option == CURLFORM_COPYCONTENTS)
+                entry.value = copyPlaceholder;
+            else
+                entry.value = placeholder;
+        }
     }
     checked.push_back({CURLFORM_END, nullptr});
     curl_httppost* head = nullptr;
     curl_httppost* tail = nullptr;
     const auto result = ::curl_formadd(&head, &tail, CURLFORM_ARRAY, checked.data(), CURLFORM_END);
-    ::curl_formfree(head);
+    if (head) {
+        for (curl_httppost* sub = head->more; sub; sub = sub->more) {
+            sub->flags |= CURL_HTTPPOST_PTRNAME;
+            if (sub->contents == copyPlaceholder) sub->flags |= CURL_HTTPPOST_PTRCONTENTS;
+        }
+        ::curl_formfree(head);
+    }
     return result;
 }
 
@@ -1444,8 +1463,8 @@ std::int32_t APS5_VABI curl_formadd_nid_postfix(struct guest_curl_httppost** htt
         std::vector<bool> keepOptions(options.size(), false);
         bool readable = true;
         for (const FormNodeValidation& node : nodes) {
-            if (node.name && (!node.isPtrName || node.nameLength != 0)) {
-                if (!FormPointerReadable(node.name, node.nameLength)) {
+            if (node.name) {
+                if (!FormNameReadable(node.name, node.nameLength)) {
                     readable = false;
                     break;
                 }
