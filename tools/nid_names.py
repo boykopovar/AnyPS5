@@ -517,7 +517,10 @@ def collect_real_names():
 def source_locations(nids):
     matches = []
     for path in source_files(PRX):
-        text = _join_continuations(path.read_text(encoding="utf-8"))
+        try:
+            text = _join_continuations(path.read_text(encoding="utf-8"))
+        except UnicodeDecodeError as error:
+            raise ValueError(f"{path}: {error}") from error
         exports = set(_source_aliases_joined(text))
         names = [match.group(1) for match in _source_definitions_joined(text)]
         names.extend(_source_assembly_definitions_joined(text))
