@@ -2927,7 +2927,16 @@ void RunPointerMaskTests(AgcDriver::VulkanDevice& device, PointerMask shape, boo
         Table = kept;
         Require(HeapFaultReported(wrapped.lazyFirstLog + wrapped.log) && untouched(wrapped), name + ": a record pointer whose descriptor address wraps past the top of the address space published output or reported no fault:\n" + wrapped.log);
         Require(wrapped.log.find("reason=" + std::to_string(static_cast<std::uint32_t>(ShaderRecompiler::BdaAbi::FaultReason::Overflow))) != std::string::npos, name + ": the heap did not report the wrapped descriptor address as an overflow:\n" + wrapped.log);
-        std::puts((name + ": a T# through a record pointer whose high word is larger than the table checked, and a pointer whose descriptor address wraps faults").c_str());
+        const auto unmapped = run([&] {
+            for (std::uint32_t record = 0; record < 3u; ++record) {
+                Table[record * 4u + pointerWord] = 0u;
+                Table[record * 4u + pointerWord + 1u] = 0x8000u;
+            }
+        });
+        Table = kept;
+        Require(std::all_of(unmapped.words.begin(), unmapped.words.end(), [](auto word) { return word == 0xdeadbeefu || NullSampleWord(word); }), name + ": a record pointer above the user address space sampled texels");
+        if (!LazyHeap()) Require(HeapFaultReported(unmapped.lazyFirstLog + unmapped.log), name + ": the heap did not report a record pointer above the user address space, which no mapping can reach:\n" + unmapped.log);
+        std::puts((name + ": a T# through a record pointer whose high word is larger than the table checked, a pointer whose descriptor address wraps faults, and an unmapped pointer is reported").c_str());
         return;
     }
     const bool recordsBelow4GiB = (reinterpret_cast<std::uintptr_t>(records.data()) >> 32u) == 0u;

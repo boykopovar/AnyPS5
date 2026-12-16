@@ -3339,7 +3339,7 @@ BindlessAddress EmitBindlessAddress(SpirvValueEmitContext& ctx, const IrValue& i
         return {Binary(state, spv::OpIAdd, u64, base, aligned), BindlessLow(state, clamped), invalid, base};
     }
     const auto [aligned, count] = inRange(info.offset);
-    const auto readable = column.pointer[0] != nullptr ? ConstantBool(state, true) : Binary(state, spv::OpLogicalAnd, boolean, Unary(state, spv::OpLogicalNot, boolean, invalid), Binary(state, spv::OpUGreaterThanEqual, boolean, count, BdaConstant(state, 2u)));
+    const auto readable = column.pointer[0] != nullptr ? Unary(state, spv::OpLogicalNot, boolean, invalid) : Binary(state, spv::OpLogicalAnd, boolean, Unary(state, spv::OpLogicalNot, boolean, invalid), Binary(state, spv::OpUGreaterThanEqual, boolean, count, BdaConstant(state, 2u)));
     const auto uvec2 = TypeU32Vector(state, 2u);
     const auto zeroPair = state.module.Constant(spv::OpConstantComposite, uvec2, ConstantU32(state, 0u), ConstantU32(state, 0u));
     auto read = readable;
@@ -3352,6 +3352,7 @@ BindlessAddress EmitBindlessAddress(SpirvValueEmitContext& ctx, const IrValue& i
         auto carried = (offset & ~3u) != 0u ? Binary(state, spv::OpULessThan, boolean, first, from) : ConstantBool(state, false);
         if (delta < 0) carried = Binary(state, spv::OpLogicalOr, boolean, carried, Binary(state, spv::OpULessThan, boolean, first, to));
         if (delta > 0) carried = Binary(state, spv::OpLogicalOr, boolean, carried, Binary(state, spv::OpULessThan, boolean, to, first));
+        carried = Binary(state, spv::OpLogicalAnd, boolean, read, carried);
         if (overflow == 0u) {
             overflow = carried;
             overflowAt = from;
