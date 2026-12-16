@@ -350,7 +350,7 @@ const LibreSslAsn1Object* ObjectByNid(int nid) {
 }
 
 static const LibreSslAsn1Object* StaticObjectByData(const LibreSslAsn1Object* object) {
-    if (!object || object->length <= 0) return nullptr;
+    if (!object || object->length == 0) return nullptr;
     const std::vector<std::uint16_t>& order = Order();
     const std::uint16_t* base = order.data();
     for (std::size_t limit = order.size(); limit != 0; limit >>= 1) {
@@ -369,12 +369,12 @@ static const LibreSslAsn1Object* StaticObjectByData(const LibreSslAsn1Object* ob
 int ObjectNid(const LibreSslAsn1Object* object) {
     if (!object) return 0;
     if (object->nid != 0) return object->nid;
-    if (object->length <= 0) return 0;
+    if (object->length == 0) return 0;
     {
         ObjectRegistry& registry = Registry();
         std::lock_guard lock(registry.mutex);
         if (!registry.byData.empty()) {
-            if (!object->data) throw std::invalid_argument("OBJ_obj2nid: null encoded data");
+            if (object->length > 0 && !object->data) throw std::invalid_argument("OBJ_obj2nid: null encoded data");
             if (const LibreSslAsn1Object* added = LookupAddedByData(registry.byData, object)) return added->nid;
         }
     }
