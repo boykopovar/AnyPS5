@@ -308,9 +308,11 @@ void APS5_VABI sceJemspaceGetStats(const void* p, void* stats) {
     if (!p || !stats) {
         return;
     }
-    const auto* source = static_cast<const std::byte*>(p) + 104;
-    auto* dest = static_cast<std::byte*>(stats);
-    std::memmove(dest, source, 32);
-    std::memmove(dest + 32, source + 32, 8);
+    std::byte first[32];
+    std::byte second[8];
+    std::memcpy(first, static_cast<const std::byte*>(p) + 104, sizeof(first));
+    if (!GuestCopyOut_nid_no_patch(stats, first, sizeof(first))) GuestFault_nid_no_patch(__func__);
+    std::memcpy(second, static_cast<const std::byte*>(p) + 136, sizeof(second));
+    if (!GuestCopyOut_nid_no_patch(static_cast<std::byte*>(stats) + 32, second, sizeof(second))) GuestFault_nid_no_patch(__func__);
 }
 }
