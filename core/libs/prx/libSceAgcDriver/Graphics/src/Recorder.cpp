@@ -4397,11 +4397,11 @@ bool Recorder::refreshDrawInput(std::map<DrawSnapshotKey, DrawSnapshot>::iterato
         *reason = MirrorDrop::NotSole;
         return false;
     }
-    for (auto& [offset, length] : differing) {
-        offset += held;
-        GuestMemory::CopyGuestBytes(host.data() + offset, reinterpret_cast<const void*>(address + offset), length);
-    }
     try {
+        for (auto& [offset, length] : differing) {
+            offset += held;
+            GuestMemory::CopyGuestBytes(host.data() + offset, reinterpret_cast<const void*>(address + offset), length);
+        }
         patchDrawInputMirror(entry, differing);
     } catch (...) {
         eraseDrawSnapshot(entry, MirrorDrop::Failed);

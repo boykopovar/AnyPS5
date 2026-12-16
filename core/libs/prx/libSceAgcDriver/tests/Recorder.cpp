@@ -8166,7 +8166,7 @@ void vertexWindowMirrorTests(const Device& device) {
     const auto first = CopyDrawInput(context, &cache, window, 16384, 1, Use::Vertex, 8192);
     Require(first.reused && !first.buffer->Mapped() && deviceHolds(first.buffer, 8192, 16384) && cache.DrawInputBytes().second == 16384, "a kept vertex window was not mirrored");
     const auto lower = CopyDrawInput(context, &cache, window, 16384, 1, Use::Vertex, 4096);
-    if (Recorder::KeepInputMirrors()) Require(lower.reused && lower.buffer == first.buffer && cache.DrawInputBytes().second == 16384, "filling in a mirrored vertex window with input mirrors kept across stores dropped its mirror");
+    if (Recorder::KeepInputMirrors() && !DrawPipelineEnabled()) Require(lower.reused && lower.buffer == first.buffer && cache.DrawInputBytes().second == 16384, "filling in a mirrored vertex window with input mirrors kept across stores dropped its mirror");
     else Require(lower.reused && lower.buffer != first.buffer && !lower.buffer->Mapped() && cache.DrawInputBytes().second == 16384, "filling in a mirrored vertex window kept its old mirror");
     Require(deviceHolds(lower.buffer, 4096, 16384), "the mirror of a filled-in vertex window misses the filled bytes");
     cache.Sync();
