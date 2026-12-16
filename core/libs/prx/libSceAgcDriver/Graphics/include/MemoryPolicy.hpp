@@ -86,6 +86,11 @@ inline bool DrawInputsCopiedByDriver(const MemoryDevice& device) {
     return device.windows && device.driver == VK_DRIVER_ID_AMD_PROPRIETARY && device.type == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
 }
 
+inline bool ReadTrapsOverHostPointerImportsUsable(const MemoryDevice& device) {
+    if (device.driver == VK_DRIVER_ID_NVIDIA_PROPRIETARY) return true;
+    return device.windows && device.driver == VK_DRIVER_ID_AMD_PROPRIETARY;
+}
+
 inline MemoryPolicy ChooseMemoryPolicy(const MemoryDevice& device, EnvironmentLookup getenv = ProcessEnvironment) {
     MemoryPolicy policy;
     policy.deviceClass = ClassifyMemoryDevice(device);
@@ -97,7 +102,7 @@ inline MemoryPolicy ChooseMemoryPolicy(const MemoryDevice& device, EnvironmentLo
         const char* below = getenv("APS5_DRAW_INPUTS_IN_PLACE_BELOW");
         policy.drawInputsInPlace = !noneInPlace && (getenv("APS5_DRAW_INPUTS_IN_PLACE") != nullptr || !copied);
         policy.drawInputsInPlaceBelow = noneInPlace ? 0 : below != nullptr ? static_cast<std::size_t>(std::strtoull(below, nullptr, 10)) : copied ? 1024 : 0;
-        policy.readTrapsOverHostPointerImports = device.driver == VK_DRIVER_ID_NVIDIA_PROPRIETARY;
+        policy.readTrapsOverHostPointerImports = ReadTrapsOverHostPointerImportsUsable(device);
     }
     const char* writtenKib = getenv("APS5_WRITTEN_SHADOW_MAX_KIB");
     const std::uint64_t writtenSetting = writtenKib != nullptr ? std::strtoull(writtenKib, nullptr, 10) << 10u : 0;

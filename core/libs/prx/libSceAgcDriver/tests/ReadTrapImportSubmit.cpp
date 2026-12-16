@@ -431,12 +431,17 @@ bool DmaBufImport(const Gpu& gpu) {
 }
 
 int main() {
+#ifdef _WIN32
+    constexpr bool windows = true;
+#else
+    constexpr bool windows = false;
+#endif
     const char* required = std::getenv("ANYPS5_REQUIRE_VULKAN");
     const bool mustRun = required != nullptr && std::string_view(required) == "1";
     try {
         Gpu gpu;
         int ran = 0;
-        if (!gpu.hostPointer || !AgcDriver::Graphics::ChooseMemoryPolicy({.driver = gpu.driver, .hostPointerImport = true}).readTrapsOverHostPointerImports) {
+        if (!gpu.hostPointer || !AgcDriver::Graphics::ChooseMemoryPolicy({.driver = gpu.driver, .windows = windows, .hostPointerImport = true}).readTrapsOverHostPointerImports) {
             std::printf("host pointer import: not run, this driver keeps label read traps off host pointer imports\n");
         } else if (HostPointerImport(gpu)) {
             ++ran;

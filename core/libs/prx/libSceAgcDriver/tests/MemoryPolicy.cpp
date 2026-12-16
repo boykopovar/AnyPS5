@@ -160,9 +160,9 @@ void Check(const char* name, const MemoryPolicy& got, const MemoryPolicy& want) 
 }
 
 void DeviceClasses() {
-    Check("AMD APU on Windows", ChooseMemoryPolicy(Device(VK_DRIVER_ID_AMD_PROPRIETARY, VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU, true, true, false, ApuMemory()), EmptyEnvironment), IntegratedDecisions(true, 0, false, true));
-    Check("AMD discrete with resizable BAR on Windows", ChooseMemoryPolicy(Device(VK_DRIVER_ID_AMD_PROPRIETARY, VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, true, true, false, ResizableBarMemory()), EmptyEnvironment), DiscreteDecisions(MemoryDeviceClass::DiscreteResizableBar, false, 1024, false));
-    Check("AMD discrete with a 256 MiB BAR on Windows", ChooseMemoryPolicy(Device(VK_DRIVER_ID_AMD_PROPRIETARY, VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, true, true, false, SmallBarMemory()), EmptyEnvironment), DiscreteDecisions(MemoryDeviceClass::Discrete, false, 1024, false));
+    Check("AMD APU on Windows", ChooseMemoryPolicy(Device(VK_DRIVER_ID_AMD_PROPRIETARY, VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU, true, true, false, ApuMemory()), EmptyEnvironment), IntegratedDecisions(true, 0, true, true));
+    Check("AMD discrete with resizable BAR on Windows", ChooseMemoryPolicy(Device(VK_DRIVER_ID_AMD_PROPRIETARY, VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, true, true, false, ResizableBarMemory()), EmptyEnvironment), DiscreteDecisions(MemoryDeviceClass::DiscreteResizableBar, false, 1024, true));
+    Check("AMD discrete with a 256 MiB BAR on Windows", ChooseMemoryPolicy(Device(VK_DRIVER_ID_AMD_PROPRIETARY, VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, true, true, false, SmallBarMemory()), EmptyEnvironment), DiscreteDecisions(MemoryDeviceClass::Discrete, false, 1024, true));
     Check("NVIDIA discrete on Windows", ChooseMemoryPolicy(Device(VK_DRIVER_ID_NVIDIA_PROPRIETARY, VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, true, true, false, SmallBarMemory()), EmptyEnvironment), DiscreteDecisions(MemoryDeviceClass::NvidiaWindows, false, 1024, true));
     Check("NVIDIA discrete with resizable BAR on Windows", ChooseMemoryPolicy(Device(VK_DRIVER_ID_NVIDIA_PROPRIETARY, VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, true, true, false, ResizableBarMemory()), EmptyEnvironment), DiscreteDecisions(MemoryDeviceClass::NvidiaWindows, false, 1024, true));
     Check("Intel discrete with resizable BAR on Windows", ChooseMemoryPolicy(Device(VK_DRIVER_ID_INTEL_PROPRIETARY_WINDOWS, VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, true, true, false, ResizableBarMemory()), EmptyEnvironment), DiscreteDecisions(MemoryDeviceClass::DiscreteResizableBar, true, 0, false));
@@ -237,7 +237,7 @@ void DrawInputOverrides() {
     const std::pair<const char*, const char*> forcedAndBelow[]{{"APS5_DRAW_INPUTS_IN_PLACE", "1"}, {"APS5_DRAW_INPUTS_IN_PLACE_BELOW", "64"}};
     Check("APS5_NO_DRAW_INPUTS_IN_PLACE on Intel", ChooseWith(intel, none), DiscreteDecisions(MemoryDeviceClass::DiscreteResizableBar, false, 0, false));
     Check("APS5_NO_DRAW_INPUTS_IN_PLACE on NVIDIA", ChooseWith(nvidia, none), DiscreteDecisions(MemoryDeviceClass::NvidiaWindows, false, 0, true));
-    Check("APS5_NO_DRAW_INPUTS_IN_PLACE on an APU", ChooseWith(amdApu, none), IntegratedDecisions(false, 0, false, true));
+    Check("APS5_NO_DRAW_INPUTS_IN_PLACE on an APU", ChooseWith(amdApu, none), IntegratedDecisions(false, 0, true, true));
     Check("APS5_NO_DRAW_INPUTS_IN_PLACE with APS5_DRAW_INPUTS_IN_PLACE on Intel", ChooseWith(intel, noneAndForced), DiscreteDecisions(MemoryDeviceClass::DiscreteResizableBar, false, 0, false));
     Check("APS5_NO_DRAW_INPUTS_IN_PLACE with APS5_DRAW_INPUTS_IN_PLACE_BELOW on NVIDIA", ChooseWith(nvidia, noneAndBelow), DiscreteDecisions(MemoryDeviceClass::NvidiaWindows, false, 0, true));
     Check("APS5_DRAW_INPUTS_IN_PLACE on NVIDIA", ChooseWith(nvidia, forced), DiscreteDecisions(MemoryDeviceClass::NvidiaWindows, true, 1024, true));
@@ -258,13 +258,13 @@ void WrittenShadowOverrides() {
     const std::pair<const char*, const char*> huge[]{{"APS5_WRITTEN_SHADOW_MAX_KIB", "524288"}};
     const std::pair<const char*, const char*> zero[]{{"APS5_WRITTEN_SHADOW_MAX_KIB", "0"}};
     Check("APS5_WRITTEN_SHADOW_MAX_KIB=512 on NVIDIA", ChooseWith(nvidia, small), Expected(MemoryDeviceClass::NvidiaWindows, false, 1024, true, 512 * KiB, 256 * MiB, true, false, false));
-    Check("APS5_WRITTEN_SHADOW_MAX_KIB=512 on an APU", ChooseWith(amdApu, small), Expected(MemoryDeviceClass::Integrated, true, 0, false, 512 * KiB, 16 * MiB, false, true, true));
-    Check("APS5_WRITTEN_SHADOW_MAX_KIB=65536 on an APU", ChooseWith(amdApu, large), Expected(MemoryDeviceClass::Integrated, true, 0, false, 64 * MiB, 64 * MiB, false, true, true));
+    Check("APS5_WRITTEN_SHADOW_MAX_KIB=512 on an APU", ChooseWith(amdApu, small), Expected(MemoryDeviceClass::Integrated, true, 0, true, 512 * KiB, 16 * MiB, false, true, true));
+    Check("APS5_WRITTEN_SHADOW_MAX_KIB=65536 on an APU", ChooseWith(amdApu, large), Expected(MemoryDeviceClass::Integrated, true, 0, true, 64 * MiB, 64 * MiB, false, true, true));
     Check("APS5_WRITTEN_SHADOW_MAX_KIB=65536 on NVIDIA", ChooseWith(nvidia, large), Expected(MemoryDeviceClass::NvidiaWindows, false, 1024, true, 64 * MiB, 256 * MiB, true, false, false));
     Check("APS5_WRITTEN_SHADOW_MAX_KIB=524288 on NVIDIA", ChooseWith(nvidia, huge), Expected(MemoryDeviceClass::NvidiaWindows, false, 1024, true, 512 * MiB, 512 * MiB, true, false, false));
     Check("APS5_WRITTEN_SHADOW_MAX_KIB=512 on lavapipe without imports", ChooseWith(lavapipe, small), Expected(MemoryDeviceClass::Other, true, 0, false, 512 * KiB, 16 * MiB, false, false, false));
     Check("APS5_WRITTEN_SHADOW_MAX_KIB=0 on NVIDIA", ChooseWith(nvidia, zero), DiscreteDecisions(MemoryDeviceClass::NvidiaWindows, false, 1024, true));
-    Check("APS5_WRITTEN_SHADOW_MAX_KIB=0 on an APU", ChooseWith(amdApu, zero), IntegratedDecisions(true, 0, false, true));
+    Check("APS5_WRITTEN_SHADOW_MAX_KIB=0 on an APU", ChooseWith(amdApu, zero), IntegratedDecisions(true, 0, true, true));
 }
 
 void ClassificationEdges() {
