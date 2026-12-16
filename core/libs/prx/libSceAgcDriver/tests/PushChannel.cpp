@@ -105,6 +105,7 @@ void fanOutTests() {
     Require(images.TakeDirtyBlocks().empty(), "a driver store inside a store-back scope also dirtied the block");
     PushChannel::Notify(image, image + 4096u, PushNotice::Driver);
     Require(images.TakeDirtyBlocks().size() == 1u, "a driver store outside a store-back scope did not dirty the block");
+    buffers.Discard();
     buffers.Leave();
     Require(!buffers.Live() && PushChannel::Subscriptions() == live + 1u, "leaving the channel left the subscription registered");
     PushChannel::Notify(buffer, buffer + 4096u, PushNotice::Title);
