@@ -150,20 +150,149 @@ bool IsFormPointerOption(CURLformoption option) {
     }
 }
 
+struct FormNodeValidation {
+    bool hasName = false;
+    bool hasValue = false;
+    bool hasContentType = false;
+    bool hasBuffer = false;
+    bool hasUserp = false;
+    bool hasContentHeader = false;
+    bool hasShowFilename = false;
+    bool isFilename = false;
+    bool isReadFile = false;
+    bool isPtrContents = false;
+    bool isPtrBuffer = false;
+    bool isCallback = false;
+    const char* copyName = nullptr;
+    std::size_t copyNameIndex = 0;
+    std::int64_t nameLength = 0;
+    std::vector<std::size_t> nameLengthIndices;
+    const char* copyContents = nullptr;
+    std::size_t copyContentsIndex = 0;
+    std::int64_t contentsLength = 0;
+    std::vector<std::size_t> contentsLengthIndices;
+    std::int64_t bufferLength = 0;
+};
+
+bool CollectFormNodes(const std::vector<curl_forms>& options, std::vector<FormNodeValidation>& nodes) {
+    nodes.clear();
+    nodes.emplace_back();
+    for (std::size_t index = 0; index < options.size(); ++index) {
+        auto& node = nodes.back();
+        const auto option = options[index].option;
+        const char* const value = options[index].value;
+        switch (option) {
+        case CURLFORM_PTRNAME:
+            if (node.hasName || !value) return false;
+            node.hasName = true;
+            break;
+        case CURLFORM_COPYNAME:
+            if (node.hasName || !value) return false;
+            node.hasName = true;
+            node.copyName = value;
+            node.copyNameIndex = index;
+            break;
+        case CURLFORM_NAMELENGTH:
+            if (node.nameLength != 0) return false;
+            node.nameLength = static_cast<std::int64_t>(reinterpret_cast<std::uintptr_t>(value));
+            node.nameLengthIndices.push_back(index);
+            break;
+        case CURLFORM_PTRCONTENTS:
+            node.isPtrContents = true;
+            if (node.hasValue || !value) return false;
+            node.hasValue = true;
+            break;
+        case CURLFORM_COPYCONTENTS:
+            if (node.hasValue || !value) return false;
+            node.hasValue = true;
+            node.copyContents = value;
+            node.copyContentsIndex = index;
+            break;
+        case CURLFORM_CONTENTSLENGTH:
+        case CURLFORM_CONTENTLEN:
+            node.contentsLength = static_cast<std::int64_t>(reinterpret_cast<std::uintptr_t>(value));
+            node.contentsLengthIndices.push_back(index);
+            break;
+        case CURLFORM_FILECONTENT:
+            if (node.isPtrContents || node.isReadFile || !value) return false;
+            node.hasValue = true;
+            node.isReadFile = true;
+            break;
+        case CURLFORM_FILE:
+            if (node.hasValue) {
+                if (!node.isFilename || !value) return false;
+                nodes.emplace_back();
+                nodes.back().hasValue = true;
+                nodes.back().isFilename = true;
+            } else {
+                if (!value) return false;
+                node.hasValue = true;
+                node.isFilename = true;
+            }
+            break;
+        case CURLFORM_BUFFERPTR:
+            node.isPtrBuffer = true;
+            if (node.hasBuffer || !value) return false;
+            node.hasBuffer = true;
+            node.hasValue = true;
+            break;
+        case CURLFORM_BUFFERLENGTH:
+            if (node.bufferLength != 0) return false;
+            node.bufferLength = static_cast<std::int64_t>(reinterpret_cast<std::uintptr_t>(value));
+            break;
+        case CURLFORM_STREAM:
+            node.isCallback = true;
+            if (node.hasUserp || !value) return false;
+            node.hasUserp = true;
+            node.hasValue = true;
+            break;
+        case CURLFORM_CONTENTTYPE:
+            if (node.hasContentType) {
+                if (!node.isFilename || !value) return false;
+                nodes.emplace_back();
+                nodes.back().hasContentType = true;
+                nodes.back().isFilename = true;
+            } else {
+                if (!value) return false;
+                node.hasContentType = true;
+            }
+            break;
+        case CURLFORM_CONTENTHEADER:
+            if (node.hasContentHeader) return false;
+            node.hasContentHeader = true;
+            break;
+        case CURLFORM_FILENAME:
+        case CURLFORM_BUFFER:
+            if (node.hasShowFilename) return false;
+            node.hasShowFilename = true;
+            break;
+        default:
+            return false;
+        }
+    }
+    return true;
+}
+
+bool FormPointerReadable(const char* text, std::int64_t length) {
+    return length != 0
+        ? (length > 0 && GuestReadable_nid_no_patch(text, static_cast<std::size_t>(length)))
+        : GuestStringReadable(text);
+}
+
 CURLFORMcode ProbeFormOptions(const std::vector<curl_forms>& options, std::size_t count,
-    bool keepCopyName = false, bool keepCopyContents = false) {
+    const std::vector<bool>& keepOptions = {}) {
     static char placeholder[] = "x";
     static curl_slist placeholderList{placeholder, nullptr};
     std::vector<curl_forms> checked(options.begin(), options.begin() + static_cast<std::ptrdiff_t>(count));
-    checked.push_back({CURLFORM_END, nullptr});
-    for (curl_forms& entry : checked) {
-        if (keepCopyName && (entry.option == CURLFORM_COPYNAME || entry.option == CURLFORM_NAMELENGTH)) continue;
-        if (keepCopyContents && (entry.option == CURLFORM_COPYCONTENTS || entry.option == CURLFORM_CONTENTSLENGTH || entry.option == CURLFORM_CONTENTLEN)) continue;
+    for (std::size_t index = 0; index < count; ++index) {
+        if (index < keepOptions.size() && keepOptions[index]) continue;
+        curl_forms& entry = checked[index];
         if (IsFormLengthOption(entry.option) || entry.option == CURLFORM_CONTENTLEN)
             entry.value = entry.value ? reinterpret_cast<const char*>(std::uintptr_t{1}) : nullptr;
         else if (entry.value && IsFormPointerOption(entry.option))
             entry.value = entry.option == CURLFORM_CONTENTHEADER ? reinterpret_cast<const char*>(&placeholderList) : placeholder;
     }
+    checked.push_back({CURLFORM_END, nullptr});
     curl_httppost* head = nullptr;
     curl_httppost* tail = nullptr;
     const auto result = ::curl_formadd(&head, &tail, CURLFORM_ARRAY, checked.data(), CURLFORM_END);
@@ -1306,33 +1435,37 @@ std::int32_t APS5_VABI curl_formadd_nid_postfix(struct guest_curl_httppost** htt
             return earlier;
         return CURL_FORMADD_NULL;
     }
-    std::int64_t nameLength = 0;
-    std::int64_t contentsLength = 0;
-    for (const curl_forms& entry : options) {
-        if (entry.option == CURLFORM_NAMELENGTH && nameLength == 0) {
-            nameLength = static_cast<std::int64_t>(reinterpret_cast<std::uintptr_t>(entry.value));
-        } else if (entry.option == CURLFORM_CONTENTSLENGTH || entry.option == CURLFORM_CONTENTLEN) {
-            contentsLength = static_cast<std::int64_t>(reinterpret_cast<std::uintptr_t>(entry.value));
+    std::vector<FormNodeValidation> nodes;
+    if (CollectFormNodes(options, nodes)) {
+        std::vector<bool> keepOptions(options.size(), false);
+        bool readable = true;
+        for (const FormNodeValidation& node : nodes) {
+            if (node.copyName) {
+                if (!FormPointerReadable(node.copyName, node.nameLength)) {
+                    readable = false;
+                    break;
+                }
+                keepOptions[node.copyNameIndex] = true;
+                for (const std::size_t lengthIndex : node.nameLengthIndices)
+                    keepOptions[lengthIndex] = true;
+            }
+            const bool copyContentsActive = node.copyContents &&
+                !node.isFilename && !node.isReadFile && !node.isPtrContents && !node.isPtrBuffer && !node.isCallback;
+            if (copyContentsActive) {
+                if (!FormPointerReadable(node.copyContents, node.contentsLength)) {
+                    readable = false;
+                    break;
+                }
+                keepOptions[node.copyContentsIndex] = true;
+                for (const std::size_t lengthIndex : node.contentsLengthIndices)
+                    keepOptions[lengthIndex] = true;
+            }
         }
-    }
-    bool copyNameReadable = true;
-    bool copyContentsReadable = true;
-    for (const curl_forms& entry : options) {
-        if (!entry.value) continue;
-        if (entry.option == CURLFORM_COPYNAME && copyNameReadable) {
-            copyNameReadable = nameLength != 0
-                ? (nameLength > 0 && GuestReadable_nid_no_patch(entry.value, static_cast<std::size_t>(nameLength)))
-                : GuestStringReadable(entry.value);
-        } else if (entry.option == CURLFORM_COPYCONTENTS && copyContentsReadable) {
-            copyContentsReadable = contentsLength != 0
-                ? (contentsLength > 0 && GuestReadable_nid_no_patch(entry.value, static_cast<std::size_t>(contentsLength)))
-                : GuestStringReadable(entry.value);
+        if (!readable) {
+            const auto earlier = ProbeFormOptions(options, options.size(), keepOptions);
+            if (earlier != CURL_FORMADD_OK) return earlier;
+            GuestFault_nid_no_patch(__func__);
         }
-    }
-    if (!copyNameReadable || !copyContentsReadable) {
-        const auto earlier = ProbeFormOptions(options, options.size(), copyNameReadable, copyContentsReadable);
-        if (earlier != CURL_FORMADD_OK) return earlier;
-        GuestFault_nid_no_patch(__func__);
     }
     options.push_back({CURLFORM_END, nullptr});
 
