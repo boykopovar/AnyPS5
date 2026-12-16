@@ -520,7 +520,14 @@ void TestAddedObjectNames() {
     const int shadowed = OBJ_create_nid_disambig1_nid_postfix("1.2.3.5", nullptr, "commonName");
     Require(shadowed == cnShortShadow + 1);
     CheckValue(Conf(83, "ASN1:OID:commonName"), 83, 0, {0x06, 0x03, 0x2a, 0x03, 0x05});
+    LibreSsl3X509Extension* persisted = Conf(126, "aps5-conf-sn,AnyPS5 Conf Name,1.2.3.8");
     OBJ_cleanup_nid_disambig1_nid_postfix();
+    CheckValue(persisted, 126, 0, {
+        0x30, 0x0f,
+        0x06, 0x03, 0x2a, 0x03, 0x04,
+        0x06, 0x03, 0x2a, 0x03, 0x04,
+        0x06, 0x03, 0x2a, 0x03, 0x08,
+    });
     CheckValue(Conf(83, "ASN1:OID:commonName"), 83, 0, {0x06, 0x03, 0x55, 0x04, 0x03});
     CheckValue(Conf(83, "ASN1:OID:CN"), 83, 0, {0x06, 0x03, 0x55, 0x04, 0x03});
     Require(Conf(83, "ASN1:OID:aps5-conf-sn") == nullptr);

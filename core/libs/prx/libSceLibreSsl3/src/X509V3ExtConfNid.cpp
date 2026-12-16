@@ -264,25 +264,25 @@ const LibreSslAsn1Object* BuiltInObjectByName(std::string_view text, bool longNa
     return nullptr;
 }
 
-const LibreSslAsn1Object* ObjectByName(std::string_view text) {
-    if (text.empty()) return nullptr;
-    if (const auto* registered = LibreSsl3::RegisteredObjectByShortName(text)) return registered;
-    if (const auto* builtIn = BuiltInObjectByName(text, false)) return builtIn;
-    if (const auto* registered = LibreSsl3::RegisteredObjectByLongName(text)) return registered;
-    return BuiltInObjectByName(text, true);
+bool CopyBuiltInObjectEncoding(const LibreSslAsn1Object* object, std::vector<unsigned char>& content) {
+    if (object->length < 0) return false;
+    if (object->length > 0 && !object->data) return false;
+    if (object->length == 0) {
+        content.clear();
+        return true;
+    }
+    content.assign(object->data, object->data + object->length);
+    return true;
 }
 
 bool EncodeObject(std::string_view text, std::vector<unsigned char>& content) {
-    if (const LibreSslAsn1Object* object = ObjectByName(text)) {
-        if (object->length < 0) return false;
-        if (object->length > 0 && !object->data) return false;
-        if (object->length == 0) {
-            content.clear();
-            return true;
-        }
-        content.assign(object->data, object->data + object->length);
-        return true;
-    }
+    if (text.empty()) return false;
+    if (LibreSsl3::CopyRegisteredObjectEncoding(text, false, content)) return true;
+    if (const LibreSslAsn1Object* object = BuiltInObjectByName(text, false))
+        return CopyBuiltInObjectEncoding(object, content);
+    if (LibreSsl3::CopyRegisteredObjectEncoding(text, true, content)) return true;
+    if (const LibreSslAsn1Object* object = BuiltInObjectByName(text, true))
+        return CopyBuiltInObjectEncoding(object, content);
     return EncodeNumericObject(text, content);
 }
 

@@ -16,8 +16,7 @@ bool EncodeRegisteredObjectText(std::string_view text, std::vector<unsigned char
 int ObjectNid(const LibreSslAsn1Object* object);
 int ShortNameNid(const char* name);
 int LongNameNid(const char* name);
-const LibreSslAsn1Object* RegisteredObjectByShortName(std::string_view name);
-const LibreSslAsn1Object* RegisteredObjectByLongName(std::string_view name);
+bool CopyRegisteredObjectEncoding(std::string_view name, bool longName, std::vector<unsigned char>& output);
 Asn1Object_nid_no_patch* DuplicateRegisteredObject(int nid);
 int CompareObjects(const LibreSslAsn1Object* first, const LibreSslAsn1Object* second);
 

@@ -274,11 +274,11 @@ struct LongNameKey {
 };
 
 template <typename Key>
-int LookupByNameIndex(const std::vector<const AddedObject*>& index, std::string_view name) {
+const AddedObject* LookupByNameIndex(const std::vector<const AddedObject*>& index, std::string_view name) {
     const auto it = std::lower_bound(index.begin(), index.end(), name,
         [](const AddedObject* entry, std::string_view value) { return Key::Get(entry) < value; });
-    if (it != index.end() && Key::Get(*it) == name) return (*it)->object.nid;
-    return 0;
+    if (it != index.end() && Key::Get(*it) == name) return *it;
+    return nullptr;
 }
 
 template <typename EntryType>
@@ -380,7 +380,8 @@ int ShortNameNid(const char* name) {
     {
         ObjectRegistry& registry = Registry();
         std::lock_guard lock(registry.mutex);
-        if (const int added = LookupByNameIndex<ShortNameKey>(registry.byShortName, name)) return added;
+        if (const AddedObject* added = LookupByNameIndex<ShortNameKey>(registry.byShortName, name))
+            return added->object.nid;
     }
     const std::vector<std::uint16_t>& order = ShortNameOrder();
     const std::uint16_t* base = order.data();
@@ -396,18 +397,15 @@ int ShortNameNid(const char* name) {
     return 0;
 }
 
-const LibreSslAsn1Object* RegisteredObjectByShortName(std::string_view name) {
+bool CopyRegisteredObjectEncoding(std::string_view name, bool longName, std::vector<unsigned char>& output) {
     ObjectRegistry& registry = Registry();
     std::lock_guard lock(registry.mutex);
-    const int nid = LookupByNameIndex<ShortNameKey>(registry.byShortName, name);
-    return nid ? LookupAddedByNid(registry.objects, nid) : nullptr;
-}
-
-const LibreSslAsn1Object* RegisteredObjectByLongName(std::string_view name) {
-    ObjectRegistry& registry = Registry();
-    std::lock_guard lock(registry.mutex);
-    const int nid = LookupByNameIndex<LongNameKey>(registry.byLongName, name);
-    return nid ? LookupAddedByNid(registry.objects, nid) : nullptr;
+    const AddedObject* added = longName
+        ? LookupByNameIndex<LongNameKey>(registry.byLongName, name)
+        : LookupByNameIndex<ShortNameKey>(registry.byShortName, name);
+    if (!added) return false;
+    output = added->data;
+    return true;
 }
 
 Asn1Object_nid_no_patch* DuplicateRegisteredObject(int nid) {
@@ -448,7 +446,8 @@ int LongNameNid(const char* name) {
     {
         ObjectRegistry& registry = Registry();
         std::lock_guard lock(registry.mutex);
-        if (const int added = LookupByNameIndex<LongNameKey>(registry.byLongName, name)) return added;
+        if (const AddedObject* added = LookupByNameIndex<LongNameKey>(registry.byLongName, name))
+            return added->object.nid;
     }
     for (int nid = 1; nid < ObjectCount; ++nid) {
         const LibreSslAsn1Object& entry = Entry(nid);
