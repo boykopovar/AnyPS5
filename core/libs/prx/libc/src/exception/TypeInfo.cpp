@@ -301,4 +301,5 @@ constinit const GuestLocale::SimpleStreamVtable _ZTVNSt3__19basic_iosIcNS_11char
     {_ZNSt3__19basic_iosIcNS_11char_traitsIcEEED1Ev_nid_postfix,
      _ZNSt3__19basic_iosIcNS_11char_traitsIcEEED0Ev_nid_postfix},
 };
+
 }

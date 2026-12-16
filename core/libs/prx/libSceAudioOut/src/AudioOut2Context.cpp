@@ -100,10 +100,6 @@ static Clock::duration GrainDuration(const AudioOut2Context& context) {
     return std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(static_cast<double>(context.grain) / AUDIO_OUT2_SAMPLE_RATE));
 }
 
-static std::uint32_t GrainBytes(const AudioOut2Context& context) {
-    return static_cast<std::uint32_t>(context.grain * OUTPUT_FRAME_BYTES);
-}
-
 static std::uint32_t CushionGrains(const AudioOut2Context& context) {
     return (CUSHION_MS * AUDIO_OUT2_SAMPLE_RATE / 1000 + context.grain - 1) / context.grain;
 }
@@ -564,8 +560,14 @@ int APS5_VABI sceAudioOut2ContextPush(AudioOut2ContextHandle ctx, uint32_t block
 int APS5_VABI sceAudioOut2ContextQueryMemory(const AudioOut2ContextParam* params, size_t* memory_size) {
     if (!params) return SCE_AUDIO_OUT2_ERROR_INVALID_ARGUMENT;
     if (!memory_size) return static_cast<int>(0x80268001);
-    const std::size_t size = CONTEXT_MEMORY_BASE + CONTEXT_MEMORY_PER_PORT * params->max_ports;
     const int savedErrno = errno;
+    static_assert(offsetof(AudioOut2ContextParam, max_ports) == 0);
+    std::uint32_t maxPorts = 0;
+    if (!GuestCopyIn_nid_no_patch(&maxPorts, params, sizeof(maxPorts))) {
+        errno = savedErrno;
+        return SCE_AUDIO_OUT2_ERROR_INVALID_ARGUMENT;
+    }
+    const std::size_t size = CONTEXT_MEMORY_BASE + CONTEXT_MEMORY_PER_PORT * maxPorts;
     const bool copied = GuestCopyOut_nid_no_patch(memory_size, &size, sizeof(size));
     errno = savedErrno;
     return copied ? 0 : SCE_AUDIO_OUT2_ERROR_INVALID_ARGUMENT;

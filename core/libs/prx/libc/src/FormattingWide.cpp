@@ -453,6 +453,8 @@ int APS5_VABI vswprintf_nid_postfix(char16_t* buffer, std::size_t size, const ch
         if (!store(error.partial)) { errno = 22; return -1; }
         if (error.invalidSequence) errno = 86;
         return -1;
+    } catch (const GuestFaultError&) {
+        throw;
     } catch (const std::exception&) {
         if (size != 0) GuestCopyOut_nid_no_patch(buffer, u"", sizeof(char16_t));
         errno = 22;
@@ -511,6 +513,8 @@ int APS5_VABI wprintf_nid_postfix(const char16_t* format, ...) {
         if (WriteWideBytes(bytes, GetNativeStream(__stdoutp_nid_postfix))) result = static_cast<int>(text.size());
     } catch (const WideEncodingError& error) {
         if (error.invalidSequence) errno = 86;
+    } catch (const GuestFaultError&) {
+        throw;
     } catch (const std::exception&) {
         errno = 22;
     }
@@ -532,6 +536,8 @@ int APS5_VABI vfwprintf_nid_postfix(FileStream* stream, const char16_t* format, 
         if (WriteWideBytes(bytes, GetNativeStream(stream))) result = static_cast<int>(text.size());
     } catch (const WideEncodingError& error) {
         if (error.invalidSequence) errno = 86;
+    } catch (const GuestFaultError&) {
+        throw;
     } catch (const std::exception&) {
         errno = 22;
     }
