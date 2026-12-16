@@ -81,6 +81,43 @@ int main() {
         Require(sceCustomMusicFileOpenRead(present, SCE_KERNEL_O_CREAT | SCE_KERNEL_O_WRONLY, 0600) >= 0, __LINE__);
         Require(sceKernelClose(sceCustomMusicFileOpenRead(present, 0, 0555)) == 0, __LINE__);
     }
+    {
+        const auto root = std::filesystem::temp_directory_path() / "anyps5-custom-music-forwarder-read";
+        std::filesystem::remove_all(root);
+        Require(std::filesystem::create_directories(root), __LINE__);
+        AddPathAlias_nid_no_patch("custom-music-forwarder-read", std::filesystem::absolute(root).string().c_str());
+        const char payload[] = "anyps5-music-read-payload";
+        const std::size_t payload_len = sizeof(payload) - 1;
+        {
+            std::FILE* f = std::fopen((root / "payload.bin").string().c_str(), "wb");
+            Require(f != nullptr, __LINE__);
+            Require(std::fwrite(payload, 1, payload_len, f) == payload_len, __LINE__);
+            Require(std::fclose(f) == 0, __LINE__);
+        }
+        const int fd = sceCustomMusicFileOpenRead("/custom-music-forwarder-read/payload.bin", 0, 0);
+        Require(fd >= 0, __LINE__);
+        std::array<char, 64> buf {};
+        Require(sceCustomMusicFileRead(fd, buf.data(), 0) == 0, __LINE__);
+        Require(sceCustomMusicFileRead(fd, nullptr, 0) == 0, __LINE__);
+        Require(sceCustomMusicFileRead(fd, buf.data(), 6) == 6, __LINE__);
+        Require(std::memcmp(buf.data(), "anyps5", 6) == 0, __LINE__);
+        const std::int64_t rest = sceCustomMusicFileRead(fd, buf.data(), buf.size());
+        Require(rest == static_cast<std::int64_t>(payload_len - 6), __LINE__);
+        Require(std::memcmp(buf.data(), "-music-read-payload", static_cast<std::size_t>(rest)) == 0, __LINE__);
+        Require(sceCustomMusicFileRead(fd, buf.data(), buf.size()) == 0, __LINE__);
+        const std::int64_t null_non_zero = sceCustomMusicFileRead(fd, nullptr, 4);
+        Require(null_non_zero < 0 && null_non_zero == sceKernelRead(fd, nullptr, 4), __LINE__);
+        Require(sceKernelClose(fd) == 0, __LINE__);
+        const std::int64_t closed_read = sceCustomMusicFileRead(fd, buf.data(), 1);
+        Require(closed_read < 0 && closed_read == sceKernelRead(fd, buf.data(), 1), __LINE__);
+        const std::int64_t bad_fd = sceCustomMusicFileRead(-1, buf.data(), buf.size());
+        Require(bad_fd < 0 && bad_fd == sceKernelRead(-1, buf.data(), buf.size()), __LINE__);
+        const std::int64_t bad_fd_null = sceCustomMusicFileRead(-1, nullptr, 4);
+        Require(bad_fd_null < 0 && bad_fd_null == sceKernelRead(-1, nullptr, 4), __LINE__);
+        const std::int64_t bad_fd_zero = sceCustomMusicFileRead(-1, nullptr, 0);
+        Require(bad_fd_zero < 0 && bad_fd_zero == sceKernelRead(-1, nullptr, 0), __LINE__);
+        std::filesystem::remove_all(root);
+    }
     Require(sceCustomMusicKernelGettimeofday(&wrapper_tv) == sceKernelGettimeofday(&callee_tv), __LINE__);
     RequireEq(sceCustomMusicKernelGettimeofday(nullptr), sceKernelGettimeofday(nullptr));
     const int pool_a = sceCustomMusicNetPoolCreate("anyps5-music-pool", 0, 0);
