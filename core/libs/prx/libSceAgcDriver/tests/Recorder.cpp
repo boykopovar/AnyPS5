@@ -17787,9 +17787,9 @@ void passShadowAliasTest(const Context& context, Recorder& recorder, std::uint64
     recorder.Sync();
     Require(aliasStamped, "the fixture did not publish an alias write to the tracker");
     Require(viewKept, "the fixture also stamped the pass shadow's own view");
-    Require(afterJoin.deferred == before.deferred + 1 && afterJoin.joined == before.joined + 1, "the pass shadow alias fixture did not join the resident staging buffer");
+    Require(afterJoin.deferred == before.deferred + 1 && afterJoin.joined == before.joined, "a pass shadow joined over a range with a second guest view");
     Require(afterWrite.joined == afterJoin.joined, "a pass shadow accepted an alias store collected between joining and publication");
-    std::cout << "pass shadow late alias write checked\n";
+    std::cout << "pass shadow over a second guest view refused\n";
 }
 #endif
 
