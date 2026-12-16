@@ -143,7 +143,7 @@ void ReadPatternOptions(FcPattern* pattern, CairoFtFontFaceKey& key) {
 }
 
 extern "C" CairoFontFace* APS5_VABI cairo_ft_font_face_create_for_pattern(FcPattern* pattern) {
-    if (!pattern) NotImplemented_nid_no_patch(__func__);
+    if (!pattern) return CairoFontFaceNilNoMemory();
     CairoFtFontFaceKey key;
     void* face{};
     FcResult result = FcPatternGetFTFace_nid_postfix(pattern, "ftface", 0, &face);

@@ -115,7 +115,12 @@ void TestErrors() {
     Require(ASN1_STRING_to_UTF8_nid_disambig1_nid_postfix(&result, &invalid) == -1);
     Require(ASN1_STRING_to_UTF8_nid_disambig1_nid_postfix(&result, nullptr) == -1);
     Asn1String valid{1, Utf8String, text, 0};
-    RequireInvalidArgument([&] { ASN1_STRING_to_UTF8_nid_disambig1_nid_postfix(nullptr, &valid); });
+    ERR_clear_error_nid_postfix();
+    Require(ASN1_STRING_to_UTF8_nid_disambig1_nid_postfix(nullptr, &valid) == -1);
+    Require(ASN1_STRING_to_UTF8_nid_disambig1_nid_postfix(nullptr, &unsupported) == -1);
+    Require(ASN1_STRING_to_UTF8_nid_disambig1_nid_postfix(nullptr, &odd) == -1);
+    Require(ASN1_STRING_to_UTF8_nid_disambig1_nid_postfix(nullptr, reinterpret_cast<Asn1String*>(std::uintptr_t{0x10})) == -1);
+    Require(ERR_get_error_nid_postfix() == 0);
     Asn1String terminated{-1, Utf8String, nullptr, 0};
     RequireInvalidArgument([&] { ASN1_STRING_to_UTF8_nid_disambig1_nid_postfix(&result, &terminated); });
     Asn1String missing{3, Utf8String, nullptr, 0};
