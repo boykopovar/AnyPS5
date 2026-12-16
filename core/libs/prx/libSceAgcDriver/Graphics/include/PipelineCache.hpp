@@ -11,6 +11,7 @@
 #include <mutex>
 #include <optional>
 #include <span>
+#include <string>
 #include <string_view>
 #include <thread>
 #include <vector>
@@ -20,10 +21,12 @@ namespace AgcDriver::Graphics {
 class PipelineCache {
 public:
     static constexpr int SaveIntervalSeconds = 10;
+    static constexpr int LongestSaveIntervalSeconds = 300;
+    static constexpr std::uint64_t PeriodicSaveBytesPerSecond = std::uint64_t{16} << 20u;
     static constexpr int SkippedSaveRetryMilliseconds = 100;
     static constexpr std::uint64_t PutOffsBeforeForcedSave = 6;
 
-    PipelineCache(const Context& context, const VkPhysicalDeviceProperties& properties, bool loadFromFile = true);
+    PipelineCache(const Context& context, const VkPhysicalDeviceProperties& properties, bool loadFromFile = true, bool readOnly = false, bool synchronizedMerge = false);
     ~PipelineCache();
 
     PipelineCache(const PipelineCache&) = delete;
@@ -37,6 +40,7 @@ public:
     static std::uint64_t PostponedSaves();
     static std::uint64_t LoadedBytes();
     static bool AffordsSave(std::uint64_t available, std::uint64_t held, std::uint64_t reserve, std::uint64_t putOffInARow);
+    static bool StopsGrowing(std::uint32_t vendorID, std::uint64_t dataBytes);
     static std::optional<std::uint64_t> ParseSetting(std::string_view text, unsigned shift);
 
     friend struct PipelineCacheTestAccess;
@@ -59,10 +63,16 @@ private:
     };
 
     File readFile() const;
+    File readFile(const std::filesystem::path& from) const;
+    File readSibling(const std::filesystem::path& folder) const;
+    void check(File& file) const;
+    bool seedLost(const std::filesystem::path& marker) const;
+    void seedFromSibling();
+    bool markSeeded(std::string_view note) const;
     std::optional<FileHeader> readHeader() const;
     void load(std::vector<std::byte>& initialData);
     void save(bool final, bool waitForPipelines);
-    static std::chrono::seconds SaveInterval();
+    static std::chrono::seconds SaveInterval(std::uint64_t lastSaveBytes);
     void run();
 
     Context context;
@@ -70,12 +80,16 @@ private:
     VkPipelineCache cache = VK_NULL_HANDLE;
     PipelineCacheSynchronization synchronization;
     std::filesystem::path path;
+    std::string pendingSeed;
     bool holdsFile = false;
+    bool readOnly = false;
+    bool synchronizedMerge = false;
     bool saving = true;
     std::size_t loadedBytes = 0;
     std::size_t settledBytes = 0;
     std::optional<FileHeader> settledFile;
     std::uint64_t putOffInARow = 0;
+    std::atomic<std::uint64_t> copiedBytes{0};
     std::mutex mutex;
     std::condition_variable wake;
     bool stopping = false;
@@ -84,8 +98,11 @@ private:
 };
 
 struct PipelineCacheTestAccess {
-    static std::chrono::seconds SaveInterval() {
-        return PipelineCache::SaveInterval();
+    static std::chrono::seconds SaveInterval(std::uint64_t lastSaveBytes) {
+        return PipelineCache::SaveInterval(lastSaveBytes);
+    }
+    static std::uint64_t LastSaveBytes(const PipelineCache& cache) {
+        return cache.copiedBytes.load(std::memory_order_relaxed);
     }
     static bool HasHeader(const PipelineCache& cache) {
         return cache.readHeader().has_value();

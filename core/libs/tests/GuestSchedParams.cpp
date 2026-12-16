@@ -4,6 +4,7 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <thread>
 #include <stdexcept>
 
@@ -83,10 +84,18 @@ static void CheckTargets() {
     KernelSchedParam validParam{};
     REQUIRE(pthread_getschedparam_nid_postfix(scePthreadSelf(), nullptr, &validParam) == GUEST_EINVAL);
     REQUIRE(pthread_getschedparam_nid_postfix(scePthreadSelf(), &validPolicy, nullptr) == GUEST_EINVAL);
-    REQUIRE(pthread_getschedparam_nid_postfix(scePthreadSelf(), reinterpret_cast<int*>(0x10), &validParam) == GUEST_EFAULT);
-    REQUIRE(pthread_getschedparam_nid_postfix(scePthreadSelf(), &validPolicy, reinterpret_cast<KernelSchedParam*>(0x10)) == GUEST_EFAULT);
-    REQUIRE(pthread_setschedparam_nid_postfix(scePthreadSelf(), 1, nullptr) == GUEST_EINVAL);
-    REQUIRE(pthread_setschedparam_nid_postfix(scePthreadSelf(), 1, reinterpret_cast<const KernelSchedParam*>(0x10)) == GUEST_EFAULT);
+    const auto faults = [](const auto& call) {
+        try {
+            call();
+        } catch (const std::runtime_error& error) {
+            return std::strstr(error.what(), "faults on") != nullptr;
+        }
+        return false;
+    };
+    REQUIRE(faults([&] { pthread_getschedparam_nid_postfix(scePthreadSelf(), reinterpret_cast<int*>(0x10), &validParam); }));
+    REQUIRE(faults([&] { pthread_getschedparam_nid_postfix(scePthreadSelf(), &validPolicy, reinterpret_cast<KernelSchedParam*>(0x10)); }));
+    REQUIRE(faults([&] { pthread_setschedparam_nid_postfix(scePthreadSelf(), 1, nullptr); }));
+    REQUIRE(faults([&] { pthread_setschedparam_nid_postfix(scePthreadSelf(), 1, reinterpret_cast<const KernelSchedParam*>(0x10)); }));
 }
 
 static constexpr int WorkerPriority = 700;

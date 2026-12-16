@@ -1229,6 +1229,8 @@ int APS5_VABI sceNpGetAccountCountryA(int user_id, void* country_code) {
 
 int APS5_VABI sceNpGetAccountIdA(int user_id, uint64_t* account_id) {
     if (user_id == USER_SERVICE_USER_ID_INVALID || !account_id) return SCE_NP_ERROR_INVALID_ARGUMENT;
+    constexpr uint64_t noAccount = 0;
+    CopyGuestOut(account_id, &noAccount, sizeof(noAccount));
     return SCE_NP_ERROR_SIGNED_OUT;
 }
 
@@ -1364,10 +1366,14 @@ int APS5_VABI sceNpSetContentRestriction(const NpContentRestriction* restriction
         const void* ageRestrictions;
     };
     if (!restriction) return SCE_NP_ERROR_INVALID_ARGUMENT;
-    const auto* fields = reinterpret_cast<const Fields*>(restriction);
-    if (fields->size != sizeof(Fields)) return SCE_NP_ERROR_INVALID_SIZE;
-    if (fields->defaultAgeRestriction < 0 || fields->ageRestrictionCount < 0 || fields->ageRestrictionCount > 0x100) return SCE_NP_ERROR_INVALID_ARGUMENT;
-    if (fields->ageRestrictionCount > 0 && !fields->ageRestrictions) return SCE_NP_ERROR_INVALID_ARGUMENT;
+    std::uint64_t size = 0;
+    if (!CopyGuestIn(&size, restriction, sizeof(size))) GuestFault_nid_no_patch(__func__);
+    if (size != sizeof(Fields)) return SCE_NP_ERROR_INVALID_SIZE;
+    Fields fields{};
+    if (!CopyGuestIn(&fields, restriction, sizeof(fields))) GuestFault_nid_no_patch(__func__);
+    if (fields.size != sizeof(Fields)) return SCE_NP_ERROR_INVALID_SIZE;
+    if (fields.defaultAgeRestriction < 0 || fields.ageRestrictionCount < 0 || fields.ageRestrictionCount > 0x100) return SCE_NP_ERROR_INVALID_ARGUMENT;
+    if (fields.ageRestrictionCount > 0 && !fields.ageRestrictions) return SCE_NP_ERROR_INVALID_ARGUMENT;
     return 0;
 }
 
@@ -1482,17 +1488,14 @@ int APS5_VABI sceNpGetSandboxInfo(void* sandbox_info) {
     return 0;
 }
 
-APS5_EXPORT("8weiQyIdI3A", sceNpUnknown_8weiQyIdI3A);
-int APS5_VABI sceNpUnknown_8weiQyIdI3A(int userId, const NpOnlineId* buffer) {
-    (void)userId;
-    (void)buffer;
-    NotImplemented_nid_no_patch(__func__);
+int APS5_VABI sceNpSetNotifyPremiumAddcontEntitlement(int userId, const NpUnifiedEntitlementLabel* entitlementLabel) {
+    if (userId == USER_SERVICE_USER_ID_INVALID || !entitlementLabel) return SCE_NP_ERROR_INVALID_ARGUMENT;
+    NpUnifiedEntitlementLabel label{};
+    if (!CopyGuestIn(&label, entitlementLabel, sizeof(label)) || label.data[0] == '\0') return SCE_NP_ERROR_INVALID_ARGUMENT;
     return 0;
 }
 
-APS5_EXPORT("WxLcN76q19o", sceNpUnknown_WxLcN76q19o);
-int APS5_VABI sceNpUnknown_WxLcN76q19o(void) {
-    NotImplemented_nid_no_patch(__func__);
+int APS5_VABI sceNpClearNotifyPremiumAddcontEntitlement(void) {
     return 0;
 }
 

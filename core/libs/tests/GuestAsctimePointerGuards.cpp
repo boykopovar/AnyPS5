@@ -1,6 +1,7 @@
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestTime.hpp"
+#include "prx/libc/include/SonyCrt.hpp"
 #include "prx/libSceIme/include/ImeFilterText.hpp"
 #include <array>
 #include <cerrno>
@@ -221,6 +222,54 @@ void FilterTextPointerGuards() {
     }, "filter long filtered prefix hitting guard page");
 }
 
+template<typename TCall> void RequireFault(TCall call, const char* message) {
+    bool faulted = false;
+    errno = 73;
+    try { call(); }
+    catch (const GuestFaultError&) { faulted = true; }
+    Require(faulted && errno == 73, message);
+}
+
+void SafePointerGuards() {
+    constexpr std::size_t textBytes = 26;
+    constexpr std::size_t readBytes = offsetof(GuestTm, tm_isdst);
+    const auto time = Time();
+    const std::int64_t epoch = 0;
+    std::array<char, 32> output;
+    output.fill('#');
+    {
+        Pages pages;
+        auto* const edge = pages.End() - readBytes;
+        std::memcpy(edge, &time, readBytes);
+        errno = 73;
+        Require(asctime_s_nid_postfix(output.data(), textBytes, reinterpret_cast<const GuestTm*>(edge)) == 0, "asctime_s time before an unreadable page");
+        Require(std::strcmp(output.data(), "Fri Oct  2 13:05:09 2026\n") == 0 && output[textBytes] == '#' && errno == 73, "asctime_s reads only the checked fields");
+        output.fill('#');
+        RequireFault([&] { asctime_s_nid_postfix(output.data(), textBytes, reinterpret_cast<const GuestTm*>(edge + 4)); }, "asctime_s time across an unreadable page");
+        for (char value : output) Require(value == '#', "asctime_s with an unreadable time leaves the buffer");
+    }
+    {
+        Pages pages;
+        auto* const text = reinterpret_cast<char*>(pages.End());
+        Require(asctime_s_nid_postfix(text - textBytes, 100, &time) == 0, "asctime_s text before an unwritable page");
+        Require(std::strcmp(text - textBytes, "Fri Oct  2 13:05:09 2026\n") == 0, "asctime_s text before an unwritable page is complete");
+        Require(ctime_s_nid_postfix(text - textBytes, 100, &epoch) == 0, "ctime_s text before an unwritable page");
+        RequireFault([&] { asctime_s_nid_postfix(text - textBytes + 1, 100, &time); }, "asctime_s text across an unwritable page");
+        RequireFault([&] { ctime_s_nid_postfix(text - textBytes + 1, 100, &epoch); }, "ctime_s text across an unwritable page");
+        RequireFault([&] { asctime_s_nid_postfix(text, 100, nullptr); }, "asctime_s terminator on an unwritable page");
+        RequireFault([&] { ctime_s_nid_postfix(text, 100, nullptr); }, "ctime_s terminator on an unwritable page");
+        const auto* const unreadable = reinterpret_cast<const std::int64_t*>(pages.End());
+        Require(ctime_s_nid_postfix(output.data(), textBytes, unreadable) == EINVAL && output[0] == '\0', "ctime_s with an unreadable time");
+    }
+    {
+        Pages pages;
+        pages.ReadOnly();
+        auto* const text = reinterpret_cast<char*>(pages.End()) - 32;
+        RequireFault([&] { asctime_s_nid_postfix(text, 32, &time); }, "asctime_s read-only buffer");
+        RequireFault([&] { ctime_s_nid_postfix(text, 32, &epoch); }, "ctime_s read-only buffer");
+    }
+}
+
 void Valid() {
     auto time = Time();
     std::array<char, 64> output;
@@ -249,6 +298,7 @@ void Valid() {
     Require(asctime_r_nid_postfix(reinterpret_cast<const GuestTm*>(pages.End() - 32), output.data()) == output.data(), "only formatter fields are read");
     Require(std::strcmp(output.data(), "Fri Oct  2 13:05:09 2026\n") == 0, "boundary input formatting");
     FilterTextPointerGuards();
+    SafePointerGuards();
 }
 
 }

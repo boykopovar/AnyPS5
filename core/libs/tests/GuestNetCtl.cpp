@@ -60,6 +60,17 @@ namespace {
 
 void Require(bool value) { if (!value) std::abort(); }
 
+template <typename Fn>
+bool Faults(Fn&& fn) {
+    try {
+        fn();
+    } catch (const std::runtime_error& error) {
+        const char* message = error.what();
+        return std::strstr(message, "sceNetCtlGetNatInfo") != nullptr && std::strstr(message, "faults on") != nullptr;
+    }
+    return false;
+}
+
 constexpr int kErrInvalidCode = static_cast<int>(0x80412106);
 constexpr int kErrInvalidAddr = static_cast<int>(0x80412107);
 constexpr int kErrNotConnected = static_cast<int>(0x80412108);
@@ -155,6 +166,10 @@ void CheckCallbacks() {
     Require(g_self.calls == 1);
 
     Require(sceNetCtlRegisterCallback(RecordSecond, &secondProbe, &second) == 0 && second == 1);
+    sceInetStatTerm();
+    Require(sceNetCtlUnregisterCallback(second) == 0);
+    Require(sceNetCtlRegisterCallback(RecordSecond, &secondProbe, &second) == 0 && second == 1);
+    Require(NetCtlInitCalls_nid_no_patch() == initCalls + 1);
     sceNetCtlTerm();
     Require(sceNetCtlCheckCallback() == 0);
     Require(g_first.calls == 1 && g_second.calls == 1 && g_v6.calls == 1);
@@ -872,7 +887,7 @@ int main() {
     Require(sceNetCtlGetWifiType(unwritable) == kErrInvalidAddr);
     Require(sceNetCtlGetNatInfo(nullptr) == kErrInvalidAddr);
     errno = 73;
-    Require(sceNetCtlGetNatInfo(reinterpret_cast<NetCtlNatInfo*>(0x10)) == kErrInvalidAddr);
+    Require(Faults([&] { sceNetCtlGetNatInfo(reinterpret_cast<NetCtlNatInfo*>(0x10)); }));
     Require(errno == 73);
     Require(sceNetCtlGetIfStat(nullptr) == kErrInvalidAddr);
     errno = 71;

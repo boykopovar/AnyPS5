@@ -282,6 +282,95 @@ void CheckNarrowAllocationFailure(const GuestLocale::LocinfoStorage* locinfo) {
     Require(g_liveAllocations == 0, "the narrow constructor frees partially allocated strings");
 }
 
+void CheckNarrowGetcat(bool international, std::size_t (APS5_VABI *getcat)(GuestLocale::Facet**, const GuestLocale::Implementation* const*)) {
+    Require(g_liveAllocations == 0, "narrow _Getcat starts with balanced allocations");
+    Require(getcat(nullptr, nullptr) == 3, "narrow _Getcat without a facet slot returns the monetary category");
+    Require(g_liveAllocations == 0, "narrow _Getcat allocates nothing without a facet slot");
+
+    GuestLocale::Facet existing{};
+    GuestLocale::Facet* slot = &existing;
+    Require(getcat(&slot, nullptr) == 3 && slot == &existing, "narrow _Getcat preserves an existing facet without reading the locale");
+    Require(g_liveAllocations == 0, "narrow _Getcat allocates nothing when the slot is already filled");
+
+    GuestLocale::Implementation classic{};
+    classic.name = "C";
+    const GuestLocale::Implementation* locale = &classic;
+    {
+        const ScopedMonetaryConventions custom;
+        slot = nullptr;
+        Require(getcat(&slot, &locale) == 3 && slot != nullptr, "narrow _Getcat builds the facet for an empty slot");
+        Require(g_liveAllocations == 5, "narrow _Getcat allocates the facet and its four strings");
+        auto* facet = reinterpret_cast<MpunctFacet<char>*>(slot);
+        Require(facet->base.vtable != nullptr && facet->base.references == 0 && facet->base.reserved == 0,
+            "narrow _Getcat constructs the facet with zero references");
+        Require(facet->international == international, "narrow _Getcat records the policy international flag");
+        Require(Same(facet->grouping, "\3") && facet->decimalPoint == ',' && facet->thousandsSep == '.',
+            "narrow _Getcat reads the monetary grouping and separators");
+        Require(Same(facet->currency, international ? "EUR " : "EUR"),
+            "narrow _Getcat picks the local or international currency symbol");
+        Require(Same(facet->positiveSign, "+") && Same(facet->negativeSign, "CR"),
+            "narrow _Getcat reads both monetary signs");
+        Require(facet->fractionDigits == (international ? 3 : 2),
+            "narrow _Getcat picks the local or international fraction digits");
+        Require(Same(facet->positivePattern, "$+xv") && Same(facet->negativePattern, "$+xv"),
+            "narrow _Getcat constructs the facet with _Isdef set");
+
+        GuestLocale::String symbol{};
+        Vtable(facet).currencySymbol(&symbol, facet);
+        Require(symbol.size == (international ? 4 : 3) && std::strcmp(symbol.buffer, international ? "EUR " : "EUR") == 0,
+            "narrow _Getcat installs a vtable whose do_curr_symbol returns the policy currency");
+        Require(Vtable(facet).fracDigits(facet) == (international ? 3 : 2),
+            "narrow _Getcat installs a vtable whose do_frac_digits returns the policy fraction digits");
+        Require(Same(Vtable(facet).positiveFormat(facet), "$+xv") && Same(Vtable(facet).negativeFormat(facet), "$+xv"),
+            "narrow _Getcat installs a vtable whose do_pos_format and do_neg_format return the default patterns");
+        Require(g_liveAllocations == 5, "narrow _Getcat inline currency string query allocates nothing");
+
+        facet->base.vtable->deleteObject(&facet->base);
+        Require(g_liveAllocations == 0, "the facet from narrow _Getcat is released by its own deleting destructor");
+    }
+
+    slot = nullptr;
+    RequireInvalidArgument([&] { getcat(&slot, nullptr); }, "narrow _Getcat rejects a null locale pointer when building a facet");
+    Require(slot == nullptr && g_liveAllocations == 0, "narrow _Getcat leaves the slot unchanged and balanced on null locale");
+
+    RequireInvalidArgument([&] { getcat(reinterpret_cast<GuestLocale::Facet**>(std::uintptr_t{0x10}), nullptr); },
+        "narrow _Getcat rejects an unreadable facet slot");
+    RequireInvalidArgument([&] { getcat(&slot, reinterpret_cast<const GuestLocale::Implementation* const*>(std::uintptr_t{0x10})); },
+        "narrow _Getcat rejects an unreadable locale pointer");
+    const GuestLocale::Implementation* unreadableLocale = reinterpret_cast<const GuestLocale::Implementation*>(std::uintptr_t{0x10});
+    RequireInvalidArgument([&] { getcat(&slot, &unreadableLocale); }, "narrow _Getcat rejects an unreadable locale implementation");
+    Require(slot == nullptr && g_liveAllocations == 0, "narrow _Getcat leaves the slot unchanged and balanced on unreadable pointers");
+
+    const GuestLocale::Implementation* none = nullptr;
+    RequireInvalidArgument([&] { getcat(&slot, &none); }, "narrow _Getcat rejects a locale without an implementation via empty name");
+    Require(slot == nullptr && g_liveAllocations == 0, "narrow _Getcat frees the facet on an empty locale name");
+
+    classic.name = nullptr;
+    RequireInvalidArgument([&] { getcat(&slot, &locale); }, "narrow _Getcat rejects a locale with a null name");
+    Require(slot == nullptr && g_liveAllocations == 0, "narrow _Getcat frees the facet on a null locale name");
+
+    classic.name = "fr_FR";
+    RequireInvalidArgument([&] { getcat(&slot, &locale); }, "narrow _Getcat rejects an unsupported locale name");
+    Require(slot == nullptr && g_liveAllocations == 0, "narrow _Getcat frees the facet on an unsupported locale name");
+
+    classic.name = "C";
+    for (const int failAfter : {0, 1, 2, 3, 4}) {
+        slot = nullptr;
+        g_allocationsBeforeFailure = failAfter;
+        bool failed = false;
+        try {
+            getcat(&slot, &locale);
+        } catch (const std::bad_alloc&) {
+            failed = true;
+        }
+        const bool exhausted = g_allocationsBeforeFailure == 0;
+        g_allocationsBeforeFailure = -1;
+        Require(failed && exhausted, "narrow _Getcat propagates std::bad_alloc from the injected allocation failure");
+        Require(slot == nullptr && g_liveAllocations == 0,
+            "narrow _Getcat leaves the slot untouched and frees partial allocations on failure");
+    }
+}
+
 template<typename Text> void CheckMpunct(void (APS5_VABI *refsOnly)(MpunctFacet<Text>*, std::size_t, bool), void (APS5_VABI *deleting)(MpunctFacet<Text>*)) {
     for (const bool international : {false, true}) {
         auto* object = NewFacet<Text>();
@@ -293,6 +382,112 @@ template<typename Text> void CheckMpunct(void (APS5_VABI *refsOnly)(MpunctFacet<
     }
     RequireInvalidArgument([&] { refsOnly(nullptr, 0, false); }, "the _Mpunct size_t constructor rejects a null facet");
     RequireInvalidArgument([&] { deleting(nullptr); }, "the _Mpunct deleting destructor rejects a null facet");
+}
+
+template<typename Text> void CheckMpunctMembers(
+    void (APS5_VABI *named)(MpunctFacet<Text>*, const char*, std::size_t, bool, bool),
+    void (APS5_VABI *init)(MpunctFacet<Text>*, const GuestLocale::LocinfoStorage*, bool),
+    void (APS5_VABI *complete)(MpunctFacet<Text>*),
+    void (APS5_VABI *deleting)(MpunctFacet<Text>*),
+    const GuestLocale::LocinfoStorage* locinfo) {
+    for (const bool international : {false, true}) {
+        auto* object = NewFacet<Text>();
+        named(object, "C", 4, international, false);
+        Require(object->base.vtable != nullptr && object->base.references == 4, "the named _Mpunct constructor installs the vtable and count");
+        RequireClassic(object, international, "the named _Mpunct constructor reads the C monetary conventions");
+        deleting(object);
+        Require(g_liveAllocations == 0, "the named _Mpunct facet is released by the deleting destructor");
+    }
+    {
+        const ScopedMonetaryConventions custom;
+        for (const bool international : {false, true}) {
+            for (const bool isDefault : {false, true}) {
+                MpunctFacet<Text> object{};
+                named(&object, "C", 1, international, isDefault);
+                Require(object.international == international && Same(object.currency, international ? "EUR " : "EUR"), "the named _Mpunct constructor picks the local or international symbol");
+                Require(object.fractionDigits == (international ? 3 : 2), "the named _Mpunct constructor picks the local or international fraction digits");
+                const bool fixed = international || isDefault;
+                Require(Same(object.positivePattern, fixed ? "$+xv" : "+v $") && Same(object.negativePattern, fixed ? "$+xv" : "$+vx"), "the named _Mpunct constructor applies _Isdef to both patterns");
+                complete(&object);
+                Require(g_liveAllocations == 0, "the _Mpunct complete destructor releases the four strings");
+            }
+        }
+        for (const bool international : {false, true}) {
+            MpunctFacet<Text> object{};
+            object.international = international;
+            init(&object, locinfo, false);
+            Require(object.base.vtable == nullptr && object.base.references == 0, "_Init leaves the facet header alone");
+            Require(Same(object.grouping, "\3") && object.decimalPoint == ',' && object.thousandsSep == '.', "_Init reads the monetary separators and grouping");
+            Require(Same(object.currency, international ? "EUR " : "EUR") && Same(object.positiveSign, "+") && Same(object.negativeSign, "CR"), "_Init follows the _International member for the symbol");
+            Require(object.fractionDigits == (international ? 3 : 2), "_Init follows the _International member for the fraction digits");
+            Require(Same(object.positivePattern, international ? "$+xv" : "+v $") && Same(object.negativePattern, international ? "$+xv" : "$+vx"), "_Init builds both patterns with _Makpat");
+            complete(&object);
+            init(&object, locinfo, true);
+            Require(Same(object.positivePattern, "$+xv") && Same(object.negativePattern, "$+xv"), "_Init with _Isdef uses $+xv for both patterns");
+            complete(&object);
+            Require(g_liveAllocations == 0, "_Init and the complete destructor balance their allocations");
+        }
+    }
+    MpunctFacet<Text> rejected{};
+    RequireInvalidArgument([&] { named(&rejected, "fr_FR", 0, false, false); }, "the named _Mpunct constructor rejects an unsupported locale");
+    RequireInvalidArgument([&] { named(nullptr, "C", 0, false, false); }, "the named _Mpunct constructor rejects a null facet");
+    RequireInvalidArgument([&] { init(&rejected, nullptr, false); }, "_Init rejects a null _Locinfo");
+    RequireInvalidArgument([&] { init(nullptr, locinfo, false); }, "_Init rejects a null facet");
+    RequireInvalidArgument([&] { complete(nullptr); }, "the _Mpunct complete destructor rejects a null facet");
+    Require(g_liveAllocations == 0, "rejected _Mpunct calls allocate nothing");
+}
+
+void CheckWideGetcat(bool international, std::size_t (APS5_VABI *getcat)(GuestLocale::Facet**, const GuestLocale::Implementation* const*)) {
+    Require(getcat(nullptr, nullptr) == 3, "_Getcat without a facet slot returns the monetary category");
+    GuestLocale::Facet existing{};
+    GuestLocale::Facet* slot = &existing;
+    Require(getcat(&slot, nullptr) == 3 && slot == &existing, "_Getcat keeps a facet that is already there");
+    Require(g_liveAllocations == 0, "_Getcat allocates nothing when the slot is filled");
+
+    GuestLocale::Implementation classic{};
+    classic.name = "C";
+    const GuestLocale::Implementation* locale = &classic;
+    {
+        const ScopedMonetaryConventions custom;
+        slot = nullptr;
+        Require(getcat(&slot, &locale) == 3 && slot != nullptr, "_Getcat builds the facet for an empty slot");
+        auto* facet = reinterpret_cast<MpunctFacet<std::uint16_t>*>(slot);
+        Require(facet->base.vtable != nullptr && facet->base.references == 0 && facet->international == international, "_Getcat builds a facet of its own specialization with no references");
+        Require(Same(facet->currency, international ? "EUR " : "EUR") && facet->fractionDigits == (international ? 3 : 2), "_Getcat reads the local or international conventions");
+        Require(Same(facet->positivePattern, "$+xv") && Same(facet->negativePattern, "$+xv"), "_Getcat builds the facet with _Isdef set");
+        GuestLocale::String symbol{};
+        Vtable(facet).currencySymbol(&symbol, facet);
+        Require(ReadWide(symbol) == (international ? u"EUR " : u"EUR"), "the facet from _Getcat answers do_curr_symbol");
+        facet->base.vtable->deleteObject(&facet->base);
+        Require(g_liveAllocations == 0, "the facet from _Getcat is released by its deleting destructor");
+    }
+
+    slot = nullptr;
+    RequireInvalidArgument([&] { getcat(&slot, nullptr); }, "_Getcat rejects a null locale when it has to build the facet");
+    classic.name = "fr_FR";
+    RequireInvalidArgument([&] { getcat(&slot, &locale); }, "_Getcat rejects a locale name _Locinfo cannot open");
+    const GuestLocale::Implementation* none = nullptr;
+    RequireInvalidArgument([&] { getcat(&slot, &none); }, "_Getcat passes the empty name of a locale without an implementation to _Locinfo");
+    Require(slot == nullptr && g_liveAllocations == 0, "a failed _Getcat stores no facet and frees the object");
+}
+
+void CheckRemainingMembers(const GuestLocale::LocinfoStorage* locinfo) {
+    CheckMoneypunct<std::uint16_t>({false,
+        _ZNSt10moneypunctIwLb0EEC1EPKcm_nid_postfix, _ZNSt10moneypunctIwLb0EEC2EPKcm_nid_postfix,
+        _ZNSt10moneypunctIwLb0EEC1ERKSt8_Locinfomb_nid_postfix, _ZNSt10moneypunctIwLb0EEC2ERKSt8_Locinfomb_nid_postfix,
+        _ZNSt10moneypunctIwLb0EEC1Em_nid_postfix, _ZNSt10moneypunctIwLb0EEC2Em_nid_postfix,
+        _ZNSt10moneypunctIwLb0EED0Ev_nid_postfix, _ZNSt10moneypunctIwLb0EED1Ev_nid_postfix, _ZNSt10moneypunctIwLb0EED2Ev_nid_postfix}, locinfo);
+    CheckMoneypunct<std::uint16_t>({true,
+        _ZNSt10moneypunctIwLb1EEC1EPKcm_nid_postfix, _ZNSt10moneypunctIwLb1EEC2EPKcm_nid_postfix,
+        _ZNSt10moneypunctIwLb1EEC1ERKSt8_Locinfomb_nid_postfix, _ZNSt10moneypunctIwLb1EEC2ERKSt8_Locinfomb_nid_postfix,
+        _ZNSt10moneypunctIwLb1EEC1Em_nid_postfix, _ZNSt10moneypunctIwLb1EEC2Em_nid_postfix,
+        _ZNSt10moneypunctIwLb1EED0Ev_nid_postfix, _ZNSt10moneypunctIwLb1EED1Ev_nid_postfix, _ZNSt10moneypunctIwLb1EED2Ev_nid_postfix}, locinfo);
+    CheckWideGetcat(false, _ZNSt10moneypunctIwLb0EE7_GetcatEPPKNSt6locale5facetEPKS1__nid_postfix);
+    CheckWideGetcat(true, _ZNSt10moneypunctIwLb1EE7_GetcatEPPKNSt6locale5facetEPKS1__nid_postfix);
+    CheckMpunctMembers<char>(_ZNSt7_MpunctIcEC2EPKcmbb_nid_postfix, _ZNSt7_MpunctIcE5_InitERKSt8_Locinfob_nid_postfix,
+        _ZNSt7_MpunctIcED1Ev_nid_postfix, _ZNSt7_MpunctIcED0Ev_nid_postfix, locinfo);
+    CheckMpunctMembers<std::uint16_t>(_ZNSt7_MpunctIwEC2EPKcmbb_nid_postfix, _ZNSt7_MpunctIwE5_InitERKSt8_Locinfob_nid_postfix,
+        _ZNSt7_MpunctIwED1Ev_nid_postfix, _ZNSt7_MpunctIwED0Ev_nid_postfix, locinfo);
 }
 
 }
@@ -337,8 +532,11 @@ int main() {
     Require(g_liveAllocations == 0, "the international deleting destructor releases the facet and its strings");
     CheckMakpat(&locinfo);
     CheckNarrowAllocationFailure(&locinfo);
+    CheckNarrowGetcat(false, _ZNSt10moneypunctIcLb0EE7_GetcatEPPKNSt6locale5facetEPKS1__nid_postfix);
+    CheckNarrowGetcat(true, _ZNSt10moneypunctIcLb1EE7_GetcatEPPKNSt6locale5facetEPKS1__nid_postfix);
     CheckMpunct<char>(_ZNSt7_MpunctIcEC2Emb_nid_postfix, _ZNSt7_MpunctIcED0Ev_nid_postfix);
     CheckMpunct<std::uint16_t>(_ZNSt7_MpunctIwEC2Emb_nid_postfix, _ZNSt7_MpunctIwED0Ev_nid_postfix);
+    CheckRemainingMembers(&locinfo);
 
     _ZNSt8_LocinfoD1Ev_nid_postfix(&locinfo);
     Require(g_liveAllocations == 0, "all moneypunct heap allocations were released");

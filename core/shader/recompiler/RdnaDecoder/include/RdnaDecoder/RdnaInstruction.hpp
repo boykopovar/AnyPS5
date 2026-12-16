@@ -90,6 +90,7 @@ enum RdnaImageSampleFlag : std::uint32_t {
     RdnaImageSampleFlagGatherHorizontal = 1u << 9u,
     RdnaImageSampleFlagAdjust = 1u << 10u,
     RdnaImageSampleFlagG16 = 1u << 11u,
+    RdnaImageSampleFlagGatherEight = 1u << 14u,
 };
 
 inline constexpr std::uint32_t RdnaImageSampleGradientCountShift = 12u;
@@ -158,6 +159,7 @@ struct RdnaInstruction {
     RdnaOperand destination2{};
     std::uint32_t sourceCount = 0;
     std::uint32_t secondaryOffset = 0;
+    bool offsetFromAddress = false;
     std::uint32_t dataComponents = 0;
     std::uint32_t dataBits = 32;
     std::uint32_t dataFormat = 0;
@@ -174,6 +176,7 @@ struct RdnaInstruction {
     bool slc = false;
     bool idxen = false;
     bool offen = false;
+    bool addr64 = false;
     bool lds = false;
     std::uint32_t branchTarget = 0;
     bool exportValidMask = false;

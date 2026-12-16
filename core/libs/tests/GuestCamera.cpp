@@ -15,6 +15,8 @@ constexpr int ErrorNotInit = static_cast<int>(0x802E0002u);
 constexpr int ErrorNotOpen = static_cast<int>(0x802E0004u);
 constexpr int ErrorFormatUnknown = static_cast<int>(0x802E0007u);
 constexpr int ErrorNotConnected = static_cast<int>(0x802E0010u);
+constexpr int MbisAccessDenied = static_cast<int>(0x809B0080u);
+constexpr int MbisFatal = static_cast<int>(0x809B00FFu);
 constexpr std::int32_t SystemUser = 0xFF;
 
 void Require(bool condition, const char* message) {
@@ -149,6 +151,7 @@ void CheckSystemCalls(bool open) {
     Require(sceCameraSetTrackerMode(2) == ErrorParam && sceCameraSetTrackerMode(UINT32_MAX) == ErrorParam, "a tracker mode above 1 must be rejected");
     Require(sceCameraSetDebugStop(2) == ErrorParam && sceCameraSetDebugStop(UINT32_MAX) == ErrorParam, "a debug stop above 1 must be rejected");
     Require(sceCameraSetDebugStop(0) == 0 && sceCameraSetDebugStop(1) == 0, "debug stop 0 and 1 must answer 0");
+    Require(sceCameraSetForceActivate(0) == ErrorParam && sceCameraSetForceActivate(-1) == ErrorParam, "force activate must reject a non-positive handle");
     Require(sceCameraOpenByModuleId(1, 0, 0, nullptr, 0) == ErrorParam, "open by module must reject a user other than the system user");
     Require(sceCameraOpenByModuleId(SystemUser, 1, 0, nullptr, 0) == ErrorParam && sceCameraOpenByModuleId(SystemUser, 0, 1, nullptr, 0) == ErrorParam, "open by module must reject a type or index other than 0");
     CheckVideoSync(open);
@@ -162,7 +165,17 @@ void CheckSystemCalls(bool open) {
         Require(sceCameraSetCalibDataForEve(3, calib.data(), 0, info.data()) == ErrorNotInit, "Eve calibration data before open must report NOT_INIT");
         Require(sceCameraInitializeRegistryCalibData() == ErrorNotInit, "registry calibration before open must report NOT_INIT");
         Require(sceCameraGetCalibDataFromDevice(1, calib.data()) == ErrorNotInit, "device calibration before open must report NOT_INIT");
+        Require(sceCameraSetForceActivate(1) == ErrorNotOpen, "force activate before open must report NOT_OPEN");
         return;
+    }
+    {
+        bool forceThrew = false;
+        try {
+            static_cast<void>(sceCameraSetForceActivate(1));
+        } catch (const std::runtime_error&) {
+            forceThrew = true;
+        }
+        Require(forceThrew, "force activate on an open handle must throw");
     }
     Require(sceCameraSetCalibData(2, calib.data(), 0, info.data()) == ErrorParam, "calibration data while open must reject an id other than 1");
     Require(sceCameraSetCalibData(1, calib.data(), 0, info.data()) == ErrorNotConnected, "calibration data while open with no camera must report NOT_CONNECTED");
@@ -246,6 +259,7 @@ void CheckClose() {
         Require(sceCameraStop(handle) == ErrorNotOpen, "stop must reject a stale or fabricated handle");
         Require(sceCameraStopByHandle(handle) == ErrorNotOpen, "stop by handle must reject a stale or fabricated handle");
         Require(sceCameraIsValidFrameData(handle, &frame) == ErrorNotOpen, "frame validation must reject a stale or fabricated handle");
+        Require(sceCameraSetForceActivate(handle) == ErrorNotOpen, "force activate must reject a stale or fabricated handle");
         Require(sceCameraStop(2) == 0, "the second session must remain open");
     }
     const int third = sceCameraOpen(SystemUser, 0, 0, nullptr);
@@ -259,6 +273,25 @@ void CheckClose() {
     Require(sceCameraClose(reopened) == 0, "closing the reopened handle must succeed");
 }
 
+}
+
+void CheckMbusAndInertAnswers() {
+    Require(sceCameraChangeAppModuleState(0) == MbisAccessDenied, "change module state 0 must answer MBIS_ACCESS_DENIED");
+    for (const std::int32_t id : {1, 2, 3, -1}) {
+        Require(sceCameraChangeAppModuleState(id) == MbisFatal, "change module state must answer MBIS_FATAL for a non-zero id");
+    }
+    unsigned char buffer[16];
+    for (unsigned char& byte : buffer) byte = 0xA5;
+    Require(sceCameraSetAppModuleFocus(0, buffer) == MbisAccessDenied, "app module focus 0 must answer MBIS_ACCESS_DENIED");
+    Require(sceCameraSetAppModuleFocus(1, buffer) == MbisAccessDenied, "app module focus 1 must answer MBIS_ACCESS_DENIED");
+    Require(sceCameraSetAppModuleFocus(1, nullptr) == MbisAccessDenied, "app module focus must not read its second argument");
+    bool untouched = true;
+    for (unsigned char byte : buffer) untouched = untouched && byte == 0xA5;
+    Require(untouched, "app module focus must write nothing");
+    Require(sceCameraWaitForEveReady() == 0, "waiting for Eve must answer 0");
+    Require(sceCameraSetUacModeInternal() == 0, "the UAC mode setter must answer 0");
+    Require(sceCameraSetProcessFocus(0, buffer) == 0, "process focus must answer 0");
+    Require(sceCameraSetProcessFocusByHandle(0) == 0, "process focus by handle must answer 0");
 }
 
 int main() {
@@ -305,6 +338,7 @@ int main() {
     CheckStart();
     CheckFrames();
     CheckClose();
+    CheckMbusAndInertAnswers();
     Require(sceCameraGetCalibData() == ErrorNotConnected, "calibration data must report NOT_CONNECTED after closing");
     return 0;
 }

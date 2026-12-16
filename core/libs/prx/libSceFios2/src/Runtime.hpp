@@ -29,9 +29,13 @@ struct OpInfo {
     void* buffer = nullptr;
 };
 
+struct ArchiveFile;
+
 struct FileHandle {
     std::mutex mutex;
     int descriptor = -1;
+    std::shared_ptr<ArchiveFile> archiveFile;
+    std::int64_t archiveOffset = 0;
     std::string path;
     SceFiosOpenParams params{};
 };
@@ -49,6 +53,8 @@ bool CopyOut(void* destination, const void* source, std::size_t bytes);
 bool CopyIn(void* destination, const void* source, std::size_t bytes);
 std::int32_t SyncStatus(SceFiosOp op);
 std::int64_t SyncCount(SceFiosOp op);
+std::int64_t TransferCount(const Completion& completion);
+void CompleteRead(Completion& completion, std::int64_t count, std::uint64_t length);
 std::uint64_t TimespecToDate(std::int64_t seconds, std::int64_t nanoseconds);
 
 SceFiosOp Submit(const SceFiosOpAttr* attr, OpInfo info, Work work, ExecutionPolicy policy = Async);
@@ -57,12 +63,15 @@ std::int32_t Wait(SceFiosOp op);
 std::int32_t WaitUntil(SceFiosOp op, SceFiosTime deadline);
 bool SyncWait(SceFiosOp op, Completion& completion);
 bool OpDone(SceFiosOp op);
+bool OpPriority(SceFiosOp op, std::int32_t& priority);
 bool DeleteOp(SceFiosOp op);
 bool CancelOp(SceFiosOp op);
 bool OpIsCancelled(SceFiosOp op);
 bool QueryOp(SceFiosOp op, std::int64_t& request, std::int64_t& actual, std::int64_t& offset);
 bool OpError(SceFiosOp op, std::int32_t& error);
+bool OpErrorAndPath(SceFiosOp op, std::int32_t& error, std::string& path);
 std::int32_t SetOpBuffer(SceFiosOp op, void* buffer);
+void SetOpPriority(SceFiosOp op, std::int32_t priority);
 const SceFiosOpAttr* OpAttr(SceFiosOp op);
 const char* OpPath(SceFiosOp op);
 void* OpBuffer(SceFiosOp op);

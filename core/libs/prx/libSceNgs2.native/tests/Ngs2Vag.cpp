@@ -2,6 +2,7 @@
 
 #include "prx/libc/include/General.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cstring>
@@ -281,6 +282,115 @@ static void TestHistory() {
     }
 }
 
+static std::vector<std::uint8_t> NoisyVag(std::uint32_t channels, std::uint32_t frames) {
+    auto data = Vag(channels, frames);
+    std::uint32_t seed = 1;
+    for (std::uint32_t frame = 0; frame < frames; ++frame) {
+        for (std::uint32_t channel = 0; channel < channels; ++channel) {
+            auto* unit = Unit(data, channels, frame, channel);
+            unit[0] = static_cast<std::uint8_t>((1 + frame % 4) << 4 | 5);
+            for (std::uint32_t byte = 2; byte < FrameBytes; ++byte) {
+                seed = seed * 1103515245 + 12345;
+                unit[byte] = static_cast<std::uint8_t>(seed >> 16);
+            }
+        }
+    }
+    return data;
+}
+
+static constexpr std::uint32_t StreamFrames = 60;
+
+static std::vector<std::int32_t> PlayWhole(const std::vector<std::uint8_t>& data, std::uint32_t channels, std::uint32_t samples, std::uint32_t grains) {
+    Playback playback(channels);
+    const Ngs2WaveformBlock block{HeaderSize, StreamFrames * channels * FrameBytes, 0, 0, samples, 0, 0};
+    playback.Add(data.data(), &block, 1);
+    std::vector<std::int32_t> output;
+    for (std::uint32_t grain = 0; grain < grains; ++grain) {
+        const auto part = playback.Render();
+        output.insert(output.end(), part.begin(), part.end());
+    }
+    return output;
+}
+
+static void TestAppend(std::uint32_t channels, std::uint32_t pieceFrames, bool contiguous, bool allAtOnce) {
+    constexpr std::uint32_t samples = StreamFrames * FrameSamples - 5;
+    constexpr std::uint32_t grains = samples / Grain + 3;
+    const auto data = NoisyVag(channels, StreamFrames);
+    const auto whole = PlayWhole(data, channels, samples, grains);
+    Require(std::any_of(whole.begin(), whole.end(), [](std::int32_t sample) { return sample != 0; }));
+
+    const std::size_t frameBytes = channels * FrameBytes;
+    std::vector<std::vector<std::uint8_t>> pieces;
+    Playback playback(channels);
+    std::uint32_t next = 0;
+    const auto queue = [&] {
+        const std::uint32_t frames = std::min(pieceFrames, StreamFrames - next);
+        const auto* source = data.data() + HeaderSize + next * frameBytes;
+        if (!contiguous) {
+            pieces.emplace_back(source, source + frames * frameBytes);
+            source = pieces.back().data();
+        }
+        const Ngs2WaveformBlock block{0, frames * frameBytes, 0, 0, next == 0 ? samples : 1, 0, 0};
+        const auto append = next == 0 ? 0u : SCE_NGS2_WAVEFORM_BLOCKS_FLAG_APPEND;
+        next += frames;
+        playback.Add(source, &block, 1, append | (next == StreamFrames ? 0u : SCE_NGS2_WAVEFORM_BLOCKS_FLAG_CONTINUE));
+    };
+    queue();
+    if (allAtOnce) while (next < StreamFrames) queue();
+    std::vector<std::int32_t> output;
+    for (std::uint32_t grain = 0; grain < grains; ++grain) {
+        while (next < StreamFrames && next * FrameSamples < (grain + 1) * Grain + 8) queue();
+        const auto part = playback.Render();
+        output.insert(output.end(), part.begin(), part.end());
+    }
+    Require(output == whole);
+    Require(playback.State().waveform_data == nullptr);
+}
+
+static void TestAppendWaitsForData() {
+    const auto data = NoisyVag(1, StreamFrames);
+    constexpr std::uint32_t samples = StreamFrames * FrameSamples;
+    const auto whole = PlayWhole(data, 1, samples, 10);
+    constexpr std::uint32_t firstFrames = 16;
+    Playback playback(1);
+    const Ngs2WaveformBlock first{HeaderSize, firstFrames * FrameBytes, 0, 0, samples, 0, 0};
+    playback.Add(data.data(), &first, 1, SCE_NGS2_WAVEFORM_BLOCKS_FLAG_CONTINUE);
+    std::vector<std::int32_t> output;
+    for (std::uint32_t grain = 0; grain < 9; ++grain) {
+        const auto part = playback.Render();
+        output.insert(output.end(), part.begin(), part.end());
+    }
+    Require(std::equal(output.begin(), output.begin() + firstFrames * FrameSamples + 3, whole.begin()));
+    Require(std::all_of(output.begin() + firstFrames * FrameSamples + 3, output.end(), [](std::int32_t sample) { return sample == 0; }));
+    Require(playback.State().num_decoded_samples == firstFrames * FrameSamples);
+    const Ngs2WaveformBlock last{HeaderSize + firstFrames * FrameBytes, 4 * FrameBytes, 0, 0, 0, 0, 0};
+    playback.Add(data.data(), &last, 1, SCE_NGS2_WAVEFORM_BLOCKS_FLAG_APPEND);
+    std::vector<std::int32_t> resumed;
+    for (std::uint32_t grain = 0; grain < 3; ++grain) {
+        const auto part = playback.Render();
+        resumed.insert(resumed.end(), part.begin(), part.end());
+    }
+    const auto tail = std::vector<std::int32_t>(whole.begin() + 7 + firstFrames * FrameSamples, whole.begin() + 3 + (firstFrames + 4) * FrameSamples);
+    Require(std::search(resumed.begin(), resumed.end(), tail.begin(), tail.end()) != resumed.end());
+    playback.Render();
+    Require(playback.State().waveform_data == nullptr);
+}
+
+static void TestAppendErrors() {
+    auto data = NoisyVag(1, 4);
+    const Ngs2WaveformBlock first{HeaderSize, 2 * FrameBytes, 0, 0, 4 * FrameSamples, 0, 0};
+    Playback closed(1);
+    RequireThrows([&] { closed.Add(data.data(), &first, 1); });
+    const Ngs2WaveformBlock next{HeaderSize + 2 * FrameBytes, FrameBytes, 0, 0, 0, 0, 0};
+    RequireThrows([&] { closed.Add(data.data(), &next, 1, SCE_NGS2_WAVEFORM_BLOCKS_FLAG_APPEND); });
+    Playback playback(1);
+    playback.Add(data.data(), &first, 1, SCE_NGS2_WAVEFORM_BLOCKS_FLAG_CONTINUE);
+    const Ngs2WaveformBlock partial{HeaderSize + 2 * FrameBytes, FrameBytes - 1, 0, 0, 0, 0, 0};
+    RequireThrows([&] { playback.Add(data.data(), &partial, 1, SCE_NGS2_WAVEFORM_BLOCKS_FLAG_APPEND); });
+    Unit(data, 1, 2, 0)[0] = 0x0d;
+    RequireThrows([&] { playback.Add(data.data(), &next, 1, SCE_NGS2_WAVEFORM_BLOCKS_FLAG_APPEND); });
+}
+
 static void TestEndFlag() {
     auto data = Vag(1, 1);
     SetUnit(data, 1, 0, 0, 0x0c, 7, 0x77);
@@ -313,6 +423,15 @@ int main() {
     TestParseFile();
     TestPlayback();
     TestHistory();
+    for (const std::uint32_t channels : {1u, 2u}) {
+        for (const std::uint32_t pieceFrames : {1u, 7u, 16u, 59u}) {
+            for (const bool contiguous : {false, true}) TestAppend(channels, pieceFrames, contiguous, false);
+        }
+        TestAppend(channels, 30, false, true);
+        TestAppend(channels, 7, true, true);
+    }
+    TestAppendWaitsForData();
+    TestAppendErrors();
     TestEndFlag();
     TestErrors();
 }

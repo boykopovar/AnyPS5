@@ -1,3 +1,4 @@
+#include "prx/libSceNpCommon/include/Api.hpp"
 #include "prx/libSceNpManager/include/Api.hpp"
 #include "prx/libSceUserService/UserService.hpp"
 #include "SceTypes.hpp"
@@ -10,6 +11,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <source_location>
+#include <stdexcept>
+#include <string>
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -322,6 +325,161 @@ void TestPremiumParameterAndUriBounds(const GuardSpan& guard, const GuardSpan& m
     Require(sceNpDeleteRequest(reqId) == 0);
 }
 
+struct ContentRestrictionFields {
+    std::uint64_t size;
+    std::int8_t defaultAgeRestriction;
+    std::uint8_t padding[3];
+    std::int32_t ageRestrictionCount;
+    const void* ageRestrictions;
+};
+static_assert(sizeof(ContentRestrictionFields) == 0x18);
+
+bool FaultsAsGuestFault(const NpContentRestriction* restriction) {
+    try {
+        static_cast<void>(sceNpSetContentRestriction(restriction));
+    } catch (const std::runtime_error& error) {
+        return std::string(error.what()).starts_with("sceNpSetContentRestriction called with an input the console module faults on");
+    }
+    return false;
+}
+
+void TestContentRestrictionGuestReads(const GuardSpan& guard) {
+    const std::uint8_t ages[8]{};
+    ContentRestrictionFields valid{sizeof(ContentRestrictionFields), 12, {}, 2, ages};
+
+    guard.FillWritable();
+    auto* exact = guard.ExactEnd<ContentRestrictionFields>();
+    *exact = valid;
+    Require(sceNpSetContentRestriction(reinterpret_cast<const NpContentRestriction*>(exact)) == 0);
+
+    errno = 71;
+    Require(FaultsAsGuestFault(reinterpret_cast<const NpContentRestriction*>(0x10)));
+    Require(errno == 71);
+
+    errno = 71;
+    Require(FaultsAsGuestFault(reinterpret_cast<const NpContentRestriction*>(guard.base + guard.WritableBytes())));
+    Require(errno == 71);
+
+    guard.FillWritable();
+    auto* crossing = guard.CrossingGuard<ContentRestrictionFields>();
+    std::memcpy(crossing, &valid, sizeof(valid) - 1);
+    errno = 71;
+    Require(FaultsAsGuestFault(reinterpret_cast<const NpContentRestriction*>(crossing)));
+    Require(errno == 71);
+
+    guard.FillWritable();
+    auto* sizeOnly = reinterpret_cast<std::uint64_t*>(guard.base + guard.WritableBytes() - sizeof(std::uint64_t));
+    *sizeOnly = sizeof(ContentRestrictionFields) + 8;
+    Require(sceNpSetContentRestriction(reinterpret_cast<const NpContentRestriction*>(sizeOnly)) == InvalidSize);
+
+    *sizeOnly = sizeof(ContentRestrictionFields);
+    errno = 71;
+    Require(FaultsAsGuestFault(reinterpret_cast<const NpContentRestriction*>(sizeOnly)));
+    Require(errno == 71);
+
+    guard.FillWritable();
+    auto* readOnlyFields = guard.ExactEnd<ContentRestrictionFields>();
+    *readOnlyFields = valid;
+#ifdef _WIN32
+    DWORD previous = 0;
+    Require(VirtualProtect(guard.base, guard.WritableBytes(), PAGE_READONLY, &previous) != 0);
+#else
+    Require(mprotect(guard.base, guard.WritableBytes(), PROT_READ) == 0);
+#endif
+    errno = 71;
+    Require(sceNpSetContentRestriction(reinterpret_cast<const NpContentRestriction*>(readOnlyFields)) == 0);
+    Require(errno == 71);
+#ifdef _WIN32
+    Require(VirtualProtect(guard.base, guard.WritableBytes(), PAGE_READWRITE, &previous) != 0);
+#else
+    Require(mprotect(guard.base, guard.WritableBytes(), PROT_READ | PROT_WRITE) == 0);
+#endif
+}
+
+struct TicketReleaseRecord {
+    void* pointer;
+    int calls;
+};
+
+void APS5_VABI ReleaseTicketData(void* pointer, void* context) {
+    auto* record = static_cast<TicketReleaseRecord*>(context);
+    record->pointer = pointer;
+    record->calls += 1;
+    errno = 99;
+}
+
+void TestTicketClearWritableAndReadOnly() {
+    TicketReleaseRecord writableRecord{};
+    NpAllocatorEx writableAllocator{};
+    writableAllocator.allocator.release = ReleaseTicketData;
+    writableAllocator.allocator.context = &writableRecord;
+    std::uint8_t writablePayload[4]{};
+    NpTicketObject writableTicket{};
+    writableTicket.context = &writableAllocator;
+    writableTicket.data = writablePayload;
+    writableTicket.size = sizeof(writablePayload);
+    errno = 71;
+    _ZN3sce2np8NpTicket5ClearEv(&writableTicket);
+    Require(errno == 71);
+    Require(writableRecord.calls == 1 && writableRecord.pointer == writablePayload);
+    Require(writableTicket.data == nullptr && writableTicket.size == 0);
+    errno = 71;
+    _ZN3sce2np8NpTicket5ClearEv(&writableTicket);
+    Require(errno == 71);
+    Require(writableRecord.calls == 1);
+    Require(writableTicket.data == nullptr && writableTicket.size == 0);
+
+    TicketReleaseRecord record{};
+    NpAllocatorEx allocator{};
+    allocator.allocator.release = ReleaseTicketData;
+    allocator.allocator.context = &record;
+    std::uint8_t payload[4]{};
+    const std::size_t pageSize = PageSize();
+#ifdef _WIN32
+    void* region = VirtualAlloc(nullptr, pageSize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    Require(region != nullptr);
+#else
+    void* region = mmap(nullptr, pageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    Require(region != MAP_FAILED);
+#endif
+    auto* ticket = static_cast<NpTicketObject*>(region);
+    *ticket = {};
+    ticket->context = &allocator;
+    ticket->data = payload;
+    ticket->size = sizeof(payload);
+#ifdef _WIN32
+    DWORD previous = 0;
+    Require(VirtualProtect(region, pageSize, PAGE_READONLY, &previous) != 0);
+#else
+    Require(mprotect(region, pageSize, PROT_READ) == 0);
+#endif
+    errno = 71;
+    _ZN3sce2np8NpTicket5ClearEv(ticket);
+    Require(errno == 71);
+    Require(record.calls == 0);
+    Require(ticket->data == payload && ticket->size == sizeof(payload));
+    errno = 71;
+    _ZN3sce2np8NpTicket5ClearEv(ticket);
+    Require(errno == 71);
+    Require(record.calls == 0);
+    Require(ticket->data == payload && ticket->size == sizeof(payload));
+#ifdef _WIN32
+    Require(VirtualProtect(region, pageSize, PAGE_READWRITE, &previous) != 0);
+#else
+    Require(mprotect(region, pageSize, PROT_READ | PROT_WRITE) == 0);
+#endif
+    errno = 71;
+    _ZN3sce2np8NpTicket5ClearEv(ticket);
+    Require(errno == 71);
+    Require(record.calls == 1 && record.pointer == payload);
+    Require(ticket->data == nullptr && ticket->size == 0);
+#ifdef _WIN32
+    Require(VirtualFree(region, 0, MEM_RELEASE) != 0);
+#else
+    Require(munmap(region, pageSize) == 0);
+#endif
+}
+
 }
 
 int main() {
@@ -331,5 +489,7 @@ int main() {
     TestScalarOutputBounds(guard, ro);
     TestStructAndFixedBufferBounds(guard, ro);
     TestPremiumParameterAndUriBounds(guard, multiGuard, ro);
+    TestContentRestrictionGuestReads(guard);
+    TestTicketClearWritableAndReadOnly();
     return 0;
 }

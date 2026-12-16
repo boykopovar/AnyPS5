@@ -144,8 +144,8 @@ int APS5_VABI pthread_resume_np_nid_postfix(Pthread thread);
 int APS5_VABI pthread_resume_user_context_np_nid_postfix(void);
 int APS5_VABI pthread_set_user_context_np_nid_postfix(void);
 int APS5_VABI pthread_single_np_nid_postfix(void);
-int APS5_VABI pthread_suspend_all_np_nid_postfix(void);
-int APS5_VABI pthread_suspend_np_nid_postfix(void);
+void APS5_VABI pthread_suspend_all_np_nid_postfix(void);
+int APS5_VABI pthread_suspend_np_nid_postfix(Pthread thread);
 int APS5_VABI pthread_suspend_user_context_np_nid_postfix(void);
 int APS5_VABI pthread_switch_add_np_nid_postfix(void);
 int APS5_VABI pthread_switch_delete_np_nid_postfix(void);
@@ -473,8 +473,8 @@ void APS5_VABI scePthreadResumeAll(void);
 int APS5_VABI scePthreadSetBesteffort(void);
 int APS5_VABI scePthreadSetconcurrency(int level);
 int APS5_VABI scePthreadSingle(void);
-int APS5_VABI scePthreadSuspend(void);
-int APS5_VABI scePthreadSuspendAll(void);
+int APS5_VABI scePthreadSuspend(Pthread thread);
+void APS5_VABI scePthreadSuspendAll(void);
 int APS5_VABI scePthreadTimedjoin(Pthread thread, void** value, KernelUseconds usec);
 int APS5_VABI sched_setscheduler_nid_postfix(int pid, int policy, const KernelSchedParam* param);
 int APS5_VABI set_phys_fmem_limit_nid_postfix(void);
@@ -497,5 +497,8 @@ int APS5_VABI wait4_nid_postfix(int pid, int* status, int options, void* usage);
 
 int APS5_VABI _openat_nid_postfix(int fd, const char* path, int flags, ...);
 int APS5_VABI __getcwd_nid_postfix(char* buffer, std::size_t size);
+
+int APS5_VABI sceKernelGetPrefixVersion_nid_postfix();
+int APS5_VABI sceKernelIccGetThermalAlert_nid_postfix();
 
 }

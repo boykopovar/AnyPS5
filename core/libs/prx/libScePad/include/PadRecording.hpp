@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <charconv>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
@@ -14,6 +15,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <vector>
 
 namespace Pad {
@@ -45,6 +47,7 @@ inline std::optional<std::vector<RecordedSample>> ParseRecording(std::string_vie
     std::string line;
     if (!std::getline(lines, line)) return std::nullopt;
     if (!line.empty() && line.back() == '\r') line.pop_back();
+    if (line.starts_with("\xef\xbb\xbf")) line.erase(0, 3);
     if (line != RecordingHeader) return std::nullopt;
     std::vector<RecordedSample> samples;
     while (std::getline(lines, line)) {
@@ -124,11 +127,17 @@ class RecordingPlayer {
 public:
     explicit RecordingPlayer(const std::filesystem::path& path) {
         if (path.empty()) return;
+        std::error_code dirError;
+        if (std::filesystem::is_directory(path, dirError)) throw std::runtime_error("APS5_PAD_REPLAY: cannot read '" + path.string() + "'");
         std::ifstream input(path, std::ios::binary);
         if (!input) throw std::runtime_error("APS5_PAD_REPLAY: cannot read '" + path.string() + "'");
-        std::ostringstream text;
-        text << input.rdbuf();
-        auto parsed = ParseRecording(text.str());
+        std::string text;
+        char buffer[4096];
+        while (input.read(buffer, sizeof(buffer)) || input.gcount() > 0) {
+            text.append(buffer, static_cast<std::size_t>(input.gcount()));
+        }
+        if (input.bad()) throw std::runtime_error("APS5_PAD_REPLAY: cannot read '" + path.string() + "'");
+        auto parsed = ParseRecording(text);
         if (!parsed) {
             throw std::runtime_error("APS5_PAD_REPLAY: '" + path.string() + "' is not a recording: it needs the line '" + std::string(RecordingHeader) +
                 "', then one line '<ms> <buttons hex> <lx> <ly> <rx> <ry> <l2> <r2>' per change in time order");

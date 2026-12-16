@@ -68,7 +68,9 @@ struct DrawPlanVerifyCounts {
 DrawPlanVerifyCounts ReadDrawPlanVerifyCounts();
 
 DrawResult Draw(const Context& context, const State& state, const Pm4::DrawParameters& draw, std::span<const CompiledShader> shaders, std::span<const GuestMemorySnapshot> snapshots = {}, std::shared_ptr<const DrawRecipe>* recipe = nullptr, const DrawTraceContext* trace = nullptr, std::uint64_t shape = 0, const PreparedDraw* prepared = nullptr, const std::function<bool()>& deviceCurrent = {});
+bool RequestDrawPipeline(const Context& context, const State& state, std::span<const CompiledShader> shaders, const std::function<bool(std::function<void()>)>& submit);
 std::shared_ptr<Pipeline> PrebuildDrawPipeline(const Context& context, const State& state, std::span<const CompiledShader> shaders);
+void ValidateStencilAttachment(const Context& context, const State& state);
 
 struct PixelFunctionLdsLayouts {
     VkDescriptorSetLayout empty = VK_NULL_HANDLE;
@@ -97,7 +99,7 @@ struct DrawInputCopy {
     std::size_t from = 0;
     std::size_t guestBytes = 0;
     std::uint64_t generation = 0;
-    std::uint64_t registryGeneration = 0;
+    std::uint64_t forgetSerial = 0;
     Recorder::OwnedDrawInputProof owned;
 };
 DrawInputCopy CopyDrawInput(const Context& context, Recorder* recorder, std::uint64_t address, std::size_t bytes, std::size_t alignment, Recorder::SnapshotUse use, std::size_t from = 0, bool hostOnly = false, std::size_t growLimit = 0, std::size_t bindingBytes = 0);
@@ -119,6 +121,7 @@ struct InPlaceIndices {
 };
 InPlaceIndices InPlaceIndexRange(Recorder& recorder, std::uint64_t address, std::size_t bytes, std::uint32_t indexSize, bool skipRestart);
 
+void CheckBufferAliases(const ShaderResources& resources, std::span<const CompiledShader> shaders, const ColorTarget& target, std::uint64_t indexAddress, std::uint64_t indexBytes);
 std::array<std::uint32_t, 4> MeshIndexBufferDescriptor(const Pm4::DrawParameters& draw);
 
 struct MeshArguments {
@@ -159,6 +162,11 @@ MeshArguments ResolveMeshArguments(const Pm4::DrawArguments& record, const MeshA
 // resource cache and kept by the batch).
 enum class DrawRecipeMiss : std::uint8_t { None, NotRecordable, TargetGone, TemplateGone, ObjectsGone, Proof, Buffers, RecorderLost, Count };
 const char* DrawRecipeMissName(DrawRecipeMiss miss);
+
+enum class DrawRecipeSkip : std::uint8_t { Built, NoOutput, StencilReplay, QuadList, ProxiedTarget, Disabled, Uncacheable, Waited, Indirect, NotReusable, ReorderedSamples, DepthAnchor, MaskedDepth, Multisampled, Count };
+constexpr std::size_t DrawRecipeSkipCount = static_cast<std::size_t>(DrawRecipeSkip::Count);
+const char* DrawRecipeSkipName(DrawRecipeSkip skip);
+std::array<std::uint64_t, DrawRecipeSkipCount> DrawRecipeSkips();
 struct DrawRecipeOutcome {
     bool recorded = false;
     DrawRecipeMiss miss = DrawRecipeMiss::None;
@@ -183,14 +191,15 @@ bool DrawRecipes();
 // draw index, the vertex ranges, the device features, APS5_NO_GPU_INDIRECT_DRAW) or under the device
 // lock in Draw (the memory state of the records). `readMs` is the CPU read's time (its sync);
 // `rewritten` counts a GPU-side draw whose records were copied and patched with a constant.
-enum class IndirectDrawPath : std::uint8_t { Gpu, NotFolded, FetchUnknown, NonVertexPath, IndxOffset, DrawIndex, VertexRange, FeatureGap, PendingImage, PendingLabelOrCopy, NotImported, Disabled, IndexRange, IndexLimitUnknown, Settled, StripPatches, StencilReplay, QuadList, Count };
+enum class IndirectDrawPath : std::uint8_t { Gpu, NotFolded, FetchUnknown, NonVertexPath, IndxOffset, DrawIndex, StartIndex, VertexRange, FeatureGap, PendingImage, PendingLabelOrCopy, NotImported, Disabled, IndexRange, IndexLimitUnknown, Settled, StripPatches, StencilReplay, QuadList, Count };
 void CountIndirectDraw(IndirectDrawPath path, double readMs, bool rewritten = false);
 std::array<std::uint64_t, static_cast<std::size_t>(IndirectDrawPath::Count)> IndirectDrawCounts();
 void CountEmptyIndirectDraw(double readMs);
 std::uint64_t EmptyIndirectDrawCount();
 void NoteIndirectRecordsRead(std::uint64_t variant, bool onCpu);
 bool IndirectRecordsReadOnCpu(std::uint64_t variant);
-bool IndirectRecordsPending(const Context& context, std::uint64_t address, std::size_t bytes);
+bool IndirectRecordsPending(const Context& context, std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges);
+std::uint64_t IndirectRecordCheckCountForTest();
 
 struct DrawPassCounts {
     std::uint64_t draws = 0;
@@ -235,6 +244,7 @@ void RunColorMetadataPass(const Context& context, const ColorMetadataPass& pass)
 std::vector<std::pair<std::uint64_t, std::uint64_t>> PipelinedColorMetadataPassWrites(const ColorMetadataPass& pass);
 bool DrawPipelineEnabled();
 bool CommitTrims();
+bool PassAttachmentMemoEnabled();
 struct FragmentOutputLookups {
     std::uint64_t last = 0;
     std::uint64_t memo = 0;
@@ -256,6 +266,7 @@ VertexPlanScratchState ThreadVertexPlanScratch();
 enum class DrawStopForTest { None = 0, ReturnAfterResolve = 1, ThrowAfterResolve = 2 };
 void SetSpaceKeepFailuresForTest(std::uint32_t count);
 void SetDrawStopAfterResolveForTest(DrawStopForTest stop);
+std::uint64_t ResolvedDrawResourcesForTest();
 void SetPreparedDrawDeviceForTest(PreparedDraw& prepared, VkDevice device);
 void SetPreparedDrawContentKeyForTest(PreparedDraw& prepared, std::vector<std::uint32_t> key);
 const std::vector<std::uint32_t>* PreparedDrawContentKeyForTest(const PreparedDraw& prepared);

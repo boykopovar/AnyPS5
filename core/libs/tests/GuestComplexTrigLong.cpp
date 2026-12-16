@@ -220,5 +220,40 @@ int main() {
     Require(std::isnan(__real__ cosineNan) && std::isinf(__imag__ cosineNan));
     const __complex__ long double sineNan = casinhl_nid_postfix(Make(nan, -infinity));
     Require(std::isinf(__real__ sineNan) && std::isnan(__imag__ sineNan));
+    const __complex__ long double coshLarge = ccoshl_nid_postfix(Make(-12000.0L, 0.0L));
+    Require(__real__ coshLarge == infinity && __imag__ coshLarge == 0 && std::signbit(__imag__ coshLarge));
+    const __complex__ long double sinhLarge = csinhl_nid_postfix(Make(12000.0L, 0.0L));
+    Require(__real__ sinhLarge == infinity && __imag__ sinhLarge == 0 && !std::signbit(__imag__ sinhLarge));
+    const __complex__ long double expLarge = cexpl_nid_postfix(Make(12000.0L, 0.0L));
+    Require(__real__ expLarge == infinity && __imag__ expLarge == 0 && !std::signbit(__imag__ expLarge));
+    const __complex__ long double cosLarge = ccosl_nid_postfix(Make(0.0L, 12000.0L));
+    Require(__real__ cosLarge == infinity && __imag__ cosLarge == 0 && std::signbit(__imag__ cosLarge));
+    const __complex__ long double sinLarge = csinl_nid_postfix(Make(0.0L, 12000.0L));
+    Require(__real__ sinLarge == 0 && __imag__ sinLarge == infinity);
+    const long double scaledImaginary = std::ldexp(1.0L, -16000);
+    const long double hyperbolicScaled = std::ldexp(expl_nid_postfix(6000.0L), -16001) * expl_nid_postfix(6000.0L);
+    const __complex__ long double sinhScaled = csinhl_nid_postfix(Make(-12000.0L, scaledImaginary));
+    Require(__real__ sinhScaled == -infinity && Close(__imag__ sinhScaled, hyperbolicScaled));
+    const __complex__ long double coshScaled = ccoshl_nid_postfix(Make(-12000.0L, scaledImaginary));
+    Require(__real__ coshScaled == infinity && Close(__imag__ coshScaled, -hyperbolicScaled));
+    const __complex__ long double expScaled = cexpl_nid_postfix(Make(20000.0L, scaledImaginary));
+    Require(__real__ expScaled == infinity && Close(__imag__ expScaled, std::ldexp(expl_nid_postfix(10000.0L), -16000) * expl_nid_postfix(10000.0L)));
+    const __complex__ long double expHugeImaginary = cexpl_nid_postfix(Make(0.0L, std::ldexp(1.0L, 70)));
+    Require(Close(__real__ expHugeImaginary, 0.06031484922481978513219L) && Close(__imag__ expHugeImaginary, -0.9981794021933067599641L));
+    const __complex__ long double coshHugeImaginary = ccoshl_nid_postfix(Make(1.0L, std::ldexp(1.0L, 70)));
+    Require(Close(__real__ coshHugeImaginary, std::cosh(1.0L) * 0.06031484922481978513219L) && Close(__imag__ coshHugeImaginary, -std::sinh(1.0L) * 0.9981794021933067599641L));
+    const __complex__ long double expInfinities = cexpl_nid_postfix(Make(-infinity, infinity));
+    Require(__real__ expInfinities == 0 && __imag__ expInfinities == 0);
+    const __complex__ long double sinhInfinities = csinhl_nid_postfix(Make(infinity, infinity));
+    Require(std::isinf(__real__ sinhInfinities) && std::isnan(__imag__ sinhInfinities));
+    if constexpr (LDBL_MANT_DIG == 64) {
+        const __complex__ long double rootLarge = csqrtl_nid_postfix(Make(-LDBL_MAX, -LDBL_MAX));
+        Require(Close(__real__ rootLarge, std::ldexp(0x1.d203138f6c828266p+0L, 8190)) && Close(__imag__ rootLarge, -std::ldexp(0x1.19435caffa9f8b56p+0L, 8192)));
+        const long double smallest = std::numeric_limits<long double>::denorm_min();
+        const __complex__ long double rootSmall = csqrtl_nid_postfix(Make(-smallest, -smallest));
+        Require(Close(__real__ rootSmall, std::ldexp(0x1.49852f983efdd57cp+0L, -8224)) && Close(__imag__ rootSmall, -std::ldexp(0x1.8dc42193d5c02bf2p+0L, -8223)));
+        const __complex__ long double rootNearCut = csqrtl_nid_postfix(Make(-LDBL_MIN, -smallest));
+        Require(Close(__real__ rootNearCut, std::ldexp(1.0L, -8255)) && Close(__imag__ rootNearCut, -std::ldexp(1.0L, -8191)));
+    }
     return 0;
 }

@@ -5,6 +5,7 @@
 #include "prx/libkernel/KernelErrors.hpp"
 #include "prx/libc/include/AppArchive.hpp"
 #include "prx/libc/include/FilesystemError.hpp"
+#include "prx/libc/include/GuestFileName.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/HostThreadLocal.hpp"
 
@@ -84,6 +85,7 @@ struct DirectoryState {
     std::mutex mutex;
     std::filesystem::path path;
     bool virtualNamespace = false;
+    bool archiveOnly = false;
     bool nativeBacked = false;
     std::vector<DirectoryEntry> entries;
     std::size_t cursor = 0;
@@ -244,7 +246,7 @@ void Load(DirectoryState& state, int fd) {
         errno = savedErrno;
         for (const auto& entryPath : ListDirectoryEntries(hostPath)) {
             const auto utf8Name = entryPath.filename().u8string();
-            const std::string name(reinterpret_cast<const char*>(utf8Name.data()), utf8Name.size());
+            const auto name = GuestFileName::FromHost(std::string(utf8Name.begin(), utf8Name.end()));
             FileStat entryStatus{};
             if (!File::FillLinkStat(entryPath, &entryStatus)) {
                 if (errno == ENOENT) continue;
@@ -253,6 +255,7 @@ void Load(DirectoryState& state, int fd) {
             Add(state, name, static_cast<std::uint64_t>(entryStatus.st_ino), EntryType(entryPath, followLinks));
         }
 #else
+        const bool followLinks = InsideApp0_nid_no_patch(directoryPath);
         for (std::filesystem::directory_iterator it(directoryPath, error), end; it != end; it.increment(error)) {
             if (error) throw std::system_error(error, "read directory descriptor");
             const auto utf8Name = it->path().filename().u8string();
@@ -262,8 +265,14 @@ void Load(DirectoryState& state, int fd) {
                 if (errno == ENOENT) continue;
                 throw std::system_error(errno, std::generic_category(), "stat directory entry");
             }
-            Add(state, name, static_cast<std::uint64_t>(entryStatus.st_ino), DirectoryEntryType(it->symlink_status(error)));
+            auto type = it->symlink_status(error);
             if (error) throw std::system_error(error, "stat directory entry");
+            if (followLinks && std::filesystem::is_symlink(type)) {
+                std::error_code targetError;
+                const auto target = it->status(targetError);
+                if (std::filesystem::is_directory(target) || std::filesystem::is_regular_file(target)) type = target;
+            }
+            Add(state, name, static_cast<std::uint64_t>(entryStatus.st_ino), DirectoryEntryType(type));
         }
         if (error) throw std::system_error(error, "read directory descriptor");
 #endif
@@ -332,6 +341,7 @@ int OpenDirectoryDescriptor(const std::filesystem::path& path) {
     AppArchiveNode archiveNode{};
     const bool archiveDirectory = AppArchiveLookup_nid_no_patch(path, &archiveNode) && archiveNode.Directory;
     state->virtualNamespace = archiveDirectory;
+    state->archiveOnly = archiveDirectory && !hostDirectory;
     state->archiveHandle = archiveNode.Handle;
 #ifdef _WIN32
     state->nativeBacked = hostDirectory;
@@ -362,6 +372,11 @@ bool IsDirectoryDescriptor(int fd) {
 bool IsVirtualDirectoryDescriptor(int fd) {
     const auto state = Find(fd);
     return state && state->virtualNamespace;
+}
+
+bool IsArchiveOnlyDirectoryDescriptor(int fd) {
+    const auto state = Find(fd);
+    return state && state->archiveOnly;
 }
 
 int LockAppArchiveEntry(int fd, int operation) {

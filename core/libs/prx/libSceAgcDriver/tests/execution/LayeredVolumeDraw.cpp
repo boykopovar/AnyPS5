@@ -195,9 +195,10 @@ void Run(AgcDriver::VulkanDevice& device, const AgcDriver::Graphics::ColorTarget
     if (mesh) {
         for (const auto required : {ShaderRecompiler::PipelineSpecialization::MeshLayerBase, ShaderRecompiler::PipelineSpecialization::MeshLayerCount}) {
             bool found = false;
-            for (std::size_t at = 5; at < geometryResult.spirv.size();) {
-                const auto length = geometryResult.spirv[at] >> 16u;
-                if ((geometryResult.spirv[at] & 0xffffu) == 71u && length == 4u && geometryResult.spirv[at + 2u] == 1u && geometryResult.spirv[at + 3u] == required) found = true;
+            const auto words = geometryResult.spirv.Words();
+            for (std::size_t at = 5; at < words.size();) {
+                const auto length = words[at] >> 16u;
+                if ((words[at] & 0xffffu) == 71u && length == 4u && words[at + 2u] == 1u && words[at + 3u] == required) found = true;
                 at += length;
             }
             Require(found, "mesh layer specialization was frozen: " + std::to_string(required));
@@ -221,8 +222,17 @@ void Run(AgcDriver::VulkanDevice& device, const AgcDriver::Graphics::ColorTarget
         target,
         PixelPushLayout(geometryPush, target)
     };
+    if (mesh) fragment.graphics = geometry.graphics;
     fragment.useCache = false;
     const auto pixelResult = ShaderRecompiler::Recompile(fragment);
+    if (mesh) {
+        Require((pixelResult.meshLayerLocation != ShaderRecompiler::BarycentricEmulationLayout::NoLocation) == layerField, "a pixel shader behind a mesh program takes Layer from a location exactly when it reads Layer");
+        if (layerField) {
+            geometry.graphics->meshLayerLocation = pixelResult.meshLayerLocation;
+            geometryResult = ShaderRecompiler::Recompile(geometry);
+            Require(geometryResult.meshLayerLocation == pixelResult.meshLayerLocation && geometryResult.pushConstants.size() == geometryPush, "pairing the mesh program with its pixel shader's Layer location changed it");
+        }
+    }
     const std::array<AgcDriver::Graphics::CompiledShader, 2> shaders{{
         {stage, &geometryResult, 0},
         {ShaderStage::Fragment, &pixelResult, PixelPushOffset(geometryPush, target)}
@@ -247,7 +257,7 @@ void Run(AgcDriver::VulkanDevice& device, const AgcDriver::Graphics::ColorTarget
     state.blends = {state.blend};
     state.blendConstants = {};
     if (mesh) {
-        Require(DeclaresLayer(geometryResult.spirv), "the mesh program declares no Layer output");
+        Require(DeclaresLayer(geometryResult.spirv.Words()), "the mesh program declares no Layer output");
         if (!executeMesh) return;
     }
     if (mesh) {
@@ -426,8 +436,8 @@ int main(int argc, char** argv) {
             MipTargets(*device);
             return 0;
         }
-        if (meshExecution && (!target.mesh.has_value() || (target.subgroupSize != 32u && target.subgroupSize != 64u))) {
-            std::puts("skipped, mesh execution requires a supported 32- or 64-lane host subgroup layout");
+        if (meshExecution && !target.mesh.has_value()) {
+            std::puts("skipped, the device has no usable mesh shader support");
             return VulkanTestSkipped;
         }
         std::printf("graphics pipeline libraries: %s\n", device->GraphicsPipelineLibraries() ? "enabled" : "disabled");
