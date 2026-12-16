@@ -1722,6 +1722,34 @@ int main() {
     }
 
     {
+        resetSourceRays();
+        setRayPlane(0, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, rayMaterial);
+        auto outputs = prepareOutputs(6, 0);
+        Require(sceAudioPropagationSourceCalculateAudioPaths(source, rays, 6, 1, outputs.data(), 6) == 0, "zero parameter reflection");
+        Require(outputs[0].pointCount == 3 && outputs[0].flags == 0 && nearFloat(outputs[0].points[1].position[0], 0.0f) &&
+                nearFloat(outputs[0].points[1].position[1], 0.0f) && nearFloat(outputs[0].points[1].position[2], 0.0f), "zero parameter reflection point");
+        resetSourceRays();
+        setRayPlane(0, 0.0f, 0.0f, 4.0f, 0.0f, 0.0f, 1.0f, rayMaterial);
+        outputs = prepareOutputs(6, 0);
+        Require(sceAudioPropagationSourceCalculateAudioPaths(source, rays, 6, 1, outputs.data(), 6) == 0, "unit parameter reflection");
+        Require(outputs[0].pointCount == 3 && outputs[0].flags == 0 && nearFloat(outputs[0].points[1].position[0], 0.0f) &&
+                nearFloat(outputs[0].points[1].position[1], 0.0f) && nearFloat(outputs[0].points[1].position[2], 4.0f), "unit parameter reflection point");
+        const AudioPropagationHandle bogusMaterial = 0xdeadbeefcafebabeull;
+        resetSourceRays();
+        setRayPlane(0, 5.0f, 0.0f, 4.0f, -1.0f, 0.0f, 0.0f, bogusMaterial);
+        outputs = prepareOutputs(6, 0);
+        Require(sceAudioPropagationSourceCalculateAudioPaths(source, rays, 6, 1, outputs.data(), 6) == 0 && outputs[0].pointCount == 3 &&
+                outputs[0].points[1].material == bogusMaterial, "ray material is copied without validation");
+        resetSourceRays();
+        setRayPlane(0, 5.0f, 0.0f, 4.0f, -1.0f, 0.0f, 0.0f, rayMaterial);
+        outputs = prepareOutputs(6, 0);
+        outputs[0].pointCount = 4;
+        Require(sceAudioPropagationSourceCalculateAudioPaths(source, rays, 6, 1, outputs.data(), 6) == 0, "prefilled valid point descriptors accepted");
+        Require(outputs[0].pointCount == 3 && outputs[0].flags == 0 && outputs[0].points[3].material == 0x1122334455667788ull &&
+                outputs[0].points[3].gain == 0.25f && outputs[0].points[3].position[0] == 9.0f, "prefilled output point count is replaced");
+    }
+
+    {
         const auto setSourceRoom = [&](AudioPropagationHandle room) {
             const AudioPropagation::Attribute sourceRoom{7, 0, &room, sizeof(room), 0, 0};
             Require(sceAudioPropagationSourceSetAttributes(source, &sourceRoom, 1) == 0, "set source room for path calculation");
@@ -1749,6 +1777,81 @@ int main() {
         }
         setSourceRoom(none);
         setListenerRoom(none);
+        AudioPropagationHandle sameRoom = 0;
+        Require(sceAudioPropagationRoomCreate(system, &sameRoom) == 0, "same room create");
+        setSourceRoom(sameRoom);
+        setListenerRoom(sameRoom);
+        auto outputs = prepareOutputs(6, 0);
+        Require(sceAudioPropagationSourceCalculateAudioPaths(source, rays, 6, 1, outputs.data(), 6) == 0 && outputs[0].flags == 0, "same assigned room flags");
+        Require(sceAudioPropagationRoomDestroy(system, sameRoom) == 0, "same room destroy");
+        outputs = prepareOutputs(6, 0);
+        Require(sceAudioPropagationSourceCalculateAudioPaths(source, rays, 6, 1, outputs.data(), 6) == 0 && outputs[0].flags == 0, "destroyed same room reference stays equal");
+
+        AudioPropagationHandle firstRoom = 0, secondRoom = 0;
+        Require(sceAudioPropagationRoomCreate(system, &firstRoom) == 0 && sceAudioPropagationRoomCreate(system, &secondRoom) == 0, "distinct room pair create");
+        setSourceRoom(firstRoom);
+        setListenerRoom(secondRoom);
+        outputs = prepareOutputs(6, 0);
+        Require(sceAudioPropagationSourceCalculateAudioPaths(source, rays, 6, 1, outputs.data(), 6) == 0 && outputs[0].flags == AudioPropagation::PathInvalid, "distinct room flags");
+        Require(sceAudioPropagationRoomDestroy(system, firstRoom) == 0, "first distinct room destroy");
+        outputs = prepareOutputs(6, 0);
+        Require(sceAudioPropagationSourceCalculateAudioPaths(source, rays, 6, 1, outputs.data(), 6) == 0 && outputs[0].flags == AudioPropagation::PathInvalid, "destroyed source room reference remains distinct");
+        Require(sceAudioPropagationRoomDestroy(system, secondRoom) == 0, "second distinct room destroy");
+        outputs = prepareOutputs(6, 0);
+        Require(sceAudioPropagationSourceCalculateAudioPaths(source, rays, 6, 1, outputs.data(), 6) == 0 && outputs[0].flags == AudioPropagation::PathInvalid, "destroyed distinct room references remain distinct");
+        setSourceRoom(none);
+        setListenerRoom(none);
+        outputs = prepareOutputs(6, 0);
+        Require(sceAudioPropagationSourceCalculateAudioPaths(source, rays, 6, 1, outputs.data(), 6) == 0 && outputs[0].flags == 0, "explicit room clearing restores matching references");
+
+        AudioPropagationHandle sourceOnlyRoom = 0;
+        Require(sceAudioPropagationRoomCreate(system, &sourceOnlyRoom) == 0, "source-only room create");
+        setSourceRoom(sourceOnlyRoom);
+        outputs = prepareOutputs(6, 0);
+        Require(sceAudioPropagationSourceCalculateAudioPaths(source, rays, 6, 1, outputs.data(), 6) == 0 && outputs[0].flags == AudioPropagation::PathInvalid, "source-only room flags");
+        Require(sceAudioPropagationRoomDestroy(system, sourceOnlyRoom) == 0, "source-only room destroy");
+        outputs = prepareOutputs(6, 0);
+        Require(sceAudioPropagationSourceCalculateAudioPaths(source, rays, 6, 1, outputs.data(), 6) == 0 && outputs[0].flags == AudioPropagation::PathInvalid, "destroyed source-only room reference remains");
+        setSourceRoom(none);
+        outputs = prepareOutputs(6, 0);
+        Require(sceAudioPropagationSourceCalculateAudioPaths(source, rays, 6, 1, outputs.data(), 6) == 0 && outputs[0].flags == 0, "clearing source-only room restores flags");
+
+        AudioPropagationHandle listenerOnlyRoom = 0;
+        Require(sceAudioPropagationRoomCreate(system, &listenerOnlyRoom) == 0, "listener-only room create");
+        setListenerRoom(listenerOnlyRoom);
+        outputs = prepareOutputs(6, 0);
+        Require(sceAudioPropagationSourceCalculateAudioPaths(source, rays, 6, 1, outputs.data(), 6) == 0 && outputs[0].flags == AudioPropagation::PathInvalid, "listener-only room flags");
+        Require(sceAudioPropagationRoomDestroy(system, listenerOnlyRoom) == 0, "listener-only room destroy");
+        outputs = prepareOutputs(6, 0);
+        Require(sceAudioPropagationSourceCalculateAudioPaths(source, rays, 6, 1, outputs.data(), 6) == 0 && outputs[0].flags == AudioPropagation::PathInvalid, "destroyed listener-only room reference remains");
+        setListenerRoom(none);
+        outputs = prepareOutputs(6, 0);
+        Require(sceAudioPropagationSourceCalculateAudioPaths(source, rays, 6, 1, outputs.data(), 6) == 0 && outputs[0].flags == 0, "clearing listener-only room restores flags");
+
+        AudioPropagationHandle relativeRoom = 0;
+        Require(sceAudioPropagationRoomCreate(system, &relativeRoom) == 0, "relative room create");
+        setSourceRoom(relativeRoom);
+        const std::uint32_t relativeOn[2]{1, 0};
+        const std::uint32_t relativeOff[2]{0, 0};
+        const AudioPropagation::Attribute relativeOnAttr{9, 0, relativeOn, sizeof(relativeOn), 0, 0};
+        const AudioPropagation::Attribute relativeOffAttr{9, 0, relativeOff, sizeof(relativeOff), 0, 0};
+        Require(sceAudioPropagationSourceSetAttributes(source, &relativeOnAttr, 1) == 0, "enable relative rays for destroyed room");
+        std::uint32_t rayCount = AudioPropagation::SourceRayCount;
+        Require(sceAudioPropagationSourceGetRays(source, rays, &rayCount) == 0, "relative rays with distinct room");
+        float origin[3]{};
+        std::memcpy(origin, rays[0].opaque, sizeof(origin));
+        Require(origin[0] == 0.0f && origin[1] == 0.0f && origin[2] == 0.0f, "relative rays with distinct room origin");
+        Require(sceAudioPropagationRoomDestroy(system, relativeRoom) == 0, "relative room destroy");
+        rayCount = AudioPropagation::SourceRayCount;
+        Require(sceAudioPropagationSourceGetRays(source, rays, &rayCount) == 0, "relative rays with destroyed room");
+        std::memcpy(origin, rays[0].opaque, sizeof(origin));
+        Require(origin[0] == 0.0f && origin[1] == 0.0f && origin[2] == 0.0f, "relative rays with destroyed room origin");
+        setSourceRoom(none);
+        rayCount = AudioPropagation::SourceRayCount;
+        Require(sceAudioPropagationSourceGetRays(source, rays, &rayCount) == 0, "relative rays after clearing room");
+        std::memcpy(origin, rays[0].opaque, sizeof(origin));
+        Require(origin[0] == 0.0f && origin[1] == 0.0f && origin[2] == 4.0f, "relative rays after clearing room origin");
+        Require(sceAudioPropagationSourceSetAttributes(source, &relativeOffAttr, 1) == 0, "disable relative rays after room test");
     }
     Require(sceAudioPropagationSystemUnregisterMaterial(rayMaterial) == 0, "ray material cleanup");
 

@@ -601,16 +601,6 @@ std::int32_t destroyObject(AudioPropagationHandle system, AudioPropagationHandle
                 if (slot == handle) slot = 0;
             }
         }
-        std::erase_if(state.sourceRooms, [&](const auto& entry) { return entry.second == handle; });
-        const auto sysAttrIt = state.systemAttrs.find(system);
-        if (sysAttrIt != state.systemAttrs.end() && sysAttrIt->second.room == handle) {
-            sysAttrIt->second.room = 0;
-        }
-        for (auto& [portalHandle, pAttr] : state.portalAttrs) {
-            for (auto& roomHandle : pAttr.rooms) {
-                if (roomHandle == handle) roomHandle = 0;
-            }
-        }
     }
     state.objects.erase(handle);
     return 0;
