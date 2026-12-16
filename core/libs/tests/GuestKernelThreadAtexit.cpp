@@ -1,6 +1,7 @@
 #include "prx/libkernel/include/Api.hpp"
 #include <cstdint>
 #include <cstdlib>
+#include <stdexcept>
 #include <vector>
 
 namespace {
@@ -9,6 +10,20 @@ void Require(bool condition) {
     if (!condition) {
         std::abort();
     }
+}
+
+void APS5_VABI FirstReportCallback(KernelModule) {}
+
+void APS5_VABI SecondReportCallback(KernelModule) {}
+
+template<typename Callback>
+bool ThrowsRuntimeError(Callback&& callback) {
+    try {
+        callback();
+    } catch (const std::runtime_error&) {
+        return true;
+    }
+    return false;
 }
 
 }
@@ -31,5 +46,17 @@ int main() {
     Require(sceKernelRtldThreadAtexitIncrement(moduleAddress) == 0);
     Require(_sceKernelRtldThreadAtexitDecrement_nid_postfix(moduleAddress) == 0);
     Require(sceKernelRtldThreadAtexitDecrement(moduleAddress) == 0);
+
+    Require(ThrowsRuntimeError([] { sceKernelSetThreadAtexitReport(nullptr); }));
+    Require(ThrowsRuntimeError([] { _sceKernelSetThreadAtexitReport_nid_postfix(nullptr); }));
+
+    Require(!ThrowsRuntimeError([] { sceKernelSetThreadAtexitReport(FirstReportCallback); }));
+
+    Require(ThrowsRuntimeError([] { sceKernelSetThreadAtexitReport(FirstReportCallback); }));
+    Require(ThrowsRuntimeError([] { sceKernelSetThreadAtexitReport(SecondReportCallback); }));
+    Require(ThrowsRuntimeError([] { _sceKernelSetThreadAtexitReport_nid_postfix(FirstReportCallback); }));
+    Require(ThrowsRuntimeError([] { _sceKernelSetThreadAtexitReport_nid_postfix(SecondReportCallback); }));
+    Require(ThrowsRuntimeError([] { sceKernelSetThreadAtexitReport(nullptr); }));
+    Require(ThrowsRuntimeError([] { _sceKernelSetThreadAtexitReport_nid_postfix(nullptr); }));
     return 0;
 }
