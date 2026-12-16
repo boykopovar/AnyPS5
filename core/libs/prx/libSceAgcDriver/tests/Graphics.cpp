@@ -4436,6 +4436,9 @@ void cmaskTests() {
     mipmappedArray.context[0x207] = 1u << 18u;
     const auto mipmappedLayered = DecodeColorBuffer(mipmappedArray.context, 0);
     Require(mipmappedLayered.cmaskAddress == cmaskChainBase + 0x2000 && mipmappedLayered.cmaskSliceBytes == 3u * CmaskLayout::Alignment && mipmappedLayered.layers == 2u, "a layered view of a mipmapped fast-clear array did not step by the CMASK of a whole mip chain");
+    const auto mipmappedLayeredWrites = AgcDriver::Graphics::PipelinedColorMetadataPassWrites({AgcDriver::Graphics::ColorMetadataPass::Mode::EliminateFastClear, {mipmappedLayered}});
+    const auto mipmappedColorStride = (mipmappedArrayThird.MemoryAddress() - mipmappedArrayFirst.MemoryAddress()) / 2u;
+    Require(mipmappedLayeredWrites.size() >= 2 && mipmappedColorStride > mipmappedLayered.bytes && mipmappedLayeredWrites[0] == std::pair<std::uint64_t, std::uint64_t>{mipmappedLayered.MemoryAddress(), mipmappedLayered.MemoryAddress() + mipmappedColorStride + mipmappedLayered.bytes} && mipmappedLayeredWrites[1] == std::pair<std::uint64_t, std::uint64_t>{mipmappedLayered.cmaskAddress, mipmappedLayered.cmaskAddress + 3u * CmaskLayout::Alignment + mipmappedLayered.cmaskBytes}, "the pipelined writes of a layered view of a mipmapped fast-clear array do not cover every layer at the stride of a whole mip chain");
     auto smallBppMipmapped = mipmapped;
     smallBppMipmapped.context[0x31c] = (mipmapped.context[0x31c] & ~0x7cu) | 4u;
     expectFailure([&] { DecodeColorBuffer(smallBppMipmapped.context, 0); }, "8 or 16 bpp");
