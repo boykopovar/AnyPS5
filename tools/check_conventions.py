@@ -29,6 +29,7 @@ RULES = {
     "title-specific": ("error", "CONTRIBUTING.md#code", "Implement the general behaviour, not what one title needs; title-specific code belongs in its sce_module"),
     "extension": ("error", "CONTRIBUTING.md#code", "Avoid non-standard extensions where standard C++ is enough"),
     "alignment": ("error", "CONTRIBUTING.md#code", "MinGW GCC rejects static objects aligned above 8192 bytes; align a larger block at run time inside a bigger buffer"),
+    "heap-table": ("error", "CONTRIBUTING.md#code", "ApplicationHeapRegister_nid_no_patch copies 10 allocator entries: pass a table of 10, the entries you do not use null"),
     "notes-file": ("error", "CONTRIBUTING.md#branches-and-pull-requests", "Notes, investigation and agent files go in the pull request, not in the repository; only the root AGENTS.md is allowed"),
     "binary": ("error", "docs/dev/CONVENTIONS.md", "Only UTF-8 text files in the repository; images go in the gist comments"),
     "ci-gate": ("error", "CONTRIBUTING.md#build-and-test", "A job that runs for pull requests needs a file filter: paths on the pull_request trigger, or needs eligibility and an if on its outputs"),
@@ -95,6 +96,9 @@ CONSTANT = re.compile(rf"\bconstexpr\b[^;=]*?\b([A-Za-z_][A-Za-z0-9_]*)\s*(?:=\s
 NAMESPACE = re.compile(r"\bnamespace\s+((?:[A-Za-z_][A-Za-z0-9_]*\s*::\s*(?:inline\s+)?)*[A-Za-z_][A-Za-z0-9_]*)\s*$|\bnamespace\s*$")
 LINKAGE = re.compile(r'\bextern\s*""\s*$')
 ALIGNMENT_LIMIT = 8192
+HEAP_TABLE = re.compile(r"\bstd::array\s*<\s*void\s*\*\s*,\s*(\d+)\s*>\s*(\w+)|\bvoid\s*\*\s*(?:const\s+)?(\w+)\s*\[\s*(\d+)\s*\]")
+HEAP_REGISTER = re.compile(r"\bApplicationHeapRegister_nid_no_patch\s*\(\s*(\w+)(?:\s*\.\s*data\s*\(\s*\))?\s*\)")
+HEAP_TABLE_ENTRIES = 10
 LINK = re.compile(r"\[[^\]]+\]\((<[^<>\r\n]*>|(?!<)[^)\s]+)")
 FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
 SETEXT = re.compile(r"^ {0,3}(?:=+|-+)[ \t]*$")
@@ -260,7 +264,7 @@ class Check:
             plain = stripped.split("\n")
             masked = cpp_text(raw, preserve_comments=True).split("\n")
             assembly = asm_exports(raw) if core and path.startswith("core/libs/prx/") else {}
-            constants, starts = None, None
+            constants, starts, registered = None, None, None
             for number, text in lines:
                 bare = masked[number - 1]
                 if ("//" in bare or "/*" in bare) and not ALLOWED_COMMENT.match(bare) and not license_run(source, expanded, number - 1):
@@ -275,6 +279,11 @@ class Check:
                     alignment = over_aligned(bare, constants, starts[number - 1])
                     if alignment:
                         self.report("alignment", path, number, alignment)
+                if registered is None:
+                    registered = set(HEAP_REGISTER.findall(stripped))
+                table = short_heap_table(plain[number - 1], registered)
+                if table:
+                    self.report("heap-table", path, number, table)
                 if core:
                     title = TITLE.search(text)
                     if title:
@@ -1406,6 +1415,14 @@ def over_aligned(text, constants=((), ()), offset=0):
     for match in ALIGNAS.finditer(text):
         value = integer_literal(match.group(1)) if match.group(1) else constant_value(constants, match.group(2), offset + match.start())
         if value > ALIGNMENT_LIMIT:
+            return match.group(0)
+    return None
+
+
+def short_heap_table(text, registered):
+    for match in HEAP_TABLE.finditer(text):
+        entries, name = (match.group(1), match.group(2)) if match.group(1) else (match.group(4), match.group(3))
+        if name in registered and int(entries) < HEAP_TABLE_ENTRIES:
             return match.group(0)
     return None
 
