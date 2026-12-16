@@ -617,7 +617,8 @@ std::int32_t destroyObject(AudioPropagationHandle system, AudioPropagationHandle
 }
 
 std::int32_t checkedRayCount(std::uint32_t* count, std::uint32_t expected, const char* function) {
-    require(count != nullptr, function);
+    (void)function;
+    if (count == nullptr) return ErrorNullPointer;
     std::uint32_t capacity = 0;
     if (!copyGuestIn(capacity, count)) return ErrorNullPointer;
     if (capacity != expected) return ErrorInvalidArgument;
@@ -1120,8 +1121,8 @@ std::int32_t APS5_VABI sceAudioPropagationSystemUnregisterMaterial(AudioPropagat
 std::int32_t APS5_VABI sceAudioPropagationSystemGetRays(AudioPropagationHandle system, void* rays, std::uint32_t* count) {
     auto& state = registry();
     std::lock_guard lock(state.mutex);
-    requireSystem(state, system, __func__);
-    require(rays != nullptr, __func__);
+    if (!liveSystem(state, system)) return ErrorInvalidHandle;
+    if (rays == nullptr) return ErrorNullPointer;
     const auto countResult = checkedRayCount(count, SystemRayCount, __func__);
     if (countResult != 0) return countResult;
     const auto validation = validateRays(rays, SystemRayCount);
@@ -1152,10 +1153,10 @@ std::int32_t APS5_VABI sceAudioPropagationSystemGetRays(AudioPropagationHandle s
 std::int32_t APS5_VABI sceAudioPropagationSystemSetRays(AudioPropagationHandle system, const void* rays, std::uint32_t count) {
     auto& state = registry();
     std::lock_guard lock(state.mutex);
-    requireSystem(state, system, __func__);
-    require(count == 0 || rays != nullptr, __func__);
-    requireNoPropagation(count == 0, __func__);
-    return 0;
+    if (!liveSystem(state, system)) return ErrorInvalidHandle;
+    if (rays == nullptr) return ErrorNullPointer;
+    if (count == 0) return ErrorInvalidArgument;
+    return validateRays(rays, count);
 }
 
 std::int32_t APS5_VABI sceAudioPropagationRoomCreate(AudioPropagationHandle system, AudioPropagationHandle* outRoom) {
@@ -1520,8 +1521,10 @@ std::int32_t APS5_VABI sceAudioPropagationPathGetNumPoints(AudioPropagationHandl
 std::int32_t APS5_VABI sceAudioPropagationSourceGetRays(AudioPropagationHandle source, void* rays, std::uint32_t* count) {
     auto& state = registry();
     std::lock_guard lock(state.mutex);
-    const auto system = requireObject(state, source, Kind::Source, __func__).system;
-    require(rays != nullptr, __func__);
+    const auto foundSource = state.objects.find(source);
+    if (foundSource == state.objects.end() || foundSource->second.kind != Kind::Source || !liveSystem(state, foundSource->second.system)) return ErrorInvalidHandle;
+    const auto system = foundSource->second.system;
+    if (rays == nullptr) return ErrorNullPointer;
     const auto countResult = checkedRayCount(count, SourceRayCount, __func__);
     if (countResult != 0) return countResult;
     const auto validation = validateRays(rays, SourceRayCount);
