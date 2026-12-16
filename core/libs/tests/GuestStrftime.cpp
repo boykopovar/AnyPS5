@@ -104,6 +104,81 @@ void CheckAsctime(const char* name, const GuestTm& time, const char* expected) {
     }
 }
 
+void CheckLibcStrftime(const GuestTm& time) {
+    char text[64];
+    std::memset(text, '#', sizeof(text));
+    const std::size_t formattedLength = libc_strftime_nid_postfix(text, sizeof(text), "%Y-%m-%d %H:%M:%S %z %Z", &time);
+    constexpr const char* expected = "2026-10-02 13:05:09 -0300 UTC";
+    if (formattedLength != std::strlen(expected) || std::strcmp(text, expected) != 0) {
+        std::fprintf(stderr, "libc_strftime formatted: expected \"%s\", received \"%s\" (%zu)\n", expected, formattedLength == 0 ? "" : text, formattedLength);
+        correct = false;
+    }
+
+    std::memset(text, '#', sizeof(text));
+    const std::size_t nullFormatLength = libc_strftime_nid_postfix(text, sizeof(text), nullptr, &time);
+    constexpr const char* expectedDefault = "Fri Oct  2 13:05:09 2026";
+    if (nullFormatLength != std::strlen(expectedDefault) || std::strcmp(text, expectedDefault) != 0) {
+        std::fprintf(stderr, "libc_strftime null format: expected \"%s\", received \"%s\" (%zu)\n", expectedDefault, nullFormatLength == 0 ? "" : text, nullFormatLength);
+        correct = false;
+    }
+
+    std::memset(text, '#', sizeof(text));
+    if (libc_strftime_nid_postfix(text, 5, "%Y", &time) != 4 || std::strcmp(text, "2026") != 0) {
+        std::fprintf(stderr, "libc_strftime exact fit failed\n");
+        correct = false;
+    }
+
+    std::memset(text, '#', sizeof(text));
+    if (libc_strftime_nid_postfix(text, 4, "%Y", &time) != 0 || std::memcmp(text, "2026#", 5) != 0) {
+        std::fprintf(stderr, "libc_strftime truncation without terminator room failed\n");
+        correct = false;
+    }
+
+    std::memset(text, '#', sizeof(text));
+    if (libc_strftime_nid_postfix(text, 0, "%Y", &time) != 0 || text[0] != '#') {
+        std::fprintf(stderr, "libc_strftime zero-size buffer failed\n");
+        correct = false;
+    }
+
+    if (libc_strftime_nid_postfix(nullptr, sizeof(text), "%Y", &time) != 0) {
+        std::fprintf(stderr, "libc_strftime null destination did not return 0\n");
+        correct = false;
+    }
+
+    bool nullTimeThrew = false;
+    try {
+        libc_strftime_nid_postfix(text, sizeof(text), "%Y", nullptr);
+    } catch (const std::invalid_argument&) {
+        nullTimeThrew = true;
+    }
+    if (!nullTimeThrew) {
+        std::fprintf(stderr, "libc_strftime null time did not throw\n");
+        correct = false;
+    }
+
+    bool unreadableTimeThrew = false;
+    try {
+        libc_strftime_nid_postfix(text, sizeof(text), "%Y", reinterpret_cast<const GuestTm*>(0x10));
+    } catch (const std::invalid_argument&) {
+        unreadableTimeThrew = true;
+    }
+    if (!unreadableTimeThrew) {
+        std::fprintf(stderr, "libc_strftime unreadable time did not throw\n");
+        correct = false;
+    }
+
+    bool modifierThrew = false;
+    try {
+        libc_strftime_nid_postfix(text, sizeof(text), "%O", &time);
+    } catch (const std::invalid_argument&) {
+        modifierThrew = true;
+    }
+    if (!modifierThrew) {
+        std::fprintf(stderr, "libc_strftime trailing modifier did not throw\n");
+        correct = false;
+    }
+}
+
 }
 
 int main() {
@@ -368,6 +443,7 @@ int main() {
     year.tm_year = -1901;
     CheckAsctime("year -1", year, "Fri Oct  2 13:05:09 0000\n");
     CheckDateConversions(MakeTime());
+    CheckLibcStrftime(base);
     CheckHostDateConversions(MakeTime());
     return correct ? 0 : 1;
 }
