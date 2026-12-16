@@ -1,4 +1,5 @@
 #include "prx/libSceHttp/include/Http.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 
 #include <cerrno>
 #include <cstdint>
@@ -7,6 +8,14 @@
 #include <string>
 
 static void Require(bool value) { if (!value) std::abort(); }
+
+static std::uintptr_t watchedLow = 0;
+static std::uintptr_t watchedHigh = 0;
+static bool watchedRead = false;
+
+static void WatchReads(std::uintptr_t address, std::size_t bytes) {
+    if (address < watchedHigh && address + bytes > watchedLow) watchedRead = true;
+}
 
 int main() {
     constexpr int invalidUrl = static_cast<int>(0x80433060u);
@@ -101,5 +110,14 @@ int main() {
     std::size_t userinfoRequired = 0;
     Require(sceHttpUriMerge(nullptr, "http://example.com/a", longUserinfo.c_str(), &userinfoRequired, 0, 0) == 0 &&
             userinfoRequired == 32832);
+
+    const std::string relative("b");
+    watchedLow = reinterpret_cast<std::uintptr_t>(relative.data());
+    watchedHigh = watchedLow + relative.size() + 1;
+    watchedRead = false;
+    GuestArena::GuestArenaSetHostReadHook_nid_no_patch(&WatchReads);
+    const int rejected = sceHttpUriMerge(nullptr, "http://[::1/", relative.c_str(), nullptr, 0, 0);
+    GuestArena::GuestArenaSetHostReadHook_nid_no_patch(nullptr);
+    Require(rejected == invalidUrl && !watchedRead);
     return 0;
 }

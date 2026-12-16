@@ -550,12 +550,14 @@ int APS5_VABI sceHttpUriUnescape(char* out, size_t* requiredSize, size_t capacit
 int APS5_VABI sceHttpUriMerge(char* merged_url, const char* url, const char* relative_uri, size_t* require, size_t prepare, uint32_t option) {
     if (option != 0 || !url || !relative_uri) return ERROR_INVALID_VALUE;
 
-    std::string_view urlView, relativeView;
-    if (!ProbeGuestCString(url, urlView) || !ProbeGuestCString(relative_uri, relativeView))
-        return ERROR_INVALID_URL;
+    std::string_view urlView;
+    if (!ProbeGuestCString(url, urlView)) return ERROR_INVALID_URL;
 
     UriParts base;
     if (const int result = parseUri(urlView, base); result != 0) return result;
+
+    std::string_view relativeView;
+    if (!ProbeGuestCString(relative_uri, relativeView)) return ERROR_INVALID_URL;
     const bool relativeOpaque = isOpaque(relativeView);
     if (UriParts relative; !relativeOpaque) {
         if (const int result = parseUri(relativeView, relative); result != 0) return result;
