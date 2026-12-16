@@ -460,6 +460,10 @@ static int OpenNative(const std::filesystem::path& native, int requestedFlags, s
     return fd;
 }
 
+static int LockOperation(int flags) {
+    return ((flags & SCE_KERNEL_O_EXLOCK) != 0 ? 2 : 1) | ((flags & SCE_KERNEL_O_NONBLOCK) != 0 ? 4 : 0);
+}
+
 static int OpenNativeLocked(const std::filesystem::path& native, int flags, std::uint16_t mode) {
     if ((flags & (SCE_KERNEL_O_SHLOCK | SCE_KERNEL_O_EXLOCK)) == 0) return OpenNative(native, flags, mode);
     constexpr int GuestEisdir = 21;
@@ -467,8 +471,9 @@ static int OpenNativeLocked(const std::filesystem::path& native, int flags, std:
     bool lockedAtOpen = false;
     const int fd = OpenNative(native, flags, mode, &lockedAtOpen);
     if (fd < 0 || lockedAtOpen) return fd;
-    const int operation = ((flags & SCE_KERNEL_O_EXLOCK) != 0 ? 2 : 1) | ((flags & SCE_KERNEL_O_NONBLOCK) != 0 ? 4 : 0);
+    const int operation = LockOperation(flags);
     int error = 0;
+    int hostError = 0;
     try {
         if (truncate && (flags & SCE_KERNEL_O_ACCMODE) == SCE_KERNEL_O_RDONLY) {
             FileStat opened{};
@@ -476,19 +481,18 @@ static int OpenNativeLocked(const std::filesystem::path& native, int flags, std:
                 error = GuestEisdir;
             else if (flock_nid_postfix(fd, operation) != 0)
                 error = *__error_nid_postfix();
-            else
-                NotImplemented_nid_no_patch("open with O_RDONLY, O_TRUNC and O_SHLOCK or O_EXLOCK");
-        } else {
-            if (File::IsVirtualDirectoryDescriptor(fd)) NotImplemented_nid_no_patch("open with O_SHLOCK or O_EXLOCK on a directory read from app0.zar");
-            if (flock_nid_postfix(fd, operation) != 0 || (truncate && ftruncate_nid_postfix(fd, 0) != 0)) error = *__error_nid_postfix();
+            else if ((hostError = File::TruncateOpenedFile(fd)) == 0)
+                RecordWrittenPath_nid_no_patch(native);
+        } else if (flock_nid_postfix(fd, operation) != 0 || (truncate && ftruncate_nid_postfix(fd, 0) != 0)) {
+            error = *__error_nid_postfix();
         }
     } catch (...) {
         sceKernelClose(fd);
         throw;
     }
-    if (error == 0) return fd;
+    if (error == 0 && hostError == 0) return fd;
     sceKernelClose(fd);
-    return SceKernelError(error);
+    return hostError != 0 ? SceErrorFromErrno(hostError) : SceKernelError(error);
 }
 
 void File::ForgetClosedDescriptor(int descriptor) {
@@ -548,10 +552,14 @@ int APS5_VABI sceKernelOpen(const char* path, int flags, std::uint16_t mode) {
     }
     if (path != nullptr && File::IsRandomDevicePath(path)) {
         if ((flags & SCE_KERNEL_O_ACCMODE) != SCE_KERNEL_O_RDONLY) throw std::runtime_error(std::string(__func__) + ": writing to " + path + " is not implemented");
-        if ((flags & (SCE_KERNEL_O_SHLOCK | SCE_KERNEL_O_EXLOCK)) != 0) NotImplemented_nid_no_patch("sceKernelOpen with O_SHLOCK or O_EXLOCK on the random device");
         const int fd = File::OpenRandomDevice();
         if (fd < 0) return File::KernelFileResult(savedErrno, SceErrorFromErrno(errno));
         File::RememberDescriptor(fd, flags);
+        if ((flags & (SCE_KERNEL_O_SHLOCK | SCE_KERNEL_O_EXLOCK)) != 0 && flock_nid_postfix(fd, LockOperation(flags)) != 0) {
+            const int error = *__error_nid_postfix();
+            sceKernelClose(fd);
+            return File::KernelFileResult(savedErrno, SceKernelError(error));
+        }
         return File::KernelFileResult(savedErrno, fd);
     }
     std::filesystem::path native;

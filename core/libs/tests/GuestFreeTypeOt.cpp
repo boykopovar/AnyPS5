@@ -13,11 +13,13 @@
 #include FT_STROKER_H
 #include FT_TRIGONOMETRY_H
 #include FT_GLYPH_H
+#include <freetype/ftgxval.h>
 #include FT_MODULE_H
 #include FT_RENDER_H
 #include FT_TRUETYPE_TABLES_H
 #include FT_TYPE1_TABLES_H
 #include FT_SYNTHESIS_H
+#include FT_PFR_H
 #include "prx/libc/include/general/AsmMacros.hpp"
 #include <algorithm>
 #include <array>
@@ -47,6 +49,9 @@ using FreeType::GuestVector;
 
 extern "C" {
 
+#if ANYPS5_FREETYPE_BUNDLED
+extern const FT_Module_Class gxv_module_class;
+#endif
 int (APS5_VABI *FreeTypeOtValidatorSetjmpTarget)(std::uint64_t*) = nullptr;
 [[gnu::returns_twice]] int APS5_VABI FreeTypeOtValidatorSetjmp(std::uint64_t* buffer);
 
@@ -139,6 +144,8 @@ struct ForwardedExports {
     decltype(&FT_Open_Face_nid_postfix) open;
     decltype(&FT_GlyphSlot_Oblique_nid_postfix) oblique;
     decltype(&FT_GlyphSlot_Embolden_nid_postfix) embolden;
+    decltype(&FT_ClassicKern_Validate_nid_postfix) validateClassicKern;
+    decltype(&FT_ClassicKern_Free_nid_postfix) freeClassicKern;
 };
 
 ForwardedExports forwarded;
@@ -427,6 +434,50 @@ void Glyphs() {
     Require(forwarded.finish(library) == 0 && FT_Done_FreeType(native) == 0, "release glyph libraries");
 }
 
+void ClassicKern() {
+    const auto kern = FontFixture::Words({0, 1, 0, 20, 1, 1, 6, 0, 0, 1, 2, -25});
+    const std::vector<unsigned char> kernBytes = FontFixture::BuildFont(3, {{"kern", kern}});
+    const std::vector<unsigned char> invalidBytes = FontFixture::BuildFont(3, {{"kern", {0}}});
+    const std::vector<unsigned char> missingBytes = FontFixture::BuildFont(3, {});
+    FreeType::GuestLibrary* library = nullptr;
+    FT_Library native = nullptr;
+    Require(forwarded.init(&library) == 0 && library && FT_Init_FreeType(&native) == 0, "initialize classic kern libraries");
+#if ANYPS5_FREETYPE_BUNDLED
+    if (FT_Get_Module(native, "gxvalid") == nullptr) Require(FT_Add_Module(native, &gxv_module_class) == 0, "add the gxvalid module to the oracle library");
+#endif
+    const bool hasGx = FT_Get_Module(native, "gxvalid") != nullptr;
+    const auto check = [&](const std::vector<unsigned char>& bytes, int expectedError, const std::vector<unsigned char>* expected) {
+        FreeType::GuestFaceRec* face = nullptr;
+        FT_Face oracle = nullptr;
+        Require(forwarded.newMemoryFace(library, bytes.data(), static_cast<std::int64_t>(bytes.size()), 0, &face) == 0 && face, "open classic kern guest face");
+        Require(FT_New_Memory_Face(native, bytes.data(), static_cast<FT_Long>(bytes.size()), 0, &oracle) == 0 && oracle, "open classic kern oracle face");
+        for (const std::uint32_t flags : {0u, static_cast<std::uint32_t>(FT_VALIDATE_MS), static_cast<std::uint32_t>(FT_VALIDATE_CKERN)}) {
+            const unsigned char* actual = reinterpret_cast<const unsigned char*>(1);
+            const unsigned char* nativeTable = nullptr;
+            const int result = forwarded.validateClassicKern(face, flags, &actual);
+            Require(result == FT_ClassicKern_Validate(oracle, flags, &nativeTable), "classic kern validation disagrees with the host");
+            const int expectedResult = hasGx ? expectedError : FT_Err_Unimplemented_Feature;
+            Require(expectedResult < 0 ? result != 0 : result == expectedResult, "classic kern validation returned an unexpected error");
+            if (result == 0) {
+                Require((actual == nullptr) == (nativeTable == nullptr), "classic kern table presence disagrees with the host");
+                if (actual) {
+                    Require(expected && std::memcmp(actual, expected->data(), expected->size()) == 0, "classic kern table differs from the fixture table");
+                    Require(std::memcmp(actual, nativeTable, expected->size()) == 0, "classic kern table differs from the host table");
+                }
+            } else {
+                Require(actual == nullptr, "a failed classic kern validation did not publish a null table");
+            }
+            forwarded.freeClassicKern(face, actual);
+            FT_ClassicKern_Free(oracle, nativeTable);
+        }
+        Require(forwarded.doneFace(face) == 0 && FT_Done_Face(oracle) == 0, "close classic kern faces");
+    };
+    check(missingBytes, 0, nullptr);
+    check(kernBytes, 0, &kern);
+    check(invalidBytes, -1, nullptr);
+    Require(forwarded.finish(library) == 0 && FT_Done_FreeType(native) == 0, "release classic kern libraries");
+}
+
 void Synthesis() {
     const std::vector<unsigned char> bytes = SquareGlyphFont('A', 700);
     FreeType::GuestLibrary* library = nullptr;
@@ -704,6 +755,40 @@ void FontFormat(decltype(&FT_Get_Font_Format_nid_postfix) getFormat) {
     Require(forwarded.doneFace(face) == 0 && forwarded.finish(library) == 0, "release font format face and library");
 }
 
+void PfrQueries(decltype(&FT_Get_PFR_Advance_nid_postfix) getAdvance,
+                decltype(&FT_Get_PFR_Kerning_nid_postfix) getKerning,
+                decltype(&FT_Get_PFR_Metrics_nid_postfix) getMetrics) {
+    std::int64_t advance = 7;
+    GuestVector kerning{11, 13};
+    std::uint32_t outlineRes = 1;
+    std::uint32_t metricsRes = 2;
+    std::int64_t xScale = 3;
+    std::int64_t yScale = 4;
+    FT_Pos nativeAdvance = 7;
+    FT_Vector nativeKerning{11, 13};
+    FT_UInt nativeOutline = 1;
+    FT_UInt nativeMetrics = 2;
+    FT_Fixed nativeX = 3;
+    FT_Fixed nativeY = 4;
+    Require(getAdvance(nullptr, 0, &advance) == FT_Err_Invalid_Argument, "pfr advance null face");
+    Require(getKerning(nullptr, 0, 0, &kerning) == FT_Err_Invalid_Argument, "pfr kerning null face");
+    Require(getMetrics(nullptr, &outlineRes, &metricsRes, &xScale, &yScale) == FT_Err_Invalid_Argument, "pfr metrics null face");
+    FreeType::GuestLibrary* guestLibrary = nullptr;
+    FT_Library nativeLibrary = nullptr;
+    Require(forwarded.init(&guestLibrary) == 0 && FT_Init_FreeType(&nativeLibrary) == 0, "init pfr libraries");
+    const auto font = SquareGlyphFont('A', 800);
+    FreeType::GuestFaceRec* guestFace = nullptr;
+    FT_Face nativeFace = nullptr;
+    Require(forwarded.newMemoryFace(guestLibrary, font.data(), font.size(), 0, &guestFace) == 0 &&
+            FT_New_Memory_Face(nativeLibrary, font.data(), font.size(), 0, &nativeFace) == 0, "open pfr test faces");
+    Require(getAdvance(guestFace, 0, &advance) == FT_Get_PFR_Advance(nativeFace, 0, &nativeAdvance), "pfr advance non-pfr face");
+    Require(getKerning(guestFace, 0, 0, &kerning) == FT_Get_PFR_Kerning(nativeFace, 0, 0, &nativeKerning), "pfr kerning non-pfr face");
+    Require(getMetrics(guestFace, &outlineRes, &metricsRes, &xScale, &yScale) ==
+            FT_Get_PFR_Metrics(nativeFace, &nativeOutline, &nativeMetrics, &nativeX, &nativeY), "pfr metrics non-pfr face");
+    Require(forwarded.doneFace(guestFace) == 0 && FT_Done_Face(nativeFace) == 0, "release pfr faces");
+    Require(forwarded.finish(guestLibrary) == 0 && FT_Done_FreeType(nativeLibrary) == 0, "release pfr libraries");
+}
+
 void Outlines() {
     std::vector<GuestVector> points{{0, 0}, {640, 0}, {640, 640}, {0, 640}, {64, 64}, {320, 576}, {576, 64}, {320, 32}, {200, 100}};
     std::vector<unsigned char> tags{FT_CURVE_TAG_ON, FT_CURVE_TAG_ON, FT_CURVE_TAG_CONIC, FT_CURVE_TAG_ON,
@@ -967,6 +1052,15 @@ int main(int argc, char** argv) {
     Require(ot.setRenderer(nullptr, nullptr, 0, nullptr) == FT_Set_Renderer(nullptr, nullptr, 0, nullptr),
             "reject a missing library");
 #ifdef _WIN32
+    Resolve(forwarded.validateClassicKern, library, patched, "pO0sA7m+UKY", "FT_ClassicKern_ValidateForward_nid_no_patch");
+    Resolve(forwarded.freeClassicKern, library, patched, "exDiYq9Q1GM", "FT_ClassicKern_FreeForward_nid_no_patch");
+#else
+    Resolve(forwarded.validateClassicKern, library, patched, "pO0sA7m+UKY", "FT_ClassicKern_Validate_nid_postfix");
+    Resolve(forwarded.freeClassicKern, library, patched, "exDiYq9Q1GM", "FT_ClassicKern_Free_nid_postfix");
+#endif
+    Require(forwarded.validateClassicKern(nullptr, 0, nullptr) == FT_ClassicKern_Validate(nullptr, 0, nullptr), "a classic kern validation of a missing face was not rejected like the host");
+    forwarded.freeClassicKern(nullptr, nullptr);
+#ifdef _WIN32
     void* guestLibc = GetModuleHandleA("libc.prx");
 #else
     void* guestLibc = library;
@@ -1001,6 +1095,7 @@ int main(int argc, char** argv) {
         Libraries();
         Reallocations();
         Glyphs();
+        ClassicKern();
         Synthesis();
     }
     AttachMetrics(library, dependency, patched);
@@ -1063,6 +1158,13 @@ int main(int argc, char** argv) {
     Resolve(fontFormat, library, patched, "N1S26TrBLLk", "FT_Get_Font_Format_nid_postfix");
 #endif
     FontFormat(fontFormat);
+    decltype(&FT_Get_PFR_Advance_nid_postfix) pfrAdvance = nullptr;
+    decltype(&FT_Get_PFR_Kerning_nid_postfix) pfrKerning = nullptr;
+    decltype(&FT_Get_PFR_Metrics_nid_postfix) pfrMetrics = nullptr;
+    Resolve(pfrAdvance, library, patched, "NVuvsPgTXto", "FT_Get_PFR_AdvanceForward_nid_no_patch");
+    Resolve(pfrKerning, library, patched, "qBohKqdkAqE", "FT_Get_PFR_KerningForward_nid_no_patch");
+    Resolve(pfrMetrics, library, patched, "OqaxEkRhr+8", "FT_Get_PFR_MetricsForward_nid_no_patch");
+    PfrQueries(pfrAdvance, pfrKerning, pfrMetrics);
     Resolve(ot.decompose, library, patched, "++lgV9pRsO4", "FT_Outline_Decompose_nid_postfix");
     decltype(&FT_Face_GetCharVariantIsDefault_nid_postfix) charVariantIsDefault = nullptr;
 #ifdef _WIN32
