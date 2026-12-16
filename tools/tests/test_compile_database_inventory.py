@@ -178,6 +178,23 @@ class Tests(unittest.TestCase):
         })
         self.assertEqual([(p.read_bytes(), p.stat().st_mtime_ns) for p in (db, log)], before)
 
+    def test_posix_outputs_keep_case_after_normalization(self):
+        db = self.root / "compile_commands.json"
+        log = self.root / ".ninja_log"
+        common = {"directory": "/build", "file": "unit.c", "command": "cc unit.c"}
+        db.write_text(json.dumps([{**common, "output": name} for name in ("obj/A.o", "obj/a.o")]), encoding="utf-8")
+        log.write_text("# ninja log v6\n"
+                       "0\t30\t1\tobj/A.o\tfirst\n"
+                       "3\t10\t1\tobj/a.o\tsecond\n"
+                       "2\t13\t1\tobj/./A.o\tthird\n", encoding="utf-8")
+        result = self.run_tool(db, "--ninja-log", log)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        data = json.loads(result.stdout)
+        records = data["units"][0]["records"]
+        self.assertEqual({row["output"]: row["ninja_duration_ms"] for row in records}, {"obj/A.o": 11, "obj/a.o": 7})
+        self.assertEqual(data["ninja_timings"]["matched_compile_outputs"], 2)
+        self.assertEqual(data["ninja_timings"]["summed_compile_duration_ms"], 18)
+
     def test_explicit_ninja_working_directory_for_nested_compile_directory(self):
         db = self.root / "compile_commands.json"
         log = self.root / ".ninja_log"
