@@ -8377,9 +8377,13 @@ bool keptInputMirrorTests(const Device& device) {
 
     const auto beforeDriver = totals();
     words[(3 * block + 128) / sizeof(std::uint32_t)] += 3u;
+    Require(ResetWriteWatch(reinterpret_cast<void*>(address + 3 * block), block) == 0, "the CPU report of a store could not be cleared");
+    const auto hidden = draw();
+    Require(hidden.reused && hidden.buffer == mirror && totals().refreshed == beforeDriver.refreshed && totals().unchangedRefreshes == beforeDriver.unchangedRefreshes, "a store whose CPU report was cleared still reached the write tracker, so the driver store below is not tested alone");
     MarkWritten(address + 3 * block + 128, sizeof(std::uint32_t));
     const auto driver = draw();
-    Require(driver.reused && driver.buffer == mirror && totals().refreshedBytes - beforeDriver.refreshedBytes == block, "a driver store into a mirrored draw input did not re-copy its block");
+    Require(driver.reused && driver.buffer == mirror && totals().refreshed == beforeDriver.refreshed + 1 && totals().refreshedBytes - beforeDriver.refreshedBytes == block, "a driver store into a mirrored draw input did not re-copy its block");
+    Require(drawInputHolds(context, cache, mirror, address, bytes), "a mirror refreshed after a driver store does not hold the guest bytes");
     Require(drawInputHolds(context, cache, mirror, address, bytes), "a refreshed draw input mirror does not hold the guest bytes after a driver store");
     settle();
 
@@ -8424,13 +8428,27 @@ bool keptInputMirrorTests(const Device& device) {
         std::cout << "allocation changes are not reported per range on this host: mapping stamps not tested\n";
     } else {
         const auto beforeUnrelated = totals();
-        GuestAllocations::GuestAllocationsInvalidate_nid_postfix(reinterpret_cast<std::uintptr_t>(other), block);
+        {
+            GuestAllocations::Mutation mutation;
+            mutation.Add(other, block, true, true, false);
+        }
+        {
+            GuestAllocations::Mutation mutation;
+            mutation.Remove(other);
+        }
         const auto unrelated = draw();
         Require(unrelated.reused && unrelated.buffer == remirrored && totals().made == beforeUnrelated.made && dropped(totals(), beforeUnrelated, Drop::Registry) == 0, "an allocation change of another range dropped a mirrored draw input");
         settle();
 
         const auto beforeRemap = totals();
-        GuestAllocations::GuestAllocationsInvalidate_nid_postfix(static_cast<std::uintptr_t>(address + block), block);
+        {
+            GuestAllocations::Mutation mutation;
+            mutation.Add(reinterpret_cast<void*>(address + block), block, true, true, false);
+        }
+        {
+            GuestAllocations::Mutation mutation;
+            mutation.Remove(reinterpret_cast<void*>(address + block));
+        }
         const auto remapped = draw();
         Require(!remapped.reused && dropped(totals(), beforeRemap, Drop::Remap) == 1, "a remap of a mirrored draw input's range kept the mirror");
         KeepDrawInput(&cache, address, remapped, Use::Vertex, 0);
