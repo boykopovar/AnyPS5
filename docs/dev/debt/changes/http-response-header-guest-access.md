@@ -2,7 +2,7 @@
 
 ## change [sceHttpGetCookie]
 
-- [sceHttpGetCookie](../../../core/libs/prx/libSceHttp/src/Cookies.cpp), [URI functions](../../../core/libs/prx/libSceHttp/src/Uri.cpp) and [Aps5HttpClient_Read](../../../core/libs/prx/libSceHttp/src/Client.cpp) still read or write guest buffers in place, so an unmapped buffer crashes the host instead of returning `ERROR_INVALID_VALUE`. `sceHttpGetCookie` needs a stored cookie, which the tests cannot create offline. The Uri and Client functions overlap open pull requests.
+- [sceHttpGetCookie](../../../core/libs/prx/libSceHttp/src/Cookies.cpp) and [Aps5HttpClient_Read](../../../core/libs/prx/libSceHttp/src/Client.cpp) still read or write guest buffers in place, so an unmapped buffer crashes the host instead of returning `ERROR_INVALID_VALUE`. `sceHttpGetCookie` needs a stored cookie, which the tests cannot create offline. The Client functions overlap open pull requests. `sceHttpUriBuild` copies its `SceHttpUriElement` and each requested field string through `GuestCopyIn_nid_no_patch`, and `sceHttpUriMerge` copies both URI strings through `CopyGuestCString`; an unreadable input returns `ERROR_INVALID_URL`, and option-gated fields are not read when the matching build option is absent.
 
 ## add Functional
 

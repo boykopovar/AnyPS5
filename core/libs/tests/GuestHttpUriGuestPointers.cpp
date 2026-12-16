@@ -63,5 +63,34 @@ int main() {
     Require(errno == 71);
     std::size_t copiedRequired = 0;
     Require(sceHttpUriCopy(nullptr, &source, nullptr, 0, &copiedRequired) == 0 && copiedRequired == 16);
+
+    char built[128]{};
+    constexpr std::uint32_t buildPath = 0x08;
+    errno = 71;
+    Require(sceHttpUriBuild(built, nullptr, sizeof(built),
+                            reinterpret_cast<const SceHttpUriElement*>(0x10), buildPath) == invalidUrl);
+    Require(errno == 71);
+
+    SceHttpUriElement builtElement{};
+    builtElement.path = reinterpret_cast<char*>(0x10);
+    errno = 71;
+    Require(sceHttpUriBuild(built, nullptr, sizeof(built), &builtElement, buildPath) == invalidUrl);
+    Require(errno == 71);
+
+    builtElement.path = const_cast<char*>("/ok");
+    std::memset(built, 'Z', sizeof(built));
+    Require(sceHttpUriBuild(built, nullptr, sizeof(built), &builtElement, 0) == 0 &&
+            std::string(built) == "//");
+    Require(built[2] == 0 && built[3] == 'Z');
+
+    errno = 71;
+    Require(sceHttpUriMerge(built, reinterpret_cast<const char*>(0x10), "/x", nullptr, sizeof(built), 0) == invalidUrl);
+    Require(errno == 71);
+    errno = 71;
+    Require(sceHttpUriMerge(built, "http://example.com/a", reinterpret_cast<const char*>(0x10),
+                            nullptr, sizeof(built), 0) == invalidUrl);
+    Require(errno == 71);
+    Require(sceHttpUriMerge(built, "http://example.com/a", "b", nullptr, sizeof(built), 0) == 0 &&
+            std::string(built) == "http://example.com/b");
     return 0;
 }
