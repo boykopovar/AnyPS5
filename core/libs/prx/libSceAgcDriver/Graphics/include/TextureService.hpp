@@ -55,6 +55,7 @@ struct BindlessPrepared {
     std::uint64_t generation = 0;
     std::uint64_t inputAddress = 0;
     std::uint64_t inputBytes = 0;
+    std::uint64_t inputGeneration = 0;
     std::shared_ptr<void> state;
 };
 
@@ -73,6 +74,7 @@ struct BindlessResolution {
     bool dcc = false;
     std::uint64_t inputAddress = 0;
     std::uint64_t inputBytes = 0;
+    std::uint64_t inputGeneration = 0;
     const void* follows = nullptr;
 };
 

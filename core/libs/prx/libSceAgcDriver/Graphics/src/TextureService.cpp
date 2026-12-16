@@ -658,6 +658,7 @@ void TextureService::replace(const DeviceImageKeys::Key& key, Recorder& recorder
         unindex(found->first, found->second);
         kept.inputAddress = fresh.inputAddress;
         kept.inputBytes = fresh.inputBytes;
+        kept.inputGeneration = fresh.inputGeneration;
         index(found->first, found->second);
         if (!refreshed && perUseKeys.erase(key) != 0u) ++perUseEpoch;
         else if (refreshed && perUseKeys.insert(key).second) ++perUseEpoch;
@@ -1429,7 +1430,9 @@ void TextureService::drainNotices() {
             if (entry == entries.end() || entry->second.dirty) return;
             const auto& resolution = entry->second.resolution;
             const auto bytes = static_cast<std::size_t>(resolution.bytes);
-            if (entry->second.binding != Binding::Converted && (entry->second.swept || memory->Armed(resolution.address, bytes)) && memory->Unchanged(resolution.address, bytes, resolution.generation) && resolver->Current(resolution)) {
+            const auto inputBytes = static_cast<std::size_t>(resolution.inputBytes);
+            const bool inputQuiet = inputBytes == 0u || ((entry->second.swept || memory->Armed(resolution.inputAddress, inputBytes)) && memory->Unchanged(resolution.inputAddress, inputBytes, resolution.inputGeneration));
+            if (inputQuiet && (entry->second.swept || memory->Armed(resolution.address, bytes)) && memory->Unchanged(resolution.address, bytes, resolution.generation) && resolver->Current(resolution)) {
                 ++totals.noticesFiltered;
                 return;
             }

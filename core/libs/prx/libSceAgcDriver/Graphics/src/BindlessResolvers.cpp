@@ -174,6 +174,7 @@ BindlessPrepared DriverBindlessResolver::Prepare(const DeviceImageKeys::Key& key
     if (state->resource.dccAddress != 0u) {
         prepared.inputAddress = state->resource.dccAddress;
         prepared.inputBytes = DccKeyBytes(state->guestBytes);
+        prepared.inputGeneration = GuestMemory::CollectWrites(prepared.inputAddress, static_cast<std::size_t>(prepared.inputBytes));
     }
     prepared.generation = GuestMemory::CollectWrites(address, static_cast<std::size_t>(state->guestBytes));
     prepared.state = std::move(state);
@@ -197,6 +198,7 @@ BindlessResolution DriverBindlessResolver::Commit(const BindlessPrepared& prepar
     resolution.dcc = state->resource.dccAddress != 0u;
     resolution.inputAddress = prepared.inputAddress;
     resolution.inputBytes = prepared.inputBytes;
+    resolution.inputGeneration = prepared.inputGeneration;
     resolution.perUse = texture->IsDepthCopy() || texture->RefreshedPerUse() || resolution.dcc;
     resolution.converted = resolution.perUse;
     resolution.follows = texture->ViewsStorageImage() && !resolution.perUse ? static_cast<const void*>(texture->StorageSource()) : nullptr;
@@ -228,6 +230,7 @@ bool DriverBindlessResolver::RefreshGeneration(BindlessPrepared& prepared) {
     if (prepared.settled.has_value() || !prepared.refusal.empty()) return prepared.refusal.empty();
     if (prepared.state == nullptr || prepared.bytes == 0u) return false;
     prepared.generation = GuestMemory::CollectWrites(prepared.address, static_cast<std::size_t>(prepared.bytes));
+    if (prepared.inputBytes != 0u) prepared.inputGeneration = GuestMemory::CollectWrites(prepared.inputAddress, static_cast<std::size_t>(prepared.inputBytes));
     return true;
 }
 

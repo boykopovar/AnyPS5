@@ -9,9 +9,13 @@
 #include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureDetiler.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DccMetadata.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/TextureFormat.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureService.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureTiling.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
+#include "prx/libc/include/GuestWriteWatch.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "Optimization/ResourceMaterializer.hpp"
 #include "BindlessImageAbi.hpp"
 #include "BindlessLookup_spv.h"
@@ -189,6 +193,8 @@ public:
             VkPhysicalDeviceFeatures enabled{};
             enabled.shaderInt64 = VK_TRUE;
             enabled.shaderInt16 = supported.features.shaderInt16;
+            enabled.textureCompressionBC = supported.features.textureCompressionBC;
+            context.textureCompressionBC = supported.features.textureCompressionBC == VK_TRUE;
             const float priority = 1;
             VkDeviceQueueCreateInfo queue{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
             queue.queueFamilyIndex = family;
@@ -1226,9 +1232,14 @@ struct GuestBlock {
     static constexpr std::size_t SurfaceBytes = std::size_t{SurfaceSide} * SurfaceSide * 4u;
     static constexpr std::size_t Bytes = SurfaceBytes * Surfaces;
 
-    GuestBlock() {
+    explicit GuestBlock(bool arena = false) : arena(arena) {
 #ifdef _WIN32
-        memory = VirtualAlloc(nullptr, Bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        if (arena) {
+            memory = GuestArena::GuestArenaAllocate_nid_postfix(Bytes, 65536u);
+            if (memory != nullptr) GuestArena::GuestArenaCommit_nid_postfix(memory, Bytes, PAGE_READWRITE, Bytes);
+        } else {
+            memory = VirtualAlloc(nullptr, Bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        }
 #else
         memory = std::aligned_alloc(65536, Bytes);
 #endif
@@ -1240,7 +1251,13 @@ struct GuestBlock {
     ~GuestBlock() {
         GuestAllocations::Mutation().Remove(memory);
 #ifdef _WIN32
-        VirtualFree(memory, 0, MEM_RELEASE);
+        if (arena) {
+            GuestWriteWatch::GuestWriteWatchDisarmWrites_nid_postfix(reinterpret_cast<std::uintptr_t>(memory), Bytes);
+            GuestArena::GuestArenaReset_nid_postfix(memory, Bytes);
+            GuestArena::GuestArenaRelease_nid_postfix(memory, Bytes);
+        } else {
+            VirtualFree(memory, 0, MEM_RELEASE);
+        }
 #else
         std::free(memory);
 #endif
@@ -1249,6 +1266,7 @@ struct GuestBlock {
     GuestBlock& operator=(const GuestBlock&) = delete;
     std::uint64_t Surface(std::uint32_t surface) const { return reinterpret_cast<std::uint64_t>(memory) + surface * SurfaceBytes; }
 
+    bool arena = false;
     void* memory = nullptr;
 };
 
@@ -1267,12 +1285,106 @@ std::array<std::uint32_t, 8> GuestDescriptor(std::uint64_t address, std::uint32_
     };
 }
 
+std::vector<std::byte> ReadTextureImage(const AgcDriver::Graphics::Context& context, const AgcDriver::Graphics::Texture& texture, std::uint32_t side, std::size_t bytes) {
+    AgcDriver::Graphics::Buffer readback(context, bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+    AgcDriver::Graphics::CommandBatch batch(context);
+    VkImageMemoryBarrier toGeneral{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+    toGeneral.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+    toGeneral.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    toGeneral.oldLayout = texture.Layout();
+    toGeneral.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+    toGeneral.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    toGeneral.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    toGeneral.image = texture.Image();
+    toGeneral.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    context.Function<PFN_vkCmdPipelineBarrier>("vkCmdPipelineBarrier")(batch.Handle(), VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &toGeneral);
+    VkBufferImageCopy region{};
+    region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    region.imageExtent = {side, side, 1};
+    context.Function<PFN_vkCmdCopyImageToBuffer>("vkCmdCopyImageToBuffer")(batch.Handle(), texture.Image(), VK_IMAGE_LAYOUT_GENERAL, readback.Handle(), 1, &region);
+    VkImageMemoryBarrier back = toGeneral;
+    back.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    back.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    back.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+    back.newLayout = texture.Layout();
+    context.Function<PFN_vkCmdPipelineBarrier>("vkCmdPipelineBarrier")(batch.Handle(), VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, 1, &back);
+    AgcDriver::Graphics::RecordMemoryBarrier(context, batch.Handle(), VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT);
+    batch.SubmitAndWait();
+    readback.Invalidate();
+    return {readback.Bytes().begin(), readback.Bytes().end()};
+}
+
+void gpuConvertedSamplingTests(const Device& device) {
+    auto context = device.GetContext();
+    AgcDriver::Graphics::TextureDetiler detiler(context);
+    context.detiler = &detiler;
+    GuestBlock block(true);
+    struct ClearTextures {
+        VkDevice device;
+        ~ClearTextures() { AgcDriver::Graphics::ClearCachedTextures(device); }
+    } clearTextures{context.device};
+    struct Case {
+        const char* name;
+        std::uint32_t storageFormat;
+        std::uint32_t storageSide;
+        std::uint32_t sampledFormat;
+        std::uint32_t sampledSide;
+        std::size_t sampledBytes;
+    };
+    constexpr std::uint32_t Format32x4Uint = 75u;
+    constexpr std::uint32_t FormatBc3 = 173u;
+    constexpr std::uint32_t Format32Uint = 20u;
+    constexpr std::uint32_t Format8888 = 56u;
+    const std::array<Case, 2> cases{{
+        {"block-compressed BC3 of another extent over an R32G32B32A32 storage image", Format32x4Uint, 32u, FormatBc3, 64u, 64u * 64u},
+        {"8888 UNORM of another extent over an R32 storage image", Format32Uint, 128u, Format8888, 64u, 64u * 64u * 4u},
+    }};
+    std::uint32_t surface = 2u;
+    for (const auto& item : cases) {
+        const auto address = block.Surface(surface++);
+        Recorder recorder(context, device.Timeline());
+        recorder.Activate();
+        std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+        const auto storageDescriptor = GuestDescriptor(address, item.storageSide, item.storageFormat);
+        const auto storage = AgcDriver::Graphics::StorageTexture::Create(context, detiler, AgcDriver::Graphics::DecodeTextureResource(storageDescriptor), 0);
+        Require(storage != nullptr, std::string(item.name) + ": no storage image");
+        const bool oneTexel = AgcDriver::Graphics::BytesPerElement(item.storageFormat) == 4u;
+        const std::array<std::uint32_t, 4> pattern = oneTexel ? std::array<std::uint32_t, 4>{0x11223344u, 0x11223344u, 0x11223344u, 0x11223344u} : std::array<std::uint32_t, 4>{0x11223344u, 0x55667788u, 0x99aabbccu, 0xddeeff00u};
+        const char* refusal = nullptr;
+        Require(storage->FillClear(pattern, AgcDriver::Graphics::StorageTexture::WholeImage, refusal), std::string(item.name) + ": " + (refusal != nullptr ? refusal : "the storage image could not be filled"));
+        Require(storage->AnyLayerPending(), std::string(item.name) + ": the filled storage image has no pending results");
+        const std::vector<std::byte> before(reinterpret_cast<const std::byte*>(address), reinterpret_cast<const std::byte*>(address) + item.sampledBytes);
+        const auto sampledDescriptor = GuestDescriptor(address, item.sampledSide, item.sampledFormat);
+        const auto converted = AgcDriver::Graphics::CachedSampledTexture(context, sampledDescriptor);
+        Require(converted != nullptr && !converted->ViewsStorageImage() && converted->Image() != VK_NULL_HANDLE, std::string(item.name) + ": the sampled lookup returned no texture of its own");
+        Require(storage->AnyLayerPending(), std::string(item.name) + ": the sampled lookup stored the pending results back to guest memory");
+        Require(std::memcmp(before.data(), reinterpret_cast<const void*>(address), before.size()) == 0, std::string(item.name) + ": the sampled lookup wrote guest memory");
+        Require(AgcDriver::Graphics::CachedSampledTexture(context, sampledDescriptor) == converted, std::string(item.name) + ": a second lookup with the images unwritten did not reuse the converted texture");
+        recorder.Sync();
+        const auto convertedTexels = ReadTextureImage(context, *converted, item.sampledSide, item.sampledBytes);
+        Require(AgcDriver::Graphics::StorageTexture::FlushPending(address, item.sampledBytes, nullptr, "converted sampling test reference"), std::string(item.name) + ": the reference store-back found nothing pending");
+        AgcDriver::Graphics::ClearCachedTextures(context.device);
+        const auto reference = AgcDriver::Graphics::CachedSampledTexture(context, sampledDescriptor);
+        recorder.Sync();
+        const auto referenceTexels = ReadTextureImage(context, *reference, item.sampledSide, item.sampledBytes);
+        Require(convertedTexels == referenceTexels, std::string(item.name) + ": the texture converted on the GPU differs from the one sampled after a store-back");
+        const std::array<std::uint32_t, 4> second = oneTexel ? std::array<std::uint32_t, 4>{0x01020304u, 0x01020304u, 0x01020304u, 0x01020304u} : std::array<std::uint32_t, 4>{0x01020304u, 0x05060708u, 0x090a0b0cu, 0x0d0e0f10u};
+        Require(storage->FillClear(second, AgcDriver::Graphics::StorageTexture::WholeImage, refusal), std::string(item.name) + ": the storage image could not be filled again");
+        const auto rewritten = AgcDriver::Graphics::CachedSampledTexture(context, sampledDescriptor);
+        Require(rewritten != reference && storage->AnyLayerPending(), std::string(item.name) + ": a lookup after a new GPU write reused the old texture or stored the results back");
+        recorder.Sync();
+        gpu.unlock();
+        AgcDriver::Graphics::ClearCachedTextures(context.device);
+    }
+    std::cout << "GPU-converted sampling: block-compressed (BC3) and incompatible-format surfaces over pending storage images in memory that is not host-imported are built on the GPU without a store-back, match the texels sampled after one, are reused while unwritten and rebuilt after a GPU write\n";
+}
+
 void driverLateBindingTests(const Device& device) {
     using ShaderRecompiler::ResourceMaterializer;
     auto context = device.GetContext();
     AgcDriver::Graphics::TextureDetiler detiler(context);
     context.detiler = &detiler;
-    GuestBlock block;
+    GuestBlock block(true);
     ShaderRecompiler::ImageResource image{};
     image.resourceClass = ShaderRecompiler::ImageResourceClass::Sampled;
     image.dimension = ShaderRecompiler::RdnaImageDimension::Dim2D;
@@ -1311,7 +1423,8 @@ void driverLateBindingTests(const Device& device) {
     Require(value.has_value() && value->fault == 0u && value->slot != 0u, "a DCC T# over guest memory did not resolve: " + (value.has_value() ? service.Rejection(value->fault).value_or("no rejection") : std::string("no entry")));
     const auto primed = service.Totals();
     if (primed.convertedEntries == 0u) {
-        Require(primed.oldPerUse == 1u, "a DCC entry was neither converted nor counted as per-use");
+        AgcDriver::Graphics::GuestBindlessMemory pages;
+        Require(primed.oldPerUse == 1u, "a DCC entry was neither converted nor counted as per-use: old " + std::to_string(primed.oldEntries) + " (per-use " + std::to_string(primed.oldPerUse) + ", shared " + std::to_string(primed.oldShared) + ", other " + std::to_string(primed.oldOther) + "), arms " + std::to_string(primed.armed) + ", surface armed " + std::to_string(pages.Armed(block.Surface(0u), GuestBlock::SurfaceBytes)) + ", keys armed " + std::to_string(pages.Armed(keys, keyBytes)));
         recorder.Sync();
         std::cout << "driver late binding: skipped, the DCC entry's pages cannot be trapped here\n";
         return;
@@ -1337,6 +1450,10 @@ void driverLateBindingTests(const Device& device) {
     const auto comparedModes = ResourceMaterializer::RuntimeImageModes(compared);
     const std::uint64_t ComparedInterface = ResourceMaterializer::RegisterBindlessInterface(compared, comparedModes);
     const auto depthDescriptor = GuestDescriptor(block.Surface(1u), GuestBlock::SurfaceSide, Format32Float);
+    if (context.hostImportAlignment == 0u || AgcDriver::Graphics::HostImportFor(context, block.Surface(1u), GuestBlock::SurfaceBytes) == nullptr) {
+        std::cout << "driver late binding: depth copy skipped, the device cannot import the guest surface its storage image must be viewed through\n";
+        return;
+    }
     const auto storage = AgcDriver::Graphics::StorageTexture::Create(context, detiler, AgcDriver::Graphics::DecodeTextureResource(depthDescriptor), 0);
     Require(storage != nullptr, "no storage image over the depth-compared surface");
     const std::array<std::uint32_t, 4> half{std::bit_cast<std::uint32_t>(0.5f), std::bit_cast<std::uint32_t>(0.5f), std::bit_cast<std::uint32_t>(0.5f), std::bit_cast<std::uint32_t>(0.5f)};
@@ -2159,6 +2276,7 @@ int main(int argc, char** argv) {
         if (mode == "--driver") {
             driverTests(*device);
             driverLateBindingTests(*device);
+            gpuConvertedSamplingTests(*device);
             r128Tests(*device);
             return 0;
         }

@@ -161,6 +161,7 @@ static void noteImportRoute(std::atomic<std::uint64_t>& route) {
     AgcDriver::ProfilePrint_nid_no_patch("[import-writeback] (10 s): %llu retiled into the import, %llu eligible but copied (host-memory import), %llu other\n", static_cast<unsigned long long>(importRouteDirect.exchange(0)), static_cast<unsigned long long>(importRouteHostBlocked.exchange(0)), static_cast<unsigned long long>(importRouteOther.exchange(0)));
 }
 std::atomic<std::uint64_t> guestNewerWriteBacks{0}, guestNewerExactBytes{0}, guestNewerPageBytes{0};
+std::atomic<std::uint64_t> gpuComposedImages{0};
 std::atomic<std::uint64_t> partialUploads{0}, partialUploadBytes{0}, partialWriteBacks{0}, partialWriteBackBytes{0}, emptyWriteBacks{0}, coalescedWriteBacks{0}, unitsDropped{0}, unitsSuperseded{0}, clearHandOvers{0}, creationHandOvers{0}, handedOverSuperseded{0};
 // FlushPending listings skipped because no pending unit of the image lay inside the range, images
 // whose selected pending units were dropped because their memory is no longer registered (see
@@ -5429,6 +5430,105 @@ void StorageTexture::MarkSliceDirty(std::uint32_t slice, std::uint32_t count) {
 
 bool StorageTexture::anyLayerPending() const {
     return layerPending.Any();
+}
+
+std::optional<std::vector<std::shared_ptr<StorageTexture>>> StorageTexture::PendingImagesOver(const Context& context, std::uint64_t address, std::size_t bytes) {
+    std::vector<std::shared_ptr<StorageTexture>> images;
+    if (bytes == 0) return images;
+    auto& pending = Pending();
+    if (pending.textures.SurelyClear(address, bytes) && pending.flushingCount.load(std::memory_order_acquire) == 0) return images;
+    std::lock_guard lock(pending.mutex);
+    if (pending.flushingCount.load(std::memory_order_acquire) != 0) return std::nullopt;
+    for (auto* texture : pending.textures) {
+        if (texture->descriptor.baseAddress >= address + bytes || address >= texture->descriptor.baseAddress + texture->guestBytes || !texture->anyLayerPending()) continue;
+        auto shared = texture->weak_from_this().lock();
+        if (shared == nullptr || texture->context.device != context.device || texture->descriptor.dccAddress != 0u) return std::nullopt;
+        images.push_back(std::move(shared));
+    }
+    const auto newest = [](const StorageTexture& texture) {
+        std::uint64_t recorded = 0;
+        for (std::uint32_t layer = 0; layer < texture.trackedLayers; ++layer) {
+            if (texture.layerPending[layer] && layer < texture.layerRecorded.size()) recorded = std::max(recorded, texture.layerRecorded[layer]);
+        }
+        return recorded;
+    };
+    std::sort(images.begin(), images.end(), [&](const auto& left, const auto& right) { return newest(*left) < newest(*right); });
+    return images;
+}
+
+std::shared_ptr<Buffer> StorageTexture::ComposeGuestBytes(const Context& context, Recorder& recorder, std::uint64_t address, std::size_t bytes, std::span<const std::shared_ptr<StorageTexture>> images) {
+    auto staging = std::make_shared<Buffer>(context, bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+    GuestMemory::ReadCommittedUnsynced(address, staging->Bytes());
+    GuestMemory::CollectWrites(address, bytes);
+    for (const auto& image : images) image->recordPendingInto(recorder, address, address + bytes, staging->Handle());
+    recorder.Keep(staging, bytes);
+    return staging;
+}
+
+void StorageTexture::recordPendingInto(Recorder& recorder, std::uint64_t begin, std::uint64_t end, VkBuffer destination) {
+    constexpr std::uint64_t Page = 4096u;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> runs;
+    for (std::uint32_t layer = 0; layer < trackedLayers; ++layer) {
+        if (!layerPending[layer]) continue;
+        const auto from = std::max(begin, layerBegin(layer));
+        const auto to = std::min(end, layerBegin(layer) + layerBytes(layer));
+        if (from >= to) continue;
+        const auto since = layer < layerGeneration.size() ? layerGeneration[layer] : 0u;
+        for (auto at = from; at < to;) {
+            const auto pageEnd = std::min(to, (at & ~(Page - 1u)) + Page);
+            if (since == 0u || GuestMemory::UnchangedSince(at, static_cast<std::size_t>(pageEnd - at), since)) {
+                if (!runs.empty() && runs.back().second == at - descriptor.baseAddress) runs.back().second = pageEnd - descriptor.baseAddress;
+                else runs.emplace_back(at - descriptor.baseAddress, pageEnd - descriptor.baseAddress);
+            }
+            at = pageEnd;
+        }
+    }
+    if (runs.empty()) return;
+    const auto elementBytes = BytesPerElement(descriptor.format);
+    const auto linearBytes = sliceLinearBytes * arrayLayers;
+    auto linear = std::make_shared<DeviceBuffer>(context, static_cast<std::size_t>(linearBytes), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+    auto scratch = std::make_shared<DeviceBuffer>(context, static_cast<std::size_t>(guestBytes), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+    std::vector<VkBufferCopy> copies;
+    for (const auto& [from, to] : runs) copies.push_back({from, descriptor.baseAddress + from - begin, to - from});
+    detiler.BeginBatch();
+    const auto commands = recorder.Commands(PassBreak::WriteBack);
+    recorder.Keep(linear, linear->Size());
+    recorder.Keep(scratch, scratch->Size());
+    if (auto self = weak_from_this().lock()) keepStorageTexture(recorder, std::move(self));
+    VkImageMemoryBarrier toSource{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+    toSource.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+    toSource.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    toSource.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+    toSource.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    toSource.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    toSource.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    toSource.image = image;
+    toSource.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, descriptor.mipCount, 0, VK_REMAINING_ARRAY_LAYERS};
+    const auto barrier = context.Function<PFN_vkCmdPipelineBarrier>("vkCmdPipelineBarrier");
+    barrier(commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &toSource);
+    const auto regions = CopyRegions(nullptr);
+    context.Function<PFN_vkCmdCopyImageToBuffer>("vkCmdCopyImageToBuffer")(commands, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, linear->Handle(), static_cast<std::uint32_t>(regions.size()), regions.data());
+    const auto linearRead = WholeBufferBarrier(linear->Handle(), VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
+    barrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 1, &linearRead, 0, nullptr);
+    for (std::uint32_t layer = 0; layer < arrayLayers; ++layer) {
+        for (std::uint32_t level = 0; level < mips.size(); ++level) {
+            if (!geometry.HasLayer(level, layer)) continue;
+            const auto& mip = mips[level];
+            detiler.Dispatch(commands, descriptor.tileMode, elementBytes, linear->Handle(), geometry.LinearLayerOffset(layer) + mip.linearOffset, scratch->Handle(), geometry.GuestOffset(layer, mip), mip, true, layer, geometry.thick, {.pipeBankXor = descriptor.pipeBankXor});
+        }
+    }
+    const VkMemoryBarrier scratchDone{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT};
+    barrier(commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &scratchDone, 0, nullptr, 0, nullptr);
+    context.Resolved(&DeviceFunctions::cmdCopyBuffer, "vkCmdCopyBuffer")(commands, scratch->Handle(), destination, static_cast<std::uint32_t>(copies.size()), copies.data());
+    VkImageMemoryBarrier backToGeneral = toSource;
+    backToGeneral.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    backToGeneral.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+    backToGeneral.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    backToGeneral.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+    const VkMemoryBarrier composed{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT};
+    barrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &composed, 0, nullptr, 1, &backToGeneral);
+    Recorder::CountBarriers(Recorder::CommandClass::StorageWriteBack, 5);
+    gpuComposedImages.fetch_add(1, std::memory_order_relaxed);
 }
 
 std::uint64_t StorageTexture::advanceUnchanged(std::uint32_t unit, std::uint64_t to) {
