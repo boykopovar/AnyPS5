@@ -44,9 +44,16 @@ class BehaviorTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "actual.jsonl"
             valid = json.dumps(dict(function="read", args=[], result=0))
-            path.write_text(valid + "\n" + valid + '\n{"args":', encoding="utf-8")
-            with self.assertRaisesRegex(ValueError, r"actual[.]jsonl: line 3, column 9:"):
-                list(subject.calls(path))
+            for separator in ("\n", "\r\n", "\r"):
+                prefix = (valid + separator).encode("utf-8") * 2
+                for ending in ("", separator):
+                    with self.subTest(separator=separator, ending=ending):
+                        path.write_bytes(prefix + ('{"args":' + ending).encode("utf-8"))
+                        with self.assertRaisesRegex(ValueError, r"actual[.]jsonl: line 3, column 9:"):
+                            list(subject.calls(path))
+                path.write_bytes(prefix + b'{"args":["\xe2\x82')
+                with self.assertRaisesRegex(ValueError, r"actual[.]jsonl: line 3: .*decode"):
+                    list(subject.calls(path))
 
     def test_missing_keys_name_the_side(self):
         left = {"a": 1, "b": 2}
