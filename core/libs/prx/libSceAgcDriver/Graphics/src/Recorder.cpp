@@ -4335,7 +4335,8 @@ std::shared_ptr<Buffer> Recorder::mirrorDrawInput(std::map<DrawSnapshotKey, Draw
     return mirror;
 }
 
-void Recorder::patchDrawInputMirror(DrawSnapshot& entry, std::span<const std::pair<std::size_t, std::size_t>> spans) {
+void Recorder::patchDrawInputMirror(std::map<DrawSnapshotKey, DrawSnapshot>::iterator found, std::span<const std::pair<std::size_t, std::size_t>> spans) {
+    auto& entry = found->second;
     std::size_t total = 0;
     for (const auto& [offset, length] : spans) total += length;
     if (entry.mirror == nullptr || total == 0) return;
@@ -4351,14 +4352,17 @@ void Recorder::patchDrawInputMirror(DrawSnapshot& entry, std::span<const std::pa
         at += length;
     }
     const auto commands = Commands(PassBreak::Upload);
+    Keep(slice.buffer);
+    Keep(entry.mirror);
+    OnDiscard([this, key = found->first, patched = entry.mirror.get()] {
+        if (const auto kept = drawSnapshots.find(key); kept != drawSnapshots.end() && kept->second.mirror.get() == patched) dropDrawInputMirror(kept, MirrorDrop::Failed);
+    });
     const auto timing = BeginGpuTiming(CommandClass::InputMirror);
     RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_VERTEX_INPUT_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
     CopyBuffer(context, commands, slice.buffer->Handle(), entry.mirror->Handle(), regions);
     RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_VERTEX_INPUT_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_INDEX_READ_BIT);
     CountBarriers(CommandClass::InputMirror, 2);
     EndGpuTiming(timing, total);
-    Keep(std::move(slice.buffer));
-    Keep(entry.mirror);
     auto& counters = InputMirrorTally();
     counters.refreshedSpans.fetch_add(spans.size(), std::memory_order_relaxed);
     counters.refreshedBytes.fetch_add(total, std::memory_order_relaxed);
@@ -4398,9 +4402,9 @@ bool Recorder::refreshDrawInput(std::map<DrawSnapshotKey, DrawSnapshot>::iterato
         GuestMemory::CopyGuestBytes(host.data() + offset, reinterpret_cast<const void*>(address + offset), length);
     }
     try {
-        patchDrawInputMirror(snapshot, differing);
+        patchDrawInputMirror(entry, differing);
     } catch (...) {
-        dropDrawInputMirror(entry, MirrorDrop::Failed);
+        eraseDrawSnapshot(entry, MirrorDrop::Failed);
         throw;
     }
     if (use != SnapshotUse::Vertex) {
@@ -4497,7 +4501,7 @@ std::shared_ptr<Buffer> Recorder::ReusableDrawSnapshot(std::uint64_t address, st
         found->second.from = start;
         if (generation != 0 && KeepInputMirrors() && found->second.mirror != nullptr) {
             try {
-                patchDrawInputMirror(found->second, filled);
+                patchDrawInputMirror(found, filled);
             } catch (...) {
                 dropDrawInputMirror(found, MirrorDrop::Failed);
                 throw;

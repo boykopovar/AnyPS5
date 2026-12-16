@@ -1286,7 +1286,7 @@ private:
     std::shared_ptr<Buffer> mirrorDrawInput(std::map<DrawSnapshotKey, DrawSnapshot>::iterator entry);
     bool drawSnapshotMapped(const DrawSnapshot& entry, std::uint64_t address, std::size_t bytes, SnapshotUse use, MirrorDrop* reason) const;
     bool refreshDrawInput(std::map<DrawSnapshotKey, DrawSnapshot>::iterator entry, std::uint64_t address, std::size_t held, std::size_t guestBytes, MirrorDrop* reason);
-    void patchDrawInputMirror(DrawSnapshot& entry, std::span<const std::pair<std::size_t, std::size_t>> spans);
+    void patchDrawInputMirror(std::map<DrawSnapshotKey, DrawSnapshot>::iterator found, std::span<const std::pair<std::size_t, std::size_t>> spans);
     struct IndexRange {
         std::uint64_t generation;
         std::uint64_t registryGeneration;
