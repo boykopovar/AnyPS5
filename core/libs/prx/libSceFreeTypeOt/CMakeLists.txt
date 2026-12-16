@@ -269,6 +269,7 @@ if(BUILD_TESTING)
 endif()
 
 target_sources(libSceFreeTypeOt PRIVATE src/OutlineTransform.cpp)
+target_sources(libSceFreeTypeOt PRIVATE src/Synth.cpp)
 if(BUILD_TESTING)
     add_test_executable(guest_freetype_ot_outline_transform_tests ${LIBS_INCLUDE_DIR}/tests/GuestFreeTypeOtOutlineTransform.cpp)
     target_include_directories(guest_freetype_ot_outline_transform_tests PRIVATE ${LIBS_INCLUDE_DIR})
