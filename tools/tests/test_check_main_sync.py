@@ -639,6 +639,47 @@ class ResolveBaseTests(unittest.TestCase):
             self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
             self.assertIn("0 ahead and 1 behind refs/remotes/upstream/trunk", result.stdout)
 
+    def test_fetch_without_base_prefers_advertised_head_after_default_branch_change(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            remote = root / "upstream"
+            remote.mkdir()
+            upstream_repo = Repo(remote)
+            subprocess.run(["git", "-C", str(remote), "branch", "-m", "trunk"], check=True)
+            clone = root / "clone"
+            subprocess.run(["git", "clone", "-q", str(remote), str(clone)], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(clone), "remote", "rename", "origin", "upstream"], check=True)
+            subprocess.run(["git", "-C", str(remote), "checkout", "-q", "-b", "main"], check=True)
+            (remote / "new.txt").write_text("new default\n", encoding="utf-8")
+            upstream_repo.commit("upstream main update")
+            subprocess.run(["git", "-C", str(remote), "symbolic-ref", "HEAD", "refs/heads/main"], check=True)
+            result = subprocess.run(
+                [sys.executable, str(TOOL), "--repo", str(clone), "--fetch", "--strict"],
+                capture_output=True, text=True, encoding="utf-8",
+            )
+            self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+            self.assertIn("0 ahead and 1 behind refs/remotes/upstream/main", result.stdout)
+
+    def test_fetch_without_base_compares_against_fetched_fallback_candidate(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            origin_remote = root / "origin"
+            origin_remote.mkdir()
+            origin_repo = Repo(origin_remote)
+            subprocess.run(["git", "-C", str(origin_remote), "branch", "-m", "main"], check=True)
+            clone = root / "clone"
+            subprocess.run(["git", "clone", "-q", str(origin_remote), str(clone)], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(clone), "update-ref", "refs/remotes/upstream/main", "HEAD"], check=True)
+            subprocess.run(["git", "-C", str(clone), "remote", "add", "upstream", str(root / "missing-upstream")], check=True)
+            (origin_remote / "origin.txt").write_text("origin advance\n", encoding="utf-8")
+            origin_repo.commit("origin advance")
+            result = subprocess.run(
+                [sys.executable, str(TOOL), "--repo", str(clone), "--fetch", "--strict"],
+                capture_output=True, text=True, encoding="utf-8",
+            )
+            self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+            self.assertIn("refs/remotes/origin/main", result.stdout)
+
 
 class GitVersionTests(unittest.TestCase):
     @staticmethod

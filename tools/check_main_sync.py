@@ -58,11 +58,24 @@ def remote_head(repo, remote):
     return None
 
 
-def default_candidates(repo):
+def advertised_remote_head(repo, remote):
+    ls = git(repo, "ls-remote", "--symref", "--quiet", "--", remote, "HEAD", check=False)
+    if ls.returncode == 0:
+        for line in getattr(ls, "stdout", "").splitlines():
+            if line.startswith("ref: ") and line.endswith("\tHEAD"):
+                target = line[5:-5].strip()
+                if target.startswith("refs/heads/"):
+                    return f"refs/remotes/{remote}/{target.removeprefix('refs/heads/')}"
+    return None
+
+
+def default_candidates(repo, *, fetch_remote_head=False, remotes=None):
     ordered = []
     upstream_head = remote_head(repo, "upstream")
     origin_head = remote_head(repo, "origin")
-    for candidate in (upstream_head, BASES[0], origin_head, *BASES[1:]):
+    upstream_live = advertised_remote_head(repo, "upstream") if fetch_remote_head and (remotes is None or "upstream" in remotes) else None
+    origin_live = advertised_remote_head(repo, "origin") if fetch_remote_head and (remotes is None or "origin" in remotes) else None
+    for candidate in (upstream_live, upstream_head, BASES[0], origin_live, origin_head, *BASES[1:]):
         if candidate and candidate not in ordered:
             ordered.append(candidate)
     return tuple(ordered)
@@ -170,14 +183,14 @@ def main(argv=None):
             git(args.repo, "fetch", "--quiet", "--no-recurse-submodules", "--refmap=", "--", remote,
                 f"+refs/heads/{branch}:refs/remotes/{ref}")
 
+        fetched_base = None
         if args.fetch:
             if args.base:
                 fetch(args.base)
             else:
                 remotes = set(lines(args.repo, "remote"))
-                fetched = False
                 last_error = None
-                for candidate in default_candidates(args.repo):
+                for candidate in default_candidates(args.repo, fetch_remote_head=True, remotes=remotes):
                     if not candidate.startswith("refs/remotes/"):
                         continue
                     remote, _, branch = candidate.removeprefix("refs/remotes/").partition("/")
@@ -185,13 +198,13 @@ def main(argv=None):
                         result = git(args.repo, "fetch", "--quiet", "--no-recurse-submodules", "--refmap=", "--",
                                      remote, f"+refs/heads/{branch}:refs/remotes/{remote}/{branch}", check=False)
                         if result.returncode == 0:
-                            fetched = True
+                            fetched_base = candidate
                             break
                         if last_error is None:
                             last_error = f"git fetch --quiet failed: {result.stderr.strip()}"
-                if not fetched and last_error is not None:
+                if fetched_base is None and last_error is not None:
                     raise RuntimeError(last_error)
-        base = resolve_base(args.repo, args.base)
+        base = resolve_base(args.repo, args.base or fetched_base)
         data = report(args.repo, base, args.head)
     except (RuntimeError, OSError) as error:
         parser.error(str(error))
