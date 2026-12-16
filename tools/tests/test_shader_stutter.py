@@ -44,6 +44,16 @@ class StutterTests(unittest.TestCase):
         self.assertEqual(result["slow"][0]["by_phase_ms"]["create"], 2)
         self.assertFalse(subject.analyze_stutter(self.trace(), 20)["slow"])
 
+    def test_shader_miss_spanning_two_presents(self):
+        miss = dict(shader="vs", queued_us=10000, start_us=18000, end_us=27000, cache="miss")
+        hit = dict(miss, start_us=11000, end_us=12000, cache="hit")
+        result = subject.analyze_stutter(self.trace(), 16, [miss, hit])
+        first, second = result["slow"]
+        self.assertEqual([row["by_phase_ms"]["job"] for row in (first, second)], [2, 7])
+        self.assertEqual([row["shader_misses"] for row in (first, second)], [{"vs": 1}, {"vs": 1}])
+        self.assertEqual([first["overlap_ms"], second["overlap_ms"]], [5, 7])
+        self.assertEqual(result["slow_overlap_ms"], 12)
+
     def test_queue(self):
         job = dict(shader="a", queued_us=0, start_us=1000, end_us=2000, cache="miss")
         result = subject.analyze_stutter(self.trace(), 16, [job, job, dict(job, cache="hit")])

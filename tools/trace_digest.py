@@ -544,9 +544,10 @@ def digest(trace, summary=None, stacks=None, worst=5, top=10):
     result["threads"] = threads
     result["top_slices_ms_per_frame"] = [{"name": name, "ms": us / 1000.0 / count} for name, us in totals.most_common(top)]
     starts = [ts for ts, _ in trace.presents]
+    longest = sorted(waits, reverse=True) if top is None else heapq.nlargest(top, waits)
     result["longest_waits"] = [{"name": name, "thread": thread, "ms": dur / 1000.0, "at_ms": ts / 1000.0,
                                 "present": trace.presents[bisect.bisect_right(starts, ts) - 1][1] if starts and ts >= starts[0] else None}
-                               for dur, name, thread, ts in sorted(waits, reverse=True)[:top]]
+                               for dur, name, thread, ts in longest]
 
     gpu = {tid for tid, name in trace.threads.items() if name == "gpu"}
     batches = [entry for entry in trace.batched if entry[0] in gpu and entry[3] == "batch"]
