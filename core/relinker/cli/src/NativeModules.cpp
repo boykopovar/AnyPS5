@@ -68,12 +68,12 @@ std::string_view ModuleStem(const std::string_view name) {
 
 bool SameDirectory(const std::filesystem::path& first, const std::filesystem::path& second) {
     if (std::filesystem::exists(first) && std::filesystem::exists(second)) return std::filesystem::equivalent(first, second);
-    return std::filesystem::weakly_canonical(first) == std::filesystem::weakly_canonical(second);
+    return Io::WeaklyCanonicalPath(first) == Io::WeaklyCanonicalPath(second);
 }
 
 NativeModules ReadModules(const std::filesystem::path& inputPath, const std::filesystem::path& sceModulePath, const std::set<std::string>& excludedModules, const std::vector<std::string>& moduleDirectories) {
     using namespace Relinker;
-    const auto root = std::filesystem::absolute(sceModulePath).lexically_normal();
+    const auto root = Io::NormalizePath(Io::AbsolutePath(sceModulePath));
     if (!std::filesystem::exists(root)) throw Domain::RelinkerException("Guest module parent directory does not exist: " + Io::Utf8Path(root));
     if (!std::filesystem::is_directory(root)) throw Domain::RelinkerException("Guest module parent path is not a directory: " + Io::Utf8Path(root));
     const auto missingModuleMessage = std::string(GuestModulePattern) + " was not found in: " + Io::Utf8Path(root) + ". Use --skip-sce-module to disable guest module processing.";
@@ -90,15 +90,15 @@ NativeModules ReadModules(const std::filesystem::path& inputPath, const std::fil
     if (hasPrx) directories.push_back(prx);
     const auto automaticDirectories = directories.size();
     std::vector<std::filesystem::path> runtimeDirectories;
-    const auto canonicalRoot = std::filesystem::canonical(root);
+    const auto canonicalRoot = moduleDirectories.empty() ? std::filesystem::path{} : Io::CanonicalPath(root);
     for (const auto& name : moduleDirectories) {
         const auto relative = Io::NativePath(name).lexically_normal();
         if (relative.empty() || relative.has_root_path() || *relative.begin() == "..")
             throw Domain::RelinkerException("--module-dir must be a directory inside the guest module parent directory: " + name);
-        auto directory = (root / relative).lexically_normal();
+        auto directory = Io::NormalizePath(root / relative);
         if (!directory.has_filename()) directory = directory.parent_path();
         if (!std::filesystem::is_directory(directory)) throw Domain::RelinkerException("Guest module path is not a directory: " + Io::Utf8Path(directory));
-        const auto actualRelative = std::filesystem::canonical(directory).lexically_relative(canonicalRoot);
+        const auto actualRelative = Io::CanonicalPath(directory).lexically_relative(canonicalRoot);
         if (actualRelative.empty() || *actualRelative.begin() == "..")
             throw Domain::RelinkerException("--module-dir must be a directory inside the guest module parent directory: " + name);
         const auto duplicate = std::find_if(directories.begin(), directories.end(), [&](const auto& existing) { return SameDirectory(existing, directory); });

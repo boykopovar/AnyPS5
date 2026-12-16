@@ -1,4 +1,5 @@
 #include "prx/libc/include/LibcxxIstreamDestructors.hpp"
+#include "prx/libc/include/LibcxxStreamVtables.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/GuestPtr.hpp"
 #include "prx/libc/include/LibcxxIosInit.hpp"
@@ -32,6 +33,17 @@ void* IstreamOf(void* ios) {
 }
 
 extern "C" {
+
+constinit const GuestLocale::VirtualIosStreamVtable _ZTVNSt3__113basic_istreamIcNS_11char_traitsIcEEEE_nid_postfix {
+    0x10,
+    {0, &_ZTINSt3__113basic_istreamIcNS_11char_traitsIcEEEE_nid_postfix,
+     {_ZNSt3__113basic_istreamIcNS_11char_traitsIcEEED1Ev_nid_postfix,
+      _ZNSt3__113basic_istreamIcNS_11char_traitsIcEEED0Ev_nid_postfix}},
+    -0x10,
+    {-0x10, &_ZTINSt3__113basic_istreamIcNS_11char_traitsIcEEEE_nid_postfix,
+     {_ZTv0_n24_NSt3__113basic_istreamIcNS_11char_traitsIcEEED1Ev_nid_postfix,
+      _ZTv0_n24_NSt3__113basic_istreamIcNS_11char_traitsIcEEED0Ev_nid_postfix}},
+};
 
 void APS5_VABI _ZNSt3__113basic_istreamIcNS_11char_traitsIcEEED2Ev_nid_postfix(void*, const void*) {}
 

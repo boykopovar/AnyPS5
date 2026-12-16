@@ -40,6 +40,7 @@ constexpr std::uint64_t XnFlagSepMultiline = 4ULL << 16;
 constexpr std::int32_t Asn1TagInteger = 2;
 constexpr std::int32_t Asn1TagNegativeInteger = 0x102;
 constexpr std::int32_t Asn1TagObject = 6;
+constexpr std::int32_t Asn1TagSequence = 16;
 
 constexpr int NidRsaEncryption = 6;
 constexpr int NidDsaWithSha = 66;
@@ -100,7 +101,7 @@ struct BignumWords {
     std::int32_t flags;
 };
 
-static_assert(sizeof(LibreSslX509) == 32);
+static_assert(sizeof(LibreSslX509) == 112);
 static_assert(sizeof(LibreSslX509CertInfo) == 104);
 static_assert(offsetof(LibreSslX509CertInfo, key) == 48);
 static_assert(offsetof(LibreSslX509CertInfo, extensions) == 72);
@@ -576,7 +577,13 @@ bool PrintSignature(LibreSsl::Bio* bio, const void* guestAlg, const void* guestS
     const LibreSslAsn1Object* hostAlgObj = algObj.CopyFrom(algor.algorithm, __func__);
     if (!WriteObject(bio, hostAlgObj)) return false;
     const int sigNid = hostAlgObj ? LibreSslObjectNid_nid_no_patch(hostAlgObj) : 0;
-    if (sigNid == NidRsaSsaPss) NotImplemented_nid_no_patch("X509_print_ex: RSA-PSS signature parameters");
+    if (sigNid == NidRsaSsaPss) {
+        if (algor.parameter && CopyIn(algor.parameter, __func__).type == Asn1TagSequence)
+            NotImplemented_nid_no_patch("X509_print_ex: RSA-PSS SEQUENCE signature parameters");
+        if (!WriteBytes(bio, " (INVALID PSS PARAMETERS)\n")) return false;
+        if (!guestSig) return true;
+        return PrintSignatureDump(bio, static_cast<const Asn1String*>(guestSig));
+    }
     if (IsDsaSignatureNid(sigNid)) {
         if (!guestSig) return WriteBytes(bio, "\n");
         const Asn1String sig = CopyIn(static_cast<const Asn1String*>(guestSig), __func__);
@@ -683,12 +690,8 @@ bool PrintPublicKey(LibreSsl::Bio* bio, const void* guestKey) {
         return true;
     }
 
+    if (!pubkey.publicKey) return WriteBytes(bio, "            Unable to load Public Key\n");
     const int algNid = hostAlgObj ? LibreSslObjectNid_nid_no_patch(hostAlgObj) : 0;
-    if (!pubkey.publicKey) {
-        if (algNid != 0 && algNid != NidRsaEncryption && algNid != NidEcPublicKey)
-            NotImplemented_nid_no_patch("X509_print_ex: unsupported public key algorithm");
-        return WriteBytes(bio, "            Unable to load Public Key\n");
-    }
     const Asn1String spkBits = CopyIn(pubkey.publicKey, __func__);
     if (spkBits.length < 0) throw std::invalid_argument("X509_print_ex: negative public key length");
     if (spkBits.length > 0 && !spkBits.data) throw std::invalid_argument("X509_print_ex: null public key data");

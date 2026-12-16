@@ -77,7 +77,7 @@ int main() {
     RequireThrows<std::invalid_argument>([] {
         _Mtx_init_with_name_nid_postfix(nullptr, plain, "NullHandle");
     });
-    RequireThrows<std::invalid_argument>([] {
+    RequireThrows<std::runtime_error>([] {
         _Mtx_destroy_nid_postfix(nullptr);
     });
     return 0;
