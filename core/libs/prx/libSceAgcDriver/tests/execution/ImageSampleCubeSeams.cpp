@@ -158,11 +158,7 @@ double Texel(std::uint32_t face, std::int32_t x, std::int32_t y, std::uint32_t e
     const bool outsideX = x < 0 || x >= size;
     const bool outsideY = y < 0 || y >= size;
     if (!outsideX && !outsideY) return Value(element * Faces + face, static_cast<std::uint32_t>(x), static_cast<std::uint32_t>(y), source);
-    if (outsideX && outsideY) {
-        const auto insideX = std::clamp(x, 0, size - 1);
-        const auto insideY = std::clamp(y, 0, size - 1);
-        return (Texel(face, insideX, insideY, element, source) + Texel(face, x, insideY, element, source) + Texel(face, insideX, y, element, source)) / 3.0;
-    }
+    Require(!(outsideX && outsideY), "image sample cube seams: a corner texel has no single value");
     constexpr double beyond = 1.0 + 1.0 / 1024.0;
     const auto coordinate = [&](std::int32_t index) { return std::clamp(2.0 * (static_cast<double>(index) + 0.5) / static_cast<double>(Size) - 1.0, -beyond, beyond); };
     const auto neighbour = PointOf(Direction(face, coordinate(x), coordinate(y)));
@@ -171,17 +167,40 @@ double Texel(std::uint32_t face, std::int32_t x, std::int32_t y, std::uint32_t e
     return Value(element * Faces + neighbour.face, index(neighbour.s), index(neighbour.t), source);
 }
 
-std::array<double, 4> ExpectedTexels(const Sample& sample, std::uint32_t element, const Source& source) {
-    const auto x = static_cast<std::int32_t>(std::floor(sample.x - 0.5));
-    const auto y = static_cast<std::int32_t>(std::floor(sample.y - 0.5));
-    return {Texel(sample.face, x, y + 1, element, source), Texel(sample.face, x + 1, y + 1, element, source), Texel(sample.face, x + 1, y, element, source), Texel(sample.face, x, y, element, source)};
+struct Range {
+    double low;
+    double high;
+};
+
+Range TexelRange(std::uint32_t face, std::int32_t x, std::int32_t y, std::uint32_t element, const Source& source) {
+    constexpr auto size = static_cast<std::int32_t>(Size);
+    if ((x < 0 || x >= size) && (y < 0 || y >= size)) {
+        const auto insideX = std::clamp(x, 0, size - 1);
+        const auto insideY = std::clamp(y, 0, size - 1);
+        const std::array<double, 3> adjacent{Texel(face, insideX, insideY, element, source), Texel(face, x, insideY, element, source), Texel(face, insideX, y, element, source)};
+        return {*std::ranges::min_element(adjacent), *std::ranges::max_element(adjacent)};
+    }
+    const double value = Texel(face, x, y, element, source);
+    return {value, value};
 }
 
-double ExpectedSample(const Sample& sample, std::uint32_t element, const Source& source) {
+std::array<Range, 4> ExpectedTexels(const Sample& sample, std::uint32_t element, const Source& source) {
+    const auto x = static_cast<std::int32_t>(std::floor(sample.x - 0.5));
+    const auto y = static_cast<std::int32_t>(std::floor(sample.y - 0.5));
+    return {TexelRange(sample.face, x, y + 1, element, source), TexelRange(sample.face, x + 1, y + 1, element, source), TexelRange(sample.face, x + 1, y, element, source), TexelRange(sample.face, x, y, element, source)};
+}
+
+Range ExpectedSample(const Sample& sample, std::uint32_t element, const Source& source) {
     const auto texels = ExpectedTexels(sample, element, source);
     const double ax = sample.x - 0.5 - std::floor(sample.x - 0.5);
     const double ay = sample.y - 0.5 - std::floor(sample.y - 0.5);
-    return (1.0 - ax) * (1.0 - ay) * texels[3] + ax * (1.0 - ay) * texels[2] + (1.0 - ax) * ay * texels[0] + ax * ay * texels[1];
+    const std::array<double, 4> weights{(1.0 - ax) * ay, ax * ay, ax * (1.0 - ay), (1.0 - ax) * (1.0 - ay)};
+    Range range{0.0, 0.0};
+    for (std::size_t index = 0; index < texels.size(); ++index) {
+        range.low += weights[index] * texels[index].low;
+        range.high += weights[index] * texels[index].high;
+    }
+    return range;
 }
 
 std::uint32_t Bits(double value) {
@@ -278,8 +297,9 @@ void Run(AgcDriver::VulkanDevice& device, const GuestBlock& block, bool gather, 
         const auto texels = ExpectedTexels(sample, element, source);
         for (std::uint32_t component = 0; component < (gather ? 4u : 1u); ++component) {
             const double value = std::bit_cast<float>(Buffer[tid * Words + ResultWord + component]);
-            const double expected = gather ? texels[component] : ExpectedSample(sample, element, source);
-            Require(std::fabs(value - expected) <= Tolerance, std::string(gather ? "cube gather" : "bilinear cube sample") + " across a face edge, cube " + std::to_string(element) + " " + source.name + ": thread " + std::to_string(tid) + " at texel (" + std::to_string(sample.x) + ", " + std::to_string(sample.y) + ") of face " + std::to_string(sample.face) + " returned " + std::to_string(value) + " in component " + std::to_string(component) + ", expected " + std::to_string(expected));
+            const auto expected = gather ? texels[component] : ExpectedSample(sample, element, source);
+            const auto bounds = expected.low == expected.high ? std::to_string(expected.low) : std::to_string(expected.low) + " to " + std::to_string(expected.high) + " (a corner texel is the host's choice from its three neighbours)";
+            Require(value >= expected.low - Tolerance && value <= expected.high + Tolerance, std::string(gather ? "cube gather" : "bilinear cube sample") + " across a face edge, cube " + std::to_string(element) + " " + source.name + ": thread " + std::to_string(tid) + " at texel (" + std::to_string(sample.x) + ", " + std::to_string(sample.y) + ") of face " + std::to_string(sample.face) + " returned " + std::to_string(value) + " in component " + std::to_string(component) + ", expected " + bounds);
         }
     }
 }
