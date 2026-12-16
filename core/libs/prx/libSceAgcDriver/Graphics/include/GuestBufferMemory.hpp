@@ -2,7 +2,6 @@
 #define CORE_LIBS_PRX_LIBSCEAGCDRIVER_GRAPHICS_INCLUDE_GUESTBUFFERMEMORY_HPP
 
 #include "prx/libSceAgcDriver/Graphics/include/Resources.hpp"
-#include "prx/libSceAgcDriver/Graphics/include/StagedResidency.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/UnitShadow.hpp"
 #include "BdaAbi.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
@@ -275,6 +274,24 @@ HostImportsProof HostImportsIdentity(const Context& context);
 std::uint64_t RetiredImportSerial();
 void SetDeviceLocalFullForTests(bool full);
 std::uint64_t StagingShadowsRefused();
+enum class ResidentLand : std::uint8_t { Access, Label, Refused, Evicted, Retired, Unstaged };
+bool ResidentShadowsOverlap(std::uint64_t address, std::size_t bytes);
+bool ResidentTrapsShareBlocks(std::uint64_t address, std::size_t bytes);
+bool LandResidentShadows(std::uint64_t address, std::size_t bytes, ResidentLand cause, bool wait = false, VkDevice device = VK_NULL_HANDLE);
+void SettleResidentShadowsAtLabel(bool (*trap)(std::uint64_t address, std::size_t bytes), VkDevice device = VK_NULL_HANDLE);
+void SetResidentShadowCapForTests(std::size_t entries);
+
+class ResidentJoinScope {
+public:
+    explicit ResidentJoinScope(std::vector<std::pair<std::uint64_t, std::uint64_t>> keys);
+    ~ResidentJoinScope();
+    ResidentJoinScope(const ResidentJoinScope&) = delete;
+    ResidentJoinScope& operator=(const ResidentJoinScope&) = delete;
+
+private:
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> keys;
+    const std::vector<std::pair<std::uint64_t, std::uint64_t>>* previous;
+};
 std::uint64_t ChangedCopySnapshotBytes();
 std::uint64_t ChangedCopySnapshotsMade();
 
@@ -391,13 +408,14 @@ void ClearSnapshotCopies(VkDevice device);
 std::vector<std::uint64_t> AddressTableKey(std::span<const std::pair<std::uint64_t, std::uint64_t>> writes, std::span<const ShaderRecompiler::BdaAbi::Range> own, bool addressStores = false);
 void ClearImageMirrors(VkDevice device);
 void ClearHostImports(VkDevice device, bool retiringDevice = false);
-GuestTopology StagedRangeTopology(std::uint64_t begin, std::uint64_t end);
-std::shared_ptr<Buffer> StagingShadow(const Context& context, std::size_t bytes, VkBufferUsageFlags usage, bool counted = true);
-std::uint64_t ResidentWrittenMax();
-VkBufferUsageFlags StagingCopyUsage(const Context& context, bool addressable);
-void RecordChangedCopyBack(const Context& context, Recorder& recorder, VkCommandBuffer commands, const StagedCopyBack& staged, std::uint64_t from, std::uint64_t to);
-void CountStagedCopyBack(std::uint64_t bytes);
-void NoteReadOverViews(Recorder& recorder, const GuestTopology& topology, std::uint64_t begin, std::uint64_t end);
+void ClearResidentRanges(VkDevice device);
+struct ResidentStatistics {
+    std::size_t resident = 0;
+    std::uint64_t promoted = 0, bound = 0, skipped = 0, copied = 0, invalidated = 0;
+};
+ResidentStatistics ResidentCounts();
+using ResidentCopyHook = void (*)(std::uint64_t begin, std::uint64_t end, bool copied);
+void SetResidentCopyHookForTests(ResidentCopyHook hook);
 
 struct RetainedAddressSpace {
     std::shared_ptr<const void> space;
@@ -701,7 +719,7 @@ private:
         bool adaptiveInPlace = false;
         bool sharedShadow = false;
         bool sharedEligible = false;
-        std::shared_ptr<ResidentShadow> passShadow;
+        std::shared_ptr<void> passShadow;
     };
 
     // How [begin, end) lies against the space's base regions.
