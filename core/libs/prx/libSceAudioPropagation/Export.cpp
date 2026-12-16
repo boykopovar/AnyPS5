@@ -698,13 +698,6 @@ bool StoreSourceAttribute(SourceInfo& info, const Attribute& attribute) {
     return true;
 }
 
-struct PathResult {
-    std::uint32_t pointCount;
-    std::uint32_t flags;
-};
-
-static_assert(offsetof(AudioPath, flags) == offsetof(AudioPath, pointCount) + sizeof(std::uint32_t));
-
 std::int32_t validatePathGain(float gain) {
     if (!std::isfinite(gain) || gain < 0.0f || gain > 1.0f) return ErrorInvalidArgument;
     return 0;
@@ -852,24 +845,6 @@ struct PreparedPathUpdate {
 void commitPathUpdate(SourceState& sourceState, const PreparedPathUpdate& update) {
     sourceState.paths[update.slot] = update.state;
     sourceState.pathRenders[update.slot] = update.render;
-}
-
-std::vector<PreparedPathUpdate> prepareCalculatedPaths(const Registry& state, AudioPropagationHandle source, AudioPropagationHandle system, const std::vector<AudioPath>& computed) {
-    const auto& sourceState = state.sources.at(source);
-    const auto capacity = static_cast<std::uint32_t>(sourceState.pathHandles.size());
-    std::vector<PreparedPathUpdate> prepared(capacity);
-    for (std::uint32_t slot = 0; slot < capacity; ++slot) {
-        PathState updated{};
-        if (slot < computed.size()) {
-            updated.data = computed[slot];
-            updated.gain = 1.0f;
-        } else {
-            updated.data.desc = {PathId, sizeof(AudioPath)};
-            updated.data.flags = PathInvalid;
-        }
-        prepared[slot] = {slot, updated, buildPathRender(state, sourceState, slot, system, updated)};
-    }
-    return prepared;
 }
 
 }
@@ -1560,174 +1535,176 @@ std::int32_t APS5_VABI sceAudioPropagationSourceCalculateAudioPaths(AudioPropaga
     const auto found = state.objects.find(source);
     if (found == state.objects.end() || found->second.kind != Kind::Source || !liveSystem(state, found->second.system)) return ErrorInvalidHandle;
     if (!rays || !paths) return ErrorNullPointer;
-    if (rayCount == 0 && reflectionOrder != 0 && pathCount != 0) {
-        auto* outputs = static_cast<std::byte*>(paths);
-        for (std::uint32_t index = 0; index < pathCount; ++index) {
-            AudioPropagationStructDescriptor desc{};
-            require(copyGuestIn(desc, reinterpret_cast<const AudioPropagationStructDescriptor*>(outputs + index * sizeof(AudioPath) + offsetof(AudioPath, desc))), __func__);
-            requireDescriptor(&desc, PathId, sizeof(AudioPath), __func__);
-        }
-        const PathResult none{0, PathInvalid};
-        for (std::uint32_t index = 0; index < pathCount; ++index) {
-            require(copyGuestOut(reinterpret_cast<PathResult*>(outputs + index * sizeof(AudioPath) + offsetof(AudioPath, pointCount)), none), __func__);
-        }
-        return 0;
-    }
-    if (rayCount != 6 || reflectionOrder == 0 || reflectionOrder > 2 || pathCount == 0) return ErrorInvalidArgument;
+    if (rayCount != SourceRayCount) return ErrorInvalidArgument;
+    if (reflectionOrder == 0 || pathCount == 0) return ErrorInvalidArgument;
     auto* outputs = static_cast<std::byte*>(paths);
     for (std::uint32_t index = 0; index < pathCount; ++index) {
-        auto* output = outputs + index * sizeof(AudioPath);
+        auto* output = outputs + static_cast<std::size_t>(index) * sizeof(AudioPath);
         AudioPropagationStructDescriptor desc{};
-        if (!copyGuestIn(desc, reinterpret_cast<const AudioPropagationStructDescriptor*>(output + offsetof(AudioPath, desc)))) return ErrorNullPointer;
+        if (!copyGuestIn(desc, reinterpret_cast<const AudioPropagationStructDescriptor*>(output))) return ErrorNullPointer;
         if (desc.id != PathId || desc.size != sizeof(AudioPath)) return ErrorInvalidDescriptor;
         std::uint32_t pointCount = 0;
         if (!copyGuestIn(pointCount, reinterpret_cast<const std::uint32_t*>(output + offsetof(AudioPath, pointCount)))) return ErrorNullPointer;
         if (pointCount > MaxPathPoints) return ErrorInvalidDescriptor;
         for (std::uint32_t pointIndex = 0; pointIndex < pointCount; ++pointIndex) {
             AudioPropagationStructDescriptor pointDesc{};
-            if (!copyGuestIn(pointDesc, reinterpret_cast<const AudioPropagationStructDescriptor*>(output + offsetof(AudioPath, points) + pointIndex * sizeof(PathPoint)))) return ErrorNullPointer;
+            const auto* point = output + offsetof(AudioPath, points) + static_cast<std::size_t>(pointIndex) * sizeof(PathPoint);
+            if (!copyGuestIn(pointDesc, reinterpret_cast<const AudioPropagationStructDescriptor*>(point))) return ErrorNullPointer;
             if (pointDesc.id != PathPointId || pointDesc.size != sizeof(PathPoint)) return ErrorInvalidDescriptor;
         }
     }
-    const auto& raySource = state.sources.at(source);
+    struct RayData {
+        std::array<float, 3> point{};
+        std::array<float, 3> normal{};
+        AudioPropagationHandle material = 0;
+    };
+    const auto& sourceState = state.sources.at(source);
+    std::array<RayData, SourceRayCount> rayData{};
     for (std::uint32_t index = 0; index < SourceRayCount; ++index) {
         const auto* base = static_cast<const std::byte*>(rays) + static_cast<std::size_t>(index) * RaySize;
         Ray ray{};
         if (!copyGuestIn(ray, reinterpret_cast<const Ray*>(base))) return ErrorNullPointer;
         if (ray.desc.id != RayId || ray.desc.size != RaySize) return ErrorInvalidDescriptor;
-        if (raySource.rayPointer != rays) return ErrorInvalidArgument;
-        std::array<float, 3> first{};
-        std::array<float, 3> second{};
-        if (!copyGuestIn(first, reinterpret_cast<const std::array<float, 3>*>(base + 0x30))) return ErrorNullPointer;
-        if (!copyGuestIn(second, reinterpret_cast<const std::array<float, 3>*>(base + 0x40))) return ErrorNullPointer;
-        for (const float value : first) {
+        if (sourceState.rayPointer != rays) return ErrorInvalidArgument;
+        if (!copyGuestIn(rayData[index].normal, reinterpret_cast<const std::array<float, 3>*>(base + 0x40))) return ErrorNullPointer;
+        if (!copyGuestIn(rayData[index].point, reinterpret_cast<const std::array<float, 3>*>(base + 0x30))) return ErrorNullPointer;
+        if (!copyGuestIn(rayData[index].material, reinterpret_cast<const AudioPropagationHandle*>(base + 0x50))) return ErrorNullPointer;
+        for (const float value : rayData[index].normal) {
             if (!std::isfinite(value)) return ErrorInvalidArgument;
         }
-        for (const float value : second) {
+        for (const float value : rayData[index].point) {
             if (!std::isfinite(value)) return ErrorInvalidArgument;
         }
     }
+    if (reflectionOrder > 2) return ErrorInvalidArgument;
     const std::uint32_t minimumPaths = reflectionOrder == 1 ? 6u : 36u;
     if (pathCount < minimumPaths) return ErrorInvalidArgument;
 
     const AudioPropagationHandle system = found->second.system;
-    const auto& srcInfo = state.sources.at(source).info;
-    const std::array<float, 3> srcPos{srcInfo.position[0], srcInfo.position[1], srcInfo.position[2]};
-    const SystemAttributes sysAttr = state.systemAttrs.count(system) ? state.systemAttrs.at(system) : SystemAttributes{};
-    const std::array<float, 3> dstPos = sysAttr.position;
-    const AudioPropagationHandle srcRoom = state.sourceRooms.count(source) ? state.sourceRooms.at(source) : 0;
-    const AudioPropagationHandle dstRoom = sysAttr.room;
-
-    auto makePoint = [](const std::array<float, 3>& pos, float gain) {
-        PathPoint pt{};
-        pt.desc = {PathPointId, sizeof(PathPoint)};
-        pt.gain = gain;
-        pt.position[0] = pos[0];
-        pt.position[1] = pos[1];
-        pt.position[2] = pos[2];
-        return pt;
-    };
-
-    auto distBetween = [](const std::array<float, 3>& a, const std::array<float, 3>& b) {
-        const float dx = a[0] - b[0];
-        const float dy = a[1] - b[1];
-        const float dz = a[2] - b[2];
-        return std::sqrt(dx * dx + dy * dy + dz * dz);
-    };
-
-    std::vector<AudioPath> computed;
-    if (srcRoom == 0 || dstRoom == 0 || srcRoom == dstRoom) {
-        AudioPath direct{};
-        direct.desc = {PathId, sizeof(AudioPath)};
-        direct.points[0] = makePoint(srcPos, 1.0f);
-        direct.points[1] = makePoint(dstPos, 1.0f);
-        direct.pointCount = 2;
-        direct.flags = 0;
-        computed.push_back(direct);
-    }
-
-    if (srcRoom != 0 && dstRoom != 0 && srcRoom != dstRoom) {
-        struct Edge {
-            AudioPropagationHandle toRoom;
-            AudioPropagationHandle portal;
-        };
-        std::unordered_map<AudioPropagationHandle, std::vector<Edge>> adj;
-        for (const auto& [portalHandle, pAttr] : state.portalAttrs) {
-            const auto objIt = state.objects.find(portalHandle);
-            if (objIt == state.objects.end() || objIt->second.system != system) continue;
-            if (pAttr.openness <= 0.0f) continue;
-            if (pAttr.rooms[0] != 0 && pAttr.rooms[1] != 0) {
-                adj[pAttr.rooms[0]].push_back({pAttr.rooms[1], portalHandle});
-                adj[pAttr.rooms[1]].push_back({pAttr.rooms[0], portalHandle});
-            }
-        }
-
-        struct SearchNode {
-            AudioPropagationHandle room;
-            std::vector<AudioPropagationHandle> portals;
-        };
-        std::queue<SearchNode> q;
-        q.push({srcRoom, {}});
-
-        while (!q.empty() && computed.size() < pathCount) {
-            SearchNode cur = std::move(q.front());
-            q.pop();
-            const auto adjIt = adj.find(cur.room);
-            if (adjIt == adj.end()) continue;
-            for (const auto& edge : adjIt->second) {
-                if (edge.toRoom == srcRoom || edge.toRoom == cur.room) continue;
-                std::vector<AudioPropagationHandle> nextPortals = cur.portals;
-                nextPortals.push_back(edge.portal);
-                if (edge.toRoom == dstRoom) {
-                    float totalDist = 0.0f;
-                    float transmission = 1.0f;
-                    std::array<float, 3> prevPos = srcPos;
-                    for (const auto ph : nextPortals) {
-                        const auto& pAttr = state.portalAttrs.at(ph);
-                        totalDist += distBetween(prevPos, pAttr.position);
-                        transmission *= pAttr.openness;
-                        prevPos = pAttr.position;
-                    }
-                    totalDist += distBetween(prevPos, dstPos);
-                    const float gain = transmission / std::max(1.0f, totalDist);
-                    AudioPath routed{};
-                    routed.desc = {PathId, sizeof(AudioPath)};
-                    routed.points[0] = makePoint(srcPos, gain);
-                    std::uint32_t ptIdx = 1;
-                    for (const auto ph : nextPortals) {
-                        const auto& pAttr = state.portalAttrs.at(ph);
-                        routed.points[ptIdx++] = makePoint(pAttr.position, gain);
-                    }
-                    routed.points[ptIdx++] = makePoint(dstPos, gain);
-                    routed.pointCount = ptIdx;
-                    routed.flags = PathPortal;
-                    computed.push_back(routed);
-                    if (computed.size() >= pathCount) break;
-                } else if (cur.portals.empty()) {
-                    q.push({edge.toRoom, std::move(nextPortals)});
-                }
-            }
-        }
-    }
-
-    const auto prepared = prepareCalculatedPaths(state, source, system, computed);
+    const auto& info = sourceState.info;
+    const std::array<float, 3> sourcePosition{info.position[0], info.position[1], info.position[2]};
+    const std::array<float, 3> listener{};
+    const std::uint32_t initialFlags = sourceState.portals.empty() ? 0u : PathPortal;
 
     for (std::uint32_t index = 0; index < pathCount; ++index) {
-        auto* output = outputs + index * sizeof(AudioPath);
-        if (index < computed.size()) {
-            if (!copyGuestOut(reinterpret_cast<AudioPath*>(output), computed[index])) return ErrorNullPointer;
-        } else {
-            const std::uint32_t noneCount = 0;
-            std::uint32_t flags = 0;
-            if (!copyGuestIn(flags, reinterpret_cast<const std::uint32_t*>(output + offsetof(AudioPath, flags)))) return ErrorNullPointer;
-            flags |= PathInvalid;
-            if (!copyGuestOut(reinterpret_cast<std::uint32_t*>(output + offsetof(AudioPath, pointCount)), noneCount)) return ErrorNullPointer;
-            if (!copyGuestOut(reinterpret_cast<std::uint32_t*>(output + offsetof(AudioPath, flags)), flags)) return ErrorNullPointer;
+        auto* output = outputs + static_cast<std::size_t>(index) * sizeof(AudioPath);
+        AudioPath path{};
+        if (!copyGuestIn(path, reinterpret_cast<const AudioPath*>(output))) return ErrorNullPointer;
+        path.points[0].material = 0;
+        path.points[0].position[0] = sourcePosition[0];
+        path.points[0].position[1] = sourcePosition[1];
+        path.points[0].position[2] = sourcePosition[2];
+        path.pointCount = 0;
+        path.flags = initialFlags;
+        if (!copyGuestOut(reinterpret_cast<AudioPath*>(output), path)) return ErrorNullPointer;
+    }
+
+    const auto reflectPoint = [](const std::array<float, 3>& position, const RayData& plane) {
+        const float dx = position[0] - plane.point[0];
+        const float dy = position[1] - plane.point[1];
+        const float dz = position[2] - plane.point[2];
+        const float factor = -2.0f * (dx * plane.normal[0] + dy * plane.normal[1] + dz * plane.normal[2]);
+        return std::array<float, 3>{
+            position[0] + factor * plane.normal[0],
+            position[1] + factor * plane.normal[1],
+            position[2] + factor * plane.normal[2],
+        };
+    };
+    const auto intersect = [](const std::array<float, 3>& next, const std::array<float, 3>& image, const RayData& plane, std::array<float, 3>& result) {
+        const float dx = next[0] - image[0];
+        const float dy = next[1] - image[1];
+        const float dz = next[2] - image[2];
+        const float denominator = dx * plane.normal[0] + dy * plane.normal[1] + dz * plane.normal[2];
+        if (denominator == 0.0f) return false;
+        const float nx = next[0] - plane.point[0];
+        const float ny = next[1] - plane.point[1];
+        const float nz = next[2] - plane.point[2];
+        const float t = (nx * plane.normal[0] + ny * plane.normal[1] + nz * plane.normal[2]) / denominator;
+        if (t < 0.0f || t > 1.0f) return false;
+        result = {
+            next[0] + t * (image[0] - next[0]),
+            next[1] + t * (image[1] - next[1]),
+            next[2] + t * (image[2] - next[2]),
+        };
+        return true;
+    };
+    const auto emit = [&](std::uint32_t outputIndex, const std::uint32_t* planeOrder, const std::array<float, 3>* imageOrder, std::uint32_t lastIndex) {
+        auto* output = outputs + static_cast<std::size_t>(outputIndex) * sizeof(AudioPath);
+        AudioPath path{};
+        if (!copyGuestIn(path, reinterpret_cast<const AudioPath*>(output))) return false;
+        path.pointCount = lastIndex + 1;
+        path.points[lastIndex].material = 0;
+        path.points[lastIndex].gain = 1.0f;
+        path.points[lastIndex].position[0] = listener[0];
+        path.points[lastIndex].position[1] = listener[1];
+        path.points[lastIndex].position[2] = listener[2];
+        std::memset(path.points[lastIndex].opaque, 0, 4);
+        std::array<float, 3> next = listener;
+        bool valid = true;
+        for (std::uint32_t step = 0; step < lastIndex - 1; ++step) {
+            const std::uint32_t pointIndex = lastIndex - 1 - step;
+            const RayData& plane = rayData[planeOrder[step]];
+            auto& point = path.points[pointIndex];
+            point.material = plane.material;
+            point.gain = 1.0f;
+            std::array<float, 3> result{};
+            if (!intersect(next, imageOrder[step], plane, result)) {
+                valid = false;
+                break;
+            }
+            point.position[0] = result[0];
+            point.position[1] = result[1];
+            point.position[2] = result[2];
+            next = result;
+        }
+        if (!valid) {
+            path.pointCount = 0;
+            path.flags |= PathInvalid;
+        }
+        return copyGuestOut(reinterpret_cast<AudioPath*>(output), path);
+    };
+
+    std::uint32_t emitted = 0;
+    for (std::uint32_t index = 0; index < SourceRayCount; ++index) {
+        const std::uint32_t planeOrder[1]{index};
+        const std::array<float, 3> imageOrder[1]{reflectPoint(sourcePosition, rayData[index])};
+        if (!emit(emitted, planeOrder, imageOrder, 2)) return ErrorNullPointer;
+        ++emitted;
+    }
+    if (reflectionOrder == 2) {
+        for (std::uint32_t second = 0; second < SourceRayCount; ++second) {
+            const auto imageSecond = reflectPoint(sourcePosition, rayData[second]);
+            for (std::uint32_t first = 0; first < SourceRayCount; ++first) {
+                if (first == second) continue;
+                const std::uint32_t planeOrder[2]{first, second};
+                const std::array<float, 3> imageOrder[2]{reflectPoint(imageSecond, rayData[first]), imageSecond};
+                if (!emit(emitted, planeOrder, imageOrder, 3)) return ErrorNullPointer;
+                ++emitted;
+            }
         }
     }
 
-    auto& sourceState = state.sources.at(source);
-    for (const auto& update : prepared) commitPathUpdate(sourceState, update);
+    for (std::uint32_t index = emitted; index < pathCount; ++index) {
+        auto* output = outputs + static_cast<std::size_t>(index) * sizeof(AudioPath);
+        AudioPath path{};
+        if (!copyGuestIn(path, reinterpret_cast<const AudioPath*>(output))) return ErrorNullPointer;
+        path.pointCount = 0;
+        path.flags |= PathInvalid;
+        if (!copyGuestOut(reinterpret_cast<AudioPath*>(output), path)) return ErrorNullPointer;
+    }
+
+    const AudioPropagationHandle sourceRoom = state.sourceRooms.contains(source) ? state.sourceRooms.at(source) : 0;
+    const auto systemAttrIt = state.systemAttrs.find(system);
+    const AudioPropagationHandle destinationRoom = systemAttrIt != state.systemAttrs.end() ? systemAttrIt->second.room : 0;
+    if (sourceState.portals.empty() && sourceRoom != destinationRoom) {
+        for (std::uint32_t index = 0; index < emitted; ++index) {
+            auto* output = outputs + static_cast<std::size_t>(index) * sizeof(AudioPath);
+            AudioPath path{};
+            if (!copyGuestIn(path, reinterpret_cast<const AudioPath*>(output))) return ErrorNullPointer;
+            path.flags |= PathInvalid;
+            if (!copyGuestOut(reinterpret_cast<AudioPath*>(output), path)) return ErrorNullPointer;
+        }
+    }
     return 0;
 }
 
