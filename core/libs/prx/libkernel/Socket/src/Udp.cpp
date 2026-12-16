@@ -1360,8 +1360,9 @@ int WaitForTransfer(Socket& socket, bool send, int flags, int receiver = -1) {
             entries[1].fd = ThreadWaker().value;
             entries[1].events = POLLRDNORM;
         }
-        if (watched && SequencedPair(socket) && (milliseconds < 0 || milliseconds > SocketCloseCheckMilliseconds)) milliseconds = SocketCloseCheckMilliseconds;
+        if (milliseconds < 0 || milliseconds > SocketCloseCheckMilliseconds) milliseconds = SocketCloseCheckMilliseconds;
         const int ready = WSAPoll(entries, watched ? 2 : 1, milliseconds);
+        TimedWait::ReapDeliveryDrain();
         if (ready < 0 || entries[0].revents != 0) return 0;
         if (entries[1].revents != 0) DrainWaker(entries[1].fd);
 #else
@@ -3262,12 +3263,26 @@ static std::int64_t SendMessageWithoutSignal(int descriptor, const GuestMsghdr* 
     if (!Lookup(descriptor)) return -1;
     const bool control = header.control && header.controlLength;
     std::shared_ptr<Socket> passing;
+    bool streamControl = false;
     if (control) {
         passing = Lookup(descriptor);
         if (!passing) return -1;
-        if (passing->family != GuestUnix) throw std::runtime_error("sendmsg: control data on an IP socket is not implemented");
+        if (passing->family != GuestUnix && passing->type != 1) throw std::runtime_error("sendmsg: control data on an IP datagram socket is not implemented");
+        if (passing->family != GuestUnix) {
+            if (header.controlLength < 12 || header.controlLength > 2048) return Fail(22);
+            std::vector<unsigned char> scratch(header.controlLength);
+            if (!ReadGuest(scratch.data(), header.control, scratch.size())) return Fail(14);
+            bool sendShut = false;
+            {
+                std::lock_guard lock(passing->modeMutex);
+                sendShut = passing->sendShut;
+            }
+            if (sendShut || SendBeforeConnect(*passing))
+                throw std::runtime_error("sendmsg: control data on an unconnected or shut down TCP socket is not implemented");
+            streamControl = true;
+        }
 #ifdef _WIN32
-        if (!Ledgered(*passing))
+        if (!streamControl && !Ledgered(*passing))
             throw std::runtime_error("sendmsg: control data on a Windows AF_UNIX socket other than a SOCK_STREAM or SOCK_SEQPACKET socketpair end is not supported");
 #endif
     }
@@ -3282,6 +3297,7 @@ static std::int64_t SendMessageWithoutSignal(int descriptor, const GuestMsghdr* 
         if (!ReadGuest(buffer.data() + offset, vector.base, vector.length)) return Fail(14);
         offset += vector.length;
     }
+    if (streamControl) return Fail(22);
     if (passing) {
         sender = passing;
         return SendPassing(*passing, header, buffer, flags);

@@ -9,10 +9,14 @@
 struct NamedCurve {
     int nid;
     mbedtls_ecp_group_id id;
+    std::uint64_t serial = 0;
+
+    bool operator==(const NamedCurve&) const = default;
 };
 
 struct EcGroup {
     explicit EcGroup(const NamedCurve& named);
+    EcGroup(const NamedCurve& named, const mbedtls_ecp_group& parameters, const mbedtls_mpi& cofactorValue);
     ~EcGroup();
 
     EcGroup(const EcGroup&) = delete;
@@ -21,7 +25,23 @@ struct EcGroup {
     const NamedCurve curve;
     mbedtls_ecp_group group;
     std::int32_t asn1Flag = 0;
+    mbedtls_mpi cofactor;
 };
+
+enum class EcRootResult {
+    Found,
+    NotASquare,
+    PIsNotPrime,
+    TooManyIterations,
+};
+
+extern "C" {
+
+std::uint64_t ExplicitCurveSerial_nid_no_patch(const mbedtls_ecp_group* parameters, const mbedtls_mpi* cofactor);
+EcGroup* NewEcGroup_nid_no_patch(const NamedCurve& named, const mbedtls_ecp_group& parameters, const mbedtls_mpi& cofactor);
+EcRootResult EcModSqrt_nid_no_patch(mbedtls_mpi& root, const mbedtls_mpi& radicand, const mbedtls_mpi& p);
+
+}
 
 struct EcPoint {
     explicit EcPoint(const NamedCurve& named);
@@ -63,6 +83,9 @@ struct EcKey {
     std::int32_t flags = 0;
     void* extraData = nullptr;
 };
+
+extern "C" bool EcdsaSignNumbers_nid_no_patch(const unsigned char* digest, int digestLength, EcKey* key, mbedtls_mpi* r, mbedtls_mpi* s,
+    const char* function);
 
 static_assert(std::is_standard_layout_v<EcGroup>);
 static_assert(offsetof(EcGroup, curve) == 0);
