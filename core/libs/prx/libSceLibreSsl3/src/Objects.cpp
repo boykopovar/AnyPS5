@@ -296,17 +296,17 @@ void UpsertIndex(std::vector<const AddedObject*>& index, const AddedObject* adde
     index.insert(it, added);
 }
 
-int LookupAddedByData(const std::vector<const AddedObject*>& index, const LibreSslAsn1Object* object) {
+const LibreSslAsn1Object* LookupAddedByData(const std::vector<const AddedObject*>& index, const LibreSslAsn1Object* object) {
     std::size_t low = 0;
     std::size_t high = index.size();
     while (low < high) {
         const std::size_t mid = low + (high - low) / 2;
         const int comparison = LibreSsl3::CompareObjects(object, &index[mid]->object);
-        if (comparison == 0) return index[mid]->object.nid;
+        if (comparison == 0) return &index[mid]->object;
         if (comparison < 0) high = mid;
         else low = mid + 1;
     }
-    return 0;
+    return nullptr;
 }
 
 const LibreSslAsn1Object* LookupAddedByNid(const std::vector<std::unique_ptr<AddedObject>>& objects, int nid) {
@@ -349,29 +349,36 @@ const LibreSslAsn1Object* ObjectByNid(int nid) {
     return nullptr;
 }
 
-int ObjectNid(const LibreSslAsn1Object* object) {
-    if (!object) return 0;
-    if (object->nid != 0) return object->nid;
-    if (object->length == 0) return 0;
-    {
-        ObjectRegistry& registry = Registry();
-        std::lock_guard lock(registry.mutex);
-        if (!registry.byData.empty()) {
-            if (object->length > 0 && !object->data) throw std::invalid_argument("OBJ_obj2nid: null encoded data");
-            if (const int nid = LookupAddedByData(registry.byData, object)) return nid;
-        }
-    }
+static const LibreSslAsn1Object* StaticObjectByData(const LibreSslAsn1Object* object) {
+    if (!object || object->length <= 0) return nullptr;
     const std::vector<std::uint16_t>& order = Order();
     const std::uint16_t* base = order.data();
     for (std::size_t limit = order.size(); limit != 0; limit >>= 1) {
         const std::uint16_t* probe = base + (limit >> 1);
-        const int comparison = CompareObjects(object, &Entry(*probe));
-        if (comparison == 0) return *probe;
+        const LibreSslAsn1Object& entry = Entry(*probe);
+        const int comparison = CompareObjects(object, &entry);
+        if (comparison == 0) return &entry;
         if (comparison > 0) {
             base = probe + 1;
             --limit;
         }
     }
+    return nullptr;
+}
+
+int ObjectNid(const LibreSslAsn1Object* object) {
+    if (!object) return 0;
+    if (object->nid != 0) return object->nid;
+    if (object->length <= 0) return 0;
+    {
+        ObjectRegistry& registry = Registry();
+        std::lock_guard lock(registry.mutex);
+        if (!registry.byData.empty()) {
+            if (!object->data) throw std::invalid_argument("OBJ_obj2nid: null encoded data");
+            if (const LibreSslAsn1Object* added = LookupAddedByData(registry.byData, object)) return added->nid;
+        }
+    }
+    if (const LibreSslAsn1Object* entry = StaticObjectByData(object)) return entry->nid;
     return 0;
 }
 
@@ -408,16 +415,28 @@ bool CopyRegisteredObjectEncoding(std::string_view name, bool longName, std::vec
     return true;
 }
 
-bool CopyRegisteredObjectName(const LibreSslAsn1Object* object, std::string& output) {
-    if (!object || object->nid < ObjectCount || object->length <= 0 || !object->data) return false;
-    ObjectRegistry& registry = Registry();
-    std::lock_guard lock(registry.mutex);
-    const LibreSslAsn1Object* found = LookupAddedByNid(registry.objects, object->nid);
-    if (!found || CompareObjects(found, object) != 0) return false;
-    const char* name = found->longName ? found->longName : found->shortName;
-    if (!name || *name == '\0') return false;
-    output = name;
-    return true;
+bool CopyObjectName(const LibreSslAsn1Object* object, std::string& output) {
+    if (!object || object->length <= 0 || !object->data || object->nid < 0) return false;
+    const auto copyName = [&output](const LibreSslAsn1Object* entry) {
+        if (!entry || entry->nid == 0) return false;
+        const char* name = entry->longName ? entry->longName : entry->shortName;
+        if (!name || *name == '\0') return false;
+        output = name;
+        return true;
+    };
+    const int nid = object->nid;
+    if (nid > 0 && nid < ObjectCount) return copyName(&Entry(nid));
+    {
+        ObjectRegistry& registry = Registry();
+        std::lock_guard lock(registry.mutex);
+        if (nid >= ObjectCount) {
+            const LibreSslAsn1Object* entry = LookupAddedByNid(registry.objects, nid);
+            return entry && CompareObjects(entry, object) == 0 && copyName(entry);
+        }
+        if (const LibreSslAsn1Object* entry = LookupAddedByData(registry.byData, object))
+            return copyName(entry);
+    }
+    return copyName(StaticObjectByData(object));
 }
 
 Asn1Object_nid_no_patch* DuplicateRegisteredObject(int nid) {

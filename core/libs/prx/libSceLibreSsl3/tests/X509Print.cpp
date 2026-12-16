@@ -415,6 +415,79 @@ void CheckPrintExDynamicExtensionHeading() {
     Require(liveBlocks == 0, "dynamic extension test releases all guest allocations");
 }
 
+void CheckPrintExDecodedExtensionHeading() {
+    OBJ_cleanup_nid_postfix();
+    OBJ_cleanup_nid_disambig1_nid_postfix();
+    ERR_clear_error_nid_postfix();
+
+    const int moduleNid = OBJ_create_nid_disambig1_nid_postfix(
+        "1.3.6.1.4.1.99999.1", "aps5-mod-ext", "AnyPS5 Module Extension");
+    Require(moduleNid >= 1056, "module OBJ_create assigns dynamic NID for decoded check");
+    const int shortOnlyNid = OBJ_create_nid_disambig1_nid_postfix(
+        "1.3.6.1.4.1.99999.2", "aps5-mod-short", nullptr);
+    Require(shortOnlyNid == moduleNid + 1, "short-name-only OBJ_create assigns next dynamic NID");
+    const int namelessNid = OBJ_create_nid_disambig1_nid_postfix(
+        "1.3.6.1.4.1.99999.3", nullptr, nullptr);
+    Require(namelessNid == shortOnlyNid + 1, "nameless OBJ_create assigns next dynamic NID");
+
+    Certificate fixture = MakeCertificate();
+    fixture.Wire();
+    fixture.issuerStack.numAlloc = 1;
+    fixture.subjectStack.numAlloc = 2;
+
+    const auto attachDecodedExtension = [&](const char* oid, const char* value, const char* label) {
+        LibreSsl3X509Extension* const extension = X509V3_EXT_conf_nid_nid_postfix(nullptr, nullptr, 366, value);
+        Require(extension != nullptr, label);
+        Asn1Object_nid_no_patch* const decoded = OBJ_txt2obj_nid_postfix(oid, 1);
+        Require(decoded != nullptr && decoded->nid == 0 && !decoded->shortName && !decoded->longName, label);
+        extension->object = reinterpret_cast<const LibreSslAsn1Object*>(decoded);
+        Require(X509_add_ext_nid_postfix(&fixture.certificate, extension, -1) == 1, label);
+        extension->object = nullptr;
+        ASN1_OBJECT_free_nid_postfix(decoded);
+        X509_EXTENSION_free_nid_postfix(extension);
+    };
+    attachDecodedExtension("1.3.6.1.5.5.7.48.1.2", "critical,DER:de:ad:be:ef", "decoded static OCSP Nonce attaches");
+    attachDecodedExtension("1.3.6.1.4.1.11129.2.4.2", "DER:6a:6b:6c", "decoded static CT Precertificate SCTs attaches");
+    attachDecodedExtension("1.3.6.1.4.1.99999.1", "DER:61:62:63", "decoded registered long-name OID attaches");
+    attachDecodedExtension("1.3.6.1.4.1.99999.2", "DER:64:65:66", "decoded registered short-name OID attaches");
+    attachDecodedExtension("1.3.6.1.4.1.99999.3", "DER:67:68:69", "decoded registered nameless OID attaches");
+    attachDecodedExtension("1.3.6.1.4.1.99999.5", "DER:6d:6e:6f", "decoded unregistered OID attaches");
+
+    constexpr std::uint64_t NoPubkeyFlag = 1ULL << 7;
+    Output output;
+    printed.clear();
+    Require(X509_print_ex_nid_disambig1_nid_postfix(&output.bio, &fixture.certificate, 0, NoPubkeyFlag) == 1,
+        "X509_print_ex prints decoded extensions with nid 0");
+    const std::string expected = std::string(Header) + VersionLine + SerialLine + Body +
+        "        X509v3 extensions:\n"
+        "            OCSP Nonce: critical\n"
+        "                DEADBEEF\n"
+        "            CT Precertificate SCTs: \n"
+        "                jkl\n"
+        "            AnyPS5 Module Extension: \n"
+        "                abc\n"
+        "            aps5-mod-short: \n"
+        "                def\n"
+        "            1.3.6.1.4.1.99999.3: \n"
+        "                ghi\n"
+        "            1.3.6.1.4.1.99999.5: \n"
+        "                mno\n" +
+        DumpBlock;
+    Require(printed == expected,
+        "decoded extension headings print static, module-local, and dotted OIDs for nid 0");
+
+    OBJ_cleanup_nid_disambig1_nid_postfix();
+
+    auto* const stack = reinterpret_cast<LibreSslStack*>(const_cast<LibreSsl3Stack*>(fixture.info.extensions));
+    for (int index = 0; index < stack->num; ++index)
+        X509_EXTENSION_free_nid_postfix(stack->data[index]);
+    sk_free_nid_postfix(stack);
+    fixture.info.extensions = nullptr;
+
+    ERR_clear_error_nid_postfix();
+    Require(liveBlocks == 0, "decoded extension test releases all guest allocations");
+}
+
 }
 
 int main() {
@@ -427,6 +500,7 @@ int main() {
     CheckNullArguments();
     CheckFailedWrites();
     CheckPrintExDynamicExtensionHeading();
+    CheckPrintExDecodedExtensionHeading();
     Require(liveBlocks == 0, "every guest allocation is released");
     std::printf("X509_print checks passed\n");
     return 0;

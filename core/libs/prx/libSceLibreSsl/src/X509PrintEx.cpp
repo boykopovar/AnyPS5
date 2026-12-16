@@ -744,7 +744,7 @@ bool PrintPublicKey(LibreSsl::Bio* bio, const void* guestKey) {
 }
 
 bool PrintExtensions(LibreSsl::Bio* bio, const void* guestExtensions, std::uint64_t certFlags,
-    int firstModuleLocalNid, int (APS5_VABI* writeObject)(LibreSsl::Bio*, const LibreSslAsn1Object*)) {
+    int (APS5_VABI* writeObject)(LibreSsl::Bio*, const LibreSslAsn1Object*)) {
     if (!guestExtensions) return true;
     const LibreSslStack stack = CopyIn(static_cast<const LibreSslStack*>(guestExtensions), __func__);
     if (stack.num < 0 || stack.numAlloc < 0 || stack.num > stack.numAlloc)
@@ -774,9 +774,7 @@ bool PrintExtensions(LibreSsl::Bio* bio, const void* guestExtensions, std::uint6
         }
         X509Extension hostExt{objPtr, ext.critical, 0, valPtr};
         if (!WriteIndent(bio, 12)) return false;
-        const auto headingWriter = firstModuleLocalNid > 0 && objPtr && objPtr->nid >= firstModuleLocalNid
-            ? writeObject : nullptr;
-        if (!WriteObject(bio, objPtr, headingWriter)) return false;
+        if (!WriteObject(bio, objPtr, writeObject)) return false;
         if (!WriteBytes(bio, ext.critical > 0 ? ": critical\n" : ": \n")) return false;
         const int extResult = X509V3_EXT_print_nid_postfix(proxy.Get(), &hostExt, certFlags, 16);
         if (proxy.WriteFailed()) return false;
@@ -817,7 +815,7 @@ bool PrintNameSection(LibreSsl::Bio* bio, const void* guestName, std::string_vie
 extern "C" {
 
 int APS5_VABI LibreSslX509PrintEx_nid_no_patch(LibreSsl::Bio* bio, const LibreSslX509* certificate,
-    std::uint64_t nameFlags, std::uint64_t certFlags, int firstModuleLocalNid,
+    std::uint64_t nameFlags, std::uint64_t certFlags,
     int (APS5_VABI* writeObject)(LibreSsl::Bio*, const LibreSslAsn1Object*)) {
     if (!bio) return 0;
     if (!certificate) throw std::invalid_argument("X509_print_ex: null certificate");
@@ -859,7 +857,7 @@ int APS5_VABI LibreSslX509PrintEx_nid_no_patch(LibreSsl::Bio* bio, const LibreSs
         if (!PrintPublicKey(bio, info.key)) return 0;
     }
     if (!(certFlags & X509FlagNoExtensions)) {
-        if (!PrintExtensions(bio, info.extensions, certFlags, firstModuleLocalNid, writeObject)) return 0;
+        if (!PrintExtensions(bio, info.extensions, certFlags, writeObject)) return 0;
     }
     if (!(certFlags & X509FlagNoSigDump)) {
         if (!PrintSignature(bio, cert.signatureAlgorithm, cert.signature)) return 0;
@@ -870,7 +868,7 @@ int APS5_VABI LibreSslX509PrintEx_nid_no_patch(LibreSsl::Bio* bio, const LibreSs
 
 int APS5_VABI X509_print_ex_nid_postfix(LibreSsl::Bio* bio, const LibreSslX509* certificate,
     std::uint64_t nameFlags, std::uint64_t certFlags) {
-    return LibreSslX509PrintEx_nid_no_patch(bio, certificate, nameFlags, certFlags, 0, nullptr);
+    return LibreSslX509PrintEx_nid_no_patch(bio, certificate, nameFlags, certFlags, nullptr);
 }
 
 }

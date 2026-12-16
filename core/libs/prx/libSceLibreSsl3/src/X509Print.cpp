@@ -255,11 +255,11 @@ bool PrintValidity(LibreSsl::Bio* bio, const void* guestValidity) {
     return WriteLiteral(bio, "\n") > 0;
 }
 
-int APS5_VABI WriteDynamicExtensionHeading(LibreSsl::Bio* bio, const LibreSslAsn1Object* object) {
+int APS5_VABI WriteExtensionHeading(LibreSsl::Bio* bio, const LibreSslAsn1Object* object) {
     if (!bio) return 0;
     if (!object || !object->data) return WriteLiteral(bio, "NULL");
     std::string text;
-    if (LibreSsl3::CopyRegisteredObjectName(object, text)) {
+    if (LibreSsl3::CopyObjectName(object, text)) {
         if (text.size() > static_cast<std::size_t>(std::numeric_limits<int>::max())) return -1;
         return WriteText(bio, text);
     }
@@ -302,6 +302,5 @@ extern "C" int APS5_VABI X509_print_nid_postfix(LibreSsl::Bio* bio, const LibreS
 extern "C" int APS5_VABI X509_print_ex_nid_disambig1_nid_postfix(LibreSsl::Bio* bio,
     const LibreSsl3Certificate* certificate, std::uint64_t nameFlags, std::uint64_t certFlags) {
     return LibreSslX509PrintEx_nid_no_patch(
-        bio, reinterpret_cast<const LibreSslX509*>(certificate), nameFlags, certFlags,
-        LibreSsl3::ObjectCount, &WriteDynamicExtensionHeading);
+        bio, reinterpret_cast<const LibreSslX509*>(certificate), nameFlags, certFlags, &WriteExtensionHeading);
 }
