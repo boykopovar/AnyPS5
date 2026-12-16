@@ -145,6 +145,50 @@ int main() {
     Require(sceCustomMusicNetErrnoLoc() == sceNetErrnoLoc(), __LINE__);
     Require(sceCustomMusicNetErrnoLoc() != nullptr, __LINE__);
     RequireSameOutcome(sceCustomMusicNetBind, sceNetBind_nid_postfix, __LINE__, -1, static_cast<const void*>(nullptr), 0U);
+    RequireSameOutcome(sceCustomMusicNetConnect, sceNetConnect, __LINE__, -1, static_cast<const void*>(nullptr), 0U);
     RequireSameOutcome(sceCustomMusicSelect, select_nid_postfix, __LINE__, -1, static_cast<void*>(nullptr), static_cast<void*>(nullptr), static_cast<void*>(nullptr), static_cast<const void*>(nullptr));
+    Require(sceNetInit_nid_postfix() == 0, __LINE__);
+    {
+        std::array<std::uint8_t, 16> listenerAddr{16, 2, 0, 0, 127, 0, 0, 1};
+        const int listener = sceNetSocket("cm-net-connect-listener", 2, 1, 0);
+        const int client = sceNetSocket("cm-net-connect-client", 2, 1, 0);
+        Require(listener >= 0 && client >= 0, __LINE__);
+        Require(sceNetBind_nid_postfix(listener, listenerAddr.data(), static_cast<std::uint32_t>(listenerAddr.size())) == 0, __LINE__);
+        std::uint32_t addrLen = static_cast<std::uint32_t>(listenerAddr.size());
+        Require(sceNetGetsockname(listener, listenerAddr.data(), &addrLen) == 0 && addrLen == listenerAddr.size(), __LINE__);
+        Require(sceNetListen(listener, 1) == 0, __LINE__);
+
+        const int badFdWrapper = sceCustomMusicNetConnect(-1, listenerAddr.data(), static_cast<std::uint32_t>(listenerAddr.size()));
+        Require(badFdWrapper == static_cast<int>(0x80410100u | 9u) && *sceCustomMusicNetErrnoLoc() == 9, __LINE__);
+        Require(badFdWrapper == sceNetConnect(-1, listenerAddr.data(), static_cast<std::uint32_t>(listenerAddr.size())), __LINE__);
+
+        const int nullAddrWrapper = sceCustomMusicNetConnect(client, nullptr, static_cast<std::uint32_t>(listenerAddr.size()));
+        Require(nullAddrWrapper == static_cast<int>(0x80410100u | 22u) && *sceCustomMusicNetErrnoLoc() == 22, __LINE__);
+        Require(nullAddrWrapper == sceNetConnect(client, nullptr, static_cast<std::uint32_t>(listenerAddr.size())), __LINE__);
+
+        const int zeroLenWrapper = sceCustomMusicNetConnect(client, listenerAddr.data(), 0U);
+        Require(zeroLenWrapper == static_cast<int>(0x80410100u | 22u) && *sceCustomMusicNetErrnoLoc() == 22, __LINE__);
+        Require(zeroLenWrapper == sceNetConnect(client, listenerAddr.data(), 0U), __LINE__);
+
+        const int shortLenWrapper = sceCustomMusicNetConnect(client, listenerAddr.data(), 1U);
+        Require(shortLenWrapper == static_cast<int>(0x80410100u | 22u) && *sceCustomMusicNetErrnoLoc() == 22, __LINE__);
+        Require(shortLenWrapper == sceNetConnect(client, listenerAddr.data(), 1U), __LINE__);
+
+        Require(sceCustomMusicNetConnect(client, listenerAddr.data(), static_cast<std::uint32_t>(listenerAddr.size())) == 0, __LINE__);
+        const int accepted = sceNetAccept(listener, nullptr, nullptr);
+        Require(accepted >= 0, __LINE__);
+        std::array<std::uint8_t, 16> peerAddr{};
+        std::uint32_t peerLen = static_cast<std::uint32_t>(peerAddr.size());
+        Require(sceNetGetpeername(client, peerAddr.data(), &peerLen) == 0 && peerLen == listenerAddr.size(), __LINE__);
+        Require(std::memcmp(peerAddr.data(), listenerAddr.data(), listenerAddr.size()) == 0, __LINE__);
+        const std::uint8_t payload[4] = {0x41, 0x50, 0x53, 0x35};
+        std::uint8_t received[4] = {};
+        Require(sceNetSend(client, payload, sizeof(payload), 0) == static_cast<std::int64_t>(sizeof(payload)), __LINE__);
+        Require(sceNetRecv(accepted, received, sizeof(received), 0) == static_cast<std::int64_t>(sizeof(received)), __LINE__);
+        Require(std::memcmp(received, payload, sizeof(payload)) == 0, __LINE__);
+        Require(sceNetSocketClose(accepted) == 0, __LINE__);
+        Require(sceNetSocketClose(client) == 0, __LINE__);
+        Require(sceNetSocketClose(listener) == 0, __LINE__);
+    }
     return 0;
 }
