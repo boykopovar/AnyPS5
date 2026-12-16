@@ -9,13 +9,10 @@
 #include <memory>
 #include <optional>
 #include <stdexcept>
+#include <domain/AddressTypes.hpp>
 #include <domain/GuestRuntime.hpp>
 
 namespace Domain {
-
-using FileByteOffset = std::uint64_t;
-using VirtualAddress = std::uint64_t;
-using ByteCount = std::uint64_t;
 
 struct CodeRange {
     ByteCount Begin;
