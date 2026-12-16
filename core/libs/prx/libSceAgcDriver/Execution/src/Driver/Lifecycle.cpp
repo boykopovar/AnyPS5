@@ -252,6 +252,7 @@ void Driver::stop() {
             worker.queued.store(0, std::memory_order_release);
         }
     }
+    ReleaseBackgroundWaiters();
     changed.notify_all();
     for (auto& [queue, worker] : workers) {
         if (worker.thread.joinable()) worker.thread.join();

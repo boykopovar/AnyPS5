@@ -1789,23 +1789,40 @@ std::shared_ptr<const ShaderRecompiler::SourceHandle> PrepareAtUse(const ShaderS
         return handle;
     }
     if (started) {
-        const auto owned = OwnRecompileRequest(source, source.context.memory);
-        SubmitLibraryPrebuild([job, owned] {
-            std::shared_ptr<const ShaderRecompiler::SourceHandle> handle;
-            std::exception_ptr failure;
-            try {
-                handle = PrepareShaderWithDiagnostics(owned->request);
-            } catch (...) {
-                failure = std::current_exception();
-            }
+        try {
+            const auto owned = OwnRecompileRequest(source, source.context.memory);
+            SubmitLibraryPrebuild([job, owned] {
+                std::shared_ptr<const ShaderRecompiler::SourceHandle> handle;
+                std::exception_ptr failure;
+                try {
+                    handle = PrepareShaderWithDiagnostics(owned->request);
+                } catch (...) {
+                    failure = std::current_exception();
+                }
+                {
+                    std::lock_guard lock(job->mutex);
+                    job->handle = std::move(handle);
+                    job->failure = failure;
+                    job->finished = true;
+                }
+                job->done.notify_all();
+            });
+        } catch (...) {
+            const auto failure = std::current_exception();
             {
-                std::lock_guard lock(job->mutex);
-                job->handle = std::move(handle);
-                job->failure = failure;
-                job->finished = true;
+                std::lock_guard jobLock(job->mutex);
+                if (!job->finished) {
+                    job->failure = failure;
+                    job->finished = true;
+                }
             }
             job->done.notify_all();
-        });
+            {
+                std::lock_guard lock(pending.mutex);
+                if (const auto found = pending.byKey.find(id); found != pending.byKey.end() && found->second == job) pending.byKey.erase(found);
+            }
+            throw;
+        }
     }
     AwaitBackgroundJob(job->mutex, job->finished, job->waited);
     std::shared_ptr<const ShaderRecompiler::SourceHandle> handle;
