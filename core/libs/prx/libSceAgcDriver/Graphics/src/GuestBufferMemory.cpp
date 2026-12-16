@@ -5436,7 +5436,7 @@ void ClearImageMirrors(VkDevice device) {
 
 void ClearHostImports(VkDevice device, bool retiringDevice) {
     clearCarriedShadows(device);
-    StagedResidency::ClearShared(device);
+    ClearResidentRanges(device);
     auto& state = Imports();
     std::lock_guard lock(state.mutex);
     if (retiringDevice && state.watchDevice == device) {
@@ -9422,20 +9422,8 @@ void CountStagedCopyBack(std::uint64_t bytes) {
     Copies().stagedOutBytes.fetch_add(bytes, std::memory_order_relaxed);
 }
 
-std::uint64_t NewestViewNote(const Recorder& recorder, const GuestViews& views) {
-    return newestViewNote(recorder, views);
-}
-
-bool OtherViewsUnchanged(const GuestTopology& topology, std::uint64_t begin, std::uint64_t end, std::uint64_t generation) {
-    return otherViewsUnchanged(topology, begin, end, generation);
-}
-
 void NoteReadOverViews(Recorder& recorder, const GuestTopology& topology, std::uint64_t begin, std::uint64_t end) {
     noteReadOverViews(recorder, topology, begin, end);
-}
-
-bool WritesOtherView(const GuestViews& views, std::uint64_t begin, std::uint64_t end, std::span<const std::pair<std::uint64_t, std::uint64_t>> written) {
-    return writesOtherView(views, begin, end, written);
 }
 
 std::uint64_t GuestBufferMemory::CarriedShadowCopies() {
@@ -9458,7 +9446,7 @@ std::vector<std::pair<std::uint64_t, std::uint64_t>> GuestBufferMemory::resident
 void GuestBufferMemory::landUnjoinedResidents(std::span<const std::pair<std::uint64_t, std::uint64_t>> keys) const {
     for (const auto& [begin, end] : keys) {
         const bool staged = std::any_of(regions.begin(), regions.end(), [&](const Region& region) { return region.begin == begin && region.end == end && region.gpuCopy && region.deviceLocal; });
-        if (!staged) static_cast<void>(StagedResidency::LandOver(begin, end, ResidentLand::Unstaged));
+        if (!staged) static_cast<void>(LandResidentShadows(begin, static_cast<std::size_t>(end - begin), ResidentLand::Unstaged));
     }
 }
 
@@ -9467,9 +9455,9 @@ void GuestBufferMemory::LandResidentUses() const {
     const ResidentJoinScope joinScope(StagedJoinKeys());
     for (const auto& region : regions) {
         if (region.gpuCopy && region.deviceLocal && region.sharedShadow) continue;
-        static_cast<void>(StagedResidency::LandOver(region.begin, region.end, ResidentLand::Access));
+        static_cast<void>(LandResidentShadows(region.begin, static_cast<std::size_t>(region.end - region.begin), ResidentLand::Access));
     }
-    if (space != nullptr && !space->base.empty()) static_cast<void>(StagedResidency::LandOver(space->base.front().begin, space->base.back().end, ResidentLand::Access));
+    if (space != nullptr && !space->base.empty()) static_cast<void>(LandResidentShadows(space->base.front().begin, static_cast<std::size_t>(space->base.back().end - space->base.front().begin), ResidentLand::Access));
 }
 
 std::vector<std::pair<std::uint64_t, std::uint64_t>> GuestBufferMemory::StagedJoinKeys() const {
@@ -9529,7 +9517,7 @@ void GuestBufferMemory::unstageResident(Region& region) const {
 }
 
 std::vector<GuestBufferMemory::Region*> GuestBufferMemory::joinPassShadows(Recorder& recorder, std::span<Region* const> copies) {
-    const auto land = [](const Region& region) { static_cast<void>(StagedResidency::LandOver(region.begin, region.end, ResidentLand::Refused)); };
+    const auto land = [](const Region& region) { static_cast<void>(LandResidentShadows(region.begin, static_cast<std::size_t>(region.end - region.begin), ResidentLand::Refused)); };
     std::vector<Region*> rest(copies.begin(), copies.end());
     if (!sharedStagingOn()) {
         for (const auto* region : copies) land(*region);
@@ -9561,7 +9549,6 @@ std::vector<GuestBufferMemory::Region*> GuestBufferMemory::joinPassShadows(Recor
             rest.push_back(region);
             continue;
         }
-        region->carriedAliasGeneration = StagedResidency::AliasGeneration(*joined[index]);
         region->passShadow = std::move(joined[index]);
         region->copiedBack = true;
         region->shadowCopy = nullptr;
@@ -9599,12 +9586,12 @@ void GuestBufferMemory::DeferCopyBacks(Recorder& recorder) {
     }
 }
 
-void GuestBufferMemory::NotePassShadows(const Recorder& recorder, std::span<const std::pair<std::uint64_t, std::uint64_t>> reach) {
+void GuestBufferMemory::NotePassShadows(const Recorder& recorder) {
     if (!passStaging) return;
     for (auto& region : regions) {
         const auto shadow = std::exchange(region.passShadow, nullptr);
         if (shadow == nullptr) continue;
-        StagedResidency::NoteUse(*shadow, context, recorder, writes, reach, region.carriedAliasGeneration);
+        StagedResidency::NoteUse(*shadow, context, recorder);
     }
 }
 
@@ -9687,7 +9674,7 @@ void GuestBufferMemory::recordGpuCopies(std::span<Region* const> requested, bool
         }
     }
     if (capture) {
-        for (const auto* region : copies) static_cast<void>(StagedResidency::LandOver(region->begin, region->end, ResidentLand::Refused));
+        for (const auto* region : copies) static_cast<void>(LandResidentShadows(region->begin, static_cast<std::size_t>(region->end - region->begin), ResidentLand::Refused));
     } else {
         remaining = joinPassShadows(*recorder, copies);
         if (remaining.empty() && !requested.empty()) return;

@@ -397,10 +397,7 @@ std::uint64_t ResidentWrittenMax();
 VkBufferUsageFlags StagingCopyUsage(const Context& context, bool addressable);
 void RecordChangedCopyBack(const Context& context, Recorder& recorder, VkCommandBuffer commands, const StagedCopyBack& staged, std::uint64_t from, std::uint64_t to);
 void CountStagedCopyBack(std::uint64_t bytes);
-std::uint64_t NewestViewNote(const Recorder& recorder, const GuestViews& views);
-bool OtherViewsUnchanged(const GuestTopology& topology, std::uint64_t begin, std::uint64_t end, std::uint64_t generation);
 void NoteReadOverViews(Recorder& recorder, const GuestTopology& topology, std::uint64_t begin, std::uint64_t end);
-bool WritesOtherView(const GuestViews& views, std::uint64_t begin, std::uint64_t end, std::span<const std::pair<std::uint64_t, std::uint64_t>> written);
 
 struct RetainedAddressSpace {
     std::shared_ptr<const void> space;
@@ -558,7 +555,7 @@ public:
     // never calls it (a synchronous draw) stores the staging bytes from the CPU in WriteBack.
     void RecordCopyBacks(Recorder& recorder);
     void DeferCopyBacks(Recorder& recorder);
-    void NotePassShadows(const Recorder& recorder, std::span<const std::pair<std::uint64_t, std::uint64_t>> reach = {});
+    void NotePassShadows(const Recorder& recorder);
     std::vector<std::pair<std::uint64_t, std::uint64_t>> StagedJoinKeys() const;
     void LandResidentUses() const;
     struct PassStagingCounts {

@@ -7,7 +7,6 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
-#include <optional>
 #include <span>
 #include <utility>
 #include <vector>
@@ -114,20 +113,17 @@ private:
 };
 
 bool AnyOwed();
-void ClearShared(VkDevice device);
 bool OwedOn(VkDevice device, VkBuffer buffer);
 void LandForRetire(VkDevice device, VkBuffer buffer, const std::function<bool(std::uint64_t, std::uint64_t)>& registered);
-bool LandOver(std::uint64_t begin, std::uint64_t end, ResidentLand cause, bool wait = false);
 std::vector<ShadowBdaOverlay> BdaOverlays(const Context& context, std::uint64_t begin, std::uint64_t end, std::span<const std::pair<std::uint64_t, std::uint64_t>> written, std::vector<std::pair<std::uint64_t, std::uint64_t>>& keys);
 std::shared_ptr<Buffer> SharedShadow(const Context& context, std::uint64_t begin, std::uint64_t end, VkBufferUsageFlags usage);
 std::shared_ptr<ResidentShadow> Joinable(const Context& context, const Recorder& recorder, std::uint64_t begin, std::uint64_t end, const Buffer& buffer, VkBuffer copySource, std::uint64_t copySourceBase);
-std::uint64_t AliasGeneration(const ResidentShadow& shadow);
 void CountJoined(std::size_t uses);
 void Forget(std::uint64_t begin, std::uint64_t end);
 std::shared_ptr<ResidentShadow> Keep(const Context& context, Recorder& recorder, const StagedCopyBack& kept);
 void Owe(ResidentShadow& shadow, std::uint64_t from, std::uint64_t to);
 void SettleUse(Recorder& recorder, const Context& context, const std::shared_ptr<ResidentShadow>& shadow, bool resident);
-void NoteUse(ResidentShadow& shadow, const Context& context, const Recorder& recorder, std::span<const std::pair<std::uint64_t, std::uint64_t>> writes, std::span<const std::pair<std::uint64_t, std::uint64_t>> reach, std::optional<std::uint64_t> carriedAliasGeneration);
+void NoteUse(ResidentShadow& shadow, const Context& context, const Recorder& recorder);
 
 }
 
