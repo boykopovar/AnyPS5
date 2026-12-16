@@ -348,7 +348,9 @@ python tools/compile_database_inventory.py compile_commands.json --ninja-log .ni
 
 Relative log outputs resolve from that directory. Relative compilation outputs resolve from each entry's
 `directory`. A matching record gets `ninja_duration_ms` from the last log entry for that output. Check
-`matched_compile_outputs` against `compile_outputs` under `ninja_timings` before comparing totals.
+`entries_without_output` under `ninja_timings` first. An entry without an explicit `output` gets no timing,
+even if its command contains `-o`. Such entries are excluded from `compile_outputs`, so matching all known
+outputs can still leave gaps. Compare `matched_compile_outputs` with `compile_outputs` for the remaining entries.
 `summed_compile_duration_ms` counts each matched output once. Parallel commands can overlap, so the sum
 can exceed the elapsed build time.
 
