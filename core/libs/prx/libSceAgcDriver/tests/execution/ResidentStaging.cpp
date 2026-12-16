@@ -605,6 +605,14 @@ std::string FlushHookBetweenSubmits(const Scene& scene) {
     return failure;
 }
 
+std::string LandAndRetire(const Scene& scene, std::uint64_t address, std::size_t bytes, const Delta& delta) {
+    AgcDriver::GuestMemory::FlushGpuWrites(address, bytes);
+    scene.SettleRecorded();
+    const auto flushed = delta.Now();
+    if (scene.CountsChecked() && flushed.owed != 0) return "the flush for the CPU left the shadow owed: " + Describe(flushed);
+    return {};
+}
+
 std::string LandedShadowRejoins(const Scene& scene) {
     scene.Reset();
     const Delta delta;
@@ -612,19 +620,24 @@ std::string LandedShadowRejoins(const Scene& scene) {
     AppendDraw(first, scene.targetA.Address(), scene.nodes.Address(), StorePixelCode.data());
     Submit(first);
     scene.Settle(delta);
-    AgcDriver::GuestMemory::FlushGpuWrites(scene.nodes.Address(), scene.nodes.bytes);
-    const auto flushed = delta.Now();
-    auto failure = NodeMismatches(scene.nodes, true, false);
-    if (failure.empty() && scene.CountsChecked() && (flushed.landedAccess != 1 || flushed.owed != 0)) failure = "the flush for the CPU did not copy the owed shadow back: " + Describe(flushed);
-    if (!failure.empty()) return "a flush for the CPU before the second submit: " + failure;
+    auto failure = Join({LandAndRetire(scene, scene.nodes.Address(), scene.nodes.bytes, delta), NodeMismatches(scene.nodes, true, false)});
+    if (!failure.empty()) return "after the first draw: " + failure;
     std::vector<std::uint32_t> second;
     AppendDraw(second, scene.targetB.Address(), scene.nodes.Address(), MarkedStorePixelCode.data());
-    failure = scene.Wait(second);
+    Submit(second);
+    scene.Settle(delta);
+    const auto rejoined = delta.Now();
+    failure = Join({LandAndRetire(scene, scene.nodes.Address(), scene.nodes.bytes, delta), NodeMismatches(scene.nodes, true, true)});
+    if (failure.empty() && scene.CountsChecked() && (rejoined.joined < 1 || rejoined.deferred != 1 || rejoined.landedRefused != 0)) failure = "the second draw did not reuse the landed shadow, so it copied the unchanged range in again: " + Describe(rejoined);
+    if (!failure.empty()) return "after the second draw: " + failure;
+    std::vector<std::uint32_t> third;
+    AppendDraw(third, scene.targetB.Address(), scene.nodes.Address(), FreshMarkedStorePixelCode.data());
+    failure = scene.Wait(third);
     const auto settled = delta.Now();
     scene.Release();
     const auto counts = delta.Now();
     failure = Join({failure, NodeMismatches(scene.nodes, true, true), TargetMismatches(scene.targetA), TargetMismatches(scene.targetB), SwitchOffChecks(scene, counts), NothingLeftOwed()});
-    if (failure.empty() && scene.CountsChecked() && (settled.joined < 1 || settled.deferred != 1)) failure = "the draw after the copy-back did not reuse the landed shadow, so it copied the unchanged range in again: " + Describe(settled);
+    if (failure.empty() && scene.CountsChecked() && (settled.joined < 2 || settled.deferred != 1 || settled.landedRefused != 0)) failure = "the third draw did not reuse the shadow landed a second time: " + Describe(settled);
     return failure;
 }
 
@@ -635,16 +648,47 @@ std::string LandedShadowAfterCpuStore(const Scene& scene) {
     AppendDraw(first, scene.targetA.Address(), scene.nodes.Address(), StorePixelCode.data());
     Submit(first);
     scene.Settle(delta);
-    AgcDriver::GuestMemory::FlushGpuWrites(scene.nodes.Address(), scene.nodes.bytes);
+    auto failure = Join({LandAndRetire(scene, scene.nodes.Address(), scene.nodes.bytes, delta), NodeMismatches(scene.nodes, true, false)});
+    if (!failure.empty()) return "a flush for the CPU before the CPU store: " + failure;
     scene.nodes.Store(std::size_t{CpuIndex} * 4u, CpuValue);
     std::vector<std::uint32_t> second;
     AppendDraw(second, scene.targetB.Address(), scene.nodes.Address(), MarkedStorePixelCode.data());
-    auto failure = scene.Wait(second);
+    failure = scene.Wait(second);
     const auto settled = delta.Now();
     scene.Release();
     const auto counts = delta.Now();
     failure = Join({failure, NodeMismatches(scene.nodes, true, true, CpuValue), TargetMismatches(scene.targetA), TargetMismatches(scene.targetB), SwitchOffChecks(scene, counts), NothingLeftOwed()});
-    if (failure.empty() && scene.CountsChecked() && settled.joined != 0) failure = "the draw after a CPU store into the landed range joined the shadow instead of copying the range in again: " + Describe(settled);
+    if (failure.empty() && scene.CountsChecked() && (settled.joined != 0 || settled.deferred != 2 || settled.landedRefused != 0)) failure = "the draw after a CPU store into the landed range joined the shadow instead of copying the range in again: " + Describe(settled);
+    return failure;
+}
+
+std::string LandedShadowAfterFill(const Scene& scene) {
+    scene.Reset();
+    const Delta delta;
+    std::vector<std::uint32_t> first;
+    AppendDraw(first, scene.targetA.Address(), scene.nodes.Address(), StorePixelCode.data());
+    Submit(first);
+    scene.Settle(delta);
+    auto failure = LandAndRetire(scene, scene.nodes.Address(), scene.nodes.bytes, delta);
+    if (!failure.empty()) return "a flush for the CPU before the fill: " + failure;
+    std::vector<std::uint32_t> fill;
+    Append(fill, 0x50, {2u << 29u, Untouched, 0, static_cast<std::uint32_t>(scene.nodes.Address()), static_cast<std::uint32_t>(scene.nodes.Address() >> 32u), static_cast<std::uint32_t>(DmaBytes)});
+    failure = scene.Wait(fill);
+    std::vector<std::uint32_t> second;
+    AppendDraw(second, scene.targetB.Address(), scene.nodes.Address(), MarkedStorePixelCode.data());
+    failure = Join({failure, scene.Wait(second)});
+    const auto settled = delta.Now();
+    scene.Release();
+    std::size_t wrong = 0;
+    std::string firstWrong;
+    for (std::uint32_t index = 0; index < Nodes; ++index) {
+        const auto expected = index < DmaBytes / 4u ? Untouched : ExpectedRecord(index, true, true);
+        const auto word = scene.nodes.Word(std::size_t{index} * 4u);
+        if (word != expected && wrong++ == 0) firstWrong = " (record " + std::to_string(index) + " is " + Hex(word) + ", not " + Hex(expected) + ")";
+    }
+    const auto counts = delta.Now();
+    failure = Join({failure, wrong == 0 ? std::string{} : std::to_string(wrong) + " node records do not hold the fill over the landed range and the second draw's records" + firstWrong, SwitchOffChecks(scene, counts), NothingLeftOwed()});
+    if (failure.empty() && scene.CountsChecked() && settled.joined != 0) failure = "the draw after a fill packet over the landed range joined the shadow instead of copying the range in again: " + Describe(settled);
     return failure;
 }
 
@@ -954,6 +998,31 @@ std::string OtherViewWaitsForCopyBack(const Scene& scene) {
 }
 #endif
 
+std::string LandedShadowWithSecondView(const Scene& scene) {
+    if (scene.shared == nullptr) return {};
+    auto& shared = *scene.shared;
+    scene.Reset();
+    const auto view = shared.MapView();
+    const Delta delta;
+    std::vector<std::uint32_t> first;
+    AppendDraw(first, scene.targetA.Address(), shared.Address(), StorePixelCode.data());
+    Submit(first);
+    scene.Settle(delta);
+    auto failure = LandAndRetire(scene, shared.Address(), shared.bytes, delta);
+    if (!failure.empty()) return "a flush for the CPU before the store through the second view: " + failure;
+    std::atomic_ref<std::uint32_t>(*reinterpret_cast<std::uint32_t*>(static_cast<std::uintptr_t>(view) + std::size_t{CpuIndex} * 4u)).store(CpuValue, std::memory_order_release);
+    std::vector<std::uint32_t> second;
+    AppendDraw(second, scene.targetB.Address(), shared.Address(), MarkedStorePixelCode.data());
+    failure = scene.Wait(second);
+    const auto settled = delta.Now();
+    AgcDriver::GuestMemory::FlushGpuWrites(shared.Address(), shared.bytes);
+    scene.Release();
+    const auto counts = delta.Now();
+    failure = Join({failure, NodeMismatches(shared, true, true, CpuValue), TargetMismatches(scene.targetA), TargetMismatches(scene.targetB), SwitchOffChecks(scene, counts), NothingLeftOwed()});
+    if (failure.empty() && scene.CountsChecked() && settled.joined != 0) failure = "the draw over a range with a second guest view joined the landed shadow: " + Describe(settled);
+    return failure;
+}
+
 std::string OtherDeviceLeavesShadowOwed(const Scene& scene) {
     scene.Reset();
     const Delta delta;
@@ -1043,8 +1112,9 @@ void RunAll(const Scene& scene, std::vector<std::string>& failures) {
         {"a CPU read between two submits", CpuReadsBetweenSubmits},
         {"a CPU store between two submits", CpuStoresBetweenSubmits},
         {"a flush for the CPU between two submits", FlushHookBetweenSubmits},
-        {"a draw after the copy-back of an unchanged range", LandedShadowRejoins},
+        {"draws after each copy-back of an unchanged range", LandedShadowRejoins},
         {"a draw after a CPU store into a copied-back range", LandedShadowAfterCpuStore},
+        {"a draw after a fill packet over a copied-back range", LandedShadowAfterFill},
         {"a fill packet over a range a draw stored to", FillOverOwedRange},
         {"a new build binding an owed range with device memory full", NewBuildJoinsWhenFull},
         {"a copy packet reading a buffer a draw stored to", CopyPacketReadsShaderBytes},
@@ -1053,6 +1123,7 @@ void RunAll(const Scene& scene, std::vector<std::string>& failures) {
 #ifdef _WIN32
         {"a CPU access through a guest view mapped after a draw stored", LaterViewSeesOwedBytes},
         {"a CPU access through a second view while the copy-back is in flight", OtherViewWaitsForCopyBack},
+        {"a draw after a store through a second view into a copied-back range", LandedShadowWithSecondView},
 #endif
         {"work scoped to a second device", OtherDeviceLeavesShadowOwed},
     };
