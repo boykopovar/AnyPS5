@@ -86,6 +86,46 @@ void CheckInvalid() {
     Require(OBJ_txt2obj_nid_postfix(nullptr, 1) == nullptr);
 }
 
+void CheckAddedNames() {
+    OBJ_cleanup_nid_disambig1_nid_postfix();
+    ERR_clear_error_nid_postfix();
+    const int added = OBJ_create_nid_disambig1_nid_postfix("1.3.6.1.4.1.99999.15", "aps5-txt", "AnyPS5 Text Object");
+    Require(added >= 1056);
+    const std::array<unsigned char, 9> expected{0x2b, 0x06, 0x01, 0x04, 0x01, 0x86, 0x8d, 0x1f, 0x0f};
+
+    auto* byShort = OBJ_txt2obj_nid_postfix("aps5-txt", 0);
+    Require(byShort != nullptr && byShort->nid == added && byShort->flags == 0 && SameData(byShort, expected));
+    ASN1_OBJECT_free_nid_postfix(byShort);
+
+    auto* byLong = OBJ_txt2obj_nid_postfix("AnyPS5 Text Object", 0);
+    Require(byLong != nullptr && byLong->nid == added && byLong->flags == 0 && SameData(byLong, expected));
+    ASN1_OBJECT_free_nid_postfix(byLong);
+
+    Require(OBJ_txt2obj_nid_postfix("aps5-txt", 1) == nullptr);
+    Require(OBJ_txt2obj_nid_postfix("AnyPS5 Text Object", 1) == nullptr);
+    ERR_clear_error_nid_postfix();
+
+    const int longReplaced = OBJ_create_nid_disambig1_nid_postfix("1.3.6.1.4.1.99999.16", nullptr, "AnyPS5 Text Object");
+    Require(longReplaced == added + 1);
+    auto* updatedLong = OBJ_txt2obj_nid_postfix("AnyPS5 Text Object", 0);
+    Require(updatedLong != nullptr && updatedLong->nid == longReplaced);
+    auto* keptShort = OBJ_txt2obj_nid_postfix("aps5-txt", 0);
+    Require(keptShort != nullptr && keptShort->nid == added);
+
+    const int shadowBuiltInLong = OBJ_create_nid_disambig1_nid_postfix("1.3.6.1.4.1.99999.17", nullptr, "ACME Identifier");
+    Require(shadowBuiltInLong == longReplaced + 1);
+    auto* shadowed = OBJ_txt2obj_nid_postfix("ACME Identifier", 0);
+    Require(shadowed != nullptr && shadowed->nid == shadowBuiltInLong);
+
+    OBJ_cleanup_nid_disambig1_nid_postfix();
+    Require(OBJ_txt2obj_nid_postfix("aps5-txt", 0) == nullptr);
+    Require(OBJ_txt2obj_nid_postfix("AnyPS5 Text Object", 0) == nullptr);
+    ERR_clear_error_nid_postfix();
+    auto* restored = OBJ_txt2obj_nid_postfix("ACME Identifier", 0);
+    Require(restored != nullptr && restored->nid == 1053);
+    Require(ERR_get_error_nid_postfix() == 0);
+}
+
 } // namespace
 
 namespace {
@@ -113,5 +153,6 @@ int main() {
     CheckNumeric();
     CheckNames();
     CheckInvalid();
+    CheckAddedNames();
     std::puts("libSceLibreSsl3 OBJ_txt2obj tests passed");
 }

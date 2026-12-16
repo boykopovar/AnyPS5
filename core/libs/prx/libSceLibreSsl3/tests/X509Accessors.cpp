@@ -288,11 +288,12 @@ void CheckUnknownObjects() {
 }
 
 void CheckAddedObjects() {
-    const int first = OBJ_create_nid_postfix("1.3.6.1.4.1.99999.1", "aps5-first", "AnyPS5 first");
-    Require(first > 0);
+    OBJ_cleanup_nid_disambig1_nid_postfix();
+    const int first = OBJ_create_nid_disambig1_nid_postfix("1.3.6.1.4.1.99999.1", "aps5-first", "AnyPS5 first");
+    Require(first >= 1056);
     Require(SignatureNid(Encode("1.3.6.1.4.1.99999.1")) == first);
-    const int shadow = OBJ_create_nid_postfix("1.2.840.113549.1.1.11", "aps5-shadow", "AnyPS5 shadow");
-    Require(shadow > 0 && shadow != 668);
+    const int shadow = OBJ_create_nid_disambig1_nid_postfix("1.2.840.113549.1.1.11", "aps5-shadow", "AnyPS5 shadow");
+    Require(shadow > first && shadow != 668);
     Require(SignatureNid(Encode("1.2.840.113549.1.1.11")) == shadow);
     Require(SignatureNid(Encode("1.3.101.112")) == 952);
     Require(SignatureNid(Encode("1.3.6.1.5.5.7.1.31")) == 1053);
@@ -303,7 +304,7 @@ void CheckAddedObjects() {
     Require(SignatureNid(&negative) == 0);
     const std::vector<unsigned char> large(2048, 0x2a);
     Require(SignatureNid(large) == 0);
-    OBJ_cleanup_nid_postfix();
+    OBJ_cleanup_nid_disambig1_nid_postfix();
     Require(SignatureNid(large) == 0);
     Require(SignatureNid(&negative) == 0);
     Require(SignatureNid(Encode("1.2.840.113549.1.1.11")) == 668);
@@ -406,26 +407,22 @@ void CheckExtensionInputs() {
 }
 
 void CheckAddedNids() {
-    const int first = OBJ_create_nid_postfix("1.3.6.1.4.1.99999.2", "aps5-added", "AnyPS5 added");
-    Require(first >= LibreSslObjectCount && first < 1056);
-    const LaterName& builtIn = LaterNames[first - LibreSslObjectCount];
-    Require(builtIn.nid == first && *builtIn.oid);
-    Extensions certificate(List({"1.3.6.1.4.1.99999.2", builtIn.oid}));
-    Require(certificate.Find(first, -1) == 1);
-    std::string last;
-    int nid = first;
-    while (nid < 1056) {
-        last = "1.3.6.1.4.1.99999.3." + std::to_string(nid);
-        nid = OBJ_create_nid_postfix(last.c_str(), nullptr, nullptr);
-    }
-    Require(nid == 1056);
-    certificate.objects[0] = Object(Encode(last));
-    certificate.extensions[0].object = &certificate.objects[0].object;
-    Require(certificate.Find(1056, -1) == 0);
+    const int parentOnly = OBJ_create_nid_postfix("1.3.6.1.4.1.99999.99", "aps5-parent-x509", nullptr);
+    Require(parentOnly >= LibreSslObjectCount && parentOnly < 1056);
+    const LaterName& builtIn = LaterNames[parentOnly - LibreSslObjectCount];
+    Require(builtIn.nid == parentOnly && *builtIn.oid);
+    const int first = OBJ_create_nid_disambig1_nid_postfix("1.3.6.1.4.1.99999.2", "aps5-added", "AnyPS5 added");
+    Require(first >= 1056);
+    Extensions certificate(List({"1.3.6.1.4.1.99999.2", builtIn.oid, "1.3.6.1.4.1.99999.99"}));
+    Require(certificate.Find(first, -1) == 0);
+    Require(certificate.Find(parentOnly, -1) == 1);
     OBJ_cleanup_nid_postfix();
+    Require(certificate.Find(first, -1) == 0);
+    OBJ_cleanup_nid_disambig1_nid_postfix();
     ERR_clear_error_nid_postfix();
-    Require(certificate.Find(1056, -1) == -2);
+    Require(certificate.Find(first, -1) == -2);
     Require(ERR_get_error_nid_postfix() == UnknownNidError);
+    Require(certificate.Find(parentOnly, -1) == 1);
 }
 
 void CheckRepeatable() {

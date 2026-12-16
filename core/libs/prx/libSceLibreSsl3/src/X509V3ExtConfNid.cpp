@@ -250,6 +250,7 @@ bool EncodeNumericObject(std::string_view text, std::vector<unsigned char>& cont
 
 const LibreSslAsn1Object* ObjectByName(std::string_view text) {
     if (text.empty()) return nullptr;
+    if (const auto* registered = LibreSsl3::RegisteredObjectByName(text)) return registered;
     for (int nid = 0; nid < LibreSslObjectCount; ++nid) {
         const LibreSslAsn1Object& object = LibreSslObjects_nid_no_patch[nid];
         if (object.nid == 0) continue;
@@ -262,10 +263,7 @@ const LibreSslAsn1Object* ObjectByName(std::string_view text) {
         if (object->shortName && text == object->shortName) return object;
         if (object->longName && text == object->longName) return object;
     }
-    const std::string name(text);
-    const int nid = LibreSsl3::ShortNameNid(name.c_str());
-    if (nid == 0) return nullptr;
-    return LibreSsl3::ObjectByNid(nid);
+    return nullptr;
 }
 
 bool EncodeObject(std::string_view text, std::vector<unsigned char>& content) {

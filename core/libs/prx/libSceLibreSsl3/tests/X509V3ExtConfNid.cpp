@@ -500,6 +500,26 @@ void TestAllocationFailures() {
     CheckValue(Conf(83, "DER:0102"), 83, 0, {0x01, 0x02});
 }
 
+void TestAddedObjectNames() {
+    OBJ_cleanup_nid_disambig1_nid_postfix();
+    ERR_clear_error_nid_postfix();
+    const int added = OBJ_create_nid_disambig1_nid_postfix("1.2.3.4", "aps5-conf-sn", "AnyPS5 Conf Name");
+    Require(added >= 1056);
+    CheckValue(Conf(83, "ASN1:OID:aps5-conf-sn"), 83, 0, {0x06, 0x03, 0x2a, 0x03, 0x04});
+    CheckValue(Conf(83, "ASN1:OBJECT:AnyPS5 Conf Name"), 83, 0, {0x06, 0x03, 0x2a, 0x03, 0x04});
+    CheckValue(Conf(126, "aps5-conf-sn,AnyPS5 Conf Name"), 126, 0, {
+        0x30, 0x0a, 0x06, 0x03, 0x2a, 0x03, 0x04, 0x06, 0x03, 0x2a, 0x03, 0x04,
+    });
+    const int shadowed = OBJ_create_nid_disambig1_nid_postfix("1.2.3.5", nullptr, "commonName");
+    Require(shadowed == added + 1);
+    CheckValue(Conf(83, "ASN1:OID:commonName"), 83, 0, {0x06, 0x03, 0x2a, 0x03, 0x05});
+    OBJ_cleanup_nid_disambig1_nid_postfix();
+    CheckValue(Conf(83, "ASN1:OID:commonName"), 83, 0, {0x06, 0x03, 0x55, 0x04, 0x03});
+    Require(Conf(83, "ASN1:OID:aps5-conf-sn") == nullptr);
+    Require(Conf(83, "ASN1:OBJECT:AnyPS5 Conf Name") == nullptr);
+    ERR_clear_error_nid_postfix();
+}
+
 }
 
 int main() {
@@ -522,6 +542,7 @@ int main() {
     TestPlainFailures();
     TestMethodTable();
     TestAllocationFailures();
+    TestAddedObjectNames();
     Require(allocations.empty());
     std::puts("libSceLibreSsl3 X509V3_EXT_conf_nid tests passed");
 }
