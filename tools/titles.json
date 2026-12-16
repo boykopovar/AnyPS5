@@ -6,6 +6,7 @@
   "PPSA17641": {"seconds": 30, "smoke": true},
   "PPSA19111": {"seconds": 30},
   "PPSA28319": {"relink": ["--module-dir", "Media/Modules", "--module-dir", "Media/Plugins"]},
+  "PPSA34502": {"executables": ["codmp.elf", "codzm.elf"]},
   "PPSA47402": {"seconds": 30, "pad": {"after_s": 6, "events": [{"at_ms": 0, "hold_ms": 250, "buttons": ["cross"]}]}},
   "PPSA47770": {"env": {"APS5_ASYNC_PIPELINE_WORDS": "1000000"}},
   "PPSA50001": {"env": {"APS5_ASYNC_PIPELINE_WORDS": "100000"}},
