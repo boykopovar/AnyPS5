@@ -6,4 +6,4 @@
 
 ## add Functional
 
-- [Signed integer color targets](../../../core/libs/prx/libSceAgcDriver/Graphics/src/State.cpp) (AGC driver) - a draw into `COLOR_32` with number type SINT (`VK_FORMAT_R32_SINT`) is accepted without alpha-to-coverage, but its pixel shader declares a float output, so the stored values are undefined in Vulkan; with alpha-to-coverage it throws.
+- [Signed integer color targets](../../../core/libs/prx/libSceAgcDriver/Graphics/src/State.cpp) (AGC driver) - a draw into `COLOR_32` with number type SINT (`VK_FORMAT_R32_SINT`) is accepted, but its pixel shader declares a float output, so the stored values are undefined in Vulkan; with alpha-to-coverage it throws only as MRT0.
