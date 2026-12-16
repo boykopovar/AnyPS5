@@ -412,7 +412,7 @@ std::uint32_t TextureService::refuse(const DeviceImageKeys::Key& key, const std:
         permanentRefusals.erase(key);
     }
     if (BindlessStatsRequested()) {
-        if (auto normalized = NormalizedReason(reason); reportedReasons.insert(normalized).second) std::fprintf(stderr, "[bindless] refusal reason (first of its kind, %s, %s): %s\n", RefusalKindNames[static_cast<std::size_t>(ClassifyBindlessRefusal(reason))], permanent ? "kept" : "retried on mapping changes", normalized.c_str());
+        if (auto normalized = NormalizedReason(reason); reportedReasons.insert(normalized).second) std::fprintf(stderr, "[bindless] refusal reason (first of its kind, %s, %s): %s\n", RefusalKindNames[static_cast<std::size_t>(ClassifyBindlessRefusal(reason))], permanent ? "kept" : "retried on mapping, depth-surface or multisample-target changes", normalized.c_str());
     }
     if (const auto found = rejectionIndex.find(key); found != rejectionIndex.end()) {
         rejections[found->second] = RejectionDetail(key, reason);
@@ -595,7 +595,7 @@ void TextureService::replace(const DeviceImageKeys::Key& key, Recorder& recorder
         auto& kept = found->second.resolution;
         kept.generation = fresh.generation;
         kept.depthSurfaces = fresh.depthSurfaces;
-        kept.depthBacked = fresh.depthBacked;
+        kept.depthSurface = fresh.depthSurface;
         kept.pendingStores = fresh.pendingStores;
         kept.perUse = fresh.perUse;
         kept.dcc = fresh.dcc;
