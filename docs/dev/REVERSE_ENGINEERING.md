@@ -178,6 +178,26 @@ debt entry, never in code or test names.
 - The goal is interoperability: what a title needs from a system library to run. Nothing here is for bypassing
   licence, entitlement or online checks.
 
+## Rechecking an import tracker
+
+To revisit a startup log after updating your checkout, put the observed symbols in a Markdown file such as
+`tracker.md`. Use one row per symbol and put any candidate AnyPS5 pull request URLs in the third column.
+
+```markdown
+| Symbol | Kind | PR links |
+| --- | --- | --- |
+| `sceAudioOutOpen` | Function | |
+| `example_global` | Data | |
+```
+
+Run `python3 tools/import_retest.py tracker.md` from the checkout to inspect its `HEAD`. Pass
+`--observed <full-lowercase-commit-id>` to record the revision that produced the log. To include candidate
+states, pass `--prs pulls.json` with a saved `gh pr list --state all --json number,state,mergeable,body`
+snapshot from the upstream repository. A linked PR absent from that snapshot has unknown status.
+
+Data rows need manual review. A function match describes the source and can still leave some inputs
+unimplemented. Rerun startup to confirm whether the original failure is gone.
+
 ## Export and NID tools
 
 - `tools/export_gap.py --module <name> --nids <file> --db <nid-db>` lists the console exports an AnyPS5 library does not provide. To read a genstub export table, replace `--nids <file>` with `--export-table <dir>`, where `<dir>` contains `<name>.c`.
