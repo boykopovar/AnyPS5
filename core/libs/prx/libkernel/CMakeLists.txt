@@ -3007,6 +3007,13 @@ add_test_executable(guest_thermal_sensors_tests ${LIBS_INCLUDE_DIR}/tests/GuestT
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libkernel>")
     endif()
     if(WIN32)
+        add_test_executable(windows_kernel_read_armed_tests ${LIBS_INCLUDE_DIR}/tests/WindowsKernelReadArmed.cpp)
+        target_include_directories(windows_kernel_read_armed_tests PRIVATE ${LIBS_INCLUDE_DIR})
+        target_link_libraries(windows_kernel_read_armed_tests PRIVATE libkernel libc)
+        configure_windows_unwind(windows_kernel_read_armed_tests)
+        add_test(NAME windows_kernel_read_armed COMMAND windows_kernel_read_armed_tests)
+        set_tests_properties(windows_kernel_read_armed PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30 ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libkernel>;PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
         add_test_executable(windows_virtual_query_armed_tests ${LIBS_INCLUDE_DIR}/tests/WindowsVirtualQueryArmed.cpp)
         target_include_directories(windows_virtual_query_armed_tests PRIVATE ${LIBS_INCLUDE_DIR})
         target_link_libraries(windows_virtual_query_armed_tests PRIVATE libkernel libc)

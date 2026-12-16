@@ -601,6 +601,7 @@ bool SourceFaults(const void* pointer, std::uint64_t length) {
     return GuestPrefix(pointer, length, ReadableProtection) != length;
 }
 bool PendingFits(const Socket& socket, void* buffer, std::uint64_t usable, int flags, int& error) {
+    const GuestArena::HostWrite destination(usable == 0 ? nullptr : buffer, static_cast<std::size_t>(usable));
     error = 0;
     if (socket.type == 2) {
         sockaddr_storage ignored{};
@@ -1504,6 +1505,7 @@ int AwaitLedgerData(Socket& socket, int flags, int receiver) {
     return 0;
 }
 std::int64_t LedgerReceive(Socket& socket, char* buffer, std::uint64_t limit, int flags, int receiver, PassedGroups* delivered, bool closeOnExec, int& error) {
+    const GuestArena::HostWrite destination(limit == 0 ? nullptr : buffer, static_cast<std::size_t>(limit));
     const bool peek = (flags & GuestPeek) != 0;
     const bool stream = socket.type == 1;
     const bool waitAll = stream && !peek && (flags & GuestWaitAll) != 0;
