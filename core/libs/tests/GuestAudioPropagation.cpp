@@ -1039,6 +1039,325 @@ void TestMeasuredRenderContracts() {
         Require(sceAudioPropagationSystemDestroy(system) == 0, "measured flags8 destroy");
     }
 }
+
+void TestMeasuredRenderExpanded() {
+    struct Rig {
+        AudioPropagationHandle system = 0, source = 0, material = 0, path = 0;
+        std::vector<std::uint64_t> storage;
+        std::vector<float> pcm;
+        std::uint32_t frame = 1024;
+        std::uint32_t flags = 0;
+        std::uint32_t pathCapacity = 6;
+    };
+    const auto bytesPerFrame = [](std::uint32_t format, std::uint32_t channels) -> std::uint32_t {
+        switch (format) {
+        case 0: return 16;
+        case 1: return 36;
+        case 2: return 64;
+        case 4:
+        case 5: return 32;
+        case 6: return 100;
+        case 7: return 144;
+        case 8:
+        case 9: return channels * 4;
+        default: return 0;
+        }
+    };
+    const auto makeRig = [&](Rig& rig, std::uint32_t frame, std::uint32_t flags, std::uint32_t order = 1, std::array<float, 6> absorption = {}) {
+        rig.frame = frame;
+        rig.flags = flags;
+        rig.pathCapacity = order == 1 ? 6 : 36;
+        AudioPropagation::SystemOptions options{{AudioPropagation::SystemOptionsId, AudioPropagation::SystemOptionsSize}, 1, 1, 6, order, frame, 343.0f, 150.0f, flags, {}};
+        auto memory = Memory();
+        Require(sceAudioPropagationSystemQueryMemory(&options, &memory) == 0, "expanded render query");
+        rig.storage.assign((memory.size_cpu_mem + 7) / 8, 0);
+        memory.p_cpu_mem = rig.storage.data();
+        Require(sceAudioPropagationSystemCreate(&options, &memory, &rig.system) == 0, "expanded render system create");
+        std::uint8_t record[AudioPropagation::MaterialSize]{};
+        *reinterpret_cast<AudioPropagationStructDescriptor*>(record) = {AudioPropagation::MaterialId, AudioPropagation::MaterialSize};
+        std::memcpy(record + 32, absorption.data(), absorption.size() * sizeof(float));
+        Require(sceAudioPropagationSystemRegisterMaterial(rig.system, reinterpret_cast<const AudioPropagationStructDescriptor*>(record), &rig.material) == 0, "expanded render material");
+        Require(sceAudioPropagationSourceCreate(rig.system, &rig.source) == 0, "expanded render source");
+        Require(sceAudioPropagationSourceGetAudioPath(rig.source, 0, &rig.path) == 0, "expanded render path handle");
+        AudioPropagation::AudioPath path{};
+        path.desc = {AudioPropagation::PathId, sizeof(path)};
+        for (auto& point : path.points) {
+            point.desc = {AudioPropagation::PathPointId, sizeof(point)};
+            point.gain = 1.0f;
+        }
+        path.points[0].position[0] = 10.0f;
+        path.points[1].position[0] = 5.0f;
+        path.points[1].position[1] = 5.0f;
+        path.points[1].material = rig.material;
+        path.pointCount = 3;
+        Require(sceAudioPropagationSourceSetAudioPath(rig.path, &path, 1.0f) == 0, "expanded render set path");
+        rig.pcm.assign(frame, 0.0f);
+    };
+    const auto destroyRig = [](Rig& rig) {
+        Require(sceAudioPropagationSystemDestroy(rig.system) == 0, "expanded render destroy");
+    };
+    struct FrameResult {
+        std::vector<float> out;
+        std::uint32_t channels = 0;
+        std::int32_t result = 0;
+    };
+    const auto renderFrame = [&](Rig& rig, std::uint32_t format, std::uint32_t inputChannels, bool impulse, bool sentinel = false) {
+        std::fill(rig.pcm.begin(), rig.pcm.end(), 0.0f);
+        if (impulse) rig.pcm[0] = 1.0f;
+        float position[4]{};
+        struct { const void* data; std::uint32_t size, type, reserved[2]; } pcm{rig.pcm.data(), rig.frame * 4, 0, {}};
+        AudioPropagation::Attribute attrs[2]{
+            {0, 0, position, 16, 0, 0},
+            {4, 0, &pcm, 24, 0, 0},
+        };
+        Require(sceAudioPropagationSourceSetAttributes(rig.source, attrs, 2) == 0, "expanded render attributes");
+        const std::uint32_t bytes = bytesPerFrame(format, inputChannels) * rig.frame;
+        FrameResult result;
+        result.out.assign((bytes + 3) / 4, 0.0f);
+        if (sentinel) std::memset(result.out.data(), 0xA5, bytes);
+        AudioPropagation::RenderInfo info{{AudioPropagation::RenderInfoId, AudioPropagation::RenderInfoSize}, rig.source, result.out.data(), bytes, format, inputChannels};
+        result.result = sceAudioPropagationSourceRender(rig.system, &info, 1);
+        result.channels = info.channelCount;
+        return result;
+    };
+    const auto within = [](float actual, float expected, float tolerance = 2e-5f) {
+        return std::fabs(actual - expected) <= tolerance;
+    };
+    constexpr float base0 = 0.0531813689f;
+    constexpr float base1 = 0.00427106069f;
+
+    {
+        Rig rig;
+        makeRig(rig, 1024, 0);
+        FrameResult last;
+        for (int frameIndex = 0; frameIndex < 3; ++frameIndex) last = renderFrame(rig, 0, 7, frameIndex == 0);
+        Require(last.result == 0 && last.channels == 0, "expanded format0 render");
+        Require(within(last.out[187], base0) && within(last.out[188], base1) &&
+                within(last.out[1024 + 187], -0.0376049094f) && within(last.out[1024 + 187], base0 * -0.70710678f, 1e-5f) &&
+                within(last.out[2048 + 187], 0.0376049094f),
+                "expanded format0 measured ambisonic response");
+        destroyRig(rig);
+    }
+    {
+        struct FormatCase { std::uint32_t format, channels, flags, extraChannel; float value; };
+        const FormatCase cases[] = {
+            {1, 0, 0, 5, -0.0460564196f}, {1, 0, 0, 6, 0.0132953469f}, {1, 0, 0, 8, -0.0230282098f},
+            {2, 0, 0, 9, 0.0148646468f}, {2, 0, 0, 11, -0.0345423222f}, {2, 0, 0, 12, -0.00940122176f}, {2, 0, 0, 14, -0.0364108011f},
+            {6, 0, 2, 17, 0.0278092083f}, {6, 0, 2, 19, -0.0105109066f}, {6, 0, 2, 20, -0.0216049291f}, {6, 0, 2, 22, -0.0371616222f}, {6, 0, 2, 24, 0.00983204134f},
+            {7, 0, 2, 25, -0.00659553381f}, {7, 0, 2, 27, 0.0344121419f}, {7, 0, 2, 29, 0.0136540355f}, {7, 0, 2, 30, -0.0199776087f}, {7, 0, 2, 32, -0.0240834896f}, {7, 0, 2, 34, 0.0208569095f},
+        };
+        for (const auto& item : cases) {
+            Rig rig;
+            makeRig(rig, 1024, item.flags);
+            FrameResult last;
+            for (int frameIndex = 0; frameIndex < 3; ++frameIndex) last = renderFrame(rig, item.format, item.channels, frameIndex == 0);
+            const std::uint32_t count = bytesPerFrame(item.format, 0) / 4;
+            Require(last.result == 0 && last.channels == 0, "expanded format render");
+            Require(within(last.out[item.extraChannel * 1024 + 187], item.value), "expanded measured ambisonic channel");
+            Require(within(last.out[187], base0) && (count >= 4 || within(last.out[187], base0, 2e-5f)), "expanded planar base channel");
+            destroyRig(rig);
+        }
+    }
+    {
+        Rig rig;
+        makeRig(rig, 1024, 0);
+        FrameResult last;
+        for (int frameIndex = 0; frameIndex < 3; ++frameIndex) last = renderFrame(rig, 4, 0, frameIndex == 0);
+        Require(last.result == 0 && last.channels == 0, "expanded format4 render");
+        Require(within(last.out[187 * 8 + 1], 0.0230745245f) && within(last.out[187 * 8 + 5], 0.0479147583f) &&
+                within(last.out[188 * 8 + 1], 0.00185314333f) && within(last.out[188 * 8 + 5], 0.00384809286f),
+                "expanded format4 measured panning");
+        destroyRig(rig);
+    }
+    {
+        Rig rig;
+        makeRig(rig, 1024, 0);
+        FrameResult last;
+        for (int frameIndex = 0; frameIndex < 3; ++frameIndex) last = renderFrame(rig, 5, 0, frameIndex == 0);
+        Require(last.result == 0 && last.channels == 0, "expanded format5 render");
+        Require(within(last.out[187 * 8 + 1], 0.0230745245f) && within(last.out[187 * 8 + 7], 0.0479147583f) &&
+                within(last.out[188 * 8 + 1], 0.00185314333f) && within(last.out[188 * 8 + 7], 0.00384809286f),
+                "expanded format5 measured permutation");
+        destroyRig(rig);
+    }
+    {
+        Rig rig;
+        makeRig(rig, 1024, 8);
+        FrameResult last;
+        for (int frameIndex = 0; frameIndex < 3; ++frameIndex) last = renderFrame(rig, 8, 7, frameIndex == 0);
+        Require(last.result == 0 && last.channels == 7, "expanded flags8 format8 channels");
+        Require(within(last.out[187 * 7 + 0], base0) && within(last.out[187 * 7 + 6], -0.0265906844f) &&
+                within(last.out[188 * 7 + 0], base1) && within(last.out[188 * 7 + 6], -0.00213553035f),
+                "expanded flags8 format8 default coefficients");
+        destroyRig(rig);
+    }
+    {
+        Rig rig;
+        makeRig(rig, 1024, 8);
+        FrameResult last;
+        for (int frameIndex = 0; frameIndex < 3; ++frameIndex) last = renderFrame(rig, 9, 2, frameIndex == 0);
+        Require(last.result == 0 && last.channels == 2, "expanded flags8 format9 channels");
+        Require(within(last.out[187], base0) && within(last.out[188], base1) && last.out[1024 + 187] == 0.0f,
+                "expanded flags8 format9 default coefficients");
+        destroyRig(rig);
+    }
+    {
+        Rig rig;
+        makeRig(rig, 1024, 0);
+        FrameResult last;
+        for (int frameIndex = 0; frameIndex < 3; ++frameIndex) last = renderFrame(rig, 8, 2, frameIndex == 0, true);
+        Require(last.result == 0 && last.channels == 0, "expanded flags0 format8 channel count");
+        Require(std::all_of(last.out.begin(), last.out.end(), [](float value) { return std::bit_cast<std::uint32_t>(value) == 0xA5A5A5A5u; }),
+                "expanded flags0 format8 leaves output untouched");
+        destroyRig(rig);
+    }
+
+    for (const std::uint32_t frame : {256u, 512u, 2048u, 4096u}) {
+        Rig rig;
+        makeRig(rig, frame, 0);
+        const int runs = static_cast<int>(2235 / frame) + 2;
+        FrameResult target;
+        int targetFrame = -1;
+        for (int frameIndex = 0; frameIndex < runs; ++frameIndex) {
+            FrameResult result = renderFrame(rig, 0, 7, frameIndex == 0);
+            Require(result.result == 0 && result.channels == 0, "expanded frameSamples render");
+            if (2235 >= frameIndex * static_cast<int>(frame) && 2235 < (frameIndex + 1) * static_cast<int>(frame)) {
+                target = result;
+                targetFrame = frameIndex;
+            }
+        }
+        Require(targetFrame >= 0, "expanded frameSamples impulse frame found");
+        const std::uint32_t local = 2235u - static_cast<std::uint32_t>(targetFrame) * frame;
+        if (frame == 4096) {
+            const float ramp0 = 2235.0f / 4096.0f;
+            const float ramp1 = 2236.0f / 4096.0f;
+            Require(within(target.out[local], base0 * ramp0, 2e-5f) && within(target.out[local + 1], base1 * ramp1, 2e-5f),
+                    "expanded frame4096 first-frame path ramp");
+        } else {
+            Require(within(target.out[local], base0) && within(target.out[local + 1], base1) &&
+                    within(target.out[frame + local], -0.0376049094f),
+                    "expanded frameSamples measured delay");
+        }
+        destroyRig(rig);
+    }
+
+    struct FloatEntry { const float* values; std::uint32_t count; std::uint32_t reserved; };
+    struct VectorValue { std::uint8_t reserved[0x10]; const void* entries; std::uint32_t count; std::uint32_t reserved1; };
+    struct ElementValue { float values[6]; std::uint32_t type; };
+    struct ElementEntry { const void* elements; std::uint32_t count; std::uint32_t reserved; };
+    auto setAttr11 = [&](Rig& rig, std::uint32_t outer, std::uint32_t entryCount, float value) {
+        std::array<float, 36> values{};
+        values.fill(value);
+        std::array<FloatEntry, 36> entries{};
+        for (auto& entry : entries) entry = {values.data(), entryCount, 0};
+        VectorValue vector{};
+        vector.entries = entries.data();
+        vector.count = outer;
+        AudioPropagation::Attribute attribute{11, 0, &vector, sizeof(vector), 0, 0};
+        return sceAudioPropagationSourceSetAttributes(rig.source, &attribute, 1);
+    };
+    {
+        Rig rig;
+        makeRig(rig, 1024, 8);
+        Require(setAttr11(rig, 6, 36, 1.0f) == 0, "expanded attr11 all ones");
+        FrameResult last;
+        for (int frameIndex = 0; frameIndex < 3; ++frameIndex) last = renderFrame(rig, 0, 7, frameIndex == 0);
+        Require(within(last.out[187], base0) && within(last.out[1024 + 187], base0) &&
+                within(last.out[2048 + 187], base0) && within(last.out[3072 + 187], base0),
+                "expanded attr11 all ones mirrors path into four channels");
+        destroyRig(rig);
+    }
+    {
+        Rig rig;
+        makeRig(rig, 1024, 8);
+        Require(setAttr11(rig, 6, 1, 0.0f) == 0, "expanded attr11 zero");
+        FrameResult last;
+        for (int frameIndex = 0; frameIndex < 3; ++frameIndex) last = renderFrame(rig, 0, 7, frameIndex == 0);
+        Require(std::all_of(last.out.begin(), last.out.end(), [](float value) { return value == 0.0f; }), "expanded attr11 zero silences path");
+        destroyRig(rig);
+    }
+    {
+        Rig rig;
+        makeRig(rig, 1024, 8);
+        Require(setAttr11(rig, 6, 1, 0.5f) == 0, "expanded attr11 half");
+        FrameResult last;
+        for (int frameIndex = 0; frameIndex < 3; ++frameIndex) last = renderFrame(rig, 0, 7, frameIndex == 0);
+        Require(within(last.out[187], base0 * 0.5f) && within(last.out[188], base1 * 0.5f), "expanded attr11 halves coefficients");
+        destroyRig(rig);
+    }
+    {
+        Rig rig;
+        makeRig(rig, 1024, 8, 2);
+        Require(setAttr11(rig, 6, 1, 1.0f) == AudioPropagation::ErrorInvalidArgument, "expanded attr11 rejects six paths on second order");
+        Require(setAttr11(rig, 36, 1, 1.0f) == 0, "expanded attr11 accepts thirty-six paths on second order");
+        Require(setAttr11(rig, 37, 1, 1.0f) == AudioPropagation::ErrorInvalidArgument, "expanded attr11 rejects oversized outer count");
+        destroyRig(rig);
+    }
+
+    auto setAttr12 = [&](Rig& rig, std::uint32_t outer, std::uint32_t entryCount, std::uint32_t type, const float values[6]) {
+        std::array<ElementValue, 3> elements{};
+        for (std::uint32_t i = 0; i < 3; ++i) {
+            for (int k = 0; k < 6; ++k) elements[i].values[k] = values[k];
+            elements[i].type = type;
+        }
+        std::array<ElementEntry, 36> entries{};
+        for (auto& entry : entries) entry = {elements.data(), entryCount, 0};
+        VectorValue vector{};
+        vector.entries = entries.data();
+        vector.count = outer;
+        AudioPropagation::Attribute attribute{12, 0, &vector, sizeof(vector), 0, 0};
+        return sceAudioPropagationSourceSetAttributes(rig.source, &attribute, 1);
+    };
+    {
+        const float half[6]{0.5f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f};
+        Rig rig;
+        makeRig(rig, 1024, 16);
+        Require(setAttr12(rig, 1, 1, 1, half) == 0, "expanded attr12 scale");
+        FrameResult last;
+        for (int frameIndex = 0; frameIndex < 3; ++frameIndex) last = renderFrame(rig, 0, 7, frameIndex == 0);
+        Require(within(last.out[187], base0 * 0.5f) && within(last.out[188], base1 * 0.5f) &&
+                within(last.out[1024 + 187], -0.0376049094f * 0.5f),
+                "expanded attr12 scales the path signal");
+        destroyRig(rig);
+    }
+    {
+        const float lowpass[6]{0.5f, 0.0f, 0.0f, 1.0f, 0.5f, 0.0f};
+        Rig rig;
+        makeRig(rig, 1024, 16);
+        Require(setAttr12(rig, 1, 1, 1, lowpass) == 0, "expanded attr12 first order IIR");
+        FrameResult last;
+        for (int frameIndex = 0; frameIndex < 3; ++frameIndex) last = renderFrame(rig, 0, 7, frameIndex == 0);
+        Require(within(last.out[187], base0 * 0.5f) &&
+                within(last.out[188], base1 * 0.5f + base0 * 0.25f) &&
+                within(last.out[189], base1 * 0.25f + base0 * 0.125f),
+                "expanded attr12 measured biquad recurrence");
+        destroyRig(rig);
+    }
+    {
+        const float lowpass[6]{0.5f, 0.0f, 0.0f, 1.0f, 0.999f, 0.0f};
+        Rig rig;
+        makeRig(rig, 256, 16);
+        Require(setAttr12(rig, 1, 1, 1, lowpass) == 0, "expanded attr12 reset base");
+        FrameResult last;
+        for (int frameIndex = 0; frameIndex < 9; ++frameIndex) last = renderFrame(rig, 0, 7, frameIndex == 0);
+        Require(std::any_of(last.out.begin(), last.out.begin() + 256, [](float value) { return std::fabs(value) > 1e-6f; }),
+                "expanded attr12 produces tail on impulse frame");
+        Require(setAttr12(rig, 1, 1, 2, lowpass) == 0, "expanded attr12 reset state");
+        last = renderFrame(rig, 0, 7, false);
+        Require(last.result == 0 && std::all_of(last.out.begin(), last.out.end(), [](float value) { return value == 0.0f; }),
+                "expanded attr12 state reset silences recycled tail");
+        destroyRig(rig);
+    }
+    {
+        const float identity[6]{1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f};
+        Rig rig;
+        makeRig(rig, 1024, 16, 2);
+        Require(setAttr12(rig, 36, 3, 1, identity) == 0, "expanded attr12 accepts thirty-six outer entries");
+        Require(setAttr12(rig, 37, 3, 1, identity) == AudioPropagation::ErrorInvalidArgument, "expanded attr12 rejects oversized outer count");
+        destroyRig(rig);
+    }
+}
+
 }
 
 int main() {
@@ -2661,6 +2980,7 @@ int main() {
     TestMeasuredListsAndReset();
     TestMeasuredGpuContracts();
     TestMeasuredRenderContracts();
+    TestMeasuredRenderExpanded();
 
     std::puts("AudioPropagation tests passed");
     return 0;

@@ -100,8 +100,15 @@ struct PathRender {
     std::array<float, 6> absorption{};
     std::shared_ptr<const Dsp::FilterSpectrum> filterSpectrum;
     float delay = 0.0f;
-    std::array<float, 4> target{};
-    std::array<float, 4> applied{};
+    std::array<float, 36> ambTarget{};
+    std::array<float, 36> ambApplied{};
+    std::array<float, 8> panTarget{};
+    std::array<float, 8> panApplied{};
+    float weightTarget = 0.0f;
+    float weightApplied = 0.0f;
+    std::array<float, 36> attrOld{};
+    std::array<float, 36> attrNew{};
+    Dsp::PathFilter pathFilter{};
 };
 
 struct SourceRender {
@@ -406,7 +413,7 @@ void validateId10Attribute(Registry& state, AudioPropagationHandle system, const
     }
 }
 
-void validateId11Attribute(const Attribute& attribute, std::int32_t& result) {
+void validateId11Attribute(const Attribute& attribute, std::int32_t& result, std::uint32_t pathCapacity) {
     struct Value {
         std::uint8_t reserved[0x10];
         const void* entries;
@@ -429,12 +436,12 @@ void validateId11Attribute(const Attribute& attribute, std::int32_t& result) {
         result = ErrorNullPointer;
         return;
     }
-    if (value.count != 6) {
+    if (value.count != pathCapacity) {
         result = ErrorInvalidArgument;
         return;
     }
     const auto* entries = static_cast<const Entry*>(value.entries);
-    for (std::uint32_t index = 0; index < 6; ++index) {
+    for (std::uint32_t index = 0; index < pathCapacity; ++index) {
         Entry entry{};
         if (!copyGuestIn(entry, entries + index)) {
             result = ErrorNullPointer;
@@ -462,7 +469,7 @@ void validateId11Attribute(const Attribute& attribute, std::int32_t& result) {
     }
 }
 
-void validateId12Attribute(const Attribute& attribute, std::int32_t& result) {
+void validateId12Attribute(const Attribute& attribute, std::int32_t& result, std::uint32_t pathCapacity) {
     struct Value {
         std::uint8_t reserved[0x10];
         const void* entries;
@@ -486,7 +493,7 @@ void validateId12Attribute(const Attribute& attribute, std::int32_t& result) {
         result = ErrorNullPointer;
         return;
     }
-    if (value.count == 0 || value.count > 6) {
+    if (value.count == 0 || value.count > pathCapacity) {
         result = ErrorInvalidArgument;
         return;
     }
@@ -529,6 +536,97 @@ void validateId12Attribute(const Attribute& attribute, std::int32_t& result) {
             if (data.values[3] == 0.0f) {
                 result = ErrorInvalidArgument;
                 return;
+            }
+        }
+    }
+}
+
+struct AttributeVectorValue {
+    std::uint8_t reserved[0x10];
+    const void* entries;
+    std::uint32_t count;
+    std::uint32_t reserved1;
+};
+struct AttributeFloatEntry {
+    const float* values;
+    std::uint32_t count;
+    std::uint32_t reserved;
+};
+struct AttributeElementEntry {
+    const void* elements;
+    std::uint32_t count;
+    std::uint32_t reserved;
+};
+struct AttributeElement {
+    float values[6];
+    std::uint32_t type;
+};
+static_assert(sizeof(AttributeVectorValue) == 32);
+static_assert(sizeof(AttributeFloatEntry) == 16);
+static_assert(sizeof(AttributeElementEntry) == 16);
+static_assert(sizeof(AttributeElement) == 0x1c);
+
+void applyId11Attribute(SourceState& sourceState, const Attribute& attribute, std::int32_t& result) {
+    AttributeVectorValue value{};
+    if (!copyGuestIn(value, static_cast<const AttributeVectorValue*>(attribute.value))) {
+        result = ErrorNullPointer;
+        return;
+    }
+    const auto* entries = static_cast<const AttributeFloatEntry*>(value.entries);
+    for (std::uint32_t index = 0; index < value.count && index < sourceState.pathRenders.size(); ++index) {
+        AttributeFloatEntry entry{};
+        if (!copyGuestIn(entry, entries + index)) {
+            result = ErrorNullPointer;
+            return;
+        }
+        std::array<float, 36> values{};
+        if (!copyGuestInBytes(values.data(), entry.values, static_cast<std::size_t>(entry.count) * sizeof(float))) {
+            result = ErrorNullPointer;
+            return;
+        }
+        sourceState.pathRenders[index].attrNew = values;
+    }
+}
+
+void applyId12Attribute(SourceState& sourceState, const Attribute& attribute, std::int32_t& result) {
+    AttributeVectorValue value{};
+    if (!copyGuestIn(value, static_cast<const AttributeVectorValue*>(attribute.value))) {
+        result = ErrorNullPointer;
+        return;
+    }
+    const auto* entries = static_cast<const AttributeElementEntry*>(value.entries);
+    for (std::uint32_t index = 0; index < value.count && index < sourceState.pathRenders.size(); ++index) {
+        AttributeElementEntry entry{};
+        if (!copyGuestIn(entry, entries + index)) {
+            result = ErrorNullPointer;
+            return;
+        }
+        const auto* elements = static_cast<const AttributeElement*>(entry.elements);
+        auto& filter = sourceState.pathRenders[index].pathFilter;
+        for (std::uint32_t elementIndex = 0; elementIndex < entry.count && elementIndex < filter.stages.size(); ++elementIndex) {
+            AttributeElement data{};
+            if (!copyGuestIn(data, elements + elementIndex)) {
+                result = ErrorNullPointer;
+                return;
+            }
+            auto& stage = filter.stages[elementIndex];
+            if ((data.values[3]) == 0.0f) {
+                result = ErrorInvalidArgument;
+                return;
+            }
+            if ((data.type & 2u) != 0) {
+                stage.y1 = 0.0f;
+                stage.y2 = 0.0f;
+                stage.x1 = 0.0f;
+                stage.x2 = 0.0f;
+            }
+            if ((data.type & 1u) != 0) {
+                const float denominator = data.values[3];
+                stage.a0 = data.values[0] / denominator;
+                stage.a1 = data.values[1] / denominator;
+                stage.a2 = data.values[2] / denominator;
+                stage.b1 = data.values[4] / denominator;
+                stage.b2 = data.values[5] / denominator;
             }
         }
     }
@@ -762,8 +860,10 @@ PathRender buildPathRender(const Registry& state, const SourceState& sourceState
     render.unsupported = nullptr;
     render.filtered = false;
     render.filterSpectrum.reset();
+    render.ambTarget.fill(0.0f);
+    render.panTarget.fill(0.0f);
+    render.weightTarget = 0.0f;
     if (updated.gain <= 0.0f || data.pointCount == 0 || (data.flags & PathInvalid) != 0) {
-        render.target = {};
         return render;
     }
     render.active = true;
@@ -822,7 +922,11 @@ PathRender buildPathRender(const Registry& state, const SourceState& sourceState
     if (norm > 0.0f) {
         for (auto& component : v) component /= norm;
     }
-    render.target = {gain, -v[0] * gain, v[1] * gain, v[2] * gain};
+    render.weightTarget = gain;
+    Dsp::ambisonicCoefficients(v, render.ambTarget.data());
+    for (auto& coefficient : render.ambTarget) coefficient *= gain;
+    Dsp::panCoefficients(v, render.panTarget.data());
+    for (auto& coefficient : render.panTarget) coefficient *= gain;
     return render;
 }
 
@@ -1260,6 +1364,13 @@ std::int32_t APS5_VABI sceAudioPropagationSourceCreate(AudioPropagationHandle sy
     created.pathHandles.resize(capacity);
     created.paths.resize(capacity);
     created.pathRenders.resize(capacity);
+    std::array<float, 36> defaultAttrCoefficients{};
+    const float zeroDirection[3]{0.0f, 0.0f, 0.0f};
+    Dsp::ambisonicCoefficients(zeroDirection, defaultAttrCoefficients.data());
+    for (auto& pathRender : created.pathRenders) {
+        pathRender.attrOld = defaultAttrCoefficients;
+        pathRender.attrNew = defaultAttrCoefficients;
+    }
     std::uint32_t builtCount = 0;
     try {
         for (; builtCount < capacity; ++builtCount) {
@@ -1323,13 +1434,13 @@ std::int32_t APS5_VABI sceAudioPropagationSourceSetAttributes(AudioPropagationHa
                 if ((flags & 8u) == 0) {
                     result = ErrorInvalidArgument;
                 } else {
-                    validateId11Attribute(attribute, result);
+                    validateId11Attribute(attribute, result, static_cast<std::uint32_t>(sourceState.pathHandles.size()));
                 }
             } else if (attribute.id == 12) {
                 if ((flags & 16u) == 0) {
                     result = ErrorInvalidArgument;
                 } else {
-                    validateId12Attribute(attribute, result);
+                    validateId12Attribute(attribute, result, static_cast<std::uint32_t>(sourceState.pathHandles.size()));
                 }
             }
         }
@@ -1382,6 +1493,17 @@ std::int32_t APS5_VABI sceAudioPropagationSourceSetAttributes(AudioPropagationHa
                 } else {
                     sourceState.roomRelativeRays = value == 1;
                 }
+                continue;
+            }
+            if (attribute.id == 10) {
+                continue;
+            }
+            if (attribute.id == 11) {
+                applyId11Attribute(sourceState, attribute, result);
+                continue;
+            }
+            if (attribute.id == 12) {
+                applyId12Attribute(sourceState, attribute, result);
                 continue;
             }
             if (attribute.id != 4) continue;
@@ -1856,15 +1978,35 @@ std::int32_t APS5_VABI sceAudioPropagationSourceRender(AudioPropagationHandle sy
             if (!copyGuestOut(&(infos + index)->channelCount, std::uint32_t{0})) return ErrorNullPointer;
             return ErrorInvalidArgument;
         }
+        std::uint32_t renderChannels = 0;
+        bool interleaved = false;
+        bool writeEnabled = true;
+        switch (info.format) {
+        case 0: renderChannels = 4; break;
+        case 1: renderChannels = 9; break;
+        case 2: renderChannels = 16; break;
+        case 4: renderChannels = 8; interleaved = true; break;
+        case 5: renderChannels = 8; interleaved = true; break;
+        case 6: renderChannels = 25; break;
+        case 7: renderChannels = 36; break;
+        case 8: renderChannels = info.channelCount; interleaved = true; writeEnabled = (configuration.flags & 8u) != 0; break;
+        case 9: renderChannels = info.channelCount; writeEnabled = (configuration.flags & 8u) != 0; break;
+        default: break;
+        }
+        const auto hasNonZero = [](const auto& values) {
+            for (const float value : values) {
+                if (value != 0.0f) return true;
+            }
+            return false;
+        };
         bool anyActive = false;
         for (const auto& path : sourceState.pathRenders) {
             if (path.active && path.unsupported) throw std::runtime_error(std::string(__func__) + ": rendering " + path.unsupported + " is not measured");
-            if (path.active || path.applied != std::array<float, 4>{}) anyActive = true;
-        }
-        if (anyActive) {
-            if (info.format != 0) throw std::runtime_error(std::string(__func__) + ": render format " + std::to_string(info.format) + " with audio paths is not measured");
-            if (configuration.frameSamples != 1024) throw std::runtime_error(std::string(__func__) + ": audio path rendering with " + std::to_string(configuration.frameSamples) + "-sample frames is not measured");
-            if (sourceState.render.hasPending && sourceState.render.pendingType > 1) throw std::runtime_error(std::string(__func__) + ": PCM type " + std::to_string(sourceState.render.pendingType) + " is not measured");
+            if (path.active || path.weightApplied != 0.0f || path.weightTarget != 0.0f ||
+                hasNonZero(path.ambApplied) || hasNonZero(path.ambTarget) ||
+                hasNonZero(path.panApplied) || hasNonZero(path.panTarget)) {
+                anyActive = true;
+            }
         }
         const std::uint64_t start = source.written;
         const std::size_t ringStart = static_cast<std::size_t>(start & (HistorySize - 1));
@@ -1887,20 +2029,59 @@ std::int32_t APS5_VABI sceAudioPropagationSourceRender(AudioPropagationHandle sy
             if (firstPart < frame) std::memset(source.history.data(), 0, (frame - firstPart) * sizeof(float));
         }
         source.written += frame;
-        if (anyActive) {
-            const std::size_t mixBytes = static_cast<std::size_t>(frame) * 4 * sizeof(float);
+        if (anyActive && writeEnabled && renderChannels != 0) {
+            const std::size_t mixBytes = static_cast<std::size_t>(frame) * renderChannels * sizeof(float);
             {
                 const int savedErrno = errno;
                 const bool read = GuestCopyIn_nid_no_patch(scratch.mix.data(), info.output, mixBytes);
                 errno = savedErrno;
                 require(read, __func__);
             }
+            const bool useAttr11 = (configuration.flags & 8u) != 0;
             for (auto& path : sourceState.pathRenders) {
-                const auto from = path.applied;
-                const auto to = path.active ? path.target : std::array<float, 4>{};
-                if (from == std::array<float, 4>{} && to == std::array<float, 4>{}) continue;
-                Dsp::renderPath(source.history, start, frame, path.delay, path.filtered, path.absorption, path.filterSpectrum.get(), from, to, scratch);
-                path.applied = to;
+                if (!path.active && path.weightApplied == 0.0f && path.weightTarget == 0.0f &&
+                    !hasNonZero(path.ambApplied) && !hasNonZero(path.panApplied)) {
+                    continue;
+                }
+                std::array<float, 36> from{};
+                std::array<float, 36> to{};
+                if (useAttr11) {
+                    for (std::uint32_t channel = 0; channel < renderChannels; ++channel) {
+                        from[channel] = path.weightApplied * path.attrOld[channel];
+                        to[channel] = path.weightTarget * path.attrNew[channel];
+                    }
+                } else if (info.format == 4 || info.format == 5) {
+                    static constexpr std::array<std::uint32_t, 8> panOrder4{0, 1, 2, 3, 4, 5, 6, 7};
+                    static constexpr std::array<std::uint32_t, 8> panOrder5{0, 1, 2, 3, 6, 7, 4, 5};
+                    const auto& order = info.format == 5 ? panOrder5 : panOrder4;
+                    for (std::uint32_t channel = 0; channel < 8; ++channel) {
+                        from[channel] = path.panApplied[order[channel]];
+                        to[channel] = path.active ? path.panTarget[order[channel]] : 0.0f;
+                    }
+                } else {
+                    for (std::uint32_t channel = 0; channel < renderChannels; ++channel) {
+                        from[channel] = path.ambApplied[channel];
+                        to[channel] = path.active ? path.ambTarget[channel] : 0.0f;
+                    }
+                }
+                const bool fromZero = !hasNonZero(from);
+                const bool toZero = !hasNonZero(to);
+                if (!useAttr11 && fromZero && toZero && !path.active) {
+                    continue;
+                }
+                Dsp::producePathSamples(source.history, start, frame, path.delay, path.filtered, path.absorption, path.filterSpectrum.get(), scratch, scratch.samples.data());
+                if ((configuration.flags & 16u) != 0) {
+                    Dsp::applyPathFilter(path.pathFilter, scratch.samples.data(), frame);
+                }
+                if (!fromZero || !toZero) {
+                    Dsp::mixPathSamples(scratch.samples.data(), frame, renderChannels, from.data(), to.data(), interleaved, scratch.mix.data());
+                }
+                if (useAttr11) {
+                    path.attrOld = path.attrNew;
+                }
+                path.ambApplied = path.ambTarget;
+                path.panApplied = path.panTarget;
+                path.weightApplied = path.weightTarget;
             }
             {
                 const int savedErrno = errno;
