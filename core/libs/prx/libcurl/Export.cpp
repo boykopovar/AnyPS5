@@ -1598,6 +1598,7 @@ std::int32_t APS5_VABI curl_global_init_nid_postfix(long long flags) {
 }
 
 CURL* APS5_VABI curl_easy_duphandle_nid_postfix(CURL* handle) {
+    if (!handle) return nullptr;
     auto source = FindEasy(handle);
     if (!source) throw std::invalid_argument("curl_easy_duphandle: unknown easy handle");
     auto* easy = ::curl_easy_duphandle(handle);
@@ -1607,15 +1608,16 @@ CURL* APS5_VABI curl_easy_duphandle_nid_postfix(CURL* handle) {
     std::uint64_t epoch = 0;
     try {
         context = std::make_shared<EasyContext>(*source);
+        CopyEasyMime(handle, easy);
         std::lock_guard lock(contextMutex);
         easies.insert_or_assign(easy, context);
         epoch = easyEpoch.load(std::memory_order_relaxed);
     } catch (const std::bad_alloc&) {
+        ForgetEasyMime(easy);
         ::curl_easy_cleanup(easy);
         return nullptr;
     }
     CacheEasy(easy, context.get(), epoch);
-    CopyEasyMime(handle, easy);
     RebindEasy(easy, context.get());
     return easy;
 }
