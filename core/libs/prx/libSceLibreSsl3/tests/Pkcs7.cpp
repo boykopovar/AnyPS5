@@ -31,7 +31,7 @@ constexpr std::size_t NoFailure = std::numeric_limits<std::size_t>::max();
 std::size_t allocationsUntilFailure = NoFailure;
 std::size_t pkcsSizedAllocations = 0;
 std::size_t throwOnPkcsSizedAllocation = NoFailure;
-bool throwOnNextReallocation = false;
+bool throwOnRecipientStackGrowth = false;
 
 bool AllocationFails() {
     if (allocationsUntilFailure == NoFailure) return false;
@@ -86,11 +86,12 @@ void* APS5_VABI Callocate_nid_no_patch(std::size_t count, std::size_t size) {
 }
 
 void* APS5_VABI Reallocate_nid_no_patch(void* pointer, std::size_t size) {
-    if (!pointer) return Allocate_nid_no_patch(size);
-    if (throwOnNextReallocation) {
-        throwOnNextReallocation = false;
-        throw std::runtime_error("injected stack reallocation failure");
+    // Growing from four to eight entries allocates a new array before freeing the old one.
+    if (throwOnRecipientStackGrowth && !pointer && size == 8 * sizeof(char*)) {
+        throwOnRecipientStackGrowth = false;
+        throw std::runtime_error("injected recipient stack growth failure");
     }
+    if (!pointer) return Allocate_nid_no_patch(size);
     if (AllocationFails()) return nullptr;
     if (allocations.erase(pointer) == 0) std::abort();
     void* result = std::realloc(pointer, size ? size : 1);
@@ -2104,9 +2105,9 @@ void TestExceptionOwnership() {
         Wrap(0x31, Concat({validRecipient, validRecipient, validRecipient, validRecipient})),
         envFields[2].encoded,
     })));
-    throwOnNextReallocation = true;
+    throwOnRecipientStackGrowth = true;
     RequireThrowsRuntime([&] { Decode(fourRecipients); });
-    Require(!throwOnNextReallocation);
+    Require(!throwOnRecipientStackGrowth);
     Require(allocations.empty());
 }
 

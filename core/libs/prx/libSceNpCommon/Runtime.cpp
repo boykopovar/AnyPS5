@@ -273,10 +273,6 @@ std::uint32_t SystemVersion() {
     return version.version;
 }
 
-int BcdPair(std::uint32_t value, int shift) {
-    return static_cast<int>((value >> (shift + 4)) & 0xF) * 10 + static_cast<int>((value >> shift) & 0xF);
-}
-
 constexpr int NP_ERROR_OUT_OF_MEMORY = static_cast<int>(0x80550005);
 constexpr int NP_ERROR_NULL_OBJECT = static_cast<int>(0x80558005);
 constexpr int NP_ERROR_HEAP_CREATE = static_cast<int>(0x8055800A);
@@ -673,8 +669,6 @@ constexpr int NP_ERROR_EVENT_FLAG_BUSY = static_cast<int>(0x8055800C);
 constexpr int NP_ERROR_CANCELED = static_cast<int>(0x80558010);
 constexpr int NP_ERROR_SEMA_BUSY = static_cast<int>(0x8055800D);
 constexpr int NP_ERROR_MUTEX_BUSY = static_cast<int>(0x8055800F);
-constexpr std::uint32_t NP_MUTEX_FLAG_RECURSIVE = 1;
-constexpr int PTHREAD_MUTEX_TYPE_RECURSIVE = 2;
 constexpr std::uint32_t NP_SEMA_FLAG_PRIORITY = 1;
 constexpr std::uint32_t KERNEL_SEMA_ATTR_FIFO = 1;
 constexpr std::uint32_t KERNEL_SEMA_ATTR_PRIORITY_SHIFT = 8;
@@ -698,17 +692,6 @@ bool ClearGuestBytes(void* destination, std::size_t size) {
 
 int NpBusyResult(int result, int busy) {
     return result == KERNEL_ERROR_EBUSY ? busy : NpResult(result);
-}
-
-int InitMutex(PthreadMutex* mutex, const char* name, std::uint32_t flags) {
-    PthreadMutexattr attr {};
-    int result = scePthreadMutexattrInit(&attr);
-    if (result < 0) return result;
-    if ((flags & NP_MUTEX_FLAG_RECURSIVE) != 0) result = scePthreadMutexattrSettype(&attr, PTHREAD_MUTEX_TYPE_RECURSIVE);
-    if (result >= 0) result = scePthreadMutexInit(mutex, &attr, name);
-    scePthreadMutexattrDestroy(&attr);
-
-    return NpResult(result);
 }
 
 int InitCond(PthreadCond* cond, const char* name) {
