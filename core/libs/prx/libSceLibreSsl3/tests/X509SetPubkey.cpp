@@ -4,6 +4,7 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include <array>
 #include <cstddef>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <source_location>
@@ -15,8 +16,11 @@ void Require(bool condition, std::source_location location = std::source_locatio
     std::fprintf(stderr, "LibreSSL3 X509_set_pubkey check failed at line %u\n", location.line());
     std::abort();
 }
-struct CertInfo { void* version; void* serial; void* signature; void* issuer; LibreSsl3X509Validity* validity; void* subject; LibreSsl3X509Pubkey* key; };
+struct CertInfo { void* version; void* serial; void* signature; void* issuer; LibreSsl3X509Validity* validity; void* subject; LibreSsl3X509Pubkey* key;
+    void* issuerUid; void* subjectUid; const void* extensions; const unsigned char* encoded; std::int64_t encodedLength; std::int32_t modified; std::int32_t padding; };
 static_assert(offsetof(CertInfo, key) == 48);
+static_assert(offsetof(CertInfo, modified) == offsetof(LibreSsl3X509CertInfo, encModified));
+static_assert(sizeof(CertInfo) == sizeof(LibreSsl3X509CertInfo));
 void* APS5_VABI Allocate_nid_no_patch(std::size_t size) { return std::malloc(size); }
 void APS5_VABI Free_nid_no_patch(void* pointer) { std::free(pointer); }
 void* APS5_VABI Callocate_nid_no_patch(std::size_t count, std::size_t size) { return std::calloc(count, size); }
@@ -37,7 +41,9 @@ int main() {
     CertInfo info{};
     LibreSsl3X509 certificate{};
     certificate.certInfo = reinterpret_cast<LibreSsl3X509CertInfo*>(&info);
+    Require(info.modified == 0);
     Require(X509_set_pubkey_nid_postfix(&certificate, &pkey) == 1);
+    Require(info.modified == 1);
     Require(info.key != nullptr && info.key->pkey == &pkey);
     Require(pkey.references == 2);
     LibreSsl3X509Pubkey* first = info.key;
@@ -47,7 +53,9 @@ int main() {
     Require(info.key != nullptr && info.key->pkey == &replacement);
     Require(replacement.references == 2);
     if (info.key != first) free_nid_postfix(first);
+    info.modified = 0;
     Require(X509_set_pubkey_nid_postfix(&certificate, nullptr) == 0);
+    Require(info.modified == 1);
     Require(X509_set_pubkey_nid_postfix(nullptr, &pkey) == 0);
     free_nid_postfix(info.key);
     certificate.certInfo = nullptr;

@@ -86,7 +86,22 @@ static void RawLog(const char* format, ...) {
     RawWrite(buffer, static_cast<std::size_t>(length));
 }
 
+#ifdef __APPLE__
+static const char* HostCaughtWhat() {
+    try {
+        if (const auto current = std::current_exception()) std::rethrow_exception(current);
+    } catch (const std::exception& exception) {
+        return exception.what();
+    } catch (...) {
+    }
+    return nullptr;
+}
+#endif
+
 const char* CaughtWhat(const char** typeName) {
+#ifdef __APPLE__
+    if (!globals.caught) return HostCaughtWhat();
+#endif
     if (!globals.caught || !Native(globals.caught->unwind.exception_class)) return nullptr;
     Header* primary = Primary(globals.caught);
     if (typeName != nullptr) *typeName = primary->type ? primary->type->name() : nullptr;
@@ -133,6 +148,24 @@ inline std::atomic<void(*)()> terminateHandler {DefaultTerminate};
     std::abort();
 }
 [[noreturn]] void Terminate() { InvokeTerminate(terminateHandler.load(std::memory_order_acquire)); }
+
+#ifdef __APPLE__
+static void (*hostTerminate)() = nullptr;
+
+[[noreturn]] static void TerminateFromHost() {
+    const auto handler = terminateHandler.load(std::memory_order_acquire);
+    if (handler == DefaultTerminate && !globals.caught && hostTerminate != nullptr) {
+        LibcRunReportTerminate_nid_no_patch(CaughtWhat(nullptr));
+        hostTerminate();
+    }
+    InvokeTerminate(handler);
+}
+
+[[maybe_unused]] static const bool hostTerminateInstalled = [] {
+    hostTerminate = std::set_terminate(TerminateFromHost);
+    return true;
+}();
+#endif
 
 _Unwind_Exception* UnwindOf(Header* header) {
     return Native(header->unwind.exception_class) ? &header->unwind : reinterpret_cast<_Unwind_Exception*>(header->landing);
@@ -610,9 +643,6 @@ int APS5_VABI _ZSt19uncaught_exceptionsv_nid_postfix() { return static_cast<int>
 [[noreturn]] void APS5_VABI _ZSt9terminatev_nid_postfix() { LibcException::Terminate(); }
 
 LibcTerminateHandler APS5_VABI _ZSt13set_terminatePFvvE_nid_postfix(LibcTerminateHandler handler) {
-#ifdef __APPLE__
-    std::set_terminate(handler ? handler : std::abort);
-#endif
     return LibcException::terminateHandler.exchange(handler ? handler : std::abort);
 }
 LibcTerminateHandler APS5_VABI _ZSt13get_terminatev_nid_postfix() { return LibcException::terminateHandler.load(); }

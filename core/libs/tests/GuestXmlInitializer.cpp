@@ -8,6 +8,7 @@
 #include <cstring>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -156,6 +157,7 @@ struct NamedAllocator {
     std::string log;
     std::size_t failAt = 0;
     std::size_t allocations = 0;
+    void* reuse = nullptr;
 };
 
 void* APS5_VABI NamedAllocate(XmlMemAllocator* self, std::size_t size, void* userData) {
@@ -164,7 +166,7 @@ void* APS5_VABI NamedAllocate(XmlMemAllocator* self, std::size_t size, void* use
     ++allocator->allocations;
     allocator->log += std::string(1, allocator->name) + "a" + std::to_string(size) + " ";
     if (allocator->allocations == allocator->failAt) return nullptr;
-    void* block = std::malloc(size);
+    void* block = allocator->reuse != nullptr ? std::exchange(allocator->reuse, nullptr) : std::malloc(size);
     std::memset(block, 0xcd, size);
     allocator->blocks.push_back(block);
     return block;
@@ -307,6 +309,30 @@ void TestPreservedWrapperRelease() {
             "no block of the failed initializers or the released engine remains live");
     Require(shared.blocks[3] != nullptr && shared.blocks[4] != nullptr, "the successful initializer keeps its own block and wrapper");
     for (void* block : shared.blocks) {
+        if (block != nullptr) std::free(block);
+    }
+}
+
+void TestReusedImplementationAddress() {
+    NamedAllocator first{{&g_namedVtable}, 'A', reinterpret_cast<void*>(0x1234)};
+    NamedAllocator second{{&g_namedVtable}, 'B', reinterpret_cast<void*>(0x5678)};
+    const XmlInitParameter firstParameter{&first.base, first.userData, {0x10000, 0x7777}};
+    const XmlInitParameter secondParameter{&second.base, second.userData, {0x10000, 0x7777}};
+    XmlHandle a{nullptr};
+    XmlHandle b{nullptr};
+    first.failAt = 3;
+    Require(Initialize(&a, &firstParameter) == static_cast<int>(0x80851000) && a.impl != nullptr, "the failed handle stays set");
+    Require(first.blocks.size() == 2 && first.blocks[0] == a.impl, "the failed handle holds its block and wrapper");
+    second.reuse = a.impl;
+    first.blocks[0] = nullptr;
+    a.impl = nullptr;
+    first.log.clear();
+    second.failAt = 2;
+    Require(Initialize(&b, &secondParameter) == static_cast<int>(0x80850001) && b.impl == nullptr, "the initializer on the reused block fails at its wrapper");
+    Require(second.log == "Ba32 Ba16 Bf0 ", "the initializer on the reused block frees only its own block");
+    Require(first.log.empty() && first.blocks[1] != nullptr, "the abandoned handle's wrapper is not freed through another allocator");
+    Require(second.blocks.size() == 1 && second.blocks[0] == nullptr, "the initializer on the reused block left no live block");
+    for (void* block : first.blocks) {
         if (block != nullptr) std::free(block);
     }
 }
@@ -546,6 +572,7 @@ void TestSaxSplitUtf8Bom() {
 }
 
 int main() {
+    TestReusedImplementationAddress();
     TestPreservedWrapperRelease();
     TestWrapperOwnership();
     TestMemAllocatorBase();
