@@ -143,6 +143,13 @@ thread_local const char* flushReason = nullptr;
 // (units taken from an alias image on the device); set by the constructor and Refresh around
 // upload() and borrowUnits().
 thread_local const char* uploadReason = "first";
+struct ComposedSeed {
+    std::uint64_t address = 0;
+    std::uint64_t bytes = 0;
+    std::shared_ptr<Buffer> staging;
+};
+thread_local ComposedSeed composedSeed;
+std::atomic<std::uint64_t> composedCreations{0};
 // Block-unit traffic, per 10 s like the rest of the [storage] line: partial uploads and write-backs
 // (count and bytes), write-backs that stored nothing (every selected block CPU-written), partial
 // selections widened to every pending unit (the hysteresis in writeBack), units dropped as dead
@@ -4216,7 +4223,13 @@ void StorageTexture::upload(const std::vector<bool>* layers) {
         return;
     }
     std::vector<ImportSegment> segments;
-    if (uploadedKeys == DccKeys::Uncompressed) {
+    std::optional<HostImport> composedImport;
+    if (composedSeed.staging != nullptr && composedSeed.address == descriptor.baseAddress && composedSeed.bytes == guestBytes && layers == nullptr && version == 0 && uploadedKeys == DccKeys::Uncompressed) {
+        composedImport = HostImport{descriptor.baseAddress, guestBytes, composedSeed.staging->Handle(), VK_NULL_HANDLE, 0};
+        segments.push_back({&*composedImport, descriptor.baseAddress, descriptor.baseAddress + guestBytes});
+        composedSeed = {};
+        composedCreations.fetch_add(1, std::memory_order_relaxed);
+    } else if (uploadedKeys == DccKeys::Uncompressed) {
         if (const auto* whole = HostImportFor(context, descriptor.baseAddress, static_cast<std::size_t>(guestBytes))) segments.push_back({whole, descriptor.baseAddress, descriptor.baseAddress + guestBytes});
         else if (blockUnits) segments = importSegments();
     }
@@ -4234,7 +4247,7 @@ void StorageTexture::upload(const std::vector<bool>* layers) {
         // A whole-surface upload of a block-unit image goes through the windows too when a unit
         // shadow holds part of the surface (the detile then reads the slabs; a new image has no
         // layout yet); a partial one always does.
-        if (blockUnits && (segments.size() > 1 || layers != nullptr || AnyShadowedOverlaps(descriptor.baseAddress, static_cast<std::size_t>(guestBytes)))) {
+        if (!composedImport && blockUnits && (segments.size() > 1 || layers != nullptr || AnyShadowedOverlaps(descriptor.baseAddress, static_cast<std::size_t>(guestBytes)))) {
             std::vector<std::pair<std::uint64_t, std::uint64_t>> runs;
             if (layers != nullptr) {
                 for (std::uint32_t unit = 0; unit < trackedLayers; ++unit) {
@@ -5457,7 +5470,7 @@ std::optional<std::vector<std::shared_ptr<StorageTexture>>> StorageTexture::Pend
 }
 
 std::shared_ptr<Buffer> StorageTexture::ComposeGuestBytes(const Context& context, Recorder& recorder, std::uint64_t address, std::size_t bytes, std::span<const std::shared_ptr<StorageTexture>> images) {
-    auto staging = std::make_shared<Buffer>(context, bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+    auto staging = std::make_shared<Buffer>(context, bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
     GuestMemory::ReadCommittedUnsynced(address, staging->Bytes());
     GuestMemory::CollectWrites(address, bytes);
     for (const auto& image : images) image->recordPendingInto(recorder, address, address + bytes, staging->Handle());
@@ -8885,13 +8898,57 @@ StorageTexture::CreationHandOver::~CreationHandOver() {
     if (detached != nullptr) detached->Flush();
 }
 
+std::uint64_t StorageTexture::ComposedCreations() {
+    return composedCreations.load(std::memory_order_relaxed);
+}
+
+std::optional<StorageTexture::CreationHandOver> StorageTexture::composedCreation(const Context& context, const GuestTextureResource& descriptor, std::uint64_t guestBytes, const std::shared_ptr<StorageTexture>& detached) {
+    static const bool enabled = std::getenv("APS5_NO_GPU_CONVERTED_SAMPLING") == nullptr;
+    if (!enabled || descriptor.dccAddress != 0 || guestBytes == 0) return std::nullopt;
+    auto* recorder = Recorder::Active();
+    const auto bytes = static_cast<std::size_t>(guestBytes);
+    if (recorder == nullptr || !recorder->Recording() || !GuestMemory::GpuMutex().HeldByThisThread() || Recorder::InCompletion()) return std::nullopt;
+    if (recorder->HasQueuedStores() && recorder->QueuedStoreOverlaps(descriptor.baseAddress, bytes)) return std::nullopt;
+    const auto geometry = DescribeSurface(descriptor);
+    if (geometry.guestBytes != guestBytes || !StorageBlockUnits(descriptor, geometry)) return std::nullopt;
+    CompletePendingCpuWrites(context, descriptor.baseAddress, bytes);
+    if (!GuestMemory::Watched(descriptor.baseAddress, bytes) || AnyShadowedOverlaps(descriptor.baseAddress, bytes)) return std::nullopt;
+    auto images = PendingImagesOver(context, descriptor.baseAddress, bytes);
+    if (!images || images->empty()) return std::nullopt;
+    if (detached != nullptr && detached->Dirty() && std::find(images->begin(), images->end(), detached) == images->end()) return std::nullopt;
+    const auto begin = descriptor.baseAddress;
+    const auto end = descriptor.baseAddress + guestBytes;
+    for (const auto& other : *images) {
+        if (!other->blockUnits || other->storesWhole()) return std::nullopt;
+        for (std::uint32_t unit = 0; unit < other->trackedLayers; ++unit) {
+            if (!other->layerPending[unit]) continue;
+            const auto from = other->layerBegin(unit);
+            const auto to = from + other->layerBytes(unit);
+            if (to <= begin || from >= end) continue;
+            if (from < begin || to > end || other->layerBytes(unit) != 65536) return std::nullopt;
+        }
+    }
+    CreationHandOver handOver;
+    handOver.composed = true;
+    composedSeed = {descriptor.baseAddress, guestBytes, ComposeGuestBytes(context, *recorder, descriptor.baseAddress, bytes, *images)};
+    handOver.sources = std::move(*images);
+    handOver.detached = detached;
+    handOver.handed = true;
+    return handOver;
+}
+
 std::uint64_t StorageTexture::CreationHandOvers() {
     return creationHandOvers.load(std::memory_order_relaxed);
 }
 
 StorageTexture::CreationHandOver StorageTexture::PrepareCreation(const Context& context, const GuestTextureResource& descriptor, std::uint64_t guestBytes, std::shared_ptr<StorageTexture> detached, bool& flushed) {
+    composedSeed = {};
     CreationHandOver handOver;
     const auto storeFirst = [&] {
+        if (auto composed = composedCreation(context, descriptor, guestBytes, detached)) {
+            detached = nullptr;
+            return std::move(*composed);
+        }
         const bool dirty = detached != nullptr && detached->Dirty();
         if (detached != nullptr) detached->Flush();
         flushed = FlushPending(descriptor.baseAddress, static_cast<std::size_t>(guestBytes), nullptr, "storage image creation", PublishScope::None) || dirty;
@@ -8936,7 +8993,14 @@ StorageTexture::CreationHandOver StorageTexture::PrepareCreation(const Context& 
 
 void StorageTexture::AdoptHandOver(CreationHandOver handOver) {
     if (!handOver.handed) return;
-    if (!blockUnits || trackedLayerBytes != 65536 || uploadedKeys != handOver.keys || anyLayerPending()) {
+    const bool seedUnused = handOver.composed && composedSeed.staging != nullptr;
+    if (seedUnused) composedSeed = {};
+    if (seedUnused || !blockUnits || trackedLayerBytes != 65536 || uploadedKeys != handOver.keys || anyLayerPending()) {
+        if (seedUnused) {
+            FlushPending(descriptor.baseAddress, static_cast<std::size_t>(guestBytes), this, "storage image creation", PublishScope::None);
+            Refresh();
+            return;
+        }
         FlushPending(descriptor.baseAddress, static_cast<std::size_t>(guestBytes), this, "storage image creation", PublishScope::None);
         if (handOver.detached != nullptr) handOver.detached->Flush();
         if (uploadedKeys != handOver.keys) Refresh();
@@ -8959,7 +9023,7 @@ void StorageTexture::AdoptHandOver(CreationHandOver handOver) {
         adoptedSources.push_back(std::move(handOver.detached));
         for (auto& source : inherited) adoptedSources.push_back(std::move(source));
     }
-    creationHandOvers.fetch_add(1, std::memory_order_relaxed);
+    if (!handOver.composed) creationHandOvers.fetch_add(1, std::memory_order_relaxed);
 }
 
 std::shared_ptr<StorageTexture> StorageTexture::pendingAlias(std::uint32_t* layerShift) const {

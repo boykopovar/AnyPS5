@@ -1354,6 +1354,38 @@ void gpuConvertedSamplingTests(const Device& device) {
         Require(storage->FillClear(second, AgcDriver::Graphics::StorageTexture::WholeImage, refusal), std::string(item.name) + ": the storage image could not be filled again");
         const auto rewritten = AgcDriver::Graphics::CachedSampledTexture(context, sampledDescriptor);
         Require(rewritten != reference && storage->AnyLayerPending(), std::string(item.name) + ": a lookup after a new GPU write reused the old texture or stored the results back");
+        if (item.sampledFormat == Format8888) {
+            const std::uint32_t creationSide = item.storageSide;
+            const std::size_t creationBytes = std::size_t{creationSide} * creationSide * 4u;
+            const auto creationResource = AgcDriver::Graphics::DecodeTextureResource(GuestDescriptor(address, creationSide, Format8888));
+            const std::vector<std::byte> guestBefore(reinterpret_cast<const std::byte*>(address), reinterpret_cast<const std::byte*>(address) + creationBytes);
+            const auto composedBefore = AgcDriver::Graphics::StorageTexture::ComposedCreations();
+            bool flushed = false;
+            auto handOver = AgcDriver::Graphics::StorageTexture::PrepareCreation(context, creationResource, creationBytes, nullptr, flushed);
+            Require(!flushed, std::string(item.name) + ": storage image creation stored the pending results back");
+            const auto created = AgcDriver::Graphics::StorageTexture::Create(context, detiler, creationResource, 0);
+            created->AdoptHandOver(std::move(handOver));
+            Require(AgcDriver::Graphics::StorageTexture::ComposedCreations() == composedBefore + 1u, std::string(item.name) + ": the storage image was not created from the bytes composed on the GPU");
+            Require(storage->AnyLayerPending(), std::string(item.name) + ": storage image creation took the pending results off the image that wrote them");
+            Require(std::memcmp(guestBefore.data(), reinterpret_cast<const void*>(address), guestBefore.size()) == 0, std::string(item.name) + ": storage image creation wrote guest memory");
+            const auto readImage = [&](const AgcDriver::Graphics::StorageTexture& image) {
+                AgcDriver::Graphics::Buffer readback(context, creationBytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+                const auto commands = recorder.Commands();
+                AgcDriver::Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+                VkBufferImageCopy copy{};
+                copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                copy.imageExtent = {creationSide, creationSide, 1};
+                context.Function<PFN_vkCmdCopyImageToBuffer>("vkCmdCopyImageToBuffer")(commands, image.Image(), VK_IMAGE_LAYOUT_GENERAL, readback.Handle(), 1, &copy);
+                AgcDriver::Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT);
+                recorder.Sync();
+                readback.Invalidate();
+                return std::vector<std::byte>(readback.Bytes().begin(), readback.Bytes().end());
+            };
+            const auto composedTexels = readImage(*created);
+            Require(AgcDriver::Graphics::StorageTexture::FlushPending(address, creationBytes, nullptr, "composed creation test reference"), std::string(item.name) + ": the reference store-back found nothing pending");
+            const auto referenceImage = AgcDriver::Graphics::StorageTexture::Create(context, detiler, creationResource, 0);
+            Require(composedTexels == readImage(*referenceImage), std::string(item.name) + ": the storage image created from the composed bytes differs from one uploaded after the store-back");
+        }
         recorder.Sync();
         gpu.unlock();
         AgcDriver::Graphics::ClearCachedTextures(context.device);
