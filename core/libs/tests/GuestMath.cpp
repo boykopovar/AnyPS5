@@ -60,6 +60,15 @@ static void Require(bool value, std::source_location location = std::source_loca
     std::fprintf(stderr, "%s:%u: requirement failed\n", location.file_name(), location.line());
     std::abort();
 }
+template <typename TAction>
+static bool GuestFaults(TAction action) {
+    try {
+        action();
+    } catch (const std::runtime_error& error) {
+        return std::strstr(error.what(), "called with an input the console module faults on") != nullptr;
+    }
+    return false;
+}
 constexpr int StandardExceptions = FE_INVALID | FE_DIVBYZERO | FE_OVERFLOW | FE_UNDERFLOW | FE_INEXACT;
 
 static void CheckLdexpSpecialValues() {
@@ -2879,6 +2888,9 @@ static void CheckIntegerConversions() {
     }
     const auto extreme = ldiv_nid_postfix(INT64_MIN, 2);
     Require(extreme.quot == INT64_MIN / 2 && extreme.rem == 0);
+    Require(GuestFaults([] { static_cast<void>(lldiv_nid_postfix(INT64_MIN, -1)); }));
+    Require(GuestFaults([] { static_cast<void>(ldiv_nid_postfix(INT64_MIN, -1)); }));
+    Require(GuestFaults([] { static_cast<void>(imaxdiv_nid_postfix(INT64_MIN, -1)); }));
     struct SignedCase {
         const char* text;
         int base;
@@ -6222,6 +6234,7 @@ int main() {
     Require(negativeDenominator.quot == -3 && negativeDenominator.rem == 1);
     const auto minimum = div_nid_postfix(std::numeric_limits<int>::min(), 10);
     Require(minimum.quot == -214748364 && minimum.rem == -8);
+    Require(GuestFaults([] { static_cast<void>(div_nid_postfix(std::numeric_limits<int>::min(), -1)); }));
     CheckPowfSpecialValue();
     CheckPowfUnderflowFlag();
     Require(abs_nid_postfix(0) == 0);
