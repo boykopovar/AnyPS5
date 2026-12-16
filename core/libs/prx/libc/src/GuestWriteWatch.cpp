@@ -2437,7 +2437,9 @@ public:
         if (end <= begin || !Available()) return 0;
         const auto first = pageStart(begin);
         const auto last = pageEnd(end);
-        if (!GuestArena::GuestArenaContains_nid_postfix(reinterpret_cast<const void*>(first), last - first) || GuestArena::WindowsMappings::Get().ProtectsItself(first, last - first)) return 0;
+        if (!GuestArena::GuestArenaContains_nid_postfix(reinterpret_cast<const void*>(first), last - first)) return 0;
+        if (GuestArena::WindowsMappings::Get().ProtectsItself(first, last - first))
+            return GuestArena::WindowsMappings::Get().ArmNotice(first, last - first) ? (last - first) / PageBytes : 0;
         std::size_t armed = 0;
         _everArmed.store(true, std::memory_order_release);
         const std::lock_guard lock(_lock);
