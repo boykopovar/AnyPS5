@@ -34,17 +34,17 @@ void RequireEqual(auto wrapper, auto callee, unsigned line) {
 
 template <typename Wrapper, typename Callee, typename... Args>
 void RequireSameOutcome(Wrapper wrapper, Callee callee, unsigned line, Args&&... args) {
-    int wrapper_result = 0;
-    int callee_result = 0;
+    std::int64_t wrapper_result = 0;
+    std::int64_t callee_result = 0;
     bool wrapper_threw = false;
     bool callee_threw = false;
     try {
-        wrapper_result = static_cast<int>(wrapper(std::forward<Args>(args)...));
+        wrapper_result = static_cast<std::int64_t>(wrapper(std::forward<Args>(args)...));
     } catch (const std::exception&) {
         wrapper_threw = true;
     }
     try {
-        callee_result = static_cast<int>(callee(std::forward<Args>(args)...));
+        callee_result = static_cast<std::int64_t>(callee(std::forward<Args>(args)...));
     } catch (const std::exception&) {
         callee_threw = true;
     }
