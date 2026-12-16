@@ -311,7 +311,7 @@ int APS5_VABI FT_Open_Face_nid_postfix(GuestLibrary* library, const GuestOpenArg
     args = &guestArgs;
     if ((args->flags & FT_OPEN_MEMORY) && (args->flags & FT_OPEN_PATHNAME)) return FT_Err_Invalid_Argument;
     if (args->flags & FT_OPEN_DRIVER) {
-        throw std::runtime_error("FT_Open_Face: opening with a driver is not implemented");
+        NotImplemented_nid_no_patch(__func__);
     }
     std::vector<FT_Parameter> parameters;
     if (args->flags & FT_OPEN_PARAMS) {
@@ -324,7 +324,7 @@ int APS5_VABI FT_Open_Face_nid_postfix(GuestLibrary* library, const GuestOpenArg
             const auto* entry = reinterpret_cast<const void*>(address + i * sizeof(GuestParameter));
             if (!CopyGuestIn(&parameter, entry, sizeof(parameter))) return FT_Err_Invalid_Argument;
             if (parameter.tag != FT_PARAM_TAG_IGNORE_TYPOGRAPHIC_FAMILY && parameter.tag != FT_PARAM_TAG_IGNORE_TYPOGRAPHIC_SUBFAMILY) {
-                throw std::runtime_error("FT_Open_Face: opening with this parameter tag is not implemented");
+                NotImplemented_nid_no_patch(__func__);
             }
             parameters.push_back({static_cast<FT_ULong>(parameter.tag), nullptr});
         }

@@ -1,6 +1,7 @@
 #include "FontFixture.hpp"
 #include "prx/libSceFreeType/include/Api.hpp"
 #include "prx/libSceFreeType/include/GuestObjects.hpp"
+#include "prx/libc/include/General.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 
 #include FT_PARAMETER_TAGS_H
@@ -51,6 +52,26 @@ static std::uint64_t APS5_VABI ReadStream(GuestStreamRec* stream, std::uint64_t 
 
 static void APS5_VABI CloseStream(GuestStreamRec*) {
     ++streamCloses;
+}
+
+static void CheckUnsupportedOpen(GuestLibrary& library, const std::vector<unsigned char>& font) {
+    GuestParameter parameter{FT_PARAM_TAG_IGNORE_SBIX, nullptr};
+    void* driver = FT_Get_Module_nid_postfix(&library, "truetype");
+    Require(driver);
+    const auto before = NotImplementedCalls_nid_no_patch();
+    for (const std::uint32_t flag : {FT_OPEN_DRIVER, FT_OPEN_PARAMS}) {
+        GuestOpenArgs args{FT_OPEN_MEMORY | flag, font.data(), static_cast<std::int64_t>(font.size()),
+                           nullptr, nullptr, driver, 1, &parameter};
+        GuestFaceRec* face = nullptr;
+        bool rejected = false;
+        try {
+            FT_Open_Face_nid_postfix(&library, &args, 0, &face);
+        } catch (const std::runtime_error&) {
+            rejected = true;
+        }
+        Require(rejected && !face);
+    }
+    Require(NotImplementedCalls_nid_no_patch() == before + 2);
 }
 
 static void CheckOpenParameters(GuestLibrary& library, FT_Library native) {
@@ -217,6 +238,7 @@ int main() {
     Require(FT_Done_Face_nid_postfix(masked) == 0 && FT_Done_Face(nativeMasked) == 0);
 
     CheckOpenParameters(library, native);
+    CheckUnsupportedOpen(library, font);
     Require(FT_Done_FreeType(library.host) == 0 && FT_Done_FreeType(native) == 0);
     std::filesystem::current_path(previous);
     std::filesystem::remove_all(root);
