@@ -1386,6 +1386,21 @@ void gpuConvertedSamplingTests(const Device& device) {
             const auto referenceImage = AgcDriver::Graphics::StorageTexture::Create(context, detiler, creationResource, 0);
             Require(composedTexels == readImage(*referenceImage), std::string(item.name) + ": the storage image created from the composed bytes differs from one uploaded after the store-back");
         }
+        if (item.sampledFormat == Format8888 && AgcDriver::Graphics::ExistingHostImportFor(context, address, item.sampledBytes) != nullptr) {
+            const std::array<std::uint32_t, 4> third{0x0a0b0c0du, 0x0a0b0c0du, 0x0a0b0c0du, 0x0a0b0c0du};
+            Require(storage->FillClear(third, AgcDriver::Graphics::StorageTexture::WholeImage, refusal), std::string(item.name) + ": the storage image could not be filled a third time");
+            static_cast<void>(AgcDriver::Graphics::StorageTexture::TakeOrderedSkipCounts());
+            const auto narrow = AgcDriver::Graphics::DecodeTextureResource(sampledDescriptor);
+            bool flushed = false;
+            auto handOver = AgcDriver::Graphics::StorageTexture::PrepareCreation(context, narrow, item.sampledBytes, nullptr, flushed);
+            const auto skips = AgcDriver::Graphics::StorageTexture::TakeOrderedSkipCounts();
+            Require(flushed && skips.flushes >= 1u, std::string(item.name) + ": a storage image over part of a pending unit did not record the store-back in GPU order");
+            const auto created = AgcDriver::Graphics::StorageTexture::Create(context, detiler, narrow, 0);
+            created->AdoptHandOver(std::move(handOver));
+            recorder.Sync();
+            const auto* words = reinterpret_cast<const std::uint32_t*>(address);
+            Require(std::all_of(words, words + item.sampledBytes / 4u, [&](std::uint32_t word) { return word == third[0]; }), std::string(item.name) + ": the store-back recorded in GPU order did not land in guest memory");
+        }
         recorder.Sync();
         gpu.unlock();
         AgcDriver::Graphics::ClearCachedTextures(context.device);

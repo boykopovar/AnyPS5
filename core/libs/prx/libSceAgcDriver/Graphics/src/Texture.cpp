@@ -7363,11 +7363,12 @@ bool StorageTexture::AnyPendingInside(std::uint64_t address, std::size_t bytes, 
     return std::any_of(pending.flushing.begin(), pending.flushing.end(), [&](const StorageTexture* texture) { return texture != except && texture->overlaps(address, bytes); });
 }
 
-bool StorageTexture::AnyPendingOverlaps(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) {
+bool StorageTexture::AnyPendingOverlaps(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges, std::span<const StorageTexture* const> except) {
     if (ranges.empty()) return false;
     auto& pending = Pending();
     std::lock_guard lock(pending.mutex);
     const auto overlapsAny = [&](const StorageTexture* texture) {
+        if (std::find(except.begin(), except.end(), texture) != except.end()) return false;
         for (const auto& [begin, end] : ranges) {
             if (end > begin && texture->overlaps(begin, static_cast<std::size_t>(end - begin))) return true;
         }
@@ -8898,6 +8899,24 @@ StorageTexture::CreationHandOver::~CreationHandOver() {
     if (detached != nullptr) detached->Flush();
 }
 
+void StorageTexture::ForgetSettled(std::uint64_t address, std::size_t bytes) {
+    if (settledAt.size() != trackedLayers) settledAt.assign(trackedLayers, 0);
+    for (std::uint32_t layer = 0; layer < trackedLayers; ++layer) {
+        if (layerBegin(layer) < address + bytes && address < layerBegin(layer) + layerBytes(layer)) settledAt[layer] = 0;
+    }
+}
+
+std::optional<std::uint64_t> StorageTexture::SettledOver(std::uint64_t address, std::size_t bytes) const {
+    std::optional<std::uint64_t> settled;
+    for (std::uint32_t layer = 0; layer < trackedLayers; ++layer) {
+        if (layerBegin(layer) >= address + bytes || address >= layerBegin(layer) + layerBytes(layer)) continue;
+        if (layerPending[layer]) return std::nullopt;
+        const auto stored = layer < settledAt.size() ? settledAt[layer] : 0u;
+        settled = settled ? std::min(*settled, stored) : stored;
+    }
+    return settled.value_or(0u);
+}
+
 std::uint64_t StorageTexture::ComposedCreations() {
     return composedCreations.load(std::memory_order_relaxed);
 }
@@ -8951,6 +8970,23 @@ StorageTexture::CreationHandOver StorageTexture::PrepareCreation(const Context& 
         }
         const bool dirty = detached != nullptr && detached->Dirty();
         if (detached != nullptr) detached->Flush();
+        static const bool creationOrdered = std::getenv("APS5_NO_CREATION_GPU_ORDERED") == nullptr;
+        auto* const recorder = Recorder::Active();
+        const bool ordered = creationOrdered && recorder != nullptr && recorder->Recording() && !Recorder::InCompletion() && descriptor.dccAddress == 0 && HostImportFor(context, descriptor.baseAddress, static_cast<std::size_t>(guestBytes)) != nullptr;
+        struct OrderedCreationScope {
+            bool previousOrdered;
+            bool previousSkipped;
+            explicit OrderedCreationScope(bool eligible) : previousOrdered(GpuOrderedFlush()), previousSkipped(GpuOrderedSkipped()) {
+                GpuOrderedFlush() = eligible;
+                GpuOrderedSkipped() = false;
+            }
+            ~OrderedCreationScope() {
+                const bool skipped = GpuOrderedSkipped();
+                GpuOrderedFlush() = previousOrdered;
+                GpuOrderedSkipped() = previousSkipped || skipped;
+            }
+        };
+        const OrderedCreationScope scope(ordered);
         flushed = FlushPending(descriptor.baseAddress, static_cast<std::size_t>(guestBytes), nullptr, "storage image creation", PublishScope::None) || dirty;
         return CreationHandOver();
     };
@@ -9511,6 +9547,18 @@ void StorageTexture::storeLayers(const std::vector<bool>& layers) {
         for (std::uint32_t layer = 0; layer < trackedLayers; ++layer) {
             if (layers[layer]) layerPending[layer] = false;
         }
+        struct Settled {
+            StorageTexture& texture;
+            const std::vector<bool>& layers;
+            const std::vector<bool>& skipped;
+            ~Settled() {
+                if (texture.settledAt.size() != texture.trackedLayers) texture.settledAt.assign(texture.trackedLayers, 0);
+                const auto stored = GuestMemory::TrackerGeneration();
+                for (std::uint32_t layer = 0; layer < texture.trackedLayers; ++layer) {
+                    if (layers[layer] && !skipped[layer]) texture.settledAt[layer] = stored;
+                }
+            }
+        } settled{*this, layers, skippedLayer};
         bool advances = false;
         for (std::uint32_t layer = 0; layer < trackedLayers; ++layer) advances = advances || (layers[layer] && !skippedLayer[layer]);
         if (!advances && adjacent.empty() && shadowed.empty()) return;

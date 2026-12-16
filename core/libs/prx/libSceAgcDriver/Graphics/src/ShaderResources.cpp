@@ -1222,7 +1222,7 @@ std::shared_ptr<Texture> lookupSampledTexture(const Context& context, std::span<
     auto& counters = TextureCounts();
     const auto address = resource.baseAddress;
     const auto bytes = static_cast<std::size_t>(guestBytes);
-    static_cast<void>(FlushDepthPlanes(address, bytes));
+    static_cast<void>(StoreDepthPlanes(address, bytes));
     // A storage image whose results for this surface (or for a mip chain containing it) are still on
     // the GPU supplies the texture by a view of it; anything else needs those results in guest
     // memory first.
@@ -2030,7 +2030,7 @@ std::shared_ptr<StorageTexture> cachedStorageTexture(const Context& context, std
         }
     }
     static const bool disabled = std::getenv("APS5_NO_TEXTURE_CACHE") != nullptr;
-    if ((DepthPlanesStale() || written) && (written || !layers || disabled)) static_cast<void>(FlushDepthPlanes(viewed.baseAddress, static_cast<std::size_t>(viewedBytes), written ? DepthPlaneScope::Whole : DepthPlaneScope::Overlapped, PublishScope::None));
+    if ((DepthPlanesStale() || written) && (written || !layers || disabled)) static_cast<void>(StoreDepthPlanes(viewed.baseAddress, static_cast<std::size_t>(viewedBytes), written ? DepthPlaneScope::Whole : DepthPlaneScope::Overlapped));
     if (written && DepthSurfaceOverlaps(context.device, viewed.baseAddress, viewedBytes)) {
         const auto storage = WrittenStorageBytes(viewed, mip);
         RetireCoveredDepthSurfaces(context.device, storage.bytes, storage.extents);
@@ -2654,7 +2654,7 @@ std::shared_ptr<StorageTexture> RepeatStorageSurface(const Context& context, con
     const auto viewedBytes = SurfaceGuestBytes(viewed);
     RequireNoMultisampleTarget(viewed.baseAddress, static_cast<std::size_t>(viewedBytes), "a storage image access", DepthReadCause::Reuse);
     if (DepthSurfaceStorage(context, {}, viewed, 0) != nullptr) return nullptr;
-    if (DepthPlanesStale()) static_cast<void>(FlushDepthPlanes(viewed.baseAddress, static_cast<std::size_t>(viewedBytes), DepthPlaneScope::Overlapped, PublishScope::None));
+    if (DepthPlanesStale()) static_cast<void>(StoreDepthPlanes(viewed.baseAddress, static_cast<std::size_t>(viewedBytes), DepthPlaneScope::Overlapped));
     if (auto* recorder = Recorder::Active(); recorder != nullptr) recorder->BoundKeptBytes();
     const bool profile = LookupOutcomes::Profiled();
     const auto start = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
@@ -3141,7 +3141,7 @@ bool TableCurrent(ReusedTable& table) {
     const bool collect = epoch != table.collectEpoch || since > table.collectSince;
     if (collect) {
         for (const auto& query : table.queries) {
-            if (!HostOnlySampleRanges(query.address, query.bytes).empty() || !FlushDepthPlanes(query.address, query.bytes).empty()) return false;
+            if (!HostOnlySampleRanges(query.address, query.bytes).empty() || !StoreDepthPlanes(query.address, query.bytes).empty()) return false;
             if (GuestMemory::CollectWrites(query.address, query.bytes) == 0) return false;
         }
     }
@@ -4732,7 +4732,7 @@ bool ShaderResources::fastRevalidate(std::uint64_t serialBefore, std::span<const
         const auto address = surface.resource.baseAddress;
         const auto bytes = static_cast<std::size_t>(surface.bytes);
         if (depthMoved && DepthSurfaceAt(address)) return fail(FastFail::Depth);
-        if (!FlushDepthPlanes(address, bytes).empty()) return fail(FastFail::Changed);
+        if (!StoreDepthPlanes(address, bytes).empty()) return fail(FastFail::Changed);
         surface.collected = GuestMemory::CollectWrites(address, bytes);
         if (surface.collected == 0 && surface.generation == 0 && surface.committedGeneration != 0 && surface.source == nullptr && !RuntimeSwitches::Set(RuntimeSwitch::NoExtendedFastProofs)) {
             struct CommittedTag {};
@@ -4890,7 +4890,7 @@ bool ShaderResources::fastRevalidateEach() {
         const auto address = surface.resource.baseAddress;
         const auto bytes = static_cast<std::size_t>(surface.bytes);
         if (depthMoved && DepthSurfaceAt(address)) return false;
-        if (!FlushDepthPlanes(address, bytes).empty()) return false;
+        if (!StoreDepthPlanes(address, bytes).empty()) return false;
         surface.collected = GuestMemory::CollectWrites(address, bytes);
         if (surface.collected == 0) return false;
         if (PendingStorageOverlaps(address, bytes, surface.source)) return false;
@@ -5323,7 +5323,7 @@ ShaderResources::IndexOutcome ShaderResources::indexRevalidate(std::span<const C
     if (depthSerialSeen != DepthSurfacesSerial()) return fallback();
     auto& subscription = *writeSubscription;
     for (const auto& [begin, end] : GuestMemory::SubscriptionSpans(subscription)) {
-        if (!FlushDepthPlanes(begin, static_cast<std::size_t>(end - begin)).empty()) return fallback();
+        if (!StoreDepthPlanes(begin, static_cast<std::size_t>(end - begin)).empty()) return fallback();
     }
     if (!GuestMemory::SweepSubscription(subscription)) return fallback();
     if ((subscribedPendingSerial == 0 || subscribedPendingSerial != serialBefore) && !IndexBroken("pending")) {
@@ -7077,7 +7077,7 @@ std::shared_ptr<Texture> ShaderResources::fastTexture(ImageRecord& record) {
     const auto address = record.resource.baseAddress;
     const auto bytes = static_cast<std::size_t>(record.guestBytes);
     RequireNoMultisampleColorTarget(address, bytes != 0 ? bytes : 1u, "a texture read");
-    if (DepthSurfaceAt(address) || !FlushDepthPlanes(address, bytes).empty()) return nullptr;
+    if (DepthSurfaceAt(address) || !StoreDepthPlanes(address, bytes).empty()) return nullptr;
     if (GuestMemory::CollectWrites(address, bytes) == 0) return nullptr;
     if (PendingStorageOverlaps(address, bytes, record.source.get())) return nullptr;
     auto keys = DccKeys::Uncompressed;

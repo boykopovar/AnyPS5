@@ -314,6 +314,8 @@ public:
     // overlapping pending image, as before).
     static std::optional<std::vector<std::shared_ptr<StorageTexture>>> PendingImagesOver(const Context& context, std::uint64_t address, std::size_t bytes);
     static std::uint64_t ComposedCreations();
+    void ForgetSettled(std::uint64_t address, std::size_t bytes);
+    std::optional<std::uint64_t> SettledOver(std::uint64_t address, std::size_t bytes) const;
     static std::shared_ptr<Buffer> ComposeGuestBytes(const Context& context, Recorder& recorder, std::uint64_t address, std::size_t bytes, std::span<const std::shared_ptr<StorageTexture>> images);
     std::uint64_t Writes() const { return writes; }
     static bool FlushPending(std::uint64_t address, std::size_t bytes, const StorageTexture* except = nullptr, const char* reason = "memory access", PublishScope scope = PublishScope::Whole, bool* published = nullptr, bool waited = false, VkDevice device = VK_NULL_HANDLE);
@@ -345,7 +347,7 @@ public:
     static void BumpPendingSerial();
     // Whether an image with results pending, or one a FlushPending is storing right now, overlaps
     // any of the [begin, end) ranges: one acquisition of the registry's mutex.
-    static bool AnyPendingOverlaps(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges);
+    static bool AnyPendingOverlaps(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges, std::span<const StorageTexture* const> except = {});
     static bool AnyPendingInside(std::uint64_t address, std::size_t bytes, const StorageTexture* except);
     static void AppendPendingRanges(std::uint64_t address, std::size_t bytes, std::vector<std::pair<std::uint64_t, std::uint64_t>>& ranges);
     static bool AnyPendingUnitsOverlap(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges);
@@ -820,6 +822,7 @@ private:
     // registration; APS5_EAGER_WRITEBACK=1 stores at once instead).
     void markLayersPending(std::uint32_t first, std::uint32_t count);
     void recordPendingInto(Recorder& recorder, std::uint64_t begin, std::uint64_t end, VkBuffer destination);
+    std::vector<std::uint64_t> settledAt;
     static std::optional<CreationHandOver> composedCreation(const Context& context, const GuestTextureResource& descriptor, std::uint64_t guestBytes, const std::shared_ptr<StorageTexture>& detached);
     std::optional<std::vector<bool>> withoutUnmapped(const std::vector<bool>& layers);
     // Registers or unregisters the image as its pending layers say (after a write-back).

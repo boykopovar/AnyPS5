@@ -191,6 +191,34 @@ int main(int argc, char** argv) {
             return 0;
         }
 
+        if (argc == 2 && std::string_view(argv[1]) == "--deferred-store-redraw") {
+            if (!AgcDriver::GuestMemory::WriteWatched() || !AgcDriver::GuestMemory::Watched(base, PlaneBytes)) return VulkanTestSkipped;
+            const auto requirePlane = [&](float value, const std::string& what) {
+                for (std::size_t unit = 0; unit < Units; ++unit) RequireUnit(plane, unit, value, Texels(unit), what);
+            };
+            Fill(plane, 1.0f);
+            Require(draw(depth, writeHalf) == PlaneTexels, "the first depth draw did not cover the plane");
+            Require(!AgcDriver::Graphics::FlushDepthPlanes(base, PlaneBytes).empty(), "the first depth draw was not stored");
+            device->WaitIdle();
+            requirePlane(0.5f, "the first store");
+            const DrawOptions second{.depthWrite = true, .depthCompare = VK_COMPARE_OP_ALWAYS, .minDepth = 0.75f, .maxDepth = 0.75f};
+            Require(draw(depth, second) == PlaneTexels, "the second depth draw did not cover the plane");
+            Require(!AgcDriver::Graphics::StoreDepthPlanes(base, PlaneBytes).empty(), "storing the drawn plane into its mirror stored nothing");
+            device->WaitIdle();
+            requirePlane(0.5f, "a store into the mirror");
+            Require(AgcDriver::Graphics::StorageTexture::FindPending(base, PlaneBytes) != nullptr, "the mirror holding the stored plane is not pending");
+            Require(AgcDriver::Graphics::StorageTexture::FlushPending(base, PlaneBytes, nullptr, "deferred depth store test"), "the mirror's results were not stored back");
+            device->WaitIdle();
+            requirePlane(0.75f, "the mirror's store-back");
+            const DrawOptions redraw{.depthWrite = true, .depthCompare = VK_COMPARE_OP_ALWAYS, .minDepth = 0.25f, .maxDepth = 0.25f};
+            Require(draw(depth, redraw) == PlaneTexels, "the redraw did not cover the plane");
+            Require(!AgcDriver::Graphics::FlushDepthPlanes(base, PlaneBytes).empty(), "the redrawn plane was not stored");
+            device->WaitIdle();
+            requirePlane(0.25f, "a redraw after the mirror's own store-back");
+            std::puts("depth plane deferred store with a redraw after the mirror's store-back tests passed");
+            return 0;
+        }
+
         if (argc == 2 && std::string_view(argv[1]) == "--cpu-write-after-memo-retire") {
             if (!AgcDriver::GuestMemory::WriteWatched() || !AgcDriver::GuestMemory::Watched(base, PlaneBytes)) return VulkanTestSkipped;
             Fill(plane, 1.0f);
