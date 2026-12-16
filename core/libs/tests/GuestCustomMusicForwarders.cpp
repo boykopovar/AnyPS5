@@ -146,5 +146,69 @@ int main() {
     Require(sceCustomMusicNetErrnoLoc() != nullptr, __LINE__);
     RequireSameOutcome(sceCustomMusicNetBind, sceNetBind_nid_postfix, __LINE__, -1, static_cast<const void*>(nullptr), 0U);
     RequireSameOutcome(sceCustomMusicSelect, select_nid_postfix, __LINE__, -1, static_cast<void*>(nullptr), static_cast<void*>(nullptr), static_cast<void*>(nullptr), static_cast<const void*>(nullptr));
+    {
+        std::array<char, 16> recvBuf {};
+        const std::int64_t badFdWrapper = sceCustomMusicNetRecv(-1, recvBuf.data(), recvBuf.size(), 0);
+        const int badFdErrno = *sceCustomMusicNetErrnoLoc();
+        const std::int64_t badFdCallee = sceNetRecv(-1, recvBuf.data(), recvBuf.size(), 0);
+        Require(badFdWrapper < 0 && badFdWrapper == badFdCallee && badFdErrno == *sceNetErrnoLoc(), __LINE__);
+
+        const std::int64_t nullWrapper = sceCustomMusicNetRecv(-1, nullptr, 4, 0);
+        const int nullErrno = *sceCustomMusicNetErrnoLoc();
+        const std::int64_t nullCallee = sceNetRecv(-1, nullptr, 4, 0);
+        Require(nullWrapper < 0 && nullWrapper == nullCallee && nullErrno == *sceNetErrnoLoc(), __LINE__);
+
+        const std::int64_t badFlagsWrapper = sceCustomMusicNetRecv(-1, recvBuf.data(), recvBuf.size(), 0x100000);
+        const int badFlagsErrno = *sceCustomMusicNetErrnoLoc();
+        const std::int64_t badFlagsCallee = sceNetRecv(-1, recvBuf.data(), recvBuf.size(), 0x100000);
+        Require(badFlagsWrapper < 0 && badFlagsWrapper == badFlagsCallee && badFlagsErrno == *sceNetErrnoLoc(), __LINE__);
+
+        constexpr std::size_t oversizedLen = static_cast<std::size_t>(0x7fffffff) + 1u;
+        const std::int64_t bigLenWrapper = sceCustomMusicNetRecv(-1, recvBuf.data(), oversizedLen, 0);
+        const int bigLenErrno = *sceCustomMusicNetErrnoLoc();
+        const std::int64_t bigLenCallee = sceNetRecv(-1, recvBuf.data(), oversizedLen, 0);
+        Require(bigLenWrapper < 0 && bigLenWrapper == bigLenCallee && bigLenErrno == *sceNetErrnoLoc(), __LINE__);
+    }
+    {
+        Require(sceNetInit_nid_postfix() == 0, __LINE__);
+        const int listener = sceNetSocket("custom-music-recv-listener", 2, 1, 6);
+        const int client = sceNetSocket("custom-music-recv-client", 2, 1, 6);
+        Require(listener >= 0 && client >= 0, __LINE__);
+        std::array<std::uint8_t, 16> loopback {16, 2, 0, 0, 127, 0, 0, 1};
+        Require(sceNetBind_nid_postfix(listener, loopback.data(), static_cast<std::uint32_t>(loopback.size())) == 0, __LINE__);
+        Require(sceNetListen(listener, 1) == 0, __LINE__);
+        std::uint32_t loopbackLen = static_cast<std::uint32_t>(loopback.size());
+        Require(sceNetGetsockname(listener, loopback.data(), &loopbackLen) == 0 && loopbackLen == loopback.size(), __LINE__);
+        Require(sceNetConnect(client, loopback.data(), static_cast<std::uint32_t>(loopback.size())) == 0, __LINE__);
+        const int accepted = sceNetAccept(listener, nullptr, nullptr);
+        Require(accepted >= 0, __LINE__);
+
+        const std::int64_t connNullWrapper = sceCustomMusicNetRecv(accepted, nullptr, 4, 0);
+        const int connNullErrno = *sceCustomMusicNetErrnoLoc();
+        const std::int64_t connNullCallee = sceNetRecv(accepted, nullptr, 4, 0);
+        Require(connNullWrapper < 0 && connNullWrapper == connNullCallee && connNullErrno == 22 && connNullErrno == *sceNetErrnoLoc(), __LINE__);
+
+        const std::array<char, 11> payload {'c', 'u', 's', 't', 'o', 'm', '-', 'r', 'e', 'c', 'v'};
+        Require(sceNetSend(client, payload.data(), payload.size(), 0) == static_cast<std::int64_t>(payload.size()), __LINE__);
+        std::array<char, 11> received {};
+        std::size_t totalReceived = 0;
+        while (totalReceived < received.size()) {
+            const std::int64_t chunk = sceCustomMusicNetRecv(
+                accepted,
+                received.data() + totalReceived,
+                received.size() - totalReceived,
+                0);
+            Require(chunk > 0, __LINE__);
+            totalReceived += static_cast<std::size_t>(chunk);
+        }
+        Require(totalReceived == payload.size(), __LINE__);
+        Require(std::memcmp(received.data(), payload.data(), payload.size()) == 0, __LINE__);
+
+        Require(sceNetSocketClose(client) == 0, __LINE__);
+        char eofByte = 0;
+        Require(sceCustomMusicNetRecv(accepted, &eofByte, 1, 0) == 0, __LINE__);
+        Require(sceNetSocketClose(accepted) == 0, __LINE__);
+        Require(sceNetSocketClose(listener) == 0, __LINE__);
+    }
     return 0;
 }
