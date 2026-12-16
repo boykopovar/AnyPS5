@@ -82,6 +82,7 @@ private:
 };
 
 bool AwaitBackgroundJob(std::mutex& mutex, const bool& finished, bool& waited, bool expected = true);
+void SetBackgroundWaitCheckpointForTest(void (*hook)());
 void MarkPreparationClosed();
 bool PreparationClosed();
 void NoteDispatchDropped(std::uint64_t address);

@@ -223,6 +223,7 @@ DroppedDispatches& droppedDispatches() {
 }
 
 std::atomic<bool> preparationClosed{false};
+std::atomic<void (*)()> backgroundWaitCheckpointForTest{nullptr};
 
 }
 
@@ -239,6 +240,7 @@ bool AwaitBackgroundJob(std::mutex& mutex, const bool& finished, bool& waited, b
     {
         std::lock_guard lock(mutex);
         if (finished == expected) return true;
+        if (PreparationClosed()) return false;
         if (!HostThreadSlot<bool, BackgroundWaitTag>::Get()) return false;
         const auto wait = AsyncDispatchWait();
         if (!wait) waitForJob = true;
@@ -247,6 +249,7 @@ bool AwaitBackgroundJob(std::mutex& mutex, const bool& finished, bool& waited, b
             waited = true;
         }
     }
+    if (const auto checkpoint = backgroundWaitCheckpointForTest.load(std::memory_order_acquire)) checkpoint();
     if (waitForJob) {
         while (true) {
             {
@@ -274,6 +277,10 @@ bool AwaitBackgroundJob(std::mutex& mutex, const bool& finished, bool& waited, b
     }
     spendBackgroundWait(std::chrono::steady_clock::now() - start);
     return done;
+}
+
+void SetBackgroundWaitCheckpointForTest(void (*hook)()) {
+    backgroundWaitCheckpointForTest.store(hook, std::memory_order_release);
 }
 
 void MarkPreparationClosed() {

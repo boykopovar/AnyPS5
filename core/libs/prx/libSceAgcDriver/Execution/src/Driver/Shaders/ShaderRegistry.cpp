@@ -3664,13 +3664,18 @@ void Driver::RegisterShader(const Shader* shader) {
         }
         transaction.Commit();
     } catch (...) {
+        const auto failure = std::current_exception();
         auto& prepared = *published->prepared;
+        bool pending = false;
         {
             std::lock_guard preparedLock(prepared.mutex);
-            prepared.failure = std::current_exception();
-            prepared.pending = false;
+            pending = prepared.pending;
+            if (pending) {
+                prepared.failure = failure;
+                prepared.pending = false;
+            }
         }
-        prepared.settled.notify_all();
+        if (pending) prepared.settled.notify_all();
         throw;
     }
     if (preparation != nullptr) PrepareRegisteredInBackground(published, std::move(preparation));
