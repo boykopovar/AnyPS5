@@ -5,11 +5,15 @@
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "Recompiler.hpp"
 #include "VulkanTestDevice.hpp"
+#include "tests/TemporaryFile.hpp"
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <io.h>
+#else
+#include <unistd.h>
 #endif
 #include <spirv/unified1/spirv.hpp>
 #include <algorithm>
@@ -179,6 +183,44 @@ private:
     std::uint8_t* block = nullptr;
 };
 
+class StderrCapture {
+public:
+    StderrCapture() {
+        std::fflush(stderr);
+        file = TemporaryFile::Open();
+        Require(file != nullptr, "gds append consume: cannot capture the fault report");
+#ifdef _WIN32
+        saved = _dup(_fileno(stderr));
+        _dup2(_fileno(file), _fileno(stderr));
+#else
+        saved = dup(fileno(stderr));
+        dup2(fileno(file), fileno(stderr));
+#endif
+    }
+
+    std::string Finish() {
+        std::fflush(stderr);
+#ifdef _WIN32
+        _dup2(saved, _fileno(stderr));
+        _close(saved);
+#else
+        dup2(saved, fileno(stderr));
+        close(saved);
+#endif
+        std::rewind(file);
+        std::string text;
+        std::array<char, 4096> buffer{};
+        for (std::size_t read = 0; (read = std::fread(buffer.data(), 1, buffer.size(), file)) != 0;) text.append(buffer.data(), read);
+        std::fclose(file);
+        std::fwrite(text.data(), 1, text.size(), stderr);
+        return text;
+    }
+
+private:
+    std::FILE* file = nullptr;
+    int saved = -1;
+};
+
 void FaultBallotTests(AgcDriver::VulkanDevice& device) {
     auto target = device.Target();
     target.subgroupSize = 32;
@@ -235,6 +277,48 @@ void FaultBallotTests(AgcDriver::VulkanDevice& device) {
     Require(ballots >= 2u, "gds append consume: the fault ballot control has " + std::to_string(ballots) + " ballots, expected the low and high words");
     Require(maskedBallots >= 2u, "gds append consume: only " + std::to_string(maskedBallots) + " of " + std::to_string(ballots) + " ballots mask the faulted lanes out of the exec predicate, expected the append low and high ballots to be masked");
     Require(atomics >= 1u, "gds append consume: the fault ballot control has no counter atomic");
+    if (device.Target().subgroupSize < 32u) {
+        std::printf("skipped, the fault append dispatch controls need subgroup size 32 or more, device reports %u\n", device.Target().subgroupSize);
+        return;
+    }
+    struct FaultRun {
+        const char* name;
+        std::uint32_t loadLiteral;
+        std::uint32_t healthyLanes;
+    };
+    for (const auto run : {FaultRun{"all lanes fault", 0x00010800u, 0u}, FaultRun{"lanes 32-63 fault", 65024u, 32u}, FaultRun{"lane 63 faults", 64528u, 63u}}) {
+        auto faultCode = FaultAppendCode;
+        faultCode[2] = run.loadLiteral;
+        const std::span<const std::uint32_t> faultSpan(faultCode);
+        const std::array<ShaderRecompiler::MemoryRegion, 1> faultMemory{{{reinterpret_cast<std::uintptr_t>(faultSpan.data()), std::as_bytes(faultSpan)}}};
+        ShaderRecompiler::RecompileRequest faultRequest{
+            {ShaderStage::Compute, reinterpret_cast<std::uintptr_t>(faultSpan.data()), faultSpan, 0, {}},
+            {64, 0, userData, compute, std::nullopt, std::nullopt, faultMemory},
+            device.Target(),
+            {0, 0, 0, 128}
+        };
+        faultRequest.useCache = false;
+        AgcDriver::QueueState queue;
+        SetCounters(queue);
+        Require(ReadCounters(queue) == Starts, "gds append consume: the GDS counters did not read back as set for the fault dispatch control");
+        const auto faultResult = ShaderRecompiler::Recompile(faultRequest);
+        std::string failure;
+        StderrCapture log;
+        try {
+            device.Dispatch(faultResult, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(faultSpan.data()));
+            device.WaitIdle();
+        } catch (const std::exception& error) {
+            failure = error.what();
+        }
+        const auto deferred = log.Finish();
+        if (failure.empty()) failure = deferred;
+        Require(failure.find("BDA access failed:") != std::string::npos && failure.find("reason=1") != std::string::npos, std::string("gds append consume: no unmapped fault report for the ") + run.name + " control: " + failure);
+        auto expected = Starts;
+        expected[0] += run.healthyLanes;
+        const auto counters = ReadCounters(queue);
+        std::printf("fault append %s counter0=%u healthy=%u\n", run.name, counters[0], run.healthyLanes);
+        Require(counters == expected, std::string("gds append consume: ") + run.name + " counter 0 is " + std::to_string(counters[0]) + ", expected " + std::to_string(expected[0]) + " after counting only the healthy lanes");
+    }
 }
 
 void CheckWaves(const Workgroup& workgroup, std::uint32_t result, std::uint32_t start, bool append, bool masked) {
