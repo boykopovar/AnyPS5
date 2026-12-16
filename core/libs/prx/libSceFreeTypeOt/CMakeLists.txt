@@ -241,6 +241,7 @@ if(BUILD_TESTING)
 endif()
 
 target_sources(libSceFreeTypeOt PRIVATE src/GlyphLoader.cpp)
+target_sources(libSceFreeTypeOt PRIVATE src/LoadGlyph.cpp)
 if(BUILD_TESTING)
     add_test_executable(guest_freetype_ot_glyph_loader_tests ${LIBS_INCLUDE_DIR}/tests/GuestFreeTypeOtGlyphLoader.cpp)
     target_include_directories(guest_freetype_ot_glyph_loader_tests PRIVATE ${LIBS_INCLUDE_DIR})

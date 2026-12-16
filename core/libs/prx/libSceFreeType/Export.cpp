@@ -641,11 +641,15 @@ int APS5_VABI FT_Get_Kerning_nid_postfix(GuestFaceRec* face, std::uint32_t leftG
     return error;
 }
 
-int APS5_VABI FT_Load_Glyph_nid_postfix(GuestFaceRec* face, std::uint32_t glyph_index, std::int32_t load_flags) {
+int APS5_VABI FreeTypeLoadGlyph_nid_no_patch(GuestFaceRec* face, std::uint32_t glyph_index, std::int32_t load_flags) {
     GuestFace* owner = FaceOf(face);
     const FT_Error error = FT_Load_Glyph(owner ? owner->host : nullptr, glyph_index, load_flags);
     if (owner) SyncSlot(*owner);
     return error;
+}
+
+int APS5_VABI FT_Load_Glyph_nid_postfix(GuestFaceRec* face, std::uint32_t glyph_index, std::int32_t load_flags) {
+    return FreeTypeLoadGlyph_nid_no_patch(face, glyph_index, load_flags);
 }
 
 int APS5_VABI FT_Get_CID_Registry_Ordering_Supplement_nid_postfix(GuestFaceRec* face, const char** registry,
@@ -669,11 +673,15 @@ int APS5_VABI FT_Get_Gasp_nid_postfix(GuestFaceRec* face, std::uint32_t ppem) {
     return FT_Get_Gasp(owner ? owner->host : nullptr, ppem);
 }
 
-int APS5_VABI FT_Load_Char_nid_postfix(GuestFaceRec* face, std::uint64_t charCode, std::int32_t loadFlags) {
+int APS5_VABI FreeTypeLoadChar_nid_no_patch(GuestFaceRec* face, std::uint64_t charCode, std::int32_t loadFlags) {
     GuestFace* owner = FaceOf(face);
     const FT_Error error = FT_Load_Char(owner ? owner->host : nullptr, static_cast<FT_ULong>(static_cast<std::uint32_t>(charCode)), loadFlags);
     if (owner) SyncSlot(*owner);
     return error;
+}
+
+int APS5_VABI FT_Load_Char_nid_postfix(GuestFaceRec* face, std::uint64_t charCode, std::int32_t loadFlags) {
+    return FreeTypeLoadChar_nid_no_patch(face, charCode, loadFlags);
 }
 
 int APS5_VABI FT_Render_Glyph_nid_postfix(GuestGlyphSlotRec* slot, std::int32_t render_mode) {

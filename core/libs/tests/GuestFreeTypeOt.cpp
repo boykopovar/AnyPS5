@@ -1090,6 +1090,66 @@ void Outlines() {
     Require(ot.copy(nullptr, &copy) == FT_Err_Invalid_Outline, "copy null source");
 }
 
+struct LoadedBitmapExports {
+    decltype(&FT_Set_Pixel_Sizes_nid_postfix) pixelSizes;
+    decltype(&FT_Load_Glyph_nid_postfix) loadGlyph;
+    decltype(&FT_Load_Char_nid_postfix) loadChar;
+    decltype(&FT_Render_Glyph_nid_postfix) render;
+} loadedBitmaps;
+
+bool ClearedBitmap(const FreeType::GuestGlyphSlotRec& slot, std::uint16_t grays) {
+    const FreeType::GuestBitmap& bitmap = slot.bitmap;
+    return bitmap.rows == 0 && bitmap.width == 0 && bitmap.pitch == 0 && bitmap.buffer == nullptr && bitmap.pixel_mode == 0 &&
+           bitmap.num_grays == grays && slot.bitmap_left == 0 && slot.bitmap_top == 0;
+}
+
+bool SameBitmap(const FreeType::GuestGlyphSlotRec& slot, FT_GlyphSlot expected) {
+    const FreeType::GuestBitmap& bitmap = slot.bitmap;
+    const FT_Bitmap& oracle = expected->bitmap;
+    return bitmap.rows == oracle.rows && bitmap.width == oracle.width && bitmap.pitch == oracle.pitch && bitmap.num_grays == oracle.num_grays &&
+           bitmap.pixel_mode == oracle.pixel_mode && slot.bitmap_left == expected->bitmap_left && slot.bitmap_top == expected->bitmap_top &&
+           oracle.rows != 0 && bitmap.buffer && std::memcmp(bitmap.buffer, oracle.buffer, std::size_t{oracle.rows} * static_cast<std::size_t>(oracle.pitch)) == 0;
+}
+
+bool SameLoadedGlyph(const FreeType::GuestGlyphSlotRec& slot, FT_GlyphSlot expected) {
+    const auto& metrics = slot.metrics;
+    const FT_Glyph_Metrics& oracle = expected->metrics;
+    return metrics.width == oracle.width && metrics.height == oracle.height && metrics.horiBearingX == oracle.horiBearingX &&
+           metrics.horiBearingY == oracle.horiBearingY && metrics.horiAdvance == oracle.horiAdvance && slot.advance.x == expected->advance.x &&
+           slot.format == static_cast<std::uint32_t>(expected->format) && slot.outline.n_points == expected->outline.n_points;
+}
+
+void LoadedBitmaps() {
+    const std::vector<unsigned char> bytes = SquareGlyphFont('A', 700);
+    FreeType::GuestLibrary* library = nullptr;
+    FT_Library native = nullptr;
+    FreeType::GuestFaceRec* face = nullptr;
+    FT_Face oracle = nullptr;
+    Require(forwarded.init(&library) == 0 && FT_Init_FreeType(&native) == 0, "initialize loaded bitmap libraries");
+    Require(forwarded.newMemoryFace(library, bytes.data(), static_cast<std::int64_t>(bytes.size()), 0, &face) == 0 && face && face->glyph &&
+                FT_New_Memory_Face(native, bytes.data(), static_cast<FT_Long>(bytes.size()), 0, &oracle) == 0,
+            "open loaded bitmap faces");
+    Require(loadedBitmaps.pixelSizes(face, 0, 18) == 0 && FT_Set_Pixel_Sizes(oracle, 0, 18) == 0, "size loaded bitmap faces");
+    const FreeType::GuestGlyphSlotRec& slot = *face->glyph;
+
+    Require(loadedBitmaps.loadGlyph(face, 1, FT_LOAD_DEFAULT) == 0 && FT_Load_Glyph(oracle, 1, FT_LOAD_DEFAULT) == 0, "load an unrendered glyph");
+    Require(oracle->glyph->bitmap.width != 0 && oracle->glyph->bitmap.rows != 0, "bundled FreeType presets the bitmap of an unrendered glyph");
+    Require(SameLoadedGlyph(slot, oracle->glyph) && ClearedBitmap(slot, 0), "a fresh slot keeps a cleared bitmap and zero num_grays");
+
+    Require(loadedBitmaps.loadGlyph(face, 1, FT_LOAD_RENDER) == 0 && FT_Load_Glyph(oracle, 1, FT_LOAD_RENDER) == 0, "load a rendered glyph");
+    Require(SameLoadedGlyph(slot, oracle->glyph) && SameBitmap(slot, oracle->glyph), "FT_LOAD_RENDER renders the bitmap");
+
+    Require(loadedBitmaps.loadChar(face, 'A', FT_LOAD_TARGET_MONO) == 0 && FT_Load_Char(oracle, 'A', FT_LOAD_TARGET_MONO) == 0, "load an unrendered character");
+    Require(oracle->glyph->bitmap.pixel_mode == FT_PIXEL_MODE_MONO, "bundled FreeType presets a monochrome bitmap");
+    Require(SameLoadedGlyph(slot, oracle->glyph) && ClearedBitmap(slot, 256), "an unrendered load frees the bitmap and keeps num_grays");
+
+    Require(loadedBitmaps.render(face->glyph, FT_RENDER_MODE_MONO) == 0 && FT_Render_Glyph(oracle->glyph, FT_RENDER_MODE_MONO) == 0, "render the loaded character");
+    Require(SameBitmap(slot, oracle->glyph), "FT_Render_Glyph renders a slot with a cleared bitmap");
+
+    Require(forwarded.doneFace(face) == 0 && FT_Done_Face(oracle) == 0, "release loaded bitmap faces");
+    Require(forwarded.finish(library) == 0 && FT_Done_FreeType(native) == 0, "release loaded bitmap libraries");
+}
+
 void CharVariantIsDefault(decltype(&FT_Face_GetCharVariantIsDefault_nid_postfix) query) {
     auto cmap = FontFixture::Words({0, 2, 3, 1, 0, 20, 0, 5, 0, 52,
         4, 32, 0, 4, 4, 1, 0, 'A', 0xFFFF, 0, 'A', 0xFFFF, 1 - 'A', 1, 0, 0});
@@ -1456,6 +1516,11 @@ int main(int argc, char** argv) {
     Resolve(charVariantIsDefault, library, patched, "Vrab2WK1mgk", "FT_Face_GetCharVariantIsDefault_nid_postfix");
 #endif
     CharVariantIsDefault(charVariantIsDefault);
+    Resolve(loadedBitmaps.pixelSizes, faceProvider, patched, "lJxMIwj81SQ", "FT_Set_Pixel_Sizes_nid_postfix");
+    Resolve(loadedBitmaps.loadGlyph, library, patched, "M156RuYoUbU", "sceFreeTypeOtLoadGlyph_nid_no_patch");
+    Resolve(loadedBitmaps.loadChar, library, patched, "wPQ0rMK4-JU", "sceFreeTypeOtLoadChar_nid_no_patch");
+    Resolve(loadedBitmaps.render, faceProvider, patched, "TCRmigbq7lc", "FT_Render_Glyph_nid_postfix");
+    LoadedBitmaps();
     if (forwards) {
         Resolve(strokers.init, library, patched, "GNsiLzm4SH8", "FT_Init_FreeType_nid_postfix");
         Resolve(strokers.finish, library, patched, "dH02CpEEcYk", "FT_Done_FreeType_nid_postfix");
