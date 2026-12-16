@@ -94,5 +94,9 @@ int main() {
     Require(sceAppMessagingTryGetEventFlag(0xf, &flags, 0) == 0 && flags == 0x4);
     FreePages(pages);
 
+    for (int iteration = 0; iteration < 3; ++iteration) {
+        Require(sceSystemServiceChangeNumberOfGpuCu() == 0);
+    }
+
     std::puts("libSceSystemService AppMessaging tests passed");
 }
