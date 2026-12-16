@@ -1436,24 +1436,48 @@ def initializer_entries(text, position):
     opening = re.match(r"\s*=?\s*\{", text[position:])
     if not opening:
         return None
-    depth, items, content = 0, 0, False
-    for character in text[position + opening.end():]:
+    depth, items, content, end = 0, 0, False, len(text)
+    for index in range(position + opening.end(), len(text)):
+        character = text[index]
         if character in "([{":
             depth += 1
         elif character in ")]}":
             if depth == 0:
+                end = index + 1
                 break
             depth -= 1
         elif character == "," and depth == 0:
             items, content = items + 1, False
             continue
         content = content or not character.isspace()
-    return items + content
+    return items + content, end
+
+
+def statement_end(text, position):
+    depth = 0
+    for index in range(position, len(text)):
+        if text[index] in "([{":
+            depth += 1
+        elif text[index] in ")]}":
+            depth -= 1
+            if depth < 0:
+                return index
+            if depth == 0 and text[index] == "}":
+                return else_end(text, index + 1)
+        elif text[index] == ";" and depth == 0:
+            return else_end(text, index + 1)
+    return len(text)
+
+
+def else_end(text, position):
+    branch = re.match(r"\s*else\b", text[position:])
+    return statement_end(text, position + branch.end()) if branch else position
 
 
 def parameter_body(text, scopes, position):
-    """("parameter" or "condition", the brace of the body that follows the parentheses holding position, -1 when none follows), or
-    None when position is not inside parentheses of its block. A for, if, while or switch holds a condition, not parameters."""
+    """("parameter" or "condition", the brace of the body that follows the parentheses holding position, -1 when none follows,
+    the closing parenthesis), or None when position is not inside parentheses of its block. A for, if, while or switch holds a
+    condition, not parameters."""
     inner = max((start for start, end, _ in scopes if start < position < end), default=-1)
     depth, paren = 0, None
     for index in range(position - 1, inner, -1):
@@ -1475,8 +1499,8 @@ def parameter_body(text, scopes, position):
             depth -= 1
             if depth == 0:
                 tail = re.match(r"[^;{}]*", text[index + 1:]).end() + index + 1
-                return kind, tail if tail < len(text) and text[tail] == "{" else -1
-    return kind, -1
+                return kind, tail if tail < len(text) and text[tail] == "{" else -1, index
+    return kind, -1, len(text)
 
 
 def short_heap_tables(text):
@@ -1488,29 +1512,32 @@ def short_heap_tables(text):
         scope = visible_scope(scope_chain(scopes, match.start())[0])
         entries = integer_literal(re.sub(r"[uUlLzZ]+$", "", size)) if size else None
         holder = parameter_body(text, scopes, match.start())
+        visible_until, last = len(text), match.end()
         if holder is not None and holder[0] == "parameter":
             if holder[1] < 0:
                 continue
             scope = ("block", holder[1])
             if match.group("c_name"):
                 entries = HEAP_TABLE_ENTRIES
-        elif holder is not None and holder[1] >= 0:
-            scope = ("block", holder[1])
+        elif holder is not None:
+            visible_until = statement_end(text, holder[2] + 1)
         if entries is None:
-            entries = initializer_entries(text, match.end())
-            if entries is None:
+            initializer = initializer_entries(text, match.end())
+            if initializer is None:
                 continue
-        tables.append((name, entries, match.start(), match.end(), scope))
+            entries, last = initializer
+        tables.append((name, entries, match.start(), match.end(), last, scope, visible_until))
     found = set()
     for call in HEAP_REGISTER.finditer(text):
         chain = [visible_scope(key) for key in scope_chain(scopes, call.start())]
-        visible = [(-chain.index(scope), start if start < call.start() else -start, start, end, entries)
-                   for name, entries, start, end, scope in tables if name == call.group(1) and scope in chain
+        visible = [(-chain.index(scope), start if start < call.start() else -start, start, end, last, entries)
+                   for name, entries, start, end, last, scope, visible_until in tables
+                   if name == call.group(1) and scope in chain and call.start() < visible_until
                    and (start < call.start() or class_scope(text, scope))]
         if visible:
-            *_, start, end, entries = max(visible)
+            *_, start, end, last, entries = max(visible)
             if entries < HEAP_TABLE_ENTRIES:
-                found.add((text.count("\n", 0, start) + 1, text.count("\n", 0, end) + 1, " ".join(text[start:end].split())))
+                found.add((text.count("\n", 0, start) + 1, text.count("\n", 0, last) + 1, " ".join(text[start:end].split())))
     return sorted(found)
 
 
