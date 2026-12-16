@@ -16,9 +16,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
-#include <fstream>
 #include <iostream>
-#include <iterator>
 #include <map>
 #include <mutex>
 #include <stdexcept>
@@ -144,16 +142,16 @@ public:
 #ifdef _WIN32
         saved = _dup(_fileno(stderr));
         Require(saved >= 0, "cannot save stderr");
-        Require(_wfreopen(path.wstring().c_str(), L"wb", stderr) != nullptr, "cannot redirect stderr");
+        Require(_wfreopen(path.wstring().c_str(), L"w+b", stderr) != nullptr, "cannot redirect stderr");
 #else
         saved = dup(fileno(stderr));
         Require(saved >= 0, "cannot save stderr");
-        Require(std::freopen(path.c_str(), "wb", stderr) != nullptr, "cannot redirect stderr");
+        Require(std::freopen(path.c_str(), "w+b", stderr) != nullptr, "cannot redirect stderr");
 #endif
     }
 
     ~StderrCapture() {
-        static_cast<void>(Finish());
+        Stop();
         std::error_code error;
         std::filesystem::remove(path, error);
     }
@@ -162,28 +160,63 @@ public:
     StderrCapture& operator=(const StderrCapture&) = delete;
 
     std::string Finish() {
-        if (saved >= 0) {
-            std::fflush(stderr);
-#ifdef _WIN32
-            _dup2(saved, _fileno(stderr));
-            _close(saved);
-#else
-            dup2(saved, fileno(stderr));
-            close(saved);
-#endif
-            saved = -1;
-            std::ifstream file(path, std::ios::binary);
-            text.assign(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
-            std::fputs(text.c_str(), stderr);
-            std::fflush(stderr);
-        }
+        Stop();
+        Require(failure == nullptr, std::string("cannot capture stderr: ") + (failure != nullptr ? failure : ""));
         return text;
     }
 
 private:
+    void Stop() noexcept {
+        if (saved < 0) return;
+        const auto fail = [this](const char* what) noexcept {
+            if (failure == nullptr) failure = what;
+        };
+        if (std::fflush(stderr) != 0) fail("flushing the capture failed");
+        if (std::ferror(stderr) != 0) fail("a write to the capture failed");
+#ifdef _WIN32
+        const int captured = _dup(_fileno(stderr));
+        if (_dup2(saved, _fileno(stderr)) != 0) fail("restoring stderr failed");
+        _close(saved);
+#else
+        const int captured = dup(fileno(stderr));
+        if (dup2(saved, fileno(stderr)) < 0) fail("restoring stderr failed");
+        close(saved);
+#endif
+        saved = -1;
+        std::clearerr(stderr);
+        if (captured < 0) {
+            fail("keeping the capture file open failed");
+            return;
+        }
+        try {
+            char buffer[4096];
+#ifdef _WIN32
+            bool readable = _lseeki64(captured, 0, SEEK_SET) == 0;
+            for (int got = 0; readable && (got = _read(captured, buffer, sizeof(buffer))) != 0;) {
+#else
+            bool readable = lseek(captured, 0, SEEK_SET) == 0;
+            for (ssize_t got = 0; readable && (got = read(captured, buffer, sizeof(buffer))) != 0;) {
+#endif
+                if (got < 0) readable = false;
+                else text.append(buffer, static_cast<std::size_t>(got));
+            }
+            if (!readable) fail("reading the capture file failed");
+        } catch (...) {
+            fail("keeping the captured text failed");
+        }
+#ifdef _WIN32
+        _close(captured);
+#else
+        close(captured);
+#endif
+        std::fputs(text.c_str(), stderr);
+        std::fflush(stderr);
+    }
+
     std::filesystem::path path;
     int saved = -1;
     std::string text;
+    const char* failure = nullptr;
 };
 
 struct Gate {
