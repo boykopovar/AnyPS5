@@ -977,7 +977,7 @@ std::vector<std::uint32_t> Group(const Outcome& outcome, std::uint32_t group, st
 }
 
 bool Faulted(const Outcome& outcome) {
-    return outcome.log.find("image table:") != std::string::npos;
+    return outcome.log.find("image table:") != std::string::npos || outcome.lazyFirstLog.find("image table:") != std::string::npos;
 }
 
 bool BindlessHeap() {
