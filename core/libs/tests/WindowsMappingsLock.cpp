@@ -229,10 +229,48 @@ static void CheckPointerImportsAgainstStores() {
     Require(VirtualFree(plain, 0, MEM_RELEASE));
 }
 
+static void CheckStoreBeforeChainedImports() {
+    constexpr std::size_t bytes = 1024 * 1024;
+    auto& mappings = GuestArena::WindowsMappings::Get();
+    const auto section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_EXECUTE_READWRITE, 0, bytes, nullptr);
+    Require(section != nullptr);
+    {
+        SharedView view(mappings, section, bytes, true);
+        const auto start = view.start;
+        std::atomic<bool> importing{true};
+        std::atomic<std::size_t> made{0};
+        std::thread importer([&] {
+            const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            while (importing.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < until) {
+                if (!mappings.BeginPointerImport(start, bytes)) {
+                    std::this_thread::yield();
+                    continue;
+                }
+                Sleep(2);
+                mappings.EndPointerImport(start, bytes);
+                made.fetch_add(1, std::memory_order_release);
+            }
+        });
+        while (made.load(std::memory_order_acquire) < 2) Sleep(1);
+        const auto began = std::chrono::steady_clock::now();
+        const auto opened = mappings.BeginHostWrite(start + 8192, 64);
+        const auto waited = std::chrono::steady_clock::now() - began;
+        const auto refused = !mappings.BeginPointerImport(start, bytes);
+        if (opened) mappings.EndHostWrite(start + 8192, 64);
+        importing.store(false, std::memory_order_release);
+        importer.join();
+        Require(opened && refused);
+        Require(waited < std::chrono::seconds(1));
+    }
+    mappings.ForgetSection(section);
+    CloseHandle(section);
+}
+
 int main() {
     try {
         CheckConcurrentCollect();
         CheckPointerImportsAgainstStores();
+        CheckStoreBeforeChainedImports();
     } catch (const std::exception& error) {
         std::fprintf(stderr, "%s\n", error.what());
         return 1;

@@ -448,7 +448,7 @@ public:
 
     bool HostStoresOverlap(std::uintptr_t address, std::size_t bytes) {
         std::lock_guard lock(mutex);
-        if (ownedHostStores.empty()) return false;
+        if (ownedHostStores.empty() && waitingHostStores.empty()) return false;
         return hostStoresOverlap(pointerImportSpans(address, address + bytes));
     }
 
@@ -994,6 +994,12 @@ private:
         return count == ((address + bytes - 1) / ownedBlockBytes - address / ownedBlockBytes + 1);
     }
 
+    struct WaitingHostStore {
+        DWORD thread;
+        std::uintptr_t address;
+        std::uintptr_t end;
+    };
+
     struct PointerImport {
         DWORD thread;
         std::uintptr_t address;
@@ -1017,7 +1023,9 @@ private:
     }
 
     bool hostStoresOverlap(const std::vector<std::pair<std::uintptr_t, std::uintptr_t>>& spans) const {
-        return std::any_of(spans.begin(), spans.end(), [&](const auto& span) { return overlapsOwnedRange(ownedHostStores, span.first, span.second); });
+        return std::any_of(spans.begin(), spans.end(), [&](const auto& span) {
+            return overlapsOwnedRange(ownedHostStores, span.first, span.second) || std::any_of(waitingHostStores.begin(), waitingHostStores.end(), [&](const WaitingHostStore& waiting) { return waiting.address < span.second && span.first < waiting.end; });
+        });
     }
 
     bool waitsForPointerImport(std::uintptr_t address, std::uintptr_t end, DWORD thread) const {
@@ -1026,13 +1034,39 @@ private:
         });
     }
 
+    class WaitingHostStoreEntry {
+    public:
+        WaitingHostStoreEntry(std::vector<WaitingHostStore>& waiting, WaitingHostStore store) : waiting(waiting), store(store) {
+            waiting.push_back(store);
+        }
+
+        ~WaitingHostStoreEntry() {
+            const auto found = std::find_if(waiting.begin(), waiting.end(), [&](const WaitingHostStore& entry) { return entry.thread == store.thread && entry.address == store.address && entry.end == store.end; });
+            if (found != waiting.end()) waiting.erase(found);
+        }
+
+        WaitingHostStoreEntry(const WaitingHostStoreEntry&) = delete;
+        WaitingHostStoreEntry& operator=(const WaitingHostStoreEntry&) = delete;
+
+    private:
+        std::vector<WaitingHostStore>& waiting;
+        WaitingHostStore store;
+    };
+
     void waitForPointerImports(std::unique_lock<Lock>& lock, std::uintptr_t address, std::uintptr_t end) {
         if (openPointerImports.empty()) return;
         const auto thread = GetCurrentThreadId();
-        for (unsigned seconds = 0; waitsForPointerImport(address, end, thread);) {
-            if (pointerImportsDone.wait_for(lock, std::chrono::seconds(2)) == std::cv_status::no_timeout) continue;
-            seconds += 2;
-            std::fprintf(stderr, "[mappings] host write 0x%llx+0x%llx has waited %u s for a host-pointer import of the same pages\n", static_cast<unsigned long long>(address), static_cast<unsigned long long>(end - address), seconds);
+        if (!waitsForPointerImport(address, end, thread)) return;
+        const WaitingHostStoreEntry entry(waitingHostStores, {thread, address, end});
+        const auto started = std::chrono::steady_clock::now();
+        auto report = started + std::chrono::seconds(2);
+        while (waitsForPointerImport(address, end, thread)) {
+            pointerImportsDone.wait_until(lock, report);
+            const auto now = std::chrono::steady_clock::now();
+            if (now < report) continue;
+            report = now + std::chrono::seconds(2);
+            const auto waited = std::chrono::duration_cast<std::chrono::milliseconds>(now - started).count();
+            std::fprintf(stderr, "[mappings] host write 0x%llx+0x%llx has waited %lld ms for a host-pointer import of the same pages\n", static_cast<unsigned long long>(address), static_cast<unsigned long long>(end - address), static_cast<long long>(waited));
         }
     }
 
@@ -1987,6 +2021,7 @@ private:
     OwnedRanges ownedHostAccess;
     OwnedRanges ownedHostStores;
     std::vector<PointerImport> openPointerImports;
+    std::vector<WaitingHostStore> waitingHostStores;
     std::condition_variable_any pointerImportsDone;
     std::uint64_t nextOwned = 1;
     Ranges cleanRanges;
