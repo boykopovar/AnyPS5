@@ -3411,7 +3411,7 @@ void CheckEligibility(Context context) {
         decltype(clear)& action;
         ~Cleanup() { action(); }
     } cleanup{clear};
-    for (std::uint32_t field = 0u; field < 19u; ++field) {
+    for (std::uint32_t field = 0u; field < 20u; ++field) {
         auto invalid = target;
         std::string_view reason;
         switch (field) {
@@ -3422,7 +3422,7 @@ void CheckEligibility(Context context) {
             case 4u: invalid.htileAddress = 0u; reason = "HTILE"; break;
             case 5u: invalid.htileAddress += 16u; reason = "HTILE"; break;
             case 6u: invalid.htilePipeAligned = false; reason = "HTILE"; break;
-            case 7u: invalid.htileVrsEncoding = 1u; reason = "VRS"; break;
+            case 7u: invalid.htileVrsEncoding = 2u; reason = "VRS"; break;
             case 8u: invalid.clearDepth = 0.5f; reason = "clear value"; break;
             case 9u: invalid.htileAddress = invalid.address; reason = "overlap"; break;
             case 10u: metadata.Data()[HtileMetadataBytes(extent) - 1u] = std::byte{0x40}; reason = "clear value"; break;
@@ -3434,6 +3434,7 @@ void CheckEligibility(Context context) {
             case 16u: invalid.clearDepth = 1.0f; invalid.htileDepthOnly = true; reason = "clear value"; break;
             case 17u: { const std::uint32_t word = 0xfffc0000u; for (std::size_t offset = 0u; offset < HtileMetadataBytes(extent); offset += 4u) std::memcpy(metadata.Data() + offset, &word, 4u); } reason = "clear value"; break;
             case 18u: invalid.htileDepthOnly = true; { const std::uint32_t word = 0xfffffff0u; for (std::size_t offset = 0u; offset < HtileMetadataBytes(extent); offset += 4u) std::memcpy(metadata.Data() + offset, &word, 4u); } reason = "clear value"; break;
+            case 19u: invalid.htileVrsEncoding = 1u; invalid.htileDepthOnly = true; reason = "VRS"; break;
         }
         Require(DepthSurfaceView(context, invalid) != VK_NULL_HANDLE, "sampling ineligibility must preserve attachment rendering");
         TargetRefuses([&] { lookup(invalid); }, reason);
@@ -3453,6 +3454,16 @@ void CheckEligibility(Context context) {
             std::memset(metadata.Data(), 0, 65536u);
             TargetRefuses([&] { lookup(invalid); }, reason);
         }
+        clear();
+        std::memset(metadata.Data(), 0, 65536u);
+    }
+    {
+        auto vrs = target;
+        vrs.htileVrsEncoding = 1u;
+        const std::uint32_t word = 0x00000c00u;
+        for (std::size_t offset = 0u; offset < HtileMetadataBytes(extent); offset += 4u) std::memcpy(metadata.Data() + offset, &word, 4u);
+        DepthSurfaceView(context, vrs);
+        Require(lookup(vrs) != nullptr, "native depth whose HTILE keeps the two-bit VRS rate in bits 10 and 11 was not sampled");
         clear();
         std::memset(metadata.Data(), 0, 65536u);
     }
