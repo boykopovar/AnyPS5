@@ -77,7 +77,6 @@ int main() {
     Require(sceHttpUriBuild(built, nullptr, sizeof(built), &builtElement, buildPath) == invalidUrl);
     Require(errno == 71);
 
-    builtElement.path = const_cast<char*>("/ok");
     std::memset(built, 'Z', sizeof(built));
     Require(sceHttpUriBuild(built, nullptr, sizeof(built), &builtElement, 0) == 0 &&
             std::string(built) == "//");
@@ -92,5 +91,10 @@ int main() {
     Require(errno == 71);
     Require(sceHttpUriMerge(built, "http://example.com/a", "b", nullptr, sizeof(built), 0) == 0 &&
             std::string(built) == "http://example.com/b");
+
+    const std::string longRelative(20000, 'b');
+    std::size_t longRequired = 0;
+    Require(sceHttpUriMerge(nullptr, "http://example.com/a", longRelative.c_str(), &longRequired, 0, 0) == 0 &&
+            longRequired == 32832);
     return 0;
 }

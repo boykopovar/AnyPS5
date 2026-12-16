@@ -533,7 +533,8 @@ int APS5_VABI sceHttpUriMerge(char* merged_url, const char* url, const char* rel
     if (option != 0 || !url || !relative_uri) return ERROR_INVALID_VALUE;
 
     std::string urlCopy, relativeCopy;
-    if (!CopyGuestCString(url, urlCopy) || !CopyGuestCString(relative_uri, relativeCopy)) return ERROR_INVALID_URL;
+    if (!CopyGuestCString(url, urlCopy) || !HttpGuest::CopyText(relative_uri, URI_MAX_LENGTH, relativeCopy))
+        return ERROR_INVALID_URL;
     const std::string_view urlView(urlCopy), relativeView(relativeCopy);
 
     UriParts base;
