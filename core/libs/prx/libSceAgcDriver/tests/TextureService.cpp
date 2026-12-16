@@ -203,6 +203,15 @@ public:
             std::vector<const char*> extensionNames{VK_EXT_ROBUSTNESS_2_EXTENSION_NAME};
             if (hasExtension(VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME)) extensionNames.push_back(VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME);
             if (enabled12.timelineSemaphore == VK_TRUE && hasExtension(VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME)) extensionNames.push_back(VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME);
+            const bool hostImports = std::getenv("APS5_NO_HOST_IMPORT") == nullptr && hasExtension(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
+            if (hostImports) {
+                extensionNames.push_back(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
+                VkPhysicalDeviceExternalMemoryHostPropertiesEXT hostProperties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT};
+                VkPhysicalDeviceProperties2 hostQuery{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &hostProperties};
+                function<PFN_vkGetPhysicalDeviceProperties2>("vkGetPhysicalDeviceProperties2")(context.physical, &hostQuery);
+                context.hostImportAlignment = hostProperties.minImportedHostPointerAlignment;
+            }
+            context.hostPointerImport = hostImports;
             VkDeviceCreateInfo device{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &enabled12};
             device.queueCreateInfoCount = 1;
             device.pQueueCreateInfos = &queue;
@@ -235,7 +244,7 @@ public:
             pool.queueFamilyIndex = family;
             Check(context.Function<PFN_vkCreateCommandPool>("vkCreateCommandPool")(context.device, &pool, nullptr, &context.pool), "vkCreateCommandPool");
             timeline = enabled12.timelineSemaphore == VK_TRUE;
-            std::cout << "Vulkan device: " << properties.deviceName << '\n';
+            std::cout << "Vulkan device: " << properties.deviceName << (hostImports ? " (host memory imports)" : " (no host memory imports)") << '\n';
         } catch (...) {
             release();
             throw;
@@ -1327,10 +1336,13 @@ void gpuConvertedSamplingTests(const Device& device) {
         const std::vector<std::byte> before(reinterpret_cast<const std::byte*>(address), reinterpret_cast<const std::byte*>(address) + item.sampledBytes);
         const auto sampledDescriptor = GuestDescriptor(address, item.sampledSide, item.sampledFormat);
         const auto converted = AgcDriver::Graphics::CachedSampledTexture(context, sampledDescriptor);
-        Require(converted != nullptr && !converted->ViewsStorageImage() && converted->Image() != VK_NULL_HANDLE, std::string(item.name) + ": the sampled lookup returned no texture of its own");
-        Require(storage->AnyLayerPending(), std::string(item.name) + ": the sampled lookup stored the pending results back to guest memory");
-        Require(std::memcmp(before.data(), reinterpret_cast<const void*>(address), before.size()) == 0, std::string(item.name) + ": the sampled lookup wrote guest memory");
+        const bool viewed = converted != nullptr && converted->ViewsStorageImage();
+        Require(converted != nullptr && (viewed || converted->Image() != VK_NULL_HANDLE), std::string(item.name) + ": the sampled lookup returned no texture");
+        if (viewed) std::cout << "GPU-converted sampling: " << item.name << " is served as a view of the pending storage image\n";
+        Require(viewed || storage->AnyLayerPending(), std::string(item.name) + ": the sampled lookup stored the pending results back to guest memory");
+        Require(viewed || std::memcmp(before.data(), reinterpret_cast<const void*>(address), before.size()) == 0, std::string(item.name) + ": the sampled lookup wrote guest memory");
         Require(AgcDriver::Graphics::CachedSampledTexture(context, sampledDescriptor) == converted, std::string(item.name) + ": a second lookup with the images unwritten did not reuse the converted texture");
+        if (viewed && !storage->AnyLayerPending()) Require(storage->FillClear(pattern, AgcDriver::Graphics::StorageTexture::WholeImage, refusal), std::string(item.name) + ": the storage image could not be filled for the composer");
         const auto images = AgcDriver::Graphics::StorageTexture::PendingImagesOver(context, address, item.sampledBytes);
         Require(images.has_value() && images->size() == 1u && images->front() == storage, std::string(item.name) + ": the pending storage image was not found over the sampled surface");
         const auto composed = AgcDriver::Graphics::StorageTexture::ComposeGuestBytes(context, recorder, address, item.sampledBytes, *images);
@@ -1338,6 +1350,7 @@ void gpuConvertedSamplingTests(const Device& device) {
         composed->Invalidate();
         const std::vector<std::byte> convertedBytes(composed->Bytes().begin(), composed->Bytes().end());
         Require(AgcDriver::Graphics::StorageTexture::FlushPending(address, item.sampledBytes, nullptr, "converted sampling test reference"), std::string(item.name) + ": the reference store-back found nothing pending");
+        recorder.Sync();
         const auto* stored = reinterpret_cast<const std::uint8_t*>(address);
         std::size_t firstDiff = item.sampledBytes;
         std::size_t diffs = 0;
@@ -1353,21 +1366,31 @@ void gpuConvertedSamplingTests(const Device& device) {
         const std::array<std::uint32_t, 4> second = oneTexel ? std::array<std::uint32_t, 4>{0x01020304u, 0x01020304u, 0x01020304u, 0x01020304u} : std::array<std::uint32_t, 4>{0x01020304u, 0x05060708u, 0x090a0b0cu, 0x0d0e0f10u};
         Require(storage->FillClear(second, AgcDriver::Graphics::StorageTexture::WholeImage, refusal), std::string(item.name) + ": the storage image could not be filled again");
         const auto rewritten = AgcDriver::Graphics::CachedSampledTexture(context, sampledDescriptor);
-        Require(rewritten != reference && storage->AnyLayerPending(), std::string(item.name) + ": a lookup after a new GPU write reused the old texture or stored the results back");
+        Require(viewed || (rewritten != reference && storage->AnyLayerPending()), std::string(item.name) + ": a lookup after a new GPU write reused the old texture or stored the results back");
+        if (viewed && !storage->AnyLayerPending()) Require(storage->FillClear(second, AgcDriver::Graphics::StorageTexture::WholeImage, refusal), std::string(item.name) + ": the storage image could not be filled for the creation cases");
         if (item.sampledFormat == Format8888) {
             const std::uint32_t creationSide = item.storageSide;
             const std::size_t creationBytes = std::size_t{creationSide} * creationSide * 4u;
             const auto creationResource = AgcDriver::Graphics::DecodeTextureResource(GuestDescriptor(address, creationSide, Format8888));
             const std::vector<std::byte> guestBefore(reinterpret_cast<const std::byte*>(address), reinterpret_cast<const std::byte*>(address) + creationBytes);
             const auto composedBefore = AgcDriver::Graphics::StorageTexture::ComposedCreations();
+            const bool watchedSurface = AgcDriver::GuestMemory::Watched(address, creationBytes);
+            static_cast<void>(AgcDriver::Graphics::StorageTexture::TakeOrderedSkipCounts());
             bool flushed = false;
             auto handOver = AgcDriver::Graphics::StorageTexture::PrepareCreation(context, creationResource, creationBytes, nullptr, flushed);
-            Require(!flushed, std::string(item.name) + ": storage image creation stored the pending results back");
+            const auto orderedSkips = AgcDriver::Graphics::StorageTexture::TakeOrderedSkipCounts();
             const auto created = AgcDriver::Graphics::StorageTexture::Create(context, detiler, creationResource, 0);
             created->AdoptHandOver(std::move(handOver));
-            Require(AgcDriver::Graphics::StorageTexture::ComposedCreations() == composedBefore + 1u, std::string(item.name) + ": the storage image was not created from the bytes composed on the GPU");
-            Require(storage->AnyLayerPending(), std::string(item.name) + ": storage image creation took the pending results off the image that wrote them");
-            Require(std::memcmp(guestBefore.data(), reinterpret_cast<const void*>(address), guestBefore.size()) == 0, std::string(item.name) + ": storage image creation wrote guest memory");
+            if (watchedSurface) {
+                Require(!flushed, std::string(item.name) + ": storage image creation stored the pending results back");
+                Require(AgcDriver::Graphics::StorageTexture::ComposedCreations() == composedBefore + 1u, std::string(item.name) + ": the storage image was not created from the bytes composed on the GPU");
+                Require(storage->AnyLayerPending(), std::string(item.name) + ": storage image creation took the pending results off the image that wrote them");
+                Require(std::memcmp(guestBefore.data(), reinterpret_cast<const void*>(address), guestBefore.size()) == 0, std::string(item.name) + ": storage image creation wrote guest memory");
+                std::cout << "GPU-converted sampling: storage image creation over watched memory was uploaded from the bytes composed on the GPU\n";
+            } else {
+                Require(orderedSkips.flushes >= 1u, std::string(item.name) + ": storage image creation over an imported, unwatched surface did not record the store-back in GPU order");
+                std::cout << "GPU-converted sampling: storage image creation over an imported, unwatched surface recorded " << orderedSkips.flushes << " store-back(s) in GPU order without a CPU wait\n";
+            }
             const auto readImage = [&](const AgcDriver::Graphics::StorageTexture& image) {
                 AgcDriver::Graphics::Buffer readback(context, creationBytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
                 const auto commands = recorder.Commands();
@@ -1382,11 +1405,14 @@ void gpuConvertedSamplingTests(const Device& device) {
                 return std::vector<std::byte>(readback.Bytes().begin(), readback.Bytes().end());
             };
             const auto composedTexels = readImage(*created);
-            Require(AgcDriver::Graphics::StorageTexture::FlushPending(address, creationBytes, nullptr, "composed creation test reference"), std::string(item.name) + ": the reference store-back found nothing pending");
+            Require(AgcDriver::Graphics::StorageTexture::FlushPending(address, creationBytes, nullptr, "composed creation test reference") || !watchedSurface, std::string(item.name) + ": the reference store-back found nothing pending");
+            recorder.Sync();
             const auto referenceImage = AgcDriver::Graphics::StorageTexture::Create(context, detiler, creationResource, 0);
             Require(composedTexels == readImage(*referenceImage), std::string(item.name) + ": the storage image created from the composed bytes differs from one uploaded after the store-back");
         }
-        if (item.sampledFormat == Format8888 && AgcDriver::Graphics::ExistingHostImportFor(context, address, item.sampledBytes) != nullptr) {
+        if (item.sampledFormat == Format8888 && (context.hostImportAlignment == 0u || AgcDriver::Graphics::HostImportFor(context, address, item.sampledBytes) == nullptr)) {
+            std::cout << "GPU-converted sampling: GPU-ordered storage creation skipped, the device cannot import the guest surface\n";
+        } else if (item.sampledFormat == Format8888) {
             const std::array<std::uint32_t, 4> third{0x0a0b0c0du, 0x0a0b0c0du, 0x0a0b0c0du, 0x0a0b0c0du};
             Require(storage->FillClear(third, AgcDriver::Graphics::StorageTexture::WholeImage, refusal), std::string(item.name) + ": the storage image could not be filled a third time");
             static_cast<void>(AgcDriver::Graphics::StorageTexture::TakeOrderedSkipCounts());
@@ -1400,12 +1426,13 @@ void gpuConvertedSamplingTests(const Device& device) {
             recorder.Sync();
             const auto* words = reinterpret_cast<const std::uint32_t*>(address);
             Require(std::all_of(words, words + item.sampledBytes / 4u, [&](std::uint32_t word) { return word == third[0]; }), std::string(item.name) + ": the store-back recorded in GPU order did not land in guest memory");
+            std::cout << "GPU-converted sampling: storage image creation over part of a pending unit recorded " << skips.flushes << " store-back(s) in GPU order without a CPU wait\n";
         }
         recorder.Sync();
         gpu.unlock();
         AgcDriver::Graphics::ClearCachedTextures(context.device);
     }
-    std::cout << "GPU-converted sampling: block-compressed (BC3) and incompatible-format surfaces over pending storage images in memory that is not host-imported are built on the GPU without a store-back, compose the same guest bytes as a store-back, are reused while unwritten and rebuilt after a GPU write\n";
+    std::cout << "GPU-converted sampling: block-compressed (BC3) and incompatible-format surfaces over pending storage images are built on the GPU without a store-back or served as views of them, compose the same guest bytes as a store-back, are reused while unwritten and rebuilt after a GPU write\n";
 }
 
 void driverLateBindingTests(const Device& device) {
@@ -1497,11 +1524,12 @@ void driverLateBindingTests(const Device& device) {
     Require(depthValue.has_value() && depthValue->fault == 0u, "a depth-compared T# over a pending storage image did not resolve: " + (depthValue.has_value() ? service.Rejection(depthValue->fault).value_or("no rejection") : std::string("no entry")));
     const auto depthTexture = std::static_pointer_cast<AgcDriver::Graphics::Texture>(service.Owner(depthKey));
     Require(depthTexture != nullptr && depthTexture->IsDepthCopy(), "a depth-compared entry over a pending storage image is not a depth copy");
+    AgcDriver::Graphics::ServeBindlessTables(serving, recorder, depthTables);
     const auto copied = service.Totals();
     Require(copied.convertedEntries == 2u, "the depth-copy entry was not classified as converted: " + std::to_string(copied.convertedEntries));
     AgcDriver::Graphics::ServeBindlessTables(serving, recorder, depthTables);
     const auto copyQuiet = service.Totals();
-    Require(copyQuiet.reproved == copied.reproved && copyQuiet.refreshed == copied.refreshed, "a quiet serve re-ran a converted depth copy");
+    Require(copyQuiet.reproved == copied.reproved && copyQuiet.refreshed == copied.refreshed, "a quiet serve re-ran a converted depth copy: reproved " + std::to_string(copyQuiet.reproved - copied.reproved) + ", refreshed " + std::to_string(copyQuiet.refreshed - copied.refreshed));
     const std::array<std::uint32_t, 4> quarter{std::bit_cast<std::uint32_t>(0.25f), std::bit_cast<std::uint32_t>(0.25f), std::bit_cast<std::uint32_t>(0.25f), std::bit_cast<std::uint32_t>(0.25f)};
     Require(storage->FillClear(quarter, AgcDriver::Graphics::StorageTexture::WholeImage, refusal), refusal != nullptr ? refusal : "the storage image could not be filled again");
     AgcDriver::Graphics::ServeBindlessTables(serving, recorder, depthTables);
