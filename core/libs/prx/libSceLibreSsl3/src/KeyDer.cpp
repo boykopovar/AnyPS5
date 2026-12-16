@@ -1750,16 +1750,16 @@ LibreSsl3Pkcs8PrivKeyInfo* APS5_VABI d2i_PKCS8_PRIV_KEY_INFO_bio_nid_postfix(
 LibreSsl3Certificate* APS5_VABI d2i_X509_bio_nid_postfix(LibreSsl::Bio* bio, LibreSsl3Certificate** output) {
     std::vector<unsigned char> bytes;
     if (!ReadSingleDerObjectFromBio(bio, bytes)) return nullptr;
-    std::span<const unsigned char> input(bytes);
-    LibreSsl3Certificate* certificate = DecodeCertificate_nid_no_patch(input);
-    if (!certificate) return nullptr;
     if (output) {
         if (auto* const previous = *output) {
             std::atomic_ref<std::int32_t> references(reinterpret_cast<LibreSsl3X509*>(previous)->references);
             if (references.fetch_sub(1, std::memory_order_acq_rel) == 1) FreeCertificate_nid_no_patch(previous);
+            *output = nullptr;
         }
-        *output = certificate;
     }
+    std::span<const unsigned char> input(bytes);
+    LibreSsl3Certificate* certificate = DecodeCertificate_nid_no_patch(input);
+    if (certificate && output) *output = certificate;
     return certificate;
 }
 
