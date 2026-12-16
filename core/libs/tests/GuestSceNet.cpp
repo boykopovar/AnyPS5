@@ -775,6 +775,36 @@ static void CheckIfFlags() {
         Require(Throws([interfaceId] { sceNetConfigDownInterface(interfaceId); }));
         Require(Throws([interfaceId] { sceNetConfigUpInterface(interfaceId); }));
     }
+    Require(sceNetConfigUnsetIfFlags(0, 0x1) == 0);
+    Require(sceNetConfigGetIfFlags(0, &flags) == 0);
+    Require(flags == 0x8048);
+    Require(sceNetConfigUnsetIfFlags(0, 0) == 0);
+    Require(sceNetConfigGetIfFlags(0, &flags) == 0);
+    Require(flags == 0x8048);
+    Require(sceNetConfigSetIfFlags(0, 0) == 0);
+    Require(sceNetConfigGetIfFlags(0, &flags) == 0);
+    Require(flags == 0x8048);
+    Require(sceNetConfigSetIfFlags(0, 0x1) == 0);
+    Require(sceNetConfigGetIfFlags(0, &flags) == 0);
+    Require(flags == 0x8049);
+    Require(sceNetConfigDownInterface(0) == 0);
+    Require(sceNetConfigUpInterfaceWithFlags(0, 0) == 0);
+    Require(sceNetConfigGetIfFlags(0, &flags) == 0);
+    Require(flags == 0x8049);
+    Require(sceNetConfigDownInterface(0) == 0);
+    Require(sceNetConfigUpInterfaceWithFlags(0, 0x1) == 0);
+    Require(sceNetConfigGetIfFlags(0, &flags) == 0);
+    Require(flags == 0x8049);
+    for (const std::uint32_t interfaceId : {1u, 4u, 10u, 0xffffffffu}) {
+        Require(Throws([interfaceId] { sceNetConfigSetIfFlags(interfaceId, 0x1); }));
+        Require(Throws([interfaceId] { sceNetConfigUnsetIfFlags(interfaceId, 0x1); }));
+        Require(Throws([interfaceId] { sceNetConfigUpInterfaceWithFlags(interfaceId, 0x1); }));
+    }
+    for (const std::uint32_t unsupportedFlags : {0x2u, 0x8u, 0x40u, 0x8000u, 0xffffffffu}) {
+        Require(Throws([unsupportedFlags] { sceNetConfigSetIfFlags(0, unsupportedFlags); }));
+        Require(Throws([unsupportedFlags] { sceNetConfigUnsetIfFlags(0, unsupportedFlags); }));
+        Require(Throws([unsupportedFlags] { sceNetConfigUpInterfaceWithFlags(0, unsupportedFlags); }));
+    }
 }
 
 static void CheckNetMemory() {
