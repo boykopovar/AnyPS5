@@ -6665,6 +6665,9 @@ bool StorageTexture::FlushPending(std::uint64_t address, std::size_t bytes, cons
         if (texture->readTrapped.load(std::memory_order_acquire)) trapped.push_back(texture.get());
     }
     const auto previousReason = std::exchange(flushReason, reason);
+    // An ordered skip only records the stores: nothing waits for them here, so a read-trapped
+    // image keeps its pages trapped until the resolver waits for the recorded store.
+    const auto previousUnwaited = std::exchange(unwaitedStore, unwaitedStore || orderedSkip);
     for (const auto& texture : flush) {
         try {
             // Only the pending layers the access overlaps are stored; the others stay pending (the
@@ -6675,6 +6678,7 @@ bool StorageTexture::FlushPending(std::uint64_t address, std::size_t bytes, cons
             if (std::find(trapped.begin(), trapped.end(), texture.get()) != trapped.end()) failed.push_back(texture.get());
         }
     }
+    unwaitedStore = previousUnwaited;
     flushReason = previousReason;
 #if defined(__APPLE__) || defined(__linux__) || defined(_WIN32)
     if (!failed.empty()) {
@@ -7363,7 +7367,9 @@ void StorageTexture::StoreReadbackBeforeLabel(const char* reason, VkDevice devic
             if (trap && texture->readTrapped.load(std::memory_order_acquire)) {
                 if (!completionCandidate && texture->readTrapGeneration == generation) continue;
                 texture->writtenOccasionally.store(false, std::memory_order_relaxed);
-                if (!completionCandidate && !sharesPage(texture) && GuestWriteWatch::GuestWriteWatchTrapReads_nid_postfix(address, bytes)) {
+                // A mapping aliasing the image may have appeared since the trap dropped; reads through it
+                // would not trip the trap, so an aliased image takes the occasional store instead.
+                if (!completionCandidate && !sharesPage(texture) && !DirectMemoryAliased_nid_postfix(address, bytes) && GuestWriteWatch::GuestWriteWatchTrapReads_nid_postfix(address, bytes)) {
                     texture->readTrapGeneration = generation;
                     continue;
                 }
@@ -9799,10 +9805,11 @@ void StorageTexture::storeLayers(const std::vector<bool>& layers) {
     if (lastStored <= firstStored) return;
     // A read-trapped image's results go to the import itself (after the shadowed units over the
     // span are published), never into a unit shadow nothing would publish before the CPU reads
-    // the import. A store no access waits for (an eviction, a refresh, an explicit write-back) that
-    // is only recorded leaves the pages trapped: the next access resolves the trap, and the resolver
-    // waits for the pending writes before the pages become readable. A FlushPending store is waited
-    // for by the access that asked for it (the batch holding it is synced) and releases the trap.
+    // the import. A store no access waits for (an eviction, a refresh, an explicit write-back, a
+    // FlushPending under an ordered skip) that is only recorded leaves the pages trapped: the next
+    // access resolves the trap, and the resolver waits for the pending writes before the pages become
+    // readable. Any other FlushPending store is waited for by the access that asked for it (the batch
+    // holding it is synced) and releases the trap.
     const bool trapped = readTrapped.load(std::memory_order_acquire);
     struct ReleaseReadTrap {
         StorageTexture& texture;
