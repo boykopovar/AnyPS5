@@ -146,5 +146,60 @@ int main() {
     Require(sceCustomMusicNetErrnoLoc() != nullptr, __LINE__);
     RequireSameOutcome(sceCustomMusicNetBind, sceNetBind_nid_postfix, __LINE__, -1, static_cast<const void*>(nullptr), 0U);
     RequireSameOutcome(sceCustomMusicSelect, select_nid_postfix, __LINE__, -1, static_cast<void*>(nullptr), static_cast<void*>(nullptr), static_cast<void*>(nullptr), static_cast<const void*>(nullptr));
+    {
+        const auto requireSameWaitError = [](int eid, NetEpollEvent* events, int maxevents, int timeout, unsigned line) {
+            *sceNetErrnoLoc() = 0;
+            const int wrapperResult = sceCustomMusicNetEpollWait(eid, events, maxevents, timeout);
+            const int wrapperErrno = *sceNetErrnoLoc();
+            *sceNetErrnoLoc() = 0;
+            const int calleeResult = sceNetEpollWait(eid, events, maxevents, timeout);
+            const int calleeErrno = *sceNetErrnoLoc();
+            Require(wrapperResult < 0 && wrapperResult == calleeResult && wrapperErrno != 0 && wrapperErrno == calleeErrno, line);
+        };
+        const int epoll = sceCustomMusicNetEpollCreate("custom-music-epoll", 0);
+        Require(epoll >= 0, __LINE__);
+        NetEpollEvent ready {};
+        Require(sceCustomMusicNetEpollWait(epoll, &ready, 1, 0) == 0, __LINE__);
+
+        const int receiver = sceCustomMusicNetSocket("custom-music-rx", 2, 2, 17);
+        const int sender = sceCustomMusicNetSocket("custom-music-tx", 2, 2, 17);
+        Require(receiver >= 0 && sender >= 0, __LINE__);
+        std::array<std::uint8_t, 16> address {16, 2, 0, 0, 127, 0, 0, 1};
+        Require(sceCustomMusicNetBind(receiver, address.data(), static_cast<std::uint32_t>(address.size())) == 0, __LINE__);
+        std::uint32_t addressSize = static_cast<std::uint32_t>(address.size());
+        Require(sceNetGetsockname(receiver, address.data(), &addressSize) == 0 && addressSize == address.size(), __LINE__);
+
+        constexpr std::uint64_t expectedData = 0x123456789abcdef0ULL;
+        NetEpollEvent registration {};
+        registration.events = 1;
+        registration.data.u64 = expectedData;
+        Require(sceCustomMusicNetEpollControl(epoll, 1, receiver, &registration) == 0, __LINE__);
+        Require(sceCustomMusicNetEpollWait(epoll, &ready, 1, 0) == 0, __LINE__);
+
+        Require(sceCustomMusicNetConnect(sender, address.data(), static_cast<std::uint32_t>(address.size())) == 0, __LINE__);
+        const std::array<char, 4> payload {'e', 'p', 'o', 'l'};
+        Require(sceCustomMusicNetSend(sender, payload.data(), payload.size(), 0) == static_cast<std::int64_t>(payload.size()), __LINE__);
+
+        ready = NetEpollEvent {};
+        Require(sceCustomMusicNetEpollWait(epoll, &ready, 1, 1000000) == 1, __LINE__);
+        Require(ready.ident == static_cast<std::uint64_t>(receiver), __LINE__);
+        Require(ready.data.u64 == expectedData, __LINE__);
+        Require((ready.events & 1u) != 0 && ready.reserved == 0, __LINE__);
+
+        std::array<char, 4> received {};
+        Require(sceCustomMusicNetRecv(receiver, received.data(), received.size(), 0) == static_cast<std::int64_t>(payload.size()), __LINE__);
+        Require(std::memcmp(received.data(), payload.data(), payload.size()) == 0, __LINE__);
+        Require(sceCustomMusicNetEpollWait(epoll, &ready, 1, 0) == 0, __LINE__);
+
+        requireSameWaitError(epoll, nullptr, 1, 0, __LINE__);
+        requireSameWaitError(epoll, &ready, 0, 0, __LINE__);
+        requireSameWaitError(epoll, &ready, -1, 0, __LINE__);
+        requireSameWaitError(-1, &ready, 1, 0, __LINE__);
+
+        Require(sceCustomMusicNetSocketClose(sender) == 0, __LINE__);
+        Require(sceCustomMusicNetSocketClose(receiver) == 0, __LINE__);
+        Require(sceCustomMusicNetEpollDestroy(epoll) == 0, __LINE__);
+        requireSameWaitError(epoll, &ready, 1, 0, __LINE__);
+    }
     return 0;
 }
