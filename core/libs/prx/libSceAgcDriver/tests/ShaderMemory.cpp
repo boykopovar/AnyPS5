@@ -5545,7 +5545,7 @@ void verifyTableEdgeStore() {
     std::cout << "table edge store passed\n";
 }
 
-void verifySharedTableBudget(const ShaderRecompiler::ShaderInfo& info, ShaderRecompiler::ResourceSnapshot snapshot, std::uint64_t memoKey) {
+void verifySharedTableBudget(const ShaderRecompiler::ShaderInfo& info, ShaderRecompiler::ResourceSnapshot snapshot, std::uint64_t memoKey, bool reuse) {
     using namespace ShaderRecompiler;
     namespace Abi = ImageTableAbi;
     auto& column = snapshot.tables.tables.front();
@@ -5556,7 +5556,12 @@ void verifySharedTableBudget(const ShaderRecompiler::ShaderInfo& info, ShaderRec
         wide.reserve((std::size_t{1} << 23u) + 1u);
         column.codes = SharedValues<std::uint32_t>(std::move(wide));
         const auto first = ResourceMaterializer::ResolveImageTablesShared(info, snapshot, memoKey);
-        require(ResourceMaterializer::ResolveImageTablesShared(info, snapshot, memoKey) == first, "shared table budget: a live column larger than the memo prevented reuse");
+        const auto repeated = ResourceMaterializer::ResolveImageTablesShared(info, snapshot, memoKey);
+        if (!reuse) {
+            require(repeated != first && *repeated == *first, "shared table budget: a large column did not resolve independently with reuse disabled");
+            return;
+        }
+        require(repeated == first, "shared table budget: a live column larger than the memo prevented reuse");
     }
     const auto first = column.base;
     column.codes = SharedValues<std::uint32_t>(std::vector<std::uint32_t>(Abi::MaxKeys));
@@ -5585,6 +5590,7 @@ void verifySharedTableBudget(const ShaderRecompiler::ShaderInfo& info, ShaderRec
 void verifySharedImageTableResolution() {
     using namespace ShaderRecompiler;
     namespace Abi = ImageTableAbi;
+    const bool reuse = std::getenv("APS5_NO_TABLE_RESOLUTION_REUSE") == nullptr;
     for (const auto count : {1u, 32u, 64u, 65u, 129u}) {
         ShaderInfo info;
         ImageResource image;
@@ -5610,16 +5616,19 @@ void verifySharedImageTableResolution() {
         const DescriptorValue words{TableT(reinterpret_cast<const void*>(std::uintptr_t{0x100000000ull}), TableFormat32UInt, TableType2D), 8u, 0xffu};
         column.words = SharedValues<DescriptorValue>({words});
         const auto memoKey = 0x72736f6c76650000ull + count;
-        if (count == 1u) verifySharedTableBudget(info, snapshot, memoKey);
+        if (count == 1u) verifySharedTableBudget(info, snapshot, memoKey, reuse);
         const auto held = ResourceMaterializer::ResolveImageTablesShared(info, snapshot, memoKey);
         require(held->faults == 0u && held->elements.size() == 1u && held->elements[0].words == words.dwords, "shared image tables: the integer image was not resolved");
         const auto before = allocationCount;
         for (unsigned call = 0; call < 100u; ++call) {
             const auto resolved = ResourceMaterializer::ResolveImageTablesShared(info, snapshot, memoKey);
-            require(resolved == held, "shared image tables: an unchanged snapshot was not reused");
+            if (reuse) require(resolved == held, "shared image tables: an unchanged snapshot was not reused");
+            else require(resolved != held && *resolved == *held, "shared image tables: a snapshot did not resolve independently with reuse disabled");
         }
         const auto allocations = allocationCount - before;
-        require(std::getenv("APS5_VERIFY_TABLE_RESOLUTION_REUSE") != nullptr || allocations <= (count <= 64u ? 0u : 100u), ("shared image tables: " + std::to_string(count) + " images required " + std::to_string(allocations) + " allocations on cache hits").c_str());
+        if (reuse && std::getenv("APS5_VERIFY_TABLE_RESOLUTION_REUSE") == nullptr) {
+            require(allocations <= (count <= 64u ? 0u : 100u), ("shared image tables: " + std::to_string(count) + " images required " + std::to_string(allocations) + " allocations on cache hits").c_str());
+        }
         snapshot.samplers[0].dwords[0] |= 1u << 29u;
         const auto reducing = ResourceMaterializer::ResolveImageTablesShared(info, snapshot, memoKey);
         const auto mapStart = reducing->map.at(Abi::TableHeader(0u) + Abi::TableMapStart);
@@ -5627,7 +5636,8 @@ void verifySharedImageTableResolution() {
         const auto flags = reducing->map.at(record + Abi::ImageRecordFlags);
         require(reducing != held && reducing->faults == 1u && (flags & Abi::PoisonFlag) != 0u && reducing->poison.at(flags & ~Abi::PoisonFlag).reason == Abi::PoisonReason::Reduction, "shared image tables: a changed reduction sampler reused an incompatible image");
         snapshot.samplers[0].dwords[0] &= ~(1u << 29u);
-        require(ResourceMaterializer::ResolveImageTablesShared(info, snapshot, memoKey) == held, "shared image tables: restoring the sampler did not restore its resolution");
+        const auto restored = ResourceMaterializer::ResolveImageTablesShared(info, snapshot, memoKey);
+        require(*restored == *held && (restored == held) == reuse, "shared image tables: restoring the sampler did not restore its resolution with the requested reuse mode");
         auto changed = words;
         changed.dwords[0] += 16u;
         column.words = SharedValues<DescriptorValue>({changed});
