@@ -4,6 +4,7 @@
 #include "SceTypes.hpp"
 #include <array>
 #include <cerrno>
+#include <csignal>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -17,6 +18,7 @@
 #include <windows.h>
 #else
 #include <sys/mman.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #endif
 
@@ -781,6 +783,36 @@ static int testXml() {
     return ok ? 0 : 1;
 }
 
+static int testPanic() {
+#ifdef _WIN32
+    char self[MAX_PATH]{};
+    const DWORD pathSize = GetModuleFileNameA(nullptr, self, MAX_PATH);
+    if (pathSize == 0 || pathSize == MAX_PATH) return 1;
+    STARTUPINFOA startup{};
+    startup.cb = sizeof(startup);
+    PROCESS_INFORMATION child{};
+    std::string command = std::string("\"") + self + "\" panic-child";
+    if (!CreateProcessA(self, command.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &startup, &child)) return 1;
+    const DWORD wait = WaitForSingleObject(child.hProcess, 10000);
+    if (wait != WAIT_OBJECT_0) TerminateProcess(child.hProcess, 1);
+    DWORD code = 0;
+    const BOOL gotCode = GetExitCodeProcess(child.hProcess, &code);
+    CloseHandle(child.hThread);
+    CloseHandle(child.hProcess);
+    return expect(wait == WAIT_OBJECT_0 && gotCode && code == 42, "sceNpPanic did not raise SIGABRT in child process") ? 0 : 1;
+#else
+    const pid_t pid = ::fork();
+    if (pid < 0) return 1;
+    if (pid == 0) {
+        std::signal(SIGABRT, [](int) { std::_Exit(42); });
+        sceNpPanic();
+    }
+    int status = 0;
+    if (::waitpid(pid, &status, 0) != pid) return 1;
+    return expect(WIFEXITED(status) && WEXITSTATUS(status) == 42, "sceNpPanic did not raise SIGABRT in child process") ? 0 : 1;
+#endif
+}
+
 int main(int argc, char** argv) {
     if (argc != 2) return 2;
     int status = 2;
@@ -792,6 +824,14 @@ int main(int argc, char** argv) {
     else if (std::strcmp(argv[1], "alloc") == 0) status = testAlloc();
     else if (std::strcmp(argv[1], "jws") == 0) status = testJws();
     else if (std::strcmp(argv[1], "xml") == 0) status = testXml();
+    else if (std::strcmp(argv[1], "panic") == 0) status = testPanic();
+    else if (std::strcmp(argv[1], "panic-child") == 0) {
+#ifdef _WIN32
+        _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
+#endif
+        std::signal(SIGABRT, [](int) { std::_Exit(42); });
+        sceNpPanic();
+    }
     if (status == 0) std::printf("NpCommon %s tests passed\n", argv[1]);
     return status;
 }
