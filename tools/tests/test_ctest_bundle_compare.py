@@ -236,6 +236,82 @@ class BundleValidationTests(BundleFixture, unittest.TestCase):
         self.assertEqual({path.name: path.read_bytes() for path in directory.iterdir()}, before)
 
 
+    def valid(self):
+        return self.manifest(self.bundle())
+
+    def reject(self, mutate, message):
+        manifest = self.valid()
+        mutate(manifest)
+        with self.assertRaisesRegex(ValueError, message):
+            subject._validate_manifest(manifest)
+
+    def test_a_collected_manifest_is_accepted(self):
+        self.assertIsNone(subject._validate_manifest(self.valid()))
+
+    def test_the_manifest_must_be_a_collected_bundle_of_this_format(self):
+        self.reject(lambda manifest: manifest.update(format="other"), "expected a collected")
+        self.reject(lambda manifest: manifest.update(phase="prepared"), "expected a collected")
+
+    def test_every_required_section_must_be_an_object(self):
+        for section in ("ci", "runner", "toolchain", "test", "reports"):
+            with self.subTest(section=section):
+                self.reject(lambda manifest, section=section: manifest.pop(section), f"{section}: expected an object")
+
+    def test_the_toolchain_identifier_flag_must_be_boolean(self):
+        self.reject(lambda manifest: manifest["toolchain"].update(winlibs_identifiers_are_configured="yes"),
+                    "toolchain.winlibs_identifiers_are_configured: expected a boolean")
+
+    def test_the_step_outcome_and_exit_code_are_validated(self):
+        self.reject(lambda manifest: manifest["test"].update(step_outcome="unknown"),
+                    "test.step_outcome: unsupported outcome")
+        self.reject(lambda manifest: manifest["test"].update(exit_code="0"),
+                    "test.exit_code: expected an integer or null")
+        self.reject(lambda manifest: manifest["test"].update(exit_code=True),
+                    "test.exit_code: expected an integer or null")
+
+    def test_pr_heads_and_numbers_must_align_and_be_well_formed(self):
+        self.reject(lambda manifest: manifest["test"].update(pr_numbers=["1"]),
+                    "test: ordered PR heads and numbers must be equally sized arrays")
+        self.reject(lambda manifest: manifest["test"].update(pr_heads=[None], pr_numbers=["1"]),
+                    "test.pr_heads: null head")
+        self.reject(lambda manifest: manifest["test"].update(pr_heads=["a" * 40], pr_numbers=["0"]),
+                    "test.pr_numbers: invalid PR number")
+
+    def test_the_report_descriptors_must_be_the_allowlisted_pair(self):
+        self.reject(lambda manifest: manifest["reports"].pop("log"),
+                    "reports must contain exactly junit and log descriptors")
+        self.reject(lambda manifest: manifest["reports"]["junit"].update(path="other.xml"),
+                    "reports.junit: expected allowlisted path ctest.xml")
+        self.reject(lambda manifest: manifest["reports"]["junit"].update(state="unexpected"),
+                    "reports.junit: unsupported report state")
+
+    def test_an_available_report_needs_a_size_and_a_hash(self):
+        self.reject(lambda manifest: manifest["reports"]["junit"].update(sha256=None),
+                    "reports.junit: available report needs a bounded size and SHA256")
+
+    def test_source_matches_preparation_must_be_boolean_and_consistent(self):
+        self.reject(lambda manifest: manifest.update(source_matches_preparation="yes"),
+                    "source_matches_preparation: expected a boolean or null")
+        self.reject(lambda manifest: manifest["source_at_collection"].update(head="e" * 40),
+                    "source_matches_preparation contradicts source evidence")
+        for field, value in (("tracked_dirty", True), ("error", "synthetic failure")):
+            with self.subTest(field=field):
+                self.reject(
+                    lambda manifest, field=field, value=value: (
+                        manifest["source"].update({field: value}),
+                        manifest["source_at_collection"].update({field: value})),
+                    "source_matches_preparation contradicts source evidence")
+
+    def test_a_declared_mismatch_is_not_a_contradiction(self):
+        manifest = self.valid()
+        manifest["source_at_collection"]["head"] = "e" * 40
+        manifest["source_matches_preparation"] = False
+        try:
+            subject._validate_manifest(manifest)
+        except ValueError as error:
+            self.fail(f"a declared mismatch was rejected: {error}")
+
+
 class OutcomeTests(BundleFixture, unittest.TestCase):
     def test_recognized_states_keep_skips_and_nonexecution_distinct(self):
         cases = [{"name": "passed"}, failure(),
