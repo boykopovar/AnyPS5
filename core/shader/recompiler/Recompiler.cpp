@@ -2093,14 +2093,25 @@ void validateCompressedSIntExports(SourceEntry& source, const RecompileRequest& 
     }
 }
 
-// For callers that do not already hold source.mutex: takes it only when a signed integer target is
-// bound, so the common draw never waits behind a compile of the same source.
 void validateCompressedSIntExportsUnlocked(SourceEntry& source, const RecompileRequest& request) {
     if (!request.context.pixel) return;
     const auto& packings = request.context.pixel->targetExportPacking;
     if (std::ranges::none_of(packings, [](ColorExportPacking packing) { return packing == ColorExportPacking::Sint; })) return;
     std::lock_guard lock(source.mutex);
     validateCompressedSIntExports(source, request);
+}
+
+bool validateCompressedSIntExportsIfMemoized(SourceEntry& source, const RecompileRequest& request, bool* contended) {
+    if (!request.context.pixel) return true;
+    const auto& packings = request.context.pixel->targetExportPacking;
+    if (std::ranges::none_of(packings, [](ColorExportPacking packing) { return packing == ColorExportPacking::Sint; })) return true;
+    std::unique_lock lock(source.mutex, std::try_to_lock);
+    if (!lock.owns_lock()) {
+        if (contended != nullptr) *contended = true;
+        return false;
+    }
+    validateCompressedSIntExports(source, request);
+    return true;
 }
 
 std::shared_ptr<const CompiledVariant> findOrCompileVariant(SourceEntry& source, const RecompileRequest& request, bool& cacheHit, ShaderPreparationContext* preparation = nullptr) {
@@ -3103,7 +3114,7 @@ std::shared_ptr<const RecompileResult> PreparedShaderInvocation::MaterializeIfMe
     if (capture.source != handle->source) throw std::runtime_error("ShaderRecompiler: resource capture belongs to another prepared shader");
     requireCaptureLowering(request, capture);
     if (!request.useCache || !ResultMemo()) return nullptr;
-    validateCompressedSIntExportsUnlocked(*handle->source, request);
+    if (!validateCompressedSIntExportsIfMemoized(*handle->source, request, contended)) return nullptr;
     return materializePreparedMemoized(*handle->source, handle->artifact, request, capture.snapshot, true, nullptr, true, contended);
 }
 
