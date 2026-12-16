@@ -2814,32 +2814,44 @@ void LogRegistrationPrepareDeferred() {
 
 void PrepareRegisteredInBackground(std::shared_ptr<const ShaderSnapshot> snapshot, std::shared_ptr<RegisteredPreparation> plan) {
     const auto* preparedKey = snapshot->prepared.get();
-    SubmitRegistrationPreparation([snapshot = std::move(snapshot), plan = std::move(plan)] {
-        PerformanceContext timingContext(FrameTiming::Preparation());
-        std::vector<PreparedShaders::Entry> entries;
-        std::exception_ptr failure;
-        bool deferred = false;
-        try {
-            if (RegistrationPrepareWithinMemoryBudget()) entries = PrepareRegistered(*plan);
-            else deferred = true;
-        } catch (const std::exception& error) {
-            APS5_LOG_ERR("Shader 0x%llx snapshot=0x%llx could not be prepared after registration: %s", static_cast<unsigned long long>(snapshot->codeAddress), static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(snapshot.get())), error.what());
-            failure = std::current_exception();
-        } catch (...) {
-            failure = std::current_exception();
-        }
-        auto& prepared = *snapshot->prepared;
+    auto& prepared = *snapshot->prepared;
+    try {
+        SubmitRegistrationPreparation([snapshot = std::move(snapshot), plan = std::move(plan)] {
+            PerformanceContext timingContext(FrameTiming::Preparation());
+            std::vector<PreparedShaders::Entry> entries;
+            std::exception_ptr failure;
+            bool deferred = false;
+            try {
+                if (RegistrationPrepareWithinMemoryBudget()) entries = PrepareRegistered(*plan);
+                else deferred = true;
+            } catch (const std::exception& error) {
+                APS5_LOG_ERR("Shader 0x%llx snapshot=0x%llx could not be prepared after registration: %s", static_cast<unsigned long long>(snapshot->codeAddress), static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(snapshot.get())), error.what());
+                failure = std::current_exception();
+            } catch (...) {
+                failure = std::current_exception();
+            }
+            auto& prepared = *snapshot->prepared;
+            {
+                std::lock_guard lock(prepared.mutex);
+                prepared.entries.insert(prepared.entries.end(), std::make_move_iterator(entries.begin()), std::make_move_iterator(entries.end()));
+                if (failure == nullptr && !deferred && !plan->abiKey.empty()) prepared.registeredAbis.push_back(std::move(plan->abiKey));
+                prepared.deferred = prepared.deferred || deferred;
+                prepared.failure = failure;
+                prepared.pending = false;
+            }
+            if (deferred) LogRegistrationPrepareDeferred();
+            prepared.settled.notify_all();
+        }, preparedKey);
+    } catch (...) {
+        const auto failure = std::current_exception();
         {
             std::lock_guard lock(prepared.mutex);
-            prepared.entries.insert(prepared.entries.end(), std::make_move_iterator(entries.begin()), std::make_move_iterator(entries.end()));
-            if (failure == nullptr && !deferred && !plan->abiKey.empty()) prepared.registeredAbis.push_back(std::move(plan->abiKey));
-            prepared.deferred = prepared.deferred || deferred;
-            prepared.failure = failure;
+            if (prepared.failure == nullptr) prepared.failure = failure;
             prepared.pending = false;
         }
-        if (deferred) LogRegistrationPrepareDeferred();
         prepared.settled.notify_all();
-    }, preparedKey);
+        throw;
+    }
 }
 
 }
