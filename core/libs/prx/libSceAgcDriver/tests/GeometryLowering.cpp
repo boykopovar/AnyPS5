@@ -23,6 +23,16 @@ constexpr std::uint32_t MaxVertexDwords = 0x7fffu;
 constexpr std::uint32_t WrappingGeometryVertices = 0x4000001u;
 constexpr std::array<std::uint32_t, 7> CopySlotOne{0x34020082u, 0xe0305040u, 0x80400201u, 0xbf8c0000u, 0xf80008cfu, 0x02020202u, 0xbf810000u};
 constexpr std::array<std::uint32_t, 7> CopySlotZero{0x34020082u, 0xe0305000u, 0x80400201u, 0xbf8c0000u, 0xf80008cfu, 0x02020202u, 0xbf810000u};
+constexpr std::array<std::uint32_t, 20> CopyVcc{
+    0x34020082u, 0xe0305000u, 0x80400201u, 0xe0305100u, 0x80400301u, 0xe0305200u, 0x80400401u, 0xb06a0300u,
+    0xe0305000u, 0x6a400501u, 0xe0305400u, 0x80400601u, 0xbf8c0000u, 0x7e0e0280u, 0x7e1002f2u, 0xf80008cfu,
+    0x05040302u, 0xf800020fu, 0x08070706u, 0xbf810000u,
+};
+constexpr std::array<std::uint32_t, 21> CopyVccClobbered{
+    0x34020082u, 0xe0305000u, 0x80400201u, 0xe0305100u, 0x80400301u, 0xe0305200u, 0x80400401u, 0xb06a0300u,
+    0x7d840100u, 0xe0305000u, 0x6a400501u, 0xe0305400u, 0x80400601u, 0xbf8c0000u, 0x7e0e0280u, 0x7e1002f2u,
+    0xf80008cfu, 0x05040302u, 0xf800020fu, 0x08070706u, 0xbf810000u,
+};
 
 void Require(bool condition, const std::string& message) {
     if (!condition) throw std::runtime_error(message);
@@ -132,6 +142,12 @@ void RequireWrappingRingRefused() {
     Require(RefusedWith([] { static_cast<void>(GeometryRingDwords(0xffffffffu, 0xffffffffu)); }, reason), "a geometry ring of 2^32-1 vertices of 2^32-1 dwords was accepted");
 }
 
+void RequireVccOffsetsFolded() {
+    const auto exports = ParseGeometryCopyProgram(CopyVcc, 4u, 5u, std::nullopt);
+    Require(exports.size() == 2u && exports[0].values == std::array<std::uint32_t, 4>{0u, 1u, 2u, 3u} && exports[1].constants == 0xeu && exports[1].values == std::array<std::uint32_t, 4>{4u, 0u, 0u, 0x3f800000u}, "a GSVS ring read whose scalar offset s_movk_i32 put in VCC_LO did not read GSVS dword 3");
+    Require(RefusedWith([] { static_cast<void>(ParseGeometryCopyProgram(CopyVccClobbered, 4u, 5u, std::nullopt)); }, "a GSVS ring read whose scalar offset is not a constant"), "a GSVS ring read through a VCC_LO that v_cmp_eq_u32 rewrote was accepted");
+}
+
 }
 
 int main() {
@@ -139,6 +155,7 @@ int main() {
         RequireSharedAddressTermsEvaluatedOnce();
         RequireLargestRingAddressed();
         RequireWrappingRingRefused();
+        RequireVccOffsetsFolded();
         std::puts("geometry lowering tests passed");
         return 0;
     } catch (const std::exception& error) {
