@@ -6549,6 +6549,34 @@ bool residentBufferShadowTests(const Device& device, Recorder& recorder) {
         recorder.Sync();
         Require(!hasReadTrap(element2, elementBytes), "read trap must be released once publish batch completes");
         Require(checkBytes(element2 + 4096, 4096, 0x88u), "retried publish of read-trapped resident shadow must deliver GPU bytes");
+        const auto trapDirty = [&](std::uint32_t value) {
+            GuestBufferMemory memRetrap(context);
+            memRetrap.AllowDeviceStaging();
+            memRetrap.AllowResidentStaging();
+            memRetrap.AddWritable(element2, elementBytes, false, true);
+            memRetrap.Upload(false);
+            std::uint32_t adjust = 0;
+            fillBuffer(memRetrap.Descriptor(element2, elementBytes, adjust), 4096, 4096, value);
+            memRetrap.RecordCopyBacks(recorder);
+            recorder.NotePendingWrites(memRetrap.Writes());
+            memRetrap.MarkDirectWrites(recorder);
+            memRetrap.NoteResidentShadows(recorder);
+            recorder.Sync();
+            StorageTexture::StoreReadbackBeforeLabel("label", context.device);
+            Require(hasReadTrap(element2, elementBytes), "a label did not read-trap the dirty resident shadow again");
+            Require(PublishShadow(element2, elementBytes, PublishScope::Whole, PublishReason::Label, false) > 0, "a non-waiting label publish should record the read-trapped shadow's copy-back");
+            PublishAllShadows(context, PublishReason::Teardown);
+            Require(hasReadTrap(element2, elementBytes), "a forced drain released a read trap whose copy-back was still pending");
+        };
+        trapDirty(0x89898989u);
+        recorder.Sync();
+        Require(!hasReadTrap(element2, elementBytes) && checkBytes(element2 + 4096, 4096, 0x89u), "the pending publication must deliver its bytes and then release the read trap");
+        trapDirty(0x8a8a8a8au);
+        failSubmit("the batch publishing a force-drained read-trapped resident shadow was submitted past an injected failure");
+        Require(AnyShadowedOverlaps(element2, elementBytes) && hasReadTrap(element2, elementBytes), "a discarded publication of a force-drained shadow must leave its bytes owed and its read trap armed");
+        Require(PublishShadow(element2, elementBytes, PublishScope::Whole, PublishReason::Label, false) > 0, "the owed copy-back of a force-drained shadow should publish again");
+        recorder.Sync();
+        Require(!hasReadTrap(element2, elementBytes) && checkBytes(element2 + 4096, 4096, 0x8au), "the retried publication must deliver the GPU bytes and release the read trap");
     } else {
         recorder.Sync();
         Require(checkBytes(element2 + 4096, 4096, 0x88u), "label fallback publish must deliver GPU bytes when read traps are unavailable");
@@ -6661,6 +6689,9 @@ bool residentBufferShadowTests(const Device& device, Recorder& recorder) {
     Require(ResidentBufferShadowCounters().evictions == beforeHeld.evictions && ResidentBufferShadowCounters().misses == beforeHeld.misses, "a resident shadow bound by the same staged use was evicted to admit another");
     std::uint32_t adjHeld = 0;
     fillBuffer(memHeld.Descriptor(element, elementBytes, adjHeld), 4096, 4096, 0xCCCCCCCCu);
+    std::uint32_t adjHeldRefused = 0;
+    fillBuffer(memHeld.Descriptor(element2, elementBytes, adjHeldRefused), 0, elementBytes, 0xDDDDDDDDu);
+    memHeld.RecordCopyBacks(recorder);
     recorder.NotePendingWrites(memHeld.Writes());
     memHeld.MarkDirectWrites(recorder);
     memHeld.NoteResidentShadows(recorder);
@@ -6668,7 +6699,22 @@ bool residentBufferShadowTests(const Device& device, Recorder& recorder) {
     PublishAllShadows(context, PublishReason::Teardown);
     recorder.Sync();
     Require(checkBytes(element + 4096, 4096, 0xCCu) && checkBytes(element, 4096, 0x99u), "the dispatch writing a held resident shadow must reach guest memory");
+    Require(checkBytes(element2, elementBytes, 0xDDu), "the dispatch writing a region refused resident admission must be copied back");
     DestroyShadows(context.device);
+
+    SetResidentBufferShadowBudgetForTests(8 * elementBytes);
+    admitDirty(element, 0x9a9a9a9au);
+    Require(AnyShadowedOverlaps(element, elementBytes), "the resident shadow to retire should be dirty");
+    {
+        const auto* import = HostImportFor(context, element, elementBytes);
+        Require(import != nullptr, "the resident shadow's host import is missing");
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        RetireResidentBufferShadows(context.device, *import, [](std::uint64_t, std::uint64_t) { return true; });
+    }
+    Require(!AnyShadowedOverlaps(element, elementBytes) && checkBytes(element, elementBytes, 0x9au), "retiring the import of a registered dirty resident shadow must publish its bytes before it returns");
+    recorder.Sync();
+    DestroyShadows(context.device);
+    ClearResidentRanges(context.device);
     Require(ResidentBufferShadowCounters().liveBytes == 0, "DestroyShadows must release all resident buffer shadows");
     return true;
 }

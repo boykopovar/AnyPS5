@@ -9082,6 +9082,7 @@ struct ResidentBufferShadow {
     std::uint64_t admittedBatch = 0;
     std::uint64_t readTrapGeneration = 0;
     std::uint64_t readTrapToken = 0;
+    std::uint64_t trapPublishToken = 0;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> owed;
     std::list<std::uint64_t>::iterator recent{};
 };
@@ -9338,6 +9339,10 @@ bool isResidentHookBypassed(std::uint64_t begin) {
     return hit != reg.hookHits.end() && hit->second >= ResidentBufferShadowRegistry::HookBypassThreshold;
 }
 
+bool trapOwnedByPublicationLocked(const ResidentBufferShadow& shadow) {
+    return shadow.trapPublishToken != 0 && shadow.trapPublishToken == shadow.readTrapToken;
+}
+
 bool otherTrappedOverlapLocked(ResidentBufferShadowRegistry& reg, const ResidentBufferShadow* skip, std::uint64_t begin, std::uint64_t end) {
     for (const auto& shadow : overlappingResidentLocked(reg, begin, end)) {
         if (shadow.get() != skip && shadow->readTrapped) return true;
@@ -9373,7 +9378,9 @@ void releaseCompletedResidentReadTraps(std::span<const ResidentTrapRelease> rele
         auto& reg = ResidentShadows();
         std::lock_guard lock(reg.mutex);
         for (const auto& [shadow, token] : releases) {
-            if (shadow == nullptr || !shadow->readTrapped || shadow->dirty || shadow->readTrapToken != token) continue;
+            if (shadow == nullptr) continue;
+            if (shadow->trapPublishToken == token) shadow->trapPublishToken = 0;
+            if (!shadow->readTrapped || shadow->dirty || shadow->readTrapToken != token) continue;
             shadow->readTrapped = false;
             if (!otherTrappedOverlapLocked(reg, shadow.get(), shadow->begin, shadow->end)) {
                 toRelease.emplace_back(shadow->begin, static_cast<std::size_t>(shadow->end - shadow->begin));
@@ -9420,6 +9427,7 @@ void reoweResidentObligations(std::span<const ResidentObligation> obligations, c
         for (const auto& item : obligations) {
             const auto& shadow = item.shadow;
             const auto& owed = item.owed;
+            if (item.wasReadTrapped && shadow->trapPublishToken == item.readTrapToken) shadow->trapPublishToken = 0;
             if (owed.empty() || shadow->copyInDiscarded || discardedWith(*shadow)) {
                 releaseUnrestored(item);
                 continue;
@@ -9485,22 +9493,26 @@ std::uint64_t publishResidentShadowImmediately(const ResidentBufferShadow& shado
         CopyBuffer(context, batch.Handle(), shadow.snapshot->Handle(), from - shadow.begin, original->Handle(), offset, to - from);
         offset += to - from;
     }
-    if (refreshSnapshot) {
-        RecordMemoryBarrier(context, batch.Handle(), VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
-        for (const auto& [from, to] : owed) CopyBuffer(context, batch.Handle(), shadow.buffer->Handle(), from - shadow.begin, shadow.snapshot->Handle(), from - shadow.begin, to - from);
-    }
     RecordMemoryBarrier(context, batch.Handle(), VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT);
     batch.SubmitAndWait();
+    static const bool alwaysCopy = std::getenv("APS5_CHANGED_COPY_ALWAYS") != nullptr;
     offset = 0;
     for (const auto& [from, to] : owed) {
         const auto length = static_cast<std::size_t>(to - from);
-        GuestMemory::WriteChangedKeepingGuest(from, current->Bytes().subspan(static_cast<std::size_t>(offset), length), original->Bytes().subspan(static_cast<std::size_t>(offset), length));
+        const auto stored = current->Bytes().subspan(static_cast<std::size_t>(offset), length);
+        if (alwaysCopy) GuestMemory::Write(from, stored);
+        else GuestMemory::WriteChangedKeepingGuest(from, stored, original->Bytes().subspan(static_cast<std::size_t>(offset), length));
         offset += length;
+    }
+    if (refreshSnapshot) {
+        CommandBatch refresh(context);
+        for (const auto& [from, to] : owed) CopyBuffer(context, refresh.Handle(), shadow.buffer->Handle(), from - shadow.begin, shadow.snapshot->Handle(), from - shadow.begin, to - from);
+        refresh.SubmitAndWait();
     }
     return total;
 }
 
-std::size_t publishResidentShadows(std::span<const std::shared_ptr<ResidentBufferShadow>> shadows, PublishReason reason, bool forceRemove, bool waited) {
+std::size_t publishResidentShadows(std::span<const std::shared_ptr<ResidentBufferShadow>> shadows, PublishReason reason, bool forceRemove, bool waited, bool immediateOnly = false) {
     if (shadows.empty()) return 0;
     const ResidentPublishInProgress inProgress;
     struct PreparedPublish {
@@ -9526,7 +9538,7 @@ std::size_t publishResidentShadows(std::span<const std::shared_ptr<ResidentBuffe
             auto& reg = ResidentShadows();
             std::lock_guard lock(reg.mutex);
             if (!shadow->dirty || shadow->owed.empty()) {
-                releaseTrap = forceRemove && std::exchange(shadow->readTrapped, false) && !otherTrappedOverlapLocked(reg, shadow.get(), begin, end);
+                releaseTrap = forceRemove && !trapOwnedByPublicationLocked(*shadow) && std::exchange(shadow->readTrapped, false) && !otherTrappedOverlapLocked(reg, shadow.get(), begin, end);
                 if (forceRemove && shadow->listed) {
                     if (const auto it = reg.byBegin.find(begin); it != reg.byBegin.end() && it->second == shadow) unlinkResidentShadowLocked(reg, it);
                 }
@@ -9551,7 +9563,7 @@ std::size_t publishResidentShadows(std::span<const std::shared_ptr<ResidentBuffe
             auto& reg = ResidentShadows();
             std::lock_guard lock(reg.mutex);
             if (!shadow->dirty || shadow->owed.empty()) {
-                releaseTrap = dropEntry && std::exchange(shadow->readTrapped, false) && !otherTrappedOverlapLocked(reg, shadow.get(), begin, end);
+                releaseTrap = dropEntry && !trapOwnedByPublicationLocked(*shadow) && std::exchange(shadow->readTrapped, false) && !otherTrappedOverlapLocked(reg, shadow.get(), begin, end);
                 if (dropEntry && shadow->listed) {
                     if (const auto it = reg.byBegin.find(begin); it != reg.byBegin.end() && it->second == shadow) unlinkResidentShadowLocked(reg, it);
                 }
@@ -9564,6 +9576,7 @@ std::size_t publishResidentShadows(std::span<const std::shared_ptr<ResidentBuffe
                 if (shadow->readTrapped) {
                     entry.wasReadTrapped = true;
                     entry.readTrapToken = ++shadow->readTrapToken;
+                    shadow->trapPublishToken = entry.readTrapToken;
                 }
                 if (dropEntry && shadow->listed) {
                     if (const auto it = reg.byBegin.find(begin); it != reg.byBegin.end() && it->second == shadow) unlinkResidentShadowLocked(reg, it);
@@ -9603,7 +9616,7 @@ std::size_t publishResidentShadows(std::span<const std::shared_ptr<ResidentBuffe
         const bool sameDevice = recorder != nullptr && recorder->Device() == shadow.context.device;
         const bool addressed = addressedChangedCopyBacks(shadow.context);
         const bool mergeable = shadow.snapshot != nullptr && (addressed ? shadow.importAddress != 0 : shadow.importBuffer != VK_NULL_HANDLE) && shadow.begin % 4u == 0 && shadow.end % 4u == 0 && shadow.importBase % 4u == 0;
-        if (!sameDevice || !mergeable || !recorder->ChangedCopyReady(addressed)) {
+        if (immediateOnly || !sameDevice || !mergeable || !recorder->ChangedCopyReady(addressed)) {
             syncBeforeImmediate = syncBeforeImmediate || sameDevice;
             immediate.push_back(&entry);
             continue;
@@ -9894,6 +9907,7 @@ void RetireResidentBufferShadows(VkDevice device, const HostImport& import, cons
             if (shadow != nullptr && shadow->context.device == device && shadow->importBuffer == import.buffer) shadow->importRetired = true;
         }
     }
+    std::vector<std::shared_ptr<ResidentBufferShadow>> retiring;
     for (const auto& shadow : shadows) {
         {
             auto& reg = ResidentShadows();
@@ -9903,7 +9917,7 @@ void RetireResidentBufferShadows(VkDevice device, const HostImport& import, cons
         }
         const bool stillRegistered = registered(shadow->begin, shadow->end);
         if (stillRegistered && GuestMemory::GpuMutex().HeldByThisThread()) {
-            publishOneResidentShadow(shadow, PublishReason::Retire, true, false);
+            retiring.push_back(shadow);
         } else {
             bool releaseTrap = false;
             {
@@ -9915,6 +9929,7 @@ void RetireResidentBufferShadows(VkDevice device, const HostImport& import, cons
             if (releaseTrap) GuestWriteWatch::GuestWriteWatchReleaseReads_nid_postfix(static_cast<std::uintptr_t>(shadow->begin), static_cast<std::size_t>(shadow->end - shadow->begin));
         }
     }
+    if (!retiring.empty()) static_cast<void>(publishResidentShadows(retiring, PublishReason::Retire, true, false, true));
 }
 
 bool RetireResidentBufferShadowsReadsRegistered(const HostImport& import) {
