@@ -479,19 +479,27 @@ public:
         {
             std::lock_guard lock(mutex);
             const auto found = multistreamDecoders.find(state);
-            if (found == multistreamDecoders.end()) return error(1);
-            decoder = std::move(found->second);
-            multistreamDecoders.erase(found);
+            if (found == multistreamDecoders.end() || found->second->destroying) return error(1);
+            found->second->destroying = true;
+            decoder = found->second;
         }
-        std::lock_guard decoderLock(decoder->mutex);
-        decoder->destroyed = true;
+        {
+            std::lock_guard decoderLock(decoder->mutex);
+            decoder->destroyed = true;
+        }
+        {
+            std::lock_guard lock(mutex);
+            const auto found = multistreamDecoders.find(state);
+            if (found != multistreamDecoders.end() && found->second == decoder) multistreamDecoders.erase(found);
+        }
         return 0;
     }
 
     int CancelMultistream(void* state) {
         if (!state) return error(0);
         std::lock_guard lock(mutex);
-        if (!multistreamDecoders.contains(state)) return error(1);
+        const auto found = multistreamDecoders.find(state);
+        if (found == multistreamDecoders.end() || found->second->destroying) return error(1);
         return 0;
     }
 
@@ -544,6 +552,7 @@ private:
         std::vector<float> floatScratch;
         std::uint32_t finalRange = 0;
         bool decoded = false;
+        bool destroying = false;
         bool destroyed = false;
         std::int32_t inbandFec = 0;
         std::int32_t gain = 0;
@@ -554,7 +563,7 @@ private:
     std::shared_ptr<MultistreamDecoder> AcquireMultistream(void* state) {
         std::lock_guard lock(mutex);
         const auto found = multistreamDecoders.find(state);
-        return found == multistreamDecoders.end() ? nullptr : found->second;
+        return (found == multistreamDecoders.end() || found->second->destroying) ? nullptr : found->second;
     }
 
     static constexpr int unknownFlagSet = 4050;
