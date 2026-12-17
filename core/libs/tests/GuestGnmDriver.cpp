@@ -10,6 +10,7 @@
 #include <iostream>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace {
 
@@ -75,6 +76,16 @@ void TestColorMarker(ColorMarkerWriter write, std::uint32_t kind, const std::str
     }
 }
 
+template <typename TWriter>
+void TestLongestMarker(TWriter write, std::size_t length, const std::string& name) {
+    constexpr std::uint32_t longest = 0x4001u;
+    std::vector<std::uint32_t> words(longest + 1, 0xdeadbeefu);
+    const auto unchanged = words;
+    check(write(words.data(), longest + 1, std::string(length + 4, 'z').c_str()) == -1 && words == unchanged, "a " + name + " marker longer than a packet was accepted");
+    check(write(words.data(), longest, std::string(length, 'z').c_str()) == 0, "the longest " + name + " marker was not written");
+    check(words[0] == Header(0x10, longest - 1) && words[longest] == 0xdeadbeefu && WholePackets(words.data(), longest), "the longest " + name + " marker packet is wrong");
+}
+
 void TestWriters() {
     check(sceGnmGetOffChipTessellationBufferSize_nid_disambig1() == 0x800000, "the off-chip tessellation buffer size is not 8 MiB");
     check(!sceGnmDriverTraceInProgress_nid_disambig1(), "a retail driver trace was reported in progress");
@@ -116,6 +127,14 @@ void TestWriters() {
 
     TestColorMarker(sceGnmInsertPushColorMarker, 0x6875000eu, "push color");
     TestColorMarker(sceGnmInsertSetColorMarker, 0x6875000fu, "set color");
+
+    const auto withColor = [](ColorMarkerWriter write) {
+        return [write](std::uint32_t* cmd, std::uint32_t size, const char* marker) { return write(cmd, size, marker, 0x11223344u); };
+    };
+    TestLongestMarker(sceGnmInsertPushMarker, 32759, "push");
+    TestLongestMarker(sceGnmInsertSetMarker, 32759, "set");
+    TestLongestMarker(withColor(sceGnmInsertPushColorMarker), 32755, "push color");
+    TestLongestMarker(withColor(sceGnmInsertSetColorMarker), 32755, "set color");
 
     words.fill(0xdeadbeefu);
     unchanged = words;
