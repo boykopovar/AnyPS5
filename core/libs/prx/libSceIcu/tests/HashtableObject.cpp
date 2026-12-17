@@ -496,6 +496,32 @@ void UnpublishedTable() {
     Require(VirtualFree(pages, 0, MEM_RELEASE));
     readOnlyPage = nullptr;
 }
+
+void HideStatusPage() {
+    DWORD old = 0;
+    Require(VirtualProtect(readOnlyPage, readOnlyBytes, PAGE_NOACCESS, &old));
+}
+
+void HiddenStatus() {
+    SYSTEM_INFO info{};
+    GetSystemInfo(&info);
+    readOnlyBytes = info.dwPageSize;
+    auto* pages = static_cast<unsigned char*>(VirtualAlloc(nullptr, readOnlyBytes * 2, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    Require(pages != nullptr);
+    readOnlyPage = pages;
+    auto* status = reinterpret_cast<std::int32_t*>(pages + readOnlyBytes - sizeof(std::int32_t));
+    *status = 0;
+    UHashtableObject table = Garbage();
+    onAllocate = HideStatusPage;
+    RequireThrows([&] { _ZN6icu_689HashtableC1ER10UErrorCode_nid_postfix(&table, status); });
+    onAllocate = nullptr;
+    Require(table.hash == nullptr);
+    Require(liveBlocks.empty());
+    DWORD old = 0;
+    Require(VirtualProtect(pages, readOnlyBytes, PAGE_READWRITE, &old));
+    Require(VirtualFree(pages, 0, MEM_RELEASE));
+    readOnlyPage = nullptr;
+}
 #endif
 
 void CaseSensitive() {
@@ -711,7 +737,7 @@ void AllocatorStatus() {
     allocatorStatus = nullptr;
     Require(status == 7);
     Require(table.hash == nullptr);
-    table.hash = &table.hashObj;
+    Require(liveBlocks.empty());
     _ZN6icu_689HashtableD1Ev_nid_postfix(&table);
     Require(liveBlocks.empty());
 }
@@ -729,6 +755,7 @@ int main() {
 #ifdef _WIN32
     HeldWrites();
     UnpublishedTable();
+    HiddenStatus();
 #endif
     CaseSensitive();
     Caseless();
