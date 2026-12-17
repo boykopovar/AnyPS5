@@ -82,14 +82,17 @@ void CheckArm() {
     Require(region.base[Page + 7] == 0x11, "an armed page cannot be read");
     region.base[2 * Page + 9] = 0x22;
     Require(region.base[2 * Page + 9] == 0x22, "the store to an armed page was lost");
-    Require(notices.load() == 1u && noticeLog[0].begin == region.Address(1) && noticeLog[0].end == region.Address(3) && noticeLog[0].reason == GuestWriteTrapTitle, "a store to an armed page did not push one notice for its armed run");
-    Require(Protection(region.base + Page) == PAGE_READWRITE && Protection(region.base + 2 * Page) == PAGE_READWRITE, "a fired run did not give back its pages");
-    Require(!GuestWriteWatchWritesArmed_nid_postfix(region.Address(1), Page), "a fired run still reads as armed");
+    Require(notices.load() == 1u && noticeLog[0].begin == region.Address(2) && noticeLog[0].end == region.Address(3) && noticeLog[0].reason == GuestWriteTrapTitle, "a store to an armed page did not push one notice for its page");
+    Require(Protection(region.base + 2 * Page) == PAGE_READWRITE, "a fired page was not given back");
+    Require(Protection(region.base + Page) == PAGE_READONLY && GuestWriteWatchWritesArmed_nid_postfix(region.Address(1), Page), "a fault reopened more than its page");
+    region.base[2 * Page + 10] = 0x44;
+    Require(notices.load() == 1u, "a second store to a fired page pushed another notice");
     region.base[Page] = 0x33;
-    Require(notices.load() == 1u, "a second store to a fired run pushed another notice");
+    Require(notices.load() == 2u && noticeLog[1].begin == region.Address(1) && noticeLog[1].end == region.Address(2), "a store to the run's other page did not push a notice for that page");
+    Require(!GuestWriteWatchWritesArmed_nid_postfix(region.Address(1), 2 * Page), "a run whose pages both fired still reads as armed");
     std::uint64_t fired = 0;
     GuestWriteWatchWriteTrapCounts_nid_postfix(&fired, nullptr, nullptr, nullptr, nullptr);
-    Require(fired == 1u, "the trap counter did not count the one fault");
+    Require(fired == 2u, "the trap counter did not count the two faults");
 }
 
 void CheckRearm() {
@@ -107,7 +110,7 @@ void CheckOverlap() {
     Require(GuestWriteWatchArmWrites_nid_postfix(region.Address(1), 2 * Page) == 2u, "an arm over one armed and one unarmed page did not report both armed");
     Require(Protection(region.base) == PAGE_READONLY && Protection(region.base + Page) == PAGE_READONLY && Protection(region.base + 2 * Page) == PAGE_READONLY, "an overlapping arm left a page writable");
     region.base[Page + 5] = 7;
-    Require(notices.load() == 1u && noticeLog[0].begin == region.Address() && noticeLog[0].end == region.Address(2) && noticeLog[0].reason == GuestWriteTrapTitle, "an overlapping arm lifted and re-protected the run armed before it: the store reported " + std::to_string((noticeLog[0].end - noticeLog[0].begin) / Page) + " pages from page " + std::to_string((noticeLog[0].begin - region.Address()) / Page));
+    Require(notices.load() == 1u && noticeLog[0].begin == region.Address(1) && noticeLog[0].end == region.Address(2) && noticeLog[0].reason == GuestWriteTrapTitle, "an overlapping arm lifted and re-protected the run armed before it: the store reported " + std::to_string((noticeLog[0].end - noticeLog[0].begin) / Page) + " pages from page " + std::to_string((noticeLog[0].begin - region.Address()) / Page));
     Require(GuestWriteWatchWritesArmed_nid_postfix(region.Address(2), Page), "the page only the overlapping arm covered is not armed");
     region.base[2 * Page] = 8;
     Require(notices.load() == 2u && noticeLog[1].begin == region.Address(2) && noticeLog[1].end == region.Address(3), "the page only the overlapping arm covered did not fire as its own run");
@@ -125,7 +128,7 @@ void CheckDisarm() {
     region.base[Page] = 4;
     Require(notices.load() == 0u, "a store to a disarmed page pushed a notice");
     region.base[3 * Page] = 5;
-    Require(notices.load() == 1u && noticeLog[0].begin == region.Address(2) && noticeLog[0].end == region.Address(4), "the run after a disarmed page did not fire as its own run");
+    Require(notices.load() == 1u && noticeLog[0].begin == region.Address(3) && noticeLog[0].end == region.Address(4), "the store after a disarmed page did not fire for its own page");
 }
 
 void CheckQuiet() {

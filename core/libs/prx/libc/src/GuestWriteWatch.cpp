@@ -1364,12 +1364,10 @@ public:
             if (run == _armed.begin()) return false;
             --run;
             if (run->second.end <= page || run->second.open) return false;
-            first = run->first;
-            last = run->second.end;
-            if (::mprotect(reinterpret_cast<void*>(first), last - first, PROT_READ | PROT_WRITE) != 0) return false;
-            run->second.open = true;
-            _changes.fetch_add(1, std::memory_order_acq_rel);
-            _pages.fetch_sub((last - first) / PageBytes, std::memory_order_relaxed);
+            const auto opened = open(page, page + PageBytes);
+            if (opened.empty()) return false;
+            first = opened.front().first;
+            last = opened.front().second;
         }
         if (const auto sink = _sink.load(std::memory_order_acquire); sink != nullptr) sink(first, last, GuestWriteTrapTitle);
         _fired.fetch_add(1, std::memory_order_relaxed);
@@ -1442,13 +1440,33 @@ private:
         std::vector<std::pair<std::uintptr_t, std::uintptr_t>> opened;
         auto run = _armed.upper_bound(first);
         if (run != _armed.begin()) --run;
-        for (; run != _armed.end() && run->first < last; ++run) {
-            if (run->second.end <= first || run->second.open) continue;
-            if (::mprotect(reinterpret_cast<void*>(run->first), run->second.end - run->first, PROT_READ | PROT_WRITE) != 0) continue;
-            run->second.open = true;
-            _pages.fetch_sub((run->second.end - run->first) / PageBytes, std::memory_order_relaxed);
+        while (run != _armed.end() && run->first < last) {
+            const auto runBegin = run->first;
+            const auto [runEnd, wasOpen] = run->second;
+            if (runEnd <= first) {
+                ++run;
+                continue;
+            }
+            run = _armed.erase(run);
+            if (wasOpen) continue;
+            _pages.fetch_sub((runEnd - runBegin) / PageBytes, std::memory_order_relaxed);
+            const auto from = std::max(first, runBegin);
+            const auto to = std::min(last, runEnd);
+            if (runBegin < from) {
+                _armed.emplace(runBegin, Run{from, false});
+                _pages.fetch_add((from - runBegin) / PageBytes, std::memory_order_relaxed);
+            }
+            if (to < runEnd) {
+                run = _armed.emplace(to, Run{runEnd, false}).first;
+                _pages.fetch_add((runEnd - to) / PageBytes, std::memory_order_relaxed);
+            }
+            if (::mprotect(reinterpret_cast<void*>(from), to - from, PROT_READ | PROT_WRITE) != 0) {
+                _armed.emplace(from, Run{to, false});
+                _pages.fetch_add((to - from) / PageBytes, std::memory_order_relaxed);
+                continue;
+            }
             _changes.fetch_add(1, std::memory_order_acq_rel);
-            opened.emplace_back(run->first, run->second.end);
+            opened.emplace_back(from, to);
         }
         return opened;
     }
@@ -3012,13 +3030,10 @@ private:
             if (run == _armed.begin()) return writable(page);
             --run;
             if (run->second.end <= page || run->second.open) return writable(page);
-            first = run->first;
-            last = run->second.end;
-            DWORD previous = 0;
-            if (!VirtualProtect(reinterpret_cast<void*>(first), last - first, PAGE_READWRITE, &previous)) return false;
-            run->second.open = true;
-            _changes.fetch_add(1, std::memory_order_acq_rel);
-            _pages.fetch_sub((last - first) / PageBytes, std::memory_order_relaxed);
+            const auto opened = open(page, page + PageBytes);
+            if (opened.empty()) return false;
+            first = opened.front().first;
+            last = opened.front().second;
         }
         if (const auto sink = _sink.load(std::memory_order_acquire); sink != nullptr) sink(first, last, GuestWriteTrapTitle);
         _fired.fetch_add(1, std::memory_order_relaxed);

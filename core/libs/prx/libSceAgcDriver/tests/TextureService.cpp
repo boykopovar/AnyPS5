@@ -1626,6 +1626,71 @@ void orderedRefreshTests(const Device& device) {
     gpu.unlock();
 }
 
+void neighbourNoticeTests(const Device& device) {
+    using ShaderRecompiler::ResourceMaterializer;
+    auto context = device.GetContext();
+    AgcDriver::Graphics::TextureDetiler detiler(context);
+    context.detiler = &detiler;
+    GuestBlock block(true);
+    ShaderRecompiler::ImageResource image{};
+    image.resourceClass = ShaderRecompiler::ImageResourceClass::Sampled;
+    image.dimension = ShaderRecompiler::RdnaImageDimension::Dim2D;
+    image.read = true;
+    const auto modes = ResourceMaterializer::RuntimeImageModes(image);
+    const std::uint64_t Interface = ResourceMaterializer::RegisterBindlessInterface(image, modes);
+    constexpr std::uint32_t Format8888 = 56u;
+    constexpr std::uint32_t Side = 32u;
+    const auto first = block.Surface(2u);
+    const auto second = first + 32768u;
+    const auto linear = [&](std::uint64_t address) {
+        auto descriptor = GuestDescriptor(address, Side, Format8888);
+        descriptor[3] &= ~(0x1fu << 20u);
+        return descriptor;
+    };
+    const auto firstDescriptor = linear(first);
+    const auto secondDescriptor = linear(second);
+    std::vector<std::uint32_t> words(firstDescriptor.begin(), firstDescriptor.end());
+    words.insert(words.end(), secondDescriptor.begin(), secondDescriptor.end());
+    struct ClearTextures {
+        VkDevice device;
+        ~ClearTextures() { AgcDriver::Graphics::ClearCachedTextures(device); }
+    } clearTextures{context.device};
+    const auto capacities = DescriptorHeap::DeviceCapacities(context);
+    BindlessTable table(context, DescriptorHeap::Capacities{std::min(capacities.samplers, 64u), std::min(capacities.sampledImages, 1024u), std::min(capacities.storageImages, 64u)});
+    Recorder recorder(context, device.Timeline());
+    recorder.Activate();
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    TextureService::Options options;
+    options.worker = false;
+    options.lateBinding = true;
+    TextureService service(table, std::make_shared<AgcDriver::Graphics::DriverBindlessResolver>(context), std::make_shared<AgcDriver::Graphics::GuestBindlessMemory>(), options);
+    auto serving = context;
+    serving.textureService = &service;
+    const std::array<BindlessTableRegistration, 1> tables{BindlessTableRegistration{reinterpret_cast<std::uint64_t>(words.data()), 2u, 32u, {BindlessUse{Interface, 0u, {}}}}};
+    AgcDriver::Graphics::PrimeBindlessTables(serving, tables);
+    AgcDriver::Graphics::ServeBindlessTables(serving, recorder, tables);
+    for (const auto& descriptor : {firstDescriptor, secondDescriptor}) {
+        const auto value = service.Find(Abi::MakeKey(std::span<const std::uint32_t, 8>(descriptor), Interface, 0u));
+        Require(value.has_value() && value->fault == 0u && value->slot != 0u, "neighbour notices: a linear T# did not resolve");
+    }
+    const auto primed = service.Totals();
+    if (primed.oldEntries != 0u) {
+        recorder.Sync();
+        std::cout << "neighbour notices: skipped, the entries' pages cannot be trapped here\n";
+        return;
+    }
+    AgcDriver::Graphics::ServeBindlessTables(serving, recorder, tables);
+    const auto quiet = service.Totals();
+    Require(quiet.reproved == primed.reproved, "neighbour notices: a quiet serve re-proved an entry");
+    std::memset(reinterpret_cast<void*>(first + 64u), 0x5a, 16u);
+    AgcDriver::Graphics::ServeBindlessTables(serving, recorder, tables);
+    const auto written = service.Totals();
+    Require(written.reproved - quiet.reproved == 1u, "neighbour notices: a title write into one of two surfaces in one 64 KiB block re-proved " + std::to_string(written.reproved - quiet.reproved) + " entries");
+    Require(written.noticesBeside - quiet.noticesBeside >= 1u, "neighbour notices: the unwritten neighbour was not skipped by page");
+    recorder.Sync();
+    std::cout << "neighbour notices: a title write into one of two surfaces in one 64 KiB block re-proves only that surface's entry\n";
+}
+
 void driverLateBindingTests(const Device& device) {
     using ShaderRecompiler::ResourceMaterializer;
     auto context = device.GetContext();
@@ -2299,7 +2364,7 @@ void lateBindingTests(const Device& device) {
     const auto afterBurst = service.Totals();
     Require(afterBurst.dirtyBlocks - beforeBurst.dirtyBlocks == 1u, "a burst of notices over one block was not coalesced into one dirty block");
     Require(afterBurst.reproved - beforeBurst.reproved == perImage, "a burst of notices over one block did not re-prove exactly the written surface's entries once: " + std::to_string(afterBurst.reproved - beforeBurst.reproved));
-    Require(afterBurst.noticesFiltered - beforeBurst.noticesFiltered >= perImage, "a burst of notices over one block re-proved or skipped the unchanged entries of the neighbouring surface: " + std::to_string(afterBurst.noticesFiltered - beforeBurst.noticesFiltered));
+    Require((afterBurst.noticesFiltered - beforeBurst.noticesFiltered) + (afterBurst.noticesBeside - beforeBurst.noticesBeside) >= perImage, "a burst of notices over one block re-proved or skipped the unchanged entries of the neighbouring surface: " + std::to_string(afterBurst.noticesFiltered - beforeBurst.noticesFiltered));
 
     const auto beforeStore = service.Totals();
     {
@@ -2531,6 +2596,7 @@ int main(int argc, char** argv) {
         }
         if (mode == "--driver") {
             driverTests(*device);
+            neighbourNoticeTests(*device);
             driverLateBindingTests(*device);
             gpuConvertedSamplingTests(*device);
             orderedRefreshTests(*device);

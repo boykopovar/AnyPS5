@@ -1417,18 +1417,33 @@ PushSubscription::Counts TextureService::noticeCounts() const {
 void TextureService::drainNotices() {
     if (notices == nullptr || !notices->Live()) return;
     for (const auto& write : notices->TakeProducerWrites()) applyNotice(write.begin, write.end, PushNotice::Device, write.producer);
-    const auto blocks = notices->TakeDirtyBlocks();
+    const auto blocks = notices->TakeDirtyPages();
     totals.dirtyBlocks += blocks.size();
-    for (const auto block : blocks) {
+    for (const auto& [block, pages] : blocks) {
         bool collected = false;
-        byBlock.ForBlock(block, [&](const DeviceImageKeys::Key& key) {
-            if (!collected) {
-                memory->Collect(block * PushSubscription::BlockBytes, static_cast<std::size_t>(PushSubscription::BlockBytes));
-                collected = true;
+        const auto blockBegin = block * PushSubscription::BlockBytes;
+        const auto written = [&](std::uint64_t begin, std::uint64_t bytes) {
+            if (bytes == 0u) return false;
+            const auto end = begin + bytes;
+            for (std::uint32_t page = 0; page < PushSubscription::BlockBytes / PushSubscription::PageBytes; ++page) {
+                if ((pages & (1u << page)) == 0u) continue;
+                const auto pageBegin = blockBegin + page * PushSubscription::PageBytes;
+                if (pageBegin < end && begin < pageBegin + PushSubscription::PageBytes) return true;
             }
+            return false;
+        };
+        byBlock.ForBlock(block, [&](const DeviceImageKeys::Key& key) {
             auto entry = entries.find(key);
             if (entry == entries.end() || entry->second.dirty) return;
             const auto& resolution = entry->second.resolution;
+            if (!written(resolution.address, resolution.bytes) && !written(resolution.inputAddress, resolution.inputBytes)) {
+                ++totals.noticesBeside;
+                return;
+            }
+            if (!collected) {
+                memory->Collect(blockBegin, static_cast<std::size_t>(PushSubscription::BlockBytes));
+                collected = true;
+            }
             const auto bytes = static_cast<std::size_t>(resolution.bytes);
             const auto inputBytes = static_cast<std::size_t>(resolution.inputBytes);
             const bool inputQuiet = inputBytes == 0u || ((entry->second.swept || memory->Armed(resolution.inputAddress, inputBytes)) && memory->Unchanged(resolution.inputAddress, inputBytes, resolution.inputGeneration));
@@ -1502,8 +1517,8 @@ std::optional<std::string> TextureService::TakeLateBindingLine(std::uint64_t now
     }
     const auto serves = now.serves - was.serves;
     char text[2048];
-    std::snprintf(text, sizeof(text), "[late-binding] %.1f s: entries follow %llu, converted %llu, snapshot %llu (%llu swept), old path %llu (%llu per-use, %llu in shared views, %llu other); notices %s; dirtied %llu, device writes followed %llu, dirty blocks drained %llu (%llu entries in them unchanged); re-proved %llu (%.1f ms); old-path checks %llu; arms %llu (%.1f ms), traps fired %llu (%.2f ms in the handler on the writing thread), host-opened pages %llu, armed pages %llu; sweeps %llu (%.1f ms); serve %.1f ms over %llu calls (%.3f ms each, max %.2f ms); presents without a wait %llu, misses repaired a present late %llu",
-        seconds, static_cast<unsigned long long>(now.followEntries), static_cast<unsigned long long>(now.convertedEntries), static_cast<unsigned long long>(now.snapshotEntries), static_cast<unsigned long long>(now.sweptEntries), static_cast<unsigned long long>(now.oldEntries), static_cast<unsigned long long>(now.oldPerUse), static_cast<unsigned long long>(now.oldShared), static_cast<unsigned long long>(now.oldOther), notices.c_str(), delta(now.noticesDirtied, was.noticesDirtied), delta(now.noticesFollowed, was.noticesFollowed), delta(now.dirtyBlocks, was.dirtyBlocks), delta(now.noticesFiltered, was.noticesFiltered), delta(now.reproved, was.reproved), Milliseconds(now.reproveNanoseconds - was.reproveNanoseconds), delta(now.oldChecked, was.oldChecked), delta(now.armed, was.armed), Milliseconds(now.armNanoseconds - was.armNanoseconds), delta(trap[0], trapReported[0]), Milliseconds(trap[1] - std::min(trap[1], trapReported[1])), delta(trap[3], trapReported[3]), static_cast<unsigned long long>(trap[2]), delta(now.sweeps, was.sweeps), Milliseconds(now.sweepNanoseconds - was.sweepNanoseconds), Milliseconds(now.serveNanoseconds - was.serveNanoseconds), static_cast<unsigned long long>(serves), serves == 0u ? 0.0 : Milliseconds(now.serveNanoseconds - was.serveNanoseconds) / static_cast<double>(serves), Milliseconds(now.maxServeNanoseconds), delta(now.unwaitedPresents, was.unwaitedPresents), delta(ring.lateMisses, lateMissesReported));
+    std::snprintf(text, sizeof(text), "[late-binding] %.1f s: entries follow %llu, converted %llu, snapshot %llu (%llu swept), old path %llu (%llu per-use, %llu in shared views, %llu other); notices %s; dirtied %llu, device writes followed %llu, dirty blocks drained %llu (%llu entries in them unchanged, %llu beside the written pages); re-proved %llu (%.1f ms); old-path checks %llu; arms %llu (%.1f ms), traps fired %llu (%.2f ms in the handler on the writing thread), host-opened pages %llu, armed pages %llu; sweeps %llu (%.1f ms); serve %.1f ms over %llu calls (%.3f ms each, max %.2f ms); presents without a wait %llu, misses repaired a present late %llu",
+        seconds, static_cast<unsigned long long>(now.followEntries), static_cast<unsigned long long>(now.convertedEntries), static_cast<unsigned long long>(now.snapshotEntries), static_cast<unsigned long long>(now.sweptEntries), static_cast<unsigned long long>(now.oldEntries), static_cast<unsigned long long>(now.oldPerUse), static_cast<unsigned long long>(now.oldShared), static_cast<unsigned long long>(now.oldOther), notices.c_str(), delta(now.noticesDirtied, was.noticesDirtied), delta(now.noticesFollowed, was.noticesFollowed), delta(now.dirtyBlocks, was.dirtyBlocks), delta(now.noticesFiltered, was.noticesFiltered), delta(now.noticesBeside, was.noticesBeside), delta(now.reproved, was.reproved), Milliseconds(now.reproveNanoseconds - was.reproveNanoseconds), delta(now.oldChecked, was.oldChecked), delta(now.armed, was.armed), Milliseconds(now.armNanoseconds - was.armNanoseconds), delta(trap[0], trapReported[0]), Milliseconds(trap[1] - std::min(trap[1], trapReported[1])), delta(trap[3], trapReported[3]), static_cast<unsigned long long>(trap[2]), delta(now.sweeps, was.sweeps), Milliseconds(now.sweepNanoseconds - was.sweepNanoseconds), Milliseconds(now.serveNanoseconds - was.serveNanoseconds), static_cast<unsigned long long>(serves), serves == 0u ? 0.0 : Milliseconds(now.serveNanoseconds - was.serveNanoseconds) / static_cast<double>(serves), Milliseconds(now.maxServeNanoseconds), delta(now.unwaitedPresents, was.unwaitedPresents), delta(ring.lateMisses, lateMissesReported));
     lateReported = now;
     trapReported = trap;
     lateMissesReported = ring.lateMisses;

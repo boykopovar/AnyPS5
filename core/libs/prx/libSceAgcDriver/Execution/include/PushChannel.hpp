@@ -61,9 +61,15 @@ struct PushProducerWrite {
 
 struct PushRegion;
 
+struct PushDirtyPages {
+    std::uint64_t block;
+    std::uint16_t pages;
+};
+
 class PushSubscription {
 public:
     static constexpr std::uint64_t BlockBytes = 65536u;
+    static constexpr std::uint64_t PageBytes = 4096u;
     using Counts = std::array<std::uint64_t, static_cast<std::size_t>(PushNotice::Count)>;
 
     PushSubscription();
@@ -79,6 +85,7 @@ public:
     void RemoveSwept(std::uint64_t begin, std::uint64_t end);
     std::optional<std::vector<std::pair<std::uint64_t, std::uint64_t>>> SweepDue();
     std::vector<std::uint64_t> TakeDirtyBlocks();
+    std::vector<PushDirtyPages> TakeDirtyPages();
     std::set<PushProducerWrite> TakeProducerWrites();
     void Discard();
     Counts Notices() const;

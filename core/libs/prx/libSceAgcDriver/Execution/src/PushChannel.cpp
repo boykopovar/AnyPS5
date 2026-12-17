@@ -102,7 +102,26 @@ struct PushRegion {
     std::atomic<std::uint64_t> dirty[RegionWords];
     std::atomic<std::uint64_t> summary[SummaryWords];
     std::atomic<std::uint64_t> top[TopWords];
+    std::atomic<std::atomic<std::uint16_t>*> pages[RegionWords];
+
+    ~PushRegion() {
+        for (auto& chunk : pages) delete[] chunk.load(std::memory_order_acquire);
+    }
 };
+
+namespace {
+
+std::uint16_t PagesOf(std::uint64_t block, std::uint64_t begin, std::uint64_t end) {
+    const auto blockBegin = block * PushSubscription::BlockBytes;
+    const auto from = std::max(begin, blockBegin) - blockBegin;
+    const auto to = std::min(end, blockBegin + PushSubscription::BlockBytes) - blockBegin;
+    if (to <= from) return 0u;
+    const auto first = static_cast<std::uint32_t>(from / PushSubscription::PageBytes);
+    const auto last = static_cast<std::uint32_t>((to - 1u) / PushSubscription::PageBytes);
+    return static_cast<std::uint16_t>(((std::uint32_t{1} << (last + 1u)) - 1u) & ~((std::uint32_t{1} << first) - 1u));
+}
+
+}
 
 std::uint64_t GuestPushPages::Collect(std::uint64_t address, std::size_t bytes) {
     return GuestMemory::CollectWrites(address, bytes);
@@ -178,6 +197,11 @@ void PushSubscription::Hold(std::uint64_t begin, std::uint64_t end) {
         if (!regions[region].compare_exchange_strong(expected, fresh, std::memory_order_acq_rel)) delete fresh;
     }
     forWords(begin, end, [](std::uint64_t, PushRegion& region, std::uint64_t word, std::uint64_t mask) {
+        if (region.pages[word].load(std::memory_order_acquire) == nullptr) {
+            auto* chunk = new std::atomic<std::uint16_t>[64]{};
+            std::atomic<std::uint16_t>* expected = nullptr;
+            if (!region.pages[word].compare_exchange_strong(expected, chunk, std::memory_order_acq_rel)) delete[] chunk;
+        }
         region.held[word].fetch_or(mask, std::memory_order_relaxed);
         return true;
     });
@@ -238,6 +262,12 @@ bool PushSubscription::Mark(std::uint64_t begin, std::uint64_t end, PushNotice k
     forWords(begin, end, [&](std::uint64_t index, PushRegion& region, std::uint64_t word, std::uint64_t mask) {
         const auto bits = region.held[word].load(std::memory_order_relaxed) & mask;
         if (bits == 0u) return true;
+        if (auto* chunk = region.pages[word].load(std::memory_order_acquire)) {
+            for (auto remaining = bits; remaining != 0u; remaining &= remaining - 1u) {
+                const auto bit = static_cast<std::uint64_t>(std::countr_zero(remaining));
+                chunk[bit].fetch_or(PagesOf(index * RegionBlocks + word * 64u + bit, begin, end), std::memory_order_acq_rel);
+            }
+        }
         region.dirty[word].fetch_or(bits, std::memory_order_acq_rel);
         region.summary[word / 64u].fetch_or(std::uint64_t{1} << (word % 64u), std::memory_order_acq_rel);
         region.top[word / 4096u].fetch_or(std::uint64_t{1} << ((word / 64u) % 64u), std::memory_order_acq_rel);
@@ -258,6 +288,12 @@ void PushSubscription::NoteProducerWrite(std::uint64_t begin, std::uint64_t end,
 
 std::vector<std::uint64_t> PushSubscription::TakeDirtyBlocks() {
     std::vector<std::uint64_t> blocks;
+    for (const auto& dirty : TakeDirtyPages()) blocks.push_back(dirty.block);
+    return blocks;
+}
+
+std::vector<PushDirtyPages> PushSubscription::TakeDirtyPages() {
+    std::vector<PushDirtyPages> blocks;
     for (std::size_t group = 0; group < Regions / 64u; ++group) {
         for (auto marked = dirtyRegions[group].exchange(0u, std::memory_order_acq_rel); marked != 0u; marked &= marked - 1u) {
             const auto index = group * 64u + static_cast<std::size_t>(std::countr_zero(marked));
@@ -268,7 +304,12 @@ std::vector<std::uint64_t> PushSubscription::TakeDirtyBlocks() {
                     const auto summaryWord = topWord * 64u + static_cast<std::uint64_t>(std::countr_zero(tops));
                     for (auto words = region->summary[summaryWord].exchange(0u, std::memory_order_acq_rel); words != 0u; words &= words - 1u) {
                         const auto word = summaryWord * 64u + static_cast<std::uint64_t>(std::countr_zero(words));
-                        for (auto bits = region->dirty[word].exchange(0u, std::memory_order_acq_rel); bits != 0u; bits &= bits - 1u) blocks.push_back(static_cast<std::uint64_t>(index) * RegionBlocks + word * 64u + static_cast<std::uint64_t>(std::countr_zero(bits)));
+                        auto* chunk = region->pages[word].load(std::memory_order_acquire);
+                        for (auto bits = region->dirty[word].exchange(0u, std::memory_order_acq_rel); bits != 0u; bits &= bits - 1u) {
+                            const auto bit = static_cast<std::uint64_t>(std::countr_zero(bits));
+                            const auto pages = chunk != nullptr ? chunk[bit].exchange(0u, std::memory_order_acq_rel) : std::uint16_t{0};
+                            blocks.push_back({static_cast<std::uint64_t>(index) * RegionBlocks + word * 64u + bit, pages != 0u ? pages : std::uint16_t{0xffffu}});
+                        }
                     }
                 }
             }

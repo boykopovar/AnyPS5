@@ -182,6 +182,7 @@ public:
         std::uint64_t noticesFollowed = 0;
         std::uint64_t dirtyBlocks = 0;
         std::uint64_t noticesFiltered = 0;
+        std::uint64_t noticesBeside = 0;
         std::uint64_t reproved = 0;
         std::uint64_t reproveNanoseconds = 0;
         std::uint64_t oldChecked = 0;

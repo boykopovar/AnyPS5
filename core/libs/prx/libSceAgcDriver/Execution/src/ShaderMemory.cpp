@@ -1182,8 +1182,16 @@ public:
         if (!subscription.Live()) return false;
         drain();
         if (token <= floor) return false;
-        for (auto block = address / PushSubscription::BlockBytes; block <= (address + bytes - 1u) / PushSubscription::BlockBytes; ++block) {
-            if (const auto found = blocks.find(block); found != blocks.end() && found->second >= token) return false;
+        const auto end = address + bytes;
+        for (auto block = address / PushSubscription::BlockBytes; block <= (end - 1u) / PushSubscription::BlockBytes; ++block) {
+            const auto found = blocks.find(block);
+            if (found == blocks.end() || found->second.epoch < token) continue;
+            const auto blockBegin = block * PushSubscription::BlockBytes;
+            for (std::uint32_t page = 0; page < PushSubscription::BlockBytes / PushSubscription::PageBytes; ++page) {
+                if ((found->second.pages & (1u << page)) == 0u) continue;
+                const auto pageBegin = blockBegin + page * PushSubscription::PageBytes;
+                if (pageBegin < end && address < pageBegin + PushSubscription::PageBytes) return false;
+            }
         }
         return true;
     }
@@ -1198,23 +1206,37 @@ private:
             floor = epoch;
             blocks.clear();
         }
-        const auto dirty = [&](std::uint64_t block) {
+        const auto dirty = [&](std::uint64_t block, std::uint16_t pages) {
             if (blocks.size() >= MaxBlocks) {
                 floor = epoch;
                 blocks.clear();
             }
-            blocks[block] = ++epoch;
+            auto& marked = blocks[block];
+            marked.epoch = ++epoch;
+            marked.pages |= pages;
         };
-        for (const auto block : subscription.TakeDirtyBlocks()) dirty(block);
+        for (const auto& [block, pages] : subscription.TakeDirtyPages()) dirty(block, pages);
         for (const auto& write : subscription.TakeProducerWrites()) {
-            for (auto block = write.begin / PushSubscription::BlockBytes; block <= (write.end - 1u) / PushSubscription::BlockBytes; ++block) dirty(block);
+            for (auto block = write.begin / PushSubscription::BlockBytes; block <= (write.end - 1u) / PushSubscription::BlockBytes; ++block) {
+                const auto blockBegin = block * PushSubscription::BlockBytes;
+                std::uint16_t pages = 0;
+                for (std::uint32_t page = 0; page < PushSubscription::BlockBytes / PushSubscription::PageBytes; ++page) {
+                    const auto pageBegin = blockBegin + page * PushSubscription::PageBytes;
+                    if (pageBegin < write.end && write.begin < pageBegin + PushSubscription::PageBytes) pages = static_cast<std::uint16_t>(pages | (1u << page));
+                }
+                dirty(block, pages);
+            }
         }
     }
 
     std::mutex mutex;
     PushSubscription subscription;
     GuestPushPages pages;
-    std::unordered_map<std::uint64_t, std::uint64_t> blocks;
+    struct Marked {
+        std::uint64_t epoch = 0;
+        std::uint16_t pages = 0;
+    };
+    std::unordered_map<std::uint64_t, Marked> blocks;
     std::uint64_t epoch = 0;
     std::uint64_t floor = 0;
     std::uint64_t seenLayout = GuestAllocations::GuestAllocationsGeneration_nid_postfix();
