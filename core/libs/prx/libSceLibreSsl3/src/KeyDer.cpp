@@ -660,7 +660,6 @@ LibreSsl3EvpPkey* AssignRsaToPkey(std::array<LibreSsl3Bignum*, 8>& components, b
         for (auto* component : components) BN_clear_free_nid_postfix(component);
         return nullptr;
     }
-    pkey->method = FindNativePkeyAsn1Method_nid_no_patch(LibreSsl3PkeyRsa);
     if (!RSA_set0_key_nid_postfix(rsa, components[0], components[1], privateKey ? components[2] : nullptr)) {
         for (auto* component : components) BN_clear_free_nid_postfix(component);
         EVP_PKEY_free_nid_disambig1_nid_postfix(pkey);

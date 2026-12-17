@@ -600,6 +600,17 @@ void APS5_VABI FT_GlyphSlot_Embolden_nid_postfix(GuestGlyphSlotRec* slot) {
     if (owner) SyncSlot(*owner);
 }
 
+FT_GlyphSlot FreeTypeGlyphSlotHost_nid_no_patch(GuestGlyphSlotRec* slot) {
+    GuestFace* owner = FaceOf(slot);
+    if (!owner) return nullptr;
+    WriteBackOutline(*owner);
+    return owner->host->glyph;
+}
+
+void FreeTypeSyncGlyphSlot_nid_no_patch(GuestGlyphSlotRec* slot) {
+    if (GuestFace* owner = FaceOf(slot)) SyncSlot(*owner);
+}
+
 int APS5_VABI FT_Select_Charmap_nid_postfix(GuestFaceRec* face, std::int32_t encoding) {
     GuestFace* owner = FaceOf(face);
     const FT_Error error = FT_Select_Charmap(owner ? owner->host : nullptr, static_cast<FT_Encoding>(encoding));

@@ -230,11 +230,6 @@ int APS5_VABI libwebrtcUnknown45(void) {
     return 0;
 }
 
-int APS5_VABI _ZNK3rtc7Network8ToStringB8__sce_v2Ev_nid_postfix(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
 int APS5_VABI _ZN3rtc18NetworkManagerBase16MergeNetworkListENSt8__sce_v26vectorINS1_10unique_ptrINS_7NetworkENS1_14default_deleteIS4_EEEENS1_9allocatorIS7_EEEEPbPNS_14NetworkManager5StatsE_nid_postfix(void) {
     NotImplemented_nid_no_patch(__func__);
     return 0;

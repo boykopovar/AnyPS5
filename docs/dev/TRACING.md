@@ -166,6 +166,23 @@ This requires event timestamps. Summary intervals alone cannot show which scopes
 Folded counters have no individual slice boundaries. Short folded scopes, dropped events and missing GPU
 timestamps can all leave apparent gaps. See [performance tracing](BUILD.md#performance-trace) for capture limits.
 
+### Comparing shader work on slow presents
+
+Capture the same scene twice and choose a frame budget in milliseconds. For example:
+
+```sh
+python tools/shader_stutter.py cold.json.gz --compare warm.json.gz --budget-ms 16.667
+```
+
+Only frames longer than the budget appear in each `slow` list. Both `slow_count_delta` and `overlap_delta_ms`
+subtract the first capture from the second. Compare the frame counts too, since the overlap delta uses
+totals across slow frames. Within a frame, `overlap_ms` counts overlapping shader work once. Adding the
+`by_phase_ms` values can count the same time twice.
+
+Overlap alone cannot establish what delayed a present. Standard traces lack shader identities. For per-shader
+misses, supply `--jobs` and `--compare-jobs` from instrumented runs using each capture's clock. Run
+`python tools/shader_stutter.py --help` for the job fields.
+
 ## Shader registers
 
 `APS5_TRACE_SHADER_REGS=all` prints register snapshots for every shader. Set it to a shader code address in hexadecimal to print one shader's registers.

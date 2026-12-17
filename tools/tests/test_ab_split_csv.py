@@ -11,7 +11,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import ab_split
 import ab_split_csv
-from test_ab_split import log
+from test_ab_split import log, plan_log
 
 
 class AbCsvTests(unittest.TestCase):
@@ -31,6 +31,17 @@ class AbCsvTests(unittest.TestCase):
         self.assertEqual(busy["noise_n"], "1")
         self.assertEqual(busy["noise_se"], "")
         self.assertEqual(busy["noise_sd"], "")
+
+    def test_rotated_csv_keeps_each_arms_noise(self):
+        lines = plan_log(["A", "X", "Y"], True, 3, {"X": 10.0, "Y": -5.0})
+        text = ab_split_csv.render(ab_split.split(lines))
+        rows = [row for row in csv.DictReader(io.StringIO(text, newline=""))
+                if row["metric"].startswith("GPU busy ms/frame")]
+        self.assertCountEqual([(row["metric"], float(row["change"]), float(row["noise_mean"]), int(row["noise_n"]))
+                               for row in rows], [
+            ("GPU busy ms/frame [X]", 10.0, 10.0, 3),
+            ("GPU busy ms/frame [Y]", -5.0, -5.0, 3),
+        ])
 
     def test_csv_round_trip_preserves_text_and_missing_noise(self):
         result = ab_split.split(log())
