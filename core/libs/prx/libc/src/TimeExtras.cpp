@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <stdexcept>
 #include <string>
 
@@ -38,13 +39,17 @@ bool CopyIn(const void* source, T& out) {
 bool CopyOutBytes(void* destination, const void* source, std::size_t size) {
     if (destination == nullptr) return false;
 #ifdef __linux__
-    return GuestCopyOut_nid_no_patch(destination, source, size);
-#else
+    if (size == 0) return true;
+    const auto first = reinterpret_cast<std::uintptr_t>(destination);
+    if (size <= std::numeric_limits<std::uintptr_t>::max() - first &&
+        (first >> 12u) == ((first + size - 1) >> 12u)) {
+        return GuestCopyOut_nid_no_patch(destination, source, size);
+    }
+#endif
     const ErrnoGuard savedErrno;
     GuestArena::HostWrite write(destination, size);
     return write.Open() && GuestWritable_nid_no_patch(destination, size) &&
         GuestCopyOut_nid_no_patch(destination, source, size);
-#endif
 }
 
 template <typename T>
