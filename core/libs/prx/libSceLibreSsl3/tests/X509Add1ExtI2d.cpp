@@ -259,6 +259,11 @@ void CheckIntegers() {
     Asn1String paddedZero = StringValue(0x102, padded, 2);
     Require(X509_add1_ext_i2d_nid_postfix(&negatives.x509, DeltaCrlNid, &paddedZero, 0, AppendFlag) == 1);
     Require(ValueBytes(ExtensionAt(negatives, 1)) == Expected({0x02, 0x02, 0x80, 0x00}));
+    const unsigned char zeroMagnitude[] = {0x00};
+    Asn1String negativeZero = StringValue(0x102, zeroMagnitude, 1);
+    Certificate negativeZeros;
+    Require(X509_add1_ext_i2d_nid_postfix(&negativeZeros.x509, CrlNumberNid, &negativeZero, 0, DefaultFlag) == 1);
+    Require(ValueBytes(ExtensionAt(negativeZeros, 0)) == Expected({0x02, 0x01, 0x00}));
 }
 
 void CheckObject() {

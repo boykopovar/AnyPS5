@@ -248,8 +248,7 @@ std::vector<unsigned char> IntegerContent(const Asn1String* string) {
         --index;
     }
     if (index == 0) {
-        content[0] = 1;
-        content.push_back(0);
+        content.assign(1, 0);
         return content;
     }
     content[--position] = static_cast<unsigned char>((data[index - 1] ^ 0xff) + 1);
@@ -396,6 +395,10 @@ bool RemoveExtensionAt(LibreSslStack* stack, int position) {
     return true;
 }
 
+void MarkModified(LibreSsl3ExtensionsCertInfo* info) {
+    reinterpret_cast<LibreSsl3X509CertInfo*>(info)->encModified = 1;
+}
+
 }
 
 extern "C" {
@@ -446,7 +449,9 @@ int APS5_VABI X509_add1_ext_i2d_nid_postfix(LibreSsl3ExtensionsX509* certificate
             if ((flags & SilentFlag) == 0) PutError(ExtensionNotFoundReason);
             return 0;
         }
-        return RemoveExtensionAt(stack, position) ? 1 : -1;
+        if (!RemoveExtensionAt(stack, position)) return -1;
+        MarkModified(info);
+        return 1;
     }
 
     const Method* method = FindMethod(nid);
@@ -490,6 +495,7 @@ int APS5_VABI X509_add1_ext_i2d_nid_postfix(LibreSsl3ExtensionsX509* certificate
         auto* replaced = reinterpret_cast<LibreSsl3X509Extension*>(stack->data[position]);
         stack->data[position] = reinterpret_cast<char*>(extension);
         X509_EXTENSION_free_nid_postfix(replaced);
+        MarkModified(info);
         return 1;
     }
 
@@ -511,6 +517,7 @@ int APS5_VABI X509_add1_ext_i2d_nid_postfix(LibreSsl3ExtensionsX509* certificate
         }
         return -1;
     }
+    MarkModified(info);
     return 1;
 }
 
