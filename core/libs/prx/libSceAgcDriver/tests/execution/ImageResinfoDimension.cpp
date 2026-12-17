@@ -172,7 +172,7 @@ int main() {
         auto nullArray = Descriptor(Type2DMsaaArray, 4u, 2u);
         nullArray[0] = 0u;
         nullArray[1] &= ~0xffu;
-        for (const auto& descriptor : {std::array<std::uint32_t, 8>{}, nullArray}) {
+        for (const auto& descriptor : {std::array<std::uint32_t, 8>{}, nullArray, Descriptor(0u, 4u, 2u), Descriptor(1u, 4u, 2u)}) {
             const auto actual = Query(*device, Query2DMsaaArray, descriptor);
             Require(actual == std::array<std::uint32_t, 4>{}, "image_get_resinfo: null MSAA array returned " + Text(actual) + Words(descriptor));
         }
