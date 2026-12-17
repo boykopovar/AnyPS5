@@ -122,6 +122,7 @@ struct Module {
         if (stage == Stage::Geometry && !(!input && (value == spv::BuiltInClipDistance || value == spv::BuiltInCullDistance) && copiedGeometry)) {
             const auto signature = Signature(type);
             if (copiedGeometry && input && (value == spv::BuiltInPrimitiveId || value == spv::BuiltInInvocationId) && (signature == "i32" || signature == "u32")) return;
+            if (copiedGeometry && !input && value == spv::BuiltInLayer && layerOutput && (signature == "u32" || signature == "i32")) return;
             Require(value == spv::BuiltInPosition && signature == "f32x4" && (input || !position) && !(copiedGeometry && input), "unsupported geometry built-in");
             if (!input) position = true;
             return;
