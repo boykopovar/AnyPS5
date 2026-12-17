@@ -74,13 +74,13 @@ void FinalizeFace(void* object) {
 
 static bool CopyGuestOut(void* dst, const void* src, std::size_t size);
 
-FT_Error PublishFace(GuestLibrary* library, std::unique_ptr<GuestFace> face, FT_Face host, GuestFaceRec** aface) {
+FT_Error PublishFace(GuestLibrary* library, std::unique_ptr<GuestFace> face, FT_Face host, GuestFaceRec** aface, const char* exportName) {
     std::unique_ptr<FT_FaceRec, decltype(&FT_Done_Face)> hostOwner(host, &FT_Done_Face);
     face->library = library;
     face->host = host;
     SyncFace(*face);
     auto* owner = face.get();
-    if (!GuestWritable_nid_no_patch(aface, sizeof(*aface))) return FT_Err_Invalid_Argument;
+    if (!GuestWritable_nid_no_patch(aface, sizeof(*aface))) GuestFault_nid_no_patch(exportName);
     library->faces.push_back(std::move(face));
     host->generic = {owner, FinalizeFace};
     if (host->glyph) host->glyph->generic = {owner, FinalizeSlot};
@@ -92,8 +92,11 @@ FT_Error PublishFace(GuestLibrary* library, std::unique_ptr<GuestFace> face, FT_
         if (host->size) host->size->generic = {};
         auto& faces = library->faces;
         const auto entry = std::find_if(faces.begin(), faces.end(), [owner](const auto& candidate) { return candidate.get() == owner; });
-        if (entry != faces.end()) faces.erase(entry);
-        return FT_Err_Invalid_Argument;
+        if (entry != faces.end()) {
+            face = std::move(*entry);
+            faces.erase(entry);
+        }
+        GuestFault_nid_no_patch(exportName);
     }
     hostOwner.release();
     return 0;
@@ -297,7 +300,7 @@ int APS5_VABI FT_New_Face_nid_postfix(GuestLibrary* library, const char* filepat
     FT_Face host = nullptr;
     const FT_Error error = FT_New_Memory_Face(library->host, face->bytes.data(), static_cast<FT_Long>(face->bytes.size()), static_cast<FT_Long>(faceIndex), aface ? &host : nullptr);
     if (error != 0 || !aface) return error;
-    return PublishFace(library, std::move(face), host, aface);
+    return PublishFace(library, std::move(face), host, aface, "FT_New_Face");
 }
 
 int APS5_VABI FT_New_Memory_Face_nid_postfix(GuestLibrary* library, const unsigned char* fileBase, std::int64_t fileSize, std::int64_t faceIndex, GuestFaceRec** aface) {
@@ -310,7 +313,7 @@ int APS5_VABI FT_New_Memory_Face_nid_postfix(GuestLibrary* library, const unsign
     FT_Face host = nullptr;
     const FT_Error error = FT_New_Memory_Face(library->host, fileBase, static_cast<FT_Long>(fileSize), static_cast<FT_Long>(OpenFaceIndex(faceIndex)), aface ? &host : nullptr);
     if (error != 0 || !aface) return error;
-    return PublishFace(library, std::move(face), host, aface);
+    return PublishFace(library, std::move(face), host, aface, "FT_New_Memory_Face");
 }
 
 int APS5_VABI FT_Open_Face_nid_postfix(GuestLibrary* library, const GuestOpenArgs* args, std::int64_t faceIndex, GuestFaceRec** aface) {
@@ -359,7 +362,7 @@ int APS5_VABI FT_Open_Face_nid_postfix(GuestLibrary* library, const GuestOpenArg
     FT_Face host = nullptr;
     const FT_Error error = FT_Open_Face(library->host, &native, static_cast<FT_Long>(OpenFaceIndex(faceIndex)), aface ? &host : nullptr);
     if (error != 0 || !aface) return error;
-    return PublishFace(library, std::move(face), host, aface);
+    return PublishFace(library, std::move(face), host, aface, "FT_Open_Face");
 }
 
 int APS5_VABI FT_Attach_File_nid_postfix(GuestFaceRec* face, const char* filepathname) {
