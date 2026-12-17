@@ -410,7 +410,7 @@ class CTestBundleCliTests(BundleFixture, unittest.TestCase):
         (directory / "manifest.json").write_text("{not json", encoding="utf-8")
         result = subprocess.run([sys.executable, str(TOOL), "finish", "--directory", str(directory),
                                  "--outcome", "failure"], cwd=self.source,
-                                env={**os.environ, "PYTHONUTF8": "1"},
+                                env={**os.environ, "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"},
                                 capture_output=True, text=True, encoding="utf-8", timeout=10)
         self.assertEqual(result.returncode, 2)
         self.assertIn(str(directory), result.stderr)
