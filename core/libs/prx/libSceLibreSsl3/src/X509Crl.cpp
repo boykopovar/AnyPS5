@@ -610,6 +610,40 @@ bool SetEntryIssuers(LibreSsl3X509Crl* crl) {
     return true;
 }
 
+bool ReencodeName(LibreSslX509Name* name);
+
+void DropDistPointName(LibreSsl3::Private::DistPointName& name) {
+    X509_NAME_free_nid_no_patch(name.dpname);
+    name.dpname = nullptr;
+}
+
+void SetDistPointName(LibreSsl3::Private::DistPointName& name, const LibreSslX509Name* issuer) {
+    if (name.type != 1) return;
+    const auto* fragment = reinterpret_cast<const LibreSsl3Stack*>(const_cast<const LibreSslStack*>(name.name.relativename));
+    name.dpname = X509_NAME_dup_nid_no_patch(issuer);
+    if (!name.dpname) return;
+    const auto* entries = reinterpret_cast<const LibreSsl3Stack*>(const_cast<const LibreSslStack*>(name.dpname->entries));
+    if (!entries || !fragment) throw std::invalid_argument("d2i_X509_CRL: null name entries");
+    for (int index = 0; index < fragment->num; ++index) {
+        auto* entry = X509_NAME_ENTRY_dup_nid_no_patch(
+            static_cast<const LibreSslX509NameEntry*>(static_cast<const void*>(fragment->data[index])));
+        if (!entry) {
+            DropDistPointName(name);
+            return;
+        }
+        entry->set = entries->num == 0 ? 0
+            : static_cast<const LibreSslX509NameEntry*>(static_cast<const void*>(entries->data[entries->num - 1]))->set + 1;
+        if (!sk_push_nid_postfix(name.dpname->entries, entry)) {
+            FreeNameEntry(entry);
+            PutError(MallocFailure);
+            DropDistPointName(name);
+            return;
+        }
+    }
+    name.dpname->modified = 1;
+    if (!ReencodeName(name.dpname)) DropDistPointName(name);
+}
+
 void SetupIssuingDistPoint(LibreSsl3X509Crl* crl) {
     const auto& point = *static_cast<const LibreSsl3::Private::IssuingDistPoint*>(crl->idp);
     int only = 0;
@@ -635,8 +669,7 @@ void SetupIssuingDistPoint(LibreSsl3X509Crl* crl) {
         if (reasons.length > 1) crl->idpReasons |= reasons.data[1] << 8;
         crl->idpReasons &= AllCrlReasons;
     }
-    if (point.distpoint && point.distpoint->type == 1)
-        NotImplemented_nid_no_patch("d2i_X509_CRL: an issuing distribution point with a relative name");
+    if (point.distpoint) SetDistPointName(*point.distpoint, crl->crl->issuer);
 }
 
 bool CacheExtensions(LibreSsl3X509Crl* crl) {

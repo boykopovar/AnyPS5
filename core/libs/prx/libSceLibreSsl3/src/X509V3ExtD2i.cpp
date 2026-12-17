@@ -1414,6 +1414,7 @@ void FreeDistPointName(DistPointName* dpn) {
     if (!dpn) return;
     if (dpn->type == 0) GENERAL_NAMES_free_nid_postfix(dpn->name.fullname);
     else if (dpn->type == 1) FreeRelativeName(dpn->name.relativename);
+    X509_NAME_free_nid_no_patch(dpn->dpname);
     free_nid_postfix(dpn);
 }
 

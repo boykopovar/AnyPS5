@@ -280,6 +280,11 @@ LibreSslX509Name* DuplicateName(const LibreSslX509Name* source) {
 
 }
 
+LibreSslX509NameEntry* X509_NAME_ENTRY_dup_nid_no_patch(const LibreSslX509NameEntry* entry) {
+    if (!entry) return nullptr;
+    return DuplicateEntry(entry);
+}
+
 extern "C" {
 
 LibreSslX509Name* X509_NAME_dup_nid_no_patch(const LibreSslX509Name* name) {

@@ -2535,6 +2535,33 @@ void RequireIdpRejected(const Bytes& body, std::source_location location = std::
     }
 }
 
+struct DistPointNameMirror {
+    int type;
+    const void* name;
+    const LibreSslX509Name* dpname;
+};
+
+Bytes NameSet(const char* commonName) {
+    return Tlv(0x31, Sequence({Oid({0x55, 0x04, 0x03}), Tlv(0x0c, Ascii(commonName))}));
+}
+
+void RequireRelativeDistPointName(const Bytes& entries, const Bytes& der, const Bytes& canonical,
+    std::initializer_list<int> sets) {
+    DrainErrors();
+    LibreSsl3X509Crl* crl = Parse(CrlWithExtensions(IssuingDistributionPointExtension(
+        Tlv(0xa0, Tlv(0xa1, entries)))));
+    Require(crl != nullptr && crl->idp != nullptr && crl->flags == 0 && crl->idpFlags == 0x1);
+    const auto* point = reinterpret_cast<const DistPointNameMirror*>(static_cast<const IdpMirror*>(crl->idp)->distpoint);
+    Require(point != nullptr && point->type == 1);
+    RequireNameEncodings(point->dpname, der, canonical);
+    Require(point->dpname->entries->num == static_cast<int>(sets.size()));
+    int index = 0;
+    for (const int set : sets) Require(NameEntry(point->dpname, index++)->set == set);
+    FreeCrlValue(crl);
+    Require(allocations.empty());
+    RequireQueue({});
+}
+
 void TestIssuingDistributionPoint() {
     RequireIdp({}, 0x1);
     RequireIdp({0x81, 0x01, 0xff}, 0x5);
@@ -2563,13 +2590,14 @@ void TestIssuingDistributionPoint() {
     FreeCrlValue(crl);
     Require(allocations.empty());
 
-    DrainErrors();
-    RequireNotImplemented([] {
-        Parse(CrlWithExtensions(IssuingDistributionPointExtension(
-            {0xa0, 0x0d, 0xa1, 0x0b, 0x30, 0x09, 0x06, 0x03, 0x55, 0x04, 0x03, 0x0c, 0x02, 0x61, 0x62})));
-    });
-    Require(allocations.empty());
-    DrainErrors();
+    const Bytes issuerCanonical = Hex("3110300e06035504030c0774657374206361");
+    RequireRelativeDistPointName(Sequence({Oid({0x55, 0x04, 0x03}), Tlv(0x0c, Ascii("ab"))}),
+        Sequence({NameSet("Test CA"), NameSet("ab")}), Join({issuerCanonical, Hex("310b300906035504030c026162")}), {0, 1});
+    RequireRelativeDistPointName(Join({Sequence({Oid({0x55, 0x04, 0x03}), Tlv(0x0c, Ascii("ab"))}),
+        Sequence({Oid({0x55, 0x04, 0x03}), Tlv(0x0c, Ascii("CD"))})}),
+        Sequence({NameSet("Test CA"), NameSet("ab"), NameSet("CD")}),
+        Join({issuerCanonical, Hex("310b300906035504030c026162"), Hex("310b300906035504030c026364")}), {0, 1, 2});
+    RequireRelativeDistPointName({}, IssuerName("Test CA"), issuerCanonical, {0});
 }
 
 void TestCachedExtensions() {
