@@ -29,6 +29,7 @@
 #include <iostream>
 #include <iterator>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <span>
 #include <string>
@@ -4038,6 +4039,10 @@ constexpr std::uint32_t SpirvGroupNonUniformQuad = 68u;
 constexpr std::uint32_t SpirvQuadBroadcast = 365u;
 constexpr std::uint32_t SampleSize = 64;
 constexpr std::uint32_t SampleMips = 4;
+alignas(256) constexpr std::array<std::uint32_t, 54> PixelLaneTableWave64Code{
+    0xbefe0a7eu, 0x7e100f00u, 0x2c101082u, 0x36101081u, 0x4a101004u, 0xe0382000u, 0x80000a08u, 0xe0382010u, 0x80000e08u, 0x10040010u, 0x10060211u, 0xbf8c3f70u, 0xbea8047eu, 0x7e30050au, 0x7e32050bu, 0x7e34050cu, 0x7e36050du, 0x7e38050eu, 0x7e3a050fu, 0x7e3c0510u, 0x7e3e0511u, 0xd4c2002cu, 0x00021418u, 0xd4c2002eu, 0x00021619u, 0x87ac2e2cu, 0xd4c2002eu, 0x0002181au, 0x87ac2e2cu, 0xd4c2002eu, 0x00021a1bu, 0x87ac2e2cu, 0xd4c2002eu, 0x00021c1cu, 0x87ac2e2cu, 0xd4c2002eu, 0x00021e1du, 0x87ac2e2cu, 0xd4c2002eu, 0x0002201eu, 0x87ac2e2cu, 0xd4c2002eu, 0x0002221fu, 0x87ac2e2cu, 0xbeaa242cu, 0xf09c0f08u, 0x00660402u, 0x89fe2a7eu, 0xbf89ffdcu, 0xbefe0428u, 0xbf8c3f70u, 0xf800180fu, 0x07060504u, 0xbf810000u
+};
+
 constexpr std::uint32_t SampleTextures = 3;
 constexpr std::uint32_t Format8888UNorm = 56;
 alignas(4096) std::array<std::array<std::uint8_t, 65536>, SampleTextures> SampleTexels{};
@@ -4098,7 +4103,7 @@ struct PixelDraw {
     std::uint32_t quadBroadcasts = 0;
 };
 
-PixelDraw DrawPixelTable(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> pixelCode, std::span<const std::uint32_t> table, std::uint32_t key, const std::array<std::uint32_t, 4>& sampler, float scaleU, float scaleV) {
+PixelDraw DrawPixelTable(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> pixelCode, std::span<const std::uint32_t> table, std::uint32_t key, const std::array<std::uint32_t, 4>& sampler, float scaleU, float scaleV, std::optional<std::array<std::uint32_t, 4>> tableBufferOverride = std::nullopt) {
     const auto target = device.Target();
     std::fill(Pixels.begin(), Pixels.end(), std::byte{0xa5});
     std::vector<std::uint32_t> vertexUserData(4, 0u);
@@ -4121,7 +4126,7 @@ PixelDraw DrawPixelTable(AgcDriver::VulkanDevice& device, std::span<const std::u
     pixel.targetOutputMode[0] = 9;
     pixel.targetExportMapping.fill(0xe4u);
     std::vector<std::uint32_t> pixelUserData(18, 0u);
-    const auto tableBuffer = Buffer(table.data(), static_cast<std::uint32_t>(table.size_bytes()));
+    const auto tableBuffer = tableBufferOverride.value_or(Buffer(table.data(), static_cast<std::uint32_t>(table.size_bytes())));
     std::copy(tableBuffer.begin(), tableBuffer.end(), pixelUserData.begin());
     pixelUserData[4] = key;
     std::copy(sampler.begin(), sampler.end(), pixelUserData.begin() + 12);
@@ -4491,9 +4496,22 @@ void RunBindlessTableSamplerTests(AgcDriver::VulkanDevice& device) {
     std::puts("bindless table sampler: filter, LOD bias, paired keys and refusals passed");
 }
 
+void RunPixelLaneTableTests(AgcDriver::VulkanDevice& device) {
+    FillSampleTextures();
+    const auto address = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(SampleTable.data()));
+    const std::array<std::uint32_t, 4> records{static_cast<std::uint32_t>(address), static_cast<std::uint32_t>((address >> 32u) & 0xffffu) | (32u << 16u), SampleTextures, 0x01016facu};
+    for (std::uint32_t base = 0; base + 1u < SampleTextures; ++base) {
+        const auto what = "image table pixel lane table: wave64 s_and_saveexec_b64 waterfall over per-lane T# loads, texture " + std::to_string(base) + " or " + std::to_string(base + 1u);
+        static_cast<void>(DrawPixelTable(device, PixelLaneTableWave64Code, SampleTable, base, SamplePointSampler, 0.25f, 0.25f, records));
+        RequirePixels([&](std::uint32_t x, std::uint32_t) { return std::array<std::uint32_t, 4>{SampleLevelMark(0u), SampleTextureMark(base + ((x >> 2u) & 1u)), 7u, 255u}; }, what);
+    }
+    std::puts("image table pixel lane table: wave64 waterfall over per-lane T# loads passed");
+}
+
 void RunGraphicsTests(AgcDriver::VulkanDevice& device) {
     RunBindlessTableSamplerTests(device);
     RunPixelSampleTests(device);
+    RunPixelLaneTableTests(device);
     if (BindlessHeap()) RunPixelRefusalTests(device);
     const auto floatImage = Image(FloatTexels.data(), Format32Float);
     const auto uintImage = Image(UintTexels.data(), Format32UInt);

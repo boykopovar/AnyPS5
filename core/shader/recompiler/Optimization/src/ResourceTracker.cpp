@@ -2115,7 +2115,39 @@ private:
 
     using Equalities = std::vector<std::pair<const IrValue*, const IrValue*>>;
 
-    static Equalities ImpliedEqualities(IrValue* condition, bool laneBits) {
+    static bool WaveHalfSelect(const IrValue* word, IrValue*& low, IrValue*& high) {
+        word = word->Resolve();
+        if (word->Opcode() != IrOpcode::SelectU32 || word->ArgumentCount() != 3u) return false;
+        const IrValue* half = word->Argument(0)->Resolve();
+        std::uint32_t immediate = 0;
+        if (half->Opcode() != IrOpcode::ULessThan32 || half->ArgumentCount() != 2u || half->Argument(0)->Resolve()->Opcode() != IrOpcode::LaneId || !immediateU32(half->Argument(1), immediate) || immediate != 32u) return false;
+        low = word->Argument(1)->Resolve();
+        high = word->Argument(2)->Resolve();
+        return true;
+    }
+
+    static Equalities WordEqualities(IrValue* word, std::uint32_t component) {
+        constexpr std::size_t limit = 1024u;
+        Equalities equal;
+        std::vector<IrValue*> words {word};
+        for (std::size_t visited = 0; !words.empty() && visited < limit; visited++) {
+            IrValue* value = words.back()->Resolve();
+            words.pop_back();
+            std::uint32_t index = 0;
+            if (value->Opcode() == IrOpcode::BitwiseAnd32 && value->ArgumentCount() == 2u) {
+                words.push_back(value->Argument(0));
+                words.push_back(value->Argument(1));
+            } else if (value->Opcode() == IrOpcode::CompositeExtractU32x4 && value->ArgumentCount() == 2u && immediateU32(value->Argument(1), index) && index == component) {
+                const IrValue* ballot = value->Argument(0)->Resolve();
+                if (ballot->Opcode() != IrOpcode::Ballot || ballot->ArgumentCount() != 1u) continue;
+                const auto implied = ImpliedEqualities(ballot->Argument(0), false, false);
+                equal.insert(equal.end(), implied.begin(), implied.end());
+            }
+        }
+        return equal;
+    }
+
+    static Equalities ImpliedEqualities(IrValue* condition, bool laneBits, bool waveHalves = false) {
         constexpr std::size_t limit = 1024u;
         Equalities equal;
         std::vector<std::pair<IrValue*, bool>> pending {{condition, true}};
@@ -2137,9 +2169,20 @@ private:
             pending.pop_back();
             value = value->Resolve();
             const auto op = value->Opcode();
-            IrValue* bitWord = laneBits && holds ? LaneBitWord(value) : nullptr;
-            if (bitWord != nullptr) {
+            IrValue* bitWord = (laneBits || waveHalves) && holds ? LaneBitWord(value) : nullptr;
+            IrValue* low = nullptr;
+            IrValue* high = nullptr;
+            if (bitWord != nullptr && laneBits) {
                 words.push_back(bitWord);
+            } else if (bitWord != nullptr && WaveHalfSelect(bitWord, low, high)) {
+                const auto lowEqual = WordEqualities(low, 0u);
+                const auto highEqual = WordEqualities(high, 1u);
+                for (const auto& pair : lowEqual) {
+                    const bool both = std::ranges::any_of(highEqual, [&](const auto& other) {
+                        return (other.first == pair.first && other.second == pair.second) || (other.first == pair.second && other.second == pair.first);
+                    });
+                    if (both) equal.push_back(pair);
+                }
             } else if (op == IrOpcode::LogicalNot && value->ArgumentCount() == 1u) {
                 pending.emplace_back(value->Argument(0), !holds);
             } else if (((op == IrOpcode::LogicalAnd && holds) || (op == IrOpcode::LogicalOr && !holds)) && value->ArgumentCount() == 2u) {
@@ -2227,7 +2270,7 @@ private:
             if (condition == nullptr) {
                 continue;
             }
-            const Equalities equal = ImpliedEqualities(condition, m_program.WaveSize() == 32u);
+            const Equalities equal = ImpliedEqualities(condition, m_program.WaveSize() == 32u, m_program.WaveSize() == 64u);
             if (equal.empty()) {
                 continue;
             }

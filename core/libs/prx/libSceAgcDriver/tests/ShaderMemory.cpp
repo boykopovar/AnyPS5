@@ -7973,6 +7973,55 @@ void verifyLaneTableOffsetCarry() {
     require(!TableTouched(compiled.regions, records.data(), sizeof(records)), "lane table offset carry: the wrapped second record aliased and read the first record");
 }
 
+const std::vector<std::uint32_t> TableWave64SaveExecCode{0xc8060002u, 0x2c1c0082u, 0x7e1e0280u, 0x7e140280u, 0xe0382000u, 0x80000201u, 0xe0382010u, 0x80000601u, 0xbf8c3f70u, 0xbe94047eu, 0x7e100502u, 0x7e120503u, 0x7e140504u, 0x7e160505u, 0x7e180506u, 0x7e1a0507u, 0x7e1c0508u, 0x7e1e0509u, 0xd4c2001eu, 0x00020408u, 0xd4c20022u, 0x00020609u, 0x879e221eu, 0xd4c20022u, 0x0002080au, 0x879e221eu, 0xd4c20022u, 0x00020a0bu, 0x879e221eu, 0xd4c20022u, 0x00020c0cu, 0x879e221eu, 0xd4c20022u, 0x00020e0du, 0x879e221eu, 0xd4c20022u, 0x0002100eu, 0x879e221eu, 0xd4c20022u, 0x0002120fu, 0x879e221eu, 0xbea0241eu, 0xf0000f08u, 0x00020a0eu, 0x89fe207eu, 0xbf89ffdcu, 0xbf8c3f70u, 0xbefe0414u, 0xe0702000u, 0x80010a00u, 0xbf810000u};
+
+void verifyLaneTableWave64Halves() {
+    using namespace ShaderRecompiler;
+    static TableTexture texture;
+    alignas(4096) static std::array<std::array<std::uint32_t, 8>, 4> records{};
+    alignas(256) static std::array<std::uint32_t, 64> output{};
+    static std::array<std::uint32_t, 20> userData{};
+    records[0] = TableT(texture.bytes.data(), TableFormat8888UNorm, TableType2D);
+    records[1] = TableT(texture.bytes.data(), TableFormat8888UNorm, TableType2D);
+    const auto table = TableV(records.data(), 32u, 4u);
+    const auto out = TableV(output.data(), 4u, static_cast<std::uint32_t>(output.size()));
+    userData.fill(0u);
+    std::copy(table.begin(), table.end(), userData.begin());
+    std::copy(out.begin(), out.end(), userData.begin() + 4);
+    const auto request = [&](const std::vector<std::uint32_t>& code) {
+        auto result = TableRequest(code, {0u, 0u});
+        result.shader.stage = ShaderStage::Fragment;
+        result.context.compute.reset();
+        ShaderPixelStageInfo pixel{};
+        pixel.interpolatorCount = 1u;
+        pixel.inputAddr = PixelInputBit(PixelInput::PerspectiveCenter);
+        pixel.hasPerspectiveCenterVgpr = true;
+        pixel.targetOutputMode[0] = 9u;
+        pixel.targetExportMapping.fill(0xe4u);
+        result.context.pixel = pixel;
+        result.context.userData = userData;
+        result.context.waveSize = 64u;
+        return result;
+    };
+    const auto whole = request(TableWave64SaveExecCode);
+    const auto plan = GetResourcePlan(whole);
+    require(plan->info.images.size() == 1u && plan->info.images[0].table != NoTable, "lane table wave64 halves: the s_and_saveexec_b64 waterfall T# was not planned as a table");
+    const auto& column = *plan->descriptorSources.at(plan->info.images[0].source).tableColumn;
+    require(column.laneKey && column.dwordCount == 8u, "lane table wave64 halves: the column is not lane-keyed");
+    const auto compiled = CompileTable(whole);
+    require(ScanTableSpirv(compiled.result->spirv.Words()).nonUniform, "lane table wave64 halves: the slot is not decorated NonUniform");
+    for (const auto& [code, half] : {std::pair{std::vector<std::uint32_t>{0xc8060002u, 0x2c1c0082u, 0x7e1e0280u, 0x7e140280u, 0xe0382000u, 0x80000201u, 0xe0382010u, 0x80000601u, 0xbf8c3f70u, 0xbe94047eu, 0x7e100502u, 0x7e120503u, 0x7e140504u, 0x7e160505u, 0x7e180506u, 0x7e1a0507u, 0x7e1c0508u, 0x7e1e0509u, 0xd4c2001eu, 0x00020408u, 0xd4c20022u, 0x00020609u, 0x879e221eu, 0xd4c20022u, 0x0002080au, 0x879e221eu, 0xd4c20022u, 0x00020a0bu, 0x879e221eu, 0xd4c20022u, 0x00020c0cu, 0x879e221eu, 0xd4c20022u, 0x00020e0du, 0x879e221eu, 0xd4c20022u, 0x0002100eu, 0x879e221eu, 0xd4c20022u, 0x0002120fu, 0x879e221eu, 0xbe9e03c1u, 0xbea0241eu, 0xf0000f08u, 0x00020a0eu, 0x89fe207eu, 0xbf89ffdbu, 0xbf8c3f70u, 0xbefe0414u, 0xe0702000u, 0x80010a00u, 0xbf810000u}, "low"}, std::pair{std::vector<std::uint32_t>{0xc8060002u, 0x2c1c0082u, 0x7e1e0280u, 0x7e140280u, 0xe0382000u, 0x80000201u, 0xe0382010u, 0x80000601u, 0xbf8c3f70u, 0xbe94047eu, 0x7e100502u, 0x7e120503u, 0x7e140504u, 0x7e160505u, 0x7e180506u, 0x7e1a0507u, 0x7e1c0508u, 0x7e1e0509u, 0xd4c2001eu, 0x00020408u, 0xd4c20022u, 0x00020609u, 0x879e221eu, 0xd4c20022u, 0x0002080au, 0x879e221eu, 0xd4c20022u, 0x00020a0bu, 0x879e221eu, 0xd4c20022u, 0x00020c0cu, 0x879e221eu, 0xd4c20022u, 0x00020e0du, 0x879e221eu, 0xd4c20022u, 0x0002100eu, 0x879e221eu, 0xd4c20022u, 0x0002120fu, 0x879e221eu, 0xbe9f03c1u, 0xbea0241eu, 0xf0000f08u, 0x00020a0eu, 0x89fe207eu, 0xbf89ffdbu, 0xbf8c3f70u, 0xbefe0414u, 0xe0702000u, 0x80010a00u, 0xbf810000u}, "high"}}) {
+        bool refused = false;
+        try {
+            static_cast<void>(GetResourcePlan(request(code)));
+        } catch (const std::exception& error) {
+            refused = std::string_view(error.what()).find("GetImageResource dword 0 is not a valid runtime value") != std::string_view::npos;
+        }
+        const std::string message = std::string("lane table wave64 halves: a mask whose ") + half + " half admits every lane still planned the per-lane T# as uniform";
+        require(refused, message.c_str());
+    }
+}
+
 void verifyLaneImageTable() {
     using namespace ShaderRecompiler;
     namespace Abi = ImageTableAbi;
@@ -15824,6 +15873,11 @@ int main(int argc, char** argv) {
             std::cout << "The wave64 pixel entry-lane proof handles loop-carried saved EXEC masks on a 32-lane host\n";
             return 0;
         }
+        if (argc == 2 && std::string_view(argv[1]) == "--lane-table-wave64-halves") {
+            verifyLaneTableWave64Halves();
+            std::cout << "A wave64 s_and_saveexec_b64 waterfall over per-lane T# loads is planned as a lane table only when both mask halves prove the equality\n";
+            return 0;
+        }
         if (argc == 2 && std::string_view(argv[1]) == "--lane-table-offset-carry") {
             verifyLaneTableOffsetCarry();
             std::cout << "A lane-table record past the 32-bit offset range is poisoned without aliasing a wrapped record\n";
@@ -15855,6 +15909,7 @@ int main(int argc, char** argv) {
             verifyPointerTableOffsetCarry();
             verifyLaneImageTable();
             verifyLaneTableOffsetCarry();
+            verifyLaneTableWave64Halves();
             verifySelectedRecordFallbacks();
             verifySelectedRecordOffsetCarry();
             verifySelectedRecordDirectOperations();
