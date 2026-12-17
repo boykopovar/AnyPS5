@@ -2,6 +2,7 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestArena.hpp"
+#include "prx/libc/include/HostErrno.hpp"
 #include "prx/libc/include/PreciseWait.hpp"
 #include <algorithm>
 #include <atomic>
@@ -129,11 +130,19 @@ constexpr int kernelTimedout = static_cast<int>(0x8002003c);
 
 const PthreadSyncForwards_nid_no_patch* KernelWaits() {
     const auto* forwards = registeredPthreadSyncForwards.load(std::memory_order_acquire);
-    return forwards != nullptr && forwards->mutexTimedlock != nullptr && forwards->condTimedwait != nullptr ? forwards : nullptr;
+    return forwards != nullptr && forwards->mutexTimedlock != nullptr && forwards->condTimedwait != nullptr && forwards->cleanupPush != nullptr && forwards->cleanupPop != nullptr ? forwards : nullptr;
+}
+
+int HostErrnoFromKernel(int result) {
+    constexpr int largestHostErrno = 255;
+    const int guest = result & 0xffff;
+    for (int host = 1; host <= largestHostErrno; ++host)
+        if (GuestErrnoFromHost_nid_no_patch(host) == guest) return host;
+    return EIO;
 }
 
 void RequireKernelResult(int result, const char* operation) {
-    if (result != 0) throw std::system_error(result & 0xffff, std::generic_category(), operation);
+    if (result != 0) throw std::system_error(HostErrnoFromKernel(result), std::generic_category(), operation);
 }
 
 template<class Clock, class Duration>
@@ -295,6 +304,37 @@ struct DinkumwareMutex {
     int count = 0;
     std::atomic<std::thread::id> owner{};
     DinkumwareNativeMutex native;
+};
+
+class ReleasedOwnership {
+public:
+    explicit ReleasedOwnership(DinkumwareMutex& released) : mutex(released) {
+        mutex.count = 0;
+        mutex.owner.store(std::thread::id{}, std::memory_order_release);
+#ifdef _WIN32
+        if (mutex.native.kernel != nullptr) mutex.native.kernel->cleanupPush(Restore, &mutex, cleanup);
+#endif
+    }
+    ~ReleasedOwnership() {
+#ifdef _WIN32
+        if (mutex.native.kernel != nullptr) mutex.native.kernel->cleanupPop(0);
+#endif
+        Restore(&mutex);
+    }
+    ReleasedOwnership(const ReleasedOwnership&) = delete;
+    ReleasedOwnership& operator=(const ReleasedOwnership&) = delete;
+
+private:
+    static void APS5_VABI Restore(void* argument) {
+        auto* mutex = static_cast<DinkumwareMutex*>(argument);
+        mutex->owner.store(std::this_thread::get_id(), std::memory_order_release);
+        mutex->count = 1;
+    }
+
+    DinkumwareMutex& mutex;
+#ifdef _WIN32
+    std::uintptr_t cleanup[8]{};
+#endif
 };
 
 struct DinkumwareCondition {
@@ -555,20 +595,15 @@ int APS5_VABI _Cnd_wait_nid_postfix(void** conditionHandle, void** mutexHandle) 
         return threadSuccess;
     if (mutex->count != 1)
         return threadSuccess;
-    mutex->count = 0;
-    mutex->owner.store(std::thread::id{}, std::memory_order_release);
+    const ReleasedOwnership released(*mutex);
     std::unique_lock lock(mutex->native, std::adopt_lock);
     try {
         condition->native.wait(lock);
-    } catch (const std::system_error&) {
+    } catch (...) {
         lock.release();
-        mutex->owner.store(std::this_thread::get_id(), std::memory_order_release);
-        mutex->count = 1;
         throw;
     }
     lock.release();
-    mutex->owner.store(std::this_thread::get_id(), std::memory_order_release);
-    mutex->count = 1;
     return threadSuccess;
 }
 
@@ -582,21 +617,16 @@ int APS5_VABI _Cnd_timedwait_nid_postfix(void** conditionHandle, void** mutexHan
         return threadSuccess;
     if (mutex->count != 1)
         return threadSuccess;
-    mutex->count = 0;
-    mutex->owner.store(std::thread::id{}, std::memory_order_release);
+    const ReleasedOwnership released(*mutex);
     std::unique_lock lock(mutex->native, std::adopt_lock);
     bool timeout = false;
     try {
         timeout = (condition->native.wait_until(lock, deadlineTime) == std::cv_status::timeout);
-    } catch (const std::system_error&) {
+    } catch (...) {
         lock.release();
-        mutex->owner.store(std::this_thread::get_id(), std::memory_order_release);
-        mutex->count = 1;
         throw;
     }
     lock.release();
-    mutex->owner.store(std::this_thread::get_id(), std::memory_order_release);
-    mutex->count = 1;
     return timeout ? threadTimedout : threadSuccess;
 }
 

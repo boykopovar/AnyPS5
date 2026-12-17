@@ -145,6 +145,8 @@ struct PthreadSyncForwards_nid_no_patch {
     void (APS5_VABI* yield)();
     int (APS5_VABI* mutexTimedlock)(void**, unsigned int);
     int (APS5_VABI* condTimedwait)(void**, void**, unsigned int);
+    void (APS5_VABI* cleanupPush)(void (APS5_VABI*)(void*), void*, void*);
+    void (APS5_VABI* cleanupPop)(int);
 };
 extern "C" void RegisterPthreadSyncForwards_nid_no_patch(const PthreadSyncForwards_nid_no_patch* forwards);
 
