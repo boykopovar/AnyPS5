@@ -166,6 +166,20 @@ This requires event timestamps. Summary intervals alone cannot show which scopes
 Folded counters have no individual slice boundaries. Short folded scopes, dropped events and missing GPU
 timestamps can all leave apparent gaps. See [performance tracing](BUILD.md#performance-trace) for capture limits.
 
+### Finding the largest changes between two scenes
+
+If the same scene begins at complete frame index 2 in the baseline and 5 in the candidate, compare
+the next ten frames from each start:
+
+```sh
+python tools/trace_diff.py before.json.gz after.json.gz --a-frames 2:10 --b-frames 5:10 --top 3 --json
+```
+
+Inspect `slices` for the three largest absolute changes in milliseconds per frame. A drop from 6 ms
+to 2 ms gives `delta_ms_per_frame` of -4 and ranks ahead of a 3 ms increase. A slice missing on one
+side contributes zero there. Check capture losses before interpreting a missing slice as eliminated work.
+Use `--top 0` to keep the frame and thread comparison with an empty slice list.
+
 ### Comparing shader work on slow presents
 
 Capture the same scene twice and choose a frame budget in milliseconds. For example:
