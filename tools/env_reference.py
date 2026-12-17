@@ -397,7 +397,7 @@ def computed_forms(prefixes=PREFIXES):
                              r'\s*\+\s*(?:std::)?to_string\s*\(\s*(?P<slot>[A-Za-z_]\w*)\s*'
                              r'(?:(?P<sign>[+-])\s*(?P<offset>' + COMPUTED_INTEGER + r'))?\s*\)(?:\s*\+\s*"(?P<suffix>[A-Za-z0-9_]*)"|(?=\s*[;,]))')
     loop = re.compile(r'\bfor\s*\(\s*[^;{}]*?\b(?P<slot>[A-Za-z_]\w*)\s*=\s*(?P<start>' + COMPUTED_INTEGER + r')\s*;\s*'
-                      r'(?P=slot)\s*<\s*(?P<bound>[^;{}]+?)\s*;\s*(?:(?P=slot)\s*\+\+|\+\+\s*(?P=slot))\s*\)')
+                      r'(?P=slot)\s*<(?P<bound>[^;{}]+?);\s*(?:(?P=slot)\s*\+\+|\+\+\s*(?P=slot))\s*\)')
     reader = re.compile(r'(?<![\w:])(?:std::)?(?P<reader>' + "|".join(IDENTIFIER_READERS) + r')\s*\(\s*'
                         r'(?P<ident>[A-Za-z_]\w*)\.c_str\s*\(\s*\)')
     return declaration, loop, reader
@@ -416,6 +416,8 @@ def _integer(value):
 
 def _loop_bound(bound, text):
     bound = bound.strip()
+    if not bound:
+        return None
     if re.fullmatch(COMPUTED_INTEGER, bound):
         return _integer(bound)
     constant = re.search(r'\b(?:constexpr|const)\s+[A-Za-z_][\w:]*\s+' + re.escape(bound)
@@ -502,23 +504,25 @@ def computed_reads(text, prefixes=PREFIXES):
     if "to_string" not in text or ".c_str" not in text:
         return []
     prefixes = tuple(prefixes)
-    if _computed_decl_anchor(prefixes).search(text) is None:
+    commentless = _scan_cpp(text, blank_raw_char=True, blank_string=False, preserve_eol=True)
+    if _computed_decl_anchor(prefixes).search(commentless) is None:
         return []
     declaration, loop, reader = computed_forms(prefixes)
-    declarations = list(declaration.finditer(text))
+    declarations = list(declaration.finditer(commentless))
     if not declarations:
         return []
-    readers = list(reader.finditer(text))
+    code = _scan_cpp(text, blank_raw_char=True, blank_string=True, preserve_eol=True)
+    readers = list(reader.finditer(code))
     if not readers:
         return []
-    code = _scan_cpp(text, blank_raw_char=True, blank_string=True, preserve_eol=True)
-    loops = [(match.start(), match.group("slot"), match.group("start"), match.group("bound"), _statement_end(code, match.end()))
-             for match in loop.finditer(text)]
+    loops = [(match.start(), match.group("slot"), match.group("start"),
+              uncommented(text[match.start("bound"):match.end("bound")]), _statement_end(code, match.end()))
+             for match in loop.finditer(code)]
     names, wildcards = {}, {}
     for match in declarations:
         expand = max((item for item in loops if item[0] < match.start() < item[4] and item[1] == match.group("slot")),
                      default=None)
-        bound = _loop_bound(expand[3], text) if expand else None
+        bound = _loop_bound(expand[3], code) if expand else None
         ident = match.group("ident")
         if bound is not None:
             start = _integer(expand[2])
@@ -732,7 +736,7 @@ def reads_from_sources(raw_sources, prefixes=PREFIXES):
                        and any(token in raw for token in ALL_READER_TOKENS))
         matches = line_reads(text_of(path), prefixes) if has_literal else []
         if has_literal and "to_string" in raw:
-            matches += computed_reads(text_of(path), prefixes)
+            matches += computed_reads(raw if path.suffix != ".py" else text_of(path), prefixes)
         code = None
         if (declared_ident_re is not None and _IDENTIFIER_READER_RE.search(raw) is not None
                 and declared_ident_re.search(raw) is not None):
