@@ -184,6 +184,8 @@ void CheckConsoleMeasuredGetters(void* buffer) {
     Expect(sceAvControlUpdateDriverStatus(buffer), static_cast<int>(0x802A0011u), "ControlUpdateDriverStatus answers the no-callback constant");
     Expect(sceAvSettingDriverUpdateStatus(nullptr), Error0002, "SettingDriverUpdateStatus checks its pointer");
     Expect(sceAvSettingDriverUpdateStatus(buffer), static_cast<int>(0x802A0011u), "SettingDriverUpdateStatus answers the no-callback constant");
+    Expect(sceAvSettingDriverChangeConnectionStatus(nullptr, nullptr, nullptr, nullptr), static_cast<int>(0x802A00FFu), "SettingDriverChangeConnectionStatus answers 0x802A00FF for four nulls");
+    Expect(sceAvSettingDriverChangeConnectionStatus(buffer, buffer, buffer, buffer), static_cast<int>(0x802A0011u), "SettingDriverChangeConnectionStatus answers 0x802A0011 for four buffers");
     Expect(sceAvSettingIsSupportedVideoOutModeByHdmiMonitorInfo(nullptr), Error0002, "IsSupportedVideoOutMode checks the monitor-info pointer");
     Expect(sceAvSettingIsSupportedVideoOutModeByHdmiMonitorInfo(buffer), NotInitialized, "IsSupportedVideoOutMode reports not initialized");
     Expect(sceAvControlSetColorMode(1), Error0002, "SetColorMode rejects 1");

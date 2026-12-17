@@ -469,9 +469,10 @@ int APS5_VABI sceAvSettingDebugSetProcessAttribute(std::uint32_t, std::uint32_t 
     return ErrorNotInitialized;
 }
 
-int APS5_VABI sceAvSettingDriverChangeConnectionStatus() {
+int APS5_VABI sceAvSettingDriverChangeConnectionStatus(const void* argument1, const void* argument2, const void* argument3, const void* argument4) {
+    if (argument1 != nullptr && argument2 != nullptr && argument3 != nullptr && argument4 != nullptr) return static_cast<int>(0x802A0011u);
+    if (argument1 == nullptr && argument2 == nullptr && argument3 == nullptr && argument4 == nullptr) return static_cast<int>(0x802A00FFu);
     NotImplemented_nid_no_patch(__func__);
-    return 0;
 }
 
 int APS5_VABI sceAvSettingDriverUpdateStatus(void* argument1) {

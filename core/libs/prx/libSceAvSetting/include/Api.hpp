@@ -89,7 +89,7 @@ int APS5_VABI sceAvSettingDebugClearDiagCommand(void);
 int APS5_VABI sceAvSettingDebugSetDiagState(const void* argument1);
 int APS5_VABI sceAvSettingDebugSetHdmiMonitorInfo(const void* argument1);
 int APS5_VABI sceAvSettingDebugSetProcessAttribute(std::uint32_t argument1, std::uint32_t argument2);
-int APS5_VABI sceAvSettingDriverChangeConnectionStatus(void);
+int APS5_VABI sceAvSettingDriverChangeConnectionStatus(const void* argument1, const void* argument2, const void* argument3, const void* argument4);
 int APS5_VABI sceAvSettingDriverUpdateStatus(void* argument1);
 int APS5_VABI sceAvSettingEnterAudioMuteForShutdown(std::uint32_t mute);
 int APS5_VABI sceAvSettingGetCurrentDeviceInfo_(std::int32_t device, void* info);
