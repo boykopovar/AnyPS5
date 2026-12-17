@@ -1357,7 +1357,11 @@ std::shared_ptr<Texture> lookupSampledTexture(const Context& context, std::span<
             return texture;
         }
         if (source != nullptr) return std::make_shared<Texture>(context, source, resource, components);
-        if (!converting.empty()) return std::make_shared<Texture>(context, *context.detiler, resource, components, StorageTexture::ComposeGuestBytes(context, *convertingRecorder, address, static_cast<std::size_t>(bytes), converting), depthCompare, layerRows);
+        if (!converting.empty()) {
+            if (auto composed = StorageTexture::ComposeGuestBytes(context, *convertingRecorder, address, static_cast<std::size_t>(bytes), converting)) return std::make_shared<Texture>(context, *context.detiler, resource, components, std::move(composed), depthCompare, layerRows);
+            static_cast<void>(StorageTexture::FlushPending(address, bytes, nullptr, "sampled texture"));
+            converting.clear();
+        }
         if (const auto clear = SampledClearColor(context, resource, *keys, depthCompare)) return std::make_shared<Texture>(context, *context.detiler, resource, components, std::span<const std::byte>{}, false, layerRows, &*clear);
         const auto slabs = slabbed ? committedSlabs(resource, guestBytes, std::nullopt) : std::nullopt;
         if (slabs.has_value()) reportCommittedSlabs(resource, *slabs, guestBytes);
@@ -1466,17 +1470,26 @@ std::shared_ptr<Texture> lookupSampledTexture(const Context& context, std::span<
         const CacheHold reclaimable(sampledCacheReclaimable);
         return std::make_shared<Texture>(context, std::forward<decltype(args)>(args)...);
     };
+    std::shared_ptr<Buffer> composed;
+    std::uint64_t composedAt = 0;
+    std::vector<std::byte> composedGuest;
+    std::array<std::uint64_t, 4> composedUntracked{};
     if (!converting.empty()) {
-        entry.texture = createTexture(*context.detiler, resource, components, StorageTexture::ComposeGuestBytes(context, *convertingRecorder, address, static_cast<std::size_t>(bytes), converting), depthCompare, layerRows);
+        composedUntracked = untrackedKey(address, bytes);
+        composed = StorageTexture::ComposeGuestBytes(context, *convertingRecorder, address, static_cast<std::size_t>(bytes), converting, &composedAt, &composedGuest);
+        if (composed == nullptr) {
+            static_cast<void>(StorageTexture::FlushPending(address, bytes, nullptr, "sampled texture"));
+            converting.clear();
+            entry.converted.clear();
+        }
+    }
+    if (!converting.empty()) {
+        entry.texture = createTexture(*context.detiler, resource, components, std::move(composed), depthCompare, layerRows);
         entry.converted = converting;
         entry.convertedWrites = convertedWrites();
-        entry.generation = GuestMemory::CollectWrites(address, bytes);
-        if (entry.generation == 0u) entry.untracked = untrackedKey(address, bytes);
-        if (entry.generation == 0u && entry.untracked[0] == 0u) {
-            std::vector<std::byte> guest(bytes);
-            GuestMemory::ReadCommittedUnsynced(address, guest);
-            GuestMemory::PageDigests(address, guest, entry.convertedDigests);
-        }
+        entry.generation = composedAt;
+        if (entry.generation == 0u) entry.untracked = composedUntracked;
+        if (entry.generation == 0u && entry.untracked[0] == 0u) GuestMemory::PageDigests(address, composedGuest, entry.convertedDigests);
         entry.accounted = entry.texture->AllocationBytes();
         counters.converted.fetch_add(1, std::memory_order_relaxed);
     } else if (source != nullptr) {
@@ -2036,7 +2049,7 @@ std::shared_ptr<StorageTexture> cachedStorageTexture(const Context& context, std
         }
     }
     static const bool disabled = std::getenv("APS5_NO_TEXTURE_CACHE") != nullptr;
-    if ((DepthPlanesStale() || written) && (written || !layers || disabled)) static_cast<void>(StoreDepthPlanes(viewed.baseAddress, static_cast<std::size_t>(viewedBytes), written ? DepthPlaneScope::Whole : DepthPlaneScope::Overlapped));
+    if ((DepthPlanesStale() || written) && (written || !layers || disabled)) static_cast<void>(StoreDepthPlanes(viewed.baseAddress, static_cast<std::size_t>(viewedBytes), written ? DepthPlaneScope::Whole : DepthPlaneScope::Overlapped, PublishScope::None));
     if (written && DepthSurfaceOverlaps(context.device, viewed.baseAddress, viewedBytes)) {
         const auto storage = WrittenStorageBytes(viewed, mip);
         RetireCoveredDepthSurfaces(context.device, storage.bytes, storage.extents);
@@ -2660,7 +2673,7 @@ std::shared_ptr<StorageTexture> RepeatStorageSurface(const Context& context, con
     const auto viewedBytes = SurfaceGuestBytes(viewed);
     RequireNoMultisampleTarget(viewed.baseAddress, static_cast<std::size_t>(viewedBytes), "a storage image access", DepthReadCause::Reuse);
     if (DepthSurfaceStorage(context, {}, viewed, 0) != nullptr) return nullptr;
-    if (DepthPlanesStale()) static_cast<void>(StoreDepthPlanes(viewed.baseAddress, static_cast<std::size_t>(viewedBytes), DepthPlaneScope::Overlapped));
+    if (DepthPlanesStale()) static_cast<void>(StoreDepthPlanes(viewed.baseAddress, static_cast<std::size_t>(viewedBytes), DepthPlaneScope::Overlapped, PublishScope::None));
     if (auto* recorder = Recorder::Active(); recorder != nullptr) recorder->BoundKeptBytes();
     const bool profile = LookupOutcomes::Profiled();
     const auto start = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};

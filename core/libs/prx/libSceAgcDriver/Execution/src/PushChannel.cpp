@@ -347,6 +347,8 @@ PushSubscription::Counts PushSubscription::Notices() const {
 void PushChannel::Notify(std::uint64_t begin, std::uint64_t end, PushNotice kind, const void* producer) {
     if (end <= begin) return;
     if (kind == PushNotice::Driver && storingProducer != nullptr) producer = storingProducer;
+    static const char unnamedDevice = 0;
+    if (kind == PushNotice::Device && producer == nullptr) producer = &unnamedDevice;
     if ((kind == PushNotice::Device || kind == PushNotice::Driver) && producer != nullptr) {
         NoteProducerWrite(begin, end, producer, kind);
         return;

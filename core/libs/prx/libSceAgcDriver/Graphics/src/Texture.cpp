@@ -148,6 +148,8 @@ struct ComposedSeed {
     std::uint64_t bytes = 0;
     std::shared_ptr<Buffer> staging;
     bool partial = false;
+    std::uint64_t collected = 0;
+    std::vector<std::byte> guest;
 };
 std::atomic<std::uint64_t> composedRefreshes{0};
 thread_local ComposedSeed composedSeed;
@@ -3529,7 +3531,7 @@ bool StorageTexture::refresh(std::uint32_t firstLayer, std::uint32_t lastLayer) 
     }
     static const bool composeOwn = std::getenv("APS5_NO_GPU_CONVERTED_SAMPLING") == nullptr;
     if (auto* composing = Recorder::Active(); anyStored && composeOwn && !keysChanged && descriptor.dccAddress == 0 && keys == DccKeys::Uncompressed && composing != nullptr && GuestMemory::GpuMutex().HeldByThisThread() && !Recorder::InCompletion() && !(composing->HasQueuedStores() && composing->QueuedStoreOverlaps(descriptor.baseAddress, static_cast<std::size_t>(guestBytes)))) {
-        bool merges = true;
+        bool merges = !blockUnits;
         for (std::uint32_t layer = 0; layer < trackedLayers; ++layer) merges = merges && (!stored[layer] || (changed[layer] && layerPending[layer]));
         if (merges) {
             std::vector<bool> pendingNow(trackedLayers, false);
@@ -3538,12 +3540,17 @@ bool StorageTexture::refresh(std::uint32_t firstLayer, std::uint32_t lastLayer) 
             auto self = weak_from_this().lock();
             if (!decision.refused && !decision.unsavedOutsideWatch && self != nullptr) {
                 const std::array<std::shared_ptr<StorageTexture>, 1> own{self};
-                composedSeed = {descriptor.baseAddress, guestBytes, ComposeGuestBytes(context, *composing, descriptor.baseAddress, static_cast<std::size_t>(guestBytes), own), true};
-                const auto previous = std::exchange(uploadReason, "composed refresh");
-                upload(&stored);
-                uploadReason = previous;
-                const bool used = composedSeed.staging == nullptr;
-                composedSeed = {};
+                ComposedSeed seed{descriptor.baseAddress, guestBytes, nullptr, true};
+                seed.staging = ComposeGuestBytes(context, *composing, descriptor.baseAddress, static_cast<std::size_t>(guestBytes), own, &seed.collected, &seed.guest);
+                bool used = false;
+                if (seed.staging != nullptr) {
+                    composedSeed = std::move(seed);
+                    const auto previous = std::exchange(uploadReason, "composed refresh");
+                    upload(&stored);
+                    uploadReason = previous;
+                    used = composedSeed.staging == nullptr;
+                    composedSeed = {};
+                }
                 if (used) {
                     for (std::uint32_t layer = 0; layer < trackedLayers; ++layer) {
                         if (stored[layer]) changed[layer] = false;
@@ -4124,6 +4131,8 @@ void StorageTexture::upload(const std::vector<bool>* layers) {
     GuestMemory::MaterializeKnownZero(descriptor.baseAddress, static_cast<std::size_t>(guestBytes));
     auto now = GuestMemory::CollectWrites(descriptor.baseAddress, static_cast<std::size_t>(guestBytes));
     const bool seeded = composedSeed.staging != nullptr && composedSeed.address == descriptor.baseAddress && composedSeed.bytes == guestBytes && (composedSeed.partial || (layers == nullptr && version == 0));
+    std::uint64_t seededCollected = 0;
+    std::vector<std::byte> seededGuest;
     const auto stampLayers = [&](bool selectedOnly) {
         const bool whole = !selectedOnly || layers == nullptr;
         std::vector<std::byte> read;
@@ -4146,7 +4155,8 @@ void StorageTexture::upload(const std::vector<bool>* layers) {
             if (!baselineHeld()) continue;
             if (unitSettled(layer)) {
                 read.resize(static_cast<std::size_t>(layerBytes(layer)));
-                if (seeded) GuestMemory::ReadCommittedUnsynced(layerBegin(layer), read);
+                if (seededGuest.size() == guestBytes) std::memcpy(read.data(), seededGuest.data() + (layerBegin(layer) - descriptor.baseAddress), read.size());
+                else if (seeded) GuestMemory::ReadCommittedUnsynced(layerBegin(layer), read);
                 else GuestMemory::ReadCommitted(layerBegin(layer), read);
                 GuestMemory::PageDigests(layerBegin(layer), read, baselineDigests[layer]);
             } else {
@@ -4264,6 +4274,8 @@ void StorageTexture::upload(const std::vector<bool>* layers) {
     if (seeded && uploadedKeys == DccKeys::Uncompressed) {
         composedImport = HostImport{descriptor.baseAddress, guestBytes, composedSeed.staging->Handle(), VK_NULL_HANDLE, 0};
         segments.push_back({&*composedImport, descriptor.baseAddress, descriptor.baseAddress + guestBytes});
+        seededCollected = composedSeed.collected;
+        seededGuest = std::move(composedSeed.guest);
         composedSeed = {};
         composedCreations.fetch_add(1, std::memory_order_relaxed);
     } else if (uploadedKeys == DccKeys::Uncompressed) {
@@ -4272,11 +4284,21 @@ void StorageTexture::upload(const std::vector<bool>* layers) {
     }
     if (!segments.empty()) {
         const auto* import = segments.front().import;
-        now = GuestMemory::CollectWrites(descriptor.baseAddress, static_cast<std::size_t>(guestBytes));
+        now = composedImport ? seededCollected : GuestMemory::CollectWrites(descriptor.baseAddress, static_cast<std::size_t>(guestBytes));
         if (GuestMemory::Watched(descriptor.baseAddress, static_cast<std::size_t>(guestBytes))) {
             layerOriginal.assign(trackedLayers, false);
             cancelStoredSaves();
             releaseUnheldOriginal();
+        } else if (composedImport && seededGuest.size() == guestBytes) {
+            original.resize(static_cast<std::size_t>(guestBytes));
+            comparedRanges = {};
+            for (std::uint32_t layer = 0; layer < trackedLayers; ++layer) {
+                if (layers != nullptr && !(*layers)[layer]) continue;
+                const auto offset = static_cast<std::size_t>(layerBegin(layer) - descriptor.baseAddress);
+                std::memcpy(original.data() + offset, seededGuest.data() + offset, static_cast<std::size_t>(layerBytes(layer)));
+                layerOriginal[layer] = true;
+                cancelStoredSave(layer);
+            }
         } else {
             captureGuestBytes(layers, false, !composedImport.has_value());
         }
@@ -5503,6 +5525,20 @@ std::optional<std::vector<std::shared_ptr<StorageTexture>>> StorageTexture::Pend
         const auto decision = texture->decideStores(layers, true, [] {});
         if (decision.refused || decision.unsavedOutsideWatch) return std::nullopt;
     }
+    for (std::size_t one = 0; one < images.size(); ++one) {
+        for (std::size_t other = one + 1; other < images.size(); ++other) {
+            for (std::uint32_t a = 0; a < images[one]->trackedLayers; ++a) {
+                if (!images[one]->layerPending[a]) continue;
+                const auto aBegin = images[one]->layerBegin(a);
+                const auto aEnd = aBegin + images[one]->layerBytes(a);
+                for (std::uint32_t b = 0; b < images[other]->trackedLayers; ++b) {
+                    if (!images[other]->layerPending[b]) continue;
+                    const auto bBegin = images[other]->layerBegin(b);
+                    if (bBegin < aEnd && aBegin < bBegin + images[other]->layerBytes(b) && aBegin < address + bytes && address < aEnd) return std::nullopt;
+                }
+            }
+        }
+    }
     const auto newest = [](const StorageTexture& texture) {
         std::uint64_t recorded = 0;
         for (std::uint32_t layer = 0; layer < texture.trackedLayers; ++layer) {
@@ -5514,10 +5550,18 @@ std::optional<std::vector<std::shared_ptr<StorageTexture>>> StorageTexture::Pend
     return images;
 }
 
-std::shared_ptr<Buffer> StorageTexture::ComposeGuestBytes(const Context& context, Recorder& recorder, std::uint64_t address, std::size_t bytes, std::span<const std::shared_ptr<StorageTexture>> images) {
+std::shared_ptr<Buffer> StorageTexture::ComposeGuestBytes(const Context& context, Recorder& recorder, std::uint64_t address, std::size_t bytes, std::span<const std::shared_ptr<StorageTexture>> images, std::uint64_t* collected, std::vector<std::byte>* guest) {
+    const auto before = GuestMemory::CollectWritesUncached(address, bytes);
+    for (const auto& image : images) {
+        std::vector<bool> layers(image->trackedLayers, false);
+        for (std::uint32_t layer = 0; layer < image->trackedLayers; ++layer) layers[layer] = image->layerPending[layer] && image->layerBegin(layer) < address + bytes && address < image->layerBegin(layer) + image->layerBytes(layer);
+        const auto decision = image->decideStores(layers, true, [] {});
+        if (decision.refused || decision.unsavedOutsideWatch) return nullptr;
+    }
     auto staging = std::make_shared<Buffer>(context, bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
     GuestMemory::ReadCommittedUnsynced(address, staging->Bytes());
-    GuestMemory::CollectWrites(address, bytes);
+    if (guest != nullptr) guest->assign(staging->Bytes().begin(), staging->Bytes().end());
+    if (collected != nullptr) *collected = before;
     for (const auto& image : images) image->recordPendingInto(recorder, address, address + bytes, staging->Handle());
     recorder.Keep(staging, bytes);
     return staging;
@@ -8986,7 +9030,10 @@ std::optional<StorageTexture::CreationHandOver> StorageTexture::composedCreation
     }
     CreationHandOver handOver;
     handOver.composed = true;
-    composedSeed = {descriptor.baseAddress, guestBytes, ComposeGuestBytes(context, *recorder, descriptor.baseAddress, bytes, *images)};
+    ComposedSeed seed{descriptor.baseAddress, guestBytes, nullptr, false};
+    seed.staging = ComposeGuestBytes(context, *recorder, descriptor.baseAddress, bytes, *images, &seed.collected, &seed.guest);
+    if (seed.staging == nullptr) return std::nullopt;
+    composedSeed = std::move(seed);
     handOver.sources = std::move(*images);
     handOver.detached = detached;
     handOver.handed = true;

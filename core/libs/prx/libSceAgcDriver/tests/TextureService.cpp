@@ -2379,6 +2379,10 @@ void lateBindingTests(const Device& device) {
     AgcDriver::PushChannel::Notify(fixture.resolver->Surface(40u), fixture.resolver->Surface(40u) + TextureService::PageBytes, AgcDriver::PushNotice::Driver);
     service.Serve(served, recorder);
     Require(service.Totals().reproved - afterStore.reproved == perImage, "a driver store outside a store-back did not re-prove the entries over it");
+    const auto beforeDevice = service.Totals();
+    AgcDriver::PushChannel::Notify(fixture.resolver->Surface(41u), fixture.resolver->Surface(41u) + TextureService::PageBytes, AgcDriver::PushNotice::Device);
+    service.Serve(served, recorder);
+    Require(service.Totals().reproved - beforeDevice.reproved == perImage, "a device notice without a producer over unchanged memory did not re-prove the entries over it");
 
     fixture.Dispatch(recorder, 1u);
     Advance(recorder);

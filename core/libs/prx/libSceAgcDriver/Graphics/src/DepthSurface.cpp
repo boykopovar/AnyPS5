@@ -5105,7 +5105,7 @@ SampleOrderTarget DepthSurfaceOrderTarget(const Context& context, const DepthTar
     for (const auto& candidate : surfaces()) {
         if (!candidate->active->load(std::memory_order_acquire) || candidate->context.device != context.device || !holdsTarget(candidate->target, target)) continue;
         Require(candidate->sampleable, "the multisampled depth surface whose samples are put in the guest's order cannot be sampled");
-        candidate->MarkWritten();
+        candidate->PushContent();
         return {candidate->image, candidate->view, candidate->hostFormat, candidate->target.extent, target.samples, DepthSampleOrderMethod(context, target), candidate->owned};
     }
     throw std::runtime_error("AGC graphics: the multisampled depth surface whose samples are put in the guest's order is not resident");
@@ -5116,7 +5116,7 @@ SampleOrderTarget DepthSurfaceMaskedTarget(const Context& context, const DepthTa
     std::unique_lock lock(surfacesMutex());
     for (const auto& candidate : surfaces()) {
         if (!candidate->active->load(std::memory_order_acquire) || candidate->context.device != context.device || !holdsTarget(candidate->target, target)) continue;
-        candidate->MarkWritten();
+        candidate->PushContent();
         return {candidate->image, candidate->view, candidate->hostFormat, candidate->target.extent, target.samples, DepthSampleOrderMethod(context, target), candidate->owned};
     }
     throw std::runtime_error("AGC graphics: the depth surface whose masked pixels are put back after the draw is not resident");
@@ -5127,7 +5127,7 @@ DepthSampleLocations DepthSurfaceSampleLocations(const Context& context, const D
     std::unique_lock lock(surfacesMutex());
     for (const auto& candidate : surfaces()) {
         if (!candidate->active->load(std::memory_order_acquire) || candidate->context.device != context.device || !holdsTarget(candidate->target, target)) continue;
-        candidate->MarkWritten();
+        candidate->PushContent();
         DepthSampleLocations depth;
         depth.image = candidate->image;
         depth.format = candidate->hostFormat;
@@ -5207,8 +5207,9 @@ std::vector<std::pair<std::uint64_t, std::uint64_t>> FlushDepthPlanes(std::uint6
     return storeDepthPlanes(address, bytes, scope, publish, true);
 }
 
-std::vector<std::pair<std::uint64_t, std::uint64_t>> StoreDepthPlanes(std::uint64_t address, std::size_t bytes, DepthPlaneScope scope) {
-    return storeDepthPlanes(address, bytes, scope, PublishScope::None, false);
+std::vector<std::pair<std::uint64_t, std::uint64_t>> StoreDepthPlanes(std::uint64_t address, std::size_t bytes, DepthPlaneScope scope, PublishScope publish) {
+    static const bool flushes = std::getenv("APS5_NO_DEFERRED_DEPTH_STORE") != nullptr;
+    return storeDepthPlanes(address, bytes, scope, flushes ? publish : PublishScope::None, flushes);
 }
 
 namespace {
