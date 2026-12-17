@@ -1,4 +1,5 @@
 #include <NativeModules.hpp>
+#include <relinker/parsing/Self/SelfReader.hpp>
 #include <io/FileReader.hpp>
 #include <io/NativePath.hpp>
 #include <io/FileIdentity.hpp>
@@ -40,13 +41,13 @@ struct CandidateHeader {
 std::optional<CandidateHeader> TryReadCandidateHeader(const std::filesystem::path& path) {
     std::ifstream stream(path, std::ios::binary);
     if (!stream) return std::nullopt;
-    char header[18]{};
-    stream.read(header, sizeof header);
+    std::uint8_t header[18]{};
+    stream.read(reinterpret_cast<char*>(header), sizeof header);
     if (stream.bad()) return std::nullopt;
     CandidateHeader result;
     if (stream.gcount() < 4) return result;
     const auto byte = [&](const std::size_t index) { return static_cast<unsigned char>(header[index]); };
-    result.Self = (byte(0) == 0x4f && byte(1) == 0x15 && byte(2) == 0x3d && byte(3) == 0x1d) || (byte(0) == 0x54 && byte(1) == 0x14 && byte(2) == 0xf5 && byte(3) == 0xee);
+    result.Self = Relinker::SelfReader::IsSelf(header);
     result.Elf = byte(0) == 0x7f && header[1] == 'E' && header[2] == 'L' && header[3] == 'F';
     if (result.Elf && stream.gcount() == sizeof header) {
         result.Type = static_cast<std::uint16_t>(byte(16) | (byte(17) << 8));
@@ -127,10 +128,7 @@ NativeModules ReadModules(const std::filesystem::path& inputPath, const std::fil
                 std::cout << "Skipping unreadable file: " << entry.path().lexically_relative(root).generic_string() << '\n';
                 continue;
             }
-            if (header->Elf) paths.push_back(entry.path());
-            else if (header->Self)
-                std::cout << "Skipping SELF container: " << entry.path().lexically_relative(root).generic_string()
-                          << " (unwrap it before relinking)\n";
+            if (header->Elf || header->Self) paths.push_back(entry.path());
         }
     }
     if (!unmatchedExclusions.empty()) throw Domain::RelinkerException("Excluded guest module file not found: " + *unmatchedExclusions.begin());
@@ -139,7 +137,19 @@ NativeModules ReadModules(const std::filesystem::path& inputPath, const std::fil
     result.Root = root;
     result.Directories = std::move(directories);
     result.RuntimeDirectories = std::move(runtimeDirectories);
-    for (const auto& path : paths) result.Modules.push_back({path, Io::FileReader().Read(Io::Utf8Path(path))});
+    for (const auto& path : paths) {
+        auto bytes = Io::FileReader().Read(Io::Utf8Path(path));
+        if (SelfReader::IsSelf(bytes)) {
+            try {
+                bytes = SelfReader::Unwrap(bytes);
+            } catch (const Domain::RelinkerException& error) {
+                std::cout << "Skipping SELF container: " << path.lexically_relative(root).generic_string()
+                          << " (" << error.what() << ")\n";
+                continue;
+            }
+        }
+        result.Modules.push_back({path, std::move(bytes)});
+    }
     for (const auto& [copy, kept, match] : RemoveBackupCopies(result.Modules))
         std::cout << "Skipping backup copy: " << copy.lexically_relative(root).generic_string() << " (" << match << " as "
                   << kept.lexically_relative(root).generic_string() << ")\n";
@@ -156,7 +166,6 @@ void ReportUnconvertedNeeded(const NativeModules& modules, const std::vector<std
     struct Found {
         std::filesystem::path Relative;
         std::string Name;
-        bool Self;
     };
     std::vector<Found> found;
     std::error_code error;
@@ -176,14 +185,13 @@ void ReportUnconvertedNeeded(const NativeModules& modules, const std::vector<std
             std::error_code identityError;
             return std::filesystem::equivalent(scanned, parent, identityError);
         })) continue;
-        for (const auto& name : stem->second) found.push_back({entry->path().lexically_relative(modules.Root), name, header->Self});
+        for (const auto& name : stem->second) found.push_back({entry->path().lexically_relative(modules.Root), name});
     }
     if (error) out << "Warning: the scan of " << Io::Utf8Path(modules.Root) << " stopped early: " << error.message() << '\n';
     std::sort(found.begin(), found.end(), [](const auto& left, const auto& right) { return std::tie(left.Relative, left.Name) < std::tie(right.Relative, right.Name); });
-    for (const auto& [relative, name, self] : found) {
+    for (const auto& [relative, name] : found) {
         const auto directory = relative.parent_path().generic_string();
-        out << "Needed module not converted: " << name << " at " << relative.generic_string() << "; add --module-dir " << (directory.empty() ? "." : directory)
-            << (self ? " and unwrap the SELF container" : "") << '\n';
+        out << "Needed module not converted: " << name << " at " << relative.generic_string() << "; add --module-dir " << (directory.empty() ? "." : directory) << '\n';
     }
 }
 
