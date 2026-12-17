@@ -34,11 +34,12 @@ asm(".text\n"
 
 static std::atomic<DWORD> targetId{0};
 static std::atomic<DWORD> releaserId{0};
+static std::atomic<int> deliveries{0};
 static HANDLE wake = nullptr;
 
 static void Require(bool value) { if (!value) std::abort(); }
 
-static void APS5_VABI Handler(int, void*) {}
+static void APS5_VABI Handler(int, void*) { deliveries.fetch_add(1); }
 
 static LONG CALLBACK SkipLoad(EXCEPTION_POINTERS* info) {
     if (info->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION) return EXCEPTION_CONTINUE_SEARCH;
@@ -69,6 +70,27 @@ static Pthread StartDetached(void* (APS5_VABI* entry)(void*), void* argument) {
     return thread;
 }
 
+static bool InHostWaitCall(HANDLE native) {
+    constexpr DWORD64 SystemCallStubBytes = 0x20;
+    static const auto stub = reinterpret_cast<DWORD64>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtWaitForSingleObject"));
+    Require(stub != 0);
+    alignas(16) CONTEXT context{};
+    context.ContextFlags = CONTEXT_CONTROL;
+    Require(SuspendThread(native) != static_cast<DWORD>(-1));
+    const bool read = GetThreadContext(native, &context) != 0;
+    Require(ResumeThread(native) != static_cast<DWORD>(-1));
+    Require(read);
+    return context.Rip - stub < SystemCallStubBytes;
+}
+
+static void AwaitHostWaitCall(HANDLE native) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (!InHostWaitCall(native)) {
+        Require(std::chrono::steady_clock::now() < deadline);
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+}
+
 static void ExitFromHostWait(HANDLE native) {
     alignas(16) CONTEXT context{};
     context.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER;
@@ -89,10 +111,10 @@ static bool PendingRaiseKeepsTheThread() {
         releaserId.store(0);
         const Pthread thread = StartDetached(InHostWait, nullptr);
         while (targetId.load() == 0) std::this_thread::yield();
-        std::this_thread::sleep_for(std::chrono::milliseconds(2));
         const DWORD target = targetId.load();
         const HANDLE native = OpenThread(THREAD_ALL_ACCESS, FALSE, target);
         Require(native != nullptr);
+        AwaitHostWaitCall(native);
         APS5_Test_SetFinalThreadReleaseHook(thread, NoteReleaser);
         Require(sceKernelRaiseException(thread, SigUsr1) == 0);
         ExitFromHostWait(native);
@@ -103,6 +125,7 @@ static bool PendingRaiseKeepsTheThread() {
             Require(std::chrono::steady_clock::now() < deadline);
             std::this_thread::yield();
         }
+        Require(deliveries.load() == 0);
         if (releaserId.load() == target) ++releasedEarly;
         Require(CloseHandle(native) != 0);
     }
