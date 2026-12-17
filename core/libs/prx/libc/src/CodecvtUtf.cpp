@@ -137,6 +137,10 @@ const LibcException::TypeRecord LibcxxCodecvtBaseType {
 
 }
 
+const LibcException::TypeRecord* LibcxxCodecvtBaseType_nid_no_patch() {
+    return &LibcxxCodecvtBaseType;
+}
+
 extern "C" {
 
 void APS5_VABI CodecvtUtf16Destroy_nid_no_patch(void* self) {

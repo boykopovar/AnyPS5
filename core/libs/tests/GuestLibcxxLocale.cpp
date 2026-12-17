@@ -190,7 +190,7 @@ void CheckClassic() {
             const auto* const type = reinterpret_cast<const void* const*>(facet->vtable)[-1];
             REQUIRE(type == &_ZTINSt3__17codecvtIcc11__mbstate_tEE_nid_postfix);
         } else if (id == &_ZNSt3__17collateIcE2idE_nid_postfix || id == &_ZNSt3__18numpunctIcE2idE_nid_postfix ||
-                   id == &_ZNSt3__18numpunctIwE2idE_nid_postfix) {
+                   id == &_ZNSt3__18numpunctIwE2idE_nid_postfix || id == &_ZNSt3__17codecvtIDic11__mbstate_tE2idE_nid_postfix) {
             REQUIRE(UseFacet(classic, *id) != nullptr);
         } else {
             RequireUnprovided(classic, *id);
@@ -563,6 +563,132 @@ void RequireFault(TCall call) {
     REQUIRE(caught);
 }
 
+using Char32In = int (APS5_VABI*)(const GuestLocale::LibcxxFacet*, void*, const char*, const char*, const char**, char32_t*, char32_t*, char32_t**);
+using Char32Out = int (APS5_VABI*)(const GuestLocale::LibcxxFacet*, void*, const char32_t*, const char32_t*, const char32_t**, char*, char*, char**);
+using Char32Unshift = int (APS5_VABI*)(const GuestLocale::LibcxxFacet*, void*, char*, char*, char**);
+using Char32Length = int (APS5_VABI*)(const GuestLocale::LibcxxFacet*, void*, const char*, const char*, std::size_t);
+using FacetInt = int (APS5_VABI*)(const GuestLocale::LibcxxFacet*);
+using FacetBool = bool (APS5_VABI*)(const GuestLocale::LibcxxFacet*);
+
+struct DecodeResult {
+    int result;
+    std::size_t consumed;
+    std::size_t produced;
+    std::array<char32_t, 8> output;
+};
+
+DecodeResult Decode(const GuestLocale::LibcxxFacet* codecvt, std::string_view input, std::size_t space = 8) {
+    DecodeResult decoded {};
+    decoded.output.fill(0xa5a5a5a5);
+    std::array<unsigned char, 8> state {};
+    const char* mid1 = nullptr;
+    char32_t* mid2 = nullptr;
+    decoded.result = Slot<Char32In>(codecvt, 0x20)(codecvt, state.data(), input.data(), input.data() + input.size(), &mid1,
+        decoded.output.data(), decoded.output.data() + space, &mid2);
+    decoded.consumed = static_cast<std::size_t>(mid1 - input.data());
+    decoded.produced = static_cast<std::size_t>(mid2 - decoded.output.data());
+    return decoded;
+}
+
+struct EncodeResult {
+    int result;
+    std::size_t consumed;
+    std::string output;
+};
+
+EncodeResult Encode(const GuestLocale::LibcxxFacet* codecvt, std::u32string_view input, std::size_t space = 16) {
+    std::array<char, 16> output {};
+    std::array<unsigned char, 8> state {};
+    const char32_t* mid1 = nullptr;
+    char* mid2 = nullptr;
+    const int result = Slot<Char32Out>(codecvt, 0x18)(codecvt, state.data(), input.data(), input.data() + input.size(), &mid1,
+        output.data(), output.data() + space, &mid2);
+    return {result, static_cast<std::size_t>(mid1 - input.data()), std::string(output.data(), static_cast<std::size_t>(mid2 - output.data()))};
+}
+
+int Length(const GuestLocale::LibcxxFacet* codecvt, std::string_view input, std::size_t maximum) {
+    std::array<unsigned char, 8> state {};
+    return Slot<Char32Length>(codecvt, 0x40)(codecvt, state.data(), input.data(), input.data() + input.size(), maximum);
+}
+
+void CheckClassicChar32Codecvt() {
+    const auto* codecvt = UseFacet(Classic(), _ZNSt3__17codecvtIDic11__mbstate_tE2idE_nid_postfix);
+    REQUIRE(std::strcmp(TypeName(codecvt), "NSt3__17codecvtIDic11__mbstate_tEE") == 0);
+    REQUIRE(reinterpret_cast<const std::intptr_t*>(codecvt->vtable)[-2] == 0);
+    REQUIRE(codecvt->sharedOwners == 1);
+    RequireInvalid([&] { codecvt->vtable->deleteObject(const_cast<GuestLocale::LibcxxFacet*>(codecvt)); });
+    REQUIRE(Slot<FacetInt>(codecvt, 0x30)(codecvt) == 0);
+    REQUIRE(!Slot<FacetBool>(codecvt, 0x38)(codecvt));
+    REQUIRE(Slot<FacetInt>(codecvt, 0x48)(codecvt) == 4);
+    std::array<char, 4> buffer {};
+    char* next = nullptr;
+    REQUIRE(Slot<Char32Unshift>(codecvt, 0x28)(codecvt, nullptr, buffer.data(), buffer.data() + 4, &next) == 3 && next == buffer.data());
+
+    DecodeResult decoded = Decode(codecvt, "a\xc3\xa9\xe2\x82\xac\xf0\x9f\x98\x80");
+    REQUIRE(decoded.result == 0 && decoded.consumed == 10 && decoded.produced == 4);
+    REQUIRE(decoded.output[0] == U'a' && decoded.output[1] == 0xe9 && decoded.output[2] == 0x20ac && decoded.output[3] == 0x1f600);
+    REQUIRE(decoded.output[4] == 0xa5a5a5a5);
+    decoded = Decode(codecvt, "\xf4\x8f\xbf\xbf\xed\x9f\xbf");
+    REQUIRE(decoded.result == 0 && decoded.produced == 2 && decoded.output[0] == 0x10ffff && decoded.output[1] == 0xd7ff);
+    decoded = Decode(codecvt, "");
+    REQUIRE(decoded.result == 0 && decoded.consumed == 0 && decoded.produced == 0);
+    decoded = Decode(codecvt, "ab", 1);
+    REQUIRE(decoded.result == 1 && decoded.consumed == 1 && decoded.produced == 1 && decoded.output[1] == 0xa5a5a5a5);
+    struct Stop {
+        std::string_view input;
+        int result;
+        std::size_t consumed;
+    };
+    for (const Stop& stop : {
+             Stop {"a\xe2\x82", 1, 1}, Stop {"\xf0\x9f\x98", 1, 0}, Stop {"\xc3", 1, 0}, Stop {"\xf0", 1, 0},
+             Stop {"\x80", 2, 0}, Stop {"a\xc1\x81", 2, 1}, Stop {"\xe0\x80", 2, 0}, Stop {"\xed\xa0\x80", 2, 0},
+             Stop {"\xf0\x8f\xbf\xbf", 2, 0}, Stop {"\xf4\x90\x80\x80", 2, 0}, Stop {"\xf5\x80\x80\x80", 2, 0},
+             Stop {"\xe2\x28\xac", 2, 0}, Stop {"\xe2\x82\x28", 2, 0}, Stop {"\xf0\x9f\x28", 2, 0}, Stop {"\xf0\x9f\x98\x28", 2, 0},
+             Stop {"\xc3\xc3", 2, 0}}) {
+        decoded = Decode(codecvt, stop.input);
+        REQUIRE(decoded.result == stop.result && decoded.consumed == stop.consumed && decoded.produced == stop.consumed);
+    }
+
+    EncodeResult encoded = Encode(codecvt, U"aé€\U0001f600");
+    REQUIRE(encoded.result == 0 && encoded.consumed == 4 && encoded.output == "a\xc3\xa9\xe2\x82\xac\xf0\x9f\x98\x80");
+    encoded = Encode(codecvt, U"a\U0001f600", 4);
+    REQUIRE(encoded.result == 1 && encoded.consumed == 1 && encoded.output == "a");
+    const std::u32string surrogate {U'a', char32_t(0xd800)};
+    encoded = Encode(codecvt, surrogate);
+    REQUIRE(encoded.result == 2 && encoded.consumed == 1 && encoded.output == "a");
+    const std::u32string tooLarge {char32_t(0x110000)};
+    encoded = Encode(codecvt, tooLarge, 0);
+    REQUIRE(encoded.result == 2 && encoded.consumed == 0 && encoded.output.empty());
+    encoded = Encode(codecvt, U"");
+    REQUIRE(encoded.result == 0 && encoded.consumed == 0);
+
+    REQUIRE(Length(codecvt, "a\xc3\xa9\xe2\x82\xac", 10) == 6);
+    REQUIRE(Length(codecvt, "a\xc3\xa9\xe2\x82\xac", 2) == 3);
+    REQUIRE(Length(codecvt, "a\xc3\xa9\xe2\x82\xac", 0) == 0);
+    REQUIRE(Length(codecvt, "ab\xf0\x9f\x98", 10) == 2);
+    REQUIRE(Length(codecvt, "a\xc3\x28", 10) == 1);
+    REQUIRE(Length(codecvt, "a\xe0\x80\x80", 10) == 1);
+    REQUIRE(Length(codecvt, "a\xf4\x90\x80\x80", 10) == 1);
+    REQUIRE(Length(codecvt, "\xf0\x9f\x98\x80z", 10) == 5);
+
+    NoAccessTail pages;
+    char* tail = pages.Readable(1);
+    *tail = 'q';
+    std::array<char32_t, 4> output {};
+    const char* mid1 = nullptr;
+    char32_t* mid2 = nullptr;
+    RequireFault([&] { Slot<Char32In>(codecvt, 0x20)(codecvt, nullptr, tail, tail + 4, &mid1, output.data(), output.data() + 4, &mid2); });
+    REQUIRE(output[0] == U'q' && mid1 == nullptr && mid2 == nullptr);
+    *tail = '\xe2';
+    RequireFault([&] { Length(codecvt, std::string_view(tail, 3), 4); });
+    const std::string_view ascii = "z";
+    RequireFault([&] {
+        Slot<Char32In>(codecvt, 0x20)(codecvt, nullptr, ascii.data(), ascii.data() + 1,
+            reinterpret_cast<const char**>(pages.Unreadable()), output.data(), output.data() + 4, &mid2);
+    });
+    REQUIRE(output[0] == U'z');
+}
+
 void CheckClassicCollate() {
     const auto* collate = UseFacet(Classic(), _ZNSt3__17collateIcE2idE_nid_postfix);
     RequireStaticFacet(collate, "NSt3__17collateIcEE");
@@ -632,6 +758,7 @@ int main() {
     CheckClassicCtype();
     CheckClassicNumpunct();
     CheckClassicCollate();
+    CheckClassicChar32Codecvt();
     CheckDefaultCopyAssign();
     CheckInstalledFacet();
     CheckStandardSlotReplacement();
