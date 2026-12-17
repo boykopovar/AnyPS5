@@ -162,7 +162,7 @@ def main(arguments=None):
     parser.add_argument("--max-slices", type=positive_integer, default=5000, help="bars to draw, longest first (default 5000)")
     parser.add_argument("--width", type=pixel_width, default=1000, help="width of the time axis in pixels (default 1000)")
     options = parser.parse_args(arguments)
-    trace = trace_digest.load_trace(options.trace)
+    trace = trace_digest.load_trace(options.trace, include_batches=False)
     start_us = options.from_ms * 1000.0
     if options.to_ms is None:
         end_us = max(chain(
