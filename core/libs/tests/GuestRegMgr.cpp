@@ -483,7 +483,13 @@ int main() {
     Require(sceRegMgrIsChange(0xC0808002u, 0x0d010001u) == 1);
 
     Require(ReportsNotImplemented("sceRegMgrGetIntInitVal", [&] { sceRegMgrGetIntInitVal(0x3005, &intVal); }));
-    Require(ReportsNotImplemented("sceRegMgrGetIntInitVal", [&] { sceRegMgrGetIntInitVal(0x3005, nullptr); }));
+    Require(sceRegMgrGetIntInitVal(0x3005, nullptr) == static_cast<int>(0x800D0202));
+    Require(sceRegMgrGetIntInitVal(0, nullptr) == static_cast<int>(0x800D0202));
+    intVal = 0x55AA;
+    for (const std::uint32_t optionId : {1u, 2u, 3u}) {
+        Require(sceRegMgrGetIntInitVal(optionId, &intVal) == static_cast<int>(0x800D0203));
+        Require(intVal == 0x55AA);
+    }
     Require(ReportsNotImplemented("sceRegMgrGetStrInitVal", [&] { sceRegMgrGetStrInitVal(); }));
     Require(ReportsNotImplemented("sceRegMgrGetBinInitVal", [&] { sceRegMgrGetBinInitVal(); }));
     Require(ReportsNotImplemented("sceRegMgrSrvGetQAFforReg", [&] { sceRegMgrSrvGetQAFforReg(); }));

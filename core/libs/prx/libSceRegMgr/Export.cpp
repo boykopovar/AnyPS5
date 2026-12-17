@@ -21,6 +21,7 @@ constexpr int SCE_REG_MGR_ERROR_NOT_FOUND = static_cast<int>(0x80820002);
 constexpr int SCE_REG_MGR_ERROR_BUFFER_TOO_SMALL = static_cast<int>(0x80820004);
 constexpr int SCE_REG_MGR_ERROR_INVALID_TYPE = static_cast<int>(0x80820006);
 constexpr int SCE_REG_MGR_NONSYS_ERROR_INVALID_PARAM = static_cast<int>(0x800D0202);
+constexpr int SCE_REG_MGR_NONSYS_ERROR_UNKNOWN_KEY = static_cast<int>(0x800D0203);
 constexpr int SCE_REG_MGR_NONSYS_ERROR_BUFFER_TOO_BIG = static_cast<int>(0x800D0208);
 constexpr std::size_t SCE_REG_MGR_NONSYS_MAX_SIZE = 0x800;
 constexpr std::size_t SCE_REG_MGR_MAX_STRING_SIZE = 1024 * 1024;
@@ -285,8 +286,8 @@ int APS5_VABI sceRegMgrGetBinInitVal(void) {
 }
 
 int APS5_VABI sceRegMgrGetIntInitVal(std::uint32_t optionId, std::int32_t* outInt) {
-    (void)optionId;
-    (void)outInt;
+    if (outInt == nullptr) return SCE_REG_MGR_NONSYS_ERROR_INVALID_PARAM;
+    if (optionId >= 1 && optionId <= 3) return SCE_REG_MGR_NONSYS_ERROR_UNKNOWN_KEY;
     NotImplemented_nid_no_patch(__func__);
 }
 
