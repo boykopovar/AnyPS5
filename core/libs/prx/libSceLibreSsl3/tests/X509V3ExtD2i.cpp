@@ -3186,9 +3186,56 @@ void TestAsIdentifiers() {
         Require(!queue.empty());
 }
 
-void TestUnsupported() {
-    Fixture serviceLocator(371, {0x30, 0x00});
-    RequireNotImplemented([&] { X509V3_EXT_d2i_nid_postfix(&serviceLocator.extension); });
+struct ServiceLocatorValue {
+    LibreSslX509Name* issuer;
+    LibreSslStack* locator;
+};
+
+void FreeServiceLocator(void* value) {
+    auto* locator = static_cast<ServiceLocatorValue*>(value);
+    X509_NAME_free_nid_no_patch(locator->issuer);
+    if (locator->locator) FreeAuthorityInfoAccess(locator->locator);
+    free_nid_postfix(locator);
+}
+
+void RequireServiceLocator(const Bytes& value, int locatorCount) {
+    auto* locator = static_cast<ServiceLocatorValue*>(DecodeValue(371, value));
+    Require(locator != nullptr);
+    RequireQueue({});
+    Require(locator->issuer != nullptr && locator->issuer->entries != nullptr);
+    Require(sk_num_nid_postfix(locator->issuer->entries) == 1);
+    const auto* entry = static_cast<const LibreSslX509NameEntry*>(sk_value_nid_postfix(locator->issuer->entries, 0));
+    RequireString(entry->value, 12, {'a', 'b'});
+    if (locatorCount < 0) {
+        Require(locator->locator == nullptr);
+    } else {
+        Require(sk_num_nid_postfix(locator->locator) == locatorCount);
+        for (int index = 0; index < locatorCount; ++index)
+            AccessDescriptionAt(locator->locator, index, FromHex("2b06010505073001"), 178, 6);
+    }
+    FreeServiceLocator(locator);
+    Require(allocations.empty());
+}
+
+void TestServiceLocator() {
+    const Bytes issuer = FromHex("300d310b300906035504030c026162");
+    const Bytes access = FromHex("300e06082b0601050507300186026162");
+    RequireServiceLocator(Element(0x30, issuer), -1);
+    RequireServiceLocator(Element(0x30, Joined({issuer, FromHex("3000")})), 0);
+    RequireServiceLocator(Element(0x30, Joined({issuer, Element(0x30, access)})), 1);
+    RequireServiceLocator(Element(0x30, Joined({issuer, Element(0x30, Joined({access, access}))})), 2);
+    RequireServiceLocator(Element(0x30, Joined({issuer, Element(0x10, access)})), 1);
+    RequireMalformed(371, {
+        {FromHex("3000"), {121}},
+        {FromHex("0500"), {168, 58}},
+        {FromHex("1000"), {149}},
+        {Element(0x30, Joined({issuer, FromHex("0500")})), {148}},
+        {Element(0x30, Joined({issuer, FromHex("30020500")})), {168, 58, 58}},
+        {Element(0x30, Joined({issuer, FromHex("30020000")})), {159}},
+        {Element(0x30, Joined({issuer, FromHex("3000"), FromHex("0500")})), {148}},
+        {Element(0x30, Joined({FromHex("0500"), Element(0x30, access)})), {168, 58}},
+        {Element(0x30, FromHex("0000")), {159}},
+    });
 }
 
 void TestUnknownExtensions() {
@@ -3426,7 +3473,7 @@ int main() {
     TestCrlDistPoints();
     TestCertificatePolicies();
     TestAsIdentifiers();
-    TestUnsupported();
+    TestServiceLocator();
     TestUnknownExtensions();
     TestMethodTable();
     TestFaultingArguments();
