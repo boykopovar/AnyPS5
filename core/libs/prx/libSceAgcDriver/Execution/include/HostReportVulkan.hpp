@@ -19,7 +19,19 @@ struct HostGpuQuery {
     std::span<const VkExtensionProperties> extensions;
     std::vector<std::string> candidates;
     const char* requestedPresentMode = nullptr;
+    bool hostImportsAllowed = true;
 };
+
+inline bool DmaBufImportUsable(VkDriverId driver, bool fdExtension, bool dmaBufExtension) {
+#ifdef _WIN32
+    static_cast<void>(driver);
+    static_cast<void>(fdExtension);
+    static_cast<void>(dmaBufExtension);
+    return false;
+#else
+    return driver != VK_DRIVER_ID_NVIDIA_PROPRIETARY && fdExtension && dmaBufExtension;
+#endif
+}
 
 HostGpuFacts CollectHostGpuFacts(const HostGpuQuery& query);
 

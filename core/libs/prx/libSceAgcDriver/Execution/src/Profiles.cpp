@@ -126,7 +126,7 @@ ProfileCapabilities DescribeProfileCapabilities(const HostGpuFacts& gpu, const s
     capabilities["device_local_mib"] = std::to_string(gpu.deviceLocalMiB);
     capabilities["host_visible_device_local_mib"] = std::to_string(gpu.memory.hostVisibleDeviceLocalMiB);
     capabilities["rebar"] = gpu.memory.hostVisibleDeviceLocalMiB > 256 ? "yes" : "no";
-    capabilities["host_import"] = gpu.memory.hostImportAlignment != 0 ? "supported" : "unsupported";
+    capabilities["host_import"] = gpu.memory.hostImport ? "supported" : "unsupported";
     capabilities["placed_maps"] = gpu.memory.placedMaps ? "supported" : "unsupported";
     return capabilities;
 }
@@ -348,6 +348,29 @@ ProfileResolution ResolveProfiles(const ProfileCapabilities& capabilities, const
         const auto& profile = *applied[index].profile;
         for (const auto& [name, value] : profile.settings) offer(name, value, origin(profile, applied[index].layer), static_cast<int>(index), true);
     }
+    const auto outranks = [](const Candidate& left, const Candidate& right) {
+        return left.rank > right.rank || (left.rank == right.rank && left.direct && !right.direct);
+    };
+    for (const auto& group : BuiltInStrategies()) {
+        std::map<std::string, std::vector<std::string>> optionsOf;
+        for (const auto& option : group.options)
+            for (const auto& setting : option.settings) optionsOf[setting.first].push_back(option.name);
+        std::string top;
+        for (const auto& [name, options] : optionsOf) {
+            const auto found = chosen.find(name);
+            if (found != chosen.end() && (top.empty() || outranks(found->second, chosen.at(top)))) top = name;
+        }
+        if (top.empty()) continue;
+        const auto& kept = optionsOf.at(top);
+        for (const auto& [name, options] : optionsOf) {
+            const auto found = chosen.find(name);
+            if (name == top || found == chosen.end()) continue;
+            if (std::any_of(options.begin(), options.end(), [&](const auto& option) { return std::find(kept.begin(), kept.end(), option) != kept.end(); })) continue;
+            const auto& winner = chosen.at(top);
+            resolution.dropped.push_back(name + ": dropped, " + found->second.value + " from " + found->second.origin + " conflicts in " + group.name + " with " + top + " from " + winner.origin);
+            chosen.erase(found);
+        }
+    }
     for (const auto& [name, candidate] : chosen) {
         ResolvedSetting setting{name, candidate.value, candidate.origin, false, {}};
         if (environment.value) {
@@ -385,6 +408,7 @@ std::string FormatProfileReport(const ProfileResolution& resolution) {
         else
             output += setting.name + ": " + setting.value + " from " + setting.origin + "\n";
     }
+    for (const auto& line : resolution.dropped) output += line + "\n";
     return output;
 }
 

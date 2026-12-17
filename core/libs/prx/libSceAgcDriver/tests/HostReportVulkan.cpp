@@ -159,7 +159,7 @@ void MemoryFactsAreRead() {
     auto extensions = AllRequired();
     const auto plain = AgcDriver::CollectHostGpuFacts(Query(extensions));
     Check(plain.memory.hostVisibleDeviceLocalMiB == 256, "the small BAR window was not read from the host visible device local type");
-    Check(plain.memory.hostImportAlignment == 0 && !plain.memory.placedMaps, "memory extensions were reported without being listed");
+    Check(plain.memory.hostImportAlignment == 0 && !plain.memory.placedMaps && !plain.memory.hostImport, "memory extensions were reported without being listed");
     device.resizableBar = true;
     for (const auto* name : {VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME, VK_EXT_MAP_MEMORY_PLACED_EXTENSION_NAME})
         extensions.push_back(Extensions({name}).front());
@@ -167,9 +167,29 @@ void MemoryFactsAreRead() {
     Check(full.memory.hostVisibleDeviceLocalMiB == 8192, "a resizable BAR window was not read as the whole device local heap");
     Check(full.memory.hostImportAlignment == 4096, "the host pointer import alignment was not read");
     Check(full.memory.placedMaps, "placed memory maps were not read");
+    Check(full.memory.hostImport, "a device with host pointer import was not described as importing");
+    auto refused = Query(extensions);
+    refused.hostImportsAllowed = false;
+    const auto off = AgcDriver::CollectHostGpuFacts(refused);
+    Check(!off.memory.hostImport && off.memory.hostImportAlignment == 4096, "imports turned off still described the device as importing, or hid the driver's alignment");
     Check(full.driverName == "fake-driver" && AgcDriver::DescribeMissingRequirements(full).empty(), "the memory structures broke the rest of the chain");
     device.placed = false;
     Check(!AgcDriver::CollectHostGpuFacts(Query(extensions)).memory.placedMaps, "placed memory maps were reported without the feature");
+}
+
+void DmaBufImportCounts() {
+    device = {};
+    auto extensions = AllRequired();
+    for (const auto* name : {VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME, VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME})
+        extensions.push_back(Extensions({name}).front());
+    const auto mesa = AgcDriver::CollectHostGpuFacts(Query(extensions));
+#ifdef _WIN32
+    Check(!mesa.memory.hostImport, "dma-buf import was counted on Windows");
+#else
+    Check(mesa.memory.hostImport && mesa.memory.hostImportAlignment == 0, "a dma-buf importing device without host pointer import was not described as importing");
+    device.driver = VK_DRIVER_ID_NVIDIA_PROPRIETARY;
+    Check(!AgcDriver::CollectHostGpuFacts(Query(extensions)).memory.hostImport, "dma-buf import was counted on the NVIDIA proprietary driver, which the device does not use");
+#endif
 }
 
 void NoDriverPropertiesLeavesDriverEmpty() {
@@ -266,6 +286,7 @@ void MissingEntryPointIsAnError() {
 int main() {
     IdentityIsRead();
     MemoryFactsAreRead();
+    DmaBufImportCounts();
     NoDriverPropertiesLeavesDriverEmpty();
     DriverVersionSchemeFollowsTheDriver();
     MissingExtensionsAreFound();
