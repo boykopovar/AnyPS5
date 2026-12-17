@@ -8377,7 +8377,9 @@ bool keptInputMirrorTests(const Device& device) {
 
     const auto beforeDriver = totals();
     words[(3 * block + 128) / sizeof(std::uint32_t)] += 3u;
+#ifdef _WIN32
     Require(ResetWriteWatch(reinterpret_cast<void*>(address + 3 * block), block) == 0, "the CPU report of a store could not be cleared");
+#endif
     const auto hidden = draw();
     Require(hidden.reused && hidden.buffer == mirror && totals().refreshed == beforeDriver.refreshed && totals().unchangedRefreshes == beforeDriver.unchangedRefreshes, "a store whose CPU report was cleared still reached the write tracker, so the driver store below is not tested alone");
     MarkWritten(address + 3 * block + 128, sizeof(std::uint32_t));
