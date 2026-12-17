@@ -1585,7 +1585,8 @@ private:
                 return std::any_of(moves.begin(), moves.end(), [&](const auto& move) { return overlapsOwnedRange(hostTransfers, move.first, move.second); });
             };
             if (!busy()) return;
-            for (const auto& [first, end] : moves) pendingMoves.emplace(first, end);
+            OwnedRanges waiting(moves.begin(), moves.end());
+            pendingMoves.merge(waiting);
             transferChanged.wait(lock, [&] { return !busy(); });
             for (const auto& [first, end] : moves) eraseOwnedRange(pendingMoves, first, end);
             transferChanged.notify_all();

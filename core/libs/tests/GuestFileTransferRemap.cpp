@@ -95,6 +95,7 @@ int Run() {
     const int descriptor = sceKernelOpen(FileName, SCE_KERNEL_O_RDWR | SCE_KERNEL_O_CREAT | SCE_KERNEL_O_TRUNC, 0666);
     Require(descriptor >= 0, "cannot create the file");
     Require(sceKernelPwrite(descriptor, pattern.data(), pattern.size(), 0) == static_cast<std::int64_t>(pattern.size()), "cannot fill the file");
+    const std::vector<std::uint8_t> zeros(TransferBytes);
     auto* const stream = fopen_nid_postfix(FileName, "r+b");
     Require(stream != nullptr, "cannot open the file as a stream");
 
@@ -126,11 +127,16 @@ int Run() {
     int failed = 0;
     for (const auto& [change, text] : changes) {
         for (const auto& transfer : transfers) {
+            if (!transfer.stores) {
+                Require(sceKernelPwrite(descriptor, zeros.data(), zeros.size(), 0) == static_cast<std::int64_t>(zeros.size()), "cannot clear the file");
+            }
             const int failures = CheckTransfer(transfer, change, pattern);
+            Require(fflush_nid_postfix(stream) == 0, "cannot flush the stream");
             const bool written = FileContents(descriptor) == pattern;
             if (failures == 0 && written) continue;
             std::fprintf(stderr, "%s with %s: %d of %d rounds failed%s\n", transfer.name, text, failures, Rounds, written ? "" : ", the file is damaged");
             ++failed;
+            Require(sceKernelPwrite(descriptor, pattern.data(), pattern.size(), 0) == static_cast<std::int64_t>(pattern.size()), "cannot restore the file");
         }
     }
     fclose_nid_postfix(stream);
