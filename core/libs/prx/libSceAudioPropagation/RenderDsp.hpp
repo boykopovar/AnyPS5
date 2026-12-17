@@ -1248,120 +1248,67 @@ inline void convertS16ToF32(const std::int16_t* src, float* dst, std::size_t cou
 }
 
 inline void ambisonicCoefficients(const float direction[3], float* out) {
-    const float x = direction[0];
-    const float y = direction[1];
-    const float z = direction[2];
-    const float y2 = y * y;
-    const auto fma231 = [](float dest, float a, float b) { return std::fma(a, b, dest); };
-    const auto fma213 = [](float dest, float a, float b) { return std::fma(dest, a, b); };
-    const auto fnmadd231 = [](float dest, float a, float b) { return dest - a * b; };
-    const auto fnmsub231 = [](float dest, float a, float b) { return -a * b - dest; };
-
-    out[0] = 1.0f;
-    out[1] = -x;
-    out[2] = y;
-    out[3] = z;
-
-    float q = fma213(1.5f, y2, -0.5f);
-    float c1 = fma213(2.5f, y2, -1.5f);
-    const float y175 = y * 1.75f;
-    const float s = 0.866025388f;
-    const float y1837 = y * 1.83711731f;
-    const float neg079 = -0.790569425f;
-    out[6] = q;
-    q *= -0.75f;
-    c1 *= y;
-    out[12] = c1;
-    const float a20 = fma231(q, c1, y175);
-    const float y18 = y * 1.8f;
-    c1 *= -0.8f;
-    out[20] = a20;
-    const float a30 = fma231(c1, a20, y18);
-    float cross = x * z;
-    cross = fnmsub231(cross, z, x);
-    out[30] = a30;
-
-    const float d = y * -1.73205078f;
-    const float out4 = s * cross;
-    out[5] = x * d;
-    const float e = fma213(-5.5339860916137695f, y2, 2.3717081546783447f);
-    const float f = y * e;
-    out[21] = f * (-z);
-    out[19] = f * x;
-    out[4] = out4;
-
-    const float g = fma213(-3.0618622303009033f, y2, 0.6123724579811096f);
-    const float h = z * z - x * x;
-    const float gx10 = g * neg079;
-    const float m1 = fma231(gx10, f, y1837);
-    const float i1 = fma213(7.685213088989258f, y2, -2.5617377758026123f);
-    const float m1x = m1 * x;
-    const float i = i1 * y;
-    out[28] = i * cross;
-    out[11] = g * x;
-    const float m1z = m1 * (-z);
-    const float j = fma213(-4.706212520599365f, y2, 0.5229125022888184f);
-    out[31] = m1z;
-    const float l = y * 1.9364917278289795f;
-    out[29] = m1x;
-    out[32] = i * h;
-
-    const float yNeg = y * -2.0916500091552734f;
-    const float yPos = y * 2.2185299396514893f;
-    const float k = fnmadd231(x * h, z, cross);
-    out[7] = (-z) * d;
-    out[8] = s * h;
-    out[9] = neg079 * k;
-    out[10] = cross * l;
-    out[17] = yNeg * k;
-    out[27] = j * k;
-
-    const float m = fma213(3.913119077682495f, y2, -0.55901700258255f);
-    const float n = fnmsub231(x * cross, z, h);
-    const float o = fnmadd231(x * n, z, k);
-    out[13] = g * (-z);
-    out[14] = h * l;
-    out[15] = neg079 * n;
-    out[16] = 0.7395099997520447f * o;
-    out[18] = cross * m;
-    out[33] = j * n;
-    out[22] = h * m;
-    out[23] = yNeg * n;
-    const float p = fnmsub231(k * x, z, n);
-    out[24] = 0.7395099997520447f * p;
-    out[34] = p * yPos;
-    out[26] = o * yPos;
-    const float qq = fnmadd231(p * x, z, o);
-    const float r = fnmsub231(o * x, z, p);
-    out[35] = r * -0.7015607357025146f;
-    out[25] = -0.7015607357025146f * qq;
+    const float x = direction[2];
+    const float y = -direction[0];
+    const float z = direction[1];
+    constexpr int MaxDegree = 5;
+    std::array<float, MaxDegree + 1> realPower{};
+    std::array<float, MaxDegree + 1> imagPower{};
+    realPower[0] = 1.0f;
+    for (int m = 1; m <= MaxDegree; ++m) {
+        realPower[m] = realPower[m - 1] * x - imagPower[m - 1] * y;
+        imagPower[m] = imagPower[m - 1] * x + realPower[m - 1] * y;
+    }
+    std::array<std::array<float, MaxDegree + 1>, MaxDegree + 1> derivative{};
+    derivative[0][0] = 1.0f;
+    for (int m = 1; m <= MaxDegree; ++m) derivative[m][m] = static_cast<float>(2 * m - 1) * derivative[m - 1][m - 1];
+    for (int m = 0; m <= MaxDegree; ++m) {
+        if (m < MaxDegree) derivative[m + 1][m] = static_cast<float>(2 * m + 1) * z * derivative[m][m];
+        for (int l = m + 2; l <= MaxDegree; ++l) {
+            derivative[l][m] = (static_cast<float>(2 * l - 1) * z * derivative[l - 1][m] -
+                static_cast<float>(l + m - 1) * derivative[l - 2][m]) / static_cast<float>(l - m);
+        }
+    }
+    for (int l = 0; l <= MaxDegree; ++l) {
+        for (int m = -l; m <= l; ++m) {
+            const int order = m < 0 ? -m : m;
+            float denominator = 1.0f;
+            for (int value = l - order + 1; value <= l + order; ++value) denominator *= static_cast<float>(value);
+            const float normalization = std::sqrt((m == 0 ? 1.0f : 2.0f) / denominator);
+            float value = derivative[l][order] * normalization;
+            if (m > 0) value *= realPower[order];
+            else if (m < 0) value *= imagPower[order];
+            out[l * (l + 1) + m] = value;
+        }
+    }
 }
 
 inline void panCoefficients(const float direction[3], float* out) {
     for (int i = 0; i < 8; ++i) out[i] = 0.0f;
+    constexpr float TwoPi = 6.2831854820251465f;
+    constexpr float HalfPi = 1.5707963705062866f;
     float angle = std::atan2(direction[0], -direction[2]);
-    const float twoPi = 6.2831854820251465f;
-    if (angle < 0.0f) angle += twoPi;
-    const float halfPi = 1.5707963705062866f;
-    auto segment = [&](float lower, float upper, int lowerChannel, int upperChannel) {
-        const float t = (angle - lower) / (upper - lower) * halfPi;
-        out[lowerChannel] += std::cos(t);
-        out[upperChannel] += std::sin(t);
+    if (angle < 0.0f) angle += TwoPi;
+    struct Speaker {
+        float azimuth;
+        int channel;
     };
-    if (angle >= 0.0f && angle < 0.6981317400932312f) {
-        segment(0.0f, 0.6981317400932312f, 2, 1);
-    } else if (angle >= 0.6981317400932312f && angle < 1.919862151145935f) {
-        segment(0.6981317400932312f, 1.919862151145935f, 1, 5);
-    } else if (angle >= 1.919862151145935f && angle < 2.6179940700531006f) {
-        segment(1.919862151145935f, 2.6179940700531006f, 5, 7);
-    } else if (angle >= 2.6179940700531006f && angle < 3.665191650390625f) {
-        segment(2.6179940700531006f, 3.665191650390625f, 7, 6);
-    } else if (angle >= 3.665191650390625f && angle < 4.363323211669922f) {
-        segment(3.665191650390625f, 4.363323211669922f, 6, 4);
-    } else if (angle >= 4.363323211669922f && angle < 5.58505392074585f) {
-        segment(4.363323211669922f, 5.58505392074585f, 4, 0);
-    } else if (angle >= 5.58505392074585f && angle < twoPi) {
-        segment(5.58505392074585f, twoPi, 0, 2);
+    constexpr std::array<Speaker, 8> ring{{
+        {0.0f, 2},
+        {0.6981317400932312f, 1},
+        {1.919862151145935f, 5},
+        {2.6179940700531006f, 7},
+        {3.665191650390625f, 6},
+        {4.363323211669922f, 4},
+        {5.58505392074585f, 0},
+        {TwoPi, 2},
+    }};
+    for (std::size_t index = 0; index + 1 < ring.size(); ++index) {
+        if (angle < ring[index].azimuth || angle >= ring[index + 1].azimuth) continue;
+        const float position = (angle - ring[index].azimuth) / (ring[index + 1].azimuth - ring[index].azimuth) * HalfPi;
+        out[ring[index].channel] += std::cos(position);
+        out[ring[index + 1].channel] += std::sin(position);
+        return;
     }
 }
 
