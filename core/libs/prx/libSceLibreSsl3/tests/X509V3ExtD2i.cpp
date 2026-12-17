@@ -3198,14 +3198,16 @@ void FreeServiceLocator(void* value) {
     free_nid_postfix(locator);
 }
 
-void RequireServiceLocator(const Bytes& value, int locatorCount) {
+void RequireServiceLocator(const Bytes& value, int locatorCount, int issuerEntries = 1) {
     auto* locator = static_cast<ServiceLocatorValue*>(DecodeValue(371, value));
     Require(locator != nullptr);
     RequireQueue({});
     Require(locator->issuer != nullptr && locator->issuer->entries != nullptr);
-    Require(sk_num_nid_postfix(locator->issuer->entries) == 1);
-    const auto* entry = static_cast<const LibreSslX509NameEntry*>(sk_value_nid_postfix(locator->issuer->entries, 0));
-    RequireString(entry->value, 12, {'a', 'b'});
+    Require(sk_num_nid_postfix(locator->issuer->entries) == issuerEntries);
+    if (issuerEntries == 1) {
+        const auto* entry = static_cast<const LibreSslX509NameEntry*>(sk_value_nid_postfix(locator->issuer->entries, 0));
+        RequireString(entry->value, 12, {'a', 'b'});
+    }
     if (locatorCount < 0) {
         Require(locator->locator == nullptr);
     } else {
@@ -3236,6 +3238,10 @@ void TestServiceLocator() {
         {Element(0x30, Joined({FromHex("0500"), Element(0x30, access)})), {168, 58}},
         {Element(0x30, FromHex("0000")), {159}},
     });
+    Bytes reservedLength = FromHex("30818130ff");
+    reservedLength.resize(reservedLength.size() + 127);
+    RequireMalformed(371, {{reservedLength, {102, 58}}});
+    RequireServiceLocator(Element(0x30, Joined({FromHex("3000"), Element(0x30, access)})), 1, 0);
 }
 
 void TestUnknownExtensions() {
