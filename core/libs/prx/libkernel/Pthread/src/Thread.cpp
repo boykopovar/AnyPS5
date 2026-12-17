@@ -1236,6 +1236,7 @@ public:
         }
         return false;
     }
+    PthreadPrivate* Detach() { return std::exchange(thread, nullptr); }
     void Reset() {
         if (!thread) return;
         auto* retained = thread;
@@ -1254,9 +1255,10 @@ private:
 std::shared_ptr<PthreadPrivate> RetainLiveGuestThread(PthreadPrivate* thread) {
     auto live = LockLiveGuestThread(thread);
     if (!live.owns_lock()) return nullptr;
-    thread->references.fetch_add(1, std::memory_order_relaxed);
+    GuestThreadReference reference;
+    if (!reference.Retain(thread)) return nullptr;
     live.unlock();
-    return std::shared_ptr<PthreadPrivate>(thread, ReleaseThread);
+    return std::shared_ptr<PthreadPrivate>(reference.Detach(), ReleaseThread);
 }
 #endif
 
