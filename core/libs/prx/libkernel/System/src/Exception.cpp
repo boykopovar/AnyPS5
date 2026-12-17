@@ -382,6 +382,11 @@ bool RestoringContext(DWORD64 rip) {
     return false;
 }
 
+bool KernelReplacesContext(const CONTEXT& context) {
+    constexpr DWORD replacing = CONTEXT_EXCEPTION_ACTIVE | CONTEXT_SERVICE_ACTIVE;
+    return (context.ContextFlags & CONTEXT_EXCEPTION_REPORTING) != 0 && (context.ContextFlags & replacing) != 0;
+}
+
 enum class CodeKind : std::uint8_t { Unknown, Guest, Host };
 
 struct ImageKinds {
@@ -768,13 +773,15 @@ Attempt TryDeliver(Pthread thread, HANDLE native, GuestExceptionHandler handler,
             ResumeThread(native);
             return Attempt::Delivered;
         }
-        delivery.context.ContextFlags = CONTEXT_FULL | CONTEXT_SEGMENTS;
+        delivery.context.ContextFlags = CONTEXT_FULL | CONTEXT_SEGMENTS | CONTEXT_EXCEPTION_REQUEST;
         if (!GetThreadContext(native, &delivery.context)) {
             ResumeThread(native);
             if (std::chrono::steady_clock::now() >= contextDeadline) throw std::runtime_error("sceKernelRaiseException: cannot read the target thread context");
             SwitchToThread();
             continue;
         }
+        const bool replaced = KernelReplacesContext(delivery.context);
+        delivery.context.ContextFlags = CONTEXT_FULL | CONTEXT_SEGMENTS;
         if (thread->waitCount.load(std::memory_order_seq_cst) > 0) {
             if (queued == nullptr) queued = new QueuedDelivery{handler, signum, thread};
             const bool accepted = QueueWaitingDelivery(native, queued);
@@ -785,7 +792,7 @@ Attempt TryDeliver(Pthread thread, HANDLE native, GuestExceptionHandler handler,
         const bool restoring = RestoringContext(delivery.context.Rip);
         DWORD64 image = 0;
         const auto running = restoring ? CodeKind::Host : RunningCode(delivery.context.Rip, image);
-        if (running == CodeKind::Guest && ((arm != nullptr && arm->entry != nullptr && delivery.context.Rip == arm->at) || ArmedOnThread(GetThreadId(native), delivery.context.Rip))) {
+        if (running == CodeKind::Guest && (replaced || (arm != nullptr && arm->entry != nullptr && delivery.context.Rip == arm->at) || ArmedOnThread(GetThreadId(native), delivery.context.Rip))) {
             ResumeThread(native);
             return Attempt::Host;
         }
