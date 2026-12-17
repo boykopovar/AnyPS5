@@ -6,6 +6,7 @@
 #include "prx/libkernel/KernelErrors.hpp"
 #include "prx/libkernel/Time/include/TimedWait.hpp"
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -27,6 +28,7 @@ struct alignas(64) SemShard {
 };
 
 std::array<SemShard, SemShardCount> semShards;
+alignas(64) std::atomic<std::uint64_t> semDestroyEpoch{0};
 
 SemShard& shardFor(PthreadSemPrivate* handle) {
     const auto bits = reinterpret_cast<std::uintptr_t>(handle) >> 4;
@@ -46,18 +48,32 @@ struct ResolvedSem {
 ResolvedSem resolveSem(PthreadSem* sem) {
     if (!sem)
         throw std::invalid_argument("Semaphore pointer is null");
+    std::uint64_t epochBefore = semDestroyEpoch.load(std::memory_order_acquire);
     PthreadSem current = nullptr;
     if (!GuestCopyIn_nid_no_patch(&current, sem, sizeof(current)))
         return {nullptr, SCE_KERNEL_ERROR_EFAULT};
-    if (!current || current == destroyedSem())
+    for (;;) {
+        if (!current || current == destroyedSem())
+            throw std::runtime_error("Semaphore is not initialized or has been destroyed");
+        auto& shard = shardFor(current);
+        std::shared_lock lock(shard.mutex);
+        if (semDestroyEpoch.load(std::memory_order_acquire) != epochBefore) {
+            const std::uint64_t nextEpoch = semDestroyEpoch.load(std::memory_order_acquire);
+            PthreadSem confirmed = nullptr;
+            if (!GuestCopyIn_nid_no_patch(&confirmed, sem, sizeof(confirmed)))
+                return {nullptr, SCE_KERNEL_ERROR_EFAULT};
+            if (confirmed != current) {
+                current = confirmed;
+                epochBefore = nextEpoch;
+                continue;
+            }
+        }
+        for (const auto& entry : shard.entries) {
+            if (entry.first == current)
+                return {entry.second, 0};
+        }
         throw std::runtime_error("Semaphore is not initialized or has been destroyed");
-    auto& shard = shardFor(current);
-    std::shared_lock lock(shard.mutex);
-    for (const auto& entry : shard.entries) {
-        if (entry.first == current)
-            return {entry.second, 0};
     }
-    throw std::runtime_error("Semaphore is not initialized or has been destroyed");
 }
 
 struct SemaphoreWaitCleanupContext {
@@ -112,40 +128,58 @@ int APS5_VABI scePthreadSemDestroy(PthreadSem* sem) {
     if (!sem)
         return SCE_KERNEL_ERROR_EINVAL;
     const int savedErrno = errno;
+    std::uint64_t epochBefore = semDestroyEpoch.load(std::memory_order_acquire);
     PthreadSem current = nullptr;
     if (!GuestCopyIn_nid_no_patch(&current, sem, sizeof(current)) || !GuestWritable_nid_no_patch(sem, sizeof(*sem))) {
         errno = savedErrno;
         return SCE_KERNEL_ERROR_EFAULT;
     }
     errno = savedErrno;
-    if (current == destroyedSem())
-        return SCE_KERNEL_ERROR_EINVAL;
-    if (!current)
-        throw std::runtime_error("Semaphore is not initialized");
-    auto& shard = shardFor(current);
-    std::unique_lock registryLock(shard.mutex);
-    std::size_t matchIndex = shard.entries.size();
-    for (std::size_t i = 0; i < shard.entries.size(); ++i) {
-        if (shard.entries[i].first == current) {
-            matchIndex = i;
-            break;
+    for (;;) {
+        if (current == destroyedSem())
+            return SCE_KERNEL_ERROR_EINVAL;
+        if (!current)
+            throw std::runtime_error("Semaphore is not initialized");
+        auto& shard = shardFor(current);
+        std::unique_lock registryLock(shard.mutex);
+        if (semDestroyEpoch.load(std::memory_order_acquire) != epochBefore) {
+            const std::uint64_t nextEpoch = semDestroyEpoch.load(std::memory_order_acquire);
+            PthreadSem confirmed = nullptr;
+            if (!GuestCopyIn_nid_no_patch(&confirmed, sem, sizeof(confirmed))) {
+                errno = savedErrno;
+                return SCE_KERNEL_ERROR_EFAULT;
+            }
+            errno = savedErrno;
+            if (confirmed != current) {
+                current = confirmed;
+                epochBefore = nextEpoch;
+                continue;
+            }
         }
-    }
-    if (matchIndex == shard.entries.size())
-        return SCE_KERNEL_ERROR_EINVAL;
-    const auto owner = shard.entries[matchIndex].second;
-    const PthreadSem tombstone = destroyedSem();
-    if (!GuestCopyOut_nid_no_patch(sem, &tombstone, sizeof(tombstone))) {
+        std::size_t matchIndex = shard.entries.size();
+        for (std::size_t i = 0; i < shard.entries.size(); ++i) {
+            if (shard.entries[i].first == current) {
+                matchIndex = i;
+                break;
+            }
+        }
+        if (matchIndex == shard.entries.size())
+            return SCE_KERNEL_ERROR_EINVAL;
+        const auto owner = shard.entries[matchIndex].second;
+        const PthreadSem tombstone = destroyedSem();
+        if (!GuestCopyOut_nid_no_patch(sem, &tombstone, sizeof(tombstone))) {
+            errno = savedErrno;
+            return SCE_KERNEL_ERROR_EFAULT;
+        }
         errno = savedErrno;
-        return SCE_KERNEL_ERROR_EFAULT;
+        std::lock_guard semLock(owner->_mutex);
+        owner->_destroyed = true;
+        owner->_cv.NotifyAll();
+        shard.entries[matchIndex] = std::move(shard.entries.back());
+        shard.entries.pop_back();
+        semDestroyEpoch.fetch_add(1, std::memory_order_release);
+        return 0;
     }
-    errno = savedErrno;
-    std::lock_guard semLock(owner->_mutex);
-    owner->_destroyed = true;
-    owner->_cv.NotifyAll();
-    shard.entries[matchIndex] = std::move(shard.entries.back());
-    shard.entries.pop_back();
-    return 0;
 }
 
 int APS5_VABI scePthreadSemPost(PthreadSem* sem) {

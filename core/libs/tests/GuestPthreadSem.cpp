@@ -248,6 +248,47 @@ static void CheckShardedConcurrency() {
     for (auto& worker : workers) {
         worker.join();
     }
+
+    for (int round = 0; round < 200; ++round) {
+        PthreadSem targetSem = nullptr;
+        Require(scePthreadSemInit(&targetSem, 0, 0, nullptr) == SCE_OK);
+        std::atomic<int> phase{0};
+        std::atomic<bool> reuserDone{false};
+        std::thread reuser([&] {
+            while (phase.load(std::memory_order_acquire) == 0) {
+                std::this_thread::yield();
+            }
+            for (int k = 0; k < 4; ++k) {
+                PthreadSem otherSem = nullptr;
+                Require(scePthreadSemInit(&otherSem, 0, 0, nullptr) == SCE_OK);
+                int otherValue = -1;
+                Require(scePthreadSemGetvalue(&otherSem, &otherValue) == SCE_OK && otherValue == 0);
+                Require(scePthreadSemDestroy(&otherSem) == SCE_OK);
+            }
+            reuserDone.store(true, std::memory_order_release);
+        });
+        std::thread stalePoster([&] {
+            while (phase.load(std::memory_order_acquire) == 0) {
+                std::this_thread::yield();
+            }
+            try {
+                (void)scePthreadSemPost(&targetSem);
+            } catch (const std::runtime_error&) {
+            }
+        });
+        std::thread staleDestroyer([&] {
+            while (phase.load(std::memory_order_acquire) == 0) {
+                std::this_thread::yield();
+            }
+            (void)scePthreadSemDestroy(&targetSem);
+        });
+        phase.store(1, std::memory_order_release);
+        Require(scePthreadSemDestroy(&targetSem) == SCE_OK || phase.load() == 1);
+        reuser.join();
+        stalePoster.join();
+        staleDestroyer.join();
+        Require(reuserDone.load(std::memory_order_acquire));
+    }
 }
 
 int main() {
