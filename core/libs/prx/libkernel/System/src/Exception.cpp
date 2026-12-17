@@ -897,6 +897,10 @@ private:
             }
             std::vector<PendingRaise> kept;
             for (auto& raise : sweep) {
+                if (std::any_of(kept.begin(), kept.end(), [&raise](const PendingRaise& earlier) { return earlier.thread == raise.thread; })) {
+                    kept.push_back(raise);
+                    continue;
+                }
                 Attempt attempt;
                 try {
                     attempt = TryDeliver(raise.thread.get(), raise.native, raise.handler, raise.signum, raise.queued, &raise.arm);

@@ -36,9 +36,14 @@ int main() {
     std::thread second(raise);
     raise();
     second.join();
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-    while (deliveries.load() < Raises && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    const int delivered = deliveries.load();
+    int delivered = deliveries.load();
+    auto progress = std::chrono::steady_clock::now();
+    while (delivered < Raises && std::chrono::steady_clock::now() - progress < std::chrono::seconds(10)) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        if (deliveries.load() == delivered) continue;
+        delivered = deliveries.load();
+        progress = std::chrono::steady_clock::now();
+    }
     std::printf("%d of %d raises delivered\n", delivered, Raises);
     std::fflush(stdout);
     if (delivered != Raises) std::_Exit(1);
