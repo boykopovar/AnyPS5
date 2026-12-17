@@ -34,20 +34,6 @@ static void Require(bool value, int line) {
 }
 #define Check(value) Require((value), __LINE__)
 
-template <typename TAction>
-static bool Faults(const char* function, TAction action) {
-    constexpr const char* suffix = " called with an input the console module faults on";
-    try {
-        action();
-    } catch (const std::runtime_error& error) {
-        const char* message = error.what();
-        const std::size_t functionLength = std::strlen(function);
-        return std::strncmp(message, function, functionLength) == 0
-            && std::strncmp(message + functionLength, suffix, std::strlen(suffix)) == 0;
-    }
-    return false;
-}
-
 static void DeleteAio(std::int32_t id) {
     std::int32_t removed = -1;
     Check(sceKernelAioDeleteRequest(id, &removed) == 0 && removed == 0);
@@ -70,6 +56,20 @@ static void UnmapReadOnlyPage(void* page) {
 #else
     Check(munmap(page, 4096) == 0);
 #endif
+}
+
+template <typename TAction>
+static bool Faults(const char* function, TAction action) {
+    constexpr const char* suffix = " called with an input the console module faults on";
+    try {
+        action();
+    } catch (const std::runtime_error& error) {
+        const char* message = error.what();
+        const std::size_t functionLength = std::strlen(function);
+        return std::strncmp(message, function, functionLength) == 0
+            && std::strncmp(message + functionLength, suffix, std::strlen(suffix)) == 0;
+    }
+    return false;
 }
 
 #ifdef _WIN32
