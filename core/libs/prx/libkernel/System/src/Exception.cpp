@@ -362,6 +362,11 @@ bool Exited(HANDLE native) {
 using NtSuspendThreadFunction = LONG(NTAPI*)(HANDLE, PULONG);
 constexpr LONG ThreadIsTerminating = static_cast<LONG>(0xc000004bu);
 
+std::mutex& SuspensionLock() {
+    static std::mutex lock;
+    return lock;
+}
+
 LONG SuspendTarget(HANDLE native) {
     static const auto suspend = [] {
         const auto found = reinterpret_cast<NtSuspendThreadFunction>(reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtSuspendThread")));
@@ -750,6 +755,7 @@ void ArmReturnBreak(HANDLE native, const CONTEXT& context, QueuedDelivery* queue
 
 void DisarmReturnBreak(HANDLE native, ReturnArm& arm) {
     if (arm.entry == nullptr) return;
+    std::lock_guard exclusive(SuspensionLock());
     const bool suspended = SuspendThread(native) != static_cast<DWORD>(-1);
     RetireReturnBreak(native, arm, suspended);
     if (suspended) ResumeThread(native);
@@ -761,6 +767,7 @@ Attempt TryDeliver(Pthread thread, HANDLE native, GuestExceptionHandler handler,
     *UnwindGuard() = nullptr;
     const auto contextDeadline = std::chrono::steady_clock::now() + RetryLimit;
     for (;;) {
+        std::unique_lock exclusive(SuspensionLock());
         const LONG suspended = SuspendTarget(native);
         if (suspended == ThreadIsTerminating) return Attempt::Exited;
         if (suspended < 0) {
@@ -778,6 +785,7 @@ Attempt TryDeliver(Pthread thread, HANDLE native, GuestExceptionHandler handler,
         delivery.context.ContextFlags = CONTEXT_FULL | CONTEXT_SEGMENTS | CONTEXT_EXCEPTION_REQUEST;
         if (!GetThreadContext(native, &delivery.context)) {
             ResumeThread(native);
+            exclusive.unlock();
             if (std::chrono::steady_clock::now() >= contextDeadline) throw std::runtime_error("sceKernelRaiseException: cannot read the target thread context");
             SwitchToThread();
             continue;
@@ -813,6 +821,7 @@ Attempt TryDeliver(Pthread thread, HANDLE native, GuestExceptionHandler handler,
         DWORD64 unknown = 0;
         if (arm != nullptr && running == CodeKind::Host && !restoring) ArmReturnBreak(native, delivery.context, queued, *arm, unknown);
         ResumeThread(native);
+        exclusive.unlock();
         if (postAfterResume) TimedWait::QueueForDeliveryDrain(GetThreadId(native), &thread->_finished, &DeferredWaitingEntry, queued);
         if (running == CodeKind::Unknown) {
             static_cast<void>(ClassifyImage(image));
