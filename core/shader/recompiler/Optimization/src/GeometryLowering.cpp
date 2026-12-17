@@ -302,10 +302,18 @@ std::optional<std::uint32_t> OperandConstant(const RdnaOperand& operand) {
     return std::nullopt;
 }
 
+std::optional<std::uint32_t> ScalarSlot(const RdnaOperand& operand) {
+    if (operand.kind == RdnaOperandKind::ScalarRegister) return operand.reg;
+    if (operand.kind == RdnaOperandKind::VccLo) return 106u;
+    if (operand.kind == RdnaOperandKind::VccHi) return 107u;
+    return std::nullopt;
+}
+
 std::optional<std::uint32_t> ScalarValue(const RdnaOperand& operand, const std::map<std::uint32_t, std::uint32_t>& scalars) {
     if (const auto value = OperandConstant(operand)) return value;
-    if (operand.kind != RdnaOperandKind::ScalarRegister) return std::nullopt;
-    const auto found = scalars.find(operand.reg);
+    const auto slot = ScalarSlot(operand);
+    if (!slot) return std::nullopt;
+    const auto found = scalars.find(*slot);
     return found == scalars.end() ? std::nullopt : std::optional<std::uint32_t>(found->second);
 }
 
@@ -362,8 +370,12 @@ void Forget(std::map<std::uint32_t, CopySource>& vectors, std::map<std::uint32_t
         const auto count = std::max(instruction.dataDwordCount, 1u) + (instruction.is64Bit ? 1u : 0u);
         for (std::uint32_t reg = 0; reg < count; ++reg) {
             if (destination->kind == RdnaOperandKind::VectorRegister) vectors.erase(destination->reg + reg);
-            if (destination->kind == RdnaOperandKind::ScalarRegister) scalars.erase(destination->reg + reg);
+            if (const auto slot = ScalarSlot(*destination)) scalars.erase(*slot + reg);
         }
+    }
+    if (instruction.family == RdnaInstructionFamily::VOPC || instruction.family == RdnaInstructionFamily::VOP2 || instruction.family == RdnaInstructionFamily::VOP3) {
+        scalars.erase(106u);
+        scalars.erase(107u);
     }
 }
 
@@ -425,7 +437,7 @@ std::vector<GeometryCopyExport> ParseGeometryCopyProgram(std::span<const std::ui
         }
         if (const auto folded = FoldScalar(instruction, scalars)) {
             Forget(vectors, scalars, instruction);
-            if (instruction.destination.kind == RdnaOperandKind::ScalarRegister) scalars[instruction.destination.reg] = *folded;
+            if (const auto slot = ScalarSlot(instruction.destination)) scalars[*slot] = *folded;
             continue;
         }
         if (instruction.op == RdnaOpcode::VLshlrevB32 && instruction.source1.kind == RdnaOperandKind::VectorRegister && instruction.source1.reg == 0u && OperandConstant(instruction.source0) == 2u && indexLive) {
