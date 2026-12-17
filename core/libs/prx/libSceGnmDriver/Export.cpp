@@ -418,20 +418,36 @@ void PatchFlip(std::uint32_t* reserve, std::uint32_t handle, std::uint32_t index
     Nop(at, static_cast<std::uint32_t>(reserve + FlipReserveWords - at) - 1);
 }
 
-std::size_t MarkerWords(const char* marker, std::size_t extra) {
-    const auto length = std::strlen(marker);
-    return ((length + 8 + extra) >> 2) + ((length + 0xc + extra) >> 3) * 2;
+bool MarkerLength(const char* marker, std::size_t maximum, std::size_t& length) {
+    std::array<char, 256> chunk;
+    for (length = 0; length < maximum;) {
+        const auto offset = reinterpret_cast<std::uintptr_t>(marker + length) % chunk.size();
+        const auto count = std::min(chunk.size() - offset, maximum - length);
+        if (!GuestCopyIn_nid_no_patch(chunk.data(), marker + length, count)) return false;
+        if (const auto* end = static_cast<const char*>(std::memchr(chunk.data(), 0, count))) {
+            length += static_cast<std::size_t>(end - chunk.data());
+            return true;
+        }
+        length += count;
+    }
+    return true;
 }
 
-void WriteMarker(std::uint32_t* at, std::uint32_t kind, const char* marker, std::size_t words, const std::uint32_t* color) {
+int InsertMarker(std::uint32_t* cmd, std::uint32_t size, std::uint32_t kind, const char* marker, const std::uint32_t* color) {
+    if (!cmd || !marker || size < 2) return -1;
+    const std::size_t words = size - 2;
+    std::size_t length = 0;
+    if (!MarkerLength(marker, words * 4, length)) return -1;
+    const auto bytes = length + (color ? sizeof(*color) : 0);
+    if (((bytes + 8) >> 2) + ((bytes + 0xc) >> 3) * 2 != words) return -1;
     if (words >= HeaderOnlyNopCount) NotImplemented_nid_no_patch("a marker too long for one NOP packet");
-    const auto length = std::strlen(marker) + 1;
-    *at = Header(OpNop, static_cast<std::uint32_t>(words) + 1);
-    at[1] = kind;
-    auto* text = reinterpret_cast<std::uint8_t*>(at + 2);
-    std::memset(text, 0, words * 4);
-    std::memcpy(text, marker, length);
-    if (color) std::memcpy(text + length, color, sizeof(*color));
+    std::vector<std::uint32_t> packet(size);
+    packet[0] = Header(OpNop, size - 1);
+    packet[1] = kind;
+    auto* text = reinterpret_cast<std::uint8_t*>(packet.data() + 2);
+    if (!GuestCopyIn_nid_no_patch(text, marker, length)) return -1;
+    if (color) std::memcpy(text + length + 1, color, sizeof(*color));
+    return GuestCopyOut_nid_no_patch(cmd, packet.data(), packet.size() * sizeof(std::uint32_t)) ? 0 : -1;
 }
 
 }
@@ -599,27 +615,15 @@ int APS5_VABI sceGnmResetVgtControl_nid_disambig1(std::uint32_t* cmdbuf, std::ui
 }
 
 int APS5_VABI sceGnmInsertPushMarker(std::uint32_t* cmd, std::uint32_t size, const char* marker) {
-    if (!cmd || !marker) return -1;
-    const auto words = MarkerWords(marker, 0);
-    if (words + 2 != size) return -1;
-    WriteMarker(cmd, MarkerPush, marker, words, nullptr);
-    return 0;
+    return InsertMarker(cmd, size, MarkerPush, marker, nullptr);
 }
 
 int APS5_VABI sceGnmInsertSetMarker(std::uint32_t* cmd, std::uint32_t size, const char* marker) {
-    if (!cmd || !marker) return -1;
-    const auto words = MarkerWords(marker, 0);
-    if (words + 2 != size) return -1;
-    WriteMarker(cmd, MarkerSet, marker, words, nullptr);
-    return 0;
+    return InsertMarker(cmd, size, MarkerSet, marker, nullptr);
 }
 
 int APS5_VABI sceGnmInsertPushColorMarker(std::uint32_t* cmd, std::uint32_t size, const char* marker, std::uint32_t color) {
-    if (!cmd || !marker) return -1;
-    const auto words = MarkerWords(marker, 4);
-    if (words + 2 != size) return -1;
-    WriteMarker(cmd, MarkerColorPush, marker, words, &color);
-    return 0;
+    return InsertMarker(cmd, size, MarkerColorPush, marker, &color);
 }
 
 int APS5_VABI sceGnmInsertPopMarker(std::uint32_t* cmd, std::uint32_t size) {
@@ -635,11 +639,7 @@ int APS5_VABI sceGnmInsertDingDongMarker_nid_disambig1(std::uint32_t* cmd, std::
 }
 
 int APS5_VABI sceGnmInsertSetColorMarker(std::uint32_t* cmd, std::uint32_t size, const char* marker, std::uint32_t color) {
-    if (!cmd || !marker) return -1;
-    const auto words = MarkerWords(marker, 4);
-    if (words + 2 != size) return -1;
-    WriteMarker(cmd, MarkerColorSet, marker, words, &color);
-    return 0;
+    return InsertMarker(cmd, size, MarkerColorSet, marker, &color);
 }
 
 int APS5_VABI sceGnmInsertWaitFlipDone(std::uint32_t* cmd, std::uint32_t size, std::uint32_t handle, std::uint32_t index) {

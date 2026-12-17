@@ -11,6 +11,15 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -74,6 +83,85 @@ void TestColorMarker(ColorMarkerWriter write, std::uint32_t kind, const std::str
         check(write(words.data(), size, text.c_str(), color) == 0, "nothing was written for a" + what);
         check(words == expected && WholePackets(words.data(), size), "the packet is wrong for a" + what);
     }
+}
+
+class GuardedPage {
+public:
+    GuardedPage() {
+#ifdef _WIN32
+        SYSTEM_INFO info{};
+        GetSystemInfo(&info);
+        size = info.dwPageSize;
+        base = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, size * 2, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        DWORD previous = 0;
+        check(base && VirtualProtect(base + size, size, PAGE_NOACCESS, &previous), "cannot map a guarded page");
+#else
+        size = static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
+        void* const mapped = mmap(nullptr, size * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        check(mapped != MAP_FAILED, "cannot map a guarded page");
+        base = static_cast<std::uint8_t*>(mapped);
+        check(mprotect(base + size, size, PROT_NONE) == 0, "cannot guard a page");
+#endif
+    }
+    ~GuardedPage() {
+#ifdef _WIN32
+        VirtualFree(base, 0, MEM_RELEASE);
+#else
+        munmap(base, size * 2);
+#endif
+    }
+    GuardedPage(const GuardedPage&) = delete;
+    GuardedPage& operator=(const GuardedPage&) = delete;
+    std::uint8_t* End() const { return base + size; }
+    void MakeReadOnly() const {
+#ifdef _WIN32
+        DWORD previous = 0;
+        check(VirtualProtect(base, size, PAGE_READONLY, &previous) != 0, "cannot make a page read-only");
+#else
+        check(mprotect(base, size, PROT_READ) == 0, "cannot make a page read-only");
+#endif
+    }
+
+private:
+    std::uint8_t* base = nullptr;
+    std::size_t size = 0;
+};
+
+template <typename TWrite>
+void TestMarkerMemory(TWrite write, std::size_t colorBytes, const std::string& name) {
+    const auto sizeOf = [colorBytes](std::size_t length) {
+        const auto bytes = length + colorBytes;
+        return static_cast<std::uint32_t>(((bytes + 8) >> 2) + ((bytes + 12) >> 3) * 2 + 2);
+    };
+    const GuardedPage page;
+    std::vector<std::uint32_t> words(1024, 0xdeadbeefu);
+    const auto unchanged = words;
+    const auto* const unmapped = reinterpret_cast<const char*>(0x10);
+    check(write(words.data(), sizeOf(2), unmapped) == -1 && words == unchanged, "an unmapped text was accepted for a " + name + " marker");
+    check(write(words.data(), sizeOf(2), reinterpret_cast<const char*>(page.End())) == -1 && words == unchanged, "an unreadable text was accepted for a " + name + " marker");
+    for (const std::size_t length : {0u, 2u, 255u, 256u, 300u, 1000u}) {
+        const auto what = " " + name + " marker of " + std::to_string(length) + " characters";
+        const std::string text(length, 'x');
+        auto* const last = reinterpret_cast<char*>(page.End()) - length - 1;
+        std::memcpy(last, text.c_str(), length + 1);
+        const auto size = sizeOf(length);
+        auto expected = unchanged;
+        check(write(expected.data(), size, text.c_str()) == 0, "nothing was written for a" + what);
+        words = unchanged;
+        check(write(words.data(), size, last) == 0 && words == expected, "the packet is wrong for a page-end" + what);
+
+        auto* const before = reinterpret_cast<std::uint32_t*>(page.End()) - size;
+        std::memset(before, 0, size * sizeof(std::uint32_t));
+        check(write(before, size, text.c_str()) == 0 && std::memcmp(before, expected.data(), size * sizeof(std::uint32_t)) == 0, "the packet is wrong in a page-end buffer for a" + what);
+        check(write(before + 1, size, text.c_str()) == -1, "a buffer one dword short was accepted for a" + what);
+
+        std::memset(page.End() - length - 1, 'x', length + 1);
+        words = unchanged;
+        check(write(words.data(), size, last) == -1 && words == unchanged, "a text without an end was accepted for a" + what);
+    }
+    check(write(reinterpret_cast<std::uint32_t*>(0x10), sizeOf(2), "ab") == -1, "an unmapped buffer was accepted for a " + name + " marker");
+    page.MakeReadOnly();
+    check(write(reinterpret_cast<std::uint32_t*>(page.End()) - 64, sizeOf(2), "ab") == -1, "a read-only buffer was accepted for a " + name + " marker");
 }
 
 template <typename TWrite>
@@ -145,10 +233,16 @@ void TestWriters() {
 
     TestColorMarker(sceGnmInsertPushColorMarker, 0x6875000eu, "push color");
     TestColorMarker(sceGnmInsertSetColorMarker, 0x6875000fu, "set color");
+    const auto pushColor = [](std::uint32_t* cmd, std::uint32_t size, const char* text) { return sceGnmInsertPushColorMarker(cmd, size, text, 0x11223344u); };
+    const auto setColor = [](std::uint32_t* cmd, std::uint32_t size, const char* text) { return sceGnmInsertSetColorMarker(cmd, size, text, 0x11223344u); };
     TestMarkerLimit(sceGnmInsertPushMarker, 0x68750001u, 0, "push");
     TestMarkerLimit(sceGnmInsertSetMarker, 0x68750003u, 0, "set");
-    TestMarkerLimit([](auto* cmd, auto size, const char* text) { return sceGnmInsertPushColorMarker(cmd, size, text, 0x11223344u); }, 0x6875000eu, 4, "push color");
-    TestMarkerLimit([](auto* cmd, auto size, const char* text) { return sceGnmInsertSetColorMarker(cmd, size, text, 0x11223344u); }, 0x6875000fu, 4, "set color");
+    TestMarkerLimit(pushColor, 0x6875000eu, 4, "push color");
+    TestMarkerLimit(setColor, 0x6875000fu, 4, "set color");
+    TestMarkerMemory(sceGnmInsertPushMarker, 0, "push");
+    TestMarkerMemory(sceGnmInsertSetMarker, 0, "set");
+    TestMarkerMemory(pushColor, 4, "push color");
+    TestMarkerMemory(setColor, 4, "set color");
 
     words.fill(0xdeadbeefu);
     unchanged = words;
