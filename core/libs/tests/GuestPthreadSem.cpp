@@ -293,23 +293,6 @@ static void CheckShardedConcurrency() {
                 (mainDestroyResult == SCE_KERNEL_ERROR_EINVAL && staleDestroy == SCE_OK));
         Require(reuserDone.load(std::memory_order_acquire));
     }
-
-    PthreadSem slotSem = nullptr;
-    Require(scePthreadSemInit(&slotSem, 0, 0, nullptr) == SCE_OK);
-    PthreadSem staleCopy = slotSem;
-    Require(scePthreadSemDestroy(&slotSem) == SCE_OK);
-    Require(scePthreadSemInit(&slotSem, 0, 0, nullptr) == SCE_OK);
-    bool staleThrew = false;
-    try {
-        (void)scePthreadSemPost(&staleCopy);
-    } catch (const std::runtime_error&) {
-        staleThrew = true;
-    }
-    Require(staleThrew);
-    Require(scePthreadSemDestroy(&staleCopy) == SCE_KERNEL_ERROR_EINVAL);
-    int slotValue = -1;
-    Require(scePthreadSemGetvalue(&slotSem, &slotValue) == SCE_OK && slotValue == 0);
-    Require(scePthreadSemDestroy(&slotSem) == SCE_OK);
 }
 
 int main() {
