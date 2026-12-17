@@ -357,7 +357,7 @@ int APS5_VABI sceKernelAioInitializeImpl(void* param, int32_t size) {
 }
 
 void APS5_VABI sceKernelAioInitializeParam(void* param) {
-    if (param == nullptr) throw std::invalid_argument("sceKernelAioInitializeParam: param is null");
+    if (param == nullptr) GuestFault_nid_no_patch(__func__);
     constexpr KernelAioSchedulingParam split{AioDefaultSchedulingWindow, AioDefaultDelayedCountLimit, 1u, AioDefaultSplitSize, AioDefaultSplitSize};
     constexpr KernelAioSchedulingParam unsplit{AioDefaultSchedulingWindow, AioDefaultDelayedCountLimit, 0u, 0u, 0u};
     constexpr KernelAioSchedulingParam scheduling[]{split, split, unsplit};
@@ -366,7 +366,7 @@ void APS5_VABI sceKernelAioInitializeParam(void* param) {
 }
 
 int APS5_VABI sceKernelAioSetParam(KernelAioSchedulingParam* param, int32_t schedulingWindowSize, int32_t delayedCountLimit, uint32_t enableSplit, uint32_t splitSize, uint32_t splitChunkSize) {
-    if (param == nullptr) throw std::invalid_argument("sceKernelAioSetParam: param is null");
+    if (param == nullptr) GuestFault_nid_no_patch(__func__);
     if (schedulingWindowSize < 0 || schedulingWindowSize > AioSchedulingWindowMax || delayedCountLimit < 0 || delayedCountLimit > AioDelayedCountMax || enableSplit > 1)
         return SCE_KERNEL_ERROR_EINVAL;
     if (enableSplit == 1 && (splitSize == 0 || splitSize > AioSplitSizeMax || splitChunkSize == 0 || splitChunkSize > AioSplitChunkSizeMax)) return SCE_KERNEL_ERROR_EINVAL;
