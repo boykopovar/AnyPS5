@@ -27,7 +27,7 @@ AgcDriver::HostGpuFacts SmallBarNvidia() {
     gpu.vendorId = 0x10de;
     gpu.deviceId = 0x1e81;
     gpu.deviceLocalMiB = 8192;
-    gpu.memory = AgcDriver::HostMemoryFacts{256, 4096, false};
+    gpu.memory = AgcDriver::HostMemoryFacts{256, 4096, false, true};
     return gpu;
 }
 
@@ -70,7 +70,7 @@ void CapabilitiesAreDescribed() {
     Check(capabilities.at("title") == "PPSA00001" && capabilities.at("os") == "windows" && capabilities.at("cpu_threads") == "8", "the title, OS or CPU was not described");
     auto gpu = SmallBarNvidia();
     gpu.memory.hostVisibleDeviceLocalMiB = 8192;
-    gpu.memory.hostImportAlignment = 0;
+    gpu.memory.hostImport = false;
     gpu.vendorId = 0x1002;
     const auto other = AgcDriver::DescribeProfileCapabilities(gpu, "", "linux", std::nullopt, std::nullopt);
     Check(other.at("rebar") == "yes" && other.at("host_import") == "unsupported" && other.at("gpu_vendor") == "amd", "a Resizable BAR AMD GPU without import was not described");
@@ -169,6 +169,29 @@ void RequirementsRejectOptions() {
     noImport["host_import"] = "unsupported";
     const auto fallback = AgcDriver::ResolveProfiles(noImport, profiles, NoEnvironment());
     Check(Strategy(fallback, "address_staging")->option == "default" && Setting(fallback, "APS5_NO_BDA_STAGING") == nullptr, "a GPU without host import kept the in-place option");
+}
+
+void DrawInputsResolveAsOneGroup() {
+    std::vector<AgcDriver::Profile> profiles{
+        AgcDriver::ParseProfile("[match]\ngpu_vendor = nvidia\n[settings]\nAPS5_NO_DRAW_INPUTS_IN_PLACE = 1\n", "nvidia.profile", false),
+        AgcDriver::ParseProfile("[strategies]\ndraw_inputs = in_place\n", "mine.profile", true),
+    };
+    const auto upper = AgcDriver::ResolveProfiles(Capabilities(), profiles, NoEnvironment());
+    Check(Setting(upper, "APS5_NO_DRAW_INPUTS_IN_PLACE") == nullptr && Setting(upper, "APS5_DRAW_INPUTS_IN_PLACE") != nullptr, "a user in-place choice did not replace a hardware copied setting");
+    Check(upper.dropped.size() == 1 && upper.dropped[0] == "APS5_NO_DRAW_INPUTS_IN_PLACE: dropped, 1 from nvidia.profile (hardware) conflicts in draw_inputs with APS5_DRAW_INPUTS_IN_PLACE from strategy draw_inputs=in_place from mine.profile (user)", "the replaced draw input setting was not reported");
+    Check(AgcDriver::FormatProfileReport(upper).find("\nAPS5_NO_DRAW_INPUTS_IN_PLACE: dropped, ") != std::string::npos, "the report does not list the dropped setting");
+    std::vector<AgcDriver::Profile> lower{
+        AgcDriver::ParseProfile("[strategies]\ndraw_inputs = in_place\n", "defaults.profile", false),
+        AgcDriver::ParseProfile("[match]\ngpu_vendor = nvidia\n[settings]\nAPS5_NO_DRAW_INPUTS_IN_PLACE = 1\n", "nvidia.profile", false),
+    };
+    const auto copied = AgcDriver::ResolveProfiles(Capabilities(), lower, NoEnvironment());
+    Check(Setting(copied, "APS5_DRAW_INPUTS_IN_PLACE") == nullptr && Setting(copied, "APS5_NO_DRAW_INPUTS_IN_PLACE") != nullptr, "a hardware copied setting did not replace a defaults in-place choice");
+    std::vector<AgcDriver::Profile> same{AgcDriver::ParseProfile("[strategies]\ndraw_inputs = in_place\n[settings]\nAPS5_NO_DRAW_INPUTS_IN_PLACE = 1\n", "defaults.profile", false)};
+    const auto direct = AgcDriver::ResolveProfiles(Capabilities(), same, NoEnvironment());
+    Check(Setting(direct, "APS5_DRAW_INPUTS_IN_PLACE") == nullptr && Setting(direct, "APS5_NO_DRAW_INPUTS_IN_PLACE") != nullptr, "a direct setting did not win over the strategy of the same file");
+    std::vector<AgcDriver::Profile> staging{AgcDriver::ParseProfile("[strategies]\naddress_staging = in_place\n", "defaults.profile", false)};
+    const auto together = AgcDriver::ResolveProfiles(Capabilities(), staging, NoEnvironment());
+    Check(Setting(together, "APS5_NO_BDA_STAGING") != nullptr && Setting(together, "APS5_NO_ATOMIC_STAGING") != nullptr && together.dropped.empty(), "variables of one option were dropped as conflicting");
 }
 
 void UserLayerWinsAndEnvironmentWinsOverAll() {
@@ -333,6 +356,7 @@ int main() {
     ConditionsAreEvaluated();
     LayersResolveInOrder();
     RequirementsRejectOptions();
+    DrawInputsResolveAsOneGroup();
     UserLayerWinsAndEnvironmentWinsOverAll();
     StrategiesAreWellFormed();
     ReportIsStable();

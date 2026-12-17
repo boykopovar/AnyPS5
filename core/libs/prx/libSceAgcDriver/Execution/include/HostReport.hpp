@@ -30,6 +30,7 @@ struct HostMemoryFacts {
     std::uint64_t hostVisibleDeviceLocalMiB = 0;
     std::uint64_t hostImportAlignment = 0;
     bool placedMaps = false;
+    bool hostImport = false;
 };
 
 struct HostGpuFacts {

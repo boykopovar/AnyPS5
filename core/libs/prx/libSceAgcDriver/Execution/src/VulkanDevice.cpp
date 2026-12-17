@@ -437,18 +437,7 @@ void require(bool condition, const char* reason) {
     if (!condition) throw std::runtime_error(std::string("Vulkan presentation: ") + reason);
 }
 
-void checkHostRequirements(const HostGpuQuery& query, bool printReport, bool profiles) {
-    HostGpuFacts gpu;
-    try {
-        gpu = CollectHostGpuFacts(query);
-    } catch (const std::exception& error) {
-        if (printReport) std::fprintf(stderr, "AnyPS5 host report: the GPU could not be queried: %s\n", error.what());
-        if (profiles && ParseProfilesSetting(std::getenv("ANYPS5_PROFILES"))) throw std::runtime_error(std::string("ANYPS5_PROFILES: the GPU could not be queried: ") + error.what());
-        return;
-    }
-    if (profiles) ApplyHostProfiles(gpu);
-    const bool lacking = !MissingRequirements(gpu).empty();
-    if (!printReport && !lacking) return;
+void reportHost(const HostGpuFacts& gpu, bool printReport, bool lacking) {
     auto facts = printReport ? CollectHostFacts(SystemHostSources()) : HostFacts{};
     if (!printReport) {
         try {
@@ -466,6 +455,20 @@ void checkHostRequirements(const HostGpuQuery& query, bool printReport, bool pro
         }
     }
     if (lacking) throw std::runtime_error(DescribeMissingRequirements(gpu, facts.redactions));
+}
+
+void checkHostRequirements(const HostGpuQuery& query, bool printReport, bool profiles) {
+    HostGpuFacts gpu;
+    try {
+        gpu = CollectHostGpuFacts(query);
+    } catch (const std::exception& error) {
+        if (printReport) std::fprintf(stderr, "AnyPS5 host report: the GPU could not be queried: %s\n", error.what());
+        if (profiles && ParseProfilesSetting(std::getenv("ANYPS5_PROFILES"))) throw std::runtime_error(std::string("ANYPS5_PROFILES: the GPU could not be queried: ") + error.what());
+        return;
+    }
+    const bool lacking = !MissingRequirements(gpu).empty();
+    if (printReport || lacking) reportHost(gpu, printReport, lacking);
+    if (profiles) ApplyHostProfiles(gpu);
 }
 
 bool CoreVulkanCapability(std::uint32_t capability) {
@@ -1947,6 +1950,7 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly) :
         hostQuery.extensions = availableExtensions;
         hostQuery.candidates = candidateList;
         hostQuery.requestedPresentMode = std::getenv("ANYPS5_PRESENT_MODE");
+        hostQuery.hostImportsAllowed = std::getenv("APS5_NO_HOST_IMPORT") == nullptr;
         checkHostRequirements(hostQuery, hostReport, !state->compileOnly);
     }
     if (driverId == VK_DRIVER_ID_NVIDIA_PROPRIETARY && hasExtension(VK_NV_SHADER_SM_BUILTINS_EXTENSION_NAME)) {
@@ -2219,7 +2223,7 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly) :
         state->InstanceFunction<PFN_vkGetPhysicalDeviceProperties2>("vkGetPhysicalDeviceProperties2")(selected, &properties);
     }
 #ifndef _WIN32
-    state->dmaBufImport = importsAllowed && driverProperties.driverID != VK_DRIVER_ID_NVIDIA_PROPRIETARY && hasExtension(VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME) && hasExtension(VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME);
+    state->dmaBufImport = importsAllowed && DmaBufImportUsable(driverProperties.driverID, hasExtension(VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME), hasExtension(VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME));
 #endif
 #ifdef _WIN32
     constexpr bool windows = true;

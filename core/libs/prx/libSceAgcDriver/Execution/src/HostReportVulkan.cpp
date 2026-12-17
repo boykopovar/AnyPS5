@@ -99,6 +99,7 @@ HostGpuFacts CollectHostGpuFacts(const HostGpuQuery& query) {
     }
     gpu.memory.hostVisibleDeviceLocalMiB = visible / (1024u * 1024u);
     gpu.memory.hostImportAlignment = hasHostImport ? static_cast<std::uint64_t>(hostImport.minImportedHostPointerAlignment) : 0;
+    gpu.memory.hostImport = query.hostImportsAllowed && (hasHostImport || DmaBufImportUsable(hasDriver ? driver.driverID : VK_DRIVER_ID_MAX_ENUM, has(VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME), has(VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME)));
 
     VkPhysicalDevice8BitStorageFeatures bytes{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_8BIT_STORAGE_FEATURES};
     VkPhysicalDeviceBufferDeviceAddressFeatures address{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES};

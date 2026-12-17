@@ -75,6 +75,7 @@ struct ProfileResolution {
     std::vector<ResolvedProfile> profiles;
     std::vector<ResolvedStrategy> strategies;
     std::vector<ResolvedSetting> settings;
+    std::vector<std::string> dropped;
 };
 
 struct ProfileEnvironment {
