@@ -699,7 +699,7 @@ struct LibreSslSession {
     std::int32_t references;
     std::int32_t padding;
     const void* cipher;
-    unsigned long cipherId;
+    std::uint64_t cipherId;
     void* ciphers;
     char* tlsextHostname;
     unsigned char* tlsextTick;

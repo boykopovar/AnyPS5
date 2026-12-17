@@ -1,11 +1,8 @@
 #include "prx/libSceLibreSsl/include/Api.hpp"
 #include <cstddef>
-#include <stdexcept>
-#include <string>
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
 #include <atomic>
-#include <cstring>
 
 static_assert(sizeof(LibreSslCertKey) == 24);
 static_assert(offsetof(LibreSslCertKey, privatekey) == 8);
