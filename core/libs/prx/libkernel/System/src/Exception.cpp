@@ -312,6 +312,7 @@ struct QueuedDelivery {
     GuestExceptionHandler handler;
     int signum;
     Pthread thread;
+    DWORD target;
     std::atomic<bool> taken{false};
     std::atomic<bool> waiting{false};
     std::atomic<bool> posted{false};
@@ -420,6 +421,11 @@ CodeKind CachedKind(DWORD64 base) {
         if (images.bases[index].load(std::memory_order_acquire) == base) return static_cast<CodeKind>(images.kinds[index].load(std::memory_order_acquire));
     }
     return CodeKind::Unknown;
+}
+
+std::atomic<DWORD64>& UnclassifiedFaultImage() {
+    static std::atomic<DWORD64> image{0};
+    return image;
 }
 
 DWORD64 ExecutableBase() {
@@ -580,6 +586,8 @@ bool GuestReturn(CONTEXT context, DWORD64& at, DWORD64& unknown) {
 constexpr DWORD ReservedThread = 0xffffffffu;
 constexpr DWORD64 ReturnBreakBits = 0xf0003ull;
 
+constexpr DWORD64 FaultReturn = 0;
+
 struct ReturnBreak {
     std::atomic<DWORD> thread{0};
     std::atomic<DWORD64> at{0};
@@ -646,6 +654,13 @@ QueuedDelivery* ClaimReturnBreak(ReturnBreak& entry, QueuedDelivery* queued) {
     return queued;
 }
 
+QueuedDelivery* ClaimOwnReturn(ReturnBreak& entry, DWORD self) {
+    auto* queued = ClaimReturnBreak(entry, entry.queued.load(std::memory_order_acquire));
+    if (queued == nullptr || queued->target == self) return queued;
+    ReleaseQueued(queued);
+    return nullptr;
+}
+
 [[noreturn]] void ReturnBreakEntry(Delivery* stored) {
     CONTEXT context = stored->context;
     const auto handler = stored->handler;
@@ -670,7 +685,7 @@ LONG CALLBACK ReturnBreakHandler(EXCEPTION_POINTERS* info) {
     QueuedDelivery* queued = nullptr;
     for (auto& entry : ReturnBreaks()) {
         if (entry.thread.load(std::memory_order_acquire) != self || entry.at.load(std::memory_order_acquire) != at) continue;
-        queued = ClaimReturnBreak(entry, entry.queued.load(std::memory_order_acquire));
+        queued = ClaimOwnReturn(entry, self);
         if (queued != nullptr) break;
     }
     if (queued == nullptr && !ArmedOnThread(self, at)) return EXCEPTION_CONTINUE_SEARCH;
@@ -691,9 +706,11 @@ LONG CALLBACK ReturnBreakHandler(EXCEPTION_POINTERS* info) {
     return EXCEPTION_CONTINUE_EXECUTION;
 }
 
+LONG CALLBACK FaultReturnHandler(EXCEPTION_POINTERS* info);
+
 bool InstallReturnBreaks() {
     static const bool installed = [] {
-        const bool added = AddVectoredExceptionHandler(1, ReturnBreakHandler) != nullptr;
+        const bool added = AddVectoredExceptionHandler(1, ReturnBreakHandler) != nullptr && AddVectoredContinueHandler(1, FaultReturnHandler) != nullptr;
         ReturnBreaksInstalled().store(added, std::memory_order_release);
         return added;
     }();
@@ -719,17 +736,20 @@ struct ReturnArm {
 
 void RetireReturnBreak(HANDLE native, ReturnArm& arm, bool suspended) {
     if (auto* queued = ClaimReturnBreak(*arm.entry, arm.queued)) {
-        if (suspended && !Exited(native)) static_cast<void>(SetReturnBreak(native, arm.at, false));
+        if (arm.at != FaultReturn && suspended && !Exited(native)) static_cast<void>(SetReturnBreak(native, arm.at, false));
         ReleaseQueued(queued);
     }
     arm.entry->thread.store(0, std::memory_order_release);
     arm = {};
 }
 
-void ArmReturnBreak(HANDLE native, const CONTEXT& context, QueuedDelivery* queued, ReturnArm& arm, DWORD64& unknown) {
+void ArmReturnBreak(HANDLE native, const CONTEXT& context, QueuedDelivery* queued, ReturnArm& arm, DWORD64& unknown, bool faulting) {
     if (!ReturnBreaksInstalled().load(std::memory_order_acquire) || queued == nullptr) return;
-    DWORD64 at = 0;
-    if (!GuestReturn(context, at, unknown)) return;
+    DWORD64 at = FaultReturn;
+    if (faulting || !GuestReturn(context, at, unknown)) {
+        if (arm.entry != nullptr) return;
+        at = FaultReturn;
+    }
     if (arm.entry != nullptr && arm.at == at) return;
     if (arm.entry != nullptr) {
         RetireReturnBreak(native, arm, true);
@@ -742,8 +762,8 @@ void ArmReturnBreak(HANDLE native, const CONTEXT& context, QueuedDelivery* queue
         entry.queued.store(queued, std::memory_order_release);
         queued->references.fetch_add(1, std::memory_order_relaxed);
         entry.thread.store(thread, std::memory_order_release);
-        NoteArmedBreak(thread, at);
-        if (!SetReturnBreak(native, at, true)) {
+        if (at != FaultReturn) NoteArmedBreak(thread, at);
+        if (at != FaultReturn && !SetReturnBreak(native, at, true)) {
             ReleaseQueued(ClaimReturnBreak(entry, queued));
             entry.thread.store(0, std::memory_order_release);
             return;
@@ -763,8 +783,9 @@ void DisarmReturnBreak(HANDLE native, ReturnArm& arm) {
 
 Attempt TryDeliver(Pthread thread, HANDLE native, GuestExceptionHandler handler, int signum, QueuedDelivery*& queued, ReturnArm* arm = nullptr) {
     alignas(16) Delivery delivery{handler, signum, {}, {}, SaveVectors ? 1u : 0u};
-    if (queued == nullptr) queued = new QueuedDelivery{handler, signum, thread};
+    if (queued == nullptr) queued = new QueuedDelivery{handler, signum, thread, GetThreadId(native)};
     *UnwindGuard() = nullptr;
+    if (const DWORD64 image = UnclassifiedFaultImage().exchange(0, std::memory_order_acq_rel); image != 0) static_cast<void>(ClassifyImage(image));
     const auto contextDeadline = std::chrono::steady_clock::now() + RetryLimit;
     for (;;) {
         std::unique_lock exclusive(SuspensionLock());
@@ -802,6 +823,8 @@ Attempt TryDeliver(Pthread thread, HANDLE native, GuestExceptionHandler handler,
         DWORD64 image = 0;
         const auto running = restoring ? CodeKind::Host : RunningCode(delivery.context.Rip, image);
         if (running == CodeKind::Guest && (replaced || (arm != nullptr && arm->entry != nullptr && delivery.context.Rip == arm->at) || ArmedOnThread(GetThreadId(native), delivery.context.Rip))) {
+            DWORD64 unknown = 0;
+            if (arm != nullptr && replaced) ArmReturnBreak(native, delivery.context, queued, *arm, unknown, true);
             ResumeThread(native);
             return Attempt::Host;
         }
@@ -819,7 +842,7 @@ Attempt TryDeliver(Pthread thread, HANDLE native, GuestExceptionHandler handler,
             if (postAfterResume) queued->references.fetch_add(1, std::memory_order_acq_rel);
         }
         DWORD64 unknown = 0;
-        if (arm != nullptr && running == CodeKind::Host && !restoring) ArmReturnBreak(native, delivery.context, queued, *arm, unknown);
+        if (arm != nullptr && running == CodeKind::Host) ArmReturnBreak(native, delivery.context, queued, *arm, unknown, restoring);
         ResumeThread(native);
         exclusive.unlock();
         if (postAfterResume) TimedWait::QueueForDeliveryDrain(GetThreadId(native), &thread->_finished, &DeferredWaitingEntry, queued);
@@ -892,7 +915,7 @@ private:
             }
             sweep = std::move(kept);
             if (sweep.empty()) continue;
-            const bool armed = std::all_of(sweep.begin(), sweep.end(), [](const PendingRaise& raise) { return raise.arm.entry != nullptr; });
+            const bool armed = std::all_of(sweep.begin(), sweep.end(), [](const PendingRaise& raise) { return raise.arm.entry != nullptr && raise.arm.at != FaultReturn; });
             if (!armed && ++idleSweeps < 64) SwitchToThread();
             else Sleep(1);
         }
@@ -943,7 +966,8 @@ bool RaiseOn(const std::shared_ptr<PthreadPrivate>& thread, GuestExceptionHandle
     const auto retryDeadline = std::chrono::steady_clock::now() + RetryLimit;
     static_cast<void>(InstallReturnBreaks());
     static_cast<void>(RestoringContext(0));
-    static_cast<void>(ExecutableBase());
+    static_cast<void>(ClassifyImage(ExecutableBase()));
+    static_cast<void>(UnclassifiedFaultImage());
     static_cast<void>(Images());
     RaiseAttempts raise(native);
     for (;;) {
@@ -973,6 +997,7 @@ constexpr int MxcsrMaskShift = 7;
 
 struct PendingFault {
     GuestExceptionHandler handler;
+    bool raised;
     bool siginfo;
     int signum;
     std::int32_t code;
@@ -1061,6 +1086,13 @@ bool GuestCode(DWORD64 rip) {
     return !relinked && info.AllocationBase == GetModuleHandleW(nullptr);
 }
 
+void EnterPendingFault(PendingFault& pending, CONTEXT& context) {
+    std::memcpy(&pending.context, &context, sizeof(CONTEXT));
+    pending.context.ContextFlags = CONTEXT_FULL | CONTEXT_SEGMENTS;
+    context.Rsp = (context.Rsp - RedZone) & ~static_cast<DWORD64>(15);
+    context.Rip = reinterpret_cast<DWORD64>(&Aps5FaultEntryStub);
+}
+
 bool DeliverHostFault(void* exceptionPointers) noexcept {
     auto& info = *static_cast<EXCEPTION_POINTERS*>(exceptionPointers);
     auto& context = *info.ContextRecord;
@@ -1072,15 +1104,43 @@ bool DeliverHostFault(void* exceptionPointers) noexcept {
     auto& pending = pendingFault;
     if (pending.handler != nullptr || pending.siginfo) return false;
     pending.handler = handler;
+    pending.raised = false;
     pending.siginfo = siginfo;
     pending.signum = fault.signum;
     pending.code = siginfo && fault.signum == SignalSegmentation && fault.trap.number == TrapPage ? SegvCode(fault.trap.address) : 0;
     pending.trap = fault.trap;
-    std::memcpy(&pending.context, &context, sizeof(CONTEXT));
-    pending.context.ContextFlags = CONTEXT_FULL | CONTEXT_SEGMENTS;
-    context.Rsp = (context.Rsp - RedZone) & ~static_cast<DWORD64>(15);
-    context.Rip = reinterpret_cast<DWORD64>(&Aps5FaultEntryStub);
+    EnterPendingFault(pending, context);
     return true;
+}
+
+LONG CALLBACK FaultReturnHandler(EXCEPTION_POINTERS* info) {
+    constexpr DWORD TrapFlag = 0x100u;
+    auto& context = *info->ContextRecord;
+    const DWORD self = GetCurrentThreadId();
+    for (auto& entry : ReturnBreaks()) {
+        if (entry.thread.load(std::memory_order_acquire) != self || entry.at.load(std::memory_order_acquire) != FaultReturn) continue;
+        if ((context.EFlags & TrapFlag) != 0) break;
+        const DWORD64 image = ImageBase(context.Rip);
+        const auto kind = CachedKind(image);
+        if (kind == CodeKind::Unknown) UnclassifiedFaultImage().store(image, std::memory_order_release);
+        if (kind != CodeKind::Guest) break;
+        auto& pending = pendingFault;
+        if (pending.handler != nullptr || pending.siginfo) break;
+        auto* queued = ClaimOwnReturn(entry, self);
+        if (queued == nullptr) continue;
+        const bool claimed = !queued->taken.exchange(true, std::memory_order_acq_rel);
+        if (claimed) {
+            pending.handler = queued->handler;
+            pending.raised = true;
+            pending.signum = queued->signum;
+            pending.code = 0;
+            pending.trap = {};
+            EnterPendingFault(pending, context);
+        }
+        ReleaseQueued(queued);
+        if (claimed) break;
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
 }
 
 [[noreturn]] void FaultEntry(const void* vectors) {
@@ -1088,7 +1148,8 @@ bool DeliverHostFault(void* exceptionPointers) noexcept {
     pendingFault.handler = nullptr;
     pendingFault.siginfo = false;
     CONTEXT context = pending.context;
-    Deliver(pending.handler, pending.signum, context, pending.trap, pending.siginfo, pending.code);
+    if (pending.raised) DeliverRaise(pending.handler, pending.signum, context);
+    else Deliver(pending.handler, pending.signum, context, pending.trap, pending.siginfo, pending.code);
     Aps5RedirectedExit(&context, SaveVectors ? vectors : nullptr, RtlRestoreContext);
 }
 
