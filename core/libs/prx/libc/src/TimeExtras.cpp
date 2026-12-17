@@ -25,18 +25,26 @@ struct ErrnoGuard {
 template <typename T>
 bool CopyIn(const void* source, T& out) {
     if (source == nullptr) return false;
+#ifdef __linux__
+    return GuestCopyIn_nid_no_patch(&out, source, sizeof(T));
+#else
     const ErrnoGuard savedErrno;
     GuestArena::GuestArenaPrepareHostRead_nid_no_patch(source, sizeof(T));
     return GuestReadable_nid_no_patch(source, sizeof(T)) &&
         GuestCopyIn_nid_no_patch(&out, source, sizeof(T));
+#endif
 }
 
 bool CopyOutBytes(void* destination, const void* source, std::size_t size) {
     if (destination == nullptr) return false;
+#ifdef __linux__
+    return GuestCopyOut_nid_no_patch(destination, source, size);
+#else
     const ErrnoGuard savedErrno;
     GuestArena::HostWrite write(destination, size);
     return write.Open() && GuestWritable_nid_no_patch(destination, size) &&
         GuestCopyOut_nid_no_patch(destination, source, size);
+#endif
 }
 
 template <typename T>
