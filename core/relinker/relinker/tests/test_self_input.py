@@ -96,6 +96,11 @@ def main():
                 for path in converted:
                     path.unlink()
 
+        library.unlink()
+        (library.parent / "provider").write_bytes(module)
+        run(work, relinker, source.name, target)
+        assert any(path.name == "provider.guest.prx" for path in target.parent.rglob("*"))
+
 
 if __name__ == "__main__":
     main()
