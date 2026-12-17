@@ -4,6 +4,7 @@
 #include "prx/libc/include/Api.hpp"
 #include "SceTypes.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
@@ -21,6 +22,7 @@ namespace {
 constexpr std::size_t RunBytes = 0x200000;
 constexpr std::size_t TailBytes = 0x10000;
 constexpr std::size_t TransferBytes = RunBytes - TailBytes;
+constexpr auto FileStep = static_cast<std::int64_t>(TransferBytes);
 constexpr int ReadWrite = 3;
 constexpr int Rounds = 25;
 constexpr const char* FileName = "guest-file-transfer-remap.bin";
@@ -30,7 +32,7 @@ enum class Change { None, UnmapTail, MapTailAgain, UnmapTailOfSharedView };
 struct Transfer {
     const char* name;
     bool stores;
-    std::function<std::int64_t(std::uint8_t*)> run;
+    std::function<std::int64_t(std::uint8_t*, std::int64_t)> run;
 };
 
 void Require(bool condition, const std::string& message) {
@@ -47,24 +49,39 @@ void Unmap(std::uint8_t* address, std::size_t bytes) {
     Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(address), bytes) == 0, "sceKernelMunmap failed");
 }
 
-int CheckTransfer(const Transfer& transfer, Change change, const std::vector<std::uint8_t>& pattern) {
+bool FileHolds(int descriptor, int copies, const std::vector<std::uint8_t>& pattern) {
+    std::vector<std::uint8_t> contents(TransferBytes);
+    for (int copy = 0; copy < copies; ++copy) {
+        std::fill(contents.begin(), contents.end(), std::uint8_t{0});
+        if (sceKernelPread(descriptor, contents.data(), contents.size(), copy * FileStep) != FileStep || contents != pattern) return false;
+    }
+    return true;
+}
+
+int CheckTransfer(const Transfer& transfer, Change change, int descriptor, const std::vector<std::uint8_t>& pattern) {
     int failures = 0;
     for (int round = 0; round < Rounds; ++round) {
         std::int64_t physical = 0;
         Require(sceKernelAllocateDirectMemory(0, 0x300000000, RunBytes, RunBytes, 0, &physical) == 0, "sceKernelAllocateDirectMemory failed");
         auto* const other = change == Change::UnmapTailOfSharedView ? Map(physical, RunBytes) : nullptr;
         auto* const run = Map(physical, RunBytes);
-        if (transfer.stores) std::memset(run, 0, TransferBytes);
-        else std::memcpy(run, pattern.data(), TransferBytes);
+        if (!transfer.stores) {
+            std::memcpy(run, pattern.data(), TransferBytes);
+            Require(sceKernelFtruncate(descriptor, 0) == 0, "cannot empty the file");
+        }
         std::atomic<bool> started{false};
         std::atomic<bool> changed{false};
         bool failed = false;
+        int written = 0;
         std::thread worker([&] {
             bool last = false;
             do {
                 last = changed.load();
+                if (transfer.stores) std::memset(run, 0, TransferBytes);
                 started.store(true);
-                if (transfer.run(run) != static_cast<std::int64_t>(TransferBytes)) failed = true;
+                if (transfer.run(run, transfer.stores ? 0 : written * FileStep) != FileStep) failed = true;
+                if (!transfer.stores) ++written;
+                else if (std::memcmp(run, pattern.data(), TransferBytes) != 0) failed = true;
             } while (!last);
         });
         while (!started.load()) std::this_thread::yield();
@@ -73,7 +90,7 @@ int CheckTransfer(const Transfer& transfer, Change change, const std::vector<std
         else if (change != Change::None) Unmap(run + RunBytes - TailBytes, TailBytes);
         changed.store(true);
         worker.join();
-        if (failed || std::memcmp(run, pattern.data(), TransferBytes) != 0) ++failures;
+        if (failed || !FileHolds(descriptor, written, pattern)) ++failures;
         const bool tailUnmapped = change == Change::UnmapTail || change == Change::UnmapTailOfSharedView;
         Unmap(run, tailUnmapped ? RunBytes - TailBytes : RunBytes);
         if (alias != nullptr) Unmap(alias, TailBytes);
@@ -83,39 +100,33 @@ int CheckTransfer(const Transfer& transfer, Change change, const std::vector<std
     return failures;
 }
 
-std::vector<std::uint8_t> FileContents(int descriptor) {
-    std::vector<std::uint8_t> contents(TransferBytes);
-    Require(sceKernelPread(descriptor, contents.data(), contents.size(), 0) == static_cast<std::int64_t>(contents.size()), "cannot read the file back");
-    return contents;
-}
-
 int Run() {
     std::vector<std::uint8_t> pattern(TransferBytes);
     for (std::size_t i = 0; i < pattern.size(); ++i) pattern[i] = static_cast<std::uint8_t>(1 + (i * 7 + (i >> 12)) % 250);
     const int descriptor = sceKernelOpen(FileName, SCE_KERNEL_O_RDWR | SCE_KERNEL_O_CREAT | SCE_KERNEL_O_TRUNC, 0666);
     Require(descriptor >= 0, "cannot create the file");
-    Require(sceKernelPwrite(descriptor, pattern.data(), pattern.size(), 0) == static_cast<std::int64_t>(pattern.size()), "cannot fill the file");
-    const std::vector<std::uint8_t> zeros(TransferBytes);
+    Require(sceKernelPwrite(descriptor, pattern.data(), pattern.size(), 0) == FileStep, "cannot fill the file");
     auto* const stream = fopen_nid_postfix(FileName, "r+b");
     Require(stream != nullptr, "cannot open the file as a stream");
 
     const Transfer transfers[] = {
-        {"sceKernelPread", true, [&](std::uint8_t* at) { return sceKernelPread(descriptor, at, TransferBytes, 0); }},
-        {"sceKernelRead", true, [&](std::uint8_t* at) { sceKernelLseek(descriptor, 0, 0); return sceKernelRead(descriptor, at, TransferBytes); }},
-        {"sceKernelReadv", true, [&](std::uint8_t* at) {
+        {"sceKernelPread", true, [&](std::uint8_t* at, std::int64_t offset) { return sceKernelPread(descriptor, at, TransferBytes, offset); }},
+        {"sceKernelRead", true, [&](std::uint8_t* at, std::int64_t offset) { sceKernelLseek(descriptor, offset, 0); return sceKernelRead(descriptor, at, TransferBytes); }},
+        {"sceKernelReadv", true, [&](std::uint8_t* at, std::int64_t offset) {
             const KernelIovec vectors[] = {{at, TransferBytes / 2}, {at + TransferBytes / 2, TransferBytes / 2}};
-            sceKernelLseek(descriptor, 0, 0);
+            sceKernelLseek(descriptor, offset, 0);
             return sceKernelReadv(descriptor, vectors, 2);
         }},
-        {"fread", true, [&](std::uint8_t* at) {
-            fseek_nid_postfix(stream, 0, 0);
+        {"fread", true, [&](std::uint8_t* at, std::int64_t offset) {
+            fseek_nid_postfix(stream, offset, 0);
             return static_cast<std::int64_t>(fread_nid_postfix(at, 1, TransferBytes, stream));
         }},
-        {"sceKernelPwrite", false, [&](std::uint8_t* at) { return sceKernelPwrite(descriptor, at, TransferBytes, 0); }},
-        {"sceKernelWrite", false, [&](std::uint8_t* at) { sceKernelLseek(descriptor, 0, 0); return sceKernelWrite(descriptor, at, TransferBytes); }},
-        {"fwrite", false, [&](std::uint8_t* at) {
-            fseek_nid_postfix(stream, 0, 0);
-            return static_cast<std::int64_t>(fwrite_nid_postfix(at, 1, TransferBytes, stream));
+        {"sceKernelPwrite", false, [&](std::uint8_t* at, std::int64_t offset) { return sceKernelPwrite(descriptor, at, TransferBytes, offset); }},
+        {"sceKernelWrite", false, [&](std::uint8_t* at, std::int64_t offset) { sceKernelLseek(descriptor, offset, 0); return sceKernelWrite(descriptor, at, TransferBytes); }},
+        {"fwrite", false, [&](std::uint8_t* at, std::int64_t offset) {
+            fseek_nid_postfix(stream, offset, 0);
+            const auto count = fwrite_nid_postfix(at, 1, TransferBytes, stream);
+            return fflush_nid_postfix(stream) == 0 ? static_cast<std::int64_t>(count) : -1;
         }},
     };
     const std::pair<Change, const char*> changes[] = {
@@ -127,16 +138,12 @@ int Run() {
     int failed = 0;
     for (const auto& [change, text] : changes) {
         for (const auto& transfer : transfers) {
-            if (!transfer.stores) {
-                Require(sceKernelPwrite(descriptor, zeros.data(), zeros.size(), 0) == static_cast<std::int64_t>(zeros.size()), "cannot clear the file");
-            }
-            const int failures = CheckTransfer(transfer, change, pattern);
-            Require(fflush_nid_postfix(stream) == 0, "cannot flush the stream");
-            const bool written = FileContents(descriptor) == pattern;
-            if (failures == 0 && written) continue;
-            std::fprintf(stderr, "%s with %s: %d of %d rounds failed%s\n", transfer.name, text, failures, Rounds, written ? "" : ", the file is damaged");
+            const int failures = CheckTransfer(transfer, change, descriptor, pattern);
+            Require(sceKernelFtruncate(descriptor, 0) == 0, "cannot empty the file");
+            Require(sceKernelPwrite(descriptor, pattern.data(), pattern.size(), 0) == FileStep, "cannot restore the file");
+            if (failures == 0) continue;
+            std::fprintf(stderr, "%s with %s: %d of %d rounds failed\n", transfer.name, text, failures, Rounds);
             ++failed;
-            Require(sceKernelPwrite(descriptor, pattern.data(), pattern.size(), 0) == static_cast<std::int64_t>(pattern.size()), "cannot restore the file");
         }
     }
     fclose_nid_postfix(stream);
