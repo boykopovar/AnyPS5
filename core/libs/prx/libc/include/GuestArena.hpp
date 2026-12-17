@@ -156,7 +156,6 @@ public:
     MapperAccess& operator=(const MapperAccess&) = delete;
 };
 
-#ifdef _WIN32
 class KernelWrite {
 public:
     KernelWrite(void* pointer, std::size_t bytes) : quiet(bytes != 0 && GuestWriteWatch::GuestWriteWatchBeginQuietWrite_nid_no_patch()) {
@@ -173,6 +172,7 @@ private:
     std::optional<HostWrite> full;
 };
 
+#ifdef _WIN32
 class HostImportAccess {
 public:
     HostImportAccess(void* pointer, std::size_t bytes) : pointer(pointer), bytes(bytes), open(GuestArenaBeginHostImport_nid_no_patch(pointer, bytes)) {}

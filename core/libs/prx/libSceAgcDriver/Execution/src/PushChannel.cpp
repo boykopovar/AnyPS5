@@ -126,13 +126,7 @@ bool GuestPushPages::Armed(std::uint64_t address, std::size_t bytes) {
 }
 
 bool GuestPushPages::Watched(std::uint64_t address, std::size_t bytes) {
-#ifdef _WIN32
     return GuestMemory::Watched(address, bytes);
-#else
-    static_cast<void>(address);
-    static_cast<void>(bytes);
-    return false;
-#endif
 }
 
 PushSubscription::PushSubscription() : regions(new std::atomic<PushRegion*>[Regions]), dirtyRegions(new std::atomic<std::uint64_t>[Regions / 64u]) {
