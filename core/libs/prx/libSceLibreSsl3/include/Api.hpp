@@ -238,8 +238,10 @@ extern "C" {
 
 void APS5_VABI ASN1_INTEGER_free_nid_postfix(Asn1String* integer);
 void APS5_VABI ASN1_OBJECT_free_nid_postfix(Asn1Object_nid_no_patch* object);
+unsigned char* APS5_VABI ASN1_STRING_data_nid_disambig1_nid_postfix(const Asn1String* string);
 const unsigned char* APS5_VABI ASN1_STRING_get0_data_nid_postfix(const Asn1String* string);
 int APS5_VABI ASN1_STRING_length_nid_disambig1_nid_postfix(const Asn1String* string);
+int APS5_VABI ASN1_STRING_to_UTF8_nid_disambig1_nid_postfix(unsigned char** output, Asn1String* value);
 int APS5_VABI ASN1_STRING_type_nid_disambig1_nid_postfix(const Asn1String* string);
 int APS5_VABI BIO_up_ref_nid_postfix(LibreSsl::Bio* bio);
 int APS5_VABI AES_wrap_key_nid_postfix(AesKey* key, const unsigned char* iv, unsigned char* out, const unsigned char* in, std::uint32_t inlen);
@@ -346,6 +348,8 @@ int APS5_VABI SSL_CTX_set_max_proto_version_nid_postfix(LibreSsl3SslCtx* context
 int APS5_VABI SSL_CTX_set_min_proto_version_nid_postfix(LibreSsl3SslCtx* context, std::uint16_t version);
 int APS5_VABI SSL_CTX_up_ref_nid_postfix(LibreSslCtx* ctx);
 int APS5_VABI SSL_SESSION_up_ref_nid_postfix(LibreSsl3SslSession* session);
+void APS5_VABI SSL_SESSION_free_nid_disambig1_nid_postfix(LibreSsl3SslSession* session);
+int APS5_VABI SSL_set_session_nid_disambig1_nid_postfix(LibreSslSsl* ssl, LibreSsl3SslSession* session);
 std::size_t APS5_VABI SSL_get_client_random_nid_postfix(const LibreSsl3Ssl* ssl, unsigned char* out, std::size_t maxOut);
 int APS5_VABI SSL_up_ref_nid_postfix(LibreSslSsl* ssl);
 int APS5_VABI X509_PUBKEY_get0_param_nid_postfix(void** publicKeyAlgorithm, const unsigned char** publicKey, int* publicKeyLength, void** algorithm, const void* pub);
@@ -442,6 +446,7 @@ int APS5_VABI i2d_SSL_SESSION_nid_postfix(LibreSsl3SslSession* session, unsigned
 int APS5_VABI i2d_X509_nid_postfix(const LibreSsl3Certificate* certificate, unsigned char** output);
 void APS5_VABI sk_free_nid_postfix(LibreSslStack* stack);
 LibreSslStack* APS5_VABI sk_new_nid_postfix(StackCompare compare);
+void* APS5_VABI sk_pop_nid_disambig1_nid_postfix(LibreSslStack* stack);
 int APS5_VABI sk_push_nid_postfix(LibreSslStack* stack, void* element);
 std::int64_t APS5_VABI tls_read_nid_postfix(TlsContext* context, void* buffer, std::size_t length);
 std::int64_t APS5_VABI tls_write_nid_postfix(TlsContext* context, const void* buffer, std::size_t length);

@@ -71,6 +71,7 @@ public:
     ~Driver();
     void Shutdown();
     void WaitIdle();
+    void WaitForVideoOutReopen(std::uint32_t handle, std::uint64_t address, std::size_t bytes);
     std::uint64_t DispatchesAdoptedAhead() const;
     std::uint64_t DispatchesRejectedAhead() const;
     void SetAheadAdoptHook(void (*hook)());
@@ -280,7 +281,8 @@ private:
     static std::uint64_t drawIdentityKey(const QueueState& queue, const ShaderRegistry& registry);
     static bool drawRelocationEnabled();
     static void patchForwardedWord(ShaderRecompiler::RecompileResult& result, std::uint32_t slot, std::uint32_t value);
-    void learnPendingRelocation();
+    void learnPendingRelocation(std::uint64_t key);
+    void learnPendingRelocation(const DrawRelocationPending& pending);
     void relocateDrawEntry(const QueueState& queue, std::uint64_t alias, std::shared_ptr<DrawEntry>& entry, std::shared_ptr<const DrawDecode>& decode, std::vector<DrawUserPatch>& patches);
     void reportDrawRelocation();
     static bool sameVertexInfo(const ShaderRecompiler::ShaderVertexStageInfo& a, const ShaderRecompiler::ShaderVertexStageInfo& b);
@@ -495,6 +497,7 @@ private:
     void deliverGuestEopInterrupt(std::uint32_t queue, std::uint32_t context);
     static std::optional<std::uint32_t> releaseInterrupt(std::span<const std::uint32_t> packet, std::uint32_t opcode, bool carriesFlip);
     void markCompleted(std::uint64_t serial);
+    void waitVulkanIdle();
     static const std::atomic<std::uint64_t>*& workerQueued();
     static std::atomic<std::uint64_t>*& workerPacket();
     void reapCompletionLabels();
@@ -573,7 +576,7 @@ private:
     std::list<std::uint64_t> drawOrder;
     std::unordered_map<std::uint64_t, std::shared_ptr<const DrawRelocation>> drawRelocations;
     std::unordered_map<std::uint64_t, std::uint64_t> drawAliases;
-    DrawRelocationPending drawRelocationPending;
+    std::unordered_map<std::uint64_t, DrawRelocationPending> drawRelocationsPending;
     std::unordered_map<std::uint64_t, DrawRelocationTrial> drawRelocationTrials;
     DrawRelocationCounters drawRelocationCounters;
     AgcDriver::Mutex drawCacheMutex;
@@ -600,6 +603,12 @@ private:
     std::map<std::uint32_t, EopFlip> eopFlips;
     std::set<std::pair<std::uint32_t, std::uint32_t>> renderingWaitTargets;
     std::uint32_t nextEopToken = EopFlipTokenBase;
+    struct ReopenExemption {
+        std::uint32_t flipHandle = 0;
+        std::uint64_t address = 0;
+        std::size_t bytes = 0;
+    };
+    std::map<std::uint64_t, ReopenExemption> reopenExemptions;
     DevicePointer device;
 
     AgcDriver::Mutex labelStoresMutex;
