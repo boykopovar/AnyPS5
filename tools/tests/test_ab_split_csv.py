@@ -1,6 +1,7 @@
 import csv
 import io
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -181,6 +182,20 @@ class AbCsvTests(unittest.TestCase):
             expected = ab_split_csv.render(ab_split.split(log()), spreadsheet_safe=True)
             self.assertEqual(completed.stdout.decode("utf-8"), expected)
             self.assertIn('"[ab] in-run A/B:', expected)
+
+    def test_closed_output_pipe_keeps_the_exit_status_without_a_traceback(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "capture.txt"
+            path.write_text("".join(log()), encoding="utf-8")
+            read_fd, write_fd = os.pipe()
+            os.close(read_fd)
+            try:
+                completed = subprocess.run([sys.executable, str(Path(ab_split_csv.__file__)), str(path)],
+                                           stdout=write_fd, stderr=subprocess.PIPE)
+            finally:
+                os.close(write_fd)
+            self.assertEqual(completed.returncode, 0, completed.stderr)
+            self.assertEqual(completed.stderr, b"")
 
 
 if __name__ == "__main__":
