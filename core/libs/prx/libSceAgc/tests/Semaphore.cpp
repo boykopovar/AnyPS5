@@ -16,6 +16,7 @@
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -69,6 +70,21 @@ void expectFailure(TAction action) {
     throw std::runtime_error("expected an exception");
 }
 
+template <typename TAction>
+void expectFault(const char* function, TAction action) {
+    constexpr const char* suffix = " called with an input the console module faults on";
+    try {
+        action();
+    } catch (const std::runtime_error& error) {
+        const char* message = error.what();
+        const std::size_t functionLength = std::strlen(function);
+        check(std::strncmp(message, function, functionLength) == 0
+            && std::strncmp(message + functionLength, suffix, std::strlen(suffix)) == 0, "exception was not a console fault");
+        return;
+    }
+    throw std::runtime_error("expected a console-fault exception");
+}
+
 std::uint8_t* memory() {
     return storage.get() + blockBytes;
 }
@@ -95,7 +111,8 @@ void testUnregistered() {
 
 void testRegistrationRejections() {
     const auto before = snapshot();
-    expectFailure([] { sceAgcSetAmmSemaphoreMemory(nullptr, memoryBytes); });
+    expectFault("sceAgcSetAmmSemaphoreMemory", [] { sceAgcSetAmmSemaphoreMemory(nullptr, memoryBytes); });
+    expectFault("sceAgcSetSemaphoreMemory", [] { sceAgcSetSemaphoreMemory(nullptr, memoryBytes); });
     check(sceAgcSetAmmSemaphoreMemory(memory() + 1, memoryBytes) == InvalidAlignment, "unaligned memory was not rejected");
     check(sceAgcSetAmmSemaphoreMemory(memory() + labelBytes, blockBytes) == InvalidAlignment, "memory aligned only to a label was not rejected");
     check(sceAgcSetAmmSemaphoreMemory(memory(), blockBytes - 1u) == InvalidAlignment, "an unaligned size was not rejected");
@@ -105,7 +122,7 @@ void testRegistrationRejections() {
     check(sceAgcSetSemaphoreMemory(memory() + 1, 0x40000000u + blockBytes) == OutOfRange, "the size limit was not checked before the memory alignment");
     check(sceAgcSetSemaphoreMemory(memory(), blockBytes - 1u) == InvalidAlignment, "the size alignment was not checked first");
     check(sceAgcSetAmmSemaphoreMemory(nullptr, 0) == 0, "an empty registration was rejected");
-    expectFailure([] {
+    expectFault("sceAgcSetAmmSemaphoreMemory", [] {
         const auto top = std::numeric_limits<std::uintptr_t>::max() & ~static_cast<std::uintptr_t>(blockBytes - 1u);
         sceAgcSetAmmSemaphoreMemory(reinterpret_cast<void*>(top), memoryBytes);
     });

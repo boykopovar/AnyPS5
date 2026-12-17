@@ -37,8 +37,8 @@ int registerSemaphoreMemory(void* memory, std::uint64_t sizeInBytes, bool limite
     if (limited && sizeInBytes > semaphoreMemoryLimit) return GRAPHICS5_ERROR_OUT_OF_RANGE;
     if (!aligned(address)) return GRAPHICS5_ERROR_INVALID_ALIGNMENT;
     if (sizeInBytes != 0) {
-        Agc::Command::Require(memory != nullptr, name, "null semaphore memory with a non-zero size");
-        Agc::Command::Require(sizeInBytes - 1u <= std::numeric_limits<std::uintptr_t>::max() - address, name, "semaphore memory wraps the address space");
+        if (memory == nullptr) GuestFault_nid_no_patch(name);
+        if (sizeInBytes - 1u > std::numeric_limits<std::uintptr_t>::max() - address) GuestFault_nid_no_patch(name);
         std::memset(memory, 0, sizeInBytes);
     }
     semaphoreMemory = static_cast<std::uint8_t*>(memory);
