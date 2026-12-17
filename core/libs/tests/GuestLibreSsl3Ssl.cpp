@@ -824,6 +824,7 @@ void CheckSessionOwnership() {
     LibreSsl3Ssl ssl3{};
     Require(SSL_get1_session_nid_disambig1_nid_postfix(&ssl3) == nullptr, "SSL_get1_session returns null without a session");
     Require(SSL_get_peer_certificate_nid_disambig1_nid_postfix(&ssl3) == nullptr, "SSL_get_peer_certificate returns null without a session");
+    Require(SSL_get_peer_certificate_nid_disambig1_nid_postfix(nullptr) == nullptr, "SSL_get_peer_certificate returns null for a null SSL");
     LibreSsl3Ssl withSession{};
     withSession.session = &session;
     Require(refuses([&] { SSL_get1_session_nid_disambig1_nid_postfix(&withSession); }), "SSL_get1_session refuses a libSceLibreSsl3 session");

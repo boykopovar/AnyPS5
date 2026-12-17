@@ -263,7 +263,7 @@ LibreSsl3SslSession* APS5_VABI SSL_get1_session_nid_disambig1_nid_postfix(LibreS
 }
 
 LibreSsl3X509* APS5_VABI SSL_get_peer_certificate_nid_disambig1_nid_postfix(const LibreSsl3Ssl* ssl) {
-    if (!ssl) APS5_INVALID_ARG_EX;
+    if (!ssl) return nullptr;
     if (ReadField(ssl, &LibreSsl3Ssl::session, __func__) == nullptr) return nullptr;
     NotImplemented_nid_no_patch("SSL_get_peer_certificate of a libSceLibreSsl3 session");
 }
