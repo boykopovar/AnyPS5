@@ -13,6 +13,7 @@ sys.path.insert(0, str(ROOT / "core/relinker/relinker/tests"))
 from test_guest_intel_trampolines import main_fixture
 from test_game_patches import patch_site, patch_text
 from test_guest_module_directories import module_with_symbol
+from test_self_input import wrap
 
 
 def main(argv=None):
@@ -41,6 +42,8 @@ def main(argv=None):
             (fixture / "mismatch.toml").write_text(patch_text(address, expected ^ 1, target="program.dat"), encoding="utf-8")
             module = bytes(module_with_symbol(True))
             (fixture / "module.elf").write_bytes(module)
+            (fixture / "eboot.bin").write_bytes(wrap(executable))
+            (fixture / "module.self").write_bytes(wrap(module, 0xEEF51454))
             address, expected = patch_site(module)
             (fixture / "module.toml").write_text(
                 patch_text(address, expected, target="sce_module/library.prx.esbak"), encoding="utf-8"
