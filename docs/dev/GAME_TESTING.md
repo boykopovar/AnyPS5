@@ -119,6 +119,11 @@ Keep screenshot requests outside a timed comparison window: readback and PNG enc
   none were recorded, collect a longer window with at least two presents before retrying.
   Slices must overlap the window by a positive duration. A slice starting at the end of the window is omitted.
   Present markers at either boundary are included, including in a zero-width time window.
+  If the page reports slices left out by `--max-slices`, the longest bars across all selected threads
+  get priority. The ranking uses the duration inside the window. A labeled row can lose all its bars.
+  To inspect short GPU work, narrow the window and select the exact thread name, for example
+  `python tools/trace_timeline.py capture.json.gz --thread gpu --from-ms 10 --to-ms 30 --max-slices 500 -o gpu.html`.
+  Raising the cap can reveal omitted bars. It cannot restore events lost to a full trace buffer.
   `trace_timeline.py --width <pixels>` sets the width in pixels of the time axis of the HTML page; it defaults to 1000.
   `python tools/trace_digest.py capture.json.gz --stacks worker.collapsed.txt` adds the hottest functions of the `APS5_SAMPLE_WORKER` collapsed-stack file of the same run. `--thread NAME` keeps the tracks with that exact thread name (repeat for several); a name no track has is an error. `--frames` and `--top` set how many slowest frames and list entries are printed (5 and 10 by default). `--stacks` and `--thread` are rejected when the input is a `.jsonl` summary file.
 
