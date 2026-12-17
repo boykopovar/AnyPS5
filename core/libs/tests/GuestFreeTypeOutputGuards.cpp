@@ -218,8 +218,39 @@ static void CheckPostScript(GuestFaceRec* face) {
     Require(info->underlinePosition == -100 && info->underlineThickness == 50);
 }
 
+static void CheckFaceOutput() {
+    GuestLibrary library{};
+    Require(FT_Init_FreeType(&library.host) == 0);
+    const std::vector<unsigned char> font = NamedFont();
+    GuestOutput output;
+    Require(font.size() + 16 <= GuestOutput::Page);
+    auto* fontBytes = output.At<unsigned char>(1);
+    std::copy(font.begin(), font.end(), fontBytes);
+    auto* face = output.At<GuestFaceRec*>(0);
+    auto* args = reinterpret_cast<GuestOpenArgs*>(fontBytes + 0x800);
+    args->flags = FT_OPEN_MEMORY;
+    args->memory_base = fontBytes;
+    args->memory_size = static_cast<std::int64_t>(font.size());
+    output.Protect(0, 1);
+    output.Reject([&] { return FT_New_Memory_Face_nid_postfix(&library, fontBytes, static_cast<std::int64_t>(font.size()), 0, face); });
+    Require(library.faces.empty());
+    output.Reject([&] { return FT_Open_Face_nid_postfix(&library, args, 0, face); });
+    Require(library.faces.empty());
+    output.Protect(0, 3);
+    Require(FT_New_Memory_Face_nid_postfix(&library, fontBytes, static_cast<std::int64_t>(font.size()), 0, face) == 0 && *face != nullptr);
+    Require(library.faces.size() == 1);
+    Require(FT_Done_Face_nid_postfix(*face) == 0);
+    Require(library.faces.empty());
+    Require(FT_Open_Face_nid_postfix(&library, args, 0, face) == 0 && *face != nullptr);
+    Require(library.faces.size() == 1);
+    Require(FT_Done_Face_nid_postfix(*face) == 0);
+    Require(library.faces.empty());
+    Require(FT_Done_FreeType(library.host) == 0);
+}
+
 int main() {
     CheckInit();
+    CheckFaceOutput();
     GuestLibrary library{};
     Require(FT_Init_FreeType(&library.host) == 0);
     {
