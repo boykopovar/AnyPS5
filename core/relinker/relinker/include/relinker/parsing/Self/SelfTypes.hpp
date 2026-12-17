@@ -27,6 +27,7 @@ struct Segment : ProgramHeader {
     bool Placed = false;
     bool Contained = false;
     ByteCount ZeroFill = 0;
+    FileByteOffset BackedSource = 0;
 };
 
 struct Image {
