@@ -173,15 +173,16 @@ class CatalogValidatorTests(unittest.TestCase):
     def test_catalog_json_errors_name_the_index(self):
         index = self.catalog / "index.json"
         index.write_text("{not json", encoding="utf-8")
+        expected = str(index.resolve())
         command = [sys.executable, str(Path(validate_patch_catalog.__file__)), "--catalog", str(self.catalog)]
         result = subprocess.run(command, capture_output=True, text=True, timeout=20)
         self.assertEqual(result.returncode, 2)
-        self.assertIn(f"Catalog validation: Expecting property name", result.stderr)
-        self.assertIn(str(index), result.stderr)
+        self.assertIn("Catalog validation: Expecting property name", result.stderr)
+        self.assertIn(expected, result.stderr)
         self.assertNotIn("Traceback", result.stderr)
         result = subprocess.run([*command, "--json"], capture_output=True, text=True, timeout=20)
         self.assertEqual(result.returncode, 2)
-        self.assertIn(str(index), json.loads(result.stdout)["error"])
+        self.assertIn(expected, json.loads(result.stdout)["error"])
 
     def test_catalog_symlink_loop_is_reported_without_traceback(self):
         loop = self.root / "loop"
