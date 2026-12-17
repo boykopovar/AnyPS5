@@ -208,6 +208,7 @@ void* DecodeRsaPrivateKey(void** reuse, const unsigned char** input, long length
             return nullptr;
         }
         EVP_PKEY_free_nid_postfix(pkey);
+        if (reuse) WriteGuestKeySlot(reuse, nullptr, function);
         pkey = Pkcs8ToKey(info, function);
     }
     if (reuse) WriteGuestKeySlot(reuse, pkey, function);

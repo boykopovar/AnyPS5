@@ -289,6 +289,12 @@ void TestReuse() {
     RSA_free_nid_postfix(rsa);
     RSA_free_nid_postfix(old);
     RequireErrors({});
+
+    pkey = EVP_PKEY_new_nid_postfix();
+    out = pkey;
+    RequireThrows([&] { ReadBio(Relabel(EcPkcs8Key, "PRIVATE KEY", "RSA PRIVATE KEY"), &out); });
+    Require(out == nullptr);
+    ERR_clear_error_nid_postfix();
 }
 
 void TestErrors() {
