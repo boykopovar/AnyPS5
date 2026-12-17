@@ -502,23 +502,24 @@ def computed_reads(text, prefixes=PREFIXES):
     if "to_string" not in text or ".c_str" not in text:
         return []
     prefixes = tuple(prefixes)
-    if _computed_decl_anchor(prefixes).search(text) is None:
+    commentless = _scan_cpp(text, blank_raw_char=True, blank_string=False, preserve_eol=True)
+    if _computed_decl_anchor(prefixes).search(commentless) is None:
         return []
     declaration, loop, reader = computed_forms(prefixes)
-    declarations = list(declaration.finditer(text))
+    declarations = list(declaration.finditer(commentless))
     if not declarations:
         return []
-    readers = list(reader.finditer(text))
+    code = _scan_cpp(text, blank_raw_char=True, blank_string=True, preserve_eol=True)
+    readers = list(reader.finditer(code))
     if not readers:
         return []
-    code = _scan_cpp(text, blank_raw_char=True, blank_string=True, preserve_eol=True)
     loops = [(match.start(), match.group("slot"), match.group("start"), match.group("bound"), _statement_end(code, match.end()))
-             for match in loop.finditer(text)]
+             for match in loop.finditer(code)]
     names, wildcards = {}, {}
     for match in declarations:
         expand = max((item for item in loops if item[0] < match.start() < item[4] and item[1] == match.group("slot")),
                      default=None)
-        bound = _loop_bound(expand[3], text) if expand else None
+        bound = _loop_bound(expand[3], code) if expand else None
         ident = match.group("ident")
         if bound is not None:
             start = _integer(expand[2])
