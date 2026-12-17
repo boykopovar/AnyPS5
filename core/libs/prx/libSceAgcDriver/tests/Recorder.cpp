@@ -6187,8 +6187,16 @@ bool residentBufferShadowTests(const Device& device, Recorder& recorder) {
         std::cout << "skipped, host imports or resident buffer shadows unavailable\n";
         return false;
     }
+    if (std::getenv("APS5_NO_CHANGED_COPY_BACK") != nullptr) {
+        std::cout << "skipped, resident buffer shadows need changed copy-backs (APS5_NO_CHANGED_COPY_BACK)\n";
+        return false;
+    }
+    if (const char* minimum = std::getenv("APS5_RESIDENT_BUFFER_SHADOW_MIN_KIB"); minimum != nullptr && std::strtoull(minimum, nullptr, 10) > 256u) {
+        std::cout << "skipped, APS5_RESIDENT_BUFFER_SHADOW_MIN_KIB is above the 256 KiB test ranges\n";
+        return false;
+    }
     constexpr std::size_t bytes = 4u << 20u;
-    void* block = AllocateWatched(bytes, context.hostImportAlignment);
+    void* block = AllocateWatched(bytes, std::max<std::size_t>(65536, context.hostImportAlignment));
     if (block == nullptr) {
         std::cout << "skipped, watched guest memory unavailable\n";
         return false;
@@ -6215,6 +6223,12 @@ bool residentBufferShadowTests(const Device& device, Recorder& recorder) {
     const auto element = address + 65536;
     constexpr std::size_t elementBytes = 256u << 10u;
     const auto element2 = element + elementBytes + 65536;
+    const auto element3 = element2 + elementBytes + 65536;
+    const auto elementOffTrap = element3 + elementBytes + 65536 + 4096;
+    struct ResetBudget {
+        ~ResetBudget() { SetResidentBufferShadowBudgetForTests(0); }
+    } budgetGuard;
+    SetResidentBufferShadowBudgetForTests(8 * elementBytes);
     const auto fillBuffer = [&](const VkDescriptorBufferInfo& info, VkDeviceSize offset, VkDeviceSize size, std::uint32_t value) {
         const auto commands = recorder.Commands();
         RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
@@ -6288,11 +6302,12 @@ bool residentBufferShadowTests(const Device& device, Recorder& recorder) {
     }
 
     const auto hookPublishesBefore = ResidentBufferShadowCounters().publishes;
-    Require(PublishShadow(element, elementBytes, PublishScope::Whole, PublishReason::Hook) > 0, "PublishShadow should publish dirty resident buffer shadow");
-    recorder.Sync();
-    Require(ResidentBufferShadowCounters().publishes == hookPublishesBefore + 1, "PublishShadow should increment resident shadow publish counter");
-    Require(!AnyShadowedOverlaps(element, elementBytes), "published resident shadow should no longer report dirty overlap");
-    Require(checkBytes(element, elementBytes, context.bufferDeviceAddress ? 0x66u : 0x55u), "published resident shadow bytes should reach guest memory");
+    const auto accessHook = AgcDriver::GuestMemory::CurrentFlushHook();
+    Require(accessHook != nullptr, "the active recorder installed no CPU access hook");
+    accessHook(element, elementBytes);
+    Require(ResidentBufferShadowCounters().publishes == hookPublishesBefore + 1, "a CPU access over a dirty resident buffer shadow did not publish it");
+    Require(!AnyShadowedOverlaps(element, elementBytes), "a CPU access left the resident buffer shadow dirty");
+    Require(checkBytes(element, elementBytes, context.bufferDeviceAddress ? 0x66u : 0x55u), "a CPU access did not see the resident buffer shadow's GPU bytes");
 
     std::memset(reinterpret_cast<void*>(element), 0x11, elementBytes);
     AgcDriver::GuestMemory::BumpCollectEpoch();
@@ -6331,10 +6346,40 @@ bool residentBufferShadowTests(const Device& device, Recorder& recorder) {
     memLate.NoteResidentShadows(recorder);
     recorder.Sync();
     Require(PublishShadow(element, elementBytes, PublishScope::Whole, PublishReason::Label) > 0, "a label should publish the dirty resident shadow");
+    Require(checkBytes(element + 4096, 4096, 0x11u), "a non-waiting label publish copied back before its batch ran");
     std::memset(reinterpret_cast<void*>(element), 0x55, 4096);
     recorder.Sync();
     Require(checkBytes(element, 4096, 0x55u), "a CPU write made after a resident publish was recorded must survive the copy-back");
     Require(checkBytes(element + 4096, 4096, 0x44u), "the GPU-written bytes of a recorded resident publish must reach guest memory");
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+
+    std::memset(reinterpret_cast<void*>(element), 0x11, elementBytes);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    static_cast<void>(AgcDriver::GuestMemory::CollectWrites(element, elementBytes));
+    GuestBufferMemory memRefused(context);
+    memRefused.AllowDeviceStaging();
+    memRefused.AllowResidentStaging();
+    memRefused.AddWritable(element, elementBytes, false, true);
+    memRefused.Upload(false);
+    std::uint32_t adjRefused = 0;
+    fillBuffer(memRefused.Descriptor(element, elementBytes, adjRefused), 4096, 4096, 0x5a5a5a5au);
+    recorder.NotePendingWrites(memRefused.Writes());
+    memRefused.MarkDirectWrites(recorder);
+    memRefused.NoteResidentShadows(recorder);
+    recorder.Sync();
+    Recorder::FailNextDiscardRegistrationsForTest(1);
+    bool registrationRefused = false;
+    try {
+        static_cast<void>(PublishShadow(element, elementBytes, PublishScope::Whole, PublishReason::Label));
+    } catch (const std::bad_alloc&) {
+        registrationRefused = true;
+    }
+    Recorder::FailNextDiscardRegistrationsForTest(0);
+    Require(registrationRefused, "a resident publish recorded its copy-back without registering its discard action");
+    Require(AnyShadowedOverlaps(element, elementBytes), "a resident publish that failed before recording dropped the copy-back it owed");
+    Require(PublishShadow(element, elementBytes, PublishScope::Whole, PublishReason::Label) > 0, "the copy-back still owed after a failed publish should publish again");
+    recorder.Sync();
+    Require(checkBytes(element + 4096, 4096, 0x5au), "the copy-back owed after a failed publish must deliver the GPU bytes");
     AgcDriver::GuestMemory::BumpCollectEpoch();
 
     const auto failSubmit = [&](const char* what) {
@@ -6484,8 +6529,17 @@ bool residentBufferShadowTests(const Device& device, Recorder& recorder) {
     memTrap.MarkDirectWrites(recorder);
     memTrap.NoteResidentShadows(recorder);
     recorder.Sync();
-    TrapOrPublishResidentBufferShadowsBeforeLabel(context.device, true, 4096);
-    if (hasReadTrap(element2, elementBytes)) {
+    StorageTexture::StoreReadbackBeforeLabel("label", context.device);
+    const bool trapsArm = [&] {
+        const auto probe = static_cast<std::uintptr_t>(address + bytes - 65536);
+        if (!GuestWriteWatch::GuestWriteWatchTrapReads_nid_postfix(probe, 65536)) return false;
+        GuestWriteWatch::GuestWriteWatchReleaseReads_nid_postfix(probe, 65536);
+        return true;
+    }();
+    const bool trapEligible = trapsArm && element2 % 65536u == 0 && ReadTrappableHostImportCovers(context, element2, elementBytes, 4096);
+    std::cout << "resident buffer shadow label read traps: " << (trapEligible ? "armed" : "unavailable, publish fallback only") << '\n';
+    Require(hasReadTrap(element2, elementBytes) == trapEligible, trapEligible ? "a label did not read-trap an eligible dirty resident shadow" : "a label read-trapped a resident shadow it cannot trap");
+    if (trapEligible) {
         Require(PublishShadow(element2, elementBytes, PublishScope::Whole, PublishReason::Label, false) > 0, "non-waiting label publish of a read-trapped resident shadow should record copy-back");
         Require(hasReadTrap(element2, elementBytes), "read trap must remain armed while non-waiting publish batch is unsubmitted");
         failSubmit("the batch publishing a read-trapped resident shadow was submitted past an injected failure");
@@ -6499,6 +6553,28 @@ bool residentBufferShadowTests(const Device& device, Recorder& recorder) {
         recorder.Sync();
         Require(checkBytes(element2 + 4096, 4096, 0x88u), "label fallback publish must deliver GPU bytes when read traps are unavailable");
     }
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+
+    std::memset(reinterpret_cast<void*>(elementOffTrap), 0x11, elementBytes);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    static_cast<void>(AgcDriver::GuestMemory::CollectWrites(elementOffTrap, elementBytes));
+    GuestBufferMemory memOffTrap(context);
+    memOffTrap.AllowDeviceStaging();
+    memOffTrap.AllowResidentStaging();
+    memOffTrap.AddWritable(elementOffTrap, elementBytes, false, true);
+    memOffTrap.Upload(false);
+    std::uint32_t adjOff = 0;
+    fillBuffer(memOffTrap.Descriptor(elementOffTrap, elementBytes, adjOff), 4096, 4096, 0x8c8c8c8cu);
+    recorder.NotePendingWrites(memOffTrap.Writes());
+    memOffTrap.MarkDirectWrites(recorder);
+    memOffTrap.NoteResidentShadows(recorder);
+    recorder.Sync();
+    Require(AnyShadowedOverlaps(elementOffTrap, elementBytes), "a resident shadow off the 64 KiB trap alignment was not left dirty");
+    StorageTexture::StoreReadbackBeforeLabel("label", context.device);
+    Require(!hasReadTrap(elementOffTrap, elementBytes), "a label read-trapped a resident shadow off the 64 KiB trap alignment");
+    Require(!AnyShadowedOverlaps(elementOffTrap, elementBytes), "a label left a resident shadow it cannot trap unpublished");
+    recorder.Sync();
+    Require(checkBytes(elementOffTrap + 4096, 4096, 0x8cu), "a label publish of an untrappable resident shadow must deliver its GPU bytes");
     AgcDriver::GuestMemory::BumpCollectEpoch();
 
     std::memset(reinterpret_cast<void*>(element2), 0x11, elementBytes);
@@ -6524,39 +6600,74 @@ bool residentBufferShadowTests(const Device& device, Recorder& recorder) {
     recorder.Sync();
     AgcDriver::GuestMemory::BumpCollectEpoch();
 
-    struct ResetBudget {
-        ~ResetBudget() { SetResidentBufferShadowBudgetForTests(0); }
-    } budgetGuard;
-    SetResidentBufferShadowBudgetForTests(elementBytes);
-    const auto evictionsBefore = ResidentBufferShadowCounters().evictions;
-    GuestBufferMemory memEvict1(context);
-    memEvict1.AllowDeviceStaging();
-    memEvict1.AllowResidentStaging();
-    memEvict1.AddWritable(element, elementBytes, false, true);
-    memEvict1.Upload(false);
-    std::uint32_t adjE1 = 0;
-    fillBuffer(memEvict1.Descriptor(element, elementBytes, adjE1), 0, elementBytes, 0x99999999u);
-    recorder.NotePendingWrites(memEvict1.Writes());
-    memEvict1.MarkDirectWrites(recorder);
-    memEvict1.NoteResidentShadows(recorder);
-
-    GuestBufferMemory memEvict2(context);
-    memEvict2.AllowDeviceStaging();
-    memEvict2.AllowResidentStaging();
-    memEvict2.AddWritable(element2, elementBytes, false, true);
-    memEvict2.Upload(false);
-    std::uint32_t adjE2 = 0;
-    fillBuffer(memEvict2.Descriptor(element2, elementBytes, adjE2), 0, elementBytes, 0xAAAAAAAAu);
-    recorder.NotePendingWrites(memEvict2.Writes());
-    memEvict2.MarkDirectWrites(recorder);
-    memEvict2.NoteResidentShadows(recorder);
-    recorder.Sync();
-    Require(ResidentBufferShadowCounters().evictions > evictionsBefore, "exceeding resident buffer shadow budget should evict LRU entry");
-    Require(checkBytes(element, elementBytes, 0x99u), "evicted dirty resident buffer shadow must publish its bytes");
-
     PublishAllShadows(context, PublishReason::Teardown);
     recorder.Sync();
-    Require(checkBytes(element2, elementBytes, 0xAAu), "PublishAllShadows must publish remaining dirty resident buffer shadows");
+    DestroyShadows(context.device);
+    Require(ResidentBufferShadowCounters().liveBytes == 0, "DestroyShadows must release all resident buffer shadows");
+    const auto admitDirty = [&](std::uint64_t at, std::uint32_t value) {
+        std::memset(reinterpret_cast<void*>(at), 0x11, elementBytes);
+        AgcDriver::GuestMemory::BumpCollectEpoch();
+        static_cast<void>(AgcDriver::GuestMemory::CollectWrites(at, elementBytes));
+        GuestBufferMemory mem(context);
+        mem.AllowDeviceStaging();
+        mem.AllowResidentStaging();
+        mem.AddWritable(at, elementBytes, false, true);
+        mem.Upload(false);
+        std::uint32_t adjust = 0;
+        fillBuffer(mem.Descriptor(at, elementBytes, adjust), 0, elementBytes, value);
+        recorder.NotePendingWrites(mem.Writes());
+        mem.MarkDirectWrites(recorder);
+        mem.NoteResidentShadows(recorder);
+        recorder.Sync();
+    };
+
+    SetResidentBufferShadowBudgetForTests(2 * elementBytes);
+    const auto beforeLru = ResidentBufferShadowCounters();
+    admitDirty(element, 0x99999999u);
+    admitDirty(element2, 0xAAAAAAAAu);
+    Require(ResidentBufferShadowCounters().misses == beforeLru.misses + 2 && ResidentBufferShadowCounters().evictions == beforeLru.evictions, "two resident buffer shadows should fit a two-entry budget");
+    GuestBufferMemory memTouch(context);
+    memTouch.AllowDeviceStaging();
+    memTouch.AllowResidentStaging();
+    memTouch.AddWritable(element, elementBytes, false, true);
+    memTouch.Upload(false);
+    Require(ResidentBufferShadowCounters().hits == beforeLru.hits + 1, "a staged use of the older resident shadow should hit it");
+    recorder.NotePendingWrites(memTouch.Writes());
+    memTouch.MarkDirectWrites(recorder);
+    memTouch.NoteResidentShadows(recorder);
+    recorder.Sync();
+    admitDirty(element3, 0xBBBBBBBBu);
+    Require(ResidentBufferShadowCounters().evictions == beforeLru.evictions + 1, "admitting a third resident shadow over a two-entry budget should evict one");
+    Require(!AnyShadowedOverlaps(element2, elementBytes) && checkBytes(element2, elementBytes, 0xAAu), "the least recently used resident shadow must be the one evicted and published");
+    Require(AnyShadowedOverlaps(element, elementBytes) && AnyShadowedOverlaps(element3, elementBytes), "the recently used resident shadows must stay live");
+    PublishAllShadows(context, PublishReason::Teardown);
+    recorder.Sync();
+    Require(checkBytes(element, elementBytes, 0x99u) && checkBytes(element3, elementBytes, 0xBBu), "PublishAllShadows must publish remaining dirty resident buffer shadows");
+    DestroyShadows(context.device);
+
+    SetResidentBufferShadowBudgetForTests(elementBytes);
+    admitDirty(element, 0x99999999u);
+    std::memset(reinterpret_cast<void*>(element2), 0x11, elementBytes);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    static_cast<void>(AgcDriver::GuestMemory::CollectWrites(element2, elementBytes));
+    const auto beforeHeld = ResidentBufferShadowCounters();
+    GuestBufferMemory memHeld(context);
+    memHeld.AllowDeviceStaging();
+    memHeld.AllowResidentStaging();
+    memHeld.AddWritable(element, elementBytes, false, true);
+    memHeld.AddWritable(element2, elementBytes, false, true);
+    memHeld.Upload(false);
+    Require(ResidentBufferShadowCounters().hits == beforeHeld.hits + 1, "the dirty resident shadow should be hit");
+    Require(ResidentBufferShadowCounters().evictions == beforeHeld.evictions && ResidentBufferShadowCounters().misses == beforeHeld.misses, "a resident shadow bound by the same staged use was evicted to admit another");
+    std::uint32_t adjHeld = 0;
+    fillBuffer(memHeld.Descriptor(element, elementBytes, adjHeld), 4096, 4096, 0xCCCCCCCCu);
+    recorder.NotePendingWrites(memHeld.Writes());
+    memHeld.MarkDirectWrites(recorder);
+    memHeld.NoteResidentShadows(recorder);
+    recorder.Sync();
+    PublishAllShadows(context, PublishReason::Teardown);
+    recorder.Sync();
+    Require(checkBytes(element + 4096, 4096, 0xCCu) && checkBytes(element, 4096, 0x99u), "the dispatch writing a held resident shadow must reach guest memory");
     DestroyShadows(context.device);
     Require(ResidentBufferShadowCounters().liveBytes == 0, "DestroyShadows must release all resident buffer shadows");
     return true;
