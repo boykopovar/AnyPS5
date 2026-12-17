@@ -5060,12 +5060,14 @@ int APS5_VABI sceNetConfigGetIfFlags(std::uint32_t interfaceId, std::uint32_t* f
 }
 
 int APS5_VABI sceNetConfigSetIfFlags(std::uint32_t interfaceId, std::uint32_t flags) {
-    NotImplemented_nid_no_patch(__func__);
+    if (interfaceId != NET_IF_LO0 || (flags & ~NET_IFF_UP) != 0) NotImplemented_nid_no_patch(__func__);
+    g_lo0_flags.fetch_or(flags, std::memory_order_relaxed);
     return 0;
 }
 
 int APS5_VABI sceNetConfigUnsetIfFlags(std::uint32_t interfaceId, std::uint32_t flags) {
-    NotImplemented_nid_no_patch(__func__);
+    if (interfaceId != NET_IF_LO0 || (flags & ~NET_IFF_UP) != 0) NotImplemented_nid_no_patch(__func__);
+    g_lo0_flags.fetch_and(~flags, std::memory_order_relaxed);
     return 0;
 }
 
@@ -5107,7 +5109,8 @@ int APS5_VABI sceNetConfigUpInterface(int interfaceId) {
 }
 
 int APS5_VABI sceNetConfigUpInterfaceWithFlags(std::uint32_t interfaceId, std::uint32_t flags) {
-    NotImplemented_nid_no_patch(__func__);
+    if (interfaceId != NET_IF_LO0 || (flags & ~NET_IFF_UP) != 0) NotImplemented_nid_no_patch(__func__);
+    g_lo0_flags.fetch_or(NET_IFF_UP | flags, std::memory_order_relaxed);
     return 0;
 }
 
