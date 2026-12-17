@@ -183,6 +183,20 @@ Overlap alone cannot establish what delayed a present. Standard traces lack shad
 misses, supply `--jobs` and `--compare-jobs` from instrumented runs using each capture's clock. Run
 `python tools/shader_stutter.py --help` for the job fields.
 
+For example, save these instrumented records as `jobs.json` and run
+`python tools/shader_stutter.py cold.json.gz --jobs jobs.json --budget-ms 16` on the matching capture.
+
+```json
+[
+  {"shader":"vs0","queued_us":1000,"start_us":4000,"end_us":9000,"cache":"miss"},
+  {"shader":"vs0","queued_us":10000,"start_us":10000,"end_us":10100,"cache":"hit"}
+]
+```
+
+The miss waits 3 ms in the queue and runs for 5 ms, so `longest_ms.vs0` is 5. Only the part of
+the execution interval inside a slow frame contributes to that frame's `by_phase_ms.job`.
+The hit brings `hit_rate` to 0.5 without adding a second execution interval.
+
 ## Shader registers
 
 `APS5_TRACE_SHADER_REGS=all` prints register snapshots for every shader. Set it to a shader code address in hexadecimal to print one shader's registers.
