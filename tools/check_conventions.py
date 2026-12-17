@@ -772,7 +772,7 @@ class Check:
             return
         reads = set()
         need_reads = sorted(removed | dropped)
-        verify_in_source = removed_switches | ((removed | dropped) if head_switches else set())
+        verify_in_source = removed | dropped
         if need_reads:
             patterns = [arg for name in need_reads for arg in ("-e", name)] if len(need_reads) <= 64 else ["-e", "APS5_", "-e", "ANYPS5_"]
             result = subprocess.run(["git", "grep", "--no-color", "-nF", "--full-name", *patterns,

@@ -194,6 +194,12 @@ class EnvReferenceDiffTests(unittest.TestCase):
         self.assertEqual(self.run_case(base, head), [("env-reference", DOC, 0,
                                                     "APS5_DOCUMENTED has a row but the code no longer reads it")])
 
+    def test_getenv_in_a_comment_does_not_keep_a_removed_getenv_row(self):
+        base = {DOC: DOC_TEXT, SAMPLE: 'auto value = std::getenv("APS5_DOCUMENTED");\n'}
+        head = {SAMPLE: '// std::getenv("APS5_DOCUMENTED");\n'}
+        self.assertEqual(self.run_case(base, head), [("env-reference", DOC, 0,
+                                                    "APS5_DOCUMENTED has a row but the code no longer reads it")])
+
     def test_removing_the_last_multiline_switch_on_read_reports_its_row(self):
         base = {DOC: DOC_TEXT, SAMPLE: 'auto value = SwitchOn(\n    "APS5_DOCUMENTED");\n'}
         head = {SAMPLE: "int unrelated;\n"}
