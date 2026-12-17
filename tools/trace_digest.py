@@ -305,7 +305,10 @@ def load_trace(path, *, include_batches=True):
             raise ValueError(f"{path}: trace JSON nesting is too deep: {error}") from error
         except ValueError as error:
             raise ValueError(f"{path}: {error}") from error
-        return Trace(document, include_batches=include_batches)
+        try:
+            return Trace(document, include_batches=include_batches)
+        except ValueError as error:
+            raise ValueError(f"{error} (input: {path})") from error
 
 
 def resolve_summary_path(path):
