@@ -126,16 +126,8 @@ void Init(UHashtableObject* self, UHashFunction keyHash, UKeyComparator keyComp,
     const Access access(Object(self, function), sizeof(*self), function);
     std::int32_t local = incoming;
     uhash_init_nid_postfix(&self->hashObj, keyHash, keyComp, valueComp, &local);
-    try {
-        WriteStatus(status, incoming, local, function);
-        if (local > 0 || ReadStatus(status, function) > 0) {
-            uhash_close_nid_postfix(&self->hashObj);
-            return;
-        }
-    } catch (...) {
-        uhash_close_nid_postfix(&self->hashObj);
-        throw;
-    }
+    WriteStatus(status, incoming, local, function);
+    if (local > 0 || ReadStatus(status, function) > 0) return;
     Publish(self, function);
 }
 
@@ -145,16 +137,8 @@ void InitSize(UHashtableObject* self, UHashFunction keyHash, UKeyComparator keyC
     const Access access(Object(self, function), sizeof(*self), function);
     std::int32_t local = incoming;
     uhash_initSize_nid_postfix(&self->hashObj, keyHash, keyComp, valueComp, size, &local);
-    try {
-        WriteStatus(status, incoming, local, function);
-        if (local > 0 || ReadStatus(status, function) > 0) {
-            uhash_close_nid_postfix(&self->hashObj);
-            return;
-        }
-    } catch (...) {
-        uhash_close_nid_postfix(&self->hashObj);
-        throw;
-    }
+    WriteStatus(status, incoming, local, function);
+    if (local > 0 || ReadStatus(status, function) > 0) return;
     Publish(self, function);
 }
 

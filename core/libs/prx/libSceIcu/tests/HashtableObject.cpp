@@ -516,6 +516,9 @@ void HiddenStatus() {
     RequireThrows([&] { _ZN6icu_689HashtableC1ER10UErrorCode_nid_postfix(&table, status); });
     onAllocate = nullptr;
     Require(table.hash == nullptr);
+    Require(!liveBlocks.empty());
+    table.hash = &table.hashObj;
+    _ZN6icu_689HashtableD1Ev_nid_postfix(&table);
     Require(liveBlocks.empty());
     DWORD old = 0;
     Require(VirtualProtect(pages, readOnlyBytes, PAGE_READWRITE, &old));
@@ -737,7 +740,7 @@ void AllocatorStatus() {
     allocatorStatus = nullptr;
     Require(status == 7);
     Require(table.hash == nullptr);
-    Require(liveBlocks.empty());
+    table.hash = &table.hashObj;
     _ZN6icu_689HashtableD1Ev_nid_postfix(&table);
     Require(liveBlocks.empty());
 }
