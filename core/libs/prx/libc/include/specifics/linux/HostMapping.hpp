@@ -77,12 +77,19 @@ inline std::atomic<std::uint32_t>& CachedPid() {
     return pid;
 }
 
-inline std::uint32_t CurrentPid() {
-    [[maybe_unused]] static const bool forkSafe = [] {
+inline bool EnsurePidAtForkRegistered() {
+    static const bool registered = [] {
         if (pthread_atfork(nullptr, nullptr, [] { CachedPid().store(0, std::memory_order_relaxed); }) != 0)
             throw std::runtime_error("HostMapping: pthread_atfork failed for the cached process id");
         return true;
     }();
+    return registered;
+}
+
+inline const bool g_pidAtForkRegistered = EnsurePidAtForkRegistered();
+
+inline std::uint32_t CurrentPid() {
+    [[maybe_unused]] const bool forkSafe = EnsurePidAtForkRegistered();
     auto pid = CachedPid().load(std::memory_order_relaxed);
     if (pid == 0) {
         pid = static_cast<std::uint32_t>(getpid());
