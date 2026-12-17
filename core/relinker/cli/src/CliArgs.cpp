@@ -13,7 +13,8 @@
 namespace Cli {
 
 const char* Usage() {
-    return "Usage: relinker [options] <input.elf> <output>\n"
+    return "Usage: relinker [options] <input> <output>\n"
+           "Input: ELF or decrypted SELF (eboot.bin); guest modules may use either format.\n"
            "       relinker --verify-patches <file> [--verify-output] [options] <path>\n"
            "\n"
            "Output:\n"
