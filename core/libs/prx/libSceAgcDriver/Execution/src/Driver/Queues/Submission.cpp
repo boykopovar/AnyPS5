@@ -630,15 +630,8 @@ void Driver::waitForSubmissionRoom(std::unique_lock<std::mutex>& lock) {
         return oldest;
     };
     const auto oldestAny = [&] { return accepted > completed ? completed + 1 : std::uint64_t{0}; };
-    const auto graphicsFull = [&] {
-        const auto oldest = oldestGraphics();
-        return ahead != 0 && oldest != 0 && oldest != submissionRoomExpired && accepted - oldest >= ahead;
-    };
-    const auto anyFull = [&] {
-        if (aheadAll == 0 || oldestGraphics() == 0) return false;
-        const auto oldest = oldestAny();
-        return oldest != 0 && oldest != anyRoomExpired && accepted - oldest >= aheadAll;
-    };
+    const auto graphicsFull = [&] { return submissionRoom.GraphicsFull(ahead, accepted, oldestGraphics()); };
+    const auto anyFull = [&] { return submissionRoom.AnyFull(aheadAll, accepted, oldestGraphics(), oldestAny()); };
     const auto full = [&] { return graphicsFull() || anyFull(); };
     if (!full()) return;
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
@@ -651,8 +644,8 @@ void Driver::waitForSubmissionRoom(std::unique_lock<std::mutex>& lock) {
     ++idleWaiters;
     while (!released()) changed.wait_for(lock, std::chrono::microseconds(200));
     --idleWaiters;
-    if (expired && graphicsFull()) submissionRoomExpired = oldestGraphics();
-    if (expired && anyFull()) anyRoomExpired = oldestAny();
+    if (expired && graphicsFull()) submissionRoom.graphicsExpired = oldestGraphics();
+    if (expired && anyFull()) submissionRoom.anyExpired = oldestAny();
 }
 
 bool Driver::awaitsTitle(std::uint64_t awaited) const {

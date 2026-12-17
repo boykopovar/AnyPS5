@@ -3,6 +3,7 @@
 
 #include "prx/libSceAgcDriver/Execution/include/Driver/Queues/Submission.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Queues/SubmissionRing.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Queues/SubmissionRoom.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/DeviceAccess.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Packets/PacketHistory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Dispatch/DispatchCache.hpp"
@@ -623,8 +624,7 @@ private:
     std::uint64_t completed = 0;
     std::uint64_t queue0ExecutingSerial = 0;
     std::set<std::uint64_t> queue0Deferred;
-    std::uint64_t submissionRoomExpired = 0;
-    std::uint64_t anyRoomExpired = 0;
+    SubmissionRoom submissionRoom;
     std::set<std::uint64_t> completedOutOfOrder;
     std::exception_ptr failure;
 
