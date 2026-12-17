@@ -447,7 +447,10 @@ int InsertMarker(std::uint32_t* cmd, std::uint32_t size, std::uint32_t kind, con
     auto* text = reinterpret_cast<std::uint8_t*>(packet.data() + 2);
     if (!GuestCopyIn_nid_no_patch(text, marker, length)) return -1;
     if (color) std::memcpy(text + length + 1, color, sizeof(*color));
-    return GuestCopyOut_nid_no_patch(cmd, packet.data(), packet.size() * sizeof(std::uint32_t)) ? 0 : -1;
+    const auto out = packet.size() * sizeof(std::uint32_t);
+    const GuestArena::HostWrite scope(cmd, out);
+    if (!scope.Open() || !GuestWritable_nid_no_patch(cmd, out)) return -1;
+    return GuestCopyOut_nid_no_patch(cmd, packet.data(), out) ? 0 : -1;
 }
 
 }

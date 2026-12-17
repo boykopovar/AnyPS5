@@ -2,6 +2,7 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
 #include "prx/libSceGnmDriver/include/Api.hpp"
 #include "prx/libc/include/Shutdown.hpp"
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cstdio>
@@ -153,7 +154,9 @@ void TestMarkerMemory(TWrite write, std::size_t colorBytes, const std::string& n
         auto* const before = reinterpret_cast<std::uint32_t*>(page.End()) - size;
         std::memset(before, 0, size * sizeof(std::uint32_t));
         check(write(before, size, text.c_str()) == 0 && std::memcmp(before, expected.data(), size * sizeof(std::uint32_t)) == 0, "the packet is wrong in a page-end buffer for a" + what);
+        const std::vector<std::uint32_t> kept(before + 1, before + size);
         check(write(before + 1, size, text.c_str()) == -1, "a buffer one dword short was accepted for a" + what);
+        check(std::equal(kept.begin(), kept.end(), before + 1), "the writable part of a buffer one dword short changed for a" + what);
 
         std::memset(page.End() - length - 1, 'x', length + 1);
         words = unchanged;
