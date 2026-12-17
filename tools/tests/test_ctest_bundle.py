@@ -409,7 +409,9 @@ class CTestBundleCliTests(BundleFixture, unittest.TestCase):
         directory.mkdir()
         (directory / "manifest.json").write_text("{not json", encoding="utf-8")
         result = subprocess.run([sys.executable, str(TOOL), "finish", "--directory", str(directory),
-                                 "--outcome", "failure"], cwd=self.source, capture_output=True, text=True, timeout=10)
+                                 "--outcome", "failure"], cwd=self.source,
+                                env={**os.environ, "PYTHONUTF8": "1"},
+                                capture_output=True, text=True, encoding="utf-8", timeout=10)
         self.assertEqual(result.returncode, 2)
         self.assertIn(str(directory), result.stderr)
         self.assertIn("Expecting property name", result.stderr)
