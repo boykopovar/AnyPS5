@@ -11,12 +11,13 @@ static void Require(bool value) { if (!value) std::abort(); }
 
 static std::uintptr_t watchedLow = 0;
 static std::uintptr_t watchedHigh = 0;
+static std::uintptr_t watchedTailEnd = 0;
 static bool watchedRead = false;
 static bool watchedPastEnd = false;
 
 static void WatchReads(std::uintptr_t address, std::size_t bytes) {
     if (address < watchedHigh && address + bytes > watchedLow) watchedRead = true;
-    if (address < watchedHigh && address + bytes > watchedHigh) watchedPastEnd = true;
+    if (address < watchedTailEnd && address + bytes > watchedHigh) watchedPastEnd = true;
 }
 
 int main() {
@@ -113,27 +114,33 @@ int main() {
     Require(sceHttpUriMerge(nullptr, "http://example.com/a", longUserinfo.c_str(), &userinfoRequired, 0, 0) == 0 &&
             userinfoRequired == 32832);
 
-    const std::string relative("b");
-    watchedLow = reinterpret_cast<std::uintptr_t>(relative.data());
-    watchedHigh = watchedLow + relative.size() + 1;
+    alignas(16) std::uint8_t relativeBuffer[32] = {};
+    std::memcpy(relativeBuffer, "b", 2);
+    const char* const relativeText = reinterpret_cast<const char*>(relativeBuffer);
+    watchedLow = reinterpret_cast<std::uintptr_t>(relativeBuffer);
+    watchedHigh = watchedLow + 2;
+    watchedTailEnd = watchedLow + sizeof(relativeBuffer);
     watchedRead = false;
+    watchedPastEnd = false;
     GuestArena::GuestArenaSetHostReadHook_nid_no_patch(&WatchReads);
-    const int rejected = sceHttpUriMerge(nullptr, "http://[::1/", relative.c_str(), nullptr, 0, 0);
+    const int rejected = sceHttpUriMerge(nullptr, "http://[::1/", relativeText, nullptr, 0, 0);
     GuestArena::GuestArenaSetHostReadHook_nid_no_patch(nullptr);
-    Require(rejected == invalidUrl && !watchedRead);
+    Require(rejected == invalidUrl && !watchedRead && !watchedPastEnd);
 
     watchedRead = false;
     watchedPastEnd = false;
     GuestArena::GuestArenaSetHostReadHook_nid_no_patch(&WatchReads);
     std::size_t mergeRequired = 0;
-    const int merged = sceHttpUriMerge(nullptr, "http://example.com/a", relative.c_str(), &mergeRequired, 0, 0);
+    const int merged = sceHttpUriMerge(nullptr, "http://example.com/a", relativeText, &mergeRequired, 0, 0);
     GuestArena::GuestArenaSetHostReadHook_nid_no_patch(nullptr);
     Require(merged == 0 && watchedRead && !watchedPastEnd);
 
-    std::string pathBuffer("/ok");
-    builtElement.path = pathBuffer.data();
-    watchedLow = reinterpret_cast<std::uintptr_t>(pathBuffer.data());
-    watchedHigh = watchedLow + pathBuffer.size() + 1;
+    alignas(16) std::uint8_t pathBuffer[32] = {};
+    std::memcpy(pathBuffer, "/ok", 4);
+    builtElement.path = reinterpret_cast<char*>(pathBuffer);
+    watchedLow = reinterpret_cast<std::uintptr_t>(pathBuffer);
+    watchedHigh = watchedLow + 4;
+    watchedTailEnd = watchedLow + sizeof(pathBuffer);
     watchedRead = false;
     watchedPastEnd = false;
     GuestArena::GuestArenaSetHostReadHook_nid_no_patch(&WatchReads);
