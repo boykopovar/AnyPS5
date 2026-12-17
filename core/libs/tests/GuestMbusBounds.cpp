@@ -127,14 +127,16 @@ void TestDeviceServiceInitializeBounds() {
     Require(sceDeviceServiceInitialize(3, reinterpret_cast<const DeviceServiceInitParam*>(initSpan.Guard())) == kInvalidArgument);
     Require(errno == 71);
 
-    errno = 71;
-    Require(sceDeviceServiceInitialize(3, reinterpret_cast<const DeviceServiceInitParam*>(initSpan.Guard() - sizeof(DeviceServiceInitParam) + 1)) == kInvalidArgument);
-    Require(errno == 71);
-
     DeviceServiceInitParam initParam{};
     initParam.size = sizeof(DeviceServiceInitParam);
     initParam.reserved = 0;
     initParam.threadParam = nullptr;
+    auto* straddleInit = initSpan.Guard() - sizeof(DeviceServiceInitParam) + 1;
+    std::memcpy(straddleInit, &initParam, sizeof(DeviceServiceInitParam) - 1);
+    errno = 71;
+    Require(sceDeviceServiceInitialize(3, reinterpret_cast<const DeviceServiceInitParam*>(straddleInit)) == kInvalidArgument);
+    Require(errno == 71);
+
     auto* exactInit = initSpan.Guard() - sizeof(DeviceServiceInitParam);
     std::memcpy(exactInit, &initParam, sizeof(initParam));
 
@@ -148,7 +150,10 @@ void TestDeviceServiceInitializeBounds() {
     Require(sceDeviceServiceInitialize(3, reinterpret_cast<const DeviceServiceInitParam*>(exactInit)) == kInvalidArgument);
     Require(errno == 71);
 
-    initParam.threadParam = reinterpret_cast<const DeviceServiceThreadParam*>(threadSpan.Guard() - sizeof(DeviceServiceThreadParam) + 1);
+    DeviceServiceThreadParam straddleThreadData{};
+    auto* straddleThread = threadSpan.Guard() - sizeof(DeviceServiceThreadParam) + 1;
+    std::memcpy(straddleThread, &straddleThreadData, sizeof(DeviceServiceThreadParam) - 1);
+    initParam.threadParam = reinterpret_cast<const DeviceServiceThreadParam*>(straddleThread);
     std::memcpy(exactInit, &initParam, sizeof(initParam));
     errno = 71;
     Require(sceDeviceServiceInitialize(3, reinterpret_cast<const DeviceServiceInitParam*>(exactInit)) == kInvalidArgument);
