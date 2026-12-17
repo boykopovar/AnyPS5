@@ -3,6 +3,7 @@
 #include "prx/libSceIcu/libSceIcu.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include <algorithm>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -668,6 +669,32 @@ void Equality() {
 
 }
 
+void GuestPointers() {
+    auto rejectsKeepingErrno = [](auto&& call) {
+        errno = 71;
+        bool threw = false;
+        try {
+            call();
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        Require(threw && errno == 71);
+    };
+
+    auto* const badStatus = reinterpret_cast<std::int32_t*>(std::uintptr_t{0x10});
+    UHashtableObject table = Garbage();
+    rejectsKeepingErrno([&] { _ZN6icu_689HashtableC1ER10UErrorCode_nid_postfix(&table, badStatus); });
+    rejectsKeepingErrno([&] { _ZN6icu_689HashtableC2ER10UErrorCode_nid_postfix(&table, badStatus); });
+    rejectsKeepingErrno([&] { _ZN6icu_689HashtableC1EaR10UErrorCode_nid_postfix(&table, 0, badStatus); });
+    rejectsKeepingErrno([&] { _ZN6icu_689HashtableC2EaR10UErrorCode_nid_postfix(&table, 0, badStatus); });
+    rejectsKeepingErrno([&] { _ZN6icu_689HashtableC1EaiR10UErrorCode_nid_postfix(&table, 0, 10, badStatus); });
+    rejectsKeepingErrno([&] { _ZN6icu_689HashtableC2EaiR10UErrorCode_nid_postfix(&table, 0, 10, badStatus); });
+    rejectsKeepingErrno([&] { _ZN6icu_689HashtableC1EPFa8UElementS1_ES3_R10UErrorCode_nid_postfix(&table, uhash_compareLong_nid_postfix, uhash_compareChars_nid_postfix, badStatus); });
+    rejectsKeepingErrno([&] { _ZN6icu_689HashtableC2EPFa8UElementS1_ES3_R10UErrorCode_nid_postfix(&table, uhash_compareLong_nid_postfix, uhash_compareChars_nid_postfix, badStatus); });
+    rejectsKeepingErrno([&] { _ZN6icu_689Hashtable4initEPFi8UElementEPFaS1_S1_ES5_R10UErrorCode_nid_postfix(&table, uhash_hashLong_nid_postfix, uhash_compareLong_nid_postfix, nullptr, badStatus); });
+    rejectsKeepingErrno([&] { _ZN6icu_689Hashtable8initSizeEPFi8UElementEPFaS1_S1_ES5_iR10UErrorCode_nid_postfix(&table, uhash_hashLong_nid_postfix, uhash_compareLong_nid_postfix, nullptr, 10, badStatus); });
+}
+
 int main() {
     std::int32_t status = 0;
     u_setMemoryFunctions_nid_postfix(nullptr, Allocate, Reallocate, Release, &status);
@@ -675,6 +702,7 @@ int main() {
     Constructors();
     Failures();
     Init();
+    GuestPointers();
     HostWrites();
 #ifdef _WIN32
     HeldWrites();
