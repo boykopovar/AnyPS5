@@ -2,6 +2,7 @@
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
 #include <array>
+#include <bit>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
@@ -559,6 +560,10 @@ void CheckClassicUtf32Codecvt() {
         facet, state.data(), reinterpret_cast<const char*>(trunc4), reinterpret_cast<const char*>(trunc4 + 3), &inFromNext,
         wideOut.data(), wideOut.data() + 4, &inToNext) == 1);
     REQUIRE(inFromNext == reinterpret_cast<const char*>(trunc4) && inToNext == wideOut.data());
+    REQUIRE(vtable->in(
+        facet, state.data(), reinterpret_cast<const char*>(trunc4), reinterpret_cast<const char*>(trunc4 + 1), &inFromNext,
+        wideOut.data(), wideOut.data() + 4, &inToNext) == 1);
+    REQUIRE(inFromNext == reinterpret_cast<const char*>(trunc4) && inToNext == wideOut.data());
 
     const unsigned char exhaustIn[] = {0x41, 0xC3, 0xA9, 0xF0, 0x9F, 0x98, 0x80};
     wideOut.fill(0x7777u);
@@ -575,7 +580,7 @@ void CheckClassicUtf32Codecvt() {
         wideOut.data(), wideOut.data() + 4, &inToNext) == 2);
     REQUIRE(inFromNext == reinterpret_cast<const char*>(midInvalid + 1) && inToNext == wideOut.data() + 1 && wideOut[0] == 0x41u);
 
-    const std::array<std::string_view, 9> invalidUtf8{
+    const std::array<std::string_view, 14> invalidUtf8{
         std::string_view("\xC0\xAF", 2),
         std::string_view("\xE0\x9F\xBF", 3),
         std::string_view("\xE0\x80", 2),
@@ -585,6 +590,11 @@ void CheckClassicUtf32Codecvt() {
         std::string_view("\xF4\x90\x80\x80", 4),
         std::string_view("\xF5\x80\x80\x80", 4),
         std::string_view("\xC3\x41", 2),
+        std::string_view("\xC1\x81", 2),
+        std::string_view("\xE2\x28\xAC", 3),
+        std::string_view("\xE2\x82\x28", 3),
+        std::string_view("\xF0\x9F\x28", 3),
+        std::string_view("\xF0\x9F\x98\x28", 4),
     };
     for (std::string_view bad : invalidUtf8) {
         REQUIRE(vtable->in(facet, state.data(), bad.data(), bad.data() + bad.size(), &inFromNext, wideOut.data(), wideOut.data() + 4, &inToNext) == 2);
@@ -733,6 +743,17 @@ void CheckClassicUtf32Codecvt() {
     RequireInvalid([&] { vtable->facet.destroy(nullptr); });
     RequireInvalid([&] { vtable->facet.destroy(reinterpret_cast<GuestLibcxxFacet*>(sourcePages.End())); });
     REQUIRE(errno == EAGAIN);
+
+    alignas(256) std::array<char32_t, 2> overlappingOutput{};
+    char32_t* overlappingNext = overlappingOutput.data();
+    constexpr std::size_t lowByte = std::endian::native == std::endian::little ? 0 : sizeof(overlappingNext) - 1;
+    const auto* const overlappingInput = reinterpret_cast<const char*>(&overlappingNext) + lowByte;
+    const auto expected = static_cast<unsigned char>(*overlappingInput);
+    REQUIRE(vtable->in(
+        facet, state.data(), overlappingInput, overlappingInput + 1, &inFromNext,
+        overlappingOutput.data() + 1, overlappingOutput.data() + 2, &overlappingNext) == 0);
+    REQUIRE(overlappingOutput.back() == expected);
+    REQUIRE(inFromNext == overlappingInput + 1 && overlappingNext == overlappingOutput.data() + 2);
 }
 
 void CheckInvalid() {

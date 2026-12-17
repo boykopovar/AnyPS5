@@ -246,11 +246,13 @@ int APS5_VABI LibcxxUtf32DoOut_nid_no_patch(
     const void*, void*, const char32_t* frm, const char32_t* frmEnd, const char32_t** frmNxt,
     char* to, char* toEnd, char** toNxt
 ) {
-    WriteNext(frmNxt, frm);
-    WriteNext(toNxt, to);
     const std::size_t inCount = CheckedLibcxxCount(frm, frmEnd);
     const std::size_t outCount = CheckedLibcxxCount(to, toEnd);
-    if (inCount == 0) return Ok;
+    if (inCount == 0) {
+        WriteNext(frmNxt, frm);
+        WriteNext(toNxt, to);
+        return Ok;
+    }
     GuestSourceWindow<char32_t> source(frm, inCount, "libc++ codecvt<char32_t,char>: unreadable source range");
     GuestDestinationWindow<char> destination(to, "libc++ codecvt<char32_t,char>: unwritable destination range");
     std::size_t inIndex = 0;
@@ -293,7 +295,7 @@ int APS5_VABI LibcxxUtf32DoOut_nid_no_patch(
     }
     destination.Flush();
     WriteNext(frmNxt, frm + inIndex);
-    WriteNext(toNxt, to + outIndex);
+    WriteNext(toNxt, outIndex == 0 ? to : to + outIndex);
     return result;
 }
 
@@ -301,12 +303,13 @@ int APS5_VABI LibcxxUtf32DoIn_nid_no_patch(
     const void*, void*, const char* frm, const char* frmEnd, const char** frmNxt,
     char32_t* to, char32_t* toEnd, char32_t** toNxt
 ) {
-    WriteNext(frmNxt, frm);
-    WriteNext(toNxt, to);
     const std::size_t inCount = CheckedLibcxxCount(frm, frmEnd);
     const std::size_t outCount = CheckedLibcxxCount(to, toEnd);
-    if (inCount == 0) return Ok;
-    if (outCount == 0) return Partial;
+    if (inCount == 0 || outCount == 0) {
+        WriteNext(frmNxt, frm);
+        WriteNext(toNxt, to);
+        return inCount == 0 ? Ok : Partial;
+    }
     GuestSourceWindow<char> source(frm, inCount, "libc++ codecvt<char32_t,char>: unreadable source range");
     GuestDestinationWindow<char32_t> destination(to, "libc++ codecvt<char32_t,char>: unwritable destination range");
     std::size_t inIndex = 0;
