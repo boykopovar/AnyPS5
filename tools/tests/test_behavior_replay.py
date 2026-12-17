@@ -22,6 +22,17 @@ class BehaviorTests(unittest.TestCase):
         self.assertEqual(subject.compare_behavior([a, b], [b, a], "threads")["matching"], 2)
         self.assertEqual(subject.compare_behavior([a, b], [b, a])["matching"], 0)
 
+    def test_track_errors_locate_the_offending_call(self):
+        row = dict(function="f", args=[], result=0)
+        tagged = dict(row, thread="worker", case="read")
+        with self.assertRaisesRegex(ValueError, "actual call 2: .*thread"):
+            subject.compare_behavior([tagged], [tagged, row], "threads")
+        with self.assertRaisesRegex(ValueError, "reference call 1: .*case"):
+            subject.compare_behavior([row], [tagged], "cases")
+        with self.assertRaisesRegex(ValueError, "actual call 3: duplicate case from call 1"):
+            subject.compare_behavior([tagged], [tagged, dict(tagged, case="write"), tagged], "cases")
+
+
     def test_cases(self):
         a = dict(case="a", function="f", args=[], result=0, outputs=[0.1], callbacks=["a", "b"])
         b = dict(a, case="b")
