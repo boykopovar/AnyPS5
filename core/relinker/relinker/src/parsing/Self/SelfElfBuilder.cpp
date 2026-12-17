@@ -95,10 +95,10 @@ ByteCount PlaceRegions(const Image& image, std::vector<Region>& regions, ByteCou
 
 }
 
-std::vector<std::uint8_t> BuildSelfElf(Bytes data, const Image& image) {
+std::vector<std::uint8_t> BuildSelfElf(Bytes data, const Image& image, std::size_t limit) {
     auto regions = FindRegions(image);
     const auto bound = BindRegions(image, regions);
-    std::vector<std::uint8_t> output(PlaceRegions(image, regions, OutputLimit(data)));
+    std::vector<std::uint8_t> output(PlaceRegions(image, regions, std::min<ByteCount>(limit, OutputLimit(data))));
     for (const auto& region : regions) {
         const auto& segment = *region.Owner;
         const auto source = segment.ZeroFill ? segment.BackedSource : segment.Source;
