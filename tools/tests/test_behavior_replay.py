@@ -42,6 +42,17 @@ class BehaviorTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             subject.compare_behavior([a, a], [a], "cases")
 
+    def test_handle_scope_depends_on_comparison_mode(self):
+        first = dict(case="a", thread="producer", function="use", args=[{"$handle": 7}], result=0)
+        second = dict(first, case="b", thread="worker")
+        reference = [first, second]
+        actual = [dict(second, args=[{"$handle": 22}]), dict(first, args=[{"$handle": 11}])]
+        self.assertEqual(subject.compare_behavior(reference, actual, "cases")["matching"], 2)
+        result = subject.compare_behavior(reference, actual, "threads")
+        self.assertEqual(result["matching"], 1)
+        self.assertEqual(list(result["mismatches"]), ["worker"])
+
+
     def test_input(self):
         import tempfile
         with tempfile.TemporaryDirectory() as directory:
