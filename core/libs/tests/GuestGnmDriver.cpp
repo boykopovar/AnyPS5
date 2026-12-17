@@ -76,14 +76,32 @@ void TestColorMarker(ColorMarkerWriter write, std::uint32_t kind, const std::str
     }
 }
 
-template <typename TWriter>
-void TestLongestMarker(TWriter write, std::size_t length, const std::string& name) {
-    constexpr std::uint32_t longest = 0x4001u;
-    std::vector<std::uint32_t> words(longest + 1, 0xdeadbeefu);
+template <typename TWrite>
+void TestMarkerLimit(TWrite write, std::uint32_t kind, std::size_t colorBytes, const std::string& name) {
+    struct Case {
+        std::size_t payload;
+        std::uint32_t size;
+        bool fits;
+    };
+    constexpr std::array<Case, 9> cases{{{32748, 16381, true}, {32752, 16382, true}, {32755, 16382, true}, {32756, 16385, false}, {32759, 16385, false},
+        {32760, 16386, false}, {32763, 16386, false}, {32764, 16389, false}, {65536, 32774, false}}};
+    std::vector<std::uint32_t> words(32776, 0xdeadbeefu);
     const auto unchanged = words;
-    check(write(words.data(), longest + 1, std::string(length + 4, 'z').c_str()) == -1 && words == unchanged, "a " + name + " marker longer than a packet was accepted");
-    check(write(words.data(), longest, std::string(length, 'z').c_str()) == 0, "the longest " + name + " marker was not written");
-    check(words[0] == Header(0x10, longest - 1) && words[longest] == 0xdeadbeefu && WholePackets(words.data(), longest), "the longest " + name + " marker packet is wrong");
+    for (const auto& [payload, size, fits] : cases) {
+        const std::string text(payload - colorBytes, 'x');
+        const auto what = " " + name + " marker of " + std::to_string(text.size()) + " characters";
+        words = unchanged;
+        check(write(words.data(), size - 1, text.c_str()) == -1 && write(words.data(), size + 1, text.c_str()) == -1 && words == unchanged,
+            "the wrong size was accepted for a" + what);
+        if (!fits) {
+            check(ThrowsRuntimeError([&] { write(words.data(), size, text.c_str()); }), "no error for a" + what);
+            check(words == unchanged, "a refused packet was written for a" + what);
+            continue;
+        }
+        check(write(words.data(), size, text.c_str()) == 0, "nothing was written for a" + what);
+        check(words[0] == Header(0x10, size - 1) && words[1] == kind && WholePackets(words.data(), size) && words[size] == 0xdeadbeefu
+            && std::memcmp(&words[2], text.c_str(), text.size() + 1) == 0, "the packet is wrong for a" + what);
+    }
 }
 
 void TestWriters() {
@@ -127,14 +145,10 @@ void TestWriters() {
 
     TestColorMarker(sceGnmInsertPushColorMarker, 0x6875000eu, "push color");
     TestColorMarker(sceGnmInsertSetColorMarker, 0x6875000fu, "set color");
-
-    const auto withColor = [](ColorMarkerWriter write) {
-        return [write](std::uint32_t* cmd, std::uint32_t size, const char* marker) { return write(cmd, size, marker, 0x11223344u); };
-    };
-    TestLongestMarker(sceGnmInsertPushMarker, 32759, "push");
-    TestLongestMarker(sceGnmInsertSetMarker, 32759, "set");
-    TestLongestMarker(withColor(sceGnmInsertPushColorMarker), 32755, "push color");
-    TestLongestMarker(withColor(sceGnmInsertSetColorMarker), 32755, "set color");
+    TestMarkerLimit(sceGnmInsertPushMarker, 0x68750001u, 0, "push");
+    TestMarkerLimit(sceGnmInsertSetMarker, 0x68750003u, 0, "set");
+    TestMarkerLimit([](auto* cmd, auto size, const char* text) { return sceGnmInsertPushColorMarker(cmd, size, text, 0x11223344u); }, 0x6875000eu, 4, "push color");
+    TestMarkerLimit([](auto* cmd, auto size, const char* text) { return sceGnmInsertSetColorMarker(cmd, size, text, 0x11223344u); }, 0x6875000fu, 4, "set color");
 
     words.fill(0xdeadbeefu);
     unchanged = words;
