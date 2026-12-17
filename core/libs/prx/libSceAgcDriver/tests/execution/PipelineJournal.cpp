@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Shaders/ShaderRegistry.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ColorTargetLayout.hpp"
@@ -45,6 +46,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <filesystem>
 #include <fstream>
 #include <future>
@@ -735,6 +737,56 @@ void ReplayRacesDispatchTests() {
     Require(!error, "cannot put the journal back after the raced pipelines");
 }
 
+void IdentityLogTests() {
+    using namespace NarrowConstantStoreFixture;
+    Block compute(BlockBytes);
+    const auto words = AddressWords(compute);
+    const auto skipped = ComputeCode(11);
+    const auto replayed = ComputeCode(12);
+    const auto dispatch = [&](AgcDriver::VulkanDevice& device, const std::vector<std::uint32_t>& code) {
+        const auto result = CompileCompute(device, code, words, 32);
+        device.Dispatch(result, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(code.data()));
+        device.WaitIdle();
+    };
+    {
+        const auto device = OpenVulkanTestDevice();
+        Require(device != nullptr, "the device for the identity log recording could not be opened");
+        device->WaitForPipelineJournalReplay();
+        dispatch(*device, skipped);
+        dispatch(*device, replayed);
+        AgcDriver::Graphics::FlushPipelineJournal();
+    }
+    AgcDriver::ProfilePrint_nid_no_patch("[identity-log] replay\n");
+    SetEnvironment("APS5_PIPELINE_JOURNAL_ENTRIES", "0");
+    SetEnvironment("APS5_PIPELINE_JOURNAL_COMPUTE_ENTRIES", "1");
+    {
+        const auto device = OpenVulkanTestDevice();
+        Require(device != nullptr, "the device for the identity log replay could not be opened");
+        device->WaitForPipelineJournalReplay();
+        const auto created = device->ComputePipelinesCreated();
+        dispatch(*device, replayed);
+        Require(device->ComputePipelinesCreated() == created, "the newest pipeline was not built by the replay");
+        dispatch(*device, skipped);
+        Require(device->ComputePipelinesCreated() == created + 1, "the capped pipeline was not built at its first use");
+        const auto aheadCode = ComputeCode(14);
+        const auto ahead = CompileCompute(*device, aheadCode, words, 32);
+        AgcDriver::ProfilePrint_nid_no_patch("[identity-log] ahead\n");
+        Require(device->ComputePipelineAhead(ahead) == AgcDriver::VulkanDevice::PipelineAhead::Start, "a new compute pipeline was not handed out for a build ahead");
+        device->PrebuildComputePipeline(ahead, reinterpret_cast<std::uintptr_t>(aheadCode.data()));
+        Require(device->AwaitComputePipelineAhead(ahead, std::chrono::steady_clock::now() + std::chrono::seconds(10)), "the build ahead did not settle");
+        dispatch(*device, aheadCode);
+        const auto stagedCode = ComputeCode(15);
+        const auto staged = CompileCompute(*device, stagedCode, words, 32);
+        AgcDriver::ProfilePrint_nid_no_patch("[identity-log] speculative\n");
+        Require(device->ComputePipelineAhead(staged, AgcDriver::VulkanDevice::AheadDemand::Speculative) == AgcDriver::VulkanDevice::PipelineAhead::Start, "a new compute pipeline was not handed out for a speculative build");
+        device->PrebuildComputePipeline(staged, reinterpret_cast<std::uintptr_t>(stagedCode.data()));
+        Require(device->AwaitComputePipelineAhead(staged, std::chrono::steady_clock::now() + std::chrono::seconds(10)), "the speculative build did not settle");
+        dispatch(*device, stagedCode);
+        AgcDriver::ProfilePrint_nid_no_patch("[identity-log] end\n");
+    }
+    AgcDriver::ProfileOutput_nid_no_patch().Flush();
+}
+
 void NewestEntriesTests() {
     using namespace NarrowConstantStoreFixture;
     Block compute(BlockBytes);
@@ -1305,6 +1357,11 @@ int main(int argc, char** argv) {
         }
         if (argc >= 2 && std::string(argv[1]) == "--benchmark") {
             Benchmark(argc >= 3 ? static_cast<std::uint32_t>(std::strtoul(argv[2], nullptr, 10)) : 24u);
+            return 0;
+        }
+        if (argc >= 2 && std::string(argv[1]) == "--identity-log") {
+            IdentityLogTests();
+            std::puts("pipeline journal identity log passed");
             return 0;
         }
         if (argc >= 2 && std::string(argv[1]) == "--compute-bench") {
