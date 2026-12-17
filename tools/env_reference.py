@@ -478,7 +478,7 @@ def _statement_end(code, at):
     if _ATTRIBUTE.match(code, at):
         return _statement_end(code, _closing(code, at) + 1)
     if _CASE_HEAD.match(code, at):
-        depth, index = 0, at
+        depth, ternaries, index = 0, 0, at
         while index < len(code):
             if code[index] in "([{":
                 depth += 1
@@ -486,8 +486,12 @@ def _statement_end(code, at):
                 depth -= 1
             elif depth == 0 and code.startswith("::", index):
                 index += 1
+            elif depth == 0 and code[index] == "?":
+                ternaries += 1
             elif depth == 0 and code[index] == ":":
-                return _statement_end(code, index + 1)
+                if ternaries == 0:
+                    return _statement_end(code, index + 1)
+                ternaries -= 1
             index += 1
         return len(code)
     head = _CONTROL_HEAD.match(code, at)

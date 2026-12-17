@@ -147,9 +147,11 @@ class ShortHeapTableTests(unittest.TestCase):
         self.assertEqual(short_heap_tables(text), [])
 
     def test_a_case_labelled_body_ends_with_its_statement(self):
-        text = ("void* api[10]{};\nvoid R() {\n    if (void* api[7] = {}; true)\n        switch (0) case 0: {}\n"
-                "    ApplicationHeapRegister_nid_no_patch(api);\n}\n")
-        self.assertEqual(short_heap_tables(text), [])
+        for label in ("case 0:", "case Ns::K:", "case k ? 1 : 2:"):
+            with self.subTest(label=label):
+                text = ("void* api[10]{};\nvoid R() {\n    if (void* api[7] = {}; true)\n        switch (0) " + label
+                        + " {}\n    ApplicationHeapRegister_nid_no_patch(api);\n}\n")
+                self.assertEqual(short_heap_tables(text), [])
 
     def test_a_class_after_preprocessor_lines(self):
         text = "#include <array>\nstruct H {\n    void R() { ApplicationHeapRegister_nid_no_patch(api); }\n    void* api[7];\n};\n"
