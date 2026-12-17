@@ -1,11 +1,10 @@
 import { BlobReader, Uint8ArrayReader, ZipReader, ZipWriter, configure } from "https://cdn.jsdelivr.net/npm/@zip.js/zip.js@2.7.57/lib/zip-no-worker.js/+esm";
-import { batchMemoryEstimate, batchOutputDirectory, MEMORY_LIMIT, memoryEstimate } from "./batch.mjs";
+import { batchMemoryEstimate, batchOutputDirectory, CONVERSION_LIMIT, MEMORY_LIMIT, memoryEstimate } from "./batch.mjs";
 import { translate } from "./i18n.mjs";
 
 configure({ useWebWorkers: false, useCompressionStream: false, chunkSize: 65536 });
 
-export { batchMemoryEstimate, batchOutputDirectory, memoryEstimate, MEMORY_LIMIT };
-export const CONVERSION_LIMIT = 256 * 1024 * 1024;
+export { batchMemoryEstimate, batchOutputDirectory, memoryEstimate, CONVERSION_LIMIT, MEMORY_LIMIT };
 export const ICON_LIMIT = 16 * 1024 * 1024;
 const MAX_ENTRIES = 100000;
 const moduleDirs = ["sce_module", "sce_modules", "prx"];
@@ -101,6 +100,10 @@ function isElf(header) {
 
 function isSelf(header) {
   return header !== null && SELF_MAGICS.some(magic => magic.every((byte, index) => header[index] === byte));
+}
+
+function isSelfInput(header, entry) {
+  return isSelf(header) && entry.uncompressedSize >= 0x400;
 }
 
 async function boundedBytes(entry, limit, locale) {
@@ -215,12 +218,20 @@ export class Archive {
         if (!hasMetadata && !pickedRoot) break;
         let executableCount = 0;
         let executableName;
+        const wrapped = [];
         for (const entry of files) {
           const name = entry.filename.slice(wrapper.length);
-          if (!name.includes("/") && isElf(await headerBytes(entry))) {
+          if (name.includes("/")) continue;
+          const header = await headerBytes(entry);
+          if (isSelfInput(header, entry)) wrapped.push(name);
+          if (isElf(header)) {
             executableName = name;
             if (++executableCount > 1) break;
           }
+        }
+        if (!executableCount) {
+          executableCount = wrapped.length;
+          executableName = wrapped[0];
         }
         if (executableCount !== 1 || (!hasMetadata && executableName.toLowerCase() !== "eboot.bin")) break;
       }
@@ -230,8 +241,9 @@ export class Archive {
     this.files = this.entries.filter(entry => entry.filename.startsWith(prefix) && entry.filename !== prefix).map(entry => ({ entry, name: entry.filename.slice(prefix.length) }));
     const present = directory => this.files.some(item => item.name.startsWith(directory + "/"));
     if (present("sce_module") && present("sce_modules")) throw new Error(translate(locale, "duplicateModuleDirs"));
-    const executables = [];
+    let executables = [];
     this.modules = [];
+    const wrapped = [];
     const selfContainers = [];
     const selfModules = [];
     for (let index = 0; index < this.files.length; index++) {
@@ -243,14 +255,17 @@ export class Archive {
       if (module && item.name.endsWith(".guest.prx")) continue;
       const header = await headerBytes(item.entry);
       if (module) {
-        if (isElf(header)) this.modules.push(item);
+        if (isElf(header) || isSelfInput(header, item.entry)) this.modules.push(item);
         else if (isSelf(header)) selfModules.push(item.name);
       } else if (isElf(header)) {
         executables.push(item);
+      } else if (isSelfInput(header, item.entry)) {
+        wrapped.push(item);
       } else if (isSelf(header)) {
         selfContainers.push(item.name);
       }
     }
+    if (!executables.length) executables = wrapped;
     if (executables.length !== 1) {
       if (selfContainers.length > 0) throw new Error(translate(locale, "selfNotElf", { names: selfContainers.join(", ") }));
       if (executables.length === 0 && !this.files.some(item => item.name.startsWith("sce_sys/"))) throw new Error(translate(locale, "notPs5App"));
