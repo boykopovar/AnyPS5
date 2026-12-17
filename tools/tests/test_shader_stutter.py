@@ -67,6 +67,20 @@ class StutterTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             subject.analyze_stutter(self.trace(), 16, [dict(job, end_us=50)])
 
+    def test_miss_crosses_from_on_budget_to_slow_frame(self):
+        trace = Trace([dict(ph="i", name="present", ts=t, args=dict(present=i))
+                       for i, t in enumerate([0, 16000, 34000])])
+        job = dict(shader="vs", queued_us=9000, start_us=12000, end_us=19000, cache="miss")
+        result = subject.analyze_stutter(trace, 16, [job])
+        self.assertEqual(result["frames_with_activity"], 2)
+        self.assertEqual(len(result["slow"]), 1)
+        slow = result["slow"][0]
+        self.assertEqual(slow["frame_ms"], 18)
+        self.assertEqual(slow["shader_misses"], {"vs": 1})
+        self.assertEqual(slow["by_phase_ms"], {"job": 3})
+        self.assertEqual(result["slow_overlap_ms"], 3)
+
+
     def test_unknown(self):
         self.assertIsNone(subject.category("DrawPipeline.Drain.packet"))
         with self.assertRaises(ValueError):
