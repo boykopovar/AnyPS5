@@ -31,6 +31,7 @@
 #include <mutex>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace {
@@ -187,6 +188,11 @@ void FillTable(const GuestBlock& block) {
     }
 }
 
+bool& HeapMode() {
+    static bool heap = false;
+    return heap;
+}
+
 ShaderRecompiler::RecompileResult Compile(AgcDriver::VulkanDevice& device, const GuestBlock& table, std::span<const std::uint32_t> code = TableCode, std::array<std::uint32_t, 3> partialThreads = {}, std::uint32_t pushBytes = 128) {
     const auto srtAddress = AddressOf(Srt.data());
     const std::array<std::uint32_t, 2> userData{static_cast<std::uint32_t>(srtAddress), static_cast<std::uint32_t>(srtAddress >> 32u)};
@@ -206,7 +212,7 @@ ShaderRecompiler::RecompileResult Compile(AgcDriver::VulkanDevice& device, const
     };
     auto result = ShaderRecompiler::Recompile(request);
     const auto binding = std::find_if(result.bindings.begin(), result.bindings.end(), [](const ShaderRecompiler::DescriptorBinding& candidate) { return candidate.role == ShaderRecompiler::DescriptorRole::ImageTable; });
-    Require(binding != result.bindings.end() && binding->guestDescriptor.size() == static_cast<std::size_t>(Records) * 8u, "image table variants: the shader does not bind the whole table");
+    Require(HeapMode() || (binding != result.bindings.end() && binding->guestDescriptor.size() == static_cast<std::size_t>(Records) * 8u), "image table variants: the shader does not bind the whole table");
     return result;
 }
 
@@ -501,6 +507,31 @@ void RunThreadDimensions(AgcDriver::VulkanDevice& device, const GuestBlock& bloc
     }
 }
 
+void RunRawHeap(AgcDriver::VulkanDevice& device, const GuestBlock& block) {
+    Prepare(block);
+    SetRecord(block, 0, block.Texels(Written), Wide);
+    SetRecord(block, 1, block.Texels(Written), Narrow);
+    const auto result = Compile(device, block);
+    const auto stale = Dispatch(device, result, 0);
+    Store(device, block.Texels(Written), Narrow);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    const auto address = AddressOf(block.Texels(Written));
+    const auto narrowBytes = GuestBytes(block.Texels(Written), Narrow);
+    static_cast<void>(AgcDriver::Graphics::StorageTexture::TakeOrderedSkipCounts());
+    const auto fresh = Dispatch(device, result, 0);
+    const auto ordered = AgcDriver::Graphics::StorageTexture::TakeOrderedSkipCounts();
+    const bool stillPending = AgcDriver::Graphics::StorageTexture::FindPending(address, narrowBytes) != nullptr;
+    Require(fresh != stale, "image table variants (heap): the wide entry over a narrow image's pending write read the bytes from before the write");
+    Require(stillPending || ordered.flushes != 0u, "image table variants (heap): the wide entry waited for the narrow image's results to be stored back");
+    if (stillPending) static_cast<void>(AgcDriver::Graphics::StorageTexture::FlushPending(address, narrowBytes, nullptr, "image table variants heap reference"));
+    device.WaitIdle();
+    AgcDriver::Graphics::ClearCachedTextures(device.Device());
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    const auto reference = Dispatch(device, result, 0);
+    Require(fresh == reference, "image table variants (heap): the wide entry's texels differ from the stored bytes read through its own layout");
+    std::printf("image table variants (heap): a wide entry over a narrow image's pending write reads its bytes through its own layout, fresh and without a CPU wait (%s)\n", stillPending ? "composed on the GPU" : "store-back recorded in GPU order");
+}
+
 void RunTests(AgcDriver::VulkanDevice& device, const GuestBlock& block) {
     RunTied(device, block);
     RunProof(device, block);
@@ -517,7 +548,8 @@ void RunTests(AgcDriver::VulkanDevice& device, const GuestBlock& block) {
 
 }
 
-int main() {
+int main(int argc, char** argv) {
+    HeapMode() = argc > 1 && std::string_view(argv[1]) == "--heap";
 #ifdef _WIN32
     _putenv_s("APS5_NO_FAST_REVALIDATE", "1");
 #else
@@ -527,6 +559,10 @@ int main() {
         GuestBlock block;
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
+        if (HeapMode()) {
+            RunRawHeap(*device, block);
+            return 0;
+        }
         RunTests(*device, block);
         std::puts("image table variants tests passed");
         return 0;
