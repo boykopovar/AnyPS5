@@ -53,9 +53,12 @@ def repository():
     return os.environ.get("GITHUB_REPOSITORY") or gh("repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner").strip()
 
 
+REMOTE_HEAD_TIMEOUT = 5
+
+
 def _github_repo_slug(url):
     text = (url or "").strip().rstrip("/")
-    for prefix in ("https://github.com/", "http://github.com/", "ssh://git@github.com/", "git@github.com:"):
+    for prefix in ("https://github.com/", "http://github.com/", "ssh://git@github.com/", "ssh://git@github.com:22/", "git@github.com:"):
         if text.lower().startswith(prefix):
             slug = text[len(prefix):].removesuffix(".git").strip("/")
             if "/" in slug:
@@ -68,9 +71,9 @@ def _advertised_remote_head_branch(remote):
     try:
         result = subprocess.run(
             ["git", "ls-remote", "--symref", "--quiet", "--", remote, "HEAD"],
-            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=REMOTE_HEAD_TIMEOUT,
         )
-    except OSError:
+    except (OSError, subprocess.TimeoutExpired):
         return None
     if result.returncode == 0:
         for line in result.stdout.splitlines():
