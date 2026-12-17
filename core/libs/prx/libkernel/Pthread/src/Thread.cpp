@@ -1252,9 +1252,10 @@ private:
 
 #ifdef _WIN32
 std::shared_ptr<PthreadPrivate> RetainLiveGuestThread(PthreadPrivate* thread) {
-    const auto live = LockLiveGuestThread(thread);
+    auto live = LockLiveGuestThread(thread);
     if (!live.owns_lock()) return nullptr;
     thread->references.fetch_add(1, std::memory_order_relaxed);
+    live.unlock();
     return std::shared_ptr<PthreadPrivate>(thread, ReleaseThread);
 }
 #endif
