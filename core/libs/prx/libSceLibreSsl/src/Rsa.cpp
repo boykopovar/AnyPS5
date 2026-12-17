@@ -2085,12 +2085,18 @@ LibreSslRsa* DecodeRsaPrivateKey(const unsigned char** input, long length, const
     auto* rsa = RSA_new_nid_postfix();
     if (!rsa) return nullptr;
     Cursor fields {sequence.content, sequence.length};
-    Element version;
-    bool decoded = ReadPrimitive(fields, 2, version, function) && DecodeLong(version, rsa->version);
-    for (void** number : {&rsa->n, &rsa->e, &rsa->d, &rsa->p, &rsa->q, &rsa->dmp1, &rsa->dmq1, &rsa->iqmp}) {
-        Element integer;
-        decoded = decoded && ReadPrimitive(fields, 2, integer, function) &&
-                  (*number = NewBignum(integer.content, static_cast<std::size_t>(integer.length))) != nullptr;
+    bool decoded = false;
+    try {
+        Element version;
+        decoded = ReadPrimitive(fields, 2, version, function) && DecodeLong(version, rsa->version);
+        for (void** number : {&rsa->n, &rsa->e, &rsa->d, &rsa->p, &rsa->q, &rsa->dmp1, &rsa->dmq1, &rsa->iqmp}) {
+            Element integer;
+            decoded = decoded && ReadPrimitive(fields, 2, integer, function) &&
+                      (*number = NewBignum(integer.content, static_cast<std::size_t>(integer.length))) != nullptr;
+        }
+    } catch (...) {
+        RSA_free_nid_postfix(rsa);
+        throw;
     }
     if (!decoded || fields.length) {
         RSA_free_nid_postfix(rsa);

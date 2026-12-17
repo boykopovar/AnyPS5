@@ -123,6 +123,44 @@ constexpr char Sha256AbcSignature[] =
 constexpr int DigestSha256 = 672;
 constexpr int PkeyRsa = 6;
 
+int liveAllocations = 0;
+
+void* APS5_VABI CountingAllocate(std::size_t size) {
+    void* const result = std::malloc(size);
+    if (result) ++liveAllocations;
+    return result;
+}
+
+void APS5_VABI CountingFree(void* pointer) {
+    if (pointer) --liveAllocations;
+    std::free(pointer);
+}
+
+void* APS5_VABI CountingCalloc(std::size_t count, std::size_t size) {
+    void* const result = std::calloc(count, size);
+    if (result) ++liveAllocations;
+    return result;
+}
+
+void* APS5_VABI CountingReallocate(void* pointer, std::size_t size) {
+    void* const result = std::realloc(pointer, size);
+    if (result && !pointer) ++liveAllocations;
+    if (!result && size == 0 && pointer) --liveAllocations;
+    return result;
+}
+
+void* APS5_VABI CountingAlign(std::size_t, std::size_t) {
+    throw std::logic_error("unexpected aligned allocation");
+}
+
+void* APS5_VABI CountingRealign(void*, std::size_t, std::size_t) {
+    return nullptr;
+}
+
+int APS5_VABI CountingPosixAlign(void**, std::size_t, std::size_t) {
+    return 12;
+}
+
 struct TestPkey {
     int type;
     int saveType;
@@ -365,11 +403,17 @@ std::string HexBytes(const char* hex) {
     return bytes;
 }
 
-std::string Pkcs8WithTail(const char* tail) {
+std::string Pkcs8WithTail(const char* tail, const char* from = nullptr, const char* to = nullptr) {
     const std::string pem = Pkcs8Key;
     const auto begin = pem.find('\n') + 1;
     std::string der = Base64Decode(pem.substr(begin, pem.find("-----END") - begin));
     Require(der.size() == 0x15A && static_cast<unsigned char>(der[1]) == 0x82);
+    if (from) {
+        const std::string original = HexBytes(from);
+        const auto position = der.find(original);
+        Require(position != std::string::npos && der.find(original, position + 1) == std::string::npos);
+        der.replace(position, original.size(), HexBytes(to));
+    }
     der += HexBytes(tail);
     const std::size_t length = der.size() - 4;
     der[2] = static_cast<char>(length >> 8);
@@ -415,6 +459,15 @@ void TestAttributes() {
     };
     for (const char* tail : rejected) RequireBioFailure(Pkcs8WithTail(tail), {Error(9, 13)});
     RequireThrows([] { ReadBio(Pkcs8WithTail("A080" "3011" FRIENDLY_NAME "31041E02006B" "0000")); });
+    for (const char* tail : {"", "A013" "3011" FRIENDLY_NAME "31041E02006B"}) {
+        for (const char* to : {"224100D2", "2203010001"}) {
+            const char* from = to[2] == '4' ? "024100D2" : "0203010001";
+            const std::string text = Pkcs8WithTail(tail, from, to);
+            const int before = liveAllocations;
+            RequireThrows([&] { ReadBio(text); });
+            Require(liveAllocations == before);
+        }
+    }
 }
 
 void TestCertificate() {
@@ -448,7 +501,10 @@ void TestUnreadableTarget() {
 }
 
 int main() {
-    void* const api[10] {};
+    void* const api[10] {reinterpret_cast<void*>(CountingAllocate), reinterpret_cast<void*>(CountingFree),
+                         reinterpret_cast<void*>(CountingCalloc), reinterpret_cast<void*>(CountingReallocate),
+                         reinterpret_cast<void*>(CountingAlign), reinterpret_cast<void*>(CountingRealign),
+                         reinterpret_cast<void*>(CountingPosixAlign)};
     ApplicationHeapRegister_nid_no_patch(api);
     TestKeys();
     TestReuse();
