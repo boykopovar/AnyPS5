@@ -725,7 +725,7 @@ DepthSamplingState prepareDepthSampling(const Context& context, const DepthTarge
     if (!target.htilePipeAligned && std::adjacent_find(metadata.begin(), metadata.end(), [](std::uint32_t first, std::uint32_t second) { return first != second; }) != metadata.end()) return refuse("native multisample depth HTILE that is not pipe-aligned holds more than one word");
     if (state.aliasDepth && state.depthAlias && !std::all_of(metadata.begin(), metadata.end(), [&](std::uint32_t word) { return htileProvesClear(word, target.htileDepthOnly, *state.aliasDepth); })) state.aliasDepth.reset();
     const float depthClear = state.aliasDepth.value_or(target.clearDepth);
-    const bool rawDepth = target.htileDepthOnly && !target.gcn && !state.depthAlias && std::ranges::all_of(metadata, [](std::uint32_t word) { return (word & 15u) == 15u; });
+    const bool rawDepth = target.htileDepthOnly && !target.gcn && !state.depthAlias && !state.aliasDepth && std::ranges::all_of(metadata, [](std::uint32_t word) { return (word & 15u) == 15u; });
     if (rawDepth) {
         if (target.format == VK_FORMAT_D16_UNORM || HostDepthFormat(context, target.format) != target.format) return refuse("native multisample depth import from expanded HTILE requires a D32 host image of the guest format");
         const MultisampleTextureLayout layout(TextureTileMode::kZ64KBX, 4u, target.samples, target.extent.width, target.extent.height, 1u, target.pipeBankXor);

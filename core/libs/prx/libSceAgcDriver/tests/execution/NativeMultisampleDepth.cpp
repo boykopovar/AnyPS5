@@ -4780,6 +4780,51 @@ void CheckExpandedHtilePlanes(Context context, std::uint32_t samples, bool withS
     std::printf("Native depth samples=%u stencil=%u: planes with expanded HTILE imported sample by sample, after a write-back and from guest memory; partly expanded HTILE refused\n", samples, withStencil);
 }
 
+void CheckExpandedHtileUnderColorTargets(Context context, std::uint32_t samples, std::size_t colorTargets) {
+    constexpr VkExtent2D extent{5u, 3u};
+    constexpr float planeValue = 0.5f, colorValue = 0.25f;
+    const auto depthBytes = static_cast<std::size_t>(MultisampledDepthBytes_nid_no_patch(extent, 4u, samples));
+    TargetMemory memory(depthBytes), metadata(65536u);
+    const auto storeWords = [](std::byte* data, std::size_t bytes, std::uint32_t word) { std::fill_n(reinterpret_cast<std::uint32_t*>(data), bytes / sizeof(word), word); };
+    storeWords(memory.Data(), depthBytes, std::bit_cast<std::uint32_t>(planeValue));
+    storeWords(metadata.Data(), static_cast<std::size_t>(HtileMetadataBytes(extent)), 0xfffc000fu);
+    DepthTarget target{memory.Address(), 0u, extent, VK_FORMAT_D32_SFLOAT, 1.0f, 0u, metadata.Address(), false, samples};
+    target.depthSwizzle = 24u;
+    target.iterate256 = target.htilePipeAligned = target.htileDepthOnly = true;
+    ColorTarget color{};
+    color.address = color.surfaceAddress = memory.Address();
+    color.extent = color.surfaceExtent = extent;
+    color.format = VK_FORMAT_R32_SFLOAT;
+    color.elementBytes = 4u;
+    color.tileMode = ColorTileMode::RenderTarget;
+    color.samples = samples;
+    color.bytes = static_cast<std::size_t>(extent.width) * extent.height * color.elementBytes;
+    const auto colorBytes = static_cast<std::size_t>(MultisampledColorBytes(color));
+    Recorder recorder(context);
+    recorder.Activate();
+    struct Cleanup {
+        Recorder& recorder;
+        Context context;
+        ~Cleanup() { recorder.Sync(); ClearCachedTextures(context.device); ClearDepthSurfaces(context.device); ClearMultisampleTargets(context.device); }
+    } cleanup{recorder, context};
+    MaterializeMultisampleTargetClear(context, color);
+    const auto pattern = std::bit_cast<std::uint32_t>(colorValue);
+    Require(MultisampledColorFillAbsorbs(color.address, colorBytes, pattern), "the colour target over the expanded depth plane did not absorb its clear");
+    NoteDepthMetadataFill(color.address, colorBytes, pattern);
+    NoteColorMetadataFill(color.address, colorBytes, pattern);
+    MaterializeMultisampleTargetClear(context, color);
+    if (colorTargets == 2u) {
+        auto other = color;
+        other.format = VK_FORMAT_R16G16_SFLOAT;
+        MultisampleTargetView(context, other);
+    }
+    const auto aliases = MultisampleColorTargetsOver(memory.Address(), depthBytes);
+    Require(aliases.size() == colorTargets && aliases.front().bytes == depthBytes && aliases.front().value && aliases.front().value->float32[0] == colorValue, "the colour targets over the expanded depth plane are not the ones the case needs");
+    DepthSurfaceView(context, target);
+    TargetRefuses([&] { CachedSampledTexture(context, DepthSampleWords(target)); }, unprovenHtileRefusal);
+    std::printf("Native depth samples=%u: a depth plane with expanded HTILE under %zu colour target(s) refused\n", samples, colorTargets);
+}
+
 int CheckFillOverPendingImports() {
     std::shared_ptr<AgcDriver::VulkanDevice> device = OpenVulkanTestDevice();
     if (device == nullptr) return VulkanTestSkipped;
@@ -7224,6 +7269,11 @@ int main(int argc, char** argv) {
                     const auto format = withStencil ? VK_FORMAT_D32_SFLOAT_S8_UINT : VK_FORMAT_D32_SFLOAT;
                     if (HostDepthFormat(importing, format) != format || !DepthSupported(importing, format, samples) || !UnevenPlaneImports(importing, {129u, 67u}, samples).depth) { ++unavailable; continue; }
                     CheckExpandedHtilePlanes(importing, samples, withStencil);
+                    ++checked;
+                }
+                if (!DepthSupported(importing, VK_FORMAT_D32_SFLOAT, samples) || (importing.limits.framebufferColorSampleCounts & samples) == 0u) { ++unavailable; continue; }
+                for (const std::size_t colorTargets : {1u, 2u}) {
+                    CheckExpandedHtileUnderColorTargets(importing, samples, colorTargets);
                     ++checked;
                 }
             }
