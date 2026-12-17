@@ -403,9 +403,6 @@ std::uint32_t EmitParameterDeltaF32(SpirvEmitterState& state, std::uint32_t lhsF
     const auto f32 = TypeF32(state);
     const auto boolean = TypeBool(state);
     const auto rawBits = Unary(state, spv::OpBitcast, u32, Binary(state, spv::OpFSub, f32, lhsF32, rhsF32));
-    if (!state.program.Metadata().directedF32Interpolation) {
-        return rawBits;
-    }
     const auto lhsBits = Unary(state, spv::OpBitcast, u32, lhsF32);
     const auto rhsBits = Unary(state, spv::OpBitcast, u32, rhsF32);
     const auto lhsMag = Binary(state, spv::OpBitwiseAnd, u32, lhsBits, ConstantU32(state, 0x7fffffffu));
@@ -415,7 +412,7 @@ std::uint32_t EmitParameterDeltaF32(SpirvEmitterState& state, std::uint32_t lhsF
     const auto anyNan = Binary(state, spv::OpLogicalOr, boolean, lhsNan, isNan(rhsMag));
     const auto negatedRhs = Binary(state, spv::OpBitwiseXor, u32, rhsBits, ConstantU32(state, 0x80000000u));
     const auto nanBits = Binary(state, spv::OpBitwiseOr, u32, Select(state, u32, lhsNan, lhsBits, negatedRhs), ConstantU32(state, 0x00400000u));
-    if (state.float32DenormPreserve && !state.float32FlushToZero) {
+    if (!state.program.Metadata().directedF32Interpolation || (state.float32DenormPreserve && !state.float32FlushToZero)) {
         return Select(state, u32, anyNan, nanBits, rawBits);
     }
     const auto scaleUp = [&](std::uint32_t bits, std::uint32_t mag) {
