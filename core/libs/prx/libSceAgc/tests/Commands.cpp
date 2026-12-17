@@ -451,13 +451,16 @@ void testEndOfPipeAddressPatch() {
     expectFailure([&] { sceAgcQueueEndOfPipeActionPatchAddress(const_cast<std::uint32_t*>(readOnlyRelease), label(0x1000u)); });
     expectFailure([&] { sceAgcQueueEndOfPipeActionPatchAddress(const_cast<std::uint32_t*>(readOnlyEvent), label(0x1000u)); });
     check(readOnlyRelease[3] == 0 && readOnlyRelease[4] == 0 && readOnlyEvent[2] == 0 && readOnlyEvent[3] == (1u << 29u), "an address patch of a read-only packet changed it");
+    constexpr int invalidPacket = static_cast<int>(0x8a6c000cu);
     std::array<std::uint32_t, 6> foreign{Agc::Command::Header(0x37u, 6), 0, 0, 1u << 29u, 0, 0};
     const auto foreignBefore = foreign;
-    expectFailure([&] { sceAgcQueueEndOfPipeActionPatchAddress(foreign.data(), label(0x1000u)); });
+    check(sceAgcQueueEndOfPipeActionPatchAddress(foreign.data(), label(0x1000u)) == invalidPacket, "an address patch of a WRITE_DATA packet did not report an invalid packet");
     check(foreign == foreignBefore, "a six-dword non-EVENT_WRITE_EOP packet was patched");
     std::array<std::uint32_t, 8> nop{Agc::Command::Header(0x10u, 8), 0, 0, 0, 0, 0, 0, 0};
     const auto nopBefore = nop;
-    expectFailure([&] { sceAgcQueueEndOfPipeActionPatchAddress(nop.data(), label(0x1000u)); });
+    check(sceAgcQueueEndOfPipeActionPatchAddress(nop.data(), label(0x1000u)) == invalidPacket, "an address patch of a NOP packet did not report an invalid packet");
+    check(sceAgcQueueEndOfPipeActionPatchAddress(nop.data(), label(0x1002u)) == invalidPacket, "an address patch of a NOP packet checked the address before the packet");
+    check(sceAgcQueueEndOfPipeActionPatchAddress(nop.data() + 1, label(0x1000u)) == invalidPacket, "an address patch of a packet body did not report an invalid packet");
     check(nop == nopBefore, "a NOP packet was patched");
 }
 

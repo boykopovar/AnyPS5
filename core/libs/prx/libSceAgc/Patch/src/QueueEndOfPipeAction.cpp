@@ -10,6 +10,8 @@
 
 namespace {
 
+constexpr int InvalidPacket = static_cast<int>(0x8a6c000cu);
+
 std::uint32_t readHeader(const std::uint32_t* cmd, const char* function) {
     Agc::Command::CheckAddress(reinterpret_cast<std::uintptr_t>(cmd), 4, function);
     std::uint32_t header = 0;
@@ -55,7 +57,7 @@ int APS5_VABI sceAgcQueueEndOfPipeActionPatchAddress(std::uint32_t* cmd, const v
         packet[3] = (packet[3] & 0xffff0000u) | static_cast<std::uint32_t>(guestAddress >> 32u);
         writeWords(cmd, packet, 2, 2, __func__);
     } else {
-        Agc::Command::ValidatePacket(&header, 0x47u, 6, __func__);
+        return InvalidPacket;
     }
     return 0;
 }
