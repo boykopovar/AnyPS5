@@ -46,6 +46,7 @@ def analyze_stutter(trace, budget, jobs=(), report=None):
     frames = trace.frames(None)
     starts = [row[1] for row in frames]
     activity = defaultdict(lambda: defaultdict(list))
+    budget_us = budget * 1000
     identities = defaultdict(list)
 
     def record(start, end, kind, shader=None):
@@ -53,8 +54,12 @@ def analyze_stutter(trace, budget, jobs=(), report=None):
             _, left, right, _ = frames[i]
             if left >= end:
                 break
-            if max(start, left) < min(end, right):
-                activity[i][kind].append((max(start, left), min(end, right)))
+            begin, finish = max(start, left), min(end, right)
+            if begin < finish:
+                spans = activity[i]
+                if right - left <= budget_us:
+                    continue
+                spans[kind].append((begin, finish))
                 if shader is not None:
                     identities[i].append(shader)
 
@@ -92,7 +97,7 @@ def analyze_stutter(trace, budget, jobs=(), report=None):
         peak = max(peak, depth)
     slow = []
     for i, left, right, present in frames:
-        if right - left <= budget * 1000:
+        if right - left <= budget_us:
             continue
         spans = activity.get(i, {})
         slow.append(dict(present=present, frame_ms=(right - left) / 1000,
