@@ -414,7 +414,6 @@ const char* APS5_VABI SSL_CIPHER_get_name_nid_disambig1_nid_postfix(const LibreS
 int APS5_VABI SSL_CTX_add1_chain_cert_nid_postfix(LibreSsl3SslCtx* context, LibreSsl3X509* certificate);
 int APS5_VABI SSL_CTX_set0_chain_nid_postfix();
 std::int64_t APS5_VABI SSL_CTX_set_timeout_nid_postfix(LibreSsl3SslCtx* context, std::int64_t timeout);
-std::int64_t APS5_VABI SSL_CTX_get_timeout_nid_postfix(const LibreSsl3SslCtx* context);
 int APS5_VABI SSL_CTX_set_quic_method_nid_postfix(LibreSsl3SslCtx* context, const void* quicMethod);
 int APS5_VABI SSL_CTX_get_verify_mode_nid_disambig1_nid_postfix(const LibreSsl3SslCtx* context);
 std::int64_t APS5_VABI SSL_SESSION_get_timeout_nid_postfix(const void* session);
