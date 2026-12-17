@@ -15,7 +15,9 @@ struct TypeInfoVtable;
 }
 
 extern "C" {
+extern LibcException::TypeInfoVtable _ZTVN10__cxxabiv117__class_type_infoE_nid_postfix;
 extern LibcException::TypeInfoVtable _ZTVN10__cxxabiv120__si_class_type_infoE_nid_postfix;
+extern LibcException::TypeInfoVtable _ZTVN10__cxxabiv121__vmi_class_type_infoE_nid_postfix;
 }
 
 namespace GuestLocale {
@@ -263,6 +265,45 @@ const CollateVtable ClassicCollateVtable{
     0, &ClassicCollateType, ClassicFacetBase, ClassicCollateCompare, ClassicCollateTransform, ClassicCollateHash,
 };
 
+std::int64_t APS5_VABI ClassicMessagesOpen(const LibcxxFacet*, const void*, const void*) {
+    NotImplemented_nid_no_patch(__func__);
+}
+
+void* APS5_VABI ClassicMessagesGet(void*, const LibcxxFacet*, std::int64_t, int, int, const void*) {
+    NotImplemented_nid_no_patch(__func__);
+}
+
+void APS5_VABI ClassicMessagesClose(const LibcxxFacet*, std::int64_t) {
+    NotImplemented_nid_no_patch(__func__);
+}
+
+struct MessagesVtable {
+    std::intptr_t offsetToTop;
+    const LibcException::MultipleTypeRecord<2>* type;
+    LibcxxFacetVtable base;
+    decltype(&ClassicMessagesOpen) open;
+    decltype(&ClassicMessagesGet) get;
+    decltype(&ClassicMessagesClose) close;
+};
+
+static_assert(offsetof(MessagesVtable, open) - offsetof(MessagesVtable, base) == 0x18);
+static_assert(offsetof(MessagesVtable, close) - offsetof(MessagesVtable, base) == 0x28);
+
+constexpr std::int64_t PublicBase = 2;
+
+const LibcException::TypeRecord ClassicMessagesBaseType{
+    reinterpret_cast<const void* const*>(&_ZTVN10__cxxabiv117__class_type_infoE_nid_postfix) + 2, "NSt3__113messages_baseE", nullptr,
+};
+
+const LibcException::MultipleTypeRecord<2> ClassicMessagesType{
+    reinterpret_cast<const void* const*>(&_ZTVN10__cxxabiv121__vmi_class_type_infoE_nid_postfix) + 2, "NSt3__18messagesIcEE", 0, 2,
+    {{&_ZTINSt3__16locale5facetE_nid_postfix, PublicBase}, {&ClassicMessagesBaseType, PublicBase}},
+};
+
+const MessagesVtable ClassicMessagesVtable{
+    0, &ClassicMessagesType, ClassicFacetBase, ClassicMessagesOpen, ClassicMessagesGet, ClassicMessagesClose,
+};
+
 }
 
 namespace GuestLocale {
@@ -271,9 +312,11 @@ LibcxxFacet* LibcxxClassicFacet_nid_no_patch(LibcxxLocaleId* id) {
     static ClassicNumpunctFacet<char> narrowNumpunct{{&ClassicNarrowNumpunctVtable.base, 1}, '.', ',', {}};
     static ClassicNumpunctFacet<char16_t> wideNumpunct{{&ClassicWideNumpunctVtable.base, 1}, u'.', u',', {}};
     static LibcxxFacet narrowCollate{&ClassicCollateVtable.base, 1};
+    static LibcxxFacet narrowMessages{&ClassicMessagesVtable.base, 1};
     if (id == &_ZNSt3__18numpunctIcE2idE_nid_postfix) return &narrowNumpunct.base;
     if (id == &_ZNSt3__18numpunctIwE2idE_nid_postfix) return &wideNumpunct.base;
     if (id == &_ZNSt3__17collateIcE2idE_nid_postfix) return &narrowCollate;
+    if (id == &_ZNSt3__18messagesIcE2idE_nid_postfix) return &narrowMessages;
     return nullptr;
 }
 
