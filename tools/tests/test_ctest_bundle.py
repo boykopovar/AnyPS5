@@ -404,6 +404,17 @@ class CTestBundleCliTests(BundleFixture, unittest.TestCase):
         self.assertEqual(missing.returncode, 2)
         self.assertFalse((self.root / "missing").exists())
 
+    def test_cli_error_names_the_bundle_directory(self):
+        directory = self.root / "broken-manifest"
+        directory.mkdir()
+        (directory / "manifest.json").write_text("{not json", encoding="utf-8")
+        result = subprocess.run([sys.executable, str(TOOL), "finish", "--directory", str(directory),
+                                 "--outcome", "failure"], cwd=self.source, capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn(str(directory), result.stderr)
+        self.assertIn("Expecting property name", result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+
     def test_cli_rejects_malformed_preparation_manifest(self):
         for index, value in enumerate(([], None, {"format": "wrong"},
                                        {"format": "anyps5-ctest-bundle/1", "phase": "prepared",
