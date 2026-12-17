@@ -309,7 +309,7 @@ public:
         if (read(status) > 0) return;
         const std::int32_t size = count();
         auto* elements = read(&object->elements);
-        if (size > 0 && elements && !GuestWritable_nid_no_patch(elements, sizeof(Element) * static_cast<std::size_t>(size)))
+        if (size > 1 && elements && !GuestWritable_nid_no_patch(elements, sizeof(Element) * static_cast<std::size_t>(size)))
             GuestFault_nid_no_patch(caller);
         UErrorCode error = U_ZERO_ERROR;
         uprv_sortArray(elements, size, sizeof(Element), compare, context, stable, &error);

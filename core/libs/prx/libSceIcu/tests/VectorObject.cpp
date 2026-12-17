@@ -1,6 +1,11 @@
 #include "prx/libSceIcu/VectorObject.hpp"
 #include "prx/libSceIcu/Configuration.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
+#include "prx/libc/include/GuestWriteWatch.hpp"
+#include "prx/libkernel/include/Api.hpp"
+#include <array>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -294,11 +299,20 @@ void TestCapacity() {
 
     failAllocations = true;
     CHECK(ensure(41) == 0 && status == MemoryAllocationError);
-    _ZN6icu_687UVector7setSizeEiR10UErrorCode_nid_postfix(self, 41, &status);
+    const auto failsAllocating = [&](auto call) {
+        status = Success;
+        call();
+        return status == MemoryAllocationError;
+    };
+    CHECK(failsAllocating([&] { _ZN6icu_687UVector7setSizeEiR10UErrorCode_nid_postfix(self, 41, &status); }));
     vector.object.capacity = 9;
-    _ZN6icu_687UVector10addElementEPvR10UErrorCode_nid_postfix(self, Pointer(10), &status);
-    _ZN6icu_687UVector15insertElementAtEiiR10UErrorCode_nid_postfix(self, 10, 0, &status);
-    _ZN6icu_687UVector12sortedInsertEiPFa8UElementS1_ER10UErrorCode_nid_postfix(self, 10, CompareTens, &status);
+    CHECK(failsAllocating([&] { _ZN6icu_687UVector10addElementEPvR10UErrorCode_nid_postfix(self, Pointer(10), &status); }));
+    CHECK(failsAllocating([&] { _ZN6icu_687UVector10addElementEiR10UErrorCode_nid_postfix(self, 10, &status); }));
+    CHECK(failsAllocating([&] { _ZN6icu_687UVector15insertElementAtEPviR10UErrorCode_nid_postfix(self, Pointer(10), 0, &status); }));
+    CHECK(failsAllocating([&] { _ZN6icu_687UVector15insertElementAtEiiR10UErrorCode_nid_postfix(self, 10, 0, &status); }));
+    CHECK(failsAllocating([&] { _ZN6icu_687UVector12sortedInsertEPvPFa8UElementS2_ER10UErrorCode_nid_postfix(self, Pointer(10), CompareTens, &status); }));
+    CHECK(failsAllocating([&] { _ZN6icu_687UVector12sortedInsertEiPFa8UElementS1_ER10UErrorCode_nid_postfix(self, 10, CompareTens, &status); }));
+    CHECK(failsAllocating([&] { _ZN6icu_687UVector12sortedInsertE8UElementPFaS1_S1_ER10UErrorCode_nid_postfix(self, Element{.pointer = Pointer(10)}, CompareTens, &status); }));
     failAllocations = false;
     CHECK(vector.object.capacity == 9 && vector.Holds({1, 2, 3, 4, 5, 6, 7, 8, 9}));
     vector.object.capacity = 40;
@@ -419,6 +433,149 @@ void TestSorting() {
     CHECK(Faults([&] { _ZN6icu_687UVector12sortedInsertEiPFa8UElementS1_ER10UErrorCode_nid_postfix(&tens.object, 1, nullptr, &tens.status); }));
 }
 
+struct SharedPages {
+    static constexpr std::size_t Bytes = 0x4000;
+    std::int64_t physical = 0;
+    std::array<Element*, 2> views{};
+
+    SharedPages() {
+        CHECK(sceKernelAllocateDirectMemory(0, 0x7fffffffffll, Bytes, 0, 0, &physical) == 0);
+        for (Element*& view : views) {
+            void* address = nullptr;
+            CHECK(sceKernelMapDirectMemory(&address, Bytes, 3, 0, physical, 0) == 0);
+            view = static_cast<Element*>(address);
+        }
+    }
+
+    ~SharedPages() {
+        for (Element* view : views) CHECK(sceKernelMunmap(reinterpret_cast<std::uint64_t>(view), Bytes) == 0);
+        CHECK(sceKernelReleaseDirectMemory(physical, Bytes) == 0);
+    }
+
+    SharedPages(const SharedPages&) = delete;
+    SharedPages& operator=(const SharedPages&) = delete;
+
+    void Protect(int protection) const {
+        CHECK(sceKernelMprotect(views[0], Bytes, protection) == 0);
+    }
+
+    static bool Watched() {
+#ifdef _WIN32
+        return GuestArena::GuestArenaWriteWatched_nid_postfix();
+#elif defined(__APPLE__)
+        return GuestWriteWatch::GuestWriteWatchAvailable_nid_postfix();
+#else
+        return false;
+#endif
+    }
+
+    bool TakeWrites() const {
+        const auto address = reinterpret_cast<std::uintptr_t>(views[0]);
+#ifdef _WIN32
+        std::array<void*, Bytes / 4096 + 1> pages{};
+        std::size_t count = pages.size();
+        CHECK(GuestArena::GuestArenaCollectWrites_nid_postfix(address, Bytes, pages.data(), &count, true));
+        return count != 0;
+#else
+        bool written = false;
+        GuestWriteWatch::GuestWriteWatchCollect_nid_postfix(address, Bytes, [](void* context, std::uintptr_t, std::uintptr_t) { *static_cast<bool*>(context) = true; }, &written);
+        return written;
+#endif
+    }
+};
+
+struct Borrowed {
+    Vector vector;
+    Element* own = vector.object.elements;
+
+    Borrowed(Element* elements, std::int32_t count) {
+        vector.object.elements = elements;
+        vector.object.count = count;
+    }
+
+    ~Borrowed() {
+        vector.object.elements = own;
+        vector.object.count = 0;
+    }
+};
+
+const SharedPages* sortedPages = nullptr;
+int comparisons = 0;
+int writesDuringSort = 0;
+
+void TakeWritesDuringSort() {
+    ++comparisons;
+    if (sortedPages && SharedPages::Watched() && sortedPages->TakeWrites()) ++writesDuringSort;
+}
+
+std::int8_t APS5_VABI CompareWatched(Element first, Element second) {
+    TakeWritesDuringSort();
+    return first.integer < second.integer ? -1 : first.integer > second.integer;
+}
+
+std::int32_t APS5_VABI CompareWatchedWithContext(const void*, const void* left, const void* right) {
+    TakeWritesDuringSort();
+    return static_cast<const Element*>(left)->integer - static_cast<const Element*>(right)->integer;
+}
+
+using Sorter = void (*)(Vector&);
+
+constexpr std::array<Sorter, 3> Sorters{
+    [](Vector& vector) { _ZN6icu_687UVector5sortiER10UErrorCode_nid_postfix(&vector.object, &vector.status); },
+    [](Vector& vector) { _ZN6icu_687UVector4sortEPFa8UElementS1_ER10UErrorCode_nid_postfix(&vector.object, CompareWatched, &vector.status); },
+    [](Vector& vector) { _ZN6icu_687UVector19sortWithUComparatorEPFiPKvS2_S2_ES2_R10UErrorCode_nid_postfix(&vector.object, CompareWatchedWithContext, nullptr, &vector.status); }};
+
+void TestSortingReadOnlyElements() {
+    const SharedPages pages;
+    pages.views[0][0].pointer = Pointer(2);
+    pages.views[0][1].pointer = Pointer(1);
+    pages.Protect(1);
+    for (const Sorter sort : Sorters) {
+        for (const std::int32_t count : {0, 1}) {
+            Borrowed borrowed(pages.views[0], count);
+            comparisons = 0;
+            sort(borrowed.vector);
+            CHECK(borrowed.vector.status == Success && comparisons == 0);
+        }
+        Borrowed borrowed(pages.views[0], 2);
+        CHECK(Faults([&] { sort(borrowed.vector); }));
+    }
+    Borrowed missing(nullptr, 1);
+    _ZN6icu_687UVector5sortiER10UErrorCode_nid_postfix(&missing.vector.object, &missing.vector.status);
+    CHECK(missing.vector.status == IllegalArgument);
+    Borrowed single(pages.views[0], 1);
+    _ZN6icu_687UVector19sortWithUComparatorEPFiPKvS2_S2_ES2_R10UErrorCode_nid_postfix(&single.vector.object, nullptr, nullptr, &single.vector.status);
+    CHECK(single.vector.status == IllegalArgument);
+    pages.Protect(3);
+    CHECK(pages.views[1][0].pointer == Pointer(2) && pages.views[1][1].pointer == Pointer(1));
+}
+
+void TestSortingWatchedElements() {
+    constexpr std::int32_t Count = 64;
+    const SharedPages pages;
+    for (const Sorter sort : Sorters) {
+        for (std::int32_t i = 0; i < Count; ++i) pages.views[0][i].pointer = Pointer(static_cast<std::uintptr_t>(Count - i));
+        const bool watched = SharedPages::Watched();
+        if (watched) {
+            CHECK(pages.TakeWrites());
+            CHECK(!pages.TakeWrites());
+        }
+        sortedPages = &pages;
+        comparisons = 0;
+        writesDuringSort = 0;
+        Borrowed borrowed(pages.views[0], Count);
+        sort(borrowed.vector);
+        sortedPages = nullptr;
+        CHECK(borrowed.vector.status == Success);
+        for (std::int32_t i = 0; i < Count; ++i) CHECK(pages.views[1][i].pointer == Pointer(static_cast<std::uintptr_t>(i + 1)));
+        if (watched) {
+            CHECK(pages.TakeWrites() || writesDuringSort > 0);
+            CHECK(comparisons == 0 || writesDuringSort > 1);
+            CHECK(!pages.TakeWrites());
+        }
+    }
+}
+
 void TestStack() {
     Vector stack({1, 2, 3, 2}, RecordDeleted);
     void* self = &stack.object;
@@ -447,6 +604,8 @@ int main() {
     TestEquality();
     TestAssign();
     TestSorting();
+    TestSortingReadOnlyElements();
+    TestSortingWatchedElements();
     TestStack();
     CHECK(liveAllocations == 0);
 }
