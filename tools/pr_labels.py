@@ -4,6 +4,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.parse
 from pathlib import Path
@@ -69,18 +70,24 @@ def _github_repo_slug(url):
 
 def _advertised_remote_head_branch(remote):
     try:
-        result = subprocess.run(
-            ["git", "ls-remote", "--symref", "--quiet", "--", remote, "HEAD"],
-            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=REMOTE_HEAD_TIMEOUT,
-        )
+        with tempfile.TemporaryFile(mode="w+b") as out:
+            result = subprocess.run(
+                ["git", "ls-remote", "--symref", "--quiet", "--", remote, "HEAD"],
+                stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.DEVNULL, timeout=REMOTE_HEAD_TIMEOUT,
+            )
+            if result.returncode == 0:
+                if result.stdout is not None:
+                    text = result.stdout.decode("utf-8", "replace") if isinstance(result.stdout, bytes) else result.stdout
+                else:
+                    out.seek(0)
+                    text = out.read().decode("utf-8", "replace")
+                for line in text.splitlines():
+                    if line.startswith("ref: ") and line.endswith("\tHEAD"):
+                        target = line[5:-5].strip()
+                        if target.startswith("refs/heads/"):
+                            return target.removeprefix("refs/heads/")
     except (OSError, subprocess.TimeoutExpired):
         return None
-    if result.returncode == 0:
-        for line in result.stdout.splitlines():
-            if line.startswith("ref: ") and line.endswith("\tHEAD"):
-                target = line[5:-5].strip()
-                if target.startswith("refs/heads/"):
-                    return target.removeprefix("refs/heads/")
     return None
 
 

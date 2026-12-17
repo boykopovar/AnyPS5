@@ -715,6 +715,21 @@ class DefaultBaseBranchTests(unittest.TestCase):
             with patch.object(pr_labels.subprocess, "run", side_effect=FileNotFoundError("git")):
                 self.assertEqual(pr_labels.default_base_branch("owner/fork"), "main")
 
+    def test_advertised_remote_head_uses_file_backed_stdout_without_pipes(self):
+        def fake_run(cmd, **kwargs):
+            self.assertNotIn("capture_output", kwargs)
+            self.assertIs(kwargs.get("stdin"), subprocess.DEVNULL)
+            self.assertIs(kwargs.get("stderr"), subprocess.DEVNULL)
+            stdout_file = kwargs.get("stdout")
+            self.assertIsNotNone(stdout_file)
+            self.assertNotEqual(stdout_file, subprocess.PIPE)
+            stdout_file.fileno()
+            stdout_file.write(b"ref: refs/heads/release\tHEAD\n1234\tHEAD\n")
+            return subprocess.CompletedProcess(cmd, 0, stdout=None, stderr=None)
+
+        with patch.object(pr_labels.subprocess, "run", side_effect=fake_run):
+            self.assertEqual(pr_labels._advertised_remote_head_branch("origin"), "release")
+
 
 if __name__ == "__main__":
     unittest.main()
