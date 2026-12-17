@@ -72,6 +72,8 @@ add_library(relinker_core STATIC
         ${CMAKE_CURRENT_SOURCE_DIR}/codegen/src/x86/F16cLowering.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/relinker/src/parsing/ElfReader.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/relinker/src/parsing/Self/SelfParser.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/relinker/src/parsing/Self/SelfElfBuilder.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/relinker/src/parsing/Self/SelfReader.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/relinker/src/parsing/Self/SelfSegmentLayout.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/relinker/src/parsing/RelrRelocations.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/relinker/src/analysis/SyscallScanner.cpp
