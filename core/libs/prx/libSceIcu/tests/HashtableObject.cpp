@@ -675,7 +675,7 @@ void GuestPointers() {
         bool threw = false;
         try {
             call();
-        } catch (const std::runtime_error&) {
+        } catch (const std::exception&) {
             threw = true;
         }
         Require(threw && errno == 71);

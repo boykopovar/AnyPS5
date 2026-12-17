@@ -65,7 +65,7 @@ std::int32_t ReadStatus(const std::int32_t* status, const char* function) {
     std::int32_t value = 0;
     const bool copied = GuestCopyIn_nid_no_patch(&value, status, sizeof(value));
     errno = savedErrno;
-    if (!copied) NotImplemented_nid_no_patch(function);
+    if (!copied) throw std::invalid_argument(std::string(function) + ": unreadable status");
     return value;
 }
 
@@ -74,7 +74,7 @@ void WriteStatus(std::int32_t* status, std::int32_t incoming, std::int32_t outgo
     const int savedErrno = errno;
     const bool copied = GuestCopyOut_nid_no_patch(status, &outgoing, sizeof(outgoing));
     errno = savedErrno;
-    if (!copied) NotImplemented_nid_no_patch(function);
+    if (!copied) throw std::invalid_argument(std::string(function) + ": unwritable status");
 }
 
 UHashtableObject* Object(UHashtableObject* self, const char* function) {
