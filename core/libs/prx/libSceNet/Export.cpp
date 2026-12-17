@@ -635,7 +635,6 @@ struct Resolver {
 };
 FlatSortedMap<int, Resolver> g_resolvers;
 FlatSortedMap<int, FlatSortedMap<int, std::uint64_t>> g_epoll_resolvers_reported;
-int g_next_sock = 32;
 int g_next_epoll = 0x4000;
 int g_next_pool = 1;
 constexpr int NET_RESOLVER_ID_FIRST = 1024;
