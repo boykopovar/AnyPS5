@@ -1,5 +1,6 @@
 import gzip
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -328,6 +329,22 @@ class DiffTests(unittest.TestCase):
         missing = subprocess.run([sys.executable, str(tool), str(a), str(Path(self.tmp.name) / "none.json.gz")], capture_output=True, text=True)
         self.assertEqual(missing.returncode, 2)
         self.assertIn("FAIL", missing.stderr)
+
+
+    def test_closed_output_pipe_keeps_the_exit_status_without_a_traceback(self):
+        a = write_trace(self.tmp.name, "a.json.gz", events(10000))
+        b = write_trace(self.tmp.name, "b.json.gz", events(12000))
+        for flags in ([], ["--json"]):
+            with self.subTest(flags=flags):
+                read_fd, write_fd = os.pipe()
+                os.close(read_fd)
+                try:
+                    done = subprocess.run([sys.executable, trace_diff.__file__, str(a), str(b), *flags],
+                                          stdout=write_fd, stderr=subprocess.PIPE)
+                finally:
+                    os.close(write_fd)
+                self.assertEqual(done.returncode, 0, done.stderr)
+                self.assertEqual(done.stderr, b"")
 
 
 if __name__ == "__main__":
