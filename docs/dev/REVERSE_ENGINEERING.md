@@ -176,6 +176,11 @@ can vary, or `--cases` for independent records with unique string `case` IDs. Th
 divergence in each mismatching track. Exit status 0 means the measurements match, 1 means they differ,
 and 2 indicates an input or usage error.
 
+For floating-point measurements, `python3 tools/behavior_replay.py reference.jsonl actual.jsonl --atol 0.125`
+accepts `1.0` versus `1.125` but reports `1.0` versus `1.25`. The limit is absolute and applies to every
+floating-point field, so check that the same tolerance makes sense for all recorded units. Integers still
+compare exactly. A change from `1` to `1.0` changes the parsed type and still counts as a divergence.
+
 ## Citing it
 
 In the pull request and in the library's [debt](debt/) entry, say:
