@@ -287,14 +287,24 @@ int APS5_VABI SSL_CTX_set_max_proto_version_nid_postfix(LibreSsl3SslCtx* context
 
 std::int64_t APS5_VABI SSL_CTX_set_timeout_nid_postfix(LibreSsl3SslCtx* context, std::int64_t timeout) {
     if (!context) return 0;
-    const auto previous = ReadField(context, &LibreSsl3SslCtx::sessionTimeout, __func__);
-    WriteField(context, &LibreSsl3SslCtx::sessionTimeout, timeout, __func__);
+    const auto* method = ReadField(context, &LibreSsl3SslCtx::method, __func__);
+    if (method == TLS_method_nid_postfix()) {
+        const auto previous = ReadField(context, &LibreSsl3SslCtx::sessionTimeout, __func__);
+        WriteField(context, &LibreSsl3SslCtx::sessionTimeout, timeout, __func__);
+        return previous;
+    }
+    auto* parent = reinterpret_cast<LibreSslCtx*>(context);
+    const auto previous = ReadField(parent, &LibreSslCtx::sessionTimeout, __func__);
+    WriteField(parent, &LibreSslCtx::sessionTimeout, timeout, __func__);
     return previous;
 }
 
 std::int64_t APS5_VABI SSL_CTX_get_timeout_nid_postfix(const LibreSsl3SslCtx* context) {
     if (!context) return 0;
-    return ReadField(context, &LibreSsl3SslCtx::sessionTimeout, __func__);
+    const auto* method = ReadField(context, &LibreSsl3SslCtx::method, __func__);
+    if (method == TLS_method_nid_postfix())
+        return ReadField(context, &LibreSsl3SslCtx::sessionTimeout, __func__);
+    return ReadField(reinterpret_cast<const LibreSslCtx*>(context), &LibreSslCtx::sessionTimeout, __func__);
 }
 
 int APS5_VABI SSL_CTX_get_verify_mode_nid_disambig1_nid_postfix(const LibreSsl3SslCtx* context) {
