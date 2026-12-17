@@ -41,6 +41,10 @@ void Run(AgcDriver::VulkanDevice& device, bool heap) {
     for (std::uint32_t pass = lazy ? 0u : 1u; pass < 2u; ++pass) {
     if (pass == 1u && lazy) {
         device.WaitIdle();
+        for (std::uint32_t iteration = 0u; iteration < guest.size(); ++iteration) {
+            const auto unresolved = iteration % 6u == 0u ? 0xdeadbeefu : 0u;
+            Require(guest[iteration].output[0] == unresolved, "lazy bindless: a key on its first use did not read the null descriptor at " + std::to_string(iteration) + " value=" + std::to_string(guest[iteration].output[0]));
+        }
         device.BindlessPresentWait();
         device.BindlessPresentWait();
     }
