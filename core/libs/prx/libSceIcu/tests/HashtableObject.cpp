@@ -695,6 +695,27 @@ void GuestPointers() {
     rejectsKeepingErrno([&] { _ZN6icu_689Hashtable8initSizeEPFi8UElementEPFaS1_S1_ES5_iR10UErrorCode_nid_postfix(&table, uhash_hashLong_nid_postfix, uhash_compareLong_nid_postfix, nullptr, 10, badStatus); });
 }
 
+std::int32_t* allocatorStatus = nullptr;
+
+void FailAllocatorStatus() {
+    if (allocatorStatus) *allocatorStatus = 7;
+}
+
+void AllocatorStatus() {
+    UHashtableObject table = Garbage();
+    std::int32_t status = 0;
+    allocatorStatus = &status;
+    onAllocate = FailAllocatorStatus;
+    _ZN6icu_689HashtableC1ER10UErrorCode_nid_postfix(&table, &status);
+    onAllocate = nullptr;
+    allocatorStatus = nullptr;
+    Require(status == 7);
+    Require(table.hash == nullptr);
+    table.hash = &table.hashObj;
+    _ZN6icu_689HashtableD1Ev_nid_postfix(&table);
+    Require(liveBlocks.empty());
+}
+
 int main() {
     std::int32_t status = 0;
     u_setMemoryFunctions_nid_postfix(nullptr, Allocate, Reallocate, Release, &status);
@@ -703,6 +724,7 @@ int main() {
     Failures();
     Init();
     GuestPointers();
+    AllocatorStatus();
     HostWrites();
 #ifdef _WIN32
     HeldWrites();
