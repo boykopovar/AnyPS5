@@ -15718,6 +15718,38 @@ void verifyReadWordsRegions() {
     require(submitted != 0u, "ReadWords left the queued labels it recorded in the open batch");
 }
 
+void verifyPinnedWordsSurviveReload() {
+    constexpr std::size_t ConstantWords = 8;
+    constexpr std::size_t OtherWord = 64;
+    alignas(4096) static std::array<std::uint32_t, 1024> words{};
+    static bool settled = false;
+    for (std::size_t index = 0; index < words.size(); ++index) words[index] = static_cast<std::uint32_t>(index + 1u);
+    settled = false;
+    const auto query = +[](std::uint64_t address, std::size_t bytes, std::span<std::byte>) {
+        using Pending = AgcDriver::ShaderMemory::PendingWrite;
+        const auto base = reinterpret_cast<std::uintptr_t>(words.data());
+        const auto overlaps = [&](std::size_t first, std::size_t count) { return address < base + (first + count) * sizeof(std::uint32_t) && base + first * sizeof(std::uint32_t) < address + bytes; };
+        if (overlaps(OtherWord, 1)) return Pending::Sync;
+        return !settled && overlaps(0, ConstantWords) ? Pending::Raw : Pending::None;
+    };
+    AgcDriver::ShaderMemory memory({}, query, nullptr, nullptr, query);
+    const auto address = reinterpret_cast<std::uintptr_t>(words.data());
+    const auto matchesGuest = [](const ShaderRecompiler::MemoryRegion& region) { return std::memcmp(region.bytes.data(), reinterpret_cast<const void*>(region.guestAddress), region.bytes.size()) == 0; };
+    std::array<std::uint32_t, ConstantWords> hull{};
+    require(memory.ReadWords(address, hull), "the hull's constants could not be read");
+    require(std::ranges::all_of(memory.PinnedRegions(), matchesGuest), "constants that did not change after they were pinned are reported as changed");
+    words[3] = 0x1234u;
+    settled = true;
+    std::array<std::uint32_t, 1> other{};
+    require(memory.ReadWords(address + OtherWord * sizeof(std::uint32_t), other), "the word recorded GPU work still writes could not be read");
+    std::array<std::uint32_t, ConstantWords> domain{};
+    require(memory.ReadWords(address, domain), "the domain's constants could not be read");
+    require(hull[3] == 4u && domain[3] == 0x1234u, "the synchronized read did not make the domain read its constants again");
+    require(std::ranges::all_of(memory.Regions(), matchesGuest), "the pages still hold the hull's constants, so this case does not cover a reload");
+    const auto pinned = memory.PinnedRegions();
+    require(std::ranges::any_of(pinned, [&](const auto& region) { return region.guestAddress == address && !matchesGuest(region); }), "constants pinned into the hull before they changed pass the final check once the domain has read them again");
+}
+
 int main(int argc, char** argv) {
     try {
         if (argc == 2 && std::string_view(argv[1]) == "--specialized-module-disk") {
@@ -16400,6 +16432,7 @@ int main(int argc, char** argv) {
         verifyAllocationChurnSnapshot();
         verifySnapshotAllocationMoves();
         verifyReadWordsRegions();
+        verifyPinnedWordsSurviveReload();
         std::cout << "Shader memory capture, strict validation and deterministic replay passed\n";
         return 0;
     } catch (const std::exception& error) {
