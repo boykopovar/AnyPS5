@@ -53,22 +53,82 @@ def repository():
     return os.environ.get("GITHUB_REPOSITORY") or gh("repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner").strip()
 
 
-def default_base_branch():
+def _github_repo_slug(url):
+    text = (url or "").strip().rstrip("/")
+    for prefix in ("https://github.com/", "http://github.com/", "ssh://git@github.com/", "git@github.com:"):
+        if text.lower().startswith(prefix):
+            slug = text[len(prefix):].removesuffix(".git").strip("/")
+            if "/" in slug:
+                return slug.lower()
+            return None
+    return None
+
+
+def _advertised_remote_head_branch(remote):
+    try:
+        result = subprocess.run(
+            ["git", "ls-remote", "--symref", "--quiet", "--", remote, "HEAD"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+        )
+    except OSError:
+        return None
+    if result.returncode == 0:
+        for line in result.stdout.splitlines():
+            if line.startswith("ref: ") and line.endswith("\tHEAD"):
+                target = line[5:-5].strip()
+                if target.startswith("refs/heads/"):
+                    return target.removeprefix("refs/heads/")
+    return None
+
+
+def _remote_head_branch(remote):
+    advertised = _advertised_remote_head_branch(remote)
+    if advertised:
+        return advertised
+    try:
+        result = subprocess.run(
+            ["git", "symbolic-ref", "--quiet", f"refs/remotes/{remote}/HEAD"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+        )
+    except OSError:
+        return None
+    prefix = f"refs/remotes/{remote}/"
+    if result.returncode == 0 and result.stdout.strip().startswith(prefix):
+        return result.stdout.strip().removeprefix(prefix)
+    return None
+
+
+def _matching_remotes(repo):
+    try:
+        result = subprocess.run(["git", "remote"], capture_output=True, text=True, encoding="utf-8", errors="replace")
+    except OSError:
+        return []
+    if result.returncode != 0:
+        return []
+    configured = [line.strip() for line in result.stdout.splitlines() if line.strip()]
+    ordered = [r for r in ("upstream", "origin") if r in configured] + [r for r in configured if r not in ("upstream", "origin")]
+    target = repo.strip().lower()
+    matches = []
+    for remote in ordered:
+        try:
+            url = subprocess.run(["git", "remote", "get-url", remote], capture_output=True, text=True, encoding="utf-8", errors="replace")
+        except OSError:
+            return matches
+        if url.returncode == 0 and _github_repo_slug(url.stdout) == target:
+            matches.append(remote)
+    return matches
+
+
+def default_base_branch(repo=None):
     for var in ("PR_LABELS_BASE", "GITHUB_BASE_REF"):
         value = os.environ.get(var, "").strip()
         if value:
             return value.removeprefix("refs/heads/")
-    for remote in ("upstream", "origin"):
-        try:
-            result = subprocess.run(
-                ["git", "symbolic-ref", "--quiet", f"refs/remotes/{remote}/HEAD"],
-                capture_output=True, text=True, encoding="utf-8", errors="replace",
-            )
-        except OSError:
-            return "main"
-        prefix = f"refs/remotes/{remote}/"
-        if result.returncode == 0 and result.stdout.strip().startswith(prefix):
-            return result.stdout.strip().removeprefix(prefix)
+    remotes = _matching_remotes(repo) if repo and repo.strip() else ("upstream", "origin")
+    for remote in remotes:
+        branch = _remote_head_branch(remote)
+        if branch:
+            return branch
     return "main"
 
 
@@ -229,7 +289,7 @@ def main(argv=None):
         if args.pr is not None:
             prs = [pull(json.loads(gh("api", f"repos/{repo}/pulls/{args.pr}")))]
         else:
-            base = urllib.parse.quote((args.base or default_base_branch()).strip(), safe="")
+            base = urllib.parse.quote((args.base or default_base_branch(repo)).strip(), safe="")
             prs = [pull(data) for data in decode_pages(gh("api", "--paginate", f"repos/{repo}/pulls?state=open&base={base}&per_page=100"))]
     except subprocess.CalledProcessError as error:
         parser.error((error.stderr or str(error)).strip())
