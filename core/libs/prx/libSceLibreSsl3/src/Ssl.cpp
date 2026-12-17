@@ -292,6 +292,11 @@ std::int64_t APS5_VABI SSL_CTX_set_timeout_nid_postfix(LibreSsl3SslCtx* context,
     return previous;
 }
 
+std::int64_t APS5_VABI SSL_CTX_get_timeout_nid_postfix(const LibreSsl3SslCtx* context) {
+    if (!context) return 0;
+    return ReadField(context, &LibreSsl3SslCtx::sessionTimeout, __func__);
+}
+
 int APS5_VABI SSL_CTX_get_verify_mode_nid_disambig1_nid_postfix(const LibreSsl3SslCtx* context) {
     if (!context)
         throw std::invalid_argument("SSL_CTX_get_verify_mode requires a context");

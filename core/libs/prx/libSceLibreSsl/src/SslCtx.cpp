@@ -16,7 +16,6 @@ static_assert(offsetof(LibreSslCtxInternal, exData) == 248);
 static_assert(offsetof(LibreSslCtxInternal, quietShutdown) == 292);
 static_assert(sizeof(LibreSslCtx) == 120);
 static_assert(offsetof(LibreSslCtx, certStore) == 16);
-static_assert(offsetof(LibreSslCtx, sessionTimeout) == 24);
 static_assert(offsetof(LibreSslCtx, verifyMode) == 48);
 static_assert(offsetof(LibreSslCtx, defaultPasswdCallback) == 96);
 static_assert(offsetof(LibreSslCtx, defaultPasswdCallbackUserdata) == 104);
@@ -471,13 +470,6 @@ int APS5_VABI SSL_CTX_add_client_CA_nid_postfix(LibreSslCtx* ctx, void* certific
     Internal(ctx, __func__);
     if (!certificate) return 0;
     NotImplemented_nid_no_patch(__func__);
-}
-
-std::int64_t APS5_VABI SSL_CTX_set_timeout_nid_postfix(LibreSslCtx* ctx, std::int64_t timeout) {
-    if (!ctx) return 0;
-    const std::int64_t previous = ReadField(ctx, &LibreSslCtx::sessionTimeout, __func__);
-    WriteField(ctx, &LibreSslCtx::sessionTimeout, timeout, __func__);
-    return previous;
 }
 
 int APS5_VABI SSL_CTX_set_session_id_context_nid_postfix(LibreSslCtx* ctx, const unsigned char* sidCtx, unsigned int length) {

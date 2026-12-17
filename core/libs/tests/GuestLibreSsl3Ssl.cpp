@@ -437,17 +437,24 @@ void CheckContextTimeout() {
     std::memset(&guarded, 0x5A, sizeof(guarded));
     guarded.object.sessionTimeout = 7200;
     auto expected = Bytes(guarded);
+    Require(SSL_CTX_get_timeout_nid_postfix(&guarded.object) == 7200, "initial timeout");
+    Require(Same(guarded, expected), "timeout getter changed the context");
     Require(SSL_CTX_set_timeout_nid_postfix(&guarded.object, 7200) == 7200, "same timeout");
     Require(Same(guarded, expected), "same timeout changed the context");
     Require(SSL_CTX_set_timeout_nid_postfix(&guarded.object, 300) == 7200, "previous timeout");
     Require(guarded.object.sessionTimeout == 300, "new timeout");
+    Require(SSL_CTX_get_timeout_nid_postfix(&guarded.object) == 300, "updated timeout");
     guarded.object.sessionTimeout = 7200;
     Require(Same(guarded, expected), "timeout changed another field");
     const auto large = std::numeric_limits<std::int64_t>::max();
     Require(SSL_CTX_set_timeout_nid_postfix(&guarded.object, large) == 7200, "timeout before the 64-bit value");
+    Require(SSL_CTX_get_timeout_nid_postfix(&guarded.object) == large, "64-bit timeout getter");
     Require(SSL_CTX_set_timeout_nid_postfix(&guarded.object, -1) == large, "64-bit timeout");
+    Require(SSL_CTX_get_timeout_nid_postfix(&guarded.object) == -1, "negative timeout getter");
     Require(SSL_CTX_set_timeout_nid_postfix(&guarded.object, 0) == -1, "negative timeout");
+    Require(SSL_CTX_get_timeout_nid_postfix(&guarded.object) == 0, "zero timeout getter");
     Require(SSL_CTX_set_timeout_nid_postfix(&guarded.object, 0) == 0, "zero timeout");
+    Require(SSL_CTX_get_timeout_nid_postfix(nullptr) == 0, "null context getter");
     Require(SSL_CTX_set_timeout_nid_postfix(nullptr, 300) == 0, "null context");
 }
 
@@ -693,6 +700,7 @@ void CheckGuestPointers() {
     Rejects([&] { SSL_CTX_set_min_proto_version_nid_postfix(unmappedContext, 0x0303); }, "minimum on an unmapped context");
     Rejects([&] { SSL_CTX_set_max_proto_version_nid_postfix(unmappedContext, 0x0303); }, "maximum on an unmapped context");
     Rejects([&] { SSL_CTX_set_timeout_nid_postfix(unmappedContext, 300); }, "timeout on an unmapped context");
+    Rejects([&] { SSL_CTX_get_timeout_nid_postfix(unmappedContext); }, "timeout getter on an unmapped context");
     Rejects([&] { SSL_CTX_set_quic_method_nid_postfix(unmappedContext, &quic); }, "QUIC method on an unmapped context");
     Rejects([&] { SSL_CTX_set_keylog_callback_nid_postfix(unmappedContext, KeylogLine); }, "keylog on an unmapped context");
 
@@ -713,10 +721,12 @@ void CheckGuestPointers() {
     context.minProtoVersion = 0;
     context.maxProtoVersion = 0;
     context.quicMethod = nullptr;
+    context.sessionTimeout = 7200;
     {
         ReadOnlyPage page;
         LibreSsl3SslCtx* readOnly = page.Set(context);
         page.Protect();
+        Require(SSL_CTX_get_timeout_nid_postfix(readOnly) == 7200, "timeout getter on a read-only context");
         Rejects([&] { SSL_CTX_set_min_proto_version_nid_postfix(readOnly, 0x0303); }, "minimum on a read-only context");
         Rejects([&] { SSL_CTX_set_max_proto_version_nid_postfix(readOnly, 0x0303); }, "maximum on a read-only context");
         Rejects([&] { SSL_CTX_set_timeout_nid_postfix(readOnly, 300); }, "timeout on a read-only context");
