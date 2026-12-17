@@ -631,7 +631,7 @@ static int QueryVirtualRange(const void* addr, int flags, VirtualQueryInfo* info
   if (perms.size() < 3 || perms[0] != 'r') return SCE_KERNEL_ERROR_EACCES;
   info->start = begin;
   info->end = end;
-  writable = perms[1] == 'w';
+  writable = perms[1] == 'w' || GuestWriteWatch::GuestWriteWatchWritesArmed_nid_postfix(address, 1);
   executable = perms[2] == 'x';
   found = true;
   break;

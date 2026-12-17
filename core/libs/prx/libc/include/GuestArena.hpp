@@ -158,17 +158,17 @@ public:
 
 class KernelWrite {
 public:
-    KernelWrite(void* pointer, std::size_t bytes) : quiet(bytes != 0 && GuestWriteWatch::GuestWriteWatchBeginQuietWrite_nid_no_patch()) {
-        if (!quiet && bytes != 0) full.emplace(pointer, bytes);
+    KernelWrite(void* pointer, std::size_t bytes) : quiet(bytes != 0 ? GuestWriteWatch::GuestWriteWatchBeginQuietWrite_nid_no_patch(pointer, bytes) : -1) {
+        if (quiet == 0) full.emplace(pointer, bytes);
     }
     ~KernelWrite() {
-        if (quiet) GuestWriteWatch::GuestWriteWatchEndQuietWrite_nid_no_patch();
+        if (quiet > 0) GuestWriteWatch::GuestWriteWatchEndQuietWrite_nid_no_patch(quiet);
     }
     KernelWrite(const KernelWrite&) = delete;
     KernelWrite& operator=(const KernelWrite&) = delete;
 
 private:
-    bool quiet;
+    int quiet;
     std::optional<HostWrite> full;
 };
 

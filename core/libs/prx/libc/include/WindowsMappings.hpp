@@ -1990,6 +1990,7 @@ private:
             auto& page = views.at(address + done).page;
             ++page->hostAliases;
             pages.push_back(page);
+            notifyAliases(*page, allSubpages);
         }
     }
 

@@ -655,6 +655,7 @@ public:
         eraseProtections(begin, end);
         cut(_unlearned, begin, end);
         _unlearned.emplace(begin, end);
+        LinuxWriteTrapsDrop(pageStart(begin), pageEnd(end));
     }
 
     void Forget(std::uintptr_t begin, std::uintptr_t end) {
@@ -673,6 +674,7 @@ public:
         if (!dropped.empty()) _dropped.fetch_add(1, std::memory_order_release);
         eraseProtections(begin, end);
         cut(_unlearned, begin, end);
+        LinuxWriteTrapsDrop(pageStart(begin), pageEnd(end));
     }
 
     bool SetResolver(void (*resolver)(std::uintptr_t, std::uintptr_t)) {
@@ -788,6 +790,7 @@ public:
             if (unlearnedOverlaps(begin, end)) ++_protects;
             if (::mprotect(reinterpret_cast<void*>(begin), end - begin, protection) != 0) return errno;
             reprotect(pageStart(begin), pageEnd(end), protection);
+            LinuxWriteTrapsDrop(pageStart(begin), pageEnd(end));
             return 0;
         });
     }
@@ -1214,16 +1217,40 @@ public:
         _sink.store(sink, std::memory_order_release);
     }
 
-    bool BeginQuiet() {
-        if (_everArmed.load(std::memory_order_seq_cst)) return false;
-        _quiet.fetch_add(1, std::memory_order_seq_cst);
-        if (!_everArmed.load(std::memory_order_seq_cst)) return true;
-        _quiet.fetch_sub(1, std::memory_order_seq_cst);
+    int BeginQuiet(std::uintptr_t begin, std::uintptr_t end) {
+        if (end <= begin || _everArmed.load(std::memory_order_seq_cst)) return 0;
+        const auto first = pageStart(begin);
+        for (std::size_t slot = 0; slot < QuietSlots; ++slot) {
+            std::uintptr_t expected = 0;
+            if (!_quietSlots[slot].begin.compare_exchange_strong(expected, first, std::memory_order_seq_cst)) continue;
+            _quietSlots[slot].end.store(pageEnd(end), std::memory_order_seq_cst);
+            if (!_everArmed.load(std::memory_order_seq_cst)) return static_cast<int>(slot) + 1;
+            EndQuiet(static_cast<int>(slot) + 1);
+            return 0;
+        }
+        return 0;
+    }
+
+    void EndQuiet(int slot) {
+        if (slot <= 0 || static_cast<std::size_t>(slot) > QuietSlots) return;
+        _quietSlots[slot - 1].end.store(0, std::memory_order_seq_cst);
+        _quietSlots[slot - 1].begin.store(0, std::memory_order_seq_cst);
+    }
+
+    bool quietOverlaps(std::uintptr_t first, std::uintptr_t last) const {
+        for (const auto& slot : _quietSlots) {
+            const auto begin = slot.begin.load(std::memory_order_seq_cst);
+            if (begin == 0) continue;
+            const auto end = slot.end.load(std::memory_order_seq_cst);
+            if (end == 0 || (begin < last && first < end)) return true;
+        }
         return false;
     }
 
-    void EndQuiet() {
-        _quiet.fetch_sub(1, std::memory_order_seq_cst);
+    std::size_t quietHolds() const {
+        std::size_t held = 0;
+        for (const auto& slot : _quietSlots) held += slot.begin.load(std::memory_order_acquire) != 0 ? 1u : 0u;
+        return held;
     }
 
     bool Active() const {
@@ -1233,13 +1260,15 @@ public:
     std::size_t Arm(std::uintptr_t begin, std::uintptr_t end) {
         if (end <= begin) return 0;
         _everArmed.store(true, std::memory_order_seq_cst);
-        if (_quiet.load(std::memory_order_seq_cst) != 0 || !Available()) return 0;
+        if (!Available()) return 0;
         const auto first = pageStart(begin);
         const auto last = pageEnd(end);
+        if (quietOverlaps(first, last)) return 0;
         if (!GuestArena::GuestArenaContains_nid_postfix(reinterpret_cast<const void*>(first), last - first)) return 0;
         std::size_t armed = 0;
         static_cast<void>(ReadTraps::Get().ProtectUntrapped(first, last, [&] {
             const std::lock_guard lock(_lock);
+            reconcile();
             for (const auto& [hostBegin, hostEnd] : _hostWrites)
                 if (hostBegin < last && first < hostEnd) return false;
             if (armedLocked(first, last)) {
@@ -1263,6 +1292,7 @@ public:
 
     bool Armed(std::uintptr_t begin, std::uintptr_t end) {
         const std::lock_guard lock(_lock);
+        reconcile();
         return armedLocked(pageStart(begin), pageEnd(end));
     }
 
@@ -1270,6 +1300,7 @@ public:
         std::vector<std::pair<std::uintptr_t, std::uintptr_t>> dropped;
         {
             const std::lock_guard lock(_lock);
+            reconcile();
             auto run = _armed.upper_bound(first);
             if (run != _armed.begin()) --run;
             while (run != _armed.end() && run->first < last) {
@@ -1300,6 +1331,7 @@ public:
     void Disarm(std::uintptr_t begin, std::uintptr_t end) {
         if (end <= begin) return;
         const std::lock_guard lock(_lock);
+        reconcile();
         static_cast<void>(open(pageStart(begin), pageEnd(end)));
     }
 
@@ -1308,6 +1340,7 @@ public:
         std::vector<std::pair<std::uintptr_t, std::uintptr_t>> opened;
         {
             const std::lock_guard lock(_lock);
+            reconcile();
             opened = open(pageStart(begin), pageEnd(end));
         }
         const auto sink = _sink.load(std::memory_order_acquire);
@@ -1336,7 +1369,7 @@ public:
     void State(bool* installed, bool* everArmed, std::size_t* registered, std::size_t* quiet) {
         if (installed != nullptr) *installed = _running.load(std::memory_order_acquire);
         if (everArmed != nullptr) *everArmed = _everArmed.load(std::memory_order_acquire);
-        if (quiet != nullptr) *quiet = static_cast<std::size_t>(_quiet.load(std::memory_order_acquire));
+        if (quiet != nullptr) *quiet = quietHolds();
         if (registered != nullptr) {
             const std::lock_guard lock(_lock);
             *registered = _hostWrites.size();
@@ -1352,7 +1385,7 @@ public:
     }
 
     bool HandleFault(std::uintptr_t address) {
-        if (!_everArmed.load(std::memory_order_acquire) || _pages.load(std::memory_order_acquire) == 0) return false;
+        if (!_everArmed.load(std::memory_order_acquire)) return false;
         const KeepErrno keep;
         const auto page = pageStart(address);
         const auto started = std::chrono::steady_clock::now();
@@ -1360,15 +1393,38 @@ public:
         std::uintptr_t last = 0;
         {
             const std::lock_guard lock(_lock);
+            if (faultOpened(page) || recentlyOpened(page)) return true;
             auto run = _armed.upper_bound(page);
             if (run == _armed.begin()) return false;
             --run;
-            if (run->second.end <= page || run->second.open) return false;
-            const auto opened = open(page, page + PageBytes);
-            if (opened.empty()) return false;
-            first = opened.front().first;
-            last = opened.front().second;
+            if (run->second.end <= page) return false;
+            if (run->second.open) return true;
+            std::atomic<std::uintptr_t>* slot = nullptr;
+            for (auto& candidate : _faulted) {
+                std::uintptr_t expected = 0;
+                if (candidate.compare_exchange_strong(expected, page, std::memory_order_acq_rel)) {
+                    slot = &candidate;
+                    break;
+                }
+            }
+            if (slot != nullptr) {
+                if (::mprotect(reinterpret_cast<void*>(page), PageBytes, PROT_READ | PROT_WRITE) != 0) {
+                    slot->store(0, std::memory_order_release);
+                    return false;
+                }
+                first = page;
+                last = page + PageBytes;
+                _pages.fetch_sub(1, std::memory_order_relaxed);
+            } else {
+                if (::mprotect(reinterpret_cast<void*>(run->first), run->second.end - run->first, PROT_READ | PROT_WRITE) != 0) return false;
+                run->second.open = true;
+                first = run->first;
+                last = run->second.end;
+                _pages.fetch_sub((last - first) / PageBytes, std::memory_order_relaxed);
+            }
+            _changes.fetch_add(1, std::memory_order_acq_rel);
         }
+        noteRecent(first, last);
         if (const auto sink = _sink.load(std::memory_order_acquire); sink != nullptr) sink(first, last, GuestWriteTrapTitle);
         _fired.fetch_add(1, std::memory_order_relaxed);
         _nanoseconds.fetch_add(static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - started).count()), std::memory_order_relaxed);
@@ -1466,9 +1522,48 @@ private:
                 continue;
             }
             _changes.fetch_add(1, std::memory_order_acq_rel);
+            noteRecent(from, to);
             opened.emplace_back(from, to);
         }
         return opened;
+    }
+
+    bool faultOpened(std::uintptr_t page) const {
+        for (const auto& slot : _faulted)
+            if (slot.load(std::memory_order_acquire) == page) return true;
+        return false;
+    }
+
+    void noteRecent(std::uintptr_t begin, std::uintptr_t end) {
+        auto& slot = _recent[_recentNext.fetch_add(1, std::memory_order_relaxed) % RecentRanges];
+        slot.end.store(0, std::memory_order_release);
+        slot.begin.store(begin, std::memory_order_release);
+        slot.end.store(end, std::memory_order_release);
+    }
+
+    bool recentlyOpened(std::uintptr_t page) const {
+        for (const auto& slot : _recent) {
+            const auto begin = slot.begin.load(std::memory_order_acquire);
+            const auto end = slot.end.load(std::memory_order_acquire);
+            if (begin <= page && page < end) return true;
+        }
+        return false;
+    }
+
+    void reconcile() {
+        for (auto& slot : _faulted) {
+            const auto page = slot.exchange(0, std::memory_order_acq_rel);
+            if (page == 0) continue;
+            auto run = _armed.upper_bound(page);
+            if (run == _armed.begin()) continue;
+            --run;
+            const auto runBegin = run->first;
+            const auto [runEnd, wasOpen] = run->second;
+            if (runEnd <= page || wasOpen) continue;
+            _armed.erase(run);
+            if (runBegin < page) _armed.emplace(runBegin, Run{page, false});
+            if (page + PageBytes < runEnd) _armed.emplace(page + PageBytes, Run{runEnd, false});
+        }
     }
 
     void start() {
@@ -1507,7 +1602,20 @@ private:
     std::atomic<std::uint64_t> _hostOpened{0};
     std::atomic<std::uint64_t> _rearms{0};
     std::atomic<bool> _everArmed{false};
-    std::atomic<std::int64_t> _quiet{0};
+    struct RecentRange {
+        std::atomic<std::uintptr_t> begin{0};
+        std::atomic<std::uintptr_t> end{0};
+    };
+    static constexpr std::size_t RecentRanges = 1024;
+    RecentRange _recent[RecentRanges];
+    std::atomic<std::size_t> _recentNext{0};
+    std::atomic<std::uintptr_t> _faulted[1024]{};
+    struct QuietSlot {
+        std::atomic<std::uintptr_t> begin{0};
+        std::atomic<std::uintptr_t> end{0};
+    };
+    static constexpr std::size_t QuietSlots = 256;
+    QuietSlot _quietSlots[QuietSlots];
     std::atomic<bool> _running{false};
     std::once_flag _started;
     struct sigaction _previousBus {};
@@ -2775,9 +2883,10 @@ public:
     std::size_t Arm(std::uintptr_t begin, std::uintptr_t end) {
         if (end <= begin) return 0;
         _everArmed.store(true, std::memory_order_seq_cst);
-        if (_quiet.load(std::memory_order_seq_cst) != 0 || !Available()) return 0;
+        if (!Available()) return 0;
         const auto first = pageStart(begin);
         const auto last = pageEnd(end);
+        if (quietOverlaps(first, last)) return 0;
         if (!GuestArena::GuestArenaContains_nid_postfix(reinterpret_cast<const void*>(first), last - first)) return 0;
         if (GuestArena::WindowsMappings::Get().ProtectsItself(first, last - first))
             return GuestArena::WindowsMappings::Get().ArmNotice(first, last - first) ? (last - first) / PageBytes : 0;
@@ -2915,16 +3024,40 @@ public:
         }
     }
 
-    bool BeginQuiet() {
-        if (_everArmed.load(std::memory_order_seq_cst)) return false;
-        _quiet.fetch_add(1, std::memory_order_seq_cst);
-        if (!_everArmed.load(std::memory_order_seq_cst)) return true;
-        _quiet.fetch_sub(1, std::memory_order_seq_cst);
+    int BeginQuiet(std::uintptr_t begin, std::uintptr_t end) {
+        if (end <= begin || _everArmed.load(std::memory_order_seq_cst)) return 0;
+        const auto first = pageStart(begin);
+        for (std::size_t slot = 0; slot < QuietSlots; ++slot) {
+            std::uintptr_t expected = 0;
+            if (!_quietSlots[slot].begin.compare_exchange_strong(expected, first, std::memory_order_seq_cst)) continue;
+            _quietSlots[slot].end.store(pageEnd(end), std::memory_order_seq_cst);
+            if (!_everArmed.load(std::memory_order_seq_cst)) return static_cast<int>(slot) + 1;
+            EndQuiet(static_cast<int>(slot) + 1);
+            return 0;
+        }
+        return 0;
+    }
+
+    void EndQuiet(int slot) {
+        if (slot <= 0 || static_cast<std::size_t>(slot) > QuietSlots) return;
+        _quietSlots[slot - 1].end.store(0, std::memory_order_seq_cst);
+        _quietSlots[slot - 1].begin.store(0, std::memory_order_seq_cst);
+    }
+
+    bool quietOverlaps(std::uintptr_t first, std::uintptr_t last) const {
+        for (const auto& slot : _quietSlots) {
+            const auto begin = slot.begin.load(std::memory_order_seq_cst);
+            if (begin == 0) continue;
+            const auto end = slot.end.load(std::memory_order_seq_cst);
+            if (end == 0 || (begin < last && first < end)) return true;
+        }
         return false;
     }
 
-    void EndQuiet() {
-        _quiet.fetch_sub(1, std::memory_order_seq_cst);
+    std::size_t quietHolds() const {
+        std::size_t held = 0;
+        for (const auto& slot : _quietSlots) held += slot.begin.load(std::memory_order_acquire) != 0 ? 1u : 0u;
+        return held;
     }
 
     bool Active() const {
@@ -2950,7 +3083,7 @@ public:
     void State(bool* installed, bool* everArmed, std::size_t* registered, std::size_t* quiet) {
         if (installed != nullptr) *installed = _running.load(std::memory_order_acquire);
         if (everArmed != nullptr) *everArmed = _everArmed.load(std::memory_order_acquire);
-        if (quiet != nullptr) *quiet = static_cast<std::size_t>(_quiet.load(std::memory_order_acquire));
+        if (quiet != nullptr) *quiet = quietHolds();
         if (registered != nullptr) {
             const std::lock_guard lock(_lock);
             *registered = _hostWrites.size();
@@ -3077,7 +3210,12 @@ private:
     std::atomic<std::uint64_t> _rearms{0};
     std::atomic<std::uint64_t> _alreadyArmed{0};
     std::atomic<bool> _everArmed{false};
-    std::atomic<std::int64_t> _quiet{0};
+    struct QuietSlot {
+        std::atomic<std::uintptr_t> begin{0};
+        std::atomic<std::uintptr_t> end{0};
+    };
+    static constexpr std::size_t QuietSlots = 256;
+    QuietSlot _quietSlots[QuietSlots];
     std::once_flag _started;
     std::atomic<bool> _running{false};
 };
@@ -3532,17 +3670,22 @@ bool GuestWriteWatchWriteTrapsActive_nid_no_patch() {
 #endif
 }
 
-bool GuestWriteWatchBeginQuietWrite_nid_no_patch() {
+int GuestWriteWatchBeginQuietWrite_nid_no_patch(const void* pointer, std::size_t bytes) {
 #if defined(APS5_WINDOWS_READ_TRAPS) || defined(APS5_LINUX_READ_TRAPS)
-    return WriteTraps::Get().BeginQuiet();
+    const auto begin = reinterpret_cast<std::uintptr_t>(pointer);
+    return WriteTraps::Get().BeginQuiet(begin, begin + bytes);
 #else
-    return true;
+    static_cast<void>(pointer);
+    static_cast<void>(bytes);
+    return -1;
 #endif
 }
 
-void GuestWriteWatchEndQuietWrite_nid_no_patch() {
+void GuestWriteWatchEndQuietWrite_nid_no_patch(int slot) {
 #if defined(APS5_WINDOWS_READ_TRAPS) || defined(APS5_LINUX_READ_TRAPS)
-    WriteTraps::Get().EndQuiet();
+    WriteTraps::Get().EndQuiet(slot);
+#else
+    static_cast<void>(slot);
 #endif
 }
 

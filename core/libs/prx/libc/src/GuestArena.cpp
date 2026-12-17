@@ -920,6 +920,7 @@ bool GuestArenaRecoverRead_nid_no_patch(EXCEPTION_POINTERS* exception) {
 }
 
 void GuestArenaSetProtection_nid_postfix(std::uintptr_t address, std::size_t bytes, std::uint32_t protection) {
+    GuestWriteWatch::GuestWriteWatchOpenWriteTraps_nid_postfix(address, bytes);
     WindowsMappings::Get().SetProtection(address, bytes, protection);
     const auto& arena = Arena::Get();
     const auto arenaEnd = arena.Base() + arena.Size();

@@ -68,6 +68,7 @@ void CheckQuiet() {
     {
         const GuestArena::KernelWrite kernel(region.base, 16);
         Require(GuestWriteWatchArmWrites_nid_postfix(region.Address(), Page) == 0u, "the first arm protected a page while a kernel write that began before it was open");
+        if (GuestWriteWatchWriteTrapsAvailable_nid_postfix() && GuestWriteWatchArmWrites_nid_postfix(region.Address(4), Page) == 0u) Require(false, "a kernel write held open over one page kept another page from being armed");
     }
 }
 

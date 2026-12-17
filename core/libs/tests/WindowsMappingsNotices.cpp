@@ -101,8 +101,11 @@ int main() {
         Require(mappings.NoticeArmed(one + subpage, subpage));
         Require(!mappings.NoticeArmed(one + subpage, 2 * subpage));
         Require(mappings.ArmNotice(one, view));
+        noticeCount = 0;
         auto* host = mappings.MapAlias(one, view);
         Require(host != nullptr);
+        Require(noticeCount == 3);
+        Require(Noticed(one, one + view) && Noticed(two, two + view) && Noticed(three, three + view));
         Require(!mappings.NoticeArmed(one, view));
         Require(!mappings.ArmNotice(one, view));
         mappings.UnmapAlias(host);

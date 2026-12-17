@@ -131,6 +131,18 @@ void CheckDisarm() {
     Require(notices.load() == 1u && noticeLog[0].begin == region.Address(3) && noticeLog[0].end == region.Address(4), "the store after a disarmed page did not fire for its own page");
 }
 
+void CheckGuestProtect() {
+    Region region(Block);
+    Require(GuestWriteWatchArmWrites_nid_postfix(region.Address(), 2 * Page) == 2u, "two pages were not armed");
+    const auto before = notices.load();
+    GuestArena::GuestArenaSetProtection_nid_postfix(region.Address(), Page, PAGE_READWRITE);
+    Require(notices.load() == before + 1u && noticeLog[before].reason == GuestWriteTrapHost && noticeLog[before].begin == region.Address() && noticeLog[before].end == region.Address(1), "a guest protection change over an armed page did not open it with a notice");
+    Require(!GuestWriteWatchWritesArmed_nid_postfix(region.Address(), Page), "a page the guest re-protected still reads as armed");
+    Require(GuestWriteWatchWritesArmed_nid_postfix(region.Address(1), Page), "a guest protection change opened a page outside its range");
+    region.base[0] = 3;
+    Require(notices.load() == before + 1u, "a store after the guest's protection change pushed a second notice");
+}
+
 void CheckQuiet() {
     Region region(Block);
     bool installed = true;
@@ -155,6 +167,7 @@ void CheckQuiet() {
     {
         const GuestArena::KernelWrite kernel(region.base, 16);
         Require(GuestWriteWatchArmWrites_nid_postfix(region.Address(), Page) == 0u, "the first arm protected a page while a kernel write that began before it was open");
+        Require(GuestWriteWatchArmWrites_nid_postfix(region.Address(4), Page) == 1u, "a kernel write held open over one page kept another page from being armed");
     }
     Require(GuestWriteWatchArmWrites_nid_postfix(region.Address(), Page) == 1u, "the first arm after the kernel write ended armed nothing");
     GuestWriteWatchWriteTrapState_nid_no_patch(&installed, &everArmed, &registered, &quiet);
@@ -420,7 +433,8 @@ int main(int argc, char** argv) {
         }
         GuestWriteWatchSetWriteTrapSink_nid_postfix(&Sink);
         const std::string_view mode(argv[1]);
-        if (mode == "arm") CheckArm();
+        if (mode == "guestprotect") CheckGuestProtect();
+        else if (mode == "arm") CheckArm();
         else if (mode == "rearm") CheckRearm();
         else if (mode == "disarm") CheckDisarm();
         else if (mode == "overlap") CheckOverlap();
