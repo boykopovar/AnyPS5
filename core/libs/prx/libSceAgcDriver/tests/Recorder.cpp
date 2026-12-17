@@ -12731,6 +12731,7 @@ void unitPendingScanTests(const Device& device, Recorder& recorder) {
         resource.baseAddress = address;
         resource.dccAddress = test.dcc ? address + keysOffset : 0;
         const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> reused{{{address, address + bytes}}};
+        recorder.FlushDeferredReleases();
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
         while (StorageTexture::AnyLiveOverlaps(reused)) {
             Require(std::chrono::steady_clock::now() < deadline, std::string(test.name) + ": prior live image still overlaps");
