@@ -187,7 +187,7 @@ void RequireRange(const char* first, const char* last) {
     if ((first == nullptr) != (last == nullptr) || last < first) throw std::invalid_argument("libc++ collate<char>: invalid range");
 }
 
-int APS5_VABI CollateCompare(const LibcxxFacet*, const char* first1, const char* last1, const char* first2, const char* last2) {
+int APS5_VABI ClassicCollateCompare(const LibcxxFacet*, const char* first1, const char* last1, const char* first2, const char* last2) {
     RequireRange(first1, last1);
     RequireRange(first2, last2);
     GuestCharacters left(first1, last1);
@@ -206,7 +206,7 @@ std::size_t LongAllocationSize(std::size_t size) {
     return (size + 1 + 15) & ~std::size_t{15};
 }
 
-void* APS5_VABI CollateTransform(void* result, const LibcxxFacet*, const char* first, const char* last) {
+void* APS5_VABI ClassicCollateTransform(void* result, const LibcxxFacet*, const char* first, const char* last) {
     RequireRange(first, last);
     const auto size = static_cast<std::size_t>(last - first);
     if (size <= ShortCapacity<char>) {
@@ -228,7 +228,7 @@ void* APS5_VABI CollateTransform(void* result, const LibcxxFacet*, const char* f
     return result;
 }
 
-std::int64_t APS5_VABI CollateHash(const LibcxxFacet*, const char* first, const char* last) {
+std::int64_t APS5_VABI ClassicCollateHash(const LibcxxFacet*, const char* first, const char* last) {
     RequireRange(first, last);
     constexpr unsigned shift = 56;
     constexpr std::uint64_t topNibble = std::uint64_t{0xf} << 60;
@@ -247,9 +247,9 @@ struct CollateVtable {
     std::intptr_t offsetToTop;
     const LibcException::TypeRecord* type;
     LibcxxFacetVtable base;
-    decltype(&CollateCompare) compare;
-    decltype(&CollateTransform) transform;
-    decltype(&CollateHash) hash;
+    decltype(&ClassicCollateCompare) compare;
+    decltype(&ClassicCollateTransform) transform;
+    decltype(&ClassicCollateHash) hash;
 };
 
 static_assert(offsetof(CollateVtable, compare) - offsetof(CollateVtable, base) == 0x18);
@@ -260,7 +260,7 @@ const LibcException::TypeRecord ClassicCollateType{
 };
 
 const CollateVtable ClassicCollateVtable{
-    0, &ClassicCollateType, ClassicFacetBase, CollateCompare, CollateTransform, CollateHash,
+    0, &ClassicCollateType, ClassicFacetBase, ClassicCollateCompare, ClassicCollateTransform, ClassicCollateHash,
 };
 
 }
