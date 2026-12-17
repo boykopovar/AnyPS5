@@ -420,14 +420,11 @@ std::uint32_t EmitParameterDeltaF32(SpirvEmitterState& state, std::uint32_t lhsF
     const auto f32 = TypeF32(state);
     const auto boolean = TypeBool(state);
     const auto rawBits = Unary(state, spv::OpBitcast, u32, Binary(state, spv::OpFSub, f32, lhsF32, rhsF32));
-    if (!state.program.Metadata().directedF32Interpolation) {
-        return rawBits;
-    }
     const auto lhsBits = Unary(state, spv::OpBitcast, u32, lhsF32);
     const auto rhsBits = Unary(state, spv::OpBitcast, u32, rhsF32);
     const auto lhsMag = Binary(state, spv::OpBitwiseAnd, u32, lhsBits, ConstantU32(state, 0x7fffffffu));
     const auto rhsMag = Binary(state, spv::OpBitwiseAnd, u32, rhsBits, ConstantU32(state, 0x7fffffffu));
-    if (state.float32DenormPreserve && !state.float32FlushToZero) {
+    if (!state.program.Metadata().directedF32Interpolation || (state.float32DenormPreserve && !state.float32FlushToZero)) {
         return SelectParameterDeltaNan(state, lhsF32, rhsF32, rawBits);
     }
     const auto scaleUp = [&](std::uint32_t bits, std::uint32_t mag) {
