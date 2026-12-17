@@ -63,6 +63,7 @@
 #include "BreakIteratorObject.hpp"
 #include "NormalizerObject.hpp"
 #include "VectorObject.hpp"
+#include "Vector32Object.hpp"
 #include "CodePoints.hpp"
 #include "Identified.hpp"
 #include "KnownCanonicalized.hpp"
