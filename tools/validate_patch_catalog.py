@@ -17,10 +17,13 @@ def unique_json_keys(pairs):
 
 
 def validate(directory, json_output=False):
+    index = Path(directory) / "index.json"
     try:
         entries = suggest_patches.read_catalog(directory, object_pairs_hook=unique_json_keys)
     except RecursionError as error:
-        raise ValueError("index.json is nested too deeply") from error
+        raise ValueError(f"index.json is nested too deeply (input: {index})") from error
+    except ValueError as error:
+        raise ValueError(f"{error} (input: {index})") from error
     seen_ids = {}
     errors = 0
     records = []
