@@ -2598,6 +2598,9 @@ void TestIssuingDistributionPoint() {
         Sequence({NameSet("Test CA"), NameSet("ab"), NameSet("CD")}),
         Join({issuerCanonical, Hex("310b300906035504030c026162"), Hex("310b300906035504030c026364")}), {0, 1, 2});
     RequireRelativeDistPointName({}, IssuerName("Test CA"), issuerCanonical, {0});
+    const Bytes uniqueIdentifier = Tlv(0x31, Sequence({Oid({0x55, 0x04, 0x2d}), Tlv(0x03, Bytes{0x00, 0x80})}));
+    RequireRelativeDistPointName(Sequence({Oid({0x55, 0x04, 0x2d}), Tlv(0x03, Bytes{0x00, 0x80})}),
+        Sequence({NameSet("Test CA"), uniqueIdentifier}), Join({issuerCanonical, uniqueIdentifier}), {0, 1});
 }
 
 void TestCachedExtensions() {
