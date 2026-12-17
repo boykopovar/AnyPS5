@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <exception>
 #include <initializer_list>
 #include <source_location>
@@ -318,6 +319,98 @@ void TestErrors() {
     RequireThrows([] { ReadFile(EcKey); });
 }
 
+std::string Base64Decode(const std::string& text) {
+    constexpr char alphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string bytes;
+    unsigned value = 0;
+    int bits = 0;
+    for (const char character : text) {
+        const char* found = std::strchr(alphabet, character);
+        if (!character || !found) continue;
+        value = value << 6 | static_cast<unsigned>(found - alphabet);
+        bits += 6;
+        if (bits >= 8) {
+            bits -= 8;
+            bytes += static_cast<char>(value >> bits & 0xFF);
+        }
+    }
+    return bytes;
+}
+
+std::string Base64Encode(const std::string& bytes) {
+    constexpr char alphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string text;
+    for (std::size_t index = 0; index < bytes.size(); index += 3) {
+        const std::size_t count = bytes.size() - index < 3 ? bytes.size() - index : 3;
+        unsigned value = 0;
+        for (std::size_t part = 0; part < 3; ++part)
+            value = value << 8 | (part < count ? static_cast<unsigned char>(bytes[index + part]) : 0u);
+        for (std::size_t part = 0; part < 4; ++part)
+            text += part <= count ? alphabet[value >> (18 - 6 * part) & 63] : '=';
+        if ((index + 3) % 48 == 0) text += '\n';
+    }
+    if (text.empty() || text.back() != '\n') text += '\n';
+    return text;
+}
+
+std::string HexBytes(const char* hex) {
+    std::string bytes;
+    for (; hex[0] && hex[1]; hex += 2) bytes += static_cast<char>(std::stoi(std::string(hex, 2), nullptr, 16));
+    return bytes;
+}
+
+std::string Pkcs8WithTail(const char* tail) {
+    const std::string pem = Pkcs8Key;
+    const auto begin = pem.find('\n') + 1;
+    std::string der = Base64Decode(pem.substr(begin, pem.find("-----END") - begin));
+    Require(der.size() == 0x15A && static_cast<unsigned char>(der[1]) == 0x82);
+    der += HexBytes(tail);
+    const std::size_t length = der.size() - 4;
+    der[2] = static_cast<char>(length >> 8);
+    der[3] = static_cast<char>(length & 0xFF);
+    return "-----BEGIN PRIVATE KEY-----\n" + Base64Encode(der) + "-----END PRIVATE KEY-----\n";
+}
+
+#define FRIENDLY_NAME "06092A864886F70D010914"
+
+void TestAttributes() {
+    RequireBioKey(Pkcs8WithTail(""));
+    const char* accepted[] {
+        "A013" "3011" FRIENDLY_NAME "31041E02006B",
+        "A000",
+        "8013" "3011" FRIENDLY_NAME "31041E02006B",
+        "A035" "3011" FRIENDLY_NAME "31041E02006B" "300D" FRIENDLY_NAME "3100" "3011" FRIENDLY_NAME "310405003000",
+        "A013" "3011" FRIENDLY_NAME "11041E02006B",
+    };
+    for (const char* tail : accepted) {
+        const std::string text = Pkcs8WithTail(tail);
+        RequireBioKey(text);
+        RequireBioKey(Relabel(text, "PRIVATE KEY", "RSA PRIVATE KEY"), {Error(4, 4)});
+        ERR_clear_error_nid_postfix();
+        auto* rsa = ReadFile(text);
+        RequireKey(rsa);
+        RequireErrors({});
+        RSA_free_nid_postfix(rsa);
+    }
+    const char* rejected[] {
+        "A011" "300F" FRIENDLY_NAME "1E02006B",
+        "A011" "300F" FRIENDLY_NAME "30020500",
+        "A00D" "300B" FRIENDLY_NAME,
+        "A015" "3013" FRIENDLY_NAME "31041E02006B0500",
+        "A011" "300F" FRIENDLY_NAME "31020000",
+        "A011" "300F" FRIENDLY_NAME "31021000",
+        "A015" "3013" "260B" FRIENDLY_NAME "31041E02006B",
+        "A00B" "3009" "060180" "31041E02006B",
+        "A013" "1011" FRIENDLY_NAME "31041E02006B",
+        "A0023100",
+        "A0000500",
+        "A100",
+        "0500",
+    };
+    for (const char* tail : rejected) RequireBioFailure(Pkcs8WithTail(tail), {Error(9, 13)});
+    RequireThrows([] { ReadBio(Pkcs8WithTail("A080" "3011" FRIENDLY_NAME "31041E02006B" "0000")); });
+}
+
 void TestCertificate() {
     const std::string text = std::string(RsaKey) + Certificate;
     LibreSslX509* certificate = nullptr;
@@ -354,6 +447,7 @@ int main() {
     TestKeys();
     TestReuse();
     TestErrors();
+    TestAttributes();
     TestCertificate();
     TestUnreadableTarget();
     std::puts("libSceLibreSsl PEM private key tests passed");

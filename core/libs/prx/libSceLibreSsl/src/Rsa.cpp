@@ -374,6 +374,39 @@ bool ReadAlgorithm(Cursor& cursor, Algorithm& algorithm, const char* function) {
     return !fields.length;
 }
 
+bool ValidAttributeValues(const Element& set, const char* function) {
+    if (set.indefinite) UnsupportedEncoding(function, "indefinite-length attribute SET");
+    Cursor values {set.content, set.length};
+    while (values.length) {
+        Element value;
+        if (ReadField(values, -1, value) != Field::Present || !ValidAny(value, function)) return false;
+        Advance(values, value);
+    }
+    return true;
+}
+
+bool ValidAttribute(Cursor& cursor, const char* function) {
+    Element sequence;
+    if (!ReadSequence(cursor, sequence, function)) return false;
+    Advance(cursor, sequence);
+    Cursor fields {sequence.content, sequence.length};
+    Element object;
+    if (ReadField(fields, 6, object) != Field::Present || object.constructed || !ValidObject(object)) return false;
+    Advance(fields, object);
+    Element values;
+    if (ReadField(fields, 17, values) != Field::Present || !ValidAttributeValues(values, function)) return false;
+    Advance(fields, values);
+    return !fields.length;
+}
+
+bool ValidAttributes(const Element& attributes, const char* function) {
+    if (attributes.indefinite) UnsupportedEncoding(function, "indefinite-length PKCS#8 attributes");
+    Cursor entries {attributes.content, attributes.length};
+    while (entries.length)
+        if (!ValidAttribute(entries, function)) return false;
+    return true;
+}
+
 bool Asn1Fail(std::initializer_list<int> reasons) {
     for (const int reason : reasons) LibreSslPutError_nid_no_patch(Asn1Library, 0xfff, reason, __FILE__, __LINE__);
     return false;
@@ -2081,9 +2114,11 @@ bool DecodePkcs8(const unsigned char** input, long length, Pkcs8Key& key, const 
     Advance(fields, privateKey);
     if (fields.length) {
         Element attributes;
-        if (ReadField(fields, -1, attributes) == Field::Present && attributes.tagClass == 0x80 && attributes.tag == 0)
-            NotImplemented_nid_no_patch((std::string(function) + ": PKCS#8 attributes").c_str());
-        return false;
+        if (ReadField(fields, -1, attributes) != Field::Present || attributes.tagClass != 0x80 || attributes.tag != 0 ||
+            !ValidAttributes(attributes, function))
+            return false;
+        Advance(fields, attributes);
+        if (fields.length) return false;
     }
     const LibreSslAsn1Object object {nullptr, nullptr, 0, static_cast<int>(algorithm.objectLength), algorithm.object, 0};
     key.algorithm = LibreSslObjectNid_nid_no_patch(&object);
