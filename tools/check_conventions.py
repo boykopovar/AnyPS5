@@ -1536,7 +1536,7 @@ def parameter_body(text, scopes, position):
             depth -= 1
     if paren is None:
         return None
-    control = re.search(r"\b(?:for|if|while|switch)\s*$", text[:paren])
+    control = re.search(r"\b(?:for|if(?:\s+constexpr)?|while|switch)\s*$", text[:paren])
     kind, start = ("condition", control.start()) if control else ("parameter", paren)
     depth = 0
     for index in range(paren, len(text)):

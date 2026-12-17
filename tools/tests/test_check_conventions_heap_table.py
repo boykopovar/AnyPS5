@@ -136,6 +136,21 @@ class ShortHeapTableTests(unittest.TestCase):
                 "    ApplicationHeapRegister_nid_no_patch(api);\n}\n")
         self.assertEqual(short_heap_tables(text), [])
 
+    def test_an_if_constexpr_initialiser_is_not_a_parameter(self):
+        text = ("void R() {\n    if constexpr (void* api[7] = {}; true) {\n"
+                "        ApplicationHeapRegister_nid_no_patch(api);\n    }\n}\n")
+        self.assertEqual(short_heap_tables(text), [(2, 2, "void* api[7]")])
+
+    def test_an_attributed_body_ends_with_its_statement(self):
+        text = ("void* api[10]{};\nvoid R() {\n    if (void* api[7] = {}; true) [[likely]] {}\n"
+                "    ApplicationHeapRegister_nid_no_patch(api);\n}\n")
+        self.assertEqual(short_heap_tables(text), [])
+
+    def test_a_case_labelled_body_ends_with_its_statement(self):
+        text = ("void* api[10]{};\nvoid R() {\n    if (void* api[7] = {}; true)\n        switch (0) case 0: {}\n"
+                "    ApplicationHeapRegister_nid_no_patch(api);\n}\n")
+        self.assertEqual(short_heap_tables(text), [])
+
     def test_a_class_after_preprocessor_lines(self):
         text = "#include <array>\nstruct H {\n    void R() { ApplicationHeapRegister_nid_no_patch(api); }\n    void* api[7];\n};\n"
         self.assertEqual(short_heap_tables(text), [(4, 4, "void* api[7]")])
