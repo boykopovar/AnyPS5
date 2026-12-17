@@ -7,6 +7,7 @@
 #include <array>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <stdexcept>
 #include <vector>
 
@@ -27,6 +28,21 @@ void expectFailure(TAction action, const char* message) {
         return;
     }
     throw std::runtime_error(message);
+}
+
+template <typename TAction>
+void expectFault(const char* function, TAction action) {
+    constexpr const char* suffix = " called with an input the console module faults on";
+    try {
+        action();
+    } catch (const std::runtime_error& error) {
+        const char* message = error.what();
+        const std::size_t functionLength = std::strlen(function);
+        check(std::strncmp(message, function, functionLength) == 0
+            && std::strncmp(message + functionLength, suffix, std::strlen(suffix)) == 0, "exception was not a console fault");
+        return;
+    }
+    throw std::runtime_error("expected a console-fault exception");
 }
 
 Shader makeGs(std::vector<ShaderRegister>& cx) {
@@ -87,11 +103,11 @@ void testRejections() {
     std::vector<ShaderRegister> cx{{ShaderRegs::SPI_SHADER_IDX_FORMAT, 2u}};
     const Shader gs = makeGs(cx);
     std::uint32_t out = Sentinel;
-    expectFailure([&] { sceAgcGetGsPrimPayload(nullptr, &gs); }, "a null payload pointer was accepted");
-    expectFailure([&] { sceAgcGetGsPrimPayload(&out, nullptr); }, "a null shader was accepted");
+    expectFault("sceAgcGetGsPrimPayload", [&] { sceAgcGetGsPrimPayload(nullptr, &gs); });
+    expectFault("sceAgcGetGsPrimPayload", [&] { sceAgcGetGsPrimPayload(&out, nullptr); });
     Shader missing{};
     missing.num_cx_registers = 1;
-    expectFailure([&] { sceAgcGetGsPrimPayload(&out, &missing); }, "a register count without a register array was accepted");
+    expectFault("sceAgcGetGsPrimPayload", [&] { sceAgcGetGsPrimPayload(&out, &missing); });
     check(out == Sentinel, "a rejected call wrote the payload");
 }
 
