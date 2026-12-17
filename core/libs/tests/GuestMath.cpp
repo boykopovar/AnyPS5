@@ -61,11 +61,15 @@ static void Require(bool value, std::source_location location = std::source_loca
     std::abort();
 }
 template <typename TAction>
-static bool GuestFaults(TAction action) {
+static bool GuestFaults(const char* function, TAction action) {
+    constexpr const char* suffix = " called with an input the console module faults on";
     try {
         action();
     } catch (const std::runtime_error& error) {
-        return std::strstr(error.what(), "called with an input the console module faults on") != nullptr;
+        const char* message = error.what();
+        const std::size_t functionLength = std::strlen(function);
+        return std::strncmp(message, function, functionLength) == 0
+            && std::strncmp(message + functionLength, suffix, std::strlen(suffix)) == 0;
     }
     return false;
 }
@@ -2888,9 +2892,9 @@ static void CheckIntegerConversions() {
     }
     const auto extreme = ldiv_nid_postfix(INT64_MIN, 2);
     Require(extreme.quot == INT64_MIN / 2 && extreme.rem == 0);
-    Require(GuestFaults([] { static_cast<void>(lldiv_nid_postfix(INT64_MIN, -1)); }));
-    Require(GuestFaults([] { static_cast<void>(ldiv_nid_postfix(INT64_MIN, -1)); }));
-    Require(GuestFaults([] { static_cast<void>(imaxdiv_nid_postfix(INT64_MIN, -1)); }));
+    Require(GuestFaults("lldiv_nid_postfix", [] { static_cast<void>(lldiv_nid_postfix(INT64_MIN, -1)); }));
+    Require(GuestFaults("ldiv_nid_postfix", [] { static_cast<void>(ldiv_nid_postfix(INT64_MIN, -1)); }));
+    Require(GuestFaults("imaxdiv_nid_postfix", [] { static_cast<void>(imaxdiv_nid_postfix(INT64_MIN, -1)); }));
     struct SignedCase {
         const char* text;
         int base;
@@ -6234,7 +6238,7 @@ int main() {
     Require(negativeDenominator.quot == -3 && negativeDenominator.rem == 1);
     const auto minimum = div_nid_postfix(std::numeric_limits<int>::min(), 10);
     Require(minimum.quot == -214748364 && minimum.rem == -8);
-    Require(GuestFaults([] { static_cast<void>(div_nid_postfix(std::numeric_limits<int>::min(), -1)); }));
+    Require(GuestFaults("div_nid_postfix", [] { static_cast<void>(div_nid_postfix(std::numeric_limits<int>::min(), -1)); }));
     CheckPowfSpecialValue();
     CheckPowfUnderflowFlag();
     Require(abs_nid_postfix(0) == 0);
