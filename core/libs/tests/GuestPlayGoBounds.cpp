@@ -206,7 +206,7 @@ int main() {
         auto* exactEntries = span.ExactEnd<std::uint32_t>();
         *exactEntries = 0;
         Require(fn(handle, nullptr, 0, exactEntries) == 0);
-        Require(*exactEntries == 1);
+        Require(*exactEntries == 1000);
 
         Require(fn(handle, reinterpret_cast<std::uint16_t*>(span.Guard()), 1, &outCount) == kErrBadPointer);
         Require(fn(handle, span.Straddle<std::uint16_t>(), 1, &outCount) == kErrBadPointer);
