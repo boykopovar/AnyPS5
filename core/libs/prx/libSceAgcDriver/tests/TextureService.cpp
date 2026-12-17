@@ -1441,8 +1441,6 @@ void gpuConvertedSamplingTests(const Device& device) {
             std::cout << "GPU-converted sampling: GPU-ordered storage creation skipped, the device cannot import the guest surface\n";
         } else if (item.sampledFormat == Format8888) {
             const std::array<std::uint32_t, 4> third{0x0a0b0c0du, 0x0a0b0c0du, 0x0a0b0c0du, 0x0a0b0c0du};
-            static_cast<void>(storage->Refresh());
-            recorder.Sync();
             Require(storage->FillClear(third, AgcDriver::Graphics::StorageTexture::WholeImage, refusal), std::string(item.name) + ": the storage image could not be filled a third time");
             static_cast<void>(AgcDriver::Graphics::StorageTexture::TakeOrderedSkipCounts());
             const auto narrow = AgcDriver::Graphics::DecodeTextureResource(sampledDescriptor);

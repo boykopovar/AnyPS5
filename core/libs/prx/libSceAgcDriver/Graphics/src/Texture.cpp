@@ -8454,7 +8454,10 @@ bool StorageTexture::FillClear(std::span<const std::uint32_t, 4> pattern, std::u
             captureGuestBytes(&filled);
         }
         const auto now = GuestMemory::CollectWritesUncached(begin, bytes);
-        for (auto unit = first; unit < first + count; ++unit) layerGeneration[unit] = now;
+        for (auto unit = first; unit < first + count; ++unit) {
+            layerGeneration[unit] = now;
+            forgetKeptAtUnwatch(unit);
+        }
         refreshGeneration();
         forgetBorrowed(first, count);
         markLayersPending(first, count);
@@ -8462,7 +8465,10 @@ bool StorageTexture::FillClear(std::span<const std::uint32_t, 4> pattern, std::u
     }
     if (!watched) captureGuestBytes(nullptr);
     const auto now = GuestMemory::CollectWritesUncached(descriptor.baseAddress, static_cast<std::size_t>(guestBytes));
-    for (std::uint32_t layer = 0; layer < trackedLayers; ++layer) layerGeneration[layer] = collectedLayerGeneration(layer, now, true);
+    for (std::uint32_t layer = 0; layer < trackedLayers; ++layer) {
+        layerGeneration[layer] = collectedLayerGeneration(layer, now, true);
+        forgetKeptAtUnwatch(layer);
+    }
     refreshGeneration();
     forgetBorrowed(0, trackedLayers);
     MarkDirty();
@@ -8706,7 +8712,10 @@ void StorageTexture::MarkWholeWritten() {
     }
     uploadedKeys = DccKeys::Uncompressed;
     const auto now = GuestMemory::CollectWritesUncached(descriptor.baseAddress, static_cast<std::size_t>(guestBytes));
-    for (std::uint32_t layer = 0; layer < trackedLayers; ++layer) layerGeneration[layer] = collectedLayerGeneration(layer, now, true);
+    for (std::uint32_t layer = 0; layer < trackedLayers; ++layer) {
+        layerGeneration[layer] = collectedLayerGeneration(layer, now, true);
+        forgetKeptAtUnwatch(layer);
+    }
     refreshGeneration();
     forgetBorrowed(0, trackedLayers);
     MarkDirty();
@@ -8734,7 +8743,10 @@ void StorageTexture::MarkUnitsWritten(const std::vector<bool>& units) {
         const auto first = static_cast<std::uint32_t>(begin / trackedLayerBytes);
         const auto count = static_cast<std::uint32_t>((end - begin + trackedLayerBytes - 1) / trackedLayerBytes);
         const auto collected = GuestMemory::CollectWritesUncached(descriptor.baseAddress + begin, static_cast<std::size_t>(end - begin));
-        for (auto unit = first; unit < first + count; ++unit) layerGeneration[unit] = collected;
+        for (auto unit = first; unit < first + count; ++unit) {
+            layerGeneration[unit] = collected;
+            forgetKeptAtUnwatch(unit);
+        }
     }
     refreshGeneration();
     for (const auto& [begin, end] : runs) {
