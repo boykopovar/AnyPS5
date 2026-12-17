@@ -32,6 +32,7 @@ float SonyStrtofHost_nid_no_patch(const char* str, char** end);
 long double SonyStrtoldHost_nid_no_patch(const char* str, char** end);
 long long SonyStrtollHost_nid_no_patch(const char* str, char** end, int base);
 unsigned long long SonyStrtoullHost_nid_no_patch(const char* str, char** end, int base);
+extern "C" void SincosHost_nid_no_patch(double x, double* sine, double* cosine);
 extern "C" int KeepHostStandardError_nid_no_patch();
 extern "C" int KeepHostStandardOutput_nid_no_patch();
 extern "C" int WideToMultibyteChecked_nid_no_patch(std::size_t* result, char* destination, std::size_t capacity, const std::uint16_t* source, std::size_t limit);
@@ -41,6 +42,7 @@ extern "C" void AlignedArrayDelete_nid_no_patch(void* pointer, std::size_t align
 extern "C" int HostStandardError_nid_no_patch();
 #else
 extern "C" bool AdoptHostStandardStream_nid_no_patch(int standard, int saved);
+extern "C" void WriteUnbufferedStreamWhole_nid_no_patch(std::FILE* stream);
 extern "C" std::FILE* HostStandardOutputFile_nid_no_patch();
 extern "C" std::FILE* HostStandardErrorFile_nid_no_patch();
 #endif
@@ -52,6 +54,7 @@ extern "C" int CopyGuestString_nid_no_patch(const char* source, std::size_t maxi
 extern "C" int CopyGuestPath_nid_no_patch(const char* source, std::string& destination);
 
 extern "C" std::filesystem::path ResolvePath_nid_no_patch(const char* path);
+extern "C" int ResolvePathInDirectory_nid_no_patch(const std::filesystem::path& directory, const char* path, std::filesystem::path& resolved);
 extern "C" bool GuestReadable_nid_no_patch(const void* source, std::size_t bytes);
 extern "C" bool GuestWritable_nid_no_patch(void* destination, std::size_t bytes);
 extern "C" bool GuestExecutableAddress_nid_no_patch(std::uintptr_t address);
@@ -143,6 +146,10 @@ struct PthreadSyncForwards_nid_no_patch {
     int (APS5_VABI* detach)(void*);
     int (APS5_VABI* join)(void*, void**);
     void (APS5_VABI* yield)();
+    int (APS5_VABI* mutexTimedlock)(void**, unsigned int);
+    int (APS5_VABI* condTimedwait)(void**, void**, unsigned int);
+    void (APS5_VABI* cleanupPush)(void (APS5_VABI*)(void*), void*, void*);
+    void (APS5_VABI* cleanupPop)(int);
 };
 extern "C" void RegisterPthreadSyncForwards_nid_no_patch(const PthreadSyncForwards_nid_no_patch* forwards);
 

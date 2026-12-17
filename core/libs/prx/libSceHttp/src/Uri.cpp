@@ -215,6 +215,37 @@ bool CopyGuestCString(const char* source, std::string& destination) {
     }
 }
 
+bool ProbeGuestCString(const char* source, std::string_view& value) {
+    auto address = reinterpret_cast<std::uintptr_t>(source);
+    size_t length = 0;
+    for (;;) {
+        if (address > UINTPTR_MAX - 1) return false;
+        char byte = 0;
+        if (!GuestCopyIn_nid_no_patch(&byte, reinterpret_cast<const void*>(address), 1)) return false;
+        if (byte == '\0') {
+            value = std::string_view(source, length);
+            return true;
+        }
+        ++length;
+        ++address;
+    }
+}
+
+bool CopyGuestField(const char* source, size_t limit, std::string& destination) {
+    destination.clear();
+    if (source == nullptr) return true;
+    auto address = reinterpret_cast<std::uintptr_t>(source);
+    while (destination.size() < limit) {
+        if (address > UINTPTR_MAX - 1) return false;
+        char byte = 0;
+        if (!GuestCopyIn_nid_no_patch(&byte, reinterpret_cast<const void*>(address), 1)) return false;
+        if (byte == '\0') return true;
+        destination.push_back(byte);
+        ++address;
+    }
+    return true;
+}
+
 bool ZeroGuest(void* destination, std::size_t bytes) {
     const char zeros[1024]{};
     auto* cursor = static_cast<char*>(destination);
@@ -363,39 +394,55 @@ int APS5_VABI sceHttpUriBuild(char* out, size_t* requiredSize, size_t capacity, 
     if (!element) return ERROR_INVALID_URL;
     if (!out && !requiredSize) return ERROR_INVALID_VALUE;
 
-    const auto field = [](const char* value, size_t limit) {
-        size_t length = 0;
-        if (value) while (length < limit && value[length] != '\0') ++length;
-        return value ? std::string_view(value, length) : std::string_view();
-    };
-    const auto scheme = option & (URI_BUILD_WITH_SCHEME | URI_BUILD_WITH_PORT) ? field(element->scheme, 32) : std::string_view();
-    const auto username = option & URI_BUILD_WITH_USERNAME ? field(element->username, 256) : std::string_view();
-    const auto password = option & URI_BUILD_WITH_PASSWORD ? field(element->password, 256) : std::string_view();
-    const auto hostname = option & URI_BUILD_WITH_HOSTNAME ? field(element->hostname, 255) : std::string_view();
+    SceHttpUriElement source{};
+    if (!GuestCopyIn_nid_no_patch(&source, element, sizeof(source))) return ERROR_INVALID_URL;
+
+    std::string scheme, username, password, hostname, path, query, fragment;
+    if (option & (URI_BUILD_WITH_SCHEME | URI_BUILD_WITH_PORT)) {
+        if (!CopyGuestField(source.scheme, 32, scheme)) return ERROR_INVALID_URL;
+    }
+    if (option & URI_BUILD_WITH_USERNAME) {
+        if (!CopyGuestField(source.username, 256, username)) return ERROR_INVALID_URL;
+    }
+    if (option & URI_BUILD_WITH_PASSWORD) {
+        if (!CopyGuestField(source.password, 256, password)) return ERROR_INVALID_URL;
+    }
+    if (option & URI_BUILD_WITH_HOSTNAME) {
+        if (!CopyGuestField(source.hostname, 255, hostname)) return ERROR_INVALID_URL;
+    }
+    if (option & URI_BUILD_WITH_PATH) {
+        if (!CopyGuestField(source.path, URI_MAX_LENGTH, path)) return ERROR_INVALID_URL;
+    }
+    if (option & URI_BUILD_WITH_QUERY) {
+        if (!CopyGuestField(source.query, URI_MAX_LENGTH, query)) return ERROR_INVALID_URL;
+    }
+    if (option & URI_BUILD_WITH_FRAGMENT) {
+        if (!CopyGuestField(source.fragment, URI_MAX_LENGTH, fragment)) return ERROR_INVALID_URL;
+    }
 
     std::string uri;
     uri.reserve(128);
     if (option & URI_BUILD_WITH_SCHEME && !scheme.empty()) uri.append(scheme).push_back(':');
-    if (element->opaque != 1) uri.append("//");
+    if (source.opaque != 1) uri.append("//");
     uri.append(username);
     if (!password.empty()) uri.append(":").append(password);
     if (!username.empty() || !password.empty()) uri.push_back('@');
     uri.append(hostname);
-    if (option & URI_BUILD_WITH_PORT && element->port != 0) {
+    if (option & URI_BUILD_WITH_PORT && source.port != 0) {
         std::uint16_t port = 0;
         if (scheme.size() >= 5 && equalsIgnoreCase(scheme.substr(0, 5), "https")) port = 443;
         else if ((scheme.size() >= 4 && equalsIgnoreCase(scheme.substr(0, 4), "http")) || (scheme.size() >= 3 && equalsIgnoreCase(scheme.substr(0, 3), "ttp"))) port = 80;
-        if (element->port != port) {
+        if (source.port != port) {
             char portBuf[8];
-            const auto res = std::to_chars(portBuf, portBuf + sizeof(portBuf), element->port);
+            const auto res = std::to_chars(portBuf, portBuf + sizeof(portBuf), source.port);
             uri.push_back(':');
             uri.append(portBuf, static_cast<size_t>(res.ptr - portBuf));
         }
     }
-    if (option & URI_BUILD_WITH_PATH) uri.append(field(element->path, URI_MAX_LENGTH));
-    if (option & URI_BUILD_WITH_QUERY) uri.append(field(element->query, URI_MAX_LENGTH));
-    if (option & URI_BUILD_WITH_FRAGMENT) uri.append(field(element->fragment, URI_MAX_LENGTH));
-    const size_t size = uri.size() + 1 + ((option & URI_BUILD_WITH_SCHEME) && element->scheme && scheme.empty());
+    if (option & URI_BUILD_WITH_PATH) uri.append(path);
+    if (option & URI_BUILD_WITH_QUERY) uri.append(query);
+    if (option & URI_BUILD_WITH_FRAGMENT) uri.append(fragment);
+    const size_t size = uri.size() + 1 + ((option & URI_BUILD_WITH_SCHEME) && source.scheme && scheme.empty());
     if (!ProbeSize(size, requiredSize)) return ERROR_INVALID_VALUE;
     if (!out) return 0;
     if (capacity < size) return ERROR_OUT_OF_MEMORY;
@@ -496,22 +543,28 @@ int APS5_VABI sceHttpUriUnescape(char* out, size_t* requiredSize, size_t capacit
 int APS5_VABI sceHttpUriMerge(char* merged_url, const char* url, const char* relative_uri, size_t* require, size_t prepare, uint32_t option) {
     if (option != 0 || !url || !relative_uri) return ERROR_INVALID_VALUE;
 
+    std::string_view urlView;
+    if (!ProbeGuestCString(url, urlView)) return ERROR_INVALID_URL;
+
     UriParts base;
-    if (const int result = parseUri(url, base); result != 0) return result;
-    const bool relativeOpaque = isOpaque(relative_uri);
+    if (const int result = parseUri(urlView, base); result != 0) return result;
+
+    std::string_view relativeView;
+    if (!ProbeGuestCString(relative_uri, relativeView)) return ERROR_INVALID_URL;
+    const bool relativeOpaque = isOpaque(relativeView);
     if (UriParts relative; !relativeOpaque) {
-        if (const int result = parseUri(relative_uri, relative); result != 0) return result;
+        if (const int result = parseUri(relativeView, relative); result != 0) return result;
     }
 
-    const size_t urlLength = strnlen(url, URI_MAX_LENGTH);
-    const size_t relativeLength = strnlen(relative_uri, URI_MAX_LENGTH);
+    const size_t urlLength = std::min(urlView.size(), URI_MAX_LENGTH);
+    const size_t relativeLength = std::min(relativeView.size(), URI_MAX_LENGTH);
     const size_t size = poolSize(base) + 2 + (urlLength + relativeLength) * 2;
     if (!ProbeSize(size, require)) return ERROR_INVALID_VALUE;
     if (!merged_url) return 0;
     if (prepare < size) return ERROR_OUT_OF_MEMORY;
 
     if (!relativeOpaque) {
-        std::string padded(relative_uri, std::min(relativeLength, size));
+        std::string padded(relativeView.substr(0, std::min(relativeLength, size)));
         padded.resize(size, '\0');
         padded[size - 1] = '\0';
         if (!ProbeTextRaw(padded, merged_url, size)) return ERROR_INVALID_VALUE;
@@ -523,8 +576,8 @@ int APS5_VABI sceHttpUriMerge(char* merged_url, const char* url, const char* rel
     const size_t slash = path.rfind('/');
     if (slash == std::string::npos) path.push_back('/');
     else path.erase(slash + 1);
-    if (relative_uri[0] == '/') path.clear();
-    path.append(relative_uri, std::min(relativeLength, URI_MAX_LENGTH - std::min(path.size(), URI_MAX_LENGTH)));
+    if (!relativeView.empty() && relativeView[0] == '/') path.clear();
+    path.append(relativeView.data(), std::min(relativeLength, URI_MAX_LENGTH - std::min(path.size(), URI_MAX_LENGTH)));
 
     std::string scheme(base.scheme), username(base.username), password(base.password), hostname(base.hostname);
     SceHttpUriElement element;

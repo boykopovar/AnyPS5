@@ -531,7 +531,8 @@ int APS5_VABI sceUserServiceInitialize(const UserServiceInitParam* params) {
   const int savedErrno = errno;
   const bool copied = GuestCopyIn_nid_no_patch(&localParams, params, sizeof(localParams));
   errno = savedErrno;
-  if (!copied || !ValidThreadPriority(localParams.priority)) {
+  if (!copied) GuestFault_nid_no_patch(__func__);
+  if (!ValidThreadPriority(localParams.priority)) {
    return USER_SERVICE_ERROR_INVALID_ARGUMENT;
   }
  }
