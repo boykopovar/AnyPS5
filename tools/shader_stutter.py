@@ -11,6 +11,7 @@ import argparse
 import bisect
 import json
 import math
+import zlib
 from collections import Counter, defaultdict
 from pathlib import Path
 
@@ -122,7 +123,11 @@ def main():
         records = read_report(jobs) if jobs else []
         if not isinstance(records, list):
             raise ValueError("expected a JSON array of jobs")
-        return analyze_stutter(load_trace(path), args.budget_ms, records,
+        try:
+            trace = load_trace(path)
+        except zlib.error as error:
+            raise ValueError(f"{path}: invalid gzip data: {error}") from error
+        return analyze_stutter(trace, args.budget_ms, records,
                                read_report(report) if report else None)
 
     try:
