@@ -758,6 +758,7 @@ void DisarmReturnBreak(HANDLE native, ReturnArm& arm) {
 Attempt TryDeliver(Pthread thread, HANDLE native, GuestExceptionHandler handler, int signum, QueuedDelivery*& queued, ReturnArm* arm = nullptr) {
     alignas(16) Delivery delivery{handler, signum, {}, {}, SaveVectors ? 1u : 0u};
     if (queued == nullptr) queued = new QueuedDelivery{handler, signum, thread};
+    *UnwindGuard() = nullptr;
     const auto contextDeadline = std::chrono::steady_clock::now() + RetryLimit;
     for (;;) {
         const LONG suspended = SuspendTarget(native);
