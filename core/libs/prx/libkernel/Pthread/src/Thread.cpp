@@ -1250,6 +1250,15 @@ private:
     PthreadPrivate* thread = nullptr;
 };
 
+#ifdef _WIN32
+std::shared_ptr<PthreadPrivate> RetainLiveGuestThread(PthreadPrivate* thread) {
+    const auto live = LockLiveGuestThread(thread);
+    if (!live.owns_lock()) return nullptr;
+    thread->references.fetch_add(1, std::memory_order_relaxed);
+    return std::shared_ptr<PthreadPrivate>(thread, ReleaseThread);
+}
+#endif
+
 extern "C" void APS5_Test_SetFinalThreadReleaseHook(Pthread thread, FinalThreadReleaseTestHook hook) {
     finalThreadReleaseTestHook.store(hook, std::memory_order_relaxed);
     finalThreadReleaseTestTarget.store(static_cast<PthreadPrivate*>(thread), std::memory_order_release);

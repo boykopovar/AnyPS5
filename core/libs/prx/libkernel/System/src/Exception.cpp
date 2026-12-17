@@ -827,7 +827,7 @@ Attempt TryDeliver(Pthread thread, HANDLE native, GuestExceptionHandler handler,
 }
 
 struct PendingRaise {
-    Pthread thread;
+    std::shared_ptr<PthreadPrivate> thread;
     HANDLE native;
     GuestExceptionHandler handler;
     int signum;
@@ -837,7 +837,7 @@ struct PendingRaise {
 
 class RaiseDeliverer {
 public:
-    void Add(PendingRaise raise) {
+    void Add(const PendingRaise& raise) {
         {
             std::lock_guard lock(mutex);
             pending.push_back(raise);
@@ -867,7 +867,7 @@ private:
             for (auto& raise : sweep) {
                 Attempt attempt;
                 try {
-                    attempt = TryDeliver(raise.thread, raise.native, raise.handler, raise.signum, raise.queued, &raise.arm);
+                    attempt = TryDeliver(raise.thread.get(), raise.native, raise.handler, raise.signum, raise.queued, &raise.arm);
                 } catch (const std::exception& error) {
                     std::fprintf(stderr, "[exception] signal 0x%x: %s\n", raise.signum, error.what());
                     std::abort();
@@ -900,13 +900,13 @@ RaiseDeliverer& Deliverer() {
     return deliverer;
 }
 
-bool RaiseOn(Pthread thread, GuestExceptionHandler handler, int signum) {
-    if (thread == scePthreadSelf()) {
-        CONTEXT context{};
-        RtlCaptureContext(&context);
-        DeliverRaise(handler, signum, context);
-        return true;
-    }
+void RaiseOnSelf(GuestExceptionHandler handler, int signum) {
+    CONTEXT context{};
+    RtlCaptureContext(&context);
+    DeliverRaise(handler, signum, context);
+}
+
+bool RaiseOn(const std::shared_ptr<PthreadPrivate>& thread, GuestExceptionHandler handler, int signum) {
     const auto native = static_cast<HANDLE>(thread->nativeHandle);
     const auto retryDeadline = std::chrono::steady_clock::now() + RetryLimit;
     static_cast<void>(InstallReturnBreaks());
@@ -916,7 +916,7 @@ bool RaiseOn(Pthread thread, GuestExceptionHandler handler, int signum) {
     QueuedDelivery* queued = nullptr;
     ReturnArm arm;
     for (;;) {
-        const auto attempt = TryDeliver(thread, native, handler, signum, queued, &arm);
+        const auto attempt = TryDeliver(thread.get(), native, handler, signum, queued, &arm);
         if (attempt == Attempt::Delivered || attempt == Attempt::Exited) {
             DisarmReturnBreak(native, arm);
             SettleQueued(queued);
@@ -1527,7 +1527,7 @@ void DeliverHeldException(int signum) {
  const auto handler = Handler(signum);
  if (handler == nullptr) throw std::runtime_error("sceKernelRaiseException: the handler was removed before the signal was delivered");
 #ifdef _WIN32
- RaiseOn(scePthreadSelf(), handler, signum);
+ RaiseOnSelf(handler, signum);
 #else
  RaiseOn(scePthreadSelf());
 #endif
@@ -1557,7 +1557,7 @@ void DeliverPendingException_nid_no_patch(PthreadPrivate* thread) {
  if (signum <= 0) return;
  const auto handler = Handler(signum);
  if (handler == nullptr) throw std::runtime_error("sceKernelRaiseException: the handler was removed before the signal was delivered");
- RaiseOn(thread, handler, signum);
+ RaiseOnSelf(handler, signum);
 }
 #endif
 
@@ -1574,11 +1574,17 @@ int APS5_VABI sceKernelRaiseException(Pthread thread, int signum) {
  }
  if (HoldRaisedException(target, signum)) return 0;
 #ifdef _WIN32
+ if (thread == scePthreadSelf()) {
+  RaiseOnSelf(handler, signum);
+  return 0;
+ }
+ const auto retained = RetainLiveGuestThread(thread);
+ if (retained == nullptr) return SCE_KERNEL_ERROR_ESRCH;
  if (thread->suspended.load(std::memory_order_acquire)) {
   int pending = 0;
   if (thread->pendingException.compare_exchange_strong(pending, signum, std::memory_order_acq_rel) || pending > 0) return 0;
  }
- return RaiseOn(thread, handler, signum) ? 0 : SCE_KERNEL_ERROR_ESRCH;
+ return RaiseOn(retained, handler, signum) ? 0 : SCE_KERNEL_ERROR_ESRCH;
 #else
  return RaiseOn(thread) ? 0 : SCE_KERNEL_ERROR_ESRCH;
 #endif
