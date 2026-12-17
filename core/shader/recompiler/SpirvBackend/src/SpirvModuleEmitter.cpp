@@ -401,6 +401,19 @@ std::uint32_t EmitAttributeValue(SpirvEmitterState& state, std::uint32_t attr, s
     return bits;
 }
 
+std::uint32_t SelectParameterDeltaNan(SpirvEmitterState& state, std::uint32_t lhsF32, std::uint32_t rhsF32, std::uint32_t otherBits) {
+    const auto u32 = TypeU32(state);
+    const auto boolean = TypeBool(state);
+    const auto lhsBits = Unary(state, spv::OpBitcast, u32, lhsF32);
+    const auto rhsBits = Unary(state, spv::OpBitcast, u32, rhsF32);
+    const auto isNan = [&](std::uint32_t bits) { return Binary(state, spv::OpUGreaterThan, boolean, Binary(state, spv::OpBitwiseAnd, u32, bits, ConstantU32(state, 0x7fffffffu)), ConstantU32(state, 0x7f800000u)); };
+    const auto lhsNan = isNan(lhsBits);
+    const auto anyNan = Binary(state, spv::OpLogicalOr, boolean, lhsNan, isNan(rhsBits));
+    const auto negatedRhs = Binary(state, spv::OpBitwiseXor, u32, rhsBits, ConstantU32(state, 0x80000000u));
+    const auto nanBits = Binary(state, spv::OpBitwiseOr, u32, Select(state, u32, lhsNan, lhsBits, negatedRhs), ConstantU32(state, 0x00400000u));
+    return Select(state, u32, anyNan, nanBits, otherBits);
+}
+
 std::uint32_t EmitParameterDeltaF32(SpirvEmitterState& state, std::uint32_t lhsF32, std::uint32_t rhsF32) {
     const auto u32 = TypeU32(state);
     const auto f32 = TypeF32(state);
@@ -413,13 +426,8 @@ std::uint32_t EmitParameterDeltaF32(SpirvEmitterState& state, std::uint32_t lhsF
     const auto rhsBits = Unary(state, spv::OpBitcast, u32, rhsF32);
     const auto lhsMag = Binary(state, spv::OpBitwiseAnd, u32, lhsBits, ConstantU32(state, 0x7fffffffu));
     const auto rhsMag = Binary(state, spv::OpBitwiseAnd, u32, rhsBits, ConstantU32(state, 0x7fffffffu));
-    const auto isNan = [&](std::uint32_t mag) { return Binary(state, spv::OpUGreaterThan, boolean, mag, ConstantU32(state, 0x7f800000u)); };
-    const auto lhsNan = isNan(lhsMag);
-    const auto anyNan = Binary(state, spv::OpLogicalOr, boolean, lhsNan, isNan(rhsMag));
-    const auto negatedRhs = Binary(state, spv::OpBitwiseXor, u32, rhsBits, ConstantU32(state, 0x80000000u));
-    const auto nanBits = Binary(state, spv::OpBitwiseOr, u32, Select(state, u32, lhsNan, lhsBits, negatedRhs), ConstantU32(state, 0x00400000u));
     if (state.float32DenormPreserve && !state.float32FlushToZero) {
-        return Select(state, u32, anyNan, nanBits, rawBits);
+        return SelectParameterDeltaNan(state, lhsF32, rhsF32, rawBits);
     }
     const auto scaleUp = [&](std::uint32_t bits, std::uint32_t mag) {
         const auto sign = Binary(state, spv::OpBitwiseAnd, u32, bits, ConstantU32(state, 0x80000000u));
@@ -435,7 +443,7 @@ std::uint32_t EmitParameterDeltaF32(SpirvEmitterState& state, std::uint32_t lhsF
     const auto subnormal = Binary(state, spv::OpBitwiseOr, u32, Binary(state, spv::OpBitwiseAnd, u32, diffBits, ConstantU32(state, 0x80000000u)), units);
     const auto unscaled = Select(state, u32, Binary(state, spv::OpUGreaterThanEqual, boolean, diffMag, ConstantU32(state, 0x20800000u)), normal, subnormal);
     const auto bothSmall = Binary(state, spv::OpLogicalAnd, boolean, Binary(state, spv::OpULessThan, boolean, lhsMag, ConstantU32(state, 0x1f800000u)), Binary(state, spv::OpULessThan, boolean, rhsMag, ConstantU32(state, 0x1f800000u)));
-    return Select(state, u32, anyNan, nanBits, Select(state, u32, bothSmall, unscaled, rawBits));
+    return SelectParameterDeltaNan(state, lhsF32, rhsF32, Select(state, u32, bothSmall, unscaled, rawBits));
 }
 
 std::uint32_t EmitInterpolationParameterValue(SpirvEmitterState& state, std::uint32_t attr, std::uint32_t chan, std::uint32_t mode) {
@@ -496,9 +504,11 @@ std::uint32_t EmitInterpolationParameterF16Value(SpirvEmitterState& state, std::
     if (mode == 2u) {
         return value;
     }
+    const auto origin = loadVertex(0u);
     const auto delta = state.module.AllocateId();
-    state.module.AddFunction(spv::OpFSub, TypeF32(state), delta, value, loadVertex(0u));
-    return EmitF16BitsToF32(state, EmitConvertF16F32(state, delta));
+    state.module.AddFunction(spv::OpFSub, TypeF32(state), delta, value, origin);
+    const auto picked = Unary(state, spv::OpBitcast, TypeF32(state), SelectParameterDeltaNan(state, value, origin, Unary(state, spv::OpBitcast, TypeU32(state), delta)));
+    return EmitF16BitsToF32(state, EmitConvertF16F32(state, picked));
 }
 
 std::uint32_t MrtOutputMode(const SpirvEmitterState& state, const ExportInfo& exp) {
