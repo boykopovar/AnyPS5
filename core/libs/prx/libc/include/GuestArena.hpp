@@ -1,6 +1,7 @@
 #ifndef CORE_LIBS_PRX_LIBC_INCLUDE_GUESTARENA_HPP
 #define CORE_LIBS_PRX_LIBC_INCLUDE_GUESTARENA_HPP
 
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 
@@ -99,8 +100,8 @@ std::uint64_t GuestArenaKnownZeroMarks_nid_no_patch();
 void GuestArenaForgetSection_nid_postfix(void* section);
 bool GuestArenaBeginHostImport_nid_no_patch(void* pointer, std::size_t bytes);
 void GuestArenaEndHostImport_nid_no_patch(void* pointer, std::size_t bytes);
-void GuestArenaBeginHostTransfer_nid_no_patch(const void* pointer, std::size_t bytes);
-void GuestArenaEndHostTransfer_nid_no_patch(const void* pointer, std::size_t bytes);
+std::uint64_t GuestArenaReplacements_nid_no_patch();
+bool GuestArenaReplacedSince_nid_no_patch(std::uint64_t replacements);
 bool GuestArenaForgetReusableSection_nid_no_patch(void* section);
 #else
 void GuestArenaSetSharedBacking_nid_postfix(SharedBackingResolver resolver);
@@ -147,22 +148,21 @@ private:
 };
 
 #ifdef _WIN32
-class HostTransfer {
-public:
-    HostTransfer(const void* pointer, std::size_t bytes, bool disk) : pointer(pointer), bytes(bytes), disk(disk) {
-        if (disk) GuestArenaBeginHostTransfer_nid_no_patch(pointer, bytes);
-    }
-    ~HostTransfer() {
-        if (disk) GuestArenaEndHostTransfer_nid_no_patch(pointer, bytes);
-    }
-    HostTransfer(const HostTransfer&) = delete;
-    HostTransfer& operator=(const HostTransfer&) = delete;
+inline bool HostRefusedBuffer(unsigned long error) {
+    constexpr unsigned long NoAccess = 998;
+    constexpr unsigned long InvalidUserBuffer = 1784;
+    return error == NoAccess || error == InvalidUserBuffer;
+}
 
-private:
-    const void* pointer;
-    std::size_t bytes;
-    bool disk;
-};
+template <typename TTransfer>
+void RetryWhileReplaced(TTransfer refused) {
+    const int error = errno;
+    for (;;) {
+        const auto replacements = GuestArenaReplacements_nid_no_patch();
+        if (!refused() || !GuestArenaReplacedSince_nid_no_patch(replacements)) return;
+        errno = error;
+    }
+}
 #endif
 
 class MapperAccess {

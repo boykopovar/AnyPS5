@@ -1385,12 +1385,12 @@ void GuestArenaEndHostImport_nid_no_patch(void* pointer, std::size_t bytes) {
     GuestWriteWatch::GuestWriteWatchEndHostWrite_nid_postfix(pointer, bytes);
 }
 
-void GuestArenaBeginHostTransfer_nid_no_patch(const void* pointer, std::size_t bytes) {
-    WindowsMappings::Get().BeginHostTransfer(reinterpret_cast<std::uintptr_t>(pointer), bytes);
+std::uint64_t GuestArenaReplacements_nid_no_patch() {
+    return WindowsMappings::Get().Replacements();
 }
 
-void GuestArenaEndHostTransfer_nid_no_patch(const void* pointer, std::size_t bytes) {
-    WindowsMappings::Get().EndHostTransfer(reinterpret_cast<std::uintptr_t>(pointer), bytes);
+bool GuestArenaReplacedSince_nid_no_patch(std::uint64_t replacements) {
+    return WindowsMappings::Get().ReplacedSince(replacements);
 }
 #endif
 

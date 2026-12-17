@@ -1279,6 +1279,27 @@ FileStream* APS5_VABI _ZNSt8__sce_v27_FiopenEPKcii_nid_postfix(const char* filen
     return _ZSt7_FiopenPKcNSt5_IosbIiE9_OpenmodeEi_nid_postfix(filename, legacyMode, protection);
 }
 
+#ifdef _WIN32
+extern "C++" {
+template <typename TTransfer>
+static std::size_t TransferStream(FileStream* stream, std::FILE* native, std::size_t bytes, TTransfer transfer) {
+    constexpr long UcrtError = 0x0010;
+    const NativeStreamLock lock(native);
+    const bool hadError = std::ferror(native) != 0;
+    std::size_t done = 0;
+    bool refused = false;
+    GuestArena::RetryWhileReplaced([&] {
+        if (refused && !hadError) std::atomic_ref<long>(reinterpret_cast<UcrtStreamState*>(native)->flags).fetch_and(~UcrtError);
+        _doserrno = 0;
+        done += transfer(done);
+        refused = done < bytes && GuestArena::HostRefusedBuffer(_doserrno) && stream->IsRegularFile();
+        return refused;
+    });
+    return done;
+}
+}
+#endif
+
 size_t APS5_VABI fread_nid_postfix(void* buffer, size_t size, size_t count, FileStream* stream) {
     if (size == 0 || count == 0) return 0;
     if (count > std::numeric_limits<std::size_t>::max() / size) { errno = EINVAL; return 0; }
@@ -1300,9 +1321,12 @@ size_t APS5_VABI fread_nid_postfix(void* buffer, size_t size, size_t count, File
     errno = 0;
     if (!stream->SwitchToReading()) { errno = errno != 0 ? GuestErrnoFromHost_nid_no_patch(errno) : previousError; return 0; }
 #ifdef _WIN32
-    const GuestArena::HostTransfer transfer(buffer, bytes, stream->IsRegularFile());
-#endif
+    const auto result = TransferStream(stream, handle, bytes, [&](std::size_t done) {
+        return std::fread(static_cast<char*>(buffer) + done, 1, bytes - done, handle);
+    }) / size;
+#else
     const auto result = std::fread(buffer, size, count, handle);
+#endif
     const int nativeError = errno;
     stream->SyncStatus();
     if (nativeError != 0) errno = GuestErrnoFromHost_nid_no_patch(nativeError);
@@ -1326,9 +1350,12 @@ size_t APS5_VABI fwrite_nid_postfix(const void* buffer, size_t size, size_t coun
     const int previousError = errno;
     errno = 0;
 #ifdef _WIN32
-    const GuestArena::HostTransfer transfer(buffer, bytes, stream->IsRegularFile());
-#endif
+    const auto result = TransferStream(stream, handle, bytes, [&](std::size_t done) {
+        return std::fwrite(static_cast<const char*>(buffer) + done, 1, bytes - done, handle);
+    }) / size;
+#else
     const auto result = std::fwrite(buffer, size, count, handle);
+#endif
     const int nativeError = errno;
     if (result < count) stream->DropFailedUnbufferedWrite();
     stream->SyncStatus();

@@ -6,7 +6,6 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
-#include <condition_variable>
 #include <cstdio>
 #include <cstddef>
 #include <cstdint>
@@ -115,17 +114,15 @@ public:
     }
 
     void Reset(void* address, std::size_t bytes) {
-        std::unique_lock lock(mutex);
-        waitForTransfers(lock, reinterpret_cast<std::uintptr_t>(address), bytes);
+        std::lock_guard lock(mutex);
         reset(reinterpret_cast<std::uintptr_t>(address), bytes);
     }
 
     void MapZero(void* address, std::size_t bytes) {
-        std::unique_lock lock(mutex);
+        std::lock_guard lock(mutex);
         if (zeroSection == nullptr && (zeroSection = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READONLY, 0, static_cast<DWORD>(pageBytes), nullptr)) == nullptr) fail("create the read-only zero guest page");
         const auto start = reinterpret_cast<std::uintptr_t>(address);
         const auto end = start + bytes;
-        waitForTransfers(lock, start, bytes);
         reset(start, bytes);
         for (auto cursor = start; cursor < end; cursor += pageBytes) {
             if (end - cursor > pageBytes && !VirtualFree(reinterpret_cast<void*>(cursor), pageBytes, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER)) fail("split the placeholder for a read-only zero guest page");
@@ -136,10 +133,9 @@ public:
 
     void Map(void* address, std::size_t bytes, HANDLE section, std::uint64_t offset, DWORD protection, bool watched = false, bool resident = false, DWORD viewProtection = PAGE_EXECUTE_READWRITE, std::size_t sectionBytes = SIZE_MAX, std::vector<std::pair<std::uintptr_t, std::size_t>>* createdPrivate = nullptr) {
         if (sectionBytes < bytes && (resident || sectionBytes == 0 || bytes - sectionBytes >= pageBytes)) throw std::runtime_error("shared guest mapping extends a whole page past its section");
-        std::unique_lock lock(mutex);
-        auto cursor = reinterpret_cast<std::uintptr_t>(address);
-        waitForTransfers(lock, cursor, bytes, reinterpret_cast<std::uintptr_t>(section), offset);
+        std::lock_guard lock(mutex);
         collectableRanges.clear();
+        auto cursor = reinterpret_cast<std::uintptr_t>(address);
         if (createdPrivate != nullptr) createdPrivate->reserve(createdPrivate->size() + bytes / pageBytes);
         reset(cursor, bytes);
         if (resident) watchResident = watched;
@@ -379,7 +375,18 @@ public:
 
     std::vector<std::pair<std::uintptr_t, std::uintptr_t>> ResidentRunsOfSection(HANDLE section, std::uint64_t offset, std::size_t bytes) {
         std::lock_guard lock(mutex);
-        return residentRunsOf(reinterpret_cast<std::uintptr_t>(section), offset, bytes);
+        std::vector<std::pair<std::uintptr_t, std::uintptr_t>> runs;
+        const auto key = reinterpret_cast<std::uintptr_t>(section);
+        for (std::size_t done = 0; done < bytes;) {
+            const auto run = residentRun(key, offset + done);
+            if (run == residentRuns.end()) {
+                done += pageBytes;
+                continue;
+            }
+            runs.emplace_back(run->first, run->second.end);
+            done += run->second.end - run->first - (offset + done - run->second.offset);
+        }
+        return runs;
     }
 
     bool ForgetSection(HANDLE section) {
@@ -393,16 +400,11 @@ public:
         return blank;
     }
 
-    void BeginHostTransfer(std::uintptr_t address, std::size_t bytes) {
-        std::unique_lock lock(mutex);
-        transferChanged.wait(lock, [&] { return !overlapsOwnedRange(pendingMoves, address, address + bytes); });
-        hostTransfers.emplace(address, address + bytes);
-    }
+    std::uint64_t Replacements() const noexcept { return mutex.Replacements(); }
 
-    void EndHostTransfer(std::uintptr_t address, std::size_t bytes) {
+    bool ReplacedSince(std::uint64_t replacements) {
         std::lock_guard lock(mutex);
-        eraseOwnedRange(hostTransfers, address, address + bytes);
-        if (!pendingMoves.empty()) transferChanged.notify_all();
+        return mutex.Replacements() != replacements;
     }
 
     bool BeginHostWrite(std::uintptr_t address, std::size_t bytes, bool store = true) {
@@ -484,7 +486,6 @@ public:
             for (auto page = views.find(run->first); page != views.end() && page->first < run->second.end; ++page) {
                 if (page->second.hostWrites != 0) return nullptr;
             }
-            if (overlapsOwnedRange(hostTransfers, run->first, run->second.end)) return nullptr;
         }
         for (std::size_t done = 0; done < bytes; done += pageBytes) {
             const auto found = views.find(address + done);
@@ -957,13 +958,21 @@ private:
             return pthread ? fallback.try_lock() : TryAcquireSRWLockExclusive(&native) != 0;
         }
         void unlock() {
+            if (replaced) {
+                replaced = false;
+                replacements.fetch_add(1, std::memory_order_release);
+            }
             if (pthread) fallback.unlock();
             else ReleaseSRWLockExclusive(&native);
         }
+        void Replace() noexcept { replaced = true; }
+        std::uint64_t Replacements() const noexcept { return replacements.load(std::memory_order_acquire); }
 
     private:
         SRWLOCK native = SRWLOCK_INIT;
         std::mutex fallback;
+        std::atomic<std::uint64_t> replacements{0};
+        bool replaced = false;
         bool pthread;
     };
 
@@ -1551,54 +1560,13 @@ private:
         return first.first == key && offset - first.second < run->second.end - run->first ? run : residentRuns.end();
     }
 
-    std::vector<std::pair<std::uintptr_t, std::uintptr_t>> residentRunsOf(std::uintptr_t key, std::uint64_t offset, std::size_t bytes) {
-        std::vector<std::pair<std::uintptr_t, std::uintptr_t>> runs;
-        for (std::size_t done = 0; done < bytes;) {
-            const auto run = residentRun(key, offset + done);
-            if (run == residentRuns.end()) {
-                done += pageBytes;
-                continue;
-            }
-            runs.emplace_back(run->first, run->second.end);
-            done += run->second.end - run->first - (offset + done - run->second.offset);
-        }
-        return runs;
-    }
-
-    std::pair<std::uintptr_t, std::uintptr_t> movedWith(std::uintptr_t at) {
-        if (const auto next = residentRuns.upper_bound(at); next != residentRuns.begin()) {
-            if (const auto run = std::prev(next); at < run->second.end) return at == run->first ? std::pair{at, at} : std::pair{run->first, run->second.end};
-        }
-        const auto memory = query(at);
-        const auto start = reinterpret_cast<std::uintptr_t>(memory.AllocationBase);
-        if (memory.State == MEM_FREE || memory.Type != MEM_MAPPED || start == at || !views.contains(start)) return {at, at};
-        auto end = at;
-        for (auto part = memory; part.AllocationBase == memory.AllocationBase; part = query(end)) end = reinterpret_cast<std::uintptr_t>(part.BaseAddress) + part.RegionSize;
-        return {start, end};
-    }
-
-    void waitForTransfers(std::unique_lock<Lock>& lock, std::uintptr_t address, std::size_t bytes, std::uintptr_t key = 0, std::uint64_t offset = 0) {
-        while (!hostTransfers.empty()) {
-            auto moves = key != 0 ? residentRunsOf(key, offset, bytes) : std::vector<std::pair<std::uintptr_t, std::uintptr_t>>{};
-            moves.emplace_back(movedWith(address).first, movedWith(address + bytes).second);
-            const auto busy = [&] {
-                return std::any_of(moves.begin(), moves.end(), [&](const auto& move) { return overlapsOwnedRange(hostTransfers, move.first, move.second); });
-            };
-            if (!busy()) return;
-            OwnedRanges waiting(moves.begin(), moves.end());
-            pendingMoves.merge(waiting);
-            transferChanged.wait(lock, [&] { return !busy(); });
-            for (const auto& [first, end] : moves) eraseOwnedRange(pendingMoves, first, end);
-            transferChanged.notify_all();
-        }
-    }
-
     std::map<std::pair<std::uintptr_t, std::uint64_t>, std::map<std::uintptr_t, Run>::iterator>::iterator indexEntry(std::map<std::uintptr_t, Run>::iterator run) {
         const auto found = residentIndex.find(std::make_pair(run->second.key, run->second.offset));
         return found != residentIndex.end() && found->second == run ? found : residentIndex.end();
     }
 
     void demote(std::uintptr_t address, bool alias = false) {
+        mutex.Replace();
         const auto run = std::prev(residentRuns.upper_bound(address));
         const auto start = run->first;
         const auto stop = run->second.end;
@@ -1856,6 +1824,7 @@ private:
     }
 
     void reset(std::uintptr_t address, std::size_t bytes) {
+        mutex.Replace();
         disown(address, address + bytes);
         forgetOwnedPending(address, address + bytes);
         forgetZero(address, address + bytes);
@@ -1964,9 +1933,6 @@ private:
     OwnedRanges ownedPins;
     OwnedRanges ownedHostAccess;
     OwnedRanges ownedHostStores;
-    OwnedRanges hostTransfers;
-    OwnedRanges pendingMoves;
-    std::condition_variable_any transferChanged;
     std::uint64_t nextOwned = 1;
     Ranges cleanRanges;
     Ranges collectableRanges;
