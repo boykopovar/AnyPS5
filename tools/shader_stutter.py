@@ -15,7 +15,7 @@ import zlib
 from collections import Counter, defaultdict
 from pathlib import Path
 
-from run_report_summary import read_report, validate_report
+import run_report_summary
 from trace_digest import load_trace
 
 
@@ -110,10 +110,17 @@ def analyze_stutter(trace, budget, jobs=(), report=None):
         result.update(hit_rate=hits / len(jobs), peak_queued=peak, longest_ms=longest,
                       repeated_misses={k: n for k, n in misses.items() if n > 1})
     if report is not None:
-        validate_report(report)
+        run_report_summary.validate_report(report)
         if report["coverage"]["shaders"]:
             result["run_shaders"] = {k: report["shaders"].get(k) for k in ("compiled", "failed", "cacheHits")}
     return result
+
+
+def read_report(path):
+    try:
+        return run_report_summary.read_report(path)
+    except ValueError as error:
+        raise ValueError(f"{path}: {error}") from error
 
 
 def main():

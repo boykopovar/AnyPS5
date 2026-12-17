@@ -38,6 +38,24 @@ class StutterTests(unittest.TestCase):
                 if data == corrupt:
                     self.assertIn(f"{trace}: invalid gzip data", run.stderr)
 
+    def test_comparison_names_the_incomplete_sidecar(self):
+        import subprocess
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as directory:
+            trace = Path(directory) / "trace.json"
+            trace.write_text("[]", encoding="utf-8")
+            for option in ("--compare-report", "--compare-jobs"):
+                path = Path(directory) / (option[2:] + ".json")
+                path.write_text("[", encoding="utf-8")
+                run = subprocess.run([sys.executable, subject.__file__, trace, "--compare", trace, option, path],
+                                     capture_output=True, text=True, timeout=10)
+                self.assertEqual(run.returncode, 2)
+                self.assertIn(path.name, run.stderr)
+                self.assertIn("line 1", run.stderr)
+                self.assertNotIn("Traceback", run.stderr)
+
+
     def test_pipeline_events(self):
         self.assertEqual(subject.category("Vulkan.ComputePipeline.pipeline_create"), "create")
         self.assertIsNone(subject.category("unrelated.create"))
