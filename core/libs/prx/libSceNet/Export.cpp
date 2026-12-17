@@ -1037,6 +1037,7 @@ auto native_transfer(const NativeSocketHandle& socket, int flags, bool send, TOp
         descriptor.fd = socket.value;
         descriptor.events = send ? POLLWRNORM : POLLRDNORM;
         const int ready = WSAPoll(&descriptor, 1, milliseconds);
+        KernelReapRaisedDeliveries_nid_no_patch();
         if (ready < 0) return transferred > 0 ? static_cast<Result>(transferred) : static_cast<Result>(-1);
     }
 #else
@@ -3665,14 +3666,15 @@ int APS5_VABI sceNetEpollWait(int eid, NetEpollEvent* events, int maxevents, int
 #endif
         const auto now = std::chrono::steady_clock::now();
         if (timeout > 0 && now >= deadline) return 0;
-        int wait_ms = 100;
+        int wait_ms = 10;
         if (timeout == 0) wait_ms = 0;
         else if (timeout > 0) {
             const auto remaining = std::chrono::duration_cast<std::chrono::microseconds>(deadline - now).count();
-            wait_ms = static_cast<int>(std::min<std::int64_t>(100, (remaining + 999) / 1000));
+            wait_ms = static_cast<int>(std::min<std::int64_t>(10, (remaining + 999) / 1000));
         }
 #ifdef _WIN32
         const int ready_count = WSAPoll(descriptors.data(), static_cast<ULONG>(descriptors.size()), wait_ms);
+        KernelReapRaisedDeliveries_nid_no_patch();
         for (std::size_t index = 0; index < descriptors.size(); ++index)
             if (!watches[index].kernelOwner)
                 descriptors[index].revents = closed_stream_events(watches[index].socket, descriptors[index].revents, descriptors[index].events);
@@ -5058,12 +5060,14 @@ int APS5_VABI sceNetConfigGetIfFlags(std::uint32_t interfaceId, std::uint32_t* f
 }
 
 int APS5_VABI sceNetConfigSetIfFlags(std::uint32_t interfaceId, std::uint32_t flags) {
-    NotImplemented_nid_no_patch(__func__);
+    if (interfaceId != NET_IF_LO0 || (flags & ~NET_IFF_UP) != 0) NotImplemented_nid_no_patch(__func__);
+    g_lo0_flags.fetch_or(flags, std::memory_order_relaxed);
     return 0;
 }
 
 int APS5_VABI sceNetConfigUnsetIfFlags(std::uint32_t interfaceId, std::uint32_t flags) {
-    NotImplemented_nid_no_patch(__func__);
+    if (interfaceId != NET_IF_LO0 || (flags & ~NET_IFF_UP) != 0) NotImplemented_nid_no_patch(__func__);
+    g_lo0_flags.fetch_and(~flags, std::memory_order_relaxed);
     return 0;
 }
 
@@ -5105,7 +5109,8 @@ int APS5_VABI sceNetConfigUpInterface(int interfaceId) {
 }
 
 int APS5_VABI sceNetConfigUpInterfaceWithFlags(std::uint32_t interfaceId, std::uint32_t flags) {
-    NotImplemented_nid_no_patch(__func__);
+    if (interfaceId != NET_IF_LO0 || (flags & ~NET_IFF_UP) != 0) NotImplemented_nid_no_patch(__func__);
+    g_lo0_flags.fetch_or(NET_IFF_UP | flags, std::memory_order_relaxed);
     return 0;
 }
 

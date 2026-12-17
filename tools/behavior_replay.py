@@ -22,12 +22,19 @@ from performance_compare import unique_json_object
 
 
 def calls(path):
-    with path.open(encoding="utf-8-sig") as source:
-        for i, line in enumerate(source, 1):
-            row = json.loads(line, object_pairs_hook=unique_json_object)
+    with path.open("rb") as source:
+        records = (line for block in source for line in block.splitlines())
+        for i, record in enumerate(records, 1):
+            try:
+                line = record.decode("utf-8-sig" if i == 1 else "utf-8")
+                row = json.loads(line, object_pairs_hook=unique_json_object)
+            except json.JSONDecodeError as error:
+                raise ValueError(f"{path}: line {i}, column {error.colno}: {error.msg}") from error
+            except ValueError as error:
+                raise ValueError(f"{path}: line {i}: {error}") from error
             if (not isinstance(row, dict) or not isinstance(row.get("function"), str) or not row["function"]
                     or not isinstance(row.get("args"), list) or "result" not in row):
-                raise ValueError(f"invalid call on line {i}")
+                raise ValueError(f"{path}: invalid call on line {i}")
             yield row
 
 
@@ -49,13 +56,17 @@ def normalize(value, ids):
 def differences(left, right, tolerance, path=()):
     if type(left) is not type(right):
         yield dict(path=path, expected=left, actual=right)
-    elif isinstance(left, (list, dict)):
-        a, b = (dict(enumerate(v)) for v in (left, right)) if isinstance(left, list) else (left, right)
-        for key in sorted(a.keys() | b.keys()):
-            if key not in a or key not in b:
-                yield dict(path=path + (key,), missing="reference" if key not in a else "actual")
+    elif isinstance(left, list):
+        for index, (expected, actual) in enumerate(zip(left, right)):
+            yield from differences(expected, actual, tolerance, path + (index,))
+        for index in range(min(len(left), len(right)), max(len(left), len(right))):
+            yield dict(path=path + (index,), missing="reference" if index >= len(left) else "actual")
+    elif isinstance(left, dict):
+        for key in sorted(left.keys() | right.keys()):
+            if key not in left or key not in right:
+                yield dict(path=path + (key,), missing="reference" if key not in left else "actual")
             else:
-                yield from differences(a[key], b[key], tolerance, path + (key,))
+                yield from differences(left[key], right[key], tolerance, path + (key,))
     elif isinstance(left, float):
         if abs(left - right) > tolerance:
             yield dict(path=path, expected=left, actual=right)

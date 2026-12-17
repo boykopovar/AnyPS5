@@ -1335,6 +1335,14 @@ void TestSctLists() {
             RequireCtQueue({reason});
         }
     }
+    static unsigned char sctListOid[] = {0x2b, 0x06, 0x01, 0x04, 0x01, 0xd6, 0x79, 0x02, 0x04, 0x02};
+    Fixture resolved(0, sctListOid, sizeof(sctListOid), {});
+    SetValue(resolved, SctListValue({valid}));
+    auto* resolvedList = static_cast<LibreSslStack*>(X509V3_EXT_d2i_nid_postfix(&resolved.extension));
+    Require(resolvedList != nullptr && sk_num_nid_postfix(resolvedList) == 1);
+    RequireQueue({});
+    FreeSctList(resolvedList);
+    Require(allocations.empty());
     Fixture fixture(1018, {});
     SetValue(fixture, SctListValue({valid, other}));
     for (int step = 0;; ++step) {
@@ -3348,6 +3356,38 @@ void TestAllocationFailures() {
 
 }
 
+Bytes LongElement(unsigned char identifier, const Bytes& content) {
+    Require(content.size() >= 0x100 && content.size() <= 0xffff);
+    Bytes element{identifier, 0x82, static_cast<unsigned char>(content.size() >> 8), static_cast<unsigned char>(content.size())};
+    element.insert(element.end(), content.begin(), content.end());
+    return element;
+}
+
+void TestAddedObjectsLongQualifier() {
+    Require(OBJ_create_nid_postfix("1.3.6.1.4.1.99999.3", "aps5-policy", "AnyPS5 policy") > 0);
+    Bytes longOid(2048, 0x01);
+    longOid[0] = 0x2a;
+    const Bytes qualifier = LongElement(0x30, Joined({LongElement(0x06, longOid), Bytes{0x05, 0x00}}));
+    const Bytes value = LongElement(0x30, Joined({Bytes{0x06, 0x02, 0x2a, 0x03}, LongElement(0x30, qualifier)}));
+    LibreSslStack* policies = nullptr;
+    bool threw = false;
+    try {
+        policies = static_cast<LibreSslStack*>(DecodeValue(89, LongElement(0x30, value)));
+    } catch (const std::exception&) {
+        threw = true;
+    }
+    Require(!threw && policies != nullptr);
+    RequireQueue({});
+    Require(sk_num_nid_postfix(policies) == 1);
+    const PolicyInfo* info = PolicyInfoAt(policies, 0, {0x2a, 0x03});
+    Require(sk_num_nid_postfix(info->qualifiers) == 1);
+    const Asn1Type* other = PolicyQualInfoAt(info->qualifiers, 0, longOid, 0)->d.other;
+    Require(other != nullptr && other->type == 5 && other->value.pointer == nullptr);
+    FreeCertificatePolicies(policies);
+    Require(allocations.empty());
+    OBJ_cleanup_nid_postfix();
+}
+
 int main() {
     std::array<void*, 10> api{
         reinterpret_cast<void*>(Allocate_nid_no_patch), reinterpret_cast<void*>(Free_nid_no_patch),
@@ -3392,6 +3432,7 @@ int main() {
     TestFaultingArguments();
     TestMalformed();
     TestAllocationFailures();
+    TestAddedObjectsLongQualifier();
     Require(allocations.empty());
     std::puts("libSceLibreSsl3 X509V3_EXT_d2i tests passed");
 }

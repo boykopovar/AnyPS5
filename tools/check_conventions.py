@@ -24,6 +24,7 @@ RULES = {
     "silent-stub": ("error", "CONTRIBUTING.md#code", "Unimplemented exports call NotImplemented_nid_no_patch(__func__); silent stubs are listed under Silent stubs in docs/dev/debt/<library>.md, by their file or by name with a path in their library"),
     "debt-file": ("error", "CONTRIBUTING.md#documentation", "Technical debt about one library or component goes in docs/dev/debt/<name>.md, named after the first core/ path it links: <library> for core/libs/prx/<library>, otherwise <component> for core/<component>; entries that link neither stay in docs/dev/TechnicalDebt.md"),
     "duplicate-export": ("error", "CONTRIBUTING.md#code", "Already exported by another library: remove the copy, or use APS5_DUMMY_FUN if nothing is left"),
+    "duplicate-nid": ("error", "CONTRIBUTING.md#code", "Two exports in one library patch to the same NID; the NID patcher fails the build with duplicate patched export name"),
     "unknown-nid": ("error", "CONTRIBUTING.md#code", "An Unknown export has the NID of a symbol in core/libs/prx, so the NID is not unknown: name the export after that symbol, or give an AnyPS5 helper the _nid_no_patch suffix"),
     "system-dependency": ("error", "CONTRIBUTING.md#code", "Third-party code is a submodule under 3rdparty/ built from source, not found on the system"),
     "title-specific": ("error", "CONTRIBUTING.md#code", "Implement the general behaviour, not what one title needs; title-specific code belongs in its sce_module"),
@@ -250,7 +251,7 @@ class Check:
     def code(self):
         debt = None
         exports = {}
-        unknowns, symbols = [], []
+        unknowns, symbols, aliases = [], [], []
         for path, lines in self.files(lambda p: p.suffix in CPP):
             core = path.startswith("core/") and "/tests/" not in f"/{path}/"
             raw = self.show(path)
@@ -282,6 +283,7 @@ class Check:
                 bare = expanded[number - 1]
                 if core and path.startswith("core/libs/prx/"):
                     unknowns.extend((nid, name, path, number) for nid, name in source_aliases(text) if "unknown" in name.lower())
+                    aliases.extend((nid, name, path, number) for nid, name in source_aliases(text))
                     symbols.extend((symbol, path, number) for symbol in nid_symbols(text))
                 exports.update((name, (path, number)) for name in assembly.get(number, ()) if not name.endswith(("_nid_no_patch", "_nid_no_patch_cut")))
                 match = EXPORT.search(bare)
@@ -298,6 +300,7 @@ class Check:
                             self.report("silent-stub", path, number, match.group(1))
         self.touched_stubs(debt)
         self.duplicates(exports)
+        self.duplicate_nids(exports, aliases)
         self.unknown_nids(unknowns, symbols)
         for path, lines in self.files(lambda p: p.suffix in (".py", ".cmake") or p.name == "CMakeLists.txt"):
             source = self.show(path)
@@ -385,6 +388,61 @@ class Check:
                 for name in names:
                     own, own_number = exports[name]
                     self.report("duplicate-export", own, own_number, f"{name} is also in {library(path)}")
+
+    def duplicate_nids(self, exports, aliases):
+        if not exports and not aliases:
+            return
+        paths = sorted(path for path in self.objects if path.startswith("core/libs/prx/") and
+                       "/tests/" not in f"/{path}/")
+        self.read(paths)
+        tree_symbols, tree_aliases = defaultdict(list), defaultdict(list)
+        for path in paths:
+            if PurePosixPath(path).suffix not in CPP:
+                continue
+            text = self.show(path)
+            if "APS5_VABI" not in text and "ASM_FUNCTION" not in text and "APS5_EXPORT" not in text:
+                continue
+            lib = library(path)
+            raw = text.split("\n")
+            source = expand_abi_aliases(cpp_text(text)).split("\n")
+            assembly = asm_exports(text)
+            for number, line in enumerate(source):
+                names = [(match.group(1), False) for match in EXPORT.finditer(line)]
+                names += [(name, True) for name in assembly.get(number + 1, ())]
+                for name, is_assembly in names:
+                    if name.endswith(("_nid_no_patch", "_nid_no_patch_cut")):
+                        continue
+                    if not is_assembly and function_body(source, number) is None:
+                        continue
+                    nid = symbol_nid(name)
+                    if nid:
+                        tree_symbols[(lib, nid)].append((name, path, number + 1))
+            for number, line in enumerate(raw):
+                for nid, name in source_aliases(line):
+                    tree_aliases[(lib, nid)].append((name, path, number + 1))
+        reported = set()
+
+        def report(path, number, nid, name, other, other_path, other_number):
+            key = (library(path), nid, tuple(sorted((name, other))))
+            if key in reported:
+                return
+            reported.add(key)
+            self.report("duplicate-nid", path, number, f"{nid} is also the NID of {other} at {other_path}:{other_number}")
+
+        for name, (path, number) in exports.items():
+            nid = symbol_nid(name)
+            if not nid:
+                continue
+            lib = library(path)
+            for other, other_path, other_number in tree_aliases.get((lib, nid), ()):
+                report(path, number, nid, name, other, other_path, other_number)
+        for nid, name, path, number in aliases:
+            lib = library(path)
+            for other, other_path, other_number in tree_symbols.get((lib, nid), ()):
+                report(path, number, nid, name, other, other_path, other_number)
+            for other, other_path, other_number in tree_aliases.get((lib, nid), ()):
+                if other != name:
+                    report(path, number, nid, name, other, other_path, other_number)
 
     def unknown_nids(self, unknowns, symbols):
         if not unknowns and not symbols:
