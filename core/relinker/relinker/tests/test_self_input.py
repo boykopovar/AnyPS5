@@ -40,6 +40,7 @@ def check_reader(work, reader, container):
     unwrap_self.unwrap(source, expected)
     run(work, reader, source.name, expected.name)
     assert source.read_bytes() == container
+    return expected.read_bytes()
 
 
 def main():
@@ -49,8 +50,8 @@ def main():
         image = main_fixture()
         executable = wrap(image)
         module = wrap(module_with_symbol(True), unwrap_self.SELF_MAGIC_KERNEL)
-        check_reader(work, reader, executable)
-        check_reader(work, reader, module)
+        plain_executable = check_reader(work, reader, executable)
+        plain_module = check_reader(work, reader, module)
         malformed = []
         for offset, value in ((0x48, len(executable) - 16), (0x1a0, 2**64 - 1),
                               (0x1f0, 3), (0x1e8, 1)):
@@ -74,26 +75,26 @@ def main():
         library.write_bytes(module)
         (work / "patches.toml").write_text(patch_text(*patch_site(image)), encoding="utf-8")
         run(work, relinker, "--verify-patches", "patches.toml", source.name)
+        target = work / "out" / "app"
+        target.parent.mkdir()
         for options in ([], ["--windows"], ["--macos"]):
-            target = work / "out" / "app"
-            target.parent.mkdir(exist_ok=True)
-            run(work, relinker, *options, "--dry-run", source.name, target)
-            assert not target.exists()
-            run(work, relinker, *options, source.name, target)
-            converted = {path: path.read_bytes() for path in target.parent.rglob("*") if path.is_file()}
-            assert target in converted and any("provider" in path.name for path in converted), converted.keys()
-            assert source.read_bytes() == executable and library.read_bytes() == module
-            for path in converted:
-                path.unlink()
-            for path in (source, library):
-                unwrap_self.unwrap(path, work / "plain.elf")
-                path.write_bytes((work / "plain.elf").read_bytes())
-            run(work, relinker, *options, source.name, target)
-            assert {path: path.read_bytes() for path in target.parent.rglob("*") if path.is_file()} == converted
-            for path in converted:
-                path.unlink()
-            source.write_bytes(executable)
-            library.write_bytes(module)
+            expected = None
+            for main_bytes, module_bytes in ((plain_executable, plain_module), (executable, module),
+                                             (plain_executable, module), (executable, plain_module)):
+                source.write_bytes(main_bytes)
+                library.write_bytes(module_bytes)
+                run(work, relinker, *options, "--dry-run", source.name, target)
+                assert not target.exists()
+                run(work, relinker, *options, source.name, target)
+                converted = {path: path.read_bytes() for path in target.parent.rglob("*") if path.is_file()}
+                assert target in converted and any("provider" in path.name for path in converted), converted.keys()
+                assert source.read_bytes() == main_bytes and library.read_bytes() == module_bytes
+                if expected is None:
+                    expected = converted
+                else:
+                    assert converted == expected, (options, main_bytes[:4], module_bytes[:4])
+                for path in converted:
+                    path.unlink()
 
 
 if __name__ == "__main__":
