@@ -19,7 +19,6 @@ NON_NEWLINE = re.compile(r"[^\r\n]")
 _CPP_TRIGGER = re.compile(r'//|/\*|"|\'')
 _RAW_BODY = re.compile(r'"(?P<delimiter>[^\s()\\]{0,16})\([\s\S]*?\)(?P=delimiter)"')
 _STRING_BODY = re.compile(r'"(?:\\[\s\S]|[^"\\])*"')
-_CHAR_BODY = re.compile(r"'(?:\\[\s\S]|[^'\\])*'")
 _CODE_TOKEN = re.compile(r"(?:[0-9]|\.[0-9])[A-Za-z0-9_.']*|[A-Za-z_][A-Za-z0-9_]*|\S")
 _PRE_TOKEN_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.'")
 _STRING_PREFIXES = frozenset(("u8", "u", "U", "L"))
@@ -48,7 +47,7 @@ ALL_READER_TOKENS = tuple(dict.fromkeys(token for tokens in READER_TOKENS.values
 PREFIXES = ("APS5_", "ANYPS5_")
 DOC = "docs/dev/ENVIRONMENT.md"
 ROOTS = ("core",)
-EXTENSIONS = {".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".hxx", ".inl", ".ipp", ".py"}
+EXTENSIONS = {".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".hxx", ".inc", ".inl", ".ipp", ".tpp", ".py"}
 SKIP = {"build", "build-linux", "build-relinker", "3rdparty", ".git"}
 
 INTEGER_READERS = {"kibSetting", "MaskFromEnvironment", "EnvInt", "configured", "environmentCount", "EnvironmentNumber",
@@ -256,6 +255,36 @@ def _token_before(text, index, floor):
     return None, None, index
 
 
+def _skip_splices(text, pos):
+    length = len(text)
+    while pos + 1 < length and text[pos] == "\\":
+        if text[pos + 1] == "\n":
+            pos += 2
+        elif text[pos + 1] == "\r" and pos + 2 < length and text[pos + 2] == "\n":
+            pos += 3
+        else:
+            break
+    return pos
+
+
+def _char_literal_end(text, index):
+    length = len(text)
+    pos = index + 1
+    has_content = False
+    while True:
+        pos = _skip_splices(text, pos)
+        if pos >= length or text[pos] in "\r\n":
+            return None
+        if text[pos] == "'":
+            return pos + 1 if has_content else None
+        if text[pos] == "\\":
+            pos = _skip_splices(text, pos + 1)
+            if pos >= length or text[pos] in "\r\n":
+                return None
+        pos += 1
+        has_content = True
+
+
 def _scan_cpp(text, blank_raw_char, blank_string, preserve_eol):
     out = []
     pos = 0
@@ -321,10 +350,9 @@ def _scan_cpp(text, blank_raw_char, blank_string, preserve_eol):
             if tok_end > index:
                 cursor = floor = tok_end
                 continue
-            char_match = _CHAR_BODY.match(text, index)
-            if char_match is not None:
+            end = _char_literal_end(text, index)
+            if end is not None:
                 start = tok_start if tok_text in _STRING_PREFIXES else index
-                end = char_match.end()
                 if blank_raw_char:
                     out.append(text[pos:start])
                     out.append(_blank_preserve_eol(text[start:end]) if preserve_eol else " " * (end - start))

@@ -1245,6 +1245,15 @@ class ConstantTableTests(unittest.TestCase):
         self.assertEqual(env_reference.identifier_reads("getenv(kName)", {"kName": {"ANYPS5_A", "ANYPS5_B"}}, set()), [])
         self.assertEqual(env_reference.identifier_reads("getenv(kName)", {"kName": {"ANYPS5_A"}}, {"kName"}), [])
 
+    def test_textual_header_extensions_are_included_in_standalone_reads(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "core").mkdir()
+            (root / "core" / "Table.inc").write_text('SwitchOn("APS5_INC_READ");\n', encoding="utf-8")
+            (root / "core" / "Impl.tpp").write_text('SwitchOn("APS5_TPP_READ");\n', encoding="utf-8")
+            found = env_reference.reads([root / "core"], BOTH)
+        self.assertEqual(set(found), {"APS5_INC_READ", "APS5_TPP_READ"})
+
 
 if __name__ == "__main__":
     unittest.main()
