@@ -19,7 +19,7 @@ NON_NEWLINE = re.compile(r"[^\r\n]")
 _CPP_TRIGGER = re.compile(r'//|/\*|"|\'')
 _RAW_BODY = re.compile(r'"(?P<delimiter>[^\s()\\]{0,16})\([\s\S]*?\)(?P=delimiter)"')
 _STRING_BODY = re.compile(r'"(?:\\[\s\S]|[^"\\])*"')
-_CHAR_BODY = re.compile(r"'(?:\\[^\r\n]|[^'\\\r\n])+'")
+_CHAR_BODY = re.compile(r"'(?:\\\r?\n|\\[^\r\n]|[^'\\\r\n])+'")
 _CODE_TOKEN = re.compile(r"(?:[0-9]|\.[0-9])[A-Za-z0-9_.']*|[A-Za-z_][A-Za-z0-9_]*|\S")
 _PRE_TOKEN_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.'")
 _STRING_PREFIXES = frozenset(("u8", "u", "U", "L"))
@@ -48,7 +48,7 @@ ALL_READER_TOKENS = tuple(dict.fromkeys(token for tokens in READER_TOKENS.values
 PREFIXES = ("APS5_", "ANYPS5_")
 DOC = "docs/dev/ENVIRONMENT.md"
 ROOTS = ("core",)
-EXTENSIONS = {".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".hxx", ".inl", ".ipp", ".py"}
+EXTENSIONS = {".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".hxx", ".inc", ".inl", ".ipp", ".tpp", ".py"}
 SKIP = {"build", "build-linux", "build-relinker", "3rdparty", ".git"}
 
 INTEGER_READERS = {"kibSetting", "MaskFromEnvironment", "EnvInt", "configured", "environmentCount", "EnvironmentNumber",

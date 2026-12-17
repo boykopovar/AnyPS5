@@ -243,6 +243,17 @@ class EnvReferenceDiffTests(unittest.TestCase):
                 self.assertEqual(self.run_case(base, {SAMPLE: "int unrelated;\n"}), [("env-reference", DOC, 0,
                                                             "APS5_DOCUMENTED has a row but the code no longer reads it")])
 
+    def test_spliced_char_literal_does_not_hide_a_later_live_getenv(self):
+        other = "core/Other.cpp"
+        for newline in ("\n", "\r\n"):
+            with self.subTest(newline=newline):
+                base = {
+                    DOC: DOC_TEXT,
+                    SAMPLE: 'auto value = std::getenv("APS5_DOCUMENTED");\n',
+                    other: f"auto c = '\\{newline}x'; auto keep = std::getenv(\"APS5_DOCUMENTED\"); auto d = 'y';\n",
+                }
+                self.assertEqual(self.run_case(base, {SAMPLE: "int unrelated;\n"}), [])
+
     def test_removing_the_last_multiline_switch_on_read_reports_its_row(self):
         base = {DOC: DOC_TEXT, SAMPLE: 'auto value = SwitchOn(\n    "APS5_DOCUMENTED");\n'}
         head = {SAMPLE: "int unrelated;\n"}
