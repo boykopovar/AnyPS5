@@ -1,6 +1,7 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawCache.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Synchronization/SynchronizationStatistics.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Submit/include/Dcb.hpp"
@@ -21,6 +22,7 @@
 #endif
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <cstdint>
 #include <cstdio>
@@ -32,6 +34,14 @@
 #include <string>
 #include <utility>
 #include <vector>
+
+namespace AgcDriver::DriverDetail {
+
+struct DriverTestAccess {
+    static void ObserveUnchanged(std::uint64_t address) { Driver::observePendingWrite(address, true); }
+};
+
+}
 
 namespace {
 
@@ -105,6 +115,21 @@ alignas(256) constexpr std::array<std::uint32_t, 28> GcnHullOnChipBufferScale = 
     code[PatchConstantWord] = 0x7e160c13u;
     return code;
 }();
+
+alignas(256) constexpr std::array<std::uint32_t, 30> GcnHullOnChipTableScale = [] {
+    std::array<std::uint32_t, 30> code{};
+    std::size_t at = 0;
+    for (std::size_t word = 0; word < GcnHullOnChipBufferScale.size(); ++word) {
+        if (word == 2u) code[at++] = 0xc00a0100u;
+        code[at++] = GcnHullOnChipBufferScale[word];
+        if (word == PatchConstantWord) code[at++] = 0x10161614u;
+    }
+    return code;
+}();
+
+alignas(256) constexpr std::array<std::uint32_t, 7> GcnStoreScaleAndTable{
+    0x7e000208, 0x7e0202f2, 0xe0700000, 0x80000000, 0xe0700000, 0x80010100, 0xbf810000,
+};
 
 alignas(256) constexpr std::array<std::uint32_t, 45> GcnHullOnChipOutputs{
     0xbefc03c1, 0xc2c60500, 0xd2900002, 0x02151101, 0xd2900003, 0x02210101, 0xbf8c007f, 0x34080484,
@@ -422,6 +447,8 @@ constexpr std::uint64_t GcnAddressLimit = std::uint64_t{1} << 40u;
 constexpr std::size_t ColorBytes = Width * Height * 4u;
 constexpr std::size_t ConstantsOffset = 0x14000;
 constexpr std::size_t IndicesOffset = 0x14100;
+constexpr std::size_t TableOffset = 0x15000;
+constexpr std::size_t ScaleOffset = ConstantsOffset + 7u * sizeof(std::uint32_t);
 constexpr std::size_t BlockBytes = 0x20000;
 static_assert(ColorBytes <= ConstantsOffset, "the color target overlaps the tessellation constant buffer");
 
@@ -495,12 +522,12 @@ void SetProgram(std::vector<std::uint32_t>& commands, std::uint32_t program, con
     Append(commands, 0x76, payload);
 }
 
-void SubmitOnChipDraw(const LowBlock& block) {
+void SubmitOnChipDraw(const LowBlock& block, std::span<const std::uint32_t> hull = GcnHullOnChipBufferScale, std::uint64_t table = RingUserData[0], std::vector<std::uint32_t> commands = {}) {
     for (std::size_t i = 0; i < ColorBytes; i += 4) std::memcpy(block.Bytes(i), Background.data(), Background.size());
     const auto color = block.At(0);
     const auto constants = block.At(ConstantsOffset);
     const std::array<std::uint32_t, 4> buffer{static_cast<std::uint32_t>(constants), static_cast<std::uint32_t>(constants >> 32u) & 0xffffu, static_cast<std::uint32_t>(sizeof(Constants)), 0x00027facu};
-    const std::array<std::uint32_t, 8> hullUsers{RingUserData[0], RingUserData[1], RingUserData[2], RingUserData[3], buffer[0], buffer[1], buffer[2], buffer[3]};
+    const std::array<std::uint32_t, 8> hullUsers{static_cast<std::uint32_t>(table), static_cast<std::uint32_t>(table >> 32u), RingUserData[2], RingUserData[3], buffer[0], buffer[1], buffer[2], buffer[3]};
     const auto extent = (Height << 16u) | Width;
     const std::vector<std::pair<std::uint32_t, std::uint32_t>> context{
         {0x2d5, 0x45}, {0x2d6, (3u << 14u) | (3u << 8u) | 4u}, {0x2db, (2u << 5u) | 1u},
@@ -521,11 +548,10 @@ void SubmitOnChipDraw(const LowBlock& block) {
         {0x113, std::bit_cast<std::uint32_t>(1.0f)}, {0x114, 0},
         {0xb4, 0}, {0xb5, std::bit_cast<std::uint32_t>(1.0f)},
     };
-    std::vector<std::uint32_t> commands;
     Append(commands, 0x79, {0x242, 9});
     for (const auto& [offset, value] : context) Append(commands, 0x69, {offset, value});
     SetProgram(commands, 0x148u, GcnLocal.data(), {});
-    SetProgram(commands, 0x108u, GcnHullOnChipBufferScale.data(), hullUsers);
+    SetProgram(commands, 0x108u, hull.data(), hullUsers);
     SetProgram(commands, 0x048u, GcnDomainOnChipInputs.data(), buffer);
     SetProgram(commands, 0x008u, PixelCode.data(), {});
     const auto indices = block.At(IndicesOffset);
@@ -550,6 +576,65 @@ void RequireRewrittenConstants(const LowBlock& block) {
         SubmitOnChipDraw(block);
         RequireCoverage("GCN on-chip draw through the driver after word 7 of its tessellation constant buffer, which the hull writes as the patch constant the domain shader scales positions by, was rewritten to " + std::to_string(scale), pixelAt, scale != 0u);
     }
+}
+
+std::atomic<std::uint8_t*> PinnedScale{nullptr};
+
+void ClearPinnedScale() {
+    constexpr std::uint32_t scale = 0;
+    if (auto* word = PinnedScale.exchange(nullptr)) std::memcpy(word, &scale, sizeof(scale));
+}
+
+void RequireRestartAfterPinnedConstantsChange(const LowBlock& block) {
+    auto constants = PassthroughConstants;
+    constants[7] = 1u;
+    std::memcpy(block.Bytes(ConstantsOffset), constants.data(), sizeof(constants));
+    const auto restarts = AgcDriver::DriverDetail::captureChangeRetries.load();
+    PinnedScale.store(block.Bytes(ScaleOffset));
+    AgcDriver::DriverDetail::Driver::SetCaptureCheckHook(&ClearPinnedScale);
+    SubmitOnChipDraw(block);
+    AgcDriver::DriverDetail::Driver::SetCaptureCheckHook(nullptr);
+    Require(PinnedScale.load() == nullptr, "the on-chip draw did not reach its capture check");
+    const auto pixelAt = [&](std::uint32_t x, std::uint32_t y) {
+        const auto* pixel = block.Bytes((static_cast<std::size_t>(y) * Width + x) * 4u);
+        return std::array<std::uint8_t, 4>{pixel[0], pixel[1], pixel[2], pixel[3]};
+    };
+    RequireCoverage("GCN on-chip draw whose tessellation constant buffer word 7 changed to 0 after its hull was compiled with it", pixelAt, false);
+    const auto restarted = AgcDriver::DriverDetail::captureChangeRetries.load() - restarts;
+    Require(restarted == 1u, "the on-chip draw whose pinned tessellation constants changed was prepared again " + std::to_string(restarted) + " times, not once");
+}
+
+std::vector<std::uint32_t> StoreScaleAndTable(const LowBlock& block, std::uint32_t scale) {
+    const auto code = reinterpret_cast<std::uintptr_t>(GcnStoreScaleAndTable.data());
+    const auto target = [&](std::size_t offset) { return std::pair{static_cast<std::uint32_t>(block.At(offset)), static_cast<std::uint32_t>(block.At(offset) >> 32u)}; };
+    const auto [scaleLow, scaleHigh] = target(ScaleOffset);
+    const auto [tableLow, tableHigh] = target(TableOffset);
+    std::vector<std::uint32_t> commands;
+    Append(commands, 0x76, {0x20c, static_cast<std::uint32_t>(code >> 8u), static_cast<std::uint32_t>(code >> 40u)});
+    Append(commands, 0x76, {0x207, 1, 1, 1});
+    Append(commands, 0x76, {0x212, 0, 9u << 1u});
+    Append(commands, 0x76, {0x240, scaleLow, scaleHigh, 4, 0x00027facu, tableLow, tableHigh, 4, 0x00027facu, scale});
+    Append(commands, 0x15, {1, 1, 1, 0x41});
+    return commands;
+}
+
+void RequireRestartAfterConstantsReload(const LowBlock& block) {
+    constexpr std::uint32_t EvidenceReads = 8;
+    auto constants = PassthroughConstants;
+    constants[7] = 1u;
+    std::memcpy(block.Bytes(ConstantsOffset), constants.data(), sizeof(constants));
+    const auto pixelAt = [&](std::uint32_t x, std::uint32_t y) {
+        const auto* pixel = block.Bytes((static_cast<std::size_t>(y) * Width + x) * 4u);
+        return std::array<std::uint8_t, 4>{pixel[0], pixel[1], pixel[2], pixel[3]};
+    };
+    SubmitOnChipDraw(block, GcnHullOnChipTableScale, block.At(TableOffset), StoreScaleAndTable(block, 1u));
+    RequireCoverage("GCN on-chip draw after a dispatch wrote 1 to tessellation constant word 7", pixelAt, true);
+    for (std::uint32_t read = 0; read < EvidenceReads; ++read) AgcDriver::DriverDetail::DriverTestAccess::ObserveUnchanged(block.At(ScaleOffset));
+    const auto restarts = AgcDriver::DriverDetail::captureChangeRetries.load();
+    SubmitOnChipDraw(block, GcnHullOnChipTableScale, block.At(TableOffset), StoreScaleAndTable(block, 0u));
+    RequireCoverage("GCN on-chip draw whose hull was compiled with tessellation constant word 7 before a dispatch changed it to 0, and whose domain read it again after", pixelAt, false);
+    const auto restarted = AgcDriver::DriverDetail::captureChangeRetries.load() - restarts;
+    Require(restarted == 1u, "the on-chip draw whose domain read changed tessellation constants again was prepared again " + std::to_string(restarted) + " times, not once");
 }
 
 }
@@ -616,6 +701,8 @@ int main() {
         ShaderRecompiler::SetGcnGuestShaders(true);
         try {
             RequireRewrittenConstants(block);
+            RequireRestartAfterPinnedConstantsChange(block);
+            RequireRestartAfterConstantsReload(block);
         } catch (...) {
             ShaderRecompiler::SetGcnGuestShaders(false);
             AgcDriverShutdown_nid_postfix();
