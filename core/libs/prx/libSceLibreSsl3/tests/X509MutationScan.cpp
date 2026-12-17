@@ -1034,10 +1034,12 @@ ScanResult Scan(const std::array<unsigned char, N>& cert, const char* name) {
         total.decoded += one.decoded; total.mismatch += one.mismatch; total.threw += one.threw; total.leaked += one.leaked;
     }
     for (std::size_t index = 0; index < N; ++index) {
-        auto copy = cert;
-        copy[index] ^= static_cast<unsigned char>(1u << (index % 8));
-        const ScanResult one = Probe(copy.data(), N);
-        total.decoded += one.decoded; total.mismatch += one.mismatch; total.threw += one.threw; total.leaked += one.leaked;
+        for (int bit = 0; bit < 8; ++bit) {
+            auto copy = cert;
+            copy[index] ^= static_cast<unsigned char>(1u << bit);
+            const ScanResult one = Probe(copy.data(), N);
+            total.decoded += one.decoded; total.mismatch += one.mismatch; total.threw += one.threw; total.leaked += one.leaked;
+        }
     }
     if (total.mismatch || total.leaked || total.threw)
         std::fprintf(stderr, "%s: decoded=%d mismatch=%d threw=%d leaked=%d\n", name, total.decoded, total.mismatch, total.threw, total.leaked);
