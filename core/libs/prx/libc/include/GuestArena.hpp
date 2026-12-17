@@ -99,6 +99,8 @@ std::uint64_t GuestArenaKnownZeroMarks_nid_no_patch();
 void GuestArenaForgetSection_nid_postfix(void* section);
 bool GuestArenaBeginHostImport_nid_no_patch(void* pointer, std::size_t bytes);
 void GuestArenaEndHostImport_nid_no_patch(void* pointer, std::size_t bytes);
+void GuestArenaBeginHostTransfer_nid_no_patch(const void* pointer, std::size_t bytes);
+void GuestArenaEndHostTransfer_nid_no_patch(const void* pointer, std::size_t bytes);
 bool GuestArenaForgetReusableSection_nid_no_patch(void* section);
 #else
 void GuestArenaSetSharedBacking_nid_postfix(SharedBackingResolver resolver);
@@ -143,6 +145,25 @@ private:
     std::size_t bytes;
     bool open;
 };
+
+#ifdef _WIN32
+class HostTransfer {
+public:
+    HostTransfer(const void* pointer, std::size_t bytes, bool disk) : pointer(pointer), bytes(bytes), disk(disk) {
+        if (disk) GuestArenaBeginHostTransfer_nid_no_patch(pointer, bytes);
+    }
+    ~HostTransfer() {
+        if (disk) GuestArenaEndHostTransfer_nid_no_patch(pointer, bytes);
+    }
+    HostTransfer(const HostTransfer&) = delete;
+    HostTransfer& operator=(const HostTransfer&) = delete;
+
+private:
+    const void* pointer;
+    std::size_t bytes;
+    bool disk;
+};
+#endif
 
 class MapperAccess {
 public:

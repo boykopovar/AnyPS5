@@ -134,9 +134,11 @@ static std::int64_t NativeRead(int fd, void* buf, std::size_t n) {
         return -1;
     }
     const bool parts = NativeTransfersInParts(handle, n, "sceKernelRead");
+    const bool disk = ::GetFileType(handle) == FILE_TYPE_DISK;
     std::size_t done = 0;
     do {
         const auto part = parts ? File::TransferPartBytes(n, done) : n;
+        const GuestArena::HostTransfer transfer(static_cast<char*>(buf) + done, part, disk);
         const int result = ::_read(fd, static_cast<char*>(buf) + done, static_cast<unsigned int>(part));
         if (result < 0) {
             if (done != 0) break;
@@ -174,9 +176,11 @@ static std::int64_t NativeWrite(int fd, const void* buf, std::size_t n) {
         return -1;
     }
     const bool parts = NativeTransfersInParts(handle, n, "sceKernelWrite");
+    const bool disk = ::GetFileType(handle) == FILE_TYPE_DISK;
     std::size_t done = 0;
     do {
         const auto part = parts ? File::TransferPartBytes(n, done) : n;
+        const GuestArena::HostTransfer transfer(static_cast<const char*>(buf) + done, part, disk);
         const int result = ::_write(fd, static_cast<const char*>(buf) + done, static_cast<unsigned int>(part));
         if (result < 0) {
             if (done != 0) break;

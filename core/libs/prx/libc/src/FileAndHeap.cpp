@@ -1299,6 +1299,9 @@ size_t APS5_VABI fread_nid_postfix(void* buffer, size_t size, size_t count, File
     const int previousError = errno;
     errno = 0;
     if (!stream->SwitchToReading()) { errno = errno != 0 ? GuestErrnoFromHost_nid_no_patch(errno) : previousError; return 0; }
+#ifdef _WIN32
+    const GuestArena::HostTransfer transfer(buffer, bytes, stream->IsRegularFile());
+#endif
     const auto result = std::fread(buffer, size, count, handle);
     const int nativeError = errno;
     stream->SyncStatus();
@@ -1322,6 +1325,9 @@ size_t APS5_VABI fwrite_nid_postfix(const void* buffer, size_t size, size_t coun
     GuestArena::GuestArenaPrepareHostRead_nid_no_patch(buffer, bytes);
     const int previousError = errno;
     errno = 0;
+#ifdef _WIN32
+    const GuestArena::HostTransfer transfer(buffer, bytes, stream->IsRegularFile());
+#endif
     const auto result = std::fwrite(buffer, size, count, handle);
     const int nativeError = errno;
     if (result < count) stream->DropFailedUnbufferedWrite();

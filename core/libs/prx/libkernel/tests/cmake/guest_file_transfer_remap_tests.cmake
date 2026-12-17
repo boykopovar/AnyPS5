@@ -1,0 +1,12 @@
+if(BUILD_TESTING)
+    add_test_executable(guest_file_transfer_remap_tests ${LIBS_INCLUDE_DIR}/tests/GuestFileTransferRemap.cpp)
+    target_include_directories(guest_file_transfer_remap_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_file_transfer_remap_tests PRIVATE libkernel libc)
+    configure_windows_unwind(guest_file_transfer_remap_tests)
+    add_test(NAME guest_file_transfer_remap COMMAND guest_file_transfer_remap_tests)
+    set_tests_properties(guest_file_transfer_remap PROPERTIES TIMEOUT 30)
+    if(WIN32)
+        set_tests_properties(guest_file_transfer_remap PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libkernel>")
+    endif()
+endif()

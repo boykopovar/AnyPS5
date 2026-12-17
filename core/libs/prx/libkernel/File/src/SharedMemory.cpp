@@ -32,6 +32,7 @@
 #include <aclapi.h>
 #include <sddl.h>
 #include "nid/Sha1.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 extern "C" _invalid_parameter_handler _set_thread_local_invalid_parameter_handler(_invalid_parameter_handler);
 #else
 #include "nid/Sha1.hpp"
@@ -954,6 +955,7 @@ std::int64_t WriteSharedMemory_nid_no_patch(int descriptor, const void* buffer, 
     if (position >= status.st_size) return 0;
     const auto count = std::min<std::uint64_t>(size, static_cast<std::uint64_t>(status.st_size - position));
 #ifdef _WIN32
+    const GuestArena::HostTransfer transfer(buffer, static_cast<std::size_t>(count), true);
     const auto result = ::_write(fd, buffer, static_cast<unsigned int>(std::min<std::uint64_t>(count, std::numeric_limits<unsigned int>::max())));
 #else
     const auto result = ::write(fd, buffer, static_cast<std::size_t>(count));
@@ -987,6 +989,7 @@ std::int64_t PwriteSharedMemory_nid_no_patch(int descriptor, const void* buffer,
     overlapped.Offset = static_cast<DWORD>(offset);
     overlapped.OffsetHigh = static_cast<DWORD>(static_cast<std::uint64_t>(offset) >> 32u);
     DWORD written = 0;
+    const GuestArena::HostTransfer transfer(buffer, static_cast<std::size_t>(count), true);
     const BOOL succeeded = ::WriteFile(handle, buffer, static_cast<DWORD>(std::min<std::uint64_t>(count, std::numeric_limits<DWORD>::max())), &written, &overlapped);
     const DWORD writeError = succeeded ? ERROR_SUCCESS : ::GetLastError();
     if (!::SetFilePointerEx(handle, previous, nullptr, FILE_BEGIN)) throw std::runtime_error("pwrite: restoring the host file position failed");
