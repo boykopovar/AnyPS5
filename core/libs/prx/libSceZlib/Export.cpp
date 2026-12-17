@@ -127,7 +127,8 @@ std::uint64_t resultsBaseId = 1;
 std::uint64_t session = 0;
 std::vector<InflateResult> results;
 CompletedQueue completed;
-std::vector<std::unique_ptr<InflateDecoder>> freeDecoders;
+std::array<std::unique_ptr<InflateDecoder>, MAX_POOLED_DECODERS> freeDecoders{};
+std::size_t freeDecoderCount = 0;
 std::size_t waiters = 0;
 TimedWait::Condition completion;
 
@@ -145,9 +146,9 @@ struct DecoderLease {
     std::unique_ptr<InflateDecoder> decoder;
     std::uint64_t leaseSession = 0;
 
-    void ReleaseLocked() {
-        if (decoder && initialized && session == leaseSession && freeDecoders.size() < MAX_POOLED_DECODERS) {
-            freeDecoders.push_back(std::move(decoder));
+    void ReleaseLocked() noexcept {
+        if (decoder && initialized && session == leaseSession && freeDecoderCount < MAX_POOLED_DECODERS) {
+            freeDecoders[freeDecoderCount++] = std::move(decoder);
         }
         decoder.reset();
     }
@@ -179,7 +180,7 @@ std::int32_t APS5_VABI sceZlibFinalize() {
     results.clear();
     resultsBaseId = nextId;
     completed.Clear();
-    freeDecoders.clear();
+    while (freeDecoderCount > 0) freeDecoders[--freeDecoderCount].reset();
     initialized = false;
     ++session;
     completion.NotifyAll();
@@ -200,9 +201,8 @@ std::int32_t APS5_VABI sceZlibInflate(const void* source, std::uint32_t sourceLe
 
     const std::uint64_t inflateSession = session;
     std::unique_ptr<InflateDecoder> pooled;
-    if (!freeDecoders.empty()) {
-        pooled = std::move(freeDecoders.back());
-        freeDecoders.pop_back();
+    if (freeDecoderCount > 0) {
+        pooled = std::move(freeDecoders[--freeDecoderCount]);
     }
     lock.unlock();
 
