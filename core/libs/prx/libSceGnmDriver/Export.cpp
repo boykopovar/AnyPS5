@@ -67,6 +67,7 @@ constexpr std::uint32_t MarkerPush = 0x68750001u;
 constexpr std::uint32_t MarkerPop = 0x68750002u;
 constexpr std::uint32_t MarkerSet = 0x68750003u;
 constexpr std::uint32_t MarkerColorPush = 0x6875000eu;
+constexpr std::uint32_t MarkerColorSet = 0x6875000fu;
 constexpr std::uint32_t PrepareFlip = 0x68750777u;
 constexpr std::uint32_t PrepareFlipLabel = 0x68750778u;
 constexpr std::uint32_t WriteDataToMemory = 0x500u;
@@ -428,7 +429,7 @@ void WriteMarker(std::uint32_t* at, std::uint32_t kind, const char* marker, std:
     auto* text = reinterpret_cast<std::uint8_t*>(at + 2);
     std::memset(text, 0, words * 4);
     std::memcpy(text, marker, length);
-    if (color) std::memcpy(text + length + 8, color, sizeof(*color));
+    if (color) std::memcpy(text + length, color, sizeof(*color));
 }
 
 }
@@ -631,8 +632,11 @@ int APS5_VABI sceGnmInsertDingDongMarker_nid_disambig1(std::uint32_t* cmd, std::
     return 0;
 }
 
-int APS5_VABI sceGnmInsertSetColorMarker() {
-    NotImplemented_nid_no_patch(__func__);
+int APS5_VABI sceGnmInsertSetColorMarker(std::uint32_t* cmd, std::uint32_t size, const char* marker, std::uint32_t color) {
+    if (!cmd || !marker) return -1;
+    const auto words = MarkerWords(marker, 4);
+    if (words + 2 != size) return -1;
+    WriteMarker(cmd, MarkerColorSet, marker, words, &color);
     return 0;
 }
 

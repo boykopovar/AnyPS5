@@ -43,6 +43,38 @@ bool ThrowsRuntimeError(TFunction function) {
     return false;
 }
 
+using ColorMarkerWriter = int (APS5_VABI*)(std::uint32_t*, std::uint32_t, const char*, std::uint32_t);
+
+void TestColorMarker(ColorMarkerWriter write, std::uint32_t kind, const std::string& name) {
+    struct Case {
+        std::string text;
+        std::uint32_t size;
+    };
+    const std::array<Case, 11> cases{{{"", 9}, {"a", 9}, {"ab", 9}, {"abc", 9}, {"abcd", 10}, {"abcdefg", 10}, {"abcdefgh", 13}, {"abcdefghijk", 13},
+        {"abcdefghijkl", 14}, {std::string(15, 'x'), 14}, {std::string(40, 'y'), 29}}};
+    constexpr std::uint32_t color = 0x11223344u;
+    std::array<std::uint32_t, 32> words{};
+    words.fill(0xdeadbeefu);
+    const auto unchanged = words;
+    check(write(nullptr, 9, "ab", color) == -1, "a " + name + " marker without a buffer was accepted");
+    check(write(words.data(), 9, nullptr, color) == -1 && words == unchanged, "a " + name + " marker without text was accepted");
+    for (const auto& [text, size] : cases) {
+        const auto what = " " + name + " marker of " + std::to_string(text.size()) + " characters";
+        words = unchanged;
+        for (const auto wrong : {0u, 2u, size - 1, size + 1, 0xffffffffu})
+            check(write(words.data(), wrong, text.c_str(), color) == -1 && words == unchanged, "the wrong size was accepted for a" + what);
+        auto expected = unchanged;
+        expected[0] = Header(0x10, size - 1);
+        expected[1] = kind;
+        std::memset(&expected[2], 0, (size - 2) * sizeof(std::uint32_t));
+        auto* payload = reinterpret_cast<char*>(&expected[2]);
+        std::memcpy(payload, text.c_str(), text.size() + 1);
+        std::memcpy(payload + text.size() + 1, &color, sizeof(color));
+        check(write(words.data(), size, text.c_str(), color) == 0, "nothing was written for a" + what);
+        check(words == expected && WholePackets(words.data(), size), "the packet is wrong for a" + what);
+    }
+}
+
 void TestWriters() {
     check(sceGnmGetOffChipTessellationBufferSize_nid_disambig1() == 0x800000, "the off-chip tessellation buffer size is not 8 MiB");
     check(!sceGnmDriverTraceInProgress_nid_disambig1(), "a retail driver trace was reported in progress");
@@ -82,18 +114,8 @@ void TestWriters() {
     check(words[0] == Header(0x10, 5) && words[1] == 0x68750003u && std::memcmp(&words[2], "ab\0\0", 4) == 0 && words[3] == 0 && words[4] == 0 && words[5] == 0
         && words[6] == 0xdeadbeefu && WholePackets(words.data(), 6), "the set marker packet is wrong");
 
-    words.fill(0xdeadbeefu);
-    unchanged = words;
-    check(sceGnmInsertPushColorMarker(words.data(), 9, nullptr, 0x11223344u) == -1 && sceGnmInsertPushColorMarker(nullptr, 9, "ab", 0x11223344u) == -1, "a color marker without a buffer or text was accepted");
-    check(sceGnmInsertPushColorMarker(words.data(), 6, "ab", 0x11223344u) == -1 && sceGnmInsertPushColorMarker(words.data(), 8, "ab", 0x11223344u) == -1 && words == unchanged,
-        "a color marker was written into the wrong size");
-    check(sceGnmInsertPushColorMarker(words.data(), 9, "ab", 0x11223344u) == 0, "the color marker was not written");
-    std::array<std::uint8_t, 28> colorText{};
-    std::memcpy(colorText.data(), "ab", 3);
-    const std::uint32_t color = 0x11223344u;
-    std::memcpy(colorText.data() + 11, &color, sizeof(color));
-    check(words[0] == Header(0x10, 8) && words[1] == 0x6875000eu && std::memcmp(&words[2], colorText.data(), colorText.size()) == 0 && words[9] == 0xdeadbeefu
-        && WholePackets(words.data(), 9), "the color marker packet is wrong");
+    TestColorMarker(sceGnmInsertPushColorMarker, 0x6875000eu, "push color");
+    TestColorMarker(sceGnmInsertSetColorMarker, 0x6875000fu, "set color");
 
     words.fill(0xdeadbeefu);
     unchanged = words;
