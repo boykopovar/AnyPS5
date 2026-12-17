@@ -14,6 +14,8 @@ const { default: createRelinker } = await import(site("native/relinker_wasm.mjs"
 const native = await createRelinker();
 const executable = new Uint8Array(await readFile(path.join(process.argv[3], "main.elf")));
 const module = new Uint8Array(await readFile(path.join(process.argv[3], "module.elf")));
+const plainExecutable = new Uint8Array(await readFile(path.join(process.argv[3], "unwrapped.elf")));
+const plainModule = new Uint8Array(await readFile(path.join(process.argv[3], "unwrapped.prx")));
 const wrappedExecutable = new Uint8Array(await readFile(path.join(process.argv[3], "eboot.bin")));
 const wrappedModule = new Uint8Array(await readFile(path.join(process.argv[3], "module.self")));
 const resource = new Uint8Array(2 * 1024 * 1024).fill(65);
@@ -57,9 +59,9 @@ async function zip(entries) {
 assert.equal(CONVERSION_LIMIT, 512 * 1024 * 1024);
 for (const target of ["windows", "linux"]) {
   const reference = native.Convert({ name: "eboot.bin", outputName: target === "windows" ? "eboot.exe" : "eboot.elf",
-    target, toIntel: false, executable, modules: [{ name: "sce_module/library.prx", bytes: module }], icon: null }, () => {});
+    target, toIntel: false, executable: plainExecutable, modules: [{ name: "sce_module/library.prx", bytes: plainModule }], icon: null }, () => {});
   assert.equal(reference.ok, true, reference.error);
-  for (const [main, library] of [[wrappedExecutable, wrappedModule], [executable, wrappedModule], [wrappedExecutable, module]]) {
+  for (const [main, library] of [[wrappedExecutable, wrappedModule], [plainExecutable, wrappedModule], [wrappedExecutable, plainModule]]) {
     const entries = [["app/eboot.bin", main], ["app/sce_module/library.prx", library]];
     for (const files of [await zip(entries), entries.map(([path, bytes]) => ({ path, file: new Blob([bytes]) }))]) {
       const archive = new Archive(files);
