@@ -24,6 +24,7 @@
 #include <cstring>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #ifdef _WIN32
 #include "prx/libkernel/DirectMemory/DirectMemory.hpp"
@@ -965,9 +966,31 @@ void RaiseOnSelf(GuestExceptionHandler handler, int signum) {
     DeliverRaise(handler, signum, context);
 }
 
+class RestoringLimit {
+public:
+    explicit RestoringLimit(HANDLE target) : native(target), usedBefore(Used()) {}
+    bool Reached() const {
+        constexpr double RequiredShare = 0.1;
+        const double limits = std::chrono::duration<double>(std::chrono::steady_clock::now() - start) / std::chrono::duration<double>(RetryLimit);
+        return limits >= 1 && static_cast<double>(Used() - usedBefore) * limits >= static_cast<double>(__rdtsc() - ticksBefore) * RequiredShare;
+    }
+
+private:
+    ULONG64 Used() const {
+        ULONG64 cycles = 0;
+        if (!QueryThreadCycleTime(native, &cycles)) throw std::runtime_error("sceKernelRaiseException: cannot read the target thread's CPU time");
+        return cycles;
+    }
+
+    HANDLE native;
+    std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
+    std::uint64_t ticksBefore = __rdtsc();
+    ULONG64 usedBefore;
+};
+
 bool RaiseOn(const std::shared_ptr<PthreadPrivate>& thread, GuestExceptionHandler handler, int signum) {
     const auto native = static_cast<HANDLE>(thread->nativeHandle);
-    const auto retryDeadline = std::chrono::steady_clock::now() + RetryLimit;
+    std::optional<RestoringLimit> limit;
     static_cast<void>(InstallReturnBreaks());
     static_cast<void>(RestoringContext(0));
     static_cast<void>(ClassifyImage(ExecutableBase()));
@@ -977,8 +1000,8 @@ bool RaiseOn(const std::shared_ptr<PthreadPrivate>& thread, GuestExceptionHandle
     for (;;) {
         const auto attempt = TryDeliver(thread.get(), native, handler, signum, raise.queued, &raise.arm);
         if (attempt == Attempt::Delivered || attempt == Attempt::Exited) return attempt == Attempt::Delivered;
-        const auto now = std::chrono::steady_clock::now();
-        if (attempt == Attempt::Restoring && now >= retryDeadline) {
+        if (attempt == Attempt::Restoring && !limit) limit.emplace(native);
+        if (attempt == Attempt::Restoring && limit->Reached()) {
             if (raise.queued->taken.exchange(true, std::memory_order_acq_rel)) return true;
             throw std::runtime_error("sceKernelRaiseException: the target thread stayed inside NtContinue for 1 s");
         }
