@@ -348,6 +348,7 @@ public:
     bool NoticeArmed(std::uintptr_t address, std::size_t bytes) {
         if (bytes == 0) return false;
         std::lock_guard lock(mutex);
+        if (!noticeArming || uncountedAliases != 0) return false;
         const auto end = address + bytes;
         for (auto base = address & ~(pageBytes - 1); base < end; base += pageBytes) {
             const auto found = views.find(base);
@@ -367,6 +368,11 @@ public:
     bool ArmNotice(std::uintptr_t address, std::size_t bytes) {
         if (bytes == 0) return false;
         std::lock_guard lock(mutex);
+        if (!noticeArming) {
+            noticeArming = true;
+            uncountedAliases = liveHostAliases;
+        }
+        if (uncountedAliases != 0) return false;
         const auto end = address + bytes;
         for (auto base = address & ~(pageBytes - 1); base < end; base += pageBytes) {
             const auto found = views.find(base);
@@ -1959,6 +1965,7 @@ private:
     }
 
     void inheritArming(std::uintptr_t base, View& created) {
+        if (!noticeArming) return;
         if (!writable(created.protection) || created.page->pins != 0 || created.page->comparedWhenShared) return;
         std::uint8_t common = allSubpages;
         bool any = false;
@@ -1976,6 +1983,8 @@ private:
     }
 
     void countHostAlias(void* alias, std::uintptr_t address, std::size_t bytes) {
+        ++liveHostAliases;
+        if (!noticeArming) return;
         auto& pages = hostAliasPages[reinterpret_cast<std::uintptr_t>(alias)];
         for (std::size_t done = 0; done < bytes; done += pageBytes) {
             auto& page = views.at(address + done).page;
@@ -1985,8 +1994,12 @@ private:
     }
 
     void forgetHostAlias(void* alias) {
+        if (liveHostAliases != 0) --liveHostAliases;
         const auto found = hostAliasPages.find(reinterpret_cast<std::uintptr_t>(alias));
-        if (found == hostAliasPages.end()) return;
+        if (found == hostAliasPages.end()) {
+            if (uncountedAliases != 0) --uncountedAliases;
+            return;
+        }
         for (const auto& page : found->second) --page->hostAliases;
         hostAliasPages.erase(found);
     }
@@ -2064,6 +2077,9 @@ private:
     std::size_t savedPoolBytes = 0;
     std::map<std::uintptr_t, std::size_t> splitAliases;
     std::map<std::uintptr_t, std::vector<std::shared_ptr<SharedPage>>> hostAliasPages;
+    std::size_t liveHostAliases = 0;
+    std::size_t uncountedAliases = 0;
+    bool noticeArming = false;
     std::size_t granularity = 0x10000;
     bool watchResident = false;
     std::atomic<std::uint64_t> aliasSerial{1};

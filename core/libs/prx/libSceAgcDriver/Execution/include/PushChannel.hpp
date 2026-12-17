@@ -111,6 +111,7 @@ public:
     static void NoteProducerWrite(std::uint64_t begin, std::uint64_t end, const void* producer, PushNotice kind = PushNotice::Device);
     static std::size_t Subscribe(PushSubscription& subscription);
     static void Unsubscribe(std::size_t slot);
+    static bool EverSubscribed();
     static std::size_t Subscriptions();
 
     class StoreBack {

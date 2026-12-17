@@ -43,8 +43,12 @@ private:
     Slot& slot;
 };
 
+std::atomic<std::uint32_t> liveSubscriptions{0};
+std::atomic<bool> everSubscribed{false};
+
 template <typename Visit>
 void ForSubscriptions(Visit&& visit) {
+    if (liveSubscriptions.load(std::memory_order_acquire) == 0u) return;
     for (auto& slot : slots) {
         if (slot.subscription.load(std::memory_order_acquire) == nullptr) continue;
         const SlotUse use(slot);
@@ -53,6 +57,7 @@ void ForSubscriptions(Visit&& visit) {
 }
 
 void MarkAll(std::uint64_t begin, std::uint64_t end, PushNotice kind) noexcept {
+    if (liveSubscriptions.load(std::memory_order_acquire) == 0u) return;
     for (auto& slot : slots) {
         if (slot.subscription.load(std::memory_order_acquire) == nullptr) continue;
         const SlotUse use(slot);
@@ -322,15 +327,23 @@ void PushChannel::NoteProducerWrite(std::uint64_t begin, std::uint64_t end, cons
 std::size_t PushChannel::Subscribe(PushSubscription& subscription) {
     for (std::size_t index = 0; index < MaxSubscriptions; ++index) {
         PushSubscription* expected = nullptr;
-        if (slots[index].subscription.compare_exchange_strong(expected, &subscription, std::memory_order_acq_rel)) return index;
+        if (slots[index].subscription.compare_exchange_strong(expected, &subscription, std::memory_order_acq_rel)) {
+            liveSubscriptions.fetch_add(1u, std::memory_order_acq_rel);
+            everSubscribed.store(true, std::memory_order_release);
+            return index;
+        }
     }
     throw std::runtime_error("AGC driver: more than " + std::to_string(MaxSubscriptions) + " push channel subscriptions are live");
 }
 
 void PushChannel::Unsubscribe(std::size_t slot) {
     if (slot >= MaxSubscriptions) return;
-    slots[slot].subscription.store(nullptr, std::memory_order_release);
+    if (slots[slot].subscription.exchange(nullptr, std::memory_order_acq_rel) != nullptr) liveSubscriptions.fetch_sub(1u, std::memory_order_acq_rel);
     while (slots[slot].users.load(std::memory_order_acquire) != 0u) std::this_thread::yield();
+}
+
+bool PushChannel::EverSubscribed() {
+    return everSubscribed.load(std::memory_order_acquire);
 }
 
 std::size_t PushChannel::Subscriptions() {

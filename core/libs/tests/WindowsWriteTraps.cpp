@@ -128,6 +128,41 @@ void CheckDisarm() {
     Require(notices.load() == 1u && noticeLog[0].begin == region.Address(2) && noticeLog[0].end == region.Address(4), "the run after a disarmed page did not fire as its own run");
 }
 
+void CheckQuiet() {
+    Region region(Block);
+    bool installed = true;
+    bool everArmed = true;
+    std::size_t registered = 1;
+    std::size_t quiet = 1;
+    {
+        const GuestArena::HostWrite write(region.base, 16);
+        GuestWriteWatchWriteTrapState_nid_no_patch(&installed, &everArmed, &registered, &quiet);
+        Require(!installed && !everArmed && registered == 0u && quiet == 0u, "a host write before any arm installed the trap handler, registered its range or counted itself");
+        {
+            const GuestArena::KernelWrite kernel(region.base + 64, 16);
+            GuestWriteWatchWriteTrapState_nid_no_patch(&installed, &everArmed, &registered, &quiet);
+            Require(registered == 0u && quiet == 1u, "a kernel write before any arm took the full bracket");
+        }
+    }
+    GuestWriteWatchWriteTrapState_nid_no_patch(&installed, &everArmed, &registered, &quiet);
+    Require(!installed && !everArmed && registered == 0u && quiet == 0u, "brackets before any arm left state behind");
+    Require(!GuestWriteWatchWritesArmed_nid_postfix(region.Address(), Page), "a page reads as armed before any arm");
+    std::uint32_t protection = 0;
+    Require(!GuestArena::GuestArenaProtection_nid_postfix(region.Address(), &protection), "a protection query before any arm consulted the write traps");
+    {
+        const GuestArena::KernelWrite kernel(region.base, 16);
+        Require(GuestWriteWatchArmWrites_nid_postfix(region.Address(), Page) == 0u, "the first arm protected a page while a kernel write that began before it was open");
+    }
+    Require(GuestWriteWatchArmWrites_nid_postfix(region.Address(), Page) == 1u, "the first arm after the kernel write ended armed nothing");
+    GuestWriteWatchWriteTrapState_nid_no_patch(&installed, &everArmed, &registered, &quiet);
+    Require(installed && everArmed && quiet == 0u, "the first arm did not install the trap handler");
+    {
+        const GuestArena::KernelWrite kernel(region.base + Page, 16);
+        GuestWriteWatchWriteTrapState_nid_no_patch(&installed, &everArmed, &registered, &quiet);
+        Require(registered == 1u && quiet == 0u, "a kernel write after the first arm did not register its range");
+    }
+}
+
 void CheckHostWrite() {
     Region region(Block);
     Require(GuestWriteWatchArmWrites_nid_postfix(region.Address(), 2 * Page) == 2u, "two pages were not armed");
@@ -371,6 +406,11 @@ void Cost() {
 int main(int argc, char** argv) {
     try {
         if (argc != 2) throw std::invalid_argument("expected one mode");
+        if (std::string_view(argv[1]) == "quiet") {
+            CheckQuiet();
+            std::printf("write trap quiet tests passed\n");
+            return 0;
+        }
         if (!GuestWriteWatchWriteTrapsAvailable_nid_postfix()) {
             std::printf("write traps unavailable\n");
             return 77;

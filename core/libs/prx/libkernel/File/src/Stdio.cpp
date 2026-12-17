@@ -381,7 +381,7 @@ bool File::LimitSharedMemoryWrite_nid_no_patch(int descriptor, std::size_t& size
 }
 
 static std::int64_t NativePositionedTransfer(int descriptor, void* buf, std::size_t nbytes, std::int64_t offset, bool write) {
-    const GuestArena::HostWrite destination(write ? nullptr : buf, write ? 0u : nbytes);
+    const GuestArena::KernelWrite destination(write ? nullptr : buf, write ? 0u : nbytes);
     if (write) {
         if (File::HasFixedSizeWrites(descriptor)) {
             if (!File::LimitSharedMemoryWrite_nid_no_patch(descriptor, nbytes, offset)) return -1;
@@ -485,7 +485,7 @@ static std::int64_t NativeTransferBuffer(int descriptor, void* buf, std::size_t 
         return -1;
     }
     if (!write) {
-        const GuestArena::HostWrite destination(buf, nbytes);
+        const GuestArena::KernelWrite destination(buf, nbytes);
         return ::_read(descriptor, buf, static_cast<unsigned int>(nbytes));
     }
     const int result = ::_write(descriptor, buf, static_cast<unsigned int>(nbytes));

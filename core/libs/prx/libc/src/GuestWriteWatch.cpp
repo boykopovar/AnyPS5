@@ -2434,7 +2434,9 @@ public:
     }
 
     std::size_t Arm(std::uintptr_t begin, std::uintptr_t end) {
-        if (end <= begin || !Available()) return 0;
+        if (end <= begin) return 0;
+        _everArmed.store(true, std::memory_order_seq_cst);
+        if (_quiet.load(std::memory_order_seq_cst) != 0 || !Available()) return 0;
         const auto first = pageStart(begin);
         const auto last = pageEnd(end);
         if (!GuestArena::GuestArenaContains_nid_postfix(reinterpret_cast<const void*>(first), last - first)) return 0;
@@ -2574,8 +2576,24 @@ public:
         }
     }
 
+    bool BeginQuiet() {
+        if (_everArmed.load(std::memory_order_seq_cst)) return false;
+        _quiet.fetch_add(1, std::memory_order_seq_cst);
+        if (!_everArmed.load(std::memory_order_seq_cst)) return true;
+        _quiet.fetch_sub(1, std::memory_order_seq_cst);
+        return false;
+    }
+
+    void EndQuiet() {
+        _quiet.fetch_sub(1, std::memory_order_seq_cst);
+    }
+
+    bool Active() const {
+        return _everArmed.load(std::memory_order_acquire);
+    }
+
     void BeginHostWrite(std::uintptr_t begin, std::uintptr_t end) {
-        if (end <= begin) return;
+        if (end <= begin || !_everArmed.load(std::memory_order_acquire)) return;
         {
             const std::lock_guard lock(_lock);
             _hostWrites.emplace_back(pageStart(begin), pageEnd(end));
@@ -2584,10 +2602,20 @@ public:
     }
 
     void EndHostWrite(std::uintptr_t begin, std::uintptr_t end) {
-        if (end <= begin) return;
+        if (end <= begin || !_everArmed.load(std::memory_order_acquire)) return;
         const std::lock_guard lock(_lock);
         const auto found = std::find(_hostWrites.begin(), _hostWrites.end(), std::pair{pageStart(begin), pageEnd(end)});
         if (found != _hostWrites.end()) _hostWrites.erase(found);
+    }
+
+    void State(bool* installed, bool* everArmed, std::size_t* registered, std::size_t* quiet) {
+        if (installed != nullptr) *installed = _running.load(std::memory_order_acquire);
+        if (everArmed != nullptr) *everArmed = _everArmed.load(std::memory_order_acquire);
+        if (quiet != nullptr) *quiet = static_cast<std::size_t>(_quiet.load(std::memory_order_acquire));
+        if (registered != nullptr) {
+            const std::lock_guard lock(_lock);
+            *registered = _hostWrites.size();
+        }
     }
 
     void Counts(std::uint64_t* fired, std::uint64_t* nanoseconds, std::uint64_t* pages, std::uint64_t* hostOpened, std::uint64_t* rearms) const {
@@ -2713,6 +2741,7 @@ private:
     std::atomic<std::uint64_t> _rearms{0};
     std::atomic<std::uint64_t> _alreadyArmed{0};
     std::atomic<bool> _everArmed{false};
+    std::atomic<std::int64_t> _quiet{0};
     std::once_flag _started;
     std::atomic<bool> _running{false};
 };
@@ -3125,7 +3154,7 @@ std::size_t GuestWriteWatchArmWrites_nid_postfix(std::uintptr_t address, std::si
 
 bool GuestWriteWatchWritesArmed_nid_postfix(std::uintptr_t address, std::size_t bytes) {
 #if defined(APS5_WINDOWS_READ_TRAPS)
-    return bytes != 0 && address + bytes > address && WriteTraps::Get().Armed(address, address + bytes);
+    return bytes != 0 && address + bytes > address && WriteTraps::Get().Active() && WriteTraps::Get().Armed(address, address + bytes);
 #else
     static_cast<void>(address);
     static_cast<void>(bytes);
@@ -3156,6 +3185,39 @@ void GuestWriteWatchSetWriteTrapSink_nid_postfix(void (*sink)(std::uintptr_t beg
     WriteTraps::Get().SetSink(sink);
 #else
     static_cast<void>(sink);
+#endif
+}
+
+bool GuestWriteWatchWriteTrapsActive_nid_no_patch() {
+#if defined(APS5_WINDOWS_READ_TRAPS)
+    return WriteTraps::Get().Active();
+#else
+    return false;
+#endif
+}
+
+bool GuestWriteWatchBeginQuietWrite_nid_no_patch() {
+#if defined(APS5_WINDOWS_READ_TRAPS)
+    return WriteTraps::Get().BeginQuiet();
+#else
+    return true;
+#endif
+}
+
+void GuestWriteWatchEndQuietWrite_nid_no_patch() {
+#if defined(APS5_WINDOWS_READ_TRAPS)
+    WriteTraps::Get().EndQuiet();
+#endif
+}
+
+void GuestWriteWatchWriteTrapState_nid_no_patch(bool* installed, bool* everArmed, std::size_t* registered, std::size_t* quiet) {
+#if defined(APS5_WINDOWS_READ_TRAPS)
+    WriteTraps::Get().State(installed, everArmed, registered, quiet);
+#else
+    if (installed != nullptr) *installed = false;
+    if (everArmed != nullptr) *everArmed = false;
+    if (registered != nullptr) *registered = 0;
+    if (quiet != nullptr) *quiet = 0;
 #endif
 }
 

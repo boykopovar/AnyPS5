@@ -49,6 +49,7 @@ int main() {
         const auto firstAddress = reinterpret_cast<std::uintptr_t>(first);
         const auto secondAddress = reinterpret_cast<std::uintptr_t>(second);
         Require(!mappings.NoticeArmed(firstAddress, view));
+        Require(mappings.ArmNotice(firstAddress + 3u * subpage, subpage));
         std::array<void*, 16> pages{};
         std::size_t count = pages.size();
         Require(mappings.Collect(firstAddress, view, pages.data(), &count, true));

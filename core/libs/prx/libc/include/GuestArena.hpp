@@ -1,8 +1,10 @@
 #ifndef CORE_LIBS_PRX_LIBC_INCLUDE_GUESTARENA_HPP
 #define CORE_LIBS_PRX_LIBC_INCLUDE_GUESTARENA_HPP
 
+#include "prx/libc/include/GuestWriteWatch.hpp"
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 
 #ifdef _WIN32
 struct _EXCEPTION_POINTERS;
@@ -155,6 +157,22 @@ public:
 };
 
 #ifdef _WIN32
+class KernelWrite {
+public:
+    KernelWrite(void* pointer, std::size_t bytes) : quiet(bytes != 0 && GuestWriteWatch::GuestWriteWatchBeginQuietWrite_nid_no_patch()) {
+        if (!quiet && bytes != 0) full.emplace(pointer, bytes);
+    }
+    ~KernelWrite() {
+        if (quiet) GuestWriteWatch::GuestWriteWatchEndQuietWrite_nid_no_patch();
+    }
+    KernelWrite(const KernelWrite&) = delete;
+    KernelWrite& operator=(const KernelWrite&) = delete;
+
+private:
+    bool quiet;
+    std::optional<HostWrite> full;
+};
+
 class HostImportAccess {
 public:
     HostImportAccess(void* pointer, std::size_t bytes) : pointer(pointer), bytes(bytes), open(GuestArenaBeginHostImport_nid_no_patch(pointer, bytes)) {}

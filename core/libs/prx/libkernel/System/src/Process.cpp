@@ -116,6 +116,7 @@ bool StoreGuestId(std::uint32_t* output) {
         cursor = std::min(end, info.end);
     }
     const GuestArena::HostWrite guard(output, sizeof(*output));
+    const GuestArena::KernelWrite kernelGuard(output, sizeof(*output));
     if (!guard.Open()) return false;
     constexpr std::uint32_t zero = 0;
 #ifdef _WIN32
@@ -170,6 +171,7 @@ bool WriteGuest(void* destination, const void* source, std::size_t bytes) {
     if (bytes == 0) return true;
     if (!GuestRange(destination, bytes)) return false;
     const GuestArena::HostWrite guard(destination, bytes);
+    const GuestArena::KernelWrite kernelGuard(destination, bytes);
     if (!guard.Open()) return false;
 #ifdef _WIN32
     SIZE_T copied = 0;

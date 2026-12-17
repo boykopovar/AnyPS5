@@ -15,6 +15,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/TextureTiling.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/GuestWriteWatch.hpp"
+#include "prx/libSceAgcDriver/Execution/include/PushChannel.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "Optimization/ResourceMaterializer.hpp"
 #include "BindlessImageAbi.hpp"
@@ -2018,7 +2019,15 @@ int flagTests(bool on) {
     }
     Require(device->TextureServiceRunning() == on && device->BindlessImagesEnabled() == on, on ? "APS5_BINDLESS_IMAGES=1 did not start the texture service" : "the texture service runs without APS5_BINDLESS_IMAGES=1");
     device->BindlessPresentWait();
-    std::cout << "bindless flag " << (on ? "on" : "off") << ": texture service " << (on ? "running" : "absent") << '\n';
+    if (!on) {
+        bool installed = true;
+        bool everArmed = true;
+        std::size_t registered = 1;
+        std::size_t quiet = 1;
+        GuestWriteWatch::GuestWriteWatchWriteTrapState_nid_no_patch(&installed, &everArmed, &registered, &quiet);
+        Require(!AgcDriver::PushChannel::EverSubscribed() && !installed && !everArmed && registered == 0u, "with the heap off, something subscribed to the push channel or armed a write trap");
+    }
+    std::cout << "bindless flag " << (on ? "on" : "off") << ": texture service " << (on ? "running" : "absent") << (on ? "" : ", nothing subscribed to the push channel, no write trap installed or armed") << '\n';
     return 0;
 }
 
