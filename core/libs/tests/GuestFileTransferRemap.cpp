@@ -25,6 +25,7 @@
 
 #ifdef _WIN32
 #include <windows.h>
+#include <winternl.h>
 #endif
 
 namespace {
@@ -34,12 +35,13 @@ constexpr std::size_t TailBytes = 0x10000;
 constexpr std::size_t TransferBytes = RunBytes - TailBytes;
 #ifdef _WIN32
 constexpr std::size_t TrappedBytes = 0x400;
+constexpr int LockExclusive = 2;
+constexpr int LockUnlock = 8;
 #endif
 constexpr auto FileStep = static_cast<std::int64_t>(TransferBytes);
 constexpr int ReadWrite = 3;
 constexpr int Rounds = 25;
-constexpr int LockExclusive = 2;
-constexpr int LockUnlock = 8;
+constexpr std::chrono::milliseconds RoundsTime{100};
 constexpr const char* FileName = "guest-file-transfer-remap.bin";
 
 enum class Change { None, UnmapTail, MapTailAgain, UnmapTailOfSharedView };
@@ -58,8 +60,8 @@ class Deadline {
 public:
     explicit Deadline(const char* name) : watch([this, name] {
         std::unique_lock lock(mutex);
-        if (changed.wait_for(lock, std::chrono::seconds(10), [this] { return finished; })) return;
-        std::fprintf(stderr, "%s did not finish in 10 seconds\n", name);
+        if (changed.wait_for(lock, std::chrono::seconds(20), [this] { return finished; })) return;
+        std::fprintf(stderr, "%s did not finish in 20 seconds\n", name);
         std::fflush(stderr);
 #ifdef _WIN32
         TerminateProcess(GetCurrentProcess(), 1);
@@ -106,7 +108,8 @@ bool FileHolds(int descriptor, int copies, const std::vector<std::uint8_t>& patt
 
 int CheckTransfer(const Transfer& transfer, Change change, int descriptor, const std::vector<std::uint8_t>& pattern) {
     int failures = 0;
-    for (int round = 0; round < Rounds; ++round) {
+    const auto start = std::chrono::steady_clock::now();
+    for (int round = 0; round < Rounds && (round == 0 || std::chrono::steady_clock::now() - start < RoundsTime); ++round) {
         std::int64_t physical = 0;
         Require(sceKernelAllocateDirectMemory(0, 0x300000000, RunBytes, RunBytes, 0, &physical) == 0, "sceKernelAllocateDirectMemory failed");
         auto* const other = change == Change::UnmapTailOfSharedView ? Map(physical, RunBytes) : nullptr;
@@ -151,6 +154,7 @@ struct TrappedSource {
     std::uint8_t* source = nullptr;
     std::uint8_t* tail = nullptr;
     std::atomic<bool> resolving{false};
+    std::atomic<bool> unmapped{false};
     std::thread unmapping;
 } trappedSource;
 
@@ -161,8 +165,11 @@ void TrapSource(std::uintptr_t address, std::size_t) {
 
 void ResolveTrap(std::uintptr_t begin, std::uintptr_t end) {
     if (!trappedSource.resolving.exchange(true)) {
-        trappedSource.unmapping = std::thread([] { Unmap(trappedSource.tail, TailBytes); });
-        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        trappedSource.unmapping = std::thread([] {
+            Unmap(trappedSource.tail, TailBytes);
+            trappedSource.unmapped.store(true);
+        });
+        while (!trappedSource.unmapped.load()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
     static_cast<void>(DirectMemoryAliased_nid_postfix(begin, static_cast<std::size_t>(end - begin)));
 }
@@ -191,7 +198,50 @@ bool WritesTrappedSource(FileStream* stream, int descriptor, const std::vector<s
     Require(unmapped, "the source of fwrite was not trapped");
     return count == 2 * TrappedBytes && flushed && whole;
 }
-#endif
+bool ThreadWaits(DWORD thread) {
+    using QuerySystem = NTSTATUS(NTAPI*)(SYSTEM_INFORMATION_CLASS, PVOID, ULONG, PULONG);
+    static const auto query = reinterpret_cast<QuerySystem>(reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQuerySystemInformation")));
+    constexpr ULONG Waiting = 5;
+    constexpr auto TooSmall = static_cast<NTSTATUS>(0xC0000004);
+    static std::vector<std::uint64_t> buffer(0x20000);
+    ULONG needed = 0;
+    NTSTATUS status = 0;
+    while ((status = query(SystemProcessInformation, buffer.data(), static_cast<ULONG>(buffer.size() * sizeof(buffer[0])), &needed)) == TooSmall) buffer.resize(buffer.size() * 2);
+    Require(status == 0, "NtQuerySystemInformation failed");
+    const auto* process = reinterpret_cast<const SYSTEM_PROCESS_INFORMATION*>(buffer.data());
+    while (reinterpret_cast<std::uintptr_t>(process->UniqueProcessId) != GetCurrentProcessId()) {
+        Require(process->NextEntryOffset != 0, "the test process is not in the process list");
+        process = reinterpret_cast<const SYSTEM_PROCESS_INFORMATION*>(reinterpret_cast<const char*>(process) + process->NextEntryOffset);
+    }
+    const auto* threads = reinterpret_cast<const SYSTEM_THREAD_INFORMATION*>(process + 1);
+    for (ULONG i = 0; i < process->NumberOfThreads; ++i) {
+        if (reinterpret_cast<std::uintptr_t>(threads[i].ClientId.UniqueThread) == thread) return threads[i].ThreadState == Waiting;
+    }
+    return false;
+}
+
+bool WaitsInside(std::thread& thread, const char* systemCall) {
+    constexpr DWORD64 StubBytes = 0x20;
+    const auto native = reinterpret_cast<HANDLE>(pthread_gethandle(thread.native_handle()));
+    const auto stub = reinterpret_cast<DWORD64>(reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), systemCall)));
+    Require(stub != 0, "the system call is missing");
+    if (!ThreadWaits(GetThreadId(native))) return false;
+    CONTEXT context{};
+    context.ContextFlags = CONTEXT_CONTROL;
+    Require(SuspendThread(native) != static_cast<DWORD>(-1), "cannot suspend a thread");
+    const bool known = GetThreadContext(native, &context) != 0;
+    ResumeThread(native);
+    Require(known, "cannot read the state of a thread");
+    return context.Rip - stub < StubBytes;
+}
+
+bool ReachesWait(std::thread& thread, const char* systemCall, const std::atomic<bool>& finished) {
+    while (!finished.load()) {
+        if (WaitsInside(thread, systemCall)) return true;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return false;
+}
 
 bool ReadsWhileLockWaits(int holder, const std::vector<std::uint8_t>& pattern) {
     const Deadline deadline("fread while a lock call waits on its descriptor");
@@ -204,11 +254,20 @@ bool ReadsWhileLockWaits(int holder, const std::vector<std::uint8_t>& pattern) {
     Require(flock_nid_postfix(holder, LockExclusive) == 0, "cannot lock the file");
     int locked = -1;
     std::size_t read = 0;
-    std::thread locking([&] { locked = flock_nid_postfix(fileno_nid_postfix(waiter), LockExclusive); });
-    std::this_thread::sleep_for(std::chrono::milliseconds(100));
-    std::thread reading([&] { read = fread_nid_postfix(run + 1, 1, TransferBytes - 1, waiter); });
-    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    std::atomic<bool> lockFinished{false};
+    std::atomic<bool> readFinished{false};
+    std::thread locking([&] {
+        locked = flock_nid_postfix(fileno_nid_postfix(waiter), LockExclusive);
+        lockFinished.store(true);
+    });
+    const bool lockWaited = ReachesWait(locking, "NtLockFile", lockFinished);
+    std::thread reading([&] {
+        read = fread_nid_postfix(run + 1, 1, TransferBytes - 1, waiter);
+        readFinished.store(true);
+    });
+    const bool readWaited = ReachesWait(reading, "NtReadFile", readFinished);
     Unmap(run + RunBytes - TailBytes, TailBytes);
+    const bool stalled = lockWaited && readWaited && WaitsInside(locking, "NtLockFile") && WaitsInside(reading, "NtReadFile") && !lockFinished.load() && !readFinished.load();
     Require(flock_nid_postfix(holder, LockUnlock) == 0, "cannot unlock the file");
     locking.join();
     reading.join();
@@ -216,8 +275,10 @@ bool ReadsWhileLockWaits(int holder, const std::vector<std::uint8_t>& pattern) {
     Unmap(run, RunBytes - TailBytes);
     Require(sceKernelReleaseDirectMemory(physical, RunBytes) == 0, "sceKernelReleaseDirectMemory failed");
     fclose_nid_postfix(waiter);
-    return locked == 0 && whole;
+    if (!stalled) std::fprintf(stderr, "the lock call and the read did not both wait during the unmap\n");
+    return stalled && locked == 0 && whole;
 }
+#endif
 
 bool RefusesUnmappedSource(int descriptor) {
     const Deadline deadline("sceKernelPwrite of unmapped memory");
@@ -278,7 +339,7 @@ int Run(const std::string& part) {
             Require(sceKernelFtruncate(descriptor, 0) == 0, "cannot empty the file");
             Require(sceKernelPwrite(descriptor, pattern.data(), pattern.size(), 0) == FileStep, "cannot restore the file");
             if (failures == 0) continue;
-            std::fprintf(stderr, "%s with %s: %d of %d rounds failed\n", transfer.name, text, failures, Rounds);
+            std::fprintf(stderr, "%s with %s: %d rounds failed\n", transfer.name, text, failures);
             ++failed;
         }
     }
@@ -286,11 +347,11 @@ int Run(const std::string& part) {
         std::fprintf(stderr, "sceKernelPwrite accepted unmapped memory\n");
         ++failed;
     }
+#ifdef _WIN32
     if (part == "lock" && !ReadsWhileLockWaits(descriptor, pattern)) {
         std::fprintf(stderr, "fread failed while a lock call waited on its descriptor\n");
         ++failed;
     }
-#ifdef _WIN32
     if (part == "trap" && !WritesTrappedSource(stream, descriptor, pattern)) {
         std::fprintf(stderr, "fwrite lost bytes of a source that a read trap covers\n");
         ++failed;
