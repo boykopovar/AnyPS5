@@ -10,6 +10,7 @@
 #include <limits>
 #include <stdexcept>
 #include <thread>
+#include <vector>
 #ifdef _WIN32
 #include <windows.h>
 #else
@@ -167,9 +168,92 @@ static void* APS5_VABI CancellableWaiter(void* arg) {
     return nullptr;
 }
 
+static void CheckShardedConcurrency() {
+    PthreadSem fastSem = nullptr;
+    Require(scePthreadSemInit(&fastSem, 0, 0, nullptr) == SCE_OK);
+    for (int i = 0; i < 64; ++i) {
+        Require(scePthreadSemPost(&fastSem) == SCE_OK);
+        Require(scePthreadSemWait(&fastSem) == SCE_OK);
+        Require(scePthreadSemPost(&fastSem) == SCE_OK);
+        Require(scePthreadSemTimedwait(&fastSem, 0) == SCE_OK);
+        Require(scePthreadSemPost(&fastSem) == SCE_OK);
+        Require(scePthreadSemTimedwait(&fastSem, 1000000) == SCE_OK);
+    }
+    int fastValue = -1;
+    Require(scePthreadSemGetvalue(&fastSem, &fastValue) == SCE_OK && fastValue == 0);
+    Require(scePthreadSemDestroy(&fastSem) == SCE_OK);
+
+    for (int iter = 0; iter < 16; ++iter) {
+        PthreadSem wakeSem = nullptr;
+        Require(scePthreadSemInit(&wakeSem, 0, 0, nullptr) == SCE_OK);
+        std::atomic<bool> started{false};
+        std::atomic<int> result{-1};
+        std::thread waiter([&] {
+            started.store(true, std::memory_order_release);
+            result.store((iter & 1) == 0 ? scePthreadSemWait(&wakeSem) : scePthreadSemTimedwait(&wakeSem, 5000000), std::memory_order_release);
+        });
+        while (!started.load(std::memory_order_acquire)) {
+            std::this_thread::yield();
+        }
+        std::this_thread::sleep_for(std::chrono::microseconds(250));
+        Require(scePthreadSemPost(&wakeSem) == SCE_OK);
+        waiter.join();
+        Require(result.load(std::memory_order_acquire) == SCE_OK);
+        int value = -1;
+        Require(scePthreadSemGetvalue(&wakeSem, &value) == SCE_OK && value == 0);
+        Require(scePthreadSemDestroy(&wakeSem) == SCE_OK);
+    }
+
+    constexpr int threadCount = 8;
+    constexpr int semsPerThread = 24;
+    std::atomic<int> ready{0};
+    std::atomic<bool> go{false};
+    std::vector<std::thread> workers;
+    workers.reserve(threadCount);
+    for (int t = 0; t < threadCount; ++t) {
+        workers.emplace_back([&] {
+            ready.fetch_add(1, std::memory_order_release);
+            while (!go.load(std::memory_order_acquire)) {
+                std::this_thread::yield();
+            }
+            std::vector<PthreadSem> localSems(semsPerThread, nullptr);
+            for (int i = 0; i < semsPerThread; ++i) {
+                Require(scePthreadSemInit(&localSems[i], 0, 1, nullptr) == SCE_OK);
+            }
+            for (int round = 0; round < 10; ++round) {
+                for (int i = 0; i < semsPerThread; ++i) {
+                    Require(scePthreadSemTrywait(&localSems[i]) == SCE_OK);
+                    Require(scePthreadSemTrywait(&localSems[i]) == SCE_KERNEL_ERROR_EBUSY);
+                    Require(scePthreadSemPost(&localSems[i]) == SCE_OK);
+                    Require(scePthreadSemWait(&localSems[i]) == SCE_OK);
+                    Require(scePthreadSemPost(&localSems[i]) == SCE_OK);
+                    Require(scePthreadSemTimedwait(&localSems[i], 100000) == SCE_OK);
+                    int value = -1;
+                    Require(scePthreadSemGetvalue(&localSems[i], &value) == SCE_OK && value == 0);
+                    Require(scePthreadSemPost(&localSems[i]) == SCE_OK);
+                }
+            }
+            for (int i = 0; i < semsPerThread; ++i) {
+                int value = -1;
+                Require(scePthreadSemGetvalue(&localSems[i], &value) == SCE_OK && value == 1);
+                Require(scePthreadSemDestroy(&localSems[i]) == SCE_OK);
+                Require(scePthreadSemDestroy(&localSems[i]) == SCE_KERNEL_ERROR_EINVAL);
+            }
+        });
+    }
+    while (ready.load(std::memory_order_acquire) < threadCount) {
+        std::this_thread::yield();
+    }
+    go.store(true, std::memory_order_release);
+    for (auto& worker : workers) {
+        worker.join();
+    }
+}
+
 int main() {
     CheckBadPointers();
     CheckValueLimit();
+    CheckShardedConcurrency();
 
     PthreadSem sem = nullptr;
     Require(scePthreadSemInit(&sem, 0, 2, nullptr) == SCE_OK);
