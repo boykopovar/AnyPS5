@@ -222,6 +222,26 @@ class ComputedEnvironmentTests(unittest.TestCase):
                   ')";\n')
         self.assertEqual(env_reference.computed_reads(source, BOTH), [])
 
+    def test_literal_bearing_loop_bounds_are_not_resolved_as_bare_identifiers(self):
+        for bound in ('"abc"_count', 'R"(abc)"_count', "'a'_count"):
+            with self.subTest(bound=bound):
+                root = self.fixture('constexpr int _count = 2;\n'
+                                    f'for (int slot = 0; slot < {bound}; ++slot) {{\n'
+                                    '    const std::string name = "ANYPS5_PAD_PLAYER_" + std::to_string(slot);\n'
+                                    '    std::getenv(name.c_str());\n'
+                                    '}\n')
+                self.assertEqual(set(env_reference.reads([root / "core"], BOTH)), {"ANYPS5_PAD_PLAYER_*"})
+
+    def test_commented_identifier_and_numeric_loop_bounds_still_resolve(self):
+        for header, bound in (('constexpr int kCount = 2;\n', '/* max */ kCount /* slots */'), ('', '/* max */ 2')):
+            with self.subTest(bound=bound):
+                root = self.fixture(header + f'for (int slot = 0; slot < {bound}; ++slot) {{\n'
+                                    '    const std::string name = "ANYPS5_PAD_PLAYER_" + std::to_string(slot);\n'
+                                    '    std::getenv(name.c_str());\n'
+                                    '}\n')
+                self.assertEqual(set(env_reference.reads([root / "core"], BOTH)),
+                                 {"ANYPS5_PAD_PLAYER_0", "ANYPS5_PAD_PLAYER_1"})
+
     def test_check_accepts_documented_rows_for_every_expanded_name(self):
         found = {name: [("core/Sample.cpp", 3, "string", "")]
                  for name in ("ANYPS5_PAD_PLAYER_1_SERIAL", "ANYPS5_PAD_PLAYER_2_SERIAL")}
