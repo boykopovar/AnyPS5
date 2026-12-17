@@ -276,19 +276,40 @@ static void CheckShardedConcurrency() {
             } catch (const std::runtime_error&) {
             }
         });
+        std::atomic<int> staleDestroyResult{-1};
         std::thread staleDestroyer([&] {
             while (phase.load(std::memory_order_acquire) == 0) {
                 std::this_thread::yield();
             }
-            (void)scePthreadSemDestroy(&targetSem);
+            staleDestroyResult.store(scePthreadSemDestroy(&targetSem), std::memory_order_release);
         });
         phase.store(1, std::memory_order_release);
-        Require(scePthreadSemDestroy(&targetSem) == SCE_OK || phase.load() == 1);
+        const int mainDestroyResult = scePthreadSemDestroy(&targetSem);
         reuser.join();
         stalePoster.join();
         staleDestroyer.join();
+        const int staleDestroy = staleDestroyResult.load(std::memory_order_acquire);
+        Require((mainDestroyResult == SCE_OK && staleDestroy == SCE_KERNEL_ERROR_EINVAL) ||
+                (mainDestroyResult == SCE_KERNEL_ERROR_EINVAL && staleDestroy == SCE_OK));
         Require(reuserDone.load(std::memory_order_acquire));
     }
+
+    PthreadSem slotSem = nullptr;
+    Require(scePthreadSemInit(&slotSem, 0, 0, nullptr) == SCE_OK);
+    PthreadSem staleCopy = slotSem;
+    Require(scePthreadSemDestroy(&slotSem) == SCE_OK);
+    Require(scePthreadSemInit(&slotSem, 0, 0, nullptr) == SCE_OK);
+    bool staleThrew = false;
+    try {
+        (void)scePthreadSemPost(&staleCopy);
+    } catch (const std::runtime_error&) {
+        staleThrew = true;
+    }
+    Require(staleThrew);
+    Require(scePthreadSemDestroy(&staleCopy) == SCE_KERNEL_ERROR_EINVAL);
+    int slotValue = -1;
+    Require(scePthreadSemGetvalue(&slotSem, &slotValue) == SCE_OK && slotValue == 0);
+    Require(scePthreadSemDestroy(&slotSem) == SCE_OK);
 }
 
 int main() {
