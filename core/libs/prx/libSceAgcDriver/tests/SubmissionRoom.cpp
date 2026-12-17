@@ -6,6 +6,7 @@
 namespace {
 
 using AgcDriver::DriverDetail::SubmissionRoom;
+using AgcDriver::DriverDetail::SubmissionRoomWait;
 
 constexpr std::uint64_t Ahead = 12;
 constexpr std::uint64_t AheadAll = 36;
@@ -46,12 +47,28 @@ void CheckDisabledLimits() {
     Require(!room.GraphicsFull(Ahead, 100, 0), "the graphics limit held the title with no graphics work left");
 }
 
+void CheckTimeoutRestartsForNewBlocker() {
+    const auto start = SubmissionRoomWait::Clock::time_point{};
+    const auto second = SubmissionRoomWait::Timeout;
+    SubmissionRoomWait wait(1, 0, start);
+    Require(!wait.Expired(1, 0, start + second / 2), "the wait expired before the oldest submission held the title for the timeout");
+    Require(!wait.Expired(2, 0, start + second - std::chrono::milliseconds(1)), "the wait did not restart when the oldest submission finished and the next one became oldest");
+    Require(wait.graphics == 2, "the wait did not follow the new oldest submission");
+    Require(!wait.Expired(2, 0, start + second), "a submission that became oldest just before the deadline inherited the earlier submission's timeout");
+    Require(wait.Expired(2, 0, start + second * 2), "the new oldest submission did not time out after holding the title for the full timeout");
+
+    SubmissionRoomWait both(1, 1, start);
+    Require(!both.Expired(1, 2, start + second - std::chrono::milliseconds(1)), "the wait did not restart when only the all-queue blocker changed");
+    Require(both.Expired(1, 2, start + second * 2), "the wait did not expire for both blockers after the full timeout");
+}
+
 }
 
 int main() {
     CheckOneTimeoutPerSerial();
     CheckLaterSerialsStillHeld();
     CheckDisabledLimits();
-    std::puts("a submission that timed out under one submission limit holds the title under neither, and later submissions stay limited");
+    CheckTimeoutRestartsForNewBlocker();
+    std::puts("a submission that timed out under one submission limit holds the title under neither, later submissions stay limited, and a timeout belongs to the submission that held the title for all of it");
     return 0;
 }
