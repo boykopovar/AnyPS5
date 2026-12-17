@@ -663,13 +663,34 @@ class ResolveBaseTests(unittest.TestCase):
     def test_fetch_without_base_compares_against_fetched_fallback_candidate(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
+            remote = root / "upstream"
+            remote.mkdir()
+            upstream_repo = Repo(remote)
+            subprocess.run(["git", "-C", str(remote), "branch", "-m", "main"], check=True)
+            clone = root / "clone"
+            subprocess.run(["git", "clone", "-q", str(remote), str(clone)], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(clone), "remote", "rename", "origin", "upstream"], check=True)
+            subprocess.run(["git", "-C", str(clone), "update-ref", "refs/remotes/upstream/deleted", "HEAD"], check=True)
+            subprocess.run(["git", "-C", str(clone), "symbolic-ref", "refs/remotes/upstream/HEAD", "refs/remotes/upstream/deleted"], check=True)
+            (remote / "upstream.txt").write_text("upstream advance\n", encoding="utf-8")
+            upstream_repo.commit("upstream advance")
+            subprocess.run(["git", "-C", str(remote), "checkout", "--detach", "-q", "HEAD"], check=True)
+            result = subprocess.run(
+                [sys.executable, str(TOOL), "--repo", str(clone), "--fetch", "--strict"],
+                capture_output=True, text=True, encoding="utf-8",
+            )
+            self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+            self.assertIn("0 ahead and 1 behind refs/remotes/upstream/main", result.stdout)
+
+    def test_fetch_does_not_fall_back_from_failing_upstream_to_origin(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
             origin_remote = root / "origin"
             origin_remote.mkdir()
             origin_repo = Repo(origin_remote)
             subprocess.run(["git", "-C", str(origin_remote), "branch", "-m", "main"], check=True)
             clone = root / "clone"
             subprocess.run(["git", "clone", "-q", str(origin_remote), str(clone)], check=True, capture_output=True)
-            subprocess.run(["git", "-C", str(clone), "update-ref", "refs/remotes/upstream/main", "HEAD"], check=True)
             subprocess.run(["git", "-C", str(clone), "remote", "add", "upstream", str(root / "missing-upstream")], check=True)
             (origin_remote / "origin.txt").write_text("origin advance\n", encoding="utf-8")
             origin_repo.commit("origin advance")
@@ -677,8 +698,37 @@ class ResolveBaseTests(unittest.TestCase):
                 [sys.executable, str(TOOL), "--repo", str(clone), "--fetch", "--strict"],
                 capture_output=True, text=True, encoding="utf-8",
             )
-            self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-            self.assertIn("refs/remotes/origin/main", result.stdout)
+            self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+            self.assertIn("git fetch --quiet failed", result.stderr)
+
+    def test_fetch_with_upstream_does_not_query_origin(self):
+        ls_remote_remotes = []
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            upstream_remote = root / "upstream"
+            upstream_remote.mkdir()
+            upstream_repo = Repo(upstream_remote)
+            subprocess.run(["git", "-C", str(upstream_remote), "branch", "-m", "main"], check=True)
+            clone = root / "clone"
+            subprocess.run(["git", "clone", "-q", str(upstream_remote), str(clone)], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(clone), "remote", "rename", "origin", "upstream"], check=True)
+            subprocess.run(["git", "-C", str(clone), "remote", "add", "origin", str(root / "unreachable-origin")], check=True)
+            (upstream_remote / "up.txt").write_text("upstream advance\n", encoding="utf-8")
+            upstream_repo.commit("upstream advance")
+
+            real_git = check_main_sync.git
+
+            def tracking_git(repo, *args, check=True):
+                if args and args[0] == "ls-remote":
+                    ls_remote_remotes.append(args[-2])
+                return real_git(repo, *args, check=check)
+
+            with unittest.mock.patch.object(check_main_sync, "git", side_effect=tracking_git):
+                output = io.StringIO()
+                with contextlib.redirect_stdout(output):
+                    code = check_main_sync.main(["--repo", str(clone), "--fetch", "--strict"])
+            self.assertEqual(code, 1)
+            self.assertEqual(ls_remote_remotes, ["upstream"])
 
 
 class GitVersionTests(unittest.TestCase):
