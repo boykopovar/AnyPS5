@@ -61,6 +61,22 @@ void Require(bool condition, int line) {
 #define REQUIRE(value) Require((value), __LINE__)
 
 int zeroSharedCalls = 0;
+long heapAllocations = 0;
+
+void* APS5_VABI CountingAllocate(std::size_t size) { void* p = std::malloc(size ? size : 1); if (p) ++heapAllocations; return p; }
+void APS5_VABI CountingRelease(void* pointer) { if (pointer) --heapAllocations; std::free(pointer); }
+void* APS5_VABI CountingCallocate(std::size_t count, std::size_t size) { void* p = std::calloc(count ? count : 1, size ? size : 1); if (p) ++heapAllocations; return p; }
+void* APS5_VABI CountingReallocate(void* pointer, std::size_t size) { return pointer ? std::realloc(pointer, size) : CountingAllocate(size); }
+void* APS5_VABI UnexpectedAlign(std::size_t, std::size_t) { std::abort(); }
+void* APS5_VABI UnexpectedRealign(void*, std::size_t) { std::abort(); }
+int APS5_VABI UnexpectedPosixAlign(void**, std::size_t, std::size_t) { std::abort(); }
+
+void RegisterCountingHeap() {
+    std::array<void*, 10> api{reinterpret_cast<void*>(CountingAllocate), reinterpret_cast<void*>(CountingRelease),
+        reinterpret_cast<void*>(CountingCallocate), reinterpret_cast<void*>(CountingReallocate), reinterpret_cast<void*>(UnexpectedAlign),
+        reinterpret_cast<void*>(UnexpectedRealign), reinterpret_cast<void*>(UnexpectedPosixAlign)};
+    ApplicationHeapRegister_nid_no_patch(api.data());
+}
 GuestLocale::LibcxxFacet* zeroSharedFacet = nullptr;
 const GuestLocale::LibcxxLocale* observedLocale = nullptr;
 GuestLocale::LibcxxLocaleImp* observedImp = nullptr;
@@ -599,11 +615,14 @@ void CheckClassicCollate() {
 
     const std::string_view longer = "abcdefghijklmnopqrstuvwxyz0123";
     std::array<std::uint64_t, 3> longResult {};
+    const long allocationsBefore = heapAllocations;
     REQUIRE(Slot<Transform>(collate, 0x20)(longResult.data(), collate, longer.data(), longer.data() + longer.size()) == longResult.data());
     REQUIRE(longResult[0] == (32 | 1) && longResult[1] == longer.size());
     const auto* data = reinterpret_cast<const char*>(longResult[2]);
     REQUIRE(std::memcmp(data, longer.data(), longer.size()) == 0 && data[longer.size()] == 0);
+    REQUIRE(heapAllocations == allocationsBefore + 1);
     _ZdlPv_nid_postfix(reinterpret_cast<void*>(longResult[2]));
+    REQUIRE(heapAllocations == allocationsBefore);
     const std::string_view boundary = "01234567890123456789012";
     REQUIRE(Slot<Transform>(collate, 0x20)(longResult.data(), collate, boundary.data(), boundary.data() + boundary.size()) == longResult.data());
     REQUIRE(longResult[0] == (32 | 1) && longResult[1] == boundary.size());
@@ -622,12 +641,20 @@ void CheckClassicCollate() {
     RequireFault([&] { Slot<Transform>(collate, 0x20)(&faulted, collate, tail, tail + 5); });
     REQUIRE(faulted.bytes[0] == 10 && std::memcmp(faulted.bytes.data() + 1, "abzz", 4) == 0 && faulted.bytes[5] == 0xa5);
     RequireFault([&] { Slot<Transform>(collate, 0x20)(pages.Unreadable(), collate, other, other + 3); });
+    RequireFault([&] { Slot<Transform>(collate, 0x20)(pages.Unreadable(), collate, longer.data(), longer.data() + longer.size()); });
+    REQUIRE(heapAllocations == allocationsBefore);
+    char* longTail = pages.Readable(24);
+    std::memset(longTail, 'x', 24);
+    std::array<std::uint64_t, 3> faultedLong {};
+    RequireFault([&] { Slot<Transform>(collate, 0x20)(faultedLong.data(), collate, longTail, longTail + 30); });
+    REQUIRE(faultedLong[0] == (32 | 1) && faultedLong[1] == 30 && faultedLong[2] != 0);
+    REQUIRE(heapAllocations == allocationsBefore);
 }
 
 }
 
 int main() {
-    ApplicationHeapInitialize_nid_no_patch(ApplicationEmptyProcessParameters_nid_no_patch());
+    RegisterCountingHeap();
     CheckClassic();
     CheckClassicCtype();
     CheckClassicNumpunct();
