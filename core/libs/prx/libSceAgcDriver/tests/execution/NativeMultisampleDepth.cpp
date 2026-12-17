@@ -6016,6 +6016,7 @@ int CheckD32ClearPublication() {
     constexpr VkExtent2D extent{129u, 3u};
     const auto metadataBytes = static_cast<std::size_t>(HtileMetadataBytes(extent));
     enum class ClearConsumer { CpuRead, DepthAttachment, ColorTarget, SingleSampleRead };
+    std::uint32_t vrsEncoding = 0u;
     const auto runD32 = [&](std::uint32_t samples, bool depthOnly, float clearDepth, bool queuedFill, bool htileDispatch, ClearConsumer consumer) {
         const auto depthBytes = static_cast<std::size_t>(MultisampledDepthBytes_nid_no_patch(extent, 4u, samples));
         TargetMemory memory(depthBytes, true), metadata(65536u, true);
@@ -6027,6 +6028,7 @@ int CheckD32ClearPublication() {
         target.iterate256 = samples != 8u;
         target.htilePipeAligned = true;
         target.htileDepthOnly = depthOnly;
+        target.htileVrsEncoding = vrsEncoding;
         const MultisampleTextureLayout depthLayout(TextureTileMode::kZ64KBX, 4u, samples, extent.width, extent.height, 1u, target.pipeBankXor);
         std::vector<bool> sampleMask(depthBytes, false);
         for (std::uint32_t y = 0u; y < extent.height; ++y) {
@@ -6054,7 +6056,7 @@ int CheckD32ClearPublication() {
             target.clearDepth = clearDepth;
             Require(DepthSurfaceView(publishing, target) == view, "updating D32 clearDepth replaced its native attachment");
         }
-        const std::uint32_t extraHtileBits = (!depthOnly && clearDepth == 1.0f) ? 0x330u : 0u;
+        const std::uint32_t extraHtileBits = ((!depthOnly && clearDepth == 1.0f) ? 0x330u : 0u) | ((!depthOnly && vrsEncoding == 1u) ? 0xc00u : 0u);
         const std::uint32_t word = (clearDepth == 0.0f ? 0u : (depthOnly ? 0xfffffff0u : 0xfffc0000u)) | extraHtileBits;
         if (htileDispatch) {
             Require(NoteHtileDepthClear(target.htileAddress, metadataBytes, metadataBytes), "D32 HTILE mask clear dispatch was not accepted as completion candidate");
@@ -6119,7 +6121,7 @@ int CheckD32ClearPublication() {
         for (std::size_t offset = 0u; offset < depthBytes; ++offset) {
             if (!sampleMask[offset]) Require(publishedDepth[offset] == std::byte{0xa5}, "cleared D32 publication overwrote untouched padding byte");
         }
-        const std::uint32_t expanded = depthOnly ? 0xfffc000fu : (0xfffff00fu | (word & 0x3f0u));
+        const std::uint32_t expanded = depthOnly ? 0xfffc000fu : (0xfffff00fu | (word & (vrsEncoding == 1u ? 0xff0u : 0x3f0u)));
         for (std::size_t offset = 0u; offset < metadataBytes; offset += 4u) {
             std::uint32_t actual = 0u;
             std::memcpy(&actual, reinterpret_cast<const void*>(target.htileAddress + offset), sizeof(actual));
@@ -6157,6 +6159,15 @@ int CheckD32ClearPublication() {
         }
     }
     Require(checked > 0u, "D32 clear publication regression requires at least one supported sampled D32 mode");
+    vrsEncoding = 1u;
+    for (const auto samples : {2u, 4u, 8u}) {
+        if (!DepthSupported(publishing, VK_FORMAT_D32_SFLOAT, samples)) continue;
+        for (const float clearDepth : {0.0f, 1.0f}) {
+            runD32(samples, false, clearDepth, false, false, ClearConsumer::CpuRead);
+            runD32(samples, false, clearDepth, true, false, ClearConsumer::CpuRead);
+        }
+    }
+    vrsEncoding = 0u;
     if (DepthSupported(publishing, VK_FORMAT_D32_SFLOAT_S8_UINT, 4u) && (context.limits.framebufferStencilSampleCounts & 4u) != 0u) {
         constexpr std::uint32_t samples = 4u;
         const auto depthBytes = static_cast<std::size_t>(MultisampledDepthBytes_nid_no_patch(extent, 4u, samples));
