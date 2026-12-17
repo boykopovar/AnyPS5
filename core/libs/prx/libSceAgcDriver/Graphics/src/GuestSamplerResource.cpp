@@ -183,7 +183,8 @@ GuestSamplerResource decodeSamplerResource(std::span<const std::uint32_t> words,
     result.nonSeamlessCube = disableCubeWrap;
     if (forceUnormCoords) {
         result.unnormalizedCoordinates = true;
-        result.minFilter = result.magFilter;
+        if (minLodRaw != 0u) result.magFilter = result.minFilter;
+        else result.minFilter = result.magFilter;
         result.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
         const auto unnormalizedAddressMode = [&](std::uint32_t clamp) {
             const bool border = clamp >= 6u || (clamp >= 4u && result.magFilter == VK_FILTER_LINEAR);

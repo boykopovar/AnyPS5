@@ -99,7 +99,7 @@ struct SamplerCase {
     bool atBaseLevel;
 };
 
-constexpr std::array<SamplerCase, 18> Samplers{{
+constexpr std::array<SamplerCase, 20> Samplers{{
     {"bilinear clamp-to-last-texel, point mips, MAX_LOD 0xfff", {0x00008092u, 0x00fff000u, 0x05500000u, 0u}, true, true},
     {"point clamp-to-last-texel, point mips", {0x00008092u, 0x00fff000u, 0x04000000u, 0u}, false, true},
     {"bilinear clamp-to-last-texel, linear mips, MIN_LOD 1, LOD bias 1.5", {0x00008092u, 0x00fff100u, 0x09500180u, 0u}, true, false},
@@ -118,6 +118,8 @@ constexpr std::array<SamplerCase, 18> Samplers{{
     {"point mirror-once-half-border on X, clamp-half-border on Y, opaque black", {0x000080a5u, 0x00fff000u, 0x04000000u, 0x40000000u}, false, true},
     {"bilinear mirror on X, mirror-once-half-border on Y, opaque black", {0x000080a9u, 0x00fff000u, 0x05500000u, 0x40000000u}, true, true},
     {"point magnification, bilinear minification, clamp-half-border on X and Y, opaque white", {0x000080a4u, 0x00fff000u, 0x04400000u, 0x80000000u}, false, true},
+    {"point magnification, bilinear minification, point mips, MIN_LOD 1/256, clamp-half-border on X and Y, opaque white", {0x000080a4u, 0x00fff001u, 0x04400000u, 0x80000000u}, true, false},
+    {"bilinear magnification, point minification, no mips, MIN_LOD 1, clamp-half-border on X and Y, opaque white", {0x000080a4u, 0x00fff100u, 0x00100000u, 0x80000000u}, false, true},
 }};
 
 struct Coordinate {
