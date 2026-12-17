@@ -1,5 +1,6 @@
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/GuestSamplerResource.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureTiling.hpp"
 #include "Recompiler.hpp"
 #include "VulkanTestDevice.hpp"
@@ -173,14 +174,20 @@ void RunInvertedLodRangeWithoutMips(AgcDriver::VulkanDevice& device) {
 }
 
 void RunAnisotropyRatios(AgcDriver::VulkanDevice& device) {
-    const auto sample = [&](std::uint32_t ratio) { return Run(device, {AnisotropicBilinear, AnisotropicBilinear, MipPoint, 0u, 0xfffu, ratio}); };
+    const auto fields = [](std::uint32_t ratio) { return SamplerFields{AnisotropicBilinear, AnisotropicBilinear, MipPoint, 0u, 0xfffu, ratio}; };
+    const auto sample = [&](std::uint32_t ratio) { return Run(device, fields(ratio)); };
+    const auto decoded = AgcDriver::Graphics::DecodeSamplerResource(SamplerDescriptor(fields(4u)));
+    Require(decoded.anisotropyEnable && decoded.maxAnisotropy == 16.0f, "MAX_ANISO_RATIO 4 decodes to " + std::to_string(decoded.maxAnisotropy) + "x, expected 16x");
     const auto sixteen = sample(4u);
+    bool separated = false;
+    for (std::uint32_t thread = 0; thread < Threads; ++thread) separated = separated || std::fabs(sixteen[thread * Results] - LevelRed(IsotropicLevel)) >= 0.01f;
+    std::puts(separated ? "a 16x ratio leaves the isotropic level on this device, comparing ratios 0 and 5 to 7 with it" : "a 16x ratio samples the isotropic level on this device, skipping the comparison with it");
     for (const std::uint32_t ratio : {0u, 5u, 6u, 7u}) {
         const auto results = sample(ratio);
         for (std::uint32_t thread = 0; thread < Threads; ++thread) {
             const auto where = "MAX_ANISO_RATIO " + std::to_string(ratio) + ": thread " + std::to_string(thread);
             RequireNear(results[thread * Results], LevelRed(IsotropicLevel), where + " image_sample_d red");
-            Require(results[thread * Results] - sixteen[thread * Results] > 0.1f, where + " samples the level a 16x ratio does");
+            Require(!separated || results[thread * Results] - sixteen[thread * Results] > 0.1f, where + " samples the level a 16x ratio does");
         }
     }
 }
