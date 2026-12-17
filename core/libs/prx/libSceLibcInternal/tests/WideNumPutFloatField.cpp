@@ -163,6 +163,11 @@ void CheckErrors() {
     Require(Throws([&] { WideFloatPut(nullptr, GuestLocale::OutputIterator{false, &stream.buffer}, nullptr, u'*', digits, 3); }), "wide _Fput rejects null stream");
     GuestLocale::IosBase noLocale{};
     Require(Throws([&] { WideFloatPut(nullptr, GuestLocale::OutputIterator{false, &stream.buffer}, &noLocale, u'*', digits, 3); }), "wide _Fput rejects stream without locale");
+    auto* const unmappedStream = reinterpret_cast<GuestLocale::IosBase*>(std::uintptr_t{0x10});
+    Require(Throws([&] { WideFloatPut(nullptr, GuestLocale::OutputIterator{false, &stream.buffer}, unmappedStream, u'*', digits, 3); }), "wide _Fput rejects an unreadable stream");
+    GuestLocale::IosBase unmappedLocale{};
+    unmappedLocale.locale = reinterpret_cast<GuestLocale::Implementation**>(std::uintptr_t{0x10});
+    Require(Throws([&] { WideFloatPut(nullptr, GuestLocale::OutputIterator{false, &stream.buffer}, &unmappedLocale, u'*', digits, 3); }), "wide _Fput rejects an unreadable locale pointer");
     Require(Throws([&] { WideFloatPut(nullptr, GuestLocale::OutputIterator{false, &stream.buffer}, &ios, u'*', nullptr, 1); }), "wide _Fput rejects null digits with positive count");
 }
 
