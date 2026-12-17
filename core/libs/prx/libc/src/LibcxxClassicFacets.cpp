@@ -218,8 +218,13 @@ void* APS5_VABI CollateTransform(void* result, const LibcxxFacet*, const char* f
     const std::size_t allocation = LongAllocationSize(size);
     auto* data = static_cast<char*>(_Znwm_nid_postfix(allocation));
     const std::array<std::uint64_t, 3> header{allocation | 1, size, reinterpret_cast<std::uint64_t>(data)};
-    StoreBytes(result, header.data(), sizeof(header));
-    CopyRange(data, first, last);
+    try {
+        StoreBytes(result, header.data(), sizeof(header));
+        CopyRange(data, first, last);
+    } catch (...) {
+        _ZdlPv_nid_postfix(data);
+        throw;
+    }
     return result;
 }
 
