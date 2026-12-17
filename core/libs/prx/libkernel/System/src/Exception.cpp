@@ -757,6 +757,7 @@ void DisarmReturnBreak(HANDLE native, ReturnArm& arm) {
 
 Attempt TryDeliver(Pthread thread, HANDLE native, GuestExceptionHandler handler, int signum, QueuedDelivery*& queued, ReturnArm* arm = nullptr) {
     alignas(16) Delivery delivery{handler, signum, {}, {}, SaveVectors ? 1u : 0u};
+    if (queued == nullptr) queued = new QueuedDelivery{handler, signum, thread};
     const auto contextDeadline = std::chrono::steady_clock::now() + RetryLimit;
     for (;;) {
         const LONG suspended = SuspendTarget(native);
@@ -783,7 +784,6 @@ Attempt TryDeliver(Pthread thread, HANDLE native, GuestExceptionHandler handler,
         const bool replaced = KernelReplacesContext(delivery.context);
         delivery.context.ContextFlags = CONTEXT_FULL | CONTEXT_SEGMENTS;
         if (thread->waitCount.load(std::memory_order_seq_cst) > 0) {
-            if (queued == nullptr) queued = new QueuedDelivery{handler, signum, thread};
             const bool accepted = QueueWaitingDelivery(native, queued);
             ResumeThread(native);
             if (!accepted) throw std::runtime_error("sceKernelRaiseException: cannot queue delivery to the waiting thread");
@@ -806,7 +806,6 @@ Attempt TryDeliver(Pthread thread, HANDLE native, GuestExceptionHandler handler,
         }
         bool postAfterResume = false;
         if (running == CodeKind::Host) {
-            if (queued == nullptr) queued = new QueuedDelivery{handler, signum, thread};
             postAfterResume = !queued->posted.exchange(true, std::memory_order_acq_rel);
             if (postAfterResume) queued->references.fetch_add(1, std::memory_order_acq_rel);
         }
