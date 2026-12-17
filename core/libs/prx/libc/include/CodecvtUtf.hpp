@@ -1,6 +1,7 @@
 #pragma once
 
 #include "SceTypes.hpp"
+#include "prx/libc/include/GuestLocale.hpp"
 #include <cstddef>
 #include <cstdint>
 
@@ -46,5 +47,39 @@ bool APS5_VABI _ZNKSt7codecvtIDic9_MbstatetE16do_always_noconvEv_nid_postfix(con
 int APS5_VABI _ZNKSt7codecvtIDic9_MbstatetE5do_inERS0_PKcS4_RS4_PDiS6_RS6__nid_postfix(const void* self, void* state, const char* first1, const char* last1, const char** mid1, char32_t* first2, char32_t* last2, char32_t** mid2);
 int APS5_VABI _ZNKSt7codecvtIDic9_MbstatetE6do_outERS0_PKDiS4_RS4_PcS6_RS6__nid_postfix(const void* self, void* state, const char32_t* first1, const char32_t* last1, const char32_t** mid1, char* first2, char* last2, char** mid2);
 int APS5_VABI _ZNKSt7codecvtIDic9_MbstatetE9do_lengthERS0_PKcS4_m_nid_postfix(const void* self, void* state, const char* first, const char* last, std::size_t count);
+
+}
+
+namespace LibcException {
+template<std::size_t TCount>
+struct MultipleTypeRecord;
+}
+
+namespace GuestLocale {
+
+struct LibcxxUtf32CodecvtVtable {
+    std::intptr_t offsetToTop;
+    const LibcException::MultipleTypeRecord<2>* type;
+    LibcxxFacetVtable facet;
+    int (APS5_VABI *out)(const void*, void*, const char32_t*, const char32_t*, const char32_t**, char*, char*, char**);
+    int (APS5_VABI *in)(const void*, void*, const char*, const char*, const char**, char32_t*, char32_t*, char32_t**);
+    int (APS5_VABI *unshift)(const void*, void*, char*, char*, char**);
+    int (APS5_VABI *encoding)(const void*);
+    bool (APS5_VABI *alwaysNoconv)(const void*);
+    int (APS5_VABI *length)(const void*, void*, const char*, const char*, std::size_t);
+    int (APS5_VABI *maxLength)(const void*);
+};
+
+static_assert(offsetof(LibcxxUtf32CodecvtVtable, facet) == 0x10);
+static_assert(offsetof(LibcxxUtf32CodecvtVtable, out) == 0x28);
+static_assert(offsetof(LibcxxUtf32CodecvtVtable, in) == 0x30);
+static_assert(offsetof(LibcxxUtf32CodecvtVtable, unshift) == 0x38);
+static_assert(offsetof(LibcxxUtf32CodecvtVtable, encoding) == 0x40);
+static_assert(offsetof(LibcxxUtf32CodecvtVtable, alwaysNoconv) == 0x48);
+static_assert(offsetof(LibcxxUtf32CodecvtVtable, length) == 0x50);
+static_assert(offsetof(LibcxxUtf32CodecvtVtable, maxLength) == 0x58);
+static_assert(sizeof(LibcxxUtf32CodecvtVtable) == 0x60);
+
+LibcxxFacet* LibcxxClassicUtf32Codecvt_nid_no_patch();
 
 }

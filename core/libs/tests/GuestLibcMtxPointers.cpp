@@ -27,11 +27,15 @@ constexpr int timedOut = 2;
 constexpr int busy = 3;
 
 template <typename Call>
-static bool Faults(Call call) {
+static bool Faults(const char* function, Call call) {
+    constexpr const char* suffix = " called with an input the console module faults on";
     try {
         call();
     } catch (const std::runtime_error& error) {
-        return std::strstr(error.what(), "faults on") != nullptr;
+        const char* message = error.what();
+        const std::size_t functionLength = std::strlen(function);
+        return std::strncmp(message, function, functionLength) == 0
+            && std::strncmp(message + functionLength, suffix, std::strlen(suffix)) == 0;
     }
     return false;
 }
@@ -85,9 +89,9 @@ int main(int argc, char** argv) {
     unsigned char* readOnlySlot = PageWithPointer(mutex, true);
 
     errno = 4321;
-    if (selected(1)) Require(Faults([&] { _Mtx_timedlock_nid_postfix(&mutex, reinterpret_cast<const Xtime*>(unreadable)); }));
-    if (selected(2)) Require(Faults([&] { _Mtx_destroy_nid_postfix(reinterpret_cast<void**>(unreadable)); }));
-    if (selected(3)) Require(Faults([&] { _Mtx_destroy_nid_postfix(reinterpret_cast<void**>(readOnlySlot)); }));
+    if (selected(1)) Require(Faults("_Mtx_timedlock_nid_postfix", [&] { _Mtx_timedlock_nid_postfix(&mutex, reinterpret_cast<const Xtime*>(unreadable)); }));
+    if (selected(2)) Require(Faults("_Mtx_destroy_nid_postfix", [&] { _Mtx_destroy_nid_postfix(reinterpret_cast<void**>(unreadable)); }));
+    if (selected(3)) Require(Faults("_Mtx_destroy_nid_postfix", [&] { _Mtx_destroy_nid_postfix(reinterpret_cast<void**>(readOnlySlot)); }));
     Require(errno == 4321);
 
     Require(_Mtx_trylock_nid_postfix(&mutex) == 0);
@@ -101,9 +105,10 @@ int main(int argc, char** argv) {
     Require(_Mtx_timedlock_nid_postfix(&mutex, &target) == 0);
     Require(_Mtx_unlock_nid_postfix(&mutex) == 0);
 
-    if (selected(4)) Require(Faults([&] { _Mtx_timedlock_nid_postfix(&mutex, nullptr); }));
-    if (selected(5)) Require(Faults([&] { _Mtx_destroy_nid_postfix(nullptr); }));
-    if (selected(6)) Require(Faults([&] { _Mtx_timedlock_nid_postfix(nullptr, &target); }));
+    if (selected(4)) Require(Faults("_Mtx_timedlock_nid_postfix", [&] { _Mtx_timedlock_nid_postfix(&mutex, nullptr); }));
+    if (selected(5)) Require(Faults("_Mtx_destroy_nid_postfix", [&] { _Mtx_destroy_nid_postfix(nullptr); }));
+    if (selected(6)) Require(Faults("_Mtx_timedlock_nid_postfix", [&] { _Mtx_timedlock_nid_postfix(nullptr, &target); }));
+    if (selected(8)) Require(Faults("_Mtx_trylock_nid_postfix", [&] { _Mtx_trylock_nid_postfix(nullptr); }));
 
     if (selected(7)) {
         void* lazy = nullptr;

@@ -73,6 +73,7 @@ static void TestSigignoreSetsIgnoreDisposition() {
     Require(sigignore_nid_postfix(GuestSigusr) == 0);
     Require(sigaction_nid_postfix(GuestSigusr, nullptr, &previous) == 0);
     Require(previous.handler == 1);
+    Require(previous.flags == 0);
 
     GuestSigaction restore{};
     Require(sigaction_nid_postfix(GuestSigusr, &restore, nullptr) == 0);

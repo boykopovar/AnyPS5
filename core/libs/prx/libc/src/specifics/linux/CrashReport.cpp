@@ -3,9 +3,12 @@
 #include "prx/libc/include/ClwbEmulation.hpp"
 #include "prx/libc/include/Shutdown.hpp"
 #include "prx/libc/include/CrashText.hpp"
+#include "prx/libc/include/SyncTrace.hpp"
 #include "prx/libc/include/FailureReport.hpp"
 #include "prx/libc/include/HangWatchdogConfig.hpp"
+#include "prx/libc/include/HostFault.hpp"
 #include "prx/libc/include/LogFile.hpp"
+#include "prx/libc/include/MonitorxEmulation.hpp"
 #include "prx/libc/include/specifics/linux/GuestFaultCopy.hpp"
 
 #include <atomic>
@@ -46,6 +49,7 @@ Mapping g_mappings[MappingCapacity];
 std::size_t g_mappingCount = 0;
 bool g_mappingsTruncated = false;
 std::atomic<bool> g_reporting{false};
+bool g_monitorxEmulation = true;
 alignas(16) unsigned char g_alternateStack[64 * 1024];
 bool g_clwbTrace = false;
 std::atomic<unsigned long long> g_clwbEmulated{0};
@@ -348,13 +352,32 @@ void ReportCallTrace() {
     for (std::size_t index = 0; index < counted; ++index) line.Text("    ").Decimal(counts[index].calls).Text(" ").Text(counts[index].library).Text(" ").Text(counts[index].name).Write();
 }
 
+bool TryEmulateMonitorx(const siginfo_t* info, void* context) noexcept {
+    if (!g_monitorxEmulation || info == nullptr || context == nullptr) return false;
+    if (info->si_code != ILL_ILLOPN && info->si_code != ILL_ILLOPC) return false;
+    auto* machine = static_cast<ucontext_t*>(context);
+    if (machine->uc_mcontext.gregs[REG_TRAPNO] != 6) return false;
+    const auto rip = static_cast<std::uint64_t>(machine->uc_mcontext.gregs[REG_RIP]);
+    const int savedErrno = errno;
+    std::uint8_t bytes[monitorx::kMaxInstructionSize]{};
+    std::size_t available = sizeof(bytes);
+    while (available != 0 && !ReadMemory(rip, bytes, available)) --available;
+    errno = savedErrno;
+    std::uint64_t nextRip = rip;
+    if (!monitorx::EmulateRip(bytes, available, nextRip)) return false;
+    machine->uc_mcontext.gregs[REG_RIP] = static_cast<greg_t>(nextRip);
+    return true;
+}
+
 void OnFatalSignal(int signal, siginfo_t* info, void* context) {
     if (GuestFaultCopy::Resume(info, context)) return;
     if (HandleClwb(signal, context)) return;
+    if (signal == SIGILL && TryEmulateMonitorx(info, context)) return;
     const int savedErrno = errno;
     if (!g_reporting.exchange(true, std::memory_order_acq_rel)) {
         Report(signal, info, static_cast<const ucontext_t*>(context));
         ReportCallTrace();
+        SyncTraceReportRing_nid_no_patch();
         g_reporting.store(false, std::memory_order_release);
     } else {
         const timespec pause{0, 1000000};
@@ -589,6 +612,7 @@ void StartHangWatchdog() {
 }
 
 const bool g_installed = [] {
+    g_monitorxEmulation = !IsEnvironmentSet("APS5_NO_MONITORX_EMULATION");
     g_clwbTrace = IsEnvironmentSet("APS5_TRACE_CLWB");
     stack_t alternate{};
     if (sigaltstack(nullptr, &alternate) != 0) {
@@ -623,5 +647,9 @@ const bool g_installed = [] {
     return true;
 }();
 
+}
+
+extern "C" bool LibcTryEmulateMonitorx_nid_no_patch(const void* siginfo, void* context) noexcept {
+    return TryEmulateMonitorx(static_cast<const siginfo_t*>(siginfo), context);
 }
 #endif

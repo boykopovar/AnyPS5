@@ -101,6 +101,79 @@ static void TestConcurrentWaiters(const void* source, std::uint32_t sourceLength
     Require(sceZlibWaitForDone(&remaining, &poll) == static_cast<std::int32_t>(0x81120027));
 }
 
+static void TestConcurrentInflate() {
+    constexpr int threadCount = 4;
+    constexpr int opsPerThread = 16;
+    constexpr std::uint32_t payloadSize = 16384;
+    std::vector<std::vector<std::uint8_t>> payloads(threadCount, std::vector<std::uint8_t>(payloadSize));
+    std::vector<std::vector<std::uint8_t>> streams(threadCount);
+    for (int t = 0; t < threadCount; ++t) {
+        for (std::uint32_t i = 0; i < payloadSize; ++i) {
+            payloads[t][i] = static_cast<std::uint8_t>((i * (t + 3) + t * 17) & 0xFF);
+        }
+        streams[t] = MakeStoredZlib(payloads[t].data(), payloadSize);
+    }
+
+    std::vector<std::vector<std::uint8_t>> outStorage(threadCount, std::vector<std::uint8_t>(opsPerThread * payloadSize + 4096, 0));
+    std::vector<std::uint8_t*> alignedOut(threadCount, nullptr);
+    for (int t = 0; t < threadCount; ++t) {
+        auto addr = reinterpret_cast<std::uintptr_t>(outStorage[t].data());
+        addr = (addr + 2047u) & ~std::uintptr_t{2047u};
+        alignedOut[t] = reinterpret_cast<std::uint8_t*>(addr);
+    }
+
+    std::array<std::uint64_t, threadCount * opsPerThread> submitted{};
+    std::latch startGate{threadCount};
+    std::vector<std::thread> workers;
+    workers.reserve(threadCount);
+    for (int t = 0; t < threadCount; ++t) {
+        workers.emplace_back([&, t] {
+            startGate.arrive_and_wait();
+            for (int op = 0; op < opsPerThread; ++op) {
+                std::uint64_t id = 0;
+                Require(sceZlibInflate(streams[t].data(), static_cast<std::uint32_t>(streams[t].size()),
+                                       alignedOut[t] + static_cast<std::size_t>(op) * payloadSize,
+                                       payloadSize, &id) == 0);
+                submitted[static_cast<std::size_t>(t * opsPerThread + op)] = id;
+            }
+        });
+    }
+    for (auto& w : workers) w.join();
+
+    std::array<std::uint64_t, threadCount * opsPerThread> completedIds{};
+    for (std::size_t i = 0; i < completedIds.size(); ++i) {
+        std::uint32_t timeout = 1000000;
+        Require(sceZlibWaitForDone(&completedIds[i], &timeout) == 0);
+    }
+    std::ranges::sort(submitted);
+    std::ranges::sort(completedIds);
+    Require(submitted == completedIds);
+
+    for (std::size_t i = 0; i < completedIds.size(); ++i) {
+        std::uint32_t produced = 0;
+        std::int32_t status = -1;
+        Require(sceZlibGetResult(completedIds[i], &produced, &status) == 0);
+        Require(status == 0 && produced == payloadSize);
+    }
+    for (int t = 0; t < threadCount; ++t) {
+        for (int op = 0; op < opsPerThread; ++op) {
+            Require(std::memcmp(alignedOut[t] + static_cast<std::size_t>(op) * payloadSize, payloads[t].data(), payloadSize) == 0);
+        }
+    }
+
+    static const std::uint64_t readOnlyRequestId = 0x123456789abcdef0ull;
+    std::uint64_t roId = 0;
+    Require(sceZlibInflate(streams[0].data(), static_cast<std::uint32_t>(streams[0].size()), alignedOut[0], payloadSize, &roId) == 0);
+    errno = 71;
+    std::uint32_t roTimeout = 1000000;
+    Require(sceZlibWaitForDone(const_cast<std::uint64_t*>(&readOnlyRequestId), &roTimeout) == static_cast<std::int32_t>(0x81120016));
+    Require(errno == 71 && readOnlyRequestId == 0x123456789abcdef0ull);
+    std::uint64_t drainedId = 0;
+    Require(sceZlibWaitForDone(&drainedId, &roTimeout) == 0 && drainedId == roId);
+    std::uint32_t roPoll = 0;
+    Require(sceZlibWaitForDone(&drainedId, &roPoll) == static_cast<std::int32_t>(0x81120027));
+}
+
 int main() {
     constexpr std::array<std::uint8_t, 77> compressed{0x78, 0x9c, 0xed, 0xca, 0xb1, 0xd, 0x80, 0x20, 0x10, 0x40, 0xd1, 0x9e, 0x29, 0x6e, 0x2, 0x3a, 0x6, 0x60, 0x3, 0x12, 0x26, 0x10, 0x30, 0x91, 0x88, 0x47, 0x71, 0xa1, 0xd0, 0xe9, 0x1d, 0x82, 0xf6, 0xbf, 0xfa, 0x45, 0x7d, 0x53, 0xe, 0xf2, 0x8d, 0x5e, 0xa4, 0x5e, 0x67, 0xbd, 0x6d, 0x3d, 0x72, 0x68, 0x93, 0x32, 0x97, 0x36, 0xf3, 0x2e, 0x12, 0x8, 0x4, 0x2, 0x81, 0x40, 0x20, 0x10, 0x8, 0x4, 0x2, 0x81, 0x40, 0x20, 0xec, 0x85, 0x1f, 0xf5, 0xf3, 0xbd, 0x4c};
     constexpr char text[] = "AnyPS5 zlib checksum and bounds.\n";
@@ -315,5 +388,6 @@ int main() {
                4096, static_cast<std::int32_t>(0x811200FF));
         Require(produced == 4096);
     }
+    TestConcurrentInflate();
     Require(sceZlibFinalize() == 0);
 }

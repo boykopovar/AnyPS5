@@ -159,9 +159,20 @@ std::string mappedFileName(const void* address) {
     static const auto query = reinterpret_cast<QueryFunction>(reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQueryVirtualMemory")));
     if (query == nullptr) throw std::runtime_error("sceSysmoduleGetModuleInfoForUnwind: ntdll.dll has no NtQueryVirtualMemory");
     constexpr int memoryMappedFilenameInformation = 2;
-    std::vector<std::uint64_t> buffer((sizeof(UNICODE_STRING) + 32768 * sizeof(wchar_t)) / sizeof(std::uint64_t) + 1);
-    if (query(GetCurrentProcess(), const_cast<void*>(address), memoryMappedFilenameInformation, buffer.data(), buffer.size() * sizeof(std::uint64_t), nullptr) < 0) return {};
-    const auto* name = reinterpret_cast<const UNICODE_STRING*>(buffer.data());
+    constexpr LONG statusBufferOverflow = static_cast<LONG>(0x80000005L);
+    constexpr LONG statusBufferTooSmall = static_cast<LONG>(0xC0000023L);
+    constexpr LONG statusInfoLengthMismatch = static_cast<LONG>(0xC0000004L);
+    std::array<std::uint64_t, 512> stackBuffer;
+    const void* rawBuffer = stackBuffer.data();
+    std::vector<std::uint64_t> heapBuffer;
+    const LONG status = query(GetCurrentProcess(), const_cast<void*>(address), memoryMappedFilenameInformation, stackBuffer.data(), stackBuffer.size() * sizeof(std::uint64_t), nullptr);
+    if (status < 0) {
+        if (status != statusBufferOverflow && status != statusBufferTooSmall && status != statusInfoLengthMismatch) return {};
+        heapBuffer.resize((sizeof(UNICODE_STRING) + 32768 * sizeof(wchar_t)) / sizeof(std::uint64_t) + 1);
+        if (query(GetCurrentProcess(), const_cast<void*>(address), memoryMappedFilenameInformation, heapBuffer.data(), heapBuffer.size() * sizeof(std::uint64_t), nullptr) < 0) return {};
+        rawBuffer = heapBuffer.data();
+    }
+    const auto* name = reinterpret_cast<const UNICODE_STRING*>(rawBuffer);
     const int characters = name->Length / sizeof(wchar_t);
     if (characters == 0) return {};
     const int bytes = WideCharToMultiByte(CP_ACP, 0, name->Buffer, characters, nullptr, 0, nullptr, nullptr);
@@ -209,7 +220,7 @@ bool fillModuleInfoForUnwind(std::uint64_t addr, ModuleInfoForUnwind* info) {
     if (!VirtualQuery(reinterpret_cast<LPCVOID>(addr), &mbi, sizeof(mbi))) {
         return false;
     }
-    const auto path = mappedFileName(mbi.BaseAddress);
+    const auto path = (mbi.Type == MEM_IMAGE || mbi.Type == MEM_MAPPED) ? mappedFileName(mbi.BaseAddress) : std::string{};
     const auto begin = reinterpret_cast<std::uint64_t>(mbi.BaseAddress);
     writeUnwindRegion(begin, mbi.RegionSize, path, info);
     ImageRegion region;
@@ -526,7 +537,8 @@ KernelModule APS5_VABI sceSysmoduleLoadModuleByNameInternal(const char* fname, s
     KernelModule result = static_cast<KernelModule>(SCE_KERNEL_ERROR_ENOENT);
     const auto attempt = [&](const char* root, const char* tier, const char* ext) {
         std::snprintf(path, sizeof(path), "/%s/%s/lib/%s.%s", root, tier, name.c_str(), ext);
-        result = sceKernelLoadStartModule(path, args, argp, flags, nullptr, res);
+        result = flags == 0x10000 ? sceKernelLoadStartModuleForSysmodule(path, args, argp, flags, nullptr, res)
+                                : sceKernelLoadStartModule(path, args, argp, flags, nullptr, res);
         return result > 0;
     };
     if (sandbox != nullptr &&

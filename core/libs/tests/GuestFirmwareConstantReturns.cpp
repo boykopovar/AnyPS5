@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <stdexcept>
 
 namespace {
 
@@ -88,7 +89,13 @@ void CheckAvSettingModeHelpers() {
     source = 0x12345678;
     sceAvSettingSetVideoOutSource(nullptr, 7);
     Require(source == 0x12345678);
-    sceAvSettingSetVideoOutSource(reinterpret_cast<std::int32_t*>(0x10), 7);
+    bool unreadableFaulted = false;
+    try {
+        sceAvSettingSetVideoOutSource(reinterpret_cast<std::int32_t*>(0x10), 7);
+    } catch (const std::runtime_error& error) {
+        unreadableFaulted = std::strstr(error.what(), "sceAvSettingSetVideoOutSource called with an input the console module faults on") != nullptr;
+    }
+    Require(unreadableFaulted);
 }
 
 void CheckComposite() {

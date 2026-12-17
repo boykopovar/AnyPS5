@@ -73,6 +73,16 @@ class FrameDiagnosticTests(unittest.TestCase):
         self.assertEqual(result["hitches"], [{"first": 5, "last": 6, "at_ms": 0, "frames": 2,
                                              "peak_ms": 14, "excess_ms": 6}])
 
+    def test_fractional_timestamps_at_the_frame_budget(self):
+        trace = trace_digest.Trace([dict(ph="i", name="present", ts=t, args=dict(present=i))
+                                    for i, t in enumerate([16101.014, 32768.014, 49435.015])] +
+                                   [complete(1, "draw", 20000, 500)])
+        result = trace_digest.frame_diagnostics(trace, None, 16.667, 10)
+        self.assertEqual(result["over_budget"], 1)
+        self.assertEqual(result["hitches"][0]["first"], 1)
+        self.assertEqual(result["phases"][0]["within_ms"], 0.5)
+        self.assertEqual(result["phases"][0]["over_ms"], 0)
+
     def test_phase_deltas(self):
         trace = trace_digest.Trace(EVENTS + [complete(3, "outer", -500, 32000), complete(3, "inner", 9000, 3000)])
         result = trace_digest.frame_diagnostics(trace, None, 10, 20)
@@ -151,6 +161,17 @@ class FrameDiagnosticTests(unittest.TestCase):
         self.assertFalse(full["negative_gaps"][1]["gpu_finished_before_cpu"])
         counts = trace_digest.batch_delays(trace, trace.frames(None), 0)
         self.assertEqual((counts["gaps"], counts["negative_gaps"], counts["negative"]), ([], [], 273))
+
+    def test_frame_shift_at_present_and_capture_end(self):
+        trace = trace_digest.Trace([*EVENTS, {"ph": "M", "tid": 3, "name": "thread_name", "args": {"name": "gpu"}}])
+        trace.batched = [
+            (1, 8000, 1000, "record", 1), (3, 10000, 100, "batch", 1),
+            (1, 9000, 1000, "record", 2), (3, 11000, 100, "batch", 2),
+            (1, 28000, 1000, "record", 3), (3, 30000, 100, "batch", 3),
+        ]
+        result = trace_digest.batch_delays(trace, trace.frames(None), 3)
+        self.assertEqual({row["batch"]: (row["gap_ms"], row["frame_shift"]) for row in result["gaps"]},
+                         {1: (1, 1), 2: (1, 0), 3: (1, None)})
 
     def test_frame_diagnostics(self):
         with self.assertRaisesRegex(ValueError, "positive frame"):
@@ -496,6 +517,15 @@ class TraceJsonNestingTests(unittest.TestCase):
         self.trace = Path(self.directory.name) / "baseline.json"
         self.trace.write_text(json.dumps({"traceEvents": EVENTS}), encoding="utf-8")
 
+    def test_invalid_event_identifies_the_capture(self):
+        event = dict(ph="X", name="draw", tid=1, ts=0, dur=1, args={"batch": []})
+        path = Path(self.directory.name) / "candidate.json"
+        path.write_text(json.dumps([event]), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "args.batch") as error:
+            trace_digest.load_trace(path, include_batches=False)
+        self.assertIn(str(path), str(error.exception))
+
+
     def test_excessive_trace_json_nesting_has_a_path_qualified_error(self):
         for opening, closing in (("[", "]"), ('{"nested":', "}")):
             data = ('{"traceEvents": [], "extra": ' + excessive_trace_json(opening, closing) + "}").encode("utf-8")
@@ -685,6 +715,27 @@ class TraceDigestTests(unittest.TestCase):
                 self.assertNotIn("Traceback", result.stderr)
                 self.assertEqual(result.stdout, "")
 
+    def test_cli_rejects_invalid_summary_transfer_bytes(self):
+        summary = self.trace.with_name("aps5-summary.jsonl")
+        invalid = [(dict(SUMMARY, transfer_bytes=value), "transfer_bytes must map") for value in (None, "x", [], {"total": "1"}, {"staging_copy_in": -1})]
+        invalid.append((dict(SUMMARY, transfer_bytes={"bus_copy": 1}), "unknown reasons: 'bus_copy'"))
+        invalid.append((dict(SUMMARY, transfer_bytes={"staging_copy_in": 1, "total": 2}), "total must equal"))
+        invalid.append((dict(SUMMARY, transfer_bytes={"total": 1}), "total must equal"))
+        invalid.append((dict(SUMMARY, transfer_bytes={"staging_copy_in": 1}), "transfer_bytes has no total"))
+        invalid.append((dict(SUMMARY, transfer_bytes={}), "transfer_bytes has no total"))
+        invalid.append((dict(SUMMARY, transfer_bytes={"staging_copy_in": 10 ** 400}), "transfer_bytes must map"))
+        cases = [(record, message, output) for record, message in invalid for output in ([], ["--json"])]
+        cases.append((dict(SUMMARY, presents="4", transfer_bytes={"total": 0}), "presents must be", []))
+        for index, (record, message, output) in enumerate(cases):
+            with self.subTest(case=index, output=output):
+                summary.write_text(json.dumps(record) + "\n", encoding="utf-8")
+                result = subprocess.run([sys.executable, trace_digest.__file__, str(self.trace), *output],
+                                        capture_output=True, text=True, encoding="utf-8", timeout=20)
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                self.assertIn(message, result.stderr)
+                self.assertNotIn("Traceback", result.stderr)
+                self.assertEqual(result.stdout, "")
+
     def test_cli_rejects_invalid_summary_records_without_partial_output(self):
         summary = self.trace.with_name("aps5-summary.jsonl")
         explicit = summary.with_name("explicit-\u03a9.jsonl")
@@ -839,6 +890,34 @@ class TraceDigestTests(unittest.TestCase):
         plain = trace_digest.markdown(trace_digest.digest(trace_digest.Trace(events), summary=dict(SUMMARY)))
         self.assertNotIn("Submits", plain)
         self.assertNotIn("waits for GPU writes", plain)
+
+    def test_transfer_bytes_interval_rates_are_shown_by_reason(self):
+        first = interval_line(0.0, 30.0, 20.0, 5.0)
+        second = interval_line(30.0, 60.0, 20.0, 5.0)
+        moved = dict.fromkeys(trace_digest.TRANSFER_REASONS, 0)
+        moved.update(staging_copy_in=1800 * 2 * trace_digest.MIB, detile_upload=1800 * trace_digest.MIB // 2, buffer_write_back=300)
+        moved["total"] = sum(moved.values())
+        first["transfer_bytes"] = moved
+        for line in (first, second):
+            trace_digest.validate_interval(line)
+        result = trace_digest.digest_intervals([first, second])
+        self.assertEqual(result["intervals"][0]["transfer_bytes"], moved)
+        self.assertAlmostEqual(result["intervals"][0]["transfer_mib_per_present"]["staging_copy_in"], 2.0)
+        self.assertIsNone(result["intervals"][1]["transfer_mib_per_present"])
+        text = trace_digest.markdown_intervals(result)
+        self.assertIn("| # | moved MiB per present | staging_copy_in | buffer_write_back | detile_upload |", text)
+        self.assertIn("| 1 | 2.50 | 2.00 | 0.00 | 0.50 |", text)
+        self.assertIn("| 2 | - | - | - | - |", text)
+        self.assertNotIn("moved MiB per present", trace_digest.markdown_intervals(trace_digest.digest_intervals([second])))
+        first["transfer_bytes"] = {"staging_copy_in": -1}
+        with self.assertRaises(ValueError):
+            trace_digest.validate_interval(first)
+
+    def test_window_summary_reports_bytes_moved_per_present(self):
+        summary = dict(SUMMARY, presents=4, transfer_bytes={"staging_copy_in": 4 * trace_digest.MIB, "host_import_bound": 2 * trace_digest.MIB, "total": 6 * trace_digest.MIB})
+        text = trace_digest.markdown(trace_digest.digest(trace_digest.Trace(EVENTS), summary))
+        self.assertIn("Bytes moved 1.50 MiB per present (staging_copy_in 1.00, host_import_bound 0.50)", text)
+        self.assertNotIn("Bytes moved", trace_digest.markdown(trace_digest.digest(trace_digest.Trace(EVENTS), SUMMARY)))
 
     def test_empty_summary_jsonl_files_remain_valid(self):
         path = self.trace.with_name("aps5-summary.jsonl")
@@ -1197,6 +1276,15 @@ class TraceDigestTests(unittest.TestCase):
         result = self.result()
         self.assertEqual(result["frames"], 3)
         self.assertAlmostEqual(result["window_ms"], 40.0)
+
+    def test_matching_summary_preserves_the_precise_window_end(self):
+        for marker, summary_ms in [(31667.25, 31.667), (31667.75, 31.668)]:
+            trace = trace_digest.Trace([EVENTS[-3], {"name": "present window end", "ph": "i", "ts": marker}])
+            result = trace_digest.digest(trace, {"window": {"ms": summary_ms}})
+            self.assertEqual(result["window_ms"], marker / 1000)
+            self.assertEqual(trace.frames(summary_ms * 1000)[0][2], summary_ms * 1000)
+            clipped = trace_digest.digest(trace, {"window": {"ms": 30}})
+            self.assertEqual(clipped["window_ms"], 30)
 
     def test_frames_clip_at_a_window_end_before_the_last_present(self):
         trace = trace_digest.Trace([])
@@ -2015,6 +2103,28 @@ class IntervalSchemaTests(unittest.TestCase):
                 self.write({**baseline, field: value})
                 with self.assertRaisesRegex(ValueError, r"summary\.jsonl:4:"):
                     trace_digest.load_intervals(self.path)
+
+    def test_transfer_bytes_end_at_the_recorder_counter_range(self):
+        largest = 2 ** 64 - 1
+        line = interval_line(0, 1, 20, 1, transfer_bytes={"staging_copy_in": largest, "total": largest})
+        trace_digest.validate_interval(line)
+        trace_digest.markdown_intervals(trace_digest.digest_intervals([line]))
+        for value in (2 ** 64, 10 ** 400):
+            with self.subTest(bits=value.bit_length()):
+                with self.assertRaisesRegex(ValueError, "transfer_bytes must map names to integers from 0 to 18446744073709551615"):
+                    trace_digest.validate_interval(interval_line(0, 1, 20, 1, transfer_bytes={"staging_copy_in": value}))
+
+    def test_unknown_transfer_reasons_are_escaped_in_the_error(self):
+        with self.assertRaises(ValueError) as caught:
+            trace_digest.validate_interval(interval_line(0, 1, 20, 1, transfer_bytes={"\x1b[2Jbus\n": 1, "other": 1}))
+        self.assertEqual(str(caught.exception), r"transfer_bytes has unknown reasons: '\x1b[2Jbus\n', 'other'")
+
+    def test_transfer_bytes_without_total_are_rejected(self):
+        for transfers in ({"staging_copy_in": 1}, dict.fromkeys(trace_digest.TRANSFER_REASONS, 0), {}):
+            with self.subTest(transfers=transfers):
+                with self.assertRaises(ValueError) as caught:
+                    trace_digest.validate_interval(interval_line(0, 1, 20, 1, transfer_bytes=transfers))
+                self.assertEqual(str(caught.exception), "transfer_bytes has no total")
 
     def test_invalid_percentile_values_are_rejected(self):
         for field in ("p50", "p90", "p99", "max"):

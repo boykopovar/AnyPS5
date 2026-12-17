@@ -31,16 +31,17 @@ enum class ColorTileMode : std::uint32_t {
     GcnDisplay2DPrt = 0x106,
     GcnThinPrt = 0x107,
     GcnThin2DPrt = 0x108,
+    GcnLinearGeneral = 0x109,
     GcnThick1D = 0x10a
 };
 
 constexpr bool ColorTileModeIsGcn(ColorTileMode mode) {
     return mode == ColorTileMode::GcnThin1D || mode == ColorTileMode::GcnDisplay1D || mode == ColorTileMode::GcnDisplay2D || mode == ColorTileMode::GcnThin2D || mode == ColorTileMode::GcnLinear
-        || mode == ColorTileMode::GcnDisplayPrt || mode == ColorTileMode::GcnDisplay2DPrt || mode == ColorTileMode::GcnThinPrt || mode == ColorTileMode::GcnThin2DPrt || mode == ColorTileMode::GcnThick1D;
+        || mode == ColorTileMode::GcnDisplayPrt || mode == ColorTileMode::GcnDisplay2DPrt || mode == ColorTileMode::GcnThinPrt || mode == ColorTileMode::GcnThin2DPrt || mode == ColorTileMode::GcnThick1D || mode == ColorTileMode::GcnLinearGeneral;
 }
 
 constexpr bool ColorTileModeIsLinear(ColorTileMode mode) {
-    return mode == ColorTileMode::Linear || mode == ColorTileMode::GcnLinear;
+    return mode == ColorTileMode::Linear || mode == ColorTileMode::GcnLinear || mode == ColorTileMode::GcnLinearGeneral;
 }
 
 constexpr bool ColorTileModeIsXor(ColorTileMode mode) {
@@ -48,6 +49,7 @@ constexpr bool ColorTileModeIsXor(ColorTileMode mode) {
 }
 
 constexpr std::uint32_t ColorTileModeBlockBytes(ColorTileMode mode) {
+    if (mode == ColorTileMode::GcnLinearGeneral) return 1u;
     return ColorTileModeIsLinear(mode) ? 256u : mode == ColorTileMode::Standard4KB || mode == ColorTileMode::S4KBX || mode == ColorTileMode::D4KBX ? 4096u : 65536u;
 }
 
@@ -81,7 +83,7 @@ public:
     ColorTargetLayout(std::uint32_t width, std::uint32_t height, ColorTileMode mode, std::uint32_t bytesPerElement = 4, std::uint32_t pipeBankXor = 0);
     std::size_t Bytes() const { return bytes; }
     std::size_t LinearBytes() const { return static_cast<std::size_t>(width) * height * elementBytes; }
-    std::size_t Alignment() const { return blockBytes; }
+    std::size_t Alignment() const { return baseAlignment; }
     std::uint32_t BlocksPerRow() const { return pitch / blockWidth; }
     std::size_t Offset(std::uint32_t x, std::uint32_t y) const;
     ColorAxisOffsets AxisOffsets() const;
@@ -99,6 +101,7 @@ private:
     std::uint32_t blockWidth = 1;
     std::uint32_t blockHeight = 1;
     std::size_t blockBytes = 0;
+    std::size_t baseAlignment = 0;
     std::uint32_t pipeBankXor = 0;
     bool gcn = false;
     bool thick = false;

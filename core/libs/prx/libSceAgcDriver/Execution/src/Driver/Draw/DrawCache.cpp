@@ -1,5 +1,6 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawCache.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/PipelineInputs.hpp"
 #include <algorithm>
 #include <bit>
 #include <cassert>
@@ -177,12 +178,12 @@ void Driver::accountDrawVariant(const DispatchVariant& variant, bool added) {
     auto bytes = variantBytes(variant) + drawCacheChunks.Account(variant, added);
     if (const auto* result = variant.compiled.get(); result != nullptr) {
         if (added) {
-            if (drawCacheResultReferences[result]++ == 0) bytes += ShaderRecompiler::MetadataBytes(*result);
+            if (drawCacheResultReferences[result]++ == 0) bytes += ShaderRecompiler::MetadataBytes(*result) + Graphics::GraphicsPipelineStageInputBytes(*result);
         } else {
             const auto found = drawCacheResultReferences.find(result);
             assert(found != drawCacheResultReferences.end());
             if (--found->second == 0) {
-                bytes += ShaderRecompiler::MetadataBytes(*result);
+                bytes += ShaderRecompiler::MetadataBytes(*result) + Graphics::GraphicsPipelineStageInputBytes(*result);
                 drawCacheResultReferences.erase(found);
             }
         }
@@ -286,6 +287,34 @@ bool Driver::admitDrawKey(std::uint64_t key, std::uint64_t shape) {
     return drawShapeSightings->SeenBefore(shape);
 }
 
+std::uint64_t Driver::decodeBytes(const DrawDecode& decode) {
+    const auto held = [](const auto& values) { return static_cast<std::uint64_t>(values.capacity() * sizeof(values[0])); };
+    std::uint64_t bytes = sizeof(DrawDecode) + held(decode.programs) + held(decode.roles);
+    for (const auto& program : decode.programs) bytes += held(program.userData);
+    bytes += held(decode.state.colors) + held(decode.state.blends) + held(decode.state.extraViewports) + held(decode.state.viewportScissors);
+    bytes += held(decode.pixel.targetMerges);
+    return bytes;
+}
+
+std::uint64_t Driver::DecodeBytesForTest(const DrawDecode& decode) {
+    return decodeBytes(decode);
+}
+
+void Driver::acquireDecode(const std::shared_ptr<const DrawDecode>& decode) {
+    if (decode == nullptr) return;
+    if (drawCacheDecodeReferences[decode.get()]++ == 0) drawCacheVariantBytes += decodeBytes(*decode);
+}
+
+void Driver::releaseDecode(const std::shared_ptr<const DrawDecode>& decode) {
+    if (decode == nullptr) return;
+    const auto found = drawCacheDecodeReferences.find(decode.get());
+    if (found == drawCacheDecodeReferences.end()) return;
+    if (--found->second == 0) {
+        drawCacheVariantBytes -= decodeBytes(*decode);
+        drawCacheDecodeReferences.erase(found);
+    }
+}
+
 bool Driver::insertDrawEntry(std::uint64_t key, std::vector<std::shared_ptr<DispatchVariant>>& fresh, std::shared_ptr<const DrawDecode> decode, std::uint64_t shape, bool replaceShape) {
     std::lock_guard cacheLock(drawCacheMutex);
     if (const auto limit = DrawCacheEntryBytes(); limit != 0) {
@@ -306,6 +335,7 @@ bool Driver::insertDrawEntry(std::uint64_t key, std::vector<std::shared_ptr<Disp
             if (committed) return;
             for (auto& item : driver.drawCache) item.second->chargedRecipeBytes.reset();
             driver.drawCacheResultReferences.clear();
+            driver.drawCacheDecodeReferences.clear();
             driver.drawCacheChunks.Clear();
             driver.drawCache.clear();
             driver.drawShapes.clear();
@@ -322,6 +352,7 @@ bool Driver::insertDrawEntry(std::uint64_t key, std::vector<std::shared_ptr<Disp
                 for (const auto& variants : previous->second->stages) {
                     for (const auto& variant : variants) accountDrawVariant(*variant, false);
                 }
+                releaseDecode(previous->second->decode);
                 drawOrder.erase(previous->second->order);
                 dischargeDrawEntry(*previous->second);
                 drawCache.erase(previous);
@@ -362,6 +393,13 @@ bool Driver::insertDrawEntry(std::uint64_t key, std::vector<std::shared_ptr<Disp
     }
     replacement->touched = drawCacheHits;
     if (replacement->decode != nullptr && shape != 0) drawShapes[shape] = key;
+    {
+        const std::shared_ptr<const DrawDecode> oldDecode = found != drawCache.end() ? found->second->decode : nullptr;
+        if (oldDecode.get() != replacement->decode.get()) {
+            acquireDecode(replacement->decode);
+            releaseDecode(oldDecode);
+        }
+    }
     if (found == drawCache.end()) {
         drawOrder.push_front(key);
         replacement->order = drawOrder.begin();
@@ -410,6 +448,7 @@ void Driver::eraseDrawEntry(std::uint64_t key, const std::shared_ptr<DrawEntry>&
         for (const auto& variant : variants) accountDrawVariant(*variant, false);
     }
     if (const auto shapeOf = drawShapes.find(found->second->shape); shapeOf != drawShapes.end() && shapeOf->second == key) drawShapes.erase(shapeOf);
+    releaseDecode(found->second->decode);
     drawOrder.erase(found->second->order);
     dischargeDrawEntry(*found->second);
     drawCache.erase(found);

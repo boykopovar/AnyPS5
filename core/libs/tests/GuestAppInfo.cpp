@@ -17,6 +17,16 @@
 
 static void Require(bool value) { if (!value) std::abort(); }
 
+template<typename TCall>
+static bool Faults(TCall call) {
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        return std::string_view(error.what()).find("faults on") != std::string_view::npos;
+    }
+    return false;
+}
+
 struct AppInfo {
     std::uint32_t appId;
     std::uint64_t unknown1;
@@ -155,7 +165,7 @@ int main(int argc, char** argv) {
     }
 
     Require(sceKernelCreateUuidV4(nullptr) == SCE_KERNEL_ERROR_EINVAL);
-    Require(sceKernelCreateUuidV4(reinterpret_cast<std::uint8_t*>(0x10)) == SCE_KERNEL_ERROR_EFAULT);
+    Require(Faults([] { sceKernelCreateUuidV4(reinterpret_cast<std::uint8_t*>(0x10)); }));
     std::uint8_t third[16]{};
     std::uint8_t fourth[16]{};
     Require(sceKernelCreateUuidV4(third) == 0 && sceKernelCreateUuidV4(fourth) == 0);

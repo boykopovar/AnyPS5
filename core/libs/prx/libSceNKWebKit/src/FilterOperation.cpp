@@ -27,20 +27,39 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceNKWebKit/include/FilterOperationExports.hpp"
 #include "prx/libSceNKWebKit/include/Api.hpp"
+#include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libSceNKWebKit/include/ColorSpaceExports.hpp"
 #include "prx/libSceNKWebKit/include/InventoryExports.hpp"
 #include "prx/libSceNKWebKit/include/NoOpExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
 
 #include <algorithm>
+#include <cerrno>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <stdexcept>
 #include <type_traits>
 
 namespace {
+
+struct ErrnoGuard {
+    int savedErrno = errno;
+    ~ErrnoGuard() noexcept { errno = savedErrno; }
+};
+
+bool ReadBytes(void* destination, const void* source, std::size_t bytes) {
+    if (bytes == 0) return true;
+    if (source == nullptr) return false;
+    const auto address = reinterpret_cast<std::uintptr_t>(source);
+    if (bytes - 1 > std::numeric_limits<std::uintptr_t>::max() - address) return false;
+    const ErrnoGuard savedErrno;
+    GuestArena::GuestArenaPrepareHostRead_nid_no_patch(source, bytes);
+    return GuestReadable_nid_no_patch(source, bytes) && GuestCopyIn_nid_no_patch(destination, source, bytes);
+}
 
 struct IntOutsets {
     std::int32_t sides[4];
@@ -236,8 +255,16 @@ void APS5_VABI _ZN7WebCore22DefaultFilterOperationC2ENS_15FilterOperation13Opera
 
 WTF::RefPtr<WebCore::FilterOperation> APS5_VABI _ZN7WebCore30InvertLightnessFilterOperation5blendEPKNS_15FilterOperationEdb(WebCore::InvertLightnessFilterOperation* self, const WebCore::FilterOperation* from, double, bool) {
     Checked(self);
-    if (from && from->m_type != self->m_type)
-        return WTF::RefPtr<WebCore::FilterOperation>(self);
+    WebCore::FilterOperationType selfType = WebCore::FilterOperationType::Default;
+    if (!ReadBytes(&selfType, reinterpret_cast<const std::uint8_t*>(self) + offsetof(WebCore::FilterOperation, m_type), sizeof(selfType)))
+        throw std::invalid_argument("WebCore::InvertLightnessFilterOperation::blend: unreadable this");
+    if (from) {
+        WebCore::FilterOperationType fromType = WebCore::FilterOperationType::Default;
+        if (!ReadBytes(&fromType, reinterpret_cast<const std::uint8_t*>(from) + offsetof(WebCore::FilterOperation, m_type), sizeof(fromType)))
+            throw std::invalid_argument("WebCore::InvertLightnessFilterOperation::blend: unreadable from");
+        if (fromType != selfType)
+            return WTF::RefPtr<WebCore::FilterOperation>(self);
+    }
 
     auto* operation = static_cast<WebCore::InvertLightnessFilterOperation*>(_ZN3WTF10fastMallocEm(sizeof(WebCore::InvertLightnessFilterOperation)));
     ConstructInvertLightnessFilterOperation(operation);

@@ -1,4 +1,5 @@
 import argparse
+import errno
 import gzip
 import hashlib
 import io
@@ -278,6 +279,13 @@ def summarize_benchmark(loaded, intervals=None):
 
 
 def load_benchmark_series(path):
+    try:
+        return _load_benchmark_series(path)
+    except (ValueError, OSError, EOFError, RecursionError) as error:
+        raise ValueError(f"{path}: {error}") from error
+
+
+def _load_benchmark_series(path):
     data, source = read_benchmark_json(path, MAX_MANIFEST_BYTES, MAX_MANIFEST_BYTES)
     if not isinstance(data, dict) or data.get("format") != "aps5-bench-series/1":
         raise ValueError("expected series format aps5-bench-series/1")
@@ -565,6 +573,32 @@ def benchmark_report(report):
     return "\n".join(lines) + "\n"
 
 
+def write_stdout(text):
+    if sys.stdout is None:
+        return
+    try:
+        sys.stdout.write(text)
+        sys.stdout.flush()
+    except OSError as error:
+        if not (isinstance(error, BrokenPipeError) or (sys.platform == "win32" and error.errno == errno.EINVAL)):
+            raise
+        redirected = False
+        try:
+            devnull = os.open(os.devnull, os.O_WRONLY)
+        except OSError:
+            devnull = None
+        if devnull is not None:
+            try:
+                os.dup2(devnull, sys.stdout.fileno())
+                redirected = True
+            except (AttributeError, OSError, ValueError):
+                pass
+            finally:
+                os.close(devnull)
+        if not redirected:
+            sys.stdout = io.StringIO()
+
+
 def main(argv=None):
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
@@ -598,7 +632,7 @@ def main(argv=None):
         output = json.dumps(report, indent=2, ensure_ascii=False, allow_nan=False) + "\n" if args.json else render(report)
     except (ValueError, OSError, EOFError, RecursionError, OverflowError) as error:
         parser.exit(2, f"{parser.prog}: {error}\n")
-    sys.stdout.write(output)
+    write_stdout(output)
     return 0
 
 

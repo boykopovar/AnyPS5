@@ -1,6 +1,6 @@
 #include <relinker/pipeline/RelinkerPipeline.hpp>
 #include <elfpatcher/general/ElfConstants.hpp>
-#include <relinker/analysis/PathconfImport.hpp>
+#include <relinker/analysis/SdkSyscallRouteImport.hpp>
 #include <relinker/analysis/UnusedNidFilter/PltCompactor.hpp>
 #include <relinker/analysis/UnusedNidFilter/EhFrameReader.hpp>
 #include <relinker/analysis/SceCodeExtent.hpp>
@@ -12,6 +12,7 @@
 #include <cstring>
 #include <limits>
 #include <map>
+#include <optional>
 #include <set>
 #include <tuple>
 #include <utility>
@@ -30,15 +31,19 @@ constexpr std::uint16_t kEtCore = 4;
 constexpr std::uint16_t kEtSceDynExec = 0xfe10;
 constexpr std::uint16_t kEtSceDynamic = 0xfe18;
 
-const NidReference* FindPathconfImport(const std::vector<NidReference>& nidRefs) {
+constexpr std::uint64_t RelocationWidth(const std::uint32_t type) {
+    return type == R_X86_64_PC32 || type == R_X86_64_32 ? 4 : 8;
+}
+
+const NidReference* FindRouteImport(const std::vector<NidReference>& nidRefs, const SdkSyscallRoute& route, const VirtualAddress rip) {
     const NidReference* candidate = nullptr;
     for (const auto& ref : nidRefs) {
-        if (ref.Addend != 0 || !IsPathconfImportLibrary(ref.Library) || !IsPathconfImportSymbolType(ref.SymbolType) || !IsPathconfImportName(ref.Nid))
+        if (ref.Addend != 0 || !IsSdkSyscallRouteLibrary(ref.Library) || !IsSdkSyscallRouteSymbolType(ref.SymbolType) || !IsSdkSyscallRouteName(route, ref.Nid) || !IsSdkSyscallRouteReachable(ref.RelocationAddress, rip))
             continue;
-        const unsigned rank = PathconfRelocationRank(ref.RelocationTypeValue);
+        const unsigned rank = SdkSyscallRouteRelocationRank(ref.RelocationTypeValue);
         if (rank == 0)
             continue;
-        if (!candidate || rank > PathconfRelocationRank(candidate->RelocationTypeValue))
+        if (!candidate || rank > SdkSyscallRouteRelocationRank(candidate->RelocationTypeValue))
             candidate = &ref;
     }
     return candidate;
@@ -195,6 +200,8 @@ RelinkResult RelinkerPipeline::Relink() {
         case DT_OS_RELAENT: name = "DT_OS_RELAENT"; break;
         case DT_RELAENT: name = "DT_RELAENT"; break;
         case DT_OS_SYMTABSZ: name = "DT_OS_SYMTABSZ"; break;
+        case DT_HASH: name = "DT_HASH"; break;
+        case DT_GNU_HASH: name = "DT_GNU_HASH"; break;
         case DT_PREINIT_ARRAY: name = "DT_PREINIT_ARRAY"; break;
         case DT_PREINIT_ARRAYSZ: name = "DT_PREINIT_ARRAYSZ"; break;
         }
@@ -637,7 +644,7 @@ RelinkResult RelinkerPipeline::Relink() {
 
             if (relType != R_X86_64_NONE && !relrRelocations.empty()) {
                 const auto nextRelr = relrRelocations.lower_bound(rOffset);
-                if ((nextRelr != relrRelocations.end() && nextRelr->first - rOffset < 8)
+                if ((nextRelr != relrRelocations.end() && nextRelr->first - rOffset < RelocationWidth(relType))
                     || (nextRelr != relrRelocations.begin() && rOffset - std::prev(nextRelr)->first < 8))
                     throw RelinkerException("RELR target overlaps RELA relocation", rOffset);
             }
@@ -793,6 +800,7 @@ RelinkResult RelinkerPipeline::Relink() {
     }
 
     std::vector<RelinkPatch> syscallPatches;
+    std::vector<NidReference> routedImports;
     for (std::size_t index = 0; index < executableSegments.size(); ++index) {
         auto& [segment, segmentVAddr, segmentFileOffset] = executableSegments[index];
         auto& scanSegment = scanSegments[index];
@@ -817,13 +825,23 @@ RelinkResult RelinkerPipeline::Relink() {
         }
 
         for (const auto& routed : segmentRoutedStubs) {
-            if (routed.SyscallNumber == 191) {
-                const auto* pathconfRef = FindPathconfImport(nidRefs);
-                if (pathconfRef != nullptr) {
-                    const VirtualAddress stubVAddr = segmentVAddr + routed.StubOffset;
+            if (const auto* route = FindSdkSyscallRoute(routed.SyscallNumber)) {
+                const VirtualAddress stubVAddr = segmentVAddr + routed.StubOffset;
+                std::optional<VirtualAddress> routeTarget;
+                if (const auto* imported = FindRouteImport(nidRefs, *route, stubVAddr + 6))
+                    routeTarget = imported->RelocationAddress;
+                else if (const auto* added = FindRouteImport(routedImports, *route, stubVAddr + 6))
+                    routeTarget = added->RelocationAddress;
+                else if (const auto slot = FindSdkSyscallRouteSlot(programHeaders, stubVAddr + 6)) {
+                    auto& load = programHeaders[slot->Header];
+                    load.MemorySize = slot->Address + 8 - load.MappedAddress;
+                    routedImports.push_back({std::string(route->Nid), SdkSyscallRouteNeededLibrary(neededLibraries), R_X86_64_GLOB_DAT, 0, slot->Address, 0, false, true, STT_FUNC});
+                    routeTarget = slot->Address;
+                }
+                if (routeTarget) {
                     if (routed.StubOffset + routed.StubLength > segment.size())
                         throw RelinkerException("Syscall route patch exceeds executable segment", stubVAddr);
-                    const VirtualAddress targetAddr = pathconfRef->RelocationAddress;
+                    const VirtualAddress targetAddr = *routeTarget;
                     const VirtualAddress ripAfterDisp = stubVAddr + 6;
                     const std::int64_t disp = static_cast<std::int64_t>(targetAddr) - static_cast<std::int64_t>(ripAfterDisp);
                     if (disp < std::numeric_limits<std::int32_t>::min() || disp > std::numeric_limits<std::int32_t>::max())
@@ -843,7 +861,7 @@ RelinkResult RelinkerPipeline::Relink() {
                         std::copy(patchBytes.begin(), patchBytes.end(), textSection.begin() + static_cast<std::ptrdiff_t>(routed.StubOffset));
                     syscallPatches.push_back({segmentFileOffset + routed.StubOffset, std::move(patchBytes)});
                     std::ostringstream message;
-                    message << "Routing SDK syscall stub 191 at code offset 0x" << std::hex << stubVAddr << '\n';
+                    message << "Routing SDK syscall stub " << route->Number << " at code offset 0x" << std::hex << stubVAddr << '\n';
                     progress.Message(message.str());
                 } else if (syscallScanner->TrapsSdkStubs()) {
                     const std::size_t opcodeOffset = routed.StubOffset + 10u;
@@ -860,7 +878,7 @@ RelinkResult RelinkerPipeline::Relink() {
                     message << "Trapping SDK syscall instruction at code offset 0x" << std::hex << segmentVAddr + opcodeOffset << '\n';
                     progress.Message(message.str());
                 } else {
-                    throw RelinkerException("Homebrew ps5-payload-dev syscall stub 191 cannot be routed: missing libkernel pathconf import; --trap-sdk-syscall-stubs replaces the stub's syscall with UD2", segmentVAddr + routed.StubOffset);
+                    throw RelinkerException(SdkSyscallRouteFailure(*route), stubVAddr);
                 }
             }
         }
@@ -1014,6 +1032,8 @@ RelinkResult RelinkerPipeline::Relink() {
             pltCount = remainingPltCount;
         }
     }
+    nidRefs.insert(nidRefs.end(), routedImports.begin(), routedImports.end());
+    dynamicRefs.insert(dynamicRefs.end(), routedImports.begin(), routedImports.end());
     auto dynSection = dynamicSectionBuilder->BuildDynamicSection(dynamicRefs, neededLibraries, dynJmpRelOffset, pltCount);
     if (preserveExecutablePreinit && inputType == ET_DYN
         && (elfHeader.OsAbi == ELFOSABI_NONE || elfHeader.OsAbi == ELFOSABI_GNU)
@@ -1115,7 +1135,7 @@ RelinkResult RelinkerPipeline::Relink() {
         };
         const auto insertRelocation = [&insertRange, &relocatedRanges](const std::uint64_t target, const std::uint32_t type) {
             if (type == R_X86_64_NONE) return;
-            const std::uint64_t width = (type == R_X86_64_PC32 || type == R_X86_64_32) ? 4 : 8;
+            const std::uint64_t width = RelocationWidth(type);
             const auto end = target <= std::numeric_limits<std::uint64_t>::max() - width
                 ? target + width
                 : std::numeric_limits<std::uint64_t>::max();

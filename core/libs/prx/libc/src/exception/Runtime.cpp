@@ -172,6 +172,19 @@ _Unwind_Exception* UnwindOf(Header* header) {
 }
 void DeleteForeignHeader(Header* header) { header->~Header(); std::free(header); }
 
+bool RethrowThroughHost(_Unwind_Exception* exception, void* returnAddress) {
+#if defined(__linux__)
+    if (!Gnu(exception->exception_class)) return false;
+    using Rethrow = _Unwind_Reason_Code (*)(_Unwind_Exception*);
+    const auto rethrow = reinterpret_cast<Rethrow>(LibcUnwind::HostUnwinder(returnAddress, "_Unwind_Resume_or_Rethrow", reinterpret_cast<void*>(&_Unwind_Resume_or_Rethrow_nid_postfix)));
+    if (!rethrow) return false;
+    rethrow(exception);
+    return true;
+#else
+    return false;
+#endif
+}
+
 void Release(void* object) {
     if (!object) return;
     auto* header = FromObject(object);
@@ -589,8 +602,8 @@ void* APS5_VABI __cxa_begin_catch_nid_postfix(void* exception) {
         header = new (storage) Header;
         header->unwind.exception_class = unwind->exception_class;
         header->landing = reinterpret_cast<std::uintptr_t>(unwind);
-        header->adjusted = unwind + 1;
     }
+    if (!Native(unwind->exception_class)) header->adjusted = ForeignObject(unwind);
     header->handlers = header->handlers < 0 ? -header->handlers + 1 : header->handlers + 1;
     if (globals.caught != header) { header->next = globals.caught; globals.caught = header; }
     return header->adjusted;
@@ -620,7 +633,7 @@ void APS5_VABI __cxa_end_catch_nid_postfix() {
     if (!header) Terminate();
     header->handlers = -header->handlers;
     if (Native(header->unwind.exception_class)) ++globals.uncaught;
-    _Unwind_RaiseException_nid_postfix(UnwindOf(header));
+    if (!RethrowThroughHost(UnwindOf(header), __builtin_return_address(0))) _Unwind_RaiseException_nid_postfix(UnwindOf(header));
     __cxa_begin_catch_nid_postfix(UnwindOf(header));
 
     InvokeTerminate(header->terminate ? header->terminate : terminateHandler.load());
@@ -628,7 +641,7 @@ void APS5_VABI __cxa_end_catch_nid_postfix() {
 
 void* APS5_VABI __cxa_get_exception_ptr_nid_postfix(void* exception) {
     auto* unwind = static_cast<_Unwind_Exception*>(exception);
-    return LibcException::Native(unwind->exception_class) ? LibcException::FromUnwind(unwind)->adjusted : unwind + 1;
+    return LibcException::Native(unwind->exception_class) ? LibcException::FromUnwind(unwind)->adjusted : LibcException::ForeignObject(unwind);
 }
 std::type_info* APS5_VABI __cxa_current_exception_type_nid_postfix() {
     using namespace LibcException;
