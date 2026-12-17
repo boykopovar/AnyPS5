@@ -155,6 +155,27 @@ buffer did not, so the export still throws. A silent stub is allowed only when i
 The same steps work on a module: the code of a firmware module or of one in `sce_module/` gives the library's side of
 the contract.
 
+## Comparing measured calls
+
+For two authorized measurements, save one JSON object per line in each capture. For example, a call that
+returns the same handle it received could look like this:
+
+```json
+{"function":"lookup","args":[{"$handle":7}],"result":{"$handle":7},"thread":"worker"}
+```
+
+Run `python3 tools/behavior_replay.py reference.jsonl actual.jsonl`. A consistent change from handle 7 to
+handle 12 in the second capture still matches. Give each lifetime a distinct identity. Use `$pointer` for
+pointers and JSON `null` for a null pointer.
+
+All comparison modes ignore the top-level `tid` and `time_us` fields. If elapsed time is part of the behavior
+you want to compare, record it in both captures in a field such as `elapsed_us`.
+
+The default comparison follows call order. Use `--per-thread` for stable logical thread names when interleaving
+can vary, or `--cases` for independent records with unique string `case` IDs. The report gives the first
+divergence in each mismatching track. Exit status 0 means the measurements match, 1 means they differ,
+and 2 indicates an input or usage error.
+
 ## Citing it
 
 In the pull request and in the library's [debt](debt/) entry, say:
@@ -177,6 +198,26 @@ debt entry, never in code or test names.
   exists ([libSceIme](debt/libSceIme.md) rebuilds its codepage checks from Unicode's tables).
 - The goal is interoperability: what a title needs from a system library to run. Nothing here is for bypassing
   licence, entitlement or online checks.
+
+## Rechecking an import tracker
+
+To revisit a startup log after updating your checkout, put the observed symbols in a Markdown file such as
+`tracker.md`. Use one row per symbol and put any candidate AnyPS5 pull request URLs in the third column.
+
+```markdown
+| Symbol | Kind | PR links |
+| --- | --- | --- |
+| `sceAudioOutOpen` | Function | |
+| `example_global` | Data | |
+```
+
+Run `python3 tools/import_retest.py tracker.md` from the checkout to inspect its `HEAD`. Pass
+`--observed <full-lowercase-commit-id>` to record the revision that produced the log. To include candidate
+states, pass `--prs pulls.json` with a saved `gh pr list --state all --json number,state,mergeable,body`
+snapshot from the upstream repository. A linked PR absent from that snapshot has unknown status.
+
+Data rows need manual review. A function match describes the source and can still leave some inputs
+unimplemented. Rerun startup to confirm whether the original failure is gone.
 
 ## Export and NID tools
 

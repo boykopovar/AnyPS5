@@ -139,7 +139,7 @@ int APS5_VABI ASN1_STRING_length_nid_disambig1_nid_postfix(const Asn1String* str
 }
 
 int APS5_VABI ASN1_STRING_to_UTF8_nid_disambig1_nid_postfix(unsigned char** output, Asn1String* value) {
-    if (!value) return -1;
+    if (!output || !value) return -1;
     const Asn1String string = ReadString(value, __func__);
     const int width = CharacterWidth(string.type);
     if (width < 0) return -1;
@@ -161,7 +161,6 @@ int APS5_VABI ASN1_STRING_to_UTF8_nid_disambig1_nid_postfix(unsigned char** outp
         size += static_cast<std::size_t>(CharacterBytes(character));
         if (size > static_cast<std::size_t>(std::numeric_limits<int>::max() - 1)) throw std::length_error(std::string(__func__) + ": output length overflow");
     }
-    if (!output) throw std::invalid_argument(std::string(__func__) + ": null output");
     auto* result = static_cast<unsigned char*>(malloc_nid_postfix(size + 1));
     if (!result) {
         if (width == 0) Utf8Error(MallocFailure);
