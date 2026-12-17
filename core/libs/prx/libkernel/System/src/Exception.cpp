@@ -840,11 +840,11 @@ public:
     void Add(const PendingRaise& raise) {
         {
             std::lock_guard lock(mutex);
-            pending.push_back(raise);
             if (!started) {
-                started = true;
                 std::thread([this] { run(); }).detach();
+                started = true;
             }
+            pending.push_back(raise);
         }
         wake.notify_one();
     }
@@ -900,6 +900,29 @@ RaiseDeliverer& Deliverer() {
     return deliverer;
 }
 
+class RaiseAttempts {
+public:
+    explicit RaiseAttempts(HANDLE target) : native(target) {}
+    ~RaiseAttempts() {
+        if (owned != nullptr) CloseHandle(owned);
+        if (queued == nullptr) return;
+        DisarmReturnBreak(native, arm);
+        SettleQueued(queued);
+        ReleaseQueued(queued);
+    }
+    RaiseAttempts(const RaiseAttempts&) = delete;
+    RaiseAttempts& operator=(const RaiseAttempts&) = delete;
+    void HandOver() {
+        owned = nullptr;
+        queued = nullptr;
+    }
+
+    HANDLE native;
+    HANDLE owned = nullptr;
+    QueuedDelivery* queued = nullptr;
+    ReturnArm arm;
+};
+
 void RaiseOnSelf(GuestExceptionHandler handler, int signum) {
     CONTEXT context{};
     RtlCaptureContext(&context);
@@ -913,34 +936,20 @@ bool RaiseOn(const std::shared_ptr<PthreadPrivate>& thread, GuestExceptionHandle
     static_cast<void>(RestoringContext(0));
     static_cast<void>(ExecutableBase());
     static_cast<void>(Images());
-    QueuedDelivery* queued = nullptr;
-    ReturnArm arm;
+    RaiseAttempts raise(native);
     for (;;) {
-        const auto attempt = TryDeliver(thread.get(), native, handler, signum, queued, &arm);
-        if (attempt == Attempt::Delivered || attempt == Attempt::Exited) {
-            DisarmReturnBreak(native, arm);
-            SettleQueued(queued);
-            ReleaseQueued(queued);
-            return attempt == Attempt::Delivered;
-        }
+        const auto attempt = TryDeliver(thread.get(), native, handler, signum, raise.queued, &raise.arm);
+        if (attempt == Attempt::Delivered || attempt == Attempt::Exited) return attempt == Attempt::Delivered;
         const auto now = std::chrono::steady_clock::now();
         if (attempt == Attempt::Restoring && now >= retryDeadline) {
-            const bool taken = queued != nullptr && queued->taken.exchange(true, std::memory_order_acq_rel);
-            DisarmReturnBreak(native, arm);
-            SettleQueued(queued);
-            ReleaseQueued(queued);
-            if (taken) return true;
+            if (raise.queued->taken.exchange(true, std::memory_order_acq_rel)) return true;
             throw std::runtime_error("sceKernelRaiseException: the target thread stayed inside NtContinue for 1 s");
         }
         if (attempt == Attempt::Host) {
-            HANDLE owned = nullptr;
-            if (!DuplicateHandle(GetCurrentProcess(), native, GetCurrentProcess(), &owned, 0, FALSE, DUPLICATE_SAME_ACCESS)) {
-                DisarmReturnBreak(native, arm);
-                SettleQueued(queued);
-                ReleaseQueued(queued);
+            if (!DuplicateHandle(GetCurrentProcess(), native, GetCurrentProcess(), &raise.owned, 0, FALSE, DUPLICATE_SAME_ACCESS))
                 throw std::runtime_error("sceKernelRaiseException: cannot keep the target thread for a later delivery");
-            }
-            Deliverer().Add({thread, owned, handler, signum, queued, arm});
+            Deliverer().Add({thread, raise.owned, handler, signum, raise.queued, raise.arm});
+            raise.HandOver();
             return true;
         }
         SwitchToThread();
