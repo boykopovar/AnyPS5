@@ -241,7 +241,7 @@ public:
             if (column.selected) {
                 KeepSourceAlive(*plan.handle, m_sources[column.selection], referenced);
             }
-            if (m_bindlessHandles) KeepBindlessWords(*plan.handle, plan.heap);
+            if (m_bindlessHandles) KeepBindlessWords(*plan.handle, plan.heap, column.selected ? plan.offset : nullptr);
             if (plan.keyDomain.has_value()) {
                 KeepSourceAlive(*plan.handle, m_sources[plan.keyDomain->source], referenced);
             }
@@ -937,6 +937,8 @@ private:
         std::uint32_t descriptorOffset = 0;
         const auto runtimeAddress = [&] {
             if (!dynamic) return false;
+            plan.hopReads.clear();
+            plan.hopMemory.clear();
             DescriptorSource direct;
             MakeSource(handle, width, sampler, false, direct);
             std::uint32_t badDword = 0;
@@ -1001,7 +1003,7 @@ private:
         column.buffer = buffer;
         column.foldedAddend = folded ? baseAddend : 0u;
         column.foldedCarry = folded ? carry : 0u;
-        if (!dynamic && !address && !sampler && std::ranges::find(m_unselectedHandles, &handle) == m_unselectedHandles.end()) {
+        if (!address && !sampler && std::ranges::find(m_unselectedHandles, &handle) == m_unselectedHandles.end()) {
             DescriptorSource direct;
             MakeSource(handle, width, false, false, direct);
             DescriptorSource selection;
@@ -2682,12 +2684,14 @@ private:
         m_memoryUsers.clear();
     }
 
-    void KeepBindlessWords(IrValue& handle, const std::vector<IrValue*>& words) {
+    void KeepBindlessWords(IrValue& handle, const std::vector<IrValue*>& words, IrValue* offset = nullptr) {
         std::vector<IrValue*> references;
-        for (auto* word : words) {
+        const auto keep = [&](IrValue* word) {
             const std::array<IrValue*, 1> arguments{word};
             references.push_back(EmitBefore(handle, IrOpcode::ReferenceU32, IrType::Void, arguments));
-        }
+        };
+        for (auto* word : words) keep(word);
+        if (offset != nullptr) keep(offset);
         m_program.Metadata().bindlessHandleWords[&handle] = std::move(references);
     }
 
@@ -3269,10 +3273,10 @@ private:
             } else {
                 const bool sampleAdjust = (memory.imageSampleFlags & RdnaImageSampleFlagAdjust) != 0;
                 GetHandle(inst, inst.Argument(1), IrOpcode::GetSamplerResource, 4, samplerHandle, samplerSource, true, sampleAdjust);
-                if (m_bindlessHandles && !m_directSamplerWords.contains(samplerHandle)) {
+                if (m_bindlessHandles) {
                     DescriptorSource local;
                     MakeSource(*samplerHandle, 4u, true, sampleAdjust, local);
-                    m_directSamplerWords.emplace(samplerHandle, std::vector<IrValue*>(local.dwords.begin(), local.dwords.begin() + 4));
+                    m_directSamplerWords.emplace(&inst, std::vector<IrValue*>(local.dwords.begin(), local.dwords.begin() + 4));
                 }
             }
             sampler = AddSampler(samplerSource, flags.pc);

@@ -92,10 +92,17 @@ int main(int argc, char** argv) {
     try {
         const bool heap = argc == 2 && std::string_view(argv[1]) == "--heap";
         if (argc != 1 && !heap) throw std::invalid_argument("expected --heap");
+        if (heap) {
+            const char* setting = std::getenv("APS5_BINDLESS_IMAGES");
+            Require(setting != nullptr && std::string_view(setting) == "1", "--heap requires APS5_BINDLESS_IMAGES=1");
+        }
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
         if (heap && !device->BindlessImagesEnabled()) {
-            std::cout << "bindless images: skipped, the device lacks the descriptor indexing features for the bindless descriptor heap\n";
+            const auto reason = device->BindlessUnsupportedReason();
+            Require(!reason.empty(), "the device did not start the requested bindless heap");
+            Require(std::getenv("ANYPS5_REQUIRE_VULKAN") == nullptr, "bindless images: the required heap is unavailable: " + std::string(reason));
+            std::cout << "bindless images: skipped, " << reason << '\n';
             return VulkanTestSkipped;
         }
         if (heap && device->DriverId() == VK_DRIVER_ID_MESA_LLVMPIPE) {
