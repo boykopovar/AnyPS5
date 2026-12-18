@@ -1209,7 +1209,8 @@ int APS5_VABI _ZN6icu_6816ReorderingBuffer12skipPreviousEv_nid_postfix();
 int APS5_VABI _ZNK6icu_6810CharString11lastIndexOfEc_nid_postfix();
 int APS5_VABI _ZN6icu_6810Appendable15appendCodePointEi_nid_postfix();
 int APS5_VABI sceIcuLegacyUnknown_h1PNh26pQx4_nid_no_patch();
-int APS5_VABI uprv_itou_nid_postfix();
+std::int32_t APS5_VABI uprv_itou_nid_postfix(char16_t* buffer, std::int32_t capacity, std::uint32_t value,
+                                           std::uint32_t radix, std::int32_t minwidth);
 int APS5_VABI sceIcuLegacyUnknown_h6L3lSaKl0k_nid_no_patch();
 int APS5_VABI utrace_setFunctions_nid_postfix();
 int APS5_VABI ucnv_convert_nid_postfix();
