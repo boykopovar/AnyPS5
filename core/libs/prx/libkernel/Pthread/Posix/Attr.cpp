@@ -21,6 +21,13 @@ static int StoreOutput(Value* destination, const Value& value) {
     return GuestCopyOut_nid_no_patch(destination, &value, sizeof(value)) ? 0 : PosixThread::GUEST_EFAULT;
 }
 
+template <typename Value>
+static int StoreOrFault(Value* destination, const Value& value, const char* function) {
+    const int error = StoreOutput(destination, value);
+    if (error == PosixThread::GUEST_EFAULT) GuestFault_nid_no_patch(function);
+    return error;
+}
+
 extern "C" {
 
 int APS5_VABI pthread_attr_destroy_nid_postfix(PthreadAttr* attr) {
@@ -54,19 +61,19 @@ int APS5_VABI pthread_attr_get_np_nid_postfix(Pthread thread, PthreadAttr* attr)
 int APS5_VABI pthread_attr_getdetachstate_nid_postfix(const PthreadAttr* attr, int* state) {
     PthreadAttr handle = nullptr;
     if (const int error = LoadAttribute(attr, handle)) return error;
-    return StoreOutput<int>(state, handle->_detachstate);
+    return StoreOrFault<int>(state, handle->_detachstate, __func__);
 }
 
 int APS5_VABI pthread_attr_getguardsize_nid_postfix(const PthreadAttr* attr, size_t* guard_size) {
     PthreadAttr handle = nullptr;
     if (const int error = LoadAttribute(attr, handle)) return error;
-    return StoreOutput<size_t>(guard_size, handle->_guardsize);
+    return StoreOrFault<size_t>(guard_size, handle->_guardsize, __func__);
 }
 
 int APS5_VABI pthread_attr_getinheritsched_nid_postfix(const PthreadAttr* attr, int* inherit_sched) {
     PthreadAttr handle = nullptr;
     if (const int error = LoadAttribute(attr, handle)) return error;
-    return StoreOutput<int>(inherit_sched, handle->_inheritsched);
+    return StoreOrFault<int>(inherit_sched, handle->_inheritsched, __func__);
 }
 
 int APS5_VABI pthread_attr_getschedparam_nid_postfix(const PthreadAttr* attr, KernelSchedParam* param) {
@@ -74,19 +81,19 @@ int APS5_VABI pthread_attr_getschedparam_nid_postfix(const PthreadAttr* attr, Ke
     if (const int error = LoadAttribute(attr, handle)) return error;
     if (!param) return PosixThread::GUEST_EINVAL;
     const KernelSchedParam current{handle->_schedpriority};
-    return StoreOutput<KernelSchedParam>(param, current);
+    return StoreOrFault<KernelSchedParam>(param, current, __func__);
 }
 
 int APS5_VABI pthread_attr_getschedpolicy_nid_postfix(const PthreadAttr* attr, int* policy) {
     PthreadAttr handle = nullptr;
     if (const int error = LoadAttribute(attr, handle)) return error;
-    return StoreOutput<int>(policy, handle->_schedpolicy);
+    return StoreOrFault<int>(policy, handle->_schedpolicy, __func__);
 }
 
 int APS5_VABI pthread_attr_getscope_nid_postfix(const PthreadAttr* attr, int* scope) {
     PthreadAttr handle = nullptr;
     if (const int error = LoadAttribute(attr, handle)) return error;
-    return StoreOutput<int>(scope, handle->_scope);
+    return StoreOrFault<int>(scope, handle->_scope, __func__);
 }
 
 int APS5_VABI pthread_attr_getstack_nid_postfix(const PthreadAttr* __restrict attr, void** __restrict stack_addr, size_t* __restrict stack_size) {
@@ -106,7 +113,7 @@ int APS5_VABI pthread_attr_getstackaddr_nid_postfix(const PthreadAttr* __restric
 int APS5_VABI pthread_attr_getstacksize_nid_postfix(const PthreadAttr* attr, size_t* stack_size) {
     PthreadAttr handle = nullptr;
     if (const int error = LoadAttribute(attr, handle)) return error;
-    return StoreOutput<size_t>(stack_size, handle->_stacksize);
+    return StoreOrFault<size_t>(stack_size, handle->_stacksize, __func__);
 }
 
 int APS5_VABI pthread_attr_init_nid_postfix(PthreadAttr* attr) {
@@ -142,7 +149,7 @@ int APS5_VABI pthread_attr_setschedparam_nid_postfix(PthreadAttr* attr, const Ke
     if (const int error = LoadAttribute(attr, handle)) return error;
     if (!param) return PosixThread::GUEST_ENOTSUP;
     KernelSchedParam requested{};
-    if (!GuestCopyIn_nid_no_patch(&requested, param, sizeof(requested))) return PosixThread::GUEST_EFAULT;
+    if (!GuestCopyIn_nid_no_patch(&requested, param, sizeof(requested))) GuestFault_nid_no_patch(__func__);
     const int policy = handle->_schedpolicy;
     if ((policy == GuestSchedFifo || policy == GuestSchedRr) &&
         (requested.sched_priority < sched_get_priority_min_nid_postfix(policy) || requested.sched_priority > sched_get_priority_max_nid_postfix(policy)))
