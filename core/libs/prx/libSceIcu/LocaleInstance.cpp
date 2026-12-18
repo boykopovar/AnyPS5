@@ -145,7 +145,13 @@ void Free(void* memory) {
 char* Duplicate(const char* source, const char* caller) {
     const std::string text = Text(source, caller);
     auto* copy = static_cast<char*>(uprv_malloc_nid_postfix(text.size() + 1));
-    if (copy) Store(copy, text, caller);
+    if (!copy) return nullptr;
+    try {
+        Store(copy, text, caller);
+    } catch (...) {
+        Free(copy);
+        throw;
+    }
     return copy;
 }
 
@@ -172,6 +178,16 @@ void SetToBogus(Locale* self) {
     self->country[0] = 0;
     self->isBogus = 1;
     self->variantBegin = 0;
+}
+
+template <typename TBuild>
+void BuildOrRelease(Locale* self, TBuild build) {
+    try {
+        build();
+    } catch (...) {
+        SetToBogus(self);
+        throw;
+    }
 }
 
 void InitBaseName(Locale* self, std::int32_t& status, const char* caller) {
@@ -364,7 +380,7 @@ void ConstructParts(Locale* self, const char* language, const char* country, con
         }
         togo += keywordText;
     }
-    Init(self, togo.c_str(), false, caller);
+    BuildOrRelease(self, [&] { Init(self, togo.c_str(), false, caller); });
 }
 
 void ConstructBogus(Locale* self, const char* caller) {
@@ -374,7 +390,8 @@ void ConstructBogus(Locale* self, const char* caller) {
 
 void ConstructCopy(Locale* self, const Locale* other, const char* caller) {
     Begin(Writable(self, caller), false);
-    Assign(self, Readable(other, caller), caller);
+    Readable(other, caller);
+    BuildOrRelease(self, [&] { Assign(self, other, caller); });
 }
 
 void ConstructMoved(Locale* self, Locale* other, const char* caller) {
@@ -406,7 +423,7 @@ const Locale* Default(const char* caller) {
     if (!entry) {
         auto locale = std::make_unique<Locale>();
         ConstructBogus(locale.get(), caller);
-        Init(locale.get(), name.c_str(), false, caller);
+        BuildOrRelease(locale.get(), [&] { Init(locale.get(), name.c_str(), false, caller); });
         entry = std::move(locale);
     }
     return entry.get();
@@ -421,14 +438,18 @@ Locale* InitOrDefault(Locale* self, const char* localeId, bool canonicalize, con
     return localeId ? Init(self, localeId, canonicalize, caller) : InitDefault(self, caller);
 }
 
+void ConstructDefault(Locale* self, const char* caller) {
+    Begin(Writable(self, caller), false);
+    BuildOrRelease(self, [&] { InitDefault(self, caller); });
+}
+
 void ConstructNamed(Locale* self, const char* language, const char* country, const char* variant, const char* keywords,
                     const char* caller) {
     if (language || country || variant) {
         ConstructParts(self, language, country, variant, keywords, caller);
         return;
     }
-    Begin(Writable(self, caller), false);
-    InitDefault(self, caller);
+    ConstructDefault(self, caller);
 }
 
 constexpr std::array<std::pair<const char*, const char*>, 19> CacheIds{{
@@ -531,13 +552,11 @@ void Resolve(Locale* self, std::int32_t* status, TOperation operation, const cha
 extern "C" {
 
 void APS5_VABI _ZN6icu_686LocaleC2Ev_nid_postfix(Locale* self) {
-    Begin(Writable(self, __func__), false);
-    InitDefault(self, __func__);
+    ConstructDefault(self, __func__);
 }
 
 void APS5_VABI _ZN6icu_686LocaleC1Ev_nid_postfix(Locale* self) {
-    Begin(Writable(self, __func__), false);
-    InitDefault(self, __func__);
+    ConstructDefault(self, __func__);
 }
 
 void APS5_VABI _ZN6icu_686LocaleC2ENS0_11ELocaleTypeE_nid_postfix(Locale* self, std::int32_t) {
@@ -603,7 +622,14 @@ std::int8_t APS5_VABI _ZNK6icu_686LocaleeqERKS0__nid_postfix(const Locale* self,
 Locale* APS5_VABI _ZNK6icu_686Locale5cloneEv_nid_postfix(const Locale* self) {
     Readable(self, __func__);
     auto* copy = static_cast<Locale*>(uprv_malloc_nid_postfix(sizeof(Locale)));
-    if (copy) ConstructCopy(copy, self, __func__);
+    if (!copy) return nullptr;
+    try {
+        ConstructCopy(copy, self, __func__);
+    } catch (...) {
+        if (GuestWritable_nid_no_patch(copy, sizeof(Locale))) Destroy(copy, __func__);
+        uprv_free_nid_postfix(copy);
+        throw;
+    }
     return copy;
 }
 
