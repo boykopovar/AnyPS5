@@ -1,4 +1,5 @@
 #include "prx/libSceNKWebKit/include/LegacyExports.hpp"
+#include "prx/libc/include/General.hpp"
 
 #include <array>
 #include <bit>
@@ -8,7 +9,6 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
-#include <stdexcept>
 
 #ifdef _WIN32
 #include <windows.h>
@@ -71,7 +71,7 @@ static bool Throws(const WebCore::ScaleTransformOperation* self) {
     errno = 123;
     try {
         static_cast<void>(_ZNK7WebCore23ScaleTransformOperation1xEv(self));
-    } catch (const std::runtime_error&) {
+    } catch (const GuestFaultError&) {
         Require(errno == 123);
         return true;
     }

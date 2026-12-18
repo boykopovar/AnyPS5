@@ -43,10 +43,10 @@ double ReadFactor(const WebCore::ScaleTransformOperation* self, std::size_t offs
     const ErrnoGuard guard;
     const auto address = reinterpret_cast<std::uintptr_t>(self);
     if (!self || offset > (std::numeric_limits<std::uintptr_t>::max)() - address)
-        NotImplemented_nid_no_patch(function);
+        GuestFault_nid_no_patch(function);
     double value{};
     if (!GuestCopyIn_nid_no_patch(&value, reinterpret_cast<const void*>(address + offset), sizeof(value)))
-        NotImplemented_nid_no_patch(function);
+        GuestFault_nid_no_patch(function);
     return value;
 }
 
