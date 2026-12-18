@@ -42,6 +42,8 @@ namespace {
 using Slot = const void*;
 
 constexpr std::int32_t PermuteDepthLimit = 8;
+constexpr std::int32_t MaxEquivalentsDepth = 16;
+constexpr std::int32_t MaxEquivalentsWork = 16384;
 constexpr std::int32_t ResultLimit = 4096;
 
 constexpr std::int16_t IsBogus = 1;
@@ -72,7 +74,7 @@ public:
         errno = saved_.saved;
         if (!ok) throw std::invalid_argument(std::string(caller) + ": unwritable guest Hashtable");
     }
-    ~HostWriteScope() { saved_.saved = errno; }
+    ~HostWriteScope() = default;
     HostWriteScope(const HostWriteScope&) = delete;
     HostWriteScope& operator=(const HostWriteScope&) = delete;
 
@@ -151,17 +153,35 @@ void Store(void* address, const T& value, const char* caller) {
 
 template <typename T>
 std::vector<T> LoadArray(const T* address, std::size_t count, const char* caller) {
-    std::vector<T> result(count);
-    if (count == 0) return result;
+    if (count == 0) return {};
     if (count > std::numeric_limits<std::size_t>::max() / sizeof(T)) {
         throw std::invalid_argument(std::string(caller) + ": array size overflow");
     }
     const std::size_t bytes = count * sizeof(T);
     const ErrnoGuard savedErrno;
-    if (!ValidSpan(address, bytes) || !GuestCopyIn_nid_no_patch(result.data(), address, bytes)) {
+    if (!ValidSpan(address, bytes) || !GuestReadable_nid_no_patch(address, bytes)) {
+        throw std::invalid_argument(std::string(caller) + ": unreadable guest array");
+    }
+    std::vector<T> result(count);
+    if (!GuestCopyIn_nid_no_patch(result.data(), address, bytes)) {
         throw std::invalid_argument(std::string(caller) + ": unreadable guest array");
     }
     return result;
+}
+
+void RequireWritable(void* address, std::size_t bytes, const char* caller) {
+    const ErrnoGuard savedErrno;
+    if (!ValidSpan(address, bytes) || !GuestWritable_nid_no_patch(address, bytes)) {
+        throw std::invalid_argument(std::string(caller) + ": unwritable guest memory");
+    }
+}
+
+void RequireWritableSpan(void* address, std::size_t count, std::size_t elementBytes, const char* caller) {
+    if (count == 0) return;
+    if (count > std::numeric_limits<std::size_t>::max() / elementBytes) {
+        throw std::invalid_argument(std::string(caller) + ": array size overflow");
+    }
+    RequireWritable(address, count * elementBytes, caller);
 }
 
 template <typename T>
@@ -205,6 +225,16 @@ void SetField(GuestUnicodeString& str, std::size_t offset, T value) {
     std::memcpy(str.raw + offset, &value, sizeof(value));
 }
 
+void ValidateReleaseGuestUnicodeString(const GuestUnicodeString& str, const char* caller) {
+    const auto flags = Field<std::int16_t>(str, FlagsOffset);
+    if (!(flags & RefCounted)) return;
+    auto* array = Field<char16_t*>(str, ArrayOffset);
+    if (!array) return;
+    auto* refCount = reinterpret_cast<std::int32_t*>(array) - 1;
+    (void)Load<std::int32_t>(refCount, caller);
+    RequireWritable(refCount, sizeof(std::int32_t), caller);
+}
+
 void ReleaseGuestUnicodeString(GuestUnicodeString& str, const char* caller) {
     const auto flags = Field<std::int16_t>(str, FlagsOffset);
     if (!(flags & RefCounted)) return;
@@ -217,7 +247,9 @@ void ReleaseGuestUnicodeString(GuestUnicodeString& str, const char* caller) {
 }
 
 void DestroyGuestUnicodeString(void* self, const char* caller) {
+    const ErrnoGuard savedErrno;
     if (!self) return;
+    RequireWritable(self, sizeof(GuestUnicodeString), caller);
     auto str = Load<GuestUnicodeString>(self, caller);
     ReleaseGuestUnicodeString(str, caller);
     SetField<std::int16_t>(str, FlagsOffset, UsingStackBuffer);
@@ -367,14 +399,74 @@ bool EnsureNormalizers(GuestCanonicalIterator& iter, std::int32_t& status) {
     return true;
 }
 
+struct ExpansionBudget {
+    std::int32_t remaining = MaxEquivalentsWork;
+};
+
+struct GuestStringValueGuard {
+    GuestUnicodeString& str;
+    const char* caller;
+    bool active = true;
+    ~GuestStringValueGuard() {
+        if (!active) return;
+        try {
+            ReleaseGuestUnicodeString(str, caller);
+        } catch (...) {
+        }
+    }
+};
+
+struct ScopedGuestStringPtr {
+    GuestUnicodeString* ptr = nullptr;
+    ~ScopedGuestStringPtr() {
+        if (!ptr) return;
+        try {
+            _ZN6icu_6813UnicodeStringD0Ev_nid_postfix(ptr);
+        } catch (...) {
+        }
+    }
+    GuestUnicodeString* Release() {
+        auto* out = ptr;
+        ptr = nullptr;
+        return out;
+    }
+};
+
+struct ScopedGuestStringArray {
+    GuestUnicodeString* array = nullptr;
+    std::size_t count = 0;
+    ~ScopedGuestStringArray() {
+        if (!array) return;
+        try {
+            for (std::size_t i = 0; i < count; ++i) {
+                DestroyGuestUnicodeString(array + i, "CanonicalIterator");
+            }
+            uprv_free_nid_postfix(array);
+        } catch (...) {
+        }
+    }
+    GuestUnicodeString* Release() {
+        auto* out = array;
+        array = nullptr;
+        count = 0;
+        return out;
+    }
+};
+
 bool GetEquivalents2Internal(const char16_t* segment, std::int32_t segLen, const icu::Normalizer2* nfd,
                              const icu::Normalizer2Impl* nfcImpl, std::vector<icu::UnicodeString>& out,
-                             std::int32_t& status);
+                             std::int32_t& status, std::int32_t depth, ExpansionBudget& budget);
 
 bool ExtractInternal(UChar32 comp, const char16_t* segment, std::int32_t segLen, std::int32_t segmentPos,
                      const icu::Normalizer2* nfd, const icu::Normalizer2Impl* nfcImpl,
-                     std::vector<icu::UnicodeString>& out, std::int32_t& status) {
+                     std::vector<icu::UnicodeString>& out, std::int32_t& status, std::int32_t depth,
+                     ExpansionBudget& budget) {
     if (status > 0) return false;
+    if (depth > MaxEquivalentsDepth || budget.remaining <= 0) {
+        status = static_cast<std::int32_t>(U_UNSUPPORTED_ERROR);
+        return false;
+    }
+    --budget.remaining;
     UErrorCode uStatus = static_cast<UErrorCode>(status);
     icu::UnicodeString temp(comp);
     const std::int32_t inputLen = temp.length();
@@ -421,13 +513,19 @@ bool ExtractInternal(UChar32 comp, const char16_t* segment, std::int32_t segLen,
         return false;
     }
     if (trial.compare(segment + segmentPos, segLen - segmentPos) != 0) return false;
-    return GetEquivalents2Internal(temp.getBuffer() + inputLen, temp.length() - inputLen, nfd, nfcImpl, out, status);
+    return GetEquivalents2Internal(temp.getBuffer() + inputLen, temp.length() - inputLen, nfd, nfcImpl, out, status,
+                                   depth + 1, budget);
 }
 
 bool GetEquivalents2Internal(const char16_t* segment, std::int32_t segLen, const icu::Normalizer2* nfd,
                              const icu::Normalizer2Impl* nfcImpl, std::vector<icu::UnicodeString>& out,
-                             std::int32_t& status) {
+                             std::int32_t& status, std::int32_t depth, ExpansionBudget& budget) {
     if (status > 0) return false;
+    if (depth > MaxEquivalentsDepth || budget.remaining <= 0) {
+        status = static_cast<std::int32_t>(U_UNSUPPORTED_ERROR);
+        return false;
+    }
+    --budget.remaining;
     UErrorCode uStatus = static_cast<UErrorCode>(status);
     if (!nfcImpl->ensureCanonIterData(uStatus)) {
         status = static_cast<std::int32_t>(U_FAILURE(uStatus) ? uStatus : U_INTERNAL_PROGRAM_ERROR);
@@ -441,13 +539,23 @@ bool GetEquivalents2Internal(const char16_t* segment, std::int32_t segLen, const
     icu::UnicodeSet starts;
     UChar32 cp = 0;
     for (std::int32_t i = 0; i < segLen; i += U16_LENGTH(cp)) {
+        if (budget.remaining <= 0) {
+            status = static_cast<std::int32_t>(U_UNSUPPORTED_ERROR);
+            return false;
+        }
+        --budget.remaining;
         U16_GET(segment, 0, i, segLen, cp);
         if (!nfcImpl->getCanonStartSet(cp, starts)) continue;
         icu::UnicodeSetIterator iter(starts);
         while (iter.next()) {
+            if (budget.remaining <= 0) {
+                status = static_cast<std::int32_t>(U_UNSUPPORTED_ERROR);
+                return false;
+            }
+            --budget.remaining;
             const UChar32 cp2 = iter.getCodepoint();
             std::vector<icu::UnicodeString> remainder;
-            if (!ExtractInternal(cp2, segment, segLen, i, nfd, nfcImpl, remainder, status)) {
+            if (!ExtractInternal(cp2, segment, segLen, i, nfd, nfcImpl, remainder, status, depth + 1, budget)) {
                 if (status > 0) return false;
                 continue;
             }
@@ -505,7 +613,8 @@ std::vector<icu::UnicodeString> GetEquivalentsList(const icu::UnicodeString& seg
     status = static_cast<std::int32_t>(uStatus);
     if (status > 0) return {};
     std::vector<icu::UnicodeString> basic;
-    if (!GetEquivalents2Internal(uSeg, segLen, nfd, nfcImpl, basic, status)) return {};
+    ExpansionBudget budget;
+    if (!GetEquivalents2Internal(uSeg, segLen, nfd, nfcImpl, basic, status, 0, budget)) return {};
     std::vector<icu::UnicodeString> finalList;
     std::unordered_set<std::u16string> finalSeen;
     for (const auto& item : basic) {
@@ -539,13 +648,18 @@ void CleanPiecesInternal(GuestCanonicalIterator& iter, const char* caller) {
         if (iter.pieces_lengths != nullptr) {
             lengths = LoadArray(iter.pieces_lengths, count, caller);
         }
+        std::vector<std::vector<GuestUnicodeString>> elementsPerPiece(arrays.size());
         for (std::size_t i = 0; i < arrays.size(); ++i) {
             if (!arrays[i]) continue;
             const std::int32_t elemCount = i < lengths.size() && lengths[i] > 0 ? lengths[i] : 0;
             if (elemCount > 0) {
-                std::vector<GuestUnicodeString> elements = LoadArray(arrays[i], static_cast<std::size_t>(elemCount), caller);
-                for (auto& elem : elements) ReleaseGuestUnicodeString(elem, caller);
+                elementsPerPiece[i] = LoadArray(arrays[i], static_cast<std::size_t>(elemCount), caller);
+                for (const auto& elem : elementsPerPiece[i]) ValidateReleaseGuestUnicodeString(elem, caller);
             }
+        }
+        for (std::size_t i = 0; i < arrays.size(); ++i) {
+            if (!arrays[i]) continue;
+            for (auto& elem : elementsPerPiece[i]) ReleaseGuestUnicodeString(elem, caller);
             uprv_free_nid_postfix(arrays[i]);
         }
         uprv_free_nid_postfix(iter.pieces);
@@ -562,6 +676,22 @@ void CleanPiecesInternal(GuestCanonicalIterator& iter, const char* caller) {
         iter.current_length = 0;
     }
 }
+
+struct ScopedCanonicalIteratorState {
+    GuestCanonicalIterator& iter;
+    const char* caller;
+    bool releaseBuffer = true;
+    bool active = true;
+    ~ScopedCanonicalIteratorState() {
+        if (!active) return;
+        try {
+            CleanPiecesInternal(iter, caller);
+            ReleaseGuestUnicodeString(iter.source, caller);
+            if (releaseBuffer) ReleaseGuestUnicodeString(iter.buffer, caller);
+        } catch (...) {
+        }
+    }
+};
 
 GuestUnicodeString* AllocateGuestStringArray(const std::vector<icu::UnicodeString>& items, const char* caller) {
     if (items.empty()) return nullptr;
@@ -585,24 +715,61 @@ bool PopulateGuestHashtable(UHashtableObject* tableObj, const std::vector<icu::U
     if (!tableObj) throw std::invalid_argument(std::string(caller) + ": null Hashtable");
     UHashtable* hash = Load<UHashtable*>(tableObj, caller);
     if (!hash) throw std::invalid_argument(std::string(caller) + ": null UHashtable");
+    const HostWriteScope write(hash, sizeof(*hash), caller);
     const UHashtable header = Load<UHashtable>(hash, caller);
+    if (header.count < 0) throw std::invalid_argument(std::string(caller) + ": negative Hashtable count");
+    if (header.count > ResultLimit) {
+        status = static_cast<std::int32_t>(U_UNSUPPORTED_ERROR);
+        return false;
+    }
+    if (static_cast<std::int64_t>(header.count) + static_cast<std::int64_t>(entries.size()) > ResultLimit) {
+        ScopedGuestStringPtr probe{NewGuestUnicodeString(icu::UnicodeString(), caller)};
+        if (!probe.ptr) {
+            status = static_cast<std::int32_t>(U_MEMORY_ALLOCATION_ERROR);
+            return false;
+        }
+        std::int32_t projected = header.count;
+        for (const auto& entry : entries) {
+            GuestUnicodeString probeValue{};
+            InitEmptyGuestUnicodeString(probeValue);
+            GuestStringValueGuard probeGuard{probeValue, caller};
+            if (!AssignGuestUnicodeString(probeValue, entry, caller)) {
+                status = static_cast<std::int32_t>(U_MEMORY_ALLOCATION_ERROR);
+                return false;
+            }
+            DestroyGuestUnicodeString(probe.ptr, caller);
+            Store(probe.ptr, probeValue, caller);
+            probeGuard.active = false;
+            const UHashElement* found = uhash_find_nid_postfix(hash, probe.ptr);
+            const bool isNew = !found || Load<UHashElement>(found, caller).hashcode < 0;
+            if (isNew) {
+                ++projected;
+                if (projected > ResultLimit) {
+                    status = static_cast<std::int32_t>(U_UNSUPPORTED_ERROR);
+                    return false;
+                }
+            }
+        }
+    }
+    const bool hasKeyDeleter = header.keyDeleter != nullptr;
     const bool hasValueDeleter = header.valueDeleter != nullptr;
     for (const auto& entry : entries) {
-        GuestUnicodeString* key = NewGuestUnicodeString(entry, caller);
-        GuestUnicodeString* value = key ? NewGuestUnicodeString(entry, caller) : nullptr;
-        if (!key || !value) {
-            if (key) _ZN6icu_6813UnicodeStringD0Ev_nid_postfix(key);
+        ScopedGuestStringPtr key{NewGuestUnicodeString(entry, caller)};
+        ScopedGuestStringPtr value{key.ptr ? NewGuestUnicodeString(entry, caller) : nullptr};
+        if (!key.ptr || !value.ptr) {
             status = static_cast<std::int32_t>(U_MEMORY_ALLOCATION_ERROR);
             return false;
         }
         std::int32_t putStatus = status;
-        const HostWriteScope write(hash, sizeof(*hash), caller);
-        uhash_put_nid_postfix(hash, key, value, &putStatus);
+        uhash_put_nid_postfix(hash, key.ptr, value.ptr, &putStatus);
         if (putStatus > 0) {
-            if (!hasValueDeleter) _ZN6icu_6813UnicodeStringD0Ev_nid_postfix(value);
+            if (hasKeyDeleter) key.Release();
+            if (hasValueDeleter) value.Release();
             status = putStatus;
             return false;
         }
+        key.Release();
+        value.Release();
         status = putStatus;
     }
     return true;
@@ -718,13 +885,17 @@ void SetSourceInternal(GuestCanonicalIterator& iter, const icu::UnicodeString& n
 }
 
 void ConstructCanonicalIterator(void* self, const void* source, std::int32_t* status, const char* caller) {
+    const ErrnoGuard savedErrno;
     if (!self) throw std::invalid_argument(std::string(caller) + ": null CanonicalIterator");
     if (!status) throw std::invalid_argument(std::string(caller) + ": null UErrorCode");
+    RequireWritable(self, sizeof(GuestCanonicalIterator), caller);
+    RequireWritable(status, sizeof(std::int32_t), caller);
     std::int32_t err = Load<std::int32_t>(status, caller);
     GuestCanonicalIterator iter{};
     iter.vtable = CanonicalIteratorTable().slots;
     InitEmptyGuestUnicodeString(iter.source);
     InitEmptyGuestUnicodeString(iter.buffer);
+    ScopedCanonicalIteratorState guard{iter, caller, true};
     if (err <= 0) {
         UErrorCode uStatus = static_cast<UErrorCode>(err);
         iter.nfd = icu::Normalizer2::getNFDInstance(uStatus);
@@ -740,11 +911,16 @@ void ConstructCanonicalIterator(void* self, const void* source, std::int32_t* st
         Store(status, err, caller);
     }
     Store(self, iter, caller);
+    guard.active = false;
 }
 
 void DestroyCanonicalIterator(void* self, const char* caller) {
+    const ErrnoGuard savedErrno;
     if (!self) return;
+    RequireWritable(self, sizeof(GuestCanonicalIterator), caller);
     auto iter = Load<GuestCanonicalIterator>(self, caller);
+    ValidateReleaseGuestUnicodeString(iter.source, caller);
+    ValidateReleaseGuestUnicodeString(iter.buffer, caller);
     CleanPiecesInternal(iter, caller);
     ReleaseGuestUnicodeString(iter.source, caller);
     ReleaseGuestUnicodeString(iter.buffer, caller);
@@ -760,14 +936,17 @@ void DestroyCanonicalIterator(void* self, const char* caller) {
 extern "C" {
 
 void APS5_VABI _ZN6icu_6813UnicodeStringD2Ev_nid_postfix(void* self) {
+    const ErrnoGuard savedErrno;
     DestroyGuestUnicodeString(self, __func__);
 }
 
 void APS5_VABI _ZN6icu_6813UnicodeStringD1Ev_nid_postfix(void* self) {
+    const ErrnoGuard savedErrno;
     DestroyGuestUnicodeString(self, __func__);
 }
 
 void APS5_VABI _ZN6icu_6813UnicodeStringD0Ev_nid_postfix(void* self) {
+    const ErrnoGuard savedErrno;
     if (!self) return;
     DestroyGuestUnicodeString(self, __func__);
     uprv_free_nid_postfix(self);
@@ -775,48 +954,62 @@ void APS5_VABI _ZN6icu_6813UnicodeStringD0Ev_nid_postfix(void* self) {
 
 void APS5_VABI _ZN6icu_6817CanonicalIteratorC1ERKNS_13UnicodeStringER10UErrorCode_nid_postfix(void* self, const void* source,
                                                                                            std::int32_t* status) {
+    const ErrnoGuard savedErrno;
     ConstructCanonicalIterator(self, source, status, __func__);
 }
 
 void APS5_VABI _ZN6icu_6817CanonicalIteratorC2ERKNS_13UnicodeStringER10UErrorCode_nid_postfix(void* self, const void* source,
                                                                                            std::int32_t* status) {
+    const ErrnoGuard savedErrno;
     ConstructCanonicalIterator(self, source, status, __func__);
 }
 
 void APS5_VABI _ZN6icu_6817CanonicalIteratorD2Ev_nid_postfix(void* self) {
+    const ErrnoGuard savedErrno;
     DestroyCanonicalIterator(self, __func__);
 }
 
 void APS5_VABI _ZN6icu_6817CanonicalIteratorD1Ev_nid_postfix(void* self) {
+    const ErrnoGuard savedErrno;
     DestroyCanonicalIterator(self, __func__);
 }
 
 void APS5_VABI _ZN6icu_6817CanonicalIteratorD0Ev_nid_postfix(void* self) {
+    const ErrnoGuard savedErrno;
     if (!self) return;
     _ZN6icu_6817CanonicalIteratorD1Ev_nid_postfix(self);
     uprv_free_nid_postfix(self);
 }
 
 void* APS5_VABI _ZNK6icu_6817CanonicalIterator17getDynamicClassIDEv_nid_postfix(const void* self) {
+    const ErrnoGuard savedErrno;
     if (!self) throw std::invalid_argument(std::string(__func__) + ": null CanonicalIterator");
     (void)Load<const Slot*>(self, __func__);
     return _ZN6icu_6817CanonicalIterator16getStaticClassIDEv_nid_postfix();
 }
 
 void* APS5_VABI _ZN6icu_6817CanonicalIterator9getSourceEv_nid_postfix(void* output, void* self) {
+    const ErrnoGuard savedErrno;
     if (!output) throw std::invalid_argument(std::string(__func__) + ": null output UnicodeString");
     if (!self) throw std::invalid_argument(std::string(__func__) + ": null CanonicalIterator");
+    RequireWritable(output, sizeof(GuestUnicodeString), __func__);
     const auto iter = Load<GuestCanonicalIterator>(self, __func__);
     const icu::UnicodeString src = ReadGuestStringRaw(iter.source, __func__);
     GuestUnicodeString result{};
     InitEmptyGuestUnicodeString(result);
-    AssignGuestUnicodeString(result, src, __func__);
+    GuestStringValueGuard resultGuard{result, __func__};
+    if (!AssignGuestUnicodeString(result, src, __func__)) {
+        throw std::runtime_error(std::string(__func__) + ": memory allocation failed");
+    }
     Store(output, result, __func__);
+    resultGuard.active = false;
     return output;
 }
 
 void APS5_VABI _ZN6icu_6817CanonicalIterator5resetEv_nid_postfix(void* self) {
+    const ErrnoGuard savedErrno;
     if (!self) throw std::invalid_argument(std::string(__func__) + ": null CanonicalIterator");
+    RequireWritable(self, sizeof(GuestCanonicalIterator), __func__);
     auto iter = Load<GuestCanonicalIterator>(self, __func__);
     iter.done = 0;
     if (iter.current_length > 0 && iter.current != nullptr) {
@@ -827,9 +1020,13 @@ void APS5_VABI _ZN6icu_6817CanonicalIterator5resetEv_nid_postfix(void* self) {
 }
 
 void* APS5_VABI _ZN6icu_6817CanonicalIterator4nextEv_nid_postfix(void* output, void* self) {
+    const ErrnoGuard savedErrno;
     if (!output) throw std::invalid_argument(std::string(__func__) + ": null output UnicodeString");
     if (!self) throw std::invalid_argument(std::string(__func__) + ": null CanonicalIterator");
+    RequireWritable(output, sizeof(GuestUnicodeString), __func__);
+    RequireWritable(self, sizeof(GuestCanonicalIterator), __func__);
     auto iter = Load<GuestCanonicalIterator>(self, __func__);
+    ValidateReleaseGuestUnicodeString(iter.buffer, __func__);
     GuestUnicodeString ret{};
     InitEmptyGuestUnicodeString(ret);
     if (iter.done) {
@@ -839,53 +1036,86 @@ void* APS5_VABI _ZN6icu_6817CanonicalIterator4nextEv_nid_postfix(void* output, v
         Store(output, ret, __func__);
         return output;
     }
+    const bool hasAnyPieceState = iter.pieces != nullptr || iter.pieces_lengths != nullptr ||
+                                  iter.current != nullptr || iter.pieces_length != 0 || iter.current_length != 0;
+    std::vector<std::int32_t> currentArr;
     icu::UnicodeString combined;
-    if (iter.pieces_length > 0 && iter.pieces != nullptr && iter.current != nullptr && iter.pieces_lengths != nullptr) {
+    if (hasAnyPieceState) {
+        if (!iter.pieces || !iter.pieces_lengths || !iter.current || iter.pieces_length <= 0 ||
+            iter.pieces_length != iter.current_length) {
+            throw std::invalid_argument(std::string(__func__) + ": invalid CanonicalIterator piece state");
+        }
         const auto pieceCount = static_cast<std::size_t>(iter.pieces_length);
+        RequireWritableSpan(iter.current, pieceCount, sizeof(std::int32_t), __func__);
         const std::vector<GuestUnicodeString*> piecesArr = LoadArray(iter.pieces, pieceCount, __func__);
         const std::vector<std::int32_t> lengthsArr = LoadArray(iter.pieces_lengths, pieceCount, __func__);
-        std::vector<std::int32_t> currentArr = LoadArray(iter.current, static_cast<std::size_t>(iter.current_length), __func__);
+        currentArr = LoadArray(iter.current, pieceCount, __func__);
         for (std::size_t i = 0; i < pieceCount; ++i) {
             if (!piecesArr[i] || currentArr[i] < 0 || currentArr[i] >= lengthsArr[i]) {
                 throw std::invalid_argument(std::string(__func__) + ": invalid CanonicalIterator piece state");
             }
             combined.append(ReadGuestString(piecesArr[i] + currentArr[i], __func__));
+            if (combined.isBogus()) throw std::runtime_error(std::string(__func__) + ": memory allocation failed");
         }
-        for (std::int32_t i = iter.current_length - 1;; --i) {
-            if (i < 0) {
-                iter.done = 1;
-                break;
-            }
-            ++currentArr[static_cast<std::size_t>(i)];
-            if (currentArr[static_cast<std::size_t>(i)] < lengthsArr[static_cast<std::size_t>(i)]) break;
-            currentArr[static_cast<std::size_t>(i)] = 0;
+        for (std::size_t i = pieceCount; i > 0;) {
+            --i;
+            ++currentArr[i];
+            if (currentArr[i] < lengthsArr[i]) goto doneAdvance;
+            currentArr[i] = 0;
         }
-        StoreArray(iter.current, currentArr.data(), currentArr.size(), __func__);
+        iter.done = 1;
+    doneAdvance:;
     } else {
         iter.done = 1;
     }
-    AssignGuestUnicodeString(iter.buffer, combined, __func__);
-    AssignGuestUnicodeString(ret, combined, __func__);
+    GuestUnicodeString nextBuffer{};
+    InitEmptyGuestUnicodeString(nextBuffer);
+    GuestStringValueGuard retGuard{ret, __func__};
+    GuestStringValueGuard bufferGuard{nextBuffer, __func__};
+    if (!AssignGuestUnicodeString(ret, combined, __func__) ||
+        !AssignGuestUnicodeString(nextBuffer, combined, __func__)) {
+        throw std::runtime_error(std::string(__func__) + ": memory allocation failed");
+    }
+    if (hasAnyPieceState) StoreArray(iter.current, currentArr.data(), currentArr.size(), __func__);
+    ReleaseGuestUnicodeString(iter.buffer, __func__);
+    iter.buffer = nextBuffer;
+    bufferGuard.active = false;
     Store(self, iter, __func__);
     Store(output, ret, __func__);
+    retGuard.active = false;
     return output;
 }
 
 void APS5_VABI _ZN6icu_6817CanonicalIterator9setSourceERKNS_13UnicodeStringER10UErrorCode_nid_postfix(void* self, const void* newSource,
                                                                                                  std::int32_t* status) {
+    const ErrnoGuard savedErrno;
     if (!self) throw std::invalid_argument(std::string(__func__) + ": null CanonicalIterator");
     if (!status) throw std::invalid_argument(std::string(__func__) + ": null UErrorCode");
+    RequireWritable(self, sizeof(GuestCanonicalIterator), __func__);
+    RequireWritable(status, sizeof(std::int32_t), __func__);
     std::int32_t err = Load<std::int32_t>(status, __func__);
     if (err > 0) return;
-    auto iter = Load<GuestCanonicalIterator>(self, __func__);
+    auto oldIter = Load<GuestCanonicalIterator>(self, __func__);
     const icu::UnicodeString src = ReadGuestString(newSource, __func__);
-    SetSourceInternal(iter, src, err, __func__);
-    Store(self, iter, __func__);
+    GuestCanonicalIterator nextIter{};
+    nextIter.vtable = oldIter.vtable;
+    InitEmptyGuestUnicodeString(nextIter.source);
+    nextIter.buffer = oldIter.buffer;
+    nextIter.nfd = oldIter.nfd;
+    nextIter.nfcImpl = oldIter.nfcImpl;
+    ScopedCanonicalIteratorState nextGuard{nextIter, __func__, false};
+    SetSourceInternal(nextIter, src, err, __func__);
     Store(status, err, __func__);
+    Store(self, nextIter, __func__);
+    nextGuard.active = false;
+    CleanPiecesInternal(oldIter, __func__);
+    ReleaseGuestUnicodeString(oldIter.source, __func__);
 }
 
 void APS5_VABI _ZN6icu_6817CanonicalIterator11cleanPiecesEv_nid_postfix(void* self) {
+    const ErrnoGuard savedErrno;
     if (!self) throw std::invalid_argument(std::string(__func__) + ": null CanonicalIterator");
+    RequireWritable(self, sizeof(GuestCanonicalIterator), __func__);
     auto iter = Load<GuestCanonicalIterator>(self, __func__);
     CleanPiecesInternal(iter, __func__);
     Store(self, iter, __func__);
@@ -893,11 +1123,15 @@ void APS5_VABI _ZN6icu_6817CanonicalIterator11cleanPiecesEv_nid_postfix(void* se
 
 void* APS5_VABI _ZN6icu_6817CanonicalIterator14getEquivalentsERKNS_13UnicodeStringERiR10UErrorCode_nid_postfix(
     void* self, const void* segment, std::int32_t* resultLength, std::int32_t* status) {
+    const ErrnoGuard savedErrno;
     if (!self) throw std::invalid_argument(std::string(__func__) + ": null CanonicalIterator");
     if (!status) throw std::invalid_argument(std::string(__func__) + ": null UErrorCode");
+    RequireWritable(status, sizeof(std::int32_t), __func__);
     std::int32_t err = Load<std::int32_t>(status, __func__);
     if (err > 0) return nullptr;
     if (!resultLength) throw std::invalid_argument(std::string(__func__) + ": null resultLength");
+    RequireWritable(resultLength, sizeof(std::int32_t), __func__);
+    RequireWritable(self, sizeof(GuestCanonicalIterator), __func__);
     auto iter = Load<GuestCanonicalIterator>(self, __func__);
     if (!EnsureNormalizers(iter, err)) {
         Store(status, err, __func__);
@@ -910,22 +1144,25 @@ void* APS5_VABI _ZN6icu_6817CanonicalIterator14getEquivalentsERKNS_13UnicodeStri
         Store(status, err, __func__);
         return nullptr;
     }
-    GuestUnicodeString* result = AllocateGuestStringArray(eq, __func__);
-    if (!result) {
+    ScopedGuestStringArray resultGuard{AllocateGuestStringArray(eq, __func__), eq.size()};
+    if (!resultGuard.array) {
         Store(status, static_cast<std::int32_t>(U_MEMORY_ALLOCATION_ERROR), __func__);
         return nullptr;
     }
     Store(resultLength, static_cast<std::int32_t>(eq.size()), __func__);
     Store(status, err, __func__);
-    return result;
+    return resultGuard.Release();
 }
 
 UHashtableObject* APS5_VABI _ZN6icu_6817CanonicalIterator15getEquivalents2EPNS_9HashtableEPKDsiR10UErrorCode_nid_postfix(
     void* self, UHashtableObject* fillinResult, const char16_t* segment, std::int32_t segLen, std::int32_t* status) {
+    const ErrnoGuard savedErrno;
     if (!self) throw std::invalid_argument(std::string(__func__) + ": null CanonicalIterator");
     if (!status) throw std::invalid_argument(std::string(__func__) + ": null UErrorCode");
+    RequireWritable(status, sizeof(std::int32_t), __func__);
     std::int32_t err = Load<std::int32_t>(status, __func__);
     if (err > 0) return nullptr;
+    RequireWritable(self, sizeof(GuestCanonicalIterator), __func__);
     auto iter = Load<GuestCanonicalIterator>(self, __func__);
     if (!EnsureNormalizers(iter, err)) {
         Store(status, err, __func__);
@@ -941,7 +1178,8 @@ UHashtableObject* APS5_VABI _ZN6icu_6817CanonicalIterator15getEquivalents2EPNS_9
         segCopy.assign(units.data(), units.size());
     }
     std::vector<icu::UnicodeString> out;
-    if (!GetEquivalents2Internal(segCopy.data(), segLen, iter.nfd, iter.nfcImpl, out, err)) {
+    ExpansionBudget budget;
+    if (!GetEquivalents2Internal(segCopy.data(), segLen, iter.nfd, iter.nfcImpl, out, err, 0, budget)) {
         Store(status, err, __func__);
         return nullptr;
     }
@@ -956,10 +1194,13 @@ UHashtableObject* APS5_VABI _ZN6icu_6817CanonicalIterator15getEquivalents2EPNS_9
 UHashtableObject* APS5_VABI _ZN6icu_6817CanonicalIterator7extractEPNS_9HashtableEiPKDsiiR10UErrorCode_nid_postfix(
     void* self, UHashtableObject* fillinResult, std::int32_t comp, const char16_t* segment, std::int32_t segLen,
     std::int32_t segmentPos, std::int32_t* status) {
+    const ErrnoGuard savedErrno;
     if (!self) throw std::invalid_argument(std::string(__func__) + ": null CanonicalIterator");
     if (!status) throw std::invalid_argument(std::string(__func__) + ": null UErrorCode");
+    RequireWritable(status, sizeof(std::int32_t), __func__);
     std::int32_t err = Load<std::int32_t>(status, __func__);
     if (err > 0) return nullptr;
+    RequireWritable(self, sizeof(GuestCanonicalIterator), __func__);
     auto iter = Load<GuestCanonicalIterator>(self, __func__);
     if (!EnsureNormalizers(iter, err)) {
         Store(status, err, __func__);
@@ -976,7 +1217,8 @@ UHashtableObject* APS5_VABI _ZN6icu_6817CanonicalIterator7extractEPNS_9Hashtable
     }
     if (segmentPos < 0 || segmentPos > segLen) throw std::invalid_argument(std::string(__func__) + ": invalid segmentPos");
     std::vector<icu::UnicodeString> out;
-    if (!ExtractInternal(comp, segCopy.data(), segLen, segmentPos, iter.nfd, iter.nfcImpl, out, err)) {
+    ExpansionBudget budget;
+    if (!ExtractInternal(comp, segCopy.data(), segLen, segmentPos, iter.nfd, iter.nfcImpl, out, err, 0, budget)) {
         Store(status, err, __func__);
         return nullptr;
     }
@@ -990,7 +1232,9 @@ UHashtableObject* APS5_VABI _ZN6icu_6817CanonicalIterator7extractEPNS_9Hashtable
 
 void APS5_VABI _ZN6icu_6817CanonicalIterator7permuteERNS_13UnicodeStringEaPNS_9HashtableER10UErrorCode_nid_postfix(
     void* source, std::int8_t skipZeros, UHashtableObject* result, std::int32_t* status) {
+    const ErrnoGuard savedErrno;
     if (!status) throw std::invalid_argument(std::string(__func__) + ": null UErrorCode");
+    RequireWritable(status, sizeof(std::int32_t), __func__);
     std::int32_t err = Load<std::int32_t>(status, __func__);
     if (err > 0) return;
     const icu::UnicodeString src = ReadGuestString(source, __func__);

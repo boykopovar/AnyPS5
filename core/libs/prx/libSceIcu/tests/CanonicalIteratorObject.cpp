@@ -16,6 +16,9 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+#ifdef _WIN32
+#include <windows.h>
+#endif
 
 namespace {
 
@@ -48,14 +51,34 @@ void Expect(bool condition, const char* what) {
     std::abort();
 }
 
-template <typename Function>
-void ExpectThrow(Function function, const char* what) {
+template <typename Exception, typename Function>
+void ExpectThrowType(Function function, const char* what) {
     try {
         function();
-    } catch (const std::invalid_argument&) {
+    } catch (const Exception&) {
         return;
     }
     Expect(false, what);
+}
+
+template <typename Function>
+Function Exported(const char* name, Function linked) {
+#ifdef _WIN32
+    (void)linked;
+    const auto resolved = reinterpret_cast<Function>(GetProcAddress(GetModuleHandleA("libSceIcu.prx"), name));
+    Expect(resolved != nullptr, "resolved libSceIcu export");
+    return resolved;
+#else
+    (void)name;
+    return linked;
+#endif
+}
+
+#define Linked(symbol) Exported(#symbol, &symbol)
+
+template <typename Function>
+void ExpectThrow(Function function, const char* what) {
+    ExpectThrowType<std::invalid_argument>(function, what);
 }
 
 std::u16string DecodeGuestString(const GuestUnicodeStringStorage& storage, bool& isBogus) {
@@ -103,6 +126,7 @@ std::set<std::u16string> CollectHashtableStrings(const UHashtableObject* table) 
 
 std::set<std::u16string> DrainIterator(GuestCanonicalIteratorStorage& iter) {
     std::set<std::u16string> results;
+    bool sawBogus = false;
     for (int guard = 0; guard < 128; ++guard) {
         GuestUnicodeStringStorage nextOut{};
         void* sret = _ZN6icu_6817CanonicalIterator4nextEv_nid_postfix(&nextOut, &iter);
@@ -110,9 +134,13 @@ std::set<std::u16string> DrainIterator(GuestCanonicalIteratorStorage& iter) {
         bool bogus = false;
         const std::u16string value = DecodeGuestString(nextOut, bogus);
         DestroyGuestString(nextOut);
-        if (bogus) break;
+        if (bogus) {
+            sawBogus = true;
+            break;
+        }
         results.insert(value);
     }
+    Expect(sawBogus, "CanonicalIterator exhausted within 128 steps");
     return results;
 }
 
@@ -129,6 +157,21 @@ void* APS5_VABI CountingReallocate(const void*, void* ptr, std::size_t bytes) {
 }
 
 void APS5_VABI CountingFree(const void*, void* ptr) {
+    std::free(ptr);
+}
+
+void* APS5_VABI ErrnoAllocate(const void*, std::size_t bytes) {
+    errno = EACCES;
+    return std::malloc(bytes);
+}
+
+void* APS5_VABI ErrnoReallocate(const void*, void* ptr, std::size_t bytes) {
+    errno = EACCES;
+    return std::realloc(ptr, bytes);
+}
+
+void APS5_VABI ErrnoFree(const void*, void* ptr) {
+    errno = EACCES;
     std::free(ptr);
 }
 
@@ -195,25 +238,27 @@ int main() {
     const void* const* strVtable = nullptr;
     std::memcpy(&strVtable, longSrcOut.raw, sizeof(strVtable));
     Expect(strVtable != nullptr, "returned UnicodeString has non-null vtable");
-    Expect(strVtable[0] == reinterpret_cast<const void*>(&_ZN6icu_6813UnicodeStringD1Ev_nid_postfix), "vtable[0] is UnicodeString D1");
-    Expect(strVtable[1] == reinterpret_cast<const void*>(&_ZN6icu_6813UnicodeStringD0Ev_nid_postfix), "vtable[1] is UnicodeString D0");
-    Expect(strVtable[2] == reinterpret_cast<const void*>(&_ZNK6icu_6813UnicodeString17getDynamicClassIDEv_nid_postfix),
+    Expect(strVtable[0] == reinterpret_cast<const void*>(Linked(_ZN6icu_6813UnicodeStringD1Ev_nid_postfix)),
+           "vtable[0] is UnicodeString D1");
+    Expect(strVtable[1] == reinterpret_cast<const void*>(Linked(_ZN6icu_6813UnicodeStringD0Ev_nid_postfix)),
+           "vtable[1] is UnicodeString D0");
+    Expect(strVtable[2] == reinterpret_cast<const void*>(Linked(_ZNK6icu_6813UnicodeString17getDynamicClassIDEv_nid_postfix)),
            "vtable[2] is UnicodeString getDynamicClassID");
-    Expect(strVtable[3] == reinterpret_cast<const void*>(&_ZNK6icu_6813UnicodeString14extractBetweenEiiRS0__nid_postfix),
+    Expect(strVtable[3] == reinterpret_cast<const void*>(Linked(_ZNK6icu_6813UnicodeString14extractBetweenEiiRS0__nid_postfix)),
            "vtable[3] is UnicodeString extractBetween");
-    Expect(strVtable[4] == reinterpret_cast<const void*>(&_ZN6icu_6813UnicodeString20handleReplaceBetweenEiiRKS0__nid_postfix),
+    Expect(strVtable[4] == reinterpret_cast<const void*>(Linked(_ZN6icu_6813UnicodeString20handleReplaceBetweenEiiRKS0__nid_postfix)),
            "vtable[4] is UnicodeString handleReplaceBetween");
-    Expect(strVtable[5] == reinterpret_cast<const void*>(&_ZN6icu_6813UnicodeString4copyEiii_nid_postfix),
+    Expect(strVtable[5] == reinterpret_cast<const void*>(Linked(_ZN6icu_6813UnicodeString4copyEiii_nid_postfix)),
            "vtable[5] is UnicodeString copy");
-    Expect(strVtable[6] == reinterpret_cast<const void*>(&_ZNK6icu_6813UnicodeString11hasMetaDataEv_nid_postfix),
+    Expect(strVtable[6] == reinterpret_cast<const void*>(Linked(_ZNK6icu_6813UnicodeString11hasMetaDataEv_nid_postfix)),
            "vtable[6] is UnicodeString hasMetaData");
-    Expect(strVtable[7] == reinterpret_cast<const void*>(&_ZNK6icu_6813UnicodeString5cloneEv_nid_postfix),
+    Expect(strVtable[7] == reinterpret_cast<const void*>(Linked(_ZNK6icu_6813UnicodeString5cloneEv_nid_postfix)),
            "vtable[7] is UnicodeString clone");
-    Expect(strVtable[8] == reinterpret_cast<const void*>(&_ZNK6icu_6813UnicodeString9getLengthEv_nid_postfix),
+    Expect(strVtable[8] == reinterpret_cast<const void*>(Linked(_ZNK6icu_6813UnicodeString9getLengthEv_nid_postfix)),
            "vtable[8] is UnicodeString getLength");
-    Expect(strVtable[9] == reinterpret_cast<const void*>(&_ZNK6icu_6813UnicodeString9getCharAtEi_nid_postfix),
+    Expect(strVtable[9] == reinterpret_cast<const void*>(Linked(_ZNK6icu_6813UnicodeString9getCharAtEi_nid_postfix)),
            "vtable[9] is UnicodeString getCharAt");
-    Expect(strVtable[10] == reinterpret_cast<const void*>(&_ZNK6icu_6813UnicodeString11getChar32AtEi_nid_postfix),
+    Expect(strVtable[10] == reinterpret_cast<const void*>(Linked(_ZNK6icu_6813UnicodeString11getChar32AtEi_nid_postfix)),
            "vtable[10] is UnicodeString getChar32At");
     std::int16_t longFlags = 0;
     std::memcpy(&longFlags, longSrcOut.raw + FlagsOffset, sizeof(longFlags));
@@ -378,12 +423,145 @@ int main() {
     Expect(errno == ERANGE, "errno preserved on invalid pointer check");
     ExpectThrow([&] { _ZN6icu_6817CanonicalIteratorC1ERKNS_13UnicodeStringER10UErrorCode_nid_postfix(nullptr, &emptySrc, &status); },
                 "null self in C1");
-    ExpectThrow([&] { _ZN6icu_6817CanonicalIteratorC1ERKNS_13UnicodeStringER10UErrorCode_nid_postfix(&iter, &emptySrc, nullptr); },
+    GuestCanonicalIteratorStorage liveIter{};
+    _ZN6icu_6817CanonicalIteratorC1ERKNS_13UnicodeStringER10UErrorCode_nid_postfix(&liveIter, &emptySrc, &status);
+    Expect(status == Success, "construct liveIter for validation tests");
+    ExpectThrow([&] { _ZN6icu_6817CanonicalIteratorC1ERKNS_13UnicodeStringER10UErrorCode_nid_postfix(&liveIter, &emptySrc, nullptr); },
                 "null status in C1");
-    ExpectThrow([&] { _ZN6icu_6817CanonicalIterator9getSourceEv_nid_postfix(nullptr, &iter); }, "null output in getSource");
-    ExpectThrow([&] { _ZN6icu_6817CanonicalIterator4nextEv_nid_postfix(nullptr, &iter); }, "null output in next");
+    ExpectThrow([&] { _ZN6icu_6817CanonicalIterator9getSourceEv_nid_postfix(nullptr, &liveIter); }, "null output in getSource");
+    ExpectThrow([&] { _ZN6icu_6817CanonicalIterator4nextEv_nid_postfix(nullptr, &liveIter); }, "null output in next");
     ExpectThrow([&] { _ZN6icu_6817CanonicalIterator5resetEv_nid_postfix(nullptr); }, "null self in reset");
     ExpectThrow([&] { _ZN6icu_6817CanonicalIterator11cleanPiecesEv_nid_postfix(nullptr); }, "null self in cleanPieces");
+    ExpectThrow([&] {
+        _ZN6icu_6817CanonicalIterator14getEquivalentsERKNS_13UnicodeStringERiR10UErrorCode_nid_postfix(
+            &liveIter, &emptySrc, nullptr, &status);
+    }, "null resultLength in getEquivalents");
+    ExpectThrow([&] {
+        _ZN6icu_6817CanonicalIterator15getEquivalents2EPNS_9HashtableEPKDsiR10UErrorCode_nid_postfix(
+            &liveIter, nullptr, eqSeg, 2, &status);
+    }, "null fillinResult in getEquivalents2 when status is Success");
+
+    std::int32_t badCurrentLength = 0;
+    std::int32_t savedCurrentLength = 0;
+    std::memcpy(&savedCurrentLength, liveIter.raw + 112, sizeof(savedCurrentLength));
+    std::memcpy(liveIter.raw + 112, &badCurrentLength, sizeof(badCurrentLength));
+    GuestUnicodeStringStorage corruptedNextOut{};
+    ExpectThrow([&] { _ZN6icu_6817CanonicalIterator4nextEv_nid_postfix(&corruptedNextOut, &liveIter); },
+                "next rejects unequal pieces_length and current_length");
+    std::memcpy(liveIter.raw + 112, &savedCurrentLength, sizeof(savedCurrentLength));
+    _ZN6icu_6817CanonicalIteratorD1Ev_nid_postfix(&liveIter);
+
+    std::u16string deepAcutePairs;
+    for (int pair = 0; pair < 20; ++pair) deepAcutePairs += u"a\u0301";
+    UHashtableObject budgetTable{};
+    _ZN6icu_689HashtableC1ER10UErrorCode_nid_postfix(&budgetTable, &status);
+    Expect(status == Success, "budget Hashtable constructed");
+    _ZN6icu_689Hashtable15setValueDeleterEPFvPvE_nid_postfix(&budgetTable, &uprv_deleteUObject_nid_postfix);
+    GuestCanonicalIteratorStorage budgetIter{};
+    _ZN6icu_6817CanonicalIteratorC1ERKNS_13UnicodeStringER10UErrorCode_nid_postfix(&budgetIter, &emptySrc, &status);
+    Expect(status == Success, "budget CanonicalIterator constructed");
+    Expect(_ZN6icu_6817CanonicalIterator15getEquivalents2EPNS_9HashtableEPKDsiR10UErrorCode_nid_postfix(
+               &budgetIter, &budgetTable, deepAcutePairs.data(), static_cast<std::int32_t>(deepAcutePairs.size()), &status) == nullptr &&
+               status == UnsupportedError,
+           "getEquivalents2 stops deep recursive expansions with U_UNSUPPORTED_ERROR");
+    status = Success;
+    _ZN6icu_689Hashtable9removeAllEv_nid_postfix(&budgetTable);
+    std::u16string longAcuteRun = u"a" + std::u16string(20000, u'\u0301');
+    Expect(_ZN6icu_6817CanonicalIterator15getEquivalents2EPNS_9HashtableEPKDsiR10UErrorCode_nid_postfix(
+               &budgetIter, &budgetTable, longAcuteRun.data(), static_cast<std::int32_t>(longAcuteRun.size()), &status) == nullptr &&
+               status == UnsupportedError,
+           "getEquivalents2 bounds long combining-acute run with U_UNSUPPORTED_ERROR");
+    status = Success;
+    _ZN6icu_689Hashtable9removeAllEv_nid_postfix(&budgetTable);
+    Expect(_ZN6icu_6817CanonicalIterator7extractEPNS_9HashtableEiPKDsiiR10UErrorCode_nid_postfix(
+               &budgetIter, &budgetTable, U'\u00E1', deepAcutePairs.data(),
+               static_cast<std::int32_t>(deepAcutePairs.size()), 0, &status) == nullptr &&
+               status == UnsupportedError,
+           "extract stops deep recursive expansions with U_UNSUPPORTED_ERROR");
+    status = Success;
+    _ZN6icu_689Hashtable9removeAllEv_nid_postfix(&budgetTable);
+
+    const char16_t* seed6[] = {u"abcdef", u"ghijkl", u"mnopqr", u"stuvwx", u"012345"};
+    for (const char16_t* s : seed6) {
+        icu::UnicodeString seedStr(s);
+        _ZN6icu_6817CanonicalIterator7permuteERNS_13UnicodeStringEaPNS_9HashtableER10UErrorCode_nid_postfix(
+            &seedStr, 0, &budgetTable, &status);
+        Expect(status == Success, "seed 6-char permutations into Hashtable");
+    }
+    const char16_t* seed5[] = {u"6789A", u"BCDEF", u"GHIJK", u"LMNOP"};
+    for (const char16_t* s : seed5) {
+        icu::UnicodeString seedStr(s);
+        _ZN6icu_6817CanonicalIterator7permuteERNS_13UnicodeStringEaPNS_9HashtableER10UErrorCode_nid_postfix(
+            &seedStr, 0, &budgetTable, &status);
+        Expect(status == Success, "seed 5-char permutations into Hashtable");
+    }
+    for (char16_t ch = u'!'; ch <= u'/'; ++ch) {
+        icu::UnicodeString single(ch);
+        _ZN6icu_6817CanonicalIterator7permuteERNS_13UnicodeStringEaPNS_9HashtableER10UErrorCode_nid_postfix(
+            &single, 0, &budgetTable, &status);
+        Expect(status == Success, "seed single char into Hashtable");
+    }
+    Expect(_ZNK6icu_689Hashtable5countEv_nid_postfix(&budgetTable) == 4095, "limit Hashtable seeded with 4095 entries");
+    Expect(_ZN6icu_6817CanonicalIterator15getEquivalents2EPNS_9HashtableEPKDsiR10UErrorCode_nid_postfix(
+               &budgetIter, &budgetTable, eqSeg, 2, &status) == nullptr &&
+               status == UnsupportedError &&
+               _ZNK6icu_689Hashtable5countEv_nid_postfix(&budgetTable) == 4095,
+           "getEquivalents2 rejects new keys that would push Hashtable over 4096");
+    status = Success;
+    const icu::UnicodeString rm1(u"!");
+    const icu::UnicodeString rm2(u"\"");
+    _ZN6icu_689Hashtable6removeERKNS_13UnicodeStringE_nid_postfix(&budgetTable, &rm1);
+    _ZN6icu_689Hashtable6removeERKNS_13UnicodeStringE_nid_postfix(&budgetTable, &rm2);
+    Expect(_ZNK6icu_689Hashtable5countEv_nid_postfix(&budgetTable) == 4093, "removed two entries from Hashtable");
+    Expect(_ZN6icu_6817CanonicalIterator15getEquivalents2EPNS_9HashtableEPKDsiR10UErrorCode_nid_postfix(
+               &budgetIter, &budgetTable, eqSeg, 2, &status) == &budgetTable &&
+               status == Success &&
+               _ZNK6icu_689Hashtable5countEv_nid_postfix(&budgetTable) == 4096,
+           "getEquivalents2 succeeds at exact 4096 combined count");
+    Expect(_ZN6icu_6817CanonicalIterator15getEquivalents2EPNS_9HashtableEPKDsiR10UErrorCode_nid_postfix(
+               &budgetIter, &budgetTable, eqSeg, 2, &status) == &budgetTable &&
+               status == Success &&
+               _ZNK6icu_689Hashtable5countEv_nid_postfix(&budgetTable) == 4096,
+           "getEquivalents2 allows replacing existing keys at 4096 count");
+    const char16_t* newSeg = u"a\u0301";
+    Expect(_ZN6icu_6817CanonicalIterator15getEquivalents2EPNS_9HashtableEPKDsiR10UErrorCode_nid_postfix(
+               &budgetIter, &budgetTable, newSeg, 2, &status) == nullptr &&
+               status == UnsupportedError &&
+               _ZNK6icu_689Hashtable5countEv_nid_postfix(&budgetTable) == 4096,
+           "getEquivalents2 rejects new keys past 4096 while allowing existing replacements");
+    status = Success;
+    _ZN6icu_6817CanonicalIteratorD1Ev_nid_postfix(&budgetIter);
+    _ZN6icu_689HashtableD1Ev_nid_postfix(&budgetTable);
+
+    GuestCanonicalIteratorStorage nextOomIter{};
+    _ZN6icu_6817CanonicalIteratorC1ERKNS_13UnicodeStringER10UErrorCode_nid_postfix(&nextOomIter, &longSource, &status);
+    Expect(status == Success, "construct longSource CanonicalIterator for next() OOM test");
+    u_setMemoryFunctions_nid_postfix(nullptr, CountingAllocate, CountingReallocate, CountingFree, &status);
+    Expect(status == Success, "install allocator for next() OOM test");
+    RemainingAllocations = 0;
+    GuestUnicodeStringStorage nextOomOut{};
+    ExpectThrowType<std::runtime_error>([&] {
+        _ZN6icu_6817CanonicalIterator4nextEv_nid_postfix(&nextOomOut, &nextOomIter);
+    }, "next() throws runtime_error on OOM without advancing cursor");
+    RemainingAllocations = -1;
+    u_cleanup_nid_postfix();
+    Expect(DrainIterator(nextOomIter) == std::set<std::u16string>{
+               std::u16string(40, u'x') + u"\u00E9",
+               std::u16string(40, u'x') + u"e\u0301",
+               std::u16string(40, u'x') + u"e\u0341",
+           },
+           "next() retry after OOM yields all 3 equivalents without skipping");
+    _ZN6icu_6817CanonicalIteratorD1Ev_nid_postfix(&nextOomIter);
+
+    u_setMemoryFunctions_nid_postfix(nullptr, ErrnoAllocate, ErrnoReallocate, ErrnoFree, &status);
+    Expect(status == Success, "install errno-modifying allocator");
+    errno = EDOM;
+    GuestCanonicalIteratorStorage errnoEmptyIter{};
+    _ZN6icu_6817CanonicalIteratorC1ERKNS_13UnicodeStringER10UErrorCode_nid_postfix(&errnoEmptyIter, &emptySrc, &status);
+    Expect(status == Success && errno == EDOM, "C1 on empty source preserves errno when allocator sets errno");
+    _ZN6icu_6817CanonicalIteratorD1Ev_nid_postfix(&errnoEmptyIter);
+    Expect(errno == EDOM, "D1 preserves errno when allocator sets errno");
+    u_cleanup_nid_postfix();
 
     std::puts("canonical iterator object tests passed");
     return 0;
