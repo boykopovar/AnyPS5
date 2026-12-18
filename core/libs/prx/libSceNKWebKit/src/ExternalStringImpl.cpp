@@ -53,7 +53,11 @@ ExternalStringImplRef CreateExternalStringImpl(
     if (!free) throw std::invalid_argument("null WTF::Function reference");
     if (!free->callableWrapper) throw std::invalid_argument("null WTF::Function");
     if (!characters) throw std::invalid_argument("null WTF::ExternalStringImpl characters");
-    if (length > MaxStringLength) throw std::length_error("WTF::ExternalStringImpl exceeds maximum length");
+    const std::size_t unitSize = is8Bit ? 1U : 2U;
+    const std::size_t maxByteLength = std::numeric_limits<unsigned>::max() - sizeof(NKWebKit::WtfAbi::StringImpl);
+    if (length > MaxStringLength || std::size_t(length) > maxByteLength / unitSize) {
+        throw std::length_error("WTF::ExternalStringImpl exceeds maximum length");
+    }
     void* storage = NKWebKit::Allocate(sizeof(ExternalStringImpl));
     const unsigned hashAndFlags = (is8Bit ? Flag8BitBuffer : 0U) | BufferExternal;
     auto* impl = new (storage) ExternalStringImpl{

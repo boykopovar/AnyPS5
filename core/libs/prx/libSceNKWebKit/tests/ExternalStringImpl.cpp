@@ -274,10 +274,61 @@ void TestErrorCases() {
     });
     Require(freeFn.callableWrapper == &wrapper.base);
     RequireThrows<std::length_error>([&] {
+        _ZN3WTF18ExternalStringImpl6createEPKDsjONS_8FunctionIFvPS0_PvjEEE(buffer16, 0x7FFFFFF4U, &freeFn);
+    });
+    Require(freeFn.callableWrapper == &wrapper.base);
+    RequireThrows<std::length_error>([&] {
         _ZN3WTF18ExternalStringImpl6createEPKDsjONS_8FunctionIFvPS0_PvjEEE(buffer16, 0x80000000U, &freeFn);
     });
     Require(freeFn.callableWrapper == &wrapper.base);
     Require(events.empty());
+}
+
+void TestMaxLengthBoundaries() {
+    static const unsigned char buffer8[] = "x";
+    static const char16_t buffer16[] = u"x";
+
+    {
+        constexpr unsigned max8BitLength = 0x7FFFFFFFU;
+        std::vector<FreeEvent> events;
+        RecordingWrapper wrapper{{&s_vtable}, &events};
+        ExternalStringFreeFunction freeFn{&wrapper.base};
+        ExternalStringImpl* rawImpl = nullptr;
+        {
+            ExternalStringImplRef ref = _ZN3WTF18ExternalStringImpl6createEPKhjONS_8FunctionIFvPS0_PvjEEE(buffer8, max8BitLength, &freeFn);
+            rawImpl = ref.Get();
+            Require(rawImpl != nullptr);
+            Require(rawImpl->base.length == max8BitLength);
+            Require(_ZNK3WTF10StringImpl11sizeInBytesEv(&rawImpl->base) == sizeof(StringImpl) + std::size_t(max8BitLength));
+        }
+        Require(events.size() == 2U);
+        Require(events[0].kind == FreeEvent::Call);
+        Require(events[0].impl == rawImpl);
+        Require(events[0].buffer == buffer8);
+        Require(events[0].bufferSize == static_cast<unsigned>(sizeof(StringImpl) + std::size_t(max8BitLength)));
+        Require(events[1].kind == FreeEvent::DeletingDestructor);
+    }
+
+    {
+        constexpr unsigned max16BitLength = 0x7FFFFFF3U;
+        std::vector<FreeEvent> events;
+        RecordingWrapper wrapper{{&s_vtable}, &events};
+        ExternalStringFreeFunction freeFn{&wrapper.base};
+        ExternalStringImpl* rawImpl = nullptr;
+        {
+            ExternalStringImplRef ref = _ZN3WTF18ExternalStringImpl6createEPKDsjONS_8FunctionIFvPS0_PvjEEE(buffer16, max16BitLength, &freeFn);
+            rawImpl = ref.Get();
+            Require(rawImpl != nullptr);
+            Require(rawImpl->base.length == max16BitLength);
+            Require(_ZNK3WTF10StringImpl11sizeInBytesEv(&rawImpl->base) == sizeof(StringImpl) + std::size_t(max16BitLength) * 2U);
+        }
+        Require(events.size() == 2U);
+        Require(events[0].kind == FreeEvent::Call);
+        Require(events[0].impl == rawImpl);
+        Require(events[0].buffer == buffer16);
+        Require(events[0].bufferSize == static_cast<unsigned>(sizeof(StringImpl) + std::size_t(max16BitLength) * 2U));
+        Require(events[1].kind == FreeEvent::DeletingDestructor);
+    }
 }
 
 }  // namespace
@@ -288,5 +339,6 @@ int main() {
     TestEmptyNonNullBuffer();
     TestSharedSubstringLifetime();
     TestErrorCases();
+    TestMaxLengthBoundaries();
     return 0;
 }
