@@ -601,10 +601,10 @@ void CheckComparedWhenShared() {
     auto* second = static_cast<unsigned char*>(mappings.Reserve(nullptr, 2 * Bytes));
     Require(section && first && second, "cannot allocate compared sharing test memory");
     mappings.ForgetSection(section);
-    const auto collect = [&](unsigned char* address, std::size_t bytes) {
+    const auto collect = [&](unsigned char* address, std::size_t bytes, bool privateOnly = false) {
         std::array<void*, 32> pages{};
         std::size_t count = pages.size();
-        return mappings.Collect(reinterpret_cast<std::uintptr_t>(address), bytes, pages.data(), &count, true);
+        return mappings.Collect(reinterpret_cast<std::uintptr_t>(address), bytes, pages.data(), &count, true, Mappings::Collection::All, privateOnly);
     };
     const auto protection = [](unsigned char* address) {
         MEMORY_BASIC_INFORMATION info{};
@@ -613,10 +613,14 @@ void CheckComparedWhenShared() {
     };
     mappings.Map(first, 2 * Bytes, section, 0, PAGE_READWRITE, true, true);
     Require(protection(first).Type == MEM_PRIVATE, "the compared sharing test memory is not resident");
-    mappings.CompareWhenShared(reinterpret_cast<std::uintptr_t>(first), Bytes);
+    Require(mappings.CompareWhenUnshared(reinterpret_cast<std::uintptr_t>(first), Bytes), "a private page refuses the compare marker");
+    Require(collect(first, 2 * Bytes, true), "a private range refuses a private baseline");
     Require(collect(first, 2 * Bytes), "a resident page to be compared when shared stopped being collected");
     mappings.Map(second, 2 * Bytes, section, 0, PAGE_READWRITE, true, true);
     Require(protection(first).Type == MEM_MAPPED && protection(second).Type == MEM_MAPPED, "a second mapping kept the first resident");
+    Require(mappings.SharedViewsOverlap(reinterpret_cast<std::uintptr_t>(first), 2 * Bytes), "a range overlapping shared pages looks private");
+    Require(!mappings.CompareWhenUnshared(reinterpret_cast<std::uintptr_t>(first + Bytes), Bytes), "a shared page accepts a private compare marker");
+    Require(!collect(first + Bytes, Bytes, true), "an unrelated shared page accepts a private baseline");
     Require(!collect(first, Bytes) && !collect(second, Bytes), "a page to be compared when shared was collected once shared");
     Require(!collect(first, 2 * Bytes), "a collect over a page to be compared when shared succeeded once shared");
     Require(protection(first).Protect == PAGE_READWRITE && protection(second).Protect == PAGE_READWRITE, "a page to be compared when shared was armed once shared");
@@ -631,6 +635,32 @@ void CheckComparedWhenShared() {
         VirtualFree(reserved, 2 * Bytes, MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS);
         VirtualFree(reserved, 0, MEM_RELEASE);
     }
+    mappings.ForgetSection(section);
+    CloseHandle(section);
+}
+
+void CheckAliasInvalidatesPrivateCollection() {
+    auto& mappings = Mappings::Get();
+    HANDLE section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_EXECUTE_READWRITE | SEC_RESERVE, 0, Bytes, nullptr);
+    auto* first = static_cast<unsigned char*>(mappings.Reserve(nullptr, Bytes));
+    Require(section && first, "cannot allocate alias collection test memory");
+    mappings.ForgetSection(section);
+    mappings.Map(first, Bytes, section, 0, PAGE_READWRITE, true, true);
+    const auto address = reinterpret_cast<std::uintptr_t>(first);
+    Require(mappings.CompareWhenUnshared(address, Bytes), "a private page refuses the compare marker");
+    std::array<void*, 32> pages{};
+    std::size_t count = pages.size();
+    Require(mappings.Collect(address, Bytes, pages.data(), &count, false, Mappings::Collection::All, true), "a private range refuses a non-clearing collection");
+    auto* alias = static_cast<unsigned char*>(mappings.MapAlias(address, Bytes));
+    Require(alias != nullptr, "a resident page refuses a host alias");
+    count = pages.size();
+    Require(!mappings.Collect(address, Bytes, pages.data(), &count, true), "a clearing collect reused the private proof after alias creation");
+    alias[8] = 0x5a;
+    Require(first[8] == 0x5a, "a host alias store did not reach the guest mapping");
+    mappings.UnmapAlias(alias);
+    mappings.Reset(first, Bytes);
+    VirtualFree(first, Bytes, MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS);
+    VirtualFree(first, 0, MEM_RELEASE);
     mappings.ForgetSection(section);
     CloseHandle(section);
 }
@@ -1299,6 +1329,7 @@ int main(int argc, char** argv) {
         CheckReplacedResidentRunKeepsTheNewRun(false);
         CheckReplacedResidentRunKeepsTheNewRun(true);
         CheckComparedWhenShared();
+        CheckAliasInvalidatesPrivateCollection();
         CheckResidentOnlyComparedWhenShared();
         CheckComparedWhenSharedRemapped();
         CheckComparedPagesReportedOnce();
