@@ -15,6 +15,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <type_traits>
 #include <stdexcept>
 #include <string>
@@ -29,6 +30,7 @@
 
 #include "SceTypes.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestLocale.hpp"
 #include "prx/libc/include/GuestTime.hpp"
 #include "prx/libc/include/GuestTimeZoneName.hpp"
 #include "prx/libc/include/SonyCrt.hpp"
@@ -612,6 +614,28 @@ char* GuestZoneName(int index) {
 #endif
     return index == 1 && !daylightSaving ? unnamed : names[index];
 }
+}
+
+std::string GuestLocale::FormatTimeConversion(const GuestTm& time, const char* format, char conversion) {
+    std::optional<ZoneScope> zone;
+    if (conversion == 'z' || conversion == 'Z' ||
+        ((conversion == 'c' || conversion == 'x' || conversion == 'X') &&
+         &conversionFormats() != &cConversionFormats())) {
+        zone.emplace();
+        tzset_nid_postfix();
+    }
+
+    std::string text(64, '\0');
+    for (;;) {
+        FormatBuffer<char> buffer{text.data(), text.size()};
+        formatTime(buffer, format, time);
+        if (!buffer.full) {
+            text.resize(buffer.offset);
+            return text;
+        }
+        if (text.size() > text.max_size() / 2) throw std::length_error("time_put conversion exceeds string capacity");
+        text.resize(text.size() * 2);
+    }
 }
 
 extern "C" {
