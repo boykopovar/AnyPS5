@@ -124,7 +124,20 @@ int main() {
             }
             CheckState(socket, defaultMaximumSegment, DefaultKeepIdle, DefaultKeepInterval, DefaultKeepCount);
 
-            for (const int unsupported : {TcpNoPush, TcpNoOptions, TcpOption80, 0x7777, 0x7fffffff}) {
+            for (const auto [option, bit] : {std::array{TcpNoPush, 0x1000}, std::array{TcpNoOptions, 0x8}, std::array{TcpOption80, 0x10000}}) {
+                CheckOption(socket, option, 0);
+                Require(SetNet(socket, option, 7));
+                CheckOption(socket, option, bit);
+                Require(SetKernel(socket, option, 0));
+                CheckOption(socket, option, 0);
+                Require(SetKernel(socket, option, 1));
+                CheckOption(socket, option, bit);
+                CheckOption(other, option, 0);
+                Require(SetNet(socket, option, 0));
+                CheckOption(socket, option, 0);
+            }
+
+            for (const int unsupported : {0x7777, 0x7fffffff}) {
                 const int one = 1;
                 Require(NetFails(sceNetSetsockopt(socket, TcpLevel, unsupported, &one, sizeof(one)), NoProtocolOption));
                 Require(KernelFails(setsockopt_nid_postfix(socket, TcpLevel, unsupported, &one, sizeof(one)), NoProtocolOption) &&
