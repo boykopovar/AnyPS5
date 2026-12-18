@@ -1766,9 +1766,6 @@ int APS5_VABI _ZN7WebCore9FrameView24setScrollPinningBehaviorENS_21ScrollPinning
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI _ZNK7WebCore23ScaleTransformOperation1xEv() {
-    NotImplemented_nid_no_patch(__func__);
-}
 
 int APS5_VABI _ZN7WebCore15GraphicsContextC2EPNS_20PlatformContextCairoE() {
     NotImplemented_nid_no_patch(__func__);

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "SceTypes.hpp"
+#include "prx/libSceNKWebKit/include/ScaleTransformOperationAbi.hpp"
 
 #include <cstddef>
 
@@ -446,7 +447,7 @@ int APS5_VABI _ZN7WebCore14ResourceHandle6createEPNS_17NetworkingContextERKNS_15
 int APS5_VABI _ZN7WebCore14JSSourceBufferC2EPN3JSC9StructureERNS_17JSDOMGlobalObjectEON3WTF3RefINS_12SourceBufferENS6_13DumbPtrTraitsIS8_EEEE();
 int APS5_VABI _ZN7WebCore23ApplicationCacheStorage23calculateUsageForOriginEPKNS_14SecurityOriginERl();
 int APS5_VABI _ZN7WebCore9FrameView24setScrollPinningBehaviorENS_21ScrollPinningBehaviorE();
-int APS5_VABI _ZNK7WebCore23ScaleTransformOperation1xEv();
+double APS5_VABI _ZNK7WebCore23ScaleTransformOperation1xEv(const WebCore::ScaleTransformOperation* self);
 int APS5_VABI _ZN7WebCore15GraphicsContextC2EPNS_20PlatformContextCairoE();
 int APS5_VABI WKPageSetAdClickAttributionConversionURLForTesting();
 int APS5_VABI _ZN7WebCore9FrameView19scrollElementToRectERKNS_7ElementERKNS_7IntRectE();
