@@ -258,6 +258,10 @@ void Access(UText* text, std::int64_t index, std::int8_t forward, std::int8_t* r
 
 }
 
+UText* Icu::ShallowCloneText_nid_no_patch(UText* destination, const UText* source, std::int32_t* status) {
+    return ShallowClone(destination, source, status);
+}
+
 extern "C" {
 
 UText* APS5_VABI utext_setup_nid_postfix(UText* text, std::int32_t extraSpace, std::int32_t* status) {
