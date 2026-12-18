@@ -108,7 +108,7 @@ struct PipelineJournalHooks {
     std::function<bool(const ShaderRecompiler::RecompileResult& shader, bool pushConstants)> compute;
 };
 
-[[nodiscard]] std::uint64_t PipelineJournalDeviceFingerprint(const VkPhysicalDeviceProperties& properties);
+[[nodiscard]] std::uint64_t PipelineJournalDeviceFingerprint(const VkPhysicalDeviceProperties& properties, const ShaderRecompiler::SpirvTarget& target);
 [[nodiscard]] std::shared_ptr<PipelineJournalReplay> StartPipelineJournalReplay(const Context& context, std::uint64_t deviceFingerprint, PipelineJournalHooks hooks);
 
 }

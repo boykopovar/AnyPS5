@@ -323,6 +323,7 @@ struct SpirvEmitterState {
     std::unordered_set<const IrValue*> meshWindowBufferStores;
     std::unordered_set<const IrValue*> meshWindowBufferLoads;
     std::array<std::uint32_t, ImageBindingCount> imageVariables {};
+    std::uint32_t cubeImageVariable = 0;
     std::uint32_t samplerVariable = 0;
     std::vector<SpirvTableImageVariable> tableImageVariables;
     std::uint32_t tableSamplerVariable = 0;

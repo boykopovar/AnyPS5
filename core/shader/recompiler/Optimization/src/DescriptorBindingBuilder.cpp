@@ -222,8 +222,6 @@ DescriptorImageShape ImageShapeForResource(const ImageResource& image) {
         return DescriptorImageShape::Image3D;
     }
     if (info.spirvDimension == spv::Dim2D) {
-        // Cube images are declared and addressed as 2D arrays of faces (the backend converts
-        // cube coordinates to face layers), so they bind as 2D arrays.
         if (image.cube && info.arrayed == 0u) {
             fail("DescriptorBindingBuilder::Populate cube image resource is not arrayed");
         }
@@ -738,6 +736,7 @@ DescriptorBindingPlan DescriptorBindingBuilder::Prepare(const IrBindingLayout& l
                 physical.imageAtomic.push_back(image.atomic && NarrowImageAtomicBits(mode) == 0u);
                 physical.imageUnnormalized.push_back(unnormalized.images.at(resource));
                 physical.imageUnnormalizedBaseLevel.push_back(unnormalized.imagesAtBaseLevel.at(resource));
+                physical.imageCubeView.push_back(SamplesCubeView(mode));
                 physical.imageSamplers.push_back(0u);
                 physical.imageAtomic64.push_back(image.atomic64);
                 physical.imageOverwrites.push_back(image.overwrite);

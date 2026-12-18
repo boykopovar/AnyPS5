@@ -5,6 +5,7 @@
 #include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
 #include "prx/libc/include/HostThreadLocal.hpp"
 #include "ShaderCacheDirectory.hpp"
+#include "CacheKey.hpp"
 #include "ShaderDiskCache.hpp"
 #include <algorithm>
 #include <array>
@@ -1758,8 +1759,9 @@ void ReportPipelineJournal() {
                                          static_cast<unsigned long long>(totals.recordedGraphics), static_cast<unsigned long long>(totals.recordedCompute), static_cast<unsigned long long>(totals.recordedModules), static_cast<double>(totals.writtenBytes) / (1024.0 * 1024.0), static_cast<unsigned long long>(totals.writeFailures), static_cast<unsigned long long>(totals.evictedRecords), static_cast<double>(totals.evictedBytes) / (1024.0 * 1024.0));
 }
 
-std::uint64_t PipelineJournalDeviceFingerprint(const VkPhysicalDeviceProperties& properties) {
-    const std::array<std::uint32_t, 3> words{properties.vendorID, properties.deviceID, properties.driverVersion};
+std::uint64_t PipelineJournalDeviceFingerprint(const VkPhysicalDeviceProperties& properties, const ShaderRecompiler::SpirvTarget& target) {
+    const auto features = ShaderRecompiler::RecompileCacheKey::FeatureDigest(target);
+    const std::array<std::uint32_t, 7> words{properties.vendorID, properties.deviceID, properties.driverVersion, static_cast<std::uint32_t>(features[0]), static_cast<std::uint32_t>(features[0] >> 32u), static_cast<std::uint32_t>(features[1]), static_cast<std::uint32_t>(features[1] >> 32u)};
     return ShaderRecompiler::HashSpirvWords(words, 0x6a6f75726e616c01ull);
 }
 
