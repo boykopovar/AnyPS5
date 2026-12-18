@@ -219,6 +219,7 @@ void CheckDecoderRelease(void* context, std::uint32_t ajmi, std::uint32_t ajm) {
         Require(sceAudiodecDeleteDecoderEx(context, instance) == 0, "delete using selected service");
         Require(sceAjmInstanceDestroy(owner, instance) == static_cast<int>(0x80930003u), "backend released decoder");
         Require(sceAudiodecDeleteDecoderEx(context, instance) == static_cast<int>(0x807f000fu), "map missing instance");
+        Require(sceAjmModuleUnregister(owner, codec) == 0, "unregister decoder codec");
     }
     for (std::uint32_t codec : {6u, 9u, 20u, 25u, 0x3ffffu}) {
         std::uint32_t onlyAjm[] = {0, ajm};
@@ -634,8 +635,8 @@ int main(int argc, char** argv) {
     Require(sceAudiodecUnregisterCodec(reference.data(), 3) == 0, "Unregister M4AAC on module context");
 
     std::memset(lock, 0, 16);
-    Require(sceAudiodecRegisterCodec(context, 1) == 0, "RegisterCodec succeeds");
-    Require(sceAudiodecUnregisterCodec(context, 1) == 0, "UnregisterCodec succeeds");
+    Require(sceAudiodecRegisterCodec(reference.data(), 1) == 0, "RegisterCodec succeeds");
+    Require(sceAudiodecUnregisterCodec(reference.data(), 1) == 0, "UnregisterCodec succeeds");
 
     CheckHostWriteGuards(reference);
 

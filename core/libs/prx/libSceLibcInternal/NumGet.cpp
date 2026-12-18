@@ -839,6 +839,42 @@ GuestLocale::InputIterator APS5_VABI CharNumGetPointer(const GuestLocale::Facet*
     return ToGuestIterator(inFirst);
 }
 
+GuestLocale::InputIterator APS5_VABI WcharNumGetPointer(const GuestLocale::Facet*, GuestLocale::InputIterator first, GuestLocale::InputIterator last, GuestLocale::IosBase* stream, std::int32_t* state, void** value) {
+    ValidateNumGetArgs(stream, state, value);
+    auto inFirst = FromGuestIterator<std::uint16_t>(first);
+    auto inLast = FromGuestIterator<std::uint16_t>(last);
+    GuestLocale::IosBase pointerStream = *stream;
+    pointerStream.flags = (pointerStream.flags & ~IosBaseField) | IosHex;
+    char digits[MaxIntDigits];
+    const auto parsed = ParseIntField(digits, inFirst, inLast, &pointerStream);
+    if (parsed.base < 0) {
+        *state = IosFailBit;
+        *value = nullptr;
+    } else {
+        char* end = nullptr;
+        int error = 0;
+        int& guestErrno = *__error_nid_postfix();
+        const int savedErrno = guestErrno;
+        const auto parsedValue = _Stoullx_nid_postfix(digits, &end, parsed.base, &error);
+        guestErrno = savedErrno;
+        if (end == digits || error != 0) {
+            *state = IosFailBit;
+            *value = nullptr;
+        } else {
+            const auto pointerValue = static_cast<std::uintptr_t>(parsedValue);
+            if (static_cast<unsigned long long>(pointerValue) != parsedValue) {
+                *state = IosFailBit;
+                *value = nullptr;
+            } else {
+                *value = reinterpret_cast<void*>(pointerValue);
+                if (parsed.badGrouping) *state = IosFailBit;
+            }
+        }
+    }
+    if (InputEnded(inFirst, inLast)) *state |= IosEofBit;
+    return ToGuestIterator(inFirst);
+}
+
 const GuestLocale::NumGetVtable g_charNumGetVtable{
     {DestroyNumGetFacet, DeleteNumGetFacet, RetainNumGetFacet, ReleaseNumGetFacet},
     CharNumGetBool,
@@ -966,6 +1002,11 @@ GuestLocale::InputIterator APS5_VABI sceLibcInternalWideNumGetPointer_nid_no_pat
     return NumGet(self).getPointer(self, first, last, stream, state, value);
 }
 APS5_EXPORT("zomvAQ5RFdA", sceLibcInternalWideNumGetPointer_nid_no_patch);
+
+GuestLocale::InputIterator APS5_VABI sceLibcInternalWideNumGetDoGetPointer_nid_no_patch(const GuestLocale::Facet* self, GuestLocale::InputIterator first, GuestLocale::InputIterator last, GuestLocale::IosBase* stream, std::int32_t* state, void** value) {
+    return WcharNumGetPointer(self, first, last, stream, state, value);
+}
+APS5_EXPORT("BNZq-mRvDS8", sceLibcInternalWideNumGetDoGetPointer_nid_no_patch);
 
 GuestLocale::InputIterator APS5_VABI _ZNKSt7num_getIcSt19istreambuf_iteratorIcSt11char_traitsIcEEE6do_getES3_S3_RSt8ios_baseRNSt5_IosbIiE8_IostateERd_nid_postfix(const GuestLocale::Facet*, GuestLocale::InputIterator first, GuestLocale::InputIterator last, GuestLocale::IosBase* stream, std::int32_t* state, double* value) {
     return DoGetFloat<char>(first, last, stream, state, value, _Stodx_nid_postfix);

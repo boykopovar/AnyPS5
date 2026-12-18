@@ -339,10 +339,16 @@ int APS5_VABI ProxyBioWrite(LibreSsl::Bio* proxy, const char* data, int size) {
     return written;
 }
 
+int APS5_VABI ProxyBioPuts(LibreSsl::Bio* proxy, const char* text) {
+    if (!proxy || !proxy->data) return -1;
+    return BIO_puts_nid_postfix(static_cast<BioWriteProxyState*>(proxy->data)->target, text);
+}
+
 class StrictWriteBio {
 public:
     explicit StrictWriteBio(LibreSsl::Bio* target) : state_{target, false} {
         method_.write = &ProxyBioWrite;
+        method_.puts = &ProxyBioPuts;
         bio_.method = &method_;
         bio_.initialized = 1;
         bio_.data = &state_;
@@ -773,7 +779,7 @@ bool PrintExtensions(LibreSsl::Bio* bio, const void* guestExtensions, std::uint6
         if (!WriteBytes(bio, ext.critical > 0 ? ": critical\n" : ": \n")) return false;
         const int extResult = X509V3_EXT_print_nid_postfix(proxy.Get(), &hostExt, certFlags, 16);
         if (proxy.WriteFailed()) return false;
-        if (extResult == 0 && (certFlags & (std::uint64_t{0xf} << 16)) == 0) {
+        if (extResult == 0) {
             if (!WriteIndent(bio, 16)) return false;
             if (!ASN1_STRING_print_nid_postfix(proxy.Get(), valPtr) || proxy.WriteFailed()) return false;
         }
