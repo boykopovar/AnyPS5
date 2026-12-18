@@ -1,5 +1,4 @@
 #pragma once
-#include "prx/libSceNKWebKit/include/LineIntersectionExports.hpp"
 #include "prx/libSceNKWebKit/include/AsyncFileStreamExports.hpp"
 #include "prx/libSceNKWebKit/include/BidiContextExports.hpp"
 #include "prx/libSceNKWebKit/include/CrossOriginPreflightExports.hpp"
@@ -8,6 +7,7 @@
 #include "prx/libSceNKWebKit/include/DOMCacheEngineExports.hpp"
 #include "prx/libSceNKWebKit/include/DoViCodecParameters.hpp"
 #include "prx/libSceNKWebKit/include/HitTestLocationExports.hpp"
+#include "prx/libSceNKWebKit/include/LineIntersectionExports.hpp"
 #include "prx/libSceNKWebKit/include/KeyedDecoderExports.hpp"
 #include "prx/libSceNKWebKit/include/LegacySecurityOriginTupleExports.hpp"
 #include "prx/libSceNKWebKit/include/LegacySQLiteFileSystemExports.hpp"
