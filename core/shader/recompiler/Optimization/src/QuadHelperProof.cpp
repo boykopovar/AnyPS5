@@ -13,6 +13,7 @@
 #include <string_view>
 #include <tuple>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -21,6 +22,7 @@ namespace {
 
 constexpr std::size_t StepLimit = 1u << 21u;
 constexpr std::size_t PathLimit = 1u << 14u;
+constexpr std::uint32_t DenseIdLimit = 8192u;
 constexpr int Absent = -1;
 constexpr int Console = 0;
 constexpr int Lowered = 1;
@@ -402,7 +404,8 @@ private:
     bool isRead(const IrValue* value) const {
         if (value == nullptr) return false;
         const auto id = value->Id();
-        return id < readBits.size() && readBits[id] != 0u;
+        if (id < DenseIdLimit) return id < readBits.size() && readBits[id] != 0u;
+        return readOverflow.contains(id);
     }
 
     void prepare() {
@@ -450,17 +453,24 @@ private:
         }
 
         std::uint32_t maxReadId = 0u;
+        bool hasDenseRead = false;
         readsInBlock.assign(blockCount, 0u);
         for (const IrValue* read : readSpan) {
-            if (read != nullptr && read->Id() > maxReadId) maxReadId = read->Id();
             if (read != nullptr) {
+                if (read->Id() < DenseIdLimit) {
+                    hasDenseRead = true;
+                    if (read->Id() > maxReadId) maxReadId = read->Id();
+                }
                 const auto bIdx = blockIndexOf(read->Parent());
                 if (bIdx != InvalidBlockIndex) readsInBlock[bIdx] = 1u;
             }
         }
-        readBits.assign(readSpan.empty() ? 0u : static_cast<std::size_t>(maxReadId) + 1u, 0u);
+        readBits.assign(hasDenseRead ? static_cast<std::size_t>(maxReadId) + 1u : 0u, 0u);
         for (const IrValue* read : readSpan) {
-            if (read != nullptr) readBits[read->Id()] = 1u;
+            if (read == nullptr) continue;
+            const auto id = read->Id();
+            if (id < readBits.size()) readBits[id] = 1u;
+            else readOverflow.insert(id);
         }
 
         entry = blocks.front();
@@ -582,15 +592,23 @@ private:
 
     int leaf(const IrValue* value) {
         const auto id = value->Id();
-        if (id < leafTokens.size() && leafTokens[id] != Absent) return leafTokens[id];
-        if (id >= leafTokens.size()) leafTokens.resize(static_cast<std::size_t>(id) + 1u, Absent);
+        if (id < DenseIdLimit) {
+            if (id < leafTokens.size() && leafTokens[id] != Absent) return leafTokens[id];
+        } else if (const auto found = leafOverflow.find(id); found != leafOverflow.end()) {
+            return found->second;
+        }
         const int token = static_cast<int>(nodes.size());
         Node node;
         node.kind = Kind::Leaf;
         node.type = value->Type();
         node.source = value;
         nodes.push_back(std::move(node));
-        leafTokens[id] = token;
+        if (id < DenseIdLimit) {
+            if (id >= leafTokens.size()) leafTokens.resize(static_cast<std::size_t>(id) + 1u, Absent);
+            leafTokens[id] = token;
+        } else {
+            leafOverflow.emplace(id, token);
+        }
         return token;
     }
 
@@ -651,7 +669,11 @@ private:
         const IrValue* value = raw->Resolve();
         if (value->HasImmediate()) return immediate(value);
         const auto vid = value->Id();
-        if (vid < prefix.size() && prefix[vid] != Absent) return prefix[vid];
+        if (vid < DenseIdLimit) {
+            if (vid < prefix.size() && prefix[vid] != Absent) return prefix[vid];
+        } else if (const auto found = prefixOverflow.find(vid); found != prefixOverflow.end()) {
+            return found->second;
+        }
         int result = Absent;
         if (Pure(value->Opcode()) && depth < 256u) {
             SmallArgs arguments;
@@ -662,8 +684,12 @@ private:
         } else {
             result = leaf(value);
         }
-        if (vid >= prefix.size()) prefix.resize(static_cast<std::size_t>(vid) + 1u, Absent);
-        prefix[vid] = result;
+        if (vid < DenseIdLimit) {
+            if (vid >= prefix.size()) prefix.resize(static_cast<std::size_t>(vid) + 1u, Absent);
+            prefix[vid] = result;
+        } else {
+            prefixOverflow.emplace(vid, result);
+        }
         name(result, value);
         return result;
     }
@@ -1055,7 +1081,6 @@ private:
         Visit visit;
         visit.helper = state.helper;
         FlatValueMap compacted;
-        compacted.slots.resize(state.values.slots.empty() ? 0u : std::max<std::size_t>(8u, state.values.slots.size()));
         for (const auto& slot : state.values.slots) {
             if (slot.key == nullptr) continue;
             const IrValue* value = slot.key;
@@ -1090,7 +1115,8 @@ private:
         return true;
     }
 
-    int compute(const State& state, const IrValue* inst, SmallArgs& arguments) {
+    int compute(const State& state, const IrValue* inst, const SmallArgs& rawArguments) {
+        SmallArgs arguments = rawArguments;
         for (int& argument : arguments) {
             if (nodes[argument].type != IrType::Bool || constantOf(argument)) continue;
             if (const auto truth = known(state, argument)) argument = boolean(*truth);
@@ -1392,6 +1418,7 @@ private:
     std::vector<IrBlock*> byId;
     std::unordered_map<std::uint32_t, IrBlock*> byIdOverflow;
     std::vector<std::uint8_t> readBits;
+    std::unordered_set<std::uint32_t> readOverflow;
     std::vector<std::uint8_t> readsInBlock;
     IrBlock* entry = nullptr;
     std::uint32_t entryIdx = 0u;
@@ -1405,7 +1432,9 @@ private:
     std::unordered_map<ConstKey, int, ConstKeyHash> internedConstants;
     std::unordered_map<OpKey, int, OpKeyHash> internedOps;
     std::vector<int> leafTokens;
+    std::unordered_map<std::uint32_t, int> leafOverflow;
     std::vector<int> prefix;
+    std::unordered_map<std::uint32_t, int> prefixOverflow;
     int falseToken = Absent;
     int trueToken = Absent;
 
