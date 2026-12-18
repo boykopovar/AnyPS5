@@ -377,6 +377,7 @@ namespace {
 using LibreSsl3::Private::AccessDescription;
 using LibreSsl3::Private::DistPoint;
 using LibreSsl3::Private::DistPointName;
+using LibreSsl3::Private::IssuingDistPoint;
 
 constexpr int Asn1Library = 13;
 constexpr int AnyFunction = 0xfff;
@@ -445,6 +446,7 @@ enum class Decoder {
     IpAddrBlocks,
     AuthorityInfoAccess,
     CrlDistPoints,
+    IssuingDistPoint,
     CertificatePolicies,
     AsIdentifiers,
     Null,
@@ -492,7 +494,7 @@ constexpr Method Methods[] = {
     {666, Decoder::NameConstraints},
     {747, Decoder::PolicyMappings},
     {748, Decoder::Integer},
-    {770, Decoder::Unsupported},
+    {770, Decoder::IssuingDistPoint},
     {771, Decoder::GeneralNames},
     {857, Decoder::CrlDistPoints},
     {1018, Decoder::PrecertSctList},
@@ -1412,6 +1414,7 @@ void FreeDistPointName(DistPointName* dpn) {
     if (!dpn) return;
     if (dpn->type == 0) GENERAL_NAMES_free_nid_postfix(dpn->name.fullname);
     else if (dpn->type == 1) FreeRelativeName(dpn->name.relativename);
+    X509_NAME_free_nid_no_patch(dpn->dpname);
     free_nid_postfix(dpn);
 }
 
@@ -1760,6 +1763,77 @@ void* NewCrlDistPoints(std::span<const unsigned char> value) {
         }
     }
     return points.release();
+}
+
+bool ReadImplicitBoolean(std::span<const unsigned char>& content, std::uint32_t tag, int& value) {
+    if (content.empty()) return true;
+    Header header;
+    switch (CheckTag(content, tag, ContextClass, true, header)) {
+    case TagCheck::Absent:
+        return true;
+    case TagCheck::Failed:
+        PutNestedErrors(2);
+        return false;
+    case TagCheck::Present:
+        break;
+    }
+    if (header.constructed) {
+        PutHeaderError(TypeNotPrimitive);
+        return false;
+    }
+    if (header.length != 1) {
+        PutHeaderError(BooleanIsWrongLength);
+        return false;
+    }
+    value = content.front();
+    content = content.subspan(1);
+    return true;
+}
+
+bool ReadImplicitBitString(std::span<const unsigned char>& content, std::uint32_t tag, Asn1String*& value) {
+    if (content.empty()) return true;
+    Header header;
+    switch (CheckTag(content, tag, ContextClass, true, header)) {
+    case TagCheck::Absent:
+        return true;
+    case TagCheck::Failed:
+        PutNestedErrors(2);
+        return false;
+    case TagCheck::Present:
+        break;
+    }
+    if (header.constructed) NotImplemented_nid_no_patch("ISSUING_DIST_POINT constructed onlysomereasons");
+    value = NewBitString(content.first(header.length));
+    if (!value) {
+        PutError(NestedAsn1Error);
+        return false;
+    }
+    content = content.subspan(header.length);
+    return true;
+}
+
+void* NewIssuingDistPoint(std::span<const unsigned char> value) {
+    std::span<const unsigned char> body;
+    if (!SequenceBody(value, false, "ISSUING_DIST_POINT indefinite length", body)) return nullptr;
+    auto* allocated = static_cast<IssuingDistPoint*>(calloc_nid_postfix(1, sizeof(IssuingDistPoint)));
+    if (!allocated) {
+        PutHeaderError(MallocFailure);
+        return nullptr;
+    }
+    std::unique_ptr<IssuingDistPoint, void (*)(void*)> point(allocated, LibreSsl3::Private::FreeIssuingDistPoint);
+    if (!body.empty() && EndsDefiniteContent(body)) return nullptr;
+    if (!body.empty() && !ReadDistPointField(body, point->distpoint)) return nullptr;
+    if (!ReadImplicitBoolean(body, 1, point->onlyuser)) return nullptr;
+    if (!ReadImplicitBoolean(body, 2, point->onlyCA)) return nullptr;
+    if (!ReadImplicitBitString(body, 3, point->onlysomereasons)) return nullptr;
+    if (!ReadImplicitBoolean(body, 4, point->indirectCRL)) return nullptr;
+    if (!ReadImplicitBoolean(body, 5, point->onlyattr)) return nullptr;
+    if (!body.empty()) {
+        if (EndsDefiniteContent(body)) return nullptr;
+        PutError(SequenceLengthMismatch);
+        return nullptr;
+    }
+    return point.release();
 }
 
 constexpr int NidIdQtCps = 164;
@@ -3568,6 +3642,8 @@ void* Decode(const LibreSsl3X509Extension& extension, Decoder decoder) {
         return NewAuthorityInfoAccess(value);
     case Decoder::CrlDistPoints:
         return NewCrlDistPoints(value);
+    case Decoder::IssuingDistPoint:
+        return NewIssuingDistPoint(value);
     case Decoder::CertificatePolicies:
         return NewCertificatePolicies(value);
     case Decoder::AsIdentifiers:
@@ -3586,6 +3662,14 @@ void* Decode(const LibreSsl3X509Extension& extension, Decoder decoder) {
     NotImplemented_nid_no_patch(__func__);
 }
 
+}
+
+void LibreSsl3::Private::FreeIssuingDistPoint(void* value) {
+    auto* point = static_cast<IssuingDistPoint*>(value);
+    if (!point) return;
+    FreeDistPointName(point->distpoint);
+    ASN1_OCTET_STRING_free_nid_postfix(point->onlysomereasons);
+    free_nid_postfix(point);
 }
 
 extern "C" void* APS5_VABI X509V3_EXT_d2i_nid_postfix(LibreSsl3X509Extension* extension) {

@@ -1101,6 +1101,9 @@ if(BUILD_TESTING)
         add_test(NAME conventions_alignment COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_check_conventions_alignment.py)
         set_tests_properties(conventions_alignment PROPERTIES TIMEOUT 20)
+        add_test(NAME conventions_heap_table COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_check_conventions_heap_table.py)
+        set_tests_properties(conventions_heap_table PROPERTIES TIMEOUT 20)
         add_test(NAME conventions_comment_masking COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_check_conventions_comment_masking.py)
         set_tests_properties(conventions_comment_masking PROPERTIES TIMEOUT 20)

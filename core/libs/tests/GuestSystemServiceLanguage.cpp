@@ -65,9 +65,11 @@ int main() {
         Require(value == -12345);
     }
     SetLanguage(nullptr);
-    Require(Language() == SYSTEM_SERVICE_PARAM_LANG_ENGLISH_US);
+    Require(Language() == SystemServiceHostLanguage());
     SetLanguage("");
-    Require(Language() == SYSTEM_SERVICE_PARAM_LANG_ENGLISH_US);
+    Require(Language() == SystemServiceHostLanguage());
+    SetLanguage("auto");
+    Require(Language() == SystemServiceHostLanguage());
     SetLanguage("21");
     Require(Language() == SYSTEM_SERVICE_PARAM_LANG_ARABIC);
     SetLanguage("0");
