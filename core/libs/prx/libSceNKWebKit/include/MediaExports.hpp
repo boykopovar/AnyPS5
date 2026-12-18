@@ -3,6 +3,7 @@
 #include "SceTypes.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceNKWebKit/src/MediaTypes.hpp"
+#include "prx/libSceNKWebKit/src/WtfJsonTypes.hpp"
 #include "prx/libSceNKWebKit/src/WtfStringAbi.hpp"
 #include <cstddef>
 #include <cstdint>
@@ -62,6 +63,8 @@ void* APS5_VABI _ZN7WebCore18PlatformTimeRangesnaEmPv(std::size_t size, void* pt
 void* APS5_VABI _ZN7WebCore18PlatformTimeRangesnwEm10NotNullTagPv(std::size_t size, WTF::NotNullTag, void* ptr);
 void* APS5_VABI _ZN7WebCore18PlatformTimeRangesnwEmPv(std::size_t size, void* ptr);
 WTF::MediaTime APS5_VABI _ZNK3WTF9MediaTime11toTimeScaleEjNS0_13RoundingFlagsE(const WTF::MediaTime* self, uint32_t scale, WTF::MediaTime::RoundingFlags flags);
+NKWebKit::JsonAbi::Ref<NKWebKit::JsonAbi::Object> APS5_VABI _ZNK3WTF9MediaTime12toJSONObjectEv(const WTF::MediaTime* self);
+NKWebKit::WtfAbi::String APS5_VABI _ZNK3WTF9MediaTime12toJSONStringEv(const WTF::MediaTime* self);
 bool APS5_VABI _ZNK3WTF9MediaTime12isIndefiniteEv(const WTF::MediaTime* self);
 bool APS5_VABI _ZNK3WTF9MediaTime14hasBeenRoundedEv(const WTF::MediaTime* self);
 bool APS5_VABI _ZNK3WTF9MediaTime14hasDoubleValueEv(const WTF::MediaTime* self);
