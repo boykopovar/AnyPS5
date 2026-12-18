@@ -256,6 +256,17 @@ The producer writes JSON even when it exits 1 for unexpected failures. The compa
 
 The comparison exits 1 if a test is newly unexpected, including when a failing test loses its known-failure exemption. It exits 0 when there are no newly unexpected tests and 2 for invalid or unreadable input. Use `sanitizer_report.py` to check for any unexpected failure in a single run.
 
+To keep a CI summary alongside the comparison input, request both formats in one run:
+
+```sh
+python tools/sanitizer_report.py current.xml --title "Current ASan" --json --summary summary.md > current.json
+```
+
+This example checks all failures without a known-failure list. The shell replaces `current.json` and the
+tool appends a Markdown section to `summary.md`. Use a fresh summary path for a standalone report.
+If the command exits 1, keep both files for diagnosis. In CI, make sure the artifact upload also runs
+after a failed step.
+
 Build configuration parameters:
 
 | Flag                                   | Value                                                              |
@@ -338,6 +349,21 @@ with this syntax checker.
 
 `tools/compile_database_inventory.py` reads a saved compilation database and prints JSON that groups its records by source directory and file, with the number of variants of each file. Each database entry counts as one variant, including identical commands.
 The JSON keeps each entry's `arguments` or `command` and its `output` field when present. It does not invoke a compiler or a build tool.
+
+To add compile timings, pass the saved Ninja log and the original directory where Ninja ran. For example,
+if Ninja ran in `/original/build` and the two files have since been copied to the current directory, run:
+
+```sh
+python tools/compile_database_inventory.py compile_commands.json --ninja-log .ninja_log --ninja-build-dir /original/build
+```
+
+Relative log outputs resolve from that directory. Relative compilation outputs resolve from each entry's
+`directory`. A matching record gets `ninja_duration_ms` from the last log entry for that output. Check
+`entries_without_output` under `ninja_timings` first. An entry without an explicit `output` gets no timing,
+even if its command contains `-o`. Such entries are excluded from `compile_outputs`, so matching all known
+outputs can still leave gaps. Compare `matched_compile_outputs` with `compile_outputs` for the remaining entries.
+`summed_compile_duration_ms` counts each matched output once. Parallel commands can overlap, so the sum
+can exceed the elapsed build time.
 
 ## Pinned frame replay comparisons
 

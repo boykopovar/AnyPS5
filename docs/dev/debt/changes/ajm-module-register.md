@@ -1,0 +1,5 @@
+# libSceAjm.native
+
+## change [sceAjmModuleRegister, sceAjmModuleUnregister]
+
+- [sceAjmModuleRegister, sceAjmModuleUnregister](../../../core/libs/prx/libSceAjm.native/src/Ajm.cpp) (libSceAjm.native) - the order of the checks when several apply is not measured, creating an instance of an unregistrable id throws (not 7 or 19, which libSceAc3Enc and libSceSrcUtl create unregistered), and Ajmi on a PS5 is not measured. On a PS5 (firmware 13.590.001) codecs are registered per context, and `sceAjmInstanceCreate` refuses an unregistered codec with `0x8093000A`. Ids 0 to 4, 12 to 14 and 22 to 24 can be registered; other ids return `0x80930005`. A second register returns `0x80930009`; unregistering an unregistered codec returns `0x8093000A`, one with a live instance `0x8093000D`. A bad context returns `0x80930002`. `sceAudiodecRegisterCodec` and `sceAudiodecUnregisterCodec` forward through Ajmi and refuse types 4, 6 and 10. Borderlands 4, Ghost of Tsushima, Forspoken, Metal Gear Solid 4, Crimson Desert, MXGP 26 and Super Meat Boy 3D call both
