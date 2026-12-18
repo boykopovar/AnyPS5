@@ -303,9 +303,9 @@ void CheckLineOrientation() {
     };
     constexpr LineCase cases[] = {
         {"de", ULOC_LAYOUT_RTL, U_ZERO_ERROR},
-        {"de_AT", ULOC_LAYOUT_RTL, U_USING_FALLBACK_WARNING},
+        {"de_ZZ", ULOC_LAYOUT_RTL, U_USING_FALLBACK_WARNING},
         {"en", ULOC_LAYOUT_BTT, U_ZERO_ERROR},
-        {"en_US", ULOC_LAYOUT_BTT, U_USING_FALLBACK_WARNING},
+        {"en_ZZ", ULOC_LAYOUT_BTT, U_USING_FALLBACK_WARNING},
         {"root", ULOC_LAYOUT_TTB, U_ZERO_ERROR},
         {"sr", ULOC_LAYOUT_UNKNOWN, U_INTERNAL_PROGRAM_ERROR},
     };
