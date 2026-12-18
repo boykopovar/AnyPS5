@@ -11842,10 +11842,6 @@ int APS5_VABI _ZN3WTF6String6numberEd() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI _ZN3WTF6String6numberEf() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI _ZN3WTF6Thread14changePriorityEi() {
     NotImplemented_nid_no_patch(__func__);
 }
