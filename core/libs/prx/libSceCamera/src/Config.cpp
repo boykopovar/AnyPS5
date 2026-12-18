@@ -1,4 +1,5 @@
 #include <cerrno>
+#include <cstddef>
 #include <cstdint>
 #include "prx/libc/include/General.hpp"
 #include "prx/libSceCamera/libSceCamera.hpp"
@@ -16,7 +17,8 @@ int CheckConfig(std::int32_t handle, const CameraConfig* config) {
     if (handle < 1 || !config) return SCE_CAMERA_ERROR_PARAM;
     std::uint32_t size = 0;
     const int savedErrno = errno;
-    if (!GuestCopyIn_nid_no_patch(&size, &config->sizeThis, sizeof(size)) || size != sizeof(CameraConfig)) {
+    const auto sizeField = reinterpret_cast<const std::uint8_t*>(config) + offsetof(CameraConfig, sizeThis);
+    if (!GuestCopyIn_nid_no_patch(&size, sizeField, sizeof(size)) || size != sizeof(CameraConfig)) {
         errno = savedErrno;
         return SCE_CAMERA_ERROR_PARAM;
     }
@@ -66,7 +68,8 @@ int APS5_VABI sceCameraGetDeviceConfigWithoutHandle(CameraConfig* config) {
     if (!config) return SCE_CAMERA_ERROR_PARAM;
     std::uint32_t size = 0;
     const int savedErrno = errno;
-    if (!GuestCopyIn_nid_no_patch(&size, &config->sizeThis, sizeof(size)) || size != sizeof(CameraConfig)) {
+    const auto sizeField = reinterpret_cast<const std::uint8_t*>(config) + offsetof(CameraConfig, sizeThis);
+    if (!GuestCopyIn_nid_no_patch(&size, sizeField, sizeof(size)) || size != sizeof(CameraConfig)) {
         errno = savedErrno;
         return SCE_CAMERA_ERROR_PARAM;
     }

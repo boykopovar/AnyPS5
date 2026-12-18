@@ -148,7 +148,7 @@ python3 tools/pad_timeline.py menu.json /tmp/anyps5-pad --repeat 3 --gap-ms 500
 
 Events start relative to when the application first observes the new command. Use button names from `pad_input.py`. Different buttons in one event are pressed together. An empty list or `["release"]` injects no buttons. Each name can appear only once, and `release` must appear alone. An event may also hold `left_stick` and `right_stick` positions as `[x, y]` from 0 to 255 (128 is centred). If an event specifies one stick, the other stays centred for that event. An event that specifies neither keeps both physical stick positions. For example, `{"at_ms":0,"hold_ms":400,"buttons":[],"left_stick":[255,128]}` pushes the left stick right and centres the right stick. Events must be ordered and non-overlapping, hold for 1–5000 ms, and finish within one hour. Each repetition advances by the last event's end time plus `--gap-ms` (200 ms by default). For example, if the first event starts at 100 ms and the last ends at 900 ms, a 200 ms gap places the next first event at 1200 ms. The expanded sequence must still end within one hour, contain at most 4096 events and fit in the 64 KiB the runtime reads. The helper validates the entire sequence before atomically replacing the command file.
 
-The runtime evaluates scheduled events at each controller read, including their automatic releases. A new pulse or timeline replaces the remaining sequence. Physical controller buttons still add to injected buttons. Existing commands at the application's first controller read are ignored. This schedules wall-time input: events can be missed while the application is not reading its controller, and it does not reproduce frame timing or game state. Use gaps and holds long enough for the title's input loop.
+The runtime evaluates scheduled events at each controller read, including their automatic releases. A new pulse or timeline replaces the remaining sequence. Physical controller buttons still add to injected buttons. Existing commands at the application's first controller read are ignored. This schedules wall-time input and does not reproduce frame timing or game state. `scePadRead` returns every press and release of the command file that happened since the application's previous `scePadRead` call as its own sample, oldest first, as the controller's sample buffer does, including changes of a pulse or timeline that a newer command replaced; when there are more changes than the call asks for, the oldest are dropped. If physical controller changes are also waiting, the read returns physical and injected changes together in time order, each sample holding the physical and injected input in effect at its time; changes that do not fit in the call stay buffered for the next `scePadRead`, which drops the oldest of them in the same way. When a system dialog or IME starts capturing input, injected changes still waiting from before the capture are returned as captured samples with no buttons, as the physical samples waiting then are discarded. `scePadReadState` and a title that reads one sample per call see only the state at the moment of the read, so events between their reads can be missed: use gaps and holds long enough for the title's input loop.
 
 ### Automated title runs
 
@@ -211,11 +211,11 @@ Here Z presses R2 on the first press and off on the second, and Q (bound to L1 b
 
 ## Turbo buttons
 
-A source written as `TURBO KEY:F` or `TURBO MOUSE:Right` pulses the pad button while the key or mouse button is held: on for the first half of each period, off for the second half. Each press starts the pulse again from its on half. The rate is set by `TurboRateHz`, a whole number from 1 to 30 pulses per second, 10 by default.
+A source written as `TURBO KEY:V` or `TURBO MOUSE:Right` pulses the pad button while the key or mouse button is held: on for the first half of each period, off for the second half. Each press starts the pulse again from its on half. The rate is set by `TurboRateHz`, a whole number from 1 to 30 pulses per second, 10 by default.
 
 ```ini
 TurboRateHz = 8
-Cross = TURBO KEY:F
+Cross = TURBO KEY:V
 ```
 
 `TURBO` works only with pad buttons such as `Cross` or `R2`. Other actions, the mouse wheel and `PAD:` sources are invalid lines. A turbo binding does not latch: it pulses only while its key is held, and it does not change the state of a button listed in `ToggleActions`. Losing focus stops every pulse.
@@ -228,11 +228,11 @@ While the `Shake` input is held (X by default), the controller reports its accel
 
 A file named `anyps5-input.<TITLEID>.ini` beside `anyps5-input.ini` (or beside the file `ANYPS5_INPUT_CONFIG` names) is read after it when the running title has that ID, for example `anyps5-input.PPSA00001.ini`. With `ANYPS5_INPUT_CONFIG` unset, you can use the profile beside the game executable without creating `anyps5-input.ini`. The profile has the same format and overrides only the actions, settings and SDL controller buttons it lists. Other titles don't read it. A title ID may contain letters, digits, `_` and `-`, and is at most 32 characters (`MaxTitleIdLength`). A longer ID, or one with other characters, selects no per-game file, and no message is logged for it. An invalid line in a profile reports the profile's file and line number.
 
-For example, a profile that gives one title a lower mouse sensitivity and Cross on F:
+For example, a profile that gives one title a lower mouse sensitivity and Cross on V:
 
 ```ini
 MouseSensitivity = 0.6
-Cross = KEY:F
+Cross = KEY:V
 ```
 
 ## Mouse as an analog stick

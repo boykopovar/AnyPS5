@@ -10,6 +10,7 @@ if(ANYPS5_USE_SYSTEM_DEPS)
     target_compile_definitions(libSceFreeTypeOl PRIVATE ANYPS5_FREETYPEOL_SYSTEM_DEPS)
 else()
     target_include_directories(libSceFreeTypeOl PRIVATE ${PROJECT_SOURCE_DIR}/3rdparty/freetype)
+    target_sources(libSceFreeTypeOl PRIVATE LegacyRenderers.cpp LegacyRaster5.c LegacySmoothRaster.c)
 endif()
 if(MINGW OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_link_options(libSceFreeTypeOl PRIVATE LINKER:--exclude-libs,ALL)
@@ -29,6 +30,17 @@ if(BUILD_TESTING)
         if(WIN32)
             set_tests_properties(guest_freetype_ol_modules PROPERTIES ENVIRONMENT_MODIFICATION
                 "PATH=path_list_prepend:${UNPATCHED_DIR};PATH=path_list_prepend:$<TARGET_FILE_DIR:guest_freetype_ol_modules_tests>;PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceFreeType>;PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceFreeTypeOl>")
+        endif()
+        add_test_executable(guest_freetype_ol_legacy_renderers_tests NO_RUNTIME_DLL_STAGING
+            ${LIBS_INCLUDE_DIR}/tests/GuestFreeTypeOlLegacyRenderers.cpp)
+        target_include_directories(guest_freetype_ol_legacy_renderers_tests PRIVATE ${LIBS_INCLUDE_DIR})
+        target_link_libraries(guest_freetype_ol_legacy_renderers_tests PRIVATE libSceFreeTypeOl libSceFreeType freetype libc)
+        configure_windows_unwind(guest_freetype_ol_legacy_renderers_tests)
+        add_test(NAME guest_freetype_ol_legacy_renderers COMMAND guest_freetype_ol_legacy_renderers_tests)
+        set_tests_properties(guest_freetype_ol_legacy_renderers PROPERTIES TIMEOUT 30)
+        if(WIN32)
+            set_tests_properties(guest_freetype_ol_legacy_renderers PROPERTIES ENVIRONMENT_MODIFICATION
+                "PATH=path_list_prepend:${UNPATCHED_DIR};PATH=path_list_prepend:$<TARGET_FILE_DIR:guest_freetype_ol_legacy_renderers_tests>;PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceFreeType>;PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceFreeTypeOl>")
         endif()
     endif()
     add_test_executable(guest_freetype_outline_border_tests NO_RUNTIME_DLL_STAGING
@@ -76,5 +88,30 @@ if(BUILD_TESTING AND NOT ANYPS5_USE_SYSTEM_DEPS)
     if(WIN32)
         set_tests_properties(guest_freetype_ol_charmap PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceFreeTypeOl>")
+    endif()
+endif()
+
+if(BUILD_TESTING)
+    add_test_executable(guest_freetype_ol_classic_kern_tests NO_RUNTIME_DLL_STAGING ${LIBS_INCLUDE_DIR}/tests/GuestFreeTypeOlClassicKern.cpp)
+    target_compile_definitions(guest_freetype_ol_classic_kern_tests PRIVATE ANYPS5_FREETYPE_BUNDLED=$<NOT:$<BOOL:${ANYPS5_USE_SYSTEM_DEPS}>>)
+    target_include_directories(guest_freetype_ol_classic_kern_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_freetype_ol_classic_kern_tests PRIVATE freetype ${CMAKE_DL_LIBS})
+    if(WIN32)
+        target_link_libraries(guest_freetype_ol_classic_kern_tests PRIVATE libc)
+    endif()
+    configure_windows_unwind(guest_freetype_ol_classic_kern_tests)
+    add_custom_target(guest_freetype_ol_classic_kern_libraries DEPENDS
+        libSceFreeTypeOl libSceFreeType ${PATCHED_DIR}/libSceFreeTypeOl.prx ${PATCHED_DIR}/libSceFreeType.prx ${PATCHED_DIR}/libkernel.prx ${LIBC_PATCHED})
+    add_dependencies(guest_freetype_ol_classic_kern_tests guest_freetype_ol_classic_kern_libraries)
+    add_test(NAME guest_freetype_ol_classic_kern COMMAND guest_freetype_ol_classic_kern_tests
+        $<TARGET_FILE:libSceFreeTypeOl> $<TARGET_FILE:libSceFreeType> raw)
+    add_test(NAME guest_freetype_ol_classic_kern_patched COMMAND guest_freetype_ol_classic_kern_tests
+        ${PATCHED_DIR}/libSceFreeTypeOl.prx ${PATCHED_DIR}/libSceFreeType.prx patched)
+    set_tests_properties(guest_freetype_ol_classic_kern guest_freetype_ol_classic_kern_patched PROPERTIES TIMEOUT 20)
+    if(WIN32)
+        set_tests_properties(guest_freetype_ol_classic_kern PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceFreeTypeOl>")
+        set_tests_properties(guest_freetype_ol_classic_kern_patched PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:${PATCHED_DIR}")
     endif()
 endif()

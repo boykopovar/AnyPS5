@@ -585,21 +585,19 @@ int KernelEqueuePrivate::TriggerEvent(uintptr_t ident, int16_t filter, void* tri
     if (it == m_events.end()) {
         return SCE_KERNEL_ERROR_ENOENT;
     }
-    if (it->enabled) {
-        const bool was = it->triggered;
-        if (it->filter.triggerFunc != nullptr) {
-            it->filter.triggerFunc(&*it, triggerData);
-        } else {
-            it->triggered = true;
-        }
-        if (it->pendingEvents.size() > KernelEqueuePrivate::kMaxPendingEvents) {
-            NoteDroppedPendingEvents(it->pendingEvents.size() - KernelEqueuePrivate::kMaxPendingEvents, *it);
-            it->pendingEvents.erase(it->pendingEvents.begin(), it->pendingEvents.begin() + static_cast<std::deque<KernelEvent>::difference_type>(it->pendingEvents.size() - KernelEqueuePrivate::kMaxPendingEvents));
-        }
-        if (!was && it->triggered) {
-            ++m_activations;
-            if (filter == EVFILT_USER) m_events.splice(m_events.end(), m_events, it);
-        }
+    const bool was = it->triggered;
+    if (it->filter.triggerFunc != nullptr) {
+        it->filter.triggerFunc(&*it, triggerData);
+    } else {
+        it->triggered = true;
+    }
+    if (it->pendingEvents.size() > KernelEqueuePrivate::kMaxPendingEvents) {
+        NoteDroppedPendingEvents(it->pendingEvents.size() - KernelEqueuePrivate::kMaxPendingEvents, *it);
+        it->pendingEvents.erase(it->pendingEvents.begin(), it->pendingEvents.begin() + static_cast<std::deque<KernelEvent>::difference_type>(it->pendingEvents.size() - KernelEqueuePrivate::kMaxPendingEvents));
+    }
+    if (!was && it->triggered && it->enabled) {
+        ++m_activations;
+        if (filter == EVFILT_USER) m_events.splice(m_events.end(), m_events, it);
     }
     m_cond.NotifyAll();
     WakePollers();
@@ -631,12 +629,18 @@ int KernelEqueuePrivate::EditEvent(uintptr_t ident, int16_t filter, const std::f
     }
     struct Activation {
         KernelEqueuePrivate& queue;
-        KernelEqueueEvent& event;
-        bool active;
+        std::list<KernelEqueueEvent>::iterator event;
+        bool wasEnabled;
+        bool wasTriggered;
         ~Activation() {
-            if (!active && event.enabled && event.triggered) ++queue.m_activations;
+            if (event->enabled && event->triggered && !(wasEnabled && wasTriggered)) {
+                ++queue.m_activations;
+                if (!wasEnabled && event->event.filter == EVFILT_USER) {
+                    queue.m_events.splice(queue.m_events.end(), queue.m_events, event);
+                }
+            }
         }
-    } activation{*this, *it, it->enabled && it->triggered};
+    } activation{*this, it, it->enabled, it->triggered};
     edit(*it);
     m_cond.NotifyAll();
     WakePollers();
@@ -1020,7 +1024,7 @@ static int AddDescriptorEvent(KernelEqueue eq, int fd, std::size_t size, void* u
 }
 
 int APS5_VABI sceKernelAddReadEvent(KernelEqueue eq, int fd, std::size_t size, void* udata) {
-    if (File::IsRandomDevice(fd)) return EqueuePin_nid_postfix(eq) ? SCE_KERNEL_ERROR_ENODEV : SCE_KERNEL_ERROR_EBADF;
+    if (File::IsRandomDevice(fd) || File::IsNullDevice(fd)) return EqueuePin_nid_postfix(eq) ? SCE_KERNEL_ERROR_ENODEV : SCE_KERNEL_ERROR_EBADF;
     if (IsKsemDescriptor_nid_no_patch(fd)) return EqueuePin_nid_postfix(eq) ? SCE_KERNEL_ERROR_EINVAL : SCE_KERNEL_ERROR_EBADF;
     return AddDescriptorEvent(eq, fd, size, udata, EVFILT_READ);
 }
@@ -1030,7 +1034,7 @@ int APS5_VABI sceKernelDeleteReadEvent(KernelEqueue eq, int fd) {
 }
 
 int APS5_VABI sceKernelAddWriteEvent(KernelEqueue eq, int fd, std::size_t size, void* udata) {
-    if (File::IsRandomDevice(fd)) return EqueuePin_nid_postfix(eq) ? SCE_KERNEL_ERROR_ENODEV : SCE_KERNEL_ERROR_EBADF;
+    if (File::IsRandomDevice(fd) || File::IsNullDevice(fd)) return EqueuePin_nid_postfix(eq) ? SCE_KERNEL_ERROR_ENODEV : SCE_KERNEL_ERROR_EBADF;
     if (IsKsemDescriptor_nid_no_patch(fd)) return EqueuePin_nid_postfix(eq) ? SCE_KERNEL_ERROR_EINVAL : SCE_KERNEL_ERROR_EBADF;
     return AddDescriptorEvent(eq, fd, size, udata, EVFILT_WRITE);
 }
