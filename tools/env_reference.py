@@ -479,6 +479,9 @@ def _computed_decl_anchor(prefixes=PREFIXES):
 
 _CONTROL_HEAD = re.compile(r'(?P<keyword>if|for|while|switch)\b(?:(?<=if)\s*constexpr\b)?\s*(?=\()')
 _DO_HEAD = re.compile(r'do\b')
+_LABEL = re.compile(r'[A-Za-z_]\w*\s*:(?!:)')
+_CASE_HEAD = re.compile(r'case\b')
+_ATTRIBUTE = re.compile(r'\[\[')
 _ELSE_HEAD = re.compile(r'\s*else\b')
 _WHILE_TAIL = re.compile(r'\s*while\b\s*(?=\()')
 
@@ -502,11 +505,33 @@ def _statement_end(code, at):
         return len(code)
     if code[at] == "{":
         return _closing(code, at)
+    if _ATTRIBUTE.match(code, at):
+        return _statement_end(code, _closing(code, at) + 1)
+    if _CASE_HEAD.match(code, at):
+        depth, ternaries, index = 0, 0, at
+        while index < len(code):
+            if code[index] in "([{":
+                depth += 1
+            elif code[index] in ")]}":
+                depth -= 1
+            elif depth == 0 and code.startswith("::", index):
+                index += 1
+            elif depth == 0 and code[index] == "?":
+                ternaries += 1
+            elif depth == 0 and code[index] == ":":
+                if ternaries == 0:
+                    return _statement_end(code, index + 1)
+                ternaries -= 1
+            index += 1
+        return len(code)
     head = _CONTROL_HEAD.match(code, at)
     if head:
         end = _statement_end(code, _closing(code, head.end()) + 1)
         other = _ELSE_HEAD.match(code, end + 1) if head.group("keyword") == "if" else None
         return _statement_end(code, other.end()) if other else end
+    label = _LABEL.match(code, at)
+    if label:
+        return _statement_end(code, label.end())
     head = _DO_HEAD.match(code, at)
     if head:
         end = _statement_end(code, head.end())
