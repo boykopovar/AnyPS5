@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <span>
 #include <string>
@@ -107,6 +108,7 @@ void NoteSpecializedFrontEndChange(bool reused);
 [[nodiscard]] bool RefreshSpecialized(std::span<const std::byte> key, std::span<const std::uint32_t> words, const SpirvContentHash& input);
 void Flush();
 void HoldWrites(bool held);
+void SetRefreshProbe(std::function<void(const std::filesystem::path&)> probe);
 void ReleaseMapped(const SharedSpirv& spirv) noexcept;
 void Shutdown();
 [[nodiscard]] unsigned Writers();
