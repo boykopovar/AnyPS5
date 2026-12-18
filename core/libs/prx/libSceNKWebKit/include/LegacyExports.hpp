@@ -1,6 +1,7 @@
 #pragma once
 
 #include "SceTypes.hpp"
+#include "prx/libSceNKWebKit/include/ScaleTransformOperationAbi.hpp"
 
 #include <cstddef>
 
@@ -1680,7 +1681,7 @@ int APS5_VABI _ZN7WebCore15createLiveRangeERKN3WTF8OptionalINS_11SimpleRangeEEE(
 int APS5_VABI _ZN7WebCore10MouseEvent14initMouseEventERKN3WTF10AtomStringEbbONS1_6RefPtrINS_11WindowProxyENS1_13DumbPtrTraitsIS6_EEEEiiiiibbbbsPNS_11EventTargetE();
 int APS5_VABI _ZNK7WebCore13MediaQuerySet9mediaTextEv();
 int APS5_VABI _ZN7WebCore17makeBoundaryPointERKNS_8PositionE();
-int APS5_VABI _ZNK7WebCore23ScaleTransformOperation1yEv();
+double APS5_VABI _ZNK7WebCore23ScaleTransformOperation1yEv(const WebCore::ScaleTransformOperation* self);
 int APS5_VABI _ZN7WebCore11DisplayList10StrokeRectC2ERKNS_9FloatRectEf();
 int APS5_VABI _ZN7WebCore18JSHTMLImageElement19getNamedConstructorERN3JSC2VMEPNS1_14JSGlobalObjectE();
 int APS5_VABI _ZN7WebCore11DisplayList8ClipPathD0Ev();
