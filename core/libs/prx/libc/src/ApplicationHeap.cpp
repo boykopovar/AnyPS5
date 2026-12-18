@@ -365,8 +365,10 @@ int ApplicationHeapStatsFast_nid_no_patch(void* stats) {
 
 std::size_t ApplicationHeapUsableSize_nid_no_patch(void* pointer) {
     UsableSize usableSize = nullptr;
-    if (const auto* api = publishedApi.load(std::memory_order_acquire); api != nullptr) {
-        if (heapKind.load(std::memory_order_relaxed) != 1) {
+    const auto* api = publishedApi.load(std::memory_order_acquire);
+    const int kind = api != nullptr ? heapKind.load(std::memory_order_acquire) : 0;
+    if (api != nullptr && kind != 0) {
+        if (kind != 1) {
             if ((*api)[9] == nullptr) throw std::runtime_error("malloc_usable_size: implemented only for an application allocator that provides it");
             std::memcpy(&usableSize, &(*api)[9], sizeof(usableSize));
         }
