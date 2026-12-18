@@ -1,8 +1,11 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libkernel/File/include/FileFlags.hpp"
+#include "prx/libkernel/KernelErrors.hpp"
 #include "SceTypes.hpp"
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -10,6 +13,7 @@
 #include <exception>
 #include <filesystem>
 #include <limits>
+#include <thread>
 #include <utility>
 #include <stdexcept>
 
@@ -50,6 +54,53 @@ void RequireSameOutcome(Wrapper wrapper, Callee callee, unsigned line, Args&&...
         callee_threw = true;
     }
     Require(wrapper_threw == callee_threw && (wrapper_threw || wrapper_result == callee_result), line);
+}
+
+struct DetachTarget {
+    std::atomic<bool> release{false};
+    std::atomic<bool> finished{false};
+};
+
+void* APS5_VABI WaitAndFinish(void* opaque) {
+    auto* target = static_cast<DetachTarget*>(opaque);
+    while (!target->release.load(std::memory_order_acquire)) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    target->finished.store(true, std::memory_order_release);
+    return opaque;
+}
+
+void CheckPthreadDetach() {
+    Require(sceCustomMusicPthreadDetach(nullptr) == SCE_KERNEL_ERROR_EINVAL, __LINE__);
+    Require(sceCustomMusicPthreadDetach(nullptr) == scePthreadDetach(nullptr), __LINE__);
+
+    const auto invalid_thread = reinterpret_cast<Pthread>(0x10);
+    Require(sceCustomMusicPthreadDetach(invalid_thread) == SCE_KERNEL_ERROR_ESRCH, __LINE__);
+    Require(sceCustomMusicPthreadDetach(invalid_thread) == scePthreadDetach(invalid_thread), __LINE__);
+
+    DetachTarget detached;
+    Pthread detached_thread = nullptr;
+    Require(scePthreadCreate(&detached_thread, nullptr, WaitAndFinish, &detached, "music-detach") == 0 && detached_thread != nullptr, __LINE__);
+    Require(sceCustomMusicPthreadDetach(detached_thread) == 0, __LINE__);
+    Require(sceCustomMusicPthreadDetach(detached_thread) == SCE_KERNEL_ERROR_EINVAL, __LINE__);
+    Require(scePthreadDetach(detached_thread) == SCE_KERNEL_ERROR_EINVAL, __LINE__);
+    Require(scePthreadJoin(detached_thread, nullptr) == SCE_KERNEL_ERROR_EINVAL, __LINE__);
+    detached.release.store(true, std::memory_order_release);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!detached.finished.load(std::memory_order_acquire)) {
+        Require(std::chrono::steady_clock::now() < deadline, __LINE__);
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+
+    DetachTarget joined;
+    joined.release.store(true, std::memory_order_release);
+    Pthread joined_thread = nullptr;
+    Require(scePthreadCreate(&joined_thread, nullptr, WaitAndFinish, &joined, "music-joined") == 0 && joined_thread != nullptr, __LINE__);
+    void* join_result = nullptr;
+    Require(scePthreadJoin(joined_thread, &join_result) == 0 && join_result == &joined, __LINE__);
+    Require(sceCustomMusicPthreadDetach(joined_thread) == SCE_KERNEL_ERROR_ESRCH, __LINE__);
+    Require(sceCustomMusicPthreadDetach(joined_thread) == scePthreadDetach(joined_thread), __LINE__);
 }
 
 }
@@ -417,5 +468,6 @@ int main() {
         Require(sceCustomMusicAudiodecDeleteDecoder(aacHandle) == 0, __LINE__);
         Require(sceAudiodecTermLibrary(codecM4aac) == 0, __LINE__);
     }
+    CheckPthreadDetach();
     return 0;
 }
