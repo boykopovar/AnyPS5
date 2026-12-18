@@ -226,6 +226,85 @@ static void CheckLegacyFetch() {
     Require(_Fetch_xor_8_nid_postfix(&wide, 0xffffffffffffffffull) == 0x8000000000000000ull && wide == 0x7fffffffffffffffull);
 }
 
+static void CheckSharedPtrSpinLock() {
+    std::uint64_t protectedValue = 0;
+    constexpr int Iterations = 25000;
+    std::thread threads[4];
+    for (auto& thread : threads) {
+        thread = std::thread([&] {
+            for (int i = 0; i < Iterations; ++i) {
+                _Lock_shared_ptr_spin_lock_nid_postfix();
+                ++protectedValue;
+                _Unlock_shared_ptr_spin_lock_nid_postfix();
+            }
+        });
+    }
+    for (auto& thread : threads) thread.join();
+    Require(protectedValue == 4 * Iterations);
+}
+
+static void CheckLargeAndOverlappingExchange() {
+    unsigned char lock = 0;
+    std::uint8_t first[512];
+    std::uint8_t second[512];
+    for (std::size_t i = 0; i < sizeof(first); ++i) {
+        first[i] = static_cast<std::uint8_t>(i & 0xffu);
+        second[i] = static_cast<std::uint8_t>((i ^ 0x5au) & 0xffu);
+    }
+    _Atomic_exchange_nid_postfix(&lock, sizeof(first), first, second, SeqCst);
+    Require(lock == 0);
+    for (std::size_t i = 0; i < sizeof(first); ++i) {
+        Require(first[i] == static_cast<std::uint8_t>((i ^ 0x5au) & 0xffu));
+        Require(second[i] == static_cast<std::uint8_t>(i & 0xffu));
+    }
+
+    std::uint8_t overlapSmall[16];
+    for (std::size_t i = 0; i < sizeof(overlapSmall); ++i) overlapSmall[i] = static_cast<std::uint8_t>(i + 1);
+    _Atomic_exchange_nid_postfix(&lock, 8, overlapSmall, overlapSmall + 3, SeqCst);
+    Require(lock == 0);
+    const std::uint8_t expectedSmall[16] = {4, 5, 6, 7, 8, 9, 10, 11, 3, 1, 2, 12, 13, 14, 15, 16};
+    Require(std::memcmp(overlapSmall, expectedSmall, sizeof(overlapSmall)) == 0);
+
+    std::uint8_t overlapLarge[600];
+    std::uint8_t overlapRef[600];
+    for (std::size_t i = 0; i < sizeof(overlapLarge); ++i) {
+        overlapLarge[i] = static_cast<std::uint8_t>((i * 7u + 3u) & 0xffu);
+        overlapRef[i] = overlapLarge[i];
+    }
+    _Atomic_exchange_nid_postfix(&lock, 400, overlapLarge, overlapLarge + 100, SeqCst);
+    Require(lock == 0);
+    for (std::size_t i = 0; i < 400; ++i) {
+        const auto byte = overlapRef[i];
+        overlapRef[i] = overlapRef[i + 100];
+        overlapRef[i + 100] = byte;
+    }
+    Require(std::memcmp(overlapLarge, overlapRef, sizeof(overlapLarge)) == 0);
+}
+
+static void CheckOrderingVisibility() {
+    std::uint64_t payload = 0;
+    std::uint64_t published = 0;
+    unsigned char flag = 1;
+    std::thread producer([&] {
+        payload = 0x1122334455667788ull;
+        _Atomic_store_8_nid_postfix(&published, 1, Release);
+        while (_Atomic_flag_test_and_set_nid_postfix(&flag, Acquire) != 0) {
+        }
+        payload = 0x99aabbccddeeff00ull;
+        _Atomic_flag_clear_nid_postfix(&flag, Release);
+    });
+    while (_Atomic_load_8_nid_postfix(&published, Acquire) == 0) {
+    }
+    Require(payload == 0x1122334455667788ull);
+    _Atomic_thread_fence_nid_postfix(Acquire);
+    _Atomic_flag_clear_nid_postfix(&flag, Release);
+    producer.join();
+    while (_Atomic_flag_test_and_set_nid_postfix(&flag, Acquire) != 0) {
+    }
+    Require(payload == 0x99aabbccddeeff00ull);
+    _Atomic_flag_clear_nid_postfix(&flag, Relaxed);
+}
+
 int main() {
     CheckRemainingTyped();
     CheckTyped();
@@ -235,5 +314,8 @@ int main() {
     CheckFlagsAndFences();
     CheckGeneric();
     CheckConcurrentGeneric();
+    CheckSharedPtrSpinLock();
+    CheckLargeAndOverlappingExchange();
+    CheckOrderingVisibility();
     return 0;
 }
