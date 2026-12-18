@@ -33,6 +33,16 @@ static bool FaultsAsNotImplemented(Function function, const char* name) {
     return false;
 }
 
+template <typename Function>
+static bool ThrowsOverflow(Function function) {
+    try {
+        function();
+    } catch (const std::overflow_error&) {
+        return true;
+    }
+    return false;
+}
+
 static unsigned char* MapPage() {
 #ifdef _WIN32
     void* page = VirtualAlloc(nullptr, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
@@ -95,12 +105,40 @@ int main() {
     _ZN3WTF17GregorianDateTimeC2EdNS_15LocalTimeOffsetE(&beforeEpochDayStart, -86400000.0, WTF::LocalTimeOffset{false, 60 * 60000});
     RequireDate(beforeEpochDayStart, 1969, 11, 364, 31, 3, 0, 0, 0, 60, 0);
 
+    WTF::GregorianDateTime maxEcma{};
+    _ZN3WTF17GregorianDateTimeC1EdNS_15LocalTimeOffsetE(&maxEcma, 8640000000000000.0, WTF::LocalTimeOffset{false, 0});
+    RequireDate(maxEcma, 275760, 8, 256, 13, 6, 0, 0, 0, 0, 0);
+
+    WTF::GregorianDateTime minEcma{};
+    _ZN3WTF17GregorianDateTimeC2EdNS_15LocalTimeOffsetE(&minEcma, -8640000000000000.0, WTF::LocalTimeOffset{false, 0});
+    RequireDate(minEcma, -271821, 3, 109, 20, 2, 0, 0, 0, 0, 0);
+
+    WTF::GregorianDateTime maxSupported{};
+    _ZN3WTF17GregorianDateTimeC1EdNS_15LocalTimeOffsetE(&maxSupported, 12684948019200000.0, WTF::LocalTimeOffset{false, 0});
+    RequireDate(maxSupported, 403940, 0, 1, 2, 2, 0, 0, 0, 0, 0);
+
+    WTF::GregorianDateTime minSupported{};
+    _ZN3WTF17GregorianDateTimeC2EdNS_15LocalTimeOffsetE(&minSupported, -12684948019200000.0, WTF::LocalTimeOffset{false, 0});
+    RequireDate(minSupported, -400000, 0, 0, 1, 6, 0, 0, 0, 0, 0);
+
     const double nan = std::numeric_limits<double>::quiet_NaN();
     const double inf = std::numeric_limits<double>::infinity();
     for (const double nonFinite : {nan, inf, -inf}) {
         WTF::GregorianDateTime invalid{};
         _ZN3WTF17GregorianDateTimeC1EdNS_15LocalTimeOffsetE(&invalid, nonFinite, WTF::LocalTimeOffset{true, -480 * 60000});
         RequireDate(invalid, 0, 0, 0, 0, 0, 0, 0, 0, -480, 1);
+    }
+
+    for (const double outOfRange : {1e20, -1e20, std::numeric_limits<double>::max(), std::numeric_limits<double>::lowest()}) {
+        WTF::GregorianDateTime untouched{};
+        untouched.m_year = 1234;
+        Require(ThrowsOverflow([&] {
+            _ZN3WTF17GregorianDateTimeC1EdNS_15LocalTimeOffsetE(&untouched, outOfRange, WTF::LocalTimeOffset{false, 0});
+        }));
+        Require(untouched.m_year == 1234);
+        Require(ThrowsOverflow([&] {
+            _ZN3WTF17GregorianDateTimeC2EdNS_15LocalTimeOffsetE(nullptr, outOfRange, WTF::LocalTimeOffset{false, 0});
+        }));
     }
 
     auto* unwritable = reinterpret_cast<WTF::GregorianDateTime*>(std::uintptr_t{0x10});
@@ -118,6 +156,9 @@ int main() {
     Require(FaultsAsNotImplemented([&] {
         _ZN3WTF17GregorianDateTimeC1EdNS_15LocalTimeOffsetE(readOnlyDate, 0.0, WTF::LocalTimeOffset{false, 0});
     }, "_ZN3WTF17GregorianDateTimeC1EdNS_15LocalTimeOffsetE"));
+    Require(FaultsAsNotImplemented([&] {
+        _ZN3WTF17GregorianDateTimeC2EdNS_15LocalTimeOffsetE(readOnlyDate, 0.0, WTF::LocalTimeOffset{false, 0});
+    }, "_ZN3WTF17GregorianDateTimeC2EdNS_15LocalTimeOffsetE"));
     for (std::size_t index = 0; index < sizeof(WTF::GregorianDateTime); ++index) {
         Require(readOnlyPage[index] == 0x5a);
     }

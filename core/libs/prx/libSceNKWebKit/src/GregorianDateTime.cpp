@@ -33,6 +33,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <stdexcept>
 #include <tuple>
 
 static_assert(sizeof(WTF::GregorianDateTime) == 40);
@@ -61,6 +62,8 @@ constexpr std::int64_t daysIn400Years = 4 * daysIn100Years + 1;
 constexpr std::int64_t days1970to2000 = 30 * 365 + 7;
 constexpr std::int32_t daysOffset = static_cast<std::int32_t>(1000 * daysIn400Years + 5 * daysIn400Years - days1970to2000);
 constexpr std::int32_t yearsOffset = 400000;
+constexpr double minSupportedMs = -static_cast<double>(daysOffset) * static_cast<double>(msPerDay);
+constexpr double maxSupportedMs = static_cast<double>(daysOffset) * static_cast<double>(msPerDay);
 
 constexpr std::int8_t daysInMonths[12] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
 constexpr int firstDayOfMonth[2][12] = {
@@ -140,13 +143,12 @@ std::tuple<std::int32_t, std::int32_t, std::int32_t> YearMonthDayFromDays(std::i
     return {year, month, day};
 }
 
-}  // namespace
-
-extern "C" {
-
-void APS5_VABI _ZN3WTF17GregorianDateTimeC1EdNS_15LocalTimeOffsetE(WTF::GregorianDateTime* self, double ms, WTF::LocalTimeOffset localTime) {
+void ConstructGregorianDateTime(WTF::GregorianDateTime* self, double ms, WTF::LocalTimeOffset localTime, const char* function, int line) {
     WTF::GregorianDateTime date{};
     if (std::isfinite(ms)) {
+        if (ms < minSupportedMs || ms > maxSupportedMs) {
+            throw std::overflow_error("WTF::GregorianDateTime: timestamp out of representable range");
+        }
         const auto timeClipped = static_cast<std::int64_t>(ms);
         const std::int32_t days = MsToDays(timeClipped);
         const std::int32_t timeInDayMS = TimeInDay(timeClipped, days);
@@ -165,11 +167,19 @@ void APS5_VABI _ZN3WTF17GregorianDateTimeC1EdNS_15LocalTimeOffsetE(WTF::Gregoria
     }
     date.m_isDST = localTime.isDST ? 1 : 0;
     date.m_utcOffsetInMinute = static_cast<int>(localTime.offset / msPerMinute);
-    if (!GuestCopyOut_nid_no_patch(self, &date, sizeof(date))) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    if (!GuestCopyOut_nid_no_patch(self, &date, sizeof(date))) NotImplementedAt_nid_no_patch(function, __FILE__, line);
+}
+
+}  // namespace
+
+extern "C" {
+
+void APS5_VABI _ZN3WTF17GregorianDateTimeC1EdNS_15LocalTimeOffsetE(WTF::GregorianDateTime* self, double ms, WTF::LocalTimeOffset localTime) {
+    ConstructGregorianDateTime(self, ms, localTime, __func__, __LINE__);
 }
 
 void APS5_VABI _ZN3WTF17GregorianDateTimeC2EdNS_15LocalTimeOffsetE(WTF::GregorianDateTime* self, double ms, WTF::LocalTimeOffset localTime) {
-    _ZN3WTF17GregorianDateTimeC1EdNS_15LocalTimeOffsetE(self, ms, localTime);
+    ConstructGregorianDateTime(self, ms, localTime, __func__, __LINE__);
 }
 
 }
