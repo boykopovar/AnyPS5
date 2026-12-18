@@ -54,6 +54,16 @@ struct AlignedRelease {
 };
 
 std::unique_ptr<std::uint8_t, AlignedRelease> storage;
+int hostWriteCalls = 0;
+
+void CountHostWrite(std::uintptr_t, std::size_t) {
+    ++hostWriteCalls;
+}
+
+void ClobberErrnoHostWrite(std::uintptr_t, std::size_t) {
+    ++hostWriteCalls;
+    errno = 99;
+}
 
 void check(bool condition, const char* message) {
     if (!condition) throw std::runtime_error(message);
@@ -130,19 +140,16 @@ void testRegistrationRejections() {
         constexpr std::size_t kArenaBytes = 0x10000;
         void* const readOnly = GuestArena::GuestArenaAllocate_nid_postfix(kArenaBytes, kArenaBytes);
         check(readOnly != nullptr, "allocating read-only registration memory failed");
-#ifdef _WIN32
-        const HANDLE section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_EXECUTE_READWRITE, 0, kArenaBytes, nullptr);
-        check(section != nullptr, "creating read-only registration section failed");
-        GuestArena::GuestArenaMap_nid_postfix(readOnly, kArenaBytes, section, 0, PAGE_READWRITE);
-        CloseHandle(section);
-#else
         GuestArena::GuestArenaCommit_nid_postfix(readOnly, kArenaBytes, 0x04, kArenaBytes);
-#endif
         std::memset(readOnly, 0x5a, kArenaBytes);
         GuestArena::GuestArenaSetProtection_nid_postfix(reinterpret_cast<std::uintptr_t>(readOnly), kArenaBytes, 0x02);
+        hostWriteCalls = 0;
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&CountHostWrite);
         errno = 71;
         expectFailure([&] { sceAgcSetAmmSemaphoreMemory(readOnly, blockBytes); });
         expectFailure([&] { sceAgcSetSemaphoreMemory(readOnly, blockBytes); });
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+        check(hostWriteCalls == 0, "a refused registration invoked host-write preparation");
         check(static_cast<const std::uint8_t*>(readOnly)[0] == 0x5a, "an unwritable registration changed memory");
         check(errno == 71, "an unwritable registration mutated errno");
         GuestArena::GuestArenaSetProtection_nid_postfix(reinterpret_cast<std::uintptr_t>(readOnly), kArenaBytes, 0x04);
@@ -156,7 +163,13 @@ void testRegistrationRejections() {
 void testRegistration() {
     std::fill(memory(), memory() + memoryBytes, std::uint8_t{0x77});
     const auto before = snapshot();
+    hostWriteCalls = 0;
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&ClobberErrnoHostWrite);
+    errno = 71;
     check(sceAgcSetAmmSemaphoreMemory(memory(), memoryBytes) == 0, "registering the AMM semaphore memory failed");
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+    check(hostWriteCalls == 1, "registration did not prepare its host write");
+    check(errno == 71, "registration mutated errno");
     check(std::all_of(memory(), memory() + memoryBytes, [](std::uint8_t byte) { return byte == 0; }), "registration did not clear the whole semaphore memory");
     check(std::equal(before.begin(), before.begin() + blockBytes, storage.get()), "registration wrote before the semaphore memory");
     check(std::equal(before.begin() + blockBytes + memoryBytes, before.end(), memory() + memoryBytes), "registration wrote past the semaphore memory");
