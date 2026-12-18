@@ -8,8 +8,12 @@
 #include <string>
 
 #ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
 #define NOMINMAX
+#endif
 #include <windows.h>
 #else
 #include <sys/mman.h>
@@ -130,7 +134,7 @@ void TestPrintfForwarding() {
     _ZN3WTF11PrintStream20printfVariableFormatEPKcz(out, " %u-%s", 7u, "ok");
 
     const char* dynamicFormat = " %ld/%c";
-    _ZN3WTF11PrintStream20printfVariableFormatEPKcz(out, dynamicFormat, -9L, 'Z');
+    _ZN3WTF11PrintStream20printfVariableFormatEPKcz(out, dynamicFormat, -9LL, 'Z');
 
     Require(log == "[plain][ val:42:3.50][ 7-ok][ -9/Z]");
 }

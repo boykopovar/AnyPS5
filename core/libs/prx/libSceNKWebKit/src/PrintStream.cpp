@@ -27,6 +27,8 @@
 
 #include "prx/libSceNKWebKit/include/PrintStreamExports.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
+#include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "SceTypes.hpp"
 
 #include <cstdarg>
