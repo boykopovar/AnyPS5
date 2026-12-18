@@ -196,15 +196,18 @@ Passes Recorded(AgcDriver::VulkanDevice& device, std::span<const Pass> passes, c
     return {after.passesBegun - before.passesBegun, after.passesContinued - before.passesContinued};
 }
 
-std::string Counted(AgcDriver::VulkanDevice& device, const Pass& pass) {
+std::string Counted(AgcDriver::VulkanDevice& device, const Pass& pass, bool enabled = true) {
     Stores.fill(0);
     const auto built = Build(device, pass, true);
+    built->state.countsSamples = enabled;
     device.WaitIdle();
-    const auto context = device.graphicsContext();
+    auto context = device.graphicsContext();
     const std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
     AgcDriver::Graphics::Recorder recorder(context);
     recorder.Activate();
+    context.recorder = &recorder;
     recorder.CountSamples();
+    if (!enabled) Require(!recorder.CountsDraw(false), "the recorder counts a draw that leaves the counter off");
     std::string refusal;
     try {
         AgcDriver::Graphics::Draw(context, built->state, built->draw, built->Shaders());
@@ -401,6 +404,9 @@ int main() {
         counting.stencil = always;
         const auto counted = Counted(*device, counting);
         Require(counted.find("while occlusion queries count samples") != std::string::npos, "the storing early-Z program under a quad mask drew while occlusion queries count samples" + (counted.empty() ? std::string() : ": " + counted));
+        const auto uncounted = Counted(*device, counting, false);
+        Require(uncounted.empty(), "the storing early-Z program under a quad mask was refused although its draw leaves the counter off: " + uncounted);
+        CheckStores([&](std::uint32_t x, std::uint32_t y) { return Covered(0x9, x, y) && inside(x, y); }, "the storing early-Z program under quad pixel mask 9 beside occlusion queries that do not count its draw");
         counting.shaderControl = 0u;
         const auto lateCounted = Counted(*device, counting);
         Require(lateCounted.empty(), "the storing late-Z program under a quad mask was refused while occlusion queries count samples: " + lateCounted);

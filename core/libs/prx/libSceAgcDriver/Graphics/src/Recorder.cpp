@@ -3323,9 +3323,13 @@ std::uint64_t Recorder::SamplesTotal() {
     return total;
 }
 
-void Recorder::NoteSampledDraw(VkCommandBuffer commands) {
+void Recorder::NoteSampledDraw(VkCommandBuffer commands, bool counted) {
     if (open == nullptr) return;
     if (segmentMode()) {
+        if (!counted) {
+            if (commands == open->commands && open->segmentActive) endSegment(*open);
+            return;
+        }
         if (countingSamples && commands == open->commands && !open->segmentActive) beginSegment(*open);
         return;
     }
