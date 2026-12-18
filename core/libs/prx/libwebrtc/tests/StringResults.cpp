@@ -489,6 +489,104 @@ void Unreachable() {
 
 }
 
+WebRtcCandidate MakeCandidate() {
+    WebRtcCandidate candidate;
+    std::memset(&candidate, 0x6B, sizeof(candidate));
+    SetString(candidate.id, "abcdefgh");
+    candidate.component = 1;
+    SetString(candidate.protocol, "udp");
+    SetString(candidate.relayProtocol, "");
+    candidate.address = Socket("", V4(192, 168, 1, 23), 54321, false);
+    candidate.priority = 4294967295u;
+    SetString(candidate.username, "ufrag");
+    SetString(candidate.password, "a-password-longer-than-fifteen");
+    candidate.type = 1;
+    SetString(candidate.networkName, "eth0");
+    candidate.networkType = 1;
+    candidate.underlyingTypeForVpn = 0;
+    candidate.generation = 4000000000u;
+    SetString(candidate.foundation, "1234");
+    candidate.relatedAddress = Socket("", V6({0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 7}), 9, false);
+    SetString(candidate.tcptype, "");
+    SetString(candidate.transportName, "audio");
+    candidate.networkId = 65535;
+    candidate.networkCost = 900;
+    SetString(candidate.url, "");
+    return candidate;
+}
+
+std::string CandidateText(const WebRtcCandidate& candidate, bool sensitive, std::size_t capacity, std::source_location location = std::source_location::current()) {
+    WebRtcGuestString result = Blank();
+    Require(_ZNK7cricket9Candidate16ToStringInternalB8__sce_v2Eb_nid_postfix(&result, &candidate, sensitive) == &result, location);
+    std::string text(WebRtcGuestStringData(result), result.size);
+    Require(result.reserved == 0, location);
+    Require(result.capacity == capacity, location);
+    Require(WebRtcGuestStringData(result)[text.size()] == '\0', location);
+    Release(result);
+    return text;
+}
+
+void TestCandidateToStringInternal() {
+    WebRtcCandidate candidate = MakeCandidate();
+    Require(CandidateText(candidate, false, 157) ==
+        "Cand[audio:1234:1:udp:4294967295:192.168.1.23:54321:srflx:[2001:db8::7]:9:ufrag:a-password-longer-than-fifteen:65535:900:4000000000]");
+    Require(CandidateText(candidate, true, 157) ==
+        "Cand[audio:1234:1:udp:4294967295:192.168.1.x:54321:srflx:[2001:db8:0:x:x:x:x:x]:9:ufrag:a-password-longer-than-fifteen:65535:900:4000000000]");
+
+    WebRtcCandidate named = candidate;
+    SetString(named.transportName, "");
+    SetString(named.foundation, "");
+    named.component = 2;
+    SetString(named.protocol, "tcp");
+    named.priority = 0;
+    named.address = Socket("host.local", V4(1, 2, 3, 4), 3478, false);
+    named.type = 3;
+    named.relatedAddress = named.address;
+    SetString(named.username, "");
+    SetString(named.password, "");
+    named.networkId = 0;
+    named.networkCost = 0;
+    named.generation = 0;
+    Require(CandidateText(named, true, 70) == "Cand[::2:tcp:0:host.local:3478:relay:host.local:3478:::0:0:0]");
+    named.type = 0;
+    named.relatedAddress = Socket("", Address(0, {}), 0, false);
+    Require(CandidateText(named, false, 47) == "Cand[::2:tcp:0:host.local:3478:host::0:::0:0:0]");
+    named.type = 2;
+    named.address = Socket("1.2.3.4", V4(1, 2, 3, 4), 1, true);
+    Require(CandidateText(named, true, 47) == "Cand[::2:tcp:0:1.2.3.x:1:prflx::0:::0:0:0]");
+    Require(CandidateText(named, false, 47) == "Cand[::2:tcp:0:1.2.3.4:1:prflx::0:::0:0:0]");
+
+    WebRtcGuestString result = Blank();
+    WebRtcCandidate badType = named;
+    badType.type = 4;
+    try {
+        _ZNK7cricket9Candidate16ToStringInternalB8__sce_v2Eb_nid_postfix(&result, &badType, false);
+        Require(false);
+    } catch (const std::invalid_argument&) {
+    }
+    WebRtcCandidate malformed = named;
+    malformed.username.size = 16;
+    try {
+        _ZNK7cricket9Candidate16ToStringInternalB8__sce_v2Eb_nid_postfix(&result, &malformed, false);
+        Require(false);
+    } catch (const std::invalid_argument&) {
+    }
+
+    GuardedPages pages;
+    WebRtcCandidate unreadable = named;
+    unreadable.password.size = 20;
+    unreadable.password.capacity = 31;
+    unreadable.password.pointer = reinterpret_cast<char*>(pages.Guard());
+    RequireFault([&] { _ZNK7cricket9Candidate16ToStringInternalB8__sce_v2Eb_nid_postfix(&result, &unreadable, false); });
+    RequireFault([&] { _ZNK7cricket9Candidate16ToStringInternalB8__sce_v2Eb_nid_postfix(&result, nullptr, false); });
+    RequireFault([&] { _ZNK7cricket9Candidate16ToStringInternalB8__sce_v2Eb_nid_postfix(&result, reinterpret_cast<WebRtcCandidate*>(pages.Guard()), true); });
+    RequireFault([&] { _ZNK7cricket9Candidate16ToStringInternalB8__sce_v2Eb_nid_postfix(reinterpret_cast<WebRtcGuestString*>(pages.ReadOnly()), &named, false); });
+    auto* tail = reinterpret_cast<WebRtcCandidate*>(pages.Guard() - offsetof(WebRtcCandidate, networkId));
+    pages.WriteReadOnly(pages.pageSize - offsetof(WebRtcCandidate, networkId), &named, offsetof(WebRtcCandidate, networkId));
+    RequireFault([&] { _ZNK7cricket9Candidate16ToStringInternalB8__sce_v2Eb_nid_postfix(&result, tail, false); });
+    Release(candidate.password);
+}
+
 int main(int argc, char** argv) {
     const std::array<void*, 10> api {
         reinterpret_cast<void*>(&TestAllocate), reinterpret_cast<void*>(&TestFree),
@@ -511,6 +609,7 @@ int main(int argc, char** argv) {
     TestNetworkToString();
     TestFindFullName();
     TestH264ProfileLevelIdToString();
+    TestCandidateToStringInternal();
     Require(*__error_nid_postfix() == savedErrno);
     Require(allocations > 0 && allocations == frees);
     return 0;
