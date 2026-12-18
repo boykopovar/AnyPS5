@@ -38,6 +38,7 @@ void RunTextureTilingTests();
 void RunGuestTextureResourceTests();
 void RunGuestTextureResourceMessageTests();
 void RunDepthSurfaceReuseTests(std::string_view mode = {});
+void RunTextureMipChainTests();
 void RunGuestSamplerResourceTests();
 #ifdef APS5_AGC_ALLOCATION_COUNT
 void RunSamplerBorderColorMessageTests();
