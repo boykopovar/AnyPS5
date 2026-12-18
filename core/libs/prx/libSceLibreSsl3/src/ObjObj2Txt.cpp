@@ -119,21 +119,8 @@ extern "C" int APS5_VABI OBJ_obj2txt_nid_postfix(char* buffer, int bufferLength,
     }
     std::string text;
     if (!noName) {
-        const char* name = nullptr;
-        if (object->length > 0) {
-            const auto* const known = reinterpret_cast<const LibreSslAsn1Object*>(object);
-            int nid = 0;
-            try {
-                nid = LibreSsl3::ObjectNid(known);
-            } catch (...) {
-                nid = 0;
-            }
-            if (const auto* const entry = nid != 0 ? LibreSsl3::ObjectByNid(nid) : nullptr)
-                name = entry->longName ? entry->longName : entry->shortName;
-        }
-        if (name)
-            text = name;
-        else if (object->longName || object->shortName)
+        const auto* const known = reinterpret_cast<const LibreSslAsn1Object*>(object);
+        if (!LibreSsl3::CopyObjectName(known, text) && (object->longName || object->shortName))
             text = GuestName(object->longName ? object->longName : object->shortName);
     }
     if (text.empty() && object->length > 0) {
@@ -168,4 +155,25 @@ extern "C" int APS5_VABI OBJ_obj2txt_nid_postfix(char* buffer, int bufferLength,
     const auto length = text.size();
     return Finish(buffer, bufferLength, text,
         length > static_cast<std::size_t>(std::numeric_limits<int>::max()) ? std::numeric_limits<int>::max() : static_cast<int>(length));
+}
+
+extern "C" int APS5_VABI i2t_ASN1_OBJECT_nid_disambig1_nid_postfix(char* buffer, int bufferLength, const LibreSslAsn1Object* object) {
+    if (bufferLength < 0) return 0;
+    return OBJ_obj2txt_nid_postfix(buffer, bufferLength, reinterpret_cast<const Asn1Object_nid_no_patch*>(object), 0);
+}
+
+extern "C" int APS5_VABI i2a_ASN1_OBJECT_nid_disambig1_nid_postfix(LibreSsl::Bio* bio, const LibreSslAsn1Object* object) {
+    if (!object) return LibreSslBioWrite_nid_no_patch(bio, "NULL", 4);
+    Asn1Object_nid_no_patch local{};
+    if (!GuestCopyIn_nid_no_patch(&local, object, sizeof(local))) throw std::invalid_argument("i2a_ASN1_OBJECT: unreadable object");
+    if (!local.data) return LibreSslBioWrite_nid_no_patch(bio, "NULL", 4);
+    const auto* const source = reinterpret_cast<const Asn1Object_nid_no_patch*>(object);
+    std::string text(256, '\0');
+    int length = OBJ_obj2txt_nid_postfix(text.data(), static_cast<int>(text.size()), source, 0);
+    if (length >= static_cast<int>(text.size())) {
+        text.assign(static_cast<std::size_t>(length) + 1, '\0');
+        length = OBJ_obj2txt_nid_postfix(text.data(), static_cast<int>(text.size()), source, 0);
+    }
+    if (length <= 0) return LibreSslBioWrite_nid_no_patch(bio, "<INVALID>", 9);
+    return LibreSslBioWrite_nid_no_patch(bio, text.data(), length);
 }

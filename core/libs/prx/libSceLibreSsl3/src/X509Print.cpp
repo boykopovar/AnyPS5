@@ -122,7 +122,7 @@ struct GuestFree {
 
 bool PrintName(LibreSsl::Bio* bio, const void* guestName, const char* title) {
     if (WriteText(bio, title) <= 0) return false;
-    const std::unique_ptr<char, GuestFree> flat(X509_NAME_oneline_nid_postfix(guestName, nullptr, 0));
+    const std::unique_ptr<char, GuestFree> flat(X509_NAME_oneline_nid_disambig1_nid_postfix(guestName, nullptr, 0));
     if (!flat) return false;
     if (!PrintFlatName(bio, GuestString(flat.get()))) return false;
     return WriteLiteral(bio, "\n") > 0;
@@ -137,21 +137,6 @@ bool PrintVersion(LibreSsl::Bio* bio, const void* guestVersion) {
     text += Hexadecimal(static_cast<std::uint64_t>(version));
     text += ")\n";
     return WriteText(bio, text) > 0;
-}
-
-int WriteAlgorithmName(LibreSsl::Bio* bio, const void* guestObject) {
-    if (!guestObject) return WriteLiteral(bio, "NULL");
-    const LibreSslAsn1Object object = CopyIn(static_cast<const LibreSslAsn1Object*>(guestObject), "X509_print");
-    if (!object.data) return WriteLiteral(bio, "NULL");
-    const int nid = LibreSsl3::ObjectNid(&object);
-    if (nid != 0) {
-        const LibreSslAsn1Object* entry = LibreSsl3::ObjectByNid(nid);
-        if (entry) {
-            const char* name = entry->longName ? entry->longName : entry->shortName;
-            if (name) return WriteText(bio, name);
-        }
-    }
-    return i2a_ASN1_OBJECT_nid_postfix(bio, &object);
 }
 
 bool PrintSignatureDump(LibreSsl::Bio* bio, const LibreSsl3Asn1String* guestSignature) {
@@ -178,7 +163,9 @@ bool PrintSignatureAlgorithm(LibreSsl::Bio* bio, const LibreSsl3X509Algor* guest
     if (!guestAlgorithm) throw std::invalid_argument("X509_print: null signature algorithm");
     const LibreSsl3X509Algor algorithm = CopyIn(guestAlgorithm, "X509_print");
     if (WriteLiteral(bio, "    Signature Algorithm: ") <= 0) return false;
-    if (WriteAlgorithmName(bio, algorithm.algorithm) <= 0) return false;
+    if (i2a_ASN1_OBJECT_nid_disambig1_nid_postfix(
+            bio, static_cast<const LibreSslAsn1Object*>(algorithm.algorithm)) <= 0)
+        return false;
     int signatureNid = 0;
     if (algorithm.algorithm)
         signatureNid = LibreSsl3::ObjectNid(static_cast<const LibreSslAsn1Object*>(algorithm.algorithm));

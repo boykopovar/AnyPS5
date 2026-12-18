@@ -415,17 +415,21 @@ bool CopyRegisteredObjectEncoding(std::string_view name, bool longName, std::vec
     return true;
 }
 
-bool CopyObjectName(const LibreSslAsn1Object* object, std::string& output) {
-    if (!object || object->length <= 0 || !object->data || object->nid < 0) return false;
-    const auto copyName = [&output](const LibreSslAsn1Object* entry) {
+static bool CopyObjectNameWithPreference(
+    const LibreSslAsn1Object* object, bool shortOnly, std::string& output) {
+    if (!object || object->nid < 0) return false;
+    const bool hasEncoding = object->length > 0 && object->data;
+    if (!shortOnly && !hasEncoding) return false;
+    const auto copyName = [&output, shortOnly](const LibreSslAsn1Object* entry) {
         if (!entry || entry->nid == 0) return false;
-        const char* name = entry->longName ? entry->longName : entry->shortName;
-        if (!name || *name == '\0') return false;
+        const char* name = !shortOnly && entry->longName ? entry->longName : entry->shortName;
+        if (!name || (!shortOnly && *name == '\0')) return false;
         output = name;
         return true;
     };
     const int nid = object->nid;
     if (nid > 0 && nid < ObjectCount) return copyName(&Entry(nid));
+    if (!hasEncoding) return false;
     {
         ObjectRegistry& registry = Registry();
         std::lock_guard lock(registry.mutex);
@@ -437,6 +441,14 @@ bool CopyObjectName(const LibreSslAsn1Object* object, std::string& output) {
             return copyName(entry);
     }
     return copyName(StaticObjectByData(object));
+}
+
+bool CopyObjectName(const LibreSslAsn1Object* object, std::string& output) {
+    return CopyObjectNameWithPreference(object, false, output);
+}
+
+bool CopyObjectShortName(const LibreSslAsn1Object* object, std::string& output) {
+    return CopyObjectNameWithPreference(object, true, output);
 }
 
 Asn1Object_nid_no_patch* DuplicateRegisteredObject(int nid) {
