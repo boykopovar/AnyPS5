@@ -23,13 +23,13 @@ constexpr int MemoNull = -2;
 struct LaneValues {
     bool uniform = true;
     std::int64_t scalar = 0;
-    std::uint32_t offset = 0;
+    std::size_t offset = 0;
 };
 
 struct BoolMask {
     bool uniform = true;
     bool scalar = false;
-    std::uint32_t offset = 0;
+    std::size_t offset = 0;
 };
 
 struct Form {
@@ -97,11 +97,16 @@ public:
         for (const auto id : memoTouched) memoDense[id] = MemoUnset;
         memoTouched.clear();
         memoOverflow.clear();
+        for (const auto key : halfTouched) halfDense[key] = MemoUnset;
+        halfTouched.clear();
+        halfOverflow.clear();
     }
 
     [[nodiscard]] std::size_t Lanes() const { return lanes; }
     [[nodiscard]] const Form& GetForm(int idx) const { return forms[static_cast<std::size_t>(idx)]; }
-    [[nodiscard]] const std::int64_t* LanePtr(std::uint32_t offset) const { return laneArena.data() + offset; }
+    [[nodiscard]] const std::int64_t* LanePtr(std::size_t offset) const { return laneArena.data() + offset; }
+    [[nodiscard]] std::size_t BoolMark() const { return boolArena.size(); }
+    void ReleaseBools(std::size_t mark) { boolArena.resize(mark); }
 
     int EvaluateIdx(const IrValue* value) {
         value = value->Resolve();
@@ -132,52 +137,34 @@ public:
 
     std::optional<Form> Half(const IrValue* value, std::uint32_t shift) {
         value = value->Resolve();
-        const auto op = value->Opcode();
-        std::uint32_t immediate = 0;
-        if ((op == IrOpcode::BitwiseOr32 || op == IrOpcode::BitwiseXor32) && value->ArgumentCount() == 2) {
-            auto left = Half(value->Argument(0), shift);
-            auto right = Half(value->Argument(1), shift);
-            if (!left || !right) return std::nullopt;
-            if (zero(*left)) return right;
-            if (zero(*right)) return left;
-            if (!left->LaneOnly() || !right->LaneOnly()) return std::nullopt;
-            if (op == IrOpcode::BitwiseOr32) {
-                left->values = mapBinary(left->values, right->values, [](std::int64_t a, std::int64_t b) { return static_cast<std::int64_t>(U32(a) | U32(b)); });
-            } else {
-                left->values = mapBinary(left->values, right->values, [](std::int64_t a, std::int64_t b) { return static_cast<std::int64_t>(U32(a) ^ U32(b)); });
-            }
-            return left;
+        const auto id = value->Id();
+        const bool useDense = id < DenseIdLimit && (shift == 0u || shift == 16u);
+        const std::uint32_t denseKey = (id << 1u) | (shift == 16u ? 1u : 0u);
+        const std::uint64_t overflowKey = (static_cast<std::uint64_t>(id) << 32u) | shift;
+        int slot = MemoUnset;
+        if (useDense) {
+            if (denseKey < halfDense.size()) slot = halfDense[denseKey];
+        } else if (const auto found = halfOverflow.find(overflowKey); found != halfOverflow.end()) {
+            slot = found->second;
         }
-        if (op == IrOpcode::ShiftLeftLogical32 && value->ArgumentCount() == 2 && ImmediateOperand(value->Argument(1), immediate) && immediate == 16u) {
-            if (shift == 0u) return constant(0);
-            return truncated(value->Argument(0), 16u);
+        if (slot != MemoUnset) {
+            if (slot == MemoNull) return std::nullopt;
+            return forms[static_cast<std::size_t>(slot)];
         }
-        if (op == IrOpcode::BitwiseAnd32 && value->ArgumentCount() == 2) {
-            for (std::size_t side = 0; side < 2; ++side) {
-                if (ImmediateOperand(value->Argument(side), immediate) && immediate == 0xffffu) {
-                    if (shift != 0u) return constant(0);
-                    return truncated(value->Argument(1 - side), 16u);
-                }
-            }
+        auto computed = computeHalf(value, shift);
+        int nextSlot = MemoNull;
+        if (computed) {
+            nextSlot = static_cast<int>(forms.size());
+            forms.push_back(*computed);
         }
-        if (op == IrOpcode::BitFieldUExtract && value->ArgumentCount() == 3) {
-            std::uint32_t offset = 0;
-            std::uint32_t count = 0;
-            if (ImmediateOperand(value->Argument(1), offset) && ImmediateOperand(value->Argument(2), count) && offset == 0u && count != 0u && count <= 16u) {
-                if (shift != 0u) return constant(0);
-                return truncated(value->Argument(0), count);
-            }
+        if (useDense) {
+            if (denseKey >= halfDense.size()) halfDense.resize(static_cast<std::size_t>(denseKey) + 1u, MemoUnset);
+            if (halfDense[denseKey] == MemoUnset) halfTouched.push_back(denseKey);
+            halfDense[denseKey] = nextSlot;
+        } else {
+            halfOverflow.emplace(overflowKey, nextSlot);
         }
-        const int idx = EvaluateIdx(value);
-        if (idx == MemoNull) return std::nullopt;
-        Form result = forms[static_cast<std::size_t>(idx)];
-        if (result.LaneOnly()) {
-            result.values = mapUnary(result.values, [shift](std::int64_t v) { return static_cast<std::int64_t>((U32(v) >> shift) & 0xffffu); });
-            return result;
-        }
-        if (!require(result, 16u)) return std::nullopt;
-        if (shift != 0u) return constant(0);
-        return result;
+        return computed;
     }
 
     bool Collect(const IrValue* predicate, Atoms& atoms) {
@@ -217,23 +204,26 @@ private:
     std::vector<int> memoDense;
     std::vector<std::uint32_t> memoTouched;
     std::unordered_map<std::uint32_t, int> memoOverflow;
+    std::vector<int> halfDense;
+    std::vector<std::uint32_t> halfTouched;
+    std::unordered_map<std::uint64_t, int> halfOverflow;
 
-    std::uint32_t allocLanes() {
-        const auto offset = static_cast<std::uint32_t>(laneArena.size());
-        laneArena.resize(laneArena.size() + lanes);
+    std::size_t allocLanes() {
+        const std::size_t offset = laneArena.size();
+        laneArena.resize(offset + lanes);
         return offset;
     }
 
-    std::uint32_t allocBools() {
-        const auto offset = static_cast<std::uint32_t>(boolArena.size());
-        boolArena.resize(boolArena.size() + lanes);
+    std::size_t allocBools() {
+        const std::size_t offset = boolArena.size();
+        boolArena.resize(offset + lanes);
         return offset;
     }
 
     template <typename Fn>
     LaneValues mapUnary(const LaneValues& src, Fn&& fn) {
         if (src.uniform) return LaneValues{true, fn(src.scalar), 0u};
-        const std::uint32_t dstOff = allocLanes();
+        const std::size_t dstOff = allocLanes();
         const std::int64_t* s = laneArena.data() + src.offset;
         std::int64_t* d = laneArena.data() + dstOff;
         for (std::size_t i = 0; i < lanes; ++i) d[i] = fn(s[i]);
@@ -243,7 +233,7 @@ private:
     template <typename Fn>
     LaneValues mapBinary(const LaneValues& left, const LaneValues& right, Fn&& fn) {
         if (left.uniform && right.uniform) return LaneValues{true, fn(left.scalar, right.scalar), 0u};
-        const std::uint32_t dstOff = allocLanes();
+        const std::size_t dstOff = allocLanes();
         std::int64_t* d = laneArena.data() + dstOff;
         if (left.uniform) {
             const std::int64_t s = left.scalar;
@@ -264,7 +254,7 @@ private:
     template <typename Fn>
     BoolMask mapBoolBinary(const BoolMask& left, const BoolMask& right, Fn&& fn) {
         if (left.uniform && right.uniform) return BoolMask{true, fn(left.scalar, right.scalar), 0u};
-        const std::uint32_t dstOff = allocBools();
+        const std::size_t dstOff = allocBools();
         std::uint8_t* d = boolArena.data() + dstOff;
         if (left.uniform) {
             const bool s = left.scalar;
@@ -314,7 +304,7 @@ private:
 
     LaneValues fillLocalAxis(std::uint32_t component) {
         if (threads[component] == 1u) return LaneValues{true, 0, 0u};
-        const std::uint32_t dstOff = allocLanes();
+        const std::size_t dstOff = allocLanes();
         std::int64_t* d = laneArena.data() + dstOff;
         if (component == 0u) {
             const std::uint32_t tx = threads[0];
@@ -388,6 +378,55 @@ private:
         return result;
     }
 
+    std::optional<Form> computeHalf(const IrValue* value, std::uint32_t shift) {
+        const auto op = value->Opcode();
+        std::uint32_t immediate = 0;
+        if ((op == IrOpcode::BitwiseOr32 || op == IrOpcode::BitwiseXor32) && value->ArgumentCount() == 2) {
+            auto left = Half(value->Argument(0), shift);
+            auto right = Half(value->Argument(1), shift);
+            if (!left || !right) return std::nullopt;
+            if (zero(*left)) return right;
+            if (zero(*right)) return left;
+            if (!left->LaneOnly() || !right->LaneOnly()) return std::nullopt;
+            if (op == IrOpcode::BitwiseOr32) {
+                left->values = mapBinary(left->values, right->values, [](std::int64_t a, std::int64_t b) { return static_cast<std::int64_t>(U32(a) | U32(b)); });
+            } else {
+                left->values = mapBinary(left->values, right->values, [](std::int64_t a, std::int64_t b) { return static_cast<std::int64_t>(U32(a) ^ U32(b)); });
+            }
+            return left;
+        }
+        if (op == IrOpcode::ShiftLeftLogical32 && value->ArgumentCount() == 2 && ImmediateOperand(value->Argument(1), immediate) && immediate == 16u) {
+            if (shift == 0u) return constant(0);
+            return truncated(value->Argument(0), 16u);
+        }
+        if (op == IrOpcode::BitwiseAnd32 && value->ArgumentCount() == 2) {
+            for (std::size_t side = 0; side < 2; ++side) {
+                if (ImmediateOperand(value->Argument(side), immediate) && immediate == 0xffffu) {
+                    if (shift != 0u) return constant(0);
+                    return truncated(value->Argument(1 - side), 16u);
+                }
+            }
+        }
+        if (op == IrOpcode::BitFieldUExtract && value->ArgumentCount() == 3) {
+            std::uint32_t offset = 0;
+            std::uint32_t count = 0;
+            if (ImmediateOperand(value->Argument(1), offset) && ImmediateOperand(value->Argument(2), count) && offset == 0u && count != 0u && count <= 16u) {
+                if (shift != 0u) return constant(0);
+                return truncated(value->Argument(0), count);
+            }
+        }
+        const int idx = EvaluateIdx(value);
+        if (idx == MemoNull) return std::nullopt;
+        Form result = forms[static_cast<std::size_t>(idx)];
+        if (result.LaneOnly()) {
+            result.values = mapUnary(result.values, [shift](std::int64_t v) { return static_cast<std::int64_t>((U32(v) >> shift) & 0xffffu); });
+            return result;
+        }
+        if (!require(result, 16u)) return std::nullopt;
+        if (shift != 0u) return constant(0);
+        return result;
+    }
+
     std::optional<Form> compute(const IrValue* value) {
         if (value->HasImmediate()) return constant(static_cast<std::int32_t>(value->ImmediateU32()));
         const auto op = value->Opcode();
@@ -404,8 +443,9 @@ private:
                 form.values = fillLocalAxis(component);
                 return form;
             case StageInputKind::LocalInvocationIndex:
+                if (component != 0u) return std::nullopt;
                 if (lanes > 1u) {
-                    const std::uint32_t dstOff = allocLanes();
+                    const std::size_t dstOff = allocLanes();
                     std::int64_t* d = laneArena.data() + dstOff;
                     for (std::size_t lane = 0; lane < lanes; ++lane) d[lane] = static_cast<std::int64_t>(lane);
                     form.values = LaneValues{false, 0, dstOff};
@@ -638,7 +678,7 @@ private:
         if (left.uniform && right.uniform) {
             return BoolMask{true, cmp(U32(left.scalar), U32(right.scalar)), 0u};
         }
-        const std::uint32_t dstOff = allocBools();
+        const std::size_t dstOff = allocBools();
         std::uint8_t* dst = boolArena.data() + dstOff;
         if (left.uniform) {
             const std::uint32_t sv = U32(left.scalar);
@@ -672,7 +712,7 @@ private:
             const auto inner = localBool(value->Argument(0));
             if (!inner) return std::nullopt;
             if (inner->uniform) return BoolMask{true, !inner->scalar, 0u};
-            const std::uint32_t dstOff = allocBools();
+            const std::size_t dstOff = allocBools();
             const std::uint8_t* src = boolArena.data() + inner->offset;
             std::uint8_t* dst = boolArena.data() + dstOff;
             for (std::size_t i = 0; i < lanes; ++i) dst[i] = src[i] == 0u ? 1u : 0u;
@@ -986,7 +1026,10 @@ std::optional<ImageOverwrite> ProveImage(const IrProgram& program, BlockGraph& g
             if (!form) return std::nullopt;
             store.coordinate[component] = *form;
         }
-        if (!prover.Collect(inst->Argument(3), store.atoms)) return std::nullopt;
+        const std::size_t boolMark = prover.BoolMark();
+        const bool collected = prover.Collect(inst->Argument(3), store.atoms);
+        prover.ReleaseBools(boolMark);
+        if (!collected) return std::nullopt;
         if (!graph.ReachedOnce(program, candidate.blockIdx, inst->Argument(3))) return std::nullopt;
         stores.push_back(std::move(store));
     }
