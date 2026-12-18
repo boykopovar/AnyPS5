@@ -98,8 +98,26 @@ __m128 Scalar(float value) { return _mm_set_ss(value); }
 __m128d Scalar(double value) { return _mm_set_sd(value); }
 float ScalarValue(__m128 value) { return _mm_cvtss_f32(value); }
 double ScalarValue(__m128d value) { return _mm_cvtsd_f64(value); }
-int LessMask(__m128 first, __m128 second) { return _mm_movemask_ps(_mm_cmplt_ps(first, second)); }
-int LessMask(__m128d first, __m128d second) { return _mm_movemask_pd(_mm_cmplt_pd(first, second)); }
+__m128i LessMaskVec(__m128 first, __m128 second) { return _mm_castps_si128(_mm_cmplt_ps(first, second)); }
+__m128i LessMaskVec(__m128d first, __m128d second) { return _mm_castpd_si128(_mm_cmplt_pd(first, second)); }
+__m128i SelectIndices(__m128i current, __m128i next, __m128i mask) {
+    return _mm_or_si128(_mm_and_si128(mask, next), _mm_andnot_si128(mask, current));
+}
+__m128i SelectIndicesNot(__m128i current, __m128i next, __m128i mask) {
+    return _mm_or_si128(_mm_and_si128(mask, current), _mm_andnot_si128(mask, next));
+}
+template<typename TValue>
+std::array<std::uint64_t, 4> UnpackIndices(__m128i packed) {
+    if constexpr (sizeof(TValue) == 4) {
+        alignas(16) std::array<std::uint32_t, 4> lanes{};
+        _mm_store_si128(reinterpret_cast<__m128i*>(lanes.data()), packed);
+        return {lanes[0], lanes[1], lanes[2], lanes[3]};
+    } else {
+        alignas(16) std::array<std::uint64_t, 2> lanes{};
+        _mm_store_si128(reinterpret_cast<__m128i*>(lanes.data()), packed);
+        return {lanes[0], lanes[1], 0, 0};
+    }
+}
 int EqualMask(__m128 first, __m128 second) { return _mm_movemask_ps(_mm_cmpeq_ps(first, second)); }
 int EqualMask(__m128d first, __m128d second) { return _mm_movemask_pd(_mm_cmpeq_pd(first, second)); }
 bool Greater(__m128 first, __m128 second) { return _mm_ucomigt_ss(first, second); }
@@ -205,33 +223,45 @@ MinMaxPointers ElementExtremum(const void* first, const void* last, const char* 
         const auto* chunkEnd = current + chunkBytes;
         auto minValues = LoadPacked<TValue>(current);
         auto maxValues = minValues;
-        std::array<std::uint64_t, 4> minIndices{};
-        std::array<std::uint64_t, 4> maxIndices{};
+        auto minIdxVec = _mm_setzero_si128();
+        auto maxIdxVec = _mm_setzero_si128();
+        auto blockVec = [] {
+            if constexpr (sizeof(TValue) == 4) {
+                return _mm_set1_epi32(1);
+            } else {
+                return _mm_set1_epi64x(1);
+            }
+        }();
+        const auto oneVec = blockVec;
         current += 16;
-        for (std::uint64_t block = 1; current != chunkEnd; ++block, current += 16) {
+        for (; current != chunkEnd; current += 16) {
             const auto next = LoadPacked<TValue>(current);
-            int minMask = 0;
-            int maxMask = 0;
-            if constexpr (TMinimum) minMask = LessMask(next, minValues);
-            if constexpr (TMaximum) maxMask = TLastMaximum ? LessMask(next, maxValues) : LessMask(maxValues, next);
-            if constexpr (TMinimum) minValues = PackedExtremum<true>(minValues, next);
-            if constexpr (TMaximum) maxValues = TLastMaximum ? PackedExtremum<false>(next, maxValues) : PackedExtremum<false>(maxValues, next);
-            for (std::size_t lane = 0; lane < 16 / sizeof(TValue); ++lane) {
-                if constexpr (TMinimum) if (minMask & (1 << lane)) minIndices[lane] = block;
-                if constexpr (TMaximum) if (static_cast<bool>(maxMask & (1 << lane)) != TLastMaximum) maxIndices[lane] = block;
+            if constexpr (TMinimum) {
+                minIdxVec = SelectIndices(minIdxVec, blockVec, LessMaskVec(next, minValues));
+                minValues = PackedExtremum<true>(minValues, next);
+            }
+            if constexpr (TMaximum) {
+                maxIdxVec = TLastMaximum ? SelectIndicesNot(maxIdxVec, blockVec, LessMaskVec(next, maxValues))
+                                         : SelectIndices(maxIdxVec, blockVec, LessMaskVec(maxValues, next));
+                maxValues = TLastMaximum ? PackedExtremum<false>(next, maxValues) : PackedExtremum<false>(maxValues, next);
+            }
+            if constexpr (sizeof(TValue) == 4) {
+                blockVec = _mm_add_epi32(blockVec, oneVec);
+            } else {
+                blockVec = _mm_add_epi64(blockVec, oneVec);
             }
         }
         if constexpr (TMinimum) {
             const auto lower = ReduceLanes<true>(minValues);
             if (Greater(minimum, lower)) {
-                result.minimum = SelectElement<TValue, false>(chunk, minIndices, EqualMask(lower, minValues), name);
+                result.minimum = SelectElement<TValue, false>(chunk, UnpackIndices<TValue>(minIdxVec), EqualMask(lower, minValues), name);
                 minimum = lower;
             }
         }
         if constexpr (TMaximum) {
             const auto upper = ReduceLanes<false>(maxValues);
             if (TLastMaximum ? GreaterEqual(upper, maximum) : Greater(upper, maximum)) {
-                result.maximum = SelectElement<TValue, TLastMaximum>(chunk, maxIndices, EqualMask(upper, maxValues), name);
+                result.maximum = SelectElement<TValue, TLastMaximum>(chunk, UnpackIndices<TValue>(maxIdxVec), EqualMask(upper, maxValues), name);
                 maximum = upper;
             }
         }

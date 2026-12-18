@@ -335,6 +335,45 @@ void CheckNativeValueCases(bool special) {
 }
 
 template <typename T>
+void CheckLargeArrays() {
+    for (const std::size_t count : {std::size_t{257}, std::size_t{1024}}) {
+        std::vector<T> storage(count);
+        for (int kind = 0; kind < 4; ++kind) {
+            std::uint64_t state = 0x521cadf08e47396bull ^ static_cast<std::uint64_t>(kind + count);
+            for (std::size_t i = 0; i < count; ++i) {
+                if (kind == 0) {
+                    storage[i] = static_cast<T>(i) * T(0.5);
+                } else if (kind == 1) {
+                    storage[i] = static_cast<T>(count - i) * T(0.5);
+                } else if (kind == 2) {
+                    state ^= state << 13;
+                    state ^= state >> 7;
+                    state ^= state << 17;
+                    storage[i] = static_cast<T>(static_cast<std::int64_t>(state & 0x7ffu) - 1024) * T(0.25);
+                } else {
+                    storage[i] = static_cast<T>((i * 13u + 5u) % 17u) - T(8);
+                }
+            }
+            for (std::size_t offset = 0; offset <= 3; offset += 3) {
+                std::vector<unsigned char> raw(count * sizeof(T) + 16);
+                std::memcpy(raw.data() + offset, storage.data(), count * sizeof(T));
+                const auto* begin = raw.data() + offset;
+                CheckAgainstStd<T>(storage, begin, begin + count * sizeof(T), "large array matches standard algorithms");
+            }
+        }
+    }
+    const std::size_t zeroCount = 65;
+    std::vector<T> zeros(zeroCount, T(0));
+    zeros[0] = -T(0);
+    zeros[31] = -T(0);
+    zeros[64] = -T(0);
+    const auto* first = reinterpret_cast<const unsigned char*>(zeros.data());
+    const auto* last = first + zeros.size() * sizeof(T);
+    const auto elems = Api<T>::MinMaxElement(first, last);
+    Require(elems.minimum == first && elems.maximum == first + 64 * sizeof(T), "large array preserves -0.0 selection");
+}
+
+template <typename T>
 void CheckType() {
     CheckSequences<T>();
     CheckTies<T>();
@@ -343,6 +382,7 @@ void CheckType() {
     CheckUnaligned<T>();
     CheckNaN<T>();
     CheckInvalidRanges<T>();
+    CheckLargeArrays<T>();
 }
 
 }
