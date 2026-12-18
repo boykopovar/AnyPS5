@@ -6,6 +6,7 @@
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestWriteWatch.hpp"
 #include "Recompiler.hpp"
+#include "RecordingTableHook.hpp"
 #include "VulkanTestDevice.hpp"
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -43,24 +44,18 @@ namespace {
 using AgcDriver::Graphics::Require;
 using ShaderRecompiler::ShaderStage;
 
-PFN_vkCmdBindPipeline NativeBind = nullptr;
+std::array<PFN_vkCmdBindPipeline, 2> NativeBind{};
 std::atomic<std::uint64_t> GraphicsBinds{0u};
 
+template<std::size_t Table>
 VKAPI_ATTR void VKAPI_CALL CountBind(VkCommandBuffer commands, VkPipelineBindPoint point, VkPipeline pipeline) {
     if (point == VK_PIPELINE_BIND_POINT_GRAPHICS) ++GraphicsBinds;
-    NativeBind(commands, point, pipeline);
+    NativeBind[Table](commands, point, pipeline);
 }
 
 struct BindTrace {
-    AgcDriver::Graphics::DeviceFunctions* functions;
-    explicit BindTrace(const AgcDriver::VulkanDevice& device) {
-        const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(device);
-        functions = const_cast<AgcDriver::Graphics::DeviceFunctions*>(context.functions);
-        Require(functions != nullptr, "native pipeline bind table is unavailable");
-        NativeBind = reinterpret_cast<PFN_vkCmdBindPipeline>(context.deviceProc(context.device, "vkCmdBindPipeline"));
-        functions->cmdBindPipeline = CountBind;
-    }
-    ~BindTrace() { functions->cmdBindPipeline = NativeBind; }
+    RecordingTableHook<AgcDriver::Graphics::TrackedFunction<PFN_vkCmdBindPipeline>> bind;
+    explicit BindTrace(const AgcDriver::VulkanDevice& device) : bind(AgcDriver::VulkanDeviceTestAccess::ContextOf(device), &AgcDriver::Graphics::DeviceFunctions::cmdBindPipeline, "vkCmdBindPipeline", NativeBind, {&CountBind<0>, &CountBind<1>}) {}
 };
 
 constexpr std::uint32_t Width = 64;
