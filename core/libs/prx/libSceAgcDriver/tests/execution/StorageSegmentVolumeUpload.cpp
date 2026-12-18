@@ -58,24 +58,26 @@ constexpr std::uint32_t Segment1UpdatedPattern = 0x9abcde01u;
 
 class SplitVolumeGuestMemory {
 public:
-    explicit SplitVolumeGuestMemory(std::size_t totalBytes) : bytes(totalBytes) {
+    explicit SplitVolumeGuestMemory(std::size_t totalBytes) : bytes(totalBytes), allocationBytes(totalBytes + SegmentBytes) {
 #ifdef _WIN32
-        block = static_cast<std::uint8_t*>(GuestArena::GuestArenaAllocate_nid_postfix(bytes, SegmentBytes));
-        if (block != nullptr) GuestArena::GuestArenaCommit_nid_postfix(block, bytes, PAGE_READWRITE, bytes);
+        allocation = static_cast<std::uint8_t*>(GuestArena::GuestArenaAllocate_nid_postfix(allocationBytes, SegmentBytes));
+        if (allocation != nullptr) GuestArena::GuestArenaCommit_nid_postfix(allocation, allocationBytes, PAGE_READWRITE, allocationBytes);
 #else
-        void* mapped = mmap(nullptr, bytes + SegmentBytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        void* mapped = mmap(nullptr, allocationBytes + SegmentBytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         if (mapped != MAP_FAILED) {
             const auto begin = reinterpret_cast<std::uintptr_t>(mapped);
             const auto aligned = (begin + SegmentBytes - 1) & ~(static_cast<std::uintptr_t>(SegmentBytes) - 1);
             if (aligned != begin) munmap(mapped, aligned - begin);
-            if (aligned + bytes != begin + bytes + SegmentBytes) {
-                munmap(reinterpret_cast<void*>(aligned + bytes), begin + bytes + SegmentBytes - (aligned + bytes));
+            if (aligned + allocationBytes != begin + allocationBytes + SegmentBytes) {
+                munmap(reinterpret_cast<void*>(aligned + allocationBytes), begin + allocationBytes + SegmentBytes - (aligned + allocationBytes));
             }
-            block = reinterpret_cast<std::uint8_t*>(aligned);
-            if (AgcDriver::GuestMemory::WriteWatched()) GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(block, bytes);
+            allocation = reinterpret_cast<std::uint8_t*>(aligned);
+            if (AgcDriver::GuestMemory::WriteWatched()) GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(allocation, allocationBytes);
         }
 #endif
-        Require(block != nullptr, "split volume: cannot allocate guest memory");
+        Require(allocation != nullptr, "split volume: cannot allocate guest memory");
+        const std::size_t offset = reinterpret_cast<std::uintptr_t>(allocation) % (2 * SegmentBytes) == 0 ? SegmentBytes : 0;
+        block = allocation + offset;
         const auto split = bytes / 2;
         GuestAllocations::Mutation().Add(block, split, true, true, true);
         GuestAllocations::Mutation().Add(block + split, bytes - split, true, true, true);
@@ -86,11 +88,11 @@ public:
         GuestAllocations::Mutation().Remove(block + split);
         GuestAllocations::Mutation().Remove(block);
 #ifdef _WIN32
-        GuestArena::GuestArenaReset_nid_postfix(block, bytes);
-        GuestArena::GuestArenaRelease_nid_postfix(block, bytes);
+        GuestArena::GuestArenaReset_nid_postfix(allocation, allocationBytes);
+        GuestArena::GuestArenaRelease_nid_postfix(allocation, allocationBytes);
 #else
-        if (AgcDriver::GuestMemory::WriteWatched()) GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(block, bytes);
-        munmap(block, bytes);
+        if (AgcDriver::GuestMemory::WriteWatched()) GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(allocation, allocationBytes);
+        munmap(allocation, allocationBytes);
 #endif
     }
 
@@ -101,8 +103,10 @@ public:
     std::uint64_t Address() const { return static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(block)); }
 
 private:
+    std::uint8_t* allocation = nullptr;
     std::uint8_t* block = nullptr;
     std::size_t bytes = 0;
+    std::size_t allocationBytes = 0;
 };
 
 void FillWords(std::uint8_t* destination, std::size_t bytes, std::uint32_t value) {
