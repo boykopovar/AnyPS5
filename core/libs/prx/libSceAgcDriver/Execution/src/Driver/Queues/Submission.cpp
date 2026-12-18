@@ -637,17 +637,14 @@ void Driver::waitForSubmissionRoom(std::unique_lock<std::mutex>& lock) {
     const auto graphicsBlocker = [&] { return graphicsFull() ? oldestGraphics() : std::uint64_t{0}; };
     const auto anyBlocker = [&] { return anyFull() ? oldestAny() : std::uint64_t{0}; };
     SubmissionRoomWait wait(graphicsBlocker(), anyBlocker(), std::chrono::steady_clock::now());
-    bool expired = false;
     const auto released = [&] {
         if (!full() || failure != nullptr || stopping.load(std::memory_order_acquire) || shutdownToken.stop_requested() || parkedOnTitle()) return true;
-        expired = wait.Expired(graphicsBlocker(), anyBlocker(), std::chrono::steady_clock::now());
-        return expired;
+        wait.Expire(submissionRoom, graphicsBlocker(), anyBlocker(), std::chrono::steady_clock::now());
+        return !full();
     };
     ++idleWaiters;
     while (!released()) changed.wait_for(lock, std::chrono::microseconds(200));
     --idleWaiters;
-    if (expired && wait.graphics != 0) submissionRoom.graphicsExpired = wait.graphics;
-    if (expired && wait.any != 0) submissionRoom.anyExpired = wait.any;
 }
 
 bool Driver::awaitsTitle(std::uint64_t awaited) const {
@@ -1092,8 +1089,9 @@ void Driver::Submit(const Packet* packet, std::uint32_t queue, bool cpuFlip) {
     const auto progressDeadline = progress ? std::chrono::steady_clock::now() + std::chrono::milliseconds(2) : std::chrono::steady_clock::time_point{};
     {
         std::unique_lock lock(mutex);
+        const auto immediateFlip = [&] { return unorderedFlip && capture == nullptr && accepted != 0 && flipsAhead.load(std::memory_order_acquire) == 0 && !flipsReadying.contains(submission.flipHandles.begin()->second); };
         for (;;) {
-            waitForSubmissionRoom(lock);
+            if (!immediateFlip()) waitForSubmissionRoom(lock);
             if (!captureHold.load(std::memory_order_relaxed)) break;
             changed.wait(lock, [&] { return !captureHold.load(std::memory_order_relaxed); });
         }
@@ -1101,7 +1099,7 @@ void Driver::Submit(const Packet* packet, std::uint32_t queue, bool cpuFlip) {
         checkStopping();
         require(accepted != std::numeric_limits<std::uint64_t>::max(), "submission serial overflow");
         reserveOutputs(submission);
-        if (unorderedFlip && capture == nullptr && accepted != 0 && flipsAhead.load(std::memory_order_acquire) == 0 && !flipsReadying.contains(submission.flipHandles.begin()->second)) {
+        if (immediateFlip()) {
             const auto now = FrameTiming::Clock::now();
             auto frame = std::make_shared<FrameTiming>(++frameSerial);
             frame->IncludeSubmission(accepted, now, now, now, true);

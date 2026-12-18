@@ -50,16 +50,37 @@ void CheckDisabledLimits() {
 void CheckTimeoutRestartsForNewBlocker() {
     const auto start = SubmissionRoomWait::Clock::time_point{};
     const auto second = SubmissionRoomWait::Timeout;
+    SubmissionRoom room;
     SubmissionRoomWait wait(1, 0, start);
-    Require(!wait.Expired(1, 0, start + second / 2), "the wait expired before the oldest submission held the title for the timeout");
-    Require(!wait.Expired(2, 0, start + second - std::chrono::milliseconds(1)), "the wait did not restart when the oldest submission finished and the next one became oldest");
-    Require(wait.graphics == 2, "the wait did not follow the new oldest submission");
-    Require(!wait.Expired(2, 0, start + second), "a submission that became oldest just before the deadline inherited the earlier submission's timeout");
-    Require(wait.Expired(2, 0, start + second * 2), "the new oldest submission did not time out after holding the title for the full timeout");
+    wait.Expire(room, 1, 0, start + second / 2);
+    Require(room.graphicsExpired == 0, "the wait expired before the oldest submission held the title for the timeout");
+    wait.Expire(room, 2, 0, start + second - std::chrono::milliseconds(1));
+    Require(room.graphicsExpired == 0 && wait.graphics.serial == 2, "the wait did not follow the new oldest submission");
+    wait.Expire(room, 2, 0, start + second);
+    Require(room.graphicsExpired == 0, "a submission that became oldest just before the deadline inherited the earlier submission's timeout");
+    wait.Expire(room, 2, 0, start + second * 2);
+    Require(room.graphicsExpired == 2 && room.anyExpired == 0, "the new oldest submission did not time out after holding the title for the full timeout");
+}
 
+void CheckLimitsTimeOutSeparately() {
+    const auto start = SubmissionRoomWait::Clock::time_point{};
+    const auto second = SubmissionRoomWait::Timeout;
+    SubmissionRoom room;
+    SubmissionRoomWait wait(5, 1, start);
+    wait.Expire(room, 6, 1, start + second / 2);
+    wait.Expire(room, 7, 1, start + second - std::chrono::milliseconds(1));
+    Require(room.anyExpired == 0, "the all-queue blocker timed out early");
+    wait.Expire(room, 8, 1, start + second);
+    Require(room.anyExpired == 1, "queue 0 progress restarted the timeout of an unchanged all-queue blocker");
+    Require(room.graphicsExpired == 0, "the graphics limit timed out while queue 0 kept finishing its oldest submission");
+
+    SubmissionRoom other;
     SubmissionRoomWait both(1, 1, start);
-    Require(!both.Expired(1, 2, start + second - std::chrono::milliseconds(1)), "the wait did not restart when only the all-queue blocker changed");
-    Require(both.Expired(1, 2, start + second * 2), "the wait did not expire for both blockers after the full timeout");
+    both.Expire(other, 1, 2, start + second - std::chrono::milliseconds(1));
+    both.Expire(other, 1, 2, start + second);
+    Require(other.graphicsExpired == 1 && other.anyExpired == 0, "a new all-queue blocker restarted the unchanged graphics blocker's timeout");
+    both.Expire(other, 0, 2, start + second * 2);
+    Require(other.anyExpired == 2, "the new all-queue blocker did not time out after the full timeout");
 }
 
 }
@@ -69,6 +90,7 @@ int main() {
     CheckLaterSerialsStillHeld();
     CheckDisabledLimits();
     CheckTimeoutRestartsForNewBlocker();
-    std::puts("a submission that timed out under one submission limit holds the title under neither, later submissions stay limited, and a timeout belongs to the submission that held the title for all of it");
+    CheckLimitsTimeOutSeparately();
+    std::puts("a submission that timed out under one submission limit holds the title under neither, later submissions stay limited, a timeout belongs to the submission that held the title for all of it, and each limit times out on its own blocker");
     return 0;
 }

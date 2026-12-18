@@ -23,23 +23,35 @@ struct SubmissionRoom {
     }
 };
 
-struct SubmissionRoomWait {
+struct SubmissionRoomBlocker {
     using Clock = std::chrono::steady_clock;
     static constexpr std::chrono::seconds Timeout{1};
-    std::uint64_t graphics = 0;
-    std::uint64_t any = 0;
+    std::uint64_t serial = 0;
     Clock::time_point deadline;
 
-    SubmissionRoomWait(std::uint64_t graphics, std::uint64_t any, Clock::time_point now) : graphics(graphics), any(any), deadline(now + Timeout) {}
+    SubmissionRoomBlocker(std::uint64_t serial, Clock::time_point now) : serial(serial), deadline(now + Timeout) {}
 
-    bool Expired(std::uint64_t graphicsNow, std::uint64_t anyNow, Clock::time_point now) {
-        if (graphicsNow != graphics || anyNow != any) {
-            graphics = graphicsNow;
-            any = anyNow;
+    bool Expired(std::uint64_t serialNow, Clock::time_point now) {
+        if (serialNow != serial) {
+            serial = serialNow;
             deadline = now + Timeout;
             return false;
         }
-        return now >= deadline;
+        return serial != 0 && now >= deadline;
+    }
+};
+
+struct SubmissionRoomWait {
+    using Clock = SubmissionRoomBlocker::Clock;
+    static constexpr auto Timeout = SubmissionRoomBlocker::Timeout;
+    SubmissionRoomBlocker graphics;
+    SubmissionRoomBlocker any;
+
+    SubmissionRoomWait(std::uint64_t graphics, std::uint64_t any, Clock::time_point now) : graphics(graphics, now), any(any, now) {}
+
+    void Expire(SubmissionRoom& room, std::uint64_t graphicsNow, std::uint64_t anyNow, Clock::time_point now) {
+        if (graphics.Expired(graphicsNow, now)) room.graphicsExpired = graphics.serial;
+        if (any.Expired(anyNow, now)) room.anyExpired = any.serial;
     }
 };
 
