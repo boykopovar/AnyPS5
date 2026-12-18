@@ -769,11 +769,9 @@ int32_t APS5_VABI sceFiberOptParamInitialize(FiberOptParam* opt_param) {
     std::uint8_t block[FIBER_OPT_PARAM_SIZE] = {};
     std::memcpy(block, &FIBER_OPT_PARAM_MAGIC, sizeof(FIBER_OPT_PARAM_MAGIC));
     const auto preserved = errno;
-    if (!GuestCopyOut_nid_no_patch(opt_param, block, sizeof(block))) {
-        errno = preserved;
-        return SCE_FIBER_ERROR_INVALID;
-    }
+    const bool stored = GuestCopyOut_nid_no_patch(opt_param, block, sizeof(block));
     errno = preserved;
+    if (!stored) GuestFault_nid_no_patch(__func__);
     return SCE_OK;
 }
 
