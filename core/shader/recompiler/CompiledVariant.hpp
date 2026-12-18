@@ -18,6 +18,7 @@ struct CompiledVariant {
     CompiledShaderInfo info;
     CompiledBindingLayout bindings;
     CompiledShaderArtifact artifact;
+    SpirvContentHash finalStepInput;
 };
 
 }

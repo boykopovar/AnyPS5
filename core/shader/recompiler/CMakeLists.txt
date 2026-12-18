@@ -1,22 +1,12 @@
+include("${CMAKE_CURRENT_LIST_DIR}/SpirvOptimizer.cmake")
+
 function(add_shader_recompiler target runtimeTarget)
     cmake_parse_arguments(PARSE_ARGV 2 shaderCache "" "" "GUARD_SOURCES")
     if(NOT TARGET "${runtimeTarget}")
         message(FATAL_ERROR "Shader recompiler requires an existing runtime target: ${runtimeTarget}")
     endif()
 
-    if(ANYPS5_ENABLE_SPIRV_TOOLS AND NOT TARGET SPIRV-Tools-opt)
-        set(SPIRV-Headers_SOURCE_DIR "${ANYPS5_SPIRV_HEADERS_SOURCE_DIR}")
-        set(SPIRV_SKIP_EXECUTABLES ON)
-        set(SPIRV_SKIP_TESTS ON)
-    if(MINGW)   
-        set(SKIP_SPIRV_TOOLS_INSTALL ON)
-    endif()
-        set(SPIRV_TOOLS_BUILD_STATIC ON)
-        set(SPIRV_WERROR OFF)
-        set(BUILD_SHARED_LIBS OFF)
-        add_subdirectory("${PROJECT_SOURCE_DIR}/3rdparty/SPIRV-Tools" "${CMAKE_BINARY_DIR}/3rdparty/SPIRV-Tools" EXCLUDE_FROM_ALL)
-        include("${CMAKE_CURRENT_FUNCTION_LIST_DIR}/PatchSpirvTools.cmake")
-    endif()
+    add_spirv_tools()
 
     if(NOT TARGET glslang)
         set(BUILD_SHARED_LIBS OFF)
@@ -197,12 +187,7 @@ function(add_shader_recompiler target runtimeTarget)
         target_compile_options(${target} PRIVATE "SHELL:-include \"${PROJECT_SOURCE_DIR}/core/libs/prx/libc/include/HostStandardStreams.hpp\"")
     endif()
 
-    if(ANYPS5_ENABLE_SPIRV_TOOLS)
-        target_sources(${target} PRIVATE ${CMAKE_CURRENT_FUNCTION_LIST_DIR}/SpirvBackend/src/SpirvOptimizer.cpp)
-        if(WIN32)
-            set_source_files_properties(${CMAKE_CURRENT_FUNCTION_LIST_DIR}/SpirvBackend/src/SpirvOptimizer.cpp TARGET_DIRECTORY ${target} PROPERTIES COMPILE_DEFINITIONS _WIN32_WINNT=0x0602)
-        endif()
-    endif()
+    add_spirv_optimizer(${target})
 
     set(shaderCacheGeneratedDir "${CMAKE_CURRENT_BINARY_DIR}/${target}_generated")
     set(shaderCacheVersionSource "${shaderCacheGeneratedDir}/ShaderCacheVersion.cpp")
@@ -234,12 +219,18 @@ function(add_shader_recompiler target runtimeTarget)
     endforeach()
     list(REMOVE_ITEM shaderCacheGuardSources ${shaderCacheRecompilerSources})
 
+    shader_cache_final_step_sources(shaderCacheFinalStepSources)
+
     find_package(Git QUIET)
     set(shaderCacheSubmoduleStamps)
+    set(shaderCacheSubmodules)
+    set(shaderCacheFinalStepSubmodules)
     if(NOT ANYPS5_USE_SYSTEM_DEPS)
         set(shaderCacheSubmodules "${ANYPS5_SPIRV_HEADERS_SOURCE_DIR}" "${ANYPS5_GLSLANG_SOURCE_DIR}")
+        set(shaderCacheFinalStepSubmodules "${ANYPS5_SPIRV_HEADERS_SOURCE_DIR}")
         if(ANYPS5_ENABLE_SPIRV_TOOLS)
             list(APPEND shaderCacheSubmodules "${PROJECT_SOURCE_DIR}/3rdparty/SPIRV-Tools")
+            list(APPEND shaderCacheFinalStepSubmodules "${PROJECT_SOURCE_DIR}/3rdparty/SPIRV-Tools")
         endif()
         foreach(submodule IN LISTS shaderCacheSubmodules)
             list(APPEND shaderCacheSubmoduleStamps "${submodule}/CMakeLists.txt")
@@ -361,6 +352,8 @@ function(add_shader_recompiler target runtimeTarget)
             ShaderDiskCache::EntryDirectory
             ShaderDiskCache::MappedBytes
             ShaderDiskCache::SourceVersion
+            ShaderDiskCache::BuildVersion
+            ShaderDiskCache::FrontVersion
             SrgbDecodeBit
             SrgbUnormFormat
             FindUserDataTail
@@ -388,9 +381,13 @@ function(add_shader_recompiler target runtimeTarget)
             WriteFileAtomically
     )
     set(shaderCacheManifest)
-    foreach(section IN ITEMS sources guard submodules includes reviewed)
+    foreach(section IN ITEMS sources final guard submodules finalsubmodules includes reviewed)
         if(section STREQUAL "sources")
             set(entries ${shaderCacheRecompilerSources})
+        elseif(section STREQUAL "final")
+            set(entries ${shaderCacheFinalStepSources})
+        elseif(section STREQUAL "finalsubmodules")
+            set(entries ${shaderCacheFinalStepSubmodules})
         elseif(section STREQUAL "guard")
             set(entries ${shaderCacheGuardSources})
         elseif(section STREQUAL "submodules")
@@ -538,6 +535,29 @@ function(add_shader_recompiler target runtimeTarget)
         if(MINGW)
             target_link_libraries(spirv_validator_exit_tests PRIVATE libc)
             set_tests_properties(spirv_validator_exit PROPERTIES ENVIRONMENT_MODIFICATION
+                    "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+        endif()
+    endif()
+    if(BUILD_TESTING AND ANYPS5_ENABLE_SPIRV_TOOLS AND NOT ANYPS5_USE_SYSTEM_DEPS AND NOT TARGET shader_cache_final_step_closure_tests)
+        set(shaderCacheFinalStepCompiled ${shaderCacheFinalStepSources})
+        list(FILTER shaderCacheFinalStepCompiled INCLUDE REGEX "\\.cpp$")
+        add_test_executable(shader_cache_final_step_closure_tests "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/tests/FinalStepClosure.cpp" ${shaderCacheFinalStepCompiled})
+        target_include_directories(shader_cache_final_step_closure_tests PRIVATE
+            "${CMAKE_CURRENT_FUNCTION_LIST_DIR}"
+            "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/SpirvBackend/include"
+            ${ANYPS5_SPIRV_HEADERS_INCLUDE_DIR})
+        target_link_libraries(shader_cache_final_step_closure_tests PRIVATE SPIRV-Tools-opt SPIRV-Tools-static)
+        target_compile_definitions(shader_cache_final_step_closure_tests PRIVATE ANYPS5_ENABLE_SPIRV_TOOLS=1)
+        if(WIN32)
+            set_source_files_properties(${shaderCacheFinalStepCompiled} TARGET_DIRECTORY shader_cache_final_step_closure_tests PROPERTIES COMPILE_DEFINITIONS _WIN32_WINNT=0x0602)
+        endif()
+        set_target_properties(shader_cache_final_step_closure_tests PROPERTIES CXX_EXTENSIONS OFF)
+        configure_windows_unwind(shader_cache_final_step_closure_tests)
+        add_test(NAME shader_cache_final_step_closure COMMAND shader_cache_final_step_closure_tests)
+        set_tests_properties(shader_cache_final_step_closure PROPERTIES TIMEOUT 30)
+        if(MINGW)
+            target_link_libraries(shader_cache_final_step_closure_tests PRIVATE libc)
+            set_tests_properties(shader_cache_final_step_closure PROPERTIES ENVIRONMENT_MODIFICATION
                     "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
         endif()
     endif()
