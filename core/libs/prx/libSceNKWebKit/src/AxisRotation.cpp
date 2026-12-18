@@ -40,7 +40,7 @@ extern "C" WebCore::TransformationMatrix& APS5_VABI _ZN7WebCore20TransformationM
         z /= length;
     }
 
-    angle = angle * 3.14159265358979323846 / 180.0;
+    angle *= (3.14159265358979323846 / 180.0);
 
     double sinTheta = std::sin(angle);
     double cosTheta = std::cos(angle);

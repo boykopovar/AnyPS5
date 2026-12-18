@@ -38,6 +38,14 @@ int main() {
     matrix = {};
     rotate(&matrix, 1, 1, 1, 120);
     Require(Near(matrix.m_matrix[0][1], 1) && Near(matrix.m_matrix[1][2], 1) && Near(matrix.m_matrix[2][0], 1));
+    matrix = {};
+    const double hugeAngle = std::numeric_limits<double>::max();
+    const double hugeRadians = hugeAngle * (3.14159265358979323846 / 180.0);
+    rotate(&matrix, 0, 0, 1, hugeAngle);
+    Require(Near(matrix.m_matrix[0][0], std::cos(hugeRadians)));
+    Require(Near(matrix.m_matrix[0][1], std::sin(hugeRadians)));
+    matrix = {};
+    rotate(&matrix, 1, 1, 1, 120);
     const auto saved = matrix;
     rotate(&matrix, 0, 0, 0, std::numeric_limits<double>::quiet_NaN());
     Require(std::memcmp(&saved, &matrix, sizeof(matrix)) == 0);
