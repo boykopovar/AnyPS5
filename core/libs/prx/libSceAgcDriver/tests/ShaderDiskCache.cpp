@@ -3475,6 +3475,12 @@ int runFrontEndProcess(std::string_view mode) {
 }
 
 void verifyFrontEndReuse(const std::filesystem::path& self) {
+#ifdef _WIN32
+    if (PosixReplaceUnsupported(ShaderDiskCache::EntryDirectory())) {
+        std::fprintf(stderr, "shader disk cache: %s has no POSIX rename (ERROR_INVALID_PARAMETER), so a mapped entry cannot be rewritten as from another front end there; skipping the front-end reuse checks\n", ShaderDiskCache::EntryDirectory().string().c_str());
+        return;
+    }
+#endif
     const auto original = currentComputeEntry();
     const auto run = [&](const char* mode, const CompiledVariant& entry, const char* verify) {
         writeOlderComputeEntry(entry);
