@@ -313,7 +313,6 @@ NanFlagPruneStats NanFlagPruner::Prune(IrProgram& program) const {
     const std::size_t checkDenseSize = static_cast<std::size_t>(maxCheckId) + 1u;
     const std::size_t seenDenseSize = std::min<std::size_t>(DenseIdLimit, std::max<std::size_t>(512u, checkDenseSize * 2u + 256u));
     PruneContext context(checkDenseSize, seenDenseSize, program.Metadata().nanSpeculationLaneWrites);
-    IrValue* falseConst = nullptr;
     std::uint32_t region = checks.back().region;
     std::uint32_t epoch = checks.back().execEpoch;
     for (auto check = checks.rbegin(); check != checks.rend(); ++check) {
@@ -337,8 +336,7 @@ NanFlagPruneStats NanFlagPruner::Prune(IrProgram& program) const {
             }
         }
         if (covered) {
-            if (falseConst == nullptr) falseConst = &builder.ConstantBool(false);
-            condition->ReplaceAllUsesWith(falseConst);
+            condition->ReplaceAllUsesWith(&builder.ConstantBool(false));
             ++stats.removedChecks;
             continue;
         }
