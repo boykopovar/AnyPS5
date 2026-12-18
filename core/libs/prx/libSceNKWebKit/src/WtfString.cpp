@@ -256,7 +256,12 @@ void Release(StringImpl* impl) {
         impl->refCount -= 2;
         return;
     }
-    if (impl->hashAndFlags & 48 || (impl->hashAndFlags & 3) == 3) std::terminate();
+    if ((impl->hashAndFlags & 16u) || (impl->hashAndFlags & 3u) == 3u) std::terminate();
+    if (impl->hashAndFlags & 32u) {
+        if ((impl->hashAndFlags & 3u) != 2u) std::terminate();
+        const unsigned flags = *reinterpret_cast<const unsigned*>(reinterpret_cast<const unsigned char*>(impl) + 36);
+        if (flags & 2u) std::terminate();
+    }
     switch (impl->hashAndFlags & 3) {
     case 1:
         Deallocate(const_cast<void*>(impl->data));

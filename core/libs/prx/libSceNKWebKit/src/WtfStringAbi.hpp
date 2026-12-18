@@ -89,6 +89,41 @@ struct String {
     String& operator=(String other) noexcept { std::swap(impl, other.impl); return *this; }
 };
 
+struct SymbolImpl {
+    StringImpl base;
+    StringImpl* owner;
+    unsigned hashForSymbolShiftedWithFlagCount;
+    unsigned flags;
+};
+
+struct SymbolImplRef {
+    SymbolImpl* ptr;
+    explicit SymbolImplRef(SymbolImpl* value = nullptr) : ptr(value) {}
+    SymbolImplRef(const SymbolImplRef&) = delete;
+    SymbolImplRef(SymbolImplRef&& other) noexcept : ptr(std::exchange(other.ptr, nullptr)) {}
+    SymbolImplRef& operator=(const SymbolImplRef&) = delete;
+    SymbolImplRef& operator=(SymbolImplRef&& other) noexcept {
+        if (this != &other) {
+            Release(ptr ? &ptr->base : nullptr);
+            ptr = std::exchange(other.ptr, nullptr);
+        }
+        return *this;
+    }
+    ~SymbolImplRef() { Release(ptr ? &ptr->base : nullptr); }
+    SymbolImpl* leakRef() noexcept { return std::exchange(ptr, nullptr); }
+};
+
+static_assert(std::is_standard_layout_v<SymbolImpl>);
+static_assert(sizeof(SymbolImpl) == 40);
+static_assert(alignof(SymbolImpl) == 8);
+static_assert(offsetof(SymbolImpl, base) == 0);
+static_assert(offsetof(SymbolImpl, owner) == 24);
+static_assert(offsetof(SymbolImpl, hashForSymbolShiftedWithFlagCount) == 32);
+static_assert(offsetof(SymbolImpl, flags) == 36);
+static_assert(sizeof(SymbolImplRef) == 8);
+static_assert(offsetof(SymbolImplRef, ptr) == 0);
+static_assert(!std::is_trivially_destructible_v<SymbolImplRef>);
+
 StringView ViewOf(const StringImpl* impl);
 char16_t CodeUnitAt(const StringView& view, unsigned index);
 std::optional<std::uint16_t> PortOf(const URL& url);
