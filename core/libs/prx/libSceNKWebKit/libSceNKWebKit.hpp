@@ -50,6 +50,7 @@
 #include "prx/libSceNKWebKit/include/FilterOperationExports.hpp"
 #include "prx/libSceNKWebKit/include/InspectorFrontendRouterExports.hpp"
 #include "prx/libSceNKWebKit/include/FourCCExports.hpp"
+#include "prx/libSceNKWebKit/include/FunctionDispatcherExports.hpp"
 #include "prx/libSceNKWebKit/include/ExceptionDataExports.hpp"
 #include "prx/libSceNKWebKit/include/InspectorExports.hpp"
 #include "prx/libSceNKWebKit/include/InventoryExports.hpp"

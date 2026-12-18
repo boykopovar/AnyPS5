@@ -1040,8 +1040,6 @@ double APS5_VABI _ZN3WTF17double_conversion23StringToDoubleConverter14StringToDo
 int APS5_VABI _ZN3WTF17wordBreakIteratorENS_10StringViewE();
 int APS5_VABI _ZN3WTF18ExternalStringImpl6createEPKDsjONS_8FunctionIFvPS0_PvjEEE();
 int APS5_VABI _ZN3WTF18ExternalStringImpl6createEPKhjONS_8FunctionIFvPS0_PvjEEE();
-int APS5_VABI _ZN3WTF18FunctionDispatcherC2Ev();
-int APS5_VABI _ZN3WTF18FunctionDispatcherD0Ev();
 int APS5_VABI _ZN3WTF18ParallelHelperPool13doSomeHelpingEv();
 int APS5_VABI _ZN3WTF18ParallelHelperPool13ensureThreadsEj();
 int APS5_VABI _ZN3WTF18ParallelHelperPoolC1EONS_7CStringE();
