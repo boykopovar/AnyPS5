@@ -12,6 +12,7 @@
 #include "prx/libc/include/GuestLocale.hpp"
 #include "SceTypes.hpp"
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <climits>
 #include <cmath>
@@ -151,6 +152,22 @@ bool InputEnded(InputIteratorState<TChar>& first, InputIteratorState<TChar>& las
     return (first.buffer == nullptr) == (last.buffer == nullptr);
 }
 
+template<typename TChar>
+bool TryGetBufferedSpan(InputIteratorState<TChar>& in, char**& nextSlot, const char*& cur, const char*& end) {
+    if (in.buffer == nullptr || in.got) return false;
+    if (!HasBufferedInput(in.buffer, sizeof(TChar), nextSlot)) return false;
+    cur = *nextSlot;
+    end = *StreambufGetEnd(in.buffer);
+    return true;
+}
+
+template<typename TChar>
+TChar ReadBufferedChar(const char* cur) {
+    TChar value{};
+    std::memcpy(&value, cur, sizeof(TChar));
+    return value;
+}
+
 const GuestLocale::Facet* FindFacet(const GuestLocale::IosBase* stream, std::uint64_t& id, GuestLocale::GlobalLocaleHold& hold) {
     std::atomic_ref<std::uint64_t> slot(id);
     if (slot.load() == 0) {
@@ -247,6 +264,67 @@ std::size_t FindAtom(const TChar (&atoms)[TSize], TChar ch) {
     return static_cast<std::size_t>(std::find(atoms, atoms + (TSize - 1), ch) - atoms);
 }
 
+template<std::size_t TSize>
+constexpr std::array<std::uint8_t, 128> MakeDefaultAtomLut(const char (&src)[TSize]) {
+    std::array<std::uint8_t, 128> lut{};
+    lut.fill(255);
+    for (std::size_t i = TSize - 1; i > 0; --i) {
+        const auto uc = static_cast<unsigned char>(src[i - 1]);
+        if (uc < 128) lut[uc] = static_cast<std::uint8_t>(i - 1);
+    }
+    return lut;
+}
+
+template<typename TChar, std::size_t TSize>
+struct AtomMatcher {
+    TChar atoms[TSize]{};
+    std::array<std::uint8_t, 128> lut{};
+    const std::array<std::uint8_t, 128>* activeLut = &lut;
+    bool allAscii = true;
+
+    std::size_t Find(TChar ch) const {
+        const auto uc = static_cast<std::make_unsigned_t<TChar>>(ch);
+        if (uc < 128) {
+            const std::uint8_t idx = (*activeLut)[static_cast<std::size_t>(uc)];
+            return idx < (TSize - 1) ? static_cast<std::size_t>(idx) : (TSize - 1);
+        }
+        if (allAscii) return TSize - 1;
+        return FindAtom(atoms, ch);
+    }
+};
+
+template<std::size_t TSize>
+void InitAtoms(const GuestLocale::IosBase* stream, const char (&src)[TSize], const std::array<std::uint8_t, 128>& defaultLut, AtomMatcher<char, TSize>& matcher) {
+    GuestLocale::GlobalLocaleHold hold;
+    if (const GuestLocale::Facet* ctype = FindFacet(stream, _ZNSt5ctypeIcE2idE_nid_postfix, hold)) {
+        reinterpret_cast<const GuestLocale::CtypeVtable*>(ctype->vtable)->widenRange(ctype, src, src + TSize, matcher.atoms);
+        if (std::memcmp(matcher.atoms, src, TSize - 1) == 0) {
+            matcher.activeLut = &defaultLut;
+            return;
+        }
+        matcher.lut.fill(255);
+        for (std::size_t i = TSize - 1; i > 0; --i) {
+            const auto uc = static_cast<unsigned char>(matcher.atoms[i - 1]);
+            if (uc < 128) matcher.lut[uc] = static_cast<std::uint8_t>(i - 1);
+            else matcher.allAscii = false;
+        }
+        return;
+    }
+    std::memcpy(matcher.atoms, src, TSize);
+    matcher.activeLut = &defaultLut;
+}
+
+template<std::size_t TSize>
+void InitAtoms(const GuestLocale::IosBase* stream, const char (&src)[TSize], const std::array<std::uint8_t, 128>&, AtomMatcher<std::uint16_t, TSize>& matcher) {
+    WidenAtoms(stream, src, matcher.atoms);
+    matcher.lut.fill(255);
+    for (std::size_t i = TSize - 1; i > 0; --i) {
+        const std::uint16_t wc = matcher.atoms[i - 1];
+        if (wc < 128) matcher.lut[static_cast<std::size_t>(wc)] = static_cast<std::uint8_t>(i - 1);
+        else matcher.allAscii = false;
+    }
+}
+
 template<typename TChar>
 bool SkipSeparators(InputIteratorState<TChar>& first, InputIteratorState<TChar>& last, TChar separator) {
     if (separator == TChar{}) return false;
@@ -258,7 +336,35 @@ bool SkipSeparators(InputIteratorState<TChar>& first, InputIteratorState<TChar>&
     return skipped;
 }
 
-bool ValidateGroups(const std::string& grouping, const std::string& groups, std::size_t groupCount) {
+struct GroupBuffer {
+    std::array<char, 64> inlineData{};
+    std::string overflow;
+    std::size_t count = 1;
+
+    explicit GroupBuffer(char initial) { inlineData[0] = initial; }
+
+    char* Current() {
+        return overflow.empty() ? &inlineData[count - 1] : &overflow[count - 1];
+    }
+
+    void PushZero() {
+        if (overflow.empty()) {
+            if (count < inlineData.size()) {
+                inlineData[count++] = '\0';
+                return;
+            }
+            overflow.assign(inlineData.data(), count);
+        }
+        overflow.push_back('\0');
+        ++count;
+    }
+
+    const char* Data() const {
+        return overflow.empty() ? inlineData.data() : overflow.data();
+    }
+};
+
+bool ValidateGroups(const std::string& grouping, const char* groupsData, std::size_t groupCount) {
     const char* iter = grouping.data();
     const char* const end = iter + grouping.size();
     char currentCount = '\0';
@@ -269,7 +375,7 @@ bool ValidateGroups(const std::string& grouping, const std::string& groups, std:
         }
         --groupCount;
         if (currentCount > '\0' && currentCount != CHAR_MAX) {
-            if ((groupCount > 0 && groups[groupCount] != currentCount) || (groupCount == 0 && groups[groupCount] > currentCount)) {
+            if ((groupCount > 0 && groupsData[groupCount] != currentCount) || (groupCount == 0 && groupsData[groupCount] > currentCount)) {
                 return true;
             }
         }
@@ -288,8 +394,10 @@ ParseResult ParseIntField(char* ac, InputIteratorState<TChar>& first, InputItera
     constexpr int SignOffset = 22;
     constexpr int XOffset = 24;
     static constexpr char Src[] = "0123456789ABCDEFabcdef-+Xx";
-    TChar atoms[sizeof(Src)]{};
-    WidenAtoms(stream, Src, atoms);
+    static constexpr auto IntAtomLut = MakeDefaultAtomLut(Src);
+    AtomMatcher<TChar, sizeof(Src)> matcher{};
+    InitAtoms(stream, Src, IntAtomLut, matcher);
+    const TChar (&atoms)[sizeof(Src)] = matcher.atoms;
 
     bool badGrouping = SkipSeparators(first, last, punct.thousandsSep);
     char* ptr = ac;
@@ -326,39 +434,93 @@ ParseResult ParseIntField(char* ac, InputIteratorState<TChar>& first, InputItera
     }
 
     const std::size_t dlen = static_cast<std::size_t>(base == 0 || base == 10 ? 10 : base == 8 ? 8 : 22);
-    std::string groups(1, static_cast<char>(seenDigit));
+    GroupBuffer groups(static_cast<char>(seenDigit));
     std::size_t groupsArrIdx = 0;
+    char* const pe = ac + MaxIntDigits - 1;
+    bool stopped = false;
 
-    for (char* const pe = ac + MaxIntDigits - 1; !InputEnded(first, last); AdvanceChar(first)) {
-        const TChar ch = PeekChar(first);
-        const std::size_t idx = FindAtom(atoms, ch);
-        if (idx < dlen) {
-            *ptr = Src[idx];
-            if ((nonzero || *ptr != '0') && ptr < pe) {
-                ++ptr;
-                nonzero = true;
+    if (punct.thousandsSep == TChar{} && last.buffer == nullptr) {
+        if (first.got) {
+            if (first.buffer == nullptr) {
+                stopped = true;
+            } else {
+                const std::size_t idx = matcher.Find(first.value);
+                if (idx >= dlen) {
+                    stopped = true;
+                } else {
+                    *ptr = Src[idx];
+                    if ((nonzero || *ptr != '0') && ptr < pe) {
+                        ++ptr;
+                        nonzero = true;
+                    }
+                    seenDigit = true;
+                    AdvanceChar(first);
+                }
             }
-            seenDigit = true;
-            if (groups[groupsArrIdx] != CHAR_MAX) ++groups[groupsArrIdx];
-        } else if (punct.thousandsSep == TChar{} || ch != punct.thousandsSep) {
-            break;
-        } else if (groups[groupsArrIdx] == '\0') {
-            badGrouping = true;
-        } else {
-            groups.push_back('\0');
-            ++groupsArrIdx;
+        }
+        if (!stopped) {
+            char** nextSlot = nullptr;
+            const char* cur = nullptr;
+            const char* end = nullptr;
+            if (TryGetBufferedSpan(first, nextSlot, cur, end)) {
+                for (; static_cast<std::size_t>(end - cur) >= sizeof(TChar); cur += sizeof(TChar)) {
+                    const TChar ch = ReadBufferedChar<TChar>(cur);
+                    first.value = ch;
+                    const std::size_t idx = matcher.Find(ch);
+                    if (idx >= dlen) {
+                        *nextSlot = const_cast<char*>(cur);
+                        first.got = true;
+                        stopped = true;
+                        break;
+                    }
+                    *ptr = Src[idx];
+                    if ((nonzero || *ptr != '0') && ptr < pe) {
+                        ++ptr;
+                        nonzero = true;
+                    }
+                    seenDigit = true;
+                }
+                if (!stopped) {
+                    *nextSlot = const_cast<char*>(cur);
+                    first.got = false;
+                }
+            }
+        }
+    }
+
+    if (!stopped) {
+        for (; !InputEnded(first, last); AdvanceChar(first)) {
+            const TChar ch = PeekChar(first);
+            const std::size_t idx = matcher.Find(ch);
+            if (idx < dlen) {
+                *ptr = Src[idx];
+                if ((nonzero || *ptr != '0') && ptr < pe) {
+                    ++ptr;
+                    nonzero = true;
+                }
+                seenDigit = true;
+                char* curCount = groups.Current();
+                if (*curCount != CHAR_MAX) ++(*curCount);
+            } else if (punct.thousandsSep == TChar{} || ch != punct.thousandsSep) {
+                break;
+            } else if (*groups.Current() == '\0') {
+                badGrouping = true;
+            } else {
+                groups.PushZero();
+                ++groupsArrIdx;
+            }
         }
     }
 
     if (groupsArrIdx != 0) {
-        if (groups[groupsArrIdx] > '\0') ++groupsArrIdx;
+        if (*groups.Current() > '\0') ++groupsArrIdx;
         else badGrouping = true;
     }
 
     if (SkipSeparators(first, last, punct.thousandsSep)) badGrouping = true;
 
     if (seenDigit && !badGrouping && groupsArrIdx > 0) {
-        badGrouping = ValidateGroups(punct.grouping, groups, groupsArrIdx);
+        badGrouping = ValidateGroups(punct.grouping, groups.Data(), groupsArrIdx);
     }
 
     if (!seenDigit) return {static_cast<std::int8_t>(~base), false};
@@ -441,8 +603,10 @@ ParseResult ParseFloatField(char* ac, int maxSigDig, InputIteratorState<TChar>& 
     constexpr std::size_t OffsetUpperE = 14;
     constexpr std::size_t OffsetLowerE = 20;
     static constexpr char Src[] = "0123456789ABCDEFabcdef-+XxPp";
-    TChar atoms[sizeof(Src)]{};
-    WidenAtoms(stream, Src, atoms);
+    static constexpr auto FloatAtomLut = MakeDefaultAtomLut(Src);
+    AtomMatcher<TChar, sizeof(Src)> matcher{};
+    InitAtoms(stream, Src, FloatAtomLut, matcher);
+    const TChar (&atoms)[sizeof(Src)] = matcher.atoms;
 
     const TChar positiveSign = atoms[OffsetPosSign];
     const TChar negativeSign = atoms[OffsetNegSign];
@@ -490,26 +654,81 @@ ParseResult ParseFloatField(char* ac, int maxSigDig, InputIteratorState<TChar>& 
     const std::size_t offsetDigitEnd = parseHex ? OffsetHexDigitEnd : OffsetDecDigitEnd;
 
     if (punct.grouping.empty()) {
-        while (!InputEnded(first, last)) {
-            const std::size_t idx = FindAtom(atoms, PeekChar(first));
-            if (idx >= offsetDigitEnd) break;
-            if (significant >= maxSigDig) {
-                ++powerOfRepBase;
-                if (idx > 0) hasUnaccumulatedDigits = true;
-            } else if (idx != 0 || significant != 0) {
-                *ptr++ = Src[idx];
-                ++significant;
+        bool stopped = false;
+        if (last.buffer == nullptr) {
+            if (first.got) {
+                if (first.buffer == nullptr) {
+                    stopped = true;
+                } else {
+                    const std::size_t idx = matcher.Find(first.value);
+                    if (idx >= offsetDigitEnd) {
+                        stopped = true;
+                    } else {
+                        if (significant >= maxSigDig) {
+                            ++powerOfRepBase;
+                            if (idx > 0) hasUnaccumulatedDigits = true;
+                        } else if (idx != 0 || significant != 0) {
+                            *ptr++ = Src[idx];
+                            ++significant;
+                        }
+                        seenDigit = true;
+                        AdvanceChar(first);
+                    }
+                }
             }
-            seenDigit = true;
-            AdvanceChar(first);
+            if (!stopped) {
+                char** nextSlot = nullptr;
+                const char* cur = nullptr;
+                const char* end = nullptr;
+                if (TryGetBufferedSpan(first, nextSlot, cur, end)) {
+                    for (; static_cast<std::size_t>(end - cur) >= sizeof(TChar); cur += sizeof(TChar)) {
+                        const TChar ch = ReadBufferedChar<TChar>(cur);
+                        first.value = ch;
+                        const std::size_t idx = matcher.Find(ch);
+                        if (idx >= offsetDigitEnd) {
+                            *nextSlot = const_cast<char*>(cur);
+                            first.got = true;
+                            stopped = true;
+                            break;
+                        }
+                        if (significant >= maxSigDig) {
+                            ++powerOfRepBase;
+                            if (idx > 0) hasUnaccumulatedDigits = true;
+                        } else if (idx != 0 || significant != 0) {
+                            *ptr++ = Src[idx];
+                            ++significant;
+                        }
+                        seenDigit = true;
+                    }
+                    if (!stopped) {
+                        *nextSlot = const_cast<char*>(cur);
+                        first.got = false;
+                    }
+                }
+            }
+        }
+        if (!stopped) {
+            while (!InputEnded(first, last)) {
+                const std::size_t idx = matcher.Find(PeekChar(first));
+                if (idx >= offsetDigitEnd) break;
+                if (significant >= maxSigDig) {
+                    ++powerOfRepBase;
+                    if (idx > 0) hasUnaccumulatedDigits = true;
+                } else if (idx != 0 || significant != 0) {
+                    *ptr++ = Src[idx];
+                    ++significant;
+                }
+                seenDigit = true;
+                AdvanceChar(first);
+            }
         }
     } else {
         if (!seenDigit && SkipSeparators(first, last, kSeparator)) badGrouping = true;
-        std::string groups(1, initialDecLeadingZero);
+        GroupBuffer groups(initialDecLeadingZero);
         std::size_t groupsArrIdx = 0;
         for (; !InputEnded(first, last); AdvanceChar(first)) {
             const TChar ch = PeekChar(first);
-            const std::size_t idx = FindAtom(atoms, ch);
+            const std::size_t idx = matcher.Find(ch);
             if (idx < offsetDigitEnd) {
                 seenDigit = true;
                 if (significant >= maxSigDig) {
@@ -519,23 +738,24 @@ ParseResult ParseFloatField(char* ac, int maxSigDig, InputIteratorState<TChar>& 
                     *ptr++ = Src[idx];
                     ++significant;
                 }
-                if (groups[groupsArrIdx] != CHAR_MAX) ++groups[groupsArrIdx];
+                char* curCount = groups.Current();
+                if (*curCount != CHAR_MAX) ++(*curCount);
             } else if (ch != kSeparator) {
                 break;
-            } else if (groups[groupsArrIdx] == '\0') {
+            } else if (*groups.Current() == '\0') {
                 badGrouping = true;
             } else {
-                groups.push_back('\0');
+                groups.PushZero();
                 ++groupsArrIdx;
             }
         }
         if (groupsArrIdx != 0) {
-            if (groups[groupsArrIdx] > '\0') ++groupsArrIdx;
+            if (*groups.Current() > '\0') ++groupsArrIdx;
             else badGrouping = true;
         }
         if (SkipSeparators(first, last, kSeparator)) badGrouping = true;
         if (seenDigit && !badGrouping && groupsArrIdx > 0) {
-            badGrouping = ValidateGroups(punct.grouping, groups, groupsArrIdx);
+            badGrouping = ValidateGroups(punct.grouping, groups.Data(), groupsArrIdx);
         }
     }
 
@@ -548,30 +768,111 @@ ParseResult ParseFloatField(char* ac, int maxSigDig, InputIteratorState<TChar>& 
     }
 
     if (significant == 0) {
-        while (!InputEnded(first, last) && PeekChar(first) == zeroWc) {
-            --powerOfRepBase;
-            seenDigit = true;
-            AdvanceChar(first);
+        bool stoppedZero = false;
+        if (last.buffer == nullptr && !first.got) {
+            char** nextSlot = nullptr;
+            const char* cur = nullptr;
+            const char* end = nullptr;
+            if (TryGetBufferedSpan(first, nextSlot, cur, end)) {
+                for (; static_cast<std::size_t>(end - cur) >= sizeof(TChar); cur += sizeof(TChar)) {
+                    const TChar ch = ReadBufferedChar<TChar>(cur);
+                    first.value = ch;
+                    if (ch != zeroWc) {
+                        *nextSlot = const_cast<char*>(cur);
+                        first.got = true;
+                        stoppedZero = true;
+                        break;
+                    }
+                    --powerOfRepBase;
+                    seenDigit = true;
+                }
+                if (!stoppedZero) {
+                    *nextSlot = const_cast<char*>(cur);
+                    first.got = false;
+                }
+            }
+        }
+        if (!stoppedZero) {
+            while (!InputEnded(first, last) && PeekChar(first) == zeroWc) {
+                --powerOfRepBase;
+                seenDigit = true;
+                AdvanceChar(first);
+            }
         }
     }
 
-    while (!InputEnded(first, last)) {
-        const std::size_t idx = FindAtom(atoms, PeekChar(first));
-        if (idx >= offsetDigitEnd) break;
-        if (significant < maxSigDig) {
-            *ptr++ = Src[idx];
-            ++significant;
-        } else if (idx > 0) {
-            hasUnaccumulatedDigits = true;
+    {
+        bool stoppedFrac = false;
+        if (last.buffer == nullptr) {
+            if (first.got) {
+                if (first.buffer == nullptr) {
+                    stoppedFrac = true;
+                } else {
+                    const std::size_t idx = matcher.Find(first.value);
+                    if (idx >= offsetDigitEnd) {
+                        stoppedFrac = true;
+                    } else {
+                        if (significant < maxSigDig) {
+                            *ptr++ = Src[idx];
+                            ++significant;
+                        } else if (idx > 0) {
+                            hasUnaccumulatedDigits = true;
+                        }
+                        seenDigit = true;
+                        AdvanceChar(first);
+                    }
+                }
+            }
+            if (!stoppedFrac) {
+                char** nextSlot = nullptr;
+                const char* cur = nullptr;
+                const char* end = nullptr;
+                if (TryGetBufferedSpan(first, nextSlot, cur, end)) {
+                    for (; static_cast<std::size_t>(end - cur) >= sizeof(TChar); cur += sizeof(TChar)) {
+                        const TChar ch = ReadBufferedChar<TChar>(cur);
+                        first.value = ch;
+                        const std::size_t idx = matcher.Find(ch);
+                        if (idx >= offsetDigitEnd) {
+                            *nextSlot = const_cast<char*>(cur);
+                            first.got = true;
+                            stoppedFrac = true;
+                            break;
+                        }
+                        if (significant < maxSigDig) {
+                            *ptr++ = Src[idx];
+                            ++significant;
+                        } else if (idx > 0) {
+                            hasUnaccumulatedDigits = true;
+                        }
+                        seenDigit = true;
+                    }
+                    if (!stoppedFrac) {
+                        *nextSlot = const_cast<char*>(cur);
+                        first.got = false;
+                    }
+                }
+            }
         }
-        seenDigit = true;
-        AdvanceChar(first);
+        if (!stoppedFrac) {
+            while (!InputEnded(first, last)) {
+                const std::size_t idx = matcher.Find(PeekChar(first));
+                if (idx >= offsetDigitEnd) break;
+                if (significant < maxSigDig) {
+                    *ptr++ = Src[idx];
+                    ++significant;
+                } else if (idx > 0) {
+                    hasUnaccumulatedDigits = true;
+                }
+                seenDigit = true;
+                AdvanceChar(first);
+            }
+        }
     }
 
     if (parseHex && seenDigit && significant == 0 && ptr[-1] == cDecimalPoint) *ptr++ = '0';
 
     if (hasUnaccumulatedDigits) {
-        char& lastGotDigit = ptr[-1] == cDecimalPoint ? ptr[-2] : ptr[-1];
+        char& lastGotDigit = (ptr[-1] == cDecimalPoint) ? ptr[-2] : ptr[-1];
         if (lastGotDigit == '0' || lastGotDigit == (parseHex ? '8' : '5')) ++lastGotDigit;
     }
 
@@ -591,20 +892,96 @@ ParseResult ParseFloatField(char* ac, int maxSigDig, InputIteratorState<TChar>& 
                 AdvanceChar(first);
             }
         }
-        while (!InputEnded(first, last) && PeekChar(first) == zeroWc) {
-            seenDigit = true;
-            AdvanceChar(first);
-        }
-        while (!InputEnded(first, last)) {
-            const std::size_t idx = FindAtom(atoms, PeekChar(first));
-            if (idx >= OffsetDecDigitEnd) break;
-            if (exponentPart < PTRDIFF_MAX / 10 || (exponentPart == PTRDIFF_MAX / 10 && static_cast<std::ptrdiff_t>(idx) <= PTRDIFF_MAX % 10)) {
-                exponentPart = exponentPart * 10 + static_cast<std::ptrdiff_t>(idx);
-            } else {
-                exponentPart = PTRDIFF_MAX;
+        bool stoppedExpZero = false;
+        if (last.buffer == nullptr && !first.got) {
+            char** nextSlot = nullptr;
+            const char* cur = nullptr;
+            const char* end = nullptr;
+            if (TryGetBufferedSpan(first, nextSlot, cur, end)) {
+                for (; static_cast<std::size_t>(end - cur) >= sizeof(TChar); cur += sizeof(TChar)) {
+                    const TChar ch = ReadBufferedChar<TChar>(cur);
+                    first.value = ch;
+                    if (ch != zeroWc) {
+                        *nextSlot = const_cast<char*>(cur);
+                        first.got = true;
+                        stoppedExpZero = true;
+                        break;
+                    }
+                    seenDigit = true;
+                }
+                if (!stoppedExpZero) {
+                    *nextSlot = const_cast<char*>(cur);
+                    first.got = false;
+                }
             }
-            seenDigit = true;
-            AdvanceChar(first);
+        }
+        if (!stoppedExpZero) {
+            while (!InputEnded(first, last) && PeekChar(first) == zeroWc) {
+                seenDigit = true;
+                AdvanceChar(first);
+            }
+        }
+        bool stoppedExp = false;
+        if (last.buffer == nullptr) {
+            if (first.got) {
+                if (first.buffer == nullptr) {
+                    stoppedExp = true;
+                } else {
+                    const std::size_t idx = matcher.Find(first.value);
+                    if (idx >= OffsetDecDigitEnd) {
+                        stoppedExp = true;
+                    } else {
+                        if (exponentPart < PTRDIFF_MAX / 10 || (exponentPart == PTRDIFF_MAX / 10 && static_cast<std::ptrdiff_t>(idx) <= PTRDIFF_MAX % 10)) {
+                            exponentPart = exponentPart * 10 + static_cast<std::ptrdiff_t>(idx);
+                        } else {
+                            exponentPart = PTRDIFF_MAX;
+                        }
+                        seenDigit = true;
+                        AdvanceChar(first);
+                    }
+                }
+            }
+            if (!stoppedExp) {
+                char** nextSlot = nullptr;
+                const char* cur = nullptr;
+                const char* end = nullptr;
+                if (TryGetBufferedSpan(first, nextSlot, cur, end)) {
+                    for (; static_cast<std::size_t>(end - cur) >= sizeof(TChar); cur += sizeof(TChar)) {
+                        const TChar ch = ReadBufferedChar<TChar>(cur);
+                        first.value = ch;
+                        const std::size_t idx = matcher.Find(ch);
+                        if (idx >= OffsetDecDigitEnd) {
+                            *nextSlot = const_cast<char*>(cur);
+                            first.got = true;
+                            stoppedExp = true;
+                            break;
+                        }
+                        if (exponentPart < PTRDIFF_MAX / 10 || (exponentPart == PTRDIFF_MAX / 10 && static_cast<std::ptrdiff_t>(idx) <= PTRDIFF_MAX % 10)) {
+                            exponentPart = exponentPart * 10 + static_cast<std::ptrdiff_t>(idx);
+                        } else {
+                            exponentPart = PTRDIFF_MAX;
+                        }
+                        seenDigit = true;
+                    }
+                    if (!stoppedExp) {
+                        *nextSlot = const_cast<char*>(cur);
+                        first.got = false;
+                    }
+                }
+            }
+        }
+        if (!stoppedExp) {
+            while (!InputEnded(first, last)) {
+                const std::size_t idx = matcher.Find(PeekChar(first));
+                if (idx >= OffsetDecDigitEnd) break;
+                if (exponentPart < PTRDIFF_MAX / 10 || (exponentPart == PTRDIFF_MAX / 10 && static_cast<std::ptrdiff_t>(idx) <= PTRDIFF_MAX % 10)) {
+                    exponentPart = exponentPart * 10 + static_cast<std::ptrdiff_t>(idx);
+                } else {
+                    exponentPart = PTRDIFF_MAX;
+                }
+                seenDigit = true;
+                AdvanceChar(first);
+            }
         }
         if (exponentPartNegative) exponentPart = -exponentPart;
     }
