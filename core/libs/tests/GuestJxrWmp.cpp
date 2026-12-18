@@ -215,6 +215,19 @@ void TestCreate() {
     Require(codecs->createCodec(&IID_PKImageWmpDecode_nid_no_patch, &decoded) == 0 && decoded != nullptr);
     Require(static_cast<Decoder*>(decoded)->copy == decoder->copy);
 
+    void* converter = nullptr;
+    Require(codecs->createFormatConverter(&converter) == 0 && converter != nullptr);
+    auto* converterFunctions = static_cast<Jxr::FormatConverter*>(converter);
+    Require(converterFunctions->initialize != nullptr && converterFunctions->initializeConvert != nullptr);
+    Require(converterFunctions->getPixelFormat != nullptr && converterFunctions->getSourcePixelFormat != nullptr);
+    Require(converterFunctions->getSize != nullptr && converterFunctions->getResolution != nullptr);
+    Require(converterFunctions->copy != nullptr && converterFunctions->convert != nullptr);
+    Require(converterFunctions->release != nullptr);
+    Require(converterFunctions->decoder == nullptr);
+    Require(std::all_of(std::begin(converterFunctions->pixelFormat.bytes), std::end(converterFunctions->pixelFormat.bytes),
+                        [](std::uint8_t value) { return value == 0; }));
+    Require(converterFunctions->release(reinterpret_cast<Jxr::FormatConverter**>(&converter)) == 0 && converter == nullptr);
+
     Require(decoder->release(reinterpret_cast<Decoder**>(&decoded)) == 0 && decoded == nullptr);
     Require(decoder->release(nullptr) == 0);
     Require(decoder->release(&decoder) == 0 && decoder == nullptr);
@@ -224,11 +237,24 @@ void TestCreate() {
     Require(PKFree_nid_postfix(reinterpret_cast<void**>(&generic)) == 0);
     Require(codecs->release(reinterpret_cast<Jxr::CodecFactory**>(&factory)) == 0);
 
+    void* streamFactory = nullptr;
+    Require(PKCreateFactory_nid_postfix(&streamFactory, 0x0101) == 0 && streamFactory != nullptr);
+    auto* streamFunctions = static_cast<Jxr::Factory*>(streamFactory);
+    Require(streamFunctions->createStream != nullptr && streamFunctions->createStreamFromFilename != nullptr);
+    Require(streamFunctions->createStreamFromMemory != nullptr && streamFunctions->release != nullptr);
+    Jxr::PlainStream* stream = nullptr;
+    Require(streamFunctions->createStream(&stream) == 0 && stream != nullptr);
+    Require(stream->initializeFromFilename == nullptr && stream->release == nullptr && stream->file == nullptr);
+    Require(PKFree_nid_postfix(reinterpret_cast<void**>(&stream)) == 0 && stream == nullptr);
+    Require(streamFunctions->release(&streamFunctions) == 0 && streamFunctions == nullptr);
+
     failCalloc = true;
     Jxr::ImageEncode* failedEncoder = reinterpret_cast<Jxr::ImageEncode*>(1);
     Require(PKImageEncode_Create_WMP_nid_postfix(&failedEncoder) == OutOfMemory && failedEncoder == nullptr);
     void* failedDecoder = nullptr;
     Require(PKImageDecode_Create_WMP_nid_postfix(&failedDecoder) == OutOfMemory && failedDecoder == nullptr);
+    void* failedFactory = reinterpret_cast<void*>(1);
+    Require(PKCreateFactory_nid_postfix(&failedFactory, 0x0101) == OutOfMemory && failedFactory == nullptr);
     failCalloc = false;
     RequireThrow(std::invalid_argument, [] { PKImageEncode_Create_WMP_nid_postfix(nullptr); });
     RequireThrow(std::invalid_argument, [] { PKImageDecode_Create_WMP_nid_postfix(nullptr); });

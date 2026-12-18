@@ -4,6 +4,7 @@
 #include "prx/libc/include/ApplicationHeap.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -11,22 +12,59 @@
 #include <cstdlib>
 #include <cstring>
 #include <initializer_list>
+#include <limits>
 #include <source_location>
 #include <stdexcept>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 namespace {
 
 using Bytes = std::vector<unsigned char>;
 
+constexpr int NestedAsn1Error = 58;
+constexpr int MallocFailure = 65;
+constexpr int AuxError = 100;
+
 std::unordered_map<void*, std::size_t> allocations;
 int allocationsUntilFailure = -1;
+
+struct GeneralNameAllocationProbe {
+    std::vector<std::uintptr_t> matches;
+    std::size_t failAt = 0;
+};
+
+GeneralNameAllocationProbe* generalNameAllocationProbe = nullptr;
 
 void Require(bool condition, std::source_location location = std::source_location::current()) {
     if (condition) return;
     std::fprintf(stderr, "LibreSSL3 X509_CRL check failed at line %u\n", location.line());
     std::abort();
+}
+
+template <typename Callable>
+void RequireFault(Callable call, std::string_view function, std::source_location location = std::source_location::current()) {
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        const std::string_view message = error.what();
+        Require(message.starts_with(function) && message.find("faults on") != std::string_view::npos, location);
+        return;
+    }
+    Require(false, location);
 }
 
 template <typename Callable>
@@ -40,10 +78,12 @@ void RequireInvalidArgument(Callable call, std::source_location location = std::
 }
 
 template <typename Callable>
-void RequireNotImplemented(Callable call, std::source_location location = std::source_location::current()) {
+void RequireNotImplemented(Callable call, std::string_view expected = {},
+    std::source_location location = std::source_location::current()) {
     try {
         call();
-    } catch (const std::runtime_error&) {
+    } catch (const std::runtime_error& error) {
+        Require(expected.empty() || std::string_view(error.what()) == expected, location);
         return;
     }
     Require(false, location);
@@ -68,6 +108,11 @@ void APS5_VABI Free_nid_no_patch(void* pointer) {
 }
 
 void* APS5_VABI Callocate_nid_no_patch(std::size_t count, std::size_t size) {
+    auto* const probe = count == 1 && size == sizeof(LibreSslGeneralName) ? generalNameAllocationProbe : nullptr;
+    if (probe && probe->matches.size() + 1 == probe->failAt) {
+        probe->matches.push_back(0);
+        return nullptr;
+    }
     if (allocationsUntilFailure == 0) {
         allocationsUntilFailure = -1;
         return nullptr;
@@ -76,16 +121,17 @@ void* APS5_VABI Callocate_nid_no_patch(std::size_t count, std::size_t size) {
     void* result = std::calloc(count == 0 ? 1 : count, size == 0 ? 1 : size);
     Require(result != nullptr);
     allocations.emplace(result, count * size);
+    if (probe) probe->matches.push_back(reinterpret_cast<std::uintptr_t>(result));
     return result;
 }
 
 void* APS5_VABI Reallocate_nid_no_patch(void* pointer, std::size_t size) {
+    if (!pointer) return Allocate_nid_no_patch(size);
     if (allocationsUntilFailure == 0) {
         allocationsUntilFailure = -1;
         return nullptr;
     }
     if (allocationsUntilFailure > 0) --allocationsUntilFailure;
-    if (!pointer) return Allocate_nid_no_patch(size);
     Require(allocations.erase(pointer) == 1);
     void* result = std::realloc(pointer, size == 0 ? 1 : size);
     Require(result != nullptr);
@@ -445,7 +491,7 @@ void TestParsedStructure() {
     RequireString(first->revocationDate, 23, "240102000000Z");
     Require(first->extensions == nullptr);
     Require(first->issuer == nullptr);
-    Require(first->reason == 0);
+    Require(first->reason == -1);
     const LibreSsl3Revoked* second = RevokedEntryAt(crl, 1);
     Require(second != nullptr);
     RequireInteger(second->serialNumber, {0x10, 0x02});
@@ -572,6 +618,15 @@ void TestExtensions() {
     Require(allocations.empty());
 }
 
+bool GetExtensionFaults(const LibreSsl3X509Crl* crl) {
+    try {
+        X509_CRL_get_ext_d2i_nid_postfix(crl, 88, nullptr, nullptr);
+    } catch (const std::runtime_error& error) {
+        return std::string_view(error.what()).find("faults on") != std::string_view::npos;
+    }
+    return false;
+}
+
 void TestExtensionArgumentErrors() {
     const Bytes der = BuildCrl(Join({
         TbsHead(),
@@ -582,6 +637,10 @@ void TestExtensionArgumentErrors() {
     RequireInvalidArgument([&] { X509_CRL_get_ext_d2i_nid_postfix(nullptr, 88, nullptr, nullptr); });
     LibreSsl3X509Crl withoutInfo{};
     RequireInvalidArgument([&] { X509_CRL_get_ext_d2i_nid_postfix(&withoutInfo, 88, nullptr, nullptr); });
+    Require(GetExtensionFaults(reinterpret_cast<const LibreSsl3X509Crl*>(static_cast<std::uintptr_t>(0x10))));
+    LibreSsl3X509Crl badInfo{};
+    badInfo.crl = reinterpret_cast<LibreSsl3CrlInfo*>(static_cast<std::uintptr_t>(0x10));
+    Require(GetExtensionFaults(&badInfo));
     FreeCrlValue(crl);
     Require(allocations.empty());
 }
@@ -617,11 +676,20 @@ void TestGet0ByCert() {
     LibreSsl3CertificateInfo withoutSerialInfo{};
     LibreSsl3Certificate withoutSerial{};
     SetCertificate(withoutSerial, withoutSerialInfo, nullptr, nullptr);
-    Require(X509_CRL_get0_by_cert_nid_postfix(crl, nullptr, &withoutSerial) == -1);
-    Require(X509_CRL_get0_by_cert_nid_postfix(crl, nullptr, nullptr) == -1);
-    Require(X509_CRL_get0_by_cert_nid_postfix(nullptr, nullptr, &matchingCertificate) == -1);
+    RequireFault([&] { X509_CRL_get0_by_cert_nid_postfix(crl, nullptr, &withoutSerial); }, "X509_CRL_get0_by_cert_nid_postfix");
+    LibreSsl3CrlInfo withoutRevokedInfo{};
+    LibreSsl3X509Crl withoutRevoked{};
+    withoutRevoked.crl = &withoutRevokedInfo;
+    Require(X509_CRL_get0_by_cert_nid_postfix(&withoutRevoked, nullptr, &withoutSerial) == 0);
+    LibreSsl3Stack noRevoked{};
+    withoutRevokedInfo.revoked = &noRevoked;
+    Require(X509_CRL_get0_by_cert_nid_postfix(&withoutRevoked, nullptr, &withoutSerial) == 0);
+    RequireFault([&] { X509_CRL_get0_by_cert_nid_postfix(crl, nullptr, nullptr); }, "X509_CRL_get0_by_cert_nid_postfix");
+    RequireFault([&] { X509_CRL_get0_by_cert_nid_postfix(nullptr, nullptr, &matchingCertificate); }, "X509_CRL_get0_by_cert_nid_postfix");
     LibreSsl3X509Crl withoutInfo{};
-    Require(X509_CRL_get0_by_cert_nid_postfix(&withoutInfo, nullptr, &matchingCertificate) == -1);
+    RequireFault([&] { X509_CRL_get0_by_cert_nid_postfix(&withoutInfo, nullptr, &matchingCertificate); }, "X509_CRL_get0_by_cert_nid_postfix");
+    LibreSsl3Certificate certificateWithoutInfo{};
+    RequireFault([&] { X509_CRL_get0_by_cert_nid_postfix(crl, nullptr, &certificateWithoutInfo); }, "X509_CRL_get0_by_cert_nid_postfix");
 
     LibreSsl3CertificateInfo matchingIssuerInfo{};
     LibreSsl3Certificate matchingIssuer{};
@@ -702,7 +770,11 @@ void TestCertificateIssuerEntries() {
     const LibreSslX509Name* crlIssuer = crl->crl->issuer;
     const LibreSslX509Name* otherIssuer = other->crl->issuer;
     Require(RevokedEntryAt(crl, 1)->extensions != nullptr && RevokedEntryAt(crl, 1)->extensions->num == 1);
-    for (int index = 0; index < 4; ++index) Require(RevokedEntryAt(crl, index)->issuer == nullptr);
+    Require(crl->issuers != nullptr && crl->issuers->num == 1);
+    Require(crl->issuers->data[0] == reinterpret_cast<const char*>(RevokedEntryAt(crl, 1)->issuer));
+    Require(RevokedEntryAt(crl, 0)->issuer == nullptr);
+    Require(RevokedEntryAt(crl, 1)->issuer != nullptr && RevokedEntryAt(crl, 1)->issuer->num == 1);
+    for (const int index : {2, 3}) Require(RevokedEntryAt(crl, index)->issuer == RevokedEntryAt(crl, 1)->issuer);
     Require(RevokedEntryAt(crl, 3)->reason == 8);
 
     LibreSsl3Revoked* found = nullptr;
@@ -713,13 +785,17 @@ void TestCertificateIssuerEntries() {
     Require(LookupSerial(crl, 0x05, nullptr, nullptr) == 0);
     Require(LookupSerial(crl, 0x05, otherIssuer, nullptr) == 0);
 
-    for (const int low : {0x02, 0x03, 0x04}) {
-        for (const LibreSslX509Name* issuer : {otherIssuer, crlIssuer, static_cast<const LibreSslX509Name*>(nullptr)}) {
-            found = nullptr;
-            RequireNotImplemented([&] { LookupSerial(crl, low, issuer, &found); });
-            Require(found == nullptr);
-        }
-    }
+    found = nullptr;
+    Require(LookupSerial(crl, 0x02, otherIssuer, &found) == 1);
+    Require(reinterpret_cast<const void*>(found) == reinterpret_cast<const void*>(RevokedEntryAt(crl, 1)));
+    Require(LookupSerial(crl, 0x02, crlIssuer, nullptr) == 0);
+    Require(LookupSerial(crl, 0x02, nullptr, nullptr) == 0);
+    Require(LookupSerial(crl, 0x03, otherIssuer, nullptr) == 1);
+    Require(LookupSerial(crl, 0x03, crlIssuer, nullptr) == 0);
+    Require(LookupSerial(crl, 0x03, nullptr, nullptr) == 0);
+    Require(LookupSerial(crl, 0x04, otherIssuer, nullptr) == 2);
+    Require(LookupSerial(crl, 0x04, crlIssuer, nullptr) == 0);
+    Require(LookupSerial(crl, 0x04, nullptr, nullptr) == 0);
 
     LibreSsl3X509Crl* second = Parse(BuildCrl(Join({
         TbsHead(),
@@ -728,7 +804,8 @@ void TestCertificateIssuerEntries() {
     })));
     Require(second != nullptr);
     Require(RevokedEntryAt(second, 0)->extensions->num == 2 && RevokedEntryAt(second, 0)->reason == 1);
-    RequireNotImplemented([&] { LookupSerial(second, 0x01, otherIssuer, nullptr); });
+    Require(LookupSerial(second, 0x01, otherIssuer, nullptr) == 1);
+    Require(LookupSerial(second, 0x01, crlIssuer, nullptr) == 0);
     Require(LookupSerial(second, 0x02, otherIssuer, nullptr) == 0);
 
     LibreSsl3X509Crl* direct = Parse(BuildCrl(Join({
@@ -748,6 +825,740 @@ void TestCertificateIssuerEntries() {
     FreeCrlValue(second);
     FreeCrlValue(other);
     FreeCrlValue(crl);
+    RequireQueue({});
+    Require(allocations.empty());
+}
+
+constexpr const char FiveNamesCrlHex[] =
+    "3082012c3081df020101300506032b657030123110300e06035504030c0754657374204341170d323430313031303030"
+    "3030305a3081af308198020101170d3234303130323030303030305a3081833081800603551d1d0101ff04763074a415"
+    "30133111300f06035504030c084f74686572204341a41530133111300f06035504030c085468697264204341a4163014"
+    "3112301006035504030c09466f75727468204341a41530133111300f06035504030c084f74686572204341a415301331"
+    "11300f06035504030c0854686972642043413012020102170d3234303130323030303030305a300506032b6570034100"
+    "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a"
+    "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a";
+
+constexpr const char IndirectCrlHex[] =
+    "3082014b3081fe020101300506032b657030123110300e06035504030c0754657374204341170d323430313031303030"
+    "3030305a3081ce3012020101170d3234303130323030303030305a3039020102170d3234303130323030303030305a30"
+    "2530230603551d1d0101ff04193017a41530133111300f06035504030c084f746865722043413020020103170d323430"
+    "3130323030303030305a300c300a0603551d1504030a01083039020104170d3234303130323030303030305a30253023"
+    "0603551d1d0101ff04193017a41530133111300f06035504030c0854686972642043413020020105170d323430313032"
+    "3030303030305a300c300a0603551d1504030a0101300506032b6570034100565a96eb6b3da972631048c7755bda412a"
+    "60a195473320813afd51e28f96a3936a6565ef3de5fa91901a48ef619ba931b45ee9124ab13bc868b5a0c3cc2e4f06";
+
+constexpr const char DirectCrlHex[] =
+    "3081bf3073020101300506032b657030123110300e06035504030c0754657374204341170d3234303130313030303030"
+    "305a30443020020101170d3234303130323030303030305a300c300a0603551d1504030a01013020020102170d323430"
+    "3130323030303030305a300c300a0603551d1504030a0108300506032b65700341006864c5547b18fbc565f805823fff"
+    "98eb55a40fc36d42b5155ac5e6f946752034aa91c20abd1c72158cb63908d3a99de0a76f1ecc024ab0e27119ba49ea9c"
+    "df07";
+
+constexpr const char EmptyNamesCrlHex[] =
+    "3081b33067020101300506032b657030123110300e06035504030c0754657374204341170d3234303130313030303030"
+    "305a30383022020101170d3234303130323030303030305a300e300c0603551d1d0101ff040230003012020102170d32"
+    "34303130323030303030305a300506032b65700341005a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a"
+    "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a";
+
+constexpr const char TrailingNamesCrlHex[] =
+    "3081cd308180020101300506032b657030123110300e06035504030c0754657374204341170d32343031303130303030"
+    "30305a3051303b020101170d3234303130323030303030305a302730250603551d1d0101ff041b3017a4153013311130"
+    "0f06035504030c084f7468657220434105003012020102170d3234303130323030303030305a300506032b6570034100"
+    "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a"
+    "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a";
+
+constexpr const char TwoNamesCrlHex[] =
+    "3082011e3081d1020101300506032b657030123110300e06035504030c0754657374204341170d323430313031303030"
+    "3030305a3081a13050020101170d3234303130323030303030305a303c303a0603551d1d0101ff0430302ea415301331"
+    "11300f06035504030c084f74686572204341a41530133111300f06035504030c0854686972642043413012020102170d"
+    "3234303130323030303030305a3039020103170d3234303130323030303030305a302530230603551d1d0101ff041930"
+    "17a41530133111300f06035504030c085468697264204341300506032b65700341005a5a5a5a5a5a5a5a5a5a5a5a5a5a"
+    "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a"
+    "5a5a";
+
+constexpr const char SameSerialCrlHex[] =
+    "3082013a3081ed020101300506032b657030123110300e06035504030c0754657374204341170d323430313031303030"
+    "3030305a3081bd3045020101170d3234303130323030303030305a303130230603551d1d0101ff04193017a415301331"
+    "11300f06035504030c084f74686572204341300a0603551d1504030a01083039020102170d3234303130323030303030"
+    "305a302530230603551d1d0101ff04193017a41530133111300f06035504030c0854686972642043413039020101170d"
+    "3234303130323030303030305a302530230603551d1d0101ff04193017a41530133111300f06035504030c0854686972"
+    "64204341300506032b65700341005a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a"
+    "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a";
+
+constexpr const char FourIssuersCrlHex[] =
+    "3082016b3082011d020101300506032b657030123110300e06035504030c0754657374204341170d3234303130313030"
+    "303030305a3081ed3039020101170d3234303130323030303030305a302530230603551d1d0101ff04193017a4153013"
+    "3111300f06035504030c084f746865722043413039020102170d3234303130323030303030305a302530230603551d1d"
+    "0101ff04193017a41530133111300f06035504030c085468697264204341303a020103170d3234303130323030303030"
+    "305a302630240603551d1d0101ff041a3018a41630143112301006035504030c09466f75727468204341303902010417"
+    "0d3234303130323030303030305a302530230603551d1d0101ff04193017a41530133111300f06035504030c08466966"
+    "7468204341300506032b65700341005a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a"
+    "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a";
+
+LibreSsl3X509Crl* NamedCrl(const char* commonName) {
+    LibreSsl3X509Crl* crl = Parse(CrlWithIssuer(IssuerName(commonName)));
+    Require(crl != nullptr);
+    return crl;
+}
+
+int LookupSerialBytes(LibreSsl3X509Crl* crl, const Bytes& serial, const LibreSslX509Name* issuer, LibreSsl3Revoked** found) {
+    Bytes content = serial;
+    Asn1String value{};
+    value.length = static_cast<int>(content.size());
+    value.type = 2;
+    value.data = content.data();
+    LibreSsl3CertificateInfo info{};
+    LibreSsl3Certificate certificate{};
+    SetCertificate(certificate, info, &value, issuer);
+    return X509_CRL_get0_by_cert_nid_postfix(crl, found, &certificate);
+}
+
+struct Expected {
+    unsigned char serial;
+    const LibreSslX509Name* issuer;
+    int result;
+    int index;
+};
+
+void RequireExpected(LibreSsl3X509Crl* crl, const Expected& expected) {
+    LibreSsl3Revoked* found = nullptr;
+    Require(LookupSerialBytes(crl, Bytes{expected.serial}, expected.issuer, &found) == expected.result);
+    if (expected.index < 0) {
+        Require(found == nullptr);
+    } else {
+        Require(found == RevokedEntryAt(crl, expected.index));
+    }
+}
+
+void TestOracleIndirectCrl() {
+    LibreSsl3X509Crl* indirectCrl = Parse(Hex(IndirectCrlHex));
+    Require(indirectCrl != nullptr);
+    Require(indirectCrl->flags == 0);
+    Require(indirectCrl->issuers != nullptr && indirectCrl->issuers->num == 2);
+    LibreSsl3X509Crl* other = NamedCrl("Other CA");
+    LibreSsl3X509Crl* third = NamedCrl("Third CA");
+    LibreSsl3X509Crl* fourth = NamedCrl("Fourth CA");
+    const LibreSslX509Name* test = indirectCrl->crl->issuer;
+    const LibreSslX509Name* otherName = other->crl->issuer;
+    const LibreSslX509Name* thirdName = third->crl->issuer;
+    const LibreSslX509Name* fourthName = fourth->crl->issuer;
+    const Expected indirectExpected[] = {
+        {0x01, nullptr, 1, 0}, {0x01, test, 1, 0}, {0x01, otherName, 0, -1}, {0x01, thirdName, 0, -1}, {0x01, fourthName, 0, -1},
+        {0x02, nullptr, 0, -1}, {0x02, test, 0, -1}, {0x02, otherName, 1, 1}, {0x02, thirdName, 0, -1}, {0x02, fourthName, 0, -1},
+        {0x03, nullptr, 0, -1}, {0x03, test, 0, -1}, {0x03, otherName, 2, 2}, {0x03, thirdName, 0, -1}, {0x03, fourthName, 0, -1},
+        {0x04, nullptr, 0, -1}, {0x04, test, 0, -1}, {0x04, otherName, 0, -1}, {0x04, thirdName, 1, 3}, {0x04, fourthName, 0, -1},
+        {0x05, nullptr, 0, -1}, {0x05, test, 0, -1}, {0x05, otherName, 0, -1}, {0x05, thirdName, 1, 4}, {0x05, fourthName, 0, -1},
+        {0x06, nullptr, 0, -1}, {0x06, test, 0, -1}, {0x06, otherName, 0, -1}, {0x06, thirdName, 0, -1}, {0x06, fourthName, 0, -1},
+    };
+    for (const Expected& row : indirectExpected) RequireExpected(indirectCrl, row);
+    Require(RevokedEntryAt(indirectCrl, 0)->issuer == nullptr && RevokedEntryAt(indirectCrl, 0)->reason == -1);
+    Require(RevokedEntryAt(indirectCrl, 1)->issuer != nullptr && RevokedEntryAt(indirectCrl, 1)->issuer->num == 1 &&
+            RevokedEntryAt(indirectCrl, 1)->reason == -1);
+    Require(RevokedEntryAt(indirectCrl, 2)->issuer == RevokedEntryAt(indirectCrl, 1)->issuer &&
+            RevokedEntryAt(indirectCrl, 2)->reason == 8);
+    Require(RevokedEntryAt(indirectCrl, 3)->issuer != RevokedEntryAt(indirectCrl, 1)->issuer &&
+            RevokedEntryAt(indirectCrl, 3)->issuer != nullptr && RevokedEntryAt(indirectCrl, 3)->issuer->num == 1 &&
+            RevokedEntryAt(indirectCrl, 3)->reason == -1);
+    Require(RevokedEntryAt(indirectCrl, 4)->issuer == RevokedEntryAt(indirectCrl, 3)->issuer &&
+            RevokedEntryAt(indirectCrl, 4)->reason == 1);
+    Require(indirectCrl->issuers->data[0] == reinterpret_cast<const char*>(RevokedEntryAt(indirectCrl, 1)->issuer));
+    Require(indirectCrl->issuers->data[1] == reinterpret_cast<const char*>(RevokedEntryAt(indirectCrl, 3)->issuer));
+    FreeCrlValue(fourth);
+    FreeCrlValue(third);
+    FreeCrlValue(other);
+    FreeCrlValue(indirectCrl);
+    RequireQueue({});
+    Require(allocations.empty());
+}
+
+void TestOracleDirectCrl() {
+    LibreSsl3X509Crl* directCrl = Parse(Hex(DirectCrlHex));
+    Require(directCrl != nullptr);
+    Require(directCrl->flags == 0);
+    Require(directCrl->issuers == nullptr);
+    Require(RevokedEntryAt(directCrl, 0)->issuer == nullptr && RevokedEntryAt(directCrl, 0)->reason == 1);
+    Require(RevokedEntryAt(directCrl, 1)->issuer == nullptr && RevokedEntryAt(directCrl, 1)->reason == 8);
+    LibreSsl3X509Crl* other = NamedCrl("Other CA");
+    const LibreSslX509Name* test = directCrl->crl->issuer;
+    const LibreSslX509Name* otherName = other->crl->issuer;
+    const Expected directExpected[] = {
+        {0x01, nullptr, 1, 0}, {0x01, test, 1, 0}, {0x01, otherName, 0, -1},
+        {0x02, nullptr, 2, 1}, {0x02, test, 2, 1}, {0x02, otherName, 0, -1},
+        {0x03, nullptr, 0, -1}, {0x03, test, 0, -1}, {0x03, otherName, 0, -1},
+    };
+    for (const Expected& row : directExpected) RequireExpected(directCrl, row);
+
+    LibreSsl3X509Crl* fallbackCrl = Parse(Hex(
+        "3081b53069020101300506032b657030123110300e06035504030c0754657374204341170d323430313031303030"
+        "3030305a303a3038020101170d3234303130323030303030305a302430220603551d1d0101ff04183016a41430"
+        "123110300e06035504030c0754657374204341300506032b65700341005a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a"
+        "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a"
+        "5a5a5a"));
+    Require(fallbackCrl != nullptr);
+    Require(fallbackCrl->flags == 0);
+    Require(fallbackCrl->issuers != nullptr && fallbackCrl->issuers->num == 1);
+    Require(RevokedEntryAt(fallbackCrl, 0)->issuer != nullptr && RevokedEntryAt(fallbackCrl, 0)->issuer->num == 1);
+    RequireExpected(fallbackCrl, {0x01, nullptr, 1, 0});
+    RequireExpected(fallbackCrl, {0x01, fallbackCrl->crl->issuer, 1, 0});
+    RequireExpected(fallbackCrl, {0x01, otherName, 0, -1});
+    FreeCrlValue(fallbackCrl);
+
+    FreeCrlValue(other);
+    FreeCrlValue(directCrl);
+    RequireQueue({});
+    Require(allocations.empty());
+}
+
+void TestOracleCertificateIssuerForms() {
+    LibreSsl3X509Crl* emptyNames = Parse(Hex(EmptyNamesCrlHex));
+    LibreSsl3X509Crl* trailingNames = Parse(Hex(TrailingNamesCrlHex));
+    LibreSsl3X509Crl* twoNames = Parse(Hex(TwoNamesCrlHex));
+    LibreSsl3X509Crl* sameSerial = Parse(Hex(SameSerialCrlHex));
+    Require(emptyNames != nullptr && trailingNames != nullptr && twoNames != nullptr && sameSerial != nullptr);
+    Require(emptyNames->flags == 0);
+    Require(emptyNames->issuers != nullptr && emptyNames->issuers->num == 1);
+    Require(RevokedEntryAt(emptyNames, 0)->issuer != nullptr && RevokedEntryAt(emptyNames, 0)->issuer->num == 0 &&
+            RevokedEntryAt(emptyNames, 0)->reason == -1);
+    Require(RevokedEntryAt(emptyNames, 1)->issuer != nullptr && RevokedEntryAt(emptyNames, 1)->issuer->num == 0 &&
+            RevokedEntryAt(emptyNames, 1)->reason == -1);
+    Require(trailingNames->flags == 0);
+    Require(RevokedEntryAt(trailingNames, 0)->issuer != nullptr && RevokedEntryAt(trailingNames, 0)->issuer->num == 1 &&
+            RevokedEntryAt(trailingNames, 0)->reason == -1);
+    Require(RevokedEntryAt(trailingNames, 1)->issuer != nullptr && RevokedEntryAt(trailingNames, 1)->issuer->num == 1 &&
+            RevokedEntryAt(trailingNames, 1)->reason == -1);
+    Require(twoNames->flags == 0);
+    Require(twoNames->issuers != nullptr && twoNames->issuers->num == 2);
+    Require(RevokedEntryAt(twoNames, 0)->issuer != nullptr && RevokedEntryAt(twoNames, 0)->issuer->num == 2 &&
+            RevokedEntryAt(twoNames, 0)->reason == -1);
+    Require(RevokedEntryAt(twoNames, 1)->issuer != nullptr && RevokedEntryAt(twoNames, 1)->issuer->num == 2 &&
+            RevokedEntryAt(twoNames, 1)->reason == -1);
+    Require(RevokedEntryAt(twoNames, 2)->issuer != nullptr && RevokedEntryAt(twoNames, 2)->issuer->num == 1 &&
+            RevokedEntryAt(twoNames, 2)->reason == -1);
+    Require(sameSerial->flags == 0);
+    Require(sameSerial->issuers != nullptr && sameSerial->issuers->num == 3);
+    Require(RevokedEntryAt(sameSerial, 0)->issuer != nullptr && RevokedEntryAt(sameSerial, 0)->issuer->num == 1 &&
+            RevokedEntryAt(sameSerial, 0)->reason == 8);
+    Require(RevokedEntryAt(sameSerial, 1)->issuer != nullptr && RevokedEntryAt(sameSerial, 1)->issuer->num == 1 &&
+            RevokedEntryAt(sameSerial, 1)->reason == -1);
+    Require(RevokedEntryAt(sameSerial, 2)->issuer != nullptr && RevokedEntryAt(sameSerial, 2)->issuer->num == 1 &&
+            RevokedEntryAt(sameSerial, 2)->reason == -1);
+    LibreSsl3X509Crl* other = NamedCrl("Other CA");
+    LibreSsl3X509Crl* third = NamedCrl("Third CA");
+    const LibreSslX509Name* otherName = other->crl->issuer;
+    const LibreSslX509Name* thirdName = third->crl->issuer;
+
+    const Expected emptyRows[] = {
+        {0x01, nullptr, 0, -1}, {0x01, emptyNames->crl->issuer, 0, -1}, {0x01, otherName, 0, -1},
+        {0x02, nullptr, 0, -1}, {0x02, otherName, 0, -1},
+    };
+    for (const Expected& row : emptyRows) RequireExpected(emptyNames, row);
+
+    const Expected trailingRows[] = {
+        {0x01, otherName, 1, 0}, {0x01, thirdName, 0, -1}, {0x01, trailingNames->crl->issuer, 0, -1},
+        {0x01, nullptr, 0, -1}, {0x02, otherName, 1, 1}, {0x02, trailingNames->crl->issuer, 0, -1},
+    };
+    for (const Expected& row : trailingRows) RequireExpected(trailingNames, row);
+
+    const Expected twoNamesRows[] = {
+        {0x01, otherName, 1, 0}, {0x01, thirdName, 1, 0}, {0x01, twoNames->crl->issuer, 0, -1},
+        {0x02, otherName, 1, 1}, {0x02, thirdName, 1, 1},
+        {0x03, thirdName, 1, 2}, {0x03, otherName, 0, -1},
+    };
+    for (const Expected& row : twoNamesRows) RequireExpected(twoNames, row);
+
+    const Expected sameSerialRows[] = {
+        {0x01, otherName, 2, 0}, {0x01, thirdName, 1, 2}, {0x01, sameSerial->crl->issuer, 0, -1},
+        {0x01, nullptr, 0, -1}, {0x02, thirdName, 1, 1}, {0x02, otherName, 0, -1},
+    };
+    for (const Expected& row : sameSerialRows) RequireExpected(sameSerial, row);
+
+    LibreSsl3X509Crl* noncritical = Parse(BuildCrl(Join({
+        TbsHead(),
+        Tlv(0x30, Join({
+            RevokedEntryWithExtensions(Bytes{0x01}, Extension({0x55, 0x1d, 0x1d}, false, Sequence({Tlv(0xa4, IssuerName("Other CA"))}))),
+            RevokedEntry(Bytes{0x02}),
+        })),
+    })));
+    Require(noncritical != nullptr);
+    Require(noncritical->flags == 0);
+    Require(RevokedEntryAt(noncritical, 0)->issuer != nullptr && RevokedEntryAt(noncritical, 0)->issuer->num == 1);
+    Require(RevokedEntryAt(noncritical, 1)->issuer == RevokedEntryAt(noncritical, 0)->issuer);
+    RequireExpected(noncritical, {0x01, otherName, 1, 0});
+    RequireExpected(noncritical, {0x01, noncritical->crl->issuer, 0, -1});
+    RequireExpected(noncritical, {0x02, otherName, 1, 1});
+    FreeCrlValue(noncritical);
+
+    for (const char* validHex : {
+             "3081b8306c020101300506032b657030123110300e06035504030c0754657374204341170d3234303130313030"
+             "303030305a303d303b020101170d3234303130323030303030305a302730250603551d1d0101ff041b3080a4"
+             "1530133111300f06035504030c084f746865722043410000300506032b65700341005a5a5a5a5a5a5a5a5a5a"
+             "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a"
+             "5a5a5a5a5a5a5a5a5a5a",
+             "3081b8306c020101300506032b657030123110300e06035504030c0754657374204341170d3234303130313030"
+             "303030305a303d303b020101170d3234303130323030303030305a302730250603551d1d0101ff041b3019a4"
+             "8030133111300f06035504030c084f746865722043410000300506032b65700341005a5a5a5a5a5a5a5a5a5a"
+             "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a"
+             "5a5a5a5a5a5a5a5a5a5a",
+             "3081b6306a020101300506032b657030123110300e06035504030c0754657374204341170d3234303130313030"
+             "303030305a303b3039020101170d3234303130323030303030305a302530230603551d1d0101ff04191017a4"
+             "1530133111300f06035504030c084f74686572204341300506032b65700341005a5a5a5a5a5a5a5a5a5a5a5a"
+             "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a"
+             "5a5a5a5a5a5a5a5a"}) {
+        LibreSsl3X509Crl* berCrl = Parse(Hex(validHex));
+        Require(berCrl != nullptr);
+        Require(berCrl->flags == 0);
+        Require(berCrl->issuers != nullptr && berCrl->issuers->num == 1);
+        Require(RevokedEntryAt(berCrl, 0)->issuer != nullptr && RevokedEntryAt(berCrl, 0)->issuer->num == 1 &&
+                RevokedEntryAt(berCrl, 0)->reason == -1);
+        RequireExpected(berCrl, {0x01, otherName, 1, 0});
+        RequireExpected(berCrl, {0x01, berCrl->crl->issuer, 0, -1});
+        FreeCrlValue(berCrl);
+    }
+
+    LibreSsl3X509Crl* primitiveEmpty = Parse(Hex(
+        "30819f3053020101300506032b657030123110300e06035504030c0754657374204341170d323430313031303030"
+        "3030305a30243022020101170d3234303130323030303030305a300e300c0603551d1d0101ff04021000300506"
+        "032b65700341005a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a"
+        "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a"));
+    Require(primitiveEmpty != nullptr);
+    Require(primitiveEmpty->flags == 0);
+    Require(primitiveEmpty->issuers != nullptr && primitiveEmpty->issuers->num == 1);
+    Require(RevokedEntryAt(primitiveEmpty, 0)->issuer != nullptr && RevokedEntryAt(primitiveEmpty, 0)->issuer->num == 0 &&
+            RevokedEntryAt(primitiveEmpty, 0)->reason == -1);
+    RequireExpected(primitiveEmpty, {0x01, otherName, 0, -1});
+    RequireExpected(primitiveEmpty, {0x01, primitiveEmpty->crl->issuer, 0, -1});
+    FreeCrlValue(primitiveEmpty);
+
+    FreeCrlValue(third);
+    FreeCrlValue(other);
+    FreeCrlValue(sameSerial);
+    FreeCrlValue(twoNames);
+    FreeCrlValue(trailingNames);
+    FreeCrlValue(emptyNames);
+    RequireQueue({});
+    Require(allocations.empty());
+}
+
+Bytes SingleEntryCrl(const Bytes& entry) {
+    return BuildCrl(Join({TbsHead(), Tlv(0x30, entry)}));
+}
+
+void TestCertificateIssuerUnsupportedForms() {
+    const Bytes dnsnameDer = SingleEntryCrl(RevokedEntryWithExtensions(Bytes{0x10, 0x01},
+        Extension({0x55, 0x1d, 0x1d}, true, Sequence({Tlv(0x82, Ascii("example.test"))}))));
+    constexpr std::string_view UnsupportedName = "X509_CRL certificateIssuer: GeneralName form not implemented";
+    RequireNotImplemented([&] { Parse(dnsnameDer); }, UnsupportedName);
+    Require(allocations.empty());
+    DrainErrors();
+
+    const Bytes secondEntryDnsname = BuildCrl(Join({
+        TbsHead(),
+        Tlv(0x30, Join({
+            RevokedEntryWithExtensions(Bytes{0x01}, CertificateIssuerExtension("Other CA")),
+            RevokedEntryWithExtensions(Bytes{0x02}, Extension({0x55, 0x1d, 0x1d}, true, Sequence({Tlv(0x82, Ascii("example.test"))}))),
+        })),
+    }));
+    RequireNotImplemented([&] { Parse(secondEntryDnsname); }, UnsupportedName);
+    Require(allocations.empty());
+    DrainErrors();
+
+    LibreSsl3X509Crl* other = NamedCrl("Other CA");
+    LibreSsl3X509Crl* third = NamedCrl("Third CA");
+    const LibreSslX509Name* otherName = other->crl->issuer;
+    const LibreSslX509Name* thirdName = third->crl->issuer;
+
+    LibreSsl3X509Crl* primitiveDirname = Parse(Hex(
+        "3081b6306a020101300506032b657030123110300e06035504030c0754657374204341170d323430313031303030"
+        "3030305a303b3039020101170d3234303130323030303030305a302530230603551d1d0101ff04193017841530"
+        "133111300f06035504030c084f74686572204341300506032b65700341005a5a5a5a5a5a5a5a5a5a5a5a5a5a5a"
+        "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a"
+        "5a5a5a5a"));
+    Require(primitiveDirname != nullptr);
+    Require(primitiveDirname->flags == 0x80);
+    Require(primitiveDirname->issuers == nullptr);
+    Require(RevokedEntryAt(primitiveDirname, 0)->issuer == nullptr);
+    Require(RevokedEntryAt(primitiveDirname, 0)->reason == 0);
+    RequireQueue({120, 58, 58});
+    const Expected primitiveDirnameRows[] = {
+        {0x01, otherName, 0, -1}, {0x01, thirdName, 0, -1},
+        {0x01, primitiveDirname->crl->issuer, 1, 0}, {0x01, nullptr, 1, 0},
+    };
+    for (const Expected& row : primitiveDirnameRows) RequireExpected(primitiveDirname, row);
+    FreeCrlValue(primitiveDirname);
+
+    LibreSsl3X509Crl* dirnameTrailing = Parse(Hex(
+        "3081cd308180020101300506032b657030123110300e06035504030c0754657374204341170d32343031303130"
+        "30303030305a3051303b020101170d3234303130323030303030305a302730250603551d1d0101ff041b3019a4"
+        "1730133111300f06035504030c084f7468657220434105003012020102170d3234303130323030303030305a30"
+        "0506032b65700341005a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a"
+        "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a"));
+    Require(dirnameTrailing != nullptr);
+    Require(dirnameTrailing->flags == 0x80);
+    Require(RevokedEntryAt(dirnameTrailing, 0)->issuer == nullptr &&
+            RevokedEntryAt(dirnameTrailing, 0)->reason == 0);
+    Require(RevokedEntryAt(dirnameTrailing, 1)->issuer == nullptr &&
+            RevokedEntryAt(dirnameTrailing, 1)->reason == 0);
+    RequireQueue({148, 58, 58});
+    const Expected dirnameTrailingRows[] = {
+        {0x01, otherName, 0, -1}, {0x01, dirnameTrailing->crl->issuer, 1, 0}, {0x01, nullptr, 1, 0},
+        {0x02, otherName, 0, -1}, {0x02, dirnameTrailing->crl->issuer, 1, 1}, {0x02, nullptr, 1, 1},
+    };
+    for (const Expected& row : dirnameTrailingRows) RequireExpected(dirnameTrailing, row);
+    FreeCrlValue(dirnameTrailing);
+
+    LibreSsl3X509Crl* twoIssuerExts = Parse(Hex(
+        "3081f03081a3020101300506032b657030123110300e06035504030c0754657374204341170d32343031303130"
+        "30303030305a3074305e020101170d3234303130323030303030305a304a30230603551d1d0101ff04193017a4"
+        "1530133111300f06035504030c084f7468657220434130230603551d1d0101ff04193017a41530133111300f06"
+        "035504030c0854686972642043413012020102170d3234303130323030303030305a300506032b65700341005a"
+        "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a"
+        "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a"));
+    Require(twoIssuerExts != nullptr);
+    Require(twoIssuerExts->flags == 0x80);
+    Require(RevokedEntryAt(twoIssuerExts, 0)->issuer == nullptr &&
+            RevokedEntryAt(twoIssuerExts, 0)->reason == 0);
+    Require(RevokedEntryAt(twoIssuerExts, 1)->issuer == nullptr &&
+            RevokedEntryAt(twoIssuerExts, 1)->reason == 0);
+    RequireQueue({});
+    const Expected twoIssuerExtsRows[] = {
+        {0x01, otherName, 0, -1}, {0x01, thirdName, 0, -1},
+        {0x01, twoIssuerExts->crl->issuer, 1, 0}, {0x01, nullptr, 1, 0},
+        {0x02, otherName, 0, -1}, {0x02, twoIssuerExts->crl->issuer, 1, 1}, {0x02, nullptr, 1, 1},
+    };
+    for (const Expected& row : twoIssuerExtsRows) RequireExpected(twoIssuerExts, row);
+    FreeCrlValue(twoIssuerExts);
+
+    LibreSsl3X509Crl* badIssuerTag = Parse(SingleEntryCrl(RevokedEntryWithExtensions(Bytes{0x01},
+        Extension({0x55, 0x1d, 0x1d}, true, Bytes{0x05, 0x00}))));
+    Require(badIssuerTag != nullptr);
+    Require(badIssuerTag->flags == 0x80);
+    Require(RevokedEntryAt(badIssuerTag, 0)->issuer == nullptr);
+    Require(RevokedEntryAt(badIssuerTag, 0)->reason == 0);
+    RequireQueue({168, 58});
+    RequireExpected(badIssuerTag, {0x01, badIssuerTag->crl->issuer, 1, 0});
+    FreeCrlValue(badIssuerTag);
+
+    LibreSsl3X509Crl* badChoice = Parse(SingleEntryCrl(RevokedEntryWithExtensions(Bytes{0x01},
+        Extension({0x55, 0x1d, 0x1d}, true, Sequence({Tlv(0x89, Ascii("x"))})))));
+    Require(badChoice != nullptr);
+    Require(badChoice->flags == 0x80);
+    Require(RevokedEntryAt(badChoice, 0)->issuer == nullptr && RevokedEntryAt(badChoice, 0)->reason == 0);
+    RequireQueue({143, 58});
+    RequireExpected(badChoice, {0x01, badChoice->crl->issuer, 1, 0});
+    FreeCrlValue(badChoice);
+
+    struct MalformedCase {
+        const char* hex;
+        std::initializer_list<int> errors;
+    };
+    for (const MalformedCase& malformed : {
+             MalformedCase{"3081b6306a020101300506032b657030123110300e06035504030c0754657374204341170d323430313031303030"
+                           "3030305a303b3039020101170d3234303130323030303030305a302530230603551d1d0101ff04193080a41530"
+                           "133111300f06035504030c084f74686572204341300506032b65700341005a5a5a5a5a5a5a5a5a5a5a5a5a5a5a"
+                           "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a"
+                           "5a5a5a5a",
+                 {137}},
+             MalformedCase{"3081b6306a020101300506032b657030123110300e06035504030c0754657374204341170d323430313031303030"
+                           "3030305a303b3039020101170d3234303130323030303030305a302530230603551d1d0101ff04193017a48030"
+                           "133111300f06035504030c084f74686572204341300506032b65700341005a5a5a5a5a5a5a5a5a5a5a5a5a5a5a"
+                           "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a"
+                           "5a5a5a5a",
+                 {137, 58, 58}},
+             MalformedCase{"3081a13055020101300506032b657030123110300e06035504030c0754657374204341170d323430313031303030"
+                           "3030305a30263024020101170d3234303130323030303030305a3010300e0603551d1d0101ff04043002000030"
+                           "0506032b65700341005a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a"
+                           "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a",
+                 {159}},
+             MalformedCase{"30819d3051020101300506032b657030123110300e06035504030c0754657374204341170d323430313031303030"
+                           "3030305a30223020020101170d3234303130323030303030305a300c300a0603551d1d0101ff0400300506032b"
+                           "65700341005a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a"
+                           "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a",
+                 {102, 58}},
+             MalformedCase{"30819e3052020101300506032b657030123110300e06035504030c0754657374204341170d323430313031303030"
+                           "3030305a30233021020101170d3234303130323030303030305a300d300b0603551d1d0101ff04013030050603"
+                           "2b65700341005a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a"
+                           "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a",
+                 {102, 58}},
+             MalformedCase{"3081a13055020101300506032b657030123110300e06035504030c0754657374204341170d323430313031303030"
+                           "3030305a30263024020101170d3234303130323030303030305a3010300e0603551d1d0101ff04043002890530"
+                           "0506032b65700341005a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a"
+                           "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a",
+                 {143, 58}},
+             MalformedCase{"3081a13055020101300506032b657030123110300e06035504030c0754657374204341170d323430313031303030"
+                           "3030305a30263024020101170d3234303130323030303030305a3010300e0603551d1d0101ff04043002a40530"
+                           "0506032b65700341005a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a"
+                           "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a",
+                 {155, 58, 58, 58}},
+             MalformedCase{"3081a13055020101300506032b657030123110300e06035504030c0754657374204341170d323430313031303030"
+                           "3030305a30263024020101170d3234303130323030303030305a3010300e0603551d1d0101ff04043002820530"
+                           "0506032b65700341005a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a"
+                           "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a",
+                 {155, 58, 58, 58, 58}},
+             MalformedCase{"3081a13055020101300506032b657030123110300e06035504030c0754657374204341170d323430313031303030"
+                           "3030305a30263024020101170d3234303130323030303030305a3010300e0603551d1d0101ff04043002240030"
+                           "0506032b65700341005a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a"
+                           "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a",
+                 {143, 58}},
+             MalformedCase{"3081a33057020101300506032b657030123110300e06035504030c0754657374204341170d323430313031303030"
+                           "3030305a30283026020101170d3234303130323030303030305a301230100603551d1d0101ff04063004a40205"
+                           "00300506032b65700341005a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a"
+                           "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a",
+                 {168, 58, 58, 58, 58, 58}},
+             MalformedCase{"3081a13055020101300506032b657030123110300e06035504030c0754657374204341170d323430313031303030"
+                           "3030305a30263024020101170d3234303130323030303030305a3010300e0603551d1d0101ff04043002a40030"
+                           "0506032b65700341005a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a"
+                           "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a",
+                 {102, 58, 58, 58, 58, 58}},
+             MalformedCase{"3081af3063020101300506032b657030123110300e06035504030c0754657374204341170d323430313031303030"
+                           "3030305a30343032020101170d3234303130323030303030305a301e301c0603551d1d0101ff04123010a40e30"
+                           "0c310a300806035504030c01ff300506032b65700341005a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a"
+                           "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a",
+                 {134, 58, 58, 58, 58, 58}},
+             MalformedCase{"3081a03054020101300506032b657030123110300e06035504030c0754657374204341170d323430313031303030"
+                           "3030305a30253023020101170d3234303130323030303030305a300f300d0603551d1d0101ff040330019f3005"
+                           "06032b65700341005a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a"
+                           "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a",
+                 {102, 58, 58, 58, 58}},
+             MalformedCase{"3081a33057020101300506032b657030123110300e06035504030c0754657374204341170d323430313031303030"
+                           "3030305a30283026020101170d3234303130323030303030305a301230100603551d1d0101ff04063004a40200"
+                           "00300506032b65700341005a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a"
+                           "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a",
+                 {168, 58, 58, 58, 58, 58}}}) {
+        LibreSsl3X509Crl* crl = Parse(Hex(malformed.hex));
+        Require(crl != nullptr);
+        Require(crl->flags == 0x80);
+        Require(crl->issuers == nullptr);
+        Require(RevokedEntryAt(crl, 0)->issuer == nullptr && RevokedEntryAt(crl, 0)->reason == 0);
+        RequireQueue(malformed.errors);
+        RequireExpected(crl, {0x01, otherName, 0, -1});
+        RequireExpected(crl, {0x01, crl->crl->issuer, 1, 0});
+        FreeCrlValue(crl);
+    }
+
+    FreeCrlValue(third);
+    FreeCrlValue(other);
+    Require(allocations.empty());
+}
+
+void TestCertificateIssuerInvalidMiddle() {
+    LibreSsl3X509Crl* other = NamedCrl("Other CA");
+    LibreSsl3X509Crl* third = NamedCrl("Third CA");
+    LibreSsl3X509Crl* fourth = NamedCrl("Fourth CA");
+    const LibreSslX509Name* otherName = other->crl->issuer;
+    const LibreSslX509Name* thirdName = third->crl->issuer;
+    const LibreSslX509Name* fourthName = fourth->crl->issuer;
+
+    LibreSsl3X509Crl* criticalUnknown = Parse(Hex(
+        "3081de308191020101300506032b657030123110300e06035504030c0754657374204341170d32343031303130"
+        "30303030305a3062304c020101170d3234303130323030303030305a303830230603551d1d0101ff04193017a4"
+        "1530133111300f06035504030c084f74686572204341301106062b06010401010101ff04040402616230120201"
+        "02170d3234303130323030303030305a300506032b65700341005a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a"
+        "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a"));
+    Require(criticalUnknown != nullptr);
+    Require(criticalUnknown->flags == 0x200);
+    Require(RevokedEntryAt(criticalUnknown, 0)->issuer != nullptr &&
+            RevokedEntryAt(criticalUnknown, 0)->issuer->num == 1 &&
+            RevokedEntryAt(criticalUnknown, 0)->reason == -1);
+    Require(RevokedEntryAt(criticalUnknown, 1)->issuer != nullptr &&
+            RevokedEntryAt(criticalUnknown, 1)->issuer->num == 1 &&
+            RevokedEntryAt(criticalUnknown, 1)->reason == -1);
+    RequireQueue({});
+    RequireExpected(criticalUnknown, {0x01, otherName, 1, 0});
+    RequireExpected(criticalUnknown, {0x02, otherName, 1, 1});
+    FreeCrlValue(criticalUnknown);
+
+    LibreSsl3X509Crl* noncriticalUnknown = Parse(Hex(
+        "3081db30818e020101300506032b657030123110300e06035504030c0754657374204341170d32343031303130"
+        "30303030305a305f3049020101170d3234303130323030303030305a303530230603551d1d0101ff04193017a4"
+        "1530133111300f06035504030c084f74686572204341300e06062b06010401010404040261623012020102170d"
+        "3234303130323030303030305a300506032b65700341005a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a"
+        "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a"));
+    Require(noncriticalUnknown != nullptr);
+    Require(noncriticalUnknown->flags == 0);
+    Require(RevokedEntryAt(noncriticalUnknown, 0)->issuer != nullptr &&
+            RevokedEntryAt(noncriticalUnknown, 0)->issuer->num == 1 &&
+            RevokedEntryAt(noncriticalUnknown, 0)->reason == -1);
+    Require(RevokedEntryAt(noncriticalUnknown, 1)->issuer != nullptr &&
+            RevokedEntryAt(noncriticalUnknown, 1)->issuer->num == 1 &&
+            RevokedEntryAt(noncriticalUnknown, 1)->reason == -1);
+    RequireQueue({});
+    RequireExpected(noncriticalUnknown, {0x01, otherName, 1, 0});
+    RequireExpected(noncriticalUnknown, {0x02, otherName, 1, 1});
+    FreeCrlValue(noncriticalUnknown);
+
+    LibreSsl3X509Crl* invalidMiddleIssuer = Parse(Hex(
+        "3082012f3081e2020101300506032b657030123110300e06035504030c0754657374204341170d323430313031"
+        "3030303030305a3081b23045020101170d3234303130323030303030305a303130230603551d1d0101ff041930"
+        "17a41530133111300f06035504030c084f74686572204341300a0603551d1504030a01013022020102170d3234"
+        "303130323030303030305a300e300c0603551d1d0101ff040205003045020103170d3234303130323030303030"
+        "305a303130230603551d1d0101ff04193017a41530133111300f06035504030c085468697264204341300a0603"
+        "551d1504030a0108300506032b65700341005a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a"
+        "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a"));
+    Require(invalidMiddleIssuer != nullptr);
+    Require(invalidMiddleIssuer->flags == 0x80);
+    Require(invalidMiddleIssuer->issuers != nullptr && invalidMiddleIssuer->issuers->num == 1);
+    Require(RevokedEntryAt(invalidMiddleIssuer, 0)->issuer != nullptr &&
+            RevokedEntryAt(invalidMiddleIssuer, 0)->issuer->num == 1 &&
+            RevokedEntryAt(invalidMiddleIssuer, 0)->reason == 1);
+    Require(RevokedEntryAt(invalidMiddleIssuer, 1)->issuer == nullptr &&
+            RevokedEntryAt(invalidMiddleIssuer, 1)->reason == 0);
+    Require(RevokedEntryAt(invalidMiddleIssuer, 2)->issuer == nullptr &&
+            RevokedEntryAt(invalidMiddleIssuer, 2)->reason == 0);
+    RequireQueue({168, 58});
+    for (const Expected& row : std::initializer_list<Expected>{
+             {0x01, otherName, 1, 0}, {0x01, invalidMiddleIssuer->crl->issuer, 0, -1},
+             {0x02, otherName, 0, -1}, {0x02, invalidMiddleIssuer->crl->issuer, 1, 1}, {0x02, nullptr, 1, 1},
+             {0x03, thirdName, 0, -1}, {0x03, invalidMiddleIssuer->crl->issuer, 1, 2}, {0x03, nullptr, 1, 2}}) {
+        RequireExpected(invalidMiddleIssuer, row);
+    }
+    FreeCrlValue(invalidMiddleIssuer);
+
+    LibreSsl3X509Crl* invalidMiddleReason = Parse(Hex(
+        "3082015330820105020101300506032b657030123110300e06035504030c0754657374204341170d3234303130"
+        "313030303030305a3081d53045020101170d3234303130323030303030305a303130230603551d1d0101ff0419"
+        "3017a41530133111300f06035504030c084f74686572204341300a0603551d1504030a01013044020102170d32"
+        "34303130323030303030305a303030230603551d1d0101ff04193017a41530133111300f06035504030c085468"
+        "69726420434130090603551d15040205003046020103170d3234303130323030303030305a303230240603551d"
+        "1d0101ff041a3018a41630143112301006035504030c09466f75727468204341300a0603551d1504030a010830"
+        "0506032b65700341005a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a"
+        "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a"));
+    Require(invalidMiddleReason != nullptr);
+    Require(invalidMiddleReason->flags == 0x80);
+    Require(invalidMiddleReason->issuers != nullptr && invalidMiddleReason->issuers->num == 2);
+    Require(RevokedEntryAt(invalidMiddleReason, 0)->issuer != nullptr &&
+            RevokedEntryAt(invalidMiddleReason, 0)->issuer->num == 1 &&
+            RevokedEntryAt(invalidMiddleReason, 0)->reason == 1);
+    Require(RevokedEntryAt(invalidMiddleReason, 1)->issuer != nullptr &&
+            RevokedEntryAt(invalidMiddleReason, 1)->issuer->num == 1 &&
+            RevokedEntryAt(invalidMiddleReason, 1)->reason == 0);
+    Require(RevokedEntryAt(invalidMiddleReason, 2)->issuer == nullptr &&
+            RevokedEntryAt(invalidMiddleReason, 2)->reason == 0);
+    RequireQueue({168, 58});
+    for (const Expected& row : std::initializer_list<Expected>{
+             {0x01, otherName, 1, 0}, {0x02, otherName, 0, -1}, {0x02, thirdName, 1, 1},
+             {0x03, fourthName, 0, -1}, {0x03, invalidMiddleReason->crl->issuer, 1, 2}, {0x03, nullptr, 1, 2}}) {
+        RequireExpected(invalidMiddleReason, row);
+    }
+    FreeCrlValue(invalidMiddleReason);
+
+    FreeCrlValue(fourth);
+    FreeCrlValue(third);
+    FreeCrlValue(other);
+    Require(allocations.empty());
+}
+
+void RequireAuxiliaryAllocationFailures(const Bytes& der, bool allowSilentReasonMalloc, int expectedAuxErrors) {
+    bool invalid = false;
+    bool sawMallocFailure = false;
+    int auxErrors = 0;
+    bool completed = false;
+    for (int budget = 0; budget < 500; ++budget) {
+        const unsigned char* input = der.data();
+        allocationsUntilFailure = budget;
+        LibreSsl3X509Crl* crl = d2i_X509_CRL_nid_postfix(nullptr, &input, static_cast<std::int64_t>(der.size()));
+        const bool failed = allocationsUntilFailure < 0;
+        allocationsUntilFailure = -1;
+        if (crl) {
+            if (failed) {
+                Require(crl->flags == 0x80);
+                const std::uint64_t first = ERR_get_error_nid_postfix();
+                if (first == Error(MallocFailure)) {
+                    sawMallocFailure = true;
+                } else {
+                    Require(allowSilentReasonMalloc && first == 0);
+                }
+                DrainErrors();
+                invalid = true;
+            } else {
+                Require(crl->flags == 0);
+                RequireQueue({});
+                completed = true;
+                FreeCrlValue(crl);
+                Require(allocations.empty());
+                break;
+            }
+            FreeCrlValue(crl);
+            Require(allocations.empty());
+            continue;
+        }
+        Require(failed);
+        Require(allocations.empty());
+        const std::uint64_t first = ERR_get_error_nid_postfix();
+        if (first == Error(AuxError)) {
+            RequireQueue({});
+            ++auxErrors;
+        } else {
+            DrainErrors();
+        }
+    }
+    Require(completed);
+    Require(invalid);
+    Require(sawMallocFailure);
+    Require(auxErrors == expectedAuxErrors);
+    Require(allocations.empty());
+}
+
+void TestCertificateIssuerGeneralNameAllocationFailure() {
+    const Bytes der = SingleEntryCrl(RevokedEntryWithExtensions(Bytes{0x01}, CertificateIssuerExtension("Other CA")));
+    GeneralNameAllocationProbe successful{};
+    generalNameAllocationProbe = &successful;
+    LibreSsl3X509Crl* crl = Parse(der);
+    generalNameAllocationProbe = nullptr;
+    Require(crl != nullptr && crl->flags == 0);
+    const auto* names = RevokedEntryAt(crl, 0)->issuer;
+    Require(names != nullptr && names->num == 1 && names->data != nullptr);
+    const auto address = reinterpret_cast<std::uintptr_t>(names->data[0]);
+    const auto found = std::find(successful.matches.rbegin(), successful.matches.rend(), address);
+    Require(found != successful.matches.rend());
+    const auto failAt = static_cast<std::size_t>(successful.matches.rend() - found);
+    FreeCrlValue(crl);
+    Require(allocations.empty());
+    RequireQueue({});
+
+    GeneralNameAllocationProbe failed{.failAt = failAt};
+    generalNameAllocationProbe = &failed;
+    crl = Parse(der);
+    generalNameAllocationProbe = nullptr;
+    Require(failed.matches.size() >= failAt && failed.matches[failAt - 1] == 0);
+    Require(crl != nullptr && crl->flags == 0x80);
+    Require(crl->issuers == nullptr && RevokedEntryAt(crl, 0)->issuer == nullptr);
+    RequireQueue({MallocFailure, NestedAsn1Error, NestedAsn1Error});
+    FreeCrlValue(crl);
+    Require(allocations.empty());
+}
+
+void TestCertificateIssuerAllocationFailures() {
+    constexpr int OuterStackCreationAllocations = 2;
+    constexpr int OuterStackGrowthAllocations = 1;
+    RequireAuxiliaryAllocationFailures(Hex(IndirectCrlHex), true, OuterStackCreationAllocations);
+    RequireAuxiliaryAllocationFailures(Hex(FiveNamesCrlHex), false, OuterStackCreationAllocations);
+    RequireAuxiliaryAllocationFailures(Hex(DirectCrlHex), true, 0);
+    RequireAuxiliaryAllocationFailures(Hex(FourIssuersCrlHex), false,
+        OuterStackCreationAllocations + OuterStackGrowthAllocations);
+}
+
+void TestFiveNamesOneEntry() {
+    LibreSsl3X509Crl* fiveNamesCrl = Parse(Hex(FiveNamesCrlHex));
+    Require(fiveNamesCrl != nullptr);
+    Require(fiveNamesCrl->flags == 0);
+    Require(fiveNamesCrl->issuers != nullptr && fiveNamesCrl->issuers->num == 1);
+    Require(RevokedEntryAt(fiveNamesCrl, 0)->issuer != nullptr &&
+            RevokedEntryAt(fiveNamesCrl, 0)->issuer->num == 5 &&
+            RevokedEntryAt(fiveNamesCrl, 0)->reason == -1);
+    Require(RevokedEntryAt(fiveNamesCrl, 1)->issuer != nullptr &&
+            RevokedEntryAt(fiveNamesCrl, 1)->issuer->num == 5 &&
+            RevokedEntryAt(fiveNamesCrl, 1)->reason == -1);
+    LibreSsl3X509Crl* other = NamedCrl("Other CA");
+    LibreSsl3X509Crl* fourth = NamedCrl("Fourth CA");
+    const Expected fiveNamesExpected[] = {
+        {0x01, other->crl->issuer, 1, 0}, {0x01, fourth->crl->issuer, 1, 0}, {0x01, fiveNamesCrl->crl->issuer, 0, -1},
+        {0x01, nullptr, 0, -1}, {0x02, other->crl->issuer, 1, 1}, {0x02, fourth->crl->issuer, 1, 1},
+        {0x02, fiveNamesCrl->crl->issuer, 0, -1},
+    };
+    for (const Expected& row : fiveNamesExpected) RequireExpected(fiveNamesCrl, row);
+    FreeCrlValue(fourth);
+    FreeCrlValue(other);
+    FreeCrlValue(fiveNamesCrl);
     RequireQueue({});
     Require(allocations.empty());
 }
@@ -915,6 +1726,82 @@ void TestTimes() {
             RequireQueue({132});
             Require(allocations.empty());
         }
+    }
+}
+
+class TwoPages {
+public:
+    TwoPages() {
+#ifdef _WIN32
+        SYSTEM_INFO info{};
+        GetSystemInfo(&info);
+        page = info.dwPageSize;
+        data = static_cast<unsigned char*>(VirtualAlloc(nullptr, page * 2, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        Require(data != nullptr);
+#else
+        const long pageSize = sysconf(_SC_PAGESIZE);
+        Require(pageSize > 0);
+        page = static_cast<std::size_t>(pageSize);
+        void* mapped = mmap(nullptr, page * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        Require(mapped != MAP_FAILED);
+        data = static_cast<unsigned char*>(mapped);
+#endif
+    }
+    ~TwoPages() {
+#ifdef _WIN32
+        VirtualFree(data, 0, MEM_RELEASE);
+#else
+        munmap(data, page * 2);
+#endif
+    }
+    TwoPages(const TwoPages&) = delete;
+    TwoPages& operator=(const TwoPages&) = delete;
+    void Protect(std::size_t pageIndex, bool noAccess) {
+#ifdef _WIN32
+        DWORD previous{};
+        Require(VirtualProtect(data + page * pageIndex, page, noAccess ? PAGE_NOACCESS : PAGE_READONLY, &previous) != 0);
+#else
+        Require(mprotect(data + page * pageIndex, page, noAccess ? PROT_NONE : PROT_READ) == 0);
+#endif
+    }
+    unsigned char* Data() const { return data; }
+    std::size_t PageSize() const { return page; }
+
+private:
+    unsigned char* data = nullptr;
+    std::size_t page = 0;
+};
+
+bool FreeFaults(LibreSsl3X509Crl* crl) {
+    try {
+        X509_CRL_free_nid_postfix(crl);
+    } catch (const std::runtime_error& error) {
+        return std::string_view(error.what()).find("faults on") != std::string_view::npos;
+    }
+    return false;
+}
+
+void TestFreeGuestPointer() {
+    Require(FreeFaults(reinterpret_cast<LibreSsl3X509Crl*>(static_cast<std::uintptr_t>(0x10))));
+
+    {
+        TwoPages pages;
+        auto* const base = pages.Data() + pages.PageSize() - offsetof(LibreSsl3X509Crl, flags);
+        auto* const crl = reinterpret_cast<LibreSsl3X509Crl*>(base);
+        auto* const references = reinterpret_cast<int*>(base + offsetof(LibreSsl3X509Crl, references));
+        *references = 2;
+        pages.Protect(1, true);
+        X509_CRL_free_nid_postfix(crl);
+        Require(*references == 1);
+    }
+
+    {
+        TwoPages pages;
+        auto* crl = reinterpret_cast<LibreSsl3X509Crl*>(pages.Data());
+        crl->references = 2;
+        pages.Protect(0, false);
+        Require(FreeFaults(crl));
+        Require(crl->references == 2);
     }
 }
 
@@ -1328,8 +2215,7 @@ void TestLongFormTags() {
 
     RequireNotImplemented([] { Parse(BuildCrl(TbsHead(), AlgorithmWithParameter(Hex("8102ffff")))); });
     DrainErrors();
-    for (const auto& [pointer, size] : allocations) std::free(pointer);
-    allocations.clear();
+    Require(allocations.empty());
 }
 
 int LookupWithIssuer(LibreSsl3X509Crl* crl, LibreSslX509Name* issuer) {
@@ -1380,16 +2266,108 @@ void TestGet0ByCertCanonicalIssuer() {
     Require(LookupWithIssuer(crl, &bare) == 0);
     Require(LookupWithIssuer(emptyCrl, &bare) == 1);
     bare.canonEnclen = 3;
-    RequireInvalidArgument([&] { LookupWithIssuer(crl, &bare); });
+    Require(LookupWithIssuer(crl, &bare) == 0);
+    bare.canonEnclen = crl->crl->issuer->canonEnclen;
+    RequireFault([&] { LookupWithIssuer(crl, &bare); }, "X509_CRL_get0_by_cert_nid_postfix");
+    NameBuffer hugeBuffer{std::size_t{0x80000000}, nullptr, 0};
+    bare.bytes = &hugeBuffer;
+    Require(LookupWithIssuer(crl, &bare) == 0);
+    LibreSslX509Name hugeEmpty = *empty->crl->issuer;
+    hugeEmpty.bytes = &hugeBuffer;
+    Require(LookupWithIssuer(emptyCrl, &hugeEmpty) == 0);
+    bare.bytes = nullptr;
+    RequireFault([&] { LookupWithIssuer(crl, &bare); }, "X509_CRL_get0_by_cert_nid_postfix");
     LibreSslX509Name negative = *crl->crl->issuer;
     negative.canonEnclen = -1;
+    Require(LookupWithIssuer(crl, &negative) == 0);
+    crl->crl->issuer->canonEnclen = -1;
     RequireInvalidArgument([&] { LookupWithIssuer(crl, &negative); });
-    LibreSslX509Name modified = *crl->crl->issuer;
-    modified.modified = 1;
-    RequireNotImplemented([&] { LookupWithIssuer(crl, &modified); });
-    crl->crl->issuer->modified = 1;
-    RequireNotImplemented([&] { LookupWithIssuer(crl, empty->crl->issuer); });
-    crl->crl->issuer->modified = 0;
+    crl->crl->issuer->canonEnclen = static_cast<int>(Hex("3110300e06035504030c0774657374206361").size());
+
+    LibreSsl3X509Crl* modified = Parse(CrlWithIssuer(IssuerName("Test CA")));
+    Require(modified != nullptr);
+    LibreSslX509Name* name = modified->crl->issuer;
+    auto* nameEntry = reinterpret_cast<LibreSslX509NameEntry*>(name->entries->data[0]);
+    auto* nameValue = static_cast<Asn1String*>(nameEntry->value);
+    auto* nameBuffer = static_cast<NameBuffer*>(name->bytes);
+    std::memcpy(nameValue->data, "TEST CA", 7);
+    name->modified = 1;
+    Require(LookupWithIssuer(crl, name) == 1);
+    RequireNameEncodings(name, IssuerName("TEST CA"), Hex("3110300e06035504030c0774657374206361"));
+    std::memcpy(nameValue->data, "Best CA", 7);
+    Require(LookupWithIssuer(crl, name) == 1);
+    name->modified = 1;
+    Require(LookupWithIssuer(crl, name) == 0);
+    RequireNameEncodings(name, IssuerName("Best CA"), Hex("3110300e06035504030c0762657374206361"));
+
+    const std::size_t capacity = nameBuffer->max;
+    nameValue->length = 4;
+    name->modified = 1;
+    Require(LookupWithIssuer(crl, name) == 0);
+    const Bytes shorter = IssuerName("Best");
+    Require(nameBuffer->length == shorter.size() && nameBuffer->max == capacity);
+    Require(std::memcmp(nameBuffer->data, shorter.data(), shorter.size()) == 0);
+    for (std::size_t index = shorter.size(); index < shorter.size() + 3; ++index) Require(nameBuffer->data[index] == 0);
+    nameValue->length = 7;
+    std::memcpy(nameValue->data, "Test CA", 7);
+    nameBuffer->max = 0;
+    name->modified = 1;
+    Require(LookupWithIssuer(crl, name) == 1);
+    RequireNameEncodings(name, IssuerName("Test CA"), Hex("3110300e06035504030c0774657374206361"));
+
+    nameEntry->set = -1;
+    name->modified = 1;
+    const unsigned char* canonical = name->canonEnc;
+    Require(LookupWithIssuer(crl, name) == 0);
+    RequireQueue({65});
+    Require(name->modified == 1 && name->canonEnc == canonical);
+    nameEntry->set = 0;
+
+    nameValue->data[6] = 0xff;
+    RequireFault([&] { LookupWithIssuer(crl, name); }, "X509_CRL_get0_by_cert_nid_postfix");
+    Require(name->modified == 0 && name->canonEnc == nullptr);
+    Require(name->canonEnclen == static_cast<int>(Hex("3110300e06035504030c0774657374206361").size()));
+    Require(static_cast<unsigned char>(nameBuffer->data[19]) == 0xff);
+    DrainErrors();
+    nameValue->data[6] = 'A';
+    FreeCrlValue(modified);
+
+    const auto requireEncodings = [](const LibreSslX509Name* encodedName, const Bytes& der, const Bytes& canonical) {
+        const auto* encodedBuffer = static_cast<const NameBuffer*>(encodedName->bytes);
+        Require(encodedName->modified == 0 && encodedBuffer->length == der.size());
+        Require(std::memcmp(encodedBuffer->data, der.data(), der.size()) == 0);
+        Require(encodedName->canonEnclen == static_cast<int>(canonical.size()));
+        Require(std::memcmp(encodedName->canonEnc, canonical.data(), canonical.size()) == 0);
+    };
+    struct ValueCase {
+        const char* parsed;
+        const char* clean;
+    };
+    for (const ValueCase& valueCase : {ValueCase{"03020780", "03020780"}, ValueCase{"0a03000001", "0a0101"}, ValueCase{"0a0100", "0a0100"}}) {
+        LibreSsl3X509Crl* clean = Parse(BuildCrl(Join({Tlv(0x02, Bytes{0x01}), SignatureAlgorithm(), CommonName(Hex(valueCase.clean)),
+            UtcTime("240101000000Z"), revokedList})));
+        LibreSsl3X509Crl* changed = Parse(CrlWithIssuer(CommonName(Hex(valueCase.parsed))));
+        Require(clean != nullptr && changed != nullptr);
+        LibreSslX509Name* changedName = changed->crl->issuer;
+        auto* changedValue = static_cast<Asn1String*>(reinterpret_cast<LibreSslX509NameEntry*>(changedName->entries->data[0])->value);
+        if (changedValue->type == 3) changedValue->data[0] = 0xff;
+        changedName->modified = 1;
+        Require(LookupWithIssuer(clean, changedName) == 1);
+        requireEncodings(changedName, CommonName(Hex(valueCase.clean)), Join({Bytes{0x31, static_cast<unsigned char>(Hex(valueCase.clean).size() + 7),
+            0x30, static_cast<unsigned char>(Hex(valueCase.clean).size() + 5)}, Oid({0x55, 0x04, 0x03}), Hex(valueCase.clean)}));
+        if (changedValue->type == 3) {
+            changedValue->flags &= ~std::int64_t{0x0f};
+            changedValue->data[0] = 0x80;
+            changedName->modified = 1;
+            Require(LookupWithIssuer(clean, changedName) == 1);
+            changedValue->data[0] = 0x00;
+            changedName->modified = 1;
+            Require(LookupWithIssuer(clean, changedName) == 0);
+            requireEncodings(changedName, CommonName(Hex("030100")), Join({Bytes{0x31, 0x0a, 0x30, 0x08}, Oid({0x55, 0x04, 0x03}), Hex("030100")}));
+        }
+        FreeCrlValue(changed);
+        FreeCrlValue(clean);
+    }
     FreeCrlValue(empty);
     FreeCrlValue(emptyCrl);
     FreeCrlValue(crl);
@@ -1397,6 +2375,341 @@ void TestGet0ByCertCanonicalIssuer() {
     Require(allocations.empty());
 }
 
+}
+
+Bytes Sha512(const Bytes& data) {
+    Sha512Context context;
+    Require(SHA512_Init_nid_postfix(&context) == 1);
+    Require(SHA512_Update_nid_postfix(&context, data.data(), data.size()) == 1);
+    Bytes digest(64);
+    Require(SHA512_Final_nid_postfix(digest.data(), &context) == 1);
+    return digest;
+}
+
+void RequireHash(const LibreSsl3X509Crl* crl, const Bytes& expected) {
+    Require(expected.size() == sizeof(crl->hash));
+    Require(std::memcmp(crl->hash, expected.data(), sizeof(crl->hash)) == 0);
+}
+
+Bytes AuthorityKeyIdExtension(bool critical) {
+    return Extension({0x55, 0x1d, 0x23}, critical, Sequence({Tlv(0x80, Bytes{0x01, 0x02, 0x03})}));
+}
+
+Bytes DeltaCrlExtension(bool critical) {
+    return Extension({0x55, 0x1d, 0x1b}, critical, Tlv(0x02, Bytes{0x07}));
+}
+
+Bytes IssuingDistributionPointExtension(const Bytes& body = {}) {
+    return Extension({0x55, 0x1d, 0x1c}, true, Tlv(0x30, body));
+}
+
+Bytes FreshestCrlExtension() {
+    return Extension({0x55, 0x1d, 0x2e}, false, Sequence({}));
+}
+
+Bytes DistributionPointsExtension(bool critical) {
+    return Extension({0x55, 0x1d, 0x1f}, critical, Sequence({}));
+}
+
+Bytes CrlWithExtensions(const Bytes& extensions) {
+    return BuildCrl(Join({TbsHead(), Tlv(0xa0, Tlv(0x30, extensions))}));
+}
+
+Bytes CrlWithEntries(const Bytes& entries) {
+    return BuildCrl(Join({TbsHead(), Tlv(0x30, entries)}));
+}
+
+int ParsedFlags(const Bytes& der) {
+    LibreSsl3X509Crl* crl = Parse(der);
+    Require(crl != nullptr);
+    const int flags = crl->flags;
+    FreeCrlValue(crl);
+    return flags;
+}
+
+void TestPostDecodeDefaults() {
+    const Bytes der = BuildCrl(TbsHead());
+    LibreSsl3X509Crl* crl = Parse(der);
+    Require(crl != nullptr);
+    RequireHash(crl, Hex("806340a019a7679f4c7c7be838792eff1a93a1743df6505d9d2c9a8a8c75b022"
+                         "fb4e8c195b0cf7e1b25ced77f9594ac87e4fec74149ade8a513ef0ea9e28590f"));
+    RequireHash(crl, Sha512(der));
+    Require(crl->flags == 0);
+    Require(crl->akid == nullptr && crl->idp == nullptr && crl->issuers == nullptr);
+    Require(crl->crlNumber == nullptr && crl->baseCrlNumber == nullptr);
+    Require(crl->idpFlags == 0);
+    Require(crl->idpReasons == 0x807f);
+    FreeCrlValue(crl);
+    RequireQueue({});
+    Require(allocations.empty());
+}
+
+void TestHashOfReencoding() {
+    const Bytes tbs = NonMinimal(0x30, Join({NonMinimal(0x02, Bytes{0x01}), SignatureAlgorithm(),
+        IssuerName("Test CA"), UtcTime("240101000000Z")}));
+    const Bytes algorithm = Join({Oid({0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0b}), Tlv(0x05, Bytes{})});
+    const Bytes received = NonMinimal(0x30, Join({tbs, NonMinimal(0x30, algorithm), Bytes{0x03, 0x81, 0x03, 0x04, 0x5a, 0x5f}}));
+    LibreSsl3X509Crl* crl = Parse(received);
+    Require(crl != nullptr);
+    Require(crl->signature->length == 2 && crl->signature->data[1] == 0x50);
+    RequireHash(crl, Sha512(Sequence({tbs, Tlv(0x30, algorithm), Bytes{0x03, 0x03, 0x04, 0x5a, 0x50}})));
+    FreeCrlValue(crl);
+
+    const Bytes octetOid = Oid({0x2b, 0x06, 0x01, 0x04, 0x01});
+    crl = Parse(BuildCrl(TbsHead(), Sequence({octetOid, NonMinimal(0x04, Bytes{0x01, 0x02})})));
+    Require(crl != nullptr);
+    RequireHash(crl, Sha512(BuildCrl(TbsHead(), Sequence({octetOid, Tlv(0x04, Bytes{0x01, 0x02})}))));
+    FreeCrlValue(crl);
+
+    const Bytes absent = BuildCrl(TbsHead(), Sequence({Oid({0x2b, 0x65, 0x70})}));
+    crl = Parse(absent);
+    Require(crl != nullptr);
+    RequireHash(crl, Sha512(absent));
+    FreeCrlValue(crl);
+
+    const Bytes integerParameter = BuildCrl(TbsHead(), Sequence({Oid({0x2b, 0x65, 0x70}), Tlv(0x02, Bytes{0x00, 0x80})}));
+    crl = Parse(integerParameter);
+    Require(crl != nullptr);
+    RequireHash(crl, Sha512(integerParameter));
+    FreeCrlValue(crl);
+
+    crl = Parse(BuildCrl(TbsHead(), Sequence({Oid({0x2b, 0x65, 0x70}), Tlv(0x03, Bytes{0x04, 0x5f})})));
+    Require(crl != nullptr);
+    RequireHash(crl, Sha512(BuildCrl(TbsHead(), Sequence({Oid({0x2b, 0x65, 0x70}), Tlv(0x03, Bytes{0x04, 0x50})}))));
+    FreeCrlValue(crl);
+
+    crl = Parse(BuildCrl(TbsHead(), Sequence({Oid({0x2b, 0x65, 0x70}), Tlv(0x03, Bytes{0x03})})));
+    Require(crl != nullptr);
+    RequireHash(crl, Sha512(BuildCrl(TbsHead(), Sequence({Oid({0x2b, 0x65, 0x70}), Tlv(0x03, Bytes{0x00})}))));
+    FreeCrlValue(crl);
+    Require(allocations.empty());
+}
+
+struct IdpMirror {
+    const int* distpoint;
+    int onlyuser;
+    int onlyCA;
+    const Asn1String* onlysomereasons;
+    int indirectCRL;
+    int onlyattr;
+};
+
+struct IdpResult {
+    bool present;
+    int flags;
+    int idpFlags;
+    int idpReasons;
+    int distpointType;
+};
+
+IdpResult ParseIdp(const Bytes& body) {
+    DrainErrors();
+    LibreSsl3X509Crl* crl = Parse(CrlWithExtensions(IssuingDistributionPointExtension(body)));
+    Require(crl != nullptr);
+    const auto* idp = static_cast<const IdpMirror*>(crl->idp);
+    const IdpResult result {idp != nullptr, crl->flags, crl->idpFlags, crl->idpReasons,
+        idp && idp->distpoint ? *idp->distpoint : -1};
+    FreeCrlValue(crl);
+    Require(allocations.empty());
+    return result;
+}
+
+void RequireIdp(const Bytes& body, int idpFlags, int idpReasons = 0x807f, int distpointType = -1,
+    std::source_location location = std::source_location::current()) {
+    const IdpResult result = ParseIdp(body);
+    if (!result.present || result.flags != 0 || result.idpFlags != idpFlags || result.idpReasons != idpReasons ||
+        result.distpointType != distpointType) {
+        std::fprintf(stderr, "IDP at line %u: present %d flags %x idp %x reasons %x type %d\n", location.line(),
+            result.present, result.flags, result.idpFlags, result.idpReasons, result.distpointType);
+        std::abort();
+    }
+    RequireQueue({});
+}
+
+void RequireIdpRejected(const Bytes& body, std::source_location location = std::source_location::current()) {
+    const IdpResult result = ParseIdp(body);
+    if (result.present || result.flags != 0 || result.idpFlags != 0 || result.idpReasons != 0x807f) {
+        std::fprintf(stderr, "rejected IDP at line %u: present %d flags %x idp %x\n", location.line(),
+            result.present, result.flags, result.idpFlags);
+        std::abort();
+    }
+}
+
+struct DistPointNameMirror {
+    int type;
+    const void* name;
+    const LibreSslX509Name* dpname;
+};
+
+Bytes NameSet(const char* commonName) {
+    return Tlv(0x31, Sequence({Oid({0x55, 0x04, 0x03}), Tlv(0x0c, Ascii(commonName))}));
+}
+
+void RequireRelativeDistPointName(const Bytes& entries, const Bytes& der, const Bytes& canonical,
+    std::initializer_list<int> sets) {
+    DrainErrors();
+    LibreSsl3X509Crl* crl = Parse(CrlWithExtensions(IssuingDistributionPointExtension(
+        Tlv(0xa0, Tlv(0xa1, entries)))));
+    Require(crl != nullptr && crl->idp != nullptr && crl->flags == 0 && crl->idpFlags == 0x1);
+    const auto* point = reinterpret_cast<const DistPointNameMirror*>(static_cast<const IdpMirror*>(crl->idp)->distpoint);
+    Require(point != nullptr && point->type == 1);
+    RequireNameEncodings(point->dpname, der, canonical);
+    Require(point->dpname->entries->num == static_cast<int>(sets.size()));
+    int index = 0;
+    for (const int set : sets) Require(NameEntry(point->dpname, index++)->set == set);
+    FreeCrlValue(crl);
+    Require(allocations.empty());
+    RequireQueue({});
+}
+
+void TestIssuingDistributionPoint() {
+    RequireIdp({}, 0x1);
+    RequireIdp({0x81, 0x01, 0xff}, 0x5);
+    RequireIdp({0x81, 0x01, 0x00}, 0x1);
+    RequireIdp({0x82, 0x01, 0x01}, 0x9);
+    RequireIdp({0x85, 0x01, 0xff}, 0x11);
+    RequireIdp({0x84, 0x01, 0xff}, 0x21);
+    RequireIdp({0x82, 0x01, 0xff, 0x85, 0x01, 0xff}, 0x1b);
+    RequireIdp({0x81, 0x01, 0xff, 0x82, 0x01, 0xff, 0x84, 0x01, 0xff, 0x85, 0x01, 0xff}, 0x3f);
+    RequireIdp({0x83, 0x02, 0x01, 0x60}, 0x41, 0x60);
+    RequireIdp({0x83, 0x03, 0x07, 0x06, 0x80}, 0x41, 0x8006);
+    RequireIdp({0x83, 0x01, 0x00}, 0x41);
+    RequireIdp({0xa0, 0x05, 0xa0, 0x03, 0x86, 0x01, 0x78}, 0x1, 0x807f, 0);
+    RequireIdp({0xa0, 0x05, 0xa0, 0x03, 0x86, 0x01, 0x78, 0x81, 0x01, 0xff, 0x83, 0x02, 0x00, 0x02}, 0x45, 0x02, 0);
+
+    RequireIdpRejected({0x81, 0x02, 0xff, 0xff});
+    RequireIdpRejected({0xa1, 0x03, 0x01, 0x01, 0xff});
+    RequireIdpRejected({0x82, 0x01, 0xff, 0x81, 0x01, 0xff});
+    RequireIdpRejected({0x85, 0x01, 0xff, 0x05, 0x00});
+    RequireIdpRejected({0x81, 0x01, 0xff, 0x00, 0x00});
+    RequireIdpRejected({0x86, 0x01, 0xff});
+    RequireIdpRejected({0x80, 0x03, 0x86, 0x01, 0x78});
+
+    LibreSsl3X509Crl* crl = Parse(CrlWithExtensions(Extension({0x55, 0x1d, 0x1c}, true, Tlv(0x04, {}))));
+    Require(crl != nullptr && crl->idp == nullptr && crl->flags == 0 && crl->idpFlags == 0);
+    FreeCrlValue(crl);
+    Require(allocations.empty());
+
+    const Bytes issuerCanonical = Hex("3110300e06035504030c0774657374206361");
+    RequireRelativeDistPointName(Sequence({Oid({0x55, 0x04, 0x03}), Tlv(0x0c, Ascii("ab"))}),
+        Sequence({NameSet("Test CA"), NameSet("ab")}), Join({issuerCanonical, Hex("310b300906035504030c026162")}), {0, 1});
+    RequireRelativeDistPointName(Join({Sequence({Oid({0x55, 0x04, 0x03}), Tlv(0x0c, Ascii("ab"))}),
+        Sequence({Oid({0x55, 0x04, 0x03}), Tlv(0x0c, Ascii("CD"))})}),
+        Sequence({NameSet("Test CA"), NameSet("ab"), NameSet("CD")}),
+        Join({issuerCanonical, Hex("310b300906035504030c026162"), Hex("310b300906035504030c026364")}), {0, 1, 2});
+    RequireRelativeDistPointName({}, IssuerName("Test CA"), issuerCanonical, {0});
+    const Bytes uniqueIdentifier = Tlv(0x31, Sequence({Oid({0x55, 0x04, 0x2d}), Tlv(0x03, Bytes{0x00, 0x80})}));
+    RequireRelativeDistPointName(Sequence({Oid({0x55, 0x04, 0x2d}), Tlv(0x03, Bytes{0x00, 0x80})}),
+        Sequence({NameSet("Test CA"), uniqueIdentifier}), Join({issuerCanonical, uniqueIdentifier}), {0, 1});
+}
+
+void TestCachedExtensions() {
+    LibreSsl3X509Crl* crl = Parse(CrlWithExtensions(Join({CrlNumberExtension(5), DeltaCrlExtension(true),
+        AuthorityKeyIdExtension(false)})));
+    Require(crl != nullptr);
+    RequireInteger(crl->crlNumber, {0x05});
+    RequireInteger(crl->baseCrlNumber, {0x07});
+    Require(crl->akid != nullptr);
+    RequireString(*static_cast<Asn1String* const*>(crl->akid), 4, "\x01\x02\x03");
+    Require(crl->flags == 0);
+    FreeCrlValue(crl);
+
+    Require(ParsedFlags(CrlWithExtensions(DeltaCrlExtension(false))) == 0x80);
+    Require(ParsedFlags(CrlWithExtensions(FreshestCrlExtension())) == 0x1000);
+    Require(ParsedFlags(CrlWithExtensions(DistributionPointsExtension(true))) == 0x200);
+    Require(ParsedFlags(CrlWithExtensions(Join({DistributionPointsExtension(false), FreshestCrlExtension()}))) == 0x1000);
+    Require(ParsedFlags(CrlWithExtensions(Join({AuthorityKeyIdExtension(true), DistributionPointsExtension(true)}))) == 0x200);
+    Require(ParsedFlags(CrlWithExtensions(Join({CrlNumberExtension(5), DeltaCrlExtension(true), DistributionPointsExtension(true)}))) == 0x200);
+    Require(ParsedFlags(CrlWithExtensions(Join({AuthorityKeyIdExtension(true), DistributionPointsExtension(false)}))) == 0);
+    Require(ParsedFlags(CrlWithExtensions(Join({AuthorityKeyIdExtension(true), FreshestCrlExtension()}))) == 0x1000);
+    Require(ParsedFlags(CrlWithExtensions(Join({DistributionPointsExtension(true), FreshestCrlExtension()}))) == 0x200);
+
+    crl = Parse(CrlWithExtensions(Join({CrlNumberExtension(5), IssuingDistributionPointExtension()})));
+    Require(crl != nullptr && crl->idp != nullptr && crl->flags == 0 && crl->idpFlags == 0x1);
+    FreeCrlValue(crl);
+    Require(allocations.empty());
+    crl = Parse(CrlWithExtensions(Join({IssuingDistributionPointExtension(), IssuingDistributionPointExtension()})));
+    Require(crl != nullptr);
+    Require(crl->idp == nullptr);
+    Require(crl->flags == 0);
+    FreeCrlValue(crl);
+    RequireQueue({});
+    Require(allocations.empty());
+}
+
+void TestEntryReasons() {
+    LibreSsl3X509Crl* crl = Parse(CrlWithEntries(Join({
+        RevokedEntry(Bytes{0x10, 0x01}),
+        RevokedEntryWithExtensions(Bytes{0x10, 0x02}, CrlReasonExtension(1)),
+        RevokedEntryWithExtensions(Bytes{0x10, 0x03}, Extension({0x55, 0x1d, 0x15}, false, Tlv(0x0a, Bytes{0xff}))),
+        RevokedEntryWithExtensions(Bytes{0x10, 0x04}, CertificateIssuerExtension("Other CA")),
+    })));
+    Require(crl != nullptr);
+    Require(RevokedEntryAt(crl, 0)->reason == -1);
+    Require(RevokedEntryAt(crl, 1)->reason == 1);
+    Require(RevokedEntryAt(crl, 2)->reason == -1);
+    Require(RevokedEntryAt(crl, 3)->reason == -1);
+    Require(crl->flags == 0);
+    FreeCrlValue(crl);
+    RequireQueue({});
+
+    crl = Parse(CrlWithEntries(Join({
+        RevokedEntryWithExtensions(Bytes{0x10, 0x01}, CrlReasonExtension(1)),
+        RevokedEntryWithExtensions(Bytes{0x10, 0x02}, Join({CrlReasonExtension(1), CrlReasonExtension(2)})),
+        RevokedEntryWithExtensions(Bytes{0x10, 0x03}, CrlReasonExtension(3)),
+    })));
+    Require(crl != nullptr);
+    Require(RevokedEntryAt(crl, 0)->reason == 1);
+    Require(RevokedEntryAt(crl, 1)->reason == 0);
+    Require(RevokedEntryAt(crl, 2)->reason == 0);
+    Require(crl->flags == 0x80);
+    FreeCrlValue(crl);
+
+    Require(ParsedFlags(CrlWithEntries(RevokedEntryWithExtensions(Bytes{0x10, 0x01},
+        Extension({0x55, 0x1d, 0x15}, false, Tlv(0x02, Bytes{0x01}))))) == 0x80);
+    DrainErrors();
+    Require(ParsedFlags(CrlWithEntries(RevokedEntryWithExtensions(Bytes{0x10, 0x01},
+        Extension({0x55, 0x1d, 0x18}, true, GeneralizedTime("20240102000000Z"))))) == 0x200);
+    Require(ParsedFlags(CrlWithEntries(RevokedEntryWithExtensions(Bytes{0x10, 0x01},
+        Join({CertificateIssuerExtension("Other CA"), CertificateIssuerExtension("Other CA")})))) == 0x80);
+
+    crl = Parse(CrlWithEntries(RevokedEntryWithExtensions(Bytes{0x10, 0x01},
+        Extension({0x55, 0x1d, 0x15}, false, Tlv(0x0a, Bytes(9, 0x01))))));
+    Require(crl != nullptr);
+    Require(RevokedEntryAt(crl, 0)->reason == -1);
+    FreeCrlValue(crl);
+    RequireQueue({223});
+
+    crl = Parse(CrlWithEntries(RevokedEntryWithExtensions(Bytes{0x10, 0x01},
+        Extension({0x55, 0x1d, 0x15}, false, Hex("0a050100000008")))));
+    Require(crl != nullptr);
+    Require(crl->flags == 0);
+    Require(RevokedEntryAt(crl, 0)->reason == -1);
+    Require(LookupSerial(crl, 0x01, nullptr, nullptr) == 1);
+    FreeCrlValue(crl);
+    RequireQueue({223});
+
+    for (const char* tooSmallHex : {"0a05ff7fffffff", "0a05fefffffff8"}) {
+        crl = Parse(CrlWithEntries(RevokedEntryWithExtensions(Bytes{0x10, 0x01},
+            Extension({0x55, 0x1d, 0x15}, false, Hex(tooSmallHex)))));
+        Require(crl != nullptr);
+        Require(crl->flags == 0);
+        Require(RevokedEntryAt(crl, 0)->reason == -1);
+        Require(LookupSerial(crl, 0x01, nullptr, nullptr) == 1);
+        FreeCrlValue(crl);
+        RequireQueue({224});
+    }
+
+    crl = Parse(CrlWithEntries(Join({
+        RevokedEntryWithExtensions(Bytes{0x10, 0x01}, Extension({0x55, 0x1d, 0x15}, false, Hex("0a047fffffff"))),
+        RevokedEntryWithExtensions(Bytes{0x10, 0x02}, Extension({0x55, 0x1d, 0x15}, false, Hex("0a0480000000"))),
+    })));
+    Require(crl != nullptr);
+    Require(RevokedEntryAt(crl, 0)->reason == std::numeric_limits<int>::max());
+    Require(RevokedEntryAt(crl, 1)->reason == std::numeric_limits<int>::min());
+    FreeCrlValue(crl);
+    RequireQueue({});
+    Require(allocations.empty());
 }
 
 int main() {
@@ -1417,10 +2730,19 @@ int main() {
     TestGet0ByCert();
     TestRemoveFromCrl();
     TestCertificateIssuerEntries();
+    TestOracleIndirectCrl();
+    TestOracleDirectCrl();
+    TestOracleCertificateIssuerForms();
+    TestCertificateIssuerUnsupportedForms();
+    TestCertificateIssuerInvalidMiddle();
+    TestFiveNamesOneEntry();
+    TestCertificateIssuerGeneralNameAllocationFailure();
+    TestCertificateIssuerAllocationFailures();
     TestTrailingData();
     TestMalformed();
     TestTimes();
     TestArgumentErrors();
+    TestFreeGuestPointer();
     TestReferenceCountedFree();
     TestReusedOutput();
     TestAllocationFailures();
@@ -1431,6 +2753,11 @@ int main() {
     TestNameStructures();
     TestLongFormTags();
     TestGet0ByCertCanonicalIssuer();
+    TestPostDecodeDefaults();
+    TestHashOfReencoding();
+    TestCachedExtensions();
+    TestIssuingDistributionPoint();
+    TestEntryReasons();
     Require(allocations.empty());
     std::puts("libSceLibreSsl3 X509_CRL tests passed");
 }
