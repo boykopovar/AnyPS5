@@ -507,6 +507,15 @@ class TraceJsonNestingTests(unittest.TestCase):
         self.trace = Path(self.directory.name) / "baseline.json"
         self.trace.write_text(json.dumps({"traceEvents": EVENTS}), encoding="utf-8")
 
+    def test_invalid_event_identifies_the_capture(self):
+        event = dict(ph="X", name="draw", tid=1, ts=0, dur=1, args={"batch": []})
+        path = Path(self.directory.name) / "candidate.json"
+        path.write_text(json.dumps([event]), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "args.batch") as error:
+            trace_digest.load_trace(path, include_batches=False)
+        self.assertIn(str(path), str(error.exception))
+
+
     def test_excessive_trace_json_nesting_has_a_path_qualified_error(self):
         for opening, closing in (("[", "]"), ('{"nested":', "}")):
             data = ('{"traceEvents": [], "extra": ' + excessive_trace_json(opening, closing) + "}").encode("utf-8")
