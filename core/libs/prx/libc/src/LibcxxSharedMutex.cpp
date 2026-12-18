@@ -169,7 +169,7 @@ void APS5_VABI _ZNSt3__119__shared_mutex_base13unlock_sharedEv_nid_postfix(void*
     auto* self = Checked(static_cast<GuestSharedMutex*>(selfAddress));
     std::atomic_ref<unsigned> stateRef(self->state);
     unsigned state = stateRef.load(std::memory_order_acquire);
-    while ((state & (writeEntered | gate1WaiterBit)) == 0U && (state & readerMask) > 0U && (state & readerMask) < readerMask) {
+    while ((state & writeEntered) == 0U && (state & readerMask) > 0U && (state & readerMask) < readerMask) {
         if (stateRef.compare_exchange_weak(state, state - 1U, std::memory_order_release, std::memory_order_acquire))
             return;
     }
