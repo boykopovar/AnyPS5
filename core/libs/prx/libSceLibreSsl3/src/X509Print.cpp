@@ -121,7 +121,7 @@ struct GuestFree {
 
 bool PrintName(LibreSsl::Bio* bio, const void* guestName, const char* title) {
     if (WriteText(bio, title) <= 0) return false;
-    const std::unique_ptr<char, GuestFree> flat(X509_NAME_oneline_nid_postfix(guestName, nullptr, 0));
+    const std::unique_ptr<char, GuestFree> flat(X509_NAME_oneline_nid_disambig1_nid_postfix(guestName, nullptr, 0));
     if (!flat) return false;
     if (!PrintFlatName(bio, GuestString(flat.get()))) return false;
     return WriteLiteral(bio, "\n") > 0;
