@@ -11,6 +11,12 @@
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 namespace {
 
@@ -37,6 +43,21 @@ void RequireInvalidArgument(TAction action, const char* message) {
         return;
     }
     Require(false, message);
+}
+
+template<typename TFunction>
+TFunction Exported(const char* name, TFunction linked) {
+#ifdef _WIN32
+    (void)linked;
+    const HMODULE module = GetModuleHandleA("libSceJxr.prx");
+    Require(module != nullptr, "libSceJxr.prx module not loaded");
+    const auto resolved = reinterpret_cast<TFunction>(reinterpret_cast<void*>(GetProcAddress(module, name)));
+    Require(resolved != nullptr, name);
+    return resolved;
+#else
+    (void)name;
+    return linked;
+#endif
 }
 
 void* APS5_VABI Allocate(std::size_t size) {
@@ -110,8 +131,9 @@ void Factory() {
     void* directFactory = nullptr;
     Require(PKCreateFactory_nid_postfix(&directFactory, 0x0101) == 0 && directFactory, "direct factory creation fails");
     Require(liveBlocks == blocksBeforeDirectRelease + 1, "direct factory is not one guest block");
-    Require(static_cast<Jxr::Factory*>(directFactory)->release ==
-                reinterpret_cast<decltype(Jxr::Factory::release)>(&PKCreateFactory_Release_nid_postfix),
+    Require(reinterpret_cast<void*>(static_cast<Jxr::Factory*>(directFactory)->release) ==
+                reinterpret_cast<void*>(Exported("PKCreateFactory_Release_nid_postfix",
+                                                 &PKCreateFactory_Release_nid_postfix)),
             "factory release slot mismatch");
     Require(PKCreateFactory_Release_nid_postfix(&directFactory) == 0 && !directFactory, "direct factory release fails");
     Require(liveBlocks == blocksBeforeDirectRelease, "direct factory release leaks");
