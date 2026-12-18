@@ -137,6 +137,60 @@ std::vector<unsigned char> Bytes(const Bignum* value) {
     return bytes;
 }
 
+void VerifyPointDup(EcGroup* group, EcGroup* otherCurve, EcPoint* point, EcPoint* infinity,
+    Bignum* unitBignum, Bignum* x, Bignum* y) {
+    ClearErrors();
+    EcPoint* duplicatedGenerator = EC_POINT_dup_nid_postfix(point, group);
+    Require(duplicatedGenerator != nullptr);
+    Require(ERR_get_error_nid_postfix() == 0);
+    Require(EC_POINT_get_affine_coordinates_GFp_nid_postfix(group, duplicatedGenerator, AsNative(x), AsNative(y), nullptr) == 1);
+    Require(Bytes(x) == std::vector<unsigned char>(GeneratorX.begin(), GeneratorX.end()));
+    Require(Bytes(y) == std::vector<unsigned char>(GeneratorY.begin(), GeneratorY.end()));
+    EC_POINT_free_nid_postfix(duplicatedGenerator);
+
+    ClearErrors();
+    EcPoint* duplicatedInfinity = EC_POINT_dup_nid_postfix(infinity, group);
+    Require(duplicatedInfinity != nullptr);
+    Require(ERR_get_error_nid_postfix() == 0);
+    Require(EC_POINT_get_affine_coordinates_GFp_nid_postfix(group, duplicatedInfinity, AsNative(x), AsNative(y), nullptr) == 0);
+    Require(ERR_get_error_nid_postfix() == ErrorCode(EcRPointAtInfinity));
+    Require(ERR_get_error_nid_postfix() == 0);
+    EC_POINT_free_nid_postfix(duplicatedInfinity);
+
+    ClearErrors();
+    Require(EC_POINT_dup_nid_postfix(point, otherCurve) == nullptr);
+    Require(ERR_get_error_nid_postfix() == ErrorCode(EcRIncompatibleObjects));
+    Require(ERR_get_error_nid_postfix() == 0);
+
+    ClearErrors();
+    Require(EC_POINT_dup_nid_postfix(point, nullptr) == nullptr);
+    Require(ERR_get_error_nid_postfix() == ErrorCode(ErrRPassedNullParameter));
+    Require(ERR_get_error_nid_postfix() == 0);
+
+    ClearErrors();
+    Require(EC_POINT_dup_nid_postfix(nullptr, group) == nullptr);
+    Require(ERR_get_error_nid_postfix() == 0);
+
+    ClearErrors();
+    Require(EC_POINT_dup_nid_postfix(nullptr, nullptr) == nullptr);
+    Require(ERR_get_error_nid_postfix() == 0);
+
+    EcPoint* offCurve = EC_POINT_new_nid_postfix(group);
+    Require(offCurve != nullptr);
+    ClearErrors();
+    Require(EC_POINT_set_affine_coordinates_GFp_nid_postfix(group, offCurve, AsNative(unitBignum), AsNative(unitBignum), nullptr) == 0);
+    Require(ERR_get_error_nid_postfix() == ErrorCode(EcRPointIsNotOnCurve));
+    Require(ERR_get_error_nid_postfix() == 0);
+    EcPoint* duplicatedOffCurve = EC_POINT_dup_nid_postfix(offCurve, group);
+    Require(duplicatedOffCurve != nullptr);
+    Require(ERR_get_error_nid_postfix() == 0);
+    Require(EC_POINT_get_affine_coordinates_GFp_nid_postfix(group, duplicatedOffCurve, AsNative(x), AsNative(y), nullptr) == 1);
+    Require(Bytes(x) == std::vector<unsigned char>{0x01});
+    Require(Bytes(y) == std::vector<unsigned char>{0x01});
+    EC_POINT_free_nid_postfix(duplicatedOffCurve);
+    EC_POINT_free_nid_postfix(offCurve);
+}
+
 void Run() {
     EcGroup* group = EC_GROUP_new_by_curve_name_nid_postfix(P256);
     Require(group != nullptr);
@@ -286,6 +340,8 @@ void Run() {
     Require(EC_POINT_get_affine_coordinates_GFp_nid_postfix(group, product, AsNative(x), AsNative(y), nullptr) == 1);
     Require(Bytes(x) == std::vector<unsigned char>(GeneratorX.begin(), GeneratorX.end()));
     Require(Bytes(y) == std::vector<unsigned char>(GeneratorY.begin(), GeneratorY.end()));
+
+    VerifyPointDup(group, otherCurve, point, infinity, unitBignum, x, y);
 
     BN_free_nid_postfix(onlyX);
     BN_free_nid_postfix(onlyY);

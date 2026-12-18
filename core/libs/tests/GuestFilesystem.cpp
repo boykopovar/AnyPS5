@@ -2170,7 +2170,6 @@ int main() {
         Require(close_nid_postfix(directoryShared) == 0 && close_nid_postfix(directoryOther) == 0);
         const int directoryExclusive = open_nid_postfix(rootName.c_str(), SCE_KERNEL_O_RDONLY | exclusiveNonblocking, 0);
         Require(directoryExclusive >= 0 && close_nid_postfix(directoryExclusive) == 0);
-#ifdef __APPLE__
         for (const int lock : {SCE_KERNEL_O_SHLOCK, SCE_KERNEL_O_EXLOCK}) {
             const int seed = open_nid_postfix(lockedName.c_str(), SCE_KERNEL_O_WRONLY, 0);
             Require(seed >= 0 && write_nid_postfix(seed, "sample", 6) == 6 && close_nid_postfix(seed) == 0);
@@ -2179,15 +2178,6 @@ int main() {
             Require(write_nid_postfix(fd, "x", 1) == -1 && *__error_nid_postfix() == 9);
             Require(close_nid_postfix(fd) == 0);
         }
-#else
-        bool truncateThrew = false;
-        try {
-            open_nid_postfix(lockedName.c_str(), SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_TRUNC | SCE_KERNEL_O_SHLOCK, 0);
-        } catch (const std::runtime_error&) {
-            truncateThrew = true;
-        }
-        Require(truncateThrew);
-#endif
         constexpr int readTruncateShared = SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_TRUNC | SCE_KERNEL_O_SHLOCK;
         const int probe = open_nid_postfix(lockedName.c_str(), SCE_KERNEL_O_RDONLY, 0);
         Require(probe >= 0 && close_nid_postfix(probe) == 0);
@@ -2196,6 +2186,20 @@ int main() {
         const int afterRefusals = open_nid_postfix(lockedName.c_str(), SCE_KERNEL_O_RDWR | exclusiveNonblocking, 0);
         Require(afterRefusals == probe && close_nid_postfix(afterRefusals) == 0);
         Require(unlink_nid_postfix(lockedName.c_str()) == 0);
+    }
+    {
+        const int holder = sceKernelOpen("/dev/random", SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_EXLOCK, 0);
+        Require(holder >= 0);
+        Require(sceKernelOpen("/dev/urandom", SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_SHLOCK | SCE_KERNEL_O_NONBLOCK, 0) == static_cast<int>(0x80020023u));
+        Require(open_nid_postfix("/dev/random", SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_EXLOCK | SCE_KERNEL_O_NONBLOCK, 0) == -1 && *__error_nid_postfix() == 35);
+        const int copy = dup_nid_postfix(holder);
+        Require(copy >= 0 && close_nid_postfix(holder) == 0);
+        Require(open_nid_postfix("/dev/urandom", SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_SHLOCK | SCE_KERNEL_O_NONBLOCK, 0) == -1 && *__error_nid_postfix() == 35);
+        Require(flock_nid_postfix(copy, 8) == 0);
+        const int shared = open_nid_postfix("/dev/urandom", SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_SHLOCK, 0);
+        unsigned char bytes[8]{};
+        Require(shared >= 0 && read_nid_postfix(shared, bytes, sizeof(bytes)) == sizeof(bytes));
+        Require(close_nid_postfix(shared) == 0 && close_nid_postfix(copy) == 0);
     }
     Require(open_nid_postfix(missingName.c_str(), 0, 0) == -1 && *__error_nid_postfix() == 2);
     Require(_open_nid_postfix(missingName.c_str(), 0) == -1 && *__error_nid_postfix() == 2);
@@ -2526,7 +2530,42 @@ int main() {
             Require(wideRejected && lineRejected && line == nullptr && capacity == 0);
             Require(feof_nid_postfix(stream) == 0 && ferror_nid_postfix(stream) == 0);
         }
+        {
+            const std::array<std::function<bool()>, 8> writes{
+                [&] { return fputc_nid_postfix('a', stream) == -1; },
+                [&] { return putc_nid_postfix('a', stream) == -1; },
+                [&] { return putc_unlocked_nid_postfix('a', stream) == -1; },
+                [&] { return __swbuf_nid_postfix('a', stream) == -1; },
+                [&] { return fwrite_nid_postfix("abcd", 1, 4, stream) == 0; },
+                [&] { return fwrite_nid_postfix("abcd", 2, 2, stream) == 0; },
+                [&] { return fputs_nid_postfix("ab", stream) == -1; },
+                [&] { return fprintf_nid_postfix(stream, "%d", 7) == -1; },
+            };
+            for (const auto& write : writes) {
+                *__error_nid_postfix() = 1234;
+                Require(write());
+                Require(*__error_nid_postfix() == 1234);
+                Require(ferror_nid_postfix(stream) != 0 && feof_nid_postfix(stream) == 0);
+                clearerr_nid_postfix(stream);
+                Require(ferror_nid_postfix(stream) == 0);
+            }
+            Require(fread_nid_postfix(first, 1, 4, stream) == 4);
+            Require(ferror_nid_postfix(stream) == 0);
+            const int character = fgetc_nid_postfix(stream);
+            Require(character >= 0 && character <= 255);
+        }
         Require(fclose_nid_postfix(stream) == 0);
+        {
+            auto* wide = fopen_nid_postfix(device, "r");
+            Require(wide != nullptr);
+            *__error_nid_postfix() = 1234;
+            Require(fputwc_nid_postfix(u'x', wide) == -1);
+            Require(*__error_nid_postfix() == 1234 && ferror_nid_postfix(wide) != 0);
+            clearerr_nid_postfix(wide);
+            Require(fputws_nid_postfix(u"xy", wide) == -1);
+            Require(*__error_nid_postfix() == 1234 && ferror_nid_postfix(wide) != 0);
+            Require(fclose_nid_postfix(wide) == 0);
+        }
         for (const char* mode : {"wb", "ab", "r+b"}) {
             bool rejected = false;
             try {

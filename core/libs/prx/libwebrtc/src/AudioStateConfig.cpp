@@ -140,7 +140,7 @@ bool IsExecutableAddress(const void* address) {
         "AudioState::Config::IsExecutableAddress");
     return mapping && mapping->executable;
 #else
-    NotImplemented_nid_no_patch("AudioState::Config::IsExecutableAddress");
+    return false;
 #endif
 }
 
