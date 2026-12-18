@@ -951,8 +951,6 @@ int APS5_VABI _ZN3WTF10WorkerPoolC2ENS_12ASCIILiteralEjNS_7SecondsE();
 int APS5_VABI _ZN3WTF10WorkerPoolD1Ev();
 int APS5_VABI _ZN3WTF10WorkerPoolD2Ev();
 int APS5_VABI _ZN3WTF10initializeEv();
-int APS5_VABI _ZN3WTF11PrintStream20printfVariableFormatEPKcz();
-int APS5_VABI _ZN3WTF11PrintStream6printfEPKcz();
 int APS5_VABI _ZN3WTF11ThreadGroup3addERKNS_14AbstractLockerERNS_6ThreadE();
 int APS5_VABI _ZN3WTF11ThreadGroup3addERNS_6ThreadE();
 int APS5_VABI _ZN3WTF11ThreadGroupD2Ev();
