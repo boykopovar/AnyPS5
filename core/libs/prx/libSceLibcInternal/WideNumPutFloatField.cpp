@@ -132,23 +132,28 @@ std::string TakeGrouping(const GuestLocale::WideNumpunctFacet* punct, const Gues
     vtable.grouping(&value, punct);
     if (value.size > value.capacity) throw std::invalid_argument("num_put<wchar_t>::_Fput: invalid grouping string");
     const bool onHeap = value.capacity > GuestLocale::StringInlineCapacity;
-    std::string text;
-    if (onHeap) {
-        if (value.size != 0 && !CopyGuestBytes(text, value.pointer, value.size))
-            throw std::invalid_argument("num_put<wchar_t>::_Fput: unreadable grouping string");
-        if (value.capacity + 1 >= GuestStringStorage::LargeAllocation && value.pointer != nullptr) {
-            const auto pointerAddress = reinterpret_cast<std::uintptr_t>(value.pointer);
-            void* raw = nullptr;
-            if (pointerAddress < sizeof(void*) ||
-                !CopyIn(raw, reinterpret_cast<void* const*>(pointerAddress - sizeof(void*))))
-                throw std::invalid_argument("num_put<wchar_t>::_Fput: unreadable grouping storage header");
-        }
-        LibcReleaseStringStorage_nid_no_patch(&value);
-    } else {
+    if (!onHeap) {
         if (value.size > GuestLocale::StringInlineCapacity)
             throw std::invalid_argument("num_put<wchar_t>::_Fput: invalid grouping string");
-        text.assign(value.buffer, value.size);
+        return std::string(value.buffer, value.size);
     }
+    if (value.capacity + 1 >= GuestStringStorage::LargeAllocation && value.pointer != nullptr) {
+        const auto pointerAddress = reinterpret_cast<std::uintptr_t>(value.pointer);
+        void* raw = nullptr;
+        if (pointerAddress < sizeof(void*) ||
+            !CopyIn(raw, reinterpret_cast<void* const*>(pointerAddress - sizeof(void*))))
+            throw std::invalid_argument("num_put<wchar_t>::_Fput: unreadable grouping storage header");
+    }
+    std::string text;
+    bool copied = true;
+    try {
+        copied = value.size == 0 || CopyGuestBytes(text, value.pointer, value.size);
+    } catch (...) {
+        LibcReleaseStringStorage_nid_no_patch(&value);
+        throw;
+    }
+    if (!copied) throw std::invalid_argument("num_put<wchar_t>::_Fput: unreadable grouping string");
+    LibcReleaseStringStorage_nid_no_patch(&value);
     return text;
 }
 
