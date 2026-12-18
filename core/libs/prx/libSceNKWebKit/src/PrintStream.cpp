@@ -69,7 +69,8 @@ VprintfFunction ReadVprintfSlot(PrintStream* out, const char* function) {
     void* slotValue = nullptr;
     if (!GuestCopyIn_nid_no_patch(&slotValue, slotAddress, sizeof(slotValue)))
         NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
-    if (!slotValue) NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
+    if (!slotValue || !GuestExecutableAddress_nid_no_patch(reinterpret_cast<std::uintptr_t>(slotValue)))
+        NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
     return reinterpret_cast<VprintfFunction>(slotValue);
 }
 

@@ -76,17 +76,19 @@ struct GuardedPages {
         SYSTEM_INFO info{};
         GetSystemInfo(&info);
         pageSize = info.dwPageSize;
-        totalSize = pageSize * 2;
+        totalSize = pageSize * 3;
         base = VirtualAlloc(nullptr, totalSize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
         Require(base != nullptr);
         DWORD oldProtect = 0;
-        Require(VirtualProtect(static_cast<char*>(base) + pageSize, pageSize, PAGE_NOACCESS, &oldProtect) != 0);
+        Require(VirtualProtect(static_cast<char*>(base) + pageSize, pageSize, PAGE_READONLY, &oldProtect) != 0);
+        Require(VirtualProtect(static_cast<char*>(base) + pageSize * 2, pageSize, PAGE_NOACCESS, &oldProtect) != 0);
 #else
         pageSize = static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
-        totalSize = pageSize * 2;
+        totalSize = pageSize * 3;
         base = mmap(nullptr, totalSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         Require(base != MAP_FAILED);
-        Require(mprotect(static_cast<char*>(base) + pageSize, pageSize, PROT_NONE) == 0);
+        Require(mprotect(static_cast<char*>(base) + pageSize, pageSize, PROT_READ) == 0);
+        Require(mprotect(static_cast<char*>(base) + pageSize * 2, pageSize, PROT_NONE) == 0);
 #endif
     }
 
@@ -99,8 +101,12 @@ struct GuardedPages {
 #endif
     }
 
-    char* Guard() const {
+    char* ReadOnly() const {
         return static_cast<char*>(base) + pageSize;
+    }
+
+    char* Guard() const {
+        return static_cast<char*>(base) + pageSize * 2;
     }
 };
 
@@ -198,6 +204,23 @@ void TestGuestPointers() {
     }, kPrintfSymbol));
     Require(ThrowsNotImplemented([&] {
         _ZN3WTF11PrintStream20printfVariableFormatEPKcz(nullSlotOut, "%s", "x");
+    }, kPrintfVarSymbol));
+
+    void* const nonExecSlotVtable[] = {
+        reinterpret_cast<void*>(&Unexpected),
+        reinterpret_cast<void*>(&Unexpected),
+        pages.ReadOnly(),
+        reinterpret_cast<void*>(&Unexpected),
+        reinterpret_cast<void*>(&Unexpected),
+        reinterpret_cast<void*>(&Unexpected),
+    };
+    TestStream nonExecSlotStream{nonExecSlotVtable, &log};
+    auto* nonExecSlotOut = reinterpret_cast<NKWebKit::WtfDumpAbi::PrintStream*>(&nonExecSlotStream);
+    Require(ThrowsNotImplemented([&] {
+        _ZN3WTF11PrintStream6printfEPKcz(nonExecSlotOut, "%s", "x");
+    }, kPrintfSymbol));
+    Require(ThrowsNotImplemented([&] {
+        _ZN3WTF11PrintStream20printfVariableFormatEPKcz(nonExecSlotOut, "%s", "x");
     }, kPrintfVarSymbol));
 
     Require(log.empty());
