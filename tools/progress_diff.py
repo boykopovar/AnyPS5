@@ -27,17 +27,21 @@ def compare(base, head):
     result = {}
     states = ("done", "todo", "inert")
     for section in ("libraries", "shaders"):
-        before = {group["name"] for group in base[section]["groups"]}
+        before = {group["name"]: group for group in base[section]["groups"]}
         after = {group["name"]: group for group in head[section]["groups"]}
+        previous = comparison_owners(before)
         owners = comparison_owners(after)
+        split = {name: before[owner] for name, owner in previous.items()
+                 if name in after and "shared_sources" not in after[name]}
         groups = {}
-        for name in sorted(before | after.keys()):
+        for name in sorted(before.keys() | after.keys()):
             presence = "added" if name not in before else "removed" if name not in after else "both"
             groups[name] = {"name": name, "presence": presence}
             for state in states:
                 groups[name][f"{state}_names"] = {"added": [], "removed": []}
         for state in states:
             old = progress.names(base[section], state, owners)
+            old.update((name, symbol) for name, owner in split.items() for symbol in owner.get(f"{state}_names", []))
             new = progress.names(head[section], state, owners)
             for action, changes in (("added", new - old), ("removed", old - new)):
                 for name, symbol in sorted(changes):

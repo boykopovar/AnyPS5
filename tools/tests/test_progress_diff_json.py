@@ -91,6 +91,22 @@ class FeatureTests(unittest.TestCase):
         self.assertEqual(group["name"], "W")
         self.assertEqual(group["done_names"], {"added": [], "removed": ["Gone", "Ready"]})
 
+    def test_split_wrapper_compares_with_the_previous_owner(self):
+        owner = {"name": "A", "done_names": ["Ready", "Gone"]}
+        baseline = [owner, {"name": "W", "shared_sources": "A"}]
+        candidate = [owner, {"name": "W", "done_names": ["Ready", "Fresh"]}]
+        result = self.compare_library_groups(baseline, candidate)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        source, wrapper = json.loads(result.stdout)["libraries"]["groups"]
+        self.assertEqual(source["done_names"], {"added": [], "removed": []})
+        self.assertEqual(wrapper["done_names"], {"added": ["Fresh"], "removed": ["Gone"]})
+
+    def test_shared_source_cycle_in_baseline_is_rejected(self):
+        baseline = [{"name": "A", "shared_sources": "B"}, {"name": "B", "shared_sources": "A"}]
+        result = self.compare_library_groups(baseline, [])
+        self.assertEqual((result.returncode, result.stdout), (2, ""))
+        self.assertIn("shared-source cycle", result.stderr)
+
     def test_shared_source_cycle_is_rejected(self):
         candidate = [{"name": "A", "shared_sources": "B"}, {"name": "B", "shared_sources": "A"}]
 
