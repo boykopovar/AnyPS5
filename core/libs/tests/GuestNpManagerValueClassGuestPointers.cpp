@@ -195,6 +195,15 @@ int main() {
     Require(FaultsAsNotImplemented([&] { return _ZN3sce2npeqERKNS0_4UserERKi(&someone, badInt); }, "_ZN3sce2npeqERKNS0_4UserERKi"));
     Require(FaultsAsNotImplemented([&] { return _ZN3sce2npneERKNS0_4UserES3_(&someone, badUser); }, "_ZN3sce2npneERKNS0_4UserES3_"));
     Require(FaultsAsNotImplemented([&] { return _ZN3sce2npneERKNS0_4UserERKi(badUser, &thousand); }, "_ZN3sce2npneERKNS0_4UserERKi"));
+    std::uint64_t badAccountId = 0;
+    bool badHasAccountId = false;
+    Require(FaultsAsNotImplemented([&] { return _ZNK3sce2np4User7IsEmptyEv(badUser); }, "_ZNK3sce2np4User7IsEmptyEv"));
+    Require(FaultsAsNotImplemented([&] { return _ZNK3sce2np4User9GetUserIdEv(badUser); }, "_ZNK3sce2np4User9GetUserIdEv"));
+    Require(FaultsAsNotImplemented([&] { return _ZNK3sce2np4User10IsLoggedInEv(badUser); }, "_ZNK3sce2np4User10IsLoggedInEv"));
+    Require(FaultsAsNotImplemented([&] { return _ZNK3sce2np4User7IsGuestEv(badUser); }, "_ZNK3sce2np4User7IsGuestEv"));
+    Require(FaultsAsNotImplemented([&] { return _ZNK3sce2np4User12GetAccountIdEPm(badUser, &badAccountId); }, "_ZNK3sce2np4User12GetAccountIdEPm"));
+    Require(FaultsAsNotImplemented([&] { return _ZNK3sce2np4User12HasAccountIdEPb(badUser, &badHasAccountId); }, "_ZNK3sce2np4User12HasAccountIdEPb"));
+    Require(FaultsAsNotImplemented([&] { return _ZNK3sce2np4User25GetAccountIdFromRegistoryEPm(badUser, &badAccountId); }, "_ZNK3sce2np4User25GetAccountIdFromRegistoryEPm"));
     Require(FaultsAsNotImplemented([&] { _ZN3sce2np12NpTitleTokenC1Ev(badTitle); return 0; }, "_ZN3sce2np12NpTitleTokenC1Ev"));
     Require(FaultsAsNotImplemented([&] { _ZN3sce2np12NpTitleTokenC1ERKS1_(titleCopy, badTitle); return 0; }, "_ZN3sce2np12NpTitleTokenC1ERKS1_"));
     Require(FaultsAsNotImplemented([&] { _ZN3sce2np12NpTitleToken5ClearEv(badTitle); return 0; }, "_ZN3sce2np12NpTitleToken5ClearEv"));
@@ -218,6 +227,7 @@ int main() {
     Require(FaultsAsNotImplemented([&] { _ZN3sce2np13NpAccessTokenC1ERK16SceNpAccessToken(readOnlyAccess, &plainToken); return 0; }, "_ZN3sce2np13NpAccessTokenC1ERK16SceNpAccessToken"));
     for (std::size_t index = 0; index < 4096; ++index) Require(page[index] == 0x5a);
     Require(!_ZNK3sce2np10NpOnlineId7IsEmptyEv(readOnlyOnline) && !_ZNK3sce2np13NpAccessToken7IsEmptyEv(readOnlyAccess));
+    Require(!_ZNK3sce2np4User7IsEmptyEv(readOnlyUser) && _ZNK3sce2np4User9GetUserIdEv(readOnlyUser) == 0x5a5a5a5a);
     UnmapPage(page);
 
     delete title;

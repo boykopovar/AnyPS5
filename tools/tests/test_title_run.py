@@ -2151,6 +2151,26 @@ class SessionTests(unittest.TestCase):
         except ChildProcessError:
             pass
 
+    @unittest.skipUnless(os.name == "nt", "native handles are Windows-specific")
+    @unittest.skipIf(ALIAS_INTERPRETER, ALIAS_REASON)
+    def test_kill_releases_the_native_job_and_process_handles(self):
+        get_handle_information = title_run.kernel32.GetHandleInformation
+        get_handle_information.argtypes = (title_run.wintypes.HANDLE, ctypes.POINTER(title_run.wintypes.DWORD))
+        flags = title_run.wintypes.DWORD()
+        for interactive in (False, True):
+            with self.subTest(interactive=interactive):
+                session = self.start("import time; time.sleep(30)", interactive=interactive)
+                self.assertIn(session.process.pid, session.process_ids())
+                handles = (session.job, session.handles[session.process.pid])
+                for handle in handles:
+                    self.assertTrue(get_handle_information(handle, ctypes.byref(flags)))
+                session.kill()
+                for handle in handles:
+                    self.assertFalse(get_handle_information(handle, ctypes.byref(flags)), "native handle remained open")
+                    self.assertEqual(ctypes.get_last_error(), 6)
+                self.assertFalse(session.alive())
+                session.kill()
+
     @unittest.skipUnless(os.name == "nt", "LoadExec hand-over is Windows-specific")
     @unittest.skipIf(ALIAS_INTERPRETER, ALIAS_REASON)
     def test_exit_code_of_the_last_process(self):
@@ -2828,6 +2848,10 @@ class DiffEntriesTests(unittest.TestCase):
 
     def test_non_integer_counts_add_nothing(self):
         diff = title_run.diff_entries([{"a": 1, "n": "x"}], [{"a": 1, "n": 2.5}], ["a"], "n")
+        self.assertEqual(diff["both"], [{"a": 1, "before": 0, "now": 0}])
+
+    def test_boolean_counts_add_nothing(self):
+        diff = title_run.diff_entries([{"a": 1, "n": True}], [{"a": 1, "n": False}], ["a"], "n")
         self.assertEqual(diff["both"], [{"a": 1, "before": 0, "now": 0}])
 
     def test_empty_inputs_give_empty_lists(self):
