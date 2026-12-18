@@ -237,6 +237,18 @@ class TimelineTests(unittest.TestCase):
         self.assertEqual(bar["w"], 1.0)
         self.assertEqual(bar["x"] + bar["w"], result["width"])
 
+    def test_capped_layout_keeps_threads_without_winning_bars(self):
+        items = [complete(1, "long", 0, 9000), complete(2, "short", 1000, 500)]
+        slices = trace_timeline.iter_window_slices(trace_of(items), 0, 10000)
+        laid = trace_timeline.layout(slices, 0, 10000, 600, max_slices=1, presents=[(0, 7)])
+        self.assertEqual([bar["name"] for bar in laid["bars"]], ["long"])
+        self.assertEqual(laid["left_out"], 1)
+        self.assertEqual(len(laid["threads"]), 2)
+        height = trace_timeline.ROW_HEIGHT
+        self.assertEqual([y for _, y in laid["threads"]], [height, 2 * height])
+        self.assertEqual(laid["height"], 3 * height)
+
+
     def test_layout_places_nested_slices_on_separate_rows(self):
         items = [
             complete(1, "Dispatch", 0, 10000),

@@ -65,7 +65,7 @@ def results(path, *, root=None):
 
 
 def case_output(case):
-    return "\n".join(case.findtext(channel) or "" for channel in ("system-out", "system-err"))
+    return (case.findtext("system-out") or "") + "\n" + (case.findtext("system-err") or "")
 
 
 def report_excerpt(text):
