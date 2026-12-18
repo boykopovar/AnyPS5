@@ -305,7 +305,10 @@ def load_trace(path, *, include_batches=True):
             raise ValueError(f"{path}: trace JSON nesting is too deep: {error}") from error
         except ValueError as error:
             raise ValueError(f"{path}: {error}") from error
-        return Trace(document, include_batches=include_batches)
+        try:
+            return Trace(document, include_batches=include_batches)
+        except ValueError as error:
+            raise ValueError(f"{error} (input: {path})") from error
 
 
 def resolve_summary_path(path):
@@ -389,7 +392,6 @@ def load_stacks(path):
 
 def persistent_peaks(values):
     parent = list(range(len(values)))
-    peak = list(range(len(values)))
     active = [False] * len(values)
 
     def find(index):
@@ -399,7 +401,7 @@ def persistent_peaks(values):
         return index
 
     peaks = []
-    for index in sorted(range(len(values)), key=lambda position: (-values[position], position)):
+    for index in sorted(range(len(values)), key=values.__getitem__, reverse=True):
         active[index] = True
         for neighbour in (index - 1, index + 1):
             if not 0 <= neighbour < len(values) or not active[neighbour]:
@@ -407,11 +409,13 @@ def persistent_peaks(values):
             first, second = find(index), find(neighbour)
             if first == second:
                 continue
-            low, high = sorted((first, second), key=lambda root: (-values[peak[root]], peak[root]))[::-1]
-            peaks.append((peak[low], values[peak[low]] - values[index]))
+            high, low = first, second
+            if values[second] > values[first] or (values[second] == values[first] and second < first):
+                high, low = second, first
+            peaks.append((low, values[low] - values[index]))
             parent[low] = high
     if values:
-        top = peak[find(0)]
+        top = find(0)
         peaks.append((top, values[top] - min(values)))
     return sorted((entry for entry in peaks if entry[1] > 0), key=lambda entry: (-entry[1], entry[0]))
 

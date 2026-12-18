@@ -212,6 +212,21 @@ class DiffTests(unittest.TestCase):
                     self.assertIn(str(unframed), result.stderr)
                     self.assertIn("complete frame", result.stderr)
 
+    def test_slice_limit_ranks_absolute_changes_then_names(self):
+        a = write_trace(self.tmp.name, "a.json.gz", stepped({}))
+        b = write_trace(self.tmp.name, "b.json.gz", stepped({0: 11, 2: 5, 3: 12.5}))
+        result = trace_diff.compare(a, b, top=1)
+        self.assertEqual([row["name"] for row in result["slices"]], ["S02"])
+        self.assertEqual(result["slices"][0]["delta_ms_per_frame"], -4)
+        reverse = trace_diff.compare(b, a, top=1)
+        self.assertEqual(reverse["slices"], [dict(result["slices"][0], a_ms_per_frame=5,
+                                                 b_ms_per_frame=9, delta_ms_per_frame=4)])
+        summary = trace_diff.compare(a, b, top=0)
+        self.assertEqual(summary["slices"], [])
+        self.assertEqual(summary["threads"], result["threads"])
+        self.assertTrue(summary["threads"])
+
+
     def test_identical_traces_have_zero_deltas(self):
         result = self.diff(events(10000), events(10000))
         self.assertEqual(set(result), {"a", "b", "frames", "threads", "slices"})
