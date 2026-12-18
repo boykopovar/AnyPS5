@@ -3,12 +3,14 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libkernel/Pthread/include/Cancel.hpp"
 #include "prx/libkernel/Time/include/TimedWait.hpp"
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <mutex>
+#include <vector>
 
 namespace {
 // FreeBSD guest ABI: PTHREAD_ONCE_INIT is {0, nullptr}; completed state is 1.
@@ -46,6 +48,16 @@ private:
 DistributedReadWriteSync onceReadWrite;
 std::mutex onceMutex;
 TimedWait::Condition onceChanged;
+std::vector<const GuestOnce*> inProgress;
+
+bool IsInProgress(const GuestOnce* control) {
+    return std::find(inProgress.begin(), inProgress.end(), control) != inProgress.end();
+}
+
+void RemoveInProgress(const GuestOnce* control) {
+    auto it = std::find(inProgress.begin(), inProgress.end(), control);
+    if (it != inProgress.end()) inProgress.erase(it);
+}
 
 bool ReadControlState(const GuestOnce* control, std::int32_t& state) {
     const int savedErrno = errno;
@@ -69,11 +81,16 @@ bool WriteControlStateLocked(GuestOnce* control, std::int32_t state) {
 }
 
 void APS5_VABI ResetOnce(void* control) {
-    {
-        std::lock_guard lock(onceMutex);
-        WriteControlStateLocked(static_cast<GuestOnce*>(control), 0);
-    }
-    onceChanged.NotifyAll();
+    struct NotifyGuard {
+        ~NotifyGuard() { onceChanged.NotifyAll(); }
+    } notifyGuard;
+    const auto* target = static_cast<const GuestOnce*>(control);
+    std::lock_guard lock(onceMutex);
+    struct ProgressGuard {
+        const GuestOnce* control;
+        ~ProgressGuard() { RemoveInProgress(control); }
+    } progressGuard{target};
+    WriteControlStateLocked(static_cast<GuestOnce*>(control), 0);
 }
 }
 
@@ -91,12 +108,15 @@ extern "C" int APS5_VABI pthread_once_nid_postfix(
     bool readable = true;
     onceChanged.Wait(lock, [&] {
         readable = ReadControlState(control, state);
-        return !readable || state != 2;
+        return !readable || state != 2 || !IsInProgress(control);
     });
     if (!readable) return 14;
     if (state == 1) return 0;
+    if (state == 2) return 14;
     if (state != 0) return 22;
+    inProgress.reserve(inProgress.size() + 1);
     if (!WriteControlStateLocked(control, 2)) return 14;
+    inProgress.push_back(control);
     lock.unlock();
     // Initializers may initialize other once controls. Never run guest code
     // under the shared lock. The lock publishes all initializer writes.
@@ -113,7 +133,20 @@ extern "C" int APS5_VABI pthread_once_nid_postfix(
     }
     ThreadCancel::CleanupRestore(mark);
     lock.lock();
-    const bool updated = WriteControlStateLocked(control, 1);
+    bool updated = false;
+    try {
+        updated = WriteControlStateLocked(control, 1);
+    } catch (...) {
+        try {
+            WriteControlStateLocked(control, 0);
+        } catch (...) {
+        }
+        RemoveInProgress(control);
+        lock.unlock();
+        onceChanged.NotifyAll();
+        throw;
+    }
+    RemoveInProgress(control);
     lock.unlock();
     onceChanged.NotifyAll();
     return updated ? 0 : 14;
