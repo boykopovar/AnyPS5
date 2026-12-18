@@ -669,7 +669,7 @@ struct LoadedJournal {
     std::map<ShaderRecompiler::PipelineIdentity, LoadedModule> modules;
     std::vector<LoadedEntry> entries;
     std::set<ShaderRecompiler::PipelineIdentity> indexModules;
-    std::set<std::uint64_t> indexRecords;
+    std::map<std::uint64_t, std::uint64_t> indexRecipes;
     std::uint64_t validBytes = 0;
     std::uint64_t bytes = 0;
     std::uint64_t dropped = 0;
@@ -892,19 +892,20 @@ public:
             auto file = std::make_shared<const JournalFile>(path);
             read = file->Open() && parse(*file, loaded, true);
             if (read) loaded.file = std::move(file);
+            std::lock_guard lock(mutex);
+            std::error_code error;
+            if (read || (!indexed && !std::filesystem::exists(path, error))) {
+                indexed = true;
+                validBytes = loaded.validBytes;
+                headerValid = loaded.headerValid;
+                writtenModules = loaded.indexModules;
+                writtenRecipes = loaded.indexRecipes;
+            }
         }
         const auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
         const auto carried = static_cast<std::size_t>(std::ranges::count_if(loaded.entries, &LoadedEntry::carried));
         {
             std::lock_guard lock(mutex);
-            std::error_code error;
-            if (!indexed && (read || !std::filesystem::exists(path, error))) {
-                indexed = true;
-                validBytes = loaded.validBytes;
-                headerValid = loaded.headerValid;
-                writtenModules = loaded.indexModules;
-                writtenRecords = loaded.indexRecords;
-            }
             counters.loadedRecipes.store(loaded.entries.size(), std::memory_order_relaxed);
             counters.loadedModules.store(loaded.modules.size(), std::memory_order_relaxed);
             counters.loadedBytes.store(loaded.bytes, std::memory_order_relaxed);
@@ -986,6 +987,9 @@ private:
         std::vector<PendingModule> modules;
         std::vector<std::byte> payload;
     };
+
+    static constexpr std::size_t MaxRetries = 1024;
+    static constexpr std::chrono::seconds RetryDelay{2};
 
     static std::atomic<Journal*>& created() {
         static std::atomic<Journal*> pointer{nullptr};
@@ -1069,7 +1073,7 @@ private:
                     }
                 } else if (record.kind == GraphicsRecord || record.kind == ComputeRecord) {
                     const auto recipe = recipeBytes(payload);
-                    if (decode && !loaded.indexRecords.contains(record.payloadHash)) {
+                    if (decode) {
                         LoadedEntry entry{};
                         entry.kind = record.kind;
                         entry.recipe = ShaderRecompiler::HashBytes(recipe);
@@ -1088,7 +1092,7 @@ private:
                         if (decoded) loaded.entries.push_back(std::move(entry));
                         else ++dropped;
                     }
-                    loaded.indexRecords.insert(record.payloadHash);
+                    loaded.indexRecipes[ShaderRecompiler::HashBytes(recipe)] = record.payloadHash;
                     if (spans != nullptr) {
                         RecordSpan span;
                         span.offset = cursor;
@@ -1152,7 +1156,7 @@ private:
         validBytes = index.validBytes;
         headerValid = index.headerValid;
         writtenModules = std::move(index.indexModules);
-        writtenRecords = std::move(index.indexRecords);
+        writtenRecipes = std::move(index.indexRecipes);
         return true;
     }
 
@@ -1182,21 +1186,34 @@ private:
             Pending pending;
             {
                 std::unique_lock lock(mutex);
-                wake.wait(lock, [&] { return !queue.empty(); });
+                if (retries.empty()) {
+                    wake.wait(lock, [&] { return !queue.empty(); });
+                } else if (!wake.wait_for(lock, RetryDelay, [&] { return !queue.empty(); })) {
+                    for (auto& retry : retries) queue.push_back(std::move(retry));
+                    retries.clear();
+                }
                 pending = std::move(queue.front());
                 queue.pop_front();
                 writing = true;
             }
+            retryable = false;
             try {
                 write(pending);
             } catch (const std::exception& error) {
                 counters.writeFailures.fetch_add(1, std::memory_order_relaxed);
+                retryable = true;
                 static std::atomic<std::uint64_t> reported{0};
                 if (reported.fetch_add(1) < 4) std::fprintf(stderr, "[pipeline-journal] cannot write %s: %s\n", path.string().c_str(), error.what());
             }
             {
                 std::lock_guard lock(mutex);
                 writing = false;
+                if (retryable) {
+                    if (retries.size() < MaxRetries) retries.push_back(std::move(pending));
+                } else if (!retries.empty()) {
+                    for (auto& retry : retries) queue.push_back(std::move(retry));
+                    retries.clear();
+                }
                 if (queue.empty()) idle.notify_all();
             }
         }
@@ -1275,10 +1292,10 @@ private:
                 evictedBytes += spans[position].bytes;
             }
             writtenModules.clear();
-            writtenRecords.clear();
+            writtenRecipes.clear();
             for (const auto& identity : keptModules) writtenModules.insert(identity);
             for (const auto position : kept) {
-                if (spans[position].kind != ModuleRecord) writtenRecords.insert(spans[position].hash);
+                if (spans[position].kind != ModuleRecord) writtenRecipes[spans[position].recipe] = spans[position].hash;
             }
             validBytes = used;
             headerValid = true;
@@ -1313,6 +1330,7 @@ private:
     // rewritten to make room for the record (the batch is rebuilt against that file).
     bool append(const Pending& pending) {
         const auto recordHash = ShaderRecompiler::HashBytes(pending.payload);
+        const auto recipeHash = ShaderRecompiler::HashBytes(recipeBytes(pending.payload));
         std::vector<ShaderRecompiler::PipelineIdentity> missing;
         {
             std::lock_guard lock(mutex);
@@ -1321,7 +1339,8 @@ private:
                 if (std::ranges::find(missing, module.identity) != missing.end()) continue;
                 missing.push_back(module.identity);
             }
-            if (missing.empty() && writtenRecords.contains(recordHash)) return true;
+            const auto newest = writtenRecipes.find(recipeHash);
+            if (missing.empty() && newest != writtenRecipes.end() && newest->second == recordHash) return true;
         }
         std::vector<std::vector<std::byte>> missingPayloads;
         missingPayloads.reserve(missing.size());
@@ -1339,6 +1358,7 @@ private:
             static std::atomic<bool> reported{false};
             if (!reported.exchange(true)) std::fprintf(stderr, "[pipeline-journal] cannot lock %s; pipelines are not recorded while it cannot be locked\n", lockPath.string().c_str());
             counters.writeFailures.fetch_add(1, std::memory_order_relaxed);
+            retryable = true;
             return true;
         }
         const auto ownHeader = [&] {
@@ -1419,7 +1439,7 @@ private:
         headerValid = true;
         validBytes = (fresh ? padded(sizeof(FileHeader)) : validBytes) + batch.size();
         for (const auto& identity : missing) writtenModules.insert(identity);
-        writtenRecords.insert(recordHash);
+        writtenRecipes[recipeHash] = recordHash;
         counters.recordedModules.fetch_add(missing.size(), std::memory_order_relaxed);
         if (pending.kind == GraphicsRecord) counters.recordedGraphics.fetch_add(1, std::memory_order_relaxed);
         else counters.recordedCompute.fetch_add(1, std::memory_order_relaxed);
@@ -1442,7 +1462,9 @@ private:
     bool headerValid = false;
     std::uint64_t validBytes = 0;
     std::set<ShaderRecompiler::PipelineIdentity> writtenModules;
-    std::set<std::uint64_t> writtenRecords;
+    std::map<std::uint64_t, std::uint64_t> writtenRecipes;
+    std::deque<Pending> retries;
+    bool retryable = false;
     Counters counters;
     std::atomic<double> loadMs{0};
 };

@@ -1183,6 +1183,129 @@ void ReplacedJournalAtTheCapStartsOver() {
     for (const auto& identity : identities) Require(identity.low < 1000u || identity.low >= 1024u, "a record of the replaced journal survived the start over");
 }
 
+struct JournalRecordCopy {
+    std::uint32_t kind;
+    std::vector<std::byte> payload;
+};
+
+std::vector<JournalRecordCopy> ReadJournalRecords(std::span<const std::byte> file) {
+    std::vector<JournalRecordCopy> records;
+    std::size_t cursor = JournalHeaderBytes;
+    while (cursor + sizeof(JournalRecordHeader) <= file.size()) {
+        JournalRecordHeader header{};
+        std::memcpy(&header, file.data() + cursor, sizeof(header));
+        const auto payload = cursor + sizeof(header);
+        Require(header.payloadBytes <= file.size() - payload, "the journal has a torn record");
+        records.push_back({header.kind, std::vector<std::byte>(file.begin() + static_cast<std::ptrdiff_t>(payload), file.begin() + static_cast<std::ptrdiff_t>(payload + header.payloadBytes))});
+        cursor = static_cast<std::size_t>(JournalRecordBytes(header.payloadBytes)) + cursor;
+    }
+    return records;
+}
+
+bool HoldsComputeRecord(const JournalRecordCopy& record, const ShaderRecompiler::PipelineIdentity& identity) {
+    if (record.kind != JournalComputeRecord || record.payload.size() < JournalComputeBytes) return false;
+    ShaderRecompiler::PipelineIdentity held;
+    std::memcpy(&held.low, record.payload.data(), sizeof(held.low));
+    std::memcpy(&held.high, record.payload.data() + 8, sizeof(held.high));
+    return held == identity;
+}
+
+void FrontEndReturnKeepsRecency() {
+    using namespace NarrowConstantStoreFixture;
+    Block compute(BlockBytes);
+    const auto words = AddressWords(compute);
+    const auto path = AgcDriver::Graphics::PipelineJournalPath();
+    const auto otherFront = ShaderRecompiler::ShaderDiskCache::FrontVersion() ^ 0x5a5a5a5a00000001ull;
+    ShaderRecompiler::PipelineIdentity returning;
+    {
+        const auto device = OpenVulkanTestDevice();
+        Require(device != nullptr, "the device recording before the front-end return could not be opened");
+        device->WaitForPipelineJournalReplay();
+        returning = AgcDriver::Graphics::DescribedPipelineIdentity(CompileCompute(*device, ComputeCode(50), words, 32));
+        DispatchCode(*device, words, 50);
+        device->WaitIdle();
+        AgcDriver::Graphics::FlushPipelineJournal();
+        DispatchCode(*device, words, 51);
+        device->WaitIdle();
+        AgcDriver::Graphics::FlushPipelineJournal();
+    }
+    {
+        const auto file = ReadJournal(path);
+        std::vector<std::byte> forged(file.begin(), file.begin() + JournalHeaderBytes);
+        bool copied = false;
+        for (auto& record : ReadJournalRecords(file)) {
+            const bool own = HoldsComputeRecord(record, returning);
+            AppendJournalRecord(forged, record.kind, record.payload);
+            if (!own) continue;
+            std::memcpy(record.payload.data() + record.payload.size() - sizeof(otherFront), &otherFront, sizeof(otherFront));
+            AppendJournalRecord(forged, record.kind, record.payload);
+            copied = true;
+        }
+        Require(copied, "the pipeline used before the front-end return was not recorded");
+        WriteJournal(path, forged);
+    }
+    {
+        const auto device = OpenVulkanTestDevice();
+        Require(device != nullptr, "the device back on the earlier front end could not be opened");
+        device->WaitForPipelineJournalReplay();
+        const auto replayed = Snapshot();
+        Require(replayed.journal.loadedRecipes == 2 && replayed.journal.carriedRecipes == 1, "a recipe last recorded under another front end was not loaded as carried: " + std::to_string(replayed.journal.loadedRecipes) + " pipelines, " + std::to_string(replayed.journal.carriedRecipes) + " carried");
+        DispatchCode(*device, words, 50);
+        device->WaitIdle();
+        AgcDriver::Graphics::FlushPipelineJournal();
+        const auto confirmed = Snapshot();
+        Require(confirmed.journal.recordedCompute == replayed.journal.recordedCompute + 1, "a pipeline used again under an earlier front end was not recorded after the other front end's copy");
+        const auto records = ReadJournalRecords(ReadJournal(path));
+        Require(!records.empty() && HoldsComputeRecord(records.back(), returning), "the pipeline used again under an earlier front end is not the newest record");
+    }
+    SetEnvironment("APS5_PIPELINE_JOURNAL_COMPUTE_ENTRIES", "1");
+    {
+        const auto device = OpenVulkanTestDevice();
+        Require(device != nullptr, "the device after the front-end return could not be opened");
+        device->WaitForPipelineJournalReplay();
+        const auto replayed = Snapshot();
+        Require(replayed.journal.carriedRecipes == 0, "the copy recorded on returning to an earlier front end did not replace the other front end's copy: " + std::to_string(replayed.journal.carriedRecipes) + " carried");
+        const auto created = device->ComputePipelinesCreated();
+        DispatchCode(*device, words, 50);
+        device->WaitIdle();
+        Require(device->ComputePipelinesCreated() == created, "the replay limit cut the pipeline used last, on returning to an earlier front end");
+        AgcDriver::Graphics::FlushPipelineJournal();
+    }
+    SetEnvironment("APS5_PIPELINE_JOURNAL_COMPUTE_ENTRIES", "");
+}
+
+void FailedAppendIsRetried() {
+    using namespace NarrowConstantStoreFixture;
+    Block compute(BlockBytes);
+    const auto words = AddressWords(compute);
+    const auto path = AgcDriver::Graphics::PipelineJournalPath();
+    const std::filesystem::path lock = path.string() + ".lock";
+    const auto device = OpenVulkanTestDevice();
+    Require(device != nullptr, "the device for the failed append test could not be opened");
+    device->WaitForPipelineJournalReplay();
+    AgcDriver::Graphics::FlushPipelineJournal();
+    const auto failed = AgcDriver::Graphics::DescribedPipelineIdentity(CompileCompute(*device, ComputeCode(52), words, 32));
+    const auto later = AgcDriver::Graphics::DescribedPipelineIdentity(CompileCompute(*device, ComputeCode(53), words, 32));
+    std::error_code error;
+    std::filesystem::remove(lock, error);
+    Require(std::filesystem::create_directory(lock, error) && !error, "cannot put a directory where the journal lock goes");
+    const auto before = Snapshot();
+    DispatchCode(*device, words, 52);
+    device->WaitIdle();
+    AgcDriver::Graphics::FlushPipelineJournal();
+    Require(Snapshot().journal.writeFailures > before.journal.writeFailures, "an append while the journal could not be locked was not reported as failed");
+    const auto locked = ReadJournalComputeIdentities(path);
+    Require(std::ranges::find(locked, failed) == locked.end(), "a pipeline was recorded while the journal could not be locked");
+    std::filesystem::remove(lock, error);
+    Require(!error, "cannot remove the directory at the journal lock");
+    DispatchCode(*device, words, 53);
+    device->WaitIdle();
+    AgcDriver::Graphics::FlushPipelineJournal();
+    const auto identities = ReadJournalComputeIdentities(path);
+    Require(std::ranges::find(identities, later) != identities.end(), "the pipeline recorded after the journal could be locked again is missing");
+    Require(std::ranges::find(identities, failed) != identities.end(), "a pipeline whose append failed while the journal could not be locked was not recorded once it could be");
+}
+
 std::uint64_t PeakResidentBytes() {
 #ifdef _WIN32
     PROCESS_MEMORY_COUNTERS counters{};
@@ -1524,6 +1647,16 @@ int main(int argc, char** argv) {
         }
         if (argc >= 2 && std::string(argv[1]) == "--bindless-switch") return BindlessSwitchTests();
         if (cacheSwitches) return PipelineCacheSwitchTests();
+        if (argc >= 2 && std::string(argv[1]) == "--front-end-return") {
+            FrontEndReturnKeepsRecency();
+            std::puts("pipeline journal front-end return passed");
+            return 0;
+        }
+        if (argc >= 2 && std::string(argv[1]) == "--append-retry") {
+            FailedAppendIsRetried();
+            std::puts("pipeline journal append retry passed");
+            return 0;
+        }
         if (argc >= 2 && std::string(argv[1]) == "--undecodable-module") {
             UndecodableModuleIsNotExpanded();
             std::puts("pipeline journal undecodable module passed");
