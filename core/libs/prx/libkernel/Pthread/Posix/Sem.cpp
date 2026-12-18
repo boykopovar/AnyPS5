@@ -127,13 +127,37 @@ static int WaitFor(PosixSemaphore* semaphore, const KernelUseconds* usec) {
     if (TryAcquire(semaphore)) return 0;
     const std::optional<std::uint64_t> deadline = usec ? std::optional<std::uint64_t>(TimedWait::DeadlineNanos(*usec)) : std::nullopt;
     std::unique_lock lock(semaphore->lock);
-    semaphore->state.fetch_add(SEM_WAITER_UNIT, std::memory_order_acq_rel);
-    struct WaiterGuard {
+    struct WaiterRegistration {
         PosixSemaphore* semaphore;
-        ~WaiterGuard() {
-            semaphore->state.fetch_sub(SEM_WAITER_UNIT, std::memory_order_acq_rel);
+        bool registered;
+        void* cleanupMark;
+        CleanupHandler cleanup{};
+
+        static void APS5_VABI RetireWaiter(void* argument) {
+            auto* self = static_cast<WaiterRegistration*>(argument);
+            if (self->registered) {
+                self->semaphore->state.fetch_sub(SEM_WAITER_UNIT, std::memory_order_acq_rel);
+                self->registered = false;
+            }
         }
-    } guard{semaphore};
+
+        explicit WaiterRegistration(PosixSemaphore* sem)
+            : semaphore(sem), registered(true), cleanupMark(ThreadCancel::CleanupMark()) {
+            semaphore->state.fetch_add(SEM_WAITER_UNIT, std::memory_order_acq_rel);
+            __pthread_cleanup_push_imp_nid_postfix(RetireWaiter, this, &cleanup);
+        }
+
+        ~WaiterRegistration() {
+            if (registered) {
+                semaphore->state.fetch_sub(SEM_WAITER_UNIT, std::memory_order_acq_rel);
+                registered = false;
+            }
+            ThreadCancel::CleanupRestore(cleanupMark);
+        }
+
+        WaiterRegistration(const WaiterRegistration&) = delete;
+        WaiterRegistration& operator=(const WaiterRegistration&) = delete;
+    } guard(semaphore);
     const auto ready = [&] { return (semaphore->state.load(std::memory_order_acquire) & SEM_COUNT_MASK) != 0; };
     for (;;) {
         if (TryAcquire(semaphore)) return 0;
