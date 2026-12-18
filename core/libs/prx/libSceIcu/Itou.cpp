@@ -31,12 +31,12 @@ std::int32_t APS5_VABI uprv_itou_nid_postfix(char16_t* buffer, std::int32_t capa
     for (auto remainder = value / radix; remainder && digits < capacity; remainder /= radix) ++digits;
     const auto length = (std::max)(digits, minwidth);
     const auto count = static_cast<std::size_t>(length) + (length < capacity);
-    std::vector<char16_t> text(count);
-    const auto result = uprv_itou(text.data(), capacity, value, radix, minwidth);
     const auto bytes = count * sizeof(char16_t);
     GuestArena::HostWrite access(buffer, bytes);
-    if (!access.Open() || !GuestWritable_nid_no_patch(buffer, bytes) ||
-        !GuestCopyOut_nid_no_patch(buffer, text.data(), bytes)) NotImplemented_nid_no_patch(__func__);
+    if (!access.Open() || !GuestWritable_nid_no_patch(buffer, bytes)) NotImplemented_nid_no_patch(__func__);
+    std::vector<char16_t> text(count);
+    const auto result = uprv_itou(text.data(), capacity, value, radix, minwidth);
+    if (!GuestCopyOut_nid_no_patch(buffer, text.data(), bytes)) NotImplemented_nid_no_patch(__func__);
     return result;
 }
 
