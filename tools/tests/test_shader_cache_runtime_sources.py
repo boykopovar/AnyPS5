@@ -93,8 +93,8 @@ file(GENERATE OUTPUT "${{CMAKE_CURRENT_BINARY_DIR}}/runtime-sources-$<CONFIG>.tx
         if (self.root / 'compiler-invoked').exists():
             raise AssertionError('The generator fixture invoked a compiler: ' + (self.root / 'compiler-invoked').read_text(encoding='utf-8'))
 
-    def configure(self, flags=''):
-        self.cmake_configure(self.build, 'Ninja', '-DCMAKE_BUILD_TYPE=Release', f'-DCMAKE_CXX_FLAGS={flags}')
+    def configure(self, flags='', *options):
+        self.cmake_configure(self.build, 'Ninja', '-DCMAKE_BUILD_TYPE=Release', f'-DCMAKE_CXX_FLAGS={flags}', *options)
         self.generated = self.build / 'shader_recompiler_probe_generated'
         self.listing = self.generated / 'sources.txt'
         ninja = (self.build / 'build.ninja').read_text(encoding=select_tests.Build(self.build).encoding)
@@ -314,6 +314,22 @@ class ShaderCacheRuntimeSourceTests(unittest.TestCase):
 
     def test_unhashed_external_include_is_rejected(self):
         fixture = self.fixture()
+        (fixture.root / 'external.hpp').write_text('int external_fixture;\n', encoding='utf-8')
+        source = fixture.recompiler / 'Recompiler.cpp'
+        source.write_text('#include "../../../external.hpp"\n' + source.read_text(encoding='utf-8'), encoding='utf-8')
+        self.assertIn('does not hash', fixture.version(False))
+
+    def test_system_package_include_is_accepted(self):
+        fixture = self.fixture(True)
+        packages = tempfile.TemporaryDirectory(prefix='shader_cache_packages_')
+        self.addCleanup(packages.cleanup)
+        include = Path(packages.name) / 'include'
+        header = include / 'spirv/unified1/spirv.hpp'
+        header.parent.mkdir(parents=True)
+        header.write_text('namespace spv {}\n', encoding='utf-8')
+        fixture.configure('', f'-DANYPS5_SPIRV_HEADERS_INCLUDE_DIR={include.as_posix()}')
+        self.assertNotIn(include, fixture.sources('includes'))
+        fixture.version()
         (fixture.root / 'external.hpp').write_text('int external_fixture;\n', encoding='utf-8')
         source = fixture.recompiler / 'Recompiler.cpp'
         source.write_text('#include "../../../external.hpp"\n' + source.read_text(encoding='utf-8'), encoding='utf-8')
