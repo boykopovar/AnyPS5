@@ -248,7 +248,6 @@ std::size_t guardSpilledLanes(IrProgram& program, WindowFlows& flows, const std:
         std::fill(liveIn.begin(), liveIn.end(), 0u);
         for (bool changed = true; changed;) {
             changed = false;
-            const auto& usedLoads = usedBits[keyIndex];
             for (auto block = program.Blocks().rbegin(); block != program.Blocks().rend(); ++block) {
                 const auto bid = (*block)->Id();
                 bool live = false;
@@ -256,7 +255,7 @@ std::size_t guardSpilledLanes(IrProgram& program, WindowFlows& flows, const std:
                 const auto& ops = flows.blockOps[bid];
                 for (auto opIt = ops.rbegin(); opIt != ops.rend(); ++opIt) {
                     if (!opIt->isStore) {
-                        live = live || usedLoads[opIt->loadIndex] != 0u;
+                        live = live || usedBits[keyIndex][opIt->loadIndex] != 0u;
                         continue;
                     }
                     if (opIt->slot == DynamicSlot) {
