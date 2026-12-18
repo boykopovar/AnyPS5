@@ -1,4 +1,5 @@
 import argparse
+import csv
 import io
 import json
 import os
@@ -65,6 +66,23 @@ def log():
 
 
 class AbSplitTests(unittest.TestCase):
+    def test_csv_rendering_preserves_plain_and_spreadsheet_safe_cells(self):
+        import ab_split_csv
+
+        result = ab_split.split(log())
+        result["config"] = "=1+1"
+        result["metrics"][0]["metric"] = "\tmetric"
+        result["metrics"][1]["metric"] = "ordinary"
+
+        plain = list(csv.DictReader(io.StringIO(ab_split_csv.render(result))))
+        safe = list(csv.DictReader(io.StringIO(ab_split_csv.render(result, spreadsheet_safe=True))))
+        self.assertEqual(plain[0]["config"], "=1+1")
+        self.assertEqual(plain[0]["metric"], "\tmetric")
+        self.assertEqual(plain[1]["metric"], "ordinary")
+        self.assertEqual(safe[0]["config"], "\t=1+1")
+        self.assertEqual(safe[0]["metric"], "\t\tmetric")
+        self.assertEqual(safe[1]["metric"], "ordinary")
+
     def test_cli_rejects_unmatched_settlement_at_end_of_log(self):
         lines = log() + ["[ab] phase A 3 settled at present 222 (t 102.000 s)\n"]
         with tempfile.TemporaryDirectory() as directory:
@@ -673,6 +691,20 @@ class AbRotationTests(unittest.TestCase):
         self.assertAlmostEqual(busy["noise"]["mean"], 10.0)
         self.assertEqual(busy["noise"]["n"], 4)
         self.assertNotIn("arm", busy)
+
+    def test_unmarked_log_diagnostic_names_the_run(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "cold run.log"
+            path.write_text("[present] ordinary run", encoding="utf-8")
+            for flags in ([], ["--json"]):
+                result = subprocess.run([sys.executable, ab_split.__file__, path, *flags],
+                                        capture_output=True, encoding="utf-8", timeout=10)
+                self.assertEqual(result.returncode, 2)
+                self.assertEqual(result.stdout, "")
+                self.assertIn("FAIL: no [ab] phase lines", result.stderr)
+                self.assertIn(path.name, result.stderr)
+                self.assertNotIn("Traceback", result.stderr)
+
 
     def test_cli_names_the_only_non_default_arm(self):
         rotated = plan_log(["A", "X"], True, 2, {"X": 10.0})

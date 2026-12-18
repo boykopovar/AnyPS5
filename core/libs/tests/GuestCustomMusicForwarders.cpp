@@ -34,17 +34,17 @@ void RequireEqual(auto wrapper, auto callee, unsigned line) {
 
 template <typename Wrapper, typename Callee, typename... Args>
 void RequireSameOutcome(Wrapper wrapper, Callee callee, unsigned line, Args&&... args) {
-    int wrapper_result = 0;
-    int callee_result = 0;
+    std::int64_t wrapper_result = 0;
+    std::int64_t callee_result = 0;
     bool wrapper_threw = false;
     bool callee_threw = false;
     try {
-        wrapper_result = static_cast<int>(wrapper(std::forward<Args>(args)...));
+        wrapper_result = static_cast<std::int64_t>(wrapper(std::forward<Args>(args)...));
     } catch (const std::exception&) {
         wrapper_threw = true;
     }
     try {
-        callee_result = static_cast<int>(callee(std::forward<Args>(args)...));
+        callee_result = static_cast<std::int64_t>(callee(std::forward<Args>(args)...));
     } catch (const std::exception&) {
         callee_threw = true;
     }
@@ -53,9 +53,71 @@ void RequireSameOutcome(Wrapper wrapper, Callee callee, unsigned line, Args&&...
 
 }
 
+static void CheckRemainingForwarders() {
+    {
+        PthreadAttr wrapper_attr = nullptr;
+        PthreadAttr callee_attr = nullptr;
+        Require(sceCustomMusicPthreadAttrInit(&wrapper_attr) == scePthreadAttrInit(&callee_attr), __LINE__);
+        Require(wrapper_attr != nullptr && callee_attr != nullptr, __LINE__);
+        Require(sceCustomMusicPthreadAttrDestroy(&wrapper_attr) == scePthreadAttrDestroy(&callee_attr), __LINE__);
+        Require(wrapper_attr == nullptr && callee_attr == nullptr, __LINE__);
+        RequireSameOutcome(sceCustomMusicPthreadAttrInit, scePthreadAttrInit, __LINE__, static_cast<PthreadAttr*>(nullptr));
+        RequireSameOutcome(sceCustomMusicPthreadAttrDestroy, scePthreadAttrDestroy, __LINE__, static_cast<PthreadAttr*>(nullptr));
+    }
+    {
+        PthreadMutex wrapper_mutex = nullptr;
+        PthreadMutex callee_mutex = nullptr;
+        Require(sceCustomMusicPthreadMutexInit(&wrapper_mutex, nullptr, nullptr) == scePthreadMutexInit(&callee_mutex, nullptr, nullptr), __LINE__);
+        Require(wrapper_mutex != nullptr && callee_mutex != nullptr, __LINE__);
+        const PthreadMutex initialized_wrapper_mutex = wrapper_mutex;
+        const PthreadMutex initialized_callee_mutex = callee_mutex;
+        Require(sceCustomMusicPthreadMutexDestroy(&wrapper_mutex) == scePthreadMutexDestroy(&callee_mutex), __LINE__);
+        Require(wrapper_mutex != initialized_wrapper_mutex && callee_mutex != initialized_callee_mutex, __LINE__);
+        Require(wrapper_mutex == callee_mutex, __LINE__);
+        PthreadCond wrapper_cond = nullptr;
+        PthreadCond callee_cond = nullptr;
+        Require(sceCustomMusicPthreadCondInit(&wrapper_cond, nullptr, nullptr) == scePthreadCondInit(&callee_cond, nullptr, nullptr), __LINE__);
+        Require(wrapper_cond != nullptr && callee_cond != nullptr, __LINE__);
+        const PthreadCond initialized_wrapper_cond = wrapper_cond;
+        const PthreadCond initialized_callee_cond = callee_cond;
+        Require(sceCustomMusicPthreadCondDestroy(&wrapper_cond) == scePthreadCondDestroy(&callee_cond), __LINE__);
+        Require(wrapper_cond != initialized_wrapper_cond && callee_cond != initialized_callee_cond, __LINE__);
+        Require(wrapper_cond == callee_cond, __LINE__);
+        RequireSameOutcome(sceCustomMusicPthreadMutexInit, scePthreadMutexInit, __LINE__, static_cast<PthreadMutex*>(nullptr), static_cast<const PthreadMutexattr*>(nullptr), static_cast<const char*>(nullptr));
+        RequireSameOutcome(sceCustomMusicPthreadCondInit, scePthreadCondInit, __LINE__, static_cast<PthreadCond*>(nullptr), static_cast<const PthreadCondattr*>(nullptr), static_cast<const char*>(nullptr));
+    }
+    {
+        std::array<char, 46> wrapper_point {};
+        std::array<char, 46> callee_point {};
+        Require(sceCustomMusicNetInetPton(2, "192.0.2.5", wrapper_point.data()) == sceNetInetPton(2, "192.0.2.5", callee_point.data()), __LINE__);
+        Require(std::memcmp(wrapper_point.data(), callee_point.data(), 4) == 0, __LINE__);
+        Require(sceCustomMusicNetInetPton(2, "999.0.0.1", wrapper_point.data()) == sceNetInetPton(2, "999.0.0.1", callee_point.data()), __LINE__);
+        RequireSameOutcome(sceCustomMusicNetInetPton, sceNetInetPton, __LINE__, 2, static_cast<const char*>(nullptr), wrapper_point.data());
+    }
+    {
+        const int missing_resolver = sceNetResolverDestroy(-1);
+        const int wrapper_resolver = sceCustomMusicNetResolverCreate(nullptr, 0, 0);
+        const int callee_resolver = sceNetResolverCreate(nullptr, 0, 0);
+        Require(wrapper_resolver >= 0 && callee_resolver >= 0, __LINE__);
+        Require(sceCustomMusicNetResolverDestroy(wrapper_resolver) == 0, __LINE__);
+        Require(sceNetResolverDestroy(callee_resolver) == 0, __LINE__);
+        Require(sceNetResolverDestroy(wrapper_resolver) == missing_resolver, __LINE__);
+        Require(sceNetResolverDestroy(callee_resolver) == missing_resolver, __LINE__);
+    }
+    RequireSameOutcome(sceCustomMusicNetListen, sceNetListen, __LINE__, -1, 0);
+    RequireSameOutcome(sceCustomMusicNetSend, sceNetSend, __LINE__, -1, static_cast<const void*>(nullptr), std::size_t{0}, 0);
+    RequireSameOutcome(sceCustomMusicNetSetsockopt, sceNetSetsockopt, __LINE__, -1, 0, 0, static_cast<const void*>(nullptr), 0U);
+    RequireSameOutcome(sceCustomMusicNetSocketClose, sceNetSocketClose, __LINE__, -1);
+    RequireSameOutcome(sceCustomMusicNetResolverAbort, sceNetResolverAbort, __LINE__, -1, 0);
+    RequireSameOutcome(sceCustomMusicNetResolverDestroy, sceNetResolverDestroy, __LINE__, -1);
+    RequireSameOutcome(sceCustomMusicFileClose, sceKernelClose, __LINE__, -1);
+    RequireSameOutcome(sceCustomMusicAudiodecDecode, sceAudiodecDecode, __LINE__, -1, static_cast<AudiodecCtrl*>(nullptr));
+}
+
 #define RequireEq(a, b) RequireEqual(a, b, __LINE__)
 
 int main() {
+    CheckRemainingForwarders();
     KernelTimeval wrapper_tv {};
     KernelTimeval callee_tv {};
     RequireEq(sceCustomMusicAudiodecClearContext(1), sceAudiodecClearContext(1));

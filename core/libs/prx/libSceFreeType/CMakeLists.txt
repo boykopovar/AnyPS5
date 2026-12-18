@@ -15,6 +15,9 @@ add_library(libSceFreeType SHARED EXCLUDE_FROM_ALL
         src/Trigonometry.cpp
         src/OutlineDecompose.cpp
 )
+if(ANYPS5_USE_SYSTEM_DEPS)
+    target_compile_definitions(libSceFreeType PRIVATE ANYPS5_FREETYPE_SYSTEM_DEPS)
+endif()
 if(BUILD_TESTING)
     add_test_executable(guest_freetype_variant_tests ${LIBS_INCLUDE_DIR}/tests/GuestFreeTypeVariants.cpp)
     target_include_directories(guest_freetype_variant_tests PRIVATE ${LIBS_INCLUDE_DIR})

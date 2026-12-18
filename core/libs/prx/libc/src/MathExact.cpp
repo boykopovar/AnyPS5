@@ -60,6 +60,9 @@
 #include <cstdint>
 #include <cstring>
 #include <emmintrin.h>
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#include <immintrin.h>
+#endif
 #include <limits>
 #include <stdexcept>
 #include <type_traits>
@@ -121,18 +124,6 @@ void RaiseLibcError(int exceptions) {
     errno = range ? ERANGE : EDOM;
 }
 
-bool OverflowToInfinity(bool negative) {
-    const int mode = std::fegetround();
-    return mode == FE_UPWARD ? !negative : mode == FE_DOWNWARD ? negative : mode == FE_TOWARDZERO ? false : true;
-}
-
-short OverflowScaled(long double& value, long double multiplier) {
-    const bool toInfinity = OverflowToInfinity(std::signbit(multiplier));
-    value = std::copysign(toInfinity ? std::numeric_limits<long double>::infinity() : std::numeric_limits<long double>::max(), multiplier);
-    RaiseLibcError(FE_OVERFLOW);
-    return toInfinity ? Infinite : Finite;
-}
-
 short ScaleExtended(long double& value, long long exponent) {
     const ExtendedBits parts = Bits(value);
     const std::uint16_t sign = parts.signExponent & 0x8000;
@@ -179,18 +170,6 @@ short ScaleExtended(long double& value, long long exponent) {
     if (roundUp) ++kept;
     value = JoinExtended(kept, static_cast<std::uint16_t>(sign | (kept >> 63)));
     return TestExtended(Bits(value));
-}
-
-short FinishExpScale(long double& value, long long exponent) {
-    const short result = ScaleExtended(value, exponent);
-    if (result == Infinite) RaiseLibcError(FE_OVERFLOW);
-    if (result == Zero || result == Denormal) RaiseLibcError(FE_UNDERFLOW);
-    return result;
-}
-
-short UnderflowScaled(long double& value, long double multiplier) {
-    value = std::copysign(0.0L, multiplier);
-    return Zero;
 }
 
 short ExpScaled(long double& x, long long scale, long double multiplier) {
@@ -335,14 +314,6 @@ T Remainder(T x, T y) {
 
 int Exponent(std::int64_t exponent) {
     return static_cast<int>(std::clamp<std::int64_t>(exponent, INT_MIN, INT_MAX));
-}
-
-void StoreExtended(long double* value, const ExtendedBits& bits) {
-    unsigned char bytes[sizeof(long double)] = {};
-    std::memcpy(bytes, value, sizeof(bytes));
-    std::memcpy(bytes, &bits.mantissa, sizeof(bits.mantissa));
-    std::memcpy(bytes + 8, &bits.signExponent, sizeof(bits.signExponent));
-    std::memcpy(value, bytes, sizeof(bytes));
 }
 
 bool ExtendedNan(const ExtendedBits& bits) {
@@ -565,8 +536,23 @@ TFloat ExpProduct(TFloat y, TFloat ratio) {
     return product;
 }
 
-template<typename TFloat, typename TScale>
-short VersionedExp(TFloat* value, TFloat y, short scale, TScale scaleBits) {
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+const bool kMathExactCpuHasFma = [] {
+    __builtin_cpu_init();
+    return __builtin_cpu_supports("fma") != 0;
+}();
+#define APS5_ME_INLINE [[gnu::always_inline]] inline
+#else
+#define APS5_ME_INLINE inline
+#endif
+
+template<typename TFloat, bool UseHwFma>
+APS5_ME_INLINE TFloat ExactFma(TFloat a, TFloat b, TFloat c) {
+    return std::fma(a, b, c);
+}
+
+template<typename TFloat, bool UseHwFma, typename TScale>
+APS5_ME_INLINE short VersionedExpImpl(TFloat* value, TFloat y, short scale, TScale scaleBits) {
     constexpr bool single = sizeof(TFloat) == sizeof(float);
     if (y == 0) {
         *value = y;
@@ -588,19 +574,19 @@ short VersionedExp(TFloat* value, TFloat y, short scale, TScale scaleBits) {
     if constexpr (single) whole = _mm_cvtt_ss2si(_mm_set_ss(rounded));
     else whole = _mm_cvttsd_si32(_mm_set_sd(rounded));
     const TFloat count = static_cast<TFloat>(static_cast<short>(whole));
-    x = std::fma(count, Constants::highLog, x);
-    x = std::fma(count, Constants::lowLog, x);
+    x = ExactFma<TFloat, UseHwFma>(count, Constants::highLog, x);
+    x = ExactFma<TFloat, UseHwFma>(count, Constants::lowLog, x);
     TFloat result = y;
     if (!(x > -Constants::tiny && Constants::tiny > x)) {
         const TFloat square = x * x;
         TFloat even;
         TFloat odd;
         if constexpr (single) {
-            even = std::fma(square, 12.015174865722656f, 120.18228912353516f);
+            even = ExactFma<TFloat, UseHwFma>(square, 12.015174865722656f, 120.18228912353516f);
             odd = x * (square + 60.09114456176758f);
         } else {
-            even = std::fma(square, std::fma(square, 30.01511290683317, 3362.7215441655303), 30265.401893609498);
-            odd = x * std::fma(square, square + 420.3023598491063, 15132.700946804747);
+            even = ExactFma<TFloat, UseHwFma>(square, ExactFma<TFloat, UseHwFma>(square, 30.01511290683317, 3362.7215441655303), 30265.401893609498);
+            odd = x * ExactFma<TFloat, UseHwFma>(square, square + 420.3023598491063, 15132.700946804747);
         }
         TFloat ratio = (even + odd) / (even - odd);
         ratio += ratio;
@@ -620,6 +606,21 @@ short VersionedExp(TFloat* value, TFloat y, short scale, TScale scaleBits) {
     return code;
 }
 
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+template<typename TFloat, typename TScale>
+[[gnu::target("fma")]] short VersionedExpFma(TFloat* value, TFloat y, short scale, TScale scaleBits) {
+    return VersionedExpImpl<TFloat, true>(value, y, scale, scaleBits);
+}
+#endif
+
+template<typename TFloat, typename TScale>
+short VersionedExp(TFloat* value, TFloat y, short scale, TScale scaleBits) {
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    if (kMathExactCpuHasFma) return VersionedExpFma(value, y, scale, scaleBits);
+#endif
+    return VersionedExpImpl<TFloat, false>(value, y, scale, scaleBits);
+}
+
 template<typename TFloat>
 int Compare(TFloat x, TFloat y) {
     if (x < y) return 1;
@@ -627,8 +628,20 @@ int Compare(TFloat x, TFloat y) {
     return 2;
 }
 
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+template<typename TFloat>
+[[gnu::target("fma")]] TFloat FusedPolynomialFma(TFloat x, const TFloat* table, int degree) {
+    TFloat result = table[0];
+    for (int index = 1; index <= degree; ++index) result = std::fma(result, x, table[index]);
+    return result;
+}
+#endif
+
 template<typename TFloat>
 TFloat FusedPolynomial(TFloat x, const TFloat* table, int degree) {
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    if (kMathExactCpuHasFma) return FusedPolynomialFma(x, table, degree);
+#endif
     TFloat result = table[0];
     for (int index = 1; index <= degree; ++index) result = std::fma(result, x, table[index]);
     return result;
@@ -638,8 +651,9 @@ bool NanBits(double value) { return (std::bit_cast<std::uint64_t>(value) & 0x7ff
 
 double QuietNan(double value) { return std::bit_cast<double>(std::bit_cast<std::uint64_t>(value) | 0x0008000000000000ull); }
 
-double OperandOrderFma(double accumulator, double x, double addend) {
-    const double fused = std::fma(accumulator, x, addend);
+template<bool UseHwFma>
+APS5_ME_INLINE double OperandOrderFmaImpl(double accumulator, double x, double addend) {
+    const double fused = ExactFma<double, UseHwFma>(accumulator, x, addend);
     if (!NanBits(fused)) return fused;
     if (NanBits(x)) return QuietNan(x);
     if (NanBits(accumulator)) return QuietNan(accumulator);
@@ -647,8 +661,12 @@ double OperandOrderFma(double accumulator, double x, double addend) {
     return fused;
 }
 
-template<typename TFloat, typename TCoefficient, typename TLogarithm>
-TFloat LanczosLogGamma(TFloat x, TLogarithm logarithm, TCoefficient series, TCoefficient root) {
+double OperandOrderFma(double accumulator, double x, double addend) {
+    return OperandOrderFmaImpl<false>(accumulator, x, addend);
+}
+
+template<typename TFloat, typename TCoefficient, bool UseHwFma, typename TLogarithm>
+APS5_ME_INLINE TFloat LanczosLogGammaImpl(TFloat x, TLogarithm logarithm, TCoefficient series, TCoefficient root) {
     static constexpr TCoefficient Coefficients[] = {
         static_cast<TCoefficient>(76.18009172947146),
         static_cast<TCoefficient>(-86.50532032941678),
@@ -668,8 +686,25 @@ TFloat LanczosLogGamma(TFloat x, TLogarithm logarithm, TCoefficient series, TCoe
     const TFloat half = x + static_cast<TFloat>(0.5);
     TFloat rest;
     if constexpr (sizeof(TFloat) > sizeof(double)) rest = shifted - half * logShifted;
-    else rest = std::fma(-half, logShifted, shifted);
+    else rest = ExactFma<TFloat, UseHwFma>(-half, logShifted, shifted);
     return logarithm(sum * root / x) - rest;
+}
+
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+template<typename TFloat, typename TCoefficient, typename TLogarithm>
+[[gnu::target("fma")]] TFloat LanczosLogGammaFma(TFloat x, TLogarithm logarithm, TCoefficient series, TCoefficient root) {
+    return LanczosLogGammaImpl<TFloat, TCoefficient, true>(x, logarithm, series, root);
+}
+#endif
+
+template<typename TFloat, typename TCoefficient, typename TLogarithm>
+TFloat LanczosLogGamma(TFloat x, TLogarithm logarithm, TCoefficient series, TCoefficient root) {
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    if constexpr (sizeof(TFloat) <= sizeof(double)) {
+        if (kMathExactCpuHasFma) return LanczosLogGammaFma<TFloat, TCoefficient>(x, logarithm, series, root);
+    }
+#endif
+    return LanczosLogGammaImpl<TFloat, TCoefficient, false>(x, logarithm, series, root);
 }
 
 /* Adapted from FreeBSD release/9.0.0 lib/msun/src/s_fmal.c: https://github.com/freebsd/freebsd-src/blob/release/9.0.0/lib/msun/src/s_fmal.c */
@@ -1421,7 +1456,18 @@ long double APS5_VABI _LPoly_nid_postfix(long double x, const long double* table
     });
 }
 
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+[[gnu::target("fma")]] static double VersionedPolyFma(double x, const double* table, int degree) {
+    return EvaluateGuestPolynomial(table, degree, "_Poly: unreadable coefficient table", [x](double result, double coefficient) {
+        return OperandOrderFmaImpl<true>(result, x, coefficient);
+    });
+}
+#endif
+
 double APS5_VABI _ZNSt8__sce_v25_PolyEdPKdi_nid_postfix(double x, const double* table, int degree) {
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    if (kMathExactCpuHasFma) return VersionedPolyFma(x, table, degree);
+#endif
     return EvaluateGuestPolynomial(table, degree, "_Poly: unreadable coefficient table", [x](double result, double coefficient) {
         return OperandOrderFma(result, x, coefficient);
     });

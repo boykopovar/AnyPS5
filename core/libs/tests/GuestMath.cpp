@@ -1131,6 +1131,11 @@ static void CheckFmodfErrno() {
         {0x00000003u, 0x00000002u, 0x00000001u, false, false},
         {0x00800001u, 0x00800000u, 0x00000001u, false, false},
         {0x80000001u, 0x3f800000u, 0x80000001u, false, false},
+        {0x40000000u, 0xc0000000u, 0x00000000u, false, false},
+        {0xc0000000u, 0x40000000u, 0x80000000u, false, false},
+        {0x7f7fffffu, 0x00000001u, 0x00000000u, false, false},
+        {0xff7ffffeu, 0x00000003u, 0x80000001u, false, false},
+        {0x00800000u, 0x00400000u, 0x00000000u, false, false},
     };
     for (const auto& test : cases) {
         std::feclearexcept(FE_ALL_EXCEPT);
