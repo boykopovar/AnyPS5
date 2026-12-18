@@ -491,9 +491,13 @@ void verifySpecializedModuleDisk() {
     };
     constexpr std::string_view tag = "specialized-spirv";
     const auto* tagBegin = reinterpret_cast<const std::byte*>(tag.data());
-    constexpr std::size_t headerBytes = 2u * sizeof(std::uint32_t) + 5u * sizeof(std::uint64_t);
-    constexpr std::size_t payloadBytesOffset = 2u * sizeof(std::uint32_t) + 2u * sizeof(std::uint64_t);
-    constexpr std::size_t payloadHashOffset = 2u * sizeof(std::uint32_t) + 4u * sizeof(std::uint64_t);
+    constexpr std::size_t headerBytes = 4u * sizeof(std::uint32_t) + 8u * sizeof(std::uint64_t);
+    constexpr std::size_t keyBytesOffset = 4u * sizeof(std::uint32_t) + 2u * sizeof(std::uint64_t);
+    constexpr std::size_t fixedBytesOffset = keyBytesOffset + sizeof(std::uint64_t);
+    constexpr std::size_t keyHashOffset = keyBytesOffset + 3u * sizeof(std::uint64_t);
+    constexpr std::size_t fixedHashOffset = keyHashOffset + sizeof(std::uint64_t);
+    constexpr std::size_t wordPrefixBytes = 4u * sizeof(std::uint64_t);
+    const auto aligned = [](std::size_t offset) { return (offset + 7u) / 8u * 8u; };
     std::filesystem::path entry;
     std::vector<std::byte> file;
     for (const auto& item : std::filesystem::directory_iterator(ShaderDiskCache::EntryDirectory())) {
@@ -505,11 +509,24 @@ void verifySpecializedModuleDisk() {
         file = std::move(bytes);
     }
     require(!entry.empty(), "specialized module disk: the first build stored no specialized module with its key after the entry header");
-    std::uint64_t payloadBytes = 0;
-    std::memcpy(&payloadBytes, file.data() + payloadBytesOffset, sizeof(payloadBytes));
-    require(payloadBytes == words.size() * sizeof(std::uint32_t) && payloadBytes <= file.size() - headerBytes, "specialized module disk: the entry does not hold the module's words");
-    const auto payload = std::span(file).last(static_cast<std::size_t>(payloadBytes));
-    require(std::memcmp(payload.data(), words.data(), payload.size()) == 0, "specialized module disk: the entry holds other words than the first build");
+    std::uint64_t keyBytes = 0;
+    std::uint64_t fixedBytes = 0;
+    std::memcpy(&keyBytes, file.data() + keyBytesOffset, sizeof(keyBytes));
+    std::memcpy(&fixedBytes, file.data() + fixedBytesOffset, sizeof(fixedBytes));
+    const auto fixedOffset = aligned(headerBytes + static_cast<std::size_t>(keyBytes));
+    const auto wordsOffset = fixedOffset + wordPrefixBytes;
+    const auto wordBytes = words.size() * sizeof(std::uint32_t);
+    require(fixedBytes == wordPrefixBytes + wordBytes && fixedOffset + fixedBytes <= file.size(), "specialized module disk: the entry does not hold the module's words");
+    require(std::memcmp(file.data() + wordsOffset, words.data(), wordBytes) == 0, "specialized module disk: the entry holds other words than the first build");
+    const auto seal = [&](std::vector<std::byte>& bytes, std::uint64_t fixedSize) {
+        const auto fixedHash = HashBytes(std::span<const std::byte>(bytes).subspan(fixedOffset, static_cast<std::size_t>(fixedSize)));
+        std::memcpy(bytes.data() + fixedHashOffset, &fixedHash, sizeof(fixedHash));
+        std::array<std::byte, headerBytes> header{};
+        std::memcpy(header.data(), bytes.data(), headerBytes);
+        std::fill(header.begin() + keyHashOffset, header.begin() + keyHashOffset + sizeof(std::uint64_t), std::byte{0});
+        const auto keyHash = HashBytes(std::span<const std::byte>(bytes).subspan(headerBytes, static_cast<std::size_t>(keyBytes)), HashBytes(header));
+        std::memcpy(bytes.data() + keyHashOffset, &keyHash, sizeof(keyHash));
+    };
 
     auto before = SpecializedWordsTotals();
     again("specialized module disk: a module loaded from the disk cache has other words or another specialization ID");
@@ -517,7 +534,7 @@ void verifySpecializedModuleDisk() {
     require(after.reloaded == before.reloaded + 1 && after.reloadedBytes == before.reloadedBytes + words.size() * sizeof(std::uint32_t) && after.rebuilt == before.rebuilt, "specialized module disk: a module whose words were released was specialized again instead of loaded from the disk cache");
 
     auto corrupt = file;
-    corrupt[corrupt.size() - 3u] ^= std::byte{0x40};
+    corrupt[wordsOffset + wordBytes - 3u] ^= std::byte{0x40};
     require(WriteFileAtomically(entry, corrupt), "specialized module disk: cannot damage the entry");
     before = after;
     again("specialized module disk: a module rebuilt past a corrupt entry has other words or another specialization ID");
@@ -529,10 +546,8 @@ void verifySpecializedModuleDisk() {
     require(after.reloaded == before.reloaded + 1 && after.rebuilt == before.rebuilt, "specialized module disk: specializing past a corrupt entry did not rewrite it");
 
     auto mismatched = file;
-    const auto mismatchedPayload = std::span(mismatched).last(payload.size());
-    mismatchedPayload.back() ^= std::byte{0x01};
-    const auto payloadHash = HashBytes(mismatchedPayload);
-    std::memcpy(mismatched.data() + payloadHashOffset, &payloadHash, sizeof(payloadHash));
+    mismatched[wordsOffset + wordBytes - 1u] ^= std::byte{0x01};
+    seal(mismatched, fixedBytes);
     require(WriteFileAtomically(entry, mismatched), "specialized module disk: cannot write the mismatched entry");
     before = after;
     again("specialized module disk: a module rebuilt past a mismatched entry has other words or another specialization ID");
@@ -544,11 +559,14 @@ void verifySpecializedModuleDisk() {
     require(after.reloaded == before.reloaded + 1 && after.rebuilt == before.rebuilt, "specialized module disk: specializing past a mismatched entry did not rewrite it");
 
     auto oversized = file;
+    oversized.resize(wordsOffset + wordBytes);
     oversized.insert(oversized.end(), sizeof(std::uint32_t), std::byte{0});
-    const std::uint64_t oversizedBytes = payloadBytes + sizeof(std::uint32_t);
-    std::memcpy(oversized.data() + payloadBytesOffset, &oversizedBytes, sizeof(oversizedBytes));
-    const auto oversizedHash = HashBytes(std::span(oversized).last(static_cast<std::size_t>(oversizedBytes)));
-    std::memcpy(oversized.data() + payloadHashOffset, &oversizedHash, sizeof(oversizedHash));
+    oversized.resize(aligned(oversized.size()), std::byte{0});
+    const std::uint64_t oversizedWords = words.size() + 1u;
+    const std::uint64_t oversizedFixed = fixedBytes + sizeof(std::uint32_t);
+    std::memcpy(oversized.data() + wordsOffset - sizeof(std::uint64_t), &oversizedWords, sizeof(oversizedWords));
+    std::memcpy(oversized.data() + fixedBytesOffset, &oversizedFixed, sizeof(oversizedFixed));
+    seal(oversized, oversizedFixed);
     require(WriteFileAtomically(entry, oversized), "specialized module disk: cannot write the oversized entry");
     before = after;
     again("specialized module disk: a module rebuilt past an oversized entry has other words or another specialization ID");
