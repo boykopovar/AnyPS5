@@ -64,16 +64,36 @@ struct LaneFlow {
 struct WindowFlows {
     const IrProgram* program = nullptr;
     bool indexed = false;
+    bool dirty = false;
     std::size_t blockCount = 0;
     std::unordered_map<std::uint32_t, std::uint32_t> slotLoadCounts;
     std::vector<std::vector<WindowOp>> blockOps;
     std::vector<std::uint32_t> valueToLoadIdx;
+    std::vector<const IrValue*> dynamicOps;
     std::unordered_map<std::uint64_t, LaneFlow> flows;
     std::vector<std::uint64_t> computing;
     std::vector<std::pair<IrValue*, std::uint32_t>>* folded = nullptr;
 
+    void MarkMutated() {
+        if (!dynamicOps.empty()) dirty = true;
+    }
+
     void EnsureIndexed() {
-        if (indexed) return;
+        if (indexed) {
+            if (!dirty) return;
+            dirty = false;
+            const bool resolvedAny = std::any_of(dynamicOps.begin(), dynamicOps.end(), [](const IrValue* op) {
+                return isImmediateU32(*op->Argument(0)->Resolve());
+            });
+            if (!resolvedAny) return;
+            indexed = false;
+            blockCount = 0;
+            slotLoadCounts.clear();
+            blockOps.clear();
+            valueToLoadIdx.clear();
+            dynamicOps.clear();
+            flows.clear();
+        }
         indexed = true;
         const auto& blocks = program->Blocks();
         for (const auto& block : blocks) {
@@ -88,6 +108,7 @@ struct WindowFlows {
                 if (opcode != IrOpcode::LoadVectorWindow && opcode != IrOpcode::StoreVectorWindow) continue;
                 const IrValue* index = inst->Argument(0)->Resolve();
                 const std::uint32_t slot = isImmediateU32(*index) ? index->ImmediateU32() : DynamicSlot;
+                if (slot == DynamicSlot) dynamicOps.push_back(inst);
                 std::uint32_t loadIdx = InvalidLoadIndex;
                 if (opcode == IrOpcode::LoadVectorWindow && slot != DynamicSlot) {
                     loadIdx = slotLoadCounts[slot]++;
@@ -792,6 +813,7 @@ ReadLaneEliminationStats ReadLaneEliminator::Eliminate(IrProgram& program, std::
                     if (singleBallotMask(election.maskLo, ballotLo) && ballotLo->Parent() == inst->Parent() && (election.maskHi == nullptr || (singleBallotMask(election.maskHi, ballotHi) && ballotHi == ballotLo))) {
                         IrValue& rfl = buildElectionReadFirstLane(program, block.get(), inst, election, waveSize);
                         inst->ReplaceUsesWith(&rfl, true);
+                        flows.MarkMutated();
                         stats.rewrittenReads++;
                     }
                     }
@@ -804,6 +826,7 @@ ReadLaneEliminationStats ReadLaneEliminator::Eliminate(IrProgram& program, std::
             if (chain.write != nullptr) {
                 if (chain.value->Opcode() == IrOpcode::LoadVectorWindow) folded.emplace_back(chain.value, lane);
                 inst->ReplaceUsesWith(chain.scalar, true);
+                flows.MarkMutated();
                 stats.rewrittenReads++;
                 continue;
             }
@@ -813,6 +836,7 @@ ReadLaneEliminationStats ReadLaneEliminator::Eliminate(IrProgram& program, std::
                 if (values.failed || values.values.empty()) continue;
                 if (IrValue* unique = uniqueLaneValue(inst, std::move(values.values), std::move(values.inValues)); unique != nullptr && !dependsOn(unique, inst)) {
                     inst->ReplaceUsesWith(LaneValueAtBlocks(program, unique).At(inst->Parent(), inst), true);
+                    flows.MarkMutated();
                     stats.rewrittenReads++;
                 }
                 continue;
@@ -823,6 +847,7 @@ ReadLaneEliminationStats ReadLaneEliminator::Eliminate(IrProgram& program, std::
             IrValue* real = getRealValue(program, phiMap, chain.value, lane, waveSize);
             flows.folded = nullptr;
             inst->ReplaceUsesWith(real, true);
+            flows.MarkMutated();
             stats.rewrittenReads++;
         }
     }
