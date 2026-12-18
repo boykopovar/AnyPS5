@@ -94,6 +94,12 @@ GuestLocale::String* APS5_VABI OversizedGrouping(GuestLocale::String* result, co
     result->capacity = GuestLocale::StringInlineCapacity;
     return result;
 }
+GuestLocale::String* APS5_VABI LargeUnreadableGrouping(GuestLocale::String* result, const GuestLocale::WideNumpunctFacet*) {
+    *result = {};
+    result->pointer = reinterpret_cast<char*>(std::uintptr_t{0x10});
+    result->capacity = 0x1000;
+    return result;
+}
 
 const GuestLocale::WideNumpunctVtable g_wideGroupVtable{{FacetNop, FacetDelete, FacetRetain, FacetRelease}, GroupDecimalPoint, GroupThousandsSep, GroupGrouping, GroupFalse, GroupTrue};
 
@@ -189,6 +195,8 @@ void CheckNullCallbacks() {
     numpunct.grouping = g_wideGroupVtable.grouping;
     numpunct.grouping = OversizedGrouping;
     Require(Throws([&] { PutWideFloat(&locale, 0, 0, "12345.67"); }), "wide _Fput rejects a grouping string larger than its capacity");
+    numpunct.grouping = LargeUnreadableGrouping;
+    Require(Throws([&] { PutWideFloat(&locale, 0, 0, "12345.67"); }), "wide _Fput rejects a large grouping string with an unreadable storage header");
     numpunct.grouping = g_wideGroupVtable.grouping;
     numpunct.decimalPoint = reinterpret_cast<decltype(numpunct.decimalPoint)>(&g_grouping);
     Require(Throws([&] { PutWideFloat(&locale, 0, 0, "12345.67"); }), "wide _Fput rejects a non-executable numpunct decimalPoint");

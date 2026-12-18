@@ -1,4 +1,5 @@
 #include "prx/libSceLibcInternal/include/ErrExports.hpp"
+#include "prx/libc/GuestStringStorage.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestArena.hpp"
@@ -135,6 +136,13 @@ std::string TakeGrouping(const GuestLocale::WideNumpunctFacet* punct, const Gues
     if (onHeap) {
         if (value.size != 0 && !CopyGuestBytes(text, value.pointer, value.size))
             throw std::invalid_argument("num_put<wchar_t>::_Fput: unreadable grouping string");
+        if (value.capacity + 1 >= GuestStringStorage::LargeAllocation && value.pointer != nullptr) {
+            const auto pointerAddress = reinterpret_cast<std::uintptr_t>(value.pointer);
+            void* raw = nullptr;
+            if (pointerAddress < sizeof(void*) ||
+                !CopyIn(raw, reinterpret_cast<void* const*>(pointerAddress - sizeof(void*))))
+                throw std::invalid_argument("num_put<wchar_t>::_Fput: unreadable grouping storage header");
+        }
         LibcReleaseStringStorage_nid_no_patch(&value);
     } else {
         if (value.size > GuestLocale::StringInlineCapacity)
