@@ -445,6 +445,50 @@ class OutcomeTests(BundleFixture, unittest.TestCase):
         case = subject.parse_bundle_junit(junit([{"name": "case", "time": "0.125"}]))["cases"]["case"]
         self.assertEqual(case["duration_s"], 0.125)
 
+    def test_a_status_without_its_outcome_element_is_unknown(self):
+        for status in ("fail", "error", "skipped", "failed"):
+            with self.subTest(status=status):
+                self.assertEqual(subject._case_state(status, []),
+                                 ("unknown", "JUnit status lacks its outcome element"))
+        self.assertEqual(subject._case_state("disabled", []), ("disabled", None))
+
+    def test_every_compatible_status_spelling_keeps_the_outcome(self):
+        cases = (("failed", "failure", "failed"),
+                 ("failed", "error", "error"),
+                 ("fail", "error", "error"),
+                 ("run", "failure", "failed"),
+                 ("skipped", "skipped", "skipped"),
+                 ("run", "skipped", "skipped"),
+                 (None, "skipped", "skipped"))
+        for status, kind, expected in cases:
+            with self.subTest(status=status, kind=kind):
+                self.assertEqual(subject._case_state(status, [{"kind": kind, "message": None}]),
+                                 (expected, None))
+
+    def test_a_status_contradicting_the_outcome_element_is_unknown(self):
+        for status, kind in (("error", "failure"), ("passed", "skipped"), ("fail", "skipped"),
+                             ("failed", "skipped"), ("disabled", "failure"), ("disabled", "error")):
+            with self.subTest(status=status, kind=kind):
+                self.assertEqual(subject._case_state(status, [{"kind": kind, "message": None}]),
+                                 ("unknown", "JUnit status contradicts outcome element"))
+
+    def test_a_blank_failure_message_does_not_hide_the_failed_state(self):
+        for details in ([{"kind": "failure", "message": None}],
+                        [{"kind": "failure", "message": ""}],
+                        [{"kind": "failure", "message": "Failed"}, {"kind": "failure", "message": ""}]):
+            with self.subTest(details=details):
+                self.assertEqual(subject._case_state("fail", details), ("failed", None))
+
+    def test_a_bare_status_reaches_the_gap_through_the_junit_parser(self):
+        parsed = subject.parse_bundle_junit(junit([{"name": "bare", "status": "fail"},
+                                                    {"name": "bare-disabled", "status": "disabled"}]))
+        self.assertEqual(parsed["cases"]["bare"]["state"], "unknown")
+        self.assertEqual(parsed["cases"]["bare"]["reason"],
+                         "JUnit status lacks its outcome element")
+        self.assertEqual(parsed["cases"]["bare-disabled"]["state"], "disabled")
+        self.assertTrue(any(gap["code"] == "unknown_case_state" and gap["test"] == "bare"
+                            for gap in parsed["gaps"]))
+
 
 class ObservationTests(BundleFixture, unittest.TestCase):
     def test_union_keeps_missing_and_added_cases_visible(self):

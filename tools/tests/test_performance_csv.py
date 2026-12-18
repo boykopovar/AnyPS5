@@ -40,6 +40,19 @@ class PerformanceCsvTests(unittest.TestCase):
         self.assertEqual(result.stderr, b"")
         return list(csv.DictReader(io.StringIO(result.stdout.decode("utf-8"), newline="")))
 
+    def test_cli_handles_a_closed_csv_reader(self):
+        self.baseline.write_text(json.dumps(self.before) + "\n", encoding="utf-8")
+        self.candidate.write_text(json.dumps(self.after) + "\n", encoding="utf-8")
+        reader, writer = os.pipe()
+        os.close(reader)
+        try:
+            done = subprocess.run([sys.executable, performance_csv.__file__, str(self.baseline), str(self.candidate)],
+                                  stdout=writer, stderr=subprocess.PIPE, timeout=10)
+        finally:
+            os.close(writer)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(done.stderr, b"")
+
     def test_numeric_results_preserve_the_existing_comparison(self):
         result = self.run_csv()
         rows = self.rows(result)

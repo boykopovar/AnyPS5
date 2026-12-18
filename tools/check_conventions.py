@@ -24,6 +24,7 @@ RULES = {
     "silent-stub": ("error", "CONTRIBUTING.md#code", "Unimplemented exports call NotImplemented_nid_no_patch(__func__); silent stubs are listed under Silent stubs in docs/dev/debt/<library>.md, by their file or by name with a path in their library"),
     "debt-file": ("error", "CONTRIBUTING.md#documentation", "Technical debt about one library or component goes in docs/dev/debt/<name>.md, named after the first core/ path it links: <library> for core/libs/prx/<library>, otherwise <component> for core/<component>; entries that link neither stay in docs/dev/TechnicalDebt.md"),
     "duplicate-export": ("error", "CONTRIBUTING.md#code", "Already exported by another library: remove the copy, or use APS5_DUMMY_FUN if nothing is left"),
+    "duplicate-nid": ("error", "CONTRIBUTING.md#code", "Two exports in one library patch to the same NID; the NID patcher fails the build with duplicate patched export name"),
     "unknown-nid": ("error", "CONTRIBUTING.md#code", "An Unknown export has the NID of a symbol in core/libs/prx, so the NID is not unknown: name the export after that symbol, or give an AnyPS5 helper the _nid_no_patch suffix"),
     "system-dependency": ("error", "CONTRIBUTING.md#code", "Third-party code is a submodule under 3rdparty/ built from source, not found on the system"),
     "title-specific": ("error", "CONTRIBUTING.md#code", "Implement the general behaviour, not what one title needs; title-specific code belongs in its sce_module"),
@@ -44,6 +45,7 @@ RULES = {
 }
 
 CPP = {".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".hxx", ".inl", ".ipp"}
+ENV_CPP = CPP | {".inc", ".tpp"}
 ASSEMBLY = {".S", ".s", ".asm"}
 IMAGES = {".png", ".jpg", ".jpeg", ".gif", ".bmp", ".svg", ".webp", ".ico", ".tga", ".dds"}
 NOTES = {".md", ".markdown", ".rst", ".log", ".patch", ".diff"}
@@ -250,7 +252,7 @@ class Check:
     def code(self):
         debt = None
         exports = {}
-        unknowns, symbols = [], []
+        unknowns, symbols, aliases = [], [], []
         for path, lines in self.files(lambda p: p.suffix in CPP):
             core = path.startswith("core/") and "/tests/" not in f"/{path}/"
             raw = self.show(path)
@@ -282,6 +284,7 @@ class Check:
                 bare = expanded[number - 1]
                 if core and path.startswith("core/libs/prx/"):
                     unknowns.extend((nid, name, path, number) for nid, name in source_aliases(text) if "unknown" in name.lower())
+                    aliases.extend((nid, name, path, number) for nid, name in source_aliases(text))
                     symbols.extend((symbol, path, number) for symbol in nid_symbols(text))
                 exports.update((name, (path, number)) for name in assembly.get(number, ()) if not name.endswith(("_nid_no_patch", "_nid_no_patch_cut")))
                 match = EXPORT.search(bare)
@@ -298,6 +301,7 @@ class Check:
                             self.report("silent-stub", path, number, match.group(1))
         self.touched_stubs(debt)
         self.duplicates(exports)
+        self.duplicate_nids(exports, aliases)
         self.unknown_nids(unknowns, symbols)
         for path, lines in self.files(lambda p: p.suffix in (".py", ".cmake") or p.name == "CMakeLists.txt"):
             source = self.show(path)
@@ -385,6 +389,61 @@ class Check:
                 for name in names:
                     own, own_number = exports[name]
                     self.report("duplicate-export", own, own_number, f"{name} is also in {library(path)}")
+
+    def duplicate_nids(self, exports, aliases):
+        if not exports and not aliases:
+            return
+        paths = sorted(path for path in self.objects if path.startswith("core/libs/prx/") and
+                       "/tests/" not in f"/{path}/")
+        self.read(paths)
+        tree_symbols, tree_aliases = defaultdict(list), defaultdict(list)
+        for path in paths:
+            if PurePosixPath(path).suffix not in CPP:
+                continue
+            text = self.show(path)
+            if "APS5_VABI" not in text and "ASM_FUNCTION" not in text and "APS5_EXPORT" not in text:
+                continue
+            lib = library(path)
+            raw = text.split("\n")
+            source = expand_abi_aliases(cpp_text(text)).split("\n")
+            assembly = asm_exports(text)
+            for number, line in enumerate(source):
+                names = [(match.group(1), False) for match in EXPORT.finditer(line)]
+                names += [(name, True) for name in assembly.get(number + 1, ())]
+                for name, is_assembly in names:
+                    if name.endswith(("_nid_no_patch", "_nid_no_patch_cut")):
+                        continue
+                    if not is_assembly and function_body(source, number) is None:
+                        continue
+                    nid = symbol_nid(name)
+                    if nid:
+                        tree_symbols[(lib, nid)].append((name, path, number + 1))
+            for number, line in enumerate(raw):
+                for nid, name in source_aliases(line):
+                    tree_aliases[(lib, nid)].append((name, path, number + 1))
+        reported = set()
+
+        def report(path, number, nid, name, other, other_path, other_number):
+            key = (library(path), nid, tuple(sorted((name, other))))
+            if key in reported:
+                return
+            reported.add(key)
+            self.report("duplicate-nid", path, number, f"{nid} is also the NID of {other} at {other_path}:{other_number}")
+
+        for name, (path, number) in exports.items():
+            nid = symbol_nid(name)
+            if not nid:
+                continue
+            lib = library(path)
+            for other, other_path, other_number in tree_aliases.get((lib, nid), ()):
+                report(path, number, nid, name, other, other_path, other_number)
+        for nid, name, path, number in aliases:
+            lib = library(path)
+            for other, other_path, other_number in tree_symbols.get((lib, nid), ()):
+                report(path, number, nid, name, other, other_path, other_number)
+            for other, other_path, other_number in tree_aliases.get((lib, nid), ()):
+                if other != name:
+                    report(path, number, nid, name, other, other_path, other_number)
 
     def unknown_nids(self, unknowns, symbols):
         if not unknowns and not symbols:
@@ -701,9 +760,9 @@ class Check:
             elif line.startswith("+++ b/"):
                 path = line[6:].removesuffix("\t")
         changed_core = {path for path in self.status.keys() | self.renamed_from
-                        if path.startswith("core/") and PurePosixPath(path).suffix in CPP}
-        head_switches = self.environment_source_paths(self.head, ("SwitchOn",)) if changed_core or dropped else set()
-        base_switches = self.environment_source_paths(self.base, ("SwitchOn",)) if changed_core else set()
+                        if path.startswith("core/") and PurePosixPath(path).suffix in ENV_CPP}
+        head_switches = self.environment_source_paths(self.head, ("SwitchOn",), ENV_CPP) if changed_core or dropped else set()
+        base_switches = self.environment_source_paths(self.base, ("SwitchOn",), ENV_CPP) if changed_core else set()
         previous = self.switch_literals(base_switches & changed_core, lambda path: git("show", f"{self.base}:{path}"))
         current = self.switch_literals(head_switches & changed_core, self.show)
         removed_switches = previous.keys() - current.keys()
@@ -714,7 +773,7 @@ class Check:
             return
         reads = set()
         need_reads = sorted(removed | dropped)
-        verify_in_source = removed_switches | ((removed | dropped) if head_switches else set())
+        verify_in_source = removed | dropped
         if need_reads:
             patterns = [arg for name in need_reads for arg in ("-e", name)] if len(need_reads) <= 64 else ["-e", "APS5_", "-e", "ANYPS5_"]
             result = subprocess.run(["git", "grep", "--no-color", "-nF", "--full-name", *patterns,
@@ -726,15 +785,15 @@ class Check:
         missing = verify_in_source - reads
         if missing:
             tokens = sorted(missing) if len(missing) <= 64 else env_reference.PREFIXES
-            paths = self.environment_source_paths(self.head, tokens, CPP | {".py"})
+            paths = self.environment_source_paths(self.head, tokens, ENV_CPP | {".py"})
             self.read(paths)
             for source in paths:
                 strip_comments = env_reference.python_reads if PurePosixPath(source).suffix == ".py" else env_reference.cpp_reads
                 text = strip_comments(self.show(source))
                 reads.update(match.group("name") for _, match in env_reference.line_reads(text))
         if set(need_reads) - reads:
-            readers = self.environment_source_paths(self.head, env_reference.IDENTIFIER_READERS)
-            candidates = [PurePosixPath(path) for path in self.objects if path.startswith("core/") and PurePosixPath(path).suffix in CPP]
+            readers = self.environment_source_paths(self.head, env_reference.IDENTIFIER_READERS, ENV_CPP)
+            candidates = [PurePosixPath(path) for path in self.objects if path.startswith("core/") and PurePosixPath(path).suffix in ENV_CPP]
             reads.update(env_reference.reads_with_includes(
                 map(PurePosixPath, readers), candidates, lambda path: self.show(path.as_posix())))
         pattern = env_reference.documented_pattern(env_reference.PREFIXES)

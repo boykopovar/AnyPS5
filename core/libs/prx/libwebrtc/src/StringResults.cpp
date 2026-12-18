@@ -1,4 +1,4 @@
-/* Derived from api/video/video_frame_buffer.cc, api/media_types.cc, rtc_base/checks.cc, rtc_base/ip_address.cc, rtc_base/socket_address.cc, rtc_base/network.cc, rtc_base/string_encode.cc, rtc_base/strings/string_builder.cc, system_wrappers/source/field_trial.cc and api/video_codecs/h264_profile_level_id.cc@8d78f5de6c27b2c793039989ea381f1428fb0100 */
+/* Derived from api/video/video_frame_buffer.cc, api/media_types.cc, rtc_base/checks.cc, rtc_base/ip_address.cc, rtc_base/socket_address.cc, rtc_base/network.cc, rtc_base/network_constants.cc, rtc_base/string_encode.cc, rtc_base/strings/string_builder.cc, system_wrappers/source/field_trial.cc and api/video_codecs/h264_profile_level_id.cc@8d78f5de6c27b2c793039989ea381f1428fb0100 */
 /*
  *  Copyright (c) 2017 The WebRTC project authors. All Rights Reserved.
  *
@@ -31,6 +31,16 @@
 
 /*
  *  Copyright 2004 The WebRTC Project Authors. All rights reserved.
+ *
+ *  Use of this source code is governed by a BSD-style license
+ *  that can be found in the LICENSE file in the root of the source
+ *  tree. An additional intellectual property rights grant can be found
+ *  in the file PATENTS.  All contributing project authors may
+ *  be found in the AUTHORS file in the root of the source tree.
+ */
+
+/*
+ *  Copyright 2020 The WebRTC Project Authors. All rights reserved.
  *
  *  Use of this source code is governed by a BSD-style license
  *  that can be found in the LICENSE file in the root of the source
@@ -103,6 +113,7 @@
 
 
 #include "prx/libwebrtc/libwebrtc.hpp"
+#include "prx/libwebrtc/include/NetworkManager.hpp"
 #include "prx/libc/GuestStringStorage.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/FileStream.hpp"
@@ -145,6 +156,17 @@ constexpr std::int32_t H264ProfileConstrainedHigh = 3;
 constexpr std::int32_t H264ProfileHigh = 4;
 constexpr std::int32_t H264ProfilePredictiveHigh444 = 5;
 constexpr std::int32_t H264Level1b = 0;
+constexpr std::int32_t AdapterTypeUnknown = 0;
+constexpr std::int32_t AdapterTypeEthernet = 1 << 0;
+constexpr std::int32_t AdapterTypeWifi = 1 << 1;
+constexpr std::int32_t AdapterTypeCellular = 1 << 2;
+constexpr std::int32_t AdapterTypeVpn = 1 << 3;
+constexpr std::int32_t AdapterTypeLoopback = 1 << 4;
+constexpr std::int32_t AdapterTypeAny = 1 << 5;
+constexpr std::int32_t AdapterTypeCellular2g = 1 << 6;
+constexpr std::int32_t AdapterTypeCellular3g = 1 << 7;
+constexpr std::int32_t AdapterTypeCellular4g = 1 << 8;
+constexpr std::int32_t AdapterTypeCellular5g = 1 << 9;
 
 struct IpValue {
     std::int32_t family;
@@ -328,6 +350,35 @@ std::string IpToSensitiveString(const IpValue& ip) {
     return {};
 }
 
+std::string_view AdapterTypeText(std::int32_t type) {
+    switch (type) {
+    case AdapterTypeAny:
+        return "Wildcard";
+    case AdapterTypeUnknown:
+        return "Unknown";
+    case AdapterTypeEthernet:
+        return "Ethernet";
+    case AdapterTypeWifi:
+        return "Wifi";
+    case AdapterTypeCellular:
+        return "Cellular";
+    case AdapterTypeCellular2g:
+        return "Cellular2G";
+    case AdapterTypeCellular3g:
+        return "Cellular3G";
+    case AdapterTypeCellular4g:
+        return "Cellular4G";
+    case AdapterTypeCellular5g:
+        return "Cellular5G";
+    case AdapterTypeVpn:
+        return "VPN";
+    case AdapterTypeLoopback:
+        return "Loopback";
+    default:
+        return {};
+    }
+}
+
 std::string Decimal(std::int32_t value) {
     char text[32];
     const int length = std::snprintf(text, sizeof(text), "%d", value);
@@ -406,6 +457,38 @@ WebRtcGuestString* APS5_VABI _ZN3rtc14MakeNetworkKeyENSt8__sce_v217basic_string_
     key.Append("/");
     key.Append(Decimal(prefixLength));
     return StoreString(result, key, __func__);
+}
+
+WebRtcGuestString* APS5_VABI _ZNK3rtc7Network8ToStringB8__sce_v2Ev_nid_postfix(WebRtcGuestString* result, const WebRtcNetwork* network) {
+    WebRtcGuestString descriptionString{};
+    CopyIn(&descriptionString, Field(network, offsetof(WebRtcNetwork, description), __func__), sizeof(descriptionString), __func__);
+    const std::string description = ReadString(descriptionString, __func__);
+    const IpValue prefix = ReadIp(static_cast<const WebRtcIpAddress*>(Field(network, offsetof(WebRtcNetwork, prefix), __func__)), __func__);
+    std::int32_t prefixLength = 0;
+    CopyIn(&prefixLength, Field(network, offsetof(WebRtcNetwork, prefixLength), __func__), sizeof(prefixLength), __func__);
+    std::int32_t type = 0;
+    CopyIn(&type, Field(network, offsetof(WebRtcNetwork, type), __func__), sizeof(type), __func__);
+    std::int32_t underlyingType = 0;
+    CopyIn(&underlyingType, Field(network, offsetof(WebRtcNetwork, underlyingTypeForVpn), __func__), sizeof(underlyingType), __func__);
+    std::uint16_t id = 0;
+    CopyIn(&id, Field(network, offsetof(WebRtcNetwork, id), __func__), sizeof(id), __func__);
+    ResultText text;
+    text.Append("Net[");
+    text.Append(std::string_view(description).substr(0, description.find(' ')));
+    text.Append(":");
+    text.Append(IpToSensitiveString(prefix));
+    text.Append("/");
+    text.Append(Decimal(prefixLength));
+    text.Append(":");
+    text.Append(AdapterTypeText(type));
+    if (type == AdapterTypeVpn) {
+        text.Append("/");
+        text.Append(AdapterTypeText(underlyingType));
+    }
+    text.Append(":id=");
+    text.Append(Decimal(id));
+    text.Append("]");
+    return StoreString(result, text, __func__);
 }
 
 WebRtcGuestString* APS5_VABI _ZN6webrtc11field_trial12FindFullNameENSt8__sce_v217basic_string_viewIcNS1_11char_traitsIcEEEE_nid_postfix(

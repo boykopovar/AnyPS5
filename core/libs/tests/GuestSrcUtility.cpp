@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <initializer_list>
 #include <iterator>
 #include <vector>
@@ -254,6 +255,27 @@ void CheckResampleAndFlush() {
     Require(total >= 420 && total <= 465, "total downsampled frames near 441");
     Require(sceSrcUtilityDeleteEx(handle.data()) == 0, "delete ex succeeds");
     Require(sceSrcUtilityDeleteEx(handle.data()) == INVALID_HANDLE, "delete ex clears magic");
+    const std::uint32_t initialized = sharedContext;
+    Require(sceSrcUtilityTerminateEx(&sharedContext) == 0 && sharedContext == initialized, "terminate ex ends the shared context");
+}
+
+template <typename TFunction>
+bool Throws(TFunction function, const char* message) {
+    try {
+        function();
+    } catch (const std::exception& error) {
+        return std::strstr(error.what(), message) != nullptr;
+    }
+    return false;
+}
+
+void CheckTerminateEx() {
+    std::uint32_t context = 0;
+    Require(sceSrcUtilityInitializeEx(&context) == 0 && context != 0, "initialize ex succeeds");
+    Require(sceSrcUtilityTerminateEx(&context) == 0, "terminate ex right after initialize ex");
+    Require(Throws([] { sceSrcUtilityTerminateEx(nullptr); }, "not implemented"), "terminate ex has no result for a null context");
+    Require(Throws([] { sceSrcUtilityTerminateEx(reinterpret_cast<const std::uint32_t*>(1)); }, "called with an input the console module faults on"),
+            "terminate ex faults on an unreadable context");
 }
 
 }
@@ -264,4 +286,5 @@ int main() {
     CheckGuestPointerAccess();
     CheckEarlyAnswers();
     CheckResampleAndFlush();
+    CheckTerminateEx();
 }

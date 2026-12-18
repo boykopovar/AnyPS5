@@ -292,8 +292,10 @@ void X509_NAME_free_nid_no_patch(LibreSslX509Name* name) {
 }
 
 int APS5_VABI X509_set_issuer_name_nid_postfix(LibreSsl3Certificate* certificate, LibreSslX509Name* name) {
-    if (!certificate || !certificate->certInfo || !name) return 0;
+    if (!certificate || !certificate->certInfo) return 0;
     auto* info = const_cast<LibreSsl3CertificateInfo*>(certificate->certInfo);
+    reinterpret_cast<LibreSsl3X509CertInfo*>(info)->encModified = 1;
+    if (!name) return 0;
     if (info->issuer == name) return 1;
     LibreSslX509Name* copy = nullptr;
     try {

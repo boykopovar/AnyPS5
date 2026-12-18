@@ -768,10 +768,32 @@ struct LibreSslCert {
 };
 
 struct LibreSslSession {
-    unsigned char beforeCipher[168];
+    std::int32_t sslVersion;
+    std::int32_t masterKeyLength;
+    unsigned char masterKey[48];
+    unsigned int sessionIdLength;
+    unsigned char sessionId[32];
+    unsigned int sidCtxLength;
+    unsigned char sidCtx[32];
+    void* peer;
+    std::int64_t verifyResult;
+    std::int64_t timeout;
+    std::int64_t time;
+    std::int32_t references;
+    std::int32_t padding;
     const void* cipher;
-    unsigned char rest[56];
+    unsigned long cipherId;
+    void* ciphers;
+    char* tlsextHostname;
+    unsigned char* tlsextTick;
+    std::size_t tlsextTickLength;
+    std::int64_t tlsextTickLifetimeHint;
+    void* internal;
 };
+
+static_assert(sizeof(LibreSslSession) == 232);
+static_assert(offsetof(LibreSslSession, references) == 160);
+static_assert(offsetof(LibreSslSession, cipher) == 168);
 
 extern "C" {
 
@@ -839,12 +861,12 @@ int APS5_VABI EC_KEY_check_key_nid_postfix(const EcKey* key);
 void APS5_VABI EC_KEY_free_nid_postfix(EcKey* key);
 int APS5_VABI EC_KEY_generate_key_nid_postfix(EcKey* key);
 const EcGroup* APS5_VABI EC_KEY_get0_group_nid_postfix(const EcKey* key);
-int APS5_VABI EC_KEY_get0_private_key_nid_postfix(void);
+const Bignum* APS5_VABI EC_KEY_get0_private_key_nid_postfix(const EcKey* key);
 const EcPoint* APS5_VABI EC_KEY_get0_public_key_nid_postfix(const EcKey* key);
 EcKey* APS5_VABI EC_KEY_new_nid_postfix(void);
 EcKey* APS5_VABI EC_KEY_new_by_curve_name_nid_postfix(int nid);
 int APS5_VABI EC_KEY_set_group_nid_postfix(EcKey* key, const EcGroup* group);
-int APS5_VABI EC_KEY_set_private_key_nid_postfix(void);
+int APS5_VABI EC_KEY_set_private_key_nid_postfix(EcKey* key, const Bignum* privateKey);
 int APS5_VABI EC_KEY_set_public_key_nid_postfix(EcKey* key, const EcPoint* point);
 void APS5_VABI EC_POINT_free_nid_postfix(EcPoint* point);
 int APS5_VABI EC_POINT_mul_nid_postfix(const EcGroup* group, EcPoint* result, const Bignum* generatorScalar, const EcPoint* point, const Bignum* pointScalar, BignumContext* context);
@@ -1013,6 +1035,7 @@ void* LibreSslNewContext_nid_no_patch(const void* method);
 void APS5_VABI SSL_CTX_sess_set_new_cb_nid_postfix(LibreSslCtx* ctx, void* callback);
 int APS5_VABI SSL_CTX_set1_groups_list_nid_postfix(LibreSslCtx* ctx, const char* list);
 int LibreSslSetCtxGroups_nid_no_patch(LibreSslCtx* ctx, const int* groups, std::size_t count);
+void LibreSslClearSession_nid_no_patch(LibreSslSsl* ssl);
 int APS5_VABI SSL_CTX_set_alpn_protos_nid_postfix(LibreSslCtx* ctx, const unsigned char* protos, unsigned int length);
 void APS5_VABI SSL_CTX_set_alpn_select_cb_nid_postfix(LibreSslCtx* ctx, void* callback, void* arg);
 void APS5_VABI SSL_CTX_set_cert_store_nid_postfix(LibreSslCtx* ctx, LibreSslX509Store* store);
@@ -1035,7 +1058,7 @@ int APS5_VABI SSL_CTX_use_certificate_nid_postfix(LibreSslCtx* ctx, void* certif
 int APS5_VABI SSL_CTX_use_certificate_ASN1_nid_postfix(LibreSslCtx* context, int length, const unsigned char* data);
 int APS5_VABI SSL_CTX_use_certificate_chain_file_nid_postfix(LibreSslCtx* ctx, const char* file);
 int APS5_VABI SSL_CTX_use_certificate_file_nid_postfix(LibreSslCtx* ctx, const char* file, int type);
-void APS5_VABI SSL_SESSION_free_nid_postfix(void* session);
+void APS5_VABI SSL_SESSION_free_nid_postfix(LibreSslSession* session);
 int APS5_VABI SSL_accept_nid_postfix(LibreSslSsl* ssl);
 const char* APS5_VABI SSL_alert_desc_string_long_nid_postfix(int value);
 int APS5_VABI SSL_check_private_key_nid_postfix(const LibreSslSsl* ssl);
@@ -1075,7 +1098,7 @@ void APS5_VABI SSL_set_accept_state_nid_postfix(LibreSslSsl* ssl);
 void APS5_VABI SSL_set_connect_state_nid_postfix(LibreSslSsl* ssl);
 int APS5_VABI SSL_set_ex_data_nid_postfix(LibreSslSsl* ssl, int index, void* value);
 int APS5_VABI SSL_set_fd_nid_postfix(LibreSslSsl* ssl, int fd);
-int APS5_VABI SSL_set_session_nid_postfix(void);
+int APS5_VABI SSL_set_session_nid_postfix(LibreSslSsl* ssl, LibreSslSession* session);
 void APS5_VABI SSL_set_verify_nid_postfix(LibreSslSsl* ssl, int mode, void* callback);
 int APS5_VABI SSL_shutdown_nid_postfix(LibreSslSsl* ssl);
 int APS5_VABI SSL_use_PrivateKey_ASN1_nid_postfix(void);

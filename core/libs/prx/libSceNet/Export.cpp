@@ -635,7 +635,6 @@ struct Resolver {
 };
 FlatSortedMap<int, Resolver> g_resolvers;
 FlatSortedMap<int, FlatSortedMap<int, std::uint64_t>> g_epoll_resolvers_reported;
-int g_next_sock = 32;
 int g_next_epoll = 0x4000;
 int g_next_pool = 1;
 constexpr int NET_RESOLVER_ID_FIRST = 1024;
@@ -2165,6 +2164,8 @@ int APS5_VABI sceNetConnect(int s, const void* addr, uint32_t addrlen) {
         if (timedBegan) {
             if (const auto hook = g_connectStartForTests.load()) hook(s);
         }
+#else
+        if (const auto hook = g_connectStartForTests.load()) hook(s);
 #endif
         const int error = connect_within(socket.native->value, reinterpret_cast<const sockaddr*>(&native), native_length, connectTimeout);
 #ifdef __linux__
@@ -2185,6 +2186,10 @@ int APS5_VABI sceNetConnect(int s, const void* addr, uint32_t addrlen) {
 #ifdef __linux__
     const bool began = socket.type == NET_SOCK_STREAM && begin_connect(s, socket);
     if (began) {
+        if (const auto hook = g_connectStartForTests.load()) hook(s);
+    }
+#else
+    if (socket.type == NET_SOCK_STREAM) {
         if (const auto hook = g_connectStartForTests.load()) hook(s);
     }
 #endif

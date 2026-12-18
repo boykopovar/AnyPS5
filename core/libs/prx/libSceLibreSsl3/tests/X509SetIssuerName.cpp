@@ -111,6 +111,10 @@ std::string Text(const LibreSslX509Name* name, int nid) {
     return std::string(buffer.data(), static_cast<std::size_t>(length));
 }
 
+std::int32_t EncodingModified(const LibreSsl3CertificateInfo& info) {
+    return reinterpret_cast<const LibreSsl3X509CertInfo&>(info).encModified;
+}
+
 void RejectsBadInput() {
     LibreSsl3CertificateInfo info{};
     LibreSsl3Certificate certificate{};
@@ -119,8 +123,10 @@ void RejectsBadInput() {
     Require(X509_set_issuer_name_nid_postfix(nullptr, name.Get()) == 0);
     LibreSsl3Certificate empty{};
     Require(X509_set_issuer_name_nid_postfix(&empty, name.Get()) == 0);
+    Require(EncodingModified(info) == 0);
     Require(X509_set_issuer_name_nid_postfix(&certificate, nullptr) == 0);
     Require(info.issuer == nullptr);
+    Require(EncodingModified(info) == 1);
     Require(X509_NAME_dup_nid_no_patch(nullptr) == nullptr);
     X509_NAME_free_nid_no_patch(nullptr);
 
@@ -156,7 +162,9 @@ void DuplicatesAndReplaces() {
     auto* secondName = X509_NAME_dup_nid_no_patch(second.Get());
     Require(firstName != nullptr && secondName != nullptr);
 
+    Require(EncodingModified(info) == 0);
     Require(X509_set_issuer_name_nid_postfix(&certificate, firstName) == 1);
+    Require(EncodingModified(info) == 1);
     auto* storedFirst = static_cast<LibreSslX509Name*>(info.issuer);
     Require(storedFirst != nullptr && storedFirst != firstName);
     Require(Text(storedFirst, 13) == "first.example");
