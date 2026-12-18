@@ -7,6 +7,12 @@ inline constexpr int LibreSslObjectCount = 956;
 inline constexpr int LibreSslObjectOrderCount = 890;
 inline constexpr int LibreSslObjectShortNameOrderCount = 949;
 
+struct LibreSslObjectNaming {
+    int (*nid)(const LibreSslAsn1Object* object);
+    const char* (*shortName)(int nid);
+    int (*text)(char* buffer, int length, const LibreSslAsn1Object* object);
+};
+
 extern "C" {
 
 extern const LibreSslAsn1Object LibreSslObjects_nid_no_patch[LibreSslObjectCount];
@@ -23,6 +29,7 @@ const LibreSslAsn1Object* LibreSslAddedObjectByNid_nid_no_patch(int nid);
 const char* LibreSslAddedObjectName_nid_no_patch(int nid, bool longName);
 int LibreSslAddedObjectShortNameNid_nid_no_patch(const char* name);
 int LibreSslAddedObjectLongNameNid_nid_no_patch(const char* name);
+char* LibreSslX509NameOneline_nid_no_patch(const void* name, char* buffer, int length, const LibreSslObjectNaming* naming);
 
 }
 

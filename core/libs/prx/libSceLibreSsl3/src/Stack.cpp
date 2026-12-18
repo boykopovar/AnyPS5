@@ -204,6 +204,36 @@ int APS5_VABI sk_push_nid_postfix(LibreSslStack* stack, void* element) {
     return guestStack.num;
 }
 
+void APS5_VABI sk_pop_free_nid_disambig1_nid_postfix(LibreSslStack* stack, StackElementFree release) {
+    if (!stack) return;
+    LibreSslStack guestStack{};
+    int savedErrno = errno;
+    bool copied = GuestCopyIn_nid_no_patch(&guestStack, stack, sizeof(guestStack));
+    errno = savedErrno;
+    if (!copied) throw std::invalid_argument("sk_pop_free: unreadable stack");
+    if (guestStack.num > 0) {
+        if (!guestStack.data) throw std::invalid_argument("sk_pop_free: null element array");
+        const auto base = reinterpret_cast<std::uintptr_t>(guestStack.data);
+        const auto span = static_cast<std::size_t>(guestStack.num) * sizeof(char*);
+        if (base > std::numeric_limits<std::uintptr_t>::max() - span) {
+            throw std::invalid_argument("sk_pop_free: unreadable element array");
+        }
+        for (int index = 0; index < guestStack.num; ++index) {
+            char* element = nullptr;
+            savedErrno = errno;
+            copied = GuestCopyIn_nid_no_patch(&element,
+                reinterpret_cast<const char*>(base + static_cast<std::size_t>(index) * sizeof(char*)), sizeof(element));
+            errno = savedErrno;
+            if (!copied) throw std::invalid_argument("sk_pop_free: unreadable element array");
+            if (!element) continue;
+            if (!release) throw std::invalid_argument("sk_pop_free: null free function");
+            release(element);
+        }
+    }
+    free_nid_postfix(guestStack.data);
+    free_nid_postfix(stack);
+}
+
 void APS5_VABI sk_free_nid_postfix(LibreSslStack* stack) {
     if (!stack) return;
     LibreSslStack guestStack{};
