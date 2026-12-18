@@ -245,6 +245,29 @@ int APS5_VABI SSL_SESSION_up_ref_nid_postfix(LibreSsl3SslSession* session) {
     return RetainGuest(session, __func__);
 }
 
+void APS5_VABI SSL_SESSION_free_nid_disambig1_nid_postfix(LibreSsl3SslSession* session) {
+    if (session) NotImplemented_nid_no_patch("SSL_SESSION_free of a libSceLibreSsl3 session");
+}
+
+int APS5_VABI SSL_set_session_nid_disambig1_nid_postfix(LibreSslSsl* ssl, LibreSsl3SslSession* session) {
+    if (session) NotImplemented_nid_no_patch("SSL_set_session with a libSceLibreSsl3 session");
+    if (!ssl) APS5_INVALID_ARG_EX;
+    LibreSslClearSession_nid_no_patch(ssl);
+    return 1;
+}
+
+LibreSsl3SslSession* APS5_VABI SSL_get1_session_nid_disambig1_nid_postfix(LibreSsl3Ssl* ssl) {
+    if (!ssl) APS5_INVALID_ARG_EX;
+    if (ReadField(ssl, &LibreSsl3Ssl::session, __func__) == nullptr) return nullptr;
+    NotImplemented_nid_no_patch("SSL_get1_session of a libSceLibreSsl3 session");
+}
+
+LibreSsl3X509* APS5_VABI SSL_get_peer_certificate_nid_disambig1_nid_postfix(const LibreSsl3Ssl* ssl) {
+    if (!ssl) return nullptr;
+    if (ReadField(ssl, &LibreSsl3Ssl::session, __func__) == nullptr) return nullptr;
+    NotImplemented_nid_no_patch("SSL_get_peer_certificate of a libSceLibreSsl3 session");
+}
+
 const char* APS5_VABI SSL_get_version_nid_postfix(const LibreSsl3Ssl* ssl) {
     if (!ssl)
         throw std::invalid_argument("SSL_get_version requires an SSL");
@@ -257,6 +280,24 @@ const char* APS5_VABI SSL_get_version_nid_postfix(const LibreSsl3Ssl* ssl) {
     case Dtls12Version: return "DTLSv1.2";
     default: return "unknown";
     }
+}
+
+void* APS5_VABI SSL_get_wbio_nid_disambig1_nid_postfix(const LibreSslSsl* ssl) {
+    if (!ssl)
+        throw std::invalid_argument("SSL_get_wbio requires an SSL");
+    return ReadField(ssl, &LibreSslSsl::wbio, __func__);
+}
+
+void* APS5_VABI SSL_get_rbio_nid_disambig1_nid_postfix(const LibreSslSsl* ssl) {
+    if (!ssl)
+        throw std::invalid_argument("SSL_get_rbio requires an SSL");
+    return ReadField(ssl, &LibreSslSsl::rbio, __func__);
+}
+
+int APS5_VABI SSL_version_nid_disambig1_nid_postfix(const LibreSslSsl* ssl) {
+    if (!ssl)
+        throw std::invalid_argument("SSL_version requires an SSL");
+    return ReadField(ssl, &LibreSslSsl::version, __func__);
 }
 
 int APS5_VABI SSL_CTX_set_min_proto_version_nid_postfix(LibreSsl3SslCtx* context, std::uint16_t version) {
