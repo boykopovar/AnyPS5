@@ -2395,8 +2395,17 @@ int APS5_VABI _ZNK6icu_689LocaleKey12isFallbackOfERKNS_13UnicodeStringE_nid_post
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI ubrk_refreshUText_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
+void APS5_VABI ubrk_refreshUText_nid_postfix(UBreakIterator* bi, UText* text, std::int32_t* status) {
+    using RefreshInputText = void*(APS5_VABI*)(void*, UText*, std::int32_t*);
+    constexpr std::size_t RefreshInputTextSlot = 22;
+    constexpr std::size_t SlotOffset = RefreshInputTextSlot * sizeof(RefreshInputText);
+    std::uintptr_t vtable = 0;
+    if (!bi || !GuestCopyIn_nid_no_patch(&vtable, bi, sizeof(vtable))) GuestFault_nid_no_patch(__func__);
+    if (!vtable || vtable > std::numeric_limits<std::uintptr_t>::max() - SlotOffset) GuestFault_nid_no_patch(__func__);
+    RefreshInputText refresh = nullptr;
+    const auto slot = reinterpret_cast<const void*>(vtable + SlotOffset);
+    if (!GuestCopyIn_nid_no_patch(&refresh, slot, sizeof(refresh)) || !refresh) GuestFault_nid_no_patch(__func__);
+    refresh(bi, text, status);
 }
 
 int APS5_VABI _ZN6icu_687UVector15orphanElementAtEi_nid_postfix() {

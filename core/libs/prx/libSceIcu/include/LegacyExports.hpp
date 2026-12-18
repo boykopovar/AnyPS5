@@ -12,8 +12,10 @@ union Element {
 };
 } // namespace Icu
 
+struct UBreakIterator;
 struct UEnumeration;
 struct UResourceBundle;
+struct UText;
 typedef void (UVoidFunction)(void);
 
 extern "C" {
@@ -567,7 +569,7 @@ int APS5_VABI _ZN6icu_6810Normalizer11concatenateERKNS_13UnicodeStringES3_RS1_18
 int APS5_VABI _ZNK6icu_6811Normalizer219getRawDecompositionEiRNS_13UnicodeStringE_nid_postfix();
 int APS5_VABI sceIcuLegacyUnknown_HcuwTwRBS94_nid_no_patch();
 int APS5_VABI _ZNK6icu_689LocaleKey12isFallbackOfERKNS_13UnicodeStringE_nid_postfix();
-int APS5_VABI ubrk_refreshUText_nid_postfix();
+void APS5_VABI ubrk_refreshUText_nid_postfix(UBreakIterator* bi, UText* text, std::int32_t* status);
 int APS5_VABI _ZN6icu_687UVector15orphanElementAtEi_nid_postfix();
 int APS5_VABI sceIcuLegacyUnknown_HnFsbVl_plus_5HQ_nid_no_patch();
 int APS5_VABI _ZNK6icu_686Locale17getDisplayCountryERKS0_RNS_13UnicodeStringE_nid_postfix();

@@ -1,6 +1,7 @@
 #include "prx/libSceIcu/BreakIteratorObject.hpp"
 #include "prx/libSceIcu/ClassIds.hpp"
 #include "prx/libSceIcu/Configuration.hpp"
+#include "prx/libSceIcu/include/LegacyExports.hpp"
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -9,6 +10,7 @@
 #include <iterator>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <utility>
 #include <vector>
 #ifdef _WIN32
@@ -765,6 +767,91 @@ void Base() {
     _ZN6icu_6822RuleBasedBreakIterator10dumpTablesEv_nid_postfix(nullptr);
 }
 
+struct RefreshCapture {
+    int calls = 0;
+    void* self = nullptr;
+    UText* text = nullptr;
+    std::int32_t* status = nullptr;
+    std::int32_t seenStatus = 0;
+    std::int32_t nextStatus = 0;
+    bool overwriteStatus = false;
+};
+
+RefreshCapture refreshCapture;
+
+void* APS5_VABI CaptureRefreshInputText(void* self, UText* text, std::int32_t* status) {
+    ++refreshCapture.calls;
+    refreshCapture.self = self;
+    refreshCapture.text = text;
+    refreshCapture.status = status;
+    if (status) {
+        refreshCapture.seenStatus = *status;
+        if (refreshCapture.overwriteStatus) *status = refreshCapture.nextStatus;
+    }
+    return self;
+}
+
+void RefreshUText() {
+    static_assert(std::is_same_v<decltype(&ubrk_refreshUText_nid_postfix), void(APS5_VABI*)(UBreakIterator*, UText*, std::int32_t*)>);
+
+    struct FakeBreakIterator {
+        const Slot* vtable;
+    };
+
+    Slot table[23]{};
+    table[22] = reinterpret_cast<Slot>(&CaptureRefreshInputText);
+    FakeBreakIterator fake{table};
+    auto* bi = reinterpret_cast<UBreakIterator*>(&fake);
+    auto* text = reinterpret_cast<UText*>(std::uintptr_t{0x1234});
+    std::int32_t status = Success;
+
+    refreshCapture = {};
+    refreshCapture.overwriteStatus = true;
+    refreshCapture.nextStatus = IllegalArgument;
+    ubrk_refreshUText_nid_postfix(bi, text, &status);
+    ExpectInt(refreshCapture.calls, 1, "ubrk_refreshUText invokes slot 22 once");
+    Expect(refreshCapture.self == &fake, "ubrk_refreshUText forwards iterator pointer");
+    Expect(refreshCapture.text == text, "ubrk_refreshUText forwards text pointer");
+    Expect(refreshCapture.status == &status, "ubrk_refreshUText forwards status pointer");
+    ExpectInt(refreshCapture.seenStatus, Success, "ubrk_refreshUText preserves incoming status");
+    ExpectInt(status, IllegalArgument, "ubrk_refreshUText propagates status written by refreshInputText");
+
+    refreshCapture = {};
+    status = InvalidFormat;
+    ubrk_refreshUText_nid_postfix(bi, nullptr, &status);
+    ExpectInt(refreshCapture.calls, 1, "ubrk_refreshUText forwards null text and failing status");
+    Expect(refreshCapture.text == nullptr, "ubrk_refreshUText preserves null text");
+    ExpectInt(refreshCapture.seenStatus, InvalidFormat, "ubrk_refreshUText preserves failing status");
+    ExpectInt(status, InvalidFormat, "ubrk_refreshUText leaves failing status intact");
+
+    Expect(Faults([&] { ubrk_refreshUText_nid_postfix(nullptr, text, &status); }), "ubrk_refreshUText faults on null iterator");
+    auto* unreadable = reinterpret_cast<UBreakIterator*>(std::uintptr_t{8});
+    Expect(Faults([&] { ubrk_refreshUText_nid_postfix(unreadable, text, &status); }), "ubrk_refreshUText faults on unreadable iterator");
+    FakeBreakIterator nullTable{nullptr};
+    Expect(Faults([&] { ubrk_refreshUText_nid_postfix(reinterpret_cast<UBreakIterator*>(&nullTable), text, &status); }),
+           "ubrk_refreshUText faults on null vtable");
+    FakeBreakIterator unreadableTable{reinterpret_cast<const Slot*>(std::uintptr_t{8})};
+    Expect(Faults([&] { ubrk_refreshUText_nid_postfix(reinterpret_cast<UBreakIterator*>(&unreadableTable), text, &status); }),
+           "ubrk_refreshUText faults on unreadable vtable");
+    FakeBreakIterator wrappedTable{reinterpret_cast<const Slot*>(~std::uintptr_t{15})};
+    Expect(Faults([&] { ubrk_refreshUText_nid_postfix(reinterpret_cast<UBreakIterator*>(&wrappedTable), text, &status); }),
+           "ubrk_refreshUText faults on overflowing vtable slot");
+    Slot emptyTable[23]{};
+    FakeBreakIterator nullSlot{emptyTable};
+    Expect(Faults([&] { ubrk_refreshUText_nid_postfix(reinterpret_cast<UBreakIterator*>(&nullSlot), text, &status); }),
+           "ubrk_refreshUText faults on null slot 22");
+
+    Memory ruled;
+    std::int32_t buildStatus = Success;
+    unsigned char parseError[ParseErrorSize]{};
+    Build(ruled.get(), WordRules, buildStatus, parseError);
+    ExpectInt(buildStatus, Success, "ubrk_refreshUText builds RuleBasedBreakIterator");
+    const std::string missing = Failure([&] { ubrk_refreshUText_nid_postfix(reinterpret_cast<UBreakIterator*>(ruled.get()), nullptr, &status); });
+    Expect(missing.find("not implemented") != std::string::npos && missing.find("refreshInputText") != std::string::npos,
+           "ubrk_refreshUText dispatches RuleBasedBreakIterator to slot 22 refreshInputText");
+    _ZN6icu_6822RuleBasedBreakIteratorD1Ev_nid_postfix(ruled.get());
+}
+
 }
 
 int main() {
@@ -778,6 +865,7 @@ int main() {
     BinaryRules();
     Dictionary();
     Base();
+    RefreshUText();
     ExpectInt(liveAllocations, 0, "every object from uprv_malloc is released");
     std::puts("guest ICU BreakIterator object tests passed");
 }
