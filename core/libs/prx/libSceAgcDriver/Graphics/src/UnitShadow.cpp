@@ -1076,10 +1076,10 @@ void RetireShadow(VkDevice device, const HostImport& import, const std::function
         // The memory the title took back holds its bytes now: only a unit still inside a readable
         // registered range receives its results.
         if (shadow->liveUnits != 0 && shadow->Units() != 0) {
+            selected.assign(static_cast<std::size_t>(shadow->Units()), 0);
             shadow->ForEachLive(0, shadow->Units() - 1, [&](std::uint64_t unit) {
                 const auto [begin, end] = shadow->UnitRange(unit);
                 if (end > begin && registered(begin, end)) {
-                    if (selected.empty()) selected.assign(static_cast<std::size_t>(shadow->Units()), 0);
                     selected[static_cast<std::size_t>(unit)] = 1;
                     any = true;
                 } else {
