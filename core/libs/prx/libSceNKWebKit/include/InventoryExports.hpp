@@ -999,8 +999,6 @@ int APS5_VABI _ZN3WTF14SymbolRegistryD1Ev();
 int APS5_VABI _ZN3WTF14SymbolRegistryD2Ev();
 int APS5_VABI _ZN3WTF14createIteratorENS_10StringViewE();
 int APS5_VABI _ZN3WTF14setCloseOnExecEi();
-int APS5_VABI _ZN3WTF15AtomStringTableD1Ev();
-int APS5_VABI _ZN3WTF15AtomStringTableD2Ev();
 int APS5_VABI _ZN3WTF15AutomaticThread11shouldSleepERKNS_14AbstractLockerE();
 void APS5_VABI _ZN3WTF15AutomaticThread14threadDidStartEv();
 void APS5_VABI _ZN3WTF15AutomaticThread16threadIsStoppingERKNS_14AbstractLockerE();

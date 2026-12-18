@@ -1,6 +1,7 @@
 #pragma once
 
 #include "SceTypes.hpp"
+#include "prx/libSceNKWebKit/src/AtomStringTableAbi.hpp"
 #include "prx/libSceNKWebKit/src/HttpHeaderMapAbi.hpp"
 #include "prx/libSceNKWebKit/src/PalTypes.hpp"
 #include "prx/libSceNKWebKit/src/WtfFunctionAbi.hpp"
@@ -70,6 +71,8 @@ void APS5_VABI _ZN3PAL9SessionID26enableGenerationProtectionEv();
 PAL::SessionID APS5_VABI _ZN3PAL9SessionID26generateEphemeralSessionIDEv();
 PAL::SessionID APS5_VABI _ZN3PAL9SessionID27generatePersistentSessionIDEv();
 unsigned APS5_VABI _ZN3WTF10SymbolImpl17nextHashForSymbolEv();
+void APS5_VABI _ZN3WTF15AtomStringTableD1Ev(NKWebKit::WtfAbi::AtomStringTable* self);
+void APS5_VABI _ZN3WTF15AtomStringTableD2Ev(NKWebKit::WtfAbi::AtomStringTable* self);
 std::size_t APS5_VABI _ZN3WTF10StringImpl11reverseFindEDsj(const NKWebKit::WtfAbi::StringImpl* self, char16_t value, unsigned start);
 std::int32_t APS5_VABI _ZN3WTF10StringImpl19characterStartingAtEj(const NKWebKit::WtfAbi::StringImpl* self, unsigned index);
 NKWebKit::WtfAbi::String APS5_VABI _ZN3WTF10StringImpl19createUninitializedEjRPDs(unsigned length, char16_t*& data);
