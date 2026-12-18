@@ -140,3 +140,17 @@ if(BUILD_TESTING)
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceNKWebKit>")
     endif()
 endif()
+
+if(BUILD_TESTING)
+    add_test_executable(guest_nkwebkit_fit_two_tests
+        ${LIBS_INCLUDE_DIR}/tests/GuestNKWebKitFitTwo.cpp src/FloatRectFitTwo.cpp)
+    target_include_directories(guest_nkwebkit_fit_two_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_nkwebkit_fit_two_tests PRIVATE libc)
+    configure_windows_unwind(guest_nkwebkit_fit_two_tests)
+    add_test(NAME guest_nkwebkit_fit_two COMMAND guest_nkwebkit_fit_two_tests)
+    set_tests_properties(guest_nkwebkit_fit_two PROPERTIES TIMEOUT 20)
+    if(WIN32)
+        set_tests_properties(guest_nkwebkit_fit_two PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
+endif()
