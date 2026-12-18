@@ -13,6 +13,7 @@
 #include <windows.h>
 #else
 #include <sys/mman.h>
+#include <unistd.h>
 #endif
 
 static void Check(bool value, int line) {
@@ -35,16 +36,28 @@ static void Throws(TFunction function) {
     Require(threw);
 }
 
-static unsigned char* Map() {
+static std::size_t PageSize() {
 #ifdef _WIN32
-    auto* result = static_cast<unsigned char*>(VirtualAlloc(nullptr, 8192, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    SYSTEM_INFO info{};
+    GetSystemInfo(&info);
+    return info.dwPageSize;
+#else
+    const auto size = sysconf(_SC_PAGESIZE);
+    Require(size > 0);
+    return static_cast<std::size_t>(size);
+#endif
+}
+
+static unsigned char* Map(std::size_t pageSize) {
+#ifdef _WIN32
+    auto* result = static_cast<unsigned char*>(VirtualAlloc(nullptr, pageSize * 2, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
     Require(result != nullptr);
     DWORD previous = 0;
-    Require(VirtualProtect(result + 4096, 4096, PAGE_NOACCESS, &previous) != 0);
+    Require(VirtualProtect(result + pageSize, pageSize, PAGE_NOACCESS, &previous) != 0);
 #else
-    auto* result = static_cast<unsigned char*>(mmap(nullptr, 8192, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0));
+    auto* result = static_cast<unsigned char*>(mmap(nullptr, pageSize * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0));
     Require(result != MAP_FAILED);
-    Require(mprotect(result + 4096, 4096, PROT_NONE) == 0);
+    Require(mprotect(result + pageSize, pageSize, PROT_NONE) == 0);
 #endif
     return result;
 }
@@ -90,20 +103,23 @@ int main() {
     for (auto& point : points) point = {2.0f, 3.0f};
     rect = {{5.0f, 6.0f}, {7.0f, 8.0f}};
     const auto original = rect;
-    auto* mapping = Map();
-    const auto* bad = reinterpret_cast<const WebCore::FloatPoint*>(mapping + 4092);
+    const auto pageSize = PageSize();
+    auto* mapping = Map(pageSize);
+    const auto* bad = reinterpret_cast<const WebCore::FloatPoint*>(mapping + pageSize - sizeof(WebCore::FloatPoint) / 2);
     errno = ERANGE;
     Throws([&] { _ZN7WebCore9FloatRect11fitToPointsERKNS_10FloatPointES3_S3_(&rect, *bad, points[1], points[2]); });
     Require(errno == ERANGE);
     Require(std::memcmp(&rect, &original, sizeof(rect)) == 0);
-    auto* partial = reinterpret_cast<WebCore::FloatRect*>(mapping + 4088);
-    std::memset(mapping + 4088, 0x5a, 8);
+    constexpr auto writableBytes = sizeof(WebCore::FloatRect) / 2;
+    auto* partialBytes = mapping + pageSize - writableBytes;
+    auto* partial = reinterpret_cast<WebCore::FloatRect*>(partialBytes);
+    std::memset(partialBytes, 0x5a, writableBytes);
     Throws([&] { _ZN7WebCore9FloatRect11fitToPointsERKNS_10FloatPointES3_S3_(partial, points[0], points[1], points[2]); });
-    for (unsigned i = 0; i < 8; ++i) Require(mapping[4088 + i] == 0x5a);
+    for (std::size_t i = 0; i < writableBytes; ++i) Require(partialBytes[i] == 0x5a);
     Throws([&] { _ZN7WebCore9FloatRect11fitToPointsERKNS_10FloatPointES3_S3_(nullptr, points[0], points[1], points[2]); });
 #ifdef _WIN32
     Require(VirtualFree(mapping, 0, MEM_RELEASE) != 0);
 #else
-    Require(munmap(mapping, 8192) == 0);
+    Require(munmap(mapping, pageSize * 2) == 0);
 #endif
 }
