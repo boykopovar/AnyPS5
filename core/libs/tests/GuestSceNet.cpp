@@ -1046,7 +1046,13 @@ static std::future<int> shutdownDuringShutdown;
 
 static void ShutDownAgainAndDisconnect(int socket) {
     GuestSceNetTest::SetShutdownStartForTests_nid_no_patch(nullptr);
-    shutdownDuringShutdown = std::async(std::launch::async, [socket] { return sceNetShutdown(socket, 0); });
+    std::promise<void> arrived;
+    const auto arrival = arrived.get_future();
+    shutdownDuringShutdown = std::async(std::launch::async, [socket, arrived = std::move(arrived)]() mutable {
+        arrived.set_value();
+        return sceNetShutdown(socket, 0);
+    });
+    arrival.wait();
     shutdownDuringShutdown.wait_for(std::chrono::milliseconds(200));
     const std::array<std::uint8_t, 16> unspecified{16, 0};
     sceNetConnect(socket, unspecified.data(), unspecified.size());
