@@ -394,6 +394,107 @@ static void TestRealGlyphs() {
     REQUIRE(libraries.memory.broken == 0);
 }
 
+static void TestRaster5GrayPoolSplits() {
+    GuardedLibraries libraries;
+    sceFreeTypeOlFtaAddModuleRaster5_nid_no_patch(&libraries.guest);
+    FT_Renderer renderer = Renderer(libraries.guest.host, "raster5");
+    LargeOutline data = MakeOutline(Glyph936Xy, 89, Glyph936Tags, Glyph936Contours, 4, Glyph936Flags);
+    FT_Outline outline{};
+    outline.n_points = static_cast<short>(data.points.size());
+    outline.n_contours = static_cast<short>(data.contours.size());
+    outline.points = data.points.data();
+    outline.tags = data.tags.data();
+    outline.contours = data.contours.data();
+    outline.flags = static_cast<short>(data.flags);
+    FT_BBox cbox{};
+    FT_Outline_Get_CBox(&outline, &cbox);
+    std::int64_t xMin = 0, yMin = 0, xMax = 0, yMax = 0;
+    REQUIRE(LegacySpan::Round<FT_Pos>(cbox.xMin, xMin));
+    REQUIRE(LegacySpan::Round<FT_Pos>(cbox.xMax, xMax));
+    REQUIRE(LegacySpan::Round<FT_Pos>(cbox.yMin, yMin));
+    REQUIRE(LegacySpan::Round<FT_Pos>(cbox.yMax, yMax));
+    cbox.xMin = static_cast<FT_Pos>(xMin);
+    cbox.xMax = static_cast<FT_Pos>(xMax);
+    cbox.yMin = static_cast<FT_Pos>(yMin);
+    cbox.yMax = static_cast<FT_Pos>(yMax);
+    std::uint64_t width = 0, rows = 0;
+    REQUIRE(LegacySpan::Span(cbox.xMin, cbox.xMax, width));
+    REQUIRE(LegacySpan::Span(cbox.yMin, cbox.yMax, rows));
+    REQUIRE(width == 369);
+    REQUIRE(rows == 382);
+    FT_Outline_Translate(&outline, -cbox.xMin, -cbox.yMin);
+    const unsigned pitch = static_cast<unsigned>((width + 3) & ~static_cast<std::uint64_t>(3));
+    REQUIRE(pitch == 372);
+    std::vector<unsigned char> pixels(pitch * rows);
+    FT_Bitmap bitmap{};
+    bitmap.rows = static_cast<unsigned>(rows);
+    bitmap.width = static_cast<unsigned>(width);
+    bitmap.pitch = static_cast<int>(pitch);
+    bitmap.buffer = pixels.data();
+    bitmap.num_grays = 256;
+    bitmap.pixel_mode = FT_PIXEL_MODE_GRAY;
+    FT_Raster_Params params{};
+    params.target = &bitmap;
+    params.source = &outline;
+    params.flags = FT_RASTER_FLAG_AA;
+    const std::size_t poolSizes[] = {16384, 12288, 8192};
+    for (std::size_t poolSize : poolSizes) {
+        std::vector<unsigned char> pool(poolSize);
+        std::memset(pixels.data(), 0, pixels.size());
+        renderer->clazz->raster_class->raster_reset(renderer->raster, pool.data(),
+                                                    static_cast<long>(poolSize));
+        REQUIRE(renderer->clazz->raster_class->raster_render(renderer->raster, &params) == 0);
+        REQUIRE(BitmapHash(bitmap) == 0xb044bfa0975dcc1dull);
+    }
+    REQUIRE(libraries.memory.broken == 0);
+}
+
+static void TestRaster5GrayEmptyBand() {
+    GuardedLibraries libraries;
+    sceFreeTypeOlFtaAddModuleRaster5_nid_no_patch(&libraries.guest);
+    FT_Renderer renderer = Renderer(libraries.guest.host, "raster5");
+    const unsigned heights[] = {1, 2};
+    for (unsigned height : heights) {
+        const unsigned width = 1;
+        std::vector<FT_Vector> points;
+        std::vector<unsigned char> tags;
+        std::vector<unsigned short> contours;
+        for (unsigned index = 0; index < 2048; ++index) {
+            const FT_Pos y = static_cast<FT_Pos>((index % height) * 64);
+            points.push_back({0, y});
+            points.push_back({64, y});
+            points.push_back({64, y + 64});
+            points.push_back({0, y + 64});
+            tags.insert(tags.end(), 4, FT_CURVE_TAG_ON);
+            contours.push_back(static_cast<unsigned short>(points.size() - 1));
+        }
+        FT_Outline outline{};
+        outline.n_points = static_cast<short>(points.size());
+        outline.n_contours = static_cast<short>(contours.size());
+        outline.points = points.data();
+        outline.tags = tags.data();
+        outline.contours = contours.data();
+        outline.flags = 0;
+        std::vector<unsigned char> pixels(width * height);
+        FT_Bitmap bitmap{};
+        bitmap.rows = height;
+        bitmap.width = width;
+        bitmap.pitch = static_cast<int>(width);
+        bitmap.buffer = pixels.data();
+        bitmap.num_grays = 256;
+        bitmap.pixel_mode = FT_PIXEL_MODE_GRAY;
+        FT_Raster_Params params{};
+        params.target = &bitmap;
+        params.source = &outline;
+        params.flags = FT_RASTER_FLAG_AA;
+        std::vector<unsigned char> pool(16384);
+        renderer->clazz->raster_class->raster_reset(renderer->raster, pool.data(),
+                                                    static_cast<long>(pool.size()));
+        REQUIRE(renderer->clazz->raster_class->raster_render(renderer->raster, &params) == FT_Err_Invalid_Outline);
+    }
+    REQUIRE(libraries.memory.broken == 0);
+}
+
 static void TestRendererSelection() {
     Libraries libraries;
     sceFreeTypeOlFtaAddModuleSmoothLcd_nid_no_patch(&libraries.guest);
@@ -1445,6 +1546,8 @@ int main() {
     TestRasterPoolReentrancy();
     TestSmoothDecompose();
     TestRealGlyphs();
+    TestRaster5GrayPoolSplits();
+    TestRaster5GrayEmptyBand();
     TestRendererSelection();
     TestFailurePaths();
     TestTransformAndCBox();
