@@ -6,10 +6,13 @@
 #include FT_MODULE_H
 #include FT_RENDER_H
 
+#include <array>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <limits>
+#include <new>
 #include <stdexcept>
 #include <vector>
 
@@ -47,17 +50,31 @@ int APS5_VABI FreeTypeSetRenderer_nid_no_patch(GuestLibrary* library, void* rend
     auto hostRenderer = static_cast<FT_Renderer>(renderer);
     const int validation = FT_Set_Renderer(hostLibrary, hostRenderer, 0, nullptr);
     if (validation != 0) return validation;
+    const bool paletteConsumer = FT_Get_Module(hostLibrary, "raster5") == reinterpret_cast<FT_Module>(hostRenderer);
     std::vector<FT_Parameter> native;
-    if (parameters && count != 0) {
-        native.reserve(count < 64u ? count : 64u);
-        for (std::uint32_t index = 0; index < count; ++index) {
-            GuestParameter parameter{};
-            if (!ReadParameter(parameters, index, parameter)) return FT_Err_Invalid_Argument;
-            if (parameter.tag > std::numeric_limits<FT_ULong>::max()) {
-                throw std::runtime_error("FT_Set_Renderer: a parameter tag outside the host FT_ULong range is not implemented");
+    std::deque<std::array<unsigned char, 5>> palettes;
+    try {
+        if (parameters && count != 0) {
+            native.reserve(count < 64u ? count : 64u);
+            for (std::uint32_t index = 0; index < count; ++index) {
+                GuestParameter parameter{};
+                if (!ReadParameter(parameters, index, parameter)) return FT_Err_Invalid_Argument;
+                if (parameter.tag > std::numeric_limits<FT_ULong>::max()) {
+                    throw std::runtime_error("FT_Set_Renderer: a parameter tag outside the host FT_ULong range is not implemented");
+                }
+                void* data = parameter.data;
+                const std::uint64_t paletteTag = (static_cast<std::uint64_t>('p') << 24) | (static_cast<std::uint64_t>('a') << 16) |
+                                                 (static_cast<std::uint64_t>('l') << 8) | static_cast<std::uint64_t>('5');
+                if (paletteConsumer && parameter.tag == paletteTag && data != nullptr) {
+                    palettes.emplace_back();
+                    if (!CopyInPreservingErrno(palettes.back().data(), data, palettes.back().size())) return FT_Err_Invalid_Argument;
+                    data = palettes.back().data();
+                }
+                native.push_back({static_cast<FT_ULong>(parameter.tag), data});
             }
-            native.push_back({static_cast<FT_ULong>(parameter.tag), parameter.data});
         }
+    } catch (const std::bad_alloc&) {
+        return FT_Err_Out_Of_Memory;
     }
     return FT_Set_Renderer(hostLibrary, hostRenderer, count, parameters ? native.data() : nullptr);
 }

@@ -1,4 +1,5 @@
 import io
+import os
 import platform
 import shutil
 import subprocess
@@ -31,14 +32,19 @@ Version needs section '.gnu.version_r' contains 2 entries:
   0x0020: Name: GLIBC_2.38 Flags: none Version: 3
   0x0030: Name: GLIBC_ABI_DT_RELR Flags: none Version: 4
   0x0040: Name: GLIBC_2.43 Flags: none Version: 5
-  0x0050: Version: 1 File: libstdc++.so.6 Cnt: 3
+  0x0050: Version: 1 File: libstdc++.so.6 Cnt: 7
   0x0060: Name: GLIBCXX_3.4.31 Flags: none Version: 6
   0x0070: Name: GLIBCXX_3.4.32 Flags: none Version: 7
   0x0080: Name: CXXABI_1.3.9 Flags: none Version: 8
+  0x0090: Name: CXXABI_1.3.14 Flags: none Version: 9
+  0x00a0: Name: CXXABI_1.3.15 Flags: none Version: 10
+  0x00b0: Name: CXXABI_TM_1 Flags: none Version: 11
+  0x00c0: Name: CXXABI_FLOAT128 Flags: none Version: 12
 """
         self.assertEqual(list(check_linux_release_abi.incompatible_versions(listing)), [
             "requires GLIBC_2.43 from libm.so.6 (release baseline: GLIBC_2.38)",
             "requires GLIBCXX_3.4.32 from libstdc++.so.6 (release baseline: GLIBCXX_3.4.31)",
+            "requires CXXABI_1.3.15 from libstdc++.so.6 (release baseline: CXXABI_1.3.14)",
         ])
 
     def test_direct_runtime_entries_include_optional_shared_libraries(self):
@@ -60,6 +66,40 @@ Version needs section '.gnu.version_r' contains 2 entries:
             with patch.object(check_linux_release_abi, "read_version_info", side_effect=read_elf):
                 self.assertEqual(check_linux_release_abi.check_archive(bundle, root / "runtime.elf"), (3, []))
             self.assertEqual(selected, [b"guest runtime", b"allocator", b"tracy"])
+
+    @unittest.skipUnless(
+        sys.platform == "linux" and platform.machine() == "x86_64" and platform.libc_ver()[0] == "glibc" and
+        all(shutil.which(tool) for tool in ("gcc", "readelf")),
+        "requires x86-64 Linux with glibc, GCC and readelf",
+    )
+    def test_real_glibc_runtime_with_packed_relative_relocations_is_accepted(self):
+        _, glibc = platform.libc_ver()
+        if tuple(map(int, glibc.split(".")[:2])) < (2, 36):
+            self.skipTest("GLIBC_ABI_DT_RELR requires glibc 2.36 or later")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "packed.c"
+            source.write_text(
+                '#include <stdio.h>\nstatic const char text[] = "probe";\n'
+                'const char *message = text;\nint probe(void) { return puts(message); }\n',
+                encoding="utf-8")
+            runtime = root / "libpacked.prx"
+            link = subprocess.run(
+                ["gcc", "-shared", "-fPIC", "-Wl,--fatal-warnings,-z,pack-relative-relocs",
+                 "-o", str(runtime), str(source)],
+                capture_output=True, text=True, timeout=20, env={**os.environ, "LC_ALL": "C"},
+            )
+            if link.returncode and any(
+                "pack-relative-relocs" in line and any(word in line for word in ("ignored", "unknown", "unsupported", "unrecognized"))
+                for line in link.stderr.splitlines()
+            ):
+                self.skipTest("the GCC linker does not support -z pack-relative-relocs")
+            self.assertEqual(link.returncode, 0, link.stderr)
+            self.assertIn(("libc.so.6", "GLIBC_ABI_DT_RELR"), tuple(check_linux_release_abi.version_needs(
+                check_linux_release_abi.read_version_info(runtime))))
+            bundle = root / "prx-linux.tar.gz"
+            make_archive(bundle, {"libs/libpacked.prx": runtime.read_bytes()})
+            self.assertEqual(check_linux_release_abi.check_archive(bundle, root / "scratch.elf"), (1, []))
 
     def test_no_runtime_libraries_is_an_error(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -83,25 +123,28 @@ Version needs section '.gnu.version_r' contains 2 entries:
 
             (root / "provides.s").write_text(".globl sample\nsample:\n ret\n", encoding="utf-8")
             (root / "uses.s").write_text(".globl use_sample\nuse_sample:\n jmp sample@PLT\n", encoding="utf-8")
-            (root / "versions.map").write_text("GLIBC_2.43 { global: sample; local: *; };\n", encoding="utf-8")
             run("as", "-o", "provides.o", "provides.s")
             run("as", "-o", "uses.o", "uses.s")
-            run("ld", "-shared", "-soname", "libexample.so", "--version-script=versions.map",
-                "-o", "libexample.so", "provides.o")
-            run("ld", "-shared", "-o", "uses.prx", "uses.o", "./libexample.so")
-            compatible = root / "prx-linux-v1.tar.gz"
-            incompatible = root / "prx-linux-unpatched-v1.tar.gz"
-            make_archive(compatible, {"libs/libexample.prx": (root / "libexample.so").read_bytes()})
-            make_archive(incompatible, {"libs/libexample.prx": (root / "uses.prx").read_bytes()})
             tool = Path(check_linux_release_abi.__file__).resolve()
-            self.assertEqual(run(sys.executable, str(tool), str(compatible)).returncode, 0)
-            result = subprocess.run(
-                [sys.executable, str(tool), str(compatible), str(incompatible)],
-                capture_output=True, text=True, timeout=20,
-            )
-            self.assertEqual(result.returncode, 1, result.stderr)
-            self.assertIn(f"{incompatible}:libs/libexample.prx: requires GLIBC_2.43 from libexample.so", result.stderr)
-            self.assertEqual(result.stdout.count("checked 1 runtime libraries"), 2)
+            for version, provider in (("GLIBC_2.43", "libexample.so"), ("CXXABI_1.3.15", "libstdc++.so.6")):
+                with self.subTest(version=version):
+                    (root / "versions.map").write_text(f"{version} {{ global: sample; local: *; }};\n",
+                                                       encoding="utf-8")
+                    run("ld", "-shared", "-soname", provider, "--version-script=versions.map",
+                        "-o", provider, "provides.o")
+                    run("ld", "-shared", "-o", "uses.prx", "uses.o", f"./{provider}")
+                    compatible = root / "prx-linux-v1.tar.gz"
+                    incompatible = root / "prx-linux-unpatched-v1.tar.gz"
+                    make_archive(compatible, {"libs/libexample.prx": (root / provider).read_bytes()})
+                    make_archive(incompatible, {"libs/libexample.prx": (root / "uses.prx").read_bytes()})
+                    self.assertEqual(run(sys.executable, str(tool), str(compatible)).returncode, 0)
+                    result = subprocess.run(
+                        [sys.executable, str(tool), str(compatible), str(incompatible)],
+                        capture_output=True, text=True, timeout=20,
+                    )
+                    self.assertEqual(result.returncode, 1, result.stderr)
+                    self.assertIn(f"{incompatible}:libs/libexample.prx: requires {version} from {provider}", result.stderr)
+                    self.assertEqual(result.stdout.count("checked 1 runtime libraries"), 2)
 
 
 if __name__ == "__main__":

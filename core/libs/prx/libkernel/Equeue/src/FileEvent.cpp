@@ -728,7 +728,7 @@ int VnodeDescriptorError(int descriptor) {
     if (!DescriptorIsOpen_nid_no_patch(descriptor)) {
         return GUEST_EBADF;
     }
-    if (File::IsRandomDevice(descriptor)) {
+    if (File::IsRandomDevice(descriptor) || File::IsNullDevice(descriptor)) {
         return GUEST_ENODEV;
     }
     return IsKqueueDescriptor_nid_no_patch(descriptor) ? GUEST_EINVAL : 0;
