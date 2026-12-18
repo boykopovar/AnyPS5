@@ -362,15 +362,29 @@ void CheckLargeArrays() {
             }
         }
     }
-    const std::size_t zeroCount = 65;
-    std::vector<T> zeros(zeroCount, T(0));
-    zeros[0] = -T(0);
-    zeros[31] = -T(0);
-    zeros[64] = -T(0);
-    const auto* first = reinterpret_cast<const unsigned char*>(zeros.data());
-    const auto* last = first + zeros.size() * sizeof(T);
-    const auto elems = Api<T>::MinMaxElement(first, last);
-    Require(elems.minimum == first && elems.maximum == first + 64 * sizeof(T), "large array preserves -0.0 selection");
+    {
+        const std::size_t zeroCount = 64;
+        std::vector<T> zeros(zeroCount, T(0));
+        zeros[0] = -T(0);
+        zeros[31] = -T(0);
+        zeros[63] = -T(0);
+        const auto* first = reinterpret_cast<const unsigned char*>(zeros.data());
+        const auto* last = first + zeros.size() * sizeof(T);
+        const auto elems = Api<T>::MinMaxElement(first, last);
+        Require(elems.minimum == first && elems.maximum == first + 63 * sizeof(T), "vector block array preserves -0.0 selection");
+    }
+    {
+        const std::size_t zeroCount = 68;
+        std::vector<T> zeros(zeroCount, T(0));
+        zeros[0] = -T(0);
+        zeros[31] = -T(0);
+        zeros[63] = -T(0);
+        for (std::size_t i = 64; i < zeroCount; ++i) zeros[i] = -T(1);
+        const auto* first = reinterpret_cast<const unsigned char*>(zeros.data());
+        const auto* last = first + zeros.size() * sizeof(T);
+        const auto elems = Api<T>::MinMaxElement(first, last);
+        Require(elems.minimum == first + 64 * sizeof(T) && elems.maximum == first + 63 * sizeof(T), "vector block max with tail preserves -0.0 selection");
+    }
 }
 
 template <typename T>
