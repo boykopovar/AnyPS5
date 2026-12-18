@@ -168,7 +168,7 @@ static void* APS5_VABI CancellableWaiter(void* arg) {
     return nullptr;
 }
 
-static void CheckShardedConcurrency() {
+static void CheckFastPathAndConcurrency() {
     PthreadSem fastSem = nullptr;
     Require(scePthreadSemInit(&fastSem, 0, 0, nullptr) == SCE_OK);
     for (int i = 0; i < 64; ++i) {
@@ -298,7 +298,7 @@ static void CheckShardedConcurrency() {
 int main() {
     CheckBadPointers();
     CheckValueLimit();
-    CheckShardedConcurrency();
+    CheckFastPathAndConcurrency();
 
     PthreadSem sem = nullptr;
     Require(scePthreadSemInit(&sem, 0, 2, nullptr) == SCE_OK);
