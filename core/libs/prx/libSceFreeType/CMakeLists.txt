@@ -60,6 +60,7 @@ endif()
 target_sources(libSceFreeType PRIVATE src/Glyph.cpp)
 target_link_libraries(libSceFreeType PRIVATE freetype)
 target_sources(libSceFreeType PRIVATE src/SizeRequest.cpp)
+target_sources(libSceFreeType PRIVATE src/OutlineCopy.cpp)
 target_sources(libSceFreeType PRIVATE src/OutlineOrientation.cpp)
 
 if(BUILD_TESTING)
