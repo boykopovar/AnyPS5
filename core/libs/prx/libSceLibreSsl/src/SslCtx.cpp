@@ -114,7 +114,6 @@ constexpr int ErrLibSsl = 20;
 constexpr int ErrLibEvp = 6;
 constexpr int ErrLibAsn1 = 13;
 constexpr int ErrFunctionNone = 0xfff;
-constexpr int ErrMallocFailure = 65;
 constexpr int ErrEvpLibrary = 6;
 constexpr int ErrUnsupportedAlgorithm = 156;
 constexpr int ErrUnknownPublicKeyType = 163;
@@ -192,6 +191,16 @@ LibreSslCtxInternal* GuestInternal(const LibreSslCtx* ctx, const char* function)
     auto* internal = ReadField(ctx, &LibreSslCtx::internal, function);
     if (!internal) throw std::invalid_argument(std::string(function) + ": null internal state");
     return internal;
+}
+
+template <typename TField>
+std::int64_t SetCertificateField(LibreSslCtxInternal* internal, TField LibreSslCert::* field, const std::type_identity_t<TField>& value, const char* caller) {
+    auto* const certificate = static_cast<LibreSslCert*>(ReadField(internal, &LibreSslCtxInternal::cert, caller));
+    const int savedErrno = errno;
+    const bool written = certificate && GuestCopyOut_nid_no_patch(&(certificate->*field), &value, sizeof(value));
+    errno = savedErrno;
+    if (!written) GuestFault_nid_no_patch(caller);
+    return 1;
 }
 
 [[noreturn]] void UnsupportedCommand(const char* function, int cmd) {
@@ -305,7 +314,6 @@ int APS5_VABI SSL_CTX_use_PrivateKey_ASN1_nid_postfix(int type, LibreSslCtx*, co
 
     void* const pkey = EVP_PKEY_new_nid_postfix();
     if (!pkey) {
-        LibreSslPutError_nid_no_patch(ErrLibEvp, ErrFunctionNone, ErrMallocFailure);
         LibreSslPutError_nid_no_patch(ErrLibAsn1, ErrFunctionNone, ErrEvpLibrary);
         PutSslError(13);
         return 0;
@@ -404,15 +412,15 @@ std::int64_t APS5_VABI SSL_CTX_ctrl_nid_postfix(LibreSslCtx* ctx, int cmd, std::
         CopyGuestBytesOutPreservingErrno(parg, &extraCerts, sizeof(extraCerts), __func__);
         return 1;
     }
+    case SetDhAuto: return SetCertificateField(internal, &LibreSslCert::dhTemporaryAuto, static_cast<int>(larg), __func__);
+    case SetEcdhAuto: return SetCertificateField(internal, &LibreSslCert::ecdhTemporaryAuto, static_cast<int>(larg), __func__);
+    case SetGroups: return LibreSslSetCtxGroups_nid_no_patch(ctx, static_cast<const int*>(parg), static_cast<std::size_t>(larg));
+    case SetGroupsList: return SSL_CTX_set1_groups_list_nid_postfix(ctx, static_cast<const char*>(parg));
     case SetTmpDh:
     case SetTmpEcdh:
     case ExtraChainCert:
     case SessNumber:
-    case ClearExtraChainCerts:
-    case SetGroups:
-    case SetGroupsList:
-    case SetEcdhAuto:
-    case SetDhAuto: UnsupportedCommand(__func__, cmd);
+    case ClearExtraChainCerts: UnsupportedCommand(__func__, cmd);
     default: return 0;
     }
 }
@@ -424,8 +432,8 @@ std::int64_t APS5_VABI SSL_CTX_callback_ctrl_nid_postfix(LibreSslCtx* ctx, int c
     case SetTmpRsaCb:
         PutSslError(ShouldNotHaveBeenCalled);
         return 0;
-    case SetTmpDhCb:
-    case SetTmpEcdhCb: UnsupportedCommand(__func__, cmd);
+    case SetTmpDhCb: return SetCertificateField(&internal, &LibreSslCert::dhTemporaryCallback, callback, __func__);
+    case SetTmpEcdhCb: return SetCertificateField(&internal, &LibreSslCert::ecdhTemporaryCallback, callback, __func__);
     case SetTlsextServernameCb: internal.tlsextServernameCallback = callback; return 1;
     case SetTlsextStatusReqCb: internal.tlsextStatusCb = callback; return 1;
     case SetTlsextTicketKeyCb: internal.tlsextTicketKeyCb = callback; return 1;

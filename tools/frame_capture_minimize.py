@@ -1,5 +1,6 @@
 import argparse
 import json
+import math
 import os
 import re
 import shutil
@@ -143,16 +144,17 @@ def drain_replay_group(process):
             os.killpg(process.pid, signal.SIGKILL)
         except ProcessLookupError:
             pass
-        except BaseException:
+        except BaseException as error:
             try:
                 process.kill()
             except OSError:
                 pass
-            try:
-                process.wait(timeout=max(0.0, deadline - time.monotonic()))
-            except BaseException:
-                pass
-            raise
+            if sys.platform != "darwin" or not isinstance(error, PermissionError):
+                try:
+                    process.wait(timeout=max(0.0, deadline - time.monotonic()))
+                except BaseException:
+                    pass
+                raise
         process.wait(timeout=max(0.0, deadline - time.monotonic()))
         while True:
             try:
@@ -452,8 +454,8 @@ def parse_args(argv=None):
         parser.error("--confirm-runs must be at least 2")
     if args.max_trials < 1:
         parser.error("--max-trials must be positive")
-    if args.replay_timeout <= 0:
-        parser.error("--replay-timeout must be positive")
+    if not math.isfinite(args.replay_timeout) or args.replay_timeout <= 0:
+        parser.error("--replay-timeout must be a positive, finite number of seconds")
     if args.temp_dir is not None and not args.temp_dir.is_dir():
         parser.error("--temp-dir must name an existing directory")
     return args

@@ -654,6 +654,35 @@ static void CheckUnwritableBuffer() {
         "swprintf rejects an unmapped buffer before reporting an encoding error");
 }
 
+#ifdef _WIN32
+static bool ConsoleFaultMessage(const std::runtime_error& error) {
+    return std::string(error.what()).find("called with an input the console module faults on") != std::string::npos;
+}
+
+static void CheckGuestFaultPropagates() {
+    char16_t buffer[16]{};
+    bool bufferFaulted = false;
+    try {
+        (void)vswprintf_nid_postfix(buffer, 16, u"%d", reinterpret_cast<VaList*>(static_cast<std::uintptr_t>(0x10)));
+    } catch (const std::runtime_error& error) {
+        bufferFaulted = ConsoleFaultMessage(error);
+    }
+    Require(bufferFaulted, "vswprintf raises the guest fault for an unreadable argument list");
+
+    auto* stream = fopen_nid_postfix("guest_wide_formatting_fault.tmp", "wb");
+    Require(stream != nullptr, "the guest fault test needs a writable stream");
+    bool streamFaulted = false;
+    try {
+        (void)vfwprintf_nid_postfix(stream, u"%d", reinterpret_cast<VaList*>(static_cast<std::uintptr_t>(0x10)));
+    } catch (const std::runtime_error& error) {
+        streamFaulted = ConsoleFaultMessage(error);
+    }
+    Require(streamFaulted, "vfwprintf raises the guest fault for an unreadable argument list");
+    Require(fclose_nid_postfix(stream) == 0, "the guest fault test closes its stream");
+    std::remove("guest_wide_formatting_fault.tmp");
+}
+#endif
+
 int main() {
     set_constraint_handler_s_nid_postfix(reinterpret_cast<void*>(&RecordViolation));
     CheckAlternateOctalZero();
@@ -682,4 +711,7 @@ int main() {
     Check(u"%.3s", "\xed\xa0\xbd\xed\xb8\x80x", u"\U0001f600x");
     CheckGroupingFlag();
     CheckUnsignedSignFlags();
+#ifdef _WIN32
+    CheckGuestFaultPropagates();
+#endif
 }

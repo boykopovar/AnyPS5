@@ -132,6 +132,8 @@ const LibcException::TypeRecord SharedCountType {
 
 extern "C" {
 
+void APS5_VABI _ZNSt3__115basic_streambufIcNS_11char_traitsIcEEE5imbueERKNS_6localeE_nid_postfix(void*, const void*) {}
+
 void APS5_VABI _ZNSt3__16locale5facetD2Ev_nid_postfix(GuestLocale::LibcxxFacet* self) {
     if (self == nullptr) APS5_INVALID_ARG_EX;
     RequireReadable(self, sizeof(*self));
@@ -209,5 +211,6 @@ GuestLocale::LibcxxLocaleId _ZNSt3__18messagesIcE2idE_nid_postfix {};
 GuestLocale::LibcxxLocaleId _ZNSt3__18numpunctIcE2idE_nid_postfix {};
 GuestLocale::LibcxxLocaleId _ZNSt3__18numpunctIwE2idE_nid_postfix {};
 GuestLocale::LibcxxLocaleId _ZNSt3__18time_putIcNS_19ostreambuf_iteratorIcNS_11char_traitsIcEEEEE2idE_nid_postfix {};
+GuestLocale::LibcxxLocaleId _ZNSt3__17num_putIcNS_19ostreambuf_iteratorIcNS_11char_traitsIcEEEEE2idE_nid_postfix {};
 
 }

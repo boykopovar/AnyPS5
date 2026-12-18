@@ -83,7 +83,8 @@ FcFontSet* APS5_VABI FcFontList(FcConfig* config, FcPattern*, FcObjectSet*) {
 }
 
 FcPattern* APS5_VABI FcFontSetMatch(FcConfig* config, FcFontSet** sets, int, FcPattern* pattern, FcResult* result) {
-    if (!sets || !pattern || !result) NotImplemented_nid_no_patch(__func__);
+    if (!result) GuestFault_nid_no_patch(__func__);
+    if (!sets || !pattern) NotImplemented_nid_no_patch(__func__);
     const FcResult noMatch = FcResultNoMatch;
     if (!CopyGuestOut(result, &noMatch, sizeof(noMatch))) NotImplemented_nid_no_patch(__func__);
     if (FcConfigReference(config)) NotImplemented_nid_no_patch(__func__);
@@ -105,7 +106,8 @@ int APS5_VABI FcInitBringUptoDate() {
 }
 
 FcPattern* APS5_VABI FcFontMatch(FcConfig* config, FcPattern* pattern, FcResult* result) {
-    if (!pattern || !result) NotImplemented_nid_no_patch(__func__);
+    if (!result) GuestFault_nid_no_patch(__func__);
+    if (!pattern) NotImplemented_nid_no_patch(__func__);
     const FcResult noMatch = FcResultNoMatch;
     if (!CopyGuestOut(result, &noMatch, sizeof(noMatch))) NotImplemented_nid_no_patch(__func__);
     if (FcConfigReference(config)) NotImplemented_nid_no_patch(__func__);
@@ -126,7 +128,8 @@ uint32_t APS5_VABI FcCharSetSubtractCount(const FcCharSet* first, const FcCharSe
 }
 
 FcFontSet* APS5_VABI FcFontSort(FcConfig* config, FcPattern* pattern, FcBool, FcCharSet**, FcResult* result) {
-    if (!pattern || !result) NotImplemented_nid_no_patch(__func__);
+    if (!result) GuestFault_nid_no_patch(__func__);
+    if (!pattern) NotImplemented_nid_no_patch(__func__);
     const FcResult noMatch = FcResultNoMatch;
     if (!CopyGuestOut(result, &noMatch, sizeof(noMatch))) NotImplemented_nid_no_patch(__func__);
     if (FcConfigReference(config)) NotImplemented_nid_no_patch(__func__);
@@ -227,7 +230,7 @@ void APS5_VABI FcMatrixMultiply(FcMatrix* result, const FcMatrix* first, const F
 }
 
 void APS5_VABI FcDefaultSubstitute(FcPattern* pattern) {
-    if (!pattern) NotImplemented_nid_no_patch(__func__);
+    if (!pattern) GuestFault_nid_no_patch(__func__);
     FcValue value{};
     const auto absent = [&](const char* object) {
         return FcPatternGet_nid_postfix(pattern, object, 0, &value) == FcResultNoMatch;

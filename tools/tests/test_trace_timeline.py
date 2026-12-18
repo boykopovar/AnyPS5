@@ -31,6 +31,14 @@ def trace_of(items):
 
 
 class TimelineTests(unittest.TestCase):
+    def test_cli_default_window_includes_the_recorded_capture_end(self):
+        path = Path(self.tmp.name) / "capture.json"
+        end = {"name": "present window end", "ph": "i", "ts": 16000, "pid": 7, "tid": 2, "s": "g"}
+        path.write_text(json.dumps(document(self.items + [end])), encoding="utf-8")
+
+        self.assertEqual(trace_timeline.main([str(path)]), 0)
+        self.assertIn("window 0.000 to 16.000 ms", path.with_suffix(".html").read_text(encoding="utf-8"))
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
@@ -44,6 +52,24 @@ class TimelineTests(unittest.TestCase):
         slices = trace_timeline.window_slices(trace_of(self.items), 2000, 6000)
         durations = sorted(slice_["dur"] for slice_ in slices)
         self.assertEqual(durations, [1000, 2000, 3000])
+
+    def test_cli_ranks_clipped_durations_before_applying_the_slice_cap(self):
+        path = Path(self.tmp.name) / "capture.json"
+        capture = document([
+            complete(1, "ends at start", 0, 10000),
+            complete(1, "crosses start", 0, 11000),
+            complete(2, "inside", 12000, 4000),
+            complete(1, "crosses end", 18000, 12000),
+            complete(2, "starts at end", 20000, 10000),
+        ])
+        path.write_text(json.dumps(capture), encoding="utf-8")
+
+        status = trace_timeline.main([str(path), "--from-ms", "10", "--to-ms", "20", "--max-slices", "1"])
+        self.assertEqual(status, 0)
+        page = path.with_suffix(".html").read_text(encoding="utf-8")
+        self.assertIn("inside (4.000 ms), tid 2", page)
+        self.assertEqual(page.count("<rect "), 1)
+        self.assertIn("2 shorter slices left out by --max-slices", page)
 
     def test_cli_saves_trace_labels_with_invalid_svg_characters(self):
         path = Path(self.tmp.name) / "capture.json"
@@ -210,6 +236,18 @@ class TimelineTests(unittest.TestCase):
         bar = result["bars"][0]
         self.assertEqual(bar["w"], 1.0)
         self.assertEqual(bar["x"] + bar["w"], result["width"])
+
+    def test_capped_layout_keeps_threads_without_winning_bars(self):
+        items = [complete(1, "long", 0, 9000), complete(2, "short", 1000, 500)]
+        slices = trace_timeline.iter_window_slices(trace_of(items), 0, 10000)
+        laid = trace_timeline.layout(slices, 0, 10000, 600, max_slices=1, presents=[(0, 7)])
+        self.assertEqual([bar["name"] for bar in laid["bars"]], ["long"])
+        self.assertEqual(laid["left_out"], 1)
+        self.assertEqual(len(laid["threads"]), 2)
+        height = trace_timeline.ROW_HEIGHT
+        self.assertEqual([y for _, y in laid["threads"]], [height, 2 * height])
+        self.assertEqual(laid["height"], 3 * height)
+
 
     def test_layout_places_nested_slices_on_separate_rows(self):
         items = [
