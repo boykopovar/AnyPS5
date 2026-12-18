@@ -10,6 +10,7 @@
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
 
+#include <atomic>
 #include <cstdint>
 #include <stdexcept>
 
@@ -32,7 +33,28 @@ struct GuestUniqueLock {
 static_assert(sizeof(GuestUniqueLock) == 16);
 
 constexpr unsigned writeEntered = 1U << 31;
-constexpr unsigned readerMask = ~writeEntered;
+constexpr unsigned gate1WaiterBit = 1U << 30;
+constexpr unsigned readerMask = ~(writeEntered | gate1WaiterBit);
+
+bool TryAcquireSharedState(std::atomic_ref<unsigned> stateRef, bool clearWaiter) {
+    unsigned state = stateRef.load(std::memory_order_acquire);
+    while ((state & writeEntered) == 0U && (state & readerMask) < readerMask) {
+        const unsigned next = (state + 1U) & (clearWaiter ? ~gate1WaiterBit : ~0U);
+        if (stateRef.compare_exchange_weak(state, next, std::memory_order_acq_rel, std::memory_order_acquire))
+            return true;
+    }
+    return false;
+}
+
+bool TryAcquireWriteState(std::atomic_ref<unsigned> stateRef, bool clearWaiter) {
+    unsigned state = stateRef.load(std::memory_order_acquire);
+    while ((state & writeEntered) == 0U) {
+        const unsigned next = (state | writeEntered) & (clearWaiter ? ~gate1WaiterBit : ~0U);
+        if (stateRef.compare_exchange_weak(state, next, std::memory_order_acq_rel, std::memory_order_acquire))
+            return true;
+    }
+    return false;
+}
 
 GuestSharedMutex* Checked(GuestSharedMutex* self) {
     if (reinterpret_cast<std::uintptr_t>(self) % alignof(GuestSharedMutex) != 0 ||
@@ -70,39 +92,66 @@ void APS5_VABI _ZNSt3__119__shared_mutex_baseC1Ev_nid_postfix(void* selfAddress)
     self->gate1 = nullptr;
     self->gate2 = nullptr;
     self->state = 0;
+    self->padding = 0;
 }
 
 void APS5_VABI _ZNSt3__119__shared_mutex_base4lockEv_nid_postfix(void* selfAddress) {
     auto* self = Checked(static_cast<GuestSharedMutex*>(selfAddress));
+    std::atomic_ref<unsigned> stateRef(self->state);
+    unsigned expected = 0U;
+    if (stateRef.compare_exchange_strong(expected, writeEntered, std::memory_order_acquire, std::memory_order_relaxed))
+        return;
     Guard guard(self);
-    while (self->state & writeEntered) guard.Wait(&self->gate1);
-    self->state |= writeEntered;
-    while (self->state & readerMask) guard.Wait(&self->gate2);
+    if (!TryAcquireWriteState(stateRef, false)) {
+        ++self->padding;
+        stateRef.fetch_or(gate1WaiterBit, std::memory_order_acq_rel);
+        while (!TryAcquireWriteState(stateRef, self->padding == 1U)) guard.Wait(&self->gate1);
+        --self->padding;
+    }
+    while ((stateRef.load(std::memory_order_acquire) & readerMask) != 0U) guard.Wait(&self->gate2);
 }
 
 void APS5_VABI _ZNSt3__119__shared_mutex_base6unlockEv_nid_postfix(void* selfAddress) {
     auto* self = Checked(static_cast<GuestSharedMutex*>(selfAddress));
+    std::atomic_ref<unsigned> stateRef(self->state);
+    unsigned expected = writeEntered;
+    if (stateRef.compare_exchange_strong(expected, 0U, std::memory_order_release, std::memory_order_relaxed))
+        return;
     Guard guard(self);
-    self->state = 0;
+    stateRef.fetch_and(~writeEntered, std::memory_order_acq_rel);
     _ZNSt3__118condition_variable10notify_allEv_nid_postfix(&self->gate1);
 }
 
 void APS5_VABI _ZNSt3__119__shared_mutex_base11lock_sharedEv_nid_postfix(void* selfAddress) {
     auto* self = Checked(static_cast<GuestSharedMutex*>(selfAddress));
+    std::atomic_ref<unsigned> stateRef(self->state);
+    unsigned state = stateRef.load(std::memory_order_acquire);
+    while ((state & (writeEntered | gate1WaiterBit)) == 0U && (state & readerMask) < readerMask) {
+        if (stateRef.compare_exchange_weak(state, state + 1U, std::memory_order_acquire, std::memory_order_acquire))
+            return;
+    }
     Guard guard(self);
-    while ((self->state & writeEntered) || (self->state & readerMask) == readerMask)
-        guard.Wait(&self->gate1);
-    self->state = (self->state & writeEntered) | ((self->state & readerMask) + 1);
+    if (TryAcquireSharedState(stateRef, false)) return;
+    ++self->padding;
+    stateRef.fetch_or(gate1WaiterBit, std::memory_order_acq_rel);
+    while (!TryAcquireSharedState(stateRef, self->padding == 1U)) guard.Wait(&self->gate1);
+    --self->padding;
 }
 
 void APS5_VABI _ZNSt3__119__shared_mutex_base13unlock_sharedEv_nid_postfix(void* selfAddress) {
     auto* self = Checked(static_cast<GuestSharedMutex*>(selfAddress));
+    std::atomic_ref<unsigned> stateRef(self->state);
+    unsigned state = stateRef.load(std::memory_order_acquire);
+    while ((state & (writeEntered | gate1WaiterBit)) == 0U && (state & readerMask) > 0U && (state & readerMask) < readerMask) {
+        if (stateRef.compare_exchange_weak(state, state - 1U, std::memory_order_release, std::memory_order_acquire))
+            return;
+    }
     Guard guard(self);
-    const unsigned readers = (self->state & readerMask) - 1;
-    self->state = (self->state & writeEntered) | readers;
-    if (self->state & writeEntered) {
-        if (readers == 0) _ZNSt3__118condition_variable10notify_oneEv_nid_postfix(&self->gate2);
-    } else if (readers == readerMask - 1) {
+    const unsigned prev = stateRef.fetch_sub(1U, std::memory_order_acq_rel);
+    const unsigned readers = (prev & readerMask) - 1U;
+    if ((prev & writeEntered) != 0U) {
+        if (readers == 0U) _ZNSt3__118condition_variable10notify_oneEv_nid_postfix(&self->gate2);
+    } else if (readers == readerMask - 1U) {
         _ZNSt3__118condition_variable10notify_oneEv_nid_postfix(&self->gate1);
     }
 }

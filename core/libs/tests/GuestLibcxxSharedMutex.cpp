@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <stdexcept>
 #include <thread>
+#include <vector>
 
 namespace {
 
@@ -43,6 +44,114 @@ bool GateReady(GuestSharedMutex* self, PthreadCond GuestSharedMutex::* gate) {
     const bool ready = (self->*gate) != nullptr;
     _ZNSt3__15mutex6unlockEv_nid_postfix(&self->mutex);
     return ready;
+}
+
+void CheckFastPathsLeaveSyncPrimitivesNull() {
+    GuestSharedMutex fast{};
+    _ZNSt3__119__shared_mutex_baseC1Ev_nid_postfix(&fast);
+    for (int i = 0; i < 64; ++i) {
+        _ZNSt3__119__shared_mutex_base11lock_sharedEv_nid_postfix(&fast);
+        Require(fast.state == 1U, "uncontended lock_shared state mismatch");
+        _ZNSt3__119__shared_mutex_base13unlock_sharedEv_nid_postfix(&fast);
+        Require(fast.state == 0U, "uncontended unlock_shared did not clear state");
+
+        _ZNSt3__119__shared_mutex_base4lockEv_nid_postfix(&fast);
+        Require(fast.state == 0x80000000U, "uncontended lock state mismatch");
+        _ZNSt3__119__shared_mutex_base6unlockEv_nid_postfix(&fast);
+        Require(fast.state == 0U, "uncontended unlock did not clear state");
+    }
+    Require(fast.mutex == nullptr && fast.gate1 == nullptr && fast.gate2 == nullptr && fast.padding == 0U,
+            "uncontended fast paths initialized fallback synchronization objects");
+}
+
+void CheckConcurrentStressExclusion() {
+    GuestSharedMutex shared{};
+    _ZNSt3__119__shared_mutex_baseC1Ev_nid_postfix(&shared);
+    std::atomic<int> activeReaders{0};
+    std::atomic<int> activeWriters{0};
+    std::atomic<int> violations{0};
+    std::atomic<std::uint64_t> protectedValue{0};
+
+    std::vector<std::thread> threads;
+    for (int r = 0; r < 4; ++r) {
+        threads.emplace_back([&] {
+            std::uint64_t lastSeen = 0;
+            for (int iter = 0; iter < 4000; ++iter) {
+                _ZNSt3__119__shared_mutex_base11lock_sharedEv_nid_postfix(&shared);
+                activeReaders.fetch_add(1, std::memory_order_acq_rel);
+                if (activeWriters.load(std::memory_order_acquire) != 0) violations.fetch_add(1);
+                const std::uint64_t v = protectedValue.load(std::memory_order_relaxed);
+                if (v < lastSeen) violations.fetch_add(1);
+                lastSeen = v;
+                activeReaders.fetch_sub(1, std::memory_order_acq_rel);
+                _ZNSt3__119__shared_mutex_base13unlock_sharedEv_nid_postfix(&shared);
+            }
+        });
+    }
+    for (int w = 0; w < 2; ++w) {
+        threads.emplace_back([&] {
+            for (int iter = 0; iter < 1500; ++iter) {
+                _ZNSt3__119__shared_mutex_base4lockEv_nid_postfix(&shared);
+                if (activeWriters.fetch_add(1, std::memory_order_acq_rel) != 0 ||
+                    activeReaders.load(std::memory_order_acquire) != 0)
+                    violations.fetch_add(1);
+                protectedValue.store(protectedValue.load(std::memory_order_relaxed) + 1U, std::memory_order_relaxed);
+                activeWriters.fetch_sub(1, std::memory_order_acq_rel);
+                _ZNSt3__119__shared_mutex_base6unlockEv_nid_postfix(&shared);
+            }
+        });
+    }
+    for (auto& t : threads) t.join();
+    Require(violations.load() == 0, "concurrent shared_mutex stress observed mutual exclusion violation");
+    Require(protectedValue.load() == 3000U, "concurrent writers lost updates under shared_mutex");
+    Require(shared.state == 0U && shared.padding == 0U, "shared_mutex left non-zero state after stress");
+    if (shared.gate1 != nullptr) _ZNSt3__118condition_variableD1Ev_nid_postfix(&shared.gate1);
+    if (shared.gate2 != nullptr) _ZNSt3__118condition_variableD1Ev_nid_postfix(&shared.gate2);
+    if (shared.mutex != nullptr) _ZNSt3__15mutexD1Ev_nid_postfix(&shared.mutex);
+}
+
+void CheckMultipleGate1WaitersDrain() {
+    GuestSharedMutex shared{};
+    _ZNSt3__119__shared_mutex_baseC1Ev_nid_postfix(&shared);
+    Require(pthread_mutex_init_nid_postfix(&shared.mutex, nullptr) == 0, "pthread mutex init failed for multi-waiter test");
+    _ZNSt3__119__shared_mutex_base4lockEv_nid_postfix(&shared);
+
+    std::atomic<int> passed{0};
+    std::vector<std::thread> waiters;
+    for (int i = 0; i < 2; ++i) {
+        waiters.emplace_back([&] {
+            _ZNSt3__119__shared_mutex_base4lockEv_nid_postfix(&shared);
+            passed.fetch_add(1, std::memory_order_relaxed);
+            _ZNSt3__119__shared_mutex_base6unlockEv_nid_postfix(&shared);
+        });
+        waiters.emplace_back([&] {
+            _ZNSt3__119__shared_mutex_base11lock_sharedEv_nid_postfix(&shared);
+            passed.fetch_add(1, std::memory_order_relaxed);
+            _ZNSt3__119__shared_mutex_base13unlock_sharedEv_nid_postfix(&shared);
+        });
+    }
+    WaitUntil([&] {
+        _ZNSt3__15mutex4lockEv_nid_postfix(&shared.mutex);
+        const bool allWaiting = shared.padding == 4U && (shared.state & (1U << 30)) != 0U;
+        _ZNSt3__15mutex6unlockEv_nid_postfix(&shared.mutex);
+        return allWaiting;
+    }, "gate1 waiters did not register");
+
+    _ZNSt3__119__shared_mutex_base6unlockEv_nid_postfix(&shared);
+    for (auto& w : waiters) w.join();
+    Require(passed.load() == 4, "not all gate1 waiters completed");
+    Require(ReadState(&shared) == 0U && shared.padding == 0U, "gate1WaiterBit or waiter count did not drain to zero");
+
+    _ZNSt3__119__shared_mutex_base11lock_sharedEv_nid_postfix(&shared);
+    Require(shared.state == 1U, "fast-path lock_shared failed after gate1 drain");
+    _ZNSt3__119__shared_mutex_base13unlock_sharedEv_nid_postfix(&shared);
+    _ZNSt3__119__shared_mutex_base4lockEv_nid_postfix(&shared);
+    Require(shared.state == 0x80000000U, "fast-path lock failed after gate1 drain");
+    _ZNSt3__119__shared_mutex_base6unlockEv_nid_postfix(&shared);
+
+    _ZNSt3__118condition_variableD1Ev_nid_postfix(&shared.gate1);
+    if (shared.gate2 != nullptr) _ZNSt3__118condition_variableD1Ev_nid_postfix(&shared.gate2);
+    _ZNSt3__15mutexD1Ev_nid_postfix(&shared.mutex);
 }
 
 }
@@ -113,5 +222,8 @@ int main() {
         rejected = true;
     }
     Require(rejected, "invalid guest address was accepted");
+    CheckFastPathsLeaveSyncPrimitivesNull();
+    CheckConcurrentStressExclusion();
+    CheckMultipleGate1WaitersDrain();
     return 0;
 }
