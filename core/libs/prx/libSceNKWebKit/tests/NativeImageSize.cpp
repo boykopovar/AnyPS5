@@ -1,5 +1,6 @@
 #include "prx/libSceNKWebKit/include/NativeImageSizeExports.hpp"
 #include "prx/libcairo/include/Surface.hpp"
+#include <CairoBackend.h>
 #include <cstdio>
 #include <cstdlib>
 #include <stdexcept>
@@ -39,11 +40,17 @@ int main() {
     Image image{cairo_image_surface_create(0, 10, 10)};
     Image rectangle{cairo_surface_create_for_rectangle(image.ptr, 1, 2, 3, 4)};
     Require(cairo_surface_status(rectangle.ptr) == 0);
+    const auto rectangleSize = size(rectangle);
+    Require(rectangleSize.m_width == 0 && rectangleSize.m_height == 0);
+    cairo_surface_destroy(rectangle.ptr);
+    auto* recording = aps5_cairo_recording_surface_create(CAIRO_CONTENT_COLOR_ALPHA, nullptr);
+    Require(aps5_cairo_surface_status(recording) == CAIRO_STATUS_SUCCESS);
+    Image recordingImage{reinterpret_cast<CairoSurface*>(recording)};
     bool threw = false;
-    try { static_cast<void>(size(rectangle)); }
+    try { static_cast<void>(size(recordingImage)); }
     catch (const std::runtime_error&) { threw = true; }
     Require(threw);
-    cairo_surface_destroy(rectangle.ptr);
+    aps5_cairo_surface_destroy(recording);
     cairo_surface_destroy(image.ptr);
     const auto* invalid = reinterpret_cast<const Image*>(0x10);
     threw = false;
