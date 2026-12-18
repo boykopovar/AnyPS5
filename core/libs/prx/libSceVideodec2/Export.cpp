@@ -318,7 +318,7 @@ struct Decoder {
     std::map<std::int64_t, Picture> inputs;
     std::int64_t nextKey = 0;
     std::deque<FramePointer> ready;
-    FramePointer spareFrame;
+    std::vector<FramePointer> spareFrames;
     PacketPointer packet;
     std::vector<std::uint8_t> auBuffer;
     std::vector<std::uint8_t> parameterSets;
@@ -508,23 +508,29 @@ bool StartsAvcIdr(std::span<const std::uint8_t> unit) {
     return false;
 }
 
+void RecycleFrame(Decoder& decoder, FramePointer frame) {
+    if (!frame || decoder.spareFrames.size() >= 4) return;
+    av_frame_unref(frame.get());
+    decoder.spareFrames.push_back(std::move(frame));
+}
+
 void Receive(Decoder& decoder) {
     for (;;) {
         FramePointer frame;
-        if (decoder.spareFrame) {
-            frame = std::move(decoder.spareFrame);
+        if (!decoder.spareFrames.empty()) {
+            frame = std::move(decoder.spareFrames.back());
+            decoder.spareFrames.pop_back();
         } else {
             frame.reset(av_frame_alloc());
             if (!frame) throw std::runtime_error("Videodec2: cannot allocate frame");
         }
         const int result = avcodec_receive_frame(decoder.context, frame.get());
         if (result == AVERROR(EAGAIN) || result == AVERROR_EOF) {
-            decoder.spareFrame = std::move(frame);
+            RecycleFrame(decoder, std::move(frame));
             return;
         }
         if (result < 0 || frame->decode_error_flags != 0) {
-            av_frame_unref(frame.get());
-            decoder.spareFrame = std::move(frame);
+            RecycleFrame(decoder, std::move(frame));
             throw std::runtime_error("Videodec2: frame decoding failed");
         }
         decoder.ready.push_back(std::move(frame));
@@ -670,10 +676,7 @@ void EmitDecoded(std::uint64_t handle, Decoder& decoder, FrameBuffer* frame, Fra
     if (decoder.context->profile > 0) decoder.profile = static_cast<std::uint32_t>(decoder.context->profile) & 0xffu;
     if (decoder.context->level > 0) decoder.level = static_cast<std::uint32_t>(decoder.context->level);
     if (!WriteNv12(decoder, *picture, static_cast<std::uint8_t*>(localFrame->frameBuffer), localFrame->frameBufferSize)) throw std::runtime_error("Videodec2: NV12 conversion failed");
-    if (!decoder.spareFrame) {
-        av_frame_unref(picture.get());
-        decoder.spareFrame = std::move(picture);
-    }
+    RecycleFrame(decoder, std::move(picture));
     timestamps.bitDepthMinus8 = decoder.sampleBytes == 2 ? 2 : 0;
     const auto pitch = PitchBytes(decoder.width, decoder.sampleBytes);
     localFrame->isAccepted = true;
