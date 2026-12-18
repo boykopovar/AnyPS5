@@ -71,8 +71,8 @@ std::uint64_t FrameMillis(const AVFormatContext& format, const AVFrame& frame, A
     if (timestamp == AV_NOPTS_VALUE) timestamp = frame.pts;
     if (timestamp == AV_NOPTS_VALUE) timestamp = frame.pkt_dts;
     if (timestamp == AV_NOPTS_VALUE || timeBase.num <= 0 || timeBase.den <= 0) return 0;
-    const auto origin = av_rescale_q(SourceStart(format), AVRational{1, AV_TIME_BASE}, timeBase);
-    return ToMillis(av_sat_sub64(timestamp, origin), timeBase);
+    const auto micros = av_rescale_q(timestamp, timeBase, AVRational{1, AV_TIME_BASE});
+    return ToMillis(av_sat_sub64(micros, SourceStart(format)), AVRational{1, AV_TIME_BASE});
 }
 
 bool IsStreamSupported(const AVStream& stream) {

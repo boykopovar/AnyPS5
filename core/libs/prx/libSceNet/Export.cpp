@@ -61,6 +61,7 @@
 #include "prx/libkernel/Pthread/include/Mutex.hpp"
 #include "prx/libkernel/Pthread/include/Cond.hpp"
 #include "src/ResolverTestHooks.hpp"
+#include "common/DnsOverride.hpp"
 #include <unordered_map>
 
 // Guest socket descriptors retain PS5 semantics while their transport is backed by host sockets.
@@ -635,7 +636,6 @@ struct Resolver {
 };
 FlatSortedMap<int, Resolver> g_resolvers;
 FlatSortedMap<int, FlatSortedMap<int, std::uint64_t>> g_epoll_resolvers_reported;
-int g_next_sock = 32;
 int g_next_epoll = 0x4000;
 int g_next_pool = 1;
 constexpr int NET_RESOLVER_ID_FIRST = 1024;
@@ -1037,8 +1037,8 @@ auto native_transfer(const NativeSocketHandle& socket, int flags, bool send, TOp
         descriptor.fd = socket.value;
         descriptor.events = send ? POLLWRNORM : POLLRDNORM;
         const int ready = WSAPoll(&descriptor, 1, milliseconds);
-        KernelReapRaisedDeliveries_nid_no_patch();
         if (ready < 0) return transferred > 0 ? static_cast<Result>(transferred) : static_cast<Result>(-1);
+        if (ready == 0) KernelReapRaisedDeliveries_nid_no_patch();
     }
 #else
     static_cast<void>(socket);
@@ -2165,6 +2165,8 @@ int APS5_VABI sceNetConnect(int s, const void* addr, uint32_t addrlen) {
         if (timedBegan) {
             if (const auto hook = g_connectStartForTests.load()) hook(s);
         }
+#else
+        if (const auto hook = g_connectStartForTests.load()) hook(s);
 #endif
         const int error = connect_within(socket.native->value, reinterpret_cast<const sockaddr*>(&native), native_length, connectTimeout);
 #ifdef __linux__
@@ -2185,6 +2187,10 @@ int APS5_VABI sceNetConnect(int s, const void* addr, uint32_t addrlen) {
 #ifdef __linux__
     const bool began = socket.type == NET_SOCK_STREAM && begin_connect(s, socket);
     if (began) {
+        if (const auto hook = g_connectStartForTests.load()) hook(s);
+    }
+#else
+    if (socket.type == NET_SOCK_STREAM) {
         if (const auto hook = g_connectStartForTests.load()) hook(s);
     }
 #endif
@@ -3674,7 +3680,6 @@ int APS5_VABI sceNetEpollWait(int eid, NetEpollEvent* events, int maxevents, int
         }
 #ifdef _WIN32
         const int ready_count = WSAPoll(descriptors.data(), static_cast<ULONG>(descriptors.size()), wait_ms);
-        KernelReapRaisedDeliveries_nid_no_patch();
         for (std::size_t index = 0; index < descriptors.size(); ++index)
             if (!watches[index].kernelOwner)
                 descriptors[index].revents = closed_stream_events(watches[index].socket, descriptors[index].revents, descriptors[index].events);
@@ -3717,6 +3722,9 @@ int APS5_VABI sceNetEpollWait(int eid, NetEpollEvent* events, int maxevents, int
             }
         }
         if (timeout == 0) return 0;
+#ifdef _WIN32
+        KernelReapRaisedDeliveries_nid_no_patch();
+#endif
     }
 }
 
@@ -3899,6 +3907,19 @@ int lookup_host(int rid, const char* hostname, const char* func, int family, std
         if (!lookup(guestHostname.c_str(), family, addresses) || addresses.empty()) {
             set_errno(NET_ENOENT);
             log_soft(func, "host DNS lookup failed");
+            return end_lookup(rid, generation, NET_ERROR_RESOLVER_ENODNS);
+        }
+        return end_lookup(rid, generation, 0);
+    }
+    DnsOverride::Address overridden{};
+    if (DnsOverride::LookupOverride(guestHostname.c_str(), overridden)) {
+        if (family == AF_INET) {
+            std::array<std::uint8_t, 16> address{};
+            std::memcpy(address.data(), overridden.data(), overridden.size());
+            if (std::find(addresses.begin(), addresses.end(), address) == addresses.end()) addresses.push_back(address);
+        }
+        if (addresses.empty()) {
+            set_errno(NET_ENOENT);
             return end_lookup(rid, generation, NET_ERROR_RESOLVER_ENODNS);
         }
         return end_lookup(rid, generation, 0);

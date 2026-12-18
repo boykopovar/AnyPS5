@@ -498,7 +498,7 @@ def tally(entries, keys, count):
     for entry in entries:
         key = json.dumps([entry.get(name) for name in keys])
         value = entry.get(count)
-        totals[key] = totals.get(key, 0) + (value if isinstance(value, int) else 0)
+        totals[key] = totals.get(key, 0) + (value if isinstance(value, int) and not isinstance(value, bool) else 0)
     return totals
 
 

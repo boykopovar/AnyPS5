@@ -23,8 +23,8 @@ def node(number=7, base=MAIN, same=True, labels=(), merge=True):
     return data
 
 
-def page(nodes, more=False, cursor=None):
-    return {"data": {"repository": {"defaultBranchRef": {"target": {"oid": MAIN, "tree": {"oid": "t9"}}},
+def page(nodes, more=False, cursor=None, head=MAIN):
+    return {"data": {"repository": {"ref": {"target": {"oid": head, "tree": {"oid": "t9"}}},
                                     "pullRequests": {"pageInfo": {"hasNextPage": more, "endCursor": cursor}, "nodes": nodes}}}}
 
 
@@ -275,12 +275,31 @@ class MainTests(unittest.TestCase):
         self.assertEqual([pr["number"] for pr in prs], [1, 2])
         self.assertEqual(head, MAIN)
 
+    def test_base_flag_queries_and_comments_against_anykyty(self):
+        seen = []
+        anykyty_head = "k" * 40
+        api = Api([node(base=anykyty_head)])
+        api.pages = [page([node(base=anykyty_head)], head=anykyty_head)]
+
+        def capture(*args):
+            if args[:2] == ("api", "graphql") and "pullRequests" in args[3]:
+                seen.append(args)
+            return api(*args)
+
+        code, _, _ = self.run_main(capture, ["--base", "AnyKyty"])
+        self.assertEqual(code, 0)
+        self.assertIn("ref(qualifiedName: $baseRef)", seen[0][3])
+        self.assertIn("baseRef=refs/heads/AnyKyty", seen[0])
+        self.assertIn("baseRefName: $base", seen[0][3])
+        self.assertIn("base=AnyKyty", seen[0])
+        self.assertIn("not change `AnyKyty`", api.calls[1][-1])
+
     def test_main_change_restarts_listing_before_writing(self):
         api = Api([])
         api.pages = [page([node()], True, "next"), page([node(number=8)]),
                      page([node(number=9, base=OLD)], True, "next"), page([node(number=10, base=OLD)])]
         for data in api.pages[1:]:
-            data["data"]["repository"]["defaultBranchRef"]["target"]["oid"] = OLD
+            data["data"]["repository"]["ref"]["target"]["oid"] = OLD
         queries = []
 
         def fake(*args):
@@ -302,7 +321,7 @@ class MainTests(unittest.TestCase):
         api.pages = [page([node()], True, "next"), page([node(number=8)]),
                      page([node(number=9)], True, "next"), page([node(number=10)])]
         for index in (1, 3):
-            api.pages[index]["data"]["repository"]["defaultBranchRef"]["target"]["oid"] = OLD
+            api.pages[index]["data"]["repository"]["ref"]["target"]["oid"] = OLD
         code, out, err = self.run_main(api)
         self.assertEqual(code, 2)
         self.assertEqual(api.pages, [])
@@ -335,7 +354,7 @@ class PaginationTests(unittest.TestCase):
                 api = Api([])
                 second = page([node(number=7 if repeated else 8)])
                 if not repeated:
-                    second["data"]["repository"]["defaultBranchRef"]["target"]["oid"] = OLD
+                    second["data"]["repository"]["ref"]["target"]["oid"] = OLD
                 api.pages = [page([node()], more=True, cursor="next"), second]
                 expected = "appeared more than once" if repeated else "main changed"
                 with patch.object(pr_unchanged.pr_labels, "gh", api), self.assertRaisesRegex(ValueError, expected):
@@ -360,6 +379,8 @@ class CommentTextTests(unittest.TestCase):
         self.assertTrue(text.startswith(pr_unchanged.MARKER))
         self.assertIn('at ' + 'a' * 10, text)
         self.assertIn('Nothing is closed automatically', text)
+        anykyty = pr_unchanged.comment(base, "AnyKyty")
+        self.assertIn("not change `AnyKyty`", anykyty)
 
 
 if __name__ == "__main__":
