@@ -126,6 +126,29 @@ void testRegistrationRejections() {
         const auto top = std::numeric_limits<std::uintptr_t>::max() & ~static_cast<std::uintptr_t>(blockBytes - 1u);
         sceAgcSetAmmSemaphoreMemory(reinterpret_cast<void*>(top), memoryBytes);
     });
+    if (GuestArena::GuestArenaAvailable_nid_postfix()) {
+        constexpr std::size_t kArenaBytes = 0x10000;
+        void* const readOnly = GuestArena::GuestArenaAllocate_nid_postfix(kArenaBytes, kArenaBytes);
+        check(readOnly != nullptr, "allocating read-only registration memory failed");
+#ifdef _WIN32
+        const HANDLE section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_EXECUTE_READWRITE, 0, kArenaBytes, nullptr);
+        check(section != nullptr, "creating read-only registration section failed");
+        GuestArena::GuestArenaMap_nid_postfix(readOnly, kArenaBytes, section, 0, PAGE_READWRITE);
+        CloseHandle(section);
+#else
+        GuestArena::GuestArenaCommit_nid_postfix(readOnly, kArenaBytes, 0x04, kArenaBytes);
+#endif
+        std::memset(readOnly, 0x5a, kArenaBytes);
+        GuestArena::GuestArenaSetProtection_nid_postfix(reinterpret_cast<std::uintptr_t>(readOnly), kArenaBytes, 0x02);
+        errno = 71;
+        expectFailure([&] { sceAgcSetAmmSemaphoreMemory(readOnly, blockBytes); });
+        expectFailure([&] { sceAgcSetSemaphoreMemory(readOnly, blockBytes); });
+        check(static_cast<const std::uint8_t*>(readOnly)[0] == 0x5a, "an unwritable registration changed memory");
+        check(errno == 71, "an unwritable registration mutated errno");
+        GuestArena::GuestArenaSetProtection_nid_postfix(reinterpret_cast<std::uintptr_t>(readOnly), kArenaBytes, 0x04);
+        GuestArena::GuestArenaReset_nid_postfix(readOnly, kArenaBytes);
+        GuestArena::GuestArenaRelease_nid_postfix(readOnly, kArenaBytes);
+    }
     checkUnchanged(before, "a rejected registration changed memory");
     testUnregistered();
 }
