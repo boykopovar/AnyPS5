@@ -48,6 +48,7 @@ using NKWebKit::WtfAbi::StringBuilder;
 using NKWebKit::WtfAbi::StringImpl;
 
 constexpr unsigned MaxFrameIdLength = 0x10000000U;
+constexpr std::size_t CopyChunkUnits = 4096U;
 constexpr unsigned Is8BitFlag = 4U;
 
 struct LocalStringBuilder {
@@ -67,6 +68,26 @@ FrontendRouter* CheckedRouter(PageFrontendDispatcher* self) {
     return dispatcher.frontendRouter;
 }
 
+template<class Unit>
+std::vector<Unit> ReadGuestUnits(const void* data, unsigned length) {
+    if (length > std::numeric_limits<std::size_t>::max() / sizeof(Unit))
+        throw std::length_error("WTF::String byte length overflow");
+    const auto* source = static_cast<const Unit*>(data);
+    std::vector<Unit> units;
+    Unit chunk[CopyChunkUnits];
+    std::size_t done = 0;
+    const std::size_t total = length;
+    while (done < total) {
+        const std::size_t remaining = total - done;
+        const std::size_t count = remaining < CopyChunkUnits ? remaining : CopyChunkUnits;
+        if (!GuestCopyIn_nid_no_patch(chunk, source + done, count * sizeof(Unit)))
+            throw std::invalid_argument("unreadable WTF::String characters");
+        units.insert(units.end(), chunk, chunk + count);
+        done += count;
+    }
+    return units;
+}
+
 String CopyGuestString(const String* source) {
     if (!source) throw std::invalid_argument("null WTF::String");
     StringImpl* rawImpl = nullptr;
@@ -80,16 +101,10 @@ String CopyGuestString(const String* source) {
     if (!impl.data) throw std::invalid_argument("invalid WTF::String storage");
     if (impl.length > MaxFrameIdLength) throw std::length_error("WTF::String length exceeds JSON limit");
     if (impl.hashAndFlags & Is8BitFlag) {
-        std::vector<unsigned char> characters(impl.length);
-        if (!GuestCopyIn_nid_no_patch(characters.data(), impl.data, characters.size()))
-            throw std::invalid_argument("unreadable WTF::String characters");
+        const auto characters = ReadGuestUnits<unsigned char>(impl.data, impl.length);
         return _ZN3WTF10StringImpl6createEPKhj(characters.data(), impl.length);
     }
-    if (impl.length > std::numeric_limits<std::size_t>::max() / sizeof(char16_t))
-        throw std::length_error("WTF::String byte length overflow");
-    std::vector<char16_t> characters(impl.length);
-    if (!GuestCopyIn_nid_no_patch(characters.data(), impl.data, static_cast<std::size_t>(impl.length) * sizeof(char16_t)))
-        throw std::invalid_argument("unreadable WTF::String characters");
+    const auto characters = ReadGuestUnits<char16_t>(impl.data, impl.length);
     return _ZN3WTF10StringImpl6createEPKDsj(characters.data(), impl.length);
 }
 

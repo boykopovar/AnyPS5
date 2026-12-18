@@ -76,6 +76,7 @@
  * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
 
+#include "prx/libc/include/General.hpp"
 #include "prx/libSceNKWebKit/include/InspectorFrontendRouterExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
 
@@ -83,6 +84,7 @@
 #include <cstddef>
 #include <limits>
 #include <stdexcept>
+#include <vector>
 
 namespace {
 
@@ -94,7 +96,13 @@ using NKWebKit::WtfAbi::String;
 
 constexpr unsigned InlineCapacity = 2;
 constexpr unsigned MinimumCapacity = 16;
+constexpr std::size_t ValidationChunkEntries = 256U;
 constexpr std::size_t MaximumCapacity = std::numeric_limits<unsigned>::max() / sizeof(FrontendChannel*);
+
+struct SendTarget {
+    FrontendChannel* channel;
+    void* sendMessage;
+};
 
 FrontendRouter& Checked(FrontendRouter* self) {
     if (!self) throw std::invalid_argument("null Inspector::FrontendRouter");
@@ -159,6 +167,40 @@ void RemoveFirst(FrontendRouter& router, const FrontendChannel* connection) {
 
 void CheckChannels(const FrontendRouter& router) {
     for (unsigned i = 0; i < router.size; ++i) CheckedConnection(router.buffer[i]);
+}
+
+std::vector<SendTarget> CopySendTargets(const FrontendRouter* self) {
+    if (!self) throw std::invalid_argument("null Inspector::FrontendRouter");
+    FrontendRouter router{};
+    if (!GuestCopyIn_nid_no_patch(&router, self, sizeof(router)))
+        throw std::invalid_argument("unreadable Inspector::FrontendRouter");
+    if (!router.size) return {};
+    if (!router.buffer) throw std::invalid_argument("null Inspector::FrontendRouter buffer");
+    std::vector<SendTarget> targets;
+    FrontendChannel* chunk[ValidationChunkEntries];
+    std::size_t done = 0;
+    const std::size_t total = router.size;
+    while (done < total) {
+        const std::size_t remaining = total - done;
+        const std::size_t count = remaining < ValidationChunkEntries ? remaining : ValidationChunkEntries;
+        if (!GuestCopyIn_nid_no_patch(chunk, router.buffer + done, count * sizeof(FrontendChannel*)))
+            throw std::invalid_argument("unreadable Inspector::FrontendRouter buffer");
+        for (std::size_t i = 0; i < count; ++i) {
+            FrontendChannel* channel = chunk[i];
+            if (!channel) throw std::invalid_argument("null Inspector::FrontendChannel");
+            FrontendChannel channelHeader{};
+            if (!GuestCopyIn_nid_no_patch(&channelHeader, channel, sizeof(channelHeader)))
+                throw std::invalid_argument("unreadable Inspector::FrontendChannel");
+            if (!channelHeader.vtable) throw std::invalid_argument("null Inspector::FrontendChannel vtable");
+            void* sendMessage = nullptr;
+            if (!GuestCopyIn_nid_no_patch(&sendMessage, channelHeader.vtable + 3, sizeof(sendMessage)))
+                throw std::invalid_argument("unreadable Inspector::FrontendChannel vtable");
+            if (!sendMessage) throw std::invalid_argument("null Inspector::FrontendChannel sendMessage");
+            targets.push_back(SendTarget{channel, sendMessage});
+        }
+        done += count;
+    }
+    return targets;
 }
 
 void Clear(FrontendRouter& router) {
@@ -266,12 +308,10 @@ bool APS5_VABI _ZNK9Inspector14FrontendRouter17hasRemoteFrontendEv(const Fronten
 }
 
 void APS5_VABI _ZNK9Inspector14FrontendRouter9sendEventERKN3WTF6StringE(const FrontendRouter* self, const String* message) {
-    const FrontendRouter& router = Checked(self);
-    CheckChannels(router);
-    FrontendChannel* const* buffer = router.buffer;
-    const unsigned size = router.size;
-    for (unsigned i = 0; i < size; ++i)
-        SendMessageToFrontend(CheckedConnection(buffer[i]), message);
+    using Function = void (APS5_VABI*)(FrontendChannel*, const String*);
+    const auto targets = CopySendTargets(self);
+    for (const SendTarget& target : targets)
+        reinterpret_cast<Function>(target.sendMessage)(target.channel, message);
 }
 
 void APS5_VABI _ZNK9Inspector14FrontendRouter12sendResponseERKN3WTF6StringE(const FrontendRouter* self, const String* message) {

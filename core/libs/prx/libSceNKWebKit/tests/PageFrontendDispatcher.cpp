@@ -214,6 +214,19 @@ void TestFrameEvents(PageFrontendDispatcher& dispatcher) {
     ClearCaptured();
     _ZN9Inspector22PageFrontendDispatcher19frameStoppedLoadingERKN3WTF6StringE(&dispatcher, &lone);
     RequireSingle16Bit(std::u16string(u"{\"method\":\"Page.frameStoppedLoading\",\"params\":{\"frameId\":\"x\\ud800y\"}}"));
+
+    const std::string longAscii(5000, 'a');
+    const String longAsciiString = MakeAsciiString(longAscii.c_str());
+    ClearCaptured();
+    _ZN9Inspector22PageFrontendDispatcher13frameDetachedERKN3WTF6StringE(&dispatcher, &longAsciiString);
+    RequireSingle8Bit(("{\"method\":\"Page.frameDetached\",\"params\":{\"frameId\":\"" + longAscii + "\"}}").c_str());
+
+    std::u16string longUtf16(5000, u'b');
+    longUtf16[4500] = 0x00E9;
+    const String longUtf16String = MakeUtf16String(longUtf16.data(), static_cast<unsigned>(longUtf16.size()));
+    ClearCaptured();
+    _ZN9Inspector22PageFrontendDispatcher19frameStartedLoadingERKN3WTF6StringE(&dispatcher, &longUtf16String);
+    RequireSingle16Bit(u"{\"method\":\"Page.frameStartedLoading\",\"params\":{\"frameId\":\"" + longUtf16 + u"\"}}");
 }
 
 void TestScheduledNavigation(PageFrontendDispatcher& dispatcher) {
@@ -290,6 +303,57 @@ void TestErrors() {
     hugeString.impl = &hugeImpl;
     RequireThrows([&] { _ZN9Inspector22PageFrontendDispatcher13frameDetachedERKN3WTF6StringE(&dispatcher, &hugeString); });
     hugeString.impl = nullptr;
+
+    auto* const unmappedData = reinterpret_cast<const void*>(std::uintptr_t{0x10});
+    StringImpl unreadable8BitImpl{1U, 0x10000000U, unmappedData, 4U};
+    String unreadable8BitString;
+    unreadable8BitString.impl = &unreadable8BitImpl;
+    RequireThrows([&] { _ZN9Inspector22PageFrontendDispatcher13frameDetachedERKN3WTF6StringE(&dispatcher, &unreadable8BitString); });
+    unreadable8BitString.impl = nullptr;
+
+    StringImpl unreadable16BitImpl{1U, 0x10000000U, unmappedData, 0U};
+    String unreadable16BitString;
+    unreadable16BitString.impl = &unreadable16BitImpl;
+    RequireThrows([&] { _ZN9Inspector22PageFrontendDispatcher19frameStartedLoadingERKN3WTF6StringE(&dispatcher, &unreadable16BitString); });
+    unreadable16BitString.impl = nullptr;
+
+    PageFrontendDispatcher unmappedRouterDispatcher{reinterpret_cast<FrontendRouter*>(std::uintptr_t{0x10})};
+    RequireThrows([&] { _ZN9Inspector22PageFrontendDispatcher14loadEventFiredEd(&unmappedRouterDispatcher, 0.0); });
+
+    FrontendRouter nullBufferRouter{1U, nullptr, 1U, 1U, {nullptr, nullptr}};
+    PageFrontendDispatcher nullBufferDispatcher{&nullBufferRouter};
+    RequireThrows([&] { _ZN9Inspector22PageFrontendDispatcher14loadEventFiredEd(&nullBufferDispatcher, 0.0); });
+
+    FrontendRouter unmappedBufferRouter{1U, reinterpret_cast<FrontendChannel**>(std::uintptr_t{0x10}), 1U, 1U, {nullptr, nullptr}};
+    PageFrontendDispatcher unmappedBufferDispatcher{&unmappedBufferRouter};
+    RequireThrows([&] { _ZN9Inspector22PageFrontendDispatcher14loadEventFiredEd(&unmappedBufferDispatcher, 0.0); });
+
+    FakeChannel validChannel = MakeChannel(99);
+    FakeChannel unmappedVtableChannel{{reinterpret_cast<void* const*>(std::uintptr_t{0x10})}, 100, ConnectionType::Remote};
+    void* const nullSendVtable[] = {
+        nullptr,
+        nullptr,
+        reinterpret_cast<void*>(&FakeDestroyingDestructor),
+        reinterpret_cast<void*>(&FakeDeletingDestructor),
+        reinterpret_cast<void*>(&FakeConnectionType),
+        nullptr,
+    };
+    FakeChannel nullSendChannel{{&nullSendVtable[2]}, 101, ConnectionType::Remote};
+
+    FrontendRouterRef badChannelRouter = _ZN9Inspector14FrontendRouter6createEv();
+    _ZN9Inspector14FrontendRouter15connectFrontendERNS_15FrontendChannelE(badChannelRouter.ptr, &validChannel.base);
+    _ZN9Inspector14FrontendRouter15connectFrontendERNS_15FrontendChannelE(badChannelRouter.ptr, &unmappedVtableChannel.base);
+    PageFrontendDispatcher badChannelDispatcher{badChannelRouter.ptr};
+    ClearCaptured();
+    RequireThrows([&] { _ZN9Inspector22PageFrontendDispatcher14loadEventFiredEd(&badChannelDispatcher, 0.0); });
+    Require(capturedEvents.empty());
+
+    _ZN9Inspector14FrontendRouter18disconnectFrontendERNS_15FrontendChannelE(badChannelRouter.ptr, &unmappedVtableChannel.base);
+    _ZN9Inspector14FrontendRouter15connectFrontendERNS_15FrontendChannelE(badChannelRouter.ptr, &nullSendChannel.base);
+    ClearCaptured();
+    RequireThrows([&] { _ZN9Inspector22PageFrontendDispatcher14loadEventFiredEd(&badChannelDispatcher, 0.0); });
+    Require(capturedEvents.empty());
+    _ZN9Inspector14FrontendRouter22disconnectAllFrontendsEv(badChannelRouter.ptr);
 }
 
 }  // namespace
