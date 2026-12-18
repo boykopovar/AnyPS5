@@ -1148,7 +1148,7 @@ void APS5_VABI _ZNK6icu_6815Normalizer2Impl18decomposeAndAppendEPKDsS2_aRNS_13Un
     }
     native.decomposeAndAppend(text.Begin(), text.End(), doDecompose != 0, hostMiddle, bridge.Native(),
                               guestStatus.Native());
-    if (!WriteGuestString(safeMiddle, hostMiddle, __func__)) {
+    if (hostMiddle.isBogus() || !WriteGuestString(safeMiddle, hostMiddle, __func__)) {
         FailHostAllocation(guestStatus);
         return;
     }
@@ -1240,7 +1240,7 @@ void APS5_VABI _ZNK6icu_6815Normalizer2Impl16composeAndAppendEPKDsS2_aaRNS_13Uni
     }
     native.composeAndAppend(text.Begin(), text.End(), doCompose != 0, onlyContiguous != 0,
                             hostMiddle, bridge.Native(), guestStatus.Native());
-    if (!WriteGuestString(safeMiddle, hostMiddle, __func__)) {
+    if (hostMiddle.isBogus() || !WriteGuestString(safeMiddle, hostMiddle, __func__)) {
         FailHostAllocation(guestStatus);
         return;
     }
@@ -1296,7 +1296,7 @@ void APS5_VABI _ZNK6icu_6815Normalizer2Impl16makeFCDAndAppendEPKDsS2_aRNS_13Unic
     }
     native.makeFCDAndAppend(text.Begin(), text.End(), doMakeFCD != 0, hostMiddle, bridge.Native(),
                             guestStatus.Native());
-    if (!WriteGuestString(safeMiddle, hostMiddle, __func__)) {
+    if (hostMiddle.isBogus() || !WriteGuestString(safeMiddle, hostMiddle, __func__)) {
         FailHostAllocation(guestStatus);
         return;
     }
