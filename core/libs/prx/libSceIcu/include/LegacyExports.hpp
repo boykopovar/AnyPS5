@@ -88,7 +88,7 @@ int APS5_VABI _ZN6icu_689LocaleKey8fallbackEv_nid_postfix();
 int APS5_VABI sceIcuLegacyUnknown_0MTJN5cvZGI_nid_no_patch();
 int APS5_VABI sceIcuLegacyUnknown_0NEGEdzvNw4_nid_no_patch();
 int APS5_VABI _ZN6icu_6811ICU_Utility14skipWhitespaceERKNS_13UnicodeStringERia_nid_postfix();
-int APS5_VABI _ZNK6icu_6813UnicodeString14getChar32LimitEi_nid_postfix();
+std::int32_t APS5_VABI _ZNK6icu_6813UnicodeString14getChar32LimitEi_nid_postfix(const void* self, std::int32_t offset);
 int APS5_VABI ucnv_fromAlgorithmic_nid_postfix();
 int APS5_VABI _ZN6icu_6813BreakIterator19getAvailableLocalesEv_nid_postfix();
 int APS5_VABI sceIcuLegacyUnknown_0ZHUcvkrLyI_nid_no_patch();
