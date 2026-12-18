@@ -1353,6 +1353,16 @@ std::atomic<std::uint64_t>& guardedGeneration() {
     return generation;
 }
 
+std::atomic<std::uint64_t>& guardStateSerial() {
+    static std::atomic<std::uint64_t> serial{0};
+    return serial;
+}
+
+void holdOnHost(TargetUse& use, bool hostOnly) {
+    use.hostOnly.store(hostOnly, std::memory_order_release);
+    guardStateSerial().fetch_add(1, std::memory_order_acq_rel);
+}
+
 std::atomic<bool>& omitOwnersForTest() {
     static std::atomic<bool> omit{false};
     return omit;
@@ -1497,9 +1507,11 @@ void storeEarlierStorageResults(const ColorTarget& target) {
 }
 
 void claimOverlapping(std::uint64_t address, std::uint64_t bytes, const TargetUse* claimant) {
+    bool claimed = false;
     for (const auto& range : guarded()) {
-        if (!range.fmask && range.use.get() != claimant && address < range.address + range.bytes && range.address < address + bytes) range.use->claimed.store(true, std::memory_order_release);
+        if (!range.fmask && range.use.get() != claimant && address < range.address + range.bytes && range.address < address + bytes && !range.use->claimed.exchange(true, std::memory_order_acq_rel)) claimed = true;
     }
+    if (claimed) guardStateSerial().fetch_add(1, std::memory_order_acq_rel);
 }
 
 void stampUse(TargetUse& use, std::uint64_t address, std::uint64_t bytes) {
@@ -1507,10 +1519,12 @@ void stampUse(TargetUse& use, std::uint64_t address, std::uint64_t bytes) {
         claimsReleased().fetch_add(1, std::memory_order_seq_cst);
         use.claimed.store(false, std::memory_order_seq_cst);
     }
-    if (bytes == 0) return;
-    if (GuestMemory::Watched(address, static_cast<std::size_t>(bytes))) use.writes.store(GuestMemory::CollectWrites(address, static_cast<std::size_t>(bytes)), std::memory_order_release);
-    std::shared_lock lock(guardedMutex());
-    claimOverlapping(address, bytes, &use);
+    if (bytes != 0) {
+        if (GuestMemory::Watched(address, static_cast<std::size_t>(bytes))) use.writes.store(GuestMemory::CollectWrites(address, static_cast<std::size_t>(bytes)), std::memory_order_release);
+        std::shared_lock lock(guardedMutex());
+        claimOverlapping(address, bytes, &use);
+    }
+    guardStateSerial().fetch_add(1, std::memory_order_acq_rel);
 }
 
 void collectFmaskWrites(const ColorTarget& target) {
@@ -1592,7 +1606,7 @@ bool holdHostOnly(const MultisampleTarget& target) {
     {
         std::unique_lock lock(guardedMutex());
         if (!target.active->load(std::memory_order_acquire)) return false;
-        target.use->hostOnly.store(true, std::memory_order_release);
+        holdOnHost(*target.use, true);
     }
     collectFmaskWrites(target.target);
     stampUse(*target.use, target.target.address, guardedColorBytes(target.target));
@@ -1631,7 +1645,7 @@ MultisampleTarget* acquireExisting(const Context& context, const ColorTarget& re
                 anyGuarded().store(!guarded().empty(), std::memory_order_release);
             }
             target->Recreate(use);
-            target->use->hostOnly.store(true, std::memory_order_release);
+            holdOnHost(*target->use, true);
             guard(context, use, target->active, target->metadataValid, target->use, target);
             target->ApplyFastClear(use);
             return target.get();
@@ -1639,7 +1653,7 @@ MultisampleTarget* acquireExisting(const Context& context, const ColorTarget& re
         {
             std::unique_lock lock(guardedMutex());
             if (!target->active->load(std::memory_order_acquire)) continue;
-            target->use->hostOnly.store(true, std::memory_order_release);
+            holdOnHost(*target->use, true);
             if (use.eqaaFragments != 0 && use.fmaskAddress != target->target.fmaskAddress) {
                 std::erase_if(guarded(), [&](const auto& range) { return range.active == target->active && range.plane == fmaskPlane; });
                 guarded().push_back({context.device, use.fmaskAddress, fmaskBytes(use), use.samples, target->active, nullptr, target->use, false, fmaskPlane});
@@ -1735,7 +1749,7 @@ MultisampleTarget& createFilled(const Context& context, const GuestTextureResour
         target->Keep();
         targets().push_back(std::move(target));
         auto& created = *targets().back();
-        created.use->hostOnly.store(false, std::memory_order_release);
+        holdOnHost(*created.use, false);
         guard(context, use, created.active, created.metadataValid, created.use, created.shared_from_this());
         created.fromTexture = true;
         return created;
@@ -1772,7 +1786,7 @@ MultisampleTarget& createFilled(const Context& context, const GuestTextureResour
     target->Keep();
     targets().push_back(std::move(target));
     auto& created = *targets().back();
-    created.use->hostOnly.store(written, std::memory_order_release);
+    holdOnHost(*created.use, written);
     guard(context, use, created.active, created.metadataValid, created.use, created.shared_from_this());
     if (uniform) created.NoteFill(use.address, static_cast<std::size_t>(bytes), value);
     created.fromTexture = true;
@@ -2681,11 +2695,14 @@ bool MultisampleColorTargetOverlaps(std::uint64_t address, std::uint64_t bytes) 
 void ClaimMultisampleTargetStore(std::uint64_t address, std::uint64_t bytes) {
     if (bytes == 0 || !anyGuarded().load(std::memory_order_acquire)) return;
     std::shared_lock lock(guardedMutex());
+    bool claimed = false;
     for (const auto& range : guarded()) {
         if (range.fmask || address >= range.address + range.bytes || range.address >= address + bytes || range.use->claimed.exchange(true, std::memory_order_acq_rel)) continue;
+        claimed = true;
         static std::atomic<int> reports{0};
         if (reports.fetch_add(1) < 8) std::fprintf(stderr, "[gpu] a single-sample storage image store to 0x%llx+0x%llx claims the memory of multisampled color target 0x%llx+0x%llx (%u samples)\n", static_cast<unsigned long long>(address), static_cast<unsigned long long>(bytes), static_cast<unsigned long long>(range.address), static_cast<unsigned long long>(range.bytes), range.samples);
     }
+    if (claimed) guardStateSerial().fetch_add(1, std::memory_order_acq_rel);
 }
 
 void GuardOneFragmentFmask(const Context& context, const ColorTarget& target) {
@@ -2816,6 +2833,35 @@ void ReportGuardSpanMiss(const char* list, std::uint64_t address, std::uint64_t 
     NoteGuardSpans(GuardSpanEvent::Missed);
 }
 
+static bool guardRetires(const GuardedRange& range, std::uint64_t address, std::size_t bytes, bool collect = true) {
+    if (!range.use->hostOnly.load(std::memory_order_acquire) || range.use->claimed.load(std::memory_order_acquire)) return true;
+    if (range.metadataValid) return false;
+    const auto used = range.use->writes.load(std::memory_order_acquire);
+    const auto begin = std::max(address, range.address);
+    const auto overlap = static_cast<std::size_t>(std::min(address + bytes, range.address + range.bytes) - begin);
+    if (!collect) return used != 0 && GuestMemory::CpuWroteSinceLastCollect(begin, overlap, used);
+    return used != 0 && GuestMemory::Watched(begin, overlap) && !GuestMemory::UnchangedSinceCollected(begin, overlap, used);
+}
+
+void MultisampleTargetsHoldSamples(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges, std::span<bool> over) {
+    Require(over.size() == ranges.size(), "a batched multisample guard query has another number of answers than ranges");
+    if (!anyGuarded().load(std::memory_order_acquire)) return;
+    const auto may = [](const std::pair<std::uint64_t, std::uint64_t>& range) { return range.second > range.first && mayOverlapGuarded(range.first, range.second - range.first); };
+    if (std::none_of(ranges.begin(), ranges.end(), may)) return;
+    std::shared_lock lock(guardedMutex());
+    for (const auto& range : guarded()) {
+        for (std::size_t index = 0; index < ranges.size(); ++index) {
+            const auto [begin, end] = ranges[index];
+            if (over[index] || end <= begin || begin >= range.address + range.bytes || range.address >= end) continue;
+            if (!guardRetires(range, begin, static_cast<std::size_t>(end - begin), false)) over[index] = true;
+        }
+    }
+}
+
+std::uint64_t MultisampleGuardSerial() {
+    return guardedGeneration().load(std::memory_order_acquire) + guardStateSerial().load(std::memory_order_acquire);
+}
+
 void RequireNoMultisampleColorTarget(std::uint64_t address, std::size_t bytes, const char* access) {
     if (bytes == 0 || !anyGuarded().load(std::memory_order_acquire) || !mayOverlapGuarded(address, bytes)) return;
     const auto overlaps = [&](const GuardedRange& range) { return address < range.address + range.bytes && range.address < address + bytes; };
@@ -2828,14 +2874,7 @@ void RequireNoMultisampleColorTarget(std::uint64_t address, std::size_t bytes, c
         std::snprintf(text, sizeof(text), "AGC graphics: %s of 0x%llx+0x%zx overlaps %s 0x%llx+0x%llx (%u samples), whose samples are only on the host: guest access to it is not implemented", access, static_cast<unsigned long long>(address), bytes, range.plane, static_cast<unsigned long long>(range.address), static_cast<unsigned long long>(range.bytes), range.samples);
         throw std::runtime_error(text);
     };
-    const auto canRetire = [&](const GuardedRange& range) {
-        if (!range.use->hostOnly.load(std::memory_order_acquire) || range.use->claimed.load(std::memory_order_acquire)) return true;
-        if (range.metadataValid) return false;
-        const auto used = range.use->writes.load(std::memory_order_acquire);
-        const auto begin = std::max(address, range.address);
-        const auto overlap = static_cast<std::size_t>(std::min(address + bytes, range.address + range.bytes) - begin);
-        return used != 0 && GuestMemory::Watched(begin, overlap) && !GuestMemory::UnchangedSinceCollected(begin, overlap, used);
-    };
+    const auto canRetire = [&](const GuardedRange& range) { return guardRetires(range, address, bytes); };
     {
         std::shared_lock lock(guardedMutex());
         bool retirable = false;

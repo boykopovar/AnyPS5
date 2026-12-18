@@ -1,5 +1,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/BindlessResolvers.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/MultisampleTarget.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestSamplerResource.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestTextureResource.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Sampler.hpp"
@@ -66,6 +68,9 @@ ShaderRecompiler::DescriptorImageShape ShapeOf(ShaderRecompiler::RdnaImageDimens
 
 bool GuestBindlessMemory::Read(std::uint64_t address, std::span<std::uint32_t> words) {
     const auto bytes = words.size() * sizeof(std::uint32_t);
+    std::unique_lock gpu(GuestMemory::GpuMutex(), std::defer_lock);
+    if (!GuestMemory::GpuMutex().HeldByThisThread() && !gpu.try_lock())
+        throw std::runtime_error("bindless descriptor read deferred while the GPU lock is busy");
     if (!GuestMemory::Accessible(reinterpret_cast<const void*>(address), bytes)) return false;
     GuestMemory::ReadCommittedUnsynced(address, std::as_writable_bytes(words));
     return true;
@@ -125,6 +130,8 @@ BindlessPrepared DriverBindlessResolver::Prepare(const DeviceImageKeys::Key& key
         }
     }
     state->resource = DecodeTextureResource(state->words);
+    if (!context.imageViewMinLod && EffectiveMinLod(state->resource) != 0.0f)
+        throw BindlessKeyRefusal("a sampled image table entry has a minimum LOD clamp, which needs VK_EXT_image_view_min_lod");
     const auto shape = ShapeOf(mode.dimension);
     const auto dimension = state->resource.dimension;
     state->firstLayer = (shape == ShaderRecompiler::DescriptorImageShape::Image2D && (dimension == TextureDimension::k2DArray || (mode.depthCompare && dimension == TextureDimension::k1DArray))) || (shape == ShaderRecompiler::DescriptorImageShape::Image1D && dimension == TextureDimension::k1DArray);
@@ -150,7 +157,8 @@ BindlessPrepared DriverBindlessResolver::Prepare(const DeviceImageKeys::Key& key
     if (state->samplerClass != Heap::NoSamplerClass) {
         if (state->samplerClass == Heap::TableSamplerClass) {
             if ((state->sampler[0] & (1u << 15u)) != 0u) throw BindlessKeyRefusal("AGC graphics: a sampler table entry with unnormalized coordinates is not implemented for table images");
-            if (((state->sampler[0] >> 29u) & 3u) != 0u) throw BindlessKeyRefusal("AGC graphics: a sampler table entry with a min or max reduction is not implemented for table images");
+            const auto reduction = (state->sampler[0] >> 29u) & 3u;
+            if (reduction == 1u || reduction == 2u) throw BindlessKeyRefusal("AGC graphics: a sampler table entry with a min or max reduction is not implemented for table images");
         } else if (state->samplerClass != Heap::DirectSamplerClass) {
             throw BindlessKeyRefusal("AGC graphics: a bindless key names the unknown sampler class " + Hex(state->samplerClass));
         }
@@ -194,7 +202,14 @@ BindlessResolution DriverBindlessResolver::Commit(const BindlessPrepared& prepar
         Require(!SingleLevelSamplerWords(state->sampler, true, false).has_value(), "an image table entry paired with anisotropic ANISO_OVERRIDE needs dynamic texture mip-level pairing, which is not implemented");
         std::shared_ptr<Sampler> sampler = context.samplerCache != nullptr ? context.samplerCache->Get(context, state->sampler, state->depthCompare, false, !table, integerBorder) : std::make_shared<Sampler>(context, descriptor);
         const std::array<std::shared_ptr<Sampler>, 1> paired{sampler};
-        RequireFilterMinmax(context, texture->ViewFormat(), 1u, paired);
+        RequireDisablesDegammaOn(state->resource.format, 1u, paired);
+        const bool forcedSrgb = ForcesDegammaOn(state->resource.format, 1u, paired);
+        if (forcedSrgb) {
+            if (!texture->HasSrgbView()) throw BindlessKeyRefusal("a direct bindless sampler that forces sRGB decoding needs an sRGB texture view");
+            resolution.view = texture->SrgbView(state->firstLayer, false);
+        }
+        const auto format = forcedSrgb ? SrgbTwinFormat(context, texture->ViewFormat()) : texture->ViewFormat();
+        RequireFilterMinmax(context, format, 1u, paired);
         RequireBorderSwizzle(state->resource.bcSwizzle, 1u, paired);
         resolution.sampler = sampler->Handle();
         resolution.samplerOwner = std::move(sampler);
@@ -208,6 +223,52 @@ bool DriverBindlessResolver::RefreshGeneration(BindlessPrepared& prepared) {
     if (prepared.state == nullptr || prepared.bytes == 0u) return false;
     prepared.generation = GuestMemory::CollectWrites(prepared.address, static_cast<std::size_t>(prepared.bytes));
     return true;
+}
+
+void DriverBindlessResolver::ScanProducers(std::span<BindlessProducerQuery> queries) {
+    if (queries.empty()) return;
+    std::vector<StorageTexture::PendingQuery> pending;
+    std::vector<DepthResultsQuery> depth;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
+    pending.reserve(queries.size());
+    depth.reserve(queries.size());
+    ranges.reserve(queries.size());
+    for (const auto& query : queries) {
+        const auto* texture = static_cast<const Texture*>(query.resolution->owner.get());
+        pending.push_back({query.begin, query.end, texture != nullptr ? texture->StorageSource() : nullptr, nullptr, false});
+        depth.push_back({query.begin, query.end, texture, false});
+        ranges.emplace_back(query.begin, query.end);
+    }
+    static_cast<void>(StorageTexture::ScanPending(pending));
+    std::vector<std::size_t> sourced;
+    std::vector<std::shared_ptr<StorageTexture>> sources;
+    std::vector<StorageTexture::PendingQuery> foreign;
+    for (std::size_t index = 0; index < queries.size(); ++index) {
+        if (queries[index].resolution->owner != nullptr || !pending[index].overlaps || pending[index].found == nullptr) continue;
+        auto source = StorageTexture::FindPending(queries[index].begin, queries[index].end - queries[index].begin);
+        if (source == nullptr) continue;
+        const auto state = std::static_pointer_cast<Prepared>(queries[index].resolution->state);
+        if (state == nullptr || state->resource.baseAddress != queries[index].begin || state->guestBytes != queries[index].end - queries[index].begin || !PendingSourceServesSample(context, *source, state->resource, state->guestBytes, state->depthCompare)) continue;
+        sourced.push_back(index);
+        foreign.push_back({queries[index].begin, queries[index].end, source.get(), nullptr, false});
+        sources.push_back(std::move(source));
+    }
+    if (!foreign.empty()) {
+        static_cast<void>(StorageTexture::ScanPending(foreign));
+        for (std::size_t index = 0; index < sourced.size(); ++index) pending[sourced[index]].overlaps = foreign[index].overlaps;
+    }
+    DepthSurfacesPendingResultsOverlap(depth);
+    const auto guards = std::make_unique<bool[]>(queries.size());
+    const auto samples = std::make_unique<bool[]>(queries.size());
+    HostWrittenDepthGuardsOverlap(ranges, std::span<bool>(guards.get(), queries.size()));
+    MultisampleTargetsHoldSamples(ranges, std::span<bool>(samples.get(), queries.size()));
+    for (std::size_t index = 0; index < queries.size(); ++index) {
+        queries[index].pending = pending[index].overlaps || depth[index].over || guards[index] || samples[index];
+    }
+}
+
+std::optional<std::uint64_t> DriverBindlessResolver::ProducerSerial() {
+    return StorageTexture::PendingSerial() + DepthProducerSerial() + MultisampleGuardSerial();
 }
 
 bool DriverBindlessResolver::Current(const BindlessResolution& resolution) {
