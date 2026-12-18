@@ -1,4 +1,5 @@
 import contextlib
+import errno
 import io
 import sys
 import tempfile
@@ -195,6 +196,51 @@ class ComputedEnvironmentTests(unittest.TestCase):
                             '}\n')
         found = env_reference.reads([root / "core"], BOTH)
         self.assertEqual(set(found), {"ANYPS5_PAD_PLAYER_*_SERIAL"})
+
+    def test_a_loop_text_inside_a_string_literal_does_not_expand_a_computed_name(self):
+        root = self.fixture('template <class F> void Log(const char*, F);\n'
+                            'void Sample(int slot) {\n'
+                            '    Log("for (int slot = 0; slot < 9; ++slot)", [&] {\n'
+                            '        const std::string name = "ANYPS5_PAD_PLAYER_" + std::to_string(slot);\n'
+                            '        std::getenv(name.c_str());\n'
+                            '    });\n'
+                            '}\n')
+        self.assertEqual(set(env_reference.reads([root / "core"], BOTH)), {"ANYPS5_PAD_PLAYER_*"})
+
+    def test_computed_reads_ignores_comments_and_raw_strings(self):
+        source = ('/*\n'
+                  'for (int slot = 0; slot < 2; ++slot) {\n'
+                  '    const std::string a = "APS5_COMMENT_" + std::to_string(slot);\n'
+                  '    std::getenv(a.c_str());\n'
+                  '}\n'
+                  '*/\n'
+                  'const char* doc = R"(\n'
+                  'for (int slot = 0; slot < 2; ++slot) {\n'
+                  '    const std::string b = "APS5_RAW_" + std::to_string(slot);\n'
+                  '    std::getenv(b.c_str());\n'
+                  '}\n'
+                  ')";\n')
+        self.assertEqual(env_reference.computed_reads(source, BOTH), [])
+
+    def test_literal_bearing_loop_bounds_are_not_resolved_as_bare_identifiers(self):
+        for bound in ('"abc"_count', 'R"(abc)"_count', "'a'_count"):
+            with self.subTest(bound=bound):
+                root = self.fixture('constexpr int _count = 2;\n'
+                                    f'for (int slot = 0; slot < {bound}; ++slot) {{\n'
+                                    '    const std::string name = "ANYPS5_PAD_PLAYER_" + std::to_string(slot);\n'
+                                    '    std::getenv(name.c_str());\n'
+                                    '}\n')
+                self.assertEqual(set(env_reference.reads([root / "core"], BOTH)), {"ANYPS5_PAD_PLAYER_*"})
+
+    def test_commented_identifier_and_numeric_loop_bounds_still_resolve(self):
+        for header, bound in (('constexpr int kCount = 2;\n', '/* max */ kCount /* slots */'), ('', '/* max */ 2')):
+            with self.subTest(bound=bound):
+                root = self.fixture(header + f'for (int slot = 0; slot < {bound}; ++slot) {{\n'
+                                    '    const std::string name = "ANYPS5_PAD_PLAYER_" + std::to_string(slot);\n'
+                                    '    std::getenv(name.c_str());\n'
+                                    '}\n')
+                self.assertEqual(set(env_reference.reads([root / "core"], BOTH)),
+                                 {"ANYPS5_PAD_PLAYER_0", "ANYPS5_PAD_PLAYER_1"})
 
     def test_check_accepts_documented_rows_for_every_expanded_name(self):
         found = {name: [("core/Sample.cpp", 3, "string", "")]
@@ -967,6 +1013,14 @@ class EnvReferenceTests(unittest.TestCase):
         python = root / "core" / "settings.py"
         python.write_text('getenv("APS5_PYTHON")\n', encoding="utf-8")
         self.assertIn("APS5_PYTHON", env_reference.reads([root / "core"]))
+    def test_closed_output_keeps_the_exit_status_without_a_traceback(self):
+        class ClosedOutput(io.StringIO):
+            def write(self, text):
+                raise BrokenPipeError(errno.EPIPE, "Broken pipe")
+
+        root = self.fixture()
+        with contextlib.redirect_stdout(ClosedOutput()):
+            self.assertEqual(env_reference.main(["--root", str(root / "core"), "--table"]), 0)
 
 
 class KindOfTests(unittest.TestCase):
@@ -1190,6 +1244,15 @@ class ConstantTableTests(unittest.TestCase):
         self.assertEqual([kind for kind, _ in reads], ["getenv"])
         self.assertEqual(env_reference.identifier_reads("getenv(kName)", {"kName": {"ANYPS5_A", "ANYPS5_B"}}, set()), [])
         self.assertEqual(env_reference.identifier_reads("getenv(kName)", {"kName": {"ANYPS5_A"}}, {"kName"}), [])
+
+    def test_textual_header_extensions_are_included_in_standalone_reads(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "core").mkdir()
+            (root / "core" / "Table.inc").write_text('SwitchOn("APS5_INC_READ");\n', encoding="utf-8")
+            (root / "core" / "Impl.tpp").write_text('SwitchOn("APS5_TPP_READ");\n', encoding="utf-8")
+            found = env_reference.reads([root / "core"], BOTH)
+        self.assertEqual(set(found), {"APS5_INC_READ", "APS5_TPP_READ"})
 
 
 if __name__ == "__main__":

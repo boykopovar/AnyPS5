@@ -2,12 +2,14 @@
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
 #include "prx/libc/include/FileStream.hpp"
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
 #include <initializer_list>
 #include <source_location>
+#include <stdexcept>
 #include <string>
 
 namespace {
@@ -274,8 +276,25 @@ void TestReuse() {
 
     static_cast<TestPkey*>(pkey)->references = 2;
     out = pkey;
+    ERR_clear_error_nid_postfix();
+    Require(ReadBio(Relabel(Pkcs8Key, "PRIVATE KEY", "RSA PRIVATE KEY"), &out) == out && out != pkey &&
+            static_cast<TestPkey*>(pkey)->references == 1);
+    RequireErrors({Error(4, 4)});
+    rsa = EVP_PKEY_get1_RSA_nid_postfix(out);
+    RequireKey(rsa);
+    RSA_free_nid_postfix(rsa);
+    EVP_PKEY_free_nid_postfix(out);
+
+    static_cast<TestPkey*>(pkey)->references = 2;
+    out = pkey;
     Require(ReadBio(UnknownPkcs8Key, &out) == nullptr && out == nullptr && static_cast<TestPkey*>(pkey)->references == 1);
     RequireErrors({Error(6, 156), Error(6, 118), Error(9, 13)});
+
+    out = pkey;
+    ERR_clear_error_nid_postfix();
+    RequireThrows([&] { ReadBio(Relabel(EcPkcs8Key, "PRIVATE KEY", "RSA PRIVATE KEY"), &out); });
+    Require(out == pkey && static_cast<TestPkey*>(pkey)->references == 1);
+    RequireErrors({Error(4, 4)});
     EVP_PKEY_free_nid_postfix(pkey);
 
     old->references = 2;
@@ -329,6 +348,26 @@ void TestCertificate() {
     BIO_free_nid_postfix(bio);
 }
 
+
+LibreSslRsa* const readOnlyTarget = nullptr;
+void* const readOnlyKeyTarget = nullptr;
+
+void TestUnreadableTarget() {
+    for (auto* target : {reinterpret_cast<LibreSslRsa**>(0x10), const_cast<LibreSslRsa**>(&readOnlyTarget)}) {
+        ERR_clear_error_nid_postfix();
+        errno = 71;
+        bool rejected = false;
+        try { ReadFile(RsaKey, target); }
+        catch (const std::runtime_error&) { rejected = errno == 71; }
+        Require(rejected && !readOnlyTarget);
+        RequireErrors({});
+    }
+    ERR_clear_error_nid_postfix();
+    RequireThrows([] { ReadBio(Pkcs8Key, const_cast<void**>(&readOnlyKeyTarget)); });
+    Require(!readOnlyKeyTarget);
+    RequireErrors({});
+}
+
 }
 
 int main() {
@@ -338,5 +377,6 @@ int main() {
     TestReuse();
     TestErrors();
     TestCertificate();
+    TestUnreadableTarget();
     std::puts("libSceLibreSsl PEM private key tests passed");
 }

@@ -51,6 +51,23 @@ if(MINGW)
     endif()
 endif()
 
+if(MINGW)
+    add_library(windows_single_write_stdio OBJECT ${CMAKE_CURRENT_SOURCE_DIR}/prx/libc/src/specifics/windows/SingleWriteStdio.cpp)
+endif()
+
+function(configure_single_write_stdio target)
+    if(MINGW)
+        get_target_property(targetType ${target} TYPE)
+        if(targetType STREQUAL "SHARED_LIBRARY" OR targetType STREQUAL "MODULE_LIBRARY" OR targetType STREQUAL "EXECUTABLE")
+            target_sources(${target} PRIVATE $<TARGET_OBJECTS:windows_single_write_stdio>)
+            target_link_options(${target} PRIVATE LINKER:--wrap=__mingw_fprintf LINKER:--wrap=__mingw_vfprintf LINKER:--wrap=__mingw_printf LINKER:--wrap=__mingw_vprintf)
+            if(NOT targetType STREQUAL "EXECUTABLE")
+                target_link_options(${target} PRIVATE LINKER:--exclude-symbols,__wrap___mingw_fprintf:__wrap___mingw_vfprintf:__wrap___mingw_printf:__wrap___mingw_vprintf)
+            endif()
+        endif()
+    endif()
+endfunction()
+
 function(configure_windows_unwind target)
     if(MINGW)
         if(NOT EXISTS "${CMAKE_OBJCOPY}")
@@ -117,6 +134,7 @@ target_include_directories(libc PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 if(WIN32)
     target_compile_options(libc PRIVATE "SHELL:-include \"${CMAKE_CURRENT_SOURCE_DIR}/prx/libc/include/HostStandardStreams.hpp\"")
 endif()
+configure_single_write_stdio(libc)
 configure_windows_unwind(libc)
 configure_macos_unwind(libc)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
@@ -183,6 +201,7 @@ foreach(LIB_DIR ${LIBS_DIRS})
         if(WIN32)
             target_compile_options(${LIB_NAME} PRIVATE "SHELL:-include \"${CMAKE_CURRENT_SOURCE_DIR}/prx/libc/include/HostStandardStreams.hpp\"")
         endif()
+        configure_single_write_stdio(${LIB_NAME})
         if(LIB_NAME STREQUAL "libkernel")
             target_link_libraries(${LIB_NAME} PUBLIC libc)
         else()
@@ -320,27 +339,19 @@ if(BUILD_TESTING)
         set_tests_properties(guest_playready_profile PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libScePlayReady4>")
     endif()
+
+    add_test_executable(guest_metadata_reader_writer_tests tests/GuestMetadataReaderWriter.cpp)
+    target_include_directories(guest_metadata_reader_writer_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    target_link_libraries(guest_metadata_reader_writer_tests PRIVATE libSceMetadataReaderWriter libc)
+    configure_windows_unwind(guest_metadata_reader_writer_tests)
+    add_test(NAME guest_metadata_reader_writer COMMAND guest_metadata_reader_writer_tests)
+    if(WIN32)
+        set_tests_properties(guest_metadata_reader_writer PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceMetadataReaderWriter>")
+    endif()
 endif()
 
 include(prx/libSceFreeType/PostScriptInfo.cmake)
-
-if(APS5_ENABLE_TRACY)
-    set_target_properties(TracyClient PROPERTIES
-            RUNTIME_OUTPUT_DIRECTORY ${UNPATCHED_DIR}
-            LIBRARY_OUTPUT_DIRECTORY ${UNPATCHED_DIR}
-            ARCHIVE_OUTPUT_DIRECTORY ${IMPLIB_DIR}
-    )
-    set(TRACY_CLIENT_COPIED ${CMAKE_CURRENT_BINARY_DIR}/TracyClient.copied)
-    add_custom_command(
-            OUTPUT ${TRACY_CLIENT_COPIED}
-            COMMAND ${CMAKE_COMMAND} -E make_directory ${PATCHED_DIR}
-            COMMAND ${CMAKE_COMMAND} -E copy $<TARGET_FILE:TracyClient> ${PATCHED_DIR}
-            COMMAND ${CMAKE_COMMAND} -E touch ${TRACY_CLIENT_COPIED}
-            DEPENDS TracyClient
-            COMMENT "Copying the Tracy client next to the patched libraries"
-    )
-    list(APPEND PATCHED_OUTPUTS ${TRACY_CLIENT_COPIED})
-endif()
 
 if(TARGET mimalloc AND WIN32)
     add_executable(pe_import_first ${CMAKE_CURRENT_SOURCE_DIR}/allocator/PeImportFirstMain.cpp ${CMAKE_CURRENT_SOURCE_DIR}/allocator/PeImportFirst.cpp)
@@ -378,6 +389,23 @@ include(prx/libSceFreeType/BuildInfo.cmake)
 
 include(${CMAKE_SOURCE_DIR}/cmake/PatchedRuntimeTargets.cmake)
 add_patched_runtime_targets(libs ${PATCHED_OUTPUTS})
+
+if(APS5_ENABLE_TRACY)
+    set_target_properties(TracyClient PROPERTIES
+            RUNTIME_OUTPUT_DIRECTORY ${UNPATCHED_DIR}
+            LIBRARY_OUTPUT_DIRECTORY ${UNPATCHED_DIR}
+            ARCHIVE_OUTPUT_DIRECTORY ${IMPLIB_DIR}
+    )
+    add_custom_target(libs_TracyClient
+            COMMAND "${CMAKE_COMMAND}" -E make_directory "${PATCHED_DIR}"
+            COMMAND "${CMAKE_COMMAND}" -E copy_if_different "$<TARGET_FILE:TracyClient>" "${PATCHED_DIR}"
+            DEPENDS TracyClient
+            COMMENT "Checking the Tracy client next to the patched libraries"
+            VERBATIM
+    )
+    add_dependencies(libs libs_TracyClient)
+endif()
+
 include(prx/libSceLibreSsl/ErrorQueue.cmake)
 include(prx/libSceLibreSsl/MemoryBio.cmake)
 include(prx/libSceLibreSsl/Cmac.cmake)
@@ -464,11 +492,14 @@ if(BUILD_TESTING)
     target_link_libraries(guest_kernel_sys_sdk_version_tests PRIVATE libkernel_sys libkernel libc)
     configure_windows_unwind(guest_kernel_sys_sdk_version_tests)
     add_test(NAME guest_kernel_sys_sdk_version COMMAND guest_kernel_sys_sdk_version_tests)
+    add_test(NAME guest_kernel_sys_sdk_version_configured COMMAND guest_kernel_sys_sdk_version_tests configured)
+    set_tests_properties(guest_kernel_sys_sdk_version PROPERTIES ENVIRONMENT "ANYPS5_FIRMWARE_VERSION=")
+    set_tests_properties(guest_kernel_sys_sdk_version_configured PROPERTIES ENVIRONMENT "ANYPS5_FIRMWARE_VERSION=13.600.007")
     if(WIN32)
-        set_tests_properties(guest_kernel_sys_sdk_version PROPERTIES ENVIRONMENT_MODIFICATION
+        set_tests_properties(guest_kernel_sys_sdk_version guest_kernel_sys_sdk_version_configured PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libkernel_sys>")
     endif()
-    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux" OR APPLE)
         foreach(fixture IN ITEMS name nid)
             add_library(guest_kernel_sys_cfi_check_${fixture}_fixture SHARED tests/GuestKernelSysCfiCheckFixture.cpp)
             target_include_directories(guest_kernel_sys_cfi_check_${fixture}_fixture PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
@@ -480,7 +511,7 @@ if(BUILD_TESTING)
         add_dependencies(guest_kernel_sys_cfi_check_nid_fixture nid_patcher)
         add_library(guest_kernel_sys_cfi_check_dependent_fixture SHARED tests/GuestKernelSysCfiDependentFixture.cpp)
         target_link_libraries(guest_kernel_sys_cfi_check_dependent_fixture PRIVATE guest_kernel_sys_cfi_check_name_fixture)
-        set_target_properties(guest_kernel_sys_cfi_check_dependent_fixture PROPERTIES BUILD_WITH_INSTALL_RPATH ON INSTALL_RPATH "$ORIGIN")
+        set_target_properties(guest_kernel_sys_cfi_check_dependent_fixture PROPERTIES BUILD_WITH_INSTALL_RPATH ON INSTALL_RPATH "${ANYPS5_PRX_RPATH}")
         add_test_executable(guest_kernel_sys_cfi_slowpath_tests tests/GuestKernelSysCfiSlowPath.cpp)
         target_include_directories(guest_kernel_sys_cfi_slowpath_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
         target_link_libraries(guest_kernel_sys_cfi_slowpath_tests PRIVATE libkernel_sys libkernel libc ${CMAKE_DL_LIBS})
@@ -495,7 +526,8 @@ if(BUILD_TESTING)
     target_include_directories(guest_kernel_sys_app_category_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
     target_link_libraries(guest_kernel_sys_app_category_tests PRIVATE libkernel_sys libkernel libc)
     configure_windows_unwind(guest_kernel_sys_app_category_tests)
-    add_test(NAME guest_kernel_sys_app_category COMMAND guest_kernel_sys_app_category_tests)
+    file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/guest_kernel_sys_app_category")
+    add_test(NAME guest_kernel_sys_app_category COMMAND guest_kernel_sys_app_category_tests WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/guest_kernel_sys_app_category")
     if(WIN32)
         set_tests_properties(guest_kernel_sys_app_category PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libkernel_sys>")
@@ -523,7 +555,8 @@ if(BUILD_TESTING)
     target_link_libraries(guest_kernel_sys_neo_mode_tests PRIVATE libkernel_sys libkernel libc)
     configure_windows_unwind(guest_kernel_sys_neo_mode_tests)
     add_test(NAME guest_kernel_sys_neo_mode COMMAND guest_kernel_sys_neo_mode_tests)
-    set_tests_properties(guest_kernel_sys_neo_mode PROPERTIES TIMEOUT 20)
+    file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/guest_kernel_sys_neo_mode")
+    set_tests_properties(guest_kernel_sys_neo_mode PROPERTIES TIMEOUT 20 WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/guest_kernel_sys_neo_mode")
     if(WIN32)
         set_tests_properties(guest_kernel_sys_neo_mode PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libkernel_sys>")
@@ -534,7 +567,8 @@ if(BUILD_TESTING)
     target_link_libraries(guest_kernel_neo_mode_tests PRIVATE libkernel libc)
     configure_windows_unwind(guest_kernel_neo_mode_tests)
     add_test(NAME guest_kernel_neo_mode COMMAND guest_kernel_neo_mode_tests)
-    set_tests_properties(guest_kernel_neo_mode PROPERTIES TIMEOUT 20)
+    file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/guest_kernel_neo_mode")
+    set_tests_properties(guest_kernel_neo_mode PROPERTIES TIMEOUT 20 WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/guest_kernel_neo_mode")
     if(WIN32)
         set_tests_properties(guest_kernel_neo_mode PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libkernel>")
@@ -724,10 +758,20 @@ if(BUILD_TESTING)
         set_target_properties(host_libstdcxx_exception_module host_libstdcxx_exception_tests PROPERTIES BUILD_RPATH ${PATCHED_DIR})
         add_test(NAME host_libstdcxx_exception COMMAND host_libstdcxx_exception_tests)
         set_tests_properties(host_libstdcxx_exception PROPERTIES TIMEOUT 20)
+        add_library(host_private_runtime_exception_module MODULE tests/HostPrivateRuntimeExceptionModule.cpp)
+        target_link_options(host_private_runtime_exception_module PRIVATE -static-libstdc++ LINKER:--exclude-libs,ALL)
+        add_test_executable(host_private_runtime_exception_tests tests/HostPrivateRuntimeException.cpp)
+        target_link_libraries(host_private_runtime_exception_tests PRIVATE -Wl,--no-as-needed ${PATCHED_DIR}/libc.prx -Wl,--as-needed ${CMAKE_DL_LIBS})
+        add_dependencies(host_private_runtime_exception_tests libs host_private_runtime_exception_module)
+        set_target_properties(host_private_runtime_exception_tests PROPERTIES BUILD_RPATH ${PATCHED_DIR})
+        add_test(NAME host_private_runtime_exception COMMAND host_private_runtime_exception_tests $<TARGET_FILE:host_private_runtime_exception_module>)
+        set_tests_properties(host_private_runtime_exception PROPERTIES TIMEOUT 20)
     endif()
     if(Python3_Interpreter_FOUND)
         add_test(NAME nid_elf_layout COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/nid/tests/test_elf_layout.py $<TARGET_FILE:nid_patcher>)
+        add_test(NAME nid_exec_dynstr COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/nid/tests/test_exec_dynstr.py $<TARGET_FILE:nid_patcher>)
     endif()
     add_test_executable(guest_appinstutil_declarations_tests tests/GuestAppInstUtilDeclarations.cpp)
     target_include_directories(guest_appinstutil_declarations_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
@@ -782,7 +826,8 @@ if(BUILD_TESTING)
         target_include_directories(guest_kernel_sys_substituted_drive_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
         target_link_libraries(guest_kernel_sys_substituted_drive_tests PRIVATE libkernel_sys libkernel libc)
         configure_windows_unwind(guest_kernel_sys_substituted_drive_tests)
-        add_test(NAME guest_kernel_sys_substituted_drive COMMAND guest_kernel_sys_substituted_drive_tests)
+        file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/guest_kernel_sys_substituted_drive")
+        add_test(NAME guest_kernel_sys_substituted_drive COMMAND guest_kernel_sys_substituted_drive_tests WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/guest_kernel_sys_substituted_drive")
         set_tests_properties(guest_kernel_sys_substituted_drive PROPERTIES TIMEOUT 20 SKIP_RETURN_CODE 77 ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceAmpr>")
     endif()
@@ -832,7 +877,8 @@ if(BUILD_TESTING)
     target_include_directories(guest_kernel_sys_execvpe_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
     target_link_libraries(guest_kernel_sys_execvpe_tests PRIVATE libkernel_sys libkernel libc)
     configure_windows_unwind(guest_kernel_sys_execvpe_tests)
-    add_test(NAME guest_kernel_sys_execvpe COMMAND guest_kernel_sys_execvpe_tests)
+    file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/guest_kernel_sys_execvpe")
+    add_test(NAME guest_kernel_sys_execvpe COMMAND guest_kernel_sys_execvpe_tests WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/guest_kernel_sys_execvpe")
     set_tests_properties(guest_kernel_sys_execvpe PROPERTIES TIMEOUT 20)
     if(WIN32)
         set_tests_properties(guest_kernel_sys_execvpe PROPERTIES ENVIRONMENT_MODIFICATION
@@ -899,6 +945,16 @@ if(BUILD_TESTING)
         set_tests_properties(guest_firmware_constant_returns PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceAvSetting>;PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceComposite>;PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceFsInternalForVsh>;PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceHttpCache>;PATH=path_list_prepend:$<TARGET_FILE_DIR:libScePlayReady>;PATH=path_list_prepend:$<TARGET_FILE_DIR:libScePSNowGkp>;PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceSdma>;PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceSsl>;PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceSystemLogger2>;PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceVisionManager>;PATH=path_list_prepend:$<TARGET_FILE_DIR:libmdbg_syscore>")
     endif()
+    add_test_executable(guest_compositor_index_tests tests/GuestCompositorIndex.cpp)
+    target_include_directories(guest_compositor_index_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    target_link_libraries(guest_compositor_index_tests PRIVATE libSceComposite libkernel libc)
+    configure_windows_unwind(guest_compositor_index_tests)
+    add_test(NAME guest_compositor_index COMMAND guest_compositor_index_tests)
+    set_tests_properties(guest_compositor_index PROPERTIES TIMEOUT 20)
+    if(WIN32)
+        set_tests_properties(guest_compositor_index PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceComposite>")
+    endif()
     add_test_executable(guest_bemp2sys_tests tests/GuestBemp2sys.cpp)
     target_include_directories(guest_bemp2sys_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
     target_link_libraries(guest_bemp2sys_tests PRIVATE libSceBemp2sys libkernel libc)
@@ -929,6 +985,11 @@ if(BUILD_TESTING)
         set_tests_properties(guest_sdec_version PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceVdecSavc>;PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceVdecSavc2>;PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceVdecShevc>")
     endif()
+    add_test_executable(render_override_tests prx/libSceAgcDriver/tests/RenderOverride.cpp prx/libSceAgcDriver/Graphics/src/RenderOverride.cpp)
+    target_include_directories(render_override_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    configure_host_test_executable(render_override_tests)
+    add_test(NAME render_override COMMAND render_override_tests)
+    set_tests_properties(render_override PROPERTIES TIMEOUT 10)
     if(Python3_Interpreter_FOUND)
         add_test(NAME nid_verneed COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/nid/tests/test_verneed.py $<TARGET_FILE:nid_patcher>)
@@ -1113,6 +1174,10 @@ if(BUILD_TESTING)
         set_tests_properties(windows_crash_text PROPERTIES TIMEOUT 20
             PASS_REGULAR_EXPRESSION "faulting[^~]*FATAL: unhandled exception 0xc0000005[^~]*  \\[r12\\] \"allocation failed in the heap\"[\r\n]+  \\[r13\\] u\"LowLevelFatalError \\[File:Unknown\\] \\[Line: 42\\] Out of memory\"[\r\n]+  \\[r14\\] \"PAGE END\"[.][.][.]"
             FAIL_REGULAR_EXPRESSION "\\[rbx\\] u?\"|did not fault")
+        add_test(NAME windows_crash_in_page COMMAND windows_crash_text_tests $<TARGET_FILE:libc> in-page)
+        set_tests_properties(windows_crash_in_page PROPERTIES TIMEOUT 20
+            PASS_REGULAR_EXPRESSION "FATAL: unhandled exception 0xc0000006[^~]*read of 0x0000000000010000[^~]*in-page status 0xc000007f"
+            FAIL_REGULAR_EXPRESSION "in-page exception returned")
         add_test_executable(windows_integer_overflow_report_tests tests/WindowsIntegerOverflowReport.cpp)
         add_dependencies(windows_integer_overflow_report_tests libc)
         configure_host_test_executable(windows_integer_overflow_report_tests)
@@ -1701,12 +1766,12 @@ if(BUILD_TESTING)
 
     add_test_executable(guest_np_cpp_web_api_intrusive_ptr_tests tests/GuestNpCppWebApiIntrusivePtr.cpp)
     target_include_directories(guest_np_cpp_web_api_intrusive_ptr_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
-    target_link_libraries(guest_np_cpp_web_api_intrusive_ptr_tests PRIVATE libSceNpCppWebApi libc)
+    target_link_libraries(guest_np_cpp_web_api_intrusive_ptr_tests PRIVATE libSceNpCppWebApi libc libkernel)
     configure_windows_unwind(guest_np_cpp_web_api_intrusive_ptr_tests)
     add_test(NAME guest_np_cpp_web_api_intrusive_ptr COMMAND guest_np_cpp_web_api_intrusive_ptr_tests)
     if(WIN32)
         set_tests_properties(guest_np_cpp_web_api_intrusive_ptr PROPERTIES ENVIRONMENT_MODIFICATION
-            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceNpCppWebApi>")
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceNpCppWebApi>;PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>;PATH=path_list_prepend:$<TARGET_FILE_DIR:libkernel>")
     endif()
 
     add_test_executable(guest_np_cpp_web_api_friends_tests tests/GuestNpCppWebApiFriends.cpp)
@@ -1719,24 +1784,34 @@ if(BUILD_TESTING)
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceNpCppWebApi>")
     endif()
 
+    add_test_executable(guest_np_cpp_web_api_transaction_base_tests tests/GuestNpCppWebApiTransactionBase.cpp)
+    target_include_directories(guest_np_cpp_web_api_transaction_base_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    target_link_libraries(guest_np_cpp_web_api_transaction_base_tests PRIVATE libSceNpCppWebApi libc)
+    configure_windows_unwind(guest_np_cpp_web_api_transaction_base_tests)
+    add_test(NAME guest_np_cpp_web_api_transaction_base COMMAND guest_np_cpp_web_api_transaction_base_tests)
+    if(WIN32)
+        set_tests_properties(guest_np_cpp_web_api_transaction_base PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceNpCppWebApi>;PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
+
     add_test_executable(guest_np_cpp_web_api_signed_out_tests tests/GuestNpCppWebApiSignedOut.cpp)
     target_include_directories(guest_np_cpp_web_api_signed_out_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
-    target_link_libraries(guest_np_cpp_web_api_signed_out_tests PRIVATE libSceNpCppWebApi libc)
+    target_link_libraries(guest_np_cpp_web_api_signed_out_tests PRIVATE libSceNpCppWebApi libc libkernel)
     configure_windows_unwind(guest_np_cpp_web_api_signed_out_tests)
     add_test(NAME guest_np_cpp_web_api_signed_out COMMAND guest_np_cpp_web_api_signed_out_tests)
     if(WIN32)
         set_tests_properties(guest_np_cpp_web_api_signed_out PROPERTIES ENVIRONMENT_MODIFICATION
-            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceNpCppWebApi>")
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceNpCppWebApi>;PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>;PATH=path_list_prepend:$<TARGET_FILE_DIR:libkernel>")
     endif()
 
     add_test_executable(guest_np_cpp_web_api_offline_tests tests/GuestNpCppWebApiOffline.cpp)
     target_include_directories(guest_np_cpp_web_api_offline_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
-    target_link_libraries(guest_np_cpp_web_api_offline_tests PRIVATE libSceNpCppWebApi libc)
+    target_link_libraries(guest_np_cpp_web_api_offline_tests PRIVATE libSceNpCppWebApi libc libkernel)
     configure_windows_unwind(guest_np_cpp_web_api_offline_tests)
     add_test(NAME guest_np_cpp_web_api_offline COMMAND guest_np_cpp_web_api_offline_tests)
     if(WIN32)
         set_tests_properties(guest_np_cpp_web_api_offline PROPERTIES ENVIRONMENT_MODIFICATION
-            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceNpCppWebApi>")
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceNpCppWebApi>;PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>;PATH=path_list_prepend:$<TARGET_FILE_DIR:libkernel>")
     endif()
 
     add_test_executable(guest_np_cpp_web_api_matches_tests tests/GuestNpCppWebApiMatches.cpp)
@@ -1986,7 +2061,9 @@ if(BUILD_TESTING)
     target_link_libraries(guest_division_prx_abi_tests PRIVATE ${CMAKE_DL_LIBS})
     add_custom_target(guest_division_prx_library DEPENDS ${LIBC_PATCHED})
     add_dependencies(guest_division_prx_abi_tests guest_division_prx_library)
-    add_test(NAME guest_division_prx_abi COMMAND guest_division_prx_abi_tests $<TARGET_FILE:libc> ${PATCHED_DIR}/libc.prx)
+    file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/guest_division_prx_abi")
+    add_test(NAME guest_division_prx_abi COMMAND guest_division_prx_abi_tests $<TARGET_FILE:libc> ${PATCHED_DIR}/libc.prx
+        WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/guest_division_prx_abi")
     set_tests_properties(guest_division_prx_abi PROPERTIES TIMEOUT 20)
 
 endif()
@@ -2056,4 +2133,20 @@ if(BUILD_TESTING)
     endif()
 endif()
 
-include(prx/libSceBeisobmf/Tests.cmake)
+if(BUILD_TESTING)
+    add_test_executable(dns_override_parser_tests ${LIBS_INCLUDE_DIR}/tests/DnsOverrideParser.cpp
+        ${LIBS_INCLUDE_DIR}/common/DnsOverride.cpp)
+    target_include_directories(dns_override_parser_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    configure_host_test_executable(dns_override_parser_tests)
+    add_test(NAME dns_override_parser COMMAND dns_override_parser_tests)
+    set_tests_properties(dns_override_parser PROPERTIES TIMEOUT 20)
+endif()
+
+if(BUILD_TESTING)
+    add_test_executable(dns_override_lookup_tests ${LIBS_INCLUDE_DIR}/tests/DnsOverrideLookup.cpp
+        ${LIBS_INCLUDE_DIR}/common/DnsOverride.cpp)
+    target_include_directories(dns_override_lookup_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    configure_host_test_executable(dns_override_lookup_tests)
+    add_test(NAME dns_override_lookup COMMAND dns_override_lookup_tests)
+    set_tests_properties(dns_override_lookup PROPERTIES TIMEOUT 20)
+endif()

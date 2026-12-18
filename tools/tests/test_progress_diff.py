@@ -1,6 +1,8 @@
 import contextlib
 import io
 import json
+import os
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -150,6 +152,27 @@ class MainErrorTests(unittest.TestCase):
         self.assertEqual(raised.exception.code, 2)
         self.assertEqual(stdout.getvalue(), "")
         self.assertIn("error:", stderr.getvalue())
+
+    def test_closed_output_keeps_the_exit_status_without_a_traceback(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base, head = Path(directory) / "base.json", Path(directory) / "head.json"
+            base.write_text(json.dumps(snapshot(libraries=[{"name": "libSceExample", "todo_names": ["Ready"]}])), encoding="utf-8")
+            head.write_text(json.dumps(snapshot(libraries=[{"name": "libSceExample", "done_names": ["Ready"]}], library_percent=100)), encoding="utf-8")
+            read_fd, write_fd = os.pipe()
+            os.close(read_fd)
+            try:
+                process = subprocess.Popen([sys.executable, progress_diff.__file__, str(base), str(head)], stdout=write_fd,
+                                           stderr=subprocess.PIPE)
+            finally:
+                os.close(write_fd)
+            try:
+                _, stderr = process.communicate(timeout=10)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.communicate()
+                raise
+        self.assertEqual(stderr.decode("utf-8", errors="replace"), "")
+        self.assertEqual(process.returncode, 0)
 
 
 class UniqueKeyTests(unittest.TestCase):
