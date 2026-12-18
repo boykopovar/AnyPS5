@@ -1,4 +1,5 @@
 #include "prx/libSceAudioIn/include/AudioIn.hpp"
+#include "prx/libkernel/include/Api.hpp"
 #include "prx/libkernel_sys/include/Api.hpp"
 #include "prx/libSceAudioIn/AudioInCapture.hpp"
 #include "prx/libSceAudioIn/AudioInDeviceSelection.hpp"
@@ -34,6 +35,7 @@
 
 namespace {
 
+constexpr int AUDIO_IN_ERROR_VMIC_UNAVAILABLE = static_cast<int>(0x80260100);
 constexpr int AUDIO_IN_ERROR_INVALID_HANDLE = static_cast<int>(0x80260101);
 constexpr int AUDIO_IN_ERROR_INVALID_SIZE = static_cast<int>(0x80260102);
 constexpr int AUDIO_IN_ERROR_INVALID_FREQ = static_cast<int>(0x80260103);
@@ -258,6 +260,16 @@ void applyMode(int mode, int value) {
         std::lock_guard lock(g_mutex);
         g_mode = value;
     }
+}
+
+bool vmicServiceAvailable() {
+    const int shm = shm_open_nid_postfix("/vmicDdShmAin", 0, 0);
+    if (shm < 0) return false;
+    close_nid_postfix(shm);
+    KernelEventFlag flag{};
+    if (sceKernelOpenEventFlag(&flag, "/vmicDdEvfAin") != 0) return false;
+    sceKernelCloseEventFlag(flag);
+    return true;
 }
 
 int openPort(std::uint32_t len, std::uint32_t freq, std::uint32_t param) {
@@ -613,6 +625,8 @@ int APS5_VABI sceAudioInSetUserMute(int type, std::uint64_t device, int mute) {
 int APS5_VABI sceAudioInVmicCreate(int userId, std::uint32_t len, std::uint32_t freq, std::uint32_t param) {
     (void)userId;
     (void)param;
+    if (const int error = sceAudioInInit()) return error;
+    if (!vmicServiceAvailable()) return AUDIO_IN_ERROR_VMIC_UNAVAILABLE;
     if (len != 0x100 && len != 0x80) return AUDIO_IN_ERROR_INVALID_SIZE;
     if (freq != 48000 && freq != 16000) return AUDIO_IN_ERROR_INVALID_FREQ;
     NotImplemented_nid_no_patch(__func__);

@@ -1,4 +1,5 @@
 #include "prx/libcairo/libcairo.hpp"
+#include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "CairoFontPipelineReference.hpp"
 
@@ -144,8 +145,19 @@ void Creation() {
     Font faceBeforeNull(cairo_scaled_font_create(cairo_scaled_font_get_font_face(bad.get()), nullptr, nullptr,
         options), cairo_scaled_font_destroy);
     Check(cairo_scaled_font_status(faceBeforeNull.get()) == 1, "face status precedes null arguments");
-    Rejects([&] { cairo_scaled_font_create(face, reinterpret_cast<const CairoMatrix*>(1), &ctm, options); });
-    Rejects([&] { cairo_scaled_font_create(face, &matrix, reinterpret_cast<const CairoMatrix*>(1), options); });
+    const auto* unreadable = reinterpret_cast<const CairoMatrix*>(1);
+    Font faceBeforeUnreadable(cairo_scaled_font_create(cairo_scaled_font_get_font_face(bad.get()), unreadable,
+        unreadable, options), cairo_scaled_font_destroy);
+    Check(cairo_scaled_font_status(faceBeforeUnreadable.get()) == 1, "face status precedes unreadable matrices");
+    const auto notImplemented = NotImplementedCalls_nid_no_patch();
+    Faults([&] { cairo_scaled_font_create(face, unreadable, &ctm, options); });
+    Faults([&] { cairo_scaled_font_create(face, &matrix, unreadable, options); });
+    Font invalidBeforeUnreadable(cairo_scaled_font_create(face, &undefined, unreadable, options),
+        cairo_scaled_font_destroy);
+    Check(cairo_scaled_font_status(invalidBeforeUnreadable.get()) == 5, "font matrix is validated before ctm is read");
+    Font nullBeforeUnreadable(cairo_scaled_font_create(face, nullptr, unreadable, options), cairo_scaled_font_destroy);
+    Check(cairo_scaled_font_status(nullBeforeUnreadable.get()) == 7, "null font matrix precedes an unreadable ctm");
+    Check(NotImplementedCalls_nid_no_patch() == notImplemented, "unreadable matrices are guest faults");
     cairo_font_options_destroy(options);
 }
 
@@ -241,6 +253,14 @@ void APS5_VABI Finalized(void* data) {
     finalized += *static_cast<int*>(data);
 }
 
+CairoFontFace* finalizingFace;
+CairoFontFace* referencedWhileFinalizing;
+
+void APS5_VABI ReferenceWhileFinalizing(void* data) {
+    Finalized(data);
+    referencedWhileFinalizing = cairo_font_face_reference(finalizingFace);
+}
+
 void Faces() {
     int value = 3;
     CairoUserDataKey key{};
@@ -284,6 +304,18 @@ void Faces() {
     cairo_surface_destroy(drawSurface);
     cairo_font_face_destroy(unbacked);
     cairo_font_options_destroy(options);
+
+    auto* finalSurface = cairo_image_surface_create(0, 96, 64);
+    auto* finalContext = cairo_create(finalSurface);
+    cairo_select_font_face(finalContext, "fantasy", 0, 0);
+    finalizingFace = Reference::Face(finalContext);
+    Check(cairo_font_face_set_user_data(finalizingFace, &key, &value, ReferenceWhileFinalizing) == 0,
+        "native-backed face stores a finalizer");
+    cairo_destroy(finalContext);
+    cairo_surface_destroy(finalSurface);
+    FlushScaledFonts();
+    Check(finalized == 6, "last native release runs the finalizer");
+    Check(referencedWhileFinalizing == finalizingFace, "a finalizer references its native-backed face as Cairo does");
 }
 
 void Contexts() {
@@ -467,10 +499,15 @@ void Errors() {
     cairo_scaled_font_glyph_extents(failed.get(), reinterpret_cast<const CairoGlyph*>(1), 1, &empty);
     Check(std::bit_cast<std::array<double, 6>>(empty) == std::array<double, 6>{},
         "failed font gives empty extents without reading glyphs");
-#ifdef _WIN32
-    CairoGlyph wide{std::uint64_t{1} << 32, 0, 0};
-    Rejects([&] { cairo_scaled_font_glyph_extents(font.get(), &wide, 1, &empty); });
-#endif
+    const std::vector<CairoGlyph> wide{{(std::uint64_t{1} << 32) + 'A', 0, 0}, {~std::uint64_t{0}, 7.5, 2}, {0x80000000f0000067ULL, 15, -1}};
+    std::vector<CairoGlyph> lowBits = wide;
+    for (auto& glyph : lowBits) glyph.index &= 0x0fffffff;
+    CairoTextExtents wideExtents{}, lowBitExtents{};
+    cairo_scaled_font_glyph_extents(font.get(), wide.data(), static_cast<int>(wide.size()), &wideExtents);
+    cairo_scaled_font_glyph_extents(font.get(), lowBits.data(), static_cast<int>(lowBits.size()), &lowBitExtents);
+    Check(std::bit_cast<std::array<double, 6>>(wideExtents) == std::bit_cast<std::array<double, 6>>(lowBitExtents) &&
+        std::bit_cast<std::array<double, 6>>(lowBitExtents) == std::bit_cast<std::array<double, 6>>(Reference::Extents(matrix, ctm, values, lowBits)),
+        "a glyph index is measured by its low 28 bits on every host");
     HostWriteGuards(font.get());
 }
 

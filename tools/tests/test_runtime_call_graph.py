@@ -1,4 +1,5 @@
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -48,6 +49,17 @@ class RuntimeCallGraphTests(unittest.TestCase):
         self.assertEqual(graph["total_calls"], 12)
         self.assertEqual([item["calls"] for item in graph["edges"]], [4, 3])
         self.assertEqual(graph["edges"][1]["import"]["name"], "sceAudioOutOutput")
+
+    def test_redirected_output_keeps_unicode_module_names(self):
+        name = "音声.guest.prx"
+        self.write(document([edge(consumer=name)]))
+        for options in ([], ["--json"]):
+            with self.subTest(options=options):
+                done = subprocess.run([sys.executable, runtime_call_graph.__file__, str(self.path), *options],
+                                      env={**os.environ, "PYTHONIOENCODING": "ascii:strict"},
+                                      capture_output=True, timeout=10)
+                self.assertEqual(done.returncode, 0, done.stderr)
+                self.assertIn(name, done.stdout.decode("utf-8"))
 
     def test_unresolved_images_keep_the_runtime_address(self):
         item = edge(consumer=None, consumer_offset=None, address="0x9980", provider=None, provider_offset=None,
@@ -121,6 +133,17 @@ class RuntimeCallGraphTests(unittest.TestCase):
         item = edge(provider_offset="0X10")
         with self.assertRaisesRegex(ValueError, "lowercase hexadecimal"):
             runtime_call_graph.load_graph(self.write(document([item])))
+
+    def test_filtered_load_aggregates_before_ranking_and_validates_excluded_edges(self):
+        matching = [edge(calls=5), edge(calls=5), edge(calls=9, address="0x1180")]
+        excluded = edge(calls=50, library="libSceNet")
+        graph = runtime_call_graph.load_graph(self.write(document(matching + [excluded])),
+                                              library="libSceAudioOut", limit=1)
+        self.assertEqual([item["calls"] for item in graph["edges"]], [11])
+        excluded["provider"]["offset"] = "invalid"
+        with self.assertRaisesRegex(ValueError, "lowercase hexadecimal"):
+            runtime_call_graph.load_graph(self.write(document(matching + [excluded])),
+                                          library="libSceAudioOut", limit=0)
 
     def test_cli_applies_filters_before_limiting_json_edges(self):
         self.write({**document([edge(calls=10, provider="other.guest.prx")]), "total_calls": 15})
