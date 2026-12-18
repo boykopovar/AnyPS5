@@ -21,8 +21,6 @@
 
 static constexpr std::uint16_t OUTPUT_MAIN = 1;
 static constexpr std::uint16_t OUTPUT_PAD = 4;
-static constexpr std::uint16_t OUTPUT_VOICE = 0x40;
-static constexpr std::uint16_t OUTPUT_AUX = 0x80;
 static constexpr std::int16_t VOLUME_MAX = 127;
 // Attribute sets are traced in full for the first few calls of a port, then once per this many.
 static constexpr std::uint64_t ATTRIBUTE_TRACE_FULL = 8;
@@ -40,12 +38,6 @@ static constexpr std::uint32_t FORMAT_CHANNELS_MASK = 0xFu;
 static constexpr std::uint32_t FORMAT_TYPE_MASK = 0x7Fu;
 static constexpr std::uint32_t FORMAT_FIELDS_MASK = 0xFFFu;
 static constexpr std::uint16_t PORT_TYPE_MAIN = 0;
-static constexpr std::uint16_t PORT_TYPE_VOICE = 0x2;
-static constexpr std::uint16_t PORT_TYPE_PERSONAL = 0x4;
-static constexpr std::uint16_t PORT_TYPE_AUX = 0x5;
-static constexpr std::uint16_t PORT_TYPE_OBJECT_MASK = 0xFF00u;
-static constexpr std::uint16_t PORT_TYPE_OBJECT = 0x0100u;
-static constexpr std::uint16_t PORT_TYPE_BASE_MASK = 0x00FFu;
 static constexpr int PORT_ERROR_FORMAT_FLAG_WITHOUT_8_CHANNELS = static_cast<int>(0x80268001);
 static constexpr int PORT_ERROR_UNSUPPORTED_FORMAT = static_cast<int>(0x8026800E);
 
@@ -54,20 +46,12 @@ static std::mutex g_portsLock;
 static std::vector<AudioOut2Port> g_ports;
 static std::uint64_t g_portGeneration = 0;
 
-static std::uint16_t OutputForPortType(std::uint16_t portType) {
-    if ((portType & PORT_TYPE_OBJECT_MASK) == PORT_TYPE_OBJECT) return OUTPUT_MAIN;
-    switch (portType & PORT_TYPE_BASE_MASK) {
-        case PORT_TYPE_VOICE:
-        case PORT_TYPE_PERSONAL:
-            return OUTPUT_VOICE;
-        case AUDIO_OUT2_PORT_TYPE_PAD_SPEAKER:
-        case AUDIO_OUT2_PORT_TYPE_PAD_VIBRATION:
-            return OUTPUT_PAD;
-        case PORT_TYPE_AUX:
-            return OUTPUT_AUX;
-        default:
-            return OUTPUT_MAIN;
-    }
+static std::uint16_t OutputForPort(const AudioOut2Port& port) {
+    const bool padSpeakerOnController =
+        AudioOut2RouteForPort(port.type, port.channels) == AudioOut2Route::PadSpeaker &&
+        port.context != nullptr &&
+        port.context->hasPadDevice.load(std::memory_order_acquire);
+    return padSpeakerOnController ? OUTPUT_PAD : OUTPUT_MAIN;
 }
 
 static AudioOut2Port* FromHandle(AudioOut2PortHandle handle) {
@@ -383,7 +367,7 @@ int APS5_VABI sceAudioOut2PortGetState(AudioOut2PortHandle port, AudioOut2PortSt
     if (!entry) return SCE_AUDIO_OUT2_ERROR_INVALID_HANDLE;
     if (!state) return SCE_AUDIO_OUT2_ERROR_INVALID_ARGUMENT;
     AudioOut2PortState result{};
-    result.output = OutputForPortType(entry->type);
+    result.output = OutputForPort(*entry);
     result.num_channels = static_cast<std::uint8_t>(entry->channels);
     result.volume = VOLUME_MAX;
     const int savedErrno = errno;

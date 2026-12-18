@@ -1,7 +1,9 @@
 #include "prx/libSceAudioOut/libSceAudioOut.hpp"
+#include "prx/libSceAudioOut/src/AudioOut2Internal.hpp"
 #include "prx/libSceAudioOut/src/AudioOut2PadMix.hpp"
 #include "SceTypes.hpp"
 
+#include <atomic>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -15,6 +17,8 @@ namespace {
 
 constexpr int errorInvalidArgument = static_cast<int>(0x80260502);
 constexpr int errorInvalidHandle = static_cast<int>(0x80260503);
+constexpr std::uint16_t outputMain = 0x0001;
+constexpr std::uint16_t outputPad = 0x0004;
 constexpr std::int16_t volumeMax = 127;
 constexpr std::uint32_t formatFloat = 0;
 constexpr std::uint32_t frequency = 48000;
@@ -39,6 +43,28 @@ void UnsetEnvironment(const char* name) {
 #endif
 }
 
+void VerifyPortState(AudioOut2PortHandle port, std::uint32_t channels, std::uint16_t expectedOutput) {
+    AudioOut2PortState state{};
+    std::memset(&state, 0xAB, sizeof(state));
+    Require(sceAudioOut2PortGetState(port, &state) == 0);
+    Require(state.output == expectedOutput);
+    Require(state.num_channels == channels);
+    Require(state.volume == volumeMax);
+    Require(state.reroute_counter == 0);
+    Require(state.flags == 0);
+    Require(state.pad1 == 0 && state.pad2 == 0);
+    for (const auto word : state.reserved) Require(word == 0);
+
+    AudioOut2PortState loState{};
+    std::memset(&loState, 0xCD, sizeof(loState));
+    std::uint8_t extra = 0xFF;
+    Require(sceAudioOut2LoPortGetState(port, &loState) == 0);
+    Require(loState.output == expectedOutput);
+    Require(sceAudioOut2LoPortGetStateEx(port, &loState, &extra) == 0);
+    Require(loState.output == expectedOutput);
+    Require(extra == 0);
+}
+
 }
 
 int main() {
@@ -56,23 +82,27 @@ int main() {
     params.queue_depth = 1;
     AudioOut2ContextHandle context = 0;
     Require(sceAudioOut2ContextCreate(&params, nullptr, 0, &context) == 0);
+    auto& internalContext = *reinterpret_cast<AudioOut2Context*>(context);
 
     struct Case {
         std::uint16_t portType;
         std::uint32_t channels;
-        std::uint16_t expectedOutput;
+        std::uint16_t outputWithoutPadDevice;
+        std::uint16_t outputWithPadDevice;
     };
     const Case cases[] = {
-        {0x0000, 2, 0x0001},
-        {0x0001, 2, 0x0001},
-        {0x0002, 1, 0x0040},
-        {AUDIO_OUT2_PORT_TYPE_PAD_SPEAKER, 1, 0x0004},
-        {0x0004, 1, 0x0040},
-        {0x0005, 2, 0x0080},
-        {AUDIO_OUT2_PORT_TYPE_PAD_VIBRATION, 2, 0x0004},
-        {0x0100, 2, 0x0001},
-        {0x0103, 1, 0x0001},
-        {0x0106, 2, 0x0001},
+        {0x0000, 2, outputMain, outputMain},
+        {0x0001, 2, outputMain, outputMain},
+        {0x0002, 1, outputMain, outputMain},
+        {AUDIO_OUT2_PORT_TYPE_PAD_SPEAKER, 1, outputMain, outputPad},
+        {AUDIO_OUT2_PORT_TYPE_PAD_SPEAKER, 2, outputMain, outputPad},
+        {AUDIO_OUT2_PORT_TYPE_PAD_SPEAKER, 8, outputMain, outputMain},
+        {0x0004, 1, outputMain, outputMain},
+        {0x0005, 2, outputMain, outputMain},
+        {AUDIO_OUT2_PORT_TYPE_PAD_VIBRATION, 2, outputMain, outputMain},
+        {0x0100, 2, outputMain, outputMain},
+        {0x0103, 1, outputMain, outputMain},
+        {0x0106, 2, outputMain, outputMain},
     };
 
     for (const Case entry : cases) {
@@ -83,34 +113,25 @@ int main() {
         AudioOut2PortHandle port = 0;
         Require(sceAudioOut2PortCreate(context, &portParam, &port) == 0);
 
-        AudioOut2PortState state{};
-        std::memset(&state, 0xAB, sizeof(state));
-        Require(sceAudioOut2PortGetState(port, &state) == 0);
-        Require(state.output == entry.expectedOutput);
-        Require(state.num_channels == entry.channels);
-        Require(state.volume == volumeMax);
-        Require(state.reroute_counter == 0);
-        Require(state.flags == 0);
-        Require(state.pad1 == 0 && state.pad2 == 0);
-        for (const auto word : state.reserved) Require(word == 0);
+        internalContext.hasPadDevice.store(false, std::memory_order_release);
+        VerifyPortState(port, entry.channels, entry.outputWithoutPadDevice);
 
-        AudioOut2PortState loState{};
-        std::memset(&loState, 0xCD, sizeof(loState));
-        std::uint8_t extra = 0xFF;
-        Require(sceAudioOut2LoPortGetState(port, &loState) == 0);
-        Require(loState.output == entry.expectedOutput);
-        Require(sceAudioOut2LoPortGetStateEx(port, &loState, &extra) == 0);
-        Require(loState.output == entry.expectedOutput);
-        Require(extra == 0);
+        internalContext.hasPadDevice.store(true, std::memory_order_release);
+        VerifyPortState(port, entry.channels, entry.outputWithPadDevice);
+
+        internalContext.hasPadDevice.store(false, std::memory_order_release);
+        VerifyPortState(port, entry.channels, entry.outputWithoutPadDevice);
 
         Require(sceAudioOut2PortGetState(port, nullptr) == errorInvalidArgument);
         Require(sceAudioOut2PortDestroy(port) == 0);
+        AudioOut2PortState state{};
         Require(sceAudioOut2PortGetState(port, &state) == errorInvalidHandle);
     }
 
     AudioOut2PortState dummy{};
     Require(sceAudioOut2PortGetState(0, &dummy) == errorInvalidHandle);
 
+    internalContext.hasPadDevice.store(false, std::memory_order_release);
     Require(sceAudioOut2ContextDestroy(context) == 0);
     std::filesystem::remove(path);
     UnsetEnvironment("SDL_AUDIODRIVER");
