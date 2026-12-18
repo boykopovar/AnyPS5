@@ -150,7 +150,7 @@ int WriteAlgorithmName(LibreSsl::Bio* bio, const void* guestObject) {
             if (name) return WriteText(bio, name);
         }
     }
-    return i2a_ASN1_OBJECT_nid_postfix(bio, &object);
+    return i2a_ASN1_OBJECT_nid_disambig1_nid_postfix(bio, &object);
 }
 
 bool PrintSignatureDump(LibreSsl::Bio* bio, const LibreSsl3Asn1String* guestSignature) {
