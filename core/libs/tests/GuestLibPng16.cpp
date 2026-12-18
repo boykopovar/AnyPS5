@@ -293,9 +293,9 @@ void ChunkWarning() {
     png_set_error_fn_nid_postfix(png, &plainLog, OnError, RecordWarning);
     png_chunk_warning_nid_postfix(png, "plain warning");
     Require(plainLog.lastPng == png && plainLog.lastErrorPtr == &plainLog, "chunk warning error ptr");
-    Require(plainLog.messages.size() == 1 && plainLog.messages[0] == "plain warning", "plain chunk warning message");
+    Require(plainLog.messages.size() == 1 && plainLog.messages[0] == "[00][00][00][00]: plain warning", "plain chunk warning message");
     png_chunk_warning_nid_postfix(png, "");
-    Require(plainLog.messages.size() == 2 && plainLog.messages[1].empty(), "empty chunk warning message");
+    Require(plainLog.messages.size() == 2 && plainLog.messages[1] == "[00][00][00][00]: ", "empty chunk warning message");
     png_destroy_write_struct_nid_postfix(&png, nullptr);
 
     Stream stream;
