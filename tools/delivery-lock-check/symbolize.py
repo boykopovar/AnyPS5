@@ -75,9 +75,18 @@ class Symbols:
             entries = []
             resolved = self.resolve(path)
             if resolved is not None:
-                output = subprocess.run(["nm", "-C", "-n", "--defined-only", resolved], capture_output=True, text=True, check=False).stdout
-                if not output.strip():
-                    output = subprocess.run(["nm", "-C", "-n", "-D", "--defined-only", resolved], capture_output=True, text=True, check=False).stdout
+                output = ""
+                for extra in ([], ["-D"]):
+                    output = subprocess.run(
+                        ["nm", "-C", "-n", *extra, "--defined-only", resolved],
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        check=False,
+                    ).stdout
+                    if output.strip():
+                        break
                 for line in output.splitlines():
                     parts = line.split(" ", 2)
                     if len(parts) == 3 and parts[1] in "tTwWdDbBrRvV" and parts[0]:
