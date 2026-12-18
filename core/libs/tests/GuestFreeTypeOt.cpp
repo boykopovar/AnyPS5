@@ -902,6 +902,30 @@ void Outlines() {
     Require(ot.orientation(&outline) == FT_ORIENTATION_POSTSCRIPT, "counter-clockwise outline");
     Require(ot.orientation(nullptr) == FT_ORIENTATION_TRUETYPE, "null outline orientation");
 
+    constexpr std::int64_t largeOffset = 0x1000100;
+    std::vector<GuestVector> translated{{largeOffset, largeOffset}, {largeOffset + 640, largeOffset},
+                                        {largeOffset + 640, largeOffset + 640}, {largeOffset, largeOffset + 640}};
+    std::vector<unsigned char> translatedTags(4, FT_CURVE_TAG_ON);
+    std::vector<std::uint16_t> translatedContours{3};
+    GuestOutline translatedOutline{1, 4, translated.data(), translatedTags.data(), translatedContours.data(), 0};
+    Require(ot.orientation(&translatedOutline) == FT_ORIENTATION_POSTSCRIPT, "translated counter-clockwise outline");
+
+    std::vector<GuestVector> reversed(translated.rbegin(), translated.rend());
+    GuestOutline reversedOutline{1, 4, reversed.data(), translatedTags.data(), translatedContours.data(), 0};
+    Require(ot.orientation(&reversedOutline) == FT_ORIENTATION_TRUETYPE, "reversed translated clockwise outline");
+
+    std::vector<GuestVector> degenerate{{largeOffset, largeOffset}, {largeOffset + 320, largeOffset}, {largeOffset + 640, largeOffset}};
+    std::vector<std::uint16_t> degenerateContours{2};
+    GuestOutline degenerateOutline{1, 3, degenerate.data(), translatedTags.data(), degenerateContours.data(), 0};
+    Require(ot.orientation(&degenerateOutline) == FT_ORIENTATION_NONE, "degenerate translated outline");
+
+    GuestOutline emptyOutline{};
+    Require(ot.orientation(&emptyOutline) == FT_ORIENTATION_TRUETYPE, "empty outline orientation");
+    GuestOutline zeroContours{0, 4, translated.data(), nullptr, nullptr, 0};
+    Require(ot.orientation(&zeroContours) == FT_ORIENTATION_NONE, "zero contour outline orientation");
+    GuestOutline negativePoints{1, 0x8000, nullptr, nullptr, nullptr, 0};
+    Require(ot.orientation(&negativePoints) == FT_ORIENTATION_TRUETYPE, "signed negative point count orientation");
+
     for (const auto [shift, delta] : {std::pair{0, std::int64_t{0}}, std::pair{2, std::int64_t{-7}}}) {
         Events actual;
         Events expected;
@@ -1231,7 +1255,7 @@ int main(int argc, char** argv) {
     Resolve(charVariantIndex, library, patched, "dPcZ76eZb64", "FT_Face_GetCharVariantIndex_nid_postfix");
 #endif
     CharVariantIndex(charVariantIndex);
-    Resolve(ot.orientation, library, patched, "weVsBCT+TTQ", "FT_Outline_Get_Orientation_nid_postfix");
+    Resolve(ot.orientation, library, patched, "weVsBCT+TTQ", "sceFreeTypeOtOutlineGetOrientation_nid_no_patch");
     Resolve(ot.copy, library, patched, "Bhm8Injl0KA", "FT_Outline_Copy_nid_postfix");
     decltype(&FT_Get_Multi_Master_nid_postfix) multiMaster = nullptr;
 #ifdef _WIN32

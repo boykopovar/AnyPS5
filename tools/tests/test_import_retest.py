@@ -26,6 +26,13 @@ class TrackerTests(unittest.TestCase):
         self.assertIn("CONFLICTING depends on #4", text)
         self.assertNotIn("instructions", text)
 
+    def test_compact_empty_link_cells_survive_the_table_border(self):
+        rows = tracker.tracker_rows("|a|Function||\n|b|Data||")
+        self.assertEqual(rows, tracker.tracker_rows("| a | Function | |\n| b | Data | |"))
+        for malformed in ("|a|Function|||", "||a|Function||", "||b|Data||"):
+            with self.subTest(row=malformed), self.assertRaisesRegex(ValueError, "invalid import row at line 2"):
+                tracker.tracker_rows("|valid|Data| |\n" + malformed)
+
     def test_repository_links(self):
         rows = tracker.tracker_rows("| a | Function | [x](https://www.github.com/boykopovar/AnyPS5/pull/8) "
                                     "[y](https://github.com/boykopovar/anyps5/pull/7/files) "
