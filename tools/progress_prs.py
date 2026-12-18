@@ -27,11 +27,11 @@ def timestamp():
     return datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
 
 
-def collect_open_prs(repo, root, namespace=REFS):
+def collect_open_prs(repo, root, namespace=REFS, base="main"):
     pr_overlap.REPO = repo
     remote = f"{REMOTE}/{repo}.git"
-    pull_requests = pr_overlap.open_prs("main")
-    git(root, "fetch", "--no-tags", "--no-write-fetch-head", "-q", remote, f"+refs/heads/main:{namespace}/base")
+    pull_requests = pr_overlap.open_prs(base)
+    git(root, "fetch", "--no-tags", "--no-write-fetch-head", "-q", remote, f"+refs/heads/{base}:{namespace}/base")
     numbers = sorted(pull_requests)
     for number in numbers:
         pull_requests[number]["ref"] = f"{namespace}/{number}"
@@ -185,10 +185,11 @@ def measure(root, commit):
     return {key: libraries[key] for key in ("done", "total", "percent")}
 
 
-def estimate(repo, root):
+def estimate(repo, root, base="main"):
     namespace = f"{REFS}/{uuid4().hex}"
     try:
-        pull_requests, base_sha = collect_open_prs(repo, root, namespace)
+        pull_requests, base_sha = (collect_open_prs(repo, root, namespace) if base == "main"
+                                   else collect_open_prs(repo, root, namespace, base))
         baseline = measure(root, base_sha)
         combined_sha, included, excluded = integrate_pull_requests(root, pull_requests, base_sha, repo)
         potential = measure(root, combined_sha)
@@ -215,12 +216,13 @@ def estimate(repo, root):
 def main(argv=None):
     parser = argparse.ArgumentParser(description="estimate PRX library progress after combining open pull requests")
     parser.add_argument("--repo", default=os.environ.get("GITHUB_REPOSITORY", "boykopovar/AnyPS5"))
+    parser.add_argument("--base", default="main", help="target base branch for open pull requests")
     parser.add_argument("--root", type=Path, default=ROOT, help="Git checkout used for fetching and scanning")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args(argv)
     if args.output.is_dir():
         parser.error(f"--output must be a file, not a directory: {args.output}")
-    result = estimate(args.repo, args.root)
+    result = estimate(args.repo, args.root, args.base)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
     print(json.dumps(result, indent=2))

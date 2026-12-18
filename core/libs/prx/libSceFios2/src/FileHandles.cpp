@@ -1,5 +1,6 @@
 #include "prx/libSceFios2/include/Api.hpp"
 #include "Runtime.hpp"
+#include "Archive.hpp"
 #include "SceTypes.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libkernel/include/Api.hpp"
@@ -7,6 +8,7 @@
 #include "prx/libkernel/File/include/FileFlags.hpp"
 #include <array>
 #include <cstring>
+#include <limits>
 #include <mutex>
 #include <vector>
 
@@ -58,7 +60,7 @@ SceFiosOp SubmitHandle(const SceFiosOpAttr* attr, SceFiosFH handle, std::int64_t
             return;
         }
         const std::lock_guard lock(file->mutex);
-        if (file->descriptor < 0) {
+        if (file->descriptor < 0 && !file->archiveFile) {
             completion.error = SCE_FIOS_ERROR_BAD_FH;
             return;
         }
@@ -76,6 +78,20 @@ std::int32_t CheckRange(const void* buffer, SceFiosSize length, SceFiosOffset of
 void Transfer(Fios::FileHandle& file, Fios::Completion& completion, void* buffer, SceFiosSize length, SceFiosOffset offset, bool positioned, bool write) {
     if (write ? !CanWrite(file) : !CanRead(file)) {
         completion.error = write ? SCE_FIOS_ERROR_READ_ONLY : SCE_FIOS_ERROR_WRITE_ONLY;
+        return;
+    }
+    if (file.archiveFile) {
+        if (write) {
+            completion.error = SCE_FIOS_ERROR_READ_ONLY;
+            return;
+        }
+        const std::int64_t readOffset = positioned ? offset : file.archiveOffset;
+        const std::int64_t count = Fios::ArchiveReadFile(*file.archiveFile, buffer, static_cast<std::uint64_t>(length), readOffset);
+        if (count < 0) completion.error = static_cast<std::int32_t>(count);
+        else {
+            if (!positioned) file.archiveOffset += count;
+            completion.result = count;
+        }
         return;
     }
     const std::int64_t count = write ? Fios::WriteFully(file.descriptor, buffer, static_cast<std::uint64_t>(length), offset, positioned)
@@ -112,10 +128,20 @@ SceFiosOp StartVectors(const SceFiosOpAttr* attr, SceFiosFH handle, const SceFio
             completion.error = write ? SCE_FIOS_ERROR_READ_ONLY : SCE_FIOS_ERROR_WRITE_ONLY;
             return;
         }
-        std::int64_t position = offset;
+        std::int64_t position = positioned ? offset : file.archiveOffset;
         for (const SceFiosBuffer& vector : vectors) {
-            const std::int64_t count = write ? Fios::WriteFully(file.descriptor, vector.pPtr, vector.length, position, positioned)
-                                             : Fios::ReadFully(file.descriptor, vector.pPtr, vector.length, position, positioned);
+            std::int64_t count = 0;
+            if (file.archiveFile) {
+                if (write) {
+                    if (completion.result == 0) completion.error = SCE_FIOS_ERROR_READ_ONLY;
+                    return;
+                }
+                count = Fios::ArchiveReadFile(*file.archiveFile, vector.pPtr, vector.length, position);
+                if (count > 0 && !positioned) file.archiveOffset += count;
+            } else {
+                count = write ? Fios::WriteFully(file.descriptor, vector.pPtr, vector.length, position, positioned)
+                              : Fios::ReadFully(file.descriptor, vector.pPtr, vector.length, position, positioned);
+            }
             if (count < 0) {
                 if (completion.result == 0) completion.error = static_cast<std::int32_t>(count);
                 return;
@@ -147,7 +173,34 @@ SceFiosOp StartOpen(const SceFiosOpAttr* attr, SceFiosFH* outFH, const char* pat
         if ((flags & SCE_FIOS_O_TRUNC) != 0) native |= SCE_KERNEL_O_TRUNC;
         const std::uint16_t mode = nativeMode == DefaultNativeMode ? CreateMode : static_cast<std::uint16_t>(nativeMode);
         const std::int32_t intent = (flags & (SCE_FIOS_O_WRITE | SCE_FIOS_O_CREAT | SCE_FIOS_O_TRUNC | SCE_FIOS_O_APPEND)) != 0 ? 1 : 0;
-        const int descriptor = sceKernelOpen(Fios::ResolveOverlay(target, intent).c_str(), native, (flags & SCE_FIOS_O_CREAT) != 0 ? mode : 0);
+        const std::string resolved = Fios::ResolveOverlay(target, intent);
+        bool archiveDirectory = false;
+        if (auto archiveFile = Fios::ArchiveOpenFile(resolved, &archiveDirectory)) {
+            if (intent != 0) {
+                completion.error = SCE_FIOS_ERROR_READ_ONLY;
+                return;
+            }
+            auto file = std::make_shared<Fios::FileHandle>();
+            file->archiveFile = std::move(archiveFile);
+            file->path = target;
+            file->params = params;
+            if ((file->params.openFlags & (SCE_FIOS_O_READ | SCE_FIOS_O_WRITE)) == 0) file->params.openFlags |= SCE_FIOS_O_READ;
+            const SceFiosFH handle = Fios::AddFile(file);
+            if (handle < 0) {
+                completion.error = handle;
+                return;
+            }
+            if (!Fios::CopyOut(outFH, &handle, sizeof(handle))) {
+                Fios::RemoveFile(handle);
+                completion.error = SCE_FIOS_ERROR_BAD_PTR;
+            }
+            return;
+        }
+        if (archiveDirectory) {
+            completion.error = SCE_FIOS_ERROR_NOT_A_FILE;
+            return;
+        }
+        const int descriptor = sceKernelOpen(resolved.c_str(), native, (flags & SCE_FIOS_O_CREAT) != 0 ? mode : 0);
         if (descriptor < 0) {
             completion.error = Fios::FromKernelError(descriptor);
             return;
@@ -187,6 +240,10 @@ SceFiosOp StartClose(const SceFiosOpAttr* attr, SceFiosFH handle, Fios::Executio
             return;
         }
         const std::lock_guard lock(file->mutex);
+        if (file->archiveFile) {
+            file->archiveFile.reset();
+            return;
+        }
         completion.error = Fios::FromKernelError(sceKernelClose(file->descriptor));
         file->descriptor = -1;
     }, policy);
@@ -195,20 +252,27 @@ SceFiosOp StartClose(const SceFiosOpAttr* attr, SceFiosFH handle, Fios::Executio
 SceFiosOp StartStat(const SceFiosOpAttr* attr, SceFiosFH handle, SceFiosStat* outStatus, Fios::ExecutionPolicy policy = Fios::Async) {
     return SubmitHandle(attr, handle, 0, 0, nullptr, SCE_FIOS_OK, [outStatus](Fios::FileHandle& file, Fios::Completion& completion) {
         SceFiosStat stat{};
-        if (const std::int32_t error = Fios::StatDescriptor(file.descriptor, stat)) completion.error = error;
-        else if (outStatus == nullptr || !Fios::CopyOut(outStatus, &stat, sizeof(stat))) completion.error = SCE_FIOS_ERROR_BAD_PTR;
+        if (file.archiveFile) {
+            stat.fileSize = static_cast<SceFiosOffset>(file.archiveFile->uncompressedSize);
+            stat.mode = 0100444;
+        } else if (const std::int32_t error = Fios::StatDescriptor(file.descriptor, stat)) {
+            completion.error = error;
+            return;
+        }
+        if (outStatus == nullptr || !Fios::CopyOut(outStatus, &stat, sizeof(stat))) completion.error = SCE_FIOS_ERROR_BAD_PTR;
     }, policy);
 }
 
 SceFiosOp StartTruncate(const SceFiosOpAttr* attr, SceFiosFH handle, SceFiosSize length, Fios::ExecutionPolicy policy = Fios::Async) {
     return SubmitHandle(attr, handle, length, 0, nullptr, length < 0 ? SCE_FIOS_ERROR_BAD_SIZE : SCE_FIOS_OK, [length](Fios::FileHandle& file, Fios::Completion& completion) {
-        if (!CanWrite(file)) completion.error = SCE_FIOS_ERROR_READ_ONLY;
+        if (!CanWrite(file) || file.archiveFile) completion.error = SCE_FIOS_ERROR_READ_ONLY;
         else completion.error = Fios::FromKernelError(sceKernelFtruncate(file.descriptor, length));
     }, policy);
 }
 
 SceFiosOp StartSync(const SceFiosOpAttr* attr, SceFiosFH handle, Fios::ExecutionPolicy policy = Fios::Async) {
     return SubmitHandle(attr, handle, 0, 0, nullptr, SCE_FIOS_OK, [](Fios::FileHandle& file, Fios::Completion& completion) {
+        if (file.archiveFile) return;
         completion.error = Fios::FromKernelError(sceKernelFsync(file.descriptor));
     }, policy);
 }
@@ -373,6 +437,19 @@ SceFiosOffset APS5_VABI sceFiosFHSeek(SceFiosFH fh, SceFiosOffset offset, std::i
     const auto file = Fios::FindFile(fh);
     if (!file) return SCE_FIOS_ERROR_BAD_FH;
     const std::lock_guard lock(file->mutex);
+    if (file->archiveFile) {
+        std::int64_t base = 0;
+        if (whence == SCE_FIOS_SEEK_CUR) base = file->archiveOffset;
+        else if (whence == SCE_FIOS_SEEK_END) base = static_cast<std::int64_t>(file->archiveFile->uncompressedSize);
+        if ((offset > 0 && base > std::numeric_limits<std::int64_t>::max() - offset) ||
+            (offset < 0 && base < std::numeric_limits<std::int64_t>::min() - offset)) {
+            return SCE_FIOS_ERROR_BAD_OFFSET;
+        }
+        const std::int64_t next = base + offset;
+        if (next < 0) return SCE_FIOS_ERROR_BAD_OFFSET;
+        file->archiveOffset = next;
+        return next;
+    }
     if (file->descriptor < 0) return SCE_FIOS_ERROR_BAD_FH;
     const std::int64_t position = sceKernelLseek(file->descriptor, offset, whence);
     return position < 0 ? Fios::FromKernelError(position) : position;
@@ -386,6 +463,7 @@ SceFiosSize APS5_VABI sceFiosFHGetSize(SceFiosFH fh) {
     const auto file = Fios::FindFile(fh);
     if (!file) return SCE_FIOS_ERROR_BAD_FH;
     const std::lock_guard lock(file->mutex);
+    if (file->archiveFile) return static_cast<SceFiosSize>(file->archiveFile->uncompressedSize);
     SceFiosStat stat{};
     if (file->descriptor < 0) return SCE_FIOS_ERROR_BAD_FH;
     if (const std::int32_t error = Fios::StatDescriptor(file->descriptor, stat)) return error;

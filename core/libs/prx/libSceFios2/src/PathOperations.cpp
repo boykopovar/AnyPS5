@@ -1,5 +1,6 @@
 #include "prx/libSceFios2/include/Api.hpp"
 #include "Runtime.hpp"
+#include "Archive.hpp"
 #include "SceTypes.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libkernel/include/Api.hpp"
@@ -94,6 +95,17 @@ SceFiosOp StartFileRead(const SceFiosOpAttr* attr, const char* path, void* buffe
     return SubmitPath(attr, path, ReadIntent, length, offset, buffer, [=](const std::string& target, Fios::Completion& completion) {
         if (invalid != SCE_FIOS_OK) {
             completion.error = invalid;
+            return;
+        }
+        bool archiveDirectory = false;
+        if (const auto archiveFile = Fios::ArchiveOpenFile(target, &archiveDirectory)) {
+            const std::int64_t count = Fios::ArchiveReadFile(*archiveFile, buffer, static_cast<std::uint64_t>(length), offset);
+            if (count < 0) completion.error = static_cast<std::int32_t>(count);
+            else completion.result = count;
+            return;
+        }
+        if (archiveDirectory) {
+            completion.error = SCE_FIOS_ERROR_NOT_A_FILE;
             return;
         }
         const int descriptor = sceKernelOpen(target.c_str(), SCE_KERNEL_O_RDONLY, 0);

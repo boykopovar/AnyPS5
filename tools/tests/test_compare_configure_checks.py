@@ -95,6 +95,17 @@ class Tests(unittest.TestCase):
             "after": {"value": "1", "help": "Test new help"},
         }])
 
+    def test_multiline_probe_help_change(self):
+        a, b = self.root / "a", self.root / "b"
+        for path, detail in ((a, "old"), (b, "new")):
+            path.write_text(f"//Test FEATURE\n//\\n{detail}\nFEATURE:INTERNAL=1\n", encoding="utf-8")
+        result = self.run_tool(a, b)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["changed"], [{
+            "name": "FEATURE", "before": {"value": "1", "help": "Test FEATURE\nold"},
+            "after": {"value": "1", "help": "Test FEATURE\nnew"},
+        }])
+
     def test_variable_probe_change_is_reported(self):
         baseline, candidate = self.root / "baseline", self.root / "candidate"
         for cache, value in ((baseline, "1"), (candidate, "")):
