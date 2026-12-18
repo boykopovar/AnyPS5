@@ -350,6 +350,8 @@ int APS5_VABI SSL_CTX_up_ref_nid_postfix(LibreSslCtx* ctx);
 int APS5_VABI SSL_SESSION_up_ref_nid_postfix(LibreSsl3SslSession* session);
 void APS5_VABI SSL_SESSION_free_nid_disambig1_nid_postfix(LibreSsl3SslSession* session);
 int APS5_VABI SSL_set_session_nid_disambig1_nid_postfix(LibreSslSsl* ssl, LibreSsl3SslSession* session);
+LibreSsl3SslSession* APS5_VABI SSL_get1_session_nid_disambig1_nid_postfix(LibreSsl3Ssl* ssl);
+LibreSsl3X509* APS5_VABI SSL_get_peer_certificate_nid_disambig1_nid_postfix(const LibreSsl3Ssl* ssl);
 std::size_t APS5_VABI SSL_get_client_random_nid_postfix(const LibreSsl3Ssl* ssl, unsigned char* out, std::size_t maxOut);
 int APS5_VABI SSL_up_ref_nid_postfix(LibreSslSsl* ssl);
 int APS5_VABI X509_PUBKEY_get0_param_nid_postfix(void** publicKeyAlgorithm, const unsigned char** publicKey, int* publicKeyLength, void** algorithm, const void* pub);

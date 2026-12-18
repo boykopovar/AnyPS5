@@ -1018,6 +1018,19 @@ if(BUILD_TESTING)
     endif()
 endif()
 
+if(BUILD_TESTING)
+    add_test_executable(guest_libressl_session_accessors_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/SessionAccessors.cpp)
+    target_include_directories(guest_libressl_session_accessors_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_libressl_session_accessors_tests PRIVATE libSceLibreSsl libc)
+    configure_windows_unwind(guest_libressl_session_accessors_tests)
+    add_test(NAME guest_libressl_session_accessors COMMAND guest_libressl_session_accessors_tests)
+    set_tests_properties(guest_libressl_session_accessors PROPERTIES TIMEOUT 20)
+    if(WIN32)
+        set_tests_properties(guest_libressl_session_accessors PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceLibreSsl>")
+    endif()
+endif()
+
 target_sources(libSceLibreSsl PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/PemWriteX509.cpp)
 
 if(BUILD_TESTING)

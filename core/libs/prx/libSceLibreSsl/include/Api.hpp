@@ -735,7 +735,7 @@ struct LibreSslSession {
     std::int32_t references;
     std::int32_t padding;
     const void* cipher;
-    unsigned long cipherId;
+    std::uint64_t cipherId;
     void* ciphers;
     char* tlsextHostname;
     unsigned char* tlsextTick;
@@ -1020,7 +1020,7 @@ std::int64_t APS5_VABI SSL_ctrl_nid_postfix(LibreSslSsl* ssl, int command, std::
 void APS5_VABI SSL_free_nid_postfix(LibreSslSsl* ssl);
 void APS5_VABI SSL_get0_alpn_selected_nid_postfix(const LibreSslSsl* ssl, const unsigned char** data, unsigned int* length);
 void* APS5_VABI SSL_get0_param_nid_postfix(const LibreSslSsl* ssl);
-void* APS5_VABI SSL_get1_session_nid_postfix(LibreSslSsl* ssl);
+LibreSslSession* APS5_VABI SSL_get1_session_nid_postfix(LibreSslSsl* ssl);
 void* APS5_VABI SSL_get_SSL_CTX_nid_postfix(const LibreSslSsl* ssl);
 void* APS5_VABI SSL_get_certificate_nid_postfix(const LibreSslSsl* ssl);
 const void* APS5_VABI SSL_get_current_cipher_nid_postfix(const LibreSslSsl* ssl);
