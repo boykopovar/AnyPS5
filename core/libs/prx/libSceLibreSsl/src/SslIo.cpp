@@ -484,6 +484,8 @@ LibreSsl::Bio& SharedBio(LibreSslSsl& ssl, const char* function) {
     auto* write = static_cast<LibreSsl::Bio*>(ssl.wbio);
     if (!read || !write) Unmodelled(function, "the connection has no BIO");
     if (read != write) Unmodelled(function, "separate read and write BIOs");
+    if (read->callback) Unmodelled(function, "a BIO callback is set");
+    if (read->next && !(read->method && (read->method->type & BioTypeDescriptor))) Unmodelled(function, "a filter BIO is in front of the socket");
     return *read;
 }
 

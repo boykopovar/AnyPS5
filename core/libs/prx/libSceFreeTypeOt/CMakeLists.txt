@@ -1,5 +1,5 @@
 add_library(libSceFreeTypeOt SHARED EXCLUDE_FROM_ALL Export.cpp ../libSceFreeType/src/OutlineBorders.cpp
-        ../libSceFreeType/src/OutlineDecompose.cpp ../libSceFreeType/src/OutlineOrientation.cpp ../libSceFreeType/src/Trigonometry.cpp
+        ../libSceFreeType/src/OutlineDecompose.cpp ../libSceFreeType/src/OutlineCopy.cpp
         ../libSceFreeType/src/MemoryRecord.cpp)
 target_include_directories(libSceFreeTypeOt PRIVATE ${LIBS_INCLUDE_DIR})
 include("${CMAKE_CURRENT_LIST_DIR}/Stream.cmake")
@@ -13,6 +13,7 @@ endif()
 configure_windows_unwind(libSceFreeTypeOt)
 
 target_sources(libSceFreeTypeOt PRIVATE ForwardExports.cpp)
+target_sources(libSceFreeTypeOt PRIVATE src/Corner.cpp)
 if(APPLE)
     target_link_options(libSceFreeTypeOt PRIVATE "LINKER:-needed_library,$<TARGET_FILE:libSceFreeType>")
     add_dependencies(libSceFreeTypeOt libSceFreeType)
@@ -74,6 +75,7 @@ if(BUILD_TESTING)
     endif()
 
     add_test_executable(guest_freetype_ot_tests NO_RUNTIME_DLL_STAGING ${LIBS_INCLUDE_DIR}/tests/GuestFreeTypeOt.cpp)
+    target_compile_definitions(guest_freetype_ot_tests PRIVATE ANYPS5_FREETYPE_BUNDLED=$<NOT:$<BOOL:${ANYPS5_USE_SYSTEM_DEPS}>>)
     target_include_directories(guest_freetype_ot_tests PRIVATE ${LIBS_INCLUDE_DIR})
     target_link_libraries(guest_freetype_ot_tests PRIVATE freetype ${CMAKE_DL_LIBS})
     if(WIN32)
@@ -267,6 +269,7 @@ if(BUILD_TESTING)
 endif()
 
 target_sources(libSceFreeTypeOt PRIVATE src/OutlineTransform.cpp)
+target_sources(libSceFreeTypeOt PRIVATE src/Synth.cpp)
 if(BUILD_TESTING)
     add_test_executable(guest_freetype_ot_outline_transform_tests ${LIBS_INCLUDE_DIR}/tests/GuestFreeTypeOtOutlineTransform.cpp)
     target_include_directories(guest_freetype_ot_outline_transform_tests PRIVATE ${LIBS_INCLUDE_DIR})

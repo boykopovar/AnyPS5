@@ -68,6 +68,22 @@ void CheckSimulate() {
     }
 }
 
+void CheckDebugSetters() {
+    Require(sceAvSettingDebugSetDiagState(nullptr) == Error0002, "DiagState answers 0x802A0002 for null");
+    auto throws = [](auto&& action) {
+        try {
+            action();
+        } catch (const std::runtime_error&) {
+            return true;
+        }
+        return false;
+    };
+    Require(throws([] { sceAvSettingDebugSetDiagState(reinterpret_cast<const void*>(std::uintptr_t{1})); }), "DiagState still throws for a non-null argument");
+    std::uint8_t buffer[16]{};
+    Require(sceAvSettingDebugSetHdmiMonitorInfo(buffer) == Error0002, "HdmiMonitorInfo answers 0x802A0002 for a buffer");
+    Require(throws([] { sceAvSettingDebugSetHdmiMonitorInfo(nullptr); }), "HdmiMonitorInfo still throws for null");
+}
+
 void CheckMeasuredMonitorAnswers() {
     auto faults = [](auto&& action) {
         try {
@@ -104,6 +120,7 @@ int main() {
     CheckMetadata();
     CheckPointerCalls();
     CheckSimulate();
+    CheckDebugSetters();
     CheckMeasuredMonitorAnswers();
     return 0;
 }
