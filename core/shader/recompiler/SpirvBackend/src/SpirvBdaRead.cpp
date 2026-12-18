@@ -217,6 +217,15 @@ std::uint32_t DefineBdaSpanReadFunction(SpirvEmitterState& state, bool coherent,
     state.module.AddFunction(spv::OpFunctionParameter, u32, used);
     state.module.AddFunction(spv::OpFunctionParameter, u32, instruction);
     EmitLabel(state, state.module.AllocateId());
+    const auto empty = state.module.AllocateId();
+    const auto nonempty = state.module.AllocateId();
+    const auto unused = Binary(state, spv::OpIEqual, boolean, used, zero);
+    state.module.AddFunction(spv::OpSelectionMerge, nonempty, spv::SelectionControlMaskNone);
+    state.module.AddFunction(spv::OpBranchConditional, unused, empty, nonempty);
+    EmitLabel(state, empty);
+    const auto none = state.module.Constant(spv::OpConstantComposite, values, zero, zero, zero, zero);
+    state.module.AddFunction(spv::OpReturnValue, stops ? state.module.Constant(spv::OpConstantComposite, result, none, zero) : none);
+    EmitLabel(state, nonempty);
     const auto first = EmitGlsl<GLSLstd450FindILsb, IrType::U32>(state, used);
     const auto last = EmitGlsl<GLSLstd450FindUMsb, IrType::U32>(state, used);
     const auto firstBytes = Binary(state, spv::OpShiftLeftLogical, u32, first, ConstantU32(state, 2u));
@@ -375,6 +384,27 @@ void DefineBdaSpanReadFunctions(SpirvEmitterState& state) {
     }
     state.bdaStopsInvocations = stops;
     state.bdaStopValue = 0;
+}
+
+std::uint32_t EmitBdaGuardedDwordRead(SpirvValueEmitContext& ctx, const IrValue& inst, std::uint32_t address, std::uint32_t enable) {
+    auto& state = ctx.state;
+    if (state.bdaProbeFunction == 0) return EmitValueOrZeroIfCondition(state, enable, [&] { return EmitBdaRead(ctx, inst, address, 32u); });
+    const auto function = state.bdaSpanReadFunctions[state.bdaStopsInvocations][BdaCoherent(state, inst)];
+    if (function == 0) ctx.Fail(inst, "BDA span read function is missing");
+    const auto u32 = TypeU32(state);
+    const auto used = Select(state, u32, enable, ConstantU32(state, 1u), ConstantU32(state, 0u));
+    const auto read = state.module.AllocateId();
+    state.module.AddFunction(spv::OpFunctionCall, BdaSpanReadResultType(state), read, function, address, ConstantU32(state, 0u), used, BdaInstructionPc(state, inst));
+    const auto value = state.module.AllocateId();
+    if (!state.bdaStopsInvocations) {
+        state.module.AddFunction(spv::OpCompositeExtract, u32, value, read, 0u);
+        return value;
+    }
+    const auto stopped = state.module.AllocateId();
+    state.module.AddFunction(spv::OpCompositeExtract, u32, stopped, read, 1u);
+    StopBdaInvocationIf(state, Binary(state, spv::OpINotEqual, TypeBool(state), stopped, ConstantU32(state, 0u)));
+    state.module.AddFunction(spv::OpCompositeExtract, u32, value, read, 0u, 0u);
+    return value;
 }
 
 // APS5_BDA_BYTE_READS=1 restores one lookup and one byte load per byte for every read.
