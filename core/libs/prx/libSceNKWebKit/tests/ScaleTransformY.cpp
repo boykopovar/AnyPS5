@@ -1,4 +1,5 @@
 #include "prx/libSceNKWebKit/include/LegacyExports.hpp"
+#include "prx/libc/include/General.hpp"
 
 #include <array>
 #include <bit>
@@ -71,7 +72,7 @@ static bool Throws(const WebCore::ScaleTransformOperation* self) {
     errno = 123;
     try {
         static_cast<void>(_ZNK7WebCore23ScaleTransformOperation1yEv(self));
-    } catch (const std::runtime_error&) {
+    } catch (const GuestFaultError&) {
         Require(errno == 123);
         return true;
     }
