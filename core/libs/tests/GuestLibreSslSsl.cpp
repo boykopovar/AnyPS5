@@ -6,6 +6,7 @@
 #include "prx/libSceLibreSsl/include/Error.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include <array>
+#include <cerrno>
 #include "prx/libSceLibreSsl/include/Error.hpp"
 #include <cstddef>
 #include <cstdint>
@@ -190,6 +191,9 @@ static void TestVerifyResult() {
     Require(SSL_get_verify_result_nid_postfix(Ssl(&ssl)) == INT64_C(0x100000002));
     ssl.verifyResult = -1;
     Require(SSL_get_verify_result_nid_postfix(Ssl(&ssl)) == -1);
+    errno = 71;
+    RequireThrows([&] { SSL_get_verify_result_nid_postfix(reinterpret_cast<const LibreSslSsl*>(std::uintptr_t{0x10})); });
+    Require(errno == 71);
 }
 
 static void TestGetPeerCertificateNullPaths() {

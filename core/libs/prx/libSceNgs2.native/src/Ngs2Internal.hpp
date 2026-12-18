@@ -77,6 +77,14 @@ struct Ngs2ReverbDeleter {
 
 using Ngs2Reverb = std::unique_ptr<Ngs2ReverbState, Ngs2ReverbDeleter>;
 
+struct Ngs2RenderScratch;
+
+struct Ngs2RenderScratchDeleter {
+    void operator()(Ngs2RenderScratch* scratch) const;
+};
+
+using Ngs2RenderScratchPtr = std::unique_ptr<Ngs2RenderScratch, Ngs2RenderScratchDeleter>;
+
 struct Ngs2Voice;
 
 struct Ngs2ReturnCode {
@@ -168,6 +176,12 @@ struct Ngs2SubmixerCompressor {
     Ngs2SubmixerVoiceCompressorParam param{};
     std::vector<float> keySamples;
     std::array<float, NGS2_MAX_CHANNELS> gain{};
+    bool cachedCoefficients = false;
+    float cachedAttackTime = 0.0f;
+    float cachedReleaseTime = 0.0f;
+    std::uint32_t cachedSampleRate = 0;
+    float cachedAttack = 0.0f;
+    float cachedRelease = 0.0f;
 };
 
 struct Ngs2QueuedCallback {
@@ -321,17 +335,18 @@ struct Ngs2Voice {
     bool rendering = false;
     bool rendered = false;
     bool hasSamples = false;
+    std::uint32_t renderIndex = 0;
 
     void SetEvent(std::uint32_t eventId);
     void ApplyPendingControls();
     bool KilledForRender() const { return std::atomic_ref<bool>(killCurrent).load(std::memory_order_relaxed); }
     void KillForRender(bool killed) { std::atomic_ref<bool>(killCurrent).store(killed, std::memory_order_relaxed); }
     void ResetSetup();
-    bool IsSampler() const;
-    bool IsMixer() const;
-    bool IsMastering() const;
+    inline bool IsSampler() const;
+    inline bool IsMixer() const;
+    inline bool IsMastering() const;
     std::uint32_t UserFxFlags(std::uint32_t flags) const;
-    const std::uint8_t* WaveformData() const;
+    const std::uint8_t* WaveformData() const { return waveformData; }
     std::uint32_t InputChannels() const { return inputChannels != 0 ? inputChannels : channels; }
     std::vector<float>& Samples(std::uint32_t buffer) { return buffer == 0 ? samples : customBuffers.at(buffer - 1); }
     const std::vector<float>& Samples(std::uint32_t buffer) const { return buffer == 0 ? samples : customBuffers.at(buffer - 1); }
@@ -373,6 +388,19 @@ struct Ngs2Rack {
     bool destroying = false;
 };
 
+inline bool Ngs2Voice::IsSampler() const {
+    return rack != nullptr && (rack->rackId == SCE_NGS2_RACK_ID_SAMPLER || rack->rackId == SCE_NGS2_RACK_ID_CUSTOM_SAMPLER);
+}
+
+inline bool Ngs2Voice::IsMixer() const {
+    return rack != nullptr && (rack->rackId == SCE_NGS2_RACK_ID_SUBMIXER || rack->rackId == SCE_NGS2_RACK_ID_CUSTOM_SUBMIXER ||
+        rack->rackId == SCE_NGS2_RACK_ID_MASTERING || rack->rackId == SCE_NGS2_RACK_ID_CUSTOM_MASTERING);
+}
+
+inline bool Ngs2Voice::IsMastering() const {
+    return rack != nullptr && (rack->rackId == SCE_NGS2_RACK_ID_MASTERING || rack->rackId == SCE_NGS2_RACK_ID_CUSTOM_MASTERING);
+}
+
 struct Ngs2Stream {
     Ngs2System* system = nullptr;
     bool destroying = false;
@@ -404,11 +432,14 @@ struct Ngs2System {
     std::array<std::array<std::uint8_t, 24>, 32> slotData{};
     std::array<bool, 32> slotSet{};
     float unnamedParam = 0.0f;
+    std::uint64_t topologyGeneration = 1;
+    bool renderScratchInUse = false;
+    Ngs2RenderScratchPtr renderScratch;
 };
 
 std::string Ngs2Hex(std::uint32_t value);
 std::size_t Ngs2PcmSampleBytes(std::uint32_t waveformType);
-void Ngs2ReadPcmFrame(std::uint32_t waveformType, std::uint32_t channels, const std::uint8_t* frame, float* output);
+void Ngs2ReadPcmFrames(std::uint32_t waveformType, std::uint32_t channels, const std::uint8_t* frames, float* dest, std::uint32_t stride, std::uint32_t count);
 void Ngs2SetPeakMeter(Ngs2Voice& voice, std::uint32_t detectType);
 void Ngs2UpdatePeakMeter(Ngs2Voice& voice, std::uint32_t grain);
 std::recursive_mutex& Ngs2Mutex();
@@ -470,7 +501,9 @@ std::size_t Ngs2Atrac9BlockBytes(const Ngs2Atrac9Frame& frame, const Ngs2Wavefor
 bool Ngs2Atrac9FrameInfo(const Ngs2WaveformFormat& format, Ngs2Atrac9Frame& frame);
 void Ngs2PublishBlockCount(Ngs2Voice& voice);
 void Ngs2PublishBlockQueue(Ngs2Voice& voice);
-bool Ngs2DecodePending(const Ngs2Voice& voice);
+inline bool Ngs2DecodePending(const Ngs2Voice& voice) {
+    return voice.waveformType == SCE_NGS2_WAVEFORM_TYPE_ATRAC9 ? voice.atrac9.remainingSamples != 0 : voice.pcmRemaining != 0;
+}
 void Ngs2DetachPendingPatches(Ngs2Voice& voice, const Ngs2Rack& rack);
 std::uint32_t Ngs2PendingChannels(const Ngs2Voice& voice);
 void Ngs2RestartAtrac9(Ngs2Voice& voice);
@@ -511,7 +544,23 @@ void Ngs2ClearCustomReverb(Ngs2Voice& voice);
 void Ngs2ResetCustomReverb(Ngs2Voice& voice);
 bool Ngs2ProcessReverb(Ngs2Voice& voice, std::uint32_t grain, std::uint32_t sampleRate);
 void Ngs2ProcessLegacyUserFx(Ngs2Voice& voice, std::uint32_t grain, std::uint32_t sampleRate);
-void Ngs2PublishSamplerState(Ngs2Voice& voice);
+inline void Ngs2PublishSamplerState(Ngs2Voice& voice) {
+    auto& state = voice.publishedSampler;
+    if (voice.state == Ngs2PlayState::Empty) {
+        if (state.envelope_height != 0.0f || state.voice_state.state_flags != voice.stateFlags) {
+            state = {};
+            state.voice_state.state_flags = voice.stateFlags;
+        }
+        return;
+    }
+    state.voice_state.state_flags = voice.stateFlags;
+    state.envelope_height = 1.0f;
+    state.peak_height = voice.peakHeight;
+    state.num_decoded_samples = voice.decodedSamples;
+    state.decoded_data_size = voice.decodedBytes;
+    state.user_data = voice.waveformUserData;
+    state.waveform_data = voice.waveformData;
+}
 void Ngs2ResetJobSchedulerOption(Ngs2JobSchedulerOption& option);
 void Ngs2ResetUserFx2(Ngs2Voice& voice);
 void Ngs2RenderSystem(Ngs2System& system, const Ngs2RenderBufferInfo* bufferInfo, std::uint32_t numBufferInfo);

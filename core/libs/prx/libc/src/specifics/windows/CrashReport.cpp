@@ -3,6 +3,8 @@
 #include <tlhelp32.h>
 #include "prx/libc/include/CallTrace.hpp"
 #include "prx/libc/include/FailureReport.hpp"
+#include "prx/libc/include/HangWatchdogConfig.hpp"
+#include "prx/libc/include/SyncTrace.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/HostFault.hpp"
 #include "prx/libc/include/LogFile.hpp"
@@ -662,6 +664,7 @@ LONG WINAPI ReportCrash(EXCEPTION_POINTERS* info) {
     ReportCallTrace(g_faultScratch);
     std::fflush(stderr);
     ReportAllThreads(g_faultScratch);
+    SyncTraceReportRing_nid_no_patch();
     LibcRunFailureReports_nid_no_patch();
     std::fflush(stderr);
     return EXCEPTION_CONTINUE_SEARCH;
@@ -839,6 +842,7 @@ void ReportBacktrace(const char* what, bool reportThreads) {
     }
     ReportStackCandidates(reinterpret_cast<std::uint64_t>(__builtin_frame_address(0)), 32, 0x4000);
     ReportCallTrace(g_faultScratch);
+    SyncTraceReportRing_nid_no_patch();
     if (reportThreads) ReportAllThreads(g_faultScratch);
     std::fflush(stderr);
 }
@@ -893,14 +897,12 @@ const bool g_crashReportInstalled = [] {
     g_clwbTrace = IsEnvironmentSet("APS5_TRACE_CLWB");
     g_installedHandlers.Install();
     InstallWatch();
-    if (const char* hang = std::getenv("APS5_HANG_DUMP_SECS")) {
-        unsigned long long seconds = 0;
-        if (hang[0] >= '0' && hang[0] <= '9') {
-            char* end = nullptr;
-            const auto value = std::strtoull(hang, &end, 10);
-            if (end && *end == 0) seconds = value;
-        }
-        if (seconds > 0 && PinSelfModule()) CreateThread(nullptr, 0, HangWatchdog, reinterpret_cast<LPVOID>(static_cast<std::uintptr_t>(seconds)), 0, nullptr);
+    const auto hang = Libc::ParseHangDumpSeconds(std::getenv("APS5_HANG_DUMP_SECS"));
+    if (hang.status == Libc::HangDumpParseStatus::Invalid) {
+        Report("[libc] APS5_HANG_DUMP_SECS: ignoring invalid value (expected 1 to %llu seconds, or 0 to disable)\n",
+               static_cast<unsigned long long>(Libc::MaxHangDumpSeconds));
+    } else if (hang.status == Libc::HangDumpParseStatus::Enabled && PinSelfModule()) {
+        CreateThread(nullptr, 0, HangWatchdog, reinterpret_cast<LPVOID>(static_cast<std::uintptr_t>(hang.seconds)), 0, nullptr);
     }
     return true;
 }();
