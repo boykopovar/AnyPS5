@@ -18,6 +18,7 @@
 #include <windows.h>
 #else
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #endif
@@ -783,38 +784,103 @@ static int testXml() {
     return ok ? 0 : 1;
 }
 
+#ifdef _WIN32
+static HANDLE panicSignalPipe = INVALID_HANDLE_VALUE;
+#else
+static int panicSignalFd = -1;
+#endif
+
 static int testPanic() {
 #ifdef _WIN32
+    SECURITY_ATTRIBUTES inherited{sizeof(inherited), nullptr, TRUE};
+    HANDLE readPipe = nullptr;
+    HANDLE writePipe = nullptr;
+    if (!CreatePipe(&readPipe, &writePipe, &inherited, 0)) return 1;
+    if (!SetHandleInformation(readPipe, HANDLE_FLAG_INHERIT, 0)) {
+        CloseHandle(readPipe);
+        CloseHandle(writePipe);
+        return 1;
+    }
     char self[MAX_PATH]{};
     const DWORD pathSize = GetModuleFileNameA(nullptr, self, MAX_PATH);
-    if (pathSize == 0 || pathSize == MAX_PATH) return 1;
+    if (pathSize == 0 || pathSize == MAX_PATH) {
+        CloseHandle(readPipe);
+        CloseHandle(writePipe);
+        return 1;
+    }
     STARTUPINFOA startup{};
     startup.cb = sizeof(startup);
     PROCESS_INFORMATION child{};
-    std::string command = std::string("\"") + self + "\" panic-child";
-    if (!CreateProcessA(self, command.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &startup, &child)) return 1;
+    std::string command = std::string("\"") + self + "\" panic-child " + std::to_string(reinterpret_cast<std::uintptr_t>(writePipe));
+    const BOOL created = CreateProcessA(self, command.data(), nullptr, nullptr, TRUE, 0, nullptr, nullptr, &startup, &child);
+    CloseHandle(writePipe);
+    if (!created) {
+        CloseHandle(readPipe);
+        return 1;
+    }
     const DWORD wait = WaitForSingleObject(child.hProcess, 10000);
-    if (wait != WAIT_OBJECT_0) TerminateProcess(child.hProcess, 1);
+    if (wait != WAIT_OBJECT_0) {
+        TerminateProcess(child.hProcess, 1);
+        WaitForSingleObject(child.hProcess, 1000);
+    }
     DWORD code = 0;
     const BOOL gotCode = GetExitCodeProcess(child.hProcess, &code);
     CloseHandle(child.hThread);
     CloseHandle(child.hProcess);
-    return expect(wait == WAIT_OBJECT_0 && gotCode && code == 42, "sceNpPanic did not raise SIGABRT in child process") ? 0 : 1;
+    char signalByte = 0;
+    DWORD bytesRead = 0;
+    const BOOL gotSignal = ReadFile(readPipe, &signalByte, 1, &bytesRead, nullptr);
+    CloseHandle(readPipe);
+    constexpr DWORD windowsAbortExitCode = 3;
+    constexpr DWORD windowsFailFastExitCode = 0xC0000409u;
+    const bool aborted = wait == WAIT_OBJECT_0 && gotCode && (code == windowsAbortExitCode || code == windowsFailFastExitCode);
+    const bool signaled = gotSignal && bytesRead == 1 && signalByte == 1;
+    return expect(signaled && aborted, "sceNpPanic did not abort via SIGABRT in child process") ? 0 : 1;
 #else
+    int fds[2]{-1, -1};
+    if (::pipe(fds) != 0) return 1;
     const pid_t pid = ::fork();
-    if (pid < 0) return 1;
-    if (pid == 0) {
-        std::signal(SIGABRT, [](int) { std::_Exit(42); });
-        sceNpPanic();
+    if (pid < 0) {
+        ::close(fds[0]);
+        ::close(fds[1]);
+        return 1;
     }
+    if (pid == 0) {
+        ::close(fds[0]);
+        const rlimit noCore{0, 0};
+        setrlimit(RLIMIT_CORE, &noCore);
+        panicSignalFd = fds[1];
+        std::signal(SIGABRT, [](int) {
+            if (panicSignalFd >= 0) {
+                const char signalByte = 1;
+                const ssize_t ignored = ::write(panicSignalFd, &signalByte, 1);
+                (void)ignored;
+            }
+        });
+        sceNpPanic();
+        ::_exit(1);
+    }
+    ::close(fds[1]);
     int status = 0;
-    if (::waitpid(pid, &status, 0) != pid) return 1;
-    return expect(WIFEXITED(status) && WEXITSTATUS(status) == 42, "sceNpPanic did not raise SIGABRT in child process") ? 0 : 1;
+    pid_t waited = -1;
+    do {
+        waited = ::waitpid(pid, &status, 0);
+    } while (waited < 0 && errno == EINTR);
+    char signalByte = 0;
+    ssize_t bytesRead = -1;
+    do {
+        bytesRead = ::read(fds[0], &signalByte, 1);
+    } while (bytesRead < 0 && errno == EINTR);
+    ::close(fds[0]);
+    if (waited != pid) return 1;
+    const bool signaled = bytesRead == 1 && signalByte == 1;
+    const bool aborted = WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT;
+    return expect(signaled && aborted, "sceNpPanic did not abort via SIGABRT in child process") ? 0 : 1;
 #endif
 }
 
 int main(int argc, char** argv) {
-    if (argc != 2) return 2;
+    if (argc != 2 && !(argc == 3 && std::strcmp(argv[1], "panic-child") == 0)) return 2;
     int status = 2;
     if (std::strcmp(argv[1], "ids") == 0) status = testIds();
     else if (std::strcmp(argv[1], "sync") == 0) status = testSync();
@@ -825,11 +891,19 @@ int main(int argc, char** argv) {
     else if (std::strcmp(argv[1], "jws") == 0) status = testJws();
     else if (std::strcmp(argv[1], "xml") == 0) status = testXml();
     else if (std::strcmp(argv[1], "panic") == 0) status = testPanic();
-    else if (std::strcmp(argv[1], "panic-child") == 0) {
+    else if (argc == 3 && std::strcmp(argv[1], "panic-child") == 0) {
 #ifdef _WIN32
+        SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
         _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
+        panicSignalPipe = reinterpret_cast<HANDLE>(static_cast<std::uintptr_t>(std::strtoull(argv[2], nullptr, 10)));
+        std::signal(SIGABRT, [](int) {
+            if (panicSignalPipe != INVALID_HANDLE_VALUE) {
+                const char signalByte = 1;
+                DWORD written = 0;
+                WriteFile(panicSignalPipe, &signalByte, 1, &written, nullptr);
+            }
+        });
 #endif
-        std::signal(SIGABRT, [](int) { std::_Exit(42); });
         sceNpPanic();
     }
     if (status == 0) std::printf("NpCommon %s tests passed\n", argv[1]);
