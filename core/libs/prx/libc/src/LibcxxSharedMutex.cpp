@@ -82,6 +82,35 @@ private:
     GuestUniqueLock lock;
 };
 
+class Gate1Waiter {
+public:
+    Gate1Waiter(GuestSharedMutex* self, std::atomic_ref<unsigned> stateRef) : self(self), stateRef(stateRef) {
+        ++self->padding;
+        stateRef.fetch_or(gate1WaiterBit, std::memory_order_acq_rel);
+    }
+
+    ~Gate1Waiter() {
+        if (!released && --self->padding == 0U) {
+            stateRef.fetch_and(~gate1WaiterBit, std::memory_order_acq_rel);
+        }
+    }
+
+    bool IsLast() const { return self->padding == 1U; }
+
+    void Commit() {
+        --self->padding;
+        released = true;
+    }
+
+    Gate1Waiter(const Gate1Waiter&) = delete;
+    Gate1Waiter& operator=(const Gate1Waiter&) = delete;
+
+private:
+    GuestSharedMutex* self;
+    std::atomic_ref<unsigned> stateRef;
+    bool released = false;
+};
+
 }
 
 extern "C" {
@@ -103,10 +132,9 @@ void APS5_VABI _ZNSt3__119__shared_mutex_base4lockEv_nid_postfix(void* selfAddre
         return;
     Guard guard(self);
     if (!TryAcquireWriteState(stateRef, false)) {
-        ++self->padding;
-        stateRef.fetch_or(gate1WaiterBit, std::memory_order_acq_rel);
-        while (!TryAcquireWriteState(stateRef, self->padding == 1U)) guard.Wait(&self->gate1);
-        --self->padding;
+        Gate1Waiter waiter(self, stateRef);
+        while (!TryAcquireWriteState(stateRef, waiter.IsLast())) guard.Wait(&self->gate1);
+        waiter.Commit();
     }
     while ((stateRef.load(std::memory_order_acquire) & readerMask) != 0U) guard.Wait(&self->gate2);
 }
@@ -132,10 +160,9 @@ void APS5_VABI _ZNSt3__119__shared_mutex_base11lock_sharedEv_nid_postfix(void* s
     }
     Guard guard(self);
     if (TryAcquireSharedState(stateRef, false)) return;
-    ++self->padding;
-    stateRef.fetch_or(gate1WaiterBit, std::memory_order_acq_rel);
-    while (!TryAcquireSharedState(stateRef, self->padding == 1U)) guard.Wait(&self->gate1);
-    --self->padding;
+    Gate1Waiter waiter(self, stateRef);
+    while (!TryAcquireSharedState(stateRef, waiter.IsLast())) guard.Wait(&self->gate1);
+    waiter.Commit();
 }
 
 void APS5_VABI _ZNSt3__119__shared_mutex_base13unlock_sharedEv_nid_postfix(void* selfAddress) {
