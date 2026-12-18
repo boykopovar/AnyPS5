@@ -1,6 +1,7 @@
 #pragma once
 
 #include "SceTypes.hpp"
+#include "prx/libSceNKWebKit/src/WtfStringAbi.hpp"
 
 extern "C" {
 
@@ -1084,7 +1085,7 @@ double APS5_VABI _ZN3WTF37parseDateFromNullTerminatedCharactersEPKc(const char* 
 double APS5_VABI _ZN3WTF37parseDateFromNullTerminatedCharactersEPKcRb(const char* dateString, bool* isLocalTime);
 int APS5_VABI _ZN3WTF3URL23fakeURLWithRelativePartENS_10StringViewE();
 int APS5_VABI _ZN3WTF6String24numberToStringFixedWidthEdj();
-int APS5_VABI _ZN3WTF6String28numberToStringFixedPrecisionEdjNS_29TrailingZerosTruncatingPolicyE();
+NKWebKit::WtfAbi::String APS5_VABI _ZN3WTF6String28numberToStringFixedPrecisionEdjNS_29TrailingZerosTruncatingPolicyE(double value, unsigned precision, std::int32_t trailingZerosPolicy);
 int APS5_VABI _ZN3WTF6String28numberToStringFixedPrecisionEfjNS_29TrailingZerosTruncatingPolicyE();
 int APS5_VABI _ZN3WTF6String6numberEd();
 int APS5_VABI _ZN3WTF6String6numberEf();

@@ -193,6 +193,10 @@ std::string NumberToFixedWidthString(double number, unsigned decimalPlaces) {
 }
 
 std::string NumberToFixedPrecisionString(double number, unsigned significantFigures) {
+    return NumberToFixedPrecisionString(number, significantFigures, true);
+}
+
+std::string NumberToFixedPrecisionString(double number, unsigned significantFigures, bool truncateTrailingZeros) {
     if (!std::isfinite(number)) return SpecialValue(number);
     if (significantFigures < 1 || significantFigures > MaxPrecisionDigits) return std::string();
     const int precision = static_cast<int>(significantFigures);
@@ -231,6 +235,7 @@ std::string NumberToFixedPrecisionString(double number, unsigned significantFigu
     } else {
         CreateDecimalRepresentation(result, digits, decimalPoint, std::max(0, precision - decimalPoint));
     }
+    if (!truncateTrailingZeros) return result;
     auto point = result.find('.');
     if (point == std::string::npos) return result;
     auto pastMantissa = result.find('e', point + 1);
