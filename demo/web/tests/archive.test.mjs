@@ -7,13 +7,17 @@ import { register } from "node:module";
 register("./cdn-loader.mjs", import.meta.url, { data: { url: process.env.ANYPS5_TEST_ZIP_URL, path: process.env.ANYPS5_TEST_ZIP_PATH } });
 
 const site = name => pathToFileURL(path.join(process.argv[2], name)).href;
-const { Archive, memoryEstimate, MEMORY_LIMIT, ICON_LIMIT, packageArchive } = await import(site("archive.mjs"));
+const { Archive, memoryEstimate, MEMORY_LIMIT, CONVERSION_LIMIT, ICON_LIMIT, packageArchive } = await import(site("archive.mjs"));
 const { BlobReader, BlobWriter, Uint8ArrayReader, Uint8ArrayWriter, ZipReader, ZipWriter } = await import(process.env.ANYPS5_TEST_ZIP_URL);
 await import("./archive-reserved.test.mjs");
 const { default: createRelinker } = await import(site("native/relinker_wasm.mjs"));
 const native = await createRelinker();
 const executable = new Uint8Array(await readFile(path.join(process.argv[3], "main.elf")));
 const module = new Uint8Array(await readFile(path.join(process.argv[3], "module.elf")));
+const plainExecutable = new Uint8Array(await readFile(path.join(process.argv[3], "unwrapped.elf")));
+const plainModule = new Uint8Array(await readFile(path.join(process.argv[3], "unwrapped.prx")));
+const wrappedExecutable = new Uint8Array(await readFile(path.join(process.argv[3], "eboot.bin")));
+const wrappedModule = new Uint8Array(await readFile(path.join(process.argv[3], "module.self")));
 const resource = new Uint8Array(2 * 1024 * 1024).fill(65);
 const originalReceipt = new TextEncoder().encode('{"original":true}');
 
@@ -51,6 +55,34 @@ async function zip(entries) {
   for (const [name, bytes, options] of entries) await writer.add(name, bytes ? new Uint8ArrayReader(bytes) : undefined, options);
   return writer.close();
 }
+
+assert.equal(CONVERSION_LIMIT, 512 * 1024 * 1024);
+for (const target of ["windows", "linux"]) {
+  const reference = native.Convert({ name: "eboot.bin", outputName: target === "windows" ? "eboot.exe" : "eboot.elf",
+    target, toIntel: false, executable: plainExecutable, modules: [{ name: "sce_module/library.prx", bytes: plainModule }], icon: null }, () => {});
+  assert.equal(reference.ok, true, reference.error);
+  for (const [main, library] of [[wrappedExecutable, wrappedModule], [plainExecutable, wrappedModule], [wrappedExecutable, plainModule]]) {
+    const entries = [["app/eboot.bin", main], ["app/sce_module/library.prx", library]];
+    for (const files of [await zip(entries), entries.map(([path, bytes]) => ({ path, file: new Blob([bytes]) }))]) {
+      const archive = new Archive(files);
+      try {
+        const summary = await archive.inspect(() => {});
+        assert.equal(summary.modules, 1);
+        assert.equal(summary.selectedBytes, main.length + library.length);
+        const input = await archive.conversionInput(target, false, () => {});
+        const result = native.Convert(input, () => {});
+        assert.equal(result.ok, true, result.error);
+        assert.deepEqual(result.executable, reference.executable);
+        assert.deepEqual(result.modules, reference.modules);
+      } finally { await archive.close(); }
+    }
+  }
+}
+
+const both = new Archive(await zip([["app/eboot.bin", wrappedExecutable], ["app/eboot.elf", executable]]));
+try {
+  assert.equal((await both.inspect(() => {})).name, "eboot.elf");
+} finally { await both.close(); }
 
 const source = await zip([["title/", null, { directory: true }], ["title/program.dat", executable], ["title/sce_module/library.prx.esbak", module], ["title/sce_module/library.prx", new Uint8Array([79, 21, 61, 29])], ["title/sce_module/library.prx.esbak.guest.prx", new Uint8Array([77, 90, 0, 0])], ["title/sce_sys/param.json", new TextEncoder().encode("{}")], ["title/sce_module/assets/helper.elf", executable], ["title/shaders/example.frag", executable], ["title/content/resource.bin", resource]]);
 const folder = [

@@ -335,7 +335,7 @@ private:
 
 class Amd64OnlyConverter : public IAmd64OnlyConverter {
 public:
-    Amd64OnlyConverter(const Amd64OnlyTarget target, std::function<void(std::uint64_t, std::uint64_t)> progress, const bool keepSegmentAccesses, const bool reportRosettaHostFeatures) : _matcher(MakeAmd64OnlyInstructionMatcher(target, reportRosettaHostFeatures)), progress(std::move(progress)), _keepSegmentAccesses(keepSegmentAccesses), _tolerantScan(target == Amd64OnlyTarget::FlushOnly) {}
+    Amd64OnlyConverter(const Amd64OnlyTarget target, std::function<void(std::uint64_t, std::uint64_t)> progress, const bool keepSegmentAccesses, const bool reportRosettaHostFeatures) : _matcher(MakeAmd64OnlyInstructionMatcher(target, reportRosettaHostFeatures)), progress(std::move(progress)), _keepSegmentAccesses(keepSegmentAccesses), _flushOnly(target == Amd64OnlyTarget::FlushOnly) {}
 
     [[nodiscard]] ConvertResult Convert(
         std::vector<std::uint8_t> fileBytes,
@@ -354,7 +354,7 @@ private:
     std::unique_ptr<IAmd64OnlyInstructionMatcher> _matcher;
     std::function<void(std::uint64_t, std::uint64_t)> progress;
     bool _keepSegmentAccesses = false;
-    bool _tolerantScan = false;
+    bool _flushOnly = false;
 
     void _convertSegment(
         std::vector<std::uint8_t>& fileBytes,
@@ -478,17 +478,36 @@ void Amd64OnlyConverter::_convertSegment(
     for (const auto& range : unwindRanges)
         if (range.End > range.Begin && range.End > ph.MappedAddress && range.Begin < ph.MappedAddress + segSize)
             unwind.push_back({range.Begin > ph.MappedAddress ? range.Begin - ph.MappedAddress : 0, std::min<std::uint64_t>(range.End - ph.MappedAddress, segSize)});
-    const auto scanner = MakeInstructionScanner([&](auto offset, auto) { if (progress) progress(completed + offset, total); }, std::move(unwind), _tolerantScan);
-    auto matches = _atFileOffset(ph.Offset, [&] {
-        if (data.empty()) return scanner->ScanCodeSection(seg, 0, seg.size());
-        auto masked = seg;
-        for (const auto& range : data) std::fill(masked.begin() + static_cast<std::ptrdiff_t>(range.Begin), masked.begin() + static_cast<std::ptrdiff_t>(range.End), std::uint8_t{0x90});
-        return scanner->ScanCodeSection(masked, 0, masked.size());
-    });
-    std::erase_if(matches, [&](const InstructionMatch& match) {
+    const auto scanner = MakeInstructionScanner([&](auto offset, auto) { if (progress) progress(completed + offset, total); }, std::move(unwind), _flushOnly);
+    const auto overlapsData = [&](const InstructionMatch& match) {
         const auto range = std::upper_bound(data.begin(), data.end(), match.Offset, [](const std::uint64_t offset, const Domain::CodeRange& item) { return offset < item.End; });
         return range != data.end() && range->Begin < match.Offset + match.Length;
-    });
+    };
+    for (const auto& range : data)
+        std::fill(seg.begin() + static_cast<std::ptrdiff_t>(range.Begin), seg.begin() + static_cast<std::ptrdiff_t>(range.End), std::uint8_t{0x90});
+    if (_flushOnly) {
+        _atFileOffset(ph.Offset, [&] {
+            scanner->VisitCodeSection(seg, 0, seg.size(), [&](const InstructionMatch& match) {
+                if (overlapsData(match)) return;
+                const auto offset = static_cast<std::size_t>(match.Offset);
+                const auto substitution = _matcher->Match(seg.data() + offset, match.Length);
+                if (!substitution) return;
+                const auto& bytes = substitution->ReplacementBytes;
+                if (substitution->Lowering != Amd64OnlyLowering::InPlace || bytes.size() != match.Length)
+                    throw CodegenException("Invalid cache flush replacement", match.Offset);
+                const auto fileOffset = segOffset + offset;
+                std::copy(bytes.begin(), bytes.end(), fileBytes.data() + fileOffset);
+                result.Reports.push_back({substitution->InstructionName, fileOffset, match.Length, bytes.size(), substitution->Lowering});
+                ++result.ReplacedCount;
+            });
+        });
+        if (progress) progress(completed + std::uint64_t{3} * segSize, total);
+        return;
+    }
+    auto matches = _atFileOffset(ph.Offset, [&] { return scanner->ScanCodeSection(seg, 0, seg.size()); });
+    for (const auto& range : data)
+        std::copy_n(fileBytes.data() + segOffset + range.Begin, range.End - range.Begin, seg.data() + range.Begin);
+    std::erase_if(matches, overlapsData);
 
     if (progress) progress(completed + segSize, total);
     std::vector<Pending> pending;
