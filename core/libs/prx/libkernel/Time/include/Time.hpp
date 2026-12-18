@@ -31,6 +31,7 @@ extern "C" {
     int APS5_VABI gettimeofday_nid_postfix(KernelTimeval* tv, KernelTimezone* tz);
     void SetGuestTimezone_nid_no_patch(std::int32_t minutesWest, std::int32_t daylightTime);
     void ResetGuestTimezone_nid_no_patch();
+    bool StoredGuestTimezone_nid_no_patch(std::int32_t* minutesEast, std::int32_t* daylightMinutes);
 #ifdef APS5_MQUEUE_TESTING
     void SetRealtimeClockHookForTesting(RealtimeClockHookForTesting hook);
 #endif

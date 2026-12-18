@@ -168,6 +168,10 @@ bool hostLocalTime(std::time_t seconds, std::tm& local) {
 }
 
 std::int64_t localOffsetSeconds(std::uint64_t utcTick) {
+    std::int32_t guestMinutesEast = 0;
+    std::int32_t guestDaylightMinutes = 0;
+    if (StoredGuestTimezone_nid_no_patch(&guestMinutesEast, &guestDaylightMinutes))
+        return (static_cast<std::int64_t>(guestMinutesEast) + guestDaylightMinutes) * 60;
     constexpr std::int64_t GREGORIAN_CYCLE_SECONDS = 146097LL * 86400;
     const auto elapsed = std::chrono::microseconds{static_cast<std::int64_t>(utcTick) - static_cast<std::int64_t>(UNIX_EPOCH_TICK)};
     auto seconds = static_cast<std::time_t>(std::chrono::floor<std::chrono::seconds>(elapsed).count());

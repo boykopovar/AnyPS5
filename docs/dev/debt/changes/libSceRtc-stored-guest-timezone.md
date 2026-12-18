@@ -1,0 +1,5 @@
+# libSceRtc
+
+## change [sceRtcSetConf]
+
+- [sceRtcSetConf](../../../core/libs/prx/libSceRtc/Export.cpp) (libSceRtc) - measured in a payload process on PS5 firmware 13.60 and 11.60 ([probe and logs](https://gist.github.com/HabibUrRehmanBhattii/3d3aec924a87f65d9fed4e3b355ffd80)): arguments 1 and 2 are ignored; argument 3 is stored as `tz_minuteswest`; argument 4 `>= 0` is stored as `tz_dsttime`, `-1` stores `{tz_minuteswest, 0}`, and `<= -2` returns `0x80020016` and leaves the stored timezone unchanged. The pair is held in libkernel and `sceKernelGettimezone` reports it once stored; until then it reports the host zone (see the libkernel entry). Once stored, the six local-time conversions shift by `(tz_minuteswest + tz_dsttime)` minutes, adding the daylight amount whether or not it is in effect; that a console does this, and the daylight amount outside summer time, were not measured. Remaining unknown: why `-1` normalizes to 0, whether any state beyond the kernel timezone changes, and inputs outside the measured matrix.
