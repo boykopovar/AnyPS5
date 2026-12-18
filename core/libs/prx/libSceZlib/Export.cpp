@@ -1,4 +1,5 @@
 #include "prx/libSceZlib/include/Api.hpp"
+#include "prx/libSceZlib/include/InflateCache.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
@@ -37,6 +38,7 @@ struct InflateDecoder {
     bool active = false;
     std::array<Bytef, 16384> inputBuffer{};
     std::array<Bytef, 65536> outputBuffer{};
+    std::vector<Bytef> stagingBuffer{};
 
     ~InflateDecoder() { Destroy(); }
 
@@ -67,6 +69,8 @@ struct InflateDecoder {
     }
 
     void Destroy() {
+        stagingBuffer.clear();
+        stagingBuffer.shrink_to_fit();
         if (!active) return;
         inflateEnd(&stream);
         active = false;
@@ -130,6 +134,7 @@ CompletedQueue completed;
 std::array<std::unique_ptr<InflateDecoder>, MAX_POOLED_DECODERS> freeDecoders{};
 std::size_t freeDecoderCount = 0;
 std::size_t waiters = 0;
+LibSceZlib::InflateCache inflateCache;
 TimedWait::Condition completion;
 
 struct WaiterCountGuard {
@@ -181,6 +186,7 @@ std::int32_t APS5_VABI sceZlibFinalize() {
     resultsBaseId = nextId;
     completed.Clear();
     while (freeDecoderCount > 0) freeDecoders[--freeDecoderCount].reset();
+    inflateCache.Clear();
     initialized = false;
     ++session;
     completion.NotifyAll();
@@ -210,69 +216,122 @@ std::int32_t APS5_VABI sceZlibInflate(const void* source, std::uint32_t sourceLe
     if (!lease.decoder) {
         lease.decoder = std::make_unique<InflateDecoder>();
     }
-    z_stream& stream = lease.decoder->Acquire();
-    stream.next_out = lease.decoder->outputBuffer.data();
-    stream.avail_out = destinationLength;
-    std::uint32_t supplied = 0;
-    bool invalidInput = false;
-    int decoded = Z_BUF_ERROR;
-    for (;;) {
-        if (stream.avail_in == 0 && supplied < sourceLength) {
-            const auto chunk = std::min<std::uint32_t>(sourceLength - supplied, lease.decoder->inputBuffer.size());
-            const int savedErrno = errno;
-            const bool copied = GuestCopyIn_nid_no_patch(lease.decoder->inputBuffer.data(),
-                reinterpret_cast<const void*>(sourceAddress + supplied), chunk);
-            errno = savedErrno;
-            if (!copied) {
-                invalidInput = true;
-                break;
-            }
-            stream.next_in = lease.decoder->inputBuffer.data();
-            stream.avail_in = chunk;
-            supplied += chunk;
-        }
-        const auto previousInput = stream.total_in;
-        const auto previousOutput = stream.total_out;
-        const int flush = (supplied == sourceLength) ? Z_FINISH : Z_NO_FLUSH;
-        decoded = inflate(&stream, flush);
-        if (decoded == Z_STREAM_END) break;
-        if (decoded != Z_OK && decoded != Z_BUF_ERROR) break;
-        if (stream.avail_out == 0) break;
-        if (stream.total_in == previousInput && stream.total_out == previousOutput) break;
+    const auto maxStaging = std::min<std::uint32_t>(sourceLength, LibSceZlib::InflateCache::MaxRecordBytes);
+    lease.decoder->stagingBuffer.resize(maxStaging);
+    auto copyGuestTo = [&](Bytef* dst, std::uint32_t offset, std::uint32_t count) -> bool {
+        const int savedErrno = errno;
+        const bool copied = GuestCopyIn_nid_no_patch(dst, reinterpret_cast<const void*>(sourceAddress + offset), count);
+        errno = savedErrno;
+        return copied;
+    };
+    const auto firstChunk = std::min<std::uint32_t>(sourceLength, LibSceZlib::InflateCache::PrefixChunkBytes);
+    if (!copyGuestTo(lease.decoder->stagingBuffer.data(), 0, firstChunk)) {
+        return INVALID_ARGUMENT;
     }
-    const auto produced = static_cast<std::uint32_t>(stream.total_out);
-    std::int32_t status;
-    if (decoded == Z_STREAM_END) {
+    std::size_t stagedSupplied = firstChunk;
+    std::uint32_t produced = 0;
+    std::int32_t status = FATAL;
+    const auto lookupStatus = inflateCache.Lookup(
+        lease.decoder->stagingBuffer.data(), stagedSupplied, sourceLength, destinationLength,
+        lease.decoder->outputBuffer.data(), produced, [&](std::size_t needed) {
+            while (stagedSupplied < needed) {
+                const auto chunk = static_cast<std::uint32_t>(
+                    std::min<std::size_t>(needed - stagedSupplied, lease.decoder->inputBuffer.size()));
+                if (!copyGuestTo(lease.decoder->stagingBuffer.data() + stagedSupplied,
+                                 static_cast<std::uint32_t>(stagedSupplied), chunk)) {
+                    return false;
+                }
+                stagedSupplied += chunk;
+            }
+            return true;
+        });
+    if (lookupStatus == LibSceZlib::InflateCache::LookupStatus::ReadError) {
+        return INVALID_ARGUMENT;
+    }
+    if (lookupStatus == LibSceZlib::InflateCache::LookupStatus::Hit) {
         status = 0;
-    } else if ((decoded == Z_OK || decoded == Z_BUF_ERROR) && stream.avail_out == 0) {
-        Bytef scratch = 0;
-        stream.next_out = &scratch;
-        stream.avail_out = 1;
-        status = FATAL;
-        for (;;) {
-            const auto previousProbeIn = stream.total_in;
-            const int probeDecoded = inflate(&stream, supplied == sourceLength ? Z_FINISH : Z_NO_FLUSH);
-            if (stream.avail_out == 0) { status = NO_SPACE; break; }
-            if (probeDecoded == Z_STREAM_END) { status = 0; break; }
-            if (probeDecoded != Z_OK && probeDecoded != Z_BUF_ERROR) break;
-            if (stream.avail_in == 0 && supplied < sourceLength) {
+    } else {
+        z_stream& stream = lease.decoder->Acquire();
+        stream.next_out = lease.decoder->outputBuffer.data();
+        stream.avail_out = destinationLength;
+        std::size_t stagedConsumed = 0;
+        std::uint32_t supplied = 0;
+        bool invalidInput = false;
+        auto supplyNext = [&]() -> bool {
+            if (stagedConsumed < stagedSupplied) {
+                const auto chunk = static_cast<std::uint32_t>(
+                    std::min<std::size_t>(stagedSupplied - stagedConsumed, lease.decoder->inputBuffer.size()));
+                stream.next_in = lease.decoder->stagingBuffer.data() + stagedConsumed;
+                stream.avail_in = chunk;
+                stagedConsumed += chunk;
+                supplied += chunk;
+                return true;
+            }
+            if (supplied < sourceLength) {
                 const auto chunk = std::min<std::uint32_t>(sourceLength - supplied, lease.decoder->inputBuffer.size());
-                const int savedErrno = errno;
-                const bool copied = GuestCopyIn_nid_no_patch(lease.decoder->inputBuffer.data(),
-                    reinterpret_cast<const void*>(sourceAddress + supplied), chunk);
-                errno = savedErrno;
-                if (!copied) { invalidInput = true; break; }
-                stream.next_in = lease.decoder->inputBuffer.data();
+                Bytef* target = (supplied + chunk <= lease.decoder->stagingBuffer.size())
+                    ? (lease.decoder->stagingBuffer.data() + supplied)
+                    : lease.decoder->inputBuffer.data();
+                if (!copyGuestTo(target, supplied, chunk)) {
+                    invalidInput = true;
+                    return false;
+                }
+                if (target != lease.decoder->inputBuffer.data()) {
+                    stagedSupplied += chunk;
+                    stagedConsumed += chunk;
+                }
+                stream.next_in = target;
                 stream.avail_in = chunk;
                 supplied += chunk;
-            } else if (stream.total_in == previousProbeIn) {
+                return true;
+            }
+            return true;
+        };
+        int decoded = Z_BUF_ERROR;
+        for (;;) {
+            if (stream.avail_in == 0 && supplied < sourceLength && !supplyNext()) {
                 break;
             }
+            const auto previousInput = stream.total_in;
+            const auto previousOutput = stream.total_out;
+            const int flush = (supplied == sourceLength) ? Z_FINISH : Z_NO_FLUSH;
+            decoded = inflate(&stream, flush);
+            if (decoded == Z_STREAM_END) break;
+            if (decoded != Z_OK && decoded != Z_BUF_ERROR) break;
+            if (stream.avail_out == 0) break;
+            if (stream.total_in == previousInput && stream.total_out == previousOutput) break;
         }
-    } else {
-        status = FATAL;
+        produced = static_cast<std::uint32_t>(stream.total_out);
+        if (decoded == Z_STREAM_END) {
+            status = 0;
+        } else if ((decoded == Z_OK || decoded == Z_BUF_ERROR) && stream.avail_out == 0) {
+            Bytef scratch = 0;
+            stream.next_out = &scratch;
+            stream.avail_out = 1;
+            status = FATAL;
+            for (;;) {
+                const auto previousProbeIn = stream.total_in;
+                const int probeDecoded = inflate(&stream, supplied == sourceLength ? Z_FINISH : Z_NO_FLUSH);
+                if (stream.avail_out == 0) { status = NO_SPACE; break; }
+                if (probeDecoded == Z_STREAM_END) { status = 0; break; }
+                if (probeDecoded != Z_OK && probeDecoded != Z_BUF_ERROR) break;
+                if (stream.avail_in == 0 && supplied < sourceLength) {
+                    if (!supplyNext()) break;
+                } else if (stream.total_in == previousProbeIn) {
+                    break;
+                }
+            }
+        } else {
+            status = FATAL;
+        }
+        if (invalidInput) return INVALID_ARGUMENT;
+        if (status == 0 && stream.total_in >= LibSceZlib::InflateCache::ShortPrefixBytes &&
+            stream.total_in <= stagedSupplied &&
+            produced <= LibSceZlib::InflateCache::MaxRecordBytes) {
+            inflateCache.Insert(lease.decoder->stagingBuffer.data(), static_cast<std::size_t>(stream.total_in),
+                                lease.decoder->outputBuffer.data(), produced);
+        }
     }
-    if (invalidInput) return INVALID_ARGUMENT;
 
     lock.lock();
     if (!initialized || session != inflateSession) return NOT_INITIALIZED;
@@ -375,6 +434,10 @@ std::int32_t APS5_VABI sceZlibGetResult(std::uint64_t requestId, std::uint32_t* 
     errno = savedErrno;
     if (!copiedLength || !copiedStatus) return INVALID_ARGUMENT;
     return 0;
+}
+
+void LibSceZlibInflateCacheStats_nid_no_patch(std::uint64_t* hits, std::uint64_t* misses) {
+    inflateCache.GetStats(hits, misses);
 }
 
 }

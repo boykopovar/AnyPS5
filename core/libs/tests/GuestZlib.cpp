@@ -15,6 +15,8 @@
 #include <thread>
 #include <vector>
 
+extern "C" void LibSceZlibInflateCacheStats_nid_no_patch(std::uint64_t* hits, std::uint64_t* misses);
+
 static void Require(bool value, const std::source_location& location = std::source_location::current()) {
     if (value) return;
     std::fprintf(stderr, "Zlib assertion failed at line %u\n", location.line());
@@ -64,6 +66,33 @@ static std::vector<std::uint8_t> MakeStoredZlib(const std::uint8_t* payload, std
         out.push_back(0xFF);
     }
     const std::uint32_t checksum = Adler32(payload, payloadLen);
+    out.push_back(static_cast<std::uint8_t>((checksum >> 24) & 0xFF));
+    out.push_back(static_cast<std::uint8_t>((checksum >> 16) & 0xFF));
+    out.push_back(static_cast<std::uint8_t>((checksum >> 8) & 0xFF));
+    out.push_back(static_cast<std::uint8_t>(checksum & 0xFF));
+    return out;
+}
+
+static std::vector<std::uint8_t> MakeTwoBlockStoredZlib(const std::vector<std::uint8_t>& firstBlock,
+                                                      const std::vector<std::uint8_t>& secondBlock) {
+    std::vector<std::uint8_t> out;
+    out.push_back(0x78);
+    out.push_back(0x01);
+    auto appendBlock = [&](const std::vector<std::uint8_t>& block, bool isFinal) {
+        const auto len = static_cast<std::uint16_t>(block.size());
+        const auto nlen = static_cast<std::uint16_t>(~len);
+        out.push_back(isFinal ? 0x01 : 0x00);
+        out.push_back(static_cast<std::uint8_t>(len & 0xFF));
+        out.push_back(static_cast<std::uint8_t>((len >> 8) & 0xFF));
+        out.push_back(static_cast<std::uint8_t>(nlen & 0xFF));
+        out.push_back(static_cast<std::uint8_t>((nlen >> 8) & 0xFF));
+        out.insert(out.end(), block.begin(), block.end());
+    };
+    appendBlock(firstBlock, false);
+    appendBlock(secondBlock, true);
+    std::vector<std::uint8_t> combined = firstBlock;
+    combined.insert(combined.end(), secondBlock.begin(), secondBlock.end());
+    const std::uint32_t checksum = Adler32(combined.data(), combined.size());
     out.push_back(static_cast<std::uint8_t>((checksum >> 24) & 0xFF));
     out.push_back(static_cast<std::uint8_t>((checksum >> 16) & 0xFF));
     out.push_back(static_cast<std::uint8_t>((checksum >> 8) & 0xFF));
@@ -389,5 +418,134 @@ int main() {
         Require(produced == 4096);
     }
     TestConcurrentInflate();
+    {
+        constexpr std::uint32_t repeatLen = 4096;
+        std::vector<std::uint8_t> repeatPayload(repeatLen);
+        for (std::uint32_t i = 0; i < repeatLen; ++i) repeatPayload[i] = static_cast<std::uint8_t>((i * 13 + 5) & 0xFF);
+        const auto smallStream = MakeStoredZlib(repeatPayload.data(), repeatLen);
+        std::uint64_t hits0 = 0, misses0 = 0, hits1 = 0, misses1 = 0;
+        LibSceZlibInflateCacheStats_nid_no_patch(&hits0, &misses0);
+        decode(smallStream.data(), static_cast<std::uint32_t>(smallStream.size()), 4096, 0);
+        Require(produced == repeatLen && std::memcmp(output, repeatPayload.data(), repeatLen) == 0);
+        LibSceZlibInflateCacheStats_nid_no_patch(&hits1, &misses1);
+        Require(hits1 == hits0 && misses1 == misses0 + 1);
+        decode(smallStream.data(), static_cast<std::uint32_t>(smallStream.size()), 4096, 0);
+        Require(produced == repeatLen && std::memcmp(output, repeatPayload.data(), repeatLen) == 0);
+        LibSceZlibInflateCacheStats_nid_no_patch(&hits1, &misses1);
+        Require(hits1 == hits0 + 1 && misses1 == misses0 + 1);
+        decode(smallStream.data(), static_cast<std::uint32_t>(smallStream.size()), 2048, static_cast<std::int32_t>(0x8112001C));
+        Require(produced == 2048);
+
+        std::vector<std::uint8_t> shortUniquePayload(1536);
+        for (std::uint32_t i = 0; i < shortUniquePayload.size(); ++i) shortUniquePayload[i] = static_cast<std::uint8_t>((i * 29 + 11) & 0xFF);
+        const auto shortUniqueBase = MakeStoredZlib(shortUniquePayload.data(), shortUniquePayload.size());
+        auto shortTrail1 = shortUniqueBase;
+        shortTrail1.insert(shortTrail1.end(), 4000, 0xAA);
+        auto shortTrail2 = shortUniqueBase;
+        shortTrail2.insert(shortTrail2.end(), 5000, 0x55);
+        auto shortTrail3 = shortUniqueBase;
+        shortTrail3.insert(shortTrail3.end(), 20000, 0x33);
+        LibSceZlibInflateCacheStats_nid_no_patch(&hits0, &misses0);
+        decode(shortTrail1.data(), static_cast<std::uint32_t>(shortTrail1.size()), 2048, 0);
+        Require(produced == shortUniquePayload.size() && std::memcmp(output, shortUniquePayload.data(), shortUniquePayload.size()) == 0);
+        LibSceZlibInflateCacheStats_nid_no_patch(&hits1, &misses1);
+        Require(hits1 == hits0 && misses1 == misses0 + 1);
+        decode(shortTrail2.data(), static_cast<std::uint32_t>(shortTrail2.size()), 2048, 0);
+        Require(produced == shortUniquePayload.size() && std::memcmp(output, shortUniquePayload.data(), shortUniquePayload.size()) == 0);
+        LibSceZlibInflateCacheStats_nid_no_patch(&hits1, &misses1);
+        Require(hits1 == hits0 + 1 && misses1 == misses0 + 1);
+        decode(shortTrail3.data(), static_cast<std::uint32_t>(shortTrail3.size()), 2048, 0);
+        Require(produced == shortUniquePayload.size() && std::memcmp(output, shortUniquePayload.data(), shortUniquePayload.size()) == 0);
+        LibSceZlibInflateCacheStats_nid_no_patch(&hits1, &misses1);
+        Require(hits1 == hits0 + 2 && misses1 == misses0 + 1);
+
+        std::vector<std::uint8_t> multiPayload(2048);
+        for (std::uint32_t i = 0; i < multiPayload.size(); ++i) multiPayload[i] = static_cast<std::uint8_t>((i * 17 + 3) & 0xFF);
+        auto multiStream = MakeStoredZlib(multiPayload.data(), multiPayload.size(), 3000);
+        Require(multiStream.size() > 16384);
+        LibSceZlibInflateCacheStats_nid_no_patch(&hits0, &misses0);
+        decode(multiStream.data(), static_cast<std::uint32_t>(multiStream.size()), 2048, 0);
+        Require(produced == multiPayload.size() && std::memcmp(output, multiPayload.data(), multiPayload.size()) == 0);
+        LibSceZlibInflateCacheStats_nid_no_patch(&hits1, &misses1);
+        Require(hits1 == hits0 && misses1 == misses0 + 1);
+        decode(multiStream.data(), static_cast<std::uint32_t>(multiStream.size()), 2048, 0);
+        Require(produced == multiPayload.size() && std::memcmp(output, multiPayload.data(), multiPayload.size()) == 0);
+        LibSceZlibInflateCacheStats_nid_no_patch(&hits1, &misses1);
+        Require(hits1 == hits0 + 1 && misses1 == misses0 + 1);
+        multiStream.back() ^= 1;
+        decode(multiStream.data(), static_cast<std::uint32_t>(multiStream.size()), 2048, static_cast<std::int32_t>(0x811200FF));
+        Require(produced == multiPayload.size());
+    }
+    Require(sceZlibFinalize() == 0);
+    Require(sceZlibInitialize(nullptr, 0) == 0);
+    {
+        std::vector<std::uint8_t> sharedPrefix(49145);
+        for (std::size_t i = 0; i < sharedPrefix.size(); ++i) sharedPrefix[i] = static_cast<std::uint8_t>((i * 19 + 1) & 0xFF);
+        std::vector<std::uint8_t> tailA(10839, 0x21);
+        std::vector<std::uint8_t> tailB(12839, 0x42);
+        const auto streamA = MakeTwoBlockStoredZlib(sharedPrefix, tailA);
+        const auto streamBValid = MakeTwoBlockStoredZlib(sharedPrefix, tailB);
+        Require(streamA.size() == 60000);
+        Require(streamBValid.size() == 62000);
+        std::vector<std::uint8_t> streamBPadded = streamBValid;
+        streamBPadded.resize(80000, 0xAA);
+        std::vector<std::uint8_t> corruptedPartialTail(streamBValid.begin(), streamBValid.begin() + 60000);
+        corruptedPartialTail.resize(62000, 0);
+
+        decode(streamA.data(), static_cast<std::uint32_t>(streamA.size()), 65536, 0);
+        Require(produced == sharedPrefix.size() + tailA.size());
+        decode(streamBPadded.data(), static_cast<std::uint32_t>(streamBPadded.size()), 65536, 0);
+        Require(produced == sharedPrefix.size() + tailB.size());
+        decode(corruptedPartialTail.data(), static_cast<std::uint32_t>(corruptedPartialTail.size()),
+               65536, static_cast<std::int32_t>(0x811200FF));
+    }
+    Require(sceZlibFinalize() == 0);
+    Require(sceZlibInitialize(nullptr, 0) == 0);
+    {
+        std::vector<std::uint8_t> prefix(16377);
+        for (std::size_t i = 0; i < prefix.size(); ++i) prefix[i] = static_cast<std::uint8_t>((i * 31 + 7) & 0xFF);
+        constexpr int threadCount = 4;
+        constexpr int opsPerThread = 16;
+        std::vector<std::vector<std::uint8_t>> streams(threadCount);
+        std::vector<std::vector<std::uint8_t>> tails(threadCount);
+        for (int t = 0; t < threadCount; ++t) {
+            tails[t].assign(1024 + t * 512, static_cast<std::uint8_t>(0x10 + t));
+            streams[t] = MakeTwoBlockStoredZlib(prefix, tails[t]);
+            Require(streams[t].size() > 16384);
+        }
+        std::vector<std::vector<std::uint8_t>> outBufs(threadCount, std::vector<std::uint8_t>(32768 + 4096, 0));
+        std::vector<std::uint8_t*> alignedPtrs(threadCount, nullptr);
+        for (int t = 0; t < threadCount; ++t) {
+            auto addr = reinterpret_cast<std::uintptr_t>(outBufs[t].data());
+            addr = (addr + 2047u) & ~std::uintptr_t{2047u};
+            alignedPtrs[t] = reinterpret_cast<std::uint8_t*>(addr);
+        }
+        decode(streams[0].data(), static_cast<std::uint32_t>(streams[0].size()), 32768, 0);
+        std::array<std::uint64_t, threadCount * opsPerThread> submitted{};
+        std::latch gate{threadCount};
+        std::vector<std::thread> workers;
+        for (int t = 0; t < threadCount; ++t) {
+            workers.emplace_back([&, t] {
+                gate.arrive_and_wait();
+                for (int op = 0; op < opsPerThread; ++op) {
+                    std::uint64_t id = 0;
+                    Require(sceZlibInflate(streams[t].data(), static_cast<std::uint32_t>(streams[t].size()),
+                                           alignedPtrs[t], 32768, &id) == 0);
+                    submitted[static_cast<std::size_t>(t * opsPerThread + op)] = id;
+                }
+            });
+        }
+        for (auto& w : workers) w.join();
+        for (std::size_t i = 0; i < submitted.size(); ++i) {
+            std::uint64_t doneId = 0;
+            std::uint32_t waitTimeout = 1000000;
+            Require(sceZlibWaitForDone(&doneId, &waitTimeout) == 0);
+            Require(sceZlibGetResult(doneId, &produced, &status) == 0 && status == 0);
+        }
+        for (int t = 0; t < threadCount; ++t) {
+            Require(std::memcmp(alignedPtrs[t], prefix.data(), prefix.size()) == 0);
+            Require(std::memcmp(alignedPtrs[t] + prefix.size(), tails[t].data(), tails[t].size()) == 0);
+        }
+    }
     Require(sceZlibFinalize() == 0);
 }
