@@ -108,7 +108,7 @@ int APS5_VABI _ZN6icu_6812ResourceSinkD0Ev_nid_postfix();
 int APS5_VABI _ZN6icu_686UStackC2EiR10UErrorCode_nid_postfix();
 int APS5_VABI sceIcuLegacyUnknown_1Zjsilgzlps_nid_no_patch();
 int APS5_VABI _ZN6icu_687UMemorynaEm_nid_postfix();
-int APS5_VABI _ZNK6icu_6813UnicodeString14getChar32StartEi_nid_postfix();
+std::int32_t APS5_VABI _ZNK6icu_6813UnicodeString14getChar32StartEi_nid_postfix(const void* self, std::int32_t offset);
 int APS5_VABI _ZN6icu_6813UnicodeString5setToEPDsii_nid_postfix();
 int APS5_VABI _ZN6icu_6822UCharCharacterIterator7first32Ev_nid_postfix();
 int APS5_VABI sceIcuLegacyUnknown_1fje2PbqEEA_nid_no_patch();

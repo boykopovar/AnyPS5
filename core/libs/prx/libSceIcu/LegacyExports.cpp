@@ -462,9 +462,6 @@ int APS5_VABI _ZN6icu_687UMemorynaEm_nid_postfix() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI _ZNK6icu_6813UnicodeString14getChar32StartEi_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-}
 
 int APS5_VABI _ZN6icu_6813UnicodeString5setToEPDsii_nid_postfix() {
     NotImplemented_nid_no_patch(__func__);
