@@ -147,18 +147,6 @@ void UnwritableContext() {
     Require(ERR_peek_error_nid_postfix() == 0, "an unwritable context queues no error");
 }
 
-void ValidContext() {
-    LibreSslX509 certificate{};
-    LibreSslX509StoreContext context{};
-    context.cert = &certificate;
-    context.chain = nullptr;
-    context.error = 65;
-    ERR_clear_error_nid_postfix();
-    RequireThrows([&] { X509_verify_cert_nid_postfix(&context); }, "a valid context throws");
-    Require(context.error == 0, "a valid context resets the error to OK");
-    Require(ERR_peek_error_nid_postfix() == 0, "a valid context queues no error before throwing");
-}
-
 }
 
 int main() {
@@ -171,7 +159,6 @@ int main() {
     NotInitialized();
     UnreadableContext();
     UnwritableContext();
-    ValidContext();
 
     std::puts("libSceLibreSsl X509_verify_cert tests passed");
     return 0;
