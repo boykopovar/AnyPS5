@@ -7714,19 +7714,20 @@ std::span<const std::byte> bufferBytes(VkBuffer buffer) {
     return mockBufferMemory(buffer);
 }
 
-void expectResourceFailure(const ShaderRecompiler::RecompileResult& vertex, const ShaderRecompiler::RecompileResult& fragment, std::string_view reason) {
+void expectResourceFailure(const ShaderRecompiler::RecompileResult& vertex, const ShaderRecompiler::RecompileResult& fragment, std::string_view reason, std::uint32_t samples = 1) {
     mock = MockVulkan{};
     const auto context = mockContext();
-    const auto color = AgcDriver::Graphics::DecodeState(makeState()).color;
+    auto color = AgcDriver::Graphics::DecodeState(makeState()).color;
+    color.samples = samples;
     expectFailure([&] { AgcDriver::Graphics::ShaderResources resources(context, vertex, fragment, color, 0, 0); }, reason);
     Require(mock.live == 0, "failed shader resources leaked Vulkan objects");
 }
 
-void expectSingleFailure(const ShaderRecompiler::DescriptorBinding& binding, std::string_view reason) {
+void expectSingleFailure(const ShaderRecompiler::DescriptorBinding& binding, std::string_view reason, std::uint32_t samples = 1) {
     ShaderRecompiler::RecompileResult vertex;
     ShaderRecompiler::RecompileResult fragment;
     vertex.bindings.push_back(binding);
-    expectResourceFailure(vertex, fragment, reason);
+    expectResourceFailure(vertex, fragment, reason, samples);
 }
 
 void expectSingleAccepted(const ShaderRecompiler::DescriptorBinding& binding, std::string_view what) {
@@ -8472,7 +8473,10 @@ void resourceTests() {
     expectSingleAccepted(changed([](auto& binding) { binding.guestDescriptor[1] |= 0x3fffu << 16u; binding.guestDescriptor[2] = 0xffffffffu; }), "an unregistered V# past the range limit");
     expectSingleAccepted(changed([](auto& binding) { binding.guestDescriptor[2] = 32768; }), "an unregistered V# past the range limit");
     expectSingleAccepted(changed([](auto& binding) { binding.guestDescriptor = vsharp(reinterpret_cast<const void*>(0x1000), 8); }), "an unmapped V#");
-    expectSingleFailure(changed([&](auto& binding) { binding.guestDescriptor = vsharp(reinterpret_cast<const void*>(state.color.address), 64); }), "aliases the render target");
+    expectSingleFailure(changed([&](auto& binding) { binding.guestDescriptor = vsharp(reinterpret_cast<const void*>(state.color.address), 64); }), "writable shader buffer aliases the render target");
+    expectSingleAccepted(changed([&](auto& binding) { binding.guestDescriptor = vsharp(reinterpret_cast<const void*>(state.color.address), 64); binding.bufferWritten = {false}; }), "a read-only V# over the render target");
+    expectSingleFailure(changed([&](auto& binding) { binding.guestDescriptor = vsharp(reinterpret_cast<const void*>(state.color.address), 64); binding.bufferWritten = {false}; }), "shader buffer aliases the multisampled render target", 4);
+    expectSingleAccepted(changed([&](auto& binding) { binding.guestDescriptor = vsharp(reinterpret_cast<const void*>(state.color.address), static_cast<std::uint32_t>(state.color.bytes)); binding.bufferWritten = {false}; }), "a read-only V# that covers the whole render target");
     mock = MockVulkan{};
     {
         auto color = state.color;
@@ -8504,7 +8508,8 @@ void resourceTests() {
     expectSingleAccepted(changed([&](auto& binding) { binding.guestDescriptor = stridedBefore(8); binding.bufferWritten = {false}; }), "a read-only strided V# whose last record runs 8 bytes into the render target");
     expectSingleFailure(changed([&](auto& binding) { binding.guestDescriptor = stridedBefore(8); binding.bufferWritten = {true}; }), "aliases the render target");
     expectSingleFailure(changed([&](auto& binding) { binding.guestDescriptor = stridedBefore(60); }), "aliases the render target");
-    expectSingleFailure(changed([&](auto& binding) { binding.guestDescriptor = stridedBefore(60); binding.bufferWritten = {false}; binding.bufferReadBound = {64}; }), "aliases the render target");
+    expectSingleAccepted(changed([&](auto& binding) { binding.guestDescriptor = stridedBefore(60); binding.bufferWritten = {false}; }), "a read-only strided V# whose last record lies in the render target");
+    expectSingleAccepted(changed([&](auto& binding) { binding.guestDescriptor = stridedBefore(60); binding.bufferWritten = {false}; binding.bufferReadBound = {64}; }), "a read-only strided V# over the render target whose loads reach 64 bytes");
     {
         mock = MockVulkan{};
         std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
@@ -8539,6 +8544,8 @@ void resourceTests() {
     Require(mock.live == 0, "the strided buffer's moved check leaked Vulkan objects");
     expectSingleAccepted(changed([](auto& binding) { binding.count = 3; binding.guestDescriptor = join(join(vsharp(guestFirst.data(), 16), vsharp(guestSecond.data(), 32)), vsharp(reinterpret_cast<const void*>(0x1000), 8)); }), "an unmapped V# element");
     expectSingleFailure(changed([&](auto& binding) { binding.count = 2; binding.guestDescriptor = join(vsharp(guestFirst.data(), 16), vsharp(reinterpret_cast<const void*>(state.color.address), 64)); }), "aliases the render target");
+    expectSingleFailure(changed([&](auto& binding) { binding.count = 2; binding.guestDescriptor = join(vsharp(guestFirst.data(), 16), vsharp(reinterpret_cast<const void*>(state.color.address), 64)); binding.bufferWritten = {false, true}; }), "writable shader buffer aliases the render target");
+    expectSingleAccepted(changed([&](auto& binding) { binding.count = 2; binding.guestDescriptor = join(vsharp(guestFirst.data(), 16), vsharp(reinterpret_cast<const void*>(state.color.address), 64)); binding.bufferWritten = {true, false}; }), "a read-only V# array element over the render target");
     expectSingleFailure(changed([](auto& binding) { binding.count = 17; binding.guestDescriptor.assign(68, 0); }), "per-stage limits");
     {
         ShaderRecompiler::RecompileResult vertex;
