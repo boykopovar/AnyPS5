@@ -32,6 +32,8 @@ extern "C" WebCore::IntSize APS5_VABI _ZN7WebCore15nativeImageSizeERKN3WTF6RefPt
     NKWebKit::WtfAbi::RefPtr<CairoSurface> value;
     if (!GuestCopyIn_nid_no_patch(&value, &image, sizeof(value))) NotImplemented_nid_no_patch(__func__);
     if (!value.ptr) return {};
-    if (cairo_surface_get_type(value.ptr) != 0) NotImplemented_nid_no_patch(__func__);
-    return {cairo_image_surface_get_width(value.ptr), cairo_image_surface_get_height(value.ptr)};
+    int width = 0;
+    int height = 0;
+    if (!CairoImageSurfaceSize_nid_no_patch(value.ptr, width, height)) NotImplemented_nid_no_patch(__func__);
+    return {width, height};
 }

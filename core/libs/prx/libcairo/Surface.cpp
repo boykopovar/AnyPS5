@@ -90,6 +90,14 @@ void CairoSurfaceDestroy_nid_no_patch(CairoSurface* surface) {
     aps5_cairo_surface_destroy(Backend(surface));
 }
 
+bool CairoImageSurfaceSize_nid_no_patch(CairoSurface* surface, int& width, int& height) {
+    auto* backend = Backend(surface);
+    if (aps5_cairo_surface_get_type(backend) != CAIRO_SURFACE_TYPE_IMAGE) return false;
+    width = aps5_cairo_image_surface_get_width(backend);
+    height = aps5_cairo_image_surface_get_height(backend);
+    return true;
+}
+
 void APS5_VABI cairo_surface_flush(CairoSurface* surface) {
     aps5_cairo_surface_flush(Backend(surface));
 }
