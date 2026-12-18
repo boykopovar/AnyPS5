@@ -4,13 +4,18 @@
 #include "IntermediateRepresentation/IrBlock.hpp"
 #include "IntermediateRepresentation/IrValue.hpp"
 #include "Optimization/SsaBuilder/SsaVariable.hpp"
+#include <array>
+#include <cstddef>
 #include <cstdint>
 #include <unordered_map>
+#include <vector>
 
 namespace ShaderRecompiler::Detail {
 
 class DefTable {
 public:
+    explicit DefTable(std::size_t blockCount = 0);
+
     [[nodiscard]] IrValue* Get(IrBlock& block, ScalarReg reg) const;
     void Set(IrBlock& block, ScalarReg reg, IrValue* value);
     [[nodiscard]] IrValue* Get(IrBlock& block, ThreadBitScalarReg variable) const;
@@ -39,15 +44,26 @@ public:
     void Set(IrBlock& block, M0Tag variable, IrValue* value);
 
 private:
-    std::unordered_map<IrBlock*, IrValue*> _scc;
-    std::unordered_map<IrBlock*, IrValue*> _exec;
-    std::unordered_map<IrBlock*, IrValue*> _execLo;
-    std::unordered_map<IrBlock*, IrValue*> _execHi;
-    std::unordered_map<IrBlock*, IrValue*> _vcc;
-    std::unordered_map<IrBlock*, IrValue*> _vccLo;
-    std::unordered_map<IrBlock*, IrValue*> _vccHi;
-    std::unordered_map<IrBlock*, IrValue*> _m0;
-    std::unordered_map<std::uint32_t, std::unordered_map<IrBlock*, IrValue*>> _gotoVariables;
+    enum class SpecialSlot : std::size_t {
+        Scc = 0,
+        Exec,
+        ExecLo,
+        ExecHi,
+        Vcc,
+        VccLo,
+        VccHi,
+        M0,
+        Count,
+    };
+
+    static constexpr std::size_t FlatGotoLimit = 256u;
+
+    [[nodiscard]] IrValue* GetSpecial(const IrBlock& block, SpecialSlot slot) const;
+    void SetSpecial(const IrBlock& block, SpecialSlot slot, IrValue* value);
+
+    std::vector<std::array<IrValue*, static_cast<std::size_t>(SpecialSlot::Count)>> _special;
+    std::vector<std::vector<IrValue*>> _gotoFlat;
+    std::unordered_map<std::uint32_t, std::vector<IrValue*>> _gotoOverflow;
 };
 
 }
