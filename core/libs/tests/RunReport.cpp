@@ -116,8 +116,11 @@ void ToggleTests() {
     Require(!ResolveToggle(flag("off"), flag("1")).enabled, "the environment variable beat the flag");
     const auto invalid = ResolveToggle(flag("maybe"), flag("0"));
     Require(!invalid.enabled && invalid.warnings.size() == 1, "an invalid flag did not warn and fall to the environment variable");
+    Require(Contains(invalid.warnings[0], "expected on or off"), "the invalid --aps5-report warning did not list accepted values");
     const auto invalidBoth = ResolveToggle(flag("yes"), flag("2"));
     Require(invalidBoth.enabled && !invalidBoth.explicitlyOn && invalidBoth.warnings.size() == 2, "two invalid values did not warn twice and fall to the default");
+    Require(Contains(invalidBoth.warnings[0], "expected on or off") && Contains(invalidBoth.warnings[1], "expected 1 or 0"),
+            "invalid toggle warnings did not list accepted values for flag and environment");
     Require(ResolveToggle(std::nullopt, flag("off")).enabled && ResolveToggle(std::nullopt, flag("off")).warnings.size() == 1, "APS5_REPORT=off is not the documented 0|1");
     Require(ResolveToggle(flag("1"), none).enabled && ResolveToggle(flag("1"), none).warnings.size() == 1, "--aps5-report=1 is not the documented on|off");
     const std::vector<std::string> arguments{"game", "--other", "--aps5-report=off", "--aps5-report=on", "--aps5-reports=off"};
@@ -1615,14 +1618,22 @@ void ChildMissingFunctionTest() {
     }
 }
 
-void ChildUncaughtMissingFunctionTest() {
+void UncaughtMissingFunctionTest(const std::string& mode) {
     Directory directory;
-    const int status = RunChild(CopySelf(directory), directory.path, "uncaught-missing-function");
-    Require((WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT) || (WIFEXITED(status) && WEXITSTATUS(status) == 128 + SIGABRT), "the run that left an unimplemented function uncaught did not end through abort");
+    const int status = RunChild(CopySelf(directory), directory.path, mode);
+    Require((WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT) || (WIFEXITED(status) && WEXITSTATUS(status) == 128 + SIGABRT), "the " + mode + " run did not end through abort");
     const auto text = Report(directory);
     for (const char* part : {"\"exit\": \"abort\"", "\"reason\": \"runtime-stop\"", "\"kind\": \"missing-function\"", "\"message\": \"Called sceNpUncaught, which is not implemented.\"", "\"name\": \"sceNpUncaught\"", "\"calls\": 1"}) {
-        Require(Contains(text, part), std::string("the report of the run that ended in std::terminate lacks ") + part + ": " + text);
+        Require(Contains(text, part), "the report of the " + mode + " run that ended in std::terminate lacks " + part + ": " + text);
     }
+}
+
+void ChildUncaughtMissingFunctionTest() {
+    UncaughtMissingFunctionTest("uncaught-missing-function");
+}
+
+void ChildRestoredTerminateHandlerTest() {
+    UncaughtMissingFunctionTest("restored-terminate-handler");
 }
 
 void ChildTerminateHandlerExitTest() {
@@ -1805,6 +1816,13 @@ int main(int argc, char** argv) {
                 pthread_join(thread, nullptr);
                 return 0;
             }
+            if (mode == "restored-terminate-handler") {
+                _ZSt13set_terminatePFvvE_nid_postfix(_ZSt13set_terminatePFvvE_nid_postfix([] { LibcExit_nid_no_patch(3); }));
+                pthread_t thread;
+                pthread_create(&thread, nullptr, [](void*) -> void* { NotImplemented_nid_no_patch("sceNpUncaught"); return nullptr; }, nullptr);
+                pthread_join(thread, nullptr);
+                return 0;
+            }
             if (mode == "terminate-handler-exits") {
                 _ZSt13set_terminatePFvvE_nid_postfix([] { LibcExit_nid_no_patch(3); });
                 pthread_t thread;
@@ -1895,6 +1913,7 @@ int main(int argc, char** argv) {
         Run("child-guest-root-not-fixed-at-load", GuestRootIsNotFixedAtLoadTest);
         Run("child-missing-function", ChildMissingFunctionTest);
         Run("child-uncaught-missing-function", ChildUncaughtMissingFunctionTest);
+        Run("child-restored-terminate-handler", ChildRestoredTerminateHandlerTest);
         Run("child-terminate-handler-exits", ChildTerminateHandlerExitTest);
 #endif
         std::printf("run report tests: %d passed, %d failed, %d not run\n", passed, failed, notRun);
