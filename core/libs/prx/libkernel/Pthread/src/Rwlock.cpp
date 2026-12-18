@@ -303,11 +303,18 @@ int APS5_VABI scePthreadRwlockUnlock(PthreadRwlock* rwlock) {
     }
     if ((state & RwlockWriteBit) != 0 || (state & RwlockReaderMask) == 0) return SCE_KERNEL_ERROR_EPERM;
     std::unique_lock lockState(lock->_state);
-    const auto previous = static_cast<std::uint32_t>(lock->_readers.fetch_sub(1, std::memory_order_acq_rel));
-    if (readLocksHeld != 0) --readLocksHeld;
-    const auto prevReaders = previous & RwlockReaderMask;
-    if (prevReaders == 1u || prevReaders == RwlockReaderMask) lock->_changed.NotifyAll();
-    return SCE_OK;
+    state = static_cast<std::uint32_t>(lock->_readers.load(std::memory_order_acquire));
+    for (;;) {
+        if ((state & RwlockWriteBit) != 0 || (state & RwlockReaderMask) == 0) return SCE_KERNEL_ERROR_EPERM;
+        int expected = static_cast<int>(state);
+        if (lock->_readers.compare_exchange_weak(expected, static_cast<int>(state - 1u), std::memory_order_acq_rel, std::memory_order_acquire)) {
+            if (readLocksHeld != 0) --readLocksHeld;
+            const auto prevReaders = state & RwlockReaderMask;
+            if (prevReaders == 1u || prevReaders == RwlockReaderMask) lock->_changed.NotifyAll();
+            return SCE_OK;
+        }
+        state = static_cast<std::uint32_t>(expected);
+    }
 }
 
 int APS5_VABI scePthreadRwlockattrDestroy(PthreadRwlockattr* attr) {

@@ -715,6 +715,85 @@ static void CheckTimedWriterTimeoutWakesReaders() {
     Require(scePthreadRwlockDestroy(&rwlock) == SCE_OK);
 }
 
+static void CheckStrayUnlockRaceWithWaitingWriter() {
+    PthreadRwlock rwlock = nullptr;
+    Require(scePthreadRwlockInit(&rwlock, nullptr, "stray") == SCE_OK);
+    constexpr int rounds = 200;
+    std::atomic<int> phase{0};
+    std::atomic<int> waiterSeen{0};
+    std::atomic<int> roundDone{0};
+    std::atomic<int> strayResult{0};
+    std::atomic<int> writerResult{0};
+    std::atomic<int> readerResult{0};
+
+    std::thread reader([&] {
+        for (int round = 0; round < rounds; ++round) {
+            while (phase.load(std::memory_order_acquire) < round * 4 + 1) std::this_thread::yield();
+            Require(scePthreadRwlockRdlock(&rwlock) == SCE_OK);
+            phase.store(round * 4 + 2, std::memory_order_release);
+            while (phase.load(std::memory_order_acquire) < round * 4 + 3) std::this_thread::yield();
+            readerResult.store(scePthreadRwlockUnlock(&rwlock), std::memory_order_release);
+            while (phase.load(std::memory_order_acquire) < round * 4 + 4) std::this_thread::yield();
+            roundDone.fetch_add(1, std::memory_order_release);
+        }
+    });
+
+    std::thread stray([&] {
+        for (int round = 0; round < rounds; ++round) {
+            while (phase.load(std::memory_order_acquire) < round * 4 + 2) std::this_thread::yield();
+            while (scePthreadRwlockTryrdlock(&rwlock) == SCE_OK) {
+                Require(scePthreadRwlockUnlock(&rwlock) == SCE_OK);
+                std::this_thread::yield();
+            }
+            waiterSeen.store(round + 1, std::memory_order_release);
+            while (phase.load(std::memory_order_acquire) < round * 4 + 3) std::this_thread::yield();
+            strayResult.store(scePthreadRwlockUnlock(&rwlock), std::memory_order_release);
+            while (phase.load(std::memory_order_acquire) < round * 4 + 4) std::this_thread::yield();
+            roundDone.fetch_add(1, std::memory_order_release);
+        }
+    });
+
+    std::thread writer([&] {
+        for (int round = 0; round < rounds; ++round) {
+            while (phase.load(std::memory_order_acquire) < round * 4 + 2) std::this_thread::yield();
+            const int r = scePthreadRwlockTimedwrlock(&rwlock, 2000000);
+            if (r == SCE_OK) Require(scePthreadRwlockUnlock(&rwlock) == SCE_OK);
+            writerResult.store(r, std::memory_order_release);
+            while (phase.load(std::memory_order_acquire) < round * 4 + 4) std::this_thread::yield();
+            roundDone.fetch_add(1, std::memory_order_release);
+        }
+    });
+
+    for (int round = 0; round < rounds; ++round) {
+        readerResult.store(-1, std::memory_order_relaxed);
+        strayResult.store(-1, std::memory_order_relaxed);
+        writerResult.store(-1, std::memory_order_relaxed);
+        phase.store(round * 4 + 1, std::memory_order_release);
+        while (waiterSeen.load(std::memory_order_acquire) < round + 1) std::this_thread::yield();
+        phase.store(round * 4 + 3, std::memory_order_release);
+        while (readerResult.load(std::memory_order_acquire) == -1 ||
+               strayResult.load(std::memory_order_acquire) == -1 ||
+               writerResult.load(std::memory_order_acquire) == -1) {
+            std::this_thread::yield();
+        }
+        const int rRead = readerResult.load(std::memory_order_acquire);
+        const int rStray = strayResult.load(std::memory_order_acquire);
+        const int rWrite = writerResult.load(std::memory_order_acquire);
+        Require(rWrite == SCE_OK);
+        Require((rRead == SCE_OK && rStray == SCE_KERNEL_ERROR_EPERM) ||
+                (rRead == SCE_KERNEL_ERROR_EPERM && rStray == SCE_OK));
+        Require(scePthreadRwlockTrywrlock(&rwlock) == SCE_OK);
+        Require(scePthreadRwlockUnlock(&rwlock) == SCE_OK);
+        phase.store(round * 4 + 4, std::memory_order_release);
+        while (roundDone.load(std::memory_order_acquire) < (round + 1) * 3) std::this_thread::yield();
+    }
+
+    reader.join();
+    stray.join();
+    writer.join();
+    Require(scePthreadRwlockDestroy(&rwlock) == SCE_OK);
+}
+
 int main() {
     CheckBadPointers();
     CheckDestroyGuestSlots();
@@ -847,4 +926,5 @@ int main() {
     CheckConcurrentFastPaths();
     CheckRecursiveReaderWithWaitingWriter();
     CheckTimedWriterTimeoutWakesReaders();
+    CheckStrayUnlockRaceWithWaitingWriter();
 }
