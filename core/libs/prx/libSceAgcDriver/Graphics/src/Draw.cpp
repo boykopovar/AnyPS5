@@ -1898,13 +1898,13 @@ void KeepDrawInput(Recorder* recorder, std::uint64_t address, const DrawInputCop
 const HostImport* InPlaceDrawInput(const Context& context, std::uint64_t address, std::size_t bytes, std::size_t alignment, bool* behindGpuWrite, std::size_t fetched, std::uint64_t reads, std::size_t bindingBytes) {
     auto* recorder = context.recorder;
     static const bool copyBehindGpuWrite = std::getenv("APS5_NO_BEHIND_INPUTS_IN_PLACE") != nullptr || std::getenv("APS5_NO_DRAW_INPUTS_IN_PLACE") != nullptr;
-    const bool small = std::min(fetched, bytes) <= context.drawInputsInPlaceBelow && reads <= InPlaceDrawInputMaxReads;
+    const bool small = std::min(fetched, bytes) <= context.memoryPolicy.drawInputsInPlaceBelow && reads <= InPlaceDrawInputMaxReads;
     static const std::size_t largeInput = [] {
         const char* value = std::getenv("APS5_LARGE_INPUT_IN_PLACE_MIB");
         return static_cast<std::size_t>(value != nullptr ? std::strtoull(value, nullptr, 10) : 8u) << 20u;
     }();
     const bool large = behindGpuWrite != nullptr && largeInput != 0 && bytes >= largeInput;
-    if (recorder == nullptr || bytes == 0 || (!context.drawInputsInPlace && !small && !large && (behindGpuWrite == nullptr || copyBehindGpuWrite))) return nullptr;
+    if (recorder == nullptr || bytes == 0 || (!context.memoryPolicy.drawInputsInPlace && !small && !large && (behindGpuWrite == nullptr || copyBehindGpuWrite))) return nullptr;
     bool behind = false;
     if (behindGpuWrite == nullptr) {
         GuestMemory::FlushGpuWrites(address, bytes);
@@ -1912,7 +1912,7 @@ const HostImport* InPlaceDrawInput(const Context& context, std::uint64_t address
     } else {
         StorageTexture::FlushPending(address, bytes, nullptr, "in-place vertex input");
         behind = recorder->PendingWriteOverlaps(address, bytes);
-        if (!behind && !context.drawInputsInPlace && !small && !large) return nullptr;
+        if (!behind && !context.memoryPolicy.drawInputsInPlace && !small && !large) return nullptr;
     }
     if (recorder->PendingLabelIn(address, bytes) || recorder->QueuedStoreOverlaps(address, bytes)) return nullptr;
     const auto overlaps = [&](const auto& writer) { return writer->WritesOverlap(address, bytes); };
@@ -1999,7 +1999,7 @@ const HostImport* InPlaceIndexBehindWriter(const Context& context, std::uint64_t
     const auto* existing = ExistingHostImportFor(context, address, bytes);
     if (existing == nullptr || HostImportOffset(*existing, address) % indexSize != 0) return leave(IndexBehindWriter::NoImport, nullptr);
     auto inPlace = context;
-    inPlace.drawInputsInPlace = true;
+    inPlace.memoryPolicy.drawInputsInPlace = true;
     bool behind = false;
     const auto* import = InPlaceDrawInput(inPlace, address, bytes, indexSize, &behind);
     return leave(import != nullptr ? IndexBehindWriter::Taken : IndexBehindWriter::Refused, import);
