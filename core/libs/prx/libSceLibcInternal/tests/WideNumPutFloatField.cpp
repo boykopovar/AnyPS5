@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -96,7 +97,20 @@ GuestLocale::String* APS5_VABI OversizedGrouping(GuestLocale::String* result, co
 }
 GuestLocale::String* APS5_VABI LargeUnreadableGrouping(GuestLocale::String* result, const GuestLocale::WideNumpunctFacet*) {
     *result = {};
-    result->pointer = reinterpret_cast<char*>(std::uintptr_t{0x10});
+    result->pointer = reinterpret_cast<char*>(std::uintptr_t{0x20});
+    result->capacity = 0x1000;
+    return result;
+}
+GuestLocale::String* APS5_VABI MaxCapacityGrouping(GuestLocale::String* result, const GuestLocale::WideNumpunctFacet*) {
+    *result = {};
+    result->pointer = reinterpret_cast<char*>(std::uintptr_t{0x20});
+    result->capacity = std::numeric_limits<std::size_t>::max();
+    return result;
+}
+alignas(0x20) unsigned char g_fakeHeap[0x40]{};
+GuestLocale::String* APS5_VABI MismatchedGrouping(GuestLocale::String* result, const GuestLocale::WideNumpunctFacet*) {
+    *result = {};
+    result->pointer = reinterpret_cast<char*>(g_fakeHeap + 0x20);
     result->capacity = 0x1000;
     return result;
 }
@@ -197,6 +211,11 @@ void CheckNullCallbacks() {
     Require(Throws([&] { PutWideFloat(&locale, 0, 0, "12345.67"); }), "wide _Fput rejects a grouping string larger than its capacity");
     numpunct.grouping = LargeUnreadableGrouping;
     Require(Throws([&] { PutWideFloat(&locale, 0, 0, "12345.67"); }), "wide _Fput rejects a large grouping string with an unreadable storage header");
+    numpunct.grouping = MaxCapacityGrouping;
+    Require(Throws([&] { PutWideFloat(&locale, 0, 0, "12345.67"); }), "wide _Fput rejects a grouping string with maximum capacity");
+    *reinterpret_cast<void**>(g_fakeHeap + 0x20 - sizeof(void*)) = reinterpret_cast<void*>(std::uintptr_t{0x1234});
+    numpunct.grouping = MismatchedGrouping;
+    Require(Throws([&] { PutWideFloat(&locale, 0, 0, "12345.67"); }), "wide _Fput rejects a grouping storage header that does not point back to the string");
     numpunct.grouping = g_wideGroupVtable.grouping;
     numpunct.decimalPoint = reinterpret_cast<decltype(numpunct.decimalPoint)>(&g_grouping);
     Require(Throws([&] { PutWideFloat(&locale, 0, 0, "12345.67"); }), "wide _Fput rejects a non-executable numpunct decimalPoint");
