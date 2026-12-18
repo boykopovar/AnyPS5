@@ -235,11 +235,6 @@ int APS5_VABI _ZN3rtc18NetworkManagerBase16MergeNetworkListENSt8__sce_v26vectorI
     return 0;
 }
 
-int APS5_VABI _ZN3rtc7NetworkC1ENSt8__sce_v217basic_string_viewIcNS1_11char_traitsIcEEEES5_RKNS_9IPAddressEiNS_11AdapterTypeE_nid_postfix(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
 int APS5_VABI _ZN7cricket18AsyncStunTCPSocketC1EPN3rtc6SocketE_nid_postfix(void) {
     NotImplemented_nid_no_patch(__func__);
     return 0;
