@@ -11,10 +11,11 @@ import argparse
 import bisect
 import json
 import math
+import zlib
 from collections import Counter, defaultdict
 from pathlib import Path
 
-from run_report_summary import read_report, validate_report
+import run_report_summary
 from trace_digest import load_trace
 
 
@@ -45,6 +46,7 @@ def analyze_stutter(trace, budget, jobs=(), report=None):
     frames = trace.frames(None)
     starts = [row[1] for row in frames]
     activity = defaultdict(lambda: defaultdict(list))
+    budget_us = budget * 1000
     identities = defaultdict(list)
 
     def record(start, end, kind, shader=None):
@@ -52,8 +54,12 @@ def analyze_stutter(trace, budget, jobs=(), report=None):
             _, left, right, _ = frames[i]
             if left >= end:
                 break
-            if max(start, left) < min(end, right):
-                activity[i][kind].append((max(start, left), min(end, right)))
+            begin, finish = max(start, left), min(end, right)
+            if begin < finish:
+                spans = activity[i]
+                if right - left <= budget_us:
+                    continue
+                spans[kind].append((begin, finish))
                 if shader is not None:
                     identities[i].append(shader)
 
@@ -91,7 +97,7 @@ def analyze_stutter(trace, budget, jobs=(), report=None):
         peak = max(peak, depth)
     slow = []
     for i, left, right, present in frames:
-        if right - left <= budget * 1000:
+        if right - left <= budget_us:
             continue
         spans = activity.get(i, {})
         slow.append(dict(present=present, frame_ms=(right - left) / 1000,
@@ -104,10 +110,17 @@ def analyze_stutter(trace, budget, jobs=(), report=None):
         result.update(hit_rate=hits / len(jobs), peak_queued=peak, longest_ms=longest,
                       repeated_misses={k: n for k, n in misses.items() if n > 1})
     if report is not None:
-        validate_report(report)
+        run_report_summary.validate_report(report)
         if report["coverage"]["shaders"]:
             result["run_shaders"] = {k: report["shaders"].get(k) for k in ("compiled", "failed", "cacheHits")}
     return result
+
+
+def read_report(path):
+    try:
+        return run_report_summary.read_report(path)
+    except ValueError as error:
+        raise ValueError(f"{path}: {error}") from error
 
 
 def main():
@@ -122,7 +135,11 @@ def main():
         records = read_report(jobs) if jobs else []
         if not isinstance(records, list):
             raise ValueError("expected a JSON array of jobs")
-        return analyze_stutter(load_trace(path), args.budget_ms, records,
+        try:
+            trace = load_trace(path)
+        except zlib.error as error:
+            raise ValueError(f"{path}: invalid gzip data: {error}") from error
+        return analyze_stutter(trace, args.budget_ms, records,
                                read_report(report) if report else None)
 
     try:
