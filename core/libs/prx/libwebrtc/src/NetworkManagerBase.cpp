@@ -53,8 +53,11 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <stdexcept>
 #include <string_view>
+#include <unordered_set>
+#include <vector>
 
 namespace {
 
@@ -63,8 +66,194 @@ constexpr std::uint16_t FirstNetworkId = 1;
 constexpr std::int32_t AdapterTypeAny = 1 << 5;
 constexpr std::size_t ConstructedBytes = offsetof(WebRtcNetworkManagerBase, nextAvailableNetworkId) + sizeof(std::uint16_t);
 
-void APS5_VABI NetworkManagerBaseCompleteDestructor(void*) {
-    NotImplemented_nid_no_patch(__func__);
+void ResetNetworkManagerBaseVtables(WebRtcNetworkManagerBase* manager);
+
+struct NetworkMapNode {
+    NetworkMapNode* left;
+    NetworkMapNode* right;
+    NetworkMapNode* parent;
+    bool isBlack;
+    WebRtcGuestString key;
+    WebRtcNetwork* value;
+};
+
+static_assert(offsetof(NetworkMapNode, key) == 32);
+static_assert(offsetof(NetworkMapNode, value) == 72);
+static_assert(sizeof(NetworkMapNode) == 80);
+
+struct NetworkMapNodeRecord {
+    NetworkMapNode* address;
+    WebRtcGuestString key;
+};
+
+struct ValidatedNetworkMap {
+    std::vector<WebRtcNetwork*> networksInOrder;
+    std::vector<NetworkMapNodeRecord> nodesPostOrder;
+};
+
+bool WellFormedAllocation(const void* storage, std::size_t bytes) {
+    void* allocation = nullptr;
+    return bytes < GuestStringStorage::LargeAllocation ||
+           (GuestPtr<void* const>(static_cast<void* const*>(storage) - 1).CopyIn(allocation) && allocation);
+}
+
+bool WellFormedString(const WebRtcGuestString& string) {
+    if (string.capacity < WebRtcGuestStringInlineCapacity || string.size > string.capacity)
+        return false;
+    if (string.capacity == WebRtcGuestStringInlineCapacity)
+        return true;
+    if (!string.pointer || string.capacity == std::numeric_limits<std::uint64_t>::max())
+        return false;
+    return WellFormedAllocation(string.pointer, static_cast<std::size_t>(string.capacity) + 1);
+}
+
+void ReleaseString(const WebRtcGuestString& string) {
+    if (string.capacity > WebRtcGuestStringInlineCapacity)
+        GuestStringStorage::Deallocate(string.pointer, static_cast<std::size_t>(string.capacity) + 1);
+}
+
+void DestroyNetwork(WebRtcNetwork* network) {
+    _ZN3rtc7NetworkD1Ev_nid_postfix(network);
+    _ZdlPv_nid_postfix(network);
+}
+
+ValidatedNetworkMap ValidateNetworkMap(WebRtcNetworkManagerBase* manager, const WebRtcNetworkManagerBase& image, const char* message) {
+    ValidatedNetworkMap result;
+    auto* end = reinterpret_cast<NetworkMapNode*>(&manager->networksMap[1]);
+    auto* beginNode = static_cast<NetworkMapNode*>(image.networksMap[0]);
+    auto* root = static_cast<NetworkMapNode*>(image.networksMap[1]);
+    const auto size = reinterpret_cast<std::uintptr_t>(image.networksMap[2]);
+    if (!root) {
+        if (size != 0 || beginNode != end)
+            throw std::invalid_argument(message);
+        return result;
+    }
+    struct Frame {
+        NetworkMapNode* address;
+        NetworkMapNode* parent;
+        bool leftSpine;
+        std::uint8_t phase;
+        NetworkMapNode copy;
+    };
+    std::vector<Frame> stack;
+    stack.push_back({root, end, true, 0, {}});
+    std::unordered_set<NetworkMapNode*> visited;
+    const NetworkMapNode* leftmost = nullptr;
+    while (!stack.empty()) {
+        auto& frame = stack.back();
+        if (frame.phase == 0) {
+            if (visited.size() >= size || !visited.insert(frame.address).second)
+                throw std::invalid_argument(message);
+            if (!GuestPtr<const NetworkMapNode>(frame.address).CopyIn(frame.copy) ||
+                frame.copy.parent != frame.parent ||
+                !WellFormedString(frame.copy.key))
+                throw std::invalid_argument(message);
+            frame.phase = 1;
+            if (frame.copy.left) {
+                stack.push_back({frame.copy.left, frame.address, frame.leftSpine, 0, {}});
+                continue;
+            }
+            if (frame.leftSpine)
+                leftmost = frame.address;
+        }
+        if (frame.phase == 1) {
+            if (frame.copy.value)
+                result.networksInOrder.push_back(frame.copy.value);
+            frame.phase = 2;
+            if (frame.copy.right) {
+                stack.push_back({frame.copy.right, frame.address, false, 0, {}});
+                continue;
+            }
+        }
+        result.nodesPostOrder.push_back({frame.address, frame.copy.key});
+        stack.pop_back();
+    }
+    if (visited.size() != size || leftmost != beginNode)
+        throw std::invalid_argument(message);
+    return result;
+}
+
+std::size_t ValidateNetworksVector(const WebRtcNetworkManagerBase& image, const char* message) {
+    const auto begin = reinterpret_cast<std::uintptr_t>(image.networksBegin);
+    const auto end = reinterpret_cast<std::uintptr_t>(image.networksEnd);
+    const auto capacity = reinterpret_cast<std::uintptr_t>(image.networksCapacity);
+    if (!begin) {
+        if (end != 0 || capacity != 0)
+            throw std::invalid_argument(message);
+        return 0;
+    }
+    if (end < begin || capacity < end ||
+        begin % alignof(WebRtcNetwork*) != 0 ||
+        (end - begin) % sizeof(WebRtcNetwork*) != 0 ||
+        (capacity - begin) % sizeof(WebRtcNetwork*) != 0)
+        throw std::invalid_argument(message);
+    const std::size_t capacityBytes = capacity - begin;
+    if (!WellFormedAllocation(image.networksBegin, capacityBytes))
+        throw std::invalid_argument(message);
+    return capacityBytes;
+}
+
+void APS5_VABI NetworkManagerBaseCompleteDestructor(void* object) {
+    constexpr const char* message = "rtc::NetworkManagerBase::~NetworkManagerBase requires a valid object";
+    auto* manager = static_cast<WebRtcNetworkManagerBase*>(object);
+    if (!manager)
+        throw std::invalid_argument(message);
+    WebRtcNetworkManagerBase image{};
+    if (!GuestBytes(manager).CopyIn(&image, ConstructedBytes) || !GuestWritable_nid_no_patch(manager, ConstructedBytes))
+        throw std::invalid_argument(message);
+    const ValidatedNetworkMap validatedMap = ValidateNetworkMap(manager, image, message);
+    const std::size_t networkCapacityBytes = ValidateNetworksVector(image, message);
+    std::unordered_set<WebRtcNetwork*> ownedNetworks;
+    const auto checkOwnedNetwork = [&](WebRtcNetwork* network) {
+        if (!network)
+            return;
+        if (!ownedNetworks.insert(network).second)
+            throw std::invalid_argument(message);
+        WebRtcNetwork networkImage{};
+        if (!GuestPtr<const WebRtcNetwork>(network).CopyIn(networkImage))
+            throw std::invalid_argument(message);
+    };
+    for (WebRtcNetwork* network : validatedMap.networksInOrder)
+        checkOwnedNetwork(network);
+    checkOwnedNetwork(image.ipv6AnyAddressNetwork);
+    checkOwnedNetwork(image.ipv4AnyAddressNetwork);
+    WebRtcSigslotCheckSignal(&manager->signalError);
+    WebRtcSigslotCheckSignal(&manager->signalNetworksChanged);
+
+    ResetNetworkManagerBaseVtables(manager);
+
+    for (WebRtcNetwork* network : validatedMap.networksInOrder)
+        DestroyNetwork(network);
+
+    WebRtcNetwork* const nullNetwork = nullptr;
+    if (image.ipv6AnyAddressNetwork) {
+        if (!GuestPtr<WebRtcNetwork*>(&manager->ipv6AnyAddressNetwork).CopyOut(nullNetwork))
+            throw std::invalid_argument(message);
+        DestroyNetwork(image.ipv6AnyAddressNetwork);
+    }
+    if (image.ipv4AnyAddressNetwork) {
+        if (!GuestPtr<WebRtcNetwork*>(&manager->ipv4AnyAddressNetwork).CopyOut(nullNetwork))
+            throw std::invalid_argument(message);
+        DestroyNetwork(image.ipv4AnyAddressNetwork);
+    }
+
+    for (const auto& node : validatedMap.nodesPostOrder) {
+        ReleaseString(node.key);
+        _ZdlPv_nid_postfix(node.address);
+    }
+    void* emptyMap[3]{&manager->networksMap[1], nullptr, nullptr};
+    if (!GuestBytes(manager->networksMap).CopyOut(emptyMap, sizeof(emptyMap)))
+        throw std::invalid_argument(message);
+
+    if (image.networksBegin) {
+        GuestStringStorage::Deallocate(image.networksBegin, networkCapacityBytes);
+        WebRtcNetwork** emptyVector[3]{nullptr, nullptr, nullptr};
+        if (!GuestBytes(&manager->networksBegin).CopyOut(emptyVector, sizeof(emptyVector)))
+            throw std::invalid_argument(message);
+    }
+
+    WebRtcSigslotDestroySignal(&manager->signalError);
+    WebRtcSigslotDestroySignal(&manager->signalNetworksChanged);
 }
 
 void APS5_VABI NetworkManagerBaseDeletingDestructor(void*) {
@@ -122,6 +311,12 @@ const NetworkManagerBaseVtableGroup VtableGroup = {
         reinterpret_cast<void*>(&_ZThn8_NK3rtc14NetworkManager16GetMdnsResponderEv_nid_postfix),
     },
 };
+
+void ResetNetworkManagerBaseVtables(WebRtcNetworkManagerBase* manager) {
+    const void* vtables[2]{VtableGroup.primary, VtableGroup.secondary};
+    if (!GuestBytes(manager).CopyOut(vtables, sizeof(vtables)))
+        throw std::invalid_argument("rtc::NetworkManagerBase::~NetworkManagerBase requires a valid object");
+}
 
 template <typename T>
 T* Field(WebRtcNetworkManagerBase* manager, std::size_t offset) {
