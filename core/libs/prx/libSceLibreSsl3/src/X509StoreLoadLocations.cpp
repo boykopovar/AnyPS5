@@ -361,10 +361,7 @@ void FreeStack(const LibreSsl3Stack* stack, void (*release)(void*)) {
 void FreeExtension(void* element);
 
 void FreeName(LibreSslX509Name* name) {
-    if (!name) return;
-    FreeStack(reinterpret_cast<const LibreSsl3Stack*>(reinterpret_cast<const LibreSslStack*>(name->entries)), FreeNameEntry);
-    free_nid_postfix(name->canonEnc);
-    free_nid_postfix(name);
+    X509_NAME_free_nid_no_patch(name);
 }
 
 void FreeValidity(LibreSsl3X509Validity* validity) {
@@ -415,6 +412,10 @@ void FreeCertificate(CertificateObject* certificate) {
 
 void APS5_VABI FreeCertificate_nid_no_patch(LibreSsl3X509* certificate) {
     FreeCertificate(reinterpret_cast<CertificateObject*>(certificate));
+}
+
+void X509_PUBKEY_free_nid_no_patch(LibreSsl3X509Pubkey* pubkey) {
+    FreePubkey(pubkey);
 }
 
 namespace {

@@ -1,4 +1,5 @@
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -48,6 +49,17 @@ class RuntimeCallGraphTests(unittest.TestCase):
         self.assertEqual(graph["total_calls"], 12)
         self.assertEqual([item["calls"] for item in graph["edges"]], [4, 3])
         self.assertEqual(graph["edges"][1]["import"]["name"], "sceAudioOutOutput")
+
+    def test_redirected_output_keeps_unicode_module_names(self):
+        name = "音声.guest.prx"
+        self.write(document([edge(consumer=name)]))
+        for options in ([], ["--json"]):
+            with self.subTest(options=options):
+                done = subprocess.run([sys.executable, runtime_call_graph.__file__, str(self.path), *options],
+                                      env={**os.environ, "PYTHONIOENCODING": "ascii:strict"},
+                                      capture_output=True, timeout=10)
+                self.assertEqual(done.returncode, 0, done.stderr)
+                self.assertIn(name, done.stdout.decode("utf-8"))
 
     def test_unresolved_images_keep_the_runtime_address(self):
         item = edge(consumer=None, consumer_offset=None, address="0x9980", provider=None, provider_offset=None,

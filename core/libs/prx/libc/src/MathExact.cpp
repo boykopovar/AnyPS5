@@ -124,18 +124,6 @@ void RaiseLibcError(int exceptions) {
     errno = range ? ERANGE : EDOM;
 }
 
-bool OverflowToInfinity(bool negative) {
-    const int mode = std::fegetround();
-    return mode == FE_UPWARD ? !negative : mode == FE_DOWNWARD ? negative : mode == FE_TOWARDZERO ? false : true;
-}
-
-short OverflowScaled(long double& value, long double multiplier) {
-    const bool toInfinity = OverflowToInfinity(std::signbit(multiplier));
-    value = std::copysign(toInfinity ? std::numeric_limits<long double>::infinity() : std::numeric_limits<long double>::max(), multiplier);
-    RaiseLibcError(FE_OVERFLOW);
-    return toInfinity ? Infinite : Finite;
-}
-
 short ScaleExtended(long double& value, long long exponent) {
     const ExtendedBits parts = Bits(value);
     const std::uint16_t sign = parts.signExponent & 0x8000;
@@ -182,18 +170,6 @@ short ScaleExtended(long double& value, long long exponent) {
     if (roundUp) ++kept;
     value = JoinExtended(kept, static_cast<std::uint16_t>(sign | (kept >> 63)));
     return TestExtended(Bits(value));
-}
-
-short FinishExpScale(long double& value, long long exponent) {
-    const short result = ScaleExtended(value, exponent);
-    if (result == Infinite) RaiseLibcError(FE_OVERFLOW);
-    if (result == Zero || result == Denormal) RaiseLibcError(FE_UNDERFLOW);
-    return result;
-}
-
-short UnderflowScaled(long double& value, long double multiplier) {
-    value = std::copysign(0.0L, multiplier);
-    return Zero;
 }
 
 short ExpScaled(long double& x, long long scale, long double multiplier) {
@@ -338,14 +314,6 @@ T Remainder(T x, T y) {
 
 int Exponent(std::int64_t exponent) {
     return static_cast<int>(std::clamp<std::int64_t>(exponent, INT_MIN, INT_MAX));
-}
-
-void StoreExtended(long double* value, const ExtendedBits& bits) {
-    unsigned char bytes[sizeof(long double)] = {};
-    std::memcpy(bytes, value, sizeof(bytes));
-    std::memcpy(bytes, &bits.mantissa, sizeof(bits.mantissa));
-    std::memcpy(bytes + 8, &bits.signExponent, sizeof(bits.signExponent));
-    std::memcpy(value, bytes, sizeof(bytes));
 }
 
 bool ExtendedNan(const ExtendedBits& bits) {

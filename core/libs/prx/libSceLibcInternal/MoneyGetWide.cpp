@@ -41,6 +41,9 @@ namespace {
 
 constexpr std::int32_t IosEofBit = 0x1;
 constexpr std::int32_t IosFailBit = 0x2;
+constexpr std::int32_t IosLeft = 0x2;
+constexpr std::int32_t IosInternal = 0x8;
+constexpr std::int32_t IosAdjustField = 0xe;
 constexpr std::int32_t IosShowBase = 0x80;
 constexpr short MoneySpaceMask = 0x44;
 constexpr char MoneyAtoms[] = "0123456789-";
@@ -81,6 +84,25 @@ bool CopyOut(void* destination, const T& value) {
 bool CopyBytesOut(void* destination, const void* source, std::size_t bytes) {
     const GuestWriteScope scope(destination, bytes);
     return scope.ok && GuestCopyOut_nid_no_patch(destination, source, bytes);
+}
+
+bool ReadWideString(const GuestLocale::String* source, std::basic_string<std::uint16_t>& text) {
+    constexpr std::size_t wideInlineCapacity = 7;
+    GuestLocale::String copy{};
+    if (!CopyIn(source, copy) || copy.size > SIZE_MAX / WideElementSize) return false;
+    const void* data = copy.capacity > wideInlineCapacity ? static_cast<const void*>(copy.pointer) : static_cast<const void*>(source->buffer);
+    const std::size_t bytes = copy.size * WideElementSize;
+    if (bytes == 0) {
+        text.clear();
+        return true;
+    }
+    {
+        const ErrnoGuard savedErrno;
+        GuestArena::GuestArenaPrepareHostRead_nid_no_patch(data, bytes);
+        if (!GuestReadable_nid_no_patch(data, bytes)) return false;
+    }
+    text.resize(copy.size);
+    return GuestCopyIn_nid_no_patch(text.data(), data, bytes);
 }
 
 bool IsExecutableAddress(const void* address) {
@@ -270,14 +292,14 @@ bool IsWideMoneySpace(const GuestLocale::Facet* ctype, const GuestLocale::WideCt
     return narrowed != -1 && (_Getpctype_nid_postfix()[static_cast<unsigned char>(narrowed)] & MoneySpaceMask) != 0;
 }
 
-void WidenWideMoneyAtoms(const GuestLocale::Facet* ctype, const GuestLocale::WideCtypeVtable* ctypeVtable, std::uint16_t* units, const char* caller) {
+void WidenWideText(const GuestLocale::Facet* ctype, const GuestLocale::WideCtypeVtable* ctypeVtable, const char* text, std::size_t count, std::uint16_t* units, const char* caller) {
     if (ctype != nullptr && ctypeVtable != nullptr) {
         if (ctypeVtable->widenMethods[1] != nullptr) {
             using DoWidenRange = const char* (APS5_VABI*)(const GuestLocale::Facet*, const char*, const char*, std::uint16_t*);
             DoWidenRange widenRange{};
             std::memcpy(&widenRange, &ctypeVtable->widenMethods[1], sizeof(widenRange));
             if (!IsExecutableAddress(reinterpret_cast<const void*>(widenRange))) GuestFault_nid_no_patch(caller);
-            widenRange(ctype, MoneyAtoms, MoneyAtoms + MoneyAtomCount, units);
+            widenRange(ctype, text, text + count, units);
             return;
         }
         if (ctypeVtable->widenMethods[0] != nullptr) {
@@ -285,12 +307,12 @@ void WidenWideMoneyAtoms(const GuestLocale::Facet* ctype, const GuestLocale::Wid
             DoWiden widen{};
             std::memcpy(&widen, &ctypeVtable->widenMethods[0], sizeof(widen));
             if (!IsExecutableAddress(reinterpret_cast<const void*>(widen))) GuestFault_nid_no_patch(caller);
-            for (std::size_t index = 0; index < MoneyAtomCount; ++index) units[index] = widen(ctype, MoneyAtoms[index]);
+            for (std::size_t index = 0; index < count; ++index) units[index] = widen(ctype, text[index]);
             return;
         }
     }
-    for (std::size_t index = 0; index < MoneyAtomCount; ++index) {
-        units[index] = static_cast<std::uint16_t>(static_cast<unsigned char>(MoneyAtoms[index]));
+    for (std::size_t index = 0; index < count; ++index) {
+        units[index] = static_cast<std::uint16_t>(static_cast<unsigned char>(text[index]));
     }
 }
 
@@ -310,7 +332,7 @@ std::basic_string<std::uint16_t> WidenAscii(const char* text) {
     return result;
 }
 
-GuestLocale::MoneyPattern MakeNegativeMoneyPattern(bool international, unsigned sepBySpace, unsigned symbolPrecedes, unsigned signPosition) {
+GuestLocale::MoneyPattern MakeMoneyPattern(bool international, unsigned sepBySpace, unsigned symbolPrecedes, unsigned signPosition) {
     static constexpr char patterns[] =
         "+v$x" "+v$x" "v$+x" "v+$x" "v$+x"
         "+$vx" "+$vx" "$v+x" "+$vx" "$+vx"
@@ -335,7 +357,7 @@ std::string ParseWideMoneyField(WideInputIteratorState& first, WideInputIterator
         ctypeVtable = ReadWideCtypeVtable(ctype, caller);
         ctypeVtablePtr = &ctypeVtable;
     }
-    WidenWideMoneyAtoms(ctype, ctypeVtablePtr, units, caller);
+    WidenWideText(ctype, ctypeVtablePtr, MoneyAtoms, MoneyAtomCount, units, caller);
 
     const SonyLconv* conventions = localeconv_nid_postfix();
     const auto* chars = reinterpret_cast<const unsigned char*>(conventions->chars);
@@ -347,7 +369,7 @@ std::string ParseWideMoneyField(WideInputIteratorState& first, WideInputIterator
     const std::uint16_t thousandsSep = conventions->monetary[4] != nullptr ? static_cast<std::uint16_t>(static_cast<unsigned char>(conventions->monetary[4][0])) : 0;
     const unsigned char rawFrac = chars[international ? 7 : 0];
     const int fractionDigits = rawFrac < CHAR_MAX ? static_cast<int>(rawFrac) : 0;
-    const GuestLocale::MoneyPattern pattern = MakeNegativeMoneyPattern(international, chars[2], chars[1], chars[3]);
+    const GuestLocale::MoneyPattern pattern = MakeMoneyPattern(international, chars[2], chars[1], chars[3]);
 
     std::basic_string<std::uint16_t> sign;
     bool negative = false;
@@ -476,6 +498,137 @@ std::string ParseWideMoneyField(WideInputIteratorState& first, WideInputIterator
     return value;
 }
 
+std::basic_string<std::uint16_t> WidenStreamText(const GuestLocale::IosBase& streamCopy, const char* text, std::size_t count, bool single, const char* caller) {
+    GuestLocale::GlobalLocaleHold hold;
+    const GuestLocale::Facet* ctype = FindWideCtypeFacet(streamCopy, hold, caller);
+    GuestLocale::WideCtypeVtable ctypeVtable{};
+    const GuestLocale::WideCtypeVtable* ctypeVtablePtr = nullptr;
+    if (ctype != nullptr) {
+        ctypeVtable = ReadWideCtypeVtable(ctype, caller);
+        if (single && ctypeVtable.widenMethods[0] != nullptr) ctypeVtable.widenMethods[1] = nullptr;
+        ctypeVtablePtr = &ctypeVtable;
+    }
+    std::basic_string<std::uint16_t> units(count, 0);
+    WidenWideText(ctype, ctypeVtablePtr, text, count, units.data(), caller);
+    return units;
+}
+
+GuestLocale::IosBase ReadOutputStream(GuestLocale::IosBase* stream, const char* caller) {
+    GuestLocale::IosBase streamCopy{};
+    if (!CopyIn(stream, streamCopy)) GuestFault_nid_no_patch(caller);
+    const GuestWriteScope widthWrite(&stream->width, sizeof(stream->width));
+    if (!widthWrite.ok) GuestFault_nid_no_patch(caller);
+    return streamCopy;
+}
+
+void PutWide(GuestLocale::OutputIterator& out, std::uint16_t element, const char* caller) {
+    if (out.buffer == nullptr) {
+        out.failed = true;
+        return;
+    }
+    GuestLocale::Streambuf sbCopy{};
+    if (!CopyIn(out.buffer, sbCopy)) GuestFault_nid_no_patch(caller);
+    if (sbCopy.putNext != nullptr && sbCopy.putEnd != nullptr) {
+        char* next = nullptr;
+        char* end = nullptr;
+        if (!CopyIn(sbCopy.putNext, next) || !CopyIn(sbCopy.putEnd, end)) GuestFault_nid_no_patch(caller);
+        const auto available = static_cast<std::intptr_t>(reinterpret_cast<std::uintptr_t>(end) - reinterpret_cast<std::uintptr_t>(next));
+        if (next != nullptr && end != nullptr && available >= static_cast<std::intptr_t>(WideElementSize)) {
+            if (!CopyOut(next, element) || !CopyOut(sbCopy.putNext, next + WideElementSize)) GuestFault_nid_no_patch(caller);
+            return;
+        }
+    }
+    GuestLocale::StreambufVtable vtable{};
+    if (!CopyIn(sbCopy.vtable, vtable)) GuestFault_nid_no_patch(caller);
+    if (vtable.overflow == nullptr || !IsExecutableAddress(reinterpret_cast<const void*>(vtable.overflow))) {
+        GuestFault_nid_no_patch(caller);
+    }
+    if (vtable.overflow(out.buffer, element) == -1) out.failed = true;
+}
+
+void PutWideText(GuestLocale::OutputIterator& out, const std::uint16_t* text, std::size_t count, const char* caller) {
+    for (std::size_t index = 0; index < count; ++index) PutWide(out, text[index], caller);
+}
+
+void RepeatWide(GuestLocale::OutputIterator& out, std::uint16_t element, std::size_t count, const char* caller) {
+    for (; count != 0; --count) PutWide(out, element, caller);
+}
+
+GuestLocale::OutputIterator PutWideMoneyField(GuestLocale::OutputIterator out, bool international, GuestLocale::IosBase* stream, const GuestLocale::IosBase& streamCopy, std::uint16_t fill, bool negative, std::basic_string<std::uint16_t> value, std::uint16_t zero, const char* caller) {
+    const SonyLconv* conventions = localeconv_nid_postfix();
+    const auto* chars = reinterpret_cast<const unsigned char*>(conventions->chars);
+    const std::string grouping = conventions->monetary[3] != nullptr ? conventions->monetary[3] : "";
+    const std::uint16_t decimalPoint = conventions->monetary[2] != nullptr ? static_cast<std::uint16_t>(static_cast<unsigned char>(conventions->monetary[2][0])) : 0;
+    const std::uint16_t thousandsSep = conventions->monetary[4] != nullptr ? static_cast<std::uint16_t>(static_cast<unsigned char>(conventions->monetary[4][0])) : 0;
+    const unsigned char rawFrac = chars[international ? 7 : 0];
+    const std::size_t fractionDigits = rawFrac < CHAR_MAX ? rawFrac : 0;
+    const GuestLocale::MoneyPattern pattern = negative
+        ? MakeMoneyPattern(international, chars[2], chars[1], chars[3])
+        : MakeMoneyPattern(international, chars[5], chars[4], chars[6]);
+    const std::basic_string<std::uint16_t> sign = negative
+        ? WidenAscii(4 < chars[3] ? "-" : conventions->monetary[5])
+        : WidenAscii(4 < chars[6] ? "" : conventions->monetary[6]);
+    const std::basic_string<std::uint16_t> symbol = (streamCopy.flags & IosShowBase) != 0
+        ? WidenAscii(conventions->monetary[international ? 1 : 0])
+        : std::basic_string<std::uint16_t>{};
+
+    if (value.size() <= fractionDigits) {
+        value.insert(0, fractionDigits - value.size() + 1, zero);
+    } else {
+        std::size_t offset = value.size() - fractionDigits;
+        for (const char* size = grouping.c_str(); static_cast<signed char>(*size) > 0 && *size != CHAR_MAX && static_cast<std::size_t>(*size) < offset;) {
+            offset -= static_cast<std::size_t>(*size);
+            value.insert(offset, 1, thousandsSep);
+            if (static_cast<signed char>(size[1]) > 0) ++size;
+        }
+    }
+
+    bool internalFill = false;
+    std::size_t length = 0;
+    for (std::size_t index = 0; index < 4; ++index) {
+        switch (pattern.field[index]) {
+            case '$': length += symbol.size(); break;
+            case '+': length += sign.size(); break;
+            case 'v': length += value.size() + (fractionDigits > 0 ? 1 : 0); break;
+            case ' ': ++length; [[fallthrough]];
+            case 'x': if (index != 3) internalFill = true; break;
+            default: break;
+        }
+    }
+    const std::int32_t width = streamCopy.width;
+    std::size_t fillCount = width <= 0 || static_cast<std::size_t>(width) <= length ? 0 : static_cast<std::size_t>(width) - length;
+    const std::int32_t adjust = streamCopy.flags & IosAdjustField;
+    if (adjust != IosLeft && (adjust != IosInternal || !internalFill)) {
+        RepeatWide(out, fill, fillCount, caller);
+        fillCount = 0;
+    }
+    for (std::size_t index = 0; index < 4; ++index) {
+        switch (pattern.field[index]) {
+            case '$': PutWideText(out, symbol.data(), symbol.size(), caller); break;
+            case '+': if (!sign.empty()) PutWide(out, sign[0], caller); break;
+            case 'v':
+                PutWideText(out, value.data(), value.size() - fractionDigits, caller);
+                if (fractionDigits > 0) {
+                    PutWide(out, decimalPoint, caller);
+                    PutWideText(out, value.data() + value.size() - fractionDigits, fractionDigits, caller);
+                }
+                break;
+            case ' ': PutWide(out, fill, caller); [[fallthrough]];
+            case 'x':
+                if (adjust == IosInternal) {
+                    RepeatWide(out, fill, fillCount, caller);
+                    fillCount = 0;
+                }
+                break;
+            default: break;
+        }
+    }
+    if (sign.size() > 1) PutWideText(out, sign.data() + 1, sign.size() - 1, caller);
+    if (!CopyOut(&stream->width, std::int32_t{0})) GuestFault_nid_no_patch(caller);
+    RepeatWide(out, fill, fillCount, caller);
+    return out;
+}
+
 } // namespace
 
 extern "C" {
@@ -601,6 +754,48 @@ GuestLocale::InputIterator APS5_VABI _ZNKSt9money_getIwSt19istreambuf_iteratorIw
         GuestFault_nid_no_patch(__func__);
     }
     return ToGuestIterator(firstState);
+}
+
+GuestLocale::OutputIterator APS5_VABI _ZNKSt9money_putIwSt19ostreambuf_iteratorIwSt11char_traitsIwEEE8_PutmfldES3_bRSt8ios_basewbSbIwS2_SaIwEEw_nid_postfix(const GuestLocale::Facet*, GuestLocale::OutputIterator out, bool international, GuestLocale::IosBase* stream, std::uint16_t fill, bool negative, const GuestLocale::String* value, std::uint16_t zero) {
+    const ErrnoGuard savedErrno;
+    const GuestLocale::IosBase streamCopy = ReadOutputStream(stream, __func__);
+    std::basic_string<std::uint16_t> digits;
+    if (!ReadWideString(value, digits)) GuestFault_nid_no_patch(__func__);
+    return PutWideMoneyField(out, international, stream, streamCopy, fill, negative, std::move(digits), zero, __func__);
+}
+
+GuestLocale::OutputIterator APS5_VABI _ZNKSt9money_putIwSt19ostreambuf_iteratorIwSt11char_traitsIwEEE6do_putES3_bRSt8ios_basewe_nid_postfix(const GuestLocale::Facet*, GuestLocale::OutputIterator out, bool international, GuestLocale::IosBase* stream, std::uint16_t fill, long double value) {
+    const ErrnoGuard savedErrno;
+    const GuestLocale::IosBase streamCopy = ReadOutputStream(stream, __func__);
+    bool negative = false;
+    if (value < 0) {
+        negative = true;
+        value = -value;
+    }
+    std::size_t exponent = 0;
+    for (; 1e35 <= value && exponent < 5000; exponent += 10) value /= 1e10;
+    char buffer[40];
+    const int count = sprintf_s_nid_postfix(buffer, sizeof(buffer), "%.0Lf", value);
+    if (count < 0) return out;
+    const std::uint16_t zero = WidenStreamText(streamCopy, MoneyAtoms, 1, true, __func__)[0];
+    std::basic_string<std::uint16_t> digits = WidenStreamText(streamCopy, buffer, static_cast<std::size_t>(count), false, __func__);
+    digits.append(exponent, zero);
+    return PutWideMoneyField(out, international, stream, streamCopy, fill, negative, std::move(digits), zero, __func__);
+}
+
+GuestLocale::OutputIterator APS5_VABI _ZNKSt9money_putIwSt19ostreambuf_iteratorIwSt11char_traitsIwEEE6do_putES3_bRSt8ios_basewRKSbIwS2_SaIwEE_nid_postfix(const GuestLocale::Facet*, GuestLocale::OutputIterator out, bool international, GuestLocale::IosBase* stream, std::uint16_t fill, const GuestLocale::String* value) {
+    const ErrnoGuard savedErrno;
+    const GuestLocale::IosBase streamCopy = ReadOutputStream(stream, __func__);
+    std::basic_string<std::uint16_t> text;
+    if (!ReadWideString(value, text)) GuestFault_nid_no_patch(__func__);
+    const std::basic_string<std::uint16_t> atoms = WidenStreamText(streamCopy, MoneyAtoms, MoneyAtomCount, false, __func__);
+    const bool negative = !text.empty() && text[0] == atoms[MoneyMinusAtom];
+    const std::size_t first = negative ? 1 : 0;
+    std::size_t last = first;
+    while (last < text.size() && FindWideMoneyDigit(atoms.data(), text[last]) < 10) ++last;
+    std::basic_string<std::uint16_t> digits = text.substr(first, last - first);
+    if (digits.empty()) digits.push_back(atoms[0]);
+    return PutWideMoneyField(out, international, stream, streamCopy, fill, negative, std::move(digits), atoms[0], __func__);
 }
 
 }
