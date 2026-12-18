@@ -423,7 +423,6 @@ constexpr std::uint8_t ContextClass = 2;
 constexpr int MaxStringNesting = 5;
 
 enum class Decoder {
-    Unsupported,
     BitString,
     OctetString,
     Integer,
@@ -447,6 +446,7 @@ enum class Decoder {
     AuthorityInfoAccess,
     CrlDistPoints,
     IssuingDistPoint,
+    ServiceLocator,
     CertificatePolicies,
     AsIdentifiers,
     Null,
@@ -487,7 +487,7 @@ constexpr Method Methods[] = {
     {367, Decoder::CrlId},
     {368, Decoder::ExtendedKeyUsage},
     {370, Decoder::GeneralizedTime},
-    {371, Decoder::Unsupported},
+    {371, Decoder::ServiceLocator},
     {398, Decoder::AuthorityInfoAccess},
     {401, Decoder::PolicyConstraints},
     {430, Decoder::Object},
@@ -1387,6 +1387,87 @@ void* NewAuthorityInfoAccess(std::span<const unsigned char> value) {
         }
     }
     return info.release();
+}
+
+struct ServiceLocator {
+    LibreSslX509Name* issuer;
+    LibreSslStack* locator;
+};
+
+static_assert(sizeof(ServiceLocator) == 16 && offsetof(ServiceLocator, locator) == 8);
+
+void FreeServiceLocator(ServiceLocator* locator) {
+    if (!locator) return;
+    X509_NAME_free_nid_no_patch(locator->issuer);
+    FreeAuthorityInfoAccess(locator->locator);
+    free_nid_postfix(locator);
+}
+
+LibreSslStack* NewAccessDescriptions(std::span<const unsigned char>& input) {
+    Header header;
+    switch (CheckTag(input, SequenceTag, 0, true, header)) {
+    case TagCheck::Absent:
+        PutError(SequenceLengthMismatch);
+        return nullptr;
+    case TagCheck::Failed:
+        PutError(NestedAsn1Error);
+        return nullptr;
+    case TagCheck::Present:
+        break;
+    }
+    if (header.indefinite) NotImplemented_nid_no_patch("OCSP_SERVICELOC locator indefinite length");
+    std::span<const unsigned char> body = input.first(header.length);
+    input = input.subspan(header.length);
+    LibreSslStack* allocated = sk_new_nid_postfix(nullptr);
+    if (!allocated) {
+        PutError(MallocFailure);
+        return nullptr;
+    }
+    std::unique_ptr<LibreSslStack, void (*)(LibreSslStack*)> descriptions(allocated, FreeAuthorityInfoAccess);
+    while (!body.empty()) {
+        if (EndsDefiniteContent(body)) return nullptr;
+        AccessDescription* description = NewAccessDescription(body);
+        if (!description) {
+            PutError(NestedAsn1Error);
+            return nullptr;
+        }
+        if (sk_push_nid_postfix(descriptions.get(), description) == 0) {
+            FreeAccessDescription(description);
+            PutError(MallocFailure);
+            return nullptr;
+        }
+    }
+    return descriptions.release();
+}
+
+void* NewServiceLocator(std::span<const unsigned char> value) {
+    std::span<const unsigned char> body;
+    if (!SequenceBody(value, false, "OCSP_SERVICELOC indefinite length", body)) return nullptr;
+    auto* allocated = static_cast<ServiceLocator*>(calloc_nid_postfix(1, sizeof(ServiceLocator)));
+    if (!allocated) {
+        PutHeaderError(MallocFailure);
+        return nullptr;
+    }
+    std::unique_ptr<ServiceLocator, void (*)(ServiceLocator*)> locator(allocated, FreeServiceLocator);
+    if (EndsDefiniteContent(body)) return nullptr;
+    if (body.empty()) {
+        PutError(FieldMissing);
+        return nullptr;
+    }
+    locator->issuer = LibreSsl3DecodeX509Name_nid_no_patch(body);
+    if (!locator->issuer) {
+        PutError(NestedAsn1Error);
+        return nullptr;
+    }
+    if (body.empty()) return locator.release();
+    if (EndsDefiniteContent(body)) return nullptr;
+    locator->locator = NewAccessDescriptions(body);
+    if (!locator->locator) return nullptr;
+    if (!body.empty()) {
+        PutError(SequenceLengthMismatch);
+        return nullptr;
+    }
+    return locator.release();
 }
 
 constexpr int MstringNotUniversal = 139;
@@ -3644,14 +3725,14 @@ void* Decode(const LibreSsl3X509Extension& extension, Decoder decoder) {
         return NewCrlDistPoints(value);
     case Decoder::IssuingDistPoint:
         return NewIssuingDistPoint(value);
+    case Decoder::ServiceLocator:
+        return NewServiceLocator(value);
     case Decoder::CertificatePolicies:
         return NewCertificatePolicies(value);
     case Decoder::AsIdentifiers:
         return NewAsIdentifiers(value);
     case Decoder::Null:
         return NewNull(value);
-    case Decoder::Unsupported:
-        break;
     case Decoder::BasicConstraints:
         return NewBasicConstraints(value);
     case Decoder::ExtendedKeyUsage:
@@ -3680,7 +3761,6 @@ extern "C" void* APS5_VABI X509V3_EXT_d2i_nid_postfix(LibreSsl3X509Extension* ex
     if (nid == 0) return nullptr;
     for (const Method& method : Methods) {
         if (method.nid != nid) continue;
-        if (method.decoder == Decoder::Unsupported) NotImplemented_nid_no_patch(__func__);
         return Decode(*extension, method.decoder);
     }
     return nullptr;
