@@ -10,6 +10,7 @@
 #endif
 #include <windows.h>
 #endif
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cstdio>
@@ -55,7 +56,7 @@ constexpr std::size_t ShiftedCalleeOffset = 0x1f800;
 constexpr std::uint32_t FirstTargets = 40;
 constexpr std::uint32_t DisjointTargets = 60;
 
-enum class Mode { Loop, TwoSites, Wide, StraightOver, StraightAt, MisalignedCallee, LongCallees, TableSequence, TargetsAt, TargetsOver, WrittenBefore };
+enum class Mode { Loop, TwoSites, TwoSitesFar, Wide, StraightOver, StraightAt, MisalignedCallee, LongCallees, TableSequence, TargetsAt, TargetsOver, WrittenBefore };
 
 struct Callee {
     std::vector<std::uint32_t> code;
@@ -83,6 +84,12 @@ std::vector<std::uint32_t> LoopCaller(bool loops) {
 
 std::vector<std::uint32_t> TwoSiteCaller() {
     return {0x8f15860eu, 0x4a060015u, 0x34040682u, 0xe0301000u, 0x80000102u, 0xbf8c3f70u, 0xbeaa047eu, 0xbe960380u, 0x8f148416u, 0xf4080406u, 0xfa000270u, 0xbf8cc07fu, 0xf4280208u, 0x28000000u, 0xbf8cc07fu, 0xbe8e0308u, 0xbe8f0309u, 0xbe8e210eu, 0x80168116u, 0x8f148416u, 0xf4080406u, 0xfa000270u, 0xbf8cc07fu, 0xf4280208u, 0x28000000u, 0xbf8cc07fu, 0xbe8e0308u, 0xbe8f0309u, 0xbe8e210eu, 0xbefe042au, 0xe0701000u, 0x80010102u, 0xbf810000u};
+}
+
+std::vector<std::uint32_t> TwoSiteFarCaller() {
+    auto caller = TwoSiteCaller();
+    caller.insert(std::find(caller.begin(), caller.end(), 0xbefe042au), 33000u, 0xbf800000u);
+    return caller;
 }
 
 std::uint32_t Served(std::uint32_t value, std::uint32_t callee) {
@@ -176,6 +183,7 @@ std::vector<std::vector<std::uint64_t>> TableStages(Mode mode, const std::array<
     switch (mode) {
         case Mode::Loop:
         case Mode::TwoSites:
+        case Mode::TwoSitesFar:
             for (std::uint32_t entry = 0; entry < Lanes; ++entry) entries.push_back(targets[entry % 3u]);
             break;
         case Mode::Wide:
@@ -245,6 +253,7 @@ int main(int argc, char** argv) {
             const std::string_view argument(argv[index]);
             if (argument == "--cpu-rounds") cpuRounds = true;
             else if (argument == "--two-sites") mode = Mode::TwoSites;
+            else if (argument == "--two-sites-far") mode = Mode::TwoSitesFar;
             else if (argument == "--wide-table") mode = Mode::Wide;
             else if (argument == "--straight-over") mode = Mode::StraightOver;
             else if (argument == "--straight-at") mode = Mode::StraightAt;
@@ -254,15 +263,17 @@ int main(int argc, char** argv) {
             else if (argument == "--targets-at") mode = Mode::TargetsAt;
             else if (argument == "--targets-over") mode = Mode::TargetsOver;
             else if (argument == "--written-before") mode = Mode::WrittenBefore;
-            else throw std::runtime_error("usage: [--cpu-rounds] [--wide-table | --straight-over | --straight-at | --misaligned-callee | --long-callees | --table-sequence | --targets-at | --targets-over | --written-before]");
+            else throw std::runtime_error("usage: [--cpu-rounds] [--two-sites | --two-sites-far | --wide-table | --straight-over | --straight-at | --misaligned-callee | --long-callees | --table-sequence | --targets-at | --targets-over | --written-before]");
         }
         const bool loops = mode != Mode::StraightOver && mode != Mode::StraightAt;
         setenv("APS5_SPLIT_TABLE_CALLS", "1", 1);
         if (cpuRounds) setenv("APS5_SPLIT_CPU_ROUNDS", "1", 1);
         if (!OpenVulkanTestDevice()) return VulkanTestSkipped;
         auto* block = NewBlock();
-        const auto caller = mode == Mode::TwoSites ? TwoSiteCaller() : LoopCaller(loops);
-        std::memcpy(block + CallerOffset, caller.data(), caller.size() * sizeof(std::uint32_t));
+        const auto caller = mode == Mode::TwoSites ? TwoSiteCaller() : mode == Mode::TwoSitesFar ? TwoSiteFarCaller() : LoopCaller(loops);
+        const auto callerBytes = caller.size() * sizeof(std::uint32_t);
+        auto* callerBlock = callerBytes > WriterOffset ? NewBlock((callerBytes + BlockBytes - 1u) / BlockBytes * BlockBytes) : block + CallerOffset;
+        std::memcpy(callerBlock, caller.data(), callerBytes);
         std::array<std::uint64_t, 3> targets{};
         for (std::size_t index = 0; index < Callees().size(); ++index) {
             const auto offset = CalleeOffset + index * 0x100u;
@@ -323,7 +334,7 @@ int main(int argc, char** argv) {
                 AppendDispatch(packet, Address(block + WriterOffset), writerData);
                 AppendWrite(packet, Address(table + (entries.size() - 1u) * 2u), targets[0]);
             }
-            AppendDispatch(packet, Address(block + CallerOffset), userData);
+            AppendDispatch(packet, Address(callerBlock), userData);
             Submit(packet);
             AgcDriver::GuestMemory::Read(Address(output), std::as_writable_bytes(std::span(output, Lanes * Groups)));
             if (mode == Mode::WrittenBefore) {
@@ -337,7 +348,7 @@ int main(int argc, char** argv) {
                 }
             }
             for (std::uint32_t index = 0; index < Lanes * Groups; ++index) {
-                const auto wanted = mode == Mode::TwoSites ? Served(Served(input[index], 0u), 1u) : Expected(input[index], index, loops);
+                const auto wanted = mode == Mode::TwoSites || mode == Mode::TwoSitesFar ? Served(Served(input[index], 0u), 1u) : Expected(input[index], index, loops);
                 if (output[index] != wanted) {
                     char text[192];
                     std::snprintf(text, sizeof(text), "split table call driver: table %zu of %zu: invocation %u holds 0x%08x, expected 0x%08x", stage + 1u, stages.size(), index, output[index], wanted);

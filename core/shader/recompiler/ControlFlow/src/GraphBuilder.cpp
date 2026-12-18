@@ -2712,25 +2712,33 @@ std::optional<MergedTableCalls> MergeTableCalls(const RdnaProgram& program, std:
     }
     if (!selector) return refuse("the program and its callees use every SGPR, leaving none to select the call site");
     if (calls.size() > 64u) return refuse("more than 64 table call sites");
+    std::string outOfRange;
+    const auto branch = [&](std::uint32_t base, std::uint32_t from, std::uint32_t to) {
+        const auto offset = static_cast<std::int64_t>(to) - static_cast<std::int64_t>(from) - 1;
+        if (offset >= std::numeric_limits<std::int16_t>::min() && offset <= std::numeric_limits<std::int16_t>::max()) return branchWord(base, from, to);
+        if (outOfRange.empty()) outOfRange = "the merged branch from dword " + std::to_string(from) + " to dword " + std::to_string(to) + " lands out of the 16-bit branch range";
+        return base;
+    };
     std::vector<std::uint32_t> code(program.code.begin(), program.code.begin() + end);
     const auto stubs = static_cast<std::uint32_t>(code.size());
     const auto trampoline = stubs + 2u * static_cast<std::uint32_t>(sites.size());
     for (std::uint32_t site = 0; site < sites.size(); ++site) {
-        code[sites[site]] = branchWord(BranchWord, sites[site], stubs + 2u * site);
+        code[sites[site]] = branch(BranchWord, sites[site], stubs + 2u * site);
         code.push_back(0xbe800380u | (*selector << 16u) | (128u + site));
-        code.push_back(branchWord(BranchWord, stubs + 2u * site + 1u, trampoline));
+        code.push_back(branch(BranchWord, stubs + 2u * site + 1u, trampoline));
     }
     code.push_back(program.code[sites.front()]);
     for (std::uint32_t site = 0; site + 1u < sites.size(); ++site) {
         code.push_back(0xbf068000u | *selector | ((128u + site) << 8u));
-        code.push_back(branchWord(BranchSccOneWord, static_cast<std::uint32_t>(code.size()), sites[site] + 1u));
+        code.push_back(branch(BranchSccOneWord, static_cast<std::uint32_t>(code.size()), sites[site] + 1u));
     }
-    code.push_back(branchWord(BranchWord, static_cast<std::uint32_t>(code.size()), sites.back() + 1u));
+    code.push_back(branch(BranchWord, static_cast<std::uint32_t>(code.size()), sites.back() + 1u));
     if (wholeProgram) {
         if (program.instructions.size() < 3u) return refuse("the program is too short to hold its prefix outside the continuation");
-        code.push_back(branchWord(BranchWord, static_cast<std::uint32_t>(code.size()), program.instructions[2].programCounter / 4u));
+        code.push_back(branch(BranchWord, static_cast<std::uint32_t>(code.size()), program.instructions[2].programCounter / 4u));
     }
     code.push_back(EndProgramWord);
+    if (!outOfRange.empty()) return refuse(outOfRange);
     MergedTableCalls merged{std::move(code), calls.front(), *selector};
     merged.call.programCounter = trampoline * 4u;
     return merged;

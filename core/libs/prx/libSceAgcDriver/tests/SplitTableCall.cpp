@@ -206,6 +206,14 @@ void CheckMergedTableCalls() {
     auto other = calls;
     other[1].entryStride += 8u;
     Check(!MergeTableCalls(program, other, callees, false, refusal).has_value() && refusal.find("different tables") != std::string::npos, "table calls on different tables merged: " + refusal);
+    auto far = loop;
+    far.insert(far.end(), 0x8000u, 0xbf800000u);
+    far.insert(far.end(), loop.begin(), loop.end());
+    far.push_back(0xbf810000u);
+    const auto farProgram = RdnaInstructionDecoder{}.Decode(far);
+    const auto farCalls = FindTableCalls(farProgram, SwappcInfo{false, 0u, 16u});
+    Check(farCalls.size() == 2u, "the padded two-loop caller holds " + std::to_string(farCalls.size()) + " table calls, not 2");
+    for (const bool wholeFar : {false, true}) Check(!MergeTableCalls(farProgram, farCalls, callees, wholeFar, refusal).has_value() && refusal.find("lands out of the 16-bit branch range") != std::string::npos, "table calls whose stubs are out of branch range merged: " + refusal);
     const auto merged = MergeTableCalls(program, calls, callees, false, refusal);
     Check(merged.has_value(), "the two table calls do not merge: " + refusal);
     const auto end = static_cast<std::uint32_t>(caller.size());
