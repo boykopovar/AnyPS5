@@ -1,9 +1,11 @@
+#include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceJsc/libSceJsc.hpp"
 
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
+#include <new>
 #include <stdexcept>
 #include <thread>
 
@@ -58,19 +60,28 @@ void TestIterateAndWakeUp() {
     std::thread worker([&] { _ZN3WTF7RunLoop6wakeUpEv(&loop); });
     worker.join();
 
+    for (int i = 0; i < 3; ++i) {
+        std::thread ephemeral([] { _ZN3WTF7RunLoop7iterateEv(); });
+        ephemeral.join();
+    }
+
     _ZN3WTF7RunLoop7iterateEv();
 }
 
 void TestTimerBaseDeletingDestructor() {
     Require(ThrowsInvalidArgument([] { _ZN3WTF7RunLoop9TimerBaseD0Ev(nullptr); }));
 
-    auto* emptyTimer = new Jsc::WtfAbi::RunLoopTimerBase{nullptr, nullptr, nullptr};
+    void* emptyRaw = _Znwm_nid_postfix(sizeof(Jsc::WtfAbi::RunLoopTimerBase));
+    Require(emptyRaw != nullptr);
+    auto* emptyTimer = new (emptyRaw) Jsc::WtfAbi::RunLoopTimerBase{nullptr, nullptr, nullptr};
     _ZN3WTF7RunLoop9TimerBaseD0Ev(emptyTimer);
 
     Jsc::WtfAbi::RunLoop loop{};
     _ZN3WTF7RunLoop6wakeUpEv(&loop);
     int taskDummy = 0;
-    auto* boundTimer = new Jsc::WtfAbi::RunLoopTimerBase{nullptr, &loop, &taskDummy};
+    void* boundRaw = _Znwm_nid_postfix(sizeof(Jsc::WtfAbi::RunLoopTimerBase));
+    Require(boundRaw != nullptr);
+    auto* boundTimer = new (boundRaw) Jsc::WtfAbi::RunLoopTimerBase{nullptr, &loop, &taskDummy};
     _ZN3WTF7RunLoop9TimerBaseD0Ev(boundTimer);
 }
 

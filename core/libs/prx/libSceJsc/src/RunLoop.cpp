@@ -30,6 +30,7 @@
  */
 
 #include "prx/libSceJsc/include/WtfRunLoopExports.hpp"
+#include "prx/libc/include/Api.hpp"
 
 #include <atomic>
 #include <condition_variable>
@@ -49,31 +50,60 @@ struct RunLoopState {
     bool hasSuspendedFunctions = false;
 };
 
+struct RunLoopRegistry {
+    std::mutex mutex;
+    std::unordered_map<const void*, std::weak_ptr<RunLoopState>> runLoops;
+};
+
+RunLoopRegistry& Registry() {
+    static auto* registry = new RunLoopRegistry;
+    return *registry;
+}
+
+struct ThreadRunLoopSlot {
+    Jsc::WtfAbi::RunLoop loop{};
+    std::shared_ptr<RunLoopState> state;
+
+    ~ThreadRunLoopSlot() {
+        if (!state) return;
+        auto& registry = Registry();
+        std::lock_guard<std::mutex> lock(registry.mutex);
+        const auto it = registry.runLoops.find(&loop);
+        if (it != registry.runLoops.end()) {
+            const auto existing = it->second.lock();
+            if (!existing || existing.get() == state.get()) {
+                registry.runLoops.erase(it);
+            }
+        }
+    }
+};
+
 std::once_flag s_mainOnce;
 std::atomic<bool> s_mainInitialized{false};
 std::thread::id s_mainThreadId;
-
-std::mutex s_registryMutex;
-std::unordered_map<const void*, std::shared_ptr<RunLoopState>> s_runLoops;
-thread_local Jsc::WtfAbi::RunLoop t_currentRunLoop{};
+thread_local ThreadRunLoopSlot t_currentRunLoop{};
 
 std::shared_ptr<RunLoopState> FindRunLoopState(const void* runLoop) {
-    std::lock_guard<std::mutex> lock(s_registryMutex);
-    const auto it = s_runLoops.find(runLoop);
-    return it != s_runLoops.end() ? it->second : nullptr;
-}
-
-std::shared_ptr<RunLoopState> GetOrCreateRunLoopState(const void* runLoop) {
-    std::lock_guard<std::mutex> lock(s_registryMutex);
-    auto& state = s_runLoops[runLoop];
+    auto& registry = Registry();
+    std::lock_guard<std::mutex> lock(registry.mutex);
+    const auto it = registry.runLoops.find(runLoop);
+    if (it == registry.runLoops.end()) return nullptr;
+    auto state = it->second.lock();
     if (!state) {
-        state = std::make_shared<RunLoopState>();
+        registry.runLoops.erase(it);
     }
     return state;
 }
 
 std::shared_ptr<RunLoopState> CurrentRunLoopState() {
-    return GetOrCreateRunLoopState(&t_currentRunLoop);
+    if (!t_currentRunLoop.state) {
+        auto state = std::make_shared<RunLoopState>();
+        auto& registry = Registry();
+        std::lock_guard<std::mutex> lock(registry.mutex);
+        registry.runLoops[&t_currentRunLoop.loop] = state;
+        t_currentRunLoop.state = state;
+    }
+    return t_currentRunLoop.state;
 }
 
 } // namespace
@@ -96,12 +126,13 @@ void APS5_VABI _ZN3WTF7RunLoop6wakeUpEv(Jsc::WtfAbi::RunLoop* self) {
     if (!self) {
         throw std::invalid_argument("WTF::RunLoop::wakeUp: null RunLoop");
     }
-    const auto state = GetOrCreateRunLoopState(self);
-    {
-        std::lock_guard<std::mutex> lock(state->mutex);
-        state->pendingTasks = true;
+    if (const auto state = FindRunLoopState(self)) {
+        {
+            std::lock_guard<std::mutex> lock(state->mutex);
+            state->pendingTasks = true;
+        }
+        state->readyToRun.notify_one();
     }
-    state->readyToRun.notify_one();
 }
 
 void APS5_VABI _ZN3WTF7RunLoop7iterateEv() {
@@ -128,7 +159,7 @@ void APS5_VABI _ZN3WTF7RunLoop9TimerBaseD0Ev(Jsc::WtfAbi::RunLoopTimerBase* self
     } else {
         self->scheduledTask = nullptr;
     }
-    ::operator delete(self);
+    _ZdlPv_nid_postfix(self);
 }
 
 }

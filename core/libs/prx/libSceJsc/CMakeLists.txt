@@ -438,6 +438,6 @@ if(BUILD_TESTING)
     add_test(NAME jsc_wtf_run_loop COMMAND jsc_wtf_run_loop_tests)
     if(WIN32)
         set_tests_properties(jsc_wtf_run_loop PROPERTIES ENVIRONMENT_MODIFICATION
-            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceJsc>")
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceJsc>;PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
 endif()
