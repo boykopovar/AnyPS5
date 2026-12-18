@@ -589,6 +589,132 @@ static void CheckSceTryLocks() {
     Require(scePthreadRwlockDestroy(&lock) == SCE_OK);
 }
 
+struct FastPathStress {
+    PthreadRwlock rwlock = nullptr;
+    std::atomic<int> ready{0};
+    std::atomic<int> readers{0};
+    std::atomic<int> writers{0};
+    std::atomic<int> violations{0};
+    std::uint64_t a = 0;
+    std::uint64_t b = 0;
+};
+
+static void* APS5_VABI StressReader(void* arg) {
+    auto& state = *static_cast<FastPathStress*>(arg);
+    state.ready.fetch_add(1);
+    while (state.ready.load() < 6) std::this_thread::yield();
+    for (int i = 0; i < 4000; ++i) {
+        if ((i & 7) == 0) {
+            const int r = scePthreadRwlockTryrdlock(&state.rwlock);
+            if (r == 0x80020010) continue;
+            Require(r == SCE_OK);
+        } else if ((i & 15) == 1) {
+            Require(scePthreadRwlockTimedrdlock(&state.rwlock, 5000000) == SCE_OK);
+        } else {
+            Require(scePthreadRwlockRdlock(&state.rwlock) == SCE_OK);
+        }
+        state.readers.fetch_add(1);
+        if (state.writers.load() != 0 || state.a != state.b) state.violations.fetch_add(1);
+        state.readers.fetch_sub(1);
+        Require(scePthreadRwlockUnlock(&state.rwlock) == SCE_OK);
+    }
+    return nullptr;
+}
+
+static void* APS5_VABI StressWriter(void* arg) {
+    auto& state = *static_cast<FastPathStress*>(arg);
+    state.ready.fetch_add(1);
+    while (state.ready.load() < 6) std::this_thread::yield();
+    for (int i = 0; i < 800; ++i) {
+        if ((i & 7) == 0) {
+            const int r = scePthreadRwlockTrywrlock(&state.rwlock);
+            if (r == 0x80020010) continue;
+            Require(r == SCE_OK);
+        } else if ((i & 15) == 1) {
+            Require(scePthreadRwlockTimedwrlock(&state.rwlock, 5000000) == SCE_OK);
+        } else {
+            Require(scePthreadRwlockWrlock(&state.rwlock) == SCE_OK);
+        }
+        const int prev = state.writers.fetch_add(1);
+        if (prev != 0 || state.readers.load() != 0) state.violations.fetch_add(1);
+        ++state.a;
+        ++state.b;
+        if (state.readers.load() != 0) state.violations.fetch_add(1);
+        state.writers.fetch_sub(1);
+        Require(scePthreadRwlockUnlock(&state.rwlock) == SCE_OK);
+    }
+    return nullptr;
+}
+
+static void CheckConcurrentFastPaths() {
+    FastPathStress state;
+    Require(scePthreadRwlockInit(&state.rwlock, nullptr, "stress") == SCE_OK);
+    Pthread threads[6]{};
+    for (int i = 0; i < 4; ++i) Require(scePthreadCreate(&threads[i], nullptr, StressReader, &state, nullptr) == SCE_OK);
+    for (int i = 4; i < 6; ++i) Require(scePthreadCreate(&threads[i], nullptr, StressWriter, &state, nullptr) == SCE_OK);
+    for (int i = 0; i < 6; ++i) Require(scePthreadJoin(threads[i], nullptr) == SCE_OK);
+    Require(state.violations.load() == 0);
+    Require(state.a == state.b && state.a > 0);
+    Require(scePthreadRwlockDestroy(&state.rwlock) == SCE_OK);
+}
+
+static void CheckRecursiveReaderWithWaitingWriter() {
+    PthreadRwlock rwlock = nullptr;
+    Require(scePthreadRwlockInit(&rwlock, nullptr, "recursive") == SCE_OK);
+    Require(scePthreadRwlockRdlock(&rwlock) == SCE_OK);
+    WaitingWriter writer{&rwlock};
+    StartWaitingWriter(writer);
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    Require(!writer.acquired.load());
+    Require(scePthreadRwlockRdlock(&rwlock) == SCE_OK);
+    Require(scePthreadRwlockUnlock(&rwlock) == SCE_OK);
+    Require(scePthreadRwlockUnlock(&rwlock) == SCE_OK);
+    Require(scePthreadJoin(writer.thread, nullptr) == SCE_OK);
+    Require(writer.acquired.load());
+    Require(scePthreadRwlockDestroy(&rwlock) == SCE_OK);
+}
+
+struct TimedWriterReader {
+    PthreadRwlock* rwlock;
+    std::atomic<bool> acquired{false};
+    Pthread thread = nullptr;
+};
+
+static void* APS5_VABI ReadAfterTimeout(void* arg) {
+    auto& state = *static_cast<TimedWriterReader*>(arg);
+    Require(scePthreadRwlockRdlock(state.rwlock) == SCE_OK);
+    state.acquired.store(true);
+    Require(scePthreadRwlockUnlock(state.rwlock) == SCE_OK);
+    return nullptr;
+}
+
+static void CheckTimedWriterTimeoutWakesReaders() {
+    PthreadRwlock rwlock = nullptr;
+    Require(scePthreadRwlockInit(&rwlock, nullptr, "wake") == SCE_OK);
+    Require(scePthreadRwlockRdlock(&rwlock) == SCE_OK);
+    std::atomic<int> timedOut{-1};
+    Pthread timedThread = nullptr;
+    struct TimedArgs {
+        PthreadRwlock* rwlock;
+        std::atomic<int>* result;
+    } timedArgs{&rwlock, &timedOut};
+    const auto timedFn = +[](void* arg) -> void* APS5_VABI {
+        auto& args = *static_cast<TimedArgs*>(arg);
+        args.result->store(scePthreadRwlockTimedwrlock(args.rwlock, 20000));
+        return nullptr;
+    };
+    Require(scePthreadCreate(&timedThread, nullptr, timedFn, &timedArgs, nullptr) == SCE_OK);
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    TimedWriterReader waitingReader{&rwlock};
+    Require(scePthreadCreate(&waitingReader.thread, nullptr, ReadAfterTimeout, &waitingReader, nullptr) == SCE_OK);
+    Require(scePthreadJoin(timedThread, nullptr) == SCE_OK);
+    Require(timedOut.load() == 0x8002003C);
+    Require(scePthreadJoin(waitingReader.thread, nullptr) == SCE_OK);
+    Require(waitingReader.acquired.load());
+    Require(scePthreadRwlockUnlock(&rwlock) == SCE_OK);
+    Require(scePthreadRwlockDestroy(&rwlock) == SCE_OK);
+}
+
 int main() {
     CheckBadPointers();
     CheckDestroyGuestSlots();
@@ -718,4 +844,7 @@ int main() {
     CheckWriterHandoff();
     CheckFailedLockAttempts();
     CheckDestroyLifecycle();
+    CheckConcurrentFastPaths();
+    CheckRecursiveReaderWithWaitingWriter();
+    CheckTimedWriterTimeoutWakesReaders();
 }
