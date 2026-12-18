@@ -748,6 +748,7 @@ int APS5_VABI sceAudio3dBedWrite2(uint32_t port_id, uint32_t num_channels, uint3
         if (bytes > UINTPTR_MAX - bufferAddress) return AUDIO3D_ERROR_INVALID_PARAMETER;
         constexpr std::size_t copyChunk = 0x10000;
         Audio3dBed bed;
+        bed.pcm.reserve(bytes);
         bool copied = true;
         for (std::size_t offset = 0; copied && offset < bytes; offset += copyChunk) {
             const std::size_t length = std::min(copyChunk, bytes - offset);
