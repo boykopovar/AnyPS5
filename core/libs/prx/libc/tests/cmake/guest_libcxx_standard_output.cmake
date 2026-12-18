@@ -1,0 +1,12 @@
+if(BUILD_TESTING)
+    add_test_executable(guest_libcxx_standard_output_tests ${LIBS_INCLUDE_DIR}/tests/GuestLibcxxStandardOutput.cpp)
+    target_include_directories(guest_libcxx_standard_output_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_libcxx_standard_output_tests PRIVATE libc)
+    configure_windows_unwind(guest_libcxx_standard_output_tests)
+    add_test(NAME guest_libcxx_standard_output COMMAND guest_libcxx_standard_output_tests)
+    set_tests_properties(guest_libcxx_standard_output PROPERTIES TIMEOUT 20)
+    if(WIN32)
+        set_tests_properties(guest_libcxx_standard_output PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
+endif()

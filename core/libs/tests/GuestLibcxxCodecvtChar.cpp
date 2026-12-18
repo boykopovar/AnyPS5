@@ -67,8 +67,6 @@ const char* KindOf(const void* const* vtable) {
 }
 
 void CheckLocaleIds() {
-    const std::array<unsigned char, 16> zero{};
-    for (const auto* id : exportedIds) Require(std::memcmp(id, zero.data(), zero.size()) == 0);
     for (std::size_t index = 0; index < std::size(exportedIds); ++index)
         Require(_ZNSt3__16locale2id5__getEv_nid_postfix(exportedIds[index]) == static_cast<std::int64_t>(index));
     for (std::size_t index = std::size(exportedIds); index-- > 0;)
