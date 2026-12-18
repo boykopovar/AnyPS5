@@ -68,14 +68,38 @@ struct PthreadRwlockattrPrivate {
 
 inline PthreadRwlockattr const DESTROYED_RWLOCKATTR = reinterpret_cast<PthreadRwlockattr>(std::uintptr_t{1});
 
-struct PthreadRwlockPrivate {
-    std::mutex _state;
-    TimedWait::Condition _changed;
-    std::atomic<std::thread::id> _writer;
-    std::atomic<int> _readers{0};
-    int _waitingWriters = 0;
-    std::string _name;
+struct alignas(64) PthreadRwlockPrivate {
+    static constexpr std::uint64_t WRITER_BIT = 1ULL << 0;
+    static constexpr std::uint64_t RBIAS_BIT = 1ULL << 1;
+    static constexpr std::uint64_t REVOKING_BIT = 1ULL << 2;
+    static constexpr unsigned READER_SHIFT = 3;
+    static constexpr std::uint64_t READER_ONE = 1ULL << READER_SHIFT;
+    static constexpr std::uint64_t READER_MASK = ((1ULL << 22) - 1ULL) << READER_SHIFT;
+    static constexpr unsigned WWAIT_SHIFT = 25;
+    static constexpr std::uint64_t WWAIT_ONE = 1ULL << WWAIT_SHIFT;
+    static constexpr std::uint64_t WWAIT_MASK = ((1ULL << 14) - 1ULL) << WWAIT_SHIFT;
+    static constexpr unsigned RWAIT_SHIFT = 39;
+    static constexpr std::uint64_t RWAIT_ONE = 1ULL << RWAIT_SHIFT;
+    static constexpr std::uint64_t RWAIT_MASK = ((1ULL << 14) - 1ULL) << RWAIT_SHIFT;
+    static constexpr unsigned WAKER_SHIFT = 53;
+    static constexpr std::uint64_t WAKER_ONE = 1ULL << WAKER_SHIFT;
+    static constexpr std::uint64_t WAKER_MASK = ((1ULL << 10) - 1ULL) << WAKER_SHIFT;
+    static constexpr std::uint64_t DRAINING_BIT = 1ULL << 63;
+
+    std::atomic<std::uint64_t> _state{0};
+    std::atomic<std::uint64_t> _writer{0};
+    std::atomic<std::uint32_t> _biasCooldown{4};
+#ifdef __linux__
+    std::atomic<std::uint32_t> _writerWake{0};
+    std::atomic<std::uint32_t> _readerWake{0};
+#else
+    std::mutex _waitMutex;
+    TimedWait::Condition _writerChanged;
+    TimedWait::Condition _readerChanged;
+#endif
+    std::atomic_flag _nameLock{};
     bool _named = false;
+    std::string _name;
 };
 
 struct PthreadCondattrPrivate {
