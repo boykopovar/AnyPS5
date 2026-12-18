@@ -1010,6 +1010,75 @@ static void ClearedKqueueRechecksTheWatchedCount() {
     Require(close_nid_postfix(outer) == 0 && close_nid_postfix(inner) == 0);
 }
 
+static void WatchedKqueueReevaluation() {
+    const int inner = kqueue_nid_postfix();
+    const int outer = kqueue_nid_postfix();
+    const int top = kqueue_nid_postfix();
+    Require(inner >= 0 && outer >= 0 && top >= 0);
+    const auto watchedInner = static_cast<std::uintptr_t>(inner);
+    const auto watchedOuter = static_cast<std::uintptr_t>(outer);
+    KernelEvent events[4]{};
+
+    int pipe[2];
+    Require(pipe_nid_postfix(pipe) == 0);
+    Require(Apply(inner, Change(static_cast<std::uintptr_t>(pipe[0]), EvfiltRead, EvAdd)) == 0);
+    Require(Apply(inner, Change(41, EvfiltUser, EvAdd)) == 0);
+    Require(Apply(outer, Change(watchedInner, EvfiltRead, EvAdd)) == 0);
+    Require(Apply(top, Change(watchedOuter, EvfiltRead, EvAdd)) == 0);
+    Require(Poll(top, events, 4) == 0);
+
+    Require(write_nid_postfix(pipe[1], "x", 1) == 1);
+    Require(Apply(inner, Change(41, EvfiltUser, 0, NoteTrigger)) == 0);
+    Require(Poll(outer, events, 4) == 1 && events[0].ident == watchedInner && events[0].data == 2);
+    Require(Poll(top, events, 4) == 1 && events[0].ident == watchedOuter && events[0].data == 1);
+
+    Require(Apply(inner, Change(41, EvfiltUser, EvDisable)) == 0);
+    Require(Poll(outer, events, 4) == 1 && events[0].ident == watchedInner && events[0].data == 1);
+    Require(Apply(inner, Change(41, EvfiltUser, EvEnable)) == 0);
+    Require(Poll(outer, events, 4) == 1 && events[0].ident == watchedInner && events[0].data == 2);
+
+    char byte = 0;
+    Require(read_nid_postfix(pipe[0], &byte, 1) == 1);
+    Require(Poll(outer, events, 4) == 1 && events[0].ident == watchedInner && events[0].data == 1);
+    Require(Apply(inner, Change(41, EvfiltUser, EvClear)) == 0);
+    Require(Poll(outer, events, 4) == 0);
+    Require(Poll(top, events, 4) == 0);
+
+    Require(Apply(inner, Change(41, EvfiltUser, 0, NoteTrigger)) == 0);
+    Require(Poll(top, events, 4) == 1 && events[0].ident == watchedOuter && events[0].data == 1);
+    Require(Apply(inner, Change(41, EvfiltUser, EvClear)) == 0);
+    Require(Poll(top, events, 4) == 0);
+
+    Require(Apply(outer, Change(watchedInner, EvfiltRead, EvDelete)) == 0);
+    Require(write_nid_postfix(pipe[1], "y", 1) == 1);
+    Require(Apply(outer, Change(watchedInner, EvfiltRead, EvAdd | EvOneshot)) == 0);
+    Require(read_nid_postfix(pipe[0], &byte, 1) == 1);
+    Require(Poll(outer, events, 4) == 0);
+    Require(write_nid_postfix(pipe[1], "z", 1) == 1);
+    Require(Poll(outer, events, 4) == 1 && events[0].ident == watchedInner && events[0].data == 1 && events[0].flags == EvOneshot);
+    Require(Poll(outer, events, 4) == 0);
+    RequireFailure(Apply(outer, Change(watchedInner, EvfiltRead, EvDelete)), GuestEnoent);
+    Require(read_nid_postfix(pipe[0], &byte, 1) == 1);
+
+    Require(Apply(outer, Change(watchedInner, EvfiltRead, EvAdd | EvClear)) == 0);
+    Require(Poll(outer, events, 4) == 0);
+    Require(write_nid_postfix(pipe[1], "w", 1) == 1);
+    Require(read_nid_postfix(pipe[0], &byte, 1) == 1);
+    Require(Poll(outer, events, 4) == 0);
+    Require(Apply(inner, Change(41, EvfiltUser, 0, NoteTrigger)) == 0);
+    Require(Apply(inner, Change(41, EvfiltUser, EvClear)) == 0);
+    Require(Poll(outer, events, 4) == 0);
+    Require(Apply(inner, Change(41, EvfiltUser, 0, NoteTrigger)) == 0);
+    Require(Poll(outer, events, 4) == 1 && events[0].ident == watchedInner && events[0].data == 1 && (events[0].flags & EvClear) != 0);
+    Require(Poll(outer, events, 4) == 0);
+    Require(Apply(inner, Change(41, EvfiltUser, EvClear)) == 0);
+
+    Require(ThrownMessage([inner, top] { Apply(inner, Change(static_cast<std::uintptr_t>(top), EvfiltRead, EvAdd)); }).find("watches the kqueue") != std::string::npos);
+
+    Require(close_nid_postfix(pipe[0]) == 0 && close_nid_postfix(pipe[1]) == 0);
+    Require(close_nid_postfix(top) == 0 && close_nid_postfix(outer) == 0 && close_nid_postfix(inner) == 0);
+}
+
 static void RunOnOneCpuOnLinux() {
 #ifdef __linux__
     cpu_set_t allowed;
@@ -2338,6 +2407,7 @@ int main(int argc, char** argv) {
     SocketWriteLowWaterBelowOne();
     ClearedKqueue();
     ClearedKqueueRechecksTheWatchedCount();
+    WatchedKqueueReevaluation();
     FileWatch();
     VnodeNotesWhileDisabledAreReportedAfterEnable();
 #ifndef _WIN32
