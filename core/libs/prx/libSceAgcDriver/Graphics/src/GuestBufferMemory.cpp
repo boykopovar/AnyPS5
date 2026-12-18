@@ -9628,20 +9628,28 @@ std::size_t publishResidentShadows(std::span<const std::shared_ptr<ResidentBuffe
     std::vector<PreparedPublish*> immediate;
     recorded.reserve(prepared.size());
     bool syncBeforeImmediate = false;
-    for (auto& entry : prepared) {
-        const auto& shadow = *entry.shadow;
-        const bool sameDevice = recorder != nullptr && recorder->Device() == shadow.context.device;
-        const bool addressed = addressedChangedCopyBacks(shadow.context);
-        const bool mergeable = shadow.snapshot != nullptr && (addressed ? shadow.importAddress != 0 : shadow.importBuffer != VK_NULL_HANDLE) && shadow.begin % 4u == 0 && shadow.end % 4u == 0 && shadow.importBase % 4u == 0;
-        if (immediateOnly || !sameDevice || !mergeable || !recorder->ChangedCopyReady(addressed)) {
-            syncBeforeImmediate = syncBeforeImmediate || sameDevice;
-            immediate.push_back(&entry);
-            continue;
+    try {
+        for (auto& entry : prepared) {
+            const auto& shadow = *entry.shadow;
+            const bool sameDevice = recorder != nullptr && recorder->Device() == shadow.context.device;
+            const bool addressed = addressedChangedCopyBacks(shadow.context);
+            const bool mergeable = shadow.snapshot != nullptr && (addressed ? shadow.importAddress != 0 : shadow.importBuffer != VK_NULL_HANDLE) && shadow.begin % 4u == 0 && shadow.end % 4u == 0 && shadow.importBase % 4u == 0;
+            if (immediateOnly || !sameDevice || !mergeable || !recorder->ChangedCopyReady(addressed)) {
+                syncBeforeImmediate = syncBeforeImmediate || sameDevice;
+                immediate.push_back(&entry);
+                continue;
+            }
+            std::vector<std::pair<std::uint64_t, std::uint64_t>> words;
+            for (const auto& [from, to] : entry.owed) addOwedRange(words, from & ~std::uint64_t{3}, std::min((to + 3u) & ~std::uint64_t{3}, shadow.end));
+            entry.owed = std::move(words);
+            recorded.push_back(&entry);
         }
-        std::vector<std::pair<std::uint64_t, std::uint64_t>> words;
-        for (const auto& [from, to] : entry.owed) addOwedRange(words, from & ~std::uint64_t{3}, std::min((to + 3u) & ~std::uint64_t{3}, shadow.end));
-        entry.owed = std::move(words);
-        recorded.push_back(&entry);
+    } catch (...) {
+        std::vector<ResidentObligation> unpublished;
+        unpublished.reserve(prepared.size());
+        for (const auto& entry : prepared) unpublished.push_back(obligationOf(entry));
+        reoweUnpublishedResidentObligations(unpublished);
+        throw;
     }
     std::uint64_t copiedBytes = 0;
     std::uint32_t barriers = 0;
@@ -9660,67 +9668,86 @@ std::size_t publishResidentShadows(std::span<const std::shared_ptr<ResidentBuffe
             reoweFrom(immediate);
             throw;
         }
-        const auto timing = recorder->BeginGpuTiming(StagingCopyBackKey);
-        constexpr BarrierMask leading{VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_SHADER_READ_BIT};
-        if (!Recorder::ElideCovered(Recorder::CommandClass::StagingOut, leading, covered)) {
-            RecordMemoryBarrier(context, commands, leading.srcStage, leading.dstStage, leading.srcAccess, leading.dstAccess);
-            Recorder::CountBarriers(Recorder::CommandClass::StagingOut);
-            ++barriers;
-        }
-        std::vector<std::pair<std::uint64_t, std::uint64_t>> allOwed;
-        bool needSnapshots = false;
-        std::vector<std::pair<std::uint64_t, std::uint64_t>> trappedRanges;
-        std::vector<ResidentTrapRelease> trapReleases;
-        for (const auto* entry : recorded) {
-            const auto& shadow = entry->shadow;
-            const auto begin = shadow->begin;
-            const auto end = shadow->end;
-            for (const auto& [from, to] : entry->owed) {
-                recordStagedCopyBack(shadow->context, *recorder, commands, StagedCopyBack{shadow->buffer, shadow->snapshot, shadow->importBuffer, shadow->importBase, shadow->importAddress, begin, end}, from, to);
-                copiedBytes += to - from;
-                allOwed.emplace_back(from, to);
+        std::vector<std::size_t> progress(recorded.size(), 0);
+        try {
+            const auto timing = recorder->BeginGpuTiming(StagingCopyBackKey);
+            constexpr BarrierMask leading{VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_SHADER_READ_BIT};
+            if (!Recorder::ElideCovered(Recorder::CommandClass::StagingOut, leading, covered)) {
+                RecordMemoryBarrier(context, commands, leading.srcStage, leading.dstStage, leading.srcAccess, leading.dstAccess);
+                Recorder::CountBarriers(Recorder::CommandClass::StagingOut);
+                ++barriers;
             }
-            if (!entry->dropEntry) needSnapshots = true;
-            if (entry->wasReadTrapped) {
-                trappedRanges.emplace_back(begin, end);
-                trapReleases.push_back({shadow, entry->readTrapToken});
-            }
-        }
-        if (needSnapshots) {
-            RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
-            Recorder::CountBarriers(Recorder::CommandClass::StagingOut);
-            ++barriers;
-            for (const auto* entry : recorded) {
-                if (entry->dropEntry) continue;
+            std::vector<std::pair<std::uint64_t, std::uint64_t>> allOwed;
+            bool needSnapshots = false;
+            std::vector<std::pair<std::uint64_t, std::uint64_t>> trappedRanges;
+            std::vector<ResidentTrapRelease> trapReleases;
+            for (std::size_t r = 0; r < recorded.size(); ++r) {
+                const auto* entry = recorded[r];
                 const auto& shadow = entry->shadow;
-                for (const auto& [from, to] : entry->owed) CopyBuffer(shadow->context, commands, shadow->buffer->Handle(), from - shadow->begin, shadow->snapshot->Handle(), from - shadow->begin, to - from);
-                recorder->Keep(shadow->snapshot);
+                const auto begin = shadow->begin;
+                const auto end = shadow->end;
+                for (std::size_t i = 0; i < entry->owed.size(); ++i) {
+                    const auto [from, to] = entry->owed[i];
+                    recordStagedCopyBack(shadow->context, *recorder, commands, StagedCopyBack{shadow->buffer, shadow->snapshot, shadow->importBuffer, shadow->importBase, shadow->importAddress, begin, end}, from, to);
+                    progress[r] = i + 1;
+                    copiedBytes += to - from;
+                    allOwed.emplace_back(from, to);
+                }
+                if (!entry->dropEntry) needSnapshots = true;
+                if (entry->wasReadTrapped) {
+                    trappedRanges.emplace_back(begin, end);
+                    trapReleases.push_back({shadow, entry->readTrapToken});
+                }
             }
-        }
-        if (Recorder::BarrierValidate()) recorder->NoteAccess(Recorder::CommandClass::StagingOut, Recorder::Access{{}, allOwed, {}, VK_PIPELINE_STAGE_TRANSFER_BIT});
-        constexpr VkAccessFlags copiedAccess = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_HOST_READ_BIT;
-        RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT, copiedAccess);
-        Recorder::CountBarriers(Recorder::CommandClass::StagingOut);
-        ++barriers;
-        recorder->MarkCovered(copiedAccess);
-        recorder->EndGpuTiming(timing, copiedBytes);
-        recorder->NoteStampedWrites(allOwed);
-        if (!trappedRanges.empty()) recorder->NotePendingWrites(trappedRanges);
-        {
-            auto& reg = ResidentShadows();
-            std::lock_guard lock(reg.mutex);
-            if (reg.publishing.size() >= reg.publishingPruneAt) {
-                std::erase_if(reg.publishing, [](const std::weak_ptr<ResidentBufferShadow>& pending) { return pending.expired(); });
-                reg.publishingPruneAt = std::max<std::size_t>(64, reg.publishing.size() * 2);
+            if (needSnapshots) {
+                RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
+                Recorder::CountBarriers(Recorder::CommandClass::StagingOut);
+                ++barriers;
+                for (const auto* entry : recorded) {
+                    if (entry->dropEntry) continue;
+                    const auto& shadow = entry->shadow;
+                    for (const auto& [from, to] : entry->owed) CopyBuffer(shadow->context, commands, shadow->buffer->Handle(), from - shadow->begin, shadow->snapshot->Handle(), from - shadow->begin, to - from);
+                    recorder->Keep(shadow->snapshot);
+                }
             }
-            for (const auto* entry : recorded) {
-                if (!std::exchange(entry->shadow->publishListed, true)) reg.publishing.push_back(entry->shadow);
+            if (Recorder::BarrierValidate()) recorder->NoteAccess(Recorder::CommandClass::StagingOut, Recorder::Access{{}, allOwed, {}, VK_PIPELINE_STAGE_TRANSFER_BIT});
+            constexpr VkAccessFlags copiedAccess = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_HOST_READ_BIT;
+            RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT, copiedAccess);
+            Recorder::CountBarriers(Recorder::CommandClass::StagingOut);
+            ++barriers;
+            recorder->MarkCovered(copiedAccess);
+            recorder->EndGpuTiming(timing, copiedBytes);
+            recorder->NoteStampedWrites(allOwed);
+            if (!trappedRanges.empty()) recorder->NotePendingWrites(trappedRanges);
+            {
+                auto& reg = ResidentShadows();
+                std::lock_guard lock(reg.mutex);
+                if (reg.publishing.size() >= reg.publishingPruneAt) {
+                    std::erase_if(reg.publishing, [](const std::weak_ptr<ResidentBufferShadow>& pending) { return pending.expired(); });
+                    reg.publishingPruneAt = std::max<std::size_t>(64, reg.publishing.size() * 2);
+                }
+                for (const auto* entry : recorded) {
+                    if (!std::exchange(entry->shadow->publishListed, true)) reg.publishing.push_back(entry->shadow);
+                }
             }
+            if (!trapReleases.empty()) {
+                recorder->OnComplete([releases = std::move(trapReleases)] { releaseCompletedResidentReadTraps(releases); });
+            }
+            if (waited) recorder->Sync();
+        } catch (...) {
+            std::vector<ResidentObligation> unrecorded;
+            std::vector<ResidentTrapRelease> holds;
+            for (std::size_t r = 0; r < recorded.size(); ++r) {
+                const auto* entry = recorded[r];
+                std::vector<std::pair<std::uint64_t, std::uint64_t>> rest(entry->owed.begin() + static_cast<std::ptrdiff_t>(progress[r]), entry->owed.end());
+                if (!rest.empty()) unrecorded.push_back(ResidentObligation{entry->shadow, std::move(rest), false, 0});
+                if (entry->wasReadTrapped) holds.push_back({entry->shadow, entry->readTrapToken});
+            }
+            reoweUnpublishedResidentObligations(unrecorded);
+            if (!holds.empty()) recorder->OnComplete([releases = std::move(holds)] { releaseCompletedResidentReadTraps(releases); });
+            reoweFrom(immediate);
+            throw;
         }
-        if (!trapReleases.empty()) {
-            recorder->OnComplete([releases = std::move(trapReleases)] { releaseCompletedResidentReadTraps(releases); });
-        }
-        if (waited) recorder->Sync();
     }
     if (syncBeforeImmediate) {
         try {
