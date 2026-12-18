@@ -1,5 +1,4 @@
 #pragma once
-#include "prx/libSceNKWebKit/include/RectMapExports.hpp"
 #include "prx/libSceNKWebKit/include/AsyncFileStreamExports.hpp"
 #include "prx/libSceNKWebKit/include/BidiContextExports.hpp"
 #include "prx/libSceNKWebKit/include/CrossOriginPreflightExports.hpp"
@@ -129,6 +128,7 @@
 #include "prx/libSceNKWebKit/include/CacheControlExports.hpp"
 #include "prx/libSceNKWebKit/include/FloatSizeExports.hpp"
 #include "prx/libSceNKWebKit/include/EnclosingRectExports.hpp"
+#include "prx/libSceNKWebKit/include/RectMapExports.hpp"
 #include "prx/libSceNKWebKit/include/TiledBackingStoreExports.hpp"
 #include "prx/libSceNKWebKit/include/DoubleConversionExports.hpp"
 #include "prx/libSceNKWebKit/include/SVGPathStringBuilderExports.hpp"
