@@ -273,8 +273,14 @@ int APS5_VABI sceKernelCreateEventFlag(KernelEventFlag* ef, const char* name, ui
                 if (candidate->_name == flag->_name) return SCE_KERNEL_ERROR_EPERM;
                 ++i;
             }
-            handle = RegisterEventFlag(entry, ef);
-            if (handle) sharedEventFlags.push_back(flag);
+            sharedEventFlags.push_back(flag);
+            try {
+                handle = RegisterEventFlag(entry, ef);
+            } catch (...) {
+                sharedEventFlags.pop_back();
+                throw;
+            }
+            if (!handle) sharedEventFlags.pop_back();
         } else {
             handle = RegisterEventFlag(entry, ef);
         }
