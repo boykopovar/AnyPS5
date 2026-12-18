@@ -88,6 +88,12 @@ std::uint16_t APS5_VABI GroupThousandsSep(const GuestLocale::WideNumpunctFacet*)
 GuestLocale::String* APS5_VABI GroupGrouping(GuestLocale::String* result, const GuestLocale::WideNumpunctFacet*) { return LibcAssignCString_nid_no_patch(result, g_grouping.c_str()); }
 GuestLocale::String* APS5_VABI GroupFalse(GuestLocale::String* result, const GuestLocale::WideNumpunctFacet*) { return LibcAssignCString_nid_no_patch(result, "false"); }
 GuestLocale::String* APS5_VABI GroupTrue(GuestLocale::String* result, const GuestLocale::WideNumpunctFacet*) { return LibcAssignCString_nid_no_patch(result, "true"); }
+GuestLocale::String* APS5_VABI OversizedGrouping(GuestLocale::String* result, const GuestLocale::WideNumpunctFacet*) {
+    *result = {};
+    result->size = GuestLocale::StringInlineCapacity + 1;
+    result->capacity = GuestLocale::StringInlineCapacity;
+    return result;
+}
 
 const GuestLocale::WideNumpunctVtable g_wideGroupVtable{{FacetNop, FacetDelete, FacetRetain, FacetRelease}, GroupDecimalPoint, GroupThousandsSep, GroupGrouping, GroupFalse, GroupTrue};
 
@@ -181,8 +187,16 @@ void CheckNullCallbacks() {
     numpunct.grouping = nullptr;
     Require(Throws([&] { PutWideFloat(&locale, 0, 0, "12345.67"); }), "wide _Fput rejects a null numpunct grouping");
     numpunct.grouping = g_wideGroupVtable.grouping;
+    numpunct.grouping = OversizedGrouping;
+    Require(Throws([&] { PutWideFloat(&locale, 0, 0, "12345.67"); }), "wide _Fput rejects a grouping string larger than its capacity");
+    numpunct.grouping = g_wideGroupVtable.grouping;
+    numpunct.decimalPoint = reinterpret_cast<decltype(numpunct.decimalPoint)>(&g_grouping);
+    Require(Throws([&] { PutWideFloat(&locale, 0, 0, "12345.67"); }), "wide _Fput rejects a non-executable numpunct decimalPoint");
+    numpunct.decimalPoint = g_wideGroupVtable.decimalPoint;
     ctype.widenMethods[1] = nullptr;
     Require(Throws([&] { PutWideFloat(&locale, 0, 0, "12345.67"); }), "wide _Fput rejects a null ctype widenRange");
+    ctype.widenMethods[1] = reinterpret_cast<const void*>(&g_grouping);
+    Require(Throws([&] { PutWideFloat(&locale, 0, 0, "12345.67"); }), "wide _Fput rejects a non-executable ctype widenRange");
     _ZNSt8numpunctIwE2idE_nid_postfix = savedPunctId;
     _ZNSt5ctypeIwE2idE_nid_postfix = savedCtypeId;
 }

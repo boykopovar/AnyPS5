@@ -30,6 +30,11 @@ struct ErrnoGuard {
     ~ErrnoGuard() noexcept { errno = savedErrno; }
 };
 
+template <typename TFunction>
+bool CallableAddress(TFunction function) {
+    return function != nullptr && GuestExecutableAddress_nid_no_patch(reinterpret_cast<std::uintptr_t>(function));
+}
+
 bool ValidSpan(const void* pointer, std::size_t bytes) {
     if (bytes == 0) return true;
     if (!pointer) return false;
@@ -124,6 +129,7 @@ const GuestLocale::Facet* StreamWideNumpunct(const GuestLocale::Implementation& 
 std::string TakeGrouping(const GuestLocale::WideNumpunctFacet* punct, const GuestLocale::WideNumpunctVtable& vtable) {
     GuestLocale::String value{};
     vtable.grouping(&value, punct);
+    if (value.size > value.capacity) throw std::invalid_argument("num_put<wchar_t>::_Fput: invalid grouping string");
     const bool onHeap = value.capacity > GuestLocale::StringInlineCapacity;
     std::string text;
     if (onHeap) {
@@ -131,6 +137,8 @@ std::string TakeGrouping(const GuestLocale::WideNumpunctFacet* punct, const Gues
             throw std::invalid_argument("num_put<wchar_t>::_Fput: unreadable grouping string");
         LibcReleaseStringStorage_nid_no_patch(&value);
     } else {
+        if (value.size > GuestLocale::StringInlineCapacity)
+            throw std::invalid_argument("num_put<wchar_t>::_Fput: invalid grouping string");
         text.assign(value.buffer, value.size);
     }
     return text;
@@ -149,7 +157,7 @@ std::vector<std::uint16_t> WidenDigits(const GuestLocale::Implementation& locale
         using WideWidenRange = const char* (APS5_VABI*)(const GuestLocale::Facet*, const char*, const char*, std::uint16_t*);
         WideWidenRange widenRange{};
         std::memcpy(&widenRange, &vtable.widenMethods[1], sizeof(widenRange));
-        if (widenRange == nullptr)
+        if (!CallableAddress(widenRange))
             throw std::invalid_argument("num_put<wchar_t>::_Fput: invalid ctype widen callback");
         widenRange(ctype, digits, digits + count, result.data());
         return result;
@@ -217,7 +225,7 @@ GuestLocale::OutputIterator APS5_VABI _ZNKSt7num_putIwSt19ostreambuf_iteratorIwS
     GuestLocale::WideNumpunctVtable vtable{};
     if (!CopyIn(vtable, reinterpret_cast<const GuestLocale::WideNumpunctVtable*>(punctFacet.base.vtable)))
         throw std::invalid_argument("num_put<wchar_t>::_Fput: unreadable numpunct vtable");
-    if (vtable.decimalPoint == nullptr || vtable.thousandsSep == nullptr || vtable.grouping == nullptr)
+    if (!CallableAddress(vtable.decimalPoint) || !CallableAddress(vtable.thousandsSep) || !CallableAddress(vtable.grouping))
         throw std::invalid_argument("num_put<wchar_t>::_Fput: invalid numpunct callback");
     std::size_t groupEnd = exponent;
     if (pointOffset != std::string::npos) {
