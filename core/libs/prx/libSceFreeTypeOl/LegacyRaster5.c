@@ -3016,7 +3016,8 @@ extern const FT_Raster_Funcs legacy_ft_standard_raster;
 
 
   static int
-  Render_Single_Pass( RAS_ARGS Bool  flipped )
+  Render_Single_Pass( RAS_ARGS Bool  flipped,
+                      Bool  gray )
   {
     Short  i, j, k;
 
@@ -3047,7 +3048,10 @@ extern const FT_Raster_Funcs legacy_ft_standard_raster;
 
         k = (Short)( ( i + j ) / 2 );
 
-        if ( ras.band_top >= 7 || k < i )
+        if ( gray )
+          k = (Short)( ( k + 1 ) & ~1 );
+
+        if ( ras.band_top >= 7 || k < i || ( gray && k == i ) )
         {
           ras.band_top = 0;
           ras.error    = FT_THROW( Invalid );
@@ -3123,7 +3127,7 @@ extern const FT_Raster_Funcs legacy_ft_standard_raster;
     ras.bWidth  = (unsigned short)ras.target.width;
     ras.bTarget = (Byte*)ras.target.buffer;
 
-    if ( ( error = Render_Single_Pass( RAS_VARS 0 ) ) != 0 )
+    if ( ( error = Render_Single_Pass( RAS_VARS 0, FALSE ) ) != 0 )
       return error;
 
 
@@ -3138,7 +3142,7 @@ extern const FT_Raster_Funcs legacy_ft_standard_raster;
       ras.band_stack[0].y_min = 0;
       ras.band_stack[0].y_max = (short)( ras.target.width - 1 );
 
-      if ( ( error = Render_Single_Pass( RAS_VARS 1 ) ) != 0 )
+      if ( ( error = Render_Single_Pass( RAS_VARS 1, FALSE ) ) != 0 )
         return error;
     }
 
@@ -3204,7 +3208,7 @@ extern const FT_Raster_Funcs legacy_ft_standard_raster;
     ras.Proc_Sweep_Drop = Vertical_Sweep_Drop;
     ras.Proc_Sweep_Step = Vertical_Gray_Sweep_Step;
 
-    error = Render_Single_Pass( RAS_VARS 0 );
+    error = Render_Single_Pass( RAS_VARS 0, TRUE );
     if ( error )
       return error;
 
@@ -3220,7 +3224,7 @@ extern const FT_Raster_Funcs legacy_ft_standard_raster;
       ras.band_stack[0].y_min = 0;
       ras.band_stack[0].y_max = ras.target.width * 2 - 1;
 
-      error = Render_Single_Pass( RAS_VARS 1 );
+      error = Render_Single_Pass( RAS_VARS 1, TRUE );
       if ( error )
         return error;
     }
