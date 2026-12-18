@@ -188,6 +188,12 @@ int main() {
     CHECK_THROWS(_ZN3sce4Json6Parser5parseERNS0_5ValueEPKcm(&value, tailJson, 8));
     CHECK(std::memcmp(&value, &snapshot, sizeof(Value)) == 0);
 
+    char* trailingBadChunk = pages.base + pages.pageSize - 260;
+    std::memset(trailingBadChunk, ' ', 260);
+    std::memcpy(trailingBadChunk, "[1,2]", 5);
+    CHECK_THROWS(_ZN3sce4Json6Parser5parseERNS0_5ValueEPKcm(&value, trailingBadChunk, 300));
+    CHECK(std::memcmp(&value, &snapshot, sizeof(Value)) == 0);
+
     alignas(8) std::byte overlapBuf[64]{};
     std::memcpy(overlapBuf, &value, sizeof(Value));
     auto* overlapVal = reinterpret_cast<Value*>(overlapBuf);
@@ -219,6 +225,14 @@ int main() {
 
     CHECK(trace.live.size() == baseLive);
     CHECK(trace.allocations == baseAllocs);
+
+    char* chunkedJson = pages.base + pages.pageSize - 300;
+    std::memset(chunkedJson, ' ', 300);
+    std::memcpy(chunkedJson, "[1,2]", 5);
+    Value chunkedVal{};
+    _ZN3sce4Json5ValueC1Ev(&chunkedVal);
+    CHECK(_ZN3sce4Json6Parser5parseERNS0_5ValueEPKcm(&chunkedVal, chunkedJson, 300) == 0);
+    _ZN3sce4Json5ValueD1Ev(&chunkedVal);
 
     std::string large = "{\"pad\":\"";
     large.append(600, 'x');
