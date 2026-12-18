@@ -83,6 +83,7 @@
 #include <cstddef>
 #include <limits>
 #include <stdexcept>
+#include <vector>
 
 namespace {
 
@@ -277,10 +278,12 @@ void APS5_VABI _ZNK9Inspector14FrontendRouter9sendEventERKN3WTF6StringE(const Fr
 void APS5_VABI _ZNK9Inspector14FrontendRouter12sendResponseERKN3WTF6StringE(const FrontendRouter* self, const String* message) {
     const FrontendRouter& router = Checked(self);
     CheckChannels(router);
-    FrontendChannel* const* buffer = router.buffer;
-    const unsigned size = router.size;
-    for (unsigned i = 0; i < size; ++i)
-        SendMessageToFrontend(CheckedConnection(buffer[i]), message);
+    if (router.size == 0) return;
+    std::vector<FrontendChannel*> snapshot(router.buffer, router.buffer + router.size);
+    for (FrontendChannel* connection : snapshot) {
+        if (!Contains(router, connection)) continue;
+        SendMessageToFrontend(CheckedConnection(connection), message);
+    }
 }
 
 }

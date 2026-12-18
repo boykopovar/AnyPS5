@@ -91,11 +91,14 @@ ConnectionType APS5_VABI FakeConnectionType(FrontendChannel* self) {
     return channel->type;
 }
 
+void (*onSendMessage)(int channel) = nullptr;
+
 void APS5_VABI FakeSendMessage(FrontendChannel* self, const String* message) {
     auto* channel = reinterpret_cast<FakeChannel*>(self);
     Record(CallSlot::SendMessage, channel->id);
     calls[callCount - 1].impl = message ? message->impl : nullptr;
     calls[callCount - 1].message = message;
+    if (onSendMessage) onSendMessage(channel->id);
 }
 
 void APS5_VABI FakeDestroyingDestructor(FrontendChannel*) {}
@@ -301,6 +304,131 @@ void TestSend() {
     std::printf("Inspector::FrontendRouter event and response: order, string identity and reference count passed\n");
 }
 
+FrontendRouter* mutationRouter = nullptr;
+FakeChannel* mutationDisconnect = nullptr;
+FakeChannel* mutationConnectChannels = nullptr;
+unsigned mutationConnectCount = 0;
+bool mutationDisconnectAll = false;
+int mutationTriggerChannel = 0;
+
+void ResetMutationHook() {
+    onSendMessage = nullptr;
+    mutationRouter = nullptr;
+    mutationDisconnect = nullptr;
+    mutationConnectChannels = nullptr;
+    mutationConnectCount = 0;
+    mutationDisconnectAll = false;
+    mutationTriggerChannel = 0;
+}
+
+void MutateOnSend(int channel) {
+    if (channel != mutationTriggerChannel || !mutationRouter) return;
+    onSendMessage = nullptr;
+    if (mutationDisconnectAll) _ZN9Inspector14FrontendRouter22disconnectAllFrontendsEv(mutationRouter);
+    if (mutationDisconnect) _ZN9Inspector14FrontendRouter18disconnectFrontendERNS_15FrontendChannelE(mutationRouter, &mutationDisconnect->base);
+    for (unsigned i = 0; i < mutationConnectCount; ++i)
+        _ZN9Inspector14FrontendRouter15connectFrontendERNS_15FrontendChannelE(mutationRouter, &mutationConnectChannels[i].base);
+}
+
+void TestSendResponseMutations() {
+    StringImpl text{4, 7, "message", 4};
+    String message(&text);
+    {
+        FrontendRouterRef router = MakeRouter();
+        FakeChannel a = MakeChannel(1, ConnectionType::Local);
+        FakeChannel b = MakeChannel(2, ConnectionType::Remote);
+        FakeChannel c = MakeChannel(3, ConnectionType::Local);
+        _ZN9Inspector14FrontendRouter15connectFrontendERNS_15FrontendChannelE(router.ptr, &a.base);
+        _ZN9Inspector14FrontendRouter15connectFrontendERNS_15FrontendChannelE(router.ptr, &b.base);
+        _ZN9Inspector14FrontendRouter15connectFrontendERNS_15FrontendChannelE(router.ptr, &c.base);
+        ResetMutationHook();
+        mutationRouter = router.ptr;
+        mutationDisconnect = &a;
+        mutationTriggerChannel = 1;
+        onSendMessage = &MutateOnSend;
+        callCount = 0;
+        _ZNK9Inspector14FrontendRouter12sendResponseERKN3WTF6StringE(router.ptr, &message);
+        ResetMutationHook();
+        Require(callCount == 3);
+        Require(calls[0].channel == 1);
+        Require(calls[1].channel == 2);
+        Require(calls[2].channel == 3);
+        Require(router.ptr->size == 2);
+        Require(router.ptr->buffer[0] == &b.base);
+        Require(router.ptr->buffer[1] == &c.base);
+    }
+    {
+        FrontendRouterRef router = MakeRouter();
+        FakeChannel a = MakeChannel(1, ConnectionType::Local);
+        FakeChannel b = MakeChannel(2, ConnectionType::Remote);
+        FakeChannel c = MakeChannel(3, ConnectionType::Local);
+        _ZN9Inspector14FrontendRouter15connectFrontendERNS_15FrontendChannelE(router.ptr, &a.base);
+        _ZN9Inspector14FrontendRouter15connectFrontendERNS_15FrontendChannelE(router.ptr, &b.base);
+        _ZN9Inspector14FrontendRouter15connectFrontendERNS_15FrontendChannelE(router.ptr, &c.base);
+        ResetMutationHook();
+        mutationRouter = router.ptr;
+        mutationDisconnect = &b;
+        mutationTriggerChannel = 1;
+        onSendMessage = &MutateOnSend;
+        callCount = 0;
+        _ZNK9Inspector14FrontendRouter12sendResponseERKN3WTF6StringE(router.ptr, &message);
+        ResetMutationHook();
+        Require(callCount == 2);
+        Require(calls[0].channel == 1);
+        Require(calls[1].channel == 3);
+        Require(router.ptr->size == 2);
+    }
+    {
+        FrontendRouterRef router = MakeRouter();
+        FakeChannel a = MakeChannel(1, ConnectionType::Local);
+        FakeChannel b = MakeChannel(2, ConnectionType::Remote);
+        FakeChannel c = MakeChannel(3, ConnectionType::Local);
+        _ZN9Inspector14FrontendRouter15connectFrontendERNS_15FrontendChannelE(router.ptr, &a.base);
+        _ZN9Inspector14FrontendRouter15connectFrontendERNS_15FrontendChannelE(router.ptr, &b.base);
+        _ZN9Inspector14FrontendRouter15connectFrontendERNS_15FrontendChannelE(router.ptr, &c.base);
+        ResetMutationHook();
+        mutationRouter = router.ptr;
+        mutationDisconnectAll = true;
+        mutationTriggerChannel = 1;
+        onSendMessage = &MutateOnSend;
+        callCount = 0;
+        _ZNK9Inspector14FrontendRouter12sendResponseERKN3WTF6StringE(router.ptr, &message);
+        ResetMutationHook();
+        Require(callCount == 1);
+        Require(calls[0].channel == 1);
+        Require(router.ptr->size == 0);
+    }
+    {
+        FrontendRouterRef router = MakeRouter();
+        FakeChannel a = MakeChannel(1, ConnectionType::Local);
+        FakeChannel b = MakeChannel(2, ConnectionType::Remote);
+        FakeChannel c = MakeChannel(3, ConnectionType::Local);
+        FakeChannel extra[14] = {};
+        for (unsigned i = 0; i < 14; ++i) extra[i] = MakeChannel(static_cast<int>(10 + i), ConnectionType::Remote);
+        _ZN9Inspector14FrontendRouter15connectFrontendERNS_15FrontendChannelE(router.ptr, &a.base);
+        _ZN9Inspector14FrontendRouter15connectFrontendERNS_15FrontendChannelE(router.ptr, &b.base);
+        _ZN9Inspector14FrontendRouter15connectFrontendERNS_15FrontendChannelE(router.ptr, &c.base);
+        Require(router.ptr->capacity == 16);
+        ResetMutationHook();
+        mutationRouter = router.ptr;
+        mutationConnectChannels = extra;
+        mutationConnectCount = 14;
+        mutationTriggerChannel = 1;
+        onSendMessage = &MutateOnSend;
+        callCount = 0;
+        _ZNK9Inspector14FrontendRouter12sendResponseERKN3WTF6StringE(router.ptr, &message);
+        ResetMutationHook();
+        Require(router.ptr->capacity == 21);
+        Require(router.ptr->size == 17);
+        Require(callCount == 3);
+        Require(calls[0].channel == 1);
+        Require(calls[1].channel == 2);
+        Require(calls[2].channel == 3);
+    }
+    Require(text.refCount == 4);
+    std::printf("Inspector::FrontendRouter::sendResponse mutations: disconnect and growth passed\n");
+}
+
 void TestDisconnectAll() {
     {
         FrontendRouterRef router = MakeRouter();
@@ -398,6 +526,7 @@ int main() {
     TestDisconnect();
     TestFrontendKinds();
     TestSend();
+    TestSendResponseMutations();
     TestDisconnectAll();
     TestDestruction();
     TestNull();
