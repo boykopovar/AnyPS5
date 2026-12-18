@@ -503,8 +503,11 @@ float ScaledHyperbolic(float x, float y, bool sine) {
 
 namespace {
 
-std::lldiv_t wrappingLldiv(long long numerator, long long denominator) {
-    if (denominator == -1) return {static_cast<long long>(0ull - static_cast<unsigned long long>(numerator)), 0};
+std::lldiv_t wrappingLldiv(long long numerator, long long denominator, const char* function) {
+    if (denominator == -1) {
+        if (numerator == std::numeric_limits<long long>::min()) GuestFault_nid_no_patch(function);
+        return {static_cast<long long>(0ull - static_cast<unsigned long long>(numerator)), 0};
+    }
     return std::lldiv(numerator, denominator);
 }
 
@@ -513,15 +516,15 @@ std::lldiv_t wrappingLldiv(long long numerator, long long denominator) {
 extern "C" {
 
 std::lldiv_t APS5_VABI lldiv_nid_postfix(long long numerator, long long denominator) {
-    return wrappingLldiv(numerator, denominator);
+    return wrappingLldiv(numerator, denominator, __func__);
 }
 
 std::lldiv_t APS5_VABI ldiv_nid_postfix(std::int64_t numerator, std::int64_t denominator) {
-    return wrappingLldiv(numerator, denominator);
+    return wrappingLldiv(numerator, denominator, __func__);
 }
 
 std::lldiv_t APS5_VABI imaxdiv_nid_postfix(std::int64_t numerator, std::int64_t denominator) {
-    return wrappingLldiv(numerator, denominator);
+    return wrappingLldiv(numerator, denominator, __func__);
 }
 
 std::int64_t APS5_VABI labs_nid_postfix(std::int64_t x) {
@@ -536,22 +539,100 @@ std::int64_t APS5_VABI imaxabs_nid_postfix(std::int64_t x) {
     return labs_nid_postfix(x);
 }
 
+/* Adapted from FreeBSD release/11.4.0 lib/msun/src/e_fmodf.c: https://github.com/freebsd/freebsd-src/blob/release/11.4.0/lib/msun/src/e_fmodf.c */
+/* e_fmodf.c -- float version of e_fmod.c.
+ * Conversion to float by Ian Lance Taylor, Cygnus Support, ian@cygnus.com.
+ */
+/*
+ * ====================================================
+ * Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.
+ *
+ * Developed at SunPro, a Sun Microsystems, Inc. business.
+ * Permission to use, copy, modify, and distribute this
+ * software is freely granted, provided that this notice
+ * is preserved.
+ * ====================================================
+ */
 float APS5_VABI fmodf_nid_postfix(float x, float y) {
-    const std::uint32_t ix = std::bit_cast<std::uint32_t>(x) & 0x7fffffffu;
-    const std::uint32_t iy = std::bit_cast<std::uint32_t>(y) & 0x7fffffffu;
-    if (iy == 0 || ix >= 0x7f800000u || iy > 0x7f800000u) {
+    const std::uint32_t rawX = std::bit_cast<std::uint32_t>(x);
+    const std::uint32_t sx = rawX & 0x80000000u;
+    std::int32_t hx = static_cast<std::int32_t>(rawX & 0x7fffffffu);
+    std::int32_t hy = static_cast<std::int32_t>(std::bit_cast<std::uint32_t>(y) & 0x7fffffffu);
+    if (hy == 0 || hx >= 0x7f800000 || hy > 0x7f800000) {
         _Feraise_nid_postfix(0x01);
-        if (iy > 0x7f800000u) {
+        if (hy > 0x7f800000) {
             return y + y;
         }
-        if (ix > 0x7f800000u) {
+        if (hx > 0x7f800000) {
             return x + x;
         }
         return (x * y) / (x * y);
     }
-    const int saved_errno = errno;
-    const float result = std::fmod(x, y);
-    errno = saved_errno;
+    if (hx < hy) {
+        return x;
+    }
+    if (hx == hy) {
+        return std::bit_cast<float>(sx);
+    }
+    std::int32_t ix = 0;
+    if (hx < 0x00800000) {
+        ix = -126;
+        for (std::uint32_t i = static_cast<std::uint32_t>(hx) << 8; (i & 0x80000000u) == 0; i <<= 1) {
+            ix -= 1;
+        }
+    } else {
+        ix = (hx >> 23) - 127;
+    }
+    std::int32_t iy = 0;
+    if (hy < 0x00800000) {
+        iy = -126;
+        for (std::uint32_t i = static_cast<std::uint32_t>(hy) << 8; (i & 0x80000000u) == 0; i <<= 1) {
+            iy -= 1;
+        }
+    } else {
+        iy = (hy >> 23) - 127;
+    }
+    if (ix >= -126) {
+        hx = 0x00800000 | (0x007fffff & hx);
+    } else {
+        hx <<= (-126 - ix);
+    }
+    if (iy >= -126) {
+        hy = 0x00800000 | (0x007fffff & hy);
+    } else {
+        hy <<= (-126 - iy);
+    }
+    std::int32_t n = ix - iy;
+    while (n--) {
+        const std::int32_t hz = hx - hy;
+        if (hz < 0) {
+            hx = hx + hx;
+        } else {
+            if (hz == 0) {
+                return std::bit_cast<float>(sx);
+            }
+            hx = hz + hz;
+        }
+    }
+    const std::int32_t hz = hx - hy;
+    if (hz >= 0) {
+        hx = hz;
+    }
+    if (hx == 0) {
+        return std::bit_cast<float>(sx);
+    }
+    while (hx < 0x00800000) {
+        hx = hx + hx;
+        iy -= 1;
+    }
+    if (iy >= -126) {
+        hx = (hx - 0x00800000) | ((iy + 127) << 23);
+        return std::bit_cast<float>(static_cast<std::uint32_t>(hx) | sx);
+    }
+    const std::int32_t shift = -126 - iy;
+    hx >>= shift;
+    float result = std::bit_cast<float>(static_cast<std::uint32_t>(hx) | sx);
+    result *= 1.0f;
     return result;
 }
 static float AsinfRational(float t) {

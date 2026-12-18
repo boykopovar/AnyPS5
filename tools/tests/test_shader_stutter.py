@@ -26,13 +26,35 @@ class StutterTests(unittest.TestCase):
             trace = Path(directory) / "trace.json.gz"
             jobs = Path(directory) / "jobs.json"
             encoded = gzip.compress(b"[]")
-            for data, records, code in ((encoded, "[]", 0), (encoded, "{}", 2), (encoded[:-8], "[]", 2)):
+            corrupt = encoded[:10] + b"\x07" + encoded[11:]
+            for data, records, code in ((encoded, "[]", 0), (encoded, "{}", 2),
+                                        (encoded[:-8], "[]", 2), (corrupt, "[]", 2)):
                 trace.write_bytes(data)
                 jobs.write_text(records, encoding="utf-8")
                 run = subprocess.run([sys.executable, subject.__file__, trace, "--jobs", jobs],
                                      capture_output=True, text=True)
                 self.assertEqual(run.returncode, code, run.stderr)
                 self.assertNotIn("Traceback", run.stderr)
+                if data == corrupt:
+                    self.assertIn(f"{trace}: invalid gzip data", run.stderr)
+
+    def test_comparison_names_the_incomplete_sidecar(self):
+        import subprocess
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as directory:
+            trace = Path(directory) / "trace.json"
+            trace.write_text("[]", encoding="utf-8")
+            for option in ("--compare-report", "--compare-jobs"):
+                path = Path(directory) / (option[2:] + ".json")
+                path.write_text("[", encoding="utf-8")
+                run = subprocess.run([sys.executable, subject.__file__, trace, "--compare", trace, option, path],
+                                     capture_output=True, text=True, timeout=10)
+                self.assertEqual(run.returncode, 2)
+                self.assertIn(path.name, run.stderr)
+                self.assertIn("line 1", run.stderr)
+                self.assertNotIn("Traceback", run.stderr)
+
 
     def test_pipeline_events(self):
         self.assertEqual(subject.category("Vulkan.ComputePipeline.pipeline_create"), "create")
@@ -62,6 +84,20 @@ class StutterTests(unittest.TestCase):
         self.assertEqual(result["repeated_misses"], {"a": 2})
         with self.assertRaises(ValueError):
             subject.analyze_stutter(self.trace(), 16, [dict(job, end_us=50)])
+
+    def test_miss_crosses_from_on_budget_to_slow_frame(self):
+        trace = Trace([dict(ph="i", name="present", ts=t, args=dict(present=i))
+                       for i, t in enumerate([0, 16000, 34000])])
+        job = dict(shader="vs", queued_us=9000, start_us=12000, end_us=19000, cache="miss")
+        result = subject.analyze_stutter(trace, 16, [job])
+        self.assertEqual(result["frames_with_activity"], 2)
+        self.assertEqual(len(result["slow"]), 1)
+        slow = result["slow"][0]
+        self.assertEqual(slow["frame_ms"], 18)
+        self.assertEqual(slow["shader_misses"], {"vs": 1})
+        self.assertEqual(slow["by_phase_ms"], {"job": 3})
+        self.assertEqual(result["slow_overlap_ms"], 3)
+
 
     def test_unknown(self):
         self.assertIsNone(subject.category("DrawPipeline.Drain.packet"))
