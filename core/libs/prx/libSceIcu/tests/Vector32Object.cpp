@@ -9,6 +9,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <initializer_list>
+#include <algorithm>
+#include <iterator>
 #include <tuple>
 #include <utility>
 
@@ -104,26 +106,31 @@ void* DynamicClassId(const Vector32Object& object) {
 
 struct Page {
     static constexpr std::size_t Bytes = 0x4000;
+    std::size_t size = Bytes;
     std::int64_t physical = 0;
     std::int32_t* view = nullptr;
 
-    Page() {
-        CHECK(sceKernelAllocateDirectMemory(0, 0x7fffffffffll, Bytes, 0, 0, &physical) == 0);
+    explicit Page(std::size_t size = Bytes) : size(size) {
+        CHECK(sceKernelAllocateDirectMemory(0, 0x7fffffffffll, size, 0, 0, &physical) == 0);
         void* address = nullptr;
-        CHECK(sceKernelMapDirectMemory(&address, Bytes, 3, 0, physical, 0) == 0);
+        CHECK(sceKernelMapDirectMemory(&address, size, 3, 0, physical, 0) == 0);
         view = static_cast<std::int32_t*>(address);
     }
 
     ~Page() {
-        CHECK(sceKernelMunmap(reinterpret_cast<std::uint64_t>(view), Bytes) == 0);
-        CHECK(sceKernelReleaseDirectMemory(physical, Bytes) == 0);
+        CHECK(sceKernelMunmap(reinterpret_cast<std::uint64_t>(view), size) == 0);
+        CHECK(sceKernelReleaseDirectMemory(physical, size) == 0);
     }
 
     Page(const Page&) = delete;
     Page& operator=(const Page&) = delete;
 
     void Protect(int protection) const {
-        CHECK(sceKernelMprotect(view, Bytes, protection) == 0);
+        CHECK(sceKernelMprotect(view, size, protection) == 0);
+    }
+
+    void ProtectSecond(int protection) const {
+        CHECK(sceKernelMprotect(view + Bytes / sizeof(std::int32_t), Bytes, protection) == 0);
     }
 };
 
@@ -274,6 +281,34 @@ void TestElements() {
     CHECK(Faults([&] { _ZNK6icu_689UVector327indexOfEii_nid_postfix(self, 0, 0); }));
     page.Protect(3);
     vector.object.elements = own;
+    vector.object.count = 0;
+
+    const Page pages(2 * Page::Bytes);
+    std::int32_t* straddle = pages.view + Page::Bytes / sizeof(std::int32_t) - 2;
+    const std::int32_t start[] = {1, 2, 3, 4, 5, 6};
+    std::copy(std::begin(start), std::end(start), straddle);
+    const std::int32_t ownCapacity = vector.object.capacity;
+    vector.object.elements = straddle;
+    vector.object.capacity = 6;
+    vector.object.count = 4;
+    pages.ProtectSecond(1);
+    status = Success;
+    CHECK(Faults([&] { _ZN6icu_689UVector3215removeElementAtEi_nid_postfix(self, 0); }));
+    CHECK(Faults([&] { _ZN6icu_689UVector3215insertElementAtEiiR10UErrorCode_nid_postfix(self, 9, 0, &status); }));
+    vector.object.count = 1;
+    CHECK(Faults([&] { _ZN6icu_689UVector327setSizeEi_nid_postfix(self, 4); }));
+    CHECK(straddle[0] == 1 && straddle[1] == 2 && vector.object.count == 1);
+    _ZN6icu_689UVector3215removeElementAtEi_nid_postfix(self, 0);
+    CHECK(straddle[0] == 1 && vector.object.count == 0);
+    _ZN6icu_689UVector3215insertElementAtEiiR10UErrorCode_nid_postfix(self, 7, 0, &status);
+    CHECK(straddle[0] == 7 && straddle[1] == 2 && vector.object.count == 1 && status == Success);
+    _ZN6icu_689UVector327setSizeEi_nid_postfix(self, 2);
+    CHECK(straddle[1] == 0 && vector.object.count == 2);
+    pages.ProtectSecond(3);
+    _ZN6icu_689UVector327setSizeEi_nid_postfix(self, 4);
+    CHECK(straddle[2] == 0 && straddle[3] == 0 && vector.object.count == 4);
+    vector.object.elements = own;
+    vector.object.capacity = ownCapacity;
     vector.object.count = 0;
 
     for (const auto call : {+[](void* object) { _ZN6icu_689UVector3212setElementAtEii_nid_postfix(object, 0, 0); },

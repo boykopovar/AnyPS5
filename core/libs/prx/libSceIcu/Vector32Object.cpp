@@ -17,9 +17,11 @@
 #include "prx/libSceIcu/Configuration.hpp"
 #include "prx/libSceIcu/Status.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <vector>
 
 namespace {
 
@@ -50,6 +52,18 @@ const Slot* Table() {
 
 std::int32_t Wrapped(std::int64_t value) {
     return static_cast<std::int32_t>(value);
+}
+
+std::int32_t Find(const std::vector<std::int32_t>& values, std::int32_t count, std::int32_t value) {
+    for (std::int32_t i = 0; i < count; ++i)
+        if (values[static_cast<std::size_t>(i)] == value) return i;
+    return -1;
+}
+
+void Remove(std::vector<std::int32_t>& values, std::int32_t& count, std::int32_t index, std::int32_t& first) {
+    if (index < count - 1) first = std::min(first, index);
+    for (std::int32_t i = index; i < count - 1; ++i) values[static_cast<std::size_t>(i)] = values[static_cast<std::size_t>(i) + 1];
+    --count;
 }
 
 class Vector32 {
@@ -88,9 +102,11 @@ public:
     }
 
     void Assign(const Vector32& other, std::int32_t* status) {
-        if (!EnsureCapacity(other.count(), status)) return;
-        SetSize(other.count());
-        for (std::int32_t i = 0; i < other.count(); ++i) setElement(i, other.element(i));
+        const std::int32_t size = other.count();
+        if (!EnsureCapacity(size, status)) return;
+        const std::vector<std::int32_t> values = other.load(0, size);
+        store(0, values.data(), values.size());
+        write(&object->count, size);
     }
 
     bool Equals(const Vector32& other) const {
@@ -106,9 +122,7 @@ public:
 
     void Insert(std::int32_t value, std::int32_t index, std::int32_t* status) {
         if (index < 0 || index > count() || !EnsureCapacity(Wrapped(std::int64_t{count()} + 1), status)) return;
-        for (std::int32_t i = count(); i > index; --i) setElement(i, element(i - 1));
-        setElement(index, value);
-        write(&object->count, Wrapped(std::int64_t{count()} + 1));
+        Place(value, index);
     }
 
     std::int32_t IndexOf(std::int32_t value, std::int32_t startIndex) const {
@@ -130,30 +144,49 @@ public:
     }
 
     bool RemoveAll(const Vector32& other) {
+        const std::int32_t size = count();
+        std::vector<std::int32_t> values = load(0, size);
+        const bool same = other.object == object;
+        const std::vector<std::int32_t> others = same ? std::vector<std::int32_t>{} : other.load(0, other.count());
+        std::int32_t live = size;
+        std::int32_t first = size;
         bool changed = false;
-        for (std::int32_t i = 0; i < other.count(); ++i) {
-            const std::int32_t index = IndexOf(other.element(i), 0);
+        for (std::int32_t i = 0; i < (same ? live : static_cast<std::int32_t>(others.size())); ++i) {
+            const std::int32_t index = Find(values, live, (same ? values : others)[static_cast<std::size_t>(i)]);
             if (index < 0) continue;
-            RemoveAt(index);
+            Remove(values, live, index, first);
             changed = true;
         }
+        if (changed) Commit(values, size, first, live);
         return changed;
     }
 
     bool RetainAll(const Vector32& other) {
+        const std::int32_t size = count();
+        if (size <= 0) return false;
+        std::vector<std::int32_t> values = load(0, size);
+        const bool same = other.object == object;
+        const std::vector<std::int32_t> others = same ? std::vector<std::int32_t>{} : other.load(0, other.count());
+        std::int32_t live = size;
+        std::int32_t first = size;
         bool changed = false;
-        for (std::int32_t i = Wrapped(std::int64_t{count()} - 1); i >= 0; --i) {
-            if (other.IndexOf(element(i), 0) >= 0) continue;
-            RemoveAt(i);
+        for (std::int32_t i = size - 1; i >= 0; --i) {
+            const std::int32_t value = values[static_cast<std::size_t>(i)];
+            if (Find(same ? values : others, same ? live : static_cast<std::int32_t>(others.size()), value) >= 0) continue;
+            Remove(values, live, i, first);
             changed = true;
         }
+        if (changed) Commit(values, size, first, live);
         return changed;
     }
 
     void RemoveAt(std::int32_t index) {
         if (index < 0) return;
-        for (std::int32_t i = index; i < Wrapped(std::int64_t{count()} - 1); ++i) setElement(i, element(i + 1));
-        write(&object->count, Wrapped(std::int64_t{count()} - 1));
+        const std::int32_t size = count();
+        const std::int64_t moved = std::int64_t{Wrapped(std::int64_t{size} - 1)} - index;
+        const std::vector<std::int32_t> values = load(Wrapped(std::int64_t{index} + 1), moved);
+        store(index, values.data(), values.size());
+        write(&object->count, Wrapped(std::int64_t{size} - 1));
     }
 
     void Clear() {
@@ -201,7 +234,9 @@ public:
         if (size > count()) {
             std::int32_t status = 0;
             if (!EnsureCapacity(size, &status)) return;
-            for (std::int32_t i = count(); i < size; ++i) setElement(i, 0);
+            const std::int32_t from = count();
+            const std::vector<std::int32_t> zeros(static_cast<std::size_t>(std::int64_t{size} - from));
+            store(from, zeros.data(), zeros.size());
         }
         write(&object->count, size);
     }
@@ -218,12 +253,39 @@ public:
             }
         }
         if (!EnsureCapacity(Wrapped(std::int64_t{count()} + 1), status)) return;
-        for (std::int32_t i = count(); i > minimum; --i) setElement(i, element(i - 1));
-        setElement(minimum, value);
-        write(&object->count, Wrapped(std::int64_t{count()} + 1));
+        Place(value, minimum);
     }
 
 private:
+    void Place(std::int32_t value, std::int32_t index) {
+        const std::int32_t size = count();
+        std::vector<std::int32_t> values = load(index, std::int64_t{size} - index);
+        values.insert(values.begin(), value);
+        store(index, values.data(), values.size());
+        write(&object->count, Wrapped(std::int64_t{size} + 1));
+    }
+
+    void Commit(const std::vector<std::int32_t>& values, std::int32_t size, std::int32_t first, std::int32_t live) {
+        if (first < size - 1) store(first, values.data() + first, static_cast<std::size_t>(size - 1 - first));
+        write(&object->count, live);
+    }
+
+    std::vector<std::int32_t> load(std::int32_t from, std::int64_t length) const {
+        std::vector<std::int32_t> values(static_cast<std::size_t>(std::max<std::int64_t>(length, 0)));
+        if (values.empty()) return values;
+        const std::int32_t* source = read(&object->elements) + from;
+        if (!GuestCopyIn_nid_no_patch(values.data(), source, values.size() * sizeof(std::int32_t))) GuestFault_nid_no_patch(caller);
+        return values;
+    }
+
+    void store(std::int32_t from, const std::int32_t* values, std::size_t length) {
+        if (length == 0) return;
+        std::int32_t* destination = read(&object->elements) + from;
+        const std::size_t bytes = length * sizeof(std::int32_t);
+        const GuestArena::HostWrite scope(destination, bytes);
+        if (!scope.Open() || !GuestWritable_nid_no_patch(destination, bytes) || !GuestCopyOut_nid_no_patch(destination, values, bytes)) GuestFault_nid_no_patch(caller);
+    }
+
     template <typename T>
     T read(const T* source) const {
         T value{};
