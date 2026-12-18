@@ -1306,6 +1306,45 @@ void FailedAppendIsRetried() {
     Require(std::ranges::find(identities, failed) != identities.end(), "a pipeline whose append failed while the journal could not be locked was not recorded once it could be");
 }
 
+void ForeignDeviceHeaderStartsOver() {
+    using namespace NarrowConstantStoreFixture;
+    constexpr std::size_t DeviceOffset = 24;
+    Block compute(BlockBytes);
+    const auto words = AddressWords(compute);
+    const auto path = AgcDriver::Graphics::PipelineJournalPath();
+    const auto device = OpenVulkanTestDevice();
+    Require(device != nullptr, "the device for the foreign header test could not be opened");
+    device->WaitForPipelineJournalReplay();
+    DispatchCode(*device, words, 54);
+    device->WaitIdle();
+    AgcDriver::Graphics::FlushPipelineJournal();
+    auto file = ReadJournal(path);
+    Require(file.size() >= JournalHeaderBytes, "the journal has no header before another run starts it over");
+    const std::vector<std::byte> ownHeader(file.begin(), file.begin() + JournalHeaderBytes);
+    const auto indexedBytes = file.size();
+    std::uint64_t fingerprint = 0;
+    std::memcpy(&fingerprint, file.data() + DeviceOffset, sizeof(fingerprint));
+    fingerprint ^= 1u;
+    std::memcpy(file.data() + DeviceOffset, &fingerprint, sizeof(fingerprint));
+    file.resize(JournalHeaderBytes);
+    for (std::uint64_t low = 2000u; file.size() < indexedBytes + 4096u; ++low) {
+        AppendJournalRecord(file, JournalModuleRecord, JournalModulePayload(low, 1024u));
+        AppendJournalRecord(file, JournalComputeRecord, JournalComputePayload(low, 0u));
+    }
+    WriteJournal(path, file);
+    const auto added = AgcDriver::Graphics::DescribedPipelineIdentity(CompileCompute(*device, ComputeCode(55), words, 32));
+    const auto before = Snapshot();
+    DispatchCode(*device, words, 55);
+    device->WaitIdle();
+    AgcDriver::Graphics::FlushPipelineJournal();
+    Require(Snapshot().journal.writeFailures == before.journal.writeFailures, "a journal started over by a run on another device configuration dropped this run's record");
+    const auto rewritten = ReadJournal(path);
+    Require(rewritten.size() >= JournalHeaderBytes && std::equal(ownHeader.begin(), ownHeader.end(), rewritten.begin()), "a record was appended under the header of a run on another device configuration");
+    const auto identities = ReadJournalComputeIdentities(path);
+    Require(std::ranges::find(identities, added) != identities.end(), "the journal started over does not hold this run's new pipeline");
+    for (const auto& identity : identities) Require(identity.low < 2000u || identity.low >= 3000u, "a record of the other configuration's journal survived the start over");
+}
+
 std::uint64_t PeakResidentBytes() {
 #ifdef _WIN32
     PROCESS_MEMORY_COUNTERS counters{};
@@ -1655,6 +1694,11 @@ int main(int argc, char** argv) {
         if (argc >= 2 && std::string(argv[1]) == "--append-retry") {
             FailedAppendIsRetried();
             std::puts("pipeline journal append retry passed");
+            return 0;
+        }
+        if (argc >= 2 && std::string(argv[1]) == "--foreign-device") {
+            ForeignDeviceHeaderStartsOver();
+            std::puts("pipeline journal foreign device header passed");
             return 0;
         }
         if (argc >= 2 && std::string(argv[1]) == "--undecodable-module") {
