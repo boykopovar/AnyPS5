@@ -1,6 +1,7 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libkernel/File/include/FileFlags.hpp"
+#include "prx/libkernel/KernelErrors.hpp"
 #include "SceTypes.hpp"
 #include <array>
 #include <cstdint>
@@ -10,6 +11,7 @@
 #include <exception>
 #include <filesystem>
 #include <limits>
+#include <string>
 #include <utility>
 #include <stdexcept>
 
@@ -115,10 +117,92 @@ static void CheckRemainingForwarders() {
     RequireSameOutcome(sceCustomMusicAudiodecDecode, sceAudiodecDecode, __LINE__, -1, static_cast<AudiodecCtrl*>(nullptr));
 }
 
+struct PthreadCreatePayload {
+    std::uint32_t magic;
+    Pthread self;
+    std::array<char, 64> observedName;
+};
+
+static void* APS5_VABI PthreadCreateEntry(void* arg) {
+    auto* payload = static_cast<PthreadCreatePayload*>(arg);
+    payload->self = scePthreadSelf();
+    payload->observedName.fill('\0');
+    if (scePthreadGetname(payload->self, payload->observedName.data()) != 0) {
+        return nullptr;
+    }
+    payload->magic ^= 0x5A5A1234u;
+    return arg;
+}
+
+static void CheckPthreadCreateForwarder() {
+    RequireSameOutcome(sceCustomMusicPthreadCreate, scePthreadCreate, __LINE__, static_cast<Pthread*>(nullptr), static_cast<const PthreadAttr*>(nullptr), PthreadCreateEntry, nullptr, "null-thread");
+    {
+        Pthread dummy = nullptr;
+        RequireSameOutcome(sceCustomMusicPthreadCreate, scePthreadCreate, __LINE__, &dummy, static_cast<const PthreadAttr*>(nullptr), static_cast<PthreadEntry>(nullptr), nullptr, "null-entry");
+        Require(dummy == nullptr, __LINE__);
+    }
+    Require(sceCustomMusicPthreadCreate(reinterpret_cast<Pthread*>(0x10), nullptr, PthreadCreateEntry, nullptr, "bad-out") == SCE_KERNEL_ERROR_EFAULT, __LINE__);
+    RequireSameOutcome(sceCustomMusicPthreadCreate, scePthreadCreate, __LINE__, reinterpret_cast<Pthread*>(0x10), static_cast<const PthreadAttr*>(nullptr), PthreadCreateEntry, nullptr, "bad-out");
+
+    const Pthread sentinel = reinterpret_cast<Pthread>(static_cast<std::uintptr_t>(1));
+    {
+        Pthread wrapperThread = sentinel;
+        Pthread calleeThread = sentinel;
+        Require(sceCustomMusicPthreadCreate(&wrapperThread, reinterpret_cast<const PthreadAttr*>(0x10), PthreadCreateEntry, nullptr, nullptr) == SCE_KERNEL_ERROR_EFAULT, __LINE__);
+        Require(scePthreadCreate(&calleeThread, reinterpret_cast<const PthreadAttr*>(0x10), PthreadCreateEntry, nullptr, nullptr) == SCE_KERNEL_ERROR_EFAULT, __LINE__);
+        Require(wrapperThread == sentinel && calleeThread == sentinel, __LINE__);
+    }
+    {
+        Pthread wrapperThread = sentinel;
+        Pthread calleeThread = sentinel;
+        Require(sceCustomMusicPthreadCreate(&wrapperThread, nullptr, PthreadCreateEntry, nullptr, reinterpret_cast<const char*>(0x10)) == SCE_KERNEL_ERROR_EFAULT, __LINE__);
+        Require(scePthreadCreate(&calleeThread, nullptr, PthreadCreateEntry, nullptr, reinterpret_cast<const char*>(0x10)) == SCE_KERNEL_ERROR_EFAULT, __LINE__);
+        Require(wrapperThread == nullptr && calleeThread == nullptr, __LINE__);
+    }
+    {
+        const std::string overlongName(32, 'x');
+        Pthread wrapperThread = sentinel;
+        Pthread calleeThread = sentinel;
+        Require(sceCustomMusicPthreadCreate(&wrapperThread, nullptr, PthreadCreateEntry, nullptr, overlongName.c_str()) == SCE_KERNEL_ERROR_ENAMETOOLONG, __LINE__);
+        Require(scePthreadCreate(&calleeThread, nullptr, PthreadCreateEntry, nullptr, overlongName.c_str()) == SCE_KERNEL_ERROR_ENAMETOOLONG, __LINE__);
+        Require(wrapperThread == nullptr && calleeThread == nullptr, __LINE__);
+    }
+    {
+        const std::string maxName(31, 'm');
+        PthreadCreatePayload payload{0x12345678u, nullptr, {}};
+        Pthread thread = nullptr;
+        Require(sceCustomMusicPthreadCreate(&thread, nullptr, PthreadCreateEntry, &payload, maxName.c_str()) == 0, __LINE__);
+        Require(thread != nullptr, __LINE__);
+        void* retval = nullptr;
+        Require(sceCustomMusicPthreadJoin(thread, &retval) == 0, __LINE__);
+        Require(retval == &payload, __LINE__);
+        Require(payload.self == thread, __LINE__);
+        Require(payload.magic == (0x12345678u ^ 0x5A5A1234u), __LINE__);
+        Require(std::strcmp(payload.observedName.data(), maxName.c_str()) == 0, __LINE__);
+    }
+    {
+        PthreadAttr attr = nullptr;
+        Require(sceCustomMusicPthreadAttrInit(&attr) == 0 && attr != nullptr, __LINE__);
+        Require(scePthreadAttrSetstacksize(&attr, 65536) == 0, __LINE__);
+        PthreadCreatePayload attrPayload{0xCAFEBABEu, nullptr, {}};
+        Pthread attrThread = nullptr;
+        Require(sceCustomMusicPthreadCreate(&attrThread, &attr, PthreadCreateEntry, &attrPayload, nullptr) == 0, __LINE__);
+        Require(attrThread != nullptr, __LINE__);
+        void* attrRetval = nullptr;
+        Require(scePthreadJoin(attrThread, &attrRetval) == 0, __LINE__);
+        Require(attrRetval == &attrPayload, __LINE__);
+        Require(attrPayload.self == attrThread, __LINE__);
+        Require(attrPayload.magic == (0xCAFEBABEu ^ 0x5A5A1234u), __LINE__);
+        Require(attrPayload.observedName[0] == '\0', __LINE__);
+        Require(sceCustomMusicPthreadAttrDestroy(&attr) == 0, __LINE__);
+    }
+}
+
 #define RequireEq(a, b) RequireEqual(a, b, __LINE__)
 
 int main() {
     CheckRemainingForwarders();
+    CheckPthreadCreateForwarder();
     KernelTimeval wrapper_tv {};
     KernelTimeval callee_tv {};
     RequireEq(sceCustomMusicAudiodecClearContext(1), sceAudiodecClearContext(1));
