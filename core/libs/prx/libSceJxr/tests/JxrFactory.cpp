@@ -12,6 +12,16 @@
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
+#include <vector>
+
+extern "C" {
+std::size_t JxrWmpRoundtripReferenceParameterSize();
+void JxrWmpRoundtripReferenceParameters(void* value, std::int32_t spatial, std::uint8_t alphaMode, std::uint8_t quality);
+std::int64_t JxrWmpRoundtripReferenceEncode(const void* parameters, std::int32_t format, std::uint32_t width,
+                                           std::uint32_t height, const std::uint8_t* pixels, std::uint32_t stride,
+                                           std::int32_t banded, std::uint8_t* temporary, std::uint8_t* output,
+                                           std::size_t capacity, std::size_t* written);
+}
 
 namespace {
 
@@ -38,7 +48,61 @@ void RequireInvalidArgument(TAction action, const char* message) {
     } catch (const std::invalid_argument&) {
         return;
     }
+
     Require(false, message);
+}
+
+struct Decoder {
+    std::int64_t (APS5_VABI* initialize)(Decoder*, Jxr::Stream*);
+    std::int64_t (APS5_VABI* getPixelFormat)(Decoder*, void*);
+    std::int64_t (APS5_VABI* getSize)(Decoder*, std::int32_t*, std::int32_t*);
+    std::int64_t (APS5_VABI* getResolution)(Decoder*, float*, float*);
+    std::int64_t (APS5_VABI* getColorContext)(Decoder*, std::uint8_t*, std::uint32_t*);
+    std::int64_t (APS5_VABI* getDescriptiveMetadata)(Decoder*, void*);
+    std::int64_t (APS5_VABI* getRawStream)(Decoder*, Jxr::Stream**);
+    std::int64_t (APS5_VABI* copy)(Decoder*, const void*, std::uint8_t*, std::uint32_t);
+    std::int64_t (APS5_VABI* getFrameCount)(Decoder*, std::uint32_t*);
+    std::int64_t (APS5_VABI* selectFrame)(Decoder*, std::uint32_t);
+    std::int64_t (APS5_VABI* release)(Decoder**);
+    Jxr::Stream* stream;
+    std::int32_t streamOwner;
+};
+
+struct Rect {
+    std::int32_t x;
+    std::int32_t y;
+    std::int32_t width;
+    std::int32_t height;
+};
+
+constexpr std::uint32_t ImageWidth = 32;
+constexpr std::uint32_t ImageHeight = 32;
+constexpr std::uint32_t BytesPerPixel = 3;
+
+std::vector<std::uint8_t> MakeLosslessJxr(std::vector<std::uint8_t>& pixels) {
+    pixels.resize(ImageWidth * ImageHeight * BytesPerPixel);
+    for (std::size_t i = 0; i < pixels.size(); ++i) {
+        pixels[i] = static_cast<std::uint8_t>((i * 37 + i / 97) & 0xff);
+    }
+    std::vector<std::uint8_t> parameters(JxrWmpRoundtripReferenceParameterSize());
+    JxrWmpRoundtripReferenceParameters(parameters.data(), 0, 0, 1);
+    std::vector<std::uint8_t> encoded(1 << 20);
+    std::size_t written = 0;
+    Require(JxrWmpRoundtripReferenceEncode(parameters.data(), 0, ImageWidth, ImageHeight, pixels.data(),
+                                           ImageWidth * BytesPerPixel, 0, nullptr, encoded.data(), encoded.size(),
+                                           &written) == 0 && written > 0,
+            "reference encode fails");
+    std::size_t last = 0;
+    for (std::size_t i = 0; i < encoded.size(); ++i) {
+        if (encoded[i] != 0) last = i;
+    }
+    encoded.resize(last + 1);
+    return encoded;
+}
+
+void WriteFile(const char* path, const std::uint8_t* data, std::size_t size) {
+    auto* file = std::fopen(path, "wb");
+    Require(file != nullptr && std::fwrite(data, 1, size, file) == size && std::fclose(file) == 0, "decoder file setup");
 }
 
 void* APS5_VABI Allocate(std::size_t size) {
@@ -270,19 +334,40 @@ void DecoderFromFile() {
     Require(liveBlocks == blocks + 1, "missing .jxr does not keep its stream");
     liveBlocks = blocks;
 
+    std::vector<std::uint8_t> pixels;
+    const auto encoded = MakeLosslessJxr(pixels);
+    WriteFile(DecoderPath, encoded.data(), encoded.size());
+    decoder = untouched;
+    Require(factory->createDecoderFromFile(DecoderPath, &decoder) == 0 && decoder != nullptr && decoder != untouched,
+            "valid .jxr does not create a decoder");
+    auto* created = static_cast<Decoder*>(decoder);
+    std::int32_t width = 0;
+    std::int32_t height = 0;
+    Require(created->getSize(created, &width, &height) == 0 && width == static_cast<std::int32_t>(ImageWidth) &&
+                height == static_cast<std::int32_t>(ImageHeight),
+            "decoder from file reports the wrong size");
+    const auto stride = ImageWidth * BytesPerPixel;
+    std::vector<std::uint8_t> decoded(stride * ImageHeight);
+    const Rect rect{0, 0, static_cast<std::int32_t>(ImageWidth), static_cast<std::int32_t>(ImageHeight)};
+    Require(created->copy(created, &rect, decoded.data(), stride) == 0, "decoder from file copy fails");
+    Require(std::memcmp(decoded.data(), pixels.data(), pixels.size()) == 0, "decoder from file returns different pixels");
+    Require(created->release(&created) == 0 && created == nullptr, "decoder from file release fails");
+    decoder = untouched;
+    static_cast<void>(std::remove(DecoderPath));
+
+    WriteFile(DecoderPath, encoded.data(), 100);
+    decoder = untouched;
+    Require(factory->createDecoderFromFile(DecoderPath, &decoder) < 0, "truncated .jxr does not fail");
+    Require(decoder != untouched && decoder != nullptr, "truncated .jxr leaves no decoder");
+    auto* partial = static_cast<Decoder*>(decoder);
+    Require(partial->release(&partial) == 0, "decoder left by a truncated .jxr does not release");
+    decoder = untouched;
+    Require(liveBlocks == blocks + 1, "truncated .jxr does not keep its stream");
+    liveBlocks = blocks;
+    static_cast<void>(std::remove(DecoderPath));
+
     auto* file = std::fopen(DecoderPath, "wb");
     Require(file != nullptr && std::fputs("II", file) >= 0 && std::fclose(file) == 0, "decoder file setup");
-    const auto calls = NotImplementedCalls_nid_no_patch();
-    bool threw = false;
-    try {
-        factory->createDecoderFromFile(DecoderPath, &decoder);
-    } catch (const std::runtime_error&) {
-        threw = true;
-    }
-    Require(threw && NotImplementedCalls_nid_no_patch() == calls + 1, "existing file does not reach PKImageDecode_Create_WMP");
-    Require(decoder == untouched, "unimplemented decoder creation writes the decoder");
-    Require(liveBlocks == blocks + 1, "stream is not opened before the decoder is created");
-    liveBlocks = blocks;
     RequireInvalidArgument([&] { factory->createDecoderFromFile(DecoderPath, nullptr); }, "null decoder pointer is accepted");
     Require(liveBlocks == blocks + 1, "null decoder pointer is rejected before the stream is opened");
     liveBlocks = blocks;
