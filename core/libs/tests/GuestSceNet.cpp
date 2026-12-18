@@ -3308,6 +3308,7 @@ static void CheckKeptSocketOptions() {
     const int client = sceNetSocket("kept-client", 2, 1, 6);
     Require(listener >= 0 && client >= 0);
     for (const int option : {0x1, 0x400, 0x800}) Require(write(listener, option, 1) == 0);
+    Require(write(listener, 0x1001, 20000) == 0 && write(listener, 0x1002, 30000) == 0);
     Require(write(listener, 0x1003, 1234) == 0 && write(listener, 0x1004, 56) == 0);
     std::array<std::uint8_t, 16> address{16, 2, 0, 0, 127, 0, 0, 1};
     std::uint32_t size = address.size();
@@ -3316,6 +3317,7 @@ static void CheckKeptSocketOptions() {
     const int accepted = sceNetAccept(listener, nullptr, nullptr);
     Require(accepted >= 0);
     for (const int option : flags) Require(read(accepted, option) == (option == 0x1 || option == 0x400 || option == 0x800 ? option : 0));
+    Require(read(accepted, 0x1001) == 20000 && read(accepted, 0x1002) == 30000);
     Require(read(accepted, 0x1003) == 1234 && read(accepted, 0x1004) == 56 && read(client, 0x1003) == 2048 && read(client, 0x1) == 0);
     for (const int descriptor : {accepted, client, listener}) Require(sceNetSocketClose(descriptor) == 0);
 }
