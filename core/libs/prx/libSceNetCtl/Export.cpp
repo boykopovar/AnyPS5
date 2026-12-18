@@ -1601,8 +1601,7 @@ int APS5_VABI sceInetStatInit() {
     return sceNetCtlInit();
 }
 
-int APS5_VABI sceInetStatTerm() {
-    NotImplemented_nid_no_patch(__func__);
+void APS5_VABI sceInetStatTerm() {
 }
 
 int APS5_VABI sceNetConnSwitcherStop() {

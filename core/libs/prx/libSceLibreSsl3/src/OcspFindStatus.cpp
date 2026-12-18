@@ -256,7 +256,7 @@ extern "C" int APS5_VABI OCSP_resp_find_status_nid_postfix(LibreSslOcspBasicResp
         GuestFault_nid_no_patch(__func__);
     const auto* responses = guestTbs.responses;
     for (int index = 0; index < sk_num_nid_postfix(responses); ++index) {
-        const auto* single = static_cast<const LibreSslOcspSingleResponse*>(sk_value_nid_postfix(responses, index));
+        const auto* single = static_cast<const LibreSslOcspSingleResponse*>(sk_value_nid_disambig1_nid_postfix(responses, index));
         if (!single) throw std::invalid_argument("OCSP_resp_find_status: null single response");
         LibreSslOcspSingleResponse guestSingle{};
         if (!CopyGuestInPreservingErrno(guestSingle, single))

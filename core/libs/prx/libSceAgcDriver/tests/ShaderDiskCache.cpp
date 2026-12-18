@@ -156,7 +156,7 @@ void removeCacheDirectory(const std::filesystem::path& directory) {
 }
 
 bool sameBinding(const DescriptorBinding& left, const DescriptorBinding& right) {
-    return left.kind == right.kind && left.role == right.role && left.descriptorSet == right.descriptorSet && left.binding == right.binding && left.count == right.count && left.guestDescriptor == right.guestDescriptor && left.readOnly == right.readOnly && left.imageShape == right.imageShape && left.samplerDepthCompare == right.samplerDepthCompare && left.imageWritten == right.imageWritten && left.imageUintStorage == right.imageUintStorage && left.imageDepthCompare == right.imageDepthCompare && left.imageAtomic == right.imageAtomic && left.imageShapes == right.imageShapes && left.bufferAtomic == right.bufferAtomic && left.bufferWritten == right.bufferWritten && left.bufferRead == right.bufferRead && left.bufferExtent == right.bufferExtent && left.bufferReadBound == right.bufferReadBound && left.samplerUnnormalized == right.samplerUnnormalized && left.samplerIntegerBorder == right.samplerIntegerBorder && left.samplerCoordinatesIgnored == right.samplerCoordinatesIgnored && left.imageUnnormalized == right.imageUnnormalized && left.imageUnnormalizedBaseLevel == right.imageUnnormalizedBaseLevel && left.imageSamplers == right.imageSamplers;
+    return left.kind == right.kind && left.role == right.role && left.descriptorSet == right.descriptorSet && left.binding == right.binding && left.count == right.count && left.guestDescriptor == right.guestDescriptor && left.readOnly == right.readOnly && left.imageShape == right.imageShape && left.samplerDepthCompare == right.samplerDepthCompare && left.imageWritten == right.imageWritten && left.imageUintStorage == right.imageUintStorage && left.imageDepthCompare == right.imageDepthCompare && left.imageAtomic == right.imageAtomic && left.imageShapes == right.imageShapes && left.bufferAtomic == right.bufferAtomic && left.bufferWritten == right.bufferWritten && left.bufferRead == right.bufferRead && left.bufferExtent == right.bufferExtent && left.bufferReadBound == right.bufferReadBound && left.bufferReadExtent == right.bufferReadExtent && left.imageOverwrites == right.imageOverwrites && left.samplerUnnormalized == right.samplerUnnormalized && left.samplerIntegerBorder == right.samplerIntegerBorder && left.samplerCoordinatesIgnored == right.samplerCoordinatesIgnored && left.imageUnnormalized == right.imageUnnormalized && left.imageUnnormalizedBaseLevel == right.imageUnnormalizedBaseLevel && left.imageSamplers == right.imageSamplers;
 }
 
 bool sameBindings(const std::vector<DescriptorBinding>& left, const std::vector<DescriptorBinding>& right) {
@@ -266,6 +266,10 @@ DescriptorBinding sampleBinding(std::uint32_t seed) {
     binding.bufferRead = {true, false, false, true, true, false};
     binding.bufferExtent = {32, 0, 16, 4096, 8, 0};
     binding.bufferReadBound = {0, 0, 16, 0, 68, 0};
+    binding.bufferReadExtent = {0, 4, 8, 12, 16, 0};
+    auto& overwrite = binding.imageOverwrites.emplace_back();
+    overwrite.proved = true;
+    overwrite.axes[0].tile = 8;
     return binding;
 }
 
@@ -352,6 +356,8 @@ CompiledVariant sampleVariant() {
     buffer.descriptorFormatted = true;
     buffer.formattedReadMask = 5u;
     buffer.typedAlignment = 2u;
+    buffer.baseFormattedReads = true;
+    buffer.baseReadZeroMasks = {{2u, 0x00ff0000u}, {5u, 0xffffu}};
     info.info.buffers = {buffer, BufferResource{}};
     ImageResource image{};
     image.source = 5;
@@ -378,6 +384,7 @@ CompiledVariant sampleVariant() {
     image.dimensionQueryOnly = false;
     image.sampledOnly = false;
     image.foldTexelOffsetsOnly = true;
+    image.cubeTexelOffsetsOnly = true;
     image.remappedDepth1D = true;
     image.gathered = true;
     image.layerRowsCompatible = false;
@@ -1437,6 +1444,15 @@ void verifyLongHostPaths() {
     CompiledVariant loaded;
     require(ShaderDiskCache::Load(key, loaded), "a long-path persisted cache entry did not load");
     requireSameVariant(variant, loaded, "long-path load round trip");
+    const std::vector<std::byte> specializedKey{std::byte{0x6c}, std::byte{0x6f}, std::byte{0x6e}, std::byte{0x67}};
+    const std::vector<std::uint32_t> specializedWords{0x07230203u, 0x00010600u, 0u, 16u, 0u, 0x00020011u, 1u};
+    files.push_back(entries / EntryName(specializedKey));
+    ShaderDiskCache::StoreSpecialized(specializedKey, specializedWords);
+    ShaderDiskCache::Flush();
+    std::vector<std::uint32_t> specializedLoaded;
+    bool pending = true;
+    require(ShaderDiskCache::LoadSpecialized(specializedKey, specializedLoaded, &pending, specializedWords.size()) && !pending && specializedLoaded == specializedWords,
+            "a long-path specialized entry of the size its module needs did not load from disk");
     const auto packPath = directory / (std::wstring(75, L'p') + L".pack");
     files.push_back(packPath);
     require(WriteFileAtomically(packPath, packBytes({{key, EncodeEntry(key, variant)}})), "cannot publish the long-path cache pack");
