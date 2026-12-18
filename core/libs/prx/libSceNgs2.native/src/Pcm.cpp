@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <bit>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <stdexcept>
@@ -22,50 +23,44 @@ std::size_t Ngs2PcmSampleBytes(std::uint32_t waveformType) {
     }
 }
 
-static std::int16_t ReadI16Le(const std::uint8_t* p) {
+static std::uint16_t ReadLe16(const std::uint8_t* data) {
     if constexpr (std::endian::native == std::endian::little) {
-        std::int16_t value = 0;
-        std::memcpy(&value, p, sizeof(value));
+        std::uint16_t value = 0;
+        std::memcpy(&value, data, sizeof(value));
         return value;
     } else {
-        const auto raw = static_cast<std::uint16_t>(static_cast<std::uint16_t>(p[0]) | (static_cast<std::uint16_t>(p[1]) << 8));
-        return std::bit_cast<std::int16_t>(raw);
+        return static_cast<std::uint16_t>(data[0]) | (static_cast<std::uint16_t>(data[1]) << 8);
     }
 }
 
-static std::int32_t ReadI32Le(const std::uint8_t* p) {
+static std::uint32_t ReadLe24(const std::uint8_t* data) {
+    return static_cast<std::uint32_t>(data[0]) |
+           (static_cast<std::uint32_t>(data[1]) << 8) |
+           (static_cast<std::uint32_t>(data[2]) << 16);
+}
+
+static std::uint32_t ReadLe32(const std::uint8_t* data) {
     if constexpr (std::endian::native == std::endian::little) {
-        std::int32_t value = 0;
-        std::memcpy(&value, p, sizeof(value));
+        std::uint32_t value = 0;
+        std::memcpy(&value, data, sizeof(value));
         return value;
     } else {
-        const auto raw = static_cast<std::uint32_t>(p[0]) | (static_cast<std::uint32_t>(p[1]) << 8) |
-            (static_cast<std::uint32_t>(p[2]) << 16) | (static_cast<std::uint32_t>(p[3]) << 24);
-        return std::bit_cast<std::int32_t>(raw);
+        return static_cast<std::uint32_t>(data[0]) |
+               (static_cast<std::uint32_t>(data[1]) << 8) |
+               (static_cast<std::uint32_t>(data[2]) << 16) |
+               (static_cast<std::uint32_t>(data[3]) << 24);
     }
 }
 
-static float ReadF32Le(const std::uint8_t* p) {
+static std::uint64_t ReadLe64(const std::uint8_t* data) {
     if constexpr (std::endian::native == std::endian::little) {
-        float value = 0.0f;
-        std::memcpy(&value, p, sizeof(value));
+        std::uint64_t value = 0;
+        std::memcpy(&value, data, sizeof(value));
         return value;
     } else {
-        const auto raw = static_cast<std::uint32_t>(p[0]) | (static_cast<std::uint32_t>(p[1]) << 8) |
-            (static_cast<std::uint32_t>(p[2]) << 16) | (static_cast<std::uint32_t>(p[3]) << 24);
-        return std::bit_cast<float>(raw);
-    }
-}
-
-static double ReadF64Le(const std::uint8_t* p) {
-    if constexpr (std::endian::native == std::endian::little) {
-        double value = 0.0;
-        std::memcpy(&value, p, sizeof(value));
+        std::uint64_t value = 0;
+        for (std::size_t i = 0; i < 8; ++i) value |= static_cast<std::uint64_t>(data[i]) << (i * 8);
         return value;
-    } else {
-        std::uint64_t raw = 0;
-        for (std::size_t i = 0; i < 8; ++i) raw |= static_cast<std::uint64_t>(p[i]) << (i * 8);
-        return std::bit_cast<double>(raw);
     }
 }
 
@@ -150,17 +145,48 @@ static std::uint32_t ReadPcmU8StereoAvx2(const std::uint8_t* frames, float* d0, 
 }
 #endif
 
-void Ngs2ReadPcmFrames(std::uint32_t waveformType, std::uint32_t channels, const std::uint8_t* frames,
-                       float* dest, std::uint32_t stride, std::uint32_t count) {
+void Ngs2ReadPcmFrames(std::uint32_t waveformType, std::uint32_t channels, const std::uint8_t* frames, float* dest, std::uint32_t stride, std::uint32_t count) {
+    Ngs2PcmSampleBytes(waveformType);
     if (count == 0 || channels == 0) return;
     if (frames == nullptr) {
-        static_cast<void>(Ngs2PcmSampleBytes(waveformType));
-        for (std::uint32_t ch = 0; ch < channels; ++ch) {
-            std::fill_n(dest + static_cast<std::size_t>(ch) * stride, count, 0.0f);
+        for (std::uint32_t c = 0; c < channels; ++c) {
+            std::fill_n(dest + static_cast<std::size_t>(c) * stride, count, 0.0f);
         }
         return;
     }
     switch (waveformType) {
+        case SCE_NGS2_WAVEFORM_TYPE_PCM_U8: {
+            constexpr float scale = 1.0f / 128.0f;
+            if (channels == 1) {
+                std::uint32_t i = 0;
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+                if (count >= 8 && PcmCpuHasAvx2()) i = ReadPcmU8MonoAvx2(frames, dest, count);
+#endif
+                for (; i < count; ++i) {
+                    dest[i] = static_cast<float>(static_cast<int>(frames[i]) - 128) * scale;
+                }
+            } else if (channels == 2) {
+                float* __restrict__ out0 = dest;
+                float* __restrict__ out1 = dest + stride;
+                std::uint32_t i = 0;
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+                if (count >= 8 && PcmCpuHasAvx2()) i = ReadPcmU8StereoAvx2(frames, out0, out1, count);
+#endif
+                for (; i < count; ++i) {
+                    out0[i] = static_cast<float>(static_cast<int>(frames[i * 2]) - 128) * scale;
+                    out1[i] = static_cast<float>(static_cast<int>(frames[i * 2 + 1]) - 128) * scale;
+                }
+            } else {
+                for (std::uint32_t c = 0; c < channels; ++c) {
+                    float* __restrict__ out = dest + static_cast<std::size_t>(c) * stride;
+                    const std::uint8_t* p = frames + c;
+                    for (std::uint32_t i = 0; i < count; ++i) {
+                        out[i] = static_cast<float>(static_cast<int>(p[static_cast<std::size_t>(i) * channels]) - 128) * scale;
+                    }
+                }
+            }
+            return;
+        }
         case SCE_NGS2_WAVEFORM_TYPE_PCM_I16L: {
             constexpr float scale = 1.0f / 32768.0f;
             if (channels == 1) {
@@ -169,85 +195,28 @@ void Ngs2ReadPcmFrames(std::uint32_t waveformType, std::uint32_t channels, const
                 if (count >= 8 && PcmCpuHasAvx2()) i = ReadPcmI16MonoAvx2(frames, dest, count);
 #endif
                 for (; i < count; ++i) {
-                    dest[i] = static_cast<float>(ReadI16Le(frames + static_cast<std::size_t>(i) * 2)) * scale;
+                    const auto s = std::bit_cast<std::int16_t>(ReadLe16(frames + static_cast<std::size_t>(i) * 2));
+                    dest[i] = static_cast<float>(s) * scale;
                 }
             } else if (channels == 2) {
-                float* d0 = dest;
-                float* d1 = dest + stride;
+                float* __restrict__ out0 = dest;
+                float* __restrict__ out1 = dest + stride;
                 std::uint32_t i = 0;
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
-                if (count >= 8 && PcmCpuHasAvx2()) i = ReadPcmI16StereoAvx2(frames, d0, d1, count);
+                if (count >= 8 && PcmCpuHasAvx2()) i = ReadPcmI16StereoAvx2(frames, out0, out1, count);
 #endif
                 for (; i < count; ++i) {
-                    const auto* p = frames + static_cast<std::size_t>(i) * 4;
-                    d0[i] = static_cast<float>(ReadI16Le(p)) * scale;
-                    d1[i] = static_cast<float>(ReadI16Le(p + 2)) * scale;
+                    const auto* f = frames + static_cast<std::size_t>(i) * 4;
+                    out0[i] = static_cast<float>(std::bit_cast<std::int16_t>(ReadLe16(f))) * scale;
+                    out1[i] = static_cast<float>(std::bit_cast<std::int16_t>(ReadLe16(f + 2))) * scale;
                 }
             } else {
-                const std::size_t frameBytes = static_cast<std::size_t>(channels) * 2;
-                for (std::uint32_t i = 0; i < count; ++i) {
-                    const auto* p = frames + static_cast<std::size_t>(i) * frameBytes;
-                    for (std::uint32_t ch = 0; ch < channels; ++ch) {
-                        dest[static_cast<std::size_t>(ch) * stride + i] = static_cast<float>(ReadI16Le(p + static_cast<std::size_t>(ch) * 2)) * scale;
-                    }
-                }
-            }
-            return;
-        }
-        case SCE_NGS2_WAVEFORM_TYPE_PCM_F32L: {
-            if (channels == 1) {
-                if constexpr (std::endian::native == std::endian::little) {
-                    std::memcpy(dest, frames, static_cast<std::size_t>(count) * sizeof(float));
-                } else {
-                    for (std::uint32_t i = 0; i < count; ++i) dest[i] = ReadF32Le(frames + static_cast<std::size_t>(i) * 4);
-                }
-            } else if (channels == 2) {
-                float* d0 = dest;
-                float* d1 = dest + stride;
-                std::uint32_t i = 0;
-#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
-                if (count >= 8 && PcmCpuHasAvx2()) i = ReadPcmF32StereoAvx2(frames, d0, d1, count);
-#endif
-                for (; i < count; ++i) {
-                    const auto* p = frames + static_cast<std::size_t>(i) * 8;
-                    d0[i] = ReadF32Le(p);
-                    d1[i] = ReadF32Le(p + 4);
-                }
-            } else {
-                const std::size_t frameBytes = static_cast<std::size_t>(channels) * 4;
-                for (std::uint32_t i = 0; i < count; ++i) {
-                    const auto* p = frames + static_cast<std::size_t>(i) * frameBytes;
-                    for (std::uint32_t ch = 0; ch < channels; ++ch) {
-                        dest[static_cast<std::size_t>(ch) * stride + i] = ReadF32Le(p + static_cast<std::size_t>(ch) * 4);
-                    }
-                }
-            }
-            return;
-        }
-        case SCE_NGS2_WAVEFORM_TYPE_PCM_U8: {
-            constexpr float scale = 1.0f / 128.0f;
-            if (channels == 1) {
-                std::uint32_t i = 0;
-#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
-                if (count >= 8 && PcmCpuHasAvx2()) i = ReadPcmU8MonoAvx2(frames, dest, count);
-#endif
-                for (; i < count; ++i) dest[i] = static_cast<float>(static_cast<int>(frames[i]) - 128) * scale;
-            } else if (channels == 2) {
-                float* d0 = dest;
-                float* d1 = dest + stride;
-                std::uint32_t i = 0;
-#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
-                if (count >= 8 && PcmCpuHasAvx2()) i = ReadPcmU8StereoAvx2(frames, d0, d1, count);
-#endif
-                for (; i < count; ++i) {
-                    d0[i] = static_cast<float>(static_cast<int>(frames[static_cast<std::size_t>(i) * 2]) - 128) * scale;
-                    d1[i] = static_cast<float>(static_cast<int>(frames[static_cast<std::size_t>(i) * 2 + 1]) - 128) * scale;
-                }
-            } else {
-                for (std::uint32_t i = 0; i < count; ++i) {
-                    const auto* p = frames + static_cast<std::size_t>(i) * channels;
-                    for (std::uint32_t ch = 0; ch < channels; ++ch) {
-                        dest[static_cast<std::size_t>(ch) * stride + i] = static_cast<float>(static_cast<int>(p[ch]) - 128) * scale;
+                for (std::uint32_t c = 0; c < channels; ++c) {
+                    float* __restrict__ out = dest + static_cast<std::size_t>(c) * stride;
+                    const std::uint8_t* p = frames + static_cast<std::size_t>(c) * 2;
+                    for (std::uint32_t i = 0; i < count; ++i) {
+                        const auto s = std::bit_cast<std::int16_t>(ReadLe16(p + static_cast<std::size_t>(i) * channels * 2));
+                        out[i] = static_cast<float>(s) * scale;
                     }
                 }
             }
@@ -255,39 +224,66 @@ void Ngs2ReadPcmFrames(std::uint32_t waveformType, std::uint32_t channels, const
         }
         case SCE_NGS2_WAVEFORM_TYPE_PCM_I24L: {
             constexpr float scale = 1.0f / 8388608.0f;
-            const std::size_t frameBytes = static_cast<std::size_t>(channels) * 3;
-            for (std::uint32_t i = 0; i < count; ++i) {
-                const auto* p = frames + static_cast<std::size_t>(i) * frameBytes;
-                for (std::uint32_t ch = 0; ch < channels; ++ch) {
-                    const auto* s = p + static_cast<std::size_t>(ch) * 3;
-                    const auto u = static_cast<std::uint32_t>(s[0]) | (static_cast<std::uint32_t>(s[1]) << 8) | (static_cast<std::uint32_t>(s[2]) << 16);
-                    dest[static_cast<std::size_t>(ch) * stride + i] = static_cast<float>(static_cast<std::int32_t>(u ^ 0x800000u) - 0x800000) * scale;
+            for (std::uint32_t c = 0; c < channels; ++c) {
+                float* __restrict__ out = dest + static_cast<std::size_t>(c) * stride;
+                const std::uint8_t* p = frames + static_cast<std::size_t>(c) * 3;
+                for (std::uint32_t i = 0; i < count; ++i) {
+                    const std::uint32_t u = ReadLe24(p + static_cast<std::size_t>(i) * channels * 3);
+                    out[i] = static_cast<float>(static_cast<std::int32_t>(u ^ 0x800000u) - 0x800000) * scale;
                 }
             }
             return;
         }
         case SCE_NGS2_WAVEFORM_TYPE_PCM_I32L: {
             constexpr double scale = 1.0 / 2147483648.0;
-            const std::size_t frameBytes = static_cast<std::size_t>(channels) * 4;
-            for (std::uint32_t i = 0; i < count; ++i) {
-                const auto* p = frames + static_cast<std::size_t>(i) * frameBytes;
-                for (std::uint32_t ch = 0; ch < channels; ++ch) {
-                    dest[static_cast<std::size_t>(ch) * stride + i] = static_cast<float>(static_cast<double>(ReadI32Le(p + static_cast<std::size_t>(ch) * 4)) * scale);
+            for (std::uint32_t c = 0; c < channels; ++c) {
+                float* __restrict__ out = dest + static_cast<std::size_t>(c) * stride;
+                const std::uint8_t* p = frames + static_cast<std::size_t>(c) * 4;
+                for (std::uint32_t i = 0; i < count; ++i) {
+                    const auto s = std::bit_cast<std::int32_t>(ReadLe32(p + static_cast<std::size_t>(i) * channels * 4));
+                    out[i] = static_cast<float>(static_cast<double>(s) * scale);
+                }
+            }
+            return;
+        }
+        case SCE_NGS2_WAVEFORM_TYPE_PCM_F32L: {
+            if (channels == 1 && std::endian::native == std::endian::little) {
+                std::memcpy(dest, frames, static_cast<std::size_t>(count) * sizeof(float));
+                return;
+            }
+            if (channels == 2) {
+                float* __restrict__ out0 = dest;
+                float* __restrict__ out1 = dest + stride;
+                std::uint32_t i = 0;
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+                if (count >= 8 && PcmCpuHasAvx2()) i = ReadPcmF32StereoAvx2(frames, out0, out1, count);
+#endif
+                for (; i < count; ++i) {
+                    const auto* f = frames + static_cast<std::size_t>(i) * 8;
+                    out0[i] = std::bit_cast<float>(ReadLe32(f));
+                    out1[i] = std::bit_cast<float>(ReadLe32(f + 4));
+                }
+                return;
+            }
+            for (std::uint32_t c = 0; c < channels; ++c) {
+                float* __restrict__ out = dest + static_cast<std::size_t>(c) * stride;
+                const std::uint8_t* p = frames + static_cast<std::size_t>(c) * 4;
+                for (std::uint32_t i = 0; i < count; ++i) {
+                    out[i] = std::bit_cast<float>(ReadLe32(p + static_cast<std::size_t>(i) * channels * 4));
                 }
             }
             return;
         }
         case SCE_NGS2_WAVEFORM_TYPE_PCM_F64L: {
-            const std::size_t frameBytes = static_cast<std::size_t>(channels) * 8;
-            for (std::uint32_t i = 0; i < count; ++i) {
-                const auto* p = frames + static_cast<std::size_t>(i) * frameBytes;
-                for (std::uint32_t ch = 0; ch < channels; ++ch) {
-                    dest[static_cast<std::size_t>(ch) * stride + i] = static_cast<float>(ReadF64Le(p + static_cast<std::size_t>(ch) * 8));
+            for (std::uint32_t c = 0; c < channels; ++c) {
+                float* __restrict__ out = dest + static_cast<std::size_t>(c) * stride;
+                const std::uint8_t* p = frames + static_cast<std::size_t>(c) * 8;
+                for (std::uint32_t i = 0; i < count; ++i) {
+                    out[i] = static_cast<float>(std::bit_cast<double>(ReadLe64(p + static_cast<std::size_t>(i) * channels * 8)));
                 }
             }
             return;
         }
-        default:
-            throw std::runtime_error("NGS2: PCM sample conversion is not implemented");
+        default: throw std::runtime_error("NGS2: PCM sample conversion is not implemented");
     }
 }
