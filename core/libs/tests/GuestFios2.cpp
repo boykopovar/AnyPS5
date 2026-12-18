@@ -230,17 +230,20 @@ static bool ThrowsNotImplemented(const char* name, Call call) {
 static void CheckArchiveExportsThrow(const std::string& directory, const std::string& file) {
     SceFiosSize mountSize = 0;
     SceFiosFH archive = 0;
-    const std::int32_t completedBefore = g_completed;
     const SceFiosOpAttr attr = CountingAttr();
-    REQUIRE(ThrowsNotImplemented("sceFiosArchiveGetMountBufferSize", [&] { sceFiosArchiveGetMountBufferSize(&attr, file.c_str(), &mountSize); }));
-    REQUIRE(ThrowsNotImplemented("sceFiosArchiveGetMountBufferSizeSync", [&] { sceFiosArchiveGetMountBufferSizeSync(nullptr, file.c_str(), &mountSize); }));
-    REQUIRE(ThrowsNotImplemented("sceFiosArchiveMount", [&] { sceFiosArchiveMount(&attr, &archive, file.c_str(), directory.c_str(), nullptr, 0, nullptr); }));
-    REQUIRE(ThrowsNotImplemented("sceFiosArchiveMountSync", [&] { sceFiosArchiveMountSync(nullptr, &archive, file.c_str(), directory.c_str(), nullptr, 0, nullptr); }));
-    REQUIRE(ThrowsNotImplemented("sceFiosArchiveMountWithOrder", [&] { sceFiosArchiveMountWithOrder(&attr, &archive, file.c_str(), directory.c_str(), nullptr, 0, nullptr, 0); }));
-    REQUIRE(ThrowsNotImplemented("sceFiosArchiveMountWithOrderSync", [&] { sceFiosArchiveMountWithOrderSync(nullptr, &archive, file.c_str(), directory.c_str(), nullptr, 0, nullptr, 0); }));
-    REQUIRE(ThrowsNotImplemented("sceFiosArchiveUnmount", [&] { sceFiosArchiveUnmount(&attr, INT32_MAX); }));
-    REQUIRE(ThrowsNotImplemented("sceFiosArchiveUnmountSync", [&] { sceFiosArchiveUnmountSync(nullptr, INT32_MAX); }));
-    REQUIRE(mountSize == 0 && archive == 0 && g_completed == completedBefore);
+    const SceFiosOp sizeOp = sceFiosArchiveGetMountBufferSize(&attr, file.c_str(), &mountSize);
+    REQUIRE(sizeOp > 0 && sceFiosOpSyncWait(sizeOp) == SCE_FIOS_ERROR_BAD_ARCHIVE);
+    REQUIRE(sceFiosArchiveGetMountBufferSizeSync(nullptr, file.c_str(), &mountSize) == SCE_FIOS_ERROR_BAD_ARCHIVE);
+    const SceFiosOp mountOp = sceFiosArchiveMount(&attr, &archive, file.c_str(), directory.c_str(), nullptr, 0, nullptr);
+    REQUIRE(mountOp > 0 && sceFiosOpSyncWait(mountOp) == SCE_FIOS_ERROR_BAD_PTR);
+    REQUIRE(sceFiosArchiveMountSync(nullptr, &archive, file.c_str(), directory.c_str(), nullptr, 0, nullptr) == SCE_FIOS_ERROR_BAD_PTR);
+    const SceFiosOp orderOp = sceFiosArchiveMountWithOrder(&attr, &archive, file.c_str(), directory.c_str(), nullptr, 0, nullptr, 0);
+    REQUIRE(orderOp > 0 && sceFiosOpSyncWait(orderOp) == SCE_FIOS_ERROR_BAD_PTR);
+    REQUIRE(sceFiosArchiveMountWithOrderSync(nullptr, &archive, file.c_str(), directory.c_str(), nullptr, 0, nullptr, 0) == SCE_FIOS_ERROR_BAD_PTR);
+    const SceFiosOp unmountOp = sceFiosArchiveUnmount(&attr, INT32_MAX);
+    REQUIRE(unmountOp > 0 && sceFiosOpSyncWait(unmountOp) == SCE_FIOS_ERROR_BAD_FH);
+    REQUIRE(sceFiosArchiveUnmountSync(nullptr, INT32_MAX) == SCE_FIOS_ERROR_BAD_FH);
+    REQUIRE(mountSize == 0 && archive == 0);
     SceFiosOp ops[4]{};
     REQUIRE(sceFiosGetAllOps(ops, 4) == 0);
 }
@@ -496,6 +499,41 @@ static void CheckOperationLifecycle(const std::string& file) {
     REQUIRE(sceFiosOpWait(failed) == SCE_FIOS_ERROR_BAD_PATH);
     REQUIRE(sceFiosOpGetError(failed) == SCE_FIOS_ERROR_BAD_PATH);
     REQUIRE(sceFiosOpSyncWait(failed) == SCE_FIOS_ERROR_BAD_PATH);
+}
+
+static void CheckOpBuffer(const std::string& file) {
+    char initialBuffer[16]{};
+    char updatedBuffer[16]{};
+    REQUIRE(sceFiosOpSetBuffer(0, updatedBuffer) == SCE_FIOS_ERROR_BAD_OP);
+    REQUIRE(sceFiosOpSetBuffer(-1, updatedBuffer) == SCE_FIOS_ERROR_BAD_OP);
+    REQUIRE(sceFiosOpSetBuffer(0, nullptr) == SCE_FIOS_ERROR_BAD_OP);
+
+    sceFiosSuspend();
+    const SceFiosOp queued = sceFiosFileRead(nullptr, file.c_str(), initialBuffer, 4, 0);
+    REQUIRE(queued > 0);
+    REQUIRE(sceFiosOpGetBuffer(queued) == initialBuffer);
+    REQUIRE(sceFiosOpSetBuffer(queued, updatedBuffer) == SCE_FIOS_ERROR_BUSY);
+    REQUIRE(sceFiosOpSetBuffer(queued, nullptr) == SCE_FIOS_ERROR_BUSY);
+    REQUIRE(sceFiosOpGetBuffer(queued) == initialBuffer);
+    sceFiosResume();
+
+    REQUIRE(sceFiosOpWait(queued) == SCE_FIOS_OK);
+    REQUIRE(std::memcmp(initialBuffer, "0123", 4) == 0);
+    REQUIRE(sceFiosOpSetBuffer(queued, updatedBuffer) == SCE_FIOS_OK);
+    REQUIRE(sceFiosOpGetBuffer(queued) == updatedBuffer);
+    REQUIRE(sceFiosOpSetBuffer(queued, nullptr) == SCE_FIOS_OK);
+    REQUIRE(sceFiosOpGetBuffer(queued) == nullptr);
+    sceFiosOpDelete(queued);
+    REQUIRE(sceFiosOpSetBuffer(queued, updatedBuffer) == SCE_FIOS_ERROR_BAD_OP);
+    REQUIRE(sceFiosOpGetBuffer(queued) == nullptr);
+
+    const SceFiosOp sizeOp = sceFiosFileGetSize(nullptr, file.c_str());
+    REQUIRE(sizeOp > 0);
+    REQUIRE(sceFiosOpWait(sizeOp) == SCE_FIOS_OK);
+    REQUIRE(sceFiosOpGetBuffer(sizeOp) == nullptr);
+    REQUIRE(sceFiosOpSetBuffer(sizeOp, updatedBuffer) == SCE_FIOS_OK);
+    REQUIRE(sceFiosOpGetBuffer(sizeOp) == updatedBuffer);
+    sceFiosOpDelete(sizeOp);
 }
 
 static void CheckCallbacks(const std::string& file) {
@@ -2251,6 +2289,7 @@ int main(int argc, char** argv) {
     CheckQueries(directory.generic_string(), file);
     CheckPathCompare();
     CheckOperationLifecycle(file);
+    CheckOpBuffer(file);
     CheckOpWaitUntilDelegation(file);
     CheckCallbacks(file);
     CheckNestedCallbacks(file);
