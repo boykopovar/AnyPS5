@@ -1,5 +1,6 @@
 #include <atomic>
 #include <cstdint>
+#include <stdexcept>
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -37,29 +38,30 @@ std::uint64_t ReadTlsPair() {
     return raw;
 }
 
-void WriteTlsPair(std::uint32_t depth, std::uint32_t suspended) {
+bool WriteTlsPair(std::uint32_t depth, std::uint32_t suspended) {
     const DWORD slot = DepthSlot();
-    if (slot == TLS_OUT_OF_INDEXES) return;
+    if (slot == TLS_OUT_OF_INDEXES) return false;
     const DWORD lastError = GetLastError();
     const auto packed = static_cast<std::uintptr_t>((static_cast<std::uint64_t>(suspended) << 32u) | depth);
-    TlsSetValue(slot, reinterpret_cast<void*>(packed));
+    const BOOL ok = TlsSetValue(slot, reinterpret_cast<void*>(packed));
     SetLastError(lastError);
+    return ok != 0;
 }
 
 std::uint32_t GetThreadDepth() {
     return static_cast<std::uint32_t>(ReadTlsPair());
 }
 
-void SetThreadDepth(std::uint32_t depth) {
-    WriteTlsPair(depth, static_cast<std::uint32_t>(ReadTlsPair() >> 32u));
+bool SetThreadDepth(std::uint32_t depth) {
+    return WriteTlsPair(depth, static_cast<std::uint32_t>(ReadTlsPair() >> 32u));
 }
 
 std::uint32_t GetSuspendedDepth() {
     return static_cast<std::uint32_t>(ReadTlsPair() >> 32u);
 }
 
-void SetSuspendedDepth(std::uint32_t suspended) {
-    WriteTlsPair(static_cast<std::uint32_t>(ReadTlsPair()), suspended);
+bool SetSuspendedDepth(std::uint32_t suspended) {
+    return WriteTlsPair(static_cast<std::uint32_t>(ReadTlsPair()), suspended);
 }
 #else
 thread_local std::uint32_t threadDepth{0};
@@ -69,16 +71,18 @@ std::uint32_t GetThreadDepth() {
     return threadDepth;
 }
 
-void SetThreadDepth(std::uint32_t depth) {
+bool SetThreadDepth(std::uint32_t depth) {
     threadDepth = depth;
+    return true;
 }
 
 std::uint32_t GetSuspendedDepth() {
     return suspendedDepth;
 }
 
-void SetSuspendedDepth(std::uint32_t suspended) {
+bool SetSuspendedDepth(std::uint32_t suspended) {
     suspendedDepth = suspended;
+    return true;
 }
 #endif
 
@@ -89,7 +93,7 @@ void Leave() {
 void SuspendForShutdown() {
     const auto depth = GetThreadDepth();
     if (depth == 0) return;
-    SetSuspendedDepth(depth);
+    if (!SetSuspendedDepth(depth)) return;
     inside.fetch_sub(depth);
     inside.notify_all();
 }
@@ -97,7 +101,7 @@ void SuspendForShutdown() {
 void ResumeAfterShutdown() {
     const auto depth = GetSuspendedDepth();
     if (depth == 0) return;
-    SetSuspendedDepth(0);
+    if (!SetSuspendedDepth(0)) return;
     inside.fetch_add(depth);
 }
 
@@ -112,7 +116,8 @@ void Stop() {
 AudioOutCall::AudioOutCall() {
     static const bool registered = LibcTryRegisterShutdownWithWaitHooks_nid_no_patch(Stop, SuspendForShutdown, ResumeAfterShutdown);
     if (!registered) throw ProcessShutdown{};
-    SetThreadDepth(GetThreadDepth() + 1);
+    if (!SetThreadDepth(GetThreadDepth() + 1))
+        throw std::runtime_error("AudioOutCall: failed to record Windows TLS thread depth");
     inside.fetch_add(1);
     if (stopping.load() || LibcShutdownToken_nid_postfix().stop_requested()) {
         SetThreadDepth(GetThreadDepth() - 1);
