@@ -1,6 +1,7 @@
 #include "prx/libkernel/libkernel.hpp"
 #include "prx/libSceNet/libSceNet.hpp"
 #include "SceTypes.hpp"
+#include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include <algorithm>
 #include <array>
@@ -9,6 +10,8 @@
 #include <cstring>
 #include <limits>
 #include <source_location>
+#include <stdexcept>
+#include <string_view>
 
 static void Require(bool value, std::source_location location = std::source_location::current()) {
     if (value) return;
@@ -182,7 +185,31 @@ static void ExerciseGuestOutputs() {
     Require(sceKernelReleaseDirectMemory(physical, bytes) == 0);
 }
 
+static void ExerciseConfigAddIfaddr6() {
+    const NetIpv6Address loopback{{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}};
+    const NetIpv6Address expected = loopback;
+    const auto expectNotImplemented = [&](int interfaceId, const NetIpv6Address* address, std::uint8_t prefixLength) {
+        *sceNetErrnoLoc() = 1234;
+        const auto callsBefore = NotImplementedCalls_nid_no_patch();
+        bool threw = false;
+        try {
+            (void)sceNetConfigAddIfaddr6(interfaceId, address, prefixLength);
+        } catch (const std::runtime_error& error) {
+            threw = std::string_view(error.what()) == "sceNetConfigAddIfaddr6 not implemented";
+        }
+        Require(threw);
+        Require(NotImplementedCalls_nid_no_patch() == callsBefore + 1);
+        Require(*sceNetErrnoLoc() == 1234);
+    };
+    expectNotImplemented(0, &loopback, 128);
+    Require(std::memcmp(&loopback, &expected, sizeof(loopback)) == 0);
+    expectNotImplemented(-1, nullptr, 0);
+    expectNotImplemented(1, &loopback, 64);
+    expectNotImplemented(0, &loopback, 255);
+}
+
 int main() {
+    ExerciseConfigAddIfaddr6();
     for (const int type : {1, 2}) {
         const int descriptor = sceNetSocket("ipv6-only", 28, type, 0);
         if (descriptor < 0 && (*sceNetErrnoLoc() == 43 || *sceNetErrnoLoc() == 47)) return 77;
