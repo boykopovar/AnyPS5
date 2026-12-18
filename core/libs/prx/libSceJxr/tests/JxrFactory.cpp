@@ -11,6 +11,12 @@
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 namespace {
 
@@ -37,6 +43,21 @@ void RequireInvalidArgument(TAction action, const char* message) {
         return;
     }
     Require(false, message);
+}
+
+template<typename TFunction>
+TFunction Exported(const char* name, TFunction linked) {
+#ifdef _WIN32
+    (void)linked;
+    const HMODULE module = GetModuleHandleA("libSceJxr.prx");
+    Require(module != nullptr, "libSceJxr.prx module not loaded");
+    const auto resolved = reinterpret_cast<TFunction>(reinterpret_cast<void*>(GetProcAddress(module, name)));
+    Require(resolved != nullptr, name);
+    return resolved;
+#else
+    (void)name;
+    return linked;
+#endif
 }
 
 void* APS5_VABI Allocate(std::size_t size) {
@@ -132,7 +153,10 @@ void Codecs() {
     Require(factory->createCodec != nullptr, "CreateCodec slot");
     Require(factory->createFormatConverter != nullptr, "CreateFormatConverter slot");
     Require(factory->release != nullptr, "Release slot");
-    Require(reinterpret_cast<void*>(factory->release) == reinterpret_cast<void*>(&PKCreateCodecFactory_Release_nid_postfix), "Release slot target mismatch");
+    Require(reinterpret_cast<void*>(factory->release) ==
+                reinterpret_cast<void*>(Exported("PKCreateCodecFactory_Release_nid_postfix",
+                                                 &PKCreateCodecFactory_Release_nid_postfix)),
+            "Release slot target mismatch");
     Require(reinterpret_cast<void* const*>(factory)[3] == nullptr && reinterpret_cast<void* const*>(factory)[4] == reinterpret_cast<void*>(factory->release), "Release is not at offset 0x20 behind an empty slot");
 
     void* codec = reinterpret_cast<void*>(1);
