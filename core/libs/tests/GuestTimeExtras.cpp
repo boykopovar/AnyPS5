@@ -215,12 +215,12 @@ static void CheckGuardedGuestPointers() {
             SYSTEM_INFO info{};
             GetSystemInfo(&info);
             pageSize = info.dwPageSize ? static_cast<std::size_t>(info.dwPageSize) : 4096;
-            base = static_cast<unsigned char*>(VirtualAlloc(nullptr, pageSize * 3, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+            base = static_cast<unsigned char*>(VirtualAlloc(nullptr, pageSize * 4, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
             Require(base != nullptr, "allocate guarded pages");
 #else
             const long size = sysconf(_SC_PAGESIZE);
             pageSize = size > 0 ? static_cast<std::size_t>(size) : 4096;
-            void* mapped = mmap(nullptr, pageSize * 3, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            void* mapped = mmap(nullptr, pageSize * 4, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
             Require(mapped != MAP_FAILED, "allocate guarded pages");
             base = static_cast<unsigned char*>(mapped);
 #endif
@@ -229,11 +229,11 @@ static void CheckGuardedGuestPointers() {
         void Protect() {
 #ifdef _WIN32
             DWORD oldProtect = 0;
-            Require(VirtualProtect(base + pageSize, pageSize, PAGE_READONLY, &oldProtect) != 0, "protect read-only page");
-            Require(VirtualProtect(base + pageSize * 2, pageSize, PAGE_NOACCESS, &oldProtect) != 0, "protect guard page");
+            Require(VirtualProtect(base + pageSize * 2, pageSize, PAGE_READONLY, &oldProtect) != 0, "protect read-only page");
+            Require(VirtualProtect(base + pageSize * 3, pageSize, PAGE_NOACCESS, &oldProtect) != 0, "protect guard page");
 #else
-            Require(mprotect(base + pageSize, pageSize, PROT_READ) == 0, "protect read-only page");
-            Require(mprotect(base + pageSize * 2, pageSize, PROT_NONE) == 0, "protect guard page");
+            Require(mprotect(base + pageSize * 2, pageSize, PROT_READ) == 0, "protect read-only page");
+            Require(mprotect(base + pageSize * 3, pageSize, PROT_NONE) == 0, "protect guard page");
 #endif
         }
 
@@ -242,12 +242,14 @@ static void CheckGuardedGuestPointers() {
 #ifdef _WIN32
             VirtualFree(base, 0, MEM_RELEASE);
 #else
-            munmap(base, pageSize * 3);
+            munmap(base, pageSize * 4);
 #endif
         }
 
-        unsigned char* ReadOnly() const { return base + pageSize; }
-        unsigned char* Guard() const { return base + pageSize * 2; }
+        unsigned char* WritableStraddle() const { return base + pageSize - 8; }
+        unsigned char* ReadOnlyStraddle() const { return base + pageSize * 2 - 8; }
+        unsigned char* ReadOnly() const { return base + pageSize * 2; }
+        unsigned char* Guard() const { return base + pageSize * 3; }
     };
 
     GuardedPages pages;
@@ -255,6 +257,13 @@ static void CheckGuardedGuestPointers() {
     *roTm = GuestTm{};
     roTm->tm_mday = 1;
     roTm->tm_year = 70;
+    auto* roStraddleTm = reinterpret_cast<GuestTm*>(pages.ReadOnlyStraddle());
+    *roStraddleTm = GuestTm{};
+    roStraddleTm->tm_sec = 60;
+    roStraddleTm->tm_mday = 1;
+    roStraddleTm->tm_year = 70;
+    unsigned char timegmPrefixBefore[8]{};
+    std::memcpy(timegmPrefixBefore, pages.ReadOnlyStraddle(), sizeof(timegmPrefixBefore));
     pages.Protect();
 
     const std::int64_t epoch = 0;
@@ -324,6 +333,62 @@ static void CheckGuardedGuestPointers() {
     Require(throwsInvalid([&] { _ZNSt8__sce_v222_Xtime_diff_to_millis2EPK8timespecS2__nid_postfix(
         &validXtime, reinterpret_cast<const Xtime*>(pages.Guard())); }) && errno == 71,
         "_Xtime_diff_to_millis2 rejected guard now and preserved errno");
+
+    auto* rwStraddleTm = reinterpret_cast<GuestTm*>(pages.WritableStraddle());
+    std::memset(rwStraddleTm, 0xCC, sizeof(GuestTm));
+    Require(gmtime_r_nid_postfix(&epoch, rwStraddleTm) == rwStraddleTm && rwStraddleTm->tm_year == 70 && rwStraddleTm->tm_mday == 1 && rwStraddleTm->tm_isdst == 0,
+        "gmtime_r across two writable pages must succeed");
+    std::memset(rwStraddleTm, 0xCC, sizeof(GuestTm));
+    Require(localtime_r_nid_postfix(&epoch, rwStraddleTm) == rwStraddleTm && rwStraddleTm->tm_year == 70 && rwStraddleTm->tm_hour == 2 && rwStraddleTm->tm_gmtoff == 7200,
+        "localtime_r across two writable pages must succeed");
+    *rwStraddleTm = GuestTm{};
+    rwStraddleTm->tm_sec = 60;
+    rwStraddleTm->tm_mday = 1;
+    rwStraddleTm->tm_year = 70;
+    Require(timegm_nid_postfix(rwStraddleTm) == 60 && rwStraddleTm->tm_sec == 0 && rwStraddleTm->tm_min == 1,
+        "timegm across two writable pages must succeed");
+    auto* rwStraddleBuf = reinterpret_cast<char*>(pages.WritableStraddle());
+    std::memset(rwStraddleBuf, 'z', 32);
+    Require(ctime_r_nid_postfix(&epoch, rwStraddleBuf) == rwStraddleBuf && std::strcmp(rwStraddleBuf, "Thu Jan  1 02:00:00 1970\n") == 0,
+        "ctime_r across two writable pages must succeed");
+    auto* rwStraddleXtime = reinterpret_cast<Xtime*>(pages.WritableStraddle());
+    *rwStraddleXtime = Xtime{-1, -1};
+    Require(xtime_get_nid_postfix(rwStraddleXtime, 1) == 1 && rwStraddleXtime->sec > 0 && rwStraddleXtime->nsec >= 0 && rwStraddleXtime->nsec < 1000000000,
+        "xtime_get across two writable pages must succeed");
+
+    errno = 0;
+    Require(timegm_nid_postfix(roStraddleTm) == -1 && errno == EFAULT,
+        "timegm straddling writable into read-only page must fail with EFAULT");
+    Require(std::memcmp(pages.ReadOnlyStraddle(), timegmPrefixBefore, sizeof(timegmPrefixBefore)) == 0,
+        "timegm straddling writable into read-only page must leave writable prefix untouched");
+
+    unsigned char sentinel[8];
+    std::memset(sentinel, 0x5A, sizeof(sentinel));
+    std::memcpy(pages.ReadOnlyStraddle(), sentinel, sizeof(sentinel));
+
+    errno = 0;
+    Require(gmtime_r_nid_postfix(&epoch, roStraddleTm) == nullptr && errno == EFAULT,
+        "gmtime_r straddling writable into read-only page must fail with EFAULT");
+    Require(std::memcmp(pages.ReadOnlyStraddle(), sentinel, sizeof(sentinel)) == 0,
+        "gmtime_r straddling writable into read-only page must leave writable prefix untouched");
+
+    errno = 0;
+    Require(localtime_r_nid_postfix(&epoch, roStraddleTm) == nullptr && errno == EFAULT,
+        "localtime_r straddling writable into read-only page must fail with EFAULT");
+    Require(std::memcmp(pages.ReadOnlyStraddle(), sentinel, sizeof(sentinel)) == 0,
+        "localtime_r straddling writable into read-only page must leave writable prefix untouched");
+
+    errno = 0;
+    Require(ctime_r_nid_postfix(&epoch, reinterpret_cast<char*>(pages.ReadOnlyStraddle())) == nullptr && errno == EFAULT,
+        "ctime_r straddling writable into read-only page must fail with EFAULT");
+    Require(std::memcmp(pages.ReadOnlyStraddle(), sentinel, sizeof(sentinel)) == 0,
+        "ctime_r straddling writable into read-only page must leave writable prefix untouched");
+
+    errno = 71;
+    Require(xtime_get_nid_postfix(reinterpret_cast<Xtime*>(pages.ReadOnlyStraddle()), 1) == 0 && errno == 71,
+        "xtime_get straddling writable into read-only page must fail and preserve errno");
+    Require(std::memcmp(pages.ReadOnlyStraddle(), sentinel, sizeof(sentinel)) == 0,
+        "xtime_get straddling writable into read-only page must leave writable prefix untouched");
 }
 
 int main() {
