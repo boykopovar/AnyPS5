@@ -134,7 +134,6 @@ constexpr int NET_EADDRINUSE = 48;
 constexpr int NET_EADDRNOTAVAIL = 49;
 constexpr int NET_ENETUNREACH = 51;
 constexpr int NET_ECONNABORTED = 53;
-constexpr int NET_ENOBUFS = 55;
 constexpr int NET_EISCONN = 56;
 constexpr int NET_ENOTCONN = 57;
 constexpr int NET_EMSGSIZE = 40;
@@ -175,8 +174,6 @@ constexpr int NET_AF_INET6 = 28;
 constexpr int NET_SOCK_STREAM = 1;
 constexpr int NET_SOCK_DGRAM = 2;
 constexpr int NET_SOCK_RAW = 3;
-constexpr int NET_SOCKET_BUFFER_LIMIT = 524288;
-constexpr int NET_SOCKET_RESERVATION_LIMIT = 5592405;
 constexpr int NET_SOCK_DGRAM_P2P = 6;
 constexpr int NET_SOCK_STREAM_P2P = 10;
 constexpr int NET_EPOLL_CTL_ADD = 1;
@@ -203,6 +200,13 @@ constexpr std::uint32_t NET_TCP_TICKS_PER_SECOND = 1000;
 constexpr std::uint32_t NET_TCP_DEFAULT_KEEPIDLE = 7200;
 constexpr std::uint32_t NET_TCP_DEFAULT_KEEPINTVL = 75;
 constexpr std::uint32_t NET_TCP_DEFAULT_KEEPCNT = 8;
+constexpr int NET_SO_DEBUG = 0x1;
+constexpr int NET_SO_USELOOPBACK = 0x40;
+constexpr int NET_SO_TIMESTAMP = 0x400;
+constexpr int NET_SO_NOSIGPIPE = 0x800;
+constexpr int NET_SO_BINTIME = 0x2000;
+constexpr int NET_SO_SNDLOWAT = 0x1003;
+constexpr int NET_SO_RCVLOWAT = 0x1004;
 constexpr int NET_SO_SNDTIMEO = 0x1005;
 constexpr int NET_SO_RCVTIMEO = 0x1006;
 constexpr int NET_SO_ERROR = 0x1007;
@@ -231,6 +235,16 @@ constexpr int NET_MSG_WAITALL = 0x40;
 constexpr int NET_MSG_DONTWAIT = 0x80;
 constexpr int NET_MSG_NOSIGNAL = 0x20000;
 constexpr int NET_UIO_MAXIOV = 1024;
+
+bool KeptSocketOption(int option) {
+    switch (option) {
+        case NET_SO_DEBUG: case NET_SO_USELOOPBACK: case NET_SO_TIMESTAMP: case NET_SO_NOSIGPIPE: case NET_SO_BINTIME:
+        case NET_SO_SNDLOWAT: case NET_SO_RCVLOWAT: return true;
+        default: return false;
+    }
+}
+
+bool WriteOnlySocketOption(int option) { return option == 0x4000 || option == 0x8000; }
 
 bool RawProtocolEntry(int family, int protocol) {
     if (family == NET_AF_INET6) {
@@ -389,8 +403,6 @@ struct Sock {
     bool unboundReceiveStopped = false;
     bool oobInline = false;
     int reported_error = 0;
-    int snd_buffer = 0;
-    int rcv_buffer = 0;
     int onesbcast = 0;
     bool useCrypto = false;
     bool useSignature = false;
@@ -1664,8 +1676,6 @@ int APS5_VABI sceNetSocket(const char* name, int family, int type, int protocol)
     if (protocol == 0 && type == NET_SOCK_DGRAM) s.protocol = IPPROTO_UDP;
     if (protocol == 0 && type == NET_SOCK_RAW) s.protocol = IPPROTO_RAW;
     s.tcpMaximumSegment = family == NET_AF_INET6 ? NET_TCP_DEFAULT_MAXSEG6 : NET_TCP_DEFAULT_MAXSEG;
-    s.snd_buffer = type == NET_SOCK_STREAM ? 32768 : 9216;
-    s.rcv_buffer = type == NET_SOCK_STREAM ? 65536 : 42080;
     s.native = std::move(handle);
     s.name = std::move(guestName);
     g_socks[fd] = s;
@@ -1883,8 +1893,6 @@ int APS5_VABI sceNetAccept(int s, void* addr, uint32_t* addrlen) {
     connection.tcpKeepIdle = listener.tcpKeepIdle;
     connection.tcpKeepInterval = listener.tcpKeepInterval;
     connection.tcpKeepCount = listener.tcpKeepCount;
-    connection.snd_buffer = listener.snd_buffer;
-    connection.rcv_buffer = listener.rcv_buffer;
     connection.native = std::move(handle);
     bool inheritNonblock = false;
     {
@@ -1893,6 +1901,12 @@ int APS5_VABI sceNetAccept(int s, void* addr, uint32_t* addrlen) {
         connection.native->status = listener.native->status;
         connection.native->ipOptions.ipTimeToLive = listener.native->ipOptions.ipTimeToLive;
         connection.native->ipOptions.ipTypeOfService = listener.native->ipOptions.ipTypeOfService;
+        connection.native->ipOptions.keptFlags = listener.native->ipOptions.keptFlags;
+        connection.native->ipOptions.noSignal = listener.native->ipOptions.noSignal;
+        connection.native->ipOptions.sendBuffer = listener.native->ipOptions.sendBuffer;
+        connection.native->ipOptions.receiveBuffer = listener.native->ipOptions.receiveBuffer;
+        connection.native->ipOptions.sendLowWater = listener.native->ipOptions.sendLowWater;
+        connection.native->ipOptions.receiveLowWater = listener.native->ipOptions.receiveLowWater;
     }
 #ifdef _WIN32
     connection.native->receiveTimeout = listener.native->receiveTimeout.load();
@@ -1913,8 +1927,6 @@ int APS5_VABI sceNetAccept(int s, void* addr, uint32_t* addrlen) {
             connection.tcpKeepIdle = current->second.tcpKeepIdle;
             connection.tcpKeepInterval = current->second.tcpKeepInterval;
             connection.tcpKeepCount = current->second.tcpKeepCount;
-            connection.snd_buffer = current->second.snd_buffer;
-            connection.rcv_buffer = current->second.rcv_buffer;
         }
         g_socks.emplace(descriptor, connection);
     }
@@ -2811,6 +2823,13 @@ int APS5_VABI sceNetSetsockopt(int s, int level, int optname, const void* optval
         const int error = set_kernel_timeout(s, optname, optval, optlen);
         return error == 0 ? 0 : fail(error);
     }
+    if (KeptSocketOption(optname) || WriteOnlySocketOption(optname)) {
+        if (!optval) return fail(NET_EINVAL);
+        std::lock_guard statusLock(socket.native->statusMutex);
+        const int error = GuestSocketSetSocketLevelOption_nid_no_patch(static_cast<std::uintptr_t>(socket.native->value), &socket.native->ipOptions,
+            socket.family, socket.type, optname, optval, optlen);
+        return error == 0 ? 0 : fail(error);
+    }
     optname = timeout_option(optname);
     if (!optval || optlen < sizeof(int)) return fail(NET_EINVAL);
     if (optname == NET_SO_LINGER) {
@@ -2855,10 +2874,13 @@ int APS5_VABI sceNetSetsockopt(int s, int level, int optname, const void* optval
     } else if (optname == NET_SO_RCVTIMEO || optname == NET_SO_SNDTIMEO) {
         if (value < 0) return fail(NET_EINVAL);
         if (set_native_timeout(socket.native->value, optname, value) != 0) return fail(native_error());
-    } else if (optname == NET_SO_DONTROUTE || optname == NET_SO_BROADCAST || optname == NET_SO_SNDBUF || optname == NET_SO_RCVBUF) {
-        if ((optname == NET_SO_SNDBUF || optname == NET_SO_RCVBUF) && value < 1) return fail(NET_EINVAL);
-        if ((optname == NET_SO_SNDBUF || optname == NET_SO_RCVBUF) && value > NET_SOCKET_RESERVATION_LIMIT) return fail(NET_ENOBUFS);
-        const int native_option = optname == NET_SO_DONTROUTE ? SO_DONTROUTE : optname == NET_SO_BROADCAST ? SO_BROADCAST : optname == NET_SO_SNDBUF ? SO_SNDBUF : SO_RCVBUF;
+    } else if (optname == NET_SO_SNDBUF || optname == NET_SO_RCVBUF) {
+        std::lock_guard statusLock(socket.native->statusMutex);
+        const int error = GuestSocketSetSocketLevelOption_nid_no_patch(static_cast<std::uintptr_t>(socket.native->value), &socket.native->ipOptions,
+            socket.family, socket.type, optname, &value, sizeof(value));
+        if (error != 0) return fail(error);
+    } else if (optname == NET_SO_DONTROUTE || optname == NET_SO_BROADCAST) {
+        const int native_option = optname == NET_SO_DONTROUTE ? SO_DONTROUTE : SO_BROADCAST;
         if (::setsockopt(socket.native->value, SOL_SOCKET, native_option, reinterpret_cast<const char*>(&value), sizeof(value)) != 0)
             return fail(native_error());
     } else if (optname == NET_SO_KEEPALIVE) {
@@ -2880,14 +2902,19 @@ int APS5_VABI sceNetSetsockopt(int s, int level, int optname, const void* optval
         if (optname == NET_SO_RCVTIMEO) it->second.native->receiveTimeout = value;
         if (optname == NET_SO_SNDTIMEO) it->second.native->sendTimeout = value;
         if (optname == NET_SO_SCE_CONNECTTIMEO) it->second.native->connectTimeout = value;
-        if (optname == NET_SO_SNDBUF) it->second.snd_buffer = std::min(value, NET_SOCKET_BUFFER_LIMIT);
-        if (optname == NET_SO_RCVBUF) it->second.rcv_buffer = std::min(value, NET_SOCKET_BUFFER_LIMIT);
         if (optname == NET_SO_ONESBCAST) it->second.onesbcast = value;
         if (optname == NET_SO_USECRYPTO) it->second.useCrypto = value != 0;
         if (optname == NET_SO_USESIGNATURE) it->second.useSignature = value != 0;
         if (optname == NET_SO_KEEPALIVE) it->second.keepalive = value != 0 ? NET_SO_KEEPALIVE : 0;
     }
     return 0;
+}
+
+static int stored_buffer_size(const Sock& socket, int option, int& value) {
+    std::uint32_t size = sizeof(value);
+    std::lock_guard statusLock(socket.native->statusMutex);
+    return GuestSocketGetSocketLevelOption_nid_no_patch(static_cast<std::uintptr_t>(socket.native->value), &socket.native->ipOptions,
+        socket.family, socket.type, option, &value, &size);
 }
 
 int APS5_VABI sceNetGetsockopt(int s, int level, int optname, void* optval, uint32_t* optlen) {
@@ -2996,6 +3023,19 @@ int APS5_VABI sceNetGetsockopt(int s, int level, int optname, void* optval, uint
             !GuestCopyOut_nid_no_patch(optlen, &length, sizeof(length))) return fail(NET_EFAULT);
         return 0;
     }
+    if (level == NET_SOL_SOCKET && KeptSocketOption(optname)) {
+        std::uint32_t length = 0;
+        if (!GuestCopyIn_nid_no_patch(&length, optlen, sizeof(length)) ||
+            !GuestCopyOut_nid_no_patch(optlen, &length, sizeof(length))) return fail(NET_EFAULT);
+        int error = 0;
+        {
+            std::lock_guard statusLock(socket.native->statusMutex);
+            error = GuestSocketGetSocketLevelOption_nid_no_patch(static_cast<std::uintptr_t>(socket.native->value), &socket.native->ipOptions,
+                socket.family, socket.type, optname, optval, &length);
+        }
+        if (error != 0) return fail(error);
+        return GuestCopyOut_nid_no_patch(optlen, &length, sizeof(length)) ? 0 : fail(NET_EFAULT);
+    }
     if (level == NET_SOL_SOCKET && optname == NET_SO_KEEPALIVE) {
         int enabled = socket.keepalive;
         if (socket.type == NET_SOCK_STREAM) {
@@ -3082,15 +3122,9 @@ int APS5_VABI sceNetGetsockopt(int s, int level, int optname, void* optval, uint
             break;
         }
         case NET_SO_SNDBUF:
-        case NET_SO_RCVBUF: {
-            const bool send = optname == NET_SO_SNDBUF;
-            value = send ? socket.snd_buffer : socket.rcv_buffer;
-            if (value != 0) break;
-            NativeLength size = sizeof(value);
-            if (::getsockopt(socket.native->value, SOL_SOCKET, send ? SO_SNDBUF : SO_RCVBUF, reinterpret_cast<char*>(&value), &size) != 0)
-                return fail(native_error());
+        case NET_SO_RCVBUF:
+            if (const int error = stored_buffer_size(socket, optname, value)) return fail(error);
             break;
-        }
         default: return fail(NET_EOPNOTSUPP);
     }
     length = std::min(length, static_cast<std::uint32_t>(sizeof(value)));
@@ -3207,16 +3241,20 @@ struct SockInfoSource {
     int snd_buffer;
 };
 
+static int describe_sock_info_source(const Sock& socket, int type, SockInfoSource& source) {
+    source = {socket.native, socket.native->value, socket.family, type, socket.native->nonblock, 0, 0};
+    if (const int error = stored_buffer_size(socket, NET_SO_RCVBUF, source.rcv_buffer)) return error;
+    return stored_buffer_size(socket, NET_SO_SNDBUF, source.snd_buffer);
+}
+
 static bool find_sock_info_source(int s, SockInfoSource& source) {
+    Sock socket;
     {
         std::lock_guard lk(g_mutex);
         const auto it = g_socks.find(s);
-        if (it != g_socks.end()) {
-            const Sock& socket = it->second;
-            source = {socket.native, socket.native->value, socket.family, socket.guestType, socket.native->nonblock, socket.rcv_buffer, socket.snd_buffer};
-            return true;
-        }
+        if (it != g_socks.end()) socket = it->second;
     }
+    if (socket.native) return describe_sock_info_source(socket, socket.guestType, source) == 0;
     KernelSocketPoll::Description kernel;
     if (!KernelDescribeSocket_nid_no_patch(s, &kernel)) return false;
     source = {kernel.owner, static_cast<NativeSocket>(kernel.native), kernel.family, kernel.type, kernel.nonblocking, 0, 0};
@@ -3453,11 +3491,10 @@ int APS5_VABI sceNetShowNetstat(void) {
             const bool connected = ::getpeername(socket.native->value, reinterpret_cast<sockaddr*>(&remote), &length) == 0;
             if (!connected) remote = {};
             local.ss_family = remote.ss_family = socket.family == NET_AF_INET6 ? AF_INET6 : AF_INET;
-            const SockInfoSource source{socket.native, socket.native->value, socket.family, socket.type, socket.native->nonblock, socket.rcv_buffer, socket.snd_buffer};
-            std::int32_t send = 0;
-            std::int32_t receive = 0;
-            if (sock_buffer_size(source, true, send) != 0) send = 0;
-            if (sock_buffer_size(source, false, receive) != 0) receive = 0;
+            int send = 0;
+            int receive = 0;
+            if (stored_buffer_size(socket, NET_SO_SNDBUF, send) != 0) send = 0;
+            if (stored_buffer_size(socket, NET_SO_RCVBUF, receive) != 0) receive = 0;
             const char* kind = type == NET_SOCK_STREAM ? "tcp" : type == NET_SOCK_DGRAM ? "udp" : "raw";
             const char* state = type != NET_SOCK_STREAM ? "OPENED" : socket.listening ? "LISTEN" : connected ? "ESTABLISHED" : "CLOSED";
             std::printf("ID: %4d (%5s,  0) *....-%c %s pid=0x%08x %s\n", id, kind, socket.native->nonblock ? '*' : '.', state, static_cast<unsigned>(pid), socket.name.c_str());
