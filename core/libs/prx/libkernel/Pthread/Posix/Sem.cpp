@@ -127,47 +127,50 @@ static int WaitFor(PosixSemaphore* semaphore, const KernelUseconds* usec) {
     if (TryAcquire(semaphore)) return 0;
     const std::optional<std::uint64_t> deadline = usec ? std::optional<std::uint64_t>(TimedWait::DeadlineNanos(*usec)) : std::nullopt;
     std::unique_lock lock(semaphore->lock);
-    struct WaiterRegistration {
+    struct WaiterGuard {
         PosixSemaphore* semaphore;
-        bool registered;
-        void* cleanupMark;
-        CleanupHandler cleanup{};
+        bool registered = false;
 
-        static void APS5_VABI RetireWaiter(void* argument) {
-            auto* self = static_cast<WaiterRegistration*>(argument);
-            if (self->registered) {
-                self->semaphore->state.fetch_sub(SEM_WAITER_UNIT, std::memory_order_acq_rel);
-                self->registered = false;
+        explicit WaiterGuard(PosixSemaphore* sem) : semaphore(sem) {
+            Register();
+        }
+
+        void Register() {
+            if (!registered) {
+                semaphore->state.fetch_add(SEM_WAITER_UNIT, std::memory_order_acq_rel);
+                registered = true;
             }
         }
 
-        explicit WaiterRegistration(PosixSemaphore* sem)
-            : semaphore(sem), registered(true), cleanupMark(ThreadCancel::CleanupMark()) {
-            semaphore->state.fetch_add(SEM_WAITER_UNIT, std::memory_order_acq_rel);
-            __pthread_cleanup_push_imp_nid_postfix(RetireWaiter, this, &cleanup);
-        }
-
-        ~WaiterRegistration() {
+        void Retire() {
             if (registered) {
                 semaphore->state.fetch_sub(SEM_WAITER_UNIT, std::memory_order_acq_rel);
                 registered = false;
             }
-            ThreadCancel::CleanupRestore(cleanupMark);
         }
 
-        WaiterRegistration(const WaiterRegistration&) = delete;
-        WaiterRegistration& operator=(const WaiterRegistration&) = delete;
+        ~WaiterGuard() {
+            Retire();
+        }
+
+        WaiterGuard(const WaiterGuard&) = delete;
+        WaiterGuard& operator=(const WaiterGuard&) = delete;
     } guard(semaphore);
-    const auto ready = [&] { return (semaphore->state.load(std::memory_order_acquire) & SEM_COUNT_MASK) != 0; };
     for (;;) {
         if (TryAcquire(semaphore)) return 0;
-        if (deadline) {
-            if (!ThreadCancel::WaitUntil(semaphore->available, lock, *deadline, ready)) {
-                if (TryAcquire(semaphore)) return 0;
-                return Fail(PosixThread::GUEST_ETIMEDOUT);
-            }
-        } else {
-            ThreadCancel::WaitUntil(semaphore->available, lock, std::nullopt, ready);
+        const bool signaled = ThreadCancel::Wait(semaphore->available, lock, deadline);
+        if (ThreadCancel::Requested()) {
+            guard.Retire();
+            semaphore->available.NotifyOne();
+            lock.unlock();
+            ThreadCancel::Check();
+            lock.lock();
+            guard.Register();
+            continue;
+        }
+        if (!signaled) {
+            if (TryAcquire(semaphore)) return 0;
+            return Fail(PosixThread::GUEST_ETIMEDOUT);
         }
     }
 }

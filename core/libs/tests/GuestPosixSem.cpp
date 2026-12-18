@@ -1,4 +1,5 @@
 #include "prx/libkernel/include/Api.hpp"
+#include "prx/libkernel/Pthread/include/Cancel.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "SceTypes.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
@@ -242,6 +243,63 @@ int main(int argc, char** argv) {
     CheckRetire();
     CheckBlockingRetire();
     CheckMultiThreadContentions();
+    {
+        struct CancelWaitArg {
+            std::uintptr_t* sem;
+            bool timed;
+            std::atomic<bool> started{false};
+            std::atomic<bool> acquired{false};
+        };
+        const auto waitEntry = +[](void* raw) -> void* APS5_VABI {
+            auto& arg = *static_cast<CancelWaitArg*>(raw);
+            arg.started.store(true, std::memory_order_release);
+            const int rc = arg.timed
+                ? sem_reltimedwait_np_nid_postfix(arg.sem, 10000000)
+                : sem_wait_nid_postfix(arg.sem);
+            Require(rc == 0, "uncanceled semaphore waiter must acquire");
+            arg.acquired.store(true, std::memory_order_release);
+            return raw;
+        };
+        for (const bool timed : {false, true}) {
+            std::uintptr_t cancelSem = 0;
+            Require(sem_init_nid_postfix(&cancelSem, 0, 0) == 0, "cancel test semaphore must initialize");
+            CancelWaitArg waiter{&cancelSem, timed};
+            Pthread thread = nullptr;
+            Require(scePthreadCreate(&thread, nullptr, waitEntry, &waiter, nullptr) == 0, "create canceled waiter");
+            while (!waiter.started.load(std::memory_order_acquire)) std::this_thread::yield();
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            Require(scePthreadCancel(thread) == 0, "cancel blocked waiter");
+            void* joined = nullptr;
+            Require(scePthreadJoin(thread, &joined) == 0 && joined == GUEST_CANCELED, "blocked waiter must exit canceled");
+            Require(!waiter.acquired.load(std::memory_order_acquire), "canceled waiter must not claim a token");
+            int val = -1;
+            Require(sem_getvalue_nid_postfix(&cancelSem, &val) == 0 && val == 0, "canceled wait must leave count zero");
+            Require(sem_post_nid_postfix(&cancelSem) == 0, "post after canceled waiter must succeed");
+            Require(sem_trywait_nid_postfix(&cancelSem) == 0, "trywait after canceled waiter must consume token");
+            Require(sem_destroy_nid_postfix(&cancelSem) == 0, "destroy after canceled waiter must succeed");
+        }
+        for (int round = 0; round < 32; ++round) {
+            std::uintptr_t raceSem = 0;
+            Require(sem_init_nid_postfix(&raceSem, 0, 0) == 0, "cancel-destroy race semaphore must initialize");
+            CancelWaitArg first{&raceSem, (round & 1) != 0};
+            CancelWaitArg second{&raceSem, (round & 1) != 0};
+            Pthread t1 = nullptr;
+            Pthread t2 = nullptr;
+            Require(scePthreadCreate(&t1, nullptr, waitEntry, &first, nullptr) == 0, "create first race waiter");
+            Require(scePthreadCreate(&t2, nullptr, waitEntry, &second, nullptr) == 0, "create second race waiter");
+            while (!first.started.load(std::memory_order_acquire) || !second.started.load(std::memory_order_acquire)) {
+                std::this_thread::yield();
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            Require(scePthreadCancel(t1) == 0, "cancel first race waiter");
+            Require(sem_post_nid_postfix(&raceSem) == 0, "post to race semaphore");
+            void* j2 = nullptr;
+            Require(scePthreadJoin(t2, &j2) == 0 && j2 == &second, "join surviving race waiter");
+            Require(sem_destroy_nid_postfix(&raceSem) == 0, "destroy immediately after survivor wakes");
+            void* j1 = nullptr;
+            Require(scePthreadJoin(t1, &j1) == 0 && j1 == GUEST_CANCELED, "join canceled race waiter");
+        }
+    }
 
     Require(sem_init_nid_postfix(&sem, 0, 1) == 0, "renamed semaphore must initialize");
     Require(sem_setname_nid_postfix(&sem, "semaphore") == 0, "first setname must succeed");
