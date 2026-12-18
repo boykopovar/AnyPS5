@@ -1,6 +1,7 @@
 #pragma once
 
 #include "SceTypes.hpp"
+#include "prx/libSceNKWebKit/include/ScaleTransformOperationAbi.hpp"
 
 #include <cstddef>
 
@@ -1434,7 +1435,7 @@ int APS5_VABI _ZN7WebCore11DisplayList14DrawTiledImageC1ERNS_5ImageERKNS_9FloatR
 int APS5_VABI _ZNK7WebCore8Document28hasEvaluatedUserAgentScriptsEv();
 int APS5_VABI libSceNKWebKitLegacyUnknown_in63SKRkPMY_nid_no_patch();
 int APS5_VABI _ZN7WebCore22CSSAnimationController16resumeAnimationsEv();
-int APS5_VABI _ZNK7WebCore23ScaleTransformOperation10isIdentityEv();
+bool APS5_VABI _ZNK7WebCore23ScaleTransformOperation10isIdentityEv(const WebCore::ScaleTransformOperation* self);
 int APS5_VABI _ZN7WebCore22CSSAnimationController28suspendAnimationsForDocumentEPNS_8DocumentE();
 int APS5_VABI libSceNKWebKitLegacyUnknown_iuvmKbSJPMo_nid_no_patch();
 int APS5_VABI _ZN7WebCore9FrameView29setAutoSizeFixedMinimumHeightEi();
