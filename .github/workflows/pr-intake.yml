@@ -48,15 +48,13 @@ jobs:
               return;
             }
             let isMaintainer = false;
-            if (isReopen || isReadyForReview) {
-              try {
-                const { data: access } = await github.rest.repos.getCollaboratorPermissionLevel({
-                  owner, repo, username: context.payload.sender.login
-                });
-                isMaintainer = ['admin', 'maintain', 'write'].includes(access.role_name ?? access.permission);
-              } catch (error) {
-                core.warning(`Could not check the permission of ${context.payload.sender.login}: ${error.message}`);
-              }
+            try {
+              const { data: access } = await github.rest.repos.getCollaboratorPermissionLevel({
+                owner, repo, username: context.payload.sender.login
+              });
+              isMaintainer = ['admin', 'maintain', 'write'].includes(access.role_name ?? access.permission);
+            } catch (error) {
+              core.warning(`Could not check the permission of ${context.payload.sender.login}: ${error.message}`);
             }
             const assoc = pr.author_association || '';
             const isBot = assoc === 'BOT' || context.payload.sender.login.endsWith('[bot]');

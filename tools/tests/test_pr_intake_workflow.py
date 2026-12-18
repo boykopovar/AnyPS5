@@ -129,6 +129,12 @@ EXEMPTION_SCENARIOS = [
      "sender_login": "dependabot[bot]", "label_removed": True, "closed": False, "warned": False},
     {"name": "ready_for_review by maintainer", "action": "ready_for_review", "permission": "write", "merged": 25, "others": 15,
      "label_removed": True, "closed": False, "warned": False},
+    {"name": "opened by a maintainer (write permission)", "action": "opened", "permission": "write", "merged": 0, "others": 3,
+     "label_removed": True, "closed": False, "warned": False},
+    {"name": "opened over the open PR limit as a maintainer is exempt", "action": "opened", "permission": "write", "merged": 0, "others": 5,
+     "label_removed": True, "closed": False, "warned": False},
+    {"name": "opened over the WIP cap as a maintainer is exempt", "action": "opened", "permission": "write", "merged": 30, "others": 15,
+     "label_removed": True, "closed": False, "warned": False},
 ]
 
 LABEL_EDGE_SCENARIOS = [
