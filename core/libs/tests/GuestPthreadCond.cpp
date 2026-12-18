@@ -6,7 +6,9 @@
 #include "SceTypes.hpp"
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <source_location>
+#include <stdexcept>
 
 namespace {
 
@@ -18,6 +20,16 @@ void Require(bool value, const std::source_location location = std::source_locat
         std::fflush(stderr);
         std::abort();
     }
+}
+
+template <typename Call>
+bool Faults(Call call) {
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        return std::strstr(error.what(), "faults on") != nullptr;
+    }
+    return false;
 }
 
 struct WaiterContext {
@@ -99,11 +111,11 @@ int main() {
     PthreadCondattr attr = nullptr;
     const KernelTimespec abstime{100, 0};
 
-    Require(pthread_cond_init_nid_postfix(nullptr, nullptr) == POSIX_EINVAL);
-    Require(pthread_cond_init_nid_postfix(nullptr, &attr) == POSIX_EINVAL);
-    Require(pthread_cond_destroy_nid_postfix(nullptr) == POSIX_EINVAL);
-    Require(pthread_cond_signal_nid_postfix(nullptr) == POSIX_EINVAL);
-    Require(pthread_cond_broadcast_nid_postfix(nullptr) == POSIX_EINVAL);
+    Require(Faults([&] { pthread_cond_init_nid_postfix(nullptr, nullptr); }));
+    Require(Faults([&] { pthread_cond_init_nid_postfix(nullptr, &attr); }));
+    Require(Faults([&] { pthread_cond_destroy_nid_postfix(nullptr); }));
+    Require(Faults([&] { pthread_cond_signal_nid_postfix(nullptr); }));
+    Require(Faults([&] { pthread_cond_broadcast_nid_postfix(nullptr); }));
     Require(pthread_cond_wait_nid_postfix(nullptr, &mutex) == POSIX_EINVAL);
     Require(pthread_cond_wait_nid_postfix(&cond, nullptr) == POSIX_EINVAL);
     Require(pthread_cond_wait_nid_postfix(nullptr, nullptr) == POSIX_EINVAL);
