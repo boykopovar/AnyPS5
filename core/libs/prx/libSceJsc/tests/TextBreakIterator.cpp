@@ -7,6 +7,18 @@
 #include <cstring>
 #include <stdexcept>
 #include <string>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 using Jsc::WtfAbi::AtomString;
 using Jsc::WtfAbi::StringImpl;
@@ -134,6 +146,88 @@ void TestEmptyAndNullStrings() {
     ubrk_close(ubrk16);
 }
 
+void TestLongLatin1ChunkingAndBounds() {
+    std::string longText;
+    longText.reserve(300);
+    for (int i = 0; i < 50; ++i) {
+        longText += "hello ";
+    }
+    Require(longText.size() == 300);
+
+    AtomString nullLocale{nullptr};
+    TextBreakIterator iterator{};
+    _ZN3WTF17TextBreakIteratorC1ENS_10StringViewENS0_4ModeERKNS_10AtomStringE(
+        &iterator, View8(longText.c_str()), TextBreakIteratorMode::Line, &nullLocale);
+    Require(iterator.backing.iterator != nullptr);
+
+    auto* ubrk = static_cast<UBreakIterator*>(iterator.backing.iterator);
+    Require(ubrk_first(ubrk) == 0);
+    int32_t expected = 6;
+    while (expected <= 300) {
+        Require(ubrk_next(ubrk) == expected);
+        expected += 6;
+    }
+    Require(ubrk_next(ubrk) == UBRK_DONE);
+
+    Require(ubrk_first(ubrk) == 0);
+    Require(ubrk_following(ubrk, 301) == UBRK_DONE);
+    Require(ubrk_following(ubrk, 300) == UBRK_DONE);
+    Require(ubrk_following(ubrk, -5) == 0);
+    Require(ubrk_preceding(ubrk, 301) == 300);
+    Require(ubrk_preceding(ubrk, 300) == 294);
+    Require(ubrk_preceding(ubrk, -5) == UBRK_DONE);
+    Require(ubrk_isBoundary(ubrk, 300) == 1);
+    Require(ubrk_isBoundary(ubrk, 301) == 0);
+    Require(ubrk_isBoundary(ubrk, -5) == 0);
+    ubrk_close(ubrk);
+
+    std::string nonAscii(300, '\xE9');
+    TextBreakIterator caret{};
+    _ZN3WTF17TextBreakIteratorC2ENS_10StringViewENS0_4ModeERKNS_10AtomStringE(
+        &caret, StringView{nonAscii.data(), static_cast<unsigned>(nonAscii.size()), true},
+        TextBreakIteratorMode::Caret, &nullLocale);
+    auto* caretUbrk = static_cast<UBreakIterator*>(caret.backing.iterator);
+    Require(ubrk_first(caretUbrk) == 0);
+    Require(ubrk_following(caretUbrk, 305) == UBRK_DONE);
+    Require(ubrk_preceding(caretUbrk, 305) == 300);
+    Require(ubrk_preceding(caretUbrk, 300) == 299);
+    Require(ubrk_preceding(caretUbrk, -1) == UBRK_DONE);
+    ubrk_close(caretUbrk);
+}
+
+void TestReadOnlySelfPreservesLocaleRef() {
+#ifdef _WIN32
+    SYSTEM_INFO info{};
+    GetSystemInfo(&info);
+    void* page = VirtualAlloc(nullptr, info.dwPageSize, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    Require(page != nullptr);
+    std::memset(page, 0, info.dwPageSize);
+    DWORD oldProtect = 0;
+    Require(VirtualProtect(page, info.dwPageSize, PAGE_READONLY, &oldProtect) != 0);
+#else
+    const long pageSize = sysconf(_SC_PAGESIZE);
+    Require(pageSize > 0);
+    void* page = mmap(nullptr, static_cast<std::size_t>(pageSize), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    Require(page != MAP_FAILED);
+    Require(mprotect(page, static_cast<std::size_t>(pageSize), PROT_READ) == 0);
+#endif
+
+    StringImpl localeImpl = Make8("en-US", 4u);
+    AtomString locale{&localeImpl};
+    auto* readOnlySelf = static_cast<TextBreakIterator*>(page);
+    Require(Throws<std::invalid_argument>([&]() {
+        _ZN3WTF17TextBreakIteratorC1ENS_10StringViewENS0_4ModeERKNS_10AtomStringE(
+            readOnlySelf, View8("abc"), TextBreakIteratorMode::Line, &locale);
+    }));
+    Require(localeImpl.refCount == 4u);
+
+#ifdef _WIN32
+    VirtualFree(page, 0, MEM_RELEASE);
+#else
+    munmap(page, static_cast<std::size_t>(pageSize));
+#endif
+}
+
 void TestErrorPaths() {
     AtomString nullLocale{nullptr};
     TextBreakIterator iterator{};
@@ -168,6 +262,8 @@ int main() {
     TestLineMode8BitAndLocaleRef();
     TestCaretAndDeleteModes16Bit();
     TestEmptyAndNullStrings();
+    TestLongLatin1ChunkingAndBounds();
+    TestReadOnlySelfPreservesLocaleRef();
     TestErrorPaths();
     return 0;
 }

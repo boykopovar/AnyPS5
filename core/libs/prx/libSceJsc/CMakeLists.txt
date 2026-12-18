@@ -429,7 +429,166 @@ if(BUILD_TESTING)
     endif()
 endif()
 
-target_sources(libSceJsc PRIVATE src/TextBreakIterator.cpp)
+set(JSC_BRKITR_DATA_DIR ${CMAKE_SOURCE_DIR}/3rdparty/icu/icu4j/main/core/src/main/resources/com/ibm/icu/impl/data/icudata/brkitr)
+set(JSC_BRKITR_DATA_FILES
+    char.brk
+    de.res
+    el.res
+    en.res
+    en_US.res
+    en_US_POSIX.res
+    es.res
+    fr.res
+    it.res
+    ja.res
+    ko.res
+    line.brk
+    line_cj.brk
+    line_loose.brk
+    line_loose_cj.brk
+    line_loose_phrase_cj.brk
+    line_normal.brk
+    line_normal_cj.brk
+    line_normal_phrase_cj.brk
+    line_phrase_cj.brk
+    pt.res
+    res_index.res
+    root.res
+    ru.res
+    zh.res
+    zh_Hant.res)
+list(SORT JSC_BRKITR_DATA_FILES COMPARE STRING ORDER ASCENDING)
+list(LENGTH JSC_BRKITR_DATA_FILES JSC_BRKITR_DATA_COUNT)
+set(JSC_BRKITR_DATA_DECLARATIONS "")
+set(JSC_BRKITR_DATA_ENTRIES "")
+foreach(JSC_BRKITR_DATA_FILE IN LISTS JSC_BRKITR_DATA_FILES)
+    string(MAKE_C_IDENTIFIER ${JSC_BRKITR_DATA_FILE} JSC_BRKITR_DATA_NAME)
+    set(JSC_BRKITR_DATA_INPUT ${JSC_BRKITR_DATA_DIR}/${JSC_BRKITR_DATA_FILE})
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${JSC_BRKITR_DATA_INPUT})
+    file(READ ${JSC_BRKITR_DATA_INPUT} JSC_BRKITR_DATA_HEX HEX)
+    string(REGEX REPLACE "([0-9a-f][0-9a-f])" "0x\\1," JSC_BRKITR_DATA_BYTES "${JSC_BRKITR_DATA_HEX}")
+    string(APPEND JSC_BRKITR_DATA_DECLARATIONS
+        "alignas(16) constexpr unsigned char ${JSC_BRKITR_DATA_NAME}[]{${JSC_BRKITR_DATA_BYTES}};\n")
+    string(APPEND JSC_BRKITR_DATA_ENTRIES
+        "    {\"brkitr/${JSC_BRKITR_DATA_FILE}\", ${JSC_BRKITR_DATA_NAME}, sizeof(${JSC_BRKITR_DATA_NAME})},\n")
+endforeach()
+set(JSC_BRKITR_DATA_SOURCE ${CMAKE_CURRENT_BINARY_DIR}/JscBreakIteratorData.cpp)
+file(CONFIGURE OUTPUT "${JSC_BRKITR_DATA_SOURCE}" CONTENT
+"#include <rbbidata.h>
+#include <udataswp.h>
+#include <unicode/udata.h>
+#include <unicode/utypes.h>
+#include <uresdata.h>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+namespace {
+
+@JSC_BRKITR_DATA_DECLARATIONS@
+struct RawEntry {
+    const char* suffix;
+    const std::uint8_t* data;
+    std::size_t size;
+};
+
+constexpr RawEntry RawEntries[@JSC_BRKITR_DATA_COUNT@]{
+@JSC_BRKITR_DATA_ENTRIES@};
+
+struct Entry {
+    const char* name;
+    const void* data;
+};
+
+struct CommonData {
+    std::uint16_t headerSize;
+    std::uint8_t magic1;
+    std::uint8_t magic2;
+    UDataInfo info;
+    char padding[8];
+    std::uint32_t count;
+    std::uint32_t reserved;
+    Entry entries[@JSC_BRKITR_DATA_COUNT@];
+};
+
+static_assert(offsetof(CommonData, count) == 32);
+static_assert(offsetof(CommonData, entries) == 40);
+
+struct SwappedStorage {
+    std::vector<std::unique_ptr<std::uint64_t[]>> buffers;
+    std::vector<std::string> names;
+    alignas(16) CommonData package{};
+};
+
+const CommonData* InitBreakIteratorData() {
+    static std::once_flag once;
+    static SwappedStorage storage;
+    static bool ok = false;
+    std::call_once(once, [] {
+        storage.package.headerSize = 32;
+        storage.package.magic1 = 0xda;
+        storage.package.magic2 = 0x27;
+        storage.package.info = {
+            sizeof(UDataInfo), 0, U_IS_BIG_ENDIAN, U_CHARSET_FAMILY, sizeof(char16_t), 0,
+            {0x54, 0x6f, 0x43, 0x50}, {1, 0, 0, 0}, {}};
+        storage.package.count = @JSC_BRKITR_DATA_COUNT@;
+        storage.package.reserved = 0;
+        storage.buffers.reserve(@JSC_BRKITR_DATA_COUNT@);
+        storage.names.reserve(@JSC_BRKITR_DATA_COUNT@);
+
+        UErrorCode swapperStatus = U_ZERO_ERROR;
+        std::unique_ptr<UDataSwapper, decltype(&udata_closeSwapper)> swapper(
+            U_IS_BIG_ENDIAN
+                ? nullptr
+                : udata_openSwapper(true, U_ASCII_FAMILY, U_IS_BIG_ENDIAN, U_CHARSET_FAMILY, &swapperStatus),
+            udata_closeSwapper);
+        if (!U_IS_BIG_ENDIAN && (!swapper || U_FAILURE(swapperStatus))) return;
+
+        for (std::size_t i = 0; i < @JSC_BRKITR_DATA_COUNT@; ++i) {
+            const RawEntry& raw = RawEntries[i];
+            storage.names.emplace_back(std::string(U_ICUDATA_NAME) + \"/\" + raw.suffix);
+            storage.package.entries[i].name = storage.names.back().c_str();
+            if (U_IS_BIG_ENDIAN) {
+                storage.package.entries[i].data = raw.data;
+                continue;
+            }
+            const std::size_t words = (raw.size + sizeof(std::uint64_t) - 1) / sizeof(std::uint64_t);
+            auto buf = std::make_unique<std::uint64_t[]>(words ? words : 1);
+            UErrorCode itemStatus = U_ZERO_ERROR;
+            const auto length = static_cast<std::int32_t>(raw.size);
+            const std::string_view suffix(raw.suffix);
+            if (suffix.ends_with(\".res\")) {
+                ures_swap(swapper.get(), raw.data, length, buf.get(), &itemStatus);
+            } else {
+                ubrk_swap(swapper.get(), raw.data, length, buf.get(), &itemStatus);
+            }
+            if (U_FAILURE(itemStatus)) return;
+            storage.package.entries[i].data = buf.get();
+            storage.buffers.push_back(std::move(buf));
+        }
+        ok = true;
+    });
+    return ok ? &storage.package : nullptr;
+}
+
+}
+
+namespace Jsc {
+
+const void* BreakIteratorCommonData() {
+    return InitBreakIteratorData();
+}
+
+}
+" @ONLY)
+
+target_sources(libSceJsc PRIVATE src/TextBreakIterator.cpp ${JSC_BRKITR_DATA_SOURCE})
 if(BUILD_TESTING)
     add_test_executable(jsc_text_break_iterator_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/TextBreakIterator.cpp)
     target_include_directories(jsc_text_break_iterator_tests PRIVATE ${LIBS_INCLUDE_DIR})

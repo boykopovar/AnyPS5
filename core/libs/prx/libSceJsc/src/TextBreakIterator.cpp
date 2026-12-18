@@ -51,17 +51,27 @@
 #include "prx/libc/include/General.hpp"
 
 #include <unicode/ubrk.h>
+#include <unicode/udata.h>
 #include <unicode/ustring.h>
 #include <unicode/utext.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <vector>
+
+namespace Jsc {
+
+const void* BreakIteratorCommonData();
+
+}
 
 namespace {
 
@@ -157,13 +167,27 @@ std::int64_t UTextLatin1NativeLength(UText* uText) {
 
 UBool UTextLatin1Access(UText* uText, std::int64_t index, UBool forward) {
     const std::int64_t length = uText->a;
+    if (index < 0) {
+        index = 0;
+    } else if (index > length) {
+        index = length;
+    }
+
     if (forward) {
         if (index < uText->chunkNativeLimit && index >= uText->chunkNativeStart) {
             uText->chunkOffset = static_cast<std::int32_t>(index - uText->chunkNativeStart);
             return 1;
         }
-        if (index >= length && uText->chunkNativeLimit == length) {
-            uText->chunkOffset = static_cast<std::int32_t>(index - uText->chunkNativeStart);
+        if (index == length) {
+            if (uText->chunkNativeLimit == length) {
+                uText->chunkOffset = uText->chunkLength;
+            } else {
+                uText->chunkNativeStart = length;
+                uText->chunkNativeLimit = length;
+                uText->chunkLength = 0;
+                uText->chunkOffset = 0;
+                uText->nativeIndexingLimit = 0;
+            }
             return 0;
         }
     } else {
@@ -171,8 +195,16 @@ UBool UTextLatin1Access(UText* uText, std::int64_t index, UBool forward) {
             uText->chunkOffset = static_cast<std::int32_t>(index - uText->chunkNativeStart);
             return 1;
         }
-        if (!index && !uText->chunkNativeStart) {
-            uText->chunkOffset = 0;
+        if (!index) {
+            if (!uText->chunkNativeStart) {
+                uText->chunkOffset = 0;
+            } else {
+                uText->chunkNativeStart = 0;
+                uText->chunkNativeLimit = 0;
+                uText->chunkLength = 0;
+                uText->chunkOffset = 0;
+                uText->nativeIndexingLimit = 0;
+            }
             return 0;
         }
     }
@@ -180,14 +212,11 @@ UBool UTextLatin1Access(UText* uText, std::int64_t index, UBool forward) {
     const auto capacity = static_cast<std::int64_t>(UTextWithBufferInlineCapacity);
     if (forward) {
         uText->chunkNativeStart = index;
-        uText->chunkNativeLimit = uText->chunkNativeStart + capacity;
-        if (uText->chunkNativeLimit > length) uText->chunkNativeLimit = length;
+        uText->chunkNativeLimit = std::min(length, uText->chunkNativeStart + capacity);
         uText->chunkOffset = 0;
     } else {
         uText->chunkNativeLimit = index;
-        if (uText->chunkNativeLimit > length) uText->chunkNativeLimit = length;
-        uText->chunkNativeStart = uText->chunkNativeLimit - capacity;
-        if (uText->chunkNativeStart < 0) uText->chunkNativeStart = 0;
+        uText->chunkNativeStart = std::max<std::int64_t>(0, uText->chunkNativeLimit - capacity);
         uText->chunkOffset = static_cast<std::int32_t>(index - uText->chunkNativeStart);
     }
 
@@ -309,15 +338,61 @@ UBreakIteratorType BreakTypeForMode(TextBreakIteratorMode mode) {
     throw std::invalid_argument("WTF::TextBreakIterator: invalid Mode");
 }
 
-void RetainLocaleImpl(StringImpl* implPtr, const StringImpl& impl) {
-    if (!implPtr || (impl.refCount & 1u)) return;
-    const unsigned nextRefCount = impl.refCount + 2u;
-    const int savedErrno = errno;
-    const bool writable = GuestWritable_nid_no_patch(&implPtr->refCount, sizeof(implPtr->refCount));
-    const bool ok = writable && GuestCopyOut_nid_no_patch(&implPtr->refCount, &nextRefCount, sizeof(nextRefCount));
-    errno = savedErrno;
-    if (!ok) throw std::invalid_argument("WTF::TextBreakIterator: unwritable locale StringImpl");
+void EnsureBreakIteratorData() {
+    static std::once_flag once;
+    static UErrorCode initStatus = U_ZERO_ERROR;
+    std::call_once(once, [] {
+        const void* data = Jsc::BreakIteratorCommonData();
+        if (!data) {
+            initStatus = U_INTERNAL_PROGRAM_ERROR;
+            return;
+        }
+        udata_setCommonData(data, &initStatus);
+    });
+    if (U_FAILURE(initStatus)) {
+        throw std::runtime_error("WTF::TextBreakIterator: udata_setCommonData failed");
+    }
 }
+
+class LocaleRefGuard {
+public:
+    LocaleRefGuard() = default;
+    LocaleRefGuard(const LocaleRefGuard&) = delete;
+    LocaleRefGuard& operator=(const LocaleRefGuard&) = delete;
+
+    ~LocaleRefGuard() {
+        if (!implPtr_) return;
+        unsigned currentRefCount = 0;
+        const int savedErrno = errno;
+        const bool readOk = GuestCopyIn_nid_no_patch(&currentRefCount, &implPtr_->refCount, sizeof(currentRefCount));
+        if (readOk && !(currentRefCount & 1u) && currentRefCount >= 2u) {
+            const unsigned nextRefCount = currentRefCount - 2u;
+            const bool writable = GuestWritable_nid_no_patch(&implPtr_->refCount, sizeof(implPtr_->refCount));
+            if (writable) {
+                (void)GuestCopyOut_nid_no_patch(&implPtr_->refCount, &nextRefCount, sizeof(nextRefCount));
+            }
+        }
+        errno = savedErrno;
+    }
+
+    void Retain(StringImpl* implPtr, const StringImpl& impl) {
+        if (!implPtr || (impl.refCount & 1u)) return;
+        const unsigned nextRefCount = impl.refCount + 2u;
+        const int savedErrno = errno;
+        const bool writable = GuestWritable_nid_no_patch(&implPtr->refCount, sizeof(implPtr->refCount));
+        const bool ok = writable && GuestCopyOut_nid_no_patch(&implPtr->refCount, &nextRefCount, sizeof(nextRefCount));
+        errno = savedErrno;
+        if (!ok) throw std::invalid_argument("WTF::TextBreakIterator: unwritable locale StringImpl");
+        implPtr_ = implPtr;
+    }
+
+    void ReleaseOwnership() {
+        implPtr_ = nullptr;
+    }
+
+private:
+    StringImpl* implPtr_ = nullptr;
+};
 
 }
 
@@ -356,12 +431,15 @@ void APS5_VABI _ZN3WTF17TextBreakIteratorC1ENS_10StringViewENS0_4ModeERKNS_10Ato
     }
     const std::string localeUtf8 = ReadLocaleUtf8(localeCopy.impl, localeImpl);
 
+    EnsureBreakIteratorData();
+
     UErrorCode status = U_ZERO_ERROR;
     const UChar* initialText = string.is8Bit ? nullptr : static_cast<const UChar*>(string.characters);
     const std::int32_t initialLength = string.is8Bit ? 0 : static_cast<std::int32_t>(string.length);
-    UBreakIterator* iterator = ubrk_open(type, localeUtf8.c_str(), initialText, initialLength, &status);
-    if (!iterator || U_FAILURE(status)) {
-        if (iterator) ubrk_close(iterator);
+    std::unique_ptr<UBreakIterator, decltype(&ubrk_close)> iteratorGuard(
+        ubrk_open(type, localeUtf8.c_str(), initialText, initialLength, &status),
+        ubrk_close);
+    if (!iteratorGuard || U_FAILURE(status)) {
         throw std::runtime_error("WTF::TextBreakIterator: ubrk_open failed");
     }
 
@@ -372,31 +450,25 @@ void APS5_VABI _ZN3WTF17TextBreakIteratorC1ENS_10StringViewENS0_4ModeERKNS_10Ato
         textLocal.text.pExtra = textLocal.buffer;
 
         UErrorCode utextStatus = U_ZERO_ERROR;
-        UText* text = OpenLatin1UTextProvider(&textLocal, static_cast<const std::uint8_t*>(string.characters), string.length, &utextStatus);
-        if (!text || U_FAILURE(utextStatus)) {
-            if (text) utext_close(text);
-            ubrk_close(iterator);
+        std::unique_ptr<UText, decltype(&utext_close)> textGuard(
+            OpenLatin1UTextProvider(&textLocal, static_cast<const std::uint8_t*>(string.characters), string.length, &utextStatus),
+            utext_close);
+        if (!textGuard || U_FAILURE(utextStatus)) {
             throw std::runtime_error("WTF::TextBreakIterator: openLatin1UTextProvider failed");
         }
 
         UErrorCode setStatus = U_ZERO_ERROR;
-        ubrk_setUText(iterator, text, &setStatus);
-        utext_close(text);
+        ubrk_setUText(iteratorGuard.get(), textGuard.get(), &setStatus);
         if (U_FAILURE(setStatus)) {
-            ubrk_close(iterator);
             throw std::runtime_error("WTF::TextBreakIterator: ubrk_setUText failed");
         }
     }
 
-    try {
-        RetainLocaleImpl(localeCopy.impl, localeImpl);
-    } catch (...) {
-        ubrk_close(iterator);
-        throw;
-    }
+    LocaleRefGuard localeGuard;
+    localeGuard.Retain(localeCopy.impl, localeImpl);
 
     TextBreakIterator result{};
-    result.backing.iterator = iterator;
+    result.backing.iterator = iteratorGuard.get();
     result.backing.index = 0;
     result.mode = mode;
     result.locale = localeCopy;
@@ -405,9 +477,11 @@ void APS5_VABI _ZN3WTF17TextBreakIteratorC1ENS_10StringViewENS0_4ModeERKNS_10Ato
     const bool outOk = GuestCopyOut_nid_no_patch(self, &result, sizeof(result));
     errno = outErrno;
     if (!outOk) {
-        ubrk_close(iterator);
         throw std::invalid_argument("WTF::TextBreakIterator: failed to write self");
     }
+
+    localeGuard.ReleaseOwnership();
+    (void)iteratorGuard.release();
 }
 
 void APS5_VABI _ZN3WTF17TextBreakIteratorC2ENS_10StringViewENS0_4ModeERKNS_10AtomStringE(

@@ -189,6 +189,7 @@ target_sources(icu_common PRIVATE
     ${ICU_SOURCE_DIR}/common/servslkf.cpp
     ${ICU_SOURCE_DIR}/common/sharedobject.cpp
     ${ICU_SOURCE_DIR}/common/stringtriebuilder.cpp
+    ${ICU_SOURCE_DIR}/common/ubrk.cpp
     ${ICU_SOURCE_DIR}/common/ucharstriebuilder.cpp
     ${ICU_SOURCE_DIR}/common/uchriter.cpp
     ${ICU_SOURCE_DIR}/common/ucurr.cpp
