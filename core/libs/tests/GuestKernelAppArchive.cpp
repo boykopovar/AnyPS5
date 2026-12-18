@@ -1218,6 +1218,29 @@ void MappingExecutableHandleWindows(const std::filesystem::path& root) {
     Check(_close(fd) == 0);
     Check(DeleteFileW(path.c_str()) != 0);
 }
+
+void MappingAppendHandleWindows(const std::filesystem::path& root) {
+    const auto path = root / "append-handle.bin";
+    const auto expected = AppArchiveFixture::Pattern(MapPage);
+    {
+        std::ofstream file(path, std::ios::binary);
+        file.write(expected.data(), static_cast<std::streamsize>(expected.size()));
+        Check(static_cast<bool>(file));
+    }
+    SetDacl(path, L"D:P(A;;FA;;;WD)");
+    constexpr DWORD share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+    const HANDLE handle = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_EXECUTE | FILE_APPEND_DATA, share, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    Check(handle != INVALID_HANDLE_VALUE);
+    const int fd = _open_osfhandle(reinterpret_cast<intptr_t>(handle), _O_RDWR | _O_APPEND | _O_BINARY);
+    Check(fd >= 0);
+    Check((WindowsHandleAccess_nid_no_patch(handle, fd, "MappingAppendHandleWindows") & (FILE_EXECUTE | FILE_WRITE_DATA | FILE_APPEND_DATA)) == (FILE_EXECUTE | FILE_APPEND_DATA));
+    const auto mapping = TryMapping(fd, MapPage, 5, 1, 0);
+    Check(mapping.address != MapFailed && mapping.error == 0);
+    Check(std::memcmp(mapping.address, expected.data(), MapPage) == 0);
+    Check(munmap_nid_postfix(mapping.address, MapPage) == 0);
+    Check(_close(fd) == 0);
+    Check(DeleteFileW(path.c_str()) != 0);
+}
 #endif
 
 void MappingConcurrent() {
@@ -1254,6 +1277,7 @@ void Mappings(const std::filesystem::path& root) {
     MappingProtections();
 #ifdef _WIN32
     MappingExecutableHandleWindows(root);
+    MappingAppendHandleWindows(root);
     MappingBackingWithoutExecuteWindows(root);
 #endif
 #if defined(__linux__) || defined(_WIN32)
