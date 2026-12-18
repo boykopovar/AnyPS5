@@ -102,6 +102,50 @@ class RunReportSummaryTests(unittest.TestCase):
         self.assertNotIn("fixture::function_5", summary)
         self.assertNotIn("fixture: instruction_5", summary)
 
+    def test_compute_compile_defects_are_reported_with_their_programs(self):
+        report = self.report("stop-none.json")
+        self.assertNotIn("DEFECT", render(report))
+        programs = [f"{index:016x}" for index in range(7)]
+        report["shaders"]["computeCompileDefects"] = {"severity": "DEFECT", "count": 12, "programs": programs, "unlisted": 3}
+        summary = render(report)
+        self.assertIn("DEFECT: 12 compute pipeline compiles after startup across 7 listed programs", summary)
+        self.assertIn("  - program 0000000000000004", summary)
+        self.assertNotIn("program 0000000000000005", summary)
+        self.assertIn("  - 2 more programs in the full report", summary)
+        self.assertIn("  - 3 compiles of programs beyond the list", summary)
+        report["shaders"]["computeCompileDefects"] = {"severity": "DEFECT", "count": 1, "programs": ["\x1b[31m"], "unlisted": 0}
+        summary = render(report)
+        self.assertIn("DEFECT: 1 compute pipeline compile after startup across 1 listed program", summary)
+        self.assertNotIn("\x1b", summary)
+        self.assertNotIn("beyond the list", summary)
+        report["shaders"]["computeCompileDefects"] = {"count": 1, "programs": "0000000000000001"}
+        with self.assertRaises(ValueError):
+            render(report)
+
+    def test_graphics_compile_defects_are_reported_with_their_programs(self):
+        report = self.report("stop-none.json")
+        self.assertNotIn("graphics compile", render(report))
+        programs = {"pr": ["000000000000000a"], "fs": [f"{index:016x}" for index in range(4)],
+                    "whole": ["00000000000000ff", "00000000000000fe"]}
+        report["shaders"]["graphicsCompileDefects"] = {"severity": "DEFECT", "count": 9, "programs": programs, "unlisted": 2}
+        summary = render(report)
+        self.assertIn("DEFECT: 9 graphics compiles after the first draw across 7 listed programs", summary)
+        self.assertIn("  - pr program 000000000000000a", summary)
+        self.assertIn("  - fs program 0000000000000003", summary)
+        self.assertNotIn("whole program 00000000000000ff", summary)
+        self.assertIn("  - 2 more programs in the full report", summary)
+        self.assertIn("  - 2 compiles beyond the lists", summary)
+        report["shaders"]["graphicsCompileDefects"] = {"severity": "DEFECT", "count": 1,
+                                                       "programs": {"pr": [], "fs": ["\x1b[31m"], "whole": []}, "unlisted": 0}
+        summary = render(report)
+        self.assertIn("DEFECT: 1 graphics compile after the first draw across 1 listed program", summary)
+        self.assertNotIn("\x1b", summary)
+        self.assertNotIn("beyond the lists", summary)
+        for programs in (["0000000000000001"], {"pr": "0000000000000001"}):
+            report["shaders"]["graphicsCompileDefects"] = {"count": 1, "programs": programs}
+            with self.assertRaises(ValueError):
+                render(report)
+
     def test_summary_marks_uncollected_sections(self):
         report = self.report("stop-missing-function.json")
         report["coverage"]["milestones"] = False

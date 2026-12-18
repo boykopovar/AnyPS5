@@ -10,6 +10,7 @@ from performance_compare import unique_json_object
 
 
 DIAGNOSTIC_PREVIEW_LIMIT = 5
+GRAPHICS_DEFECT_KINDS = ("pr", "fs", "whole")
 MAX_REPORT_COUNT = (1 << 53) - 1
 
 
@@ -213,6 +214,41 @@ def render(report, recipe=None):
         lines.append(f"Shaders: {number_text(shaders.get('compiled', 0))} compiled, {count_text(shaders.get('failed', 0), 'failure')}")
     else:
         lines.append("Shaders: compilation data was not collected")
+    if failures := shaders.get("renderFailures"):
+        lines.append(f"Rendering: {count_text(failures['total'], 'failure')}")
+        for entry in failures["causes"]:
+            lines.append(f"  - {entry['kind']}, {entry['cause']}, {entry['format']} ({entry['count']})")
+        unlisted = failures["total"] - total_count(failures["causes"], "count")
+        if unlisted > 0:
+            lines.append(f"  - {count_text(unlisted, 'failure')} with unavailable detail")
+    if defects := shaders.get("computeCompileDefects"):
+        if not isinstance(defects, dict) or not isinstance(defects.get("programs", []), list):
+            raise ValueError("report field 'shaders.computeCompileDefects' must be an object with a programs array")
+        programs = defects.get("programs", [])
+        lines.append(f"DEFECT: {count_text(defects.get('count'), 'compute pipeline compile')} after startup "
+                     f"across {count_text(len(programs), 'listed program')}")
+        for program in programs[:DIAGNOSTIC_PREVIEW_LIMIT]:
+            lines.append(f"  - program {text(program)}")
+        if len(programs) > DIAGNOSTIC_PREVIEW_LIMIT:
+            remaining = len(programs) - DIAGNOSTIC_PREVIEW_LIMIT
+            lines.append(f"  - {remaining} more program{'' if remaining == 1 else 's'} in the full report")
+        if defects.get("unlisted"):
+            lines.append(f"  - {count_text(defects['unlisted'], 'compile')} of programs beyond the list")
+    if defects := shaders.get("graphicsCompileDefects"):
+        programs_by_kind = defects.get("programs", {}) if isinstance(defects, dict) else None
+        if not isinstance(programs_by_kind, dict) or not all(
+                isinstance(programs_by_kind.get(kind, []), list) for kind in GRAPHICS_DEFECT_KINDS):
+            raise ValueError("report field 'shaders.graphicsCompileDefects' must be an object with a programs array per kind")
+        programs = [(kind, program) for kind in GRAPHICS_DEFECT_KINDS for program in programs_by_kind.get(kind, [])]
+        lines.append(f"DEFECT: {count_text(defects.get('count'), 'graphics compile')} after the first draw "
+                     f"across {count_text(len(programs), 'listed program')}")
+        for kind, program in programs[:DIAGNOSTIC_PREVIEW_LIMIT]:
+            lines.append(f"  - {kind} program {text(program)}")
+        if len(programs) > DIAGNOSTIC_PREVIEW_LIMIT:
+            remaining = len(programs) - DIAGNOSTIC_PREVIEW_LIMIT
+            lines.append(f"  - {remaining} more program{'' if remaining == 1 else 's'} in the full report")
+        if defects.get("unlisted"):
+            lines.append(f"  - {count_text(defects['unlisted'], 'compile')} beyond the lists")
     if coverage.get("unsupported"):
         unsupported = diagnostic_entries(report, "shaders", "unsupported")
         total = total_count(unsupported, "count")
