@@ -20,6 +20,7 @@
 #include <cstring>
 #include <exception>
 #include <stdexcept>
+#include <string>
 
 namespace {
 
@@ -249,8 +250,8 @@ void TestSslCtxCallbacks() {
         bool threw = false;
         try {
             SSL_CTX_set_info_callback_nid_postfix(ctx, reinterpret_cast<void*>(0x1234));
-        } catch (const std::invalid_argument&) {
-            threw = true;
+        } catch (const std::runtime_error& error) {
+            threw = std::string(error.what()).starts_with("SSL_CTX_set_info_callback_nid_postfix");
         }
         Require(threw);
         Require(errno == 83);

@@ -6,6 +6,7 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Diagnostics.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawPipeline.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Shaders/ShaderRegistry.hpp"
+#include "prx/libSceAgcDriver/Execution/include/FrameRecorder.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/WorkerSampler.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PerformanceOverlay.hpp"
@@ -17,6 +18,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/GuestArena.hpp"
+#include "prx/libc/include/GuestArenaDriverMemory.hpp"
 #include "ShaderDiskCache.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestWriteWatch.hpp"
@@ -27,6 +29,7 @@
 #include <cerrno>
 #include <condition_variable>
 #include <exception>
+#include <iterator>
 #include <mutex>
 #include <stdexcept>
 #include <system_error>
@@ -69,8 +72,8 @@ constexpr std::uint64_t DriverMemoryAddress = MacOsDriverMemoryBase;
 constexpr std::size_t DriverMemoryBytes = DriverMemorySpan;
 constexpr std::uint64_t FsTableAddress = RetargetPs5DriverMemory(0xfe0040000ull);
 #else
-constexpr std::uint64_t DriverMemoryAddress = 0xfe0000000ull + GuestArena::GuestAddressOffset;
-constexpr std::size_t DriverMemoryBytes = 2u << 20u;
+constexpr std::uint64_t DriverMemoryAddress = GuestArena::AgcDriverMemoryAddress;
+constexpr std::size_t DriverMemoryBytes = GuestArena::AgcDriverMemoryBytes;
 constexpr std::uint64_t FsTableAddress = DriverMemoryAddress + 0x40000ull;
 #endif
 constexpr std::uint64_t FsTableSlotBytes = 16u;
@@ -338,6 +341,39 @@ void Driver::WaitIdle() {
         rethrowFailure();
         checkStopping();
     }
+    waitVulkanIdle();
+}
+
+void Driver::WaitForVideoOutReopen(std::uint32_t handle, std::uint64_t address, std::size_t bytes) {
+    require(!onWorkerThread(), "worker cannot wait for itself");
+    {
+        std::unique_lock lock(mutex);
+        const auto target = accepted;
+        ++idleWaiters;
+        changed.wait(lock, [&] {
+            if (failure != nullptr || stopping || completed >= target) return true;
+            const auto finished = std::distance(completedOutOfOrder.begin(), completedOutOfOrder.upper_bound(target));
+            auto pending = target - completed - static_cast<std::uint64_t>(finished);
+            for (const auto& [serial, exemption] : reopenExemptions) {
+                if (serial > target) break;
+                if (exemption.flipHandle == handle) continue;
+                if (exemption.bytes != 0) {
+                    const auto other = exemption.address;
+                    const bool overlaps = other < address ? address - other < exemption.bytes : other - address < bytes;
+                    if (overlaps) continue;
+                }
+                --pending;
+            }
+            return pending == 0;
+        });
+        --idleWaiters;
+        rethrowFailure();
+        checkStopping();
+    }
+    waitVulkanIdle();
+}
+
+void Driver::waitVulkanIdle() {
     std::exception_ptr waitFailure;
     {
         std::lock_guard gpuLock(GuestMemory::GpuMutex());
@@ -395,12 +431,20 @@ bool Driver::WaitIdleUnlessTitleWaitsFor(std::chrono::milliseconds timeout) {
 }
 
 bool Driver::WaitSubmissionPacedFor(std::chrono::milliseconds timeout) {
+    return WaitSubmissionPacedFor(timeout, false);
+}
+
+bool Driver::WaitSubmissionPacedFor(std::chrono::milliseconds timeout, bool allowGraphicsLabelWait) {
     require(!onWorkerThread(), "worker cannot wait for itself");
     std::unique_lock lock(mutex);
     const auto deadline = std::chrono::steady_clock::now() + timeout;
     const auto paced = [&] {
         if (failure != nullptr || stopping) return true;
-        return submissionPaced();
+        if (submissionPaced()) return true;
+        if (!allowGraphicsLabelWait) return false;
+        const auto& graphicsWait = awaitedSlots[0];
+        const auto fields = blockedOn(graphicsWait, 0);
+        return fields && (fields->shape >> 32u) == 4 && parkedOnTitle() && awaitedUnchanged(graphicsWait, *fields);
     };
     ++idleWaiters;
     bool done = paced();
@@ -552,6 +596,11 @@ void Driver::ReportFailure(std::exception_ptr error) {
         if (first) PrintFailure(error);
     }
     changed.notify_all();
+    if (first) FrameRecorder::ReportCaptureFailure(error);
+}
+
+bool Driver::Failed() const {
+    return failed.load(std::memory_order_acquire);
 }
 
 void Driver::rethrowFailure() const {

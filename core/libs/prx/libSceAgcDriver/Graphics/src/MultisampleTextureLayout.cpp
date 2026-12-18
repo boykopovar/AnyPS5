@@ -119,8 +119,16 @@ void MultisampleTextureLayout::Tile(std::span<const std::byte> source, std::span
 }
 
 void MultisampleTextureLayout::TileHoisted(std::span<const std::byte> source, std::span<std::byte> destination) const {
-    const auto sourceBytes = LinearBytes();
-    const auto destinationBytes = Bytes();
+    transferHoisted(source, destination, true);
+}
+
+void MultisampleTextureLayout::DetileHoisted(std::span<const std::byte> source, std::span<std::byte> destination) const {
+    transferHoisted(source, destination, false);
+}
+
+void MultisampleTextureLayout::transferHoisted(std::span<const std::byte> source, std::span<std::byte> destination, bool retile) const {
+    const auto sourceBytes = retile ? LinearBytes() : Bytes();
+    const auto destinationBytes = retile ? Bytes() : LinearBytes();
     Require(source.size() >= sourceBytes && destination.size() >= destinationBytes, "multisampled surface transfer buffer is too small");
     const auto sourceAddress = reinterpret_cast<std::uintptr_t>(source.data());
     const auto destinationAddress = reinterpret_cast<std::uintptr_t>(destination.data());
@@ -142,9 +150,8 @@ void MultisampleTextureLayout::TileHoisted(std::span<const std::byte> source, st
     const auto blocksPerRow = static_cast<std::uint64_t>(pitch / blockWidth);
     const auto slice = sliceBytes;
     const auto swizzle = pipeBankXor;
-    auto* const out = destination.data();
     const auto run = [&](const auto& copy) {
-        const auto* in = source.data();
+        std::uint64_t linear = 0;
         for (std::uint32_t layer = 0; layer < slices; ++layer) {
             const auto layerBase = static_cast<std::uint64_t>(layer) * slice;
             const auto layerBits = layerTable[layer] ^ swizzle;
@@ -152,23 +159,29 @@ void MultisampleTextureLayout::TileHoisted(std::span<const std::byte> source, st
                 const auto rowBase = layerBase + static_cast<std::uint64_t>(y / rowBlocks) * blocksPerRow * Alignment;
                 const auto rowBits = yTable[y] ^ layerBits;
                 for (std::uint32_t x = 0; x < columns; ++x) {
-                    auto* const block = out + rowBase + static_cast<std::uint64_t>(x >> widthShift) * Alignment;
+                    const auto block = rowBase + static_cast<std::uint64_t>(x >> widthShift) * Alignment;
                     const auto pixelBits = xTable[x] ^ rowBits;
                     for (std::uint32_t fragment = 0; fragment < count; ++fragment) {
-                        copy(block + (pixelBits ^ fragmentTable[fragment]), in);
-                        in += size;
+                        copy(block + (pixelBits ^ fragmentTable[fragment]), linear);
+                        linear += size;
                     }
                 }
             }
         }
     };
+    const auto move = [&](const auto& copy) {
+        const auto* const in = source.data();
+        auto* const out = destination.data();
+        if (retile) run([&](std::uint64_t tiled, std::uint64_t linear) { copy(out + tiled, in + linear); });
+        else run([&](std::uint64_t tiled, std::uint64_t linear) { copy(out + linear, in + tiled); });
+    };
     switch (size) {
-        case 1u: run([](std::byte* to, const std::byte* from) { *to = *from; }); break;
-        case 2u: run([](std::byte* to, const std::byte* from) { std::memcpy(to, from, 2u); }); break;
-        case 4u: run([](std::byte* to, const std::byte* from) { std::memcpy(to, from, 4u); }); break;
-        case 8u: run([](std::byte* to, const std::byte* from) { std::memcpy(to, from, 8u); }); break;
-        case 16u: run([](std::byte* to, const std::byte* from) { std::memcpy(to, from, 16u); }); break;
-        default: run([size](std::byte* to, const std::byte* from) { std::memcpy(to, from, size); }); break;
+        case 1u: move([](std::byte* to, const std::byte* from) { *to = *from; }); break;
+        case 2u: move([](std::byte* to, const std::byte* from) { std::memcpy(to, from, 2u); }); break;
+        case 4u: move([](std::byte* to, const std::byte* from) { std::memcpy(to, from, 4u); }); break;
+        case 8u: move([](std::byte* to, const std::byte* from) { std::memcpy(to, from, 8u); }); break;
+        case 16u: move([](std::byte* to, const std::byte* from) { std::memcpy(to, from, 16u); }); break;
+        default: move([size](std::byte* to, const std::byte* from) { std::memcpy(to, from, size); }); break;
     }
 }
 
