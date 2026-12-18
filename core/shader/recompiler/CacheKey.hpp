@@ -411,6 +411,7 @@ private:
         append(key, value.bindlessImages);
         append(key, value.twoLaneSpanReadInline);
         append(key, value.allowBdaLookupUnroll);
+        append(key, value.meshAsCompute);
     }
 };
 
