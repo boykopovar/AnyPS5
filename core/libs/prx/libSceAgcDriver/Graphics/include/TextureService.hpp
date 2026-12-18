@@ -40,7 +40,7 @@ public:
     using std::runtime_error::runtime_error;
 };
 
-enum class BindlessRefusalKind : std::uint32_t { Storage, Multisample, ColorCompare, Unmapped, NoMode, Sampler, Interface, Other, Count };
+enum class BindlessRefusalKind : std::uint32_t { Storage, Multisample, ColorCompare, Unmapped, NoMode, Sampler, Interface, BorderTable, Other, Count };
 
 BindlessRefusalKind ClassifyBindlessRefusal(std::string_view reason);
 
@@ -49,6 +49,7 @@ struct BindlessPrepared {
     std::optional<DeviceImageValue> settled;
     std::string refusal;
     bool permanent = false;
+    std::uint64_t mappingSerial = 0;
     std::uint64_t address = 0;
     std::uint64_t bytes = 0;
     std::uint64_t generation = 0;
@@ -244,8 +245,8 @@ private:
     void replace(const DeviceImageKeys::Key& key, Recorder& recorder, Lock& lock, const BindlessPrepared* early = nullptr);
     BindlessResolution settle(const BindlessPrepared& prepared);
     std::uint32_t refuse(const DeviceImageKeys::Key& key, const std::string& reason, bool permanent);
-    std::uint32_t acquireImage(VkImageView view, VkImageLayout layout);
-    std::uint32_t acquireSampler(VkSampler sampler);
+    std::uint32_t acquireImage(VkImageView view, VkImageLayout layout, Recorder& recorder);
+    std::uint32_t acquireSampler(VkSampler sampler, Recorder& recorder);
     void releaseResolution(const BindlessResolution& resolution, Recorder& recorder);
     static void discard(const BindlessResolution& resolution, Recorder& recorder);
     void insertValue(const DeviceImageKeys::Key& key, const DeviceImageValue& value, Recorder& recorder);
@@ -256,6 +257,7 @@ private:
     void revalidateServed(Tracked& table, Recorder& recorder, Lock& lock);
     void resolveMisses(Recorder& recorder, Lock& lock);
     std::vector<DeviceImageMiss> unresolved(std::span<const DeviceImageMiss> misses) const;
+    void stageMisses(Lock& lock);
     void refreshPerUse(std::span<const std::uint64_t> served, Recorder& recorder, Lock& lock);
     void checkMapping(Recorder& recorder);
     void retireNow(Recorder& recorder);
@@ -272,6 +274,7 @@ private:
     std::size_t preparedTables = 0;
     std::map<BindlessTableRegistration, std::uint64_t> ids;
     std::deque<std::uint64_t> queue;
+    std::vector<DeviceImageMiss> unpreparedMisses;
     std::vector<BindlessPrepared> missPending;
     std::unordered_map<DeviceImageKeys::Key, Entry, KeyHash> entries;
     std::map<VkImageView, SlotRef> imageSlots;

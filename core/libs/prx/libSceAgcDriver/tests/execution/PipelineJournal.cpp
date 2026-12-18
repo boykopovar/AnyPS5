@@ -670,6 +670,8 @@ int BindlessSwitchTests() {
         Require(recorded.journal.recordedCompute == 1 && recorded.journal.recordedGraphics == 1, "the heap pipelines were not recorded");
     }
     const auto replay = [](const char* heap, std::uint64_t built, std::uint64_t rejected) {
+        SetEnvironment("APS5_PIPELINE_JOURNAL_ENTRIES", "1");
+        SetEnvironment("APS5_PIPELINE_JOURNAL_COMPUTE_ENTRIES", "1");
         SetEnvironment("APS5_BINDLESS_IMAGES", heap);
         const auto before = Snapshot();
         const auto device = OpenVulkanTestDevice();
