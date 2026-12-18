@@ -69,6 +69,9 @@ void CheckShutdownWaits() {
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
         {
+            std::lock_guard lock(mutex);
+        }
+        {
             std::lock_guard lock(jobMutex);
             jobFinished = true;
         }
