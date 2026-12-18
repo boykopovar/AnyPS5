@@ -1,15 +1,77 @@
 #include "prx/libc/include/Api.hpp"
+#include "prx/libc/include/ApplicationHeap.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceJsc/libSceJsc.hpp"
 
+#include <array>
 #include <atomic>
+#include <cstddef>
 #include <cstdio>
 #include <cstdlib>
+#include <mutex>
 #include <new>
 #include <stdexcept>
 #include <thread>
+#include <unordered_set>
 
 namespace {
+
+std::mutex g_heapMutex;
+std::unordered_set<void*> g_guestAllocations;
+
+void* APS5_VABI HeapAllocate(std::size_t bytes) {
+    void* pointer = std::malloc(bytes ? bytes : 1);
+    if (pointer) {
+        std::lock_guard<std::mutex> lock(g_heapMutex);
+        g_guestAllocations.insert(pointer);
+    }
+    return pointer;
+}
+
+void APS5_VABI HeapFree(void* pointer) {
+    if (!pointer) return;
+    {
+        std::lock_guard<std::mutex> lock(g_heapMutex);
+        if (g_guestAllocations.erase(pointer) != 1) {
+            std::fprintf(stderr, "WTF RunLoop freed untracked pointer\n");
+            std::abort();
+        }
+    }
+    std::free(pointer);
+}
+
+void* APS5_VABI HeapCalloc(std::size_t count, std::size_t bytes) {
+    return std::calloc(count ? count : 1, bytes ? bytes : 1);
+}
+
+void* APS5_VABI HeapReallocate(void* pointer, std::size_t bytes) {
+    return std::realloc(pointer, bytes ? bytes : 1);
+}
+
+void* APS5_VABI HeapAlign(std::size_t, std::size_t bytes) {
+    return HeapAllocate(bytes);
+}
+
+void* APS5_VABI HeapRealign(void* pointer, std::size_t bytes, std::size_t) {
+    return HeapReallocate(pointer, bytes);
+}
+
+int APS5_VABI HeapPosixAlign(void** pointer, std::size_t, std::size_t bytes) {
+    *pointer = HeapAllocate(bytes);
+    return *pointer != nullptr ? 0 : 12;
+}
+
+void InitializeHeap() {
+    std::array<void*, 10> api{};
+    api[0] = reinterpret_cast<void*>(&HeapAllocate);
+    api[1] = reinterpret_cast<void*>(&HeapFree);
+    api[2] = reinterpret_cast<void*>(&HeapCalloc);
+    api[3] = reinterpret_cast<void*>(&HeapReallocate);
+    api[4] = reinterpret_cast<void*>(&HeapAlign);
+    api[5] = reinterpret_cast<void*>(&HeapRealign);
+    api[6] = reinterpret_cast<void*>(&HeapPosixAlign);
+    ApplicationHeapRegister_nid_no_patch(api.data());
+}
 
 void Check(bool value, int line) {
     if (!value) {
@@ -75,6 +137,10 @@ void TestTimerBaseDeletingDestructor() {
     Require(emptyRaw != nullptr);
     auto* emptyTimer = new (emptyRaw) Jsc::WtfAbi::RunLoopTimerBase{nullptr, nullptr, nullptr};
     _ZN3WTF7RunLoop9TimerBaseD0Ev(emptyTimer);
+    {
+        std::lock_guard<std::mutex> lock(g_heapMutex);
+        Require(g_guestAllocations.empty());
+    }
 
     Jsc::WtfAbi::RunLoop loop{};
     _ZN3WTF7RunLoop6wakeUpEv(&loop);
@@ -83,11 +149,16 @@ void TestTimerBaseDeletingDestructor() {
     Require(boundRaw != nullptr);
     auto* boundTimer = new (boundRaw) Jsc::WtfAbi::RunLoopTimerBase{nullptr, &loop, &taskDummy};
     _ZN3WTF7RunLoop9TimerBaseD0Ev(boundTimer);
+    {
+        std::lock_guard<std::mutex> lock(g_heapMutex);
+        Require(g_guestAllocations.empty());
+    }
 }
 
 } // namespace
 
 int main() {
+    InitializeHeap();
     TestMainThreadIdentity();
     TestIterateAndWakeUp();
     TestTimerBaseDeletingDestructor();
