@@ -43,6 +43,7 @@
 #include <string_view>
 #include <dlfcn.h>
 #include <link.h>
+#include <utility>
 #if defined(__GLIBC__) && (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 35))
 #define LIBKERNEL_EXCEPTION_FIND_OBJECT 1
 #endif
@@ -1202,6 +1203,8 @@ void Deliver(int signum, siginfo_t*, void* context) {
 
 #ifdef __linux__
 constexpr std::array<int, 4> FaultSignals{SIGSEGV, SIGBUS, SIGILL, SIGFPE};
+constexpr std::size_t BusFaultIndex = 1;
+static_assert(FaultSignals[BusFaultIndex] == SIGBUS);
 constexpr greg_t VectorDivide = 0;
 constexpr greg_t VectorInvalidOpcode = 6;
 constexpr greg_t VectorSegmentNotPresent = 11;
@@ -1285,6 +1288,17 @@ void ChainFault(int hostSignal, siginfo_t* info, void* context) {
     if (info->si_code <= 0) ::raise(hostSignal);
 }
 
+bool RunSegmentationAction(const siginfo_t& busFault, void* context) {
+    struct sigaction action{};
+    if (sigaction(SIGSEGV, nullptr, &action) != 0 || action.sa_handler == SIG_DFL || action.sa_handler == SIG_IGN) return false;
+    siginfo_t info = busFault;
+    info.si_signo = SIGSEGV;
+    info.si_code = SEGV_ACCERR;
+    if ((action.sa_flags & SA_SIGINFO) != 0) action.sa_sigaction(SIGSEGV, &info, context);
+    else action.sa_handler(SIGSEGV);
+    return true;
+}
+
 void DeliverFault(int hostSignal, siginfo_t* info, void* context) {
     auto& host = static_cast<ucontext_t*>(context)->uc_mcontext;
     Fault fault{};
@@ -1295,6 +1309,7 @@ void DeliverFault(int hostSignal, siginfo_t* info, void* context) {
     const auto handler = deliverable ? Handler(fault.signum) : nullptr;
     const bool siginfo = deliverable && handler == nullptr && SiginfoFault(fault);
     if ((handler == nullptr && !siginfo) || !GuestCode(static_cast<std::uintptr_t>(host.gregs[REG_RIP]))) {
+        if (pastObject && PlainFaultHandlerInstalled(SignalSegmentation) && RunSegmentationAction(*info, context)) return;
         ChainFault(hostSignal, info, context);
         return;
     }
@@ -1313,15 +1328,21 @@ struct sigaction FaultAction() {
     return action;
 }
 
-void InstallFaultDelivery() {
+template <std::size_t Index>
+void InstallFaultAction() {
     static const bool installed = [] {
         const auto action = FaultAction();
-        for (std::size_t i = 0; i < FaultSignals.size(); ++i)
-            if (sigaction(FaultSignals[i], &action, &previousFaultActions[i]) != 0)
-                throw std::system_error(errno, std::generic_category(), "sceKernelInstallExceptionHandler: cannot install the host fault handler");
+        if (sigaction(FaultSignals[Index], &action, &previousFaultActions[Index]) != 0)
+            throw std::system_error(errno, std::generic_category(), "sceKernelInstallExceptionHandler: cannot install the host fault handler");
         return true;
     }();
     (void)installed;
+}
+
+void InstallFaultDelivery() {
+    [&]<std::size_t... Index>(std::index_sequence<Index...>) {
+        (InstallFaultAction<Index>(), ...);
+    }(std::make_index_sequence<FaultSignals.size()>{});
 }
 
 void RebindFaultDelivery(int hostSignal, void (*superseded)(int)) {
@@ -1500,6 +1521,12 @@ void InstallSiginfoFaultDelivery(int guest, void (*dispatcher)(int)) {
     static_cast<void>(dispatcher);
 #endif
 }
+
+#ifdef __linux__
+void InstallPastObjectDelivery() {
+    InstallFaultAction<BusFaultIndex>();
+}
+#endif
 
 void DeliverHeldException(int signum) {
  const auto handler = Handler(signum);
