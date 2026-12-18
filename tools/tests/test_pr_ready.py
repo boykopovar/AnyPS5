@@ -251,7 +251,40 @@ class QueueTests(unittest.TestCase):
     def test_titles_come_first_then_the_oldest(self):
         prs = [make(number=1, created="2026-03-01T00:00:00Z"), make(number=2, created="2026-02-01T00:00:00Z"),
                make(number=3, created="2026-04-01T00:00:00Z", labels=["unblocks title"]), make(number=4, draft=True)]
-        self.assertEqual([pr["number"] for pr in pr_ready.ranked(prs)], [3, 2, 1])
+        with patch.object(pr_ready, "MAX_PER_AUTHOR", 10):
+            self.assertEqual([pr["number"] for pr in pr_ready.ranked(prs)], [3, 2, 1])
+
+    def test_fair_share_limits_per_author(self):
+        prs = [
+            make(number=1, author="alice", created="2026-01-01T00:00:00Z"),
+            make(number=2, author="alice", created="2026-01-02T00:00:00Z"),
+            make(number=3, author="alice", created="2026-01-03T00:00:00Z"),
+            make(number=4, author="bob", created="2026-01-04T00:00:00Z"),
+            make(number=5, author="bob", created="2026-01-05T00:00:00Z"),
+            make(number=6, author="carol", created="2026-01-06T00:00:00Z"),
+        ]
+        with patch.object(pr_ready, "MAX_PER_AUTHOR", 2):
+            self.assertEqual([pr["number"] for pr in pr_ready.ranked(prs)], [1, 2, 4, 5, 6])
+
+    def test_fair_share_unblocks_first_then_oldest(self):
+        prs = [
+            make(number=1, author="alice", created="2026-01-01T00:00:00Z"),
+            make(number=2, author="alice", created="2026-01-02T00:00:00Z", labels=["unblocks title"]),
+            make(number=3, author="alice", created="2026-01-03T00:00:00Z"),
+            make(number=4, author="bob", created="2026-01-04T00:00:00Z"),
+        ]
+        with patch.object(pr_ready, "MAX_PER_AUTHOR", 2):
+            self.assertEqual([pr["number"] for pr in pr_ready.ranked(prs)], [2, 1, 4])
+
+    def test_fair_share_skips_blocked_prs(self):
+        prs = [
+            make(number=1, author="alice", created="2026-01-01T00:00:00Z"),
+            make(number=2, author="alice", created="2026-01-02T00:00:00Z", draft=True),
+            make(number=3, author="alice", created="2026-01-03T00:00:00Z"),
+            make(number=4, author="alice", created="2026-01-04T00:00:00Z"),
+        ]
+        with patch.object(pr_ready, "MAX_PER_AUTHOR", 2):
+            self.assertEqual([pr["number"] for pr in pr_ready.ranked(prs)], [1, 3])
 
     def test_the_body_does_not_mention_users_or_break_markdown(self):
         body = pr_ready.queue_body([make(title="fix @bob [x] | `y`", author="eve", labels=["unblocks title"])], 10, 4)
