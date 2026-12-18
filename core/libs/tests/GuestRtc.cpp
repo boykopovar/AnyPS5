@@ -128,6 +128,12 @@ static void SetConfFollowsTheMeasuredContract() {
     Require(sceRtcSetConf(0, 0, 720, -1) == 0 && TimezoneIs(720, 0));
     Require(sceRtcFormatRFC3339LocalTime(localText, &leapDay) == 0 && std::strcmp(localText, "2024-03-01T00:34:56.78+12:00") == 0);
     Require(sceRtcFormatRFC2822LocalTime(localText, &leapDay) == 0 && std::strcmp(localText, "Fri, 01 Mar 2024 00:34:56 +1200") == 0);
+    Require(sceRtcSetConf(0, 0, INT32_MAX, INT32_MAX) == 0 && TimezoneIs(INT32_MAX, INT32_MAX));
+    constexpr int invalidValue = static_cast<int>(0x80B50003);
+    Require(sceRtcFormatRFC3339LocalTime(localText, &leapDay) == invalidValue);
+    Require(sceRtcFormatRFC2822LocalTime(localText, &leapDay) == invalidValue);
+    Require(sceRtcFormatRFC3339PreciseLocalTime(localText, &leapDay, 2) == invalidValue);
+    Require(sceRtcConvertUtcToLocalTime(&leapDay, &convertedLocal) == invalidValue);
     ResetGuestTimezone_nid_no_patch();
     Require(TimezoneIs(host.tz_minuteswest, host.tz_dsttime));
     SetTimeZone("UTC0");
