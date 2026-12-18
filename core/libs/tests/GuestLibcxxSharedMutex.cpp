@@ -1,10 +1,12 @@
 #include "prx/libc/include/Api.hpp"
+#include "prx/libkernel/Pthread/include/Cond.hpp"
 #include "prx/libkernel/include/Api.hpp"
 
 #include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <stdexcept>
+#include <system_error>
 #include <thread>
 #include <vector>
 
@@ -154,6 +156,95 @@ void CheckMultipleGate1WaitersDrain() {
     _ZNSt3__15mutexD1Ev_nid_postfix(&shared.mutex);
 }
 
+unsigned ReadPaddingLocked(GuestSharedMutex* shared) {
+    _ZNSt3__15mutex4lockEv_nid_postfix(&shared->mutex);
+    const unsigned padding = shared->padding;
+    _ZNSt3__15mutex6unlockEv_nid_postfix(&shared->mutex);
+    return padding;
+}
+
+void CheckThrowingGate1WaitPreservesSurvivingWaiter() {
+    GuestSharedMutex shared{};
+    _ZNSt3__119__shared_mutex_baseC1Ev_nid_postfix(&shared);
+    _ZNSt3__119__shared_mutex_base4lockEv_nid_postfix(&shared);
+
+    PthreadCond badCond = nullptr;
+    Require(scePthreadCondInit(&badCond, nullptr, nullptr) == 0 && scePthreadCondDestroy(&badCond) == 0,
+            "failed to create destroyed condition variable");
+
+    std::atomic<bool> survivingAcquired{false};
+    std::thread survivingWaiter([&] {
+        _ZNSt3__119__shared_mutex_base11lock_sharedEv_nid_postfix(&shared);
+        survivingAcquired.store(true, std::memory_order_release);
+        _ZNSt3__119__shared_mutex_base13unlock_sharedEv_nid_postfix(&shared);
+    });
+    WaitUntil([&] {
+        return GateReady(&shared, &GuestSharedMutex::gate1) && ReadPaddingLocked(&shared) == 1U;
+    }, "surviving gate1 waiter did not register");
+
+    _ZNSt3__15mutex4lockEv_nid_postfix(&shared.mutex);
+    const PthreadCond savedGate1 = shared.gate1;
+    shared.gate1 = badCond;
+    _ZNSt3__15mutex6unlockEv_nid_postfix(&shared.mutex);
+
+    bool threw = false;
+    try {
+        _ZNSt3__119__shared_mutex_base11lock_sharedEv_nid_postfix(&shared);
+    } catch (const std::system_error&) {
+        threw = true;
+    }
+    Require(threw, "destroyed gate1 condition variable did not throw during lock_shared");
+
+    _ZNSt3__15mutex4lockEv_nid_postfix(&shared.mutex);
+    shared.gate1 = savedGate1;
+    _ZNSt3__15mutex6unlockEv_nid_postfix(&shared.mutex);
+
+    Require(ReadPaddingLocked(&shared) == 1U, "surviving gate1 waiter count was not preserved");
+    Require((ReadState(&shared) & 0x40000000U) != 0U, "gate1WaiterBit was cleared while a surviving waiter remained");
+    Require(!survivingAcquired.load(std::memory_order_acquire), "surviving waiter entered before exclusive unlock");
+
+    _ZNSt3__119__shared_mutex_base6unlockEv_nid_postfix(&shared);
+    survivingWaiter.join();
+    Require(survivingAcquired.load(std::memory_order_acquire), "surviving waiter did not wake after exclusive unlock");
+    Require(ReadState(&shared) == 0U && ReadPaddingLocked(&shared) == 0U, "shared_mutex did not drain cleanly");
+
+    _ZNSt3__119__shared_mutex_base4lockEv_nid_postfix(&shared);
+    _ZNSt3__15mutex4lockEv_nid_postfix(&shared.mutex);
+    shared.gate1 = badCond;
+    _ZNSt3__15mutex6unlockEv_nid_postfix(&shared.mutex);
+
+    bool sharedThrew = false;
+    try {
+        _ZNSt3__119__shared_mutex_base11lock_sharedEv_nid_postfix(&shared);
+    } catch (const std::system_error&) {
+        sharedThrew = true;
+    }
+    Require(sharedThrew, "sole waiter lock_shared did not throw on destroyed gate1");
+    Require(ReadPaddingLocked(&shared) == 0U, "sole throwing lock_shared waiter leaked padding");
+    Require(ReadState(&shared) == 0x80000000U, "sole throwing lock_shared waiter did not clear gate1WaiterBit");
+
+    bool writeThrew = false;
+    try {
+        _ZNSt3__119__shared_mutex_base4lockEv_nid_postfix(&shared);
+    } catch (const std::system_error&) {
+        writeThrew = true;
+    }
+    Require(writeThrew, "sole waiter lock did not throw on destroyed gate1");
+    Require(ReadPaddingLocked(&shared) == 0U, "sole throwing lock waiter leaked padding");
+    Require(ReadState(&shared) == 0x80000000U, "sole throwing lock waiter did not clear gate1WaiterBit");
+
+    _ZNSt3__15mutex4lockEv_nid_postfix(&shared.mutex);
+    shared.gate1 = savedGate1;
+    _ZNSt3__15mutex6unlockEv_nid_postfix(&shared.mutex);
+
+    _ZNSt3__119__shared_mutex_base6unlockEv_nid_postfix(&shared);
+    Require(ReadState(&shared) == 0U, "shared_mutex state was not zero after unlock");
+
+    _ZNSt3__118condition_variableD1Ev_nid_postfix(&shared.gate1);
+    if (shared.gate2 != nullptr) _ZNSt3__118condition_variableD1Ev_nid_postfix(&shared.gate2);
+    _ZNSt3__15mutexD1Ev_nid_postfix(&shared.mutex);
+}
+
 }
 
 int main() {
@@ -225,5 +316,6 @@ int main() {
     CheckFastPathsLeaveSyncPrimitivesNull();
     CheckConcurrentStressExclusion();
     CheckMultipleGate1WaitersDrain();
+    CheckThrowingGate1WaitPreservesSurvivingWaiter();
     return 0;
 }

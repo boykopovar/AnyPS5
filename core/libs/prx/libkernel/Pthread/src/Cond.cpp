@@ -84,6 +84,17 @@ void RemoveWaiter(std::multimap<const TimedWait::Condition*, Pthread>::iterator 
     Waiters().erase(waiter);
 }
 
+class ScopedWaiter {
+public:
+    explicit ScopedWaiter(const TimedWait::Condition* condition) : waiter(AddWaiter(condition)) {}
+    ~ScopedWaiter() { RemoveWaiter(waiter); }
+    ScopedWaiter(const ScopedWaiter&) = delete;
+    ScopedWaiter& operator=(const ScopedWaiter&) = delete;
+
+private:
+    std::multimap<const TimedWait::Condition*, Pthread>::iterator waiter;
+};
+
 bool IsWaiting(const TimedWait::Condition* condition, Pthread thread) {
     std::lock_guard lock(WaiterMutex());
     const auto [first, last] = Waiters().equal_range(condition);
@@ -146,31 +157,54 @@ int waitUntil(std::shared_ptr<TimedWait::Condition> condition, PthreadMutex* mut
         ~Trace() { KernelTraceWait_nid_postfix("cond", caller, static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count()), timedOut); }
     } trace{caller, timedOut, waitStart};
     if (m->_type == MutexType::Recursive) {
-        WakingLock<std::recursive_timed_mutex> waking{m, m->_rmtx};
-        std::unique_lock lock(waking, std::adopt_lock);
-        const auto previousCount = m->_count;
-        m->_count = 0;
-        m->_owner.store(std::thread::id{}, std::memory_order_release);
-        for (int level = 1; level < previousCount; ++level)
-            m->_rmtx.unlock();
-        const auto waiter = AddWaiter(condition.get());
-        timedOut = !ThreadCancel::Wait(*condition, lock, deadlineNanos);
-        RemoveWaiter(waiter);
-        for (int level = 1; level < previousCount; ++level)
-            m->_rmtx.lock();
-        m->_owner.store(std::this_thread::get_id(), std::memory_order_release);
-        m->_count = previousCount;
-        lock.release();
+        {
+            const ScopedWaiter waiter(condition.get());
+            WakingLock<std::recursive_timed_mutex> waking{m, m->_rmtx};
+            std::unique_lock lock(waking, std::adopt_lock);
+            const auto previousCount = m->_count;
+            int unlockedLevels = 0;
+            struct RestoreRecursiveLock {
+                PthreadMutex mutex;
+                std::unique_lock<WakingLock<std::recursive_timed_mutex>>& lock;
+                int previousCount;
+                int& unlockedLevels;
+                ~RestoreRecursiveLock() {
+                    if (lock.owns_lock()) {
+                        for (int level = 0; level < unlockedLevels; ++level)
+                            mutex->_rmtx.lock();
+                        mutex->_owner.store(std::this_thread::get_id(), std::memory_order_release);
+                        mutex->_count = previousCount;
+                        lock.release();
+                    }
+                }
+            } restore{m, lock, previousCount, unlockedLevels};
+            m->_count = 0;
+            m->_owner.store(std::thread::id{}, std::memory_order_release);
+            for (int level = 1; level < previousCount; ++level) {
+                m->_rmtx.unlock();
+                ++unlockedLevels;
+            }
+            timedOut = !ThreadCancel::Wait(*condition, lock, deadlineNanos);
+        }
         return finishWait(condition, timedOut);
     }
-    WakingLock<std::timed_mutex> waking{m, m->_mtx};
-    std::unique_lock lock(waking, std::adopt_lock);
-    m->_owner.store(std::thread::id{}, std::memory_order_release);
-    const auto waiter = AddWaiter(condition.get());
-    timedOut = !ThreadCancel::Wait(*condition, lock, deadlineNanos);
-    RemoveWaiter(waiter);
-    m->_owner.store(std::this_thread::get_id(), std::memory_order_release);
-    lock.release();
+    {
+        const ScopedWaiter waiter(condition.get());
+        WakingLock<std::timed_mutex> waking{m, m->_mtx};
+        std::unique_lock lock(waking, std::adopt_lock);
+        struct RestoreLock {
+            PthreadMutex mutex;
+            std::unique_lock<WakingLock<std::timed_mutex>>& lock;
+            ~RestoreLock() {
+                if (lock.owns_lock()) {
+                    mutex->_owner.store(std::this_thread::get_id(), std::memory_order_release);
+                    lock.release();
+                }
+            }
+        } restore{m, lock};
+        m->_owner.store(std::thread::id{}, std::memory_order_release);
+        timedOut = !ThreadCancel::Wait(*condition, lock, deadlineNanos);
+    }
     return finishWait(condition, timedOut);
 }
 
