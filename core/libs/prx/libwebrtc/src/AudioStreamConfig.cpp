@@ -184,6 +184,8 @@ void ReleaseReference(void* object, const char* message) {
 
 std::size_t ValidateExtensions(const WebRtcRtpExtensionVector& extensions, const char* message) {
     const std::size_t count = Count(extensions.begin, extensions.end, extensions.capacityEnd, sizeof(WebRtcRtpExtension), message);
+    if (count > 0)
+        RequireWritable(extensions.begin, count * sizeof(WebRtcRtpExtension), message);
     for (std::size_t i = 0; i < count; ++i) {
         WebRtcRtpExtension extension{};
         CopyInChecked(&extension, extensions.begin + i, sizeof(extension), message);
