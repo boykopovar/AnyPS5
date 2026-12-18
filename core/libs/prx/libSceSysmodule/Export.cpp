@@ -159,9 +159,15 @@ std::string mappedFileName(const void* address) {
     static const auto query = reinterpret_cast<QueryFunction>(reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQueryVirtualMemory")));
     if (query == nullptr) throw std::runtime_error("sceSysmoduleGetModuleInfoForUnwind: ntdll.dll has no NtQueryVirtualMemory");
     constexpr int memoryMappedFilenameInformation = 2;
-    std::vector<std::uint64_t> buffer((sizeof(UNICODE_STRING) + 32768 * sizeof(wchar_t)) / sizeof(std::uint64_t) + 1);
-    if (query(GetCurrentProcess(), const_cast<void*>(address), memoryMappedFilenameInformation, buffer.data(), buffer.size() * sizeof(std::uint64_t), nullptr) < 0) return {};
-    const auto* name = reinterpret_cast<const UNICODE_STRING*>(buffer.data());
+    std::array<std::uint64_t, 512> stackBuffer{};
+    const void* rawBuffer = stackBuffer.data();
+    std::vector<std::uint64_t> heapBuffer;
+    if (query(GetCurrentProcess(), const_cast<void*>(address), memoryMappedFilenameInformation, stackBuffer.data(), stackBuffer.size() * sizeof(std::uint64_t), nullptr) < 0) {
+        heapBuffer.resize((sizeof(UNICODE_STRING) + 32768 * sizeof(wchar_t)) / sizeof(std::uint64_t) + 1);
+        if (query(GetCurrentProcess(), const_cast<void*>(address), memoryMappedFilenameInformation, heapBuffer.data(), heapBuffer.size() * sizeof(std::uint64_t), nullptr) < 0) return {};
+        rawBuffer = heapBuffer.data();
+    }
+    const auto* name = reinterpret_cast<const UNICODE_STRING*>(rawBuffer);
     const int characters = name->Length / sizeof(wchar_t);
     if (characters == 0) return {};
     const int bytes = WideCharToMultiByte(CP_ACP, 0, name->Buffer, characters, nullptr, 0, nullptr, nullptr);
