@@ -11,6 +11,15 @@
 #include <cstdint>
 #include <mutex>
 #include <vector>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 namespace {
 // FreeBSD guest ABI: PTHREAD_ONCE_INIT is {0, nullptr}; completed state is 1.
@@ -37,9 +46,17 @@ public:
 
 private:
     static std::size_t ThreadSlot() {
+#ifdef _WIN32
+        std::size_t id = static_cast<std::size_t>(GetCurrentThreadId());
+        id ^= id >> 16;
+        id *= 0x45d9f3bu;
+        id ^= id >> 16;
+        return id % ReaderShardCount;
+#else
         static std::atomic<std::size_t> nextSlot{0};
         thread_local const std::size_t slot = nextSlot.fetch_add(1, std::memory_order_relaxed) % ReaderShardCount;
         return slot;
+#endif
     }
 
     std::array<ReaderShard, ReaderShardCount> shards;
