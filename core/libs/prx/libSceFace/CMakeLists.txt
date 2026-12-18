@@ -13,4 +13,15 @@ if(BUILD_TESTING)
         set_tests_properties(guest_face_detection_output PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceFace>;PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
+
+    add_test_executable(guest_face_tests ${LIBS_INCLUDE_DIR}/tests/GuestFace.cpp)
+    target_include_directories(guest_face_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_face_tests PRIVATE libSceFace libc)
+    configure_windows_unwind(guest_face_tests)
+    add_test(NAME guest_face COMMAND guest_face_tests)
+    set_tests_properties(guest_face PROPERTIES TIMEOUT 20)
+    if(WIN32)
+        set_tests_properties(guest_face PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceFace>;PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
 endif()
