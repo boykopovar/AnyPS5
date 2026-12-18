@@ -1184,18 +1184,15 @@ private:
 
     void lowerOwnLaneBits() {
         LaneBits laneBits(program);
-        bool changed = false;
         for (IrBlock* block : program.BlockOrder()) {
             for (IrValue* inst : block->Instructions()) {
                 const auto words = LaneBitWords(inst, program.WaveSize());
                 if (!words) continue;
                 if (IrValue* bit = laneBits.Of(*words)) {
                     inst->ReplaceUsesWith(bit, true);
-                    changed = true;
                 }
             }
         }
-        if (!changed) return;
         ResolveControlFlowIdentities(program);
         constexpr DeadCodeEliminator identities;
         identities.RemoveIdentities(program);
