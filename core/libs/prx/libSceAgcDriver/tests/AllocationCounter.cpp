@@ -1,12 +1,17 @@
 #include "AllocationCounter.hpp"
 #include <new>
 
+#ifdef _WIN32
 extern "C" void* __real__Znwy(std::size_t bytes);
+#else
+extern "C" void* __real__Znwm(std::size_t bytes);
+#endif
 
 namespace {
 
 thread_local bool countingAllocations = false;
 thread_local std::size_t countedAllocations = 0;
+thread_local int failAfter = -1;
 
 }
 
@@ -26,7 +31,31 @@ extern "C" void AllocateForCount_nid_no_patch(std::size_t bytes) {
     ::operator delete(allocation);
 }
 
-extern "C" void* __wrap__Znwy(std::size_t bytes) {
+extern "C" void SetAllocationFailureCountdown_nid_no_patch(int countdown) noexcept {
+    failAfter = countdown;
+}
+
+namespace {
+
+void countAllocation() {
+    if (failAfter == 0) {
+        failAfter = -1;
+        throw std::bad_alloc();
+    }
+    if (failAfter > 0) --failAfter;
     if (countingAllocations) ++countedAllocations;
+}
+
+}
+
+#ifdef _WIN32
+extern "C" void* __wrap__Znwy(std::size_t bytes) {
+    countAllocation();
     return __real__Znwy(bytes);
 }
+#else
+extern "C" void* __wrap__Znwm(std::size_t bytes) {
+    countAllocation();
+    return __real__Znwm(bytes);
+}
+#endif
