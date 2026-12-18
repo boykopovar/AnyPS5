@@ -185,8 +185,8 @@ static void CheckPriorityProtected() {
     Require(scePthreadMutexSetprioceiling(&mutex, 600, &previous) == SCE_OK && previous == 500);
     Require(Ceiling(&mutex) == 600);
 
-    Require(Throws([&] { pthread_mutex_setprioceiling_nid_postfix(&mutex, 255, &previous); }));
-    Require(Throws([&] { pthread_mutex_setprioceiling_nid_postfix(&mutex, 768, &previous); }));
+    Require(pthread_mutex_setprioceiling_nid_postfix(&mutex, 255, &previous) == GUEST_EINVAL);
+    Require(Throws([&] { pthread_mutex_setprioceiling_nid_postfix(&mutex, 801, &previous); }));
     Require(previous == 500 && Ceiling(&mutex) == 600);
 
     Require(pthread_mutex_lock_nid_postfix(&mutex) == 0);

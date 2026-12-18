@@ -1,5 +1,6 @@
 #include "prx/libSceLibreSsl3/libSceLibreSsl3.hpp"
 #include "prx/libSceLibreSsl3/include/Objects.hpp"
+#include "X509V3ExtD2iTypes.hpp"
 #include "prx/libSceLibreSsl/include/Error.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
@@ -80,6 +81,13 @@ constexpr int AuthorityKeyIdNid = 90;
 constexpr int DeltaCrlNid = 140;
 constexpr int CrlReasonNid = 141;
 constexpr int IssuingDistributionPointNid = 770;
+constexpr int IdpPresent = 0x1;
+constexpr int IdpInvalid = 0x2;
+constexpr int IdpOnlyUser = 0x4;
+constexpr int IdpOnlyCa = 0x8;
+constexpr int IdpOnlyAttr = 0x10;
+constexpr int IdpIndirect = 0x20;
+constexpr int IdpReasons = 0x40;
 constexpr int CertificateIssuerNid = 771;
 constexpr int BufferLibrary = 7;
 constexpr std::size_t LimitBeforeExpansion = 0x5ffffffc;
@@ -449,6 +457,7 @@ void FreeCrl(LibreSsl3X509Crl* crl) {
     }
     FreeAlgor(crl->sigAlg);
     FreeString(crl->signature);
+    LibreSsl3::Private::FreeIssuingDistPoint(crl->idp);
     AUTHORITY_KEYID_free_nid_postfix(crl->akid);
     ASN1_INTEGER_free_nid_postfix(crl->crlNumber);
     ASN1_INTEGER_free_nid_postfix(crl->baseCrlNumber);
@@ -536,13 +545,6 @@ int EnumeratedValue(const Asn1String& value) {
     return static_cast<int>(magnitude);
 }
 
-bool HasSingleExtension(const LibreSsl3Stack* extensions, int nid) {
-    const LibreSslAsn1Object* object = LibreSsl3::ObjectByNid(nid);
-    if (!object) throw std::logic_error("d2i_X509_CRL: no object for an extension NID");
-    const int first = FindExtension(extensions, object, -1);
-    return first >= 0 && FindExtension(extensions, object, first) < 0;
-}
-
 const LibreSsl3X509Extension& ExtensionAt(const LibreSsl3Stack& extensions, int index) {
     if (!extensions.data) throw std::invalid_argument("d2i_X509_CRL: null extension array");
     const auto* extension = static_cast<const LibreSsl3X509Extension*>(static_cast<const void*>(extensions.data[index]));
@@ -608,10 +610,72 @@ bool SetEntryIssuers(LibreSsl3X509Crl* crl) {
     return true;
 }
 
+bool ReencodeName(LibreSslX509Name* name);
+
+void DropDistPointName(LibreSsl3::Private::DistPointName& name) {
+    X509_NAME_free_nid_no_patch(name.dpname);
+    name.dpname = nullptr;
+}
+
+void SetDistPointName(LibreSsl3::Private::DistPointName& name, const LibreSslX509Name* issuer) {
+    if (name.type != 1) return;
+    const auto* fragment = reinterpret_cast<const LibreSsl3Stack*>(const_cast<const LibreSslStack*>(name.name.relativename));
+    name.dpname = X509_NAME_dup_nid_no_patch(issuer);
+    if (!name.dpname) return;
+    const auto* entries = reinterpret_cast<const LibreSsl3Stack*>(const_cast<const LibreSslStack*>(name.dpname->entries));
+    if (!entries || !fragment) throw std::invalid_argument("d2i_X509_CRL: null name entries");
+    for (int index = 0; index < fragment->num; ++index) {
+        auto* entry = X509_NAME_ENTRY_dup_nid_no_patch(
+            static_cast<const LibreSslX509NameEntry*>(static_cast<const void*>(fragment->data[index])));
+        if (!entry) {
+            DropDistPointName(name);
+            return;
+        }
+        entry->set = entries->num == 0 ? 0
+            : static_cast<const LibreSslX509NameEntry*>(static_cast<const void*>(entries->data[entries->num - 1]))->set + 1;
+        if (!sk_push_nid_postfix(name.dpname->entries, entry)) {
+            FreeNameEntry(entry);
+            PutError(MallocFailure);
+            DropDistPointName(name);
+            return;
+        }
+    }
+    name.dpname->modified = 1;
+    if (!ReencodeName(name.dpname)) DropDistPointName(name);
+}
+
+void SetupIssuingDistPoint(LibreSsl3X509Crl* crl) {
+    const auto& point = *static_cast<const LibreSsl3::Private::IssuingDistPoint*>(crl->idp);
+    int only = 0;
+    crl->idpFlags |= IdpPresent;
+    if (point.onlyuser > 0) {
+        ++only;
+        crl->idpFlags |= IdpOnlyUser;
+    }
+    if (point.onlyCA > 0) {
+        ++only;
+        crl->idpFlags |= IdpOnlyCa;
+    }
+    if (point.onlyattr > 0) {
+        ++only;
+        crl->idpFlags |= IdpOnlyAttr;
+    }
+    if (only > 1) crl->idpFlags |= IdpInvalid;
+    if (point.indirectCRL > 0) crl->idpFlags |= IdpIndirect;
+    if (point.onlysomereasons) {
+        crl->idpFlags |= IdpReasons;
+        const Asn1String& reasons = *point.onlysomereasons;
+        if (reasons.length > 0) crl->idpReasons = reasons.data[0];
+        if (reasons.length > 1) crl->idpReasons |= reasons.data[1] << 8;
+        crl->idpReasons &= AllCrlReasons;
+    }
+    if (point.distpoint) SetDistPointName(*point.distpoint, crl->crl->issuer);
+}
+
 bool CacheExtensions(LibreSsl3X509Crl* crl) {
     const LibreSsl3Stack* extensions = crl->crl->extensions;
-    if (HasSingleExtension(extensions, IssuingDistributionPointNid))
-        NotImplemented_nid_no_patch("d2i_X509_CRL: an issuing distribution point extension");
+    crl->idp = GetExtension(extensions, IssuingDistributionPointNid, nullptr, nullptr);
+    if (crl->idp) SetupIssuingDistPoint(crl);
     crl->akid = GetExtension(extensions, AuthorityKeyIdNid, nullptr, nullptr);
     crl->crlNumber = static_cast<Asn1String*>(GetExtension(extensions, CrlNumberNid, nullptr, nullptr));
     crl->baseCrlNumber = static_cast<Asn1String*>(GetExtension(extensions, DeltaCrlNid, nullptr, nullptr));

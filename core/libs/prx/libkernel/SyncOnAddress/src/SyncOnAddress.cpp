@@ -446,9 +446,18 @@ int UmtxNwakePrivate(void* object, std::uint64_t value) {
     if (object == nullptr) {
         return GUEST_EFAULT;
     }
+    constexpr std::int32_t batchSize = 128;
     const auto* addresses = static_cast<void* const*>(object);
-    for (std::int32_t index = 0; index < count; ++index) {
-        WakeAddress(reinterpret_cast<std::uintptr_t>(addresses[index]), std::numeric_limits<std::int32_t>::max(), true);
+    void* batch[batchSize];
+    for (std::int32_t position = 0; position < count;) {
+        const std::int32_t chunk = std::min(count - position, batchSize);
+        if (!GuestCopyIn_nid_no_patch(batch, addresses + position, static_cast<std::size_t>(chunk) * sizeof(void*))) {
+            return GUEST_EFAULT;
+        }
+        for (std::int32_t index = 0; index < chunk; ++index) {
+            WakeAddress(reinterpret_cast<std::uintptr_t>(batch[index]), std::numeric_limits<std::int32_t>::max(), true);
+        }
+        position += chunk;
     }
     return 0;
 }
@@ -1313,13 +1322,20 @@ int APS5_VABI _umtx_op_nid_postfix(void* object, int operation, std::uint64_t va
         case UMTX_OP_MUTEX_WAKE:
             error = MutexWake(static_cast<UserMutex*>(object));
             break;
-        case UMTX_OP_SET_CEILING:
-            if (object == nullptr || (std::atomic_ref<std::uint32_t>(static_cast<UserMutex*>(object)->flags).load() & UMUTEX_PRIO_PROTECT) == 0) {
-                error = object == nullptr ? GUEST_EFAULT : GUEST_EINVAL;
+        case UMTX_OP_SET_CEILING: {
+            std::optional<std::uint32_t> flags;
+            if (object != nullptr) {
+                flags = TryLoadAddressValue(&static_cast<UserMutex*>(object)->flags);
+            }
+            if (!flags) {
+                error = GUEST_EFAULT;
+            } else if ((*flags & UMUTEX_PRIO_PROTECT) == 0) {
+                error = GUEST_EINVAL;
             } else {
                 NotImplemented_nid_no_patch("_umtx_op ceiling of a priority-protected umutex");
             }
             break;
+        }
         case UMTX_OP_CV_WAIT:
             error = ConditionWait(static_cast<UserCondition*>(object), static_cast<UserMutex*>(sizeArgument), value, timeArgument, caller);
             break;
