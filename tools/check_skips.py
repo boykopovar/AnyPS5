@@ -93,6 +93,32 @@ def skip_summary(output):
     return f"the test stated no reason; its output starts with: {first}" if first else "the test stated no reason and wrote no output"
 
 
+def allowed_entries(path):
+    if path is None:
+        return {}
+    entries = {}
+    for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+        if not line.strip() or line.startswith("#"):
+            continue
+        parts = [part.strip() for part in line.split("\t")]
+        if len(parts) != 2 or not all(parts):
+            raise ValueError(f"{path}:{number}: expected test name and exact skip reason")
+        name, reason = parts
+        if name in entries:
+            raise ValueError(f"{path}:{number}: duplicate allowed skip test")
+        entries[name] = reason
+    return entries
+
+
+def allowed_skip(name, output, entries):
+    if name not in entries:
+        return False
+    messages = [line.strip() for line in output.splitlines() if line.strip().startswith(name + ": ")]
+    expected = f"{name}: {entries[name]}"
+    other_reasons = [line for line in output.splitlines() if SKIP_REASON.search(line) and line.strip() != expected]
+    return messages == [expected] and not other_reasons
+
+
 def skips(path, require_tests=False):
     root = ET.parse(path).getroot()
     if root.tag not in ("testsuite", "testsuites"):
@@ -135,16 +161,18 @@ def main(argv=None):
     output.add_argument("--json", action="store_true", help="emit skip reasons and policy decisions as JSON")
     output.add_argument("--list", action="store_true", help="print the skipped tests and why the file says they skipped")
     parser.add_argument("--require-tests", action="store_true", help="fail if the report contains no testcases")
+    parser.add_argument("--allowed", type=Path, help="tab-separated test names and exact skip reasons")
     args = parser.parse_args(argv)
     try:
         found = sorted(skips(args.junit, require_tests=args.require_tests))
+        allowed = allowed_entries(args.allowed)
     except ET.ParseError as error:
         parser.error(f"{args.junit}: {error}")
     except (OSError, ValueError) as error:
         parser.error(str(error))
     output = io.StringIO()
     with contextlib.redirect_stdout(output):
-        status = report(args, found)
+        status = report(args, found, allowed)
     try:
         sys.stdout.write(output.getvalue())
         sys.stdout.flush()
@@ -161,7 +189,8 @@ def main(argv=None):
     return status
 
 
-def report(args, found):
+def report(args, found, allowed=None):
+    allowed = allowed or {}
     if args.list:
         for name, output in found:
             reason = next((match.group(0) for line in output.splitlines()
@@ -169,11 +198,12 @@ def report(args, found):
             print(f"{name}: {reason}")
         return 0
     if args.job == "windows":
-        unexpected = [name for name, output in found if not name.startswith(WINDOWS_PREFIX) and not symlink_privilege_limitation(name, output) and not device_limitations(output, (NO_DISPLAY, NO_VULKAN_DEVICE, NO_RAW_SOCKET)) and not high_refresh_limitation(output)]
+        unexpected = [name for name, output in found if not name.startswith(WINDOWS_PREFIX) and not symlink_privilege_limitation(name, output) and not device_limitations(output, (NO_DISPLAY, NO_VULKAN_DEVICE, NO_RAW_SOCKET)) and not high_refresh_limitation(output) and not allowed_skip(name, output, allowed)]
         expected = f"any {WINDOWS_PREFIX}* test, which the runner has no Vulkan driver for, or a test that reports no display or Vulkan device, a display without a 120 Hz mode or no permission to create a raw socket, or the symlink creation and readlink limit tests reporting unavailable Windows symbolic-link privileges"
     else:
         unexpected = [name for name, output in found if not device_limitations(output, (DEVICE_LIMITATION,)) and not high_refresh_limitation(output)
-                      and not (name == "guest_environment_binding_unload" and environment_loader_retention(output)) and not no_reserved_core(name, output)]
+                      and not (name == "guest_environment_binding_unload" and environment_loader_retention(output)) and not no_reserved_core(name, output)
+                      and not allowed_skip(name, output, allowed)]
         expected = "any test that reports the device limitation it needs, such as narrow subgroups, a missing extension, no display for a Vulkan window, a display without a 120 Hz mode or no permission to create a raw socket, or guest_environment_binding_unload reporting loader retention"
     if args.json:
         grouped = {}

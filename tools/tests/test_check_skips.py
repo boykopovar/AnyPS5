@@ -67,6 +67,44 @@ OTHER = [
 
 
 class SkipJsonTests(unittest.TestCase):
+    def test_allowed_entries_require_exact_test_reason(self):
+        reasons = (
+            ("sample_corpus_test", "TEST_CORPUS_DIR names no folder with a manifest.txt, skipped"),
+            ("sample_watch_test", "skipped, asynchronous write watch is unavailable"),
+            ("sample_budget_test", "skipped, no host memory heap for the spill allocator"),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            allowed = Path(directory) / "allowed_skips.txt"
+            allowed.write_text(
+                "# comment line\n\n" + "".join(f"{name}\t{reason}\n" for name, reason in reasons),
+                encoding="utf-8",
+            )
+            report = Path(directory) / "result.xml"
+            for name, reason in reasons:
+                for output, skipped_message, expected in ((f"{name}: {reason}", "SKIP_RETURN_CODE=77", 0),
+                                                          (f"{name}: skipped, assertion failed, coverage lost", "SKIP_RETURN_CODE=77", 1),
+                                                          (f"{name}: {reason}\n{name}: skipped, assertion failed", "SKIP_RETURN_CODE=77", 1),
+                                                          (f"{name}: {reason}", "assertion failed", 1)):
+                    with self.subTest(name=name, output=output, skipped_message=skipped_message):
+                        root = f'<testsuite><testcase name="{name}"><skipped message="{skipped_message}"/><system-out>{output}</system-out></testcase></testsuite>'
+                        report.write_text(root, encoding="utf-8")
+                        text = io.StringIO()
+                        with contextlib.redirect_stdout(text):
+                            status = check_skips.main([str(report), "--allowed", str(allowed), "--json"])
+                        self.assertEqual(status, expected)
+                        self.assertEqual(json.loads(text.getvalue())["unexpected"], [name] if expected else [])
+
+    def test_allowed_entries_reject_malformed_and_duplicate_lines(self):
+        with tempfile.TemporaryDirectory() as directory:
+            bad_line = Path(directory) / "bad.txt"
+            bad_line.write_text("missing_tab_reason\n", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                check_skips.allowed_entries(bad_line)
+            duplicate = Path(directory) / "dup.txt"
+            duplicate.write_text("test_a\treason 1\ntest_a\treason 2\n", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                check_skips.allowed_entries(duplicate)
+
     def test_policy_decisions_match_text_mode(self):
         import json
         with tempfile.TemporaryDirectory() as directory:
