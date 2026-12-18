@@ -6,6 +6,8 @@
 #include <cstdint>
 #include <cstring>
 #include <stdexcept>
+#include <thread>
+#include <vector>
 
 namespace {
 
@@ -130,6 +132,20 @@ int main(int argc, char** argv) {
         require(holding[3] >= initial[3] + 100016 && holding[1] >= initial[1]);
         require(malloc_usable_size_nid_postfix(small) == 16 && malloc_usable_size_nid_postfix(large) == 100000);
         require(malloc_usable_size_nid_postfix(nullptr) == 0 && usableCalls == 0);
+        std::vector<std::thread> workers;
+        workers.reserve(4);
+        for (int t = 0; t < 4; ++t) {
+            workers.emplace_back([&] {
+                std::array<std::byte, 0x40> threadStats{};
+                for (int i = 0; i < 4000; ++i) {
+                    require(malloc_usable_size_nid_postfix(small) == 16);
+                    write(threadStats, 0, std::uint16_t{0x28});
+                    write(threadStats, 2, std::uint16_t{1});
+                    require(malloc_stats_fast_nid_postfix(threadStats.data()) == 0);
+                }
+            });
+        }
+        for (auto& worker : workers) worker.join();
         ApplicationHeapFree_nid_no_patch(small);
         ApplicationHeapFree_nid_no_patch(large);
         const auto released = measure();

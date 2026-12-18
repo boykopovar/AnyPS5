@@ -289,7 +289,10 @@ void* ApplicationHeapRealign_nid_no_patch(void* pointer, std::size_t bytes, std:
     }
     requireAlignment(alignment);
     Realign realign;
-    {
+    if (const auto* api = publishedApi.load(std::memory_order_acquire); api != nullptr) {
+        if ((*api)[5] != nullptr) std::memcpy(&realign, &(*api)[5], sizeof(realign));
+        else realign = defaultRealign;
+    } else {
         std::unique_lock lock(heapMutex);
         ensureInitialized(lock);
         if (heapFailure) std::rethrow_exception(heapFailure);
@@ -334,7 +337,10 @@ namespace {
 
 int callStats(std::size_t index, const char* name, void* stats) {
     Stats callback;
-    {
+    if (const auto* api = publishedApi.load(std::memory_order_acquire); api != nullptr) {
+        if ((*api)[index] == nullptr) throw std::runtime_error(std::string(name) + ": implemented only for an application allocator that provides it");
+        std::memcpy(&callback, &(*api)[index], sizeof(callback));
+    } else {
         std::unique_lock lock(heapMutex);
         ensureInitialized(lock);
         if (heapFailure) std::rethrow_exception(heapFailure);
@@ -359,7 +365,12 @@ int ApplicationHeapStatsFast_nid_no_patch(void* stats) {
 
 std::size_t ApplicationHeapUsableSize_nid_no_patch(void* pointer) {
     UsableSize usableSize = nullptr;
-    {
+    if (const auto* api = publishedApi.load(std::memory_order_acquire); api != nullptr) {
+        if (heapKind.load(std::memory_order_relaxed) != 1) {
+            if ((*api)[9] == nullptr) throw std::runtime_error("malloc_usable_size: implemented only for an application allocator that provides it");
+            std::memcpy(&usableSize, &(*api)[9], sizeof(usableSize));
+        }
+    } else {
         std::unique_lock lock(heapMutex);
         ensureInitialized(lock);
         if (heapFailure) std::rethrow_exception(heapFailure);
