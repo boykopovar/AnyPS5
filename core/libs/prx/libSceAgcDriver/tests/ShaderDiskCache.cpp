@@ -1314,7 +1314,7 @@ void verifySpecializedStore() {
     require(after.specializedHits == before.specializedHits + 1 && after.specializedMisses == before.specializedMisses + 2, "the specialized loads were not counted");
     require(after.writes == before.writes && after.planWrites == before.planWrites, "a specialized module was counted as another entry kind");
 
-    const auto path = ShaderDiskCache::EntryDirectory() / ShaderDiskCache::EntryName(key);
+    const auto path = ShaderDiskCache::EntryDirectory() / ShaderDiskCache::EntryName(ShaderDiskCache::StoredSpecializedKey(key));
     std::vector<std::byte> file;
     require(ReadWholeFile(path, file), "cannot read the specialized entry back");
 #ifdef _WIN32
@@ -1470,7 +1470,7 @@ void verifyLongHostPaths() {
     requireSameVariant(variant, loaded, "long-path load round trip");
     const std::vector<std::byte> specializedKey{std::byte{0x6c}, std::byte{0x6f}, std::byte{0x6e}, std::byte{0x67}};
     const std::vector<std::uint32_t> specializedWords{0x07230203u, 0x00010600u, 0u, 16u, 0u, 0x00020011u, 1u};
-    files.push_back(entries / EntryName(specializedKey));
+    files.push_back(entries / EntryName(StoredSpecializedKey(specializedKey)));
     ShaderDiskCache::StoreSpecialized(specializedKey, specializedWords);
     ShaderDiskCache::Flush();
     std::vector<std::uint32_t> specializedLoaded;
@@ -3372,7 +3372,7 @@ void verifyFrontEndVersions() {
     Flush();
     std::vector<std::uint32_t> loadedWords;
     require(LoadSpecialized(specializedKey, loadedWords) && loadedWords == specializedWords, "the specialized fixture does not load");
-    const auto& fullKey = specializedKey;
+    const auto fullKey = StoredSpecializedKey(specializedKey);
     const auto specializedPath = EntryDirectory() / EntryName(fullKey);
     std::vector<std::byte> specializedFile;
     require(ReadWholeFile(specializedPath, specializedFile), "cannot read the specialized fixture back");
@@ -3526,13 +3526,20 @@ std::vector<std::vector<std::byte>> specializedEntryKeys() {
     return keys;
 }
 
+std::vector<std::byte> bareSpecializedKey(const std::vector<std::byte>& stored) {
+    const auto suffix = ShaderDiskCache::StoredSpecializedKey({});
+    require(stored.size() >= suffix.size() && std::equal(suffix.begin(), suffix.end(), stored.end() - static_cast<std::ptrdiff_t>(suffix.size())), "a specialized entry's key does not end with this run's switches");
+    return {stored.begin(), stored.end() - static_cast<std::ptrdiff_t>(suffix.size())};
+}
+
 void writeOlderSpecialized(const std::vector<std::byte>& key, std::vector<std::uint32_t> words, SpirvContentHash input) {
     ShaderDiskCache::StoreSpecialized(key, std::move(words), input);
     ShaderDiskCache::Flush();
-    const auto path = ShaderDiskCache::EntryDirectory() / ShaderDiskCache::EntryName(key);
+    const auto stored = ShaderDiskCache::StoredSpecializedKey(key);
+    const auto path = ShaderDiskCache::EntryDirectory() / ShaderDiskCache::EntryName(stored);
     std::vector<std::byte> file;
     require(ReadWholeFile(path, file), "cannot read the specialized entry back");
-    restampFrontVersion(file, key, ShaderDiskCache::FrontVersion() ^ 0x5au);
+    restampFrontVersion(file, stored, ShaderDiskCache::FrontVersion() ^ 0x5au);
     require(WriteFileAtomically(path, file), "cannot write the specialized entry of an older front end");
 }
 
@@ -3591,8 +3598,8 @@ void verifySpecializedReuse(const std::filesystem::path& self) {
     };
     std::vector<Original> originals;
     for (const auto& key : keys) {
-        Original original{key, {}, {}};
-        require(ShaderDiskCache::FindSpecialized(key, original.words, original.input) == ShaderDiskCache::LoadStatus::Loaded && original.input != SpirvContentHash{}, "a specialized module did not record its final step input");
+        Original original{bareSpecializedKey(key), {}, {}};
+        require(ShaderDiskCache::FindSpecialized(original.key, original.words, original.input) == ShaderDiskCache::LoadStatus::Loaded && original.input != SpirvContentHash{}, "a specialized module did not record its final step input");
         originals.push_back(std::move(original));
     }
     const auto requireRepaired = [&](const char* what) {
@@ -3752,9 +3759,9 @@ void verifyEntryRefresh() {
     const std::vector<std::uint32_t> specializedWords{0x07230203u, 0x00010600u, 0u, 16u, 0u, 0x00020011u, 5u};
     StoreSpecialized(specializedKey, specializedWords, {0x99u, 0xaau});
     Flush();
-    const auto specializedPath = EntryDirectory() / EntryName(specializedKey);
+    const auto specializedPath = EntryDirectory() / EntryName(StoredSpecializedKey(specializedKey));
     auto specializedFile = readEntry(specializedPath);
-    restampFrontVersion(specializedFile, specializedKey, FrontVersion() ^ 0x5au);
+    restampFrontVersion(specializedFile, StoredSpecializedKey(specializedKey), FrontVersion() ^ 0x5au);
     require(WriteFileAtomically(specializedPath, specializedFile), "cannot write the stale specialized entry");
     before = Totals();
     require(RefreshSpecialized(specializedKey, specializedWords, {0x99u, 0xaau}), "a reused specialized module was not refreshed in place");

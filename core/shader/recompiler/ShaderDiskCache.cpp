@@ -2836,14 +2836,18 @@ void StorePlan(std::vector<std::byte> key, std::shared_ptr<const IrResourcePlan>
     if (instance.Enabled() && plan != nullptr) instance.StorePlan(std::move(key), std::move(plan));
 }
 
+std::vector<std::byte> StoredSpecializedKey(std::span<const std::byte> key) {
+    const auto& switches = switchKey();
+    std::vector<std::byte> full(key.begin(), key.end());
+    full.insert(full.end(), switches.begin(), switches.end());
+    return full;
+}
+
 LoadStatus FindSpecialized(std::span<const std::byte> key, std::vector<std::uint32_t>& words, SpirvContentHash& input, bool* pending, std::size_t expectedWords) {
     auto& instance = store();
     if (pending != nullptr) *pending = false;
     if (!instance.Enabled()) return LoadStatus::Absent;
-    const auto& switches = switchKey();
-    std::vector<std::byte> full(key.begin(), key.end());
-    full.insert(full.end(), switches.begin(), switches.end());
-    return instance.FindSpecialized(full, words, input, pending, expectedWords);
+    return instance.FindSpecialized(StoredSpecializedKey(key), words, input, pending, expectedWords);
 }
 
 bool LoadSpecialized(std::span<const std::byte> key, std::vector<std::uint32_t>& words, bool* pending, std::size_t expectedWords) {
@@ -2867,10 +2871,7 @@ std::shared_ptr<const CompiledVariant> Refresh(std::span<const std::byte> key, c
 bool RefreshSpecialized(std::span<const std::byte> key, std::span<const std::uint32_t> words, const SpirvContentHash& input) {
     auto& instance = store();
     if (!instance.Enabled()) return false;
-    const auto& switches = switchKey();
-    std::vector<std::byte> full(key.begin(), key.end());
-    full.insert(full.end(), switches.begin(), switches.end());
-    return instance.RefreshSpecialized(full, words, input);
+    return instance.RefreshSpecialized(StoredSpecializedKey(key), words, input);
 }
 
 void NoteSpecializedFrontEndChange(bool reused) {
