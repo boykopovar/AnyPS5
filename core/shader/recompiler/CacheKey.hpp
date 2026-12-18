@@ -2,6 +2,7 @@
 #define CORE_SHADER_RECOMPILER_CACHEKEY_HPP
 
 #include "Recompiler.hpp"
+#include "PipelineSpecialization.hpp"
 #include "RdnaDecoder/RdnaDescriptorFormat.hpp"
 #include "prx/libc/include/HostThreadLocal.hpp"
 #include <algorithm>
@@ -315,6 +316,12 @@ private:
         append(key, value.outputPerPrimitiveGranularity);
     }
 
+    static void append(std::vector<std::uint64_t>& key, const DescriptorTargetLimits& value) {
+        for (const auto limit : {value.stageResources, value.stageStorageBuffers, value.stageSampledImages, value.stageStorageImages, value.stageSamplers, value.setStorageBuffers, value.setSampledImages, value.setStorageImages, value.setSamplers, value.imageTable, value.storageTable, value.samplerTable}) append(key, limit);
+        for (const auto limit : {value.heapSamplers, value.heapSampledImages, value.heapStorageImages, value.afterBindStageResources, value.afterBindStageStorageBuffers, value.afterBindStageSampledImages, value.afterBindStageStorageImages, value.afterBindStageSamplers, value.afterBindSetStorageBuffers, value.afterBindSetSampledImages, value.afterBindSetStorageImages, value.afterBindSetSamplers}) append(key, limit);
+        append(key, value.missingPlaceholderHeaps);
+    }
+
     static void append(std::vector<std::uint64_t>& key, const TessellationTargetLimits& value) {
         append(key, value.maxPatchSize);
         append(key, value.maxControlPerVertexInputComponents);
@@ -410,6 +417,7 @@ private:
         append(key, value.spannedUnreachableVerify);
         append(key, value.bindlessImages);
         append(key, value.twoLaneSpanReadInline);
+        if (value.bindlessImages || PipelineSpecialization::RuntimeDescriptorFields(true)) append(key, value.descriptorLimits);
         append(key, value.allowBdaLookupUnroll);
     }
 };

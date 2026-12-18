@@ -14,7 +14,7 @@ namespace AgcDriver::Graphics {
 
 class DescriptorHeap {
 public:
-    static constexpr std::uint32_t MaxViews = 16u;
+    static constexpr std::uint32_t MaxViews = 1u << 5u;
     enum class Array : std::uint32_t { Samplers, SampledImages, StorageImages, Count };
     struct Capacities {
         std::uint32_t samplers;
@@ -41,6 +41,7 @@ public:
     static Capacities DeviceCapacities(const Context& context);
     static StageReservation PerDrawReservation(const Context& context);
     static std::optional<std::string> Unfit(const Capacities& capacities);
+    static bool SupportsLayout(const Context& context, const Capacities& capacities, VkShaderStageFlags stages);
     static LayoutBindings Bindings(const Capacities& capacities, VkShaderStageFlags stages);
     VkDescriptorSetLayout Layout(VkShaderStageFlags stages);
     VkDescriptorSetLayout EmptyLayout();
@@ -54,6 +55,7 @@ public:
     bool Live(Array array, std::uint32_t slot) const;
     std::uint32_t LiveSlots(Array array) const;
     std::uint32_t PendingReleases() const;
+    bool HasFreeSlot(Array array) const;
     void Bind(VkCommandBuffer commands, VkPipelineBindPoint bindPoint, VkPipelineLayout pipelineLayout, VkShaderStageFlags stages);
 
 private:
@@ -88,7 +90,7 @@ private:
     VkDescriptorSetLayout emptyLayout = VK_NULL_HANDLE;
     VkDescriptorBufferInfo header{VK_NULL_HANDLE, 0, 0};
     mutable std::mutex mutex;
-    std::deque<View> views;
+    std::vector<View> views;
     std::array<Slots, static_cast<std::size_t>(Array::Count)> arrays;
 };
 

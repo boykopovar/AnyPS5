@@ -33,6 +33,7 @@ struct PassAccess {
     bool anyReads = false;
     bool anyWrites = false;
     GuestRangeList writeOnly = {};
+    bool bindlessImageReads = false;
 };
 
 enum class PassHazard : std::uint8_t { None, ReadAfterWrite, WriteAfterWrite, WriteAfterRead, Image, UnknownRead, UnknownWrite };
@@ -96,6 +97,7 @@ private:
     std::uint64_t pass = 0;
     bool anyReads = false;
     bool anyWrites = false;
+    bool bindlessImageReads = false;
 };
 
 }
