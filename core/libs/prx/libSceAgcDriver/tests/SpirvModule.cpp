@@ -1,3 +1,4 @@
+#include "SpirvBackend/SpirvIdTable.hpp"
 #include "SpirvBackend/SpirvModule.hpp"
 #include "SpirvBackend/SpirvSpecialization.hpp"
 #include "Recompiler.hpp"
@@ -50,6 +51,18 @@ std::size_t declared(const SpirvModule& module, std::uint32_t opcode) {
     const auto counts = opcodeCounts(module.Finalize());
     const auto found = counts.find(opcode);
     return found == counts.end() ? 0 : found->second;
+}
+
+void testIdTableForgetsClearedIds() {
+    SpirvIdTable<std::uint32_t> table;
+    check(table.Empty() && !table.Contains(7u), "a new id table holds an id");
+    check(table.Emplace(7u, 70u), "an id table refused a new id");
+    check(!table.Emplace(7u, 71u) && *table.Find(7u) == 70u, "an id table replaced a value it already holds");
+    table.Set(7u, 72u);
+    check(*table.Find(7u) == 72u && !table.Contains(6u) && !table.Contains(8u), "an id table mixed up its ids");
+    table.Clear();
+    check(table.Empty() && table.Find(7u) == nullptr, "a cleared id table still holds an id");
+    check(table.Emplace(7u, 73u) && *table.Find(7u) == 73u && !table.Empty(), "a cleared id table refused an id");
 }
 
 void testRepeatedTypesShareOneId() {
@@ -1362,6 +1375,7 @@ int main() {
     testPrivateCompositeTableLoadFolding();
     testSelectTreeOverSpecializedFormatFolds();
     testSpecializedIdentitiesFold();
+    testIdTableForgetsClearedIds();
     testRepeatedTypesShareOneId();
     testOperandShapesDoNotCollide();
     testOperandKindsAgree();
