@@ -1478,6 +1478,26 @@ std::vector<ShaderRecompiler::MemoryRegion> ShaderMemory::TakeRecentRegions() {
     return result;
 }
 
+bool ShaderMemory::ReadWords(std::uint64_t address, std::span<std::uint32_t> values) {
+    bool complete = false;
+    try {
+        complete = readWords(this, address, values.data(), values.size());
+    } catch (...) {
+        if (std::exchange(queuedWritesRecorded, false)) GuestMemory::SubmitQueuedWrites();
+        throw;
+    }
+    if (std::exchange(queuedWritesRecorded, false)) GuestMemory::SubmitQueuedWrites();
+    if (complete && std::none_of(pinned.begin(), pinned.end(), [&](const auto& run) { return run.first == address && std::ranges::equal(run.second, values); })) pinned.emplace_back(address, std::vector<std::uint32_t>(values.begin(), values.end()));
+    return complete;
+}
+
+std::vector<ShaderRecompiler::MemoryRegion> ShaderMemory::PinnedRegions() const {
+    std::vector<ShaderRecompiler::MemoryRegion> regions;
+    regions.reserve(pinned.size());
+    for (const auto& [address, words] : pinned) regions.push_back({address, std::as_bytes(std::span(words))});
+    return regions;
+}
+
 void AppendSharedWords(std::vector<SharedWords>& shared, std::size_t region, std::size_t first, std::span<const std::byte> bytes, std::span<const std::shared_ptr<const ShaderRecompiler::SrtGuestWords>> blocks) {
     const auto address = reinterpret_cast<std::uintptr_t>(bytes.data());
     const auto count = bytes.size() / sizeof(std::uint32_t);
