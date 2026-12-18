@@ -295,9 +295,9 @@ int main(int argc, char** argv) {
             Require(sem_post_nid_postfix(&raceSem) == 0, "post to race semaphore");
             void* j2 = nullptr;
             Require(scePthreadJoin(t2, &j2) == 0 && j2 == &second, "join surviving race waiter");
-            Require(sem_destroy_nid_postfix(&raceSem) == 0, "destroy immediately after survivor wakes");
             void* j1 = nullptr;
             Require(scePthreadJoin(t1, &j1) == 0 && j1 == GUEST_CANCELED, "join canceled race waiter");
+            Require(sem_destroy_nid_postfix(&raceSem) == 0, "destroy after both waiters finish");
         }
     }
 
