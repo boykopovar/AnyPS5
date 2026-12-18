@@ -2687,8 +2687,8 @@ void InitialTextureDcc(AgcDriver::VulkanDevice& device, std::uint32_t samples) {
 void NativeFmask(std::unique_ptr<AgcDriver::VulkanDevice>& device, std::uint32_t samples) {
     using namespace AgcDriver::Graphics;
     const auto shift = static_cast<std::uint32_t>(std::countr_zero(samples));
-    const std::uint32_t format = samples == 2u ? 159u : 166u;
-    const std::uint32_t expandedIndices = samples == 2u ? 0x10u : 0x76543210u;
+    const std::uint32_t format = samples == 2u ? 159u : samples == 4u ? 161u : 166u;
+    const std::uint32_t expandedIndices = samples == 2u ? 0x10u : samples == 4u ? 0x32103210u : 0x76543210u;
     Block colorMemory(4u * BlockBytes, true);
     Block dcc(BlockBytes, true);
     Block cmask(BlockBytes, true);
@@ -2719,6 +2719,8 @@ void NativeFmask(std::unique_ptr<AgcDriver::VulkanDevice>& device, std::uint32_t
             state.quadSampleMask.fill(static_cast<std::uint16_t>(1u << sample));
             Draw(*device, state, 0u, 2u, pixel);
         }
+        Require(ResidentOwnersOver(fmask.Address(), 1u, false) != 0u, "native FMASK plane is missing from the resident owner footprint");
+        Require(!GpuOwnedRanges(fmask.Address(), 1u).empty(), "native FMASK plane is missing from GPU-owned ranges");
         const auto native = LoadSamples(*device, TargetDescriptor(colorMemory, shift), samples);
         std::vector<std::uint32_t> covered;
         for (std::uint32_t pixel = 0; pixel < Side * Side; ++pixel) {
@@ -2814,6 +2816,19 @@ void NativeFmask(std::unique_ptr<AgcDriver::VulkanDevice>& device, std::uint32_t
         Draw(*device, TargetState(withoutCmask));
         const auto uncompressed = LoadSamples(*device, TargetDescriptor(colorMemory, shift), samples);
         Require(std::find(uncompressed.begin(), uncompressed.end(), Drawn) != uncompressed.end(), "tracking native FMASK broke ordinary DCC rendering without CMASK");
+        device->SubmitRecorded(true);
+        device->WaitIdle();
+        ClearMultisampleTargets(device->Device());
+        ClearCachedTextures(device->Device());
+        cx[0x31c] = (cx[0x31c] | 0x2000u) & ~0x10000000u;
+        cx[0x31f] = static_cast<std::uint32_t>(cmask.Address() >> 8u);
+        cx[0x398] = static_cast<std::uint32_t>(cmask.Address() >> 40u);
+        cx[0x325] = 0u;
+        cx[0x3a8] = 0u;
+        const auto withoutDcc = DecodeColorBuffer(cx, 0u);
+        Require(withoutDcc.dccAddress == 0u && withoutDcc.cmaskAddress == cmask.Address() && withoutDcc.samples == samples, "the no-DCC control lost its CMASK or sample count");
+        Draw(*device, TargetState(withoutDcc));
+        Require(ResidentOwnersOver(fmask.Address(), 1u, false) != 0u, "the FMASK plane of a target without DCC is missing from the resident owner footprint");
         device->SubmitRecorded(true);
         device->WaitIdle();
         ClearMultisampleTargets(device->Device());
@@ -2926,7 +2941,7 @@ int main(int argc, char** argv) {
         }
         if (argc == 3 && std::string_view(argv[1]) == "--cold-native-fmask") {
             const auto samples = static_cast<std::uint32_t>(std::stoul(argv[2]));
-            Require(samples == 2u || samples == 8u, "the cold native FMASK probe requires two or eight samples");
+            Require(samples == 2u || samples == 4u || samples == 8u, "the cold native FMASK probe requires two, four or eight samples");
             const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(*device);
             if (!context.storageImageMultisample || (context.limits.framebufferColorSampleCounts & samples) == 0u) {
                 std::printf("cold native FMASK skipped, the device does not render or store %u-sample color\n", samples);
