@@ -136,6 +136,7 @@ extern "C" int APS5_VABI pthread_once_nid_postfix(
     bool updated = false;
     try {
         updated = WriteControlStateLocked(control, 1);
+        if (!updated) WriteControlStateLocked(control, 0);
     } catch (...) {
         try {
             WriteControlStateLocked(control, 0);
