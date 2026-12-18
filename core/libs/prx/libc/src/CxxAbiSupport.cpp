@@ -6,6 +6,8 @@
 #endif
 
 #include "prx/libc/include/specifics/itanium/CxxAbi.hpp"
+#include <array>
+#include <atomic>
 #include <cerrno>
 #include <cstdint>
 #include <cstdio>
@@ -26,6 +28,39 @@
 
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
+
+namespace {
+
+constexpr std::size_t ReaderShardCount = 64;
+
+struct alignas(64) ReaderShard {
+    std::mutex mutex;
+};
+
+class DistributedReadWriteSync {
+public:
+    std::unique_lock<std::mutex> LockRead() {
+        return std::unique_lock(shards[ThreadSlot()].mutex);
+    }
+
+    std::array<std::unique_lock<std::mutex>, ReaderShardCount> LockWrite() {
+        std::array<std::unique_lock<std::mutex>, ReaderShardCount> locks;
+        for (std::size_t i = 0; i < ReaderShardCount; ++i)
+            locks[i] = std::unique_lock(shards[i].mutex);
+        return locks;
+    }
+
+private:
+    static std::size_t ThreadSlot() {
+        static std::atomic<std::size_t> nextSlot{0};
+        thread_local const std::size_t slot = nextSlot.fetch_add(1, std::memory_order_relaxed) % ReaderShardCount;
+        return slot;
+    }
+
+    std::array<ReaderShard, ReaderShardCount> shards;
+};
+
+}
 
 extern "C" {
 
@@ -128,7 +163,11 @@ int APS5_VABI _ZSt13_Execute_onceRSt9once_flagPFiPvS1_PS1_ES1__nid_postfix(
         return writable;
     };
     int value = 0;
-    if (!readFlag(value)) return 1;
+    static DistributedReadWriteSync readWriteSync;
+    {
+        const auto readLock = readWriteSync.LockRead();
+        if (!readFlag(value) || value != 0) return 1;
+    }
     static std::mutex mutex;
     static std::condition_variable changed;
     static std::unordered_set<int*> running;
@@ -140,7 +179,12 @@ int APS5_VABI _ZSt13_Execute_onceRSt9once_flagPFiPvS1_PS1_ES1__nid_postfix(
     });
     errno = savedErrno;
     if (!readable || value != 0) return 1;
-    if (!writeFlag(0)) return 1;
+    bool writable = false;
+    {
+        const auto writeLocks = readWriteSync.LockWrite();
+        writable = writeFlag(0);
+    }
+    if (!writable) return 1;
     running.insert(flag);
     lock.unlock();
     bool initialized;
@@ -155,6 +199,7 @@ int APS5_VABI _ZSt13_Execute_onceRSt9once_flagPFiPvS1_PS1_ES1__nid_postfix(
     lock.lock();
     if (initialized) {
         try {
+            const auto writeLocks = readWriteSync.LockWrite();
             writeFlag(1);
         } catch (...) {
             running.erase(flag);
@@ -171,6 +216,16 @@ void APS5_VABI _ZNSt3__111__call_onceERVmPvPFvS2_E_nid_postfix(
     std::uint64_t* flag, void* argument, void (APS5_VABI *callback)(void*)
 ) {
     if (flag == nullptr) throw std::invalid_argument("call_once flag is null");
+    static DistributedReadWriteSync readWriteSync;
+    {
+        const auto readLock = readWriteSync.LockRead();
+        std::uint64_t fastState = 0;
+        const int fastSavedErrno = errno;
+        const bool fastReadable = GuestCopyIn_nid_no_patch(&fastState, flag, sizeof(fastState));
+        errno = fastSavedErrno;
+        if (!fastReadable) throw std::invalid_argument("call_once flag is unreadable");
+        if (fastState != 0 && fastState != 1) return;
+    }
     static std::mutex mutex;
     static std::condition_variable changed;
     std::unique_lock lock(mutex);
@@ -187,25 +242,37 @@ void APS5_VABI _ZNSt3__111__call_onceERVmPvPFvS2_E_nid_postfix(
         if (state != 0) return;
         if (callback == nullptr) throw std::invalid_argument("call_once callback is null");
         const std::uint64_t pending = 1;
-        if (!GuestCopyOut_nid_no_patch(flag, &pending, sizeof(pending)))
+        bool pendingWritten = false;
+        {
+            const auto writeLocks = readWriteSync.LockWrite();
+            pendingWritten = GuestCopyOut_nid_no_patch(flag, &pending, sizeof(pending));
+        }
+        if (!pendingWritten)
             throw std::invalid_argument("call_once flag is unwritable");
         lock.unlock();
         try {
             callback(argument);
         } catch (...) {
             lock.lock();
-            const std::uint64_t unset = 0;
-            GuestCopyOut_nid_no_patch(flag, &unset, sizeof(unset));
+            {
+                const auto writeLocks = readWriteSync.LockWrite();
+                const std::uint64_t unset = 0;
+                GuestCopyOut_nid_no_patch(flag, &unset, sizeof(unset));
+            }
             lock.unlock();
             changed.notify_all();
             throw;
         }
         lock.lock();
-        const std::uint64_t complete = UINT64_MAX;
-        const bool written = GuestCopyOut_nid_no_patch(flag, &complete, sizeof(complete));
-        if (!written) {
-            const std::uint64_t unset = 0;
-            GuestCopyOut_nid_no_patch(flag, &unset, sizeof(unset));
+        bool written = false;
+        {
+            const auto writeLocks = readWriteSync.LockWrite();
+            const std::uint64_t complete = UINT64_MAX;
+            written = GuestCopyOut_nid_no_patch(flag, &complete, sizeof(complete));
+            if (!written) {
+                const std::uint64_t unset = 0;
+                GuestCopyOut_nid_no_patch(flag, &unset, sizeof(unset));
+            }
         }
         lock.unlock();
         changed.notify_all();

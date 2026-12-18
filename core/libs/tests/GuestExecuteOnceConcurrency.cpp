@@ -107,6 +107,52 @@ static void ConcurrentRetry(bool throwing) {
     Require(state.exceptions == (throwing ? 1u : 0u));
 }
 
+struct PublishStressState {
+    int executeFlag = 0;
+    std::uint64_t callOnceFlag = 0;
+    int executePublished = 0;
+    int callOncePublished = 0;
+    std::atomic<unsigned> executeCalls{0};
+    std::atomic<unsigned> callOnceCalls{0};
+};
+
+static int APS5_VABI PublishExecuteOnce(void*, void* argument, void**) {
+    auto& state = *static_cast<PublishStressState*>(argument);
+    state.executeCalls.fetch_add(1, std::memory_order_relaxed);
+    state.executePublished = 1337;
+    return 1;
+}
+
+static void APS5_VABI PublishLibcxxCallOnce(void* argument) {
+    auto& state = *static_cast<PublishStressState*>(argument);
+    state.callOnceCalls.fetch_add(1, std::memory_order_relaxed);
+    state.callOncePublished = 7331;
+}
+
+static void RepeatedPublishStress() {
+    for (int iteration = 0; iteration < 64; ++iteration) {
+        PublishStressState state{};
+        std::promise<void> go;
+        auto start = go.get_future().share();
+        std::array<std::thread, 8> workers;
+        for (auto& worker : workers) {
+            worker = std::thread([&] {
+                start.wait();
+                for (int i = 0; i < 1000; ++i) {
+                    Require(execute(&state.executeFlag, PublishExecuteOnce, &state) == 1);
+                    Require(state.executePublished == 1337);
+                    _ZNSt3__111__call_onceERVmPvPFvS2_E_nid_postfix(&state.callOnceFlag, &state, PublishLibcxxCallOnce);
+                    Require(state.callOncePublished == 7331);
+                }
+            });
+        }
+        go.set_value();
+        for (auto& worker : workers) worker.join();
+        Require(state.executeFlag == 1 && state.executeCalls.load(std::memory_order_relaxed) == 1);
+        Require(state.callOnceFlag == UINT64_MAX && state.callOnceCalls.load(std::memory_order_relaxed) == 1);
+    }
+}
+
 int main(int argc, char** argv) {
     Require(argc == 2);
     if (std::strcmp(argv[1], "mangled") == 0) execute = _ZSt13_Execute_onceRSt9once_flagPFiPvS1_PS1_ES1__nid_postfix;
@@ -117,5 +163,6 @@ int main(int argc, char** argv) {
     IndependentFlags();
     ConcurrentRetry(false);
     ConcurrentRetry(true);
+    RepeatedPublishStress();
     IndependentFlags();
 }
