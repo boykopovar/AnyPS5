@@ -70,6 +70,8 @@ extern "C" int GuestSocketSetTcpLevelOption_nid_no_patch(std::uintptr_t native, 
 extern "C" int GuestSocketGetTcpLevelOption_nid_no_patch(std::uintptr_t native, GuestSockets::SocketOptionState* state, bool tcp, int option, void* value, std::uint32_t* length);
 extern "C" int GuestSocketSetIpLevelOption_nid_no_patch(std::uintptr_t native, GuestSockets::SocketOptionState* state, bool ipv4, bool datagram, int option, const void* value, std::uint32_t length);
 extern "C" int GuestSocketGetIpLevelOption_nid_no_patch(GuestSockets::SocketOptionState* state, bool ipv4, bool datagram, int option, void* value, std::uint32_t* length);
+extern "C" int GuestSocketSetSocketLevelOption_nid_no_patch(std::uintptr_t native, GuestSockets::SocketOptionState* state, int family, int type, int option, const void* value, std::uint32_t length);
+extern "C" int GuestSocketGetSocketLevelOption_nid_no_patch(std::uintptr_t native, GuestSockets::SocketOptionState* state, int family, int type, int option, void* value, std::uint32_t* length);
 extern "C" int GuestSocketSetLinger_nid_no_patch(std::uintptr_t native, const void* value, std::uint32_t length);
 extern "C" int GuestSocketGetLinger_nid_no_patch(std::uintptr_t native, void* value, std::uint32_t* length);
 
