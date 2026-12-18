@@ -142,6 +142,11 @@ inline bool ReplaceWindowsFile(std::filesystem::path target, const std::string& 
     if (target.filename().native().find(L':') != std::wstring::npos) return false;
     const auto fail = [&] { throw Domain::RelinkerException("Cannot open output file: " + path); };
     std::error_code error;
+    const bool doubleSeparator = target.native().size() >= 2 && target.native().find_first_not_of(L"\\/") >= 2;
+    if (target.is_relative() && !doubleSeparator) {
+        target = std::filesystem::absolute(target, error);
+        if (error) fail();
+    }
     const auto attributes = GetFileAttributesW(target.c_str());
     if (attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
         WIN32_FIND_DATAW entry{};
