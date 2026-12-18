@@ -152,6 +152,41 @@ void CheckPunctuationAndWiden() {
     _ZNSt5ctypeIwE2idE_nid_postfix = savedCtypeId;
 }
 
+void CheckNullCallbacks() {
+    const std::uint64_t savedPunctId = _ZNSt8numpunctIwE2idE_nid_postfix;
+    const std::uint64_t savedCtypeId = _ZNSt5ctypeIwE2idE_nid_postfix;
+    if (_ZNSt8numpunctIwE2idE_nid_postfix == 0) _ZNSt8numpunctIwE2idE_nid_postfix = 1;
+    if (_ZNSt5ctypeIwE2idE_nid_postfix == 0) _ZNSt5ctypeIwE2idE_nid_postfix = 2;
+    const std::uint64_t punctId = _ZNSt8numpunctIwE2idE_nid_postfix;
+    const std::uint64_t ctypeId = _ZNSt5ctypeIwE2idE_nid_postfix;
+    const std::size_t maxId = punctId > ctypeId ? punctId : ctypeId;
+    std::vector<GuestLocale::Facet*> facets(maxId + 1, nullptr);
+    GuestLocale::WideNumpunctVtable numpunct = g_wideGroupVtable;
+    GuestLocale::WideNumpunctFacet punct{{&numpunct.facet, 1, 0}, nullptr, u',', u'\'', nullptr, nullptr};
+    GuestLocale::WideCtypeVtable ctype{};
+    ctype.facet = {FacetNop, FacetDelete, FacetRetain, FacetRelease};
+    ctype.widenMethods[1] = reinterpret_cast<const void*>(CustomWidenRange);
+    GuestLocale::Facet ctypeFacet{&ctype.facet, 1, 0};
+    facets[punctId] = &punct.base;
+    facets[ctypeId] = &ctypeFacet;
+    GuestLocale::Implementation implementation{{nullptr, 1, 0}, facets.data(), facets.size(), 0, false, "C"};
+    GuestLocale::Implementation* locale = &implementation;
+    g_grouping = "\3";
+    numpunct.decimalPoint = nullptr;
+    Require(Throws([&] { PutWideFloat(&locale, 0, 0, "12345.67"); }), "wide _Fput rejects a null numpunct decimalPoint");
+    numpunct.decimalPoint = g_wideGroupVtable.decimalPoint;
+    numpunct.thousandsSep = nullptr;
+    Require(Throws([&] { PutWideFloat(&locale, 0, 0, "12345.67"); }), "wide _Fput rejects a null numpunct thousandsSep");
+    numpunct.thousandsSep = g_wideGroupVtable.thousandsSep;
+    numpunct.grouping = nullptr;
+    Require(Throws([&] { PutWideFloat(&locale, 0, 0, "12345.67"); }), "wide _Fput rejects a null numpunct grouping");
+    numpunct.grouping = g_wideGroupVtable.grouping;
+    ctype.widenMethods[1] = nullptr;
+    Require(Throws([&] { PutWideFloat(&locale, 0, 0, "12345.67"); }), "wide _Fput rejects a null ctype widenRange");
+    _ZNSt8numpunctIwE2idE_nid_postfix = savedPunctId;
+    _ZNSt5ctypeIwE2idE_nid_postfix = savedCtypeId;
+}
+
 void CheckErrors() {
     GuestLocale::Implementation** classic = &_ZSt21_sceLibcClassicLocale_nid_postfix;
     GuestLocale::IosBase ios{};
@@ -182,6 +217,7 @@ int main() {
     ApplicationHeapRegister_nid_no_patch(api.data());
     CheckFormatting();
     CheckPunctuationAndWiden();
+    CheckNullCallbacks();
     CheckErrors();
     std::puts("libc internal wide num_put float field checks passed");
     return 0;

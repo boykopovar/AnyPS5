@@ -149,6 +149,8 @@ std::vector<std::uint16_t> WidenDigits(const GuestLocale::Implementation& locale
         using WideWidenRange = const char* (APS5_VABI*)(const GuestLocale::Facet*, const char*, const char*, std::uint16_t*);
         WideWidenRange widenRange{};
         std::memcpy(&widenRange, &vtable.widenMethods[1], sizeof(widenRange));
+        if (widenRange == nullptr)
+            throw std::invalid_argument("num_put<wchar_t>::_Fput: invalid ctype widen callback");
         widenRange(ctype, digits, digits + count, result.data());
         return result;
     }
@@ -215,6 +217,8 @@ GuestLocale::OutputIterator APS5_VABI _ZNKSt7num_putIwSt19ostreambuf_iteratorIwS
     GuestLocale::WideNumpunctVtable vtable{};
     if (!CopyIn(vtable, reinterpret_cast<const GuestLocale::WideNumpunctVtable*>(punctFacet.base.vtable)))
         throw std::invalid_argument("num_put<wchar_t>::_Fput: unreadable numpunct vtable");
+    if (vtable.decimalPoint == nullptr || vtable.thousandsSep == nullptr || vtable.grouping == nullptr)
+        throw std::invalid_argument("num_put<wchar_t>::_Fput: invalid numpunct callback");
     std::size_t groupEnd = exponent;
     if (pointOffset != std::string::npos) {
         groupEnd = pointOffset;
