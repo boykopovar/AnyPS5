@@ -242,9 +242,58 @@ void TestErrorHandlingAndGuestMemorySafety() {
     readOnlyEntryTable.table[3] = EncodePackedPtr(unreadableImpl);
     RequireThrows([&] { _ZN3WTF15AtomStringTableD1Ev(&readOnlyEntryTable); });
 
+    auto* meta = reinterpret_cast<unsigned*>(readOnlyEntryTable.table);
+    meta[AtomStringTableSizeOffset] = 0xFFFFFFFFu;
+    meta[AtomStringTableSizeMaskOffset] = 0xFFFFFFFEu;
+    meta[AtomStringTableKeyCountOffset] = 1u;
+    RequireThrows([&] { _ZN3WTF15AtomStringTableD1Ev(&readOnlyEntryTable); });
+
+    meta[AtomStringTableSizeOffset] = 8u;
+    meta[AtomStringTableSizeMaskOffset] = 7u;
+    meta[AtomStringTableKeyCountOffset] = 9u;
+    RequireThrows([&] { _ZN3WTF15AtomStringTableD1Ev(&readOnlyEntryTable); });
+
+    meta[AtomStringTableKeyCountOffset] = 2u;
+    meta[AtomStringTableDeletedCountOffset] = 7u;
+    RequireThrows([&] { _ZN3WTF15AtomStringTableD1Ev(&readOnlyEntryTable); });
+
+    meta[AtomStringTableSizeOffset] = 6u;
+    meta[AtomStringTableSizeMaskOffset] = 5u;
+    meta[AtomStringTableKeyCountOffset] = 1u;
+    meta[AtomStringTableDeletedCountOffset] = 0u;
+    RequireThrows([&] { _ZN3WTF15AtomStringTableD1Ev(&readOnlyEntryTable); });
+
+    meta[AtomStringTableSizeOffset] = 8u;
+    meta[AtomStringTableSizeMaskOffset] = 6u;
+    RequireThrows([&] { _ZN3WTF15AtomStringTableD1Ev(&readOnlyEntryTable); });
+
+    meta[AtomStringTableSizeOffset] = 16u;
+    meta[AtomStringTableSizeMaskOffset] = 15u;
+    meta[AtomStringTableKeyCountOffset] = 0u;
+    meta[AtomStringTableDeletedCountOffset] = 0u;
+    RequireThrows([&] { _ZN3WTF15AtomStringTableD1Ev(&readOnlyEntryTable); });
+
+    liveImpl->hashAndFlags = kStringKindIsAtomFlag | 4u;
+    readOnlyEntryTable.table[3] = EncodePackedPtr(liveImpl);
+    readOnlyEntryTable.table[4] = EncodePackedPtr(liveImpl);
+    meta[AtomStringTableSizeOffset] = 8u;
+    meta[AtomStringTableSizeMaskOffset] = 7u;
+    meta[AtomStringTableKeyCountOffset] = 1u;
+    RequireThrows([&] { _ZN3WTF15AtomStringTableD1Ev(&readOnlyEntryTable); });
+    Require((liveImpl->hashAndFlags & kStringKindIsAtomFlag) != 0);
+
+    auto* forgedTable = reinterpret_cast<PackedStringImplPtr*>(page + 64 + AtomStringTableMetadataSize);
+    auto* forgedMeta = reinterpret_cast<unsigned*>(forgedTable);
+    forgedMeta[AtomStringTableSizeOffset] = 8u;
+    forgedMeta[AtomStringTableSizeMaskOffset] = 7u;
+    forgedMeta[AtomStringTableKeyCountOffset] = 0u;
+    forgedMeta[AtomStringTableDeletedCountOffset] = 0u;
+    AtomStringTable forged{forgedTable};
+    RequireThrows([&] { _ZN3WTF15AtomStringTableD1Ev(&forged); });
+
     _ZN3WTF8fastFreeEPv(reinterpret_cast<unsigned char*>(readOnlyEntryTable.table) - AtomStringTableMetadataSize);
     UnmapPages(page);
-    std::printf("AtomStringTable: invalid pointers and protected guest memory throw safely\n");
+    std::printf("AtomStringTable: invalid pointers, metadata, and protected guest memory throw safely\n");
 }
 
 }  // namespace

@@ -26,11 +26,11 @@
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
 #include "prx/libSceNKWebKit/src/AtomStringTableAbi.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include <limits>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -38,8 +38,10 @@
 namespace {
 
 using NKWebKit::WtfAbi::AtomStringTable;
+using NKWebKit::WtfAbi::AtomStringTableDeletedCountOffset;
 using NKWebKit::WtfAbi::AtomStringTableKeyCountOffset;
 using NKWebKit::WtfAbi::AtomStringTableMetadataSize;
+using NKWebKit::WtfAbi::AtomStringTableSizeMaskOffset;
 using NKWebKit::WtfAbi::AtomStringTableSizeOffset;
 using NKWebKit::WtfAbi::PackedStringImplPtr;
 using NKWebKit::WtfAbi::StringImpl;
@@ -48,13 +50,22 @@ constexpr unsigned EffectiveAddressWidth = 48;
 constexpr unsigned StaticStringRefCountFlag = 1u;
 constexpr unsigned StringKindIsAtomFlag = 1u << 4;
 constexpr unsigned StringKindIsSymbolFlag = 1u << 5;
+constexpr unsigned MaxAtomStringTableSize = 1u << 31;
+constexpr std::size_t EntryChunkCount = 1024;
 constexpr std::uintptr_t DeletedBucketMarker = 1;
+
+struct TableAllocationHeader {
+    const void* raw;
+    std::size_t size;
+};
+
+static_assert(sizeof(TableAllocationHeader) == 16);
 
 StringImpl* DecodePackedPtr(const PackedStringImplPtr& entry) {
     std::uintptr_t value = 0;
     std::memcpy(&value, entry.storage.data(), sizeof(entry.storage));
     constexpr unsigned shiftBits = 64u - EffectiveAddressWidth;
-    value = static_cast<std::uintptr_t>((static_cast<std::intptr_t>(value) << shiftBits) >> shiftBits);
+    value = static_cast<std::uintptr_t>(static_cast<std::intptr_t>(value << shiftBits) >> shiftBits);
     return reinterpret_cast<StringImpl*>(value);
 }
 
@@ -71,44 +82,81 @@ void DestroyAtomStringTable(AtomStringTable* self) {
     if (tableAddress < AtomStringTableMetadataSize)
         throw std::invalid_argument("WTF::AtomStringTable: invalid table address");
 
-    auto* const allocationBase = reinterpret_cast<unsigned char*>(tableAddress - AtomStringTableMetadataSize);
+    const auto allocationAddress = tableAddress - AtomStringTableMetadataSize;
+    auto* const allocationBase = reinterpret_cast<unsigned char*>(allocationAddress);
     std::array<unsigned, 4> metadata{};
     if (!GuestCopyIn_nid_no_patch(metadata.data(), allocationBase, AtomStringTableMetadataSize))
         throw std::invalid_argument("WTF::AtomStringTable: unreadable table metadata");
 
-    const unsigned tableSize = metadata[static_cast<std::size_t>(4 + AtomStringTableSizeOffset)];
+    const unsigned deletedCount = metadata[static_cast<std::size_t>(4 + AtomStringTableDeletedCountOffset)];
     const unsigned keyCount = metadata[static_cast<std::size_t>(4 + AtomStringTableKeyCountOffset)];
-    if (tableSize > (std::numeric_limits<std::size_t>::max() - AtomStringTableMetadataSize) / sizeof(PackedStringImplPtr))
-        throw std::length_error("WTF::AtomStringTable: table size overflow");
+    const unsigned tableSizeMask = metadata[static_cast<std::size_t>(4 + AtomStringTableSizeMaskOffset)];
+    const unsigned tableSize = metadata[static_cast<std::size_t>(4 + AtomStringTableSizeOffset)];
+
+    if (tableSize > MaxAtomStringTableSize)
+        throw std::length_error("WTF::AtomStringTable: table size exceeds HashTable limit");
+    if (tableSize == 0 || (tableSize & (tableSize - 1u)) != 0)
+        throw std::invalid_argument("WTF::AtomStringTable: invalid table size");
+    if (tableSizeMask != tableSize - 1u)
+        throw std::invalid_argument("WTF::AtomStringTable: invalid table size mask");
+    if (keyCount > tableSize)
+        throw std::invalid_argument("WTF::AtomStringTable: keyCount exceeds tableSize");
+    if (deletedCount > tableSize - keyCount)
+        throw std::invalid_argument("WTF::AtomStringTable: deletedCount exceeds remaining buckets");
+
+    const std::size_t entriesBytes = std::size_t{tableSize} * sizeof(PackedStringImplPtr);
+    const std::size_t totalBytes = AtomStringTableMetadataSize + entriesBytes;
+    if (allocationAddress < sizeof(TableAllocationHeader))
+        throw std::invalid_argument("WTF::AtomStringTable: invalid table allocation base");
+
+    const auto headerAddress = allocationAddress - sizeof(TableAllocationHeader);
+    TableAllocationHeader allocHeader{};
+    if (!GuestCopyIn_nid_no_patch(&allocHeader, reinterpret_cast<const void*>(headerAddress), sizeof(allocHeader)))
+        throw std::invalid_argument("WTF::AtomStringTable: unreadable allocation header");
+    const auto rawAddress = reinterpret_cast<std::uintptr_t>(allocHeader.raw);
+    if (rawAddress == 0 || rawAddress > headerAddress || headerAddress - rawAddress >= alignof(std::max_align_t) ||
+        allocHeader.size < totalBytes) {
+        throw std::invalid_argument("WTF::AtomStringTable: invalid table allocation");
+    }
 
     if (keyCount != 0) {
-        if (tableSize == 0)
-            throw std::invalid_argument("WTF::AtomStringTable: nonempty table has zero size");
-
-        std::vector<PackedStringImplPtr> entries(tableSize);
-        if (!GuestCopyIn_nid_no_patch(entries.data(), localTable.table, std::size_t{tableSize} * sizeof(PackedStringImplPtr)))
+        if (!GuestReadable_nid_no_patch(localTable.table, entriesBytes))
             throw std::invalid_argument("WTF::AtomStringTable: unreadable table entries");
 
         std::vector<std::pair<StringImpl*, unsigned>> updates;
-        updates.reserve(keyCount);
+        updates.reserve(std::min<unsigned>(keyCount, 1024u));
 
-        for (const auto& entry : entries) {
-            StringImpl* const impl = DecodePackedPtr(entry);
-            const auto implAddress = reinterpret_cast<std::uintptr_t>(impl);
-            if (!impl || implAddress == DeletedBucketMarker) continue;
+        std::array<PackedStringImplPtr, EntryChunkCount> chunk{};
+        for (unsigned offset = 0; offset < tableSize;) {
+            const std::size_t batch = std::min<std::size_t>(EntryChunkCount, tableSize - offset);
+            if (!GuestCopyIn_nid_no_patch(chunk.data(), localTable.table + offset, batch * sizeof(PackedStringImplPtr)))
+                throw std::invalid_argument("WTF::AtomStringTable: unreadable table entries");
 
-            StringImpl header{};
-            if (!GuestCopyIn_nid_no_patch(&header, impl, sizeof(header)))
-                throw std::invalid_argument("WTF::AtomStringTable: unreadable StringImpl entry");
-            if (header.refCount & StaticStringRefCountFlag)
-                throw std::invalid_argument("WTF::AtomStringTable: static StringImpl in table");
-            if (header.hashAndFlags & StringKindIsSymbolFlag)
-                throw std::invalid_argument("WTF::AtomStringTable: symbol StringImpl in table");
-            if (!GuestWritable_nid_no_patch(&impl->hashAndFlags, sizeof(impl->hashAndFlags)))
-                throw std::invalid_argument("WTF::AtomStringTable: unwritable StringImpl entry");
+            for (std::size_t i = 0; i < batch; ++i) {
+                StringImpl* const impl = DecodePackedPtr(chunk[i]);
+                const auto implAddress = reinterpret_cast<std::uintptr_t>(impl);
+                if (!impl || implAddress == DeletedBucketMarker) continue;
 
-            updates.emplace_back(impl, header.hashAndFlags & ~StringKindIsAtomFlag);
+                if (updates.size() == keyCount)
+                    throw std::invalid_argument("WTF::AtomStringTable: live entry count exceeds keyCount");
+
+                StringImpl header{};
+                if (!GuestCopyIn_nid_no_patch(&header, impl, sizeof(header)))
+                    throw std::invalid_argument("WTF::AtomStringTable: unreadable StringImpl entry");
+                if (header.refCount & StaticStringRefCountFlag)
+                    throw std::invalid_argument("WTF::AtomStringTable: static StringImpl in table");
+                if (header.hashAndFlags & StringKindIsSymbolFlag)
+                    throw std::invalid_argument("WTF::AtomStringTable: symbol StringImpl in table");
+                if (!GuestWritable_nid_no_patch(&impl->hashAndFlags, sizeof(impl->hashAndFlags)))
+                    throw std::invalid_argument("WTF::AtomStringTable: unwritable StringImpl entry");
+
+                updates.emplace_back(impl, header.hashAndFlags & ~StringKindIsAtomFlag);
+            }
+            offset += static_cast<unsigned>(batch);
         }
+
+        if (updates.size() != keyCount)
+            throw std::invalid_argument("WTF::AtomStringTable: live entry count mismatch");
 
         for (const auto& [impl, updatedFlags] : updates) {
             if (!GuestCopyOut_nid_no_patch(&impl->hashAndFlags, &updatedFlags, sizeof(updatedFlags)))
