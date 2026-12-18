@@ -291,6 +291,8 @@ void ShaderResources::prepareAddressBindings(std::span<const CompiledShader> sha
         static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
         guestMemory.AcquireRegistered();
         if (!bdaReadOnly) guestMemory.AllowAddressStores();
+        static const bool noShadowOverlay = std::getenv("APS5_NO_BDA_SHADOW_OVERLAY") != nullptr;
+        if (!noShadowOverlay && context.bufferDeviceAddress) guestMemory.AllowShadowOverlay();
         const auto snapshotsStart = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         for (const auto& snapshot : snapshots) guestMemory.AddSnapshot(snapshot);
         if (profile) GuestBufferMemory::CountAddressBuild(std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - snapshotsStart).count());
@@ -298,7 +300,7 @@ void ShaderResources::prepareAddressBindings(std::span<const CompiledShader> sha
 }
 
 VkDescriptorBufferInfo ShaderResources::descriptor(Allocation& allocation) {
-    if (allocation.guest) return wholeDwordRange(guestMemory.Descriptor(allocation.address, allocation.size, allocation.adjustment));
+    if (allocation.guest) return wholeDwordRange(guestMemory.Descriptor(allocation.address, allocation.size, allocation.adjustment), allocation.written);
     if (allocation.role == ShaderRecompiler::DescriptorRole::GuestBuffers) {
         if (allocation.oversized && context.nullDescriptors) return {VK_NULL_HANDLE, 0, VK_WHOLE_SIZE};
         const auto placeholder = allocation.oversized ? context.oversizedBuffer : context.emptyBuffer;
@@ -313,8 +315,8 @@ VkDescriptorBufferInfo ShaderResources::descriptor(Allocation& allocation) {
     return {allocation.buffer->Handle(), 0, allocation.size};
 }
 
-VkDescriptorBufferInfo ShaderResources::wholeDwordRange(VkDescriptorBufferInfo info) const {
-    if (context.exactRobustLoads && info.range >= 4u) info.range &= ~VkDeviceSize{3};
+VkDescriptorBufferInfo ShaderResources::wholeDwordRange(VkDescriptorBufferInfo info, bool written) const {
+    if (context.exactRobustLoads && !written && info.range >= 4u) info.range &= ~VkDeviceSize{3};
     return info;
 }
 

@@ -967,11 +967,35 @@ class ReleasePackageTests(unittest.TestCase):
         license_file = self.source / "3rdparty/vgmstream/COPYING"
         license_file.parent.mkdir(parents=True)
         license_file.write_bytes(b"decoder license")
+        atrac9_license = self.source / "3rdparty/LibAtrac9/LICENSE"
+        atrac9_license.parent.mkdir(parents=True)
+        atrac9_license.write_bytes(b"ATRAC9 license")
         package_release.package("linux", self.build, self.output, "v1")
         with zipfile.ZipFile(self.output / "prx-linux-v1.zip") as archive:
             self.assertEqual(archive.read("libs/licenses/vgmstream.txt"), b"decoder license")
         with tarfile.open(self.output / "prx-linux-v1.tar.gz") as archive:
             self.assertEqual(archive.extractfile("libs/licenses/vgmstream.txt").read(), b"decoder license")
+
+    def test_atrac9_decoder_license_in_archives(self):
+        license_file = self.source / "3rdparty/LibAtrac9/LICENSE"
+        license_file.parent.mkdir(parents=True)
+        license_file.write_bytes(b"ATRAC9 license")
+        vgmstream_license = self.source / "3rdparty/vgmstream/COPYING"
+        vgmstream_license.parent.mkdir(parents=True)
+        vgmstream_license.write_bytes(b"decoder license")
+        for module in ("libSceAjm", "libSceAjm.native", "libSceAudiodec", "libSceAudiodec.native"):
+            with self.subTest(module=module):
+                source = self.source / "core/libs/prx" / module
+                source.mkdir()
+                (self.unpatched.parent / (module + ".prx")).write_bytes(b"unpatched decoder")
+                (self.build / "core/libs/libs" / (module + ".prx")).write_bytes(b"decoder")
+                package_release.package("linux", self.build, self.output, "v1")
+                for stem in ("prx-linux-v1", "prx-linux-unpatched-v1"):
+                    with zipfile.ZipFile(self.output / (stem + ".zip")) as archive:
+                        self.assertEqual(archive.read("libs/licenses/libatrac9.txt"), b"ATRAC9 license")
+                    with tarfile.open(self.output / (stem + ".tar.gz")) as archive:
+                        self.assertEqual(archive.extractfile("libs/licenses/libatrac9.txt").read(), b"ATRAC9 license")
+            source.rmdir()
 
     def test_jemspace_allocator_license_in_archives(self):
         (self.source / "core/libs/prx/libSceJemspace").mkdir()
@@ -985,6 +1009,24 @@ class ReleasePackageTests(unittest.TestCase):
             self.assertEqual(archive.read("libs/licenses/jemalloc.txt"), b"allocator license")
         with tarfile.open(self.output / "prx-linux-v1.tar.gz") as archive:
             self.assertEqual(archive.extractfile("libs/licenses/jemalloc.txt").read(), b"allocator license")
+
+    def test_glslang_license_in_agc_driver_archives(self):
+        (self.source / "core/libs/prx/libSceAgcDriver").mkdir()
+        (self.unpatched.parent / "libSceAgcDriver.prx").write_bytes(b"unpatched graphics driver")
+        (self.build / "core/libs/libs/libSceAgcDriver.prx").write_bytes(b"graphics driver")
+        for name in ("LICENSE.md", "README.ijg"):
+            notice = self.source / "3rdparty/libjpeg-turbo" / name
+            notice.parent.mkdir(parents=True, exist_ok=True)
+            notice.write_bytes(b"libjpeg-turbo notice")
+        license_file = self.source / "3rdparty/glslang/LICENSE.txt"
+        license_file.parent.mkdir(parents=True)
+        license_file.write_bytes(b"glslang license")
+        package_release.package("linux", self.build, self.output, "v1")
+        for stem in ("prx-linux-v1", "prx-linux-unpatched-v1"):
+            with self.subTest(archive=stem + ".zip"), zipfile.ZipFile(self.output / (stem + ".zip")) as archive:
+                self.assertEqual(archive.read("libs/licenses/glslang.txt"), b"glslang license")
+            with self.subTest(archive=stem + ".tar.gz"), tarfile.open(self.output / (stem + ".tar.gz")) as archive:
+                self.assertEqual(archive.extractfile("libs/licenses/glslang.txt").read(), b"glslang license")
 
     def test_vorbis_decoder_licenses_in_archives(self):
         (self.source / "core/libs/prx/libSceVorbisDec").mkdir()

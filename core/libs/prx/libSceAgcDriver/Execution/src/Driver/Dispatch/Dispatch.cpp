@@ -7,6 +7,7 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Diagnostics.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Memory/BufferCopy.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Memory/DwordPatternFill.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Shaders/OffsetTwins.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Shaders/ShaderRegistry.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Synchronization/DeferredLabels.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
@@ -83,6 +84,11 @@ bool DispatchItemsEnabled() {
         return text != nullptr && text[0] != '\0' && text[0] != '0';
     }();
     return enabled;
+}
+
+std::size_t ColdIndirectCheckWords() {
+    const char* text = std::getenv("APS5_COLD_INDIRECT_CHECK_WORDS");
+    return text != nullptr ? static_cast<std::size_t>(std::strtoull(text, nullptr, 10)) : std::size_t{32768};
 }
 
 enum class ItemFallback : std::size_t { Miss, Reads, NoRecipe, Writes, Verify, Count };
@@ -401,6 +407,7 @@ void Driver::dispatchSplitTableCall(QueueState& queue, std::span<const std::uint
 }
 
 void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, const Submission& submission, std::uint64_t indirectArguments) {
+    const bool behindWait = unsatisfiedWaitPending();
     PerformanceTimer timing("Driver.Dispatch");
     const auto address = (static_cast<std::uint64_t>(readRegister(queue.shader, 0x20c)) << 8u) | (static_cast<std::uint64_t>(readRegister(queue.shader, 0x20d) & 0xffu) << 40u);
     if (SkippedShader(address) || RefusedDispatch(address)) return;
@@ -629,6 +636,7 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
 
     std::shared_ptr<ShaderMemory> shaderMemory;
     std::shared_ptr<const PreparedShaderState::UserDataLink> linking;
+    const auto compareRequired = [&] { return behindWait || snapshot.header.empty() || (shaderMemory != nullptr && shaderMemory->ServedKnownValues()); };
     std::vector<ShaderRecompiler::MemoryRegion> captured;
 
     std::vector<std::uint32_t> liveWords;
@@ -808,6 +816,11 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
                 compiledResult = MaterializeInBackground(invocation, capture, request.context.memory, address);
             }
             timing.Mark("materialize");
+            static const bool traceTwins = std::getenv("APS5_TRACE_OFFSET_TWINS") != nullptr;
+            if (traceTwins) {
+                static OffsetTwinTable twins;
+                if (const auto line = twins.Note(address, request.shader.code)) std::fprintf(stderr, "%s\n", line->c_str());
+            }
             if (AsyncDrawCompile()) NoteDispatchRecorded(address);
             if (profile && compiledResult->cacheHit) cacheHits.fetch_add(1, std::memory_order_relaxed);
             const auto elapsed = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
@@ -881,7 +894,7 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
         parked.resolvedAt = std::chrono::steady_clock::now();
         bool reserved = false;
         try {
-            reserved = compiledResult != nullptr && localDevice->ComputePipelineAhead(*compiledResult) == VulkanDevice::PipelineAhead::Start;
+            reserved = compiledResult != nullptr && (indirectArguments == 0 || compiledResult->spirv.size() < ColdIndirectCheckWords()) && localDevice->ComputePipelineAhead(*compiledResult) == VulkanDevice::PipelineAhead::Start;
             if (reserved) {
                 SubmitComputePrebuild([localDevice, compiledResult, address] {
                     try { localDevice->PrebuildComputePipeline(*compiledResult, address); } catch (...) {}
@@ -897,6 +910,21 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
         return;
     }
     if (verifyDataHits() && dataHit) verifyDataHit(snapshot, codeOffset, request, memory, address, *keepVariant, liveWords, *compiledResult);
+    if (indirectArguments != 0 && compiledResult != nullptr && localDevice != nullptr && !localDevice->HasReadyComputePipeline(*compiledResult) && compiledResult->spirv.size() >= ColdIndirectCheckWords()) {
+        if (recordQueuedLabelsAfterCapture(submission.queue, captured)) {
+            dispatch(queue, packet, submission, indirectArguments);
+            return;
+        }
+        recordQueuedLabelsBeforeRead(submission.queue);
+        std::array<std::uint32_t, 3> counts{};
+        if (localDevice->CheckColdIndirectArguments(indirectArguments, counts) == VulkanDevice::ColdIndirectResult::Empty) {
+            noteColdIndirectSkip(address, compiledResult->spirv.size(), indirectArguments, counts);
+            auto& resolved = resolvedAhead();
+            resolved.erase(currentPacketOffset());
+            if (resolved.empty()) gateOpened() = true;
+            return;
+        }
+    }
     if (AsyncDrawCompile() && compiledResult != nullptr && localDevice != nullptr && compiledResult->spirv.size() >= AsyncComputePipelineWords()) {
         const auto ahead = localDevice->ComputePipelineAhead(*compiledResult);
         if (ahead == VulkanDevice::PipelineAhead::Start) {
@@ -1009,7 +1037,7 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
     }
     if (pipelined) {
         runCaptureCheckHook();
-        if (capturedMemoryChanged(captured, {}, captureLinking)) {
+        if (capturedMemoryChanged(captured, {}, captureLinking, compareRequired())) {
             const RecaptureScope recapture;
             dispatch(queue, packet, submission, indirectArguments);
             return;
@@ -1136,7 +1164,7 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
         if (!captureChecked) {
             captureChecked = true;
             runCaptureCheckHook();
-            if (capturedMemoryChanged(captured, snapshots, captureLinking)) {
+            if (capturedMemoryChanged(captured, snapshots, captureLinking, compareRequired())) {
                 gpuLock.unlock();
                 const RecaptureScope recapture;
                 dispatch(queue, packet, submission, indirectArguments);

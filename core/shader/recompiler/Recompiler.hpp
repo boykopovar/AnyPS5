@@ -418,6 +418,7 @@ struct SpirvTarget {
     bool spannedUnreachableVerify = false;
     bool bindlessImages = false;
     bool twoLaneSpanReadInline = false;
+    bool allowBdaLookupUnroll = false;
 };
 
 struct BindingLayout {
@@ -755,6 +756,8 @@ struct DescriptorBinding {
     std::vector<std::uint64_t> imageSamplers;
     ElementFlags bufferRead;
     std::vector<std::uint32_t> bufferExtent;
+    std::vector<std::uint32_t> bufferReadBound;
+    std::vector<std::uint32_t> bufferReadExtent;
     std::vector<ImageOverwrite> imageOverwrites;
 };
 
@@ -1080,6 +1083,7 @@ void NoteUnsignedPacked32ModeRetry();
 [[nodiscard]] std::uint64_t UnsignedPacked32ModeRetries();
 void SetResultMemoBudget(std::uint64_t bytes);
 [[nodiscard]] std::uint64_t ResultMemoBytes();
+[[nodiscard]] std::uint64_t ResultMemoTableBytes();
 [[nodiscard]] std::uint64_t ResultMemoBudget();
 void SetResultMemoGrowth(bool enabled);
 void SetResultMemoGrowthCap(std::uint64_t bytes);
@@ -1097,6 +1101,15 @@ struct ResourcePlanInterval {
     std::uint64_t evictions = 0;
 };
 [[nodiscard]] ResourcePlanInterval TakeResourcePlanInterval();
+struct SpecializedWordsCounters {
+    std::uint64_t rebuilt = 0;
+    std::uint64_t reloaded = 0;
+    std::uint64_t reloadedBytes = 0;
+    std::uint64_t reloadedPending = 0;
+    std::uint64_t diskMisses = 0;
+    std::uint64_t mismatches = 0;
+};
+[[nodiscard]] SpecializedWordsCounters SpecializedWordsTotals();
 void SetResourcePlanReportHook(std::function<void()> hook);
 
 // Debug aid (see DebugProbe in Translation/TranslationContext.hpp): the APS5_PROBE register probe is
