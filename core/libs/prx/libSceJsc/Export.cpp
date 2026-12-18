@@ -457,10 +457,6 @@ void APS5_VABI _ZN9Inspector32TimelineBackendDispatcherHandlerD1Ev(void*) {}
 
 void APS5_VABI _ZN9Inspector22InspectorDebuggerAgent27didCreateFrontendAndBackendEPNS_14FrontendRouterEPNS_17BackendDispatcherE(void*, void*, void*) {}
 
-int APS5_VABI _ZN3WTF7RunLoop6wakeUpEv() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI _ZN3WTF6StringC2ENS_12ASCIILiteralE() {
     NotImplemented_nid_no_patch(__func__);
 }
@@ -482,10 +478,6 @@ int APS5_VABI _ZN9Inspector31NetworkBackendDispatcherHandler20LoadResourceCallba
 }
 
 int APS5_VABI _ZN3JSC11VMInspector9dumpValueENS_7JSValueE() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZN3WTF7RunLoop9TimerBaseD0Ev() {
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -656,10 +648,6 @@ int APS5_VABI _ZN3JSC8JSObject26setIndexQuicklyToUndecidedERNS_2VMEjNS_7JSValueE
 }
 
 int APS5_VABI _ZN3WTF11ThreadGroup16addCurrentThreadEv() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZN3WTF7RunLoop14initializeMainEv() {
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -1494,14 +1482,6 @@ int APS5_VABI _ZN3WTF6StringC2EPKDs() {
 }
 
 int APS5_VABI _ZN3WTF6StringC2EPKh() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZN3WTF7RunLoop6isMainEv() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZN3WTF7RunLoop7iterateEv() {
     NotImplemented_nid_no_patch(__func__);
 }
 
