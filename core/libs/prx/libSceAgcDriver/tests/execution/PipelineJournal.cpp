@@ -8,12 +8,14 @@
 #include "prx/libSceAgcDriver/Graphics/include/PipelineCache.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/PipelineJournal.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ShaderInputState.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Shaders.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/State.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestWriteWatch.hpp"
 #include "ShaderCacheDirectory.hpp"
+#include "BindlessImageAbi.hpp"
 #include "ShaderDiskCache.hpp"
 #include "../NarrowConstantStoreFixture.hpp"
 #include "BindlessImageAbi.hpp"
@@ -652,7 +654,9 @@ int BindlessSwitchTests() {
         const auto device = OpenVulkanTestDevice();
         Require(device != nullptr, "the device recording heap pipelines could not be opened");
         if (device->BindlessService() == nullptr) {
-            std::puts("pipeline journal bindless switch skipped, the device lacks the bindless image heap");
+            const auto& reason = device->BindlessUnsupportedReason();
+            Require(!reason.empty(), "a device that supports the bindless image heap did not initialize it");
+            std::printf("pipeline journal bindless switch skipped, the device lacks %s\n", reason.c_str());
             return VulkanTestSkipped;
         }
         device->WaitForPipelineJournalReplay();
@@ -662,14 +666,25 @@ int BindlessSwitchTests() {
         device->Dispatch(result, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(code.data()));
         device->WaitIdle();
         ExpectConstantStore(compute, "heap on: the recorded dispatch");
+        const auto unregisteredCode = ComputeCode(1);
+        auto unregistered = CompileCompute(*device, unregisteredCode, AddressWords(compute), 32);
+        unregistered.bindlessHeap = true;
+        namespace Heap = ShaderRecompiler::BindlessImageAbi;
+        const auto base = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(compute.data));
+        unregistered.bindlessTables.push_back({base, 1u, 32u,
+            Heap::TableUses(std::vector<Heap::TableUse>{{0x121e17e51ull, Heap::NoSamplerClass, {}}}), 8u});
+        const std::array<AgcDriver::Graphics::CompiledShader, 1> unregisteredStages{{{ShaderRecompiler::ShaderStage::Compute, &unregistered, 0}}};
+        AgcDriver::Graphics::RecordComputePipeline(unregistered, AgcDriver::Graphics::PushConstantStages(unregisteredStages) != 0u);
         std::memset(target.data, 0, target.bytes);
         Draw(*device, DecodeTarget(target), Program(std::array<float, 4>{1.0f, 0.0f, 0.0f, 1.0f}), false, true);
         device->WaitIdle();
         AgcDriver::Graphics::FlushPipelineJournal();
         const auto recorded = Snapshot();
-        Require(recorded.journal.recordedCompute == 1 && recorded.journal.recordedGraphics == 1, "the heap pipelines were not recorded");
+        Require(recorded.journal.recordedCompute == 2 && recorded.journal.recordedGraphics == 1, "the heap pipelines were not recorded");
     }
-    const auto replay = [](const char* heap, std::uint64_t built, std::uint64_t rejected) {
+    const auto replay = [&](const char* heap, std::uint64_t computeBuilt, std::uint64_t graphicsBuilt, std::uint64_t rejected) {
+        SetEnvironment("APS5_PIPELINE_JOURNAL_ENTRIES", "1");
+        SetEnvironment("APS5_PIPELINE_JOURNAL_COMPUTE_ENTRIES", "2");
         SetEnvironment("APS5_BINDLESS_IMAGES", heap);
         const auto before = Snapshot();
         const auto device = OpenVulkanTestDevice();
@@ -679,10 +694,19 @@ int BindlessSwitchTests() {
         const auto what = "a replay of heap pipelines with APS5_BINDLESS_IMAGES=" + std::string(heap);
         Require(after.journal.replayFailed == before.journal.replayFailed, what + " failed " + std::to_string(after.journal.replayFailed - before.journal.replayFailed) + " pipelines");
         Require(after.journal.replayRejected - before.journal.replayRejected == rejected, what + " did not reject " + std::to_string(rejected) + " pipelines");
-        Require(after.journal.replayedCompute - before.journal.replayedCompute == built && after.journal.replayedGraphics - before.journal.replayedGraphics == built, what + " did not build " + std::to_string(built) + " compute and graphics pipelines");
+        Require(after.journal.replayedCompute - before.journal.replayedCompute == computeBuilt && after.journal.replayedGraphics - before.journal.replayedGraphics == graphicsBuilt, what + " built " + std::to_string(after.journal.replayedCompute - before.journal.replayedCompute) + " compute and " + std::to_string(after.journal.replayedGraphics - before.journal.replayedGraphics) + " graphics pipelines, expected " + std::to_string(computeBuilt) + " and " + std::to_string(graphicsBuilt));
+        Require(device->ComputePipelinesCreated() == computeBuilt, what + " created " + std::to_string(device->ComputePipelinesCreated()) + " compute pipelines, expected " + std::to_string(computeBuilt));
+        if (computeBuilt == 0u) return;
+        std::memset(compute.data, Fill, compute.bytes);
+        auto eligible = CompileCompute(*device, code, AddressWords(compute), 32);
+        eligible.bindlessHeap = true;
+        device->Dispatch(eligible, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(code.data()));
+        device->WaitIdle();
+        ExpectConstantStore(compute, (what + ": the dispatch after replay").c_str());
+        Require(device->ComputePipelinesCreated() == computeBuilt, what + " did not build the recorded heap compute pipeline: its dispatch created another");
     };
-    replay("0", 0, 2);
-    replay("1", 1, 0);
+    replay("0", 0, 0, 3);
+    replay("1", 2, 1, 0);
     std::puts("pipeline journal bindless switch passed");
     return 0;
 }
