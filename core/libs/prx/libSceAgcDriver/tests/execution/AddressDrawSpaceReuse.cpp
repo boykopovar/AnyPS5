@@ -608,7 +608,8 @@ void NoRecipe(Scene& scene) {
     const auto before = Builds();
     scene.Draw(&recipe);
     Require(scene.Color() == 150 && Builds() == before, "address draw space reuse: the repeated draw asked for a recipe was not served by the cached build");
-    Require(recipe == nullptr, "address draw space reuse: a draw recipe was made from a build whose reuse must retake its address space and check its snapshots");
+    const bool spaceRecipes = std::getenv("APS5_NO_THIN_DRAW") == nullptr;
+    Require((recipe != nullptr) == spaceRecipes, spaceRecipes ? "address draw space reuse: no draw recipe was made from a build that retakes its address space" : "address draw space reuse: a draw recipe was made from a build whose reuse must retake its address space and check its snapshots");
 }
 
 void MovedVertices(Scene& scene) {

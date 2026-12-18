@@ -24,6 +24,7 @@ namespace AgcDriver::DriverDetail {
 class DrawPipeline {
     friend struct DrawPipelineReportProbe;
 public:
+    static std::atomic<std::uint32_t>& WorkerOpcode();
     using Commit = std::function<void()>;
     using Range = std::pair<std::uint64_t, std::uint64_t>;
     struct Watch {

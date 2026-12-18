@@ -7,6 +7,8 @@
 #include <array>
 #include <cstdint>
 #include <memory>
+#include <mutex>
+#include <span>
 #include <vector>
 
 namespace ShaderRecompiler::Detail {
@@ -20,6 +22,9 @@ public:
     bool Run(const IrResourcePlan& plan, const SrtRuntime& runtime, std::vector<DescriptorValue>& results, std::vector<std::uint32_t>& flat, std::vector<std::uint8_t>& activeSources) const;
 
     std::size_t Nodes() const { return nodes.size(); }
+
+    bool RunFlat(const IrResourcePlan& plan, std::span<const std::uint32_t> userData, std::uint64_t shaderBase, bool conditionsEvaluable, std::vector<DescriptorValue>& results, std::vector<std::uint32_t>& flat, std::vector<std::uint8_t>& activeSources, const SrtRuntime* sides = nullptr) const;
+    bool HasFlat(const IrResourcePlan& plan) const;
 
 private:
     template<typename TNode>
@@ -46,8 +51,28 @@ private:
         const void* source = nullptr;
     };
     struct Frame;
+    bool run(const IrResourcePlan& plan, const SrtRuntime& runtime, std::vector<DescriptorValue>& results, std::vector<std::uint32_t>& flat, std::vector<std::uint8_t>& activeSources) const;
     bool evaluate(Frame& frame, std::uint32_t index, std::uint64_t& result) const;
     bool compute(Frame& frame, const Node& node, std::uint64_t& result) const;
+
+    struct FlatInst {
+        Op op = Op::Fail;
+        std::uint8_t component = 0;
+        std::array<std::uint32_t, 5> arguments{};
+        std::uint64_t immediate = 0;
+        bool clean = false;
+        bool loaded = false;
+        bool baseOnly = false;
+        std::int32_t origin = -1;
+        std::int32_t leafSlot = -1;
+    };
+    void compileFlat(const IrResourcePlan& plan) const;
+    mutable std::once_flag flatOnce;
+    mutable bool flatReady = false;
+    mutable std::vector<FlatInst> flatCode;
+    mutable std::vector<std::uint32_t> flatSourceRegisters;
+    mutable std::vector<std::uint32_t> flatSlotRegisters;
+    mutable std::vector<std::uint32_t> flatConditionRegisters;
 
     std::vector<Node> nodes;
     std::vector<std::array<std::uint32_t, 8>> sourceDwords;

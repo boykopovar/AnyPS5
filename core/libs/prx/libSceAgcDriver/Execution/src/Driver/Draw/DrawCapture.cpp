@@ -7,6 +7,8 @@
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Pm4.hpp"
 #include "Optimization/ResourceProgram.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Draw/ThinDraw.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawRegisterKey.hpp"
 #include <algorithm>
 #include <chrono>
 #include <cstdlib>
@@ -223,6 +225,11 @@ std::shared_ptr<const ShaderRecompiler::RecompileResult> Driver::materializeDraw
         }
     }();
 
+    if (ThinShadowEnabled() && capture->plan != nullptr) ThinShadowStage(*capture->plan, request.context.userData, request.shader.codeAddress, capture->snapshot.flattenedSrt, i, programs.size(), [&] {
+        std::uint64_t shape = 0;
+        static_cast<void>(RegisterStateKey(queue, false, true, &shape, nullptr));
+        return (shape ^ DrawShaderSetKey(queue, *submission.shaders)) * 0x100000001b3ull | 1u;
+    }());
     stageCapture.regions = shaderMemory.TakeRecentRegions();
     stageCapture.supplied = shaderMemory.SuppliedBlocks();
     stageCapture.userDataUse = capture->userDataUse;
@@ -270,6 +277,7 @@ std::shared_ptr<const ShaderRecompiler::RecompileResult> Driver::materializeDraw
     try {
         stageCapture.compiled = MaterializeInBackground(invocation, capture, request.context.memory, program.binary.codeAddress);
         stageCapture.capture = capture;
+        if (ThinDrawEnabled()) NoteThinPlan(program, capture->plan);
     } catch (const DrawCompilePending&) {
         throw;
     } catch (const std::exception& error) {

@@ -1,6 +1,7 @@
 #ifndef CORE_LIBS_PRX_LIBSCEAGCDRIVER_EXECUTION_INCLUDE_QUEUESTATE_HPP
 #define CORE_LIBS_PRX_LIBSCEAGCDRIVER_EXECUTION_INCLUDE_QUEUESTATE_HPP
 
+#include <atomic>
 #include <bit>
 #include <cstddef>
 #include <cstdint>
@@ -17,6 +18,48 @@
 #include <vector>
 
 namespace AgcDriver {
+
+class Registers;
+
+class RegisterUndoLog {
+public:
+    struct Entry {
+        Registers* owner;
+        std::uint32_t offset;
+        std::uint32_t before;
+        std::uint32_t after;
+        bool wasPresent;
+        bool isPresent;
+    };
+    void Track(Registers* first, Registers* second, Registers* third) {
+        owners = {first, second, third};
+    }
+    bool Tracks(const Registers* owner) const {
+        return owner == owners[0] || owner == owners[1] || owner == owners[2];
+    }
+    void Note(Registers* owner, std::uint32_t offset, bool wasPresent, std::uint32_t before, bool isPresent, std::uint32_t after) {
+        entries.push_back({owner, offset, before, after, wasPresent, isPresent});
+    }
+    std::size_t Position() const { return entries.size(); }
+    void Clear() {
+        entries.clear();
+        whole = false;
+    }
+    void NoteWholeChange() { whole = true; }
+    bool WholeChanged() const { return whole; }
+    void Undo(std::size_t position);
+    void Redo(std::size_t position);
+    void Truncate(std::size_t position) { entries.resize(position); }
+    static RegisterUndoLog*& Active() {
+        static thread_local RegisterUndoLog* active = nullptr;
+        return active;
+    }
+
+private:
+    std::vector<Entry> entries;
+    std::array<Registers*, 3> owners{};
+    bool whole = false;
+};
 
 class Registers {
 public:
@@ -82,10 +125,21 @@ public:
 
     Registers() = default;
     Registers(const Registers&) = default;
-    Registers& operator=(const Registers&) = default;
+    Registers& operator=(const Registers& other) {
+        if (this == &other) return *this;
+        if (auto* log = RegisterUndoLog::Active(); log != nullptr && log->Tracks(this)) log->NoteWholeChange();
+        values = other.values;
+        present = other.present;
+        entries = other.entries;
+        mask = other.mask;
+        fingerprint = other.fingerprint;
+        version = other.version;
+        return *this;
+    }
     Registers(Registers&& other) noexcept : values(std::move(other.values)), present(std::move(other.present)), entries(std::exchange(other.entries, 0)), mask(std::move(other.mask)), fingerprint(std::exchange(other.fingerprint, 0)) {}
     Registers& operator=(Registers&& other) noexcept {
         if (this == &other) return *this;
+        if (auto* log = RegisterUndoLog::Active(); log != nullptr && log->Tracks(this)) log->NoteWholeChange();
         values = std::move(other.values);
         present = std::move(other.present);
         entries = std::exchange(other.entries, 0);
@@ -116,13 +170,17 @@ public:
     std::size_t size() const { return entries; }
     bool empty() const { return entries == 0; }
     void clear() {
+        if (auto* log = RegisterUndoLog::Active(); log != nullptr && log->Tracks(this)) log->NoteWholeChange();
         values.clear();
         present.clear();
         entries = 0;
         fingerprint = 0;
+        bumpVersion();
     }
+    std::uint64_t Version() const { return version; }
     std::pair<const_iterator, bool> emplace(std::uint32_t offset, std::uint32_t value) {
         if (contains(offset)) return {const_iterator{this, offset}, false};
+        noteUndo(offset, false, 0, true, value);
         mark(offset) = value;
         changeFingerprint(offset, value);
         return {const_iterator{this, offset}, true};
@@ -130,14 +188,23 @@ public:
     std::pair<const_iterator, bool> insert_or_assign(std::uint32_t offset, std::uint32_t value) {
         if (contains(offset)) {
             if (values[offset] == value) return {const_iterator{this, offset}, false};
+            noteUndo(offset, true, values[offset], true, value);
             changeFingerprint(offset, values[offset]);
             values[offset] = value;
             changeFingerprint(offset, value);
             return {const_iterator{this, offset}, false};
         }
+        noteUndo(offset, false, 0, true, value);
         mark(offset) = value;
         changeFingerprint(offset, value);
         return {const_iterator{this, offset}, true};
+    }
+    void Restore(std::uint32_t offset, bool isPresent, std::uint32_t value) {
+        auto* log = RegisterUndoLog::Active();
+        RegisterUndoLog::Active() = nullptr;
+        if (isPresent) insert_or_assign(offset, value);
+        else erase(offset);
+        RegisterUndoLog::Active() = log;
     }
     Reference operator[](std::uint32_t offset) {
         if (!contains(offset)) emplace(offset, 0);
@@ -153,6 +220,7 @@ public:
     }
     std::size_t erase(std::uint32_t offset) {
         if (!contains(offset)) return 0;
+        noteUndo(offset, true, values[offset], false, 0);
         changeFingerprint(offset, values[offset]);
         present[offset / 64] &= ~(std::uint64_t{1} << (offset % 64));
         --entries;
@@ -182,6 +250,9 @@ public:
     }
 
 private:
+    void noteUndo(std::uint32_t offset, bool wasPresent, std::uint32_t before, bool isPresent, std::uint32_t after) {
+        if (auto* log = RegisterUndoLog::Active(); log != nullptr && log->Tracks(this)) log->Note(this, offset, wasPresent, before, isPresent, after);
+    }
     static std::uint64_t contribution(std::uint32_t offset, std::uint32_t value) {
         auto hash = ((static_cast<std::uint64_t>(offset) << 32u) | value) + 0x9e3779b97f4a7c15ull;
         hash = (hash ^ (hash >> 30u)) * 0xbf58476d1ce4e5b9ull;
@@ -189,7 +260,12 @@ private:
         return hash ^ (hash >> 31u);
     }
     void changeFingerprint(std::uint32_t offset, std::uint32_t value) {
+        bumpVersion();
         if (mask != nullptr && mask->Contains(offset)) fingerprint ^= contribution(offset, value);
+    }
+    void bumpVersion() {
+        static std::atomic<std::uint64_t> versions{0};
+        version = versions.fetch_add(1, std::memory_order_relaxed) + 1;
     }
     static constexpr std::size_t End = ~std::size_t{0};
     std::uint32_t& mark(std::uint32_t offset) {
@@ -215,6 +291,7 @@ private:
     std::size_t entries = 0;
     mutable std::shared_ptr<const Mask> mask;
     mutable std::uint64_t fingerprint = 0;
+    std::uint64_t version = 0;
 };
 
 inline Registers BuildInitialContextRegisters() {
@@ -286,6 +363,20 @@ struct Predication {
     bool executeWhenSet = false;
     bool runWhenUnwritten = false;
 };
+
+inline void RegisterUndoLog::Undo(std::size_t position) {
+    for (auto index = entries.size(); index > position; --index) {
+        const auto& entry = entries[index - 1];
+        entry.owner->Restore(entry.offset, entry.wasPresent, entry.before);
+    }
+}
+
+inline void RegisterUndoLog::Redo(std::size_t position) {
+    for (auto index = position; index < entries.size(); ++index) {
+        const auto& entry = entries[index];
+        entry.owner->Restore(entry.offset, entry.isPresent, entry.after);
+    }
+}
 
 struct QueueState {
     static constexpr std::size_t ConstantRamWords = 0x3000;

@@ -232,6 +232,11 @@ int RunWithoutHostImport(AgcDriver::VulkanDevice& device, GuestBlock& block) {
 }
 
 int main() {
+#ifdef _WIN32
+    _putenv_s("APS5_NO_REPEATED_LABEL_IMPORTS", "1");
+#else
+    setenv("APS5_NO_REPEATED_LABEL_IMPORTS", "1", 1);
+#endif
     try {
         GuestBlock labels;
         GuestBlock temporary(true);
@@ -294,7 +299,8 @@ int main() {
             const auto submissions = recorder->Submissions();
             const std::uint32_t early = 0xea51u;
             const auto bytes = std::as_bytes(std::span(&early, 1));
-            Require(device->WriteLabelOnGpu(temporary.Address() + 256, bytes, 93, 0, false) == 7, "a label after work that leaves guest memory alone did not take the unimported path");
+            const int earlyPath = device->WriteLabelOnGpu(temporary.Address() + 256, bytes, 93, 0, false);
+            Require(earlyPath == 7, "a label after work that leaves guest memory alone did not take the unimported path (path " + std::to_string(earlyPath) + ")");
             Require(!recorder->Recording() && recorder->Submissions() == submissions + 1 && !recorder->Idle(), "the early label did not return after submission with its batch in flight");
             AgcDriver::GuestMemory::Write(temporary.Address() + 256, bytes, 4);
             const auto reapDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
