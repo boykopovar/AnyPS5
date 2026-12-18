@@ -1011,6 +1011,42 @@ extern "C" void BlockPathAlias_nid_no_patch(const char* guestPrefix) {
     aliases.blocked.push_back(prefix);
 }
 
+static std::optional<std::filesystem::path> HostRelative(const std::filesystem::path& host, const std::filesystem::path& root) {
+    auto hostPart = host.begin();
+    for (auto rootPart = root.begin(); rootPart != root.end(); ++rootPart, ++hostPart) {
+        if (hostPart == host.end()) return std::nullopt;
+#ifdef _WIN32
+        const auto& left = hostPart->native();
+        const auto& right = rootPart->native();
+        if (CompareStringOrdinal(left.c_str(), static_cast<int>(left.size()), right.c_str(), static_cast<int>(right.size()), TRUE) != CSTR_EQUAL) return std::nullopt;
+#else
+        if (*hostPart != *rootPart) return std::nullopt;
+#endif
+    }
+    std::filesystem::path relative;
+    for (; hostPart != host.end(); ++hostPart) relative /= *hostPart;
+    return relative;
+}
+
+static std::optional<std::string> GuestPathOfHost(WorkingDirectory& state, const std::filesystem::path& host) {
+    auto& aliases = Aliases();
+    std::lock_guard lock(aliases.mutex);
+    std::optional<std::string> guest;
+    std::size_t longest = 0;
+    for (const auto& [prefix, root] : aliases.entries) {
+        const std::filesystem::path aliasRoot(root);
+        const auto relative = HostRelative(host, aliasRoot);
+        if (!relative) continue;
+        if (guest && aliasRoot.native().size() <= longest) continue;
+        longest = aliasRoot.native().size();
+        guest = relative->empty() ? prefix : prefix + "/" + relative->generic_string();
+    }
+    if (guest) return guest;
+    const auto relative = HostRelative(host, state.root);
+    if (!relative) return std::nullopt;
+    return relative->empty() ? std::string() : relative->generic_string();
+}
+
 static std::filesystem::path ResolveLocked(const char* path, ModuleLookup module, bool archived) {
     if (!path) { APS5_INVALID_ARG_EX; }
     if (archived) AppArchiveReady_nid_no_patch();
@@ -1022,6 +1058,30 @@ static std::filesystem::path ResolveLocked(const char* path, ModuleLookup module
 extern "C" std::filesystem::path ResolveDiskPath_nid_no_patch(const char* path) {
     const RestoreErrno restore;
     return ResolveLocked(path, ModuleLookup::None, false);
+}
+
+extern "C" int ResolvePathInDirectory_nid_no_patch(const std::filesystem::path& directory, const char* path, std::filesystem::path& resolved) {
+    const RestoreErrno restore;
+    try {
+        if (path == nullptr) { APS5_INVALID_ARG_EX; }
+        auto& state = Directories();
+        std::lock_guard lock(state.mutex);
+        if (path[0] == '/') {
+            resolved = Resolve(state, path, ModuleLookup::None, false);
+            return 0;
+        }
+        const auto guestDirectory = GuestPathOfHost(state, directory);
+        if (!guestDirectory) {
+            resolved = directory / std::filesystem::path(reinterpret_cast<const char8_t*>(path));
+            return 0;
+        }
+        const std::string guest = "/" + *guestDirectory + "/" + path;
+        resolved = Resolve(state, guest.c_str(), ModuleLookup::None, false);
+        return 0;
+    } catch (const std::filesystem::filesystem_error& error) {
+        if (error.code() == std::errc::illegal_byte_sequence) return 2;
+        return FilesystemError(error.code());
+    }
 }
 
 extern "C" std::filesystem::path ResolveArchivedPath_nid_no_patch(const char* path, bool module) {

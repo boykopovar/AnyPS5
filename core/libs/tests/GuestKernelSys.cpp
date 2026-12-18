@@ -1679,6 +1679,44 @@ static void CheckUnreadableEmptyRmdir(const std::filesystem::path& root) {
 }
 #endif
 
+void CheckDirectoryDescriptorRootClamp() {
+    const auto stamp = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    const std::filesystem::path tree("anyps5-dirfd-clamp-" + stamp);
+    const std::filesystem::path outside("anyps5-dirfd-outside-" + stamp);
+    Require(std::filesystem::create_directories(tree / "inner"));
+    {
+        std::ofstream out(tree / "inside.txt");
+        out << "INSIDE";
+    }
+    const std::filesystem::path outsideDirectory = std::filesystem::path("..") / outside;
+    Require(std::filesystem::create_directory(outsideDirectory));
+    {
+        std::ofstream out(outsideDirectory / "outside.txt");
+        out << "HOST-SECRET";
+    }
+    const std::string escape = std::filesystem::absolute(outsideDirectory / "outside.txt").lexically_relative(std::filesystem::absolute(tree / "inner")).generic_string();
+    Require(!escape.empty() && escape.rfind("..", 0) == 0);
+    const int directory = sceKernelOpen((tree / "inner").string().c_str(), SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_DIRECTORY, 0);
+    Require(directory >= 0);
+    FileStat status{};
+    Require(fstatat_nid_postfix(directory, escape.c_str(), &status, 0) == -1 && Error() == 2);
+    Require(openat_nid_postfix(directory, escape.c_str(), SCE_KERNEL_O_RDONLY) == -1 && Error() == 2);
+    const int inside = openat_nid_postfix(directory, "../inside.txt", SCE_KERNEL_O_RDONLY);
+    char text[6]{};
+    Require(inside >= 0 && sceKernelRead(inside, text, sizeof(text)) == sizeof(text) && std::memcmp(text, "INSIDE", sizeof(text)) == 0);
+    Require(sceKernelClose(inside) == 0);
+    const int parent = openat_nid_postfix(directory, "..", SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_DIRECTORY);
+    Require(parent >= 0);
+    Require(sceKernelClose(parent) == 0);
+    const std::string clamped = "../../../" + tree.generic_string() + "/inside.txt";
+    const int reclamped = openat_nid_postfix(directory, clamped.c_str(), SCE_KERNEL_O_RDONLY);
+    Require(reclamped >= 0);
+    Require(sceKernelClose(reclamped) == 0);
+    Require(sceKernelClose(directory) == 0);
+    Require(std::filesystem::remove_all(outsideDirectory) != 0);
+    Require(std::filesystem::remove_all(tree) != 0);
+}
+
 int main() {
 #ifdef _WIN32
     auto hostDirectorySpelling = std::filesystem::current_path().native();
@@ -2575,6 +2613,7 @@ int main() {
     Require(notDirectory >= 0);
     Require(fstatat_nid_postfix(notDirectory, "file.txt", &stat, 0) == -1 && Error() == 20);
     Require(sceKernelClose(notDirectory) == 0);
+    CheckDirectoryDescriptorRootClamp();
 #ifndef _WIN32
     Require(symlink_nid_postfix("file.txt", (root / "link.txt").string().c_str()) == 0);
     Require(fstatat_nid_postfix(base, "link.txt", &stat, 0) == 0 && (stat.st_mode & 0170000) == 0100000 && stat.st_size == 1);
