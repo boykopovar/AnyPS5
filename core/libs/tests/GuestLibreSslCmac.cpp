@@ -265,6 +265,20 @@ void Lifecycle() {
     CMAC_CTX_free_nid_postfix(nullptr);
 }
 
+#ifndef ANYPS5_CMAC_DYNAMIC
+void WrapCiphers() {
+    auto context = NewContext();
+    const std::array<unsigned char, 32> key{};
+    for (const auto* wrap : {EVP_aes_128_wrap_nid_postfix(), EVP_aes_192_wrap_nid_postfix(), EVP_aes_256_wrap_nid_postfix()}) {
+        const auto* cipher = reinterpret_cast<const LibreSslCipher*>(wrap);
+        ERR_clear_error_nid_postfix();
+        Require(CMAC_Init_nid_postfix(context.get(), key.data(), static_cast<std::size_t>(cipher->keyLength), cipher, nullptr) == 0, "reject a wrap-mode cipher");
+        Require(ERR_get_error_nid_postfix() == 0x06fff0aa, "wrap mode without WRAP_ALLOW publishes the EVP error");
+        Require(ERR_get_error_nid_postfix() == 0, "wrap mode rejection queues one error");
+    }
+}
+#endif
+
 void AllocationFailures() {
     allocationsUntilFailure = 0;
     Require(CMAC_CTX_new_nid_postfix() == nullptr, "context allocation failure");
@@ -457,6 +471,9 @@ int main(int argc, char** argv) {
     RfcVectors();
     Differential();
     Lifecycle();
+#ifndef ANYPS5_CMAC_DYNAMIC
+    WrapCiphers();
+#endif
     Callbacks();
     AllocationFailures();
     CipherCallbacks();

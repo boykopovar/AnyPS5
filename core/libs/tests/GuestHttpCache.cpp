@@ -174,6 +174,12 @@ void Advance(std::uint64_t seconds) {
     Require(sceRtcSetCurrentTick(&tick) == 0);
 }
 
+Header HeaderAt(const Header* headers, std::size_t index) {
+    Header header{};
+    std::memcpy(&header, reinterpret_cast<const std::uint8_t*>(headers) + index * sizeof(header), sizeof(header));
+    return header;
+}
+
 std::string_view Value(const Response& response, std::string_view name) {
     for (std::size_t i = 0; i < response.headerCount; ++i) {
         if (name == response.headers[i].name) return response.headers[i].value;
@@ -736,10 +742,24 @@ void TestMemoryPool() {
     Require(poolRequired > nextRequestSize);
     Require(staleResponse.statusCode == 200 && staleResponse.contentLength == 4 && staleResponse.headerCount == 4);
     Require(staleResponse.headers == reinterpret_cast<const Header*>(revalidationPool.data() + nextRequestSize));
-    Require(std::strcmp(staleResponse.headers[0].name, "Cache-Control") == 0);
-    Require(std::strcmp(staleResponse.headers[2].name, "Warning") == 0);
-    Require(std::strcmp(staleResponse.headers[2].value, "110 - \"Response is Stale\"") == 0);
+    Require(std::strcmp(HeaderAt(staleResponse.headers, 0).name, "Cache-Control") == 0);
+    Require(std::strcmp(HeaderAt(staleResponse.headers, 2).name, "Warning") == 0);
+    Require(std::strcmp(HeaderAt(staleResponse.headers, 2).value, "110 - \"Response is Stale\"") == 0);
     Require(sceHttpCacheDeleteRequest(pooledRevalidation) == 0);
+    Require(sceHttpCacheTerm(exchange.cache) == 0);
+}
+
+void TestTrailingEqualsDirective() {
+    Exchange exchange{sceHttpCacheInit(0)};
+    Cached(exchange, "http://trailing-eq/hit", {{"Cache-Control", "max-age=60="}, {"ETag", "\"t1\""}}, "ok");
+    Require(exchange.Retrieve("http://trailing-eq/hit") == 0 && exchange.result == 1);
+    Require(ReadAll(exchange.request) == "ok");
+    exchange.Done();
+    Advance(120);
+    Require(exchange.Retrieve("http://trailing-eq/hit") == 0 && exchange.result == 2);
+    exchange.Done();
+    Cached(exchange, "http://trailing-eq/ignored", {{"Cache-Control", "max-age=60=1"}}, "ignored");
+    RequireMiss(exchange, "http://trailing-eq/ignored");
     Require(sceHttpCacheTerm(exchange.cache) == 0);
 }
 
@@ -759,6 +779,7 @@ int main() {
     TestPublicResponses();
     TestTags();
     TestMemoryPool();
+    TestTrailingEqualsDirective();
     {
         const int cache = sceHttpCacheInit(0);
         Require(cache > 0);
