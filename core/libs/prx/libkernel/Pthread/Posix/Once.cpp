@@ -15,6 +15,7 @@ namespace {
 static_assert(offsetof(GuestOnce, mutex) == 8 && sizeof(GuestOnce) == 16);
 std::mutex onceMutex;
 TimedWait::Condition onceChanged;
+std::atomic<std::uint64_t> onceWriteSeq{0};
 
 bool ReadControlState(const GuestOnce* control, std::int32_t& state) {
     const int savedErrno = errno;
@@ -32,10 +33,19 @@ bool WriteControlState(GuestOnce* control, std::int32_t state) {
     return copied;
 }
 
+bool WriteControlStateLocked(GuestOnce* control, std::int32_t state) {
+    const std::uint64_t seq = onceWriteSeq.load(std::memory_order_relaxed);
+    onceWriteSeq.store(seq + 1u, std::memory_order_relaxed);
+    std::atomic_thread_fence(std::memory_order_release);
+    const bool copied = WriteControlState(control, state);
+    onceWriteSeq.store(seq + 2u, std::memory_order_release);
+    return copied;
+}
+
 void APS5_VABI ResetOnce(void* control) {
     {
         std::lock_guard lock(onceMutex);
-        WriteControlState(static_cast<GuestOnce*>(control), 0);
+        WriteControlStateLocked(static_cast<GuestOnce*>(control), 0);
     }
     onceChanged.NotifyAll();
 }
@@ -44,13 +54,18 @@ void APS5_VABI ResetOnce(void* control) {
 extern "C" int APS5_VABI pthread_once_nid_postfix(
     GuestOnce* control, void (APS5_VABI *initialize)()) {
     if (!control || !initialize) return 22;
-    std::int32_t state = 0;
-    if (!ReadControlState(control, state)) return 14;
-    if (state == 1) {
+    const std::uint64_t seq = onceWriteSeq.load(std::memory_order_acquire);
+    if ((seq & 1u) == 0u) {
+        std::int32_t fastState = 0;
+        const bool fastReadable = ReadControlState(control, fastState);
         std::atomic_thread_fence(std::memory_order_acquire);
-        return 0;
+        if (onceWriteSeq.load(std::memory_order_relaxed) == seq) {
+            if (!fastReadable) return 14;
+            if (fastState == 1) return 0;
+        }
     }
     std::unique_lock lock(onceMutex);
+    std::int32_t state = 0;
     bool readable = true;
     onceChanged.Wait(lock, [&] {
         readable = ReadControlState(control, state);
@@ -59,7 +74,7 @@ extern "C" int APS5_VABI pthread_once_nid_postfix(
     if (!readable) return 14;
     if (state == 1) return 0;
     if (state != 0) return 22;
-    if (!WriteControlState(control, 2)) return 14;
+    if (!WriteControlStateLocked(control, 2)) return 14;
     lock.unlock();
     // Initializers may initialize other once controls. Never run guest code
     // under the shared lock. The lock publishes all initializer writes.
@@ -76,8 +91,7 @@ extern "C" int APS5_VABI pthread_once_nid_postfix(
     }
     ThreadCancel::CleanupRestore(mark);
     lock.lock();
-    std::atomic_thread_fence(std::memory_order_release);
-    const bool updated = WriteControlState(control, 1);
+    const bool updated = WriteControlStateLocked(control, 1);
     lock.unlock();
     onceChanged.NotifyAll();
     return updated ? 0 : 14;
