@@ -100,13 +100,17 @@ public:
         for (const auto key : halfTouched) halfDense[key] = MemoUnset;
         halfTouched.clear();
         halfOverflow.clear();
+        clearBoolMemo();
     }
 
     [[nodiscard]] std::size_t Lanes() const { return lanes; }
     [[nodiscard]] const Form& GetForm(int idx) const { return forms[static_cast<std::size_t>(idx)]; }
     [[nodiscard]] const std::int64_t* LanePtr(std::size_t offset) const { return laneArena.data() + offset; }
     [[nodiscard]] std::size_t BoolMark() const { return boolArena.size(); }
-    void ReleaseBools(std::size_t mark) { boolArena.resize(mark); }
+    void ReleaseBools(std::size_t mark) {
+        boolArena.resize(mark);
+        clearBoolMemo();
+    }
 
     int EvaluateIdx(const IrValue* value) {
         value = value->Resolve();
@@ -207,6 +211,17 @@ private:
     std::vector<int> halfDense;
     std::vector<std::uint32_t> halfTouched;
     std::unordered_map<std::uint64_t, int> halfOverflow;
+    std::vector<BoolMask> boolMasks;
+    std::vector<int> boolMemoDense;
+    std::vector<std::uint32_t> boolMemoTouched;
+    std::unordered_map<std::uint32_t, int> boolMemoOverflow;
+
+    void clearBoolMemo() {
+        boolMasks.clear();
+        for (const auto id : boolMemoTouched) boolMemoDense[id] = MemoUnset;
+        boolMemoTouched.clear();
+        boolMemoOverflow.clear();
+    }
 
     std::size_t allocLanes() {
         const std::size_t offset = laneArena.size();
@@ -699,6 +714,34 @@ private:
     std::optional<BoolMask> localBool(const IrValue* value) {
         value = value->Resolve();
         if (value->HasImmediate()) return BoolMask{true, value->ImmediateBool(), 0u};
+        const auto id = value->Id();
+        int slot = MemoUnset;
+        if (id < DenseIdLimit) {
+            if (id < boolMemoDense.size()) slot = boolMemoDense[id];
+        } else if (const auto found = boolMemoOverflow.find(id); found != boolMemoOverflow.end()) {
+            slot = found->second;
+        }
+        if (slot != MemoUnset) {
+            if (slot == MemoNull) return std::nullopt;
+            return boolMasks[static_cast<std::size_t>(slot)];
+        }
+        auto computed = computeLocalBool(value);
+        int nextSlot = MemoNull;
+        if (computed) {
+            nextSlot = static_cast<int>(boolMasks.size());
+            boolMasks.push_back(*computed);
+        }
+        if (id < DenseIdLimit) {
+            if (id >= boolMemoDense.size()) boolMemoDense.resize(static_cast<std::size_t>(id) + 1u, MemoUnset);
+            if (boolMemoDense[id] == MemoUnset) boolMemoTouched.push_back(id);
+            boolMemoDense[id] = nextSlot;
+        } else {
+            boolMemoOverflow.emplace(id, nextSlot);
+        }
+        return computed;
+    }
+
+    std::optional<BoolMask> computeLocalBool(const IrValue* value) {
         const auto op = value->Opcode();
         if ((op == IrOpcode::LogicalAnd || op == IrOpcode::LogicalOr) && value->ArgumentCount() == 2) {
             const auto left = localBool(value->Argument(0));
