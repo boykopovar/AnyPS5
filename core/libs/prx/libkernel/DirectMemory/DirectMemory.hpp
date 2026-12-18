@@ -1,6 +1,7 @@
 #ifndef CORE_LIBS_PRX_LIBKERNEL_DIRECTMEMORY_DIRECTMEMORY_HPP
 #define CORE_LIBS_PRX_LIBKERNEL_DIRECTMEMORY_DIRECTMEMORY_HPP
 
+#include "prx/libkernel/include/DirectMemoryAlias.hpp"
 #include <cstdint>
 #include <cstddef>
 #include <mutex>
@@ -35,6 +36,7 @@ void DirectMemoryWakeReleaseClaims();
 void CreateDirectMemoryBacking(int64_t start, size_t len);
 bool QueryDirectMapping(std::uintptr_t address, std::uintptr_t* start, std::uintptr_t* end, std::uint64_t* offset, int* memoryType);
 bool DirectMemoryAliased(std::uintptr_t address, std::size_t bytes);
+std::size_t DirectMemoryAliases(std::uintptr_t address, std::size_t bytes, DirectMemoryAlias* aliases, std::size_t capacity);
 bool DirectMemoryUse(const std::uintptr_t* bounds, std::size_t count, std::uint64_t* direct, std::uint64_t* mapped);
 void ForgetDirectMemory(int64_t start, size_t len);
 
