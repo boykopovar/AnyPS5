@@ -20,6 +20,7 @@
 #include "SceTypes.hpp"
 #include "prx/libc/include/General.hpp"
 #include "png.h"
+#include "zlib.h"
 
 static_assert(sizeof(PngDecCreateParam) == 0xC);
 static_assert(sizeof(PngDecParseParam) == 0x10);
@@ -151,16 +152,6 @@ constexpr std::uint32_t IHDR_SIZE = 13;
 constexpr std::uint32_t MAX_CHUNK_LENGTH = 0x7FFFFFFF;
 constexpr std::uint32_t MAX_PALETTE_SIZE = MAX_PALETTE_ENTRIES * 3;
 constexpr std::uint8_t ANCILLARY_BIT = 0x20;
-constexpr std::array<std::uint32_t, 256> CRC_TABLE = [] {
-    std::array<std::uint32_t, 256> table{};
-    for (std::uint32_t index = 0; index < table.size(); ++index) {
-        std::uint32_t value = index;
-        for (int bit = 0; bit < 8; ++bit) value = (value >> 1) ^ ((value & 1) != 0 ? 0xEDB88320u : 0u);
-        table[index] = value;
-    }
-    return table;
-}();
-
 constexpr std::size_t INPUT_BLOCK_SIZE = 0x400;
 constexpr std::size_t PARSE_BLOCK_SIZE = 16;
 
@@ -169,21 +160,30 @@ std::uint32_t readBigEndian32(const std::uint8_t* bytes) {
         | static_cast<std::uint32_t>(bytes[2]) << 8 | static_cast<std::uint32_t>(bytes[3]);
 }
 
+void appendBigEndian32(std::vector<std::uint8_t>& output, std::uint32_t value) {
+    const std::array<std::uint8_t, 4> bytes = {
+        static_cast<std::uint8_t>(value >> 24),
+        static_cast<std::uint8_t>(value >> 16),
+        static_cast<std::uint8_t>(value >> 8),
+        static_cast<std::uint8_t>(value),
+    };
+    output.insert(output.end(), bytes.begin(), bytes.end());
+}
+
 std::uint32_t chunkCrc(const std::uint8_t* type, std::span<const std::uint8_t> data) {
-    std::uint32_t crc = 0xFFFFFFFFu;
-    for (std::size_t i = 0; i < 4; ++i) crc = (crc >> 8) ^ CRC_TABLE[(crc ^ type[i]) & 0xFF];
-    for (const std::uint8_t byte : data) crc = (crc >> 8) ^ CRC_TABLE[(crc ^ byte) & 0xFF];
-    return ~crc;
+    uLong crc = crc32_z(0u, type, 4);
+    if (!data.empty()) crc = crc32_z(crc, data.data(), data.size());
+    return static_cast<std::uint32_t>(crc);
 }
 
 void appendChunk(std::vector<std::uint8_t>& output, const char* type, std::span<const std::uint8_t> data, std::optional<std::uint32_t> knownCrc = std::nullopt) {
     const auto size = static_cast<std::uint32_t>(data.size());
     const auto* typeBytes = reinterpret_cast<const std::uint8_t*>(type);
-    const std::uint32_t crc = knownCrc.value_or(chunkCrc(typeBytes, data));
-    for (int shift = 24; shift >= 0; shift -= 8) output.push_back(static_cast<std::uint8_t>(size >> shift));
+    const std::uint32_t crc = knownCrc ? *knownCrc : chunkCrc(typeBytes, data);
+    appendBigEndian32(output, size);
     output.insert(output.end(), typeBytes, typeBytes + 4);
     output.insert(output.end(), data.begin(), data.end());
-    for (int shift = 24; shift >= 0; shift -= 8) output.push_back(static_cast<std::uint8_t>(crc >> shift));
+    appendBigEndian32(output, crc);
 }
 
 struct Chunk {
@@ -366,6 +366,7 @@ ChunkScan scanChunks(std::span<const std::uint8_t> png, bool padPalette = true) 
                 scan.headerResult = SCE_PNG_DEC_ERROR_INVALID_DATA;
                 return scan;
             }
+            scan.png.reserve(png.size() + MAX_PALETTE_SIZE);
             colorType = chunk->data[9];
             bitDepth = chunk->data[8];
             appendChunk(scan.png, "IHDR", chunk->data, chunk->crc);
@@ -647,15 +648,40 @@ int readIndexedImage(std::span<const std::uint8_t> png, const Decoder::Png::Head
 std::int32_t decodeIndexedImage(std::span<const std::uint8_t> png, const Decoder::Png::Header& header,
                                 void* destination, std::size_t pitch) {
     std::array<std::uint8_t, OUTPUT_PALETTE_SIZE> palette{};
-    std::vector<std::uint8_t> indices(static_cast<std::size_t>(header.width) * header.height);
-    const int entries = readIndexedImage(png, header, indices.data(), palette.data());
+    const auto indices = std::make_unique_for_overwrite<std::uint8_t[]>(static_cast<std::size_t>(header.width) * header.height);
+    const int entries = readIndexedImage(png, header, indices.get(), palette.data());
     if (entries == 0) return SCE_PNG_DEC_ERROR_DECODE_ERROR;
     auto* output = static_cast<std::uint8_t*>(destination);
     if (!CopyOutPreservingErrno(output, palette.data(), entries * BYTES_PER_PIXEL)) return SCE_PNG_DEC_ERROR_INVALID_ADDR;
     for (std::size_t y = 0; y < header.height; ++y) {
-        if (!CopyOutPreservingErrno(output + palette.size() + y * pitch, indices.data() + y * header.width, header.width)) {
+        if (!CopyOutPreservingErrno(output + palette.size() + y * pitch, indices.get() + y * header.width, header.width)) {
             return SCE_PNG_DEC_ERROR_INVALID_ADDR;
         }
+    }
+    return 0;
+}
+
+template<bool SwapRedBlue, bool FillAlpha>
+std::int32_t copyConvertedDecodedRows(const Decoder::Png::Image& image, std::uint8_t* output, std::size_t rowSize,
+                                      std::size_t pitch, std::uint8_t alpha) {
+    const auto rowBuffer = std::make_unique_for_overwrite<std::uint8_t[]>(rowSize);
+    for (std::uint32_t y = 0; y < image.height; ++y) {
+        const std::uint8_t* source = image.pixels.data() + y * rowSize;
+        std::uint8_t* destination = rowBuffer.get();
+        for (std::uint32_t x = 0; x < image.width; ++x) {
+            const std::size_t offset = static_cast<std::size_t>(x) * BYTES_PER_PIXEL;
+            if constexpr (SwapRedBlue) {
+                destination[offset + 0] = source[offset + 2];
+                destination[offset + 1] = source[offset + 1];
+                destination[offset + 2] = source[offset + 0];
+            } else {
+                destination[offset + 0] = source[offset + 0];
+                destination[offset + 1] = source[offset + 1];
+                destination[offset + 2] = source[offset + 2];
+            }
+            destination[offset + 3] = FillAlpha ? alpha : source[offset + 3];
+        }
+        if (!CopyOutPreservingErrno(output + y * pitch, rowBuffer.get(), rowSize)) return SCE_PNG_DEC_ERROR_INVALID_ADDR;
     }
     return 0;
 }
@@ -709,17 +735,26 @@ std::int32_t decodePngBytes(const Context& context, const PngDecDecodeParam& par
     const bool fillAlpha = !hasAlpha(*header);
     const auto alpha = static_cast<std::uint8_t>(param.alpha_value);
     auto* output = static_cast<std::uint8_t*>(param.image_mem_addr);
-    std::vector<std::uint8_t> rowBuffer(rowSize);
-    for (std::uint32_t y = 0; y < image->height; ++y) {
-        const std::uint8_t* in = image->pixels.data() + y * rowSize;
-        std::memcpy(rowBuffer.data(), in, rowSize);
-        for (std::uint32_t x = 0; x < image->width; ++x) {
-            std::uint8_t* pixel = rowBuffer.data() + x * BYTES_PER_PIXEL;
-            if (swapRedBlue) std::swap(pixel[0], pixel[2]);
-            if (fillAlpha) pixel[3] = alpha;
+    const auto rowStride = static_cast<std::size_t>(rowSize);
+    const auto pitchStride = static_cast<std::size_t>(pitch);
+    if (!swapRedBlue && !fillAlpha) {
+        for (std::uint32_t y = 0; y < image->height; ++y) {
+            if (!CopyOutPreservingErrno(output + y * pitchStride, image->pixels.data() + y * rowStride, rowStride)) {
+                return SCE_PNG_DEC_ERROR_INVALID_ADDR;
+            }
         }
-        std::uint8_t* out = output + y * pitch;
-        if (!CopyOutPreservingErrno(out, rowBuffer.data(), rowSize)) return SCE_PNG_DEC_ERROR_INVALID_ADDR;
+    } else if (swapRedBlue && fillAlpha) {
+        if (const auto copyResult = copyConvertedDecodedRows<true, true>(*image, output, rowStride, pitchStride, alpha); copyResult != 0) {
+            return copyResult;
+        }
+    } else if (swapRedBlue) {
+        if (const auto copyResult = copyConvertedDecodedRows<true, false>(*image, output, rowStride, pitchStride, alpha); copyResult != 0) {
+            return copyResult;
+        }
+    } else {
+        if (const auto copyResult = copyConvertedDecodedRows<false, true>(*image, output, rowStride, pitchStride, alpha); copyResult != 0) {
+            return copyResult;
+        }
     }
 
     if (scan.imageResult != 0) return scan.imageResult;
@@ -770,9 +805,9 @@ int32_t APS5_VABI scePngDecDecode(void* handle, const PngDecDecodeParam* param, 
         && localParam.pixel_format != PIXEL_FORMAT_CLUT) return SCE_PNG_DEC_ERROR_INVALID_PARAM;
     if (localParam.alpha_value > 0xFF) return SCE_PNG_DEC_ERROR_INVALID_PARAM;
 
-    std::vector<std::uint8_t> pngBytes(localParam.png_mem_size);
-    if (!CopyInPreservingErrno(pngBytes.data(), localParam.png_mem_addr, pngBytes.size())) return SCE_PNG_DEC_ERROR_INVALID_ADDR;
-    return decodePngBytes(localContext, localParam, pngBytes, imageInfo);
+    const auto pngBytes = std::make_unique_for_overwrite<std::uint8_t[]>(localParam.png_mem_size);
+    if (!CopyInPreservingErrno(pngBytes.get(), localParam.png_mem_addr, localParam.png_mem_size)) return SCE_PNG_DEC_ERROR_INVALID_ADDR;
+    return decodePngBytes(localContext, localParam, std::span<const std::uint8_t>(pngBytes.get(), localParam.png_mem_size), imageInfo);
 }
 
 int32_t APS5_VABI scePngDecDelete(void* handle) {
