@@ -28,6 +28,7 @@
  * Derived from Source/WTF/wtf/MediaTime.cpp@80f77e94c63ee7202eec3d4b5b1a021dd89011ba
  */
 
+#include "prx/libc/include/General.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceNKWebKit/include/JsonExports.hpp"
 #include "prx/libSceNKWebKit/include/MediaExports.hpp"
@@ -36,6 +37,7 @@
 
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <cstring>
 #include <stdexcept>
 #include <string>
@@ -69,9 +71,12 @@ constexpr int KeyCountOffset = -3;
 constexpr int DeletedCountOffset = -4;
 constexpr unsigned HashFlagCount = 8;
 
-const MediaTime& Checked(const MediaTime* self) {
+MediaTime LoadMediaTime(const MediaTime* self, const char* func) {
     if (!self) throw std::invalid_argument("null WTF::MediaTime");
-    return *self;
+    MediaTime time;
+    if (!GuestCopyIn_nid_no_patch(&time, self, offsetof(MediaTime, m_timeFlags) + sizeof(std::uint8_t)))
+        NotImplementedAt_nid_no_patch(func, __FILE__, __LINE__);
+    return time;
 }
 
 bool HasFlag(const MediaTime& time, unsigned flag) {
@@ -175,7 +180,7 @@ std::string SerializeMediaTime(const MediaTime& time) {
 extern "C" {
 
 Ref<Object> APS5_VABI _ZNK3WTF9MediaTime12toJSONObjectEv(const MediaTime* self) {
-    const MediaTime& time = Checked(self);
+    const MediaTime time = LoadMediaTime(self, __func__);
     Ref<Object> object = _ZN3WTF8JSONImpl6Object6createEv();
 
     if (HasFlag(time, MediaTime::DoubleValue)) {
@@ -202,7 +207,7 @@ Ref<Object> APS5_VABI _ZNK3WTF9MediaTime12toJSONObjectEv(const MediaTime* self) 
 }
 
 String APS5_VABI _ZNK3WTF9MediaTime12toJSONStringEv(const MediaTime* self) {
-    return MakeString(SerializeMediaTime(Checked(self)));
+    return MakeString(SerializeMediaTime(LoadMediaTime(self, __func__)));
 }
 
 }

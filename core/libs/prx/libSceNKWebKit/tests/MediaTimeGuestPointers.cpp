@@ -114,11 +114,21 @@ int main() {
     Require(FaultsAsNotImplemented([&] { return _ZNK3WTF9MediaTime7toFloatEv(unreadable); }, "_ZNK3WTF9MediaTime7toFloatEv"));
     Require(FaultsAsNotImplemented([&] { return _ZNK3WTF9MediaTime8toDoubleEv(unreadable); }, "_ZNK3WTF9MediaTime8toDoubleEv"));
     Require(FaultsAsNotImplemented([&] { return _ZNK3WTF9MediaTime9timeFlagsEv(unreadable); }, "_ZNK3WTF9MediaTime9timeFlagsEv"));
+    Require(FaultsAsNotImplemented([&] { return _ZNK3WTF9MediaTime12toJSONObjectEv(unreadable).Get(); },
+        "_ZNK3WTF9MediaTime12toJSONObjectEv"));
+    Require(FaultsAsNotImplemented([&] { return _ZNK3WTF9MediaTime12toJSONStringEv(unreadable).impl; },
+        "_ZNK3WTF9MediaTime12toJSONStringEv"));
 
     Require(Fields(_ZNK3WTF9MediaTime11toTimeScaleEjNS0_13RoundingFlagsE(readOnly, 20, rounding), 10, 20, WTF::MediaTime::Valid));
     Require(_ZNK3WTF9MediaTime7compareERKS0_(readOnly, *readOnly) == WTF::MediaTime::EqualTo);
     Require(Fields(_ZNK3WTF9MediaTimeplERKS0_(readOnly, *readOnly), 10, 10, WTF::MediaTime::Valid));
     Require(_ZNK3WTF9MediaTime8toDoubleEv(readOnly) == 0.5 && _ZNK3WTF9MediaTime7isValidEv(readOnly) && !_ZNK3WTF9MediaTimentEv(readOnly));
+    {
+        const auto jsonObject = _ZNK3WTF9MediaTime12toJSONObjectEv(readOnly);
+        Require(jsonObject.Get() != nullptr);
+        const auto jsonString = _ZNK3WTF9MediaTime12toJSONStringEv(readOnly);
+        Require(jsonString.impl != nullptr && jsonString.impl->length > 0);
+    }
     _ZN3WTF9MediaTimeaSERKS0_(&host, *readOnly);
     Require(Fields(host, 5, 10, WTF::MediaTime::Valid) && unchanged());
 
