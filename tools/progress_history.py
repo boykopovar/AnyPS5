@@ -60,7 +60,12 @@ def daily_commits(ref):
     return sorted(seen.items())
 
 
-def measure(sha):
+def ref_has_shader_tree(ref):
+    tip = git("rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}").decode("utf-8").strip()
+    return bool(git("ls-tree", "--name-only", tip, "--", "core/shader").decode("utf-8").strip())
+
+
+def measure(sha, require_shaders=True):
     candidate_paths = [
         progress.PRX.relative_to(progress.ROOT).as_posix(),
         progress.OPCODES.relative_to(progress.ROOT).as_posix(),
@@ -69,11 +74,11 @@ def measure(sha):
     ]
     tree = git("ls-tree", "-r", "--name-only", sha, "--", *candidate_paths).decode("utf-8").splitlines()
     tree = set(tree)
-    required_paths = candidate_paths[:1]
+    required_paths = candidate_paths[:2] if require_shaders else candidate_paths[:1]
     if any(not any(name == path or name.startswith(path + "/") for name in tree) for path in required_paths):
         return None
     paths = required_paths + [
-        path for path in candidate_paths[1:]
+        path for path in candidate_paths[len(required_paths):]
         if any(name == path or name.startswith(path + "/") for name in tree)
     ]
     with tempfile.TemporaryDirectory() as directory:
@@ -92,12 +97,8 @@ def measure(sha):
                 shader_source = progress.collect_shader_source(root)
             except (OSError, AttributeError, progress.shader_scan.ScanError):
                 shader_source = None
-            if not shader_source:
-                try:
-                    legacy = progress.collect_shaders()
-                except FileNotFoundError as error:
-                    if error.filename != str(progress.OPCODES):
-                        return None
+            if not shader_source and (require_shaders or progress.OPCODES.exists()):
+                legacy = progress.collect_shaders()
         except (OSError, AttributeError):
             return None
         finally:
@@ -131,7 +132,7 @@ def measure(sha):
     return result
 
 
-def cache_signature():
+def cache_signature(require_shaders=True):
     digest = hashlib.sha256(repr(sys.version_info[:3]).encode("ascii"))
     for path in (
         Path(__file__),
@@ -152,6 +153,8 @@ def cache_signature():
         progress.shader_scan.RECOMPILER,
         progress.shader_scan.AGC_DRIVER,
     )).encode("utf-8"))
+    if not require_shaders:
+        digest.update(b"optional-shaders")
     return digest.hexdigest()
 
 
@@ -225,14 +228,16 @@ def utc_day(value):
 
 
 def collect(ref, cache=None, since=None, until=None):
-    signature = cache_signature() if cache is not None else None
+    commits = daily_commits(ref)
+    require_shaders = ref_has_shader_tree(ref) if commits else True
+    signature = cache_signature(require_shaders) if cache is not None else None
     records = load_cache(cache, signature) if cache is not None else {}
     points, changed = [], False
-    for day, sha in daily_commits(ref):
+    for day, sha in commits:
         if (since is not None and day < since) or (until is not None and day > until):
             continue
         if sha not in records:
-            records[sha] = measure(sha)
+            records[sha] = measure(sha) if require_shaders else measure(sha, require_shaders=False)
             changed = True
         counts = records[sha]
         if counts:
