@@ -957,8 +957,6 @@ int APS5_VABI _ZN3WTF11ThreadGroup3addERKNS_14AbstractLockerERNS_6ThreadE();
 int APS5_VABI _ZN3WTF11ThreadGroup3addERNS_6ThreadE();
 int APS5_VABI _ZN3WTF11ThreadGroupD2Ev();
 int APS5_VABI _ZN3WTF11setDataFileEPKc();
-int APS5_VABI _ZN3WTF12CountingLock10unlockSlowEv();
-int APS5_VABI _ZN3WTF12CountingLock8lockSlowEv();
 int APS5_VABI _ZN3WTF13dumpCharacterERNS_11PrintStreamEc();
 int APS5_VABI _ZN3WTF13printInternalERNS_11PrintStreamEN3JSC14TypedArrayModeE();
 int APS5_VABI _ZN3WTF13printInternalERNS_11PrintStreamENS_10RawPointerE();

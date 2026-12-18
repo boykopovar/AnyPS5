@@ -236,6 +236,7 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfParkingLotExports.hpp"
+#include "prx/libSceNKWebKit/src/WtfLockAlgorithm.hpp"
 #include "prx/libkernel/Time/include/TimedWait.hpp"
 
 #include <array>
@@ -529,77 +530,7 @@ unsigned UnparkCount(const void* address, unsigned count) {
 
 constexpr TimeWithDynamicClockType Infinity{std::numeric_limits<double>::infinity(), WTF::ClockType::Wall};
 
-template<typename Word, Word IsHeldBit, Word HasParkedBit>
-struct LockAlgorithm {
-    static constexpr Word Mask = IsHeldBit | HasParkedBit;
-    static constexpr std::intptr_t BargingOpportunity = 0;
-    static constexpr std::intptr_t DirectHandoff = 1;
-
-    static void LockSlow(Word& word) {
-        std::atomic_ref<Word> lock(word);
-        unsigned spinCount = 0;
-        for (;;) {
-            Word currentValue = lock.load();
-            if (!(currentValue & IsHeldBit)) {
-                if (lock.compare_exchange_weak(currentValue, static_cast<Word>(currentValue | IsHeldBit))) return;
-                continue;
-            }
-            if (!(currentValue & HasParkedBit) && spinCount < SpinLimit) {
-                ++spinCount;
-                std::this_thread::yield();
-                continue;
-            }
-            if (!(currentValue & HasParkedBit)) {
-                const Word newValue = currentValue | HasParkedBit;
-                if (!lock.compare_exchange_weak(currentValue, newValue)) continue;
-                currentValue = newValue;
-            }
-            const ParkResult parkResult = ParkConditionally(
-                &word, [&] { return lock.load() == currentValue; }, [] {}, Infinity);
-            if (parkResult.wasUnparked && parkResult.token == DirectHandoff) {
-                if (!(lock.load() & IsHeldBit)) throw std::logic_error("WTF::Lock: direct handoff of a lock that is not held");
-                return;
-            }
-        }
-    }
-
-    static void UnlockSlow(Word& word, bool fair) {
-        std::atomic_ref<Word> lock(word);
-        for (;;) {
-            Word oldValue = lock.load();
-            if ((oldValue & Mask) != IsHeldBit && (oldValue & Mask) != Mask) throw std::logic_error("WTF::Lock: invalid value for lock");
-            if ((oldValue & Mask) == IsHeldBit) {
-                if (lock.compare_exchange_weak(oldValue, static_cast<Word>(oldValue & ~IsHeldBit))) return;
-                continue;
-            }
-            UnparkOneWithCallback(&word, [&](UnparkResult result) -> std::intptr_t {
-                if (result.didUnparkThread && (fair || result.timeToBeFair)) return DirectHandoff;
-                Word value = lock.load();
-                Word newValue;
-                do {
-                    newValue = value & ~Mask;
-                    if (result.mayHaveMoreThreads) newValue |= HasParkedBit;
-                } while (!lock.compare_exchange_weak(value, newValue));
-                return BargingOpportunity;
-            });
-            return;
-        }
-    }
-
-    static void LockWord(Word& word) {
-        Word expected = 0;
-        if (std::atomic_ref<Word>(word).compare_exchange_weak(expected, IsHeldBit, std::memory_order_acquire)) return;
-        LockSlow(word);
-    }
-
-    static void UnlockWord(Word& word, bool fair) {
-        Word expected = IsHeldBit;
-        if (std::atomic_ref<Word>(word).compare_exchange_weak(expected, 0, std::memory_order_release)) return;
-        UnlockSlow(word, fair);
-    }
-};
-
-using DefaultLockAlgorithm = LockAlgorithm<std::uint8_t, 1, 2>;
+using DefaultLockAlgorithm = NKWebKit::WtfAbi::LockAlgorithm<std::uint8_t, 1, 2>;
 
 struct LockHolder {
     explicit LockHolder(Lock& held) : lock(held) { DefaultLockAlgorithm::LockWord(lock.byte); }
@@ -670,6 +601,18 @@ constexpr std::uintptr_t WordIsQueueLockedBit = 2;
 constexpr std::uintptr_t WordQueueHeadMask = 3;
 
 }  // namespace
+
+namespace NKWebKit::WtfAbi {
+
+ParkResult ParkInfinite(const void* address, bool (*validate)(void*), void* context) {
+    return ParkConditionally(address, [&] { return validate(context); }, [] {}, Infinity);
+}
+
+void UnparkOne(const void* address, std::intptr_t (*callback)(void*, UnparkResult), void* context) {
+    UnparkOneWithCallback(address, [&](UnparkResult result) { return callback(context, result); });
+}
+
+}  // namespace NKWebKit::WtfAbi
 
 extern "C" {
 
