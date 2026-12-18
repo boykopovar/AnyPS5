@@ -202,6 +202,12 @@ bool GeneratePrime(Mpi& number, int bits, const Progress& progress, const char* 
     const int checks = PrimeChecks(bits);
     for (int candidates = 0;;) {
         ProbablePrime(number, bits, function);
+        if (!progress.callback) {
+            const int status = mbedtls_mpi_is_prime_ext(&number.value, checks, Entropy, nullptr);
+            if (!status) return true;
+            if (status != MBEDTLS_ERR_MPI_NOT_ACCEPTABLE) Check(status, function);
+            continue;
+        }
         if (!progress.Call(0, candidates++)) return false;
         const int prime = MillerRabin(number, checks, progress, function);
         if (prime < 0) return false;
