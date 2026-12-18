@@ -7,9 +7,30 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <mutex>
 #include <random>
+#include <unordered_map>
 
 namespace NKWebKit {
+
+namespace {
+
+struct AllocationRecord {
+    void* raw;
+    std::size_t size;
+};
+
+std::mutex& AllocationMutex() {
+    static auto* mutex = new std::mutex();
+    return *mutex;
+}
+
+std::unordered_map<const void*, AllocationRecord>& LiveAllocations() {
+    static auto* allocations = new std::unordered_map<const void*, AllocationRecord>();
+    return *allocations;
+}
+
+}  // namespace
 
 struct AllocationHeader {
     void* raw;
@@ -40,7 +61,15 @@ void* PlaceAllocation(std::size_t size, std::size_t alignment) {
     auto* header = reinterpret_cast<AllocationHeader*>(payloadAddr - overhead);
     header->raw = raw;
     header->size = size;
-    return reinterpret_cast<void*>(payloadAddr);
+    void* const payload = reinterpret_cast<void*>(payloadAddr);
+    try {
+        std::lock_guard<std::mutex> lock(AllocationMutex());
+        LiveAllocations().emplace(payload, AllocationRecord{raw, size});
+    } catch (...) {
+        std::free(raw);
+        return nullptr;
+    }
+    return payload;
 }
 
 void* Allocate(std::size_t size, std::size_t alignment = 16) {
@@ -59,16 +88,38 @@ void Deallocate(void* ptr) {
     if (!ptr) {
         return;
     }
-    auto* header = reinterpret_cast<AllocationHeader*>(reinterpret_cast<char*>(ptr) - sizeof(AllocationHeader));
-    std::free(header->raw);
+    void* raw = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(AllocationMutex());
+        auto& allocations = LiveAllocations();
+        const auto it = allocations.find(ptr);
+        if (it == allocations.end()) {
+            return;
+        }
+        raw = it->second.raw;
+        allocations.erase(it);
+    }
+    std::free(raw);
+}
+
+bool OwnsAllocation(const void* ptr, std::size_t minSize) {
+    if (!ptr) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(AllocationMutex());
+    const auto& allocations = LiveAllocations();
+    const auto it = allocations.find(ptr);
+    return it != allocations.end() && it->second.size >= minSize;
 }
 
 std::size_t AllocationSize(const void* ptr) {
     if (!ptr) {
         return 0;
     }
-    const auto* header = reinterpret_cast<const AllocationHeader*>(reinterpret_cast<const char*>(ptr) - sizeof(AllocationHeader));
-    return header->size;
+    std::lock_guard<std::mutex> lock(AllocationMutex());
+    const auto& allocations = LiveAllocations();
+    const auto it = allocations.find(ptr);
+    return it != allocations.end() ? it->second.size : 0;
 }
 
 void* Reallocate(void* ptr, std::size_t newSize, std::size_t alignment = 16) {

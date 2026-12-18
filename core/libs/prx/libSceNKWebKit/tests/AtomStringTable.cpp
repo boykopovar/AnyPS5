@@ -291,6 +291,37 @@ void TestErrorHandlingAndGuestMemorySafety() {
     AtomStringTable forged{forgedTable};
     RequireThrows([&] { _ZN3WTF15AtomStringTableD1Ev(&forged); });
 
+    struct ForgedAllocationHeader {
+        const void* raw;
+        std::size_t size;
+    };
+    static_assert(sizeof(ForgedAllocationHeader) == 16);
+    auto* forgedHeader = reinterpret_cast<ForgedAllocationHeader*>(page + 48);
+    forgedHeader->raw = page + 48;
+    forgedHeader->size = 64;
+    forgedMeta[AtomStringTableSizeOffset] = 8u;
+    forgedMeta[AtomStringTableSizeMaskOffset] = 7u;
+    forgedMeta[AtomStringTableKeyCountOffset] = 0u;
+    forgedMeta[AtomStringTableDeletedCountOffset] = 0u;
+    RequireThrows([&] { _ZN3WTF15AtomStringTableD1Ev(&forged); });
+    RequireThrows([&] { _ZN3WTF15AtomStringTableD2Ev(&forged); });
+
+    auto* realBuffer = static_cast<unsigned char*>(_ZN3WTF16fastZeroedMallocEm(256));
+    Require(realBuffer != nullptr);
+    auto* interiorHeader = reinterpret_cast<ForgedAllocationHeader*>(realBuffer + 48);
+    interiorHeader->raw = realBuffer + 48;
+    interiorHeader->size = 64;
+    auto* interiorTable = reinterpret_cast<PackedStringImplPtr*>(realBuffer + 64 + AtomStringTableMetadataSize);
+    auto* interiorMeta = reinterpret_cast<unsigned*>(interiorTable);
+    interiorMeta[AtomStringTableSizeOffset] = 8u;
+    interiorMeta[AtomStringTableSizeMaskOffset] = 7u;
+    interiorMeta[AtomStringTableKeyCountOffset] = 0u;
+    interiorMeta[AtomStringTableDeletedCountOffset] = 0u;
+    AtomStringTable interiorForged{interiorTable};
+    RequireThrows([&] { _ZN3WTF15AtomStringTableD1Ev(&interiorForged); });
+    RequireThrows([&] { _ZN3WTF15AtomStringTableD2Ev(&interiorForged); });
+    _ZN3WTF8fastFreeEPv(realBuffer);
+
     _ZN3WTF8fastFreeEPv(reinterpret_cast<unsigned char*>(readOnlyEntryTable.table) - AtomStringTableMetadataSize);
     UnmapPages(page);
     std::printf("AtomStringTable: invalid pointers, metadata, and protected guest memory throw safely\n");

@@ -35,6 +35,10 @@
 #include <utility>
 #include <vector>
 
+namespace NKWebKit {
+bool OwnsAllocation(const void* ptr, std::size_t minSize);
+}  // namespace NKWebKit
+
 namespace {
 
 using NKWebKit::WtfAbi::AtomStringTable;
@@ -108,6 +112,8 @@ void DestroyAtomStringTable(AtomStringTable* self) {
     const std::size_t totalBytes = AtomStringTableMetadataSize + entriesBytes;
     if (allocationAddress < sizeof(TableAllocationHeader))
         throw std::invalid_argument("WTF::AtomStringTable: invalid table allocation base");
+    if (!NKWebKit::OwnsAllocation(allocationBase, totalBytes))
+        throw std::invalid_argument("WTF::AtomStringTable: invalid table allocation");
 
     const auto headerAddress = allocationAddress - sizeof(TableAllocationHeader);
     TableAllocationHeader allocHeader{};
