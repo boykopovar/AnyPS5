@@ -164,6 +164,18 @@ void TestRsaRoundTrip() {
     EVP_PKEY_free_nid_disambig1_nid_postfix(key);
 }
 
+void TestAssignedRsa() {
+    LibreSsl3EvpPkey* decoded = DecodeSpki(RsaSpkiDer);
+    LibreSsl3Rsa* rsa = EVP_PKEY_get1_RSA_nid_disambig1_nid_postfix(decoded);
+    Require(rsa != nullptr);
+    EVP_PKEY_free_nid_disambig1_nid_postfix(decoded);
+
+    LibreSsl3EvpPkey* key = EVP_PKEY_new_nid_disambig1_nid_postfix();
+    Require(key != nullptr && EVP_PKEY_assign_nid_postfix(key, RsaType, rsa) == 1);
+    RequireEncodedKey(key, RsaSpkiDer);
+    EVP_PKEY_free_nid_disambig1_nid_postfix(key);
+}
+
 void TestEcP256RoundTrip() {
     LibreSsl3EvpPkey* key = DecodeSpki(P256SpkiDer);
     Require(key->type == EcType);
@@ -503,6 +515,7 @@ int main() {
     };
     ApplicationHeapRegister_nid_no_patch(heapApi.data());
     TestRsaRoundTrip();
+    TestAssignedRsa();
     TestEcP256RoundTrip();
     TestEcP384RoundTrip();
     TestNullKey();

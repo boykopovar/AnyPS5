@@ -560,6 +560,7 @@ private:
 
     std::uint64_t dispatchCacheVariants = 0;
     std::uint64_t dispatchCacheVariantBytes = 0;
+    std::unordered_map<const ShaderRecompiler::RecompileResult*, std::size_t> dispatchCacheResultReferences;
     CapturedChunkTable dispatchCacheChunks;
 
     EntryCounters entryCounters;
