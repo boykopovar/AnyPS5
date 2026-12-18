@@ -63,7 +63,7 @@ if(BUILD_TESTING)
         target_include_directories(guest_raise_in_socket_wait_tests PRIVATE ${LIBS_INCLUDE_DIR})
         target_link_libraries(guest_raise_in_socket_wait_tests PRIVATE libSceNet libkernel libc)
         configure_windows_unwind(guest_raise_in_socket_wait_tests)
-        foreach(wait IN ITEMS kernel-recvfrom net-recvfrom net-epoll)
+        foreach(wait IN ITEMS kernel-recvfrom kernel-recvfrom-read net-recvfrom net-epoll)
             add_test(NAME guest_raise_in_socket_wait_${wait} COMMAND guest_raise_in_socket_wait_tests --${wait})
             set_tests_properties(guest_raise_in_socket_wait_${wait} PROPERTIES TIMEOUT 20 ENVIRONMENT_MODIFICATION
                 "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceNet>")
