@@ -1347,13 +1347,6 @@ void CopyArrayStorage(ArrayStorage& destination, const ArrayStorage& source) {
     destination.count = pending.count;
 }
 
-void CopyArray(Array& destination, const Array& source) {
-    if (!source.items) { destination = {}; return; }
-    Construct(destination);
-    if (!destination.items) return;
-    CopyArrayStorage(*destination.items, *source.items);
-}
-
 void CopyObject(Object& destination, const Object& source, Object* guestTarget = nullptr, const char* function = nullptr) {
     if (!source.items) {
         destination = {};
