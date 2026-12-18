@@ -61,6 +61,7 @@ struct SpirvTargetOptions {
     bool bindlessImages = false;
     bool twoLaneSpanReadInline = false;
     bool allowBdaLookupUnroll = false;
+    bool meshAsCompute = false;
 };
 
 struct SpirvEmitInfo {

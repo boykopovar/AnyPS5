@@ -1,9 +1,12 @@
 #include "Recompiler.hpp"
 #include <spirv/unified1/spirv.hpp>
 #include <array>
+#include <bit>
+#include <cmath>
 #include <cstdint>
 #include <iostream>
 #include <map>
+#include <optional>
 #include <set>
 #include <span>
 #include <stdexcept>
@@ -142,6 +145,107 @@ ShaderRecompiler::RecompileRequest meshRequest(std::span<const std::uint32_t> co
     return request;
 }
 
+std::map<std::uint32_t, Instruction> definitionsOf(std::span<const std::uint32_t> words) {
+    std::map<std::uint32_t, Instruction> definitions;
+    for (std::size_t at = 5; at < words.size() && (words[at] >> 16u) != 0; at += words[at] >> 16u) {
+        const auto op = static_cast<spv::Op>(words[at] & 0xffffu);
+        const auto instruction = words.subspan(at, words[at] >> 16u);
+        if (op == spv::OpConstant || op == spv::OpConstantComposite || op == spv::OpLoad || op == spv::OpSelect || op == spv::OpIEqual || op == spv::OpCompositeConstruct || op == spv::OpINotEqual || op == spv::OpBitwiseAnd || op == spv::OpLogicalOr || op == spv::OpUGreaterThanEqual) definitions[instruction[2]] = {op, instruction};
+    }
+    return definitions;
+}
+
+std::vector<std::uint32_t> storedValues(std::span<const std::uint32_t> words) {
+    std::vector<std::uint32_t> values;
+    for (std::size_t at = 5; at < words.size() && (words[at] >> 16u) != 0; at += words[at] >> 16u) {
+        if (static_cast<spv::Op>(words[at] & 0xffffu) == spv::OpStore && (words[at] >> 16u) >= 3u) values.push_back(words[at + 2]);
+    }
+    return values;
+}
+
+bool isOutOfRange(const std::map<std::uint32_t, Instruction>& definitions, std::uint32_t id) {
+    const auto it = definitions.find(id);
+    if (it == definitions.end() || it->second.op != spv::OpLogicalOr) return false;
+    const auto pastPrimitives = [&](std::uint32_t operand) {
+        const auto compared = definitions.find(operand);
+        return compared != definitions.end() && compared->second.op == spv::OpUGreaterThanEqual;
+    };
+    const auto noVertices = [&](std::uint32_t operand) {
+        const auto compared = definitions.find(operand);
+        return compared != definitions.end() && compared->second.op == spv::OpIEqual && (isConstant(definitions, compared->second.words[3], 0u) || isConstant(definitions, compared->second.words[4], 0u));
+    };
+    const auto a = it->second.words[3];
+    const auto b = it->second.words[4];
+    return (pastPrimitives(a) && noVertices(b)) || (pastPrimitives(b) && noVertices(a));
+}
+
+bool isCornerDecision(const std::map<std::uint32_t, Instruction>& definitions, std::uint32_t id) {
+    const auto it = definitions.find(id);
+    if (it == definitions.end() || it->second.op != spv::OpLogicalOr) return false;
+    const auto a = it->second.words[3];
+    const auto b = it->second.words[4];
+    return (isNullPrimitiveBit(definitions, a) && isOutOfRange(definitions, b)) || (isNullPrimitiveBit(definitions, b) && isOutOfRange(definitions, a));
+}
+
+void checkStoredCorners(std::span<const std::uint32_t> words, std::uint32_t corners) {
+    const auto definitions = definitionsOf(words);
+    std::uint32_t marked = 0;
+    for (const auto value : storedValues(words)) {
+        const auto it = definitions.find(value);
+        if (it == definitions.end() || it->second.op != spv::OpSelect) continue;
+        const auto& select = it->second.words;
+        if (isConstant(definitions, select[5], ShaderRecompiler::MeshInactiveCorner)) throw std::runtime_error("mesh run as compute: a kept corner is stored as the inactive marker");
+        if (!isConstant(definitions, select[4], ShaderRecompiler::MeshInactiveCorner)) continue;
+        if (!isCornerDecision(definitions, select[3])) throw std::runtime_error("mesh run as compute: the inactive marker does not depend on the cull decision");
+        ++marked;
+    }
+    if (marked != corners) throw std::runtime_error("mesh run as compute: culled corners are not stored as the inactive marker");
+}
+
+std::optional<float> constantFloat(const std::map<std::uint32_t, Instruction>& definitions, std::uint32_t id) {
+    const auto it = definitions.find(id);
+    if (it == definitions.end() || it->second.op != spv::OpConstant || it->second.words.size() != 4) return std::nullopt;
+    return std::bit_cast<float>(it->second.words[3]);
+}
+
+bool outsideClip(const std::map<std::uint32_t, Instruction>& definitions, std::uint32_t id) {
+    const auto it = definitions.find(id);
+    if (it == definitions.end() || it->second.op != spv::OpConstantComposite || it->second.words.size() != 7) return false;
+    const auto x = constantFloat(definitions, it->second.words[3]);
+    const auto w = constantFloat(definitions, it->second.words[6]);
+    return x.has_value() && w.has_value() && *w > 0.0f && std::fabs(*x) > *w;
+}
+
+bool testsInactiveCorner(const std::map<std::uint32_t, Instruction>& definitions, std::uint32_t condition) {
+    const auto it = definitions.find(condition);
+    if (it == definitions.end()) return false;
+    if (it->second.op == spv::OpCompositeConstruct) return testsInactiveCorner(definitions, it->second.words[3]);
+    return it->second.op == spv::OpIEqual && (isConstant(definitions, it->second.words[3], ShaderRecompiler::MeshInactiveCorner) || isConstant(definitions, it->second.words[4], ShaderRecompiler::MeshInactiveCorner));
+}
+
+void checkInactiveCorners() {
+    auto request = meshRequest(PrimitiveAndPositionExports, 0u);
+    request.target.meshAsCompute = true;
+    const auto mesh = ShaderRecompiler::Recompile(request);
+    if (mesh.meshRecordLayout == 0u) throw std::runtime_error("mesh run as compute: no record layout");
+    checkStoredCorners(mesh.spirv.Words(), request.graphics->mesh->outputPrimitiveSize);
+    const auto readback = ShaderRecompiler::BuildMeshReadbackVertexShader(mesh, request.target.vulkanVersion);
+    const auto words = readback.spirv.Words();
+    const auto definitions = definitionsOf(words);
+    std::uint32_t position = 0;
+    std::uint32_t stored = 0;
+    for (std::size_t at = 5; at < words.size() && (words[at] >> 16u) != 0; at += words[at] >> 16u) {
+        const auto op = static_cast<spv::Op>(words[at] & 0xffffu);
+        if (op == spv::OpDecorate && (words[at] >> 16u) == 4u && words[at + 2] == spv::DecorationBuiltIn && words[at + 3] == spv::BuiltInPosition) position = words[at + 1];
+        if (op == spv::OpStore && position != 0 && words[at + 1] == position) stored = words[at + 2];
+    }
+    const auto select = definitions.find(stored);
+    if (select == definitions.end() || select->second.op != spv::OpSelect || !testsInactiveCorner(definitions, select->second.words[3])) throw std::runtime_error("mesh readback: the position does not depend on the inactive-corner test");
+    if (!outsideClip(definitions, select->second.words[4])) throw std::runtime_error("mesh readback: the position of an inactive corner is not outside the clip volume");
+    const auto kept = definitions.find(select->second.words[5]);
+    if (kept == definitions.end() || kept->second.op != spv::OpLoad) throw std::runtime_error("mesh readback: an active corner does not keep the position loaded from its record");
+}
+
 } // namespace
 
 int main() {
@@ -149,6 +253,8 @@ int main() {
         checkCullDecisions(ShaderRecompiler::Recompile(meshRequest(PrimitiveAndPositionExports, 0u)), false, "mesh shader");
         checkCullDecisions(ShaderRecompiler::Recompile(meshRequest(PrimitiveLayerAndPositionExports, LayerOutput)), true, "mesh shader with a layer output");
         std::cout << "CullPrimitiveEXT stores write false, then true under the cull decision\n";
+        checkInactiveCorners();
+        std::cout << "culled corners of a mesh run as compute are clipped by the readback\n";
         return 0;
     } catch (const std::exception& error) {
         const std::string message(error.what());
