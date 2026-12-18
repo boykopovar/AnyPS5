@@ -125,16 +125,28 @@ private:
     static float Convolve(const float* inputPointer, const float* k1, const float* k2, double kernelInterpolationFactor) {
         float sum1 = 0;
         if (kernelInterpolationFactor == 0.0) {
-            std::size_t n = KernelSize;
-            while (n--)
-                sum1 += *inputPointer++ * *k1++;
+            for (std::size_t i = 0; i < KernelSize; i += 4) {
+                sum1 += inputPointer[i] * k1[i];
+                sum1 += inputPointer[i + 1] * k1[i + 1];
+                sum1 += inputPointer[i + 2] * k1[i + 2];
+                sum1 += inputPointer[i + 3] * k1[i + 3];
+            }
             return sum1;
         }
         float sum2 = 0;
-        std::size_t n = KernelSize;
-        while (n--) {
-            sum1 += *inputPointer * *k1++;
-            sum2 += *inputPointer++ * *k2++;
+        for (std::size_t i = 0; i < KernelSize; i += 4) {
+            const float x0 = inputPointer[i];
+            const float x1 = inputPointer[i + 1];
+            const float x2 = inputPointer[i + 2];
+            const float x3 = inputPointer[i + 3];
+            sum1 += x0 * k1[i];
+            sum1 += x1 * k1[i + 1];
+            sum1 += x2 * k1[i + 2];
+            sum1 += x3 * k1[i + 3];
+            sum2 += x0 * k2[i];
+            sum2 += x1 * k2[i + 1];
+            sum2 += x2 * k2[i + 2];
+            sum2 += x3 * k2[i + 3];
         }
         return static_cast<float>((1.0 - kernelInterpolationFactor) * sum1 + kernelInterpolationFactor * sum2);
     }
