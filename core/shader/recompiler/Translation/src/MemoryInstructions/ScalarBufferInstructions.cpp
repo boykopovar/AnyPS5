@@ -1,4 +1,5 @@
 #include "Translation/TranslationContext.hpp"
+#include <algorithm>
 #include <array>
 #include <stdexcept>
 
@@ -28,7 +29,14 @@ MemoryInfo scalarMemoryInfoFromInstruction(const RdnaInstruction& inst, bool raw
 }
 
 bool TranslationContext::sLoad(const RdnaInstruction& inst, bool raw) {
-    const MemoryInfo memory = scalarMemoryInfoFromInstruction(inst, raw);
+    MemoryInfo memory = scalarMemoryInfoFromInstruction(inst, raw);
+    if (auto& lifted = program.Metadata().liftedOffsets; !raw && !lifted.empty()) {
+        const auto found = std::ranges::lower_bound(lifted, inst.programCounter);
+        if (found != lifted.end() && *found == inst.programCounter) {
+            memory.liftedOffsetSlot = static_cast<std::uint32_t>(found - lifted.begin());
+            program.Metadata().liftedOffsetValues[memory.liftedOffsetSlot] = inst.memoryOffset;
+        }
+    }
     const std::uint32_t baseCode = inst.source0.kind == RdnaOperandKind::VccLo ? 106u : inst.source0.reg;
     IrValue* resource = raw ? getScalarAddressResource(baseCode) : getBufferResource(memory);
     const IrU32 offset = readU32(inst.source1);
