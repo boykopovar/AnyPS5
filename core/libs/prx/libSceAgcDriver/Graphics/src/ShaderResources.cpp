@@ -4113,7 +4113,7 @@ void ShaderResources::AppendContentKey(const CompiledShader& shader, bool dataWo
             addWords(13);
             continue;
         }
-        addWords(22);
+        addWords(23);
         addWords(binding.imageSamplers.size() * 2u);
         addWords(binding.imageShapes.size());
         addWords(binding.bufferReadExtent.size());
