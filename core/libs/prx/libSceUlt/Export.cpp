@@ -3,6 +3,7 @@
 #include "prx/libkernel/include/Api.hpp"
 #include "prx/libSceUlt/include/Api.hpp"
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <bit>
 #include <cerrno>
@@ -15,6 +16,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <shared_mutex>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -217,13 +219,40 @@ private:
     std::vector<std::size_t> activeSlots_;
 };
 
+constexpr std::size_t SyncShardCount = 32;
+
+template <typename State>
+struct alignas(64) SyncShard {
+    std::mutex mutex;
+    FlatPtrMap<std::shared_ptr<State>> entries;
+};
+
+template <typename State>
+using SyncShardTable = std::array<SyncShard<State>, SyncShardCount>;
+
+std::size_t SyncShardIndex(const void* key) {
+    return (reinterpret_cast<std::uintptr_t>(key) >> 6) & (SyncShardCount - 1);
+}
+
+template <typename State>
+int LookupSyncState(SyncShardTable<State>& table, void* key, std::shared_ptr<State>* out) {
+    if (key == nullptr) return ULT_ERROR_NULL;
+    auto& shard = table[SyncShardIndex(key)];
+    std::lock_guard<std::mutex> lock(shard.mutex);
+    const auto it = shard.entries.find(key);
+    if (it == shard.entries.end()) return ULT_ERROR_STATE;
+    *out = it->second;
+    return ULT_OK;
+}
+
+std::shared_mutex gFinalizeMutex;
 std::mutex gMutex;
-FlatPtrMap<std::shared_ptr<UltMutexState>> gMutexes;
-FlatPtrMap<std::shared_ptr<UltConditionState>> gConditions;
-FlatPtrMap<std::shared_ptr<UltSemaphoreState>> gSemaphores;
+SyncShardTable<UltMutexState> gMutexShards;
+SyncShardTable<UltConditionState> gConditionShards;
+SyncShardTable<UltSemaphoreState> gSemaphoreShards;
 FlatPtrMap<UltResourcePoolState> gResourcePools;
 FlatPtrMap<std::shared_ptr<UltQueueDataPoolState>> gQueueDataPools;
-FlatPtrMap<std::shared_ptr<UltQueueState>> gQueues;
+SyncShardTable<UltQueueState> gQueueShards;
 FlatPtrMap<UltRuntimeState> gRuntimes;
 FlatPtrMap<std::shared_ptr<UltUlthreadState>> gUlthreads;
 
@@ -238,13 +267,7 @@ int validateCommonOptParam(const void* optParam) {
 }
 
 int semaphoreGetState(void* semaphore, std::shared_ptr<UltSemaphoreState>* out) {
-    std::lock_guard<std::mutex> lock(gMutex);
-    auto it = gSemaphores.find(semaphore);
-    if (it == gSemaphores.end()) {
-        return semaphore == nullptr ? ULT_ERROR_NULL : ULT_ERROR_STATE;
-    }
-    *out = it->second;
-    return ULT_OK;
+    return LookupSyncState(gSemaphoreShards, semaphore, out);
 }
 
 int semaphoreRequest(void* semaphore, std::int32_t numResource, std::shared_ptr<UltSemaphoreState>* out) {
@@ -255,13 +278,7 @@ int semaphoreRequest(void* semaphore, std::int32_t numResource, std::shared_ptr<
 }
 
 int queueGetState(void* queue, std::shared_ptr<UltQueueState>* out) {
-    std::lock_guard<std::mutex> lock(gMutex);
-    auto it = gQueues.find(queue);
-    if (it == gQueues.end()) {
-        return queue == nullptr ? ULT_ERROR_NULL : ULT_ERROR_STATE;
-    }
-    *out = it->second;
-    return ULT_OK;
+    return LookupSyncState(gQueueShards, queue, out);
 }
 
 int QueueTransfer(void* queue, void* data, const void* source, bool push, bool blocking) {
@@ -280,14 +297,17 @@ int QueueTransfer(void* queue, void* data, const void* source, bool push, bool b
         const bool tracked = CurrentWaitRecord(record, push ? 2 : 1);
         if (tracked) records.push_back(record);
         ++waiters;
+        if (push) ++pool._waitingPushers;
         try {
             (push ? pool._spaceAvailable : state->_dataAvailable).wait(lock, ready);
         } catch (...) {
             --waiters;
+            if (push) --pool._waitingPushers;
             if (tracked) RemoveWaitRecord(records, record);
             throw;
         }
         --waiters;
+        if (push) --pool._waitingPushers;
         if (tracked) RemoveWaitRecord(records, record);
         if (!state->_alive) return ULT_ERROR_STATE;
     }
@@ -324,9 +344,12 @@ int QueueTransfer(void* queue, void* data, const void* source, bool push, bool b
         pool._free = slot;
         --state->_queuedItems;
     }
+    const bool wake = push ? (state->_waitingPoppers != 0) : (pool._waitingPushers != 0);
     lock.unlock();
-    if (push) state->_dataAvailable.notify_one();
-    else pool._spaceAvailable.notify_one();
+    if (wake) {
+        if (push) state->_dataAvailable.notify_one();
+        else pool._spaceAvailable.notify_one();
+    }
     return ULT_OK;
 }
 
@@ -476,43 +499,72 @@ int APS5_VABI sceUltFinalize() {
     std::vector<std::shared_ptr<UltSemaphoreState>> semaphores;
     std::vector<std::shared_ptr<UltMutexState>> mutexes;
     {
+        std::unique_lock<std::shared_mutex> finalizeLock(gFinalizeMutex);
         std::lock_guard<std::mutex> lock(gMutex);
         if (!gUlthreads.empty()) {
             return ULT_ERROR_BUSY;
         }
-        semaphores.reserve(gSemaphores.size());
-        mutexes.reserve(gMutexes.size());
-        for (auto& entry : gSemaphores) {
-            auto& state = entry.second;
-            std::lock_guard<std::mutex> stateLock(state->_mutex);
-            state->_alive = false;
-            semaphores.push_back(state);
+        std::array<std::unique_lock<std::mutex>, SyncShardCount> mutexLocks;
+        std::array<std::unique_lock<std::mutex>, SyncShardCount> condLocks;
+        std::array<std::unique_lock<std::mutex>, SyncShardCount> semLocks;
+        std::size_t mutexCount = 0;
+        std::size_t semCount = 0;
+        for (std::size_t i = 0; i < SyncShardCount; ++i) {
+            mutexLocks[i] = std::unique_lock<std::mutex>(gMutexShards[i].mutex);
+            mutexCount += gMutexShards[i].entries.size();
         }
-        gSemaphores.clear();
-        for (auto& entry : gMutexes) {
-            auto& state = entry.second;
-            std::lock_guard<std::mutex> stateLock(state->_mutex);
-            state->_alive = false;
-            mutexes.push_back(state);
+        for (std::size_t i = 0; i < SyncShardCount; ++i) {
+            condLocks[i] = std::unique_lock<std::mutex>(gConditionShards[i].mutex);
         }
-        for (const auto& [object, condition] : gConditions) {
-            std::lock_guard stateLock(condition->_mutex->_mutex);
-            condition->_alive = false;
-            --condition->_mutex->_conditions;
-            for (auto* waiter : condition->_queue) waiter->_available.notify_one();
+        for (std::size_t i = 0; i < SyncShardCount; ++i) {
+            semLocks[i] = std::unique_lock<std::mutex>(gSemaphoreShards[i].mutex);
+            semCount += gSemaphoreShards[i].entries.size();
         }
-        gConditions.clear();
-        gMutexes.clear();
+        semaphores.reserve(semCount);
+        mutexes.reserve(mutexCount);
+        for (std::size_t i = 0; i < SyncShardCount; ++i) {
+            for (auto& entry : gSemaphoreShards[i].entries) {
+                auto& state = entry.second;
+                std::lock_guard<std::mutex> stateLock(state->_mutex);
+                state->_alive = false;
+                semaphores.push_back(state);
+            }
+            gSemaphoreShards[i].entries.clear();
+            semLocks[i].unlock();
+        }
+        for (std::size_t i = 0; i < SyncShardCount; ++i) {
+            for (const auto& [object, condition] : gConditionShards[i].entries) {
+                std::lock_guard stateLock(condition->_mutex->_mutex);
+                condition->_alive = false;
+                --condition->_mutex->_conditions;
+                for (auto* waiter : condition->_queue) waiter->_available.notify_one();
+            }
+            gConditionShards[i].entries.clear();
+            condLocks[i].unlock();
+        }
+        for (std::size_t i = 0; i < SyncShardCount; ++i) {
+            for (auto& entry : gMutexShards[i].entries) {
+                auto& state = entry.second;
+                std::lock_guard<std::mutex> stateLock(state->_mutex);
+                state->_alive = false;
+                mutexes.push_back(state);
+            }
+            gMutexShards[i].entries.clear();
+            mutexLocks[i].unlock();
+        }
         UltFinalizeReaderWriterLocks();
         gResourcePools.clear();
-        for (auto& entry : gQueues) {
-            auto& state = *entry.second;
-            std::lock_guard stateLock(state._pool->_mutex);
-            ReleaseQueue(state);
-            state._dataAvailable.notify_all();
-            state._pool->_spaceAvailable.notify_all();
+        for (auto& shard : gQueueShards) {
+            std::lock_guard<std::mutex> queueLock(shard.mutex);
+            for (auto& entry : shard.entries) {
+                auto& state = *entry.second;
+                std::lock_guard stateLock(state._pool->_mutex);
+                ReleaseQueue(state);
+                state._dataAvailable.notify_all();
+                state._pool->_spaceAvailable.notify_all();
+            }
+            shard.entries.clear();
         }
-        gQueues.clear();
         gQueueDataPools.clear();
         gRuntimes.clear();
     }
@@ -589,15 +641,21 @@ int APS5_VABI sceUltMutexCreate(void* mutex, const char* name, void* waitingQueu
     state->_attribute = attribute;
     state->_waitingPool = waitingQueueResourcePool;
     if (!CopyUltName(state->_name, name)) return ULT_ERROR_NULL;
-    std::lock_guard<std::mutex> lock(gMutex);
-    if (waitingQueueResourcePool != nullptr && gResourcePools.find(waitingQueueResourcePool) == gResourcePools.end()) {
-        return ULT_ERROR_INVALID;
+    std::shared_lock<std::shared_mutex> finalizeLock(gFinalizeMutex);
+    std::unique_lock<std::mutex> poolLock(gMutex, std::defer_lock);
+    if (waitingQueueResourcePool != nullptr) {
+        poolLock.lock();
+        if (gResourcePools.find(waitingQueueResourcePool) == gResourcePools.end()) {
+            return ULT_ERROR_INVALID;
+        }
     }
-    if (gMutexes.find(mutex) != gMutexes.end()) {
+    auto& shard = gMutexShards[SyncShardIndex(mutex)];
+    std::lock_guard<std::mutex> shardLock(shard.mutex);
+    if (shard.entries.find(mutex) != shard.entries.end()) {
         return ULT_ERROR_STATE;
     }
     if (!ClearUltObject(mutex, 256)) return ULT_ERROR_NULL;
-    gMutexes[mutex] = std::move(state);
+    shard.entries[mutex] = std::move(state);
     return ULT_OK;
 }
 
@@ -605,9 +663,10 @@ int APS5_VABI sceUltMutexDestroy(void* mutex) {
     if (mutex == nullptr) {
         return ULT_ERROR_NULL;
     }
-    std::lock_guard<std::mutex> lock(gMutex);
-    auto it = gMutexes.find(mutex);
-    if (it == gMutexes.end()) {
+    auto& shard = gMutexShards[SyncShardIndex(mutex)];
+    std::lock_guard<std::mutex> lock(shard.mutex);
+    auto it = shard.entries.find(mutex);
+    if (it == shard.entries.end()) {
         return ULT_ERROR_STATE;
     }
     auto state = it->second;
@@ -616,19 +675,14 @@ int APS5_VABI sceUltMutexDestroy(void* mutex) {
         return ULT_ERROR_STATE;
     }
     state->_alive = false;
-    gMutexes.erase(it);
+    shard.entries.erase(it);
     return ULT_OK;
 }
 
 int APS5_VABI sceUltMutexLock(void* mutex) {
     std::shared_ptr<UltMutexState> state;
-    {
-        std::lock_guard<std::mutex> lock(gMutex);
-        auto it = gMutexes.find(mutex);
-        if (it == gMutexes.end()) {
-            return mutex == nullptr ? ULT_ERROR_NULL : ULT_ERROR_STATE;
-        }
-        state = it->second;
+    if (const int found = LookupSyncState(gMutexShards, mutex, &state); found != ULT_OK) {
+        return found;
     }
     const auto self = std::this_thread::get_id();
     std::unique_lock<std::mutex> lock(state->_mutex);
@@ -642,23 +696,25 @@ int APS5_VABI sceUltMutexLock(void* mutex) {
         ++state->_lockCount;
         return ULT_OK;
     }
-    UltWaitRecord record;
-    const bool tracked = CurrentWaitRecord(record, 0);
-    if (tracked) state->_waiterRecords.push_back(record);
-    ++state->_waiters;
-    try {
-        state->_available.wait(lock, [&] {
-            return !state->_alive || state->_lockCount == 0;
-        });
-    } catch (...) {
+    if (state->_lockCount != 0) {
+        UltWaitRecord record;
+        const bool tracked = CurrentWaitRecord(record, 0);
+        if (tracked) state->_waiterRecords.push_back(record);
+        ++state->_waiters;
+        try {
+            state->_available.wait(lock, [&] {
+                return !state->_alive || state->_lockCount == 0;
+            });
+        } catch (...) {
+            --state->_waiters;
+            if (tracked) RemoveWaitRecord(state->_waiterRecords, record);
+            throw;
+        }
         --state->_waiters;
         if (tracked) RemoveWaitRecord(state->_waiterRecords, record);
-        throw;
-    }
-    --state->_waiters;
-    if (tracked) RemoveWaitRecord(state->_waiterRecords, record);
-    if (!state->_alive) {
-        return ULT_ERROR_STATE;
+        if (!state->_alive) {
+            return ULT_ERROR_STATE;
+        }
     }
     state->_ownerIdentity = UltCurrentOwnerIdentity_nid_no_patch();
     state->_owner = self;
@@ -668,13 +724,8 @@ int APS5_VABI sceUltMutexLock(void* mutex) {
 
 int APS5_VABI sceUltMutexTryLock(void* mutex) {
     std::shared_ptr<UltMutexState> state;
-    {
-        std::lock_guard<std::mutex> lock(gMutex);
-        auto it = gMutexes.find(mutex);
-        if (it == gMutexes.end()) {
-            return mutex == nullptr ? ULT_ERROR_NULL : ULT_ERROR_STATE;
-        }
-        state = it->second;
+    if (const int found = LookupSyncState(gMutexShards, mutex, &state); found != ULT_OK) {
+        return found;
     }
     const auto self = std::this_thread::get_id();
     std::lock_guard<std::mutex> lock(state->_mutex);
@@ -699,13 +750,8 @@ int APS5_VABI sceUltMutexTryLock(void* mutex) {
 
 int APS5_VABI sceUltMutexUnlock(void* mutex) {
     std::shared_ptr<UltMutexState> state;
-    {
-        std::lock_guard<std::mutex> lock(gMutex);
-        auto it = gMutexes.find(mutex);
-        if (it == gMutexes.end()) {
-            return mutex == nullptr ? ULT_ERROR_NULL : ULT_ERROR_STATE;
-        }
-        state = it->second;
+    if (const int found = LookupSyncState(gMutexShards, mutex, &state); found != ULT_OK) {
+        return found;
     }
     const auto self = std::this_thread::get_id();
     std::lock_guard<std::mutex> lock(state->_mutex);
@@ -719,7 +765,9 @@ int APS5_VABI sceUltMutexUnlock(void* mutex) {
     if (state->_lockCount == 0) {
         state->_owner = {};
         state->_ownerIdentity = {};
-        state->_available.notify_one();
+        if (state->_waiters != 0) {
+            state->_available.notify_one();
+        }
     }
     return ULT_OK;
 }
@@ -728,17 +776,21 @@ int APS5_VABI sceUltConditionVariableCreate(void* condition, const char* name, v
     (void)buildVersion;
     if (condition == nullptr || mutex == nullptr) return ULT_ERROR_NULL;
     if (optParam != nullptr) throw std::runtime_error("ULT condition variable options are not implemented");
-    std::lock_guard lock(gMutex);
-    const auto mutexIt = gMutexes.find(mutex);
-    if (mutexIt == gMutexes.end()) return ULT_ERROR_INVALID;
-    if (gConditions.contains(condition)) return ULT_ERROR_STATE;
     auto state = std::make_shared<UltConditionState>();
-    state->_mutex = mutexIt->second;
     state->_mutexObject = mutex;
     if (!CopyUltName(state->_name, name)) return ULT_ERROR_NULL;
+    std::shared_lock<std::shared_mutex> finalizeLock(gFinalizeMutex);
+    auto& mutexShard = gMutexShards[SyncShardIndex(mutex)];
+    std::lock_guard<std::mutex> mutexLock(mutexShard.mutex);
+    const auto mutexIt = mutexShard.entries.find(mutex);
+    if (mutexIt == mutexShard.entries.end()) return ULT_ERROR_INVALID;
+    state->_mutex = mutexIt->second;
+    auto& condShard = gConditionShards[SyncShardIndex(condition)];
+    std::lock_guard<std::mutex> condLock(condShard.mutex);
+    if (condShard.entries.contains(condition)) return ULT_ERROR_STATE;
     std::lock_guard stateLock(state->_mutex->_mutex);
     if (!state->_mutex->_alive) return ULT_ERROR_STATE;
-    gConditions.emplace(condition, state);
+    condShard.entries.emplace(condition, state);
     ++state->_mutex->_conditions;
     return ULT_OK;
 }
@@ -748,15 +800,17 @@ int APS5_VABI _sceUltConditionVariableCreate(void* condition, const char* name, 
 }
 
 int APS5_VABI sceUltConditionVariableDestroy(void* condition) {
-    std::lock_guard lock(gMutex);
-    const auto it = gConditions.find(condition);
-    if (it == gConditions.end()) return condition == nullptr ? ULT_ERROR_NULL : ULT_ERROR_STATE;
+    if (condition == nullptr) return ULT_ERROR_NULL;
+    auto& shard = gConditionShards[SyncShardIndex(condition)];
+    std::lock_guard<std::mutex> lock(shard.mutex);
+    const auto it = shard.entries.find(condition);
+    if (it == shard.entries.end()) return ULT_ERROR_STATE;
     auto state = it->second;
     std::lock_guard stateLock(state->_mutex->_mutex);
     if (state->_waiters != 0) return ULT_ERROR_BUSY;
     state->_alive = false;
     --state->_mutex->_conditions;
-    gConditions.erase(it);
+    shard.entries.erase(it);
     return ULT_OK;
 }
 
@@ -764,12 +818,7 @@ int APS5_VABI sceUltConditionVariableSignal(void* condition) {
     if (condition == nullptr) return ULT_ERROR_NULL;
     if ((reinterpret_cast<std::uintptr_t>(condition) & 7u) != 0) return ULT_ERROR_ALIGNMENT;
     std::shared_ptr<UltConditionState> state;
-    {
-        std::lock_guard lock(gMutex);
-        const auto it = gConditions.find(condition);
-        if (it == gConditions.end()) return ULT_ERROR_STATE;
-        state = it->second;
-    }
+    if (const int found = LookupSyncState(gConditionShards, condition, &state); found != ULT_OK) return found;
     std::lock_guard stateLock(state->_mutex->_mutex);
     if (!state->_alive || !state->_mutex->_alive) return ULT_ERROR_STATE;
     if (!state->_queue.empty()) {
@@ -783,12 +832,7 @@ int APS5_VABI sceUltConditionVariableSignal(void* condition) {
 
 int APS5_VABI sceUltConditionVariableSignalAll(void* condition) {
     std::shared_ptr<UltConditionState> state;
-    {
-        std::lock_guard lock(gMutex);
-        const auto it = gConditions.find(condition);
-        if (it == gConditions.end()) return condition == nullptr ? ULT_ERROR_NULL : ULT_ERROR_STATE;
-        state = it->second;
-    }
+    if (const int found = LookupSyncState(gConditionShards, condition, &state); found != ULT_OK) return found;
     std::lock_guard stateLock(state->_mutex->_mutex);
     if (!state->_alive || !state->_mutex->_alive) return ULT_ERROR_STATE;
     for (auto* waiter : state->_queue) {
@@ -801,12 +845,7 @@ int APS5_VABI sceUltConditionVariableSignalAll(void* condition) {
 
 int APS5_VABI sceUltConditionVariableWait(void* condition) {
     std::shared_ptr<UltConditionState> state;
-    {
-        std::lock_guard lock(gMutex);
-        const auto it = gConditions.find(condition);
-        if (it == gConditions.end()) return condition == nullptr ? ULT_ERROR_NULL : ULT_ERROR_STATE;
-        state = it->second;
-    }
+    if (const int found = LookupSyncState(gConditionShards, condition, &state); found != ULT_OK) return found;
     const auto held = state->_mutex;
     const auto owner = std::this_thread::get_id();
     std::unique_lock lock(held->_mutex);
@@ -821,7 +860,9 @@ int APS5_VABI sceUltConditionVariableWait(void* condition) {
     held->_lockCount = 0;
     held->_owner = {};
     held->_ownerIdentity = {};
-    held->_available.notify_one();
+    if (held->_waiters != 0) {
+        held->_available.notify_one();
+    }
     try {
         waiter._available.wait(lock, [&] { return waiter._signaled || !state->_alive || !held->_alive; });
         if (held->_alive && state->_alive) {
@@ -867,6 +908,7 @@ int APS5_VABI sceUltWaitingQueueResourcePoolCreate(void* pool, const char* name,
     }
     UltResourcePoolState state{numThreads, numSyncObjects, workArea};
     if (!CopyUltName(state._name, name)) return ULT_ERROR_NULL;
+    std::shared_lock<std::shared_mutex> finalizeLock(gFinalizeMutex);
     std::lock_guard<std::mutex> lock(gMutex);
     if (gResourcePools.contains(pool)) return ULT_ERROR_STATE;
     if (!ClearUltObject(pool, 256)) return ULT_ERROR_NULL;
@@ -883,27 +925,36 @@ int APS5_VABI sceUltWaitingQueueResourcePoolDestroy(void* pool) {
     if (it == gResourcePools.end()) {
         return ULT_ERROR_STATE;
     }
-    for (const auto& entry : gMutexes) {
-        if (entry.second->_waitingPool == pool) {
-            std::lock_guard<std::mutex> stateLock(entry.second->_mutex);
-            if (entry.second->_waiters != 0) {
-                return ULT_ERROR_STATE;
+    for (auto& shard : gMutexShards) {
+        std::lock_guard<std::mutex> shardLock(shard.mutex);
+        for (const auto& entry : shard.entries) {
+            if (entry.second->_waitingPool == pool) {
+                std::lock_guard<std::mutex> stateLock(entry.second->_mutex);
+                if (entry.second->_waiters != 0) {
+                    return ULT_ERROR_STATE;
+                }
             }
         }
     }
-    for (const auto& entry : gSemaphores) {
-        if (entry.second->_waitingPool == pool) {
-            std::lock_guard<std::mutex> stateLock(entry.second->_mutex);
-            if (entry.second->_waiters != 0) {
-                return ULT_ERROR_STATE;
+    for (auto& shard : gSemaphoreShards) {
+        std::lock_guard<std::mutex> shardLock(shard.mutex);
+        for (const auto& entry : shard.entries) {
+            if (entry.second->_waitingPool == pool) {
+                std::lock_guard<std::mutex> stateLock(entry.second->_mutex);
+                if (entry.second->_waiters != 0) {
+                    return ULT_ERROR_STATE;
+                }
             }
         }
     }
-    for (const auto& entry : gQueues) {
-        if (entry.second->_pool && entry.second->_pool->_waitingPool == pool) {
-            std::lock_guard<std::mutex> poolLock(entry.second->_pool->_mutex);
-            if (entry.second->_waitingPushers != 0 || entry.second->_waitingPoppers != 0) {
-                return ULT_ERROR_STATE;
+    for (auto& shard : gQueueShards) {
+        std::lock_guard<std::mutex> shardLock(shard.mutex);
+        for (const auto& entry : shard.entries) {
+            if (entry.second->_pool && entry.second->_pool->_waitingPool == pool) {
+                std::lock_guard<std::mutex> poolLock(entry.second->_pool->_mutex);
+                if (entry.second->_waitingPushers != 0 || entry.second->_waitingPoppers != 0) {
+                    return ULT_ERROR_STATE;
+                }
             }
         }
     }
@@ -931,6 +982,7 @@ int APS5_VABI sceUltQueueDataResourcePoolCreate(void* pool, const char* name, st
     if ((reinterpret_cast<std::uintptr_t>(pool) & 7u) != 0) return ULT_ERROR_ALIGNMENT;
     if (numData == 0 || numQueueObject == 0 || dataSize == 0 ||
         dataSize > std::numeric_limits<std::size_t>::max() / numData) return ULT_ERROR_RANGE;
+    std::shared_lock<std::shared_mutex> finalizeLock(gFinalizeMutex);
     std::lock_guard<std::mutex> lock(gMutex);
     if (waitingQueueResourcePool != nullptr && gResourcePools.find(waitingQueueResourcePool) == gResourcePools.end()) {
         return ULT_ERROR_INVALID;
@@ -979,6 +1031,7 @@ int APS5_VABI sceUltQueueCreate(void* queue, const char* name, std::uint64_t dat
     state->_waitingPool = waitingQueueResourcePool;
     state->_dataPool = queueDataResourcePool;
     if (!CopyUltName(state->_name, name)) return ULT_ERROR_NULL;
+    std::shared_lock<std::shared_mutex> finalizeLock(gFinalizeMutex);
     std::lock_guard<std::mutex> lock(gMutex);
     auto dataPoolIt = gQueueDataPools.find(queueDataResourcePool);
     if (dataPoolIt == gQueueDataPools.end()) {
@@ -987,14 +1040,16 @@ int APS5_VABI sceUltQueueCreate(void* queue, const char* name, std::uint64_t dat
     if (waitingQueueResourcePool != nullptr && gResourcePools.find(waitingQueueResourcePool) == gResourcePools.end()) {
         return ULT_ERROR_INVALID;
     }
-    if (gQueues.contains(queue)) return ULT_ERROR_STATE;
+    auto& queueShard = gQueueShards[SyncShardIndex(queue)];
+    std::lock_guard<std::mutex> queueLock(queueShard.mutex);
+    if (queueShard.entries.contains(queue)) return ULT_ERROR_STATE;
     state->_pool = dataPoolIt->second;
     auto& pool = *state->_pool;
     std::lock_guard stateLock(pool._mutex);
     if (dataSize > pool._dataSize || waitingQueueResourcePool != pool._waitingPool) return ULT_ERROR_INVALID;
     if (pool._queues == pool._numQueueObject) return ULT_ERROR_BUSY;
     if (!ClearUltObject(queue, 512)) return ULT_ERROR_NULL;
-    gQueues.emplace(queue, std::move(state));
+    queueShard.entries.emplace(queue, std::move(state));
     ++pool._queues;
     return ULT_OK;
 }
@@ -1017,17 +1072,19 @@ int APS5_VABI sceUltQueueTryPop(void* queue, void* data) {
 
 int APS5_VABI sceUltQueueDestroy(void* queue) {
     if (queue == nullptr) return ULT_ERROR_NULL;
-    std::lock_guard lock(gMutex);
-    const auto it = gQueues.find(queue);
-    if (it == gQueues.end()) return ULT_ERROR_STATE;
+    auto& shard = gQueueShards[SyncShardIndex(queue)];
+    std::unique_lock<std::mutex> lock(shard.mutex);
+    const auto it = shard.entries.find(queue);
+    if (it == shard.entries.end()) return ULT_ERROR_STATE;
     auto state = it->second;
     auto& pool = *state->_pool;
     {
         std::lock_guard stateLock(pool._mutex);
         if (state->_waitingPushers != 0 || state->_waitingPoppers != 0) return ULT_ERROR_STATE;
         ReleaseQueue(*state);
-        gQueues.erase(it);
+        shard.entries.erase(it);
     }
+    lock.unlock();
     pool._spaceAvailable.notify_all();
     return ULT_OK;
 }
@@ -1045,15 +1102,21 @@ int APS5_VABI sceUltSemaphoreCreate(void* semaphore, const char* name, std::uint
     state->_resources = std::bit_cast<std::int32_t>(numInitialResource);
     state->_waitingPool = waitingQueueResourcePool;
     if (!CopyUltName(state->_name, name)) return ULT_ERROR_NULL;
-    std::lock_guard<std::mutex> lock(gMutex);
-    if (waitingQueueResourcePool != nullptr && gResourcePools.find(waitingQueueResourcePool) == gResourcePools.end()) {
-        return ULT_ERROR_INVALID;
+    std::shared_lock<std::shared_mutex> finalizeLock(gFinalizeMutex);
+    std::unique_lock<std::mutex> poolLock(gMutex, std::defer_lock);
+    if (waitingQueueResourcePool != nullptr) {
+        poolLock.lock();
+        if (gResourcePools.find(waitingQueueResourcePool) == gResourcePools.end()) {
+            return ULT_ERROR_INVALID;
+        }
     }
-    if (gSemaphores.find(semaphore) != gSemaphores.end()) {
+    auto& shard = gSemaphoreShards[SyncShardIndex(semaphore)];
+    std::lock_guard<std::mutex> shardLock(shard.mutex);
+    if (shard.entries.find(semaphore) != shard.entries.end()) {
         return ULT_ERROR_STATE;
     }
     if (!ClearUltObject(semaphore, 256)) return ULT_ERROR_NULL;
-    gSemaphores[semaphore] = std::move(state);
+    shard.entries[semaphore] = std::move(state);
     return ULT_OK;
 }
 
@@ -1066,21 +1129,23 @@ int APS5_VABI sceUltSemaphoreAcquire(void* semaphore, std::int32_t numResource) 
     if (!state->_alive) {
         return ULT_ERROR_STATE;
     }
-    UltWaitRecord record;
-    const bool tracked = CurrentWaitRecord(record, 0);
-    if (tracked) state->_waiterRecords.push_back(record);
-    ++state->_waiters;
-    try {
-        state->_available.wait(lock, [&] { return !state->_alive || state->_resources >= numResource; });
-    } catch (...) {
+    if (state->_resources < numResource) {
+        UltWaitRecord record;
+        const bool tracked = CurrentWaitRecord(record, 0);
+        if (tracked) state->_waiterRecords.push_back(record);
+        ++state->_waiters;
+        try {
+            state->_available.wait(lock, [&] { return !state->_alive || state->_resources >= numResource; });
+        } catch (...) {
+            --state->_waiters;
+            if (tracked) RemoveWaitRecord(state->_waiterRecords, record);
+            throw;
+        }
         --state->_waiters;
         if (tracked) RemoveWaitRecord(state->_waiterRecords, record);
-        throw;
-    }
-    --state->_waiters;
-    if (tracked) RemoveWaitRecord(state->_waiterRecords, record);
-    if (!state->_alive) {
-        return ULT_ERROR_STATE;
+        if (!state->_alive) {
+            return ULT_ERROR_STATE;
+        }
     }
     state->_resources -= numResource;
     return ULT_OK;
@@ -1107,6 +1172,7 @@ int APS5_VABI sceUltSemaphoreRelease(void* semaphore, std::int32_t numResource) 
     if (int ret = semaphoreRequest(semaphore, numResource, &state); ret != ULT_OK) {
         return ret;
     }
+    bool hasWaiters = false;
     {
         std::lock_guard<std::mutex> lock(state->_mutex);
         if (!state->_alive) {
@@ -1115,18 +1181,22 @@ int APS5_VABI sceUltSemaphoreRelease(void* semaphore, std::int32_t numResource) 
         if (state->_resources > INT32_MAX - numResource) {
             return ULT_ERROR_RANGE;
         }
+        hasWaiters = state->_waiters != 0;
         state->_resources += numResource;
     }
-    state->_available.notify_all();
+    if (hasWaiters) {
+        state->_available.notify_all();
+    }
     return ULT_OK;
 }
 
 int APS5_VABI sceUltSemaphoreDestroy(void* semaphore) {
     if (semaphore == nullptr) return ULT_ERROR_NULL;
     if ((reinterpret_cast<std::uintptr_t>(semaphore) & 7u) != 0) return ULT_ERROR_ALIGNMENT;
-    std::lock_guard<std::mutex> globalLock(gMutex);
-    auto it = gSemaphores.find(semaphore);
-    if (it == gSemaphores.end()) {
+    auto& shard = gSemaphoreShards[SyncShardIndex(semaphore)];
+    std::lock_guard<std::mutex> globalLock(shard.mutex);
+    auto it = shard.entries.find(semaphore);
+    if (it == shard.entries.end()) {
         return ULT_ERROR_STATE;
     }
     auto state = it->second;
@@ -1135,7 +1205,7 @@ int APS5_VABI sceUltSemaphoreDestroy(void* semaphore) {
         return ULT_ERROR_STATE;
     }
     state->_alive = false;
-    gSemaphores.erase(it);
+    shard.entries.erase(it);
     return ULT_OK;
 }
 
@@ -1364,12 +1434,7 @@ int APS5_VABI sceUltGetConditionVariableInfo(void* object, UltConditionVariableI
     if (object == nullptr || info == nullptr) return ULT_ERROR_NULL;
     if (waitingThreads == nullptr && capacity != 0) return ULT_ERROR_NULL;
     std::shared_ptr<UltConditionState> state;
-    {
-        std::lock_guard lock(gMutex);
-        const auto it = gConditions.find(object);
-        if (it == gConditions.end()) return ULT_ERROR_STATE;
-        state = it->second;
-    }
+    if (const int found = LookupSyncState(gConditionShards, object, &state); found != ULT_OK) return found;
     std::lock_guard stateLock(state->_mutex->_mutex);
     if (!state->_alive) return ULT_ERROR_STATE;
     if (const int status = ValidateWaitRecords(waitingThreads, capacity); status != ULT_OK) return status;
@@ -1394,12 +1459,7 @@ int APS5_VABI sceUltGetMutexInfo(void* object, UltMutexInfo* info, UltWaitingThr
     if (object == nullptr || info == nullptr) return ULT_ERROR_NULL;
     if (waitingThreads == nullptr && capacity != 0) return ULT_ERROR_NULL;
     std::shared_ptr<UltMutexState> state;
-    {
-        std::lock_guard lock(gMutex);
-        const auto it = gMutexes.find(object);
-        if (it == gMutexes.end()) return ULT_ERROR_STATE;
-        state = it->second;
-    }
+    if (const int found = LookupSyncState(gMutexShards, object, &state); found != ULT_OK) return found;
     std::lock_guard stateLock(state->_mutex);
     if (!state->_alive) return ULT_ERROR_STATE;
     if (const int status = ValidateWaitRecords(waitingThreads, capacity); status != ULT_OK) return status;
@@ -1453,12 +1513,7 @@ int APS5_VABI sceUltGetQueueInfo(void* object, UltQueueInfo* info, UltWaitingThr
     if (object == nullptr || info == nullptr) return ULT_ERROR_NULL;
     if (waitingThreads == nullptr && capacity != 0) return ULT_ERROR_NULL;
     std::shared_ptr<UltQueueState> state;
-    {
-        std::lock_guard lock(gMutex);
-        const auto it = gQueues.find(object);
-        if (it == gQueues.end()) return ULT_ERROR_STATE;
-        state = it->second;
-    }
+    if (const int found = LookupSyncState(gQueueShards, object, &state); found != ULT_OK) return found;
     auto& pool = *state->_pool;
     std::lock_guard poolLock(pool._mutex);
     if (!state->_alive) return ULT_ERROR_STATE;
@@ -1486,12 +1541,7 @@ int APS5_VABI sceUltGetSemaphoreInfo(void* object, UltSemaphoreInfo* info, UltWa
     if (object == nullptr || info == nullptr) return ULT_ERROR_NULL;
     if (waitingThreads == nullptr && capacity != 0) return ULT_ERROR_NULL;
     std::shared_ptr<UltSemaphoreState> state;
-    {
-        std::lock_guard lock(gMutex);
-        const auto it = gSemaphores.find(object);
-        if (it == gSemaphores.end()) return ULT_ERROR_STATE;
-        state = it->second;
-    }
+    if (const int found = LookupSyncState(gSemaphoreShards, object, &state); found != ULT_OK) return found;
     std::lock_guard stateLock(state->_mutex);
     if (!state->_alive) return ULT_ERROR_STATE;
     if (const int status = ValidateWaitRecords(waitingThreads, capacity); status != ULT_OK) return status;
