@@ -147,17 +147,13 @@ void APS5_VABI _ZN3WTF7RunLoop9TimerBaseD0Ev(Jsc::WtfAbi::RunLoopTimerBase* self
     if (!self) {
         throw std::invalid_argument("WTF::RunLoop::TimerBase::~TimerBase: null TimerBase");
     }
-    if (self->runLoop) {
-        if (const auto state = FindRunLoopState(self->runLoop)) {
-            std::lock_guard<std::mutex> lock(state->mutex);
-            self->scheduledTask = nullptr;
-            self->runLoop = nullptr;
-        } else {
-            self->scheduledTask = nullptr;
-            self->runLoop = nullptr;
-        }
-    } else {
+    {
+        const auto state = self->runLoop ? FindRunLoopState(self->runLoop) : nullptr;
+        const std::unique_lock<std::mutex> lock = state
+            ? std::unique_lock<std::mutex>(state->mutex)
+            : std::unique_lock<std::mutex>();
         self->scheduledTask = nullptr;
+        self->runLoop = nullptr;
     }
     _ZdlPv_nid_postfix(self);
 }

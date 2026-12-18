@@ -41,11 +41,22 @@ void APS5_VABI HeapFree(void* pointer) {
 }
 
 void* APS5_VABI HeapCalloc(std::size_t count, std::size_t bytes) {
-    return std::calloc(count ? count : 1, bytes ? bytes : 1);
+    void* pointer = std::calloc(count ? count : 1, bytes ? bytes : 1);
+    if (pointer) {
+        std::lock_guard<std::mutex> lock(g_heapMutex);
+        g_guestAllocations.insert(pointer);
+    }
+    return pointer;
 }
 
 void* APS5_VABI HeapReallocate(void* pointer, std::size_t bytes) {
-    return std::realloc(pointer, bytes ? bytes : 1);
+    void* next = std::realloc(pointer, bytes ? bytes : 1);
+    if (next) {
+        std::lock_guard<std::mutex> lock(g_heapMutex);
+        if (pointer) g_guestAllocations.erase(pointer);
+        g_guestAllocations.insert(next);
+    }
+    return next;
 }
 
 void* APS5_VABI HeapAlign(std::size_t, std::size_t bytes) {
