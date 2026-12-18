@@ -4,6 +4,7 @@
 #include "prx/libSceNKWebKit/src/HttpHeaderMapAbi.hpp"
 #include "prx/libSceNKWebKit/src/PalTypes.hpp"
 #include "prx/libSceNKWebKit/src/WtfFunctionAbi.hpp"
+#include "prx/libSceNKWebKit/src/SymbolRegistryAbi.hpp"
 #include "prx/libSceNKWebKit/src/WtfStringAbi.hpp"
 #include "prx/libSceNKWebKit/src/WtfTextAbi.hpp"
 #include "prx/libSceNKWebKit/src/WtfTimeTypes.hpp"
@@ -70,6 +71,9 @@ void APS5_VABI _ZN3PAL9SessionID26enableGenerationProtectionEv();
 PAL::SessionID APS5_VABI _ZN3PAL9SessionID26generateEphemeralSessionIDEv();
 PAL::SessionID APS5_VABI _ZN3PAL9SessionID27generatePersistentSessionIDEv();
 unsigned APS5_VABI _ZN3WTF10SymbolImpl17nextHashForSymbolEv();
+NKWebKit::WtfAbi::RegisteredSymbolRef APS5_VABI _ZN3WTF14SymbolRegistry12symbolForKeyERKNS_6StringE(NKWebKit::WtfAbi::SymbolRegistry* self, const NKWebKit::WtfAbi::String& key);
+void APS5_VABI _ZN3WTF14SymbolRegistryD1Ev(NKWebKit::WtfAbi::SymbolRegistry* self);
+void APS5_VABI _ZN3WTF14SymbolRegistryD2Ev(NKWebKit::WtfAbi::SymbolRegistry* self);
 std::size_t APS5_VABI _ZN3WTF10StringImpl11reverseFindEDsj(const NKWebKit::WtfAbi::StringImpl* self, char16_t value, unsigned start);
 std::int32_t APS5_VABI _ZN3WTF10StringImpl19characterStartingAtEj(const NKWebKit::WtfAbi::StringImpl* self, unsigned index);
 NKWebKit::WtfAbi::String APS5_VABI _ZN3WTF10StringImpl19createUninitializedEjRPDs(unsigned length, char16_t*& data);
