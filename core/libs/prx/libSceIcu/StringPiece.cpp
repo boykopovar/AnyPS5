@@ -50,6 +50,74 @@ T ReadField(const Icu::StringPiece* self, std::size_t offset, const char* caller
     return value;
 }
 
+constexpr auto PieceFields = offsetof(Icu::StringPiece, length) + sizeof(Icu::StringPiece::length);
+
+void StorePiece(Icu::StringPiece* self, Icu::StringPiece value, const char* caller) {
+    if (!GuestCopyOut_nid_no_patch(self, &value, PieceFields)) GuestFault_nid_no_patch(caller);
+}
+
+void SetText(Icu::StringPiece* self, const char* text, const char* caller) {
+    std::int64_t length = 0;
+    if (text) {
+        GuestChars bytes(text, caller);
+        while (bytes.At(length) != 0) ++length;
+    }
+    StorePiece(self, {text, static_cast<std::int32_t>(length)}, caller);
+}
+
+void SetSlice(Icu::StringPiece* self, const Icu::StringPiece* source, std::int32_t position, std::int32_t length, const char* caller) {
+    Icu::StringPiece value{};
+    if (!GuestCopyIn_nid_no_patch(&value, source, PieceFields)) GuestFault_nid_no_patch(caller);
+    StorePiece(self, value.Substr_nid_no_patch(position, length), caller);
+}
+
+}
+
+extern "C" {
+
+void APS5_VABI _ZN6icu_6811StringPieceC1EPKc_nid_postfix(Icu::StringPiece* self, const char* text) {
+    SetText(self, text, __func__);
+}
+
+void APS5_VABI _ZN6icu_6811StringPieceC2EPKc_nid_postfix(Icu::StringPiece* self, const char* text) {
+    SetText(self, text, __func__);
+}
+
+void APS5_VABI _ZN6icu_6811StringPiece3setEPKc_nid_postfix(Icu::StringPiece* self, const char* text) {
+    SetText(self, text, __func__);
+}
+
+void APS5_VABI _ZN6icu_6811StringPieceC1ERKS0_i_nid_postfix(Icu::StringPiece* self, const Icu::StringPiece* source, std::int32_t position) {
+    SetSlice(self, source, position, INT32_MAX, __func__);
+}
+
+void APS5_VABI _ZN6icu_6811StringPieceC2ERKS0_i_nid_postfix(Icu::StringPiece* self, const Icu::StringPiece* source, std::int32_t position) {
+    SetSlice(self, source, position, INT32_MAX, __func__);
+}
+
+void APS5_VABI _ZN6icu_6811StringPieceC1ERKS0_ii_nid_postfix(Icu::StringPiece* self, const Icu::StringPiece* source, std::int32_t position, std::int32_t length) {
+    SetSlice(self, source, position, length, __func__);
+}
+
+void APS5_VABI _ZN6icu_6811StringPieceC2ERKS0_ii_nid_postfix(Icu::StringPiece* self, const Icu::StringPiece* source, std::int32_t position, std::int32_t length) {
+    SetSlice(self, source, position, length, __func__);
+}
+
+std::int32_t APS5_VABI _ZN6icu_6811StringPiece7compareES0__nid_postfix(Icu::StringPiece* self, Icu::StringPiece other) {
+    const auto length = ReadField<std::int32_t>(self, offsetof(Icu::StringPiece, length), __func__);
+    if (length <= 0) return other.length > 0 ? -1 : 0;
+    if (other.length == 0) return 1;
+    GuestChars left(ReadField<const char*>(self, offsetof(Icu::StringPiece, data), __func__), __func__);
+    GuestChars right(other.data, __func__);
+    for (std::int32_t i = 0; i < length; ++i) {
+        if (i == other.length) return 1;
+        const auto a = static_cast<std::int8_t>(left.At(i));
+        const auto b = static_cast<std::int8_t>(right.At(i));
+        if (a != b) return a < b ? -1 : 1;
+    }
+    return length < other.length ? -1 : 0;
+}
+
 }
 
 extern "C" std::int32_t APS5_VABI _ZN6icu_6811StringPiece4findES0_i_nid_postfix(Icu::StringPiece* self, Icu::StringPiece needle,

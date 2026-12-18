@@ -36,7 +36,7 @@ static_assert(std::is_same_v<decltype(+Find), std::int32_t (APS5_VABI*)(Icu::Str
 
 void Require(bool condition, const char* what) {
     if (!condition) {
-        std::fprintf(stderr, "StringPiece find failed: %s\n", what);
+        std::fprintf(stderr, "StringPiece check failed: %s\n", what);
         std::abort();
     }
 }
@@ -94,6 +94,81 @@ private:
     std::size_t size = 0;
 };
 
+void CheckTextAndSlices() {
+    using Text = void (APS5_VABI*)(Icu::StringPiece*, const char*);
+    using Tail = void (APS5_VABI*)(Icu::StringPiece*, const Icu::StringPiece*, std::int32_t);
+    using Slice = void (APS5_VABI*)(Icu::StringPiece*, const Icu::StringPiece*, std::int32_t, std::int32_t);
+    GuardedPages guarded;
+    char* end = guarded.End();
+    end[-2] = 'x';
+    end[-1] = 0;
+    Icu::StringPiece out{};
+    for (Text init : {&_ZN6icu_6811StringPieceC1EPKc_nid_postfix, &_ZN6icu_6811StringPieceC2EPKc_nid_postfix,
+                      &_ZN6icu_6811StringPiece3setEPKc_nid_postfix}) {
+        const char text[] = "abc\0def";
+        init(&out, text);
+        Require(out.data == text && out.length == 3, "stop at the first zero");
+        init(&out, nullptr);
+        Require(!out.data && out.length == 0, "null string");
+        init(&out, end - 1);
+        Require(out.data == end - 1 && out.length == 0, "non-null empty string");
+        init(&out, end - 2);
+        Require(out.data == end - 2 && out.length == 1, "terminator at the end of a page");
+        CheckFault([&] { init(&out, end); }, "unreadable string");
+        CheckFault([&] { init(nullptr, text); }, "null destination");
+        std::vector<char> longText(9001, 'z');
+        longText.back() = 0;
+        init(&out, longText.data());
+        Require(out.data == longText.data() && out.length == 9000, "multi-page string");
+    }
+    alignas(Icu::StringPiece) std::array<unsigned char, sizeof(Icu::StringPiece)> storage{};
+    storage.fill(0x5a);
+    _ZN6icu_6811StringPieceC1EPKc_nid_postfix(reinterpret_cast<Icu::StringPiece*>(storage.data()), "abc");
+    for (std::size_t i = 12; i < storage.size(); ++i) Require(storage[i] == 0x5a, "leave trailing padding untouched");
+    const Icu::StringPiece source{end, 9};
+    for (Tail init : {&_ZN6icu_6811StringPieceC1ERKS0_i_nid_postfix, &_ZN6icu_6811StringPieceC2ERKS0_i_nid_postfix}) {
+        init(&out, &source, -1);
+        Require(out.data == end && out.length == 9, "negative start");
+        init(&out, &source, 4);
+        Require(out.data == end + 4 && out.length == 5, "tail borrows unreadable data");
+        init(&out, &source, INT32_MAX);
+        Require(out.data == end + 9 && out.length == 0, "tail beyond end");
+        CheckFault([&] { init(&out, nullptr, 0); }, "null tail source");
+    }
+    for (Slice init : {&_ZN6icu_6811StringPieceC1ERKS0_ii_nid_postfix, &_ZN6icu_6811StringPieceC2ERKS0_ii_nid_postfix}) {
+        init(&out, &source, -7, 3);
+        Require(out.data == end && out.length == 3, "negative slice start");
+        init(&out, &source, 5, INT32_MAX);
+        Require(out.data == end + 5 && out.length == 4, "clip length to remainder");
+        init(&out, &source, 3, -1);
+        Require(out.data == end + 3 && out.length == 0, "negative slice length");
+        init(&out, &source, 10, 4);
+        Require(out.data == end + 9 && out.length == 0, "empty slice at end");
+        CheckFault([&] { init(nullptr, &source, 0, 0); }, "null slice output");
+    }
+}
+
+void CheckCompare() {
+    constexpr auto compare = &_ZN6icu_6811StringPiece7compareES0__nid_postfix;
+    Icu::StringPiece text{"ab\0c", 4};
+    Icu::StringPiece empty{nullptr, 0};
+    Require(compare(&empty, empty) == 0 && compare(&empty, text) == -1, "empty left piece");
+    Require(compare(&text, {"ab\0c", 4}) == 0, "equal counted strings");
+    Require(compare(&text, {"ab\0d", 4}) == -1, "compare past embedded zero");
+    Require(compare(&text, {"ab", 2}) == 1, "shorter right prefix");
+    Require(compare(&text, {"ab\0cd", 5}) == -1, "longer right prefix");
+    Require(compare(&text, {"\x80", 1}) == 1, "signed byte order");
+    GuardedPages guarded;
+    char* end = guarded.End();
+    end[-1] = 'a';
+    text = {end - 1, 2};
+    Require(compare(&text, {"b", 1}) == -1, "stop on first mismatch");
+    Require(compare(&text, {"a", 1}) == 1, "stop on shorter prefix");
+    Require(compare(&text, {end, 0}) == 1, "empty operand reads no bytes");
+    CheckFault([&] { compare(&text, {"aa", 2}); }, "unreadable second byte");
+    CheckFault([&] { compare(nullptr, {nullptr, 0}); }, "unreadable left piece");
+}
+
 void CheckFindExport() {
     CheckFind({nullptr, 0}, {nullptr, 0}, 7, 0, "two empty pieces match at 0 for any offset");
     CheckFind({nullptr, 0}, {nullptr, 1}, 0, -1, "an empty text reads nothing");
@@ -147,6 +222,8 @@ void CheckFindExport() {
 
 int main() {
     CheckFindExport();
+    CheckTextAndSlices();
+    CheckCompare();
     const Icu::StringPiece negative{nullptr, -1};
     try {
         Equal(&negative, &negative);

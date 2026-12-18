@@ -101,18 +101,21 @@ void APS5_VABI _ZN6icu_6811StringPiece3setEPKci_nid_postfix(Icu::StringPiece* se
 }
 
 Icu::StringPiece APS5_VABI _ZNK6icu_6811StringPiece6substrEii_nid_postfix(const Icu::StringPiece* self, std::int32_t position, std::int32_t length) {
-    const auto value = Load(self);
-    if (position < 0) {
-        position = 0;
-    } else if (position > value.length) {
-        position = value.length;
-    }
-    if (length < 0) {
-        length = 0;
-    } else if (length > value.length - position) {
-        length = value.length - position;
-    }
-    return {Advance(value.data, position), length};
+    return Load(self).Substr_nid_no_patch(position, length);
 }
 
+}
+
+Icu::StringPiece Icu::StringPiece::Substr_nid_no_patch(std::int32_t position, std::int32_t count) const {
+    if (position < 0) {
+        position = 0;
+    } else if (position > length) {
+        position = length;
+    }
+    if (count < 0) {
+        count = 0;
+    } else if (count > length - position) {
+        count = length - position;
+    }
+    return {Advance(data, position), count};
 }
