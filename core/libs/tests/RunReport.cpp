@@ -1618,14 +1618,22 @@ void ChildMissingFunctionTest() {
     }
 }
 
-void ChildUncaughtMissingFunctionTest() {
+void UncaughtMissingFunctionTest(const std::string& mode) {
     Directory directory;
-    const int status = RunChild(CopySelf(directory), directory.path, "uncaught-missing-function");
-    Require((WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT) || (WIFEXITED(status) && WEXITSTATUS(status) == 128 + SIGABRT), "the run that left an unimplemented function uncaught did not end through abort");
+    const int status = RunChild(CopySelf(directory), directory.path, mode);
+    Require((WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT) || (WIFEXITED(status) && WEXITSTATUS(status) == 128 + SIGABRT), "the " + mode + " run did not end through abort");
     const auto text = Report(directory);
     for (const char* part : {"\"exit\": \"abort\"", "\"reason\": \"runtime-stop\"", "\"kind\": \"missing-function\"", "\"message\": \"Called sceNpUncaught, which is not implemented.\"", "\"name\": \"sceNpUncaught\"", "\"calls\": 1"}) {
-        Require(Contains(text, part), std::string("the report of the run that ended in std::terminate lacks ") + part + ": " + text);
+        Require(Contains(text, part), "the report of the " + mode + " run that ended in std::terminate lacks " + part + ": " + text);
     }
+}
+
+void ChildUncaughtMissingFunctionTest() {
+    UncaughtMissingFunctionTest("uncaught-missing-function");
+}
+
+void ChildRestoredTerminateHandlerTest() {
+    UncaughtMissingFunctionTest("restored-terminate-handler");
 }
 
 void ChildTerminateHandlerExitTest() {
@@ -1808,6 +1816,13 @@ int main(int argc, char** argv) {
                 pthread_join(thread, nullptr);
                 return 0;
             }
+            if (mode == "restored-terminate-handler") {
+                _ZSt13set_terminatePFvvE_nid_postfix(_ZSt13set_terminatePFvvE_nid_postfix([] { LibcExit_nid_no_patch(3); }));
+                pthread_t thread;
+                pthread_create(&thread, nullptr, [](void*) -> void* { NotImplemented_nid_no_patch("sceNpUncaught"); return nullptr; }, nullptr);
+                pthread_join(thread, nullptr);
+                return 0;
+            }
             if (mode == "terminate-handler-exits") {
                 _ZSt13set_terminatePFvvE_nid_postfix([] { LibcExit_nid_no_patch(3); });
                 pthread_t thread;
@@ -1898,6 +1913,7 @@ int main(int argc, char** argv) {
         Run("child-guest-root-not-fixed-at-load", GuestRootIsNotFixedAtLoadTest);
         Run("child-missing-function", ChildMissingFunctionTest);
         Run("child-uncaught-missing-function", ChildUncaughtMissingFunctionTest);
+        Run("child-restored-terminate-handler", ChildRestoredTerminateHandlerTest);
         Run("child-terminate-handler-exits", ChildTerminateHandlerExitTest);
 #endif
         std::printf("run report tests: %d passed, %d failed, %d not run\n", passed, failed, notRun);

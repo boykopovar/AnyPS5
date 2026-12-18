@@ -1,4 +1,4 @@
-// Derived from FreeType src/base/ftoutln.c and src/base/ftcalc.c (FreeType 2.4.11, commit c6a66b49e64e9a21c013f23c867d238cf1aa98cb).
+// Derived from FreeType src/base/ftoutln.c, src/base/ftbbox.c and src/base/ftcalc.c (FreeType 2.4.11, commit c6a66b49e64e9a21c013f23c867d238cf1aa98cb).
 // Copyright 1996-2008, 2010, 2012 by David Turner, Robert Wilhelm, and Werner Lemberg.
 // This file is part of the FreeType project, and may only be used, modified, and distributed
 // under the terms of the FreeType project license, LICENSE.TXT. By continuing to use, modify,
@@ -6,13 +6,18 @@
 
 #include "prx/libSceFreeTypeOt/include/OutlineTransform.hpp"
 #include "prx/libSceFreeTypeOt/include/Polar.hpp"
+#include "prx/libSceFreeType/include/Api.hpp"
+#include "prx/libSceFreeType/include/SmallBuffer.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 
 #include <algorithm>
+#include <cerrno>
 #include <cstdint>
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 using namespace FreeType;
@@ -20,6 +25,8 @@ using namespace FreeType;
 namespace {
 
 constexpr int InvalidArgument = 0x06;
+constexpr int InvalidOutline = 0x14;
+constexpr int CurveTagOn = 1;
 constexpr int OrientationTrueType = 0;
 constexpr int OrientationPostScript = 1;
 constexpr int OrientationNone = 2;
@@ -132,6 +139,155 @@ int Orientation(const GuestOutline& outline, Points& points, const Contours& con
     return OrientationNone;
 }
 
+constexpr const char* GetBBox = "FT_Outline_Get_BBox";
+
+std::int64_t Absolute(std::int64_t value, const char* function) {
+    return Narrow(value < 0 ? -static_cast<__int128>(value) : value, function);
+}
+
+std::int64_t DivFix(std::int64_t a, std::int64_t b, const char* function) {
+    const std::int64_t x = Absolute(a, function);
+    const std::int64_t y = Absolute(b, function);
+    const auto quotient = y == 0 ? std::uint32_t{0x7FFFFFFF} : static_cast<std::uint32_t>(Add(Mul(x, 0x10000, function), y >> 1, function) / y);
+    return (a < 0) != (b < 0) ? -static_cast<std::int64_t>(quotient) : static_cast<std::int64_t>(quotient);
+}
+
+std::int32_t SqrtFixed(std::int32_t x) {
+    std::uint32_t root = 0;
+    if (x > 0) {
+        std::uint32_t high = 0;
+        auto low = static_cast<std::uint32_t>(x);
+        for (int count = 24; count > 0; --count) {
+            high = (high << 2) | (low >> 30);
+            low <<= 2;
+            root <<= 1;
+            const std::uint32_t divisor = (root << 1) + 1;
+            if (high >= divisor) {
+                high -= divisor;
+                root += 1;
+            }
+        }
+    }
+    return static_cast<std::int32_t>(root);
+}
+
+void ConicCheck(std::int64_t y1, std::int64_t y2, std::int64_t y3, std::int64_t& minimum, std::int64_t& maximum) {
+    const bool monotonic = (y1 <= y3 && y2 == y1) || (y1 < y3 ? y2 >= y1 && y2 <= y3 : y2 >= y3 && y2 <= y1);
+    if (!monotonic) {
+        const std::int64_t rise = Sub(y2, y1, GetBBox);
+        y1 = y3 = Sub(y1, MulDiv(rise, rise, Add(Sub(y1, Mul(2, y2, GetBBox), GetBBox), y3, GetBBox), GetBBox), GetBBox);
+    } else if (y1 > y3) {
+        std::swap(y1, y3);
+    }
+    if (y1 < minimum) minimum = y1;
+    if (y3 > maximum) maximum = y3;
+}
+
+void CubicExtremum(std::int64_t y1, std::int64_t y2, std::int64_t y3, std::int64_t u, std::int64_t& minimum, std::int64_t& maximum) {
+    const std::int64_t b = Add(Sub(y3, Mul(2, y2, GetBBox), GetBBox), y1, GetBBox);
+    const std::int64_t c = Sub(y2, y1, GetBBox);
+    if (u <= 0 || u >= 0x10000) return;
+    const std::int64_t uu = MulFix(u, u, GetBBox);
+    const std::int64_t y = Add(Add(y1, MulFix(c, Mul(2, u, GetBBox), GetBBox), GetBBox), MulFix(b, uu, GetBBox), GetBBox);
+    if (y < minimum) minimum = y;
+    if (y > maximum) maximum = y;
+}
+
+void CubicCheck(std::int64_t y1, std::int64_t y2, std::int64_t y3, std::int64_t y4, std::int64_t& minimum, std::int64_t& maximum) {
+    if (y1 < minimum) {
+        minimum = y1;
+    } else if (y1 > maximum) {
+        maximum = y1;
+    }
+    if (y4 < minimum) {
+        minimum = y4;
+    } else if (y4 > maximum) {
+        maximum = y4;
+    }
+    if (y1 <= y4 ? y1 <= y2 && y2 <= y4 && y1 <= y3 && y3 <= y4 : y1 >= y2 && y2 >= y4 && y1 >= y3 && y3 >= y4) return;
+    std::int64_t a = Sub(Add(Sub(y4, Mul(3, y3, GetBBox), GetBBox), Mul(3, y2, GetBBox), GetBBox), y1, GetBBox);
+    std::int64_t b = Add(Sub(y3, Mul(2, y2, GetBBox), GetBBox), y1, GetBBox);
+    std::int64_t c = Sub(y2, y1, GetBBox);
+    auto bits = static_cast<std::uint64_t>(Absolute(a, GetBBox)) | static_cast<std::uint64_t>(Absolute(b, GetBBox)) |
+                static_cast<std::uint64_t>(Absolute(c, GetBBox));
+    if (bits == 0) return;
+    int shift = 0;
+    if (bits > 0x7FFFFF) {
+        while (bits > 0x7FFFFF) {
+            ++shift;
+            bits >>= 1;
+        }
+        a >>= shift;
+        b >>= shift;
+        c >>= shift;
+    } else if (bits < 0x400000) {
+        while (bits < 0x400000) {
+            ++shift;
+            bits <<= 1;
+        }
+        const std::int64_t factor = std::int64_t{1} << shift;
+        a = Mul(a, factor, GetBBox);
+        b = Mul(b, factor, GetBBox);
+        c = Mul(c, factor, GetBBox);
+    }
+    if (a == 0) {
+        if (b != 0) CubicExtremum(y1, y2, y3, -DivFix(c, b, GetBBox) / 2, minimum, maximum);
+        return;
+    }
+    const std::int64_t d = Sub(MulFix(b, b, GetBBox), MulFix(a, c, GetBBox), GetBBox);
+    if (d < 0) return;
+    if (d == 0) {
+        CubicExtremum(y1, y2, y3, -DivFix(b, a, GetBBox), minimum, maximum);
+        return;
+    }
+    const std::int64_t root = SqrtFixed(static_cast<std::int32_t>(d));
+    CubicExtremum(y1, y2, y3, -DivFix(Sub(b, root, GetBBox), a, GetBBox), minimum, maximum);
+    CubicExtremum(y1, y2, y3, -DivFix(Add(b, root, GetBBox), a, GetBBox), minimum, maximum);
+}
+
+bool OutsideX(const GuestVector& point, const GuestBBox& box) {
+    return point.x < box.xMin || point.x > box.xMax;
+}
+
+bool OutsideY(const GuestVector& point, const GuestBBox& box) {
+    return point.y < box.yMin || point.y > box.yMax;
+}
+
+struct BBoxWalk {
+    GuestVector last{};
+    GuestBBox box{};
+};
+
+APS5_VABI int BBoxMoveTo(const GuestVector* to, void* user) {
+    static_cast<BBoxWalk*>(user)->last = *to;
+    return 0;
+}
+
+APS5_VABI int BBoxConicTo(const GuestVector* control, const GuestVector* to, void* user) {
+    auto& walk = *static_cast<BBoxWalk*>(user);
+    if (OutsideX(*control, walk.box)) ConicCheck(walk.last.x, control->x, to->x, walk.box.xMin, walk.box.xMax);
+    if (OutsideY(*control, walk.box)) ConicCheck(walk.last.y, control->y, to->y, walk.box.yMin, walk.box.yMax);
+    walk.last = *to;
+    return 0;
+}
+
+APS5_VABI int BBoxCubicTo(const GuestVector* control1, const GuestVector* control2, const GuestVector* to, void* user) {
+    auto& walk = *static_cast<BBoxWalk*>(user);
+    if (OutsideX(*control1, walk.box) || OutsideX(*control2, walk.box))
+        CubicCheck(walk.last.x, control1->x, control2->x, to->x, walk.box.xMin, walk.box.xMax);
+    if (OutsideY(*control1, walk.box) || OutsideY(*control2, walk.box))
+        CubicCheck(walk.last.y, control1->y, control2->y, to->y, walk.box.yMin, walk.box.yMax);
+    walk.last = *to;
+    return 0;
+}
+
+void Include(const GuestVector& point, GuestBBox& box) {
+    if (point.x < box.xMin) box.xMin = point.x;
+    if (point.x > box.xMax) box.xMax = point.x;
+    if (point.y < box.yMin) box.yMin = point.y;
+    if (point.y > box.yMax) box.yMax = point.y;
+}
+
 }
 
 extern "C" {
@@ -223,5 +379,75 @@ int APS5_VABI sceFreeTypeOtOutlineEmbolden_nid_no_patch(GuestOutline* outline, s
     return sceFreeTypeOtOutlineEmboldenXY_nid_no_patch(outline, strength, strength);
 }
 APS5_EXPORT("l6Cf9rb9fZQ", sceFreeTypeOtOutlineEmbolden_nid_no_patch);
+
+int APS5_VABI sceFreeTypeOtOutlineGetBBox_nid_no_patch(GuestOutline* outline, GuestBBox* boundingBox) {
+    if (!boundingBox) return InvalidArgument;
+    GuestArena::HostWrite write(boundingBox, sizeof(*boundingBox));
+    if (!write.Open() || !GuestWritable_nid_no_patch(boundingBox, sizeof(*boundingBox))) return InvalidArgument;
+    if (!outline) return InvalidOutline;
+    GuestOutline header{};
+    if (!GuestCopyIn_nid_no_patch(&header, outline, sizeof(header))) return InvalidArgument;
+    if (header.n_points == 0 || header.n_contours == 0) {
+        GuestBBox empty{};
+        if (!GuestCopyOut_nid_no_patch(boundingBox, &empty, sizeof(empty))) return InvalidArgument;
+        return 0;
+    }
+    if (!header.points || !header.tags)
+        throw std::invalid_argument("FT_Outline_Get_BBox: null point or tag array in a nonempty outline");
+    SmallBuffer<GuestVector, 128> points;
+    points.ResizeUninitialized(header.n_points);
+    SmallBuffer<unsigned char, 128> tags;
+    tags.ResizeUninitialized(header.n_points);
+    if (!GuestCopyIn_nid_no_patch(points.Data(), header.points, points.Size() * sizeof(GuestVector)) ||
+        !GuestCopyIn_nid_no_patch(tags.Data(), header.tags, tags.Size())) {
+        return InvalidArgument;
+    }
+    GuestBBox control{points[0].x, points[0].y, points[0].x, points[0].y};
+    GuestBBox on = control;
+    for (std::size_t index = 1; index < points.Size(); ++index) {
+        Include(points[index], control);
+        if ((tags[index] & 3) == CurveTagOn) Include(points[index], on);
+    }
+    GuestBBox result = on;
+    if (control.xMin < on.xMin || control.xMax > on.xMax || control.yMin < on.yMin || control.yMax > on.yMax) {
+        if (!header.contours) throw std::invalid_argument("FT_Outline_Get_BBox: null contour array in a nonempty outline");
+        BBoxWalk walk{{}, on};
+        const GuestOutlineFuncs functions{BBoxMoveTo, BBoxMoveTo, BBoxConicTo, BBoxCubicTo, 0, 0};
+        const int error = FT_Outline_Decompose_nid_postfix(outline, &functions, &walk);
+        if (error != 0) return error;
+        result = walk.box;
+    }
+    if (!GuestCopyOut_nid_no_patch(boundingBox, &result, sizeof(result))) return InvalidArgument;
+    return 0;
+}
+APS5_EXPORT("0Aal-TIC4so", sceFreeTypeOtOutlineGetBBox_nid_no_patch);
+
+int APS5_VABI sceFreeTypeOtOutlineGetOrientation_nid_no_patch(GuestOutline* outline) {
+    if (!outline) return OrientationTrueType;
+    const int savedErrno = errno;
+    GuestOutline header{};
+    if (!GuestCopyIn_nid_no_patch(&header, outline, sizeof(header))) {
+        errno = savedErrno;
+        GuestFault_nid_no_patch(__func__);
+    }
+    if (static_cast<std::int16_t>(header.n_points) <= 0) {
+        errno = savedErrno;
+        return OrientationTrueType;
+    }
+    if (static_cast<std::int16_t>(header.n_contours) <= 0) {
+        errno = savedErrno;
+        return OrientationNone;
+    }
+    if (!header.points || !header.contours) {
+        errno = savedErrno;
+        GuestFault_nid_no_patch(__func__);
+    }
+    Points points(header, __func__);
+    Contours contourEnds(header, __func__);
+    errno = savedErrno;
+    if (!points.Readable() || !contourEnds.Readable()) GuestFault_nid_no_patch(__func__);
+    return Orientation(header, points, contourEnds, __func__);
+}
+APS5_EXPORT("weVsBCT+TTQ", sceFreeTypeOtOutlineGetOrientation_nid_no_patch);
 
 }
