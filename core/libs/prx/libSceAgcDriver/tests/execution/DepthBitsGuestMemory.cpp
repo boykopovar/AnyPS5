@@ -1,3 +1,4 @@
+#include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestTextureResource.hpp"
@@ -230,6 +231,7 @@ int main() {
             for (const auto& test : Cases) {
                 Fill(memory, test);
                 Read(*device, memory, test);
+                AgcDriver::GuestMemory::FlushGpuWrites(reinterpret_cast<std::uintptr_t>(memory.output.data()), memory.output.size_bytes());
                 Check(memory, test);
             }
         }
