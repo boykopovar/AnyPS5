@@ -6181,6 +6181,99 @@ bool residentPendingWriterTests(const Device& device, Recorder& recorder) {
     return true;
 }
 
+bool residentPendingReachTests(const Device& device, Recorder& recorder) {
+    const auto& context = device.GetContext();
+    if (context.hostImportAlignment == 0 || !ResidentBufferShadowsEnabled()) {
+        std::cout << "skipped, host imports or resident buffer shadows unavailable\n";
+        return false;
+    }
+    if (std::getenv("APS5_NO_CHANGED_COPY_BACK") != nullptr) {
+        std::cout << "skipped, resident buffer shadows need changed copy-backs (APS5_NO_CHANGED_COPY_BACK)\n";
+        return false;
+    }
+    constexpr std::size_t bytes = 4u << 20u;
+    void* block = AllocateWatched(bytes, std::max<std::size_t>(65536, context.hostImportAlignment));
+    if (block == nullptr) {
+        std::cout << "skipped, watched guest memory unavailable\n";
+        return false;
+    }
+    struct FreeBlock {
+        void* pointer;
+        std::size_t size;
+        ~FreeBlock() {
+            GuestAllocations::Mutation mutation;
+            mutation.Remove(pointer);
+            ReleaseWatched(pointer, size);
+        }
+    } guard{block, bytes};
+    std::memset(block, 0x11, bytes);
+    const auto address = reinterpret_cast<std::uint64_t>(block);
+    {
+        GuestAllocations::Mutation mutation;
+        mutation.Add(block, bytes, true, true, true);
+    }
+    if (HostImportFor(context, address, bytes) == nullptr || !AgcDriver::GuestMemory::Watched(address, bytes)) {
+        std::cout << "skipped, watched host import unavailable\n";
+        return false;
+    }
+    const auto element = address + 65536;
+    constexpr std::size_t elementBytes = 256u << 10u;
+    struct ResetBudget {
+        ~ResetBudget() { SetResidentBufferShadowBudgetForTests(0); }
+    } budgetGuard;
+    SetResidentBufferShadowBudgetForTests(8 * elementBytes);
+    const auto fillElement = [&](const VkDescriptorBufferInfo& info, std::uint32_t value) {
+        const auto commands = recorder.Commands();
+        RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+        context.Function<PFN_vkCmdFillBuffer>("vkCmdFillBuffer")(commands, info.buffer, info.offset, elementBytes, value);
+        RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
+    };
+    const auto allBytes = [](std::uint64_t addr, std::size_t len, std::uint8_t expected) {
+        const auto* ptr = reinterpret_cast<const std::uint8_t*>(addr);
+        return std::all_of(ptr, ptr + len, [expected](std::uint8_t value) { return value == expected; });
+    };
+    const auto stagedUse = [&](GuestBufferMemory& use) {
+        use.AllowDeviceStaging();
+        use.AllowResidentStaging();
+        use.AddWritable(element, elementBytes, false, true);
+        use.Upload(false);
+        std::uint32_t adjust = 0;
+        return use.Descriptor(element, elementBytes, adjust);
+    };
+
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    static_cast<void>(AgcDriver::GuestMemory::CollectWrites(element, elementBytes));
+    GuestBufferMemory writer(context);
+    fillElement(stagedUse(writer), 0x55555555u);
+    recorder.NotePendingWrites(writer.Writes());
+    writer.MarkDirectWrites(recorder);
+    writer.NoteResidentShadows(recorder);
+    recorder.Sync();
+    Require(AnyShadowedOverlaps(element, elementBytes), "the fill left no dirty resident buffer shadow");
+    Require(PublishShadow(element, elementBytes, PublishScope::Whole, PublishReason::Label) > 0, "a label should publish the dirty resident shadow");
+    recorder.Sync();
+    Require(!AnyShadowedOverlaps(element, elementBytes), "the published resident shadow is still dirty");
+    Require(allBytes(element, elementBytes, 0x55u), "the published resident shadow did not reach guest memory");
+
+    const auto hitsBeforeControl = ResidentBufferShadowCounters().hits;
+    GuestBufferMemory control(context);
+    static_cast<void>(stagedUse(control));
+    Require(ResidentBufferShadowCounters().hits == hitsBeforeControl + 1, "a clean resident buffer shadow should hit before any pending store");
+    recorder.Sync();
+
+    const std::array reaches{std::pair<std::uint64_t, std::uint64_t>{element, element + elementBytes}};
+    recorder.NotePendingReach(reaches);
+    Require(recorder.PendingWriteOverlaps(element, elementBytes), "the pending store was not noted over the element");
+    const auto hitsBeforeReach = ResidentBufferShadowCounters().hits;
+    GuestBufferMemory reader(context);
+    static_cast<void>(stagedUse(reader));
+    Require(ResidentBufferShadowCounters().hits == hitsBeforeReach, "a resident buffer shadow was adopted over a pending store noted in the same batch");
+    recorder.Sync();
+    Require(!recorder.PendingWriteOverlaps(element, elementBytes), "the synced recorder still has a pending store over the element");
+    Require(allBytes(element, elementBytes, 0x55u), "the staged use behind a pending store changed the guest bytes");
+    return true;
+}
+
 bool residentBufferShadowTests(const Device& device, Recorder& recorder) {
     const auto& context = device.GetContext();
     if (context.hostImportAlignment == 0 || !ResidentBufferShadowsEnabled()) {
@@ -22685,6 +22778,11 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "--resident-pending-writer-only") {
             if (!residentPendingWriterTests(device, recorder)) return 77;
             std::cout << "resident pending writer tests passed\n";
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--resident-pending-reach-only") {
+            if (!residentPendingReachTests(device, recorder)) return 77;
+            std::cout << "resident pending reach tests passed\n";
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--resident-buffer-shadow-only") {

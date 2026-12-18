@@ -427,6 +427,12 @@ if(BUILD_TESTING)
         set_tests_properties(agc_resident_pending_writer PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
+    add_test(NAME agc_resident_pending_reach COMMAND agc_driver_recorder_tests --resident-pending-reach-only)
+    set_tests_properties(agc_resident_pending_reach PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30)
+    if(WIN32)
+        set_tests_properties(agc_resident_pending_reach PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
     add_test(NAME agc_resident_buffer_shadow COMMAND agc_driver_recorder_tests --resident-buffer-shadow-only)
     set_tests_properties(agc_resident_buffer_shadow PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30)
     if(WIN32)
