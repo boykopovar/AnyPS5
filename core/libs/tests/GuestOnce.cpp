@@ -4,10 +4,12 @@
 #include "SceTypes.hpp"
 #include <array>
 #include <atomic>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <thread>
+#include <vector>
 
 static_assert(sizeof(GuestOnce) == 16 && offsetof(GuestOnce, mutex) == 8);
 using Initializer = void (APS5_VABI *)();
@@ -16,6 +18,13 @@ static void Require(bool value) { if (!value) std::abort(); }
 static GuestOnce control{}, nested{}, retry{};
 static std::atomic<int> calls{0}, arrived{0};
 static int published = 0, nestedValue = 0, attempts = 0;
+static int publishPayload = 0;
+static int publishTarget = 0;
+static std::atomic<int> publishCalls{0};
+static void APS5_VABI PublishInit() {
+    publishCalls.fetch_add(1, std::memory_order_relaxed);
+    publishPayload = publishTarget;
+}
 static void APS5_VABI Nested() { nestedValue = 17; }
 static void APS5_VABI Initialize() {
     ++calls;
@@ -92,4 +101,35 @@ int main() {
     try { scePthreadOnce(&scePushed, PushAndThrow); std::abort(); }
     catch (int value) { Require(value == 7 && scePushed == 0); }
     Require(scePthreadOnce(&scePushed, CountRetry) == 0 && scePushed == 1 && retried == 6);
+
+    errno = 37;
+    Require(pthread_once_nid_postfix(reinterpret_cast<GuestOnce*>(static_cast<std::uintptr_t>(1)), Initialize) == 14);
+    Require(errno == 37);
+
+    std::vector<std::thread> fastReaders(8);
+    for (auto& reader : fastReaders) reader = std::thread([] {
+        for (int i = 0; i < 20000; ++i) {
+            Require(pthread_once_nid_postfix(&control, Initialize) == 0);
+            Require(published == 42 && nestedValue == 17);
+        }
+    });
+    for (auto& reader : fastReaders) reader.join();
+    Require(calls == 1);
+
+    for (int round = 1; round <= 256; ++round) {
+        GuestOnce roundControl{};
+        publishPayload = 0;
+        publishTarget = round;
+        publishCalls.store(0, std::memory_order_relaxed);
+        std::atomic<int> ready{0};
+        std::vector<std::thread> racers(8);
+        for (auto& racer : racers) racer = std::thread([&] {
+            ready.fetch_add(1, std::memory_order_acq_rel);
+            while (ready.load(std::memory_order_acquire) < 8) std::this_thread::yield();
+            Require(pthread_once_nid_postfix(&roundControl, PublishInit) == 0);
+            Require(publishPayload == round);
+        });
+        for (auto& racer : racers) racer.join();
+        Require(publishCalls.load(std::memory_order_relaxed) == 1 && roundControl.state == 1);
+    }
 }

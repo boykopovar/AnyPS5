@@ -3,6 +3,7 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libkernel/Pthread/include/Cancel.hpp"
 #include "prx/libkernel/Time/include/TimedWait.hpp"
+#include <atomic>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
@@ -43,8 +44,13 @@ void APS5_VABI ResetOnce(void* control) {
 extern "C" int APS5_VABI pthread_once_nid_postfix(
     GuestOnce* control, void (APS5_VABI *initialize)()) {
     if (!control || !initialize) return 22;
-    std::unique_lock lock(onceMutex);
     std::int32_t state = 0;
+    if (!ReadControlState(control, state)) return 14;
+    if (state == 1) {
+        std::atomic_thread_fence(std::memory_order_acquire);
+        return 0;
+    }
+    std::unique_lock lock(onceMutex);
     bool readable = true;
     onceChanged.Wait(lock, [&] {
         readable = ReadControlState(control, state);
@@ -70,6 +76,7 @@ extern "C" int APS5_VABI pthread_once_nid_postfix(
     }
     ThreadCancel::CleanupRestore(mark);
     lock.lock();
+    std::atomic_thread_fence(std::memory_order_release);
     const bool updated = WriteControlState(control, 1);
     lock.unlock();
     onceChanged.NotifyAll();
