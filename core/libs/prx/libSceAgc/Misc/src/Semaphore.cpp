@@ -29,6 +29,11 @@ bool aligned(std::uint64_t value) {
     return (value & (semaphoreMemoryAlignment - 1u)) == 0;
 }
 
+struct SavedErrno {
+    int value = errno;
+    ~SavedErrno() { errno = value; }
+};
+
 int registerSemaphoreMemory(void* memory, std::uint64_t sizeInBytes, bool limited, const char* name) {
     const auto address = reinterpret_cast<std::uintptr_t>(memory);
     std::lock_guard lock(semaphoreMutex);
@@ -41,14 +46,13 @@ int registerSemaphoreMemory(void* memory, std::uint64_t sizeInBytes, bool limite
         if (sizeInBytes - 1u > std::numeric_limits<std::uintptr_t>::max() - address) GuestFault_nid_no_patch(name);
         const auto bytes = static_cast<std::size_t>(sizeInBytes);
         Agc::Command::Require(GuestWritable_nid_no_patch(memory, bytes), name, "unwritable semaphore memory");
-        const int savedErrno = errno;
         bool opened = false;
         {
+            const SavedErrno savedErrno;
             const GuestArena::HostWrite guard(memory, bytes);
             opened = guard.Open();
             if (opened) std::memset(memory, 0, bytes);
         }
-        errno = savedErrno;
         Agc::Command::Require(opened, name, "unwritable semaphore memory");
     }
     semaphoreMemory = static_cast<std::uint8_t*>(memory);
