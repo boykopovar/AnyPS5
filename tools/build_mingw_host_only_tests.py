@@ -3,10 +3,87 @@ import json
 import os
 from pathlib import Path
 import re
+import stat
 import subprocess
 import sys
+import time
+from collections import Counter
+from heapq import nlargest
 
-BUILD_WIDE_PREFIXES = ("3rdparty/", "cmake/", "core/CMakeLists.txt", ".gitmodules")
+from performance_compare import unique_json_object
+
+BUILD_WIDE_PREFIXES = ("3rdparty/", "cmake/", ".gitmodules")
+
+
+def phase_start(label, detail=""):
+    suffix = f" ({detail})" if detail else ""
+    print(f"[ci-timing] starting {label}{suffix}", flush=True)
+    return time.perf_counter()
+
+
+def phase_report(label, started, detail=""):
+    elapsed = time.perf_counter() - started
+    suffix = f" ({detail})" if detail else ""
+    print(f"[ci-timing] {label}: {elapsed:.1f} s{suffix}", flush=True)
+    return elapsed
+
+
+def report_compiler_cache():
+    try:
+        subprocess.run(["ccache", "--show-stats"], check=False)
+    except Exception:
+        pass
+
+
+def ninja_log_entries(build_dir):
+    try:
+        with (build_dir / ".ninja_log").open("rb") as log:
+            if log.readline().rstrip() in (b"# ninja log v5", b"# ninja log v6", b"# ninja log v7"):
+                return Counter(log)
+    except FileNotFoundError:
+        return Counter()
+    except OSError:
+        pass
+    return None
+
+
+def report_ninja_steps(build_dir, previous, phase):
+    if previous is None:
+        return
+    current = ninja_log_entries(build_dir)
+    if current is None:
+        return
+    steps = {}
+    for line, count in current.items():
+        if count <= previous.get(line, 0):
+            continue
+        match = re.fullmatch(rb"(\d{1,10})\t(\d{1,10})\t-?\d+\t([^\t\r\n]+)\t([0-9a-fA-F]+)\r?\n", line)
+        if not match:
+            continue
+        start, end, output, command_hash = match.groups()
+        elapsed = int(end) - int(start)
+        if elapsed >= 0:
+            steps.setdefault((start, end, command_hash), (elapsed, output))
+    for elapsed, output in nlargest(10, steps.values()):
+        name = output.decode("utf-8", errors="backslashreplace")
+        print(f"[ci-timing] {phase} Ninja step: {elapsed} ms {name!a}", flush=True)
+
+
+def build_targets_timed(build_dir, batches, phase):
+    previous = ninja_log_entries(build_dir)
+    try:
+        for index, batch in enumerate(batches, 1):
+            if len(batches) > 1:
+                label = f"{phase} batch {index}/{len(batches)}"
+                detail = f"requested_targets={len(batch)}"
+                started = phase_start(label, detail)
+            try:
+                subprocess.run(["cmake", "--build", str(build_dir), "--parallel", "3", "--target", *batch], check=True)
+            finally:
+                if len(batches) > 1:
+                    phase_report(label, started, detail)
+    finally:
+        report_ninja_steps(build_dir, previous, phase)
 
 
 def object_document(value, path, name):
@@ -32,32 +109,52 @@ def target_document(value, path):
     return target
 
 
+def read_cmake_reply(path):
+    if not stat.S_ISREG(path.stat().st_mode):
+        raise ValueError(f"{path}: CMake reply must be a regular file")
+    try:
+        return json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique_json_object)
+    except RecursionError as error:
+        raise ValueError(f"{path}: CMake reply is nested too deeply") from error
+    except ValueError as error:
+        raise ValueError(f"{path}: {error}") from error
+
+
 def read_reply(build_dir):
     reply_dir = build_dir / ".cmake" / "api" / "v1" / "reply"
-    indexes = list(reply_dir.glob("index-*.json"))
+    indexes = [*reply_dir.glob("index-*.json"), *reply_dir.glob("error-*.json")]
     if not indexes:
         raise ValueError(f"{reply_dir}: no CMake File API index; configure with the codemodel-v2 query first")
-    index = max(indexes, key=lambda path: path.stat().st_mtime_ns)
-    document = object_document(json.loads(index.read_text(encoding="utf-8")), index, "CMake File API index")
+    index = max(indexes, key=lambda path: (path.name.split("-", 1)[1], path.name.startswith("error-")))
+    if index.name.startswith("error-"):
+        raise ValueError(f"{index}: latest CMake generation failed; configure successfully before selecting targets")
+    document = object_document(read_cmake_reply(index), index, "CMake File API index")
     reply = object_document(document.get("reply", {}), index, "CMake File API reply")
     codemodel = reply.get("codemodel-v2")
+    if codemodel is None:
+        objects = object_entries(document.get("objects", []), index, "CMake File API objects")
+        codemodel = next((entry for entry in objects if entry.get("kind") == "codemodel"
+                          and object_document(entry.get("version"), index, "CMake codemodel version").get("major") == 2), None)
     if codemodel is None:
         raise ValueError(f"{index}: missing codemodel-v2 reply")
     codemodel = object_document(codemodel, index, "CMake codemodel reference")
     if not codemodel:
         raise ValueError(f"{index}: missing codemodel-v2 reply")
     model_path = reply_dir / codemodel["jsonFile"]
-    model = object_document(json.loads(model_path.read_text(encoding="utf-8")), model_path, "CMake codemodel")
-    configurations = model.get("configurations", [])
+    model = object_document(read_cmake_reply(model_path), model_path, "CMake codemodel")
+    configurations = object_entries(model.get("configurations", []), model_path, "CMake configurations")
     if len(configurations) != 1:
         raise ValueError(f"{index}: expected one CMake configuration, found {len(configurations)}")
-    configuration = object_document(configurations[0], model_path, "CMake configuration")
+    configuration = configurations[0]
     targets = {}
-    for target in configuration.get("targets", []):
-        target = object_document(target, model_path, "CMake target reference")
+    for target in object_entries(configuration.get("targets", []), model_path, "CMake target references"):
+        target_id = target.get("id")
+        if not isinstance(target_id, str) or not target_id:
+            raise ValueError(f"{model_path}: invalid CMake target id (expected a nonempty string)")
+        if target_id in targets:
+            raise ValueError(f"{model_path}: duplicate CMake target id {target_id!r}")
         target_path = reply_dir / target["jsonFile"]
-        targets[target["id"]] = target_document(
-            json.loads(target_path.read_text(encoding="utf-8")), target_path)
+        targets[target_id] = target_document(read_cmake_reply(target_path), target_path)
     return Path(model["paths"]["source"]).resolve(), targets
 
 
@@ -160,8 +257,44 @@ def source_relative_path(source_root, source):
         return None
 
 
+def target_reached_sources(target, targets, source_root, include_product_libraries=False):
+    reached = set()
+    visited = set()
+    queue = [target]
+    if "id" in target:
+        visited.add(target["id"])
+    while queue:
+        current = queue.pop()
+        for item in current.get("sources") or []:
+            if not isinstance(item, dict) or not isinstance(item.get("path"), str) or not item["path"]:
+                raise ValueError("invalid target source: expected an object with a nonempty path")
+            if not item.get("isGenerated"):
+                relative = source_relative_path(source_root, source_root / item["path"])
+                if relative is not None:
+                    reached.add(relative)
+        dependencies = current.get("dependencies", [])
+        if not isinstance(dependencies, list) or any(not isinstance(dep, dict) for dep in dependencies):
+            raise ValueError("invalid dependency list: expected a list of objects")
+        for dep in dependencies:
+            dep_id = dep.get("id")
+            if not isinstance(dep_id, str) or not dep_id or dep_id not in targets:
+                raise ValueError(f"unknown dependency target id: {dep_id}")
+            dependency = targets[dep_id]
+            kind = dependency.get("type")
+            if kind not in {"OBJECT_LIBRARY", "STATIC_LIBRARY", "INTERFACE_LIBRARY", "SHARED_LIBRARY", "MODULE_LIBRARY"}:
+                continue
+            if (not include_product_libraries and kind in {"SHARED_LIBRARY", "MODULE_LIBRARY"}
+                    and is_product_library(dependency, source_root)):
+                continue
+            if dep_id not in visited:
+                visited.add(dep_id)
+                queue.append(dependency)
+    return reached
+
+
 def host_only_test_targets(source_root, targets, changed_paths=None):
-    selected = []
+    qualifying_targets = []
+    product_by_link_command = {}
     for target in targets.values():
         if target.get("type") != "EXECUTABLE":
             continue
@@ -171,12 +304,17 @@ def host_only_test_targets(source_root, targets, changed_paths=None):
         except ValueError:
             continue
         sources = [source_root / source["path"] for source in target.get("sources", []) if not source.get("isGenerated")]
-        if not any("tests" in source.parts and source.is_relative_to(source_root / "core" / "libs") for source in sources):
+        if not any(is_core_libs_test_source(source, source_root / "core" / "libs") for source in sources):
             continue
-        if links_guest_libc(target) or links_product_library(target, targets, source_root):
+        if links_guest_libc(target):
             continue
-        selected.append(target["name"])
-    selected = sorted(set(selected), key=str.casefold)
+        command = link_command(target)
+        if command not in product_by_link_command:
+            product_by_link_command[command] = links_product_library(target, targets, source_root)
+        if product_by_link_command[command]:
+            continue
+        qualifying_targets.append(target)
+    selected = sorted({target["name"] for target in qualifying_targets}, key=str.casefold)
     if changed_paths is None:
         return selected
     changed = {Path(path).as_posix() for path in changed_paths if path}
@@ -184,31 +322,25 @@ def host_only_test_targets(source_root, targets, changed_paths=None):
         path in {"CMakeLists.txt", ".github/workflows/build.yml", "tools/build_mingw_host_only_tests.py"}
         or path.startswith(BUILD_WIDE_PREFIXES)
         or path.startswith("core/libs/") and (
-            path.endswith((".h", ".hpp", ".hh", ".inl")) or Path(path).name == "CMakeLists.txt"
+            path.endswith((".h", ".hpp", ".hh", ".inl", ".cmake")) or Path(path).name == "CMakeLists.txt"
         )
         for path in changed
     )
     if broad_change:
         return selected
-    changed_source = {
-        relative
-        for target in targets.values()
-        if target.get("name") in selected
-        for item in target.get("sources", []) if not item.get("isGenerated")
-        for relative in [source_relative_path(source_root, source_root / item["path"])]
-        if relative is not None
-    }
-    matched_sources = changed & changed_source
-    if matched_sources:
-        return [
-            target["name"] for target in targets.values()
-            if target.get("name") in selected
-            and any(
-                source_relative_path(source_root, source_root / item["path"]) in matched_sources
-                for item in target.get("sources", []) if not item.get("isGenerated")
-            )
-        ]
-    return []
+    matched = []
+    for target in qualifying_targets:
+        sources = target_reached_sources(target, targets, source_root)
+        if changed & sources:
+            matched.append(target["name"])
+    return sorted(set(matched), key=str.casefold)
+
+
+def read_changed_paths(path):
+    data = path.read_bytes()
+    if b"\0" in data:
+        return [name for name in data.decode("utf-8").split("\0") if name]
+    return data.decode("utf-8-sig").splitlines()
 
 
 def main(argv=None):
@@ -217,9 +349,10 @@ def main(argv=None):
     parser.add_argument("changed_paths", nargs="?", type=Path)
     parser.add_argument("--list-only", action="store_true")
     args = parser.parse_args(argv)
+    total = time.perf_counter()
     try:
         source_root, targets = read_reply(Path(os.path.realpath(args.build_dir)))
-        changed_paths = args.changed_paths.read_text(encoding="utf-8").splitlines() if args.changed_paths else None
+        changed_paths = read_changed_paths(args.changed_paths) if args.changed_paths else None
         selected = host_only_test_targets(source_root, targets, changed_paths)
         if not selected:
             print("No changed host-only core/libs test executables require a link check")
@@ -227,10 +360,19 @@ def main(argv=None):
         print("Host-only core/libs test executables:")
         print("\n".join(selected))
         if not args.list_only:
-            subprocess.run(["cmake", "--build", str(args.build_dir), "--parallel", "3", "--target", *selected], check=True)
+            from select_tests import chunks
+            batches = list(chunks(selected))
+            started = phase_start("build host-only test targets", f"requested_targets={len(selected)}, batches={len(batches)}")
+            try:
+                build_targets_timed(args.build_dir, batches, "host-only test targets")
+            finally:
+                phase_report("build host-only test targets", started, f"requested_targets={len(selected)}, batches={len(batches)}")
+            report_compiler_cache()
     except (OSError, KeyError, TypeError, ValueError, json.JSONDecodeError, subprocess.CalledProcessError) as error:
         print(f"{parser.prog}: {error}", file=sys.stderr)
         return 1
+    finally:
+        phase_report("total", total)
     return 0
 
 
