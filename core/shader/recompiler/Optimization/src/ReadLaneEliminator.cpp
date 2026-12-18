@@ -65,7 +65,7 @@ struct WindowFlows {
     const IrProgram* program = nullptr;
     bool indexed = false;
     std::size_t blockCount = 0;
-    std::size_t loadCount = 0;
+    std::unordered_map<std::uint32_t, std::uint32_t> slotLoadCounts;
     std::vector<std::vector<WindowOp>> blockOps;
     std::vector<std::uint32_t> valueToLoadIdx;
     std::unordered_map<std::uint64_t, LaneFlow> flows;
@@ -89,8 +89,8 @@ struct WindowFlows {
                 const IrValue* index = inst->Argument(0)->Resolve();
                 const std::uint32_t slot = isImmediateU32(*index) ? index->ImmediateU32() : DynamicSlot;
                 std::uint32_t loadIdx = InvalidLoadIndex;
-                if (opcode == IrOpcode::LoadVectorWindow) {
-                    loadIdx = static_cast<std::uint32_t>(loadCount++);
+                if (opcode == IrOpcode::LoadVectorWindow && slot != DynamicSlot) {
+                    loadIdx = slotLoadCounts[slot]++;
                     const auto vid = static_cast<std::size_t>(inst->Id());
                     if (vid >= valueToLoadIdx.size()) valueToLoadIdx.resize(vid + 1u, InvalidLoadIndex);
                     valueToLoadIdx[vid] = loadIdx;
@@ -98,6 +98,11 @@ struct WindowFlows {
                 ops.push_back(WindowOp{inst, slot, loadIdx, opcode == IrOpcode::StoreVectorWindow});
             }
         }
+    }
+
+    std::uint32_t SlotLoadCount(std::uint32_t slot) const {
+        const auto it = slotLoadCounts.find(slot);
+        return it != slotLoadCounts.end() ? it->second : 0u;
     }
 
     std::uint32_t LoadIndexOf(const IrValue* load) const {
@@ -138,7 +143,7 @@ const LaneFlow* laneFlow(std::uint32_t slot, std::uint32_t lane, std::uint32_t w
     flows.computing.push_back(key);
     LaneFlow flow;
     flow.exits.resize(flows.blockCount);
-    flow.loads.resize(flows.loadCount);
+    flow.loads.resize(flows.SlotLoadCount(slot));
     const auto& blocks = flows.program->Blocks();
     constexpr int MaxPasses = 64;
     bool settled = false;
@@ -226,9 +231,10 @@ std::size_t guardSpilledLanes(IrProgram& program, WindowFlows& flows, const std:
     const auto use = [&](IrValue* load, std::uint32_t lane) {
         const auto loadIdx = flows.LoadIndexOf(load);
         if (loadIdx == InvalidLoadIndex) return false;
-        const auto key = keyOf(load->Argument(0)->Resolve()->ImmediateU32(), lane);
+        const auto loadSlot = load->Argument(0)->Resolve()->ImmediateU32();
+        const auto key = keyOf(loadSlot, lane);
         auto [it, inserted] = keyToIndex.try_emplace(key, usedBits.size());
-        if (inserted) usedBits.emplace_back(flows.loadCount, 0u);
+        if (inserted) usedBits.emplace_back(flows.SlotLoadCount(loadSlot), 0u);
         auto& bits = usedBits[it->second];
         if (bits[loadIdx] != 0u) return false;
         bits[loadIdx] = 1u;
@@ -255,7 +261,7 @@ std::size_t guardSpilledLanes(IrProgram& program, WindowFlows& flows, const std:
                 const auto& ops = flows.blockOps[bid];
                 for (auto opIt = ops.rbegin(); opIt != ops.rend(); ++opIt) {
                     if (!opIt->isStore) {
-                        live = live || usedBits[keyIndex][opIt->loadIndex] != 0u;
+                        if (opIt->slot == slot) live = live || usedBits[keyIndex][opIt->loadIndex] != 0u;
                         continue;
                     }
                     if (opIt->slot == DynamicSlot) {
