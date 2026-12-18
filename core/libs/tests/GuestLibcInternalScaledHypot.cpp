@@ -1,11 +1,15 @@
 #include "prx/libSceLibcInternal/include/MathInternals.hpp"
 #include "prx/libc/include/Api.hpp"
 
+#include <cerrno>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <initializer_list>
 #include <limits>
 #include <stdexcept>
+#include <string_view>
 
 namespace {
 
@@ -74,14 +78,28 @@ void TestLongDouble() {
     Require(_LHypot_nid_postfix(0.0L, 0.0L, &written) == 0.0L && written == 0, "_LHypot 0 0");
 }
 
-void TestUnwritableExponent() {
-    bool thrown = false;
+template <typename Function>
+bool Faults(Function function, std::string_view exportName) {
+    errno = 71;
+    bool faulted = false;
     try {
-        _Hypot_nid_postfix(3.0, 4.0, nullptr);
-    } catch (const std::invalid_argument&) {
-        thrown = true;
+        function();
+    } catch (const std::runtime_error& error) {
+        const std::string_view message = error.what();
+        faulted = message.starts_with(exportName) && message.find("faults on") != std::string_view::npos;
     }
-    Require(thrown, "_Hypot null exponent throws");
+    return faulted && errno == 71;
+}
+
+void TestUnwritableExponent() {
+    auto* unmapped = reinterpret_cast<int*>(std::uintptr_t{0x10});
+    for (int* exponent : {static_cast<int*>(nullptr), unmapped}) {
+        Require(Faults([&] { _Hypot_nid_postfix(3.0, 4.0, exponent); }, "_Hypot_nid_postfix"), "_Hypot unwritable exponent faults");
+        Require(Faults([&] { _FHypot_nid_postfix(3.0f, 4.0f, exponent); }, "_FHypot_nid_postfix"), "_FHypot unwritable exponent faults");
+        Require(Faults([&] { _LHypot_nid_postfix(3.0L, 4.0L, exponent); }, "_LHypot_nid_postfix"), "_LHypot unwritable exponent faults");
+        Require(Faults([&] { _Hypot_nid_postfix(std::numeric_limits<double>::quiet_NaN(), 1.0, exponent); }, "_Hypot_nid_postfix"),
+                "_Hypot stores the exponent before the NaN check");
+    }
 }
 
 }

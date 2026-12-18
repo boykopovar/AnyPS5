@@ -81,10 +81,14 @@ extern "C" void LibcRegisterShutdown_nid_postfix(void (*callback)()) {
     shutdownCallbacks.push_back(callback);
 }
 
-extern "C" void LibcRegisterShutdownWaitHook_nid_no_patch(void (*beforeWait)(), void (*afterWait)()) {
+extern "C" bool LibcTryRegisterShutdownWithWaitHooks_nid_no_patch(void (*callback)(), void (*beforeWait)(), void (*afterWait)()) {
     std::lock_guard lock(shutdownMutex);
-    if (beforeWait == nullptr || afterWait == nullptr) throw std::runtime_error("libc: invalid shutdown wait hook");
+    if (callback == nullptr || beforeWait == nullptr || afterWait == nullptr) throw std::runtime_error("libc: invalid shutdown wait hook");
+    if (shutdownStarted) return false;
+    shutdownWaitHooks.reserve(shutdownWaitHooks.size() + 1);
+    shutdownCallbacks.push_back(callback);
     shutdownWaitHooks.push_back({beforeWait, afterWait});
+    return true;
 }
 
 extern "C" void LibcRunShutdown_nid_postfix() {
@@ -279,7 +283,7 @@ void APS5_VABI exit_nid_postfix(int code) {
     LibcExit_nid_no_patch(status);
 }
 
-[[noreturn]] void abort_nid_postfix(
+[[noreturn]] void APS5_VABI abort_nid_postfix(
     uint64_t arg0, uint64_t arg1, uint64_t arg2,
     uint64_t arg3, uint64_t arg4, uint64_t arg5
 ) {
@@ -300,7 +304,7 @@ int* APS5_VABI __error_nid_postfix() {
     return &errno;
 }
 
-[[noreturn]] void __stack_chk_fail_nid_postfix() {
+[[noreturn]] void APS5_VABI __stack_chk_fail_nid_postfix() {
     std::abort();
 }
 

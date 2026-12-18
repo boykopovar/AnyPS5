@@ -19,6 +19,7 @@ MAX_XML_DEPTH = 64
 MAX_XML_NODES = 200000
 MAX_CASES = 50000
 STATES = ("passed", "failed", "error", "skipped", "disabled", "notrun", "unknown")
+CTEST_RUNTIME_SKIP = re.compile(r"SKIP_RETURN_CODE=\d+|SKIP_REGULAR_EXPRESSION_MATCHED", re.IGNORECASE)
 NOTES = [
     "These are recorded observations; matching names, states or diagnostics do not establish test equivalence or causality.",
     "The bundle format records checkout provenance and configured settings, not a per-test command/environment inventory or proof of the executed binaries or hardware.",
@@ -239,10 +240,19 @@ def _case_state(status, details):
                       "skipped": (None, "run", "skipped", "notrun")}
         if status not in compatible[kind]:
             return "unknown", "JUnit status contradicts outcome element"
+        if kind == "skipped" and status == "notrun":
+            skipped = all(CTEST_RUNTIME_SKIP.fullmatch((detail["message"] or "").strip()) for detail in details)
+            return ("skipped" if skipped else "notrun"), None
         if kind == "failure" and status == "fail":
             messages = {detail["message"] for detail in details}
-            if messages == {"Timeout"}:
-                return "error", None
+            if len(messages) == 1:
+                message = next(iter(messages))
+                windows_exception = re.fullmatch(r"Exit code 0xc[0-9a-f]{7}", message or "")
+                if windows_exception or message in {
+                        "Timeout", "SEGFAULT", "ILLEGAL", "INTERRUPT", "NUMERICAL",
+                        "Subprocess aborted", "BAD_COMMAND",
+                }:
+                    return "error", None
             if messages.difference({None, "", "Failed"}):
                 return "unknown", "unrecognized CTest failure termination"
         return {"failure": "failed", "error": "error", "skipped": "skipped"}[kind], None
@@ -446,8 +456,13 @@ def compare_ctest_bundles(baseline, candidate):
     context = ctest_bundle_context(baseline, candidate)
     left, right = baseline["cases"], candidate["cases"]
     cases, transitions = {}, collections.Counter()
-    for name in sorted(set(left) | set(right)):
+    added, missing = [], []
+    for name in sorted(left.keys() | right.keys()):
         before, after = left.get(name), right.get(name)
+        if before is None:
+            added.append(name)
+        elif after is None:
+            missing.append(name)
         states = [case["state"] if case is not None else "missing" for case in (before, after)]
         transition = " -> ".join(states)
         transitions[transition] += 1
@@ -460,7 +475,6 @@ def compare_ctest_bundles(baseline, candidate):
         cases[name] = record
     gaps = [dict(gap, side=side) for side, bundle in (("baseline", baseline), ("candidate", candidate))
             for gap in bundle["gaps"]]
-    added, missing = sorted(set(right) - set(left)), sorted(set(left) - set(right))
     if added or missing:
         gaps.append(_gap("unpaired_cases", "the observed testcase name sets differ"))
     if context["differences"]:
@@ -487,13 +501,21 @@ def compare_ctest_bundles(baseline, candidate):
     return {"format": FORMAT, "baseline": _arm_summary(baseline), "candidate": _arm_summary(candidate),
             "context": context, "cases": cases,
             "summary": {"baseline_cases": len(left), "candidate_cases": len(right),
-                        "shared_cases": len(set(left) & set(right)), "added_cases": added, "missing_cases": missing,
+                        "shared_cases": len(left) - len(missing), "added_cases": added, "missing_cases": missing,
                         "state_counts": {side: dict(sorted(collections.Counter(case["state"] for case in bundle["cases"].values()).items()))
                                          for side, bundle in (("baseline", baseline), ("candidate", candidate))},
                         "transitions": dict(sorted(transitions.items())), "paired_observations_complete": complete,
                         "observed_execution_complete": execution, "expected_plan_coverage": "unknown",
                         "execution_coverage_complete": False},
             "gaps": gaps, "notes": list(NOTES)}
+
+
+def observation_priority(item):
+    name, row = item
+    candidate = row["candidate"]
+    if candidate is not None and candidate["state"] in ("failed", "error"):
+        return (1 if row["state_equal"] else 0, name)
+    return (3 if row["state_equal"] else 2, name)
 
 
 def render_ctest_bundle_comparison(report):
@@ -519,6 +541,7 @@ def render_ctest_bundle_comparison(report):
                   if row["transition"] != "passed -> passed" or row["diagnostics_equal"] is not True]
     if noteworthy:
         lines += ["", f"Case observations (showing {min(50, len(noteworthy))} of {len(noteworthy)}; JSON retains all):"]
+        noteworthy.sort(key=observation_priority)
         for name, row in noteworthy[:50]:
             lines.append(f"  {json.dumps(name, ensure_ascii=False)}: {row['transition']}; "
                          f"retained diagnostics equal: {row['diagnostics_equal']}")

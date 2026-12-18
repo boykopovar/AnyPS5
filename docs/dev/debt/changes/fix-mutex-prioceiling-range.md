@@ -1,0 +1,5 @@
+# libkernel
+
+## change [pthread_mutex_setprioceiling, scePthreadMutexSetprioceiling]
+
+- [pthread_mutex_setprioceiling, scePthreadMutexSetprioceiling](../../../core/libs/prx/libkernel/Pthread/Posix/Mutex.cpp) (libkernel) - the wait for another holder and the old-ceiling write are done by the console's kernel (`_umtx_op` `UMTX_OP_SET_CEILING`) and are unverified; here they follow FreeBSD 11.4's [do_set_ceiling](https://github.com/freebsd/freebsd-src/blob/8c639945a44588f6cfdddfb057bb5aad88735da0/sys/kern/kern_umtx.c#L2330-L2420). The range is measured on a payload process (firmware 11.60, 2026-12-15 and 2026-12-16): ceilings below 256 (-1, 0, 1, 255) and 900, 999 and 1000 return `EINVAL` and leave the old ceiling and the output untouched, and 256 to 800 succeed (256 to 800 spot-measured). Ceilings from 900 up are rejected as inferred from those three, and 801 to 899 are not measured and throw. The attribute setter is measured at 256 to 767 only, as here. The title process is not measured. Priority protection is not modelled: the ceiling is only stored and reported

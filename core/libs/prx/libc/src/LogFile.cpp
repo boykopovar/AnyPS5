@@ -1,4 +1,5 @@
 #include "prx/libc/include/LogFile.hpp"
+#include "prx/libc/include/General.hpp"
 #include "prx/libc/include/Shutdown.hpp"
 #include "prx/libc/include/general/LogMacros.hpp"
 #include <algorithm>
@@ -99,14 +100,15 @@ bool Tee::rotate() {
     return true;
 }
 
-void Tee::toFile(const char* data, std::size_t length) {
+void Tee::toFile(const char* data, std::size_t length, std::string_view tail) {
     if (length == 0 || _fileFailed.load(std::memory_order_relaxed)) return;
-    if (!_rotationOff && RotationNeeded(_fileBytes, length, _maxBytes) && !rotate()) {
+    const auto total = length + tail.size();
+    if (!_rotationOff && RotationNeeded(_fileBytes, total, _maxBytes) && !rotate()) {
         failFile();
         return;
     }
-    if (WriteAll(_file, data, length)) {
-        _fileBytes += length;
+    if (WriteAll(_file, data, length) && (tail.empty() || WriteAll(_file, tail.data(), tail.size()))) {
+        _fileBytes += total;
         return;
     }
     failFile();
@@ -121,8 +123,7 @@ void Tee::SetRotation(const std::string& path, std::uint64_t maxBytes, unsigned 
 
 void Tee::flushCarry(Stream& stream) {
     if (stream.carried == 0) return;
-    toFile(stream.carry.get(), stream.carried);
-    toFile("\n", 1);
+    toFile(stream.carry.get(), stream.carried, "\n");
     stream.carried = 0;
 }
 
@@ -148,10 +149,13 @@ void Tee::pump(Stream& stream) {
             continue;
         }
         if (stream.carried != 0) {
-            toFile(stream.carry.get(), stream.carried);
+            const auto* lineEnd = std::find(chunk, chunk + whole, '\n') + 1;
+            toFile(stream.carry.get(), stream.carried, {chunk, lineEnd});
             stream.carried = 0;
+            toFile(lineEnd, static_cast<std::size_t>(chunk + whole - lineEnd));
+        } else {
+            toFile(chunk, whole);
         }
-        toFile(chunk, whole);
         std::memcpy(stream.carry.get(), chunk + whole, length - whole);
         stream.carried = length - whole;
     }
@@ -349,6 +353,7 @@ public:
         if (interactive) {
 #ifdef _WIN32
             std::setvbuf(stdout, nullptr, _IONBF, 0);
+            WriteUnbufferedStreamWhole_nid_no_patch(stdout);
 #else
             std::setvbuf(stdout, nullptr, _IOLBF, 0);
 #endif
