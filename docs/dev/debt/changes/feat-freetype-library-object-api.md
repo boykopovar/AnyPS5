@@ -1,0 +1,17 @@
+# libSceFreeTypeOt
+
+## change The 17 `sceFreeTypeOtUnknown_*_nid_no_patch` exports
+
+- The 4 `sceFreeTypeOtUnknown_*_nid_no_patch` exports in [Export.cpp](../../../core/libs/prx/libSceFreeTypeOt/Export.cpp) are present in the PS5 3.20 export inventory from [PS5-3.20_Libs](https://github.com/DNNDHH/PS5-3.20_Libs). Their prototypes and behavior are unverified. Each uses the no-parameter import-resolution convention and throws through `NotImplemented_nid_no_patch`; these declarations make no ABI or behavior claim.
+
+## add Unknown function info
+
+- [FT_Lookup_Renderer](../../../core/libs/prx/libSceFreeTypeOt/src/Library.cpp), [FT_Reference_Library, FT_New_Library](../../../core/libs/prx/libSceFreeType/Export.cpp) (libSceFreeTypeOt, `4LY5pyZ5IQk`, `qAPXM5DN62Q`, `yrtsLmTfa48`) - prototypes unverified; NIDs of the FreeType names. They follow the bundled FreeType 2.15.0 [ftobjs.c](https://github.com/freetype/freetype/blob/37515cf56ba3349656049edbed89ffc6f6466f2d/src/base/ftobjs.c#L4545-L5534), not the provider's 2.4.11, which dereferences a null library in `FT_Reference_Library` and a null `alibrary` in `FT_New_Library`; here both return an error. A guest `FT_Memory` with a null callback throws. The last `FT_Done_FreeType` of such a library throws: how the console disposes the record is unverified. An earlier one only drops a reference, where upstream also disposes the memory on every call. `FT_Lookup_Renderer` returns host handles; a node not in the list throws, as does any node with system FreeType, where the list is internal.
+
+# libSceFreeTypeOl
+
+## remove h0n4Fb9j2R8
+
+## add Signature and layout provenance
+
+- [FT_Attach_Stream](../../../core/libs/prx/libSceFreeTypeOl/Export.cpp) (libSceFreeTypeOl, `ZqvTX8u1bEc`) - the console prototype and the LP64 `FT_Open_Args` layout are unverified. Its [body](../../../core/libs/prx/libSceFreeType/Export.cpp) follows the bundled FreeType 2.15.0 [ftobjs.c](https://github.com/freetype/freetype/blob/37515cf56ba3349656049edbed89ffc6f6466f2d/src/base/ftobjs.c#L199-L271), which rejects any mix of `FT_OPEN_MEMORY`, `FT_OPEN_PATHNAME` and `FT_OPEN_STREAM` with `FT_Err_Invalid_Argument`, where the provider's 2.4.11 prefers memory, then pathname, then stream. No source flag or a null stream returns the same error; a rejected mix closes a named stream, as `FT_Stream_New` does. A stream with no read callback, a null `base` and a nonzero size throws here and in `FT_Open_Face`. A null pathname throws; a pathname is read into memory and an empty file returns `FT_Err_Cannot_Open_Stream`. Afterwards only the face's flags, bounding box and metrics are copied back.

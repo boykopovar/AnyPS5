@@ -4,6 +4,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/Context.hpp"
 #include "IntermediateRepresentation/IrMetadata/ResourcePlan.hpp"
 #include "Recompiler.hpp"
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -34,6 +35,16 @@ inline std::uint32_t FixedPushOffset(ShaderRecompiler::ShaderStage stage) {
 
 inline std::uint32_t StagePushOffset(std::uint32_t cursor, ShaderRecompiler::ShaderStage stage, bool fixedSlots) {
     return fixedSlots && stage == ShaderRecompiler::ShaderStage::Fragment ? PipelinePushSlotBytes : cursor;
+}
+
+inline std::uint32_t StagePushBudget(std::uint32_t limit, std::uint32_t offset, ShaderRecompiler::ShaderStage stage, bool fixedSlots, bool hasFragment) {
+    const bool fragment = stage == ShaderRecompiler::ShaderStage::Fragment;
+    const auto base = fixedSlots && fragment ? PipelinePushSlotBytes : 0u;
+    if (offset < base) return 0u;
+    const auto capacity = fixedSlots && fragment ? PipelinePushSlotBytes : std::min(limit, PipelinePushSlotBytes);
+    const auto used = offset - base;
+    const auto reserved = !fixedSlots && hasFragment && !fragment ? 4u : 0u;
+    return used <= capacity && reserved <= capacity - used ? capacity - used - reserved : 0u;
 }
 
 struct CompiledShader {
@@ -77,6 +88,17 @@ inline VkPipelineStageFlags PipelineStages(std::span<const CompiledShader> shade
     return result;
 }
 
+inline VkShaderStageFlags BindlessHeapStages(std::span<const CompiledShader> shaders) {
+    VkShaderStageFlags stages = 0;
+    bool heap = false;
+    for (const auto& shader : shaders) {
+        Require(shader.program != nullptr, "missing compiled shader");
+        heap = heap || shader.program->bindlessHeap;
+        stages |= VulkanStage(shader.stage);
+    }
+    return heap ? stages : 0u;
+}
+
 inline VkShaderStageFlags PushConstantStages(std::span<const CompiledShader> shaders) {
     VkShaderStageFlags result = 0;
     for (const auto& shader : shaders) {
@@ -84,6 +106,10 @@ inline VkShaderStageFlags PushConstantStages(std::span<const CompiledShader> sha
         if (!shader.program->pushConstants.empty() || shader.program->readsDepthRemapPush || shader.stage == ShaderRecompiler::ShaderStage::Mesh || shader.stage == ShaderRecompiler::ShaderStage::TessellationControl) result |= VulkanStage(shader.stage);
     }
     return result;
+}
+
+inline VkShaderStageFlags DrawPushStages(VkShaderStageFlags shaderStages, bool tessellationCapture) {
+    return tessellationCapture ? shaderStages | VK_SHADER_STAGE_GEOMETRY_BIT : shaderStages;
 }
 
 inline std::array<std::byte, PipelinePushConstantBytes> AssemblePushConstants(std::span<const CompiledShader> shaders) {

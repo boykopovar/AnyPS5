@@ -1,0 +1,5 @@
+# libSceFreeTypeOt
+
+## change [FT_MulDiv_No_Round, FT_Matrix_Multiply_Scaled, FT_Vector_Transform_Scaled, ft_highpow2]
+
+- [FT_MulDiv_No_Round, FT_Matrix_Multiply_Scaled, FT_Vector_Transform_Scaled, ft_highpow2](../../../core/libs/prx/libSceFreeTypeOt/Export.cpp) (libSceFreeTypeOt) - console prototypes are unverified. The provider reports FreeType 2.4.11; its `ft_corner_orientation`, in the same ftcalc.c, gave +1 for (3, -5)/(7, 3) and (3, 5)/(-7, 3) on a PS5 ([#23823](https://github.com/boykopovar/AnyPS5/pull/23823)), as only the `FT_LONG64` build does. So these follow that build of 2.4.11 [ftcalc.c](https://github.com/freetype/freetype/blob/c6a66b49e64e9a21c013f23c867d238cf1aa98cb/src/base/ftcalc.c): 64-bit operands and quotients, 0x7FFFFFFF with the factors' sign for a zero divisor. Signed overflow in that source (an INT64_MIN operand, a dividend above INT64_MAX, 0x10000 * scaling before the null test) throws. Inaccessible guest matrices make `FT_Matrix_Multiply_Scaled` throw `invalid_argument`, unmeasured.

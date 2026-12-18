@@ -1,12 +1,68 @@
 #include "Jsc.hpp"
+#include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libSceNKWebKit/include/JscExports.hpp"
 #include <algorithm>
+#include <cstdint>
 #include <cstring>
+#include <limits>
+#include <memory>
+#include <optional>
 #include <sstream>
+#include <stdexcept>
 
 namespace NKWebKit {
 
 namespace {
+
+void RequireReadableGuestBytes(const void* pointer, std::size_t bytes, const char* function) {
+    if (!bytes) return;
+    if (!pointer) NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
+    GuestArena::GuestArenaPrepareHostRead_nid_no_patch(pointer, bytes);
+    if (!GuestReadable_nid_no_patch(pointer, bytes)) NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
+}
+
+void CopyInGuest(void* destination, const void* source, std::size_t bytes, const char* function) {
+    if (!bytes) return;
+    RequireReadableGuestBytes(source, bytes, function);
+    if (!GuestCopyIn_nid_no_patch(destination, source, bytes)) NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
+}
+
+std::string CopyGuestCString(const char* source, const char* function) {
+    std::string result;
+    auto address = reinterpret_cast<std::uintptr_t>(source);
+    for (;;) {
+        char ch = 0;
+        const auto* ptr = reinterpret_cast<const void*>(address);
+        CopyInGuest(&ch, ptr, sizeof(ch), function);
+        if (ch == '\0') return result;
+        result.push_back(ch);
+        if (address == std::numeric_limits<std::uintptr_t>::max())
+            NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
+        ++address;
+    }
+}
+
+template<typename T>
+void StoreGuestPointer(T* destination, T value, const char* function) {
+    if (!destination) return;
+    const GuestArena::HostWrite writeAccess(destination, sizeof(T));
+    if (!writeAccess.Open() || !GuestWritable_nid_no_patch(destination, sizeof(T)) ||
+        !GuestCopyOut_nid_no_patch(destination, &value, sizeof(T)))
+        NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
+}
+
+void CaptureGuestException(OpaqueJSContext* ctx, JSValueRef* exception, const char* function) {
+    JSValueRef localExc = nullptr;
+    CapturePendingException(ctx, exception ? &localExc : nullptr);
+    if (exception && localExc) StoreGuestPointer(exception, localExc, function);
+}
+
+void SetGuestExceptionValue(OpaqueJSContext* ctx, JSValueRef* exception, JSValue excVal, const char* function) {
+    JSValueRef localExc = nullptr;
+    SetExceptionValue(ctx, exception ? &localExc : nullptr, excVal);
+    if (exception && localExc) StoreGuestPointer(exception, localExc, function);
+}
 
 int ToQuickJsPropFlags(JSPropertyAttributes attributes) {
     int flags = 0;
@@ -14,6 +70,64 @@ int ToQuickJsPropFlags(JSPropertyAttributes attributes) {
     if (!(attributes & kJSPropertyAttributeDontEnum)) flags |= JS_PROP_ENUMERABLE;
     if (!(attributes & kJSPropertyAttributeDontDelete)) flags |= JS_PROP_CONFIGURABLE;
     return flags;
+}
+
+JSValueConst StoredValue(const OpaqueJSValue* value) {
+    if (!value) return JS_NULL;
+    return value->alive ? value->qval : JS_UNDEFINED;
+}
+
+std::vector<JSValueConst> CopyGuestArguments(const JSValueRef arguments[], std::size_t argumentCount, const char* function) {
+    if (argumentCount == 0) return {};
+    if (!arguments) return std::vector<JSValueConst>(argumentCount, JS_UNDEFINED);
+    if (argumentCount > std::numeric_limits<std::size_t>::max() / sizeof(JSValueRef))
+        NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
+    const std::size_t bytes = argumentCount * sizeof(JSValueRef);
+    RequireReadableGuestBytes(arguments, bytes, function);
+    std::vector<JSValueRef> guestArgs(argumentCount);
+    if (!GuestCopyIn_nid_no_patch(guestArgs.data(), arguments, bytes))
+        NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
+    std::vector<JSValueConst> result(argumentCount);
+    for (std::size_t i = 0; i < argumentCount; ++i) {
+        result[i] = StoredValue(guestArgs[i]);
+    }
+    return result;
+}
+
+struct ScopedJSClassDeleter {
+    void operator()(OpaqueJSClass* cls) const {
+        if (!cls) return;
+        cls->DestroyInPlace();
+        delete cls;
+    }
+};
+
+void DestroyJSClass(OpaqueJSClass* self, const char* function) {
+    if (!self) return;
+    RequireReadableGuestBytes(self, sizeof(OpaqueJSClass), function);
+    const GuestArena::HostWrite writeAccess(self, sizeof(OpaqueJSClass));
+    if (!writeAccess.Open() || !GuestWritable_nid_no_patch(self, sizeof(OpaqueJSClass)))
+        NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
+    self->DestroyInPlace();
+}
+
+enum class SetRefusal {
+    NotExtensible,
+    ReadOnly,
+    NoSetter,
+};
+
+int RefuseSetAsTheEngineDoes(JSContext* qctx, JSAtom prop, JSValueConst value, int flags, SetRefusal refusal) {
+    JSValue model = JS_NewObjectProto(qctx, JS_NULL);
+    if (refusal == SetRefusal::ReadOnly) {
+        JS_DefineProperty(qctx, model, prop, JS_UNDEFINED, JS_UNDEFINED, JS_UNDEFINED, JS_PROP_HAS_VALUE | JS_PROP_HAS_WRITABLE);
+    } else if (refusal == SetRefusal::NoSetter) {
+        JS_DefineProperty(qctx, model, prop, JS_UNDEFINED, JS_UNDEFINED, JS_UNDEFINED, JS_PROP_HAS_GET | JS_PROP_HAS_SET);
+    }
+    JS_PreventExtensions(qctx, model);
+    const int result = JS_SetPropertyValue(qctx, model, JS_AtomToValue(qctx, prop), JS_DupValue(qctx, value), flags);
+    JS_FreeValue(qctx, model);
+    return result;
 }
 
 OpaqueJSValue* CoerceThisToObject(OpaqueJSContext* ctx, JSValueConst thisVal) {
@@ -31,25 +145,47 @@ OpaqueJSValue* CoerceThisToObject(OpaqueJSContext* ctx, JSValueConst thisVal) {
     return ctx->group->ToHandle(ctx, boxed);
 }
 
-JSValue ToPrimitiveClosure(JSContext* qctx, JSValueConst thisVal, int argc, JSValueConst* argv, int magic, void* opaque) {
-    (void)magic;
-    auto* data = static_cast<CallbackObjectData*>(opaque);
-    if (!data || !data->ctx || !data->handle || !data->jsClass) return JS_UNDEFINED;
-    OpaqueJSContext* ctx = data->ctx;
-    JSType hint = kJSTypeNumber;
-    if (argc > 0 && JS_IsString(argv[0])) {
-        const char* hintStr = JS_ToCString(qctx, argv[0]);
-        if (hintStr) {
-            if (std::strcmp(hintStr, "string") == 0) {
-                hint = kJSTypeString;
-            }
-            JS_FreeCString(qctx, hintStr);
+OpaqueJSClass* ObjectClass(const CallbackObjectData* data) {
+    return data->isDirectConstructor ? nullptr : data->jsClass;
+}
+
+JSValue OrdinaryToPrimitive(JSContext* qctx, JSValueConst object, bool preferString) {
+    static constexpr const char* names[] {"toString", "valueOf"};
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        JSValue method = JS_GetPropertyStr(qctx, object, names[preferString ? attempt : 1 - attempt]);
+        if (JS_IsException(method)) return method;
+        if (!JS_IsFunction(qctx, method)) {
+            JS_FreeValue(qctx, method);
+            continue;
         }
+        JSValue result = JS_Call(qctx, method, object, 0, nullptr);
+        JS_FreeValue(qctx, method);
+        if (JS_IsException(result) || !JS_IsObject(result)) return result;
+        JS_FreeValue(qctx, result);
     }
-    OpaqueJSValue* targetHandle = JS_IsObject(thisVal) ? ctx->group->BorrowHandle(ctx, thisVal) : data->handle;
+    return JS_ThrowTypeError(qctx, "No default value");
+}
+
+JSValue CallbackToPrimitive(JSContext* qctx, JSValueConst thisVal, int argc, JSValueConst* argv, int forGlobalObject) {
+    auto* group = static_cast<OpaqueJSContextGroup*>(JS_GetRuntimeOpaque(JS_GetRuntime(qctx)));
+    CallbackObjectData* data = group && JS_IsObject(thisVal) ? group->FindCallbackDataByPtr(JS_VALUE_GET_PTR(thisVal)) : nullptr;
+    const bool usable = data && data->ctx && data->handle && ObjectClass(data) && !data->isGlobalInterceptor;
+    if (!usable || (data->handle == data->ctx->globalObject) != (forGlobalObject != 0)) {
+        return JS_ThrowTypeError(qctx, "JSCallbackObject[Symbol.toPrimitive] method called on incompatible |this| value.");
+    }
+    if (argc < 1 || !JS_IsString(argv[0])) return JS_ThrowTypeError(qctx, "Primitive hint is not a string.");
+    const char* hintStr = JS_ToCString(qctx, argv[0]);
+    if (!hintStr) return JS_EXCEPTION;
+    const bool preferString = std::strcmp(hintStr, "string") == 0;
+    const bool knownHint = preferString || std::strcmp(hintStr, "default") == 0 || std::strcmp(hintStr, "number") == 0;
+    JS_FreeCString(qctx, hintStr);
+    if (!knownHint) return JS_ThrowTypeError(qctx, "Expected primitive hint to match one of 'default', 'number', 'string'.");
+    OpaqueJSContext* ctx = data->ctx;
+    const JSType hint = preferString ? kJSTypeString : kJSTypeNumber;
+    OpaqueJSValue* targetHandle = data->handle;
     CallbackPinScope pinScope(ctx->group);
     pinScope.Pin(targetHandle);
-    for (OpaqueJSClass* cls = data->jsClass; cls; cls = cls->parentClass) {
+    for (OpaqueJSClass* cls = ObjectClass(data); cls; cls = cls->parentClass) {
         if (cls->convertToType) {
             JSValueRef exc = nullptr;
             JSValueRef res = cls->convertToType(ctx, targetHandle, hint, &exc);
@@ -57,11 +193,12 @@ JSValue ToPrimitiveClosure(JSContext* qctx, JSValueConst thisVal, int argc, JSVa
                 return JS_Throw(qctx, JS_DupValue(qctx, exc->qval));
             }
             if (res && res->alive) {
+                if (JS_IsObject(res->qval)) return OrdinaryToPrimitive(qctx, res->qval, hint == kJSTypeString);
                 return JS_DupValue(qctx, res->qval);
             }
         }
     }
-    return JS_UNDEFINED;
+    return OrdinaryToPrimitive(qctx, targetHandle->qval, hint == kJSTypeString);
 }
 
 JSValue HasInstanceClosure(JSContext* qctx, JSValueConst thisVal, int argc, JSValueConst* argv, int magic, void* opaque) {
@@ -123,6 +260,13 @@ JSValue CreateStaticFunctionObject(OpaqueJSContext* ctx, const StaticFunctionEnt
     return fnObj;
 }
 
+JSValue NullStaticFunctionGetter(JSContext* qctx, JSValueConst thisVal, int argc, JSValueConst* argv) {
+    (void)thisVal;
+    (void)argc;
+    (void)argv;
+    return JS_ThrowReferenceError(qctx, "Static function property defined with NULL callAsFunction callback.");
+}
+
 int CallbackExoticGetOwnProperty(JSContext* qctx, JSPropertyDescriptor* desc, JSValueConst obj, JSAtom prop) {
     auto* group = static_cast<OpaqueJSContextGroup*>(JS_GetRuntimeOpaque(JS_GetRuntime(qctx)));
     if (!group || group->shuttingDown) return 0;
@@ -132,31 +276,24 @@ int CallbackExoticGetOwnProperty(JSContext* qctx, JSPropertyDescriptor* desc, JS
     OpaqueJSValue* targetHandle = data->handle;
 
     if (prop == group->toStringTagAtom) {
-        if (data->jsClass) {
-            for (OpaqueJSClass* cls = data->jsClass; cls; cls = cls->parentClass) {
-                if (!cls->className.empty()) {
-                    if (desc) {
-                        desc->flags = JS_PROP_CONFIGURABLE;
-                        desc->value = JS_NewString(qctx, cls->className.c_str());
-                        desc->getter = JS_UNDEFINED;
-                        desc->setter = JS_UNDEFINED;
-                    }
-                    return 1;
+        if (ObjectClass(data)) {
+            if (!JS_IsUndefined(data->propStore)) {
+                const int ownRes = JS_GetOwnProperty(qctx, desc, data->propStore, prop);
+                if (ownRes != 0) return ownRes;
+            }
+            const std::string& className = ObjectClass(data)->className;
+            if (!className.empty() || !data->isGlobalInterceptor) {
+                if (desc) {
+                    desc->flags = JS_PROP_CONFIGURABLE | JS_PROP_WRITABLE;
+                    desc->value = JS_NewString(qctx, className.empty() ? "CallbackObject" : className.c_str());
+                    desc->getter = JS_UNDEFINED;
+                    desc->setter = JS_UNDEFINED;
                 }
+                return 1;
             }
-        }
-    } else if (prop == group->toPrimitiveAtom) {
-        if (data->jsClass && data->jsClass->HasConvertToType()) {
-            if (desc) {
-                desc->flags = JS_PROP_CONFIGURABLE;
-                desc->value = JS_NewCClosure(qctx, &ToPrimitiveClosure, "[Symbol.toPrimitive]", nullptr, 1, 0, data);
-                desc->getter = JS_UNDEFINED;
-                desc->setter = JS_UNDEFINED;
-            }
-            return 1;
         }
     } else if (prop == group->hasInstanceAtom) {
-        if (data->jsClass && data->jsClass->HasInstanceCallback()) {
+        if (ObjectClass(data)) {
             if (desc) {
                 desc->flags = JS_PROP_CONFIGURABLE;
                 desc->value = JS_NewCClosure(qctx, &HasInstanceClosure, "[Symbol.hasInstance]", nullptr, 1, 0, data);
@@ -171,7 +308,7 @@ int CallbackExoticGetOwnProperty(JSContext* qctx, JSPropertyDescriptor* desc, JS
     const bool isSymbol = JS_IsSymbol(atomVal);
     JS_FreeValue(qctx, atomVal);
 
-    if (!isSymbol && data->jsClass) {
+    if (!isSymbol && ObjectClass(data)) {
         const std::string propUtf8 = AtomToUtf8(qctx, prop);
         JSStringRef propNameRef = nullptr;
         auto getPropNameRef = [&]() -> JSStringRef {
@@ -184,14 +321,14 @@ int CallbackExoticGetOwnProperty(JSContext* qctx, JSPropertyDescriptor* desc, JS
         CallbackPinScope pinScope(group);
         pinScope.Pin(targetHandle);
 
-        for (OpaqueJSClass* cls = data->jsClass; cls; cls = cls->parentClass) {
+        for (OpaqueJSClass* cls = ObjectClass(data); cls; cls = cls->parentClass) {
             if (cls->hasProperty) {
                 if (cls->hasProperty(ctx, targetHandle, getPropNameRef())) {
                     if (!desc) {
                         if (propNameRef) JSStringRelease_nid_postfix(propNameRef);
                         return 1;
                     }
-                    for (OpaqueJSClass* getterCls = data->jsClass; getterCls; getterCls = getterCls->parentClass) {
+                    for (OpaqueJSClass* getterCls = ObjectClass(data); getterCls; getterCls = getterCls->parentClass) {
                         if (getterCls->getProperty) {
                             JSValueRef exc = nullptr;
                             JSValueRef val = getterCls->getProperty(ctx, targetHandle, getPropNameRef(), &exc);
@@ -202,7 +339,7 @@ int CallbackExoticGetOwnProperty(JSContext* qctx, JSPropertyDescriptor* desc, JS
                             }
                             if (val && val->alive) {
                                 if (propNameRef) JSStringRelease_nid_postfix(propNameRef);
-                                desc->flags = JS_PROP_WRITABLE | JS_PROP_ENUMERABLE;
+                                desc->flags = JS_PROP_CONFIGURABLE | JS_PROP_ENUMERABLE;
                                 desc->value = JS_DupValue(qctx, val->qval);
                                 desc->getter = JS_UNDEFINED;
                                 desc->setter = JS_UNDEFINED;
@@ -225,7 +362,7 @@ int CallbackExoticGetOwnProperty(JSContext* qctx, JSPropertyDescriptor* desc, JS
                 if (val && val->alive) {
                     if (propNameRef) JSStringRelease_nid_postfix(propNameRef);
                     if (desc) {
-                        desc->flags = JS_PROP_WRITABLE | JS_PROP_ENUMERABLE;
+                        desc->flags = JS_PROP_CONFIGURABLE | JS_PROP_ENUMERABLE;
                         desc->value = JS_DupValue(qctx, val->qval);
                         desc->getter = JS_UNDEFINED;
                         desc->setter = JS_UNDEFINED;
@@ -235,10 +372,6 @@ int CallbackExoticGetOwnProperty(JSContext* qctx, JSPropertyDescriptor* desc, JS
             }
 
             if (const StaticValueEntry* sv = cls->FindStaticValue(propUtf8)) {
-                if (!desc) {
-                    if (propNameRef) JSStringRelease_nid_postfix(propNameRef);
-                    return 1;
-                }
                 for (OpaqueJSClass* svCls = cls; svCls; svCls = svCls->parentClass) {
                     if (const StaticValueEntry* entry = svCls->FindStaticValue(propUtf8)) {
                         if (entry->getProperty) {
@@ -251,10 +384,12 @@ int CallbackExoticGetOwnProperty(JSContext* qctx, JSPropertyDescriptor* desc, JS
                             }
                             if (val && val->alive) {
                                 if (propNameRef) JSStringRelease_nid_postfix(propNameRef);
-                                desc->flags = ToQuickJsPropFlags(sv->attributes);
-                                desc->value = JS_DupValue(qctx, val->qval);
-                                desc->getter = JS_UNDEFINED;
-                                desc->setter = JS_UNDEFINED;
+                                if (desc) {
+                                    desc->flags = JS_PROP_CONFIGURABLE | (ToQuickJsPropFlags(sv->attributes) & JS_PROP_ENUMERABLE);
+                                    desc->value = JS_DupValue(qctx, val->qval);
+                                    desc->getter = JS_UNDEFINED;
+                                    desc->setter = JS_UNDEFINED;
+                                }
                                 return 1;
                             }
                         }
@@ -274,13 +409,24 @@ int CallbackExoticGetOwnProperty(JSContext* qctx, JSPropertyDescriptor* desc, JS
                         return ownRes;
                     }
                 }
-                if (!sf->callAsFunction) {
-                    if (propNameRef) JSStringRelease_nid_postfix(propNameRef);
-                    JS_ThrowReferenceError(qctx, "Static function property defined with NULL callAsFunction callback.");
-                    return -1;
+                const StaticFunctionEntry* callable = nullptr;
+                int enumerable = 0;
+                for (OpaqueJSClass* fnCls = cls; fnCls; fnCls = fnCls->parentClass) {
+                    const StaticFunctionEntry* entry = fnCls->FindStaticFunction(propUtf8);
+                    if (!entry) continue;
+                    if (!(entry->attributes & kJSPropertyAttributeDontEnum)) enumerable = JS_PROP_ENUMERABLE;
+                    if (!callable && entry->callAsFunction) callable = entry;
                 }
-                JSValue fnObj = CreateStaticFunctionObject(ctx, *sf);
-                const int propFlags = ToQuickJsPropFlags(sf->attributes);
+                if (!callable) {
+                    if (propNameRef) JSStringRelease_nid_postfix(propNameRef);
+                    desc->flags = JS_PROP_GETSET | JS_PROP_CONFIGURABLE | enumerable;
+                    desc->value = JS_UNDEFINED;
+                    desc->getter = JS_NewCFunction(qctx, &NullStaticFunctionGetter, sf->name.c_str(), 0);
+                    desc->setter = JS_UNDEFINED;
+                    return 1;
+                }
+                JSValue fnObj = CreateStaticFunctionObject(ctx, *callable);
+                const int propFlags = (ToQuickJsPropFlags(callable->attributes) & ~JS_PROP_ENUMERABLE) | enumerable;
                 if (!JS_IsUndefined(data->propStore)) {
                     JS_DefinePropertyValue(qctx, data->propStore, prop, JS_DupValue(qctx, fnObj), propFlags | JS_PROP_HAS_VALUE | JS_PROP_HAS_WRITABLE | JS_PROP_HAS_ENUMERABLE | JS_PROP_HAS_CONFIGURABLE);
                 }
@@ -318,20 +464,48 @@ int CallbackExoticGetOwnProperty(JSContext* qctx, JSPropertyDescriptor* desc, JS
     return 0;
 }
 
+int SetWithAlteredReceiver(JSContext* qctx, CallbackObjectData* data, JSValueConst obj, JSAtom prop, JSValueConst value, JSValueConst receiver) {
+    JSValue target = JS_UNDEFINED;
+    if (!JS_IsUndefined(data->propStore)) {
+        const int hasOwn = JS_GetOwnProperty(qctx, nullptr, data->propStore, prop);
+        if (hasOwn < 0) return -1;
+        if (hasOwn > 0) target = JS_DupValue(qctx, data->propStore);
+    }
+    if (JS_IsUndefined(target)) {
+        JSValue proto = JS_GetPrototype(qctx, obj);
+        if (JS_IsException(proto)) return -1;
+        target = JS_NewObjectProto(qctx, proto);
+        JS_FreeValue(qctx, proto);
+        if (JS_IsException(target)) return -1;
+    }
+    JSValue key = JS_AtomToValue(qctx, prop);
+    JSValueConst arguments[4] = {target, key, value, receiver};
+    auto* running = static_cast<OpaqueJSContext*>(JS_GetContextOpaque(qctx));
+    JSValue stored = JS_Call(qctx, (running ? running : data->ctx)->reflectSet, JS_UNDEFINED, 4, arguments);
+    JS_FreeValue(qctx, key);
+    JS_FreeValue(qctx, target);
+    if (JS_IsException(stored)) return -1;
+    const int result = JS_ToBool(qctx, stored);
+    JS_FreeValue(qctx, stored);
+    return result;
+}
+
 int CallbackExoticSetProperty(JSContext* qctx, JSValueConst obj, JSAtom prop, JSValueConst value, JSValueConst receiver, int flags) {
-    (void)receiver;
     auto* group = static_cast<OpaqueJSContextGroup*>(JS_GetRuntimeOpaque(JS_GetRuntime(qctx)));
     if (!group || group->shuttingDown) return 0;
     CallbackObjectData* data = group->FindCallbackDataByPtr(JS_VALUE_GET_PTR(obj));
     if (!data || !data->ctx || !data->handle) return 0;
     OpaqueJSContext* ctx = data->ctx;
     OpaqueJSValue* targetHandle = data->handle;
+    if (!JS_IsObject(receiver) || JS_VALUE_GET_PTR(receiver) != JS_VALUE_GET_PTR(targetHandle->qval)) {
+        return SetWithAlteredReceiver(qctx, data, obj, prop, value, receiver);
+    }
 
     JSValue atomVal = JS_AtomToValue(qctx, prop);
     const bool isSymbol = JS_IsSymbol(atomVal);
     JS_FreeValue(qctx, atomVal);
 
-    if (!isSymbol && data->jsClass) {
+    if (!isSymbol && ObjectClass(data)) {
         const std::string propUtf8 = AtomToUtf8(qctx, prop);
         JSStringRef propNameRef = nullptr;
         auto getPropNameRef = [&]() -> JSStringRef {
@@ -345,7 +519,7 @@ int CallbackExoticSetProperty(JSContext* qctx, JSValueConst obj, JSAtom prop, JS
         pinScope.Pin(targetHandle);
         pinScope.Pin(valHandle);
 
-        for (OpaqueJSClass* cls = data->jsClass; cls; cls = cls->parentClass) {
+        for (OpaqueJSClass* cls = ObjectClass(data); cls; cls = cls->parentClass) {
             if (cls->setProperty) {
                 JSValueRef exc = nullptr;
                 const bool handled = cls->setProperty(ctx, targetHandle, getPropNameRef(), valHandle, &exc);
@@ -433,12 +607,7 @@ int CallbackExoticSetProperty(JSContext* qctx, JSValueConst obj, JSAtom prop, JS
                     JS_FreeValue(qctx, protoDesc.value);
                     JS_FreeValue(qctx, curProto);
                     if (JS_IsUndefined(setter)) {
-                        JS_FreeValue(qctx, setter);
-                        if (flags & JS_PROP_THROW) {
-                            JS_ThrowTypeError(qctx, "Cannot set property which has only a getter");
-                            return -1;
-                        }
-                        return 0;
+                        return RefuseSetAsTheEngineDoes(qctx, prop, value, flags, SetRefusal::NoSetter);
                     }
                     JSValueConst arg = value;
                     JSValue res = JS_Call(qctx, setter, targetHandle->qval, 1, &arg);
@@ -452,13 +621,8 @@ int CallbackExoticSetProperty(JSContext* qctx, JSValueConst obj, JSAtom prop, JS
                 JS_FreeValue(qctx, protoDesc.setter);
                 JS_FreeValue(qctx, protoDesc.value);
                 JS_FreeValue(qctx, curProto);
-                if (!writable) {
-                    if (flags & JS_PROP_THROW) {
-                        JS_ThrowTypeError(qctx, "Cannot assign to read only property");
-                        return -1;
-                    }
-                    return 0;
-                }
+                curProto = JS_UNDEFINED;
+                if (!writable) return RefuseSetAsTheEngineDoes(qctx, prop, value, flags, SetRefusal::ReadOnly);
                 break;
             }
             JSValue nextProto = JS_GetPrototype(qctx, curProto);
@@ -466,6 +630,7 @@ int CallbackExoticSetProperty(JSContext* qctx, JSValueConst obj, JSAtom prop, JS
             curProto = nextProto;
         }
         JS_FreeValue(qctx, curProto);
+        if (JS_IsExtensible(qctx, obj) == 0) return RefuseSetAsTheEngineDoes(qctx, prop, value, flags, SetRefusal::NotExtensible);
         return JS_SetPropertyValue(qctx, data->propStore, JS_AtomToValue(qctx, prop), JS_DupValue(qctx, value), flags);
     }
     return 0;
@@ -483,7 +648,7 @@ int CallbackExoticDeleteProperty(JSContext* qctx, JSValueConst obj, JSAtom prop)
     const bool isSymbol = JS_IsSymbol(atomVal);
     JS_FreeValue(qctx, atomVal);
 
-    if (!isSymbol && data->jsClass) {
+    if (!isSymbol && ObjectClass(data)) {
         const std::string propUtf8 = AtomToUtf8(qctx, prop);
         JSStringRef propNameRef = nullptr;
         auto getPropNameRef = [&]() -> JSStringRef {
@@ -495,7 +660,7 @@ int CallbackExoticDeleteProperty(JSContext* qctx, JSValueConst obj, JSAtom prop)
         CallbackPinScope pinScope(group);
         pinScope.Pin(targetHandle);
 
-        for (OpaqueJSClass* cls = data->jsClass; cls; cls = cls->parentClass) {
+        for (OpaqueJSClass* cls = ObjectClass(data); cls; cls = cls->parentClass) {
             if (cls->deleteProperty) {
                 JSValueRef exc = nullptr;
                 const bool deleted = cls->deleteProperty(ctx, targetHandle, getPropNameRef(), &exc);
@@ -532,6 +697,17 @@ int CallbackExoticDefineOwnProperty(JSContext* qctx, JSValueConst thisObj, JSAto
     if (!group || group->shuttingDown) return -1;
     CallbackObjectData* data = group->FindCallbackDataByPtr(JS_VALUE_GET_PTR(thisObj));
     if (!data || JS_IsUndefined(data->propStore)) return -1;
+    if (JS_IsExtensible(qctx, thisObj) == 0) {
+        const int present = JS_GetOwnProperty(qctx, nullptr, thisObj, prop);
+        if (present < 0) return -1;
+        if (present == 0) {
+            JSValue model = JS_NewObjectProto(qctx, JS_NULL);
+            JS_PreventExtensions(qctx, model);
+            const int result = JS_DefineProperty(qctx, model, prop, val, getter, setter, flags);
+            JS_FreeValue(qctx, model);
+            return result;
+        }
+    }
     return JS_DefineProperty(qctx, data->propStore, prop, val, getter, setter, flags);
 }
 
@@ -550,7 +726,7 @@ int CallbackExoticGetOwnPropertyNames(JSContext* qctx, JSPropertyEnum** ptab, st
     pinScope.Pin(targetHandle);
 
     data->dynamicEnumeratedNames.clear();
-    for (OpaqueJSClass* cls = data->jsClass; cls; cls = cls->parentClass) {
+    for (OpaqueJSClass* cls = ObjectClass(data); cls; cls = cls->parentClass) {
         if (cls->getPropertyNames) {
             cls->getPropertyNames(ctx, targetHandle, &acc);
         }
@@ -631,17 +807,21 @@ void CallbackClassFinalizer(JSRuntime* rt, JSValueConst val) {
     if (!data->isGlobalInterceptor) {
         RunClassFinalize(data);
     }
-    if (!JS_IsUndefined(data->propStore)) {
-        JS_FreeValueRT(rt, data->propStore);
-        data->propStore = JS_UNDEFINED;
-    }
-    for (auto& [k, slot] : data->privateProperties) {
-        if (!JS_IsUndefined(slot.strongVal)) {
-            JS_FreeValueRT(rt, slot.strongVal);
-            slot.strongVal = JS_UNDEFINED;
+    CallbackObjectData* owned[2] = {data, data->isGlobalInterceptor ? group->FindCallbackData(handle) : nullptr};
+    for (CallbackObjectData* holder : owned) {
+        if (!holder) continue;
+        if (!JS_IsUndefined(holder->propStore)) {
+            JS_FreeValueRT(rt, holder->propStore);
+            holder->propStore = JS_UNDEFINED;
         }
+        for (auto& [k, slot] : holder->privateProperties) {
+            if (!JS_IsUndefined(slot.strongVal)) {
+                JS_FreeValueRT(rt, slot.strongVal);
+                slot.strongVal = JS_UNDEFINED;
+            }
+        }
+        holder->privateProperties.clear();
     }
-    data->privateProperties.clear();
     group->callbackDataByPtr.erase(ptr);
     if (!data->isGlobalInterceptor) {
         group->NotifyObjectFinalized(ptr, handle);
@@ -677,6 +857,30 @@ void CallbackClassGcMark(JSRuntime* rt, JSValueConst val, JS_MarkFunc* markFunc)
     }
 }
 
+bool IsGlobalObjectOfTheGroup(const OpaqueJSContextGroup* group, JSValueConst object) {
+    for (const OpaqueJSContext* ctx : group->contexts) {
+        if (ctx->globalObject && JS_VALUE_GET_PTR(ctx->globalObject->qval) == JS_VALUE_GET_PTR(object)) return true;
+    }
+    return false;
+}
+
+bool AdoptDerivedPrototype(JSContext* qctx, const OpaqueJSContextGroup* group, JSValueConst constructor, JSValueConst made, JSValueConst derivedPrototype) {
+    JSValue constructorPrototype = JS_GetPropertyStr(qctx, constructor, "prototype");
+    if (JS_IsException(constructorPrototype)) return false;
+    bool samePrototype = false;
+    if (!JS_IsProxy(made)) {
+        JSValue current = JS_GetPrototype(qctx, made);
+        samePrototype = !JS_IsException(current) && JS_IsStrictEqual(qctx, current, constructorPrototype);
+        JS_FreeValue(qctx, current);
+    }
+    JS_FreeValue(qctx, constructorPrototype);
+    if (!samePrototype || IsGlobalObjectOfTheGroup(group, made)) return true;
+    if (JS_SetPrototype(qctx, made, derivedPrototype) < 0) {
+        JS_FreeValue(qctx, JS_GetException(qctx));
+    }
+    return true;
+}
+
 JSValue CallbackClassCall(JSContext* qctx, JSValueConst funcObj, JSValueConst thisVal, int argc, JSValueConst* argv, int flags) {
     auto* group = static_cast<OpaqueJSContextGroup*>(JS_GetRuntimeOpaque(JS_GetRuntime(qctx)));
     if (!group || group->shuttingDown) return JS_UNDEFINED;
@@ -697,13 +901,25 @@ JSValue CallbackClassCall(JSContext* qctx, JSValueConst funcObj, JSValueConst th
     if (flags & JS_CALL_FLAG_CONSTRUCTOR) {
         if (data->isDirectConstructor) {
             if (data->directConstructorCallback) {
+                const bool derived = JS_IsObject(thisVal) && JS_VALUE_GET_PTR(thisVal) != JS_VALUE_GET_PTR(funcObj);
+                JSValue derivedPrototype = JS_UNDEFINED;
+                if (derived) {
+                    derivedPrototype = JS_GetPropertyStr(qctx, thisVal, "prototype");
+                    if (JS_IsException(derivedPrototype)) return JS_EXCEPTION;
+                }
                 JSValueRef exc = nullptr;
                 JSObjectRef res = data->directConstructorCallback(ctx, funcHandle, args.size(), args.empty() ? nullptr : args.data(), &exc);
                 if (exc) {
+                    JS_FreeValue(qctx, derivedPrototype);
                     return JS_Throw(qctx, JS_DupValue(qctx, exc->qval));
                 }
-                if (!res || !res->alive) return JS_UNDEFINED;
-                return JS_DupValue(qctx, res->qval);
+                if (!res || !res->alive) {
+                    JS_FreeValue(qctx, derivedPrototype);
+                    return res ? JS_UNDEFINED : JS_ThrowTypeError(qctx, "Type error");
+                }
+                const bool adopted = !derived || AdoptDerivedPrototype(qctx, group, funcObj, res->qval, derivedPrototype);
+                JS_FreeValue(qctx, derivedPrototype);
+                return adopted ? JS_DupValue(qctx, res->qval) : JS_EXCEPTION;
             }
             OpaqueJSValue* instance = MakeCallbackObject(ctx, data->jsClass, nullptr);
             if (!instance || !instance->alive) return JS_UNDEFINED;
@@ -737,14 +953,15 @@ JSValue CallbackClassCall(JSContext* qctx, JSValueConst funcObj, JSValueConst th
         return JS_DupValue(qctx, res->qval);
     }
 
-    for (OpaqueJSClass* cls = data->jsClass; cls; cls = cls->parentClass) {
+    for (OpaqueJSClass* cls = ObjectClass(data); cls; cls = cls->parentClass) {
         if (cls->callAsFunction) {
             JSValueRef exc = nullptr;
             JSValueRef res = cls->callAsFunction(ctx, funcHandle, thisObj, args.size(), args.empty() ? nullptr : args.data(), &exc);
             if (exc) {
                 return JS_Throw(qctx, JS_DupValue(qctx, exc->qval));
             }
-            if (!res || !res->alive) return JS_UNDEFINED;
+            if (!res) return JS_NULL;
+            if (!res->alive) return JS_UNDEFINED;
             return JS_DupValue(qctx, res->qval);
         }
     }
@@ -826,6 +1043,96 @@ bool ToQuickJsTypedArrayEnum(JSTypedArrayType type, JSTypedArrayEnum* outEnum, s
     }
 }
 
+JSValue CallIntrinsicGetter(OpaqueJSContextGroup* group, JSContext* qctx, JSValueConst receiver, const char* constructorName, bool onParentPrototype,
+    const char* property) {
+    JSContext* uctx = group->utilityCtx;
+    JSValue global = JS_GetGlobalObject(uctx);
+    JSValue constructor = JS_GetPropertyStr(uctx, global, constructorName);
+    JSValue prototype = JS_GetPropertyStr(uctx, constructor, "prototype");
+    if (onParentPrototype) {
+        JSValue parent = JS_GetPrototype(uctx, prototype);
+        JS_FreeValue(uctx, prototype);
+        prototype = parent;
+    }
+    JSAtom atom = JS_NewAtom(uctx, property);
+    JSPropertyDescriptor desc{};
+    JSValue result = JS_EXCEPTION;
+    const int found = JS_GetOwnProperty(uctx, &desc, prototype, atom);
+    if (found > 0) {
+        result = JS_Call(qctx, desc.getter, receiver, 0, nullptr);
+        JS_FreeValue(uctx, desc.value);
+        JS_FreeValue(uctx, desc.getter);
+        JS_FreeValue(uctx, desc.setter);
+    } else if (found == 0) {
+        result = JS_ThrowTypeError(qctx, "intrinsic accessor not found");
+    }
+    JS_FreeAtom(uctx, atom);
+    JS_FreeValue(uctx, prototype);
+    JS_FreeValue(uctx, constructor);
+    JS_FreeValue(uctx, global);
+    return result;
+}
+
+void DropPendingException(JSContext* qctx) {
+    JS_FreeValue(qctx, JS_GetException(qctx));
+}
+
+std::size_t TakeSizeOrZero(JSContext* qctx, JSValue value) {
+    if (JS_IsException(value)) {
+        DropPendingException(qctx);
+        return 0;
+    }
+    double number = 0.0;
+    if (JS_ToFloat64(qctx, &number, value) < 0) {
+        DropPendingException(qctx);
+        number = 0.0;
+    }
+    JS_FreeValue(qctx, value);
+    return number > 0.0 ? static_cast<std::size_t>(number) : 0;
+}
+
+bool IsBufferView(JSValueConst value) {
+    return JS_GetTypedArrayType(value) >= 0 || JS_IsDataView(value);
+}
+
+JSContext* QuickJsContextOf(JSContextRef ctx, JSObjectRef object) {
+    if (ctx) return ctx->qctx;
+    OpaqueJSContext* owner = object->ctx ? object->ctx : object->group->DefaultContext();
+    return owner ? owner->qctx : object->group->utilityCtx;
+}
+
+struct BufferViewMetrics {
+    std::size_t byteOffset = 0;
+    std::size_t byteLength = 0;
+    std::size_t length = 0;
+};
+
+BufferViewMetrics ReadBufferViewMetrics(JSContextRef ctx, JSObjectRef object) {
+    BufferViewMetrics metrics;
+    if (!object || !object->alive || !object->group || !IsBufferView(object->qval)) return metrics;
+    JSContext* qctx = QuickJsContextOf(ctx, object);
+    if (JS_IsDataView(object->qval)) {
+        metrics.byteLength = TakeSizeOrZero(qctx, CallIntrinsicGetter(object->group, qctx, object->qval, "DataView", false, "byteLength"));
+        metrics.byteOffset = TakeSizeOrZero(qctx, CallIntrinsicGetter(object->group, qctx, object->qval, "DataView", false, "byteOffset"));
+        metrics.length = metrics.byteLength;
+        return metrics;
+    }
+    std::size_t bytesPerElement = 0;
+    JSValue buffer = JS_GetTypedArrayBuffer(qctx, object->qval, &metrics.byteOffset, &metrics.byteLength, &bytesPerElement);
+    if (JS_IsException(buffer)) {
+        DropPendingException(qctx);
+        return BufferViewMetrics{};
+    }
+    JS_FreeValue(qctx, buffer);
+    metrics.length = bytesPerElement > 0 ? metrics.byteLength / bytesPerElement : 0;
+    return metrics;
+}
+
+JSValue BufferOfView(OpaqueJSContextGroup* group, JSContext* qctx, JSValueConst view) {
+    if (JS_IsDataView(view)) return CallIntrinsicGetter(group, qctx, view, "DataView", false, "buffer");
+    return CallIntrinsicGetter(group, qctx, view, "Uint8Array", true, "buffer");
+}
+
 }  // namespace
 
 void OpaqueJSClass::DestroyInPlace() {
@@ -845,8 +1152,11 @@ void OpaqueJSClass::DestroyInPlace() {
         parentClass = nullptr;
     }
     if (prototypeClass) {
-        prototypeClass->DestroyInPlace();
-        prototypeClass.reset();
+        OpaqueJSClass* released = prototypeClass.release();
+        if (released->refCount.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+            released->DestroyInPlace();
+            delete released;
+        }
     }
 }
 
@@ -930,8 +1240,8 @@ void RunClassInitialize(OpaqueJSContext* ctx, OpaqueJSValue* objHandle, OpaqueJS
 void RunClassFinalize(CallbackObjectData* data) {
     if (!data || data->finalized) return;
     data->finalized = true;
-    if (data->jsClass && data->handle) {
-        for (OpaqueJSClass* cls = data->jsClass; cls; cls = cls->parentClass) {
+    if (ObjectClass(data) && data->handle) {
+        for (OpaqueJSClass* cls = ObjectClass(data); cls; cls = cls->parentClass) {
             if (cls->finalize) {
                 cls->finalize(data->handle);
             }
@@ -948,9 +1258,7 @@ void RunClassFinalize(CallbackObjectData* data) {
 
 OpaqueJSValue* GetOrCreateClassPrototype(OpaqueJSContext* ctx, OpaqueJSClass* jsClass) {
     if (!ctx || !jsClass) return nullptr;
-    if (jsClass->attributes & kJSClassAttributeNoAutomaticPrototype) {
-        return jsClass->parentClass ? GetOrCreateClassPrototype(ctx, jsClass->parentClass) : nullptr;
-    }
+    if (!jsClass->prototypeClass) return nullptr;
     auto it = ctx->classPrototypes.find(jsClass);
     if (it != ctx->classPrototypes.end() && it->second && it->second->alive) {
         return it->second;
@@ -1017,8 +1325,14 @@ OpaqueJSValue* MakeCallbackObject(OpaqueJSContext* ctx, OpaqueJSClass* jsClass, 
         JS_SetPrototype(ctx->qctx, handle->qval, proto->qval);
     }
 
+    if (jsClass->HasConvertToType()) DefineToPrimitive(ctx, cbData->propStore, false);
     RunClassInitialize(ctx, handle, jsClass);
     return handle;
+}
+
+void DefineToPrimitive(OpaqueJSContext* ctx, JSValueConst target, bool forGlobalObject) {
+    JSValue function = JS_NewCFunctionMagic(ctx->qctx, &CallbackToPrimitive, "[Symbol.toPrimitive]", 1, JS_CFUNC_generic_magic, forGlobalObject ? 1 : 0);
+    JS_DefinePropertyValue(ctx->qctx, target, ctx->group->toPrimitiveAtom, function, JS_PROP_CONFIGURABLE | JS_PROP_WRITABLE);
 }
 
 bool IsObjectCallable(const OpaqueJSContext* ctx, OpaqueJSValue* object) {
@@ -1031,58 +1345,119 @@ bool IsObjectCallable(const OpaqueJSContext* ctx, OpaqueJSValue* object) {
     return JS_IsFunction(ctx->qctx, object->qval);
 }
 
+namespace {
+
+bool Compiles(JSContext* qctx, const std::string& code) {
+    JSEvalOptions options{};
+    options.version = JS_EVAL_OPTIONS_VERSION;
+    options.eval_flags = JS_EVAL_TYPE_GLOBAL | JS_EVAL_FLAG_COMPILE_ONLY;
+    options.filename = "";
+    options.line_num = 1;
+    JSValue compiled = JS_Eval2(qctx, code.c_str(), code.size(), &options);
+    if (JS_IsException(compiled)) {
+        JS_FreeValue(qctx, JS_GetException(qctx));
+        return false;
+    }
+    JS_FreeValue(qctx, compiled);
+    return true;
+}
+
+const char* SingleFunctionError(JSContext* qctx, const std::string& name, const std::string& parameters, const std::string& body) {
+    const std::string head = "(function " + name + "(";
+    if (!Compiles(qctx, head + parameters + ") {\n" + body + "\n})")) return nullptr;
+    if (!Compiles(qctx, head + parameters + "\n) {})") || !Compiles(qctx, head + ") {\n" + body + "\n})")) {
+        return "Parameters should match arguments offered as parameters in Function constructor.";
+    }
+    std::string probe = "scopeProbe";
+    while ((name + parameters + body).find(probe) != std::string::npos) probe += "0";
+    const std::string tail = ") {\n" + body + "\n;let " + probe + ";\n})";
+    const bool nameIsOneBinding = Compiles(qctx, "var " + name + ";");
+    const bool endsInAFunctionBody = Compiles(qctx, head + parameters + tail);
+    const bool endsInAnotherFunction = Compiles(qctx, head + probe + (parameters.empty() ? "" : ", ") + parameters + tail);
+    return nameIsOneBinding && endsInAFunctionBody && !endsInAnotherFunction ? nullptr : "Parser error";
+}
+
+}  // namespace
+
 }  // namespace NKWebKit
 
 extern "C" {
 using namespace NKWebKit;
 
 JSClassRef APS5_VABI JSClassCreate(const JSClassDefinition* definition) {
-    if (!definition || definition->version != 0) return nullptr;
-    auto* cls = new OpaqueJSClass();
-    cls->attributes = definition->attributes;
-    if (definition->className) {
-        cls->className = definition->className;
+    if (!definition) return nullptr;
+    JSClassDefinition def{};
+    CopyInGuest(&def, definition, sizeof(def), __func__);
+    std::unique_ptr<OpaqueJSClass, ScopedJSClassDeleter> cls(new OpaqueJSClass());
+    cls->attributes = def.attributes;
+    if (def.className) {
+        cls->className = CopyGuestCString(def.className, __func__);
     }
-    if (definition->parentClass) {
-        definition->parentClass->refCount.fetch_add(1, std::memory_order_relaxed);
-        cls->parentClass = definition->parentClass;
-    }
-    if (definition->staticValues) {
-        for (const JSStaticValue* sv = definition->staticValues; sv->name != nullptr; ++sv) {
+    if (def.staticValues) {
+        for (const JSStaticValue* cursor = def.staticValues;; ++cursor) {
+            JSStaticValue sv{};
+            CopyInGuest(&sv, cursor, sizeof(sv), __func__);
+            if (sv.name == nullptr) break;
             StaticValueEntry entry;
-            entry.name = sv->name;
-            entry.getProperty = sv->getProperty;
-            entry.setProperty = sv->setProperty;
-            entry.attributes = sv->attributes;
+            entry.name = CopyGuestCString(sv.name, __func__);
+            entry.getProperty = sv.getProperty;
+            entry.setProperty = sv.setProperty;
+            entry.attributes = sv.attributes;
             entry.propertyNameRef = Utf8ToJsString(entry.name);
-            cls->staticValues.push_back(std::move(entry));
+            auto existingValue = std::find_if(cls->staticValues.begin(), cls->staticValues.end(), [&entry](const StaticValueEntry& other) { return other.name == entry.name; });
+            if (existingValue == cls->staticValues.end()) {
+                cls->staticValues.push_back(std::move(entry));
+            } else {
+                JSStringRelease_nid_postfix(existingValue->propertyNameRef);
+                *existingValue = std::move(entry);
+            }
         }
     }
-    if (definition->staticFunctions) {
-        for (const JSStaticFunction* sf = definition->staticFunctions; sf->name != nullptr; ++sf) {
+    std::vector<StaticFunctionEntry> functions;
+    if (def.staticFunctions) {
+        for (const JSStaticFunction* cursor = def.staticFunctions;; ++cursor) {
+            JSStaticFunction sf{};
+            CopyInGuest(&sf, cursor, sizeof(sf), __func__);
+            if (sf.name == nullptr) break;
             StaticFunctionEntry entry;
-            entry.name = sf->name;
-            entry.callAsFunction = sf->callAsFunction;
-            entry.attributes = sf->attributes;
-            cls->staticFunctions.push_back(std::move(entry));
+            entry.name = CopyGuestCString(sf.name, __func__);
+            entry.callAsFunction = sf.callAsFunction;
+            entry.attributes = sf.attributes;
+            auto existingFunction = std::find_if(functions.begin(), functions.end(), [&entry](const StaticFunctionEntry& other) { return other.name == entry.name; });
+            if (existingFunction == functions.end()) {
+                functions.push_back(std::move(entry));
+            } else {
+                *existingFunction = std::move(entry);
+            }
         }
+    }
+    if (def.parentClass) {
+        RequireReadableGuestBytes(def.parentClass, sizeof(OpaqueJSClass), __func__);
+        const GuestArena::HostWrite parentWrite(def.parentClass, sizeof(OpaqueJSClass));
+        if (!parentWrite.Open() || !GuestWritable_nid_no_patch(def.parentClass, sizeof(OpaqueJSClass)))
+            NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+        def.parentClass->refCount.fetch_add(1, std::memory_order_relaxed);
+        cls->parentClass = def.parentClass;
+    }
+    if (cls->attributes & kJSClassAttributeNoAutomaticPrototype) {
+        cls->staticFunctions = std::move(functions);
+    } else {
         auto protoCls = std::make_unique<OpaqueJSClass>();
-        protoCls->className = cls->className;
-        protoCls->staticFunctions = cls->staticFunctions;
+        protoCls->staticFunctions = std::move(functions);
         cls->prototypeClass = std::move(protoCls);
     }
-    cls->initialize = definition->initialize;
-    cls->finalize = definition->finalize;
-    cls->hasProperty = definition->hasProperty;
-    cls->getProperty = definition->getProperty;
-    cls->setProperty = definition->setProperty;
-    cls->deleteProperty = definition->deleteProperty;
-    cls->getPropertyNames = definition->getPropertyNames;
-    cls->callAsFunction = definition->callAsFunction;
-    cls->callAsConstructor = definition->callAsConstructor;
-    cls->hasInstance = definition->hasInstance;
-    cls->convertToType = definition->convertToType;
-    return cls;
+    cls->initialize = def.initialize;
+    cls->finalize = def.finalize;
+    cls->hasProperty = def.hasProperty;
+    cls->getProperty = def.getProperty;
+    cls->setProperty = def.setProperty;
+    cls->deleteProperty = def.deleteProperty;
+    cls->getPropertyNames = def.getPropertyNames;
+    cls->callAsFunction = def.callAsFunction;
+    cls->callAsConstructor = def.callAsConstructor;
+    cls->hasInstance = def.hasInstance;
+    cls->convertToType = def.convertToType;
+    return cls.release();
 }
 
 JSClassRef APS5_VABI JSClassRetain(JSClassRef jsClass) {
@@ -1100,13 +1475,11 @@ void APS5_VABI JSClassRelease(JSClassRef jsClass) {
 }
 
 void APS5_VABI _ZN13OpaqueJSClassD1Ev(OpaqueJSClass* self) {
-    if (!self) return;
-    self->DestroyInPlace();
+    DestroyJSClass(self, __func__);
 }
 
 void APS5_VABI _ZN13OpaqueJSClassD2Ev(OpaqueJSClass* self) {
-    if (!self) return;
-    self->DestroyInPlace();
+    DestroyJSClass(self, __func__);
 }
 
 JSObjectRef APS5_VABI JSObjectMake(JSContextRef ctx, JSClassRef jsClass, void* data) {
@@ -1134,7 +1507,7 @@ JSObjectRef APS5_VABI JSObjectMakeFunctionWithCallback(JSContextRef ctx, JSStrin
     JS_SetOpaque(handle->qval, cbData);
     mutCtx->group->callbackDataByPtr[ptr] = cbData;
 
-    const std::string fnName = name ? JsStringToUtf8(name) : std::string();
+    const std::string fnName = name ? JsStringToUtf8(name) : std::string("anonymous");
     JS_DefinePropertyValueStr(mutCtx->qctx, cbData->propStore, "name", JS_NewString(mutCtx->qctx, fnName.c_str()), JS_PROP_CONFIGURABLE);
     JS_DefinePropertyValueStr(mutCtx->qctx, cbData->propStore, "length", JS_NewInt32(mutCtx->qctx, 0), JS_PROP_CONFIGURABLE);
     return handle;
@@ -1166,8 +1539,7 @@ JSObjectRef APS5_VABI JSObjectMakeConstructor(JSContextRef ctx, JSClassRef jsCla
     mutCtx->group->callbackDataByPtr[ptr] = cbData;
 
     OpaqueJSValue* classProto = jsClass ? GetOrCreateClassPrototype(mutCtx, jsClass) : nullptr;
-    JSValue ctorProto = (classProto && classProto->alive) ? JS_NewObjectProto(mutCtx->qctx, classProto->qval) : JS_NewObject(mutCtx->qctx);
-    JS_DefinePropertyValueStr(mutCtx->qctx, ctorProto, "constructor", JS_DupValue(mutCtx->qctx, handle->qval), JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE);
+    JSValue ctorProto = (classProto && classProto->alive) ? JS_DupValue(mutCtx->qctx, classProto->qval) : JS_GetClassProto(mutCtx->qctx, mutCtx->group->callbackObjectClassId);
     JS_DefinePropertyValueStr(mutCtx->qctx, cbData->propStore, "prototype", ctorProto, 0);
     return handle;
 }
@@ -1178,16 +1550,30 @@ JSObjectRef APS5_VABI JSObjectMakeFunction(JSContextRef ctx, JSStringRef name, u
     auto* mutCtx = const_cast<OpaqueJSContext*>(ctx);
 
     const std::string fnName = (name && !name->nullString) ? JsStringToUtf8(name) : "anonymous";
-    std::ostringstream src;
-    src << "(function " << fnName << "(";
-    for (unsigned i = 0; i < parameterCount; ++i) {
-        if (!parameterNames[i]) return nullptr;
-        if (i > 0) src << ", ";
-        src << JsStringToUtf8(parameterNames[i]);
+    std::string parameters;
+    if (parameterCount > 0) {
+        const std::size_t count = static_cast<std::size_t>(parameterCount);
+        if (count > std::numeric_limits<std::size_t>::max() / sizeof(JSStringRef))
+            NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+        const std::size_t bytes = count * sizeof(JSStringRef);
+        RequireReadableGuestBytes(parameterNames, bytes, __func__);
+        std::vector<JSStringRef> names(count);
+        if (!GuestCopyIn_nid_no_patch(names.data(), parameterNames, bytes))
+            NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+        for (std::size_t i = 0; i < count; ++i) {
+            if (!names[i]) return nullptr;
+            if (i > 0) parameters += ", ";
+            parameters += JsStringToUtf8(names[i]);
+        }
     }
-    src << ") {\n" << JsStringToUtf8(body) << "\n})";
+    const std::string bodyText = JsStringToUtf8(body);
+    if (const char* message = SingleFunctionError(mutCtx->qctx, fnName, parameters, bodyText)) {
+        JS_ThrowSyntaxError(mutCtx->qctx, "%s", message);
+        CaptureGuestException(mutCtx, exception, __func__);
+        return nullptr;
+    }
 
-    const std::string code = src.str();
+    const std::string code = "(function " + fnName + "(" + parameters + ") {\n" + bodyText + "\n})";
     const std::string url = sourceURL ? JsStringToUtf8(sourceURL) : std::string();
     const int clampedLine = startingLineNumber <= 0 ? 1 : startingLineNumber;
 
@@ -1199,7 +1585,7 @@ JSObjectRef APS5_VABI JSObjectMakeFunction(JSContextRef ctx, JSStringRef name, u
 
     JSValue fnVal = JS_Eval2(mutCtx->qctx, code.c_str(), code.size(), &options);
     if (JS_IsException(fnVal)) {
-        CapturePendingException(mutCtx, exception);
+        CaptureGuestException(mutCtx, exception, __func__);
         return nullptr;
     }
     return mutCtx->group->ToHandle(mutCtx, fnVal);
@@ -1208,16 +1594,17 @@ JSObjectRef APS5_VABI JSObjectMakeFunction(JSContextRef ctx, JSStringRef name, u
 JSObjectRef APS5_VABI JSObjectMakeArray(JSContextRef ctx, std::size_t argumentCount, const JSValueRef arguments[], JSValueRef* exception) {
     if (!ctx) return nullptr;
     auto* mutCtx = const_cast<OpaqueJSContext*>(ctx);
+    std::vector<JSValueConst> args = CopyGuestArguments(arguments, argumentCount, __func__);
     JSValue arr = JS_NewArray(mutCtx->qctx);
     if (JS_IsException(arr)) {
-        CapturePendingException(mutCtx, exception);
+        CaptureGuestException(mutCtx, exception, __func__);
         return nullptr;
     }
     for (std::size_t i = 0; i < argumentCount; ++i) {
-        JSValue elem = (arguments && arguments[i] && arguments[i]->alive) ? JS_DupValue(mutCtx->qctx, arguments[i]->qval) : JS_UNDEFINED;
+        JSValue elem = JS_DupValue(mutCtx->qctx, args[i]);
         if (JS_DefinePropertyValueUint32(mutCtx->qctx, arr, static_cast<std::uint32_t>(i), elem, JS_PROP_C_W_E) < 0) {
             JS_FreeValue(mutCtx->qctx, arr);
-            CapturePendingException(mutCtx, exception);
+            CaptureGuestException(mutCtx, exception, __func__);
             return nullptr;
         }
     }
@@ -1227,15 +1614,11 @@ JSObjectRef APS5_VABI JSObjectMakeArray(JSContextRef ctx, std::size_t argumentCo
 JSObjectRef APS5_VABI JSObjectMakeDate(JSContextRef ctx, std::size_t argumentCount, const JSValueRef arguments[], JSValueRef* exception) {
     if (!ctx) return nullptr;
     auto* mutCtx = const_cast<OpaqueJSContext*>(ctx);
-    JSValue dateCtor = JS_GetPropertyStr(mutCtx->qctx, mutCtx->globalObject->qval, "Date");
-    std::vector<JSValueConst> args(argumentCount);
-    for (std::size_t i = 0; i < argumentCount; ++i) {
-        args[i] = (arguments && arguments[i] && arguments[i]->alive) ? arguments[i]->qval : JS_UNDEFINED;
-    }
-    JSValue dateObj = JS_CallConstructor(mutCtx->qctx, dateCtor, static_cast<int>(argumentCount), args.empty() ? nullptr : args.data());
-    JS_FreeValue(mutCtx->qctx, dateCtor);
+    std::vector<JSValueConst> args = CopyGuestArguments(arguments, argumentCount, __func__);
+    VmEntryScope vmScope(mutCtx->group);
+    JSValue dateObj = JS_CallConstructor(mutCtx->qctx, mutCtx->dateConstructor, static_cast<int>(argumentCount), args.empty() ? nullptr : args.data());
     if (JS_IsException(dateObj)) {
-        CapturePendingException(mutCtx, exception);
+        CaptureGuestException(mutCtx, exception, __func__);
         return nullptr;
     }
     return mutCtx->group->ToHandle(mutCtx, dateObj);
@@ -1244,15 +1627,11 @@ JSObjectRef APS5_VABI JSObjectMakeDate(JSContextRef ctx, std::size_t argumentCou
 JSObjectRef APS5_VABI JSObjectMakeError(JSContextRef ctx, std::size_t argumentCount, const JSValueRef arguments[], JSValueRef* exception) {
     if (!ctx) return nullptr;
     auto* mutCtx = const_cast<OpaqueJSContext*>(ctx);
-    JSValue errCtor = JS_GetPropertyStr(mutCtx->qctx, mutCtx->globalObject->qval, "Error");
-    std::vector<JSValueConst> args(argumentCount);
-    for (std::size_t i = 0; i < argumentCount; ++i) {
-        args[i] = (arguments && arguments[i] && arguments[i]->alive) ? arguments[i]->qval : JS_UNDEFINED;
-    }
-    JSValue errObj = JS_CallConstructor(mutCtx->qctx, errCtor, static_cast<int>(argumentCount), args.empty() ? nullptr : args.data());
-    JS_FreeValue(mutCtx->qctx, errCtor);
+    std::vector<JSValueConst> args = CopyGuestArguments(arguments, argumentCount, __func__);
+    VmEntryScope vmScope(mutCtx->group);
+    JSValue errObj = JS_CallConstructor(mutCtx->qctx, mutCtx->errorConstructor, static_cast<int>(argumentCount), args.empty() ? nullptr : args.data());
     if (JS_IsException(errObj)) {
-        CapturePendingException(mutCtx, exception);
+        CaptureGuestException(mutCtx, exception, __func__);
         return nullptr;
     }
     return mutCtx->group->ToHandle(mutCtx, errObj);
@@ -1261,15 +1640,11 @@ JSObjectRef APS5_VABI JSObjectMakeError(JSContextRef ctx, std::size_t argumentCo
 JSObjectRef APS5_VABI JSObjectMakeRegExp(JSContextRef ctx, std::size_t argumentCount, const JSValueRef arguments[], JSValueRef* exception) {
     if (!ctx) return nullptr;
     auto* mutCtx = const_cast<OpaqueJSContext*>(ctx);
-    JSValue regExpCtor = JS_GetPropertyStr(mutCtx->qctx, mutCtx->globalObject->qval, "RegExp");
-    std::vector<JSValueConst> args(argumentCount);
-    for (std::size_t i = 0; i < argumentCount; ++i) {
-        args[i] = (arguments && arguments[i] && arguments[i]->alive) ? arguments[i]->qval : JS_UNDEFINED;
-    }
-    JSValue regExpObj = JS_CallConstructor(mutCtx->qctx, regExpCtor, static_cast<int>(argumentCount), args.empty() ? nullptr : args.data());
-    JS_FreeValue(mutCtx->qctx, regExpCtor);
+    std::vector<JSValueConst> args = CopyGuestArguments(arguments, argumentCount, __func__);
+    VmEntryScope vmScope(mutCtx->group);
+    JSValue regExpObj = JS_CallConstructor(mutCtx->qctx, mutCtx->regExpConstructor, static_cast<int>(argumentCount), args.empty() ? nullptr : args.data());
     if (JS_IsException(regExpObj)) {
-        CapturePendingException(mutCtx, exception);
+        CaptureGuestException(mutCtx, exception, __func__);
         return nullptr;
     }
     return mutCtx->group->ToHandle(mutCtx, regExpObj);
@@ -1277,22 +1652,36 @@ JSObjectRef APS5_VABI JSObjectMakeRegExp(JSContextRef ctx, std::size_t argumentC
 
 JSObjectRef APS5_VABI JSObjectMakeDeferredPromise(JSContextRef ctx, JSObjectRef* resolve, JSObjectRef* reject, JSValueRef* exception) {
     if (!ctx) return nullptr;
+    std::optional<GuestArena::HostWrite> resolveWrite;
+    std::optional<GuestArena::HostWrite> rejectWrite;
+    if (resolve) {
+        resolveWrite.emplace(resolve, sizeof(JSObjectRef));
+        if (!resolveWrite->Open() || !GuestWritable_nid_no_patch(resolve, sizeof(JSObjectRef)))
+            NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    }
+    if (reject) {
+        rejectWrite.emplace(reject, sizeof(JSObjectRef));
+        if (!rejectWrite->Open() || !GuestWritable_nid_no_patch(reject, sizeof(JSObjectRef)))
+            NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    }
     auto* mutCtx = const_cast<OpaqueJSContext*>(ctx);
     JSValue funcs[2] = {JS_UNDEFINED, JS_UNDEFINED};
     JSValue promise = JS_NewPromiseCapability(mutCtx->qctx, funcs);
     if (JS_IsException(promise)) {
-        CapturePendingException(mutCtx, exception);
+        CaptureGuestException(mutCtx, exception, __func__);
         return nullptr;
     }
-    if (resolve) {
-        *resolve = mutCtx->group->ToHandle(mutCtx, funcs[0]);
-    } else {
-        JS_FreeValue(mutCtx->qctx, funcs[0]);
+    JSObjectRef resolveHandle = resolve ? mutCtx->group->ToHandle(mutCtx, funcs[0]) : nullptr;
+    if (!resolve) JS_FreeValue(mutCtx->qctx, funcs[0]);
+    JSObjectRef rejectHandle = reject ? mutCtx->group->ToHandle(mutCtx, funcs[1]) : nullptr;
+    if (!reject) JS_FreeValue(mutCtx->qctx, funcs[1]);
+    if (resolve && !GuestCopyOut_nid_no_patch(resolve, &resolveHandle, sizeof(resolveHandle))) {
+        JS_FreeValue(mutCtx->qctx, promise);
+        NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
     }
-    if (reject) {
-        *reject = mutCtx->group->ToHandle(mutCtx, funcs[1]);
-    } else {
-        JS_FreeValue(mutCtx->qctx, funcs[1]);
+    if (reject && !GuestCopyOut_nid_no_patch(reject, &rejectHandle, sizeof(rejectHandle))) {
+        JS_FreeValue(mutCtx->qctx, promise);
+        NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
     }
     return mutCtx->group->ToHandle(mutCtx, promise);
 }
@@ -1300,6 +1689,7 @@ JSObjectRef APS5_VABI JSObjectMakeDeferredPromise(JSContextRef ctx, JSObjectRef*
 JSValueRef APS5_VABI JSObjectGetPrototype(JSContextRef ctx, JSObjectRef object) {
     if (!ctx || !object || !object->alive) return nullptr;
     auto* mutCtx = const_cast<OpaqueJSContext*>(ctx);
+    VmEntryScope vmScope(mutCtx->group);
     if (object == mutCtx->globalObject && !JS_IsUndefined(mutCtx->globalExoticInterceptor)) {
         JSValue proto = JS_GetPrototype(mutCtx->qctx, mutCtx->globalExoticInterceptor);
         return mutCtx->group->ToHandle(mutCtx, proto);
@@ -1313,11 +1703,14 @@ JSValueRef APS5_VABI JSObjectGetPrototype(JSContextRef ctx, JSObjectRef object) 
 }
 
 void APS5_VABI JSObjectSetPrototype(JSContextRef ctx, JSObjectRef object, JSValueRef value) {
-    if (!ctx || !object || !value || !object->alive || !value->alive) return;
+    if (!ctx || !object || !object->alive || (value && !value->alive)) return;
+    for (const OpaqueJSContext* context : ctx->group->contexts) {
+        if (context && context->globalObject == object) return;
+    }
     auto* mutCtx = const_cast<OpaqueJSContext*>(ctx);
-    JSValueConst protoVal = value->isObjectHandle ? value->qval : JS_NULL;
-    JSValue target = (object == mutCtx->globalObject && !JS_IsUndefined(mutCtx->globalExoticInterceptor)) ? mutCtx->globalExoticInterceptor : object->qval;
-    if (JS_SetPrototype(mutCtx->qctx, target, protoVal) < 0) {
+    VmEntryScope vmScope(mutCtx->group);
+    JSValueConst protoVal = (value && value->isObjectHandle) ? value->qval : JS_NULL;
+    if (JS_SetPrototype(mutCtx->qctx, object->qval, protoVal) < 0) {
         JS_FreeValue(mutCtx->qctx, JS_GetException(mutCtx->qctx));
     }
 }
@@ -1325,6 +1718,7 @@ void APS5_VABI JSObjectSetPrototype(JSContextRef ctx, JSObjectRef object, JSValu
 bool APS5_VABI JSObjectHasProperty(JSContextRef ctx, JSObjectRef object, JSStringRef propertyName) {
     if (!ctx || !object || !propertyName || !object->alive) return false;
     auto* mutCtx = const_cast<OpaqueJSContext*>(ctx);
+    VmEntryScope vmScope(mutCtx->group);
     JSAtom atom = JsStringToAtom(mutCtx->qctx, propertyName);
     if (atom == JS_ATOM_NULL) {
         if (JS_HasException(mutCtx->qctx)) {
@@ -1344,15 +1738,16 @@ bool APS5_VABI JSObjectHasProperty(JSContextRef ctx, JSObjectRef object, JSStrin
 JSValueRef APS5_VABI JSObjectGetProperty(JSContextRef ctx, JSObjectRef object, JSStringRef propertyName, JSValueRef* exception) {
     if (!ctx || !object || !propertyName || !object->alive) return nullptr;
     auto* mutCtx = const_cast<OpaqueJSContext*>(ctx);
+    VmEntryScope vmScope(mutCtx->group);
     JSAtom atom = JsStringToAtom(mutCtx->qctx, propertyName);
     if (atom == JS_ATOM_NULL) {
-        CapturePendingException(mutCtx, exception);
+        CaptureGuestException(mutCtx, exception, __func__);
         return nullptr;
     }
     JSValue val = JS_GetProperty(mutCtx->qctx, object->qval, atom);
     JS_FreeAtom(mutCtx->qctx, atom);
     if (JS_IsException(val)) {
-        CapturePendingException(mutCtx, exception);
+        CaptureGuestException(mutCtx, exception, __func__);
         return nullptr;
     }
     return mutCtx->group->ToHandle(mutCtx, val);
@@ -1361,20 +1756,28 @@ JSValueRef APS5_VABI JSObjectGetProperty(JSContextRef ctx, JSObjectRef object, J
 void APS5_VABI JSObjectSetProperty(JSContextRef ctx, JSObjectRef object, JSStringRef propertyName, JSValueRef value, JSPropertyAttributes attributes, JSValueRef* exception) {
     if (!ctx || !object || !propertyName || !object->alive) return;
     auto* mutCtx = const_cast<OpaqueJSContext*>(ctx);
+    VmEntryScope vmScope(mutCtx->group);
     JSAtom atom = JsStringToAtom(mutCtx->qctx, propertyName);
     if (atom == JS_ATOM_NULL) {
-        CapturePendingException(mutCtx, exception);
+        CaptureGuestException(mutCtx, exception, __func__);
         return;
     }
-    JSValue val = (value && value->alive) ? JS_DupValue(mutCtx->qctx, value->qval) : JS_UNDEFINED;
-    if (attributes != kJSPropertyAttributeNone) {
-        const int flags = ToQuickJsPropFlags(attributes) | JS_PROP_HAS_VALUE | JS_PROP_HAS_WRITABLE | JS_PROP_HAS_ENUMERABLE | JS_PROP_HAS_CONFIGURABLE | JS_PROP_THROW;
+    JSValue val = JS_DupValue(mutCtx->qctx, StoredValue(value));
+    const int present = attributes != kJSPropertyAttributeNone ? JS_HasProperty(mutCtx->qctx, object->qval, atom) : 1;
+    if (present < 0) {
+        JS_FreeValue(mutCtx->qctx, val);
+        JS_FreeAtom(mutCtx->qctx, atom);
+        CaptureGuestException(mutCtx, exception, __func__);
+        return;
+    }
+    if (!present) {
+        const int flags = ToQuickJsPropFlags(attributes) | JS_PROP_HAS_VALUE | JS_PROP_HAS_WRITABLE | JS_PROP_HAS_ENUMERABLE | JS_PROP_HAS_CONFIGURABLE;
         CallbackObjectData* cbData = mutCtx->group->FindCallbackData(object);
         JSValue target = (cbData && !JS_IsUndefined(cbData->propStore) && object != mutCtx->globalObject) ? cbData->propStore : object->qval;
         const int res = JS_DefinePropertyValue(mutCtx->qctx, target, atom, val, flags);
         JS_FreeAtom(mutCtx->qctx, atom);
         if (res < 0) {
-            CapturePendingException(mutCtx, exception);
+            CaptureGuestException(mutCtx, exception, __func__);
         }
         return;
     }
@@ -1383,22 +1786,23 @@ void APS5_VABI JSObjectSetProperty(JSContextRef ctx, JSObjectRef object, JSStrin
     JS_FreeAtom(mutCtx->qctx, atom);
     const int res = JS_SetPropertyValue(mutCtx->qctx, object->qval, propVal, val, 0);
     if (res < 0) {
-        CapturePendingException(mutCtx, exception);
+        CaptureGuestException(mutCtx, exception, __func__);
     }
 }
 
 bool APS5_VABI JSObjectDeleteProperty(JSContextRef ctx, JSObjectRef object, JSStringRef propertyName, JSValueRef* exception) {
     if (!ctx || !object || !propertyName || !object->alive) return false;
     auto* mutCtx = const_cast<OpaqueJSContext*>(ctx);
+    VmEntryScope vmScope(mutCtx->group);
     JSAtom atom = JsStringToAtom(mutCtx->qctx, propertyName);
     if (atom == JS_ATOM_NULL) {
-        CapturePendingException(mutCtx, exception);
+        CaptureGuestException(mutCtx, exception, __func__);
         return false;
     }
     const int res = JS_DeleteProperty(mutCtx->qctx, object->qval, atom, 0);
     JS_FreeAtom(mutCtx->qctx, atom);
     if (res < 0) {
-        CapturePendingException(mutCtx, exception);
+        CaptureGuestException(mutCtx, exception, __func__);
         return false;
     }
     return res != 0;
@@ -1407,9 +1811,10 @@ bool APS5_VABI JSObjectDeleteProperty(JSContextRef ctx, JSObjectRef object, JSSt
 JSValueRef APS5_VABI JSObjectGetPropertyAtIndex(JSContextRef ctx, JSObjectRef object, unsigned propertyIndex, JSValueRef* exception) {
     if (!ctx || !object || !object->alive) return nullptr;
     auto* mutCtx = const_cast<OpaqueJSContext*>(ctx);
+    VmEntryScope vmScope(mutCtx->group);
     JSValue val = JS_GetPropertyUint32(mutCtx->qctx, object->qval, propertyIndex);
     if (JS_IsException(val)) {
-        CapturePendingException(mutCtx, exception);
+        CaptureGuestException(mutCtx, exception, __func__);
         return nullptr;
     }
     return mutCtx->group->ToHandle(mutCtx, val);
@@ -1418,41 +1823,51 @@ JSValueRef APS5_VABI JSObjectGetPropertyAtIndex(JSContextRef ctx, JSObjectRef ob
 void APS5_VABI JSObjectSetPropertyAtIndex(JSContextRef ctx, JSObjectRef object, unsigned propertyIndex, JSValueRef value, JSValueRef* exception) {
     if (!ctx || !object || !object->alive) return;
     auto* mutCtx = const_cast<OpaqueJSContext*>(ctx);
-    JSValue val = (value && value->alive) ? JS_DupValue(mutCtx->qctx, value->qval) : JS_UNDEFINED;
+    VmEntryScope vmScope(mutCtx->group);
+    JSValue val = JS_DupValue(mutCtx->qctx, StoredValue(value));
     const int res = JS_SetPropertyValue(mutCtx->qctx, object->qval, JS_NewUint32(mutCtx->qctx, propertyIndex), val, 0);
     if (res < 0) {
-        CapturePendingException(mutCtx, exception);
+        CaptureGuestException(mutCtx, exception, __func__);
     }
 }
 
 JSValueRef APS5_VABI JSObjectGetPropertyForKey(JSContextRef ctx, JSObjectRef object, JSValueRef propertyKey, JSValueRef* exception) {
-    if (!ctx || !object || !propertyKey || !object->alive || !propertyKey->alive) return nullptr;
+    if (!ctx || !object || !object->alive || (propertyKey && !propertyKey->alive)) return nullptr;
     auto* mutCtx = const_cast<OpaqueJSContext*>(ctx);
-    JSValue val = JS_GetPropertyValue(mutCtx->qctx, object->qval, JS_DupValue(mutCtx->qctx, propertyKey->qval));
+    VmEntryScope vmScope(mutCtx->group);
+    JSValue val = JS_GetPropertyValue(mutCtx->qctx, object->qval, JS_DupValue(mutCtx->qctx, ValueOrNull(propertyKey)));
     if (JS_IsException(val)) {
-        CapturePendingException(mutCtx, exception);
+        CaptureGuestException(mutCtx, exception, __func__);
         return nullptr;
     }
     return mutCtx->group->ToHandle(mutCtx, val);
 }
 
 void APS5_VABI JSObjectSetPropertyForKey(JSContextRef ctx, JSObjectRef object, JSValueRef propertyKey, JSValueRef value, JSPropertyAttributes attributes, JSValueRef* exception) {
-    if (!ctx || !object || !propertyKey || !object->alive || !propertyKey->alive) return;
+    if (!ctx || !object || !object->alive || (propertyKey && !propertyKey->alive)) return;
     auto* mutCtx = const_cast<OpaqueJSContext*>(ctx);
-    JSAtom atom = JS_ValueToAtom(mutCtx->qctx, propertyKey->qval);
+    VmEntryScope vmScope(mutCtx->group);
+    JSAtom atom = JS_ValueToAtom(mutCtx->qctx, ValueOrNull(propertyKey));
     if (atom == JS_ATOM_NULL) {
-        CapturePendingException(mutCtx, exception);
+        CaptureGuestException(mutCtx, exception, __func__);
         return;
     }
-    JSValue val = (value && value->alive) ? JS_DupValue(mutCtx->qctx, value->qval) : JS_UNDEFINED;
-    if (attributes != kJSPropertyAttributeNone) {
-        const int flags = ToQuickJsPropFlags(attributes) | JS_PROP_HAS_VALUE | JS_PROP_HAS_WRITABLE | JS_PROP_HAS_ENUMERABLE | JS_PROP_HAS_CONFIGURABLE | JS_PROP_THROW;
+    JSValue val = JS_DupValue(mutCtx->qctx, StoredValue(value));
+    const int present = attributes != kJSPropertyAttributeNone ? JS_HasProperty(mutCtx->qctx, object->qval, atom) : 1;
+    if (present < 0) {
+        JS_FreeValue(mutCtx->qctx, val);
+        JS_FreeAtom(mutCtx->qctx, atom);
+        CaptureGuestException(mutCtx, exception, __func__);
+        return;
+    }
+    if (!present) {
+        const int flags = ToQuickJsPropFlags(attributes) | JS_PROP_HAS_VALUE | JS_PROP_HAS_WRITABLE | JS_PROP_HAS_ENUMERABLE | JS_PROP_HAS_CONFIGURABLE;
         CallbackObjectData* cbData = mutCtx->group->FindCallbackData(object);
         JSValue target = (cbData && !JS_IsUndefined(cbData->propStore) && object != mutCtx->globalObject) ? cbData->propStore : object->qval;
         const int res = JS_DefinePropertyValue(mutCtx->qctx, target, atom, val, flags);
         JS_FreeAtom(mutCtx->qctx, atom);
         if (res < 0) {
-            CapturePendingException(mutCtx, exception);
+            CaptureGuestException(mutCtx, exception, __func__);
         }
         return;
     }
@@ -1460,22 +1875,23 @@ void APS5_VABI JSObjectSetPropertyForKey(JSContextRef ctx, JSObjectRef object, J
     JS_FreeAtom(mutCtx->qctx, atom);
     const int res = JS_SetPropertyValue(mutCtx->qctx, object->qval, propVal, val, 0);
     if (res < 0) {
-        CapturePendingException(mutCtx, exception);
+        CaptureGuestException(mutCtx, exception, __func__);
     }
 }
 
 bool APS5_VABI JSObjectDeletePropertyForKey(JSContextRef ctx, JSObjectRef object, JSValueRef propertyKey, JSValueRef* exception) {
-    if (!ctx || !object || !propertyKey || !object->alive || !propertyKey->alive) return false;
+    if (!ctx || !object || !object->alive || (propertyKey && !propertyKey->alive)) return false;
     auto* mutCtx = const_cast<OpaqueJSContext*>(ctx);
-    JSAtom atom = JS_ValueToAtom(mutCtx->qctx, propertyKey->qval);
+    VmEntryScope vmScope(mutCtx->group);
+    JSAtom atom = JS_ValueToAtom(mutCtx->qctx, ValueOrNull(propertyKey));
     if (atom == JS_ATOM_NULL) {
-        CapturePendingException(mutCtx, exception);
+        CaptureGuestException(mutCtx, exception, __func__);
         return false;
     }
     const int res = JS_DeleteProperty(mutCtx->qctx, object->qval, atom, 0);
     JS_FreeAtom(mutCtx->qctx, atom);
     if (res < 0) {
-        CapturePendingException(mutCtx, exception);
+        CaptureGuestException(mutCtx, exception, __func__);
         return false;
     }
     return res != 0;
@@ -1484,14 +1900,14 @@ bool APS5_VABI JSObjectDeletePropertyForKey(JSContextRef ctx, JSObjectRef object
 void* APS5_VABI JSObjectGetPrivate(JSObjectRef object) {
     if (!object || !object->alive || !object->group) return nullptr;
     CallbackObjectData* data = object->group->FindCallbackData(object);
-    if (!data || (!data->jsClass && !data->isDirectConstructor)) return nullptr;
+    if (!data || !ObjectClass(data)) return nullptr;
     return data->privateData;
 }
 
 bool APS5_VABI JSObjectSetPrivate(JSObjectRef object, void* data) {
     if (!object || !object->alive || !object->group) return false;
     CallbackObjectData* cbData = object->group->FindCallbackData(object);
-    if (!cbData || (!cbData->jsClass && !cbData->isDirectConstructor)) return false;
+    if (!cbData || !ObjectClass(cbData)) return false;
     cbData->privateData = data;
     return true;
 }
@@ -1499,7 +1915,7 @@ bool APS5_VABI JSObjectSetPrivate(JSObjectRef object, void* data) {
 JSValueRef APS5_VABI JSObjectGetPrivateProperty(JSContextRef ctx, JSObjectRef object, JSStringRef propertyName) {
     if (!ctx || !object || !propertyName || !object->alive) return nullptr;
     CallbackObjectData* cbData = ctx->group->FindCallbackData(object);
-    if (!cbData || !cbData->jsClass) return nullptr;
+    if (!cbData || !ObjectClass(cbData)) return nullptr;
     const std::string key = JsStringToUtf8(propertyName);
     auto it = cbData->privateProperties.find(key);
     if (it == cbData->privateProperties.end() || !it->second.handle || !it->second.handle->alive) return nullptr;
@@ -1509,7 +1925,7 @@ JSValueRef APS5_VABI JSObjectGetPrivateProperty(JSContextRef ctx, JSObjectRef ob
 bool APS5_VABI JSObjectSetPrivateProperty(JSContextRef ctx, JSObjectRef object, JSStringRef propertyName, JSValueRef value) {
     if (!ctx || !object || !propertyName || !object->alive) return false;
     CallbackObjectData* cbData = ctx->group->FindCallbackData(object);
-    if (!cbData || !cbData->jsClass) return false;
+    if (!cbData || !ObjectClass(cbData)) return false;
     const std::string key = JsStringToUtf8(propertyName);
     auto existing = cbData->privateProperties.find(key);
     if (existing != cbData->privateProperties.end()) {
@@ -1530,7 +1946,7 @@ bool APS5_VABI JSObjectSetPrivateProperty(JSContextRef ctx, JSObjectRef object, 
 bool APS5_VABI JSObjectDeletePrivateProperty(JSContextRef ctx, JSObjectRef object, JSStringRef propertyName) {
     if (!ctx || !object || !propertyName || !object->alive) return false;
     CallbackObjectData* cbData = ctx->group->FindCallbackData(object);
-    if (!cbData || !cbData->jsClass) return false;
+    if (!cbData || !ObjectClass(cbData)) return false;
     const std::string key = JsStringToUtf8(propertyName);
     auto existing = cbData->privateProperties.find(key);
     if (existing != cbData->privateProperties.end()) {
@@ -1551,18 +1967,14 @@ JSValueRef APS5_VABI JSObjectCallAsFunction(JSContextRef ctx, JSObjectRef object
     if (!JSObjectIsFunction(ctx, object)) return nullptr;
     auto* mutCtx = const_cast<OpaqueJSContext*>(ctx);
     JSValueConst thisVal = (thisObject && thisObject->alive) ? thisObject->qval : mutCtx->globalObject->qval;
-    std::vector<JSValueConst> args(argumentCount);
-    for (std::size_t i = 0; i < argumentCount; ++i) {
-        args[i] = (arguments && arguments[i] && arguments[i]->alive) ? arguments[i]->qval : JS_UNDEFINED;
-    }
+    std::vector<JSValueConst> args = CopyGuestArguments(arguments, argumentCount, __func__);
+    VmEntryScope vmScope(mutCtx->group);
     JSValue res = JS_Call(mutCtx->qctx, object->qval, thisVal, static_cast<int>(argumentCount), args.empty() ? nullptr : args.data());
     if (JS_IsException(res)) {
-        CapturePendingException(mutCtx, exception);
-        mutCtx->group->DrainMicrotasks(mutCtx);
+        CaptureGuestException(mutCtx, exception, __func__);
         return nullptr;
     }
     OpaqueJSValue* handle = mutCtx->group->ToHandle(mutCtx, res);
-    mutCtx->group->DrainMicrotasks(mutCtx);
     return handle;
 }
 
@@ -1578,25 +1990,23 @@ bool APS5_VABI JSObjectIsConstructor(JSContextRef ctx, JSObjectRef object) {
 
 JSObjectRef APS5_VABI JSObjectCallAsConstructor(JSContextRef ctx, JSObjectRef object, std::size_t argumentCount, const JSValueRef arguments[], JSValueRef* exception) {
     if (!ctx || !object || !object->alive) return nullptr;
+    if (!JSObjectIsConstructor(ctx, object)) return nullptr;
     auto* mutCtx = const_cast<OpaqueJSContext*>(ctx);
-    std::vector<JSValueConst> args(argumentCount);
-    for (std::size_t i = 0; i < argumentCount; ++i) {
-        args[i] = (arguments && arguments[i] && arguments[i]->alive) ? arguments[i]->qval : JS_UNDEFINED;
-    }
+    std::vector<JSValueConst> args = CopyGuestArguments(arguments, argumentCount, __func__);
+    VmEntryScope vmScope(mutCtx->group);
     JSValue res = JS_CallConstructor(mutCtx->qctx, object->qval, static_cast<int>(argumentCount), args.empty() ? nullptr : args.data());
     if (JS_IsException(res)) {
-        CapturePendingException(mutCtx, exception);
-        mutCtx->group->DrainMicrotasks(mutCtx);
+        CaptureGuestException(mutCtx, exception, __func__);
         return nullptr;
     }
     OpaqueJSValue* handle = mutCtx->group->ToHandle(mutCtx, res);
-    mutCtx->group->DrainMicrotasks(mutCtx);
     return handle;
 }
 
 JSPropertyNameArrayRef APS5_VABI JSObjectCopyPropertyNames(JSContextRef ctx, JSObjectRef object) {
     if (!ctx || !object || !object->alive) return nullptr;
     auto* mutCtx = const_cast<OpaqueJSContext*>(ctx);
+    VmEntryScope vmScope(mutCtx->group);
     OpaqueJSPropertyNameAccumulator acc;
 
     JSValue cur = JS_DupValue(mutCtx->qctx, object->qval);
@@ -1649,8 +2059,9 @@ JSPropertyNameArrayRef APS5_VABI JSObjectCopyPropertyNames(JSContextRef ctx, JSO
                     }
                 }
                 JS_FreePropertyEnum(mutCtx->qctx, tab, len);
-            } else if (JS_HasException(mutCtx->qctx)) {
+            } else {
                 JS_FreeValue(mutCtx->qctx, JS_GetException(mutCtx->qctx));
+                break;
             }
         }
         JSValue next = JS_GetPrototype(mutCtx->qctx, cur);
@@ -1719,7 +2130,7 @@ JSObjectRef APS5_VABI JSObjectMakeArrayBufferWithBytesNoCopy(JSContextRef ctx, v
     if (!ctx) return nullptr;
     auto* mutCtx = const_cast<OpaqueJSContext*>(ctx);
     if (!bytes && byteLength > 0) {
-        SetExceptionValue(mutCtx, exception, JS_NewTypeError(mutCtx->qctx, "Bytes pointer is null but byte length is non-zero"));
+        SetGuestExceptionValue(mutCtx, exception, JS_NewTypeError(mutCtx->qctx, "Bytes pointer is null but byte length is non-zero"), __func__);
         return nullptr;
     }
     auto* record = new NoCopyBufferRecord{bytesDeallocator, deallocatorContext, bytes};
@@ -1727,24 +2138,19 @@ JSObjectRef APS5_VABI JSObjectMakeArrayBufferWithBytesNoCopy(JSContextRef ctx, v
     JSValue abuf = JS_NewArrayBuffer(mutCtx->qctx, rawBuf, byteLength, 0, &ArrayBufferNoCopyRealloc, record, false);
     if (JS_IsException(abuf)) {
         delete record;
-        CapturePendingException(mutCtx, exception);
+        CaptureGuestException(mutCtx, exception, __func__);
         return nullptr;
     }
     return mutCtx->group->ToHandle(mutCtx, abuf);
 }
 
 void* APS5_VABI JSObjectGetArrayBufferBytesPtr(JSContextRef ctx, JSObjectRef object, JSValueRef* exception) {
-    if (!ctx || !object || !object->alive || !JS_IsArrayBuffer(object->qval)) {
-        if (ctx) {
-            auto* mutCtx = const_cast<OpaqueJSContext*>(ctx);
-            SetExceptionValue(mutCtx, exception, JS_NewTypeError(mutCtx->qctx, "Argument is not an ArrayBuffer"));
-        }
-        return nullptr;
-    }
+    (void)exception;
+    if (!ctx || !object || !object->alive || !JS_IsArrayBuffer(object->qval)) return nullptr;
     std::size_t size = 0;
     std::uint8_t* ptr = JS_GetArrayBuffer(ctx->qctx, &size, object->qval);
-    if (JS_HasException(ctx->qctx)) {
-        CapturePendingException(const_cast<OpaqueJSContext*>(ctx), exception);
+    if (!ptr && JS_HasException(ctx->qctx)) {
+        DropPendingException(ctx->qctx);
         return nullptr;
     }
     if (ptr == &g_emptyBufferByte && size == 0) return nullptr;
@@ -1752,17 +2158,13 @@ void* APS5_VABI JSObjectGetArrayBufferBytesPtr(JSContextRef ctx, JSObjectRef obj
 }
 
 std::size_t APS5_VABI JSObjectGetArrayBufferByteLength(JSContextRef ctx, JSObjectRef object, JSValueRef* exception) {
-    if (!ctx || !object || !object->alive || !JS_IsArrayBuffer(object->qval)) {
-        if (ctx) {
-            auto* mutCtx = const_cast<OpaqueJSContext*>(ctx);
-            SetExceptionValue(mutCtx, exception, JS_NewTypeError(mutCtx->qctx, "Argument is not an ArrayBuffer"));
-        }
-        return 0;
-    }
+    (void)exception;
+    if (!object) throw std::invalid_argument("JSObjectGetArrayBufferByteLength: null object");
+    if (!object->alive || !object->group || !JS_IsArrayBuffer(object->qval)) return 0;
+    JSContext* qctx = QuickJsContextOf(ctx, object);
     std::size_t size = 0;
-    JS_GetArrayBuffer(ctx->qctx, &size, object->qval);
-    if (JS_HasException(ctx->qctx)) {
-        CapturePendingException(const_cast<OpaqueJSContext*>(ctx), exception);
+    if (!JS_GetArrayBuffer(qctx, &size, object->qval) && JS_HasException(qctx)) {
+        DropPendingException(qctx);
         return 0;
     }
     return size;
@@ -1779,7 +2181,7 @@ JSObjectRef APS5_VABI JSObjectMakeTypedArray(JSContextRef ctx, JSTypedArrayType 
     JSValue ta = JS_NewTypedArray(mutCtx->qctx, 1, &arg, qtype);
     JS_FreeValue(mutCtx->qctx, lenVal);
     if (JS_IsException(ta)) {
-        CapturePendingException(mutCtx, exception);
+        CaptureGuestException(mutCtx, exception, __func__);
         return nullptr;
     }
     return mutCtx->group->ToHandle(mutCtx, ta);
@@ -1792,16 +2194,23 @@ JSObjectRef APS5_VABI JSObjectMakeTypedArrayWithArrayBuffer(JSContextRef ctx, JS
     std::size_t elemSize = 0;
     if (!ToQuickJsTypedArrayEnum(arrayType, &qtype, &elemSize)) return nullptr;
     if (!buffer || !buffer->alive || !JS_IsArrayBuffer(buffer->qval)) {
-        SetExceptionValue(mutCtx, exception, JS_NewTypeError(mutCtx->qctx, "JSObjectMakeTypedArrayWithArrayBuffer expects buffer to be an Array Buffer object"));
+        SetGuestExceptionValue(mutCtx, exception, JS_NewTypeError(mutCtx->qctx, "JSObjectMakeTypedArrayWithArrayBuffer expects buffer to be an Array Buffer object"), __func__);
         return nullptr;
     }
-    JSValueConst arg = buffer->qval;
-    JSValue ta = JS_NewTypedArray(mutCtx->qctx, 1, &arg, qtype);
-    if (JS_IsException(ta)) {
-        CapturePendingException(mutCtx, exception);
+    JSValue resizable = CallIntrinsicGetter(mutCtx->group, mutCtx->qctx, buffer->qval, "ArrayBuffer", false, "resizable");
+    if (JS_IsException(resizable)) {
+        CaptureGuestException(mutCtx, exception, __func__);
         return nullptr;
     }
-    return mutCtx->group->ToHandle(mutCtx, ta);
+    const bool isResizable = JS_ToBool(mutCtx->qctx, resizable) > 0;
+    JS_FreeValue(mutCtx->qctx, resizable);
+    if (isResizable) throw std::invalid_argument("JSObjectMakeTypedArrayWithArrayBuffer: resizable buffer");
+    std::size_t byteLength = 0;
+    if (!JS_GetArrayBuffer(mutCtx->qctx, &byteLength, buffer->qval) && JS_HasException(mutCtx->qctx)) {
+        CaptureGuestException(mutCtx, exception, __func__);
+        return nullptr;
+    }
+    return JSObjectMakeTypedArrayWithArrayBufferAndOffset(ctx, arrayType, buffer, 0, byteLength / elemSize, exception);
 }
 
 JSObjectRef APS5_VABI JSObjectMakeTypedArrayWithArrayBufferAndOffset(JSContextRef ctx, JSTypedArrayType arrayType, JSObjectRef buffer, std::size_t byteOffset, std::size_t length, JSValueRef* exception) {
@@ -1811,7 +2220,7 @@ JSObjectRef APS5_VABI JSObjectMakeTypedArrayWithArrayBufferAndOffset(JSContextRe
     std::size_t elemSize = 0;
     if (!ToQuickJsTypedArrayEnum(arrayType, &qtype, &elemSize)) return nullptr;
     if (!buffer || !buffer->alive || !JS_IsArrayBuffer(buffer->qval)) {
-        SetExceptionValue(mutCtx, exception, JS_NewTypeError(mutCtx->qctx, "JSObjectMakeTypedArrayWithArrayBufferAndOffset expects buffer to be an Array Buffer object"));
+        SetGuestExceptionValue(mutCtx, exception, JS_NewTypeError(mutCtx->qctx, "JSObjectMakeTypedArrayWithArrayBuffer expects buffer to be an Array Buffer object"), __func__);
         return nullptr;
     }
     JSValue offsetVal = JS_NewUint64(mutCtx->qctx, byteOffset);
@@ -1821,7 +2230,7 @@ JSObjectRef APS5_VABI JSObjectMakeTypedArrayWithArrayBufferAndOffset(JSContextRe
     JS_FreeValue(mutCtx->qctx, offsetVal);
     JS_FreeValue(mutCtx->qctx, lenVal);
     if (JS_IsException(ta)) {
-        CapturePendingException(mutCtx, exception);
+        CaptureGuestException(mutCtx, exception, __func__);
         return nullptr;
     }
     return mutCtx->group->ToHandle(mutCtx, ta);
@@ -1835,28 +2244,25 @@ JSObjectRef APS5_VABI JSObjectMakeTypedArrayWithBytesNoCopy(JSContextRef ctx, JS
     JSValueRef localExc = nullptr;
     JSObjectRef abuf = JSObjectMakeArrayBufferWithBytesNoCopy(ctx, bytes, byteLength, bytesDeallocator, deallocatorContext, &localExc);
     if (!abuf) {
-        if (exception) *exception = localExc;
+        if (exception && localExc) StoreGuestPointer(exception, localExc, __func__);
         return nullptr;
     }
     return JSObjectMakeTypedArrayWithArrayBufferAndOffset(ctx, arrayType, abuf, 0, byteLength / elemSize, exception);
 }
 
 void* APS5_VABI JSObjectGetTypedArrayBytesPtr(JSContextRef ctx, JSObjectRef object, JSValueRef* exception) {
-    if (!ctx || !object || !object->alive || JS_GetTypedArrayType(object->qval) < 0) return nullptr;
+    if (!ctx || !object || !object->alive || !IsBufferView(object->qval)) return nullptr;
     auto* mutCtx = const_cast<OpaqueJSContext*>(ctx);
-    std::size_t byteOffset = 0;
-    std::size_t byteLength = 0;
-    std::size_t bytesPerElem = 0;
-    JSValue abuf = JS_GetTypedArrayBuffer(mutCtx->qctx, object->qval, &byteOffset, &byteLength, &bytesPerElem);
+    JSValue abuf = BufferOfView(mutCtx->group, mutCtx->qctx, object->qval);
     if (JS_IsException(abuf)) {
-        CapturePendingException(mutCtx, exception);
+        CaptureGuestException(mutCtx, exception, __func__);
         return nullptr;
     }
     std::size_t bufSize = 0;
     std::uint8_t* ptr = JS_GetArrayBuffer(mutCtx->qctx, &bufSize, abuf);
     JS_FreeValue(mutCtx->qctx, abuf);
-    if (JS_HasException(mutCtx->qctx)) {
-        CapturePendingException(mutCtx, exception);
+    if (!ptr && JS_HasException(mutCtx->qctx)) {
+        DropPendingException(mutCtx->qctx);
         return nullptr;
     }
     if (ptr == &g_emptyBufferByte && bufSize == 0) return nullptr;
@@ -1865,56 +2271,23 @@ void* APS5_VABI JSObjectGetTypedArrayBytesPtr(JSContextRef ctx, JSObjectRef obje
 
 std::size_t APS5_VABI JSObjectGetTypedArrayLength(JSContextRef ctx, JSObjectRef object, JSValueRef* exception) {
     (void)exception;
-    if (!ctx || !object || !object->alive || JS_GetTypedArrayType(object->qval) < 0) return 0;
-    std::size_t byteOffset = 0;
-    std::size_t byteLength = 0;
-    std::size_t bytesPerElem = 0;
-    JSValue abuf = JS_GetTypedArrayBuffer(ctx->qctx, object->qval, &byteOffset, &byteLength, &bytesPerElem);
-    if (JS_IsException(abuf)) {
-        JS_FreeValue(ctx->qctx, JS_GetException(ctx->qctx));
-        return 0;
-    }
-    JS_FreeValue(ctx->qctx, abuf);
-    return bytesPerElem > 0 ? (byteLength / bytesPerElem) : 0;
+    return ReadBufferViewMetrics(ctx, object).length;
 }
 
 std::size_t APS5_VABI JSObjectGetTypedArrayByteLength(JSContextRef ctx, JSObjectRef object, JSValueRef* exception) {
     (void)exception;
-    if (!ctx || !object || !object->alive || JS_GetTypedArrayType(object->qval) < 0) return 0;
-    std::size_t byteOffset = 0;
-    std::size_t byteLength = 0;
-    std::size_t bytesPerElem = 0;
-    JSValue abuf = JS_GetTypedArrayBuffer(ctx->qctx, object->qval, &byteOffset, &byteLength, &bytesPerElem);
-    if (JS_IsException(abuf)) {
-        JS_FreeValue(ctx->qctx, JS_GetException(ctx->qctx));
-        return 0;
-    }
-    JS_FreeValue(ctx->qctx, abuf);
-    return byteLength;
+    return ReadBufferViewMetrics(ctx, object).byteLength;
 }
 
 std::size_t APS5_VABI JSObjectGetTypedArrayByteOffset(JSContextRef ctx, JSObjectRef object, JSValueRef* exception) {
     (void)exception;
-    if (!ctx || !object || !object->alive || JS_GetTypedArrayType(object->qval) < 0) return 0;
-    std::size_t byteOffset = 0;
-    std::size_t byteLength = 0;
-    std::size_t bytesPerElem = 0;
-    JSValue abuf = JS_GetTypedArrayBuffer(ctx->qctx, object->qval, &byteOffset, &byteLength, &bytesPerElem);
-    if (JS_IsException(abuf)) {
-        JS_FreeValue(ctx->qctx, JS_GetException(ctx->qctx));
-        return 0;
-    }
-    JS_FreeValue(ctx->qctx, abuf);
-    return byteOffset;
+    return ReadBufferViewMetrics(ctx, object).byteOffset;
 }
 
 JSObjectRef APS5_VABI JSObjectGetTypedArrayBuffer(JSContextRef ctx, JSObjectRef object, JSValueRef* exception) {
-    if (!ctx || !object || !object->alive || JS_GetTypedArrayType(object->qval) < 0) return nullptr;
+    if (!ctx || !object || !object->alive || !IsBufferView(object->qval)) return nullptr;
     auto* mutCtx = const_cast<OpaqueJSContext*>(ctx);
-    std::size_t byteOffset = 0;
-    std::size_t byteLength = 0;
-    std::size_t bytesPerElem = 0;
-    JSValue abuf = JS_GetTypedArrayBuffer(mutCtx->qctx, object->qval, &byteOffset, &byteLength, &bytesPerElem);
+    JSValue abuf = BufferOfView(mutCtx->group, mutCtx->qctx, object->qval);
     if (JS_IsException(abuf)) {
         CapturePendingException(mutCtx, exception);
         return nullptr;

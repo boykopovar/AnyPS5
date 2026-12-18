@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawPipeline.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ShaderMemory.hpp"
 #include "Optimization/SrtWalker.hpp"
@@ -17,7 +18,9 @@
 #include <sys/mman.h>
 #endif
 #include <array>
+#include <atomic>
 #include <bit>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -29,13 +32,16 @@
 #include <memory>
 #include <span>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
 namespace {
 
 using AgcDriver::Graphics::Require;
+using AgcDriver::DriverDetail::DrawFinisher;
 using AgcDriver::DriverDetail::DrawMiss;
+using AgcDriver::DriverDetail::DrawPipeline;
 
 alignas(256) constexpr std::array<std::uint32_t, 8> VertexCode{0x7e000208u, 0x7e020280u, 0x7e040280u, 0x7e0602f2u, 0xf80008cfu, 0x03020100u, 0xbf810000u, 0xbf810000u};
 alignas(256) constexpr std::array<std::uint32_t, 8> SecondVertexCode = VertexCode;
@@ -53,6 +59,7 @@ alignas(16) std::array<float, 4> Other{0.5f, 0.0f, 0.0f, 0.0f};
 alignas(16) std::array<float, 4> ForwardedData{};
 alignas(32) std::array<std::array<std::uint64_t, 4>, 6> AlignedTables{};
 alignas(32) std::array<std::uint64_t, 4> OffsetTable{};
+alignas(32) std::array<std::uint64_t, 4> SecondOffsetTable{};
 alignas(256) std::array<std::byte, 1024> ColorMemory{};
 constexpr std::uint32_t LinearAttrib3 = 0x9000000u;
 constexpr std::uint32_t RenderTargetAttrib3 = LinearAttrib3 | (0x1bu << 14u);
@@ -151,6 +158,51 @@ void MovedDataHitsTheCache(bool libraries) {
     Require(other.lookups == 9 && other.hits == 4, mode + ": a draw whose moved data holds another value reused the cached draw");
     const auto again = draw({same[0].data()});
     Require(again.lookups == 10 && again.hits == 5, mode + ": a draw at an address seen before did not reuse the cached draw (" + std::to_string(again.hits) + " hits)");
+}
+
+std::atomic<bool> finisherHeld{false};
+std::atomic<bool> finisherTimedOut{false};
+std::atomic<std::uint64_t> finisherReleaseLookups{0};
+
+void HoldFinisherUntilNextLookup() {
+    if (!AgcDriver::DriverDetail::DrawFinisher::OnFinisherThread() || !finisherHeld.exchange(false)) return;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (AgcDriver::DriverDetail::Driver::Get().DrawCacheCounters().lookups < finisherReleaseLookups.load()) {
+        if (std::chrono::steady_clock::now() >= deadline) {
+            finisherTimedOut = true;
+            return;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+}
+
+void FinisherIsNotDrainedToLearnRelocations(bool libraries) {
+    Require(AgcDriver::DriverDetail::DrawFinisher::Enabled(), "the draw finisher is off (run with APS5_DRAW_PIPELINE=1)");
+    Registered(VertexHeader, VertexCode.data(), sizeof(VertexCode), 2);
+    Registered(PixelHeader, PixelCode.data(), sizeof(PixelCode), 1);
+    const auto mode = std::string(libraries ? "with" : "without") + " graphics pipeline libraries";
+    const auto submit = [](std::initializer_list<const void*> sources) {
+        auto commands = DrawFrom(sources);
+        Packet packet{commands.data(), static_cast<std::uint32_t>(commands.size()), 0, {}};
+        Require(sceAgcDriverSubmitDcb(&packet) == 0, "the draw submission failed");
+        AgcDriverWaitIdle_nid_postfix();
+        return AgcDriver::DriverDetail::Driver::Get().DrawCacheCounters();
+    };
+    static std::array<std::array<float, 4>, 6> same{};
+    for (auto& entry : same) entry = {1.0f, 0.0f, 0.0f, 0.0f};
+    AgcDriver::DriverDetail::DrawEntryCounters taught{};
+    for (std::size_t i = 0; i < 4; ++i) taught = submit({same[i].data()});
+    Require(taught.inserts == 2 && taught.hits == 0, mode + ": the draws that teach the moved pointer and its contents made " + std::to_string(taught.hits) + " hits and " + std::to_string(taught.inserts) + " inserts, expected 0 and 2");
+    finisherReleaseLookups = taught.lookups + 2;
+    finisherTimedOut = false;
+    finisherHeld = true;
+    AgcDriver::DriverDetail::Driver::SetCaptureCheckHook(&HoldFinisherUntilNextLookup);
+    const auto packet = submit({Other.data(), same[4].data(), same[5].data()});
+    AgcDriver::DriverDetail::Driver::SetCaptureCheckHook(nullptr);
+    Require(!finisherHeld, mode + ": no draw of the packet was finished on the draw finisher (run with APS5_DRAW_PIPELINE=1 and APS5_PIPELINED_DRAWS)");
+    Require(!finisherTimedOut, mode + ": the worker waited for the draw finisher to finish a missed draw before it looked up the next draw of the packet");
+    Require(packet.lookups - taught.lookups == 3, mode + ": the packet of three draws made " + std::to_string(packet.lookups - taught.lookups) + " lookups");
+    Require(packet.hits - taught.hits == 2, mode + ": the two draws of the packet whose data moved made " + std::to_string(packet.hits - taught.hits) + " hits behind a missed draw the finisher still held, expected 2");
 }
 
 void EvictedEntriesServeNoRelocation(bool libraries) {
@@ -321,6 +373,15 @@ void UnrelocatedAliasesStayOut(bool libraries) {
     Require(counters.hits - start.hits == twice.size(), mode + ": the exact key of a repeated draw lost its hits next to draws whose alias never relocates (" + std::to_string(counters.hits - start.hits) + " hits in " + std::to_string(twice.size()) + " draws)");
 }
 
+std::atomic<bool> RestartArmed{false};
+std::atomic<bool> RestartChecked{false};
+
+void ChangeForwardedDataBeforeCheck() {
+    if (!RestartArmed.exchange(false)) return;
+    RestartChecked.store(DrawFinisher::OnFinisherThread());
+    ForwardedData[0] = 0.25f;
+}
+
 void MovedForwardedWordReachesStageDataHit(bool libraries) {
     Registered(TriangleVertexHeader, TriangleVertexCode.data(), sizeof(TriangleVertexCode), 2);
     Registered(ForwardedPixelHeader, ForwardedPixelCode.data(), sizeof(ForwardedPixelCode), 1);
@@ -361,6 +422,36 @@ void MovedForwardedWordReachesStageDataHit(bool libraries) {
     Require(counters.lookups == before.lookups + 1 && counters.hits == before.hits + 1 && counters.stageDataHits == before.stageDataHits + 1, mode + ": a draw whose pointer table moved and whose data changed in place was not a relocated stage data hit (" + std::to_string(counters.hits - before.hits) + " hits, " + std::to_string(counters.stageDataHits - before.stageDataHits) + " stage data hits)");
     const auto moved = pixels({64, 255, 255, 64});
     Require(moved.empty(), mode + ": a relocated stage data hit did not draw with the moved user word: " + moved);
+
+    ForwardedData[0] = 1.0f;
+    RestartChecked.store(false);
+    RestartArmed.store(true);
+    AgcDriver::DriverDetail::Driver::SetCaptureCheckHook(&ChangeForwardedDataBeforeCheck);
+    const auto restartedCounters = draw(&OffsetTable[2]);
+    AgcDriver::DriverDetail::Driver::SetCaptureCheckHook(nullptr);
+    Require(!RestartArmed.load(), mode + ": the capture check did not run for the relocated draw");
+    const bool pipelined = DrawFinisher::Enabled() && DrawPipeline::Depth() != 0;
+    Require(!pipelined || RestartChecked.load(), mode + ": the pipelined relocated draw was checked on the queue worker, not the draw finisher, so its restart patch and skip count were not exercised");
+    if (RestartChecked.load()) {
+        const auto skipped = restartedCounters.restartPatchSkipped - counters.restartPatchSkipped;
+        const auto expected = std::getenv("APS5_VERIFY_DRAW_RECIPE") != nullptr ? 1u : 0u;
+        Require(skipped == expected, mode + ": the finisher restart re-patched a decode that the recipe verification had already replaced, or skipped a patch it needed (" + std::to_string(skipped) + " skips, expected " + std::to_string(expected) + ")");
+    }
+    std::printf("%s: relocated hit whose data changed before its capture check (checked on the %s): %llu hits, %llu inserts\n", mode.c_str(), RestartChecked.load() ? "draw finisher" : "queue worker", static_cast<unsigned long long>(restartedCounters.hits - counters.hits), static_cast<unsigned long long>(restartedCounters.inserts - counters.inserts));
+    const auto restarted = pixels({64, 255, 255, 64});
+    Require(restarted.empty(), mode + ": a relocated hit recaptured after its data changed did not draw with its own user word: " + restarted);
+    const auto other = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(Other.data()));
+    for (auto& table : AlignedTables) table[0] = other;
+    const auto again = draw(&OffsetTable[2]);
+    std::printf("%s: the same draw again after the donor tables moved to other data: %llu hits, %llu inserts\n", mode.c_str(), static_cast<unsigned long long>(again.hits - restartedCounters.hits), static_cast<unsigned long long>(again.inserts - restartedCounters.inserts));
+    const auto repeated = pixels({64, 255, 255, 64});
+    Require(repeated.empty(), mode + ": a draw cached after its relocated hit was recaptured drew through the donor's user word: " + repeated);
+    SecondOffsetTable[2] = data;
+    const auto moved2 = draw(&SecondOffsetTable[2]);
+    std::printf("%s: a draw through a second moved table at the same alignment: %llu lookups, %llu hits, %llu stage data hits, %llu inserts\n", mode.c_str(), static_cast<unsigned long long>(moved2.lookups - again.lookups), static_cast<unsigned long long>(moved2.hits - again.hits), static_cast<unsigned long long>(moved2.stageDataHits - again.stageDataHits), static_cast<unsigned long long>(moved2.inserts - again.inserts));
+    Require(moved2.hits == again.hits + 1 && moved2.inserts == again.inserts, mode + ": a draw through a second moved table was not a relocated hit after its alias's entry was recaptured (" + std::to_string(moved2.hits - again.hits) + " hits, " + std::to_string(moved2.inserts - again.inserts) + " inserts)");
+    const auto second = pixels({64, 255, 255, 64});
+    Require(second.empty(), mode + ": a draw through a second moved table drew wrong pixels: " + second);
 }
 
 }
@@ -369,7 +460,8 @@ int main(int argc, char** argv) {
     try {
         const bool evicted = argc == 2 && std::string(argv[1]) == "--evicted";
         const bool kept = argc == 2 && std::string(argv[1]) == "--kept";
-        if (!evicted && !kept) SplitRunsNameTheirSharedWords();
+        const bool finisher = argc == 2 && std::string(argv[1]) == "--finisher";
+        if (!evicted && !kept && !finisher) SplitRunsNameTheirSharedWords();
         bool libraries = false;
         {
             const auto device = OpenVulkanTestDevice();
@@ -381,6 +473,12 @@ int main(int argc, char** argv) {
             EvictedEntriesServeNoRelocation(libraries);
             AgcDriverShutdown_nid_postfix();
             std::cout << "An evicted draw served no relocation " << (libraries ? "with" : "without") << " graphics pipeline libraries\n";
+            return 0;
+        }
+        if (finisher) {
+            FinisherIsNotDrainedToLearnRelocations(libraries);
+            AgcDriverShutdown_nid_postfix();
+            std::cout << "The draw finisher kept a missed draw while the next draw was looked up " << (libraries ? "with" : "without") << " graphics pipeline libraries\n";
             return 0;
         }
         if (kept) {

@@ -106,15 +106,18 @@ static bool WriteGuest(void* guest, const void* local, std::size_t bytes) {
 extern "C" {
 
 int APS5_VABI sceAudioOut2SpeakerArrayCreate(AudioOut2SpeakerArrayHandle* handle, const void* vbap_params, const void* ambi_params) {
-    const auto* params = static_cast<const GuestVbapParams*>(vbap_params);
-    if (handle == nullptr || params == nullptr || params->positions == nullptr ||
-        params->numSpeakers == 0 || params->numSpeakers > MaxSpeakers || params->memory == nullptr ||
-        params->memorySize < sizeof(SpeakerArray) || reinterpret_cast<std::uintptr_t>(params->memory) % alignof(SpeakerArray) != 0) {
+    if (handle == nullptr || vbap_params == nullptr) APS5_INVALID_ARG_EX;
+    GuestVbapParams params{};
+    if (!ReadGuest(&params, vbap_params, sizeof(params))) APS5_INVALID_ARG_EX;
+    if (params.positions == nullptr || params.numSpeakers == 0 || params.numSpeakers > MaxSpeakers || params.memory == nullptr ||
+        params.memorySize < sizeof(SpeakerArray) || reinterpret_cast<std::uintptr_t>(params.memory) % alignof(SpeakerArray) != 0) {
         APS5_INVALID_ARG_EX;
     }
-    auto* array = new (params->memory) SpeakerArray{SpeakerArrayMagic, params->numSpeakers, {}};
-    std::copy_n(params->positions, params->numSpeakers, array->directions);
-    *handle = array;
+    SpeakerArray array{SpeakerArrayMagic, params.numSpeakers, {}};
+    if (!ReadGuest(array.directions, params.positions, params.numSpeakers * sizeof(AudioOut2Position))) APS5_INVALID_ARG_EX;
+    if (!WriteGuest(params.memory, &array, sizeof(array))) APS5_INVALID_ARG_EX;
+    const AudioOut2SpeakerArrayHandle created = params.memory;
+    if (!WriteGuest(handle, &created, sizeof(created))) APS5_INVALID_ARG_EX;
     return 0;
 }
 
@@ -132,9 +135,11 @@ int APS5_VABI sceAudioOut2GetSpeakerArrayAmbisonicsCoefficients(AudioOut2Speaker
     }
     const auto order = static_cast<std::uint32_t>(std::sqrt(static_cast<double>(acn)));
     const std::uint32_t decodable = std::max<std::uint32_t>(1, (array.numSpeakers - 1) / 2);
+    std::array<float, MaxSpeakers> local{};
     for (std::uint32_t speaker = 0; speaker < array.numSpeakers; ++speaker) {
-        coefficients[speaker] = order > decodable ? 0.0f : Sn3d(acn, array.directions[speaker]) / static_cast<float>(array.numSpeakers);
+        local[speaker] = order > decodable ? 0.0f : Sn3d(acn, array.directions[speaker]) / static_cast<float>(array.numSpeakers);
     }
+    if (!WriteGuest(coefficients, local.data(), array.numSpeakers * sizeof(float))) APS5_INVALID_ARG_EX;
     return 0;
 }
 
@@ -144,10 +149,11 @@ int APS5_VABI sceAudioOut2GetSpeakerArrayCoefficients(AudioOut2SpeakerArrayHandl
     (void)height_aware;
     (void)downmix_spread_radius;
     const SpeakerArray& array = Array(handle);
-    if (coefficients == nullptr || num_coefficients != array.numSpeakers) APS5_INVALID_ARG_EX;
-    std::fill_n(coefficients, array.numSpeakers, 0.0f);
-    if (array.numSpeakers > 0) coefficients[0] = 1.0f;
-    if (array.numSpeakers > 1) coefficients[1] = 1.0f;
+    if (coefficients == nullptr || num_coefficients != array.numSpeakers || array.numSpeakers > MaxSpeakers) APS5_INVALID_ARG_EX;
+    std::array<float, MaxSpeakers> local{};
+    if (array.numSpeakers > 0) local[0] = 1.0f;
+    if (array.numSpeakers > 1) local[1] = 1.0f;
+    if (!WriteGuest(coefficients, local.data(), array.numSpeakers * sizeof(float))) APS5_INVALID_ARG_EX;
     return 0;
 }
 
@@ -208,7 +214,11 @@ int APS5_VABI sceAudioOut2GetSpeakerInfo(AudioOut2SpeakerInfo* info, uint32_t fl
     const int savedErrno = errno;
     const bool copied = GuestCopyOut_nid_no_patch(info, &result, sizeof(result));
     errno = savedErrno;
-    return copied ? 0 : ErrorInvalidPointer;
+    if (!copied) return ErrorInvalidPointer;
+    static std::atomic<std::uint64_t> queries{0};
+    if (const auto occurrence = AudioOut2TraceOccurrence(queries))
+        AUDIOOUT2_TRACE("t=%.3f GetSpeakerInfo flags %u: reported a stereo television at +30 and -30 degrees; the host speaker layout is not read (query %llu)\n", AudioOut2TraceSeconds(), flags, static_cast<unsigned long long>(occurrence));
+    return 0;
 }
 
 }

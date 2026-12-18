@@ -17,7 +17,8 @@ public:
     [[nodiscard]] virtual std::optional<Amd64OnlyMatch> Match(
         const std::uint8_t* data,
         std::size_t length,
-        std::span<const std::uint8_t> trailing = {}
+        std::span<const std::uint8_t> trailing = {},
+        std::span<const std::uint8_t> following = {}
     ) const = 0;
 
     [[nodiscard]] virtual std::optional<Amd64OnlyMatch> MatchSequence(
@@ -32,7 +33,7 @@ public:
     ) const = 0;
 };
 
-std::unique_ptr<IAmd64OnlyInstructionMatcher> MakeAmd64OnlyInstructionMatcher(Amd64OnlyTarget target = Amd64OnlyTarget::Intel);
+std::unique_ptr<IAmd64OnlyInstructionMatcher> MakeAmd64OnlyInstructionMatcher(Amd64OnlyTarget target = Amd64OnlyTarget::Intel, bool reportRosettaHostFeatures = false);
 
 }
 

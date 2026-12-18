@@ -32,7 +32,7 @@ void Driver::lookupDispatch(std::uint64_t address, const Submission& submission,
 
             std::vector<std::pair<std::uint32_t, std::uint32_t>> liveData;
             const auto waitedBeforeValidate = profile ? Graphics::Recorder::ThreadWaitedMs() : 0.0;
-            if (!stampValidate()) {
+            if (!stampValidate() || variants.front()->linking != nullptr) {
                 const GuestMemory::ReadSiteScope site(GuestMemory::ReadSite::DispatchCache);
 
                 std::optional<SampledReadScope> sampling;
@@ -126,7 +126,7 @@ void Driver::lookupDispatch(std::uint64_t address, const Submission& submission,
                 compiledResult = variant->compiled;
                 if (dataHit) {
 
-                    liveWords = variant->words;
+                    liveWords = CapturedWords(*variant);
                     for (const auto& [position, value] : liveData) liveWords[position] = value;
                     regions.clear();
                     appendEntryRegions(*variant, regions, &liveWords);
@@ -135,7 +135,7 @@ void Driver::lookupDispatch(std::uint64_t address, const Submission& submission,
                     counters.dataWordsRefreshed += liveData.size();
                     ++counters.dataHitsByRank[rank];
                 }
-                if (stampValidate()) {
+                if (stampValidate() && variant->linking == nullptr) {
                     captured = variant->captured;
                 } else {
 

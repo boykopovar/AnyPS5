@@ -10,6 +10,7 @@ add_library(libSceAgc SHARED EXCLUDE_FROM_ALL
         ${CMAKE_CURRENT_SOURCE_DIR}/Cb/src/Registers.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Cb/src/Sync.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Command/src/Memory.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/Command/src/Memset.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Command/src/Control.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Command/src/Draw.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Command/src/RegisterDefaults.cpp
@@ -58,7 +59,7 @@ add_library(libSceAgc SHARED EXCLUDE_FROM_ALL
 )
 
 target_include_directories(libSceAgc PRIVATE ${LIBS_INCLUDE_DIR})
-target_link_libraries(libSceAgc PRIVATE libSceAgcDriver libc)
+target_link_libraries(libSceAgc PRIVATE libSceAgcDriver libkernel libc)
 
 foreach(runtimeLinkFlag IN ITEMS -static-libgcc -static-libstdc++ -static)
     string(REPLACE "${runtimeLinkFlag}" "" CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS}")
@@ -71,9 +72,10 @@ configure_windows_unwind(agc_command_tests)
 if(BUILD_TESTING)
     set_target_properties(agc_command_tests PROPERTIES EXCLUDE_FROM_ALL OFF)
     add_test(NAME agc_initialization COMMAND agc_command_tests defaults)
+    add_test(NAME agc_initialization_zero COMMAND agc_command_tests defaults-zero)
     add_test(NAME agc_commands COMMAND agc_command_tests)
     if(WIN32)
-        set_tests_properties(agc_initialization agc_commands PROPERTIES ENVIRONMENT_MODIFICATION
+        set_tests_properties(agc_initialization agc_initialization_zero agc_commands PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
 endif()
@@ -185,7 +187,7 @@ endif()
 
 add_test_executable(agc_semaphore_tests EXCLUDE_FROM_ALL tests/Semaphore.cpp)
 target_include_directories(agc_semaphore_tests PRIVATE ${LIBS_INCLUDE_DIR})
-target_link_libraries(agc_semaphore_tests PRIVATE libSceAgc libc)
+target_link_libraries(agc_semaphore_tests PRIVATE libSceAgc libSceAgcDriver libc)
 configure_windows_unwind(agc_semaphore_tests)
 if(BUILD_TESTING)
     set_target_properties(agc_semaphore_tests PROPERTIES EXCLUDE_FROM_ALL FALSE)
@@ -205,6 +207,20 @@ if(BUILD_TESTING)
     add_test(NAME agc_nop_and_compute_event COMMAND agc_nop_and_compute_event_tests)
     if(WIN32)
         set_tests_properties(agc_nop_and_compute_event PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
+endif()
+
+add_test_executable(agc_concurrent_allocation_tests EXCLUDE_FROM_ALL tests/ConcurrentAllocation.cpp)
+target_include_directories(agc_concurrent_allocation_tests PRIVATE ${LIBS_INCLUDE_DIR})
+target_link_libraries(agc_concurrent_allocation_tests PRIVATE libSceAgc libc)
+configure_windows_unwind(agc_concurrent_allocation_tests)
+if(BUILD_TESTING)
+    set_target_properties(agc_concurrent_allocation_tests PROPERTIES EXCLUDE_FROM_ALL OFF)
+    add_test(NAME agc_concurrent_allocation COMMAND agc_concurrent_allocation_tests)
+    set_tests_properties(agc_concurrent_allocation PROPERTIES TIMEOUT 60)
+    if(WIN32)
+        set_tests_properties(agc_concurrent_allocation PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
 endif()
@@ -299,6 +315,19 @@ if(BUILD_TESTING)
     endif()
 endif()
 
+add_test_executable(agc_release_mem_tests EXCLUDE_FROM_ALL tests/ReleaseMem.cpp)
+target_include_directories(agc_release_mem_tests PRIVATE ${LIBS_INCLUDE_DIR})
+target_link_libraries(agc_release_mem_tests PRIVATE libSceAgc libc)
+configure_windows_unwind(agc_release_mem_tests)
+if(BUILD_TESTING)
+    set_target_properties(agc_release_mem_tests PROPERTIES EXCLUDE_FROM_ALL FALSE)
+    add_test(NAME agc_release_mem COMMAND agc_release_mem_tests)
+    if(WIN32)
+        set_tests_properties(agc_release_mem PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
+endif()
+
 add_test_executable(agc_branch_patch_tests EXCLUDE_FROM_ALL
         tests/BranchPatch.cpp
         Command/src/Packet.cpp
@@ -362,6 +391,20 @@ if(BUILD_TESTING)
     add_test(NAME agc_instrumentation_query_size_tests COMMAND agc_instrumentation_query_size_tests)
     if(WIN32)
         set_tests_properties(agc_instrumentation_query_size_tests PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
+endif()
+
+add_test_executable(agc_default_cx_state_range_tests EXCLUDE_FROM_ALL tests/DefaultCxStateRange.cpp)
+target_include_directories(agc_default_cx_state_range_tests PRIVATE ${LIBS_INCLUDE_DIR})
+target_link_libraries(agc_default_cx_state_range_tests PRIVATE libSceAgc libc)
+configure_windows_unwind(agc_default_cx_state_range_tests)
+if(BUILD_TESTING)
+    set_target_properties(agc_default_cx_state_range_tests PROPERTIES EXCLUDE_FROM_ALL FALSE)
+    add_test(NAME agc_default_cx_state_range COMMAND agc_default_cx_state_range_tests)
+    set_tests_properties(agc_default_cx_state_range PROPERTIES TIMEOUT 30)
+    if(WIN32)
+        set_tests_properties(agc_default_cx_state_range PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
 endif()
