@@ -45,8 +45,10 @@ private:
 
 template <typename T>
 T ReadField(const Icu::StringPiece* self, std::size_t offset, const char* caller) {
+    const auto base = reinterpret_cast<std::uintptr_t>(self);
+    if (!self || offset > UINTPTR_MAX - base) GuestFault_nid_no_patch(caller);
     T value{};
-    if (!GuestCopyIn_nid_no_patch(&value, reinterpret_cast<const char*>(self) + offset, sizeof(value))) GuestFault_nid_no_patch(caller);
+    if (!GuestCopyIn_nid_no_patch(&value, reinterpret_cast<const void*>(base + offset), sizeof(value))) GuestFault_nid_no_patch(caller);
     return value;
 }
 

@@ -167,6 +167,8 @@ void CheckCompare() {
     Require(compare(&text, {end, 0}) == 1, "empty operand reads no bytes");
     CheckFault([&] { compare(&text, {"aa", 2}); }, "unreadable second byte");
     CheckFault([&] { compare(nullptr, {nullptr, 0}); }, "unreadable left piece");
+    auto* wrapped = reinterpret_cast<Icu::StringPiece*>(UINTPTR_MAX - offsetof(Icu::StringPiece, length) + 1);
+    CheckFault([&] { compare(wrapped, empty); }, "length field address wraps");
 }
 
 void CheckFindExport() {
