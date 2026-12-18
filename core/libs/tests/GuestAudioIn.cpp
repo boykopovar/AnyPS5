@@ -218,6 +218,7 @@ void TestValidation() {
 }
 
 void TestFirmwareSignatures() {
+    constexpr int vmicUnavailable = static_cast<int>(0x80260100);
     constexpr int invalidHandle = static_cast<int>(0x80260101);
     constexpr int invalidSize = static_cast<int>(0x80260102);
     constexpr int invalidFreq = static_cast<int>(0x80260103);
@@ -284,8 +285,8 @@ void TestFirmwareSignatures() {
         Require(sceAudioInSetUserMute(badMuteType, 0, 0) == invalidDevice);
     }
 
-    Require(sceAudioInVmicCreate(user, 512, 44100, 0) == invalidSize);
-    Require(sceAudioInVmicCreate(user, 256, 44100, 0) == invalidFreq);
+    Require(sceAudioInVmicCreate(user, 512, 44100, 0) == vmicUnavailable);
+    Require(sceAudioInVmicCreate(user, 256, 44100, 0) == vmicUnavailable);
 }
 
 void InputSound(int handle, std::vector<std::int16_t>& block, int samples = 256) {

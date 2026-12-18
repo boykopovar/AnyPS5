@@ -775,6 +775,36 @@ static void CheckIfFlags() {
         Require(Throws([interfaceId] { sceNetConfigDownInterface(interfaceId); }));
         Require(Throws([interfaceId] { sceNetConfigUpInterface(interfaceId); }));
     }
+    Require(sceNetConfigUnsetIfFlags(0, 0x1) == 0);
+    Require(sceNetConfigGetIfFlags(0, &flags) == 0);
+    Require(flags == 0x8048);
+    Require(sceNetConfigUnsetIfFlags(0, 0) == 0);
+    Require(sceNetConfigGetIfFlags(0, &flags) == 0);
+    Require(flags == 0x8048);
+    Require(sceNetConfigSetIfFlags(0, 0) == 0);
+    Require(sceNetConfigGetIfFlags(0, &flags) == 0);
+    Require(flags == 0x8048);
+    Require(sceNetConfigSetIfFlags(0, 0x1) == 0);
+    Require(sceNetConfigGetIfFlags(0, &flags) == 0);
+    Require(flags == 0x8049);
+    Require(sceNetConfigDownInterface(0) == 0);
+    Require(sceNetConfigUpInterfaceWithFlags(0, 0) == 0);
+    Require(sceNetConfigGetIfFlags(0, &flags) == 0);
+    Require(flags == 0x8049);
+    Require(sceNetConfigDownInterface(0) == 0);
+    Require(sceNetConfigUpInterfaceWithFlags(0, 0x1) == 0);
+    Require(sceNetConfigGetIfFlags(0, &flags) == 0);
+    Require(flags == 0x8049);
+    for (const std::uint32_t interfaceId : {1u, 4u, 10u, 0xffffffffu}) {
+        Require(Throws([interfaceId] { sceNetConfigSetIfFlags(interfaceId, 0x1); }));
+        Require(Throws([interfaceId] { sceNetConfigUnsetIfFlags(interfaceId, 0x1); }));
+        Require(Throws([interfaceId] { sceNetConfigUpInterfaceWithFlags(interfaceId, 0x1); }));
+    }
+    for (const std::uint32_t unsupportedFlags : {0x2u, 0x8u, 0x40u, 0x8000u, 0xffffffffu}) {
+        Require(Throws([unsupportedFlags] { sceNetConfigSetIfFlags(0, unsupportedFlags); }));
+        Require(Throws([unsupportedFlags] { sceNetConfigUnsetIfFlags(0, unsupportedFlags); }));
+        Require(Throws([unsupportedFlags] { sceNetConfigUpInterfaceWithFlags(0, unsupportedFlags); }));
+    }
 }
 
 static void CheckNetMemory() {
@@ -1049,7 +1079,14 @@ static void CheckListenerShutdown() {
 #ifdef _WIN32
     const int client = sceNetSocket("listener-shutdown-client", 2, 1, 6);
     Require(client >= 0 && sceNetConnect(client, address.data(), size) == 0);
-    const int queued = sceNetAccept(listener, nullptr, nullptr);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+    int queued = -1;
+    do {
+        queued = sceNetAccept(listener, nullptr, nullptr);
+        if (queued >= 0) break;
+        Require(Failed(queued, 53));
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    } while (std::chrono::steady_clock::now() < deadline);
     Require(queued >= 0);
     for (const int descriptor : {queued, client}) Require(sceNetSocketClose(descriptor) == 0);
 #endif

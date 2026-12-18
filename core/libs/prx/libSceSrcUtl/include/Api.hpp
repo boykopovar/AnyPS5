@@ -16,6 +16,6 @@ int APS5_VABI sceSrcUtilityInitialize(std::uint32_t channels, std::uint32_t mode
 int APS5_VABI sceSrcUtilityInitializeEx(std::uint32_t* context);
 int APS5_VABI sceSrcUtilityResample(void* handle, std::int32_t inputSamples, const void* inputBuffer, std::int32_t maxOutputSamples, void* outputBuffer, std::uint32_t* outputSamples);
 int APS5_VABI sceSrcUtilitySetPriority(void* handle, std::uint32_t priority);
-int APS5_VABI sceSrcUtilityTerminateEx();
+int APS5_VABI sceSrcUtilityTerminateEx(const std::uint32_t* context);
 
 }
