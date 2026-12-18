@@ -201,6 +201,7 @@ static_assert(offsetof(Asn1Object_nid_no_patch, data) == 24);
 static_assert(offsetof(Asn1Object_nid_no_patch, flags) == 32);
 
 Asn1Object_nid_no_patch* DuplicateObject_nid_no_patch(const Asn1Object_nid_no_patch* source);
+LibreSslX509NameEntry* X509_NAME_ENTRY_dup_nid_no_patch(const LibreSslX509NameEntry* entry);
 
 struct LibreSsl3X509Validity {
     void* notBefore;
