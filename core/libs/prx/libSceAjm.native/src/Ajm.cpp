@@ -1669,11 +1669,17 @@ void RunPcm(Instance& instance, const JobHeader& job, const AjmBuffer* inputs, c
     const std::size_t frames = input.size() / inputFrameBytes;
     const double ratio = instance.resampler.ratio;
     const std::size_t room = pcmOutputs.Room() / (channels * sampleBytes);
+    std::size_t outputFrames = 0;
+    if (ratio == 1.0) {
+        if (room < frames) NotImplemented_nid_no_patch("AJM codec 23 run whose output cannot hold the whole resampled input");
+    } else {
+        while (outputFrames < room && static_cast<double>(outputFrames) * ratio < static_cast<double>(frames)) ++outputFrames;
+        if (static_cast<double>(outputFrames) * ratio < static_cast<double>(frames)) NotImplemented_nid_no_patch("AJM codec 23 run whose output cannot hold the whole resampled input");
+    }
     instance.bitstreamScratch.resize(input.size());
     input.Copy(0, instance.bitstreamScratch.data(), instance.bitstreamScratch.size());
     const std::uint8_t* inputData = instance.bitstreamScratch.data();
     if (ratio == 1.0) {
-        if (room < frames) NotImplemented_nid_no_patch("AJM codec 23 run whose output cannot hold the whole resampled input");
         if (encoding == 0) {
             pcmOutputs.Emit(inputData, frames * inputFrameBytes);
         } else {
@@ -1698,9 +1704,6 @@ void RunPcm(Instance& instance, const JobHeader& job, const AjmBuffer* inputs, c
             pcmOutputs.Emit(out, totalSamples * sampleBytes);
         }
     } else {
-        std::size_t outputFrames = 0;
-        while (outputFrames < room && static_cast<double>(outputFrames) * ratio < static_cast<double>(frames)) ++outputFrames;
-        if (static_cast<double>(outputFrames) * ratio < static_cast<double>(frames)) NotImplemented_nid_no_patch("AJM codec 23 run whose output cannot hold the whole resampled input");
         if (encoding == 0) {
             ResamplePcmInput<0>(inputData, frames, channels, ratio, outputFrames, sampleBytes, pcmOutputs);
         } else if (encoding == 1) {
