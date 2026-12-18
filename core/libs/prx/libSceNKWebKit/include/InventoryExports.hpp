@@ -2842,8 +2842,6 @@ void APS5_VABI _ZN7WebCore24FrameDestructionObserver14willDetachPageEv();
 int APS5_VABI _ZN7WebCore24FrameDestructionObserverD0Ev();
 int APS5_VABI _ZN7WebCore24FrameDestructionObserverD1Ev();
 int APS5_VABI _ZN7WebCore24FrameDestructionObserverD2Ev();
-int APS5_VABI _ZN7WebCore24ImmutableStylePropertiesD1Ev();
-int APS5_VABI _ZN7WebCore24ImmutableStylePropertiesD2Ev();
 int APS5_VABI _ZN7WebCore24JSDeprecatedCSSOMCounter9toWrappedERN3JSC2VMENS1_7JSValueE();
 int APS5_VABI _ZN7WebCore24MatrixTransformOperation6createERKNS_20TransformationMatrixE();
 int APS5_VABI _ZN7WebCore24StorageNamespaceProvider21localStorageNamespaceEN3PAL9SessionIDE();
