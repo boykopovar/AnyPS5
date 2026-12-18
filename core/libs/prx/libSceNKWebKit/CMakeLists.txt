@@ -140,3 +140,17 @@ if(BUILD_TESTING)
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceNKWebKit>")
     endif()
 endif()
+
+if(BUILD_TESTING)
+    add_test_executable(guest_nkwebkit_scale3d_tests
+        ${LIBS_INCLUDE_DIR}/tests/GuestNKWebKitScale3d.cpp src/TransformationMatrixScale3d.cpp)
+    target_include_directories(guest_nkwebkit_scale3d_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_nkwebkit_scale3d_tests PRIVATE libc)
+    configure_windows_unwind(guest_nkwebkit_scale3d_tests)
+    add_test(NAME guest_nkwebkit_scale3d COMMAND guest_nkwebkit_scale3d_tests)
+    set_tests_properties(guest_nkwebkit_scale3d PROPERTIES TIMEOUT 20)
+    if(WIN32)
+        set_tests_properties(guest_nkwebkit_scale3d PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
+endif()
