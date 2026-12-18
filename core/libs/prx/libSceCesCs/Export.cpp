@@ -179,10 +179,6 @@ bool sbcToUnicodeByIndex(uint8_t profIdx, uint8_t sbc, uint32_t& code) {
     return code != 0 && code != SingleByte::Unassigned;
 }
 
-bool sbcToUnicode(const uint8_t* profile, uint8_t sbc, uint32_t& code) {
-    return sbcToUnicodeByIndex(sbcProfileIndex(profile), sbc, code);
-}
-
 int sbcErrorByIndex(uint8_t profIdx, uint8_t sbc, uint32_t& code) {
     if (sbc >= 0x80 && profIdx >= 4 && SingleByte::SEVEN_BIT[profIdx - 4]) return CES_ERROR_INVALID_ENCODE;
     return sbcToUnicodeByIndex(profIdx, sbc, code) ? 0 : CES_ERROR_UNASSIGNED_CODE;

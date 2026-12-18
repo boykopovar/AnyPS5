@@ -12,6 +12,7 @@
 #include "prx/libc/include/GuestArena.hpp"
 
 #include <algorithm>
+#include <cerrno>
 #include <cstdint>
 #include <limits>
 #include <stdexcept>
@@ -420,5 +421,33 @@ int APS5_VABI sceFreeTypeOtOutlineGetBBox_nid_no_patch(GuestOutline* outline, Gu
     return 0;
 }
 APS5_EXPORT("0Aal-TIC4so", sceFreeTypeOtOutlineGetBBox_nid_no_patch);
+
+int APS5_VABI sceFreeTypeOtOutlineGetOrientation_nid_no_patch(GuestOutline* outline) {
+    if (!outline) return OrientationTrueType;
+    const int savedErrno = errno;
+    GuestOutline header{};
+    if (!GuestCopyIn_nid_no_patch(&header, outline, sizeof(header))) {
+        errno = savedErrno;
+        GuestFault_nid_no_patch(__func__);
+    }
+    if (static_cast<std::int16_t>(header.n_points) <= 0) {
+        errno = savedErrno;
+        return OrientationTrueType;
+    }
+    if (static_cast<std::int16_t>(header.n_contours) <= 0) {
+        errno = savedErrno;
+        return OrientationNone;
+    }
+    if (!header.points || !header.contours) {
+        errno = savedErrno;
+        GuestFault_nid_no_patch(__func__);
+    }
+    Points points(header, __func__);
+    Contours contourEnds(header, __func__);
+    errno = savedErrno;
+    if (!points.Readable() || !contourEnds.Readable()) GuestFault_nid_no_patch(__func__);
+    return Orientation(header, points, contourEnds, __func__);
+}
+APS5_EXPORT("weVsBCT+TTQ", sceFreeTypeOtOutlineGetOrientation_nid_no_patch);
 
 }

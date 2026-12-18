@@ -1079,7 +1079,14 @@ static void CheckListenerShutdown() {
 #ifdef _WIN32
     const int client = sceNetSocket("listener-shutdown-client", 2, 1, 6);
     Require(client >= 0 && sceNetConnect(client, address.data(), size) == 0);
-    const int queued = sceNetAccept(listener, nullptr, nullptr);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+    int queued = -1;
+    do {
+        queued = sceNetAccept(listener, nullptr, nullptr);
+        if (queued >= 0) break;
+        Require(Failed(queued, 53));
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    } while (std::chrono::steady_clock::now() < deadline);
     Require(queued >= 0);
     for (const int descriptor : {queued, client}) Require(sceNetSocketClose(descriptor) == 0);
 #endif

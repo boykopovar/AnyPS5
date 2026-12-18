@@ -141,6 +141,8 @@ constexpr int X509Library = 11;
 constexpr int AnyFunction = 0xfff;
 constexpr int MallocFailure = 65;
 constexpr int InvalidCall = 65;
+constexpr int VerifyOk = 0;
+constexpr std::uint64_t ExtensionInvalid = 0x80;
 constexpr std::uint64_t UseCheckTime = 0x2;
 constexpr std::uint64_t TrustedFirst = 0x8000;
 constexpr std::uint64_t InheritDefault = 0x1;
@@ -164,11 +166,6 @@ int APS5_VABI NullCallback(int ok, LibreSslX509StoreContext*) {
 
 int APS5_VABI GetIssuer(LibreSsl3X509**, LibreSslX509StoreContext*, LibreSsl3X509*) {
     NotImplemented_nid_no_patch("X509_STORE_CTX_get1_issuer");
-    return 0;
-}
-
-int APS5_VABI CheckIssued(LibreSslX509StoreContext*, LibreSsl3X509*, LibreSsl3X509*) {
-    NotImplemented_nid_no_patch("X509_STORE_CTX: check_issued");
     return 0;
 }
 
@@ -328,6 +325,16 @@ struct SavedErrno {
     int value = errno;
     ~SavedErrno() { errno = value; }
 };
+
+int APS5_VABI CheckIssued(LibreSslX509StoreContext*, LibreSsl3X509* subject, LibreSsl3X509* issuer) {
+    if (X509_check_issued_nid_postfix(reinterpret_cast<LibreSslX509*>(issuer), reinterpret_cast<LibreSslX509*>(subject)) != VerifyOk)
+        return 0;
+    const auto issuerFields = CopyIn(reinterpret_cast<const LibreSslX509*>(issuer), __func__);
+    const auto subjectFields = CopyIn(reinterpret_cast<const LibreSslX509*>(subject), __func__);
+    if ((issuerFields.extensionFlags & ExtensionInvalid) != 0 || (subjectFields.extensionFlags & ExtensionInvalid) != 0)
+        return 0;
+    return 1;
+}
 
 }
 
