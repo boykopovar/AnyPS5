@@ -14,6 +14,7 @@
 #else
 #include <sys/mman.h>
 #endif
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -22,8 +23,28 @@
 #include <cstring>
 #include <initializer_list>
 #include <iostream>
+#include <mutex>
 #include <string>
 #include <vector>
+
+namespace AgcDriver::DriverDetail {
+
+struct DriverTestAccess {
+    static std::size_t PriorValueSetCount() {
+        auto& driver = Driver::Get();
+        std::lock_guard lock(driver.dispatchCacheMutex);
+        return driver.priorValueSets.size();
+    }
+
+    static void ClassifyDiffering(std::uint64_t program, std::uint64_t key, const DispatchVariant& old, const DispatchVariant& fresh) {
+        auto& driver = Driver::Get();
+        std::lock_guard lock(driver.dispatchCacheMutex);
+        EntryCounters counters{};
+        driver.classifyDiffering(program, key, old, fresh, nullptr, counters);
+    }
+};
+
+}
 
 namespace {
 
@@ -112,6 +133,25 @@ void AlternatingValueSets(const GuestBlock& block) {
     Require(totals.matched == 3, "the three dispatches bringing a value set seen before did not all match it (" + std::to_string(totals.matched) + ")");
 }
 
+void BoundedValueSets() {
+    using AgcDriver::DriverDetail::DriverTestAccess;
+    constexpr std::size_t Entries = 8;
+    const AgcDriver::DriverDetail::DispatchVariant old{};
+    const AgcDriver::DriverDetail::DispatchVariant fresh{};
+    std::size_t peak = 0;
+    bool keptAfterEviction = false;
+    for (std::uint64_t index = 0; index < Entries * 4; ++index) {
+        const auto before = DriverTestAccess::PriorValueSetCount();
+        DriverTestAccess::ClassifyDiffering(0, 0x1000u + index, old, fresh);
+        const auto after = DriverTestAccess::PriorValueSetCount();
+        peak = std::max(peak, after);
+        if (before == Entries) keptAfterEviction = after > 0;
+        Require(after <= Entries, "the differing value set history grew past the dispatch cache entry cap (" + std::to_string(after) + ")");
+    }
+    Require(peak == Entries, "the differing value set history did not reach the dispatch cache entry cap (" + std::to_string(peak) + ")");
+    Require(keptAfterEviction, "the differing value set history was cleared instead of partially evicted");
+}
+
 }
 
 int main() {
@@ -119,9 +159,11 @@ int main() {
 #ifdef _WIN32
         _putenv_s("APS5_PROFILE_DRAW", "1");
         _putenv_s("APS5_DISPATCH_VARIANTS", "1");
+        _putenv_s("APS5_DISPATCH_CACHE_ENTRIES", "8");
 #else
         setenv("APS5_PROFILE_DRAW", "1", 1);
         setenv("APS5_DISPATCH_VARIANTS", "1", 1);
+        setenv("APS5_DISPATCH_CACHE_ENTRIES", "8", 1);
 #endif
         {
             const auto device = OpenVulkanTestDevice();
@@ -130,8 +172,9 @@ int main() {
         GuestBlock block;
         std::memcpy(block.Bytes(0), Code.data(), sizeof(Code));
         AlternatingValueSets(block);
+        BoundedValueSets();
         AgcDriverShutdown_nid_postfix();
-        std::puts("dispatch differing value sets: the differing statistics recognize a value set they saw before");
+        std::puts("dispatch differing value sets: the differing statistics recognize a value set they saw before and keep their history bounded");
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

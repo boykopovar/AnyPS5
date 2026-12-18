@@ -2,6 +2,7 @@
 #include <cerrno>
 #include <cstddef>
 #include <cstring>
+#include <memory>
 #include <new>
 #include <stdexcept>
 #include <string>
@@ -23,12 +24,22 @@ struct Pkey {
     void* attributes;
 };
 static_assert(sizeof(int) == 4 && sizeof(void*) == 8, "layout assumes LP64");
+static_assert(sizeof(Pkey) == 56);
+static_assert(offsetof(Pkey, type) == 0);
+static_assert(offsetof(Pkey, saveType) == 4);
+static_assert(offsetof(Pkey, references) == 8);
+static_assert(offsetof(Pkey, ameth) == 16);
+static_assert(offsetof(Pkey, engine) == 24);
+static_assert(offsetof(Pkey, key) == 32);
+static_assert(offsetof(Pkey, saveParameters) == 40);
+static_assert(offsetof(Pkey, attributes) == 48);
 
 constexpr int PkeyRsa = 6;
 constexpr int PkeyEc = 408;
 constexpr int LibraryEvp = 6;
 constexpr int FunctionUnknown = 0xfff;
 constexpr int ReasonDifferentKeyTypes = 101;
+constexpr int ReasonMallocFailure = 65;
 constexpr int ReasonMissingParameters = 103;
 constexpr int ReasonExpectingAnRsaKey = 127;
 constexpr int ReasonExpectingAnEcKey = 142;
@@ -81,12 +92,19 @@ void FreeKey(Pkey& pkey) {
 extern "C" {
 
 void* APS5_VABI EVP_PKEY_new_nid_postfix(void) {
-    auto* pkey = static_cast<Pkey*>(malloc_nid_postfix(sizeof(Pkey)));
-    if (!pkey) return nullptr;
-    std::memset(pkey, 0, sizeof(Pkey));
-    pkey->references = 1;
-    pkey->saveParameters = 1;
-    return pkey;
+    const auto freeKey = [](Pkey* key) { free_nid_postfix(key); };
+    std::unique_ptr<Pkey, decltype(freeKey)> pkey(static_cast<Pkey*>(malloc_nid_postfix(sizeof(Pkey))), freeKey);
+    if (!pkey) {
+        LibreSslPutError_nid_no_patch(LibraryEvp, FunctionUnknown, ReasonMallocFailure);
+        return nullptr;
+    }
+    Pkey initial{};
+    std::memset(&initial, 0, sizeof(initial));
+    initial.references = 1;
+    initial.saveParameters = 1;
+    if (!GuestCopyOut_nid_no_patch(pkey.get(), &initial, sizeof(initial)))
+        throw std::invalid_argument(std::string(__func__) + ": unwritable key");
+    return pkey.release();
 }
 
 void APS5_VABI EVP_PKEY_free_nid_postfix(void* value) {
