@@ -991,6 +991,99 @@ void TestAliasedDirectBatch(const Fixture& fixture) {
     cleanup();
 }
 
+void TestFlexibleBatch(const Fixture& fixture) {
+    constexpr std::size_t SliceBytes = 0x10000;
+    constexpr std::size_t SliceCount = 8;
+    constexpr std::size_t TotalBytes = SliceBytes * SliceCount;
+    void* flex = nullptr;
+    Require(sceKernelMapFlexibleMemory(&flex, TotalBytes, 0x33, 0) == 0 && flex != nullptr,
+            "cannot map flexible memory for APR batch test");
+    const auto cleanup = [&] {
+        if (flex) sceKernelReleaseFlexibleMemory(flex, TotalBytes);
+    };
+    try {
+        auto* base = static_cast<std::uint8_t*>(flex);
+        for (std::size_t round = 0; round < 4; ++round) {
+            std::memset(base, 0xCC, TotalBytes);
+            std::vector<std::uint8_t> commands;
+            std::array<std::uint64_t, SliceCount> offsets{};
+            for (std::size_t i = 0; i < SliceCount; ++i) {
+                offsets[i] = ((round * 131071ull + i * 262147ull) % (FileBytes - SliceBytes));
+                Append(commands, Apr::ReadFileCommand{{Apr::Opcode::ReadFile, sizeof(Apr::ReadFileCommand)},
+                    fixture.Id(), 0, reinterpret_cast<std::uint64_t>(base + i * SliceBytes), SliceBytes, offsets[i]});
+            }
+            const auto bytes = static_cast<std::uint32_t>(commands.size());
+            Apr::CommandBufferObject buffer{Apr::BufferType::Generic, 0, bytes, static_cast<std::uint32_t>(SliceCount), bytes, commands.data()};
+            std::uint32_t id = 0;
+            Require(sceKernelAprSubmitCommandBufferAndGetId(&buffer, 0, &id) == 0 && id != 0,
+                    "flexible memory batch submit failed");
+            Require(sceKernelAprWaitCommandBuffer(id) == 0, "flexible memory batch wait failed");
+            for (std::size_t i = 0; i < SliceCount; ++i) {
+                const auto* slice = base + i * SliceBytes;
+                for (std::size_t b = 0; b < SliceBytes; ++b) {
+                    Require(slice[b] == FileByte(offsets[i] + b), "flexible memory batch read mismatch");
+                }
+            }
+        }
+    } catch (...) {
+        cleanup();
+        throw;
+    }
+    cleanup();
+}
+
+void TestAliasedSharedMemoryBatch(const Fixture& fixture) {
+    constexpr std::size_t AliasBytes = 0x10000;
+    int fdA = -1;
+    int fdB = -1;
+    void* aliasA = nullptr;
+    void* aliasB = nullptr;
+    const auto cleanup = [&] {
+        if (aliasB) sceKernelMunmap(reinterpret_cast<std::uint64_t>(aliasB), AliasBytes);
+        if (aliasA) sceKernelMunmap(reinterpret_cast<std::uint64_t>(aliasA), AliasBytes);
+        if (fdB >= 0) close_nid_postfix(fdB);
+        if (fdA >= 0) close_nid_postfix(fdA);
+    };
+    try {
+        Require(sceKernelJitCreateSharedMemory("apr_alias", AliasBytes, 0x3, &fdA) == 0 && fdA >= 0,
+                "cannot create shared memory for APR alias test");
+        Require(sceKernelJitCreateAliasOfSharedMemory(fdA, 0x3, &fdB) == 0 && fdB >= 0,
+                "cannot alias shared memory for APR alias test");
+        Require(sceKernelJitMapSharedMemory(fdA, 0x3, &aliasA) == 0 && aliasA != nullptr,
+                "cannot map first shared memory alias");
+        Require(sceKernelJitMapSharedMemory(fdB, 0x3, &aliasB) == 0 && aliasB != nullptr,
+                "cannot map second shared memory alias");
+        Require(aliasA != aliasB, "aliased shared memory mappings did not produce distinct virtual addresses");
+        auto* viewA = static_cast<std::uint8_t*>(aliasA);
+        auto* viewB = static_cast<std::uint8_t*>(aliasB);
+        for (std::size_t round = 0; round < 24; ++round) {
+            const std::uint64_t offsetA = ((round * 131071ull) % (FileBytes - AliasBytes));
+            const std::uint64_t offsetB = ((offsetA + 262147ull) % (FileBytes - AliasBytes));
+            std::memset(viewA, 0xCC, AliasBytes);
+            std::vector<std::uint8_t> commands;
+            Append(commands, Apr::ReadFileCommand{{Apr::Opcode::ReadFile, sizeof(Apr::ReadFileCommand)},
+                fixture.Id(), 0, reinterpret_cast<std::uint64_t>(viewA), AliasBytes, offsetA});
+            Append(commands, Apr::ReadFileCommand{{Apr::Opcode::ReadFile, sizeof(Apr::ReadFileCommand)},
+                fixture.Id(), 0, reinterpret_cast<std::uint64_t>(viewB), AliasBytes, offsetB});
+            const auto bytes = static_cast<std::uint32_t>(commands.size());
+            Apr::CommandBufferObject buffer{Apr::BufferType::Generic, 0, bytes, 2, bytes, commands.data()};
+            std::uint32_t id = 0;
+            Require(sceKernelAprSubmitCommandBufferAndGetId(&buffer, 0, &id) == 0 && id != 0,
+                    "aliased shared memory batch submit failed");
+            Require(sceKernelAprWaitCommandBuffer(id) == 0, "aliased shared memory batch wait failed");
+            for (std::size_t i = 0; i < AliasBytes; ++i) {
+                const auto expected = FileByte(offsetB + i);
+                Require(viewA[i] == expected && viewB[i] == expected,
+                        "aliased shared memory batch reads raced instead of executing in submission order");
+            }
+        }
+    } catch (...) {
+        cleanup();
+        throw;
+    }
+    cleanup();
+}
+
 void TestConcurrentBatch(const Fixture& fixture) {
     constexpr int Enoent = static_cast<int>(0x80020002);
     constexpr int Eio = static_cast<int>(0x80020005);
@@ -1301,6 +1394,8 @@ void TestConcurrentBatch(const Fixture& fixture) {
         throw;
     }
     TestAliasedDirectBatch(fixture);
+    TestFlexibleBatch(fixture);
+    TestAliasedSharedMemoryBatch(fixture);
 }
 
 std::uint64_t NextRng(std::uint64_t& state) {
@@ -1435,6 +1530,8 @@ int main(int argc, char** argv) {
         } else if (mode == "order") {
             TestSubmitOrder();
             TestAliasedDirectBatch(fixture);
+            TestFlexibleBatch(fixture);
+            TestAliasedSharedMemoryBatch(fixture);
         } else if (mode == "completion_store") {
             TestCompletionStore();
         } else if (mode == "concurrent") {

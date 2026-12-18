@@ -70,6 +70,9 @@ struct AprFile {
     bool archived = false;
     bool cacheHandle = false;
     AppArchiveNode node{};
+    mutable std::mutex eligibilityLock;
+    mutable std::atomic<std::uint64_t> checkedGeneration{0};
+    mutable std::atomic<bool> checkedEligible{false};
 };
 
 std::mutex& g_filesLock = *new std::mutex();
@@ -245,8 +248,17 @@ bool _isReadOnlyAppContent(const char* guestPath, const std::filesystem::path& r
 
 bool _isCacheEligible(const AprFile& file, std::uint64_t currentGeneration) {
     if (!file.cacheHandle) return false;
-    if (file.aliasGeneration == currentGeneration) return true;
-    return _isReadOnlyAppContent(file.guestPath.c_str(), file.path);
+    if (file.checkedGeneration.load(std::memory_order_acquire) == currentGeneration) {
+        return file.checkedEligible.load(std::memory_order_relaxed);
+    }
+    std::lock_guard lock(file.eligibilityLock);
+    if (file.checkedGeneration.load(std::memory_order_relaxed) == currentGeneration) {
+        return file.checkedEligible.load(std::memory_order_relaxed);
+    }
+    const bool eligible = _isReadOnlyAppContent(file.guestPath.c_str(), file.path);
+    file.checkedEligible.store(eligible, std::memory_order_relaxed);
+    file.checkedGeneration.store(currentGeneration, std::memory_order_release);
+    return eligible;
 }
 
 bool _resolve(const char* guestPath, std::uint32_t* id, std::uint64_t* size) {
@@ -282,6 +294,8 @@ bool _resolve(const char* guestPath, std::uint32_t* id, std::uint64_t* size) {
         entry->archived = archived;
         entry->cacheHandle = cacheHandle;
         entry->node = node;
+        entry->checkedGeneration.store(aliasGeneration, std::memory_order_relaxed);
+        entry->checkedEligible.store(cacheHandle, std::memory_order_relaxed);
         found = g_idsByPath.emplace(key, static_cast<std::uint32_t>(g_files.size())).first;
         g_files.push_back(std::move(entry));
     } else {
@@ -298,6 +312,8 @@ bool _resolve(const char* guestPath, std::uint32_t* id, std::uint64_t* size) {
             updated->archived = archived;
             updated->cacheHandle = cacheHandle;
             updated->node = node;
+            updated->checkedGeneration.store(aliasGeneration, std::memory_order_relaxed);
+            updated->checkedEligible.store(cacheHandle, std::memory_order_relaxed);
             current = std::move(updated);
         }
     }
@@ -941,7 +957,22 @@ void _clearHandleCacheOnAliasChange() {
     _handleCache().MaybeClearForAliasChange();
 }
 
-bool _destinationsMayAlias(const Apr::ReadFileCommand& a, const Apr::ReadFileCommand& b);
+struct PhysicalInterval {
+    std::uint64_t start;
+    std::uint64_t end;
+};
+
+struct DestinationAliasInfo {
+    std::uint64_t begin = 0;
+    std::uint64_t end = 0;
+    bool classified = false;
+    bool mayAliasAny = false;
+    std::vector<PhysicalInterval> phys;
+};
+
+void _snapshotAmmWindow(std::uintptr_t& base, std::uint64_t& end);
+void _classifyDestination(const Apr::ReadFileCommand& command, std::uintptr_t ammBase, std::uint64_t ammEnd, DestinationAliasInfo& info);
+bool _destinationsMayAlias(const DestinationAliasInfo& a, const DestinationAliasInfo& b);
 
 int _readArchived(const AprFile& file, const Apr::ReadFileCommand& command) {
     const GuestArena::HostWrite destination(reinterpret_cast<void*>(command.destination), command.size);
@@ -1115,9 +1146,28 @@ void _executeReads(const std::vector<Apr::ReadFileCommand>& commands, int& statu
         if (handleChunkOutcome(slot, ok, transferred, err)) driveSlot(slotIndex);
     };
 
-    const auto hasActiveOverlap = [&](const Apr::ReadFileCommand& candidate) {
+    std::vector<DestinationAliasInfo> aliasInfos;
+    std::uintptr_t batchAmmBase = 0;
+    std::uint64_t batchAmmEnd = 0;
+    const auto ensureClassified = [&](std::size_t cmdIndex) -> const DestinationAliasInfo& {
+        if (aliasInfos.empty()) {
+            aliasInfos.resize(commands.size());
+            _snapshotAmmWindow(batchAmmBase, batchAmmEnd);
+        }
+        auto& info = aliasInfos[cmdIndex];
+        if (!info.classified) _classifyDestination(commands[cmdIndex], batchAmmBase, batchAmmEnd, info);
+        return info;
+    };
+
+    const auto hasActiveOverlap = [&](std::size_t candidateIndex) {
+        const auto& candidate = commands[candidateIndex];
         for (const auto& slot : slots) {
-            if (slot.active && _destinationsMayAlias(slot.command, candidate)) {
+            if (!slot.active) continue;
+            if (slot.command.size == 0 || candidate.size == 0) continue;
+            if (_rangesOverlap(slot.command.destination, slot.command.size, candidate.destination, candidate.size)) {
+                return true;
+            }
+            if (_destinationsMayAlias(ensureClassified(slot.orderIndex), ensureClassified(candidateIndex))) {
                 return true;
             }
         }
@@ -1193,7 +1243,7 @@ void _executeReads(const std::vector<Apr::ReadFileCommand>& commands, int& statu
                 }
             }
             if (freeSlot == MaxConcurrentReads) break;
-            if (hasActiveOverlap(commands[nextIndex])) break;
+            if (hasActiveOverlap(nextIndex)) break;
             startCommand(freeSlot, nextIndex);
             ++nextIndex;
         }
@@ -1261,13 +1311,24 @@ void _executeReads(const std::vector<Apr::ReadFileCommand>& commands, int& statu
     } else {
         std::vector<int> waveErrors(commands.size(), 0);
         std::vector<char> waveDeferred(commands.size(), 0);
+        std::vector<DestinationAliasInfo> aliasInfos(commands.size());
+        std::uintptr_t batchAmmBase = 0;
+        std::uint64_t batchAmmEnd = 0;
+        _snapshotAmmWindow(batchAmmBase, batchAmmEnd);
+        const auto ensureClassified = [&](std::size_t cmdIndex) -> const DestinationAliasInfo& {
+            auto& info = aliasInfos[cmdIndex];
+            if (!info.classified) _classifyDestination(commands[cmdIndex], batchAmmBase, batchAmmEnd, info);
+            return info;
+        };
         std::size_t waveStart = 0;
         while (waveStart < commands.size()) {
             std::size_t waveEnd = waveStart;
             while (waveEnd < commands.size() && waveEnd - waveStart < MaxConcurrentReads) {
                 bool conflicts = false;
                 for (std::size_t j = waveStart; j < waveEnd; ++j) {
-                    if (_destinationsMayAlias(commands[j], commands[waveEnd])) {
+                    if (commands[j].size == 0 || commands[waveEnd].size == 0) continue;
+                    if (_rangesOverlap(commands[j].destination, commands[j].size, commands[waveEnd].destination, commands[waveEnd].size) ||
+                        _destinationsMayAlias(ensureClassified(j), ensureClassified(waveEnd))) {
                         conflicts = true;
                         break;
                     }
@@ -1502,11 +1563,6 @@ void _ammCheckRange(AmmState& state, std::uint64_t address, std::uint64_t size) 
     if (address < base || size > AmmReservedBytes || address - base > AmmReservedBytes - size) throw std::runtime_error("AMM: range outside the AMM virtual address range");
 }
 
-struct PhysicalInterval {
-    std::uint64_t start;
-    std::uint64_t end;
-};
-
 void _pushPhysicalInterval(std::vector<PhysicalInterval>& out, std::uint64_t start, std::uint64_t end) {
     if (start >= end) return;
     if (!out.empty() && out.back().end == start) {
@@ -1516,118 +1572,86 @@ void _pushPhysicalInterval(std::vector<PhysicalInterval>& out, std::uint64_t sta
     out.push_back({start, end});
 }
 
-bool _verifyPrivateBackingSegment(std::uint64_t cur, std::uint64_t segLimit, std::uint64_t& nextCur) {
-#ifdef _WIN32
-    MEMORY_BASIC_INFORMATION mbi{};
-    if (VirtualQuery(reinterpret_cast<LPCVOID>(static_cast<std::uintptr_t>(cur)), &mbi, sizeof(mbi)) == 0) return false;
-    if (mbi.State != MEM_COMMIT || mbi.Type != MEM_PRIVATE) return false;
-    const auto maxU64 = (std::numeric_limits<std::uint64_t>::max)();
-    const auto base = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(mbi.BaseAddress));
-    const auto regionEnd = mbi.RegionSize <= maxU64 - base ? base + mbi.RegionSize : maxU64;
-    if (regionEnd <= cur) return false;
-    nextCur = std::min(segLimit, regionEnd);
-    return nextCur > cur;
-#elif defined(__linux__)
-    std::FILE* maps = std::fopen("/proc/self/maps", "r");
-    if (!maps) return false;
-    char buf[256];
-    bool found = false;
-    while (std::fgets(buf, sizeof(buf), maps) != nullptr) {
-        const std::size_t len = std::strlen(buf);
-        if (len == 0 || buf[len - 1] != '\n') {
-            int ch = 0;
-            while ((ch = std::fgetc(maps)) != EOF && ch != '\n') {}
-        }
-        char* p = buf;
-        const std::uint64_t start = std::strtoull(p, &p, 16);
-        if (*p != '-') continue;
-        const std::uint64_t end = std::strtoull(p + 1, &p, 16);
-        if (*p != ' ') continue;
-        while (*p == ' ') ++p;
-        if (p[0] == '\0' || p[1] == '\0' || p[2] == '\0' || p[3] == '\0') continue;
-        if (end <= cur) continue;
-        if (start > cur) break;
-        if (p[3] != 'p') break;
-        nextCur = std::min(segLimit, end);
-        found = nextCur > cur;
-        break;
-    }
-    std::fclose(maps);
-    return found;
-#else
-    static_cast<void>(cur);
-    static_cast<void>(segLimit);
-    static_cast<void>(nextCur);
-    return false;
-#endif
+void _snapshotAmmWindow(std::uintptr_t& base, std::uint64_t& end) {
+    base = _amm().publishedBase.load(std::memory_order_acquire);
+    end = base != 0 ? static_cast<std::uint64_t>(base) + AmmReservedBytes : 0;
 }
 
-bool _appendPhysicalRanges(
-    std::uint64_t begin,
-    std::uint64_t end,
+void _classifyDestination(
+    const Apr::ReadFileCommand& command,
     std::uintptr_t ammBase,
     std::uint64_t ammEnd,
-    std::vector<PhysicalInterval>& out) {
+    DestinationAliasInfo& info) {
+    info.classified = true;
+    info.mayAliasAny = false;
+    info.phys.clear();
+    if (command.size == 0) {
+        info.begin = command.destination;
+        info.end = command.destination;
+        return;
+    }
     const auto maxU64 = (std::numeric_limits<std::uint64_t>::max)();
-    std::uint64_t cur = begin;
-    while (cur < end) {
+    info.begin = command.destination;
+    info.end = command.size <= maxU64 - command.destination ? command.destination + command.size : maxU64;
+    std::uint64_t cur = info.begin;
+    while (cur < info.end) {
         if (ammBase != 0 && cur >= ammBase && cur < ammEnd) {
             std::lock_guard lock(_amm().lock);
-            while (cur < end && cur < ammEnd) {
+            while (cur < info.end && cur < ammEnd) {
                 const std::uint64_t page = (cur / PS5_PAGE_SIZE) * PS5_PAGE_SIZE;
                 const auto found = _amm().pages.find(page);
-                if (found == _amm().pages.end()) return false;
+                if (found == _amm().pages.end()) {
+                    info.mayAliasAny = true;
+                    return;
+                }
                 const std::uint64_t pageEnd = page <= maxU64 - PS5_PAGE_SIZE ? page + PS5_PAGE_SIZE : maxU64;
-                const std::uint64_t sliceEnd = std::min(end, std::min(ammEnd, pageEnd));
-                _pushPhysicalInterval(out, found->second.physical + (cur - page), found->second.physical + (sliceEnd - page));
+                const std::uint64_t sliceEnd = std::min(info.end, std::min(ammEnd, pageEnd));
+                _pushPhysicalInterval(info.phys, found->second.physical + (cur - page), found->second.physical + (sliceEnd - page));
                 cur = sliceEnd;
             }
             continue;
         }
-        const std::uint64_t segLimit = (ammBase != 0 && cur < ammBase) ? std::min<std::uint64_t>(end, static_cast<std::uint64_t>(ammBase)) : end;
+        const std::uint64_t segLimit = (ammBase != 0 && cur < ammBase) ? std::min<std::uint64_t>(info.end, static_cast<std::uint64_t>(ammBase)) : info.end;
         while (cur < segLimit) {
             std::uintptr_t dmStart = 0;
             std::uintptr_t dmEnd = 0;
             std::uint64_t dmOffset = 0;
-            int dmMemoryType = 0;
-            if (QueryDirectMapping(static_cast<std::uintptr_t>(cur), &dmStart, &dmEnd, &dmOffset, &dmMemoryType) && dmEnd > cur) {
+            if (QueryNextDirectMapping(static_cast<std::uintptr_t>(cur), static_cast<std::uintptr_t>(segLimit), &dmStart, &dmEnd, &dmOffset)) {
+                if (dmStart > cur) {
+                    if (QuerySharedMapping(static_cast<std::uintptr_t>(cur), dmStart)) {
+                        info.mayAliasAny = true;
+                        return;
+                    }
+                    cur = static_cast<std::uint64_t>(dmStart);
+                }
                 const std::uint64_t sliceEnd = std::min<std::uint64_t>(segLimit, static_cast<std::uint64_t>(dmEnd));
                 const std::uint64_t physStart = dmOffset + (cur - static_cast<std::uint64_t>(dmStart));
-                _pushPhysicalInterval(out, physStart, physStart + (sliceEnd - cur));
+                _pushPhysicalInterval(info.phys, physStart, physStart + (sliceEnd - cur));
                 cur = sliceEnd;
             } else {
-                std::uint64_t nextCur = 0;
-                if (!_verifyPrivateBackingSegment(cur, segLimit, nextCur)) return false;
-                cur = nextCur;
+                if (QuerySharedMapping(static_cast<std::uintptr_t>(cur), static_cast<std::uintptr_t>(segLimit))) {
+                    info.mayAliasAny = true;
+                    return;
+                }
+                cur = segLimit;
             }
         }
     }
-    return true;
+    std::sort(info.phys.begin(), info.phys.end(), [](const PhysicalInterval& lhs, const PhysicalInterval& rhs) {
+        return lhs.start < rhs.start || (lhs.start == rhs.start && lhs.end < rhs.end);
+    });
 }
 
-bool _destinationsMayAlias(const Apr::ReadFileCommand& a, const Apr::ReadFileCommand& b) {
-    if (a.size == 0 || b.size == 0) return false;
-    if (_rangesOverlap(a.destination, a.size, b.destination, b.size)) return true;
-    const auto maxU64 = (std::numeric_limits<std::uint64_t>::max)();
-    const std::uint64_t aEnd = a.size <= maxU64 - a.destination ? a.destination + a.size : maxU64;
-    const std::uint64_t bEnd = b.size <= maxU64 - b.destination ? b.destination + b.size : maxU64;
-    const std::uintptr_t ammBase = _amm().publishedBase.load(std::memory_order_acquire);
-    const std::uint64_t ammEnd = ammBase != 0 ? static_cast<std::uint64_t>(ammBase) + AmmReservedBytes : 0;
-    std::vector<PhysicalInterval> aPhys;
-    std::vector<PhysicalInterval> bPhys;
-    if (!_appendPhysicalRanges(a.destination, aEnd, ammBase, ammEnd, aPhys)) return true;
-    if (!_appendPhysicalRanges(b.destination, bEnd, ammBase, ammEnd, bPhys)) return true;
-    const auto byStart = [](const PhysicalInterval& lhs, const PhysicalInterval& rhs) {
-        return lhs.start < rhs.start || (lhs.start == rhs.start && lhs.end < rhs.end);
-    };
-    std::sort(aPhys.begin(), aPhys.end(), byStart);
-    std::sort(bPhys.begin(), bPhys.end(), byStart);
+bool _destinationsMayAlias(const DestinationAliasInfo& a, const DestinationAliasInfo& b) {
+    if (a.begin >= a.end || b.begin >= b.end) return false;
+    if (a.begin < b.end && b.begin < a.end) return true;
+    if (a.mayAliasAny || b.mayAliasAny) return true;
     std::size_t ia = 0;
     std::size_t ib = 0;
-    while (ia < aPhys.size() && ib < bPhys.size()) {
-        if (aPhys[ia].end <= bPhys[ib].start) {
+    while (ia < a.phys.size() && ib < b.phys.size()) {
+        if (a.phys[ia].end <= b.phys[ib].start) {
             ++ia;
-        } else if (bPhys[ib].end <= aPhys[ia].start) {
+        } else if (b.phys[ib].end <= a.phys[ia].start) {
             ++ib;
         } else {
             return true;
