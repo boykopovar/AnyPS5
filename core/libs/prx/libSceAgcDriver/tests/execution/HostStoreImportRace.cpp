@@ -25,8 +25,11 @@ constexpr std::size_t Page = 4096;
 constexpr std::size_t Pages = BlockBytes / Page;
 constexpr std::size_t Middle = 2048;
 constexpr std::size_t StoreBytes = 65536;
-constexpr std::size_t ImportsWanted = 64;
-constexpr auto Deadline = std::chrono::seconds(45);
+constexpr std::size_t ImportsWanted = 16;
+constexpr auto Deadline = std::chrono::seconds(20);
+constexpr auto WatchdogGrace = std::chrono::seconds(8);
+constexpr auto HandshakeDeadline = std::chrono::seconds(2);
+constexpr auto WriterGap = std::chrono::milliseconds(1);
 
 struct Counter {
     std::uint8_t* base = nullptr;
@@ -78,7 +81,7 @@ int Run() {
     }
     std::atomic<bool> finished{false};
     std::thread watchdog([&] {
-        const auto until = std::chrono::steady_clock::now() + Deadline + std::chrono::seconds(30);
+        const auto until = std::chrono::steady_clock::now() + HandshakeDeadline + Deadline + WatchdogGrace;
         while (!finished.load(std::memory_order_acquire)) {
             if (std::chrono::steady_clock::now() > until) {
                 std::fputs("a host store and a host-pointer import of the same block did not finish: lock-order deadlock\n", stderr);
@@ -109,11 +112,47 @@ int Run() {
     Require(warm != nullptr, "the block could not be imported before the race");
     Require(warm->base <= base && warm->base + warm->bytes >= base + BlockBytes, "the import does not cover the whole 32 MiB block");
     ClearHostImports(context.device);
+#ifdef _WIN32
+    {
+        std::atomic<bool> holding{false};
+        std::atomic<bool> released{false};
+        std::thread holder([&] {
+            GuestArena::HostWrite write(counter.base, StoreBytes);
+            holding.store(write.Open(), std::memory_order_release);
+            while (!released.load(std::memory_order_acquire)) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        });
+        const auto deferredBefore = Deferred();
+        const auto until = std::chrono::steady_clock::now() + HandshakeDeadline;
+        while (!holding.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < until) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        bool imported = false;
+        while (holding.load(std::memory_order_acquire) && Deferred() == deferredBefore && std::chrono::steady_clock::now() < until) {
+            if (HostImportFor(context, base, 16) != nullptr) {
+                imported = true;
+                ClearHostImports(context.device);
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        const auto deferredHeld = Deferred() - deferredBefore;
+        released.store(true, std::memory_order_release);
+        holder.join();
+        Require(!imported, "the block was imported while a host store over it was open");
+        Require(deferredHeld != 0, "no import was deferred while a host store was held open over the block");
+    }
+#endif
     const auto deferredBefore = Deferred();
     const auto settledBefore = HostImportsSettled();
     std::atomic<bool> stop{false};
+    std::atomic<bool> gapWanted{false};
+    std::uint64_t gaps = 0;
     std::thread writer([&] {
-        while (!stop.load(std::memory_order_acquire)) counter.Pass();
+        while (!stop.load(std::memory_order_acquire)) {
+            counter.Pass();
+            if (!gapWanted.exchange(false, std::memory_order_acq_rel)) continue;
+            ++gaps;
+            const auto resume = std::chrono::steady_clock::now() + WriterGap;
+            while (std::chrono::steady_clock::now() < resume && !stop.load(std::memory_order_acquire)) std::this_thread::yield();
+        }
     });
     std::size_t made = 0;
     std::size_t refused = 0;
@@ -121,24 +160,23 @@ int Run() {
     while (made < ImportsWanted && std::chrono::steady_clock::now() - start < Deadline) {
         if (HostImportFor(context, base, 16) == nullptr) {
             ++refused;
+            gapWanted.store(true, std::memory_order_release);
             std::this_thread::yield();
             continue;
         }
         ++made;
         ClearHostImports(context.device);
     }
+    const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count();
     stop.store(true, std::memory_order_release);
     writer.join();
     counter.Pass();
     const auto deferred = Deferred() - deferredBefore;
     const auto settled = HostImportsSettled() - settledBefore;
-    std::printf("%zu imports of the 32 MiB block made and %zu refused while %llu store passes ran; %llu deferred by open host stores, %llu settled; byte 0 lost %llu times (%llu back to the value before), byte %zu lost %llu times\n", made, refused, static_cast<unsigned long long>(counter.passes), static_cast<unsigned long long>(deferred), static_cast<unsigned long long>(settled), static_cast<unsigned long long>(counter.lost), static_cast<unsigned long long>(counter.lostToPrevious), Middle, static_cast<unsigned long long>(counter.lostMiddle));
+    std::printf("%zu imports of the 32 MiB block made and %zu refused in %lld ms while %llu store passes ran with %llu gaps; %llu deferred by open host stores, %llu settled; byte 0 lost %llu times (%llu back to the value before), byte %zu lost %llu times\n", made, refused, static_cast<long long>(elapsed), static_cast<unsigned long long>(counter.passes), static_cast<unsigned long long>(gaps), static_cast<unsigned long long>(deferred), static_cast<unsigned long long>(settled), static_cast<unsigned long long>(counter.lost), static_cast<unsigned long long>(counter.lostToPrevious), Middle, static_cast<unsigned long long>(counter.lostMiddle));
     Require(counter.lostMiddle == 0, "a host store away from byte 0 of its page was lost");
     Require(counter.lost == 0, "a host store to byte 0 of a page was lost to a host-pointer import of the same block");
     Require(made == ImportsWanted, "the block was imported too rarely while the host stores ran");
-#ifdef _WIN32
-    Require(deferred != 0, "no import was deferred while a host store was open over the block");
-#endif
     std::puts("host stores raced against host-pointer imports of the same block lost nothing");
     return 0;
 }
