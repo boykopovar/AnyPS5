@@ -51,10 +51,6 @@ int APS5_VABI SSL_get_peer_quic_transport_params_nid_postfix() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI X509_set_issuer_name_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI tls_connect_socket_nid_postfix(TlsContext* context, int socket, const char* servername) {
     return TlsTransportConnect_nid_no_patch(context, socket, servername);
 }
@@ -70,10 +66,6 @@ void APS5_VABI EC_POINT_clear_free_nid_postfix(EcPoint* point) {
 
 
 int APS5_VABI SSL_provide_quic_data_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI ECDSA_do_verify_nid_postfix() {
     NotImplemented_nid_no_patch(__func__);
 }
 

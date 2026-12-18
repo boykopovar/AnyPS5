@@ -84,6 +84,36 @@ class SplitTextTests(unittest.TestCase):
         self.assertLess(text.index("function(agc_add_default_test"), text.index("agc_add_default_test(agc_gamma_tests)"))
         self.assertEqual(agc_test_split.refactor(text), text)
 
+    def test_refactor_refuses_a_broken_test_registration(self):
+        draw_loop = ("set(agcDrawPipelineTests agc_alpha_tests)\n"
+                     "# a comment between the set and its loop\n"
+                     "foreach(agcTestName IN LISTS agcDrawPipelineTests)\n"
+                     "    message(draw)\n"
+                     "endforeach()\n")
+        spirv_loop = ("foreach(agcTest IN ITEMS agc_gamma_tests)\n"
+                      "    if(NOT TARGET ${agcTest})\n"
+                      "        message(missing)\n"
+                      "    endif()\n"
+                      "    message(skipped)\n"
+                      "endforeach()\n")
+        cases = (
+            (original().replace("foreach(agcTest IN ITEMS agc_gamma_tests ${agcExecutionTests})",
+                                "foreach(agcTest IN ITEMS agc_gamma_tests)"),
+             "the default-test loop over ${agcExecutionTests} is missing"),
+            (original().replace("foreach(agcExecutionTestSource IN LISTS agcExecutionTestSources)",
+                                "foreach(agcExecutionTestSource IN LISTS agcOtherSources)"),
+             "the execution-test loop is missing"),
+            (original().replace("            set_tests_properties(${agcTestName} PROPERTIES TIMEOUT 30)",
+                                "            message(not a property)"),
+             "a default-test case does more than set properties"),
+            (original() + draw_loop, "agcDrawPipelineTests is not set right before its loop"),
+            (original() + spirv_loop, "the SPIR-V mode loop no longer starts with its target check"),
+        )
+        for text, expected in cases:
+            with self.subTest(expected=expected), self.assertRaises(agc_test_split.SplitError) as raised:
+                agc_test_split.refactor(text)
+            self.assertIn(expected, str(raised.exception))
+
     def test_split_writes_one_fragment_per_test_executable(self):
         lists, fragments = agc_test_split.migrated(original(), EXECUTION)
         self.assertEqual(sorted(fragments), ["agc_alpha_tests", "agc_beta_tests", "agc_driver_image_tests", "agc_gamma_tests"])
