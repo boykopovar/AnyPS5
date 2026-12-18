@@ -481,7 +481,7 @@ static void RequireFilterParity() {
     const struct {
         std::uint32_t width;
         std::uint32_t height;
-    } shapes[] = {{193, 1}, {193, 5}};
+    } shapes[] = {{1, 1}, {1, 3}, {2, 1}, {2, 3}, {193, 1}, {193, 5}};
 
     for (const std::uint8_t bitDepth : {std::uint8_t{8}, std::uint8_t{16}}) {
         for (const std::uint32_t channels : {1u, 2u, 3u, 4u}) {
