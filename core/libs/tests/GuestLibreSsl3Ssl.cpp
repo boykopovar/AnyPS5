@@ -804,11 +804,39 @@ void CheckContextConstruction() {
     SSL_CTX_free_nid_postfix(context);
 }
 
+void CheckSessionOwnership() {
+    LibreSsl3SslSession session{};
+    session.references = 2;
+    LibreSslSsl ssl{};
+    const auto refuses = [](const auto& call) {
+        try {
+            call();
+        } catch (const std::runtime_error&) {
+            return true;
+        }
+        return false;
+    };
+    Require(refuses([&] { SSL_SESSION_free_nid_disambig1_nid_postfix(&session); }), "SSL_SESSION_free refuses a libSceLibreSsl3 session");
+    Require(refuses([&] { SSL_set_session_nid_disambig1_nid_postfix(&ssl, &session); }), "SSL_set_session refuses a libSceLibreSsl3 session");
+    Require(session.references == 2 && ssl.session == nullptr, "a refused session is untouched");
+    SSL_SESSION_free_nid_disambig1_nid_postfix(nullptr);
+    Require(SSL_set_session_nid_disambig1_nid_postfix(&ssl, nullptr) == 1 && ssl.session == nullptr, "SSL_set_session accepts a null session");
+    LibreSsl3Ssl ssl3{};
+    Require(SSL_get1_session_nid_disambig1_nid_postfix(&ssl3) == nullptr, "SSL_get1_session returns null without a session");
+    Require(SSL_get_peer_certificate_nid_disambig1_nid_postfix(&ssl3) == nullptr, "SSL_get_peer_certificate returns null without a session");
+    Require(SSL_get_peer_certificate_nid_disambig1_nid_postfix(nullptr) == nullptr, "SSL_get_peer_certificate returns null for a null SSL");
+    LibreSsl3Ssl withSession{};
+    withSession.session = &session;
+    Require(refuses([&] { SSL_get1_session_nid_disambig1_nid_postfix(&withSession); }), "SSL_get1_session refuses a libSceLibreSsl3 session");
+    Require(refuses([&] { SSL_get_peer_certificate_nid_disambig1_nid_postfix(&withSession); }), "SSL_get_peer_certificate refuses a libSceLibreSsl3 session");
+}
+
 int main() {
     void* api[10]{};
     ApplicationHeapRegister_nid_no_patch(api);
     CheckRetain<LibreSslSsl>(SSL_up_ref_nid_postfix, 168);
     CheckRetain<LibreSsl3SslSession>(SSL_SESSION_up_ref_nid_postfix, 184);
+    CheckSessionOwnership();
     CheckVersionName();
     CheckInfoCallback();
     CheckAlpnProtos();

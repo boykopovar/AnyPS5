@@ -162,6 +162,38 @@ bool CheckMedianSleepBound(
     return false;
 }
 
+bool CheckHundredMillisecondSleepBound() {
+    std::array<std::chrono::nanoseconds, 9> samples{};
+    std::chrono::nanoseconds bestMedian{};
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        for (auto& sample : samples) {
+            const auto start = std::chrono::steady_clock::now();
+            PreciseSleepUs(100000);
+            sample = std::chrono::steady_clock::now() - start;
+            if (sample < std::chrono::milliseconds(100)) {
+                std::cerr << "PreciseSleepUs(100000) returned before its requested duration\n";
+                return false;
+            }
+        }
+        std::sort(samples.begin(), samples.end());
+        const auto median = samples[samples.size() / 2];
+        if (attempt == 0 || median < bestMedian) {
+            bestMedian = median;
+        }
+        if (bestMedian < std::chrono::milliseconds(103)) {
+            return true;
+        }
+    }
+    if (IsRunnerPreempted()) {
+        std::clog << "Skipping strict median bound for PreciseSleepUs(100000) on busy runner ("
+                  << std::chrono::duration_cast<std::chrono::nanoseconds>(bestMedian).count() << " ns)\n";
+        return true;
+    }
+    std::cerr << "PreciseSleepUs(100000) median overslept target bound: "
+              << std::chrono::duration_cast<std::chrono::nanoseconds>(bestMedian).count() << " ns\n";
+    return false;
+}
+
 } // namespace
 
 int main() {
@@ -248,6 +280,10 @@ int main() {
             std::chrono::microseconds(1500),
             std::chrono::microseconds(1650),
             [] { PreciseSleepUs(1500); })) {
+        return 1;
+    }
+
+    if (!CheckHundredMillisecondSleepBound()) {
         return 1;
     }
 
