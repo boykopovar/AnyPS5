@@ -1480,7 +1480,7 @@ void CheckBufferAliases(std::span<const CompiledShader> shaders, const ColorTarg
                 const ShaderRecompiler::ShaderBufferResource descriptor{{words[offset], words[offset + 1], words[offset + 2], words[offset + 3]}};
                 const auto address = descriptor.Base48();
                 const bool indexed = descriptor.Type() == 3u;
-                auto size = indexed ? static_cast<std::uint64_t>(descriptor.NumRecords()) : descriptor.GetSize();
+                auto size = indexed ? static_cast<std::uint64_t>(descriptor.NumRecords()) : ShaderResources::GuestBufferBytes(binding, offset / 4u);
                 if (size == 0 || address == 0) continue;
                 const auto element = offset / 4;
                 const bool written = element >= binding.bufferWritten.size() || binding.bufferWritten[element];
