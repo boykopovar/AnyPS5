@@ -1341,6 +1341,16 @@ static void CheckFixedMappingOverHoleInsideAllocation() {
     Require(sceKernelReleaseDirectMemory(phys, page * 4) == 0);
 }
 
+template <typename Call>
+static bool Faults(Call call) {
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        return std::strstr(error.what(), "faults on") != nullptr;
+    }
+    return false;
+}
+
 static void CheckGetDirectMemoryType() {
     constexpr std::size_t page = 0x4000;
     std::int64_t first = 0;
@@ -1357,18 +1367,19 @@ static void CheckGetDirectMemoryType() {
     Require(type == 3 && start == first && end == first + page * 2);
     Require(sceKernelGetDirectMemoryType(first + page * 2, &type, &start, &end) == 0);
     Require(type == 1 && start == second && end == second + page);
-    Require(sceKernelGetDirectMemoryType(first, nullptr, &start, &end) == SCE_KERNEL_ERROR_EINVAL);
-    Require(sceKernelGetDirectMemoryType(first, &type, nullptr, &end) == SCE_KERNEL_ERROR_EINVAL);
-    Require(sceKernelGetDirectMemoryType(first, &type, &start, nullptr) == SCE_KERNEL_ERROR_EINVAL);
-    Require(sceKernelGetDirectMemoryType(first, reinterpret_cast<int*>(0x10), &start, &end) == SCE_KERNEL_ERROR_EFAULT);
-    Require(sceKernelGetDirectMemoryType(first, &type, reinterpret_cast<std::int64_t*>(0x10), &end) == SCE_KERNEL_ERROR_EFAULT);
-    Require(sceKernelGetDirectMemoryType(first, &type, &start, reinterpret_cast<std::int64_t*>(0x10)) == SCE_KERNEL_ERROR_EFAULT);
+    Require(Faults([&] { sceKernelGetDirectMemoryType(first, nullptr, &start, &end); }));
+    Require(Faults([&] { sceKernelGetDirectMemoryType(first, &type, nullptr, &end); }));
+    Require(Faults([&] { sceKernelGetDirectMemoryType(first, &type, &start, nullptr); }));
+    Require(Faults([&] { sceKernelGetDirectMemoryType(first, reinterpret_cast<int*>(0x10), &start, &end); }));
+    Require(Faults([&] { sceKernelGetDirectMemoryType(first, &type, reinterpret_cast<std::int64_t*>(0x10), &end); }));
+    Require(Faults([&] { sceKernelGetDirectMemoryType(first, &type, &start, reinterpret_cast<std::int64_t*>(0x10)); }));
     Require(sceKernelReleaseDirectMemory(first, page) == 0);
     type = -1;
     start = -1;
     end = -1;
     Require(sceKernelGetDirectMemoryType(first, &type, &start, &end) == SCE_KERNEL_ERROR_ENOENT);
     Require(type == -1 && start == -1 && end == -1);
+    Require(sceKernelGetDirectMemoryType(first, nullptr, nullptr, nullptr) == SCE_KERNEL_ERROR_ENOENT);
     Require(sceKernelGetDirectMemoryType(-1, &type, &start, &end) == SCE_KERNEL_ERROR_ENOENT);
     Require(sceKernelGetDirectMemoryType(first + page, &type, &start, &end) == 0);
     Require(type == 3 && start == first + page && end == first + page * 2);
