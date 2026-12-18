@@ -240,7 +240,9 @@ void CheckPropertiesAndEvents(const GuardSpan& span, const ReadOnlyPage& ro) {
 
     NpUniversalDataSystemEvent* tmpEvent = nullptr;
     Require(sceNpUniversalDataSystemCreateEvent(exactName, nullptr, &tmpEvent, span.Straddle<NpUniversalDataSystemEventPropertyObject*>()) == kErrInvalidArg);
+    Require(tmpEvent == nullptr);
     Require(sceNpUniversalDataSystemCreateEvent(exactName, nullptr, &tmpEvent, reinterpret_cast<NpUniversalDataSystemEventPropertyObject**>(ro.base)) == kErrInvalidArg);
+    Require(tmpEvent == nullptr);
     Require(ro.IsIntact(sizeof(void*)));
 
     NpUniversalDataSystemEvent* exactEvent = nullptr;

@@ -96,6 +96,10 @@ int APS5_VABI sceNpUniversalDataSystemCreateEvent(
         copied = GuestCopyOut_nid_no_patch(prop_ptr, &properties, sizeof(properties));
         errno = savedErrno;
         if (!copied) {
+            NpUniversalDataSystemEvent* cleared = nullptr;
+            savedErrno = errno;
+            GuestCopyOut_nid_no_patch(new_event, &cleared, sizeof(cleared));
+            errno = savedErrno;
             events().Release(created);
             return SCE_NP_UNIVERSAL_DATA_SYSTEM_ERROR_INVALID_ARGUMENT;
         }
