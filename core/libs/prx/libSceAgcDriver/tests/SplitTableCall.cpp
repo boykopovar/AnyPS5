@@ -206,6 +206,19 @@ void CheckMergedTableCalls() {
     auto other = calls;
     other[1].entryStride += 8u;
     Check(!MergeTableCalls(program, other, callees, false, refusal).has_value() && refusal.find("different tables") != std::string::npos, "table calls on different tables merged: " + refusal);
+    for (const bool written : {false, true}) {
+        auto sccCaller = loop;
+        if (written) sccCaller.push_back(0xbf060000u);
+        sccCaller.push_back(0xbf850000u);
+        sccCaller.insert(sccCaller.end(), loop.begin(), loop.end());
+        sccCaller.push_back(0xbf810000u);
+        const auto sccProgram = RdnaInstructionDecoder{}.Decode(sccCaller);
+        const auto sccCalls = FindTableCalls(sccProgram, SwappcInfo{false, 0u, 16u});
+        Check(sccCalls.size() == 2u, "the two-loop caller with an SCC branch holds " + std::to_string(sccCalls.size()) + " table calls, not 2");
+        const auto sccMerged = MergeTableCalls(sccProgram, sccCalls, callees, false, refusal);
+        if (written) Check(sccMerged.has_value(), "table calls whose SCC is written before the s_cbranch_scc1 do not merge: " + refusal);
+        else Check(!sccMerged.has_value() && refusal.find("SCC is read after the table call") != std::string::npos, "table calls followed by an SCC read merged: " + refusal);
+    }
     auto far = loop;
     far.insert(far.end(), 0x8000u, 0xbf800000u);
     far.insert(far.end(), loop.begin(), loop.end());

@@ -56,7 +56,7 @@ constexpr std::size_t ShiftedCalleeOffset = 0x1f800;
 constexpr std::uint32_t FirstTargets = 40;
 constexpr std::uint32_t DisjointTargets = 60;
 
-enum class Mode { Loop, TwoSites, TwoSitesFar, Wide, StraightOver, StraightAt, MisalignedCallee, LongCallees, TableSequence, TargetsAt, TargetsOver, WrittenBefore };
+enum class Mode { Loop, TwoSites, TwoSitesFar, TwoSitesScc, Wide, StraightOver, StraightAt, MisalignedCallee, LongCallees, TableSequence, TargetsAt, TargetsOver, WrittenBefore };
 
 struct Callee {
     std::vector<std::uint32_t> code;
@@ -89,6 +89,12 @@ std::vector<std::uint32_t> TwoSiteCaller() {
 std::vector<std::uint32_t> TwoSiteFarCaller() {
     auto caller = TwoSiteCaller();
     caller.insert(std::find(caller.begin(), caller.end(), 0xbefe042au), 33000u, 0xbf800000u);
+    return caller;
+}
+
+std::vector<std::uint32_t> TwoSiteSccCaller() {
+    auto caller = TwoSiteCaller();
+    caller.insert(std::find(caller.begin(), caller.end(), 0xbe8e210eu) + 1, 0xbf850000u);
     return caller;
 }
 
@@ -184,6 +190,7 @@ std::vector<std::vector<std::uint64_t>> TableStages(Mode mode, const std::array<
         case Mode::Loop:
         case Mode::TwoSites:
         case Mode::TwoSitesFar:
+        case Mode::TwoSitesScc:
             for (std::uint32_t entry = 0; entry < Lanes; ++entry) entries.push_back(targets[entry % 3u]);
             break;
         case Mode::Wide:
@@ -254,6 +261,7 @@ int main(int argc, char** argv) {
             if (argument == "--cpu-rounds") cpuRounds = true;
             else if (argument == "--two-sites") mode = Mode::TwoSites;
             else if (argument == "--two-sites-far") mode = Mode::TwoSitesFar;
+            else if (argument == "--two-sites-scc") mode = Mode::TwoSitesScc;
             else if (argument == "--wide-table") mode = Mode::Wide;
             else if (argument == "--straight-over") mode = Mode::StraightOver;
             else if (argument == "--straight-at") mode = Mode::StraightAt;
@@ -263,14 +271,14 @@ int main(int argc, char** argv) {
             else if (argument == "--targets-at") mode = Mode::TargetsAt;
             else if (argument == "--targets-over") mode = Mode::TargetsOver;
             else if (argument == "--written-before") mode = Mode::WrittenBefore;
-            else throw std::runtime_error("usage: [--cpu-rounds] [--two-sites | --two-sites-far | --wide-table | --straight-over | --straight-at | --misaligned-callee | --long-callees | --table-sequence | --targets-at | --targets-over | --written-before]");
+            else throw std::runtime_error("usage: [--cpu-rounds] [--two-sites | --two-sites-far | --two-sites-scc | --wide-table | --straight-over | --straight-at | --misaligned-callee | --long-callees | --table-sequence | --targets-at | --targets-over | --written-before]");
         }
         const bool loops = mode != Mode::StraightOver && mode != Mode::StraightAt;
         setenv("APS5_SPLIT_TABLE_CALLS", "1", 1);
         if (cpuRounds) setenv("APS5_SPLIT_CPU_ROUNDS", "1", 1);
         if (!OpenVulkanTestDevice()) return VulkanTestSkipped;
         auto* block = NewBlock();
-        const auto caller = mode == Mode::TwoSites ? TwoSiteCaller() : mode == Mode::TwoSitesFar ? TwoSiteFarCaller() : LoopCaller(loops);
+        const auto caller = mode == Mode::TwoSites ? TwoSiteCaller() : mode == Mode::TwoSitesFar ? TwoSiteFarCaller() : mode == Mode::TwoSitesScc ? TwoSiteSccCaller() : LoopCaller(loops);
         const auto callerBytes = caller.size() * sizeof(std::uint32_t);
         auto* callerBlock = callerBytes > WriterOffset ? NewBlock((callerBytes + BlockBytes - 1u) / BlockBytes * BlockBytes) : block + CallerOffset;
         std::memcpy(callerBlock, caller.data(), callerBytes);
@@ -348,7 +356,7 @@ int main(int argc, char** argv) {
                 }
             }
             for (std::uint32_t index = 0; index < Lanes * Groups; ++index) {
-                const auto wanted = mode == Mode::TwoSites || mode == Mode::TwoSitesFar ? Served(Served(input[index], 0u), 1u) : Expected(input[index], index, loops);
+                const auto wanted = mode == Mode::TwoSites || mode == Mode::TwoSitesFar || mode == Mode::TwoSitesScc ? Served(Served(input[index], 0u), 1u) : Expected(input[index], index, loops);
                 if (output[index] != wanted) {
                     char text[192];
                     std::snprintf(text, sizeof(text), "split table call driver: table %zu of %zu: invocation %u holds 0x%08x, expected 0x%08x", stage + 1u, stages.size(), index, output[index], wanted);

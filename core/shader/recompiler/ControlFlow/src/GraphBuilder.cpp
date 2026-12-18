@@ -2697,6 +2697,11 @@ std::optional<MergedTableCalls> MergeTableCalls(const RdnaProgram& program, std:
         if (index + 1u >= program.instructions.size()) return refuse("a table call ends the program");
         sites.push_back(call.programCounter / 4u);
     }
+    SplitRegisters scc;
+    scc[SplitScc] = true;
+    for (const auto& call : calls) {
+        if (calleeRegisterReadAfterCall(program, instructionIndexOfProgramCounter(program, call.programCounter), scc, 64u)) return refuse("SCC is read after the table call at program counter " + toHexString(call.programCounter) + " before it is written, and the merged return compares overwrite it");
+    }
     SplitRegisters used;
     for (const auto& instruction : program.instructions) used |= splitReads(instruction, 64u) | splitWrites(instruction);
     for (const auto& callee : callees) {
