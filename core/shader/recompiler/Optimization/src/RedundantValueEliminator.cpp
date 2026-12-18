@@ -964,7 +964,7 @@ RedundantValueEliminationStats RedundantValueEliminator::Eliminate(IrProgram& pr
                 }
                 const std::size_t argCount = inst->ArgumentCount();
                 if (argCount > 4u) continue;
-                ValueKey key;
+                ValueKey key{};
                 key.opcode = op;
                 key.type = inst->Type();
                 key.immMask = 0u;
