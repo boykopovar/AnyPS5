@@ -42,6 +42,60 @@ static void CheckRetire() {
     poster.join();
 }
 
+static void CheckBlockingRetire() {
+    constexpr int rounds = 5000;
+    std::atomic<std::uintptr_t*> published{nullptr};
+    std::thread poster([&] {
+        for (int round = 0; round < rounds; ++round) {
+            published.wait(nullptr, std::memory_order_acquire);
+            std::uintptr_t* target = published.exchange(nullptr, std::memory_order_acq_rel);
+            Require(sem_post_nid_postfix(target) == 0, "post to a blocking semaphore its waiter destroys must succeed");
+        }
+    });
+    for (int round = 0; round < rounds; ++round) {
+        std::uintptr_t slot = 0;
+        Require(sem_init_nid_postfix(&slot, 0, 0) == 0, "blocking retired semaphore must initialize");
+        published.store(&slot, std::memory_order_release);
+        published.notify_one();
+        Require(sem_wait_nid_postfix(&slot) == 0, "blocking wait on retired semaphore must succeed");
+        Require(sem_destroy_nid_postfix(&slot) == 0, "semaphore must be destroyable immediately after blocking wait");
+    }
+    poster.join();
+}
+
+static void CheckMultiThreadContentions() {
+    constexpr int ThreadPairs = 4;
+    constexpr int OpsPerThread = 10000;
+    std::uintptr_t sem = 0;
+    Require(sem_init_nid_postfix(&sem, 0, 0) == 0, "contention semaphore must initialize");
+    std::atomic<int> ready{0};
+    std::thread producers[ThreadPairs];
+    std::thread consumers[ThreadPairs];
+    for (int t = 0; t < ThreadPairs; ++t) {
+        producers[t] = std::thread([&] {
+            ready.fetch_add(1, std::memory_order_acq_rel);
+            while (ready.load(std::memory_order_acquire) < ThreadPairs * 2) std::this_thread::yield();
+            for (int i = 0; i < OpsPerThread; ++i) {
+                Require(sem_post_nid_postfix(&sem) == 0, "concurrent sem_post must succeed");
+            }
+        });
+        consumers[t] = std::thread([&] {
+            ready.fetch_add(1, std::memory_order_acq_rel);
+            while (ready.load(std::memory_order_acquire) < ThreadPairs * 2) std::this_thread::yield();
+            for (int i = 0; i < OpsPerThread; ++i) {
+                Require(sem_wait_nid_postfix(&sem) == 0, "concurrent sem_wait must succeed");
+            }
+        });
+    }
+    for (auto& producer : producers) producer.join();
+    for (auto& consumer : consumers) consumer.join();
+    int value = -1;
+    Require(sem_getvalue_nid_postfix(&sem, &value) == 0 && value == 0, "balanced contention semaphore count must end at zero");
+    *__error_nid_postfix() = 0;
+    Require(sem_trywait_nid_postfix(&sem) == -1 && *__error_nid_postfix() == 35, "drained contention semaphore must report EAGAIN");
+    Require(sem_destroy_nid_postfix(&sem) == 0, "contention semaphore destroy must succeed");
+}
+
 static KernelTimespec RealtimeAfter(std::int64_t nanoseconds) {
     KernelTimespec now{};
     Require(sceKernelClockGettime(0, &now) == 0, "realtime clock must be readable");
@@ -186,6 +240,8 @@ int main(int argc, char** argv) {
     CheckFutureDeadline();
     CheckRelativeTimeout();
     CheckRetire();
+    CheckBlockingRetire();
+    CheckMultiThreadContentions();
 
     Require(sem_init_nid_postfix(&sem, 0, 1) == 0, "renamed semaphore must initialize");
     Require(sem_setname_nid_postfix(&sem, "semaphore") == 0, "first setname must succeed");
