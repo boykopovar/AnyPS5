@@ -431,7 +431,9 @@ endif()
 
 set(JSC_BRKITR_DATA_DIR ${CMAKE_SOURCE_DIR}/3rdparty/icu/icu4j/main/core/src/main/resources/com/ibm/icu/impl/data/icudata/brkitr)
 set(JSC_BRKITR_DATA_FILES
+    burmesedict.dict
     char.brk
+    cjdict.dict
     de.res
     el.res
     en.res
@@ -441,7 +443,9 @@ set(JSC_BRKITR_DATA_FILES
     fr.res
     it.res
     ja.res
+    khmerdict.dict
     ko.res
+    laodict.dict
     line.brk
     line_cj.brk
     line_loose.brk
@@ -455,6 +459,7 @@ set(JSC_BRKITR_DATA_FILES
     res_index.res
     root.res
     ru.res
+    thaidict.dict
     zh.res
     zh_Hant.res)
 list(SORT JSC_BRKITR_DATA_FILES COMPARE STRING ORDER ASCENDING)
@@ -474,7 +479,8 @@ foreach(JSC_BRKITR_DATA_FILE IN LISTS JSC_BRKITR_DATA_FILES)
 endforeach()
 set(JSC_BRKITR_DATA_SOURCE ${CMAKE_CURRENT_BINARY_DIR}/JscBreakIteratorData.cpp)
 file(CONFIGURE OUTPUT "${JSC_BRKITR_DATA_SOURCE}" CONTENT
-"#include <rbbidata.h>
+"#include <dictionarydata.h>
+#include <rbbidata.h>
 #include <udataswp.h>
 #include <unicode/udata.h>
 #include <unicode/utypes.h>
@@ -565,6 +571,8 @@ const CommonData* InitBreakIteratorData() {
             const std::string_view suffix(raw.suffix);
             if (suffix.ends_with(\".res\")) {
                 ures_swap(swapper.get(), raw.data, length, buf.get(), &itemStatus);
+            } else if (suffix.ends_with(\".dict\")) {
+                udict_swap(swapper.get(), raw.data, length, buf.get(), &itemStatus);
             } else {
                 ubrk_swap(swapper.get(), raw.data, length, buf.get(), &itemStatus);
             }

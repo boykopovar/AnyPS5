@@ -89,8 +89,19 @@ struct UTextWithBuffer {
     UChar buffer[UTextWithBufferInlineCapacity];
 };
 
-void CopyLatin1ToUtf16(UChar* dest, const std::uint8_t* source, unsigned length) {
-    for (unsigned i = 0; i < length; ++i) dest[i] = source[i];
+bool CopyLatin1ToUtf16(UChar* dest, const std::uint8_t* source, unsigned length) {
+    std::uint8_t scratch[UTextWithBufferInlineCapacity];
+    unsigned offset = 0;
+    while (offset < length) {
+        const unsigned chunk = std::min<unsigned>(length - offset, static_cast<unsigned>(sizeof(scratch)));
+        const int savedErrno = errno;
+        const bool ok = GuestCopyIn_nid_no_patch(scratch, source + offset, chunk);
+        errno = savedErrno;
+        if (!ok) return false;
+        for (unsigned i = 0; i < chunk; ++i) dest[offset + i] = scratch[i];
+        offset += chunk;
+    }
+    return true;
 }
 
 template<typename T>
@@ -221,10 +232,16 @@ UBool UTextLatin1Access(UText* uText, std::int64_t index, UBool forward) {
     }
 
     uText->chunkLength = static_cast<std::int32_t>(uText->chunkNativeLimit - uText->chunkNativeStart);
-    CopyLatin1ToUtf16(
-        const_cast<UChar*>(uText->chunkContents),
-        static_cast<const std::uint8_t*>(uText->context) + uText->chunkNativeStart,
-        static_cast<unsigned>(uText->chunkLength));
+    if (!CopyLatin1ToUtf16(
+            const_cast<UChar*>(uText->chunkContents),
+            static_cast<const std::uint8_t*>(uText->context) + uText->chunkNativeStart,
+            static_cast<unsigned>(uText->chunkLength))) {
+        uText->chunkNativeLimit = uText->chunkNativeStart;
+        uText->chunkLength = 0;
+        uText->chunkOffset = 0;
+        uText->nativeIndexingLimit = 0;
+        return 0;
+    }
     uText->nativeIndexingLimit = uText->chunkLength;
     return 1;
 }
@@ -249,7 +266,10 @@ std::int32_t UTextLatin1Extract(UText* uText, std::int64_t start, std::int64_t l
     if (dest) {
         std::int32_t trimmedLength = static_cast<std::int32_t>(length);
         if (trimmedLength > destCapacity) trimmedLength = destCapacity;
-        CopyLatin1ToUtf16(dest, static_cast<const std::uint8_t*>(uText->context) + start, static_cast<unsigned>(trimmedLength));
+        if (!CopyLatin1ToUtf16(dest, static_cast<const std::uint8_t*>(uText->context) + start, static_cast<unsigned>(trimmedLength))) {
+            *status = U_ILLEGAL_ARGUMENT_ERROR;
+            return 0;
+        }
     }
 
     if (length < destCapacity) {
@@ -416,10 +436,18 @@ void APS5_VABI _ZN3WTF17TextBreakIteratorC1ENS_10StringViewENS0_4ModeERKNS_10Ato
         throw std::invalid_argument("WTF::TextBreakIterator: null characters with nonzero length");
     }
     if (string.length) {
-        if (string.is8Bit) {
-            (void)ReadGuest(static_cast<const std::uint8_t*>(string.characters), "WTF::TextBreakIterator: unreadable 8-bit string");
-        } else {
-            (void)ReadGuest(static_cast<const UChar*>(string.characters), "WTF::TextBreakIterator: unreadable 16-bit string");
+        const std::size_t length = static_cast<std::size_t>(string.length);
+        if (!string.is8Bit && length > std::numeric_limits<std::size_t>::max() / sizeof(UChar)) {
+            throw std::invalid_argument("WTF::TextBreakIterator: 16-bit string byte length overflow");
+        }
+        const std::size_t byteLength = string.is8Bit ? length : length * sizeof(UChar);
+        const int readErrno = errno;
+        const bool readable = GuestReadable_nid_no_patch(string.characters, byteLength);
+        errno = readErrno;
+        if (!readable) {
+            throw std::invalid_argument(string.is8Bit
+                ? "WTF::TextBreakIterator: unreadable 8-bit string"
+                : "WTF::TextBreakIterator: unreadable 16-bit string");
         }
     }
 

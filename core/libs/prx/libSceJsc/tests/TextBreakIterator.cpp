@@ -256,6 +256,71 @@ void TestErrorPaths() {
     }));
 }
 
+void TestPartiallyReadableSpanRejected() {
+#ifdef _WIN32
+    SYSTEM_INFO info{};
+    GetSystemInfo(&info);
+    const std::size_t pageSize = info.dwPageSize;
+    auto* base = static_cast<char*>(VirtualAlloc(nullptr, pageSize * 2, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+    Require(base != nullptr);
+    std::memset(base, 'a', pageSize);
+    DWORD oldProtect = 0;
+    Require(VirtualProtect(base, pageSize, PAGE_READONLY, &oldProtect) != 0);
+    Require(VirtualProtect(base + pageSize, pageSize, PAGE_NOACCESS, &oldProtect) != 0);
+#else
+    const long rawPageSize = sysconf(_SC_PAGESIZE);
+    Require(rawPageSize > 0);
+    const std::size_t pageSize = static_cast<std::size_t>(rawPageSize);
+    auto* base = static_cast<char*>(mmap(nullptr, pageSize * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    Require(base != MAP_FAILED);
+    std::memset(base, 'a', pageSize);
+    Require(mprotect(base, pageSize, PROT_READ) == 0);
+    Require(mprotect(base + pageSize, pageSize, PROT_NONE) == 0);
+#endif
+
+    AtomString nullLocale{nullptr};
+    TextBreakIterator iterator{};
+    const char* tail8 = base + pageSize - 4;
+    Require(Throws<std::invalid_argument>([&]() {
+        _ZN3WTF17TextBreakIteratorC1ENS_10StringViewENS0_4ModeERKNS_10AtomStringE(
+            &iterator, StringView{tail8, 8, true}, TextBreakIteratorMode::Line, &nullLocale);
+    }));
+    const char* tail16 = base + pageSize - 4;
+    Require(Throws<std::invalid_argument>([&]() {
+        _ZN3WTF17TextBreakIteratorC1ENS_10StringViewENS0_4ModeERKNS_10AtomStringE(
+            &iterator, StringView{tail16, 4, false}, TextBreakIteratorMode::Line, &nullLocale);
+    }));
+
+#ifdef _WIN32
+    VirtualFree(base, 0, MEM_RELEASE);
+#else
+    munmap(base, pageSize * 2);
+#endif
+}
+
+void TestDictionaryLineBreaks() {
+    const std::u16string thai = u"\u0E20\u0E32\u0E29\u0E32\u0E44\u0E17\u0E22\u0E20\u0E32\u0E29\u0E32\u0E44\u0E17\u0E22";
+    AtomString nullLocale{nullptr};
+    TextBreakIterator iterator{};
+    _ZN3WTF17TextBreakIteratorC1ENS_10StringViewENS0_4ModeERKNS_10AtomStringE(
+        &iterator, View16(thai), TextBreakIteratorMode::Line, &nullLocale);
+    Require(iterator.backing.iterator != nullptr);
+
+    auto* ubrk = static_cast<UBreakIterator*>(iterator.backing.iterator);
+    Require(ubrk_first(ubrk) == 0);
+    const int32_t firstBreak = ubrk_next(ubrk);
+    Require(firstBreak > 0 && firstBreak < static_cast<int32_t>(thai.size()));
+    int32_t current = firstBreak;
+    while (current < static_cast<int32_t>(thai.size())) {
+        const int32_t next = ubrk_next(ubrk);
+        Require(next > current && next <= static_cast<int32_t>(thai.size()));
+        current = next;
+    }
+    Require(current == static_cast<int32_t>(thai.size()));
+    Require(ubrk_next(ubrk) == UBRK_DONE);
+    ubrk_close(ubrk);
+}
+
 }
 
 int main() {
@@ -265,5 +330,7 @@ int main() {
     TestLongLatin1ChunkingAndBounds();
     TestReadOnlySelfPreservesLocaleRef();
     TestErrorPaths();
+    TestPartiallyReadableSpanRejected();
+    TestDictionaryLineBreaks();
     return 0;
 }
