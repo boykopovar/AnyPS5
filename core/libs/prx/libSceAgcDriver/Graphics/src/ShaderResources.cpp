@@ -43,6 +43,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/TextureFormat.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "Optimization/include/Optimization/ShaderStageInputInfo.hpp"
 #include "RdnaDecoder/include/RdnaDecoder/RdnaDescriptorFormat.hpp"
 #include "RdnaDecoder/include/RdnaDecoder/RdnaInstructionDecoder.hpp"
@@ -1306,6 +1307,16 @@ std::shared_ptr<Texture> lookupSampledTexture(const Context& context, std::span<
     }
     if (flushAsked) scanned.reset();
     if (!keys.has_value()) keys = scanKeys();
+#ifdef _WIN32
+    static const bool rewatchSampled = [] {
+        const auto* setting = std::getenv("APS5_RECLAIM_UNTRACKED");
+        return setting != nullptr && std::string_view(setting) == "1";
+    }();
+    if (rewatchSampled && !disabled && source == nullptr && generation == 0 && resource.dccAddress == 0 &&
+        *keys == DccKeys::Uncompressed && RewatchSampledRange(address, bytes)) {
+        generation = GuestMemory::CollectWrites(address, bytes);
+    }
+#endif
     const bool slabbed = source == nullptr && generation == 0 && *keys == DccKeys::Uncompressed && resource.dccAddress == 0 && !depthCompare && !srgbExpand && resource.dimension == TextureDimension::k3D;
     if (disabled) {
         if (source != nullptr && depthCompare) {
@@ -2961,12 +2972,20 @@ struct ReusedTableElement {
     std::uint32_t representative = NoRepresentative;
     GuestTextureResource representativeResource{};
     bool partner = false;
+    std::uint32_t committedIndex = NoRepresentative;
+};
+
+struct TableCommittedSnapshot {
+    std::uint32_t element;
+    std::uint64_t generation;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
 };
 
 struct ReusedTable {
     VkDevice device = VK_NULL_HANDLE;
     TableState state;
     std::uint64_t pendingSerial = 0;
+    std::uint64_t collector = 0;
     std::uint64_t collectEpoch = 0;
     std::uint64_t collectSince = 0;
     bool shareable = true;
@@ -2977,6 +2996,9 @@ struct ReusedTable {
     std::vector<GuestMemory::UnchangedQuery> queries;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> mappingRanges;
+    std::vector<TableCommittedSnapshot> committed;
+    std::uint64_t committedArena = 0;
+    std::uint64_t committedImports = 0;
     std::vector<std::uint64_t> imageSamplers;
     std::vector<std::uint32_t> samplers;
     std::vector<std::string> bound;
@@ -3027,6 +3049,14 @@ ReusedTableCache& ReusedTables() {
     return cache;
 }
 
+std::uint64_t TableCollector() {
+    struct CollectorSlot {};
+    static std::atomic<std::uint64_t> next{1};
+    auto& collector = HostThreadLocal<std::uint64_t, CollectorSlot>();
+    if (collector == 0) collector = next.fetch_add(1, std::memory_order_relaxed);
+    return collector;
+}
+
 bool SameTable(const ReusedTable& table, VkDevice device, const ShaderRecompiler::DescriptorBinding& binding) {
     return table.device == device && table.words == binding.guestDescriptor && table.shapes == binding.imageShapes && table.depthCompare == binding.imageDepthCompare;
 }
@@ -3060,8 +3090,12 @@ bool RebaseTable(ReusedTable& table, const TableState& state) {
     if (table.mappingRanges.empty() || table.state.depthSurfaces != state.depthSurfaces || table.state.claims != state.claims || table.state.links != state.links) return false;
     std::vector<TableRange> changes;
     auto rebased = table.state;
-    if (rebased.unwatched != state.unwatched && !GuestMemory::UnwatchChangesSince(rebased.unwatched, changes, rebased.unwatched)) return false;
-    if (!GuestAllocations::GuestAllocationsChangesSince_nid_no_patch(rebased.allocations, changes, rebased.allocations)) return false;
+    try {
+        if (rebased.unwatched != state.unwatched && !GuestMemory::UnwatchChangesSince(rebased.unwatched, changes, rebased.unwatched)) return false;
+        if (!GuestAllocations::GuestAllocationsChangesSince_nid_no_patch(rebased.allocations, changes, rebased.allocations)) return false;
+    } catch (const std::bad_alloc&) {
+        return false;
+    }
     if (rebased != CurrentTableState() || ChangedTableRange(table.mappingRanges, changes)) return false;
     table.state = rebased;
     table.collectEpoch = 0;
@@ -3070,12 +3104,14 @@ bool RebaseTable(ReusedTable& table, const TableState& state) {
 
 std::unique_ptr<ReusedTable> TakeReusedTable(VkDevice device, const ShaderRecompiler::DescriptorBinding& binding, std::uint64_t epoch) {
     if (!TableReuseEnabled() || epoch == 0) return nullptr;
+    const auto collector = TableCollector();
     auto& cache = ReusedTables();
     const std::lock_guard lock(cache.mutex);
+    if (GuestAllocations::GuestAllocationsRetiring_nid_no_patch()) return nullptr;
     const auto state = CurrentTableState();
     std::erase_if(cache.tables, [&](const auto& table) { return !RebaseTable(*table, state); });
     const auto found = std::find_if(cache.tables.begin(), cache.tables.end(), [&](const auto& table) {
-        return (table->collectEpoch == epoch || table->shareable) && SameTable(*table, device, binding);
+        return (table->shareable || (table->collector == collector && table->collectEpoch == epoch)) && SameTable(*table, device, binding);
     });
     if (found == cache.tables.end()) return nullptr;
     auto table = std::move(*found);
@@ -3083,14 +3119,51 @@ std::unique_ptr<ReusedTable> TakeReusedTable(VkDevice device, const ShaderRecomp
     return table;
 }
 
+std::uint64_t CommittedTableMappingEpoch() {
+#ifdef _WIN32
+    return GuestArena::GuestArenaCommitGeneration_nid_postfix();
+#else
+    return 0;
+#endif
+}
+
+bool TableCommittedLayoutCurrent(const ReusedTable& table) {
+    return table.committed.empty() ||
+        (table.committedArena == CommittedTableMappingEpoch() && table.committedImports == HostImportSetGeneration());
+}
+
+bool TableCommittedSnapshotsCurrent(const ReusedTable& table, bool transferred) {
+    if (table.committed.empty()) return true;
+    if (!TableCommittedLayoutCurrent(table)) return false;
+    const auto collectWrites = transferred ? GuestMemory::CollectWritesUncached : GuestMemory::CollectWrites;
+    for (const auto& proof : table.committed) {
+        const auto& entry = table.elements[proof.element];
+        const auto address = entry.resource.baseAddress;
+        const auto bytes = static_cast<std::size_t>(entry.guestBytes);
+        const std::array<TableRange, 1> span{{{address, address + bytes}}};
+        if (Recorder::SnapshotWriteOverlaps(address, bytes) || StorageTexture::AnyLiveOverlaps(span) ||
+            AnyShadowedOverlaps(span) || DepthSurfaceOverlaps(table.device, address, bytes) ||
+            !HostOnlySampleRanges(address, bytes).empty() || GuestMemory::CommittedRanges(address, bytes) != proof.ranges) return false;
+        for (const auto& [begin, end] : proof.ranges) {
+            if (collectWrites(begin, static_cast<std::size_t>(end - begin)) == 0) return false;
+        }
+        if (!GuestMemory::UnchangedCommittedSince(proof.ranges, proof.generation)) return false;
+    }
+    return TableCommittedLayoutCurrent(table);
+}
+
 bool TableCurrent(ReusedTable& table) {
+    const auto collector = TableCollector();
+    const bool transferred = collector != table.collector;
+    if (!TableCommittedSnapshotsCurrent(table, transferred)) return false;
     const auto epoch = GuestMemory::ThreadCollectEpoch();
     const auto since = GuestMemory::CollectSince();
-    const bool collect = epoch != table.collectEpoch || since > table.collectSince;
+    const bool collect = transferred || epoch != table.collectEpoch || since > table.collectSince;
     if (collect) {
+        const auto collectWrites = transferred ? GuestMemory::CollectWritesUncached : GuestMemory::CollectWrites;
         for (const auto& query : table.queries) {
             if (!HostOnlySampleRanges(query.address, query.bytes).empty() || !FlushDepthPlanes(query.address, query.bytes).empty()) return false;
-            if (GuestMemory::CollectWrites(query.address, query.bytes) == 0) return false;
+            if (collectWrites(query.address, query.bytes) == 0) return false;
         }
     }
     const auto serial = StorageTexture::PendingSerial();
@@ -3098,7 +3171,8 @@ bool TableCurrent(ReusedTable& table) {
         if (StorageTexture::AnyPendingOverlaps(table.ranges) || StorageTexture::PendingSerial() != serial) return false;
         table.pendingSerial = serial;
     }
-    if (!GuestMemory::UnchangedSinceAll(table.queries) || table.state != CurrentTableState()) return false;
+    if (!GuestMemory::UnchangedSinceAll(table.queries) || table.state != CurrentTableState() || GuestAllocations::GuestAllocationsRetiring_nid_no_patch() || !TableCommittedLayoutCurrent(table)) return false;
+    table.collector = collector;
     table.collectEpoch = epoch;
     table.collectSince = since;
     return true;
@@ -3137,12 +3211,21 @@ bool CachedTableTextures(ReusedTable& table, std::vector<std::shared_ptr<Texture
 void logTableLookups(const ReusedTable& table, const std::vector<std::shared_ptr<Texture>>& cached) {
     if (RuntimeSwitches::Set(RuntimeSwitch::NoExtendedFastProofs)) return;
     std::size_t kept = 0;
+    std::size_t query = 0;
     for (std::size_t position = 0; position < table.elements.size(); ++position) {
         const auto& element = table.elements[table.order.empty() ? position : table.order[position]];
         if (element.rejected || element.live || element.substitute || element.partner) continue;
-        if (kept >= cached.size() || kept >= table.queries.size()) return;
-        logLookup({cached[kept].get(), element.resource, element.guestBytes, DccKeys::Uncompressed, table.queries[kept].generation, nullptr});
-        ++kept;
+        if (kept >= cached.size()) return;
+        LookupRecord record{cached[kept++].get(), element.resource, element.guestBytes, DccKeys::Uncompressed, 0, nullptr};
+        if (element.committedIndex != NoRepresentative) {
+            const auto& proof = table.committed[element.committedIndex];
+            record.committedGeneration = proof.generation;
+            record.committed = proof.ranges;
+        } else {
+            if (query >= table.queries.size()) return;
+            record.generation = table.queries[query++].generation;
+        }
+        logLookup(record);
     }
 }
 
@@ -7941,6 +8024,8 @@ void ShaderResources::resolveImageTables() {
         }
         ReusedTable fresh;
         fresh.bound.assign(binding.count, {});
+        fresh.committedArena = CommittedTableMappingEpoch();
+        fresh.committedImports = HostImportSetGeneration();
         bool reusable = TableReuseEnabled() && buildEpoch != 0;
         std::vector<std::uint32_t> partners;
         const bool mixedExtents = resolveTableLayout(context.device, binding, table.elementBase, context.imageTableCapacity, table.representatives, partners);
@@ -8086,9 +8171,19 @@ void ShaderResources::resolveImageTables() {
             } else if (reusable) {
                 const auto& log = lookupLog();
                 const auto* looked = log.empty() ? nullptr : &log.back();
-                if (looked != nullptr && looked->object == texture.get() && looked->source == nullptr && looked->generation != 0 && looked->keys == DccKeys::Uncompressed && sampled.resource.dccAddress == 0) {
+                const bool snapshot = looked != nullptr && looked->object == texture.get() && looked->source == nullptr &&
+                    looked->keys == DccKeys::Uncompressed && sampled.resource.dccAddress == 0;
+                const bool partial = snapshot && fresh.committedArena != 0 && looked->generation == 0 && looked->committedGeneration != 0 &&
+                    !looked->committed.empty() && looked->resource.baseAddress == sampled.resource.baseAddress && looked->bytes == sampled.guestBytes &&
+                    !HostImportOverlaps(context, sampled.resource.baseAddress, static_cast<std::size_t>(sampled.guestBytes));
+                if (snapshot && (looked->generation != 0 || partial)) {
                     record(element) = ReusedTableElement{MakeTextureKey(context.device, sampled.words, sampled.components, sampled.depthCompare), texture, sampled.resource, sampled.guestBytes, firstLayer, false, {}};
-                    fresh.queries.push_back({sampled.resource.baseAddress, static_cast<std::size_t>(sampled.guestBytes), looked->generation});
+                    if (partial) {
+                        fresh.elements[element].committedIndex = static_cast<std::uint32_t>(fresh.committed.size());
+                        fresh.committed.push_back({element, looked->committedGeneration, looked->committed});
+                    } else {
+                        fresh.queries.push_back({sampled.resource.baseAddress, static_cast<std::size_t>(sampled.guestBytes), looked->generation});
+                    }
                     fresh.ranges.emplace_back(sampled.resource.baseAddress, sampled.resource.baseAddress + sampled.guestBytes);
                     fresh.shareable &= looked->resource.baseAddress == sampled.resource.baseAddress && looked->bytes == sampled.guestBytes;
                 } else {
@@ -8127,12 +8222,13 @@ void ShaderResources::resolveImageTables() {
                 fresh.device = context.device;
                 fresh.state = state;
                 fresh.pendingSerial = serial;
+                fresh.collector = TableCollector();
                 fresh.collectEpoch = buildEpoch;
                 fresh.collectSince = buildSince;
-                fresh.shareable &= !mixedExtents && !fresh.queries.empty() && std::none_of(fresh.elements.begin(), fresh.elements.end(), [](const ReusedTableElement& element) {
+                fresh.shareable &= !mixedExtents && (!fresh.queries.empty() || !fresh.committed.empty()) && std::none_of(fresh.elements.begin(), fresh.elements.end(), [](const ReusedTableElement& element) {
                     return element.rejected || element.substitute || element.partner;
                 });
-                if (fresh.shareable && std::none_of(fresh.elements.begin(), fresh.elements.end(), [](const ReusedTableElement& element) {
+                if (fresh.shareable && fresh.committed.empty() && std::none_of(fresh.elements.begin(), fresh.elements.end(), [](const ReusedTableElement& element) {
                     return element.resource.fmaskCmaskAddress != 0;
                 })) {
                     fresh.mappingRanges = MergedTableRanges(fresh.ranges);
