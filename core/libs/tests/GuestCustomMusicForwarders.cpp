@@ -208,5 +208,48 @@ int main() {
     Require(sceCustomMusicNetErrnoLoc() != nullptr, __LINE__);
     RequireSameOutcome(sceCustomMusicNetBind, sceNetBind_nid_postfix, __LINE__, -1, static_cast<const void*>(nullptr), 0U);
     RequireSameOutcome(sceCustomMusicSelect, select_nid_postfix, __LINE__, -1, static_cast<void*>(nullptr), static_cast<void*>(nullptr), static_cast<void*>(nullptr), static_cast<const void*>(nullptr));
+    {
+        const Pthread self = sceCustomMusicPthreadSelf();
+        Require(self != nullptr, __LINE__);
+        PthreadAttr wrapper_attr = nullptr;
+        PthreadAttr callee_attr = nullptr;
+        Require(scePthreadAttrInit(&wrapper_attr) == 0 && wrapper_attr != nullptr, __LINE__);
+        Require(scePthreadAttrInit(&callee_attr) == 0 && callee_attr != nullptr, __LINE__);
+        Require(scePthreadAttrSetstacksize(&wrapper_attr, 65536) == 0, __LINE__);
+        Require(scePthreadAttrSetguardsize(&wrapper_attr, 8192) == 0, __LINE__);
+        Require(sceCustomMusicPthreadAttrGet(self, &wrapper_attr) == 0, __LINE__);
+        Require(scePthreadAttrGet(self, &callee_attr) == 0, __LINE__);
+        std::size_t wrapper_stack = 0;
+        std::size_t callee_stack = 0;
+        std::size_t wrapper_guard = 0;
+        std::size_t callee_guard = 0;
+        int wrapper_detach = -1;
+        int callee_detach = -1;
+        int wrapper_policy = -1;
+        int callee_policy = -1;
+        int wrapper_inherit = -1;
+        int callee_inherit = -1;
+        KernelSchedParam wrapper_sched {};
+        KernelSchedParam callee_sched {};
+        void* wrapper_addr = nullptr;
+        void* callee_addr = nullptr;
+        Require(scePthreadAttrGetstacksize(&wrapper_attr, &wrapper_stack) == 0 && scePthreadAttrGetstacksize(&callee_attr, &callee_stack) == 0 && wrapper_stack == callee_stack, __LINE__);
+        Require(scePthreadAttrGetguardsize(&wrapper_attr, &wrapper_guard) == 0 && scePthreadAttrGetguardsize(&callee_attr, &callee_guard) == 0 && wrapper_guard == callee_guard, __LINE__);
+        Require(scePthreadAttrGetdetachstate(&wrapper_attr, &wrapper_detach) == 0 && scePthreadAttrGetdetachstate(&callee_attr, &callee_detach) == 0 && wrapper_detach == callee_detach, __LINE__);
+        Require(scePthreadAttrGetschedpolicy(&wrapper_attr, &wrapper_policy) == 0 && scePthreadAttrGetschedpolicy(&callee_attr, &callee_policy) == 0 && wrapper_policy == callee_policy, __LINE__);
+        Require(scePthreadAttrGetinheritsched(&wrapper_attr, &wrapper_inherit) == 0 && scePthreadAttrGetinheritsched(&callee_attr, &callee_inherit) == 0 && wrapper_inherit == callee_inherit, __LINE__);
+        Require(scePthreadAttrGetschedparam(&wrapper_attr, &wrapper_sched) == 0 && scePthreadAttrGetschedparam(&callee_attr, &callee_sched) == 0 && wrapper_sched.sched_priority == callee_sched.sched_priority, __LINE__);
+        Require(scePthreadAttrGetstackaddr(&wrapper_attr, &wrapper_addr) == 0 && scePthreadAttrGetstackaddr(&callee_attr, &callee_addr) == 0 && wrapper_addr == callee_addr, __LINE__);
+        const int null_attr_err = sceCustomMusicPthreadAttrGet(self, nullptr);
+        Require(null_attr_err < 0 && null_attr_err == scePthreadAttrGet(self, nullptr), __LINE__);
+        PthreadAttr uninit_attr = nullptr;
+        const int uninit_attr_err = sceCustomMusicPthreadAttrGet(self, &uninit_attr);
+        Require(uninit_attr_err < 0 && uninit_attr_err == scePthreadAttrGet(self, &uninit_attr), __LINE__);
+        const int null_thread_err = sceCustomMusicPthreadAttrGet(nullptr, &wrapper_attr);
+        Require(null_thread_err < 0 && null_thread_err == scePthreadAttrGet(nullptr, &callee_attr), __LINE__);
+        const int bad_attr_err = sceCustomMusicPthreadAttrGet(nullptr, reinterpret_cast<PthreadAttr*>(0x10));
+        Require(bad_attr_err < 0 && bad_attr_err == scePthreadAttrGet(nullptr, reinterpret_cast<PthreadAttr*>(0x10)), __LINE__);
+        Require(scePthreadAttrDestroy(&wrapper_attr) == 0 && scePthreadAttrDestroy(&callee_attr) == 0, __LINE__);
+    }
     return 0;
 }
