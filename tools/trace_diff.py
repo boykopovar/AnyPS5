@@ -1,4 +1,5 @@
 import argparse
+import gzip
 import json
 import sys
 import zlib
@@ -34,7 +35,10 @@ def select_scene_presents(trace, path, window):
 
 
 def digest_capture(path, window):
-    trace = trace_digest.load_trace(path, include_batches=False)
+    try:
+        trace = trace_digest.load_trace(path, include_batches=False)
+    except (EOFError, gzip.BadGzipFile, zlib.error) as error:
+        raise ValueError(f"{path}: {error}") from error
     selected = select_scene_presents(trace, path, window) if window is not None else None
     bounds = trace.frame_boundaries()
     if any(left >= right for left, right in zip(bounds, bounds[1:])):

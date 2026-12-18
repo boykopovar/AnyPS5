@@ -15,10 +15,10 @@ MAX_FILES = 100
 WRITE_PAUSE = 1.0
 
 QUERY = """
-query($owner: String!, $name: String!, $after: String, $size: Int!) {
+query($owner: String!, $name: String!, $base: String!, $baseRef: String!, $after: String, $size: Int!) {
   repository(owner: $owner, name: $name) {
-    defaultBranchRef { target { ... on Commit { oid tree { oid } } } }
-    pullRequests(states: OPEN, baseRefName: "main", first: $size, after: $after) {
+    ref(qualifiedName: $baseRef) { target { ... on Commit { oid tree { oid } } } }
+    pullRequests(states: OPEN, baseRefName: $base, first: $size, after: $after) {
       pageInfo { hasNextPage endCursor }
       nodes {
         number
@@ -35,11 +35,11 @@ class MainChanged(ValueError):
     pass
 
 
-def comment(base):
-    return (f"{MARKER}\nMerging this pull request would not change `main`: GitHub's test merge of it into `main` at {base[:10]} "
-            "has the same files as that commit, and no file it touches has changed in `main` since, including its mode and type. Its changes look merged already, "
+def comment(base, target="main"):
+    return (f"{MARKER}\nMerging this pull request would not change `{target}`: GitHub's test merge of it into `{target}` at {base[:10]} "
+            f"has the same files as that commit, and no file it touches has changed in `{target}` since, including its mode and type. Its changes look merged already, "
             "possibly through another pull request. Nothing is closed automatically. Close it if it is superseded, or push what is "
-            f"still missing; the `{LABEL}` label goes away once merging would change `main` again.")
+            f"still missing; the `{LABEL}` label goes away once merging would change `{target}` again.")
 
 
 def listed(connection):
@@ -81,19 +81,22 @@ def pagination_cursor(connection, seen, label):
     return cursor
 
 
-def fetch(repo):
+def fetch(repo, base="main"):
     owner, name = repo.split("/", 1)
     prs, after, main = [], None, None
     seen = set()
     numbers = set()
     while True:
-        variables = {"owner": owner, "name": name, "size": PAGE_SIZE}
+        variables = {"owner": owner, "name": name, "base": base, "baseRef": f"refs/heads/{base}", "size": PAGE_SIZE}
         if after:
             variables["after"] = after
         data = graphql(QUERY, **variables)["repository"]
-        page_main = data["defaultBranchRef"]["target"]["oid"]
+        ref = data.get("ref")
+        if not isinstance(ref, dict) or not isinstance(ref.get("target"), dict) or not ref["target"].get("oid"):
+            raise ValueError(f"base branch {base} not found")
+        page_main = ref["target"]["oid"]
         if main is not None and page_main != main:
-            raise MainChanged("main changed while reading open pull requests")
+            raise MainChanged(f"{base} changed while reading open pull requests")
         main = page_main
         connection = data["pullRequests"]
         more = connection["pageInfo"]["hasNextPage"]
@@ -160,14 +163,15 @@ def main(argv=None):
         sys.stdout.reconfigure(encoding="utf-8", errors="backslashreplace")
     if hasattr(sys.stderr, "reconfigure"):
         sys.stderr.reconfigure(encoding="utf-8", errors="backslashreplace")
-    parser = argparse.ArgumentParser(description="Label open pull requests whose merge would not change main.")
+    parser = argparse.ArgumentParser(description="Label open pull requests whose merge would not change the base branch.")
     parser.add_argument("--dry-run", action="store_true", help="print the planned changes and write nothing")
+    parser.add_argument("--base", default="main", help="target base branch to query (default: main)")
     args = parser.parse_args(argv)
     try:
         repo = pr_labels.repository()
         for attempt in range(2):
             try:
-                head, prs = fetch(repo)
+                head, prs = fetch(repo) if args.base == "main" else fetch(repo, args.base)
                 break
             except MainChanged as error:
                 if attempt:
@@ -190,7 +194,8 @@ def main(argv=None):
                 if args.dry_run:
                     print(f"would comment on #{pr['number']}")
                 else:
-                    pr_labels.gh("api", "-X", "POST", f"repos/{repo}/issues/{pr['number']}/comments", "-f", f"body={comment(pr['base'])}")
+                    body = comment(pr["base"]) if args.base == "main" else comment(pr["base"], args.base)
+                    pr_labels.gh("api", "-X", "POST", f"repos/{repo}/issues/{pr['number']}/comments", "-f", f"body={body}")
                     print(f"commented on #{pr['number']}")
                     time.sleep(WRITE_PAUSE)
         except subprocess.CalledProcessError as error:

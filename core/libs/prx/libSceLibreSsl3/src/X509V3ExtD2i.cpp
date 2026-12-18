@@ -58,6 +58,184 @@
  *
  */
 /* Derived from LibreSSL 4.0.0 (openbsd ce488b78e0bd994780569df718596b9776ff681a)
+ * https://github.com/libressl/openbsd/blob/ce488b78e0bd994780569df718596b9776ff681a/src/lib/libcrypto/ocsp/ocsp_asn.c */
+/* $OpenBSD: ocsp_asn.c,v 1.12 2024/07/08 14:53:11 beck Exp $ */
+/* Written by Dr Stephen N Henson (steve@openssl.org) for the OpenSSL
+ * project 2000.
+ */
+/* ====================================================================
+ * Copyright (c) 2000 The OpenSSL Project.  All rights reserved.
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions
+ * are met:
+ *
+ * 1. Redistributions of source code must retain the above copyright
+ *    notice, this list of conditions and the following disclaimer.
+ *
+ * 2. Redistributions in binary form must reproduce the above copyright
+ *    notice, this list of conditions and the following disclaimer in
+ *    the documentation and/or other materials provided with the
+ *    distribution.
+ *
+ * 3. All advertising materials mentioning features or use of this
+ *    software must display the following acknowledgment:
+ *    "This product includes software developed by the OpenSSL Project
+ *    for use in the OpenSSL Toolkit. (http://www.OpenSSL.org/)"
+ *
+ * 4. The names "OpenSSL Toolkit" and "OpenSSL Project" must not be used to
+ *    endorse or promote products derived from this software without
+ *    prior written permission. For written permission, please contact
+ *    licensing@OpenSSL.org.
+ *
+ * 5. Products derived from this software may not be called "OpenSSL"
+ *    nor may "OpenSSL" appear in their names without prior written
+ *    permission of the OpenSSL Project.
+ *
+ * 6. Redistributions of any form whatsoever must retain the following
+ *    acknowledgment:
+ *    "This product includes software developed by the OpenSSL Project
+ *    for use in the OpenSSL Toolkit (http://www.OpenSSL.org/)"
+ *
+ * THIS SOFTWARE IS PROVIDED BY THE OpenSSL PROJECT ``AS IS'' AND ANY
+ * EXPRESSED OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+ * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
+ * PURPOSE ARE DISCLAIMED.  IN NO EVENT SHALL THE OpenSSL PROJECT OR
+ * ITS CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+ * SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT
+ * NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
+ * LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)
+ * HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT,
+ * STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+ * ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED
+ * OF THE POSSIBILITY OF SUCH DAMAGE.
+ * ====================================================================
+ *
+ * This product includes cryptographic software written by Eric Young
+ * (eay@cryptsoft.com).  This product includes software written by Tim
+ * Hudson (tjh@cryptsoft.com).
+ *
+ */
+/* Derived from LibreSSL 4.0.0 (openbsd ce488b78e0bd994780569df718596b9776ff681a)
+
+ * https://github.com/libressl/openbsd/blob/ce488b78e0bd994780569df718596b9776ff681a/src/lib/libcrypto/x509/x509_pcons.c */
+/* $OpenBSD: x509_pcons.c,v 1.6 2024/08/31 10:03:03 tb Exp $ */
+/* Written by Dr Stephen N Henson (steve@openssl.org) for the OpenSSL
+ * project.
+ */
+/* ====================================================================
+ * Copyright (c) 2003 The OpenSSL Project.  All rights reserved.
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions
+ * are met:
+ *
+ * 1. Redistributions of source code must retain the above copyright
+ *    notice, this list of conditions and the following disclaimer.
+ *
+ * 2. Redistributions in binary form must reproduce the above copyright
+ *    notice, this list of conditions and the following disclaimer in
+ *    the documentation and/or other materials provided with the
+ *    distribution.
+ *
+ * 3. All advertising materials mentioning features or use of this
+ *    software must display the following acknowledgment:
+ *    "This product includes software developed by the OpenSSL Project
+ *    for use in the OpenSSL Toolkit. (http://www.OpenSSL.org/)"
+ *
+ * 4. The names "OpenSSL Toolkit" and "OpenSSL Project" must not be used to
+ *    endorse or promote products derived from this software without
+ *    prior written permission. For written permission, please contact
+ *    licensing@OpenSSL.org.
+ *
+ * 5. Products derived from this software may not be called "OpenSSL"
+ *    nor may "OpenSSL" appear in their names without prior written
+ *    permission of the OpenSSL Project.
+ *
+ * 6. Redistributions of any form whatsoever must retain the following
+ *    acknowledgment:
+ *    "This product includes software developed by the OpenSSL Project
+ *    for use in the OpenSSL Toolkit (http://www.OpenSSL.org/)"
+ *
+ * THIS SOFTWARE IS PROVIDED BY THE OpenSSL PROJECT ``AS IS'' AND ANY
+ * EXPRESSED OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+ * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
+ * PURPOSE ARE DISCLAIMED.  IN NO EVENT SHALL THE OpenSSL PROJECT OR
+ * ITS CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+ * SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT
+ * NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
+ * LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)
+ * HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT,
+ * STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+ * ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED
+ * OF THE POSSIBILITY OF SUCH DAMAGE.
+ * ====================================================================
+ *
+ * This product includes cryptographic software written by Eric Young
+ * (eay@cryptsoft.com).  This product includes software written by Tim
+ * Hudson (tjh@cryptsoft.com).
+ *
+ */
+/* Derived from LibreSSL 4.0.0 (openbsd ce488b78e0bd994780569df718596b9776ff681a)
+ * https://github.com/libressl/openbsd/blob/ce488b78e0bd994780569df718596b9776ff681a/src/lib/libcrypto/x509/x509_pmaps.c */
+/* $OpenBSD: x509_pmaps.c,v 1.6 2024/08/31 10:03:03 tb Exp $ */
+/* Written by Dr Stephen N Henson (steve@openssl.org) for the OpenSSL
+ * project.
+ */
+/* ====================================================================
+ * Copyright (c) 2003 The OpenSSL Project.  All rights reserved.
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions
+ * are met:
+ *
+ * 1. Redistributions of source code must retain the above copyright
+ *    notice, this list of conditions and the following disclaimer.
+ *
+ * 2. Redistributions in binary form must reproduce the above copyright
+ *    notice, this list of conditions and the following disclaimer in
+ *    the documentation and/or other materials provided with the
+ *    distribution.
+ *
+ * 3. All advertising materials mentioning features or use of this
+ *    software must display the following acknowledgment:
+ *    "This product includes software developed by the OpenSSL Project
+ *    for use in the OpenSSL Toolkit. (http://www.OpenSSL.org/)"
+ *
+ * 4. The names "OpenSSL Toolkit" and "OpenSSL Project" must not be used to
+ *    endorse or promote products derived from this software without
+ *    prior written permission. For written permission, please contact
+ *    licensing@OpenSSL.org.
+ *
+ * 5. Products derived from this software may not be called "OpenSSL"
+ *    nor may "OpenSSL" appear in their names without prior written
+ *    permission of the OpenSSL Project.
+ *
+ * 6. Redistributions of any form whatsoever must retain the following
+ *    acknowledgment:
+ *    "This product includes software developed by the OpenSSL Project
+ *    for use in the OpenSSL Toolkit (http://www.OpenSSL.org/)"
+ *
+ * THIS SOFTWARE IS PROVIDED BY THE OpenSSL PROJECT ``AS IS'' AND ANY
+ * EXPRESSED OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+ * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
+ * PURPOSE ARE DISCLAIMED.  IN NO EVENT SHALL THE OpenSSL PROJECT OR
+ * ITS CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+ * SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT
+ * NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
+ * LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)
+ * HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT,
+ * STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+ * ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED
+ * OF THE POSSIBILITY OF SUCH DAMAGE.
+ * ====================================================================
+ *
+ * This product includes cryptographic software written by Eric Young
+ * (eay@cryptsoft.com).  This product includes software written by Tim
+ * Hudson (tjh@cryptsoft.com).
+ *
+ */
+/* Derived from LibreSSL 4.0.0 (openbsd ce488b78e0bd994780569df718596b9776ff681a)
  * https://github.com/libressl/openbsd/blob/ce488b78e0bd994780569df718596b9776ff681a/src/lib/libcrypto/x509/x509_ncons.c */
 /* $OpenBSD: x509_ncons.c,v 1.11 2024/07/13 15:08:58 tb Exp $ */
 /* Written by Dr Stephen N Henson (steve@openssl.org) for the OpenSSL
@@ -116,6 +294,65 @@
  * Hudson (tjh@cryptsoft.com).
  *
  */
+/* Derived from LibreSSL 4.0.0 (openbsd ce488b78e0bd994780569df718596b9776ff681a)
+ * https://github.com/libressl/openbsd/blob/ce488b78e0bd994780569df718596b9776ff681a/src/lib/libcrypto/x509/x509_asid.c */
+/*	$OpenBSD: x509_asid.c,v 1.45 2024/07/13 15:08:58 tb Exp $ */
+/*
+ * Contributed to the OpenSSL Project by the American Registry for
+ * Internet Numbers ("ARIN").
+ */
+/* ====================================================================
+ * Copyright (c) 2006-2018 The OpenSSL Project.  All rights reserved.
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions
+ * are met:
+ *
+ * 1. Redistributions of source code must retain the above copyright
+ *    notice, this list of conditions and the following disclaimer.
+ *
+ * 2. Redistributions in binary form must reproduce the above copyright
+ *    notice, this list of conditions and the following disclaimer in
+ *    the documentation and/or other materials provided with the
+ *    distribution.
+ *
+ * 3. All advertising materials mentioning features or use of this
+ *    software must display the following acknowledgment:
+ *    "This product includes software developed by the OpenSSL Project
+ *    for use in the OpenSSL Toolkit. (http://www.OpenSSL.org/)"
+ *
+ * 4. The names "OpenSSL Toolkit" and "OpenSSL Project" must not be used to
+ *    endorse or promote products derived from this software without
+ *    prior written permission. For written permission, please contact
+ *    licensing@OpenSSL.org.
+ *
+ * 5. Products derived from this software may not be called "OpenSSL"
+ *    nor may "OpenSSL" appear in their names without prior written
+ *    permission of the OpenSSL Project.
+ *
+ * 6. Redistributions of any form whatsoever must retain the following
+ *    acknowledgment:
+ *    "This product includes software developed by the OpenSSL Project
+ *    for use in the OpenSSL Toolkit (http://www.OpenSSL.org/)"
+ *
+ * THIS SOFTWARE IS PROVIDED BY THE OpenSSL PROJECT ``AS IS'' AND ANY
+ * EXPRESSED OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+ * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
+ * PURPOSE ARE DISCLAIMED.  IN NO EVENT SHALL THE OpenSSL PROJECT OR
+ * ITS CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+ * SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT
+ * NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
+ * LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)
+ * HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT,
+ * STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+ * ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED
+ * OF THE POSSIBILITY OF SUCH DAMAGE.
+ * ====================================================================
+ *
+ * This product includes cryptographic software written by Eric Young
+ * (eay@cryptsoft.com).  This product includes software written by Tim
+ * Hudson (tjh@cryptsoft.com).
+ */
 
 #include "prx/libSceLibreSsl3/libSceLibreSsl3.hpp"
 #include "prx/libSceLibreSsl/include/Error.hpp"
@@ -140,6 +377,7 @@ namespace {
 using LibreSsl3::Private::AccessDescription;
 using LibreSsl3::Private::DistPoint;
 using LibreSsl3::Private::DistPointName;
+using LibreSsl3::Private::IssuingDistPoint;
 
 constexpr int Asn1Library = 13;
 constexpr int AnyFunction = 0xfff;
@@ -185,7 +423,6 @@ constexpr std::uint8_t ContextClass = 2;
 constexpr int MaxStringNesting = 5;
 
 enum class Decoder {
-    Unsupported,
     BitString,
     OctetString,
     Integer,
@@ -201,11 +438,17 @@ enum class Decoder {
     GeneralNames,
     PrecertSctList,
     CertSctList,
+    CrlId,
+    PolicyConstraints,
+    PolicyMappings,
     NameConstraints,
     IpAddrBlocks,
     AuthorityInfoAccess,
     CrlDistPoints,
+    IssuingDistPoint,
+    ServiceLocator,
     CertificatePolicies,
+    AsIdentifiers,
     Null,
 };
 
@@ -239,19 +482,19 @@ constexpr Method Methods[] = {
     {142, Decoder::GeneralizedTime},
     {177, Decoder::AuthorityInfoAccess},
     {290, Decoder::IpAddrBlocks},
-    {291, Decoder::Unsupported},
+    {291, Decoder::AsIdentifiers},
     {366, Decoder::OcspNonce},
-    {367, Decoder::Unsupported},
+    {367, Decoder::CrlId},
     {368, Decoder::ExtendedKeyUsage},
     {370, Decoder::GeneralizedTime},
-    {371, Decoder::Unsupported},
+    {371, Decoder::ServiceLocator},
     {398, Decoder::AuthorityInfoAccess},
-    {401, Decoder::Unsupported},
+    {401, Decoder::PolicyConstraints},
     {430, Decoder::Object},
     {666, Decoder::NameConstraints},
-    {747, Decoder::Unsupported},
+    {747, Decoder::PolicyMappings},
     {748, Decoder::Integer},
-    {770, Decoder::Unsupported},
+    {770, Decoder::IssuingDistPoint},
     {771, Decoder::GeneralNames},
     {857, Decoder::CrlDistPoints},
     {1018, Decoder::PrecertSctList},
@@ -828,6 +1071,9 @@ bool DecodeDirectoryName(std::span<const unsigned char> content, LibreSslGeneral
     return true;
 }
 
+bool DecodeOtherName(std::span<const unsigned char> content, LibreSslGeneralName& name);
+bool DecodeEdiPartyName(std::span<const unsigned char> content, LibreSslGeneralName& name);
+
 LibreSslGeneralName* NewGeneralName(std::span<const unsigned char>& input) {
     std::unique_ptr<LibreSslGeneralName, decltype(&GENERAL_NAME_free_nid_postfix)> name(
         static_cast<LibreSslGeneralName*>(calloc_nid_postfix(1, sizeof(LibreSslGeneralName))),
@@ -869,7 +1115,8 @@ LibreSslGeneralName* NewGeneralName(std::span<const unsigned char>& input) {
             PutNestedErrors(2);
             return nullptr;
         }
-        NotImplemented_nid_no_patch("GENERAL_NAME otherName and ediPartyName");
+        if (header.indefinite) NotImplemented_nid_no_patch("GENERAL_NAME indefinite length");
+        break;
     case X400Tag:
         if (!header.constructed) {
             PutError(TypeNotConstructed);
@@ -913,6 +1160,13 @@ LibreSslGeneralName* NewGeneralName(std::span<const unsigned char>& input) {
         case X400Tag:
             name->value = NewString(static_cast<std::int32_t>(SequenceTag), element.first(headerSize + header.length));
             break;
+        case OtherNameTag:
+        case EdiPartyNameTag:
+            if (!(header.tag == OtherNameTag ? DecodeOtherName(content, *name) : DecodeEdiPartyName(content, *name))) {
+                PutNestedErrors(2);
+                return nullptr;
+            }
+            return name.release();
         case DirectoryNameTag:
             if (!DecodeDirectoryName(content, *name)) return nullptr;
             return name.release();
@@ -1146,6 +1400,87 @@ void* NewAuthorityInfoAccess(std::span<const unsigned char> value) {
     return info.release();
 }
 
+struct ServiceLocator {
+    LibreSslX509Name* issuer;
+    LibreSslStack* locator;
+};
+
+static_assert(sizeof(ServiceLocator) == 16 && offsetof(ServiceLocator, locator) == 8);
+
+void FreeServiceLocator(ServiceLocator* locator) {
+    if (!locator) return;
+    X509_NAME_free_nid_no_patch(locator->issuer);
+    FreeAuthorityInfoAccess(locator->locator);
+    free_nid_postfix(locator);
+}
+
+LibreSslStack* NewAccessDescriptions(std::span<const unsigned char>& input) {
+    Header header;
+    switch (CheckTag(input, SequenceTag, 0, true, header)) {
+    case TagCheck::Absent:
+        PutError(SequenceLengthMismatch);
+        return nullptr;
+    case TagCheck::Failed:
+        PutError(NestedAsn1Error);
+        return nullptr;
+    case TagCheck::Present:
+        break;
+    }
+    if (header.indefinite) NotImplemented_nid_no_patch("OCSP_SERVICELOC locator indefinite length");
+    std::span<const unsigned char> body = input.first(header.length);
+    input = input.subspan(header.length);
+    LibreSslStack* allocated = sk_new_nid_postfix(nullptr);
+    if (!allocated) {
+        PutError(MallocFailure);
+        return nullptr;
+    }
+    std::unique_ptr<LibreSslStack, void (*)(LibreSslStack*)> descriptions(allocated, FreeAuthorityInfoAccess);
+    while (!body.empty()) {
+        if (EndsDefiniteContent(body)) return nullptr;
+        AccessDescription* description = NewAccessDescription(body);
+        if (!description) {
+            PutError(NestedAsn1Error);
+            return nullptr;
+        }
+        if (sk_push_nid_postfix(descriptions.get(), description) == 0) {
+            FreeAccessDescription(description);
+            PutError(MallocFailure);
+            return nullptr;
+        }
+    }
+    return descriptions.release();
+}
+
+void* NewServiceLocator(std::span<const unsigned char> value) {
+    std::span<const unsigned char> body;
+    if (!SequenceBody(value, false, "OCSP_SERVICELOC indefinite length", body)) return nullptr;
+    auto* allocated = static_cast<ServiceLocator*>(calloc_nid_postfix(1, sizeof(ServiceLocator)));
+    if (!allocated) {
+        PutHeaderError(MallocFailure);
+        return nullptr;
+    }
+    std::unique_ptr<ServiceLocator, void (*)(ServiceLocator*)> locator(allocated, FreeServiceLocator);
+    if (EndsDefiniteContent(body)) return nullptr;
+    if (body.empty()) {
+        PutError(FieldMissing);
+        return nullptr;
+    }
+    locator->issuer = LibreSsl3DecodeX509Name_nid_no_patch(body);
+    if (!locator->issuer) {
+        PutError(NestedAsn1Error);
+        return nullptr;
+    }
+    if (body.empty()) return locator.release();
+    if (EndsDefiniteContent(body)) return nullptr;
+    locator->locator = NewAccessDescriptions(body);
+    if (!locator->locator) return nullptr;
+    if (!body.empty()) {
+        PutError(SequenceLengthMismatch);
+        return nullptr;
+    }
+    return locator.release();
+}
+
 constexpr int MstringNotUniversal = 139;
 constexpr int MstringWrongTag = 140;
 constexpr int BmpStringWrongLength = 214;
@@ -1171,6 +1506,7 @@ void FreeDistPointName(DistPointName* dpn) {
     if (!dpn) return;
     if (dpn->type == 0) GENERAL_NAMES_free_nid_postfix(dpn->name.fullname);
     else if (dpn->type == 1) FreeRelativeName(dpn->name.relativename);
+    X509_NAME_free_nid_no_patch(dpn->dpname);
     free_nid_postfix(dpn);
 }
 
@@ -1521,6 +1857,77 @@ void* NewCrlDistPoints(std::span<const unsigned char> value) {
     return points.release();
 }
 
+bool ReadImplicitBoolean(std::span<const unsigned char>& content, std::uint32_t tag, int& value) {
+    if (content.empty()) return true;
+    Header header;
+    switch (CheckTag(content, tag, ContextClass, true, header)) {
+    case TagCheck::Absent:
+        return true;
+    case TagCheck::Failed:
+        PutNestedErrors(2);
+        return false;
+    case TagCheck::Present:
+        break;
+    }
+    if (header.constructed) {
+        PutHeaderError(TypeNotPrimitive);
+        return false;
+    }
+    if (header.length != 1) {
+        PutHeaderError(BooleanIsWrongLength);
+        return false;
+    }
+    value = content.front();
+    content = content.subspan(1);
+    return true;
+}
+
+bool ReadImplicitBitString(std::span<const unsigned char>& content, std::uint32_t tag, Asn1String*& value) {
+    if (content.empty()) return true;
+    Header header;
+    switch (CheckTag(content, tag, ContextClass, true, header)) {
+    case TagCheck::Absent:
+        return true;
+    case TagCheck::Failed:
+        PutNestedErrors(2);
+        return false;
+    case TagCheck::Present:
+        break;
+    }
+    if (header.constructed) NotImplemented_nid_no_patch("ISSUING_DIST_POINT constructed onlysomereasons");
+    value = NewBitString(content.first(header.length));
+    if (!value) {
+        PutError(NestedAsn1Error);
+        return false;
+    }
+    content = content.subspan(header.length);
+    return true;
+}
+
+void* NewIssuingDistPoint(std::span<const unsigned char> value) {
+    std::span<const unsigned char> body;
+    if (!SequenceBody(value, false, "ISSUING_DIST_POINT indefinite length", body)) return nullptr;
+    auto* allocated = static_cast<IssuingDistPoint*>(calloc_nid_postfix(1, sizeof(IssuingDistPoint)));
+    if (!allocated) {
+        PutHeaderError(MallocFailure);
+        return nullptr;
+    }
+    std::unique_ptr<IssuingDistPoint, void (*)(void*)> point(allocated, LibreSsl3::Private::FreeIssuingDistPoint);
+    if (!body.empty() && EndsDefiniteContent(body)) return nullptr;
+    if (!body.empty() && !ReadDistPointField(body, point->distpoint)) return nullptr;
+    if (!ReadImplicitBoolean(body, 1, point->onlyuser)) return nullptr;
+    if (!ReadImplicitBoolean(body, 2, point->onlyCA)) return nullptr;
+    if (!ReadImplicitBitString(body, 3, point->onlysomereasons)) return nullptr;
+    if (!ReadImplicitBoolean(body, 4, point->indirectCRL)) return nullptr;
+    if (!ReadImplicitBoolean(body, 5, point->onlyattr)) return nullptr;
+    if (!body.empty()) {
+        if (EndsDefiniteContent(body)) return nullptr;
+        PutError(SequenceLengthMismatch);
+        return nullptr;
+    }
+    return point.release();
+}
+
 constexpr int NidIdQtCps = 164;
 constexpr int NidIdQtUnotice = 165;
 constexpr std::uint32_t RealTag = 9;
@@ -1589,13 +1996,15 @@ void FreeUserNotice(UserNotice* userNotice) {
 void FreePolicyQualInfo(PolicyQualInfo* qual) {
     if (!qual) return;
     if (qual->qualId) {
-        const int nid = OBJ_obj2nid_nid_postfix(reinterpret_cast<const LibreSslAsn1Object*>(qual->qualId));
-        if (nid == NidIdQtCps) {
-            ASN1_OCTET_STRING_free_nid_postfix(qual->d.cpsUri);
-        } else if (nid == NidIdQtUnotice) {
-            FreeUserNotice(qual->d.userNotice);
-        } else {
-            ASN1_TYPE_free_nid_postfix(qual->d.other);
+        if (qual->d.other) {
+            const int nid = OBJ_obj2nid_nid_disambig1_nid_postfix(reinterpret_cast<const LibreSslAsn1Object*>(qual->qualId));
+            if (nid == NidIdQtCps) {
+                ASN1_OCTET_STRING_free_nid_postfix(qual->d.cpsUri);
+            } else if (nid == NidIdQtUnotice) {
+                FreeUserNotice(qual->d.userNotice);
+            } else {
+                ASN1_TYPE_free_nid_postfix(qual->d.other);
+            }
         }
         ASN1_OBJECT_free_nid_postfix(qual->qualId);
     }
@@ -1632,22 +2041,28 @@ bool IsMustBePrimitiveAny(int type) {
         type == RealTag || type == EnumeratedTag || type == RelativeObjectTag || type == TimeTag;
 }
 
+bool StringLengthFits(std::int32_t stringType, std::size_t size) {
+    if (stringType == BmpStringType && (size & 1) != 0) {
+        PutError(BmpStringWrongLength);
+        return false;
+    }
+    if (stringType == UniversalStringType && (size & 3) != 0) {
+        PutError(UniversalStringWrongLength);
+        return false;
+    }
+    return true;
+}
+
 Asn1String* ReadCollectedString(std::span<const unsigned char>& input, const Header& header, std::int32_t stringType) {
     if (header.constructed) {
         std::vector<unsigned char> collected;
         if (!CollectConstructedString(input, header.indefinite, 0, collected)) return nullptr;
-        if (stringType == BmpStringType && (collected.size() & 1) != 0) {
-            PutError(BmpStringWrongLength);
-            return nullptr;
-        }
+        if (!StringLengthFits(stringType, collected.size())) return nullptr;
         return NewString(stringType, collected);
     }
     const std::span<const unsigned char> content = input.first(header.length);
     input = input.subspan(header.length);
-    if (stringType == BmpStringType && (content.size() & 1) != 0) {
-        PutError(BmpStringWrongLength);
-        return nullptr;
-    }
+    if (!StringLengthFits(stringType, content.size())) return nullptr;
     return NewString(stringType, content);
 }
 
@@ -1793,6 +2208,130 @@ Asn1Type* ReadAnyType(std::span<const unsigned char>& input) {
     any->type = type;
     any->value.pointer = decoded;
     return any.release();
+}
+
+constexpr std::uint32_t PrintableStringTag = 19;
+constexpr std::uint32_t TeletexStringTag = 20;
+
+struct OtherNameValue {
+    Asn1Object_nid_no_patch* typeId;
+    Asn1Type* value;
+};
+
+struct EdiPartyNameValue {
+    Asn1String* nameAssigner;
+    Asn1String* partyName;
+};
+
+static_assert(sizeof(OtherNameValue) == 16 && offsetof(OtherNameValue, value) == 8);
+static_assert(sizeof(EdiPartyNameValue) == 16 && offsetof(EdiPartyNameValue, partyName) == 8);
+
+bool IsDirectoryStringTag(std::uint32_t tag) {
+    return tag == Utf8StringTag || tag == PrintableStringTag || tag == TeletexStringTag ||
+        tag == static_cast<std::uint32_t>(UniversalStringType) || tag == static_cast<std::uint32_t>(BmpStringType);
+}
+
+Asn1String* ReadDirectoryString(std::span<const unsigned char>& input) {
+    Header header;
+    if (!ReadAnyHeader(input, header)) return nullptr;
+    if (header.tagClass != 0) {
+        PutError(MstringNotUniversal);
+        return nullptr;
+    }
+    if (!IsDirectoryStringTag(header.tag)) {
+        PutError(MstringWrongTag);
+        return nullptr;
+    }
+    return ReadCollectedString(input, header, static_cast<std::int32_t>(header.tag));
+}
+
+TagCheck ReadExplicitContent(std::span<const unsigned char>& input, std::uint32_t tag, bool optional, const char* indefinite,
+    std::span<const unsigned char>& inner) {
+    Header header;
+    const TagCheck check = CheckTag(input, tag, ContextClass, optional, header);
+    if (check == TagCheck::Failed) PutError(NestedAsn1Error);
+    if (check != TagCheck::Present) return check;
+    if (!header.constructed) {
+        PutError(ExplicitTagNotConstructed);
+        return TagCheck::Failed;
+    }
+    if (header.indefinite) NotImplemented_nid_no_patch(indefinite);
+    inner = input.first(header.length);
+    input = input.subspan(header.length);
+    return TagCheck::Present;
+}
+
+bool RequireNextField(std::span<const unsigned char> content) {
+    if (EndsDefiniteContent(content)) return false;
+    if (content.empty()) {
+        PutError(FieldMissing);
+        return false;
+    }
+    return true;
+}
+
+Asn1String* ReadExplicitDirectoryString(std::span<const unsigned char> inner) {
+    Asn1String* value = ReadDirectoryString(inner);
+    if (!value) {
+        PutNestedErrors(2);
+        return nullptr;
+    }
+    if (!inner.empty()) {
+        ASN1_OCTET_STRING_free_nid_postfix(value);
+        PutError(SequenceLengthMismatch);
+        return nullptr;
+    }
+    return value;
+}
+
+bool DecodeOtherName(std::span<const unsigned char> content, LibreSslGeneralName& name) {
+    auto* other = static_cast<OtherNameValue*>(calloc_nid_postfix(1, sizeof(OtherNameValue)));
+    if (!other) {
+        PutHeaderError(MallocFailure);
+        return false;
+    }
+    name.value = other;
+    if (!RequireNextField(content)) return false;
+    other->typeId = ReadObject(content);
+    if (!other->typeId || !RequireNextField(content)) return false;
+    std::span<const unsigned char> inner;
+    if (ReadExplicitContent(content, 0, false, "OTHERNAME value indefinite length", inner) != TagCheck::Present) return false;
+    other->value = ReadAnyType(inner);
+    if (!other->value) {
+        PutNestedErrors(2);
+        return false;
+    }
+    if (!inner.empty() || !content.empty()) {
+        PutError(SequenceLengthMismatch);
+        return false;
+    }
+    return true;
+}
+
+bool DecodeEdiPartyName(std::span<const unsigned char> content, LibreSslGeneralName& name) {
+    auto* edi = static_cast<EdiPartyNameValue*>(calloc_nid_postfix(1, sizeof(EdiPartyNameValue)));
+    if (!edi) {
+        PutHeaderError(MallocFailure);
+        return false;
+    }
+    name.value = edi;
+    if (!RequireNextField(content)) return false;
+    std::span<const unsigned char> inner;
+    const TagCheck assigner = ReadExplicitContent(content, 0, true, "EDIPARTYNAME nameAssigner indefinite length", inner);
+    if (assigner == TagCheck::Failed) return false;
+    if (assigner == TagCheck::Present) {
+        edi->nameAssigner = ReadExplicitDirectoryString(inner);
+        if (!edi->nameAssigner || !RequireNextField(content)) return false;
+    }
+    if (ReadExplicitContent(content, 1, false, "EDIPARTYNAME partyName indefinite length", inner) != TagCheck::Present)
+        return false;
+    edi->partyName = ReadExplicitDirectoryString(inner);
+    if (!edi->partyName) return false;
+    if (!content.empty()) {
+        PutError(SequenceLengthMismatch);
+        return false;
+    }
+    return true;
 }
 
 LibreSslStack* NewNoticeNos(std::span<const unsigned char>& input) {
@@ -1947,7 +2486,7 @@ PolicyQualInfo* NewPolicyQualInfo(std::span<const unsigned char>& input) {
         PutError(FieldMissing);
         return nullptr;
     }
-    const int nid = OBJ_obj2nid_nid_postfix(reinterpret_cast<const LibreSslAsn1Object*>(qual->qualId));
+    const int nid = OBJ_obj2nid_nid_disambig1_nid_postfix(reinterpret_cast<const LibreSslAsn1Object*>(qual->qualId));
     if (nid == NidIdQtCps) {
         qual->d.cpsUri = ReadIa5String(content);
         if (!qual->d.cpsUri) return nullptr;
@@ -2215,6 +2754,64 @@ bool ReadSctSignature(SctValue& sct, std::span<const unsigned char> input) {
     return true;
 }
 
+struct CrlIdValue {
+    Asn1String* url;
+    Asn1String* number;
+    Asn1String* time;
+};
+
+static_assert(sizeof(CrlIdValue) == 24 && offsetof(CrlIdValue, time) == 16);
+
+void FreeCrlId(CrlIdValue* id) {
+    ASN1_OCTET_STRING_free_nid_postfix(id->url);
+    ASN1_INTEGER_free_nid_postfix(id->number);
+    ASN1_OCTET_STRING_free_nid_postfix(id->time);
+    free_nid_postfix(id);
+}
+
+Asn1String* NewCrlIdField(std::uint32_t tag, std::span<const unsigned char> element) {
+    std::vector<unsigned char> collected;
+    if (tag == 1) return static_cast<Asn1String*>(NewInteger(element));
+    const auto content = Content(element, tag == 0 ? Ia5StringTag : GeneralizedTimeTag, &collected);
+    if (!content) return nullptr;
+    if (tag == 0) return NewString(Ia5StringType, *content);
+    return static_cast<Asn1String*>(NewGeneralizedTime(*content));
+}
+
+bool ReadCrlIdField(std::span<const unsigned char>& body, std::uint32_t tag, bool optional, Asn1String*& field) {
+    Header header;
+    switch (CheckTag(body, tag, ContextClass, optional, header)) {
+    case TagCheck::Absent:
+        return true;
+    case TagCheck::Failed:
+        PutError(NestedAsn1Error);
+        return false;
+    case TagCheck::Present:
+        break;
+    }
+    if (!header.constructed) {
+        PutError(ExplicitTagNotConstructed);
+        return false;
+    }
+    if (header.indefinite) NotImplemented_nid_no_patch("OCSP_CRLID indefinite explicit tag");
+    const std::span<const unsigned char> element = body.first(header.length);
+    body = body.subspan(header.length);
+    std::span<const unsigned char> rest = element;
+    Header inner;
+    const bool readable = ReadIdentifier(rest, inner) && ReadLength(rest, inner);
+    if (readable && inner.indefinite && inner.constructed) NotImplemented_nid_no_patch("OCSP_CRLID indefinite field");
+    field = NewCrlIdField(tag, element);
+    if (!field) {
+        PutNestedErrors(2);
+        return false;
+    }
+    if (!inner.constructed && rest.size() != inner.length) {
+        PutError(SequenceLengthMismatch);
+        return false;
+    }
+    return true;
+}
+
 SctValue* NewSct(std::span<const unsigned char> input) {
     auto* allocated = static_cast<SctValue*>(calloc_nid_postfix(1, sizeof(SctValue)));
     if (!allocated) {
@@ -2287,6 +2884,459 @@ void* NewSctList(std::span<const unsigned char> value, std::int32_t source) {
         sct->entryType = source == SctSourceX509V3Extension ? SctEntryTypePrecert : SctEntryTypeX509;
     }
     return scts.release();
+}
+
+void* NewCrlId(std::span<const unsigned char> value) {
+    std::span<const unsigned char> body;
+    if (!SequenceBody(value, false, "OCSP_CRLID indefinite length", body)) return nullptr;
+    auto* allocated = static_cast<CrlIdValue*>(calloc_nid_postfix(1, sizeof(CrlIdValue)));
+    if (!allocated) {
+        PutHeaderError(MallocFailure);
+        return nullptr;
+    }
+    std::unique_ptr<CrlIdValue, void (*)(CrlIdValue*)> id(allocated, FreeCrlId);
+    Asn1String** const fields[] = {&id->url, &id->number, &id->time};
+    for (std::uint32_t tag = 0; tag < 3; ++tag) {
+        if (EndsDefiniteContent(body)) return nullptr;
+        if (body.empty()) return id.release();
+        if (!ReadCrlIdField(body, tag, tag != 2, *fields[tag])) return nullptr;
+    }
+    if (!body.empty()) {
+        PutError(SequenceLengthMismatch);
+        return nullptr;
+    }
+    return id.release();
+}
+
+struct PolicyConstraintsValue {
+    Asn1String* requireExplicitPolicy;
+    Asn1String* inhibitPolicyMapping;
+};
+
+static_assert(sizeof(PolicyConstraintsValue) == 16 && offsetof(PolicyConstraintsValue, inhibitPolicyMapping) == 8);
+
+void FreePolicyConstraints(PolicyConstraintsValue* constraints) {
+    ASN1_INTEGER_free_nid_postfix(constraints->requireExplicitPolicy);
+    ASN1_INTEGER_free_nid_postfix(constraints->inhibitPolicyMapping);
+    free_nid_postfix(constraints);
+}
+
+bool ReadPolicyConstraint(std::span<const unsigned char>& body, std::uint32_t tag, bool optional, Asn1String*& value) {
+    Header header;
+    switch (CheckTag(body, tag, ContextClass, optional, header)) {
+    case TagCheck::Absent:
+        return true;
+    case TagCheck::Failed:
+        PutNestedErrors(2);
+        return false;
+    case TagCheck::Present:
+        break;
+    }
+    if (header.constructed) {
+        PutHeaderError(TypeNotPrimitive);
+        return false;
+    }
+    value = NewImplicitInteger(body.first(header.length));
+    if (!value) {
+        PutError(NestedAsn1Error);
+        return false;
+    }
+    body = body.subspan(header.length);
+    return true;
+}
+
+void* NewPolicyConstraints(std::span<const unsigned char> value) {
+    std::span<const unsigned char> body;
+    if (!SequenceBody(value, false, "POLICY_CONSTRAINTS indefinite length", body)) return nullptr;
+    auto* allocated = static_cast<PolicyConstraintsValue*>(calloc_nid_postfix(1, sizeof(PolicyConstraintsValue)));
+    if (!allocated) {
+        PutHeaderError(MallocFailure);
+        return nullptr;
+    }
+    std::unique_ptr<PolicyConstraintsValue, void (*)(PolicyConstraintsValue*)> constraints(allocated, FreePolicyConstraints);
+    if (EndsDefiniteContent(body)) return nullptr;
+    if (body.empty()) return constraints.release();
+    if (!ReadPolicyConstraint(body, 0, true, constraints->requireExplicitPolicy)) return nullptr;
+    if (EndsDefiniteContent(body)) return nullptr;
+    if (body.empty()) return constraints.release();
+    if (!ReadPolicyConstraint(body, 1, false, constraints->inhibitPolicyMapping)) return nullptr;
+    if (!body.empty()) {
+        PutError(SequenceLengthMismatch);
+        return nullptr;
+    }
+    return constraints.release();
+}
+
+struct PolicyMappingValue {
+    Asn1Object_nid_no_patch* issuerDomainPolicy;
+    Asn1Object_nid_no_patch* subjectDomainPolicy;
+};
+
+static_assert(sizeof(PolicyMappingValue) == 16 && offsetof(PolicyMappingValue, subjectDomainPolicy) == 8);
+
+void FreePolicyMapping(PolicyMappingValue* mapping) {
+    ASN1_OBJECT_free_nid_postfix(mapping->issuerDomainPolicy);
+    ASN1_OBJECT_free_nid_postfix(mapping->subjectDomainPolicy);
+    free_nid_postfix(mapping);
+}
+
+void FreePolicyMappings(LibreSslStack* mappings) {
+    for (int index = 0; index < mappings->num; ++index)
+        FreePolicyMapping(reinterpret_cast<PolicyMappingValue*>(mappings->data[index]));
+    sk_free_nid_postfix(mappings);
+}
+
+bool ReadPolicy(std::span<const unsigned char>& body, Asn1Object_nid_no_patch*& policy) {
+    if (EndsDefiniteContent(body)) {
+        PutNestedErrors(1);
+        return false;
+    }
+    if (body.empty()) {
+        PutError(FieldMissing);
+        PutNestedErrors(1);
+        return false;
+    }
+    Header header;
+    if (CheckTag(body, ObjectTag, 0, false, header) != TagCheck::Present) {
+        PutNestedErrors(3);
+        return false;
+    }
+    if (header.constructed) {
+        PutError(TypeNotPrimitive);
+        PutNestedErrors(2);
+        return false;
+    }
+    policy = static_cast<Asn1Object_nid_no_patch*>(NewObject(body.first(header.length)));
+    if (!policy) {
+        PutNestedErrors(2);
+        return false;
+    }
+    body = body.subspan(header.length);
+    return true;
+}
+
+PolicyMappingValue* NewPolicyMapping(std::span<const unsigned char>& input) {
+    Header header;
+    if (CheckTag(input, SequenceTag, 0, false, header) != TagCheck::Present) {
+        PutNestedErrors(2);
+        return nullptr;
+    }
+    if (!header.constructed) {
+        PutError(SequenceNotConstructed);
+        PutNestedErrors(1);
+        return nullptr;
+    }
+    if (header.indefinite) NotImplemented_nid_no_patch("POLICY_MAPPING indefinite length");
+    std::span<const unsigned char> body = input.first(header.length);
+    input = input.subspan(header.length);
+    auto* allocated = static_cast<PolicyMappingValue*>(calloc_nid_postfix(1, sizeof(PolicyMappingValue)));
+    if (!allocated) {
+        PutError(MallocFailure);
+        PutNestedErrors(2);
+        return nullptr;
+    }
+    std::unique_ptr<PolicyMappingValue, void (*)(PolicyMappingValue*)> mapping(allocated, FreePolicyMapping);
+    if (!ReadPolicy(body, mapping->issuerDomainPolicy)) return nullptr;
+    if (!ReadPolicy(body, mapping->subjectDomainPolicy)) return nullptr;
+    if (!body.empty()) {
+        PutError(SequenceLengthMismatch);
+        PutNestedErrors(1);
+        return nullptr;
+    }
+    return mapping.release();
+}
+
+void* NewPolicyMappings(std::span<const unsigned char> value) {
+    std::span<const unsigned char> body;
+    if (!SequenceBody(value, true, "POLICY_MAPPINGS indefinite length", body)) return nullptr;
+    LibreSslStack* allocated = sk_new_nid_postfix(nullptr);
+    if (!allocated) {
+        PutError(MallocFailure);
+        return nullptr;
+    }
+    std::unique_ptr<LibreSslStack, void (*)(LibreSslStack*)> mappings(allocated, FreePolicyMappings);
+    while (!body.empty()) {
+        if (EndsDefiniteContent(body)) return nullptr;
+        std::unique_ptr<PolicyMappingValue, void (*)(PolicyMappingValue*)> mapping(NewPolicyMapping(body), FreePolicyMapping);
+        if (!mapping) return nullptr;
+        if (sk_push_nid_postfix(mappings.get(), mapping.get()) == 0) {
+            PutError(MallocFailure);
+            return nullptr;
+        }
+        mapping.release();
+    }
+    return mappings.release();
+}
+
+struct AsRangeValue {
+    Asn1String* min;
+    Asn1String* max;
+};
+
+static_assert(sizeof(AsRangeValue) == 16 && offsetof(AsRangeValue, max) == 8);
+
+struct AsChoiceValue {
+    std::int32_t type;
+    void* value;
+};
+
+static_assert(sizeof(AsChoiceValue) == 16 && offsetof(AsChoiceValue, value) == 8);
+
+struct AsIdentifiersValue {
+    AsChoiceValue* asnum;
+    AsChoiceValue* rdi;
+};
+
+static_assert(sizeof(AsIdentifiersValue) == 16 && offsetof(AsIdentifiersValue, rdi) == 8);
+
+constexpr std::int32_t AsChoiceUnset = -1;
+constexpr std::int32_t AsIdOrInherit = 0;
+constexpr std::int32_t AsRangeOrList = 1;
+
+void FreeAsRange(AsRangeValue* range) {
+    ASN1_INTEGER_free_nid_postfix(range->min);
+    ASN1_INTEGER_free_nid_postfix(range->max);
+    free_nid_postfix(range);
+}
+
+void FreeAsIdOrRange(AsChoiceValue* entry) {
+    if (entry->type == AsIdOrInherit) ASN1_INTEGER_free_nid_postfix(static_cast<Asn1String*>(entry->value));
+    if (entry->type == AsRangeOrList) FreeAsRange(static_cast<AsRangeValue*>(entry->value));
+    free_nid_postfix(entry);
+}
+
+void FreeAsIdOrRanges(LibreSslStack* entries) {
+    for (int index = 0; index < entries->num; ++index)
+        FreeAsIdOrRange(reinterpret_cast<AsChoiceValue*>(entries->data[index]));
+    sk_free_nid_postfix(entries);
+}
+
+void FreeAsIdentifierChoice(AsChoiceValue* choice) {
+    if (!choice) return;
+    if (choice->type == AsRangeOrList) FreeAsIdOrRanges(static_cast<LibreSslStack*>(choice->value));
+    free_nid_postfix(choice);
+}
+
+void FreeAsIdentifiers(AsIdentifiersValue* identifiers) {
+    FreeAsIdentifierChoice(identifiers->asnum);
+    FreeAsIdentifierChoice(identifiers->rdi);
+    free_nid_postfix(identifiers);
+}
+
+AsChoiceValue* NewAsChoice(int nesting) {
+    auto* choice = static_cast<AsChoiceValue*>(calloc_nid_postfix(1, sizeof(AsChoiceValue)));
+    if (!choice) {
+        PutError(MallocFailure);
+        PutNestedErrors(1 + nesting);
+        return nullptr;
+    }
+    choice->type = AsChoiceUnset;
+    return choice;
+}
+
+Asn1String* ReadAsInteger(std::span<const unsigned char>& body, const Header& header, int nesting) {
+    if (header.constructed) {
+        PutError(TypeNotPrimitive);
+        PutNestedErrors(1 + nesting);
+        return nullptr;
+    }
+    Asn1String* value = NewImplicitInteger(body.first(header.length));
+    if (!value) {
+        PutNestedErrors(1 + nesting);
+        return nullptr;
+    }
+    body = body.subspan(header.length);
+    return value;
+}
+
+AsRangeValue* NewAsRange(std::span<const unsigned char>& input, const Header& header, int nesting) {
+    if (!header.constructed) {
+        PutError(SequenceNotConstructed);
+        PutNestedErrors(nesting);
+        return nullptr;
+    }
+    if (header.indefinite) NotImplemented_nid_no_patch("ASRange indefinite length");
+    std::span<const unsigned char> body = input.first(header.length);
+    input = input.subspan(header.length);
+    auto* allocated = static_cast<AsRangeValue*>(calloc_nid_postfix(1, sizeof(AsRangeValue)));
+    if (!allocated) {
+        PutError(MallocFailure);
+        PutNestedErrors(1 + nesting);
+        return nullptr;
+    }
+    std::unique_ptr<AsRangeValue, void (*)(AsRangeValue*)> range(allocated, FreeAsRange);
+    Asn1String** const bounds[] = {&range->min, &range->max};
+    for (Asn1String** bound : bounds) {
+        if (EndsDefiniteContent(body)) {
+            PutNestedErrors(nesting);
+            return nullptr;
+        }
+        if (body.empty()) {
+            PutError(FieldMissing);
+            PutNestedErrors(nesting);
+            return nullptr;
+        }
+        Header field;
+        if (CheckTag(body, IntegerTag, 0, false, field) != TagCheck::Present) {
+            PutNestedErrors(2 + nesting);
+            return nullptr;
+        }
+        *bound = ReadAsInteger(body, field, nesting);
+        if (!*bound) return nullptr;
+    }
+    if (!body.empty()) {
+        PutError(SequenceLengthMismatch);
+        PutNestedErrors(nesting);
+        return nullptr;
+    }
+    return range.release();
+}
+
+AsChoiceValue* NewAsIdOrRange(std::span<const unsigned char>& input, int nesting) {
+    std::unique_ptr<AsChoiceValue, void (*)(AsChoiceValue*)> entry(NewAsChoice(nesting), FreeAsIdOrRange);
+    if (!entry) return nullptr;
+    Header header;
+    switch (CheckTag(input, IntegerTag, 0, true, header)) {
+    case TagCheck::Failed:
+        PutNestedErrors(3 + nesting);
+        return nullptr;
+    case TagCheck::Present:
+        entry->value = ReadAsInteger(input, header, 1 + nesting);
+        if (!entry->value) return nullptr;
+        entry->type = AsIdOrInherit;
+        return entry.release();
+    case TagCheck::Absent:
+        break;
+    }
+    switch (CheckTag(input, SequenceTag, 0, true, header)) {
+    case TagCheck::Failed:
+        PutNestedErrors(3 + nesting);
+        return nullptr;
+    case TagCheck::Absent:
+        PutError(NoMatchingChoiceType);
+        PutNestedErrors(nesting);
+        return nullptr;
+    case TagCheck::Present:
+        break;
+    }
+    entry->value = NewAsRange(input, header, 2 + nesting);
+    if (!entry->value) return nullptr;
+    entry->type = AsRangeOrList;
+    return entry.release();
+}
+
+AsChoiceValue* NewAsIdentifierChoice(std::span<const unsigned char>& input, int nesting) {
+    std::unique_ptr<AsChoiceValue, void (*)(AsChoiceValue*)> choice(NewAsChoice(nesting), FreeAsIdentifierChoice);
+    if (!choice) return nullptr;
+    Header header;
+    switch (CheckTag(input, NullTag, 0, true, header)) {
+    case TagCheck::Failed:
+        PutNestedErrors(3 + nesting);
+        return nullptr;
+    case TagCheck::Present:
+        if (header.constructed) {
+            PutError(TypeNotPrimitive);
+            PutNestedErrors(2 + nesting);
+            return nullptr;
+        }
+        if (header.length != 0) {
+            PutError(NullIsWrongLength);
+            PutNestedErrors(2 + nesting);
+            return nullptr;
+        }
+        choice->type = AsIdOrInherit;
+        choice->value = reinterpret_cast<void*>(std::uintptr_t{1});
+        return choice.release();
+    case TagCheck::Absent:
+        break;
+    }
+    switch (CheckTag(input, SequenceTag, 0, true, header)) {
+    case TagCheck::Failed:
+        PutNestedErrors(2 + nesting);
+        return nullptr;
+    case TagCheck::Absent:
+        PutError(NoMatchingChoiceType);
+        PutNestedErrors(nesting);
+        return nullptr;
+    case TagCheck::Present:
+        break;
+    }
+    if (header.indefinite) NotImplemented_nid_no_patch("ASIdOrRanges indefinite length");
+    std::span<const unsigned char> content = input.first(header.length);
+    input = input.subspan(header.length);
+    LibreSslStack* allocated = sk_new_nid_postfix(nullptr);
+    if (!allocated) {
+        PutError(MallocFailure);
+        PutNestedErrors(1 + nesting);
+        return nullptr;
+    }
+    std::unique_ptr<LibreSslStack, void (*)(LibreSslStack*)> entries(allocated, FreeAsIdOrRanges);
+    while (!content.empty()) {
+        if (EndsDefiniteContent(content)) {
+            PutNestedErrors(1 + nesting);
+            return nullptr;
+        }
+        std::unique_ptr<AsChoiceValue, void (*)(AsChoiceValue*)> entry(NewAsIdOrRange(content, 2 + nesting), FreeAsIdOrRange);
+        if (!entry) return nullptr;
+        if (sk_push_nid_postfix(entries.get(), entry.get()) == 0) {
+            PutError(MallocFailure);
+            PutNestedErrors(1 + nesting);
+            return nullptr;
+        }
+        entry.release();
+    }
+    choice->value = entries.release();
+    choice->type = AsRangeOrList;
+    return choice.release();
+}
+
+bool ReadAsIdentifierChoice(std::span<const unsigned char>& body, std::uint32_t tag, bool optional, AsChoiceValue*& choice) {
+    Header header;
+    switch (CheckTag(body, tag, ContextClass, optional, header)) {
+    case TagCheck::Absent:
+        return true;
+    case TagCheck::Failed:
+        PutError(NestedAsn1Error);
+        return false;
+    case TagCheck::Present:
+        break;
+    }
+    if (!header.constructed) {
+        PutError(ExplicitTagNotConstructed);
+        return false;
+    }
+    if (header.indefinite) NotImplemented_nid_no_patch("ASIdentifiers indefinite explicit tag");
+    std::span<const unsigned char> element = body.first(header.length);
+    body = body.subspan(header.length);
+    choice = NewAsIdentifierChoice(element, 2);
+    if (!choice) return false;
+    if (!element.empty()) {
+        PutError(SequenceLengthMismatch);
+        return false;
+    }
+    return true;
+}
+
+void* NewAsIdentifiers(std::span<const unsigned char> value) {
+    std::span<const unsigned char> body;
+    if (!SequenceBody(value, false, "ASIdentifiers indefinite length", body)) return nullptr;
+    auto* allocated = static_cast<AsIdentifiersValue*>(calloc_nid_postfix(1, sizeof(AsIdentifiersValue)));
+    if (!allocated) {
+        PutHeaderError(MallocFailure);
+        return nullptr;
+    }
+    std::unique_ptr<AsIdentifiersValue, void (*)(AsIdentifiersValue*)> identifiers(allocated, FreeAsIdentifiers);
+    AsChoiceValue** const choices[] = {&identifiers->asnum, &identifiers->rdi};
+    for (std::uint32_t tag = 0; tag < 2; ++tag) {
+        if (EndsDefiniteContent(body)) return nullptr;
+        if (body.empty()) return identifiers.release();
+        if (!ReadAsIdentifierChoice(body, tag, tag == 0, *choices[tag])) return nullptr;
+    }
+    if (!body.empty()) {
+        PutError(SequenceLengthMismatch);
+        return nullptr;
+    }
+    return identifiers.release();
 }
 
 struct GeneralSubtreeValue {
@@ -2800,6 +3850,12 @@ void* Decode(const LibreSsl3X509Extension& extension, Decoder decoder) {
         return NewSctList(value, SctSourceX509V3Extension);
     case Decoder::CertSctList:
         return NewSctList(value, SctSourceOcspStapledResponse);
+    case Decoder::CrlId:
+        return NewCrlId(value);
+    case Decoder::PolicyConstraints:
+        return NewPolicyConstraints(value);
+    case Decoder::PolicyMappings:
+        return NewPolicyMappings(value);
     case Decoder::NameConstraints:
         return NewNameConstraints(value);
     case Decoder::IpAddrBlocks:
@@ -2808,12 +3864,16 @@ void* Decode(const LibreSsl3X509Extension& extension, Decoder decoder) {
         return NewAuthorityInfoAccess(value);
     case Decoder::CrlDistPoints:
         return NewCrlDistPoints(value);
+    case Decoder::IssuingDistPoint:
+        return NewIssuingDistPoint(value);
+    case Decoder::ServiceLocator:
+        return NewServiceLocator(value);
     case Decoder::CertificatePolicies:
         return NewCertificatePolicies(value);
+    case Decoder::AsIdentifiers:
+        return NewAsIdentifiers(value);
     case Decoder::Null:
         return NewNull(value);
-    case Decoder::Unsupported:
-        break;
     case Decoder::BasicConstraints:
         return NewBasicConstraints(value);
     case Decoder::ExtendedKeyUsage:
@@ -2826,15 +3886,22 @@ void* Decode(const LibreSsl3X509Extension& extension, Decoder decoder) {
 
 }
 
+void LibreSsl3::Private::FreeIssuingDistPoint(void* value) {
+    auto* point = static_cast<IssuingDistPoint*>(value);
+    if (!point) return;
+    FreeDistPointName(point->distpoint);
+    ASN1_OCTET_STRING_free_nid_postfix(point->onlysomereasons);
+    free_nid_postfix(point);
+}
+
 extern "C" void* APS5_VABI X509V3_EXT_d2i_nid_postfix(LibreSsl3X509Extension* extension) {
     if (!extension) throw std::invalid_argument(std::string(__func__) + ": null extension");
     if (extension->object && extension->object->length > 0 && !extension->object->data)
         throw std::invalid_argument(std::string(__func__) + ": null extension object data");
-    const int nid = OBJ_obj2nid_nid_postfix(extension->object);
+    const int nid = OBJ_obj2nid_nid_disambig1_nid_postfix(extension->object);
     if (nid == 0) return nullptr;
     for (const Method& method : Methods) {
         if (method.nid != nid) continue;
-        if (method.decoder == Decoder::Unsupported) NotImplemented_nid_no_patch(__func__);
         return Decode(*extension, method.decoder);
     }
     return nullptr;
