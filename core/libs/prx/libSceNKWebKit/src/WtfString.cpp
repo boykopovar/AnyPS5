@@ -256,7 +256,7 @@ void Release(StringImpl* impl) {
         impl->refCount -= 2;
         return;
     }
-    if (impl->hashAndFlags & 48 || (impl->hashAndFlags & 3) == 3) std::terminate();
+    if (impl->hashAndFlags & 48) std::terminate();
     switch (impl->hashAndFlags & 3) {
     case 1:
         Deallocate(const_cast<void*>(impl->data));
@@ -264,6 +264,18 @@ void Release(StringImpl* impl) {
     case 2:
         Release(*reinterpret_cast<StringImpl**>(reinterpret_cast<unsigned char*>(impl) + 24));
         break;
+    case 3: {
+        auto* external = reinterpret_cast<ExternalStringImpl*>(impl);
+        auto* wrapper = std::exchange(external->free.callableWrapper, nullptr);
+        if (wrapper && wrapper->vtable) {
+            if (wrapper->vtable->call) {
+                const std::size_t size = sizeof(StringImpl) + std::size_t(impl->length) * ((impl->hashAndFlags & 4) ? 1U : 2U);
+                wrapper->vtable->call(wrapper, external, const_cast<void*>(impl->data), static_cast<unsigned>(size));
+            }
+            if (wrapper->vtable->deletingDestructor) wrapper->vtable->deletingDestructor(wrapper);
+        }
+        break;
+    }
     }
     Deallocate(impl);
 }

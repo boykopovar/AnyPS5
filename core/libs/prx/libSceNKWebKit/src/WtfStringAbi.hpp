@@ -1,5 +1,6 @@
 #pragma once
 
+#include "prx/libc/include/general/VabiMacros.hpp"
 #include <cstddef>
 #include <cstdint>
 #include <new>
@@ -186,5 +187,64 @@ static_assert(sizeof(LogSiteIdentifier) == 24);
 static_assert(offsetof(LogSiteIdentifier, className) == 0);
 static_assert(offsetof(LogSiteIdentifier, methodName) == 8);
 static_assert(offsetof(LogSiteIdentifier, objectPtr) == 16);
+
+struct ExternalStringImpl;
+
+struct ExternalStringFreeCallableWrapper;
+
+struct ExternalStringFreeCallableWrapperVtable {
+    void (APS5_VABI* completeDestructor)(ExternalStringFreeCallableWrapper* self);
+    void (APS5_VABI* deletingDestructor)(ExternalStringFreeCallableWrapper* self);
+    void (APS5_VABI* call)(ExternalStringFreeCallableWrapper* self, ExternalStringImpl* impl, void* buffer, unsigned bufferSize);
+};
+
+struct ExternalStringFreeCallableWrapper {
+    const ExternalStringFreeCallableWrapperVtable* vtable;
+};
+
+struct ExternalStringFreeFunction {
+    ExternalStringFreeCallableWrapper* callableWrapper;
+};
+
+struct ExternalStringImpl {
+    StringImpl base;
+    ExternalStringFreeFunction free;
+};
+
+struct ExternalStringImplRef {
+    ExternalStringImpl* ptr;
+    explicit ExternalStringImplRef(ExternalStringImpl* value = nullptr) noexcept : ptr(value) {}
+    ExternalStringImplRef(const ExternalStringImplRef& other) noexcept : ptr(other.ptr) {
+        if (ptr) ptr->base.refCount += 2;
+    }
+    ExternalStringImplRef(ExternalStringImplRef&& other) noexcept : ptr(std::exchange(other.ptr, nullptr)) {}
+    ~ExternalStringImplRef() {
+        Release(reinterpret_cast<StringImpl*>(ptr));
+    }
+    ExternalStringImplRef& operator=(ExternalStringImplRef other) noexcept {
+        std::swap(ptr, other.ptr);
+        return *this;
+    }
+    ExternalStringImpl* Get() const noexcept { return ptr; }
+    ExternalStringImpl* operator->() const noexcept { return ptr; }
+    ExternalStringImpl* Leak() noexcept { return std::exchange(ptr, nullptr); }
+};
+
+static_assert(sizeof(ExternalStringFreeCallableWrapperVtable) == 24);
+static_assert(offsetof(ExternalStringFreeCallableWrapperVtable, completeDestructor) == 0);
+static_assert(offsetof(ExternalStringFreeCallableWrapperVtable, deletingDestructor) == 8);
+static_assert(offsetof(ExternalStringFreeCallableWrapperVtable, call) == 16);
+static_assert(sizeof(ExternalStringFreeCallableWrapper) == 8);
+static_assert(sizeof(ExternalStringFreeFunction) == 8);
+static_assert(offsetof(ExternalStringFreeFunction, callableWrapper) == 0);
+static_assert(sizeof(ExternalStringImpl) == 32);
+static_assert(alignof(ExternalStringImpl) == 8);
+static_assert(offsetof(ExternalStringImpl, base) == 0);
+static_assert(offsetof(ExternalStringImpl, free) == 24);
+static_assert(sizeof(ExternalStringImplRef) == 8);
+static_assert(alignof(ExternalStringImplRef) == 8);
+static_assert(offsetof(ExternalStringImplRef, ptr) == 0);
+static_assert(!std::is_trivially_destructible_v<ExternalStringImplRef>);
+static_assert(!std::is_trivially_copyable_v<ExternalStringImplRef>);
 
 }  // namespace NKWebKit::WtfAbi

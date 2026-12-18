@@ -1038,8 +1038,6 @@ float APS5_VABI _ZN3WTF17double_conversion23StringToDoubleConverter13StringToFlo
 double APS5_VABI _ZN3WTF17double_conversion23StringToDoubleConverter14StringToDoubleEPKcmPm(const char* buffer, std::size_t length, std::size_t* processedCharactersCount);
 double APS5_VABI _ZN3WTF17double_conversion23StringToDoubleConverter14StringToDoubleEPKtmPm(const std::uint16_t* buffer, std::size_t length, std::size_t* processedCharactersCount);
 int APS5_VABI _ZN3WTF17wordBreakIteratorENS_10StringViewE();
-int APS5_VABI _ZN3WTF18ExternalStringImpl6createEPKDsjONS_8FunctionIFvPS0_PvjEEE();
-int APS5_VABI _ZN3WTF18ExternalStringImpl6createEPKhjONS_8FunctionIFvPS0_PvjEEE();
 int APS5_VABI _ZN3WTF18FunctionDispatcherC2Ev();
 int APS5_VABI _ZN3WTF18FunctionDispatcherD0Ev();
 int APS5_VABI _ZN3WTF18ParallelHelperPool13doSomeHelpingEv();
