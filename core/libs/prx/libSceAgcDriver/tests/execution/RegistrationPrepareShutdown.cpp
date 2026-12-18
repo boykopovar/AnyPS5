@@ -61,6 +61,14 @@ void CheckShutdownWaits() {
     }
     if (!backgroundWaitObserved.load(std::memory_order_acquire)) {
         {
+            std::lock_guard lock(mutex);
+            released = true;
+        }
+        changed.notify_all();
+        while (!finished.load(std::memory_order_acquire)) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        {
             std::lock_guard lock(jobMutex);
             jobFinished = true;
         }
