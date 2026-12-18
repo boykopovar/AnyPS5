@@ -750,6 +750,7 @@ struct DescriptorBinding {
     ElementFlags bufferRead;
     std::vector<std::uint32_t> bufferExtent;
     std::vector<std::uint32_t> bufferReadBound;
+    std::vector<std::uint32_t> bufferReadExtent;
     std::vector<ImageOverwrite> imageOverwrites;
 };
 
