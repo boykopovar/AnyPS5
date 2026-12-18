@@ -142,7 +142,7 @@ constinit const ClassTypeRecord SharedCountType {
 }
 
 extern "C" {
-constinit const LibcException::SharedWeakCountRtti _ZTINSt3__119__shared_weak_countE_nid_postfix {
+extern constinit const LibcException::SharedWeakCountRtti _ZTINSt3__119__shared_weak_countE_nid_postfix {
     &_ZTVN10__cxxabiv121__vmi_class_type_infoE_nid_postfix.destroy,
     "NSt3__119__shared_weak_countE",
     0, 1, &SharedCountType, 0,
@@ -192,7 +192,7 @@ const std::type_info* AsTypeInfo(const FundamentalTypeRecord& record) {
 static_assert(sizeof(LibcException::ClassTypeRecord) == 2 * sizeof(void*));
 
 extern "C" {
-constinit const LibcException::ClassTypeRecord _ZTINSt3__115basic_streambufIcNS_11char_traitsIcEEEE_nid_postfix {
+extern constinit const LibcException::ClassTypeRecord _ZTINSt3__115basic_streambufIcNS_11char_traitsIcEEEE_nid_postfix {
     static_cast<const void*>(&_ZTVN10__cxxabiv117__class_type_infoE_nid_postfix.destroy),
     "NSt3__115basic_streambufIcNS_11char_traitsIcEEEE",
 };
@@ -285,7 +285,7 @@ extern const LibcException::MultipleTypeRecord<1> _ZTINSt3__113basic_istreamIcNS
     {{&_ZTINSt3__19basic_iosIcNS_11char_traitsIcEEEE_nid_postfix, PublicVirtualBase}},
 };
 
-const LibcException::MultipleTypeRecord<1> _ZTINSt3__113basic_ostreamIcNS_11char_traitsIcEEEE_nid_postfix {
+extern const LibcException::MultipleTypeRecord<1> _ZTINSt3__113basic_ostreamIcNS_11char_traitsIcEEEE_nid_postfix {
     reinterpret_cast<const void* const*>(&_ZTVN10__cxxabiv121__vmi_class_type_infoE_nid_postfix) + 2,
     "NSt3__113basic_ostreamIcNS_11char_traitsIcEEEE", 0, 1,
     {{&_ZTINSt3__19basic_iosIcNS_11char_traitsIcEEEE_nid_postfix, PublicVirtualBase}},

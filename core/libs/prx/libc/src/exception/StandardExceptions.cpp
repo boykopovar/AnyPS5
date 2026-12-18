@@ -502,10 +502,10 @@ void APS5_VABI _ZNSt3__112bad_weak_ptrD1Ev_nid_postfix(LibcException::ExceptionO
     LibcException::DestroyPlain(self);
 }
 
-constinit const LibcException::TypeRecord _ZTINSt3__112bad_weak_ptrE_nid_postfix {
+extern constinit const LibcException::TypeRecord _ZTINSt3__112bad_weak_ptrE_nid_postfix {
     LibcException::SingleTypeVtable + 2, "NSt3__112bad_weak_ptrE", &_ZTISt9exception_nid_postfix,
 };
-constinit const LibcException::ExceptionVtable _ZTVNSt3__112bad_weak_ptrE_nid_postfix {
+extern constinit const LibcException::ExceptionVtable _ZTVNSt3__112bad_weak_ptrE_nid_postfix {
     0, &_ZTINSt3__112bad_weak_ptrE_nid_postfix, _ZNSt3__112bad_weak_ptrD1Ev_nid_postfix,
     LibcException::GuestDeletePlain_nid_no_patch, LibcException::GuestPlainWhat_nid_no_patch,
 };
@@ -849,7 +849,7 @@ static std::string WhatArgument(const char* what) {
 }
 
 extern "C" {
-constinit const LibcException::TypeRecord _ZTINSt3__114error_categoryE_nid_postfix {
+extern constinit const LibcException::TypeRecord _ZTINSt3__114error_categoryE_nid_postfix {
     LibcException::ClassTypeVtable + 2, "NSt3__114error_categoryE", nullptr,
 };
 void APS5_VABI _ZNSt3__114error_categoryD2Ev_nid_postfix(LibcException::CategoryObject*) noexcept {}
@@ -857,7 +857,7 @@ const LibcException::CategoryObject* APS5_VABI _ZNSt3__116generic_categoryEv_nid
     return &LibcException::Libcxx::GenericCategory;
 }
 
-constinit const LibcException::TypeRecord _ZTINSt3__112system_errorE_nid_postfix {
+extern constinit const LibcException::TypeRecord _ZTINSt3__112system_errorE_nid_postfix {
     LibcException::SingleTypeVtable + 2, "NSt3__112system_errorE", &_ZTISt13runtime_error_nid_postfix,
 };
 void APS5_VABI _ZNSt3__112system_errorD1Ev_nid_postfix(LibcException::LibcxxSystemErrorObject* self) noexcept {
@@ -866,7 +866,7 @@ void APS5_VABI _ZNSt3__112system_errorD1Ev_nid_postfix(LibcException::LibcxxSyst
 void APS5_VABI _ZNSt3__112system_errorD2Ev_nid_postfix(LibcException::LibcxxSystemErrorObject* self) noexcept {
     LibcException::DestroyMessage(&self->base);
 }
-constinit const LibcException::ExceptionVtable _ZTVNSt3__112system_errorE_nid_postfix {
+extern constinit const LibcException::ExceptionVtable _ZTVNSt3__112system_errorE_nid_postfix {
     0, &_ZTINSt3__112system_errorE_nid_postfix, LibcException::GuestDestroyMessage_nid_no_patch,
     LibcException::GuestDeleteMessage_nid_no_patch, LibcException::GuestMessageWhat_nid_no_patch,
 };
@@ -929,10 +929,10 @@ extern "C" {
 const LibcException::CategoryObject* APS5_VABI _ZNSt3__117iostream_categoryEv_nid_postfix() noexcept {
     return &LibcException::Libcxx::IostreamCategory;
 }
-constinit const LibcException::TypeRecord _ZTINSt3__18ios_base7failureE_nid_postfix {
+extern constinit const LibcException::TypeRecord _ZTINSt3__18ios_base7failureE_nid_postfix {
     LibcException::SingleTypeVtable + 2, "NSt3__18ios_base7failureE", &_ZTINSt3__112system_errorE_nid_postfix,
 };
-constinit const LibcException::ExceptionVtable _ZTVNSt3__18ios_base7failureE_nid_postfix {
+extern constinit const LibcException::ExceptionVtable _ZTVNSt3__18ios_base7failureE_nid_postfix {
     0, &_ZTINSt3__18ios_base7failureE_nid_postfix, LibcException::GuestDestroyMessage_nid_no_patch,
     LibcException::Libcxx::DeleteFailure_nid_no_patch, LibcException::GuestMessageWhat_nid_no_patch,
 };
