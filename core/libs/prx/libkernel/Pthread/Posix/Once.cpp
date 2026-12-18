@@ -3,6 +3,7 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libkernel/Pthread/include/Cancel.hpp"
 #include "prx/libkernel/Time/include/TimedWait.hpp"
+#include <array>
 #include <atomic>
 #include <cerrno>
 #include <cstddef>
@@ -13,9 +14,38 @@ namespace {
 // FreeBSD guest ABI: PTHREAD_ONCE_INIT is {0, nullptr}; completed state is 1.
 
 static_assert(offsetof(GuestOnce, mutex) == 8 && sizeof(GuestOnce) == 16);
+constexpr std::size_t ReaderShardCount = 64;
+
+struct alignas(64) ReaderShard {
+    std::mutex mutex;
+};
+
+class DistributedReadWriteSync {
+public:
+    std::unique_lock<std::mutex> LockRead() {
+        return std::unique_lock(shards[ThreadSlot()].mutex);
+    }
+
+    std::array<std::unique_lock<std::mutex>, ReaderShardCount> LockWrite() {
+        std::array<std::unique_lock<std::mutex>, ReaderShardCount> locks;
+        for (std::size_t i = 0; i < ReaderShardCount; ++i)
+            locks[i] = std::unique_lock(shards[i].mutex);
+        return locks;
+    }
+
+private:
+    static std::size_t ThreadSlot() {
+        static std::atomic<std::size_t> nextSlot{0};
+        thread_local const std::size_t slot = nextSlot.fetch_add(1, std::memory_order_relaxed) % ReaderShardCount;
+        return slot;
+    }
+
+    std::array<ReaderShard, ReaderShardCount> shards;
+};
+
+DistributedReadWriteSync onceReadWrite;
 std::mutex onceMutex;
 TimedWait::Condition onceChanged;
-std::atomic<std::uint64_t> onceWriteSeq{0};
 
 bool ReadControlState(const GuestOnce* control, std::int32_t& state) {
     const int savedErrno = errno;
@@ -34,12 +64,8 @@ bool WriteControlState(GuestOnce* control, std::int32_t state) {
 }
 
 bool WriteControlStateLocked(GuestOnce* control, std::int32_t state) {
-    const std::uint64_t seq = onceWriteSeq.load(std::memory_order_relaxed);
-    onceWriteSeq.store(seq + 1u, std::memory_order_relaxed);
-    std::atomic_thread_fence(std::memory_order_release);
-    const bool copied = WriteControlState(control, state);
-    onceWriteSeq.store(seq + 2u, std::memory_order_release);
-    return copied;
+    const auto writeLocks = onceReadWrite.LockWrite();
+    return WriteControlState(control, state);
 }
 
 void APS5_VABI ResetOnce(void* control) {
@@ -54,15 +80,11 @@ void APS5_VABI ResetOnce(void* control) {
 extern "C" int APS5_VABI pthread_once_nid_postfix(
     GuestOnce* control, void (APS5_VABI *initialize)()) {
     if (!control || !initialize) return 22;
-    const std::uint64_t seq = onceWriteSeq.load(std::memory_order_acquire);
-    if ((seq & 1u) == 0u) {
+    {
+        const auto readLock = onceReadWrite.LockRead();
         std::int32_t fastState = 0;
-        const bool fastReadable = ReadControlState(control, fastState);
-        std::atomic_thread_fence(std::memory_order_acquire);
-        if (onceWriteSeq.load(std::memory_order_relaxed) == seq) {
-            if (!fastReadable) return 14;
-            if (fastState == 1) return 0;
-        }
+        if (!ReadControlState(control, fastState)) return 14;
+        if (fastState == 1) return 0;
     }
     std::unique_lock lock(onceMutex);
     std::int32_t state = 0;
