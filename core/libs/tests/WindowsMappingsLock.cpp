@@ -114,24 +114,41 @@ static void Within(const char* what, void (*check)()) {
     worker.join();
 }
 
-static void ExpectStoreWaits(GuestArena::WindowsMappings& mappings, std::uintptr_t importAt, std::size_t importBytes, std::uintptr_t storeAt) {
-    Require(mappings.BeginPointerImport(importAt, importBytes));
+static bool StoreWaits(GuestArena::WindowsMappings& mappings, std::uintptr_t storeAt, std::uintptr_t importAt, std::size_t importBytes) {
+    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!mappings.HostStoresOverlap(storeAt, 64)) {
+        if (std::chrono::steady_clock::now() > until) return false;
+        std::this_thread::yield();
+    }
+    if (!mappings.BeginPointerImport(importAt, importBytes)) return true;
+    mappings.EndPointerImport(importAt, importBytes);
+    return false;
+}
+
+static void ExpectOpenImportHoldsStore(GuestArena::WindowsMappings& mappings, std::uintptr_t importAt, std::size_t importBytes, std::uintptr_t storeAt) {
     std::atomic<bool> stored{false};
     std::atomic<bool> ended{false};
     std::atomic<bool> early{false};
     std::thread writer([&] {
-        Require(mappings.BeginHostWrite(storeAt, 64));
+        const auto opened = mappings.BeginHostWrite(storeAt, 64);
         if (!ended.load(std::memory_order_acquire)) early.store(true, std::memory_order_release);
-        stored.store(true, std::memory_order_release);
-        mappings.EndHostWrite(storeAt, 64);
+        stored.store(opened, std::memory_order_release);
+        if (opened) mappings.EndHostWrite(storeAt, 64);
     });
-    std::this_thread::sleep_for(std::chrono::milliseconds(100));
-    Require(!stored.load(std::memory_order_acquire));
+    const auto waiting = StoreWaits(mappings, storeAt, importAt, importBytes);
+    const auto before = stored.load(std::memory_order_acquire);
     ended.store(true, std::memory_order_release);
     mappings.EndPointerImport(importAt, importBytes);
     writer.join();
+    Require(waiting);
+    Require(!before);
     Require(stored.load(std::memory_order_acquire));
     Require(!early.load(std::memory_order_acquire));
+}
+
+static void ExpectStoreWaits(GuestArena::WindowsMappings& mappings, std::uintptr_t importAt, std::size_t importBytes, std::uintptr_t storeAt) {
+    Require(mappings.BeginPointerImport(importAt, importBytes));
+    ExpectOpenImportHoldsStore(mappings, importAt, importBytes, storeAt);
 }
 
 static void CheckPointerImportsAgainstStores() {
@@ -189,19 +206,26 @@ static void CheckPointerImportsAgainstStores() {
         Require(mappings.BeginPointerImport(start, 65536));
         Require(mappings.BeginPointerImport(start, 65536));
         std::atomic<bool> nested{false};
+        std::atomic<int> endedImports{0};
+        std::atomic<bool> early{false};
         std::thread late([&] {
-            Require(mappings.BeginHostWrite(start + 4096, 64));
-            nested.store(true, std::memory_order_release);
-            mappings.EndHostWrite(start + 4096, 64);
+            const auto opened = mappings.BeginHostWrite(start + 4096, 64);
+            if (endedImports.load(std::memory_order_acquire) < 2) early.store(true, std::memory_order_release);
+            nested.store(opened, std::memory_order_release);
+            if (opened) mappings.EndHostWrite(start + 4096, 64);
         });
-        std::this_thread::sleep_for(std::chrono::milliseconds(100));
-        Require(!nested.load(std::memory_order_acquire));
+        const auto waitingBoth = StoreWaits(mappings, start + 4096, start, 65536);
+        endedImports.store(1, std::memory_order_release);
         mappings.EndPointerImport(start, 65536);
-        std::this_thread::sleep_for(std::chrono::milliseconds(100));
-        Require(!nested.load(std::memory_order_acquire));
+        const auto waitingOne = StoreWaits(mappings, start + 4096, start, 65536);
+        const auto passedOne = nested.load(std::memory_order_acquire);
+        endedImports.store(2, std::memory_order_release);
         mappings.EndPointerImport(start, 65536);
         late.join();
+        Require(waitingBoth && waitingOne);
+        Require(!passedOne);
         Require(nested.load(std::memory_order_acquire));
+        Require(!early.load(std::memory_order_acquire));
     }
     {
         SharedView first(mappings, section, bytes, false);
@@ -215,6 +239,14 @@ static void CheckPointerImportsAgainstStores() {
         mappings.EndPointerImport(first.start + 65536, 65536);
         mappings.EndHostWrite(second.start + 32768, 64);
         ExpectStoreWaits(mappings, first.start, 65536, second.start + 32768);
+    }
+    {
+        SharedView first(mappings, section, bytes, false);
+        Require(mappings.BeginPointerImport(first.start, 65536));
+        SharedView later(mappings, section, bytes, false);
+        reinterpret_cast<unsigned char*>(later.start)[0] = 3;
+        Require(reinterpret_cast<unsigned char*>(first.start)[0] == 3);
+        ExpectOpenImportHoldsStore(mappings, first.start, 65536, later.start + 32768);
     }
     mappings.ForgetSection(section);
     CloseHandle(section);
@@ -251,16 +283,46 @@ static void CheckStoreBeforeChainedImports() {
                 made.fetch_add(1, std::memory_order_release);
             }
         });
-        while (made.load(std::memory_order_acquire) < 2) Sleep(1);
-        const auto began = std::chrono::steady_clock::now();
-        const auto opened = mappings.BeginHostWrite(start + 8192, 64);
-        const auto waited = std::chrono::steady_clock::now() - began;
+        const auto startup = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        while (made.load(std::memory_order_acquire) < 2 && std::chrono::steady_clock::now() < startup) Sleep(1);
+        if (made.load(std::memory_order_acquire) < 2) {
+            importing.store(false, std::memory_order_release);
+            importer.join();
+            Require(false);
+        }
+        Require(mappings.BeginPointerImport(start, bytes));
+        std::atomic<bool> opened{false};
+        std::atomic<bool> stored{false};
+        std::atomic<bool> release{false};
+        std::chrono::steady_clock::time_point storedAt{};
+        std::thread writer([&] {
+            const auto open = mappings.BeginHostWrite(start + 8192, 64);
+            storedAt = std::chrono::steady_clock::now();
+            opened.store(open, std::memory_order_release);
+            stored.store(true, std::memory_order_release);
+            while (!release.load(std::memory_order_acquire)) Sleep(1);
+            if (open) mappings.EndHostWrite(start + 8192, 64);
+        });
+        const auto waiting = StoreWaits(mappings, start + 8192, start, bytes);
+        const auto before = stored.load(std::memory_order_acquire);
+        const auto released = std::chrono::steady_clock::now();
+        mappings.EndPointerImport(start, bytes);
+        const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (!stored.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < until) Sleep(1);
+        if (!stored.load(std::memory_order_acquire)) {
+            std::fputs("Windows mappings lock regression: a store waiting behind chained imports did not open within 5 s\n", stderr);
+            std::_Exit(1);
+        }
         const auto refused = !mappings.BeginPointerImport(start, bytes);
-        if (opened) mappings.EndHostWrite(start + 8192, 64);
+        if (!refused) mappings.EndPointerImport(start, bytes);
+        release.store(true, std::memory_order_release);
+        writer.join();
         importing.store(false, std::memory_order_release);
         importer.join();
-        Require(opened && refused);
-        Require(waited < std::chrono::seconds(1));
+        Require(waiting);
+        Require(!before);
+        Require(opened.load(std::memory_order_acquire) && refused);
+        Require(storedAt - released < std::chrono::seconds(1));
     }
     mappings.ForgetSection(section);
     CloseHandle(section);

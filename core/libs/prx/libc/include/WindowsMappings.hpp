@@ -1029,8 +1029,11 @@ private:
     }
 
     bool waitsForPointerImport(std::uintptr_t address, std::uintptr_t end, DWORD thread) const {
+        const auto stored = pointerImportSpans(address, end);
         return std::any_of(openPointerImports.begin(), openPointerImports.end(), [&](const PointerImport& open) {
-            return open.thread != thread && std::any_of(open.spans.begin(), open.spans.end(), [&](const auto& span) { return span.first < end && address < span.second; });
+            return open.thread != thread && std::any_of(open.spans.begin(), open.spans.end(), [&](const auto& span) {
+                return std::any_of(stored.begin(), stored.end(), [&](const auto& store) { return span.first < store.second && store.first < span.second; });
+            });
         });
     }
 
