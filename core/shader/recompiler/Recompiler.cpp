@@ -921,13 +921,13 @@ SpirvContentHash finalStepInput(std::span<const std::uint32_t> words, const Spir
     return hash;
 }
 
-std::vector<std::uint32_t> runFinalStep(std::span<const std::uint32_t> words, const SpirvTarget& target, bool optimize) {
+SharedSpirv runFinalStep(const SharedSpirv& spirv, const SpirvTarget& target, bool optimize) {
 #if ANYPS5_ENABLE_SPIRV_TOOLS
-    return ValidateAndOptimizeSpirv(words, target.vulkanVersion, target.spirvVersion, target.nonConstantImageOffsets, optimize);
+    return ValidateAndOptimizeSpirv(spirv.Words(), target.vulkanVersion, target.spirvVersion, target.nonConstantImageOffsets, optimize);
 #else
     static_cast<void>(target);
     static_cast<void>(optimize);
-    return {words.begin(), words.end()};
+    return spirv;
 #endif
 }
 
@@ -1117,8 +1117,8 @@ CompiledVariant emitVariant(const RecompileRequest& request, IrProgram& program,
     if (reuse != nullptr && reuse->input == input && !reuse->spirv.empty()) {
         reuse->reused = true;
         if (checkReuse()) {
-            auto fresh = runFinalStep(result.spirv.Words(), request.target, !embedded);
-            const bool mismatch = !std::ranges::equal(fresh, reuse->spirv.Words());
+            auto fresh = runFinalStep(result.spirv, request.target, !embedded);
+            const bool mismatch = !std::ranges::equal(fresh.Words(), reuse->spirv.Words());
             ShaderDiskCache::NoteReuseCheck(mismatch);
             if (mismatch) {
                 std::fprintf(stderr, "[shader-disk-cache] REUSE MISMATCH for 0x%llx: the cached final SPIR-V (%zu words) differs from a fresh run of the final step (%zu words) on the same input; the final step's code or inputs changed without its version, using the fresh output and replacing the entry\n", static_cast<unsigned long long>(request.shader.codeAddress), reuse->spirv.size(), fresh.size());
@@ -1131,7 +1131,7 @@ CompiledVariant emitVariant(const RecompileRequest& request, IrProgram& program,
             result.spirv = reuse->spirv;
         }
     } else {
-        result.spirv = runFinalStep(result.spirv.Words(), request.target, !embedded);
+        result.spirv = runFinalStep(result.spirv, request.target, !embedded);
     }
 #if ANYPS5_ENABLE_SPIRV_TOOLS
     if (embedded) {

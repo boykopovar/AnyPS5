@@ -1191,6 +1191,7 @@ private:
             FileHeader onDisk{};
             return current.Open() && current.ReadValue(0, onDisk) && onDisk.magic == FileMagic && onDisk.format == FileFormat && onDisk.runtimeAbi == ShaderRecompiler::RuntimeAbi::Version && onDisk.sourceVersion == ShaderRecompiler::ShaderDiskCache::BuildVersion() && onDisk.device == device.load(std::memory_order_relaxed);
         };
+        const bool headerOk = ownHeader();
         bool fresh = false;
         bool replaced = false;
         bool overCap = false;
@@ -1200,7 +1201,7 @@ private:
             if (!fresh) {
                 const auto size = std::filesystem::file_size(path, error);
                 if (error) fresh = true;
-                else if (size < validBytes || !ownHeader()) replaced = true;
+                else if (size < validBytes || !headerOk) replaced = true;
                 else if (size > validBytes) {
                     const auto tail = validTail(path, validBytes, size);
                     if (tail < size) std::filesystem::resize_file(path, tail, error);
