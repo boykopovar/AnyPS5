@@ -56,13 +56,17 @@ def normalize(value, ids):
 def differences(left, right, tolerance, path=()):
     if type(left) is not type(right):
         yield dict(path=path, expected=left, actual=right)
-    elif isinstance(left, (list, dict)):
-        a, b = (dict(enumerate(v)) for v in (left, right)) if isinstance(left, list) else (left, right)
-        for key in sorted(a.keys() | b.keys()):
-            if key not in a or key not in b:
-                yield dict(path=path + (key,), missing="reference" if key not in a else "actual")
+    elif isinstance(left, list):
+        for index, (expected, actual) in enumerate(zip(left, right)):
+            yield from differences(expected, actual, tolerance, path + (index,))
+        for index in range(min(len(left), len(right)), max(len(left), len(right))):
+            yield dict(path=path + (index,), missing="reference" if index >= len(left) else "actual")
+    elif isinstance(left, dict):
+        for key in sorted(left.keys() | right.keys()):
+            if key not in left or key not in right:
+                yield dict(path=path + (key,), missing="reference" if key not in left else "actual")
             else:
-                yield from differences(a[key], b[key], tolerance, path + (key,))
+                yield from differences(left[key], right[key], tolerance, path + (key,))
     elif isinstance(left, float):
         if abs(left - right) > tolerance:
             yield dict(path=path, expected=left, actual=right)
@@ -70,12 +74,15 @@ def differences(left, right, tolerance, path=()):
         yield dict(path=path, expected=left, actual=right)
 
 
-def tracks(rows, mode):
+def tracks(rows, mode, side="input"):
     groups = defaultdict(list)
     for i, row in enumerate(rows, 1):
-        key = row["case"] if mode == "cases" else row["thread"] if mode == "threads" else "sequence"
-        if not isinstance(key, str) or not key or (mode == "cases" and key in groups):
-            raise ValueError("invalid track or duplicate case")
+        key = row.get("case") if mode == "cases" else row.get("thread") if mode == "threads" else "sequence"
+        if not isinstance(key, str) or not key:
+            field = "case" if mode == "cases" else "thread"
+            raise ValueError(f"{side} call {i}: expected a nonempty {field} string")
+        if mode == "cases" and key in groups:
+            raise ValueError(f"{side} call {i}: duplicate case from call {groups[key][0][0]}")
         groups[key].append((i, {k: v for k, v in row.items() if k not in ("tid", "time_us")}))
     identities = defaultdict(dict)
     for key in sorted(groups):
@@ -106,7 +113,7 @@ def first_divergence(a, b, tolerance):
 def compare_behavior(reference, actual, mode="sequence", tolerance=0):
     if not math.isfinite(tolerance) or tolerance < 0:
         raise ValueError("invalid absolute tolerance")
-    a, b = tracks(reference, mode), tracks(actual, mode)
+    a, b = tracks(reference, mode, "reference"), tracks(actual, mode, "actual")
     keys = sorted(a.keys() | b.keys())
     if not keys:
         raise ValueError("no measurements")
