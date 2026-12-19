@@ -1,4 +1,4 @@
-#include "prx/libSceMsgDialog/include/HostMessageBox.hpp"
+#include "prx/libSceIme/include/HostMessageBox.hpp"
 #include "prx/libSceMsgDialog/include/MsgDialogRequest.hpp"
 #include <cstdio>
 #include <cstdlib>
@@ -24,17 +24,17 @@ MsgDialog::ParsedParam Parsed(int buttonType, const char* text = "Question?") {
 
 void CheckHostMessageBoxSpec() {
     ModalDialogRequest empty;
-    Require(!MsgDialog::BuildHostMessageBoxSpec("Empty", empty).has_value(), "empty button list was accepted");
+    Require(!HostBox::BuildHostMessageBoxSpec("Empty", empty).has_value(), "empty button list was accepted");
 
     ModalDialogRequest oversized;
     oversized.buttons = {u"One", u"Two", u"Three", u"Four"};
-    Require(!MsgDialog::BuildHostMessageBoxSpec("Too many", oversized).has_value(), "oversized button list was accepted");
+    Require(!HostBox::BuildHostMessageBoxSpec("Too many", oversized).has_value(), "oversized button list was accepted");
 
     ModalDialogRequest outOfRangeFocus;
     outOfRangeFocus.buttons = {u"Yes", u"No"};
     outOfRangeFocus.focus = ModalDialogNoButton;
     outOfRangeFocus.cancel = 1;
-    const auto focusSpec = MsgDialog::BuildHostMessageBoxSpec("Continue?", outOfRangeFocus);
+    const auto focusSpec = HostBox::BuildHostMessageBoxSpec("Continue?", outOfRangeFocus);
     Require(focusSpec.has_value(), "valid button list was rejected");
     Require(focusSpec->buttons.size() == 2, "button count mismatch");
     Require(focusSpec->buttons[0].label == "Yes" && focusSpec->buttons[0].isFocus && !focusSpec->buttons[0].isCancel, "focus did not fall back to button 0");
@@ -45,7 +45,7 @@ void CheckHostMessageBoxSpec() {
     validFocus.focus = 1;
     validFocus.cancel = 1;
     const std::string_view embeddedNul("Hello\0World", 11);
-    const auto nulSpec = MsgDialog::BuildHostMessageBoxSpec(embeddedNul, validFocus);
+    const auto nulSpec = HostBox::BuildHostMessageBoxSpec(embeddedNul, validFocus);
     Require(nulSpec.has_value(), "message with embedded NUL was rejected");
     Require(nulSpec->message == "HelloWorld", "embedded NUL byte was not stripped");
     Require(!nulSpec->buttons[0].isFocus && nulSpec->buttons[1].isFocus && nulSpec->buttons[1].isCancel, "valid focus was not preserved");

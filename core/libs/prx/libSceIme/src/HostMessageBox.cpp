@@ -1,14 +1,12 @@
-#include "prx/libSceMsgDialog/include/HostMessageBox.hpp"
+#include "prx/libSceIme/include/HostMessageBox.hpp"
 
 #include <SDL.h>
 
 #include <vector>
 
-namespace MsgDialog {
-
-std::optional<HostBoxAnswer> ShowHostMessageBox(std::string_view message, const ModalDialogRequest& request) {
-    const auto spec = BuildHostMessageBoxSpec(message, request);
-    if (!spec) return std::nullopt;
+extern "C" bool ShowHostMessageBox_nid_postfix(std::string_view message, const ModalDialogRequest& request, HostBox::HostBoxAnswer& answer) {
+    const auto spec = HostBox::BuildHostMessageBoxSpec(message, request);
+    if (!spec) return false;
 
     std::vector<SDL_MessageBoxButtonData> buttons;
     buttons.reserve(spec->buttons.size());
@@ -26,8 +24,7 @@ std::optional<HostBoxAnswer> ShowHostMessageBox(std::string_view message, const 
     data.numbuttons = static_cast<int>(buttons.size());
     data.buttons = buttons.data();
     int pressed = -1;
-    if (SDL_ShowMessageBox(&data, &pressed) != 0) return std::nullopt;
-    return HostBoxAnswer{IndexOfHostButton(pressed, buttons.size(), request.cancel)};
-}
-
+    if (SDL_ShowMessageBox(&data, &pressed) != 0) return false;
+    answer = HostBox::HostBoxAnswer{HostBox::IndexOfHostButton(pressed, buttons.size(), request.cancel)};
+    return true;
 }
