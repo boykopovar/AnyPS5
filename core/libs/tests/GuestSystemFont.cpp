@@ -579,6 +579,22 @@ int main() {
     Require(SetAdvanceOf(library, 0x18072444u, 0xAC00) == 65.0f);
     Require(SetAdvanceOf(library, 0x18072447u, 0xAC00) == 80.0f);
 
+    const auto ps5OnlyFonts = root / "ps5-only-fonts";
+    std::filesystem::create_directories(ps5OnlyFonts);
+    WriteFile(ps5OnlyFonts / "NotoSansArabic-Light.ttf", SquareGlyphFont(0x0627, 660));
+    WriteFile(ps5OnlyFonts / "SCEPS4Yoongd-Light.otf", SquareGlyphFont(0xAC00, 400));
+    WriteFile(ps5OnlyFonts / "NotoSansThai-Light.ttf", SquareGlyphFont(0x0E01, 540));
+    WriteFile(ps5OnlyFonts / "DFHEI5-SONY.ttf", SquareGlyphFont(0x4E00, 630));
+    WriteFile(ps5OnlyFonts / "SSTJpPro-Regular.otf", SquareGlyphFont(0x4E00, 600));
+    WriteFile(ps5OnlyFonts / "NotoSans-Regular.ttf", SquareGlyphFont('A', 630));
+    SetFontDirectory(ps5OnlyFonts);
+    Require(SetAdvanceOf(library, 0x180A0083u, 0x0627) == 66.0f);
+    Require(SetAdvanceOf(library, 0x11002003u, 0xAC00) == 40.0f);
+    Require(SetAdvanceOf(library, 0x180A1003u, 0x0E01) == 54.0f);
+    Require(SetAdvanceOf(library, 0x0C030014u, 'A') == 63.0f);
+    Require(SetAdvanceOf(library, 0x11080403u, 0x4E00) == 60.0f);
+    Require(SetAdvanceOf(library, 0x18080104u, 0x4E00) == 60.0f);
+
     for (FontHandle handle : {font, instance, substitute, memoryFont, mixed, mixedInstance}) Require(sceFontCloseFont(handle) == SCE_FONT_OK);
 #ifdef _WIN32
     Require(_wputenv_s(L"ANYPS5_SYSTEM_FONTS", L"") == 0);
