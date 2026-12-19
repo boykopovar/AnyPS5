@@ -24,7 +24,7 @@ namespace {
 using AgcDriver::Graphics::Require;
 
 constexpr std::size_t BlockBytes = 65536;
-constexpr std::size_t AllocationBytes = BlockBytes * 4;
+constexpr std::size_t AllocationBytes = BlockBytes * 32;
 constexpr std::size_t ReservationBytes = AllocationBytes + BlockBytes * 2;
 
 class GuestAllocation {

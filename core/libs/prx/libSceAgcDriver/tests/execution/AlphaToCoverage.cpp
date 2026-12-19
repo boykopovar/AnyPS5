@@ -1531,7 +1531,7 @@ void ColorPublishGateHook() {
 
 void DccPublishGateTests(AgcDriver::VulkanDevice& device) {
     const ColorTargetLayout layout(Width, Height, ColorTileMode::RenderTarget, 8);
-    Block source(layout.Bytes() * 4u);
+    Block source(layout.Bytes() * 4u + BlockBytes);
     Block metadata(BlockBytes);
     DccUnwatchCleanup cleanup{device};
     std::memset(source.data, 0, source.bytes);
@@ -1567,7 +1567,7 @@ void DccPublishGateTests(AgcDriver::VulkanDevice& device) {
             failure = std::current_exception();
         }
     });
-    auto target = DecodeTarget(source, 4u);
+    auto target = DecodeTarget(source.Address(), source.bytes - BlockBytes, 4u);
     target.dccAddress = metadata.Address();
     target.dccPipeAligned = true;
     {

@@ -41,7 +41,7 @@ namespace {
 using namespace AgcDriver::Graphics;
 namespace Memory = AgcDriver::GuestMemory;
 constexpr std::size_t Unit = 65536;
-constexpr std::size_t HalfBytes = 2 * Unit;
+constexpr std::size_t HalfBytes = 32 * Unit;
 constexpr std::size_t BlockBytes = 2 * HalfBytes;
 constexpr std::uint32_t Side = 32;
 constexpr std::size_t TexelBytes = Side * Side * 4;
