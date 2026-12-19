@@ -13,6 +13,12 @@
 #include "prx/libc/include/General.hpp"
 #include "H264Fixture.hpp"
 #ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
 #include <windows.h>
 #else
 #include <sys/mman.h>
@@ -497,6 +503,13 @@ void testDecode(const std::vector<std::vector<std::uint8_t>>& units, std::uint32
         check(picture.frameWidth == Width, "unexpected picture width");
         check(picture.codecType == 0 && !picture.isErrorPic, "unexpected picture flags");
         check(picture.codec.avc.frameCropTopOffset == cropTop && picture.codec.avc.frameCropBottomOffset == cropBottom, "unexpected crop");
+        check(picture.codec.avc.aspectRatioIdc == 1 && picture.codec.avc.sarWidth == 1 && picture.codec.avc.sarHeight == 1,
+              "unexpected default fixture aspect ratio");
+        check(picture.codec.avc.numUnitsInTick == 1 && picture.codec.avc.timeScale == 60 && picture.codec.avc.fixedFrameRateFlag == 0,
+              "unexpected default fixture timing info");
+        check(picture.codec.avc.colourPrimaries == 0 && picture.codec.avc.transferCharacteristics == 0 &&
+                  picture.codec.avc.matrixCoefficients == 0 && picture.codec.avc.videoFullRangeFlag == 0,
+              "unexpected colour or full-range metadata when absent from VUI");
         hashes.push_back(hashNv12(session.buffer.data(), Pitch, PictureHeight));
         timestamps.push_back(picture.ptsData);
         attachments.push_back(picture.attachedData);
@@ -804,6 +817,158 @@ void testMapMemory() {
     }
 }
 
+std::vector<std::uint8_t> buildVuiTestSps(bool hasVui) {
+    std::vector<std::uint8_t> rbsp;
+    std::uint8_t currentByte = 0;
+    unsigned bitCount = 0;
+    const auto pushBit = [&](unsigned bit) {
+        currentByte = static_cast<std::uint8_t>((currentByte << 1u) | (bit & 1u));
+        if (++bitCount == 8) {
+            rbsp.push_back(currentByte);
+            currentByte = 0;
+            bitCount = 0;
+        }
+    };
+    const auto pushBits = [&](std::uint32_t value, unsigned count) {
+        for (unsigned shift = count; shift-- > 0;) pushBit((value >> shift) & 1u);
+    };
+    const auto pushUe = [&](std::uint32_t value) {
+        const std::uint32_t code = value + 1;
+        unsigned bits = 0;
+        for (std::uint32_t temp = code; temp > 1; temp >>= 1u) ++bits;
+        for (unsigned zero = 0; zero < bits; ++zero) pushBit(0);
+        pushBits(code, bits + 1);
+    };
+    for (std::size_t index = SpsOffset + 1; index < SpsOffset + 8; ++index) pushBits(Stream[index], 8);
+    pushBits(static_cast<std::uint32_t>(Stream[SpsOffset + 8]) >> 2u, 6);
+    pushBit(hasVui ? 1u : 0u);
+    if (hasVui) {
+        pushBit(1u);
+        pushBits(255u, 8);
+        pushBits(4u, 16);
+        pushBits(3u, 16);
+        pushBit(0u);
+        pushBit(1u);
+        pushBits(5u, 3);
+        pushBit(1u);
+        pushBit(1u);
+        pushBits(1u, 8);
+        pushBits(1u, 8);
+        pushBits(1u, 8);
+        pushBit(0u);
+        pushBit(1u);
+        pushBits(1001u, 32);
+        pushBits(60000u, 32);
+        pushBit(1u);
+        pushBit(0u);
+        pushBit(0u);
+        pushBit(0u);
+        pushBit(1u);
+        pushBit(1u);
+        pushUe(0u);
+        pushUe(0u);
+        pushUe(8u);
+        pushUe(8u);
+        pushUe(2u);
+        pushUe(4u);
+    }
+    pushBit(1u);
+    if (bitCount != 0) rbsp.push_back(static_cast<std::uint8_t>(currentByte << (8u - bitCount)));
+    std::vector<std::uint8_t> nal{Stream[SpsOffset]};
+    unsigned zeros = 0;
+    for (const auto byte : rbsp) {
+        if (zeros == 2 && byte <= 3u) {
+            nal.push_back(3u);
+            zeros = 0;
+        }
+        nal.push_back(byte);
+        zeros = byte == 0u ? std::min(zeros + 1u, 2u) : 0u;
+    }
+    return nal;
+}
+
+void testAvcVuiMetadata() {
+    const auto makeUnits = [](bool hasVui) {
+        auto units = accessUnits(false);
+        const auto sps = buildVuiTestSps(hasVui);
+        check(units[0][SpsOffset] == 0x67 && units[0][SpsOffset + CroppedSps.size()] == 0 && units[0][SpsOffset + CroppedSps.size() + 1] == 0,
+              "unexpected SPS layout in fixture stream");
+        units[0].erase(units[0].begin() + static_cast<std::ptrdiff_t>(SpsOffset),
+                       units[0].begin() + static_cast<std::ptrdiff_t>(SpsOffset + CroppedSps.size()));
+        units[0].insert(units[0].begin() + static_cast<std::ptrdiff_t>(SpsOffset), sps.begin(), sps.end());
+        return units;
+    };
+    const auto checkClearedCodec = [](const PictureInfo& picture, const std::string& label) {
+        for (const auto byte : picture.codec.reserved) {
+            check(byte == 0, "sentinel bytes remained in codec.reserved for " + label);
+        }
+    };
+    const auto verifyFullVui = [](const PictureInfo& picture, const std::string& phase) {
+        const auto& avc = picture.codec.avc;
+        check(avc.numUnitsInTick == 1001u && avc.timeScale == 60000u && avc.fixedFrameRateFlag == 1u,
+              "full VUI timing info mismatch on " + phase);
+        check(avc.aspectRatioIdc == 255u && avc.sarWidth == 4u && avc.sarHeight == 3u,
+              "full VUI aspect ratio mismatch on " + phase);
+        check(avc.colourPrimaries == 1u && avc.transferCharacteristics == 1u && avc.matrixCoefficients == 1u && avc.videoFullRangeFlag == 1u,
+              "full VUI colour description mismatch on " + phase);
+        check(avc.frameCropLeftOffset == 0u && avc.frameCropRightOffset == 0u &&
+                  avc.frameCropTopOffset == 0u && avc.frameCropBottomOffset == (CodedHeight - Height) / 2u,
+              "full VUI crop offset mismatch on " + phase);
+    };
+    const auto verifyClearedVui = [](const PictureInfo& picture, const std::string& phase) {
+        const auto& avc = picture.codec.avc;
+        check(avc.numUnitsInTick == 0u && avc.timeScale == 0u && avc.fixedFrameRateFlag == 0u,
+              "non-VUI timing info was not cleared on " + phase);
+        check(avc.aspectRatioIdc == 0u && avc.sarWidth == 0u && avc.sarHeight == 0u,
+              "non-VUI aspect ratio was not cleared on " + phase);
+        check(avc.colourPrimaries == 0u && avc.transferCharacteristics == 0u && avc.matrixCoefficients == 0u && avc.videoFullRangeFlag == 0u,
+              "non-VUI colour description was not cleared on " + phase);
+        check(avc.frameCropLeftOffset == 0u && avc.frameCropRightOffset == 0u &&
+                  avc.frameCropTopOffset == 0u && avc.frameCropBottomOffset == (CodedHeight - Height) / 2u,
+              "non-VUI crop offset mismatch on " + phase);
+    };
+    const auto runCase = [&](bool hasVui, const auto& verifyValid) {
+        Session session;
+        const auto units = makeUnits(hasVui);
+        std::size_t decodeValid = 0;
+        std::size_t flushValid = 0;
+        std::size_t decodeInvalid = 0;
+        std::size_t flushInvalid = 0;
+        for (std::size_t unit = 0; unit < units.size(); ++unit) {
+            const SceVideodec2::InputData input{sizeof(SceVideodec2::InputData), units[unit].data(), units[unit].size(), 1000 + unit, unit, 0xa0 + unit};
+            auto target = session.MakeTarget();
+            PictureInfo picture{sizeof(PictureInfo)};
+            std::memset(picture.codec.reserved, 0x5a, sizeof(picture.codec.reserved));
+            check(sceVideodecDecode(&session.ctrl, &input, &target, &picture) == 0, "VUI test decode failed");
+            if (picture.isValid) {
+                ++decodeValid;
+                verifyValid(picture, "decode");
+            } else {
+                ++decodeInvalid;
+                checkClearedCodec(picture, "invalid decode");
+            }
+        }
+        for (;;) {
+            auto target = session.MakeTarget();
+            PictureInfo picture{sizeof(PictureInfo)};
+            std::memset(picture.codec.reserved, 0x5a, sizeof(picture.codec.reserved));
+            check(sceVideodecFlush(&session.ctrl, &target, &picture) == 0, "VUI test flush failed");
+            if (!picture.isValid) {
+                ++flushInvalid;
+                checkClearedCodec(picture, "invalid flush");
+                break;
+            }
+            ++flushValid;
+            verifyValid(picture, "flush");
+        }
+        check(decodeValid > 0 && flushValid > 0 && decodeValid + flushValid == PictureHashes.size(),
+              "VUI test stream did not emit expected decode and flush pictures");
+        check(decodeInvalid > 0 && flushInvalid > 0, "VUI test stream did not exercise invalid decode and flush pictures");
+    };
+    runCase(true, verifyFullVui);
+    runCase(false, verifyClearedVui);
+}
+
 }
 
 int main() {
@@ -822,6 +987,7 @@ int main() {
         testDeepReorderedPicture();
         testQueryResourceInfo();
         testMapMemory();
+        testAvcVuiMetadata();
         std::puts("Videodec tests passed");
         return 0;
     } catch (const std::exception& error) {

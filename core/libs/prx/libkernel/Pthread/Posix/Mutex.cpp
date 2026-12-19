@@ -20,6 +20,8 @@ constexpr int POSIX_PROCESS_PRIVATE = 0;
 constexpr int GUEST_REALTIME_CLOCK = 0;
 constexpr int POSIX_PRIO_PROTECT = 2;
 constexpr int POSIX_SCHED_RR = 3;
+constexpr int POSIX_MUTEX_CEILING_MAX = 800;
+constexpr int POSIX_MUTEX_CEILING_REJECTED_FROM = 900;
 constexpr std::uintptr_t POSIX_ADAPTIVE_MUTEX_INITIALIZER = 1;
 constexpr std::uintptr_t POSIX_MUTEX_DESTROYED = 2;
 
@@ -148,8 +150,9 @@ int APS5_VABI pthread_mutex_getprioceiling_nid_postfix(const PthreadMutex* mutex
 int APS5_VABI pthread_mutex_setprioceiling_nid_postfix(PthreadMutex* mutex, int ceiling, int* oldCeiling) {
     auto* current = _priorityProtected(mutex, "pthread_mutex_setprioceiling");
     if (!current) return POSIX_EINVAL;
-    if (ceiling < sched_get_priority_min_nid_postfix(POSIX_SCHED_RR) || ceiling > sched_get_priority_max_nid_postfix(POSIX_SCHED_RR))
-        throw std::runtime_error("pthread_mutex_setprioceiling: ceiling " + std::to_string(ceiling) + " outside the SCHED_RR priority range");
+    if (ceiling < sched_get_priority_min_nid_postfix(POSIX_SCHED_RR) || ceiling >= POSIX_MUTEX_CEILING_REJECTED_FROM) return POSIX_EINVAL;
+    if (ceiling > POSIX_MUTEX_CEILING_MAX)
+        throw std::runtime_error("pthread_mutex_setprioceiling: ceiling " + std::to_string(ceiling) + " is not measured on the console");
     if (oldCeiling) {
         const int probeValue = current->_ceiling;
         const int savedErrno = errno;

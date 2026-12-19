@@ -1,0 +1,8 @@
+if(BUILD_TESTING)
+    add_test_executable(guest_raise_in_libc_wait_tests ${LIBS_INCLUDE_DIR}/tests/GuestRaiseInLibcWait.cpp)
+    target_include_directories(guest_raise_in_libc_wait_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_raise_in_libc_wait_tests PRIVATE libkernel libc)
+    configure_windows_unwind(guest_raise_in_libc_wait_tests)
+    add_test(NAME guest_raise_in_libc_wait COMMAND guest_raise_in_libc_wait_tests)
+    set_tests_properties(guest_raise_in_libc_wait PROPERTIES TIMEOUT 30)
+endif()
