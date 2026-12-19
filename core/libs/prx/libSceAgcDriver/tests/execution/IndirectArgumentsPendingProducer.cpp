@@ -273,6 +273,7 @@ void RunArgumentLabel(Slot& slot) {
     Require(outcome.cpuReason == 2, "the indirect dispatch did not take the pending-label CPU fallback (reason " + std::to_string(outcome.cpuReason) + ")");
     std::fprintf(stderr, "pending producer CPU fallback: cpuReason %d\n", outcome.cpuReason);
     gate.Finish();
+    AgcDriver::GuestMemory::FlushGpuWrites(reinterpret_cast<std::uintptr_t>(slot.counter.data()), sizeof(slot.counter));
     slot.done = 1;
 }
 

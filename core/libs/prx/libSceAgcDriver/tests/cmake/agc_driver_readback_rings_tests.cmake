@@ -1,0 +1,12 @@
+if(WIN32 AND BUILD_TESTING)
+    add_test(NAME agc_driver_readback_rings_draw_pipeline COMMAND agc_driver_readback_rings_tests)
+    set_tests_properties(agc_driver_readback_rings_draw_pipeline PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;APS5_DRAW_PIPELINE=1;APS5_PIPELINED_DRAWS=32;APS5_PIPELINE_DISPATCH=1")
+    set(agcReadbackRingsOnTests agc_driver_readback_rings_draw_pipeline)
+    foreach(agcRingsExecutable IN ITEMS resident_staging linear_readback_label linear_target_completion_points linear_target_completion_stores)
+        add_test(NAME agc_driver_${agcRingsExecutable}_readback_rings COMMAND agc_driver_${agcRingsExecutable}_tests)
+        set_tests_properties(agc_driver_${agcRingsExecutable}_readback_rings PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;APS5_READBACK_RINGS=1")
+        list(APPEND agcReadbackRingsOnTests agc_driver_${agcRingsExecutable}_readback_rings)
+    endforeach()
+    set_tests_properties(agc_driver_readback_rings ${agcReadbackRingsOnTests} PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
+            ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+endif()
