@@ -510,6 +510,8 @@ enum class IrOpcode : std::uint16_t {
     NanPropagateF32,
     ResolveWave32VccLane,
     ResolveWave32VccZero,
+    GuestRelease,
+    GuestAcquire,
     Count
 };
 
