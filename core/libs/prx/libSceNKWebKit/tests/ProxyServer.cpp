@@ -190,6 +190,12 @@ void TestInvalid() {
     Require(ThrowsInvalidArgument([] { String text = ToString(nullptr); }));
     ProxyServerVector broken{nullptr, 0, 2};
     Require(ThrowsInvalidArgument([&] { String text = ToString(&broken); }));
+    Require(ThrowsInvalidArgument([] { String text = ToString(reinterpret_cast<const ProxyServerVector*>(std::uintptr_t{0x10})); }));
+    ProxyServerVector unreadableBuffer{reinterpret_cast<ProxyServer*>(std::uintptr_t{0x10}), 1, 1};
+    Require(ThrowsInvalidArgument([&] { String text = ToString(&unreadableBuffer); }));
+    StringImpl badHost{2, 3, reinterpret_cast<const void*>(std::uintptr_t{0x10}), 4};
+    std::vector<ProxyServer> servers{{NKWebKit::ProxyAbi::ProxyTypeHTTP, &badHost, 80}};
+    Require(ThrowsInvalidArgument([&] { String text = Convert(servers); }));
 }
 
 void TestProxyServersForURL() {
