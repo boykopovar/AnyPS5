@@ -1620,9 +1620,11 @@ bool IndirectRecordsReadOnCpu(std::uint64_t variant) {
 bool IndirectRecordsPending(const Context& context, std::uint64_t address, std::size_t bytes) {
     if (bytes == 0) return false;
     const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> ranges{{{address, address + bytes}}};
-    if (StorageTexture::AnyPendingOverlaps(ranges)) return true;
+    if (Recorder::SnapshotWriteOverlaps(address, bytes) || StorageTexture::AnyPendingOverlaps(ranges) || AnyShadowedOverlaps(ranges)) return true;
     GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Indirect);
     std::lock_guard lock(GuestMemory::GpuMutex());
+    if (LeaseWritesPending()) return true;
+    if (context.recorder != nullptr && (!context.recorder->PendingWriteSettled(address, bytes) || context.recorder->PendingLabelIn(address, bytes) || context.recorder->QueuedStoreOverlaps(address, bytes))) return true;
     const auto overlaps = [&](const auto& writer) { return writer->CopiedWritesOverlap(address, bytes); };
     if (context.copiedWriters != nullptr && std::any_of(context.copiedWriters->begin(), context.copiedWriters->end(), overlaps)) return true;
     const auto drawWriters = DrawCopiedWriters();
@@ -5231,7 +5233,7 @@ bool prepareDraw(const Context& context, const State& state, const Pm4::DrawPara
             if (std::any_of(DrawCopiedWriters()->begin(), DrawCopiedWriters()->end(), overlaps)) return IndirectDrawPath::PendingLabelOrCopy;
             if ((import = HostImportFor(context, address, bytes)) == nullptr) return IndirectDrawPath::NotImported;
             static const bool settledReads = std::getenv("APS5_NO_SETTLED_INDIRECT_READ") == nullptr;
-            if (settledReads && recorder != nullptr && recorder->PendingWriteSettled(address, bytes)) return IndirectDrawPath::Settled;
+            if (settledReads && recorder != nullptr && !LeaseWritesPending() && !Recorder::SnapshotWriteOverlaps(address, bytes) && !recorder->QueuedStoreOverlaps(address, bytes) && recorder->PendingWriteSettled(address, bytes)) return IndirectDrawPath::Settled;
             return IndirectDrawPath::Gpu;
         };
         const auto rangeBytes = args->RangeBytes();
