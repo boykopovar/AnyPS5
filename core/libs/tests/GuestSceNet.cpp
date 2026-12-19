@@ -1041,6 +1041,45 @@ static void CheckUnboundDatagramShutdown() {
 #endif
 }
 
+#ifdef __linux__
+static std::future<int> shutdownDuringShutdown;
+
+static void ShutDownAgainAndDisconnect(int socket) {
+    GuestSceNetTest::SetShutdownStartForTests_nid_no_patch(nullptr);
+    std::promise<void> arrived;
+    const auto arrival = arrived.get_future();
+    shutdownDuringShutdown = std::async(std::launch::async, [socket, arrived = std::move(arrived)]() mutable {
+        arrived.set_value();
+        return sceNetShutdown(socket, 0);
+    });
+    arrival.wait();
+    shutdownDuringShutdown.wait_for(std::chrono::milliseconds(200));
+    const std::array<std::uint8_t, 16> unspecified{16, 0};
+    sceNetConnect(socket, unspecified.data(), unspecified.size());
+}
+
+static void CheckConcurrentShutdown() {
+    const int peer = sceNetSocket("concurrent-shutdown-peer", 2, 2, 17);
+    const int socket = sceNetSocket("concurrent-shutdown", 2, 2, 17);
+    Require(peer >= 0 && socket >= 0);
+    std::array<std::uint8_t, 16> address{16, 2, 0, 0, 127, 0, 0, 1};
+    std::uint32_t size = address.size();
+    Require(sceNetBind_nid_postfix(peer, address.data(), address.size()) == 0);
+    Require(sceNetGetsockname(peer, address.data(), &size) == 0 && sceNetConnect(socket, address.data(), size) == 0);
+    std::shared_ptr<void> owner;
+    std::uintptr_t native = 0;
+    Require(KernelFindSocketNative_nid_no_patch(socket, &owner, &native));
+    const auto state = std::static_pointer_cast<KernelSocketPoll::NativeOwner>(owner);
+    GuestSceNetTest::SetShutdownStartForTests_nid_no_patch(ShutDownAgainAndDisconnect);
+    const int first = sceNetShutdown(socket, 0);
+    GuestSceNetTest::SetShutdownStartForTests_nid_no_patch(nullptr);
+    Require(first == static_cast<int>(0x80410100u | 57) && shutdownDuringShutdown.valid());
+    shutdownDuringShutdown.get();
+    Require((state->shutdownFlags.load() & KernelSocketPoll::ReceiveShut) != 0);
+    Require(sceNetSocketClose(socket) == 0 && sceNetSocketClose(peer) == 0);
+}
+#endif
+
 static void CheckUnconnectedDatagramShutdown() {
     const int socket = sceNetSocket("unconnected-shutdown", 2, 2, 17);
     Require(socket >= 0);
@@ -4126,6 +4165,9 @@ int main(int argc, char** argv) {
     CheckUnboundDatagramShutdown();
 #ifndef __APPLE__
     CheckUnconnectedDatagramShutdown();
+#ifdef __linux__
+    CheckConcurrentShutdown();
+#endif
     CheckListenerShutdown();
 #endif
     CheckUnboundDatagramLaterAddress();
