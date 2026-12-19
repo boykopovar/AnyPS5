@@ -92,6 +92,7 @@ void Driver::storeDispatchVariant(std::uint64_t key, std::shared_ptr<DispatchVar
             dispatchCacheEvictions += dispatchCache.size();
             dispatchCache.clear();
             dispatchOrder.clear();
+            dispatchCacheResultReferences.clear();
             dispatchCacheVariants = 0;
             dispatchCacheVariantBytes = 0;
             dispatchCacheChunks.Clear();

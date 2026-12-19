@@ -413,10 +413,14 @@ include(prx/libSceLibreSsl/Cmac.cmake)
 include(prx/libSceLibreSsl/ProtocolSelection.cmake)
 
 if(BUILD_TESTING)
-    add_test_executable(guest_kernel_sys_paths_tests tests/GuestKernelSysPaths.cpp
-        nid/src/NidCompute.cpp nid/src/Sha1.cpp)
-    target_include_directories(guest_kernel_sys_paths_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/nid/include)
-    target_link_libraries(guest_kernel_sys_paths_tests PRIVATE ${CMAKE_DL_LIBS})
+    add_library(guest_kernel_nid_objects OBJECT nid/src/NidCompute.cpp nid/src/Sha1.cpp)
+    target_include_directories(guest_kernel_nid_objects PUBLIC ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/nid/include)
+    if(MINGW)
+        target_compile_options(guest_kernel_nid_objects PRIVATE -fasynchronous-unwind-tables)
+    endif()
+
+    add_test_executable(guest_kernel_sys_paths_tests tests/GuestKernelSysPaths.cpp)
+    target_link_libraries(guest_kernel_sys_paths_tests PRIVATE guest_kernel_nid_objects ${CMAKE_DL_LIBS})
     add_custom_target(guest_kernel_sys_paths_libraries DEPENDS
         ${PATCHED_DIR}/libkernel_sys.prx ${PATCHED_DIR}/libkernel.prx ${LIBC_PATCHED})
     add_dependencies(guest_kernel_sys_paths_tests guest_kernel_sys_paths_libraries)
@@ -448,10 +452,8 @@ if(BUILD_TESTING)
             PROPERTIES SKIP_RETURN_CODE 77)
     endif()
 
-    add_test_executable(guest_kernel_mapper_export_parity_tests tests/GuestKernelMapperExportParity.cpp
-        nid/src/NidCompute.cpp nid/src/Sha1.cpp)
-    target_include_directories(guest_kernel_mapper_export_parity_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/nid/include)
-    target_link_libraries(guest_kernel_mapper_export_parity_tests PRIVATE ${CMAKE_DL_LIBS})
+    add_test_executable(guest_kernel_mapper_export_parity_tests tests/GuestKernelMapperExportParity.cpp)
+    target_link_libraries(guest_kernel_mapper_export_parity_tests PRIVATE guest_kernel_nid_objects ${CMAKE_DL_LIBS})
     add_custom_target(guest_kernel_mapper_export_parity_libraries DEPENDS
         ${PATCHED_DIR}/libkernel_sys.prx ${PATCHED_DIR}/libkernel.prx ${LIBC_PATCHED})
     add_dependencies(guest_kernel_mapper_export_parity_tests guest_kernel_mapper_export_parity_libraries)
@@ -783,10 +785,8 @@ if(BUILD_TESTING)
         set_tests_properties(guest_appinstutil_declarations PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceAppInstUtil>")
     endif()
-    add_test_executable(guest_kernel_sys_pwrite_tests tests/GuestKernelSysPwrite.cpp
-        nid/src/NidCompute.cpp nid/src/Sha1.cpp)
-    target_include_directories(guest_kernel_sys_pwrite_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/nid/include)
-    target_link_libraries(guest_kernel_sys_pwrite_tests PRIVATE ${CMAKE_DL_LIBS})
+    add_test_executable(guest_kernel_sys_pwrite_tests tests/GuestKernelSysPwrite.cpp)
+    target_link_libraries(guest_kernel_sys_pwrite_tests PRIVATE guest_kernel_nid_objects ${CMAKE_DL_LIBS})
     add_custom_target(guest_kernel_sys_pwrite_libraries DEPENDS
         ${PATCHED_DIR}/libkernel_sys.prx ${PATCHED_DIR}/libkernel.prx ${LIBC_PATCHED})
     add_dependencies(guest_kernel_sys_pwrite_tests guest_kernel_sys_pwrite_libraries)
@@ -998,10 +998,8 @@ if(BUILD_TESTING)
         set_tests_properties(guest_kernel_sys guest_kernel_sys_thread_defaults guest_kernel_sys_barrier guest_kernel_sys_pthread guest_kernel_sys_constants PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libkernel_sys>")
     endif()
-    add_test_executable(guest_kernel_sys_threads_tests tests/GuestKernelSysThreads.cpp
-        nid/src/NidCompute.cpp nid/src/Sha1.cpp)
-    target_include_directories(guest_kernel_sys_threads_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/nid/include)
-    target_link_libraries(guest_kernel_sys_threads_tests PRIVATE ${CMAKE_DL_LIBS})
+    add_test_executable(guest_kernel_sys_threads_tests tests/GuestKernelSysThreads.cpp)
+    target_link_libraries(guest_kernel_sys_threads_tests PRIVATE guest_kernel_nid_objects ${CMAKE_DL_LIBS})
     add_custom_target(guest_kernel_sys_threads_libraries DEPENDS
         ${PATCHED_DIR}/libkernel_sys.prx ${PATCHED_DIR}/libkernel.prx ${LIBC_PATCHED})
     add_dependencies(guest_kernel_sys_threads_tests guest_kernel_sys_threads_libraries)
@@ -1187,10 +1185,8 @@ if(BUILD_TESTING)
             FAIL_REGULAR_EXPRESSION "did not fault")
     endif()
 
-    add_test_executable(guest_kernel_sys_wait_tests tests/GuestKernelSysWait.cpp
-        nid/src/NidCompute.cpp nid/src/Sha1.cpp)
-    target_include_directories(guest_kernel_sys_wait_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/nid/include)
-    target_link_libraries(guest_kernel_sys_wait_tests PRIVATE ${CMAKE_DL_LIBS})
+    add_test_executable(guest_kernel_sys_wait_tests tests/GuestKernelSysWait.cpp)
+    target_link_libraries(guest_kernel_sys_wait_tests PRIVATE guest_kernel_nid_objects ${CMAKE_DL_LIBS})
     add_custom_target(guest_kernel_sys_wait_libraries DEPENDS
         ${PATCHED_DIR}/libkernel_sys.prx ${PATCHED_DIR}/libkernel.prx ${LIBC_PATCHED})
     add_dependencies(guest_kernel_sys_wait_tests guest_kernel_sys_wait_libraries)

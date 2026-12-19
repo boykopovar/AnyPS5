@@ -249,6 +249,11 @@ static void* APS5_VABI returnTicket(void* arg) {
     return reinterpret_cast<void*>(reinterpret_cast<std::uintptr_t>(arg) + 1);
 }
 
+static void* APS5_VABI returnProcessId(void* arg) {
+    *static_cast<int*>(arg) = sceNpGetProcessId();
+    return nullptr;
+}
+
 struct Wakeup {
     PthreadCond cond = nullptr;
     PthreadMutex mutex = nullptr;
@@ -339,6 +344,23 @@ static int testSync() {
     void* retval = nullptr;
     ok &= expect(scePthreadCreate(&thread, nullptr, returnTicket, reinterpret_cast<void*>(0x4140), "np-join") == 0, "the thread was not created");
     ok &= expect(sceNpJoinThread(thread, &retval) == 0 && retval == reinterpret_cast<void*>(0x4141), "the join did not return the thread result");
+
+    const int pid = sceNpGetProcessId();
+    ok &= expect(pid > 0, "sceNpGetProcessId did not return a positive process ID");
+    ok &= expect(pid == getpid_nid_postfix(), "sceNpGetProcessId did not match getpid");
+#ifdef _WIN32
+    ok &= expect(pid == static_cast<int>(GetCurrentProcessId()), "sceNpGetProcessId did not match GetCurrentProcessId");
+#else
+    ok &= expect(pid == static_cast<int>(::getpid()), "sceNpGetProcessId did not match POSIX getpid");
+#endif
+    errno = 71;
+    ok &= expect(sceNpGetProcessId() == pid, "sceNpGetProcessId was not consistent across calls");
+    ok &= expect(errno == 71, "sceNpGetProcessId altered errno");
+
+    Pthread pidThread = nullptr;
+    int threadPid = 0;
+    ok &= expect(scePthreadCreate(&pidThread, nullptr, returnProcessId, &threadPid, "np-pid") == 0, "the process ID thread was not created");
+    ok &= expect(sceNpJoinThread(pidThread, nullptr) == 0 && threadPid == pid, "sceNpGetProcessId on a worker thread did not match the process ID");
     return ok ? 0 : 1;
 }
 

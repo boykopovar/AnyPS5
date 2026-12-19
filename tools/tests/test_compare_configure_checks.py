@@ -155,5 +155,22 @@ class Tests(unittest.TestCase):
         self.assertEqual([c["name"] for c in data["removed"]], ["A", "M", "Z"])
 
 
+    def test_closed_output_pipe_keeps_the_exit_status_without_a_traceback(self):
+        a, b = self.root / "a", self.root / "b"
+        a.write_text("//Test A\nA:INTERNAL=1\n", encoding="utf-8")
+        b.write_text("//Test A\nA:INTERNAL=2\n", encoding="utf-8")
+        for before, after, code in ((a, b, 1), (a, a, 0)):
+            with self.subTest(code=code):
+                read_fd, write_fd = os.pipe()
+                os.close(read_fd)
+                try:
+                    result = subprocess.run([sys.executable, str(TOOLS / SCRIPT), str(before), str(after)],
+                                            stdout=write_fd, stderr=subprocess.PIPE)
+                finally:
+                    os.close(write_fd)
+                self.assertEqual(result.returncode, code, result.stderr)
+                self.assertEqual(result.stderr, b"")
+
+
 if __name__ == "__main__":
     unittest.main()
