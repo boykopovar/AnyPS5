@@ -53,6 +53,10 @@ alignas(256) constexpr std::array<std::uint32_t, 10> GatherCode{
     0x34020085u, 0xe03c1000u, 0x80000201u, 0xbf8c3f70u, 0xf11c0118u, 0x00610502u, 0xbf8c3f70u, 0xe0781010u, 0x80000501u, 0xbf810000u,
 };
 
+alignas(256) constexpr std::array<std::uint32_t, 12> SampleBesidePlaneCode{
+    0x34020085u, 0xe03c1000u, 0x80000201u, 0xbf8c3f70u, 0xf09c0118u, 0x00610502u, 0xf09c0118u, 0x00640602u, 0xbf8c3f70u, 0xe0741010u, 0x80000501u, 0xbf810000u,
+};
+
 alignas(256) constexpr std::array<std::uint32_t, 9> StoreCode{
     0x8f118510u, 0x4a020011u, 0x34020284u, 0xe0381000u, 0x80000201u, 0xbf8c3f70u, 0xf0201128u, 0x00010502u, 0xbf810000u,
 };
@@ -275,7 +279,7 @@ void StoreTexture(AgcDriver::VulkanDevice& device, const GuestBlock& texels, std
     Dispatch(device, StoreCode, userData, source.elements * Faces * Size * Size / Threads);
 }
 
-void Run(AgcDriver::VulkanDevice& device, const GuestBlock& block, bool gather, std::uint32_t element, const Source& source) {
+std::vector<std::uint32_t> Prepare(const GuestBlock& block, std::uint32_t element) {
     Buffer.fill(0xdeadbeefu);
     for (std::uint32_t tid = 0; tid < Threads; ++tid) {
         const auto sample = SampleOf(tid);
@@ -284,14 +288,21 @@ void Run(AgcDriver::VulkanDevice& device, const GuestBlock& block, bool gather, 
         words[1] = Bits(1.0 + sample.y / static_cast<double>(Size));
         words[2] = Bits(static_cast<double>(element * SlicesPerElement + sample.face));
     }
-    std::vector<std::uint32_t> userData(16, 0u);
+    std::vector<std::uint32_t> userData(24, 0u);
     const auto buffer = BufferDescriptor(Buffer.data(), static_cast<std::uint32_t>(sizeof(Buffer)));
     const auto texture = TextureDescriptor(block, TypeCube);
     const std::array<std::uint32_t, 4> sampler{ClampEdge | (ClampEdge << 3u) | (ClampEdge << 6u), 0xfffu << 12u, (1u << 20u) | (1u << 22u) | (1u << 26u), 0u};
     std::copy(buffer.begin(), buffer.end(), userData.begin());
     std::copy(texture.begin(), texture.end(), userData.begin() + 4);
     std::copy(sampler.begin(), sampler.end(), userData.begin() + 12);
-    Dispatch(device, gather ? std::span<const std::uint32_t>(GatherCode) : std::span<const std::uint32_t>(SampleCode), userData, 1u);
+    const auto plane = TextureDescriptor(block, Type2DArray);
+    std::copy(plane.begin(), plane.end(), userData.begin() + 16);
+    return userData;
+}
+
+void Run(AgcDriver::VulkanDevice& device, const GuestBlock& block, bool gather, std::uint32_t element, const Source& source) {
+    const auto userData = Prepare(block, element);
+    Dispatch(device, gather ? std::span<const std::uint32_t>(GatherCode) : std::span<const std::uint32_t>(SampleCode), std::span(userData).first(16), 1u);
     for (std::uint32_t tid = 0; tid < Threads; ++tid) {
         const auto sample = SampleOf(tid);
         const auto texels = ExpectedTexels(sample, element, source);
@@ -301,6 +312,21 @@ void Run(AgcDriver::VulkanDevice& device, const GuestBlock& block, bool gather, 
             const auto bounds = expected.low == expected.high ? std::to_string(expected.low) : std::to_string(expected.low) + " to " + std::to_string(expected.high) + " (a corner texel is the host's choice from its three neighbours)";
             Require(value >= expected.low - Tolerance && value <= expected.high + Tolerance, std::string(gather ? "cube gather" : "bilinear cube sample") + " across a face edge, cube " + std::to_string(element) + " " + source.name + ": thread " + std::to_string(tid) + " at texel (" + std::to_string(sample.x) + ", " + std::to_string(sample.y) + ") of face " + std::to_string(sample.face) + " returned " + std::to_string(value) + " in component " + std::to_string(component) + ", expected " + bounds);
         }
+    }
+}
+
+void RunBesidePlane(AgcDriver::VulkanDevice& device, const GuestBlock& block, const Source& source) {
+    const auto userData = Prepare(block, 0u);
+    Dispatch(device, SampleBesidePlaneCode, userData, 1u);
+    for (std::uint32_t tid = 0; tid < Threads; ++tid) {
+        const auto sample = SampleOf(tid);
+        const auto expected = ExpectedSample(sample, 0u, source);
+        const double cube = std::bit_cast<float>(Buffer[tid * Words + ResultWord]);
+        const double plane = std::bit_cast<float>(Buffer[tid * Words + ResultWord + 1u]);
+        const double corner = Value(sample.face, Size - 1u, Size - 1u, source);
+        const auto where = "thread " + std::to_string(tid) + " returned " + std::to_string(cube) + " and " + std::to_string(plane);
+        Require(cube >= expected.low - Tolerance && cube <= expected.high + Tolerance, "a cube sample beside a 2D array of the same heap lost its face edges: " + where);
+        Require(std::fabs(plane - corner) <= Tolerance, "a 2D array sample beside a cube of the same heap does not read its own layer: " + where);
     }
 }
 
@@ -323,6 +349,7 @@ int main() {
             }
         };
         check(Uploaded);
+        RunBesidePlane(*device, texels, Uploaded);
         StoreTexture(*device, texels, Type2DArray, StoredAsArray);
         check(StoredAsArray);
         StoreTexture(*device, texels, TypeCube, StoredAsCube);
