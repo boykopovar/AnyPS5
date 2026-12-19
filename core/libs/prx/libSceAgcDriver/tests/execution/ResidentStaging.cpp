@@ -1031,13 +1031,17 @@ std::string LaterViewSeesOwedBytes(const Scene& scene) {
     Submit(draw);
     scene.Settle(delta);
     const auto idle = delta.Now();
+    AgcDriver::Graphics::StorageTexture::FlushPending(scene.targetA.Address(), scene.targetA.bytes, nullptr, "test release");
+    AgcDriver::GuestMemory::FlushGpuWrites(scene.targetA.Address(), TargetBytes);
     const auto view = shared.MapView();
+    const bool readWithoutFlush = AgcDriver::Graphics::Recorder::CanReadWithoutFlush(view, shared.bytes);
     AgcDriver::GuestMemory::FlushGpuWrites(view, shared.bytes);
     const auto viewed = delta.Now();
     auto failure = NodeMismatchesAt(view, true, false);
     if (!failure.empty()) failure = "read through the view mapped after the draw: " + failure;
     if (failure.empty() && scene.CountsChecked()) {
         if (idle.owed != 1 || idle.landed != 0) failure = "the storing draw did not leave its shadow owed: " + Describe(idle);
+        else if (readWithoutFlush) failure = "the no-flush read check passed for the view mapped after the draw while its shadow was owed: " + Describe(idle);
         else if (viewed.landedAccess != 1 || viewed.owed != 0) failure = "the access through the later view did not copy the owed shadow back: " + Describe(viewed);
     }
     AgcDriver::GuestMemory::FlushGpuWrites(shared.Address(), shared.bytes);
