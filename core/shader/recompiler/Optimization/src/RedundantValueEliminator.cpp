@@ -440,18 +440,18 @@ std::size_t DeadRepairOpCount(IrValue* query, std::span<IrValue* const> repairCh
     return removedOps;
 }
 
-IrValue* LiftNanPredicateForFormat(IrProgram& program, IrBlock& block, IrInstructionList::iterator position, IrValue* query, const NanFormat& format) {
-    IrValue* repaired = NanSource(query, format);
-    if (repaired == nullptr) return nullptr;
-    std::vector<IrValue*> predicates;
-    std::vector<IrValue*> repairChain;
+IrValue* LiftNanPredicateForFormat(IrProgram& program, IrBlock& block, IrInstructionList::iterator position, IrValue* query, IrValue* repaired,
+                                    const NanFormat& format, std::vector<IrValue*>& predicates, std::vector<IrValue*>& repairChain,
+                                    std::vector<IrValue*>& extra) {
+    predicates.clear();
+    repairChain.clear();
     for (unsigned step = 0u; step < 64u && repaired != nullptr && repaired->Opcode() == IrOpcode::SelectU32 && repaired->ArgumentCount() == 3u && repaired->Flags<std::uint64_t>() == 0u; ++step) {
         repairChain.push_back(repaired);
         IrValue* predicate = repaired->Argument(0)->Resolve();
         IrValue* source = NanSource(predicate, format);
         if (source != nullptr && source == NanBitsOf(repaired->Argument(2), format) && AlwaysNanBits(repaired->Argument(1), format)) {
             IrValue* result = predicate;
-            std::vector<IrValue*> extra;
+            extra.clear();
             for (IrValue* condition : predicates) {
                 condition = condition->Resolve();
                 if (EquivalentPredicate(result, condition, format)) continue;
@@ -478,10 +478,16 @@ IrValue* LiftNanPredicateForFormat(IrProgram& program, IrBlock& block, IrInstruc
     return nullptr;
 }
 
-IrValue* LiftNanPredicate(IrProgram& program, IrBlock& block, IrInstructionList::iterator position, IrValue* query) {
-    if (NanSource(query, F32NanFormat) != nullptr) return LiftNanPredicateForFormat(program, block, position, query, F32NanFormat);
+IrValue* LiftNanPredicate(IrProgram& program, IrBlock& block, IrInstructionList::iterator position, IrValue* query,
+                          std::vector<IrValue*>& predicates, std::vector<IrValue*>& repairChain, std::vector<IrValue*>& extra) {
+    if (IrValue* repaired32 = NanSource(query, F32NanFormat)) {
+        return LiftNanPredicateForFormat(program, block, position, query, repaired32, F32NanFormat, predicates, repairChain, extra);
+    }
     if (IrValue* product = NormalProductNanPredicate16(query)) return product;
-    return LiftNanPredicateForFormat(program, block, position, query, F16NanFormat);
+    if (IrValue* repaired16 = NanSource(query, F16NanFormat)) {
+        return LiftNanPredicateForFormat(program, block, position, query, repaired16, F16NanFormat, predicates, repairChain, extra);
+    }
+    return nullptr;
 }
 
 IrValue* NormalProductNanPredicate(IrValue* query) {
@@ -504,51 +510,57 @@ IrValue* NormalProductNanPredicate(IrValue* query) {
     return nullptr;
 }
 
-struct Operand {
-    const IrValue* value;
-    IrType type;
-    std::uint64_t immediate;
-
-    bool operator==(const Operand& other) const = default;
-};
-
-Operand OperandOf(const IrValue* resolved) {
-    if (resolved->Parent() == nullptr && resolved->HasImmediate()) return {nullptr, resolved->Type(), resolved->ImmediateU64()};
-    return {resolved, resolved->Type(), 0u};
-}
+constexpr std::uint32_t DenseIdLimit = 8192u;
+constexpr std::uint32_t None = static_cast<std::uint32_t>(-1);
 
 struct ValueKey {
     IrOpcode opcode;
     IrType type;
+    std::uint8_t immMask;
+    std::uint8_t operandCount;
     std::uint64_t flags;
-    std::uint64_t memoryEpoch = 0;
-    std::array<const IrValue*, 4> operands{};
-    std::size_t operandCount = 0;
+    std::uint64_t memoryEpoch;
+    std::array<std::uint64_t, 4> opData;
+    std::array<std::uint32_t, 4> opTypes;
 
-    bool operator==(const ValueKey& other) const {
-        if (opcode != other.opcode || type != other.type || flags != other.flags || memoryEpoch != other.memoryEpoch || operandCount != other.operandCount) return false;
+    bool operator==(const ValueKey& other) const noexcept {
+        if (opcode != other.opcode || type != other.type || immMask != other.immMask || operandCount != other.operandCount ||
+            flags != other.flags || memoryEpoch != other.memoryEpoch) {
+            return false;
+        }
         for (std::size_t index = 0; index < operandCount; ++index) {
-            if (operands[index] != other.operands[index] && OperandOf(operands[index]) != OperandOf(other.operands[index])) return false;
+            if (opData[index] != other.opData[index] || opTypes[index] != other.opTypes[index]) return false;
         }
         return true;
     }
 };
 
-struct ValueKeyHash {
-    std::size_t operator()(const ValueKey& key) const {
-        std::size_t hash = static_cast<std::size_t>(key.opcode) * 0x9e3779b97f4a7c15ull ^ static_cast<std::size_t>(key.type) ^ std::hash<std::uint64_t>{}(key.flags) * 31u ^ std::hash<std::uint64_t>{}(key.memoryEpoch) * 131u;
-        for (const auto* argument : std::span(key.operands).first(key.operandCount)) {
-            const auto operand = OperandOf(argument);
-            hash = hash * 1099511628211ull ^ std::hash<const void*>{}(operand.value) ^ std::hash<std::uint64_t>{}(operand.immediate) * 7u ^ static_cast<std::size_t>(operand.type);
-        }
-        return hash;
+std::uint64_t MixHash(std::uint64_t h, std::uint64_t x) noexcept {
+    h ^= x;
+    h *= 1099511628211ull;
+    return h;
+}
+
+std::size_t HashValueKey(const ValueKey& key) noexcept {
+    std::uint64_t hash = 14695981039346656037ull;
+    hash = MixHash(hash, (static_cast<std::uint64_t>(key.opcode) << 32u) | static_cast<std::uint32_t>(key.type));
+    hash = MixHash(hash, key.flags);
+    hash = MixHash(hash, key.memoryEpoch);
+    hash = MixHash(hash, (static_cast<std::uint64_t>(key.immMask) << 8u) | key.operandCount);
+    for (std::size_t index = 0; index < key.operandCount; ++index) {
+        hash = MixHash(hash, key.opData[index]);
+        hash = MixHash(hash, key.opTypes[index]);
     }
-};
+    hash ^= hash >> 33u;
+    hash *= 0xff51afd7ed558ccdull;
+    hash ^= hash >> 33u;
+    return static_cast<std::size_t>(hash);
+}
 
 class AvailableValues {
 public:
     [[nodiscard]] std::pair<IrValue*, bool> TryEmplace(const ValueKey& key, IrValue* value) {
-        const std::size_t hash = ValueKeyHash{}(key);
+        const std::size_t hash = HashValueKey(key);
         if (!slots.empty()) {
             for (std::size_t slot = hash & mask;; slot = (slot + 1u) & mask) {
                 const std::uint32_t at = slots[slot];
@@ -558,20 +570,18 @@ public:
             }
         }
         if ((entries.size() + 1u) * 2u > slots.size()) Grow();
-        entries.push_back(Entry{key, value, hash});
+        entries.push_back(Entry{key, value, hash, 0u});
         Place(entries.size() - 1u);
         return {value, true};
     }
 
-    [[nodiscard]] std::size_t Size() const {
+    [[nodiscard]] std::size_t Size() const noexcept {
         return entries.size();
     }
 
-    void Truncate(std::size_t size) {
+    void Truncate(std::size_t size) noexcept {
         while (entries.size() > size) {
-            std::size_t slot = entries.back().hash & mask;
-            while (slots[slot] != entries.size()) slot = (slot + 1u) & mask;
-            slots[slot] = 0u;
+            slots[entries.back().slot] = 0u;
             entries.pop_back();
         }
     }
@@ -581,16 +591,20 @@ private:
         ValueKey key;
         IrValue* value;
         std::size_t hash;
+        std::uint32_t slot;
     };
 
-    void Place(std::size_t index) {
+    void Place(std::size_t index) noexcept {
         std::size_t slot = entries[index].hash & mask;
         while (slots[slot] != 0u) slot = (slot + 1u) & mask;
         slots[slot] = static_cast<std::uint32_t>(index + 1u);
+        entries[index].slot = static_cast<std::uint32_t>(slot);
     }
 
     void Grow() {
-        slots.assign(std::max<std::size_t>(64u, slots.size() * 2u), 0u);
+        const std::size_t nextSlots = std::max<std::size_t>(256u, slots.size() * 2u);
+        if (entries.capacity() < nextSlots / 2u) entries.reserve(nextSlots / 2u);
+        slots.assign(nextSlots, 0u);
         mask = slots.size() - 1u;
         for (std::size_t index = 0; index < entries.size(); ++index) Place(index);
     }
@@ -600,191 +614,419 @@ private:
     std::size_t mask = 0;
 };
 
-std::vector<IrBlock*> ReversePostOrder(IrBlock& entry) {
-    std::vector<IrBlock*> order;
-    std::unordered_map<const IrBlock*, bool> visited;
-    std::vector<std::pair<IrBlock*, std::size_t>> stack{{&entry, 0u}};
-    visited[&entry] = true;
-    while (!stack.empty()) {
-        auto& [block, next] = stack.back();
-        if (next < block->Successors().size()) {
-            IrBlock* successor = block->Successors()[next++];
-            if (visited.try_emplace(successor, true).second) stack.emplace_back(successor, 0u);
-            continue;
-        }
-        order.push_back(block);
-        stack.pop_back();
-    }
-    return {order.rbegin(), order.rend()};
-}
+struct BlockNode {
+    IrBlock* block = nullptr;
+    std::uint32_t dominator = None;
+    std::uint32_t predBegin = 0;
+    std::uint32_t predEnd = 0;
+    std::uint64_t firstClobber = 0;
+    std::uint64_t lastClobber = 0;
+    std::uint64_t entryEpoch = 0;
+    std::uint32_t childHead = None;
+    std::uint32_t childNext = None;
+};
 
-std::vector<std::vector<IrBlock*>> DominatorChildren(const std::vector<IrBlock*>& order, std::unordered_map<const IrBlock*, std::size_t>& index) {
-    for (std::size_t position = 0; position < order.size(); ++position) index[order[position]] = position;
-    constexpr std::size_t none = static_cast<std::size_t>(-1);
-    std::vector<std::size_t> dominator(order.size(), none);
-    dominator[0] = 0;
-    const auto intersect = [&](std::size_t left, std::size_t right) {
-        while (left != right) {
-            while (left > right) left = dominator[left];
-            while (right > left) right = dominator[right];
-        }
-        return left;
-    };
-    for (bool changed = true; changed;) {
-        changed = false;
-        for (std::size_t position = 1; position < order.size(); ++position) {
-            std::size_t candidate = none;
-            for (const IrBlock* predecessor : order[position]->Predecessors()) {
-                const auto found = index.find(predecessor);
-                if (found == index.end() || dominator[found->second] == none) continue;
-                candidate = candidate == none ? found->second : intersect(candidate, found->second);
+class ReplacementMap {
+public:
+    void Emplace(const IrValue* key, IrValue* value) {
+        if ((count + 1u) * 2u > slots.size()) Grow();
+        for (std::size_t idx = HashPtr(key) & mask;; idx = (idx + 1u) & mask) {
+            if (slots[idx].key == nullptr) {
+                slots[idx] = Slot{key, value};
+                ++count;
+                return;
             }
-            if (candidate != dominator[position]) {
-                dominator[position] = candidate;
-                changed = true;
-            }
+            if (slots[idx].key == key) return;
         }
     }
-    std::vector<std::vector<IrBlock*>> children(order.size());
-    for (std::size_t position = 1; position < order.size(); ++position) children[dominator[position]].push_back(order[position]);
-    return children;
-}
+
+    [[nodiscard]] IrValue* Find(const IrValue* key) const noexcept {
+        if (slots.empty()) return nullptr;
+        for (std::size_t idx = HashPtr(key) & mask;; idx = (idx + 1u) & mask) {
+            const Slot& slot = slots[idx];
+            if (slot.key == nullptr) return nullptr;
+            if (slot.key == key) return slot.val;
+        }
+    }
+
+private:
+    struct Slot {
+        const IrValue* key = nullptr;
+        IrValue* val = nullptr;
+    };
+
+    static std::size_t HashPtr(const IrValue* key) noexcept {
+        std::uintptr_t v = reinterpret_cast<std::uintptr_t>(key);
+        v ^= v >> 33u;
+        v *= 0xff51afd7ed558ccdull;
+        return static_cast<std::size_t>(v ^ (v >> 33u));
+    }
+
+    void Grow() {
+        const std::size_t next = std::max<std::size_t>(64u, slots.size() * 2u);
+        std::vector<Slot> old = std::move(slots);
+        slots.assign(next, Slot{});
+        mask = next - 1u;
+        for (const auto& s : old) {
+            if (s.key == nullptr) continue;
+            std::size_t idx = HashPtr(s.key) & mask;
+            while (slots[idx].key != nullptr) idx = (idx + 1u) & mask;
+            slots[idx] = s;
+        }
+    }
+
+    std::vector<Slot> slots;
+    std::size_t mask = 0;
+    std::size_t count = 0;
+};
 
 }
 
 RedundantValueEliminationStats RedundantValueEliminator::Eliminate(IrProgram& program) const {
     RedundantValueEliminationStats stats;
-    if (program.BlockOrder().empty()) return stats;
-    std::unordered_map<const IrValue*, IrValue*> replacements;
+    const auto& blockOrder = program.BlockOrder();
+    if (blockOrder.empty()) return stats;
+
+    ReplacementMap replacements;
+    bool hasMetadataRefs = !program.Metadata().dynamicReads.empty();
+    if (!hasMetadataRefs) {
+        for (const auto& info : program.Metadata().blockInfo) {
+            if (info.condition != nullptr || info.indirectTarget != nullptr) {
+                hasMetadataRefs = true;
+                break;
+            }
+        }
+    }
+    if (!hasMetadataRefs) {
+        for (const auto& descriptor : program.Resources().descriptorSources) {
+            for (const auto* dword : descriptor.dwords) {
+                if (dword != nullptr) {
+                    hasMetadataRefs = true;
+                    break;
+                }
+            }
+            if (hasMetadataRefs) break;
+        }
+    }
+
     std::vector<std::pair<IrValue*, IrValue*>> lifted;
+    std::vector<IrValue*> nanPredicates;
+    std::vector<IrValue*> nanRepairChain;
+    std::vector<IrValue*> nanExtra;
+    bool hasReadConst = false;
+    bool hasRecomputable = false;
     for (const auto& block : program.Blocks()) {
         auto& instructions = block->Instructions();
         for (auto it = instructions.begin(); it != instructions.end(); ++it) {
             IrValue* inst = *it;
             if (!inst->HasUses()) continue;
-            if (IrValue* predicate = LiftNanPredicate(program, *block, it, inst)) {
+            const auto op = inst->Opcode();
+            if (op == IrOpcode::ReadConst) hasReadConst = true;
+            if (Recomputable(op) && !inst->HasImmediate()) hasRecomputable = true;
+            if (op != IrOpcode::UGreaterThan32 && !(op == IrOpcode::Identity && inst->Resolve()->Opcode() == IrOpcode::UGreaterThan32)) continue;
+            if (IrValue* predicate = LiftNanPredicate(program, *block, it, inst, nanPredicates, nanRepairChain, nanExtra)) {
                 lifted.emplace_back(inst, predicate);
             }
         }
     }
-    const auto resolveReplacement = [&](IrValue* inst, IrValue* target) {
-        target = target->Resolve();
-        std::unordered_set<const IrValue*> seen;
-        while (target != inst && seen.insert(target).second) {
-            const auto found = replacements.find(target);
-            if (found == replacements.end()) break;
-            target = found->second->Resolve();
+    if (!lifted.empty()) {
+        const auto resolveReplacement = [&](IrValue* inst, IrValue* target) {
+            target = target->Resolve();
+            std::array<const IrValue*, 8> smallSeen{};
+            std::size_t smallCount = 0u;
+            std::unordered_set<const IrValue*> seen;
+            while (target != inst) {
+                bool isNew = true;
+                if (seen.empty()) {
+                    for (std::size_t i = 0; i < smallCount; ++i) {
+                        if (smallSeen[i] == target) {
+                            isNew = false;
+                            break;
+                        }
+                    }
+                    if (isNew) {
+                        if (smallCount < smallSeen.size()) {
+                            smallSeen[smallCount++] = target;
+                        } else {
+                            seen.insert(smallSeen.begin(), smallSeen.end());
+                            seen.insert(target);
+                        }
+                    }
+                } else {
+                    isNew = seen.insert(target).second;
+                }
+                if (!isNew) break;
+                IrValue* next = replacements.Find(target);
+                if (next == nullptr) break;
+                target = next->Resolve();
+            }
+            return target;
+        };
+        const bool trackLiftReplacements = hasMetadataRefs || lifted.size() > 1u;
+        for (const auto& [inst, predicate] : lifted) {
+            IrValue* target = resolveReplacement(inst, predicate);
+            inst->ReplaceAllUsesWith(target);
+            if (trackLiftReplacements) replacements.Emplace(inst, target);
+            ++stats.replacedValues;
         }
-        return target;
-    };
-    for (const auto& [inst, predicate] : lifted) {
-        IrValue* target = resolveReplacement(inst, predicate);
-        inst->ReplaceAllUsesWith(target);
-        replacements.emplace(inst, target);
-        ++stats.replacedValues;
     }
 
-    const auto order = ReversePostOrder(*program.BlockOrder().front());
-    std::unordered_map<const IrBlock*, std::size_t> index;
-    const auto children = DominatorChildren(order, index);
-    for (const auto* block : program.BlockOrder()) {
-        if (!index.contains(block)) throw std::runtime_error("redundant value elimination: block " + std::to_string(block->Id()) + " is unreachable from the entry block");
-    }
-    std::uint64_t nextClobberEpoch = order.size() + 2u;
-    std::vector<std::uint64_t> firstClobber(order.size(), 0u);
-    std::vector<std::uint64_t> lastClobber(order.size(), 0u);
-    bool hasClobber = false;
-    for (std::size_t position = 0; position < order.size(); ++position) {
-        firstClobber[position] = nextClobberEpoch;
-        for (const auto* inst : order[position]->Instructions()) {
-            if (ClobbersReadConst(inst->Opcode())) {
-                lastClobber[position] = nextClobberEpoch++;
-                hasClobber = true;
-            }
+    std::uint32_t maxBlockId = 0u;
+    bool hasDenseBlock = false;
+    for (const IrBlock* block : blockOrder) {
+        const auto bid = block->Id();
+        if (bid < DenseIdLimit) {
+            hasDenseBlock = true;
+            if (bid > maxBlockId) maxBlockId = bid;
         }
     }
-    std::vector<std::uint64_t> entryEpoch(order.size(), hasClobber ? 0u : 1u);
-    const auto exitEpoch = [&](std::size_t position) -> std::uint64_t {
-        if (entryEpoch[position] == 0u) return 0u;
-        return lastClobber[position] != 0u ? lastClobber[position] : entryEpoch[position];
-    };
-    for (bool changed = hasClobber; changed;) {
-        changed = false;
-        for (std::size_t position = 0; position < order.size(); ++position) {
-            std::uint64_t candidate = position == 0u ? 1u : 0u;
-            for (const IrBlock* predecessor : order[position]->Predecessors()) {
-                const auto found = index.find(predecessor);
-                if (found == index.end()) continue;
-                const auto incoming = exitEpoch(found->second);
-                if (incoming == 0u) continue;
-                if (candidate == 0u) {
-                    candidate = incoming;
-                } else if (candidate != incoming) {
-                    candidate = position + 2u;
-                }
+    const std::size_t initialCap = hasDenseBlock ? static_cast<std::size_t>(maxBlockId) + 1u : 0u;
+    std::vector<IrBlock*> postOrder;
+    postOrder.reserve(std::max<std::size_t>(blockOrder.size(), 16u));
+    std::vector<const IrBlock*> visitedDense(initialCap, nullptr);
+    std::unordered_set<const IrBlock*> visitedOverflow;
+    const auto markVisited = [&](const IrBlock* b) -> bool {
+        const auto bid = b->Id();
+        if (bid < DenseIdLimit) {
+            if (bid >= visitedDense.size()) visitedDense.resize(static_cast<std::size_t>(bid) + 1u, nullptr);
+            if (visitedDense[bid] == nullptr) {
+                visitedDense[bid] = b;
+                return true;
             }
-            if (candidate != entryEpoch[position]) {
-                entryEpoch[position] = candidate;
+            if (visitedDense[bid] == b) return false;
+        }
+        return visitedOverflow.insert(b).second;
+    };
+    std::vector<std::pair<IrBlock*, std::size_t>> dfsStack;
+    dfsStack.reserve(std::max<std::size_t>(blockOrder.size(), 16u));
+    IrBlock* entry = blockOrder.front();
+    dfsStack.emplace_back(entry, 0u);
+    markVisited(entry);
+    while (!dfsStack.empty()) {
+        auto& [block, next] = dfsStack.back();
+        const auto& succs = block->Successors();
+        if (next < succs.size()) {
+            IrBlock* successor = succs[next++];
+            if (markVisited(successor)) dfsStack.emplace_back(successor, 0u);
+            continue;
+        }
+        postOrder.push_back(block);
+        dfsStack.pop_back();
+    }
+
+    const std::size_t n = postOrder.size();
+    std::vector<BlockNode> nodes(n);
+    std::uint32_t maxReachableId = 0u;
+    bool anyDense = false;
+    for (std::size_t pos = 0; pos < n; ++pos) {
+        IrBlock* b = postOrder[n - 1u - pos];
+        nodes[pos].block = b;
+        const auto bid = b->Id();
+        if (bid < DenseIdLimit) {
+            anyDense = true;
+            if (bid > maxReachableId) maxReachableId = bid;
+        }
+    }
+    std::vector<const IrBlock*> indexBlocks(anyDense ? static_cast<std::size_t>(maxReachableId) + 1u : 0u, nullptr);
+    std::vector<std::uint32_t> indexDense(indexBlocks.size(), None);
+    std::unordered_map<const IrBlock*, std::uint32_t> indexOverflow;
+    for (std::size_t pos = 0; pos < n; ++pos) {
+        const IrBlock* b = nodes[pos].block;
+        const auto bid = b->Id();
+        if (bid < indexBlocks.size() && indexBlocks[bid] == nullptr) {
+            indexBlocks[bid] = b;
+            indexDense[bid] = static_cast<std::uint32_t>(pos);
+        } else {
+            indexOverflow.emplace(b, static_cast<std::uint32_t>(pos));
+        }
+    }
+    const auto indexOf = [&](const IrBlock* b) -> std::uint32_t {
+        const auto bid = b->Id();
+        if (bid < indexBlocks.size() && indexBlocks[bid] == b) return indexDense[bid];
+        const auto found = indexOverflow.find(b);
+        return found != indexOverflow.end() ? found->second : None;
+    };
+    for (const auto* block : blockOrder) {
+        if (indexOf(block) == None) {
+            throw std::runtime_error("redundant value elimination: block " + std::to_string(block->Id()) + " is unreachable from the entry block");
+        }
+    }
+
+    std::size_t totalPreds = 0;
+    for (std::size_t pos = 0; pos < n; ++pos) totalPreds += nodes[pos].block->Predecessors().size();
+    std::vector<std::uint32_t> preds;
+    preds.reserve(totalPreds);
+    for (std::size_t pos = 0; pos < n; ++pos) {
+        nodes[pos].predBegin = static_cast<std::uint32_t>(preds.size());
+        for (const IrBlock* predecessor : nodes[pos].block->Predecessors()) {
+            const std::uint32_t idx = indexOf(predecessor);
+            if (idx != None) preds.push_back(idx);
+        }
+        nodes[pos].predEnd = static_cast<std::uint32_t>(preds.size());
+    }
+
+    nodes[0].dominator = 0u;
+    const auto intersect = [&](std::uint32_t left, std::uint32_t right) {
+        while (left != right) {
+            while (left > right) left = nodes[left].dominator;
+            while (right > left) right = nodes[right].dominator;
+        }
+        return left;
+    };
+    for (bool changed = true; changed;) {
+        changed = false;
+        for (std::size_t position = 1; position < n; ++position) {
+            std::uint32_t candidate = None;
+            const std::uint32_t end = nodes[position].predEnd;
+            for (std::uint32_t e = nodes[position].predBegin; e < end; ++e) {
+                const std::uint32_t predIdx = preds[e];
+                if (nodes[predIdx].dominator == None) continue;
+                candidate = candidate == None ? predIdx : intersect(candidate, predIdx);
+            }
+            if (candidate != nodes[position].dominator) {
+                nodes[position].dominator = candidate;
                 changed = true;
             }
         }
     }
-    AvailableValues available;
-    const auto visit = [&](std::size_t position) {
-        std::uint64_t epoch = entryEpoch[position];
-        std::uint64_t nextClobber = firstClobber[position];
-        for (auto* inst : order[position]->Instructions()) {
-            if (ClobbersReadConst(inst->Opcode())) {
-                epoch = nextClobber++;
-                continue;
+    for (std::size_t position = n; position-- > 1u;) {
+        const std::uint32_t dom = nodes[position].dominator;
+        if (dom != None) {
+            nodes[position].childNext = nodes[dom].childHead;
+            nodes[dom].childHead = static_cast<std::uint32_t>(position);
+        }
+    }
+
+    bool hasClobber = false;
+    if (!hasReadConst) {
+        for (std::size_t position = 0; position < n; ++position) nodes[position].entryEpoch = 1u;
+    } else {
+        std::uint64_t nextClobberEpoch = static_cast<std::uint64_t>(n) + 2u;
+        for (std::size_t position = 0; position < n; ++position) {
+            nodes[position].firstClobber = nextClobberEpoch;
+            for (const auto* inst : nodes[position].block->Instructions()) {
+                if (ClobbersReadConst(inst->Opcode())) {
+                    nodes[position].lastClobber = nextClobberEpoch++;
+                    hasClobber = true;
+                }
             }
-            if (!Recomputable(inst->Opcode()) || inst->HasImmediate() || !inst->HasUses()) continue;
-            if (IrValue* predicate = NormalProductNanPredicate(inst)) {
-                inst->ReplaceAllUsesWith(predicate);
-                replacements.emplace(inst, predicate);
+        }
+        if (!hasClobber) {
+            for (std::size_t position = 0; position < n; ++position) nodes[position].entryEpoch = 1u;
+        } else {
+            const auto exitEpoch = [&](std::uint32_t position) -> std::uint64_t {
+                const std::uint64_t entryEp = nodes[position].entryEpoch;
+                if (entryEp == 0u) return 0u;
+                return nodes[position].lastClobber != 0u ? nodes[position].lastClobber : entryEp;
+            };
+            for (bool changed = true; changed;) {
+                changed = false;
+                for (std::size_t position = 0; position < n; ++position) {
+                    std::uint64_t candidate = position == 0u ? 1u : 0u;
+                    const std::uint32_t end = nodes[position].predEnd;
+                    for (std::uint32_t e = nodes[position].predBegin; e < end; ++e) {
+                        const std::uint64_t incoming = exitEpoch(preds[e]);
+                        if (incoming == 0u) continue;
+                        if (candidate == 0u) {
+                            candidate = incoming;
+                        } else if (candidate != incoming) {
+                            candidate = static_cast<std::uint64_t>(position) + 2u;
+                        }
+                    }
+                    if (candidate != nodes[position].entryEpoch) {
+                        nodes[position].entryEpoch = candidate;
+                        changed = true;
+                    }
+                }
+            }
+        }
+    }
+
+    if (hasRecomputable) {
+        AvailableValues available;
+        const auto visit = [&](std::uint32_t position) {
+            std::uint64_t epoch = nodes[position].entryEpoch;
+            std::uint64_t nextClobber = nodes[position].firstClobber;
+            for (auto* inst : nodes[position].block->Instructions()) {
+                const auto op = inst->Opcode();
+                if (hasClobber && ClobbersReadConst(op)) {
+                    epoch = nextClobber++;
+                    continue;
+                }
+                if (!Recomputable(op) || inst->HasImmediate() || !inst->HasUses()) continue;
+                if (op == IrOpcode::UGreaterThan32) {
+                    if (IrValue* predicate = NormalProductNanPredicate(inst)) {
+                        inst->ReplaceAllUsesWith(predicate);
+                        if (hasMetadataRefs) replacements.Emplace(inst, predicate);
+                        ++stats.replacedValues;
+                        continue;
+                    }
+                }
+                const std::size_t argCount = inst->ArgumentCount();
+                if (argCount > 4u) continue;
+                ValueKey key{};
+                key.opcode = op;
+                key.type = inst->Type();
+                key.immMask = 0u;
+                key.operandCount = static_cast<std::uint8_t>(argCount);
+                key.flags = inst->Flags<std::uint64_t>();
+                key.memoryEpoch = op == IrOpcode::ReadConst ? epoch : 0u;
+                for (std::size_t index = 0; index < argCount; ++index) {
+                    const IrValue* resolved = inst->Argument(index)->Resolve();
+                    key.opTypes[index] = static_cast<std::uint32_t>(resolved->Type());
+                    if (resolved->Parent() == nullptr && resolved->HasImmediate()) {
+                        key.immMask |= static_cast<std::uint8_t>(1u << index);
+                        key.opData[index] = resolved->ImmediateU64();
+                    } else {
+                        key.opData[index] = reinterpret_cast<std::uintptr_t>(resolved);
+                    }
+                }
+                const auto [existing, inserted] = available.TryEmplace(key, inst);
+                if (inserted) continue;
+                inst->ReplaceAllUsesWith(existing);
+                if (hasMetadataRefs) replacements.Emplace(inst, existing);
                 ++stats.replacedValues;
+            }
+        };
+
+        std::vector<std::pair<std::uint32_t, std::uint32_t>> stack;
+        stack.reserve(n);
+        std::vector<std::size_t> scopes;
+        scopes.reserve(n);
+        scopes.push_back(available.Size());
+        visit(0u);
+        stack.emplace_back(0u, nodes[0].childHead);
+        while (!stack.empty()) {
+            auto& [position, nextChild] = stack.back();
+            if (nextChild != None) {
+                const std::uint32_t child = nextChild;
+                nextChild = nodes[child].childNext;
+                scopes.push_back(available.Size());
+                visit(child);
+                stack.emplace_back(child, nodes[child].childHead);
                 continue;
             }
-            ValueKey key{inst->Opcode(), inst->Type(), inst->Flags<std::uint64_t>(), inst->Opcode() == IrOpcode::ReadConst ? epoch : 0u};
-            key.operandCount = inst->ArgumentCount();
-            if (key.operandCount > key.operands.size()) continue;
-            for (std::size_t index = 0; index < key.operandCount; ++index) key.operands[index] = inst->Argument(index)->Resolve();
-            const auto [existing, inserted] = available.TryEmplace(key, inst);
-            if (inserted) continue;
-            inst->ReplaceAllUsesWith(existing);
-            replacements.emplace(inst, existing);
-            ++stats.replacedValues;
+            available.Truncate(scopes.back());
+            scopes.pop_back();
+            stack.pop_back();
         }
-    };
-    std::vector<std::pair<std::size_t, std::size_t>> stack{{0u, 0u}};
-    std::vector<std::size_t> scopes{available.Size()};
-    visit(0u);
-    while (!stack.empty()) {
-        auto& [position, next] = stack.back();
-        if (next < children[position].size()) {
-            const auto child = index.at(children[position][next++]);
-            scopes.push_back(available.Size());
-            visit(child);
-            stack.emplace_back(child, 0u);
-            continue;
-        }
-        available.Truncate(scopes.back());
-        scopes.pop_back();
-        stack.pop_back();
     }
-    const auto replaced = [&](IrValue*& value) {
-        if (value == nullptr) return;
-        for (auto found = replacements.find(value->Resolve()); found != replacements.end(); found = replacements.find(value->Resolve())) {
-            value = found->second;
+
+    if (hasMetadataRefs && stats.replacedValues != 0u) {
+        const auto replaced = [&](IrValue*& value) {
+            if (value == nullptr) return;
+            for (IrValue* next = replacements.Find(value->Resolve()); next != nullptr; next = replacements.Find(value->Resolve())) {
+                value = next;
+            }
+        };
+        for (auto& info : program.Metadata().blockInfo) {
+            replaced(info.condition);
+            replaced(info.indirectTarget);
         }
-    };
-    for (auto& info : program.Metadata().blockInfo) {
-        replaced(info.condition);
-        replaced(info.indirectTarget);
-    }
-    for (auto*& read : program.Metadata().dynamicReads) replaced(read);
-    for (auto& descriptor : program.Resources().descriptorSources) {
-        for (auto*& dword : descriptor.dwords) replaced(dword);
+        for (auto*& read : program.Metadata().dynamicReads) replaced(read);
+        for (auto& descriptor : program.Resources().descriptorSources) {
+            for (auto*& dword : descriptor.dwords) replaced(dword);
+        }
     }
     return stats;
 }
