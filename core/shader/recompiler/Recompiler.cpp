@@ -184,7 +184,8 @@ void ValidateRequestInputs(const RecompileRequest& request) {
 std::uint32_t DeviceMemoryLdsBytes(const RecompileRequest& request, std::uint32_t reservedWorkgroupBytes = 0u) {
     if (!request.context.compute.has_value()) return 0u;
     const auto bytes = static_cast<std::uint64_t>(request.context.compute->ldsSizeDwords) * 4u;
-    return bytes + 4u + reservedWorkgroupBytes > request.target.maxWorkgroupSharedMemoryBytes ? static_cast<std::uint32_t>(bytes) : 0u;
+    const auto lockBytes = request.target.sharedInt64Atomics && request.context.compute->ldsSizeDwords >= 2u ? 0u : 4u;
+    return bytes + lockBytes + reservedWorkgroupBytes > request.target.maxWorkgroupSharedMemoryBytes ? static_cast<std::uint32_t>(bytes) : 0u;
 }
 
 std::uint32_t NarrowReadFirstLaneExchangeBytes(const RecompileRequest& request, const ShaderWorkgroupInputInfo& workgroup, bool computeDerivatives) {
@@ -986,6 +987,7 @@ CompiledVariant emitVariant(const RecompileRequest& request, IrProgram& program)
     targetOptions.bindlessImages = BindlessLowering(request);
     targetOptions.twoLaneSpanReadInline = request.target.twoLaneSpanReadInline;
     targetOptions.allowBdaLookupUnroll = request.target.allowBdaLookupUnroll;
+    targetOptions.sharedInt64Atomics = request.target.sharedInt64Atomics;
 
     constexpr SpirvEmitter spirvEmitter;
     CompiledShaderArtifact result;

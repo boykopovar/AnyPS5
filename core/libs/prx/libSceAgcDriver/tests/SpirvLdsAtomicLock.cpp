@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <exception>
 #include <map>
+#include <set>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -52,26 +53,28 @@ void Require(bool condition, const std::string& message) {
     if (!condition) throw std::runtime_error(message);
 }
 
-std::vector<std::uint32_t> RecompileProgram(std::span<const std::uint32_t> code, bool ldsLockFences) {
-    const std::array<std::uint32_t, 7> capabilities{spv::CapabilityShader, spv::CapabilityGroupNonUniform, spv::CapabilityGroupNonUniformBallot, spv::CapabilityGroupNonUniformShuffle, spv::CapabilityInt64, spv::CapabilityPhysicalStorageBufferAddresses, spv::CapabilityStorageBuffer8BitAccess};
+std::vector<std::uint32_t> RecompileProgram(std::span<const std::uint32_t> code, bool ldsLockFences, bool sharedInt64Atomics = false, std::uint32_t waveSize = 32u, std::uint32_t subgroupSize = 32u, bool spannedWaves = false) {
+    const std::array<std::uint32_t, 9> capabilities{spv::CapabilityShader, spv::CapabilityGroupNonUniform, spv::CapabilityGroupNonUniformBallot, spv::CapabilityGroupNonUniformShuffle, spv::CapabilityInt64, spv::CapabilityPhysicalStorageBufferAddresses, spv::CapabilityStorageBuffer8BitAccess, spv::CapabilityInt64Atomics, spv::CapabilityWorkgroupMemoryExplicitLayoutKHR};
     const std::array<std::uint32_t, 4> userData{};
-    const std::array<std::string_view, 2> extensions{"SPV_KHR_physical_storage_buffer", "SPV_KHR_8bit_storage"};
+    const std::array<std::string_view, 3> extensions{"SPV_KHR_physical_storage_buffer", "SPV_KHR_8bit_storage", "SPV_KHR_workgroup_memory_explicit_layout"};
     RecompileRequest request{};
     request.shader = {ShaderStage::Compute, 0x20000u, code, 0, {}};
-    request.context.waveSize = 32;
+    request.context.waveSize = waveSize;
     request.context.userDataBaseRegister = 0;
     request.context.userData = userData;
     request.context.compute = ShaderComputeStageInfo{{64u, 1u, 1u}, 4u, {false, false, false}, false, 1u};
     request.target.vulkanVersion = 0x00403000u;
     request.target.spirvVersion = 0x00010600u;
-    request.target.subgroupSize = 32;
+    request.target.subgroupSize = subgroupSize;
     request.target.bdaAbiVersion = 1;
-    request.target.supportedCapabilities = capabilities;
-    request.target.supportedExtensions = extensions;
+    request.target.supportedCapabilities = std::span(capabilities).first(sharedInt64Atomics ? 9u : 7u);
+    request.target.supportedExtensions = std::span(extensions).first(sharedInt64Atomics ? 3u : 2u);
     request.target.maxWorkgroupSize = {1024u, 1024u, 64u};
     request.target.maxWorkgroupInvocations = 1024;
     request.target.maxWorkgroupSharedMemoryBytes = 49152;
     request.target.ldsLockFences = ldsLockFences;
+    request.target.spannedWaves = spannedWaves;
+    request.target.sharedInt64Atomics = sharedInt64Atomics;
     request.layout = {0, 0, 0, 128};
     request.useCache = false;
     auto result = Recompile(request);
@@ -245,6 +248,74 @@ void Check32BitOnlyIsUnchanged() {
     Require(inc.elects == 0 && inc.releases == 0, "a program with only ds_inc_u32 got a workgroup lock: elect " + std::to_string(inc.elects) + ", lock release " + std::to_string(inc.releases));
 }
 
+void VerifyExplicitLayout(std::span<const std::uint32_t> words, const std::string& label) {
+    bool hasExplicitCap = false;
+    bool hasInt64AtomicCap = false;
+    bool hasExplicitExt = false;
+    std::set<std::uint32_t> blocks;
+    std::set<std::uint32_t> aliased;
+    std::map<std::uint32_t, std::uint32_t> pointerPointee;
+    std::map<std::uint32_t, std::uint32_t> intWidths;
+    std::set<std::uint32_t> casWidths;
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> workgroupVars;
+    std::uint32_t faultFunction = 0u;
+    bool inFaultFunction = false;
+    for (std::size_t cursor = 5; cursor < words.size();) {
+        const auto count = words[cursor] >> spv::WordCountShift;
+        const auto op = static_cast<spv::Op>(words[cursor] & spv::OpCodeMask);
+        Require(count != 0 && cursor + count <= words.size(), "truncated SPIR-V instruction");
+        if (op == spv::OpName && count >= 3u && std::string_view(reinterpret_cast<const char*>(words.data() + cursor + 2u)) == "record_bda_fault") faultFunction = words[cursor + 1u];
+        if (op == spv::OpFunction && count >= 3u) inFaultFunction = words[cursor + 2u] == faultFunction;
+        if (op == spv::OpCapability && count >= 2u) {
+            if (words[cursor + 1u] == spv::CapabilityWorkgroupMemoryExplicitLayoutKHR) hasExplicitCap = true;
+            if (words[cursor + 1u] == spv::CapabilityInt64Atomics) hasInt64AtomicCap = true;
+        }
+        if (op == spv::OpExtension && count >= 2u) {
+            if (std::string_view(reinterpret_cast<const char*>(words.data() + cursor + 1u)) == "SPV_KHR_workgroup_memory_explicit_layout") hasExplicitExt = true;
+        }
+        if (op == spv::OpDecorate && count >= 3u) {
+            if (words[cursor + 2u] == spv::DecorationBlock) blocks.insert(words[cursor + 1u]);
+            if (words[cursor + 2u] == spv::DecorationAliased) aliased.insert(words[cursor + 1u]);
+        }
+        if (op == spv::OpTypePointer && count >= 4u) pointerPointee[words[cursor + 1u]] = words[cursor + 3u];
+        if (op == spv::OpTypeInt && count >= 4u) intWidths[words[cursor + 1u]] = words[cursor + 2u];
+        if (op == spv::OpVariable && count >= 4u && words[cursor + 3u] == spv::StorageClassWorkgroup) workgroupVars.emplace_back(words[cursor + 2u], words[cursor + 1u]);
+        if (!inFaultFunction && op == spv::OpAtomicCompareExchange && count >= 2u) casWidths.insert(intWidths.at(words[cursor + 1u]));
+        cursor += count;
+    }
+    Require(hasExplicitCap && hasExplicitExt && hasInt64AtomicCap, label + ": missing explicit layout or int64 atomic capability/extension");
+    Require(casWidths.contains(64u) && !casWidths.contains(32u), label + ": expected 64-bit compare-exchange without 32-bit lock compare-exchange");
+    Require(workgroupVars.size() >= 2u, label + ": expected aliased LDS workgroup variables");
+    for (const auto& [varId, ptrType] : workgroupVars) {
+        Require(blocks.contains(pointerPointee.at(ptrType)), label + ": workgroup variable does not point to a Block struct");
+        Require(aliased.contains(varId), label + ": workgroup variable is missing Aliased decoration");
+    }
+}
+
+void CheckNativeSharedInt64() {
+    auto makeCode = [](std::initializer_list<std::uint32_t> body) {
+        std::vector<std::uint32_t> code{0x7e020280u, 0x7e0402c1u, 0x7e060280u, 0x7e080281u};
+        code.insert(code.end(), body);
+        code.insert(code.end(), {0xbf8cc07fu, 0xbf810000u});
+        return code;
+    };
+    const auto only64Words = RecompileProgram(makeCode({DsAddU64, DsOperands}), false, true);
+    VerifyExplicitLayout(only64Words, "native 64-bit LDS only");
+    const auto only64 = Scan(only64Words);
+    Require(only64.elects == 0 && only64.releases == 0 && only64.storeReleases == 0, "native 64-bit LDS emitted lock instructions");
+
+    const auto mixedWords = RecompileProgram(makeCode({DsAddU64, DsOperands, DsAddU32Hi, DsOperand32}), false, true);
+    VerifyExplicitLayout(mixedWords, "native 64-bit + 32-bit LDS");
+    const auto mixed = Scan(mixedWords);
+    Require(mixed.elects == 0 && mixed.releases == 0 && mixed.storeReleases == 0 && mixed.adds == 1, "native mixed-width LDS emitted lock instructions");
+
+    const auto spannedWords = RecompileProgram(makeCode({DsAddU64, DsOperands, 0xd8340000u, 0x00000100u}), false, true, 64u, 32u, true);
+    VerifyExplicitLayout(spannedWords, "native 64-bit LDS with spanned wave64");
+
+    const auto narrowWords = RecompileProgram(makeCode({DsAddU64, DsOperands, 0xd8340000u, 0x00000100u}), false, true, 32u, 8u, false);
+    VerifyExplicitLayout(narrowWords, "native 64-bit LDS with narrow subgroup");
+}
+
 }
 
 int main() {
@@ -256,6 +327,7 @@ int main() {
         CheckFlatAtomicOnlyIsUnchanged();
         Check32BitOnlyIsUnchanged();
         CheckLockFences();
+        CheckNativeSharedInt64();
     } catch (const std::exception& error) {
         std::fprintf(stderr, "SpirvLdsAtomicLock: %s\n", error.what());
         return 1;
