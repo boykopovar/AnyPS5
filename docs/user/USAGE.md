@@ -943,7 +943,7 @@ python3 tools/import_audit.py app.registry.json app.libc.prx.guest.prx.registry.
 | `partial` | Exported, but the function throws for inputs whose behaviour is unknown. |
 | `stub` | Exported, but the whole function calls `NotImplemented_nid_no_patch`: the game loads and throws when it calls it. |
 | `absent` | No built library that the loader searches exports the NID: the loader fails. |
-| `module` | The import names a title library found in `--modules` that exports the symbol or its NID. |
+| `module` | The import names a title library found in `--modules` that exports the symbol or its NID. On Windows, if only the NID matches a converted PE module, the audit also reports a name mismatch. |
 
 An import that names a library requires the literal export name. If its implementation is found only by hashing the import name, it still counts as `implemented` or `stub`, but the report lists the name mismatch, sets `symbol_mismatch` on the JSON import record and counts it in the summary, and exits with code 1. A strong import with a name mismatch is a current stop. For an import without a library, the audit tries the name and then its NID unless the registry records the exact Linux lookup.
 

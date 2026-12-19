@@ -1279,6 +1279,63 @@ class ImportAuditTests(unittest.TestCase):
         self.assertEqual(records[0]["class"], "implemented")
         self.assertTrue(records[0]["weak"])
 
+    def test_qualified_windows_guest_import_requires_the_literal_export(self):
+        work = self.work
+        name, library = "strlen", "example.prx"
+        nid = nid_names.compute_nid(name)
+        guest = library + ".guest.prx"
+        registry, report = work.root / "game.registry.json", work.root / "audit.json"
+        (work.libs / "other.prx").write_bytes(build_pe([]))
+        for symbol, owner, names, weak, mismatch in (
+                (name, library, [nid], False, True),
+                (name, library.upper(), [nid], True, True),
+                (name, library, [name, nid], False, False),
+                (nid, library, [nid], False, False),
+                (name, "", [nid], False, False)):
+            with self.subTest(symbol=symbol, owner=owner, exports=names, weak=weak):
+                (work.modules / guest).write_bytes(build_pe(sorted(names)))
+                write_registry(registry, [(symbol, owner, weak)])
+                code, _, err = work.run(registry, "--json", str(report))
+                self.assertEqual((code, err), (int(mismatch), ""))
+                data = json.loads(report.read_text())
+                record, = data["imports"]
+                self.assertEqual(record["class"], "module" if owner else "implemented")
+                self.assertEqual(record["providers"], [guest])
+                self.assertIs(record["symbol_mismatch"], mismatch)
+                self.assertEqual(data["symbol_mismatch"], int(mismatch))
+                self.assertEqual(data["stops"][0]["nid"], symbol if mismatch and not weak else None)
+
+    def test_host_libc_literal_precedes_a_guest_nid_only_export(self):
+        work = self.work
+        name, library = "strlen", "libc.prx"
+        (work.libs / library).write_bytes(build_pe([name]))
+        (work.libs / "libkernel.prx").write_bytes(build_pe([]))
+        (work.modules / "libc.prx.guest.prx").write_bytes(build_pe([nid_names.compute_nid(name)]))
+        registry, report = work.root / "game.registry.json", work.root / "audit.json"
+        write_registry(registry, [(name, library)])
+        (work.root / "game.needed.json").write_text(json.dumps(["libkernel.prx"]))
+        code, _, err = work.run(registry, "--json", str(report))
+        self.assertEqual((code, err), (0, ""))
+        record, = json.loads(report.read_text())["imports"]
+        self.assertEqual((record["providers"], record["symbol_mismatch"]), ([library], False))
+
+    def test_windows_guest_name_mismatch_requires_only_pe_providers(self):
+        work = self.work
+        nid = nid_names.compute_nid("strlen")
+        elf, pe = "example.prx.guest.prx", "example.sprx.guest.prx"
+        (work.libs / "other.prx").write_bytes(build_pe([]))
+        (work.modules / elf).write_bytes(exporting(nid))
+        (work.modules / pe).write_bytes(build_pe([nid]))
+        registry, report = work.root / "game.registry.json", work.root / "audit.json"
+        for owner, providers, mismatch in (("example.prx", [elf], False), ("example.suprx", [elf, pe], False), ("example.sprx", [pe], True)):
+            with self.subTest(owner=owner):
+                write_registry(registry, [("strlen", owner)])
+                code, _, err = work.run(registry, "--json", str(report))
+                self.assertEqual((code, err), (int(mismatch), ""))
+                record, = json.loads(report.read_text())["imports"]
+                self.assertEqual(record["providers"], providers)
+                self.assertIs(record["symbol_mismatch"], mismatch)
+
     def test_named_guest_provider_requires_matching_export(self):
         work = self.work
         library, nid = "libSceSynthetic.prx", "AAAAAAAAAAA"
@@ -3489,8 +3546,9 @@ class ImportAuditTests(unittest.TestCase):
         module = self.work.modules / "libc.prx.guest.prx"
         module.write_bytes(build_pe(["sceKernelGettimeofday#guest", "sceKernelSleep"]))
 
-        imports, exports = import_audit.read_modules([self.work.modules])
+        imports, exports, windows = import_audit.read_modules([self.work.modules])
 
+        self.assertEqual(windows, {module.name})
         self.assertEqual(imports, {module.name: ([], [])})
         self.assertEqual(exports, {
             "sceKernelGettimeofday": [module.name],
