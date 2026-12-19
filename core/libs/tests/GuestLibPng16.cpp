@@ -46,6 +46,8 @@ int errors = 0;
 int allocations = 0;
 bool failRelease = false;
 bool abandonAllocation = false;
+std::string lastError;
+void* lastErrorPtr = nullptr;
 std::array<std::uint64_t, GuestJumpWords> abandoned{};
 
 void Require(bool condition, const char* what) {
@@ -86,8 +88,10 @@ void APS5_VABI ReadBytes(png_structp png, png_bytep data, std::size_t size) {
     stream->offset += size;
 }
 
-void APS5_VABI OnError(png_structp png, png_const_charp) {
+void APS5_VABI OnError(png_structp png, png_const_charp message) {
     ++errors;
+    lastError = message ? message : "";
+    lastErrorPtr = png_get_error_ptr_nid_postfix(png);
     png_longjmp_nid_postfix(png, 7);
 }
 
@@ -310,6 +314,68 @@ void RejectedOpen() {
     Require(png_image_write_to_file_nid_postfix(Public(description), "/dev/random", 0, image.data(), 0, nullptr) == 0, "rejected open reports failure");
 }
 
+void ChunkError(Stream stream) {
+    int context = 42;
+    png_structp readPng = png_create_read_struct_nid_postfix(PNG_LIBPNG_VER_STRING, nullptr, OnError, OnWarning);
+    png_infop readInfo = png_create_info_struct_nid_postfix(readPng);
+    png_set_read_fn_nid_postfix(readPng, &stream, ReadBytes);
+    png_set_error_fn_nid_postfix(readPng, &context, OnError, OnWarning);
+    png_set_benign_errors_nid_postfix(readPng, 1);
+    png_read_info_nid_postfix(readPng, readInfo);
+    jmp_buf* readEnv = png_set_longjmp_fn_nid_postfix(readPng, Jump, GuestJumpWords * sizeof(std::uint64_t));
+    Require(readEnv != nullptr, "chunk error read jump buffer");
+    int before = errors;
+    lastError.clear();
+    lastErrorPtr = nullptr;
+    int jumped = setjmp_nid_postfix(reinterpret_cast<std::uint64_t*>(*readEnv));
+    if (jumped == 0) {
+        png_chunk_error_nid_postfix(readPng, "bad idat");
+        Require(false, "chunk error during read was ignored");
+    }
+    Require(jumped == 7 && errors == before + 1, "chunk error during read reached guest jump");
+    Require(lastErrorPtr == &context, "chunk error preserved custom error pointer");
+    Require(lastError == "IDAT: bad idat", "chunk error formatted read chunk name");
+    png_destroy_read_struct_nid_postfix(&readPng, &readInfo, nullptr);
+    Require(GuestPngJumpCount_nid_no_patch() == 0, "chunk error read destroy releases jump record");
+
+    Stream outStream;
+    png_structp writePng = png_create_write_struct_nid_postfix(PNG_LIBPNG_VER_STRING, &outStream, OnError, OnWarning);
+    png_infop writeInfo = png_create_info_struct_nid_postfix(writePng);
+    png_set_write_fn_nid_postfix(writePng, &outStream, WriteBytes, FlushBytes);
+    Describe(writePng, writeInfo);
+    png_write_info_nid_postfix(writePng, writeInfo);
+    jmp_buf* writeEnv = png_set_longjmp_fn_nid_postfix(writePng, Jump, GuestJumpWords * sizeof(std::uint64_t));
+    Require(writeEnv != nullptr, "chunk error write jump buffer");
+    before = errors;
+    lastError.clear();
+    lastErrorPtr = nullptr;
+    jumped = setjmp_nid_postfix(reinterpret_cast<std::uint64_t*>(*writeEnv));
+    if (jumped == 0) {
+        png_chunk_error_nid_postfix(writePng, nullptr);
+        Require(false, "null chunk error message was ignored");
+    }
+    Require(jumped == 7 && errors == before + 1, "null chunk error reached guest jump");
+    Require(lastErrorPtr == &outStream, "null chunk error preserved write error pointer");
+    Require(lastError == "pHYs", "null chunk error formatted active write chunk name");
+    png_destroy_write_struct_nid_postfix(&writePng, &writeInfo);
+    Require(GuestPngJumpCount_nid_no_patch() == 0, "chunk error write destroy releases jump record");
+
+    png_structp emptyPng = png_create_write_struct_nid_postfix(PNG_LIBPNG_VER_STRING, &outStream, OnError, OnWarning);
+    jmp_buf* emptyEnv = png_set_longjmp_fn_nid_postfix(emptyPng, Jump, GuestJumpWords * sizeof(std::uint64_t));
+    Require(emptyEnv != nullptr, "empty chunk error jump buffer");
+    before = errors;
+    lastError.clear();
+    jumped = setjmp_nid_postfix(reinterpret_cast<std::uint64_t*>(*emptyEnv));
+    if (jumped == 0) {
+        png_chunk_error_nid_postfix(emptyPng, "no chunk");
+        Require(false, "chunk error without active chunk was ignored");
+    }
+    Require(jumped == 7 && errors == before + 1, "chunk error without active chunk reached guest jump");
+    Require(lastError == "[00][00][00][00]: no chunk", "chunk error without active chunk formatted zero chunk name");
+    png_destroy_write_struct_nid_postfix(&emptyPng, nullptr);
+    Require(GuestPngJumpCount_nid_no_patch() == 0, "empty chunk error destroy releases jump record");
+}
+
 void ChunkWarning() {
     png_chunk_warning_nid_postfix(nullptr, "ignored");
 
@@ -468,6 +534,7 @@ int main() {
     Require(remove_nid_postfix("libpng16-guest-stream.png") == 0, "guest file cleanup");
     SimplifiedFiles();
     RejectedOpen();
+    ChunkError(stream);
     ChunkWarning();
     ChunkBenignError();
     BenignError();
