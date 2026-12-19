@@ -17429,6 +17429,15 @@ int main(int argc, char** argv) {
             return 77;
 #endif
         }
+        if (argc == 2 && std::string_view(argv[1]) == "--texture-tiling-message-free") {
+#ifdef APS5_AGC_ALLOCATION_COUNT
+            RunTextureTilingMessageTests();
+            return 0;
+#else
+            std::fputs("the allocation counter is not built into this binary\n", stderr);
+            return 77;
+#endif
+        }
         if (argc == 2 && std::string_view(argv[1]) == "--recorded-draw-retention") {
             recordedDrawRetentionTests();
             return 0;
