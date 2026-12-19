@@ -23,7 +23,7 @@ void CheckOneTimeoutPerSerial() {
     Require(room.GraphicsFull(Ahead, 13, 1), "the graphics limit did not hold the title twelve submissions past queue 0's oldest");
     room.graphicsExpired = 1;
     Require(!room.GraphicsFull(Ahead, 13, 1), "the graphics limit held the title again on the submission it timed out on");
-    Require(!room.AnyFull(AheadAll, 37, 1, 1), "the all-queue limit held the title on the submission the graphics limit timed out on");
+    Require(!room.AnyFull(AheadAll, 37, 1), "the all-queue limit held the title on the submission the graphics limit timed out on");
 
     SubmissionRoom other;
     other.anyExpired = 1;
@@ -34,17 +34,23 @@ void CheckLaterSerialsStillHeld() {
     SubmissionRoom room;
     room.graphicsExpired = 1;
     Require(room.GraphicsFull(Ahead, 14, 2), "a later unfinished graphics submission was exempt after the first timed out");
-    Require(room.AnyFull(AheadAll, 38, 2, 2), "a later unfinished submission was exempt from the all-queue limit after the first timed out");
-    Require(!room.AnyFull(AheadAll, 37, 2, 1), "the all-queue limit held the title on the exempt oldest submission");
+    Require(room.AnyFull(AheadAll, 38, 2), "a later unfinished submission was exempt from the all-queue limit after the first timed out");
+    Require(!room.AnyFull(AheadAll, 37, 1), "the all-queue limit held the title on the exempt oldest submission");
 }
 
 void CheckDisabledLimits() {
     SubmissionRoom room;
     Require(!room.GraphicsFull(0, 100, 1), "a zero graphics limit held the title");
-    Require(!room.AnyFull(0, 100, 1, 1), "a zero all-queue limit held the title");
-    Require(room.AnyFull(AheadAll, 100, 1, 1), "the all-queue limit was off while the graphics limit was on");
-    Require(!room.AnyFull(AheadAll, 100, 0, 1), "the all-queue limit held the title with no graphics work left");
+    Require(!room.AnyFull(0, 100, 1), "a zero all-queue limit held the title");
+    Require(room.AnyFull(AheadAll, 100, 1), "the all-queue limit was off while the graphics limit was on");
+    Require(!room.AnyFull(AheadAll, 36, 1), "the all-queue limit held the title before the oldest unfinished submission was thirty-six behind");
     Require(!room.GraphicsFull(Ahead, 100, 0), "the graphics limit held the title with no graphics work left");
+}
+
+void CheckComputeBehindWithGraphicsIdle() {
+    SubmissionRoom room;
+    Require(!room.GraphicsFull(Ahead, 100, 0), "the graphics limit held the title with queue 0 idle");
+    Require(room.AnyFull(AheadAll, 100, 1), "the all-queue limit let the title run ahead of an unfinished compute submission while queue 0 was idle");
 }
 
 void CheckTimeoutRestartsForNewBlocker() {
@@ -89,8 +95,9 @@ int main() {
     CheckOneTimeoutPerSerial();
     CheckLaterSerialsStillHeld();
     CheckDisabledLimits();
+    CheckComputeBehindWithGraphicsIdle();
     CheckTimeoutRestartsForNewBlocker();
     CheckLimitsTimeOutSeparately();
-    std::puts("a submission that timed out under one submission limit holds the title under neither, later submissions stay limited, a timeout belongs to the submission that held the title for all of it, and each limit times out on its own blocker");
+    std::puts("a submission that timed out under one submission limit holds the title under neither, later submissions stay limited, the all-queue limit holds the title behind compute work while queue 0 is idle, a timeout belongs to the submission that held the title for all of it, and each limit times out on its own blocker");
     return 0;
 }

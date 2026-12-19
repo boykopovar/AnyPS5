@@ -18,8 +18,8 @@ struct SubmissionRoom {
         return ahead != 0 && oldestGraphics != 0 && !Exempt(oldestGraphics) && accepted - oldestGraphics >= ahead;
     }
 
-    bool AnyFull(std::uint64_t aheadAll, std::uint64_t accepted, std::uint64_t oldestGraphics, std::uint64_t oldestAny) const {
-        return aheadAll != 0 && oldestGraphics != 0 && oldestAny != 0 && !Exempt(oldestAny) && accepted - oldestAny >= aheadAll;
+    bool AnyFull(std::uint64_t aheadAll, std::uint64_t accepted, std::uint64_t oldestAny) const {
+        return aheadAll != 0 && oldestAny != 0 && !Exempt(oldestAny) && accepted - oldestAny >= aheadAll;
     }
 };
 

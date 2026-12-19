@@ -631,7 +631,7 @@ void Driver::waitForSubmissionRoom(std::unique_lock<std::mutex>& lock) {
     };
     const auto oldestAny = [&] { return accepted > completed ? completed + 1 : std::uint64_t{0}; };
     const auto graphicsFull = [&] { return submissionRoom.GraphicsFull(ahead, accepted, oldestGraphics()); };
-    const auto anyFull = [&] { return submissionRoom.AnyFull(aheadAll, accepted, oldestGraphics(), oldestAny()); };
+    const auto anyFull = [&] { return submissionRoom.AnyFull(aheadAll, accepted, oldestAny()); };
     const auto full = [&] { return graphicsFull() || anyFull(); };
     if (!full()) return;
     const auto graphicsBlocker = [&] { return graphicsFull() ? oldestGraphics() : std::uint64_t{0}; };
