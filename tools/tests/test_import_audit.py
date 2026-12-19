@@ -1324,6 +1324,49 @@ class ImportAuditTests(unittest.TestCase):
         self.assertEqual(records[0]["class"], "implemented")
         self.assertTrue(records[0]["weak"])
 
+    def test_linux_qualified_guest_import_requires_the_literal_export(self):
+        work = self.work
+        name, nid = "shared", nid_names.compute_nid("shared")
+        registry, report = work.root / "game.registry.json", work.root / "audit.json"
+        (work.libs / "other.prx").write_bytes(exporting(name))
+        guest = work.modules / "Game.prx"
+        for owner, identity in (("Game.prx", {}), ("Alias.prx", {"declared": ("Alias",)}), ("Alias.prx", {"soname": "Alias.prx"})):
+            for request, export, weak, mismatch in ((name, nid, False, True), (name, nid, True, True),
+                                                    (name, name, False, False), (nid, nid, False, False)):
+                with self.subTest(owner=owner, identity=identity, request=request, export=export, weak=weak):
+                    guest.write_bytes(build_identified_module([(export, 1, GLOBAL_FUNCTION)], **identity))
+                    write_registry(registry, [(request, owner, weak)])
+                    code, _, err = work.run(registry, "--json", str(report))
+                    self.assertEqual((code, err), (int(mismatch), ""))
+                    data = json.loads(report.read_text())
+                    record, = data["imports"]
+                    self.assertEqual((record["class"], record["providers"], record["symbol_mismatch"]), ("module", [guest.name], mismatch))
+                    self.assertEqual((data["stops"][0]["nid"], data["missing_libraries"]), (name if mismatch and not weak else None, {}))
+
+    def test_mixed_host_formats_do_not_infer_linux_guest_lookup(self):
+        work = self.work
+        (work.libs / "other.prx").write_bytes(exporting())
+        (work.modules / "Game.prx").write_bytes(exporting(nid_names.compute_nid("shared")))
+        registry = work.root / "game.registry.json"
+        write_registry(registry, [("shared", "Game.prx")])
+        for image in (build_pe([]), build_macho(["other"])):
+            with self.subTest(magic=image[:4]):
+                (work.libs / "second.prx").write_bytes(image)
+                code, _, err = work.run(registry)
+                self.assertEqual((code, err), (0, ""))
+
+    def test_linux_needed_host_literal_precedes_a_guest_nid_only_export(self):
+        work = self.work
+        registry, report = work.root / "game.registry.json", work.root / "audit.json"
+        (work.libs / "other.prx").write_bytes(exporting("shared"))
+        (work.modules / "Game.prx").write_bytes(exporting(nid_names.compute_nid("shared")))
+        write_registry(registry, [("shared", "Game.prx")])
+        (work.root / "game.needed.json").write_text('["other.prx"]')
+        code, _, err = work.run(registry, "--json", str(report))
+        self.assertEqual((code, err), (0, ""))
+        record, = json.loads(report.read_text())["imports"]
+        self.assertEqual((record["providers"], record["symbol_mismatch"]), (["other.prx"], False))
+
     def test_qualified_windows_guest_import_requires_the_literal_export(self):
         work = self.work
         name, library = "strlen", "example.prx"
@@ -4505,9 +4548,9 @@ class ImportAuditTests(unittest.TestCase):
         self.assertEqual(exports, {"AAAAAAAAAAA": ["libSceA.prx", "libSceB.prx"], "BBBBBBBBBBB": ["libSceA.prx"],
                                    "CCCCCCCCCCC": ["libSceC.prx"]})
         self.assertEqual(libraries, {"libSceA.prx", "libSceB.prx", "libSceC.prx"})
-        direct, windows = import_audit.built_host_dependencies([work.libs])
+        direct, windows, elf = import_audit.built_host_dependencies([work.libs])
         self.assertEqual(direct, {"libSceA.prx": ["libkernel.prx"], "libSceB.prx": [], "libSceC.prx": []})
-        self.assertEqual(windows, set())
+        self.assertEqual((windows, elf), (set(), set()))
 
     def test_macho_export_range_must_be_in_its_load_command(self):
         for command, length in ((0x22, 40), (0x80000022, 40), (0x80000033, 8)):

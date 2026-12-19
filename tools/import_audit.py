@@ -667,7 +667,7 @@ def built_libraries(directories):
 
 
 def built_host_dependencies(directories, *, available=None):
-    """Map each built .prx to its imported .prx names and identify PE importers.
+    """Map built .prx dependencies and identify PE and ELF hosts.
 
     The loader resolves these host-to-host dependencies with LoadLibrary, so a
     name with no file in --libs or --modules fails even when every game import
@@ -675,6 +675,7 @@ def built_host_dependencies(directories, *, available=None):
     """
     direct = {}
     windows = set()
+    elf = set()
     images = {}
     for directory in directories:
         for file in directory_files(directory, "*.prx"):
@@ -690,7 +691,9 @@ def built_host_dependencies(directories, *, available=None):
             direct[file.name] = sorted({name for name in imports if name.lower().endswith(".prx")})
             if data[:2] == b"MZ":
                 windows.add(file.name)
-    return direct, windows
+            elif data.startswith(b"\x7fELF"):
+                elf.add(file.name)
+    return direct, windows, elf
 
 
 def audit_host_dependencies(direct, libraries, modules, windows=()):
@@ -1324,7 +1327,7 @@ def paired_guest_pes(modules, module_files, windows_exports):
     return pairs
 
 
-def audit(imports, exports, stubs, libraries, modules, module_imports=None, module_exports=None, *, needed_libraries=(), windows_libraries=(), windows_exports=None, partial=frozenset()):
+def audit(imports, exports, stubs, libraries, modules, module_imports=None, module_exports=None, *, needed_libraries=(), windows_libraries=(), windows_exports=None, linux=False, partial=frozenset()):
     windows_exports = windows_exports or {}
     corresponding_pe = paired_guest_pes(modules, module_imports or (), windows_exports) if windows_libraries and windows_exports else {}
     windows_names = {}
@@ -1443,7 +1446,10 @@ def audit(imports, exports, stubs, libraries, modules, module_imports=None, modu
             guests = [provider for provider in guests if provider in selected]
             if in_modules(record):
                 fallback = host_libc_follows and not guests and needed_name(library) == "libc.prx"
-                hosts = [host_libc] if fallback and host_libc in hosts else []
+                if linux and not guests and symbol == record["nid"]:
+                    hosts = [host for host in hosts if host in listed or (fallback and host == host_libc)]
+                else:
+                    hosts = [host_libc] if fallback and host_libc in hosts else []
             elif searched is not None and windows_libc and host_libc in hosts and "libc.prx" not in listed:
                 owner = system_library(library)
                 if owner != host_libc and owner in searched and owner in windows_libraries:
@@ -1491,7 +1497,7 @@ def audit(imports, exports, stubs, libraries, modules, module_imports=None, modu
             provider in windows_exports or provider in corresponding_pe for provider in guest_providers
         )
         record["symbol_mismatch"] = (bool(library) and bool(providers) and resolved_nid != nid
-                                     and (not in_modules(record) or host_fallback or pe_guest))
+                                     and (linux or not in_modules(record) or host_fallback or pe_guest))
         named_host = system_library(library)
         selected = [named_host] if named_host in windows_libraries and named_host in providers else providers
         if host_fallback and ("libc.prx", resolved_nid) in stubs:
@@ -1746,11 +1752,12 @@ def main(argv=None):
             module_imports[module] = ([], module_imports[module][1])
         modules = set(module_imports)
         modules |= {name.removesuffix(".guest.prx") for name in modules if name.endswith(".guest.prx")}
-        host_dependencies, windows = built_host_dependencies(args.libs, available=libraries | modules)
+        host_dependencies, windows, elf = built_host_dependencies(args.libs, available=libraries | modules)
         modules = ModuleNames(modules, fold=bool(windows), identities=identities)
         stubs, partial = source_stub_classes(args.source)
         records, missing = audit(imports, exports, stubs, libraries, modules, module_imports, module_exports,
-                                 needed_libraries=needed, windows_libraries=windows, windows_exports=windows_exports, partial=partial)
+                                 needed_libraries=needed, windows_libraries=windows, windows_exports=windows_exports,
+                                 linux=elf == libraries and not windows_exports, partial=partial)
         missing_hosts = audit_host_dependencies(host_dependencies, libraries, modules, windows)
         if args.names:
             attach_names(records, load_names(args.names))
