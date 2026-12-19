@@ -77,6 +77,7 @@ int APS5_VABI sceAudioOut2LoContextDestroy(AudioOut2ContextHandle ctx) {
 }
 
 int APS5_VABI sceAudioOut2LoContextSetAttributes(AudioOut2ContextHandle ctx, const AudioOut2Attribute* attributes, uint32_t num) {
+    if (!AudioOut2FindContext(ctx)) return SCE_AUDIO_OUT2_ERROR_INVALID_HANDLE;
     return sceAudioOut2ContextSetAttributes(ctx, attributes, num);
 }
 

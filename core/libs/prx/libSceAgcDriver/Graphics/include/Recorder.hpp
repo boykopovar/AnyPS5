@@ -252,6 +252,7 @@ public:
     static constexpr VkPipelineStageFlags UploadScratchReuseStages = VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
     std::size_t OpenKeptBytes() const { return open != nullptr ? open->keptBytes : 0; }
     void FlushDeferredReleases();
+    static void ReleaseFinishedKeeps();
     static constexpr std::size_t KeptBytesBudget = std::size_t{512} << 20u;
     void BoundKeptBytes();
     std::size_t InFlightKeptBytes() const { return inFlightKeptBytes; }
@@ -465,6 +466,9 @@ public:
     bool QueuesSampleDumps() const;
     void PrepareSampleSlot();
     void EndPassSamples();
+    bool CanHoldSampledDraws(std::uint32_t resumes) const;
+    void HoldSampledDraws();
+    void ResumeSampledDraws();
     void RecordUncounted(const std::function<void(CommandState&)>& record);
     CommandState& GraphicsState();
     struct SampleDumpStatistics {
@@ -682,6 +686,8 @@ public:
     // so a batch is submitted after a bounded amount of work (APS5_BATCH_CAP).
     static std::uint64_t RecordedWorkSinceSubmit();
     static void CountRecordedWork();
+    static void NoteCommittedWork();
+    static bool WorkSinceSubmit();
     bool NoteGuestWork(VkCommandBuffer commands);
 
     // The recorder of the current device, for code that only has guest addresses (the flush hook)
@@ -1054,6 +1060,7 @@ private:
     std::vector<SampleSegment> pendingSamples;
     std::uint64_t sampleBatches = 0;
     bool countingSamples = false;
+    bool sampledDrawsHeld = false;
     int meshArgumentState = 0;
     VkPipelineLayout meshArgumentLayout = VK_NULL_HANDLE;
     VkPipeline meshArgumentPipeline = VK_NULL_HANDLE;

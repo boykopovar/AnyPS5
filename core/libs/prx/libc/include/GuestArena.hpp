@@ -1,6 +1,8 @@
 #ifndef CORE_LIBS_PRX_LIBC_INCLUDE_GUESTARENA_HPP
 #define CORE_LIBS_PRX_LIBC_INCLUDE_GUESTARENA_HPP
 
+#include <atomic>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 
@@ -9,6 +11,20 @@ struct _EXCEPTION_POINTERS;
 #endif
 
 namespace GuestArena {
+
+namespace Hooks {
+
+inline std::atomic<void (*)(std::uintptr_t, std::size_t)> hostWriteHook{nullptr};
+
+inline void PrepareHostWrite(const void* pointer, std::size_t bytes) {
+    const auto hook = hostWriteHook.load(std::memory_order_acquire);
+    if (hook == nullptr || bytes == 0) return;
+    const int saved = errno;
+    hook(reinterpret_cast<std::uintptr_t>(pointer), bytes);
+    errno = saved;
+}
+
+}
 
 #ifdef ANYPS5_ENABLE_ASAN
 inline constexpr std::uintptr_t GuestAddressOffset = 0x0000100000000000ull;
@@ -63,6 +79,7 @@ void GuestArenaSetAccessObserver_nid_postfix(void (*callback)(std::uintptr_t add
 bool GuestArenaHandleWrite_nid_postfix(std::uintptr_t address);
 bool GuestArenaHandleRead_nid_postfix(std::uintptr_t address);
 bool GuestArenaCopyOwned_nid_no_patch(std::uintptr_t source, void* destination, std::size_t bytes);
+bool GuestArenaCopyGuarded_nid_no_patch(std::uintptr_t source, void* destination, std::size_t bytes);
 bool GuestArenaCompareOwned_nid_no_patch(std::uintptr_t source, const void* expected, std::size_t bytes, bool* equal);
 bool GuestArenaOwned_nid_no_patch(std::uintptr_t source, std::size_t bytes);
 bool GuestArenaDigestGuarded_nid_no_patch(std::uintptr_t source, std::uint64_t* lanes, std::size_t bytes);

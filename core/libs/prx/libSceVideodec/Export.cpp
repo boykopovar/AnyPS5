@@ -115,7 +115,7 @@ Geometry Measure(const SceVideodec2::OutputInfo& output, const SceVideodec2::Int
     return geometry;
 }
 
-void FillPictureInfo(const Geometry& geometry, const SceVideodec2::OutputInfo& output, PictureInfo* picture) {
+void FillPictureInfo(const Geometry& geometry, const SceVideodec2::OutputInfo& output, const SceVideodec2::AvcPictureInfo* parsedAvc, PictureInfo* picture) {
     picture->isValid = 0;
     picture->codecType = 0;
     picture->frameWidth = 0;
@@ -135,6 +135,25 @@ void FillPictureInfo(const Geometry& geometry, const SceVideodec2::OutputInfo& o
     picture->codec.avc.frameCropRightOffset = geometry.crop.right / 2;
     picture->codec.avc.frameCropTopOffset = geometry.crop.top / 2;
     picture->codec.avc.frameCropBottomOffset = geometry.crop.bottom / 2;
+    if (parsedAvc == nullptr) return;
+    if (parsedAvc->timingInfoPresentFlag) {
+        picture->codec.avc.numUnitsInTick = parsedAvc->numUnitsInTick;
+        picture->codec.avc.timeScale = parsedAvc->timeScale;
+        picture->codec.avc.fixedFrameRateFlag = parsedAvc->fixedFrameRateFlag;
+    }
+    if (parsedAvc->aspectRatioInfoPresentFlag) {
+        picture->codec.avc.aspectRatioIdc = parsedAvc->aspectRatioIdc;
+        picture->codec.avc.sarWidth = parsedAvc->sarWidth;
+        picture->codec.avc.sarHeight = parsedAvc->sarHeight;
+    }
+    if (parsedAvc->videoSignalTypePresentFlag) {
+        picture->codec.avc.videoFullRangeFlag = parsedAvc->videoFullRangeFlag;
+        if (parsedAvc->colourDescriptionPresentFlag) {
+            picture->codec.avc.colourPrimaries = parsedAvc->colourPrimaries;
+            picture->codec.avc.transferCharacteristics = parsedAvc->transferCharacteristics;
+            picture->codec.avc.matrixCoefficients = parsedAvc->matrixCoefficients;
+        }
+    }
 }
 
 int CopyPicture(const SceVideodec2::OutputInfo& output, const Geometry& geometry, const FrameBuffer* frameBuffer) {
@@ -161,13 +180,18 @@ int CopyPicture(const SceVideodec2::OutputInfo& output, const Geometry& geometry
 
 int PublishPicture(std::uint64_t handle, const SceVideodec2::OutputInfo& output, const FrameBuffer& frameBuffer, PictureInfo* picture, PictureInfo& localPicture) {
     SceVideodec2::Internal::PictureHeader header{};
-    if (output.isValid) Videodec2PictureHeader_nid_no_patch(handle, output.frameBuffer, &header);
+    SceVideodec2::AvcPictureInfo parsedAvc{};
+    bool hasParsedAvc = false;
+    if (output.isValid) {
+        Videodec2PictureHeader_nid_no_patch(handle, output.frameBuffer, &header);
+        hasParsedAvc = Videodec2CopyParsedPictureInfo_nid_no_patch(handle, output.frameBuffer, &parsedAvc, sizeof(parsedAvc));
+    }
     const auto geometry = Measure(output, header);
     if (output.isValid) {
         const auto copyError = CopyPicture(output, geometry, &frameBuffer);
         if (copyError != 0) return copyError;
     }
-    FillPictureInfo(geometry, output, &localPicture);
+    FillPictureInfo(geometry, output, hasParsedAvc ? &parsedAvc : nullptr, &localPicture);
     localPicture.ptsData = header.pts;
     localPicture.attachedData = header.attached;
     if (!GuestCopyOut_nid_no_patch(picture, &localPicture, sizeof(localPicture))) return VideodecErrorArgumentPointer;

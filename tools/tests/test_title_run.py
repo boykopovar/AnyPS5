@@ -2850,6 +2850,10 @@ class DiffEntriesTests(unittest.TestCase):
         diff = title_run.diff_entries([{"a": 1, "n": "x"}], [{"a": 1, "n": 2.5}], ["a"], "n")
         self.assertEqual(diff["both"], [{"a": 1, "before": 0, "now": 0}])
 
+    def test_boolean_counts_add_nothing(self):
+        diff = title_run.diff_entries([{"a": 1, "n": True}], [{"a": 1, "n": False}], ["a"], "n")
+        self.assertEqual(diff["both"], [{"a": 1, "before": 0, "now": 0}])
+
     def test_empty_inputs_give_empty_lists(self):
         self.assertEqual(title_run.diff_entries([], [], ["a"], "n"), {"onlyBefore": [], "onlyNow": [], "both": []})
 

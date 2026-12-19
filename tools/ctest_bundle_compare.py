@@ -456,8 +456,13 @@ def compare_ctest_bundles(baseline, candidate):
     context = ctest_bundle_context(baseline, candidate)
     left, right = baseline["cases"], candidate["cases"]
     cases, transitions = {}, collections.Counter()
-    for name in sorted(set(left) | set(right)):
+    added, missing = [], []
+    for name in sorted(left.keys() | right.keys()):
         before, after = left.get(name), right.get(name)
+        if before is None:
+            added.append(name)
+        elif after is None:
+            missing.append(name)
         states = [case["state"] if case is not None else "missing" for case in (before, after)]
         transition = " -> ".join(states)
         transitions[transition] += 1
@@ -470,7 +475,6 @@ def compare_ctest_bundles(baseline, candidate):
         cases[name] = record
     gaps = [dict(gap, side=side) for side, bundle in (("baseline", baseline), ("candidate", candidate))
             for gap in bundle["gaps"]]
-    added, missing = sorted(set(right) - set(left)), sorted(set(left) - set(right))
     if added or missing:
         gaps.append(_gap("unpaired_cases", "the observed testcase name sets differ"))
     if context["differences"]:
@@ -497,7 +501,7 @@ def compare_ctest_bundles(baseline, candidate):
     return {"format": FORMAT, "baseline": _arm_summary(baseline), "candidate": _arm_summary(candidate),
             "context": context, "cases": cases,
             "summary": {"baseline_cases": len(left), "candidate_cases": len(right),
-                        "shared_cases": len(set(left) & set(right)), "added_cases": added, "missing_cases": missing,
+                        "shared_cases": len(left) - len(missing), "added_cases": added, "missing_cases": missing,
                         "state_counts": {side: dict(sorted(collections.Counter(case["state"] for case in bundle["cases"].values()).items()))
                                          for side, bundle in (("baseline", baseline), ("candidate", candidate))},
                         "transitions": dict(sorted(transitions.items())), "paired_observations_complete": complete,
@@ -567,9 +571,15 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if (args.expect_baseline_head is None) != (args.expect_candidate_head is None):
         parser.error("expected source heads must be supplied together")
+    def load(path, expected_head):
+        try:
+            return load_ctest_bundle(path, expected_head)
+        except (OSError, ValueError, TypeError, RecursionError) as error:
+            raise ValueError(f"{path}: {error}") from error
+
     try:
-        baseline = load_ctest_bundle(args.baseline, args.expect_baseline_head)
-        candidate = load_ctest_bundle(args.candidate, args.expect_candidate_head)
+        baseline = load(args.baseline, args.expect_baseline_head)
+        candidate = load(args.candidate, args.expect_candidate_head)
         report = compare_ctest_bundles(baseline, candidate)
         print(json.dumps(report, ensure_ascii=False, sort_keys=True, allow_nan=False) if args.json else
               render_ctest_bundle_comparison(report))

@@ -1320,6 +1320,153 @@ int main() {
         Require(sceAudioPropagationSystemDestroy(secondOrderSystem) == 0, "second-order system destroy");
     }
 
+    {
+        const AudioPropagation::SystemOptions batchOptions{{AudioPropagation::SystemOptionsId, AudioPropagation::SystemOptionsSize}, 2, 3, 6, 1, 1024, 343.0f, 150.0f, 0, {}};
+        auto batchMemory = Memory();
+        Require(sceAudioPropagationSystemQueryMemory(&batchOptions, &batchMemory) == 0, "batch query memory");
+        std::vector<std::uint64_t> batchArena((batchMemory.size_cpu_mem + 7) / 8);
+        batchMemory.p_cpu_mem = batchArena.data();
+        AudioPropagationHandle batchSystem = 0;
+        Require(sceAudioPropagationSystemCreate(&batchOptions, &batchMemory, &batchSystem) == 0, "batch system create");
+
+        auto registerMat = [&](const std::array<float, 6>& absorption) {
+            std::uint8_t record[AudioPropagation::MaterialSize]{};
+            *reinterpret_cast<AudioPropagationStructDescriptor*>(record) = {AudioPropagation::MaterialId, AudioPropagation::MaterialSize};
+            std::memcpy(record + 32, absorption.data(), sizeof(absorption));
+            AudioPropagationHandle h = 0;
+            Require(sceAudioPropagationSystemRegisterMaterial(batchSystem, reinterpret_cast<const AudioPropagationStructDescriptor*>(record), &h) == 0, "batch material");
+            return h;
+        };
+        const AudioPropagationHandle filteredMat = registerMat({0.10f, 0.25f, 0.55f, 0.70f, 0.85f, 0.92f});
+        const AudioPropagationHandle nanMat = registerMat({std::numeric_limits<float>::quiet_NaN(), 0.2f, 0.3f, 0.4f, 0.5f, 0.6f});
+
+        AudioPropagationHandle srcA = 0, srcB = 0, pathA = 0, pathB = 0;
+        Require(sceAudioPropagationSourceCreate(batchSystem, &srcA) == 0 && sceAudioPropagationSourceCreate(batchSystem, &srcB) == 0, "batch sources");
+        Require(sceAudioPropagationSourceGetAudioPath(srcA, 0, &pathA) == 0 && sceAudioPropagationSourceGetAudioPath(srcB, 0, &pathB) == 0, "batch paths");
+
+        auto makeThreePoint = [](AudioPropagationHandle mat, float sx, float rx, float ry) {
+            AudioPropagation::AudioPath path{};
+            path.desc = {AudioPropagation::PathId, sizeof(path)};
+            path.pointCount = 3;
+            for (auto& pt : path.points) {
+                pt.desc = {AudioPropagation::PathPointId, sizeof(pt)};
+                pt.gain = 1.0f;
+            }
+            path.points[0].position[0] = sx;
+            path.points[1].material = mat;
+            path.points[1].position[0] = rx;
+            path.points[1].position[1] = ry;
+            return path;
+        };
+
+        const auto fracPath = makeThreePoint(filteredMat, 10.0f, 5.0f, 5.0f);
+        Require(sceAudioPropagationSourceSetAudioPath(pathA, &fracPath, 1.0f) == 0, "fractional filtered path");
+        Require(sceAudioPropagationSourceSetAudioPath(pathB, &fracPath, 1.0f) == 0, "second source filtered path");
+
+        std::array<std::int16_t, 1024> s16Pcm{};
+        s16Pcm[0] = 32767;
+        std::array<float, 1024> f32Pcm{};
+        f32Pcm[0] = 1.0f;
+        struct { const void* data; std::uint32_t size, type, reserved[2]; } recS16{s16Pcm.data(), sizeof(s16Pcm), 1, {}};
+        struct { const void* data; std::uint32_t size, type, reserved[2]; } recF32{f32Pcm.data(), sizeof(f32Pcm), 0, {}};
+        const AudioPropagation::Attribute attrS16{4, 0, &recS16, 24, 0, 0};
+        const AudioPropagation::Attribute attrF32{4, 0, &recF32, 24, 0, 0};
+        Require(sceAudioPropagationSourceSetAttributes(srcA, &attrS16, 1) == 0, "set s16 pcm");
+        Require(sceAudioPropagationSourceSetAttributes(srcB, &attrF32, 1) == 0, "set f32 pcm");
+
+        std::array<float, 1024 * 4> outA{};
+        std::array<float, 1024 * 4> outB{};
+        AudioPropagation::RenderInfo batchInfos[2]{
+            {{AudioPropagation::RenderInfoId, AudioPropagation::RenderInfoSize}, srcA, outA.data(), sizeof(outA), 0, 9},
+            {{AudioPropagation::RenderInfoId, AudioPropagation::RenderInfoSize}, srcB, outB.data(), sizeof(outB), 0, 9},
+        };
+        std::array<std::array<float, 1024 * 4>, 4> initialResp{};
+        float peakA = 0.0f;
+        float peakB = 0.0f;
+        for (int frame = 0; frame < 4; ++frame) {
+            outA.fill(0.0f);
+            outB.fill(0.0f);
+            Require(sceAudioPropagationSourceRender(batchSystem, batchInfos, 2) == 0 && batchInfos[0].channelCount == 0 && batchInfos[1].channelCount == 0, "batch filtered render");
+            initialResp[static_cast<std::size_t>(frame)] = outB;
+            for (std::size_t i = 0; i < outA.size(); ++i) {
+                Require(std::fabs(outA[i] - outB[i]) <= 1e-6f, "s16 full-scale matches f32 filtered render");
+                peakA = std::max(peakA, std::fabs(outA[i]));
+                peakB = std::max(peakB, std::fabs(outB[i]));
+            }
+        }
+        Require(peakA > 0.005f && peakB > 0.005f, "fractional filtered reflection produced signal");
+        Require(std::fabs(initialResp[2][186] - 0.0017161389f) <= 1e-5f &&
+                std::fabs(initialResp[2][187] - 0.0059929369f) <= 1e-5f &&
+                std::fabs(initialResp[2][188] - 0.0020627892f) <= 1e-5f &&
+                std::fabs(initialResp[2][189] - 0.0016689302f) <= 1e-5f,
+                "fractional filtered impulse matches pre-FFT FIR around samples 2234-2237");
+
+        for (int frame = 0; frame < 252; ++frame) {
+            outA.fill(0.0f);
+            if (frame == 251) {
+                Require(sceAudioPropagationSourceSetAttributes(srcA, &attrF32, 1) == 0, "wraparound impulse pcm");
+            }
+            Require(sceAudioPropagationSourceRender(batchSystem, &batchInfos[0], 1) == 0, "ring wraparound render");
+            if (frame == 251) {
+                for (std::size_t i = 0; i < outA.size(); ++i) {
+                    Require(std::fabs(outA[i] - initialResp[0][i]) <= 1e-5f, "wraparound frame 0 waveform mismatch");
+                }
+            }
+        }
+        for (int frame = 1; frame < 4; ++frame) {
+            outA.fill(0.0f);
+            Require(sceAudioPropagationSourceRender(batchSystem, &batchInfos[0], 1) == 0, "post-wraparound render");
+            for (std::size_t i = 0; i < outA.size(); ++i) {
+                Require(std::fabs(outA[i] - initialResp[static_cast<std::size_t>(frame)][i]) <= 1e-5f, "post-wraparound waveform mismatch");
+            }
+        }
+
+        std::array<float, 1024> onesPcm{};
+        onesPcm.fill(1.0f);
+        struct { const void* data; std::uint32_t size, type, reserved[2]; } recOnes{onesPcm.data(), sizeof(onesPcm), 0, {}};
+        const AudioPropagation::Attribute attrOnes{4, 0, &recOnes, 24, 0, 0};
+        for (int frame = 0; frame < 4; ++frame) {
+            Require(sceAudioPropagationSourceSetAttributes(srcA, &attrOnes, 1) == 0, "prime sustained pcm for ramp-down");
+            outA.fill(0.0f);
+            Require(sceAudioPropagationSourceRender(batchSystem, &batchInfos[0], 1) == 0, "prime sustained render");
+        }
+        auto invalidPath = fracPath;
+        invalidPath.flags = AudioPropagation::PathInvalid;
+        Require(sceAudioPropagationSourceSetAudioPath(pathA, &invalidPath, 0.0f) == 0, "deactivate filtered path");
+        Require(sceAudioPropagationSourceSetAttributes(srcA, &attrOnes, 1) == 0, "ramp-down pcm");
+        outA.fill(0.0f);
+        Require(sceAudioPropagationSourceRender(batchSystem, &batchInfos[0], 1) == 0, "ramp-down render");
+        Require(outA[0] > 0.01f && std::fabs(outA[512] - outA[0] * 0.5f) <= 1e-4f && outA[1023] > 0.0f && outA[1023] < outA[0] * 0.01f, "deactivated path ramps linearly toward zero");
+        outA.fill(0.0f);
+        Require(sceAudioPropagationSourceRender(batchSystem, &batchInfos[0], 1) == 0, "post-ramp-down silent render");
+        Require(std::all_of(outA.begin(), outA.end(), [](float v) { return v == 0.0f; }), "deactivated path is silent after ramp-down");
+
+        const auto nanPath = makeThreePoint(nanMat, 10.0f, 5.0f, 0.0f);
+        Require(sceAudioPropagationSourceSetAudioPath(pathB, &nanPath, 1.0f) == 0, "nan material path");
+        outB.fill(0.0f);
+        Require(sceAudioPropagationSourceRender(batchSystem, &batchInfos[1], 1) == 0, "nan material render fallback");
+        Require(std::any_of(outB.begin(), outB.begin() + 1024, [](float v) { return std::isnan(v); }), "nan absorption propagates through scalar fallback");
+
+        Require(sceAudioPropagationSourceSetAudioPath(pathB, &fracPath, 1.0f) == 0, "restore valid path");
+        std::array<float, 1024> extremePcm{};
+        extremePcm[0] = 1e30f;
+        struct { const void* data; std::uint32_t size, type, reserved[2]; } recExtreme{extremePcm.data(), sizeof(extremePcm), 0, {}};
+        const AudioPropagation::Attribute attrExtreme{4, 0, &recExtreme, 24, 0, 0};
+        Require(sceAudioPropagationSourceSetAttributes(srcB, &attrExtreme, 1) == 0, "extreme pcm");
+        bool sawFiniteLarge = false;
+        for (int frame = 0; frame < 4; ++frame) {
+            outB.fill(0.0f);
+            Require(sceAudioPropagationSourceRender(batchSystem, &batchInfos[1], 1) == 0, "extreme amplitude fallback render");
+            for (float v : outB) {
+                Require(std::isfinite(v), "extreme amplitude did not overflow in fallback");
+                if (std::fabs(v) > 1e27f) sawFiniteLarge = true;
+            }
+        }
+        Require(sawFiniteLarge, "extreme amplitude fallback preserved large finite signal");
+
+        Require(sceAudioPropagationSystemDestroy(batchSystem) == 0, "batch system destroy");
+    }
+
     std::puts("AudioPropagation tests passed");
     return 0;
 }

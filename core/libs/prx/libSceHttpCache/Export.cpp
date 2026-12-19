@@ -653,11 +653,26 @@ Decision Validate(const Headers& requestHeaders, Entry& entry) {
 
 int ConvertHeaders(std::size_t count, const HttpCacheHeader* source, Headers& headers) {
     if (source == nullptr) return count != 0 ? ErrorInvalidValue : 0;
+    if (count > std::numeric_limits<std::size_t>::max() / sizeof(HttpCacheHeader)) return ErrorInvalidValue;
+    const int savedErrno = errno;
     headers.reserve(headers.size() + std::min<std::size_t>(count, 256));
     for (std::size_t i = 0; i < count; ++i) {
-        if (source[i].name == nullptr || source[i].value == nullptr) return ErrorInvalidValue;
-        Append(headers, source[i].name, source[i].value);
+        HttpCacheHeader localHeader{};
+        if (!GuestCopyIn_nid_no_patch(&localHeader, source + i, sizeof(localHeader)) ||
+            localHeader.name == nullptr || localHeader.value == nullptr) {
+            errno = savedErrno;
+            return ErrorInvalidValue;
+        }
+        std::string name;
+        std::string value;
+        if (CopyGuestString_nid_no_patch(localHeader.name, 65536, name) != 0 ||
+            CopyGuestString_nid_no_patch(localHeader.value, 65536, value) != 0) {
+            errno = savedErrno;
+            return ErrorInvalidValue;
+        }
+        Append(headers, name, value);
     }
+    errno = savedErrno;
     return 0;
 }
 
