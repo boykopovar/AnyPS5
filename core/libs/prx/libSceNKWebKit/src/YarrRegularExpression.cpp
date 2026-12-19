@@ -97,6 +97,19 @@ bool RestoreReference(RegularExpressionPrivate* state, std::uint32_t previous) {
     return CopyOutAtOffset(state, offsetof(RegularExpressionPrivate, refCount), &previous, sizeof(previous));
 }
 
+struct ReferenceGuard {
+    RegularExpressionPrivate* state = nullptr;
+    std::uint32_t previous = 0;
+    ~ReferenceGuard() noexcept {
+        if (!state) return;
+        try {
+            (void)RestoreReference(state, previous);
+        } catch (...) {
+        }
+    }
+    void Disarm() noexcept { state = nullptr; }
+};
+
 }
 
 extern "C" {
@@ -126,10 +139,10 @@ RegularExpression* APS5_VABI _ZN3JSC4Yarr17RegularExpressionaSERKS1_(RegularExpr
     if (source.d && !IncrementReference(source.d, previousRefCount))
         throw std::invalid_argument("JSC::Yarr::RegularExpression::operator=: invalid source state");
     const RegularExpression assigned{source.d};
-    if (!CopyOut(self, assigned)) {
-        if (source.d) (void)RestoreReference(source.d, previousRefCount);
+    ReferenceGuard guard{source.d, previousRefCount};
+    if (!CopyOut(self, assigned))
         throw std::invalid_argument("JSC::Yarr::RegularExpression::operator=: unwritable this");
-    }
+    guard.Disarm();
     JscRegularExpressionRelease_nid_no_patch(target.d);
     return self;
 }

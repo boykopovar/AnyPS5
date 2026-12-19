@@ -1,8 +1,10 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -119,6 +121,13 @@ void UnmapPage(unsigned char* page) {
 #endif
 }
 
+std::uintptr_t g_throwingWriteAddress = 0;
+
+void ThrowingWriteHook(std::uintptr_t address, std::size_t) {
+    if (address == g_throwingWriteAddress)
+        throw std::runtime_error("host write hook failure");
+}
+
 void TestDestructors() {
     RegularExpression first = Make("a+");
     RegularExpressionPrivate* const d = first.d;
@@ -205,6 +214,23 @@ void TestGuestPointers() {
     Require(ThrowsInvalid([&] { Assign(readOnly, &expression); }));
     Require(expression.d == d && d->refCount == 1 && live.size() == 1);
     UnmapPage(page);
+
+    RegularExpression source = Make("b+");
+    RegularExpressionPrivate* const sourceState = source.d;
+    g_throwingWriteAddress = reinterpret_cast<std::uintptr_t>(&expression);
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&ThrowingWriteHook);
+    bool threw = false;
+    try {
+        Assign(&expression, &source);
+    } catch (const std::runtime_error&) {
+        threw = true;
+    }
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+    g_throwingWriteAddress = 0;
+    Require(threw);
+    Require(expression.d == d && d->refCount == 1 && sourceState->refCount == 1 && live.size() == 2);
+    Destroy(&source);
+    Require(live.size() == 1);
 
     Destroy(&expression);
     Require(live.empty());
