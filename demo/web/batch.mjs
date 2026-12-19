@@ -1,6 +1,7 @@
 import { translate } from "./i18n.mjs";
 
 export const MEMORY_LIMIT = 256 * 1024 * 1024;
+export const PATCH_LIMIT = 1024 * 1024;
 
 function safeSize(value, locale) {
   if (!Number.isSafeInteger(value) || value < 0) throw new Error(translate(locale, "unsupportedFileSize"));

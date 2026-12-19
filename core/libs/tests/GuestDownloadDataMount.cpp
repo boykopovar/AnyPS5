@@ -1,5 +1,6 @@
 #include "prx/libkernel/AppMetadata/include/AppMetadata.hpp"
 #include "prx/libc/include/General.hpp"
+#include "tests/CommandLineArgument.hpp"
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -26,6 +27,7 @@ int main(int argc, char** argv) {
     const std::string_view mode = argv[1];
     if (mode == "blocked") {
         Require(std::filesystem::is_regular_file("download0") && std::filesystem::is_regular_file("data"));
+        Require(std::filesystem::is_regular_file("devlog"));
         Require(std::strcmp(GetAppTitleId_nid_postfix().value, "PPSA00000") == 0);
         return 0;
     }
@@ -33,16 +35,23 @@ int main(int argc, char** argv) {
     const bool data = std::filesystem::is_directory("data");
     std::filesystem::remove_all("data");
     Require(data == (mode != "missing" && mode != "sfo"));
+    const bool devlog = std::filesystem::is_directory("devlog/app");
+    Require(devlog == data);
+    if (devlog) {
+        Require(ResolvePath_nid_no_patch("/devlog/app/debug.log") ==
+                (std::filesystem::current_path() / "devlog" / "app" / "debug.log").make_preferred());
+        Require(std::ofstream(ResolvePath_nid_no_patch("/devlog/app/debug.log")).good());
+        std::filesystem::remove_all("devlog");
+    }
     if (mode == "missing") return 0;
     if (mode == "sfo") {
         std::filesystem::create_directories("app0/sce_sys");
         WriteParamSfo("app0/sce_sys/param.sfo");
 #ifdef _WIN32
-        const std::string command = "\"\"" + std::string(argv[0]) + "\" sfo-child\"";
+        const int status = _wsystem((L"\"\"" + ArgumentPath(argv, 0).native() + L"\" sfo-child\"").c_str());
 #else
-        const std::string command = "\"" + std::string(argv[0]) + "\" sfo-child";
+        const int status = std::system(("\"" + std::string(argv[0]) + "\" sfo-child").c_str());
 #endif
-        const int status = std::system(command.c_str());
         std::filesystem::remove_all("app0");
         Require(status == 0);
         return 0;

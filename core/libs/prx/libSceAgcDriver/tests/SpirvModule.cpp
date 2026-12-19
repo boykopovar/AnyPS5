@@ -5,10 +5,17 @@
 #include <array>
 #include <cstdio>
 #include <exception>
+#include <initializer_list>
+#include <iterator>
 #include <map>
 #include <set>
+#include <stdexcept>
 #include <string>
+#include <spirv/unified1/GLSL.std.450.h>
+#include <spirv/unified1/NonSemanticDebugPrintf.h>
+#include <spirv/unified1/OpenCLDebugInfo100.h>
 #include <spirv/unified1/spirv.hpp>
+#include <utility>
 #include <vector>
 
 using namespace ShaderRecompiler;
@@ -168,6 +175,66 @@ void testIdsStayUniqueBeyondCacheCapacity() {
     const auto first = ids.front();
     check(largest - first + 1 == distinct.size(), "the constant ids were not contiguous, so some were never declared");
     check(first > typeU32, "a constant was numbered before the type it uses");
+}
+
+void testSelectTreeOverSpecializedFormatFolds() {
+    constexpr std::uint32_t Entries = 78u;
+    const auto entry = [](std::uint32_t index) { return index < Entries ? 0x100u + (index / 2u) * 7u : 0u; };
+    for (std::uint32_t format = 0; format < 128u; ++format) {
+        SpirvModule module;
+        module.EmitCapability(spv::CapabilityShader);
+        const auto typeVoid = module.Type(spv::OpTypeVoid);
+        const auto typeBool = module.Type(spv::OpTypeBool);
+        const auto typeU32 = module.Type(spv::OpTypeInt, 32u, 0u);
+        const auto zero = module.Constant(spv::OpConstant, typeU32, 0u);
+        const auto word3 = module.Constant(spv::OpConstant, typeU32, (format << 12u) | 0xfacu);
+        const auto typePrivatePtr = module.Type(spv::OpTypePointer, spv::StorageClassPrivate, typeU32);
+        const auto typeFunction = module.Type(spv::OpTypeFunction, typeVoid);
+        const auto output = module.DefineGlobalVariable(typePrivatePtr, spv::StorageClassPrivate);
+        const auto mainId = module.AllocateId();
+        module.AddFunction(spv::OpFunction, typeVoid, mainId, spv::FunctionControlMaskNone, typeFunction);
+        module.AddFunction(spv::OpLabel, module.AllocateId());
+        const auto field = module.AllocateId();
+        module.AddFunction(spv::OpBitFieldUExtract, typeU32, field, word3, module.Constant(spv::OpConstant, typeU32, 12u), module.Constant(spv::OpConstant, typeU32, 7u));
+        std::vector<std::uint32_t> odd;
+        for (std::uint32_t span = 1u; span < Entries; span <<= 1u) {
+            const auto masked = module.AllocateId();
+            module.AddFunction(spv::OpBitwiseAnd, typeU32, masked, field, module.Constant(spv::OpConstant, typeU32, span));
+            const auto set = module.AllocateId();
+            module.AddFunction(spv::OpINotEqual, typeBool, set, masked, zero);
+            odd.push_back(set);
+        }
+        std::vector<std::uint32_t> values;
+        for (std::uint32_t index = 0; index < (1u << odd.size()); ++index) values.push_back(module.Constant(spv::OpConstant, typeU32, entry(index)));
+        for (const auto condition : odd) {
+            std::vector<std::uint32_t> halves;
+            for (std::size_t pair = 0; pair < values.size(); pair += 2u) {
+                if (values[pair] == values[pair + 1u]) {
+                    halves.push_back(values[pair]);
+                    continue;
+                }
+                const auto chosen = module.AllocateId();
+                module.AddFunction(spv::OpSelect, typeU32, chosen, condition, values[pair + 1u], values[pair]);
+                halves.push_back(chosen);
+            }
+            values = std::move(halves);
+        }
+        module.AddFunction(spv::OpStore, output, values.front());
+        module.AddFunction(spv::OpReturn);
+        module.AddFunction(spv::OpFunctionEnd);
+        const auto folded = ShaderRecompiler::SpecializeSpirv(module.Finalize());
+        const auto counts = opcodeCounts(folded);
+        check(!counts.contains(spv::OpSelect), "a select tree over a specialized buffer format kept an OpSelect");
+        check(!counts.contains(spv::OpBitFieldUExtract), "a specialized buffer format field was not folded");
+        std::map<std::uint32_t, std::uint32_t> constants;
+        std::uint32_t stored = 0;
+        for (std::size_t cursor = 5; cursor < folded.size(); cursor += folded[cursor] >> 16u) {
+            if ((folded[cursor] >> 16u) == 0u) break;
+            if ((folded[cursor] & 0xffffu) == spv::OpConstant && (folded[cursor] >> 16u) == 4u) constants[folded[cursor + 2u]] = folded[cursor + 3u];
+            if ((folded[cursor] & 0xffffu) == spv::OpStore && folded[cursor + 1u] == output) stored = folded[cursor + 2u];
+        }
+        check(constants.contains(stored) && constants.at(stored) == entry(format), "a select tree over a specialized buffer format folded to the wrong entry");
+    }
 }
 
 void testEmittedWordsAreStable() {
@@ -573,6 +640,82 @@ void testFoldedBitcastsAndNanTests() {
     }
 }
 
+std::vector<std::uint32_t> foldedBitNanTests(bool separateBlocks, bool differentInput, std::uint32_t mask = 0x7fffffffu, std::uint32_t limit = 0x7f800000u, std::uint32_t fallback = 0xffc00000u) {
+    SpirvModule module;
+    module.EmitCapability(spv::CapabilityShader);
+    module.AddMemoryModel(spv::AddressingModelLogical, spv::MemoryModelGLSL450);
+    const auto voidType = module.Type(spv::OpTypeVoid);
+    const auto boolType = module.Type(spv::OpTypeBool);
+    const auto wordType = module.Type(spv::OpTypeInt, 32u, 0u);
+    const auto vectorType = module.Type(spv::OpTypeVector, wordType, 3u);
+    const auto input = module.DefineGlobalVariable(module.Type(spv::OpTypePointer, spv::StorageClassInput, vectorType), spv::StorageClassInput);
+    module.AddAnnotation(spv::OpDecorate, input, spv::DecorationBuiltIn, spv::BuiltInGlobalInvocationId);
+    const std::array outputs{
+        module.DefineGlobalVariable(module.Type(spv::OpTypePointer, spv::StorageClassPrivate, wordType), spv::StorageClassPrivate),
+        module.DefineGlobalVariable(module.Type(spv::OpTypePointer, spv::StorageClassPrivate, wordType), spv::StorageClassPrivate)};
+    const auto mainId = module.AllocateId();
+    const auto functionType = module.Type(spv::OpTypeFunction, voidType);
+    const auto zero = module.Constant(spv::OpConstant, wordType, 0u);
+    const auto fallbackValue = module.Constant(spv::OpConstant, wordType, fallback);
+    const auto maskValue = module.Constant(spv::OpConstant, wordType, mask);
+    const auto limitValue = module.Constant(spv::OpConstant, wordType, limit);
+    module.EmitEntryPoint(spv::ExecutionModelGLCompute, mainId, "main", {input});
+    module.AddExecutionMode(mainId, spv::ExecutionModeLocalSize, 1u, 1u, 1u);
+    module.AddFunction(spv::OpFunction, voidType, mainId, spv::FunctionControlMaskNone, functionType);
+    module.AddFunction(spv::OpLabel, module.AllocateId());
+    const auto loaded = module.AllocateId();
+    const auto first = module.AllocateId();
+    const auto second = module.AllocateId();
+    module.AddFunction(spv::OpLoad, vectorType, loaded, input);
+    module.AddFunction(spv::OpCompositeExtract, wordType, first, loaded, 0u);
+    module.AddFunction(spv::OpCompositeExtract, wordType, second, loaded, 1u);
+    const auto emit = [&](bool other) {
+        const auto source = other && differentInput ? second : first;
+        const auto magnitude = module.AllocateId();
+        const auto nan = module.AllocateId();
+        const auto result = module.AllocateId();
+        module.AddFunction(spv::OpBitwiseAnd, wordType, magnitude, source, maskValue);
+        module.AddFunction(spv::OpUGreaterThan, boolType, nan, magnitude, limitValue);
+        module.AddFunction(spv::OpSelect, wordType, result, nan, source, fallbackValue);
+        module.AddFunction(spv::OpStore, outputs[other ? 1u : 0u], result);
+    };
+    if (separateBlocks) {
+        const auto condition = module.AllocateId();
+        const auto left = module.AllocateId();
+        const auto right = module.AllocateId();
+        const auto merge = module.AllocateId();
+        module.AddFunction(spv::OpINotEqual, boolType, condition, first, zero);
+        module.AddFunction(spv::OpSelectionMerge, merge, spv::SelectionControlMaskNone);
+        module.AddFunction(spv::OpBranchConditional, condition, left, right);
+        module.AddFunction(spv::OpLabel, left);
+        emit(false);
+        module.AddFunction(spv::OpBranch, merge);
+        module.AddFunction(spv::OpLabel, right);
+        emit(true);
+        module.AddFunction(spv::OpBranch, merge);
+        module.AddFunction(spv::OpLabel, merge);
+    } else {
+        emit(false);
+        emit(true);
+    }
+    module.AddFunction(spv::OpReturn);
+    module.AddFunction(spv::OpFunctionEnd);
+    return SpecializeSpirv(module.Finalize());
+}
+
+void testFoldedBitNanTests() {
+    using Counts = std::array<std::size_t, 3>;
+    const auto tests = [](const std::vector<std::uint32_t>& words) {
+        auto counts = opcodeCounts(words);
+        return Counts{counts[spv::OpBitwiseAnd], counts[spv::OpUGreaterThan], counts[spv::OpSelect]};
+    };
+    check(tests(foldedBitNanTests(false, false)) == Counts{1u, 1u, 1u}, "folding left a repeated NaN bit test or NaN source select of one value in a block");
+    check(tests(foldedBitNanTests(false, true)) == Counts{2u, 2u, 2u}, "folding merged NaN bit tests of different input values");
+    check(tests(foldedBitNanTests(true, false)) == Counts{2u, 2u, 2u}, "folding reused a NaN bit test from a sibling branch");
+    check(tests(foldedBitNanTests(false, false, 0x7ffffffeu, 0x7f800001u)) == Counts{2u, 2u, 2u}, "folding merged a mask and compare that are not the NaN bit test");
+    check(tests(foldedBitNanTests(false, false, 0x7fffffffu, 0x7f800000u, 0u)) == Counts{1u, 1u, 2u}, "folding merged selects whose other value is not the default NaN");
+}
+
 void testInstructionLengthBounds() {
     SpirvModule module;
     std::vector<std::uint32_t> large(65536, 0u);
@@ -626,12 +769,599 @@ void testDeferredPhiValidation() {
     check(threwExcess, "PatchDeferredPhi beyond registered incoming count did not throw");
 }
 
+std::vector<std::uint32_t> constantUseModule(std::uint32_t dead, std::uint32_t firstLive, std::uint32_t secondLive, bool reverse = false) {
+    const auto op = [](std::uint32_t count, spv::Op code) { return (count << 16u) | static_cast<std::uint32_t>(code); };
+    std::array declarations{std::pair{7u, firstLive}, std::pair{8u, secondLive}};
+    if (reverse) std::swap(declarations[0], declarations[1]);
+    return {
+        spv::MagicNumber, 0x00010300u, 0u, 14u, 0u,
+        op(2, spv::OpCapability), spv::CapabilityShader,
+        op(3, spv::OpMemoryModel), spv::AddressingModelLogical, spv::MemoryModelGLSL450,
+        op(5, spv::OpEntryPoint), spv::ExecutionModelGLCompute, 10u, 0x6e69616du, 0u,
+        op(6, spv::OpExecutionMode), 10u, spv::ExecutionModeLocalSize, 1u, 1u, 1u,
+        op(3, spv::OpName), 5u, 0x78u,
+        op(2, spv::OpTypeVoid), 1u,
+        op(4, spv::OpTypeInt), 2u, 32u, 0u,
+        op(4, spv::OpTypePointer), 3u, spv::StorageClassPrivate, 2u,
+        op(3, spv::OpTypeFunction), 4u, 1u,
+        op(4, spv::OpConstant), 2u, 5u, dead,
+        op(4, spv::OpConstant), 2u, 6u, 3u,
+        op(4, spv::OpConstant), 2u, declarations[0].first, declarations[0].second,
+        op(4, spv::OpConstant), 2u, declarations[1].first, declarations[1].second,
+        op(4, spv::OpTypeArray), 13u, 2u, 6u,
+        op(4, spv::OpVariable), 3u, 9u, spv::StorageClassPrivate,
+        op(5, spv::OpFunction), 1u, 10u, 0u, 4u,
+        op(2, spv::OpLabel), 11u,
+        op(5, spv::OpIAdd), 2u, 12u, 7u, 8u,
+        op(3, spv::OpStore), 9u, 12u,
+        op(1, spv::OpReturn),
+        op(1, spv::OpFunctionEnd),
+    };
+}
+
+void testNormalizedConstantsIgnoreDeadValuesAndDeclarationOrder() {
+    const auto first = NormalizeSpirvConstants(constantUseModule(7u, 4u, 9u));
+    const auto second = NormalizeSpirvConstants(constantUseModule(1u, 4u, 9u, true));
+    check(first == second, "modules with the same live code and different constant declarations were not normalized to the same words");
+    check(NormalizeSpirvConstants(constantUseModule(7u, 4u, 10u)) != first, "modules whose live constants differ were normalized to the same words");
+    std::map<std::uint32_t, std::uint32_t> constants;
+    std::vector<std::uint32_t> addends;
+    bool named = false;
+    bool arrayKept = false;
+    for (std::size_t cursor = 5; cursor < first.size(); cursor += first[cursor] >> 16u) {
+        const auto opcode = first[cursor] & 0xffffu;
+        if (opcode == spv::OpConstant) constants.emplace(first[cursor + 2u], first[cursor + 3u]);
+        if (opcode == spv::OpName) named = true;
+        if (opcode == spv::OpIAdd) addends = {first[cursor + 3u], first[cursor + 4u]};
+        if (opcode == spv::OpTypeArray) arrayKept = first[cursor + 3u] == 6u;
+    }
+    check(first[3] == 14u, "the normalized bound is not one past the highest id the module defines");
+    check(constants == std::map<std::uint32_t, std::uint32_t>{{5u, 4u}, {6u, 3u}, {7u, 9u}}, "the normalized module does not hold the pinned constant and one canonical constant per used value in the lowest free id");
+    check(addends == std::vector<std::uint32_t>{5u, 7u}, "a function use was not moved to its canonical constant");
+    check(arrayKept, "a constant used outside a function lost its id");
+    check(!named, "the name of a dropped constant was kept");
+}
+
+constexpr std::uint32_t spirvOp(std::uint32_t count, spv::Op code) {
+    return (count << 16u) | static_cast<std::uint32_t>(code);
+}
+
+void testNormalizedConstantsDeclineTruncatedMemoryOperands() {
+    auto words = constantUseModule(7u, 4u, 9u);
+    words[3] = 15u;
+    words.insert(words.end() - 2, {spirvOp(5, spv::OpLoad), 2u, 14u, 9u, spv::MemoryAccessAlignedMask});
+    check(NormalizeSpirvConstants(words) == words, "normalization rewrote a module with a truncated memory operand");
+    words[words.size() - 7u] = spirvOp(6, spv::OpLoad);
+    words.insert(words.end() - 2, 4u);
+    check(NormalizeSpirvConstants(words) != words, "normalization declined a complete aligned load");
+}
+
+void testNormalizedConstantsDeclineIncompleteSwitchCases() {
+    auto words = constantUseModule(7u, 4u, 9u);
+    words[3] = 15u;
+    words.insert(words.end() - 2, {spirvOp(3, spv::OpSelectionMerge), 14u, spv::SelectionControlMaskNone,
+                                  spirvOp(3, spv::OpSwitch), 7u, 14u, spirvOp(2, spv::OpLabel), 14u});
+    check(NormalizeSpirvConstants(words) != words, "normalization declined a switch with no cases");
+    words[words.size() - 7u] = spirvOp(4, spv::OpSwitch);
+    words.insert(words.end() - 4, 0u);
+    check(NormalizeSpirvConstants(words) == words, "normalization rewrote a module with an incomplete switch case");
+}
+
+void testSpecializedIdentitiesFold() {
+    SpirvModule module;
+    module.EmitCapability(spv::CapabilityShader);
+    const auto typeVoid = module.Type(spv::OpTypeVoid);
+    const auto typeU32 = module.Type(spv::OpTypeInt, 32u, 0u);
+    const auto typeI32 = module.Type(spv::OpTypeInt, 32u, 1u);
+    const auto zero = module.Constant(spv::OpConstant, typeU32, 0u);
+    const auto one = module.Constant(spv::OpConstant, typeU32, 1u);
+    const auto two = module.Constant(spv::OpConstant, typeU32, 2u);
+    const auto typePrivatePtr = module.Type(spv::OpTypePointer, spv::StorageClassPrivate, typeU32);
+    const auto typeSignedPtr = module.Type(spv::OpTypePointer, spv::StorageClassPrivate, typeI32);
+    const auto typeFunction = module.Type(spv::OpTypeFunction, typeVoid);
+    const auto input = module.DefineGlobalVariable(typePrivatePtr, spv::StorageClassPrivate);
+    struct Case {
+        spv::Op op;
+        bool constantFirst;
+        std::uint32_t constant;
+        bool keepsInput;
+        bool folds;
+    };
+    constexpr Case cases[] = {
+        {spv::OpIMul, false, 0u, false, true}, {spv::OpIMul, true, 0u, false, true}, {spv::OpIMul, true, 1u, true, true}, {spv::OpIMul, false, 1u, true, true},
+        {spv::OpIAdd, false, 0u, true, true}, {spv::OpIAdd, true, 0u, true, true}, {spv::OpISub, false, 0u, true, true}, {spv::OpBitwiseOr, true, 0u, true, true},
+        {spv::OpBitwiseXor, false, 0u, true, true}, {spv::OpBitwiseAnd, false, 0u, false, true}, {spv::OpShiftLeftLogical, false, 0u, true, true},
+        {spv::OpShiftRightLogical, false, 0u, true, true}, {spv::OpIMul, false, 2u, true, false}, {spv::OpISub, true, 0u, true, false},
+    };
+    std::vector<std::uint32_t> outputs;
+    for (std::size_t index = 0; index < std::size(cases) + 1u; ++index) outputs.push_back(module.DefineGlobalVariable(index < std::size(cases) ? typePrivatePtr : typeSignedPtr, spv::StorageClassPrivate));
+    const auto mainId = module.AllocateId();
+    module.AddFunction(spv::OpFunction, typeVoid, mainId, spv::FunctionControlMaskNone, typeFunction);
+    module.AddFunction(spv::OpLabel, module.AllocateId());
+    const auto loaded = module.AllocateId();
+    module.AddFunction(spv::OpLoad, typeU32, loaded, input);
+    const auto constantOf = [&](std::uint32_t value) { return value == 0u ? zero : value == 1u ? one : two; };
+    for (std::size_t index = 0; index < std::size(cases); ++index) {
+        const auto& item = cases[index];
+        const auto result = module.AllocateId();
+        if (item.constantFirst) module.AddFunction(item.op, typeU32, result, constantOf(item.constant), loaded);
+        else module.AddFunction(item.op, typeU32, result, loaded, constantOf(item.constant));
+        module.AddFunction(spv::OpStore, outputs[index], result);
+    }
+    const auto signedSum = module.AllocateId();
+    module.AddFunction(spv::OpIAdd, typeI32, signedSum, loaded, zero);
+    module.AddFunction(spv::OpStore, outputs.back(), signedSum);
+    module.AddFunction(spv::OpReturn);
+    module.AddFunction(spv::OpFunctionEnd);
+    const auto folded = ShaderRecompiler::SpecializeSpirv(module.Finalize());
+    std::map<std::uint32_t, std::uint32_t> stored;
+    std::map<std::uint32_t, std::uint32_t> producers;
+    std::map<std::uint32_t, std::uint32_t> constants;
+    std::map<std::uint32_t, std::uint32_t> copies;
+    bool body = false;
+    for (std::size_t cursor = 5; cursor < folded.size() && (folded[cursor] >> 16u) != 0u; cursor += folded[cursor] >> 16u) {
+        const auto op = folded[cursor] & 0xffffu;
+        const auto count = folded[cursor] >> 16u;
+        if (op == spv::OpFunction) body = true;
+        if (op == spv::OpStore) stored[folded[cursor + 1u]] = folded[cursor + 2u];
+        if (op == spv::OpConstant && count == 4u) constants[folded[cursor + 2u]] = folded[cursor + 3u];
+        if (op == spv::OpCopyObject && count == 4u) copies[folded[cursor + 2u]] = folded[cursor + 3u];
+        if (body && count >= 3u && op != spv::OpStore) producers[folded[cursor + 2u]] = op;
+    }
+    const auto loadId = std::ranges::find_if(producers, [](const auto& entry) { return entry.second == spv::OpLoad; });
+    check(loadId != producers.end(), "the identity fold module lost its input load");
+    for (std::size_t index = 0; index < std::size(cases) && loadId != producers.end(); ++index) {
+        const auto& item = cases[index];
+        const auto value = stored.at(outputs[index]);
+        if (!item.folds) {
+            check(producers.contains(value) && producers.at(value) == static_cast<std::uint32_t>(item.op), "a specialized operation that is not an identity was folded");
+        } else if (item.keepsInput) {
+            check((copies.contains(value) ? copies.at(value) : value) == loadId->first, "a specialized identity did not fold to its other operand");
+        } else {
+            check(constants.contains(value) && constants.at(value) == 0u, "a specialized multiply or and by zero did not fold to zero");
+        }
+    }
+    const auto signedValue = stored.at(outputs.back());
+    check(producers.contains(signedValue) && producers.at(signedValue) == spv::OpIAdd, "an addition of zero whose operand type differs from its result type was replaced by the operand");
+}
+
+std::vector<std::uint32_t> computeModule(std::uint32_t bound, std::initializer_list<std::uint32_t> globals, std::initializer_list<std::uint32_t> body, std::uint32_t voidType = 1u) {
+    std::vector<std::uint32_t> words{
+        spv::MagicNumber, 0x00010300u, 0u, bound, 0u,
+        spirvOp(2, spv::OpCapability), spv::CapabilityShader,
+        spirvOp(3, spv::OpMemoryModel), spv::AddressingModelLogical, spv::MemoryModelGLSL450,
+        spirvOp(5, spv::OpEntryPoint), spv::ExecutionModelGLCompute, 10u, 0x6e69616du, 0u,
+        spirvOp(6, spv::OpExecutionMode), 10u, spv::ExecutionModeLocalSize, 1u, 1u, 1u,
+        spirvOp(2, spv::OpTypeVoid), voidType,
+        spirvOp(4, spv::OpTypeInt), 2u, 32u, 0u,
+        spirvOp(4, spv::OpTypePointer), 3u, spv::StorageClassPrivate, 2u,
+        spirvOp(3, spv::OpTypeFunction), 4u, voidType,
+    };
+    words.insert(words.end(), globals);
+    for (const auto word : {spirvOp(4, spv::OpVariable), 3u, 9u, static_cast<std::uint32_t>(spv::StorageClassPrivate), spirvOp(5, spv::OpFunction), voidType, 10u, 0u, 4u, spirvOp(2, spv::OpLabel), 11u}) words.push_back(word);
+    words.insert(words.end(), body);
+    words.push_back(spirvOp(1, spv::OpReturn));
+    words.push_back(spirvOp(1, spv::OpFunctionEnd));
+    return words;
+}
+
+std::vector<std::vector<std::uint32_t>> instructionsOf(const std::vector<std::uint32_t>& words, spv::Op code) {
+    std::vector<std::vector<std::uint32_t>> found;
+    for (std::size_t cursor = 5; cursor < words.size();) {
+        const auto count = words[cursor] >> 16u;
+        if (count == 0u || count > words.size() - cursor) throw std::runtime_error("truncated test SPIR-V instruction");
+        if ((words[cursor] & 0xffffu) == static_cast<std::uint32_t>(code)) found.emplace_back(words.begin() + static_cast<std::ptrdiff_t>(cursor), words.begin() + static_cast<std::ptrdiff_t>(cursor + count));
+        cursor += count;
+    }
+    return found;
+}
+
+std::map<std::uint32_t, std::vector<std::uint32_t>> constantsOf(const std::vector<std::uint32_t>& words) {
+    std::map<std::uint32_t, std::vector<std::uint32_t>> constants;
+    for (const auto& constant : instructionsOf(words, spv::OpConstant)) constants.emplace(constant[2], std::vector<std::uint32_t>(constant.begin() + 3, constant.end()));
+    return constants;
+}
+
+std::vector<std::uint32_t> normalizedOrEmpty(const std::vector<std::uint32_t>& words, const char* what) {
+    try {
+        return NormalizeSpirvConstants(words);
+    } catch (const std::exception& error) {
+        std::fprintf(stderr, "%s: %s\n", what, error.what());
+        ++failures;
+        return {};
+    }
+}
+
+void testNormalizedIdsStayBelowTheInputBound() {
+    constexpr std::uint32_t limit = 0x3fffffu;
+    const auto module = computeModule(limit, {spirvOp(4, spv::OpConstant), 2u, limit - 1u, 9u}, {spirvOp(5, spv::OpIAdd), 2u, 12u, limit - 1u, limit - 1u, spirvOp(3, spv::OpStore), 9u, 12u});
+    const auto normalized = normalizedOrEmpty(module, "a module at the id limit was not normalized");
+    check(!normalized.empty() && normalized[3] <= limit, "normalizing a module at the SPIR-V id limit raised its bound past the limit");
+}
+
+void testNormalizedWordsIgnoreTheInputBoundAndAreIdempotent() {
+    const auto low = computeModule(20u, {spirvOp(4, spv::OpConstant), 2u, 14u, 7u, spirvOp(4, spv::OpConstant), 2u, 15u, 9u}, {spirvOp(5, spv::OpIAdd), 2u, 12u, 15u, 15u, spirvOp(3, spv::OpStore), 9u, 12u});
+    const auto high = computeModule(40u, {spirvOp(4, spv::OpConstant), 2u, 31u, 9u, spirvOp(4, spv::OpConstant), 2u, 30u, 8u}, {spirvOp(5, spv::OpIAdd), 2u, 12u, 31u, 31u, spirvOp(3, spv::OpStore), 9u, 12u});
+    const auto first = normalizedOrEmpty(low, "the low-bound module was not normalized");
+    const auto second = normalizedOrEmpty(high, "the high-bound module was not normalized");
+    check(!first.empty() && first == second, "modules with the same live code and different input bounds were normalized to different words");
+    for (const auto& module : {low, high, constantUseModule(7u, 4u, 9u), constantUseModule(1u, 4u, 9u)}) {
+        const auto once = normalizedOrEmpty(module, "a module was not normalized");
+        check(!once.empty() && normalizedOrEmpty(once, "a normalized module was not normalized again") == once, "normalizing a normalized module changed its words");
+    }
+}
+
+void testNormalizationKeepsDecoratedConstants() {
+    const auto module = computeModule(20u, {
+        spirvOp(3, spv::OpDecorate), 5u, spv::DecorationRelaxedPrecision,
+        spirvOp(3, spv::OpDecorate), 7u, spv::DecorationRelaxedPrecision,
+        spirvOp(4, spv::OpConstant), 2u, 5u, 3u,
+        spirvOp(4, spv::OpConstant), 2u, 6u, 3u,
+        spirvOp(4, spv::OpConstant), 2u, 7u, 4u,
+    }, {spirvOp(5, spv::OpIAdd), 2u, 12u, 5u, 6u, spirvOp(3, spv::OpStore), 9u, 12u});
+    const auto normalized = normalizedOrEmpty(module, "a module with decorated constants was not normalized");
+    const auto constants = constantsOf(normalized);
+    const auto adds = instructionsOf(normalized, spv::OpIAdd);
+    check(constants.contains(5u) && constants.at(5u) == std::vector<std::uint32_t>{3u}, "a decorated constant used in a function lost its id or value");
+    check(constants.contains(7u) && constants.at(7u) == std::vector<std::uint32_t>{4u}, "an unused decorated constant was dropped");
+    check(adds.size() == 1u && adds[0][3] == 5u && adds[0][4] != 5u && constants.contains(adds[0][4]) && constants.at(adds[0][4]) == std::vector<std::uint32_t>{3u}, "a RelaxedPrecision constant was merged with an undecorated constant of the same value");
+}
+
+void testNormalizationDropsDeadCompositeChains() {
+    constexpr std::uint32_t depth = 200u;
+    std::vector<std::uint32_t> globals{spirvOp(4, spv::OpConstant), 2u, 2000u, 5u};
+    for (std::uint32_t level = 1; level <= depth; ++level) {
+        for (const auto word : {spirvOp(3, spv::OpTypeStruct), 1000u + level, level == 1u ? 2u : 999u + level}) globals.push_back(word);
+        for (const auto word : {spirvOp(4, spv::OpConstantComposite), 1000u + level, 2000u + level, 1999u + level}) globals.push_back(word);
+    }
+    for (const auto word : {spirvOp(4, spv::OpConstant), 2u, 3000u, 6u, spirvOp(4, spv::OpTypeStruct), 3001u, 2u, 2u, spirvOp(5, spv::OpConstantComposite), 3001u, 3002u, 3000u, 3000u}) globals.push_back(word);
+    auto module = computeModule(3100u, {}, {spirvOp(5, spv::OpCompositeExtract), 2u, 12u, 3002u, 1u, spirvOp(3, spv::OpStore), 9u, 12u});
+    const auto at = static_cast<std::ptrdiff_t>(std::distance(module.begin(), std::find(module.begin() + 5, module.end(), spirvOp(4, spv::OpVariable))));
+    module.insert(module.begin() + at, globals.begin(), globals.end());
+    const auto normalized = normalizedOrEmpty(module, "a module with a dead composite chain was not normalized");
+    const auto composites = instructionsOf(normalized, spv::OpConstantComposite);
+    const auto constants = constantsOf(normalized);
+    check(composites.size() == 1u && composites[0][2] == 3002u && composites[0][3] == 3000u && composites[0][4] == 3000u, "the live composite was not kept with its pinned constituent, or a dead composite chain survived");
+    check(constants.size() == 1u && constants.contains(3000u), "the dead chain's scalar survived or the live composite's constituent moved");
+    check(instructionsOf(normalized, spv::OpTypeStruct).size() == depth + 1u, "dropping dead constants dropped a type");
+}
+
+void testNormalizationKeepsFloatBitPatternsApart() {
+    const std::array<std::uint32_t, 4> bits{0x00000000u, 0x80000000u, 0x7fc00000u, 0x7fc00001u};
+    std::vector<std::uint32_t> globals{spirvOp(3, spv::OpTypeFloat), 20u, 32u, spirvOp(4, spv::OpTypePointer), 21u, spv::StorageClassPrivate, 20u, spirvOp(4, spv::OpVariable), 21u, 22u, spv::StorageClassPrivate};
+    for (std::uint32_t index = 0; index < bits.size(); ++index) {
+        for (const auto word : {spirvOp(4, spv::OpConstant), 20u, 30u + index, bits[index]}) globals.push_back(word);
+    }
+    auto module = computeModule(60u, {}, {
+        spirvOp(5, spv::OpFAdd), 20u, 40u, 30u, 31u,
+        spirvOp(5, spv::OpFAdd), 20u, 41u, 32u, 33u,
+        spirvOp(5, spv::OpFAdd), 20u, 42u, 40u, 41u,
+        spirvOp(3, spv::OpStore), 22u, 42u,
+    });
+    const auto at = static_cast<std::ptrdiff_t>(std::distance(module.begin(), std::find(module.begin() + 5, module.end(), spirvOp(4, spv::OpVariable))));
+    module.insert(module.begin() + at, globals.begin(), globals.end());
+    const auto normalized = normalizedOrEmpty(module, "a module with float constants was not normalized");
+    const auto constants = constantsOf(normalized);
+    const auto adds = instructionsOf(normalized, spv::OpFAdd);
+    const auto valueOf = [&](std::uint32_t id) { return constants.contains(id) ? constants.at(id).front() : 0xdeadbeefu; };
+    check(adds.size() == 3u && valueOf(adds[0][3]) == bits[0] && valueOf(adds[0][4]) == bits[1] && valueOf(adds[1][3]) == bits[2] && valueOf(adds[1][4]) == bits[3], "normalizing merged +0.0 with -0.0 or two NaN payloads");
+    check(constants.size() == bits.size(), "normalizing changed the number of distinct float constants");
+}
+
+void testNormalizationDecodesSpecConstantOperations() {
+    const auto module = computeModule(40u, {
+        spirvOp(4, spv::OpTypeVector), 20u, 2u, 2u,
+        spirvOp(4, spv::OpConstant), 2u, 22u, 1u,
+        spirvOp(5, spv::OpConstantComposite), 20u, 21u, 22u, 22u,
+        spirvOp(8, spv::OpSpecConstantOp), 20u, 23u, spv::OpVectorShuffle, 21u, 21u, 0xffffffffu, 0u,
+        spirvOp(6, spv::OpSpecConstantOp), 2u, 24u, spv::OpCompositeExtract, 23u, 1u,
+        spirvOp(4, spv::OpConstant), 2u, 1u, 1u,
+    }, {spirvOp(5, spv::OpIAdd), 2u, 12u, 24u, 1u, spirvOp(3, spv::OpStore), 9u, 12u}, 25u);
+    const auto normalized = normalizedOrEmpty(module, "a module with spec constant operations was not normalized");
+    const auto operations = instructionsOf(normalized, spv::OpSpecConstantOp);
+    check(operations.size() == 2u && operations[0][6] == 0xffffffffu && operations[1][5] == 1u, "a literal of a spec constant operation was rewritten");
+    const auto adds = instructionsOf(normalized, spv::OpIAdd);
+    check(adds.size() == 1u && adds[0][4] == 22u, "a constant named only by a spec constant operation's literal index was pinned instead of merged");
+    check(!constantsOf(normalized).contains(1u), "the duplicate constant whose id matches the extract index was kept");
+    try {
+        static_cast<void>(ShaderRecompiler::SpecializeSpirv(module));
+    } catch (const std::exception& error) {
+        std::fprintf(stderr, "specializing an undefined shuffle component threw: %s\n", error.what());
+        ++failures;
+    }
+}
+
+void testNormalizationKeepsUnclassifiedExtendedInstructions() {
+    SpirvModule module;
+    module.EmitCapability(spv::CapabilityShader);
+    const auto debug = module.Import("OpenCL.DebugInfo.100");
+    module.AddMemoryModel(spv::AddressingModelLogical, spv::MemoryModelGLSL450);
+    const auto file = module.AllocateId();
+    module.EmitTypeDeclaration({spirvOp(3, spv::OpString), file, 0x78u});
+    const auto typeVoid = module.Type(spv::OpTypeVoid);
+    const auto typeU32 = module.Type(spv::OpTypeInt, 32u, 0u);
+    const auto typeFunction = module.Type(spv::OpTypeFunction, typeVoid);
+    static_cast<void>(module.Constant(spv::OpConstant, typeU32, 7u));
+    const auto source = module.AllocateId();
+    const auto scope = module.AllocateId();
+    const auto inlined = module.AllocateId();
+    module.EmitGlobalVariable({spirvOp(6, spv::OpExtInst), typeVoid, source, debug, OpenCLDebugInfo100DebugSource, file});
+    module.EmitGlobalVariable({spirvOp(9, spv::OpExtInst), typeVoid, scope, debug, OpenCLDebugInfo100DebugCompilationUnit, 2u, 4u, source, spv::SourceLanguageGLSL});
+    module.EmitGlobalVariable({spirvOp(7, spv::OpExtInst), typeVoid, inlined, debug, OpenCLDebugInfo100DebugInlinedAt, 1000u, scope});
+    const auto entry = module.AllocateId();
+    module.EmitEntryPoint(spv::ExecutionModelGLCompute, entry, "main", {});
+    module.AddExecutionMode(entry, spv::ExecutionModeLocalSize, 1u, 1u, 1u);
+    module.AddFunction(spv::OpFunction, typeVoid, entry, spv::FunctionControlMaskNone, typeFunction);
+    module.AddFunction(spv::OpLabel, module.AllocateId());
+    module.AddFunction(spv::OpReturn);
+    module.AddFunction(spv::OpFunctionEnd);
+    const auto words = module.Finalize();
+    check(normalizedOrEmpty(words, "an OpenCL.DebugInfo.100 literal was treated as an id") == words, "a module with an unclassified extended instruction was normalized");
+}
+
+void testNormalizationDecodesKnownExtendedInstructions() {
+    SpirvModule module;
+    module.EmitCapability(spv::CapabilityShader);
+    module.EmitExtension("SPV_KHR_non_semantic_info");
+    const auto glsl = module.Import("GLSL.std.450");
+    const auto debug = module.Import("NonSemantic.DebugPrintf");
+    module.AddMemoryModel(spv::AddressingModelLogical, spv::MemoryModelGLSL450);
+    const auto format = module.AllocateId();
+    module.EmitTypeDeclaration({spirvOp(3, spv::OpString), format, 0x7525u});
+    const auto typeVoid = module.Type(spv::OpTypeVoid);
+    const auto typeU32 = module.Type(spv::OpTypeInt, 32u, 0u);
+    const auto typeFunction = module.Type(spv::OpTypeFunction, typeVoid);
+    const auto dead = module.Constant(spv::OpConstant, typeU32, 7u);
+    const auto live = module.Constant(spv::OpConstant, typeU32, 9u);
+    const auto entry = module.AllocateId();
+    module.EmitEntryPoint(spv::ExecutionModelGLCompute, entry, "main", {});
+    module.AddExecutionMode(entry, spv::ExecutionModeLocalSize, 1u, 1u, 1u);
+    module.AddFunction(spv::OpFunction, typeVoid, entry, spv::FunctionControlMaskNone, typeFunction);
+    module.AddFunction(spv::OpLabel, module.AllocateId());
+    module.AddFunction(spv::OpExtInst, typeU32, module.AllocateId(), glsl, GLSLstd450UMin, live, live);
+    module.AddFunction(spv::OpExtInst, typeVoid, module.AllocateId(), debug, NonSemanticDebugPrintfDebugPrintf, format, live);
+    module.AddFunction(spv::OpReturn);
+    module.AddFunction(spv::OpFunctionEnd);
+    const auto normalized = normalizedOrEmpty(module.Finalize(), "a module with id-only extended instructions was not normalized");
+    const auto constants = constantsOf(normalized);
+    const auto instructions = instructionsOf(normalized, spv::OpExtInst);
+    check(constants.size() == 1u && constants.contains(dead) && constants.at(dead) == std::vector<std::uint32_t>{9u}, "an id-only extended instruction's constant was not renumbered");
+    check(instructions.size() == 2u && instructions[0][5] == dead && instructions[0][6] == dead && instructions[1][5] == format && instructions[1][6] == dead, "GLSL or NonSemantic extended instruction operands were not rewritten");
+}
+
+void testNormalizationKeepsConditionalDecorationOperands() {
+    const auto module = [](spv::Op condition) {
+        SpirvModule spirv;
+        spirv.EmitCapability(spv::CapabilityShader);
+        spirv.EmitCapability(spv::CapabilitySpecConditionalINTEL);
+        spirv.EmitExtension("SPV_INTEL_function_variants");
+        spirv.AddMemoryModel(spv::AddressingModelLogical, spv::MemoryModelGLSL450);
+        const auto voidType = spirv.Type(spv::OpTypeVoid);
+        const auto uintType = spirv.Type(spv::OpTypeInt, 32u, 0u);
+        const auto boolType = spirv.Type(spv::OpTypeBool);
+        const auto ptrType = spirv.Type(spv::OpTypePointer, spv::StorageClassPrivate, uintType);
+        const auto conditionId = spirv.Constant(condition, boolType);
+        const auto value = spirv.Constant(spv::OpConstant, uintType, 9u);
+        const auto functionType = spirv.Type(spv::OpTypeFunction, voidType);
+        const auto output = spirv.DefineGlobalVariable(ptrType, spv::StorageClassPrivate);
+        const auto main = spirv.AllocateId();
+        spirv.EmitEntryPoint(spv::ExecutionModelGLCompute, main, "main", {});
+        spirv.AddExecutionMode(main, spv::ExecutionModeLocalSize, 1u, 1u, 1u);
+        spirv.AddAnnotation(spv::OpDecorate, main, spv::DecorationConditionalINTEL, conditionId);
+        spirv.AddFunction(spv::OpFunction, voidType, main, spv::FunctionControlMaskNone, functionType);
+        spirv.AddFunction(spv::OpLabel, spirv.AllocateId());
+        spirv.AddFunction(spv::OpStore, output, value);
+        spirv.AddFunction(spv::OpReturn);
+        spirv.AddFunction(spv::OpFunctionEnd);
+        return spirv.Finalize();
+    };
+    const auto normalize = [&](spv::Op condition) {
+        const auto normalized = normalizedOrEmpty(module(condition), "a module with a conditional decoration was not normalized");
+        const auto decorations = instructionsOf(normalized, spv::OpDecorate);
+        const auto definitions = instructionsOf(normalized, condition);
+        check(decorations.size() == 1u && definitions.size() == 1u && decorations[0][3] == definitions[0][2], "normalization lost the constant named by ConditionalINTEL");
+        return normalized;
+    };
+    check(normalize(spv::OpConstantTrue) != normalize(spv::OpConstantFalse), "modules with different decoration conditions normalized to the same words");
+}
+
+void testNormalizationKeepsUnclassifiedOperands() {
+    const auto module = [](std::initializer_list<std::uint32_t> instruction) {
+        auto words = computeModule(40u, {
+            spirvOp(4, spv::OpConstant), 2u, 30u, 3u,
+            spirvOp(4, spv::OpConstant), 2u, 31u, 4u,
+        }, {
+            spirvOp(5, spv::OpIAdd), 2u, 12u, 30u, 31u,
+            spirvOp(3, spv::OpStore), 9u, 12u,
+        });
+        words.insert(words.begin() + 21, instruction);
+        return words;
+    };
+    constexpr std::uint32_t unknownDecoration = 0xfffeu;
+    for (const auto& words : {
+        module({spirvOp(4, spv::OpDecorate), 9u, unknownDecoration, 30u}),
+        module({spirvOp(4, spv::OpDecorateId), 9u, unknownDecoration, 30u}),
+        module({spirvOp(5, spv::OpMemberDecorate), 9u, 0u, unknownDecoration, 30u}),
+        module({spirvOp(6, spv::OpCooperativeMatrixMulAddKHR), 2u, 13u, 30u, 30u, 31u}),
+    }) {
+        check(normalizedOrEmpty(words, "an unclassified instruction or decoration was rejected") == words, "a module with unclassified operand kinds was normalized");
+    }
+}
+
+void testNormalizationKeepsIdOperands() {
+    constexpr std::array<std::uint32_t, 4> values{spv::ScopeWorkgroup, 4u, 8u, 16u};
+    const auto normalize = [&](const std::array<std::uint32_t, 4>& operands, std::uint32_t copy) {
+        auto words = computeModule(60u, {
+            spirvOp(4, spv::OpConstant), 2u, 20u, operands[0],
+            spirvOp(4, spv::OpConstant), 2u, 21u, operands[1],
+            spirvOp(4, spv::OpConstant), 2u, 22u, operands[2],
+            spirvOp(4, spv::OpConstant), 2u, 23u, operands[3],
+            spirvOp(4, spv::OpConstant), 2u, copy, values[0],
+            spirvOp(4, spv::OpConstant), 2u, copy + 1u, values[1],
+            spirvOp(4, spv::OpConstant), 2u, copy + 2u, values[2],
+            spirvOp(4, spv::OpConstant), 2u, copy + 3u, values[3],
+        }, {
+            spirvOp(5, spv::OpIAdd), 2u, 12u, copy, copy + 1u,
+            spirvOp(5, spv::OpIAdd), 2u, 13u, copy + 2u, copy + 3u,
+            spirvOp(3, spv::OpStore), 9u, 12u,
+            spirvOp(3, spv::OpStore), 9u, 13u,
+        });
+        const auto mode = std::ranges::find(words, spirvOp(6, spv::OpExecutionMode));
+        const std::array modeId{spirvOp(6, spv::OpExecutionModeId), 10u, static_cast<std::uint32_t>(spv::ExecutionModeLocalSizeId), 21u, 22u, 23u};
+        std::ranges::copy(modeId, mode);
+        words.insert(mode + modeId.size(), {spirvOp(4, spv::OpDecorateId), 9u, spv::DecorationUniformId, 20u});
+        words.insert(words.begin() + 7, {spirvOp(2, spv::OpCapability), spv::CapabilityUniformDecoration});
+        return normalizedOrEmpty(words, "a module with OpDecorateId and OpExecutionModeId was rejected");
+    };
+    const auto normalized = normalize(values, 30u);
+    check(!normalized.empty() && normalized == normalize(values, 40u), "renumbering function constants changed a module with annotation and execution mode IDs");
+    const auto decorations = instructionsOf(normalized, spv::OpDecorateId);
+    const auto modes = instructionsOf(normalized, spv::OpExecutionModeId);
+    const auto adds = instructionsOf(normalized, spv::OpIAdd);
+    const auto constants = constantsOf(normalized);
+    check(decorations.size() == 1u && modes.size() == 1u && adds.size() == 2u, "normalization lost an ID-bearing instruction");
+    if (decorations.size() == 1u && modes.size() == 1u && adds.size() == 2u) {
+        const std::array ids{decorations[0][3], modes[0][3], modes[0][4], modes[0][5]};
+        check(ids == std::array{adds[0][3], adds[0][4], adds[1][3], adds[1][4]}, "function operands did not remap to the constants used by UniformId and LocalSizeId");
+        check(constants.size() == ids.size(), "normalization retained duplicate constants or lost ID operands");
+        for (std::size_t index = 0; index < ids.size(); ++index) {
+            const auto found = constants.find(ids[index]);
+            check(found != constants.end() && found->second == std::vector<std::uint32_t>{values[index]}, "an annotation or execution mode ID lost its constant");
+        }
+    }
+    for (std::size_t index = 0; index < values.size(); ++index) {
+        auto changed = values;
+        ++changed[index];
+        const auto distinct = normalize(changed, 30u);
+        check(!distinct.empty() && distinct != normalized, "changing an annotation or execution mode constant did not change the normalized module");
+    }
+}
+
+void testNormalizationDecodesEmittedExtensionOpcodes() {
+    const auto module = [](std::uint32_t addend, std::uint32_t scope) {
+        auto words = computeModule(60u, {
+            spirvOp(3, spv::OpTypeFloat), 20u, 32u,
+            spirvOp(4, spv::OpTypeInt), 21u, 64u, 0u,
+            spirvOp(4, spv::OpConstant), 20u, addend, 0x3f800000u,
+            spirvOp(4, spv::OpConstant), 2u, scope, static_cast<std::uint32_t>(spv::ScopeSubgroup),
+        }, {
+            spirvOp(6, spv::OpFmaKHR), 20u, 40u, addend, addend, addend,
+            spirvOp(4, spv::OpReadClockKHR), 21u, 41u, scope,
+        });
+        return words;
+    };
+    const auto first = normalizedOrEmpty(module(30u, 31u), "a module with extension opcodes was not normalized");
+    const auto second = normalizedOrEmpty(module(35u, 36u), "a module with extension opcodes was not normalized");
+    check(!first.empty() && first == second, "modules that differ only in the ids of constants used by OpFmaKHR and OpReadClockKHR were normalized to different words");
+}
+
+void testNormalizationReadsSixtyFourBitSwitchLiterals() {
+    const auto module = computeModule(60u, {
+        spirvOp(4, spv::OpTypeInt), 30u, 64u, 0u,
+        spirvOp(5, spv::OpConstant), 30u, 31u, 5u, 0u,
+        spirvOp(4, spv::OpConstant), 2u, 32u, 3u,
+        spirvOp(4, spv::OpConstant), 2u, 33u, 3u,
+    }, {
+        spirvOp(3, spv::OpSelectionMerge), 40u, 0u,
+        spirvOp(6, spv::OpSwitch), 31u, 40u, 0u, 32u, 41u,
+        spirvOp(2, spv::OpLabel), 41u,
+        spirvOp(5, spv::OpIAdd), 2u, 12u, 33u, 32u,
+        spirvOp(3, spv::OpStore), 9u, 12u,
+        spirvOp(2, spv::OpBranch), 40u,
+        spirvOp(2, spv::OpLabel), 40u,
+    });
+    const auto normalized = normalizedOrEmpty(module, "a module with a 64-bit switch was not normalized");
+    const auto constants = constantsOf(normalized);
+    const auto switches = instructionsOf(normalized, spv::OpSwitch);
+    const auto adds = instructionsOf(normalized, spv::OpIAdd);
+    check(adds.size() == 1u && adds[0][3] == adds[0][4] && adds[0][3] != 32u, "the constant named by the 64-bit switch literal's high word was not renumbered");
+    check(switches.size() == 1u && switches[0][3] == 0u && switches[0][4] == 32u && switches[0][5] == 41u, "a 64-bit OpSwitch case literal or target was rewritten");
+    check(switches.size() == 1u && constants.contains(switches[0][1]) && constants.at(switches[0][1]) == std::vector<std::uint32_t>{5u, 0u}, "the 64-bit switch selector does not name its canonical constant");
+}
+
+void testNormalizationKeepsUnclassifiedSwitchSelectors() {
+    SpirvModule declarations;
+    declarations.EmitCapability(spv::CapabilityArbitraryPrecisionIntegersINTEL);
+    declarations.EmitExtension("SPV_INTEL_arbitrary_precision_integers");
+    const auto preamble = declarations.Finalize();
+    const auto module = [&](std::uint32_t middle) {
+        auto words = computeModule(60u, {
+            spirvOp(4, spv::OpTypeInt), 30u, 96u, 0u,
+            spirvOp(6, spv::OpConstant), 30u, 31u, 0u, 32u, 0u,
+            spirvOp(4, spv::OpConstant), 2u, middle, 3u,
+        }, {
+            spirvOp(3, spv::OpSelectionMerge), 40u, 0u,
+            spirvOp(7, spv::OpSwitch), 31u, 40u, 0u, middle, 0u, 41u,
+            spirvOp(2, spv::OpLabel), 41u,
+            spirvOp(3, spv::OpStore), 9u, middle,
+            spirvOp(2, spv::OpBranch), 40u,
+            spirvOp(2, spv::OpLabel), 40u,
+        });
+        words.insert(words.begin() + 7, preamble.begin() + 5, preamble.end());
+        return words;
+    };
+    const auto first = module(32u);
+    const auto second = module(33u);
+    const auto normalizedFirst = normalizedOrEmpty(first, "a module with a 96-bit switch was rejected");
+    const auto normalizedSecond = normalizedOrEmpty(second, "a module with a 96-bit switch was rejected");
+    check(normalizedFirst != normalizedSecond, "96-bit switch cases with different middle literal words normalized to the same words");
+    check(normalizedFirst == first && normalizedSecond == second, "normalization rewrote a module with a 96-bit switch");
+}
+
+void testTruncatedNamesAreRejected() {
+    const auto module = computeModule(20u, {spirvOp(1, spv::OpName), spirvOp(4, spv::OpConstant), 2u, 5u, 1u}, {spirvOp(5, spv::OpIAdd), 2u, 12u, 5u, 5u, spirvOp(3, spv::OpStore), 9u, 12u});
+    bool rejected = false;
+    try {
+        static_cast<void>(NormalizeSpirvConstants(module));
+    } catch (const std::exception&) {
+        rejected = true;
+    }
+    check(rejected, "an OpName without a target was normalized");
+}
+
+void testUntypedResultsAtTheBoundAreRejected() {
+    auto module = computeModule(20u, {}, {spirvOp(3, spv::OpStore), 9u, 9u});
+    const auto at = static_cast<std::size_t>(std::distance(module.begin(), std::find(module.begin() + 5, module.end(), spirvOp(2, spv::OpTypeVoid))));
+    bool rejected = false;
+    try {
+        module[at + 1u] = 20u;
+        static_cast<void>(NormalizeSpirvConstants(module));
+    } catch (const std::runtime_error&) {
+        rejected = true;
+    }
+    check(rejected, "an OpTypeVoid whose result reaches the bound was normalized");
+    module[at + 1u] = 19u;
+    check(!normalizedOrEmpty(module, "an OpTypeVoid at bound - 1 was not normalized").empty(), "an OpTypeVoid at bound - 1 was rejected");
+}
+
 int main() {
+    testNormalizedConstantsIgnoreDeadValuesAndDeclarationOrder();
+    testNormalizedConstantsDeclineIncompleteSwitchCases();
+    testNormalizedConstantsDeclineTruncatedMemoryOperands();
+    testNormalizedIdsStayBelowTheInputBound();
+    testNormalizedWordsIgnoreTheInputBoundAndAreIdempotent();
+    testNormalizationKeepsDecoratedConstants();
+    testNormalizationDropsDeadCompositeChains();
+    testNormalizationKeepsFloatBitPatternsApart();
+    testNormalizationDecodesSpecConstantOperations();
+    testNormalizationKeepsUnclassifiedExtendedInstructions();
+    testNormalizationDecodesKnownExtendedInstructions();
+    testNormalizationKeepsConditionalDecorationOperands();
+    testNormalizationKeepsUnclassifiedOperands();
+    testNormalizationKeepsIdOperands();
+    testNormalizationDecodesEmittedExtensionOpcodes();
+    testNormalizationReadsSixtyFourBitSwitchLiterals();
+    testNormalizationKeepsUnclassifiedSwitchSelectors();
+    testTruncatedNamesAreRejected();
+    testUntypedResultsAtTheBoundAreRejected();
     testFoldedBitcastsAndNanTests();
+    testFoldedBitNanTests();
     testFoldingLeavesNoDeadBlocksOrConstants();
     testIdsBeyondTheBoundAreRejected();
     testStructExtractsAreNotShuffled();
     testPrivateCompositeTableLoadFolding();
+    testSelectTreeOverSpecializedFormatFolds();
+    testSpecializedIdentitiesFold();
     testRepeatedTypesShareOneId();
     testOperandShapesDoNotCollide();
     testOperandKindsAgree();

@@ -17,10 +17,13 @@ def unique_json_keys(pairs):
 
 
 def validate(directory, json_output=False):
+    index = Path(directory) / "index.json"
     try:
         entries = suggest_patches.read_catalog(directory, object_pairs_hook=unique_json_keys)
     except RecursionError as error:
-        raise ValueError("index.json is nested too deeply") from error
+        raise ValueError(f"index.json is nested too deeply (input: {index})") from error
+    except ValueError as error:
+        raise ValueError(f"{error} (input: {index})") from error
     seen_ids = {}
     errors = 0
     records = []
@@ -33,10 +36,7 @@ def validate(directory, json_output=False):
                 raise ValueError("entry must be an object")
             for field in ("titleId", "contentVersion"):
                 suggest_patches.single_line(entry.get(field), field)
-            patch, targets, metadata = suggest_patches.validate_entry(directory, entry)
-            patch_data = tomllib.loads(patch.read_text(encoding="utf-8"))
-            if type(patch_data.get("format")) is not int or patch_data["format"] != 1:
-                raise ValueError("patch file must have format 1")
+            _, targets, metadata = suggest_patches.validate_entry(directory, entry)
             for name in targets:
                 suggest_patches.relative_path(name)
             identifier = metadata.get("id")

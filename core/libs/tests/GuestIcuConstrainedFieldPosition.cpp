@@ -1,4 +1,6 @@
 #include "prx/libSceIcu/libSceIcu.hpp"
+#include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include <array>
 #include <cerrno>
 #include <cstdint>
@@ -101,12 +103,34 @@ void Handles() {
     ucfpos_close_nid_postfix(position);
 }
 
+std::uintptr_t g_expectedHostWriteAddress = 0;
+std::size_t g_expectedHostWriteHits = 0;
+
+void ClobberErrnoHostWriteHook(std::uintptr_t address, std::size_t bytes) {
+    if (address == g_expectedHostWriteAddress && bytes == sizeof(std::int32_t)) ++g_expectedHostWriteHits;
+    errno = EIO;
+}
+
+struct ScopedHostWriteHook {
+    ScopedHostWriteHook() {
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&ClobberErrnoHostWriteHook);
+    }
+    ~ScopedHostWriteHook() {
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+    }
+};
+
 void GuestPointers() {
+    const ScopedHostWriteHook hostWriteHook;
     auto rejectsRuntime = [](auto&& call) {
         errno = 71;
+        const auto notImplemented = NotImplementedCalls_nid_no_patch();
         try {
             call();
-        } catch (const std::runtime_error&) {
+        } catch (const std::runtime_error& error) {
+            Require(std::strstr(error.what(), " called with an input the console module faults on") != nullptr,
+                    "faulted guest pointer reports a guest fault");
+            Require(NotImplementedCalls_nid_no_patch() == notImplemented, "faulted guest pointer did not reach NotImplemented_nid_no_patch");
             Require(errno == 71, "errno preserved across rejected guest pointer");
             return;
         }
@@ -148,8 +172,13 @@ void GuestPointers() {
     Require(position != nullptr, "open valid");
     ucfpos_constrainField_nid_postfix(position, 4, 2, &error);
 
-    rejectsRuntime([&] { ucfpos_open_nid_postfix(badInt); });
-    rejectsRuntime([&] { ucfpos_open_nid_postfix(roErrorZero); });
+    for (auto* ignoredError : {badInt, roErrorZero}) {
+        g_expectedHostWriteAddress = reinterpret_cast<std::uintptr_t>(ignoredError);
+        g_expectedHostWriteHits = 0;
+        auto* ignored = ucfpos_open_nid_postfix(ignoredError);
+        Require(ignored != nullptr && g_expectedHostWriteHits == 0, "open does not touch the error unless allocation fails");
+        ucfpos_close_nid_postfix(ignored);
+    }
     rejectsRuntime([&] { ucfpos_close_nid_postfix(badHandle); });
     rejectsRuntime([&] { ucfpos_getCategory_nid_postfix(position, badInt); });
     rejectsRuntime([&] { ucfpos_getCategory_nid_postfix(badHandle, &error); });
@@ -161,14 +190,39 @@ void GuestPointers() {
     rejectsRuntime([&] { ucfpos_constrainField_nid_postfix(badHandle, 1, 2, &error); });
     std::int32_t start = 11;
     std::int32_t limit = 22;
+    g_expectedHostWriteAddress = reinterpret_cast<std::uintptr_t>(badInt);
+    g_expectedHostWriteHits = 0;
     rejectsRuntime([&] { ucfpos_getIndexes_nid_postfix(position, badInt, &limit, &error); });
+    Require(g_expectedHostWriteHits == 1, "getIndexes bad start opens HostWrite");
     Require(limit == 22, "limit preserved on bad start");
+    g_expectedHostWriteAddress = reinterpret_cast<std::uintptr_t>(badInt);
+    g_expectedHostWriteHits = 0;
     rejectsRuntime([&] { ucfpos_getIndexes_nid_postfix(position, &start, badInt, &error); });
+    Require(g_expectedHostWriteHits == 1, "getIndexes bad limit opens HostWrite");
     Require(start == 11, "start preserved on bad limit");
+    g_expectedHostWriteAddress = reinterpret_cast<std::uintptr_t>(roErrorZero);
+    g_expectedHostWriteHits = 0;
     rejectsRuntime([&] { ucfpos_getIndexes_nid_postfix(position, roErrorZero, &limit, &error); });
+    Require(g_expectedHostWriteHits == 1, "getIndexes ro start opens HostWrite");
     Require(limit == 22, "limit preserved on ro start");
+    g_expectedHostWriteAddress = reinterpret_cast<std::uintptr_t>(roErrorZero);
+    g_expectedHostWriteHits = 0;
     rejectsRuntime([&] { ucfpos_getIndexes_nid_postfix(position, &start, roErrorZero, &error); });
+    Require(g_expectedHostWriteHits == 1, "getIndexes ro limit opens HostWrite");
     Require(start == 11, "start preserved on ro limit");
+
+    errno = EBUSY;
+    g_expectedHostWriteAddress = reinterpret_cast<std::uintptr_t>(&error);
+    g_expectedHostWriteHits = 0;
+    auto* opened = ucfpos_open_nid_postfix(&error);
+    Require(opened != nullptr && g_expectedHostWriteHits == 0 && errno == EBUSY, "open leaves the error alone and preserves host errno");
+    std::int32_t outStart = -1;
+    std::int32_t outLimit = -1;
+    g_expectedHostWriteAddress = reinterpret_cast<std::uintptr_t>(&outStart);
+    g_expectedHostWriteHits = 0;
+    ucfpos_getIndexes_nid_postfix(opened, &outStart, &outLimit, &error);
+    Require(outStart == 0 && outLimit == 0 && g_expectedHostWriteHits == 2 && errno == EBUSY, "getIndexes opens HostWrite and preserves host errno");
+    ucfpos_close_nid_postfix(opened);
 
     ucfpos_close_nid_postfix(position);
 #ifdef _WIN32

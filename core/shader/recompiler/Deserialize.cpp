@@ -187,19 +187,17 @@ int main(int argc, char** argv) {
         DeadCodeEliminator deadCodeEliminator;
 
         constantFolder.Fold(program);
-        ResolveControlFlowIdentities(program);
         deadCodeEliminator.RemoveIdentities(program);
         deadCodeEliminator.Eliminate(program);
         std::cout << "Fold/DCE pass 1 OK\n";
 
         ReadLaneEliminator readLaneEliminator;
-        const auto readLaneStats = readLaneEliminator.Eliminate(program, translateOptions.waveSize);
+        const auto readLaneStats = readLaneEliminator.Eliminate(program, translateOptions.waveSize, request.target.subgroupSize);
 
         std::cout << "ReadLaneEliminator rewrote " << readLaneStats.rewrittenReads << "\n";
 
         if (readLaneStats.rewrittenReads != 0u) {
             constantFolder.Fold(program);
-            ResolveControlFlowIdentities(program);
             deadCodeEliminator.RemoveIdentities(program);
             deadCodeEliminator.Eliminate(program);
         }

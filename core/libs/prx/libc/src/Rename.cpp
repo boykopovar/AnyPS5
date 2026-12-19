@@ -5,6 +5,10 @@
 #include <cerrno>
 #include <filesystem>
 #include <new>
+#ifdef __APPLE__
+#include <string>
+#include <sys/stat.h>
+#endif
 #ifdef _WIN32
 #include "prx/libc/include/WindowsVerbatimPath.hpp"
 #include <cstddef>
@@ -46,8 +50,9 @@ std::error_code RenameNative_nid_no_patch(const std::filesystem::path& source, c
         info->flags = replaceExisting | posixSemantics | (attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_READONLY) ? ignoreReadOnly : 0);
         info->nameBytes = static_cast<DWORD>(nameBytes);
         std::memcpy(info->name, target.c_str(), nameBytes);
-        const auto sourcePath = NativeVerbatimPath_nid_no_patch(source, error);
-        const auto& openSource = error ? source : sourcePath;
+        std::error_code sourceError;
+        const auto sourcePath = NativeVerbatimPath_nid_no_patch(source, sourceError);
+        const auto& openSource = sourceError ? source : sourcePath;
         const auto handle = CreateFileW(openSource.c_str(), DELETE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, nullptr);
         if (handle == INVALID_HANDLE_VALUE) return std::error_code(static_cast<int>(GetLastError()), std::system_category());
         constexpr auto renameInfoEx = static_cast<FILE_INFO_BY_HANDLE_CLASS>(22);
@@ -63,6 +68,23 @@ std::error_code RenameNative_nid_no_patch(const std::filesystem::path& source, c
     return error;
 #else
     fs::rename(source, destination, error);
+#ifdef __APPLE__
+    if (error == std::errc::permission_denied && replacesExisting) {
+        struct stat from{};
+        struct stat to{};
+        if (::lstat(source.c_str(), &from) == 0 && ::lstat(destination.c_str(), &to) == 0 && S_ISDIR(from.st_mode) && S_ISDIR(to.st_mode) && (to.st_mode & S_IWUSR) == 0) {
+            const auto target = "/.vol/" + std::to_string(to.st_dev) + "/" + std::to_string(to.st_ino);
+            const mode_t mode = to.st_mode & 07777;
+            if (::chmod(target.c_str(), mode | S_IWUSR) == 0) {
+                error.clear();
+                fs::rename(source, destination, error);
+                struct stat left{};
+                if (::stat(target.c_str(), &left) == 0 && left.st_ino == to.st_ino) ::chmod(target.c_str(), mode);
+            }
+        }
+    }
+#endif
+    if (error == std::errc::file_exists) return std::make_error_code(std::errc::directory_not_empty);
     return error;
 #endif
 }
@@ -107,11 +129,12 @@ static int RenamePath_nid_no_patch(const std::filesystem::path& source, const st
     namespace fs = std::filesystem;
     std::error_code error;
 #ifdef _WIN32
-    std::error_code verbatimError;
-    const auto verbatimSource = NativeVerbatimPath_nid_no_patch(source, verbatimError);
-    const auto& actualSource = verbatimError ? source : verbatimSource;
-    const auto verbatimDest = NativeVerbatimPath_nid_no_patch(destination, verbatimError);
-    const auto& actualDest = verbatimError ? destination : verbatimDest;
+    std::error_code sourceVerbatimError;
+    const auto verbatimSource = NativeVerbatimPath_nid_no_patch(source, sourceVerbatimError);
+    const auto& actualSource = sourceVerbatimError ? source : verbatimSource;
+    std::error_code destVerbatimError;
+    const auto verbatimDest = NativeVerbatimPath_nid_no_patch(destination, destVerbatimError);
+    const auto& actualDest = destVerbatimError ? destination : verbatimDest;
 #else
     const auto& actualSource = source;
     const auto& actualDest = destination;
@@ -120,7 +143,7 @@ static int RenamePath_nid_no_patch(const std::filesystem::path& source, const st
     if (error && error != std::errc::no_such_file_or_directory) return FilesystemError(error);
     if (sourceStatus.type() == fs::file_type::not_found) return GuestEnoent;
 
-    const bool sourceIsDirectory = fs::is_directory(sourceStatus) && !IsWindowsLink(source);
+    const bool sourceIsDirectory = fs::is_directory(sourceStatus) && !IsWindowsLink(actualSource);
     fs::path strippedDest = actualDest;
     if (sourceIsDirectory) {
         while (!strippedDest.has_filename() && strippedDest != strippedDest.parent_path()) strippedDest = strippedDest.parent_path();
@@ -138,7 +161,7 @@ static int RenamePath_nid_no_patch(const std::filesystem::path& source, const st
     const auto destinationStatus = LinkStatus(checkedDest, error);
     if (error && error != std::errc::no_such_file_or_directory) return FilesystemError(error);
     const bool destinationExists = destinationStatus.type() != fs::file_type::not_found;
-    const bool destinationIsDirectory = destinationExists && fs::is_directory(destinationStatus) && !IsWindowsLink(destination);
+    const bool destinationIsDirectory = destinationExists && fs::is_directory(destinationStatus) && !IsWindowsLink(checkedDest);
     bool sameFile = false;
     if (destinationExists) {
         error.clear();
@@ -160,12 +183,14 @@ static int RenamePath_nid_no_patch(const std::filesystem::path& source, const st
         const auto relative = canonicalDestination.lexically_relative(canonicalSource);
         if (!relative.empty() && *relative.begin() != "..") return GuestEinval;
     }
+#ifdef _WIN32
     if (destinationExists && !sameFile && destinationIsDirectory) {
         error.clear();
         if (!fs::is_empty(checkedDest, error)) {
             return error ? FilesystemError(error) : GuestEnotempty;
         }
     }
+#endif
     error = RenameNative_nid_no_patch(actualSource, checkedDest, destinationExists && (!sourceIsDirectory || !sameFile));
     return error ? FilesystemError(error) : 0;
 }

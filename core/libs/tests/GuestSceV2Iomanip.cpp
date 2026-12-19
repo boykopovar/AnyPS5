@@ -1,9 +1,11 @@
 #include "prx/libc/include/Api.hpp"
+#include "prx/libc/include/GuestLocale.hpp"
 
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <initializer_list>
 #include <stdexcept>
 
 namespace {
@@ -52,6 +54,10 @@ SceV2StreamManipulator Make(int kind, std::int64_t argument) {
 }
 
 int main() {
+    if (_ZNSt8__sce_v27_BADOFFE_nid_postfix != -1) {
+        std::fputs("sce v2 bad stream offset is not -1\n", stderr);
+        return EXIT_FAILURE;
+    }
     for (const auto& entry : Cases) {
         std::uint64_t words[9];
         for (int i = 0; i < 9; ++i) words[i] = 0x1111111111111111ULL * static_cast<std::uint64_t>(i + 1);
@@ -78,6 +84,20 @@ int main() {
         std::fprintf(stderr, "sce v2 iomanip: %s: argument %llx flags %x precision %llx\n", entry.label,
             static_cast<unsigned long long>(manipulator.argument), flags, static_cast<unsigned long long>(precision));
         return EXIT_FAILURE;
+    }
+    for (const std::int64_t width : {std::int64_t{0}, std::int64_t{-1}, std::int64_t{0x123456789ab}}) {
+        GuestLocale::SceV2IosBase stream{};
+        stream.precision = 13;
+        stream.flags = 9;
+        stream.width = 21;
+        const auto manipulator = _ZNSt8__sce_v24setwEx_nid_postfix(width);
+        manipulator.function(&stream, manipulator.argument);
+        if (stream.width != width || stream.precision != 13 || stream.flags != 9) return EXIT_FAILURE;
+        try {
+            manipulator.function(nullptr, manipulator.argument);
+            return EXIT_FAILURE;
+        } catch (const std::invalid_argument&) {
+        }
     }
     return EXIT_SUCCESS;
 }

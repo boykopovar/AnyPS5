@@ -27,6 +27,14 @@ namespace ShaderRecompiler
             return value;
         }
 
+        std::uint32_t NarrowWaveLane(SpirvEmitterState& state) {
+            return EmitBinaryU32(state, spv::OpBitwiseAnd, EmitLocalInvocationIndex(state), ConstantU32(state, state.program.WaveSize() - 1u));
+        }
+
+        std::uint32_t NarrowWaveBase(SpirvEmitterState& state) {
+            return EmitBinaryU32(state, spv::OpISub, NarrowWaveLane(state), HostInvocationId(state));
+        }
+
         std::uint32_t SpannedLane(SpirvEmitterState& state) {
             return EmitBinaryU32(state, spv::OpBitwiseAnd, EmitLocalInvocationIndex(state), ConstantU32(state, 63u));
         }
@@ -145,7 +153,7 @@ namespace ShaderRecompiler
     }
 
     void EmitSubgroupBallotFindLsb(SpirvEmitterState& state, std::uint32_t result, std::uint32_t ballot) {
-        if (state.spannedWave) {
+        if (state.spannedWave || state.narrowWave) {
             const auto low = state.module.AllocateId();
             const auto high = state.module.AllocateId();
             state.module.AddFunction(spv::OpCompositeExtract, TypeU32(state), low, ballot, 0u);
@@ -179,12 +187,36 @@ namespace ShaderRecompiler
         state.module.AddFunction(spv::OpGroupNonUniformShuffle, type, result, ConstantU32(state, spv::ScopeSubgroup), value, lane);
     }
 
+    bool WaveSumUsable(const SpirvEmitterState& state) {
+        if (state.spannedWave || HostSubgroupSingleLane(state) || state.program.WaveSize() / state.laneCount > state.hostSubgroupSize) return false;
+        const auto supports = [&](spv::Capability capability) {
+            return std::find(state.supportedCapabilities.begin(), state.supportedCapabilities.end(), static_cast<std::uint32_t>(capability)) != state.supportedCapabilities.end();
+        };
+        const bool clustered = std::min(state.hostSubgroupSize, state.program.WaveSize() / state.laneCount) < state.hostSubgroupSize;
+        return supports(spv::CapabilityGroupNonUniformArithmetic) && (!clustered || supports(spv::CapabilityGroupNonUniformClustered));
+    }
+
+    bool EmitWaveSum(SpirvEmitterState& state, std::uint32_t result, std::uint32_t value) {
+        if (!WaveSumUsable(state)) return false;
+        const auto cluster = std::min(state.hostSubgroupSize, state.program.WaveSize() / state.laneCount);
+        const bool clustered = cluster < state.hostSubgroupSize;
+        state.module.EmitCapability(spv::CapabilityGroupNonUniformArithmetic);
+        if (!clustered) {
+            state.module.AddFunction(spv::OpGroupNonUniformIAdd, TypeU32(state), result, ConstantU32(state, spv::ScopeSubgroup), static_cast<std::uint32_t>(spv::GroupOperationReduce), value);
+            return true;
+        }
+        state.module.EmitCapability(spv::CapabilityGroupNonUniformClustered);
+        state.module.AddFunction(spv::OpGroupNonUniformIAdd, TypeU32(state), result, ConstantU32(state, spv::ScopeSubgroup), static_cast<std::uint32_t>(spv::GroupOperationClusteredReduce), value, ConstantU32(state, cluster));
+        return true;
+    }
+
     void EmitSubgroupShuffleInHalf(SpirvEmitterState& state, std::uint32_t type, std::uint32_t result, std::uint32_t value, std::uint32_t lane) {
         if (!state.spannedWave) {
             EmitSubgroupShuffle(state, type, result, value, EmitHostSubgroupLane(state, lane));
             return;
         }
-        if (state.spannedAnySubgroup) {
+        const bool exchangeable = type == TypeBool(state) || type == TypeU32(state) || type == TypeF32(state);
+        if (state.spannedAnySubgroup || (state.spannedShuffleThroughMemory && exchangeable)) {
             const auto half = EmitBinaryU32(state, spv::OpBitwiseAnd, SpannedLane(state), ConstantU32(state, 32u));
             SpannedShuffle(state, type, result, value, EmitBinaryU32(state, spv::OpBitwiseOr, half, EmitBinaryU32(state, spv::OpBitwiseAnd, lane, ConstantU32(state, 31u))));
             return;
@@ -202,6 +234,7 @@ namespace ShaderRecompiler
 
     std::uint32_t EmitSubgroupLocalInvocationId(SpirvEmitterState& state) {
         if (state.spannedWave) return SpannedLane(state);
+        if (state.narrowWave) return NarrowWaveLane(state);
         const auto value = HostInvocationId(state);
         if (state.splitSubgroup) return EmitBinaryU32(state, spv::OpBitwiseAnd, value, ConstantU32(state, 31u));
         return state.laneHalf == 0 ? value : EmitAddU32(state, value, ConstantU32(state, 32));
@@ -209,12 +242,29 @@ namespace ShaderRecompiler
 
     std::uint32_t EmitHostSubgroupLane(SpirvEmitterState& state, std::uint32_t lane) {
         if (state.spannedWave) return lane;
+        if (state.narrowWave) return EmitBinaryU32(state, spv::OpBitwiseAnd, EmitBinaryU32(state, spv::OpISub, lane, NarrowWaveBase(state)), ConstantU32(state, state.hostSubgroupSize - 1u));
         if (!state.splitSubgroup) return lane;
         const auto base = EmitBinaryU32(state, spv::OpBitwiseAnd, HostInvocationId(state), ConstantU32(state, ~31u));
         return EmitAddU32(state, base, lane);
     }
 
     std::uint32_t EmitWaveBallot(SpirvEmitterState& state, std::uint32_t ballot) {
+        if (state.narrowWave) {
+            const auto base = NarrowWaveBase(state);
+            const auto own = state.module.AllocateId();
+            state.module.AddFunction(spv::OpCompositeExtract, TypeU32(state), own, ballot, 0u);
+            const auto placed = EmitBinaryU32(state, spv::OpShiftLeftLogical, own, EmitBinaryU32(state, spv::OpBitwiseAnd, base, ConstantU32(state, 31u)));
+            auto low = placed;
+            auto high = ConstantU32(state, 0u);
+            if (state.program.WaveSize() == 64u) {
+                const auto upper = Binary(state, spv::OpUGreaterThanEqual, TypeBool(state), base, ConstantU32(state, 32u));
+                low = Select(state, TypeU32(state), upper, ConstantU32(state, 0u), placed);
+                high = Select(state, TypeU32(state), upper, placed, ConstantU32(state, 0u));
+            }
+            const auto result = state.module.AllocateId();
+            state.module.AddFunction(spv::OpCompositeConstruct, TypeU32Vector(state, 4u), result, low, high, ConstantU32(state, 0u), ConstantU32(state, 0u));
+            return result;
+        }
         if (!state.splitSubgroup) return ballot;
         const auto word = EmitBinaryU32(state, spv::OpShiftRightLogical, HostInvocationId(state), ConstantU32(state, 5u));
         const auto mask = state.module.AllocateId();
@@ -336,6 +386,11 @@ namespace ShaderRecompiler
 
     std::uint32_t EmitDppQuadRead(SpirvEmitterState& state, std::uint32_t type, std::uint32_t value, std::uint32_t control) {
         state.module.EmitCapability(spv::CapabilityGroupNonUniformQuad);
+        if (control == (control & 3u) * 0x55u) {
+            const auto broadcast = state.module.AllocateId();
+            state.module.AddFunction(spv::OpGroupNonUniformQuadBroadcast, type, broadcast, ConstantU32(state, spv::ScopeSubgroup), value, ConstantU32(state, control & 3u));
+            return broadcast;
+        }
         const auto quadLane = EmitBinaryU32(state, spv::OpBitwiseAnd, EmitSubgroupLocalInvocationId(state), ConstantU32(state, 3u));
         const auto shift = EmitBinaryU32(state, spv::OpShiftLeftLogical, quadLane, ConstantU32(state, 1u));
         const auto source = EmitBinaryU32(state, spv::OpBitwiseAnd, EmitBinaryU32(state, spv::OpShiftRightLogical, ConstantU32(state, control), shift), ConstantU32(state, 3u));
