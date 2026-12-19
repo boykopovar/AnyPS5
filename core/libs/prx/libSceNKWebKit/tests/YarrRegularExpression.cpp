@@ -232,6 +232,17 @@ void TestGuestPointers() {
     Destroy(&source);
     Require(live.size() == 1);
 
+    RegularExpression invalidTarget{};
+    invalidTarget.d = reinterpret_cast<RegularExpressionPrivate*>(std::uintptr_t{0x10});
+    Require(ThrowsInvalid([&] { Assign(&invalidTarget, &expression); }));
+    Require(invalidTarget.d == reinterpret_cast<RegularExpressionPrivate*>(std::uintptr_t{0x10}));
+    Require(expression.d == d && d->refCount == 1 && live.size() == 1);
+    RegularExpressionPrivate zeroState{};
+    RegularExpression zeroTarget{&zeroState};
+    Require(ThrowsInvalid([&] { Assign(&zeroTarget, &expression); }));
+    Require(zeroTarget.d == &zeroState && zeroState.refCount == 0);
+    Require(expression.d == d && d->refCount == 1 && live.size() == 1);
+
     Destroy(&expression);
     Require(live.empty());
 }
