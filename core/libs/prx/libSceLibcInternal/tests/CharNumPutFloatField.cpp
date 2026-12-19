@@ -179,6 +179,11 @@ void CheckErrors() {
     Require(Throws([&] { FloatPut(nullptr, GuestLocale::OutputIterator{false, &stream.buffer}, nullptr, '*', digits, 3); }), "char _Fput rejects null stream");
     GuestLocale::IosBase noLocale{};
     Require(Throws([&] { FloatPut(nullptr, GuestLocale::OutputIterator{false, &stream.buffer}, &noLocale, '*', digits, 3); }), "char _Fput rejects stream without locale");
+    auto* const unmappedStream = reinterpret_cast<GuestLocale::IosBase*>(std::uintptr_t{0x10});
+    Require(Throws([&] { FloatPut(nullptr, GuestLocale::OutputIterator{false, &stream.buffer}, unmappedStream, '*', digits, 3); }), "char _Fput rejects an unreadable stream");
+    GuestLocale::IosBase unmappedLocale{};
+    unmappedLocale.locale = reinterpret_cast<GuestLocale::Implementation**>(std::uintptr_t{0x10});
+    Require(Throws([&] { FloatPut(nullptr, GuestLocale::OutputIterator{false, &stream.buffer}, &unmappedLocale, '*', digits, 3); }), "char _Fput rejects an unreadable locale pointer");
     Require(Throws([&] { FloatPut(nullptr, GuestLocale::OutputIterator{false, &stream.buffer}, &ios, '*', nullptr, 1); }), "char _Fput rejects null digits with positive count");
 }
 
