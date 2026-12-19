@@ -167,6 +167,8 @@ ShaderStageInputInfo BuildShaderStageInputInfo(ShaderStageKind stage, const Gues
         pixelStorage.psDitheredAlphaToCoverage = pixel.ditheredAlphaToCoverage;
         pixelStorage.psDitheredAlphaSamples = pixel.ditheredAlphaSamples;
         pixelStorage.psSingleSampleDither = pixel.singleSampleDither;
+        pixelStorage.psDitheredAlphaPixelOrder = pixel.ditheredAlphaPixelOrder;
+        if (pixel.ditheredAlphaPixelOrder != 0xe4 && (!pixel.alphaToCoverage || !pixel.ditheredAlphaToCoverage || (pixel.singleSampleDither != SingleSampleDither::Rounded18701 && (pixel.singleSampleDither != SingleSampleDither::None || pixel.ditheredAlphaSamples != 8u)))) throw std::runtime_error("ShaderInputInfoBuilder: a dithered alpha pixel order needs rounded single-sample or eight-sample alpha-to-coverage");
         if (pixel.singleSampleDither != SingleSampleDither::None && (!pixel.alphaToCoverage || !pixel.ditheredAlphaToCoverage || pixel.ditheredAlphaSamples != 1u)) throw std::runtime_error("single-sample dither requires enabled single-sample alpha-to-coverage");
         if (pixel.singleSampleDither != SingleSampleDither::None && pixel.singleSampleDither != SingleSampleDither::E701 && pixel.singleSampleDither != SingleSampleDither::Rounded18701) throw std::runtime_error("unsupported single-sample alpha-to-coverage dither");
         if (pixel.ditheredAlphaToCoverage && pixel.singleSampleDither == SingleSampleDither::None && pixel.ditheredAlphaSamples != 2u && pixel.ditheredAlphaSamples != 8u) throw std::runtime_error("unsupported dithered alpha-to-coverage sample count");

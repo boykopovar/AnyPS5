@@ -361,7 +361,13 @@ void writePixelInfo(Writer& writer, const ShaderPixelStageInfo& info) {
     } else if (info.ditheredAlphaToCoverage && info.ditheredAlphaSamples != 2u && info.ditheredAlphaSamples != 8u) {
         throw std::runtime_error("RequestSerializer: invalid dithered alpha-to-coverage sample count");
     }
-    writer.WriteU8(dither);
+    if (info.ditheredAlphaPixelOrder != 0xe4u) {
+        if (!info.ditheredAlphaToCoverage || dither == 2u || dither == 3u) throw std::runtime_error("RequestSerializer: a dithered alpha pixel order without rounded alpha-to-coverage");
+        writer.WriteU8(dither | 0x80u);
+        writer.WriteU8(info.ditheredAlphaPixelOrder);
+    } else {
+        writer.WriteU8(dither);
+    }
     writer.WriteBool(info.frontFaceAllBits);
     writer.WriteU8(info.quadPixelMask);
     for (const std::uint16_t mask : info.quadSampleMask) writer.WriteU32(mask);
@@ -456,7 +462,12 @@ ShaderPixelStageInfo readPixelInfo(Reader& reader, std::uint32_t version) {
     if (version >= 19u) info.rasterPrimitive = readRasterPrimitive(reader);
     if (version >= 23u) info.layerExported = reader.ReadBool();
     if (version >= 25u) {
-        const auto dither = reader.ReadU8();
+        auto dither = reader.ReadU8();
+        if (version >= 69u && (dither & 0x80u) != 0u) {
+            dither &= 0x7fu;
+            info.ditheredAlphaPixelOrder = reader.ReadU8();
+            if (info.ditheredAlphaPixelOrder == 0xe4u || (dither != 1u && dither != 4u)) throw std::runtime_error("RequestSerializer: invalid dithered alpha pixel order");
+        }
         if (dither > (version >= 63u ? 4u : version >= 47u ? 2u : 1u)) throw std::runtime_error("RequestSerializer: invalid alpha-to-coverage dither value");
         info.ditheredAlphaToCoverage = dither != 0u;
         info.ditheredAlphaSamples = dither >= 3u ? 1u : dither == 2u ? 2u : 8u;
@@ -928,7 +939,7 @@ std::string RequestSerializer::Serialize(const RecompileRequest& request) const 
     std::string buffer;
     Writer writer(buffer);
     writer.WriteU32(0x41505335u);
-    writer.WriteU32(68u);
+    writer.WriteU32(69u);
     writeShaderBinary(writer, request.shader);
     writeGuestContext(writer, request.context);
     writeSpirvTarget(writer, request.target);
@@ -1005,7 +1016,7 @@ DeserializedRequest RequestSerializer::Deserialize(std::string_view text) const 
     Reader reader(decoded);
     if (reader.ReadU32() != 0x41505335u) throw std::runtime_error("invalid recompile request signature");
     const auto version = reader.ReadU32();
-    if (version < 1u || version > 68u || version == 50u || (version >= 58u && version <= 61u)) throw std::runtime_error("unsupported recompile request serialization version");
+    if (version < 1u || version > 69u || version == 50u || (version >= 58u && version <= 61u)) throw std::runtime_error("unsupported recompile request serialization version");
     DeserializedRequest result{};
     result.request.shader = readShaderBinary(reader, result.shaderCode, result.shaderHeader);
     result.request.context = readGuestContext(reader, result, version);

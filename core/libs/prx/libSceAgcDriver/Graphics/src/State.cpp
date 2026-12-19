@@ -266,11 +266,23 @@ constexpr std::uint32_t ShaderControlMask = ~(0x0000f870u | 0x00020600u | 0x0001
 constexpr std::uint32_t PixelStageRunsMask = 0x000207c7u;
 constexpr std::uint32_t AlphaToCoverageMask = ~0x0001ff00u;
 constexpr std::uint32_t AlphaToCoverageUndithered = 0x0000aa01u;
-constexpr std::uint32_t AlphaToCoverageDithered = 0x00018701u;
 constexpr std::uint32_t AlphaToCoverageTwoSampleDithered = 0x0000e701u;
 
+bool roundedAlphaToCoverageWord(std::uint32_t word) {
+    return (word & ~0x0000ff00u) == 0x00010001u;
+}
+
 bool ditheredAlphaToCoverageWord(std::uint32_t word) {
-    return word == AlphaToCoverageDithered || word == AlphaToCoverageTwoSampleDithered;
+    return roundedAlphaToCoverageWord(word) || word == AlphaToCoverageTwoSampleDithered;
+}
+
+std::uint8_t roundedAlphaPixelOrder(std::uint32_t word) {
+    std::uint8_t order = 0;
+    for (std::uint32_t pixel = 0; pixel < 4u; ++pixel) {
+        const auto offset = (word >> (8u + ((pixel >> 1u) + (pixel & 1u) * 2u) * 2u)) & 3u;
+        order |= static_cast<std::uint8_t>(((offset + 1u) & 3u) << (pixel * 2u));
+    }
+    return order;
 }
 
 bool alphaToCoverageDisabled(const Registers& cx) {
@@ -1894,7 +1906,8 @@ State DecodeState(const QueueState& queue, bool vertexWorkgroup) {
         result.ditheredAlphaSamples = 1;
         result.singleSampleDither = alpha == AlphaToCoverageTwoSampleDithered ? ShaderRecompiler::SingleSampleDither::E701 : ShaderRecompiler::SingleSampleDither::Rounded18701;
     }
-    if (result.ditheredAlphaToCoverage && !singleSampleDither && alpha == AlphaToCoverageDithered) {
+    if (result.ditheredAlphaToCoverage && roundedAlphaToCoverageWord(alpha)) result.ditheredAlphaPixelOrder = roundedAlphaPixelOrder(alpha);
+    if (result.ditheredAlphaToCoverage && !singleSampleDither && roundedAlphaToCoverageWord(alpha)) {
         Require(ditheredAlphaSamplesSupported(cx), "dithered alpha-to-coverage requires eight matched raster/DB_EQAA samples and one pixel iteration");
         Require(!result.customSampleLocations, "dithered alpha-to-coverage with custom sample locations is unsupported");
     }
@@ -3130,10 +3143,10 @@ std::string DrawRejection(const QueueState& queue, bool indexed) {
             if (auto reason = nonzero(cx, 0x2dc, alphaDisabled ? AlphaToCoverageMask & ~1u : AlphaToCoverageMask, "dithered or rounded alpha-to-coverage"); !reason.empty()) return reason;
         }
         const bool singleSampleDither = singleSampleDitheredAlphaSupported(cx);
-        if (!alphaDisabled && !singleSampleDither && word == AlphaToCoverageDithered && !ditheredAlphaSamplesSupported(cx)) return "AGC graphics: dithered alpha-to-coverage requires eight matched raster/DB_EQAA samples and one pixel iteration";
+        if (!alphaDisabled && !singleSampleDither && roundedAlphaToCoverageWord(word) && !ditheredAlphaSamplesSupported(cx)) return "AGC graphics: dithered alpha-to-coverage requires eight matched raster/DB_EQAA samples and one pixel iteration";
         if (!alphaDisabled && !singleSampleDither && word == AlphaToCoverageTwoSampleDithered && !twoSampleDitheredAlphaSamplesSupported(cx)) return "AGC graphics: DB_ALPHA_TO_MASK 0xe701 requires two matched raster/DB_EQAA samples and one pixel iteration";
         if (!alphaDisabled && ditheredAlphaToCoverageWord(word)) {
-            if (!singleSampleDither && word == AlphaToCoverageDithered && !ditheredAlphaLocationsSupported(cx)) return "AGC graphics: dithered alpha-to-coverage with custom sample locations is unsupported";
+            if (!singleSampleDither && roundedAlphaToCoverageWord(word) && !ditheredAlphaLocationsSupported(cx)) return "AGC graphics: dithered alpha-to-coverage with custom sample locations is unsupported";
             if (!singleSampleDither && word == AlphaToCoverageTwoSampleDithered && !twoSampleDitheredAlphaLocationsSupported(cx)) return "AGC graphics: DB_ALPHA_TO_MASK 0xe701 is supported only with the two-sample locations (4,4),(-4,-4) or (-4,4),(4,-4) in every pixel";
             std::uint32_t format = 0;
             if (value(cx, 0x1c5, format)) {

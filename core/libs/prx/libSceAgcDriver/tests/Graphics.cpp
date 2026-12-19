@@ -6441,13 +6441,14 @@ void TwoSampleDitheredAlphaToCoverageTests() {
     singleSample.context[0x292] = 2;
     singleSample.context[0x203] &= ~0x800u;
     singleSample.context[0x201] = 0;
-    for (const auto alpha : {0xe701u, 0x18701u}) {
+    for (const auto alpha : {0xe701u, 0x18701u, 0x16c01u, 0x1aa01u}) {
         singleSample.context[0x2dc] = alpha;
         for (const auto format : {4u, 9u}) {
             singleSample.context[0x1c5] = format;
             const auto decoded = AgcDriver::Graphics::DecodeState(singleSample);
             const auto pattern = alpha == 0xe701u ? ShaderRecompiler::SingleSampleDither::E701 : ShaderRecompiler::SingleSampleDither::Rounded18701;
             Require(decoded.alphaToCoverage && decoded.ditheredAlphaToCoverage && decoded.ditheredAlphaSamples == 1u && decoded.singleSampleDither == pattern && decoded.samples == 1u, "a measured single-sample dither did not reach the shader state");
+            Require(decoded.ditheredAlphaPixelOrder == (alpha == 0x16c01u ? 0x8du : alpha == 0x1aa01u ? 0xffu : 0xe4u), "a rounded alpha-to-coverage word did not select the quad pixels of its offsets");
             Require(AgcDriver::Graphics::DrawRejection(singleSample, false).empty(), "the precheck refused a measured single-sample dither");
             Require(AgcDriver::Graphics::CanonicalPipelineState(decoded).singleSampleDither == ShaderRecompiler::SingleSampleDither::None, "shader-only alpha dither entered the pipeline journal state");
             for (const auto& locations : std::array{
@@ -6523,6 +6524,12 @@ void AlphaToCoverageTests() {
     const auto ditheredState = AgcDriver::Graphics::DecodeState(dithered);
     Require(ditheredState.alphaToCoverage && ditheredState.samples == 8, "default dither did not enable eight-sample coverage");
     Require(ditheredState.ditheredAlphaToCoverage && ditheredState.ditheredAlphaSamples == 8, "default dither did not reach the shader state");
+    Require(ditheredState.ditheredAlphaPixelOrder == 0xe4u, "the default dither reordered its measured quad pixels");
+    dithered.context[0x2dc] = 0x16c01;
+    Require(AgcDriver::Graphics::DrawRejection(dithered, false).empty(), "eight-sample rounded alpha-to-coverage with other offsets was refused");
+    const auto permuted = AgcDriver::Graphics::DecodeState(dithered);
+    Require(permuted.ditheredAlphaToCoverage && permuted.ditheredAlphaSamples == 8 && permuted.ditheredAlphaPixelOrder == 0x8du, "eight-sample rounded alpha-to-coverage did not take the quad pixels of its offsets");
+    dithered.context[0x2dc] = 0x18701;
     for (const auto eqaa : {0x00133333u, 0x00132303u, 0x00133203u, 0x00333303u}) {
         dithered.context[0x201] = eqaa;
         expectFailure([&] { AgcDriver::Graphics::DecodeState(dithered); }, "DB_EQAA");
@@ -6557,7 +6564,7 @@ void AlphaToCoverageTests() {
     Require(AgcDriver::Graphics::DecodeState(queue).alphaToCoverage, "the existing undithered single-sample state changed under the shader disable override");
     Require(AgcDriver::Graphics::DrawRejection(queue, false).empty(), "the precheck changed the existing undithered single-sample state under the shader disable override");
     queue.context[0x203] &= ~0x800u;
-    for (const auto control : {0x8701u, 0x1aa01u, 0xaa03u}) {
+    for (const auto control : {0x8701u, 0x1aa03u, 0xaa03u, 0x16c00u | 0x20001u}) {
         queue.context[0x2dc] = control;
         expectFailure([&] { AgcDriver::Graphics::DecodeState(queue); }, "alpha-to-coverage");
         Require(AgcDriver::Graphics::DrawRejection(queue, false).find("alpha-to-coverage") != std::string::npos, "the precheck accepted unsupported alpha-to-coverage");
