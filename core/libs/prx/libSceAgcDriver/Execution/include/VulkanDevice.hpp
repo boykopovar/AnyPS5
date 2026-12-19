@@ -52,9 +52,12 @@ struct DeviceQueuePlan {
     std::uint32_t sparseIndex = 0;
     bool present = false;
     std::uint32_t presentIndex = 0;
+    bool transfer = false;
+    std::uint32_t transferFamily = 0;
+    std::uint32_t transferIndex = 0;
 };
 
-DeviceQueuePlan PlanDeviceQueues(std::span<const VkQueueFamilyProperties> families, std::uint32_t family, bool settles, bool sparseBinding, bool presents);
+DeviceQueuePlan PlanDeviceQueues(std::span<const VkQueueFamilyProperties> families, std::uint32_t family, bool settles, bool sparseBinding, bool presents, bool transfers = false);
 
 enum class PresentationRejection { None, MissingSwapchain, NoSurfaceQueue };
 

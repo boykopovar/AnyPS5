@@ -27,6 +27,9 @@ public:
     std::size_t Size() const { return size; }
     bool Mapped() const { return mapping != nullptr; }
     void Invalidate();
+    VkDeviceMemory Memory() const { return memory; }
+    VkDeviceSize MemoryOffset() const { return offset; }
+    std::uint32_t MemoryType() const { return memoryType; }
 
 private:
     Buffer(const Context& context, std::size_t size, VkBufferUsageFlags usage, VkMemoryPropertyFlags properties, bool headroom);

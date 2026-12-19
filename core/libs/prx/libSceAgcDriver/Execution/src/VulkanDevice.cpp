@@ -6,6 +6,7 @@
 #include "prx/libc/include/PreciseWait.hpp"
 #include "prx/libSceAgcDriver/Execution/include/FrameDumpIo.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/PipelineSpecialization.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/VertexInput.hpp"
 #include "prx/libSceAgcDriver/Execution/include/CaptureTrace.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Mutex.hpp"
@@ -262,7 +263,23 @@ std::string ComputePipelineBuildDetails(std::uint64_t program, ComputeBuildOrigi
     return text;
 }
 
-DeviceQueuePlan PlanDeviceQueues(std::span<const VkQueueFamilyProperties> families, std::uint32_t family, bool settles, bool sparseBinding, bool presents) {
+namespace {
+
+void planTransferQueue(DeviceQueuePlan& plan, std::span<const VkQueueFamilyProperties> families, std::uint32_t family) {
+    for (std::uint32_t i = 0; i < families.size(); ++i) {
+        if (i == family || (families[i].queueFlags & VK_QUEUE_TRANSFER_BIT) == 0 || (families[i].queueFlags & (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT)) != 0) continue;
+        std::uint32_t taken = 0;
+        if (plan.settle && plan.settleFamily == i) taken = std::max(taken, plan.settleIndex + 1);
+        if (plan.sparseFamily == i) taken = std::max(taken, plan.sparseIndex + 1);
+        if (families[i].queueCount <= taken) continue;
+        plan.transfer = true;
+        plan.transferFamily = i;
+        plan.transferIndex = taken;
+        return;
+    }
+}
+
+DeviceQueuePlan planSharedQueues(std::span<const VkQueueFamilyProperties> families, std::uint32_t family, bool settles, bool sparseBinding, bool presents) {
     DeviceQueuePlan plan;
     const auto count = static_cast<std::uint32_t>(families.size());
     if (settles) {
@@ -303,6 +320,14 @@ DeviceQueuePlan PlanDeviceQueues(std::span<const VkQueueFamilyProperties> famili
     } else {
         plan.sparseBinding = family < count && (families[family].queueFlags & VK_QUEUE_SPARSE_BINDING_BIT) != 0;
     }
+    return plan;
+}
+
+}
+
+DeviceQueuePlan PlanDeviceQueues(std::span<const VkQueueFamilyProperties> families, std::uint32_t family, bool settles, bool sparseBinding, bool presents, bool transfers) {
+    auto plan = planSharedQueues(families, family, settles, sparseBinding, presents);
+    if (transfers) planTransferQueue(plan, families, family);
     return plan;
 }
 
@@ -925,6 +950,9 @@ struct VulkanDevice::State {
     std::uint32_t sparseIndex = 0;
     VkQueue sparseQueue = VK_NULL_HANDLE;
     std::mutex sparseQueueMutex;
+    VkQueue transferQueue = VK_NULL_HANDLE;
+    std::uint32_t transferFamily = 0;
+    std::mutex transferQueueMutex;
     VkQueue settleQueue = VK_NULL_HANDLE;
     std::uint32_t settleFamily = 0;
     VkCommandPool settlePool = VK_NULL_HANDLE;
@@ -2553,11 +2581,12 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly) :
     // Guest shaders routinely read past descriptor ranges; robust access turns that into zeros
     // instead of a GPU fault that loses the device.
     enabled.robustBufferAccess = available.robustBufferAccess;
-    const auto plan = PlanDeviceQueues(queues, family, settles, available.sparseBinding == VK_TRUE, window != nullptr);
+    const bool transfers = Graphics::RuntimeSwitches::Set(Graphics::RuntimeSwitch::TransferQueue) && std::getenv("APS5_TRANSFER_QUEUE_NONE") == nullptr;
+    const auto plan = PlanDeviceQueues(queues, family, settles, available.sparseBinding == VK_TRUE, window != nullptr, transfers);
     const bool settleQueue = plan.settle;
     const auto settleFamily = plan.settleFamily;
     const auto settleIndex = plan.settleIndex;
-    VkDeviceQueueCreateInfo queueInfos[3]{queueInfo, {VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO}, {VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO}};
+    VkDeviceQueueCreateInfo queueInfos[4]{queueInfo, {VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO}, {VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO}, {VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO}};
     queueInfos[0].queueCount = plan.mainCount;
     queueInfos[0].pQueuePriorities = plan.mainCount > 1 ? priorities : &priority;
     deviceInfo.queueCreateInfoCount = 1;
@@ -2565,17 +2594,18 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly) :
         for (std::uint32_t info = 1; info < deviceInfo.queueCreateInfoCount; ++info) {
             if (queueInfos[info].queueFamilyIndex != queueFamily) continue;
             queueInfos[info].queueCount = std::max(queueInfos[info].queueCount, index + 1);
-            queueInfos[info].pQueuePriorities = queueInfos[info].queueCount == 2 ? priorities : &priority;
+            queueInfos[info].pQueuePriorities = queueInfos[info].queueCount > 1 ? priorities : &priority;
             return;
         }
         auto& added = queueInfos[deviceInfo.queueCreateInfoCount++];
         added = {VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
         added.queueFamilyIndex = queueFamily;
         added.queueCount = index + 1;
-        added.pQueuePriorities = added.queueCount == 2 ? priorities : &priority;
+        added.pQueuePriorities = added.queueCount > 1 ? priorities : &priority;
     };
     if (plan.settle && plan.settleFamily != family) addQueue(plan.settleFamily, plan.settleIndex);
     if (plan.sparseFamily != VK_QUEUE_FAMILY_IGNORED) addQueue(plan.sparseFamily, plan.sparseIndex);
+    if (plan.transfer) addQueue(plan.transferFamily, plan.transferIndex);
     deviceInfo.pQueueCreateInfos = queueInfos;
     state->sparseFamily = plan.sparseFamily;
     state->sparseIndex = plan.sparseIndex;
@@ -3029,13 +3059,18 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly) :
         state->DeviceFunction<PFN_vkGetDeviceQueue>("vkGetDeviceQueue")(state->device, settleFamily, settleIndex, &state->settleQueue);
     }
     if (state->sparseFamily != VK_QUEUE_FAMILY_IGNORED) state->DeviceFunction<PFN_vkGetDeviceQueue>("vkGetDeviceQueue")(state->device, state->sparseFamily, state->sparseIndex, &state->sparseQueue);
+    if (plan.transfer) {
+        state->transferFamily = plan.transferFamily;
+        state->DeviceFunction<PFN_vkGetDeviceQueue>("vkGetDeviceQueue")(state->device, plan.transferFamily, plan.transferIndex, &state->transferQueue);
+        APS5_LOG_OUT("Transfer queue family=%u index=%u", plan.transferFamily, plan.transferIndex);
+    }
     if (checkpoints) state->checkpointMarker = state->DeviceFunction<PFN_vkCmdSetCheckpointNV>("vkCmdSetCheckpointNV");
     if (bufferMarkers) state->CreateMarkerBuffer();
     const bool queueCheckpoints = checkpoints || diagnosticCheckpoints;
     if (deviceFault || queueCheckpoints || bufferMarkers) {
         const auto faultInfo = deviceFault ? state->DeviceFunction<PFN_vkGetDeviceFaultInfoEXT>("vkGetDeviceFaultInfoEXT") : nullptr;
         const auto checkpointData = queueCheckpoints ? state->DeviceFunction<PFN_vkGetQueueCheckpointDataNV>("vkGetQueueCheckpointDataNV") : nullptr;
-        Graphics::DeviceLostHook() = [device = state->device, queue = state->queue, present = state->presentQueue, settle = state->settleQueue, sparse = state->sparseQueue, faultInfo, checkpointData, vendorDump = vendorBinary, owner = state.get(), reportResidency = checkpointsRequested]() noexcept {
+        Graphics::DeviceLostHook() = [device = state->device, queue = state->queue, present = state->presentQueue, settle = state->settleQueue, sparse = state->sparseQueue, transfer = state->transferQueue, faultInfo, checkpointData, vendorDump = vendorBinary, owner = state.get(), reportResidency = checkpointsRequested]() noexcept {
             owner->hookActive.fetch_add(1, std::memory_order_acq_rel);
             try {
                 if (!owner->hookRetired.load(std::memory_order_acquire)) {
@@ -3121,10 +3156,10 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly) :
                     } else {
                         for (const auto& line : DeviceFaultReport(device, faultInfo, queue, checkpointData, submitSerial, &AgcDriver::SubmissionSnapshots::DeviceSnapshots(), bracket, AgcDriver::FaultTokenRing::Instance())) std::fprintf(stderr, "%s\n", line.c_str());
                     }
-                    const VkQueue extraQueues[] = {present, settle, sparse};
+                    const VkQueue extraQueues[] = {present, settle, sparse, transfer};
                     for (VkQueue extra : extraQueues) {
                         if (extra == VK_NULL_HANDLE || extra == queue) continue;
-                        const char* role = extra == present ? "present" : extra == settle ? "settle" : "sparse";
+                        const char* role = extra == present ? "present" : extra == settle ? "settle" : extra == sparse ? "sparse" : "transfer";
                         std::fprintf(stderr, "[device-fault] queue %s\n", role);
                         for (const auto& line : DeviceFaultReport(VK_NULL_HANDLE, nullptr, extra, checkpointData, 0, nullptr, AgcDriver::SubmitBracket{}, AgcDriver::FaultTokenRing::Instance())) std::fprintf(stderr, "%s\n", line.c_str());
                     }
@@ -3611,6 +3646,8 @@ void VulkanDevice::WaitIdle() {
     if (state->settleQueue != VK_NULL_HANDLE) settleQueueLock.lock();
     std::unique_lock sparseQueueLock(state->sparseQueueMutex, std::defer_lock);
     if (state->sparseQueue != VK_NULL_HANDLE) sparseQueueLock.lock();
+    std::unique_lock transferQueueLock(state->transferQueueMutex, std::defer_lock);
+    if (state->transferQueue != VK_NULL_HANDLE) transferQueueLock.lock();
     check(state->DeviceFunction<PFN_vkDeviceWaitIdle>("vkDeviceWaitIdle")(state->device), "vkDeviceWaitIdle");
     Graphics::CheckPixelFunctionLds(graphicsContext());
     APS5_LOG_CHARS_OUT_DEBUG("VulkanDevice::WaitIdle complete");
@@ -5803,6 +5840,9 @@ Graphics::Context VulkanDevice::buildContext() const {
     context.sparseFamily = state->sparseFamily;
     context.sparseQueue = state->sparseQueue;
     context.sparseQueueMutex = &state->sparseQueueMutex;
+    context.transferQueue = state->transferQueue;
+    context.transferFamily = state->transferFamily;
+    context.transferQueueMutex = &state->transferQueueMutex;
     context.settleQueue = state->settlePool != VK_NULL_HANDLE ? state->settleQueue : VK_NULL_HANDLE;
     context.settlePool = state->settlePool;
     context.settleFamily = state->settleFamily;
