@@ -27,7 +27,12 @@
  */
 
 #include "prx/libSceNKWebKit/include/JscExports.hpp"
+#include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 
+#include <cerrno>
+#include <cstdint>
+#include <limits>
 #include <memory>
 #include <stdexcept>
 
@@ -35,10 +40,30 @@ namespace {
 
 using NKWebKit::OpaqueJSStringPtr;
 using NKWebKit::WtfAbi::String;
+using NKWebKit::WtfAbi::StringImpl;
 
-OpaqueJSStringPtr Create(const String* string) {
-    if (!string) throw std::invalid_argument("null WTF::String");
-    const auto* impl = string->impl;
+struct ErrnoGuard {
+    int savedErrno = errno;
+    ~ErrnoGuard() noexcept { errno = savedErrno; }
+};
+
+bool ReadImpl(const String* string, StringImpl*& impl) {
+    if (!string) return false;
+    const auto address = reinterpret_cast<std::uintptr_t>(string);
+    if (sizeof(impl) - 1 > std::numeric_limits<std::uintptr_t>::max() - address) return false;
+    const ErrnoGuard savedErrno;
+    GuestArena::GuestArenaPrepareHostRead_nid_no_patch(string, sizeof(impl));
+    return GuestReadable_nid_no_patch(string, sizeof(impl)) && GuestCopyIn_nid_no_patch(&impl, string, sizeof(impl));
+}
+
+bool WriteEmpty(String* string) {
+    const StringImpl* empty = nullptr;
+    const ErrnoGuard savedErrno;
+    const GuestArena::HostWrite write(string, sizeof(empty));
+    return write.Open() && GuestWritable_nid_no_patch(string, sizeof(empty)) && GuestCopyOut_nid_no_patch(string, &empty, sizeof(empty));
+}
+
+OpaqueJSStringPtr Create(StringImpl* impl) {
     if (!impl) return OpaqueJSStringPtr(nullptr);
     if (!GuestJSStringValidLength<char16_t>(impl->length))
         throw std::length_error("OpaqueJSString::tryCreate: length above the string limit");
@@ -60,12 +85,19 @@ OpaqueJSStringPtr Create(const String* string) {
 extern "C" {
 
 OpaqueJSStringPtr APS5_VABI _ZN14OpaqueJSString9tryCreateERKN3WTF6StringE(const String* string) {
-    return Create(string);
+    if (!string) throw std::invalid_argument("null WTF::String");
+    StringImpl* impl = nullptr;
+    if (!ReadImpl(string, impl)) throw std::invalid_argument("OpaqueJSString::tryCreate: unreadable WTF::String");
+    return Create(impl);
 }
 
 OpaqueJSStringPtr APS5_VABI _ZN14OpaqueJSString9tryCreateEON3WTF6StringE(String* string) {
-    auto result = Create(string);
-    String moved(std::move(*string));
+    if (!string) throw std::invalid_argument("null WTF::String");
+    StringImpl* impl = nullptr;
+    if (!ReadImpl(string, impl)) throw std::invalid_argument("OpaqueJSString::tryCreate: unreadable WTF::String");
+    auto result = Create(impl);
+    if (!WriteEmpty(string)) throw std::invalid_argument("OpaqueJSString::tryCreate: unwritable WTF::String");
+    NKWebKit::WtfAbi::Release(impl);
     return result;
 }
 
