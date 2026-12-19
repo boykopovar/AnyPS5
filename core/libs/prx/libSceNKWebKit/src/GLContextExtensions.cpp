@@ -36,15 +36,18 @@ bool APS5_VABI _ZN7WebCore9GLContext20isExtensionSupportedEPKcS2_(const char* ex
     std::string localExtension;
     if (CopyGuestString_nid_no_patch(extension, 65536, localExtension) != 0)
         throw std::invalid_argument(std::string(__func__) + ": unreadable extension string");
+    std::string localExtensionList;
+    if (CopyGuestString_nid_no_patch(extensionList, 65536, localExtensionList) != 0)
+        throw std::invalid_argument(std::string(__func__) + ": unreadable extension list string");
     auto length = localExtension.size();
-    if (length > INT_MAX || (!length && *extensionList != ' ' && *extensionList != '\0'))
+    if (length > INT_MAX || (!length && !localExtensionList.empty() && localExtensionList[0] != ' '))
         NotImplemented_nid_no_patch(__func__);
     int extensionLen = static_cast<int>(length);
     const char* extensionText = localExtension.c_str();
     if (!extensionText[0]) {
         return true;
     }
-    const char* extensionListPtr = extensionList;
+    const char* extensionListPtr = localExtensionList.c_str();
     while ((extensionListPtr = std::strstr(extensionListPtr, extensionText))) {
         if (extensionListPtr[extensionLen] == ' ' || extensionListPtr[extensionLen] == '\0')
             return true;
