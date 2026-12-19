@@ -27,7 +27,7 @@ std::shared_ptr<Generation> NewGeneration();
 int DocumentInitialize(XmlHandle* document, const XmlHandle* initializer);
 void DocumentCreate(XmlHandle* document, XmlMemAllocator* allocator, void* userData, std::shared_ptr<Generation> generation);
 void DocumentCopy(XmlHandle* document, const XmlHandle* other);
-XmlHandle* DocumentAssign(XmlHandle* document, const XmlHandle* other);
+XmlHandle* DocumentAssign(XmlHandle* document, const XmlHandle* other, const char* function);
 void DocumentDestroy(XmlHandle* document);
 int DocumentTerminate(XmlHandle* document);
 bool DocumentIsAvailable(const XmlHandle* document);
@@ -57,7 +57,7 @@ XmlNodeId* GenerationNode(XmlNodeId* result, Generation& generation, NodeQuery q
 XmlNodeId* DocumentNode(XmlNodeId* result, const XmlHandle* document, NodeQuery query, XmlNodeId node);
 XmlString* GenerationString(XmlString* result, Generation& generation, StringQuery query, XmlNodeId node);
 XmlString* DocumentString(XmlString* result, const XmlHandle* document, StringQuery query, XmlNodeId node);
-XmlString* DocumentAttribute(XmlString* result, const XmlHandle* document, XmlNodeId node, const XmlString* name);
+XmlString* DocumentAttribute(XmlString* result, const XmlHandle* document, XmlNodeId node, const XmlString* name, const char* function);
 std::uint32_t DocumentNumber(const XmlHandle* document, NumberQuery query, XmlNodeId node);
 int GenerationChildren(Generation& generation, XmlNodeId node, XmlHandle* list);
 int GenerationAttributes(Generation& generation, XmlNodeId node, XmlHandle* list);

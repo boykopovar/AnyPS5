@@ -197,6 +197,15 @@ void TestEmptyDocument() {
     f.Mark();
     _ZN3sce3Xml3Dom8DocumentaSERKS2_(&copy, &live);
     Require(copy.impl != nullptr && f.allocator.log == "a72 a1240 a96 a2088 a5304 a2088 a1752 a1752 f7 f6 f5 f4 f3 f2 f1 ", "assigning into an empty document allocates like a copy");
+    bool emptyOverLiveFaulted = false;
+    try {
+        _ZN3sce3Xml3Dom8DocumentaSERKS2_(&live, &empty);
+    } catch (const std::runtime_error& error) {
+        const char* message = error.what();
+        constexpr const char* name = "_ZN3sce3Xml3Dom8DocumentaSERKS2_";
+        emptyOverLiveFaulted = std::strncmp(message, name, std::strlen(name)) == 0 && std::strstr(message, "faults on") != nullptr;
+    }
+    Require(emptyOverLiveFaulted, "assigning an empty document over a live one faults, as 13.42 does");
     _ZN3sce3Xml3Dom8DocumentD1Ev(&copy);
     _ZN3sce3Xml3Dom8DocumentD1Ev(&live);
     XmlHandle unbuilt{nullptr};
@@ -302,10 +311,12 @@ void TestAttributeNameAtPageEnd() {
     bool faulted = false;
     try {
         Attribute(&document, root, page.End("ab", 2), 2);
-    } catch (const std::logic_error&) {
-        faulted = true;
+    } catch (const std::runtime_error& error) {
+        const char* message = error.what();
+        constexpr const char* name = "_ZNK3sce3Xml3Dom8Document12getAttributeENS1_6NodeIdEPKNS0_6StringE";
+        faulted = std::strncmp(message, name, std::strlen(name)) == 0 && std::strstr(message, "faults on") != nullptr;
     }
-    Require(faulted, "a name that matches up to the end of the readable page is read past it, where 13.42 faults");
+    Require(faulted, "a name that matches up to the end of the readable page faults, as 13.42 does");
     _ZN3sce3Xml3Dom8DocumentD1Ev(&document);
 }
 

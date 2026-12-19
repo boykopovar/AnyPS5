@@ -658,7 +658,7 @@ void APS5_VABI _ZN3sce3Xml3Dom8DocumentD2Ev(XmlHandle* self) {
 }
 
 XmlHandle* APS5_VABI _ZN3sce3Xml3Dom8DocumentaSERKS2_(XmlHandle* self, const XmlHandle* other) {
-    return XmlDom::DocumentAssign(self, other);
+    return XmlDom::DocumentAssign(self, other, __func__);
 }
 
 int APS5_VABI _ZN3sce3Xml3Dom8NodeList10initializeEPKNS0_11InitializerE(XmlHandle* self, const XmlHandle* initializer) {
@@ -1080,7 +1080,7 @@ XmlString* APS5_VABI _ZNK3sce3Xml3Dom8Document9getEntityENS1_6NodeIdE(XmlString*
 }
 
 XmlString* APS5_VABI _ZNK3sce3Xml3Dom8Document12getAttributeENS1_6NodeIdEPKNS0_6StringE(XmlString* result, const XmlHandle* self, XmlNodeId node, const XmlString* name) {
-    return XmlDom::DocumentAttribute(result, self, node, name);
+    return XmlDom::DocumentAttribute(result, self, node, name, __func__);
 }
 
 int APS5_VABI _ZNK3sce3Xml3Dom8Document11getNodeTypeENS1_6NodeIdE(const XmlHandle* self, XmlNodeId node) {
