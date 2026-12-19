@@ -669,9 +669,6 @@ APS5_EXPORT("h1xWU1RxIG4", EVP_md5_nid_no_patch);
 __asm__(APS5_ASM_FUNCTION("X509_NAME_print_ex_nid_no_patch") "jmp *__imp_X509_NAME_print_ex_nid_postfix(%rip)\n");
 APS5_EXPORT("hA5cY8jRKVE", X509_NAME_print_ex_nid_no_patch);
 
-__asm__(APS5_ASM_FUNCTION("SSL_alert_desc_string_long_nid_no_patch") "jmp *__imp_SSL_alert_desc_string_long_nid_postfix(%rip)\n");
-APS5_EXPORT("hGwz-8X0XO8", SSL_alert_desc_string_long_nid_no_patch);
-
 __asm__(APS5_ASM_FUNCTION("EC_GROUP_free_nid_no_patch") "jmp *__imp_EC_GROUP_free_nid_postfix(%rip)\n");
 APS5_EXPORT("hMV6sxdqoCE", EC_GROUP_free_nid_no_patch);
 

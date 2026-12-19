@@ -428,6 +428,7 @@ std::int64_t APS5_VABI SSL_SESSION_set_time_nid_postfix(void* session, std::int6
 std::uint64_t APS5_VABI SSL_SESSION_get_master_key_nid_postfix(const void* session, unsigned char* out, std::uint64_t outLength);
 int APS5_VABI SSL_do_handshake_nid_postfix(LibreSslSsl* ssl);
 const char* APS5_VABI SSL_get_version_nid_postfix(const LibreSsl3Ssl* ssl);
+const char* APS5_VABI SSL_alert_desc_string_long_nid_disambig1_nid_postfix(int value);
 void* APS5_VABI SSL_get_wbio_nid_disambig1_nid_postfix(const LibreSslSsl* ssl);
 void* APS5_VABI SSL_get_rbio_nid_disambig1_nid_postfix(const LibreSslSsl* ssl);
 int APS5_VABI SSL_version_nid_disambig1_nid_postfix(const LibreSslSsl* ssl);

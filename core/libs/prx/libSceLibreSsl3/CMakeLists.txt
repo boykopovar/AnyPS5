@@ -1786,6 +1786,21 @@ if(BUILD_TESTING)
     endif()
 endif()
 
+target_sources(libSceLibreSsl3 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/AlertDescription.cpp)
+
+if(BUILD_TESTING)
+    add_test_executable(guest_libressl3_alert_description_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/AlertDescription.cpp)
+    target_include_directories(guest_libressl3_alert_description_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_libressl3_alert_description_tests PRIVATE libSceLibreSsl3 libSceLibreSsl libc)
+    configure_windows_unwind(guest_libressl3_alert_description_tests)
+    add_test(NAME guest_libressl3_alert_description COMMAND guest_libressl3_alert_description_tests)
+    set_tests_properties(guest_libressl3_alert_description PROPERTIES TIMEOUT 20)
+    if(WIN32)
+        set_tests_properties(guest_libressl3_alert_description PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceLibreSsl3>")
+    endif()
+endif()
+
 if(BUILD_TESTING)
     add_test_executable(guest_libressl3_asn1_string_length_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/Asn1StringLength.cpp)
     target_include_directories(guest_libressl3_asn1_string_length_tests PRIVATE ${LIBS_INCLUDE_DIR})
