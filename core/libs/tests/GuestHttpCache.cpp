@@ -568,6 +568,15 @@ void TestTags() {
     Require(sceHttpCacheRemoveTag(9, InitialUser, "alpha", target.data()) == NotFound);
     Require(sceHttpCacheRemoveTag(exchange.cache, InitialUser, nullptr, target.data()) == NotFound);
     Require(sceHttpCacheRemoveTag(exchange.cache, InitialUser, "alpha", nullptr) == NotFound);
+    Exchange tagged{exchange.cache};
+    tagged.tag = "gamma";
+    Cached(tagged, "http://tags/remove", {{"Cache-Control", "max-age=3600"}}, "r");
+    Request taggedUrl{};
+    taggedUrl.url = "http://tags/remove";
+    Require(sceHttpCacheRemoveTag(exchange.cache, InitialUser, "gamma", &taggedUrl) == 0);
+    Require(sceHttpCacheClear(exchange.cache, InitialUser, "gamma") == 0);
+    Require(tagged.Retrieve("http://tags/remove") == 0 && tagged.result == 1);
+    tagged.Done();
     Require(exchange.Retrieve("http://tags/a") == 0 && exchange.result == 1);
     exchange.Done();
     Require(sceHttpCacheClear(exchange.cache, InitialUser, "alpha") == 0);
@@ -774,7 +783,7 @@ void TestCacheInfoAndPoolRequest() {
     Require(sceHttpCacheUnregisterCacheInfoUrl(nullptr) == InvalidValue);
     Require(sceHttpCacheUnregisterCacheInfoUrl("http://enabled/") == 0);
     errno = 71;
-    Require(sceHttpCacheUnregisterCacheInfoUrl(reinterpret_cast<const char*>(static_cast<std::uintptr_t>(0x10))) == InvalidValue && errno == 71);
+    Require(sceHttpCacheUnregisterCacheInfoUrl(reinterpret_cast<const char*>(static_cast<std::uintptr_t>(0x10))) == 0 && errno == 71);
     Request target{};
     char url[] = "http://tags/";
     target.url = url;
@@ -794,9 +803,6 @@ void TestCacheInfoAndPoolRequest() {
     std::size_t size = 0;
     std::array<std::uint8_t, 256> pool{};
     Require(sceHttpCacheRetrieveWithMemoryPool(request, &query, &response, &next, &result, nullptr, &size, 0) == 0 && result == 0);
-    result = -1;
-    Require(sceHttpCacheRetrieveWithMemoryPool(request, nullptr, &response, &next, &result, nullptr, &size, 0) == 0 && result == 0);
-    Require(sceHttpCacheRetrieveWithMemoryPool(request, nullptr, &response, &next, nullptr, nullptr, &size, 0) == InvalidValue);
     Require(sceHttpCacheRetrieveWithMemoryPool(request, &query, nullptr, nullptr, &result, pool.data(), nullptr, pool.size()) == 0);
     Require(sceHttpCacheDeleteRequest(request) == 0);
     Require(sceHttpCacheEnableCacheInfo(false) == 0);

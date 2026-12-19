@@ -15,7 +15,6 @@
 #include <memory>
 #include <mutex>
 #include <optional>
-#include <set>
 #include <string>
 #include <string_view>
 #include <tuple>
@@ -210,7 +209,6 @@ std::int32_t LastCacheId = 0;
 bool UserServiceStarted = false;
 std::uint8_t CacheSharing = 1;
 bool CacheInfoActive = false;
-std::set<std::string> CacheInfoUrls;
 
 bool CopySystemPath(const char* path, std::string& destination) {
     return CopyGuestString_nid_no_patch(path, 0x401, destination) == 0 && destination.size() <= 0x400;
@@ -1051,7 +1049,6 @@ extern "C" {
 int APS5_VABI sceHttpCacheEnableCacheInfo(bool enable) {
     std::lock_guard lock(Mutex);
     CacheInfoActive = enable;
-    CacheInfoUrls.clear();
     return 0;
 }
 
@@ -1059,9 +1056,6 @@ int APS5_VABI sceHttpCacheUnregisterCacheInfoUrl(const char* url) {
     if (url == nullptr) return ErrorInvalidValue;
     std::lock_guard lock(Mutex);
     if (!CacheInfoActive) return ErrorCacheInfoDisabled;
-    std::string copied;
-    if (!CopyInUrl(url, copied)) return ErrorInvalidValue;
-    CacheInfoUrls.erase(copied);
     return 0;
 }
 
@@ -1208,15 +1202,14 @@ int APS5_VABI sceHttpCacheRetrieveWithMemoryPool(std::int32_t requestId, const H
     Request* state = FindRequest(requestId);
     if (state == nullptr) return ErrorNotFound;
     if (pool == nullptr && requiredSize == nullptr) return ErrorInvalidValue;
-    RequestData data;
     if (request == nullptr) {
         if (result == nullptr) return ErrorInvalidValue;
-        if (state->current) data = *state->current;
-    } else {
-        HttpCacheRequest localRequest{};
-        if (!GuestCopyIn_nid_no_patch(&localRequest, request, sizeof(localRequest))) return ErrorInvalidValue;
-        if (const int status = ConvertRequest(localRequest, data, "sceHttpCacheRetrieveWithMemoryPool with a null URL"); status != 0) return status;
+        NotImplemented_nid_no_patch("sceHttpCacheRetrieveWithMemoryPool without a request");
     }
+    HttpCacheRequest localRequest{};
+    if (!GuestCopyIn_nid_no_patch(&localRequest, request, sizeof(localRequest))) return ErrorInvalidValue;
+    RequestData data;
+    if (const int status = ConvertRequest(localRequest, data, "sceHttpCacheRetrieveWithMemoryPool with a null URL"); status != 0) return status;
     if (result == nullptr) return ErrorInvalidValue;
     std::optional<StoreKey> storeKey;
     if (state->hasStore) storeKey.emplace(state->storeUser, data.url, FirstValue(data.headers, "User-Agent"));
@@ -1434,7 +1427,6 @@ int APS5_VABI sceHttpCacheClearCacheInfo(std::int32_t userId) {
     std::lock_guard lock(Mutex);
     if (!CacheInfoActive) return ErrorCacheInfoDisabled;
     if (userId != SharedUser && !RegisteredUser(userId)) return ErrorInvalidUser;
-    CacheInfoUrls.clear();
     return 0;
 }
 
