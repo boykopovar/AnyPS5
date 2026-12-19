@@ -485,8 +485,16 @@ static std::optional<std::filesystem::path> HostRelative(const std::filesystem::
     return relative;
 }
 static std::optional<std::string> GuestPathOfHost(WorkingDirectory& state, const std::filesystem::path& host) {
+    std::optional<std::string> rootGuest;
+    if (const auto relative = HostRelative(host, state.root)) rootGuest = relative->empty() ? std::string() : relative->generic_string();
     auto& aliases = Aliases();
     std::lock_guard lock(aliases.mutex);
+    const auto shadowed = [&aliases](const std::string& guest) {
+        const auto path = TrimSlashes(guest.c_str());
+        for (const auto& prefix : aliases.blocked) if (HasPrefix(path, prefix)) return true;
+        for (const auto& [prefix, root] : aliases.entries) if (HasPrefix(path, prefix)) return true;
+        return false;
+    };
     std::optional<std::string> guest;
     std::size_t longest = 0;
     for (const auto& [prefix, root] : aliases.entries) {
@@ -497,10 +505,8 @@ static std::optional<std::string> GuestPathOfHost(WorkingDirectory& state, const
         longest = aliasRoot.native().size();
         guest = relative->empty() ? prefix : prefix + "/" + relative->generic_string();
     }
-    if (guest) return guest;
-    const auto relative = HostRelative(host, state.root);
-    if (!relative) return std::nullopt;
-    return relative->empty() ? std::string() : relative->generic_string();
+    if (rootGuest && !shadowed(*rootGuest)) return rootGuest;
+    return guest ? guest : rootGuest;
 }
 std::vector<std::string> WithTrailingSeparator(std::vector<std::string> names, bool trailing) {
     if (trailing && !names.empty()) names.emplace_back();
