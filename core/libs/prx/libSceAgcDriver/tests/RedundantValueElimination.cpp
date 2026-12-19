@@ -14,6 +14,7 @@
 #include <spirv/unified1/spirv.hpp>
 #include <stdexcept>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -188,9 +189,32 @@ std::size_t RepeatedInBlock(std::span<const std::uint32_t> words) {
     return repeated;
 }
 
-std::vector<std::uint32_t> Recompiled(std::span<const std::uint32_t> code) {
+std::size_t NanComparisons16(std::span<const std::uint32_t> words) {
+    if (words.size() < 5 || words[0] != spv::MagicNumber) throw std::runtime_error("the recompiler returned no SPIR-V module");
+    std::set<std::uint32_t> int32Types;
+    std::set<std::uint32_t> inf16Constants;
+    std::size_t comparisons = 0u;
+    for (std::size_t offset = 5u; offset < words.size();) {
+        const auto count = words[offset] >> spv::WordCountShift;
+        if (count == 0u || count > words.size() - offset) throw std::runtime_error("the recompiler returned a malformed SPIR-V instruction");
+        const auto opcode = words[offset] & spv::OpCodeMask;
+        if (opcode == spv::OpTypeInt && count >= 4u && words[offset + 2u] == 32u && words[offset + 3u] == 0u) int32Types.insert(words[offset + 1u]);
+        if (opcode == spv::OpConstant && count == 4u && int32Types.contains(words[offset + 1u]) && words[offset + 3u] == 0x7c00u) inf16Constants.insert(words[offset + 2u]);
+        if (opcode == spv::OpUGreaterThan && count == 5u && inf16Constants.contains(words[offset + 4u])) ++comparisons;
+        offset += count;
+    }
+    return comparisons;
+}
+
+std::vector<std::uint32_t> Recompiled(std::span<const std::uint32_t> code, bool nativeFloat16 = false, bool float16HostNans = false) {
     const std::array<std::uint32_t, 4> userData{0x10000000u, 0x00100000u, 0x40u, 0x00027facu};
-    const std::array<std::uint32_t, 2> capabilities{1u, 61u};
+    const std::array<std::uint32_t, 2> basicCapabilities{1u, 61u};
+    const std::array<std::uint32_t, 4> float16Capabilities{
+        static_cast<std::uint32_t>(spv::CapabilityShader),
+        static_cast<std::uint32_t>(spv::CapabilityFloat16),
+        static_cast<std::uint32_t>(spv::CapabilityRoundingModeRTE),
+        static_cast<std::uint32_t>(spv::CapabilityDenormPreserve),
+    };
     const std::array<std::string_view, 1> extensions{"SPV_KHR_storage_buffer_storage_class"};
     RecompileRequest request{};
     request.shader = {ShaderStage::Compute, 0x20000u, code, 0, {}};
@@ -202,7 +226,10 @@ std::vector<std::uint32_t> Recompiled(std::span<const std::uint32_t> code) {
     request.target.spirvVersion = 0x00010600u;
     request.target.subgroupSize = 32u;
     request.target.bdaAbiVersion = 1;
-    request.target.supportedCapabilities = capabilities;
+    request.target.float16DenormPreserve = nativeFloat16;
+    request.target.float16HostNans = float16HostNans;
+    if (nativeFloat16) request.target.supportedCapabilities = float16Capabilities;
+    else request.target.supportedCapabilities = basicCapabilities;
     request.target.supportedExtensions = extensions;
     request.target.maxWorkgroupSize = {1024u, 1024u, 64u};
     request.target.maxWorkgroupInvocations = 1024;
@@ -788,6 +815,419 @@ int main() {
                 if (query.HasUses() || combined->Opcode() != IrOpcode::LogicalOr || combined->Argument(0)->Resolve() != base.Resolve() || combined->Argument(1)->Resolve() != condition.Resolve()) return false;
             }
             if (!repaired.HasUses()) return false;
+        }
+        return true;
+    });
+
+    passed &= run("f16 nested NaN payload trees preserve semantics across wrappers and reject non-NaN fallbacks", [] {
+        enum class Wrapper { None, Mask16, Extract0_16, SignFlip, OrShift16, OrMaskHigh, Extract1_16, Extract0_14, Extract0_33, OrShift14, OrShift32, FloatMask };
+        struct Case {
+            std::uint32_t fallback;
+            bool quiet;
+            bool andGuard;
+            bool orGuard;
+            bool mismatch;
+            std::uint64_t flags;
+            Wrapper wrapper;
+            bool reusable;
+        };
+        constexpr std::array<Case, 20> cases{{
+            {0xfe00u, false, false, false, false, 0u, Wrapper::None, true},
+            {0x7e15u, true, false, false, false, 0u, Wrapper::None, true},
+            {0xfe00u, true, true, false, false, 0u, Wrapper::None, true},
+            {0x7e15u, true, false, false, false, 0u, Wrapper::Mask16, true},
+            {0xfe00u, true, true, false, false, 0u, Wrapper::Extract0_16, true},
+            {0xfe00u, false, false, false, false, 0u, Wrapper::SignFlip, true},
+            {0xfe00u, true, false, false, false, 0u, Wrapper::OrShift16, true},
+            {0xfe00u, true, false, false, false, 0u, Wrapper::OrMaskHigh, true},
+            {0x7c00u, false, false, false, false, 0u, Wrapper::None, false},
+            {0u, true, false, false, false, 0u, Wrapper::None, false},
+            {0xfe00u, false, false, true, false, 0u, Wrapper::None, false},
+            {0xfe00u, false, false, false, true, 0u, Wrapper::None, false},
+            {0xfe00u, true, false, false, false, 1u, Wrapper::None, false},
+            {0xfe00u, true, false, false, false, 0u, Wrapper::Extract1_16, false},
+            {0xfe00u, true, false, false, false, 0u, Wrapper::Extract0_14, false},
+            {0xfe00u, true, false, false, false, 0u, Wrapper::Extract0_33, false},
+            {0xfe00u, true, false, false, false, 0u, Wrapper::OrShift14, false},
+            {0xfe00u, true, false, false, false, 0u, Wrapper::OrShift32, false},
+            {0xfe00u, true, false, false, false, 0u, Wrapper::FloatMask, false},
+            {0x7d00u, false, true, false, false, 0u, Wrapper::OrMaskHigh, true},
+        }};
+        bool valid = true;
+        for (const auto& test : cases) {
+            Builder b;
+            auto& source = b.unknown();
+            auto& payload = b.unknown();
+            auto& flag = b.emit(IrOpcode::INotEqual32, IrType::Bool, {&b.unknown(), &b.constant(0u)});
+            const auto isNan16 = [&](IrValue& bits, std::uint64_t flags = 0u) -> IrValue& {
+                auto& mag = b.emit(IrOpcode::BitwiseAnd32, IrType::U32, {&bits, &b.constant(0x7fffu)});
+                return b.emit(IrOpcode::UGreaterThan32, IrType::Bool, {&mag, &b.constant(0x7c00u)}, flags);
+            };
+            const auto wrap = [&](IrValue& value) -> IrValue& {
+                switch (test.wrapper) {
+                    case Wrapper::None: return value;
+                    case Wrapper::Mask16: return b.emit(IrOpcode::BitwiseAnd32, IrType::U32, {&value, &b.constant(0xffffu)});
+                    case Wrapper::Extract0_16: return b.emit(IrOpcode::BitFieldUExtract, IrType::U32, {&value, &b.constant(0u), &b.constant(16u)});
+                    case Wrapper::SignFlip: return b.emit(IrOpcode::BitwiseXor32, IrType::U32, {&value, &b.constant(0x8000u)});
+                    case Wrapper::OrShift16: return b.emit(IrOpcode::BitwiseOr32, IrType::U32, {&b.emit(IrOpcode::ShiftLeftLogical32, IrType::U32, {&b.unknown(), &b.constant(16u)}), &value});
+                    case Wrapper::OrMaskHigh: return b.emit(IrOpcode::BitwiseOr32, IrType::U32, {&value, &b.emit(IrOpcode::BitwiseAnd32, IrType::U32, {&b.unknown(), &b.constant(0xffff0000u)})});
+                    case Wrapper::Extract1_16: return b.emit(IrOpcode::BitFieldUExtract, IrType::U32, {&value, &b.constant(1u), &b.constant(16u)});
+                    case Wrapper::Extract0_14: return b.emit(IrOpcode::BitFieldUExtract, IrType::U32, {&value, &b.constant(0u), &b.constant(14u)});
+                    case Wrapper::Extract0_33: return b.emit(IrOpcode::BitFieldUExtract, IrType::U32, {&value, &b.constant(0u), &b.constant(33u)});
+                    case Wrapper::OrShift14: return b.emit(IrOpcode::BitwiseOr32, IrType::U32, {&b.emit(IrOpcode::ShiftLeftLogical32, IrType::U32, {&b.unknown(), &b.constant(14u)}), &value});
+                    case Wrapper::OrShift32: return b.emit(IrOpcode::BitwiseOr32, IrType::U32, {&b.emit(IrOpcode::ShiftLeftLogical32, IrType::U32, {&b.unknown(), &b.constant(32u)}), &value});
+                    case Wrapper::FloatMask: return b.emit(IrOpcode::BitwiseAnd32, IrType::U32, {&value, &b.floatConstant(0x7fffu)});
+                }
+                return value;
+            };
+            auto& predicate = isNan16(source);
+            auto& payloadNan = isNan16(payload);
+            IrValue* guard = &payloadNan;
+            if (test.andGuard) guard = &b.emit(IrOpcode::LogicalAnd, IrType::Bool, {&payloadNan, &flag});
+            else if (test.orGuard) guard = &b.emit(IrOpcode::LogicalOr, IrType::Bool, {&payloadNan, &flag});
+            auto& selected = test.quiet ? b.emit(IrOpcode::BitwiseOr32, IrType::U32, {&payload, &b.constant(0x0200u)}) : payload;
+            auto& nan = b.emit(IrOpcode::SelectU32, IrType::U32, {guard, &selected, &b.constant(test.fallback)});
+            auto& repaired = b.emit(IrOpcode::SelectU32, IrType::U32, {&predicate, &nan, test.mismatch ? &payload : &source}, test.flags);
+            auto& wrapped = wrap(repaired);
+            auto& query = isNan16(wrapped);
+            auto& observer = b.emit(IrOpcode::ReferenceU32, IrType::Void, {&query});
+            b.keep(repaired);
+            b.eliminate();
+            valid &= test.reusable ? !query.HasUses() && observer.Argument(0)->Resolve() == predicate.Resolve() : query.HasUses();
+            valid &= repaired.HasUses();
+        }
+        return valid;
+    });
+
+    passed &= run("f16 sequential payload chains balance instruction cost and preserve NaN status", [] {
+        const auto isNan16 = [](Builder& b, IrValue& bits) -> IrValue& {
+            auto& mag = b.emit(IrOpcode::BitwiseAnd32, IrType::U32, {&bits, &b.constant(0x7fffu)});
+            return b.emit(IrOpcode::UGreaterThan32, IrType::Bool, {&mag, &b.constant(0x7c00u)});
+        };
+        const auto quiet16 = [](Builder& b, IrValue& bits) -> IrValue& {
+            return b.emit(IrOpcode::BitwiseOr32, IrType::U32, {&bits, &b.constant(0x0200u)});
+        };
+        bool valid = true;
+        {
+            Builder b;
+            auto& x = b.unknown();
+            auto& y = b.unknown();
+            auto& basePred = isNan16(b, x);
+            auto& outerPred = isNan16(b, y);
+            auto& inner = b.emit(IrOpcode::SelectU32, IrType::U32, {&basePred, &b.constant(0xfe00u), &x});
+            auto& outer = b.emit(IrOpcode::SelectU32, IrType::U32, {&outerPred, &quiet16(b, y), &inner});
+            auto& mag = b.emit(IrOpcode::BitwiseAnd32, IrType::U32, {&outer, &b.constant(0x7fffu)});
+            auto& query = b.emit(IrOpcode::UGreaterThan32, IrType::Bool, {&mag, &b.constant(0x7c00u)});
+            auto& observer = b.emit(IrOpcode::ReferenceU32, IrType::Void, {&query});
+            b.keep(outer);
+            b.keep(mag);
+            b.eliminate();
+            auto* combined = observer.Argument(0)->Resolve();
+            valid &= !query.HasUses() && combined->Opcode() == IrOpcode::LogicalOr && combined->Argument(0)->Resolve() == &basePred && combined->Argument(1)->Resolve() == &outerPred;
+        }
+        for (bool shareMagnitude : {false, true}) {
+            Builder b;
+            auto& lane = b.unknown();
+            auto& lhs = b.unknown();
+            auto& rhs = b.unknown();
+            auto& basePred = isNan16(b, lane);
+            auto& rhsPred = isNan16(b, rhs);
+            auto& lhsPred = isNan16(b, lhs);
+            auto& step0 = b.emit(IrOpcode::SelectU32, IrType::U32, {&basePred, &b.constant(0xfe00u), &lane});
+            auto& step1 = b.emit(IrOpcode::SelectU32, IrType::U32, {&rhsPred, &quiet16(b, rhs), &step0});
+            auto& step2 = b.emit(IrOpcode::SelectU32, IrType::U32, {&lhsPred, &quiet16(b, lhs), &step1});
+            auto& mag = b.emit(IrOpcode::BitwiseAnd32, IrType::U32, {&step2, &b.constant(0x7fffu)});
+            auto& query = b.emit(IrOpcode::UGreaterThan32, IrType::Bool, {&mag, &b.constant(0x7c00u)});
+            auto& observer = b.emit(IrOpcode::ReferenceU32, IrType::Void, {&query});
+            b.keep(step2);
+            if (shareMagnitude) b.keep(mag);
+            b.eliminate();
+            valid &= shareMagnitude ? query.HasUses() : (!query.HasUses() && observer.Argument(0)->Resolve()->Opcode() == IrOpcode::LogicalOr);
+        }
+        {
+            Builder b;
+            auto& lane = b.unknown();
+            auto& src = b.unknown();
+            auto& copy = b.emit(IrOpcode::BitwiseAnd32, IrType::U32, {&src, &b.constant(0xffffu)});
+            auto& basePred = isNan16(b, lane);
+            auto& p1 = isNan16(b, src);
+            auto& p2 = isNan16(b, copy);
+            auto& step0 = b.emit(IrOpcode::SelectU32, IrType::U32, {&basePred, &b.constant(0xfe00u), &lane});
+            auto& step1 = b.emit(IrOpcode::SelectU32, IrType::U32, {&p1, &quiet16(b, src), &step0});
+            auto& step2 = b.emit(IrOpcode::SelectU32, IrType::U32, {&p2, &quiet16(b, copy), &step1});
+            auto& mag = b.emit(IrOpcode::BitwiseAnd32, IrType::U32, {&step2, &b.constant(0x7fffu)});
+            auto& query = b.emit(IrOpcode::UGreaterThan32, IrType::Bool, {&mag, &b.constant(0x7c00u)});
+            auto& observer = b.emit(IrOpcode::ReferenceU32, IrType::Void, {&query});
+            b.keep(step2);
+            b.keep(mag);
+            b.eliminate();
+            auto* combined = observer.Argument(0)->Resolve();
+            valid &= !query.HasUses() && combined->Opcode() == IrOpcode::LogicalOr && combined->Argument(0)->Resolve() == &basePred && combined->Argument(1)->Resolve() == &p2;
+        }
+        for (bool keepPayload : {false, true}) {
+            Builder b;
+            auto& lane = b.unknown();
+            auto& b0 = b.unknown();
+            auto& b1 = b.unknown();
+            auto& b2 = b.unknown();
+            auto& notInvalid = b.emit(IrOpcode::INotEqual32, IrType::Bool, {&b.unknown(), &b.constant(0u)});
+            auto& basePred = isNan16(b, lane);
+            auto& p2 = b.emit(IrOpcode::LogicalAnd, IrType::Bool, {&isNan16(b, b2), &notInvalid});
+            auto& p1 = isNan16(b, b1);
+            auto& p0 = isNan16(b, b0);
+            auto& s0 = b.emit(IrOpcode::SelectU32, IrType::U32, {&basePred, &b.constant(0xfe00u), &lane});
+            auto& s1 = b.emit(IrOpcode::SelectU32, IrType::U32, {&p2, &quiet16(b, b2), &s0});
+            auto& s2 = b.emit(IrOpcode::SelectU32, IrType::U32, {&p1, &quiet16(b, b1), &s1});
+            auto& s3 = b.emit(IrOpcode::SelectU32, IrType::U32, {&p0, &quiet16(b, b0), &s2});
+            auto& query = isNan16(b, s3);
+            auto& observer = b.emit(IrOpcode::ReferenceU32, IrType::Void, {&query});
+            if (keepPayload) b.keep(s3);
+            b.eliminate();
+            valid &= keepPayload ? query.HasUses() : (!query.HasUses() && observer.Argument(0)->Resolve()->Opcode() == IrOpcode::LogicalOr && s3.UseCount() == 1u);
+        }
+        struct ChainBudgetCase { bool keepPenultimate; bool keepLastQuiet; bool lift; };
+        constexpr std::array<ChainBudgetCase, 3> chainBudgetCases{{
+            {true, true, false},
+            {true, false, true},
+            {false, true, true},
+        }};
+        for (const auto& test : chainBudgetCases) {
+            Builder b;
+            auto& lane = b.unknown();
+            auto& b0 = b.unknown();
+            auto& b1 = b.unknown();
+            auto& b2 = b.unknown();
+            auto& b3 = b.unknown();
+            auto& basePred = isNan16(b, lane);
+            auto& p3 = isNan16(b, b3);
+            auto& p2 = isNan16(b, b2);
+            auto& p1 = isNan16(b, b1);
+            auto& p0 = isNan16(b, b0);
+            auto& q3 = quiet16(b, b3);
+            auto& q2 = quiet16(b, b2);
+            auto& q1 = quiet16(b, b1);
+            auto& q0 = quiet16(b, b0);
+            auto& s0 = b.emit(IrOpcode::SelectU32, IrType::U32, {&basePred, &b.constant(0xfe00u), &lane});
+            auto& s1 = b.emit(IrOpcode::SelectU32, IrType::U32, {&p3, &q3, &s0});
+            auto& s2 = b.emit(IrOpcode::SelectU32, IrType::U32, {&p2, &q2, &s1});
+            auto& s3 = b.emit(IrOpcode::SelectU32, IrType::U32, {&p1, &q1, &s2});
+            auto& s4 = b.emit(IrOpcode::SelectU32, IrType::U32, {&p0, &q0, &s3});
+            auto& mag = b.emit(IrOpcode::BitwiseAnd32, IrType::U32, {&s4, &b.constant(0x7fffu)});
+            auto& query = b.emit(IrOpcode::UGreaterThan32, IrType::Bool, {&mag, &b.constant(0x7c00u)});
+            auto& observer = b.emit(IrOpcode::ReferenceU32, IrType::Void, {&query});
+            if (test.keepPenultimate) b.keep(s3);
+            if (test.keepLastQuiet) b.keep(q0);
+            b.eliminate();
+            if (test.lift) {
+                auto* combined = observer.Argument(0)->Resolve();
+                valid &= !query.HasUses() && combined->Opcode() == IrOpcode::LogicalOr;
+            } else {
+                valid &= query.HasUses();
+            }
+            if (test.keepPenultimate) valid &= s3.HasUses();
+            if (test.keepLastQuiet) valid &= q0.HasUses();
+        }
+        {
+            Builder b;
+            auto& x = b.unknown();
+            auto& y = b.unknown();
+            auto& z = b.unknown();
+            auto& inner = b.emit(IrOpcode::SelectU32, IrType::U32, {&isNan16(b, x), &b.constant(0xfe00u), &x});
+            auto& outer = b.emit(IrOpcode::SelectU32, IrType::U32, {&isNan16(b, y), &z, &inner});
+            auto& query = isNan16(b, outer);
+            b.keep(query);
+            b.keep(outer);
+            b.eliminate();
+            valid &= query.HasUses();
+        }
+        return valid;
+    });
+
+    passed &= run("f16 normal-factor FPMul16x2 NaN predicates reuse input predicate on both lanes", [] {
+        enum class LaneShape { LowDirect, LowInnerSelect, LowWrapped, HighShrPacked, HighBfeRaw, HighShlInner, HighBadMask, MismatchOperand, NonZeroFlags };
+        struct Case { std::uint32_t factor; LaneShape shape; bool reusable; };
+        constexpr std::array<Case, 14> cases{{
+            {0x40004000u, LaneShape::LowDirect, true},
+            {0x0000bc00u, LaneShape::LowInnerSelect, true},
+            {0x00003c00u, LaneShape::LowWrapped, true},
+            {0x40000000u, LaneShape::HighShrPacked, true},
+            {0xbc004000u, LaneShape::HighBfeRaw, true},
+            {0x44000000u, LaneShape::HighShlInner, true},
+            {0x00000000u, LaneShape::LowDirect, false},
+            {0x00010001u, LaneShape::LowDirect, false},
+            {0x02000200u, LaneShape::HighShrPacked, false},
+            {0x7c007c00u, LaneShape::LowDirect, false},
+            {0x7e007e00u, LaneShape::HighShrPacked, false},
+            {0x40004000u, LaneShape::HighBadMask, false},
+            {0x40004000u, LaneShape::MismatchOperand, false},
+            {0x40004000u, LaneShape::NonZeroFlags, false},
+        }};
+        bool valid = true;
+        for (const auto& test : cases) {
+            Builder b;
+            auto& raw = b.unknown();
+            auto& lo = b.unknown();
+            const auto isNan16 = [&](IrValue& bits) -> IrValue& {
+                return b.emit(IrOpcode::UGreaterThan32, IrType::Bool, {&b.emit(IrOpcode::BitwiseAnd32, IrType::U32, {&bits, &b.constant(0x7fffu)}), &b.constant(0x7c00u)});
+            };
+            IrValue* source = &raw;
+            IrValue* mulArg = &raw;
+            if (test.shape == LaneShape::LowWrapped) {
+                mulArg = &b.emit(IrOpcode::BitwiseXor32, IrType::U32, {&b.emit(IrOpcode::BitwiseAnd32, IrType::U32, {&raw, &b.constant(0xffffu)}), &b.constant(0x8000u)});
+            } else if (test.shape == LaneShape::HighShrPacked || test.shape == LaneShape::HighShlInner) {
+                source = &b.emit(IrOpcode::BitFieldUExtract, IrType::U32, {&raw, &b.constant(16u), &b.constant(16u)});
+                if (test.shape == LaneShape::HighShrPacked) {
+                    mulArg = &b.emit(IrOpcode::BitwiseOr32, IrType::U32, {
+                        &b.emit(IrOpcode::BitwiseAnd32, IrType::U32, {&lo, &b.constant(0xffffu)}),
+                        &b.emit(IrOpcode::ShiftLeftLogical32, IrType::U32, {source, &b.constant(16u)}),
+                    });
+                } else {
+                    mulArg = &b.emit(IrOpcode::ShiftLeftLogical32, IrType::U32, {source, &b.constant(16u)});
+                }
+            } else if (test.shape == LaneShape::HighBfeRaw) {
+                source = &b.emit(IrOpcode::BitFieldUExtract, IrType::U32, {&raw, &b.constant(16u), &b.constant(16u)});
+                mulArg = &raw;
+            } else if (test.shape == LaneShape::HighBadMask) {
+                source = &b.emit(IrOpcode::BitFieldUExtract, IrType::U32, {&raw, &b.constant(16u), &b.constant(16u)});
+                mulArg = &b.emit(IrOpcode::BitwiseOr32, IrType::U32, {
+                    &b.emit(IrOpcode::BitFieldUExtract, IrType::U32, {&lo, &b.constant(0u), &b.constant(17u)}),
+                    &b.emit(IrOpcode::ShiftLeftLogical32, IrType::U32, {source, &b.constant(16u)}),
+                });
+            } else if (test.shape == LaneShape::MismatchOperand) {
+                mulArg = &lo;
+            }
+            const std::uint64_t mulFlags = test.shape == LaneShape::NonZeroFlags ? 1u : 0u;
+            auto& product = b.emit(IrOpcode::FPMul16x2, IrType::U32, {&b.constant(test.factor), mulArg}, mulFlags);
+            IrValue* lane = &product;
+            if (test.shape == LaneShape::HighShrPacked || test.shape == LaneShape::HighShlInner || test.shape == LaneShape::HighBadMask) {
+                lane = &b.emit(IrOpcode::ShiftRightLogical32, IrType::U32, {&product, &b.constant(16u)});
+            } else if (test.shape == LaneShape::HighBfeRaw) {
+                lane = &b.emit(IrOpcode::BitFieldUExtract, IrType::U32, {&product, &b.constant(16u), &b.constant(16u)});
+            }
+            if (test.shape == LaneShape::LowInnerSelect || test.shape == LaneShape::HighShlInner) {
+                lane = &b.emit(IrOpcode::SelectU32, IrType::U32, {&isNan16(*lane), &b.constant(0xfe00u), lane});
+            }
+            auto& predicate = isNan16(*source);
+            auto& quieted = b.emit(IrOpcode::BitwiseOr32, IrType::U32, {source, &b.constant(0x0200u)});
+            auto& repaired = b.emit(IrOpcode::SelectU32, IrType::U32, {&predicate, &quieted, lane});
+            auto& query = isNan16(repaired);
+            auto& observer = b.emit(IrOpcode::ReferenceU32, IrType::Void, {&query});
+            b.keep(repaired);
+            b.eliminate();
+            valid &= test.reusable ? !query.HasUses() && observer.Argument(0)->Resolve() == predicate.Resolve() : query.HasUses();
+            valid &= repaired.HasUses();
+        }
+        return valid;
+    });
+
+    passed &= run("transitive f16 NaN predicate lifting resolves chains regardless of block order and preserves metadata", [] {
+        for (bool reverseCreation : {false, true}) {
+            Builder b;
+            auto& raw = b.unknown();
+            const auto isNan16 = [&](IrValue& bits) -> IrValue& {
+                return b.emit(IrOpcode::UGreaterThan32, IrType::Bool, {&b.emit(IrOpcode::BitwiseAnd32, IrType::U32, {&bits, &b.constant(0x7fffu)}), &b.constant(0x7c00u)});
+            };
+            IrBlock& entry = *b.block;
+            IrBlock* useBlock = nullptr;
+            IrBlock* defBlock = nullptr;
+            if (reverseCreation) {
+                useBlock = &b.program.CreateBlock();
+                defBlock = &b.program.CreateBlock();
+            } else {
+                defBlock = &b.program.CreateBlock();
+                useBlock = &b.program.CreateBlock();
+            }
+            b.program.BlockOrder() = {&entry, defBlock, useBlock};
+            entry.AddBranch(defBlock);
+            defBlock->AddBranch(useBlock);
+
+            b.block = defBlock;
+            auto& predicate = isNan16(raw);
+            auto& product = b.emit(IrOpcode::FPMul16x2, IrType::U32, {&b.constant(0x40004000u), &raw});
+            auto& repaired1 = b.emit(IrOpcode::SelectU32, IrType::U32, {&predicate, &raw, &product});
+            auto& query1 = isNan16(repaired1);
+
+            b.block = useBlock;
+            auto& repaired2 = b.emit(IrOpcode::SelectU32, IrType::U32, {&query1, &b.constant(0xfe00u), &repaired1});
+            auto& query2 = isNan16(repaired2);
+            auto& observer = b.emit(IrOpcode::ReferenceU32, IrType::Void, {&query2});
+            b.keep(repaired2);
+
+            BlockInfo info;
+            info.condition = &query2;
+            b.program.Metadata().blockInfo.push_back(info);
+
+            b.eliminate();
+            if (query1.HasUses() || query2.HasUses()) return false;
+            if (observer.Argument(0)->Resolve() != &predicate) return false;
+            if (b.program.Metadata().blockInfo.front().condition != &predicate) return false;
+        }
+        return true;
+    });
+
+    passed &= run("multiple f16 lifted ORs in one block stay ordered before their queries", [] {
+        Builder b;
+        const auto isNan16 = [&](IrValue& bits) -> IrValue& {
+            return b.emit(IrOpcode::UGreaterThan32, IrType::Bool, {&b.emit(IrOpcode::BitwiseAnd32, IrType::U32, {&bits, &b.constant(0x7fffu)}), &b.constant(0x7c00u)});
+        };
+        std::array<IrValue*, 4> basePreds{};
+        std::array<IrValue*, 4> outerPreds{};
+        std::array<IrValue*, 4> queries{};
+        std::array<IrValue*, 4> observers{};
+        for (std::size_t i = 0u; i < 4u; ++i) {
+            auto& x = b.unknown();
+            auto& y = b.unknown();
+            auto& basePred = isNan16(x);
+            auto& outerPred = isNan16(y);
+            auto& inner = b.emit(IrOpcode::SelectU32, IrType::U32, {&basePred, &b.constant(0xfe00u), &x});
+            auto& quiet = b.emit(IrOpcode::BitwiseOr32, IrType::U32, {&y, &b.constant(0x0200u)});
+            auto& outer = b.emit(IrOpcode::SelectU32, IrType::U32, {&outerPred, &quiet, &inner});
+            auto& query = isNan16(outer);
+            auto& observer = b.emit(IrOpcode::ReferenceU32, IrType::Void, {&query});
+            b.keep(outer);
+            basePreds[i] = &basePred;
+            outerPreds[i] = &outerPred;
+            queries[i] = &query;
+            observers[i] = &observer;
+        }
+        b.eliminate();
+        std::unordered_map<const IrValue*, std::size_t> order;
+        std::size_t position = 0u;
+        for (const IrValue* inst : b.block->Instructions()) order.emplace(inst, position++);
+        for (std::size_t i = 0u; i < 4u; ++i) {
+            if (queries[i]->HasUses()) return false;
+            IrValue* combined = observers[i]->Argument(0)->Resolve();
+            if (combined->Parent() != b.block || combined->Opcode() != IrOpcode::LogicalOr) return false;
+            if (!order.contains(combined) || !order.contains(queries[i]) || !order.contains(observers[i])) return false;
+            if (order.at(outerPreds[i]) >= order.at(combined) || order.at(basePreds[i]) >= order.at(combined)) return false;
+            if (order.at(combined) >= order.at(queries[i]) || order.at(queries[i]) >= order.at(observers[i])) return false;
+        }
+        return true;
+    });
+
+    passed &= run("through Recompile, chained f16 NaN checks collapse intermediate selects", [] {
+        const std::array<std::uint32_t, 8> scalarChain{
+            0xe03c1000u, 0x80000400u,
+            0xbf8c3f70u,
+            0x64140b04u,
+            0x6a160b0au,
+            0xe0701000u, 0x80000b00u,
+            0xbf810000u,
+        };
+        const auto scalarCount = NanComparisons16(Recompiled(scalarChain));
+        const std::array<std::uint32_t, 12> nativePackedChain{
+            0xe03c1000u, 0x80000400u,
+            0xbf8c3f70u,
+            0x7e0c02ffu, 0x40004000u,
+            0xcc10400au, 0x18020d04u,
+            0xcc0f400bu, 0x18020b0au,
+            0xe0701000u, 0x80000b00u,
+            0xbf810000u,
+        };
+        const auto nativeCount = NanComparisons16(Recompiled(nativePackedChain, true, false));
+        if (scalarCount == 0u || scalarCount > 8u || nativeCount == 0u || nativeCount > 16u) {
+            std::fprintf(stderr, "  f16 NaN comparisons: scalar=%zu, native=%zu\n", scalarCount, nativeCount);
+            return false;
         }
         return true;
     });

@@ -470,7 +470,8 @@ def pe_imports(path, data):
     raise AuditError(f"{path}: PE import table is not NUL-terminated")
 
 
-MACHO_LOAD_DYLIB = (0xc, 0x20, 0x80000018, 0x8000001f, 0x80000023)
+LC_LOAD_WEAK_DYLIB = 0x80000018
+MACHO_LOAD_DYLIB = (0xc, 0x20, LC_LOAD_WEAK_DYLIB, 0x8000001f, 0x80000023)
 
 
 def macho_commands(path, data):
@@ -547,7 +548,7 @@ def macho_exports(path, data):
     return names
 
 
-def macho_imports(path, data):
+def macho_imports(path, data, available=None):
     needed = set()
     for kind, offset, length in macho_commands(path, data):
         if kind not in MACHO_LOAD_DYLIB:
@@ -555,11 +556,13 @@ def macho_imports(path, data):
         name = unpack("<I", data, offset + 8, path, "Mach-O dylib command")[0]
         if name < 24 or name >= length:
             raise AuditError(f"{path}: Mach-O dylib name offset {name} lies outside its {length}-byte command")
-        needed.add(cstring(data, offset + name, offset + length, path, "needed library name").rsplit("/", 1)[-1])
+        library = cstring(data, offset + name, offset + length, path, "needed library name").rsplit("/", 1)[-1]
+        if kind != LC_LOAD_WEAK_DYLIB or available is None or library in available:
+            needed.add(library)
     return needed
 
 
-def read_host_imports(path, data=None):
+def read_host_imports(path, data=None, *, available=None):
     if data is None:
         data = path.read_bytes()
     if data[:2] == b"MZ":
@@ -567,7 +570,7 @@ def read_host_imports(path, data=None):
     if data[:4] == b"\x7fELF":
         return elf_imports(path, data)[1]
     if data[:4] == b"\xcf\xfa\xed\xfe":
-        return macho_imports(path, data)
+        return macho_imports(path, data, available)
     raise AuditError(f"{path}: neither ELF, PE nor Mach-O (first bytes {data[:4]!r})")
 
 
@@ -613,7 +616,7 @@ def built_libraries(directories):
     return {name: sorted(files) for name, files in exports.items()}, libraries
 
 
-def built_host_dependencies(directories):
+def built_host_dependencies(directories, *, available=None):
     """Map each built .prx to its imported .prx names and identify PE importers.
 
     The loader resolves these host-to-host dependencies with LoadLibrary, so a
@@ -633,7 +636,8 @@ def built_host_dependencies(directories):
                     raise AuditError(f"ambiguous built library {file.name}: {previous} and {file} have different contents")
                 continue
             images[file.name] = (file, digest)
-            direct[file.name] = sorted({name for name in read_host_imports(file, data) if name.lower().endswith(".prx")})
+            imports = read_host_imports(file, data, available=available)
+            direct[file.name] = sorted({name for name in imports if name.lower().endswith(".prx")})
             if data[:2] == b"MZ":
                 windows.add(file.name)
     return direct, windows
@@ -1225,12 +1229,16 @@ def audit(imports, exports, stubs, libraries, modules, module_imports=None, modu
                 return name[:-len(suffix)] + ".prx"
         return name
 
+    listed = {needed_name(name) for name in needed_libraries}
+    host_libc = system_library("libc.prx")
+    windows_libc = host_libc in windows_libraries
+    host_libc_follows = "libSceLibcInternal.prx" in listed and "libSceLibcInternal.prx" not in modules
     searched = None
-    if windows_libraries and needed_libraries:
+    if windows_libraries and listed:
         kernel_family = {"libkernel.prx", "libkernel_sys.prx", "libkernel_web.prx"}
-        listed = {needed_name(name) for name in needed_libraries}
         if listed & kernel_family:
             listed |= kernel_family
+            host_libc_follows = host_libc_follows or windows_libc
         if listed & (kernel_family | {"libSceLibcInternal.prx"}):
             listed.add("libc.prx")
         searched = {system_library(name) for name in listed}
@@ -1246,8 +1254,6 @@ def audit(imports, exports, stubs, libraries, modules, module_imports=None, modu
         exact = {provider for provider, names in guest_names.items() if filename in names.files}
         return exact or {provider for provider, names in guest_names.items() if name in names}
 
-    host_libc_follows = "libSceLibcInternal.prx" in {needed_name(name) for name in needed_libraries} and "libSceLibcInternal.prx" not in modules
-
     def resolve(symbol, record):
         library = record["library"]
         hosts = exports.get(symbol, [])
@@ -1256,8 +1262,13 @@ def audit(imports, exports, stubs, libraries, modules, module_imports=None, modu
             selected = guest_matches(library)
             guests = [provider for provider in guests if provider in selected]
             if library in modules:
-                fallback = host_libc_follows and not guests and system_library(library) == "libc.prx"
-                hosts = [provider for provider in hosts if provider == "libc.prx"] if fallback else []
+                fallback = host_libc_follows and not guests and needed_name(library) == "libc.prx"
+                hosts = [host_libc] if fallback and host_libc in hosts else []
+            elif searched is not None and windows_libc and host_libc in hosts and "libc.prx" not in listed:
+                owner = system_library(library)
+                if owner != host_libc and owner in searched and owner in windows_libraries:
+                    record["unsearched_providers"] = [host_libc]
+                    hosts = [provider for provider in hosts if provider != host_libc]
         elif hosts:
             module = record.get("module")
             if searched is not None and not module:
@@ -1285,13 +1296,16 @@ def audit(imports, exports, stubs, libraries, modules, module_imports=None, modu
         record["unsearched_providers"] = []
         providers, guest_providers = resolve(nid, record)
         resolved_nid = nid
-        record["symbol_mismatch"] = False
         if not providers:
             resolved_nid = hashed_nid(nid)
             providers, guest_providers = resolve(resolved_nid, record)
-            record["symbol_mismatch"] = bool(library) and library not in modules and bool(providers) and resolved_nid != nid
+        host_fallback = windows_libc and library in modules and not guest_providers and host_libc in providers
+        record["symbol_mismatch"] = (bool(library) and bool(providers) and resolved_nid != nid
+                                     and (library not in modules or host_fallback))
         named_host = system_library(library)
         selected = [named_host] if named_host in windows_libraries and named_host in providers else providers
+        if host_fallback and ("libc.prx", resolved_nid) in stubs:
+            selected = ["libc.prx"]
         kind = classify(resolved_nid, library, selected, stubs, guest_providers, partial)
         record["class"] = kind
         record["providers"] = providers
@@ -1476,9 +1490,7 @@ def render(summary, records, missing, stops, missing_hosts=(), located=None):
         lines.extend(f"  {label(record)} -> {nid_names.compute_nid(record['nid'])}" for record in mismatched)
     unsearched = sum(1 for record in records if record["unsearched_providers"])
     if unsearched:
-        lines.extend(["", f"Absent imports that only libraries the loader does not search export ({unsearched}): Windows searches an import without a library "
-                      "only in the title's modules, its needed libraries, the kernel family when it needs a kernel library, and libc.prx when it needs "
-                      "a kernel library or libSceLibcInternal.prx"])
+        lines.extend(["", f"Absent imports with exports outside the Windows search scope ({unsearched})"])
         lines.extend(f"  {library}: {count} imports" for library, count in summary["unsearched_providers"].items())
     if stops:
         lines.append("")
@@ -1537,12 +1549,12 @@ def main(argv=None):
         imports = [entry for _, entries in registries for entry in entries]
         needed = sorted({library for path in dependency_registries for library in read_needed_registry(path)})
         exports, libraries = built_libraries(args.libs)
-        host_dependencies, windows = built_host_dependencies(args.libs)
         module_imports, module_exports = read_modules(args.modules)
         for module in modules_with_registries(args.registries, module_imports):
             module_imports[module] = ([], module_imports[module][1])
         modules = set(module_imports)
         modules |= {name.removesuffix(".guest.prx") for name in modules if name.endswith(".guest.prx")}
+        host_dependencies, windows = built_host_dependencies(args.libs, available=libraries | modules)
         modules = ModuleNames(modules, fold=bool(windows))
         stubs, partial = source_stub_classes(args.source)
         records, missing = audit(imports, exports, stubs, libraries, modules, module_imports, module_exports, needed_libraries=needed, windows_libraries=windows, partial=partial)

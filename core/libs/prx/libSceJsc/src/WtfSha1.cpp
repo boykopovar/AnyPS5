@@ -112,28 +112,14 @@ std::atomic<const PersistenceAllocator*> registeredPersistenceAllocator{nullptr}
 constexpr std::size_t BlockSize = 64;
 constexpr std::size_t LengthOffset = 56;
 
-std::uint32_t F(int t, std::uint32_t b, std::uint32_t c, std::uint32_t d) {
-    if (t < 20) return (b & c) | ((~b) & d);
-    if (t < 40) return b ^ c ^ d;
-    if (t < 60) return (b & c) | (b & d) | (c & d);
-    return b ^ c ^ d;
-}
-
-std::uint32_t K(int t) {
-    if (t < 20) return 0x5a827999;
-    if (t < 40) return 0x6ed9eba1;
-    if (t < 60) return 0x8f1bbcdc;
-    return 0xca62c1d6;
-}
-
 std::uint32_t RotateLeft(int n, std::uint32_t x) {
     return (x << n) | (x >> (32 - n));
 }
 
-void ProcessBlock(SHA1& sha1) {
-    std::uint32_t w[80] = {0};
+void ProcessBlockData(SHA1& sha1, const std::uint8_t* block) {
+    std::uint32_t w[80];
     for (int t = 0; t < 16; ++t) {
-        const std::uint8_t* bytes = sha1.buffer + t * 4;
+        const std::uint8_t* bytes = block + t * 4;
         w[t] = (std::uint32_t{bytes[0]} << 24) | (std::uint32_t{bytes[1]} << 16) | (std::uint32_t{bytes[2]} << 8) | bytes[3];
     }
     for (int t = 16; t < 80; ++t)
@@ -145,8 +131,32 @@ void ProcessBlock(SHA1& sha1) {
     std::uint32_t d = sha1.hash[3];
     std::uint32_t e = sha1.hash[4];
 
-    for (int t = 0; t < 80; ++t) {
-        std::uint32_t temp = RotateLeft(5, a) + F(t, b, c, d) + e + w[t] + K(t);
+    for (int t = 0; t < 20; ++t) {
+        const std::uint32_t temp = RotateLeft(5, a) + ((b & c) | ((~b) & d)) + e + w[t] + 0x5a827999u;
+        e = d;
+        d = c;
+        c = RotateLeft(30, b);
+        b = a;
+        a = temp;
+    }
+    for (int t = 20; t < 40; ++t) {
+        const std::uint32_t temp = RotateLeft(5, a) + (b ^ c ^ d) + e + w[t] + 0x6ed9eba1u;
+        e = d;
+        d = c;
+        c = RotateLeft(30, b);
+        b = a;
+        a = temp;
+    }
+    for (int t = 40; t < 60; ++t) {
+        const std::uint32_t temp = RotateLeft(5, a) + ((b & c) | (b & d) | (c & d)) + e + w[t] + 0x8f1bbcdcu;
+        e = d;
+        d = c;
+        c = RotateLeft(30, b);
+        b = a;
+        a = temp;
+    }
+    for (int t = 60; t < 80; ++t) {
+        const std::uint32_t temp = RotateLeft(5, a) + (b ^ c ^ d) + e + w[t] + 0xca62c1d6u;
         e = d;
         d = c;
         c = RotateLeft(30, b);
@@ -159,7 +169,10 @@ void ProcessBlock(SHA1& sha1) {
     sha1.hash[2] += c;
     sha1.hash[3] += d;
     sha1.hash[4] += e;
+}
 
+void ProcessBlock(SHA1& sha1) {
+    ProcessBlockData(sha1, sha1.buffer);
     sha1.cursor = 0;
 }
 
@@ -184,10 +197,27 @@ void Finalize(SHA1& sha1) {
 }
 
 void AddBytes(SHA1& sha1, const std::uint8_t* input, std::size_t length) {
-    while (length--) {
-        sha1.buffer[sha1.cursor++] = *input++;
-        ++sha1.totalBytes;
-        if (sha1.cursor == BlockSize) ProcessBlock(sha1);
+    if (length == 0) return;
+    sha1.totalBytes += length;
+    if (sha1.cursor > 0) {
+        const std::size_t fill = std::min(length, BlockSize - sha1.cursor);
+        std::memcpy(sha1.buffer + sha1.cursor, input, fill);
+        sha1.cursor += fill;
+        input += fill;
+        length -= fill;
+        if (sha1.cursor == BlockSize) {
+            ProcessBlockData(sha1, sha1.buffer);
+            sha1.cursor = 0;
+        }
+    }
+    while (length >= BlockSize) {
+        ProcessBlockData(sha1, input);
+        input += BlockSize;
+        length -= BlockSize;
+    }
+    if (length > 0) {
+        std::memcpy(sha1.buffer, input, length);
+        sha1.cursor = length;
     }
 }
 

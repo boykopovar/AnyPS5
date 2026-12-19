@@ -99,6 +99,14 @@ class GeneratorTests(unittest.TestCase):
         self.assertEqual(refused.exception.code, 2)
         self.assertFalse((self.root / "IcuScriptNames.hpp").exists())
 
+    def test_a_header_that_repeats_a_script_code_is_refused_and_nothing_is_written(self):
+        codes = list(range(SCRIPT_COUNT))
+        codes[100] = 5
+        with self.assertRaises(SystemExit) as refused:
+            self.generate(header_text(codes))
+        self.assertEqual(refused.exception.code, 2)
+        self.assertFalse((self.root / "IcuScriptNames.hpp").exists())
+
 
 class SameFileTests(unittest.TestCase):
     def test_same_input_output_compares_the_real_files(self):

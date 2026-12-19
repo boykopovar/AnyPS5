@@ -66,6 +66,7 @@ bool g_prepare = false;
 bool g_materialize = false;
 bool g_graph = false;
 bool g_maintenance8 = false;
+bool g_bindless = false;
 bool g_robust2 = false;
 bool g_waveLdsMemoryBarriers = false;
 bool g_deviceScopeLdsMemoryBarriers = false;
@@ -111,6 +112,7 @@ bool OutputSpirv(const std::filesystem::path& path, std::span<const std::uint32_
 bool Replay(const std::filesystem::path& path) {
     auto request = ShaderRecompiler::RequestSerializer{}.Deserialize(ReadText(path));
     if (g_maintenance8) request.request.target.nonConstantImageOffsets = true;
+    if (g_bindless) request.request.target.bindlessImages = true;
     if (g_robust2) request.request.target.robustBufferAccess2 = true;
     if (g_waveLdsMemoryBarriers) request.request.target.waveLdsMemoryBarriers = true;
     if (g_deviceScopeLdsMemoryBarriers) request.request.target.deviceScopeLdsMemoryBarriers = true;
@@ -328,6 +330,10 @@ int main(int argc, char** argv) {
         }
         if (arguments[i] == "--maintenance8") {
             g_maintenance8 = true;
+            continue;
+        }
+        if (arguments[i] == "--bindless") {
+            g_bindless = true;
             continue;
         }
         if (arguments[i] == "--robust2") {
