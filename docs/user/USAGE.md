@@ -945,7 +945,9 @@ python3 tools/import_audit.py app.registry.json app.libc.prx.guest.prx.registry.
 | `absent` | No built library that the loader searches exports the NID: the loader fails. |
 | `module` | The import names a title library found in `--modules` that exports the symbol or its NID. |
 
-An import that names a library requires the literal export name. If its implementation is found only by hashing the import name, it still counts as `implemented` or `stub`, but the report lists the name mismatch, sets `symbol_mismatch` on the JSON import record and counts it in the summary, and exits with code 1. A strong import with a name mismatch is a current stop. Imports without a library retain the audit's name-to-NID fallback.
+An import that names a library requires the literal export name. If its implementation is found only by hashing the import name, it still counts as `implemented` or `stub`, but the report lists the name mismatch, sets `symbol_mismatch` on the JSON import record and counts it in the summary, and exits with code 1. A strong import with a name mismatch is a current stop. For an import without a library, the audit tries the name and then its NID unless the registry records the exact Linux lookup.
+
+For Linux executables, `--registry` records `linuxLookup` on unqualified imports that use a plain host symbol. This is the exact name or NID in the converted ELF. The audit checks only that spelling in the built libraries. It still counts exports from libraries outside the executable's dependency graph. JSON import records and current stops keep the original `nid` and report the emitted spelling in `linux_lookup`. Different lookups of the same name count separately. Regenerate older registries to enable this check. Imports bound to a bundled module, module registries and other platforms keep their existing behavior.
 
 Module registries mark ELF weak imports with `"weak": true`, allowing the audit's current-stop selection to skip them. Strong imports omit the field. Older module registries do not preserve weak bindings; regenerate them to distinguish optional imports.
 

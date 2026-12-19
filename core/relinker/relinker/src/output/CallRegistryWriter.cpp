@@ -104,6 +104,10 @@ std::string CallRegistryWriter::WriteCallRegistry(const std::vector<CallRegistry
         _appendJsonString(out, e.Library);
         out += ",\n    \"relocationType\": ";
         _appendJsonString(out, e.RelocationTypeString);
+        if (!e.LinuxLookup.empty()) {
+            out += ",\n    \"linuxLookup\": ";
+            _appendJsonString(out, e.LinuxLookup);
+        }
         out += ",\n    \"relocationOffset\": ";
         _appendHexOffset(out, e.RelocationOffset);
         out += ",\n    \"targetSection\": ";

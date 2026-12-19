@@ -577,6 +577,66 @@ class ImportAuditTests(unittest.TestCase):
         self.assertTrue(records["missing_function"]["weak"])
         self.assertIsNone(data["stops"][0]["nid"])
 
+    def test_linux_lookup_uses_only_the_emitted_name_per_registry(self):
+        work = self.work
+        name, nid = "strlen", nid_names.compute_nid("strlen")
+        literal, hashed = work.root / "literal.registry.json", work.root / "hashed.registry.json"
+        report = work.root / "audit.json"
+        for path, lookup in ((literal, name), (hashed, nid)):
+            path.write_text(json.dumps([{"nid": name, "library": "", "linuxLookup": lookup}] * 2))
+        for export, missing in ((name, nid), (nid, name)):
+            (work.libs / "host.prx").write_bytes(exporting(export))
+            for first, second in ((literal, hashed), (hashed, literal)):
+                with self.subTest(export=export, first=first):
+                    code, out, err = work.run(first, "--json", str(report), registries=[second])
+                    self.assertEqual((code, err), (1, ""))
+                    data = json.loads(report.read_text())
+                    self.assertEqual((data["references"], data["unique_imports"]), (4, 2))
+                    records = {row["linux_lookup"]: row for row in data["imports"]}
+                    self.assertEqual(records[missing]["class"], "absent")
+                    self.assertEqual(records[export]["providers"], ["host.prx"])
+                    unresolved = literal if missing == name else hashed
+                    self.assertEqual([stop["nid"] for stop in data["stops"]],
+                                     [name if path == unresolved else None for path in (first, second)])
+                    self.assertIn(missing, out)
+
+        (work.libs / "host.prx").write_bytes(exporting("other"))
+        code, _, err = work.run(literal, "--json", str(report), registries=[hashed])
+        self.assertEqual((code, err), (1, ""))
+        stops = json.loads(report.read_text())["stops"]
+        self.assertEqual([(stop["registry"], stop["nid"], stop["linux_lookup"]) for stop in stops],
+                         [(str(literal), name, name), (str(hashed), name, nid)])
+
+    def test_linux_lookup_preserves_weak_and_legacy_imports(self):
+        name, nid = "strlen", nid_names.compute_nid("strlen")
+        registry, report = self.work.root / "app.registry.json", self.work.root / "audit.json"
+        registry.write_text(json.dumps([{"nid": name, "library": "", "linuxLookup": name, "weak": True},
+                                        {"nid": name, "library": ""}]))
+        (self.work.libs / "host.prx").write_bytes(exporting(nid))
+        code, _, err = self.work.run(registry, "--json", str(report))
+        self.assertEqual((code, err), (1, ""))
+        data = json.loads(report.read_text())
+        self.assertIsNone(data["stops"][0]["nid"])
+        self.assertEqual(data["unique_by_class"]["absent"], 1)
+        self.assertEqual(data["unique_by_class"]["implemented"], 1)
+
+    def test_linux_lookup_ignores_guest_qualified_exports(self):
+        name, nid = "strlen", nid_names.compute_nid("strlen")
+        (self.work.libs / "host.prx").write_bytes(exporting("unused"))
+        (self.work.modules / "side.prx.guest.prx").write_bytes(exporting(nid + "#guest"))
+        registry = self.work.root / "game.registry.json"
+        registry.write_text(json.dumps([{"nid": name, "library": "", "linuxLookup": nid}]))
+        self.assertEqual(self.work.run(registry)[0], 1)
+
+    def test_invalid_linux_lookup_is_rejected(self):
+        registry = self.work.root / "app.registry.json"
+        for symbol, library, lookup in (("foo", "", None), ("foo", "", 0), ("foo", "", "bar"),
+                                        ("foo", "a.prx", "foo"), ("foo#A#B", "", "foo")):
+            with self.subTest(symbol=symbol, library=library, lookup=lookup):
+                registry.write_text(json.dumps([{"nid": symbol, "library": library, "linuxLookup": lookup}]))
+                with self.assertRaisesRegex(import_audit.AuditError, "linuxLookup"):
+                    import_audit.read_registry(registry)
+
     def test_named_imports_fall_back_to_nid_exports(self):
         work = self.work
         (work.libs / "libc.prx").write_bytes(exporting("j4ViWNHEgww"))

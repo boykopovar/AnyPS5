@@ -510,6 +510,7 @@ std::vector<std::uint8_t> LinuxElfPatcher::Patch(
     const bool dependencyDiagnostics,
     const std::vector<Codegen::TrampolineSite>& trampolines)
 {
+    _importNames.clear();
     const auto dynSection = ImportsByNid(sourceDynSection);
     if (runPath.empty() || runPath.front() == ':' || runPath.back() == ':' || runPath.find("::") != std::string::npos)
         throw Domain::RelinkerException("Empty Linux run path component is not supported");
@@ -630,6 +631,12 @@ std::vector<std::uint8_t> LinuxElfPatcher::Patch(
                 throw Domain::RelinkerException("Invalid import symbol index", Io::ReadU64(*relocationTable, entry));
             if (r_sym >= firstDefined && r_sym < firstDefined + numDefined)
                 throw Domain::RelinkerException("Relocation references a defined dynamic symbol");
+            if (r_sym == 0) continue;
+            const auto target = Io::ReadU64(*relocationTable, entry);
+            const auto offset = static_cast<std::size_t>(r_sym) * kSymEntrySize;
+            const auto original = ReadDynamicString(sourceDynSection.DynStrData, Io::ReadU32(sourceDynSection.DynSymData, offset));
+            if (!original.empty() && original.find('#') == std::string::npos)
+                _importNames.emplace(std::pair{target, original}, ReadDynamicString(dynSection.DynStrData, Io::ReadU32(dynSection.DynSymData, offset)));
         }
     }
     if (!definedSymbols.empty()) {
