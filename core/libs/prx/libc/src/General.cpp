@@ -468,12 +468,14 @@ void RequireHostDirectory(WorkingDirectory& state, const std::vector<std::string
 #endif
     throw std::filesystem::filesystem_error("Guest path component is not a directory", host, error);
 }
-void RejectNonDirectory(const std::filesystem::path& host) {
+void RejectNonDirectory(const std::filesystem::path& host, bool archived) {
     auto target = host;
     while (!target.has_filename() && target.has_relative_path()) target = target.parent_path();
     std::error_code error;
     const auto status = std::filesystem::status(target, error);
-    if (std::filesystem::exists(status) && !std::filesystem::is_directory(status))
+    if (std::filesystem::is_directory(status)) return;
+    if (std::filesystem::exists(status) ||
+        (archived && AppArchiveOnly_nid_no_patch(target) && !AppArchiveHasDirectory_nid_no_patch(target)))
         throw std::filesystem::filesystem_error("Guest path with a trailing slash is not a directory", host, std::make_error_code(std::errc::not_a_directory));
 }
 std::vector<std::string> WithTrailingSeparator(std::vector<std::string> names, bool trailing) {
@@ -520,7 +522,7 @@ std::filesystem::path Resolve(WorkingDirectory& state, const char* path, ModuleL
     if (endsWithDot && !names.empty()) RequireHostDirectory(state, names, archived);
     const bool directory = trailing && !names.empty();
     auto resolved = HostPath(state, WithTrailingSeparator(std::move(names), trailing), module);
-    if (directory) RejectNonDirectory(resolved);
+    if (directory) RejectNonDirectory(resolved, archived);
     return resolved;
 }
 #ifdef _WIN32
