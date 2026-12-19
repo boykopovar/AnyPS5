@@ -137,8 +137,15 @@ def run_data(item, data):
     if data["coverage"]["milestones"] and type(run.get("framesPresented")) is int and run["framesPresented"] > 1:
         if run.get("averageFps") is not None:
             item["performance"] = {"average_fps": performance.number(run["averageFps"], "averageFps")}
-    if data["coverage"]["shaders"]:
-        item["gpu"] = data["shaders"]
+    coverage, shaders = data["coverage"], data["shaders"]
+    gpu = {}
+    if coverage["shaders"]:
+        gpu = {key: shaders[key] for key in ("compiled", "failed", "cacheHits", "compileMs", "slowCompiles") if key in shaders}
+    for key in ("unsupported", "imageFormats", "descriptors"):
+        if coverage.get(key) is True and key in shaders:
+            gpu[key] = shaders[key]
+    if gpu:
+        item["gpu"] = gpu
     calls = collections.Counter()
     for entry in reports.diagnostic_entries(data, "missing", "functions"):
         name, library = entry.get("name"), entry.get("library")
@@ -289,6 +296,7 @@ def analyze_capture(path, options):
         files = [path]
     if not files:
         raise ValueError("no capture artifacts")
+    filenames = {file.name for file in files}
     items, summaries, errors = [], {}, []
     for file in sorted(files, key=lambda p: p.suffix != ".jsonl"):
         item = {"id": identifier(file.name), "artifact": file.name, "findings": [],
@@ -325,6 +333,9 @@ def analyze_capture(path, options):
             elif file.suffix in (".txt", ".log"):
                 mapping_data(item, file, options)
             else:
+                alternate = file.name[:-3] if file.name.endswith(".gz") else file.name + ".gz"
+                if file.name not in summaries and alternate not in filenames and alternate in summaries:
+                    summaries[file.name] = summaries[alternate]
                 data = read_document(file)
                 if isinstance(data, dict) and data.get("format") == "anyps5-report":
                     run_data(item, data)
@@ -388,7 +399,7 @@ def compare_captures(before, after):
         row = {"kind": kind, "baseline": left["artifact"], "candidate": right["artifact"]}
         if kind in ("summary", "trace") and all("window" in v and "interval_start_s" not in v for v in (a, b)):
             native = performance.compare(performance.validate(a), performance.validate(b))
-            changes = native["configuration_differences"]
+            changes = native["configuration_differences"].copy()
             row["native"] = native
         else:
             keys = set(a) | set(b) if kind == "report" else set(digest.INTERVAL_IDENTITY_KEYS) - {"commit"}
@@ -469,12 +480,12 @@ def timeline(options):
     if not options.path.is_file():
         raise ValueError("expected a trace file")
     trace = digest.Trace(read_document(options.path))
-    if options.thread:
-        trace.select_threads(options.thread)
     end = max(max(trace.frame_boundaries(), default=0), max((t + duration for rows in trace.slices.values()
                                                             for t, duration, *_ in rows), default=0))
     if end <= 0:
         raise ValueError("no timeline window")
+    if options.thread:
+        trace.select_threads(options.thread)
     slices = trace_timeline.iter_window_slices(trace, 0, end, options.thread)
     layout = trace_timeline.layout(slices, 0, end, 1000, 5000, trace.presents)
     notes = [f"{layout['left_out']} bars omitted", f"{sum(x[2] for x in trace.losses)} recorded lost events"]

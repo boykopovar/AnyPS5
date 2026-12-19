@@ -451,13 +451,9 @@ int APS5_VABI sceSystemServiceGetNoticeScreenSkipFlag(bool* value) {
 }
 
 int APS5_VABI sceSystemServiceGetStatus(SystemServiceStatus* status) {
- if (status == nullptr) {
-  return SYSTEM_SERVICE_ERROR_PARAMETER;
- }
  SystemServiceStatus localStatus{};
- const bool copied = GuestCopyOut_nid_no_patch(status, &localStatus, sizeof(localStatus));
- if (!copied) {
-  return SYSTEM_SERVICE_ERROR_PARAMETER;
+ if (!GuestCopyOut_nid_no_patch(status, &localStatus, sizeof(localStatus))) {
+  GuestFault_nid_no_patch(__func__);
  }
  return SYSTEM_SERVICE_OK;
 }
@@ -657,7 +653,7 @@ int APS5_VABI sceSystemServiceSetNoticeScreenSkipFlag(void) {
 }
 
 void APS5_VABI sceSystemServiceInitializePlayerDialogParam(SystemServicePlayerDialogParam* param) {
- if (param == nullptr) APS5_INVALID_ARG_EX;
+ if (param == nullptr) GuestFault_nid_no_patch(__func__);
  SystemServicePlayerDialogParam local{};
  local.size = sizeof(local);
  local.user_id = -1;

@@ -40,6 +40,16 @@ constexpr std::size_t appMessageSize = 8216;
 void Require(bool value) { if (!value) std::abort(); }
 
 template<typename TCall>
+bool Faults(TCall call) {
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        return std::string_view(error.what()).find("faults on") != std::string_view::npos;
+    }
+    return false;
+}
+
+template<typename TCall>
 bool Throws(TCall call) {
     try {
         static_cast<void>(call());
@@ -382,15 +392,17 @@ void TestPlayerDialogParam() {
     std::memset(expected + 0xc, 0xff, 4);
     Require(std::memcmp(buffer, expected, sizeof(expected)) == 0);
     for (std::size_t i = sizeof(expected); i < sizeof(buffer); ++i) Require(buffer[i] == 0xab);
-    bool threw = false;
+    bool faulted = false;
     try {
         sceSystemServiceInitializePlayerDialogParam(nullptr);
-    } catch (const std::invalid_argument&) {
-        threw = true;
+    } catch (const std::runtime_error& error) {
+        const char* message = error.what();
+        faulted = std::strncmp(message, "sceSystemServiceInitializePlayerDialogParam", 43) == 0
+            && std::strstr(message, "faults on") != nullptr;
     }
-    Require(threw);
+    Require(faulted);
     errno = 71;
-    threw = false;
+    bool threw = false;
     try {
         sceSystemServiceInitializePlayerDialogParam(reinterpret_cast<SystemServicePlayerDialogParam*>(0x10));
     } catch (const std::invalid_argument&) {
@@ -611,12 +623,10 @@ int main(int argc, char** argv) {
     Require(sceSystemServiceParamGetString(SYSTEM_SERVICE_PARAM_ID_SYSTEM_NAME, tail, 600) == SYSTEM_SERVICE_ERROR_PARAMETER);
     Require(errno == 71);
 
-    Require(sceSystemServiceGetStatus(nullptr) == SYSTEM_SERVICE_ERROR_PARAMETER);
+    Require(Faults([] { sceSystemServiceGetStatus(nullptr); }));
+    Require(Faults([] { sceSystemServiceGetStatus(reinterpret_cast<SystemServiceStatus*>(0x10)); }));
     SystemServiceStatus status;
     std::memset(&status, 0x5a, sizeof(status));
-    errno = 71;
-    Require(sceSystemServiceGetStatus(reinterpret_cast<SystemServiceStatus*>(0x10)) == SYSTEM_SERVICE_ERROR_PARAMETER);
-    Require(errno == 71);
     Require(sceSystemServiceGetStatus(&status) == SYSTEM_SERVICE_OK);
     Require(status.event_num == 0 && !status.is_system_ui_overlaid && !status.is_in_background_execution && !status.is_vr_play_area_overlaid);
     for (unsigned char byte : status.reserved) Require(byte == 0);

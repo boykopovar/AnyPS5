@@ -24,6 +24,12 @@ int APS5_VABI FT_Init_FreeType_nid_postfix(FreeType::GuestLibrary** alibrary);
 int APS5_VABI FT_Done_FreeType_nid_postfix(FreeType::GuestLibrary* library);
 int APS5_VABI FT_ClassicKern_Validate_nid_postfix(FreeType::GuestFaceRec* face, std::uint32_t validationFlags, const std::uint8_t** ckernTable);
 void APS5_VABI FT_ClassicKern_Free_nid_postfix(FreeType::GuestFaceRec* face, const std::uint8_t* table);
+int APS5_VABI FT_TrueTypeGX_Validate_nid_postfix(FreeType::GuestFaceRec* face, std::uint32_t validationFlags, const std::uint8_t** tables, std::uint32_t tableLength);
+void APS5_VABI FT_TrueTypeGX_Free_nid_postfix(FreeType::GuestFaceRec* face, const std::uint8_t* table);
+int APS5_VABI FT_OpenType_Validate_nid_postfix(FreeType::GuestFaceRec* face, std::uint32_t validationFlags, const std::uint8_t** baseTable,
+                                              const std::uint8_t** gdefTable, const std::uint8_t** gposTable, const std::uint8_t** gsubTable,
+                                              const std::uint8_t** jstfTable);
+void APS5_VABI FT_OpenType_Free_nid_postfix(FreeType::GuestFaceRec* face, const std::uint8_t* table);
 void APS5_VABI FT_Library_Version_nid_postfix(FreeType::GuestLibrary* library, std::int32_t* major, std::int32_t* minor, std::int32_t* patch);
 void APS5_VABI FreeTypeLibraryVersion_nid_no_patch(FreeType::GuestLibrary* library, std::int32_t* major, std::int32_t* minor, std::int32_t* patch,
                                                    std::int32_t libraryMajor, std::int32_t libraryMinor, std::int32_t libraryPatch);

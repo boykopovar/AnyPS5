@@ -5618,6 +5618,8 @@ static void CheckFrexpModfGuestPointers() {
     Require(RejectsKeepingErrno([&] { frexp_nid_postfix(0.0, lockedExponent); }));
     Require(RejectsKeepingErrno([&] { frexpf_nid_postfix(12.0f, unmappedExponent); }));
     Require(RejectsKeepingErrno([&] { frexpf_nid_postfix(INFINITY, lockedExponent); }));
+    Require(RejectsKeepingErrno([&] { frexpl_nid_postfix(12.0L, unmappedExponent); }));
+    Require(RejectsKeepingErrno([&] { frexpl_nid_postfix(0.375L, lockedExponent); }));
     Require(RejectsKeepingErrno([&] { modf_nid_postfix(2.5, reinterpret_cast<double*>(std::uintptr_t{0x10})); }));
     Require(RejectsKeepingErrno([&] { modf_nid_postfix(0.5, const_cast<double*>(&readOnlyDouble)); }));
     Require(RejectsKeepingErrno([&] { modff_nid_postfix(2.5f, reinterpret_cast<float*>(std::uintptr_t{0x10})); }));
@@ -5634,6 +5636,7 @@ static void CheckFrexpModfGuestPointers() {
     int exponent = 0;
     Require(frexp_nid_postfix(12.0, &exponent) == 0.75 && exponent == 4);
     Require(frexpf_nid_postfix(12.0f, &exponent) == 0.75f && exponent == 4);
+    Require(frexpl_nid_postfix(12.0L, &exponent) == 0.75L && exponent == 4);
     double whole = 0.0;
     Require(modf_nid_postfix(-2.5, &whole) == -0.5 && whole == -2.0);
     float wholeFloat = 0.0f;

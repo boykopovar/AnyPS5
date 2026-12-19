@@ -237,6 +237,14 @@ ConversionOutput Conversion::Convert(ConversionInput input, const ConversionOpti
     if (!windows) inputProgress.Report({Domain::ProgressStage::Image, Io::Utf8Path(input.InputPath), 1, 1});
     std::string diagnostics;
     if (windows) diagnostics = std::static_pointer_cast<Elfpatcher::Windows::WindowsPePatcher>(patcher)->GetDiagnostics();
+    if (options.Target == TargetSystem::Linux) {
+        const auto& names = std::static_pointer_cast<Elfpatcher::Linux::LinuxElfPatcher>(patcher)->ImportNames();
+        for (auto& entry : result.RegistryEntries) {
+            if (!entry.Library.empty() || entry.Nid.find('#') != std::string::npos) continue;
+            const auto name = names.find({entry.TargetOffset, entry.Nid});
+            if (name != names.end()) entry.LinuxLookup = name->second;
+        }
+    }
     inputProgress.Report({Domain::ProgressStage::Executable, Io::Utf8Path(input.InputPath), 1, 1});
     return {std::move(executableBytes), std::move(guestArtifacts), std::move(result), std::move(diagnostics), std::move(appliedPatches), linuxBase};
 } catch (Domain::RelinkerException& error) {
