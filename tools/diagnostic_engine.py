@@ -137,8 +137,15 @@ def run_data(item, data):
     if data["coverage"]["milestones"] and type(run.get("framesPresented")) is int and run["framesPresented"] > 1:
         if run.get("averageFps") is not None:
             item["performance"] = {"average_fps": performance.number(run["averageFps"], "averageFps")}
-    if data["coverage"]["shaders"]:
-        item["gpu"] = data["shaders"]
+    coverage, shaders = data["coverage"], data["shaders"]
+    gpu = {}
+    if coverage["shaders"]:
+        gpu = {key: shaders[key] for key in ("compiled", "failed", "cacheHits", "compileMs", "slowCompiles") if key in shaders}
+    for key in ("unsupported", "imageFormats", "descriptors"):
+        if coverage.get(key) is True and key in shaders:
+            gpu[key] = shaders[key]
+    if gpu:
+        item["gpu"] = gpu
     calls = collections.Counter()
     for entry in reports.diagnostic_entries(data, "missing", "functions"):
         name, library = entry.get("name"), entry.get("library")
