@@ -245,6 +245,13 @@ struct Heap {
         second = true;
     }
 
+    void Shrink() {
+        if (!second) return;
+        GuestAllocations::Mutation mutation;
+        mutation.Remove(base + RangeBytes);
+        second = false;
+    }
+
     std::uint64_t Address(std::size_t offset = 0) const {
         return reinterpret_cast<std::uint64_t>(base) + offset;
     }
@@ -553,6 +560,142 @@ void RetiredBytesReleaseOnce() {
     Expect(HostImportCounters().retiredPinnedBytes == 0, "an import dropped after its holder released changed the retired bytes");
 }
 
+void UnwindowedRefreshTouchesOnlyAffectedRuns() {
+    struct RestoreWindow {
+        ~RestoreWindow() { SetHostImportWindow(0); }
+    } restore;
+    SetHostImportWindow(0);
+    const auto context = mockContext();
+    ClearHostImports(context.device);
+    Heap heapA;
+    Heap heapB;
+    Heap heapC;
+    ActiveRecorder active;
+    auto& recorder = *active.recorder;
+    VkBuffer bufferA = VK_NULL_HANDLE;
+    VkBuffer bufferB = VK_NULL_HANDLE;
+    VkBuffer grownA = VK_NULL_HANDLE;
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        const auto* firstA = HostImportFor(context, heapA.Address(), 4096);
+        const auto* firstB = HostImportFor(context, heapB.Address(), 4096);
+        Expect(firstA != nullptr && firstA->bytes == RangeBytes, "unwindowed refresh: heapA was not imported");
+        Expect(firstB != nullptr && firstB->bytes == RangeBytes, "unwindowed refresh: heapB was not imported");
+        if (firstA == nullptr || firstB == nullptr) return;
+        bufferA = firstA->buffer;
+        bufferB = firstB->buffer;
+
+        heapC.Grow();
+        PromoteThroughBuild(context);
+        heapC.Shrink();
+        PromoteThroughBuild(context);
+        const auto* afterUnrelatedA = HostImportFor(context, heapA.Address(), 4096);
+        const auto* afterUnrelatedB = HostImportFor(context, heapB.Address(), 4096);
+        Expect(afterUnrelatedA != nullptr && afterUnrelatedA->buffer == bufferA && Live(bufferA), "unwindowed refresh: unrelated mutation disturbed heapA");
+        Expect(afterUnrelatedB != nullptr && afterUnrelatedB->buffer == bufferB && Live(bufferB), "unwindowed refresh: unrelated mutation disturbed heapB");
+        Expect(HostImportCounters().retiredPinnedBytes == 0, "unwindowed refresh: unrelated mutation retired an import");
+
+        heapA.Grow();
+        PromoteThroughBuild(context);
+        const auto* promotedA = HostImportFor(context, heapA.Address(RangeBytes), 4096);
+        const auto* untouchedB = HostImportFor(context, heapB.Address(), 4096);
+        Expect(promotedA != nullptr && promotedA->base == heapA.Address() && promotedA->bytes == 2 * RangeBytes && promotedA->buffer != bufferA, "unwindowed refresh: adjacent continuesRun growth did not promote heapA");
+        Expect(untouchedB != nullptr && untouchedB->buffer == bufferB && Live(bufferB), "unwindowed refresh: heapA growth disturbed heapB");
+        if (promotedA == nullptr) return;
+        grownA = promotedA->buffer;
+
+        heapA.Shrink();
+        PromoteThroughBuild(context);
+        const auto* shrunkA = HostImportFor(context, heapA.Address(), 4096);
+        const auto* stillB = HostImportFor(context, heapB.Address(), 4096);
+        Expect(shrunkA != nullptr && shrunkA->base == heapA.Address() && shrunkA->bytes == RangeBytes && shrunkA->buffer != grownA, "unwindowed refresh: removing a range inside heapA did not retire its grown import");
+        Expect(stillB != nullptr && stillB->buffer == bufferB && Live(bufferB), "unwindowed refresh: retiring heapA disturbed heapB");
+
+        auto elsewhere = context;
+        elsewhere.device = reinterpret_cast<VkDevice>(mock.next++);
+        const auto* onOtherDevice = HostImportFor(elsewhere, heapB.Address(), 4096);
+        Expect(onOtherDevice != nullptr && onOtherDevice->buffer != bufferB && onOtherDevice->bytes == RangeBytes, "unwindowed refresh: device change did not trigger a full refresh");
+        ClearHostImports(elsewhere.device);
+        ClearHostImports(context.device);
+        recorder.Sync();
+    }
+    Expect(HostImportCounters().retiredPinnedBytes == 0, "unwindowed refresh: retired imports remained pinned after sync");
+}
+
+void UnwindowedRefreshHandlesLoggedChangesAndOverflowFallback() {
+    struct RestoreWindow {
+        ~RestoreWindow() { SetHostImportWindow(0); }
+    } restore;
+    SetHostImportWindow(0);
+    const auto context = mockContext();
+    ClearHostImports(context.device);
+    Heap heapA;
+    Heap heapB;
+    Heap heapC;
+    ActiveRecorder active;
+    auto& recorder = *active.recorder;
+    VkBuffer bufferA = VK_NULL_HANDLE;
+    VkBuffer bufferB = VK_NULL_HANDLE;
+    VkBuffer grownA = VK_NULL_HANDLE;
+    const auto overflowLog = [&] {
+        for (std::size_t i = 0; i < 16385; ++i) GuestAllocations::GuestAllocationsInvalidate_nid_postfix(heapC.Address(), 4096);
+    };
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        const auto* firstA = HostImportFor(context, heapA.Address(), 4096);
+        const auto* firstB = HostImportFor(context, heapB.Address(), 4096);
+        Expect(firstA != nullptr && firstA->bytes == RangeBytes, "logged refresh: heapA was not imported");
+        Expect(firstB != nullptr && firstB->bytes == RangeBytes, "logged refresh: heapB was not imported");
+        if (firstA == nullptr || firstB == nullptr) return;
+        bufferA = firstA->buffer;
+        bufferB = firstB->buffer;
+
+        heapC.Grow();
+        PromoteThroughBuild(context);
+        heapC.Shrink();
+        PromoteThroughBuild(context);
+        const auto* afterLoggedA = HostImportFor(context, heapA.Address(), 4096);
+        const auto* afterLoggedB = HostImportFor(context, heapB.Address(), 4096);
+        Expect(afterLoggedA != nullptr && afterLoggedA->buffer == bufferA && Live(bufferA), "logged refresh: unrelated logged change disturbed heapA");
+        Expect(afterLoggedB != nullptr && afterLoggedB->buffer == bufferB && Live(bufferB), "logged refresh: unrelated logged change disturbed heapB");
+
+        const auto beforeOverflow = GuestAllocations::GuestAllocationsGeneration_nid_postfix();
+        overflowLog();
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> probe;
+        std::uint64_t current = 0;
+        Expect(!GuestAllocations::GuestAllocationsChangesSince_nid_no_patch(beforeOverflow, probe, current), "logged refresh: change log did not overflow as expected");
+        heapA.Grow();
+        PromoteThroughBuild(context);
+        const auto* promotedA = HostImportFor(context, heapA.Address(RangeBytes), 4096);
+        const auto* stillBAfterFirstOverflow = HostImportFor(context, heapB.Address(), 4096);
+        Expect(promotedA != nullptr && promotedA->base == heapA.Address() && promotedA->bytes == 2 * RangeBytes && promotedA->buffer != bufferA, "logged refresh: first overflow fallback did not promote heapA");
+        Expect(stillBAfterFirstOverflow != nullptr && stillBAfterFirstOverflow->buffer == bufferB && Live(bufferB), "logged refresh: first overflow fallback disturbed heapB");
+        if (promotedA == nullptr) return;
+        grownA = promotedA->buffer;
+
+        overflowLog();
+        heapA.Shrink();
+        PromoteThroughBuild(context);
+        const auto* shrunkA = HostImportFor(context, heapA.Address(), 4096);
+        const auto* stillBAfterSecondOverflow = HostImportFor(context, heapB.Address(), 4096);
+        Expect(shrunkA != nullptr && shrunkA->base == heapA.Address() && shrunkA->bytes == RangeBytes && shrunkA->buffer != grownA, "logged refresh: second overflow fallback did not retire grown heapA");
+        Expect(stillBAfterSecondOverflow != nullptr && stillBAfterSecondOverflow->buffer == bufferB && Live(bufferB), "logged refresh: second overflow fallback disturbed heapB");
+
+        heapA.Grow();
+        PromoteThroughBuild(context);
+        const auto* promotedAgainA = HostImportFor(context, heapA.Address(RangeBytes), 4096);
+        const auto* stillBAfterLoggedRecovery = HostImportFor(context, heapB.Address(), 4096);
+        Expect(promotedAgainA != nullptr && promotedAgainA->base == heapA.Address() && promotedAgainA->bytes == 2 * RangeBytes, "logged refresh: logged path after fallback did not promote heapA");
+        Expect(stillBAfterLoggedRecovery != nullptr && stillBAfterLoggedRecovery->buffer == bufferB && Live(bufferB), "logged refresh: logged path after fallback disturbed heapB");
+    }
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        ClearHostImports(context.device);
+        recorder.Sync();
+    }
+    Expect(HostImportCounters().retiredPinnedBytes == 0, "logged refresh: retired imports remained pinned after sync");
+}
+
 void ParkedImportsStayPinned() {
     const auto context = mockContext();
     ClearHostImports(context.device);
@@ -587,6 +730,8 @@ int main() {
         PinnedBytesBoundTheBudget();
         RepeatedPromotionsStayInTheBudget();
         RetiredBytesReleaseOnce();
+        UnwindowedRefreshTouchesOnlyAffectedRuns();
+        UnwindowedRefreshHandlesLoggedChangesAndOverflowFallback();
         ParkedImportsStayPinned();
     } catch (const std::exception& error) {
         std::fprintf(stderr, "%s\n", error.what());
