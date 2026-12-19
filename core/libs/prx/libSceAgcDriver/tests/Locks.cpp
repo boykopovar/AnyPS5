@@ -4,6 +4,11 @@
 #include "prx/libc/include/HostThreadSlot.hpp"
 #ifdef _WIN32
 #include <windows.h>
+#include <io.h>
+#include <fcntl.h>
+#else
+#include <unistd.h>
+#include <sys/select.h>
 #endif
 #include <atomic>
 #include <chrono>
@@ -11,6 +16,7 @@
 #include <cstdio>
 #include <mutex>
 #include <shared_mutex>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -228,6 +234,101 @@ void ThreadSlots() {
 
 }
 
+void GpuMutexMonitorWarning() {
+    auto& mutex = AgcDriver::GuestMemory::GpuMutex();
+    // Ensure the monitor thread is running (it starts on first lock()).
+    mutex.lock();
+    mutex.unlock();
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+
+    // Redirect stderr to a pipe so we can read the monitor's output.
+    int pipefd[2];
+#ifdef _WIN32
+    Check(_pipe(pipefd, 65536, _O_BINARY) == 0, "pipe for stderr capture");
+#else
+    Check(pipe(pipefd) == 0, "pipe for stderr capture");
+#endif
+    const int savedStderr = dup(fileno(stderr));
+    dup2(pipefd[1], fileno(stderr));
+
+    std::atomic<bool> warningSeen{false};
+    std::atomic<bool> holderReleased{false};
+
+    // Reader thread: watches the pipe for the [lock] line.
+    std::thread reader([&] {
+        char buf[4096];
+        std::string accumulated;
+        while (!holderReleased.load(std::memory_order_acquire) || !accumulated.empty()) {
+            fd_set fds;
+            FD_ZERO(&fds);
+            FD_SET(pipefd[0], &fds);
+            struct timeval tv{0, 50000}; // 50ms
+            if (select(pipefd[0] + 1, &fds, nullptr, nullptr, &tv) > 0) {
+                const auto n = read(pipefd[0], buf, sizeof(buf) - 1);
+                if (n > 0) {
+                    buf[n] = '\0';
+                    accumulated += buf;
+                    if (accumulated.find("[lock] GpuMutex contention") != std::string::npos) {
+                        warningSeen.store(true, std::memory_order_release);
+                    }
+                }
+            }
+            if (holderReleased.load(std::memory_order_acquire)) break;
+        }
+        // Drain remaining.
+        for (;;) {
+            fd_set fds;
+            FD_ZERO(&fds);
+            FD_SET(pipefd[0], &fds);
+            struct timeval tv{0, 10000};
+            if (select(pipefd[0] + 1, &fds, nullptr, nullptr, &tv) <= 0) break;
+            const auto n = read(pipefd[0], buf, sizeof(buf) - 1);
+            if (n <= 0) break;
+            buf[n] = '\0';
+            accumulated += buf;
+            if (accumulated.find("[lock] GpuMutex contention") != std::string::npos) {
+                warningSeen.store(true, std::memory_order_release);
+            }
+        }
+    });
+
+    // Thread A: hold GpuMutex for 3 seconds.
+    std::atomic<bool> holding{false};
+    std::thread holder([&] {
+        mutex.lock();
+        AgcDriver::GuestMemory::TagGpuLockSite(AgcDriver::GuestMemory::GpuLockSite::Dispatch);
+        holding.store(true, std::memory_order_release);
+        std::this_thread::sleep_for(std::chrono::seconds(3));
+        const bool warned = warningSeen.load(std::memory_order_acquire);
+        holderReleased.store(true, std::memory_order_release);
+        mutex.unlock();
+        // The key assertion: the warning must fire BEFORE the holder releases.
+        Check(warned, "the monitor warned about GpuMutex contention before the holder released");
+    });
+
+    // Wait until A is holding.
+    while (!holding.load(std::memory_order_acquire))
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+
+    // Thread B: block on GpuMutex (creates a waiter).
+    std::thread waiter([&] {
+        mutex.lock();
+        mutex.unlock();
+    });
+
+    holder.join();
+    waiter.join();
+
+    // Restore stderr.
+    fflush(stderr);
+    dup2(savedStderr, fileno(stderr));
+    close(savedStderr);
+    close(pipefd[0]);
+    close(pipefd[1]);
+
+    reader.join();
+}
+
 int main() {
     MutexCounts(8, 100000, 0);
     MutexCounts(4, 2000, 20000);
@@ -236,6 +337,7 @@ int main() {
     WordWaits();
     DeviceGate();
     GpuMutexRecursion();
+    GpuMutexMonitorWarning();
     ThreadSlots();
     if (failures != 0) {
         std::fprintf(stderr, "%d lock check(s) failed\n", failures);
