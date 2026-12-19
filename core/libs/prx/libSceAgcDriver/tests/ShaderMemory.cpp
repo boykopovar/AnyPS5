@@ -9303,6 +9303,115 @@ void verifyEntryLaneProofRetry() {
     require(failures.empty(), failures.c_str());
 }
 
+std::vector<std::uint32_t> emitLoopJoinMask(bool leaking, std::uint32_t readLane) {
+    using namespace ShaderRecompiler;
+    IrProgram program;
+    IrBuilder builder{program};
+    program.SetWaveSize(64);
+    program.Resources().stage = IrShaderStage::Pixel;
+    program.Resources().srtPlanComplete = true;
+    program.Resources().resourceTrackingComplete = true;
+    program.Metadata().shaderInfoComplete = true;
+    program.Metadata().bindingLayoutComplete = true;
+    auto& entry = program.CreateBlock();
+    auto& header = program.CreateBlock();
+    auto& chosen = program.CreateBlock();
+    auto& other = program.CreateBlock();
+    auto& join = program.CreateBlock();
+    auto& latch = program.CreateBlock();
+    auto& exit = program.CreateBlock();
+    program.SetEntryBlock(entry);
+    for (IrBlock* block : {&entry, &header, &chosen, &other, &join, &latch, &exit}) {
+        program.BlockOrder().push_back(block);
+        program.Metadata().blockInfo.emplace_back().id = block->Id();
+    }
+    const auto branch = [&](IrBlock& from, IrBlock& to) {
+        auto& info = program.Metadata().blockInfo[from.Id()];
+        info.terminator.kind = TerminatorKind::Branch;
+        info.terminator.trueBlock = to.Id();
+        from.AddBranch(&to);
+    };
+    const auto split = [&](IrBlock& from, IrValue& condition, IrBlock& taken, IrBlock& skipped, IrBlock& merge, IrBlock* continueBlock, bool loopHeader) {
+        auto& info = program.Metadata().blockInfo[from.Id()];
+        info.condition = &condition;
+        info.terminator.kind = TerminatorKind::ConditionalBranch;
+        info.terminator.trueBlock = taken.Id();
+        info.terminator.falseBlock = skipped.Id();
+        info.terminator.mergeBlock = merge.Id();
+        if (continueBlock != nullptr) info.terminator.continueBlock = continueBlock->Id();
+        info.terminator.loopHeader = loopHeader;
+        from.AddBranch(&taken);
+        from.AddBranch(&skipped);
+    };
+    builder.SetInsertionPoint(entry);
+    auto& lane = builder.Emit(IrOpcode::LaneId, IrType::U32, {});
+    auto& runtime = builder.Emit(IrOpcode::ULessThan32, IrType::Bool, {&lane, &builder.Constant(16u)});
+    auto& helper = builder.Emit(IrOpcode::GetBuiltin, IrOpcodeType(IrOpcode::GetBuiltin), {&builder.Constant(static_cast<std::uint32_t>(StageInputKind::HelperInvocation)), &builder.Constant(0u)});
+    auto& zero = builder.Constant(0u);
+    auto& active = builder.IEqual(helper, zero);
+    auto& yes = builder.ConstantBool(true);
+    auto& no = builder.ConstantBool(false);
+    auto& activeBallot = builder.Emit(IrOpcode::Ballot, IrType::U32x4, {&active});
+    auto& activeLow = builder.CompositeExtract(activeBallot, 0u);
+    auto& activeHigh = builder.CompositeExtract(activeBallot, 1u);
+    auto& fullBallot = builder.Emit(IrOpcode::Ballot, IrType::U32x4, {&yes});
+    auto& fullLow = builder.CompositeExtract(fullBallot, 0u);
+    auto& fullHigh = builder.CompositeExtract(fullBallot, 1u);
+    branch(entry, header);
+    split(header, runtime, chosen, exit, exit, &latch, true);
+    split(chosen, runtime, join, other, join, nullptr, false);
+    branch(other, join);
+    branch(join, latch);
+    branch(latch, header);
+    builder.SetInsertionPoint(join);
+    auto& tag = builder.Emit(IrOpcode::Phi, IrType::Bool, {});
+    auto& copy = builder.Emit(IrOpcode::Phi, IrType::Bool, {});
+    auto& low = builder.Emit(IrOpcode::Phi, IrType::U32, {});
+    auto& high = builder.Emit(IrOpcode::Phi, IrType::U32, {});
+    tag.AddPhiOperand(&chosen, &yes);
+    tag.AddPhiOperand(&other, &no);
+    copy.AddPhiOperand(&chosen, &active);
+    copy.AddPhiOperand(&other, &yes);
+    low.AddPhiOperand(&chosen, leaking ? &activeLow : &fullLow);
+    low.AddPhiOperand(&other, leaking ? &fullLow : &activeLow);
+    high.AddPhiOperand(&chosen, leaking ? &activeHigh : &fullHigh);
+    high.AddPhiOperand(&other, leaking ? &fullHigh : &activeHigh);
+    auto& below = builder.Emit(IrOpcode::ULessThan32, IrType::Bool, {&lane, &builder.Constant(32u)});
+    auto& word = builder.Emit(IrOpcode::SelectU32, IrType::U32, {&below, &low, &high});
+    auto& index = builder.Emit(IrOpcode::BitwiseAnd32, IrType::U32, {&lane, &builder.Constant(31u)});
+    auto& shifted = builder.Emit(IrOpcode::ShiftRightLogical32, IrType::U32, {&word, &index});
+    auto& one = builder.Emit(IrOpcode::BitwiseAnd32, IrType::U32, {&shifted, &builder.Constant(1u)});
+    auto& stored = builder.Emit(IrOpcode::INotEqual32, IrType::Bool, {&one, &zero});
+    auto& mask = builder.Emit(IrOpcode::SelectU1, IrType::Bool, {&tag, &copy, &stored});
+    auto& key = builder.Emit(IrOpcode::SelectU32, IrType::U32, {&mask, &lane, &zero});
+    IrValue* scan = &key;
+    for (const auto control : {0x111u, 0x112u, 0x114u, 0x118u}) {
+        DppMoveFlags flags{};
+        flags.control = control;
+        auto& moved = builder.Emit(IrOpcode::DppMoveU32, IrType::U32, {scan, &yes}, flags);
+        auto& combined = builder.Emit(IrOpcode::BitwiseOr32, IrType::U32, {&moved, scan});
+        scan = &builder.Emit(IrOpcode::DppUpdateU32, IrType::U32, {&combined, scan, &yes}, flags);
+    }
+    PermlaneFlags crossing{};
+    crossing.x16 = true;
+    auto& crossed = builder.Emit(IrOpcode::Permlane16U32, IrType::U32, {scan, &builder.Constant(0xffffffffu), &builder.Constant(0xffffffffu), &yes, scan}, crossing);
+    auto& total = builder.Emit(IrOpcode::BitwiseOr32, IrType::U32, {scan, &crossed});
+    auto& read = builder.Emit(IrOpcode::ReadLane, IrType::U32, {&total, &builder.Constant(readLane)});
+    static_cast<void>(builder.Emit(IrOpcode::ReferenceU32, IrType::Void, {&read}));
+    static constexpr std::array<std::uint32_t, 4> capabilities{spv::CapabilityGroupNonUniform, spv::CapabilityGroupNonUniformBallot, spv::CapabilityGroupNonUniformShuffle, spv::CapabilityGroupNonUniformArithmetic};
+    ShaderPixelInputInfo pixel;
+    ShaderStageInputInfo inputs;
+    inputs.pixel = &pixel;
+    CompiledBindingLayout bindings;
+    bindings.layout = program.Metadata().bindings;
+    SpirvTargetOptions target{};
+    target.vulkanVersion = 0x00401000u;
+    target.spirvVersion = 0x00010300u;
+    target.subgroupSize = 32u;
+    target.supportedCapabilities = capabilities;
+    return SpirvEmitter().Emit(program, inputs, bindings, target);
+}
+
 void verifyHalfWaveReduction() {
     using namespace ShaderRecompiler;
     verifyEntryLaneProofRetry();
@@ -9417,6 +9526,8 @@ void verifyHalfWaveReduction() {
     };
     require(reductions(pixel(retaggedLoop(0xbe860310u, 0xbe870311u), 32u, true), spv::OpGroupNonUniformBitwiseOr) == 1u, "half-wave reduction: a loop OR scan whose mask register holds the entry EXEC copy on entry and its saved words, written by s_mov_b32, on the back edge did not read lane 31 as a subgroup OR on 32 lanes");
     expectFailure([&] { static_cast<void>(pixel(retaggedLoop(0xbe8603c1u, 0xbe8703c1u), 32u, true)); }, "v_readlane_b32 of lane 63 is outside the 32-lane host subgroup", "half-wave reduction: a loop OR scan whose mask register holds -1, written by s_mov_b32, on the back edge was proven to exclude helper lanes");
+    require(reductions(emitLoopJoinMask(false, 31u), spv::OpGroupNonUniformBitwiseOr) == 1u, "half-wave reduction: a loop OR scan whose mask joins the saved EXEC bit and the stored mask words on Phis outside the loop header did not read lane 31 as a subgroup OR on 32 lanes");
+    expectFailure([] { static_cast<void>(emitLoopJoinMask(true, 63u)); }, "v_readlane_b32 of lane 63 is outside the 32-lane host subgroup", "half-wave reduction: a loop OR scan whose stored mask words hold an active lane on the stored-mask edge was proven to exclude helper lanes");
     auto comparedScan = scan(0u, 0x38000000u, 0x88000000u);
     *std::find(comparedScan.begin(), comparedScan.end(), 0xbe98047eu) = 0x8a986a7eu;
     comparedScan.insert(comparedScan.begin(), 0x7c080080u);
