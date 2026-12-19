@@ -284,7 +284,22 @@ void TrimSubscriptionBumps(WriteSubscription& subscription, std::uint64_t genera
     subscription.bumps.erase(std::remove_if(subscription.bumps.begin(), subscription.bumps.end(), [generation](const auto& bump) { return bump.generation <= generation; }), subscription.bumps.end());
 }
 
+namespace {
+
+std::atomic<void (*)(WriterSource, std::uint64_t, std::size_t)> writerHook{nullptr};
+
+void noteWriter(WriterSource source, std::uint64_t address, std::size_t bytes) {
+    if (const auto hook = writerHook.load(std::memory_order_acquire); hook != nullptr && bytes != 0) hook(source, address, bytes);
+}
+
+}
+
+void SetWriterHook(void (*hook)(WriterSource source, std::uint64_t address, std::size_t bytes)) {
+    writerHook.store(hook, std::memory_order_release);
+}
+
 void NoteGpuPending(std::uint64_t address, std::size_t bytes) {
+    noteWriter(WriterSource::Gpu, address, bytes);
     bumpSubscriptions(address, bytes, WriteBumpSource::Pending);
 }
 
@@ -2327,7 +2342,10 @@ struct StampRuns {
 
 void noteWrittenRun(StampRuns& runs, std::uintptr_t begin, std::uintptr_t end, std::uint64_t generation, bool changed = true) {
     if (runs.kind == StampKind::Driver) runs.tracker.noteWalkStore(begin, end, generation);
-    else if (changed && runs.kind != StampKind::ImportWindow) runs.tracker.noteCpuStore(begin, end, generation);
+    else if (changed && runs.kind != StampKind::ImportWindow) {
+        runs.tracker.noteCpuStore(begin, end, generation);
+        noteWriter(WriterSource::Cpu, begin, end - begin);
+    }
     else runs.tracker.noteCpuTouch(begin, end, generation);
 }
 
@@ -3697,6 +3715,7 @@ std::uint64_t storeOwn(std::uint64_t address, std::size_t bytes, bool imaged, co
         bool watched = true;
         for (const auto& range : stored) {
             if (range.second <= range.first) continue;
+            noteWriter(WriterSource::Gpu, range.first, static_cast<std::size_t>(range.second - range.first));
             for (auto block = tracker.blockOf(range.first); block <= tracker.blockOf(range.second - 1); ++block)
                 tracker.noteDriverStore(block, range.first, range.second, tracker.generation, complete);
             if (!tracker.watched || !tracker.covers(range.first, static_cast<std::size_t>(range.second - range.first))) {
@@ -3768,6 +3787,7 @@ std::uint64_t StoreOwnBytes(std::uint64_t address, std::span<const std::byte> so
 }
 
 static std::uint64_t markWritten(std::uint64_t address, std::size_t bytes, bool complete, std::uint64_t* order = nullptr) {
+    noteWriter(WriterSource::Gpu, address, bytes);
     const OpenStore openStore{address, bytes, StoreSite::Written, true};
     auto& tracker = Tracker();
     auto lock = lockTracker(tracker);

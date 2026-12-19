@@ -1161,6 +1161,18 @@ bool APS5_VABI DirectMemoryUse_nid_no_patch(const std::uintptr_t* bounds, std::s
     return DirectMemoryUse(bounds, count, direct, mapped);
 }
 
+bool APS5_VABI DirectMemoryTypeOf_nid_no_patch(std::uintptr_t address, std::uintptr_t limit, std::uintptr_t* start, std::uintptr_t* end, std::uint64_t* offset, int* memoryType) {
+    std::uintptr_t mappingStart = 0;
+    std::uintptr_t mappingEnd = 0;
+    std::uint64_t mappingOffset = 0;
+    if (!QueryNextDirectMapping(address, limit, &mappingStart, &mappingEnd, &mappingOffset)) return false;
+    return QueryDirectMapping(std::max(address, mappingStart), start, end, offset, memoryType);
+}
+
+bool APS5_VABI DirectMemoryTypeTotals_nid_no_patch(int* types, std::uint64_t* bytes, std::size_t capacity, std::size_t* count) {
+    return DirectMemoryTypeTotals(types, bytes, capacity, count);
+}
+
 int APS5_VABI sceKernelMlock_nid_postfix(void* address, std::uint64_t length) {
     std::uintptr_t start = 0;
     std::uintptr_t end = 0;
