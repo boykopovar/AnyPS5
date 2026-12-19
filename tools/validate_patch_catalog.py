@@ -1,5 +1,6 @@
 import argparse
 import errno
+import io
 import json
 import os
 import sys
@@ -16,16 +17,21 @@ def write_stdout(text):
     except OSError as error:
         if not (isinstance(error, BrokenPipeError) or (sys.platform == "win32" and error.errno == errno.EINVAL)):
             raise
+        redirected = False
         try:
             devnull = os.open(os.devnull, os.O_WRONLY)
         except OSError:
-            return
-        try:
-            os.dup2(devnull, sys.stdout.fileno())
-        except (AttributeError, OSError, ValueError):
-            pass
-        finally:
-            os.close(devnull)
+            devnull = None
+        if devnull is not None:
+            try:
+                os.dup2(devnull, sys.stdout.fileno())
+                redirected = True
+            except (AttributeError, OSError, ValueError):
+                pass
+            finally:
+                os.close(devnull)
+        if not redirected:
+            sys.stdout = io.StringIO()
 
 
 def unique_json_keys(pairs):

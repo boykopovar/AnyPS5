@@ -201,16 +201,37 @@ class CatalogValidatorTests(unittest.TestCase):
         self.assertTrue(loop.is_symlink())
 
 
-    def test_write_stdout_ignores_a_failed_null_device_open(self):
+    def test_write_stdout_discards_pending_output_when_the_null_device_open_fails(self):
         class BrokenPipe:
             def write(self, text):
                 raise BrokenPipeError(32, "broken pipe")
 
         original = validate_patch_catalog.sys.stdout
         try:
-            validate_patch_catalog.sys.stdout = BrokenPipe()
+            broken = BrokenPipe()
+            validate_patch_catalog.sys.stdout = broken
             with patch.object(validate_patch_catalog.os, "open", side_effect=OSError(24, "too many open files")):
                 validate_patch_catalog.write_stdout("validation output")
+            self.assertIsNot(validate_patch_catalog.sys.stdout, broken)
+            validate_patch_catalog.sys.stdout.flush()
+        finally:
+            validate_patch_catalog.sys.stdout = original
+
+    def test_write_stdout_discards_pending_output_when_the_redirect_fails(self):
+        class BrokenPipe:
+            def write(self, text):
+                raise BrokenPipeError(32, "broken pipe")
+
+        original = validate_patch_catalog.sys.stdout
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        try:
+            broken = BrokenPipe()
+            validate_patch_catalog.sys.stdout = broken
+            with patch.object(validate_patch_catalog.os, "open", return_value=devnull), \
+                    patch.object(validate_patch_catalog.os, "dup2", side_effect=OSError(22, "invalid argument")):
+                validate_patch_catalog.write_stdout("validation output")
+            self.assertIsNot(validate_patch_catalog.sys.stdout, broken)
+            validate_patch_catalog.sys.stdout.flush()
         finally:
             validate_patch_catalog.sys.stdout = original
 
