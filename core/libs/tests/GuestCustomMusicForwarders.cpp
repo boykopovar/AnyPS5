@@ -330,6 +330,41 @@ int main() {
         Require(scePthreadAttrDestroy(&wrapper_attr) == 0 && scePthreadAttrDestroy(&callee_attr) == 0, __LINE__);
     }
     {
+        const int missing_socket = sceNetSocketClose(-1);
+        const int wrapper_tcp = sceCustomMusicNetSocket("anyps5-music-tcp", 2, 1, 0);
+        const int callee_tcp = sceNetSocket("anyps5-music-tcp", 2, 1, 0);
+        Require(wrapper_tcp >= 0 && callee_tcp >= 0 && wrapper_tcp != callee_tcp, __LINE__);
+        Require(sceCustomMusicNetSocketClose(wrapper_tcp) == 0, __LINE__);
+        Require(sceNetSocketClose(callee_tcp) == 0, __LINE__);
+        Require(sceNetSocketClose(wrapper_tcp) == missing_socket, __LINE__);
+        Require(sceNetSocketClose(callee_tcp) == missing_socket, __LINE__);
+
+        const int wrapper_udp = sceCustomMusicNetSocket(nullptr, 2, 2, 0);
+        const int callee_udp = sceNetSocket(nullptr, 2, 2, 0);
+        Require(wrapper_udp >= 0 && callee_udp >= 0 && wrapper_udp != callee_udp, __LINE__);
+        Require(sceNetSocketClose(wrapper_udp) == 0, __LINE__);
+        Require(sceNetSocketClose(callee_udp) == 0, __LINE__);
+
+        int* const net_errno = sceCustomMusicNetErrnoLoc();
+        Require(net_errno != nullptr, __LINE__);
+        auto check_socket_error = [&](const char* name, int family, int type, int protocol, unsigned line) {
+            *net_errno = 0;
+            const int wrapper_ret = sceCustomMusicNetSocket(name, family, type, protocol);
+            const int wrapper_err = *net_errno;
+            *net_errno = 0;
+            const int callee_ret = sceNetSocket(name, family, type, protocol);
+            const int callee_err = *net_errno;
+            Require(wrapper_ret < 0 && wrapper_ret == callee_ret, line);
+            Require(wrapper_err > 0 && wrapper_err == callee_err, line);
+            return wrapper_ret;
+        };
+        const int bad_family_ret = check_socket_error("bad-family", -1, 1, 0, __LINE__);
+        const int bad_type_ret = check_socket_error("bad-type", 2, 99, 0, __LINE__);
+        const int zero_type_ret = check_socket_error("zero-type", 2, 0, 0, __LINE__);
+        const int p2p_proto_ret = check_socket_error("p2p-bad-proto", 2, 6, 17, __LINE__);
+        Require(bad_family_ret != bad_type_ret && bad_type_ret != zero_type_ret && p2p_proto_ret == zero_type_ret, __LINE__);
+    }
+    {
         constexpr std::uint32_t codecMp3 = 2;
         constexpr std::uint32_t codecM4aac = 3;
         constexpr std::int32_t errorInvalidType = static_cast<std::int32_t>(0x807F0001);

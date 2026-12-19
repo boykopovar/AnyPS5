@@ -631,7 +631,7 @@ int GetModuleInfoExByHandle_nid_no_patch(KernelModule handle, ModuleInfoEx* info
 }
 
 std::int32_t APS5_VABI sceKernelGetLibkernelTextLocation_nid_postfix(void** address, std::size_t* size) {
-    if (!address || !size) throw std::invalid_argument("sceKernelGetLibkernelTextLocation: null argument");
+    if (!address || !size) GuestFault_nid_no_patch(__func__);
     const auto images = GuestImages();
     if (images.empty()) throw std::runtime_error("sceKernelGetLibkernelTextLocation: the main program is not loaded");
     ModuleInfo info{};
