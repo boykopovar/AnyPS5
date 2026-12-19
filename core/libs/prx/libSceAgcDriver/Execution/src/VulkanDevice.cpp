@@ -1551,6 +1551,10 @@ struct VulkanDevice::State {
             if (recorder) {
                 try {
                     static_cast<void>(Graphics::LandResidentShadows(0, std::numeric_limits<std::size_t>::max(), Graphics::ResidentLand::Access, true, device));
+                } catch (const std::exception& error) {
+                    std::fprintf(stderr, "[gpu] resident shadow teardown: %s\n", error.what());
+                }
+                try {
                     Graphics::PublishAllShadows(context, Graphics::PublishReason::Teardown);
                     recorder->Sync();
                 } catch (const std::exception& error) {

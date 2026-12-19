@@ -9527,6 +9527,7 @@ std::array<std::atomic<std::uint64_t>, 6> landedBy{};
 std::atomic<std::uint64_t> trappedShadows{0};
 std::atomic<std::uint64_t> trapsLive{0};
 std::atomic<std::uint64_t> lostShadows{0};
+std::atomic<std::size_t> landFailures{0};
 thread_local const std::vector<Range>* joinExemptKeys = nullptr;
 
 struct PromotedTotals {
@@ -9811,6 +9812,10 @@ bool land(const std::shared_ptr<ResidentShadow>& shadow, Recorder& recorder, Res
     static_cast<void>(GuestMemory::CollectWrites(shadow->begin, bytes));
     const bool unchanged = GuestMemory::UnchangedSince(shadow->begin, bytes, shadow->in.generation);
     try {
+        if (landFailures.load(std::memory_order_acquire) != 0) {
+            landFailures.fetch_sub(1, std::memory_order_acq_rel);
+            throw std::runtime_error("a resident shadow copy-back failed (injected by a test)");
+        }
         recordCopyBack(*shadow->back.context, *shadow, recorder);
         if (!owed.empty()) {
             recorder.NotePendingWrites(owed);
@@ -10368,6 +10373,10 @@ void SettleResidentShadowsAtLabel(bool (*trap)(std::uint64_t address, std::size_
         std::lock_guard lock(registry.mutex);
         if (shadow->back.counted) drop(*shadow);
     }
+}
+
+void SetResidentLandFailuresForTests(std::size_t failures) {
+    landFailures.store(failures, std::memory_order_release);
 }
 
 void SetResidentShadowCapForTests(std::size_t entries) {

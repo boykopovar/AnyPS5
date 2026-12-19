@@ -5,8 +5,10 @@ if(BUILD_TESTING)
     set_tests_properties(agc_driver_resident_staging_draw_pipeline PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;APS5_DRAW_PIPELINE=1;APS5_PIPELINED_DRAWS=32;APS5_PIPELINE_DISPATCH=1" SKIP_RETURN_CODE 77 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}" TIMEOUT 30)
     add_test(NAME agc_driver_resident_staging_no_dispatch_overlap COMMAND agc_driver_resident_staging_tests)
     set_tests_properties(agc_driver_resident_staging_no_dispatch_overlap PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;APS5_NO_DISPATCH_OVERLAP=1" SKIP_RETURN_CODE 77 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}" TIMEOUT 30)
+    add_test(NAME agc_driver_resident_staging_shutdown_after_failed_copy_back COMMAND agc_driver_resident_staging_tests --shutdown-after-failed-copy-back)
+    set_tests_properties(agc_driver_resident_staging_shutdown_after_failed_copy_back PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1" SKIP_RETURN_CODE 77 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}" TIMEOUT 30)
     if(WIN32)
-        set_tests_properties(agc_driver_resident_staging_no_label_trap agc_driver_resident_staging_draw_pipeline agc_driver_resident_staging_no_dispatch_overlap PROPERTIES ENVIRONMENT_MODIFICATION
+        set_tests_properties(agc_driver_resident_staging_no_label_trap agc_driver_resident_staging_draw_pipeline agc_driver_resident_staging_no_dispatch_overlap agc_driver_resident_staging_shutdown_after_failed_copy_back PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
 endif()

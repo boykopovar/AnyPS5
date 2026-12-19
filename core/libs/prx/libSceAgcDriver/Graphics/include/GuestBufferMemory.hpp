@@ -280,6 +280,7 @@ bool ResidentTrapsShareBlocks(std::uint64_t address, std::size_t bytes);
 bool LandResidentShadows(std::uint64_t address, std::size_t bytes, ResidentLand cause, bool wait = false, VkDevice device = VK_NULL_HANDLE);
 void SettleResidentShadowsAtLabel(bool (*trap)(std::uint64_t address, std::size_t bytes), VkDevice device = VK_NULL_HANDLE);
 void SetResidentShadowCapForTests(std::size_t entries);
+void SetResidentLandFailuresForTests(std::size_t failures);
 
 class ResidentJoinScope {
 public:
