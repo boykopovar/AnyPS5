@@ -464,7 +464,7 @@ extern "C" {
 int APS5_VABI sceRtcCheckValid(const RtcDateTime* time) {
     if (!time) return SCE_RTC_ERROR_INVALID_POINTER;
     RtcDateTime localTime{};
-    if (!readGuest(time, localTime)) return SCE_RTC_ERROR_INVALID_POINTER;
+    if (!readGuest(time, localTime)) GuestFault_nid_no_patch(__func__);
     return validate(&localTime);
 }
 
@@ -752,7 +752,12 @@ int APS5_VABI sceRtcParseDateTime(RtcTick* utc, const char* date_time) {
 }
 
 int APS5_VABI sceRtcTickAddTicks(RtcTick* dst, const RtcTick* src, int64_t ticks) {
-    return addTicksWrapping(dst, src, ticks, 1);
+    if (!dst || !src) return SCE_RTC_ERROR_INVALID_POINTER;
+    RtcTick source{};
+    if (!readGuest(src, source)) return SCE_RTC_ERROR_INVALID_POINTER;
+    const RtcTick result{source.tick + static_cast<std::uint64_t>(ticks)};
+    if (!writeGuest(dst, &result, sizeof(result))) GuestFault_nid_no_patch(__func__);
+    return 0;
 }
 
 int APS5_VABI sceRtcTickAddMicroseconds(RtcTick* dst, const RtcTick* src, int64_t usec) {
