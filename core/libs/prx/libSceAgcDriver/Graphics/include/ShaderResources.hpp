@@ -118,6 +118,7 @@ std::shared_ptr<StorageTexture> CachedStorageLayers(const Context& context, cons
 // Whether `image` is still the storage cache's image of its surface (what CachedStorageSurface
 // would return); a true answer counts as a use for the cache's eviction order, as a lookup would.
 bool StorageImageCached(const Context& context, const StorageTexture* image);
+void UpdateStorageImageBudget(const StorageTexture& image);
 bool StorageImageServesKeys(const StorageTexture& image, std::uint64_t dccAddress);
 bool StorageImageServesMetadata(const StorageTexture& image, const GuestTextureResource& resource);
 std::shared_ptr<StorageTexture> RepeatStorageSurface(const Context& context, const GuestTextureResource& resource, const std::shared_ptr<StorageTexture>& stored);
@@ -412,6 +413,7 @@ public:
     void DeviceReads(std::vector<std::pair<std::uint64_t, std::uint64_t>>& out) const { guestMemory.DeviceReads(out); }
     bool ReadsImage(const StorageTexture* image) const;
     bool ReadsImageRange(std::uint64_t address, std::size_t bytes) const;
+    bool StoresImageRange(std::uint64_t address, std::size_t bytes) const;
     bool HasCachedStorageImages() const;
     bool HoldsReleasedTexture() const;
     std::uint32_t TableElements() const { return tableElements[0] + tableElements[1]; }

@@ -1,0 +1,56 @@
+#version 450
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+#ifdef PACK
+layout(binding = 0, rgba32f) uniform restrict readonly image2D proxy;
+layout(binding = 1, r16ui) uniform restrict writeonly uimage2D packed;
+#else
+layout(binding = 0, r16ui) uniform restrict readonly uimage2D packed;
+layout(binding = 1, rgba32f) uniform restrict writeonly image2D proxy;
+#endif
+
+layout(push_constant) uniform Proxy {
+    uvec2 origin;
+    uvec2 end;
+    uint mapping;
+    uint samples;
+} proxyState;
+
+uint nibble(float value) {
+    if (!(value > 0.0)) return 0u;
+    if (value >= 1.0) return 15u;
+    const uint bits = floatBitsToUint(value);
+    const uint exponent = bits >> 23u;
+    const uint mantissa = (bits & 0x7fffffu) | (exponent == 0u ? 0u : 0x800000u);
+    const uint shift = exponent == 0u ? 149u : 150u - exponent;
+    if (shift >= 32u) return 0u;
+    const uint product = mantissa * 15u;
+    const uint quotient = product >> shift;
+    const uint remainder = product - (quotient << shift);
+    const uint midpoint = 1u << (shift - 1u);
+    return quotient + ((remainder > midpoint || (remainder == midpoint && (quotient & 1u) != 0u)) ? 1u : 0u);
+}
+
+void main() {
+    const uvec2 pixel = proxyState.origin + gl_GlobalInvocationID.xy;
+    if (pixel.x >= proxyState.end.x || pixel.y >= proxyState.end.y) return;
+    const ivec2 at = ivec2(pixel);
+#ifdef PACK
+    const vec4 value = imageLoad(proxy, at);
+    uint word = 0u;
+    for (uint index = 0u; index < 4u; ++index) {
+        const uint channel = (proxyState.mapping >> (2u * index)) & 3u;
+        word |= nibble(value[channel]) << (4u * index);
+    }
+    imageStore(packed, at, uvec4(word, 0u, 0u, 0u));
+#else
+    const uint word = imageLoad(packed, at).x;
+    vec4 value = vec4(0.0);
+    for (uint index = 0u; index < 4u; ++index) {
+        const uint channel = (proxyState.mapping >> (2u * index)) & 3u;
+        value[channel] = float((word >> (4u * index)) & 15u) / 15.0;
+    }
+    imageStore(proxy, at, value);
+#endif
+}
