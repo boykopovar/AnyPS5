@@ -51,7 +51,14 @@ public:
         Require(block != nullptr, "acquire after atomic: cannot allocate the guest block");
         GuestAllocations::Mutation().Add(block, BlockBytes, true, true, true);
     }
-    ~GuestBlock() { GuestAllocations::Mutation().Remove(block); }
+    ~GuestBlock() {
+        GuestAllocations::Mutation().Remove(block);
+#ifdef _WIN32
+        VirtualFree(block, 0, MEM_RELEASE);
+#else
+        std::free(block);
+#endif
+    }
     GuestBlock(const GuestBlock&) = delete;
     GuestBlock& operator=(const GuestBlock&) = delete;
     std::uint8_t* Data() { return block; }
@@ -82,6 +89,7 @@ void Run(AgcDriver::VulkanDevice& device, GuestBlock& guest) {
     const auto [flag, ready, seen, stale] = words;
     std::printf("flag %u, ready %u, seen %u, stale %u\n", flag, ready, seen, stale);
     Require(flag == Threads && ready == Readers, "acquire after atomic: the dispatch did not run every lane");
+    Require(seen != 0u, "acquire after atomic: no lane saw the flag");
     Require(stale == 0u, "acquire after atomic: " + std::to_string(stale) + " of " + std::to_string(seen) + " lanes saw the flag and then loaded the value from before it was set");
 }
 
