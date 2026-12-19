@@ -830,19 +830,6 @@ template<std::size_t Size> constexpr std::array<std::uint16_t, Size> WidenSceV2T
     return wide;
 }
 
-constexpr char g_sceV2CtypeFamily[] = "std::__sce_v2::ctype virtual";
-constexpr char g_sceV2NumGetFamily[] = "std::__sce_v2::num_get virtual";
-constexpr char g_sceV2NumpunctFamily[] = "std::__sce_v2::numpunct virtual";
-constexpr char g_sceV2NumPutFamily[] = "std::__sce_v2::num_put virtual";
-constexpr char g_sceV2CodecvtFamily[] = "std::__sce_v2::codecvt virtual";
-constexpr char g_sceV2CollateFamily[] = "std::__sce_v2::collate virtual";
-constexpr char g_sceV2MessagesFamily[] = "std::__sce_v2::messages virtual";
-constexpr char g_sceV2MoneyGetFamily[] = "std::__sce_v2::money_get virtual";
-constexpr char g_sceV2MoneypunctFamily[] = "std::__sce_v2::moneypunct virtual";
-constexpr char g_sceV2MoneyPutFamily[] = "std::__sce_v2::money_put virtual";
-constexpr char g_sceV2TimeGetFamily[] = "std::__sce_v2::time_get virtual";
-constexpr char g_sceV2TimePutFamily[] = "std::__sce_v2::time_put virtual";
-
 template<typename Text> struct SceV2BasicString {
     static constexpr std::size_t InlineCapacity = 16 / sizeof(Text) - 1;
     union {

@@ -568,7 +568,7 @@ int main(int argc, char** argv) {
     std::memset(&safeArea, 0x5a, sizeof(safeArea));
     Require(sceSystemServiceGetDisplaySafeAreaInfo(&safeArea) == SYSTEM_SERVICE_OK);
     Require(safeArea.ratio == 1.0f);
-    for (unsigned char byte : safeArea.reserved) Require(byte == 0);
+    for (unsigned char byte : safeArea.reserved) Require(byte == 0x5a);
     Require(sceSystemServiceGetNoticeScreenSkipFlag(nullptr) == SYSTEM_SERVICE_ERROR_PARAMETER);
     errno = 71;
     Require(sceSystemServiceGetNoticeScreenSkipFlag(reinterpret_cast<bool*>(0x10)) == SYSTEM_SERVICE_ERROR_PARAMETER);

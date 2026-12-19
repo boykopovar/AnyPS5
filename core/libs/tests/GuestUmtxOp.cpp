@@ -5,12 +5,26 @@
 #include <atomic>
 #include <chrono>
 #include <climits>
+#include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 #include <thread>
 #include <vector>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#undef WRITE_OWNER
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 static constexpr int SCE_OK = 0;
 static constexpr int UMTX_OP_WAIT = 2;
@@ -344,6 +358,154 @@ struct GuestSemaphore {
     std::uint32_t count;
     std::uint32_t flags;
 };
+
+static void AwaitRegistered(GuestSemaphore& sem) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (std::atomic_ref<std::uint32_t>(sem.hasWaiters).load() == 0) {
+        Require(std::chrono::steady_clock::now() < deadline);
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+}
+
+class GuardedPage {
+public:
+    GuardedPage() {
+#ifdef _WIN32
+        SYSTEM_INFO info{};
+        GetSystemInfo(&info);
+        page = info.dwPageSize;
+        memory = static_cast<char*>(VirtualAlloc(nullptr, 2 * page, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        Require(memory != nullptr);
+        DWORD previous = 0;
+        Require(VirtualProtect(memory + page, page, PAGE_NOACCESS, &previous) != 0);
+#else
+        const long size = sysconf(_SC_PAGESIZE);
+        Require(size > 0);
+        page = static_cast<std::size_t>(size);
+        memory = static_cast<char*>(mmap(nullptr, 2 * page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+        Require(memory != MAP_FAILED);
+        Require(mprotect(memory + page, page, PROT_NONE) == 0);
+#endif
+    }
+
+    ~GuardedPage() {
+#ifdef _WIN32
+        VirtualFree(memory, 0, MEM_RELEASE);
+#else
+        munmap(memory, 2 * page);
+#endif
+    }
+
+    GuardedPage(const GuardedPage&) = delete;
+    GuardedPage& operator=(const GuardedPage&) = delete;
+
+    template <class T> T* EndingAtTheGuard(std::size_t count) const { return reinterpret_cast<T*>(memory + page - count * sizeof(T)); }
+    template <class T> T* Guard() const { return reinterpret_cast<T*>(memory + page); }
+
+private:
+    char* memory = nullptr;
+    std::size_t page = 0;
+};
+
+static void NwakeRejectsAnUnreadableAddressArray() {
+    void* const unmapped = reinterpret_cast<void*>(static_cast<std::uintptr_t>(0x10));
+    Require(FailsWith(Umtx(unmapped, UMTX_OP_NWAKE_PRIVATE, 1), GUEST_EFAULT));
+    Require(FailsWith(Umtx(unmapped, UMTX_OP_NWAKE_PRIVATE, 2), GUEST_EFAULT));
+
+    GuardedPage pages;
+    Require(FailsWith(Umtx(pages.Guard<void*>(), UMTX_OP_NWAKE_PRIVATE, 1), GUEST_EFAULT));
+    Require(FailsWith(Umtx(pages.Guard<void*>(), UMTX_OP_NWAKE_PRIVATE, 0x7fffffffULL), GUEST_EFAULT));
+}
+
+static void NwakeLeavesAWaiterAsleepWhenTheFirstBatchIsUnreadable() {
+    GuardedPage pages;
+    GuestSemaphore sem{0, 0, 0};
+    std::atomic<int> finished{0};
+    int result = -2;
+    std::thread waiter([&] {
+        KernelTimespec failsafe = FailsafeTimeout();
+        result = Umtx(&sem, UMTX_OP_SEM_WAIT, 0, SizeOf(sizeof(failsafe)), &failsafe);
+        ++finished;
+    });
+    AwaitRegistered(sem);
+
+    void** const addresses = pages.EndingAtTheGuard<void*>(1);
+    addresses[0] = &sem;
+    Require(FailsWith(Umtx(addresses, UMTX_OP_NWAKE_PRIVATE, 2), GUEST_EFAULT));
+    std::this_thread::sleep_for(SETTLE);
+    Require(finished.load() == 0);
+
+    Require(Umtx(addresses, UMTX_OP_NWAKE_PRIVATE, 1) == 0);
+    waiter.join();
+    Require(result == 0);
+}
+
+static void NwakeWakesTheEarlierBatchesBeforeAnUnreadableOne() {
+    constexpr std::size_t batch = 128;
+    for (const std::uint64_t count : {std::uint64_t{batch + 1}, std::uint64_t{0x7fffffff}}) {
+        GuardedPage pages;
+        GuestSemaphore first{0, 0, 0};
+        std::uint32_t other = 1;
+        std::atomic<int> finished{0};
+        int result = -2;
+        std::thread waiter([&] {
+            KernelTimespec failsafe = FailsafeTimeout();
+            result = Umtx(&first, UMTX_OP_SEM_WAIT, 0, SizeOf(sizeof(failsafe)), &failsafe);
+            ++finished;
+        });
+        AwaitRegistered(first);
+
+        void** const addresses = pages.EndingAtTheGuard<void*>(batch);
+        addresses[0] = &first;
+        for (std::size_t index = 1; index < batch; ++index) addresses[index] = &other;
+        Require(FailsWith(Umtx(addresses, UMTX_OP_NWAKE_PRIVATE, count), GUEST_EFAULT));
+        AwaitCount(finished, 1);
+        waiter.join();
+        Require(result == 0);
+    }
+}
+
+static void NwakeWalksEveryBatchOfAReadableArray() {
+    constexpr std::size_t batch = 128;
+    for (const std::size_t entries : {batch, batch + 1}) {
+        GuestSemaphore first{0, 0, 0};
+        GuestSemaphore last{0, 0, 0};
+        std::atomic<int> finished{0};
+        int results[2] = {-2, -2};
+        std::vector<void*> addresses(entries, &first);
+        addresses.back() = &last;
+        std::thread firstWaiter([&] {
+            KernelTimespec failsafe = FailsafeTimeout();
+            results[0] = Umtx(&first, UMTX_OP_SEM_WAIT, 0, SizeOf(sizeof(failsafe)), &failsafe);
+            ++finished;
+        });
+        std::thread lastWaiter([&] {
+            KernelTimespec failsafe = FailsafeTimeout();
+            results[1] = Umtx(&last, UMTX_OP_SEM_WAIT, 0, SizeOf(sizeof(failsafe)), &failsafe);
+            ++finished;
+        });
+        AwaitRegistered(first);
+        AwaitRegistered(last);
+        Require(Umtx(addresses.data(), UMTX_OP_NWAKE_PRIVATE, entries) == 0);
+        AwaitCount(finished, 2);
+        firstWaiter.join();
+        lastWaiter.join();
+        Require(results[0] == 0 && results[1] == 0);
+    }
+}
+
+static void SetCeilingRejectsAnUnreadableMutex() {
+    Require(FailsWith(Umtx(reinterpret_cast<void*>(static_cast<std::uintptr_t>(0x10)), UMTX_OP_SET_CEILING, 0), GUEST_EFAULT));
+    Require(FailsWith(Umtx(nullptr, UMTX_OP_SET_CEILING, 0), GUEST_EFAULT));
+
+    GuardedPage pages;
+    Require(FailsWith(Umtx(pages.Guard<Umutex>(), UMTX_OP_SET_CEILING, 0), GUEST_EFAULT));
+    Umutex* const flagsOnTheGuard = reinterpret_cast<Umutex*>(reinterpret_cast<char*>(pages.Guard<char>()) - offsetof(Umutex, flags));
+    Require(FailsWith(Umtx(flagsOnTheGuard, UMTX_OP_SET_CEILING, 0), GUEST_EFAULT));
+
+    Umutex plain;
+    Require(FailsWith(Umtx(&plain, UMTX_OP_SET_CEILING, 0), GUEST_EINVAL));
+}
 
 static void SemWaitReturnsAtOnceWhileTheCountIsNonzero() {
     GuestSemaphore sem{0, 2, 0};
@@ -1265,6 +1427,11 @@ int main() {
     WakeWithoutWaitersSucceeds();
     NwakeWakesEveryWaiterOnEachListedAddress();
     NwakeReadsOnlyTheCountedEntries();
+    NwakeRejectsAnUnreadableAddressArray();
+    NwakeLeavesAWaiterAsleepWhenTheFirstBatchIsUnreadable();
+    NwakeWakesTheEarlierBatchesBeforeAnUnreadableOne();
+    NwakeWalksEveryBatchOfAReadableArray();
+    SetCeilingRejectsAnUnreadableMutex();
     SemWaitReturnsAtOnceWhileTheCountIsNonzero();
     SemWaitTimesOutWhileTheCountIsZero();
     SemWakeReleasesTheWaiterAndClearsTheFlag();

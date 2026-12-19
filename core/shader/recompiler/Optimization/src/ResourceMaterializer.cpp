@@ -442,14 +442,6 @@ ImageDecode inspectImageDescriptor(const DescriptorValue& descriptor, const Imag
     return result;
 }
 
-DecodedImage decodeImageDescriptor(const DescriptorValue& descriptor, const ImageResource& base, std::uint32_t srgbDecodeFormats) {
-    auto result = inspectImageDescriptor(descriptor, base, srgbDecodeFormats, GcnGuestShaders());
-    if (result.reason.has_value()) {
-        throw std::runtime_error(result.detail);
-    }
-    return result.decoded;
-}
-
 bool requiresPointSampler(const ImageResource& mode) {
     return mode.numericClass == IrTextureNumericClass::Uint || mode.numericClass == IrTextureNumericClass::Sint || mode.conversionFormat != IrBufferFormat::Invalid || mode.depthBits;
 }
@@ -1868,6 +1860,19 @@ private:
         out.stride = column.stride;
         out.offset = column.offset;
         out.dwords = column.dwordCount;
+        const bool linear = !column.indirect && !column.selected && column.pointerHops.empty() && !records.nested && column.foldedCarry == 0u && column.stride != 0u && (column.stride & 3u) == 0u && (column.addend & 3u) == 0u;
+        const auto span = static_cast<std::uint64_t>(column.addend) + static_cast<std::uint64_t>(records.keys) * column.stride;
+        if (linear && column.address && span <= 0xffffffffull) {
+            if (const auto start = ImageTableAbi::ScalarAddressDword(records.base, column.addend, column.offset)) {
+                out.recordStart = *start;
+                out.recordStride = column.stride;
+                out.recordBytes = column.dwordCount * 4u;
+            }
+        } else if (linear && !column.address && records.size != 0u && (column.offset & 3u) == 0u && span + column.offset <= 0xffffffffull && static_cast<std::uint64_t>(column.offset) + static_cast<std::uint64_t>(column.dwordCount) * 4u <= 0xffffffffull) {
+            out.recordStart = records.base + column.addend + column.offset;
+            out.recordStride = column.stride;
+            out.recordBytes = column.dwordCount * 4u;
+        }
         for (std::uint32_t resource = 0; resource < plan.info.images.size(); ++resource) {
             const auto& image = plan.info.images[resource];
             if (image.table != table || !registeredSampledArrayCandidate(image) || runtime.normalizeImageView == nullptr) continue;

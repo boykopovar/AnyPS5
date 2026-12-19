@@ -134,11 +134,17 @@ const NameEntry* EntryAt(const Stack& entries, int index, const char* function) 
     return reinterpret_cast<const NameEntry*>(CopyGuestInPreservingErrno(entries.data + index, function));
 }
 
+int ParentText(char* buffer, int length, const LibreSslAsn1Object* object) {
+    return i2t_ASN1_OBJECT_nid_postfix(buffer, length, object);
+}
+
+constexpr LibreSslObjectNaming ParentNaming{&LibreSslObjectNid_nid_no_patch, &LibreSslObjectShortName_nid_no_patch, &ParentText};
+
 } // namespace
 
 extern "C" {
 
-char* APS5_VABI X509_NAME_oneline_nid_postfix(const void* name, char* buffer, int length) {
+char* LibreSslX509NameOneline_nid_no_patch(const void* name, char* buffer, int length, const LibreSslObjectNaming* naming) {
     Buffer* grown = nullptr;
     if (!buffer) {
         grown = static_cast<Buffer*>(calloc_nid_postfix(1, sizeof(Buffer)));
@@ -189,12 +195,12 @@ char* APS5_VABI X509_NAME_oneline_nid_postfix(const void* name, char* buffer, in
             object.data = objectData.data();
         };
         if (object.nid == 0) copyObjectData();
-        const int nid = LibreSslObjectNid_nid_no_patch(copied);
+        const int nid = naming->nid(copied);
         const char* shortName = nullptr;
         char text[80];
-        if (nid == 0 || !(shortName = LibreSslObjectShortName_nid_no_patch(nid))) {
+        if (nid == 0 || !(shortName = naming->shortName(nid))) {
             copyObjectData();
-            i2t_ASN1_OBJECT_nid_postfix(text, sizeof(text), copied);
+            naming->text(text, sizeof(text), copied);
             shortName = text;
         }
         const int nameLength = static_cast<int>(std::strlen(shortName));
@@ -248,6 +254,10 @@ char* APS5_VABI X509_NAME_oneline_nid_postfix(const void* name, char* buffer, in
     }
     CopyGuestBytesOutPreservingErrno(result, written.c_str(), written.size() + 1, __func__);
     return result;
+}
+
+char* APS5_VABI X509_NAME_oneline_nid_postfix(const void* name, char* buffer, int length) {
+    return LibreSslX509NameOneline_nid_no_patch(name, buffer, length, &ParentNaming);
 }
 
 }

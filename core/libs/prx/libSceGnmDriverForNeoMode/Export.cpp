@@ -149,17 +149,6 @@ bool IndexedIndirectStage(std::uint32_t stage) {
 constexpr std::uint32_t OpSetUconfigReg = 0x79;
 constexpr std::uint32_t IaMultiVgtParam = 0x40000258u;
 
-std::uint32_t* UpdatePsRegisters(std::uint32_t* cmdbuf, const std::uint32_t* regs) {
-    auto* at = EmitPacket(cmdbuf, OpSetShReg, {8, regs[0], 0});
-    at = EmitPacket(at, OpSetShReg, {10, regs[2], regs[3]});
-    at = EmitPacket(at, OpNop, {0xc01e01c4u, regs[4], regs[5]});
-    at = EmitPacket(at, OpNop, {0xc01e01b3u, regs[6], regs[7]});
-    at = EmitPacket(at, OpNop, {0xc01e01b6u, regs[8]});
-    at = EmitPacket(at, OpNop, {0xc01e01b8u, regs[9]});
-    at = EmitPacket(at, OpNop, {0xc01e0203u, regs[10]});
-    return EmitPacket(at, OpNop, {0xc01e008fu, regs[11]});
-}
-
 } // namespace
 
 extern "C" {
