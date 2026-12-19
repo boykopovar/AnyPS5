@@ -1469,14 +1469,9 @@ bool ArchivePathStatfs_nid_no_patch(const std::filesystem::path& path, KernelSta
         *error = !path.has_filename() && !AppArchiveHasDirectory_nid_no_patch(path) ? GUEST_ENOTDIR : ArchiveStatfs(fs);
         return true;
     }
-    for (auto prefix = path.parent_path(); prefix.has_relative_path(); prefix = prefix.parent_path()) {
-        AppArchiveNode node{};
-        if (!AppArchiveLookup_nid_no_patch(prefix, &node)) continue;
-        if (node.Directory || !AppArchiveOnly_nid_no_patch(prefix)) break;
-        *error = GUEST_ENOTDIR;
-        return true;
-    }
-    return false;
+    if (!AppArchiveHasFilePrefix_nid_no_patch(path.parent_path())) return false;
+    *error = GUEST_ENOTDIR;
+    return true;
 }
 
 int APS5_VABI _fstatfs_nid_postfix(int d, KernelStatfs* buf) {

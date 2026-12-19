@@ -16,6 +16,13 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "%s: LoadLibraryEx failed with error %lu\n", argv[1], GetLastError());
         return 1;
     }
+    if (AddVectoredExceptionHandler(0, [](EXCEPTION_POINTERS* info) -> LONG {
+        if (info->ExceptionRecord->ExceptionCode == EXCEPTION_INT_OVERFLOW) TerminateProcess(GetCurrentProcess(), 3);
+        return EXCEPTION_CONTINUE_SEARCH;
+    }) == nullptr) {
+        std::fputs("cannot install the terminating exception handler\n", stderr);
+        return 1;
+    }
     volatile int dividend = INT_MIN;
     volatile int divisor = -1;
     int quotient = dividend;
