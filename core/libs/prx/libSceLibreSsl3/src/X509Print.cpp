@@ -179,8 +179,11 @@ bool PrintSignatureAlgorithm(LibreSsl::Bio* bio, const LibreSsl3X509Algor* guest
     if (WriteLiteral(bio, "    Signature Algorithm: ") <= 0) return false;
     if (WriteAlgorithmName(bio, algorithm.algorithm) <= 0) return false;
     int signatureNid = 0;
-    if (algorithm.algorithm)
-        signatureNid = LibreSsl3::ObjectNid(static_cast<const LibreSslAsn1Object*>(algorithm.algorithm));
+    if (algorithm.algorithm) {
+        const LibreSslAsn1Object algorithmObject =
+            CopyIn(static_cast<const LibreSslAsn1Object*>(algorithm.algorithm), "X509_print");
+        signatureNid = LibreSsl3::ObjectNid(&algorithmObject);
+    }
     if (signatureNid != 0) {
         int keyNid = 0;
         if (OBJ_find_sigid_algs_nid_postfix(signatureNid, nullptr, &keyNid) != 0) {
