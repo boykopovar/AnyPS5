@@ -13,7 +13,8 @@ import unwrap_self
 DESCRIPTION = """Audit the imports of an extracted title before it is launched. Unwraps the dump's eboot.bin and the modules
 it ships (sce_module/, sce_modules/ and prx/, Unity's Media/Modules/ and Media/Plugins/, and module files beside
 eboot.bin) into a work directory, converts them with relinker --registry, and runs tools/import_audit.py on the
-registries with the unwrapped modules and, on Windows, their converted exports. A file found by
+registries with the unwrapped modules. The audit uses the converted modules for Linux dependencies
+and Windows exports. A file found by
 its header rather than a module suffix that is not a shared module after unwrapping, such as a dumper's
 eboot.bin.esbak backup, is skipped with a message. So is
 one the relinker refuses for a ps5-payload-dev SDK syscall stub, or because it finds no code entry point in it (no
@@ -341,7 +342,7 @@ def main(argv=None):
         audit += [option for directory in audited for option in ("--modules", str(directory))]
         if args.json:
             audit += ["--json", args.json]
-        return import_audit.main(audit)
+        return import_audit.main(audit, linux_output=None if args.windows else output / "app0")
 
 
 if __name__ == "__main__":
