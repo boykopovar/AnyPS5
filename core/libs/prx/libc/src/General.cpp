@@ -514,7 +514,7 @@ static std::optional<GuestSpelling> GuestPathOfHost(WorkingDirectory& state, con
     std::optional<std::string> guest;
     std::size_t longest = 0;
     for (const auto& [prefix, root] : aliases.entries) {
-        const std::filesystem::path aliasRoot(root);
+        const std::filesystem::path aliasRoot(std::filesystem::path(root).make_preferred().native());
         const auto relative = HostRelative(host, aliasRoot);
         if (!relative) continue;
         if (guest && aliasRoot.native().size() <= longest) continue;
