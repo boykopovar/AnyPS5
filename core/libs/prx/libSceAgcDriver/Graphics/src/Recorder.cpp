@@ -574,6 +574,7 @@ void SubtractCount(std::atomic<std::uint64_t>& counter, std::uint64_t count) {
     }
 }
 std::atomic<std::uint64_t> workSinceSubmit{0};
+std::atomic<bool> committedWorkSinceSubmit{false};
 
 // APS5_COUNT_ALL_COMPLETION_LABELS=1: a completion label also stored on the GPU counts as pending
 // from its registration, as before (see Recorder::AfterCompletions).
@@ -1582,6 +1583,7 @@ Recorder::~Recorder() {
         writeBackCompletions.store(0, std::memory_order_release);
         validationCompletions.store(0, std::memory_order_release);
         workSinceSubmit.store(0, std::memory_order_release);
+        committedWorkSinceSubmit.store(false, std::memory_order_release);
     }
     {
         // A thread that released the mutex around a wait on this recorder re-checks the id when it
@@ -1679,6 +1681,15 @@ bool Recorder::NoteGuestWork(VkCommandBuffer commands) {
 
 void Recorder::CountRecordedWork() {
     workSinceSubmit.fetch_add(1, std::memory_order_relaxed);
+}
+
+void Recorder::NoteCommittedWork() {
+    GuestMemory::AssertGpuLockHeld("Recorder::NoteCommittedWork");
+    if (activeRecorder != nullptr && activeRecorder->open != nullptr) committedWorkSinceSubmit.store(true, std::memory_order_relaxed);
+}
+
+bool Recorder::WorkSinceSubmit() {
+    return workSinceSubmit.load(std::memory_order_relaxed) != 0 || committedWorkSinceSubmit.load(std::memory_order_relaxed);
 }
 
 namespace {
@@ -3326,7 +3337,7 @@ std::uint64_t Recorder::SamplesTotal() {
 void Recorder::NoteSampledDraw(VkCommandBuffer commands) {
     if (open == nullptr) return;
     if (segmentMode()) {
-        if (countingSamples && commands == open->commands && !open->segmentActive) beginSegment(*open);
+        if (countingSamples && !sampledDrawsHeld && commands == open->commands && !open->segmentActive) beginSegment(*open);
         return;
     }
     if (open->sampleActive) open->samplesDrawn = true;
@@ -3506,6 +3517,19 @@ void Recorder::PrepareSampleSlot() {
 
 void Recorder::EndPassSamples() {
     if (open != nullptr && open->segmentActive) endSegment(*open);
+}
+
+bool Recorder::CanHoldSampledDraws(std::uint32_t resumes) const {
+    return countingSamples && segmentMode() && open != nullptr && open->segments != VK_NULL_HANDLE && resumes <= SegmentSlots && open->segmentNext <= SegmentSlots - resumes;
+}
+
+void Recorder::HoldSampledDraws() {
+    if (open != nullptr && open->segmentActive) endSegment(*open);
+    sampledDrawsHeld = true;
+}
+
+void Recorder::ResumeSampledDraws() {
+    sampledDrawsHeld = false;
 }
 
 void Recorder::RecordUncounted(const std::function<void(CommandState&)>& record) {
@@ -5430,7 +5454,10 @@ void Recorder::Submit() {
     // call returns (outside the mutex), so a submit by another thread in between leaves a stale
     // count behind, and the callers that act on it would otherwise take the mutex for nothing at
     // every packet or submission end until a real batch is next submitted.
-    if (activeRecorder == this) workSinceSubmit.store(0, std::memory_order_relaxed);
+    if (activeRecorder == this) {
+        workSinceSubmit.store(0, std::memory_order_relaxed);
+        committedWorkSinceSubmit.store(false, std::memory_order_relaxed);
+    }
     dropStaleHoldKept();
     if (open == nullptr) return;
     GuestMemory::AssertGpuLockHeld("Recorder::Submit");
@@ -5684,6 +5711,10 @@ void Recorder::Sync() {
 void Recorder::FlushDeferredReleases() {
     holdKept.clear();
     ReleaseDeferredKeeps();
+}
+
+void Recorder::ReleaseFinishedKeeps() {
+    DestroyDeferred(TakeDeferred(), false);
 }
 
 void Recorder::SyncThrough(std::uint64_t address, std::size_t bytes, bool waitUnlocked) {

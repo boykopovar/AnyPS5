@@ -416,6 +416,24 @@ void leavesSegmentRelativeAccessesInPlace() {
     require(report.Skipped.at("rsp operand that cannot move and has no room for a stub") == 2, "segment-relative operand guard did not prevent operand stubbing or drop seedless backward stub");
 }
 
+void leavesSegmentStackDisplacementsInPlace() {
+    for (const std::uint8_t prefix : {0x64, 0x65}) {
+        auto body = StoreBelowRsp;
+        const std::vector<std::uint8_t> segmentLoad{prefix, 0x48, 0x8b, 0x44, 0x24, 0x08};
+        append(body, segmentLoad);
+        append(body, LoadBelowRsp);
+        const auto input = image({framelessLeaf(FramelessPrologue, body, FramelessExit)});
+        Codegen::RedZoneFrameReport report;
+        std::vector<Codegen::RedZoneDisplacement> displacements;
+        const auto sites = Codegen::FrameRedZoneFunctions(input.bytes, input.segments, input.functions, {}, report, displacements);
+        require(report.RedZoneFunctions == 1 && report.Framed == 0 && sites.empty() && displacements.empty(),
+                "segment-relative stack displacements must stay unchanged");
+        const auto skipped = report.Skipped.find("overlaps an FS/GS memory access");
+        require(skipped != report.Skipped.end() && skipped->second == 1,
+                "the in-place displacement guard did not report the segment access");
+    }
+}
+
 void skipsFragmentsThatPopWithoutPushing() {
     std::vector<std::uint8_t> body = StoreBelowRsp;
     append(body, LoadBelowRsp);
@@ -1252,6 +1270,7 @@ int main() {
         widensAShortFramePointerPrologue();
         framesLeavesWithoutPushes();
         leavesSegmentRelativeAccessesInPlace();
+        leavesSegmentStackDisplacementsInPlace();
         skipsFragmentsThatPopWithoutPushing();
         skipsWideningOverBranchTargets();
         skipsBranchesIntoTheInstructionsAfterAShortPrologue();

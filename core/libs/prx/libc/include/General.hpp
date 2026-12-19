@@ -16,6 +16,10 @@ extern "C" [[noreturn]] void NotImplemented_nid_no_patch(const char* funcName);
 extern "C" [[noreturn]] void NotImplementedAt_nid_no_patch(const char* funcName, const char* file, int line);
 #define NotImplemented_nid_no_patch(name) NotImplementedAt_nid_no_patch(name, __FILE__, __LINE__)
 extern "C" std::uint64_t NotImplementedCalls_nid_no_patch();
+class GuestFaultError : public std::runtime_error {
+public:
+    using std::runtime_error::runtime_error;
+};
 extern "C" [[noreturn]] void GuestFault_nid_no_patch(const char* funcName);
 extern "C" [[noreturn]] void GuestFaultAt_nid_no_patch(const char* funcName, const char* file, int line);
 #define GuestFault_nid_no_patch(name) GuestFaultAt_nid_no_patch(name, __FILE__, __LINE__)
@@ -28,6 +32,7 @@ float SonyStrtofHost_nid_no_patch(const char* str, char** end);
 long double SonyStrtoldHost_nid_no_patch(const char* str, char** end);
 long long SonyStrtollHost_nid_no_patch(const char* str, char** end, int base);
 unsigned long long SonyStrtoullHost_nid_no_patch(const char* str, char** end, int base);
+extern "C" void SincosHost_nid_no_patch(double x, double* sine, double* cosine);
 extern "C" int KeepHostStandardError_nid_no_patch();
 extern "C" int KeepHostStandardOutput_nid_no_patch();
 extern "C" int WideToMultibyteChecked_nid_no_patch(std::size_t* result, char* destination, std::size_t capacity, const std::uint16_t* source, std::size_t limit);
@@ -37,6 +42,7 @@ extern "C" void AlignedArrayDelete_nid_no_patch(void* pointer, std::size_t align
 extern "C" int HostStandardError_nid_no_patch();
 #else
 extern "C" bool AdoptHostStandardStream_nid_no_patch(int standard, int saved);
+extern "C" void WriteUnbufferedStreamWhole_nid_no_patch(std::FILE* stream);
 extern "C" std::FILE* HostStandardOutputFile_nid_no_patch();
 extern "C" std::FILE* HostStandardErrorFile_nid_no_patch();
 #endif
@@ -139,6 +145,10 @@ struct PthreadSyncForwards_nid_no_patch {
     int (APS5_VABI* detach)(void*);
     int (APS5_VABI* join)(void*, void**);
     void (APS5_VABI* yield)();
+    int (APS5_VABI* mutexTimedlock)(void**, unsigned int);
+    int (APS5_VABI* condTimedwait)(void**, void**, unsigned int);
+    void (APS5_VABI* cleanupPush)(void (APS5_VABI*)(void*), void*, void*);
+    void (APS5_VABI* cleanupPop)(int);
 };
 extern "C" void RegisterPthreadSyncForwards_nid_no_patch(const PthreadSyncForwards_nid_no_patch* forwards);
 

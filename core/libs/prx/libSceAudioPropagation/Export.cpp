@@ -1,6 +1,6 @@
 #include "prx/libSceAudioPropagation/include/Api.hpp"
 #include "prx/libSceAudioPropagation/AudioPropagation.hpp"
-#include "AudioPropagation.hpp"
+#include "RenderDsp.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/HostThreadLocal.hpp"
 
@@ -82,11 +82,18 @@ struct PcmRecord {
 
 static_assert(sizeof(PcmRecord) == 24);
 
+struct MaterialState {
+    std::array<float, 6> absorption{};
+    bool uniform = true;
+    std::shared_ptr<const Dsp::FilterSpectrum> spectrum;
+};
+
 struct PathRender {
     bool active = false;
     const char* unsupported = nullptr;
     bool filtered = false;
     std::array<float, 6> absorption{};
+    std::shared_ptr<const Dsp::FilterSpectrum> filterSpectrum;
     float delay = 0.0f;
     std::array<float, 4> target{};
     std::array<float, 4> applied{};
@@ -108,6 +115,7 @@ struct SystemAttributes {
 
 struct SourceState {
     SourceInfo info{};
+    SourceRender render{};
     std::vector<AudioPropagationHandle> pathHandles;
     std::vector<PathState> paths;
     std::vector<PathRender> pathRenders;
@@ -128,8 +136,7 @@ struct Registry {
     std::unordered_map<AudioPropagationHandle, Object> objects;
     std::unordered_map<AudioPropagationHandle, Object> orphans;
     std::unordered_map<AudioPropagationHandle, SourceState> sources;
-    std::unordered_map<AudioPropagationHandle, std::array<float, 6>> materials;
-    std::unordered_map<AudioPropagationHandle, SourceRender> sourceRenders;
+    std::unordered_map<AudioPropagationHandle, MaterialState> materials;
     std::unordered_map<AudioPropagationHandle, SystemAttributes> systemAttrs;
     std::unordered_map<AudioPropagationHandle, PortalAttributes> portalAttrs;
     std::unordered_map<AudioPropagationHandle, AudioPropagationHandle> sourceRooms;
@@ -148,6 +155,12 @@ struct ActiveReportCallbacksTag {};
 
 std::vector<ReportRegistration*>& activeReportCallbacks() {
     return HostThreadLocal<std::vector<ReportRegistration*>, ActiveReportCallbacksTag>();
+}
+
+struct RenderScratchTag {};
+
+Dsp::RenderScratch& renderScratch() {
+    return HostThreadLocal<Dsp::RenderScratch, RenderScratchTag>();
 }
 
 struct ActiveReportCall {
@@ -279,7 +292,6 @@ void destroyObject(AudioPropagationHandle system, AudioPropagationHandle handle,
             }
             state.sources.erase(sourceIt);
         }
-        state.sourceRenders.erase(handle);
         state.sourceRooms.erase(handle);
     }
     if (kind == Kind::Portal) {
@@ -381,42 +393,8 @@ PathState validatedPathForSystem(Registry& state, AudioPropagationHandle system,
     return PathState{replacement, gain};
 }
 
-constexpr std::size_t MaterialBandTaps = 513;
-constexpr std::size_t HistorySize = 1u << 18;
-
-const std::array<std::array<float, MaterialBandTaps>, 6>& materialBandResponses() {
-    static const auto responses = [] {
-        constexpr double Pi = 3.14159265358979323846;
-        constexpr int Grid = 1024;
-        constexpr int Bins = Grid / 2 + 1;
-        std::array<std::array<double, Bins>, 5> lowpass{};
-        for (int edge = 0; edge < 5; ++edge) {
-            const double centre = static_cast<double>((4 << edge) + 1);
-            const double width = (centre - 1.0) / 3.0;
-            for (int bin = 0; bin < Bins; ++bin) {
-                const double u = std::clamp((bin - centre) / width, -1.0, 1.0);
-                lowpass[edge][bin] = 0.5 - 0.5 * std::sin(0.5 * Pi * u);
-            }
-        }
-        std::array<std::array<float, MaterialBandTaps>, 6> out{};
-        for (int band = 0; band < 6; ++band) {
-            std::array<double, Bins> response{};
-            for (int bin = 0; bin < Bins; ++bin) {
-                const double upper = band < 5 ? lowpass[band][bin] : 1.0;
-                const double lower = band > 0 ? lowpass[band - 1][bin] : 0.0;
-                response[bin] = upper - lower;
-            }
-            for (int tap = -256; tap <= 256; ++tap) {
-                double sum = response[0] + response[Bins - 1] * ((tap & 1) != 0 ? -1.0 : 1.0);
-                for (int bin = 1; bin < Bins - 1; ++bin) sum += 2.0 * response[bin] * std::cos(2.0 * Pi * bin * tap / Grid);
-                const double window = 0.54 + 0.46 * std::cos(Pi * tap / 256.0);
-                out[band][static_cast<std::size_t>(tap + 256)] = static_cast<float>(sum / Grid * window);
-            }
-        }
-        return out;
-    }();
-    return responses;
-}
+constexpr std::size_t MaterialBandTaps = Dsp::MaterialBandTaps;
+constexpr std::size_t HistorySize = Dsp::HistorySize;
 
 float distanceGain(const SourceInfo& info, float d) {
     const float maxDistance = info.attribute2Values[0];
@@ -461,6 +439,7 @@ PathRender buildPathRender(const Registry& state, const SourceState& sourceState
     render.active = false;
     render.unsupported = nullptr;
     render.filtered = false;
+    render.filterSpectrum.reset();
     if (updated.gain <= 0.0f || data.pointCount == 0 || (data.flags & PathInvalid) != 0) {
         render.target = {};
         return render;
@@ -497,13 +476,14 @@ PathRender buildPathRender(const Registry& state, const SourceState& sourceState
             length += std::sqrt(dx * dx + dy * dy + dz * dz);
         }
     }
-    const auto& absorption = state.materials.at(data.points[1].material);
+    const auto& material = state.materials.at(data.points[1].material);
+    const auto& absorption = material.absorption;
     render.absorption = absorption;
-    const bool uniform = std::all_of(absorption.begin(), absorption.end(), [&](float value) { return value == absorption[0]; });
-    if (uniform) {
+    if (material.uniform) {
         gain *= 1.0f - absorption[0];
     } else {
         render.filtered = true;
+        render.filterSpectrum = material.spectrum;
     }
     const float sourceDistance = std::sqrt(info.position[0] * info.position[0] + info.position[1] * info.position[1] + info.position[2] * info.position[2]);
     if (!std::isfinite(sourceDistance) || !std::isfinite(length)) throw std::runtime_error(std::string(__func__) + ": a source position or path length that is not finite is not measured");
@@ -654,7 +634,6 @@ std::int32_t APS5_VABI sceAudioPropagationSystemDestroy(AudioPropagationHandle s
     const auto lockFound = state.systemLocks.find(system);
     if (lockFound == state.systemLocks.end() || lockFound->second != systemLock || !liveSystem(state, system)) return ErrorInvalidHandle;
     std::erase_if(state.sources, [&](const auto& entry) { return entry.second.info.system == system; });
-    std::erase_if(state.sourceRenders, [&](const auto& entry) { return state.objects.at(entry.first).system == system; });
     std::erase_if(state.materials, [&](const auto& entry) { return state.objects.at(entry.first).system == system; });
     std::erase_if(state.objects, [&](const auto& entry) {
         if (entry.second.system != system) return false;
@@ -707,13 +686,21 @@ std::int32_t APS5_VABI sceAudioPropagationSystemRegisterMaterial(AudioPropagatio
     requireDescriptor(material, MaterialId, MaterialSize, __func__);
     std::array<float, 16> record{};
     require(GuestCopyIn_nid_no_patch(record.data(), material, sizeof(record)), __func__);
+    require(outMaterial != nullptr, __func__);
+    MaterialState materialState{};
+    std::copy(record.begin() + 8, record.begin() + 14, materialState.absorption.begin());
+    materialState.uniform = std::all_of(materialState.absorption.begin(), materialState.absorption.end(), [&](float value) { return value == materialState.absorption[0]; });
+    const bool safeAbsorption = std::all_of(materialState.absorption.begin(), materialState.absorption.end(), [](float value) {
+        return std::isfinite(value) && std::fabs(value) <= 1e6f;
+    });
+    if (!materialState.uniform && safeAbsorption) {
+        materialState.spectrum = Dsp::buildFilterSpectrum(materialState.absorption);
+    }
     auto& state = registry();
     std::lock_guard lock(state.mutex);
     const auto handle = createObjectLocked(state, system, Kind::Material, outMaterial, __func__);
     if (handle == 0) return ErrorNullPointer;
-    std::array<float, 6> absorption{};
-    std::copy(record.begin() + 8, record.begin() + 14, absorption.begin());
-    state.materials[handle] = absorption;
+    state.materials[handle] = std::move(materialState);
     return 0;
 }
 
@@ -857,11 +844,20 @@ std::int32_t APS5_VABI sceAudioPropagationSourceSetAttributes(AudioPropagationHa
     const auto system = requireObject(state, source, Kind::Source, __func__).system;
     auto& sourceState = state.sources.at(source);
     withValidatedAttributes(attributes, count, __func__, [&](const Attribute* validated, std::uint32_t validatedCount) {
-        SourceInfo updated = sourceState.info;
+        bool hasSourceInfoAttr = false;
         for (std::uint32_t index = 0; index < validatedCount; ++index) {
-            require(StoreSourceAttribute(updated, validated[index]), __func__);
+            if (validated[index].id <= 3) {
+                hasSourceInfoAttr = true;
+                break;
+            }
         }
-        sourceState.info = updated;
+        if (hasSourceInfoAttr) {
+            SourceInfo updated = sourceState.info;
+            for (std::uint32_t index = 0; index < validatedCount; ++index) {
+                require(StoreSourceAttribute(updated, validated[index]), __func__);
+            }
+            sourceState.info = updated;
+        }
         for (std::uint32_t index = 0; index < validatedCount; ++index) {
             const auto& attribute = validated[index];
             if (attribute.id == RoomAttribute && attribute.valueSize == sizeof(AudioPropagationHandle)) {
@@ -873,20 +869,51 @@ std::int32_t APS5_VABI sceAudioPropagationSourceSetAttributes(AudioPropagationHa
             }
             if (attribute.id != 4 || attribute.valueSize != sizeof(PcmRecord)) continue;
             PcmRecord pcm{};
-            require(GuestCopyIn_nid_no_patch(&pcm, attribute.value, sizeof(pcm)), __func__);
+            {
+                const int savedErrno = errno;
+                const bool copied = GuestCopyIn_nid_no_patch(&pcm, attribute.value, sizeof(pcm));
+                errno = savedErrno;
+                require(copied, __func__);
+            }
             const auto frame = reinterpret_cast<const SystemState*>(system)->frameSamples;
-            auto& render = state.sourceRenders[source];
-            render.pending.assign(frame, 0.0f);
+            auto& render = sourceState.render;
+            render.pending.resize(frame);
             render.pendingType = pcm.type;
             render.hasPending = true;
-            if (pcm.data == nullptr || pcm.type > 1) continue;
+            if (pcm.data == nullptr || pcm.type > 1) {
+                std::fill(render.pending.begin(), render.pending.end(), 0.0f);
+                continue;
+            }
             if (pcm.type == 1) {
-                std::vector<std::int16_t> raw(std::min<std::size_t>(frame, pcm.sizeBytes / 2));
-                if (!raw.empty() && !GuestCopyIn_nid_no_patch(raw.data(), pcm.data, raw.size() * 2)) throw std::runtime_error(std::string(__func__) + ": the source PCM could not be read");
-                for (std::size_t n = 0; n < raw.size(); ++n) render.pending[n] = raw[n] / 32767.0f;
+                std::array<std::int16_t, 4096> raw{};
+                const std::size_t samples = std::min<std::size_t>(std::min<std::size_t>(frame, pcm.sizeBytes / 2), raw.size());
+                if (samples != 0) {
+                    const int savedErrno = errno;
+                    const bool read = GuestCopyIn_nid_no_patch(raw.data(), pcm.data, samples * 2);
+                    errno = savedErrno;
+                    if (!read) {
+                        std::fill(render.pending.begin(), render.pending.end(), 0.0f);
+                        throw std::runtime_error(std::string(__func__) + ": the source PCM could not be read");
+                    }
+                    Dsp::convertS16ToF32(raw.data(), render.pending.data(), samples);
+                }
+                if (samples < frame) {
+                    std::fill(render.pending.begin() + static_cast<std::ptrdiff_t>(samples), render.pending.end(), 0.0f);
+                }
             } else {
                 const std::size_t samples = std::min<std::size_t>(frame, pcm.sizeBytes / 4);
-                if (samples != 0 && !GuestCopyIn_nid_no_patch(render.pending.data(), pcm.data, samples * 4)) throw std::runtime_error(std::string(__func__) + ": the source PCM could not be read");
+                if (samples != 0) {
+                    const int savedErrno = errno;
+                    const bool read = GuestCopyIn_nid_no_patch(render.pending.data(), pcm.data, samples * 4);
+                    errno = savedErrno;
+                    if (!read) {
+                        std::fill(render.pending.begin(), render.pending.end(), 0.0f);
+                        throw std::runtime_error(std::string(__func__) + ": the source PCM could not be read");
+                    }
+                }
+                if (samples < frame) {
+                    std::fill(render.pending.begin() + static_cast<std::ptrdiff_t>(samples), render.pending.end(), 0.0f);
+                }
             }
         }
     });
@@ -1131,11 +1158,27 @@ std::int32_t APS5_VABI sceAudioPropagationSourceRender(AudioPropagationHandle sy
     std::lock_guard lock(state.mutex);
     requireSystem(state, system, __func__);
     const auto& configuration = *reinterpret_cast<const SystemState*>(system);
-    require(count <= configuration.maxSources, __func__);
-    std::vector<std::pair<RenderInfo, bool>> validated;
+    require(count <= configuration.maxSources && count <= 64, __func__);
+    struct ValidatedRender {
+        RenderInfo info{};
+        SourceState* sourceState = nullptr;
+        bool anyActive = false;
+    };
+    std::array<RenderInfo, 64> rawInfos{};
+    bool bulkRead = false;
+    {
+        const int savedErrno = errno;
+        bulkRead = GuestCopyIn_nid_no_patch(rawInfos.data(), infos, static_cast<std::size_t>(count) * sizeof(RenderInfo));
+        errno = savedErrno;
+    }
+    std::array<ValidatedRender, 64> validated{};
     for (std::uint32_t index = 0; index < count; ++index) {
         RenderInfo info{};
-        if (!copyGuestIn(info, infos + index)) return ErrorNullPointer;
+        if (bulkRead) {
+            info = rawInfos[index];
+        } else if (!copyGuestIn(info, infos + index)) {
+            return ErrorNullPointer;
+        }
         requireDescriptor(&info.desc, RenderInfoId, RenderInfoSize, __func__);
         require(requireObject(state, info.source, Kind::Source, __func__).system == system, __func__);
         require(info.output != nullptr && info.outputSize != 0, __func__);
@@ -1150,75 +1193,67 @@ std::int32_t APS5_VABI sceAudioPropagationSourceRender(AudioPropagationHandle sy
         }
         const auto requiredBytes = static_cast<std::size_t>(configuration.frameSamples) * channels * sizeof(float);
         require(info.outputSize >= requiredBytes && info.outputSize % (channels * sizeof(float)) == 0, __func__);
+        auto& sourceState = state.sources.at(info.source);
         bool anyActive = false;
-        for (const auto& path : state.sources.at(info.source).pathRenders) {
+        for (const auto& path : sourceState.pathRenders) {
             if (path.active && path.unsupported) throw std::runtime_error(std::string(__func__) + ": rendering " + path.unsupported + " is not measured");
             if (path.active || path.applied != std::array<float, 4>{}) anyActive = true;
         }
         if (anyActive) {
             if (info.format != 0) throw std::runtime_error(std::string(__func__) + ": render format " + std::to_string(info.format) + " with audio paths is not measured");
             if (configuration.frameSamples != 1024) throw std::runtime_error(std::string(__func__) + ": audio path rendering with " + std::to_string(configuration.frameSamples) + "-sample frames is not measured");
-            const auto found = state.sourceRenders.find(info.source);
-            if (found != state.sourceRenders.end() && found->second.hasPending && found->second.pendingType > 1) throw std::runtime_error(std::string(__func__) + ": PCM type " + std::to_string(found->second.pendingType) + " is not measured");
+            if (sourceState.render.hasPending && sourceState.render.pendingType > 1) throw std::runtime_error(std::string(__func__) + ": PCM type " + std::to_string(sourceState.render.pendingType) + " is not measured");
         }
-        validated.emplace_back(info, anyActive);
+        validated[index] = {info, &sourceState, anyActive};
     }
     const std::uint32_t frame = configuration.frameSamples;
-    for (const auto& [info, anyActive] : validated) {
-        auto& source = state.sourceRenders[info.source];
-        std::vector<float> input(frame, 0.0f);
-        if (source.hasPending) {
-            std::copy_n(source.pending.begin(), std::min<std::size_t>(frame, source.pending.size()), input.begin());
-            source.hasPending = false;
-        }
-        if (source.history.empty()) source.history.assign(HistorySize, 0.0f);
+    auto& scratch = renderScratch();
+    for (std::uint32_t index = 0; index < count; ++index) {
+        const auto& item = validated[index];
+        const auto& info = item.info;
+        auto& source = item.sourceState->render;
         const std::uint64_t start = source.written;
-        for (std::uint32_t n = 0; n < frame; ++n) source.history[(start + n) & (HistorySize - 1)] = input[n];
+        const std::size_t ringStart = static_cast<std::size_t>(start & (HistorySize - 1));
+        const std::size_t firstPart = std::min<std::size_t>(frame, HistorySize - ringStart);
+        if (source.hasPending) {
+            if (source.history.empty()) source.history.assign(HistorySize, 0.0f);
+            const std::size_t copyCount = std::min<std::size_t>(frame, source.pending.size());
+            const std::size_t firstCopy = std::min(firstPart, copyCount);
+            if (firstCopy != 0) std::memcpy(source.history.data() + ringStart, source.pending.data(), firstCopy * sizeof(float));
+            if (firstCopy < firstPart) std::memset(source.history.data() + ringStart + firstCopy, 0, (firstPart - firstCopy) * sizeof(float));
+            if (firstPart < frame) {
+                const std::size_t remFrame = frame - firstPart;
+                const std::size_t remCopy = copyCount > firstPart ? copyCount - firstPart : 0;
+                if (remCopy != 0) std::memcpy(source.history.data(), source.pending.data() + firstPart, remCopy * sizeof(float));
+                if (remCopy < remFrame) std::memset(source.history.data() + remCopy, 0, (remFrame - remCopy) * sizeof(float));
+            }
+            source.hasPending = false;
+        } else if (!source.history.empty()) {
+            std::memset(source.history.data() + ringStart, 0, firstPart * sizeof(float));
+            if (firstPart < frame) std::memset(source.history.data(), 0, (frame - firstPart) * sizeof(float));
+        }
         source.written += frame;
-        if (!anyActive) continue;
-        const auto read = [&](std::int64_t index) { return index < 0 ? 0.0f : source.history[static_cast<std::uint64_t>(index) & (HistorySize - 1)]; };
-        std::vector<float> mix(static_cast<std::size_t>(frame) * 4, 0.0f);
-        require(GuestCopyIn_nid_no_patch(mix.data(), info.output, mix.size() * sizeof(float)), __func__);
-        for (auto& path : state.sources.at(info.source).pathRenders) {
+        if (!item.anyActive) continue;
+        const std::size_t mixBytes = static_cast<std::size_t>(frame) * 4 * sizeof(float);
+        {
+            const int savedErrno = errno;
+            const bool read = GuestCopyIn_nid_no_patch(scratch.mix.data(), info.output, mixBytes);
+            errno = savedErrno;
+            require(read, __func__);
+        }
+        for (auto& path : item.sourceState->pathRenders) {
             const auto from = path.applied;
             const auto to = path.active ? path.target : std::array<float, 4>{};
             if (from == std::array<float, 4>{} && to == std::array<float, 4>{}) continue;
-            constexpr int Half = static_cast<int>(MaterialBandTaps / 2);
-            std::array<float, MaterialBandTaps> taps{};
-            if (path.filtered) {
-                taps[Half] = 1.0f;
-                const auto& responses = materialBandResponses();
-                for (std::size_t band = 0; band < 6; ++band) {
-                    for (std::size_t tap = 0; tap < MaterialBandTaps; ++tap) taps[tap] -= path.absorption[band] * responses[band][tap];
-                }
-            }
-            for (std::uint32_t n = 0; n < frame; ++n) {
-                const double at = static_cast<double>(start + n) - path.delay;
-                const auto whole = static_cast<std::int64_t>(std::floor(at));
-                const float fraction = static_cast<float>(at - static_cast<double>(whole));
-                float sample = 0.0f;
-                if (path.filtered) {
-                    for (int tap = -Half; tap <= Half; ++tap) {
-                        const float weight = taps[static_cast<std::size_t>(tap + Half)];
-                        if (weight == 0.0f) continue;
-                        const float a = read(whole - tap);
-                        const float b = read(whole - tap + 1);
-                        sample += weight * (a + (b - a) * fraction);
-                    }
-                } else {
-                    const float a = read(whole);
-                    const float b = read(whole + 1);
-                    sample = a + (b - a) * fraction;
-                }
-                const float t = static_cast<float>(n) / static_cast<float>(frame);
-                for (std::uint32_t channel = 0; channel < 4; ++channel) {
-                    const float coefficient = from[channel] + (to[channel] - from[channel]) * t;
-                    mix[static_cast<std::size_t>(channel) * frame + n] += coefficient * sample;
-                }
-            }
+            Dsp::renderPath(source.history, start, frame, path.delay, path.filtered, path.absorption, path.filterSpectrum.get(), from, to, scratch);
             path.applied = to;
         }
-        require(GuestCopyOut_nid_no_patch(info.output, mix.data(), mix.size() * sizeof(float)), __func__);
+        {
+            const int savedErrno = errno;
+            const bool written = GuestCopyOut_nid_no_patch(info.output, scratch.mix.data(), mixBytes);
+            errno = savedErrno;
+            require(written, __func__);
+        }
     }
     for (std::uint32_t index = 0; index < count; ++index) {
         if (!copyGuestOut(&(infos + index)->channelCount, std::uint32_t{0})) return ErrorNullPointer;
