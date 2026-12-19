@@ -1264,6 +1264,11 @@ def audit(imports, exports, stubs, libraries, modules, module_imports=None, modu
             if library in modules:
                 fallback = host_libc_follows and not guests and needed_name(library) == "libc.prx"
                 hosts = [host_libc] if fallback and host_libc in hosts else []
+            elif searched is not None and windows_libc and host_libc in hosts and "libc.prx" not in listed:
+                owner = system_library(library)
+                if owner != host_libc and owner in searched and owner in windows_libraries:
+                    record["unsearched_providers"] = [host_libc]
+                    hosts = [provider for provider in hosts if provider != host_libc]
         elif hosts:
             module = record.get("module")
             if searched is not None and not module:
@@ -1485,9 +1490,7 @@ def render(summary, records, missing, stops, missing_hosts=(), located=None):
         lines.extend(f"  {label(record)} -> {nid_names.compute_nid(record['nid'])}" for record in mismatched)
     unsearched = sum(1 for record in records if record["unsearched_providers"])
     if unsearched:
-        lines.extend(["", f"Absent imports that only libraries the loader does not search export ({unsearched}): Windows searches an import without a library "
-                      "only in the title's modules, its needed libraries, the kernel family when it needs a kernel library, and libc.prx when it needs "
-                      "a kernel library or libSceLibcInternal.prx"])
+        lines.extend(["", f"Absent imports with exports outside the Windows search scope ({unsearched})"])
         lines.extend(f"  {library}: {count} imports" for library, count in summary["unsearched_providers"].items())
     if stops:
         lines.append("")
