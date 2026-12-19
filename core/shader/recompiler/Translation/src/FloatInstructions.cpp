@@ -314,12 +314,13 @@ bool TranslationContext::float16Binary(const RdnaInstruction& inst, IrOpcode opc
     const IrF32 lhs = read(sourceAt(inst, reverse ? 1u : 0u));
     const IrF32 rhs = read(sourceAt(inst, reverse ? 0u : 1u));
     if (directedF16Rounding()) {
-        if (opcode != IrOpcode::FPSub32) {
-            writeF16(inst.destination, directedF16Result(opcode, lhs, rhs, nullptr), {&lhs.Value(), &rhs.Value()});
-            return true;
-        }
-        const IrF32 negated(ir.Emit(IrOpcode::FPNeg32, IrType::F32, {&rhs.Value()}));
-        writeF16(inst.destination, reverse ? directedF16Result(IrOpcode::FPAdd32, negated, lhs, nullptr) : directedF16Result(IrOpcode::FPAdd32, lhs, negated, nullptr), {&lhs.Value(), &rhs.Value()});
+        const auto directedResult = [&]() {
+            if (opcode != IrOpcode::FPSub32) return directedF16Result(opcode, lhs, rhs, nullptr);
+            const IrF32 negated(ir.Emit(IrOpcode::FPNeg32, IrType::F32, {&rhs.Value()}));
+            return reverse ? directedF16Result(IrOpcode::FPAdd32, negated, lhs, nullptr) : directedF16Result(IrOpcode::FPAdd32, lhs, negated, nullptr);
+        };
+        const IrF32 directed = directedResult();
+        write16Bits(inst.destination, clampF16Bits(inst.destination, float16BinaryNan(inst, opcode, reverse, f16ResultBits(directed, {&lhs.Value(), &rhs.Value()}))));
         return true;
     }
     IrF32 result(ir.Emit(opcode, IrType::F32, {&lhs.Value(), &rhs.Value()}));
@@ -350,15 +351,19 @@ bool TranslationContext::float16Ternary(const RdnaInstruction& inst, IrOpcode op
         const IrF32 value = readF16AsF32(operand);
         args[index] = measured ? &flushF16InputValue(value).Value() : &value.Value();
     }
-    if (opcode == IrOpcode::FPFma32 && !mix && directedF16Rounding()) {
-        const IrF32 addend(*args[2]);
-        writeF16(inst.destination, directedF16Result(IrOpcode::FPFma32, IrF32(*args[0]), IrF32(*args[1]), &addend), {args[0], args[1], args[2]}, &invalidOperationF32({args[0], args[1], args[2]}, invalidProductF32(args[0], args[1])));
-        return true;
-    }
     if (opcode == IrOpcode::FPFma32 && !mix) {
-        IrF32 result = fmaF16RoundedToOdd(IrF32(*args[0]), IrF32(*args[1]), IrF32(*args[2]));
-        if (measured && (floatMode->floatMode & 0x80u) == 0u) result = flushTinyF16Value(result, 0x387ff000u);
-        writeF16(inst.destination, result, {args[0], args[1], args[2]}, &invalidOperationF32({args[0], args[1], args[2]}, invalidProductF32(args[0], args[1])));
+        const IrF32 addend(*args[2]);
+        IrF32 result = directedF16Rounding() ? directedF16Result(IrOpcode::FPFma32, IrF32(*args[0]), IrF32(*args[1]), &addend) : fmaF16RoundedToOdd(IrF32(*args[0]), IrF32(*args[1]), addend);
+        if (!directedF16Rounding() && measured && (floatMode->floatMode & 0x80u) == 0u) result = flushTinyF16Value(result, 0x387ff000u);
+        std::array<IrU32, 3> bits{};
+        for (std::uint32_t index = 0u; index < bits.size(); ++index) {
+            bits[index] = readF16Bits(accumulator && index == 2u ? accumulatorOperand(inst) : sourceAt(inst, index));
+        }
+        const IrF16 half(ir.Emit(IrOpcode::ConvertF16F32, IrType::F16, {&clampF16Overflow(result, {args[0], args[1], args[2]}).Value()}));
+        const IrU16 halfBits(ir.Emit(IrOpcode::BitCastU16F16, IrType::U16, {&half.Value()}));
+        const IrU32 word(ir.Emit(IrOpcode::ConvertU32U16, IrType::U32, {&halfBits.Value()}));
+        const IrU1 nan(ir.UGreaterThan(ir.BitwiseAnd(ir.BitCastU32(result.Value()), ir.Constant(0x7fffffffu)), ir.Constant(0x7f800000u)));
+        write16Bits(inst.destination, clampF16Bits(inst.destination, IrU32(ir.Select(nan.Value(), fmaF16NanBits(bits, measured).Value(), word.Value()))));
         return true;
     }
     if (mix) {
@@ -443,15 +448,27 @@ bool TranslationContext::float16NativeFma(const RdnaInstruction& inst, bool accu
         result = IrU32(ir.Select(overflow.Value(), ir.BitwiseOr(ir.BitwiseAnd(result.Value(), ir.Constant(0x8000u)), ir.Constant(0x7bffu)), result.Value()));
     }
     if (!hostNans) {
-        const auto infZero = [&](const IrU32& inf, const IrU32& zero) { return IrU1(ir.LogicalAnd(infinite(inf).Value(), ir.IEqual(magnitude(zero).Value(), ir.Constant(0u)))); };
-        const IrU1 invalidProduct(ir.LogicalOr(infZero(sources[0], sources[1]).Value(), infZero(sources[1], sources[0]).Value()));
-        const IrU1 nanSource(ir.LogicalOr(ir.LogicalOr(nan(sources[0]).Value(), nan(sources[1]).Value()), nan(sources[2]).Value()));
-        const IrU1 invalid(ir.LogicalAnd(nan(result).Value(), ir.LogicalOr(invalidProduct.Value(), ir.LogicalNot(nanSource.Value()))));
         if (nanFast) noteNan(nan(result).Value(), result.Value(), NanCheckLowHalf);
-        else result = IrU32(ir.Select(invalid.Value(), ir.Constant(0xfe00u), result.Value()));
+        else result = IrU32(ir.Select(nan(result).Value(), fmaF16NanBits(sources, false).Value(), result.Value()));
     }
     write16Bits(inst.destination, clampF16Bits(inst.destination, result));
     return true;
+}
+
+IrU32 TranslationContext::fmaF16NanBits(const std::array<IrU32, 3>& sources, bool flushInputs) {
+    const auto effective = [&](const IrU32& value) { return flushInputs ? flushF16Input(value) : value; };
+    const auto magnitude = [&](const IrU32& value) { return IrU32(ir.BitwiseAnd(value.Value(), ir.Constant(0x7fffu))); };
+    const auto nan = [&](const IrU32& value) { return IrU1(ir.UGreaterThan(magnitude(value).Value(), ir.Constant(0x7c00u))); };
+    const auto infZero = [&](const IrU32& inf, const IrU32& zero) {
+        return IrU1(ir.LogicalAnd(ir.IEqual(magnitude(inf).Value(), ir.Constant(0x7c00u)), ir.IEqual(magnitude(zero).Value(), ir.Constant(0u))));
+    };
+    const IrU32 lhs = effective(sources[0]);
+    const IrU32 rhs = effective(sources[1]);
+    const IrU1 invalidProduct(ir.LogicalOr(infZero(lhs, rhs).Value(), infZero(rhs, lhs).Value()));
+    IrU32 result(ir.Constant(0xfe00u));
+    result = IrU32(ir.Select(ir.LogicalAnd(nan(sources[2]).Value(), ir.LogicalNot(invalidProduct.Value())), quietNan16(sources[2]).Value(), result.Value()));
+    result = IrU32(ir.Select(nan(sources[1]).Value(), quietNan16(sources[1]).Value(), result.Value()));
+    return IrU32(ir.Select(nan(sources[0]).Value(), quietNan16(sources[0]).Value(), result.Value()));
 }
 
 IrF32 TranslationContext::fmaF16RoundedToOdd(IrF32 lhs, IrF32 rhs, IrF32 addend) {
