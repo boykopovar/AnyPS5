@@ -190,7 +190,8 @@ BindlessResolution DriverBindlessResolver::Commit(const BindlessPrepared& prepar
             Require(!Sampler::ReadsOpaqueBlackBorder(descriptor), "a sampler table entry with an opaque black border needs dynamic texture BC-swizzle pairing, which is not implemented");
         }
         const bool border = descriptor.addressModeU == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER || descriptor.addressModeV == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER || descriptor.addressModeW == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER;
-        Require(!border || integerBorder == state->integerImage, "an image table entry's sampler border color numeric class disagrees with its sampled image class, which needs dynamic pairing and is not implemented");
+        const bool zeroBorder = descriptor.borderColor == VK_BORDER_COLOR_INT_TRANSPARENT_BLACK || descriptor.borderColor == VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK;
+        Require(!border || zeroBorder || integerBorder == state->integerImage, "an image table entry's sampler opaque border color (" + std::to_string(static_cast<int>(descriptor.borderColor)) + ") numeric class disagrees with its sampled image class, which needs dynamic pairing and is not implemented");
         Require(!SingleLevelSamplerWords(state->sampler, true, false).has_value(), "an image table entry paired with anisotropic ANISO_OVERRIDE needs dynamic texture mip-level pairing, which is not implemented");
         std::shared_ptr<Sampler> sampler = context.samplerCache != nullptr ? context.samplerCache->Get(context, state->sampler, state->depthCompare, false, !table, integerBorder) : std::make_shared<Sampler>(context, descriptor);
         const std::array<std::shared_ptr<Sampler>, 1> paired{sampler};
