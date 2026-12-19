@@ -6968,6 +6968,7 @@ void VulkanDevice::recordDispatch(RecordedDispatch& record) {
     auto& timer = *record.timer;
     const auto& context = *record.context;
     auto& resources = *record.resources;
+    resources.RequireStorageDccKeysWritable();
     const auto arguments = record.arguments;
     const auto* argumentImport = record.argumentImport;
     const auto* limit = state->properties.limits.maxComputeWorkGroupCount;
