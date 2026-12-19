@@ -197,6 +197,21 @@ template<typename TAction> bool ThrowsLengthError(TAction action) {
     return false;
 }
 
+void TestLongHost() {
+    const std::string longNarrow(5000, 'a');
+    StringImpl narrow{2, static_cast<unsigned>(longNarrow.size()), longNarrow.data(), 4};
+    std::vector<ProxyServer> servers{{NKWebKit::ProxyAbi::ProxyTypeHTTP, &narrow, 80}};
+    const String text = Convert(servers);
+    Require(Text(text) == u"PROXY " + std::u16string(longNarrow.begin(), longNarrow.end()) + u":80" && Is8Bit(text));
+
+    std::u16string longWide(5000, u'b');
+    longWide[2500] = char16_t(0x0100);
+    StringImpl wide{2, static_cast<unsigned>(longWide.size()), longWide.data(), 0};
+    servers[0].hostName = &wide;
+    const String wideText = Convert(servers);
+    Require(Text(wideText) == u"PROXY " + longWide + u":80" && !Is8Bit(wideText));
+}
+
 void TestInvalid() {
     Require(ThrowsInvalidArgument([] { String text = ToString(nullptr); }));
     ProxyServerVector broken{nullptr, 0, 2};
@@ -236,6 +251,7 @@ int main() {
     TestList();
     TestHostAndPort();
     TestWidth();
+    TestLongHost();
     TestInvalid();
     TestProxyServersForURL();
     return 0;

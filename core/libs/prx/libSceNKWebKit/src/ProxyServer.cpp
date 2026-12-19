@@ -29,13 +29,13 @@
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 
+#include <algorithm>
 #include <cerrno>
 #include <cstdint>
 #include <limits>
 #include <stdexcept>
 #include <string>
 #include <string_view>
-#include <vector>
 
 namespace {
 
@@ -90,6 +90,34 @@ struct Builder {
         if (is8Bit && !(view.length == 1 && characters[0] <= 0xFF)) is8Bit = false;
         text.append(characters, view.length);
     }
+
+    void AppendGuest(const void* source, unsigned length, bool sourceIs8Bit) {
+        if (!length) return;
+        if (length > MaxStringLength - text.size()) throw std::length_error("WebCore::toString: longer than WTF::String::MaxLength");
+        constexpr unsigned ChunkLength = 4096;
+        if (sourceIs8Bit) {
+            unsigned char characters[ChunkLength];
+            for (unsigned offset = 0; offset < length; offset += ChunkLength) {
+                const unsigned count = std::min(ChunkLength, length - offset);
+                const int savedErrno = errno;
+                const bool copied = GuestCopyIn_nid_no_patch(characters, static_cast<const unsigned char*>(source) + offset, count);
+                errno = savedErrno;
+                if (!copied) throw std::invalid_argument("WebCore::toString: unreadable proxy server host characters");
+                for (unsigned index = 0; index < count; ++index) text.push_back(characters[index]);
+            }
+            return;
+        }
+        char16_t characters[ChunkLength];
+        for (unsigned offset = 0; offset < length; offset += ChunkLength) {
+            const unsigned count = std::min(ChunkLength, length - offset);
+            const int savedErrno = errno;
+            const bool copied = GuestCopyIn_nid_no_patch(characters, static_cast<const char16_t*>(source) + offset, count * sizeof(char16_t));
+            errno = savedErrno;
+            if (!copied) throw std::invalid_argument("WebCore::toString: unreadable proxy server host characters");
+            if (is8Bit && !(count == 1 && characters[0] <= 0xFF)) is8Bit = false;
+            text.append(characters, count);
+        }
+    }
 };
 
 void AppendProxyServer(Builder& builder, const ProxyServer& proxyServer) {
@@ -114,23 +142,7 @@ void AppendProxyServer(Builder& builder, const ProxyServer& proxyServer) {
             throw std::length_error("WebCore::toString: longer than WTF::String::MaxLength");
         if (impl.length && !impl.data)
             throw std::invalid_argument("WebCore::toString: proxy server host has no characters");
-        const bool is8BitHost = (impl.hashAndFlags & 4) != 0;
-        const std::size_t unit = is8BitHost ? sizeof(std::uint8_t) : sizeof(std::uint16_t);
-        const std::size_t bytes = static_cast<std::size_t>(impl.length) * unit;
-        const ErrnoGuard savedErrno;
-        if (bytes != 0 && !Readable(impl.data, bytes))
-            throw std::invalid_argument("WebCore::toString: unreadable proxy server host characters");
-        if (is8BitHost) {
-            std::vector<std::uint8_t> characters(impl.length);
-            if (bytes != 0 && !GuestCopyIn_nid_no_patch(characters.data(), impl.data, bytes))
-                throw std::invalid_argument("WebCore::toString: unreadable proxy server host characters");
-            builder.Append(StringView{characters.data(), impl.length, true});
-        } else {
-            std::vector<char16_t> characters(impl.length);
-            if (bytes != 0 && !GuestCopyIn_nid_no_patch(characters.data(), impl.data, bytes))
-                throw std::invalid_argument("WebCore::toString: unreadable proxy server host characters");
-            builder.Append(StringView{characters.data(), impl.length, false});
-        }
+        builder.AppendGuest(impl.data, impl.length, (impl.hashAndFlags & 4) != 0);
     }
     builder.Append(u":");
     const std::string port = std::to_string(proxyServer.port);
