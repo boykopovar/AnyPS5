@@ -9474,6 +9474,7 @@ struct ResidentShadow : std::enable_shared_from_this<ResidentShadow> {
         std::optional<Context> context;
         std::vector<std::pair<std::uint64_t, std::uint64_t>> reach;
         std::uint64_t reachSerial = 0;
+        bool reachUnknown = false;
         std::vector<std::pair<std::uint64_t, std::uint64_t>> filtered;
         bool counted = false;
         bool trapped = false;
@@ -9680,7 +9681,7 @@ bool anyLive(const Registry& registry, Test&& test) {
 
 void retrack(ResidentShadow& shadow) {
     auto& registry = Shadows();
-    const auto wanted = shadow.back.counted ? shadow.back.reach : std::vector<Range>{};
+    const auto wanted = !shadow.back.counted ? std::vector<Range>{} : shadow.back.reachUnknown ? std::vector<Range>{{0, std::numeric_limits<std::uint64_t>::max()}} : shadow.back.reach;
     if (wanted != shadow.back.filtered) {
         owedFilter.Add(wanted, 1u);
         owedFilter.Add(shadow.back.filtered, ~0u);
@@ -9729,7 +9730,7 @@ void drop(ResidentShadow& shadow) {
 }
 
 bool reachOverlaps(const ResidentShadow& shadow, std::uint64_t address, std::uint64_t end) {
-    return std::any_of(shadow.back.reach.begin(), shadow.back.reach.end(), [&](const auto& range) { return range.first < end && address < range.second; });
+    return shadow.back.reachUnknown || std::any_of(shadow.back.reach.begin(), shadow.back.reach.end(), [&](const auto& range) { return range.first < end && address < range.second; });
 }
 
 bool joinExempt(const ResidentShadow& shadow) {
@@ -9738,11 +9739,14 @@ bool joinExempt(const ResidentShadow& shadow) {
 }
 
 void assignReach(ResidentShadow& shadow, const GuestTopology& topology) {
-    shadow.back.reach.assign(1, {shadow.begin, shadow.end});
-    for (const auto& view : topology.views) {
-        if (view != Range{shadow.begin, shadow.end}) shadow.back.reach.push_back(view);
-    }
     shadow.back.reachSerial = topology.serial;
+    shadow.back.reachUnknown = topology.listing == ViewListing::Capped || topology.listing == ViewListing::Refused;
+    if (!shadow.back.reachUnknown || shadow.back.reach.empty()) {
+        shadow.back.reach.assign(1, {shadow.begin, shadow.end});
+        for (const auto& view : topology.views) {
+            if (view != Range{shadow.begin, shadow.end}) shadow.back.reach.push_back(view);
+        }
+    }
     retrack(shadow);
 }
 
@@ -10188,7 +10192,7 @@ std::vector<ShadowBdaOverlay> residentBdaOverlays(const Context& context, std::u
         if (!GuestMemory::UnchangedSince(shadow->begin, bytes, shadow->in.generation)) continue;
         {
             std::lock_guard lock(Shadows().mutex);
-            if (!shadow->back.counted || shadow->back.reach.size() != 1 || shadow->back.reach.front() != Range{shadow->begin, shadow->end}) continue;
+            if (!shadow->back.counted || shadow->back.reachUnknown || shadow->back.reach.size() != 1 || shadow->back.reach.front() != Range{shadow->begin, shadow->end}) continue;
         }
         recorder->Keep(shadow->buffer);
         noteReadOverViews(*recorder, guestTopology(shadow->begin, shadow->end), shadow->begin, shadow->end);
@@ -10399,12 +10403,8 @@ bool LandResidentShadows(std::uint64_t address, std::size_t bytes, ResidentLand 
     std::vector<Range> landedRanges;
     for (const auto& shadow : owed) {
         if (ownedElsewhere(*shadow, device, recorder)) continue;
+        if (recorder == nullptr) continue;
         if (wait) landedRanges.emplace_back(shadow->begin, shadow->end);
-        if (recorder == nullptr) {
-            std::lock_guard lock(Shadows().mutex);
-            if (shadow->back.counted) drop(*shadow);
-            continue;
-        }
         if (land(shadow, *recorder, cause)) landed = true;
     }
     if (wait && recorder != nullptr && !landedRanges.empty()) {
@@ -10478,13 +10478,8 @@ void SettleResidentShadowsAtLabel(bool (*trap)(std::uint64_t address, std::size_
             }
             keep = keep && trapPagesClosed(*shadow);
         }
-        if (keep) continue;
-        if (recorder != nullptr) {
-            static_cast<void>(land(shadow, *recorder, ResidentLand::Label));
-            continue;
-        }
-        std::lock_guard lock(registry.mutex);
-        if (shadow->back.counted) drop(*shadow);
+        if (keep || recorder == nullptr) continue;
+        static_cast<void>(land(shadow, *recorder, ResidentLand::Label));
     }
 }
 
