@@ -201,6 +201,19 @@ class CatalogValidatorTests(unittest.TestCase):
         self.assertTrue(loop.is_symlink())
 
 
+    def test_write_stdout_ignores_a_failed_null_device_open(self):
+        class BrokenPipe:
+            def write(self, text):
+                raise BrokenPipeError(32, "broken pipe")
+
+        original = validate_patch_catalog.sys.stdout
+        try:
+            validate_patch_catalog.sys.stdout = BrokenPipe()
+            with patch.object(validate_patch_catalog.os, "open", side_effect=OSError(24, "too many open files")):
+                validate_patch_catalog.write_stdout("validation output")
+        finally:
+            validate_patch_catalog.sys.stdout = original
+
     def test_closed_output_pipe_keeps_the_exit_status_without_a_traceback(self):
         index = self.catalog / "index.json"
         index.write_text(json.dumps({"format": 1, "entries": [self.entry]}), encoding="utf-8")

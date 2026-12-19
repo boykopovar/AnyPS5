@@ -16,7 +16,10 @@ def write_stdout(text):
     except OSError as error:
         if not (isinstance(error, BrokenPipeError) or (sys.platform == "win32" and error.errno == errno.EINVAL)):
             raise
-        devnull = os.open(os.devnull, os.O_WRONLY)
+        try:
+            devnull = os.open(os.devnull, os.O_WRONLY)
+        except OSError:
+            return
         try:
             os.dup2(devnull, sys.stdout.fileno())
         except (AttributeError, OSError, ValueError):
