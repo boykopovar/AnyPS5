@@ -1130,6 +1130,7 @@ int APS5_VABI X509_EXTENSION_get_critical_nid_postfix(const void* extension);
 void* APS5_VABI X509_EXTENSION_get_data_nid_postfix(const void* extension);
 void* APS5_VABI X509_EXTENSION_get_object_nid_postfix(const void* extension);
 void APS5_VABI X509_INFO_free_nid_postfix(LibreSslX509Info* info);
+void APS5_VABI LibreSslX509InfoFree_nid_no_patch(LibreSslX509Info* info, void (APS5_VABI* releaseCertificate)(LibreSslX509*));
 LibreSslX509LookupMethod* APS5_VABI X509_LOOKUP_file_nid_postfix(void);
 void* APS5_VABI X509_NAME_ENTRY_get_data_nid_postfix(const LibreSslX509NameEntry* entry);
 LibreSslX509NameEntry* APS5_VABI X509_NAME_get_entry_nid_postfix(const LibreSslX509Name* name, int loc);
@@ -1148,6 +1149,7 @@ int APS5_VABI X509_STORE_add_cert_nid_postfix(LibreSslX509Store* store, LibreSsl
 int APS5_VABI X509_STORE_add_crl_nid_postfix(LibreSslX509Store* store, LibreSslX509Crl* crl);
 LibreSslX509Lookup* APS5_VABI X509_STORE_add_lookup_nid_postfix(LibreSslX509Store* store, LibreSslX509LookupMethod* method);
 void APS5_VABI X509_STORE_free_nid_postfix(LibreSslX509Store* store);
+void APS5_VABI LibreSslX509StoreFree_nid_no_patch(LibreSslX509Store* store, void (APS5_VABI* releaseCertificate)(LibreSslX509*));
 LibreSslX509Store* APS5_VABI X509_STORE_new_nid_postfix(void);
 int APS5_VABI X509_STORE_set_flags_nid_postfix(LibreSslX509Store* store, std::uint64_t flags);
 int APS5_VABI X509_VERIFY_PARAM_set1_host_nid_postfix(LibreSslX509VerifyParam* param, const char* name, std::size_t length);
@@ -1155,6 +1157,7 @@ int APS5_VABI X509_VERIFY_PARAM_set1_ip_asc_nid_postfix(LibreSslX509VerifyParam*
 void APS5_VABI X509_VERIFY_PARAM_set_hostflags_nid_postfix(LibreSslX509VerifyParam* param, std::uint32_t flags);
 int APS5_VABI X509_check_issued_nid_postfix(LibreSslX509* issuer, LibreSslX509* subject);
 void APS5_VABI X509_free_nid_postfix(LibreSslX509* certificate);
+void APS5_VABI LibreSslX509FreeWithKeyRelease_nid_no_patch(LibreSslX509* certificate, void (APS5_VABI* releaseKey)(void*));
 int APS5_VABI X509_get_ext_d2i_nid_postfix(void);
 void* APS5_VABI X509_get_issuer_name_nid_postfix(const LibreSslX509* certificate);
 void* APS5_VABI X509_get_pubkey_nid_postfix(LibreSslX509* certificate);

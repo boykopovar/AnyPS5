@@ -360,8 +360,8 @@ bool Push(Stack* stack, void* element, const char* function) {
     return true;
 }
 
-void FreeObject(LibreSslX509Object* object) {
-    if (object->type == LibreSslX509LookupX509) X509_free_nid_postfix(static_cast<LibreSslX509*>(object->data));
+void FreeObject(LibreSslX509Object* object, void (APS5_VABI* releaseCertificate)(LibreSslX509*)) {
+    if (object->type == LibreSslX509LookupX509) releaseCertificate(static_cast<LibreSslX509*>(object->data));
     else if (object->type == LibreSslX509LookupCrl) NotImplemented_nid_no_patch("X509_STORE_free: stored CRLs");
     free_nid_postfix(object);
 }
@@ -569,22 +569,24 @@ LibreSslX509Store* APS5_VABI X509_STORE_new_nid_postfix(void) {
     return store;
 }
 
-void APS5_VABI X509_STORE_free_nid_postfix(LibreSslX509Store* store) {
+void APS5_VABI LibreSslX509StoreFree_nid_no_patch(LibreSslX509Store* store,
+    void (APS5_VABI* releaseCertificate)(LibreSslX509*)) {
     if (!store) return;
+    constexpr const char* function = "X509_STORE_free_nid_postfix";
     std::atomic_ref<std::int32_t> references(store->references);
     if (references.fetch_sub(1) - 1 > 0) return;
     auto* objects = static_cast<Stack*>(store->objects);
     char** elements = nullptr;
     try {
         if (objects && objects->num > 0) {
-            elements = Elements(objects, __func__);
+            elements = Elements(objects, function);
             for (int index = 0; index < objects->num; ++index) {
                 if (!elements[index]) continue;
-                const auto object = CopyGuestRecord(reinterpret_cast<const LibreSslX509Object*>(elements[index]), __func__);
+                const auto object = CopyGuestRecord(reinterpret_cast<const LibreSslX509Object*>(elements[index]), function);
                 if (object.type == LibreSslX509LookupCrl)
                     NotImplemented_nid_no_patch("X509_STORE_free: stored CRLs");
                 if (object.type != LibreSslX509LookupX509)
-                    throw std::invalid_argument(std::string(__func__) + ": unsupported object type");
+                    throw std::invalid_argument(std::string(function) + ": unsupported object type");
             }
         }
     } catch (...) {
@@ -593,19 +595,23 @@ void APS5_VABI X509_STORE_free_nid_postfix(LibreSslX509Store* store) {
     }
     auto* lookupMethods = static_cast<Stack*>(store->lookupMethods);
     if (lookupMethods && lookupMethods->num > 0) {
-        char** const lookups = Elements(lookupMethods, __func__);
+        char** const lookups = Elements(lookupMethods, function);
         for (int index = 0; index < lookupMethods->num; ++index)
-            FreeLookup(reinterpret_cast<LibreSslX509Lookup*>(lookups[index]), true, __func__);
+            FreeLookup(reinterpret_cast<LibreSslX509Lookup*>(lookups[index]), true, function);
     }
     FreeStack(lookupMethods);
     if (elements) {
         for (int index = 0; index < objects->num; ++index)
-            if (elements[index]) FreeObject(reinterpret_cast<LibreSslX509Object*>(elements[index]));
+            if (elements[index]) FreeObject(reinterpret_cast<LibreSslX509Object*>(elements[index]), releaseCertificate);
     }
     FreeStack(objects);
     FreeStack(static_cast<Stack*>(store->exData));
-    FreeVerifyParam(store->param, __func__);
+    FreeVerifyParam(store->param, function);
     free_nid_postfix(store);
+}
+
+void APS5_VABI X509_STORE_free_nid_postfix(LibreSslX509Store* store) {
+    LibreSslX509StoreFree_nid_no_patch(store, X509_free_nid_postfix);
 }
 
 int APS5_VABI X509_STORE_set_flags_nid_postfix(LibreSslX509Store* store, std::uint64_t flags) {

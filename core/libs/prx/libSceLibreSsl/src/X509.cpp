@@ -254,6 +254,8 @@ struct Buffer {
 
 static_assert(sizeof(Buffer) == 24 && offsetof(Buffer, data) == 8 && offsetof(Buffer, max) == 16);
 
+using KeyRelease = void (APS5_VABI*)(void*);
+
 struct Item;
 
 struct Template {
@@ -271,7 +273,7 @@ struct Item {
     const Template* templates = nullptr;
     int count = 0;
     std::int64_t size = 0;
-    int (*callback)(Operation, Value*) = nullptr;
+    int (*callback)(Operation, Value*, KeyRelease) = nullptr;
     int referenceOffset = -1;
     int encodingOffset = -1;
     bool (*create)(Value*) = nullptr;
@@ -449,7 +451,7 @@ void ObjectFree(LibreSslAsn1Object* object) {
 }
 
 bool ItemNew(Value* value, const Item& item);
-void ItemFree(Value* value, const Item& item);
+void ItemFree(Value* value, const Item& item, KeyRelease releaseKey = nullptr);
 int ItemDecode(Value* value, const unsigned char** in, std::int64_t length, const Item& item, int tag, int tagClass, char optional, TagCache* cache);
 
 Value NewValue(const Item& item) {
@@ -458,8 +460,8 @@ Value NewValue(const Item& item) {
     return nullptr;
 }
 
-void FreeValue(Value value, const Item& item) {
-    ItemFree(&value, item);
+void FreeValue(Value value, const Item& item, KeyRelease releaseKey = nullptr) {
+    ItemFree(&value, item, releaseKey);
 }
 
 LibreSslAsn1Object* ObjectFromContent(LibreSslAsn1Object** target, const unsigned char** in, std::int64_t length) {
@@ -787,7 +789,7 @@ bool ItemNew(Value* value, const Item& item) {
         break;
     case Kind::Sequence:
         if (item.callback) {
-            const int result = item.callback(NewPre, value);
+            const int result = item.callback(NewPre, value, nullptr);
             if (!result) {
                 Asn1Error(AuxError);
                 ItemFree(value, item);
@@ -802,7 +804,7 @@ bool ItemNew(Value* value, const Item& item) {
         for (int index = 0; index < item.count; ++index) {
             if (!TemplateNew(Field(value, item.templates[index]), item.templates[index])) return memoryError();
         }
-        if (item.callback && !item.callback(NewPost, value)) {
+        if (item.callback && !item.callback(NewPost, value, nullptr)) {
             Asn1Error(AuxError);
             ItemFree(value, item);
             return false;
@@ -812,25 +814,25 @@ bool ItemNew(Value* value, const Item& item) {
     return true;
 }
 
-void TemplateFree(Value* value, const Template& field) {
+void TemplateFree(Value* value, const Template& field, KeyRelease releaseKey = nullptr) {
     if (field.flags & StackMask) {
         auto* stack = static_cast<LibreSslStack*>(*value);
         for (int index = 0; stack && index < stack->num; ++index) {
             Value element = stack->data[index];
-            ItemFree(&element, *field.item);
+            ItemFree(&element, *field.item, releaseKey);
         }
         StackFree(stack);
         *value = nullptr;
     } else {
-        ItemFree(value, *field.item);
+        ItemFree(value, *field.item, releaseKey);
     }
 }
 
-void ItemFree(Value* value, const Item& item) {
+void ItemFree(Value* value, const Item& item, KeyRelease releaseKey) {
     if (!value || !*value) return;
     switch (item.kind) {
     case Kind::Primitive:
-        if (item.templates) TemplateFree(value, *item.templates);
+        if (item.templates) TemplateFree(value, *item.templates, releaseKey);
         else PrimitiveFree(value, &item);
         break;
     case Kind::MultiString:
@@ -841,10 +843,11 @@ void ItemFree(Value* value, const Item& item) {
         break;
     case Kind::Sequence:
         if (Lock(value, -1, item) > 0) return;
-        if (item.callback && item.callback(FreePre, value) == 2) return;
+        if (item.callback && item.callback(FreePre, value, nullptr) == 2) return;
         EncodingFree(value, item);
-        for (int index = item.count - 1; index >= 0; --index) TemplateFree(Field(value, item.templates[index]), item.templates[index]);
-        if (item.callback) item.callback(FreePost, value);
+        for (int index = item.count - 1; index >= 0; --index)
+            TemplateFree(Field(value, item.templates[index]), item.templates[index], releaseKey);
+        if (item.callback) item.callback(FreePost, value, releaseKey);
         free_nid_postfix(*value);
         *value = nullptr;
         break;
@@ -1402,7 +1405,7 @@ int SequenceDecode(Value* value, const unsigned char** in, std::int64_t length, 
         Asn1Error(NestedAsn1Error);
         return fail();
     }
-    if (item.callback && !item.callback(DecodePre, value)) return auxiliaryFail();
+    if (item.callback && !item.callback(DecodePre, value, nullptr)) return auxiliaryFail();
     int index = 0;
     for (; index < item.count; ++index) {
         const Template& field = item.templates[index];
@@ -1448,7 +1451,7 @@ int SequenceDecode(Value* value, const unsigned char** in, std::int64_t length, 
         return auxiliaryFail();
     }
     *in = p;
-    if (item.callback && !item.callback(DecodePost, value)) return auxiliaryFail();
+    if (item.callback && !item.callback(DecodePost, value, nullptr)) return auxiliaryFail();
     return 1;
 }
 
@@ -1755,7 +1758,7 @@ int NameDecode(Value* value, const unsigned char** in, std::int64_t length, int 
     return result;
 }
 
-int CertificateCallback(Operation operation, Value* value) {
+int CertificateCallback(Operation operation, Value* value, KeyRelease) {
     auto* certificate = static_cast<LibreSslX509*>(*value);
     switch (operation) {
     case NewPost:
@@ -1790,10 +1793,12 @@ int CertificateCallback(Operation operation, Value* value) {
     return 1;
 }
 
-int PublicKeyCallback(Operation operation, Value* value) {
+int PublicKeyCallback(Operation operation, Value* value, KeyRelease releaseKey) {
     if (operation != FreePost) return 1;
     auto* key = static_cast<LibreSslX509PublicKey*>(*value);
-    EVP_PKEY_free_nid_postfix(std::atomic_ref<void*>(key->key).exchange(nullptr, std::memory_order_acq_rel));
+    void* cachedKey = std::atomic_ref<void*>(key->key).exchange(nullptr, std::memory_order_acq_rel);
+    if (releaseKey) releaseKey(cachedKey);
+    else EVP_PKEY_free_nid_postfix(cachedKey);
     return 1;
 }
 
@@ -2001,19 +2006,28 @@ LibreSslX509* APS5_VABI d2i_X509_nid_postfix(LibreSslX509** certificate, const u
     return nullptr;
 }
 
+void APS5_VABI LibreSslX509FreeWithKeyRelease_nid_no_patch(LibreSslX509* certificate, KeyRelease releaseKey) {
+    FreeValue(certificate, CertificateItem, releaseKey);
+}
+
 void APS5_VABI X509_free_nid_postfix(LibreSslX509* certificate) {
     FreeValue(certificate, CertificateItem);
 }
 
-void APS5_VABI X509_INFO_free_nid_postfix(LibreSslX509Info* info) {
+void APS5_VABI LibreSslX509InfoFree_nid_no_patch(LibreSslX509Info* info,
+                                                  void (APS5_VABI* releaseCertificate)(LibreSslX509*)) {
     if (!info) return;
     std::atomic_ref<std::int32_t> references(info->references);
     if (references.load() <= 1 && info->crl) NotImplemented_nid_no_patch("X509_INFO_free of an X509_CRL");
     if (references.load() <= 1 && info->privateKey) NotImplemented_nid_no_patch("X509_INFO_free of an X509_PKEY");
     if (references.fetch_sub(1) - 1 > 0) return;
-    X509_free_nid_postfix(info->certificate);
+    releaseCertificate(info->certificate);
     free_nid_postfix(info->encryptedData);
     free_nid_postfix(info);
+}
+
+void APS5_VABI X509_INFO_free_nid_postfix(LibreSslX509Info* info) {
+    LibreSslX509InfoFree_nid_no_patch(info, X509_free_nid_postfix);
 }
 
 void* APS5_VABI X509_get_issuer_name_nid_postfix(const LibreSslX509* certificate) {

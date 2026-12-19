@@ -196,6 +196,17 @@ const LibreSslX509Object* StoredObject(const LibreSslX509Store* store, int index
     return reinterpret_cast<const LibreSslX509Object*>(stack->data[index]);
 }
 
+void CheckDecodedCertificateRelease(const unsigned char* der, std::int64_t length) {
+    const unsigned char* input = der;
+    LibreSslX509* certificate = d2i_X509_nid_postfix(nullptr, &input, length);
+    Require(certificate != nullptr && input == der + length);
+    auto* key = X509_get_pubkey_nid_disambig1_nid_postfix(reinterpret_cast<const LibreSsl3Certificate*>(certificate));
+    Require(key != nullptr && key->references == 2);
+    EVP_PKEY_free_nid_disambig1_nid_postfix(key);
+    Require(key->references == 1);
+    X509_free_nid_disambig1_nid_postfix(certificate);
+}
+
 void TestFileBundle() {
     const std::string path = WriteFile("libressl3-load-locations-bundle.pem", std::string(CertificateA) + CertificateB);
     LibreSslX509Store* store = NewStore();
@@ -231,6 +242,7 @@ void TestFileBundle() {
         for (std::size_t byte = 0; byte < sizeof(derDigest); ++byte)
             std::snprintf(text + byte * 2, 3, "%02x", derDigest[byte]);
         Require(std::string(text) == expected);
+        CheckDecodedCertificateRelease(der, 748);
         free_nid_postfix(der);
     }
     X509_STORE_free_nid_postfix(store);
