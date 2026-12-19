@@ -1,0 +1,12 @@
+if(BUILD_TESTING)
+    add_test_executable(guest_direct_memory_overflow_tests ${LIBS_INCLUDE_DIR}/tests/GuestDirectMemoryOverflow.cpp)
+    target_include_directories(guest_direct_memory_overflow_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_direct_memory_overflow_tests PRIVATE libkernel libc)
+    configure_windows_unwind(guest_direct_memory_overflow_tests)
+    add_test(NAME guest_direct_memory_overflow COMMAND guest_direct_memory_overflow_tests)
+    set_tests_properties(guest_direct_memory_overflow PROPERTIES TIMEOUT 20 ENVIRONMENT "APS5_DIRECT_MEMORY_OVERFLOW=1")
+    if(WIN32)
+        set_tests_properties(guest_direct_memory_overflow PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libkernel>")
+    endif()
+endif()
