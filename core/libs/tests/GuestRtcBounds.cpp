@@ -182,6 +182,7 @@ void TestTickAndFormatBounds() {
     char text[64]{};
 
     CHECK(sceRtcSetConf(0, 0, -60, 0) == 0);
+    ResetGuestTimezone_nid_no_patch();
 
     const RtcTick overMax{kMaxTick + 1};
     CHECK(sceRtcConvertUtcToLocalTime(&overMax, &outTick) == kErrInvalidValue);
