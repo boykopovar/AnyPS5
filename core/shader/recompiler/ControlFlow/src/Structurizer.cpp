@@ -4,11 +4,12 @@
 #include <bit>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <exception>
 #include <functional>
 #include <iterator>
-#include <map>
 #include <optional>
+#include <queue>
 #include <stdexcept>
 
 namespace ShaderRecompiler {
@@ -29,14 +30,15 @@ std::vector<std::uint32_t> reversePostOrder(const ControlFlowGraph& graph);
 std::vector<std::uint32_t> analysisOrder(const ControlFlowGraph& graph, bool successorsFirst) {
     const auto count = static_cast<std::uint32_t>(graph.blocks.size());
     std::vector<std::uint32_t> order;
-    std::vector<bool> placed(count, false);
+    std::vector<std::uint8_t> placed(count, 0u);
     if (graph.entryBlock < count) {
         order = reversePostOrder(graph);
         if (successorsFirst) {
             std::reverse(order.begin(), order.end());
         }
+        order.reserve(count);
         for (const auto id : order) {
-            placed[id] = true;
+            placed[id] = 1u;
         }
     }
     for (std::uint32_t id = 0; id < count; ++id) {
@@ -61,28 +63,42 @@ template <typename IncomingOf>
 bool assignTreeDominators(std::vector<BasicBlock>& blocks, const std::vector<std::uint32_t>& roots, IncomingOf incomingOf, std::vector<std::uint32_t> BasicBlock::*sets, std::uint32_t BasicBlock::*parent = nullptr) {
     const auto count = static_cast<std::uint32_t>(blocks.size());
     const auto virtualRoot = count;
-    std::vector<bool> isRoot(count, false);
-    std::vector<std::vector<std::uint32_t>> outgoing(count + 1u);
+    std::vector<std::uint8_t> isRoot(count, 0u);
+    std::vector<std::uint32_t> offsets(count + 2u, 0u);
     for (const auto root : roots) {
-        isRoot[root] = true;
-        outgoing[virtualRoot].push_back(root);
+        isRoot[root] = 1u;
+        ++offsets[virtualRoot + 1u];
     }
     for (std::uint32_t id = 0; id < count; ++id) {
         if (isRoot[id]) continue;
-        for (const auto from : incomingOf(id)) outgoing[from].push_back(id);
+        for (const auto from : incomingOf(id)) ++offsets[from + 1u];
+    }
+    for (std::uint32_t id = 0; id <= virtualRoot; ++id) {
+        offsets[id + 1u] += offsets[id];
+    }
+    std::vector<std::uint32_t> cursor = offsets;
+    std::vector<std::uint32_t> edges(offsets[virtualRoot + 1u]);
+    for (const auto root : roots) {
+        edges[cursor[virtualRoot]++] = root;
+    }
+    for (std::uint32_t id = 0; id < count; ++id) {
+        if (isRoot[id]) continue;
+        for (const auto from : incomingOf(id)) edges[cursor[from]++] = id;
     }
     std::vector<std::uint32_t> postOrder(count + 1u, InvalidControlFlowId);
     std::vector<std::uint32_t> order;
     order.reserve(count + 1u);
-    std::vector<std::pair<std::uint32_t, std::size_t>> stack = {{virtualRoot, 0u}};
-    postOrder[virtualRoot] = 0;
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> stack;
+    stack.reserve(count + 1u);
+    stack.emplace_back(virtualRoot, offsets[virtualRoot]);
+    postOrder[virtualRoot] = 0u;
     while (!stack.empty()) {
         auto& [node, next] = stack.back();
-        if (next < outgoing[node].size()) {
-            const auto target = outgoing[node][next++];
+        if (next < offsets[node + 1u]) {
+            const auto target = edges[next++];
             if (postOrder[target] == InvalidControlFlowId) {
-                postOrder[target] = 0;
-                stack.emplace_back(target, 0u);
+                postOrder[target] = 0u;
+                stack.emplace_back(target, offsets[target]);
             }
             continue;
         }
@@ -121,90 +137,123 @@ bool assignTreeDominators(std::vector<BasicBlock>& blocks, const std::vector<std
     for (auto position = order.size() - 1u; position-- > 0u;) {
         const auto node = order[position];
         auto& set = blocks[node].*sets;
-        if (immediate[node] == virtualRoot) set.clear();
-        else set = blocks[immediate[node]].*sets;
-        set.insert(std::upper_bound(set.begin(), set.end(), node), node);
+        if (immediate[node] == virtualRoot) {
+            set.assign(1u, node);
+        } else {
+            const auto& parentSet = blocks[immediate[node]].*sets;
+            const auto insertPos = std::upper_bound(parentSet.begin(), parentSet.end(), node);
+            const auto prefix = static_cast<std::size_t>(insertPos - parentSet.begin());
+            set.resize(parentSet.size() + 1u);
+            std::copy(parentSet.begin(), insertPos, set.begin());
+            set[prefix] = node;
+            std::copy(insertPos, parentSet.end(), set.begin() + prefix + 1u);
+        }
         if (parent != nullptr) blocks[node].*parent = immediate[node] == virtualRoot ? node : immediate[node];
     }
     return true;
 }
 
-struct BlockSet {
-    std::vector<std::uint64_t> words;
+struct FlatBitsets {
+    std::uint32_t count = 0;
+    std::size_t words = 0;
+    std::uint64_t tailMask = ~std::uint64_t{0};
+    std::vector<std::uint64_t> data;
 
-    static std::size_t wordCount(std::uint32_t count) {
-        return (static_cast<std::size_t>(count) + 63u) / 64u;
+    explicit FlatBitsets(std::uint32_t blockCount, std::uint64_t fill = 0u)
+        : count(blockCount), words((static_cast<std::size_t>(blockCount) + 63u) / 64u) {
+        if (const auto tail = blockCount % 64u) {
+            tailMask = (std::uint64_t{1} << tail) - 1u;
+        }
+        data.assign(static_cast<std::size_t>(blockCount) * words, fill);
+        if (fill != 0u && words > 0u && tailMask != ~std::uint64_t{0}) {
+            for (std::uint32_t id = 0; id < count; ++id) {
+                row(id)[words - 1u] &= tailMask;
+            }
+        }
     }
 
-    static BlockSet filled(std::uint32_t count, std::uint64_t fill) {
-        BlockSet set;
-        set.words.assign(wordCount(count), fill);
-        return set;
+    std::uint64_t* row(std::uint32_t id) {
+        return data.data() + static_cast<std::size_t>(id) * words;
     }
 
-    static BlockSet none(std::uint32_t count) {
-        return filled(count, 0);
+    const std::uint64_t* row(std::uint32_t id) const {
+        return data.data() + static_cast<std::size_t>(id) * words;
     }
 
-    static BlockSet all(std::uint32_t count) {
-        auto set = filled(count, ~std::uint64_t{0});
-        if (const auto tail = count % 64u) set.words.back() &= (std::uint64_t{1} << tail) - 1u;
-        return set;
+    void setOnly(std::uint32_t rowId, std::uint32_t bitId) {
+        auto* dst = row(rowId);
+        std::memset(dst, 0, words * sizeof(std::uint64_t));
+        addBit(dst, bitId);
     }
 
-    static BlockSet only(std::uint32_t count, std::uint32_t id) {
-        auto set = none(count);
-        set.add(id);
-        return set;
+    void copyRowFrom(std::uint32_t rowId, const std::uint64_t* src) {
+        std::memcpy(row(rowId), src, words * sizeof(std::uint64_t));
     }
 
-    static BlockSet fromIds(std::uint32_t count, const std::vector<std::uint32_t>& ids) {
-        auto set = none(count);
-        for (const auto id : ids) set.add(id);
-        return set;
+    static void addBit(std::uint64_t* dst, std::uint32_t id) {
+        dst[static_cast<std::size_t>(id) / 64u] |= std::uint64_t{1} << (id % 64u);
     }
 
-    void add(std::uint32_t id) {
-        words[static_cast<std::size_t>(id) / 64u] |= std::uint64_t{1} << (id % 64u);
+    void intersectSlice(std::uint64_t* dst, const std::uint64_t* src) const {
+        for (std::size_t i = 0; i < words; ++i) {
+            dst[i] &= src[i];
+        }
     }
 
-    bool has(std::uint32_t id) const {
-        return (words[static_cast<std::size_t>(id) / 64u] >> (id % 64u) & 1u) != 0u;
+    bool replaceRow(std::uint32_t rowId, const std::uint64_t* next) {
+        auto* dst = row(rowId);
+        if (std::memcmp(dst, next, words * sizeof(std::uint64_t)) == 0) {
+            return false;
+        }
+        std::memcpy(dst, next, words * sizeof(std::uint64_t));
+        return true;
     }
 
-    void intersect(const BlockSet& other) {
-        for (std::size_t i = 0; i < words.size(); ++i) words[i] &= other.words[i];
-    }
-
-    bool operator==(const BlockSet& other) const {
-        return words == other.words;
-    }
-
-    std::vector<std::uint32_t> ids() const {
-        std::vector<std::uint32_t> out;
-        for (std::size_t word = 0; word < words.size(); ++word) {
-            auto bits = words[word];
-            while (bits != 0) {
+    void extractIds(std::uint32_t rowId, std::vector<std::uint32_t>& out) const {
+        out.clear();
+        const auto* src = row(rowId);
+        for (std::size_t word = 0; word < words; ++word) {
+            auto bits = src[word];
+            while (bits != 0u) {
                 const auto bit = static_cast<std::uint32_t>(std::countr_zero(bits));
                 out.push_back(static_cast<std::uint32_t>(word * 64u) + bit);
                 bits &= bits - 1u;
             }
         }
-        return out;
+    }
+
+    std::uint32_t nearestCommon(std::uint32_t first, std::uint32_t second) const {
+        if (words == 0u) {
+            return InvalidControlFlowId;
+        }
+        std::vector<std::uint64_t> common(words);
+        const auto* firstRow = row(first);
+        const auto* secondRow = row(second);
+        for (std::size_t i = 0; i < words; ++i) {
+            common[i] = firstRow[i] & secondRow[i];
+        }
+        for (std::size_t word = 0; word < words; ++word) {
+            auto bits = common[word];
+            while (bits != 0u) {
+                const auto bit = static_cast<std::uint32_t>(std::countr_zero(bits));
+                const auto candidate = static_cast<std::uint32_t>(word * 64u) + bit;
+                const auto* candidateRow = row(candidate);
+                bool containsAll = true;
+                for (std::size_t k = 0; k < words; ++k) {
+                    if ((common[k] & ~candidateRow[k]) != 0u) {
+                        containsAll = false;
+                        break;
+                    }
+                }
+                if (containsAll) {
+                    return candidate;
+                }
+                bits &= bits - 1u;
+            }
+        }
+        return InvalidControlFlowId;
     }
 };
-
-bool replaceSet(BlockSet& destination, BlockSet&& next) {
-    if (next == destination) return false;
-    destination = std::move(next);
-    return true;
-}
-
-std::vector<std::vector<std::uint32_t>> analysisVectors(const std::vector<BlockSet>& sets) {
-    std::vector<std::vector<std::uint32_t>> vectors(sets.size());
-    for (std::size_t i = 0; i < sets.size(); ++i) vectors[i] = sets[i].ids();
-    return vectors;
-}
 
 void intersectAnalysisSet(std::vector<std::uint32_t>& values, const std::vector<std::uint32_t>& other) {
     if (!inPlaceIntersections()) {
@@ -278,7 +327,7 @@ bool replaceTerminatorTarget(Terminator& terminator, std::uint32_t oldValue, std
     return changed;
 }
 
-std::vector<std::uint32_t> applyBlockOrder(ControlFlowGraph& graph, std::vector<BasicBlock> blocks) {
+std::vector<std::uint32_t> applyBlockOrder(ControlFlowGraph& graph, std::vector<BasicBlock> blocks, bool remapDominance = false) {
     std::vector<std::uint32_t> idMap(blocks.size(), InvalidControlFlowId);
     for (std::uint32_t i = 0; i < blocks.size(); ++i) {
         idMap[blocks[i].id] = i;
@@ -288,11 +337,13 @@ std::vector<std::uint32_t> applyBlockOrder(ControlFlowGraph& graph, std::vector<
     graph.entryBlock = remapId(graph.entryBlock, idMap);
     for (auto& block : graph.blocks) {
         block.id = remapId(block.id, idMap);
-        block.immediatePostDominator = remapId(block.immediatePostDominator, idMap);
+        if (remapDominance) {
+            block.immediatePostDominator = remapId(block.immediatePostDominator, idMap);
+            remapIds(block.dominators, idMap);
+            remapIds(block.postDominators, idMap);
+        }
         remapIds(block.predecessors, idMap);
         remapIds(block.successors, idMap);
-        remapIds(block.dominators, idMap);
-        remapIds(block.postDominators, idMap);
         block.terminator.trueBlock = remapId(block.terminator.trueBlock, idMap);
         block.terminator.falseBlock = remapId(block.terminator.falseBlock, idMap);
         block.terminator.mergeBlock = remapId(block.terminator.mergeBlock, idMap);
@@ -503,7 +554,8 @@ bool reachesWithinIteration(const ControlFlowGraph& graph, const NaturalLoop& lo
 }
 
 std::uint32_t joinWithinIteration(const ControlFlowGraph& graph, const NaturalLoop& loop, std::uint32_t trueTarget, std::uint32_t falseTarget, std::uint32_t globalMerge) {
-    std::vector<bool> reached(graph.blocks.size(), false);
+    const auto count = static_cast<std::uint32_t>(graph.blocks.size());
+    std::vector<std::uint8_t> reached(count, 0u);
     std::vector<std::uint32_t> pending = {trueTarget, falseTarget};
     while (!pending.empty()) {
         const auto blockId = pending.back();
@@ -511,17 +563,17 @@ std::uint32_t joinWithinIteration(const ControlFlowGraph& graph, const NaturalLo
         if (blockId == globalMerge || reached[blockId] || !isInsideLoopConstruct(graph, loop, blockId)) {
             continue;
         }
-        reached[blockId] = true;
+        reached[blockId] = 1u;
         const auto& successors = graph.FindBlock(blockId).successors;
         pending.insert(pending.end(), successors.begin(), successors.end());
     }
-    std::vector<bool> joins(graph.blocks.size(), false);
+    std::vector<std::uint8_t> joins(count, 0u);
     std::vector<std::uint32_t> joining = {globalMerge};
-    joins[globalMerge] = true;
+    joins[globalMerge] = 1u;
     for (std::size_t index = 0; index < joining.size(); ++index) {
         for (const auto predecessor : graph.FindBlock(joining[index]).predecessors) {
             if (reached[predecessor] && !joins[predecessor]) {
-                joins[predecessor] = true;
+                joins[predecessor] = 1u;
                 joining.push_back(predecessor);
             }
         }
@@ -530,41 +582,50 @@ std::uint32_t joinWithinIteration(const ControlFlowGraph& graph, const NaturalLo
     if (!joins[trueTarget] || !joins[falseTarget]) {
         return globalMerge;
     }
-    const auto count = static_cast<std::uint32_t>(graph.blocks.size());
-    std::vector<std::vector<std::uint32_t>> postDominators(count);
     const auto order = analysisOrder(graph, true);
     if (inPlaceIntersections()) {
-        const auto universe = BlockSet::fromIds(count, joining);
-        std::vector<BlockSet> sets(count, BlockSet::none(count));
-        for (const auto blockId : joining) sets[blockId] = blockId == globalMerge ? BlockSet::only(count, globalMerge) : universe;
-        for (bool changed = true; changed;) {
-            changed = false;
-            for (const auto blockId : order) {
-                if (!joins[blockId] || blockId == globalMerge) continue;
-                auto next = universe;
-                for (const auto successor : graph.FindBlock(blockId).successors) {
-                    if (joins[successor]) next.intersect(sets[successor]);
-                }
-                next.add(blockId);
-                changed = replaceSet(sets[blockId], std::move(next)) || changed;
+        FlatBitsets sets(count);
+        std::vector<std::uint64_t> universe(sets.words, 0u);
+        for (const auto blockId : joining) {
+            FlatBitsets::addBit(universe.data(), blockId);
+        }
+        for (const auto blockId : joining) {
+            if (blockId == globalMerge) {
+                sets.setOnly(blockId, globalMerge);
+            } else {
+                sets.copyRowFrom(blockId, universe.data());
             }
         }
-        postDominators = analysisVectors(sets);
-    } else {
-        for (const auto blockId : joining) postDominators[blockId] = blockId == globalMerge ? std::vector<std::uint32_t>{globalMerge} : joining;
+        std::vector<std::uint64_t> next(sets.words);
         for (bool changed = true; changed;) {
             changed = false;
             for (const auto blockId : order) {
                 if (!joins[blockId] || blockId == globalMerge) continue;
-                auto next = joining;
+                std::memcpy(next.data(), universe.data(), sets.words * sizeof(std::uint64_t));
                 for (const auto successor : graph.FindBlock(blockId).successors) {
-                    if (joins[successor]) next = intersectSorted(next, postDominators[successor]);
+                    if (joins[successor]) sets.intersectSlice(next.data(), sets.row(successor));
                 }
-                addSortedUnique(next, blockId);
-                if (next != postDominators[blockId]) {
-                    postDominators[blockId] = std::move(next);
-                    changed = true;
-                }
+                FlatBitsets::addBit(next.data(), blockId);
+                changed = sets.replaceRow(blockId, next.data()) || changed;
+            }
+        }
+        const auto merge = sets.nearestCommon(trueTarget, falseTarget);
+        return merge == InvalidControlFlowId ? globalMerge : merge;
+    }
+    std::vector<std::vector<std::uint32_t>> postDominators(count);
+    for (const auto blockId : joining) postDominators[blockId] = blockId == globalMerge ? std::vector<std::uint32_t>{globalMerge} : joining;
+    for (bool changed = true; changed;) {
+        changed = false;
+        for (const auto blockId : order) {
+            if (!joins[blockId] || blockId == globalMerge) continue;
+            auto next = joining;
+            for (const auto successor : graph.FindBlock(blockId).successors) {
+                if (joins[successor]) next = intersectSorted(next, postDominators[successor]);
+            }
+            addSortedUnique(next, blockId);
+            if (next != postDominators[blockId]) {
+                postDominators[blockId] = std::move(next);
+                changed = true;
             }
         }
     }
@@ -577,7 +638,9 @@ std::uint32_t joinWithinIteration(const ControlFlowGraph& graph, const NaturalLo
 
 std::vector<std::uint32_t> linearTail(const ControlFlowGraph& graph, std::uint32_t start) {
     std::vector<std::uint32_t> tail;
-    for (auto blockId = start; !contains(tail, blockId);) {
+    std::vector<std::uint8_t> seen(graph.blocks.size(), 0u);
+    for (auto blockId = start; !seen[blockId];) {
+        seen[blockId] = 1u;
         tail.push_back(blockId);
         const auto& block = graph.FindBlock(blockId);
         if (block.successors.size() != 1u) {
@@ -589,25 +652,32 @@ std::vector<std::uint32_t> linearTail(const ControlFlowGraph& graph, std::uint32
 }
 
 std::uint32_t mergeBesideReturns(const ControlFlowGraph& graph, const BasicBlock& header) {
-    const auto reach = [&](std::uint32_t start) {
+    const auto count = static_cast<std::uint32_t>(graph.blocks.size());
+    std::vector<std::uint8_t> trueVisited(count, 0u);
+    std::vector<std::uint8_t> falseVisited(count, 0u);
+    const auto reach = [&](std::uint32_t start, std::vector<std::uint8_t>& visited, const std::vector<std::uint8_t>* checkOverlap, bool& disjoint) {
         std::vector<std::uint32_t> reached;
         std::vector<std::uint32_t> pending = {start};
         while (!pending.empty()) {
             const auto blockId = pending.back();
             pending.pop_back();
-            if (blockId == header.id || contains(reached, blockId)) {
+            if (blockId == header.id || visited[blockId]) {
                 continue;
+            }
+            visited[blockId] = 1u;
+            if (checkOverlap != nullptr && (*checkOverlap)[blockId]) {
+                disjoint = false;
             }
             reached.push_back(blockId);
             const auto& successors = graph.FindBlock(blockId).successors;
             pending.insert(pending.end(), successors.begin(), successors.end());
         }
-        sortUnique(reached);
         return reached;
     };
-    const auto trueReach = reach(header.terminator.trueBlock);
-    const auto falseReach = reach(header.terminator.falseBlock);
-    if (intersectSorted(trueReach, falseReach).empty()) {
+    bool reachesDisjoint = true;
+    const auto trueReach = reach(header.terminator.trueBlock, trueVisited, nullptr, reachesDisjoint);
+    const auto falseReach = reach(header.terminator.falseBlock, falseVisited, &trueVisited, reachesDisjoint);
+    if (reachesDisjoint) {
         const auto returnsWithin = [&](const std::vector<std::uint32_t>& reached) {
             return std::all_of(reached.begin(), reached.end(), [&](std::uint32_t blockId) { return graph.Dominates(header.id, blockId); });
         };
@@ -618,7 +688,6 @@ std::uint32_t mergeBesideReturns(const ControlFlowGraph& graph, const BasicBlock
             return header.terminator.trueBlock;
         }
     }
-    const auto count = static_cast<std::uint32_t>(graph.blocks.size());
     enum class Returning : std::uint8_t { Unknown, Visiting, No, Yes };
     std::vector<Returning> returning(count, Returning::Unknown);
     const auto returns = [&](std::uint32_t start) {
@@ -641,43 +710,56 @@ std::uint32_t mergeBesideReturns(const ControlFlowGraph& graph, const BasicBlock
         }
         return returning[start] == Returning::Yes;
     };
-    std::vector<std::vector<std::uint32_t>> kept(count);
-    for (const auto& block : graph.blocks) {
+    std::vector<std::uint32_t> keptOffsets(count + 1u, 0u);
+    std::vector<std::uint32_t> keptEdges;
+    for (std::uint32_t id = 0; id < count; ++id) {
+        const auto& block = graph.blocks[id];
         for (const auto successor : block.successors) {
-            if (!returns(successor)) kept[block.id].push_back(successor);
-        }
-    }
-    const auto order = analysisOrder(graph, true);
-    std::vector<std::vector<std::uint32_t>> postDominators;
-    if (inPlaceIntersections()) {
-        std::vector<BlockSet> sets(count, BlockSet::all(count));
-        for (const auto& block : graph.blocks) {
-            if (kept[block.id].empty()) sets[block.id] = BlockSet::only(count, block.id);
-        }
-        for (bool changed = true; changed;) {
-            changed = false;
-            for (const auto blockId : order) {
-                const auto& block = graph.blocks[blockId];
-                if (kept[block.id].empty()) continue;
-                auto next = sets[kept[block.id].front()];
-                for (std::size_t i = 1; i < kept[block.id].size(); ++i) next.intersect(sets[kept[block.id][i]]);
-                next.add(block.id);
-                changed = replaceSet(sets[block.id], std::move(next)) || changed;
+            if (!returns(successor)) {
+                keptEdges.push_back(successor);
             }
         }
-        postDominators = analysisVectors(sets);
+        keptOffsets[id + 1u] = static_cast<std::uint32_t>(keptEdges.size());
+    }
+    const auto order = analysisOrder(graph, true);
+    std::uint32_t mergeBlock = InvalidControlFlowId;
+    if (inPlaceIntersections()) {
+        FlatBitsets sets(count, ~std::uint64_t{0});
+        for (std::uint32_t id = 0; id < count; ++id) {
+            if (keptOffsets[id] == keptOffsets[id + 1u]) {
+                sets.setOnly(id, id);
+            }
+        }
+        std::vector<std::uint64_t> next(sets.words);
+        for (bool changed = true; changed;) {
+            changed = false;
+            for (const auto blockId : order) {
+                const auto begin = keptOffsets[blockId];
+                const auto end = keptOffsets[blockId + 1u];
+                if (begin == end) continue;
+                std::memcpy(next.data(), sets.row(keptEdges[begin]), sets.words * sizeof(std::uint64_t));
+                for (auto pos = begin + 1u; pos < end; ++pos) {
+                    sets.intersectSlice(next.data(), sets.row(keptEdges[pos]));
+                }
+                FlatBitsets::addBit(next.data(), blockId);
+                changed = sets.replaceRow(blockId, next.data()) || changed;
+            }
+        }
+        mergeBlock = sets.nearestCommon(header.terminator.trueBlock, header.terminator.falseBlock);
     } else {
-        postDominators.assign(count, allBlockIds(count));
+        std::vector<std::vector<std::uint32_t>> postDominators(count, allBlockIds(count));
         for (const auto& block : graph.blocks) {
-            if (kept[block.id].empty()) postDominators[block.id] = {block.id};
+            if (keptOffsets[block.id] == keptOffsets[block.id + 1u]) postDominators[block.id] = {block.id};
         }
         for (bool changed = true; changed;) {
             changed = false;
             for (const auto blockId : order) {
                 const auto& block = graph.blocks[blockId];
-                if (kept[block.id].empty()) continue;
-                auto next = postDominators[kept[block.id].front()];
-                for (std::size_t i = 1; i < kept[block.id].size(); ++i) intersectAnalysisSet(next, postDominators[kept[block.id][i]]);
+                const auto begin = keptOffsets[block.id];
+                const auto end = keptOffsets[block.id + 1u];
+                if (begin == end) continue;
+                auto next = postDominators[keptEdges[begin]];
+                for (auto pos = begin + 1u; pos < end; ++pos) intersectAnalysisSet(next, postDominators[keptEdges[pos]]);
                 addSortedUnique(next, block.id);
                 if (next != postDominators[block.id]) {
                     replaceAnalysisSet(postDominators[block.id], std::move(next));
@@ -685,51 +767,69 @@ std::uint32_t mergeBesideReturns(const ControlFlowGraph& graph, const BasicBlock
                 }
             }
         }
+        const auto common = intersectSorted(postDominators[header.terminator.trueBlock], postDominators[header.terminator.falseBlock]);
+        const auto merge = std::find_if(common.begin(), common.end(), [&](std::uint32_t candidate) {
+            return std::all_of(common.begin(), common.end(), [&](std::uint32_t other) { return contains(postDominators[candidate], other); });
+        });
+        if (merge != common.end()) {
+            mergeBlock = *merge;
+        }
     }
-    const auto common = intersectSorted(postDominators[header.terminator.trueBlock], postDominators[header.terminator.falseBlock]);
-    const auto merge = std::find_if(common.begin(), common.end(), [&](std::uint32_t candidate) {
-        return std::all_of(common.begin(), common.end(), [&](std::uint32_t other) { return contains(postDominators[candidate], other); });
-    });
-    if (merge == common.end() || *merge == header.id) {
+    if (mergeBlock == InvalidControlFlowId || mergeBlock == header.id) {
         return InvalidControlFlowId;
     }
     const auto inConstruct = [&](std::uint32_t blockId) {
-        return blockId != *merge && graph.Dominates(header.id, blockId) && !graph.Dominates(*merge, blockId);
+        return blockId != mergeBlock && graph.Dominates(header.id, blockId) && !graph.Dominates(mergeBlock, blockId);
     };
     for (const auto& block : graph.blocks) {
         if (block.id == header.id || !inConstruct(block.id)) {
             continue;
         }
         for (const auto successor : block.successors) {
-            if (successor != *merge && !inConstruct(successor)) {
+            if (successor != mergeBlock && !inConstruct(successor)) {
                 return InvalidControlFlowId;
             }
         }
     }
-    if (canReachBefore(graph, *merge, header.id, InvalidControlFlowId)) {
-        return InvalidControlFlowId;
+    std::vector<std::uint8_t> reachedFromMerge(count, 0u);
+    std::vector<std::uint32_t> reachPending = {mergeBlock};
+    while (!reachPending.empty()) {
+        const auto blockId = reachPending.back();
+        reachPending.pop_back();
+        if (reachedFromMerge[blockId]) {
+            continue;
+        }
+        reachedFromMerge[blockId] = 1u;
+        if (blockId == header.id) {
+            return InvalidControlFlowId;
+        }
+        for (const auto successor : graph.FindBlock(blockId).successors) {
+            if (!reachedFromMerge[successor]) {
+                reachPending.push_back(successor);
+            }
+        }
     }
     for (const auto& block : graph.blocks) {
-        if (block.id != header.id && inConstruct(block.id) && canReachBefore(graph, *merge, block.id, header.id)) {
+        if (block.id != header.id && reachedFromMerge[block.id] && inConstruct(block.id)) {
             return InvalidControlFlowId;
         }
     }
-    return *merge;
+    return mergeBlock;
 }
 
 std::uint32_t iterationSelectionMerge(const ControlFlowGraph& graph, const NaturalLoop& loop, const BasicBlock& header, std::uint32_t join) {
     const auto count = static_cast<std::uint32_t>(graph.blocks.size());
     static const bool reuse = std::getenv("APS5_NO_PERF_ITERATION_SELECTION") == nullptr;
     const auto escapes = [&](std::uint32_t blockId) { return blockId == loop.continueBlock || blockId == loop.mergeBlock; };
-    std::vector<bool> joins(count, false);
+    std::vector<std::uint8_t> joins(count, 0u);
     std::vector<std::uint32_t> pending = {join};
-    joins[join] = true;
+    joins[join] = 1u;
     while (!pending.empty()) {
         const auto blockId = pending.back();
         pending.pop_back();
         for (const auto predecessor : graph.FindBlock(blockId).predecessors) {
             if (!joins[predecessor] && !escapes(predecessor)) {
-                joins[predecessor] = true;
+                joins[predecessor] = 1u;
                 pending.push_back(predecessor);
             }
         }
@@ -740,34 +840,37 @@ std::uint32_t iterationSelectionMerge(const ControlFlowGraph& graph, const Natur
         return InvalidControlFlowId;
     }
     const auto order = analysisOrder(graph, true);
-    std::vector<std::vector<std::uint32_t>> postDominators;
+    std::uint32_t mergeBlock = InvalidControlFlowId;
     if (reuse && inPlaceIntersections()) {
-        std::vector<BlockSet> sets(count, BlockSet::all(count));
-        sets[join] = BlockSet::only(count, join);
+        FlatBitsets sets(count, ~std::uint64_t{0});
+        sets.setOnly(join, join);
+        std::vector<std::uint64_t> next(sets.words);
         for (bool changed = true; changed;) {
             changed = false;
             for (const auto blockId : order) {
                 const auto& block = graph.blocks[blockId];
                 if (!joins[block.id] || block.id == join) continue;
                 bool seeded = false;
-                auto next = BlockSet::none(count);
                 for (const auto successor : block.successors) {
                     if (!joins[successor]) continue;
                     if (!seeded) {
-                        next = sets[successor];
+                        std::memcpy(next.data(), sets.row(successor), sets.words * sizeof(std::uint64_t));
                         seeded = true;
                     } else {
-                        next.intersect(sets[successor]);
+                        sets.intersectSlice(next.data(), sets.row(successor));
                     }
                 }
-                if (!seeded) next = BlockSet::all(count);
-                next.add(block.id);
-                changed = replaceSet(sets[block.id], std::move(next)) || changed;
+                if (!seeded) {
+                    std::memset(next.data(), 0xff, sets.words * sizeof(std::uint64_t));
+                    if (sets.words > 0u) next[sets.words - 1u] &= sets.tailMask;
+                }
+                FlatBitsets::addBit(next.data(), block.id);
+                changed = sets.replaceRow(block.id, next.data()) || changed;
             }
         }
-        postDominators = analysisVectors(sets);
+        mergeBlock = sets.nearestCommon(trueTarget, falseTarget);
     } else {
-        postDominators.assign(count, allBlockIds(count));
+        std::vector<std::vector<std::uint32_t>> postDominators(count, allBlockIds(count));
         postDominators[join] = {join};
         for (bool changed = true; changed;) {
             changed = false;
@@ -801,20 +904,22 @@ std::uint32_t iterationSelectionMerge(const ControlFlowGraph& graph, const Natur
                 }
             }
         }
+        const auto common = intersectSorted(postDominators[trueTarget], postDominators[falseTarget]);
+        const auto merge = std::find_if(common.begin(), common.end(), [&](std::uint32_t candidate) {
+            return std::all_of(common.begin(), common.end(), [&](std::uint32_t other) { return contains(postDominators[candidate], other); });
+        });
+        if (merge != common.end()) {
+            mergeBlock = *merge;
+        }
     }
-    const auto common = intersectSorted(postDominators[trueTarget], postDominators[falseTarget]);
-    const auto merge = std::find_if(common.begin(), common.end(), [&](std::uint32_t candidate) {
-        return std::all_of(common.begin(), common.end(), [&](std::uint32_t other) { return contains(postDominators[candidate], other); });
-    });
-    if (merge == common.end() || *merge == join || *merge == header.id || !graph.Dominates(header.id, *merge) || !isInsideLoopConstruct(graph, loop, *merge)) {
+    if (mergeBlock == InvalidControlFlowId || mergeBlock == join || mergeBlock == header.id || !graph.Dominates(header.id, mergeBlock) || !isInsideLoopConstruct(graph, loop, mergeBlock)) {
         return InvalidControlFlowId;
     }
-    return *merge;
+    return mergeBlock;
 }
 
-std::uint32_t findSelectionMerge(const ControlFlowGraph& graph, const BasicBlock& block, bool routeLeavingExits = false, bool routeSharedExits = false) {
+std::uint32_t findSelectionMergeWithLoop(const ControlFlowGraph& graph, const BasicBlock& block, const NaturalLoop* loop, bool routeLeavingExits, bool routeSharedExits) {
     const auto globalMerge = graph.FindNearestCommonPostDominator(block.terminator.trueBlock, block.terminator.falseBlock);
-    const auto* loop = findInnermostContainingLoop(graph, block.id);
     const auto trueTarget = block.terminator.trueBlock;
     const auto falseTarget = block.terminator.falseBlock;
     if (loop == nullptr) {
@@ -884,11 +989,14 @@ std::uint32_t findSelectionMerge(const ControlFlowGraph& graph, const BasicBlock
     return globalMerge;
 }
 
-bool isInnermostLoopControlConditional(const ControlFlowGraph& graph, const BasicBlock& block) {
+std::uint32_t findSelectionMerge(const ControlFlowGraph& graph, const BasicBlock& block, bool routeLeavingExits = false, bool routeSharedExits = false) {
+    return findSelectionMergeWithLoop(graph, block, findInnermostContainingLoop(graph, block.id), routeLeavingExits, routeSharedExits);
+}
+
+bool isInnermostLoopControlConditionalWithLoop(const ControlFlowGraph& graph, const BasicBlock& block, const NaturalLoop* loop) {
     if (block.terminator.kind != TerminatorKind::ConditionalBranch) {
         return false;
     }
-    const auto* loop = findInnermostContainingLoop(graph, block.id);
     if (loop == nullptr || loop->mergeBlock == InvalidControlFlowId || loop->continueBlock == InvalidControlFlowId) {
         return false;
     }
@@ -911,11 +1019,10 @@ bool isInnermostLoopControlConditional(const ControlFlowGraph& graph, const Basi
     return (isControlTarget(trueTarget) && (isControlTarget(falseTarget) || isInsideLoopConstruct(graph, *loop, falseTarget))) || (isControlTarget(falseTarget) && isInsideLoopConstruct(graph, *loop, trueTarget));
 }
 
-std::uint32_t exitTailSelectionMerge(const ControlFlowGraph& graph, const BasicBlock& block, bool privateTail) {
+std::uint32_t exitTailSelectionMergeWithLoop(const ControlFlowGraph& graph, const BasicBlock& block, const NaturalLoop* loop, bool privateTail) {
     if (block.terminator.kind != TerminatorKind::ConditionalBranch) {
         return InvalidControlFlowId;
     }
-    const auto* loop = findInnermostContainingLoop(graph, block.id);
     if (loop == nullptr || loop->mergeBlock == InvalidControlFlowId || loop->continueBlock == InvalidControlFlowId || block.id == loop->continueBlock) {
         return InvalidControlFlowId;
     }
@@ -931,14 +1038,14 @@ std::uint32_t exitTailSelectionMerge(const ControlFlowGraph& graph, const BasicB
         return InvalidControlFlowId;
     }
     std::vector<std::uint32_t> pending{tail};
-    std::vector<std::uint32_t> seen;
+    std::vector<std::uint8_t> seen(graph.blocks.size(), 0u);
     while (!pending.empty()) {
         const auto blockId = pending.back();
         pending.pop_back();
-        if (contains(seen, blockId)) {
+        if (seen[blockId]) {
             continue;
         }
-        seen.push_back(blockId);
+        seen[blockId] = 1u;
         for (const auto successor : graph.FindBlock(blockId).successors) {
             if (successor == loop->mergeBlock) {
                 continue;
@@ -952,18 +1059,21 @@ std::uint32_t exitTailSelectionMerge(const ControlFlowGraph& graph, const BasicB
     return body;
 }
 
-bool isStructuredLoopExit(const ControlFlowGraph& graph, const BasicBlock& block, bool privateTail) {
-    if (!isInnermostLoopControlConditional(graph, block)) {
+bool isStructuredLoopExitWithLoop(const ControlFlowGraph& graph, const BasicBlock& block, const NaturalLoop* loop, bool privateTail) {
+    if (!isInnermostLoopControlConditionalWithLoop(graph, block, loop)) {
         return false;
     }
     if (!privateTail) {
         return true;
     }
-    const auto* loop = findInnermostContainingLoop(graph, block.id);
     const auto isControlTarget = [&](std::uint32_t target) {
         return target == loop->mergeBlock || target == loop->continueBlock || (block.id == loop->continueBlock && target == loop->headerBlock);
     };
-    return isControlTarget(block.terminator.trueBlock) || isControlTarget(block.terminator.falseBlock) || exitTailSelectionMerge(graph, block, true) != InvalidControlFlowId;
+    return isControlTarget(block.terminator.trueBlock) || isControlTarget(block.terminator.falseBlock) || exitTailSelectionMergeWithLoop(graph, block, loop, true) != InvalidControlFlowId;
+}
+
+bool isStructuredLoopExit(const ControlFlowGraph& graph, const BasicBlock& block, bool privateTail) {
+    return isStructuredLoopExitWithLoop(graph, block, findInnermostContainingLoop(graph, block.id), privateTail);
 }
 
 bool mergeLeavesContainingLoop(const ControlFlowGraph& graph, std::uint32_t header, std::uint32_t merge) {
@@ -1042,8 +1152,17 @@ bool constructsFollowDominance(const ControlFlowGraph& graph) {
 }
 
 bool splitOneReturnJoin(ControlFlowGraph& graph, bool relaxReturnJoins) {
+    const auto count = static_cast<std::uint32_t>(graph.blocks.size());
+    std::vector<const NaturalLoop*> innermostLoop(count, nullptr);
+    for (const auto& loop : graph.naturalLoops) {
+        for (const auto id : loop.blocks) {
+            if (id < count && (innermostLoop[id] == nullptr || loop.blocks.size() < innermostLoop[id]->blocks.size())) {
+                innermostLoop[id] = &loop;
+            }
+        }
+    }
     for (const auto& block : graph.blocks) {
-        if (block.terminator.kind != TerminatorKind::ConditionalBranch || findInnermostContainingLoop(graph, block.id) != nullptr || findSelectionMerge(graph, block) != InvalidControlFlowId) {
+        if (block.terminator.kind != TerminatorKind::ConditionalBranch || innermostLoop[block.id] != nullptr || findSelectionMergeWithLoop(graph, block, nullptr, false, false) != InvalidControlFlowId) {
             continue;
         }
         const auto returns = [&](std::uint32_t target) { return graph.Dominates(block.id, target) && hasLinearPathToTerminal(graph, target); };
@@ -1072,24 +1191,6 @@ bool splitOneLoopMerge(ControlFlowGraph& graph) {
         }
     }
     return false;
-}
-
-std::vector<std::uint32_t> selectionRegion(const ControlFlowGraph& graph, const BasicBlock& header, std::uint32_t merge) {
-    const auto count = static_cast<std::uint32_t>(graph.blocks.size());
-    auto region = BlockSet::none(count);
-    std::vector<std::uint32_t> pending = {header.terminator.trueBlock, header.terminator.falseBlock};
-    const auto* loop = findInnermostContainingLoop(graph, header.id);
-    while (!pending.empty()) {
-        const auto blockId = pending.back();
-        pending.pop_back();
-        if (blockId == merge || (blockId < count && region.has(blockId)) || (loop != nullptr && (blockId == loop->mergeBlock || blockId == loop->continueBlock))) {
-            continue;
-        }
-        const auto& block = graph.FindBlock(blockId);
-        region.add(blockId);
-        pending.insert(pending.end(), block.successors.begin(), block.successors.end());
-    }
-    return region.ids();
 }
 
 constexpr std::uint32_t CloneWordLimit = 1024u;
@@ -1122,17 +1223,21 @@ void redirectEdge(BasicBlock& block, std::uint32_t oldTarget, std::uint32_t newT
 }
 
 std::vector<std::uint32_t> reversePostOrder(const ControlFlowGraph& graph) {
+    const auto count = graph.blocks.size();
     std::vector<std::uint32_t> postOrder;
-    std::vector<bool> visited(graph.blocks.size(), false);
-    std::vector<std::pair<std::uint32_t, std::size_t>> stack = {{graph.entryBlock, 0u}};
-    visited[graph.entryBlock] = true;
+    postOrder.reserve(count);
+    std::vector<std::uint8_t> visited(count, 0u);
+    std::vector<std::pair<std::uint32_t, std::size_t>> stack;
+    stack.reserve(std::min<std::size_t>(count, 64u));
+    stack.emplace_back(graph.entryBlock, 0u);
+    visited[graph.entryBlock] = 1u;
     while (!stack.empty()) {
         auto& [blockId, next] = stack.back();
         const auto& successors = graph.FindBlock(blockId).successors;
         if (next < successors.size()) {
             const auto successor = successors[next++];
             if (!visited[successor]) {
-                visited[successor] = true;
+                visited[successor] = 1u;
                 stack.emplace_back(successor, 0u);
             }
             continue;
@@ -1140,33 +1245,18 @@ std::vector<std::uint32_t> reversePostOrder(const ControlFlowGraph& graph) {
         postOrder.push_back(blockId);
         stack.pop_back();
     }
-    return {postOrder.rbegin(), postOrder.rend()};
+    std::reverse(postOrder.begin(), postOrder.end());
+    return postOrder;
 }
 
 using Edge = std::pair<std::uint32_t, std::uint32_t>;
 
-std::vector<Edge> externalEntryEdges(const ControlFlowGraph& graph, std::uint32_t header, const std::vector<std::uint32_t>& region) {
-    std::vector<Edge> edges;
-    const auto count = static_cast<std::uint32_t>(graph.blocks.size());
-    const auto inRegion = BlockSet::fromIds(count, region);
-    for (const auto member : region) {
-        for (const auto predecessor : graph.FindBlock(member).predecessors) {
-            if (predecessor == header || (predecessor < count && inRegion.has(predecessor))) {
-                continue;
-            }
-            if (graph.Dominates(member, predecessor)) {
-                throw std::runtime_error("selection header block " + std::to_string(header) + " region block " + std::to_string(member) + " is entered by a back edge from block " + std::to_string(predecessor));
-            }
-            edges.emplace_back(predecessor, member);
-        }
-    }
-    return edges;
-}
-
-std::vector<std::uint32_t> reachableWithin(const ControlFlowGraph& graph, const std::vector<Edge>& entryEdges, const std::vector<std::uint32_t>& region) {
+std::vector<std::uint32_t> reachableWithin(const ControlFlowGraph& graph, const std::vector<Edge>& entryEdges, const std::vector<std::uint8_t>& inRegionMark, std::uint32_t regionStamp) {
+    const auto count = graph.blocks.size();
     std::vector<std::uint32_t> reached;
-    std::vector<bool> isReached(graph.blocks.size(), false);
+    std::vector<std::uint8_t> isReached(count, 0u);
     std::vector<std::uint32_t> pending;
+    pending.reserve(entryEdges.size());
     for (const auto& edge : entryEdges) {
         pending.push_back(edge.second);
     }
@@ -1176,10 +1266,10 @@ std::vector<std::uint32_t> reachableWithin(const ControlFlowGraph& graph, const 
         if (isReached[blockId]) {
             continue;
         }
-        isReached[blockId] = true;
+        isReached[blockId] = 1u;
         reached.push_back(blockId);
         for (const auto successor : graph.FindBlock(blockId).successors) {
-            if (containsSorted(region, successor)) {
+            if (successor < count && inRegionMark[successor] == regionStamp) {
                 pending.push_back(successor);
             }
         }
@@ -1212,8 +1302,13 @@ std::string cloneCostRefusal(const SplitBudget& budget, std::uint32_t words) {
 }
 
 std::string cloneRefusal(const ControlFlowGraph& graph, std::uint32_t header, const std::vector<std::uint32_t>& blocks) {
+    const auto count = graph.blocks.size();
+    std::vector<std::uint8_t> inBlocks(count, 0u);
     for (const auto blockId : blocks) {
         const auto& block = graph.FindBlock(blockId);
+        if (blockId < count) {
+            inBlocks[blockId] = 1u;
+        }
         if (graph.Dominates(blockId, header)) {
             return "the region wraps around to dominating block " + std::to_string(blockId);
         }
@@ -1222,13 +1317,13 @@ std::string cloneRefusal(const ControlFlowGraph& graph, std::uint32_t header, co
         }
     }
     for (const auto& loop : graph.naturalLoops) {
-        const bool headerCloned = contains(blocks, loop.headerBlock);
+        const bool headerCloned = loop.headerBlock < count && inBlocks[loop.headerBlock] != 0u;
         for (const auto member : loop.blocks) {
-            if (headerCloned && !contains(blocks, member)) {
+            if (headerCloned && (member >= count || inBlocks[member] == 0u)) {
                 return "loop " + std::to_string(loop.headerBlock) + " would be cloned without its body block " + std::to_string(member);
             }
         }
-        if (!headerCloned && contains(blocks, loop.continueBlock)) {
+        if (!headerCloned && loop.continueBlock < count && inBlocks[loop.continueBlock] != 0u) {
             return "the continue block " + std::to_string(loop.continueBlock) + " of loop " + std::to_string(loop.headerBlock) + " would be cloned without its header";
         }
     }
@@ -1236,21 +1331,44 @@ std::string cloneRefusal(const ControlFlowGraph& graph, std::uint32_t header, co
 }
 
 void cloneBlocks(ControlFlowGraph& graph, const std::vector<std::uint32_t>& blocks, const std::vector<Edge>& entryEdges) {
-    std::map<std::uint32_t, std::uint32_t> cloneOf;
+    const auto origCount = static_cast<std::uint32_t>(graph.blocks.size());
+    std::vector<std::uint32_t> cloneOf(origCount, InvalidControlFlowId);
+    std::uint32_t nextCloneId = origCount;
     for (const auto blockId : blocks) {
-        cloneOf.emplace(blockId, static_cast<std::uint32_t>(graph.blocks.size() + cloneOf.size()));
+        if (blockId < origCount && cloneOf[blockId] == InvalidControlFlowId) {
+            cloneOf[blockId] = nextCloneId++;
+        }
     }
+    const auto remapTarget = [&](std::uint32_t target) {
+        return target < origCount && cloneOf[target] != InvalidControlFlowId ? cloneOf[target] : target;
+    };
     std::vector<BasicBlock> clones;
     clones.reserve(blocks.size());
     for (const auto blockId : blocks) {
         BasicBlock copy = graph.FindBlock(blockId);
-        copy.id = cloneOf.at(blockId);
+        copy.id = cloneOf[blockId];
         copy.predecessors.clear();
         copy.dominators.clear();
         copy.postDominators.clear();
         copy.immediatePostDominator = InvalidControlFlowId;
-        for (const auto& [original, clone] : cloneOf) {
-            redirectEdge(copy, original, clone);
+        bool succChanged = false;
+        for (auto& successor : copy.successors) {
+            const auto mapped = remapTarget(successor);
+            if (mapped != successor) {
+                successor = mapped;
+                succChanged = true;
+            }
+        }
+        if (succChanged) {
+            sortUnique(copy.successors);
+        }
+        copy.terminator.trueBlock = remapTarget(copy.terminator.trueBlock);
+        copy.terminator.falseBlock = remapTarget(copy.terminator.falseBlock);
+        for (auto& target : copy.terminator.indirectTargets) {
+            target = remapTarget(target);
+        }
+        for (auto& target : copy.terminator.indirectSelectorTargets) {
+            target = remapTarget(target);
         }
         clones.push_back(std::move(copy));
     }
@@ -1258,23 +1376,29 @@ void cloneBlocks(ControlFlowGraph& graph, const std::vector<std::uint32_t>& bloc
         graph.blocks.push_back(std::move(clone));
     }
     for (const auto& [predecessor, entry] : entryEdges) {
-        redirectEdge(graph.FindBlock(predecessor), entry, cloneOf.at(entry));
+        redirectEdge(graph.FindBlock(predecessor), entry, cloneOf[entry]);
     }
     rebuildPredecessors(graph);
 
-    const auto firstClone = static_cast<std::uint32_t>(graph.blocks.size() - blocks.size());
-    std::vector<BasicBlock> ordered;
-    ordered.reserve(graph.blocks.size());
+    const auto firstClone = origCount;
+    const auto rpo = reversePostOrder(graph);
+    std::vector<std::uint32_t> order;
+    order.reserve(graph.blocks.size());
     for (std::uint32_t blockId = 0; blockId < firstClone; ++blockId) {
-        ordered.push_back(graph.blocks[blockId]);
+        order.push_back(blockId);
     }
-    for (const auto blockId : reversePostOrder(graph)) {
+    for (const auto blockId : rpo) {
         if (blockId >= firstClone) {
-            ordered.push_back(graph.blocks[blockId]);
+            order.push_back(blockId);
         }
     }
-    if (ordered.size() != graph.blocks.size()) {
+    if (order.size() != graph.blocks.size()) {
         throw std::runtime_error("a cloned control flow block is unreachable");
+    }
+    std::vector<BasicBlock> ordered;
+    ordered.reserve(order.size());
+    for (const auto blockId : order) {
+        ordered.push_back(std::move(graph.blocks[blockId]));
     }
     applyBlockOrder(graph, std::move(ordered));
 }
@@ -1390,16 +1514,23 @@ std::uint32_t appendJunction(ControlFlowGraph& graph, const std::vector<std::uin
 }
 
 std::optional<ControlFlowGraph> routeThroughJunction(const ControlFlowGraph& graph, std::uint32_t header, std::uint32_t merge, const std::vector<std::uint32_t>& region, const std::vector<std::uint32_t>& entered, const std::vector<Edge>& entryEdges, SplitBudget& budget, const std::function<void(ControlFlowGraph&)>& recompute, std::string& refusal) {
+    const auto count = graph.blocks.size();
+    std::vector<std::uint8_t> inEntered(count, 0u);
+    for (const auto id : entered) {
+        if (id < count) {
+            inEntered[id] = 1u;
+        }
+    }
     std::vector<Edge> routed = entryEdges;
     std::vector<std::uint32_t> sources = {header};
     for (const auto member : region) {
-        if (!contains(entered, member)) {
+        if (member >= count || !inEntered[member]) {
             sources.push_back(member);
         }
     }
     for (const auto source : sources) {
         for (const auto successor : graph.FindBlock(source).successors) {
-            if (successor == merge || contains(entered, successor)) {
+            if (successor == merge || (successor < count && inEntered[successor])) {
                 routed.emplace_back(source, successor);
             }
         }
@@ -1410,9 +1541,10 @@ std::optional<ControlFlowGraph> routeThroughJunction(const ControlFlowGraph& gra
     }
 
     const auto order = reversePostOrder(graph);
-    const auto orderOf = [&](std::uint32_t blockId) {
-        return std::distance(order.begin(), std::find(order.begin(), order.end(), blockId));
-    };
+    std::vector<std::uint32_t> rpoRank(count, InvalidControlFlowId);
+    for (std::uint32_t i = 0; i < order.size(); ++i) {
+        rpoRank[order[i]] = i;
+    }
     std::vector<std::uint32_t> targets;
     bool reachesMerge = false;
     for (const auto& edge : routed) {
@@ -1422,7 +1554,7 @@ std::optional<ControlFlowGraph> routeThroughJunction(const ControlFlowGraph& gra
             addUnique(targets, edge.second);
         }
     }
-    std::sort(targets.begin(), targets.end(), [&](std::uint32_t lhs, std::uint32_t rhs) { return orderOf(lhs) < orderOf(rhs); });
+    std::sort(targets.begin(), targets.end(), [&](std::uint32_t lhs, std::uint32_t rhs) { return rpoRank[lhs] < rpoRank[rhs]; });
     if (reachesMerge) {
         targets.push_back(merge);
     }
@@ -1503,7 +1635,7 @@ std::optional<ControlFlowGraph> routeLoopExits(const ControlFlowGraph& graph, co
     for (const auto member : loop.blocks) {
         const auto& block = graph.FindBlock(member);
         for (const auto successor : block.successors) {
-            if (contains(loop.blocks, successor)) {
+            if (containsSorted(loop.blocks, successor)) {
                 continue;
             }
             if (block.terminator.kind != TerminatorKind::Branch && block.terminator.kind != TerminatorKind::ConditionalBranch) {
@@ -1515,14 +1647,15 @@ std::optional<ControlFlowGraph> routeLoopExits(const ControlFlowGraph& graph, co
     }
 
     const auto order = reversePostOrder(graph);
-    const auto orderOf = [&](std::uint32_t blockId) {
-        return std::distance(order.begin(), std::find(order.begin(), order.end(), blockId));
-    };
+    std::vector<std::uint32_t> rpoRank(graph.blocks.size(), InvalidControlFlowId);
+    for (std::uint32_t i = 0; i < order.size(); ++i) {
+        rpoRank[order[i]] = i;
+    }
     std::vector<std::uint32_t> targets;
     for (const auto& edge : exits) {
         addUnique(targets, edge.second);
     }
-    std::sort(targets.begin(), targets.end(), [&](std::uint32_t lhs, std::uint32_t rhs) { return orderOf(lhs) < orderOf(rhs); });
+    std::sort(targets.begin(), targets.end(), [&](std::uint32_t lhs, std::uint32_t rhs) { return rpoRank[lhs] < rpoRank[rhs]; });
     const auto latchExit = std::find_if(exits.begin(), exits.end(), [&](const Edge& edge) { return edge.first == loop.latchBlock; });
     const auto fallback = latchExit != exits.end() ? latchExit->second : targets.back();
     targets.erase(std::find(targets.begin(), targets.end(), fallback));
@@ -1538,7 +1671,7 @@ std::optional<ControlFlowGraph> routeLoopExits(const ControlFlowGraph& graph, co
         entry = appendAssignmentBlock(candidate, loop.headerBlock, entry, firstVariable + index, 0);
     }
     for (const auto predecessor : graph.FindBlock(loop.headerBlock).predecessors) {
-        if (!contains(loop.blocks, predecessor)) {
+        if (!containsSorted(loop.blocks, predecessor)) {
             redirectEdge(candidate.FindBlock(predecessor), loop.headerBlock, entry);
         }
     }
@@ -1569,12 +1702,11 @@ std::optional<ControlFlowGraph> routeLoopExits(const ControlFlowGraph& graph, co
     return candidate;
 }
 
-bool structurizeEnteredRegion(ControlFlowGraph& graph, std::uint32_t header, std::uint32_t merge, const std::vector<std::uint32_t>& region, SplitBudget& budget, const std::function<void(ControlFlowGraph&)>& recompute) {
-    const auto entryEdges = externalEntryEdges(graph, header, region);
+bool structurizeEnteredRegion(ControlFlowGraph& graph, std::uint32_t header, std::uint32_t merge, const std::vector<std::uint32_t>& region, const std::vector<Edge>& entryEdges, const std::vector<std::uint8_t>& regionMark, std::uint32_t regionStamp, SplitBudget& budget, const std::function<void(ControlFlowGraph&)>& recompute) {
     if (entryEdges.empty()) {
         return false;
     }
-    const auto entered = reachableWithin(graph, entryEdges, region);
+    const auto entered = reachableWithin(graph, entryEdges, regionMark, regionStamp);
     const auto enteredWords = estimatedSpirvWords(graph, entered);
     const auto structuralReason = cloneRefusal(graph, header, entered);
     auto cloneReason = structuralReason.empty() ? cloneCostRefusal(budget, enteredWords) : structuralReason;
@@ -1609,16 +1741,24 @@ bool structurizeEnteredRegion(ControlFlowGraph& graph, std::uint32_t header, std
 }
 
 bool splitOneSelectionMerge(ControlFlowGraph& graph, SplitBudget& budget, const std::function<void(ControlFlowGraph&)>& recompute, bool routeLeavingExits, bool routeSharedExits) {
-    std::vector<std::uint32_t> loopHeaders;
-    loopHeaders.reserve(graph.naturalLoops.size());
+    const auto count = static_cast<std::uint32_t>(graph.blocks.size());
+    std::vector<std::uint8_t> isLoopHeader(count, 0u);
+    std::vector<const NaturalLoop*> innermostLoop(count, nullptr);
     for (const auto& loop : graph.naturalLoops) {
-        loopHeaders.push_back(loop.headerBlock);
+        if (loop.headerBlock < count) {
+            isLoopHeader[loop.headerBlock] = 1u;
+        }
+        for (const auto id : loop.blocks) {
+            if (id < count && (innermostLoop[id] == nullptr || loop.blocks.size() < innermostLoop[id]->blocks.size())) {
+                innermostLoop[id] = &loop;
+            }
+        }
     }
-    sortUnique(loopHeaders);
 
     std::vector<std::uint32_t> selectionHeaders;
+    selectionHeaders.reserve(count);
     for (const auto& block : graph.blocks) {
-        if (block.terminator.kind == TerminatorKind::ConditionalBranch && !containsSorted(loopHeaders, block.id)) {
+        if (block.terminator.kind == TerminatorKind::ConditionalBranch && !isLoopHeader[block.id]) {
             selectionHeaders.push_back(block.id);
         }
     }
@@ -1629,20 +1769,79 @@ bool splitOneSelectionMerge(ControlFlowGraph& graph, SplitBudget& budget, const 
         return lhsDepth != rhsDepth ? lhsDepth > rhsDepth : lhs < rhs;
     });
 
+    std::vector<std::uint32_t> regionMark(count, 0u);
+    std::uint32_t stamp = 0u;
+    std::vector<std::uint32_t> pending;
+    std::vector<std::uint32_t> region;
+    std::vector<Edge> entryEdges;
+    std::vector<std::uint8_t> regionBytes;
+
     for (const auto blockId : selectionHeaders) {
         const auto& block = graph.FindBlock(blockId);
-        if (isStructuredLoopExit(graph, block, routeLeavingExits)) {
+        const auto* loop = innermostLoop[blockId];
+        if (isStructuredLoopExitWithLoop(graph, block, loop, routeLeavingExits)) {
             continue;
         }
 
-        const auto merge = findSelectionMerge(graph, block, routeLeavingExits, routeSharedExits);
+        const auto merge = findSelectionMergeWithLoop(graph, block, loop, routeLeavingExits, routeSharedExits);
         if (merge == InvalidControlFlowId) {
             continue;
         }
 
-        const auto region = selectionRegion(graph, block, merge);
-        if (structurizeEnteredRegion(graph, blockId, merge, region, budget, recompute)) {
-            return true;
+        ++stamp;
+        if (stamp == 0u) {
+            std::fill(regionMark.begin(), regionMark.end(), 0u);
+            stamp = 1u;
+        }
+        region.clear();
+        pending.clear();
+        pending.push_back(block.terminator.trueBlock);
+        pending.push_back(block.terminator.falseBlock);
+        while (!pending.empty()) {
+            const auto memberId = pending.back();
+            pending.pop_back();
+            if (memberId == merge || (memberId < count && regionMark[memberId] == stamp) || (loop != nullptr && (memberId == loop->mergeBlock || memberId == loop->continueBlock))) {
+                continue;
+            }
+            const auto& memberBlock = graph.FindBlock(memberId);
+            regionMark[memberId] = stamp;
+            region.push_back(memberId);
+            pending.insert(pending.end(), memberBlock.successors.begin(), memberBlock.successors.end());
+        }
+
+        bool hasExternalEntry = false;
+        for (const auto member : region) {
+            for (const auto predecessor : graph.FindBlock(member).predecessors) {
+                if (predecessor != blockId && (predecessor >= count || regionMark[predecessor] != stamp)) {
+                    hasExternalEntry = true;
+                    break;
+                }
+            }
+            if (hasExternalEntry) {
+                break;
+            }
+        }
+        if (hasExternalEntry) {
+            std::sort(region.begin(), region.end());
+            entryEdges.clear();
+            regionBytes.assign(count, 0u);
+            for (const auto member : region) {
+                if (member < count) {
+                    regionBytes[member] = 1u;
+                }
+                for (const auto predecessor : graph.FindBlock(member).predecessors) {
+                    if (predecessor == blockId || (predecessor < count && regionMark[predecessor] == stamp)) {
+                        continue;
+                    }
+                    if (graph.Dominates(member, predecessor)) {
+                        throw std::runtime_error("selection header block " + std::to_string(blockId) + " region block " + std::to_string(member) + " is entered by a back edge from block " + std::to_string(predecessor));
+                    }
+                    entryEdges.emplace_back(predecessor, member);
+                }
+            }
+            if (structurizeEnteredRegion(graph, blockId, merge, region, entryEdges, regionBytes, 1u, budget, recompute)) {
+                return true;
+            }
         }
 
         if (dominanceConstructs && merge != blockId && graph.Dominates(blockId, blockId) && !graph.Dominates(merge, blockId)) {
@@ -1701,7 +1900,9 @@ struct TarjanState {
     std::uint32_t nextIndex = 0;
     std::vector<std::uint32_t> index;
     std::vector<std::uint32_t> lowlink;
-    std::vector<bool> onStack;
+    std::vector<std::uint8_t> onStack;
+    std::vector<std::uint32_t> componentMark;
+    std::uint32_t markStamp = 0;
     std::vector<std::uint32_t> stack;
     std::vector<StronglyConnectedComponent> components;
 };
@@ -1711,28 +1912,41 @@ void emitComponent(TarjanState& state, std::uint32_t blockId) {
     for (;;) {
         const auto member = state.stack.back();
         state.stack.pop_back();
-        state.onStack[member] = false;
+        state.onStack[member] = 0u;
         component.blocks.push_back(member);
         if (member == blockId) {
             break;
         }
     }
+    if (component.blocks.size() == 1u) {
+        const auto member = component.blocks.front();
+        const auto& memberBlock = state.graph->FindBlock(member);
+        const bool cyclic = contains(memberBlock.successors, member);
+        for (const auto predecessor : memberBlock.predecessors) {
+            if (predecessor != member) {
+                component.entryBlocks.push_back(member);
+                break;
+            }
+        }
+        component.irreducible = cyclic && component.entryBlocks.size() > 1u;
+        state.components.push_back(std::move(component));
+        return;
+    }
     sortUnique(component.blocks);
-
-    bool cyclic = component.blocks.size() > 1u;
+    ++state.markStamp;
+    for (const auto member : component.blocks) {
+        state.componentMark[member] = state.markStamp;
+    }
     for (const auto member : component.blocks) {
         const auto& memberBlock = state.graph->FindBlock(member);
-        if (contains(memberBlock.successors, member)) {
-            cyclic = true;
-        }
         for (const auto predecessor : memberBlock.predecessors) {
-            if (!containsSorted(component.blocks, predecessor)) {
-                addUnique(component.entryBlocks, member);
+            if (predecessor >= state.componentMark.size() || state.componentMark[predecessor] != state.markStamp) {
+                component.entryBlocks.push_back(member);
+                break;
             }
         }
     }
-    sortUnique(component.entryBlocks);
-    component.irreducible = cyclic && component.entryBlocks.size() > 1u;
+    component.irreducible = component.entryBlocks.size() > 1u;
     state.components.push_back(std::move(component));
 }
 
@@ -1743,12 +1957,13 @@ void tarjanVisit(TarjanState& state, std::uint32_t root) {
         std::size_t next;
     };
     std::vector<Frame> work;
+    work.reserve(32u);
     const auto enter = [&](std::uint32_t blockId) {
         state.index[blockId] = state.nextIndex;
         state.lowlink[blockId] = state.nextIndex;
         ++state.nextIndex;
         state.stack.push_back(blockId);
-        state.onStack[blockId] = true;
+        state.onStack[blockId] = 1u;
         work.push_back({blockId, &state.graph->FindBlock(blockId).successors, 0u});
     };
     enter(root);
@@ -1903,7 +2118,8 @@ std::vector<std::vector<std::uint32_t>> orderedComponents(const FlagEmission& em
             ++incoming[component];
         }
     }
-    std::map<std::uint32_t, std::uint32_t> ready;
+    using ReadyEntry = std::pair<std::uint32_t, std::uint32_t>;
+    std::priority_queue<ReadyEntry, std::vector<ReadyEntry>, std::greater<ReadyEntry>> ready;
     for (std::uint32_t component = 0; component < components.size(); ++component) {
         if (incoming[component] == 0u) {
             ready.emplace(components[component].front(), component);
@@ -1912,8 +2128,8 @@ std::vector<std::vector<std::uint32_t>> orderedComponents(const FlagEmission& em
     std::vector<std::vector<std::uint32_t>> ordered;
     ordered.reserve(components.size());
     while (!ready.empty()) {
-        const auto component = ready.begin()->second;
-        ready.erase(ready.begin());
+        const auto component = ready.top().second;
+        ready.pop();
         for (const auto next : following[component]) {
             if (--incoming[next] == 0u) {
                 ready.emplace(components[next].front(), next);
@@ -2088,6 +2304,123 @@ void emitFlagRegion(FlagEmission& emission, const std::vector<std::uint32_t>& me
     }
 }
 
+struct EulerTree {
+    std::vector<std::uint32_t> tin;
+    std::vector<std::uint32_t> tout;
+
+    bool ancestor(std::uint32_t ancestorId, std::uint32_t nodeId) const {
+        return ancestorId < tin.size() && nodeId < tin.size() && tin[ancestorId] <= tin[nodeId] && tout[nodeId] <= tout[ancestorId];
+    }
+};
+
+bool computeEulerTree(std::uint32_t count, const std::vector<std::uint32_t>& roots, const std::vector<std::uint32_t>& fwdOffsets, const std::vector<std::uint32_t>& fwdEdges, const std::vector<std::uint32_t>& revOffsets, const std::vector<std::uint32_t>& revEdges, EulerTree& tree) {
+    const auto virtualRoot = count;
+    std::vector<std::uint8_t> isRoot(count, 0u);
+    for (const auto root : roots) {
+        if (root >= count) {
+            return false;
+        }
+        isRoot[root] = 1u;
+    }
+    std::vector<std::uint32_t> postOrder(count + 1u, InvalidControlFlowId);
+    std::vector<std::uint32_t> order;
+    order.reserve(count + 1u);
+    std::vector<std::pair<std::uint32_t, std::size_t>> stack;
+    stack.reserve(count + 1u);
+    postOrder[virtualRoot] = 0u;
+    stack.emplace_back(virtualRoot, 0u);
+    while (!stack.empty()) {
+        auto& [node, next] = stack.back();
+        if (node == virtualRoot) {
+            if (next < roots.size()) {
+                const auto target = roots[next++];
+                if (postOrder[target] == InvalidControlFlowId) {
+                    postOrder[target] = 0u;
+                    stack.emplace_back(target, 0u);
+                }
+                continue;
+            }
+        } else {
+            const auto begin = fwdOffsets[node];
+            const auto end = fwdOffsets[node + 1u];
+            if (next < end - begin) {
+                const auto target = fwdEdges[begin + next++];
+                if (postOrder[target] == InvalidControlFlowId) {
+                    postOrder[target] = 0u;
+                    stack.emplace_back(target, 0u);
+                }
+                continue;
+            }
+        }
+        postOrder[node] = static_cast<std::uint32_t>(order.size());
+        order.push_back(node);
+        stack.pop_back();
+    }
+    if (order.size() != count + 1u) {
+        return false;
+    }
+    std::vector<std::uint32_t> immediate(count + 1u, InvalidControlFlowId);
+    immediate[virtualRoot] = virtualRoot;
+    const auto intersect = [&](std::uint32_t first, std::uint32_t second) {
+        while (first != second) {
+            while (postOrder[first] < postOrder[second]) first = immediate[first];
+            while (postOrder[second] < postOrder[first]) second = immediate[second];
+        }
+        return first;
+    };
+    for (bool changed = true; changed;) {
+        changed = false;
+        for (auto position = order.size() - 1u; position-- > 0u;) {
+            const auto node = order[position];
+            auto next = isRoot[node] ? virtualRoot : InvalidControlFlowId;
+            if (!isRoot[node]) {
+                const auto begin = revOffsets[node];
+                const auto end = revOffsets[node + 1u];
+                for (auto pos = begin; pos < end; ++pos) {
+                    const auto from = revEdges[pos];
+                    if (immediate[from] != InvalidControlFlowId) {
+                        next = next == InvalidControlFlowId ? from : intersect(from, next);
+                    }
+                }
+            }
+            if (immediate[node] != next) {
+                immediate[node] = next;
+                changed = true;
+            }
+        }
+    }
+    std::vector<std::uint32_t> firstChild(count + 1u, InvalidControlFlowId);
+    std::vector<std::uint32_t> nextSibling(count, InvalidControlFlowId);
+    for (std::uint32_t node = 0; node < count; ++node) {
+        const auto parent = immediate[node];
+        nextSibling[node] = firstChild[parent];
+        firstChild[parent] = node;
+    }
+    tree.tin.assign(count, 0u);
+    tree.tout.assign(count, 0u);
+    std::uint32_t timer = 0u;
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> tourStack;
+    tourStack.reserve(count + 1u);
+    tourStack.emplace_back(virtualRoot, firstChild[virtualRoot]);
+    while (!tourStack.empty()) {
+        auto& [node, child] = tourStack.back();
+        if (child != InvalidControlFlowId) {
+            const auto cur = child;
+            child = nextSibling[cur];
+            if (cur < count) {
+                tree.tin[cur] = timer++;
+            }
+            tourStack.emplace_back(cur, firstChild[cur]);
+        } else {
+            if (node < count) {
+                tree.tout[node] = timer;
+            }
+            tourStack.pop_back();
+        }
+    }
+    return true;
+}
+
 }
 
 void Structurizer::Structurize(ControlFlowGraph& graph) const {
@@ -2240,11 +2573,27 @@ void Structurizer::structurize(ControlFlowGraph& graph, bool privatizeReturns, b
     orderByDominance(graph);
     clearStructuredTerminators(graph);
 
-    std::map<std::uint32_t, std::uint32_t> mergeHeaders;
+    const auto count = static_cast<std::uint32_t>(graph.blocks.size());
+    std::vector<const NaturalLoop*> innermostLoop(count, nullptr);
+    for (const auto& loop : graph.naturalLoops) {
+        for (const auto id : loop.blocks) {
+            if (id < count && (innermostLoop[id] == nullptr || loop.blocks.size() < innermostLoop[id]->blocks.size())) {
+                innermostLoop[id] = &loop;
+            }
+        }
+    }
+
+    std::vector<std::uint32_t> mergeHeaders(count, InvalidControlFlowId);
     const auto reserveMergeBlock = [&](std::uint32_t header, std::uint32_t merge) {
-        const auto [it, inserted] = mergeHeaders.emplace(merge, header);
-        if (!inserted && it->second != header) {
-            throw std::runtime_error("duplicate structured merge block " + std::to_string(merge) + " for header " + std::to_string(header) + " (already used by header " + std::to_string(it->second) + ")");
+        if (merge >= mergeHeaders.size()) {
+            mergeHeaders.resize(merge + 1u, InvalidControlFlowId);
+        }
+        if (mergeHeaders[merge] == InvalidControlFlowId) {
+            mergeHeaders[merge] = header;
+            return;
+        }
+        if (mergeHeaders[merge] != header) {
+            throw std::runtime_error("duplicate structured merge block " + std::to_string(merge) + " for header " + std::to_string(header) + " (already used by header " + std::to_string(mergeHeaders[merge]) + ")");
         }
     };
 
@@ -2267,14 +2616,15 @@ void Structurizer::structurize(ControlFlowGraph& graph, bool privatizeReturns, b
         if (block.terminator.kind != TerminatorKind::ConditionalBranch || block.terminator.loopHeader) {
             continue;
         }
-        if (isStructuredLoopExit(graph, block, routeLeavingExits)) {
-            if (const auto merge = exitTailSelectionMerge(graph, block, routeLeavingExits); merge != InvalidControlFlowId) {
+        const auto* loop = innermostLoop[block.id];
+        if (isStructuredLoopExitWithLoop(graph, block, loop, routeLeavingExits)) {
+            if (const auto merge = exitTailSelectionMergeWithLoop(graph, block, loop, routeLeavingExits); merge != InvalidControlFlowId) {
                 exitTails.emplace_back(block.id, merge);
             }
             continue;
         }
 
-        const auto merge = findSelectionMerge(graph, block, routeLeavingExits, routeSharedExits);
+        const auto merge = findSelectionMergeWithLoop(graph, block, loop, routeLeavingExits, routeSharedExits);
         if (merge == InvalidControlFlowId) {
             throw std::runtime_error("conditional block " + std::to_string(block.id) + " has no structured merge");
         }
@@ -2283,7 +2633,7 @@ void Structurizer::structurize(ControlFlowGraph& graph, bool privatizeReturns, b
         block.terminator.mergeBlock = merge;
     }
     for (const auto& [header, merge] : exitTails) {
-        if (mergeHeaders.contains(merge)) {
+        if (merge < mergeHeaders.size() && mergeHeaders[merge] != InvalidControlFlowId) {
             continue;
         }
         reserveMergeBlock(header, merge);
@@ -2298,24 +2648,32 @@ void Structurizer::computeDominatorTree(ControlFlowGraph& graph) const {
     }
     const auto order = analysisOrder(graph, false);
     if (inPlaceIntersections()) {
-        std::vector<BlockSet> sets;
-        sets.reserve(count);
-        for (const auto& block : graph.blocks) sets.push_back(block.id == graph.entryBlock ? BlockSet::only(count, block.id) : BlockSet::all(count));
-        bool changed = true;
-        while (changed) {
+        FlatBitsets sets(count, ~std::uint64_t{0});
+        for (const auto& block : graph.blocks) {
+            if (block.id == graph.entryBlock) sets.setOnly(block.id, block.id);
+        }
+        std::vector<std::uint64_t> next(sets.words);
+        for (bool changed = true; changed;) {
             changed = false;
             for (const auto id : order) {
                 auto& block = graph.blocks[id];
                 if (block.id == graph.entryBlock) continue;
-                BlockSet next = block.predecessors.empty() ? BlockSet::only(count, block.id) : sets[block.predecessors.front()];
-                if (!block.predecessors.empty()) {
-                    for (std::size_t i = 1; i < block.predecessors.size(); ++i) next.intersect(sets[block.predecessors[i]]);
-                    next.add(block.id);
+                if (block.predecessors.empty()) {
+                    std::memset(next.data(), 0, sets.words * sizeof(std::uint64_t));
+                    FlatBitsets::addBit(next.data(), block.id);
+                } else {
+                    std::memcpy(next.data(), sets.row(block.predecessors.front()), sets.words * sizeof(std::uint64_t));
+                    for (std::size_t i = 1; i < block.predecessors.size(); ++i) {
+                        sets.intersectSlice(next.data(), sets.row(block.predecessors[i]));
+                    }
+                    FlatBitsets::addBit(next.data(), block.id);
                 }
-                changed = replaceSet(sets[id], std::move(next)) || changed;
+                changed = sets.replaceRow(id, next.data()) || changed;
             }
         }
-        for (std::uint32_t id = 0; id < count; ++id) graph.blocks[id].dominators = sets[id].ids();
+        for (std::uint32_t id = 0; id < count; ++id) {
+            sets.extractIds(id, graph.blocks[id].dominators);
+        }
         return;
     }
 
@@ -2392,23 +2750,31 @@ void Structurizer::computePostDominators(ControlFlowGraph& graph) const {
     for (auto& block : graph.blocks) block.immediatePostDominator = InvalidControlFlowId;
     const auto order = analysisOrder(graph, true);
     if (inPlaceIntersections()) {
-        std::vector<BlockSet> sets;
-        sets.reserve(count);
-        for (const auto& block : graph.blocks) sets.push_back(block.successors.empty() ? BlockSet::only(count, block.id) : BlockSet::all(count));
-        bool changed = true;
-        while (changed) {
+        FlatBitsets sets(count, ~std::uint64_t{0});
+        for (const auto& block : graph.blocks) {
+            if (block.successors.empty()) sets.setOnly(block.id, block.id);
+        }
+        std::vector<std::uint64_t> next(sets.words);
+        for (bool changed = true; changed;) {
             changed = false;
             for (const auto id : order) {
                 auto& block = graph.blocks[id];
-                BlockSet next = block.successors.empty() ? BlockSet::only(count, block.id) : sets[block.successors.front()];
-                if (!block.successors.empty()) {
-                    for (std::size_t i = 1; i < block.successors.size(); ++i) next.intersect(sets[block.successors[i]]);
-                    next.add(block.id);
+                if (block.successors.empty()) {
+                    std::memset(next.data(), 0, sets.words * sizeof(std::uint64_t));
+                    FlatBitsets::addBit(next.data(), block.id);
+                } else {
+                    std::memcpy(next.data(), sets.row(block.successors.front()), sets.words * sizeof(std::uint64_t));
+                    for (std::size_t i = 1; i < block.successors.size(); ++i) {
+                        sets.intersectSlice(next.data(), sets.row(block.successors[i]));
+                    }
+                    FlatBitsets::addBit(next.data(), block.id);
                 }
-                changed = replaceSet(sets[id], std::move(next)) || changed;
+                changed = sets.replaceRow(id, next.data()) || changed;
             }
         }
-        for (std::uint32_t id = 0; id < count; ++id) graph.blocks[id].postDominators = sets[id].ids();
+        for (std::uint32_t id = 0; id < count; ++id) {
+            sets.extractIds(id, graph.blocks[id].postDominators);
+        }
         return;
     }
 
@@ -2451,7 +2817,8 @@ void Structurizer::computeStronglyConnectedComponents(ControlFlowGraph& graph) c
     state.graph = &graph;
     state.index.assign(graph.blocks.size(), InvalidControlFlowId);
     state.lowlink.assign(graph.blocks.size(), InvalidControlFlowId);
-    state.onStack.assign(graph.blocks.size(), false);
+    state.onStack.assign(graph.blocks.size(), 0u);
+    state.componentMark.assign(graph.blocks.size(), 0u);
     state.stack.reserve(graph.blocks.size());
     state.components.reserve(graph.blocks.size());
 
@@ -2494,7 +2861,7 @@ void Structurizer::canonicalizeNaturalLoops(ControlFlowGraph& graph, bool routeL
                 }
             }
             const bool latchInInnerLoop = routeSharedExits && latches.size() == 1u && std::any_of(graph.naturalLoops.begin(), graph.naturalLoops.end(), [&](const NaturalLoop& inner) {
-                return inner.headerBlock != loop.headerBlock && contains(loop.blocks, inner.headerBlock) && contains(inner.blocks, latches.front());
+                return inner.headerBlock != loop.headerBlock && containsSorted(loop.blocks, inner.headerBlock) && containsSorted(inner.blocks, latches.front());
             });
             const auto& header = graph.FindBlock(loop.headerBlock);
             const bool semanticSelfLoop = latches.size() == 1u && latches.front() == header.id && header.instructionBegin != header.instructionEnd;
@@ -2523,7 +2890,7 @@ void Structurizer::canonicalizeNaturalLoops(ControlFlowGraph& graph, bool routeL
             const auto isLoopControlTarget = [&](std::uint32_t target) {
                 return target == loop.mergeBlock || target == loop.continueBlock;
             };
-            if (header.terminator.kind != TerminatorKind::ConditionalBranch || isLoopControlTarget(header.terminator.trueBlock) || isLoopControlTarget(header.terminator.falseBlock) || !contains(loop.blocks, header.terminator.trueBlock) || !contains(loop.blocks, header.terminator.falseBlock)) {
+            if (header.terminator.kind != TerminatorKind::ConditionalBranch || isLoopControlTarget(header.terminator.trueBlock) || isLoopControlTarget(header.terminator.falseBlock) || !containsSorted(loop.blocks, header.terminator.trueBlock) || !containsSorted(loop.blocks, header.terminator.falseBlock)) {
                 continue;
             }
 
@@ -2612,7 +2979,7 @@ void Structurizer::orderByDominance(ControlFlowGraph& graph) const {
     std::vector<BasicBlock> blocks;
     blocks.reserve(order.size());
     for (const auto blockId : order) {
-        blocks.push_back(graph.blocks[blockId]);
+        blocks.push_back(std::move(graph.blocks[blockId]));
     }
     applyBlockOrder(graph, std::move(blocks));
     recomputeAnalyses(graph);
@@ -2650,6 +3017,197 @@ bool Structurizer::hasStructuredConstructs(const ControlFlowGraph& graph) const 
         const auto* loop = innermostLoop(graph, block.id);
         if (loop == nullptr || (terminator.trueBlock != loop->terminator.mergeBlock && terminator.trueBlock != loop->terminator.continueBlock && terminator.falseBlock != loop->terminator.mergeBlock && terminator.falseBlock != loop->terminator.continueBlock)) return false;
     }
+
+    const auto count = static_cast<std::uint32_t>(graph.blocks.size());
+    bool canFastCheck = inPlaceIntersections() && dominatorTrees() && graph.entryBlock < count;
+    if (canFastCheck) {
+        for (std::uint32_t i = 0; i < count; ++i) {
+            const auto& block = graph.blocks[i];
+            if (block.id != i || (block.terminator.mergeBlock != InvalidControlFlowId && block.terminator.mergeBlock >= count) || (block.terminator.loopHeader && block.terminator.continueBlock >= count)) {
+                canFastCheck = false;
+                break;
+            }
+            for (const auto successor : block.successors) {
+                if (successor >= count) {
+                    canFastCheck = false;
+                    break;
+                }
+            }
+            if (!canFastCheck) {
+                break;
+            }
+        }
+    }
+    if (canFastCheck) {
+        std::vector<std::uint32_t> sSuccOffsets(count + 1u, 0u);
+        std::vector<std::uint32_t> sSuccEdges;
+        sSuccEdges.reserve(static_cast<std::size_t>(count) * 3u);
+        std::vector<std::uint32_t> sPredCounts(count, 0u);
+        std::vector<std::uint32_t> exits;
+        for (std::uint32_t id = 0; id < count; ++id) {
+            const auto& block = graph.blocks[id];
+            const auto begin = sSuccEdges.size();
+            sSuccEdges.insert(sSuccEdges.end(), block.successors.begin(), block.successors.end());
+            if (block.terminator.mergeBlock != InvalidControlFlowId) {
+                sSuccEdges.push_back(block.terminator.mergeBlock);
+            }
+            if (block.terminator.loopHeader) {
+                sSuccEdges.push_back(block.terminator.continueBlock);
+            }
+            const auto itBegin = sSuccEdges.begin() + static_cast<std::ptrdiff_t>(begin);
+            if (sSuccEdges.end() - itBegin > 1) {
+                std::sort(itBegin, sSuccEdges.end());
+                sSuccEdges.erase(std::unique(itBegin, sSuccEdges.end()), sSuccEdges.end());
+            }
+            sSuccOffsets[id + 1u] = static_cast<std::uint32_t>(sSuccEdges.size());
+            if (sSuccOffsets[id + 1u] == sSuccOffsets[id]) {
+                exits.push_back(id);
+            } else {
+                for (auto pos = sSuccOffsets[id]; pos < sSuccOffsets[id + 1u]; ++pos) {
+                    ++sPredCounts[sSuccEdges[pos]];
+                }
+            }
+        }
+        std::vector<std::uint32_t> sPredOffsets(count + 1u, 0u);
+        for (std::uint32_t id = 0; id < count; ++id) {
+            sPredOffsets[id + 1u] = sPredOffsets[id] + sPredCounts[id];
+        }
+        std::vector<std::uint32_t> sPredCursor = sPredOffsets;
+        std::vector<std::uint32_t> sPredEdges(sPredOffsets[count]);
+        for (std::uint32_t id = 0; id < count; ++id) {
+            for (auto pos = sSuccOffsets[id]; pos < sSuccOffsets[id + 1u]; ++pos) {
+                sPredEdges[sPredCursor[sSuccEdges[pos]]++] = id;
+            }
+        }
+        EulerTree domTree;
+        EulerTree pdomTree;
+        if (computeEulerTree(count, {graph.entryBlock}, sSuccOffsets, sSuccEdges, sPredOffsets, sPredEdges, domTree) &&
+            computeEulerTree(count, exits, sPredOffsets, sPredEdges, sSuccOffsets, sSuccEdges, pdomTree)) {
+            const auto innermostTreeLoop = [&](std::uint32_t blockId) {
+                const BasicBlock* innermost = nullptr;
+                for (const auto* header : loopHeaders) {
+                    if (domTree.ancestor(header->id, blockId) && !domTree.ancestor(header->terminator.mergeBlock, blockId) && (innermost == nullptr || domTree.ancestor(innermost->id, header->id))) {
+                        innermost = header;
+                    }
+                }
+                return innermost;
+            };
+            const auto inRegion = [&](const BasicBlock& header, std::uint32_t blockId) {
+                return domTree.ancestor(header.id, blockId) && !domTree.ancestor(header.terminator.mergeBlock, blockId);
+            };
+            const auto inContinue = [&](const BasicBlock& header, std::uint32_t blockId) {
+                return domTree.ancestor(header.terminator.continueBlock, blockId) && pdomTree.ancestor(header.terminator.continueBlock, blockId);
+            };
+            const auto inConstruct = [&](const BasicBlock& header, std::uint32_t blockId) {
+                return inRegion(header, blockId) && !(header.terminator.loopHeader && inContinue(header, blockId));
+            };
+            const auto exitsLoop = [](const BasicBlock* loop, std::uint32_t target) {
+                return loop != nullptr && (target == loop->terminator.mergeBlock || target == loop->terminator.continueBlock);
+            };
+            std::vector<std::uint32_t> memberMark(count, 0u);
+            std::uint32_t memberStamp = 0u;
+            std::vector<std::uint32_t> walkStack;
+            walkStack.reserve(64u);
+            for (const auto& block : graph.blocks) {
+                const auto& terminator = block.terminator;
+                for (const auto successor : block.successors) {
+                    const auto& target = graph.FindBlock(successor);
+                    if (domTree.ancestor(successor, block.id) && (!target.terminator.loopHeader || target.terminator.continueBlock != block.id)) {
+                        return false;
+                    }
+                }
+                if (terminator.kind == TerminatorKind::ConditionalBranch && !terminator.loopHeader && terminator.mergeBlock == InvalidControlFlowId && terminator.trueBlock != terminator.falseBlock) {
+                    const auto* loop = innermostTreeLoop(block.id);
+                    if (!exitsLoop(loop, terminator.trueBlock) && !exitsLoop(loop, terminator.falseBlock)) {
+                        return false;
+                    }
+                }
+                if (terminator.mergeBlock == InvalidControlFlowId) {
+                    continue;
+                }
+                if (terminator.mergeBlock == block.id || !domTree.ancestor(block.id, terminator.mergeBlock)) {
+                    return false;
+                }
+                if (terminator.loopHeader && (terminator.continueBlock == terminator.mergeBlock || !domTree.ancestor(block.id, terminator.continueBlock))) {
+                    return false;
+                }
+                const auto* loop = terminator.loopHeader ? &block : innermostTreeLoop(block.id);
+                const auto memberFits = [&](const BasicBlock& member) {
+                    if (inConstruct(block, member.id)) {
+                        if (member.id != block.id && member.terminator.mergeBlock != InvalidControlFlowId && !inConstruct(block, member.terminator.mergeBlock)) {
+                            return false;
+                        }
+                        if (member.id != block.id && !std::all_of(member.predecessors.begin(), member.predecessors.end(), [&](std::uint32_t predecessor) { return inConstruct(block, predecessor); })) {
+                            return false;
+                        }
+                        if (!std::all_of(member.successors.begin(), member.successors.end(), [&](std::uint32_t successor) { return inConstruct(block, successor) || successor == terminator.mergeBlock || exitsLoop(loop, successor); })) {
+                            return false;
+                        }
+                    } else if (terminator.loopHeader && inContinue(block, member.id)) {
+                        if (!std::all_of(member.successors.begin(), member.successors.end(), [&](std::uint32_t successor) { return inContinue(block, successor) || successor == block.id || successor == terminator.mergeBlock; })) {
+                            return false;
+                        }
+                    }
+                    return true;
+                };
+                ++memberStamp;
+                if (memberStamp == 0u) {
+                    std::fill(memberMark.begin(), memberMark.end(), 0u);
+                    memberStamp = 1u;
+                }
+                if (block.id != terminator.mergeBlock && domTree.ancestor(block.id, block.id)) {
+                    walkStack.clear();
+                    walkStack.push_back(block.id);
+                    while (!walkStack.empty()) {
+                        const auto memberId = walkStack.back();
+                        walkStack.pop_back();
+                        if (memberMark[memberId] == memberStamp) {
+                            continue;
+                        }
+                        memberMark[memberId] = memberStamp;
+                        if (!memberFits(graph.blocks[memberId])) {
+                            return false;
+                        }
+                        for (auto pos = sSuccOffsets[memberId]; pos < sSuccOffsets[memberId + 1u]; ++pos) {
+                            const auto successor = sSuccEdges[pos];
+                            if (successor != terminator.mergeBlock && memberMark[successor] != memberStamp && domTree.ancestor(block.id, successor)) {
+                                walkStack.push_back(successor);
+                            }
+                        }
+                    }
+                }
+                if (terminator.loopHeader && domTree.ancestor(terminator.continueBlock, terminator.continueBlock)) {
+                    walkStack.clear();
+                    walkStack.push_back(terminator.continueBlock);
+                    while (!walkStack.empty()) {
+                        const auto memberId = walkStack.back();
+                        walkStack.pop_back();
+                        if (memberMark[memberId] == memberStamp) {
+                            continue;
+                        }
+                        memberMark[memberId] = memberStamp;
+                        if (!memberFits(graph.blocks[memberId])) {
+                            return false;
+                        }
+                        for (auto pos = sSuccOffsets[memberId]; pos < sSuccOffsets[memberId + 1u]; ++pos) {
+                            const auto successor = sSuccEdges[pos];
+                            if (memberMark[successor] != memberStamp && domTree.ancestor(terminator.continueBlock, successor)) {
+                                walkStack.push_back(successor);
+                            }
+                        }
+                    }
+                }
+                if (terminator.loopHeader) {
+                    const auto& predecessors = graph.FindBlock(terminator.continueBlock).predecessors;
+                    if (!std::all_of(predecessors.begin(), predecessors.end(), [&](std::uint32_t predecessor) { return inConstruct(block, predecessor) || inContinue(block, predecessor); })) {
+                        return false;
+                    }
+                }
+            }
+            return true;
+        }
+    }
+
     auto structural = graph;
     for (auto& block : structural.blocks) {
         if (block.terminator.mergeBlock != InvalidControlFlowId) {
