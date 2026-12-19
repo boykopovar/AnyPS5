@@ -2882,7 +2882,7 @@ void EmitSampleOp(SpirvValueEmitContext& ctx, const ImageEmitAccess& access, con
         });
     };
     const auto emitBiasedSample = [&](std::uint32_t coord, std::uint32_t mask, const std::vector<std::uint32_t>& arguments, std::uint32_t sampleOpcode) {
-        if (!AppliesLodBiasInShader(state.program.Info().samplers.at(mem.sampler)) || SamplesCubeView(access.image)) return emitSample(coord, mask, arguments, sampleOpcode);
+        if (!AppliesLodBiasInShader(state.program.Info().samplers.at(mem.sampler))) return emitSample(coord, mask, arguments, sampleOpcode);
         const auto f32 = TypeF32(state);
         const auto selector = state.module.SpecializationConstant(TypeU32(state), PipelineSpecialization::SamplerLodBiasBase + mem.sampler, 0u);
         const auto beyondLimit = Binary(state, spv::OpINotEqual, TypeBool(state), selector, ConstantU32(state, 0u));
@@ -2900,10 +2900,12 @@ void EmitSampleOp(SpirvValueEmitContext& ctx, const ImageEmitAccess& access, con
                 biased.erase(biased.begin());
                 gradMask &= ~static_cast<std::uint32_t>(spv::ImageOperandsBiasMask);
             }
-            const auto components = setup.dimensionInfo.spatialComponents;
+            const bool cubeView = SamplesCubeView(access.image);
+            const auto components = cubeView ? 3u : setup.dimensionInfo.spatialComponents;
             const auto gradientType = components == 1u ? f32 : TypeF32Vector(state, components);
             if ((mask & spv::ImageOperandsGradMask) == 0u) {
-                const auto spatial = CoordF32(ctx, access, setup.layout.coord, components, AddressDimension(access).spatialComponents);
+                const auto spatial = cubeView ? state.module.AllocateId() : CoordF32(ctx, access, setup.layout.coord, components, AddressDimension(access).spatialComponents);
+                if (cubeView) state.module.AddFunction(spv::OpVectorShuffle, gradientType, spatial, coord, coord, 0u, 1u, 2u);
                 biased.insert(biased.begin(), {Unary(state, spv::OpDPdx, gradientType, spatial), Unary(state, spv::OpDPdy, gradientType, spatial)});
                 gradMask |= spv::ImageOperandsGradMask;
             }

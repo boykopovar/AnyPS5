@@ -15260,7 +15260,7 @@ void verifyShortCubeMode() {
     expectFailure([&] { static_cast<void>(ResourceMaterializer::RuntimeImageMode(image, descriptor, ResourceMaterializer::RuntimeImageModes(image))); }, "fewer than six slices is implemented only for sampling", "a stored cube with three slices was accepted");
 }
 
-void verifyCubeViewShaderBias() {
+void verifyCubeViewShaderBias(bool explicitLod) {
     using namespace ShaderRecompiler;
     IrProgram program;
     IrBuilder builder{program};
@@ -15283,7 +15283,8 @@ void verifyCubeViewShaderBias() {
     MemoryInfo memory{};
     memory.kind = ResourceKind::Image;
     memory.imageDimension = RdnaImageDimension::Dim2DArray;
-    memory.imageAddressComponents = 3u;
+    memory.imageAddressComponents = explicitLod ? 4u : 3u;
+    memory.imageSampleFlags = explicitLod ? RdnaImageSampleFlagLod : 0u;
     memory.dmask = 0xfu;
     memory.dataDwords = 4u;
     memory.componentCount = 4u;
@@ -15307,7 +15308,7 @@ void verifyCubeViewShaderBias() {
     image.layerRowsCompatible = false;
     require(SamplesCubeView(image), "cube view shader bias: the test image is not read through a cube view");
     program.Info().images.push_back(image);
-    program.Info().samplers.emplace_back().uses = SamplerUseImplicitLod;
+    program.Info().samplers.emplace_back().uses = explicitLod ? SamplerUseExplicitLod : SamplerUseImplicitLod;
     require(AppliesLodBiasInShader(program.Info().samplers.back()), "cube view shader bias: the test sampler does not take its LOD bias in the shader");
     auto& layout = program.Metadata().bindings;
     layout.userDataRegisters = {0u};
@@ -15333,7 +15334,11 @@ void verifyCubeViewShaderBias() {
     const auto words = SpirvEmitter().Emit(program, inputs, bindings, target);
     std::set<std::uint32_t> cubeTypes;
     std::map<std::uint32_t, std::uint32_t> sampledTypes;
+    std::set<std::uint32_t> directions;
+    std::set<std::uint32_t> derivatives;
     std::size_t cubeSamples = 0;
+    std::size_t biasedSamples = 0;
+    std::set<std::uint32_t> lods;
     for (std::size_t cursor = 5, count = 0; cursor < words.size(); cursor += count) {
         count = words[cursor] >> 16u;
         require(count != 0u && cursor + count <= words.size(), "cube view shader bias: truncated SPIR-V instruction");
@@ -15341,13 +15346,21 @@ void verifyCubeViewShaderBias() {
         if (op == spv::OpTypeImage && words[cursor + 3] == spv::DimCube) cubeTypes.insert(words[cursor + 1]);
         if (op == spv::OpTypeSampledImage && cubeTypes.contains(words[cursor + 2])) cubeTypes.insert(words[cursor + 1]);
         if (op == spv::OpSampledImage) sampledTypes[words[cursor + 2]] = words[cursor + 1];
+        if (op == spv::OpTypeVector && words[cursor + 3] == 3u) directions.insert(words[cursor + 1]);
+        if (op == spv::OpVectorTimesScalar && directions.contains(words[cursor + 1])) derivatives.insert(words[cursor + 2]);
         if (op != spv::OpImageSampleImplicitLod && op != spv::OpImageSampleExplicitLod) continue;
         const auto sampled = sampledTypes.find(words[cursor + 3]);
         if (sampled == sampledTypes.end() || !cubeTypes.contains(sampled->second)) continue;
         ++cubeSamples;
-        require(count <= 5u || (words[cursor + 5] & spv::ImageOperandsGradMask) == 0u, "cube view shader bias: a cube view sample takes gradients");
+        if (count <= 6u) continue;
+        const auto operands = words[cursor + 5];
+        if ((operands & spv::ImageOperandsLodMask) != 0u) lods.insert(words[cursor + 6]);
+        if ((operands & spv::ImageOperandsGradMask) == 0u) continue;
+        require(count > 7u && derivatives.contains(words[cursor + 6]) && derivatives.contains(words[cursor + 7]), "cube view shader bias: the gradients of a cube view sample are not scaled direction derivatives");
+        ++biasedSamples;
     }
     require(cubeSamples != 0u, "cube view shader bias: the sample was not emitted through a cube view");
+    require(explicitLod ? biasedSamples == 0u && lods.size() == 2u : biasedSamples == 1u, "cube view shader bias: a LOD bias past the sampler limit does not reach the cube view sample");
 #if ANYPS5_ENABLE_SPIRV_TOOLS
     static_cast<void>(ValidateAndOptimizeSpirv(words, target.vulkanVersion, target.spirvVersion));
 #endif
@@ -16612,7 +16625,8 @@ int main(int argc, char** argv) {
         verifyCubeDepthCompareMode();
         verifyShortCubeMode();
         verifyCubeViews();
-        verifyCubeViewShaderBias();
+        verifyCubeViewShaderBias(false);
+        verifyCubeViewShaderBias(true);
         verifyShortCubeQueryMode();
         verifyVolumeArrayLoadMode();
         verifyArrayVolumeStoreMode();
