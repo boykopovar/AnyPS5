@@ -38,6 +38,8 @@ static_assert(PipelineSpecialization::GatherImageShapeBase + ShaderInfo::MaxImag
 static_assert(PipelineSpecialization::StorageReadBase + ShaderInfo::MaxImages <= PipelineSpecialization::HalfBorderUnnormalizedBase);
 static_assert(PipelineSpecialization::HalfBorderUnnormalizedBase + ShaderInfo::MaxSamplers <= PipelineSpecialization::ImageComponentBase);
 static_assert(PipelineSpecialization::ImageComponentBase + ShaderInfo::MaxImages <= PipelineSpecialization::NormalizedImageBase);
+static_assert(RuntimeAbi::SampledImageComponentShift + 4u * PipelineSpecialization::ImageComponentBits <= RuntimeAbi::SampledImageFormatShift);
+static_assert(RuntimeAbi::SampledImageFormatShift + 9u <= 32u);
 static_assert(PipelineSpecialization::NormalizedImageBase + ShaderInfo::MaxImages <= PipelineSpecialization::CompareReferenceFormatBase);
 static_assert(PipelineSpecialization::NormalizedImageBase + ShaderInfo::MaxImages <= PipelineSpecialization::D16TowardZeroBase);
 static_assert(PipelineSpecialization::GatherImageShapeBase + ShaderInfo::MaxImages <= PipelineSpecialization::PackedStoreSwizzleModeBase);
@@ -427,7 +429,7 @@ UnnormalizedProof ProveUnnormalized(const ShaderInfo& info, const ResourceSnapsh
     return proof;
 }
 
-std::vector<std::uint32_t> ShaderDataDwordsFor(const IrBindingLayout& layout, std::uint32_t userDataBase, const ResourceSnapshot& snapshot, const std::array<std::uint32_t, 3>& partialThreads, const std::vector<PreparedImageMetadata>& imageMetadata, std::span<const std::uint32_t> runtimeState) {
+std::vector<std::uint32_t> ShaderDataDwordsFor(const IrBindingLayout& layout, std::uint32_t userDataBase, const ResourceSnapshot& snapshot, const std::array<std::uint32_t, 3>& partialThreads, const DescriptorBindingPlan& plan) {
     std::vector<std::uint32_t> result(layout.ShaderDataDwords(), 0u);
     for (std::size_t i = 0; i < layout.userDataRegisters.size(); ++i) {
         const auto reg = layout.userDataRegisters[i];
@@ -438,15 +440,17 @@ std::vector<std::uint32_t> ShaderDataDwordsFor(const IrBindingLayout& layout, st
         if (partialThreads == std::array<std::uint32_t, 3>{}) fail("partial-group shader has no dispatch size");
         std::copy(partialThreads.begin(), partialThreads.end(), result.begin() + layout.DispatchThreadLimitDword());
     }
-    for (const auto& entry : imageMetadata) {
+    for (const auto& entry : plan.imageMetadata) {
         auto metadata = entry.metadata;
         const auto& descriptor = snapshot.images.at(entry.resource);
         if (descriptor.dwordCount != metadata.descriptor.size()) fail("invalid runtime image descriptor width");
         std::copy_n(descriptor.dwords.begin(), metadata.descriptor.size(), metadata.descriptor.begin());
         std::memcpy(result.data() + entry.offset, &metadata, sizeof(metadata));
     }
-    if (runtimeState.size() != layout.runtimeStateDwords) fail("runtime state does not match its shader data layout");
-    std::copy(runtimeState.begin(), runtimeState.end(), result.begin() + layout.RuntimeStateDword());
+    if (plan.runtimeState.size() != layout.runtimeStateDwords) fail("runtime state does not match its shader data layout");
+    std::copy(plan.runtimeState.begin(), plan.runtimeState.end(), result.begin() + layout.RuntimeStateDword());
+    if (plan.sampledImageState.size() != layout.sampledImageStateCount) fail("sampled image state does not match shader data layout");
+    std::copy(plan.sampledImageState.begin(), plan.sampledImageState.end(), result.begin() + layout.SampledImageStateDword());
     return result;
 }
 
@@ -500,6 +504,8 @@ DescriptorBindingPlan DescriptorBindingBuilder::Prepare(const IrBindingLayout& l
     if (stage == IrShaderStage::Pixel && exportMappings.size() != 8u) fail("fragment runtime export mappings are missing");
     if (info.images.size() > ShaderInfo::MaxImages) fail("runtime image count exceeds the static capacity (" + std::to_string(info.images.size()) + " of " + std::to_string(ShaderInfo::MaxImages) + ")");
     DescriptorBindingPlan plan;
+    if (layout.sampledImageStateCount != 0u && layout.sampledImageStateCount != info.images.size()) fail("sampled image state does not match the resource plan");
+    plan.sampledImageState.resize(layout.sampledImageStateCount);
     const auto unnormalized = ProveUnnormalized(info, snapshot);
     for (std::uint32_t index = 0; index < info.samplers.size(); ++index) {
         if (FoldsTexelOffsets(info.samplers[index])) plan.specialization.push_back({PipelineSpecialization::FoldOffsetBase + index, unnormalized.samplers[index] ? 1u : 0u});
@@ -555,7 +561,11 @@ DescriptorBindingPlan DescriptorBindingBuilder::Prepare(const IrBindingLayout& l
         }
         if (!info.images[index].depthCompare && !convertedSample) continue;
         const auto compare = compareStates[index] = ResourceMaterializer::EmulatedCompareState(info, snapshot, index);
-        if (!registrationModules) plan.specialization.push_back({PipelineSpecialization::CompareReferenceFormatBase + index, (snapshot.images.at(index).dwords[1] >> 20u) & 0x1ffu});
+        if (!registrationModules) {
+            const auto format = (snapshot.images.at(index).dwords[1] >> 20u) & 0x1ffu;
+            if (!plan.sampledImageState.empty() && info.images[index].table == NoTable) plan.sampledImageState.at(index) = format << RuntimeAbi::SampledImageFormatShift;
+            else plan.specialization.push_back({PipelineSpecialization::CompareReferenceFormatBase + index, format});
+        }
         const auto first = PipelineSpecialization::CompareBase + index * PipelineSpecialization::CompareWords;
         const std::array<std::uint32_t, 6> values{EmulatedCompare::Function(compare), (compare & EmulatedCompare::Linear) != 0u, EmulatedCompare::AddressX(compare), EmulatedCompare::AddressY(compare), EmulatedCompare::Reference(compare), (compare & EmulatedCompare::BorderWhite) != 0u};
         for (std::uint32_t word = 0; word < values.size() && !registrationModules; ++word) plan.specialization.push_back({first + word, values[word]});
@@ -607,7 +617,9 @@ DescriptorBindingPlan DescriptorBindingBuilder::Prepare(const IrBindingLayout& l
         if (std::ranges::any_of(modes, [](const ImageResource& mode) { return mode.packed && mode.written && mode.byElements != 0u; })) plan.specialization.push_back({PipelineSpecialization::PackedStoreSwizzleModeBase + index, (snapshot.images.at(index).dwords[3] >> 20u) & 0x1fu});
         const auto first = PipelineSpecialization::ImageBase + index * PipelineSpecialization::ImageWords;
         plan.specialization.push_back({first, imageModes[index]});
-        for (std::uint32_t component = 0; component < 4u; ++component) plan.specialization.push_back({first + 1u + component, (snapshot.images.at(index).dwords[3] >> (component * 3u)) & 7u});
+        if (plan.sampledImageState.empty()) {
+            for (std::uint32_t component = 0; component < 4u; ++component) plan.specialization.push_back({first + 1u + component, (snapshot.images.at(index).dwords[3] >> (component * 3u)) & 7u});
+        }
         if (!info.images[index].depthBitsCompatible) {
             const auto texelFormat = (snapshot.images.at(index).dwords[1] >> 20u) & 0x1ffu;
             plan.specialization.push_back({PipelineSpecialization::D16TowardZeroBase + index, texelFormat == 22u || texelFormat == 64u || texelFormat == 74u || texelFormat == 77u ? 1u : 0u});
@@ -660,7 +672,12 @@ DescriptorBindingPlan DescriptorBindingBuilder::Prepare(const IrBindingLayout& l
         if (info.images[index].table == NoTable) {
             const auto& mode = info.runtimeImageModes.at(index).at(imageModes[index]);
             const auto flags = SampledImageFlags(info, snapshot, index, mode);
-            plan.specialization.push_back({PipelineSpecialization::ImageComponentBase + index, flags & ~PipelineSpecialization::ImageNormalizedValues});
+            const auto overrides = flags & ~PipelineSpecialization::ImageNormalizedValues;
+            if (plan.sampledImageState.empty()) {
+                plan.specialization.push_back({PipelineSpecialization::ImageComponentBase + index, overrides});
+            } else {
+                plan.sampledImageState.at(index) |= (snapshot.images.at(index).dwords[3] & 0xfffu) | (overrides << RuntimeAbi::SampledImageComponentShift);
+            }
             plan.specialization.push_back({PipelineSpecialization::NormalizedImageBase + index, (flags & PipelineSpecialization::ImageNormalizedValues) != 0u ? 1u : 0u});
         }
         if (info.images[index].mipMode != ImageMipMode::DynamicStorage) continue;
@@ -822,13 +839,14 @@ DescriptorBindingPlan DescriptorBindingBuilder::Select(const DescriptorBindingPl
     }
     selected.imageMetadata = plan.imageMetadata;
     selected.runtimeState = plan.runtimeState;
+    selected.sampledImageState = plan.sampledImageState;
     return selected;
 }
 
 void DescriptorBindingBuilder::Populate(BindingAllocationResult& allocation, const CompiledBindingLayout& compiled, const DescriptorBindingPlan& plan, std::uint32_t userDataBase, const ResourceSnapshot& snapshot, const std::array<std::uint32_t, 3>& partialThreads, const ResolvedImageTables* tables) const {
     const auto& layout = compiled.layout;
     const bool needsShaderData = layout.UsesPushData() || plan.storageData;
-    auto shaderData = needsShaderData ? ShaderDataDwordsFor(layout, userDataBase, snapshot, partialThreads, plan.imageMetadata, plan.runtimeState) : std::vector<std::uint32_t>{};
+    auto shaderData = needsShaderData ? ShaderDataDwordsFor(layout, userDataBase, snapshot, partialThreads, plan) : std::vector<std::uint32_t>{};
     allocation.shaderDataUserWords.clear();
     if (needsShaderData) {
         allocation.shaderDataUserWords.reserve(layout.userDataRegisters.size());

@@ -57,6 +57,11 @@ struct SampleSetup {
 
 std::uint32_t RuntimeImageSwizzle(SpirvEmitterState& state, std::uint32_t resource, std::uint32_t component) {
     const bool table = state.program.Info().images.at(resource).table != NoTable;
+    const auto& layout = state.program.Metadata().bindings;
+    if (!table && layout.sampledImageStateCount != 0u) {
+        const auto packed = EmitShaderDataDwordLoad(state, layout.SampledImageStateDword() + resource);
+        return EmitAndConstant(state, Binary(state, spv::OpShiftRightLogical, TypeU32(state), packed, ConstantU32(state, component * 3u)), 7u);
+    }
     if (!table && !state.registrationModules) return state.module.SpecializationConstant(TypeU32(state), PipelineSpecialization::ImageBase + resource * PipelineSpecialization::ImageWords + 1u + component, component + 4u);
     if (table && !state.tableAccess.active) FailEmit("image table swizzle requested outside a table access");
     if (table && state.tableAccess.swizzle.at(component).selector != 0u) return state.tableAccess.swizzle.at(component).selector;
@@ -353,9 +358,17 @@ std::uint32_t DrefValueF32(SpirvValueEmitContext& ctx, const ImageEmitAccess& ac
 std::uint32_t CompareReferenceF32(SpirvValueEmitContext& ctx, const ImageEmitAccess& access, std::uint32_t reference) {
     auto& state = ctx.state;
     const auto u32 = TypeU32(state);
-    const auto format = state.registrationModules
-        ? Binary(state, spv::OpBitwiseAnd, u32, Binary(state, spv::OpShiftRightLogical, u32, RuntimeImageDword(state, access.mem.resource, offsetof(RuntimeAbi::ResourceMetadata, descriptor) / sizeof(std::uint32_t) + 1u), ConstantU32(state, 20u)), ConstantU32(state, 0x1ffu))
-        : state.module.SpecializationConstant(u32, PipelineSpecialization::CompareReferenceFormatBase + access.mem.resource, 0u);
+    const auto& layout = state.program.Metadata().bindings;
+    std::uint32_t format;
+    if (state.registrationModules || (layout.sampledImageStateCount != 0u && access.image.table == NoTable)) {
+        const auto packed = state.registrationModules
+            ? RuntimeImageDword(state, access.mem.resource, offsetof(RuntimeAbi::ResourceMetadata, descriptor) / sizeof(std::uint32_t) + 1u)
+            : EmitShaderDataDwordLoad(state, layout.SampledImageStateDword() + access.mem.resource);
+        const auto shift = state.registrationModules ? 20u : RuntimeAbi::SampledImageFormatShift;
+        format = EmitAndConstant(state, Binary(state, spv::OpShiftRightLogical, u32, packed, ConstantU32(state, shift)), 0x1ffu);
+    } else {
+        format = state.module.SpecializationConstant(u32, PipelineSpecialization::CompareReferenceFormatBase + access.mem.resource, 0u);
+    }
     const auto f32 = TypeF32(state);
     const auto scaled = Binary(state, spv::OpFMul, f32, reference, ConstantF32Value(state, 65535.0f));
     const auto roundedCode = EmitGlsl<GLSLstd450FClamp, IrType::F32>(state, EmitGlsl<GLSLstd450RoundEven, IrType::F32>(state, scaled), ConstantF32Value(state, 0.0f), ConstantF32Value(state, 65535.0f));
@@ -455,7 +468,13 @@ std::uint32_t ResultVector(SpirvValueEmitContext& ctx, const ImageEmitAccess& ac
     }
     std::uint32_t constantComponents = 0u;
     if (mem.dataBits == 32u && !dref && !gather && access.inst.Opcode() == IrOpcode::ImageSampleRaw && access.image.table == NoTable) {
-        constantComponents = state.module.SpecializationConstant(TypeU32(state), PipelineSpecialization::ImageComponentBase + mem.resource, 0u);
+        const auto& layout = state.program.Metadata().bindings;
+        if (layout.sampledImageStateCount != 0u) {
+            const auto packed = EmitShaderDataDwordLoad(state, layout.SampledImageStateDword() + mem.resource);
+            constantComponents = Binary(state, spv::OpShiftRightLogical, TypeU32(state), packed, ConstantU32(state, RuntimeAbi::SampledImageComponentShift));
+        } else {
+            constantComponents = state.module.SpecializationConstant(TypeU32(state), PipelineSpecialization::ImageComponentBase + mem.resource, 0u);
+        }
     }
     std::uint32_t component[4] = {};
     for (std::uint32_t index = 0; index < 4u; index++) {
