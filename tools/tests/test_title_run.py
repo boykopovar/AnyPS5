@@ -1437,6 +1437,17 @@ class PreparationTests(unittest.TestCase):
         self.assertIn("modules/libPlugin.prx", staged)
         self.assertEqual(len(commands), 3)
 
+    def test_prepare_only_autoruns_with_staged_libraries(self):
+        flags = ["--exclude-sce-module", "--autorun", "--omit-unavailable-dependencies"]
+        entry = {"relink": [*flags, "--autorun"]}
+        _, commands, _, _ = self.prepare_with_relinker_report("", entry)
+        self.assertEqual([command[1:-2] for command in commands], [flags, [*flags, "--autorun"]])
+
+    def test_prepare_does_not_defer_for_an_option_value(self):
+        entry = {"relink": ["--exclude-sce-module", "--omit-unavailable-dependencies"]}
+        _, commands, _, _ = self.prepare_with_relinker_report("", entry)
+        self.assertEqual(len(commands), 1)
+
     def test_prepare_relinks_once_when_no_other_module_is_needed(self):
         report = "Needed module not converted: libGone.prx at gone/libGone.prx; add --module-dir gone\n"
         executable, commands, staged, work = self.prepare_with_relinker_report(report)
