@@ -29,6 +29,10 @@ struct SpirvTargetOptions {
     bool fragmentDescriptorSet = false;
     bool float16DenormPreserve = false;
     bool spannedWaves = false;
+    bool meshSpannedWaves = false;
+    std::uint32_t meshMaxWorkgroupSizeX = 0u;
+    std::uint32_t meshMaxWorkgroupInvocations = 0u;
+    std::uint32_t meshMaxSharedMemoryBytes = 0u;
     bool spannedAnySubgroup = false;
     bool windowSelects = false;
     bool splitWaveGroups = false;

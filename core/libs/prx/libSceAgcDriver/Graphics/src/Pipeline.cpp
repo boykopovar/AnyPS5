@@ -1053,7 +1053,11 @@ Pipeline::Pipeline(const Context& context, const State& state, const VertexInput
     if (state.stages.mesh) {
         Require(context.meshShader, "device does not support VK_EXT_mesh_shader");
         const auto& mesh = *state.stages.mesh;
-        const auto invocations = state.stages.vertexWaveSize == 64u && context.subgroup.subgroupSize == 32u ? mesh.threadsPerGroup / 2u : mesh.threadsPerGroup;
+        const auto meshShader = std::ranges::find_if(shaders, [](const CompiledShader& shader) { return shader.stage == ShaderRecompiler::ShaderStage::Mesh && shader.program != nullptr; });
+        const bool spanned = meshShader != shaders.end() && meshShader->program->fullSubgroups;
+        const auto invocations = state.stages.vertexWaveSize == 64u && context.subgroup.subgroupSize == 32u
+            ? (spanned ? ((mesh.threadsPerGroup + 63u) / 64u) * 64u : mesh.threadsPerGroup / 2u)
+            : mesh.threadsPerGroup;
         ValidateMeshLimits(context, mesh, invocations);
     }
     const auto pushStages = DrawPushStages(PushConstantStages(shaders), state.tessellationCapture != nullptr && !state.stages.mesh);
@@ -1080,7 +1084,16 @@ Pipeline::Pipeline(const Context& context, const State& state, const VertexInput
             stages[i].stage = stage;
             stages[i].module = _modules[i];
             stages[i].pName = "main";
-            if (shaders[i].stage == ShaderRecompiler::ShaderStage::Mesh && context.meshWave32 && shader.hostSubgroupSize == 32u) stages[i].pNext = &meshSubgroup;
+            if (shaders[i].stage == ShaderRecompiler::ShaderStage::Mesh) {
+                if (shader.fullSubgroups) {
+                    Require(context.meshFullSubgroups, "a spanned wave64 mesh shader needs computeFullSubgroups on the mesh stage");
+                    stages[i].flags |= VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT;
+                    if (shader.hostSubgroupSize == 0u) stages[i].flags |= VK_PIPELINE_SHADER_STAGE_CREATE_ALLOW_VARYING_SUBGROUP_SIZE_BIT;
+                    else if (context.meshWave32 && shader.hostSubgroupSize == 32u) stages[i].pNext = &meshSubgroup;
+                } else if (context.meshWave32 && shader.hostSubgroupSize == 32u) {
+                    stages[i].pNext = &meshSubgroup;
+                }
+            }
             if (shaders[i].stage == ShaderRecompiler::ShaderStage::Fragment && context.pixelWave32 && shader.hostSubgroupSize == 32u) stages[i].pNext = &PixelWave32Subgroup;
             specializations.emplace_back(shader, context.atomicLockTable, state.meshLayerBase, state.meshLayerCount);
             stages[i].pSpecializationInfo = specializations.back().Info();

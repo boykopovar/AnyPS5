@@ -929,6 +929,12 @@ CompiledVariant emitVariant(const RecompileRequest& request, IrProgram& program)
     targetOptions.fragmentDescriptorSet = request.target.registrationModules;
     targetOptions.float16DenormPreserve = request.target.float16DenormPreserve;
     targetOptions.spannedWaves = request.target.spannedWaves;
+    targetOptions.meshSpannedWaves = request.target.meshSpannedWaves;
+    if (request.target.mesh) {
+        targetOptions.meshMaxWorkgroupSizeX = request.target.mesh->maxWorkgroupSize[0];
+        targetOptions.meshMaxWorkgroupInvocations = request.target.mesh->maxWorkgroupInvocations;
+        targetOptions.meshMaxSharedMemoryBytes = request.target.mesh->maxSharedMemoryBytes;
+    }
     targetOptions.spannedAnySubgroup = request.target.spannedAnySubgroup;
     targetOptions.windowSelects = request.target.windowSelects;
     targetOptions.splitWaveGroups = request.target.splitWaveGroups;
@@ -1000,6 +1006,7 @@ CompiledVariant emitVariant(const RecompileRequest& request, IrProgram& program)
     } catch (const SpannedWaveUnsupported& error) {
         std::fprintf(stderr, "[spanned-wave] 0x%llx falls back to two lanes per invocation: %s\n", static_cast<unsigned long long>(request.shader.codeAddress), error.what());
         targetOptions.spannedWaves = false;
+        targetOptions.meshSpannedWaves = false;
         result.spirv = spirvEmitter.Emit(program, inputInfo, bindings, targetOptions, &emitted);
     }
     if (registration && result.spirv.size() > request.target.registrationWordLimit) {

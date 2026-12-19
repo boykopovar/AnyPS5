@@ -50,6 +50,36 @@ const ShaderWorkgroupInputInfo* ShaderWorkgroupInputFor(const SpirvEmitterState&
     }
 }
 
+bool MeshSpannedWaveEligible(const SpirvEmitterState& state, const ShaderWorkgroupInputInfo& workgroup, const SpirvTargetOptions& target) {
+    if (state.program.Resources().stage != IrShaderStage::Mesh || !target.meshSpannedWaves || state.requirements.computeDerivatives) return false;
+    const std::uint32_t guestThreads = std::max(workgroup.threadsNum[0], 1u) * std::max(workgroup.threadsNum[1], 1u) * std::max(workgroup.threadsNum[2], 1u);
+    const std::uint32_t spannedThreads = ((guestThreads + 63u) / 64u) * 64u;
+    const std::uint32_t waves = spannedThreads / 64u;
+    if (target.meshMaxWorkgroupInvocations != 0u && spannedThreads > target.meshMaxWorkgroupInvocations) return false;
+    if (target.meshMaxWorkgroupSizeX != 0u && spannedThreads > target.meshMaxWorkgroupSizeX) return false;
+    if (target.meshMaxSharedMemoryBytes != 0u) {
+        std::uint64_t sharedBytes = std::max<std::uint64_t>(static_cast<std::uint64_t>(workgroup.ldsSizeDwords) * 4u, state.program.Info().sharedMemoryBytes);
+        sharedBytes += state.requirements.ldsLock ? 4ull : 0ull;
+        sharedBytes += 8ull;
+        sharedBytes += target.meshWindowBuffer && state.program.Metadata().vectorWindowSize != 0u ? 4ull : 0ull;
+        sharedBytes += state.program.Info().scratchDwords != 0u ? 4ull : 0ull;
+        if (state.inputInfo.vertex != nullptr) {
+            const auto& mesh = state.inputInfo.vertex->mesh;
+            if (target.meshBarycentricVertex) {
+                sharedBytes += 16ull * mesh.maxVertices * (1u + target.meshPerVertexLocations.size());
+            }
+            for (const auto& output : state.program.Info().outputs) {
+                if (output.kind == StageOutputKind::ViewportIndex || output.kind == StageOutputKind::Layer) {
+                    sharedBytes += 4ull * mesh.maxVertices;
+                }
+            }
+        }
+        sharedBytes += static_cast<std::uint64_t>(waves) * (64u + 4u) * 4u;
+        if (sharedBytes > target.meshMaxSharedMemoryBytes) return false;
+    }
+    return true;
+}
+
 std::uint32_t SplitWaveCount(const SpirvEmitterState& state, const ShaderWorkgroupInputInfo& workgroup) {
     const auto& program = state.program;
     if (program.Resources().stage != IrShaderStage::Compute || program.Metadata().splitState || state.inputInfo.compute == nullptr || state.inputInfo.compute->partialGroups) return 1u;
@@ -349,7 +379,9 @@ std::vector<std::uint32_t> SpirvEmitter::Emit(const IrProgram& program, const Sh
     const auto* workgroup = ShaderWorkgroupInputFor(state);
     const bool halfHost = workgroup != nullptr && program.WaveSize() == 64u && workgroup->hostSubgroupSize == 32u;
     state.splitWaves = halfHost && target.spannedWaves && target.splitWaveGroups && !state.requirements.computeDerivatives ? SplitWaveCount(state, *workgroup) : 1u;
-    state.spannedWave = halfHost && target.spannedWaves && program.Resources().stage == IrShaderStage::Compute && !state.requirements.computeDerivatives && (std::max(workgroup->threadsNum[0], 1u) * std::max(workgroup->threadsNum[1], 1u) * std::max(workgroup->threadsNum[2], 1u) == 64u || state.splitWaves > 1u);
+    const bool computeSpanned = halfHost && target.spannedWaves && program.Resources().stage == IrShaderStage::Compute && !state.requirements.computeDerivatives && (std::max(workgroup->threadsNum[0], 1u) * std::max(workgroup->threadsNum[1], 1u) * std::max(workgroup->threadsNum[2], 1u) == 64u || state.splitWaves > 1u);
+    const bool meshSpanned = halfHost && MeshSpannedWaveEligible(state, *workgroup, target);
+    state.spannedWave = computeSpanned || meshSpanned;
     state.laneCount = halfHost && !state.spannedWave ? 2u : 1u;
     state.spannedAnySubgroup = state.spannedWave && target.spannedAnySubgroup;
     state.spannedShuffleThroughMemory = state.spannedWave && target.spannedShuffleThroughMemory;
@@ -357,6 +389,7 @@ std::vector<std::uint32_t> SpirvEmitter::Emit(const IrProgram& program, const Sh
         const auto size = WorkgroupLocalSize(state, *workgroup);
         return size[0] * size[1] * size[2];
     }() : 0u;
+    state.spannedWavesPerGroup = state.spannedWave ? std::max(1u, workgroupThreads / 64u) : 1u;
     const bool faults = program.Info().usesDma || program.Info().usesFaultBuffer;
     state.narrowReadFirstLaneExchange = target.narrowReadFirstLaneExchange && state.requirements.readFirstLane && !faults &&
         program.Resources().stage == IrShaderStage::Compute && (program.WaveSize() == 32u || program.WaveSize() == 64u) &&
