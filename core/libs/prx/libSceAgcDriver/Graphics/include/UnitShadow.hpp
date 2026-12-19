@@ -103,6 +103,14 @@ std::size_t PublishShadow(std::uint64_t address, std::size_t bytes, PublishScope
 // No GpuMutex, no tracker: conservative (a unit with a generation and no publish counts), for
 // hook-free readers and a build's stage A.
 bool AnyShadowedOverlaps(std::uint64_t address, std::size_t bytes);
+struct ShadowReadRun {
+    std::uint64_t begin;
+    std::uint64_t end;
+    VkDeviceAddress address;
+    std::shared_ptr<ShadowSlab> slab;
+};
+bool ShadowReadsEnabled();
+std::optional<std::vector<ShadowReadRun>> ShadowReadRuns(std::uint64_t address, std::size_t bytes);
 bool AnyShadowedOverlaps(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges);
 bool LiveUnitsClear(std::uint64_t address, std::size_t bytes);
 bool AnyPublishInProgress();
@@ -164,6 +172,7 @@ struct ShadowBdaOverlay {
     std::uint64_t generation = 0;
     std::shared_ptr<ShadowSlab> slab;
     std::shared_ptr<ShadowSlabPin> pin;
+    bool readOnly = false;
 };
 std::vector<ShadowBdaOverlay> CollectShadowBdaOverlays(VkDevice device, std::uint64_t address, std::size_t bytes, bool writable);
 void FilterShadowOverlayWrites(VkDevice device, std::span<const ShadowBdaOverlay> overlays, std::span<const std::pair<std::uint64_t, std::uint64_t>> writtenPages);
