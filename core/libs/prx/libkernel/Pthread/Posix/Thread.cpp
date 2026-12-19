@@ -473,6 +473,10 @@ struct RegisterPthreadOnLoad {
             reinterpret_cast<decltype(sync.detach)>(scePthreadDetach),
             reinterpret_cast<decltype(sync.join)>(scePthreadJoin),
             scePthreadYield,
+            reinterpret_cast<decltype(sync.mutexTimedlock)>(scePthreadMutexTimedlock),
+            reinterpret_cast<decltype(sync.condTimedwait)>(scePthreadCondTimedwait),
+            __pthread_cleanup_push_imp_nid_postfix,
+            __pthread_cleanup_pop_imp_nid_postfix,
         };
         RegisterPthreadSyncForwards_nid_no_patch(&sync);
     }
