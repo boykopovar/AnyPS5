@@ -72,20 +72,33 @@ WebRtcSigslotSignal* Signal(WebRtcNetwork* network, std::size_t offset) {
     return reinterpret_cast<WebRtcSigslotSignal*>(reinterpret_cast<std::uintptr_t>(network) + offset);
 }
 
-bool WellFormedAllocation(const void* storage, std::size_t bytes) {
+bool ResolveAllocation(const void* storage, std::size_t bytes, const void*& base) {
+    if (!storage) {
+        base = nullptr;
+        return bytes == 0;
+    }
+    if (bytes < GuestStringStorage::LargeAllocation) {
+        base = storage;
+        return true;
+    }
+    if (reinterpret_cast<std::uintptr_t>(storage) < sizeof(void*))
+        return false;
     void* allocation = nullptr;
-    return bytes < GuestStringStorage::LargeAllocation ||
-           (GuestPtr<void* const>(static_cast<void* const*>(storage) - 1).CopyIn(allocation) && allocation);
+    if (!GuestPtr<void* const>(static_cast<void* const*>(storage) - 1).CopyIn(allocation) || !allocation)
+        return false;
+    base = allocation;
+    return true;
 }
 
-bool WellFormed(const WebRtcGuestString& string) {
+bool ResolveString(const WebRtcGuestString& string, const void*& base) {
+    base = nullptr;
     if (string.capacity < WebRtcGuestStringInlineCapacity || string.size > string.capacity)
         return false;
     if (string.capacity == WebRtcGuestStringInlineCapacity)
         return true;
     if (!string.pointer || string.capacity == std::numeric_limits<std::uint64_t>::max())
         return false;
-    return WellFormedAllocation(string.pointer, string.capacity + 1);
+    return ResolveAllocation(string.pointer, static_cast<std::size_t>(string.capacity) + 1, base);
 }
 
 void Release(const WebRtcGuestString& string) {
@@ -143,14 +156,49 @@ void CopyView(WebRtcStringView view, StringGuard& guard, const char* message) {
     CopyGuestTextOut(data, view.data, view.size, message);
 }
 
-bool WellFormedAddresses(const WebRtcNetwork& network) {
+bool ResolveAddresses(const WebRtcNetwork& network, const void*& base) {
+    base = nullptr;
     const auto begin = reinterpret_cast<std::uintptr_t>(network.ipsBegin);
     const auto end = reinterpret_cast<std::uintptr_t>(network.ipsEnd);
     const auto capacity = reinterpret_cast<std::uintptr_t>(network.ipsCapacity);
     if (!begin)
         return !end && !capacity;
-    return begin <= end && end <= capacity && (end - begin) % sizeof(WebRtcInterfaceAddress) == 0 &&
-           (capacity - begin) % sizeof(WebRtcInterfaceAddress) == 0 && WellFormedAllocation(network.ipsBegin, capacity - begin);
+    if (begin > end || end > capacity || (end - begin) % sizeof(WebRtcInterfaceAddress) != 0 ||
+        (capacity - begin) % sizeof(WebRtcInterfaceAddress) != 0)
+        return false;
+    return ResolveAllocation(network.ipsBegin, capacity - begin, base);
+}
+
+bool HasDuplicateAllocation(const WebRtcNetwork* network, const WebRtcNetworkAllocations& allocations) {
+    const std::array<const void*, 4> items{allocations.addresses, allocations.key, allocations.description, allocations.name};
+    for (std::size_t i = 0; i < items.size(); ++i) {
+        if (!items[i])
+            continue;
+        if (items[i] == network)
+            return true;
+        for (std::size_t j = i + 1; j < items.size(); ++j) {
+            if (items[i] == items[j])
+                return true;
+        }
+    }
+    return false;
+}
+
+WebRtcNetworkAllocations ValidateNetwork(WebRtcNetwork* network, WebRtcNetwork& image) {
+    if (!network)
+        throw std::invalid_argument("rtc::Network::~Network requires a network");
+    if (!GuestPtr<const WebRtcNetwork>(network).CopyIn(image))
+        throw std::invalid_argument("rtc::Network::~Network requires a readable network");
+    WebRtcNetworkAllocations allocations{};
+    if (!ResolveAddresses(image, allocations.addresses) ||
+        !ResolveString(image.key, allocations.key) ||
+        !ResolveString(image.description, allocations.description) ||
+        !ResolveString(image.name, allocations.name) ||
+        HasDuplicateAllocation(network, allocations))
+        throw std::invalid_argument("rtc::Network::~Network requires a well-formed network");
+    WebRtcSigslotCheckSignal(Signal(network, offsetof(WebRtcNetwork, signalNetworkPreferenceChanged)));
+    WebRtcSigslotCheckSignal(Signal(network, offsetof(WebRtcNetwork, signalTypeChanged)));
+    return allocations;
 }
 
 std::size_t AddressBytes(const WebRtcNetwork& network) {
@@ -201,15 +249,8 @@ void APS5_VABI _ZN3rtc7NetworkC1ENSt8__sce_v217basic_string_viewIcNS1_11char_tra
 }
 
 void APS5_VABI _ZN3rtc7NetworkD1Ev_nid_postfix(WebRtcNetwork* network) {
-    if (!network)
-        throw std::invalid_argument("rtc::Network::~Network requires a network");
     WebRtcNetwork image{};
-    if (!GuestPtr<const WebRtcNetwork>(network).CopyIn(image))
-        throw std::invalid_argument("rtc::Network::~Network requires a readable network");
-    if (!WellFormedAddresses(image) || !WellFormed(image.key) || !WellFormed(image.description) || !WellFormed(image.name))
-        throw std::invalid_argument("rtc::Network::~Network requires a well-formed network");
-    WebRtcSigslotCheckSignal(Signal(network, offsetof(WebRtcNetwork, signalNetworkPreferenceChanged)));
-    WebRtcSigslotCheckSignal(Signal(network, offsetof(WebRtcNetwork, signalTypeChanged)));
+    ValidateNetwork(network, image);
     GuestStringStorage::Deallocate(image.ipsBegin, AddressBytes(image));
     Release(image.key);
     Release(image.description);
@@ -218,4 +259,9 @@ void APS5_VABI _ZN3rtc7NetworkD1Ev_nid_postfix(WebRtcNetwork* network) {
     WebRtcSigslotDestroySignal(Signal(network, offsetof(WebRtcNetwork, signalTypeChanged)));
 }
 
+}
+
+WebRtcNetworkAllocations WebRtcNetworkValidate(WebRtcNetwork* network) {
+    WebRtcNetwork image{};
+    return ValidateNetwork(network, image);
 }

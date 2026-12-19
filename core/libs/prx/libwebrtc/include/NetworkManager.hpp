@@ -63,6 +63,15 @@ struct WebRtcNetworkManagerBase {
     std::uint16_t nextAvailableNetworkId;
 };
 
+struct WebRtcNetworkAllocations {
+    const void* addresses;
+    const void* key;
+    const void* description;
+    const void* name;
+};
+
+WebRtcNetworkAllocations WebRtcNetworkValidate(WebRtcNetwork* network);
+
 static_assert(sizeof(WebRtcSigslotSignal) == 56);
 static_assert(offsetof(WebRtcSigslotSignal, eraseCurrentIterator) == 48);
 static_assert(sizeof(WebRtcInterfaceAddress) == 32);
