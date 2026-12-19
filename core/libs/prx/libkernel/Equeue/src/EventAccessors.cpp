@@ -1,4 +1,5 @@
 #include "prx/libkernel/include/Api.hpp"
+#include <cerrno>
 #include <cstdint>
 #include <cstddef>
 #include <stdexcept>
@@ -7,11 +8,18 @@
 #include "prx/libc/include/General.hpp"
 #include "prx/libkernel/Equeue/Equeue.hpp"
 
-static const KernelEvent& requireEvent(const KernelEvent* ev, const char* caller) {
+static KernelEvent requireEvent(const KernelEvent* ev, const char* caller) {
     if (ev == nullptr) {
         throw std::runtime_error(std::string(caller) + ": null event");
     }
-    return *ev;
+    KernelEvent copy{};
+    const int savedErrno = errno;
+    const bool copied = GuestCopyIn_nid_no_patch(&copy, ev, sizeof(copy));
+    errno = savedErrno;
+    if (!copied) {
+        GuestFault_nid_no_patch(caller);
+    }
+    return copy;
 }
 
 extern "C" {
@@ -21,7 +29,7 @@ intptr_t APS5_VABI sceKernelGetEventData(const KernelEvent* ev) {
 }
 
 int APS5_VABI sceKernelGetEventError(const KernelEvent* ev) {
-    const KernelEvent& event = requireEvent(ev, __func__);
+    const KernelEvent event = requireEvent(ev, __func__);
     if (event.fflags == 0) {
         return 0;
     }
