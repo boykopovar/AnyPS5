@@ -3,6 +3,7 @@
 #include <array>
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstddef>
@@ -55,6 +56,10 @@ constexpr int RUDP_POLL_OP_ADD = 1;
 constexpr int RUDP_POLL_OP_MODIFY = 2;
 constexpr int RUDP_POLL_OP_REMOVE = 3;
 constexpr uint64_t RUDP_POLL_WAIT_MAX_USEC = static_cast<uint64_t>(std::numeric_limits<int64_t>::max() / 2000);
+constexpr uint64_t RUDP_PROCESS_EVENTS_SLACK_USEC = 125;
+constexpr uint64_t RUDP_PROCESS_EVENTS_SLEEP_USEC = 1000000;
+constexpr uint64_t RUDP_PROCESS_EVENTS_MAX_DEADLINE_USEC =
+    static_cast<uint64_t>(std::numeric_limits<uint32_t>::max()) + RUDP_PROCESS_EVENTS_SLACK_USEC;
 
 constexpr int RUDP_POOL_MIN_SIZE = 0xC58;
 constexpr std::uintptr_t RUDP_POOL_ALIGNMENT = 8;
@@ -733,6 +738,7 @@ int APS5_VABI sceRudpProcessEvents(std::uint64_t timeout) {
     if (g_internal_io_thread_enabled) {
         return RUDP_ERROR_INTERNAL_IO_THREAD_ENABLED;
     }
+    const auto start = std::chrono::steady_clock::now();
     for (const auto& [socketId, vport] : g_held_bindings) {
         release_binding(socketId, vport);
     }
@@ -751,7 +757,24 @@ int APS5_VABI sceRudpProcessEvents(std::uint64_t timeout) {
         handler(RUDP_EVENT_SOCKET_RELEASED, socketId, nullptr, 0, nullptr, 0, arg);
         lk.lock();
     }
-    return 0;
+    if (timeout == 0) {
+        return 0;
+    }
+    for (;;) {
+        const auto elapsed = static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start).count());
+        const std::uint64_t counted = timeout <= RUDP_PROCESS_EVENTS_MAX_DEADLINE_USEC
+            ? elapsed
+            : static_cast<std::uint32_t>(elapsed);
+        if (counted + RUDP_PROCESS_EVENTS_SLACK_USEC >= timeout) {
+            return 0;
+        }
+        const std::uint64_t remaining = timeout - counted - RUDP_PROCESS_EVENTS_SLACK_USEC;
+        const std::uint64_t sleepUsec = std::min(remaining, RUDP_PROCESS_EVENTS_SLEEP_USEC);
+        lk.unlock();
+        TimedWait::SleepNanos(sleepUsec * 1000u);
+        lk.lock();
+    }
 }
 
 int APS5_VABI sceRudpNetReceived(int socketId, const void* data, std::size_t dataSize, const void* sourceAddress, std::uint32_t sourceAddressSize) {
