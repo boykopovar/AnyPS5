@@ -1303,12 +1303,14 @@ class PreparationTests(unittest.TestCase):
         build = self.root / "build"
         (build / "core/libs/libs").mkdir(parents=True)
         (build / "core/libs/libs/libkernel.prx").write_bytes(b"host runtime")
+        (build / "core/libs/libs/libkernel_sys.prx").write_bytes(b"split kernel")
         (build / "core/libs/libs/libmimalloc.so").write_bytes(b"allocator runtime")
         work = self.root / "work"
         work.mkdir()
         entry = {"relink": ["--module-dir", "Media/Plugins"]}
 
         def convert(command, **kwargs):
+            self.assertEqual((work / "libs/libkernel_sys.prx").read_bytes(), b"split kernel")
             Path(command[-1]).write_bytes(b"converted executable")
             return subprocess.CompletedProcess(command, 0)
 
@@ -1421,6 +1423,30 @@ class PreparationTests(unittest.TestCase):
         self.assertEqual(commands[1][1:-2], ["--module-dir", "modules"])
         self.assertEqual(staged, ["eboot.elf", "modules/libPlugin.prx", "sce_module/libc.prx"])
         self.assertEqual((work / "libs/libShipped.prx").read_bytes(), b"shipped library")
+
+    def test_prepare_discovers_before_omitting_unavailable_dependencies(self):
+        def report(command, work, number):
+            if (work / "libs").exists():
+                return 0, "", b"final"
+            return 0, "Needed module not converted: libPlugin.prx at modules/libPlugin.prx; add --module-dir modules\n", b"scan"
+
+        entry = {"relink": ["--omit-unavailable-dependencies"]}
+        executable, commands, staged, work = self.prepare_with_relinker_report(report, entry)
+        self.assertEqual(executable.read_bytes(), b"final")
+        self.assertEqual(commands[-1][1:-2], ["--module-dir", "modules", "--omit-unavailable-dependencies"])
+        self.assertIn("modules/libPlugin.prx", staged)
+        self.assertEqual(len(commands), 3)
+
+    def test_prepare_only_autoruns_with_staged_libraries(self):
+        flags = ["--exclude-sce-module", "--autorun", "--omit-unavailable-dependencies"]
+        entry = {"relink": [*flags, "--autorun"]}
+        _, commands, _, _ = self.prepare_with_relinker_report("", entry)
+        self.assertEqual([command[1:-2] for command in commands], [flags, [*flags, "--autorun"]])
+
+    def test_prepare_does_not_defer_for_an_option_value(self):
+        entry = {"relink": ["--exclude-sce-module", "--omit-unavailable-dependencies"]}
+        _, commands, _, _ = self.prepare_with_relinker_report("", entry)
+        self.assertEqual(len(commands), 1)
 
     def test_prepare_relinks_once_when_no_other_module_is_needed(self):
         report = "Needed module not converted: libGone.prx at gone/libGone.prx; add --module-dir gone\n"
