@@ -357,7 +357,7 @@ public:
         return userData;
     }
 
-    ShaderRecompiler::RecompileResult Vertex(std::span<const std::uint32_t> code, const std::vector<std::uint32_t>& userData, bool runtimeFetch = false) const {
+    ShaderRecompiler::RecompileResult Vertex(std::span<const std::uint32_t> code, const std::vector<std::uint32_t>& userData, bool runtimeFetch = false, std::int32_t instanceSgpr = static_cast<std::int32_t>(StartInstanceSgpr)) const {
         ShaderRecompiler::ShaderVertexStageInfo info{};
         info.resourcesNum = 2;
         info.resources[0].fields = {BufferTable[0], BufferTable[1], BufferTable[2], BufferTable[3]};
@@ -379,7 +379,7 @@ public:
         };
         request.useCache = false;
         auto result = ShaderRecompiler::Recompile(request);
-        if (!runtimeFetch) Require(result.vertexOffsetSgpr == static_cast<std::int32_t>(BaseVertexSgpr) && result.instanceOffsetSgpr == static_cast<std::int32_t>(StartInstanceSgpr), "the fetch adds of s16 and s17 were not folded into the draw (vertex " + std::to_string(result.vertexOffsetSgpr) + ", instance " + std::to_string(result.instanceOffsetSgpr) + ")");
+        if (!runtimeFetch) Require(result.vertexOffsetSgpr == static_cast<std::int32_t>(BaseVertexSgpr) && result.instanceOffsetSgpr == instanceSgpr, "the fetch adds of s16 and s17 were not folded into the draw as expected (vertex " + std::to_string(result.vertexOffsetSgpr) + ", instance " + std::to_string(result.instanceOffsetSgpr) + ")");
         return result;
     }
 
@@ -505,6 +505,7 @@ std::string Analysis(Fixture& fixture) {
         std::span<const std::uint32_t> code;
         bool vertex;
         bool instance;
+        std::int32_t instanceSgpr = static_cast<std::int32_t>(StartInstanceSgpr);
     };
     const std::array<Case, 12> cases{{
         {"a program that copies v5 and v8 before its fetch adds", VertexCode, true, true},
@@ -513,7 +514,7 @@ std::string Analysis(Fixture& fixture) {
         {"a program whose vertex add is a clamped v_sad_u32", ClampCode, true, false},
         {"a program that adds s16 twice", TwiceCode, true, false},
         {"a program that writes EXEC before its fetch adds", ExecCode, true, true},
-        {"a program that writes another add's carry to s17 before its fetch adds", CarryWriteCode, false, true},
+        {"a program that writes another add's carry to s17 before its fetch adds, so s17 is not folded", CarryWriteCode, false, false, -1},
         {"a program whose s16 add writes v0, not v5", OtherVgprCode, true, false},
         {"a program whose vertex add is an unclamped v_sad_u32", SadCode, false, false},
         {"a program that sets every EXEC bit with s_mov_b64 before its fetch adds", ExecAllCode, false, false},
@@ -523,7 +524,7 @@ std::string Analysis(Fixture& fixture) {
     const auto userData = fixture.UserData(0x51u, 0x62u);
     std::string failures;
     for (const auto& entry : cases) {
-        const auto result = fixture.Vertex(entry.code, userData);
+        const auto result = fixture.Vertex(entry.code, userData, false, entry.instanceSgpr);
         char line[256];
         std::snprintf(line, sizeof(line), "%s: folded value observable outside the fetch add: vertex %d instance %d; expected %d %d\n", entry.what, result.vertexOffsetShared ? 1 : 0, result.instanceOffsetShared ? 1 : 0, entry.vertex ? 1 : 0, entry.instance ? 1 : 0);
         std::cout << line;

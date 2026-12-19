@@ -93,6 +93,16 @@ int NoCarryOffsets() {
             std::fprintf(stderr, "wave%u: an offset register an earlier s_cmov_b32 may have overwritten: loads=%zu vertex=%d instance=%d\n", wave, conditional.loads.size(), conditional.vertexOffsetSgpr, conditional.instanceOffsetSgpr);
             ++failures;
         }
+        const auto relative = prefixed({0xbea84900u});
+        if (!relative.loads.empty() || relative.vertexOffsetSgpr != -1 || relative.instanceOffsetSgpr != -1) {
+            std::fprintf(stderr, "wave%u: a lift or an offset survived an earlier s_movrelsd_2_b32: loads=%zu vertex=%d instance=%d\n", wave, relative.loads.size(), relative.vertexOffsetSgpr, relative.instanceOffsetSgpr);
+            ++failures;
+        }
+        const auto carryOut = prefixed({0xd70f1102u, 0x00020100u});
+        if (carryOut.loads.size() != 1 || carryOut.vertexOffsetSgpr != 16 || carryOut.instanceOffsetSgpr != -1) {
+            std::fprintf(stderr, "wave%u: an offset register an earlier add's carry-out overwrote: loads=%zu vertex=%d instance=%d\n", wave, carryOut.loads.size(), carryOut.vertexOffsetSgpr, carryOut.instanceOffsetSgpr);
+            ++failures;
+        }
         const auto unrelated = prefixed({0xbe920380u});
         if (unrelated.vertexOffsetSgpr != 16 || unrelated.instanceOffsetSgpr != 17) {
             std::fprintf(stderr, "wave%u: an earlier write to another user register dropped the offsets: vertex=%d instance=%d\n", wave, unrelated.vertexOffsetSgpr, unrelated.instanceOffsetSgpr);
