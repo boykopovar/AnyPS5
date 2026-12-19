@@ -63,6 +63,20 @@ struct FlipWork {
     std::shared_ptr<FlipWork> previous;
 };
 
+struct CaptureCommandRange {
+    static constexpr std::uint64_t HashStart = 0xcbf29ce484222325ull;
+
+    static std::uint64_t Hash(std::span<const std::byte> bytes, std::uint64_t value = HashStart) {
+        for (const auto byte : bytes) value = (value ^ std::to_integer<std::uint8_t>(byte)) * 0x100000001b3ull;
+        return value;
+    }
+
+    std::uint64_t address = 0;
+    std::uint64_t bytes = 0;
+    std::uint64_t hash = 0;
+    bool operator==(const CaptureCommandRange&) const = default;
+};
+
 struct Submission {
     std::uint64_t serial;
     std::uint32_t queue;
@@ -100,6 +114,10 @@ struct Submission {
         const std::uint32_t* origin = nullptr;
     };
     std::vector<RewindReturn> rewindReturns;
+    const std::uint32_t* source = nullptr;
+    std::size_t sourceWords = 0;
+    std::size_t directWords = 0;
+    const Submission* rewindParent = nullptr;
     using PreparedWaits = std::map<std::pair<std::uint32_t, std::uint32_t>, std::shared_ptr<IRenderingWait>>;
     struct IndirectSegment {
         std::size_t start;
