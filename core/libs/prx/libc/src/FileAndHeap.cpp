@@ -12,6 +12,7 @@
 #include <mutex>
 #include <new>
 #include <stdexcept>
+#include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
@@ -1532,16 +1533,43 @@ void APS5_VABI rewind_nid_postfix(FileStream* stream) {
     stream->ClearError();
 }
 
+static std::string CopyFputsGuestText(const char* str) {
+    std::string text;
+#ifdef _WIN32
+    SYSTEM_INFO info{};
+    GetSystemInfo(&info);
+    const std::size_t page = info.dwPageSize;
+#else
+    const long queried = sysconf(_SC_PAGESIZE);
+    const std::size_t page = queried > 0 ? static_cast<std::size_t>(queried) : 4096;
+#endif
+    const auto start = reinterpret_cast<std::uintptr_t>(str);
+    for (std::size_t offset = 0;;) {
+        if (start > std::numeric_limits<std::uintptr_t>::max() - offset) GuestFault_nid_no_patch("fputs_nid_postfix");
+        const auto current = start + offset;
+        const auto remaining = page - current % page;
+        std::string chunk(remaining, '\0');
+        if (!GuestCopyIn_nid_no_patch(chunk.data(), reinterpret_cast<const void*>(current), remaining)) GuestFault_nid_no_patch("fputs_nid_postfix");
+        if (const auto* end = static_cast<const char*>(std::memchr(chunk.data(), 0, remaining))) {
+            text.append(chunk.data(), static_cast<std::size_t>(end - chunk.data()));
+            return text;
+        }
+        text.append(chunk);
+        offset += remaining;
+    }
+}
+
 int APS5_VABI fputs_nid_postfix(const char* str, FileStream* stream) {
     if (!str) GuestFault_nid_no_patch(__func__);
     const FileStreamOperation_nid_no_patch operation(stream);
     if (stream && !operation.Open()) return -1;
     auto* native = GetStreamHandle(stream);
     stream->Orientation(-1);
-    if (*str != '\0' && !stream->SwitchToWriting()) return -1;
+    const std::string text = CopyFputsGuestText(str);
+    if (!text.empty() && !stream->SwitchToWriting()) return -1;
     const int previousError = errno;
     errno = 0;
-    const int result = std::fputs(str, native);
+    const int result = std::fputs(text.c_str(), native);
     const int nativeError = errno;
     if (result == EOF) stream->DropFailedUnbufferedWrite();
     stream->SyncStatus();
