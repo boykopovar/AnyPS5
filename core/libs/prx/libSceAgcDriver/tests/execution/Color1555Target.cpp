@@ -300,7 +300,7 @@ void TargetTests(AgcDriver::VulkanDevice& device, Block& block, std::uint32_t at
             {0x206, 0x43f}, {0x204, 0x80000}, {0x205, 0x240},
             {0x8e, 0x9}, {0x8f, 0xf}, {0x202, 0xcc0010},
             {0x1c4, 0}, {0x1c5, Float32Export}, {0x1c3, 4}, {0x1e0, BlendEnable | SeparateAlpha | SourceAlphaOne | ConstantColor},
-            {0x105, std::bit_cast<std::uint32_t>(8.0f / 31.0f)}, {0x107, std::bit_cast<std::uint32_t>(24.0f / 31.0f)},
+            {0x105, std::bit_cast<std::uint32_t>(8.0f / 31.0f)}, {0x106, std::bit_cast<std::uint32_t>(24.0f / 31.0f)},
             {0xc, 0}, {0xd, Extent},
             {0x81, 0x80000000}, {0x82, Extent},
             {0x90, 0x80000000}, {0x91, Extent},
