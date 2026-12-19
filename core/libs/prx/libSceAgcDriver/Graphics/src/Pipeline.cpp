@@ -1,5 +1,6 @@
 #include "prx/libSceAgcDriver/Graphics/include/InlineList.hpp"
 #include "prx/libSceAgcDriver/Execution/include/HostStall.hpp"
+#include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PerformanceOverlay.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PerformanceTimer.hpp"
@@ -1357,20 +1358,23 @@ Pipeline::Pipeline(const Context& context, const State& state, const VertexInput
         }
         const VkPipelineCache pipelineCache = (state.stages.tessellation || barycentricPatches || state.rectList) && !context.tessellationPipelineCache ? VK_NULL_HANDLE : context.pipelineCache;
         if (PipelineBuildStartLogging()) LogPipelineBuildStart(libraries ? std::string("graphics libraries") : "graphics, libraries refused: " + std::string(PipelineLibraryPathName(libraryPath)), shaders);
-        if (libraries) pipeline = LinkPipelineFromLibraries(context, pipelineInfo, rendering, layoutInfo, keys, &optimized, false, _modules);
-        else {
-            auto pipelineCacheLock = context.LockPipelineCacheForUse();
-            Check(context.Function<PFN_vkCreateGraphicsPipelines>("vkCreateGraphicsPipelines")(context.device, pipelineCache, 1, &pipelineInfo, nullptr, &pipeline), "vkCreateGraphicsPipelines");
-        }
-        if (alternateAlpha) {
-            blend.pAttachments = secondChannels.data();
-            auto pipelineCacheLock = context.LockPipelineCacheForUse();
-            Check(context.Function<PFN_vkCreateGraphicsPipelines>("vkCreateGraphicsPipelines")(context.device, pipelineCache, 1, &pipelineInfo, nullptr, &secondChannel), "vkCreateGraphicsPipelines");
-        }
-        if (state.depthBiasPerFace) {
-            raster.cullMode = VK_CULL_MODE_FRONT_BIT;
-            auto pipelineCacheLock = context.LockPipelineCacheForUse();
-            Check(context.Function<PFN_vkCreateGraphicsPipelines>("vkCreateGraphicsPipelines")(context.device, pipelineCache, 1, &pipelineInfo, nullptr, &backFaces), "vkCreateGraphicsPipelines");
+        {
+            const PipelineBuildClockPause pause(HostStall::guestBlocking && !PipelineJournalReplaying());
+            if (libraries) pipeline = LinkPipelineFromLibraries(context, pipelineInfo, rendering, layoutInfo, keys, &optimized, false, _modules);
+            else {
+                auto pipelineCacheLock = context.LockPipelineCacheForUse();
+                Check(context.Function<PFN_vkCreateGraphicsPipelines>("vkCreateGraphicsPipelines")(context.device, pipelineCache, 1, &pipelineInfo, nullptr, &pipeline), "vkCreateGraphicsPipelines");
+            }
+            if (alternateAlpha) {
+                blend.pAttachments = secondChannels.data();
+                auto pipelineCacheLock = context.LockPipelineCacheForUse();
+                Check(context.Function<PFN_vkCreateGraphicsPipelines>("vkCreateGraphicsPipelines")(context.device, pipelineCache, 1, &pipelineInfo, nullptr, &secondChannel), "vkCreateGraphicsPipelines");
+            }
+            if (state.depthBiasPerFace) {
+                raster.cullMode = VK_CULL_MODE_FRONT_BIT;
+                auto pipelineCacheLock = context.LockPipelineCacheForUse();
+                Check(context.Function<PFN_vkCreateGraphicsPipelines>("vkCreateGraphicsPipelines")(context.device, pipelineCache, 1, &pipelineInfo, nullptr, &backFaces), "vkCreateGraphicsPipelines");
+            }
         }
         for (const auto module : _modules) context.Function<PFN_vkDestroyShaderModule>("vkDestroyShaderModule")(context.device, module, nullptr);
         _modules.clear();
@@ -2015,7 +2019,11 @@ std::shared_ptr<Pipeline> CachedPipeline(const Context& context, const State& st
             if (mutex.use_count() == 1) store.builds.erase(key);
         }
     } build{store, buildKey, std::move(buildMutex), {}};
-    build.lock = std::unique_lock(*build.mutex);
+    build.lock = std::unique_lock(*build.mutex, std::try_to_lock);
+    if (!build.lock) {
+        const PipelineBuildClockPause pause(HostStall::guestBlocking && !PipelineJournalReplaying());
+        build.lock.lock();
+    }
     {
         std::lock_guard lock(store.mutex);
         bool collision = false;

@@ -3,7 +3,9 @@
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/PipelineLibrary.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Pipeline.hpp"
 #include "prx/libSceAgcDriver/Submit/include/Dcb.hpp"
+#include "prx/libkernel/Time/include/Time.hpp"
 #include "VulkanTestDevice.hpp"
 #include "ControlFlow/RequestSerializer.hpp"
 #include "Recompiler.hpp"
@@ -153,6 +155,35 @@ unsigned BrightestColorByte() {
     unsigned brightest = 0;
     for (const auto value : ColorMemory) brightest = std::max(brightest, static_cast<unsigned>(value));
     return brightest;
+}
+
+void GraphicsPipelineClockTests(bool enabled) {
+    Require(KernelGuestClockPauseEnabled_nid_no_patch() == enabled, "unexpected clock setting for the graphics pipeline test");
+    Registered(TriangleVertexHeader, TriangleVertexCode.data(), sizeof(TriangleVertexCode), 2);
+    Registered(ConstantPixelHeader, ConstantPixelCode.data(), sizeof(ConstantPixelCode), 1);
+    ColorMemory.fill(std::byte{0});
+    PixelConstant[0] = 0.25f;
+    const auto before = AgcDriver::Graphics::PipelineStoreTotals();
+    const auto initial = KernelGuestClockPauseGeneration_nid_no_patch();
+    SubmitConstantDraws(1);
+    const auto cold = KernelGuestClockPauseGeneration_nid_no_patch();
+    const auto built = AgcDriver::Graphics::PipelineStoreTotals();
+    Require(built.misses == before.misses + 1, "the first draw did not build a graphics pipeline");
+    Require(BrightestColorByte() == 64, "the first draw produced the wrong pixel");
+    PixelConstant[0] = 1.0f;
+    SubmitConstantDraws(1);
+    const auto warm = KernelGuestClockPauseGeneration_nid_no_patch();
+    const auto hit = AgcDriver::Graphics::PipelineStoreTotals();
+    Require(hit.misses == built.misses && hit.hits > built.hits, "the second draw did not hit the graphics pipeline store");
+    Require(BrightestColorByte() == 255, "the second draw did not refresh the pixel");
+    Require(warm == cold, "a graphics pipeline hit held the guest clock");
+    std::cout << "Graphics clock holds on miss " << cold - initial << ", on hit " << warm - cold << '\n';
+    Require(enabled ? cold == initial + 1 : cold == initial, "unexpected guest clock hold count on a graphics pipeline miss");
+    if (enabled) {
+        KernelPauseGuestClock_nid_no_patch();
+        KernelResumeGuestClock_nid_no_patch();
+        Require(KernelGuestClockPauseGeneration_nid_no_patch() == warm + 1, "graphics pipeline creation left the clock paused");
+    }
 }
 
 void ThirdDrawHitsTheCache(bool libraries) {
@@ -653,6 +684,11 @@ int main(int argc, char** argv) {
             if (!device) return VulkanTestSkipped;
             libraries = device->GraphicsPipelineLibraries();
             bufferBackedPixelLds = device->Target().largePixelFunctionLdsBuffer;
+        }
+        if (argc == 2 && (std::string_view(argv[1]) == "--graphics-clock" || std::string_view(argv[1]) == "--graphics-clock-off")) {
+            GraphicsPipelineClockTests(std::string_view(argv[1]) == "--graphics-clock");
+            AgcDriverShutdown_nid_postfix();
+            return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "uniform-records") {
             CheckUniformIndirectRecords(bufferBackedPixelLds);
