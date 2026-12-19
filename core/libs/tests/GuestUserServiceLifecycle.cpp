@@ -13,6 +13,7 @@
 #include <source_location>
 #include <cerrno>
 #include <stdexcept>
+#include <string_view>
 #include "prx/libSceUserService/Export.cpp"
 
 namespace {
@@ -22,6 +23,16 @@ void Require(bool value, std::source_location location = std::source_location::c
         std::fprintf(stderr, "UserService lifecycle failure at line %u\n", location.line());
         std::abort();
     }
+}
+
+template<typename TCall>
+bool Faults(TCall call) {
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        return std::string_view(error.what()).find("faults on") != std::string_view::npos;
+    }
+    return false;
 }
 
 template <typename Predicate>
@@ -320,9 +331,8 @@ void TestInitialUserLogout() {
 }
 
 void TestThreadPriority() {
-    errno = 71;
-    Require(sceUserServiceInitialize(reinterpret_cast<const UserServiceInitParam*>(0x10)) == USER_SERVICE_ERROR_INVALID_ARGUMENT);
-    Require(errno == 71);
+    Require(Faults([] { sceUserServiceInitialize(reinterpret_cast<const UserServiceInitParam*>(0x10)); }));
+    RequireNotInitialized();
     for (int priority : {0, 0xFF, 0x300, -1}) {
         Require(InitializeWithPriority(priority) == USER_SERVICE_ERROR_INVALID_ARGUMENT);
         Require(sceUserServiceInitialize2(priority, 1) == USER_SERVICE_ERROR_INVALID_ARGUMENT);

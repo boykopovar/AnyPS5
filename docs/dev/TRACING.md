@@ -20,7 +20,7 @@ Set a switch before starting the emulator. Unless noted, any value enables it. M
 | `APS5_TRACE_MEMORY` | Direct-memory allocation, mapping and protection operations, and direct-memory and virtual queries whose `info_size` truncates the result. |
 | `APS5_TRACE_PREPARATION_WAIT` | Shader preparation tasks moved to the front of the queue to satisfy a waiting caller. |
 | `APS5_TRACE_SSE4A` | Each emulated SSE4A instruction once per guest instruction address (Windows). |
-| `APS5_TRACE_SYNC` | Event-flag and semaphore operations and their wait and wake results. |
+| `APS5_TRACE_SYNC` | Event-flag and semaphore operations and their wait and wake results. The value `ring` records semaphore operations into a memory ring of the last 65,536 operations instead of logging them one by one; the ring is written out only by the crash and abort reports, as the operation, object, name, thread, microsecond time and per-operation values of each record. `ring:<name>` narrows the records to the signals and wait ends of the semaphore of that name. |
 | `APS5_TRACE_TIMERS` | Timing measurements for the host wait primitives used by the emulator. |
 | `APS5_TRACE_UDS` | Universal Data System events posted to a context, and the trophy title data it cannot find. |
 | `APS5_TRACE_USLEEP` | Every 2,000 `sceKernelUsleep` calls, the call sites that sleep most, with their call counts and requested delays. Calls made through `sceNetUsleep` and by the `APS5_TRACE_TIMERS` measurement on Windows are counted too, under a libSceNet or libkernel address. Guest `usleep` calls are not counted. |
@@ -148,11 +148,68 @@ This requires event timestamps. Summary intervals alone cannot show which scopes
    non-waiting CPU tracks with open slices and presence of GPU slices. Nested GPU ranges count once.
 4. **Inspect waits.** Each exclusive wait is split into time overlapping GPU activity, time with only other
    CPU work and time with neither recorded. Coincidence alone cannot identify what woke a thread.
+5. **Follow recorder batches.** Across the capture, match each unique GPU batch ID to the end of the last
+   CPU slice carrying that ID. The signed gap is GPU start minus CPU end. The digest ranks nonnegative gaps
+   (`gaps`, largest first) separately from negative ones (`negative_gaps`, most negative first).
+   Each list gets its own `--top` limit. The CPU tag is thread-local and can persist across scopes.
+   `gpu_finished_before_cpu` counts negative matches where the GPU ended at or before the last tagged
+   CPU slice began. Check these tags before attributing a delay to the GPU.
+   A negative gap means the GPU batch started before the CPU slice ended. It may even have finished
+   before that slice began. CPU slice ends are only a proxy for submission. Frame shift is the GPU frame
+   index minus the CPU frame index when both timestamps fall inside known frames.
+   Each ID with multiple GPU batches counts once as ambiguous, even without a CPU match. GPU-only IDs
+   have exactly one GPU batch and no CPU slice. CPU-only IDs have no GPU batch. The gap table quotes
+   string IDs to distinguish them from integers.
 
 `--top` limits each ranked list. The concurrency table and counts always cover all retained data.
 `--thread` filters the source tracks before analysis, so include `gpu` when studying CPU and GPU overlap.
 Folded counters have no individual slice boundaries. Short folded scopes, dropped events and missing GPU
 timestamps can all leave apparent gaps. See [performance tracing](BUILD.md#performance-trace) for capture limits.
+
+### Finding the largest changes between two scenes
+
+If the same scene begins at complete frame index 2 in the baseline and 5 in the candidate, compare
+the next ten frames from each start:
+
+```sh
+python tools/trace_diff.py before.json.gz after.json.gz --a-frames 2:10 --b-frames 5:10 --top 3 --json
+```
+
+Inspect `slices` for the three largest absolute changes in milliseconds per frame. A drop from 6 ms
+to 2 ms gives `delta_ms_per_frame` of -4 and ranks ahead of a 3 ms increase. A slice missing on one
+side contributes zero there. Check capture losses before interpreting a missing slice as eliminated work.
+Use `--top 0` to keep the frame and thread comparison with an empty slice list.
+
+### Comparing shader work on slow presents
+
+Capture the same scene twice and choose a frame budget in milliseconds. For example:
+
+```sh
+python tools/shader_stutter.py cold.json.gz --compare warm.json.gz --budget-ms 16.667
+```
+
+Only frames longer than the budget appear in each `slow` list. Both `slow_count_delta` and `overlap_delta_ms`
+subtract the first capture from the second. Compare the frame counts too, since the overlap delta uses
+totals across slow frames. Within a frame, `overlap_ms` counts overlapping shader work once. Adding the
+`by_phase_ms` values can count the same time twice.
+
+Overlap alone cannot establish what delayed a present. Standard traces lack shader identities. For per-shader
+misses, supply `--jobs` and `--compare-jobs` from instrumented runs using each capture's clock. Run
+`python tools/shader_stutter.py --help` for the job fields.
+
+For example, save these instrumented records as `jobs.json` and run
+`python tools/shader_stutter.py cold.json.gz --jobs jobs.json --budget-ms 16` on the matching capture.
+
+```json
+[
+  {"shader":"vs0","queued_us":1000,"start_us":4000,"end_us":9000,"cache":"miss"},
+  {"shader":"vs0","queued_us":10000,"start_us":10000,"end_us":10100,"cache":"hit"}
+]
+```
+
+The miss waits 3 ms in the queue and runs for 5 ms, so `longest_ms.vs0` is 5. Only the part of
+the execution interval inside a slow frame contributes to that frame's `by_phase_ms.job`.
+The hit brings `hit_rate` to 0.5 without adding a second execution interval.
 
 ## Shader registers
 
@@ -198,3 +255,197 @@ python3 tools/performance_csv.py before.jsonl after.jsonl --baseline-trace aps5-
 
 A zero baseline can yield an absolute `change` with an empty `change_pct`. If either metric value is unavailable,
 both change fields are empty. Keep missing cells distinct from numeric zero when importing the report.
+
+## AnyPS5 Diagnostics
+
+### First run
+
+Use Python 3.10 or newer from the repository root. Substitute `python3` or `py -3` for `python`
+if needed. The [sample reports](../run-report-fixtures) work without a build, a game or network access.
+
+```sh
+python tools/diagnostics.py summary docs/run-report-fixtures/stop-missing-function.json --json
+```
+
+Look at `artifacts[0].outcome`. The sample aborted at `first-draw` with zero presented frames.
+The high-severity finding records the stop. The medium-severity finding counts one call to
+`libSceNpTrophy!sceNpTrophyCreateContext`. The top-level `status` is `complete` because the
+analysis succeeded. The game's exit is a separate field.
+
+### Desktop walkthrough
+
+1. Run `python tools/diagnostics.py gui` with Tkinter and a display. The terminal stays occupied
+   while the window is open. Wait for discovery to finish.
+2. Choose **Open file** and select `docs/run-report-fixtures/stop-missing-function.json`.
+   Analysis starts automatically. Use **Analyze** to reread a changed file.
+3. Open **Findings**, type `libSceNpTrophy!` in **Filter** and double-click the matching row to inspect
+   its evidence. Clear the filter to see the stop as well. Select `libraries` in the **Evidence**
+   menu to see the recorded calls.
+4. Leave **Sanitize exports** enabled and click **Copy AI Summary**. When the status reads
+   **Copied JSON**, paste into a text editor and review it before sharing. This copies a short
+   JSON report for the input to the clipboard. It does not send a request to an AI service.
+   Use **Copy selected** for specific rows or **Export JSON** to save the result to a new file.
+5. For a comparison, open `stop-none.json` as the baseline and choose **Compare file** to select
+   `stop-crash.json` from the same directory. Inspect `new` and `configuration_differences`.
+   These fixtures illustrate different outcomes and cannot establish a regression.
+
+**Open folder** takes one run directory. **Compare folder** selects the second run.
+**Refresh** rescans installed tools. Double-click a row in **Additional Diagnostics** to see its
+details. The Evidence and Raw JSON views show up to 250000 characters. Sanitization masks common
+path, token, identity and environment patterns. Free text and unknown fields may still contain
+personal data. Keep original logs and captures private.
+
+### Choose an investigation
+
+For automation, run `python tools/diagnostics.py capabilities --compact` once per checkout.
+Start with `summary` and select a narrower command below. Replace `INPUT` with a quoted path.
+Each row gives arguments to append to `python tools/diagnostics.py`.
+
+| Question | Arguments | Evidence to check |
+|---|---|---|
+| Why did startup stop or the game crash? | `findings INPUT --severity high` | Stop reason and source, then the last log and stack |
+| Which functions were reached? | `analyze INPUT --section libraries` | Run report call counts or runtime graph providers |
+| Which frames were slow? | `analyze INPUT --section frames --top 5` | Frame intervals, spikes and optional budget data |
+| Which threads were active or waiting? | `analyze INPUT --section cpu` or `analyze INPUT --section waits` | Recorded scopes, folded time and longest waits |
+| Is GPU timing available? | `analyze INPUT --section gpu` | Recorded tracks, batches and command classes |
+| What mapped this address? | `analyze INPUT --address 0x1000 --length 64` | Mapping log records overlapping the byte range |
+| Did audio output stall? | `analyze INPUT --section audio` | Explicit AudioOut log messages and line numbers |
+| Is evidence missing? | `analyze INPUT --section quality` | Loss, warnings and unavailable measurements |
+| What changed between runs? | `compare BEFORE AFTER` | Comparability, configuration differences and deltas |
+
+Use `doctor --json` to inspect installed integrations, `discover --compact` for tool metadata and
+`list --additional --json` for tools awaiting integration.
+
+### Follow a stop from a report to source
+
+```sh
+python tools/diagnostics.py findings docs/run-report-fixtures/stop-missing-function.json --severity high --compact
+python tools/diagnostics.py analyze docs/run-report-fixtures/stop-missing-function.json --section libraries --json
+```
+
+Match the stop message to the library and name. Check the provider, export registration, current
+implementation and open PRs. A historical source location can identify the reporting site rather
+than the function to change. For a real failure, reproduce it and verify the fix with a focused test.
+
+This Python example handles partial results and fetches one finding by its reported ID.
+Run it from the repository root. Change the input to `killed-recovered.json` to exercise exit 7.
+
+```python
+import json
+import subprocess
+import sys
+
+path = "docs/run-report-fixtures/stop-missing-function.json"
+
+def query(command, *options):
+    result = subprocess.run(
+        [sys.executable, "tools/diagnostics.py", command, path, "--compact", *options],
+        capture_output=True, text=True, encoding="utf-8", timeout=60
+    )
+    if not result.stdout:
+        raise RuntimeError(result.stderr)
+    report = json.loads(result.stdout)
+    if report["schema_version"] != 1 or result.returncode not in (0, 7):
+        raise RuntimeError(report["errors"])
+    return report
+
+summary = query("summary")
+print(summary["status"], summary["errors"], summary["omitted"])
+for artifact in summary["artifacts"]:
+    print(artifact["artifact"], artifact["quality"])
+for finding in summary["findings"]:
+    if finding["severity"] == "high":
+        print(query("findings", "--finding", finding["id"])["findings"])
+        break
+```
+
+### Investigate frame time and compare runs
+
+Use a trace with presentation events. Substitute the actual file and thread names. Check
+`capabilities` for `budget` before requesting a budget. A 60 FPS target allows about 16.667 ms
+per frame and a 30 FPS target about 33.333 ms.
+
+```sh
+python tools/diagnostics.py summary capture.json.gz --compact
+python tools/diagnostics.py analyze capture.json.gz --budget-ms 16.667 --section frames --top 5
+python tools/diagnostics.py analyze capture.json.gz --section cpu --thread presenter
+python tools/diagnostics.py timeline capture.json.gz --output timeline.html
+python tools/diagnostics.py compare before after --json
+```
+
+Inspect waits and GPU activity over the same interval before attributing a delay to a scope.
+Use the same scene and machine for both captures. Check the recorded configuration and loss
+before interpreting deltas. For a speed claim, include the [required evidence](../../CONTRIBUTING.md)
+from `tools/trace_digest.py` on main and the change.
+
+### Input and output limits
+
+The artifact ID uses the basename within one directory. Finding IDs also include the category
+and subject. Use separate directories for different runs.
+Input types are trace event arrays or objects (UTF-8 JSON or gzip), native summary JSONL,
+version 1 run reports, runtime call graphs and explicit memory mapping or AudioOut logs (.txt or .log). Directories scan immediate
+JSON, JSONL and JSON.GZ files, excluding launcher manifests. Unrecognized inputs produce errors.
+Expanded JSON documents are limited to 256 MiB. The trace parser needs memory proportional to
+the expanded capture. A compact summary still parses the input. Pass `.log` and `.txt` files directly.
+Use `--sanitize --output share.json` for a new sanitized JSON file and review it before sharing.
+
+### JSON interface
+
+Commands write one version 1 JSON document with `schema_version`, `status` and `errors`.
+Exit 0 means complete, 2 invalid arguments, 3 invalid input or output, 4 missing dependency,
+5 launch failure or nonzero child exit, 6 timeout or cancellation and 7 incomplete evidence.
+An observed crash in a complete report can still return 0. Check status before consuming metrics.
+Missing sections indicate unavailable evidence. `quality.warnings` records incomplete inputs.
+`quality.unavailable` lists unsupported measurements. A missing loss count does not establish zero loss.
+
+`artifacts` lists per-file records with kind, ID and available performance, CPU, GPU, waits,
+frames, memory, libraries, metadata and additional fields. Unknown report data is retained in
+metadata or additional. Raw trace events remain in the input file. Frame times are milliseconds
+between recorded boundaries. Percentiles use nearest rank and average FPS uses positive intervals.
+Thread busy and wait times describe recorded scopes. Missing GPU tracks, mapping events and
+presentation gaps do not establish idle hardware, leaks or a hang. Audio counters require runtime
+evidence. Use `--budget-ms 16.667` to call the installed digest's optional frame diagnostics.
+The available hitch, overlap, phase, wait and batch results appear under `frames.diagnostics`.
+
+Findings contain an ID, category, severity, subject, confidence, evidence, source, limitations
+and suggested checks. Recorded stops and lost trace events rank high. Observed missing calls and
+explicit AudioOut device or drain failures and derived budget overruns rank medium. Neither proves causality. Repeated missing calls aggregate
+by library and name. Normal output defaults to ten rows per list (`--top`). Summary keeps at most three.
+`omitted` records list truncation by path. Digest rankings can already be shortened upstream.
+Inspect `quality.rankings_at_limit` for capped rankings. Use `analyze --full` for all supported
+aggregates and `--compact` to reduce whitespace.
+
+Compare one artifact per common kind and one row per summary. Changes are candidate minus
+baseline. Percentages are null for a zero or missing baseline. Configuration differences make
+results incomparable. Matching metadata still needs independent checks of scene, machine,
+cache, capture settings and duration. A missing finding is only an observation about this input.
+
+### Recording
+
+```sh
+python tools/diagnostics.py capture --exe path/to/game.exe --profile performance --delay 5 --duration 30 --timeout 120 --output captures/run1 --json
+python tools/diagnostics.py capture --exe path/to/game.exe --profile frames --delay 600 --duration 120 --output captures/run2 --json
+```
+
+Use a trusted relinked executable with native trace support. The performance profile selects
+seconds from first present. The frames profile selects a starting present and count.
+The launcher uses the clean performance environment for its child only. It does not relink.
+Supply `--cwd` to override the executable directory and repeat `--arg=VALUE` for arguments.
+The GUI accepts a JSON string array. A new directory holds configuration, stdout, stderr and
+native artifacts. Redirected output differs from clean console benchmarking. Allow space for logs.
+The runtime closes the recording window on presents. Successful collection leaves a running
+game open. Stop, Ctrl+C, timeout or creating the specified `--cancel-file` terminates the direct
+child while recording. Launch the executable directly. Detached descendants are outside this control.
+
+### Local tool discovery
+
+Discovery statically inspects Python files in tools. Literal argument names are hints.
+Additional tools stay inspection-only pending dedicated integration. A sibling
+`example.diagnostic.json` for `example.py` may declare the following data.
+
+```json
+{"version":1,"description":"Inspect a trace","inputs":["trace"],"parameters":["--top"],"outputs":["json"]}
+```
+
+No command in metadata or in a capture is executed. Run the focused tests with
+`python tools/tests/test_diagnostics.py`. Set `DIAGNOSTICS_GUI_TEST=1` to include the Tk test on a desktop.

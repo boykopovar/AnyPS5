@@ -499,7 +499,7 @@ int VideoOutDriver::Open(int busType) {
         }
         if (previous == settled) break;
         lock.unlock();
-        AgcDriverWaitIdle_nid_postfix();
+        AgcDriverWaitForVideoOutReopen_nid_no_patch(static_cast<std::uint32_t>(handle), reinterpret_cast<std::uint64_t>(previous->bufferLabels.data()), sizeof(previous->bufferLabels));
         lock.lock();
     }
     uint64_t generation = 1;

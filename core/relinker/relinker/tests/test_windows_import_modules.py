@@ -1,4 +1,5 @@
 import ctypes
+import json
 import os
 import struct
 import subprocess
@@ -158,8 +159,11 @@ def check_internal_guest_libc(convert, work, relinker):
         source = case / 'input.elf'
         source.write_bytes(executable('libSceLibcInternal.prx', symbol, extra_dependencies=('libc.prx',)))
         output = case / 'output.exe'
-        result = subprocess.run([str(relinker), '--windows', str(source), str(output)], capture_output=True, text=True, timeout=30)
+        result = subprocess.run([str(relinker), '--windows', '--registry', str(source), str(output)], capture_output=True, text=True, timeout=30)
         assert result.returncode == 0, result.stderr
+        entry, = json.loads((case / 'output.registry.json').read_text())
+        fallback = None if code in (zero, zero_xmm) else 'libc.prx.guest.prx'
+        assert entry.get('guestLibcFallback') == fallback, (name, entry)
         (case / 'libs').mkdir()
         for owner in ('libSceLibcInternal.prx', 'libc.prx'):
             selected = shared_provider if owner == native_owner else empty_provider

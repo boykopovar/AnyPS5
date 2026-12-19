@@ -435,6 +435,7 @@ void CheckVersionBounds() {
 void CheckContextTimeout() {
     Guarded<LibreSsl3SslCtx> guarded;
     std::memset(&guarded, 0x5A, sizeof(guarded));
+    guarded.object.method = TLS_method_nid_postfix();
     guarded.object.sessionTimeout = 7200;
     auto expected = Bytes(guarded);
     Require(SSL_CTX_set_timeout_nid_postfix(&guarded.object, 7200) == 7200, "same timeout");
@@ -449,6 +450,20 @@ void CheckContextTimeout() {
     Require(SSL_CTX_set_timeout_nid_postfix(&guarded.object, 0) == -1, "negative timeout");
     Require(SSL_CTX_set_timeout_nid_postfix(&guarded.object, 0) == 0, "zero timeout");
     Require(SSL_CTX_set_timeout_nid_postfix(nullptr, 300) == 0, "null context");
+}
+
+void CheckForeignMethodContextTimeout() {
+    LibreSslCtx parent{};
+    parent.method = TLS_client_method_nid_postfix();
+    parent.sessionTimeout = 7200;
+    parent.references = 7;
+    auto* child = reinterpret_cast<LibreSsl3SslCtx*>(&parent);
+    Require(SSL_CTX_set_timeout_nid_postfix(child, 300) == 7200, "foreign method previous timeout");
+    Require(parent.sessionTimeout == 300, "foreign method timeout write");
+    Require(parent.references == 7, "foreign timeout changed references");
+    Require(SSL_CTX_set_timeout_nid_postfix(child, 0) == 300, "foreign method zero timeout");
+    Require(parent.sessionTimeout == 0, "foreign method zero timeout write");
+    Require(parent.references == 7, "foreign zero timeout changed references");
 }
 
 void CheckContextVerifyMode() {
@@ -707,7 +722,7 @@ void CheckGuestPointers() {
     Require(std::memcmp(&context, contextBytes.data(), sizeof(context)) == 0, "rejected context call changed the context");
 
     std::memset(&context, 0x5A, sizeof(context));
-    context.method = &tls;
+    context.method = TLS_method_nid_postfix();
     context.minTlsVersion = 0x0301;
     context.maxTlsVersion = 0x0304;
     context.minProtoVersion = 0;
@@ -804,11 +819,39 @@ void CheckContextConstruction() {
     SSL_CTX_free_nid_postfix(context);
 }
 
+void CheckSessionOwnership() {
+    LibreSsl3SslSession session{};
+    session.references = 2;
+    LibreSslSsl ssl{};
+    const auto refuses = [](const auto& call) {
+        try {
+            call();
+        } catch (const std::runtime_error&) {
+            return true;
+        }
+        return false;
+    };
+    Require(refuses([&] { SSL_SESSION_free_nid_disambig1_nid_postfix(&session); }), "SSL_SESSION_free refuses a libSceLibreSsl3 session");
+    Require(refuses([&] { SSL_set_session_nid_disambig1_nid_postfix(&ssl, &session); }), "SSL_set_session refuses a libSceLibreSsl3 session");
+    Require(session.references == 2 && ssl.session == nullptr, "a refused session is untouched");
+    SSL_SESSION_free_nid_disambig1_nid_postfix(nullptr);
+    Require(SSL_set_session_nid_disambig1_nid_postfix(&ssl, nullptr) == 1 && ssl.session == nullptr, "SSL_set_session accepts a null session");
+    LibreSsl3Ssl ssl3{};
+    Require(SSL_get1_session_nid_disambig1_nid_postfix(&ssl3) == nullptr, "SSL_get1_session returns null without a session");
+    Require(SSL_get_peer_certificate_nid_disambig1_nid_postfix(&ssl3) == nullptr, "SSL_get_peer_certificate returns null without a session");
+    Require(SSL_get_peer_certificate_nid_disambig1_nid_postfix(nullptr) == nullptr, "SSL_get_peer_certificate returns null for a null SSL");
+    LibreSsl3Ssl withSession{};
+    withSession.session = &session;
+    Require(refuses([&] { SSL_get1_session_nid_disambig1_nid_postfix(&withSession); }), "SSL_get1_session refuses a libSceLibreSsl3 session");
+    Require(refuses([&] { SSL_get_peer_certificate_nid_disambig1_nid_postfix(&withSession); }), "SSL_get_peer_certificate refuses a libSceLibreSsl3 session");
+}
+
 int main() {
     void* api[10]{};
     ApplicationHeapRegister_nid_no_patch(api);
     CheckRetain<LibreSslSsl>(SSL_up_ref_nid_postfix, 168);
     CheckRetain<LibreSsl3SslSession>(SSL_SESSION_up_ref_nid_postfix, 184);
+    CheckSessionOwnership();
     CheckVersionName();
     CheckInfoCallback();
     CheckAlpnProtos();
@@ -816,6 +859,7 @@ int main() {
     CheckVersionBounds();
     CheckClientRandom();
     CheckContextTimeout();
+    CheckForeignMethodContextTimeout();
     CheckContextVerifyMode();
     CheckParentContextVerifyMode();
     CheckForeignMethodContextVerifyMode();
