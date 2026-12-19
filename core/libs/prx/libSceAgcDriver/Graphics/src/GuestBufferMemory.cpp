@@ -9799,6 +9799,19 @@ std::vector<Range> landList(const std::vector<Range>& ranges) {
     return ranges;
 }
 
+void oweAgain(const std::shared_ptr<ResidentShadow>& shadow, const std::vector<Range>& owed) {
+    auto& registry = Shadows();
+    std::lock_guard lock(registry.mutex);
+    for (const auto& [from, to] : owed) addOwedRange(shadow->back.owed, from, to);
+    dropCopyIn(*shadow);
+    if (!shadow->back.counted) {
+        shadow->back.counted = true;
+        owedShadows.fetch_add(1, std::memory_order_acq_rel);
+    }
+    const auto listed = registry.entries.find({shadow->begin, shadow->end});
+    if ((listed == registry.entries.end() || listed->second != shadow) && std::find(registry.detached.begin(), registry.detached.end(), shadow) == registry.detached.end()) registry.detached.push_back(shadow);
+}
+
 bool ownedElsewhere(const ResidentShadow& shadow, VkDevice device, const Recorder* recorder) {
     return (device != VK_NULL_HANDLE && shadow.device != device) || (recorder != nullptr && shadow.device != recorder->Device());
 }
@@ -9836,23 +9849,25 @@ bool land(const std::shared_ptr<ResidentShadow>& shadow, Recorder& recorder, Res
                 for (const auto& [from, to] : views) GuestMemory::MarkWritten(from, static_cast<std::size_t>(to - from));
             }
         }
+        const auto settle = [&] {
+            std::lock_guard lock(Shadows().mutex);
+            if (!owed.empty() && unchanged) {
+                shadow->in.generation = GuestMemory::TrackerGeneration();
+                shadow->in.forgetStamp = GuestMemory::ForgetStamp(shadow->begin, bytes);
+                shadow->in.note = recorder.NewestWriteNote(shadow->begin, bytes);
+            } else if (!owed.empty()) {
+                dropCopyIn(*shadow);
+            }
+            shadow->back.landing = false;
+            uncount(*shadow);
+        };
+        if (owed.empty()) settle();
+        else recorder.ChangeUndoneOnDiscard(settle, [shadow, owed] { oweAgain(shadow, owed); });
     } catch (...) {
         std::lock_guard lock(Shadows().mutex);
         for (const auto& [from, to] : owed) addOwedRange(shadow->back.owed, from, to);
         shadow->back.landing = false;
         throw;
-    }
-    {
-        std::lock_guard lock(Shadows().mutex);
-        if (!owed.empty() && unchanged) {
-            shadow->in.generation = GuestMemory::TrackerGeneration();
-            shadow->in.forgetStamp = GuestMemory::ForgetStamp(shadow->begin, bytes);
-            shadow->in.note = recorder.NewestWriteNote(shadow->begin, bytes);
-        } else if (!owed.empty()) {
-            dropCopyIn(*shadow);
-        }
-        shadow->back.landing = false;
-        uncount(*shadow);
     }
     releaseTrapAfterCopyBack(shadow, recorder);
     if (owed.empty()) return false;
