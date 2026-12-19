@@ -1244,6 +1244,17 @@ void APS5_VABI _ZN6icu_6810UnicodeSet11applyFilterEPFaiPvES1_PKS0_R10UErrorCode_
     status.Store();
 }
 
+void* APS5_VABI _ZN6icu_6810UnicodeSet18applyPropertyAliasERKNS_13UnicodeStringES3_R10UErrorCode_nid_postfix(
+    void* self, const void* prop, const void* value, std::int32_t* error) {
+    auto& set = Mutable(self);
+    Status status(error, __func__);
+    if (U_FAILURE(status.Native()) || set.isFrozen()) return self;
+    set.applyPropertyAlias(ReadString(prop), ReadString(value), status.Native());
+    Sync(self);
+    status.Store();
+    return self;
+}
+
 }
 
 namespace {

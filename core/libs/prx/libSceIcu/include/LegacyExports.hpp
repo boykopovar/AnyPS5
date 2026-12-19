@@ -313,7 +313,8 @@ int APS5_VABI _ZN6icu_6822UCharCharacterIterator4nextEv_nid_postfix();
 int APS5_VABI sceIcuLegacyUnknown_9PSkXP76LW4_nid_no_patch();
 int APS5_VABI sceIcuLegacyUnknown_9PVNcvBLDwM_nid_no_patch();
 int APS5_VABI _ZN6icu_6816ICULocaleServiceD2Ev_nid_postfix();
-int APS5_VABI _ZN6icu_6810UnicodeSet18applyPropertyAliasERKNS_13UnicodeStringES3_R10UErrorCode_nid_postfix();
+void* APS5_VABI _ZN6icu_6810UnicodeSet18applyPropertyAliasERKNS_13UnicodeStringES3_R10UErrorCode_nid_postfix(void*, const void*, const void*,
+                                                                                                           std::int32_t*);
 int APS5_VABI _ZNK6icu_6815Normalizer2Impl7makeFCDEPKDsS2_PNS_16ReorderingBufferER10UErrorCode_nid_postfix();
 int APS5_VABI _ZNK6icu_6815MaybeStackArrayIcLi40EEixEl_nid_postfix();
 int APS5_VABI sceIcuLegacyUnknown_9YMKGv_minus_fNys_nid_no_patch();

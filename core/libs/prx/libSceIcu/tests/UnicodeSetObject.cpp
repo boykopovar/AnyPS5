@@ -1,6 +1,7 @@
 #include "prx/libSceIcu/Configuration.hpp"
 #include "prx/libSceIcu/Set.hpp"
 #include "prx/libSceIcu/UnicodeSetObject.hpp"
+#include "prx/libSceIcu/include/LegacyExports.hpp"
 #include "prx/libSceIcu/include/RttiClassIds.hpp"
 #include <array>
 #include <cstddef>
@@ -881,6 +882,96 @@ void IntPropertyValues() {
     _ZN6icu_6810UnicodeSetD1Ev_nid_postfix(frozen.get());
 }
 
+void PropertyAliases() {
+    using Apply = void* (APS5_VABI*)(void*, const void*, const void*, std::int32_t*);
+    const Apply apply = &_ZN6icu_6810UnicodeSet18applyPropertyAliasERKNS_13UnicodeStringES3_R10UErrorCode_nid_postfix;
+    SetMemory memory, frozen;
+    _ZN6icu_6810UnicodeSetC1Eii_nid_postfix(memory.get(), 0x41, 0x43);
+    void* set = memory.get();
+    const StringMemory xy(u"xy"), empty(u""), script(u"Script"), greek(u"Greek");
+    const StringMemory gcHeap(u"      General_Category      "), luHeap(u"      Uppercase_Letter      ");
+    const StringMemory name(u"Name"), latinA(u"LATIN CAPITAL LETTER A");
+    const StringMemory ascii(u"ASCII"), badProp(u"NoSuchProperty"), badValue(u"NoSuchScript"), nonInvariant(u"\u00e9");
+
+    _ZN6icu_6810UnicodeSet3addERKNS_13UnicodeStringE_nid_postfix(set, xy.get());
+    std::int32_t error = Success;
+    Expect(apply(set, script.get(), greek.get(), &error) == set, "applyPropertyAlias returns the guest set");
+    ExpectInt(error, Success, "Script/Greek status");
+    ExpectInt(_ZNK6icu_6810UnicodeSet8containsEi_nid_postfix(set, 0x3b1), 1, "Script=Greek contains alpha");
+    ExpectInt(_ZNK6icu_6810UnicodeSet8containsEi_nid_postfix(set, 0x3a9), 1, "Script=Greek contains omega");
+    ExpectInt(_ZNK6icu_6810UnicodeSet8containsEi_nid_postfix(set, 0x41), 0, "Script=Greek replaces prior ranges");
+    ExpectInt(_ZNK6icu_6810UnicodeSet10hasStringsEv_nid_postfix(set), 0, "Script=Greek replaces prior strings");
+
+    Expect(apply(set, gcHeap.get(), luHeap.get(), &error) == set, "heap-backed property alias returns this");
+    ExpectInt(error, Success, "General_Category/Uppercase_Letter status");
+    ExpectInt(_ZNK6icu_6810UnicodeSet8containsEi_nid_postfix(set, 0x41), 1, "gc=Lu contains A");
+    ExpectInt(_ZNK6icu_6810UnicodeSet8containsEi_nid_postfix(set, 0x391), 1, "gc=Lu contains Alpha");
+    ExpectInt(_ZNK6icu_6810UnicodeSet8containsEi_nid_postfix(set, 0x61), 0, "gc=Lu excludes a");
+    ExpectInt(_ZNK6icu_6810UnicodeSet8containsEi_nid_postfix(set, 0x3b1), 0, "gc=Lu replaces prior Script=Greek");
+
+    Expect(apply(set, name.get(), latinA.get(), &error) == set, "Name alias returns this");
+    ExpectInt(error, Success, "Name alias status");
+    Expect(RangesOf(set) == Ranges{{0x41, 0x41}}, "Name alias selects the named character");
+
+    Expect(apply(set, ascii.get(), empty.get(), &error) == set, "ASCII shorthand returns this");
+    ExpectInt(error, Success, "ASCII shorthand status");
+    Expect(RangesOf(set) == Ranges{{0, 0x7f}}, "ASCII shorthand ranges");
+
+    _ZN6icu_6810UnicodeSet3addERKNS_13UnicodeStringE_nid_postfix(set, xy.get());
+    for (const auto& [prop, value] : {std::pair{badProp.get(), empty.get()}, std::pair{script.get(), badValue.get()},
+                                      std::pair{nonInvariant.get(), empty.get()}, std::pair{empty.get(), empty.get()}}) {
+        error = Success;
+        Expect(apply(set, prop, value, &error) == set, "invalid alias returns this");
+        ExpectInt(error, IllegalArgument, "invalid alias sets U_ILLEGAL_ARGUMENT_ERROR");
+        Expect(RangesOf(set) == Ranges{{0, 0x7f}}, "invalid alias preserves code points");
+        ExpectInt(_ZNK6icu_6810UnicodeSet15stringsContainsERKNS_13UnicodeStringE_nid_postfix(set, xy.get()), 1,
+                  "invalid alias preserves strings");
+    }
+
+    error = BufferOverflow;
+    Expect(apply(set, script.get(), greek.get(), &error) == set, "preset failure returns this");
+    ExpectInt(error, BufferOverflow, "preset failure keeps the error code");
+    Expect(RangesOf(set) == Ranges{{0, 0x7f}}, "preset failure preserves code points");
+    ExpectInt(_ZNK6icu_6810UnicodeSet15stringsContainsERKNS_13UnicodeStringE_nid_postfix(set, xy.get()), 1,
+              "preset failure preserves strings");
+
+    _ZN6icu_6810UnicodeSet10setToBogusEv_nid_postfix(set);
+    ExpectInt(memory.Flags(), 1, "setToBogus sets the inline flag");
+    error = Success;
+    apply(set, badProp.get(), empty.get(), &error);
+    ExpectInt(error, IllegalArgument, "invalid alias on a bogus set fails");
+    ExpectInt(memory.Flags(), 1, "invalid alias keeps the inline bogus flag");
+    error = Success;
+    apply(set, ascii.get(), empty.get(), &error);
+    ExpectInt(error, Success, "valid alias clears bogus status");
+    ExpectInt(memory.Flags(), 0, "valid alias syncs inline bogus flag");
+    Expect(RangesOf(set) == Ranges{{0, 0x7f}}, "valid alias after bogus sets ranges");
+
+    _ZN6icu_6810UnicodeSetC1Eii_nid_postfix(frozen.get(), 0x41, 0x41);
+    _ZN6icu_6810UnicodeSet6freezeEv_nid_postfix(frozen.get());
+    error = Success;
+    Expect(apply(frozen.get(), ascii.get(), empty.get(), &error) == frozen.get(), "frozen set returns this");
+    ExpectInt(error, Success, "frozen set keeps the status");
+    Expect(RangesOf(frozen.get()) == Ranges{{0x41, 0x41}}, "frozen set does not change");
+    Expect(frozen.Frozen(), "the set stays frozen");
+
+    error = Success;
+    const USet* space = u_getBinaryPropertySet_nid_postfix(WhiteSpace, &error);
+    Expect(apply(const_cast<USet*>(space), ascii.get(), empty.get(), &error) == static_cast<const void*>(space),
+           "borrowed property set returns this");
+    ExpectInt(error, Success, "borrowed property set keeps the status");
+    ExpectInt(_ZNK6icu_6810UnicodeSet8containsEi_nid_postfix(space, 0x20), 1, "borrowed property set keeps space");
+    ExpectInt(_ZNK6icu_6810UnicodeSet8containsEi_nid_postfix(space, 0x41), 0, "borrowed property set stays unchanged");
+
+    Expect(Rejects([&] { apply(set, ascii.get(), empty.get(), nullptr); }), "a null status is rejected");
+    Expect(Rejects([&] { apply(nullptr, ascii.get(), empty.get(), &error); }), "a null set is rejected");
+    Expect(Rejects([&] { apply(set, nullptr, empty.get(), &error); }), "a null property is rejected");
+    Expect(Rejects([&] { apply(set, ascii.get(), nullptr, &error); }), "a null value is rejected");
+    Expect(memory.CanaryIntact(), "applyPropertyAlias stays inside the object");
+    _ZN6icu_6810UnicodeSetD1Ev_nid_postfix(memory.get());
+    _ZN6icu_6810UnicodeSetD1Ev_nid_postfix(frozen.get());
+}
+
 }
 
 int main() {
@@ -899,6 +990,7 @@ int main() {
     ListOperations();
     Filtering();
     IntPropertyValues();
+    PropertyAliases();
     ExpectInt(liveAllocations, 0, "every object from uprv_malloc is released");
     std::puts("guest ICU UnicodeSet object tests passed");
 }
