@@ -112,6 +112,13 @@ class TitlesTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "PPSA00001: timeline command file .*runtime reads at most 65536"):
             title_run.load_titles(self.write(catalog))
 
+    def test_hostapp_from_app0_requires_a_boolean(self):
+        for enabled in (True, False):
+            catalog = {"PPSA00001": {"hostapp_from_app0": enabled}}
+            self.assertEqual(title_run.load_titles(self.write(catalog)), catalog)
+        with self.assertRaisesRegex(ValueError, "hostapp_from_app0 must be bool"):
+            title_run.load_titles(self.write({"PPSA00001": {"hostapp_from_app0": "false"}}))
+
     def test_files_are_checked(self):
         files = {"app0/id1/autoexec.cfg": {"text": "r_rtshadows 0\n"}, "data/x/y.mp4": {"content": "media/y.mp4"}}
         self.assertEqual(title_run.load_titles(self.write({"PPSA00001": {"files": files}}))["PPSA00001"]["files"], files)
@@ -1398,6 +1405,28 @@ class PreparationTests(unittest.TestCase):
             (source / name).parent.mkdir(parents=True, exist_ok=True)
             (source / name).write_bytes(elf)
         return source
+
+    def test_prepare_leaves_hostapp_absent_by_default(self):
+        _, _, _, work = self.prepare_with_relinker_report("")
+        self.assertFalse((work / "hostapp").exists())
+
+    def test_hostapp_shares_only_the_staged_assets_when_requested(self):
+        source = self.other_modules_package()
+        try:
+            _, _, _, work = self.prepare_with_relinker_report("", {"hostapp_from_app0": True}, source)
+        except OSError as error:
+            if getattr(error, "winerror", None) == 1314:
+                self.skipTest("directory symlinks require Windows Developer Mode or permission")
+            raise
+        self.assertTrue((work / "hostapp").samefile(work / "app0"))
+        self.assertFalse((work / "hostapp/sce_module").exists())
+        title_run.stage_files({"app0/modules/readme.txt": {"text": "override"}}, work, None)
+        asset = work / "hostapp/modules/readme.txt"
+        self.assertEqual(asset.read_bytes(), b"override")
+        asset.write_bytes(b"changed")
+        self.assertEqual((work / "app0/modules/readme.txt").read_bytes(), b"changed")
+        title_run.reset_work(work)
+        self.assertEqual((source / "modules/readme.txt").read_bytes(), b"text")
 
     def test_prepare_converts_a_needed_module_the_relinker_reports(self):
         report = "Needed module not converted: libPlugin.prx at modules/libPlugin.prx; add --module-dir modules\n"

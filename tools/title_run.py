@@ -28,7 +28,7 @@ from audit_dump import comparison_path
 from package_release import native_auxiliary_runtimes, windows_runtime
 OUTCOMES = ("relink-failed", "crashed", "exited", "stalled", "frame-unreadable", "blank", "rendering")
 TITLE_ID = re.compile(r"[A-Z]{4}[0-9]{5}")
-TITLE_FIELDS = {"relink": list, "fixed_base": str, "executables": list, "seconds": int, "env": dict, "pad": dict, "files": dict, "smoke": bool}
+TITLE_FIELDS = {"relink": list, "fixed_base": str, "executables": list, "seconds": int, "env": dict, "pad": dict, "files": dict, "hostapp_from_app0": bool, "smoke": bool}
 FILE_ROOTS = ("app0", "data", "download0")
 FIXED_BASE_FLAGS = {"windows": "--windows-fixed-base", "linux": "--linux-fixed-base", "macos": "--macos-fixed-base"}
 PAD_FIELDS = {"events", "after_s", "repeat", "gap_ms"}
@@ -1185,6 +1185,8 @@ def prepare(title_id, found, entry, platform, build, work):
     for paths in remaining.values():
         unstage(paths, source, kept)
     link_tree(package, work / "app0", {"sce_module"})
+    if entry.get("hostapp_from_app0"):
+        (work / "hostapp").symlink_to("app0", target_is_directory=True)
     if platform != "linux":
         stage_libraries()
     for library in native_auxiliary_runtimes(platform, build):
