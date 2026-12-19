@@ -723,6 +723,7 @@ void RecordStencilSampleImport(const Context& context, CommandState& recording, 
 std::string MaskedDepthRestoreRefusal(const Context& context, const State& state) {
     if (!state.depth) return "the draw has no depth target";
     if (state.samples != 1u || state.depth->samples != 1u) return "putting back the masked pixels of a multisampled depth target is not implemented";
+    if (state.customSampleLocations) return "putting back the masked pixels of a depth target with custom sample locations is not implemented";
     if (state.renderLayers != 1u) return "putting back the masked pixels of a layered depth target is not implemented";
     const auto host = HostDepthFormat(context, state.depth->format);
     if (!exactDepth(host)) return "depth format " + std::to_string(host) + " is not written back exactly through FragDepth";

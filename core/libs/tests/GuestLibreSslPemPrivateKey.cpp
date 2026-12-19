@@ -276,8 +276,25 @@ void TestReuse() {
 
     static_cast<TestPkey*>(pkey)->references = 2;
     out = pkey;
+    ERR_clear_error_nid_postfix();
+    Require(ReadBio(Relabel(Pkcs8Key, "PRIVATE KEY", "RSA PRIVATE KEY"), &out) == out && out != pkey &&
+            static_cast<TestPkey*>(pkey)->references == 1);
+    RequireErrors({Error(4, 4)});
+    rsa = EVP_PKEY_get1_RSA_nid_postfix(out);
+    RequireKey(rsa);
+    RSA_free_nid_postfix(rsa);
+    EVP_PKEY_free_nid_postfix(out);
+
+    static_cast<TestPkey*>(pkey)->references = 2;
+    out = pkey;
     Require(ReadBio(UnknownPkcs8Key, &out) == nullptr && out == nullptr && static_cast<TestPkey*>(pkey)->references == 1);
     RequireErrors({Error(6, 156), Error(6, 118), Error(9, 13)});
+
+    out = pkey;
+    ERR_clear_error_nid_postfix();
+    RequireThrows([&] { ReadBio(Relabel(EcPkcs8Key, "PRIVATE KEY", "RSA PRIVATE KEY"), &out); });
+    Require(out == pkey && static_cast<TestPkey*>(pkey)->references == 1);
+    RequireErrors({Error(4, 4)});
     EVP_PKEY_free_nid_postfix(pkey);
 
     old->references = 2;
@@ -333,6 +350,7 @@ void TestCertificate() {
 
 
 LibreSslRsa* const readOnlyTarget = nullptr;
+void* const readOnlyKeyTarget = nullptr;
 
 void TestUnreadableTarget() {
     for (auto* target : {reinterpret_cast<LibreSslRsa**>(0x10), const_cast<LibreSslRsa**>(&readOnlyTarget)}) {
@@ -344,6 +362,10 @@ void TestUnreadableTarget() {
         Require(rejected && !readOnlyTarget);
         RequireErrors({});
     }
+    ERR_clear_error_nid_postfix();
+    RequireThrows([] { ReadBio(Pkcs8Key, const_cast<void**>(&readOnlyKeyTarget)); });
+    Require(!readOnlyKeyTarget);
+    RequireErrors({});
 }
 
 }

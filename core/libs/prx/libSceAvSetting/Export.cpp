@@ -453,14 +453,15 @@ int APS5_VABI sceAvSettingDebugClearDiagCommand() {
     return 0;
 }
 
-int APS5_VABI sceAvSettingDebugSetDiagState() {
+int APS5_VABI sceAvSettingDebugSetDiagState(const void* argument1) {
+    if (!argument1) return Error0002;
     NotImplemented_nid_no_patch(__func__);
     return 0;
 }
 
-int APS5_VABI sceAvSettingDebugSetHdmiMonitorInfo() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceAvSettingDebugSetHdmiMonitorInfo(const void* argument1) {
+    if (!argument1) NotImplemented_nid_no_patch(__func__);
+    return Error0002;
 }
 
 int APS5_VABI sceAvSettingDebugSetProcessAttribute(std::uint32_t, std::uint32_t argument2) {
