@@ -1,5 +1,6 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawPipeline.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawCache.hpp"
+#include "prx/libSceAgcDriver/Execution/include/PerformanceTimer.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ShaderInputState.hpp"
 #include "prx/libSceAgc/Shader/include/ShaderConstants.hpp"
 #include "SceShaders.hpp"
@@ -184,6 +185,27 @@ void TestUntimedCommits() {
     Check(DrawPipeline::CommitClockReads() == 0, "the committer read the clock with draw profiling and pipeline statistics off");
 }
 
+void TestCommitterTimingContext() {
+    using AgcDriver::DriverDetail::DrawPipeline;
+    auto* const expectedFrame = AgcDriver::FrameTiming::Async();
+    Check(expectedFrame != nullptr, "committer timing test requires APS5_ENABLE_TIMING_LOG");
+    auto& pipeline = DrawPipeline::Queue0();
+    const auto caller = std::this_thread::get_id();
+    std::thread::id ranOn;
+    AgcDriver::FrameTiming* context = nullptr;
+    pipeline.Enqueue([&] {
+        ranOn = std::this_thread::get_id();
+        context = AgcDriver::PerformanceContext::Current();
+        AgcDriver::PerformanceTimer timing("Test.Committer");
+        timing.Mark("stage");
+    }, {}, 0, {}, {}, true);
+    pipeline.Stop();
+    Check(ranOn != std::thread::id{} && ranOn != caller, "the commit did not run on the draw committer");
+    Check(context == expectedFrame, "the draw committer did not record into the background frame timing");
+    Check(context->Get("Test.Committer", "total")->count == 1u, "the pipelined commit timer did not record its total");
+    Check(context->Get("Test.Committer", "stage")->count == 1u, "the pipelined commit timer did not record its stage");
+}
+
 void TestDecodeDrainSkip() {
     using namespace AgcDriver::DriverDetail;
     using namespace std::chrono_literals;
@@ -357,6 +379,11 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::strcmp(argv[1], "--untimed") == 0) {
             TestUntimedCommits();
             std::cout << "Draw pipeline untimed commits passed\n";
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "committer-timing") {
+            TestCommitterTimingContext();
+            std::cout << "Draw committer timing context passed\n";
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "enqueue-report") {
