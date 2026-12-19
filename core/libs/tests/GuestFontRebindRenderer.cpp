@@ -1,5 +1,6 @@
 #include "FontFixture.hpp"
 #include "prx/libSceFont/include/Api.hpp"
+#include "prx/libSceFont/include/FontDriver.hpp"
 #include "prx/libSceFont/include/FontTypes.hpp"
 #include "prx/libSceFontFt/include/Api.hpp"
 #include <cstdint>
@@ -95,6 +96,14 @@ int main() {
     Require(sceFontRebindRenderer(font) == SCE_FONT_OK);
     Require(sceFontRebindRenderer(font) == SCE_FONT_OK);
     Require(sceFontRebindRenderer(secondFont) == SCE_FONT_OK);
+    auto* nativeRenderer = static_cast<Font::RendererNative*>(renderer);
+    const std::uint16_t rendererMagic = nativeRenderer->magic;
+    Require(rendererMagic == Font::RENDERER_MAGIC);
+    nativeRenderer->magic = static_cast<std::uint16_t>(rendererMagic ^ 1);
+    Require(sceFontRebindRenderer(font) == SCE_FONT_ERROR_FATAL);
+    Require(sceFontRebindRenderer(secondFont) == SCE_FONT_ERROR_FATAL);
+    nativeRenderer->magic = rendererMagic;
+    Require(sceFontRebindRenderer(font) == SCE_FONT_OK);
 
     Require(sceFontUnbindRenderer(font) == SCE_FONT_OK);
     Require(sceFontRebindRenderer(font) == SCE_FONT_ERROR_NOT_BOUND_RENDERER);
