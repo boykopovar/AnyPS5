@@ -72,9 +72,33 @@ inline void CloseInheritedMaps(std::uint32_t opener, int fd) {
     if (got >= 0 && static_cast<std::size_t>(got) >= bytes && std::memcmp(target, expected, bytes) == 0) close(fd);
 }
 
+inline std::atomic<std::uint32_t>& CachedPid() {
+    static std::atomic<std::uint32_t> pid{0};
+    return pid;
+}
+
+inline bool EnsurePidAtForkRegistered() noexcept {
+    static const bool registered = (pthread_atfork(nullptr, nullptr, [] {
+        CachedPid().store(0, std::memory_order_relaxed);
+    }) == 0);
+    return registered;
+}
+
+inline const bool g_pidAtForkRegistered = EnsurePidAtForkRegistered();
+
+inline std::uint32_t CurrentPid() {
+    if (!EnsurePidAtForkRegistered()) return static_cast<std::uint32_t>(getpid());
+    auto pid = CachedPid().load(std::memory_order_relaxed);
+    if (pid == 0) {
+        pid = static_cast<std::uint32_t>(getpid());
+        CachedPid().store(pid, std::memory_order_relaxed);
+    }
+    return pid;
+}
+
 inline int MapsFd() {
     static std::atomic<std::uint64_t> held{0};
-    const auto self = static_cast<std::uint32_t>(getpid());
+    const auto self = CurrentPid();
     auto current = held.load(std::memory_order_acquire);
     while (static_cast<std::uint32_t>(current >> 32) != self) {
         const int opened = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
