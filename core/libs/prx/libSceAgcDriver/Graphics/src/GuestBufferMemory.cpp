@@ -9511,6 +9511,8 @@ struct Registry {
     std::vector<std::shared_ptr<ResidentShadow>> live;
     std::map<Range, SharedBuffer> shared;
     std::vector<Range> aliasing;
+    std::map<std::uint64_t, std::pair<std::uint64_t, Range>> unlistedLandings;
+    std::uint64_t unlistedSerial = 0;
     VkDevice promotedDevice = VK_NULL_HANDLE;
     std::map<Range, std::uint32_t> heat;
     std::uint64_t promoted = 0, bound = 0, skipped = 0, skippedBytes = 0, copied = 0, invalidated = 0, refusedAliased = 0;
@@ -9568,6 +9570,7 @@ std::array<std::atomic<std::uint64_t>, 6> landedBy{};
 std::atomic<std::uint64_t> trappedShadows{0};
 std::atomic<std::uint64_t> trapsLive{0};
 std::atomic<std::uint64_t> lostShadows{0};
+std::atomic<std::uint64_t> unlistedInFlight{0};
 std::atomic<std::size_t> landFailures{0};
 std::atomic<std::size_t> landListFailures{0};
 thread_local const std::vector<Range>* joinExemptKeys = nullptr;
@@ -9893,6 +9896,33 @@ void oweAgain(const std::shared_ptr<ResidentShadow>& shadow, const std::vector<R
     if ((listed == registry.entries.end() || listed->second != shadow) && std::find(registry.detached.begin(), registry.detached.end(), shadow) == registry.detached.end()) registry.detached.push_back(shadow);
 }
 
+void holdUnlistedLanding(const ResidentShadow& shadow, Recorder& recorder) {
+    std::uint64_t token = 0;
+    {
+        auto& registry = Shadows();
+        std::lock_guard lock(registry.mutex);
+        token = ++registry.unlistedSerial;
+        registry.unlistedLandings.emplace(token, std::pair{recorder.Id(), Range{shadow.begin, shadow.end}});
+        unlistedInFlight.fetch_add(1, std::memory_order_acq_rel);
+    }
+    const auto action = [token] {
+        auto& registry = Shadows();
+        std::lock_guard lock(registry.mutex);
+        if (registry.unlistedLandings.erase(token) != 0) unlistedInFlight.fetch_sub(1, std::memory_order_acq_rel);
+    };
+    recorder.OnDiscard(action);
+    recorder.OnComplete(action);
+}
+
+void addUnlistedLandings(const Recorder& recorder, std::vector<Range>& ranges) {
+    if (unlistedInFlight.load(std::memory_order_acquire) == 0) return;
+    auto& registry = Shadows();
+    std::lock_guard lock(registry.mutex);
+    for (const auto& [token, landing] : registry.unlistedLandings) {
+        if (landing.first == recorder.Id()) ranges.push_back(landing.second);
+    }
+}
+
 bool ownedElsewhere(const ResidentShadow& shadow, VkDevice device, const Recorder* recorder) {
     return (device != VK_NULL_HANDLE && shadow.device != device) || (recorder != nullptr && shadow.device != recorder->Device());
 }
@@ -9900,6 +9930,7 @@ bool ownedElsewhere(const ResidentShadow& shadow, VkDevice device, const Recorde
 bool land(const std::shared_ptr<ResidentShadow>& shadow, Recorder& recorder, ResidentLand cause) {
     std::vector<Range> views;
     std::vector<Range> owed;
+    bool unlisted = false;
     {
         std::lock_guard lock(Shadows().mutex);
         if (!shadow->back.counted || shadow->back.landing) return false;
@@ -9908,6 +9939,7 @@ bool land(const std::shared_ptr<ResidentShadow>& shadow, Recorder& recorder, Res
             return false;
         }
         owed = landList(shadow->back.owed);
+        unlisted = shadow->back.reachUnknown;
         for (const auto& view : shadow->back.reach) {
             if (view != Range{shadow->begin, shadow->end}) views.push_back(view);
         }
@@ -9949,6 +9981,7 @@ bool land(const std::shared_ptr<ResidentShadow>& shadow, Recorder& recorder, Res
     }
     releaseTrapAfterCopyBack(shadow, recorder);
     if (owed.empty()) return false;
+    if (unlisted) holdUnlistedLanding(*shadow, recorder);
     landedBy[static_cast<std::size_t>(cause)].fetch_add(1, std::memory_order_relaxed);
     return true;
 }
@@ -10373,6 +10406,7 @@ GuestBufferMemory::PassStagingCounts GuestBufferMemory::PassStagingTotals() {
 }
 
 bool ResidentShadowsOverlap(std::uint64_t address, std::size_t bytes) {
+    if (bytes != 0 && unlistedInFlight.load(std::memory_order_acquire) != 0) return true;
     if (owedShadows.load(std::memory_order_acquire) == 0 || bytes == 0 || !mayBeOwed(address, address + bytes)) return false;
     const auto end = address + bytes;
     const auto serial = GuestAliasSerial();
@@ -10392,10 +10426,11 @@ bool ResidentTrapsShareBlocks(std::uint64_t address, std::size_t bytes) {
 }
 
 bool LandResidentShadows(std::uint64_t address, std::size_t bytes, ResidentLand cause, bool wait, VkDevice device) {
-    if (owedShadows.load(std::memory_order_acquire) == 0 || bytes == 0 || Recorder::InCompletion()) return false;
+    const bool unlisted = wait && unlistedInFlight.load(std::memory_order_acquire) != 0;
+    if ((owedShadows.load(std::memory_order_acquire) == 0 && !unlisted) || bytes == 0 || Recorder::InCompletion()) return false;
     const auto end = address + bytes;
     auto owed = owedOver(address, end, cause == ResidentLand::Access);
-    if (owed.empty()) return false;
+    if (owed.empty() && !unlisted) return false;
     GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Flush);
     std::lock_guard gpu(GuestMemory::GpuMutex());
     auto* recorder = Recorder::Active();
@@ -10407,6 +10442,7 @@ bool LandResidentShadows(std::uint64_t address, std::size_t bytes, ResidentLand 
         if (wait) landedRanges.emplace_back(shadow->begin, shadow->end);
         if (land(shadow, *recorder, cause)) landed = true;
     }
+    if (wait && recorder != nullptr) addUnlistedLandings(*recorder, landedRanges);
     if (wait && recorder != nullptr && !landedRanges.empty()) {
         auto first = landedRanges.front().first;
         auto last = landedRanges.front().second;
