@@ -90,6 +90,7 @@ using AgcDriver::Graphics::Require;
 alignas(256) std::array<std::byte, 1024> colorMemory{};
 alignas(256) std::array<std::byte, 2048> sliceMemory{};
 alignas(256) std::array<std::uint8_t, 4> volumeKeyMemory{};
+constexpr std::array<std::uint32_t, 4> BlendConstantRegisters{0x105u, 0x107u, 0x106u, 0x108u};
 
 AgcDriver::QueueState makeState() {
     AgcDriver::QueueState queue;
@@ -435,7 +436,7 @@ void hdrComponentSwapTests() {
         Require(state.blend.colorWriteMask == VK_COLOR_COMPONENT_B_BIT, "alternate red-only write did not select the third storage component");
         queue.context[0x8e] = 0xf;
         queue.context[0x1e0] = (1u << 30u) | 13u;
-        for (std::uint32_t i = 0; i < 4; ++i) queue.context[0x105 + i] = std::bit_cast<std::uint32_t>(float(i + 1) / 8.0f);
+        for (std::uint32_t i = 0; i < 4; ++i) queue.context[BlendConstantRegisters[i]] = std::bit_cast<std::uint32_t>(float(i + 1) / 8.0f);
         state = DecodeState(queue);
         Require(state.blendConstants == std::array<float, 4>{0.375f, 0.25f, 0.125f, 0.5f}, "alternate color blend constants were not swizzled with the export");
         queue.context[0x31c] &= ~(1u << 11u);
@@ -453,9 +454,9 @@ void hdrComponentSwapTests() {
     queue.context[0x1c5] = 0x99u;
     queue.context[0x8e] = queue.context[0x8f] = 0xffu;
     queue.context[0x1e0] = queue.context[0x1e1] = (1u << 30u) | 13u;
-    for (std::uint32_t i = 0; i < 4; ++i) queue.context[0x105 + i] = std::bit_cast<std::uint32_t>(float(i + 1) / 8.0f);
+    for (std::uint32_t i = 0; i < 4; ++i) queue.context[BlendConstantRegisters[i]] = std::bit_cast<std::uint32_t>(float(i + 1) / 8.0f);
     expectFailure([&] { DecodeState(queue); }, "conflicting blend constants");
-    queue.context[0x107] = queue.context[0x105];
+    queue.context[BlendConstantRegisters[2]] = queue.context[BlendConstantRegisters[0]];
     Require(DecodeState(queue).colors.size() == 2, "compatible constants rejected mixed component orders");
 }
 
@@ -2498,7 +2499,7 @@ void ReversedComponentOrderBlendTests() {
         const std::array<float, 4> constants{0.125f, 0.25f, 0.75f, 0.625f};
         const auto constantQueue = [&](std::uint32_t control) {
             auto queue = reversedBlendQueue(10u, 0u, swap, control);
-            for (std::uint32_t i = 0; i < 4; ++i) queue.context[0x105 + i] = std::bit_cast<std::uint32_t>(constants[i]);
+            for (std::uint32_t i = 0; i < 4; ++i) queue.context[BlendConstantRegisters[i]] = std::bit_cast<std::uint32_t>(constants[i]);
             return queue;
         };
         const auto constantOf = [&](std::uint32_t component) { return constants[(mapping >> (2u * component)) & 3u]; };
@@ -2548,7 +2549,7 @@ void ReversedComponentOrderBlendTests() {
         alphaReader.context[0x31c + 0xfu] &= ~(3u << 11u);
         alphaReader.context[0x1e0] = 0x40000e0du;
         alphaReader.context[0x1e1] = 0x60130001u;
-        for (std::uint32_t i = 0; i < 4; ++i) alphaReader.context[0x105 + i] = std::bit_cast<std::uint32_t>(constants[i]);
+        for (std::uint32_t i = 0; i < 4; ++i) alphaReader.context[BlendConstantRegisters[i]] = std::bit_cast<std::uint32_t>(constants[i]);
         expectFailure([&] { DecodeState(alphaReader); }, "conflicting blend constants");
         alphaReader.context[0x1e1] = 0x40000013u;
         expectFailure([&] { DecodeState(alphaReader); }, "conflicting blend constants");
@@ -2675,7 +2676,7 @@ void Color565TargetTests() {
     queue.context[0x1e0] = 0x40000504u;
     const auto blended = AgcDriver::Graphics::DecodeState(queue);
     Require(blended.blends[0].blendEnable && blended.blends[0].srcColorBlendFactor == VK_BLEND_FACTOR_SRC_ALPHA && blended.blends[0].dstColorBlendFactor == VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA, "alpha blending into a 5_6_5 target was not decoded");
-    for (std::uint32_t i = 0; i < 4; ++i) queue.context[0x105 + i] = std::bit_cast<std::uint32_t>(float(i + 1) / 8.0f);
+    for (std::uint32_t i = 0; i < 4; ++i) queue.context[BlendConstantRegisters[i]] = std::bit_cast<std::uint32_t>(float(i + 1) / 8.0f);
     queue.context[0x1e0] = (1u << 30u) | 13u;
     Require(AgcDriver::Graphics::DecodeState(queue).blendConstants == std::array<float, 4>{0.125f, 0.25f, 0.375f, 0.5f}, "a 5_6_5 target with the reversed component order changed the order of its blend constants");
     info(0, 0);
@@ -2692,10 +2693,10 @@ void Color565TargetTests() {
     Require(AgcDriver::Graphics::DecodeState(queue).blendConstants == std::array<float, 4>{}, "MIN blending read unused CB_BLEND registers");
     queue.context[0x8e] = 0x2u;
     queue.context[0x1e0] = (1u << 30u) | 13u;
-    queue.context[0x106] = std::bit_cast<std::uint32_t>(0.25f);
+    queue.context[BlendConstantRegisters[1]] = std::bit_cast<std::uint32_t>(0.25f);
     Require(AgcDriver::Graphics::DecodeState(queue).blendConstants == std::array<float, 4>{0.0f, 0.25f, 0.0f, 0.0f}, "masked constant blending read masked-off CB_BLEND registers");
     queue.context[0x8e] = 0x7u;
-    queue.context[0x107] = 0;
+    queue.context[BlendConstantRegisters[2]] = 0;
     expectFailure([&] { AgcDriver::Graphics::DecodeState(queue); }, "non-finite register at DWORD 261");
     queue.context[0x8e] = 0xfu;
     queue.context[0x1e0] = 0x40001413u;
@@ -2716,7 +2717,7 @@ void SingleChannelSwapBlendTests() {
     for (const auto swap : {1u, 2u}) {
         queue.context[0x31c] = (queue.context[0x31c] & ~((0x1fu << 2u) | (7u << 8u) | (3u << 11u))) | (1u << 2u) | (swap << 11u);
         queue.context[0x8e] = 0xfu;
-        for (std::uint32_t i = 0; i < 4; ++i) queue.context[0x105 + i] = std::bit_cast<std::uint32_t>(float(i + 1) / 8.0f);
+        for (std::uint32_t i = 0; i < 4; ++i) queue.context[BlendConstantRegisters[i]] = std::bit_cast<std::uint32_t>(float(i + 1) / 8.0f);
         queue.context[0x1e0] = (1u << 30u) | 13u;
         Require(AgcDriver::Graphics::DecodeState(queue).blendConstants == std::array<float, 4>{0.125f, 0.25f, 0.375f, 0.5f}, "a one-channel target with component swap did not keep the constant-colour blend registers");
         queue.context[0x1e0] = (1u << 30u) | (14u << 8u);
@@ -2743,7 +2744,7 @@ void Color1555TargetTests() {
     queue.context[0x1e0] = 0x40000504u;
     const auto blended = AgcDriver::Graphics::DecodeState(queue);
     Require(blended.blends[0].blendEnable && blended.blends[0].srcColorBlendFactor == VK_BLEND_FACTOR_SRC_ALPHA && blended.blends[0].dstColorBlendFactor == VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA, "alpha blending into a 1_5_5_5 target was not decoded");
-    for (std::uint32_t i = 0; i < 4; ++i) queue.context[0x105 + i] = std::bit_cast<std::uint32_t>(float(i + 1) / 8.0f);
+    for (std::uint32_t i = 0; i < 4; ++i) queue.context[BlendConstantRegisters[i]] = std::bit_cast<std::uint32_t>(float(i + 1) / 8.0f);
     queue.context[0x1e0] = (1u << 30u) | 13u;
     Require(AgcDriver::Graphics::DecodeState(queue).blendConstants == std::array<float, 4>{0.375f, 0.25f, 0.125f, 0.5f}, "a 1_5_5_5 target did not exchange its red and blue blend constants with the export");
     queue.context[0x31c] |= 1u << 11u;
@@ -4321,6 +4322,10 @@ void gcnColorSliceTests() {
     queue.context[0x207] = 0;
     queue.context[0x31b] = 2u | (1u << 13u);
     expectFailure([&] { static_cast<void>(DecodeColorBuffer(queue.context, 0)); }, "the color view ends before its first slice");
+    queue.context[0x31b] = 0u;
+    queue.context[0x1e0] = (1u << 30u) | 13u;
+    for (std::uint32_t i = 0; i < 4; ++i) queue.context[0x105 + i] = std::bit_cast<std::uint32_t>(float(i + 1) / 8.0f);
+    Require(AgcDriver::Graphics::DecodeState(queue).blendConstants == std::array<float, 4>{0.125f, 0.25f, 0.375f, 0.5f}, "a PS4 color target did not read its blend constants in red, green, blue, alpha order");
 }
 
 void cmaskTests() {
