@@ -131,15 +131,46 @@ struct HtileMaskClear {
     std::size_t bytes = 0;
     std::uint32_t mask = 0;
     std::uint32_t value = 0;
+    std::uint64_t afterNote = 0;
+    std::uint64_t recorderId = 0;
+    bool fromHiZPatch = false;
+    bool fromCurrent = false;
+    std::uint64_t depthKept = 0;
+    std::uint64_t stencilKept = 0;
 };
 std::optional<HtileMaskClear> MatchHtileBufferMaskClear(std::span<const std::uint32_t> code, std::span<const std::uint32_t> userData, const ShaderRecompiler::ShaderComputeStageInfo& compute, std::span<const std::uint32_t> packet, std::uint64_t indirectArguments);
 struct HtileClearedHiZPatch {
     std::uint64_t address = 0;
     std::size_t bytes = 0;
     std::uint32_t value = 0;
+    bool keepLow12 = true;
 };
 std::optional<HtileClearedHiZPatch> MatchHtileClearedHiZPatch(std::span<const std::uint32_t> code, std::span<const std::uint32_t> userData, const ShaderRecompiler::ShaderComputeStageInfo& compute, std::span<const std::uint32_t> packet, std::uint64_t indirectArguments);
 bool SkipNoOpHtileHiZPatch(const HtileClearedHiZPatch& patch);
+std::optional<HtileMaskClear> HtileHiZPatchAfter(const Context& context, const HtileClearedHiZPatch& patch);
+struct HtileHiZPatchStatistics {
+    std::uint64_t matched = 0;
+    std::uint64_t wholeWord = 0;
+    std::uint64_t skipped = 0;
+    std::uint64_t fromFill = 0;
+    std::uint64_t fromMask = 0;
+    std::uint64_t fromCurrent = 0;
+    std::uint64_t noPending = 0;
+    std::uint64_t unknown = 0;
+    std::uint64_t registered = 0;
+    std::uint64_t taken = 0;
+    std::uint64_t kept = 0;
+    std::uint64_t switchedOff = 0;
+    std::uint64_t bindNone = 0;
+    std::uint64_t bindUncovered = 0;
+    std::uint64_t bindNewer = 0;
+    std::uint64_t bindUnexpressed = 0;
+    std::uint64_t bindStoreRefused = 0;
+    std::uint64_t bindSwitchedOff = 0;
+    std::uint64_t bindSettled = 0;
+    std::uint64_t bindNative = 0;
+};
+HtileHiZPatchStatistics HtileHiZPatchCounts();
 void NoteHtileMaskOnGpu(const Context& context, const HtileMaskClear& clear);
 void ForgetHtileMasks_nid_no_patch(std::uint64_t recorderId);
 struct MemoryValueFill {
