@@ -11,6 +11,7 @@ import pr_labels
 QUEUE_LABEL = "review queue"
 UNBLOCKS_LABEL = pr_labels.UNBLOCKS_LABEL
 QUEUE_SIZE = 30
+MAX_PER_AUTHOR = 2
 BLOCKING_LABELS = {"needs rebase", "perf numbers missing", "open PR limit"}
 CONVENTIONS_CHECK = "conventions"
 BOT_CHECKS = {"intake", "labels", "eligibility", "report", "pr"}
@@ -193,7 +194,16 @@ def built(pr):
 
 def ranked(prs):
     ready = [pr for pr in prs if not blockers(pr)]
-    return sorted(ready, key=lambda pr: (UNBLOCKS_LABEL not in pr["labels"], pr["created"], pr["number"]))
+    sorted_ready = sorted(ready, key=lambda pr: (UNBLOCKS_LABEL not in pr["labels"], pr["created"], pr["number"]))
+    author_counts = {}
+    fair_share = []
+    for pr in sorted_ready:
+        author = pr["author"]
+        count = author_counts.get(author, 0)
+        if count < MAX_PER_AUTHOR:
+            fair_share.append(pr)
+            author_counts[author] = count + 1
+    return fair_share
 
 
 def clean(text):
