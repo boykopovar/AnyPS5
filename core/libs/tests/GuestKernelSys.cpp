@@ -1717,6 +1717,108 @@ void CheckDirectoryDescriptorRootClamp() {
     Require(std::filesystem::remove_all(tree) != 0);
 }
 
+void CheckDirectoryDescriptorTrailingAlias() {
+    const auto stamp = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    const std::filesystem::path aliasDirectory = std::filesystem::path("..") / ("anyps5-dirfd-alias-" + stamp);
+    const std::filesystem::path secret = std::filesystem::path("..") / ("anyps5-dirfd-alias-secret-" + stamp + ".txt");
+    Require(std::filesystem::create_directories(aliasDirectory / "inner"));
+    {
+        std::ofstream out(aliasDirectory / "legit.txt");
+        out << "LEGIT";
+    }
+    {
+        std::ofstream out(secret);
+        out << "HOST-SECRET";
+    }
+    const std::string mount = "/anyps5-dirfd-mount-" + stamp;
+    const std::string trailingRoot = std::filesystem::canonical(aliasDirectory).generic_string() + "/";
+    AddPathAlias_nid_no_patch(mount.c_str(), trailingRoot.c_str());
+    const int directory = sceKernelOpen((mount + "/inner").c_str(), SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_DIRECTORY, 0);
+    Require(directory >= 0);
+    const int legit = openat_nid_postfix(directory, "../legit.txt", SCE_KERNEL_O_RDONLY);
+    char text[5]{};
+    Require(legit >= 0 && sceKernelRead(legit, text, sizeof(text)) == sizeof(text) && std::memcmp(text, "LEGIT", sizeof(text)) == 0);
+    Require(sceKernelClose(legit) == 0);
+    const std::string escape = "../../" + secret.filename().generic_string();
+    FileStat status{};
+    *__error_nid_postfix() = 0;
+    const int escaped = openat_nid_postfix(directory, escape.c_str(), SCE_KERNEL_O_RDONLY);
+    Require(escaped == -1);
+    Require(Error() == 2);
+    *__error_nid_postfix() = 0;
+    Require(fstatat_nid_postfix(directory, escape.c_str(), &status, 0) == -1 && Error() == 2);
+    Require(sceKernelClose(directory) == 0);
+    RemovePathAlias_nid_no_patch(mount.c_str());
+    Require(std::filesystem::remove(secret));
+    Require(std::filesystem::remove_all(aliasDirectory) != 0);
+}
+
+#ifndef _WIN32
+void CheckDirectoryDescriptorSymlinkParent() {
+    const auto stamp = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    const std::filesystem::path tree = "anyps5-dirfd-symlink-" + stamp;
+    const std::filesystem::path secret = std::filesystem::path("..") / ("anyps5-dirfd-symlink-secret-" + stamp + ".txt");
+    Require(std::filesystem::create_directories(tree / "sub" / "deep"));
+    {
+        std::ofstream out(tree / "file");
+        out << "TOPTOP";
+    }
+    {
+        std::ofstream out(tree / "sub" / "file");
+        out << "SUB";
+    }
+    {
+        std::ofstream out(secret);
+        out << "HOST-SECRET";
+    }
+    Require(symlink_nid_postfix("sub/deep", (tree / "link").string().c_str()) == 0);
+    const int directory = sceKernelOpen(tree.string().c_str(), SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_DIRECTORY, 0);
+    Require(directory >= 0);
+    *__error_nid_postfix() = 0;
+    const int opened = openat_nid_postfix(directory, "link/../file", SCE_KERNEL_O_RDONLY);
+    Require(opened >= 0);
+    char text[3]{};
+    Require(sceKernelRead(opened, text, sizeof(text)) == sizeof(text));
+    Require(std::memcmp(text, "SUB", sizeof(text)) == 0);
+    Require(sceKernelClose(opened) == 0);
+    FileStat status{};
+    Require(fstatat_nid_postfix(directory, "link/../file", &status, 0) == 0);
+    Require(status.st_size == 3);
+    const int physicalParent = openat_nid_postfix(directory, "link/..", SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_DIRECTORY);
+    Require(physicalParent >= 0);
+    Require(fstatat_nid_postfix(physicalParent, "file", &status, 0) == 0);
+    Require(status.st_size == 3);
+    Require(sceKernelClose(physicalParent) == 0);
+    const std::string clamped = "link/../../../../" + secret.filename().generic_string();
+    *__error_nid_postfix() = 0;
+    Require(openat_nid_postfix(directory, clamped.c_str(), SCE_KERNEL_O_RDONLY) == -1);
+    Require(Error() == 2);
+    Require(sceKernelClose(directory) == 0);
+    Require(std::filesystem::remove(secret));
+    Require(std::filesystem::remove_all(tree) != 0);
+}
+#endif
+
+void CheckDirectoryDescriptorResolveErrors() {
+    const auto stamp = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    const std::filesystem::path tree = "anyps5-dirfd-errors-" + stamp;
+    Require(std::filesystem::create_directory(tree));
+    const int directory = sceKernelOpen(tree.string().c_str(), SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_DIRECTORY, 0);
+    Require(directory >= 0);
+    FileStat status{};
+#ifndef _WIN32
+    Require(symlink_nid_postfix("loop-b", (tree / "loop-a").string().c_str()) == 0);
+    Require(symlink_nid_postfix("loop-a", (tree / "loop-b").string().c_str()) == 0);
+    Require(openat_nid_postfix(directory, "loop-a/..", SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_DIRECTORY) == -1 && Error() == 62);
+    Require(fstatat_nid_postfix(directory, "loop-a/..", &status, 0) == -1 && Error() == 62);
+#endif
+    const std::string longName(256, 'a');
+    Require(openat_nid_postfix(directory, longName.c_str(), SCE_KERNEL_O_RDONLY) == -1 && Error() == 63);
+    Require(fstatat_nid_postfix(directory, longName.c_str(), &status, 0) == -1 && Error() == 63);
+    Require(sceKernelClose(directory) == 0);
+    Require(std::filesystem::remove_all(tree) != 0);
+}
+
 int main() {
 #ifdef _WIN32
     auto hostDirectorySpelling = std::filesystem::current_path().native();
@@ -2614,6 +2716,11 @@ int main() {
     Require(fstatat_nid_postfix(notDirectory, "file.txt", &stat, 0) == -1 && Error() == 20);
     Require(sceKernelClose(notDirectory) == 0);
     CheckDirectoryDescriptorRootClamp();
+    CheckDirectoryDescriptorTrailingAlias();
+#ifndef _WIN32
+    CheckDirectoryDescriptorSymlinkParent();
+#endif
+    CheckDirectoryDescriptorResolveErrors();
 #ifndef _WIN32
     Require(symlink_nid_postfix("file.txt", (root / "link.txt").string().c_str()) == 0);
     Require(fstatat_nid_postfix(base, "link.txt", &stat, 0) == 0 && (stat.st_mode & 0170000) == 0100000 && stat.st_size == 1);
