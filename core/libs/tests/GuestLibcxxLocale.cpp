@@ -1,4 +1,5 @@
 #include "prx/libc/include/Api.hpp"
+#include "prx/libc/include/ApplicationHeap.hpp"
 #include "prx/libc/include/General.hpp"
 #include <array>
 #include <cstddef>
@@ -9,6 +10,13 @@
 #include <exception>
 #include <stdexcept>
 #include <string_view>
+
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 extern "C" {
 extern const void* const _ZTVSt8bad_cast_nid_postfix[5];
@@ -53,6 +61,22 @@ void Require(bool condition, int line) {
 #define REQUIRE(value) Require((value), __LINE__)
 
 int zeroSharedCalls = 0;
+long heapAllocations = 0;
+
+void* APS5_VABI CountingAllocate(std::size_t size) { void* p = std::malloc(size ? size : 1); if (p) ++heapAllocations; return p; }
+void APS5_VABI CountingRelease(void* pointer) { if (pointer) --heapAllocations; std::free(pointer); }
+void* APS5_VABI CountingCallocate(std::size_t count, std::size_t size) { void* p = std::calloc(count ? count : 1, size ? size : 1); if (p) ++heapAllocations; return p; }
+void* APS5_VABI CountingReallocate(void* pointer, std::size_t size) { return pointer ? std::realloc(pointer, size) : CountingAllocate(size); }
+void* APS5_VABI UnexpectedAlign(std::size_t, std::size_t) { std::abort(); }
+void* APS5_VABI UnexpectedRealign(void*, std::size_t) { std::abort(); }
+int APS5_VABI UnexpectedPosixAlign(void**, std::size_t, std::size_t) { std::abort(); }
+
+void RegisterCountingHeap() {
+    std::array<void*, 10> api{reinterpret_cast<void*>(CountingAllocate), reinterpret_cast<void*>(CountingRelease),
+        reinterpret_cast<void*>(CountingCallocate), reinterpret_cast<void*>(CountingReallocate), reinterpret_cast<void*>(UnexpectedAlign),
+        reinterpret_cast<void*>(UnexpectedRealign), reinterpret_cast<void*>(UnexpectedPosixAlign)};
+    ApplicationHeapRegister_nid_no_patch(api.data());
+}
 GuestLocale::LibcxxFacet* zeroSharedFacet = nullptr;
 const GuestLocale::LibcxxLocale* observedLocale = nullptr;
 GuestLocale::LibcxxLocaleImp* observedImp = nullptr;
@@ -181,6 +205,9 @@ void CheckClassic() {
             REQUIRE(facet != nullptr);
             const auto* const type = reinterpret_cast<const void* const*>(facet->vtable)[-1];
             REQUIRE(type == &_ZTINSt3__17codecvtIcc11__mbstate_tEE_nid_postfix);
+        } else if (id == &_ZNSt3__17collateIcE2idE_nid_postfix || id == &_ZNSt3__18numpunctIcE2idE_nid_postfix ||
+                   id == &_ZNSt3__18numpunctIwE2idE_nid_postfix) {
+            REQUIRE(UseFacet(classic, *id) != nullptr);
         } else {
             RequireUnprovided(classic, *id);
         }
@@ -328,7 +355,7 @@ void CheckStandardSlotReplacement() {
     GuestLibcxxLocale installed = Install(Classic(), &facet, _ZNSt3__16locale2id5__getEv_nid_postfix(&ctypeId));
     REQUIRE(UseFacet(installed, ctypeId) == &facet);
     REQUIRE(UseFacet(Classic(), ctypeId) == classicFacet);
-    RequireUnprovided(installed, _ZNSt3__18numpunctIcE2idE_nid_postfix);
+    RequireUnprovided(installed, _ZNSt3__18messagesIcE2idE_nid_postfix);
     const int before = zeroSharedCalls;
     Destroy(installed);
     REQUIRE(zeroSharedCalls == before + 1 && zeroSharedFacet == &facet);
@@ -439,11 +466,199 @@ void CheckInvalid() {
     REQUIRE(facet.sharedOwners == -1);
 }
 
+template<typename T>
+T Slot(const GuestLocale::LibcxxFacet* facet, std::size_t offset) {
+    T method {};
+    std::memcpy(&method, reinterpret_cast<const std::byte*>(facet->vtable) + offset, sizeof(method));
+    return method;
+}
+
+using StringMethod = void* (APS5_VABI*)(void*, const GuestLocale::LibcxxFacet*);
+
+GuestLibcxxString CallString(const GuestLocale::LibcxxFacet* facet, std::size_t offset) {
+    GuestLibcxxString result {};
+    result.bytes.fill(0xa5);
+    REQUIRE(Slot<StringMethod>(facet, offset)(&result, facet) == &result);
+    return result;
+}
+
+void RequireNarrowString(const GuestLibcxxString& value, std::string_view expected) {
+    REQUIRE(value.bytes[0] == expected.size() << 1);
+    REQUIRE(std::memcmp(value.bytes.data() + 1, expected.data(), expected.size()) == 0);
+    REQUIRE(value.bytes[1 + expected.size()] == 0);
+}
+
+void RequireWideString(const GuestLibcxxString& value, std::u16string_view expected) {
+    REQUIRE(value.bytes[0] == expected.size() << 1);
+    REQUIRE(std::memcmp(value.bytes.data() + 2, expected.data(), expected.size() * 2) == 0);
+    REQUIRE(value.bytes[2 + expected.size() * 2] == 0 && value.bytes[3 + expected.size() * 2] == 0);
+}
+
+void RequireStaticFacet(const GuestLocale::LibcxxFacet* facet, const char* typeName) {
+    REQUIRE(std::strcmp(TypeName(facet), typeName) == 0);
+    const auto* type = static_cast<const LibcException::TypeRecord*>(reinterpret_cast<const void* const*>(facet->vtable)[-1]);
+    REQUIRE(type->base == &_ZTINSt3__16locale5facetE_nid_postfix);
+    REQUIRE(reinterpret_cast<const std::intptr_t*>(facet->vtable)[-2] == 0);
+    REQUIRE(facet->sharedOwners == 1);
+    RequireInvalid([&] { facet->vtable->deleteObject(const_cast<GuestLocale::LibcxxFacet*>(facet)); });
+    REQUIRE(facet->sharedOwners == 1);
+}
+
+void CheckClassicNumpunct() {
+    const auto* narrow = UseFacet(Classic(), _ZNSt3__18numpunctIcE2idE_nid_postfix);
+    RequireStaticFacet(narrow, "NSt3__18numpunctIcEE");
+    REQUIRE(Slot<char (APS5_VABI*)(const GuestLocale::LibcxxFacet*)>(narrow, 0x18)(narrow) == '.');
+    REQUIRE(Slot<char (APS5_VABI*)(const GuestLocale::LibcxxFacet*)>(narrow, 0x20)(narrow) == ',');
+    const GuestLibcxxString grouping = CallString(narrow, 0x28);
+    for (unsigned char byte : grouping.bytes) REQUIRE(byte == 0);
+    RequireNarrowString(CallString(narrow, 0x30), "true");
+    RequireNarrowString(CallString(narrow, 0x38), "false");
+
+    const auto* wide = UseFacet(Classic(), _ZNSt3__18numpunctIwE2idE_nid_postfix);
+    RequireStaticFacet(wide, "NSt3__18numpunctIwEE");
+    REQUIRE(Slot<char16_t (APS5_VABI*)(const GuestLocale::LibcxxFacet*)>(wide, 0x18)(wide) == u'.');
+    REQUIRE(Slot<char16_t (APS5_VABI*)(const GuestLocale::LibcxxFacet*)>(wide, 0x20)(wide) == u',');
+    const GuestLibcxxString wideGrouping = CallString(wide, 0x28);
+    for (unsigned char byte : wideGrouping.bytes) REQUIRE(byte == 0);
+    RequireWideString(CallString(wide, 0x30), u"true");
+    RequireWideString(CallString(wide, 0x38), u"false");
+
+    GuestLibcxxLocale copy {};
+    _ZNSt3__16localeC1ERKS0__nid_postfix(&copy, &Classic());
+    REQUIRE(UseFacet(copy, _ZNSt3__18numpunctIcE2idE_nid_postfix) == narrow);
+    Destroy(copy);
+    REQUIRE(narrow->sharedOwners == 1 && wide->sharedOwners == 1);
+}
+
+using Compare = int (APS5_VABI*)(const GuestLocale::LibcxxFacet*, const char*, const char*, const char*, const char*);
+using Transform = void* (APS5_VABI*)(void*, const GuestLocale::LibcxxFacet*, const char*, const char*);
+using Hash = std::int64_t (APS5_VABI*)(const GuestLocale::LibcxxFacet*, const char*, const char*);
+
+int CompareText(const GuestLocale::LibcxxFacet* collate, std::string_view left, std::string_view right) {
+    return Slot<Compare>(collate, 0x18)(collate, left.data(), left.data() + left.size(), right.data(), right.data() + right.size());
+}
+
+std::int64_t HashText(const GuestLocale::LibcxxFacet* collate, std::string_view text) {
+    return Slot<Hash>(collate, 0x28)(collate, text.data(), text.data() + text.size());
+}
+
+class NoAccessTail {
+public:
+    NoAccessTail() {
+#ifdef _WIN32
+        base = static_cast<char*>(VirtualAlloc(nullptr, 0x2000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        REQUIRE(base != nullptr);
+        DWORD old = 0;
+        REQUIRE(VirtualProtect(base + 0x1000, 0x1000, PAGE_NOACCESS, &old) != 0);
+#else
+        void* mapped = mmap(nullptr, 0x2000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        REQUIRE(mapped != MAP_FAILED);
+        base = static_cast<char*>(mapped);
+        REQUIRE(mprotect(base + 0x1000, 0x1000, PROT_NONE) == 0);
+#endif
+    }
+    ~NoAccessTail() {
+#ifdef _WIN32
+        VirtualFree(base, 0, MEM_RELEASE);
+#else
+        munmap(base, 0x2000);
+#endif
+    }
+    char* Readable(std::size_t size) const { return base + 0x1000 - size; }
+    char* Unreadable() const { return base + 0x1000; }
+
+private:
+    char* base = nullptr;
+};
+
+template<typename TCall>
+void RequireFault(TCall call) {
+    bool caught = false;
+    try { call(); }
+    catch (const std::runtime_error& error) { caught = std::string_view(error.what()).find("faults on") != std::string_view::npos; }
+    REQUIRE(caught);
+}
+
+void CheckClassicCollate() {
+    const auto* collate = UseFacet(Classic(), _ZNSt3__17collateIcE2idE_nid_postfix);
+    RequireStaticFacet(collate, "NSt3__17collateIcEE");
+    REQUIRE(CompareText(collate, "abc", "abc") == 0);
+    REQUIRE(CompareText(collate, "abc", "abd") == -1);
+    REQUIRE(CompareText(collate, "abd", "abc") == 1);
+    REQUIRE(CompareText(collate, "ab", "abc") == -1);
+    REQUIRE(CompareText(collate, "abc", "ab") == 1);
+    REQUIRE(CompareText(collate, "", "") == 0);
+    REQUIRE(CompareText(collate, "\x80", "a") == -1);
+    REQUIRE(CompareText(collate, "a", "\xff") == 1);
+    REQUIRE(Slot<Compare>(collate, 0x18)(collate, nullptr, nullptr, nullptr, nullptr) == 0);
+    const char text[] = "abc";
+    RequireInvalid([&] { Slot<Compare>(collate, 0x18)(collate, text + 2, text, text, text + 1); });
+    RequireInvalid([&] { Slot<Compare>(collate, 0x18)(collate, text, text + 1, nullptr, text); });
+
+    REQUIRE(HashText(collate, "") == 0);
+    REQUIRE(HashText(collate, "a") == 0x61);
+    REQUIRE(HashText(collate, "ab") == 0x672);
+    REQUIRE(static_cast<unsigned long long>(HashText(collate, "\xff")) == 0x0fffffffffffff0fULL);
+    REQUIRE(HashText(collate, "abcdefghijklmnopqrstuvwxyz") == 0x3431f131712ef2aLL);
+    REQUIRE(HashText(collate, "\x80\x81zz\xfe\x80\x81zz\xfe\x80\x81zz\xfe\x80\x81zz\xfe") == 0x78e6878ef00771eLL);
+    RequireInvalid([&] { Slot<Hash>(collate, 0x28)(collate, text + 1, text); });
+
+    GuestLibcxxString shortResult {};
+    shortResult.bytes.fill(0xa5);
+    const std::string_view hello = "hello";
+    REQUIRE(Slot<Transform>(collate, 0x20)(&shortResult, collate, hello.data(), hello.data() + hello.size()) == &shortResult);
+    RequireNarrowString(shortResult, hello);
+    REQUIRE(shortResult.bytes[7] == 0xa5);
+    const std::string_view full = "0123456789012345678901";
+    REQUIRE(Slot<Transform>(collate, 0x20)(&shortResult, collate, full.data(), full.data() + full.size()) == &shortResult);
+    RequireNarrowString(shortResult, full);
+
+    const std::string_view longer = "abcdefghijklmnopqrstuvwxyz0123";
+    std::array<std::uint64_t, 3> longResult {};
+    const long allocationsBefore = heapAllocations;
+    REQUIRE(Slot<Transform>(collate, 0x20)(longResult.data(), collate, longer.data(), longer.data() + longer.size()) == longResult.data());
+    REQUIRE(longResult[0] == (32 | 1) && longResult[1] == longer.size());
+    const auto* data = reinterpret_cast<const char*>(longResult[2]);
+    REQUIRE(std::memcmp(data, longer.data(), longer.size()) == 0 && data[longer.size()] == 0);
+    REQUIRE(heapAllocations == allocationsBefore + 1);
+    _ZdlPv_nid_postfix(reinterpret_cast<void*>(longResult[2]));
+    REQUIRE(heapAllocations == allocationsBefore);
+    const std::string_view boundary = "01234567890123456789012";
+    REQUIRE(Slot<Transform>(collate, 0x20)(longResult.data(), collate, boundary.data(), boundary.data() + boundary.size()) == longResult.data());
+    REQUIRE(longResult[0] == (32 | 1) && longResult[1] == boundary.size());
+    _ZdlPv_nid_postfix(reinterpret_cast<void*>(longResult[2]));
+
+    NoAccessTail pages;
+    char* tail = pages.Readable(4);
+    std::memcpy(tail, "abzz", 4);
+    const char other[] = "abc";
+    REQUIRE(Slot<Compare>(collate, 0x18)(collate, tail, tail + 64, other, other + 3) == 1);
+    const char prefix[] = "abzz!";
+    RequireFault([&] { Slot<Compare>(collate, 0x18)(collate, tail, tail + 64, prefix, prefix + 5); });
+    RequireFault([&] { Slot<Hash>(collate, 0x28)(collate, tail, tail + 5); });
+    GuestLibcxxString faulted {};
+    faulted.bytes.fill(0xa5);
+    RequireFault([&] { Slot<Transform>(collate, 0x20)(&faulted, collate, tail, tail + 5); });
+    REQUIRE(faulted.bytes[0] == 10 && std::memcmp(faulted.bytes.data() + 1, "abzz", 4) == 0 && faulted.bytes[5] == 0xa5);
+    RequireFault([&] { Slot<Transform>(collate, 0x20)(pages.Unreadable(), collate, other, other + 3); });
+    RequireFault([&] { Slot<Transform>(collate, 0x20)(pages.Unreadable(), collate, longer.data(), longer.data() + longer.size()); });
+    REQUIRE(heapAllocations == allocationsBefore);
+    char* longTail = pages.Readable(24);
+    std::memset(longTail, 'x', 24);
+    std::array<std::uint64_t, 3> faultedLong {};
+    RequireFault([&] { Slot<Transform>(collate, 0x20)(faultedLong.data(), collate, longTail, longTail + 30); });
+    REQUIRE(faultedLong[0] == (32 | 1) && faultedLong[1] == 30 && faultedLong[2] != 0);
+    REQUIRE(heapAllocations == allocationsBefore);
+}
+
 }
 
 int main() {
+    RegisterCountingHeap();
     CheckClassic();
     CheckClassicCtype();
+    CheckClassicNumpunct();
+    CheckClassicCollate();
     CheckDefaultCopyAssign();
     CheckInstalledFacet();
     CheckStandardSlotReplacement();

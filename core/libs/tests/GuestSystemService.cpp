@@ -452,6 +452,67 @@ void TestGpuLoadEmulationMode() {
     Require(sceSystemServiceSetGpuLoadEmulationMode(1) == SYSTEM_SERVICE_OK);
 }
 
+void TestOpenChallengeActivity() {
+    Require(sceSystemServiceOpenChallengeActivity(nullptr) == SYSTEM_SERVICE_ERROR_PARAMETER);
+    SystemServiceChallengeActivityParam param{sizeof(param), "activity", USER_SERVICE_INITIAL_USER_ID, 0, 0, 0};
+    Require(sceSystemServiceOpenChallengeActivity(&param) == SYSTEM_SERVICE_OK);
+    param.screen = 1;
+    param.cohort = -3;
+    Require(sceSystemServiceOpenChallengeActivity(&param) == SYSTEM_SERVICE_OK);
+    param.screen = 2;
+    Require(sceSystemServiceOpenChallengeActivity(&param) == SYSTEM_SERVICE_ERROR_PARAMETER);
+    param.screen = 0xffffffffu;
+    Require(sceSystemServiceOpenChallengeActivity(&param) == SYSTEM_SERVICE_ERROR_PARAMETER);
+    param.screen = 0;
+    param.activityId = "";
+    Require(sceSystemServiceOpenChallengeActivity(&param) == SYSTEM_SERVICE_OK);
+    param.activityId = nullptr;
+    Require(sceSystemServiceOpenChallengeActivity(&param) == SYSTEM_SERVICE_ERROR_PARAMETER);
+    param.activityId = "activity";
+    for (const std::uint64_t size : {std::uint64_t{0}, std::uint64_t{0x18}, std::uint64_t{0x21}, ~std::uint64_t{0}}) {
+        param.size = size;
+        Require(sceSystemServiceOpenChallengeActivity(&param) == SYSTEM_SERVICE_ERROR_PARAMETER);
+    }
+    PageBeforeHole page;
+    char* sizeOnly = page.Tail(sizeof(std::uint64_t));
+    const std::uint64_t wrongSize = 0x18;
+    std::memcpy(sizeOnly, &wrongSize, sizeof(wrongSize));
+    Require(sceSystemServiceOpenChallengeActivity(reinterpret_cast<const SystemServiceChallengeActivityParam*>(sizeOnly)) == SYSTEM_SERVICE_ERROR_PARAMETER);
+    const std::uint64_t rightSize = sizeof(SystemServiceChallengeActivityParam);
+    std::memcpy(sizeOnly, &rightSize, sizeof(rightSize));
+    errno = 71;
+    Require(sceSystemServiceOpenChallengeActivity(reinterpret_cast<const SystemServiceChallengeActivityParam*>(sizeOnly)) == SYSTEM_SERVICE_ERROR_PARAMETER);
+    Require(errno == 71);
+}
+
+void TestOpenTournamentOccurrence() {
+    Require(sceSystemServiceOpenTournamentOccurrence(nullptr) == SYSTEM_SERVICE_ERROR_PARAMETER);
+    SystemServiceTournamentOccurrenceParam param{sizeof(param), "tournament", USER_SERVICE_INITIAL_USER_ID, 0, "occurrence"};
+    Require(sceSystemServiceOpenTournamentOccurrence(&param) == SYSTEM_SERVICE_OK);
+    param.occurrenceId = nullptr;
+    Require(sceSystemServiceOpenTournamentOccurrence(&param) == SYSTEM_SERVICE_OK);
+    param.occurrenceId = "occurrence";
+    param.tournamentId = "";
+    Require(sceSystemServiceOpenTournamentOccurrence(&param) == SYSTEM_SERVICE_ERROR_PARAMETER);
+    param.tournamentId = nullptr;
+    Require(sceSystemServiceOpenTournamentOccurrence(&param) == SYSTEM_SERVICE_ERROR_PARAMETER);
+    param.tournamentId = "tournament";
+    for (const std::uint64_t size : {std::uint64_t{0}, std::uint64_t{0x18}, std::uint64_t{0x21}, ~std::uint64_t{0}}) {
+        param.size = size;
+        Require(sceSystemServiceOpenTournamentOccurrence(&param) == SYSTEM_SERVICE_ERROR_PARAMETER);
+    }
+    param.size = sizeof(param);
+    PageBeforeHole page;
+    param.tournamentId = page.Tail(0);
+    errno = 71;
+    Require(sceSystemServiceOpenTournamentOccurrence(&param) == SYSTEM_SERVICE_ERROR_PARAMETER);
+    Require(errno == 71);
+    char* last = page.Tail(1);
+    *last = 'T';
+    param.tournamentId = last;
+    Require(sceSystemServiceOpenTournamentOccurrence(&param) == SYSTEM_SERVICE_OK);
+}
+
 }
 
 int main(int argc, char** argv) {
@@ -475,9 +536,8 @@ int main(int argc, char** argv) {
     Require(sceSystemServiceReenableMediaPlay() == SYSTEM_SERVICE_OK);
     Require(sceSystemServiceShowControllerSettings() == SYSTEM_SERVICE_OK);
     Require(sceSystemServiceShowDisplaySafeAreaSettings() == SYSTEM_SERVICE_OK);
-    Require(sceSystemServiceOpenChallengeActivity() == SYSTEM_SERVICE_OK);
-    SystemServiceTournamentOccurrenceParam tournament{sizeof(tournament), "occurrence", USER_SERVICE_INITIAL_USER_ID, 0, "context"};
-    Require(sceSystemServiceOpenTournamentOccurrence(&tournament) == SYSTEM_SERVICE_OK);
+    TestOpenChallengeActivity();
+    TestOpenTournamentOccurrence();
     Require(sceSystemServiceLaunchWebBrowser("http:") == browserUnavailable);
     Require(sceSystemServiceLaunchWebBrowser("https:") == browserUnavailable);
     Require(sceSystemServiceLaunchWebBrowser("psno:") == browserUnavailable);
