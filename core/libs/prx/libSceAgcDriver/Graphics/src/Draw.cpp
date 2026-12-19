@@ -2229,6 +2229,11 @@ DrawPlan planDraw(const Context& context, const State& state, const Pm4::DrawPar
         ValidateSampleMask(context, state, shaders);
     }
     ValidateLeadingSamples(state, shaders);
+    if (state.depthAnchorSamples != 0) {
+        const auto* recorder = Recorder::Active();
+        Require(recorder == nullptr || !recorder->CountingSamples(), "a depth target with fewer samples than the rasterizer is unsupported for color-writing draws while occlusion queries count samples: the draw would count at the rasterizer's sample count instead of the depth target's");
+        if (const auto refusal = DepthAnchorRefusal(context, state); !refusal.empty()) throw std::runtime_error("AGC graphics: a depth target with fewer samples than the rasterizer is unsupported for color-writing draws on a device that cannot expand the depth target's samples (" + refusal + ")");
+    }
     timer.phase(PhaseValidate);
     const auto layoutStart = timer.profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     if (recipe != nullptr) plan.vertexInput = recipe->vertexInput;
@@ -3492,6 +3497,7 @@ struct BorrowedDraw {
     std::vector<SampleOrderTarget> reordered;
     SampleOrderPass reorderPass;
     std::optional<DepthSampleLocations> depthLocations;
+    const DepthAnchorExpand* anchor = nullptr;
     std::optional<MaskedDepth> maskedDepth;
     std::shared_ptr<std::shared_ptr<const void>>* spaceKeep = nullptr;
 };
@@ -3892,7 +3898,7 @@ void recordDraw(const Context& context, const State& state, const Pm4::DrawParam
     resources.RequireGuestBuffers();
     if (UsesMeshWindow(shaders)) PrepareMeshWindow(context);
     const bool parallelThis = ParallelAtlasEnabled() && !DrawFaultTokens() && state.depth.has_value() && !state.hasColorTarget && state.samples == 1u && !state.rasterizerDiscard && record.pipeline->DynamicRendering() && !record.pipeline->BindsColor() && !recorder->CountingSamples() && !gpuIndirect && !meshIndirect && !captured;
-    const auto start = recorder->StartDrawPass(passKey, inputs.indexInputBehindGpuWrite || capture || readsTarget || gpuIndirect || meshIndirect || captured || heap || !record.staged.empty() || PixelFunctionLdsSubgroup(shaders) != 0u, fenced, passAccess, parallelThis);
+    const auto start = recorder->StartDrawPass(passKey, inputs.indexInputBehindGpuWrite || capture || readsTarget || gpuIndirect || meshIndirect || captured || heap || !record.staged.empty() || PixelFunctionLdsSubgroup(shaders) != 0u || record.anchor != nullptr, fenced, passAccess, parallelThis);
     if (record.spaceKeep != nullptr) *record.spaceKeep = reserveSpaceKeep(*recorder, resources);
     for (const auto& target : record.multisampleTargets) KeepMultisampleTarget_nid_no_patch(target);
     const bool continued = start.continued;
@@ -3974,6 +3980,11 @@ void recordDraw(const Context& context, const State& state, const Pm4::DrawParam
             argumentBuffer = meshArguments->Handle();
         } else if (gpuIndirect) {
             rewritten = recordIndirectArguments(context, cb, recorder, true, *record.indirect, scratch, argumentSnapshot, argumentBuffer, argumentOffset, countBarrier);
+        }
+        if (record.anchor != nullptr) {
+            std::vector<std::shared_ptr<void>> kept;
+            RecordDepthAnchorExpand(context, rec, *record.anchor, kept);
+            for (auto& object : kept) recorder->Keep(std::move(object));
         }
         // Earlier recorded work (dispatches, the previous draw) wrote the images in the general
         // layout, which a lean draw renders in: no transitions.
@@ -4131,8 +4142,13 @@ std::optional<State> maskedState(const State& state, std::uint32_t fragmentOutpu
     return masked;
 }
 
+void noteDepthRendered(const Context& context, const State& state, const Pipeline& pipeline) {
+    if (!state.depth || state.depth->samples <= 1u || state.depthAnchorSamples != 0) return;
+    NoteDepthSurfaceRendered(context, *state.depth, {state.samples, pipeline.SampleLocationsEnabled(), pipeline.HostSampleLocationGrid(), SampleLocations(state)});
+}
+
 std::optional<DepthSampleLocations> passDepthLocations(const Context& context, const State& state, const Pipeline& pipeline) {
-    if (!state.depth || state.depth->samples <= 1u || !state.customSampleLocations || !pipeline.SampleLocationsEnabled()) return std::nullopt;
+    if (!state.depth || state.depth->samples <= 1u || state.depthAnchorSamples != 0 || !state.customSampleLocations || !pipeline.SampleLocationsEnabled()) return std::nullopt;
     auto locations = DepthSurfaceSampleLocations(context, *state.depth);
     locations.grid = pipeline.HostSampleLocationGrid();
     locations.locations = SampleLocations(state);
@@ -4233,6 +4249,7 @@ struct DrawWork {
     std::vector<SampleOrderTarget> reordered;
     SampleOrderPass reorderPass;
     std::optional<DepthSampleLocations> depthLocations;
+    std::optional<DepthAnchorExpand> anchor;
     std::optional<MaskedDepth> maskedDepth;
     std::shared_ptr<std::shared_ptr<const void>> spaceKeep;
 };
@@ -5118,6 +5135,13 @@ bool prepareDraw(const Context& context, const State& state, const Pm4::DrawPara
         const auto* moved = StorageTexture::OwnRefreshWork() != ownRefreshWork ? "image content" : GuestMemory::OwnProofBreaks() != ownProofBreaks ? "proofs" : StorageTexture::OwnPendingMoves() != ownPendingMoves ? "pending" : verifyProof.MovedBefore(currentTargetProof(context));
         Require(moved == nullptr, std::string("APS5_VERIFY_TARGET_MEMO: a repeated target's lookup moved ") + (moved != nullptr ? moved : ""));
     }
+    if (state.depth && state.depthAnchorSamples != 0) {
+        Require(!prepared.attachmentsFromMemo && !repeatedDepth, "a depth target expanded for a color-writing draw was taken from a remembered attachment");
+        auto& anchor = prepared.anchor.emplace();
+        anchor.source = DepthSurfaceAnchorSource(context, *state.depth, anchor.sourceRendered);
+        anchor.twin = DepthSurfaceAnchorTwin(context, *state.depth, state.samples);
+        depthView = anchor.twin.view;
+    }
     if (state.depth && !prepared.attachmentsFromMemo) targetViews.push_back(depthView);
     if (memoConsulted) {
         const bool retainedOwner = ownsTargetMemo(ThreadTargetMemo());
@@ -5433,7 +5457,16 @@ bool prepareDraw(const Context& context, const State& state, const Pm4::DrawPara
             Require(reordered.back().method == step.method, "a reordered attachment's surface disagrees with the planned way of putting its samples in order");
         }
     }
+    if (prepared.anchor) {
+        Require(!pipeline->ReordersSamples(), "a depth target with fewer samples than the rasterizer is unsupported for color-writing draws on a device that puts the guest's samples in order");
+        auto& anchor = *prepared.anchor;
+        anchor.map = pipelineState.depthAnchorMap;
+        anchor.region = {std::min({pipelineState.renderExtent.width, anchor.source.extent.width, anchor.twin.extent.width}), std::min({pipelineState.renderExtent.height, anchor.source.extent.height, anchor.twin.extent.height})};
+        anchor.sourcePass = DepthAnchorSourcePass(anchor.sourceRendered, anchor.source.samples, anchor.region);
+        anchor.twinPass = {SampleOrder{}, anchor.region, SampleLocations(pipelineState), pipeline->SampleLocationsEnabled()};
+    }
     prepared.depthLocations = passDepthLocations(context, pipelineState, *pipeline);
+    noteDepthRendered(context, pipelineState, *pipeline);
     if (SampleMaskAfterEarlyTests(context, pipelineState, shaders) && DepthStencilWrites(pipelineState)) prepared.maskedDepth = MaskedDepth{DepthSurfaceMaskedTarget(context, *state.depth), state.renderExtent, QuadPixelMask(state)};
     timer.phase(PhasePipeline);
     APS5_LOG_CHARS_OUT_DEBUG("Pipeline created");
@@ -5515,6 +5548,7 @@ void recordDrawWork(const Context& context, const State& state, const Pm4::DrawP
         record.reordered = reordered;
         record.reorderPass = reorderPass;
         record.depthLocations = depthLocations;
+        record.anchor = prepared.anchor ? &*prepared.anchor : nullptr;
         record.maskedDepth = prepared.maskedDepth;
         record.spaceKeep = &prepared.spaceKeep;
         record.masked = prepared.masked.has_value() ? &*prepared.masked : nullptr;
@@ -5524,7 +5558,7 @@ void recordDrawWork(const Context& context, const State& state, const Pm4::DrawP
         // only a template the resource cache serves under this content key (reusable: no lease,
         // no copied writes, every direct region import- or mirror-served) of a direct draw, so a
         // hit's proof is the template's ProveCurrent and nothing needs completion work.
-        if (recipeOut != nullptr && DrawRecipes() && cacheable && contentKey != nullptr && !outcome.waited && args == nullptr && resources->Reusable() && !resources->SpaceReuse() && !pipeline->ReordersSamples() && !prepared.maskedDepth &&
+        if (recipeOut != nullptr && DrawRecipes() && cacheable && contentKey != nullptr && !outcome.waited && args == nullptr && resources->Reusable() && !resources->SpaceReuse() && !pipeline->ReordersSamples() && state.depthAnchorSamples == 0 && !prepared.maskedDepth &&
             (!multisampled || std::ranges::all_of(targets, &TargetBinding::multisampled))) {
             auto recipe = std::make_shared<DrawRecipe>();
             recipe->device = context.device;
@@ -5682,6 +5716,7 @@ void recordDrawWork(const Context& context, const State& state, const Pm4::DrawP
         imageBarrier(context, commands, binding.target->Image(), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
     }
     std::vector<std::shared_ptr<void>> reorderKept;
+    if (prepared.anchor) RecordDepthAnchorExpand(context, recording, *prepared.anchor, reorderKept);
     RecordSampleOrder(context, recording, reorderPass, reordered, true, reorderKept);
     const auto savedDepth = prepared.maskedDepth ? RecordMaskedDepthSave(context, recording, prepared.maskedDepth->target, prepared.maskedDepth->extent) : nullptr;
     APS5_LOG_OUT_DEBUG("Beginning pipeline renderExtent=%ux%u", state.renderExtent.width, state.renderExtent.height);
@@ -6255,6 +6290,7 @@ DrawRecipeOutcome DrawWithRecipe(const Context& context, const State& state, con
     record.pushBytes = &pushBytes;
     record.pushStages = recipe.pushStages;
     record.depthLocations = passDepthLocations(context, state, *record.pipeline);
+    noteDepthRendered(context, state, *record.pipeline);
     recordDraw(context, state, draw, shaders, inputs, record, outcome, timer, ownWaitedMs, trace);
     if (passAttachments) rememberRecipeAttachments(context, state, recorder, targets.Span(), recipe.targetViews);
     if (profile) {
