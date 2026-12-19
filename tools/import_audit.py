@@ -1308,8 +1308,25 @@ def classify(nid, library, providers, stubs, guest_providers, partial=frozenset(
     return "implemented"
 
 
+def paired_guest_pes(modules, module_files, windows_exports):
+    """Match original module filenames to the relinker's unique Windows output filenames."""
+    fold = getattr(modules, "fold", False)
+    filenames = defaultdict(list)
+    for name in module_files:
+        filenames[name.lower() if fold else name].append(name)
+    pairs = {}
+    for key, originals in filenames.items():
+        if len(originals) != 1 or key.endswith(".guest.prx") or originals[0] in windows_exports:
+            continue
+        converted = filenames.get(module_registry_name(key), ())
+        if len(converted) == 1 and converted[0] in windows_exports:
+            pairs[originals[0]] = converted[0]
+    return pairs
+
+
 def audit(imports, exports, stubs, libraries, modules, module_imports=None, module_exports=None, *, needed_libraries=(), windows_libraries=(), windows_exports=None, partial=frozenset()):
     windows_exports = windows_exports or {}
+    corresponding_pe = paired_guest_pes(modules, module_imports or (), windows_exports) if windows_libraries and windows_exports else {}
     windows_names = {}
     for library in windows_libraries:
         windows_names.setdefault(library.casefold(), set()).add(library)
@@ -1408,6 +1425,9 @@ def audit(imports, exports, stubs, libraries, modules, module_imports=None, modu
         if "linux_lookup" in record:
             return hosts, []
         guests = (module_exports or {}).get(symbol, [])
+        if corresponding_pe:
+            exporting_guests = set(guests)
+            guests = [provider for provider in guests if provider not in corresponding_pe or corresponding_pe[provider] in exporting_guests]
         if library:
             guest = record.get("guest_libc_fallback")
             if guest and searched and not in_modules(record):
@@ -1467,7 +1487,9 @@ def audit(imports, exports, stubs, libraries, modules, module_imports=None, modu
             resolved_nid = hashed_nid(nid)
             providers, guest_providers = resolve(resolved_nid, record)
         host_fallback = windows_libc and in_modules(record) and not guest_providers and host_libc in providers
-        pe_guest = bool(windows_libraries) and bool(guest_providers) and all(provider in windows_exports for provider in guest_providers)
+        pe_guest = bool(windows_libraries) and bool(guest_providers) and all(
+            provider in windows_exports or provider in corresponding_pe for provider in guest_providers
+        )
         record["symbol_mismatch"] = (bool(library) and bool(providers) and resolved_nid != nid
                                      and (not in_modules(record) or host_fallback or pe_guest))
         named_host = system_library(library)

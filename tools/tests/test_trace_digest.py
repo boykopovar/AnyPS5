@@ -73,6 +73,16 @@ class FrameDiagnosticTests(unittest.TestCase):
         self.assertEqual(result["hitches"], [{"first": 5, "last": 6, "at_ms": 0, "frames": 2,
                                              "peak_ms": 14, "excess_ms": 6}])
 
+    def test_fractional_timestamps_at_the_frame_budget(self):
+        trace = trace_digest.Trace([dict(ph="i", name="present", ts=t, args=dict(present=i))
+                                    for i, t in enumerate([16101.014, 32768.014, 49435.015])] +
+                                   [complete(1, "draw", 20000, 500)])
+        result = trace_digest.frame_diagnostics(trace, None, 16.667, 10)
+        self.assertEqual(result["over_budget"], 1)
+        self.assertEqual(result["hitches"][0]["first"], 1)
+        self.assertEqual(result["phases"][0]["within_ms"], 0.5)
+        self.assertEqual(result["phases"][0]["over_ms"], 0)
+
     def test_phase_deltas(self):
         trace = trace_digest.Trace(EVENTS + [complete(3, "outer", -500, 32000), complete(3, "inner", 9000, 3000)])
         result = trace_digest.frame_diagnostics(trace, None, 10, 20)

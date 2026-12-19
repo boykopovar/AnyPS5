@@ -2,6 +2,7 @@ import argparse
 import bisect
 import codecs
 import collections
+import decimal
 import gzip
 import heapq
 import html
@@ -907,12 +908,16 @@ def positive_budget(value):
     return budget
 
 
+def frame_duration_ms(start, end):
+    return float((decimal.Decimal(str(end)) - decimal.Decimal(str(start))) / 1000)
+
+
 def hitch_runs(frames, budget, top):
     runs = []
     slow = 0
     current = None
     for _, begin, end, present in frames:
-        duration = (end - begin) / 1000
+        duration = frame_duration_ms(begin, end)
         if duration <= budget:
             current = None
             continue
@@ -978,7 +983,7 @@ def wait_context(trace, waits, top):
 def concurrency_times(trace, frames, budget, top):
     begin, end = frames[0][1], frames[-1][2]
     streams = [exclusive_segments(tid, slices, begin, end) for tid, slices in trace.slices.items()]
-    boundaries = ((start, None, None, (stop - start) / 1000 > budget) for _, start, stop, _ in frames)
+    boundaries = ((start, None, None, frame_duration_ms(start, stop) > budget) for _, start, stop, _ in frames)
     streams.append(boundaries)
     streams.append(iter([(end, None, None, False)]))
     clocks = [0.0, 0.0]
