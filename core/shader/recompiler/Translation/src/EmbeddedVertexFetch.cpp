@@ -260,6 +260,13 @@ bool killsSgpr(const RdnaInstruction& inst, std::uint32_t sgpr) {
     }
 }
 
+bool mayWriteSgpr(const RdnaInstruction& inst, std::uint32_t sgpr) {
+    if (inst.op == RdnaOpcode::SMovreldB32 || inst.op == RdnaOpcode::SMovreldB64) return true;
+    if (!isScalarOperand(inst.destination)) return false;
+    const auto first = scalarSlot(inst.destination);
+    return sgpr >= first && sgpr < first + std::max(inst.is64Bit ? 2u : 1u, decodedDstSize(inst));
+}
+
 bool isVectorAlu(const RdnaInstruction& inst) {
     switch (inst.family) {
     case RdnaInstructionFamily::VOP1:
@@ -467,7 +474,7 @@ EmbeddedFetchPlan EmbeddedVertexFetchAnalyzer::Analyze(const RdnaProgram& progra
               tryConstantOperand(sgprs, inst.source1, sadZero) && sadZero == 0u));
         if (plan.loads.empty() && indexOffsetAdd) {
             const auto reg = scalarSlot(inst.source0);
-            if (reg >= userDataBaseRegister && reg - userDataBaseRegister < userDataCount && std::none_of(program.instructions.data(), &inst, [&](const RdnaInstruction& earlier) { return killsSgpr(earlier, reg); })) {
+            if (reg >= userDataBaseRegister && reg - userDataBaseRegister < userDataCount && std::none_of(program.instructions.data(), &inst, [&](const RdnaInstruction& earlier) { return mayWriteSgpr(earlier, reg); })) {
                 auto& candidate = vertexIndexAccumulator ? vertexOffsetCandidate : instanceOffsetCandidate;
                 auto& conflict = vertexIndexAccumulator ? vertexOffsetConflict : instanceOffsetConflict;
                 if (candidate >= 0 && candidate != static_cast<std::int32_t>(reg)) {
