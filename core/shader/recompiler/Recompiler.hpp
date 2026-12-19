@@ -181,6 +181,7 @@ inline constexpr std::uint32_t One = 3u;
 struct TargetBlend {
     bool enabled = false;
     bool snorm = false;
+    bool floating = false;
     std::uint8_t colorSource = 0;
     std::uint8_t colorDestination = 0;
     std::uint8_t colorOperation = 0;

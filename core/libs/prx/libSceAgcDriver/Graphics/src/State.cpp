@@ -2149,7 +2149,7 @@ State DecodeState(const QueueState& queue, bool vertexWorkgroup) {
                 requiredBlendMask |= 1u << channel;
             };
             const auto mergesReversed = [&] {
-                if (!reversed || (color.format != VK_FORMAT_R8G8B8A8_UNORM && color.format != VK_FORMAT_R16G16B16A16_UNORM)) return false;
+                if (!reversed || (color.format != VK_FORMAT_R8G8B8A8_UNORM && color.format != VK_FORMAT_R16G16B16A16_UNORM && color.format != VK_FORMAT_R16G16B16A16_SFLOAT && color.format != VK_FORMAT_R32G32B32A32_SFLOAT)) return false;
                 const auto destinationAlpha = [](VkBlendFactor factor) { return factor == VK_BLEND_FACTOR_DST_ALPHA || factor == VK_BLEND_FACTOR_ONE_MINUS_DST_ALPHA || factor == VK_BLEND_FACTOR_SRC_ALPHA_SATURATE; };
                 const auto operation = blendOp((blend >> 5u) & 7u);
                 if (operation == VK_BLEND_OP_MIN || operation == VK_BLEND_OP_MAX) return false;
@@ -2454,6 +2454,7 @@ std::vector<ShaderRecompiler::TargetMerge> ExportTargetMerges(const State& state
         auto& blend = merge.blend;
         blend.enabled = true;
         blend.snorm = SignedNormalizedFormat(color.format);
+        blend.floating = color.format == VK_FORMAT_R16G16B16A16_SFLOAT || color.format == VK_FORMAT_R32G32B32A32_SFLOAT;
         for (std::uint8_t channel = 0; channel < 4u; ++channel) {
             if (((color.componentMapping >> (2u * channel)) & 3u) == 3u) blend.alphaChannel = channel;
         }

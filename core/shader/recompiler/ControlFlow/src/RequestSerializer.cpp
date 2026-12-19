@@ -11,6 +11,7 @@ constexpr std::uint32_t TargetBlendFlag = 1u;
 constexpr std::uint32_t FurtherMergeShift = 1u;
 constexpr std::uint32_t FurtherMergeMask = 7u << FurtherMergeShift;
 constexpr std::uint32_t TargetBlendAlphaChannelFlag = 1u << 4u;
+constexpr std::uint32_t TargetBlendFloatFlag = 1u << 5u;
 
 constexpr char kBase64Alphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
@@ -383,7 +384,7 @@ void writePixelInfo(Writer& writer, const ShaderPixelStageInfo& info) {
         writer.WriteBool(merge.depthStencilWrites);
         writer.WriteBool(merge.depthStencilTests);
         const bool movedAlpha = merge.blend.enabled && merge.blend.alphaChannel != 3u;
-        writer.WriteU8(static_cast<std::uint8_t>((merge.blend.enabled ? TargetBlendFlag : 0u) | (movedAlpha ? TargetBlendAlphaChannelFlag : 0u) | (index == 0u ? further << FurtherMergeShift : 0u)));
+        writer.WriteU8(static_cast<std::uint8_t>((merge.blend.enabled ? TargetBlendFlag : 0u) | (movedAlpha ? TargetBlendAlphaChannelFlag : 0u) | (merge.blend.enabled && merge.blend.floating ? TargetBlendFloatFlag : 0u) | (index == 0u ? further << FurtherMergeShift : 0u)));
         if (merge.blend.enabled) {
             const auto& blend = merge.blend;
             writer.WriteBool(blend.snorm);
@@ -494,12 +495,13 @@ ShaderPixelStageInfo readPixelInfo(Reader& reader, std::uint32_t version) {
         merge.depthStencilWrites = reader.ReadBool();
         merge.depthStencilTests = reader.ReadBool();
         const std::uint32_t flags = version < 55u ? word >> TargetMergeFlagShift : reader.ReadU8();
-        if ((flags & ~(TargetBlendFlag | TargetBlendAlphaChannelFlag | (index == 0u ? FurtherMergeMask : 0u))) != 0u || ((flags & TargetBlendAlphaChannelFlag) != 0u && (flags & TargetBlendFlag) == 0u)) throw std::runtime_error("invalid recompile request target merge mask");
+        if ((flags & ~(TargetBlendFlag | TargetBlendAlphaChannelFlag | TargetBlendFloatFlag | (index == 0u ? FurtherMergeMask : 0u))) != 0u || ((flags & (TargetBlendAlphaChannelFlag | TargetBlendFloatFlag)) != 0u && (flags & TargetBlendFlag) == 0u)) throw std::runtime_error("invalid recompile request target merge mask");
         count += (flags & FurtherMergeMask) >> FurtherMergeShift;
         if ((flags & TargetBlendFlag) != 0u) {
             auto& blend = merge.blend;
             blend.enabled = true;
             blend.snorm = reader.ReadBool();
+            blend.floating = (flags & TargetBlendFloatFlag) != 0u;
             blend.colorSource = reader.ReadU8();
             blend.colorDestination = reader.ReadU8();
             blend.colorOperation = reader.ReadU8();

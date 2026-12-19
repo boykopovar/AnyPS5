@@ -2369,6 +2369,7 @@ std::uint64_t snapshotHash(const RecompileRequest& request, const ResourceSnapsh
             for (const auto word : merge.descriptor) mix(word);
             if (!merge.blend.enabled) continue;
             mix(merge.blend.snorm);
+            if (merge.blend.floating) mix(std::uint8_t{0xf1u});
             mix(merge.blend.colorSource);
             mix(merge.blend.colorDestination);
             mix(merge.blend.colorOperation);

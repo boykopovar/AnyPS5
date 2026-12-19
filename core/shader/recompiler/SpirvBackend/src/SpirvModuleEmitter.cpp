@@ -690,8 +690,11 @@ void MergeBlendTarget(SpirvEmitterState& state, std::size_t entry, std::uint32_t
         const auto sourceFactor = BlendFactor(state, blend, alpha ? blend.alphaSource : blend.colorSource, channel, alpha, source, destination);
         const auto destinationFactor = BlendFactor(state, blend, alpha ? blend.alphaDestination : blend.colorDestination, channel, alpha, source, destination);
         const auto value = BlendEquation(state, alpha ? blend.alphaOperation : blend.colorOperation, sourceFactor, destinationFactor, source[channel], destination[channel]);
-        const auto clamped = state.module.AllocateId();
-        state.module.AddFunction(spv::OpExtInst, TypeF32(state), clamped, GlslStd450(state), GLSLstd450NClamp, value, low, high);
+        auto clamped = value;
+        if (!blend.floating) {
+            clamped = state.module.AllocateId();
+            state.module.AddFunction(spv::OpExtInst, TypeF32(state), clamped, GlslStd450(state), GLSLstd450NClamp, value, low, high);
+        }
         result[channel] = ((blend.writeMask >> channel) & 1u) != 0u ? clamped : destination[channel];
     }
     const auto merged = state.module.AllocateId();
