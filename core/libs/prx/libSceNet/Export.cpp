@@ -3549,7 +3549,7 @@ int APS5_VABI sceNetEpollControl(int eid, int op, int id, const NetEpollEvent* e
     if (op != NET_EPOLL_CTL_DEL) {
         if (!event) return fail(NET_EINVAL);
         std::uint32_t mask = 0;
-        if (!GuestCopyIn_nid_no_patch(&mask, event, sizeof(mask))) return fail(NET_EFAULT);
+        if (!GuestCopyIn_nid_no_patch(&mask, event, sizeof(mask))) GuestFault_nid_no_patch(__func__);
         if (mask == 0) return fail(NET_EINVAL);
     }
     bool kernel = false;
@@ -3574,7 +3574,7 @@ int APS5_VABI sceNetEpollControl(int eid, int op, int id, const NetEpollEvent* e
         if (adding && exists) return fail(NET_EADDRINUSE);
         if (!adding && !exists) return fail(NET_ENOENT);
         NetEpollEvent snapshot{};
-        if (!GuestCopyIn_nid_no_patch(&snapshot, event, sizeof(snapshot))) return fail(NET_EFAULT);
+        if (!GuestCopyIn_nid_no_patch(&snapshot, event, sizeof(snapshot))) GuestFault_nid_no_patch(__func__);
         registrations.insert_or_assign(id, std::make_shared<const NetEpollEvent>(snapshot));
         if (adding && resolver) g_epoll_resolvers_reported[eid][id] = 0;
     }

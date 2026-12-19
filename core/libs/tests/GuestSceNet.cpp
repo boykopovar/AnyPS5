@@ -1240,10 +1240,18 @@ static void CheckResolverEpoll() {
     registration.events = in;
     registration.data.u64 = 0x1234;
     const auto* const unreadable = reinterpret_cast<const NetEpollEvent*>(0x10);
-    Require(Failed(sceNetEpollControl(epoll, 1, resolver, unreadable), 14));
+    const auto faults = [&](int op) {
+        try {
+            sceNetEpollControl(epoll, op, resolver, unreadable);
+        } catch (const std::runtime_error& error) {
+            return std::strstr(error.what(), "faults on") != nullptr;
+        }
+        return false;
+    };
+    Require(faults(1));
     Require(sceNetEpollControl(epoll, 1, resolver, &registration) == 0);
     Require(Failed(sceNetEpollControl(epoll, 1, resolver, &registration), 48));
-    Require(Failed(sceNetEpollControl(epoll, 2, resolver, unreadable), 14));
+    Require(faults(2));
     NetEpollEvent ready{};
     Require(sceNetEpollWait(epoll, &ready, 1, 0) == 0);
 
