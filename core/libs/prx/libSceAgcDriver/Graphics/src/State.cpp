@@ -2182,7 +2182,43 @@ State DecodeState(const QueueState& queue, bool vertexWorkgroup) {
                 requiredBlendConstants[channel] = value;
                 requiredBlendMask |= 1u << channel;
             };
-            if (reversed) {
+            const auto mergesReversed = [&] {
+                if (!reversed || (color.format != VK_FORMAT_R8G8B8A8_UNORM && color.format != VK_FORMAT_R16G16B16A16_UNORM)) return false;
+                const auto destinationAlpha = [](VkBlendFactor factor) { return factor == VK_BLEND_FACTOR_DST_ALPHA || factor == VK_BLEND_FACTOR_ONE_MINUS_DST_ALPHA || factor == VK_BLEND_FACTOR_SRC_ALPHA_SATURATE; };
+                const auto operation = blendOp((blend >> 5u) & 7u);
+                if (operation == VK_BLEND_OP_MIN || operation == VK_BLEND_OP_MAX) return false;
+                auto source = blendFactor(blend & 0x1fu);
+                auto destination = blendFactor((blend >> 8u) & 0x1fu);
+                if (opaqueDestination) {
+                    source = colorFactorWithOpaqueDestination(source);
+                    destination = colorFactorWithOpaqueDestination(destination);
+                }
+                return destinationAlpha(source) || destinationAlpha(destination);
+            }();
+            if (mergesReversed) {
+                char detail[96];
+                std::snprintf(detail, sizeof(detail), " (CB_BLEND%u_CONTROL 0x%08x, component mapping 0x%02x)", slot, blend, mapping);
+                const std::string where = detail;
+                const auto alpha = (blend & 0x20000000u) != 0 ? blend >> 16u : blend;
+                state.srcColorBlendFactor = blendFactor(blend & 0x1fu);
+                state.dstColorBlendFactor = blendFactor((blend >> 8u) & 0x1fu);
+                state.colorBlendOp = blendOp((blend >> 5u) & 7u);
+                state.srcAlphaBlendFactor = blendFactor(alpha & 0x1fu);
+                state.dstAlphaBlendFactor = blendFactor((alpha >> 8u) & 0x1fu);
+                state.alphaBlendOp = blendOp((alpha >> 5u) & 7u);
+                if (opaqueDestination) {
+                    state.srcColorBlendFactor = colorFactorWithOpaqueDestination(state.srcColorBlendFactor);
+                    state.dstColorBlendFactor = colorFactorWithOpaqueDestination(state.dstColorBlendFactor);
+                    state.srcAlphaBlendFactor = alphaFactorWithOpaqueDestination(state.srcAlphaBlendFactor);
+                    state.dstAlphaBlendFactor = alphaFactorWithOpaqueDestination(state.dstAlphaBlendFactor);
+                }
+                const auto constant = [](VkBlendFactor factor) { return factor == VK_BLEND_FACTOR_CONSTANT_COLOR || factor == VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_COLOR || factor == VK_BLEND_FACTOR_CONSTANT_ALPHA || factor == VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_ALPHA; };
+                Require(!secondSource(state.srcColorBlendFactor) && !secondSource(state.dstColorBlendFactor) && !secondSource(state.srcAlphaBlendFactor) && !secondSource(state.dstAlphaBlendFactor), "blending a destination alpha factor into a color target with a reversed component order through a second source color is not implemented" + where);
+                Require(!constant(state.srcColorBlendFactor) && !constant(state.dstColorBlendFactor) && !constant(state.srcAlphaBlendFactor) && !constant(state.dstAlphaBlendFactor), "blending a destination alpha factor and a constant into a color target with a reversed component order is not implemented" + where);
+                Require(color.samples == 1u && color.packing == ShaderRecompiler::ColorExportPacking::None, "blending a destination alpha factor into a multisampled or packed color target with a reversed component order is not implemented" + where);
+                Require(std::ranges::none_of(result.colors, [&](const ColorTarget& other) { return &other != &color && other.partialWriteMask != 0 && other.partialWriteMask != UnclampedBlendMask; }), "blending a destination alpha factor into a color target with a reversed component order cannot join a partial write of a packed color target in one draw" + where);
+                color.partialWriteMask = UnclampedBlendMask;
+            } else if (reversed) {
                 const auto translated = translateReversedBlendWith(blend, mapping, color.format, opaqueDestination, [&](std::uint32_t component) { return readFloat(cx, 0x105 + component); });
                 state.srcColorBlendFactor = translated.blend.srcColorBlendFactor;
                 state.dstColorBlendFactor = translated.blend.dstColorBlendFactor;
@@ -2293,7 +2329,7 @@ State DecodeState(const QueueState& queue, bool vertexWorkgroup) {
             std::snprintf(detail, sizeof(detail), " (CB_COLOR_INFO 0x%08x, CB_BLEND%u_CONTROL 0x%08x)", info, slot, blend);
             const std::string where = detail;
             Require(color.samples == 1u && color.packing == ShaderRecompiler::ColorExportPacking::None, "blending unclamped normalized color into a multisampled or packed color target is not implemented" + where);
-            Require(!reversed && mapping != 0xecu, "blending unclamped normalized color into a color target with a reversed or alternate component order is not implemented" + where);
+            Require((!reversed || color.partialWriteMask == UnclampedBlendMask) && mapping != 0xecu, "blending unclamped normalized color into a color target with a reversed or alternate component order is not implemented" + where);
             Require(!(secondSource(state.srcColorBlendFactor) || secondSource(state.dstColorBlendFactor) || secondSource(state.srcAlphaBlendFactor) || secondSource(state.dstAlphaBlendFactor)), "dual-source blending of unclamped normalized color is not implemented" + where);
             Require(std::ranges::none_of(result.colors, [&](const ColorTarget& other) { return &other != &color && other.partialWriteMask != 0 && other.partialWriteMask != UnclampedBlendMask; }), "blending unclamped normalized color cannot join a partial write of a packed color target in one draw" + where);
             Require(!SignedNormalizedFormat(color.format) || (state.colorWriteMask & NormalizedChannelMask(color.format)) == NormalizedChannelMask(color.format), "blending unclamped signed normalized color with a write mask that skips a component is not implemented, since the shader rewrites the skipped component through a float and the code -128 would become -127" + where);
@@ -2458,6 +2494,9 @@ std::vector<ShaderRecompiler::TargetMerge> ExportTargetMerges(const State& state
         auto& blend = merge.blend;
         blend.enabled = true;
         blend.snorm = SignedNormalizedFormat(color.format);
+        for (std::uint8_t channel = 0; channel < 4u; ++channel) {
+            if (((color.componentMapping >> (2u * channel)) & 3u) == 3u) blend.alphaChannel = channel;
+        }
         blend.colorSource = static_cast<std::uint8_t>(attachment.srcColorBlendFactor);
         blend.colorDestination = static_cast<std::uint8_t>(attachment.dstColorBlendFactor);
         blend.colorOperation = static_cast<std::uint8_t>(attachment.colorBlendOp);
