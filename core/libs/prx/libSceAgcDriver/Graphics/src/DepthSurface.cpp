@@ -6123,6 +6123,27 @@ bool DepthSurfaceAt(const Context& context, std::span<const std::uint32_t> words
     return ResolveTextureFormat(resource.format) == expected || depthBits || raw16;
 }
 
+bool DepthSurfaceMayServeSampled(const Context& context, const GuestTextureResource& resource, bool hasStorageSource) {
+    std::lock_guard lock(surfacesMutex());
+    const auto* found = planeSurface(context.device, resource.baseAddress);
+    if (found == nullptr) return false;
+    if (found->samplingActive && found->clearGeneration != 0u && found->clearCompletionQueued && found->sampling.refusal.empty()) return true;
+    const auto& base = found->target;
+    if (base.samples != 1u) return true;
+    const bool d16 = base.format == VK_FORMAT_D16_UNORM || base.format == VK_FORMAT_D16_UNORM_S8_UINT;
+    if (d16 && hasStorageSource) return true;
+    const bool stencil = base.stencilAddress != 0 && resource.baseAddress == base.stencilAddress;
+    if (stencil) return BytesPerElement(resource.format) == 1u;
+    if (resource.dimension == TextureDimension::k2DMsaa) return false;
+    const bool exact = resource.width == base.extent.width && resource.height == base.extent.height;
+    const bool cropped = !exact && base.gcn && found->hostFormat == base.format && (resource.gcnPitch == 0 || resource.gcnPitch == base.extent.width) && resource.width <= base.extent.width && resource.height <= base.extent.height && resource.baseArray == 0 && resource.lastLevel == 0 && resource.dimension == TextureDimension::k2D;
+    if ((!exact && !cropped) || resource.baseLevel != 0) return false;
+    const auto format = ResolveTextureFormat(resource.format);
+    const bool integer = d16 && format == VK_FORMAT_R16_UINT;
+    const bool depthBitsCandidate = format == (d16 ? VK_FORMAT_R16_UINT : VK_FORMAT_R32_UINT) || (!d16 && format == VK_FORMAT_R32_SINT);
+    return format == (d16 ? VK_FORMAT_R16_UNORM : VK_FORMAT_R32_SFLOAT) || integer || depthBitsCandidate;
+}
+
 namespace {
 
 std::vector<LayeredSlice> layeredSlices(const Context& context, const LayeredDepthStorage& storage) {
