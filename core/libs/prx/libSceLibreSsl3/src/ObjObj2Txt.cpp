@@ -119,21 +119,8 @@ extern "C" int APS5_VABI OBJ_obj2txt_nid_postfix(char* buffer, int bufferLength,
     }
     std::string text;
     if (!noName) {
-        const char* name = nullptr;
-        if (object->length > 0) {
-            const auto* const known = reinterpret_cast<const LibreSslAsn1Object*>(object);
-            int nid = 0;
-            try {
-                nid = LibreSsl3::ObjectNid(known);
-            } catch (...) {
-                nid = 0;
-            }
-            if (const auto* const entry = nid != 0 ? LibreSsl3::ObjectByNid(nid) : nullptr)
-                name = entry->longName ? entry->longName : entry->shortName;
-        }
-        if (name)
-            text = name;
-        else if (object->longName || object->shortName)
+        const auto* const known = reinterpret_cast<const LibreSslAsn1Object*>(object);
+        if (!LibreSsl3::CopyObjectName(known, text) && (object->longName || object->shortName))
             text = GuestName(object->longName ? object->longName : object->shortName);
     }
     if (text.empty() && object->length > 0) {
