@@ -119,6 +119,7 @@ std::shared_ptr<StorageTexture> CachedStorageLayers(const Context& context, cons
 // would return); a true answer counts as a use for the cache's eviction order, as a lookup would.
 bool StorageImageCached(const Context& context, const StorageTexture* image);
 bool StorageImageServesKeys(const StorageTexture& image, std::uint64_t dccAddress);
+bool StorageImageServesMetadata(const StorageTexture& image, const GuestTextureResource& resource);
 std::shared_ptr<StorageTexture> RepeatStorageSurface(const Context& context, const GuestTextureResource& resource, const std::shared_ptr<StorageTexture>& stored);
 
 // Defined in Texture.cpp beside the pending-results registry, for the fast Revalidate below: whether
@@ -870,7 +871,11 @@ private:
     std::vector<std::shared_ptr<StorageTexture>> storageTextures;
     std::vector<VkImageView> multisampleStorageViews;
     std::vector<std::uint32_t> storageMips;
-    std::vector<std::uint64_t> storageKeys;
+    struct StorageBindingKeys {
+        std::uint64_t address;
+        bool alphaOnMsb;
+    };
+    std::vector<StorageBindingKeys> storageKeys;
     std::vector<bool> storageFirstLayer;
     std::vector<bool> storageLayered;
     std::vector<bool> storageWritten;
