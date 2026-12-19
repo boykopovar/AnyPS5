@@ -763,6 +763,46 @@ void TestTrailingEqualsDirective() {
     Require(sceHttpCacheTerm(exchange.cache) == 0);
 }
 
+void TestCacheInfoAndPoolRequest() {
+    const int cache = sceHttpCacheInit(0);
+    Require(sceHttpCacheEnableCacheInfo(false) == 0);
+    Require(sceHttpCacheClearCacheInfo(InitialUser) == CacheInfoDisabled);
+    Require(sceHttpCacheUnregisterCacheInfoUrl("http://disabled/") == CacheInfoDisabled);
+    Require(sceHttpCacheEnableCacheInfo(true) == 0);
+    Require(sceHttpCacheClearCacheInfo(5) == InvalidUser);
+    Require(sceHttpCacheClearCacheInfo(InitialUser) == 0);
+    Require(sceHttpCacheUnregisterCacheInfoUrl(nullptr) == InvalidValue);
+    Require(sceHttpCacheUnregisterCacheInfoUrl("http://enabled/") == 0);
+    errno = 71;
+    Require(sceHttpCacheUnregisterCacheInfoUrl(reinterpret_cast<const char*>(static_cast<std::uintptr_t>(0x10))) == InvalidValue && errno == 71);
+    Request target{};
+    char url[] = "http://tags/";
+    target.url = url;
+    Require(sceHttpCacheRemoveTag(cache, InitialUser, "alpha", &target) == 0);
+    Request noUrl{};
+    Require(sceHttpCacheRemoveTag(cache, InitialUser, "alpha", &noUrl) == InvalidValue);
+    Require(sceHttpCacheRemoveTag(cache, InitialUser, "", &target) == InvalidValue);
+    errno = 71;
+    Require(sceHttpCacheRemoveTag(cache, InitialUser, "alpha", reinterpret_cast<const void*>(static_cast<std::uintptr_t>(0x10))) == InvalidValue && errno == 71);
+    const int request = sceHttpCacheCreateRequest(cache, InitialUser);
+    Require(request > 0);
+    Request query{};
+    query.url = "http://pool-request/";
+    std::int32_t result = -1;
+    Response response{};
+    Request next{};
+    std::size_t size = 0;
+    std::array<std::uint8_t, 256> pool{};
+    Require(sceHttpCacheRetrieveWithMemoryPool(request, &query, &response, &next, &result, nullptr, &size, 0) == 0 && result == 0);
+    result = -1;
+    Require(sceHttpCacheRetrieveWithMemoryPool(request, nullptr, &response, &next, &result, nullptr, &size, 0) == 0 && result == 0);
+    Require(sceHttpCacheRetrieveWithMemoryPool(request, nullptr, &response, &next, nullptr, nullptr, &size, 0) == InvalidValue);
+    Require(sceHttpCacheRetrieveWithMemoryPool(request, &query, nullptr, nullptr, &result, pool.data(), nullptr, pool.size()) == 0);
+    Require(sceHttpCacheDeleteRequest(request) == 0);
+    Require(sceHttpCacheEnableCacheInfo(false) == 0);
+    Require(sceHttpCacheTerm(cache) == 0);
+}
+
 }
 
 int main() {
@@ -780,6 +820,7 @@ int main() {
     TestTags();
     TestMemoryPool();
     TestTrailingEqualsDirective();
+    TestCacheInfoAndPoolRequest();
     {
         const int cache = sceHttpCacheInit(0);
         Require(cache > 0);

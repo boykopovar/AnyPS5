@@ -15,6 +15,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <tuple>
@@ -208,6 +209,8 @@ std::unordered_map<StoreKey, Entry, StoreKeyHash, StoreKeyEqual> Store;
 std::int32_t LastCacheId = 0;
 bool UserServiceStarted = false;
 std::uint8_t CacheSharing = 1;
+bool CacheInfoActive = false;
+std::set<std::string> CacheInfoUrls;
 
 bool CopySystemPath(const char* path, std::string& destination) {
     return CopyGuestString_nid_no_patch(path, 0x401, destination) == 0 && destination.size() <= 0x400;
@@ -1035,17 +1038,31 @@ struct RollbackSnapshot {
     }
 };
 
+static bool CopyInUrl(const char* src, std::string& out) {
+    if (src == nullptr) return false;
+    const ErrnoGuard guard;
+    return CopyGuestString_nid_no_patch(src, 65536, out) == 0;
+}
+
 }
 
 extern "C" {
 
 int APS5_VABI sceHttpCacheEnableCacheInfo(bool enable) {
-    NotImplemented_nid_no_patch(__func__);
+    std::lock_guard lock(Mutex);
+    CacheInfoActive = enable;
+    CacheInfoUrls.clear();
+    return 0;
 }
 
 int APS5_VABI sceHttpCacheUnregisterCacheInfoUrl(const char* url) {
     if (url == nullptr) return ErrorInvalidValue;
-    return ErrorCacheInfoDisabled;
+    std::lock_guard lock(Mutex);
+    if (!CacheInfoActive) return ErrorCacheInfoDisabled;
+    std::string copied;
+    if (!CopyInUrl(url, copied)) return ErrorInvalidValue;
+    CacheInfoUrls.erase(copied);
+    return 0;
 }
 
 
@@ -1131,12 +1148,6 @@ int APS5_VABI sceHttpCacheInit(std::size_t poolSize) {
     return cacheId;
 }
 
-static bool CopyInUrl(const char* src, std::string& out) {
-    if (src == nullptr) return false;
-    const ErrnoGuard guard;
-    return CopyGuestString_nid_no_patch(src, 65536, out) == 0;
-}
-
 static int ConvertRequest(const HttpCacheRequest& request, RequestData& data, const char* what) {
     if (const int status = ConvertHeaders(request.headerCount, request.headers, data.headers); status != 0) return status;
     if (request.url == nullptr) NotImplemented_nid_no_patch(what);
@@ -1197,14 +1208,15 @@ int APS5_VABI sceHttpCacheRetrieveWithMemoryPool(std::int32_t requestId, const H
     Request* state = FindRequest(requestId);
     if (state == nullptr) return ErrorNotFound;
     if (pool == nullptr && requiredSize == nullptr) return ErrorInvalidValue;
+    RequestData data;
     if (request == nullptr) {
         if (result == nullptr) return ErrorInvalidValue;
-        NotImplemented_nid_no_patch("sceHttpCacheRetrieveWithMemoryPool without a request");
+        if (state->current) data = *state->current;
+    } else {
+        HttpCacheRequest localRequest{};
+        if (!GuestCopyIn_nid_no_patch(&localRequest, request, sizeof(localRequest))) return ErrorInvalidValue;
+        if (const int status = ConvertRequest(localRequest, data, "sceHttpCacheRetrieveWithMemoryPool with a null URL"); status != 0) return status;
     }
-    HttpCacheRequest localRequest{};
-    if (!GuestCopyIn_nid_no_patch(&localRequest, request, sizeof(localRequest))) return ErrorInvalidValue;
-    RequestData data;
-    if (const int status = ConvertRequest(localRequest, data, "sceHttpCacheRetrieveWithMemoryPool with a null URL"); status != 0) return status;
     if (result == nullptr) return ErrorInvalidValue;
     std::optional<StoreKey> storeKey;
     if (state->hasStore) storeKey.emplace(state->storeUser, data.url, FirstValue(data.headers, "User-Agent"));
@@ -1419,7 +1431,11 @@ int APS5_VABI sceHttpCacheClearAllUserTags(std::int32_t cacheId, const std::int3
 }
 
 int APS5_VABI sceHttpCacheClearCacheInfo(std::int32_t userId) {
-    return ErrorCacheInfoDisabled;
+    std::lock_guard lock(Mutex);
+    if (!CacheInfoActive) return ErrorCacheInfoDisabled;
+    if (userId != SharedUser && !RegisteredUser(userId)) return ErrorInvalidUser;
+    CacheInfoUrls.clear();
+    return 0;
 }
 
 int APS5_VABI sceHttpCacheDebugSetUrl() {
@@ -1436,7 +1452,16 @@ int APS5_VABI sceHttpCacheRemoveTag(std::int32_t cacheId, std::int32_t userId, c
     std::lock_guard lock(Mutex);
     if (FindCache(cacheId) == nullptr) return ErrorNotFound;
     if (tag == nullptr || target == nullptr) return ErrorNotFound;
-    NotImplemented_nid_no_patch(__func__);
+    std::string copiedTag;
+    if (CopyTag(tag, copiedTag) != 0) return ErrorInvalidValue;
+    const char* urlPointer = nullptr;
+    if (!GuestCopyIn_nid_no_patch(&urlPointer, static_cast<const std::byte*>(target) + offsetof(HttpCacheRequest, url), sizeof(urlPointer))) return ErrorInvalidValue;
+    if (urlPointer == nullptr) return ErrorInvalidValue;
+    std::string copiedUrl;
+    if (!CopyInUrl(urlPointer, copiedUrl)) return ErrorInvalidValue;
+    for (auto& [key, entry] : Store) {
+        if (key.user == userId && key.url == copiedUrl && entry.tag == copiedTag) entry.tag.clear();
+    }
     return 0;
 }
 
