@@ -685,6 +685,7 @@ def module_files(directory):
 
 
 def read_modules(directories):
+    windows_modules = set()
     imports = {}
     exports = defaultdict(set)
     images = {}
@@ -699,6 +700,7 @@ def read_modules(directories):
                 continue
             images[file.name] = (file, digest)
             if data.startswith(b"MZ"):
+                windows_modules.add(file.name)
                 imports[file.name] = ([], [])
                 names = pe_exports(file, data)
             else:
@@ -707,7 +709,7 @@ def read_modules(directories):
                 names = elf_exports(file, data)
             for name in names:
                 exports[name.split(MODULE_SUFFIX, 1)[0]].add(file.name)
-    return imports, {name: sorted(files) for name, files in exports.items()}
+    return imports, {name: sorted(files) for name, files in exports.items()}, windows_modules
 
 
 def module_registry_name(module):
@@ -1190,7 +1192,7 @@ def classify(nid, library, providers, stubs, guest_providers, partial=frozenset(
     return "implemented"
 
 
-def audit(imports, exports, stubs, libraries, modules, module_imports=None, module_exports=None, *, needed_libraries=(), windows_libraries=(), partial=frozenset()):
+def audit(imports, exports, stubs, libraries, modules, module_imports=None, module_exports=None, *, needed_libraries=(), windows_libraries=(), windows_modules=frozenset(), partial=frozenset()):
     windows_names = {}
     for library in windows_libraries:
         windows_names.setdefault(library.casefold(), set()).add(library)
@@ -1295,8 +1297,9 @@ def audit(imports, exports, stubs, libraries, modules, module_imports=None, modu
             resolved_nid = hashed_nid(nid)
             providers, guest_providers = resolve(resolved_nid, record)
         host_fallback = windows_libc and library in modules and not guest_providers and host_libc in providers
+        pe_guest = bool(windows_libraries) and bool(guest_providers) and windows_modules.issuperset(guest_providers)
         record["symbol_mismatch"] = (bool(library) and bool(providers) and resolved_nid != nid
-                                     and (library not in modules or host_fallback))
+                                     and (library not in modules or host_fallback or pe_guest))
         named_host = system_library(library)
         selected = [named_host] if named_host in windows_libraries and named_host in providers else providers
         if host_fallback and ("libc.prx", resolved_nid) in stubs:
@@ -1546,7 +1549,7 @@ def main(argv=None):
         imports = [entry for _, entries in registries for entry in entries]
         needed = sorted({library for path in dependency_registries for library in read_needed_registry(path)})
         exports, libraries = built_libraries(args.libs)
-        module_imports, module_exports = read_modules(args.modules)
+        module_imports, module_exports, windows_modules = read_modules(args.modules)
         for module in modules_with_registries(args.registries, module_imports):
             module_imports[module] = ([], module_imports[module][1])
         modules = set(module_imports)
@@ -1554,7 +1557,7 @@ def main(argv=None):
         host_dependencies, windows = built_host_dependencies(args.libs, available=libraries | modules)
         modules = ModuleNames(modules, fold=bool(windows))
         stubs, partial = source_stub_classes(args.source)
-        records, missing = audit(imports, exports, stubs, libraries, modules, module_imports, module_exports, needed_libraries=needed, windows_libraries=windows, partial=partial)
+        records, missing = audit(imports, exports, stubs, libraries, modules, module_imports, module_exports, needed_libraries=needed, windows_libraries=windows, windows_modules=windows_modules, partial=partial)
         missing_hosts = audit_host_dependencies(host_dependencies, libraries, modules, windows)
         if args.names:
             attach_names(records, load_names(args.names))
