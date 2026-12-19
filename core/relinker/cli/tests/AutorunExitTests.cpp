@@ -13,12 +13,33 @@
 #include <io/NativePath.hpp>
 #include <fstream>
 #include <iostream>
+#include <new>
 #include <sstream>
 #include <stdexcept>
 #include <string>
 #include <vector>
 #ifdef _WIN32
 #include <windows.h>
+#endif
+
+#ifndef _WIN32
+namespace {
+
+bool failNextAllocation = false;
+
+}
+
+void* operator new(std::size_t size) {
+    if (failNextAllocation) {
+        failNextAllocation = false;
+        throw std::bad_alloc();
+    }
+    if (void* memory = std::malloc(size == 0 ? 1 : size)) return memory;
+    throw std::bad_alloc();
+}
+
+void operator delete(void* memory) noexcept { std::free(memory); }
+void operator delete(void* memory, std::size_t) noexcept { std::free(memory); }
 #endif
 
 namespace {
@@ -75,6 +96,14 @@ int main(int, char* argv[]) {
 #endif
             std::raise(SIGILL);
         }
+        if (name.find("environment") != std::string::npos) return std::getenv("DYLD_FALLBACK_LIBRARY_PATH") ? 42 : 43;
+#ifndef _WIN32
+        if (name.find("dispositions") != std::string::npos) {
+            const auto interrupt = name.find("ignore-int") != std::string::npos ? SIG_IGN : SIG_DFL;
+            const auto quit = name.find("ignore-quit") != std::string::npos ? SIG_IGN : SIG_DFL;
+            return std::signal(SIGINT, SIG_DFL) == interrupt && std::signal(SIGQUIT, SIG_DFL) == quit ? 42 : 43;
+        }
+#endif
         return 42;
     }
     auto child = std::filesystem::temp_directory_path() / ("anyps5-autorun-child-" +
@@ -82,6 +111,7 @@ int main(int, char* argv[]) {
 #ifndef _WIN32
     const auto signaled = child.parent_path() / ("anyps5-autorun-child-signal-" + child.filename().string());
     const auto script = child.parent_path() / ("anyps5-autorun-script-" + child.filename().string());
+    const auto environmentChild = child.parent_path() / ("anyps5-autorun-child-environment-" + child.filename().string());
     const auto changeTime = [](const std::filesystem::path& path) {
         struct stat info {};
         if (stat(path.c_str(), &info) != 0) throw std::runtime_error("Cannot stat " + path.string());
@@ -239,6 +269,50 @@ int main(int, char* argv[]) {
         }
         expectLaunchFailure(ERROR_BAD_EXE_FORMAT);
 #else
+        const auto oldInterrupt = std::signal(SIGINT, SIG_DFL);
+        const auto oldQuit = std::signal(SIGQUIT, SIG_DFL);
+        if (oldInterrupt == SIG_ERR || oldQuit == SIG_ERR)
+            throw std::runtime_error("Cannot save the autorun signal dispositions");
+        try {
+            const auto handler = +[](int) {};
+            for (const auto interrupt : {SIG_DFL, SIG_IGN, handler}) {
+                for (const auto quit : {SIG_DFL, SIG_IGN, handler}) {
+                    const auto dispositions = child.parent_path() / ("anyps5-autorun-child-dispositions-" +
+                        std::string(interrupt == SIG_IGN ? "ignore-int-" : "default-int-") +
+                        (quit == SIG_IGN ? "ignore-quit-" : "default-quit-") + std::to_string(aliases.size()));
+                    std::filesystem::create_symlink(child, dispositions);
+                    aliases.push_back(dispositions);
+                    if (std::signal(SIGINT, interrupt) == SIG_ERR || std::signal(SIGQUIT, quit) == SIG_ERR)
+                        throw std::runtime_error("Cannot set the autorun signal dispositions");
+                    const int code = Cli::Autorun(dispositions.string(), false);
+                    const auto restoredInterrupt = std::signal(SIGINT, SIG_DFL);
+                    const auto restoredQuit = std::signal(SIGQUIT, SIG_DFL);
+                    if (code != 42 || restoredInterrupt != interrupt || restoredQuit != quit)
+                        throw std::runtime_error("Autorun changed inherited or parent signal dispositions");
+                    const auto argument = dispositions.string();
+                    if (std::signal(SIGINT, interrupt) == SIG_ERR || std::signal(SIGQUIT, quit) == SIG_ERR)
+                        throw std::runtime_error("Cannot set the autorun allocation failure signal dispositions");
+                    bool allocationFailed = false;
+                    failNextAllocation = true;
+                    try {
+                        Cli::Autorun(argument, true);
+                    } catch (const std::bad_alloc&) {
+                        allocationFailed = true;
+                    }
+                    failNextAllocation = false;
+                    const auto failureInterrupt = std::signal(SIGINT, SIG_DFL);
+                    const auto failureQuit = std::signal(SIGQUIT, SIG_DFL);
+                    if (!allocationFailed || failureInterrupt != interrupt || failureQuit != quit)
+                        throw std::runtime_error("Autorun changed signal dispositions after an allocation failure");
+                }
+            }
+        } catch (...) {
+            std::signal(SIGINT, oldInterrupt);
+            std::signal(SIGQUIT, oldQuit);
+            throw;
+        }
+        if (std::signal(SIGINT, oldInterrupt) == SIG_ERR || std::signal(SIGQUIT, oldQuit) == SIG_ERR)
+            throw std::runtime_error("Cannot restore the autorun signal dispositions");
         const auto savedHandler = std::signal(SIGCHLD, SIG_IGN);
         if (savedHandler == SIG_ERR) throw std::runtime_error("Cannot ignore SIGCHLD for the autorun failure test");
         try {
@@ -264,6 +338,11 @@ int main(int, char* argv[]) {
         std::filesystem::create_symlink(child, signaled);
         const int code = Cli::Autorun(signaled.string(), false);
         if (code != 128 + SIGILL) throw std::runtime_error("Autorun lost the child signal");
+        std::filesystem::create_symlink(child, environmentChild);
+        if (setenv("DYLD_FALLBACK_LIBRARY_PATH", "/usr/lib", 1) != 0) throw std::runtime_error("Cannot set the dyld environment");
+        const int environmentCode = Cli::Autorun(environmentChild.string(), false);
+        unsetenv("DYLD_FALLBACK_LIBRARY_PATH");
+        if (environmentCode != 42) throw std::runtime_error("Autorun dropped DYLD_FALLBACK_LIBRARY_PATH");
         if (changeTime(executable) != changed) throw std::runtime_error("Autorun changed the mode of an output that was already executable");
         std::ofstream(script) << "#!/bin/sh\nexit 42\n";
         std::filesystem::permissions(script, std::filesystem::perms::owner_read | std::filesystem::perms::owner_write);
@@ -279,6 +358,7 @@ int main(int, char* argv[]) {
     std::filesystem::remove(child);
 #ifndef _WIN32
     std::filesystem::remove(signaled);
+    std::filesystem::remove(environmentChild);
     std::filesystem::remove(script);
 #endif
     return result;
