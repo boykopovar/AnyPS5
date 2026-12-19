@@ -704,8 +704,8 @@ int APS5_VABI sceKernelIsStack(void* addr, void** start, void** end) {
  }
  const auto startAddress = reinterpret_cast<void*>(stackStart);
  const auto endAddress = reinterpret_cast<void*>(stackEnd);
- if (start != nullptr && !GuestCopyOut_nid_no_patch(start, &startAddress, sizeof(startAddress))) return SCE_KERNEL_ERROR_EFAULT;
- if (end != nullptr && !GuestCopyOut_nid_no_patch(end, &endAddress, sizeof(endAddress))) return SCE_KERNEL_ERROR_EFAULT;
+ if (start != nullptr && !GuestCopyOut_nid_no_patch(start, &startAddress, sizeof(startAddress))) GuestFault_nid_no_patch(__func__);
+ if (end != nullptr && !GuestCopyOut_nid_no_patch(end, &endAddress, sizeof(endAddress))) GuestFault_nid_no_patch(__func__);
  return 0;
 }
 
