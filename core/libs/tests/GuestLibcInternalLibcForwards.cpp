@@ -219,10 +219,12 @@ void CheckFilesystemErrorTwoPaths() {
     bool rejected = false;
     try {
         sceLibcInternalPending4_123_nid_no_patch("copy_file", &paths[0], nullptr, {0, 17, _ZSt16generic_categoryv_nid_postfix()});
-    } catch (const std::invalid_argument&) {
-        rejected = true;
+    } catch (const std::runtime_error& error) {
+        const char* message = error.what();
+        constexpr const char* name = "_ZNSt10filesystem18_Xfilesystem_errorEPKcRKNS_4pathES4_St10error_code_nid_postfix";
+        rejected = std::strncmp(message, name, std::strlen(name)) == 0 && std::strstr(message, "faults on") != nullptr;
     }
-    Require(rejected, "filesystem::_Xfilesystem_error with a null second path throws std::invalid_argument");
+    Require(rejected, "filesystem::_Xfilesystem_error with a null second path faults like libc");
 }
 
 void CheckOverflow() {
