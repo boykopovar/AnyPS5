@@ -30,6 +30,7 @@ public:
     PipelineCache& operator=(const PipelineCache&) = delete;
     VkPipelineCache Handle() const { return cache; }
     PipelineCacheSynchronization& Synchronization() { return synchronization; }
+    bool MergeCache(VkPipelineCache source);
     void SaveNow();
     void SaveUnlessBusy();
     static std::uint64_t MappedSaves();

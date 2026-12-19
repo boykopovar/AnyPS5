@@ -511,6 +511,23 @@ bool PipelineCache::AffordsSave(std::uint64_t available, std::uint64_t held, std
     return available - held >= reserve || putOffInARow >= PutOffsBeforeForcedSave;
 }
 
+bool PipelineCache::MergeCache(VkPipelineCache source) {
+    if (cache == VK_NULL_HANDLE || source == VK_NULL_HANDLE) return false;
+    {
+        auto synchronizationLock = synchronization.LockForSnapshot();
+        const auto result = context.Function<PFN_vkMergePipelineCaches>("vkMergePipelineCaches")(context.device, cache, 1, &source);
+        if (result != VK_SUCCESS) return false;
+    }
+    if (!path.empty()) {
+        {
+            std::lock_guard guard(mutex);
+            skippedSave.store(true, std::memory_order_release);
+        }
+        wake.notify_all();
+    }
+    return true;
+}
+
 void PipelineCache::SaveNow() {
     save(false, true);
 }
