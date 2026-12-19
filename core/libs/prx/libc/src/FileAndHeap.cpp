@@ -698,7 +698,7 @@ static std::optional<FileStream*> OpenArchivedStream(const std::filesystem::path
             return nullptr;
         }
         std::unique_ptr<std::FILE, int (*)(std::FILE*)> handle(directory, std::fclose);
-        auto preallocatedGate = std::make_shared<std::recursive_mutex>();
+        auto preallocatedGate = std::make_shared<FileStreamGate>();
         auto stream = std::make_unique<FileStream>(handle.get(), true, FileStream::Registration::Deferred);
         stream->MarkArchivedDirectory();
         stream->Register_nid_no_patch(std::move(preallocatedGate));
