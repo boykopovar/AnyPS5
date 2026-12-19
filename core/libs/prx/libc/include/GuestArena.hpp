@@ -1,6 +1,8 @@
 #ifndef CORE_LIBS_PRX_LIBC_INCLUDE_GUESTARENA_HPP
 #define CORE_LIBS_PRX_LIBC_INCLUDE_GUESTARENA_HPP
 
+#include <atomic>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 
@@ -9,6 +11,20 @@ struct _EXCEPTION_POINTERS;
 #endif
 
 namespace GuestArena {
+
+namespace Hooks {
+
+inline std::atomic<void (*)(std::uintptr_t, std::size_t)> hostWriteHook{nullptr};
+
+inline void PrepareHostWrite(const void* pointer, std::size_t bytes) {
+    const auto hook = hostWriteHook.load(std::memory_order_acquire);
+    if (hook == nullptr || bytes == 0) return;
+    const int saved = errno;
+    hook(reinterpret_cast<std::uintptr_t>(pointer), bytes);
+    errno = saved;
+}
+
+}
 
 #ifdef ANYPS5_ENABLE_ASAN
 inline constexpr std::uintptr_t GuestAddressOffset = 0x0000100000000000ull;
@@ -63,6 +79,7 @@ void GuestArenaSetAccessObserver_nid_postfix(void (*callback)(std::uintptr_t add
 bool GuestArenaHandleWrite_nid_postfix(std::uintptr_t address);
 bool GuestArenaHandleRead_nid_postfix(std::uintptr_t address);
 bool GuestArenaCopyOwned_nid_no_patch(std::uintptr_t source, void* destination, std::size_t bytes);
+bool GuestArenaCopyGuarded_nid_no_patch(std::uintptr_t source, void* destination, std::size_t bytes);
 bool GuestArenaCompareOwned_nid_no_patch(std::uintptr_t source, const void* expected, std::size_t bytes, bool* equal);
 bool GuestArenaOwned_nid_no_patch(std::uintptr_t source, std::size_t bytes);
 bool GuestArenaDigestGuarded_nid_no_patch(std::uintptr_t source, std::uint64_t* lanes, std::size_t bytes);
@@ -98,6 +115,8 @@ std::uint64_t GuestArenaKnownZeroMarks_nid_no_patch();
 void GuestArenaForgetSection_nid_postfix(void* section);
 bool GuestArenaBeginHostImport_nid_no_patch(void* pointer, std::size_t bytes);
 void GuestArenaEndHostImport_nid_no_patch(void* pointer, std::size_t bytes);
+std::uint64_t GuestArenaReplacements_nid_no_patch();
+bool GuestArenaReplacedSince_nid_no_patch(std::uint64_t replacements);
 bool GuestArenaForgetReusableSection_nid_no_patch(void* section);
 #else
 void GuestArenaSetSharedBacking_nid_postfix(SharedBackingResolver resolver);
@@ -142,6 +161,24 @@ private:
     std::size_t bytes;
     bool open;
 };
+
+#ifdef _WIN32
+inline bool HostRefusedBuffer(unsigned long error) {
+    constexpr unsigned long NoAccess = 998;
+    constexpr unsigned long InvalidUserBuffer = 1784;
+    return error == NoAccess || error == InvalidUserBuffer;
+}
+
+template <typename TTransfer>
+void RetryWhileReplaced(TTransfer refused) {
+    const int error = errno;
+    for (;;) {
+        const auto replacements = GuestArenaReplacements_nid_no_patch();
+        if (!refused() || !GuestArenaReplacedSince_nid_no_patch(replacements)) return;
+        errno = error;
+    }
+}
+#endif
 
 class MapperAccess {
 public:

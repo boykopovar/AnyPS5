@@ -1536,6 +1536,7 @@ struct VulkanDevice::State {
             Graphics::ClearUploadCopies(device);
             Graphics::ClearImageMirrors(device);
             Graphics::ClearHostImports(device, true);
+            Graphics::ClearResidentRanges(device);
             patternBuffers.clear();
             repeatedFills.clear();
             workgroupMemory.reset();
@@ -3674,8 +3675,10 @@ void VulkanDevice::SubmitRecorded(bool reapFirst) {
     // after a completing batch already finished can go to the GPU instead of behind a completion.
     // Not for cross-queue submitters: a retired batch's write-back may sync a later batch under the
     // mutex (see the header), which a poller or compute worker must never do for queue 0.
-    if (reapFirst && OpportunisticReap()) state->recorder->Reap();
+    std::exception_ptr reclaimFailure;
+    if (reapFirst && OpportunisticReap()) reclaimFailure = state->recorder->ReapForSubmission();
     state->recorder->Submit();
+    if (reclaimFailure) std::rethrow_exception(reclaimFailure);
 }
 
 bool VulkanDevice::SubmittedWorkRunning() const {
@@ -3745,6 +3748,14 @@ bool VulkanDevice::StoresPendingOver(std::uint64_t address, std::size_t bytes) c
     const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> range{{{address, address + bytes}}};
     if (Graphics::StorageTexture::AnyPendingOverlaps(range) || Graphics::AnyShadowedOverlaps(range) || state->CopiedWriterOverlaps(address, bytes)) return true;
     return state->recorder && (state->recorder->PendingWriteOverlaps(address, bytes) || state->recorder->PendingLabelIn(address, bytes));
+}
+
+bool VulkanDevice::CpuReadSettled(std::uint64_t address, std::size_t bytes) const {
+    const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> range{{{address, address + bytes}}};
+    if (Graphics::Recorder::SnapshotWriteOverlaps(address, bytes) || Graphics::StorageTexture::AnyPendingOverlaps(range) || Graphics::AnyShadowedOverlaps(range) || state->CopiedWriterOverlaps(address, bytes)) return false;
+    if (!state->recorder) return true;
+    const auto& recorder = *state->recorder;
+    return recorder.PendingWriteSettled(address, bytes) && !recorder.PendingLabelIn(address, bytes) && !recorder.QueuedStoreOverlaps(address, bytes);
 }
 
 int VulkanDevice::WriteLabelOnGpu(std::uint64_t address, std::span<const std::byte> bytes, std::uint64_t stamp, std::uint32_t queue, bool reapFirst) {

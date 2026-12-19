@@ -73,6 +73,7 @@ struct SpirvEmitInfo {
     std::uint32_t splitStateLanes = 0;
     std::uint32_t scratchPoolSlotDwords = 0;
     bool anySubgroupSize = false;
+    bool ldsLock = false;
     std::string keptPastUnreachable;
 };
 

@@ -371,7 +371,7 @@ void ValidateProvokingVertex(const Context& context, const State& state, std::sp
 bool ValidateSampleLocations(const Context& context, const State& state) {
     const bool extensionSupportsSamples = (context.sampleLocationSampleCounts & state.samples) != 0;
     Require(!state.customSampleLocations || extensionSupportsSamples, "custom sample locations require VK_EXT_sample_locations support for the draw's sample count");
-    const bool enabled = extensionSupportsSamples && (state.samples > 1 || state.customSampleLocations) && (!state.depth || SampleLocationsCompatibleDepth(context, HostDepthFormat(context, state.depth->format), state.depth->samples));
+    const bool enabled = extensionSupportsSamples && (state.samples > 1 || state.customSampleLocations) && (!state.depth || SampleLocationsCompatibleDepth(context, HostDepthFormat(context, state.depth->format), state.depthAnchorSamples != 0 ? state.samples : state.depth->samples));
     Require(!state.customSampleLocations || enabled, "custom sample locations require a compatible depth format and sample count");
     return enabled;
 }
@@ -1056,8 +1056,9 @@ Pipeline::Pipeline(const Context& context, const State& state, const VertexInput
         Require(std::ranges::none_of(shaders, [](const CompiledShader& shader) { return shader.stage == ShaderRecompiler::ShaderStage::Mesh; }), "a mesh program compiled for the compute fallback reached a graphics pipeline as a mesh stage");
         const auto& mesh = *state.stages.mesh;
         const auto invocations = state.stages.vertexWaveSize == 64u && context.subgroup.subgroupSize == 32u ? mesh.threadsPerGroup / 2u : mesh.threadsPerGroup;
-        const auto emitsLayer = !shaders.empty() && shaders.front().program != nullptr && ShaderRecompiler::MeshRecordLayer(shaders.front().program->meshRecordLayout);
-        const auto emittedWorkgroupBytes = 8ull + (emitsLayer ? 4ull * mesh.maxVertices : 0ull);
+        const auto& meshProgram = shaders.empty() ? nullptr : shaders.front().program;
+        const auto emitsLayer = meshProgram != nullptr && ShaderRecompiler::MeshRecordLayer(meshProgram->meshRecordLayout);
+        const auto emittedWorkgroupBytes = 8ull + (emitsLayer ? 4ull * mesh.maxVertices : 0ull) + (meshProgram != nullptr && meshProgram->ldsLock ? 4ull : 0ull);
         Require(invocations <= context.limits.maxComputeWorkGroupInvocations && invocations <= context.limits.maxComputeWorkGroupSize[0] && static_cast<std::uint64_t>(mesh.ldsSizeDwords) * 4 + emittedWorkgroupBytes <= context.limits.maxComputeSharedMemorySize, "mesh workgroup run as compute exceeds device limits");
     } else if (state.stages.mesh) {
         const auto& mesh = *state.stages.mesh;
@@ -2279,6 +2280,10 @@ bool DefersPipelineBuild(std::span<const CompiledShader> shaders) {
         words += shader.program->spirv.size();
     }
     return words >= threshold;
+}
+
+bool DefersDrawPipelineBuild(const Context& context, const State& state, std::span<const CompiledShader> shaders) {
+    return DefersPipelineBuild(shaders) && !(DepthStencilWrites(state) && SampleMaskAfterEarlyTests(context, state, shaders));
 }
 
 std::shared_ptr<Pipeline> ResidentPipelineOrDeferredBuild(const Context& context, const State& state, const VertexInputLayout& vertexInput, const PipelineSetLayouts& resources, std::span<const CompiledShader> shaders, VkImageLayout attachmentLayout, std::uint64_t* storeHash) {

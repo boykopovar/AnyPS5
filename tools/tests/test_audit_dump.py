@@ -324,6 +324,37 @@ class AuditDumpTests(unittest.TestCase):
         self.assertEqual(argv[:2], [str(output / "app.libc.prx.guest.prx.registry.json"), str(output / "app.registry.json")])
         self.assertEqual(argv[2:], ["--libs", "libs-a", "--libs", "libs-b", "--modules", str(work / "source" / "sce_module"), "--json", "report.json"])
 
+    def test_windows_pairs_converted_exports_with_their_source_modules(self):
+        self.module("sce_module/skipped.prx")
+        self.module("Media/Plugins/skipped.prx")
+        self.module("beside.prx")
+        self.module("Media/Plugins/first.prx")
+        self.module("Media/Plugins/second.prx")
+        work = self.root / "work"
+        output = work / "output"
+        app = output / "app0"
+
+        def relink(command, **options):
+            (output / "app.registry.json").write_text("[]")
+            for name in converted:
+                path = app / (name + ".guest.prx")
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(b"MZ")
+            return subprocess.CompletedProcess(command, 0, "", "")
+
+        for converted in (["beside.prx", "Media/Plugins/first.prx", "Media/Plugins/second.prx"], []):
+            with self.subTest(converted=converted), mock.patch.object(subprocess, "run", side_effect=relink), \
+                    mock.patch.object(audit_dump.import_audit, "main", return_value=1) as audit:
+                code, _ = self.run_main(self.dump, "--windows", "--relinker", self.relinker, "--libs", "libs", "--work", work)
+                self.assertEqual(code, 1)
+                argv = audit.call_args.args[0]
+                self.assertEqual(argv[:3], [str(output / "app.registry.json"), "--libs", "libs"])
+                directories = [Path(path) for path in argv[4::2]]
+                self.assertEqual(argv[3::2], ["--modules"] * (4 if converted else 0))
+                files = sorted(path.name for directory in directories for path in directory.iterdir() if path.is_file())
+                originals = [Path(name).name for name in converted]
+                self.assertEqual(files, sorted(originals + [name + ".guest.prx" for name in originals]))
+
     def refusing(self, work, name, diagnostic=REFUSAL):
         commands = []
 

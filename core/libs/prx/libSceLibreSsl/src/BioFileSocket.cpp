@@ -268,7 +268,7 @@ int APS5_VABI SocketDestroy(Bio* bio) {
 }
 
 const BioMethod FileMethod{0x402, "FILE pointer", FileWrite, FileRead, FilePuts, FileGets, FileControl, nullptr, FileDestroy, nullptr};
-const BioMethod SocketMethod{0x405, "socket", SocketWrite, SocketRead, SocketPuts, nullptr, SocketControl, nullptr, SocketDestroy, nullptr};
+const BioMethod SocketMethod{0x505, "socket", SocketWrite, SocketRead, SocketPuts, nullptr, SocketControl, nullptr, SocketDestroy, nullptr};
 
 }  // namespace
 
@@ -295,6 +295,10 @@ LibreSsl::Bio* APS5_VABI BIO_new_socket_nid_postfix(int socket, int closeFlag) {
     bio->shutdown = closeFlag;
     bio->initialized = 1;
     return bio;
+}
+
+bool LibreSslIsNewSocketBio_nid_no_patch(const LibreSsl::Bio* bio) {
+    return bio && bio->method == &SocketMethod;
 }
 
 }

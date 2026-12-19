@@ -35,6 +35,22 @@ QueuedOverlap QueuedWritesOver(DrawPipeline& pipeline, std::span<const ShaderRec
 }
 
 void Driver::appendEntryRegions(const DispatchVariant& variant, std::vector<ShaderRecompiler::MemoryRegion>& regions, const std::vector<std::uint32_t>* words) {
+    if (words == nullptr && !variant.chunks.empty()) {
+        regions.reserve(regions.size() + variant.runs.size());
+        std::size_t chunk = 0;
+        std::size_t offset = 0;
+        for (const auto& [begin, end] : variant.runs) {
+            const auto count = static_cast<std::size_t>((end - begin) / sizeof(std::uint32_t));
+            while (count != 0 && chunk < variant.chunks.size() && offset == variant.chunks[chunk]->words.size()) {
+                ++chunk;
+                offset = 0;
+            }
+            Graphics::Require(count == 0 || (chunk < variant.chunks.size() && offset + count <= variant.chunks[chunk]->words.size()), "a cache entry's shared pages do not cover its runs");
+            regions.push_back({begin, count == 0 ? std::span<const std::byte>{} : std::as_bytes(std::span<const std::uint32_t>(variant.chunks[chunk]->words).subspan(offset, count))});
+            offset += count;
+        }
+        return;
+    }
     const auto& source = words != nullptr ? *words : variant.words;
     regions.reserve(regions.size() + variant.runs.size());
     std::size_t offset = 0;

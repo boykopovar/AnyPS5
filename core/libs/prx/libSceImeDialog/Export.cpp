@@ -266,7 +266,7 @@ int OpenDialog(const Param* param, const ExtendedParam* extended, bool withSubIn
     if (withSubInfo) {
         std::uint32_t subInfoWord = 0;
         if (subInfo == nullptr || !CopyInPreservingErrno(&subInfoWord, static_cast<const std::uint8_t*>(subInfo) + SubInfoWordOffset, sizeof(subInfoWord))) {
-            throw std::runtime_error("sceImeDialogInitInternalWithSubInfo: the console faults reading +0x10 of this sub-info");
+            GuestFault_nid_no_patch("sceImeDialogInitInternalWithSubInfo");
         }
     }
     if (localParam.max_text_length == 0 || localParam.max_text_length > MaxTextLength) return ErrorInvalidMaxTextLength;
