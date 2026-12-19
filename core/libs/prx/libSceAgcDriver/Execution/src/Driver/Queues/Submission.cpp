@@ -1089,7 +1089,16 @@ void Driver::Submit(const Packet* packet, std::uint32_t queue, bool cpuFlip) {
     const auto progressDeadline = progress ? std::chrono::steady_clock::now() + std::chrono::milliseconds(2) : std::chrono::steady_clock::time_point{};
     {
         std::unique_lock lock(mutex);
-        const auto immediateFlip = [&] { return unorderedFlip && capture == nullptr && accepted != 0 && flipsAhead.load(std::memory_order_acquire) == 0 && !flipsReadying.contains(submission.flipHandles.begin()->second); };
+        const auto flipHandle = [&]() -> std::optional<std::uint32_t> {
+            if (!submission.flipHandles.empty()) return submission.flipHandles.begin()->second;
+            if (submission.commands.size() > 1 && submission.commands[0] == FlipPacketHeader) return submission.commands[1];
+            return std::nullopt;
+        };
+        const auto immediateFlip = [&] {
+            if (!unorderedFlip || capture != nullptr || accepted == 0 || flipsAhead.load(std::memory_order_acquire) != 0) return false;
+            const auto handle = flipHandle();
+            return handle.has_value() && !flipsReadying.contains(*handle);
+        };
         for (;;) {
             if (!immediateFlip()) waitForSubmissionRoom(lock);
             if (!captureHold.load(std::memory_order_relaxed)) break;
