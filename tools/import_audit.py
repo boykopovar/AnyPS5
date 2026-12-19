@@ -9,7 +9,7 @@ import struct
 import subprocess
 import sys
 import tempfile
-from collections import defaultdict
+from collections import defaultdict, deque
 from pathlib import Path, PureWindowsPath
 
 import nid_names
@@ -420,16 +420,17 @@ def elf_module_identity(path, data):
     return soname or None, tuple(name for name in names if name)
 
 
-def elf_searches_origin(path, data):
+def elf_origin_paths(path, data):
     strings = elf_dynamic_strings(path, data)
     if not strings:
-        return False
+        return False, None
     tags, _, start, end = strings
     offset = tags.get(29, tags.get(15))
     if offset is None:
-        return False
+        return False, None
     search = cstring(data, start + offset, end, path, "ELF search path")
-    return any(part.rstrip("/") in ("$ORIGIN", "${ORIGIN}") for part in search.split(":"))
+    local = any(part.rstrip("/") in ("$ORIGIN", "${ORIGIN}") for part in search.split(":"))
+    return (False, local) if 29 in tags else (local, None)
 
 
 def pe_headers(path, data):
@@ -717,10 +718,27 @@ def built_host_dependencies(directories, *, available=None):
             elif data.startswith(b"\x7fELF"):
                 dependencies = direct[file.name]
                 local = {posixpath.basename(dep) for dep in dependencies if posixpath.dirname(dep) in ("$ORIGIN", "${ORIGIN}")}
-                if dependencies and elf_searches_origin(file, data):
-                    local.update(dependencies)
-                elf[file.name] = local & siblings
+                rpath, runpath = elf_origin_paths(file, data) if dependencies else (False, None)
+                elf[file.name] = local & siblings, siblings.intersection(dependencies), rpath, runpath
     return direct, windows, elf
+
+
+def linux_startup_hosts(elf, dependencies):
+    """The executable already lists the hosts of startup guests. A deferred guest has its own sidecar."""
+    startup = [names for path, names in dependencies.items() if not path.name.endswith(".guest.prx.needed.json")]
+    roots = dict.fromkeys(name for names in (startup or dependencies.values()) for name in names if name in elf)
+    pending = deque((name, False) for name in roots)
+    reachable = set(roots)
+    while pending:
+        name, inherited = pending.popleft()
+        explicit, bare, rpath, runpath = elf[name]
+        inherited = inherited or rpath
+        search = inherited if runpath is None else runpath
+        for dependency in sorted(explicit | bare if search else explicit):
+            if dependency not in reachable:
+                reachable.add(dependency)
+                pending.append((dependency, inherited))
+    return reachable
 
 
 def audit_host_dependencies(direct, libraries, modules, windows=()):
@@ -1396,14 +1414,6 @@ def audit(imports, exports, stubs, libraries, modules, module_imports=None, modu
         return name
 
     listed = {needed_name(name) for name in needed_libraries}
-    reachable = set(listed)
-    if linux_hosts is not None:
-        pending = list(listed)
-        while pending:
-            for dependency in linux_hosts.get(pending.pop(), ()):
-                if dependency not in reachable:
-                    reachable.add(dependency)
-                    pending.append(dependency)
     host_libc = system_library("libc.prx")
     windows_libc = host_libc in windows_libraries
     host_libc_follows = "libSceLibcInternal.prx" in listed and "libSceLibcInternal.prx" not in modules
@@ -1481,8 +1491,8 @@ def audit(imports, exports, stubs, libraries, modules, module_imports=None, modu
             guests = [provider for provider in guests if provider in selected]
             if in_modules(record):
                 fallback = host_libc_follows and not guests and needed_name(library) == "libc.prx"
-                if linux_hosts is not None and not guests and symbol == record["nid"]:
-                    hosts = [host for host in hosts if host in reachable or (fallback and host == host_libc)]
+                if linux_hosts is not None:
+                    hosts = [host for host in hosts if host in linux_hosts] if not guests and symbol == record["nid"] else []
                 else:
                     hosts = [host_libc] if fallback and host_libc in hosts else []
             elif searched is not None and windows_libc and host_libc in hosts and "libc.prx" not in listed:
@@ -1780,7 +1790,8 @@ def main(argv=None):
                 raise AuditError(f"{args.json}: JSON output would overwrite an input file")
         registries = [(registry, read_registry(registry)) for registry in args.registries]
         imports = [entry for _, entries in registries for entry in entries]
-        needed = sorted({library for path in dependency_registries for library in read_needed_registry(path)})
+        dependencies = {path: read_needed_registry(path) for path in dependency_registries}
+        needed = sorted({library for names in dependencies.values() for library in names})
         exports, libraries = built_libraries(args.libs)
         module_imports, module_exports, windows_exports, identities = read_modules(args.modules)
         for module in modules_with_registries(args.registries, module_imports):
@@ -1788,11 +1799,12 @@ def main(argv=None):
         modules = set(module_imports)
         modules |= {name.removesuffix(".guest.prx") for name in modules if name.endswith(".guest.prx")}
         host_dependencies, windows, elf = built_host_dependencies(args.libs, available=libraries | modules)
+        linux_hosts = linux_startup_hosts(elf, dependencies) if elf.keys() == libraries and not windows_exports else None
         modules = ModuleNames(modules, fold=bool(windows), identities=identities)
         stubs, partial = source_stub_classes(args.source)
         records, missing = audit(imports, exports, stubs, libraries, modules, module_imports, module_exports,
                                  needed_libraries=needed, windows_libraries=windows, windows_exports=windows_exports,
-                                 linux_hosts=elf if elf.keys() == libraries and not windows_exports else None, partial=partial)
+                                 linux_hosts=linux_hosts, partial=partial)
         missing_hosts = audit_host_dependencies(host_dependencies, libraries, modules, windows)
         if args.names:
             attach_names(records, load_names(args.names))

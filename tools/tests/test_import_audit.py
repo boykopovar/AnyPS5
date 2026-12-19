@@ -1386,6 +1386,41 @@ class ImportAuditTests(unittest.TestCase):
                 self.assertEqual(record["providers"], ["leaf.prx" if found else "Game.prx"])
                 self.assertEqual(record["symbol_mismatch"], not found)
 
+    def test_linux_guest_literal_inherits_rpath_but_not_runpath(self):
+        work = self.work
+        registry = work.root / "game.registry.json"
+        write_registry(registry, [("shared", "Game.prx")])
+        (work.modules / "Game.prx").write_bytes(exporting(nid_names.compute_nid("shared")))
+        (work.libs / "leaf.prx").write_bytes(exporting("shared"))
+        for tag, override, direct, code in ((15, False, False, 0), (29, False, False, 1),
+                                            (15, True, False, 1), (15, False, True, 1)):
+            with self.subTest(tag=tag, override=override, direct=direct):
+                needed = ["root.prx", "mid.prx"] if direct else ["root.prx"]
+                (work.root / "game.needed.json").write_text(json.dumps(needed))
+                (work.libs / "root.prx").write_bytes(build_sectionless_elf(
+                    [], ["mid.prx"], extra_dynamic=[(tag, len("mid.prx") + 2)], extra_strings=["$ORIGIN"]))
+                (work.libs / "mid.prx").write_bytes(build_sectionless_elf(
+                    [], ["leaf.prx"], extra_dynamic=[(29, len("leaf.prx") + 2)] if override else (), extra_strings=["$ORIGIN/sub"]))
+                self.assertEqual(work.run(registry)[0], code)
+
+    def test_linux_guest_literal_ignores_hosts_needed_only_by_a_deferred_module(self):
+        work = self.work
+        registry, report = work.root / "game.registry.json", work.root / "audit.json"
+        plugin = work.root / "game.plugin.prx.guest.prx.registry.json"
+        write_registry(plugin, [])
+        (work.root / "game.plugin.prx.guest.prx.needed.json").write_text('["leaf.prx"]')
+        (work.libs / "leaf.prx").write_bytes(exporting("shared"))
+        (work.modules / "Game.prx").write_bytes(exporting(nid_names.compute_nid("shared")))
+        for startup, weak in ((False, False), (False, True), (True, False)):
+            with self.subTest(startup=startup, weak=weak):
+                (work.root / "game.needed.json").write_text('["leaf.prx"]' if startup else '[]')
+                write_registry(registry, [("shared", "Game.prx", weak)])
+                code, _, err = work.run(registry, "--json", str(report), registries=[plugin])
+                self.assertEqual((code, err), (int(not startup), ""))
+                data = json.loads(report.read_text())
+                self.assertEqual(data["stops"][0]["nid"], None if startup or weak else "shared")
+                self.assertEqual(data["needed_libraries"], ["leaf.prx"])
+
     def test_qualified_windows_guest_import_requires_the_literal_export(self):
         work = self.work
         name, library = "strlen", "example.prx"
