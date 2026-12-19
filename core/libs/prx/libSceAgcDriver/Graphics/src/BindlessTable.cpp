@@ -117,11 +117,11 @@ void BindlessTable::Publish(Recorder& recorder) {
     heap.Collect(recorder.CompletedThrough());
     if (recorder.HasQueuedKeyStores()) recorder.FlushKeyStores();
     const auto batch = recorder.OpenSerial();
-    const bool discarded = std::exchange(republish, false);
+    const bool discarded = republish;
     const bool assign = discarded || ring == nullptr || ringBatch != batch;
     const bool grown = table == nullptr || keys.Buckets() != tableBuckets;
     const bool rebuilt = grown || discarded || keys.Rebuilt();
-    const auto changed = keys.TakeChanged();
+    const auto changed = keys.Changed();
     bool clear = false;
     {
         std::lock_guard ringLock(rings->mutex);
@@ -129,7 +129,18 @@ void BindlessTable::Publish(Recorder& recorder) {
     }
     ++totals.publications;
     if (!assign && !rebuilt && changed.empty() && !clear) return;
-    VkCommandBuffer commands = recorder.Commands(PassBreak::Upload);
+    VkCommandBuffer commands = nullptr;
+    try {
+        commands = recorder.Commands(PassBreak::Upload);
+    } catch (...) {
+        if (clear) {
+            std::lock_guard ringLock(rings->mutex);
+            rings->clearSeen = true;
+        }
+        throw;
+    }
+    keys.ClearChanged();
+    republish = false;
     if (discarded || discardBatch != batch) {
         batchClearedSeen = false;
         recorder.OnDiscard([this] {

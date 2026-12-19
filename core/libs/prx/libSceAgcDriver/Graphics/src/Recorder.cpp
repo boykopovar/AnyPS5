@@ -593,6 +593,7 @@ bool ProcTable() {
 // under this mutex takes the GPU mutex (no lock-order cycle).
 AgcDriver::Mutex labelTableMutex;
 std::atomic<unsigned> injectedSubmitFailures{0};
+std::atomic<unsigned> injectedOpenFailures{0};
 std::atomic<unsigned> injectedDiscardRegistrationFailures{0};
 Recorder* labelTableOwner = nullptr;
 // The ranges of the calling worker's queued labels (NoteQueuedLabel, cleared by
@@ -2524,6 +2525,7 @@ void Recorder::ensureOpen() {
         auto batch = std::make_unique<Batch>();
         batch->sampleBatch = ++sampleBatches;
         try {
+            if (injectedOpenFailures.load(std::memory_order_relaxed) != 0 && injectedOpenFailures.fetch_sub(1, std::memory_order_relaxed) != 0) throw std::bad_alloc();
             VkCommandBufferAllocateInfo allocation{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
             allocation.commandPool = context.pool;
             allocation.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
@@ -5460,6 +5462,10 @@ bool Recorder::SubmitHeld() const {
 
 void Recorder::FailNextSubmitsForTest(unsigned count) {
     injectedSubmitFailures.store(count, std::memory_order_relaxed);
+}
+
+void Recorder::FailNextOpensForTest(unsigned count) {
+    injectedOpenFailures.store(count, std::memory_order_relaxed);
 }
 
 void Recorder::Submit() {

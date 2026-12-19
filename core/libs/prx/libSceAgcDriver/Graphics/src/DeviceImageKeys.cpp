@@ -144,11 +144,22 @@ void DeviceImageKeys::Clear() {
     changed.clear();
 }
 
-std::vector<std::uint32_t> DeviceImageKeys::TakeChanged() {
-    std::ranges::sort(changed);
-    changed.erase(std::unique(changed.begin(), changed.end()), changed.end());
+std::vector<std::uint32_t> DeviceImageKeys::Changed() const {
+    auto buckets = changed;
+    std::ranges::sort(buckets);
+    buckets.erase(std::unique(buckets.begin(), buckets.end()), buckets.end());
+    return buckets;
+}
+
+void DeviceImageKeys::ClearChanged() {
+    changed.clear();
     rebuilt = false;
-    return std::exchange(changed, {});
+}
+
+std::vector<std::uint32_t> DeviceImageKeys::TakeChanged() {
+    auto buckets = Changed();
+    ClearChanged();
+    return buckets;
 }
 
 DeviceImageRing DecodeDeviceImageRing(std::span<const std::uint32_t> ring, std::uint32_t capacity) {

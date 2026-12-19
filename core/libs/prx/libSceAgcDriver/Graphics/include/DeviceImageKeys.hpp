@@ -37,6 +37,8 @@ public:
     std::uint32_t Entries() const { return entries; }
     std::span<const std::uint32_t> Words() const { return words; }
     bool Rebuilt() const { return rebuilt; }
+    std::vector<std::uint32_t> Changed() const;
+    void ClearChanged();
     std::vector<std::uint32_t> TakeChanged();
 
     template <typename TVisit>
