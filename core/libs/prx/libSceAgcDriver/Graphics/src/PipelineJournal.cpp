@@ -808,6 +808,23 @@ public:
         enqueue(std::move(pending));
     }
 
+    bool Run(std::function<void()> work, std::size_t bytes) {
+        if (path.empty()) return false;
+        {
+            std::lock_guard lock(mutex);
+            if (mismatched.load(std::memory_order_relaxed)) return false;
+            constexpr std::size_t MaxInputBytes = std::size_t{64} << 20u;
+            if (bytes > MaxInputBytes - queuedInputBytes) return false;
+            Pending pending;
+            pending.input = std::move(work);
+            pending.inputBytes = bytes;
+            queue.push_back(std::move(pending));
+            queuedInputBytes += bytes;
+        }
+        wake.notify_one();
+        return true;
+    }
+
     void Flush() {
         std::unique_lock lock(mutex);
         idle.wait(lock, [&] { return queue.empty() && !writing; });
@@ -847,6 +864,8 @@ private:
         std::uint32_t kind = 0;
         std::vector<PendingModule> modules;
         std::vector<std::byte> payload;
+        std::function<void()> input;
+        std::size_t inputBytes = 0;
     };
 
     static std::atomic<Journal*>& created() {
@@ -1037,7 +1056,16 @@ private:
                 writing = true;
             }
             try {
-                write(pending);
+                if (pending.input) {
+                    if (Enabled()) {
+                        std::filesystem::create_directories(path.parent_path());
+                        CacheFileLock lock(lockPath);
+                        if (!lock.Held()) throw std::runtime_error("could not lock the pipeline input store");
+                        pending.input();
+                    }
+                } else {
+                    write(pending);
+                }
             } catch (const std::exception& error) {
                 counters.writeFailures.fetch_add(1, std::memory_order_relaxed);
                 static std::atomic<std::uint64_t> reported{0};
@@ -1045,6 +1073,8 @@ private:
             }
             {
                 std::lock_guard lock(mutex);
+                pending.input = {};
+                queuedInputBytes -= pending.inputBytes;
                 writing = false;
                 if (queue.empty()) idle.notify_all();
             }
@@ -1278,6 +1308,7 @@ private:
     std::condition_variable wake;
     std::condition_variable idle;
     std::deque<Pending> queue;
+    std::size_t queuedInputBytes = 0;
     bool writing = false;
     bool indexed = false;
     bool headerValid = false;
@@ -1744,9 +1775,13 @@ void RecordComputePipeline(const ShaderRecompiler::RecompileResult& shader, bool
     Journal::Instance().RecordCompute(shader, pushConstants);
 }
 
+bool RunOnPipelineJournalWriter(std::function<void()> work, std::size_t bytes) {
+    return Journal::Instance().Run(std::move(work), bytes);
+}
+
 void FlushPipelineJournal() {
     auto* journal = Journal::Existing();
-    if (journal != nullptr && journal->Enabled()) journal->Flush();
+    if (journal != nullptr && !journal->Path().empty()) journal->Flush();
 }
 
 void ReportPipelineJournal() {
