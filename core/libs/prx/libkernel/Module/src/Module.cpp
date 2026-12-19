@@ -10,6 +10,7 @@
 #include <vector>
 #include "SceTypes.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/PageZeroAlias.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/specifics/linux/ElfTypes.hpp"
 #include "prx/libkernel/DirectMemory/DirectMemory.hpp"
@@ -206,7 +207,7 @@ int FindModuleInfoForUnwind(uint64_t addr, ModuleInfoForUnwind* info) {
     for (std::uint16_t index = 0; index < image->dlpi_phnum; ++index) {
       const auto& header = image->dlpi_phdr[index];
       const auto start = image->dlpi_addr + header.p_vaddr;
-      if (header.p_type == PT_LOAD && first == nullptr) first = &header;
+      if (header.p_type == PT_LOAD && !IsPageZeroAlias(*image, header) && first == nullptr) first = &header;
       if (header.p_type == PT_LOAD && search.address >= start && search.address - start < header.p_memsz) contains = true;
       if (header.p_type == PT_GNU_EH_FRAME) frames = &header;
     }
