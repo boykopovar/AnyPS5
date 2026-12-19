@@ -10288,9 +10288,10 @@ GuestBufferMemory::PassStagingCounts GuestBufferMemory::PassStagingTotals() {
 bool ResidentShadowsOverlap(std::uint64_t address, std::size_t bytes) {
     if (owedShadows.load(std::memory_order_acquire) == 0 || bytes == 0) return false;
     const auto end = address + bytes;
+    const auto serial = GuestAliasSerial();
     auto& registry = Shadows();
     std::lock_guard lock(registry.mutex);
-    return anyTracked(registry, [&](const ResidentShadow& shadow) { return shadow.back.counted && reachOverlaps(shadow, address, end); });
+    return anyTracked(registry, [&](const ResidentShadow& shadow) { return shadow.back.counted && ((serial != 0 && shadow.back.reachSerial != serial) || reachOverlaps(shadow, address, end)); });
 }
 
 bool ResidentTrapsShareBlocks(std::uint64_t address, std::size_t bytes) {
