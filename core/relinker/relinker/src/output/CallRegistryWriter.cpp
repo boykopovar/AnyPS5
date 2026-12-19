@@ -125,6 +125,10 @@ std::string CallRegistryWriter::WriteCallRegistry(const std::vector<CallRegistry
         out += (e.CallSitesResolved ? "true" : "false");
         out += ",\n    \"weak\": ";
         out += (e.Weak ? "true" : "false");
+        if (!e.GuestLibcFallback.empty()) {
+            out += ",\n    \"guestLibcFallback\": ";
+            _appendJsonString(out, e.GuestLibcFallback);
+        }
         out += "\n  }";
         if (i + 1 < entries.size()) out.push_back(',');
         out.push_back('\n');
@@ -148,6 +152,10 @@ std::string CallRegistryWriter::WriteModuleImports(const std::vector<CallRegistr
         out += ",\n    \"targetOffset\": ";
         _appendHexOffset(out, e.TargetOffset);
         if (e.Weak) out += ",\n    \"weak\": true";
+        if (!e.GuestLibcFallback.empty()) {
+            out += ",\n    \"guestLibcFallback\": ";
+            _appendJsonString(out, e.GuestLibcFallback);
+        }
         out += "\n  }";
         if (i + 1 < entries.size()) out.push_back(',');
         out.push_back('\n');
