@@ -686,7 +686,7 @@ def module_files(directory):
 
 
 def read_modules(directories):
-    windows_modules = set()
+    windows_exports = {}
     imports = {}
     exports = defaultdict(set)
     images = {}
@@ -700,17 +700,19 @@ def read_modules(directories):
                     raise AuditError(f"ambiguous guest module {file.name}: {previous} and {file} have different contents")
                 continue
             images[file.name] = (file, digest)
-            if data.startswith(b"MZ"):
-                windows_modules.add(file.name)
+            is_pe = data.startswith(b"MZ")
+            if is_pe:
                 imports[file.name] = ([], [])
                 names = pe_exports(file, data)
             else:
                 symbols, needed = elf_imports(file, data)
                 imports[file.name] = (sorted(symbols.items()), sorted(needed))
                 names = elf_exports(file, data)
+            if is_pe:
+                windows_exports[file.name] = names
             for name in names:
                 exports[name.split(MODULE_SUFFIX, 1)[0]].add(file.name)
-    return imports, {name: sorted(files) for name, files in exports.items()}, windows_modules
+    return imports, {name: sorted(files) for name, files in exports.items()}, windows_exports
 
 
 def module_registry_name(module):
@@ -1128,13 +1130,20 @@ def read_registry(path):
             if entry["library"] or nid != entry["nid"] or lookup not in (nid, hashed_nid(nid)):
                 raise AuditError(f"{path}: entry {index} has an invalid linuxLookup")
             item += (lookup,)
+        if "guestLibcFallback" in entry:
+            guest = entry["guestLibcFallback"]
+            if (entry["library"] not in {"libSceLibcInternal" + suffix for suffix in MODULE_FILE_SUFFIXES}
+                    or not isinstance(guest, str) or not guest.isprintable() or not guest.endswith(".guest.prx")
+                    or guest == ".guest.prx" or any(c in guest for c in "/\\:")):
+                raise AuditError(f"{path}: entry {index} has an invalid guestLibcFallback")
+            item += (None, guest)
         imports.append(item)
     return imports
 
 
 def registry_imports(imports):
     for entry in imports:
-        yield (*entry, None) if len(entry) == 3 else entry
+        yield entry + (None,) * (5 - len(entry))
 
 
 def needed_registry_path(path):
@@ -1204,7 +1213,8 @@ def classify(nid, library, providers, stubs, guest_providers, partial=frozenset(
     return "implemented"
 
 
-def audit(imports, exports, stubs, libraries, modules, module_imports=None, module_exports=None, *, needed_libraries=(), windows_libraries=(), windows_modules=frozenset(), partial=frozenset()):
+def audit(imports, exports, stubs, libraries, modules, module_imports=None, module_exports=None, *, needed_libraries=(), windows_libraries=(), windows_exports=None, partial=frozenset()):
+    windows_exports = windows_exports or {}
     windows_names = {}
     for library in windows_libraries:
         windows_names.setdefault(library.casefold(), set()).add(library)
@@ -1287,6 +1297,16 @@ def audit(imports, exports, stubs, libraries, modules, module_imports=None, modu
             return hosts, []
         guests = (module_exports or {}).get(symbol, [])
         if library:
+            guest = record.get("guest_libc_fallback")
+            if guest and searched and library not in modules:
+                internal, libc = system_library(library), system_library("libc.prx")
+                if internal in searched and internal in windows_libraries and libc in windows_libraries:
+                    for host in (internal, libc):
+                        if host in hosts:
+                            return [host], []
+                    if symbol == record["nid"] and symbol in windows_exports.get(guest, ()):
+                        return [guest], [guest]
+                    return [], []
             selected = guest_matches(library)
             guests = [provider for provider in guests if provider in selected]
             if library in modules:
@@ -1313,10 +1333,12 @@ def audit(imports, exports, stubs, libraries, modules, module_imports=None, modu
         return sorted(set(hosts) | set(guests)), guests
 
     records = {}
-    for nid, library, weak, lookup in registry_imports(imports):
-        record = records.setdefault((nid, library, lookup), {"nid": nid, "library": library, "references": 0, "weak": weak})
+    for nid, library, weak, lookup, guest in registry_imports(imports):
+        record = records.setdefault((nid, library, lookup, guest), {"nid": nid, "library": library, "references": 0, "weak": weak})
         if lookup:
             record["linux_lookup"] = lookup
+        if guest:
+            record["guest_libc_fallback"] = guest
         record["references"] += 1
         record["weak"] = record["weak"] and weak
     for module, (symbols, needed) in (module_imports or {}).items():
@@ -1333,7 +1355,7 @@ def audit(imports, exports, stubs, libraries, modules, module_imports=None, modu
             resolved_nid = hashed_nid(nid)
             providers, guest_providers = resolve(resolved_nid, record)
         host_fallback = windows_libc and library in modules and not guest_providers and host_libc in providers
-        pe_guest = bool(windows_libraries) and bool(guest_providers) and windows_modules.issuperset(guest_providers)
+        pe_guest = bool(windows_libraries) and bool(guest_providers) and all(provider in windows_exports for provider in guest_providers)
         record["symbol_mismatch"] = (bool(library) and bool(providers) and resolved_nid != nid
                                      and (library not in modules or host_fallback or pe_guest))
         named_host = system_library(library)
@@ -1368,11 +1390,11 @@ def audit(imports, exports, stubs, libraries, modules, module_imports=None, modu
 
 def current_stop(imports, records):
     """The first import the loader cannot resolve, in registry order; a weak import resolves to null instead."""
-    classes = {(record["nid"], record["library"], record.get("linux_lookup")): record for record in records}
-    for nid, library, weak, lookup in registry_imports(imports):
+    classes = {(record["nid"], record["library"], record.get("linux_lookup"), record.get("guest_libc_fallback")): record for record in records}
+    for nid, library, weak, lookup, guest in registry_imports(imports):
         if weak:
             continue
-        record = classes.get((nid, library, lookup))
+        record = classes.get((nid, library, lookup, guest))
         if record is not None and (record["class"] == "absent" or record["symbol_mismatch"]):
             return record
     return None
@@ -1585,7 +1607,7 @@ def main(argv=None):
         imports = [entry for _, entries in registries for entry in entries]
         needed = sorted({library for path in dependency_registries for library in read_needed_registry(path)})
         exports, libraries = built_libraries(args.libs)
-        module_imports, module_exports, windows_modules = read_modules(args.modules)
+        module_imports, module_exports, windows_exports = read_modules(args.modules)
         for module in modules_with_registries(args.registries, module_imports):
             module_imports[module] = ([], module_imports[module][1])
         modules = set(module_imports)
@@ -1593,7 +1615,8 @@ def main(argv=None):
         host_dependencies, windows = built_host_dependencies(args.libs, available=libraries | modules)
         modules = ModuleNames(modules, fold=bool(windows))
         stubs, partial = source_stub_classes(args.source)
-        records, missing = audit(imports, exports, stubs, libraries, modules, module_imports, module_exports, needed_libraries=needed, windows_libraries=windows, windows_modules=windows_modules, partial=partial)
+        records, missing = audit(imports, exports, stubs, libraries, modules, module_imports, module_exports,
+                                 needed_libraries=needed, windows_libraries=windows, windows_exports=windows_exports, partial=partial)
         missing_hosts = audit_host_dependencies(host_dependencies, libraries, modules, windows)
         if args.names:
             attach_names(records, load_names(args.names))
@@ -1605,8 +1628,9 @@ def main(argv=None):
             for entry in stops:
                 stop = entry["stop"] or {}
                 row = {"registry": entry["registry"], "nid": stop.get("nid"), "library": stop.get("library"), "name": stop.get("name")}
-                if "linux_lookup" in stop:
-                    row["linux_lookup"] = stop["linux_lookup"]
+                for key in ("linux_lookup", "guest_libc_fallback"):
+                    if key in stop:
+                        row[key] = stop[key]
                 json_stops.append(row)
             result = {"source_commit": commit, "source_dirty": dirty, "registries": [str(path) for path in args.registries], "dependency_registries": [str(path) for path in dependency_registries], "needed_libraries": needed, **summary, "stops": json_stops, "imports": records}
             write_json(args.json, result)

@@ -1437,6 +1437,83 @@ class ImportAuditTests(unittest.TestCase):
                 self.assertEqual(records[0]["class"], "absent")
                 self.assertEqual(records[0]["providers"], [])
 
+    def test_windows_internal_libc_guest_fallback(self):
+        work = self.work
+        internal, libc, guest = "libSceLibcInternal.prx", "libc.prx", "LibC.prx.guest.prx"
+        registry, report = work.root / "game.registry.json", work.root / "audit.json"
+        entry = {"nid": "shared#A#B", "library": internal, "guestLibcFallback": guest}
+        legacy = {"nid": "shared#A#B", "library": internal}
+        (work.modules / guest).write_bytes(build_pe(["shared"]))
+        (work.libs / internal).write_bytes(build_pe([]))
+        (work.libs / libc).write_bytes(build_pe([]))
+        registry.write_text(json.dumps([entry]))
+        code, _, err = work.run(registry, "--json", str(report))
+        self.assertEqual((code, err), (1, ""))
+        import_audit.needed_registry_path(registry).write_text(json.dumps([internal, libc]))
+        for entries, expected in (([entry], [guest]), ([legacy], []),
+                                  ([dict(entry, guestLibcFallback="other.prx.guest.prx")], [])):
+            with self.subTest(entries=entries):
+                registry.write_text(json.dumps(entries))
+                code, _, err = work.run(registry, "--json", str(report))
+                self.assertEqual((code, err), (0 if expected else 1, ""))
+                data = json.loads(report.read_text())
+                record, = data["imports"]
+                self.assertEqual(record["providers"], expected)
+                self.assertEqual(record["class"], "module" if expected else "absent")
+                self.assertEqual(data["stops"][0]["nid"], None if expected else "shared")
+
+        registry.write_text(json.dumps([entry]))
+        other = work.root / "other.registry.json"
+        other.write_text(json.dumps([legacy]))
+        for first, second in ((registry, other), (other, registry)):
+            code, _, err = work.run(first, "--json", str(report), registries=[second])
+            self.assertEqual((code, err), (1, ""))
+            data = json.loads(report.read_text())
+            self.assertEqual({Path(stop["registry"]): stop["nid"] for stop in data["stops"]}, {registry: None, other: "shared"})
+
+        for host in (internal, libc):
+            with self.subTest(host=host):
+                (work.libs / host).write_bytes(build_pe(["shared"]))
+                code, _, err = work.run(registry, "--json", str(report))
+                self.assertEqual((code, err), (0, ""))
+                record, = json.loads(report.read_text())["imports"]
+                self.assertEqual((record["class"], record["providers"]), ("implemented", [host]))
+                (work.libs / host).write_bytes(build_pe([]))
+
+        (work.libs / libc).write_bytes(exporting())
+        code, _, err = work.run(registry, "--json", str(report))
+        self.assertEqual((code, err), (1, ""))
+        (work.libs / libc).write_bytes(build_pe([]))
+        for export in ("other", "shared#suffix", nid_names.compute_nid("shared")):
+            with self.subTest(export=export):
+                (work.modules / guest).write_bytes(build_pe([export]))
+                code, _, err = work.run(registry, "--json", str(report))
+                self.assertEqual((code, err), (1, ""))
+                self.assertEqual(json.loads(report.read_text())["stops"][0]["nid"], "shared")
+
+        (work.modules / guest).write_bytes(build_pe([]))
+        code, _, err = work.run(registry, "--json", str(report), registries=[other])
+        self.assertEqual((code, err), (1, ""))
+        stops = json.loads(report.read_text())["stops"]
+        self.assertEqual([(stop["registry"], stop["nid"]) for stop in stops],
+                         [(str(registry), "shared"), (str(other), "shared")])
+        self.assertEqual(stops[0]["guest_libc_fallback"], guest)
+        self.assertNotIn("guest_libc_fallback", stops[1])
+
+        nid = nid_names.compute_nid("shared")
+        (work.modules / guest).write_bytes(build_pe([nid]))
+        registry.write_text(json.dumps([dict(entry, nid=nid + "#A#B")]))
+        code, _, err = work.run(registry, "--json", str(report))
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(json.loads(report.read_text())["imports"][0]["providers"], [guest])
+
+    def test_registry_rejects_invalid_guest_libc_fallback(self):
+        registry = self.work.root / "game.registry.json"
+        for value in (None, 42, ".guest.prx", "libc.prx", "C:x.guest.prx", "a\0.guest.prx", "../libc.prx.guest.prx", r"dir\libc.prx.guest.prx"):
+            with self.subTest(value=value), self.assertRaisesRegex(import_audit.AuditError, "guestLibcFallback"):
+                registry.write_text(json.dumps([{"nid": "shared", "library": "libSceLibcInternal.prx", "guestLibcFallback": value}]))
+                import_audit.read_registry(registry)
+
     def test_exact_guest_dependency_precedes_suffix_export(self):
         work = self.work
         name, nid = "sceSynthetic", nid_names.compute_nid("sceSynthetic")
@@ -3548,7 +3625,7 @@ class ImportAuditTests(unittest.TestCase):
 
         imports, exports, windows = import_audit.read_modules([self.work.modules])
 
-        self.assertEqual(windows, {module.name})
+        self.assertEqual(windows, {module.name: {"sceKernelGettimeofday#guest", "sceKernelSleep"}})
         self.assertEqual(imports, {module.name: ([], [])})
         self.assertEqual(exports, {
             "sceKernelGettimeofday": [module.name],

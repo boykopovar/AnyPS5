@@ -3,6 +3,7 @@
 #include <NativeModules.hpp>
 #include <relinker/pipeline/Conversion.hpp>
 #include <Cli.hpp>
+#include <domain/ImportModule.hpp>
 #include <domain/Types.hpp>
 #include <io/FileReader.hpp>
 #include <io/NativePath.hpp>
@@ -19,6 +20,7 @@
 #include <iostream>
 #include <iterator>
 #include <random>
+#include <span>
 #include <sstream>
 #include <streambuf>
 #include <string>
@@ -51,6 +53,25 @@ struct ConvertedExecutable {
     std::vector<Relinker::GamePatch::AppliedPatch> AppliedPatches;
     std::optional<std::uint64_t> LinuxBase;
 };
+
+void RecordGuestLibcFallbacks(std::vector<Domain::CallRegistryEntry>& entries, std::span<const ConvertedExecutable> executables) {
+    for (auto& entry : entries) {
+        if (Domain::NeededLibraryName(entry.Library) != "libSceLibcInternal.prx") continue;
+        const auto symbol = entry.Nid.substr(0, entry.Nid.find('#'));
+        const auto fallback = [&](const ConvertedExecutable& executable) -> std::string {
+            const auto& section = executable.Result.DynamicSection;
+            if (std::none_of(section.NeededLibraries.begin(), section.NeededLibraries.end(), [](const auto& name) {
+                return Domain::NeededLibraryName(name) == "libSceLibcInternal.prx";
+            })) return {};
+            for (const auto& guest : section.GuestModules)
+                if (Domain::GuestLibcFallback(guest, symbol)) return guest.Path.substr(guest.Path.rfind('/') + 1);
+            return {};
+        };
+        const auto guest = fallback(executables.front());
+        if (!guest.empty() && std::all_of(executables.begin() + 1, executables.end(), [&](const auto& other) { return fallback(other) == guest; }))
+            entry.GuestLibcFallback = guest;
+    }
+}
 
 struct RegistryContents {
     std::string Registry;
@@ -419,6 +440,12 @@ int Run(const int argc, char* argv[]) {
             });
             if (!shared) throw Domain::RelinkerException("Guest modules convert differently for " + executable + ", so it cannot share them with the input executable");
             executables.push_back(std::move(converted));
+        }
+        if (args.writeRegistry && args.toWindows) {
+            for (auto& executable : executables)
+                RecordGuestLibcFallbacks(executable.Result.RegistryEntries, {&executable, 1});
+            for (auto& artifact : executables.front().GuestArtifacts)
+                RecordGuestLibcFallbacks(artifact.Imports, executables);
         }
         const auto& guestArtifacts = executables.front().GuestArtifacts;
         if (!patches.empty()) {

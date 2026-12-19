@@ -134,6 +134,7 @@ struct CallRegistryEntry {
     bool CallSitesResolved;
     bool Weak = false;
     std::string LinuxLookup{};
+    std::string GuestLibcFallback{};
 };
 
 }
