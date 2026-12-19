@@ -15,6 +15,7 @@
 #include <functional>
 #include <source_location>
 #include <stdexcept>
+#include <string>
 #include <utility>
 #include <vector>
 #ifdef _WIN32
@@ -281,7 +282,9 @@ void TestVtables() {
     Slot<SetVpnList>(primary, 11)(manager, &before);
     Require(std::memcmp(before.data(), storage.bytes, before.size()) == 0);
 
-    RequireThrows<std::runtime_error>([&] { Slot<ManagerFunction>(primary, 0)(manager); });
+    Slot<ManagerFunction>(primary, 0)(manager);
+    for (std::size_t index = ConstructedBytes; index < sizeof(storage.bytes); ++index)
+        Require(storage.bytes[index] == Fill);
     RequireThrows<std::runtime_error>([&] { Slot<ManagerFunction>(primary, 1)(manager); });
     RequireThrows<std::runtime_error>([&] { Slot<ManagerFunction>(secondary, 0)(&manager->mdnsResponderProviderVTable); });
     RequireThrows<std::runtime_error>([&] { Slot<ManagerFunction>(secondary, 1)(&manager->mdnsResponderProviderVTable); });
@@ -840,6 +843,453 @@ void TestGetAnyAddressNetworksUnpublished() {
     }
 }
 
+struct TestNetworkMapNode {
+    TestNetworkMapNode* left;
+    TestNetworkMapNode* right;
+    TestNetworkMapNode* parent;
+    bool isBlack;
+    WebRtcGuestString key;
+    WebRtcNetwork* value;
+};
+
+static_assert(offsetof(TestNetworkMapNode, key) == 32);
+static_assert(offsetof(TestNetworkMapNode, value) == 72);
+static_assert(sizeof(TestNetworkMapNode) == 80);
+
+WebRtcGuestString MakeGuestString(const char* text) {
+    const std::size_t size = std::strlen(text);
+    WebRtcGuestString string{};
+    if (size <= WebRtcGuestStringInlineCapacity) {
+        std::memcpy(string.buffer, text, size);
+        string.buffer[size] = '\0';
+        string.size = size;
+        string.capacity = WebRtcGuestStringInlineCapacity;
+        return string;
+    }
+    const std::size_t capacity = size | WebRtcGuestStringInlineCapacity;
+    auto* data = static_cast<char*>(GuestStringStorage::Allocate(capacity + 1));
+    std::memcpy(data, text, size);
+    data[size] = '\0';
+    string.pointer = data;
+    string.size = size;
+    string.capacity = capacity;
+    return string;
+}
+
+WebRtcNetwork* MakeTestNetwork(WebRtcNetworkManagerBase* manager, std::int32_t family, const char* key) {
+    auto* network = static_cast<WebRtcNetwork*>(_Znwm_nid_postfix(sizeof(WebRtcNetwork)));
+    WebRtcNetwork image{};
+    image.signalTypeChanged = WebRtcSigslotEmptySignal(&network->signalTypeChanged);
+    image.signalNetworkPreferenceChanged = WebRtcSigslotEmptySignal(&network->signalNetworkPreferenceChanged);
+    image.defaultLocalAddressProvider = manager;
+    image.mdnsResponderProvider = &manager->mdnsResponderProviderVTable;
+    image.name = MakeGuestString("eth");
+    image.description = MakeGuestString("desc");
+    image.prefix.family = family;
+    image.key = MakeGuestString(key);
+    auto* ips = static_cast<WebRtcInterfaceAddress*>(GuestStringStorage::Allocate(sizeof(WebRtcInterfaceAddress)));
+    std::memset(ips, 0, sizeof(WebRtcInterfaceAddress));
+    ips->family = family;
+    image.ipsBegin = ips;
+    image.ipsEnd = ips + 1;
+    image.ipsCapacity = ips + 1;
+    std::memcpy(network, &image, sizeof(image));
+    return network;
+}
+
+TestNetworkMapNode* MakeTestMapNode(TestNetworkMapNode* parent, bool isBlack, const char* key, WebRtcNetwork* value) {
+    auto* node = static_cast<TestNetworkMapNode*>(_Znwm_nid_postfix(sizeof(TestNetworkMapNode)));
+    std::memset(node, 0, sizeof(*node));
+    node->parent = parent;
+    node->isBlack = isBlack;
+    node->key = MakeGuestString(key);
+    node->value = value;
+    return node;
+}
+
+void TestCompleteDestructorEmpty() {
+    static ManagerStorage storage;
+    auto* manager = Construct(storage);
+    auto slotA = Slots();
+    auto slotB = Slots();
+    Connect(manager->signalNetworksChanged, slotA, 1, 0x11);
+    Connect(manager->signalError, slotB, 2, 0x22);
+    events.clear();
+    Slot<ManagerFunction>(manager->defaultLocalAddressProviderVTable, 0)(manager);
+    Require(EmptySignal(manager->signalNetworksChanged) && EmptySignal(manager->signalError));
+    const auto errDisconnect = IndexOf({EventKind::Disconnect, &slotB, &manager->signalError});
+    const auto netDisconnect = IndexOf({EventKind::Disconnect, &slotA, &manager->signalNetworksChanged});
+    Require(errDisconnect < netDisconnect);
+    for (std::size_t index = ConstructedBytes; index < sizeof(storage.bytes); ++index)
+        Require(storage.bytes[index] == Fill);
+}
+
+void TestCompleteDestructorFull() {
+    static ManagerStorage storage;
+    auto* manager = Construct(storage);
+    auto* netA = MakeTestNetwork(manager, WebRtcAfInet, "a");
+    auto* netB = MakeTestNetwork(manager, WebRtcAfInet, "b");
+    auto* netC = MakeTestNetwork(manager, WebRtcAfInet6, "c");
+    auto* ipsA = netA->ipsBegin;
+    auto* ipsB = netB->ipsBegin;
+    auto* ipsC = netC->ipsBegin;
+
+    auto* end = reinterpret_cast<TestNetworkMapNode*>(&manager->networksMap[1]);
+    auto* nodeB = MakeTestMapNode(end, true, "lo0", netB);
+    auto* nodeA = MakeTestMapNode(nodeB, false, "eth0", netA);
+    auto* nodeC = MakeTestMapNode(nodeB, false, "wlan-long-interface-key", netC);
+    char* keyC = nodeC->key.pointer;
+    nodeB->left = nodeA;
+    nodeB->right = nodeC;
+    manager->networksMap[0] = nodeA;
+    manager->networksMap[1] = nodeB;
+    manager->networksMap[2] = reinterpret_cast<void*>(static_cast<std::uintptr_t>(3));
+
+    auto* vectorData = static_cast<WebRtcNetwork**>(GuestStringStorage::Allocate(4 * sizeof(WebRtcNetwork*)));
+    vectorData[0] = netA;
+    vectorData[1] = netB;
+    vectorData[2] = netC;
+    manager->networksBegin = vectorData;
+    manager->networksEnd = vectorData + 3;
+    manager->networksCapacity = vectorData + 4;
+
+    WebRtcNetworkPointerVector any{};
+    _ZN3rtc18NetworkManagerBase21GetAnyAddressNetworksB8__sce_v2Ev_nid_postfix(&any, manager);
+    auto* ipv4 = manager->ipv4AnyAddressNetwork;
+    auto* ipv6 = manager->ipv6AnyAddressNetwork;
+    auto* ipv4Ips = ipv4->ipsBegin;
+    auto* ipv6Ips = ipv6->ipsBegin;
+    GuestStringStorage::Deallocate(any.begin, static_cast<std::size_t>(any.capacity - any.begin) * sizeof(WebRtcNetwork*));
+
+    auto slotNet = Slots();
+    auto slotErr = Slots();
+    auto* netConn = Connect(manager->signalNetworksChanged, slotNet, 1, 0x11);
+    auto* errConn = Connect(manager->signalError, slotErr, 2, 0x22);
+
+    events.clear();
+    Slot<ManagerFunction>(manager->defaultLocalAddressProviderVTable, 0)(manager);
+    const std::vector<Event> expected{
+        {EventKind::Free, ipsA, nullptr},
+        {EventKind::Free, netA, nullptr},
+        {EventKind::Free, ipsB, nullptr},
+        {EventKind::Free, netB, nullptr},
+        {EventKind::Free, ipsC, nullptr},
+        {EventKind::Free, netC, nullptr},
+        {EventKind::Free, ipv6Ips, nullptr},
+        {EventKind::Free, ipv6, nullptr},
+        {EventKind::Free, ipv4Ips, nullptr},
+        {EventKind::Free, ipv4, nullptr},
+        {EventKind::Free, nodeA, nullptr},
+        {EventKind::Free, keyC, nullptr},
+        {EventKind::Free, nodeC, nullptr},
+        {EventKind::Free, nodeB, nullptr},
+        {EventKind::Free, vectorData, nullptr},
+        {EventKind::Free, errConn, nullptr},
+        {EventKind::Disconnect, &slotErr, &manager->signalError},
+        {EventKind::Free, netConn, nullptr},
+        {EventKind::Disconnect, &slotNet, &manager->signalNetworksChanged},
+    };
+    Require(events == expected);
+
+    Require(!manager->ipv4AnyAddressNetwork && !manager->ipv6AnyAddressNetwork);
+    Require(manager->networksMap[0] == &manager->networksMap[1] && !manager->networksMap[1] && !manager->networksMap[2]);
+    Require(!manager->networksBegin && !manager->networksEnd && !manager->networksCapacity);
+    Require(EmptySignal(manager->signalError) && EmptySignal(manager->signalNetworksChanged));
+    for (std::size_t index = ConstructedBytes; index < sizeof(storage.bytes); ++index)
+        Require(storage.bytes[index] == Fill);
+}
+
+void TestCompleteDestructorNullAndLargeMapEntry() {
+    static ManagerStorage storage;
+    auto* manager = Construct(storage);
+    auto* end = reinterpret_cast<TestNetworkMapNode*>(&manager->networksMap[1]);
+    std::string largeKey(5000, 'k');
+    auto* node = MakeTestMapNode(end, true, largeKey.c_str(), nullptr);
+    void* rawKey = reinterpret_cast<void* const*>(node->key.pointer)[-1];
+    manager->networksMap[0] = node;
+    manager->networksMap[1] = node;
+    manager->networksMap[2] = reinterpret_cast<void*>(static_cast<std::uintptr_t>(1));
+
+    events.clear();
+    Slot<ManagerFunction>(manager->defaultLocalAddressProviderVTable, 0)(manager);
+    Require(events == std::vector<Event>{{EventKind::Free, rawKey, nullptr}, {EventKind::Free, node, nullptr}});
+    Require(manager->networksMap[0] == &manager->networksMap[1] && !manager->networksMap[1] && !manager->networksMap[2]);
+}
+
+void TestCompleteDestructorInvalid() {
+    static ManagerStorage storage;
+    auto* manager = Construct(storage);
+    const auto destroy = Slot<ManagerFunction>(manager->defaultLocalAddressProviderVTable, 0);
+    events.clear();
+    RequireThrows<std::invalid_argument>([&] { destroy(nullptr); });
+
+    ProtectedPage readOnlyPage;
+    auto* readOnly = static_cast<WebRtcNetworkManagerBase*>(readOnlyPage.Address());
+    _ZN3rtc18NetworkManagerBaseC2Ev_nid_postfix(readOnly);
+    readOnlyPage.ReadOnly(true);
+    RequireThrows<std::invalid_argument>([&] { destroy(readOnly); });
+    readOnlyPage.Inaccessible();
+    RequireThrows<std::invalid_argument>([&] { destroy(readOnly); });
+
+    manager->networksMap[2] = reinterpret_cast<void*>(static_cast<std::uintptr_t>(1));
+    RequireThrows<std::invalid_argument>([&] { destroy(manager); });
+    manager->networksMap[2] = nullptr;
+
+    manager->networksMap[0] = nullptr;
+    RequireThrows<std::invalid_argument>([&] { destroy(manager); });
+    manager->networksMap[0] = &manager->networksMap[1];
+
+    auto* end = reinterpret_cast<TestNetworkMapNode*>(&manager->networksMap[1]);
+    auto* badNode = MakeTestMapNode(end, true, "k", nullptr);
+    badNode->parent = badNode;
+    manager->networksMap[0] = badNode;
+    manager->networksMap[1] = badNode;
+    manager->networksMap[2] = reinterpret_cast<void*>(static_cast<std::uintptr_t>(1));
+    RequireThrows<std::invalid_argument>([&] { destroy(manager); });
+    badNode->parent = end;
+    badNode->key.capacity = 5;
+    RequireThrows<std::invalid_argument>([&] { destroy(manager); });
+    badNode->key.capacity = WebRtcGuestStringInlineCapacity;
+    badNode->left = badNode;
+    manager->networksMap[2] = reinterpret_cast<void*>(static_cast<std::uintptr_t>(2));
+    RequireThrows<std::invalid_argument>([&] { destroy(manager); });
+    badNode->left = nullptr;
+    manager->networksMap[0] = end;
+    manager->networksMap[1] = nullptr;
+    manager->networksMap[2] = nullptr;
+
+    auto* net = MakeTestNetwork(manager, WebRtcAfInet, "dup");
+    badNode->value = net;
+    manager->networksMap[0] = badNode;
+    manager->networksMap[1] = badNode;
+    manager->networksMap[2] = reinterpret_cast<void*>(static_cast<std::uintptr_t>(1));
+    manager->ipv4AnyAddressNetwork = net;
+    events.clear();
+    RequireThrows<std::invalid_argument>([&] { destroy(manager); });
+    Require(events.empty());
+    manager->ipv4AnyAddressNetwork = nullptr;
+    manager->networksMap[0] = end;
+    manager->networksMap[1] = nullptr;
+    manager->networksMap[2] = nullptr;
+    _ZN3rtc7NetworkD1Ev_nid_postfix(net);
+    _ZdlPv_nid_postfix(net);
+    _ZdlPv_nid_postfix(badNode);
+
+    std::array<WebRtcNetwork*, 2> vec{};
+    manager->networksBegin = vec.data() + 1;
+    manager->networksEnd = vec.data();
+    manager->networksCapacity = vec.data() + 2;
+    events.clear();
+    RequireThrows<std::invalid_argument>([&] { destroy(manager); });
+    manager->networksBegin = vec.data();
+    manager->networksEnd = vec.data() + 2;
+    manager->networksCapacity = vec.data() + 1;
+    RequireThrows<std::invalid_argument>([&] { destroy(manager); });
+    manager->networksBegin = nullptr;
+    manager->networksEnd = vec.data() + 1;
+    manager->networksCapacity = nullptr;
+    RequireThrows<std::invalid_argument>([&] { destroy(manager); });
+    manager->networksEnd = nullptr;
+    Require(events.empty());
+
+    ProtectedPage badNetPage;
+    badNetPage.Inaccessible();
+    auto* validIpv4 = MakeTestNetwork(manager, WebRtcAfInet, "ok");
+    manager->ipv4AnyAddressNetwork = validIpv4;
+    manager->ipv6AnyAddressNetwork = static_cast<WebRtcNetwork*>(badNetPage.Address());
+    events.clear();
+    RequireThrows<std::invalid_argument>([&] { destroy(manager); });
+    Require(events.empty() && manager->ipv4AnyAddressNetwork == validIpv4);
+    manager->ipv6AnyAddressNetwork = nullptr;
+    destroy(manager);
+    Require(!manager->ipv4AnyAddressNetwork);
+}
+
+void TestCompleteDestructorDuplicateAllocations() {
+    static ManagerStorage storage;
+    auto* manager = Construct(storage);
+    const auto destroy = Slot<ManagerFunction>(manager->defaultLocalAddressProviderVTable, 0);
+    auto* end = reinterpret_cast<TestNetworkMapNode*>(&manager->networksMap[1]);
+
+    auto* left = MakeTestMapNode(end, true, "shared-long-interface-key", nullptr);
+    auto* right = MakeTestMapNode(left, false, "other-long-interface-key", nullptr);
+    const WebRtcGuestString originalRightKey = right->key;
+    left->right = right;
+    right->key = left->key;
+    manager->networksMap[0] = left;
+    manager->networksMap[1] = left;
+    manager->networksMap[2] = reinterpret_cast<void*>(static_cast<std::uintptr_t>(2));
+    events.clear();
+    RequireThrows<std::invalid_argument>([&] { destroy(manager); });
+    Require(events.empty() && manager->networksMap[1] == left);
+    right->key = originalRightKey;
+    destroy(manager);
+    Require(!manager->networksMap[1]);
+
+    manager = Construct(storage);
+    end = reinterpret_cast<TestNetworkMapNode*>(&manager->networksMap[1]);
+    std::string largeText(5000, 'l');
+    auto* largeLeft = MakeTestMapNode(end, true, largeText.c_str(), nullptr);
+    auto* largeRight = MakeTestMapNode(largeLeft, false, "temp", nullptr);
+    const WebRtcGuestString savedLargeRightKey = largeRight->key;
+    std::vector<unsigned char> backing(GuestStringStorage::LargeAllocation + 192, 0);
+    const auto alignedBase = (reinterpret_cast<std::uintptr_t>(backing.data()) + sizeof(void*) + 63) & ~static_cast<std::uintptr_t>(63);
+    auto* firstLarge = reinterpret_cast<char*>(alignedBase);
+    auto* secondLarge = reinterpret_cast<char*>(alignedBase + 32);
+    reinterpret_cast<void**>(firstLarge)[-1] = backing.data();
+    reinterpret_cast<void**>(secondLarge)[-1] = backing.data();
+    largeLeft->right = largeRight;
+    largeRight->key = largeLeft->key;
+    const WebRtcGuestString savedLargeLeftKey = largeLeft->key;
+    largeLeft->key.pointer = firstLarge;
+    largeLeft->key.size = 1;
+    largeLeft->key.capacity = GuestStringStorage::LargeAllocation - 1;
+    largeRight->key.pointer = secondLarge;
+    largeRight->key.size = 1;
+    largeRight->key.capacity = GuestStringStorage::LargeAllocation - 1;
+    manager->networksMap[0] = largeLeft;
+    manager->networksMap[1] = largeLeft;
+    manager->networksMap[2] = reinterpret_cast<void*>(static_cast<std::uintptr_t>(2));
+    events.clear();
+    RequireThrows<std::invalid_argument>([&] { destroy(manager); });
+    Require(events.empty() && manager->networksMap[1] == largeLeft);
+    largeLeft->key = savedLargeLeftKey;
+    largeRight->key = savedLargeRightKey;
+    destroy(manager);
+    Require(!manager->networksMap[1]);
+
+    manager = Construct(storage);
+    end = reinterpret_cast<TestNetworkMapNode*>(&manager->networksMap[1]);
+    auto* net = MakeTestNetwork(manager, WebRtcAfInet, "shared-net-key-value-12345");
+    auto* node = MakeTestMapNode(end, true, "alias-temp", net);
+    const WebRtcGuestString savedNodeKey = node->key;
+    node->key = net->key;
+    manager->networksMap[0] = node;
+    manager->networksMap[1] = node;
+    manager->networksMap[2] = reinterpret_cast<void*>(static_cast<std::uintptr_t>(1));
+    events.clear();
+    RequireThrows<std::invalid_argument>([&] { destroy(manager); });
+    Require(events.empty() && manager->networksMap[1] == node);
+    node->key = savedNodeKey;
+    destroy(manager);
+    Require(!manager->networksMap[1]);
+
+    manager = Construct(storage);
+    end = reinterpret_cast<TestNetworkMapNode*>(&manager->networksMap[1]);
+    auto* vecBuffer = static_cast<WebRtcNetwork**>(GuestStringStorage::Allocate(4 * sizeof(WebRtcNetwork*)));
+    std::memset(vecBuffer, 0, 4 * sizeof(WebRtcNetwork*));
+    auto* vecNode = MakeTestMapNode(end, true, "vec-alias-temp", nullptr);
+    const WebRtcGuestString savedVecNodeKey = vecNode->key;
+    vecNode->key.pointer = reinterpret_cast<char*>(vecBuffer);
+    vecNode->key.size = 1;
+    vecNode->key.capacity = 4 * sizeof(WebRtcNetwork*) - 1;
+    manager->networksMap[0] = vecNode;
+    manager->networksMap[1] = vecNode;
+    manager->networksMap[2] = reinterpret_cast<void*>(static_cast<std::uintptr_t>(1));
+    manager->networksBegin = vecBuffer;
+    manager->networksEnd = vecBuffer;
+    manager->networksCapacity = vecBuffer + 4;
+    events.clear();
+    RequireThrows<std::invalid_argument>([&] { destroy(manager); });
+    Require(events.empty() && manager->networksMap[1] == vecNode && manager->networksBegin == vecBuffer);
+    vecNode->key = savedVecNodeKey;
+    destroy(manager);
+    Require(!manager->networksMap[1] && !manager->networksBegin);
+}
+
+void TestCompleteDestructorNetworkPreflight() {
+    static ManagerStorage storage;
+    auto* manager = Construct(storage);
+    const auto destroy = Slot<ManagerFunction>(manager->defaultLocalAddressProviderVTable, 0);
+    const void* const originalPrimary = manager->defaultLocalAddressProviderVTable;
+    const void* const originalSecondary = manager->mdnsResponderProviderVTable;
+    auto* ipv6 = MakeTestNetwork(manager, WebRtcAfInet6, "v6");
+    auto* ipv4 = MakeTestNetwork(manager, WebRtcAfInet, "v4");
+    const std::uint64_t originalCapacity = ipv4->name.capacity;
+    ipv4->name.capacity = 5;
+    manager->ipv6AnyAddressNetwork = ipv6;
+    manager->ipv4AnyAddressNetwork = ipv4;
+    events.clear();
+    RequireThrows<std::invalid_argument>([&] { destroy(manager); });
+    Require(events.empty());
+    Require(manager->defaultLocalAddressProviderVTable == originalPrimary);
+    Require(manager->mdnsResponderProviderVTable == originalSecondary);
+    Require(manager->ipv6AnyAddressNetwork == ipv6 && manager->ipv4AnyAddressNetwork == ipv4);
+
+    ipv4->name.capacity = originalCapacity;
+    ipv6->signalTypeChanged.connectedSlotCount = 1;
+    events.clear();
+    RequireThrows<std::invalid_argument>([&] { destroy(manager); });
+    Require(events.empty());
+    Require(manager->ipv6AnyAddressNetwork == ipv6 && manager->ipv4AnyAddressNetwork == ipv4);
+
+    ipv6->signalTypeChanged.connectedSlotCount = 0;
+    destroy(manager);
+    Require(!manager->ipv6AnyAddressNetwork && !manager->ipv4AnyAddressNetwork);
+}
+
+void TestCompleteDestructorDetachBeforeFree() {
+    const auto hasDestructiveEvent = [] {
+        return std::any_of(events.begin(), events.end(), [](const Event& event) {
+            return event.kind == EventKind::Free || event.kind == EventKind::Disconnect;
+        });
+    };
+    const std::array<std::size_t, 4> targets{
+        offsetof(WebRtcNetworkManagerBase, networksMap),
+        offsetof(WebRtcNetworkManagerBase, networksBegin),
+        offsetof(WebRtcNetworkManagerBase, ipv6AnyAddressNetwork),
+        offsetof(WebRtcNetworkManagerBase, ipv4AnyAddressNetwork),
+    };
+    for (const std::size_t targetOffset : targets) {
+        static ManagerStorage storage;
+        auto* manager = Construct(storage);
+        const auto destroy = Slot<ManagerFunction>(manager->defaultLocalAddressProviderVTable, 0);
+        auto* end = reinterpret_cast<TestNetworkMapNode*>(&manager->networksMap[1]);
+        auto* net = MakeTestNetwork(manager, WebRtcAfInet, "net");
+        auto* node = MakeTestMapNode(end, true, "wlan-long-detach-key", net);
+        manager->networksMap[0] = node;
+        manager->networksMap[1] = node;
+        manager->networksMap[2] = reinterpret_cast<void*>(static_cast<std::uintptr_t>(1));
+        auto* vec = static_cast<WebRtcNetwork**>(GuestStringStorage::Allocate(sizeof(WebRtcNetwork*)));
+        vec[0] = net;
+        manager->networksBegin = vec;
+        manager->networksEnd = vec + 1;
+        manager->networksCapacity = vec + 1;
+        auto* ipv6 = MakeTestNetwork(manager, WebRtcAfInet6, "v6");
+        auto* ipv4 = MakeTestNetwork(manager, WebRtcAfInet, "v4");
+        manager->ipv6AnyAddressNetwork = ipv6;
+        manager->ipv4AnyAddressNetwork = ipv4;
+
+        events.clear();
+        throwingHostWrite = reinterpret_cast<std::uintptr_t>(manager) + targetOffset;
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(ThrowingHostWrite);
+        RequireThrows<HostWriteFailure>([&] { destroy(manager); });
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+        throwingHostWrite = 0;
+        Require(!hasDestructiveEvent());
+
+        if (manager->networksMap[1] == nullptr) {
+            _ZN3rtc7NetworkD1Ev_nid_postfix(net);
+            _ZdlPv_nid_postfix(net);
+            GuestStringStorage::Deallocate(node->key.pointer, static_cast<std::size_t>(node->key.capacity) + 1);
+            _ZdlPv_nid_postfix(node);
+        }
+        if (manager->networksBegin == nullptr)
+            GuestStringStorage::Deallocate(vec, sizeof(WebRtcNetwork*));
+        if (manager->ipv6AnyAddressNetwork == nullptr) {
+            _ZN3rtc7NetworkD1Ev_nid_postfix(ipv6);
+            _ZdlPv_nid_postfix(ipv6);
+        }
+        if (manager->ipv4AnyAddressNetwork == nullptr) {
+            _ZN3rtc7NetworkD1Ev_nid_postfix(ipv4);
+            _ZdlPv_nid_postfix(ipv4);
+        }
+        destroy(manager);
+        Require(!manager->networksMap[1] && !manager->networksBegin &&
+                !manager->ipv6AnyAddressNetwork && !manager->ipv4AnyAddressNetwork);
+    }
+}
+
 void TestInvalidObjects() {
     RequireThrows<std::invalid_argument>([] { _ZN3rtc18NetworkManagerBaseC2Ev_nid_postfix(nullptr); });
 }
@@ -868,6 +1318,13 @@ int main() {
         TestGetAnyAddressNetworksAllocationFailure();
         TestGetAnyAddressNetworksThrowingCache();
         TestGetAnyAddressNetworksUnpublished();
+        TestCompleteDestructorEmpty();
+        TestCompleteDestructorFull();
+        TestCompleteDestructorNullAndLargeMapEntry();
+        TestCompleteDestructorInvalid();
+        TestCompleteDestructorDuplicateAllocations();
+        TestCompleteDestructorNetworkPreflight();
+        TestCompleteDestructorDetachBeforeFree();
         TestInvalidObjects();
     } catch (const std::exception& error) {
         std::fprintf(stderr, "libwebrtc NetworkManagerBase exception: %s\n", error.what());
