@@ -1,5 +1,7 @@
 #include "prx/libSceIme/include/ModalDialog.hpp"
 #include "prx/libSceVideoOut/include/DialogInput.hpp"
+#include "prx/libScePad/include/InputMapping.hpp"
+#include "prx/libScePad/include/KeyboardMouse.hpp"
 #include "SDL.h"
 #include "SDL_events.h"
 #include "SDL_keyboard.h"
@@ -8,6 +10,8 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <sstream>
+#include <stdexcept>
 #undef main
 
 namespace {
@@ -73,9 +77,49 @@ void Open() {
     Require(ModalDialogOpen_nid_postfix(request), "the dialog did not open");
 }
 
+void TestToggleBorderlessPadChord() {
+    Pad::InputConfiguration configuration{{Pad::InputMapping.begin(), Pad::InputMapping.end()}, {}};
+    std::istringstream stream("ToggleBorderless = PAD:L1+R1\n");
+    Pad::ApplyInputMapping(configuration, stream, "test");
+    const std::uint32_t expectedChord = static_cast<std::uint32_t>(Pad::PadButton::L1) | static_cast<std::uint32_t>(Pad::PadButton::R1);
+    bool found = false;
+    for (const auto& binding : configuration.bindings) {
+        if (binding.control == Pad::InputControl::ToggleBorderless) {
+            Require(!found && binding.padButtons == expectedChord && binding.key == SDL_SCANCODE_UNKNOWN && binding.mouseButton == Pad::MouseButton::None,
+                "ToggleBorderless did not map exclusively to PAD:L1+R1");
+            found = true;
+        }
+    }
+    Require(found, "ToggleBorderless PAD chord binding missing");
+
+    Pad::KeyboardMouse keyboardMouse(configuration);
+    const std::uint32_t l1 = static_cast<std::uint32_t>(Pad::PadButton::L1);
+    Require(!keyboardMouse.PadChordRequests(l1).toggleBorderless, "partial PAD chord triggered ToggleBorderless");
+    Require(keyboardMouse.PadChordRequests(expectedChord).toggleBorderless, "PAD:L1+R1 chord did not trigger ToggleBorderless");
+    Require(!keyboardMouse.PadChordRequests(expectedChord).toggleBorderless, "held PAD:L1+R1 chord re-triggered ToggleBorderless");
+    Require(!keyboardMouse.PadChordRequests(0).toggleBorderless, "releasing PAD:L1+R1 chord triggered ToggleBorderless");
+    Require(keyboardMouse.PadChordRequests(expectedChord).toggleBorderless, "re-pressing PAD:L1+R1 chord did not trigger ToggleBorderless");
+
+    const auto expectThrow = [](const char* text, const char* reason) {
+        Pad::InputConfiguration bad{};
+        std::istringstream badStream(text);
+        bool threw = false;
+        try {
+            Pad::ApplyInputMapping(bad, badStream, "test");
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        Require(threw, reason);
+    };
+    expectThrow("ToggleBorderless = MOUSE:LEFT\n", "ToggleBorderless accepted a MOUSE binding");
+    expectThrow("Cross = PAD:L1+R1\n", "Cross accepted a PAD chord binding");
+}
+
 }
 
 int main() {
+    TestToggleBorderlessPadChord();
+
     DialogInput input;
     ModalDialogSetPresenter_nid_postfix(true);
 
