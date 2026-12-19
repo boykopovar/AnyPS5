@@ -309,9 +309,6 @@ APS5_EXPORT("Kd9s4dhbip8", UI_get_string_type_nid_no_patch);
 __asm__(APS5_ASM_FUNCTION("ERR_error_string_nid_no_patch") "jmp *__imp_ERR_error_string_nid_postfix(%rip)\n");
 APS5_EXPORT("KjA4JEfO6zA", ERR_error_string_nid_no_patch);
 
-__asm__(APS5_ASM_FUNCTION("EVP_PKEY_type_nid_no_patch") "jmp *__imp_EVP_PKEY_type_nid_postfix(%rip)\n");
-APS5_EXPORT("Ky8m3qWEwjE", EVP_PKEY_type_nid_no_patch);
-
 __asm__(APS5_ASM_FUNCTION("UI_destroy_method_nid_no_patch") "jmp *__imp_UI_destroy_method_nid_postfix(%rip)\n");
 APS5_EXPORT("L6H3T7sBP5U", UI_destroy_method_nid_no_patch);
 
