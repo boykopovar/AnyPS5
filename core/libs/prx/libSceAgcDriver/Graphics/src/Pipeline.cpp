@@ -1088,8 +1088,10 @@ Pipeline::Pipeline(const Context& context, const State& state, const VertexInput
                 if (shader.fullSubgroups) {
                     Require(context.meshFullSubgroups, "a spanned wave64 mesh shader needs computeFullSubgroups on the mesh stage");
                     stages[i].flags |= VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT;
-                    if (shader.hostSubgroupSize == 0u) stages[i].flags |= VK_PIPELINE_SHADER_STAGE_CREATE_ALLOW_VARYING_SUBGROUP_SIZE_BIT;
-                    else if (context.meshWave32 && shader.hostSubgroupSize == 32u) stages[i].pNext = &meshSubgroup;
+                    const std::uint32_t spannedThreads = state.stages.mesh.has_value() ? ((std::max(state.stages.mesh->threadsPerGroup, 1u) + 63u) / 64u) * 64u : 0u;
+                    const bool allowVarying = context.maxSubgroupSize != 0u && spannedThreads != 0u && (spannedThreads % context.maxSubgroupSize) == 0u;
+                    if (shader.hostSubgroupSize == 0u && allowVarying) stages[i].flags |= VK_PIPELINE_SHADER_STAGE_CREATE_ALLOW_VARYING_SUBGROUP_SIZE_BIT;
+                    else if (context.meshWave32 && (shader.hostSubgroupSize == 32u || (shader.hostSubgroupSize == 0u && context.subgroup.subgroupSize != 32u))) stages[i].pNext = &meshSubgroup;
                 } else if (context.meshWave32 && shader.hostSubgroupSize == 32u) {
                     stages[i].pNext = &meshSubgroup;
                 }

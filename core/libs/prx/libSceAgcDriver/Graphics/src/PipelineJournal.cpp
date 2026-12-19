@@ -1488,7 +1488,7 @@ private:
         std::vector<CompiledShader> shaders;
         for (std::size_t index = 0; index < modules.size(); ++index) {
             auto result = readModule(modules[index]->first, modules[index]->second);
-            if (result == nullptr || !servesHeap(*result)) {
+            if (result == nullptr || !servesHeap(*result) || (entry.graphics.stages[index].stage == ShaderRecompiler::ShaderStage::Mesh && result->fullSubgroups && !context.meshSpannedWaves)) {
                 counters.rejected.fetch_add(1, std::memory_order_relaxed);
                 return;
             }

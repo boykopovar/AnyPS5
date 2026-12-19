@@ -5838,6 +5838,8 @@ Graphics::Context VulkanDevice::buildContext() const {
     context.conservativeRasterization = state->conservativeRasterization;
     context.meshWave32 = state->meshWave32;
     context.meshFullSubgroups = state->meshFullSubgroups;
+    context.meshSpannedWaves = state->meshSpannedWaves;
+    context.maxSubgroupSize = state->maxComputeSubgroupSize;
     context.pixelWave32 = state->pixelWave32;
     context.provokingVertexLast = state->provokingVertexLast;
     context.graphicsPipelineLibrary = state->graphicsPipelineLibrary;

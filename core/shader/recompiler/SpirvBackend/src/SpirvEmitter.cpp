@@ -102,8 +102,8 @@ std::uint32_t SplitWaveCount(const SpirvEmitterState& state, const ShaderWorkgro
 // barrier. Host invocations need one; it can be issued wherever the guest wave's control flow is
 // uniform across the barrier's scope: the host subgroup when it holds exactly one guest wave, or the
 // workgroup when the workgroup is a single wave.
-std::uint32_t WaveLdsScope(const IrProgram& program, const ShaderWorkgroupInputInfo* workgroup, std::uint32_t laneCount) {
-    if (program.Resources().stage != IrShaderStage::Compute || workgroup == nullptr) return 0;
+std::uint32_t WaveLdsScope(const IrProgram& program, const ShaderWorkgroupInputInfo* workgroup, std::uint32_t laneCount, bool spannedWave) {
+    if (workgroup == nullptr || (program.Resources().stage != IrShaderStage::Compute && !(program.Resources().stage == IrShaderStage::Mesh && spannedWave))) return 0;
     bool writes = false;
     for (const auto* block : program.BlockOrder()) {
         for (const auto* instruction : block->Instructions()) {
@@ -112,6 +112,7 @@ std::uint32_t WaveLdsScope(const IrProgram& program, const ShaderWorkgroupInputI
         }
     }
     if (!writes) return 0;
+    if (program.Resources().stage == IrShaderStage::Mesh) return spv::ScopeWorkgroup;
     const auto threads = std::max(workgroup->threadsNum[0], 1u) * std::max(workgroup->threadsNum[1], 1u) * std::max(workgroup->threadsNum[2], 1u);
     // A single-wave workgroup gets workgroup-scope barriers: on NVIDIA a subgroup-scope
     // OpControlBarrier did not make one lane's LDS writes visible to the others (Bink's decode
@@ -412,7 +413,7 @@ std::vector<std::uint32_t> SpirvEmitter::Emit(const IrProgram& program, const Sh
         const bool oneSubgroup = state.laneCount == 2u || state.spannedWave || (program.WaveSize() == workgroup->hostSubgroupSize && workgroup->hostSubgroupSize <= 32u);
         state.tableIndexNonUniform = threads > program.WaveSize() || !oneSubgroup;
     }
-    state.waveLdsScope = WaveLdsScope(program, workgroup, state.laneCount);
+    state.waveLdsScope = WaveLdsScope(program, workgroup, state.laneCount, state.spannedWave);
     if (const char* guard = std::getenv("APS5_LOOP_GUARD")) state.loopGuardLimit = static_cast<std::uint32_t>(std::strtoul(guard, nullptr, 0));
     // Stopped invocations would leave the wave LDS barriers incomplete.
     state.bdaStopsInvocations = state.waveLdsScope == 0 && !state.narrowReadFirstLaneExchange && BdaInvocationsMayStop(program) && program.Resources().stage != IrShaderStage::Mesh;

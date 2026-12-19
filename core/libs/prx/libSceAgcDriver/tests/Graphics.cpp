@@ -16746,6 +16746,28 @@ void pipelineJournalTests(bool longPath = false, bool extended = false) {
             Require(cancelled->Done() && after.replayFailed == 0 && after.replayRejected == 0 && after.replayedGraphics + after.replayPresent <= before.replayedGraphics + before.replayPresent + 1, "a cancelled replay did not stop cleanly");
         }
         {
+            auto meshModule = module(6);
+            meshModule.fullSubgroups = true;
+            meshModule.hostSubgroupSize = 32u;
+            const std::array<CompiledShader, 2> meshShaders{{{Stage::Mesh, &meshModule, 0}, {Stage::Fragment, &fragment, PipelinePushSlotBytes}}};
+            auto meshState = state;
+            meshState.stages.tessellation.reset();
+            meshState.stages.mesh = ShaderRecompiler::MeshConfiguration{4u, 1u, 3u, 3u, 1u, 64u, 0u, 0u, 4u};
+            const auto meshRecipe = MakeGraphicsPipelineRecipe(meshState, input, layouts.View(), meshShaders, VK_IMAGE_LAYOUT_GENERAL);
+            RecordGraphicsPipeline(meshRecipe, meshShaders);
+            FlushPipelineJournal();
+            auto disabledContext = context;
+            disabledContext.meshShader = true;
+            disabledContext.meshWave32 = true;
+            disabledContext.meshFullSubgroups = true;
+            disabledContext.meshSpannedWaves = false;
+            auto rejected = StartPipelineJournalReplay(disabledContext, fingerprint, hooks);
+            Require(rejected != nullptr, "the spanned mesh rejection replay did not start");
+            rejected->Wait();
+            const auto rejectedTotals = PipelineJournalTotals();
+            Require(rejectedTotals.replayRejected == 1 && rejectedTotals.replayFailed == 0, "the journal did not reject a spanned mesh shader when meshSpannedWaves is false");
+        }
+        {
             std::vector<std::byte> currentJournal;
             Require(ShaderRecompiler::ReadWholeFile(journalFile, currentJournal), "cannot read the current journal for version rejection");
             for (const std::uint32_t previousFormat : {14u, 13u, 12u, 10u, 2u}) {

@@ -84,6 +84,7 @@ struct ModuleStats {
     std::array<std::uint32_t, 3> localSize{};
     std::uint32_t exchangeLength = 0;
     std::uint32_t ballotLength = 0;
+    std::uint32_t workgroupBarriers = 0;
     bool allInterfaceVarsListed = true;
     std::string missingVar;
 };
@@ -143,6 +144,10 @@ ModuleStats InspectModule(std::span<const std::uint32_t> words) {
                     if (found->second == "wave_ballot") stats.ballotLength = len->second;
                 }
             }
+        } else if (op == spv::OpControlBarrier && wc >= 4u) {
+            if (const auto scope = u32Constants.find(inst[1]); scope != u32Constants.end() && scope->second == spv::ScopeWorkgroup) {
+                ++stats.workgroupBarriers;
+            }
         } else if (op == spv::OpFunction) {
             inFunction = true;
         } else if (op == spv::OpFunctionEnd) {
@@ -167,6 +172,45 @@ ModuleStats InspectModule(std::span<const std::uint32_t> words) {
         }
     }
     return stats;
+}
+
+std::vector<std::uint32_t> BuildMeshLdsShader(bool divergent) {
+    std::vector<std::uint32_t> code;
+    const auto emit = [&](std::initializer_list<std::uint32_t> words) {
+        code.insert(code.end(), words.begin(), words.end());
+    };
+    emit({
+        0xf40c0204u, 0xfa000000u,
+        Vop2(0x1bu, 1u, 0x80u + 63u, 2u),
+        Vop2(0x1au, 3u, 0x80u + 2u, 1u),
+        Vop2(0x1du, 4u, 0x80u + 32u, 1u),
+        Vop2(0x1au, 4u, 0x80u + 2u, 4u),
+    });
+    if (divergent) {
+        emit({
+            0x7d860480u + 32u,
+            Sop1(0x24u, 16u, 106u),
+            0xbf880004u,
+        });
+    }
+    emit({
+        0xd8340000u, 0x00000103u,
+        0xd8d80000u, 0x05000004u,
+    });
+    if (divergent) {
+        emit({
+            Sop1(0x04u, 126u, 16u),
+        });
+    }
+    emit({
+        0xbf8cc07fu,
+        0xe0702000u, 0x80020502u,
+        0xbf900009u,
+        0xf8000941u, 0x00000000u,
+        0xf80008cfu, 0x00000000u,
+        0xbf810000u,
+    });
+    return code;
 }
 
 ShaderRecompiler::RecompileRequest MakeRequest(std::span<const std::uint32_t> code, std::uint32_t threads, std::uint32_t maxInvocations, std::uint32_t maxSharedBytes, std::uint32_t ldsDwords, bool meshSpanned, bool anySubgroup) {
@@ -253,6 +297,24 @@ int main() {
             require(anySize.fullSubgroups && anySize.hostSubgroupSize == 0u, "spannedAnySubgroup mesh did not set hostSubgroupSize=0");
             require(stats.localSize == std::array<std::uint32_t, 3>{threads, 1u, 1u}, "spannedAnySubgroup LocalSize mismatch");
             require(stats.allInterfaceVarsListed, "spannedAnySubgroup missing interface variable: " + stats.missingVar);
+        }
+
+        {
+            const auto ldsUniform = BuildMeshLdsShader(false);
+            const auto ldsDivergent = BuildMeshLdsShader(true);
+            for (const std::uint32_t waves : {1u, 2u}) {
+                const std::uint32_t threads = waves * 64u;
+                const auto spanned = ShaderRecompiler::Recompile(MakeRequest(ldsUniform, threads, 128u, 32768u, 128u, true, false));
+                const auto stats = InspectModule(spanned.spirv.Words());
+                require(spanned.fullSubgroups && stats.localSize == std::array<std::uint32_t, 3>{threads, 1u, 1u}, "uniform LDS mesh did not stay spanned");
+                require(stats.workgroupBarriers > 0u, "uniform LDS spanned mesh emitted no workgroup barrier");
+                require(stats.allInterfaceVarsListed, "uniform LDS spanned mesh missing interface variable: " + stats.missingVar);
+                if (waves > 1u) {
+                    const auto fallback = ShaderRecompiler::Recompile(MakeRequest(ldsDivergent, threads, 128u, 32768u, 128u, true, false));
+                    const auto fallbackStats = InspectModule(fallback.spirv.Words());
+                    require(!fallback.fullSubgroups && fallbackStats.localSize == std::array<std::uint32_t, 3>{threads / 2u, 1u, 1u}, "divergent LDS mesh did not fall back to two-lane");
+                }
+            }
         }
 
         {
