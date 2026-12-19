@@ -2199,8 +2199,8 @@ int InitialReuse(AgcDriver::VulkanDevice& device) {
 
 int ReusedPublication(AgcDriver::VulkanDevice& device, std::string_view cause, std::string_view route) {
     using namespace AgcDriver::Graphics;
-    const bool automatic = route != "explicit";
-    Require(route == "explicit" || route == "cpu" || route == "display" || route == "display_texels", "unknown publication read route");
+    const bool automatic = route != "explicit" && route != "gpu";
+    Require(route == "explicit" || route == "gpu" || route == "cpu" || route == "display" || route == "display_texels", "unknown publication read route");
     Require(cause == "live" || cause == "claimed" || cause == "written" || cause == "same_cpu" || cause == "same_driver" || cause == "same_gpu" || cause == "adjacent_driver", "unknown publication reuse case");
     const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(device);
     if (!InitialCountSupported(context, VK_FORMAT_R16G16B16A16_SFLOAT, Samples)) return VulkanTestSkipped;
@@ -2249,6 +2249,26 @@ int ReusedPublication(AgcDriver::VulkanDevice& device, std::string_view cause, s
             const auto footprint = std::span(expected).first(AgcDriver::DisplayBufferSize(display));
             const auto expectedImage = route == "display" ? AgcDriver::DecodeDisplayBuffer(display, footprint) : AgcDriver::DisplayBufferTexels(display, footprint);
             Require(image == expectedImage, "the display read observed stale bytes of a native color owner");
+        }
+    } else if (route == "gpu") {
+        const auto guardText = [&] {
+            try {
+                RequireNoMultisampleTarget(block.Address(), 64u, "GPU read reuse validation");
+            } catch (const std::exception& error) {
+                return std::string(error.what());
+            }
+            return std::string();
+        };
+        const auto guardBefore = guardText();
+        {
+            std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+            PublishMultisampleColorUnderGpuRead_nid_no_patch(block.Address(), 64u);
+        }
+        if (cause != "live") {
+            Require(std::equal(before.begin(), before.end(), begin), "a GPU read publication changed the bytes of a changed owner");
+            Require(guardText() == guardBefore, "a GPU read publication dropped a changed owner without its samples");
+            std::printf("native color publication reuse: %.*s, GPU read, changed owner %s\n", static_cast<int>(cause.size()), cause.data(), guardBefore.empty() ? "already retired by the guest write" : "kept and refused");
+            return 0;
         }
     } else PublishMultisampleTargetColor_nid_no_patch(context, color);
     Require(std::equal(expected.begin(), expected.end(), begin), "publication overwrote reused guest data or lost live native samples");
@@ -2344,7 +2364,11 @@ void Publication(AgcDriver::VulkanDevice& device, bool automatic = false) {
                     else if (profile == 1u) AgcDriver::GuestMemory::ReadCommitted(block.Address(), read);
                     else AgcDriver::GuestMemory::ReadCommittedUnsynced(block.Address(), read);
                 } else {
-                    PublishMultisampleTargetColor_nid_no_patch(context, color);
+                    if (profile == 2u) {
+                        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+                        PublishMultisampleColorUnderGpuRead_nid_no_patch(block.Address() + colorBytes / 2u, 64u);
+                        Require(std::equal(expected.begin(), expected.end(), reinterpret_cast<const std::byte*>(block.data)), "a GPU read did not publish the native samples before the read");
+                    } else PublishMultisampleTargetColor_nid_no_patch(context, color);
                     AgcDriver::GuestMemory::Read(block.Address(), read);
                 }
                 RequireNoMultisampleTarget(block.Address(), colorBytes, "after explicit publication");

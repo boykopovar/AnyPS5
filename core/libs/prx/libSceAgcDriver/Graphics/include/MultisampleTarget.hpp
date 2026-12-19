@@ -112,6 +112,7 @@ std::vector<std::byte> ReadMultisampleTargetSamples_nid_no_patch(const Context& 
 MultisampleColorSnapshot ReadMultisampleTargetColorSnapshot_nid_no_patch(const Context& context, const ColorTarget& target);
 void PublishMultisampleTargetColor_nid_no_patch(const Context& context, const ColorTarget& target);
 void SynchronizeMultisampleTargetRead_nid_no_patch(std::uint64_t address, std::size_t bytes);
+void PublishMultisampleColorUnderGpuRead_nid_no_patch(std::uint64_t address, std::size_t bytes);
 VkImageView MultisampleTargetView(const Context& context, const ColorTarget& target, VkImage* image = nullptr);
 VkImageView MultisampleTargetView(const Context& context, const ColorTarget& target, std::shared_ptr<void>& owner, VkImage* image = nullptr);
 bool RepeatMultisampleTargetView(const Context& context, const ColorTarget& target, const std::shared_ptr<void>& owner, VkImage image, VkImageView view);
