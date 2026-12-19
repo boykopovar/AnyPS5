@@ -21719,6 +21719,46 @@ void dataRunAccessTests(const Device& device, Recorder& recorder) {
     std::cout << "data run accesses checked\n";
 }
 
+void ownDispatchDataTests(const Device& device, Recorder& recorder) {
+    auto context = device.GetContext();
+    std::unique_lock gpu(GpuMutex());
+    DescriptorCache cache(context);
+    context.descriptorCache = &cache;
+    const auto build = [](std::vector<std::uint32_t> words) {
+        ShaderRecompiler::RecompileResult program;
+        ShaderRecompiler::DescriptorBinding binding;
+        binding.kind = ShaderRecompiler::DescriptorKind::StorageBuffer;
+        binding.role = ShaderRecompiler::DescriptorRole::FlattenedSrt;
+        binding.descriptorSet = 0;
+        binding.binding = 0;
+        binding.count = 1;
+        binding.guestDescriptor = std::move(words);
+        program.bindings.push_back(binding);
+        return program;
+    };
+    const auto first = build({1, 2, 3, 4});
+    const auto second = build({5, 6, 7, 8});
+    const auto longer = build({5, 6, 7, 8, 9});
+    ShaderResources resources(context, CompiledShader{ShaderRecompiler::ShaderStage::Compute, &first, 0});
+    const auto hash = resources.DataWordsHash();
+    auto own = resources.PrepareOwnData(recorder, CompiledShader{ShaderRecompiler::ShaderStage::Compute, &second, 0});
+    auto other = resources.PrepareOwnData(recorder, CompiledShader{ShaderRecompiler::ShaderStage::Compute, &first, 0});
+    Require(own != nullptr && other != nullptr && own->allocation.set != VK_NULL_HANDLE && other->allocation.set != VK_NULL_HANDLE, "a cached build gave a dispatch no data of its own");
+    Require(own->allocation.set != other->allocation.set, "two dispatches of one cached build share a descriptor set");
+    const auto holds = [](const ShaderResources::DrawBindings& bindings, std::array<std::uint32_t, 4> words) {
+        return bindings.snapshots.size() == 1 && bindings.snapshots[0].bytes == sizeof(words) && std::memcmp(bindings.snapshots[0].Bytes().data(), words.data(), sizeof(words)) == 0;
+    };
+    Require(holds(*own, {5, 6, 7, 8}) && holds(*other, {1, 2, 3, 4}), "a dispatch's own data does not hold its words");
+    Require(resources.DataWordsHash() == hash, "a dispatch's own data changed the words of the cached build");
+    Require(resources.PrepareOwnData(recorder, CompiledShader{ShaderRecompiler::ShaderStage::Compute, &longer, 0}) == nullptr, "a dispatch whose data has another size took the cached build's layout");
+    own.reset();
+    other.reset();
+    recorder.Submit();
+    recorder.Sync();
+    recorder.FlushDeferredReleases();
+    std::cout << "own dispatch data checked\n";
+}
+
 int main(int argc, char** argv) {
     _ZSt13set_terminatePFvvE_nid_postfix([] {
         std::fflush(nullptr);
@@ -22605,6 +22645,7 @@ int main(int argc, char** argv) {
         dataWordPositionsTests();
         dataRefreshTests(device, recorder);
         dataRunAccessTests(device, recorder);
+        ownDispatchDataTests(device, recorder);
         imageMemoTests(device, recorder);
         minLodTests(device, recorder);
         uploadScratchReuseTests(device, recorder);

@@ -538,6 +538,10 @@ public:
         return false;
     }
     void RunAccesses(std::vector<std::array<std::uint64_t, 3>>& out) const;
+    bool HasStagedRegions() const {
+        for (const auto& region : regions) if (region.direct == nullptr && (region.gpuCopy || region.mirror != nullptr)) return true;
+        return false;
+    }
     bool HasHostGpuCopies() const {
         for (const auto& region : regions) if (region.gpuCopy && !region.deviceLocal) return true;
         return false;
