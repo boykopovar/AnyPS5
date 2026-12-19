@@ -33,7 +33,7 @@ void RequireChecks(int handle, bool open) {
 
 }
 
-int main() {
+static int GuestMain(int, char**) {
     VideoOutTestEnvironment environment;
     for (const int unknown : {-1, 0, 0x7fffffff}) {
         Require(sceVideoOutGetFlipStatusNative(unknown, nullptr) == InvalidAddress, "GetFlipStatusNative did not refuse a null status before opening any port");
@@ -59,3 +59,5 @@ int main() {
     LibcRunShutdown_nid_postfix();
     return 0;
 }
+
+int main(int argc, char** argv) { return RunAsGuest(argc, argv, GuestMain); }
