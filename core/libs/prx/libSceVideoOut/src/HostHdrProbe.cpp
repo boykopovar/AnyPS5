@@ -54,6 +54,7 @@ void HostHdrProbe::Release() noexcept {
 #endif
     factory = nullptr;
     monitor = nullptr;
+    published = false;
 }
 
 void HostHdrProbe::Poll(SDL_Window* window) {
@@ -68,7 +69,7 @@ void HostHdrProbe::Poll(SDL_Window* window) {
     }
     const HMONITOR current = MonitorFromWindow(info.info.win.window, MONITOR_DEFAULTTONEAREST);
     auto* dxgiFactory = static_cast<IDXGIFactory1*>(factory);
-    if (published && current == monitor && (dxgiFactory == nullptr || dxgiFactory->IsCurrent())) return;
+    if (published && current == monitor && (dxgiFactory != nullptr && dxgiFactory->IsCurrent())) return;
     releaseCom(dxgiFactory);
     factory = nullptr;
     monitor = current;
