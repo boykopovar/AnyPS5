@@ -731,26 +731,23 @@ void RunGuestSamplerResourceTests() {
 
     Fields preclamped = base;
     preclamped.mipFilter = 1;
-    preclamped.minLodRaw = 0x180;
-    preclamped.maxLodRaw = 0x280;
-    preclamped.pointPreclamp = true;
-    const auto clampedFirst = DecodeSamplerResource(pack(preclamped));
-    Require(clampedFirst.mipmapMode == VK_SAMPLER_MIPMAP_MODE_NEAREST && nearlyEqual(clampedFirst.minLod, 1.0f) && nearlyEqual(clampedFirst.maxLod, 2.0f), "MIP_POINT_PRECLAMP did not truncate the LOD range [1.5, 2.5] to [1, 2]");
     preclamped.minLodRaw = 0x99;
     preclamped.maxLodRaw = 0x1b3;
-    const auto lowMin = DecodeSamplerResource(pack(preclamped));
-    Require(nearlyEqual(lowMin.minLod, 0.0f) && nearlyEqual(lowMin.maxLod, 1.0f), "MIP_POINT_PRECLAMP did not truncate the LOD range [0.6, 1.7] to [0, 1], so a clamped LOD would round to level 1 or 2 where the hardware adds 0.5 before clamping and selects level 0 or 1");
-    preclamped.pointPreclamp = false;
-    const auto unclamped = DecodeSamplerResource(pack(preclamped));
-    Require(nearlyEqual(unclamped.minLod, 0x99 / 256.0f) && nearlyEqual(unclamped.maxLod, 0x1b3 / 256.0f), "a point mip filter without MIP_POINT_PRECLAMP changed its LOD range");
     preclamped.pointPreclamp = true;
     preclamped.xyMagFilter = preclamped.xyMinFilter == 0u ? 1u : 0u;
-    rejectFields(preclamped, "point preclamping with a minimum LOD between 0 and 1");
-    preclamped.minLodRaw = 0x100;
-    const auto oneMin = DecodeSamplerResource(pack(preclamped));
-    Require(nearlyEqual(oneMin.minLod, 1.0f) && nearlyEqual(oneMin.maxLod, 1.0f), "MIP_POINT_PRECLAMP refused or changed a minimum LOD of 1 with different magnification and minification filters");
-    preclamped.mipFilter = 3;
-    rejectFields(preclamped, "point preclamping with the anisotropy-adjusted point mip filter");
+    for (const auto mipFilter : {1u, 3u}) {
+        preclamped.mipFilter = mipFilter;
+        const auto clamped = DecodeSamplerResource(pack(preclamped));
+        preclamped.pointPreclamp = false;
+        const auto unclamped = DecodeSamplerResource(pack(preclamped));
+        preclamped.pointPreclamp = true;
+        Require(clamped.mipmapMode == unclamped.mipmapMode && clamped.minFilter == unclamped.minFilter && clamped.magFilter == unclamped.magFilter && nearlyEqual(clamped.minLod, 0x99 / 256.0f) && nearlyEqual(clamped.maxLod, 0x1b3 / 256.0f) && clamped.minLod == unclamped.minLod && clamped.maxLod == unclamped.maxLod, "MIP_POINT_PRECLAMP changed the sampler, where gfx1036 reads the same level with the bit set or clear");
+    }
+    preclamped.mipFilter = 1;
+    preclamped.minLodRaw = 0;
+    preclamped.maxLodRaw = 0x71;
+    const auto lowMax = DecodeSamplerResource(pack(preclamped));
+    Require(nearlyEqual(lowMax.minLod, 0.0f) && nearlyEqual(lowMax.maxLod, 0x71 / 256.0f), "MIP_POINT_PRECLAMP truncated a maximum LOD between 0 and 1, which makes the host magnify at every LOD");
 
     Fields badAnisoRatio = base;
     badAnisoRatio.xyMinFilter = 3;
