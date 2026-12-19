@@ -1,6 +1,7 @@
 #include "ProcessParametersFixture.hpp"
 #include "SceTypes.hpp"
 #include "prx/libSceConvertKeycode/include/Api.hpp"
+#include "prx/libSceUserService/UserService.hpp"
 
 #include <array>
 #include <cerrno>
@@ -145,6 +146,7 @@ int main() {
     Require(ProcessParametersFixture::Install(process.data(), process.size()));
     constexpr std::uint32_t sdkVersion = 0x09000000u;
     std::memcpy(process.data() + 16, &sdkVersion, sizeof(sdkVersion));
+    Require(sceUserServiceInitialize(nullptr) == USER_SERVICE_OK);
 
     GuardSpan span;
     const KeyboardData validKey = MakeValidKeyboardData();
