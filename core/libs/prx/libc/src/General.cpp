@@ -466,9 +466,57 @@ void RejectNonDirectory(const std::filesystem::path& host) {
     if (std::filesystem::exists(status) && !std::filesystem::is_directory(status))
         throw std::filesystem::filesystem_error("Guest path with a trailing slash is not a directory", host, std::make_error_code(std::errc::not_a_directory));
 }
+static std::optional<std::filesystem::path> HostRelative(const std::filesystem::path& host, const std::filesystem::path& root) {
+    auto hostPart = host.begin();
+    for (auto rootPart = root.begin(); rootPart != root.end(); ++rootPart) {
+        if (rootPart->empty()) continue;
+        if (hostPart == host.end()) return std::nullopt;
+#ifdef _WIN32
+        const auto& left = hostPart->native();
+        const auto& right = rootPart->native();
+        if (CompareStringOrdinal(left.c_str(), static_cast<int>(left.size()), right.c_str(), static_cast<int>(right.size()), TRUE) != CSTR_EQUAL) return std::nullopt;
+#else
+        if (*hostPart != *rootPart) return std::nullopt;
+#endif
+        ++hostPart;
+    }
+    std::filesystem::path relative;
+    for (; hostPart != host.end(); ++hostPart) relative /= *hostPart;
+    return relative;
+}
+static std::optional<std::string> GuestPathOfHost(WorkingDirectory& state, const std::filesystem::path& host) {
+    auto& aliases = Aliases();
+    std::lock_guard lock(aliases.mutex);
+    std::optional<std::string> guest;
+    std::size_t longest = 0;
+    for (const auto& [prefix, root] : aliases.entries) {
+        const std::filesystem::path aliasRoot(root);
+        const auto relative = HostRelative(host, aliasRoot);
+        if (!relative) continue;
+        if (guest && aliasRoot.native().size() <= longest) continue;
+        longest = aliasRoot.native().size();
+        guest = relative->empty() ? prefix : prefix + "/" + relative->generic_string();
+    }
+    if (guest) return guest;
+    const auto relative = HostRelative(host, state.root);
+    if (!relative) return std::nullopt;
+    return relative->empty() ? std::string() : relative->generic_string();
+}
 std::vector<std::string> WithTrailingSeparator(std::vector<std::string> names, bool trailing) {
     if (trailing && !names.empty()) names.emplace_back();
     return names;
+}
+std::optional<std::vector<std::string>> SymlinkParent(WorkingDirectory& state, const std::vector<std::string>& names) {
+    const auto host = HostPath(state, names);
+    std::error_code error;
+    if (!std::filesystem::is_symlink(host, error)) return std::nullopt;
+    const auto physical = std::filesystem::weakly_canonical(host, error);
+    if (error) return std::nullopt;
+    const auto guest = GuestPathOfHost(state, physical.parent_path());
+    if (!guest) return std::nullopt;
+    std::vector<std::string> parent;
+    for (const auto& part : SplitNames(*guest)) if (!part.empty()) parent.push_back(part);
+    return parent;
 }
 std::filesystem::path Resolve(WorkingDirectory& state, const char* path, ModuleLookup module = ModuleLookup::None, bool archived = false) {
     std::string text(path);
@@ -501,8 +549,15 @@ std::filesystem::path Resolve(WorkingDirectory& state, const char* path, ModuleL
         if (name.empty() && i + 1 != parts.size()) continue;
         if (!name.empty()) endsWithDot = name == ".";
         if (name == ".." && !names.empty()) {
-            if (!(archived && AppArchiveHasDirectory_nid_no_patch(HostPath(state, names)))) RequireHostDirectory(state, WithTrailingSeparator(names, trailing));
-            names.pop_back();
+            bool resolvedParent = false;
+            if (!(archived && AppArchiveHasDirectory_nid_no_patch(HostPath(state, names)))) {
+                RequireHostDirectory(state, WithTrailingSeparator(names, trailing));
+                if (const auto physicalParent = SymlinkParent(state, names)) {
+                    names = *physicalParent;
+                    resolvedParent = true;
+                }
+            }
+            if (!resolvedParent) names.pop_back();
         }
         trailing = name.empty() || name == "." || name == "..";
         if (!trailing) names.push_back(name);
@@ -1011,42 +1066,6 @@ extern "C" void BlockPathAlias_nid_no_patch(const char* guestPrefix) {
     aliases.blocked.push_back(prefix);
 }
 
-static std::optional<std::filesystem::path> HostRelative(const std::filesystem::path& host, const std::filesystem::path& root) {
-    auto hostPart = host.begin();
-    for (auto rootPart = root.begin(); rootPart != root.end(); ++rootPart, ++hostPart) {
-        if (hostPart == host.end()) return std::nullopt;
-#ifdef _WIN32
-        const auto& left = hostPart->native();
-        const auto& right = rootPart->native();
-        if (CompareStringOrdinal(left.c_str(), static_cast<int>(left.size()), right.c_str(), static_cast<int>(right.size()), TRUE) != CSTR_EQUAL) return std::nullopt;
-#else
-        if (*hostPart != *rootPart) return std::nullopt;
-#endif
-    }
-    std::filesystem::path relative;
-    for (; hostPart != host.end(); ++hostPart) relative /= *hostPart;
-    return relative;
-}
-
-static std::optional<std::string> GuestPathOfHost(WorkingDirectory& state, const std::filesystem::path& host) {
-    auto& aliases = Aliases();
-    std::lock_guard lock(aliases.mutex);
-    std::optional<std::string> guest;
-    std::size_t longest = 0;
-    for (const auto& [prefix, root] : aliases.entries) {
-        const std::filesystem::path aliasRoot(root);
-        const auto relative = HostRelative(host, aliasRoot);
-        if (!relative) continue;
-        if (guest && aliasRoot.native().size() <= longest) continue;
-        longest = aliasRoot.native().size();
-        guest = relative->empty() ? prefix : prefix + "/" + relative->generic_string();
-    }
-    if (guest) return guest;
-    const auto relative = HostRelative(host, state.root);
-    if (!relative) return std::nullopt;
-    return relative->empty() ? std::string() : relative->generic_string();
-}
-
 static std::filesystem::path ResolveLocked(const char* path, ModuleLookup module, bool archived) {
     if (!path) { APS5_INVALID_ARG_EX; }
     if (archived) AppArchiveReady_nid_no_patch();
@@ -1067,7 +1086,7 @@ extern "C" int ResolvePathInDirectory_nid_no_patch(const std::filesystem::path& 
         auto& state = Directories();
         std::lock_guard lock(state.mutex);
         if (path[0] == '/') {
-            resolved = Resolve(state, path, ModuleLookup::None, false);
+            resolved = Resolve(state, path, ModuleLookup::None, true);
             return 0;
         }
         const auto guestDirectory = GuestPathOfHost(state, directory);
@@ -1076,7 +1095,7 @@ extern "C" int ResolvePathInDirectory_nid_no_patch(const std::filesystem::path& 
             return 0;
         }
         const std::string guest = "/" + *guestDirectory + "/" + path;
-        resolved = Resolve(state, guest.c_str(), ModuleLookup::None, false);
+        resolved = Resolve(state, guest.c_str(), ModuleLookup::None, true);
         return 0;
     } catch (const std::filesystem::filesystem_error& error) {
         if (error.code() == std::errc::illegal_byte_sequence) return 2;
