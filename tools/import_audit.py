@@ -740,9 +740,12 @@ def linux_reachable_hosts(elf, names, loaded=()):
         inherited = inherited or rpath
         search = inherited if runpath is None else runpath
         for dependency, explicit in edges:
-            if (explicit or search) and dependency not in reachable:
-                reachable.add(dependency)
-                pending.append((dependency, inherited))
+            if dependency in reachable:
+                continue
+            if not explicit and not search:
+                return set(loaded)
+            reachable.add(dependency)
+            pending.append((dependency, inherited))
     return reachable
 
 

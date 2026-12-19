@@ -1386,6 +1386,22 @@ class ImportAuditTests(unittest.TestCase):
                 self.assertEqual(record["providers"], ["leaf.prx" if found else "Game.prx"])
                 self.assertEqual(record["symbol_mismatch"], not found)
 
+    def test_linux_guest_literal_requires_the_host_to_load_its_dependencies(self):
+        work = self.work
+        registry = work.root / "game.registry.json"
+        write_registry(registry, [("shared", "Game.prx")])
+        (work.modules / "Game.prx").write_bytes(exporting("other"))
+        (work.libs / "leaf.prx").write_bytes(build_sectionless_elf([], extra_dynamic=[(14, 1)], extra_strings=["leaf.prx"]))
+        (work.libs / "first.prx").write_bytes(build_sectionless_elf([], ["$ORIGIN/leaf.prx"]))
+        (work.libs / "mid.prx").write_bytes(build_sectionless_elf([], ["leaf.prx"]))
+        for dependency, order, code in (("leaf.prx", ["root"], 1), ("$ORIGIN/mid.prx", ["root"], 1),
+                                        ("$ORIGIN/leaf.prx", ["root"], 0), ("leaf.prx", ["first", "root"], 0),
+                                        ("leaf.prx", ["root", "first"], 1), ("$ORIGIN/leaf.prx", ["mid", "root"], 1)):
+            with self.subTest(dependency=dependency, order=order):
+                (work.root / "game.needed.json").write_text(json.dumps([name + ".prx" for name in order]))
+                (work.libs / "root.prx").write_bytes(build_sectionless_elf([("shared", 1, GLOBAL_FUNCTION)], [dependency]))
+                self.assertEqual(work.run(registry)[0], code)
+
     def test_linux_guest_literal_inherits_rpath_but_not_runpath(self):
         work = self.work
         registry = work.root / "game.registry.json"
