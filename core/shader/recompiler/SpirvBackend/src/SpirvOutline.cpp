@@ -246,9 +246,9 @@ bool SpirvOutline::End(std::uint32_t resultType, std::uint32_t result) {
     order.clear();
     for (const auto index : idWords) {
         const auto id = words[index];
-        if (defined.Contains(id) || id == label || canonical.Contains(id)) continue;
+        if (defined.Contains(id) || id == label || !canonical.Emplace(id, 0x80000000u | numbered)) continue;
+        ++numbered;
         order.push_back(id);
-        number(id);
     }
     parameterTypes.clear();
     for (const auto id : order) {
@@ -266,7 +266,7 @@ bool SpirvOutline::End(std::uint32_t resultType, std::uint32_t result) {
     for (const auto index : idWords) key[keyStart + index] = number(words[index]);
     for (const auto id : results) state.module.AppendDecorationKey(id, key);
     key.push_back(result != 0u ? number(result) : 0u);
-    auto& region = state.outlinedRegions.try_emplace(std::move(key)).first->second;
+    auto& region = state.outlinedRegions.try_emplace(key).first->second;
     if (region.function != 0u) {
         state.module.RemoveDecorationsAndNames(results);
     } else {
