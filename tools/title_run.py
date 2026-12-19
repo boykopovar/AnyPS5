@@ -560,7 +560,10 @@ def display(value):
 def label(entry):
     if "name" in entry:
         return f"{entry['library']}/{entry['name']}" if entry.get("library") else entry["name"]
-    return f"{entry.get('opcode') or 'unnamed'} ({entry.get('encoding') or 'unknown encoding'}, opcode value {entry.get('opcodeValue')})"
+    modifiers = entry.get("modifiers")
+    suffix = f", modifiers {json.dumps(modifiers)}" if modifiers is not None else ""
+    return (f"{entry.get('opcode') or 'unnamed'} ({entry.get('encoding') or 'unknown encoding'}, "
+            f"opcode value {entry.get('opcodeValue')}{suffix})")
 
 
 def names(entries):
