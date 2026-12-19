@@ -436,7 +436,7 @@ std::filesystem::path HostPath(WorkingDirectory& state, const std::vector<std::s
     if (!FitsHostPath(Child(state.root, JoinNames(names)))) return ResolveHostPath({}, names, module);
     return ResolveHostPath(state.root, names, module).make_preferred();
 }
-void RequireHostDirectory(WorkingDirectory& state, const std::vector<std::string>& names) {
+void RequireHostDirectory(WorkingDirectory& state, const std::vector<std::string>& names, bool archived) {
     const auto host = HostPath(state, names);
     std::error_code error;
 #ifdef _WIN32
@@ -451,6 +451,10 @@ void RequireHostDirectory(WorkingDirectory& state, const std::vector<std::string
 #endif
     if (std::filesystem::is_directory(status)) return;
     if (!error) error = std::make_error_code(std::filesystem::exists(status) ? std::errc::not_a_directory : std::errc::no_such_file_or_directory);
+    if (archived && error == std::errc::no_such_file_or_directory) {
+        if (AppArchiveHasDirectory_nid_no_patch(host) && AppArchiveOnly_nid_no_patch(host)) return;
+        if (AppArchiveHasFilePrefix_nid_no_patch(host)) error = std::make_error_code(std::errc::not_a_directory);
+    }
 #ifdef _WIN32
     if (error == std::errc::no_such_file_or_directory) {
         for (auto prefix = host.parent_path(); prefix.has_relative_path(); prefix = prefix.parent_path()) {
@@ -507,13 +511,13 @@ std::filesystem::path Resolve(WorkingDirectory& state, const char* path, ModuleL
         if (name.empty() && i + 1 != parts.size()) continue;
         if (!name.empty()) endsWithDot = name == ".";
         if (name == ".." && !names.empty()) {
-            if (!(archived && AppArchiveHasDirectory_nid_no_patch(HostPath(state, names)))) RequireHostDirectory(state, WithTrailingSeparator(names, trailing));
+            RequireHostDirectory(state, WithTrailingSeparator(names, trailing), archived);
             names.pop_back();
         }
         trailing = name.empty() || name == "." || name == "..";
         if (!trailing) names.push_back(name);
     }
-    if (endsWithDot && !names.empty() && !(archived && AppArchiveHasDirectory_nid_no_patch(HostPath(state, names)))) RequireHostDirectory(state, names);
+    if (endsWithDot && !names.empty()) RequireHostDirectory(state, names, archived);
     const bool directory = trailing && !names.empty();
     auto resolved = HostPath(state, WithTrailingSeparator(std::move(names), trailing), module);
     if (directory) RejectNonDirectory(resolved);
