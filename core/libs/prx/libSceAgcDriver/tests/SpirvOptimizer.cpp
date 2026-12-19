@@ -1034,7 +1034,66 @@ void testSpecializedPrivateCompositeTableLoad() {
 
 }
 
-int main() {
+void testNoneDuplicateBallotModule() {
+    const auto module = assemble(ballotModuleSource(R"(%first = OpGroupNonUniformBallot %uvec4 %subgroup %predicate
+%different = OpGroupNonUniformBallot %uvec4 %subgroup %other
+%second = OpGroupNonUniformBallot %uvec4 %subgroup %predicate
+%third = OpGroupNonUniformBallot %uvec4 %subgroup %predicate
+%sum = OpIAdd %uvec4 %second %third
+OpStore %slot1 %first
+OpStore %slot2 %different
+OpStore %slot3 %sum
+)"));
+    const char* mode = std::getenv("APS5_SPIRV_OPT");
+    check(mode != nullptr && std::string(mode) == "none", "duplicate ballot regression requires APS5_SPIRV_OPT=none");
+    std::size_t descriptorBindings = 0;
+    for (std::size_t offset = 5; offset < module.size(); offset += module[offset] >> spv::WordCountShift) {
+        if ((module[offset] & spv::OpCodeMask) == spv::OpDecorate && module[offset + 2] == spv::DecorationBinding) ++descriptorBindings;
+    }
+    check(descriptorBindings == 1, "duplicate ballot fixture does not retain its descriptor");
+    std::array<std::uint32_t, 4> ballotResults{};
+    std::uint32_t ballotType = 0;
+    std::size_t ballotIndex = 0;
+    for (std::size_t offset = 5; offset < module.size(); offset += module[offset] >> spv::WordCountShift) {
+        if ((module[offset] & spv::OpCodeMask) == spv::OpGroupNonUniformBallot) {
+            ballotType = module[offset + 1];
+            if (ballotIndex < ballotResults.size()) ballotResults[ballotIndex] = module[offset + 2];
+            ++ballotIndex;
+        }
+    }
+    check(ballotIndex == ballotResults.size(), "duplicate ballot fixture does not contain four ballots");
+    if (ballotIndex != ballotResults.size()) return;
+    try {
+        const auto output = ShaderRecompiler::ValidateAndOptimizeSpirv(module, Vulkan11, Spirv13, false);
+        spvtools::SpirvTools tools(SPV_ENV_VULKAN_1_1);
+        check(tools.Validate(output), "collapsed duplicate-ballot module is invalid");
+        check(output.size() == module.size() - 2, "duplicate ballots did not become one-word copies");
+        check(opcodeCount(output, spv::OpGroupNonUniformBallot) == 2 && opcodeCount(output, spv::OpCopyObject) == 2, "duplicate ballots were not collapsed");
+        check(opcodeCount(output, spv::OpStore) == opcodeCount(module, spv::OpStore), "ballot collapse changed observable stores");
+        check(capabilities(output) == capabilities(module), "ballot collapse changed module capabilities");
+        check(output[0] == module[0] && output[1] == module[1] && output[3] == module[3] && output[4] == module[4], "ballot collapse changed the module header");
+        std::vector<std::uint32_t> copies;
+        for (std::size_t offset = 5; offset < output.size(); offset += output[offset] >> spv::WordCountShift) {
+            const auto opcode = output[offset] & spv::OpCodeMask;
+            if (opcode != spv::OpCopyObject) continue;
+            check(output[offset + 1] == ballotType, "ballot replacement has the wrong result type");
+            copies.push_back(output[offset + 2]);
+            check(output[offset + 3] == ballotResults[0], "a repeated ballot does not copy the first ballot result");
+        }
+        check(copies == std::vector<std::uint32_t>{ballotResults[2], ballotResults[3]}, "ballot replacements do not preserve consumer result ids");
+        check(ShaderRecompiler::ValidateAndOptimizeSpirv(output, Vulkan11, Spirv13, false) == output, "ballot collapse is not stable");
+    } catch (const std::exception& error) {
+        check(false, std::string("duplicate-ballot module: ") + error.what());
+    }
+}
+
+int main(int argc, char** argv) {
+    if (argc == 2 && std::string(argv[1]) == "--none-duplicate-ballots") {
+        testNoneDuplicateBallotModule();
+        if (failures != 0) return 1;
+        std::puts("SPIR-V duplicate-ballot regression passed");
+        return 0;
+    }
     const char* mode = std::getenv("APS5_SPIRV_OPT");
     const bool optimizationEnabled = mode == nullptr || std::string(mode) != "none";
     testNarrowConversions(optimizationEnabled);
