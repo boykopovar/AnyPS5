@@ -318,6 +318,18 @@ int APS5_VABI FT_Load_GlyphForward_nid_no_patch(FreeType::GuestFaceRec* face, st
 }
 APS5_EXPORT("M156RuYoUbU", FT_Load_GlyphForward_nid_no_patch);
 
+int APS5_VABI FT_OpenType_ValidateForward_nid_no_patch(FreeType::GuestFaceRec* face, std::uint32_t validationFlags, const std::uint8_t** baseTable,
+                                                     const std::uint8_t** gdefTable, const std::uint8_t** gposTable, const std::uint8_t** gsubTable,
+                                                     const std::uint8_t** jstfTable) {
+    return FT_OpenType_Validate_nid_postfix(face, validationFlags, baseTable, gdefTable, gposTable, gsubTable, jstfTable);
+}
+APS5_EXPORT("g8eLxL9VAhU", FT_OpenType_ValidateForward_nid_no_patch);
+
+void APS5_VABI FT_OpenType_FreeForward_nid_no_patch(FreeType::GuestFaceRec* face, const std::uint8_t* table) {
+    FT_OpenType_Free_nid_postfix(face, table);
+}
+APS5_EXPORT("C-PpdS5zris", FT_OpenType_FreeForward_nid_no_patch);
+
 int APS5_VABI FT_Open_FaceForward_nid_no_patch(FreeType::GuestLibrary* library, const FreeType::GuestOpenArgs* args, std::int64_t faceIndex, FreeType::GuestFaceRec** face) {
     return FT_Open_Face_nid_postfix(library, args, faceIndex, face);
 }
@@ -537,6 +549,17 @@ int APS5_VABI FT_Stroker_CubicToForward_nid_no_patch(void* stroker, const FreeTy
     return FT_Stroker_CubicTo_nid_postfix(stroker, control1, control2, to);
 }
 APS5_EXPORT("6+yXRlVrjbc", FT_Stroker_CubicToForward_nid_no_patch);
+
+int APS5_VABI FT_TrueTypeGX_ValidateForward_nid_no_patch(FreeType::GuestFaceRec* face, std::uint32_t validationFlags, const std::uint8_t** tables,
+                                                       std::uint32_t tableLength) {
+    return FT_TrueTypeGX_Validate_nid_postfix(face, validationFlags, tables, tableLength);
+}
+APS5_EXPORT("4+SScYDT5Pg", FT_TrueTypeGX_ValidateForward_nid_no_patch);
+
+void APS5_VABI FT_TrueTypeGX_FreeForward_nid_no_patch(FreeType::GuestFaceRec* face, const std::uint8_t* table) {
+    FT_TrueTypeGX_Free_nid_postfix(face, table);
+}
+APS5_EXPORT("4xG87W9dTSg", FT_TrueTypeGX_FreeForward_nid_no_patch);
 
 }
 

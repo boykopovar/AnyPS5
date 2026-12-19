@@ -707,6 +707,22 @@ class CliTests(BundleFixture, unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertTrue(err)
 
+    def test_comparison_errors_name_the_failing_bundle(self):
+        for side in ("baseline", "candidate"):
+            for kind in ("json", "schema"):
+                with self.subTest(side=side, kind=kind):
+                    baseline, candidate = self.paired_bundles()
+                    broken = baseline if side == "baseline" else candidate
+                    if kind == "json":
+                        (broken / "manifest.json").write_text("{not json", encoding="utf-8")
+                    else:
+                        self.change(broken, lambda value: value.update(phase="prepared"))
+                    code, out, err = self.cli(baseline, candidate)
+                    self.assertEqual(code, 2)
+                    self.assertEqual(out, "")
+                    self.assertIn(str(broken), err)
+                    self.assertNotIn("Traceback", err)
+
     def test_expected_heads_are_an_optional_pair(self):
         baseline, candidate = self.paired_bundles()
         out, err = io.StringIO(), io.StringIO()

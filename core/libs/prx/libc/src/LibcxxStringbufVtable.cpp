@@ -2,6 +2,7 @@
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/GuestLocale.hpp"
 #include "prx/libc/include/GuestPtr.hpp"
+#include "exception/TypeInfoVtable.hpp"
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -12,8 +13,8 @@
 #include <stdexcept>
 
 extern "C" {
-extern const void* const _ZTVN10__cxxabiv117__class_type_infoE_nid_postfix[];
-extern const void* const _ZTVN10__cxxabiv120__si_class_type_infoE_nid_postfix[];
+extern LibcException::TypeInfoVtable _ZTVN10__cxxabiv117__class_type_infoE_nid_postfix;
+extern LibcException::TypeInfoVtable _ZTVN10__cxxabiv120__si_class_type_infoE_nid_postfix;
 }
 
 namespace {
@@ -63,12 +64,12 @@ static_assert(offsetof(Stringbuf, mode) == 0x60);
 static_assert(sizeof(Stringbuf) == 0x68);
 
 struct ClassTypeRecord {
-    const void* const* vtable;
+    const void* vtable;
     const char* name;
 };
 
 struct SiTypeRecord {
-    const void* const* vtable;
+    const void* vtable;
     const char* name;
     const void* base;
 };
@@ -76,12 +77,12 @@ struct SiTypeRecord {
 static_assert(sizeof(SiTypeRecord) == sizeof(LibcException::TypeRecord));
 
 constinit const ClassTypeRecord StreambufTypeInfo {
-    _ZTVN10__cxxabiv117__class_type_infoE_nid_postfix + 2,
+    &_ZTVN10__cxxabiv117__class_type_infoE_nid_postfix.destroy,
     "NSt3__115basic_streambufIcNS_11char_traitsIcEEEE",
 };
 
 constinit const SiTypeRecord StringbufTypeInfo {
-    _ZTVN10__cxxabiv120__si_class_type_infoE_nid_postfix + 2,
+    &_ZTVN10__cxxabiv120__si_class_type_infoE_nid_postfix.destroy,
     "NSt3__115basic_stringbufIcNS_11char_traitsIcEENS_9allocatorIcEEEE",
     &StreambufTypeInfo,
 };
@@ -437,7 +438,7 @@ std::int64_t APS5_VABI StringbufXsputn(void* self, const char* source, std::int6
 
 extern "C" {
 
-constinit const GuestLocale::StringbufVtable _ZTVNSt3__115basic_stringbufIcNS_11char_traitsIcEENS_9allocatorIcEEEE_nid_postfix {
+extern constinit const GuestLocale::StringbufVtable _ZTVNSt3__115basic_stringbufIcNS_11char_traitsIcEENS_9allocatorIcEEEE_nid_postfix {
     0,
     &StringbufTypeInfo,
     {

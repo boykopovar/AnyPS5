@@ -712,6 +712,47 @@ class ImportAuditTests(unittest.TestCase):
         record = json.loads(result.read_text())["imports"][0]
         self.assertEqual((record["class"], record["providers"], record["unsearched_providers"], record["symbol_mismatch"]), ("implemented", ["libc.prx"], [], False))
 
+    def test_windows_host_libc_lookup_requires_a_dependency(self):
+        work = self.work
+        registry, report = work.root / "game.registry.json", work.root / "audit.json"
+        owner, libc = "host.prx", "LibC.prx"
+        (work.libs / owner).write_bytes(build_pe_with_imports(["libc.prx"]))
+        (work.libs / libc).write_bytes(build_pe(sorted(["optional", "shared", nid_names.compute_nid("hashed")])))
+        write_registry(registry, [("optional", owner, True), ("shared", owner), ("hashed", owner)])
+        import_audit.needed_registry_path(registry).write_text(json.dumps([owner]))
+        code, out, err = work.run(registry, "--json", str(report))
+        self.assertEqual((code, err), (1, ""))
+        data = json.loads(report.read_text())
+        self.assertEqual(data["stops"][0]["nid"], "shared")
+        self.assertEqual(data["unsearched_providers"], {libc: 3})
+        for row in data["imports"]:
+            self.assertEqual((row["class"], row["providers"], row["unsearched_providers"]), ("absent", [], [libc]))
+        self.assertIn("  LibC.prx: 3 imports", out)
+
+    def test_windows_host_libc_lookup_distinguishes_direct_imports_from_fallbacks(self):
+        owner, libc, mixed = "host.prx", "libc.prx", "LibC.prx"
+        libraries = {owner, libc, "libkernel.prx", "libSceLibcInternal.prx"}
+        cases = ((owner, [], [libc]), (owner, [owner, libc], [libc]), (owner, [owner, "libc.sprx"], [libc]),
+                 (owner, [owner, "libkernel.prx"], [libc]), (owner, [owner, "libSceLibcInternal.sprx"], [libc]),
+                 (owner, [owner, mixed], []), (mixed, [mixed], [libc]), ("", [owner, mixed], [libc]))
+        for library, needed, expected in cases:
+            with self.subTest(library=library, needed=needed):
+                rows, _ = import_audit.audit([("shared", library, False)], {"shared": [libc]}, {}, libraries, set(),
+                                             needed_libraries=needed, windows_libraries=libraries)
+                self.assertEqual(rows[0]["providers"], expected)
+
+    def test_windows_host_libc_lookup_pools_companions(self):
+        work = self.work
+        (work.libs / "host.prx").write_bytes(build_pe([]))
+        (work.libs / "libc.prx").write_bytes(build_pe(["shared"]))
+        game, module = work.root / "game.registry.json", work.root / "game.module.registry.json"
+        write_registry(game, [("shared", "host.prx")])
+        write_registry(module, [])
+        import_audit.needed_registry_path(game).write_text(json.dumps(["host.prx"]))
+        import_audit.needed_registry_path(module).write_text(json.dumps(["libc.prx"]))
+        self.assertEqual(work.run(game)[0], 1)
+        self.assertEqual(work.run(game, registries=[module])[0], 0)
+
     def test_named_nid_fallback_preserves_stub_and_library_classification(self):
         nid = nid_names.compute_nid(MESSAGE_NAME)
         imports = [(MESSAGE_NAME, "libSceOther.prx", False)]
@@ -1161,6 +1202,56 @@ class ImportAuditTests(unittest.TestCase):
             import_audit.ModuleNames({"libSceSynthetic.prx"}), {}, {other: ["libSceSynthetic.prx"]},
             needed_libraries=["libSceLibcInternal.prx", "libSceSynthetic.prx"])
         self.assertEqual(records[0]["class"], "absent")
+
+    def windows_libc_import(self, dependency, symbol, exports, *, library="libc.prx", host="libc.prx", guest=(), stub=None):
+        work = Workspace()
+        self.addCleanup(work.close)
+        registry, report = work.root / "game.registry.json", work.root / "audit.json"
+        write_registry(registry, [(symbol, library)])
+        import_audit.needed_registry_path(registry).write_text(json.dumps([dependency]), encoding="utf-8")
+        (work.modules / (library + ".guest.prx")).write_bytes(build_pe(guest))
+        (work.libs / Path(dependency).with_suffix(".prx")).write_bytes(build_pe([]))
+        (work.libs / host).write_bytes(build_pe(exports))
+        if stub:
+            write_source(work.source, "libc", STUB_SOURCE.format(name=stub))
+        code, _, err = work.run(registry, "--strict-stubs", "--json", str(report))
+        self.assertEqual(err, "")
+        data = json.loads(report.read_text(encoding="utf-8"))
+        record, = data["imports"]
+        return code, record, data["stops"][0]["nid"]
+
+    def test_windows_kernel_dependency_keeps_host_libc_after_bundled_libc(self):
+        nid = "AAAAAAAAAAA"
+        for dependency, host in (("libkernel.prx", "libc.prx"), ("libkernel_sys.sprx", "libc.prx"),
+                                 ("libkernel_web.suprx", "libc.prx"), ("libkernel.debug_prx", "LibC.prx")):
+            with self.subTest(dependency=dependency, host=host):
+                code, record, stop = self.windows_libc_import(dependency, nid, [nid], host=host)
+                self.assertEqual((code, record["class"], record["providers"], stop), (0, "implemented", [host], None))
+
+    def test_windows_bundled_libc_requires_a_matching_host_search(self):
+        nid = "AAAAAAAAAAA"
+        for dependency, library in (("libSceOther.prx", "libc.prx"), ("libkernel.prx", "LibC.prx"),
+                                    ("libSceLibcInternal.prx", "LibC.prx")):
+            with self.subTest(dependency=dependency, library=library):
+                code, record, stop = self.windows_libc_import(dependency, nid, [nid], library=library)
+                self.assertEqual((code, record["class"], record["providers"], stop), (1, "absent", [], nid))
+
+    def test_windows_bundled_libc_precedes_host_stub(self):
+        name = "sceSynthetic"
+        nid = nid_names.compute_nid(name)
+        for host in ("libc.prx", "LibC.prx"):
+            for guest, expected in (([], (1, "stub", [host], name)), ([nid], (0, "module", ["libc.prx.guest.prx"], None))):
+                with self.subTest(host=host, guest=guest):
+                    code, record, stop = self.windows_libc_import("libkernel.prx", nid, [nid], host=host, guest=guest, stub=name)
+                    self.assertEqual((code, record["class"], record["providers"], record["name"]), expected)
+                    self.assertIsNone(stop)
+
+    def test_windows_bundled_libc_host_nid_does_not_resolve_literal_name(self):
+        for dependency in ("libkernel.prx", "libSceLibcInternal.prx"):
+            with self.subTest(dependency=dependency):
+                code, record, stop = self.windows_libc_import(dependency, "strlen", [nid_names.compute_nid("strlen")])
+                self.assertEqual((code, record["class"], record["providers"], stop), (1, "implemented", ["libc.prx"], "strlen"))
+                self.assertTrue(record["symbol_mismatch"])
 
     def test_bundled_libc_internal_keeps_the_host_libc_out(self):
         nid, other = "AAAAAAAAAAA", "BBBBBBBBBBB"
