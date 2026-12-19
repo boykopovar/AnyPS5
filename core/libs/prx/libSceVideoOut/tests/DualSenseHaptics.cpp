@@ -132,6 +132,12 @@ void ReportsArePaced() {
     }
     const auto resumed = start + seconds(1);
     Require(DualSenseHaptics::NextReport(next, resumed) == resumed, "a report after a pause goes out at once, without a catch-up burst");
+    const auto maxTime = (steady_clock::time_point::max)();
+    const auto limit = maxTime - DualSenseHaptics::ReportInterval;
+    Require(DualSenseHaptics::NextReport(limit - nanoseconds(1), start) == maxTime - nanoseconds(1), "reports just below the overflow limit advance by one interval");
+    Require(DualSenseHaptics::NextReport(limit, start) == maxTime, "reports at the overflow limit saturate to max time");
+    Require(DualSenseHaptics::NextReport(maxTime - nanoseconds(1), start) == maxTime, "reports near max time saturate without signed overflow");
+    Require(DualSenseHaptics::NextReport(maxTime, start) == maxTime, "reports at max time saturate to max time");
 }
 
 std::uint32_t ComputeExpectedCrc32(std::span<const std::uint8_t> report) {
