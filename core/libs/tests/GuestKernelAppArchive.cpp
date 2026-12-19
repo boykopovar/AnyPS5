@@ -1319,6 +1319,15 @@ void ArchivedDirectoryDescriptorResolution() {
     char text[3]{};
     Check(sceKernelRead(parentRelative, text, sizeof(text)) == sizeof(text) && std::memcmp(text, "zar", 3) == 0);
     Check(sceKernelClose(parentRelative) == 0);
+    const int parent = OpenInDirectory_nid_no_patch(directory, "..", SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_DIRECTORY, 0);
+    Check(parent >= 0);
+    Check(StatInDirectory_nid_no_patch(directory, "..", &status, true) == 0 && (status.st_mode & TypeMask) == DirectoryType);
+    const int parentFile = OpenInDirectory_nid_no_patch(parent, "Data/Small.txt", SCE_KERNEL_O_RDONLY, 0);
+    Check(parentFile >= 0);
+    char parentText[3]{};
+    Check(sceKernelRead(parentFile, parentText, sizeof(parentText)) == sizeof(parentText) && std::memcmp(parentText, "zar", 3) == 0);
+    Check(sceKernelClose(parentFile) == 0);
+    Check(sceKernelClose(parent) == 0);
     Check(sceKernelClose(directory) == 0);
 }
 
