@@ -5578,10 +5578,24 @@ void StorageTexture::keepGuestNewer(const std::vector<bool>& layers, std::vector
         if (!guarded.empty() && guarded.back().second >= from) guarded.back().second = std::max(guarded.back().second, to);
         else guarded.emplace_back(from, to);
     };
-    for (std::uint32_t layer = 0; layer < trackedLayers; ++layer) {
-        if (!layers[layer] || gpuWrittenAt[layer] == 0) continue;
-        const bool held = !blockUnits && pendingSnapshotHeld[layer] && pendingSnapshot.size() == guestBytes;
-        GuestMemory::CollectWrittenBlocks(layerBegin(layer), static_cast<std::size_t>(layerBytes(layer)), gpuWrittenAt[layer], written, !held);
+    const auto heldAt = [&](std::uint32_t layer) {
+        return !blockUnits && pendingSnapshotHeld[layer] && pendingSnapshot.size() == guestBytes;
+    };
+    for (std::uint32_t layer = 0; layer < trackedLayers;) {
+        if (!layers[layer] || gpuWrittenAt[layer] == 0) {
+            ++layer;
+            continue;
+        }
+        const bool held = heldAt(layer);
+        const auto since = gpuWrittenAt[layer];
+        const auto spanBegin = layerBegin(layer);
+        auto spanEnd = spanBegin + layerBytes(layer);
+        auto last = layer + 1;
+        while (last < trackedLayers && layers[last] && gpuWrittenAt[last] == since && heldAt(last) == held && layerBegin(last) == spanEnd) {
+            spanEnd += layerBytes(last);
+            ++last;
+        }
+        GuestMemory::CollectWrittenBlocks(spanBegin, static_cast<std::size_t>(spanEnd - spanBegin), since, written, !held);
         for (const auto& [begin, end] : written) {
             if (!held) {
                 guard(begin, end);
@@ -5600,6 +5614,7 @@ void StorageTexture::keepGuestNewer(const std::vector<bool>& layers, std::vector
                 at = stop;
             }
         }
+        layer = last;
     }
     if (guarded.empty()) return;
     std::sort(guarded.begin(), guarded.end());
