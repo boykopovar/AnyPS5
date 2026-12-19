@@ -33,6 +33,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <thread>
 #include <vector>
@@ -71,6 +72,16 @@ void Require(bool value, int line) {
     }
 }
 #define Check(value) Require((value), __LINE__)
+
+template<typename TCall>
+bool Faults(TCall call) {
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        return std::string_view(error.what()).find("faults on") != std::string_view::npos;
+    }
+    return false;
+}
 
 template <typename TCall> bool NotImplemented(TCall call) {
     try {
@@ -494,7 +505,8 @@ void CheckArchiveStatfs() {
     LibcStatvfs volume{};
     Check(statvfs_nid_postfix("/app0/Data/Small.txt/child", &volume) == -1 && *__error_nid_postfix() == 20);
     Check(statvfs_nid_postfix("/app0/Data/Small.txt/", &volume) == -1 && *__error_nid_postfix() == 20);
-    Check(statvfs_nid_postfix("/app0/Data", reinterpret_cast<LibcStatvfs*>(0x10)) == -1 && *__error_nid_postfix() == 14);
+    Check(Faults([] { statvfs_nid_postfix("/app0/Data", reinterpret_cast<LibcStatvfs*>(0x10)); }));
+    Check(Faults([] { statvfs_nid_postfix("/app0/Data", nullptr); }));
     FileStream* const stream = fopen_nid_postfix("/app0/Data/Small.txt", "r");
     Check(stream != nullptr && _fstatfs_nid_postfix(fileno_nid_postfix(stream), &fs) == 0);
     checkVolume(fs, true);
