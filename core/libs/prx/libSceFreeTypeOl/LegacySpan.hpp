@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <limits>
+#include <type_traits>
 
 namespace LegacySpan {
 
@@ -11,21 +12,26 @@ constexpr bool Fits(std::int64_t value) {
            value <= static_cast<std::int64_t>(std::numeric_limits<Pos>::max());
 }
 
-template <typename Pos>
-constexpr bool Round(std::int64_t value, std::int64_t& rounded) {
+template <typename Pos, typename Wide>
+constexpr bool Round(std::int64_t value, Wide& rounded) {
+    static_assert(std::is_signed_v<Wide> && sizeof(Wide) == sizeof(std::int64_t));
     const std::int64_t maximum = static_cast<std::int64_t>(std::numeric_limits<Pos>::max());
     if (value > maximum - 32) return false;
-    rounded = (value + 32) & ~static_cast<std::int64_t>(63);
-    return Fits<Pos>(rounded);
+    const std::int64_t result = (value + 32) & ~static_cast<std::int64_t>(63);
+    rounded = static_cast<Wide>(result);
+    return Fits<Pos>(result);
 }
 
-template <typename Pos>
-constexpr bool FloorCeil(std::int64_t low, std::int64_t high, std::int64_t& roundedLow, std::int64_t& roundedHigh) {
+template <typename Pos, typename Wide>
+constexpr bool FloorCeil(std::int64_t low, std::int64_t high, Wide& roundedLow, Wide& roundedHigh) {
+    static_assert(std::is_signed_v<Wide> && sizeof(Wide) == sizeof(std::int64_t));
     const std::int64_t maximum = static_cast<std::int64_t>(std::numeric_limits<Pos>::max());
     if (high > maximum - 63) return false;
-    roundedLow = low & ~static_cast<std::int64_t>(63);
-    roundedHigh = (high + 63) & ~static_cast<std::int64_t>(63);
-    return Fits<Pos>(roundedLow) && Fits<Pos>(roundedHigh);
+    const std::int64_t lowResult = low & ~static_cast<std::int64_t>(63);
+    const std::int64_t highResult = (high + 63) & ~static_cast<std::int64_t>(63);
+    roundedLow = static_cast<Wide>(lowResult);
+    roundedHigh = static_cast<Wide>(highResult);
+    return Fits<Pos>(lowResult) && Fits<Pos>(highResult);
 }
 
 template <typename Pos>
