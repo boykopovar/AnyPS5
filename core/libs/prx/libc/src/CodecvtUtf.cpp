@@ -603,7 +603,7 @@ void APS5_VABI _ZNSt3__17codecvtIcc11__mbstate_tED2Ev_nid_postfix(GuestLocale::L
     _ZNSt3__16locale5facetD2Ev_nid_postfix(self);
 }
 
-const LibcException::MultipleTypeRecord<2> _ZTINSt3__17codecvtIcc11__mbstate_tEE_nid_postfix {
+extern const LibcException::MultipleTypeRecord<2> _ZTINSt3__17codecvtIcc11__mbstate_tEE_nid_postfix {
     TypeInfoVptr(_ZTVN10__cxxabiv121__vmi_class_type_infoE_nid_postfix), "NSt3__17codecvtIcc11__mbstate_tEE", 0, 2,
     {{&_ZTINSt3__16locale5facetE_nid_postfix, PublicBase}, {&LibcxxCodecvtBaseType, PublicBase}},
 };
