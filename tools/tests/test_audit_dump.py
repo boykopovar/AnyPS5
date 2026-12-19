@@ -324,8 +324,9 @@ class AuditDumpTests(unittest.TestCase):
         self.assertEqual(argv[:2], [str(output / "app.libc.prx.guest.prx.registry.json"), str(output / "app.registry.json")])
         self.assertEqual(argv[2:], ["--libs", "libs-a", "--libs", "libs-b", "--modules", str(work / "source" / "sce_module"), "--json", "report.json"])
 
-    def test_windows_audits_only_converted_module_directories(self):
+    def test_windows_pairs_converted_exports_with_their_source_modules(self):
         self.module("sce_module/skipped.prx")
+        self.module("Media/Plugins/skipped.prx")
         self.module("beside.prx")
         self.module("Media/Plugins/first.prx")
         self.module("Media/Plugins/second.prx")
@@ -346,8 +347,13 @@ class AuditDumpTests(unittest.TestCase):
                     mock.patch.object(audit_dump.import_audit, "main", return_value=1) as audit:
                 code, _ = self.run_main(self.dump, "--windows", "--relinker", self.relinker, "--libs", "libs", "--work", work)
                 self.assertEqual(code, 1)
-                expected = ["--modules", str(app), "--modules", str(app / "Media/Plugins")] if converted else []
-                self.assertEqual(audit.call_args.args[0], [str(output / "app.registry.json"), "--libs", "libs", *expected])
+                argv = audit.call_args.args[0]
+                self.assertEqual(argv[:3], [str(output / "app.registry.json"), "--libs", "libs"])
+                directories = [Path(path) for path in argv[4::2]]
+                self.assertEqual(argv[3::2], ["--modules"] * (4 if converted else 0))
+                files = sorted(path.name for directory in directories for path in directory.iterdir() if path.is_file())
+                originals = [Path(name).name for name in converted]
+                self.assertEqual(files, sorted(originals + [name + ".guest.prx" for name in originals]))
 
     def refusing(self, work, name, diagnostic=REFUSAL):
         commands = []
