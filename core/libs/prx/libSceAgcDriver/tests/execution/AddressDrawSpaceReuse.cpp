@@ -977,6 +977,26 @@ void MultisampleTargetOutside(Scene& scene) {
     Require(outcomes[AddressDrawReuse::Reused] == 1 && outcomes.Total() == 1 && Builds() == built, "address draw space reuse: a draw after a resident multisample target appeared outside its space counted " + outcomes.Text() + " and " + std::to_string(Builds() - built) + " builds, expected one reuse");
 }
 
+void FailedRevalidation(Scene& scene) {
+    using namespace AgcDriver::Graphics;
+    struct RestoreStorageSampling {
+        ~RestoreStorageSampling() { SampledFromStorageForTest(true); }
+    } restore;
+    SampledFromStorageForTest(false);
+    Pages texels{BlockBytes};
+    std::memset(texels.Data(), 255, BlockBytes);
+    const auto resources = SampledResources(texels.Address());
+    scene.Store(scene.constants, 0, 150);
+    scene.Point(scene.constants.Address(), SampledPixelCode, SampledCodeOffset, resources);
+    Require(scene.DrawnColor() == 150 && scene.DrawnColor() == 150, "address draw space reuse: the revalidation control did not sample its initial texture");
+    const Outcomes outcomes;
+    std::memset(texels.Data(), 128, BlockBytes);
+    const auto color = scene.DrawnColor();
+    Require(color == 75, "address draw space reuse: a failed revalidation reused stale sampled contents (got " + std::to_string(color) + ", expected 75)");
+    Require(outcomes[AddressDrawReuse::Revalidation] == 1 && outcomes[AddressDrawReuse::Reused] == 0, "address draw space reuse: a changed sampled snapshot counted " + outcomes.Text() + ", expected failed revalidation without reuse");
+    scene.Point(scene.constants.Address());
+}
+
 void SampledTexture(Scene& scene) {
     using AgcDriver::Graphics::AddressDrawReuse;
     using AgcDriver::Graphics::ShaderResources;
@@ -1183,7 +1203,7 @@ struct NamedCase {
     Case run;
 };
 
-constexpr std::array<NamedCase, 19> DefaultCases{{
+constexpr std::array<NamedCase, 20> DefaultCases{{
     {"unchanged", UnchangedInputs},
     {"cpu-write", CpuWrite},
     {"idle-free", IdleFree},
@@ -1201,6 +1221,7 @@ constexpr std::array<NamedCase, 19> DefaultCases{{
     {"multisample-target-inside", MultisampleTargetInside},
     {"multisample-target-outside", MultisampleTargetOutside},
     {"sampled-texture", SampledTexture},
+    {"failed-revalidation", FailedRevalidation},
     {"shadow-publish", ShadowPublish},
     {"shadow-cpu-overwrite", ShadowCpuOverwrite},
 }};
