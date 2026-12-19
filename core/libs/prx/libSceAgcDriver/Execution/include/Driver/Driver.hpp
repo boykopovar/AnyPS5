@@ -191,6 +191,8 @@ private:
     static bool copyLink(Submission& submission, const std::uint32_t* guest, std::size_t words, std::size_t& budget, std::size_t depth, const std::uint32_t*& chained, std::size_t& chainedWords, const std::uint32_t* origin);
     static void readRegisterLists(Submission& submission);
     bool refreshIndirectSegment(Submission& submission, std::size_t index);
+    template<typename BeforeWait>
+    void waitForFlipRoom(const Submission& submission, BeforeWait beforeWait);
     void waitForFlipRoom(const Submission& submission);
     bool holdFlipBehindWorker(const Submission& submission, bool cpuFlip);
     void holdFlipBehindWork(const std::shared_ptr<FlipWork>& earlier);
@@ -213,7 +215,7 @@ private:
     void stopQueueCensus();
     void reportQueueCensus(const char* reason, bool failing);
     void reserveOutputs(Submission& submission);
-    void executeRewindTail(const Submission& stalled);
+    void executeRewindTail(Submission& stalled, bool continueBatch);
     void enqueue(Submission submission);
     void noteHeldAtSubmit(Submission& submission, std::size_t cursor);
     static void forgetUnfinishedWrites(QueueWorker& worker, const Submission& submission);
