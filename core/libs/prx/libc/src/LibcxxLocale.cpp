@@ -15,6 +15,7 @@
 
 namespace GuestLocale {
 LibcxxFacet* LibcxxClassicCtype_nid_no_patch();
+LibcxxFacet* LibcxxClassicFacet_nid_no_patch(LibcxxLocaleId* id);
 }
 
 struct GuestLocale::LibcxxLocaleImp {
@@ -119,6 +120,8 @@ LibcxxLocaleImp* MakeClassic() {
             imp->facets[index] = LibcxxNumPutFacet_nid_no_patch();
         } else if (id == &_ZNSt3__15ctypeIcE2idE_nid_postfix) {
             imp->facets[index] = GuestLocale::LibcxxClassicCtype_nid_no_patch();
+        } else if (LibcxxFacet* provided = GuestLocale::LibcxxClassicFacet_nid_no_patch(id)) {
+            imp->facets[index] = provided;
         } else {
             imp->facets[index] = &unprovidedFacet;
         }

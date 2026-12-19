@@ -251,5 +251,58 @@ int main() {
         Require(bad_attr_err < 0 && bad_attr_err == scePthreadAttrGet(nullptr, reinterpret_cast<PthreadAttr*>(0x10)), __LINE__);
         Require(scePthreadAttrDestroy(&wrapper_attr) == 0 && scePthreadAttrDestroy(&callee_attr) == 0, __LINE__);
     }
+    {
+        constexpr std::uint32_t codecMp3 = 2;
+        constexpr std::uint32_t codecM4aac = 3;
+        constexpr std::int32_t errorInvalidType = static_cast<std::int32_t>(0x807F0001);
+        constexpr std::int32_t errorArg = static_cast<std::int32_t>(0x807F0002);
+        constexpr std::int32_t errorInvalidParamSize = static_cast<std::int32_t>(0x807F0004);
+        constexpr std::int32_t errorInvalidCtrlPointer = static_cast<std::int32_t>(0x807F0008);
+        constexpr std::int32_t errorInvalidParamPointer = static_cast<std::int32_t>(0x807F0009);
+        constexpr std::int32_t errorInvalidBsiInfoPointer = static_cast<std::int32_t>(0x807F000A);
+
+        AudiodecParamMp3 mp3Param {sizeof(AudiodecParamMp3), 1};
+        AudiodecMp3Info mp3Info {};
+        mp3Info.ui_size = sizeof(mp3Info);
+        AudiodecCtrl mp3Ctrl {&mp3Param, &mp3Info, nullptr, nullptr};
+
+        Require(sceCustomMusicAudiodecCreateDecoder(nullptr, codecMp3) == errorInvalidCtrlPointer, __LINE__);
+        RequireSameOutcome(sceCustomMusicAudiodecCreateDecoder, sceAudiodecCreateDecoder, __LINE__, nullptr, codecMp3);
+        Require(sceCustomMusicAudiodecCreateDecoder(&mp3Ctrl, 0) == errorInvalidType, __LINE__);
+        RequireSameOutcome(sceCustomMusicAudiodecCreateDecoder, sceAudiodecCreateDecoder, __LINE__, &mp3Ctrl, 0u);
+        Require(sceCustomMusicAudiodecCreateDecoder(&mp3Ctrl, codecMp3) == errorArg, __LINE__);
+        RequireSameOutcome(sceCustomMusicAudiodecCreateDecoder, sceAudiodecCreateDecoder, __LINE__, &mp3Ctrl, codecMp3);
+
+        AudiodecCtrl nullParamCtrl {nullptr, &mp3Info, nullptr, nullptr};
+        Require(sceCustomMusicAudiodecCreateDecoder(&nullParamCtrl, codecMp3) == errorInvalidParamPointer, __LINE__);
+        RequireSameOutcome(sceCustomMusicAudiodecCreateDecoder, sceAudiodecCreateDecoder, __LINE__, &nullParamCtrl, codecMp3);
+
+        AudiodecCtrl nullInfoCtrl {&mp3Param, nullptr, nullptr, nullptr};
+        Require(sceCustomMusicAudiodecCreateDecoder(&nullInfoCtrl, codecMp3) == errorInvalidBsiInfoPointer, __LINE__);
+        RequireSameOutcome(sceCustomMusicAudiodecCreateDecoder, sceAudiodecCreateDecoder, __LINE__, &nullInfoCtrl, codecMp3);
+
+        AudiodecParamMp3 badSizeParam {0, 1};
+        AudiodecCtrl badSizeCtrl {&badSizeParam, &mp3Info, nullptr, nullptr};
+        Require(sceCustomMusicAudiodecCreateDecoder(&badSizeCtrl, codecMp3) == errorInvalidParamSize, __LINE__);
+        RequireSameOutcome(sceCustomMusicAudiodecCreateDecoder, sceAudiodecCreateDecoder, __LINE__, &badSizeCtrl, codecMp3);
+
+        Require(sceAudiodecInitLibrary(codecMp3) == 0, __LINE__);
+        const std::int32_t mp3Handle = sceCustomMusicAudiodecCreateDecoder(&mp3Ctrl, codecMp3);
+        Require(mp3Handle > 0, __LINE__);
+        Require(sceCustomMusicAudiodecClearContext(mp3Handle) == 0, __LINE__);
+        Require(sceCustomMusicAudiodecDeleteDecoder(mp3Handle) == 0, __LINE__);
+        Require(sceAudiodecDeleteDecoder(mp3Handle) < 0, __LINE__);
+        Require(sceAudiodecTermLibrary(codecMp3) == 0, __LINE__);
+
+        Require(sceAudiodecInitLibrary(codecM4aac) == 0, __LINE__);
+        AudiodecParamM4aac aacParam {sizeof(AudiodecParamM4aac), 1, 1, 3, 2, 0};
+        AudiodecM4aacInfo aacInfo {sizeof(AudiodecM4aacInfo), 0, 0, 0, -1};
+        AudiodecCtrl aacCtrl {&aacParam, &aacInfo, nullptr, nullptr};
+        const std::int32_t aacHandle = sceCustomMusicAudiodecCreateDecoder(&aacCtrl, codecM4aac);
+        Require(aacHandle > 0, __LINE__);
+        Require(aacInfo.ui_sampling_freq > 0 && aacInfo.ui_number_of_channels == 2 && aacInfo.i_result == 0, __LINE__);
+        Require(sceCustomMusicAudiodecDeleteDecoder(aacHandle) == 0, __LINE__);
+        Require(sceAudiodecTermLibrary(codecM4aac) == 0, __LINE__);
+    }
     return 0;
 }
