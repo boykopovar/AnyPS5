@@ -142,7 +142,13 @@ void AppendProxyServer(Builder& builder, const ProxyServer& proxyServer) {
             throw std::length_error("WebCore::toString: longer than WTF::String::MaxLength");
         if (impl.length && !impl.data)
             throw std::invalid_argument("WebCore::toString: proxy server host has no characters");
-        builder.AppendGuest(impl.data, impl.length, (impl.hashAndFlags & 4) != 0);
+        const bool is8BitHost = (impl.hashAndFlags & 4) != 0;
+        const std::size_t unit = is8BitHost ? sizeof(std::uint8_t) : sizeof(std::uint16_t);
+        const std::size_t bytes = static_cast<std::size_t>(impl.length) * unit;
+        const ErrnoGuard savedErrno;
+        if (bytes != 0 && !Readable(impl.data, bytes))
+            throw std::invalid_argument("WebCore::toString: unreadable proxy server host characters");
+        builder.AppendGuest(impl.data, impl.length, is8BitHost);
     }
     builder.Append(u":");
     const std::string port = std::to_string(proxyServer.port);

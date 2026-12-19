@@ -1,5 +1,6 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 
 #include <climits>
 #include <cstdint>
@@ -197,11 +198,25 @@ template<typename TAction> bool ThrowsLengthError(TAction action) {
     return false;
 }
 
+std::uintptr_t g_rangeAddress = 0;
+std::size_t g_rangeBytes = 0;
+bool g_rangeSeen = false;
+
+void RangeReadHook(std::uintptr_t address, std::size_t bytes) {
+    if (address == g_rangeAddress && bytes == g_rangeBytes) g_rangeSeen = true;
+}
+
 void TestLongHost() {
     const std::string longNarrow(5000, 'a');
     StringImpl narrow{2, static_cast<unsigned>(longNarrow.size()), longNarrow.data(), 4};
     std::vector<ProxyServer> servers{{NKWebKit::ProxyAbi::ProxyTypeHTTP, &narrow, 80}};
+    g_rangeAddress = reinterpret_cast<std::uintptr_t>(narrow.data);
+    g_rangeBytes = longNarrow.size();
+    g_rangeSeen = false;
+    GuestArena::GuestArenaSetHostReadHook_nid_no_patch(&RangeReadHook);
     const String text = Convert(servers);
+    GuestArena::GuestArenaSetHostReadHook_nid_no_patch(nullptr);
+    Require(g_rangeSeen);
     Require(Text(text) == u"PROXY " + std::u16string(longNarrow.begin(), longNarrow.end()) + u":80" && Is8Bit(text));
 
     std::u16string longWide(5000, u'b');
