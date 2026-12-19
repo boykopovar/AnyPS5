@@ -82,6 +82,7 @@ constexpr unsigned long UDMABUF_CREATE_LIST = 0;
 #include <list>
 #include <map>
 #include <mutex>
+#include <new>
 #include <optional>
 #include <set>
 #include <unordered_set>
@@ -9528,6 +9529,7 @@ std::atomic<std::uint64_t> trappedShadows{0};
 std::atomic<std::uint64_t> trapsLive{0};
 std::atomic<std::uint64_t> lostShadows{0};
 std::atomic<std::size_t> landFailures{0};
+std::atomic<std::size_t> landListFailures{0};
 thread_local const std::vector<Range>* joinExemptKeys = nullptr;
 
 struct PromotedTotals {
@@ -9789,12 +9791,21 @@ void releaseTrapAfterCopyBack(const std::shared_ptr<ResidentShadow>& shadow, Rec
     recorder.OnComplete(action);
 }
 
+std::vector<Range> landList(const std::vector<Range>& ranges) {
+    if (landListFailures.load(std::memory_order_acquire) != 0) {
+        landListFailures.fetch_sub(1, std::memory_order_acq_rel);
+        throw std::bad_alloc();
+    }
+    return ranges;
+}
+
 bool ownedElsewhere(const ResidentShadow& shadow, VkDevice device, const Recorder* recorder) {
     return (device != VK_NULL_HANDLE && shadow.device != device) || (recorder != nullptr && shadow.device != recorder->Device());
 }
 
 bool land(const std::shared_ptr<ResidentShadow>& shadow, Recorder& recorder, ResidentLand cause) {
     std::vector<Range> views;
+    std::vector<Range> owed;
     {
         std::lock_guard lock(Shadows().mutex);
         if (!shadow->back.counted || shadow->back.landing) return false;
@@ -9802,12 +9813,12 @@ bool land(const std::shared_ptr<ResidentShadow>& shadow, Recorder& recorder, Res
             drop(*shadow);
             return false;
         }
-        shadow->back.landing = true;
+        owed = landList(shadow->back.owed);
         for (const auto& view : shadow->back.reach) {
             if (view != Range{shadow->begin, shadow->end}) views.push_back(view);
         }
+        shadow->back.landing = true;
     }
-    const auto owed = shadow->back.owed;
     const auto bytes = static_cast<std::size_t>(shadow->end - shadow->begin);
     static_cast<void>(GuestMemory::CollectWrites(shadow->begin, bytes));
     const bool unchanged = GuestMemory::UnchangedSince(shadow->begin, bytes, shadow->in.generation);
@@ -10377,6 +10388,10 @@ void SettleResidentShadowsAtLabel(bool (*trap)(std::uint64_t address, std::size_
 
 void SetResidentLandFailuresForTests(std::size_t failures) {
     landFailures.store(failures, std::memory_order_release);
+}
+
+void SetResidentLandListFailuresForTests(std::size_t failures) {
+    landListFailures.store(failures, std::memory_order_release);
 }
 
 void SetResidentShadowCapForTests(std::size_t entries) {

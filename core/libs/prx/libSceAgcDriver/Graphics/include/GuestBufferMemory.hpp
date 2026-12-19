@@ -281,6 +281,7 @@ bool LandResidentShadows(std::uint64_t address, std::size_t bytes, ResidentLand 
 void SettleResidentShadowsAtLabel(bool (*trap)(std::uint64_t address, std::size_t bytes), VkDevice device = VK_NULL_HANDLE);
 void SetResidentShadowCapForTests(std::size_t entries);
 void SetResidentLandFailuresForTests(std::size_t failures);
+void SetResidentLandListFailuresForTests(std::size_t failures);
 
 class ResidentJoinScope {
 public:
