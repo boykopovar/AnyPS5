@@ -13,8 +13,9 @@ import unwrap_self
 DESCRIPTION = """Audit the imports of an extracted title before it is launched. Unwraps the dump's eboot.bin and the modules
 it ships (sce_module/, sce_modules/ and prx/, Unity's Media/Modules/ and Media/Plugins/, and module files beside
 eboot.bin) into a work directory, converts them with relinker --registry, and runs tools/import_audit.py on the
-registries with the unwrapped modules as --modules. A file found by its header rather than a module suffix that is
-not a shared module after unwrapping, such as a dumper's eboot.bin.esbak backup, is skipped with a message. So is
+registries with the converted guest modules on Windows and the unwrapped modules otherwise. A file found by
+its header rather than a module suffix that is not a shared module after unwrapping, such as a dumper's
+eboot.bin.esbak backup, is skipped with a message. So is
 one the relinker refuses for a ps5-payload-dev SDK syscall stub, or because it finds no code entry point in it (no
 entry, initializer, export or relocated code pointer), such as a payload for the console's ELF loader: the
 conversion then runs again without it. The dump
@@ -325,7 +326,10 @@ def main(argv=None):
         registries = sorted(str(path) for path in output.rglob("*.registry.json"))
         audit = registries + [option for library in args.libs for option in ("--libs", library)]
         try:
-            audited = audit_directories(module_directories, source)
+            if args.windows:
+                audited = sorted({path.parent for path in (output / "app0").rglob("*.guest.prx") if path.is_file()})
+            else:
+                audited = audit_directories(module_directories, source)
         except OSError as error:
             print(f"FAIL: cannot gather the modules beside eboot.bin: {error}", file=sys.stderr)
             return 2
