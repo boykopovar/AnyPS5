@@ -106,6 +106,14 @@ class StutterTests(unittest.TestCase):
 
 
 class ClosedPipeTests(unittest.TestCase):
+    def test_write_stdout_ignores_absent_stdout(self):
+        original = subject.sys.stdout
+        try:
+            subject.sys.stdout = None
+            subject.write_stdout("output")
+        finally:
+            subject.sys.stdout = original
+
     def test_closed_output_pipe_keeps_the_exit_status_without_a_traceback(self):
         import gzip
         import os

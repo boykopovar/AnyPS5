@@ -128,6 +128,8 @@ def read_report(path):
 
 
 def write_stdout(text):
+    if sys.stdout is None:
+        return
     try:
         sys.stdout.write(text)
         sys.stdout.flush()
