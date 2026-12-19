@@ -110,6 +110,8 @@ void AppendProxyServer(Builder& builder, const ProxyServer& proxyServer) {
         StringImpl impl{};
         if (!CopyIn(impl, proxyServer.hostName))
             throw std::invalid_argument("WebCore::toString: unreadable proxy server host");
+        if (impl.length > MaxStringLength - builder.text.size())
+            throw std::length_error("WebCore::toString: longer than WTF::String::MaxLength");
         if (impl.length && !impl.data)
             throw std::invalid_argument("WebCore::toString: proxy server host has no characters");
         const bool is8BitHost = (impl.hashAndFlags & 4) != 0;

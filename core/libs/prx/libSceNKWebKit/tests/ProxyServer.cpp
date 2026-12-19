@@ -68,6 +68,17 @@ template<typename TAction> bool ThrowsInvalidArgument(TAction action) {
     return false;
 }
 
+template<typename TAction> bool ThrowsLengthError(TAction action) {
+    try {
+        action();
+    } catch (const std::length_error&) {
+        return true;
+    } catch (...) {
+        return false;
+    }
+    return false;
+}
+
 void TestEmpty() {
     ProxyServerVector none{nullptr, 0, 0};
     const String direct = ToString(&none);
@@ -196,6 +207,9 @@ void TestInvalid() {
     StringImpl badHost{2, 3, reinterpret_cast<const void*>(std::uintptr_t{0x10}), 4};
     std::vector<ProxyServer> servers{{NKWebKit::ProxyAbi::ProxyTypeHTTP, &badHost, 80}};
     Require(ThrowsInvalidArgument([&] { String text = Convert(servers); }));
+    StringImpl hugeHost{2, 0x7fffffff, "abc", 0};
+    std::vector<ProxyServer> hugeServers{{NKWebKit::ProxyAbi::ProxyTypeHTTP, &hugeHost, 80}};
+    Require(ThrowsLengthError([&] { String text = Convert(hugeServers); }));
 }
 
 void TestProxyServersForURL() {
