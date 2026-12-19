@@ -571,9 +571,15 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if (args.expect_baseline_head is None) != (args.expect_candidate_head is None):
         parser.error("expected source heads must be supplied together")
+    def load(path, expected_head):
+        try:
+            return load_ctest_bundle(path, expected_head)
+        except (OSError, ValueError, TypeError, RecursionError) as error:
+            raise ValueError(f"{path}: {error}") from error
+
     try:
-        baseline = load_ctest_bundle(args.baseline, args.expect_baseline_head)
-        candidate = load_ctest_bundle(args.candidate, args.expect_candidate_head)
+        baseline = load(args.baseline, args.expect_baseline_head)
+        candidate = load(args.candidate, args.expect_candidate_head)
         report = compare_ctest_bundles(baseline, candidate)
         print(json.dumps(report, ensure_ascii=False, sort_keys=True, allow_nan=False) if args.json else
               render_ctest_bundle_comparison(report))

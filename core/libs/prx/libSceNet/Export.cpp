@@ -283,6 +283,7 @@ struct NativeSocketHandle : KernelSocketPoll::NativeOwner {
 #endif
     std::atomic<bool> nonblock{false};
     std::mutex statusMutex;
+    std::mutex shutdownMutex;
     int status = 0;
     GuestSockets::SocketOptionState ipOptions;
     std::atomic<int> receiveTimeout{0};
@@ -647,6 +648,7 @@ std::atomic<GuestSceNetTest::ResolverLookup> g_resolverLookupForTests{nullptr};
 std::atomic<GuestSceNetTest::ConnectStart> g_connectStartForTests{nullptr};
 std::atomic<GuestSceNetTest::ConnectStart> g_sendPolledForTests{nullptr};
 std::atomic<GuestSceNetTest::ConnectStart> g_sendStartForTests{nullptr};
+std::atomic<GuestSceNetTest::ConnectStart> g_shutdownStartForTests{nullptr};
 std::atomic<GuestSceNetTest::ResolverReverseLookup> g_resolverReverseLookupForTests{nullptr};
 std::atomic<std::uint32_t> g_lo0_flags{NET_IFF_LO0_DEFAULT};
 
@@ -1268,6 +1270,10 @@ void GuestSceNetTest::SetSendPolledForTests_nid_no_patch(ConnectStart hook) noex
 
 void GuestSceNetTest::SetSendStartForTests_nid_no_patch(ConnectStart hook) noexcept {
     g_sendStartForTests.store(hook);
+}
+
+void GuestSceNetTest::SetShutdownStartForTests_nid_no_patch(ConnectStart hook) noexcept {
+    g_shutdownStartForTests.store(hook);
 }
 
 void GuestSceNetTest::SetResolverReverseLookupForTests_nid_no_patch(ResolverReverseLookup lookup) noexcept {
@@ -2699,6 +2705,7 @@ int APS5_VABI sceNetShutdown(int s, int how) {
         socket = it->second;
     }
     if (how < 0 || how > 2) return fail(NET_EINVAL);
+    std::lock_guard shutdownLock(socket.native->shutdownMutex);
     sockaddr_storage peer{};
     NativeLength peerLength = sizeof(peer);
     const bool unconnected = socket.listening || (socket.type == NET_SOCK_DGRAM &&
@@ -2707,6 +2714,7 @@ int APS5_VABI sceNetShutdown(int s, int how) {
     if (how != 1) flags |= KernelSocketPoll::ReceiveShut;
     if (how != 0) flags |= KernelSocketPoll::SendShut;
     const unsigned previous = socket.native->shutdownFlags.fetch_or(flags);
+    if (const auto hook = g_shutdownStartForTests.load()) hook(s);
     if (::shutdown(socket.native->value, how) != 0) {
         const int error = native_error();
 #if defined(_WIN32) || defined(__APPLE__)

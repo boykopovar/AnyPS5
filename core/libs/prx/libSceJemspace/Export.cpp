@@ -178,11 +178,22 @@ struct JemspaceDeleter {
 }
 extern "C" {
 void* APS5_VABI sceJemspaceCreate(const char* name, std::size_t limit, unsigned flags) {
-    std::lock_guard lock(apiMutex);
     if (flags) {
         std::fwrite("sceJemspaceCreate(): flags must be 0\n", 37, 1, stderr);
         return nullptr;
     }
+    char copiedName[32] = {};
+    if (name) {
+        for (std::size_t index = 0;; ++index) {
+            if (reinterpret_cast<std::uintptr_t>(name) > std::numeric_limits<std::uintptr_t>::max() - index)
+                GuestFault_nid_no_patch(__func__);
+            char byte = 0;
+            if (!GuestCopyIn_nid_no_patch(&byte, name + index, 1)) GuestFault_nid_no_patch(__func__);
+            if (index < sizeof(copiedName) - 1) copiedName[index] = byte;
+            if (byte == '\0') break;
+        }
+    }
+    std::lock_guard lock(apiMutex);
     auto* s = static_cast<Space*>(malloc_nid_postfix(sizeof(Space)));
     if (!s) {
         std::fputs("sceJemspaceCreate(): Failed to allocate memory\n", stderr);
@@ -190,10 +201,7 @@ void* APS5_VABI sceJemspaceCreate(const char* name, std::size_t limit, unsigned 
     }
     s->hooks = Hooks();
     s->name.fill(0);
-    if (name) {
-        const auto n = std::min<std::size_t>(std::strlen(name), 31);
-        std::memcpy(s->name.data(), name, n);
-    }
+    std::memcpy(s->name.data(), copiedName, sizeof(copiedName) - 1);
     s->limit = limit;
     s->committed = 0;
     s->reserved = 0;
@@ -300,9 +308,11 @@ void APS5_VABI sceJemspaceGetStats(const void* p, void* stats) {
     if (!p || !stats) {
         return;
     }
-    const auto* source = static_cast<const std::byte*>(p) + 104;
-    auto* dest = static_cast<std::byte*>(stats);
-    std::memmove(dest, source, 32);
-    std::memmove(dest + 32, source + 32, 8);
+    std::byte first[32];
+    std::byte second[8];
+    std::memcpy(first, static_cast<const std::byte*>(p) + 104, sizeof(first));
+    if (!GuestCopyOut_nid_no_patch(stats, first, sizeof(first))) GuestFault_nid_no_patch(__func__);
+    std::memcpy(second, static_cast<const std::byte*>(p) + 136, sizeof(second));
+    if (!GuestCopyOut_nid_no_patch(static_cast<std::byte*>(stats) + 32, second, sizeof(second))) GuestFault_nid_no_patch(__func__);
 }
 }

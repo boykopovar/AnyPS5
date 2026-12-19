@@ -1432,9 +1432,11 @@ if(BUILD_TESTING)
     target_link_libraries(guest_xml_initializer_tests PRIVATE libSceXml libkernel libc)
     configure_windows_unwind(guest_xml_initializer_tests)
     add_test(NAME guest_xml_initializer COMMAND guest_xml_initializer_tests)
-    set_tests_properties(guest_xml_initializer PROPERTIES TIMEOUT 20)
+    add_test(NAME guest_xml_wrapper COMMAND guest_xml_initializer_tests wrapper)
+    add_test(NAME guest_xml_preserved COMMAND guest_xml_initializer_tests preserved)
+    set_tests_properties(guest_xml_initializer guest_xml_wrapper guest_xml_preserved PROPERTIES TIMEOUT 20)
     if(WIN32)
-        set_tests_properties(guest_xml_initializer PROPERTIES ENVIRONMENT_MODIFICATION
+        set_tests_properties(guest_xml_initializer guest_xml_wrapper guest_xml_preserved PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceXml>")
     endif()
 

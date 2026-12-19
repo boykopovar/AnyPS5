@@ -30,11 +30,21 @@ void CheckInitValidation() {
     Require(errno == 71);
 }
 
+void CheckRecordStop() {
+    errno = 71;
+    Require(sceMoveTrackerRecordStop() == 0);
+    Require(errno == 71);
+    errno = 0;
+    Require(sceMoveTrackerRecordStop() == 0);
+    Require(errno == 0);
+}
+
 }
 
 int main() {
     CheckGetVersion();
     CheckInitValidation();
+    CheckRecordStop();
     std::array<std::uint32_t, 2> total{kFill, kFill};
     std::array<std::uint32_t, 2> processing{kFill, kFill};
 
