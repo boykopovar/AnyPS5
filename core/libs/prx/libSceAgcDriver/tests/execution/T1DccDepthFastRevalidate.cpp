@@ -55,6 +55,7 @@ constexpr std::uint32_t Threads = 32;
 constexpr std::uint32_t Side = 128;
 constexpr std::uint32_t Format8888UNorm = 56;
 constexpr std::uint32_t Format10_11_11Float = 43;
+constexpr std::uint32_t Format32SInt = 21;
 constexpr std::uint32_t Format32Float = 22;
 constexpr std::uint32_t TileR64KBX = 0x1b;
 constexpr std::uint32_t Type2D = 9;
@@ -274,6 +275,9 @@ bool RunDepthMismatch(AgcDriver::VulkanDevice& device) {
         Require(matchResources->Reusable() && matchResources->SampledTextures().size() == 1, "depth match: the set is not reusable");
         Require(DepthSurfaceView(context, DepthTarget{otherAddress, 0u, {Side, Side}, VK_FORMAT_D32_SFLOAT, 1.0f, 0u, 0u}) != VK_NULL_HANDLE, "depth match: failed to create matching depth surface");
         Require(DepthSurfaceMayServeSampled(context, depthDecoded, matchResources->SampledTextures().front()->SharedStorageSource() != nullptr), "depth match: matching depth surface not flagged as servable");
+        const auto depthSintDescriptor = TextureDescriptor(other, Format32SInt, Side);
+        const auto depthSintDecoded = AgcDriver::Graphics::DecodeTextureResource(depthSintDescriptor);
+        Require(DepthSurfaceMayServeSampled(context, depthSintDecoded, false), "depth match: signed 32-bit depth-bits view not flagged as servable");
         ShaderResources::ProofReport matchReport;
         const bool matchCurrent = matchResources->Revalidate(matchShader, &matchReport);
         Require(!matchCurrent && matchReport.path == ShaderResources::ProofPath::Full, "depth match: new matching depth surface did not invalidate cached guest texture");

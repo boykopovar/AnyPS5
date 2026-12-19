@@ -6140,7 +6140,7 @@ bool DepthSurfaceMayServeSampled(const Context& context, const GuestTextureResou
     if ((!exact && !cropped) || resource.baseLevel != 0) return false;
     const auto format = ResolveTextureFormat(resource.format);
     const bool integer = d16 && format == VK_FORMAT_R16_UINT;
-    const bool depthBitsCandidate = format == (d16 ? VK_FORMAT_R16_UINT : VK_FORMAT_R32_UINT);
+    const bool depthBitsCandidate = format == (d16 ? VK_FORMAT_R16_UINT : VK_FORMAT_R32_UINT) || (!d16 && format == VK_FORMAT_R32_SINT);
     return format == (d16 ? VK_FORMAT_R16_UNORM : VK_FORMAT_R32_SFLOAT) || integer || depthBitsCandidate;
 }
 
