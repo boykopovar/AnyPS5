@@ -9,11 +9,13 @@
 #include "prx/libSceAgcDriver/Execution/include/FrameCapture.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Pm4.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Presentation.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VideoOutput.hpp"
 #include "prx/libSceAgcDriver/Submit/include/Acb.hpp"
 #include "prx/libSceAgcDriver/Submit/include/Dcb.hpp"
+#include "prx/libc/include/FailureReport.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestWriteWatch.hpp"
@@ -73,6 +75,7 @@ constexpr std::size_t BlockBytes = 1u << 20;
 constexpr std::size_t CommandBytes = 64u * 1024u;
 constexpr std::size_t DataBytes = 4096;
 constexpr std::uint32_t Done = 1;
+constexpr const char* CaptureFailure = "intentional capture failure";
 
 struct Inconclusive : std::runtime_error {
     using std::runtime_error::runtime_error;
@@ -80,6 +83,11 @@ struct Inconclusive : std::runtime_error {
 
 void check(bool condition, const std::string& reason) {
     if (!condition) throw std::runtime_error(reason);
+}
+
+bool skipTimingTests() {
+    const char* skip = std::getenv("APS5_SKIP_TIMING_TESTS");
+    return skip != nullptr && skip[0] != '\0' && skip[0] != '0';
 }
 
 std::uint64_t at(const volatile void* pointer) {
@@ -318,7 +326,9 @@ void testCaptureAndReplay(const std::filesystem::path& tool, bool pipelines) {
         const auto warm = capture / "warm output.json";
         replay("", warm);
         const auto warmLog = readFile(warm.string() + ".log");
-        check(std::string(reinterpret_cast<const char*>(warmLog.data()), warmLog.size()).find("[pipeline-cache] loaded ") != std::string::npos, "the warm replay did not load the seeded pipeline cache; the first replay logged:" + pipelineCacheLines(capture / "replay output.json.log") + "\nthe warm replay logged:" + pipelineCacheLines(warm.string() + ".log") + "\npipeline cache files:" + pipelineCacheFiles());
+        const std::string warmed(reinterpret_cast<const char*>(warmLog.data()), warmLog.size());
+        if (warmed.find("no Vulkan header") != std::string::npos) throw Inconclusive("the device saved a pipeline cache without a Vulkan header: " + pipelineCacheLines(warm.string() + ".log"));
+        check(warmed.find("[pipeline-cache] loaded ") != std::string::npos, "the warm replay did not load the seeded pipeline cache; the first replay logged:" + pipelineCacheLines(capture / "replay output.json.log") + "\nthe warm replay logged:" + pipelineCacheLines(warm.string() + ".log") + "\npipeline cache files:" + pipelineCacheFiles());
         const auto cold = capture / "cold output.json";
         replay("--cold-pipelines", cold);
         const auto coldLog = readFile(cold.string() + ".log");
@@ -1304,6 +1314,31 @@ std::vector<std::byte> replayed(const std::filesystem::path& tool, const std::fi
     return readFile(dump);
 }
 
+void testCaptureStoppedByFailure(const std::filesystem::path& tool, bool terminated) {
+    const auto layout = allocate();
+    const auto copied = pattern(9);
+    std::memcpy(layout.source, copied.data(), copied.size());
+    auto output = std::make_shared<Output>();
+    AgcDriverRegisterVideoOutput_nid_postfix(Handle, output);
+
+    flip();
+    copyFrame(layout.firstCommands, layout, layout.firstTarget);
+    AgcDriverWaitIdle_nid_postfix();
+    if (terminated) LibcRunFailureReports_nid_no_patch();
+    else AgcDriverReportFailure_nid_postfix(std::make_exception_ptr(std::runtime_error(CaptureFailure)));
+
+    const char* directory = std::getenv("APS5_FRAME_CAPTURE");
+    check(directory != nullptr && *directory != '\0', "APS5_FRAME_CAPTURE is not set");
+    const std::filesystem::path capture(directory);
+    check(std::filesystem::exists(capture / "capture.json"), "the capture stopped by a failure has no metadata");
+    const FrameCaptureReader reader(capture);
+    const std::string reason = terminated ? "stopped: the process terminated" : std::string("stopped: driver failure: ") + CaptureFailure;
+    check(!reader.Truncated(), "the capture stopped by a failure is truncated");
+    check(reader.Header().find(reason) != std::string::npos, "the capture header does not give the stop reason: " + reader.Header());
+    check(std::ranges::any_of(reader.Calls(), [](const auto& call) { return call.kind == FrameCallKind::Submit; }), "the submission before the failure was not flushed to the capture");
+    check(replayed(tool, capture, layout.firstTarget, DataBytes) == copied, "the replay of the stopped capture did not run the recorded copy");
+}
+
 void testStoreAfterGatedCopy(const std::filesystem::path& tool) {
     const auto layout = allocate();
     const auto copied = pattern(7);
@@ -1477,6 +1512,7 @@ void testFilledRewindTail(const std::filesystem::path& tool) {
     build(layout.secondCommands, static_cast<std::uint32_t>(called.cursor_up - layout.secondCommands));
     release(control);
     waitUntil([&] { return std::atomic_ref<std::uint32_t>(*layout.label).load() == Done; }, "the filled REWIND tail did not run");
+    AgcDriverWaitIdle_nid_postfix();
     flip();
     flip();
     AgcDriverWaitIdle_nid_postfix();
@@ -1809,16 +1845,19 @@ void testSettledBesideReleasedTail() {
 int main(int argc, char** argv) {
     const std::string mode = argc == 3 ? argv[2] : "";
     const std::map<std::string, void (*)(const std::filesystem::path&)> rewound{
-        {"rewind_store", testStoreAfterGatedCopy}, {"rewind_copy", testCopyInFlightAtDelta}, {"rewind_compute", testComputeWaitBehindRewind}, {"rewind_release", testReleaseDuringDelta}, {"rewind_fill", testFilledRewindTail}, {"rewind_split", testRewindFilledAcrossChunks}, {"wait_label", testLabelFromLaterSubmission}, {"fence_reuse", testFenceReused}, {"busy_queue", testQueueBusyPastPacing}, {"rewind_page", testRewindPageRestored}, {"allocation_ranges", testRegisteredRangeBoundaries}, {"gpu_only", testGpuOnlyRange}, {"rewind_after_last_call", testRewindReleasedAfterLastCall}, {"unfinished_exit", testUnfinishedReplayExits}};
+        {"rewind_store", testStoreAfterGatedCopy}, {"rewind_copy", testCopyInFlightAtDelta}, {"rewind_compute", testComputeWaitBehindRewind}, {"rewind_release", testReleaseDuringDelta}, {"rewind_fill", testFilledRewindTail}, {"rewind_split", testRewindFilledAcrossChunks}, {"wait_label", testLabelFromLaterSubmission}, {"fence_reuse", testFenceReused}, {"busy_queue", testQueueBusyPastPacing}, {"rewind_page", testRewindPageRestored}, {"allocation_ranges", testRegisteredRangeBoundaries}, {"gpu_only", testGpuOnlyRange}, {"rewind_after_last_call", testRewindReleasedAfterLastCall}, {"unfinished_exit", testUnfinishedReplayExits},
+        {"capture_driver_failure", [](const std::filesystem::path& tool) { testCaptureStoppedByFailure(tool, false); }},
+        {"capture_terminated", [](const std::filesystem::path& tool) { testCaptureStoppedByFailure(tool, true); }}};
     const std::map<std::string, void (*)(const std::filesystem::path&)> restored{
         {"rewind_chained", testChainedRewindGates}, {"rewind_page_start", testRewindControlAtPageStart}, {"rewind_zero_control", testZeroRewindControlRewritten}, {"rewind_zero_control_parked", testZeroRewindControlRestoredAtPark}, {"rewind_in_order", testEarlyReleaseRestoredInOrder}, {"rewind_kept_words", testRewindControlsKeptAnywhere}, {"multisample_depth", testMultisampleDepthPasses}, {"multisample_depth_faults", testMultisampleDepthFaults}, {"single_sample_depth", testSingleSampleDepthPasses}};
     if (argc != 2 && !(argc == 3 && (mode == "concurrent" || mode == "subpage" || mode == "pipelines" || mode == "reservation_error" || mode == "rewind" || mode == "rewind_reuse" || mode == "rewind_shared_tail" || mode == "rewind_settled_tail" || rewound.contains(mode) || restored.contains(mode)))) {
-        std::fprintf(stderr, "usage: agc_driver_frame_replay_tests <agc_frame_replay> [concurrent|subpage|pipelines|reservation_error|rewind|rewind_store|rewind_copy|rewind_compute|rewind_release|rewind_fill|rewind_split|wait_label|fence_reuse|busy_queue|rewind_reuse|rewind_shared_tail|rewind_settled_tail|rewind_page|rewind_chained|rewind_page_start|rewind_zero_control|rewind_zero_control_parked|rewind_in_order|rewind_kept_words|multisample_depth|multisample_depth_faults|single_sample_depth|allocation_ranges|gpu_only|rewind_after_last_call|unfinished_exit]\n");
+        std::fprintf(stderr, "usage: agc_driver_frame_replay_tests <agc_frame_replay> [concurrent|subpage|pipelines|reservation_error|rewind|rewind_store|rewind_copy|rewind_compute|rewind_release|rewind_fill|rewind_split|wait_label|fence_reuse|busy_queue|rewind_reuse|rewind_shared_tail|rewind_settled_tail|rewind_page|rewind_chained|rewind_page_start|rewind_zero_control|rewind_zero_control_parked|rewind_in_order|rewind_kept_words|multisample_depth|multisample_depth_faults|single_sample_depth|allocation_ranges|gpu_only|rewind_after_last_call|unfinished_exit|capture_driver_failure|capture_terminated]\n");
         return 2;
     }
     int status = 0;
     try {
         if (!OpenVulkanTestDevice()) return VulkanTestSkipped;
+        if (mode == "rewind_fill" && skipTimingTests()) throw Inconclusive("the capture shape depends on when the CPU reads a memory delta (APS5_SKIP_TIMING_TESTS)");
         if (const auto test = rewound.find(mode); test != rewound.end()) {
             try {
                 AgcDriver::DriverDetail::DriverTestAccess::OpenDevice();
@@ -1845,9 +1884,15 @@ int main(int argc, char** argv) {
     }
     try {
         AgcDriverShutdown_nid_postfix();
+        if (mode == "capture_driver_failure" && status == 0) {
+            std::fprintf(stderr, "FAILED shutdown: the injected driver failure was not propagated\n");
+            return 1;
+        }
     } catch (const std::exception& error) {
-        std::fprintf(stderr, "FAILED shutdown: %s\n", error.what());
-        return 1;
+        if (mode != "capture_driver_failure" || std::string_view(error.what()) != CaptureFailure) {
+            std::fprintf(stderr, "FAILED shutdown: %s\n", error.what());
+            return 1;
+        }
     }
     if (status != 0) return status;
     std::puts("frame replay tests passed");

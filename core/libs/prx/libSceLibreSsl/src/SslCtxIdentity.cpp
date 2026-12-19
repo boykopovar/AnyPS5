@@ -29,6 +29,8 @@ constexpr int PkeyTypeGostR3410_2001Cc = 851;
 constexpr std::int64_t MaxDerLength = 64 * 1024 * 1024;
 constexpr int ErrLibSsl = 20;
 constexpr int ErrFunctionNone = 0xfff;
+constexpr int ErrLibX509 = 11;
+constexpr int ReasonKeyValuesMismatch = 116;
 constexpr int ReasonNullX509 = 67;
 constexpr int ReasonNoCertificateAssigned = 177;
 constexpr int ReasonNoPrivateKeyAssigned = 190;
@@ -213,6 +215,7 @@ int CheckPair(const LibreSslX509* certificate, const SslPkey& pkey, const char* 
         && SameInteger(BigEndianBytes(exponent), BigEndianBytes(*static_cast<const Bignum*>(rsa->e)));
     mbedtls_mpi_free(&modulus);
     mbedtls_mpi_free(&exponent);
+    if (!equal) LibreSslPutError_nid_no_patch(ErrLibX509, ErrFunctionNone, ReasonKeyValuesMismatch);
     return equal ? 1 : 0;
 }
 
@@ -397,19 +400,21 @@ void FreeCertificate(Certificate* certificate, const char* function) {
 
 void RetainCertificate(void* certificate, const char* function) {
     auto& x509 = ValidatedGuest(static_cast<LibreSslX509*>(certificate), function);
-    if (x509.references < 1)
+    if (std::atomic_ref<int>(x509.references).fetch_add(1) < 1)
         throw std::invalid_argument(std::string(function) + ": malformed certificate reference count");
-    ++x509.references;
 }
 
 void ReleaseCertificate(void* certificate, const char* function) {
     if (!certificate) return;
     auto& x509 = ValidatedGuest(static_cast<LibreSslX509*>(certificate), function);
-    if (x509.references < 1)
-        throw std::invalid_argument(std::string(function) + ": malformed certificate reference count");
-    if (x509.references == 1)
-        NotImplemented_nid_no_patch((std::string(function) + ": releasing the last reference to a certificate").c_str());
-    --x509.references;
+    std::atomic_ref<int> references(x509.references);
+    int current = references.load();
+    do {
+        if (current < 1)
+            throw std::invalid_argument(std::string(function) + ": malformed certificate reference count");
+        if (current == 1)
+            NotImplemented_nid_no_patch((std::string(function) + ": releasing the last reference to a certificate").c_str());
+    } while (!references.compare_exchange_weak(current, current - 1));
 }
 
 int UseCertificate(Certificate& certificate, void* guestCertificate, const char* function) {

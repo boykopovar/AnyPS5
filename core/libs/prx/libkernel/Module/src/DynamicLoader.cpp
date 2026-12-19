@@ -488,6 +488,14 @@ void* APS5_VABI dlopen_nid_postfix(const char* path, int flags) {
     try {
         auto module = std::make_shared<Module>();
         module->global = (flags & 0x100) != 0 || !path;
+        std::string guestPath;
+        if (path != nullptr) {
+            if (CopyGuestPath_nid_no_patch(path, guestPath) != 0) {
+                Error("dlopen: invalid module path");
+                return nullptr;
+            }
+            path = guestPath.c_str();
+        }
 #ifdef _WIN32
         if (!path) {
             module->native = GetModuleHandleW(nullptr);

@@ -15,11 +15,13 @@
 #include "prx/libSceAgcDriver/Graphics/include/BufferPool.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ReferenceStorage.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/MultisampleTarget.hpp"
 #include "prx/libkernel/Time/include/SleepWake.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Resources.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ParallelCompare.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/ShaderResources.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DeferredDestruction.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/SubmissionSnapshots.hpp"
@@ -1169,7 +1171,7 @@ private:
 // GuestMemory flush hook: a CPU access to memory that recorded GPU work will write waits for that
 // work first; then storage image results pending for the range are stored. The recorder is only
 // dereferenced under the GpuMutex (it is destroyed with its device under that lock).
-void FlushForAccess(std::uint64_t address, std::size_t bytes) {
+bool flushForAccess(std::uint64_t address, std::size_t bytes, const Recorder* drawRecorder, const std::function<bool()>& deviceCurrent) {
     if (DrawProfiled()) hookCalls.fetch_add(1, std::memory_order_relaxed);
     // A label this worker queued but has not recorded writes the range: in queue order the label
     // precedes this access, so the group is recorded first (it then notes the range as a pending
@@ -1181,18 +1183,27 @@ void FlushForAccess(std::uint64_t address, std::size_t bytes) {
     static_cast<void>(Recorder::RecordQueuedLabelsOver(address, bytes));
     if (HookClearAccess() && HookSnapshotEnabled() && !HookFlushCpuBlocks() && ClearAccess(address, bytes) && !(GuestMemory::CurrentReadSite() == GuestMemory::ReadSite::HostWrite && AnyPublishInProgress())) {
         ClearAccesses::Set(ClearAccesses::Get() + 1);
-        return;
+        return true;
     }
     if (!HookSnapshotEnabled() || SnapshotOverlaps(address, bytes)) {
         hookLocks.fetch_add(1, std::memory_order_relaxed);
-        GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Hook);
-        std::lock_guard gpu(GuestMemory::GpuMutex());
+        std::unique_lock gpu(GuestMemory::GpuMutex(), std::defer_lock);
+        if (drawRecorder == nullptr) {
+            GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Hook);
+            gpu.lock();
+        }
         if (auto* recorder = Recorder::Active(); recorder != nullptr && recorder->PendingWriteOverlaps(address, bytes)) {
-            const HookSyncScope attribution(*recorder, address, bytes);
-            Recorder::CountSync(1);
-            // The wait runs without the mutex when this acquisition is the outermost one (a stage-A
-            // read, a game thread); the recorder is not dereferenced after the call.
-            recorder->SyncThrough(address, bytes, true);
+            if (drawRecorder != nullptr && recorder != drawRecorder) return false;
+            const auto recorderId = drawRecorder != nullptr ? recorder->Id() : 0;
+            {
+                const HookSyncScope attribution(*recorder, address, bytes);
+                Recorder::CountSync(1);
+                recorder->SyncThrough(address, bytes, true);
+            }
+            if (drawRecorder != nullptr) {
+                if (!Recorder::Alive(recorderId) || Recorder::Active() != drawRecorder || (deviceCurrent && !deviceCurrent())) return false;
+                return flushForAccess(address, bytes, nullptr, {});
+            }
         }
     }
     const auto site = GuestMemory::CurrentReadSite();
@@ -1235,8 +1246,23 @@ void FlushForAccess(std::uint64_t address, std::size_t bytes) {
             else recorder->SyncThrough(address, bytes, true);
         }
     }
+    return true;
 }
 
+void FlushForAccess(std::uint64_t address, std::size_t bytes) {
+    flushForAccess(address, bytes, nullptr, {});
+}
+
+}
+
+bool Recorder::FlushDrawIndices(Recorder* recorder, std::uint64_t address, std::size_t bytes, const std::function<bool()>& deviceCurrent) {
+    if (recorder == nullptr || bytes == 0 || GuestMemory::GpuMutex().DepthOnThisThread() != 1 || InCompletion() || Active() != recorder) return true;
+    if (recorder->timeline == VK_NULL_HANDLE || HookLockedWait() || GuestMemory::CurrentFlushHook() != &FlushForAccess || !recorder->PendingWriteOverlaps(address, bytes)) return true;
+    PerformanceTimer timing("Graphics.Draw.index_wait");
+    const auto hold = GuestMemory::GpuHoldSerial();
+    if (!flushForAccess(address, bytes, recorder, deviceCurrent)) return false;
+    if (GuestMemory::GpuHoldSerial() != hold) RequireNoMultisampleTarget(address, bytes, "an index buffer read", DepthReadCause::Reuse);
+    return true;
 }
 
 static bool CheckpointMarkersEnabled() {
@@ -1428,6 +1454,11 @@ void TeardownCheckpointMarkers() noexcept {
     state = CheckpointMarkerDevice{};
 }
 
+void SetDeviceLostHook(std::function<void()> hook) {
+    const std::lock_guard lock(DeviceLostMutex());
+    DeviceLostHook() = std::move(hook);
+}
+
 struct Recorder::ProgressWatcher {
     std::atomic<std::uint64_t> submitted{0};
     std::atomic<std::uint64_t> reached{0};
@@ -1457,6 +1488,7 @@ struct Recorder::ProgressWatcher {
                 if (result != VK_SUCCESS) {
                     std::fprintf(stderr, "[gpu] progress watcher: vkWaitSemaphoresKHR failed (%d), watcher stops\n", static_cast<int>(result));
                     watching.store(false, std::memory_order_release);
+                    if (result == VK_ERROR_DEVICE_LOST) ReportDeviceLost();
                     return;
                 }
                 std::uint64_t value = target;
@@ -3294,7 +3326,7 @@ std::uint64_t Recorder::SamplesTotal() {
 void Recorder::NoteSampledDraw(VkCommandBuffer commands) {
     if (open == nullptr) return;
     if (segmentMode()) {
-        if (countingSamples && commands == open->commands && !open->segmentActive) beginSegment(*open);
+        if (countingSamples && !sampledDrawsHeld && commands == open->commands && !open->segmentActive) beginSegment(*open);
         return;
     }
     if (open->sampleActive) open->samplesDrawn = true;
@@ -3474,6 +3506,19 @@ void Recorder::PrepareSampleSlot() {
 
 void Recorder::EndPassSamples() {
     if (open != nullptr && open->segmentActive) endSegment(*open);
+}
+
+bool Recorder::CanHoldSampledDraws(std::uint32_t resumes) const {
+    return countingSamples && segmentMode() && open != nullptr && open->segments != VK_NULL_HANDLE && resumes <= SegmentSlots && open->segmentNext <= SegmentSlots - resumes;
+}
+
+void Recorder::HoldSampledDraws() {
+    if (open != nullptr && open->segmentActive) endSegment(*open);
+    sampledDrawsHeld = true;
+}
+
+void Recorder::ResumeSampledDraws() {
+    sampledDrawsHeld = false;
 }
 
 void Recorder::RecordUncounted(const std::function<void(CommandState&)>& record) {
@@ -5654,6 +5699,10 @@ void Recorder::FlushDeferredReleases() {
     ReleaseDeferredKeeps();
 }
 
+void Recorder::ReleaseFinishedKeeps() {
+    DestroyDeferred(TakeDeferred(), false);
+}
+
 void Recorder::SyncThrough(std::uint64_t address, std::size_t bytes, bool waitUnlocked) {
     if (bytes == 0) return;
     if (validationFailure != nullptr) DrainValidationFailure();
@@ -5993,6 +6042,17 @@ bool Recorder::Reap() {
         holdCounters.reapMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
     }
     return inFlight.empty();
+}
+
+std::exception_ptr Recorder::ReapForSubmission() {
+    Reap();
+    if (!GuestMemory::GpuMutex().HeldByThisThread() || Active() != this || !storageReclaimRequested) return nullptr;
+    try {
+        storageReclaimRequested = ReclaimCompletedStorageImage(context, *this);
+    } catch (...) {
+        return std::current_exception();
+    }
+    return nullptr;
 }
 
 void Recorder::finish(std::unique_ptr<Batch> batch, bool wait, int source, bool releaseNow, bool publishActions) {

@@ -8195,6 +8195,103 @@ void drawMovedInPlaceTests() {
 alignas(16) std::array<std::uint32_t, 8> guestMovedFirst{0x51515151, 0x52525252, 0x53535353, 0x54545454, 0x55555555, 0x56565656, 0x57575757, 0x58585858};
 alignas(16) std::array<std::uint32_t, 8> guestMovedSecond{0x61616161, 0x62626262, 0x63636363, 0x64646464, 0x65656565, 0x66666666, 0x67676767, 0x68686868};
 
+void bufferReadExtentTests() {
+    using AgcDriver::Graphics::CompiledShader;
+    using AgcDriver::Graphics::DescriptorCache;
+    using AgcDriver::Graphics::Recorder;
+    using AgcDriver::Graphics::ShaderResources;
+    const auto descriptor = [&](const void* address, std::uint32_t records) {
+        auto words = vsharp(address, records);
+        words[1] &= 0xffffu;
+        words[3] = 0x2004a3acu;
+        return words;
+    };
+    auto input = makeBinding(Role::GuestBuffers, 0, 1, descriptor(guestFirst.data(), 1));
+    input.bufferWritten = {false};
+    input.bufferAtomic = {false};
+    input.bufferRead = {true};
+    input.bufferReadExtent = {12};
+    if (std::getenv("APS5_ALL_BUFFERS_WRITTEN") != nullptr) {
+        Require(ShaderResources::GuestBufferBytes(input, 0) == 1, "forced writable binding gained a read-only extent");
+        return;
+    }
+    Require(ShaderResources::GuestBufferBytes(input, 0) == 12, "proved OOB2 read was bound by its one-byte descriptor");
+    for (const unsigned variant : {0u, 1u, 2u, 3u, 4u, 5u, 6u, 7u}) {
+        auto excluded = input;
+        if (variant == 0) excluded.bufferWritten.clear();
+        if (variant == 1) excluded.bufferWritten[0] = true;
+        if (variant == 2) excluded.bufferAtomic[0] = true;
+        if (variant == 3) excluded.bufferRead[0] = false;
+        if (variant == 4) excluded.bufferReadExtent.clear();
+        if (variant == 5) excluded.guestDescriptor[1] |= 0x80000000u;
+        if (variant == 6) excluded.guestDescriptor[3] = (excluded.guestDescriptor[3] & ~0x30000000u) | 0x30000000u;
+        if (variant == 7) excluded.guestDescriptor[1] |= 4u << 16u;
+        Require(ShaderResources::GuestBufferBytes(excluded, 0) == (variant == 7 ? 4u : 1u), "an unproved buffer gained the formatted read extent");
+    }
+    auto empty = input;
+    empty.guestDescriptor[2] = 0;
+    Require(ShaderResources::GuestBufferBytes(empty, 0) == 0, "empty OOB2 buffer gained a read extent");
+    empty = input;
+    empty.guestDescriptor[0] = 0;
+    empty.guestDescriptor[1] = 0;
+    Require(ShaderResources::GuestBufferBytes(empty, 0) == 1, "null OOB2 buffer gained a read extent");
+    ShaderRecompiler::RecompileResult program;
+    program.bindings.push_back(input);
+    const CompiledShader shader{ShaderRecompiler::ShaderStage::Compute, &program, 0};
+    const std::array<CompiledShader, 1> stages{{shader}};
+    const auto key = ShaderResources::ContentKey(shader, false, true);
+    program.bindings[0].bufferReadExtent[0] = 0;
+    const auto changedKey = ShaderResources::ContentKey(shader, false, true);
+    Require(changedKey != key, "resource identity ignored its read extent");
+    AgcDriver::Graphics::ContentKeyDiff difference;
+    Require(ShaderResources::DiffContentKeys(key, changedKey, false, difference), "read-extent resource key could not be classified");
+    Require(difference[static_cast<std::size_t>(AgcDriver::Graphics::ContentKeyComponent::Other)], "read-extent key difference lost its field label");
+    program.bindings[0].bufferReadExtent[0] = 12;
+    AgcDriver::Pm4::DrawParameters draw{};
+    const auto ranges = AgcDriver::DriverDetail::QueuedDrawReadRanges(draw, stages);
+    const auto address = reinterpret_cast<std::uint64_t>(guestFirst.data());
+    Require(std::find(ranges.begin(), ranges.end(), std::pair<std::uint64_t, std::uint64_t>{address, address + 12}) != ranges.end(), "queued read range omitted the Y/Z tail");
+    mock = MockVulkan{};
+    mock.allowCopies = true;
+    auto context = mockContext();
+    {
+        DescriptorCache cache(context);
+        context.descriptorCache = &cache;
+        std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+        Recorder recorder(context);
+        ShaderResources resources(context, shader);
+        Require(findWrite(0).buffers[0].range >= 12, "native descriptor omitted the Y/Z tail");
+        ShaderResources::MoveProof proof;
+        auto same = resources.MovedDispatchBuffers(shader, &recorder, 0, proof);
+        Require(same.has_value() && same->empty(), "unchanged expanded dispatch buffer looked moved");
+        const auto sameDraw = resources.MovedReadOnlyBuffers(stages, recorder, nullptr);
+        Require(sameDraw.has_value() && sameDraw->empty(), "unchanged expanded draw buffer looked moved");
+        auto movedProgram = program;
+        movedProgram.bindings[0].guestDescriptor = descriptor(guestMovedFirst.data(), 1);
+        const CompiledShader movedShader{ShaderRecompiler::ShaderStage::Compute, &movedProgram, 0};
+        const std::array<CompiledShader, 1> movedStages{{movedShader}};
+        const auto moved = resources.MovedDispatchBuffers(movedShader, &recorder, 0, proof);
+        Require(moved.has_value() && moved->size() == 1 && moved->front().size == 12, "dispatch move lost the formatted read extent");
+        const auto movedDraw = resources.MovedReadOnlyBuffers(movedStages, recorder, nullptr);
+        Require(movedDraw.has_value() && movedDraw->size() == 1 && movedDraw->front().size == 12, "draw move lost the formatted read extent");
+        recorder.Sync();
+    }
+    Require(mock.live == 0, "formatted read-extent resources leaked Vulkan objects");
+    mock = MockVulkan{};
+    context = mockContext();
+    {
+        DescriptorCache cache(context);
+        context.descriptorCache = &cache;
+        std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+        auto state = AgcDriver::Graphics::DecodeState(makeState());
+        state.color.address = address + 4;
+        state.color.bytes = 16;
+        ShaderRecompiler::RecompileResult fragment;
+        expectFailure([&] { ShaderResources resources(context, program, fragment, state.color, 0, 0); }, "aliases the render target");
+    }
+    Require(mock.live == 0, "tail-alias refusal leaked Vulkan objects");
+}
+
 void dispatchMoveTests() {
     using AgcDriver::Graphics::CompiledShader;
     using AgcDriver::Graphics::DescriptorCache;
@@ -8327,6 +8424,16 @@ void dispatchMoveTests() {
         Require(moved.has_value() && moved->size() == 1 && moved->front().address == address(nearEnd) && moved->front().size == 4096 && proof.bytes == 4096, "a moved V# with a stride overhang was snapshotted past the allocation end");
         proveAgainst(overhang, strided(nearEnd, 24, 100), proof, moved);
         Require(moved.has_value() && moved->size() == 1 && moved->front().size == 2400, "a moved V# inside the allocation was not listed at its own size");
+        {
+            auto vertex = oversized;
+            vertex.bindings[0].bufferReadBound = {8196};
+            ShaderRecompiler::RecompileResult fragment;
+            const auto color = AgcDriver::Graphics::DecodeState(makeState()).color;
+            ShaderResources drawn(context, vertex, fragment, color, 0, 0);
+            const std::array<CompiledShader, 2> stages{{{ShaderRecompiler::ShaderStage::Vertex, &vertex, 0}, {ShaderRecompiler::ShaderStage::Fragment, &fragment, 0}}};
+            const auto movedDraw = drawn.MovedReadOnlyBuffers(stages, recorder, &color);
+            Require(movedDraw.has_value() && movedDraw->empty(), "an unchanged V# the build cut to its allocation end was taken as moved by a draw whose read bound lies past that end");
+        }
         recorder.Sync();
         {
             auto* mutation = GuestAllocations::GuestAllocationsBegin_nid_postfix();
@@ -8494,6 +8601,7 @@ void resourceTests() {
     expectSingleAccepted(changed([&](auto& binding) { binding.guestDescriptor = stridedBefore(8); binding.bufferWritten = {false}; }), "a read-only strided V# whose last record runs 8 bytes into the render target");
     expectSingleFailure(changed([&](auto& binding) { binding.guestDescriptor = stridedBefore(8); binding.bufferWritten = {true}; }), "aliases the render target");
     expectSingleFailure(changed([&](auto& binding) { binding.guestDescriptor = stridedBefore(60); }), "aliases the render target");
+    expectSingleFailure(changed([&](auto& binding) { binding.guestDescriptor = stridedBefore(60); binding.bufferWritten = {false}; binding.bufferReadBound = {64}; }), "aliases the render target");
     {
         mock = MockVulkan{};
         std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
@@ -8517,6 +8625,12 @@ void resourceTests() {
         Require(moved.has_value() && moved->size() == 1 && moved->front().address == state.color.address - 236u && moved->front().size == 236, "a strided buffer that moved to run 4 bytes into the render target was not listed at its size up to the target (" + listed(moved) + ")");
         moved = movedFor(60);
         Require(moved.has_value() && moved->size() == 1 && moved->front().address == state.color.address - 180u && moved->front().size == 240, "a strided buffer that moved to run a whole stride into the render target was cut (" + listed(moved) + ")");
+        auto bounded = vertex;
+        bounded.bindings[0].bufferReadBound = {236};
+        AgcDriver::Graphics::ShaderResources boundedResources(context, bounded, fragment, state.color, 0, 0);
+        const std::array<AgcDriver::Graphics::CompiledShader, 2> boundedStages{{{ShaderRecompiler::ShaderStage::Vertex, &bounded, 0}, {ShaderRecompiler::ShaderStage::Fragment, &fragment, 0}}};
+        moved = boundedResources.MovedReadOnlyBuffers(boundedStages, recorder, &state.color);
+        Require(moved.has_value() && moved->empty(), "a cached build whose strided buffer is read 4 bytes into the render target took it as moved for the same words and target (" + listed(moved) + ")");
         recorder.Sync();
     }
     Require(mock.live == 0, "the strided buffer's moved check leaked Vulkan objects");
@@ -9049,7 +9163,7 @@ void samplerTableNonSeamlessCubeTests() {
             context.limits.maxPerStageDescriptorSamplers = count;
             context.limits.maxSamplerAnisotropy = 1.0f;
             ShaderRecompiler::RecompileResult program;
-            auto map = makeBinding(Role::ImageTableMap, static_cast<std::uint32_t>(ShaderRecompiler::RuntimeAbi::Binding::ImageTableMap), 1, std::vector<std::uint32_t>(Abi::HeaderWords + 2u));
+            auto map = makeBinding(Role::ImageTableMap, static_cast<std::uint32_t>(ShaderRecompiler::RuntimeAbi::Binding::ImageTableMap), 1, std::vector<std::uint32_t>(Abi::HeaderWords + count));
             map.guestDescriptor[Abi::HeaderVersion] = Abi::Version;
             map.guestDescriptor[Abi::HeaderSamplerCount] = count;
             map.guestDescriptor[Abi::HeaderElementFaults] = Abi::HeaderWords;
@@ -9061,7 +9175,8 @@ void samplerTableNonSeamlessCubeTests() {
                 const std::array<std::uint32_t, 4> words{0x92u | (entry == flaggedEntry ? 1u << 28u : 0u), (4u * 256u) << 12u, 0u, 0u};
                 for (std::uint32_t variant = 0; variant < Abi::SamplerEntryElements; ++variant) {
                     samplers.guestDescriptor.insert(samplers.guestDescriptor.end(), words.begin(), words.end());
-                    samplers.samplerDepthCompare.push_back(variant >= 2u);
+                    samplers.samplerDepthCompare.push_back(variant == 2u || variant == 3u);
+                    samplers.samplerIntegerBorder.push_back(false);
                 }
             }
             const auto samplerBinding = samplers.binding;
@@ -9076,7 +9191,7 @@ void samplerTableNonSeamlessCubeTests() {
                 Require(actual[Abi::HeaderSamplerCount] == count, "a non-seamless sampler changed the guest table domain");
                 Require(actual[Abi::HeaderPoisonCount] == 0u, "a non-seamless sampler table entry was poisoned");
                 for (std::uint32_t entry = 0; entry < 2u; ++entry) {
-                    Require(actual[Abi::HeaderWords + entry] == 0u, "a non-seamless sampler table entry was poisoned");
+                    Require(actual[Abi::HeaderWords + entry * Abi::SamplerEntryElements] == 0u, "a non-seamless sampler table entry was poisoned");
                 }
                 const auto& write = findWrite(samplerBinding);
                 Require(findLayoutBinding(samplerBinding).descriptorCount == count && write.type == VK_DESCRIPTOR_TYPE_SAMPLER && write.arrayElement == 0u && write.count == count && write.images.size() == count, "a non-seamless sampler table entry was left out of the descriptor writes");
@@ -9109,7 +9224,7 @@ void samplerTableCapabilityTests() {
     }};
     for (const auto& item : cases) {
         ShaderRecompiler::RecompileResult program;
-        auto map = makeBinding(Role::ImageTableMap, static_cast<std::uint32_t>(ShaderRecompiler::RuntimeAbi::Binding::ImageTableMap), 1, std::vector<std::uint32_t>(Abi::HeaderWords + 1u));
+        auto map = makeBinding(Role::ImageTableMap, static_cast<std::uint32_t>(ShaderRecompiler::RuntimeAbi::Binding::ImageTableMap), 1, std::vector<std::uint32_t>(Abi::HeaderWords + count));
         map.guestDescriptor[Abi::HeaderVersion] = Abi::Version;
         map.guestDescriptor[Abi::HeaderSamplerCount] = count;
         map.guestDescriptor[Abi::HeaderElementFaults] = Abi::HeaderWords;
@@ -9120,6 +9235,7 @@ void samplerTableCapabilityTests() {
         for (std::uint32_t variant = 0; variant < Abi::SamplerEntryElements; ++variant) {
             samplers.guestDescriptor.insert(samplers.guestDescriptor.end(), item.words.begin(), item.words.end());
             samplers.samplerDepthCompare.push_back(false);
+            samplers.samplerIntegerBorder.push_back(false);
         }
         program.bindings.push_back(std::move(samplers));
         const AgcDriver::Graphics::CompiledShader shader{ShaderRecompiler::ShaderStage::Compute, &program, 0};
@@ -9171,7 +9287,7 @@ void samplerTableDeviceLimitTests(std::optional<std::uint32_t> selected = std::n
             context.limits.maxSamplerAnisotropy = 2.0f;
             context.limits.maxSamplerLodBias = 0.5f;
             ShaderRecompiler::RecompileResult program;
-            auto map = makeBinding(Role::ImageTableMap, static_cast<std::uint32_t>(ShaderRecompiler::RuntimeAbi::Binding::ImageTableMap), 1, std::vector<std::uint32_t>(Abi::HeaderWords + 2u));
+            auto map = makeBinding(Role::ImageTableMap, static_cast<std::uint32_t>(ShaderRecompiler::RuntimeAbi::Binding::ImageTableMap), 1, std::vector<std::uint32_t>(Abi::HeaderWords + count));
             map.guestDescriptor[Abi::HeaderVersion] = Abi::Version;
             map.guestDescriptor[Abi::HeaderSamplerCount] = count;
             map.guestDescriptor[Abi::HeaderElementFaults] = Abi::HeaderWords;
@@ -9183,7 +9299,8 @@ void samplerTableDeviceLimitTests(std::optional<std::uint32_t> selected = std::n
                 const auto& words = entry == badEntry ? invalid[kind] : valid;
                 for (std::uint32_t variant = 0; variant < Abi::SamplerEntryElements; ++variant) {
                     samplers.guestDescriptor.insert(samplers.guestDescriptor.end(), words.begin(), words.end());
-                    samplers.samplerDepthCompare.push_back(variant >= 2u);
+                    samplers.samplerDepthCompare.push_back(variant == 2u || variant == 3u);
+                    samplers.samplerIntegerBorder.push_back(false);
                 }
             }
             const auto samplerBinding = samplers.binding;
@@ -9197,7 +9314,7 @@ void samplerTableDeviceLimitTests(std::optional<std::uint32_t> selected = std::n
                 std::memcpy(actual.data(), bytes.data(), bytes.size());
                 Require(actual[Abi::HeaderSamplerCount] == count && actual[Abi::HeaderPoisonCount] == 1u, "sampler device validation changed the domain or deferred poison count");
                 for (std::uint32_t entry = 0; entry < 2u; ++entry) {
-                    Require(actual[Abi::HeaderWords + entry] == (entry == badEntry ? Abi::PoisonCode(0u) : 0u), "sampler device validation poisoned the valid entry");
+                    Require(actual[Abi::HeaderWords + entry * Abi::SamplerEntryElements] == (entry == badEntry ? Abi::PoisonCode(0u) : 0u), "sampler device validation poisoned the valid entry");
                 }
                 const auto& write = findWrite(samplerBinding);
                 Require(write.type == VK_DESCRIPTOR_TYPE_SAMPLER && write.arrayElement == (1u - badEntry) * Abi::SamplerEntryElements && write.count == Abi::SamplerEntryElements && write.images.size() == Abi::SamplerEntryElements, "sampler device validation changed valid descriptor indices");
@@ -9385,8 +9502,9 @@ void tableUpdateAfterBindTests() {
     argumentLimits.descriptorIndexingLimits.maxDescriptorSetUpdateAfterBindSampledImages = 1000000;
     Require(ImageTableCapacity(argumentLimits) == 0u && SamplerTableCapacity(argumentLimits) == 0u && !ImageTableUpdateAfterBind(argumentLimits) && !SamplerTableUpdateAfterBind(argumentLimits), "tables beyond the regular descriptor limits were enabled without update-after-bind sampled images");
     argumentLimits.sampledImageUpdateAfterBind = true;
+    constexpr auto expectedSamplerCapacity = Abi::SamplerElementBudget - Abi::SamplerElementBudget % Abi::SamplerEntryElements;
     Require(ImageTableCapacity(argumentLimits) == ShaderRecompiler::RuntimeAbi::StageCount * Abi::ImageElementBudget && ImageTableUpdateAfterBind(argumentLimits), "an image table beyond the regular descriptor limits did not take the update-after-bind limits");
-    Require(SamplerTableCapacity(argumentLimits) == Abi::SamplerElementBudget && SamplerTableUpdateAfterBind(argumentLimits), "a sampler table beyond the regular descriptor limits did not take the update-after-bind limits");
+    Require(SamplerTableCapacity(argumentLimits) == expectedSamplerCapacity && SamplerTableUpdateAfterBind(argumentLimits), "a sampler table beyond the regular descriptor limits did not take the update-after-bind limits");
     auto regularLimits = argumentLimits;
     regularLimits.limits.maxPerStageDescriptorSamplers = 1048576;
     regularLimits.limits.maxPerStageDescriptorSampledImages = 1048576;
@@ -9394,7 +9512,7 @@ void tableUpdateAfterBindTests() {
     regularLimits.limits.maxDescriptorSetSamplers = 1048576;
     regularLimits.limits.maxDescriptorSetSampledImages = 1048576;
     Require(ImageTableCapacity(regularLimits) == ShaderRecompiler::RuntimeAbi::StageCount * Abi::ImageElementBudget && !ImageTableUpdateAfterBind(regularLimits), "an image table within the regular descriptor limits took the update-after-bind path");
-    Require(SamplerTableCapacity(regularLimits) == Abi::SamplerElementBudget && !SamplerTableUpdateAfterBind(regularLimits), "a sampler table within the regular descriptor limits took the update-after-bind path");
+    Require(SamplerTableCapacity(regularLimits) == expectedSamplerCapacity && !SamplerTableUpdateAfterBind(regularLimits), "a sampler table within the regular descriptor limits took the update-after-bind path");
 
     const auto tableContext = [] {
         auto context = mockContext();
@@ -9465,7 +9583,7 @@ void tableUpdateAfterBindTests() {
             DescriptorCache cache(context);
             if (cached) context.descriptorCache = &cache;
             ShaderRecompiler::RecompileResult program;
-            auto map = makeBinding(Role::ImageTableMap, static_cast<std::uint32_t>(ShaderRecompiler::RuntimeAbi::Binding::ImageTableMap), 1, std::vector<std::uint32_t>(Abi::HeaderWords + 2u));
+            auto map = makeBinding(Role::ImageTableMap, static_cast<std::uint32_t>(ShaderRecompiler::RuntimeAbi::Binding::ImageTableMap), 1, std::vector<std::uint32_t>(Abi::HeaderWords + count));
             map.guestDescriptor[Abi::HeaderVersion] = Abi::Version;
             map.guestDescriptor[Abi::HeaderSamplerCount] = count;
             map.guestDescriptor[Abi::HeaderElementFaults] = Abi::HeaderWords;
@@ -9478,6 +9596,7 @@ void tableUpdateAfterBindTests() {
             for (std::uint32_t element = 0; element < count; ++element) {
                 samplers.guestDescriptor.insert(samplers.guestDescriptor.end(), valid.begin(), valid.end());
                 samplers.samplerDepthCompare.push_back(false);
+                samplers.samplerIntegerBorder.push_back(false);
             }
             program.bindings.push_back(std::move(samplers));
             const CompiledShader shader{ShaderRecompiler::ShaderStage::Compute, &program, 0};
@@ -10580,6 +10699,13 @@ void sampleOrderTests() {
         Require(AgcDriver::Graphics::MaskedDepthRestoreRefusal(context, masked).empty(), "a single-sampled 32-bit float depth target cannot have its masked pixels put back: " + AgcDriver::Graphics::MaskedDepthRestoreRefusal(context, masked));
         ValidateSampleMask(context, masked, writing);
         ValidateSampleMask(context, masked, notWriting);
+        auto custom = masked;
+        custom.customSampleLocations = true;
+        custom.sampleLocations[0] = 1u;
+        expectFailure([&] { ValidateSampleMask(context, custom, writing); }, "putting back the masked pixels of a depth target with custom sample locations is not implemented");
+        ValidateSampleMask(context, custom, notWriting);
+        custom.depthWrite = false;
+        ValidateSampleMask(context, custom, writing);
         auto layered = masked;
         layered.renderLayers = 2;
         expectFailure([&] { ValidateSampleMask(context, layered, writing); }, "for this draw that writes depth or stencil: the early tests write them for the masked pixels, and putting back the masked pixels of a layered depth target is not implemented");
@@ -13686,6 +13812,25 @@ void unorm10_11_11TargetTests() {
     expectFailure([&] { static_cast<void>(ShaderRecompiler::Recompile(uintExport)); }, "fragment output 0 has no color export packing path");
 }
 
+struct OutputDecorations {
+    std::map<std::uint32_t, std::uint32_t> locations;
+    std::map<std::uint32_t, std::uint32_t> indices;
+};
+
+OutputDecorations outputDecorations(std::span<const std::uint32_t> words) {
+    OutputDecorations result;
+    std::set<std::uint32_t> outputs;
+    for (std::size_t at = 5; at < words.size() && (words[at] >> 16u) != 0; at += words[at] >> 16u) {
+        const auto op = static_cast<spv::Op>(words[at] & 0xffffu);
+        if (op == spv::OpVariable && words[at + 3] == spv::StorageClassOutput) outputs.insert(words[at + 2]);
+        if (op != spv::OpDecorate) continue;
+        if (words[at + 2] == spv::DecorationLocation) result.locations[words[at + 1]] = words[at + 3];
+        if (words[at + 2] == spv::DecorationIndex) result.indices[words[at + 1]] = words[at + 3];
+    }
+    std::erase_if(result.locations, [&](const auto& entry) { return !outputs.contains(entry.first); });
+    return result;
+}
+
 void unorm4_4_4_4TargetTests() {
     using ShaderRecompiler::ColorExportPacking;
     auto queue = makeState();
@@ -13861,7 +14006,8 @@ void unorm4_4_4_4TargetTests() {
             vertex.spirv = makeModule({});
             const VkPhysicalDeviceSubgroupProperties subgroup{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES};
             const std::array<AgcDriver::Graphics::CompiledShader, 2> shaders{{{ShaderRecompiler::ShaderStage::Vertex, &vertex, 0}, {ShaderRecompiler::ShaderStage::Fragment, &merged, 0}}};
-            Require(AgcDriver::Graphics::ValidateShaders(shaders, partial, subgroup, false) == std::set<std::uint32_t>{0u}, what + " lost its export to attachment 0");
+            AgcDriver::Graphics::ValidateShaders(shaders, partial, subgroup, false);
+            Require(outputDecorations(words).locations.empty(), what + " still declares a color output");
         }
         auto lacking = merging;
         const std::array<std::uint32_t, 2> noInterlock{spv::CapabilityShader, spv::CapabilityStorageImageReadWithoutFormat};
@@ -14208,25 +14354,6 @@ AgcDriver::QueueState dualSourceQueue() {
     queue.context[0x1b3] = 2;
     queue.context[0x1b4] = 2;
     return queue;
-}
-
-struct OutputDecorations {
-    std::map<std::uint32_t, std::uint32_t> locations;
-    std::map<std::uint32_t, std::uint32_t> indices;
-};
-
-OutputDecorations outputDecorations(std::span<const std::uint32_t> words) {
-    OutputDecorations result;
-    std::set<std::uint32_t> outputs;
-    for (std::size_t at = 5; at < words.size() && (words[at] >> 16u) != 0; at += words[at] >> 16u) {
-        const auto op = static_cast<spv::Op>(words[at] & 0xffffu);
-        if (op == spv::OpVariable && words[at + 3] == spv::StorageClassOutput) outputs.insert(words[at + 2]);
-        if (op != spv::OpDecorate) continue;
-        if (words[at + 2] == spv::DecorationLocation) result.locations[words[at + 1]] = words[at + 3];
-        if (words[at + 2] == spv::DecorationIndex) result.indices[words[at + 1]] = words[at + 3];
-    }
-    std::erase_if(result.locations, [&](const auto& entry) { return !outputs.contains(entry.first); });
-    return result;
 }
 
 void DualSourceBlendTests() {
@@ -15666,6 +15793,28 @@ void pipelineDeferredBuildTests() {
     const auto mainLayout = makeHandle<VkDescriptorSetLayout>();
     const auto fragmentLayout = makeHandle<VkDescriptorSetLayout>();
     Require(DefersPipelineBuild(shaders), "APS5_ASYNC_PIPELINE_WORDS=1 did not defer a pipeline with SPIR-V");
+    {
+        auto stores = fragment;
+        ShaderRecompiler::DescriptorBinding written{};
+        written.kind = ShaderRecompiler::DescriptorKind::StorageBuffer;
+        written.role = ShaderRecompiler::DescriptorRole::GuestBuffers;
+        written.count = 1;
+        written.bufferWritten = {true};
+        stores.bindings.push_back(written);
+        auto maskedShaders = shaders;
+        maskedShaders[1].program = &stores;
+        State masked{};
+        masked.depth = DepthTarget{};
+        masked.depth->format = VK_FORMAT_D32_SFLOAT;
+        masked.depthTest = true;
+        masked.depthWrite = true;
+        masked.pixelEarlyZ = true;
+        masked.quadSampleMask = {1, 0, 0, 0};
+        Require(DefersDrawPipelineBuild(context, masked, shaders), "the draw with no fragment memory writes did not defer its build");
+        Require(!DefersDrawPipelineBuild(context, masked, maskedShaders), "the draw that restores masked pixels deferred its build");
+        masked.depthWrite = false;
+        Require(DefersDrawPipelineBuild(context, masked, maskedShaders), "the draw with read-only depth did not defer its build");
+    }
     const auto created = mock.pipelineCreateCount;
     std::uint64_t hash = 1;
     {
@@ -17098,6 +17247,10 @@ int main(int argc, char** argv) {
     setenv("APS5_HEAP_MIRROR_MIB", "4", 1);
 #endif
     try {
+        if (argc == 3 && std::string_view(argv[1]) == "--depth-surface-refresh") {
+            RunDepthSurfaceReuseTests(argv[2]);
+            return 0;
+        }
         if (argc == 2 && std::string_view(argv[1]) == "--table-vram-summary") {
             tableVramSummaryTests();
             return 0;
@@ -17159,6 +17312,11 @@ int main(int argc, char** argv) {
         }
         if (argc == 2 && std::string_view(argv[1]) == "--registered-readable-retiring") {
             registeredReadableRetiringTests();
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--lease-blocks") {
+            RunGuestAllocationTests();
+            RunGuestLeaseWaitTests();
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--unused-viewport-depth") {
@@ -17445,6 +17603,10 @@ int main(int argc, char** argv) {
             std::cout << "Existing undithered alpha-to-coverage states passed\n";
             return 0;
         }
+        if (argc == 2 && (std::string_view(argv[1]) == "--buffer-read-extents" || std::string_view(argv[1]) == "--buffer-read-extents-all-written")) {
+            bufferReadExtentTests();
+            return 0;
+        }
         if (argc == 2 && (std::string_view(argv[1]) == "--resource-content-key" || std::string_view(argv[1]) == "--benchmark-resource-content-key")) {
             ResourceContentKeyTests(std::string_view(argv[1]) == "--benchmark-resource-content-key");
             return 0;
@@ -17549,6 +17711,7 @@ int main(int argc, char** argv) {
         }
         RunGuestLeaseWaitTests();
         ResourceContentKeyTests(false);
+        bufferReadExtentTests();
         stateTests();
         unitFlagsTests();
         pipelineStoreLazyBufferPoolTests();

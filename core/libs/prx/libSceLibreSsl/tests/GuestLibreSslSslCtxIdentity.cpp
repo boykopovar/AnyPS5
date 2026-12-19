@@ -18,6 +18,7 @@ constexpr std::uint64_t ReasonNullX509 = 67;
 constexpr std::uint64_t ReasonNoCertificateAssigned = 177;
 constexpr std::uint64_t ReasonNoPrivateKeyAssigned = 190;
 constexpr std::uint64_t ReasonUnknownCertificateType = 247;
+constexpr std::uint64_t ReasonKeyValuesMismatch = 116;
 constexpr int PkeyTypeEc = 408;
 
 const std::array<unsigned char, 799> CertificateA {
@@ -316,6 +317,7 @@ void KeySwapDropsMismatchedCertificate() {
 
     RequireEq(SSL_CTX_use_certificate_nid_postfix(ctx, &certificateA->x509), 1, "use_certificate");
     RequireEq(SSL_CTX_use_PrivateKey_nid_postfix(ctx, keyB), 0, "use_PrivateKey of a mismatched key");
+    RequireEq(TakeReason(), ReasonKeyValuesMismatch, "use_PrivateKey reason of a mismatched key");
     RequireEq(certificateA->x509.references, 2, "certificate reference count after a mismatched key");
     ERR_clear_error_nid_postfix();
     RequireEq(SSL_CTX_check_private_key_nid_postfix(ctx), 0, "check_private_key after a dropped certificate");
@@ -376,7 +378,9 @@ void CheckPrivateKeyExport() {
     void* keyB = LoadKey(KeyB);
 
     RequireEq(X509_check_private_key_nid_postfix(&certificate->x509, keyA), 1, "check_private_key against the matching key");
+    ERR_clear_error_nid_postfix();
     RequireEq(X509_check_private_key_nid_postfix(&certificate->x509, keyB), 0, "check_private_key against another key");
+    RequireEq(TakeReason(), ReasonKeyValuesMismatch, "check_private_key reason against another key");
     RequireEq(X509_check_private_key_nid_postfix(&other->x509, keyA), 0, "check_private_key of the second certificate against the first key");
 
     Fixture* withoutEncoding = Fabricate(CertificateA, 1);

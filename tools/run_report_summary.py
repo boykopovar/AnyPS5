@@ -49,7 +49,89 @@ def total_count(items, key):
     return total if is_finite_number(total) else None
 
 
-def render(report):
+def validate_recipe(recipe):
+    if (not isinstance(recipe, dict) or recipe.get("format") != "anyps5-recipe"
+            or type(recipe.get("version")) is not int or recipe["version"] != 1):
+        raise ValueError("expected an AnyPS5 run recipe, version 1")
+    environment = recipe.get("environment")
+    if environment is not None and (not isinstance(environment, dict) or any(not isinstance(k, str) or not isinstance(v, str) for k, v in environment.items())):
+        raise ValueError("recipe field 'environment' must be an object of strings")
+    config_files = recipe.get("configFiles")
+    if config_files is not None and (not isinstance(config_files, list) or any(not isinstance(item, str) for item in config_files)):
+        raise ValueError("recipe field 'configFiles' must be an array of strings")
+    input_setup = recipe.get("input")
+    if input_setup is not None and not isinstance(input_setup, dict):
+        raise ValueError("recipe field 'input' must be an object")
+
+
+def format_ms(value):
+    return f"{value}.00" if type(value) is int else f"{value:.2f}"
+
+
+def render_build(build):
+    if not isinstance(build, dict):
+        return None
+    parts = []
+    if isinstance(build.get("release"), str) and build["release"]:
+        parts.append(text(build["release"]))
+    if isinstance(build.get("commit"), str) and build["commit"]:
+        commit = text(build["commit"])
+        parts.append(f"commit {commit[:12]}")
+    modified = build.get("modified")
+    if type(modified) is bool:
+        parts.append("modified" if modified else "clean")
+    return ", ".join(parts) if parts else None
+
+
+def render_frame_times(run):
+    parts = []
+    frame_ms = run.get("frameMs")
+    if isinstance(frame_ms, dict):
+        percentiles = []
+        for label in ("p50", "p90", "p99"):
+            value = frame_ms.get(label)
+            if is_finite_number(value) and value >= 0:
+                percentiles.append(f"{label} {format_ms(value)} ms")
+        if percentiles:
+            parts.append(", ".join(percentiles))
+    longest = run.get("longestFrameMs")
+    if is_finite_number(longest) and longest >= 0:
+        parts.append(f"longest {format_ms(longest)} ms")
+    return "; ".join(parts) if parts else None
+
+
+def render_recipe(recipe, report_run_id):
+    validate_recipe(recipe)
+    lines = []
+    recipe_run = recipe.get("run")
+    recipe_run_id = recipe_run.get("id") if isinstance(recipe_run, dict) else None
+    if isinstance(report_run_id, str) and isinstance(recipe_run_id, str) and report_run_id != recipe_run_id:
+        lines.append("Warning: recipe run ID does not match report run ID")
+    lines.append("Recipe settings:")
+    environment = recipe.get("environment") or {}
+    if environment:
+        for name in sorted(environment):
+            lines.append(f"  - {text(name)}={text(environment[name])}")
+    else:
+        lines.append("  - environment: none recorded")
+    config_files = recipe.get("configFiles") or []
+    if config_files:
+        lines.append("  - config files: " + ", ".join(text(item) for item in config_files))
+    input_setup = recipe.get("input") or {}
+    input_parts = []
+    for key in ("script", "replay", "record"):
+        if isinstance(input_setup.get(key), str) and input_setup[key]:
+            input_parts.append(f"{key}={text(input_setup[key])}")
+    if input_setup.get("live") is True:
+        input_parts.append("live=true")
+    if input_setup.get("keyboardIgnored") is True:
+        input_parts.append("keyboardIgnored=true")
+    if input_parts:
+        lines.append("  - input: " + ", ".join(input_parts))
+    return lines
+
+
+def render(report, recipe=None):
     validate_report(report)
     game = report["game"]
     system = report["system"]
@@ -62,7 +144,11 @@ def render(report):
     title = text(game.get("name"))
     if game.get("titleId"):
         title += f" ({text(game['titleId'])})"
-    lines = ["AnyPS5 run summary", f"Generated: {text(report.get('generated'))}", f"Game: {title}"]
+    lines = ["AnyPS5 run summary", f"Generated: {text(report.get('generated'))}"]
+    build_summary = render_build(report.get("anyps5"))
+    if build_summary:
+        lines.append(f"Build: {build_summary}")
+    lines.append(f"Game: {title}")
 
     result = text(run.get("exit"))
     if run.get("exitCode") is not None:
@@ -81,6 +167,9 @@ def render(report):
         elif frames_valid and frames > 1:
             frame_summary += ", average FPS unavailable"
         lines.append(f"Rendering: {frame_summary}")
+        frame_times = render_frame_times(run)
+        if frame_times:
+            lines.append(f"Frame times: {frame_times}")
     else:
         lines.append("Rendering: milestone data was not collected")
 
@@ -99,6 +188,8 @@ def render(report):
     stop_summary = text(stop.get("kind"))
     if stop.get("reason"):
         stop_summary += f" ({text(stop['reason'])})"
+    if stop.get("source"):
+        stop_summary += f" at {text(stop['source'])}"
     if stop.get("message"):
         stop_summary += f": {text(stop['message'])}"
     lines.append(f"Stop: {stop_summary}")
@@ -138,6 +229,8 @@ def render(report):
     else:
         lines.append("Unsupported shader instructions: not collected")
 
+    if recipe is not None:
+        lines.extend(render_recipe(recipe, run.get("id")))
     if run.get("recovered"):
         lines.append("Warning: recovered report; the run ended without writing its normal report")
     if run.get("incomplete"):
@@ -305,8 +398,11 @@ def main():
             stream.reconfigure(encoding="utf-8", errors="backslashreplace")
     parser = argparse.ArgumentParser(description="Print a readable summary of a local AnyPS5 run report.")
     parser.add_argument("--triage", action="store_true", help="summarize multiple reports as JSON")
+    parser.add_argument("--recipe", type=Path, help="optional path to companion anyps5-recipe.json")
     parser.add_argument("report", type=Path, nargs="+", help="path to anyps5-report.json")
     args = parser.parse_args()
+    if args.triage and args.recipe is not None:
+        parser.error("--recipe cannot be combined with --triage")
     if not args.triage and len(args.report) != 1:
         parser.error("multiple report paths require --triage")
     try:
@@ -315,7 +411,8 @@ def main():
         if args.triage:
             print(json.dumps(triage(args.report), indent=2))
         else:
-            print(render(read_report(args.report[0])))
+            recipe = read_report(args.recipe) if args.recipe is not None else None
+            print(render(read_report(args.report[0]), recipe=recipe))
     except (OSError, UnicodeError, json.JSONDecodeError, ValueError, TypeError, AttributeError, KeyError, RecursionError) as error:
         print(f"run_report_summary: {error}", file=sys.stderr)
         return 2

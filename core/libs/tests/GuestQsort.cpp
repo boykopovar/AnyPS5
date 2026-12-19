@@ -2,11 +2,14 @@
 #include "prx/libc/include/ApplicationHeap.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include <array>
+#include <cerrno>
 #include <cstdint>
 #include <cstdlib>
 #include <cstddef>
 #include <cstdio>
 #include <cstring>
+#include <stdexcept>
+#include <string>
 #include <vector>
 
 namespace {
@@ -149,14 +152,21 @@ bool ExpectQsortRValidation() {
     int direction = 1;
     qsort_r_nid_postfix(nullptr, 0, sizeof(Element), &direction, CompareKeysWithThunk);
     qsort_r_nid_postfix(pair, 1, sizeof(Element), &direction, CompareKeysWithThunk);
+    const auto faults = [&direction](void* base, std::size_t count, std::size_t size) {
+        errno = 71;
+        try {
+            qsort_r_nid_postfix(base, count, size, &direction, nullptr);
+        } catch (const std::runtime_error& error) {
+            const std::string message = error.what();
+            return message.starts_with("qsort_r_nid_postfix") && message.find("faults on") != std::string::npos && errno == 71;
+        }
+        return false;
+    };
+    if (!faults(pair, 2, sizeof(Element)) || pair[0].tag != 0 || pair[1].tag != 1) return false;
+    if (!faults(nullptr, 2, sizeof(Element))) return false;
+    Element zeroSize[7] = {};
+    if (!faults(zeroSize, 7, 0)) return false;
     bool threw = false;
-    try {
-        qsort_r_nid_postfix(pair, 2, sizeof(Element), &direction, nullptr);
-    } catch (const std::invalid_argument&) {
-        threw = true;
-    }
-    if (!threw) return false;
-    threw = false;
     try {
         qsort_r_nid_postfix(nullptr, 2, sizeof(Element), &direction, CompareKeysWithThunk);
     } catch (const std::invalid_argument&) {
@@ -258,13 +268,15 @@ bool ExpectQsortSConstraints() {
     correct &= ExpectConstraint("qsort_s: bad argument", &element, 2, sizeof(Element), false);
     int direction = 1;
     const int calls = constraintCalls;
-    bool zeroSizeThrew = false;
+    bool zeroSizeFaulted = false;
+    errno = 71;
     try {
         qsort_s_nid_postfix(&element, aboveLimit - 1, 0, CompareKeysWithDirection, &direction);
-    } catch (const std::invalid_argument&) {
-        zeroSizeThrew = true;
+    } catch (const std::runtime_error& error) {
+        const std::string message = error.what();
+        zeroSizeFaulted = message.starts_with("qsort_s_nid_postfix") && message.find("faults on") != std::string::npos && errno == 71;
     }
-    if (!zeroSizeThrew) {
+    if (!zeroSizeFaulted) {
         std::fprintf(stderr, "qsort_s accepted a zero element size for SIZE_MAX >> 3 elements\n");
         correct = false;
     }
@@ -344,6 +356,19 @@ bool ExpectConsoleEdges() {
     bool correct = comparisons == 0 && bytes[0] == 3 && bytes[1] == 1 && bytes[2] == 2;
     qsort_nid_postfix(bytes, 3, 0, CountFirstByte);
     correct &= comparisons == 4 && bytes[0] == 3 && bytes[1] == 1 && bytes[2] == 2;
+    unsigned char wide[33]{};
+    for (std::size_t index = 0; index < sizeof(wide); index++) wide[index] = static_cast<unsigned char>(index);
+    const int comparisonsBeforeFault = comparisons;
+    bool zeroSizeFaulted = false;
+    errno = 71;
+    try {
+        qsort_nid_postfix(wide, 33, 0, CountFirstByte);
+    } catch (const std::runtime_error& error) {
+        const std::string message = error.what();
+        zeroSizeFaulted = message.starts_with("qsort_nid_postfix") && message.find("faults on") != std::string::npos && errno == 71;
+    }
+    correct &= zeroSizeFaulted && comparisons == comparisonsBeforeFault;
+    for (std::size_t index = 0; index < sizeof(wide); index++) correct &= wide[index] == index;
     if (!correct) std::fprintf(stderr, "qsort with a null base or comparator or zero-size elements: %d comparisons, bytes %d %d %d\n", comparisons, bytes[0], bytes[1], bytes[2]);
     return correct;
 }

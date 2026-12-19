@@ -164,7 +164,7 @@ std::uint32_t DefineBdaLookup(SpirvEmitterState& state, const char* name, bool r
     const auto outerMerge = state.module.AllocateId();
     state.module.AddFunction(spv::OpBranch, outer);
     EmitLabel(state, outer);
-    state.module.AddFunction(spv::OpLoopMerge, outerMerge, outerContinue, spv::LoopControlDontUnrollMask);
+    state.module.AddFunction(spv::OpLoopMerge, outerMerge, outerContinue, state.allowBdaLookupUnroll ? spv::LoopControlMaskNone : spv::LoopControlDontUnrollMask);
     state.module.AddFunction(spv::OpBranch, outerBody);
     EmitLabel(state, outerBody);
     std::vector<std::uint32_t> exits{spv::OpPhi, resultType, state.module.AllocateId()};
