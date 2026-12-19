@@ -247,12 +247,27 @@ void TestHasPropertyForKey(JSGlobalContextRef ctx) {
 
 }
 
+void TestJsonEscapeThroughBridge() {
+    Builder builder = NewBuilder();
+    Append8(builder, "x");
+    const char latin1[] = "a\"\\\n<\x7f\xe9";
+    _ZN3WTF8JSONImpl5Value12escapeStringERNS_13StringBuilderENS_10StringViewE(
+        reinterpret_cast<Jsc::WtfAbi::StringBuilder*>(&builder), {latin1, 7, true});
+    const char16_t wide[] = {u'b', 0x2028, 0xd800, u'\t'};
+    _ZN3WTF8JSONImpl5Value12escapeStringERNS_13StringBuilderENS_10StringViewE(
+        reinterpret_cast<Jsc::WtfAbi::StringBuilder*>(&builder), {wide, 4, false});
+    Require(Contents(builder) == u"xa\\\"\\\\\\n\\u003C\\u007F\\u00E9b\\u2028\\uD800\\t");
+    Require(builder.is8Bit);
+    FreeBuffer(builder);
+}
+
 int main() {
     JSGlobalContextRef ctx = JSGlobalContextCreate(nullptr);
     Require(ctx != nullptr);
     TestMakeString(ctx);
     TestHasPropertyForKey(ctx);
     TestStringBuilderResize();
+    TestJsonEscapeThroughBridge();
     JSGlobalContextRelease(ctx);
     return 0;
 }
