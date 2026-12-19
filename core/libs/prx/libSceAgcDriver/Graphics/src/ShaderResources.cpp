@@ -9137,13 +9137,26 @@ void ShaderResources::MarkGpuWrites(Recorder& recorder, const DrawBindings* draw
     // nor marked as a direct write, so CPU reads of its memory never wait for this work.
     recorder.NotePendingWrites(guestMemory.Writes());
     std::vector<std::pair<std::uint64_t, std::uint64_t>> reachable;
+    std::shared_ptr<const Recorder::ReadList> reachSpace;
     if (usesBda && !bdaReadOnly) {
-        guestMemory.AddressStores(reachable);
-        recorder.NotePendingReach(reachable);
+        if (!RuntimeSwitches::Set(RuntimeSwitch::NoSharedReachList)) {
+            if (auto split = guestMemory.SplitAddressStores()) {
+                reachSpace = std::move(split->space);
+                reachable = std::move(split->own);
+                recorder.NotePendingReachList(reachSpace);
+                if (!reachable.empty()) recorder.NotePendingReach(reachable);
+            } else {
+                guestMemory.AddressStores(reachable);
+                recorder.NotePendingReach(reachable);
+            }
+        } else {
+            guestMemory.AddressStores(reachable);
+            recorder.NotePendingReach(reachable);
+        }
     }
     guestMemory.MarkDirectWrites(recorder);
-    guestMemory.NoteCarriedShadows(recorder, reachable);
-    guestMemory.NotePassShadows(recorder, reachable);
+    guestMemory.NoteCarriedShadows(recorder, reachable, reachSpace.get());
+    guestMemory.NotePassShadows(recorder, reachable, reachSpace.get());
     if (!BuildProfiled()) return;
     auto& counters = BufferWrites();
     // Recorded uses only (dispatches and recorded draws): a synchronous draw writes back in
