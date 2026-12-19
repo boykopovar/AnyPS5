@@ -105,20 +105,50 @@ T* Field(WebRtcNetworkManagerBase* manager, std::size_t offset) {
     return reinterpret_cast<T*>(reinterpret_cast<std::uintptr_t>(manager) + offset);
 }
 
-bool WellFormedAllocation(const void* storage, std::size_t bytes) {
+bool ExtractAllocationOwner(const void* storage, std::size_t bytes, const void*& owner) {
+    if (!storage)
+        return false;
+    if (bytes < GuestStringStorage::LargeAllocation) {
+        owner = storage;
+        return true;
+    }
+    const auto address = reinterpret_cast<std::uintptr_t>(storage);
+    if (address < sizeof(void*))
+        return false;
     void* allocation = nullptr;
-    return bytes < GuestStringStorage::LargeAllocation ||
-           (GuestPtr<void* const>(static_cast<void* const*>(storage) - 1).CopyIn(allocation) && allocation);
+    if (!GuestPtr<void* const>(static_cast<void* const*>(storage) - 1).CopyIn(allocation) || !allocation)
+        return false;
+    const auto rawAddress = reinterpret_cast<std::uintptr_t>(allocation);
+    if (rawAddress > address)
+        return false;
+    const auto distance = address - rawAddress;
+    if (distance < sizeof(void*) || distance > GuestStringStorage::AllocationPadding)
+        return false;
+    owner = allocation;
+    return true;
 }
 
-bool WellFormedString(const WebRtcGuestString& string) {
+void RecordOwner(const void* owner, std::unordered_set<const void*>& owners, const char* message) {
+    if (!owner || !owners.insert(owner).second)
+        throw std::invalid_argument(message);
+}
+
+bool ValidateOwnedAllocation(const void* storage, std::size_t bytes, std::unordered_set<const void*>& owners, const char* message) {
+    const void* owner = nullptr;
+    if (!ExtractAllocationOwner(storage, bytes, owner))
+        return false;
+    RecordOwner(owner, owners, message);
+    return true;
+}
+
+bool WellFormedString(const WebRtcGuestString& string, std::unordered_set<const void*>& owners, const char* message) {
     if (string.capacity < WebRtcGuestStringInlineCapacity || string.size > string.capacity)
         return false;
     if (string.capacity == WebRtcGuestStringInlineCapacity)
         return true;
     if (!string.pointer || string.capacity == std::numeric_limits<std::uint64_t>::max())
         return false;
-    return WellFormedAllocation(string.pointer, string.capacity + 1);
+    return ValidateOwnedAllocation(string.pointer, string.capacity + 1, owners, message);
 }
 
 void ReleaseString(const WebRtcGuestString& string) {
@@ -126,17 +156,18 @@ void ReleaseString(const WebRtcGuestString& string) {
         GuestStringStorage::Deallocate(string.pointer, string.capacity + 1);
 }
 
-bool WellFormedAddresses(const WebRtcNetwork& network) {
+bool WellFormedAddresses(const WebRtcNetwork& network, std::unordered_set<const void*>& owners, const char* message) {
     const auto begin = reinterpret_cast<std::uintptr_t>(network.ipsBegin);
     const auto end = reinterpret_cast<std::uintptr_t>(network.ipsEnd);
     const auto capacity = reinterpret_cast<std::uintptr_t>(network.ipsCapacity);
     if (!begin)
         return !end && !capacity;
     return begin <= end && end <= capacity && (end - begin) % sizeof(WebRtcInterfaceAddress) == 0 &&
-           (capacity - begin) % sizeof(WebRtcInterfaceAddress) == 0 && WellFormedAllocation(network.ipsBegin, capacity - begin);
+           (capacity - begin) % sizeof(WebRtcInterfaceAddress) == 0 &&
+           ValidateOwnedAllocation(network.ipsBegin, capacity - begin, owners, message);
 }
 
-bool WellFormedNetworkVector(const WebRtcNetworkManagerBase& manager) {
+bool WellFormedNetworkVector(const WebRtcNetworkManagerBase& manager, std::unordered_set<const void*>& owners, const char* message) {
     const auto begin = reinterpret_cast<std::uintptr_t>(manager.networksBegin);
     const auto end = reinterpret_cast<std::uintptr_t>(manager.networksEnd);
     const auto capacity = reinterpret_cast<std::uintptr_t>(manager.networksCapacity);
@@ -144,21 +175,36 @@ bool WellFormedNetworkVector(const WebRtcNetworkManagerBase& manager) {
         return !end && !capacity;
     return begin % alignof(WebRtcNetwork*) == 0 && begin <= end && end <= capacity &&
            (end - begin) % sizeof(WebRtcNetwork*) == 0 && (capacity - begin) % sizeof(WebRtcNetwork*) == 0 &&
-           WellFormedAllocation(manager.networksBegin, capacity - begin);
+           ValidateOwnedAllocation(manager.networksBegin, capacity - begin, owners, message);
 }
 
-void ValidateNetwork(WebRtcNetwork* network, std::unordered_set<const WebRtcNetwork*>& seen, const char* message) {
+void ValidateSignal(WebRtcSigslotSignal* signal, std::unordered_set<const void*>& owners, const char* message) {
+    WebRtcSigslotCheckSignal(signal);
+    WebRtcSigslotSignal image{};
+    if (!GuestPtr<const WebRtcSigslotSignal>(signal).CopyIn(image))
+        throw std::invalid_argument(message);
+    auto* it = image.connectedSlots.next;
+    for (std::uint64_t index = 0; index < image.connectedSlotCount; ++index) {
+        RecordOwner(it, owners, message);
+        WebRtcSigslotListLinks links{};
+        if (!GuestPtr<const WebRtcSigslotListLinks>(it).CopyIn(links))
+            throw std::invalid_argument(message);
+        it = links.next;
+    }
+}
+
+void ValidateNetwork(WebRtcNetwork* network, std::unordered_set<const void*>& owners, const char* message) {
     if (!network)
         return;
-    if (!seen.insert(network).second)
-        throw std::invalid_argument(message);
+    RecordOwner(network, owners, message);
     WebRtcNetwork image{};
     if (!GuestPtr<const WebRtcNetwork>(network).CopyIn(image))
         throw std::invalid_argument(message);
-    if (!WellFormedAddresses(image) || !WellFormedString(image.key) || !WellFormedString(image.description) || !WellFormedString(image.name))
+    if (!WellFormedAddresses(image, owners, message) || !WellFormedString(image.key, owners, message) ||
+        !WellFormedString(image.description, owners, message) || !WellFormedString(image.name, owners, message))
         throw std::invalid_argument(message);
-    WebRtcSigslotCheckSignal(reinterpret_cast<WebRtcSigslotSignal*>(reinterpret_cast<std::uintptr_t>(network) + offsetof(WebRtcNetwork, signalNetworkPreferenceChanged)));
-    WebRtcSigslotCheckSignal(reinterpret_cast<WebRtcSigslotSignal*>(reinterpret_cast<std::uintptr_t>(network) + offsetof(WebRtcNetwork, signalTypeChanged)));
+    ValidateSignal(reinterpret_cast<WebRtcSigslotSignal*>(reinterpret_cast<std::uintptr_t>(network) + offsetof(WebRtcNetwork, signalNetworkPreferenceChanged)), owners, message);
+    ValidateSignal(reinterpret_cast<WebRtcSigslotSignal*>(reinterpret_cast<std::uintptr_t>(network) + offsetof(WebRtcNetwork, signalTypeChanged)), owners, message);
 }
 
 struct ValidatedMapNode {
@@ -171,7 +217,7 @@ struct ValidatedNetworkMap {
     std::vector<WebRtcNetwork*> networksInOrder;
 };
 
-ValidatedNetworkMap ValidateNetworkMap(WebRtcNetworkManagerBase* manager, const WebRtcNetworkManagerBase& image, std::unordered_set<const WebRtcNetwork*>& seen, const char* message) {
+ValidatedNetworkMap ValidateNetworkMap(WebRtcNetworkManagerBase* manager, const WebRtcNetworkManagerBase& image, std::unordered_set<const void*>& owners, const char* message) {
     NetworkMap map{};
     std::memcpy(&map, image.networksMap, sizeof(map));
     auto* const endNode = Field<NetworkMapNode>(manager, offsetof(WebRtcNetworkManagerBase, networksMap) + sizeof(void*));
@@ -197,12 +243,13 @@ ValidatedNetworkMap ValidateNetworkMap(WebRtcNetworkManagerBase* manager, const 
         pending.pop_back();
         if (result.postOrder.size() >= map.size || !visited.insert(current.node).second)
             throw std::invalid_argument(message);
+        RecordOwner(current.node, owners, message);
         NetworkMapNode copy{};
         if (!GuestPtr<const NetworkMapNode>(current.node).CopyIn(copy))
             throw std::invalid_argument(message);
-        if (copy.links.parent != current.expectedParent || !WellFormedString(copy.key))
+        if (copy.links.parent != current.expectedParent || !WellFormedString(copy.key, owners, message))
             throw std::invalid_argument(message);
-        ValidateNetwork(copy.value, seen, message);
+        ValidateNetwork(copy.value, owners, message);
         result.postOrder.push_back({current.node, copy});
         if (current.leftSpine && !copy.links.left)
             leftmost = current.node;
@@ -244,14 +291,14 @@ void APS5_VABI NetworkManagerBaseCompleteDestructor(void* object) {
         throw std::invalid_argument(message);
     auto* manager = static_cast<WebRtcNetworkManagerBase*>(object);
     WebRtcNetworkManagerBase image{};
-    if (!GuestBytes(manager).CopyIn(&image, ConstructedBytes) || !WellFormedNetworkVector(image))
+    std::unordered_set<const void*> owners;
+    if (!GuestBytes(manager).CopyIn(&image, ConstructedBytes) || !WellFormedNetworkVector(image, owners, message))
         throw std::invalid_argument(message);
-    std::unordered_set<const WebRtcNetwork*> seen;
-    ValidatedNetworkMap map = ValidateNetworkMap(manager, image, seen, message);
-    ValidateNetwork(image.ipv4AnyAddressNetwork, seen, message);
-    ValidateNetwork(image.ipv6AnyAddressNetwork, seen, message);
-    WebRtcSigslotCheckSignal(Field<WebRtcSigslotSignal>(manager, offsetof(WebRtcNetworkManagerBase, signalError)));
-    WebRtcSigslotCheckSignal(Field<WebRtcSigslotSignal>(manager, offsetof(WebRtcNetworkManagerBase, signalNetworksChanged)));
+    ValidatedNetworkMap map = ValidateNetworkMap(manager, image, owners, message);
+    ValidateNetwork(image.ipv4AnyAddressNetwork, owners, message);
+    ValidateNetwork(image.ipv6AnyAddressNetwork, owners, message);
+    ValidateSignal(Field<WebRtcSigslotSignal>(manager, offsetof(WebRtcNetworkManagerBase, signalError)), owners, message);
+    ValidateSignal(Field<WebRtcSigslotSignal>(manager, offsetof(WebRtcNetworkManagerBase, signalNetworksChanged)), owners, message);
 
     for (WebRtcNetwork* network : map.networksInOrder) {
         _ZN3rtc7NetworkD1Ev_nid_postfix(network);
