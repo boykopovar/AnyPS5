@@ -72,6 +72,15 @@ int Error() {
     return *__error_nid_postfix();
 }
 
+void WriteHostSentinel(const std::filesystem::path& path) {
+    {
+        std::ofstream out(path);
+        out << "HOST-SECRET";
+    }
+    std::error_code status;
+    Require(std::filesystem::is_regular_file(path, status) && std::filesystem::file_size(path, status) == 11 && !status);
+}
+
 void ThreadAndSessionTests(int descriptor) {
     PthreadMutex mutex = nullptr;
     Require(scePthreadMutexIsowned(&mutex) == 0);
@@ -1691,10 +1700,7 @@ void CheckDirectoryDescriptorRootClamp() {
     }
     const std::filesystem::path outsideDirectory = std::filesystem::path("..") / outside;
     Require(std::filesystem::create_directory(outsideDirectory));
-    {
-        std::ofstream out(outsideDirectory / "outside.txt");
-        out << "HOST-SECRET";
-    }
+    WriteHostSentinel(outsideDirectory / "outside.txt");
     const std::string escape = std::filesystem::absolute(outsideDirectory / "outside.txt").lexically_relative(std::filesystem::absolute(tree / "inner")).generic_string();
     Require(!escape.empty() && escape.rfind("..", 0) == 0);
     const int directory = sceKernelOpen((tree / "inner").string().c_str(), SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_DIRECTORY, 0);
@@ -1727,10 +1733,7 @@ void CheckDirectoryDescriptorApp0Alias() {
         std::ofstream out(app0 / "marker.txt");
         out << "MARKER";
     }
-    {
-        std::ofstream out(secret);
-        out << "HOST-SECRET";
-    }
+    WriteHostSentinel(secret);
     const std::string mount = "/mnt/sandbox/ANYPS5DIRFD" + stamp + "_000/app0";
     AddPathAlias_nid_no_patch(mount.c_str(), std::filesystem::canonical(app0).string().c_str());
     const int directory = sceKernelOpen(app0.string().c_str(), SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_DIRECTORY, 0);
@@ -1769,10 +1772,7 @@ void CheckDirectoryDescriptorTrailingAlias() {
         std::ofstream out(aliasDirectory / "legit.txt");
         out << "LEGIT";
     }
-    {
-        std::ofstream out(secret);
-        out << "HOST-SECRET";
-    }
+    WriteHostSentinel(secret);
     const std::string mount = "/anyps5-dirfd-mount-" + stamp;
     const std::string trailingRoot = std::filesystem::canonical(aliasDirectory).generic_string() + "/";
     AddPathAlias_nid_no_patch(mount.c_str(), trailingRoot.c_str());
@@ -1810,10 +1810,7 @@ void CheckDirectoryDescriptorSymlinkParent() {
         std::ofstream out(tree / "sub" / "file");
         out << "SUB";
     }
-    {
-        std::ofstream out(secret);
-        out << "HOST-SECRET";
-    }
+    WriteHostSentinel(secret);
     Require(symlink_nid_postfix("sub/deep", (tree / "link").string().c_str()) == 0);
     const int directory = sceKernelOpen(tree.string().c_str(), SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_DIRECTORY, 0);
     Require(directory >= 0);
@@ -1927,11 +1924,9 @@ void CheckDirectoryDescriptorShadowedRoot() {
     FileStat status{};
     Require(fstatat_nid_postfix(directory, "..", &status, 0) == 0 && (status.st_mode & 0170000) == 0040000);
     const std::filesystem::path secret = std::filesystem::path("..") / ("anyps5-dirfd-shadow-secret-" + stamp + ".txt");
-    {
-        std::ofstream out(secret);
-        out << "HOST-SECRET";
-    }
-    const std::string escape = "../../" + secret.filename().generic_string();
+    WriteHostSentinel(secret);
+    Require(std::filesystem::is_regular_file(own / "inner" / "../../.." / secret.filename()));
+    const std::string escape = "../../../" + secret.filename().generic_string();
     *__error_nid_postfix() = 0;
     Require(openat_nid_postfix(directory, escape.c_str(), SCE_KERNEL_O_RDONLY) == -1);
     Require(Error() == 2);
@@ -2501,6 +2496,14 @@ int main() {
     const auto chrootFile = guestRoot + "/file.txt";
     const int top = sceKernelOpen("/", SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_DIRECTORY, 0);
     Require(top >= 0);
+    const std::string rootedRelative = root.filename().string() + "/file.txt";
+    const int rooted = openat_nid_postfix(top, rootedRelative.c_str(), SCE_KERNEL_O_RDONLY);
+    Require(rooted >= 0);
+    char rootedByte = 0;
+    Require(sceKernelRead(rooted, &rootedByte, 1) == 1 && rootedByte == 'x');
+    Require(sceKernelClose(rooted) == 0);
+    FileStat rootedStatus{};
+    Require(fstatat_nid_postfix(top, rootedRelative.c_str(), &rootedStatus, 0) == 0 && rootedStatus.st_size == 1);
     Require(chdir_nid_postfix(guestRoot.c_str()) == 0);
     Require(fchdir_nid_postfix(top) == 0 && chroot_nid_postfix(".") == 0);
     Require(getcwd_nid_postfix(directoryPath, sizeof(directoryPath)) == directoryPath && std::strcmp(directoryPath, "/") == 0);

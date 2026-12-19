@@ -1201,7 +1201,7 @@ extern "C" int ResolvePathInDirectory_nid_no_patch(const std::filesystem::path& 
         }
         AppArchiveReady_nid_no_patch();
         std::lock_guard lock(state.mutex);
-        const std::string guest = "/" + guestDirectory->path + "/" + path;
+        const std::string guest = (guestDirectory->path.empty() ? std::string("/") : "/" + guestDirectory->path + "/") + path;
         resolved = Resolve(state, guest.c_str(), ModuleLookup::None, true, true);
         return 0;
     } catch (const std::filesystem::filesystem_error& error) {
