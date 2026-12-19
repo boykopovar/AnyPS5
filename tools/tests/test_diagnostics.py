@@ -67,6 +67,29 @@ class DiagnosticsTests(unittest.TestCase):
         self.assertNotIn("cpu", self.cli("summary", self.trace)["artifacts"][0])
         self.cli("analyze", self.trace, "--thread", "absent", code=3)
 
+    def test_trace_summary_compression_alias(self):
+        path = self.folder / "aps5-summary.jsonl"
+        plain = self.trace.with_suffix("")
+        plain.write_bytes(gzip.decompress(self.trace.read_bytes()))
+        self.trace.unlink()
+
+        def trace_item(*rows):
+            path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf8")
+            return next(item for item in self.cli("analyze", self.folder)["artifacts"] if item["kind"] == "trace")
+
+        self.assertEqual(trace_item(SUMMARY)["performance"]["frames"], 3)
+        exact = dict(SUMMARY, trace=plain.name, commit="exact")
+        self.assertEqual(trace_item(exact, SUMMARY)["metadata"]["summary"], exact)
+        self.assertIsNone(trace_item(exact, exact, SUMMARY)["metadata"]["summary"])
+        self.assertIsNone(trace_item(SUMMARY, SUMMARY)["metadata"]["summary"])
+        self.trace.write_bytes(gzip.compress(plain.read_bytes()))
+        path.write_text(json.dumps(SUMMARY), encoding="utf8")
+        traces = {item["artifact"]: item for item in self.cli("analyze", self.folder)["artifacts"] if item["kind"] == "trace"}
+        self.assertIsNone(traces[plain.name]["metadata"]["summary"])
+        self.assertEqual(traces[self.trace.name]["metadata"]["summary"], SUMMARY)
+        plain.unlink()
+        self.assertEqual(trace_item(exact)["performance"]["frames"], 3)
+
     def test_read_limit(self):
         import tracemalloc
         tracemalloc.start()
@@ -112,6 +135,17 @@ class DiagnosticsTests(unittest.TestCase):
         self.assertEqual(row["comparability"], "incomparable")
         self.assertIn("driver", row["configuration_differences"])
         self.cli("compare", path, self.trace, code=3)
+
+    def test_compare_preserves_native_configuration(self):
+        before, after = self.folder / "before.jsonl", self.folder / "after.jsonl"
+        before.write_text(json.dumps(dict(SUMMARY, scene="intro")), encoding="utf8")
+        after.write_text(json.dumps(dict(SUMMARY, resolution="1280x720", scene="battle")), encoding="utf8")
+        report = self.cli("compare", before, after, "--top", "1")
+        row = report["comparisons"][0]
+        self.assertEqual(row["native"]["configuration_differences"],
+                         {"resolution": {"baseline": SUMMARY["resolution"], "candidate": "1280x720"}})
+        self.assertEqual(row["configuration_differences"], {"resolution": [SUMMARY["resolution"]], "scene": ["intro"]})
+        self.assertEqual(report["omitted"]["/comparisons/0/configuration_differences/resolution"], 1)
 
     def test_reports(self):
         path = FIXTURES / "stop-missing-function.json"

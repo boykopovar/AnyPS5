@@ -289,6 +289,7 @@ def analyze_capture(path, options):
         files = [path]
     if not files:
         raise ValueError("no capture artifacts")
+    filenames = {file.name for file in files}
     items, summaries, errors = [], {}, []
     for file in sorted(files, key=lambda p: p.suffix != ".jsonl"):
         item = {"id": identifier(file.name), "artifact": file.name, "findings": [],
@@ -325,6 +326,9 @@ def analyze_capture(path, options):
             elif file.suffix in (".txt", ".log"):
                 mapping_data(item, file, options)
             else:
+                alternate = file.name[:-3] if file.name.endswith(".gz") else file.name + ".gz"
+                if file.name not in summaries and alternate not in filenames and alternate in summaries:
+                    summaries[file.name] = summaries[alternate]
                 data = read_document(file)
                 if isinstance(data, dict) and data.get("format") == "anyps5-report":
                     run_data(item, data)
@@ -388,7 +392,7 @@ def compare_captures(before, after):
         row = {"kind": kind, "baseline": left["artifact"], "candidate": right["artifact"]}
         if kind in ("summary", "trace") and all("window" in v and "interval_start_s" not in v for v in (a, b)):
             native = performance.compare(performance.validate(a), performance.validate(b))
-            changes = native["configuration_differences"]
+            changes = native["configuration_differences"].copy()
             row["native"] = native
         else:
             keys = set(a) | set(b) if kind == "report" else set(digest.INTERVAL_IDENTITY_KEYS) - {"commit"}
