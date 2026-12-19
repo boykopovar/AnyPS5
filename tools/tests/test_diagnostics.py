@@ -113,6 +113,17 @@ class DiagnosticsTests(unittest.TestCase):
         self.assertIn("driver", row["configuration_differences"])
         self.cli("compare", path, self.trace, code=3)
 
+    def test_compare_preserves_native_configuration(self):
+        before, after = self.folder / "before.jsonl", self.folder / "after.jsonl"
+        before.write_text(json.dumps(dict(SUMMARY, scene="intro")), encoding="utf8")
+        after.write_text(json.dumps(dict(SUMMARY, resolution="1280x720", scene="battle")), encoding="utf8")
+        report = self.cli("compare", before, after, "--top", "1")
+        row = report["comparisons"][0]
+        self.assertEqual(row["native"]["configuration_differences"],
+                         {"resolution": {"baseline": SUMMARY["resolution"], "candidate": "1280x720"}})
+        self.assertEqual(row["configuration_differences"], {"resolution": [SUMMARY["resolution"]], "scene": ["intro"]})
+        self.assertEqual(report["omitted"]["/comparisons/0/configuration_differences/resolution"], 1)
+
     def test_reports(self):
         path = FIXTURES / "stop-missing-function.json"
         data = json.loads(path.read_text(encoding="utf8"))
