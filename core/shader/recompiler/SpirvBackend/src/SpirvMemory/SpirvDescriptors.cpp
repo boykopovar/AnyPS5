@@ -190,7 +190,7 @@ std::uint32_t LoadSampledImageDescriptor(SpirvEmitterState& state, std::uint32_t
         return image;
     }
     const auto arrayIndex = ResourceForDescriptor(state, kind, resource);
-    const auto variable = SamplesCubeView(imageResource) ? state.cubeImageVariable : state.imageVariables.at(ImageBindingIndex(kind));
+    const auto variable = state.imageVariables.at(ImageBindingIndex(kind));
     if (variable == 0) {
         ExitDescriptorBindingFailure(state, kind, resource, "sampled image descriptor array was not emitted");
     }

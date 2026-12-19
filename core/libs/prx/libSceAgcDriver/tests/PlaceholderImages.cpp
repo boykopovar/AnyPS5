@@ -65,9 +65,9 @@ void CheckEveryHeap() {
                                 continue;
                             }
                             const auto shape = AgcDriver::Graphics::PlaceholderImageShapeOf(heap);
-                            const auto withoutStorageMsaa = AgcDriver::Graphics::PlaceholderImageShapeForDevice(heap, false, true);
-                            const auto withStorageMsaa = AgcDriver::Graphics::PlaceholderImageShapeForDevice(heap, true, true);
-                            const auto withoutImageInt64 = AgcDriver::Graphics::PlaceholderImageShapeForDevice(heap, true, false);
+                            const auto withoutStorageMsaa = AgcDriver::Graphics::PlaceholderImageShapeForDevice(heap, false, true, true);
+                            const auto withStorageMsaa = AgcDriver::Graphics::PlaceholderImageShapeForDevice(heap, true, true, true);
+                            const auto withoutImageInt64 = AgcDriver::Graphics::PlaceholderImageShapeForDevice(heap, true, false, true);
                             const auto where = " for heap " + std::to_string(heap);
                             const bool storage = resourceClass == ImageResourceClass::Storage;
                             const bool multisampled = dimension == RdnaImageDimension::Dim2DMsaa || dimension == RdnaImageDimension::Dim2DMsaaArray;
@@ -90,7 +90,19 @@ void CheckEveryHeap() {
             }
         }
     }
-    Require(heaps.size() == RuntimeAbi::ImageBindingCount, "not every typed image heap is reachable from an image resource: " + std::to_string(heaps.size()));
+    ImageResource cube;
+    cube.resourceClass = ImageResourceClass::Sampled;
+    cube.numericClass = IrTextureNumericClass::Float;
+    cube.dimension = RdnaImageDimension::Dim2DArray;
+    cube.cube = true;
+    const auto cubeHeap = static_cast<std::uint32_t>(DescriptorBindingForImage(cube));
+    const auto cubeShape = AgcDriver::Graphics::PlaceholderImageShapeOf(cubeHeap);
+    Require(cubeHeap == RuntimeAbi::CubeImageBinding && heaps.insert(cubeHeap).second, "a cube view shares its heap with another image type");
+    Require(cubeShape.viewType == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY && cubeShape.layers == 6u && cubeShape.flags == VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT && cubeShape.samples == VK_SAMPLE_COUNT_1_BIT,
+            "the placeholder of the cube heap cannot be viewed as a cube");
+    Require(!AgcDriver::Graphics::PlaceholderImageShapeForDevice(cubeHeap, true, true, false), "a device without cube arrays exposes a cube placeholder");
+    constexpr std::uint32_t comparedMultisampleHeaps = 2u;
+    Require(heaps.size() == RuntimeAbi::ImageBindingCount - comparedMultisampleHeaps + 1u, "not every typed image heap is reachable from an image resource: " + std::to_string(heaps.size()));
 }
 
 }

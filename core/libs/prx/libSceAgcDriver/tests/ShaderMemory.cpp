@@ -15422,7 +15422,8 @@ void verifyCubeViews() {
             if (op == spv::OpTypeSampledImage && cubes.contains(words[cursor + 2])) result.cubeSampled = true;
         }
         for (const auto& binding : recompiled.bindings) {
-            if (binding.role == DescriptorRole::GuestImages) result.cubeViews.insert(result.cubeViews.end(), binding.imageCubeView.begin(), binding.imageCubeView.end());
+            if (binding.role != DescriptorRole::GuestImages || std::ranges::none_of(binding.guestDescriptor, [](std::uint32_t word) { return word != 0u; })) continue;
+            result.cubeViews.push_back(binding.binding % static_cast<std::uint32_t>(RuntimeAbi::Binding::Count) == RuntimeAbi::CubeImageBinding);
         }
         return result;
     };

@@ -830,6 +830,7 @@ struct VulkanDevice::State {
     bool largePoints = false;
     bool sampleRateShading = false;
     bool storageImageMultisample = false;
+    bool imageCubeArray = false;
     bool storageImageWriteWithoutFormat = false;
     bool shaderClipDistance = false;
     bool shaderCullDistance = false;
@@ -2644,7 +2645,8 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly) :
     if (enabled.shaderClipDistance) state->capabilities.push_back(spv::CapabilityClipDistance);
     if (enabled.shaderCullDistance) state->capabilities.push_back(spv::CapabilityCullDistance);
     enabled.imageCubeArray = available.imageCubeArray == VK_TRUE && state->nonSeamlessCubeMap ? VK_TRUE : VK_FALSE;
-    if (enabled.imageCubeArray) state->capabilities.push_back(spv::CapabilitySampledCubeArray);
+    state->imageCubeArray = enabled.imageCubeArray == VK_TRUE;
+    if (state->imageCubeArray) state->capabilities.push_back(spv::CapabilitySampledCubeArray);
     if (enabled.shaderStorageImageWriteWithoutFormat) state->capabilities.push_back(spv::CapabilityStorageImageWriteWithoutFormat);
     if (enabled.shaderStorageImageReadWithoutFormat) state->capabilities.push_back(spv::CapabilityStorageImageReadWithoutFormat);
     state->storageImageWithoutFormat = enabled.shaderStorageImageWriteWithoutFormat == VK_TRUE && enabled.shaderStorageImageReadWithoutFormat == VK_TRUE;
@@ -5872,6 +5874,7 @@ Graphics::Context VulkanDevice::buildContext() const {
     context.wideLines = state->wideLines;
     context.maintenance5 = state->maintenance5;
     context.storageImageMultisample = state->storageImageMultisample;
+    context.imageCubeArray = state->imageCubeArray;
     context.storageImageWriteWithoutFormat = state->storageImageWriteWithoutFormat;
     context.shaderClipDistance = state->shaderClipDistance;
     context.shaderCullDistance = state->shaderCullDistance;
