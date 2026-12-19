@@ -1,5 +1,6 @@
 #include "prx/libc/include/general/LogMacros.hpp"
 #include "prx/libSceAgcDriver/Execution/include/HostStall.hpp"
+#include "prx/libSceAgcDriver/Execution/include/CompileBudget.hpp"
 #include "prx/libc/include/HostThread.hpp"
 #include "ControlFlow/GraphBuilder.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PerformanceTimer.hpp"
@@ -2165,7 +2166,7 @@ void PrebuildStageLibrary(const std::shared_ptr<VulkanDevice>& device, const Gra
     SubmitLibraryPrebuild([device, stages, stage, result = std::move(result), pushOffset] {
         const std::array<Graphics::CompiledShader, 1> shaders{{{stage, result.get(), pushOffset}}};
         try {
-            static_cast<void>(device->PrebuildGraphicsLibraries(stages, shaders));
+            static_cast<void>(device->PrebuildGraphicsLibrariesAhead(stages, shaders));
         } catch (const std::exception& error) {
             APS5_LOG_OUT("shader library prebuild skipped: %s", error.what());
         }
