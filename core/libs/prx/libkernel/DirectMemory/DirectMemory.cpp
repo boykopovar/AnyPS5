@@ -1491,6 +1491,42 @@ void RecordProtection(const void* addr, size_t len, int prot) {
     if (prot >= 0) g_protections.emplace(start, ProtectedRange{start + len, ReportedProtection(prot)});
 }
 
+std::map<std::uintptr_t, std::uintptr_t>& SharedMappings() {
+    static auto* mappings = new std::map<std::uintptr_t, std::uintptr_t>();
+    return *mappings;
+}
+
+std::atomic<std::size_t> g_sharedMappingCount{0};
+
+void EraseSharedMappingsLocked(std::uintptr_t start, std::uintptr_t end) {
+    auto& mappings = SharedMappings();
+    if (mappings.empty() || start >= end) return;
+    auto it = mappings.lower_bound(start);
+    if (it != mappings.begin() && std::prev(it)->second > start) --it;
+    while (it != mappings.end() && it->first < end) {
+        const auto rangeStart = it->first;
+        const auto rangeEnd = it->second;
+        it = mappings.erase(it);
+        if (rangeStart < start) mappings.emplace(rangeStart, start);
+        if (rangeEnd > end) it = mappings.emplace(end, rangeEnd).first;
+    }
+    g_sharedMappingCount.store(mappings.size(), std::memory_order_release);
+}
+
+void SetSharedMapping(const void* addr, size_t len, bool shared) {
+    if (len == 0) return;
+    const auto start = reinterpret_cast<std::uintptr_t>(addr);
+    const auto end = start + len;
+    if (!shared && g_sharedMappingCount.load(std::memory_order_acquire) == 0) return;
+    std::lock_guard lock(g_protectionLock);
+    EraseSharedMappingsLocked(start, end);
+    if (shared) {
+        auto& mappings = SharedMappings();
+        mappings.emplace(start, end);
+        g_sharedMappingCount.store(mappings.size(), std::memory_order_release);
+    }
+}
+
 void* MapAligned(void* addr, size_t len, int prot, int flags, size_t alignment, [[maybe_unused]] bool watch = true) {
     void* mapped = MapPlaced(addr, len, prot, flags, alignment);
 #if defined(__linux__) || defined(__APPLE__)
@@ -1537,6 +1573,7 @@ void UnmapRegistered(GuestAllocations::Mutation& mutation, void* addr, size_t le
     });
     EraseReservations(addr, len);
     RecordProtection(addr, len, -1);
+    SetSharedMapping(addr, len, false);
 }
 
 void ClearFixedTarget(GuestAllocations::Mutation& mutation, void* addr, size_t len, int flags) {
@@ -1625,6 +1662,7 @@ int DoMapDirect(void** addr, size_t len, int prot, int flags, int64_t physStart,
     if (RemapFixedIntoRegistered(mutation, placed, len, prot, flags, physStart)) {
         EraseReservations(placed, len);
         RecordProtection(placed, len, prot);
+        SetSharedMapping(placed, len, false);
         *addr = placed;
         return 0;
     }
@@ -1644,6 +1682,7 @@ int DoMapDirect(void** addr, size_t len, int prot, int flags, int64_t physStart,
     *addr = mapped;
     EraseReservations(mapped, len);
     RecordProtection(mapped, len, prot);
+    SetSharedMapping(mapped, len, false);
     Trace("map direct %p+0x%zx phys=0x%llx prot=0x%x flags=0x%x align=0x%zx", mapped, len, static_cast<unsigned long long>(physStart), prot, flags, alignment);
     return 0;
 }
@@ -1657,6 +1696,7 @@ static int MapAnonymous(void** addr, size_t len, int prot, int flags, size_t ali
     if (RemapFixedIntoRegistered(mutation, placed, len, prot, flags, -1, zero)) {
         EraseReservations(placed, len);
         RecordProtection(placed, len, prot);
+        SetSharedMapping(placed, len, false);
         *addr = placed;
         return 0;
     }
@@ -1684,6 +1724,7 @@ static int MapAnonymous(void** addr, size_t len, int prot, int flags, size_t ali
     *addr = mapped;
     EraseReservations(mapped, len);
     RecordProtection(mapped, len, prot);
+    SetSharedMapping(mapped, len, false);
     Trace("map anon %p+0x%zx prot=0x%x flags=0x%x", mapped, len, prot, flags);
     return 0;
 }
@@ -1748,6 +1789,7 @@ int DoMapAnon(void** addr, size_t len, int prot, int flags, size_t alignment, bo
                 throw std::system_error(static_cast<int>(error), std::system_category(), "Guest stack replacement commit failed");
             }
             g_protections.swap(replacement);
+            EraseSharedMappingsLocked(start, start + len);
             result = 0;
             return true;
         });
@@ -1808,6 +1850,7 @@ int DoMapFileBacked_nid_no_patch(void** addr, size_t len, int prot, int flags, i
     *addr = mapped;
     EraseReservations(mapped, len);
     RecordProtection(mapped, len, prot);
+    SetSharedMapping(mapped, len, shared);
     Trace("map file %p+0x%zx offset=0x%llx prot=0x%x flags=0x%x", mapped, len, static_cast<unsigned long long>(offset), prot, flags);
     return 0;
 #elif defined(__EMSCRIPTEN__)
@@ -1875,6 +1918,7 @@ int DoMapFileBacked_nid_no_patch(void** addr, size_t len, int prot, int flags, i
     *addr = mapped;
     EraseReservations(mapped, len);
     RecordProtection(mapped, len, prot);
+    SetSharedMapping(mapped, len, true);
     Trace("map file %p+0x%zx offset=0x%llx prot=0x%x flags=0x%x", mapped, len, static_cast<unsigned long long>(offset), prot, flags);
     return 0;
 #endif
@@ -1905,6 +1949,7 @@ int DoMapShared(void** addr, size_t len, int prot, HostSharedMemory object) {
     }
     *addr = mapped;
     RecordProtection(mapped, len, prot);
+    SetSharedMapping(mapped, len, true);
     Trace("map shared %p+0x%zx prot=0x%x", mapped, len, prot);
     return 0;
 }
@@ -2374,6 +2419,37 @@ bool QueryDirectMapping(std::uintptr_t address, std::uintptr_t* start, std::uint
     }
     if (*end - address > ahead) *end = address + ahead;
     return true;
+}
+
+bool QueryNextDirectMapping(std::uintptr_t address, std::uintptr_t limit, std::uintptr_t* start, std::uintptr_t* end, std::uint64_t* offset) {
+    if (address >= limit) return false;
+    std::lock_guard lock(g_directLock);
+    const auto next = g_directMappings.upper_bound(address);
+    if (next != g_directMappings.begin()) {
+        const auto prev = std::prev(next);
+        if (address < prev->second.end) {
+            *start = prev->first;
+            *end = prev->second.end;
+            *offset = prev->second.phys;
+            return true;
+        }
+    }
+    if (next != g_directMappings.end() && next->first < limit) {
+        *start = next->first;
+        *end = next->second.end;
+        *offset = next->second.phys;
+        return true;
+    }
+    return false;
+}
+
+bool QuerySharedMapping(std::uintptr_t start, std::uintptr_t end) {
+    if (start >= end || g_sharedMappingCount.load(std::memory_order_acquire) == 0) return false;
+    std::lock_guard lock(g_protectionLock);
+    const auto& mappings = SharedMappings();
+    const auto next = mappings.upper_bound(start);
+    if (next != mappings.begin() && std::prev(next)->second > start) return true;
+    return next != mappings.end() && next->first < end;
 }
 
 bool DirectMemoryUse(const std::uintptr_t* bounds, std::size_t count, std::uint64_t* direct, std::uint64_t* mapped) {
