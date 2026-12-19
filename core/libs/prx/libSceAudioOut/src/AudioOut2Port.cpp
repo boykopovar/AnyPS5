@@ -312,6 +312,7 @@ int APS5_VABI sceAudioOut2PortCreate(AudioOut2ContextHandle ctx, const AudioOut2
         }
     }
     std::lock_guard lock(g_portsLock);
+    if (AudioOut2FindContext(ctx) != context) return SCE_AUDIO_OUT2_ERROR_INVALID_HANDLE;
     std::size_t index = 0;
     while (index < g_ports.size() && g_ports[index].used) index++;
     if (index == g_ports.size()) g_ports.emplace_back();
