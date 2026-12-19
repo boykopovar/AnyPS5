@@ -606,6 +606,10 @@ void QueuedReadKeepsThePromotedImageTrapped() {
         std::puts("queued read case skipped, the draw pipeline is off");
         return;
     }
+    if (std::getenv("APS5_NO_QUEUED_DRAW_READ_ORDER") != nullptr) {
+        std::puts("queued read case skipped, APS5_NO_QUEUED_DRAW_READ_ORDER keeps queued draws from holding reads");
+        return;
+    }
     const RingScope scope(true, 1000);
     ArenaSurface surface;
     const auto begin = AddressOf(surface.Texels());
