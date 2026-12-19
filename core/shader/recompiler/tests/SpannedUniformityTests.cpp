@@ -120,6 +120,22 @@ void expectMalformedInstruction(std::uint32_t count) {
     failed = true;
 }
 
+void expectIdPastBound() {
+    Module module;
+    module.words[3] = First;
+    module.function(Main);
+    module.emit(spv::OpLabel, {First});
+    module.barrier();
+    module.end();
+    try {
+        static_cast<void>(ShaderRecompiler::SpannedBarrierInDivergentFlow(module.words, {}));
+    } catch (const std::runtime_error&) {
+        return;
+    }
+    std::fprintf(stderr, "expected a module that defines an id past its bound to be rejected\n");
+    failed = true;
+}
+
 void expectReason(const char* name, const Module& module, const char* part) {
     const auto reason = ShaderRecompiler::SpannedBarrierInDivergentFlow(module.words, {});
     if (reason.has_value() && reason->find(part) != std::string::npos) return;
@@ -379,6 +395,7 @@ void expectOutlined(const std::string& name, bool perLane, Region kind, After af
 int main() {
     expectMalformedInstruction(0u);
     expectMalformedInstruction(2u);
+    expectIdPastBound();
     expect("a barrier under a lane comparison", selection(true), true);
     expectReason("a barrier under a lane comparison names the built-in", selection(true), "the branch at the end of block %100 on %102 decides it, and %102 comes from a load of the LocalInvocationIndex built-in");
     expectReason("a barrier under a phi joining a per-lane selection names the phi", joined([](Module& module) {
@@ -401,6 +418,15 @@ int main() {
         module.emit(spv::OpLoad, {Uint, First + 5u, First + 20u});
         module.emit(spv::OpIEqual, {Bool, First + 8u, First + 5u, Two});
     }), "comes from a load of %120, which is stored %101, which comes from a load of the LocalInvocationIndex built-in");
+    expectReason("a barrier under a variable stored a value loaded from another variable names every step", joined([](Module& module) {
+        module.emit(spv::OpVariable, {FunctionPointer, First + 5u, spv::StorageClassFunction});
+        module.emit(spv::OpVariable, {FunctionPointer, First + 10u, spv::StorageClassFunction});
+        module.emit(spv::OpStore, {First + 5u, First + 1u});
+        module.emit(spv::OpLoad, {Uint, First + 6u, First + 5u});
+        module.emit(spv::OpStore, {First + 10u, First + 6u});
+        module.emit(spv::OpLoad, {Uint, First + 11u, First + 10u});
+        module.emit(spv::OpIEqual, {Bool, First + 8u, First + 11u, Two});
+    }), "comes from a load of %110, which is stored %106, which comes from a load of %105, which is stored %101, which comes from a load of the LocalInvocationIndex built-in");
     expectReason("a barrier under an atomic result names the atomic", joined([](Module& module) {
         module.emit(spv::OpAccessChain, {WorkgroupPointer, First + 5u, Exchange, Two});
         module.emit(spv::OpAtomicIAdd, {Uint, First + 6u, First + 5u, Two, Semantics, Three});
