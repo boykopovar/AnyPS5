@@ -1371,9 +1371,22 @@ void ArchivedDirectoryDescriptorResolution() {
     Check(sceKernelClose(directory) == 0);
 }
 
+#ifdef _WIN32
+std::optional<std::filesystem::path> ShortHostRoot(const std::filesystem::path& root) {
+    std::wstring buffer(root.native().size() + 1, L'\0');
+    for (;;) {
+        const DWORD requested = static_cast<DWORD>(buffer.size());
+        const DWORD length = ::GetShortPathNameW(root.c_str(), buffer.data(), requested);
+        if (length == 0) return std::nullopt;
+        buffer.resize(length);
+        if (length < requested) return std::filesystem::path(buffer);
+    }
+}
+#endif
+
 int main(int argc, char** argv) {
     if (argc != 2) {
-        std::fprintf(stderr, "usage: guest_kernel_app_archive_tests archive|plain|mmap|mmap-failure|mmap-damaged\n");
+        std::fprintf(stderr, "usage: guest_kernel_app_archive_tests archive|plain|mmap|mmap-failure|mmap-damaged|short\n");
         return 2;
     }
     const std::string mode = argv[1];
@@ -1390,6 +1403,21 @@ int main(int argc, char** argv) {
         CheckArchiveStatfs();
         Refusals();
         Locks();
+#ifdef _WIN32
+    } else if (mode == "short") {
+        if (const auto shortRoot = ShortHostRoot(root)) std::filesystem::current_path(*shortRoot);
+        Archive(root);
+        ArchivedDirectoryDescriptorResolution();
+        FileNumbers();
+        ConcurrentArchiveDirectoryEntries();
+        DirectoryClosedThroughStream(root);
+        ArchivedDirectoryStream();
+        Reads();
+        Status();
+        CheckArchiveStatfs();
+        Refusals();
+        Locks();
+#endif
     } else if (mode == "mmap") {
         Mappings(root);
     } else if (mode == "mmap-failure" || mode == "mmap-damaged") {

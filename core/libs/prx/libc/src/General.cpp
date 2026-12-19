@@ -496,7 +496,7 @@ void RejectNonDirectory(const std::filesystem::path& host, bool archived) {
         (archived && AppArchiveOnly_nid_no_patch(target) && !AppArchiveHasDirectory_nid_no_patch(target)))
         throw std::filesystem::filesystem_error("Guest path with a trailing slash is not a directory", host, std::make_error_code(std::errc::not_a_directory));
 }
-static std::optional<std::filesystem::path> HostRelative(const std::filesystem::path& host, const std::filesystem::path& root) {
+static std::optional<std::filesystem::path> RelativeComponents(const std::filesystem::path& host, const std::filesystem::path& root) {
     auto hostPart = host.begin();
     for (auto rootPart = root.begin(); rootPart != root.end(); ++rootPart) {
         if (rootPart->empty()) continue;
@@ -513,6 +513,29 @@ static std::optional<std::filesystem::path> HostRelative(const std::filesystem::
     std::filesystem::path relative;
     for (; hostPart != host.end(); ++hostPart) relative /= *hostPart;
     return relative;
+}
+#ifdef _WIN32
+static std::optional<std::filesystem::path> LongHostPath(const std::filesystem::path& path) {
+    std::wstring buffer(MAX_PATH, L'\0');
+    for (;;) {
+        const DWORD requested = static_cast<DWORD>(buffer.size());
+        const DWORD length = ::GetLongPathNameW(path.c_str(), buffer.data(), requested);
+        if (length == 0) return std::nullopt;
+        buffer.resize(length);
+        if (length < requested) return std::filesystem::path(buffer);
+    }
+}
+#endif
+static std::optional<std::filesystem::path> HostRelative(const std::filesystem::path& host, const std::filesystem::path& root) {
+    if (const auto relative = RelativeComponents(host, root)) return relative;
+#ifdef _WIN32
+    const auto longHost = LongHostPath(host);
+    const auto longRoot = LongHostPath(root);
+    if (!longHost || !longRoot) return std::nullopt;
+    return RelativeComponents(*longHost, *longRoot);
+#else
+    return std::nullopt;
+#endif
 }
 struct GuestSpelling {
     std::string path;
