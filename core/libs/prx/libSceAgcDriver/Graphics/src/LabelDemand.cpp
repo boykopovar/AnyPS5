@@ -1,0 +1,220 @@
+#include "prx/libSceAgcDriver/Graphics/include/LabelDemand.hpp"
+#include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libSceAgcDriver/Execution/include/PerformanceTimer.hpp"
+#include "prx/libSceAgcDriver/Execution/include/PerformanceTrace.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Context.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
+#include "prx/libc/include/GuestWriteWatch.hpp"
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstdlib>
+#include <mutex>
+#include <thread>
+#include <vector>
+
+namespace AgcDriver::Graphics::LabelDemand {
+
+#ifdef _WIN32
+
+namespace {
+
+constexpr std::uint64_t PageBytes = 4096;
+
+struct Traps {
+    std::mutex mutex;
+    std::vector<std::uint64_t> pages;
+    std::atomic<std::size_t> armed{0};
+};
+
+Traps& State() {
+    static auto* traps = new Traps;
+    return *traps;
+}
+
+void Count(const char* scope) {
+    PerformanceTrace::Amount(scope, 1);
+}
+
+std::size_t ClosedBytes(std::uint64_t page) {
+    std::size_t closed = 0;
+    GuestWriteWatch::GuestWriteWatchReadTraps_nid_postfix(static_cast<std::uintptr_t>(page), PageBytes, [](void* context, std::uintptr_t begin, std::uintptr_t end) { *static_cast<std::size_t*>(context) += static_cast<std::size_t>(end - begin); }, &closed);
+    return closed;
+}
+
+}
+
+bool Enabled() {
+    static const bool enabled = std::getenv("APS5_LABEL_DEMAND_TRAP") != nullptr;
+    return enabled;
+}
+
+bool Arm(const Context& context, std::uint64_t address, std::size_t bytes) {
+    if (!Enabled() || bytes == 0) return false;
+    const auto page = address & ~(PageBytes - 1);
+    if (((address + bytes - 1) & ~(PageBytes - 1)) != page) {
+        Count("Graphics.LabelDemand.refused.crosses_page");
+        return false;
+    }
+    auto& state = State();
+    {
+        std::lock_guard lock(state.mutex);
+        if (std::find(state.pages.begin(), state.pages.end(), page) != state.pages.end()) {
+            Count("Graphics.LabelDemand.shared");
+            return true;
+        }
+    }
+    if (!LabelReadTrapsReady()) {
+        Count("Graphics.LabelDemand.refused.no_resolver");
+        return false;
+    }
+    if (!ReadTrappableHostImportCovers(context, address, bytes, PageBytes)) {
+        Count("Graphics.LabelDemand.refused.import");
+        return false;
+    }
+    if (ClosedBytes(page) != 0) {
+        Count("Graphics.LabelDemand.refused.trapped");
+        return false;
+    }
+    if (!GuestWriteWatch::GuestWriteWatchTrapReads_nid_postfix(static_cast<std::uintptr_t>(page), PageBytes)) {
+        Count("Graphics.LabelDemand.refused.trap");
+        return false;
+    }
+    std::lock_guard lock(state.mutex);
+    state.pages.push_back(page);
+    state.armed.store(state.pages.size(), std::memory_order_release);
+    Count("Graphics.LabelDemand.arm");
+    return true;
+}
+
+bool Owns(std::uintptr_t begin, std::uintptr_t end) {
+    if (end - begin != PageBytes || (begin & (PageBytes - 1)) != 0) return false;
+    auto& state = State();
+    if (state.armed.load(std::memory_order_acquire) == 0) return false;
+    std::lock_guard lock(state.mutex);
+    return std::find(state.pages.begin(), state.pages.end(), static_cast<std::uint64_t>(begin)) != state.pages.end();
+}
+
+void Resolve(std::uintptr_t begin, std::uintptr_t end) {
+    if (PerformanceTrace::Configured()) PerformanceTrace::BindThread("read traps");
+    PerformanceTimer timing("LabelDemand.Resolve");
+    auto& mutex = GuestMemory::GpuMutex();
+    if (mutex.HeldByThisThread()) {
+        Count("Graphics.LabelDemand.read_under_lock");
+        Resolved(begin, end);
+        return;
+    }
+    std::unique_lock lock(mutex, std::defer_lock);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2);
+    while (!lock.try_lock()) {
+        if (std::chrono::steady_clock::now() >= deadline) {
+            Count("Graphics.LabelDemand.read_lock_busy");
+            Resolved(begin, end);
+            return;
+        }
+        std::this_thread::sleep_for(std::chrono::microseconds(20));
+    }
+    auto* recorder = Recorder::Active();
+    if (recorder != nullptr && Owns(begin, end)) {
+        const PerformanceTrace::SubmitCauseScope cause(SubmitCause::LabelRead);
+        recorder->Submit();
+        Count("Graphics.LabelDemand.read_submit");
+    }
+    Resolved(begin, end);
+}
+
+void Resolved(std::uintptr_t begin, std::uintptr_t end) {
+    static_cast<void>(end);
+    auto& state = State();
+    bool held = false;
+    {
+        std::lock_guard lock(state.mutex);
+        const auto found = std::find(state.pages.begin(), state.pages.end(), static_cast<std::uint64_t>(begin));
+        if (found != state.pages.end()) {
+            state.pages.erase(found);
+            state.armed.store(state.pages.size(), std::memory_order_release);
+            held = true;
+        }
+    }
+    if (!held) return;
+    Count("Graphics.LabelDemand.read");
+    if (Recorder::UncoverPendingLabels()) Count("Graphics.LabelDemand.read_left_pending");
+}
+
+void ReleaseAll() {
+    auto& state = State();
+    if (state.armed.load(std::memory_order_acquire) == 0) return;
+    std::vector<std::uint64_t> pages;
+    {
+        std::lock_guard lock(state.mutex);
+        pages.swap(state.pages);
+        state.armed.store(0, std::memory_order_release);
+    }
+    for (const auto page : pages) {
+        if (ClosedBytes(page) != PageBytes) Count("Graphics.LabelDemand.opened");
+        GuestWriteWatch::GuestWriteWatchReleaseReads_nid_postfix(static_cast<std::uintptr_t>(page), PageBytes);
+        Count("Graphics.LabelDemand.release");
+    }
+}
+
+std::size_t Armed() {
+    return State().armed.load(std::memory_order_acquire);
+}
+
+bool StillClosed() {
+    auto& state = State();
+    if (state.armed.load(std::memory_order_acquire) == 0) return true;
+    static std::atomic<std::int64_t> lastCheck{0};
+    const auto now = std::chrono::steady_clock::now().time_since_epoch().count();
+    const auto interval = std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::microseconds(250)).count();
+    auto last = lastCheck.load(std::memory_order_relaxed);
+    if (now - last < interval || !lastCheck.compare_exchange_strong(last, now, std::memory_order_acq_rel)) return true;
+    std::vector<std::uint64_t> pages;
+    {
+        std::lock_guard lock(state.mutex);
+        pages = state.pages;
+    }
+    for (const auto page : pages) {
+        if (ClosedBytes(page) == PageBytes) continue;
+        Count("Graphics.LabelDemand.opened_pending");
+        return false;
+    }
+    return true;
+}
+
+#else
+
+bool Enabled() {
+    return false;
+}
+
+bool Arm(const Context&, std::uint64_t, std::size_t) {
+    return false;
+}
+
+bool Owns(std::uintptr_t, std::uintptr_t) {
+    return false;
+}
+
+void Resolved(std::uintptr_t, std::uintptr_t) {
+}
+
+void Resolve(std::uintptr_t, std::uintptr_t) {
+}
+
+void ReleaseAll() {
+}
+
+std::size_t Armed() {
+    return 0;
+}
+
+bool StillClosed() {
+    return true;
+}
+
+#endif
+
+}

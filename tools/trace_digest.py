@@ -84,7 +84,7 @@ def allocation_text(record):
     return "Allocations / frees: " + ", ".join(f"{markdown_text(name)} {allocation_cell(pools[name])}" for name in allocation_pools([pools]))
 
 
-SUBMIT_CAUSES = ("label_deadline", "batch_cap", "guest_wait", "end_of_submission", "open_work", "other")
+SUBMIT_CAUSES = ("label_deadline", "batch_cap", "guest_wait", "end_of_submission", "open_work", "label_read", "other")
 
 
 def per_present_counts(record, field, required):

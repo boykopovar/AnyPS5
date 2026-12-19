@@ -3,6 +3,7 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Synchronization/LabelDeadlines.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Synchronization/SynchronizationStatistics.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/LabelDemand.hpp"
 #include "prx/libc/include/HostThreadLocal.hpp"
 #include "prx/libc/include/HostThreadSlot.hpp"
 #include "prx/libkernel/Time/include/SleepWake.hpp"
@@ -93,10 +94,25 @@ std::chrono::microseconds Driver::labelFlushBusyDeadline() {
     return value;
 }
 
+std::chrono::microseconds Driver::labelTrappedDeadline() {
+    static const std::chrono::microseconds value = ReadTrappedLabelDeadline(std::getenv("APS5_LABEL_TRAPPED_FLUSH_US"), labelFlushBusyDeadline());
+    return value;
+}
+
+bool Driver::pendingLabelDue(std::chrono::steady_clock::time_point now, std::chrono::microseconds deadline) {
+    const auto pending = Graphics::Recorder::PendingLabelSince();
+    if (!pending.has_value() || now - *pending < deadline) return false;
+    const auto uncovered = Graphics::Recorder::PendingUncoveredLabelSince();
+    if (uncovered.has_value() && now - *uncovered >= deadline) return true;
+    if (now - *pending >= std::max(deadline, labelTrappedDeadline())) return true;
+    if (uncovered.has_value() || Graphics::LabelDemand::StillClosed()) return false;
+    Graphics::Recorder::UncoverPendingLabels();
+    return true;
+}
+
 bool Driver::labelFlushDue() {
     if (QueuedLabelTable() && !deferredLabels().labels.empty()) Get().recordQueuedLabelsByTry(GuestMemory::GpuLockThreadTag(), pollLabelRecords);
-    const auto since = Graphics::Recorder::PendingLabelSince();
-    return since.has_value() && std::chrono::steady_clock::now() - *since >= labelFlushDeadline();
+    return pendingLabelDue(std::chrono::steady_clock::now(), labelFlushDeadline());
 }
 
 bool Driver::completionsPending() {
