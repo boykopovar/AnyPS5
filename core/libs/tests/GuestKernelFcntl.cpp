@@ -301,12 +301,9 @@ static void InternetSocketsAnswerAtMarkLikeSockatmark() {
         RequireRequestsFail(datagram, SocketOwnerRequests, GuestEaddrnotavail);
         const int stream = socket_nid_postfix(family, 1, 0);
         Require(stream >= 0);
-        const int expected = sockatmark_nid_postfix(stream);
-        const int error = *__error_nid_postfix();
+        Require(sockatmark_nid_postfix(stream) == 0);
         mark = -1;
-        const int result = ioctl_nid_postfix(stream, AtMarkRequest, &mark);
-        if (expected < 0) RequireFailure(result, error);
-        else Require(result == 0 && mark == expected);
+        Require(ioctl_nid_postfix(stream, AtMarkRequest, &mark) == 0 && mark == 0);
         RequireRequestsFail(stream, SocketOwnerRequests, GuestEaddrnotavail);
         Require(close_nid_postfix(datagram) == 0 && close_nid_postfix(stream) == 0);
     }

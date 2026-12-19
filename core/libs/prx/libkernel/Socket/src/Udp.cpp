@@ -2070,11 +2070,12 @@ int APS5_VABI sockatmark_nid_postfix(int descriptor) {
 #ifdef _WIN32
     unsigned long atmark = 0;
     if (::ioctlsocket(socket, SIOCATMARK, &atmark) != 0) return Fail(NativeError());
+    return atmark == 0;
 #else
     int atmark = 0;
     if (::ioctl(socket, SIOCATMARK, &atmark) != 0) return Fail(NativeError());
-#endif
     return atmark != 0;
+#endif
 }
 
 extern "C" bool KernelDescribeSocket_nid_no_patch(int descriptor, KernelSocketPoll::Description* description) {
