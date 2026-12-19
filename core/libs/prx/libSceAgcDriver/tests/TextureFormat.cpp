@@ -278,6 +278,12 @@ void convertedDccClearTests() {
         reject([&] { read(format, 0x80); }, "DCC clear code 1110 of converted texture format " + std::to_string(format));
         Require(read(format, 0x00) == DccKeys::Clear0000 && read(format, 0xc0) == DccKeys::Clear1111, "converted texture format " + std::to_string(format) + " must keep its 0000 and 1111 DCC clear codes");
     }
+    for (const std::uint32_t format : {31u, 35u, 38u, 42u, 45u, 49u}) {
+        reject([&] { read(format, 0x40); }, "DCC clear code 0001 of converted texture format " + std::to_string(format));
+        reject([&] { read(format, 0x80); }, "DCC clear code 1110 of converted texture format " + std::to_string(format));
+        reject([&] { read(format, 0xc0); }, "DCC clear code 1111 of converted texture format " + std::to_string(format));
+        Require(read(format, 0x00) == DccKeys::Clear0000, "converted texture format " + std::to_string(format) + " must keep its 0000 DCC clear code");
+    }
     Require(read(20, 0x40) == DccKeys::Clear0001 && read(20, 0x80) == DccKeys::Clear1110, "format 20 must keep its 0001 and 1110 DCC clear codes");
 }
 
