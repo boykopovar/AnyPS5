@@ -1,5 +1,6 @@
 #include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Shaders/ShaderRegistry.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Synchronization/LabelLedger.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Diagnostics.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Queues/WorkerAffinity.hpp"
@@ -250,7 +251,10 @@ void Driver::reportPresents(double waitedMs, std::size_t inFlight) {
 
 void Driver::ReleaseWindow(void* window) {
     std::lock_guard lock(GuestMemory::GpuMutex());
-    if (device && device->Window() == window) device.Reset();
+    if (!device || device->Window() != window) return;
+    device->CloseHandoverRequests();
+    AwaitLibraryPrebuilds();
+    device.Reset();
 }
 
 void Driver::checkShaderHotReload() {
