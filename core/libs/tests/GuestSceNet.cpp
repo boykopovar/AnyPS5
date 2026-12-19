@@ -1816,7 +1816,7 @@ static void CheckIoctl() {
         Require(sceNetIoctl(socket, 0x8004667e, &value) == 0);
         int nonblocking = -1;
         std::uint32_t length = sizeof(nonblocking);
-        Require(sceNetGetsockopt(socket, 0xffff, 0x1200, &nonblocking, &length) == 0 && nonblocking == (enabled != 0 ? 1 : 0));
+        Require(sceNetGetsockopt(socket, 0xffff, 0x1200, &nonblocking, &length) == 0 && nonblocking == (enabled != 0 ? 0x100 : 0));
         Require(fcntl_nid_postfix(socket, 3) == (enabled != 0 ? 2 | 4 : 2));
     }
     int disabled = 0;
@@ -1874,7 +1874,7 @@ static void CheckIoctl() {
         Require(ioctl_nid_postfix(socket, 0x8004667e, &request) == 0);
         int nonblocking = -1;
         std::uint32_t length = sizeof(nonblocking);
-        Require(sceNetGetsockopt(socket, 0xffff, 0x1200, &nonblocking, &length) == 0 && nonblocking == (value != 0 ? 1 : 0));
+        Require(sceNetGetsockopt(socket, 0xffff, 0x1200, &nonblocking, &length) == 0 && nonblocking == (value != 0 ? 0x100 : 0));
         Require(fcntl_nid_postfix(socket, 3) == (value != 0 ? 2 | 4 : 2));
     }
     Require(sceNetSendto(socket, payload, sizeof(payload), 0, address.data(), address.size()) == sizeof(payload));
@@ -1914,7 +1914,7 @@ static void CheckKernelStatusFlags() {
     Require(fcntl_nid_postfix(descriptor, 3) == (2 | 4));
     int enabled = 0;
     std::uint32_t length = sizeof(enabled);
-    Require(sceNetGetsockopt(descriptor, 0xffff, 0x1200, &enabled, &length) == 0 && enabled == 1);
+    Require(sceNetGetsockopt(descriptor, 0xffff, 0x1200, &enabled, &length) == 0 && enabled == 0x100);
     Require(fcntl_nid_postfix(descriptor, 4, 2) == 0);
     Require(fcntl_nid_postfix(descriptor, 3) == 2);
     length = sizeof(enabled);
@@ -3243,12 +3243,12 @@ static void CheckOnesBroadcast() {
     Require(read(socket) == 0);
     for (const int requested : {1, 0, 7}) {
         Require(sceNetSetsockopt(socket, 0xffff, 0x10000, &requested, sizeof(requested)) == 0);
-        Require(read(socket) == requested);
+        Require(read(socket) == (requested != 0 ? 0x10000 : 0));
     }
     Require(read(other) == 0);
     const std::uint8_t truncated = 1;
     Require(Failed(sceNetSetsockopt(socket, 0xffff, 0x10000, &truncated, sizeof(truncated)), 22));
-    Require(read(socket) == 7);
+    Require(read(socket) == 0x10000);
     for (const int descriptor : {socket, other}) Require(sceNetSocketClose(descriptor) == 0);
 }
 
@@ -3331,11 +3331,12 @@ static void CheckAcceptedNonblocking(int family, bool nonblocking) {
     const int status = fcntl_nid_postfix(accepted, 3);
     std::printf("Accepted IPv%d mode=%d SO_NBIO=%d F_GETFL=%d\n", family == 2 ? 4 : 6, mode, inherited, status);
     std::fflush(stdout);
-    Require(inherited == mode && status == (2 | (nonblocking ? 4 : 0)));
+    const int readback = nonblocking ? 0x100 : 0;
+    Require(inherited == readback && status == (2 | (nonblocking ? 4 : 0)));
     const int changed = 1 - mode;
     Require(sceNetSetsockopt(listener, 0xffff, 0x1200, &changed, sizeof(changed)) == 0);
     size = sizeof(inherited);
-    Require(sceNetGetsockopt(accepted, 0xffff, 0x1200, &inherited, &size) == 0 && inherited == mode);
+    Require(sceNetGetsockopt(accepted, 0xffff, 0x1200, &inherited, &size) == 0 && inherited == readback);
     struct ReceiveResult { std::int64_t bytes; int error; char value; };
     auto receive = std::async(std::launch::async, [accepted] {
         char byte = '?';
