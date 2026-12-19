@@ -22,7 +22,7 @@ bool IsRuntimeSelect(IrOpcode opcode);
 bool IsRuntimeUniformOp(IrOpcode opcode);
 bool HoldsFoldableValue(IrValue* value, std::uint32_t depth);
 
-bool ActiveMaskImplies(const IrResourcePlan& program, const IrValue* mask, const IrValue* condition);
+bool ActiveMaskImplies(const IrResourcePlan& program, const IrValue* mask, const IrValue* condition, RuntimeReadComparison reads = RuntimeReadComparison::ByOperands);
 
 inline bool ActiveMaskImplies(const IrResourcePlan& program, IrValue* mask, IrValue* condition) {
     return ActiveMaskImplies(program, static_cast<const IrValue*>(mask), static_cast<const IrValue*>(condition));

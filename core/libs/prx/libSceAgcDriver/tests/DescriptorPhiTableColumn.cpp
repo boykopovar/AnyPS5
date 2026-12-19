@@ -1,0 +1,330 @@
+#include "IntermediateRepresentation/IrProgram.hpp"
+#include "IntermediateRepresentation/IrBuilder.hpp"
+#include "Optimization/DeadCodeEliminator.hpp"
+#include "Optimization/ResourceTracker.hpp"
+#include <array>
+#include <cstdint>
+#include <cstdio>
+#include <functional>
+#include <initializer_list>
+#include <limits>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <utility>
+#include <vector>
+
+using namespace ShaderRecompiler;
+
+namespace {
+
+constexpr std::uint32_t DescriptorDwords = 8u;
+constexpr std::uint32_t StrideShift = 5u;
+constexpr std::uint32_t KeySlot = 0x40u;
+
+void require(bool condition, const std::string& message) {
+    if (!condition) throw std::runtime_error(message);
+}
+
+struct Fixture {
+    IrProgram program;
+    std::vector<IrBlock*> blocks;
+    IrBuilder builder{program};
+    std::array<IrValue*, 8> user{};
+    IrValue* heap = nullptr;
+    IrValue* keys = nullptr;
+
+    explicit Fixture(std::uint32_t count) {
+        for (std::uint32_t id = 0; id < count; ++id) {
+            auto& block = program.CreateBlock();
+            program.BlockOrder().push_back(&block);
+            BlockInfo info;
+            info.id = id;
+            info.terminator.kind = TerminatorKind::Return;
+            program.Metadata().blockInfo.push_back(info);
+            blocks.push_back(&block);
+        }
+        program.SetEntryBlock(*blocks[0]);
+        program.Resources().stage = IrShaderStage::Compute;
+        program.Resources().srtPlanComplete = true;
+        program.Resources().userDataCount = 8u;
+        builder.SetInsertionPoint(*blocks[0]);
+        for (std::uint32_t reg = 0; reg < user.size(); ++reg) user[reg] = &builder.GetUserData(static_cast<ScalarReg>(reg));
+        heap = &builder.Emit(IrOpcode::GetBufferResource, IrType::BufferResource, {user[0], user[1], user[2], user[3]});
+        keys = &builder.Emit(IrOpcode::GetBufferResource, IrType::BufferResource, {user[4], user[5], user[6], user[7]});
+    }
+
+    IrValue& At(std::uint32_t block, IrOpcode opcode, IrType type, std::initializer_list<IrValue*> arguments) {
+        builder.SetInsertionPoint(*blocks[block]);
+        return builder.Emit(opcode, type, arguments);
+    }
+
+    IrValue& Read(std::uint32_t block, IrValue& buffer, IrValue& offset) {
+        MemoryInfo memory;
+        memory.kind = ResourceKind::ScalarBuffer;
+        memory.dataBits = 32u;
+        memory.dataDwords = 1u;
+        const auto index = static_cast<std::uint32_t>(program.Resources().memoryInfo.size());
+        program.Resources().memoryInfo.push_back(memory);
+        auto& read = At(block, IrOpcode::ReadConstBuffer, IrType::U32, {&buffer, &offset});
+        read.SetFlags(MemoryFlags{index, 0u});
+        return read;
+    }
+
+    IrValue& Key(std::uint32_t block) {
+        return Read(block, *keys, builder.Constant(KeySlot));
+    }
+
+    IrValue& Offset(std::uint32_t block, IrValue& base, std::uint32_t dword) {
+        return dword == 0u ? base : At(block, IrOpcode::IAdd32, IrType::U32, {&base, &builder.Constant(dword * 4u)});
+    }
+
+    IrValue& Phi(std::uint32_t block, std::initializer_list<std::pair<std::uint32_t, IrValue*>> operands) {
+        auto& phi = At(block, IrOpcode::Phi, IrType::U32, {});
+        for (const auto& [predecessor, value] : operands) phi.AddPhiOperand(blocks[predecessor], value);
+        return phi;
+    }
+
+    void Branch(std::uint32_t from, std::uint32_t to) {
+        blocks[from]->AddBranch(blocks[to]);
+        auto& terminator = program.Metadata().blockInfo[from].terminator;
+        terminator.kind = TerminatorKind::Branch;
+        terminator.trueBlock = to;
+    }
+
+    void BranchIf(std::uint32_t from, IrValue& condition, std::uint32_t whenTrue, std::uint32_t whenFalse) {
+        blocks[from]->AddBranch(blocks[whenTrue]);
+        blocks[from]->AddBranch(blocks[whenFalse]);
+        auto& info = program.Metadata().blockInfo[from];
+        info.terminator.kind = TerminatorKind::ConditionalBranch;
+        info.terminator.trueBlock = whenTrue;
+        info.terminator.falseBlock = whenFalse;
+        info.condition = &condition;
+    }
+
+    IrValue& Condition(std::uint32_t reg) {
+        return At(0u, IrOpcode::IEqual32, IrType::Bool, {user[reg], &builder.Constant(0u)});
+    }
+
+    void Sample(std::uint32_t block, const std::array<IrValue*, DescriptorDwords>& dwords) {
+        auto& image = At(block, IrOpcode::GetImageResource, IrType::ImageResource, {dwords[0], dwords[1], dwords[2], dwords[3], dwords[4], dwords[5], dwords[6], dwords[7]});
+        auto& address = program.CreateValue(IrOpcode::MakeImageAddress, IrType::ImageAddress);
+        for (std::uint32_t argument = 0; argument < 13u; ++argument) address.AddArgument(&builder.Constant(0u));
+        blocks[block]->AppendInstruction(&address);
+        MemoryInfo texel;
+        texel.kind = ResourceKind::Image;
+        texel.imageDimension = RdnaImageDimension::Dim2D;
+        texel.imageAddressComponents = 2u;
+        texel.dmask = 0xfu;
+        texel.dataBits = 32u;
+        texel.dataDwords = 4u;
+        texel.componentCount = 4u;
+        const auto index = static_cast<std::uint32_t>(program.Resources().memoryInfo.size());
+        program.Resources().memoryInfo.push_back(texel);
+        auto& sample = At(block, IrOpcode::ImageRead, IrType::U32x4, {&image, &address, &builder.ConstantBool(true)});
+        sample.SetFlags(MemoryFlags{index, 0u});
+        At(block, IrOpcode::ReferenceU32, IrType::Void, {&At(block, IrOpcode::CompositeExtractU32x4, IrType::U32, {&sample, &builder.Constant(0u)})});
+    }
+
+    std::optional<TableColumn> Track() {
+        try {
+            ResourceTracker{}.Track(program);
+        } catch (const std::runtime_error& error) {
+            require(std::string(error.what()).find("is not a valid runtime value") != std::string::npos, std::string("tracking failed with an unexpected error: ") + error.what());
+            return std::nullopt;
+        }
+        DeadCodeEliminator{}.Eliminate(program);
+        for (const auto& source : program.Resources().descriptorSources) {
+            if (source.tableColumn && !source.tableColumn->sampler && !source.tableColumn->buffer && source.tableColumn->dwordCount == DescriptorDwords) return source.tableColumn;
+        }
+        return std::nullopt;
+    }
+};
+
+std::optional<TableColumn> PlanLiveArmKeys(bool secondKey) {
+    Fixture fixture(6u);
+    auto& first = fixture.Key(0u);
+    auto& second = secondKey ? fixture.Key(0u) : first;
+    auto& firstBase = fixture.At(0u, IrOpcode::ShiftLeftLogical32, IrType::U32, {&first, &fixture.builder.Constant(StrideShift)});
+    auto& secondBase = fixture.At(0u, IrOpcode::ShiftLeftLogical32, IrType::U32, {&second, &fixture.builder.Constant(StrideShift)});
+    std::array<IrValue*, DescriptorDwords> firstOffsets{};
+    std::array<IrValue*, DescriptorDwords> secondOffsets{};
+    for (std::uint32_t dword = 0; dword < DescriptorDwords; ++dword) {
+        firstOffsets[dword] = &fixture.Offset(0u, firstBase, dword);
+        secondOffsets[dword] = &fixture.Offset(0u, secondBase, dword);
+    }
+    auto& undefined = fixture.At(0u, IrOpcode::UndefU32, IrType::U32, {});
+    std::array<IrValue*, DescriptorDwords> dwords{};
+    dwords[0] = &fixture.Read(0u, *fixture.heap, *firstOffsets[0]);
+    fixture.BranchIf(0u, fixture.Condition(5u), 1u, 5u);
+    fixture.BranchIf(5u, fixture.Condition(6u), 2u, 3u);
+    fixture.Branch(1u, 4u);
+    fixture.Branch(2u, 4u);
+    fixture.Branch(3u, 4u);
+    for (std::uint32_t dword = 1; dword < DescriptorDwords; ++dword) {
+        auto& onFirst = fixture.Read(1u, *fixture.heap, *firstOffsets[dword]);
+        auto& onSecond = fixture.Read(2u, *fixture.heap, *secondOffsets[dword]);
+        dwords[dword] = &fixture.Phi(4u, {{2u, &onSecond}, {1u, &onFirst}, {3u, &undefined}});
+    }
+    fixture.Sample(4u, dwords);
+    return fixture.Track();
+}
+
+void CheckLiveArmKeys() {
+    require(PlanLiveArmKeys(false).has_value(), "a T# whose Phi arms all read at the dword 0 key was not planned as a table");
+    require(!PlanLiveArmKeys(true).has_value(), "a T# whose second Phi arm reads at a key loaded again was looked up at the dword 0 key");
+}
+
+std::optional<TableColumn> PlanSelectGuard(bool separateGuard) {
+    Fixture fixture(1u);
+    auto& mask = fixture.At(0u, IrOpcode::IEqual32, IrType::Bool, {&fixture.Key(0u), &fixture.builder.Constant(0u)});
+    auto& guard = separateGuard ? fixture.At(0u, IrOpcode::IEqual32, IrType::Bool, {&fixture.Key(0u), &fixture.builder.Constant(0u)}) : mask;
+    auto& low = fixture.At(0u, IrOpcode::BitwiseAnd32, IrType::U32, {fixture.user[6], &fixture.builder.Constant(1u)});
+    auto& scaled = fixture.At(0u, IrOpcode::ShiftLeftLogical32, IrType::U32, {&low, &fixture.builder.Constant(StrideShift)});
+    auto& selected = fixture.At(0u, IrOpcode::SelectU32, IrType::U32, {&guard, &scaled, &fixture.builder.Constant(64u)});
+    auto& offset = fixture.At(0u, IrOpcode::ReadFirstLane, IrType::U32, {&selected, &mask});
+    std::array<IrValue*, DescriptorDwords> dwords{};
+    for (std::uint32_t dword = 0; dword < DescriptorDwords; ++dword) dwords[dword] = &fixture.Read(0u, *fixture.heap, fixture.Offset(0u, offset, dword));
+    fixture.Sample(0u, dwords);
+    return fixture.Track();
+}
+
+void CheckSelectGuard() {
+    const auto guarded = PlanSelectGuard(false);
+    require(guarded.has_value() && guarded->maxKey == 1u && guarded->stride == 1u << StrideShift, "a first-lane select guarded by the lane mask itself was not narrowed to its scaled arm");
+    const auto separate = PlanSelectGuard(true);
+    if (!separate) return;
+    const bool reachesRecordTwo = separate->maxKey == std::numeric_limits<std::uint32_t>::max() || static_cast<std::uint64_t>(separate->maxKey) * separate->stride + separate->addend >= 64u;
+    require(reachesRecordTwo, "a first-lane select guarded by a second read of the mask's value was narrowed to its scaled arm, so the table stops before the record at byte 64");
+}
+
+std::optional<TableColumn> PlanCarriedSelectGuards(bool separateGuards) {
+    Fixture fixture(4u);
+    auto& mask = fixture.At(0u, IrOpcode::IEqual32, IrType::Bool, {&fixture.Key(0u), &fixture.builder.Constant(0u)});
+    auto& guard = separateGuards ? fixture.At(0u, IrOpcode::IEqual32, IrType::Bool, {&fixture.Key(0u), &fixture.builder.Constant(0u)}) : mask;
+    auto& laneMask = separateGuards ? fixture.At(0u, IrOpcode::IEqual32, IrType::Bool, {&fixture.Key(0u), &fixture.builder.Constant(0u)}) : mask;
+    auto& low = fixture.At(0u, IrOpcode::BitwiseAnd32, IrType::U32, {fixture.user[6], &fixture.builder.Constant(1u)});
+    auto& scaled = fixture.At(0u, IrOpcode::ShiftLeftLogical32, IrType::U32, {&low, &fixture.builder.Constant(StrideShift)});
+    fixture.BranchIf(0u, fixture.Condition(5u), 1u, 2u);
+    fixture.Branch(1u, 3u);
+    fixture.Branch(2u, 3u);
+    const auto arm = [&](std::uint32_t block, IrValue& select, IrValue& active) {
+        auto& selected = fixture.At(block, IrOpcode::SelectU32, IrType::U32, {&select, &scaled, &fixture.builder.Constant(64u)});
+        auto& offset = fixture.At(block, IrOpcode::ReadFirstLane, IrType::U32, {&selected, &active});
+        std::array<IrValue*, DescriptorDwords> reads{};
+        for (std::uint32_t dword = 0; dword < DescriptorDwords; ++dword) reads[dword] = &fixture.Read(block, *fixture.heap, fixture.Offset(block, offset, dword));
+        return reads;
+    };
+    const auto first = arm(1u, mask, mask);
+    const auto second = arm(2u, guard, laneMask);
+    std::array<IrValue*, DescriptorDwords> dwords{};
+    for (std::uint32_t dword = 0; dword < DescriptorDwords; ++dword) dwords[dword] = &fixture.Phi(3u, {{1u, first[dword]}, {2u, second[dword]}});
+    fixture.Sample(3u, dwords);
+    return fixture.Track();
+}
+
+void CheckCarriedSelectGuards() {
+    const auto guarded = PlanCarriedSelectGuards(false);
+    require(guarded.has_value() && guarded->maxKey == 1u && guarded->stride == 1u << StrideShift, "a T# carried from two arms whose first-lane selects the lane mask guards was not planned as a table over records 0 and 1");
+    const auto separate = PlanCarriedSelectGuards(true);
+    if (!separate) return;
+    const bool reachesRecordTwo = separate->maxKey == std::numeric_limits<std::uint32_t>::max() || static_cast<std::uint64_t>(separate->maxKey) * separate->stride + separate->addend >= 64u;
+    require(reachesRecordTwo, "a T# carried from two arms was bounded by the arm whose select the lane mask guards, so the table stops before the record at byte 64 that the other arm, guarded by a second read of the mask's value, can select");
+}
+
+std::optional<TableColumn> PlanLaneGuard(bool separateGuard) {
+    Fixture fixture(1u);
+    auto& mask = fixture.At(0u, IrOpcode::IEqual32, IrType::Bool, {&fixture.Key(0u), &fixture.builder.Constant(0u)});
+    auto& scaled = fixture.At(0u, IrOpcode::ShiftLeftLogical32, IrType::U32, {fixture.user[6], &fixture.builder.Constant(StrideShift)});
+    std::array<IrValue*, DescriptorDwords> dwords{};
+    for (std::uint32_t dword = 0; dword < DescriptorDwords; ++dword) {
+        auto& guard = dword != 0u && separateGuard ? fixture.At(0u, IrOpcode::IEqual32, IrType::Bool, {&fixture.Key(0u), &fixture.builder.Constant(0u)}) : mask;
+        auto& selected = fixture.At(0u, IrOpcode::SelectU32, IrType::U32, {&guard, &scaled, &fixture.builder.Constant(32u)});
+        auto& offset = fixture.At(0u, IrOpcode::ReadFirstLane, IrType::U32, {&selected, &mask});
+        dwords[dword] = &fixture.Read(0u, *fixture.heap, fixture.Offset(0u, offset, dword));
+    }
+    fixture.Sample(0u, dwords);
+    return fixture.Track();
+}
+
+void CheckLaneGuard() {
+    require(PlanLaneGuard(false).has_value(), "first-lane T# reads whose selects the lane mask guards were not planned as a table");
+    require(!PlanLaneGuard(true).has_value(), "first-lane T# reads whose selects a second read of the mask's value guards were looked up at the dword 0 record");
+}
+
+void RunDescriptorPhiCycle(bool selector) {
+    Fixture fixture(6u);
+    auto& base = fixture.At(0u, IrOpcode::ShiftLeftLogical32, IrType::U32, {fixture.user[6], &fixture.builder.Constant(StrideShift)});
+    std::array<IrValue*, DescriptorDwords> offsets{};
+    std::array<IrValue*, DescriptorDwords> header{};
+    std::array<IrValue*, DescriptorDwords> latch{};
+    std::array<IrValue*, DescriptorDwords> before{};
+    for (std::uint32_t dword = 0; dword < DescriptorDwords; ++dword) {
+        offsets[dword] = &fixture.Offset(0u, base, dword);
+        before[dword] = &fixture.Read(0u, *fixture.heap, *offsets[dword]);
+    }
+    auto& reload = fixture.Condition(5u);
+    auto& stay = fixture.Condition(7u);
+    fixture.Branch(0u, 1u);
+    fixture.Branch(1u, 2u);
+    fixture.BranchIf(2u, reload, 3u, 4u);
+    fixture.Branch(3u, 4u);
+    fixture.BranchIf(4u, stay, 1u, 5u);
+    auto& loop = fixture.program.Metadata().blockInfo[1].terminator;
+    loop.loopHeader = true;
+    loop.mergeBlock = 5u;
+    loop.continueBlock = 4u;
+    for (std::uint32_t dword = 0; dword < DescriptorDwords; ++dword) header[dword] = &fixture.Phi(1u, {{0u, before[dword]}});
+    fixture.Sample(2u, header);
+    for (std::uint32_t dword = 0; dword < DescriptorDwords; ++dword) {
+        auto& again = fixture.Read(3u, *fixture.heap, *offsets[dword]);
+        latch[dword] = &fixture.Phi(4u, {{3u, &again}, {2u, header[dword]}});
+        header[dword]->AddPhiOperand(fixture.blocks[4], latch[dword]);
+    }
+    if (selector) fixture.program.Metadata().blockInfo[5].indirectTarget = header[0];
+    require(fixture.Track().has_value(), "a T# carried around a loop and read again in it was not planned as a table");
+    for (const IrBlock* block : fixture.program.BlockOrder()) {
+        for (const IrValue* inst : block->Instructions()) {
+            if (!inst->IsPhi()) continue;
+            for (std::size_t index = 0; index < inst->ArgumentCount(); ++index) {
+                const IrValue* argument = inst->Argument(index)->Resolve();
+                if (argument->HasImmediate() || argument->Opcode() != IrOpcode::ReadConstBuffer) continue;
+                const auto& memory = fixture.program.Resources().memoryInfo[argument->Flags<MemoryFlags>().index];
+                require(!memory.planningOnly, "a Phi left after table planning still reads a T# load that is only kept for planning");
+            }
+        }
+    }
+}
+
+void CheckDeadPhiCycle() {
+    RunDescriptorPhiCycle(false);
+}
+
+void CheckSelectorPhiCycle() {
+    RunDescriptorPhiCycle(true);
+}
+
+}
+
+int main() {
+    const std::array<std::pair<const char*, std::function<void()>>, 6> checks{{
+        {"second key on a live Phi arm", CheckLiveArmKeys},
+        {"first-lane select guard", CheckSelectGuard},
+        {"carried first-lane select guards", CheckCarriedSelectGuards},
+        {"first-lane lane guard", CheckLaneGuard},
+        {"dead descriptor Phi cycle", CheckDeadPhiCycle},
+        {"descriptor Phi read as a branch selector", CheckSelectorPhiCycle},
+    }};
+    int failures = 0;
+    for (const auto& [name, check] : checks) {
+        try {
+            check();
+        } catch (const std::exception& error) {
+            std::fprintf(stderr, "%s: %s\n", name, error.what());
+            ++failures;
+        }
+    }
+    if (failures != 0) return 1;
+    std::puts("descriptor Phi table column tests passed");
+    return 0;
+}
