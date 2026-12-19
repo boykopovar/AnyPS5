@@ -1763,7 +1763,10 @@ long double APS5_VABI asinl_nid_postfix(long double x) {
 
 long double APS5_VABI frexpl_nid_postfix(long double x, int* exponent) {
     if (!std::isfinite(x)) return x;
-    return std::frexp(x, exponent);
+    int scale = 0;
+    const long double result = std::frexp(x, &scale);
+    if (!GuestCopyOut_nid_no_patch(exponent, &scale, sizeof(scale))) throw std::invalid_argument("frexpl: unwritable exponent");
+    return result;
 }
 /*
  * ====================================================
