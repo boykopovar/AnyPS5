@@ -636,7 +636,8 @@ int APS5_VABI sceKernelIsModuleLoaded(const char* name) {
     std::string copy;
     const int copied = CopyGuestString_nid_no_patch(name, 256, copy);
     if (copied == 63) return SCE_KERNEL_ERROR_ESRCH;
-    if (copied != 0) GuestFault_nid_no_patch(__func__);
+    if (copied == 14) GuestFault_nid_no_patch(__func__);
+    if (copied != 0) return SCE_KERNEL_ERROR_EFAULT;
     for (std::size_t i = 0; i < count; ++i) {
         ModuleInfo info{};
         info.st_size = sizeof(info);
