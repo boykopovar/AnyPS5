@@ -762,7 +762,7 @@ void APS5_VABI _ZTv0_n24_NSt3__113basic_ostreamIcNS_11char_traitsIcEEED0Ev_nid_p
     _ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEED0Ev_nid_postfix(AdjustVirtualBase(self));
 }
 
-constinit const GuestLocale::VirtualIosStreamVtable _ZTVNSt3__113basic_ostreamIcNS_11char_traitsIcEEEE_nid_postfix {
+extern constinit const GuestLocale::VirtualIosStreamVtable _ZTVNSt3__113basic_ostreamIcNS_11char_traitsIcEEEE_nid_postfix {
     0x08,
     {0, &_ZTINSt3__113basic_ostreamIcNS_11char_traitsIcEEEE_nid_postfix,
      {_ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEED1Ev_nid_postfix,

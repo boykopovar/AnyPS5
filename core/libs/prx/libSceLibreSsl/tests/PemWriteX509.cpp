@@ -3,6 +3,7 @@
 #include "prx/libc/include/ApplicationHeap.hpp"
 
 #include <array>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -70,6 +71,16 @@ void RequireThrows(TAction action, const char* message) {
         action();
     } catch (const std::exception&) {
         return;
+    }
+    Require(false, message);
+}
+
+template<typename TAction>
+void RequireFault(TAction action, const char* message) {
+    try {
+        action();
+    } catch (const std::runtime_error& error) {
+        if (std::string(error.what()).find("faults on") != std::string::npos) return;
     }
     Require(false, message);
 }
@@ -225,6 +236,28 @@ void Run() {
     RequireThrows([&] { PEM_write_bio_X509_nid_postfix(bio, certificate); },
                   "cached bytes that are not a TBSCertificate throw");
     std::memcpy(info->enc.enc, tbsBytes, sizeof(tbsBytes));
+
+    errno = 71;
+    RequireFault([&] { PEM_write_bio_X509_nid_postfix(bio, reinterpret_cast<LibreSslX509*>(std::uintptr_t{0x10})); },
+                 "an unreadable certificate faults");
+    Require(errno == 71, "a fault keeps errno");
+
+    certificate->certificateInfo = reinterpret_cast<void*>(std::uintptr_t{0x10});
+    RequireFault([&] { PEM_write_bio_X509_nid_postfix(bio, certificate); }, "unreadable certificate info faults");
+    certificate->certificateInfo = info;
+
+    unsigned char* const cached = info->enc.enc;
+    info->enc.enc = reinterpret_cast<unsigned char*>(std::uintptr_t{0x10});
+    RequireFault([&] { PEM_write_bio_X509_nid_postfix(bio, certificate); }, "an unreadable cached TBSCertificate faults");
+    info->enc.enc = cached;
+
+    certificate->signatureAlgorithm = reinterpret_cast<void*>(std::uintptr_t{0x10});
+    RequireFault([&] { PEM_write_bio_X509_nid_postfix(bio, certificate); }, "an unreadable signature algorithm faults");
+    certificate->signatureAlgorithm = algor;
+
+    captured.clear();
+    Require(PEM_write_bio_X509_nid_postfix(bio, certificate) == 1, "the restored certificate is written");
+    Require(captured == ExpectedPem("MBswAwIBATANBgkqhkiG9w0BAQEFAAMFAAECAwQ="), "the restored certificate matches");
 
     RequireThrows([&] { PEM_write_bio_X509_nid_postfix(nullptr, certificate); }, "a null BIO throws");
     RequireThrows([&] { PEM_write_bio_X509_nid_postfix(bio, nullptr); }, "a null certificate throws");
