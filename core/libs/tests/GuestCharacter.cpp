@@ -6,6 +6,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
+#include <stdexcept>
 
 static void Require(bool value) { if (!value) std::abort(); }
 static int ConsoleClass(int c) {
@@ -46,9 +48,39 @@ static void CheckSignedCharValues() {
     }
 }
 
+static void CheckOutOfRangeThrows() {
+    const auto throws = [](auto call) {
+        try {
+            call();
+        } catch (const std::invalid_argument&) {
+            return true;
+        }
+        return false;
+    };
+    for (const int value : {-129, 256, 0x3042, std::numeric_limits<int>::min(), std::numeric_limits<int>::max()}) {
+        Require(throws([&] { isupper_nid_postfix(value); }));
+        Require(throws([&] { islower_nid_postfix(value); }));
+        Require(throws([&] { isalpha_nid_postfix(value); }));
+        Require(throws([&] { isdigit_nid_postfix(value); }));
+        Require(throws([&] { isalnum_nid_postfix(value); }));
+        Require(throws([&] { isspace_nid_postfix(value); }));
+        Require(throws([&] { isblank_nid_postfix(value); }));
+        Require(throws([&] { iscntrl_nid_postfix(value); }));
+        Require(throws([&] { isprint_nid_postfix(value); }));
+        Require(throws([&] { isgraph_nid_postfix(value); }));
+        Require(throws([&] { ispunct_nid_postfix(value); }));
+        Require(throws([&] { isxdigit_nid_postfix(value); }));
+        Require(throws([&] { isnumber_nid_postfix(value); }));
+        Require(throws([&] { ishexnumber_nid_postfix(value); }));
+        Require(throws([&] { toupper_nid_postfix(value); }));
+        Require(throws([&] { tolower_nid_postfix(value); }));
+    }
+}
+
 int main() {
     CheckConsoleClassValues();
     CheckSignedCharValues();
+    CheckOutOfRangeThrows();
     Require(std::setlocale(LC_CTYPE, "C") != nullptr);
     for (int category = 0; category <= 6; ++category) {
         const char* result = setlocale_nid_postfix(category, "C");
