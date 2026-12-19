@@ -91,6 +91,7 @@ int APS5_VABI _sceLibcInternalThreadAtexit_nid_postfix(ThreadDestructorFunction 
 void APS5_VABI _sceLibcInternalThreadDtors_nid_postfix();
 int APS5_VABI _sceLibcInternalForceTlsDestructor_nid_postfix(KernelModule handle);
 unsigned int APS5_VABI alarm_nid_postfix(unsigned int seconds);
+std::int64_t APS5_VABI clock_nid_disambig1_nid_postfix();
 int APS5_VABI fstatvfs_nid_postfix(int descriptor, LibcStatvfs* output);
 int APS5_VABI utime_nid_postfix(const char* path, const LibcUtimbuf* times);
 int APS5_VABI getopt_nid_postfix(int count, char* const* arguments, const char* options);
