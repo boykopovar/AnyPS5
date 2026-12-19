@@ -133,6 +133,7 @@ struct CallRegistryEntry {
     std::vector<FileByteOffset> CallSites;
     bool CallSitesResolved;
     bool Weak = false;
+    std::string LinuxLookup{};
 };
 
 }

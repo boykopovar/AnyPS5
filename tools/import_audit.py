@@ -1119,8 +1119,19 @@ def read_registry(path):
         weak = entry.get("weak", False)
         if not isinstance(weak, bool):
             raise AuditError(f"{path}: entry {index} needs a boolean 'weak' field")
-        imports.append((nid, entry["library"], weak))
+        item = (nid, entry["library"], weak)
+        if "linuxLookup" in entry:
+            lookup = entry["linuxLookup"]
+            if entry["library"] or nid != entry["nid"] or lookup not in (nid, hashed_nid(nid)):
+                raise AuditError(f"{path}: entry {index} has an invalid linuxLookup")
+            item += (lookup,)
+        imports.append(item)
     return imports
+
+
+def registry_imports(imports):
+    for entry in imports:
+        yield (*entry, None) if len(entry) == 3 else entry
 
 
 def needed_registry_path(path):
@@ -1257,6 +1268,8 @@ def audit(imports, exports, stubs, libraries, modules, module_imports=None, modu
     def resolve(symbol, record):
         library = record["library"]
         hosts = exports.get(symbol, [])
+        if "linux_lookup" in record:
+            return hosts, []
         guests = (module_exports or {}).get(symbol, [])
         if library:
             selected = guest_matches(library)
@@ -1277,8 +1290,10 @@ def audit(imports, exports, stubs, libraries, modules, module_imports=None, modu
         return sorted(set(hosts) | set(guests)), guests
 
     records = {}
-    for nid, library, weak in imports:
-        record = records.setdefault((nid, library), {"nid": nid, "library": library, "references": 0, "weak": weak})
+    for nid, library, weak, lookup in registry_imports(imports):
+        record = records.setdefault((nid, library, lookup), {"nid": nid, "library": library, "references": 0, "weak": weak})
+        if lookup:
+            record["linux_lookup"] = lookup
         record["references"] += 1
         record["weak"] = record["weak"] and weak
     for module, (symbols, needed) in (module_imports or {}).items():
@@ -1289,9 +1304,9 @@ def audit(imports, exports, stubs, libraries, modules, module_imports=None, modu
     for record in records.values():
         nid, library = record["nid"], record["library"]
         record["unsearched_providers"] = []
-        providers, guest_providers = resolve(nid, record)
-        resolved_nid = nid
-        if not providers:
+        resolved_nid = record.get("linux_lookup", nid)
+        providers, guest_providers = resolve(resolved_nid, record)
+        if not providers and "linux_lookup" not in record:
             resolved_nid = hashed_nid(nid)
             providers, guest_providers = resolve(resolved_nid, record)
         host_fallback = windows_libc and library in modules and not guest_providers and host_libc in providers
@@ -1329,11 +1344,11 @@ def audit(imports, exports, stubs, libraries, modules, module_imports=None, modu
 
 def current_stop(imports, records):
     """The first import the loader cannot resolve, in registry order; a weak import resolves to null instead."""
-    classes = {(record["nid"], record["library"]): record for record in records}
-    for nid, library, weak in imports:
+    classes = {(record["nid"], record["library"], record.get("linux_lookup")): record for record in records}
+    for nid, library, weak, lookup in registry_imports(imports):
         if weak:
             continue
-        record = classes.get((nid, library))
+        record = classes.get((nid, library, lookup))
         if record is not None and (record["class"] == "absent" or record["symbol_mismatch"]):
             return record
     return None
@@ -1425,6 +1440,8 @@ def label(record):
     else:
         mark = "" if record.get("name_verified", True) else " (name does not hash to this NID)"
         text = f"{record['nid']}  {record['name']}{mark}"
+    if record.get("linux_lookup", record["nid"]) != record["nid"]:
+        text += f" -> {record['linux_lookup']}"
     if record["weak"]:
         text += "  (weak import)"
     return f"{text}  (imported by {record['module']})" if record.get("module") else text
