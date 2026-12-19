@@ -24,6 +24,12 @@ bool ReadCondExecPacket(const std::uint32_t* cmd, std::array<std::uint32_t, 5>& 
 
 bool WriteCondExecWords(std::uint32_t* cmd, std::size_t wordOffset, const std::uint32_t* words, std::size_t wordCount) {
     const int savedErrno = errno;
+    const auto first = reinterpret_cast<std::uintptr_t>(cmd);
+    if ((first >> 12u) == ((first + sizeof(std::uint32_t) * 5 - 1) >> 12u)) {
+        const bool copied = GuestCopyOut_nid_no_patch(cmd + wordOffset, words, wordCount * sizeof(std::uint32_t));
+        errno = savedErrno;
+        return copied;
+    }
     const GuestArena::HostWrite guard(cmd, sizeof(std::uint32_t) * 5);
     const bool writable = guard.Open() && GuestWritable_nid_no_patch(cmd, sizeof(std::uint32_t) * 5);
     const bool copied = writable && GuestCopyOut_nid_no_patch(cmd + wordOffset, words, wordCount * sizeof(std::uint32_t));
