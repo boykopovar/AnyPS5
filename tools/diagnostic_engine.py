@@ -388,7 +388,7 @@ def compare_captures(before, after):
         row = {"kind": kind, "baseline": left["artifact"], "candidate": right["artifact"]}
         if kind in ("summary", "trace") and all("window" in v and "interval_start_s" not in v for v in (a, b)):
             native = performance.compare(performance.validate(a), performance.validate(b))
-            changes = native["configuration_differences"]
+            changes = native["configuration_differences"].copy()
             row["native"] = native
         else:
             keys = set(a) | set(b) if kind == "report" else set(digest.INTERVAL_IDENTITY_KEYS) - {"commit"}
