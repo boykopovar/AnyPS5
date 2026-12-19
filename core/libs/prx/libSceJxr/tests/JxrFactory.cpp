@@ -23,6 +23,13 @@ std::int64_t JxrWmpRoundtripReferenceEncode(const void* parameters, std::int32_t
                                            std::size_t capacity, std::size_t* written);
 }
 
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
 namespace {
 
 constexpr std::int64_t OutOfMemory = -101;
@@ -103,6 +110,21 @@ std::vector<std::uint8_t> MakeLosslessJxr(std::vector<std::uint8_t>& pixels) {
 void WriteFile(const char* path, const std::uint8_t* data, std::size_t size) {
     auto* file = std::fopen(path, "wb");
     Require(file != nullptr && std::fwrite(data, 1, size, file) == size && std::fclose(file) == 0, "decoder file setup");
+}
+
+template<typename TFunction>
+TFunction Exported(const char* name, TFunction linked) {
+#ifdef _WIN32
+    (void)linked;
+    const HMODULE module = GetModuleHandleA("libSceJxr.prx");
+    Require(module != nullptr, "libSceJxr.prx module not loaded");
+    const auto resolved = reinterpret_cast<TFunction>(reinterpret_cast<void*>(GetProcAddress(module, name)));
+    Require(resolved != nullptr, name);
+    return resolved;
+#else
+    (void)name;
+    return linked;
+#endif
 }
 
 void* APS5_VABI Allocate(std::size_t size) {
@@ -190,13 +212,19 @@ void Factory() {
 }
 
 void Codecs() {
+    const int blocks = liveBlocks;
     void* raw = nullptr;
     Require(PKCreateCodecFactory_nid_postfix(&raw, 0x0101) == 0 && raw, "codec factory creation fails");
+    Require(liveBlocks == blocks + 1, "codec factory is not one guest block");
     auto* factory = static_cast<Jxr::CodecFactory*>(raw);
     Require(factory->createCodec != nullptr, "CreateCodec slot");
     Require(factory->createDecoderFromFile != nullptr, "CreateDecoderFromFile slot");
     Require(factory->createFormatConverter != nullptr, "CreateFormatConverter slot");
     Require(factory->release != nullptr, "Release slot");
+    Require(reinterpret_cast<void*>(factory->release) ==
+                reinterpret_cast<void*>(Exported("PKCreateCodecFactory_Release_nid_postfix",
+                                                 &PKCreateCodecFactory_Release_nid_postfix)),
+            "Release slot target mismatch");
     Require(reinterpret_cast<void* const*>(factory)[3] == nullptr && reinterpret_cast<void* const*>(factory)[4] == reinterpret_cast<void*>(factory->release), "Release is not at offset 0x20 behind an empty slot");
 
     void* codec = reinterpret_cast<void*>(1);
@@ -236,7 +264,20 @@ void Codecs() {
     Require(PKCreateCodecFactory_nid_postfix(&failed, 0) == OutOfMemory && !failed, "codec factory allocation failure code");
     failAllocation = false;
 
-    Require(factory->release(&factory) == 0 && !factory, "codec factory release fails");
+    Require(factory->release(&factory) == 0 && !factory && liveBlocks == blocks, "codec factory release fails");
+
+    void* directFactory = nullptr;
+    Require(PKCreateCodecFactory_nid_postfix(&directFactory, 0x0101) == 0 && directFactory, "direct codec factory creation fails");
+    Require(liveBlocks == blocks + 1, "direct codec factory is not one guest block");
+    Require(PKCreateCodecFactory_Release_nid_postfix(&directFactory) == 0 && !directFactory, "direct codec factory release fails");
+    Require(liveBlocks == blocks, "direct codec factory release leaks");
+
+    Require(PKCreateCodecFactory_Release_nid_postfix(nullptr) == 0 && liveBlocks == blocks, "null codec factory release failed");
+    void* emptyFactory = nullptr;
+    Require(PKCreateCodecFactory_Release_nid_postfix(&emptyFactory) == 0 && !emptyFactory && liveBlocks == blocks, "empty codec factory release failed");
+    errno = 71;
+    RequireInvalidArgument([] { PKCreateCodecFactory_Release_nid_postfix(reinterpret_cast<void**>(0x10)); }, "unmapped codec factory release pointer is accepted");
+    Require(errno == 71, "PKCreateCodecFactory_Release unmapped pointer changed errno");
 }
 
 bool HasFileSlots(const Jxr::Stream* stream) {
