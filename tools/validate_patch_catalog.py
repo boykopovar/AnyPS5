@@ -1,10 +1,37 @@
 import argparse
+import errno
+import io
 import json
+import os
 import sys
 import tomllib
 from pathlib import Path
 
 import suggest_patches
+
+
+def write_stdout(text):
+    try:
+        sys.stdout.write(text)
+        sys.stdout.flush()
+    except OSError as error:
+        if not (isinstance(error, BrokenPipeError) or (sys.platform == "win32" and error.errno == errno.EINVAL)):
+            raise
+        redirected = False
+        try:
+            devnull = os.open(os.devnull, os.O_WRONLY)
+        except OSError:
+            devnull = None
+        if devnull is not None:
+            try:
+                os.dup2(devnull, sys.stdout.fileno())
+                redirected = True
+            except (AttributeError, OSError, ValueError):
+                pass
+            finally:
+                os.close(devnull)
+        if not redirected:
+            sys.stdout = io.StringIO()
 
 
 def unique_json_keys(pairs):
@@ -58,12 +85,12 @@ def validate(directory, json_output=False):
             errors += 1
         records.append(record)
     if json_output:
-        print(json.dumps({"entries": records, "total": len(entries), "invalid": errors}, ensure_ascii=False, allow_nan=False, indent=2))
+        write_stdout(json.dumps({"entries": records, "total": len(entries), "invalid": errors}, ensure_ascii=False, allow_nan=False, indent=2) + "\n")
         return 2 if errors else 0
     if errors:
         print(f"Catalog validation: {errors} invalid of {len(entries)} entries.", file=sys.stderr)
         return 2
-    print(f"Catalog validation: {len(entries)} entries valid.")
+    write_stdout(f"Catalog validation: {len(entries)} entries valid.\n")
     return 0
 
 
@@ -83,7 +110,7 @@ def main(argv=None):
         return validate(catalog, args.json)
     except (OSError, ValueError, json.JSONDecodeError, tomllib.TOMLDecodeError) as error:
         if args.json:
-            print(json.dumps({"error": str(error)}, ensure_ascii=False))
+            write_stdout(json.dumps({"error": str(error)}, ensure_ascii=False) + "\n")
         else:
             print(f"Catalog validation: {error}", file=sys.stderr)
         return 2

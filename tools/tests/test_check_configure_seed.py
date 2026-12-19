@@ -105,5 +105,23 @@ class Tests(unittest.TestCase):
         self.assertEqual(result.stdout, "")
 
 
+    def test_closed_output_pipe_keeps_the_exit_status_without_a_traceback(self):
+        cache, seed = self.root / "cache", self.root / "seed"
+        cache.write_text("//Have include stdint.h\nHAVE_STDINT_H:INTERNAL=1\n", encoding="utf-8")
+        expected = b'set("HAVE_STDINT_H" "1" CACHE INTERNAL "Have include stdint.h")\n'
+        for content, code in ((expected, 0), (expected.replace(b'"1"', b'"0"'), 1)):
+            with self.subTest(code=code):
+                seed.write_bytes(content)
+                read_fd, write_fd = os.pipe()
+                os.close(read_fd)
+                try:
+                    result = subprocess.run([sys.executable, str(TOOLS / SCRIPT), str(cache), str(seed)],
+                                            stdout=write_fd, stderr=subprocess.PIPE)
+                finally:
+                    os.close(write_fd)
+                self.assertEqual(result.returncode, code, result.stderr)
+                self.assertEqual(result.stderr, b"")
+
+
 if __name__ == "__main__":
     unittest.main()

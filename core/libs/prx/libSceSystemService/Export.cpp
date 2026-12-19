@@ -653,7 +653,7 @@ int APS5_VABI sceSystemServiceSetNoticeScreenSkipFlag(void) {
 }
 
 void APS5_VABI sceSystemServiceInitializePlayerDialogParam(SystemServicePlayerDialogParam* param) {
- if (param == nullptr) APS5_INVALID_ARG_EX;
+ if (param == nullptr) GuestFault_nid_no_patch(__func__);
  SystemServicePlayerDialogParam local{};
  local.size = sizeof(local);
  local.user_id = -1;

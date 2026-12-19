@@ -408,7 +408,7 @@ void TestCpuAffinityMaskBoundaries() {
     PthreadAttr attr = nullptr;
     Require(scePthreadAttrInit(&attr) == 0);
     Require(scePthreadAttrGetaffinity(nullptr, &mask) == SCE_KERNEL_ERROR_EINVAL);
-    Require(scePthreadAttrGetaffinity(&attr, nullptr) == SCE_KERNEL_ERROR_EINVAL);
+    Require(Faults([&] { scePthreadAttrGetaffinity(&attr, nullptr); }));
     Require(scePthreadAttrSetaffinity(nullptr, 0x1) == SCE_KERNEL_ERROR_EINVAL);
     Require(scePthreadAttrSetaffinity(&attr, 0x3) == 0);
     Require(scePthreadAttrGetaffinity(&attr, &mask) == 0);

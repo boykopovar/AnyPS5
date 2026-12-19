@@ -1,8 +1,11 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libkernel/File/include/FileFlags.hpp"
+#include "prx/libkernel/KernelErrors.hpp"
 #include "SceTypes.hpp"
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -10,6 +13,8 @@
 #include <exception>
 #include <filesystem>
 #include <limits>
+#include <string>
+#include <thread>
 #include <utility>
 #include <stdexcept>
 
@@ -50,6 +55,53 @@ void RequireSameOutcome(Wrapper wrapper, Callee callee, unsigned line, Args&&...
         callee_threw = true;
     }
     Require(wrapper_threw == callee_threw && (wrapper_threw || wrapper_result == callee_result), line);
+}
+
+struct DetachTarget {
+    std::atomic<bool> release{false};
+    std::atomic<bool> finished{false};
+};
+
+void* APS5_VABI WaitAndFinish(void* opaque) {
+    auto* target = static_cast<DetachTarget*>(opaque);
+    while (!target->release.load(std::memory_order_acquire)) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    target->finished.store(true, std::memory_order_release);
+    return opaque;
+}
+
+void CheckPthreadDetach() {
+    Require(sceCustomMusicPthreadDetach(nullptr) == SCE_KERNEL_ERROR_EINVAL, __LINE__);
+    Require(sceCustomMusicPthreadDetach(nullptr) == scePthreadDetach(nullptr), __LINE__);
+
+    const auto invalid_thread = reinterpret_cast<Pthread>(0x10);
+    Require(sceCustomMusicPthreadDetach(invalid_thread) == SCE_KERNEL_ERROR_ESRCH, __LINE__);
+    Require(sceCustomMusicPthreadDetach(invalid_thread) == scePthreadDetach(invalid_thread), __LINE__);
+
+    DetachTarget detached;
+    Pthread detached_thread = nullptr;
+    Require(scePthreadCreate(&detached_thread, nullptr, WaitAndFinish, &detached, "music-detach") == 0 && detached_thread != nullptr, __LINE__);
+    Require(sceCustomMusicPthreadDetach(detached_thread) == 0, __LINE__);
+    Require(sceCustomMusicPthreadDetach(detached_thread) == SCE_KERNEL_ERROR_EINVAL, __LINE__);
+    Require(scePthreadDetach(detached_thread) == SCE_KERNEL_ERROR_EINVAL, __LINE__);
+    Require(scePthreadJoin(detached_thread, nullptr) == SCE_KERNEL_ERROR_EINVAL, __LINE__);
+    detached.release.store(true, std::memory_order_release);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!detached.finished.load(std::memory_order_acquire)) {
+        Require(std::chrono::steady_clock::now() < deadline, __LINE__);
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+
+    DetachTarget joined;
+    joined.release.store(true, std::memory_order_release);
+    Pthread joined_thread = nullptr;
+    Require(scePthreadCreate(&joined_thread, nullptr, WaitAndFinish, &joined, "music-joined") == 0 && joined_thread != nullptr, __LINE__);
+    void* join_result = nullptr;
+    Require(scePthreadJoin(joined_thread, &join_result) == 0 && join_result == &joined, __LINE__);
+    Require(sceCustomMusicPthreadDetach(joined_thread) == SCE_KERNEL_ERROR_ESRCH, __LINE__);
+    Require(sceCustomMusicPthreadDetach(joined_thread) == scePthreadDetach(joined_thread), __LINE__);
 }
 
 }
@@ -115,10 +167,92 @@ static void CheckRemainingForwarders() {
     RequireSameOutcome(sceCustomMusicAudiodecDecode, sceAudiodecDecode, __LINE__, -1, static_cast<AudiodecCtrl*>(nullptr));
 }
 
+struct PthreadCreatePayload {
+    std::uint32_t magic;
+    Pthread self;
+    std::array<char, 64> observedName;
+};
+
+static void* APS5_VABI PthreadCreateEntry(void* arg) {
+    auto* payload = static_cast<PthreadCreatePayload*>(arg);
+    payload->self = scePthreadSelf();
+    payload->observedName.fill('\0');
+    if (scePthreadGetname(payload->self, payload->observedName.data()) != 0) {
+        return nullptr;
+    }
+    payload->magic ^= 0x5A5A1234u;
+    return arg;
+}
+
+static void CheckPthreadCreateForwarder() {
+    RequireSameOutcome(sceCustomMusicPthreadCreate, scePthreadCreate, __LINE__, static_cast<Pthread*>(nullptr), static_cast<const PthreadAttr*>(nullptr), PthreadCreateEntry, nullptr, "null-thread");
+    {
+        Pthread dummy = nullptr;
+        RequireSameOutcome(sceCustomMusicPthreadCreate, scePthreadCreate, __LINE__, &dummy, static_cast<const PthreadAttr*>(nullptr), static_cast<PthreadEntry>(nullptr), nullptr, "null-entry");
+        Require(dummy == nullptr, __LINE__);
+    }
+    Require(sceCustomMusicPthreadCreate(reinterpret_cast<Pthread*>(0x10), nullptr, PthreadCreateEntry, nullptr, "bad-out") == SCE_KERNEL_ERROR_EFAULT, __LINE__);
+    RequireSameOutcome(sceCustomMusicPthreadCreate, scePthreadCreate, __LINE__, reinterpret_cast<Pthread*>(0x10), static_cast<const PthreadAttr*>(nullptr), PthreadCreateEntry, nullptr, "bad-out");
+
+    const Pthread sentinel = reinterpret_cast<Pthread>(static_cast<std::uintptr_t>(1));
+    {
+        Pthread wrapperThread = sentinel;
+        Pthread calleeThread = sentinel;
+        Require(sceCustomMusicPthreadCreate(&wrapperThread, reinterpret_cast<const PthreadAttr*>(0x10), PthreadCreateEntry, nullptr, nullptr) == SCE_KERNEL_ERROR_EFAULT, __LINE__);
+        Require(scePthreadCreate(&calleeThread, reinterpret_cast<const PthreadAttr*>(0x10), PthreadCreateEntry, nullptr, nullptr) == SCE_KERNEL_ERROR_EFAULT, __LINE__);
+        Require(wrapperThread == sentinel && calleeThread == sentinel, __LINE__);
+    }
+    {
+        Pthread wrapperThread = sentinel;
+        Pthread calleeThread = sentinel;
+        Require(sceCustomMusicPthreadCreate(&wrapperThread, nullptr, PthreadCreateEntry, nullptr, reinterpret_cast<const char*>(0x10)) == SCE_KERNEL_ERROR_EFAULT, __LINE__);
+        Require(scePthreadCreate(&calleeThread, nullptr, PthreadCreateEntry, nullptr, reinterpret_cast<const char*>(0x10)) == SCE_KERNEL_ERROR_EFAULT, __LINE__);
+        Require(wrapperThread == nullptr && calleeThread == nullptr, __LINE__);
+    }
+    {
+        const std::string overlongName(32, 'x');
+        Pthread wrapperThread = sentinel;
+        Pthread calleeThread = sentinel;
+        Require(sceCustomMusicPthreadCreate(&wrapperThread, nullptr, PthreadCreateEntry, nullptr, overlongName.c_str()) == SCE_KERNEL_ERROR_ENAMETOOLONG, __LINE__);
+        Require(scePthreadCreate(&calleeThread, nullptr, PthreadCreateEntry, nullptr, overlongName.c_str()) == SCE_KERNEL_ERROR_ENAMETOOLONG, __LINE__);
+        Require(wrapperThread == nullptr && calleeThread == nullptr, __LINE__);
+    }
+    {
+        const std::string maxName(31, 'm');
+        PthreadCreatePayload payload{0x12345678u, nullptr, {}};
+        Pthread thread = nullptr;
+        Require(sceCustomMusicPthreadCreate(&thread, nullptr, PthreadCreateEntry, &payload, maxName.c_str()) == 0, __LINE__);
+        Require(thread != nullptr, __LINE__);
+        void* retval = nullptr;
+        Require(sceCustomMusicPthreadJoin(thread, &retval) == 0, __LINE__);
+        Require(retval == &payload, __LINE__);
+        Require(payload.self == thread, __LINE__);
+        Require(payload.magic == (0x12345678u ^ 0x5A5A1234u), __LINE__);
+        Require(std::strcmp(payload.observedName.data(), maxName.c_str()) == 0, __LINE__);
+    }
+    {
+        PthreadAttr attr = nullptr;
+        Require(sceCustomMusicPthreadAttrInit(&attr) == 0 && attr != nullptr, __LINE__);
+        Require(scePthreadAttrSetstacksize(&attr, 65536) == 0, __LINE__);
+        PthreadCreatePayload attrPayload{0xCAFEBABEu, nullptr, {}};
+        Pthread attrThread = nullptr;
+        Require(sceCustomMusicPthreadCreate(&attrThread, &attr, PthreadCreateEntry, &attrPayload, nullptr) == 0, __LINE__);
+        Require(attrThread != nullptr, __LINE__);
+        void* attrRetval = nullptr;
+        Require(scePthreadJoin(attrThread, &attrRetval) == 0, __LINE__);
+        Require(attrRetval == &attrPayload, __LINE__);
+        Require(attrPayload.self == attrThread, __LINE__);
+        Require(attrPayload.magic == (0xCAFEBABEu ^ 0x5A5A1234u), __LINE__);
+        Require(attrPayload.observedName[0] == '\0', __LINE__);
+        Require(sceCustomMusicPthreadAttrDestroy(&attr) == 0, __LINE__);
+    }
+}
+
 #define RequireEq(a, b) RequireEqual(a, b, __LINE__)
 
 int main() {
     CheckRemainingForwarders();
+    CheckPthreadCreateForwarder();
     KernelTimeval wrapper_tv {};
     KernelTimeval callee_tv {};
     RequireEq(sceCustomMusicAudiodecClearContext(1), sceAudiodecClearContext(1));
@@ -417,5 +551,146 @@ int main() {
         Require(sceCustomMusicAudiodecDeleteDecoder(aacHandle) == 0, __LINE__);
         Require(sceAudiodecTermLibrary(codecM4aac) == 0, __LINE__);
     }
+    {
+        struct CondHolder {
+            PthreadMutex mutex = nullptr;
+            std::atomic<bool> locked{false};
+            std::atomic<bool> release{false};
+        };
+        const auto hold_mutex = +[](void* arg) APS5_VABI -> void* {
+            auto& holder = *static_cast<CondHolder*>(arg);
+            Require(sceCustomMusicPthreadMutexLock(&holder.mutex) == 0, __LINE__);
+            holder.locked.store(true);
+            while (!holder.release.load()) {
+                std::this_thread::yield();
+            }
+            Require(scePthreadMutexUnlock(&holder.mutex) == 0, __LINE__);
+            return nullptr;
+        };
+        PthreadCond cond = nullptr;
+        Require(sceCustomMusicPthreadCondInit(&cond, nullptr, nullptr) == 0, __LINE__);
+        PthreadMutex owned_mutex = nullptr;
+        Require(sceCustomMusicPthreadMutexInit(&owned_mutex, nullptr, nullptr) == 0, __LINE__);
+        Require(sceCustomMusicPthreadMutexLock(&owned_mutex) == 0, __LINE__);
+        {
+            bool wrapper_threw = false;
+            bool callee_threw = false;
+            try { sceCustomMusicPthreadCondWait(nullptr, nullptr); } catch (const std::invalid_argument&) { wrapper_threw = true; }
+            try { scePthreadCondWait(nullptr, nullptr); } catch (const std::invalid_argument&) { callee_threw = true; }
+            Require(wrapper_threw && callee_threw, __LINE__);
+        }
+        {
+            bool wrapper_threw = false;
+            bool callee_threw = false;
+            try { sceCustomMusicPthreadCondWait(nullptr, &owned_mutex); } catch (const std::invalid_argument&) { wrapper_threw = true; }
+            try { scePthreadCondWait(nullptr, &owned_mutex); } catch (const std::invalid_argument&) { callee_threw = true; }
+            Require(wrapper_threw && callee_threw, __LINE__);
+        }
+        {
+            bool wrapper_threw = false;
+            bool callee_threw = false;
+            try { sceCustomMusicPthreadCondWait(&cond, nullptr); } catch (const std::invalid_argument&) { wrapper_threw = true; }
+            try { scePthreadCondWait(&cond, nullptr); } catch (const std::invalid_argument&) { callee_threw = true; }
+            Require(wrapper_threw && callee_threw, __LINE__);
+        }
+        PthreadMutex unlocked_mutex = nullptr;
+        Require(sceCustomMusicPthreadMutexInit(&unlocked_mutex, nullptr, nullptr) == 0, __LINE__);
+        const int unlocked_err = sceCustomMusicPthreadCondWait(&cond, &unlocked_mutex);
+        Require(unlocked_err == SCE_KERNEL_ERROR_EPERM && unlocked_err == scePthreadCondWait(&cond, &unlocked_mutex), __LINE__);
+        Require(sceCustomMusicPthreadMutexDestroy(&unlocked_mutex) == 0, __LINE__);
+        PthreadMutex uninit_mutex = nullptr;
+        const int uninit_err = sceCustomMusicPthreadCondWait(&cond, &uninit_mutex);
+        Require(uninit_err == SCE_KERNEL_ERROR_EPERM && uninit_err == scePthreadCondWait(&cond, &uninit_mutex), __LINE__);
+        PthreadMutex adaptive_mutex = reinterpret_cast<PthreadMutex>(std::uintptr_t{1});
+        const int adaptive_err = sceCustomMusicPthreadCondWait(&cond, &adaptive_mutex);
+        Require(adaptive_err == SCE_KERNEL_ERROR_EPERM && adaptive_err == scePthreadCondWait(&cond, &adaptive_mutex), __LINE__);
+        PthreadMutex destroyed_mutex = nullptr;
+        Require(sceCustomMusicPthreadMutexInit(&destroyed_mutex, nullptr, nullptr) == 0, __LINE__);
+        Require(sceCustomMusicPthreadMutexDestroy(&destroyed_mutex) == 0, __LINE__);
+        const int destroyed_mutex_err = sceCustomMusicPthreadCondWait(&cond, &destroyed_mutex);
+        Require(destroyed_mutex_err == SCE_KERNEL_ERROR_EINVAL && destroyed_mutex_err == scePthreadCondWait(&cond, &destroyed_mutex), __LINE__);
+        {
+            CondHolder holder;
+            Require(sceCustomMusicPthreadMutexInit(&holder.mutex, nullptr, nullptr) == 0, __LINE__);
+            Pthread thread = nullptr;
+            Require(sceCustomMusicPthreadCreate(&thread, nullptr, hold_mutex, &holder, nullptr) == 0, __LINE__);
+            while (!holder.locked.load()) {
+                std::this_thread::yield();
+            }
+            const int other_owner_err = sceCustomMusicPthreadCondWait(&cond, &holder.mutex);
+            Require(other_owner_err == SCE_KERNEL_ERROR_EPERM && other_owner_err == scePthreadCondWait(&cond, &holder.mutex), __LINE__);
+            holder.release.store(true);
+            Require(sceCustomMusicPthreadJoin(thread, nullptr) == 0, __LINE__);
+            Require(sceCustomMusicPthreadMutexDestroy(&holder.mutex) == 0, __LINE__);
+        }
+        Require(sceCustomMusicPthreadCondDestroy(&cond) == 0, __LINE__);
+        const int destroyed_cond_err = sceCustomMusicPthreadCondWait(&cond, &owned_mutex);
+        Require(destroyed_cond_err == SCE_KERNEL_ERROR_EINVAL && destroyed_cond_err == scePthreadCondWait(&cond, &owned_mutex), __LINE__);
+        Require(scePthreadMutexUnlock(&owned_mutex) == 0, __LINE__);
+        Require(sceCustomMusicPthreadMutexDestroy(&owned_mutex) == 0, __LINE__);
+        struct WaitState {
+            PthreadCond cond = nullptr;
+            PthreadMutex mutex = nullptr;
+            bool ready = false;
+            int payload = 0;
+            std::array<int, 3> trace{};
+            std::size_t trace_count = 0;
+        };
+        const auto signal_waiter = +[](void* arg) APS5_VABI -> void* {
+            auto& state = *static_cast<WaitState*>(arg);
+            Require(sceCustomMusicPthreadMutexLock(&state.mutex) == 0, __LINE__);
+            state.trace[state.trace_count++] = 2;
+            state.payload = 42;
+            state.ready = true;
+            Require(scePthreadCondSignal(&state.cond) == 0, __LINE__);
+            Require(scePthreadMutexUnlock(&state.mutex) == 0, __LINE__);
+            return nullptr;
+        };
+        WaitState state;
+        Require(sceCustomMusicPthreadCondInit(&state.cond, nullptr, nullptr) == 0, __LINE__);
+        Require(sceCustomMusicPthreadMutexInit(&state.mutex, nullptr, nullptr) == 0, __LINE__);
+        Require(sceCustomMusicPthreadMutexLock(&state.mutex) == 0, __LINE__);
+        state.trace[state.trace_count++] = 1;
+        Pthread signaler = nullptr;
+        Require(sceCustomMusicPthreadCreate(&signaler, nullptr, signal_waiter, &state, nullptr) == 0, __LINE__);
+        while (!state.ready) {
+            Require(sceCustomMusicPthreadCondWait(&state.cond, &state.mutex) == 0, __LINE__);
+        }
+        state.trace[state.trace_count++] = 3;
+        const int observed_payload = state.payload;
+        Require(scePthreadMutexUnlock(&state.mutex) == 0, __LINE__);
+        Require(sceCustomMusicPthreadJoin(signaler, nullptr) == 0, __LINE__);
+        Require(state.trace_count == 3 && state.trace[0] == 1 && state.trace[1] == 2 && state.trace[2] == 3, __LINE__);
+        Require(observed_payload == 42, __LINE__);
+        Require(scePthreadMutexTrylock(&state.mutex) == 0, __LINE__);
+        Require(scePthreadMutexUnlock(&state.mutex) == 0, __LINE__);
+        Require(sceCustomMusicPthreadCondDestroy(&state.cond) == 0, __LINE__);
+        Require(sceCustomMusicPthreadMutexDestroy(&state.mutex) == 0, __LINE__);
+        PthreadMutexattr rec_attr = nullptr;
+        Require(scePthreadMutexattrInit(&rec_attr) == 0, __LINE__);
+        Require(scePthreadMutexattrSettype(&rec_attr, 2) == 0, __LINE__);
+        WaitState rec_state;
+        Require(sceCustomMusicPthreadCondInit(&rec_state.cond, nullptr, nullptr) == 0, __LINE__);
+        Require(sceCustomMusicPthreadMutexInit(&rec_state.mutex, &rec_attr, nullptr) == 0, __LINE__);
+        Require(scePthreadMutexattrDestroy(&rec_attr) == 0, __LINE__);
+        Require(sceCustomMusicPthreadMutexLock(&rec_state.mutex) == 0, __LINE__);
+        Require(sceCustomMusicPthreadMutexLock(&rec_state.mutex) == 0, __LINE__);
+        rec_state.trace[rec_state.trace_count++] = 1;
+        Pthread rec_signaler = nullptr;
+        Require(sceCustomMusicPthreadCreate(&rec_signaler, nullptr, signal_waiter, &rec_state, nullptr) == 0, __LINE__);
+        while (!rec_state.ready) {
+            Require(sceCustomMusicPthreadCondWait(&rec_state.cond, &rec_state.mutex) == 0, __LINE__);
+        }
+        rec_state.trace[rec_state.trace_count++] = 3;
+        Require(rec_state.trace_count == 3 && rec_state.trace[0] == 1 && rec_state.trace[1] == 2 && rec_state.trace[2] == 3, __LINE__);
+        Require(rec_state.payload == 42, __LINE__);
+        Require(scePthreadMutexUnlock(&rec_state.mutex) == 0, __LINE__);
+        Require(scePthreadMutexUnlock(&rec_state.mutex) == 0, __LINE__);
+        Require(scePthreadMutexUnlock(&rec_state.mutex) == SCE_KERNEL_ERROR_EPERM, __LINE__);
+        Require(sceCustomMusicPthreadJoin(rec_signaler, nullptr) == 0, __LINE__);
+        Require(sceCustomMusicPthreadCondDestroy(&rec_state.cond) == 0, __LINE__);
+        Require(sceCustomMusicPthreadMutexDestroy(&rec_state.mutex) == 0, __LINE__);
+    }
+    CheckPthreadDetach();
     return 0;
 }

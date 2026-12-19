@@ -14,7 +14,9 @@
 #include <fstream>
 #include <limits>
 #include <random>
+#include <stdexcept>
 #include <string>
+#include <string_view>
 
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -49,6 +51,16 @@ void Check(bool ok, int line) {
 }
 
 #define CHECK(expr) Check((expr), __LINE__)
+
+template<typename TCall>
+bool Faults(TCall call) {
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        return std::string_view(error.what()).find("faults on") != std::string_view::npos;
+    }
+    return false;
+}
 
 struct GuardBuffer {
     std::uint8_t* base = nullptr;
@@ -330,8 +342,9 @@ void TestGuardPageBoundaries() {
     std::uint64_t outWin32 = 0;
     std::uint32_t outDos = 0;
 
+    CHECK(Faults([&] { sceRtcCheckValid(partialDateRead); }));
+    CHECK(Faults([&] { sceRtcTickAddTicks(partialTickWrite, &validTick, 1); }));
     errno = 79;
-    CHECK(sceRtcCheckValid(partialDateRead) == kErrInvalidPointer);
     CHECK(sceRtcGetTick(partialDateRead, &outTick) == kErrInvalidPointer);
     CHECK(sceRtcGetTick(&validDate, partialTickWrite) == kErrInvalidPointer);
     CHECK(sceRtcSetTick(partialDateWrite, &validTick) == kErrInvalidPointer);
@@ -393,7 +406,6 @@ void TestGuardPageBoundaries() {
     CHECK(sceRtcParseDateTime(partialTickWrite, "Thu, 29 Feb 2024 12:34:56 +0000") == kErrInvalidPointer);
     CHECK(outTick.tick == 555);
 
-    CHECK(sceRtcTickAddTicks(partialTickWrite, &validTick, 1) == kErrInvalidPointer);
     CHECK(sceRtcTickAddTicks(&outTick, partialTickRead, 1) == kErrInvalidPointer);
     CHECK(sceRtcTickAddMicroseconds(partialTickWrite, &validTick, 1) == kErrInvalidPointer);
     CHECK(sceRtcTickAddSeconds(partialTickWrite, &validTick, 1) == kErrInvalidPointer);
