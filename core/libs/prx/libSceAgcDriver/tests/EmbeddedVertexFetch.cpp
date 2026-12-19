@@ -103,6 +103,16 @@ int NoCarryOffsets() {
             std::fprintf(stderr, "wave%u: a read before the offset add was not preserved\n", wave);
             ++failures;
         }
+        const auto observedAfter = [&](std::initializer_list<std::uint32_t> words, bool vertex, bool instance) {
+            auto laterCode = std::vector<std::uint32_t>(code.begin(), code.end());
+            laterCode.insert(laterCode.end() - 1, words);
+            const auto plan = analyze(RdnaInstructionDecoder{}.Decode(laterCode));
+            if (plan.vertexIndexObserved == vertex && plan.instanceIndexObserved == instance) return;
+            std::fprintf(stderr, "wave%u: a later write of s16 (0x%08x): vertex observed %d instance observed %d, expected %d %d\n", wave, *words.begin(), plan.vertexIndexObserved, plan.instanceIndexObserved, vertex, instance);
+            ++failures;
+        };
+        observedAfter({0x7e200500u}, true, false);
+        observedAfter({0xd70f1002u, 0x00020100u}, true, wave == 64u);
     }
     return failures;
 }

@@ -188,6 +188,25 @@ alignas(256) constexpr std::array<std::uint32_t, 30> CarryWriteCode{
     0xbf810000,
 };
 
+alignas(256) constexpr std::array<std::uint32_t, 30> WrittenOffsetCode{
+    0xbe900385, 0xbeea03c1,
+    0x7e020280, 0x7e040280,
+    0x4a0a0a10, 0x4a101011,
+    0xf4080506, 0xfa000000,
+    0xf4080606, 0xfa000010,
+    0x02060b08,
+    0xbf8cc07f,
+    0xe0002000, 0x80050a03,
+    0xe0002000, 0x80060b03,
+    0xbf8c3f70,
+    0x4a08170a, 0x34080884,
+    0x7e180301, 0x7e1a0302, 0x7e1c0305, 0x7e1e0308,
+    0xe0781000, 0x80020c04,
+    0x7e200280, 0x7e2202f2,
+    0xf80008cf, 0x11101010,
+    0xbf810000,
+};
+
 alignas(256) constexpr std::array<std::uint32_t, 30> OtherVgprCode{
     0x7e020280, 0x7e040280,
     0xd70f7d00, 0x00020010,
@@ -656,6 +675,23 @@ std::string Run(Fixture& fixture) {
         Require(std::ranges::all_of(Output, [](auto value) { return value == Unwritten; }), "a restart-only draw ran the vertex shader");
     }
 
+    {
+        constexpr std::uint32_t written = 5;
+        constexpr std::uint32_t startInstance = 40;
+        const auto userData = fixture.UserData(1000, startInstance);
+        const auto vertex = fixture.Vertex(WrittenOffsetCode, userData, false, false);
+        VertexSlots.fill(Unwritten);
+        InstanceSlots.fill(0);
+        for (std::uint32_t index = 0; index < Vertices; ++index) VertexSlots[written + index] = index;
+        fixture.Draw(vertex, FoldedDraw(vertex, userData, {0, Vertices, 0, 1, 0, false, 0, 0}));
+        for (std::uint32_t index = 0; index < Vertices; ++index) {
+            const auto* actual = Output.data() + index * 4u;
+            char line[256];
+            std::snprintf(line, sizeof(line), "direct auto draw whose shader sets s16 to 5 before its fetch add, user data s16 1000, vertex %u: fetch index %u, s17 sum %u; expected %u %u\n", index, actual[2], actual[3], written + index, startInstance);
+            std::cout << line;
+            if (actual[2] != written + index || actual[3] != startInstance) failures += line;
+        }
+    }
     {
         constexpr std::uint32_t indxOffset = 5;
         constexpr std::uint32_t baseVertex = 1000;
