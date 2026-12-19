@@ -49,6 +49,7 @@
 #include <memory>
 #include <string>
 #include <map>
+#include <vector>
 
 namespace {
 
@@ -245,6 +246,12 @@ void testIndexedIndirectDraws() {
     const auto* unaligned = sceAgcDcbDrawIndexIndirect(&console.buffer, 0x22222222u, 0x3333333344444444ull);
     const std::array<std::uint32_t, 5> expectedUnaligned{0xc0032500u, 0x22222222u, 0x280, 0x94, 0};
     check(unaligned == console.words.data() && std::equal(expectedUnaligned.begin(), expectedUnaligned.end(), unaligned), "indexed indirect draw did not encode an unaligned offset and high modifier bits as the console does");
+    const auto* modifierBitOne = sceAgcDcbDrawIndexIndirect(&console.buffer, 0x11111111u, 0x22222222ull);
+    const std::array<std::uint32_t, 5> expectedModifierBitOne{0xc0032500u, 0x11111111u, 0x00940280u, 0x10000280u, 0};
+    check(modifierBitOne == console.words.data() + expectedUnaligned.size() && std::equal(expectedModifierBitOne.begin(), expectedModifierBitOne.end(), modifierBitOne), "indexed indirect draw did not write the modifier bit 1 start-index register and enable as the console does");
+    const auto* startRegisterZero = sceAgcDcbDrawIndexIndirect(&console.buffer, 1, 2);
+    const std::array<std::uint32_t, 5> expectedStartRegisterZero{0xc0032500u, 1, 0x008c0280u, 0x10000280u, 0};
+    check(startRegisterZero == console.words.data() + expectedUnaligned.size() + expectedModifierBitOne.size() && std::equal(expectedStartRegisterZero.begin(), expectedStartRegisterZero.end(), startRegisterZero), "indexed indirect draw did not name the base start-index register for a modifier bit 1 without register bits");
     const auto before = storage.words;
     expectFailure([&] { sceAgcDcbDrawIndexIndirectMulti(&storage.buffer, 0, 1, 8, nullptr, 20, 0); });
     check(storage.words == before, "invalid indexed indirect draw modified packet memory");
@@ -451,13 +458,16 @@ void testEndOfPipeAddressPatch() {
     expectFailure([&] { sceAgcQueueEndOfPipeActionPatchAddress(const_cast<std::uint32_t*>(readOnlyRelease), label(0x1000u)); });
     expectFailure([&] { sceAgcQueueEndOfPipeActionPatchAddress(const_cast<std::uint32_t*>(readOnlyEvent), label(0x1000u)); });
     check(readOnlyRelease[3] == 0 && readOnlyRelease[4] == 0 && readOnlyEvent[2] == 0 && readOnlyEvent[3] == (1u << 29u), "an address patch of a read-only packet changed it");
+    constexpr int invalidPacket = static_cast<int>(0x8a6c000cu);
     std::array<std::uint32_t, 6> foreign{Agc::Command::Header(0x37u, 6), 0, 0, 1u << 29u, 0, 0};
     const auto foreignBefore = foreign;
-    expectFailure([&] { sceAgcQueueEndOfPipeActionPatchAddress(foreign.data(), label(0x1000u)); });
+    check(sceAgcQueueEndOfPipeActionPatchAddress(foreign.data(), label(0x1000u)) == invalidPacket, "an address patch of a WRITE_DATA packet did not report an invalid packet");
     check(foreign == foreignBefore, "a six-dword non-EVENT_WRITE_EOP packet was patched");
     std::array<std::uint32_t, 8> nop{Agc::Command::Header(0x10u, 8), 0, 0, 0, 0, 0, 0, 0};
     const auto nopBefore = nop;
-    expectFailure([&] { sceAgcQueueEndOfPipeActionPatchAddress(nop.data(), label(0x1000u)); });
+    check(sceAgcQueueEndOfPipeActionPatchAddress(nop.data(), label(0x1000u)) == invalidPacket, "an address patch of a NOP packet did not report an invalid packet");
+    check(sceAgcQueueEndOfPipeActionPatchAddress(nop.data(), label(0x1002u)) == invalidPacket, "an address patch of a NOP packet checked the address before the packet");
+    check(sceAgcQueueEndOfPipeActionPatchAddress(nop.data() + 1, label(0x1000u)) == invalidPacket, "an address patch of a packet body did not report an invalid packet");
     check(nop == nopBefore, "a NOP packet was patched");
 }
 
@@ -583,6 +593,10 @@ void testDrawPackets() {
     sceAgcDcbDrawIndexAuto(&console.buffer, 0x22222222u, 0x3333333344444444ull);
     const std::array<std::uint32_t, 13> consoleExpected{0xc0032400u, 1, 0x280, 0x280, 2, 0xc0032400u, 0x22222222u, 0x280, 0x94, 2, 0xc0012d00u, 0x22222222u, 2};
     check(std::equal(consoleExpected.begin(), consoleExpected.end(), console.words.begin()) && console.buffer.cursor_up == console.words.data() + consoleExpected.size(), "draws did not encode unaligned offsets and high modifier bits as the console does");
+    Storage bitOne;
+    sceAgcDcbDrawIndirect(&bitOne.buffer, 0x11111111u, 0x22222222ull);
+    const std::array<std::uint32_t, 5> expectedBitOne{0xc0032400u, 0x11111111u, 0x280, 0x280, 2};
+    check(std::equal(expectedBitOne.begin(), expectedBitOne.end(), bitOne.words.begin()), "non-indexed indirect draw wrote indexed start-index fields for modifier bit 1");
     Storage offset;
     sceAgcDcbDrawIndexOffset(&offset.buffer, 16, 0, 0);
     sceAgcDcbDrawIndexOffset(&offset.buffer, 16, 9, 0);
@@ -987,7 +1001,7 @@ void testMemory() {
     expectFailure([&] { sceAgcWaitRegMemPatchAddress(truncated, reinterpret_cast<const volatile void*>(std::uintptr_t{0x1000000000004u})); });
     check(storage.words == beforeWideAddress, "a wait address above 48 bits modified packet memory");
     const auto beforeMask = storage.words;
-    expectFailure([&] { sceAgcWaitRegMemPatchMask(packet + 4, 1); });
+    check(sceAgcWaitRegMemPatchMask(packet + 4, 1) == static_cast<int>(0x8a6c000cu), "a mask patch of a bare WAIT_REG_MEM_64 did not report an invalid packet");
     check(storage.words == beforeMask, "invalid mask patch modified packet memory");
 
     Storage acquireStorage;
@@ -1062,6 +1076,37 @@ void testUnmappedWorkloadIds() {
     check(sceAgcDriverUnregisterWorkloadStream(1) == 0, "workload stream unregistration failed");
 }
 
+void testWaitPatchesOfOtherPackets() {
+    constexpr int invalidPacket = static_cast<int>(0x8a6c000cu);
+    const auto* misaligned = reinterpret_cast<const volatile void*>(std::uintptr_t{0x1002u});
+    using Words = std::array<std::uint32_t, 16>;
+    const Words wait32{0xc0027904u, 0x342u, 0xc8010000u, 0, 0xc0053c00u, 0x13u, 0, 0, 0, 0xffffffffu, 2, 0xc0017904u, 0x342u, 0xc8000000u};
+    std::vector<Words> others;
+    others.push_back(Words{Agc::Command::Header(0x10u, 16)});
+    others.push_back(Words{0xffff1000u});
+    others.push_back(Words{Agc::Command::Header(0x37u, 6), 0x100u});
+    others.push_back(Words{0xc0007904u, 0x342u});
+    for (const std::uint32_t index : {1u, 2u, 4u}) {
+        auto other = wait32;
+        other[index] = index == 1 ? 0x343u : index == 2 ? 0xc6000000u : Agc::Command::Header(0x10u, 7);
+        others.push_back(other);
+    }
+    for (auto& other : others) {
+        const auto before = other;
+        check(sceAgcWaitRegMemPatchAddress(other.data(), misaligned) == invalidPacket, "a wait address patch of another packet did not report an invalid packet");
+        check(sceAgcWaitRegMemPatchReference(other.data(), 1) == invalidPacket, "a wait reference patch of another packet did not report an invalid packet");
+        check(sceAgcWaitRegMemPatchMask(other.data(), 1) == invalidPacket, "a wait mask patch of another packet did not report an invalid packet");
+        check(sceAgcWaitRegMemPatchCompareFunction(other.data(), 7) == invalidPacket, "a wait comparison patch of another packet did not report an invalid packet");
+        check(other == before, "a wait patch of another packet changed it");
+    }
+    auto mismatched = wait32;
+    mismatched[4] = 0xc0079300u;
+    const auto before = mismatched;
+    expectFailure([&] { sceAgcWaitRegMemPatchReference(mismatched.data(), 1); });
+    expectFailure([&] { sceAgcWaitRegMemPatchMask(mismatched.data(), 1); });
+    check(mismatched == before, "a wait whose size differs from its tag was patched");
+}
+
 void testEndOfPipePatches() {
     std::array<std::uint32_t, 8> packet{};
     packet[0] = Agc::Command::Header(0x49u, 8);
@@ -1101,11 +1146,21 @@ void testEndOfPipePatches() {
     const auto addressed = interruptOnly;
     expectFailure([&] { sceAgcQueueEndOfPipeActionPatchData(interruptOnly.data(), 0); });
     check(interruptOnly == addressed, "an interrupt-only release with an address accepted a data patch");
-    packet[0] = Agc::Command::Header(0x47u, 6);
+    constexpr int invalidPacket = static_cast<int>(0x8a6c000cu);
+    for (const auto header : {Agc::Command::Header(0x47u, 6), Agc::Command::Header(0x37u, 8), Agc::Command::Header(0x10u, 8), 0xffff1000u, 0u}) {
+        packet[0] = header;
+        const auto foreign = packet;
+        check(sceAgcQueueEndOfPipeActionPatchData(packet.data(), 0x100000000ull) == invalidPacket, "a data patch of another packet did not report an invalid packet");
+        check(sceAgcQueueEndOfPipeActionPatchGcrCntl(packet.data(), 0x1000u) == invalidPacket, "a GCR control patch of another packet did not report an invalid packet");
+        check(sceAgcQueueEndOfPipeActionPatchType(packet.data(), 0x40u) == invalidPacket, "a type patch of another packet did not report an invalid packet");
+        check(packet == foreign, "a data, GCR control or type patch of another packet changed it");
+    }
+    packet[0] = Agc::Command::Header(0x49u, 6);
     expectFailure([&] { sceAgcQueueEndOfPipeActionPatchData(packet.data(), 1); });
     expectFailure([&] { sceAgcQueueEndOfPipeActionPatchGcrCntl(packet.data(), 1); });
+    expectFailure([&] { sceAgcQueueEndOfPipeActionPatchType(packet.data(), 0x28u); });
     packet[0] = before[0];
-    check(packet == before, "a data or GCR control patch of another packet changed it");
+    check(packet == before, "a data, GCR control or type patch of a short RELEASE_MEM changed it");
     const auto unmapped = reinterpret_cast<std::uint32_t*>(std::uintptr_t{0x10});
     expectFailure([&] { sceAgcQueueEndOfPipeActionPatchData(unmapped, 0); });
     expectFailure([&] { sceAgcQueueEndOfPipeActionPatchGcrCntl(unmapped, 0); });
@@ -1643,6 +1698,7 @@ int main(int argc, char** argv) {
         testPacketPayloadAddress();
         testMemory();
         testEndOfPipePatches();
+        testWaitPatchesOfOtherPackets();
         testAtomicGds();
         testDebugRaiseException();
         testCopyDataAndComputeEvents();

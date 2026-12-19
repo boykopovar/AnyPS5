@@ -501,6 +501,17 @@ class MainTests(unittest.TestCase):
         self.assertIn("bug_report:", err)
         self.assertFalse((self.root / "b.zip").exists())
 
+    def test_report_errors_name_the_rejected_report(self):
+        for document in ("not json", "[]"):
+            with self.subTest(document=document):
+                self.report.write_text(document, encoding="utf-8")
+                code, out, err = self.run_main(["--report", str(self.report), "--log", "", "--input-config", "",
+                                                "--out", str(self.root / "b.zip")])
+                self.assertEqual(code, 1)
+                self.assertEqual(out, "")
+                self.assertIn(self.report.name, err)
+                self.assertFalse((self.root / "b.zip").exists())
+
     def test_non_ascii_paths_with_cp1252_stdio_are_reported_as_utf8(self):
         env = dict(os.environ, PYTHONIOENCODING="cp1252", PYTHONUTF8="0")
         out = self.root / "bundle-\u2603.zip"

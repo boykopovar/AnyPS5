@@ -10,6 +10,7 @@
 #include <vector>
 #include "SceTypes.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/PageZeroAlias.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/specifics/linux/ElfTypes.hpp"
 #include "prx/libkernel/DirectMemory/DirectMemory.hpp"
@@ -206,7 +207,7 @@ int FindModuleInfoForUnwind(uint64_t addr, ModuleInfoForUnwind* info) {
     for (std::uint16_t index = 0; index < image->dlpi_phnum; ++index) {
       const auto& header = image->dlpi_phdr[index];
       const auto start = image->dlpi_addr + header.p_vaddr;
-      if (header.p_type == PT_LOAD && first == nullptr) first = &header;
+      if (header.p_type == PT_LOAD && !IsPageZeroAlias(*image, header) && first == nullptr) first = &header;
       if (header.p_type == PT_LOAD && search.address >= start && search.address - start < header.p_memsz) contains = true;
       if (header.p_type == PT_GNU_EH_FRAME) frames = &header;
     }
@@ -332,6 +333,24 @@ namespace {
 thread_local PendingModuleArgs pendingModuleArgs;
 thread_local int pendingModuleInitResult = 0;
 
+class ModuleStartScope {
+public:
+    ModuleStartScope(std::size_t args, const void* argp)
+        : previousArgs(pendingModuleArgs), previousResult(pendingModuleInitResult) {
+        pendingModuleArgs = {args, argp};
+        pendingModuleInitResult = 0;
+    }
+
+    ~ModuleStartScope() {
+        pendingModuleArgs = previousArgs;
+        pendingModuleInitResult = previousResult;
+    }
+
+private:
+    const PendingModuleArgs previousArgs;
+    const int previousResult;
+};
+
 bool StoreModuleResult(int* result, int value) {
     const int savedErrno = errno;
     const bool stored = GuestCopyOut_nid_no_patch(result, &value, sizeof(value));
@@ -359,14 +378,10 @@ KernelModule APS5_VABI sceKernelLoadStartModule(const char* module_file_name, si
  if (!module_file_name) return static_cast<KernelModule>(SCE_KERNEL_ERROR_EFAULT);
  std::string guestPath;
  if (CopyGuestPath_nid_no_patch(module_file_name, guestPath)) return static_cast<KernelModule>(SCE_KERNEL_ERROR_EFAULT);
- pendingModuleArgs = {args, argp};
- pendingModuleInitResult = 0;
+ const ModuleStartScope start(args, argp);
  const auto systemLibrary = SystemLibraryPath(guestPath);
  void* handle = dlopen_nid_postfix(systemLibrary ? systemLibrary->c_str() : guestPath.c_str(), kRtldNow);
- const int started = pendingModuleInitResult;
- pendingModuleArgs = {};
- pendingModuleInitResult = 0;
- if (res) StoreModuleResult(res, started);
+ if (res) StoreModuleResult(res, pendingModuleInitResult);
  if (!handle) return static_cast<KernelModule>(SCE_KERNEL_ERROR_ENOENT);
  return static_cast<KernelModule>(reinterpret_cast<intptr_t>(handle));
 }

@@ -1,4 +1,4 @@
-/* Derived from api/video/video_frame_buffer.cc, api/media_types.cc, rtc_base/checks.cc, rtc_base/ip_address.cc, rtc_base/socket_address.cc, rtc_base/network.cc, rtc_base/network_constants.cc, rtc_base/string_encode.cc, rtc_base/strings/string_builder.cc, system_wrappers/source/field_trial.cc and api/video_codecs/h264_profile_level_id.cc@8d78f5de6c27b2c793039989ea381f1428fb0100 */
+/* Derived from api/video/video_frame_buffer.cc, api/media_types.cc, api/candidate.cc, rtc_base/checks.cc, rtc_base/ip_address.cc, rtc_base/socket_address.cc, rtc_base/network.cc, rtc_base/network_constants.cc, rtc_base/string_encode.cc, rtc_base/strings/string_builder.cc, system_wrappers/source/field_trial.cc and api/video_codecs/h264_profile_level_id.cc@8d78f5de6c27b2c793039989ea381f1428fb0100 */
 /*
  *  Copyright (c) 2017 The WebRTC project authors. All Rights Reserved.
  *
@@ -385,6 +385,32 @@ std::string Decimal(std::int32_t value) {
     return std::string(text, static_cast<std::size_t>(length));
 }
 
+std::string SocketAddressText(const WebRtcSocketAddress* address, bool sensitive, const char* function) {
+    WebRtcSocketAddress host{};
+    CopyIn(&host, address, sizeof(host), function);
+    std::string text;
+    if (!host.literal && host.hostname.size != 0) {
+        text = ReadString(host.hostname, function);
+    } else {
+        IpValue ip{host.ip.family, {}};
+        std::memcpy(&ip.bytes, &host.ip.address, sizeof(ip.bytes));
+        const std::string ipText = sensitive ? IpToSensitiveString(ip) : IpToString(ip);
+        text = ip.family == WebRtcAfInet6 ? "[" + ipText + "]" : ipText;
+    }
+    std::array<char, SimpleBuilderBytes> buffer{};
+    std::size_t size = 0;
+    for (const std::string_view piece : {std::string_view(text), std::string_view(":")}) {
+        const std::size_t added = std::min(piece.size(), buffer.size() - size - 1);
+        std::memcpy(buffer.data() + size, piece.data(), added);
+        size += added;
+        buffer[size] = '\0';
+    }
+    const int length = std::snprintf(buffer.data() + size, buffer.size() - size, "%d", static_cast<int>(host.port));
+    if (length >= 0)
+        size += std::min(static_cast<std::size_t>(length), buffer.size() - 1 - size);
+    return std::string(buffer.data());
+}
+
 [[noreturn]] void UnreachableCodeReached() {
     char message[128];
     const int length = snprintf_nid_postfix(message, sizeof(message),
@@ -424,28 +450,57 @@ WebRtcGuestString* APS5_VABI _ZNK3rtc9IPAddress8ToStringB8__sce_v2Ev_nid_postfix
 }
 
 WebRtcGuestString* APS5_VABI _ZNK3rtc13SocketAddress17ToSensitiveStringB8__sce_v2Ev_nid_postfix(WebRtcGuestString* result, const WebRtcSocketAddress* address) {
-    WebRtcSocketAddress host{};
-    CopyIn(&host, address, sizeof(host), __func__);
-    std::string text;
-    if (!host.literal && host.hostname.size != 0) {
-        text = ReadString(host.hostname, __func__);
-    } else {
-        IpValue ip{host.ip.family, {}};
-        std::memcpy(&ip.bytes, &host.ip.address, sizeof(ip.bytes));
-        text = ip.family == WebRtcAfInet6 ? "[" + IpToSensitiveString(ip) + "]" : IpToSensitiveString(ip);
-    }
-    std::array<char, SimpleBuilderBytes> buffer{};
-    std::size_t size = 0;
-    for (const std::string_view piece : {std::string_view(text), std::string_view(":")}) {
-        const std::size_t added = std::min(piece.size(), buffer.size() - size - 1);
-        std::memcpy(buffer.data() + size, piece.data(), added);
-        size += added;
-        buffer[size] = '\0';
-    }
-    const int length = std::snprintf(buffer.data() + size, buffer.size() - size, "%d", static_cast<int>(host.port));
-    if (length >= 0)
-        size += std::min(static_cast<std::size_t>(length), buffer.size() - 1 - size);
-    return StoreString(result, ResultText(std::string_view(buffer.data())), __func__);
+    return StoreString(result, ResultText(SocketAddressText(address, true, __func__)), __func__);
+}
+
+WebRtcGuestString* APS5_VABI _ZNK7cricket9Candidate16ToStringInternalB8__sce_v2Eb_nid_postfix(WebRtcGuestString* result, const WebRtcCandidate* candidate, bool sensitive) {
+    const char* const function = __func__;
+    const auto field = [&](std::size_t offset) { return Field(candidate, offset, function); };
+    const auto text = [&](std::size_t offset) {
+        WebRtcGuestString string{};
+        CopyIn(&string, field(offset), sizeof(string), function);
+        return ReadString(string, function);
+    };
+    const auto value = [&]<typename T>(std::size_t offset, T) {
+        T read{};
+        CopyIn(&read, field(offset), sizeof(read), function);
+        return read;
+    };
+    const std::string address = SocketAddressText(
+        static_cast<const WebRtcSocketAddress*>(field(offsetof(WebRtcCandidate, address))), sensitive, function);
+    const std::string relatedAddress = SocketAddressText(
+        static_cast<const WebRtcSocketAddress*>(field(offsetof(WebRtcCandidate, relatedAddress))), sensitive, function);
+    ResultText output;
+    output.Append("Cand[");
+    output.Append(text(offsetof(WebRtcCandidate, transportName)));
+    output.Append(":");
+    output.Append(text(offsetof(WebRtcCandidate, foundation)));
+    output.Append(":");
+    output.Append(Decimal(value(offsetof(WebRtcCandidate, component), std::int32_t{})));
+    output.Append(":");
+    output.Append(text(offsetof(WebRtcCandidate, protocol)));
+    output.Append(":");
+    output.Append(std::to_string(value(offsetof(WebRtcCandidate, priority), std::uint32_t{})));
+    output.Append(":");
+    output.Append(address);
+    output.Append(":");
+    const WebRtcStringView typeName = _ZN6webrtc24IceCandidateTypeToStringB8__sce_v2ENS_16IceCandidateTypeE_nid_postfix(
+        value(offsetof(WebRtcCandidate, type), std::int32_t{}));
+    output.Append(std::string_view(typeName.data, typeName.size));
+    output.Append(":");
+    output.Append(relatedAddress);
+    output.Append(":");
+    output.Append(text(offsetof(WebRtcCandidate, username)));
+    output.Append(":");
+    output.Append(text(offsetof(WebRtcCandidate, password)));
+    output.Append(":");
+    output.Append(Decimal(value(offsetof(WebRtcCandidate, networkId), std::uint16_t{})));
+    output.Append(":");
+    output.Append(Decimal(value(offsetof(WebRtcCandidate, networkCost), std::uint16_t{})));
+    output.Append(":");
+    output.Append(std::to_string(value(offsetof(WebRtcCandidate, generation), std::uint32_t{})));
+    output.Append("]");
+    return StoreString(result, output, function);
 }
 
 WebRtcGuestString* APS5_VABI _ZN3rtc14MakeNetworkKeyENSt8__sce_v217basic_string_viewIcNS0_11char_traitsIcEEEERKNS_9IPAddressEi_nid_postfix(
