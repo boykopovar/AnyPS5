@@ -646,20 +646,6 @@ std::size_t PublishShadow(std::uint64_t address, std::size_t bytes, PublishScope
 
 namespace {
 
-bool anyShadowedLocked(const Shadows& registry, std::uint64_t address, std::size_t bytes) {
-    if (bytes == 0) return false;
-    const auto end = bytes > std::numeric_limits<std::uint64_t>::max() - address ? std::numeric_limits<std::uint64_t>::max() : address + bytes;
-    return anyOverlapping(registry, address, end, [&](const std::shared_ptr<UnitShadow>& shadow) {
-        if (shadow->liveUnits == 0) return false;
-        const auto begin = std::max(address, shadow->importBase);
-        const auto stop = std::min(end, shadow->ImportEnd());
-        for (auto unit = shadow->UnitOf(begin); unit <= shadow->UnitOf(stop - 1); ++unit) {
-            if (shadow->Live(unit)) return true;
-        }
-        return false;
-    });
-}
-
 std::shared_ptr<const LiveRanges> currentLiveRanges() {
     auto& registry = Registry();
     std::lock_guard lock(registry.mutex);

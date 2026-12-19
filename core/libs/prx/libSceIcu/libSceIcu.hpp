@@ -37,6 +37,7 @@
 #include "Space.hpp"
 #include "LocaleMap.hpp"
 #include "LocaleInstance.hpp"
+#include "LocaleBuilder.hpp"
 #include "Unescape.hpp"
 #include "Properties.hpp"
 #include "CodePointTrie.hpp"
@@ -83,3 +84,4 @@
 #include "Copy.hpp"
 #include "UtfConversions.hpp"
 #include "ConverterFileSeparator.hpp"
+#include "CanonicalIteratorObject.hpp"

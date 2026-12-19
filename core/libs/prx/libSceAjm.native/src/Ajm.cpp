@@ -41,6 +41,9 @@ constexpr int SCE_AJM_ERROR_INVALID_INSTANCE = static_cast<int>(0x80930003);
 constexpr int SCE_AJM_ERROR_INVALID_BATCH = static_cast<int>(0x80930004);
 constexpr int SCE_AJM_ERROR_INVALID_PARAMETER = static_cast<int>(0x80930005);
 constexpr int SCE_AJM_ERROR_OUT_OF_RESOURCES = static_cast<int>(0x80930007);
+constexpr int SCE_AJM_ERROR_CODEC_ALREADY_REGISTERED = static_cast<int>(0x80930009);
+constexpr int SCE_AJM_ERROR_CODEC_NOT_REGISTERED = static_cast<int>(0x8093000A);
+constexpr int SCE_AJM_ERROR_BUSY = static_cast<int>(0x8093000D);
 constexpr int SCE_AJM_ERROR_INVALID_FLAGS = static_cast<int>(0x8093000C);
 constexpr int SCE_AJM_ERROR_INVALID_PRIORITY = static_cast<int>(0x8093000E);
 constexpr int SCE_AJM_ERROR_MALFORMED_BATCH = static_cast<int>(0x80930011);
@@ -61,6 +64,8 @@ constexpr std::uint32_t CODEC_M4AAC = 2;
 constexpr std::uint32_t CODEC_SRC = 19;
 constexpr std::uint32_t CODEC_PCM = 23;
 constexpr std::uint32_t CODEC_OPUS = 24;
+constexpr std::uint32_t REGISTERABLE_CODECS = 0x1C0701F;
+constexpr std::uint32_t SYSTEM_CODECS = (1u << CODEC_SRC) | (1u << AJM_CODEC_AC3_ENCODER);
 
 constexpr std::uint32_t M4AAC_CONFIG_ADTS = 1;
 constexpr std::uint32_t M4AAC_CONFIG_RAW = 2;
@@ -218,6 +223,20 @@ std::mutex& g_lock = *new std::mutex();
 std::map<std::uint32_t, std::unique_ptr<Instance>>& g_instances = *new std::map<std::uint32_t, std::unique_ptr<Instance>>();
 std::atomic<std::uint32_t> g_nextContext{1};
 std::atomic<std::uint32_t> g_nextInstance{1};
+std::map<std::uint32_t, std::uint32_t>& g_registeredCodecs = *new std::map<std::uint32_t, std::uint32_t>();
+
+bool Registerable(std::uint32_t codec) {
+    return codec < 32 && ((REGISTERABLE_CODECS >> codec) & 1u);
+}
+
+bool SystemCodec(std::uint32_t codec) {
+    return codec < 32 && ((SYSTEM_CODECS >> codec) & 1u);
+}
+
+bool Registered(std::uint32_t context, std::uint32_t codec) {
+    const auto found = g_registeredCodecs.find(context);
+    return Registerable(codec) && found != g_registeredCodecs.end() && (found->second & (1u << codec));
+}
 std::atomic<std::uint32_t> g_nextBatch{1};
 std::mutex& g_batchLock = *new std::mutex();
 std::map<std::uint32_t, std::uint32_t>& g_batches = *new std::map<std::uint32_t, std::uint32_t>();
@@ -613,8 +632,12 @@ public:
     bool empty() const { return bytes == 0; }
     void Copy(std::size_t offset, void* destination, std::size_t length) const {
         if (length == 0) return;
-        if (single) CopyBatchIn(destination, reinterpret_cast<const void*>(guest + offset), length, "AJM job input is unreadable");
-        else std::memcpy(destination, joined.data() + offset, length);
+        if (!single) {
+            std::memcpy(destination, joined.data() + offset, length);
+            return;
+        }
+        if (FromWindow(offset, destination, length)) return;
+        CopyBatchIn(destination, reinterpret_cast<const void*>(guest + offset), length, "AJM job input is unreadable");
     }
     bool TryCopy(std::size_t offset, void* destination, std::size_t length) const {
         if (length == 0) return true;
@@ -622,13 +645,32 @@ public:
             std::memcpy(destination, joined.data() + offset, length);
             return true;
         }
-        const int savedErrno = errno;
-        const bool copied = GuestCopyIn_nid_no_patch(destination, reinterpret_cast<const void*>(guest + offset), length);
-        errno = savedErrno;
-        return copied;
+        return FromWindow(offset, destination, length) || CopyBatchGuestIn(destination, reinterpret_cast<const void*>(guest + offset), length);
     }
 
 private:
+    static constexpr std::size_t WindowBytes = 0x4000;
+
+    bool FromWindow(std::size_t offset, void* destination, std::size_t length) const {
+        if (offset > bytes || length > bytes - offset) return false;
+        if (offset < windowStart || offset - windowStart > window.size() || length > window.size() - (offset - windowStart)) {
+            const std::size_t span = std::min(bytes - offset, std::max(length, WindowBytes));
+            if (!windowed || span <= length) return false;
+            window.resize(span);
+            if (!CopyBatchGuestIn(window.data(), reinterpret_cast<const void*>(guest + offset), span)) {
+                window.clear();
+                windowed = false;
+                return false;
+            }
+            windowStart = offset;
+        }
+        std::memcpy(destination, window.data() + (offset - windowStart), length);
+        return true;
+    }
+
+    mutable std::vector<std::uint8_t> window;
+    mutable std::size_t windowStart = 0;
+    mutable bool windowed = true;
     std::vector<std::uint8_t> joined;
     std::uintptr_t guest = 0;
     bool single = false;
@@ -668,6 +710,7 @@ struct PcmOutputs {
     std::uint32_t count;
     std::size_t capacity = 0;
     std::size_t produced = 0;
+    std::size_t written = 0;
     std::uint32_t index = 0;
     std::size_t offset = 0;
 
@@ -676,19 +719,30 @@ struct PcmOutputs {
     }
     std::size_t Room() const { return capacity - produced; }
     void Emit(const std::uint8_t* source, std::size_t bytes) {
+        const std::size_t fits = std::min(bytes, Room());
+        staged.insert(staged.end(), source, source + fits);
+        produced += fits;
+    }
+    void Flush() {
+        const std::uint8_t* source = staged.data();
+        std::size_t bytes = staged.size();
         while (bytes > 0 && index < count) {
             const std::size_t chunk = std::min(buffers[index].size - offset, bytes);
             CopyBatchOut(static_cast<std::uint8_t*>(buffers[index].ptr) + offset, source, chunk, "AJM job output buffer is unwritable");
+            written += chunk;
             source += chunk;
             bytes -= chunk;
-            produced += chunk;
             offset += chunk;
             if (offset == buffers[index].size) {
                 ++index;
                 offset = 0;
             }
         }
+        staged.clear();
     }
+
+private:
+    std::vector<std::uint8_t> staged;
 };
 
 std::uint32_t PcmEncoding(const Instance& instance) {
@@ -755,16 +809,20 @@ double CatmullRom(double p0, double p1, double p2, double p3, double t) {
     return p1 + 0.5 * t * (p2 - p0 + t * (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3 + t * (3.0 * (p1 - p2) + p3 - p0)));
 }
 
-void ResamplerProduce(Instance& instance, PcmOutputs& outputs, std::size_t channels, std::uint32_t encoding, std::size_t sampleBytes) {
+void ResamplerProduce(Instance& instance, PcmOutputs& outputs, std::size_t channels, std::uint32_t encoding, std::size_t sampleBytes, bool writeBeforeConsuming = false) {
     auto& resampler = instance.resampler;
     if (resampler.frames.empty() || channels == 0) return;
     const std::size_t frameBytes = channels * sampleBytes;
     const std::size_t available = resampler.frames.size() / channels;
     std::vector<std::uint8_t> frame(frameBytes);
+    double position = resampler.position;
+    float ratio = resampler.ratio;
+    std::vector<std::pair<double, float>> steps;
+    const std::size_t writtenBefore = outputs.written;
     while (outputs.Room() >= frameBytes) {
-        if (!ResamplerReady(instance, channels)) break;
-        const auto index = static_cast<std::size_t>(resampler.position);
-        const double t = resampler.position - static_cast<double>(index);
+        if (available <= 2 || position >= static_cast<double>(available - 2)) break;
+        const auto index = static_cast<std::size_t>(position);
+        const double t = position - static_cast<double>(index);
         for (std::size_t channel = 0; channel < channels; ++channel) {
             const double p0 = resampler.frames[(index - 1) * channels + channel];
             const double p1 = resampler.frames[index * channels + channel];
@@ -773,16 +831,31 @@ void ResamplerProduce(Instance& instance, PcmOutputs& outputs, std::size_t chann
             StorePcm(CatmullRom(p0, p1, p2, p3, t), frame.data() + channel * sampleBytes, encoding);
         }
         outputs.Emit(frame.data(), frameBytes);
-        resampler.position += resampler.ratio;
+        position += ratio;
         if (resampler.change != 0.0f) {
-            resampler.ratio = std::max(0.0f, resampler.ratio + resampler.change);
+            ratio = std::max(0.0f, ratio + resampler.change);
+        }
+        if (writeBeforeConsuming) steps.emplace_back(position, ratio);
+    }
+    const auto commit = [&](double committedPosition, float committedRatio) {
+        resampler.position = committedPosition;
+        resampler.ratio = committedRatio;
+        const auto index = resampler.position >= static_cast<double>(available) ? available : static_cast<std::size_t>(resampler.position);
+        if (index > 1) {
+            resampler.frames.erase(resampler.frames.begin(), resampler.frames.begin() + static_cast<std::ptrdiff_t>((index - 1) * channels));
+            resampler.position -= static_cast<double>(index - 1);
+        }
+    };
+    if (writeBeforeConsuming) {
+        try {
+            outputs.Flush();
+        } catch (...) {
+            const std::size_t done = (outputs.written - writtenBefore) / frameBytes;
+            if (done != 0) commit(steps[done - 1].first, steps[done - 1].second);
+            throw;
         }
     }
-    const auto index = resampler.position >= static_cast<double>(available) ? available : static_cast<std::size_t>(resampler.position);
-    if (index > 1) {
-        resampler.frames.erase(resampler.frames.begin(), resampler.frames.begin() + static_cast<std::ptrdiff_t>((index - 1) * channels));
-        resampler.position -= static_cast<double>(index - 1);
-    }
+    commit(position, ratio);
 }
 
 void EmitFrame(Instance& instance, PcmOutputs& outputs, const std::uint8_t* pcm, std::size_t samples, std::size_t channels, std::size_t sampleBytes) {
@@ -840,16 +913,16 @@ SidebandAt9CodecInfo At9CodecInfo(const Instance& instance) {
 
 void WriteRunSideband(const JobHeader& job, const Instance& instance, std::int32_t result, std::size_t consumed, std::size_t produced, std::uint32_t frames, const SidebandFormat& format) {
     auto* sideband = static_cast<std::uint8_t*>(job.sideband);
-    std::size_t offset = 0;
+    std::vector<std::uint8_t> staged;
     bool stopped = false;
     const auto write = [&](const void* value, std::size_t size) {
         if (stopped || !sideband) return;
-        if (offset + size > job.sidebandSize) {
+        if (staged.size() + size > job.sidebandSize) {
             stopped = true;
             return;
         }
-        CopyBatchOut(sideband + offset, value, size, "AJM job sideband is unwritable");
-        offset += size;
+        const auto* bytes = static_cast<const std::uint8_t*>(value);
+        staged.insert(staged.end(), bytes, bytes + size);
     };
     const SidebandResult status{result, 0};
     write(&status, sizeof(status));
@@ -870,6 +943,7 @@ void WriteRunSideband(const JobHeader& job, const Instance& instance, std::int32
         const SidebandMultipleFrames multiple{frames, 0};
         write(&multiple, sizeof(multiple));
     }
+    if (!staged.empty()) CopyBatchOut(sideband, staged.data(), staged.size(), "AJM job sideband is unwritable");
 }
 
 void RunAt9(Instance& instance, const JobHeader& job, const AjmBuffer* inputs, const AjmBuffer* outputs) {
@@ -899,7 +973,7 @@ void RunAt9(Instance& instance, const JobHeader& job, const AjmBuffer* inputs, c
     // reported as partial input, and the title resubmits it from the consumed offset.
     const auto superframeSize = static_cast<std::size_t>(instance.info.superframeSize);
     const auto framesInSuperframe = static_cast<std::uint32_t>(std::max(1, instance.info.framesInSuperframe));
-    if (Resampling(instance)) ResamplerProduce(instance, pcmOutputs, channels, encoding, sampleBytes);
+    if (Resampling(instance)) ResamplerProduce(instance, pcmOutputs, channels, encoding, sampleBytes, true);
     const auto segmentEnded = [&] { return instance.gapless.totalSamples != 0 && instance.segmentSamples >= instance.gapless.totalSamples; };
     for (;;) {
         if (instance.superframeRemaining == 0) consumed += RiffDataOffset(input, consumed);
@@ -958,6 +1032,7 @@ void RunAt9(Instance& instance, const JobHeader& job, const AjmBuffer* inputs, c
         for (std::size_t i = 0; i < shown; ++i) std::fprintf(stderr, " %02x", first[i]);
         std::fprintf(stderr, "\n");
     }
+    pcmOutputs.Flush();
     WriteRunSideband(job, instance, result, consumed, pcmOutputs.produced, frames, CurrentFormat(instance));
 }
 
@@ -1159,7 +1234,7 @@ void RunMp3(Instance& instance, const JobHeader& job, const AjmBuffer* inputs, c
     std::int32_t result = 0;
     std::size_t consumed = 0;
     std::uint32_t frames = 0;
-    if (Resampling(instance)) ResamplerProduce(instance, pcmOutputs, instance.mp3Channels, encoding, sampleBytes);
+    if (Resampling(instance)) ResamplerProduce(instance, pcmOutputs, instance.mp3Channels, encoding, sampleBytes, true);
     while (consumed < input.size()) {
         const bool progressed = frames != 0 || pcmOutputs.produced != 0;
         if (progressed && pcmOutputs.Room() < sampleBytes) break;
@@ -1246,6 +1321,7 @@ void RunMp3(Instance& instance, const JobHeader& job, const AjmBuffer* inputs, c
 
     AJM_TRACE("[ajm] instance %u mp3 run flags 0x%llx: %zu input bytes, %zu output bytes -> result 0x%x, %u frames, consumed %zu, produced %zu, %u channels, %u Hz, %u bps, total samples %llu\n", job.instance, static_cast<unsigned long long>(job.flags), input.size(), pcmOutputs.capacity, static_cast<unsigned>(result), frames, consumed, pcmOutputs.produced,
               instance.mp3Channels, instance.mp3SampleRate, instance.mp3Bitrate, static_cast<unsigned long long>(instance.totalDecodedSamples));
+    pcmOutputs.Flush();
     WriteRunSideband(job, instance, result, consumed, pcmOutputs.produced, frames, CurrentFormat(instance));
 }
 void OpenOpus(Instance& instance) {
@@ -1425,6 +1501,7 @@ void RunPcm(Instance& instance, const JobHeader& job, const AjmBuffer* inputs, c
         }
         pcmOutputs.Emit(frame.data(), frame.size());
     }
+    pcmOutputs.Flush();
     if (ratio != 1.0) instance.pcmResampled = true;
     instance.totalDecodedSamples += frames;
     AJM_TRACE("[ajm] instance %u pcm run flags 0x%llx: %zu input bytes consumed, %zu output bytes, ratio %f -> produced %zu, %zu channels, total samples %llu\n", job.instance, static_cast<unsigned long long>(job.flags), input.size(), pcmOutputs.capacity, ratio, pcmOutputs.produced, channels, static_cast<unsigned long long>(instance.totalDecodedSamples));
@@ -1454,11 +1531,19 @@ void RunOpus(Instance& instance, const JobHeader& job, const AjmBuffer* inputs, 
         ResamplerPush(instance, values.data(), values.size() / channels, channels);
         instance.opusPending.clear();
     }
-    if (Resampling(instance)) ResamplerProduce(instance, pcmOutputs, channels, encoding, sampleBytes);
+    if (Resampling(instance)) ResamplerProduce(instance, pcmOutputs, channels, encoding, sampleBytes, true);
     if (!instance.opusPending.empty()) {
         const std::size_t bytes = std::min(instance.opusPending.size(), pcmOutputs.Room() / frameBytes * frameBytes);
+        const std::size_t writtenBefore = pcmOutputs.written;
         pcmOutputs.Emit(instance.opusPending.data(), bytes);
-        instance.opusPending.erase(instance.opusPending.begin(), instance.opusPending.begin() + static_cast<std::ptrdiff_t>(bytes));
+        const auto dropWritten = [&] { instance.opusPending.erase(instance.opusPending.begin(), instance.opusPending.begin() + static_cast<std::ptrdiff_t>(pcmOutputs.written - writtenBefore)); };
+        try {
+            pcmOutputs.Flush();
+        } catch (...) {
+            dropWritten();
+            throw;
+        }
+        dropWritten();
     }
     while (consumed < input.size() && instance.opusPending.empty()) {
         if (frames != 0 && pcmOutputs.Room() < frameBytes) break;
@@ -1559,6 +1644,7 @@ void RunOpus(Instance& instance, const JobHeader& job, const AjmBuffer* inputs, 
     if (consumed == input.size() && frames == 0 && pcmOutputs.produced == 0 && result == 0) result |= AJM_RESULT_PARTIAL_INPUT;
 
     AJM_TRACE("[ajm] instance %u opus run flags 0x%llx: %zu input bytes, %zu output bytes -> result 0x%x, %u frames, consumed %zu, produced %zu, total samples %llu\n", job.instance, static_cast<unsigned long long>(job.flags), input.size(), pcmOutputs.capacity, static_cast<unsigned>(result), frames, consumed, pcmOutputs.produced, static_cast<unsigned long long>(instance.totalDecodedSamples));
+    pcmOutputs.Flush();
     WriteRunSideband(job, instance, result, consumed, pcmOutputs.produced, frames, CurrentFormat(instance));
 }
 
@@ -1700,7 +1786,7 @@ void RunAac(Instance& instance, const JobHeader& job, const AjmBuffer* inputs, c
     std::int32_t result = 0;
     std::size_t consumed = 0;
     std::uint32_t frames = 0;
-    if (Resampling(instance)) ResamplerProduce(instance, pcmOutputs, instance.aacChannels, encoding, sampleBytes);
+    if (Resampling(instance)) ResamplerProduce(instance, pcmOutputs, instance.aacChannels, encoding, sampleBytes, true);
     while (consumed < input.size()) {
         const std::size_t available = input.size() - consumed;
         if (!raw && available < ADTS_HEADER_BYTES) {
@@ -1763,6 +1849,7 @@ void RunAac(Instance& instance, const JobHeader& job, const AjmBuffer* inputs, c
 
     AJM_TRACE("[ajm] instance %u m4aac run flags 0x%llx: %zu input bytes, %zu output bytes -> result 0x%x, %u frames, consumed %zu, produced %zu, %u channels, %u Hz, %u bps, heaac %d, total samples %llu\n", job.instance, static_cast<unsigned long long>(job.flags), input.size(), pcmOutputs.capacity, static_cast<unsigned>(result), frames, consumed, pcmOutputs.produced,
               instance.aacChannels, instance.aacSampleRate, instance.aacBitrate, instance.aacHeaac ? 1 : 0, static_cast<unsigned long long>(instance.totalDecodedSamples));
+    pcmOutputs.Flush();
     WriteRunSideband(job, instance, result, consumed, pcmOutputs.produced, frames, (job.flags & SIDEBAND_FORMAT) ? CurrentFormat(instance) : SidebandFormat{});
 }
 
@@ -1845,6 +1932,7 @@ void RunSrc(Instance& instance, const JobHeader& job, const AjmBuffer* inputs, c
             consumed = inFrames * frameBytes;
             if (converted > 0) {
                 pcmOutputs.Emit(outBuf.data(), static_cast<std::size_t>(converted) * frameBytes);
+                pcmOutputs.Flush();
                 instance.totalDecodedSamples += static_cast<std::uint64_t>(converted);
             }
         }
@@ -2371,15 +2459,23 @@ int APS5_VABI sceAjmFinalize(uint32_t context) {
 }
 
 int APS5_VABI sceAjmModuleRegister(uint32_t context, uint32_t codec, int64_t reserved) {
-    (void)context;
-    (void)codec;
     if (reserved != 0) return SCE_AJM_ERROR_INVALID_PARAMETER;
+    if (context == 0 || context >= g_nextContext.load(std::memory_order_relaxed)) return SCE_AJM_ERROR_INVALID_CONTEXT;
+    if (!Registerable(codec)) return SCE_AJM_ERROR_INVALID_PARAMETER;
+    std::lock_guard lock(g_lock);
+    if (Registered(context, codec)) return SCE_AJM_ERROR_CODEC_ALREADY_REGISTERED;
+    g_registeredCodecs[context] |= 1u << codec;
     return 0;
 }
 
 int APS5_VABI sceAjmModuleUnregister(uint32_t context, uint32_t codec) {
-    (void)context;
-    (void)codec;
+    if (context == 0 || context >= g_nextContext.load(std::memory_order_relaxed)) return SCE_AJM_ERROR_INVALID_CONTEXT;
+    if (!Registerable(codec)) return SCE_AJM_ERROR_INVALID_PARAMETER;
+    std::lock_guard lock(g_lock);
+    if (!Registered(context, codec)) return SCE_AJM_ERROR_CODEC_NOT_REGISTERED;
+    for (const auto& [id, instance] : g_instances)
+        if (instance->context == context && instance->codec == codec) return SCE_AJM_ERROR_BUSY;
+    g_registeredCodecs[context] &= ~(1u << codec);
     return 0;
 }
 
@@ -2398,8 +2494,11 @@ int APS5_VABI sceAjmMemoryUnregister(uint32_t context, void* ptr) {
 
 int APS5_VABI sceAjmInstanceCreate(uint32_t context, uint32_t codec, uint64_t flags, uint32_t* instance) {
     if (!instance) return SCE_AJM_ERROR_INVALID_PARAMETER;
+    if (!Registerable(codec) && !SystemCodec(codec)) NotImplemented_nid_no_patch("sceAjmInstanceCreate (a codec id sceAjmModuleRegister refuses)");
     if ((flags & 0x380u) >= 0x180u || (flags & 0x2400u) == 0x2000u || (flags & INSTANCE_RESERVED_FLAGS) != 0) return SCE_AJM_ERROR_INVALID_FLAGS;
     if (context == 0 || context >= g_nextContext.load(std::memory_order_relaxed)) return SCE_AJM_ERROR_INVALID_CONTEXT;
+    std::lock_guard lock(g_lock);
+    if (!SystemCodec(codec) && !Registered(context, codec)) return SCE_AJM_ERROR_CODEC_NOT_REGISTERED;
     auto created = std::make_unique<Instance>();
     created->context = context;
     created->codec = codec;
@@ -2409,7 +2508,6 @@ int APS5_VABI sceAjmInstanceCreate(uint32_t context, uint32_t codec, uint64_t fl
         created->initialized = true;
     }
     if (codec == CODEC_M4AAC) CheckAacFlags(flags);
-    std::lock_guard lock(g_lock);
     for (std::uint32_t attempt = 0; attempt < 0x4000; ++attempt) {
         const std::uint32_t id = (codec << 14) | (g_nextInstance.fetch_add(1, std::memory_order_relaxed) & 0x3FFF);
         if (g_instances.contains(id)) continue;

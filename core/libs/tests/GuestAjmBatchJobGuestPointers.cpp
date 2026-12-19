@@ -107,6 +107,7 @@ int main() {
 
     uint32_t context = 0;
     Require(sceAjmInitialize(0, &context) == 0, "initialize AJM context");
+    Require(sceAjmModuleRegister(context, 23, 0) == 0, "register PCM codec");
     uint32_t instance = 0;
     Require(sceAjmInstanceCreate(context, 23, 0, &instance) == 0, "create PCM instance");
 

@@ -11,6 +11,7 @@
 #include <unistd.h>
 #endif
 
+#include <algorithm>
 #include <array>
 #include <cerrno>
 #include <cmath>
@@ -268,8 +269,8 @@ void TestFieldTrialsAndLifecycle() {
     auto* heapDec = static_cast<WebRtcAudioDecoderOpusImpl*>(_Znwm_nid_postfix(sizeof(WebRtcAudioDecoderOpusImpl)));
     _ZN6webrtc20AudioDecoderOpusImplC1ERKNS_15FieldTrialsViewEmi_nid_postfix(heapDec, reinterpret_cast<const WebRtcFieldTrialsView*>(&onHeap), 2, 48000);
     Require(heapDec->generatePlc && heapDec->channels == 2 && heapDec->sampleRateHz == 48000);
-    Slot<GeneratePlcFn>(heapDec->vtable, 5)(heapDec, 960, reinterpret_cast<WebRtcInt16Buffer*>(&plc));
-    Require(plc.size == 960 * 2 && plc.capacity >= 960 * 2 && plc.data != nullptr);
+    Slot<GeneratePlcFn>(heapDec->vtable, 5)(heapDec, 480, reinterpret_cast<WebRtcInt16Buffer*>(&plc));
+    Require(plc.size == 480 * 2 && plc.capacity >= 480 * 2 && plc.data != nullptr);
     _ZdaPv_nid_postfix(plc.data);
     Slot<DestroyFn>(heapDec->vtable, 1)(heapDec);
     Require(allocations.empty());
@@ -283,11 +284,11 @@ void TestDecodeAndPacketMetadata() {
     const auto monoPkt = EncodeTonePacket(48000, 1, 960, OPUS_APPLICATION_AUDIO);
 
     auto* baseDec = reinterpret_cast<WebRtcAudioDecoder*>(&dec);
-    Require(Slot<PacketDurationFn>(dec.vtable, 8)(&dec, nullptr, 0) == 960);
+    Require(Slot<PacketDurationFn>(dec.vtable, 8)(&dec, nullptr, 0) == 480);
     Require(Slot<PacketDurationFn>(dec.vtable, 8)(&dec, stereoPkt.data(), stereoPkt.size()) == 960);
     Require(!Slot<PacketHasFecFn>(dec.vtable, 10)(&dec, stereoPkt.data(), stereoPkt.size()));
     std::uint8_t badToc = 0xff;
-    Require(Slot<PacketDurationFn>(dec.vtable, 8)(&dec, &badToc, 0) == 960);
+    Require(Slot<PacketDurationFn>(dec.vtable, 8)(&dec, &badToc, 0) == 480);
 
     std::vector<std::int16_t> out(960 * 2);
     std::int32_t speechType = 0;
@@ -307,9 +308,56 @@ void TestDecodeAndPacketMetadata() {
     Slot<ResetFn>(dec.vtable, 6)(&dec);
     std::int32_t postResetType = 0;
     const int plcAfterReset = _ZN6webrtc12AudioDecoder6DecodeEPKhmimPsPNS0_10SpeechTypeE_nid_postfix(baseDec, nullptr, 0, 48000, out.size() * sizeof(std::int16_t), out.data(), &postResetType);
-    Require(plcAfterReset == 960 * 2 && postResetType == 1);
+    Require(plcAfterReset == 480 * 2 && postResetType == 1);
 
     _ZN6webrtc20AudioDecoderOpusImplD1Ev_nid_postfix(&dec);
+    Require(allocations.empty());
+}
+
+void TestPlcFramesAreTenMilliseconds() {
+    constexpr std::size_t ReferenceSamples = 960 * 2;
+    FakeFieldTrials trials {FakeFieldTrialsVtable + 2, "Enabled"};
+    struct Config {
+        std::size_t channels;
+        int sampleRateHz;
+    };
+    for (const Config config : std::array<Config, 4>{{{1, 16000}, {2, 16000}, {1, 48000}, {2, 48000}}}) {
+        const std::size_t channels = config.channels;
+        const int sampleRateHz = config.sampleRateHz;
+        const int plcSamples = sampleRateHz / 100;
+        WebRtcAudioDecoderOpusImpl dec{};
+        _ZN6webrtc20AudioDecoderOpusImplC1ERKNS_15FieldTrialsViewEmi_nid_postfix(&dec, reinterpret_cast<const WebRtcFieldTrialsView*>(&trials), channels, sampleRateHz);
+        auto* baseDec = reinterpret_cast<WebRtcAudioDecoder*>(&dec);
+        Require(Slot<PacketDurationFn>(dec.vtable, 8)(&dec, nullptr, 0) == plcSamples);
+        Require(Slot<PacketDurationFn>(dec.vtable, 9)(&dec, nullptr, 0) == plcSamples);
+
+        int err = OPUS_OK;
+        OpusDecoder* reference = opus_decoder_create(sampleRateHz, static_cast<int>(channels), &err);
+        Require(err == OPUS_OK && reference != nullptr);
+        const auto packet = EncodeTonePacket(sampleRateHz, static_cast<int>(channels), sampleRateHz / 50, OPUS_APPLICATION_AUDIO);
+        std::vector<std::int16_t> out(static_cast<std::size_t>(sampleRateHz / 50) * channels);
+        std::vector<std::int16_t> expected(ReferenceSamples);
+        std::int32_t speechType = 0;
+        Require(_ZN6webrtc12AudioDecoder6DecodeEPKhmimPsPNS0_10SpeechTypeE_nid_postfix(baseDec, packet.data(), packet.size(), sampleRateHz, out.size() * sizeof(std::int16_t), out.data(), &speechType) == static_cast<int>(out.size()));
+        Require(opus_decode(reference, packet.data(), static_cast<opus_int32>(packet.size()), expected.data(), sampleRateHz / 50, 0) == sampleRateHz / 50);
+
+        std::vector<std::int16_t> plc(static_cast<std::size_t>(plcSamples) * channels);
+        speechType = 0;
+        Require(_ZN6webrtc12AudioDecoder6DecodeEPKhmimPsPNS0_10SpeechTypeE_nid_postfix(baseDec, nullptr, 0, sampleRateHz, plc.size() * sizeof(std::int16_t), plc.data(), &speechType) == static_cast<int>(plc.size()));
+        Require(speechType == 1);
+        Require(opus_decode(reference, nullptr, 0, expected.data(), plcSamples, 0) == plcSamples);
+        Require(std::equal(plc.begin(), plc.end(), expected.begin()));
+        Require(Slot<DecodeInternalFn>(dec.vtable, 13)(&dec, nullptr, 0, sampleRateHz, plc.data(), &speechType) == static_cast<int>(plc.size()));
+        Require(opus_decode(reference, nullptr, 0, expected.data(), plcSamples, 0) == plcSamples);
+        Require(std::equal(plc.begin(), plc.end(), expected.begin()));
+        opus_decoder_destroy(reference);
+
+        WebRtcAudioInt16Buffer concealment{};
+        Slot<GeneratePlcFn>(dec.vtable, 5)(&dec, static_cast<std::size_t>(plcSamples), reinterpret_cast<WebRtcInt16Buffer*>(&concealment));
+        Require(concealment.size == plc.size() && concealment.data != nullptr);
+        _ZdaPv_nid_postfix(concealment.data);
+        _ZN6webrtc20AudioDecoderOpusImplD1Ev_nid_postfix(&dec);
+    }
     Require(allocations.empty());
 }
 
@@ -572,6 +620,7 @@ int main() {
     ApplicationHeapRegister_nid_no_patch(api.data());
     TestFieldTrialsAndLifecycle();
     TestDecodeAndPacketMetadata();
+    TestPlcFramesAreTenMilliseconds();
     TestParsePayloadAndOpusFrame();
     TestValidationAndGuardedPointers();
     TestParsePayloadAllocationFailure();
