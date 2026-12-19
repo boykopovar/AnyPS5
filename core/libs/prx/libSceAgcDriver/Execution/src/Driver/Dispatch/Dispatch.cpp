@@ -204,7 +204,9 @@ void Driver::dispatchSplitTableCall(QueueState& queue, std::span<const std::uint
         std::snprintf(where, sizeof(where), "compute shader 0x%llx split into %zu table call parts: ", static_cast<unsigned long long>(address), partCount);
         return std::runtime_error(where + reason + describeIndirectSource());
     };
-    const auto compile = [&](std::span<const std::size_t> which) {
+    const bool ahead = AsyncDrawCompile() && localDevice != nullptr;
+    std::size_t buildingWords = 0;
+    const auto compile = [&](std::span<const std::size_t> which, bool skippable) {
         try {
             std::vector<ShaderMemory*> memoryViews;
             for (const auto part : which) {
@@ -225,18 +227,48 @@ void Driver::dispatchSplitTableCall(QueueState& queue, std::span<const std::uint
         } catch (const std::exception& error) {
             throw fail(error.what());
         }
-        ForEachSplitTableCallPart(which.size(), [&](std::size_t index) {
+        std::vector<std::size_t> now;
+        for (const auto part : which) {
+            const auto result = parts[part].result;
+            if (!skippable || result->spirv.size() < AsyncComputePipelineWords()) {
+                now.push_back(part);
+                continue;
+            }
+            const auto state = localDevice->ComputePipelineAhead(*result);
+            if (state == VulkanDevice::PipelineAhead::Start) {
+                try {
+                    SubmitComputePrebuild([localDevice, result, address] {
+                        try { localDevice->PrebuildComputePipeline(*result, address); } catch (...) {}
+                    });
+                } catch (...) {
+                    localDevice->AbandonComputePipelineAhead(*result);
+                    throw;
+                }
+            }
+            if ((state == VulkanDevice::PipelineAhead::Start || state == VulkanDevice::PipelineAhead::Building) && !AwaitPipelineAhead(*localDevice, *result)) buildingWords = std::max(buildingWords, result->spirv.size());
+        }
+        ForEachSplitTableCallPart(now.size(), [&](std::size_t index) {
             try {
-                localDevice->PrebuildComputePipeline(*parts[which[index]].result, address);
+                localDevice->PrebuildComputePipeline(*parts[now[index]].result, address);
             } catch (const std::exception&) {
             }
         });
     };
+    const auto repeat = SplitTableCallRepeatPart(split);
     std::vector<std::size_t> first;
     for (std::size_t part = 0; part < partCount; ++part) {
-        if (part == 0 || part + 1u == partCount) first.push_back(part);
+        if (part == 0 || part + 1u == partCount || part == repeat) first.push_back(part);
     }
-    compile(first);
+    compile(first, ahead);
+    if (buildingWords != 0) {
+        NotePipelineSkip(address, buildingWords);
+        return;
+    }
+    bool skippable = false;
+    if (ahead) {
+        bool bounded = true;
+        skippable = DispatchWriteRanges(*parts.front().result, bounded).empty() && bounded;
+    }
     std::array<std::uint32_t, 3> groups{packet[1], packet[2], packet[3]};
     if (indirectArguments == 0 && (packet[4] & 0x20u) != 0) {
         for (std::uint32_t axis = 0; axis < 3; ++axis) groups[axis] = ThreadDimensionGroups(groups[axis], std::max(readRegister(queue.shader, 0x207 + axis) & 0xffffu, 1u));
@@ -368,12 +400,18 @@ void Driver::dispatchSplitTableCall(QueueState& queue, std::span<const std::uint
             for (const auto part : served) {
                 if (parts[part].result == nullptr) missing.push_back(part);
             }
-            if (!missing.empty()) compile(missing);
+            if (!missing.empty()) compile(missing, skippable);
+            if (buildingWords != 0) {
+                NotePipelineSkip(address, buildingWords);
+                return;
+            }
+            skippable = false;
             const auto servedRuns = targetRuns;
             const auto resumeRuns = callingRuns;
             for (std::size_t index = 0; index < targets.size(); ++index) static_cast<void>(run(served[index], slice, false, &servedRuns.at(targets[index])));
-            if (!continues) break;
-            targets = run(partCount - 1u, slice, true, &resumeRuns);
+            if (!continues && !repeat) break;
+            const auto closingPart = continues ? partCount - 1u : *repeat;
+            targets = run(closingPart, slice, true, &resumeRuns);
             const bool selectable = base.listTargets != 0u && !targets.empty() && targets.size() <= base.listTargets && std::ranges::all_of(targets, [&](const auto target) {
                 const auto part = SplitTableCallPartOf(split, target);
                 return part && parts[*part].result != nullptr;
@@ -384,7 +422,7 @@ void Driver::dispatchSplitTableCall(QueueState& queue, std::span<const std::uint
             for (std::uint32_t gpuRound = 0; gpuRound < rounds; ++gpuRound) {
                 for (std::size_t index = 0; index < selected.size(); ++index) static_cast<void>(run(*SplitTableCallPartOf(split, selected[index]), slice, false, nullptr, static_cast<std::int32_t>(index), index == 0u ? &selected : nullptr, index == 0u && gpuRound == 0u));
                 const bool last = gpuRound + 1u == rounds;
-                auto read = run(partCount - 1u, slice, last, nullptr, static_cast<std::int32_t>(selected.size()));
+                auto read = run(closingPart, slice, last, nullptr, static_cast<std::int32_t>(selected.size()));
                 if (last) targets = std::move(read);
             }
             const auto ran = std::min(localDevice->SplitTargets()[ShaderRecompiler::SplitStateAbi::RoundDword], rounds);
@@ -398,7 +436,9 @@ void Driver::dispatchSplitTableCall(QueueState& queue, std::span<const std::uint
             gpuBatch = ran == rounds ? std::min(gpuBatch * 2u, 256u) : 4u;
         }
         if (!continues) static_cast<void>(run(partCount - 1u, slice, false));
+        skippable = false;
     }
+    if (ahead) NotePipelineReady(address);
     if (writeEvidenceEnabled() || traceCapSync()) {
         for (const auto& part : parts) {
             if (part.result != nullptr) noteWrittenBuffers(address, submission.queue, *part.result);
