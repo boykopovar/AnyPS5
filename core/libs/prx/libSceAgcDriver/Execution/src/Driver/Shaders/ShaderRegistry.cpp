@@ -1435,6 +1435,7 @@ std::shared_ptr<SplitTableCallParts> SplitTableCallPartsFor(const ShaderRecompil
     }
     const bool multiple = !site->call.has_value() && site->calls.size() >= 2u;
     if (!site->call.has_value() && !multiple) return nullptr;
+    if (std::string siteRefusal; multiple && !ShaderRecompiler::TableCallSitesMergeable(site->program, site->calls, siteRefusal)) return nullptr;
     const auto& readCall = multiple ? site->calls.front() : *site->call;
 #ifdef __APPLE__
     if (readCall.constantPointer && DriverDetail::RetargetPs5DriverMemory(*readCall.constantPointer) != *readCall.constantPointer) return nullptr;

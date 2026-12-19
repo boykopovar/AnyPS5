@@ -356,6 +356,7 @@ function(add_shader_recompiler target runtimeTarget)
             BuildSplitTableCallPrograms
             ContinueTableCall
             MergeTableCalls
+            TableCallSitesMergeable
             BuildTableCallContinuation
             PrepareTableCallContinuation
             BuildTableCallContinuationCallee

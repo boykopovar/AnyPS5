@@ -2675,33 +2675,42 @@ SplitTableCallPrograms BuildTableCallContinuation(const RdnaProgram& program, co
     return programs;
 }
 
-std::optional<MergedTableCalls> MergeTableCalls(const RdnaProgram& program, std::span<const TableCall> calls, std::span<const TableCallee> callees, bool wholeProgram, std::string& refusal) {
-    const auto refuse = [&](std::string reason) -> std::optional<MergedTableCalls> {
+bool TableCallSitesMergeable(const RdnaProgram& program, std::span<const TableCall> calls, std::string& refusal) {
+    const auto refuse = [&](std::string reason) {
         refusal = std::move(reason);
-        return std::nullopt;
+        return false;
     };
     if (calls.size() < 2u) return refuse("fewer than two table calls");
     if (program.instructions.empty() || program.instructions.back().op != RdnaOpcode::SEndpgm) return refuse("the program does not end with s_endpgm");
-    const auto end = instructionEndProgramCounter(program.instructions.back()) / 4u;
     const auto sameTable = [&](const TableCall& call) {
         const auto& first = calls.front();
         return call.linkRegister == first.linkRegister && call.targetRegister == first.targetRegister && call.userDataRegister == first.userDataRegister && call.descriptorOffset == first.descriptorOffset && call.entryOffset == first.entryOffset &&
             call.entryStride == first.entryStride && call.constantPointer == first.constantPointer && call.descriptorInUserData == first.descriptorInUserData && call.nestedDescriptorOffset == first.nestedDescriptorOffset;
     };
-    std::vector<std::uint32_t> sites;
     for (const auto& call : calls) {
         if (!sameTable(call)) return refuse("the table calls at program counters " + toHexString(calls.front().programCounter) + " and " + toHexString(call.programCounter) + " read different tables or registers");
         const auto index = instructionIndexOfProgramCounter(program, call.programCounter);
         if (index == InvalidControlFlowId || program.instructions[index].op != RdnaOpcode::SSwappcB64 || program.instructions[index].wordCount != 1u) return refuse("the table call at program counter " + toHexString(call.programCounter) + " does not name a one-dword s_swappc_b64");
         if (program.code[call.programCounter / 4u] != program.code[calls.front().programCounter / 4u]) return refuse("the table calls swap different register pairs");
         if (index + 1u >= program.instructions.size()) return refuse("a table call ends the program");
-        sites.push_back(call.programCounter / 4u);
     }
     SplitRegisters scc;
     scc[SplitScc] = true;
     for (const auto& call : calls) {
         if (calleeRegisterReadAfterCall(program, instructionIndexOfProgramCounter(program, call.programCounter), scc, 64u)) return refuse("SCC is read after the table call at program counter " + toHexString(call.programCounter) + " before it is written, and the merged return compares overwrite it");
     }
+    return true;
+}
+
+std::optional<MergedTableCalls> MergeTableCalls(const RdnaProgram& program, std::span<const TableCall> calls, std::span<const TableCallee> callees, bool wholeProgram, std::string& refusal) {
+    const auto refuse = [&](std::string reason) -> std::optional<MergedTableCalls> {
+        refusal = std::move(reason);
+        return std::nullopt;
+    };
+    if (!TableCallSitesMergeable(program, calls, refusal)) return std::nullopt;
+    const auto end = instructionEndProgramCounter(program.instructions.back()) / 4u;
+    std::vector<std::uint32_t> sites;
+    for (const auto& call : calls) sites.push_back(call.programCounter / 4u);
     SplitRegisters used;
     for (const auto& instruction : program.instructions) used |= splitReads(instruction, 64u) | splitWrites(instruction);
     for (const auto& callee : callees) {

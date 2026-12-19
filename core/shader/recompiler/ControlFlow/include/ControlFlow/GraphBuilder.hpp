@@ -133,6 +133,7 @@ struct MergedTableCalls {
     TableCall call;
     std::uint32_t selector = 0;
 };
+[[nodiscard]] bool TableCallSitesMergeable(const RdnaProgram& program, std::span<const TableCall> calls, std::string& refusal);
 [[nodiscard]] std::optional<MergedTableCalls> MergeTableCalls(const RdnaProgram& program, std::span<const TableCall> calls, std::span<const TableCallee> callees, bool wholeProgram, std::string& refusal);
 [[nodiscard]] std::optional<std::vector<std::uint32_t>> RetargetTableCallPointer(std::span<const std::uint32_t> code, const RdnaProgram& program, const TableCall& call, std::uint64_t address);
 struct LinkedCalls {

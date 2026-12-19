@@ -206,6 +206,8 @@ void CheckMergedTableCalls() {
     auto other = calls;
     other[1].entryStride += 8u;
     Check(!MergeTableCalls(program, other, callees, false, refusal).has_value() && refusal.find("different tables") != std::string::npos, "table calls on different tables merged: " + refusal);
+    Check(!TableCallSitesMergeable(program, other, refusal) && refusal.find("different tables") != std::string::npos, "table calls on different tables pass the site check, which runs before any table is read: " + refusal);
+    Check(TableCallSitesMergeable(program, calls, refusal), "the two table calls fail the site check: " + refusal);
     for (const bool written : {false, true}) {
         auto sccCaller = loop;
         if (written) sccCaller.push_back(0xbf060000u);
