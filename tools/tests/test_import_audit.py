@@ -1367,6 +1367,25 @@ class ImportAuditTests(unittest.TestCase):
         record, = json.loads(report.read_text())["imports"]
         self.assertEqual((record["providers"], record["symbol_mismatch"]), (["other.prx"], False))
 
+    def test_linux_guest_literal_from_reachable_host_dependency(self):
+        work = self.work
+        registry, report = work.root / "game.registry.json", work.root / "audit.json"
+        write_registry(registry, [("shared", "Game.prx")])
+        (work.root / "game.needed.json").write_text('["root.prx"]')
+        (work.modules / "Game.prx").write_bytes(exporting(nid_names.compute_nid("shared")))
+        (work.libs / "leaf.prx").write_bytes(build_sectionless_elf([("shared", 1, GLOBAL_FUNCTION)], ["$ORIGIN/root.prx"]))
+        (work.libs / "mid.prx").write_bytes(build_sectionless_elf([], ["${ORIGIN}/leaf.prx"]))
+        for dependency, runpath, found in (("$ORIGIN/mid.prx", "", True), ("leaf.prx", "$ORIGIN", True),
+                                           ("leaf.prx", "", False), ("$ORIGIN/sub/leaf.prx", "", False)):
+            with self.subTest(dependency=dependency, runpath=runpath):
+                (work.libs / "root.prx").write_bytes(build_sectionless_elf(
+                    [], [dependency], extra_dynamic=[(29, len(dependency) + 2)] if runpath else (), extra_strings=[runpath]))
+                code, _, err = work.run(registry, "--json", str(report))
+                self.assertEqual((code, err), (int(not found), ""))
+                record, = json.loads(report.read_text())["imports"]
+                self.assertEqual(record["providers"], ["leaf.prx" if found else "Game.prx"])
+                self.assertEqual(record["symbol_mismatch"], not found)
+
     def test_qualified_windows_guest_import_requires_the_literal_export(self):
         work = self.work
         name, library = "strlen", "example.prx"
@@ -4550,7 +4569,7 @@ class ImportAuditTests(unittest.TestCase):
         self.assertEqual(libraries, {"libSceA.prx", "libSceB.prx", "libSceC.prx"})
         direct, windows, elf = import_audit.built_host_dependencies([work.libs])
         self.assertEqual(direct, {"libSceA.prx": ["libkernel.prx"], "libSceB.prx": [], "libSceC.prx": []})
-        self.assertEqual((windows, elf), (set(), set()))
+        self.assertEqual((windows, elf), (set(), {}))
 
     def test_macho_export_range_must_be_in_its_load_command(self):
         for command, length in ((0x22, 40), (0x80000022, 40), (0x80000033, 8)):

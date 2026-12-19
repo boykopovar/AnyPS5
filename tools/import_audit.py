@@ -372,12 +372,10 @@ def elf_imports(path, data):
     return symbols, needed
 
 
-def elf_module_identity(path, data):
-    """The DT_SONAME of a module and the module names it declares (SCE tags 0x6100000d and 0x61000043): the names, besides
-    its file name, by which the relinker matches a needed library to it. Names that cannot be read are no identity."""
+def elf_dynamic_strings(path, data):
     header = unpack("<16sHHIQQQIHHHHHH", data, 0, path, "ELF header")
     if not elf_has_dynamic_segment(path, data, header):
-        return None, ()
+        return None
     segments, loads = elf_program_segments(path, data)
     _, _, dynamic_offset, _, _, dynamic_size, _, _ = next(segment for segment in segments if segment[0] == 2)
     tags = {}
@@ -390,25 +388,48 @@ def elf_module_identity(path, data):
             declared.append(value & 0xffffffff)
         else:
             tags.setdefault(tag, value)
-    if 14 not in tags and not declared:
-        return None, ()
     try:
         if 0x61000035 in tags:
             blocks = [segment for segment in segments if segment[0] == SCE_DYNLIBDATA]
             value, size = tags[0x61000035], tags.get(0x61000037, 0)
             if len(blocks) != 1 or value > blocks[0][5] or size > blocks[0][5] - value:
-                return None, ()
+                return None
             start = blocks[0][2] + value
         elif tags.get(5) is not None and tags.get(10):
             size = tags[10]
             start = elf_file_offset(path, data, loads, tags[5], size, "dynamic string table")
         else:
-            return None, ()
-        soname = cstring(data, start + tags[14], start + size, path, "SONAME") if 14 in tags else None
-        names = [cstring(data, start + offset, start + size, path, "module name") for offset in declared]
+            return None
+    except AuditError:
+        return None
+    return tags, declared, start, start + size
+
+
+def elf_module_identity(path, data):
+    """The DT_SONAME of a module and the module names it declares (SCE tags 0x6100000d and 0x61000043): the names, besides
+    its file name, by which the relinker matches a needed library to it. Names that cannot be read are no identity."""
+    strings = elf_dynamic_strings(path, data)
+    if not strings:
+        return None, ()
+    tags, declared, start, end = strings
+    try:
+        soname = cstring(data, start + tags[14], end, path, "SONAME") if 14 in tags else None
+        names = [cstring(data, start + offset, end, path, "module name") for offset in declared]
     except AuditError:
         return None, ()
     return soname or None, tuple(name for name in names if name)
+
+
+def elf_searches_origin(path, data):
+    strings = elf_dynamic_strings(path, data)
+    if not strings:
+        return False
+    tags, _, start, end = strings
+    offset = tags.get(29, tags.get(15))
+    if offset is None:
+        return False
+    search = cstring(data, start + offset, end, path, "ELF search path")
+    return any(part.rstrip("/") in ("$ORIGIN", "${ORIGIN}") for part in search.split(":"))
 
 
 def pe_headers(path, data):
@@ -667,7 +688,7 @@ def built_libraries(directories):
 
 
 def built_host_dependencies(directories, *, available=None):
-    """Map built .prx dependencies and identify PE and ELF hosts.
+    """Map built .prx dependencies, PE hosts and ELF dependencies found beside their importer.
 
     The loader resolves these host-to-host dependencies with LoadLibrary, so a
     name with no file in --libs or --modules fails even when every game import
@@ -675,10 +696,12 @@ def built_host_dependencies(directories, *, available=None):
     """
     direct = {}
     windows = set()
-    elf = set()
+    elf = {}
     images = {}
     for directory in directories:
-        for file in directory_files(directory, "*.prx"):
+        files = directory_files(directory, "*.prx")
+        siblings = {file.name for file in files}
+        for file in files:
             data = file.read_bytes()
             digest = hashlib.sha256(data).digest()
             if file.name in images:
@@ -692,7 +715,11 @@ def built_host_dependencies(directories, *, available=None):
             if data[:2] == b"MZ":
                 windows.add(file.name)
             elif data.startswith(b"\x7fELF"):
-                elf.add(file.name)
+                dependencies = direct[file.name]
+                local = {posixpath.basename(dep) for dep in dependencies if posixpath.dirname(dep) in ("$ORIGIN", "${ORIGIN}")}
+                if dependencies and elf_searches_origin(file, data):
+                    local.update(dependencies)
+                elf[file.name] = local & siblings
     return direct, windows, elf
 
 
@@ -1327,7 +1354,7 @@ def paired_guest_pes(modules, module_files, windows_exports):
     return pairs
 
 
-def audit(imports, exports, stubs, libraries, modules, module_imports=None, module_exports=None, *, needed_libraries=(), windows_libraries=(), windows_exports=None, linux=False, partial=frozenset()):
+def audit(imports, exports, stubs, libraries, modules, module_imports=None, module_exports=None, *, needed_libraries=(), windows_libraries=(), windows_exports=None, linux_hosts=None, partial=frozenset()):
     windows_exports = windows_exports or {}
     corresponding_pe = paired_guest_pes(modules, module_imports or (), windows_exports) if windows_libraries and windows_exports else {}
     windows_names = {}
@@ -1369,6 +1396,14 @@ def audit(imports, exports, stubs, libraries, modules, module_imports=None, modu
         return name
 
     listed = {needed_name(name) for name in needed_libraries}
+    reachable = set(listed)
+    if linux_hosts is not None:
+        pending = list(listed)
+        while pending:
+            for dependency in linux_hosts.get(pending.pop(), ()):
+                if dependency not in reachable:
+                    reachable.add(dependency)
+                    pending.append(dependency)
     host_libc = system_library("libc.prx")
     windows_libc = host_libc in windows_libraries
     host_libc_follows = "libSceLibcInternal.prx" in listed and "libSceLibcInternal.prx" not in modules
@@ -1446,8 +1481,8 @@ def audit(imports, exports, stubs, libraries, modules, module_imports=None, modu
             guests = [provider for provider in guests if provider in selected]
             if in_modules(record):
                 fallback = host_libc_follows and not guests and needed_name(library) == "libc.prx"
-                if linux and not guests and symbol == record["nid"]:
-                    hosts = [host for host in hosts if host in listed or (fallback and host == host_libc)]
+                if linux_hosts is not None and not guests and symbol == record["nid"]:
+                    hosts = [host for host in hosts if host in reachable or (fallback and host == host_libc)]
                 else:
                     hosts = [host_libc] if fallback and host_libc in hosts else []
             elif searched is not None and windows_libc and host_libc in hosts and "libc.prx" not in listed:
@@ -1497,7 +1532,7 @@ def audit(imports, exports, stubs, libraries, modules, module_imports=None, modu
             provider in windows_exports or provider in corresponding_pe for provider in guest_providers
         )
         record["symbol_mismatch"] = (bool(library) and bool(providers) and resolved_nid != nid
-                                     and (linux or not in_modules(record) or host_fallback or pe_guest))
+                                     and (linux_hosts is not None or not in_modules(record) or host_fallback or pe_guest))
         named_host = system_library(library)
         selected = [named_host] if named_host in windows_libraries and named_host in providers else providers
         if host_fallback and ("libc.prx", resolved_nid) in stubs:
@@ -1757,7 +1792,7 @@ def main(argv=None):
         stubs, partial = source_stub_classes(args.source)
         records, missing = audit(imports, exports, stubs, libraries, modules, module_imports, module_exports,
                                  needed_libraries=needed, windows_libraries=windows, windows_exports=windows_exports,
-                                 linux=elf == libraries and not windows_exports, partial=partial)
+                                 linux_hosts=elf if elf.keys() == libraries and not windows_exports else None, partial=partial)
         missing_hosts = audit_host_dependencies(host_dependencies, libraries, modules, windows)
         if args.names:
             attach_names(records, load_names(args.names))
