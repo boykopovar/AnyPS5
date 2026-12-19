@@ -114,44 +114,36 @@ GuestLocale::Facet* APS5_VABI ReleaseWideNumPutFacet(GuestLocale::Facet* self) {
     return std::atomic_ref<std::uint32_t>(*static_cast<std::uint32_t*>(refAddress)).fetch_sub(1) == 1 ? self : nullptr;
 }
 
-GuestLocale::OutputIterator APS5_VABI WideNumDoPutBool(const GuestLocale::Facet*, GuestLocale::OutputIterator out, GuestLocale::IosBase*, std::uint16_t, bool) {
-    _ZNKSt7num_putIwSt19ostreambuf_iteratorIwSt11char_traitsIwEEE6do_putES3_RSt8ios_basewb_nid_postfix();
-    return out;
+GuestLocale::OutputIterator APS5_VABI WideNumDoPutBool(const GuestLocale::Facet* self, GuestLocale::OutputIterator out, GuestLocale::IosBase* stream, std::uint16_t fill, bool value) {
+    return _ZNKSt7num_putIwSt19ostreambuf_iteratorIwSt11char_traitsIwEEE6do_putES3_RSt8ios_basewb_nid_postfix(self, out, stream, fill, value);
 }
 
-GuestLocale::OutputIterator APS5_VABI WideNumDoPutLong(const GuestLocale::Facet*, GuestLocale::OutputIterator out, GuestLocale::IosBase*, std::uint16_t, std::int64_t) {
-    _ZNKSt7num_putIwSt19ostreambuf_iteratorIwSt11char_traitsIwEEE6do_putES3_RSt8ios_basewl_nid_postfix();
-    return out;
+GuestLocale::OutputIterator APS5_VABI WideNumDoPutLong(const GuestLocale::Facet* self, GuestLocale::OutputIterator out, GuestLocale::IosBase* stream, std::uint16_t fill, std::int64_t value) {
+    return _ZNKSt7num_putIwSt19ostreambuf_iteratorIwSt11char_traitsIwEEE6do_putES3_RSt8ios_basewl_nid_postfix(self, out, stream, fill, value);
 }
 
-GuestLocale::OutputIterator APS5_VABI WideNumDoPutUnsignedLong(const GuestLocale::Facet*, GuestLocale::OutputIterator out, GuestLocale::IosBase*, std::uint16_t, std::uint64_t) {
-    _ZNKSt7num_putIwSt19ostreambuf_iteratorIwSt11char_traitsIwEEE6do_putES3_RSt8ios_basewm_nid_postfix();
-    return out;
+GuestLocale::OutputIterator APS5_VABI WideNumDoPutUnsignedLong(const GuestLocale::Facet* self, GuestLocale::OutputIterator out, GuestLocale::IosBase* stream, std::uint16_t fill, std::uint64_t value) {
+    return _ZNKSt7num_putIwSt19ostreambuf_iteratorIwSt11char_traitsIwEEE6do_putES3_RSt8ios_basewm_nid_postfix(self, out, stream, fill, value);
 }
 
-GuestLocale::OutputIterator APS5_VABI WideNumDoPutLongLong(const GuestLocale::Facet*, GuestLocale::OutputIterator out, GuestLocale::IosBase*, std::uint16_t, std::int64_t) {
-    _ZNKSt7num_putIwSt19ostreambuf_iteratorIwSt11char_traitsIwEEE6do_putES3_RSt8ios_basewx_nid_postfix();
-    return out;
+GuestLocale::OutputIterator APS5_VABI WideNumDoPutLongLong(const GuestLocale::Facet* self, GuestLocale::OutputIterator out, GuestLocale::IosBase* stream, std::uint16_t fill, std::int64_t value) {
+    return _ZNKSt7num_putIwSt19ostreambuf_iteratorIwSt11char_traitsIwEEE6do_putES3_RSt8ios_basewx_nid_postfix(self, out, stream, fill, value);
 }
 
-GuestLocale::OutputIterator APS5_VABI WideNumDoPutUnsignedLongLong(const GuestLocale::Facet*, GuestLocale::OutputIterator out, GuestLocale::IosBase*, std::uint16_t, std::uint64_t) {
-    _ZNKSt7num_putIwSt19ostreambuf_iteratorIwSt11char_traitsIwEEE6do_putES3_RSt8ios_basewy_nid_postfix();
-    return out;
+GuestLocale::OutputIterator APS5_VABI WideNumDoPutUnsignedLongLong(const GuestLocale::Facet* self, GuestLocale::OutputIterator out, GuestLocale::IosBase* stream, std::uint16_t fill, std::uint64_t value) {
+    return _ZNKSt7num_putIwSt19ostreambuf_iteratorIwSt11char_traitsIwEEE6do_putES3_RSt8ios_basewy_nid_postfix(self, out, stream, fill, value);
 }
 
-GuestLocale::OutputIterator APS5_VABI WideNumDoPutDouble(const GuestLocale::Facet*, GuestLocale::OutputIterator out, GuestLocale::IosBase*, std::uint16_t, double) {
-    _ZNKSt7num_putIwSt19ostreambuf_iteratorIwSt11char_traitsIwEEE6do_putES3_RSt8ios_basewd_nid_postfix();
-    return out;
+GuestLocale::OutputIterator APS5_VABI WideNumDoPutDouble(const GuestLocale::Facet* self, GuestLocale::OutputIterator out, GuestLocale::IosBase* stream, std::uint16_t fill, double value) {
+    return _ZNKSt7num_putIwSt19ostreambuf_iteratorIwSt11char_traitsIwEEE6do_putES3_RSt8ios_basewd_nid_postfix(self, out, stream, fill, value);
 }
 
-GuestLocale::OutputIterator APS5_VABI WideNumDoPutLongDouble(const GuestLocale::Facet*, GuestLocale::OutputIterator out, GuestLocale::IosBase*, std::uint16_t, long double) {
-    _ZNKSt7num_putIwSt19ostreambuf_iteratorIwSt11char_traitsIwEEE6do_putES3_RSt8ios_basewe_nid_postfix();
-    return out;
+GuestLocale::OutputIterator APS5_VABI WideNumDoPutLongDouble(const GuestLocale::Facet* self, GuestLocale::OutputIterator out, GuestLocale::IosBase* stream, std::uint16_t fill, long double value) {
+    return _ZNKSt7num_putIwSt19ostreambuf_iteratorIwSt11char_traitsIwEEE6do_putES3_RSt8ios_basewe_nid_postfix(self, out, stream, fill, value);
 }
 
-GuestLocale::OutputIterator APS5_VABI WideNumDoPutPointer(const GuestLocale::Facet*, GuestLocale::OutputIterator out, GuestLocale::IosBase*, std::uint16_t, const void*) {
-    _ZNKSt7num_putIwSt19ostreambuf_iteratorIwSt11char_traitsIwEEE6do_putES3_RSt8ios_basewPKv_nid_postfix();
-    return out;
+GuestLocale::OutputIterator APS5_VABI WideNumDoPutPointer(const GuestLocale::Facet* self, GuestLocale::OutputIterator out, GuestLocale::IosBase* stream, std::uint16_t fill, const void* value) {
+    return _ZNKSt7num_putIwSt19ostreambuf_iteratorIwSt11char_traitsIwEEE6do_putES3_RSt8ios_basewPKv_nid_postfix(self, out, stream, fill, value);
 }
 
 const WideNumPutVtable g_wideNumPutVtable{
