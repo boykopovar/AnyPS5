@@ -143,6 +143,17 @@ private:
     std::size_t length = 0;
 };
 
+class StreamOutput final : public IOutput {
+public:
+    explicit StreamOutput(FileStream* stream) : stream(stream) {}
+    bool Put(unsigned char value) override {
+        return fputc_nid_postfix(value, stream) != -1;
+    }
+
+private:
+    FileStream* stream;
+};
+
 class AllocatedOutput final : public IOutput {
 public:
     AllocatedOutput() = default;
@@ -770,6 +781,11 @@ char* FormatAllocated(const char* format, const void* args) {
     }
     if (output.Length()) return output.Detach();
     return Curl_cstrdup("");
+}
+
+int FormatStream(FileStream* stream, const char* format, const void* args) {
+    StreamOutput output(stream);
+    return Formatter(output, args).Run(format);
 }
 
 }
