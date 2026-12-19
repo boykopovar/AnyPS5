@@ -171,7 +171,9 @@ int main(int argc, char** argv) {
         const auto sharedVectors = GuestSharedVectorRegisters(request.context);
         translateOptions.sharedVectorBase = sharedVectors.base;
         translateOptions.sharedVectorCount = sharedVectors.count;
-        translateOptions.sharedMemoryBytes = request.context.compute.has_value() && static_cast<std::uint64_t>(request.context.compute->ldsSizeDwords) * 4u + 4u > request.target.maxWorkgroupSharedMemoryBytes ? request.context.compute->ldsSizeDwords * 4u : 0u;
+        const bool scratchSlot = request.context.compute.has_value() && request.context.compute->scratchDwords != 0u;
+        const auto lockBytes = request.context.compute.has_value() && request.target.sharedInt64Atomics && request.target.spirvVersion >= 0x00010400u && request.context.compute->ldsSizeDwords >= 2u && !scratchSlot ? 0u : 4u;
+        translateOptions.sharedMemoryBytes = request.context.compute.has_value() && static_cast<std::uint64_t>(request.context.compute->ldsSizeDwords) * 4u + lockBytes > request.target.maxWorkgroupSharedMemoryBytes ? request.context.compute->ldsSizeDwords * 4u : 0u;
         translateOptions.inputInfo = inputInfo;
 
         InstructionTranslator translator;

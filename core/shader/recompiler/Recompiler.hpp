@@ -413,6 +413,7 @@ struct SpirvTarget {
     bool bindlessImages = false;
     bool twoLaneSpanReadInline = false;
     bool allowBdaLookupUnroll = false;
+    bool sharedInt64Atomics = false;
 };
 
 struct BindingLayout {
