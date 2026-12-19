@@ -165,6 +165,12 @@ class DiagnosticsTests(unittest.TestCase):
         self.assertEqual(item["gpu"], {"compiled": 2, "failed": 0})
         self.assertEqual(item["additional"]["shaders"], shaders)
 
+        data["coverage"].update(shaders=False, descriptors=True)
+        shaders["compiled"] = 0
+        path.write_text(json.dumps(data), encoding="utf8")
+        item = self.cli("analyze", path, "--section", "gpu")["artifacts"][0]
+        self.assertEqual(item["gpu"], {"descriptors": []})
+
     def test_reports(self):
         path = FIXTURES / "stop-missing-function.json"
         data = json.loads(path.read_text(encoding="utf8"))
