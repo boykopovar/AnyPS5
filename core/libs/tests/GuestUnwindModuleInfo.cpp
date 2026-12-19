@@ -60,6 +60,7 @@ static std::filesystem::path ModuleFile(HMODULE module) {
 
 static void CreateJunction(const std::filesystem::path& link, const std::filesystem::path& target) {
     Require(CreateDirectoryW(Extended(link).c_str(), nullptr) != FALSE);
+    longTree.push_back(link);
     const auto printName = std::filesystem::absolute(target).lexically_normal().make_preferred().wstring();
     const auto substituteName = L"\\??\\" + printName;
     struct MountPoint {
@@ -224,16 +225,18 @@ static void LongPathModuleIsNamed(const std::string& path) {
     for (int level = 0; level < 5; ++level) levels.push_back(levels.back() / std::string(60, 'd'));
     const auto file = levels.back() / "unwind_fixture_long.dll";
     const auto link = directory / ("unwind-link-" + unique);
-    longTree = levels;
-    longTree.push_back(file);
-    longTree.push_back(link);
-    for (const auto& level : levels) Require(CreateDirectoryW(Extended(level).c_str(), nullptr) != FALSE);
+    for (const auto& level : levels) {
+        Require(CreateDirectoryW(Extended(level).c_str(), nullptr) != FALSE);
+        longTree.push_back(level);
+    }
     Require(std::filesystem::absolute(file).native().size() > MAX_PATH);
     Require(CopyFileW(Extended(path).c_str(), Extended(file).c_str(), FALSE) != FALSE);
+    longTree.push_back(file);
     CreateJunction(link, levels.back());
     const auto copy = LoadFixtureCopy((link / "unwind_fixture_long.dll").string());
     ModuleInfoForUnwind info{};
-    const int result = sceKernelGetModuleInfoForUnwind(copy.address, 0, &info);
+    info.st_size = sizeof(ModuleInfoForUnwind);
+    const int result = sceKernelGetModuleInfoForUnwind(copy.address, 1, &info);
     Require(dlclose_nid_postfix(copy.handle) == 0);
     Require(result == 0);
     RequireMappedName(info, file);
