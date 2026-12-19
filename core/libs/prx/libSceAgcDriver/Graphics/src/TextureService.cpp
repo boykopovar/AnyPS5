@@ -136,11 +136,10 @@ void ServeBindlessTables(const Context& context, Recorder& recorder, std::span<c
 
 bool BindlessStatsRequested() {
     static const bool requested = [] {
-        const auto enabled = [](const char* name) {
-            const char* value = std::getenv(name);
+        const auto enabled = [](const char* value) {
             return value != nullptr && value[0] != '\0' && std::string_view(value) != "0";
         };
-        return enabled("APS5_BINDLESS_STATS") || enabled("APS5_PROFILE_DRAW");
+        return enabled(std::getenv("APS5_BINDLESS_STATS")) || enabled(std::getenv("APS5_PROFILE_DRAW"));
     }();
     return requested;
 }
