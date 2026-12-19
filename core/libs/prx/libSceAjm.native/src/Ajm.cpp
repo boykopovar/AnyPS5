@@ -648,11 +648,6 @@ public:
             bytes = static_cast<std::size_t>(inputs[0].size);
             return;
         }
-        std::size_t totalBytes = 0;
-        for (std::uint32_t index = 0; index < job.inputCount; ++index) {
-            totalBytes += static_cast<std::size_t>(inputs[index].size);
-        }
-        joined.reserve(totalBytes);
         for (std::uint32_t index = 0; index < job.inputCount; ++index) {
             const auto offset = joined.size();
             joined.resize(offset + static_cast<std::size_t>(inputs[index].size));
