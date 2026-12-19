@@ -135,5 +135,38 @@ int main() {
         UnmapPage(page);
         Require(source.impl == impl && impl->refCount == before);
     }
+    {
+        StringImpl* const badImpl = reinterpret_cast<StringImpl*>(std::uintptr_t{0x10});
+        alignas(String) unsigned char raw[sizeof(String)];
+        std::memcpy(raw, &badImpl, sizeof(badImpl));
+        auto* badString = reinterpret_cast<const String*>(raw);
+        bool implThrew = false;
+        try {
+            _ZN14OpaqueJSString9tryCreateERKN3WTF6StringE(badString);
+        } catch (const std::invalid_argument&) {
+            implThrew = true;
+        }
+        Require(implThrew);
+        bool implMoveThrew = false;
+        try {
+            _ZN14OpaqueJSString9tryCreateEON3WTF6StringE(const_cast<String*>(badString));
+        } catch (const std::invalid_argument&) {
+            implMoveThrew = true;
+        }
+        Require(implMoveThrew);
+        StringImpl fake{};
+        fake.refCount = 4;
+        fake.length = 3;
+        fake.data = reinterpret_cast<const void*>(std::uintptr_t{0x10});
+        fake.hashAndFlags = 4;
+        String badCharacters{&fake};
+        bool charactersThrew = false;
+        try {
+            _ZN14OpaqueJSString9tryCreateERKN3WTF6StringE(&badCharacters);
+        } catch (const std::invalid_argument&) {
+            charactersThrew = true;
+        }
+        Require(charactersThrew);
+    }
     return 0;
 }

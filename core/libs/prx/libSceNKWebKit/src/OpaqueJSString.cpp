@@ -47,13 +47,21 @@ struct ErrnoGuard {
     ~ErrnoGuard() noexcept { errno = savedErrno; }
 };
 
+bool Readable(const void* source, std::size_t bytes) {
+    if (bytes == 0) return true;
+    if (source == nullptr) return false;
+    const auto address = reinterpret_cast<std::uintptr_t>(source);
+    if (bytes - 1 > std::numeric_limits<std::uintptr_t>::max() - address) return false;
+    const ErrnoGuard savedErrno;
+    GuestArena::GuestArenaPrepareHostRead_nid_no_patch(source, bytes);
+    return GuestReadable_nid_no_patch(source, bytes);
+}
+
 bool ReadImpl(const String* string, StringImpl*& impl) {
     if (!string) return false;
-    const auto address = reinterpret_cast<std::uintptr_t>(string);
-    if (sizeof(impl) - 1 > std::numeric_limits<std::uintptr_t>::max() - address) return false;
     const ErrnoGuard savedErrno;
-    GuestArena::GuestArenaPrepareHostRead_nid_no_patch(string, sizeof(impl));
-    return GuestReadable_nid_no_patch(string, sizeof(impl)) && GuestCopyIn_nid_no_patch(&impl, string, sizeof(impl));
+    if (!Readable(string, sizeof(impl)) || !GuestCopyIn_nid_no_patch(&impl, string, sizeof(impl))) return false;
+    return !impl || Readable(impl, sizeof(StringImpl));
 }
 
 bool WriteEmpty(String* string) {
@@ -68,6 +76,9 @@ OpaqueJSStringPtr Create(StringImpl* impl) {
     if (!GuestJSStringValidLength<char16_t>(impl->length))
         throw std::length_error("OpaqueJSString::tryCreate: length above the string limit");
     if (impl->length && !impl->data) throw std::invalid_argument("null WTF::String storage");
+    const std::size_t unit = (impl->hashAndFlags & 4) ? sizeof(std::uint8_t) : sizeof(std::uint16_t);
+    if (impl->length && !Readable(impl->data, static_cast<std::size_t>(impl->length) * unit))
+        throw std::invalid_argument("OpaqueJSString::tryCreate: unreadable WTF::String characters");
     auto result = std::make_unique<GuestJSString>();
     if (impl->hashAndFlags & 4) {
         const auto* characters = static_cast<const std::uint8_t*>(impl->data);
