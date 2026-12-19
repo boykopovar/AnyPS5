@@ -196,7 +196,7 @@ void LoadRow(const Surface& surface) {
     SubmitWords(words);
 }
 
-void RefreshAfterStore(const Surface& surface) {
+void RefreshAfterStore(const Surface& surface, Mode mode) {
     LoadRow(surface);
     Require(std::all_of(Output.begin(), Output.end(), [](std::uint32_t value) { return value == Untouched; }), "label ordered flush: the linear view did not read the untouched guest bytes");
     std::array<std::uint32_t, 16> userData{};
@@ -207,10 +207,20 @@ void RefreshAfterStore(const Surface& surface) {
     Packet packet{words.data(), static_cast<std::uint32_t>(words.size()), 0, {}};
     AgcDriver::Submit(&packet, 0);
     LoadRow(surface);
-    for (std::uint32_t index = 0; index < RowThreads; ++index) {
-        Require(Output[index] == Stored, "label ordered flush: the refreshed linear view reads " + std::to_string(Output[index]) + " at texel " + std::to_string(index) + " instead of the tiled store");
-        Require(Output[index] == surface.Texels()[index], "label ordered flush: the refreshed linear view disagrees with guest memory at texel " + std::to_string(index));
+    for (std::uint32_t index = 0; index < RowThreads; ++index) Require(Output[index] == Stored, "label ordered flush: the refreshed linear view reads " + std::to_string(Output[index]) + " at texel " + std::to_string(index) + " instead of the tiled store");
+    const auto begin = AddressOf(surface.Texels());
+    const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> range{{{begin, begin + SurfaceBytes}}};
+    {
+        std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+        const bool pending = StorageTexture::AnyPendingOverlaps(range);
+        if (mode == Mode::Unimported && std::getenv("APS5_NO_GPU_CONVERTED_SAMPLING") == nullptr) Require(pending, "label ordered flush: no storage results stayed pending under the linear view converted on the GPU");
+        if (pending) {
+            Require(std::all_of(surface.Texels(), surface.Texels() + SurfaceBytes / 4u, [](std::uint32_t value) { return value == Untouched; }), "label ordered flush: guest memory changed while the storage results over it were still pending");
+            Require(StorageTexture::FlushPending(begin, SurfaceBytes, nullptr, "label ordered flush test"), "label ordered flush: an explicit flush stored none of the pending storage results");
+            Require(!StorageTexture::AnyPendingOverlaps(range), "label ordered flush: storage results stayed pending after an explicit flush");
+        }
     }
+    for (std::uint32_t index = 0; index < RowThreads; ++index) Require(Output[index] == surface.Texels()[index], "label ordered flush: the refreshed linear view disagrees with guest memory at texel " + std::to_string(index) + " once the storage results are stored");
 }
 
 }
@@ -262,7 +272,7 @@ int main(int argc, char** argv) {
             Surface surface;
             for (int run = 0; run < refreshRuns; ++run) {
                 std::fill(surface.Texels(), surface.Texels() + SurfaceBytes / 4u, Untouched);
-                RefreshAfterStore(surface);
+                RefreshAfterStore(surface, mode);
                 const auto counts = StorageTexture::TakeOrderedSkipCounts();
                 refreshCounts.refreshes += counts.refreshes;
                 if (refreshCounts.refreshes != 0) break;
