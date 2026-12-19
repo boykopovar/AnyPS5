@@ -201,6 +201,7 @@ static_assert(offsetof(Asn1Object_nid_no_patch, data) == 24);
 static_assert(offsetof(Asn1Object_nid_no_patch, flags) == 32);
 
 Asn1Object_nid_no_patch* DuplicateObject_nid_no_patch(const Asn1Object_nid_no_patch* source);
+LibreSslX509NameEntry* X509_NAME_ENTRY_dup_nid_no_patch(const LibreSslX509NameEntry* entry);
 
 struct LibreSsl3X509Validity {
     void* notBefore;
@@ -554,7 +555,8 @@ LibreSsl3EvpPkey* APS5_VABI d2i_PUBKEY_nid_postfix(
 int APS5_VABI OBJ_find_sigid_algs_nid_postfix(int signatureNid, int* digestNid, int* keyNid);
 int APS5_VABI ECDSA_do_verify_nid_postfix(const unsigned char* digest, int digestLength, const LibreSsl3EcdsaSig* signature, EcKey* key);
 const char* APS5_VABI ERR_reason_error_string_nid_postfix(std::uint64_t error);
-int APS5_VABI X509_add1_ext_i2d_nid_postfix();
+int APS5_VABI X509_add1_ext_i2d_nid_postfix(LibreSsl3ExtensionsX509* certificate, int nid, void* value, int crit,
+    std::uint64_t flags);
 int APS5_VABI EC_GROUP_cmp_nid_postfix(const EcGroup* a, const EcGroup* b, void* ctx);
 int APS5_VABI EVP_PKEY_sign_init_nid_postfix(LibreSsl3PkeyContext* context);
 EcPoint* APS5_VABI EC_POINT_dup_nid_postfix(const EcPoint* source, const EcGroup* group);

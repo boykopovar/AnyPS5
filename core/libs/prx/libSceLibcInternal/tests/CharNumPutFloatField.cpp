@@ -257,6 +257,41 @@ void CheckCxaFinalize() {
     Require(trace.calls.empty(), "__cxa_finalize(nullptr) is a no-op when no destructors remain");
 }
 
+void CheckHeapTraceInfo() {
+    Info info{};
+    info.size = sizeof(Info);
+    info.unknown1 = 0x12345678u;
+    info.unknown2 = 0x89abcdefu;
+    sceLibcHeapGetTraceInfo_nid_postfix(&info);
+    Require(info.size == sizeof(Info), "sceLibcHeapGetTraceInfo preserves structure size");
+    Require(info.unknown1 == 0x12345678u, "sceLibcHeapGetTraceInfo preserves unknown1");
+    Require(info.unknown2 == 0, "sceLibcHeapGetTraceInfo clears unknown2");
+    Require(info.mspace_atomic_id_mask != nullptr, "sceLibcHeapGetTraceInfo returns atomic id mask pointer");
+    Require(info.mstate_table != nullptr, "sceLibcHeapGetTraceInfo returns mstate table pointer");
+    Require(*info.mspace_atomic_id_mask == 0, "sceLibcHeapGetTraceInfo exposes readable atomic id mask");
+    Require(info.mstate_table[0] == 0 && info.mstate_table[64] == 0, "sceLibcHeapGetTraceInfo exposes 65-entry mstate table");
+
+    Info second{};
+    second.size = sizeof(Info);
+    sceLibcHeapGetTraceInfo_nid_postfix(&second);
+    Require(second.mspace_atomic_id_mask == info.mspace_atomic_id_mask, "sceLibcHeapGetTraceInfo returns consistent atomic id mask pointer");
+    Require(second.mstate_table == info.mstate_table, "sceLibcHeapGetTraceInfo returns consistent mstate table pointer");
+
+    Require(Throws([] { sceLibcHeapGetTraceInfo_nid_postfix(nullptr); }), "sceLibcHeapGetTraceInfo rejects null info");
+
+    Info zeroSize{};
+    Require(Throws([&] { sceLibcHeapGetTraceInfo_nid_postfix(&zeroSize); }), "sceLibcHeapGetTraceInfo rejects zero structure size");
+    Require(zeroSize.mspace_atomic_id_mask == nullptr && zeroSize.mstate_table == nullptr, "sceLibcHeapGetTraceInfo leaves invalid zero-size output untouched");
+
+    Info small{};
+    small.size = sizeof(Info) - 1;
+    Require(Throws([&] { sceLibcHeapGetTraceInfo_nid_postfix(&small); }), "sceLibcHeapGetTraceInfo rejects undersized structure");
+
+    Info large{};
+    large.size = sizeof(Info) + 1;
+    Require(Throws([&] { sceLibcHeapGetTraceInfo_nid_postfix(&large); }), "sceLibcHeapGetTraceInfo rejects oversized structure");
+}
+
 }
 
 int main() {
@@ -270,6 +305,7 @@ int main() {
     CheckPunctuation();
     CheckErrors();
     CheckCxaFinalize();
+    CheckHeapTraceInfo();
     std::puts("libc internal char num_put float field checks passed");
     return 0;
 }

@@ -82,6 +82,9 @@ def check_archive(path, scratch):
 
 
 def main(argv=None):
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="backslashreplace")
     parser = argparse.ArgumentParser(description="Check Linux release archives against the supported glibc and libstdc++ ABI")
     parser.add_argument("archives", nargs="+", type=Path, help="patched and unpatched Linux .tar.gz release archives")
     args = parser.parse_args(argv)

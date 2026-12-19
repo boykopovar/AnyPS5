@@ -129,10 +129,14 @@ void CheckContexts(const Api& alias, const Api& native) {
     const auto fourth = Context(alias, std::numeric_limits<std::int64_t>::min());
     Require(first != second && second != third && third != fourth && first != third && first != fourth && second != fourth);
     Guarded<std::uint32_t> instance;
+    Require(alias.moduleRegister(first, 0, 0) == 0);
+    Require(native.moduleRegister(second, 0, 0) == 0);
     Require(native.create(first, 0, 0, &instance.value) == 0);
     Require(alias.destroy(first, instance.value) == 0);
     Require(alias.create(second, 0, 0, &instance.value) == 0);
     Require(native.destroy(second, instance.value) == 0);
+    Require(native.moduleUnregister(first, 0) == 0);
+    Require(alias.moduleUnregister(second, 0) == 0);
     instance.Check();
     std::uint8_t buffer[64]{};
     errno = 71;
@@ -141,8 +145,8 @@ void CheckContexts(const Api& alias, const Api& native) {
     Require(alias.moduleRegister(first, 0, 0x100000000ll) == InvalidParameter);
     Require(alias.moduleRegister(first, 0, 0) == 0);
     Require(alias.moduleUnregister(first, 0) == 0);
-    Require(alias.moduleRegister(second, 0x24, 0) == 0);
-    Require(alias.moduleUnregister(second, 0x24) == 0);
+    Require(alias.moduleRegister(second, 0x24, 0) == InvalidParameter);
+    Require(alias.moduleUnregister(second, 0x24) == InvalidParameter);
     Require(alias.moduleRegister(first, 1, 0) == 0);
     Require(native.moduleUnregister(first, 1) == 0);
     Require(native.moduleRegister(second, 1, 0) == 0);
@@ -168,6 +172,10 @@ void CheckInstances(const Api& alias, const Api& native, decltype(&sceAjmiInstan
     Require(codecType(0xffffffffu) == 0x3ffffu);
     const auto context = Context(alias);
     const auto other = Context(native);
+    Require(alias.moduleRegister(context, 24, 0) == 0);
+    Require(alias.moduleRegister(context, 2, 0) == 0);
+    Require(alias.moduleRegister(context, 0, 0) == 0);
+    Require(native.moduleRegister(other, 24, 0) == 0);
     Guarded<std::uint32_t> first;
     Guarded<std::uint32_t> second;
     first.value = 0xA5A5A5A5u;
