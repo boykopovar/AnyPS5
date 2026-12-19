@@ -147,6 +147,30 @@ class DiagnosticsTests(unittest.TestCase):
         self.assertEqual(row["configuration_differences"], {"resolution": [SUMMARY["resolution"]], "scene": ["intro"]})
         self.assertEqual(report["omitted"]["/comparisons/0/configuration_differences/resolution"], 1)
 
+    def test_report_gpu_sections_follow_independent_coverage(self):
+        data = json.loads((FIXTURES / "stop-unsupported-shader.json").read_text(encoding="utf8"))
+        path = self.folder / "report.json"
+        shaders = {"unsupported": data["shaders"]["unsupported"], "imageFormats": [], "descriptors": [],
+                   "compiled": 0, "failed": 0}
+        data["shaders"] = shaders
+        data["coverage"].update(shaders=False, descriptors=False)
+        path.write_text(json.dumps(data), encoding="utf8")
+        item = self.cli("analyze", path, "--section", "gpu")["artifacts"][0]
+        self.assertEqual(item["gpu"], {key: shaders[key] for key in ("unsupported", "imageFormats")})
+
+        data["coverage"].update(shaders=True, unsupported=False, imageFormats=False)
+        shaders.update(compiled=2, unsupported=[])
+        path.write_text(json.dumps(data), encoding="utf8")
+        item = self.cli("analyze", path)["artifacts"][0]
+        self.assertEqual(item["gpu"], {"compiled": 2, "failed": 0})
+        self.assertEqual(item["additional"]["shaders"], shaders)
+
+        data["coverage"].update(shaders=False, descriptors=True)
+        shaders["compiled"] = 0
+        path.write_text(json.dumps(data), encoding="utf8")
+        item = self.cli("analyze", path, "--section", "gpu")["artifacts"][0]
+        self.assertEqual(item["gpu"], {"descriptors": []})
+
     def test_reports(self):
         path = FIXTURES / "stop-missing-function.json"
         data = json.loads(path.read_text(encoding="utf8"))
