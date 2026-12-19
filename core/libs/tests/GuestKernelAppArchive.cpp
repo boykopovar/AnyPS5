@@ -14,6 +14,7 @@
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestWriteWatch.hpp"
 #include "prx/libc/include/AppArchive.hpp"
+#include "prx/libc/include/General.hpp"
 
 #include <algorithm>
 #include <array>
@@ -1352,6 +1353,21 @@ void ArchivedDirectoryDescriptorResolution() {
     Check(sceKernelRead(parentFile, parentText, sizeof(parentText)) == sizeof(parentText) && std::memcmp(parentText, "zar", 3) == 0);
     Check(sceKernelClose(parentFile) == 0);
     Check(sceKernelClose(parent) == 0);
+    const auto stamp = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    const std::filesystem::path shadow = std::filesystem::current_path() / ("shadow-app0-" + stamp);
+    Check(std::filesystem::create_directory(shadow));
+    AddPathAlias_nid_no_patch("/app0", std::filesystem::canonical(shadow).string().c_str());
+    const int shadowedParent = OpenInDirectory_nid_no_patch(directory, "..", SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_DIRECTORY, 0);
+    Check(shadowedParent >= 0);
+    Check(StatInDirectory_nid_no_patch(directory, "..", &status, true) == 0 && (status.st_mode & TypeMask) == DirectoryType);
+    const int shadowedFile = OpenInDirectory_nid_no_patch(shadowedParent, "Data/Small.txt", SCE_KERNEL_O_RDONLY, 0);
+    Check(shadowedFile >= 0);
+    char shadowedText[3]{};
+    Check(sceKernelRead(shadowedFile, shadowedText, sizeof(shadowedText)) == sizeof(shadowedText) && std::memcmp(shadowedText, "zar", 3) == 0);
+    Check(sceKernelClose(shadowedFile) == 0);
+    Check(sceKernelClose(shadowedParent) == 0);
+    RemovePathAlias_nid_no_patch("/app0");
+    Check(std::filesystem::remove(shadow));
     Check(sceKernelClose(directory) == 0);
 }
 
