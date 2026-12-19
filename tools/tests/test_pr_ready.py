@@ -253,9 +253,57 @@ class QueueTests(unittest.TestCase):
                make(number=3, created="2026-04-01T00:00:00Z", labels=["unblocks title"]), make(number=4, draft=True)]
         self.assertEqual([pr["number"] for pr in pr_ready.ranked(prs)], [3, 2, 1])
 
+    def test_the_queue_reserves_slots_for_every_area(self):
+        unblocks = [make(number=n, labels=["unblocks title"], created=f"2026-01-{n:02d}T00:00:00Z")
+                    for n in range(1, 31)]
+        fair = [make(number=100 + n, labels=[["agc", "libc", "prx"][n % 3]],
+                     created=f"2026-06-{n + 1:02d}T00:00:00Z") for n in range(12)]
+        queue = pr_ready.ranked(unblocks + fair)[:pr_ready.QUEUE_SIZE]
+        self.assertEqual(len(queue), pr_ready.QUEUE_SIZE)
+        self.assertTrue(all(pr_ready.UNBLOCKS_LABEL in pr["labels"] for pr in queue[:pr_ready.UNBLOCKS_SLOTS]))
+        self.assertEqual({pr_ready.area(pr) for pr in queue[pr_ready.UNBLOCKS_SLOTS:]},
+                         {"agc", "libc", "prx", pr_ready.TOOLING_AREA})
+
+    def test_a_lone_unblock_outside_the_reserved_slots_still_represents_its_area(self):
+        agc_unblocks = [make(number=n, labels=["unblocks title", "agc"], created=f"2026-01-{n:02d}T00:00:00Z")
+                        for n in range(1, 19)]
+        prx_unblock = make(number=19, labels=["unblocks title", "prx"], created="2026-02-01T00:00:00Z")
+        agc_fair = [make(number=100 + n, labels=["agc"], created=f"2026-03-{n + 1:02d}T00:00:00Z")
+                    for n in range(14)]
+        queue = pr_ready.ranked(agc_unblocks + [prx_unblock] + agc_fair)[:pr_ready.QUEUE_SIZE]
+        self.assertIn(19, [pr["number"] for pr in queue])
+
+    def test_a_crowded_area_does_not_hide_a_smaller_area(self):
+        crowded = [make(number=n, labels=["agc"], created=f"2026-01-01T00:00:{n:02d}Z") for n in range(1, 40)]
+        small = make(number=100, labels=["libc"], created="2026-02-01T00:00:00Z")
+        queue = pr_ready.ranked(crowded + [small])[:pr_ready.QUEUE_SIZE]
+        self.assertIn(100, [pr["number"] for pr in queue])
+
+    def test_an_area_without_a_ready_pull_request_leaves_its_slots_to_the_others(self):
+        prs = [make(number=n, labels=["agc"], created=f"2026-01-01T00:00:{n:02d}Z") for n in range(1, 40)]
+        queue = pr_ready.ranked(prs)[:pr_ready.QUEUE_SIZE]
+        self.assertEqual(len(queue), pr_ready.QUEUE_SIZE)
+        self.assertTrue(all(pr["labels"] == {"agc"} for pr in queue))
+
+    def test_the_fair_slots_follow_the_oldest_area_first(self):
+        prs = [make(number=1, labels=["prx"], created="2026-01-01T00:00:00Z"),
+               make(number=2, labels=["agc"], created="2026-02-01T00:00:00Z"),
+               make(number=3, labels=["libc"], created="2026-03-01T00:00:00Z")]
+        self.assertEqual([pr["number"] for pr in pr_ready.ranked(prs)], [1, 2, 3])
+
+    def test_the_area_comes_from_the_label_then_the_title_scope(self):
+        self.assertEqual(pr_ready.area(make(title="docs: x", labels=["libc"])), "libc")
+        self.assertEqual(pr_ready.area(make(title="fix(libSceNKWebKit): x")), "prx")
+        self.assertEqual(pr_ready.area(make(title="feat(agc): x")), "agc")
+        self.assertEqual(pr_ready.area(make(title="docs: x")), pr_ready.TOOLING_AREA)
+
+    def test_the_body_explains_the_area_split(self):
+        body = pr_ready.queue_body([make(number=7)], 1, 1)
+        self.assertIn("shared across areas", body)
+
     def test_the_body_does_not_mention_users_or_break_markdown(self):
         body = pr_ready.queue_body([make(title="fix @bob [x] | `y`", author="eve", labels=["unblocks title"])], 10, 4)
-        self.assertIn("oldest 1 of 4", body)
+        self.assertIn("next 1 of 4", body)
         self.assertIn("(10 open)", body)
         self.assertIn("(unblocks a title)", body)
         self.assertNotIn("(no build ran)", body)
