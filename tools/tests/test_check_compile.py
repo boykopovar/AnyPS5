@@ -87,6 +87,48 @@ class CheckCompileTests(CheckCompileFixture):
         self.assertIn("1 translation units compile", result.stdout)
 
 
+class CheckCompilePrepareTests(CheckCompileFixture):
+    def test_prepare_builds_every_object_output_once(self):
+        source = self.source("unit.cpp")
+        entry = {"directory": str(self.build), "file": str(source), "output": "unit.o"}
+        with patch.object(check_compile, "ninja_for_build", return_value="ninja"), \
+                patch.object(check_compile.subprocess, "run") as run:
+            run.return_value = subprocess.CompletedProcess([], 0, "", "")
+            self.assertTrue(check_compile.prepare_objects(self.build, [(source, "unit.cpp", self.build, [entry, entry])]))
+        self.assertEqual(run.call_args.args[0], ["ninja", "-C", str(self.build), "unit.o"])
+
+    def test_prepare_reports_a_failed_ninja_run(self):
+        source = self.source("unit.cpp")
+        entry = {"directory": str(self.build), "file": str(source), "output": "unit.o"}
+        with patch.object(check_compile, "ninja_for_build", return_value="ninja"), \
+                patch.object(check_compile.subprocess, "run") as run:
+            run.return_value = subprocess.CompletedProcess([], 1, "", "ninja: error\n")
+            self.assertFalse(check_compile.prepare_objects(self.build, [(source, "unit.cpp", self.build, [entry])]))
+
+    def test_prepare_requires_an_object_output(self):
+        source = self.source("unit.cpp")
+        entry = {"directory": str(self.build), "file": str(source), "arguments": ["cc", "-c", str(source)]}
+        with patch.object(check_compile, "ninja_for_build", return_value="ninja"):
+            with self.assertRaises(ValueError):
+                check_compile.prepare_objects(self.build, [(source, "unit.cpp", self.build, [entry])])
+
+    @unittest.skipIf(os.name == "nt", "the fake Ninja launcher is a POSIX script")
+    def test_prepare_builds_the_generated_headers_before_checking(self):
+        source = self.source("unit.cpp")
+        compiler = self.compiler("import pathlib\nimport sys\nsys.exit(0 if pathlib.Path('prepared').exists() else 1)\n")
+        ninja = self.root / "ninja"
+        ninja.write_text('#!/bin/sh\n: > "$2/prepared"\n', encoding="utf-8")
+        ninja.chmod(0o755)
+        (self.build / "CMakeCache.txt").write_text(
+            f"CMAKE_GENERATOR:INTERNAL=Ninja\nCMAKE_MAKE_PROGRAM:FILEPATH={ninja}\n", encoding="utf-8")
+        self.manifest([{"directory": str(self.build), "arguments": [sys.executable, str(compiler), str(source)],
+                        "file": str(source), "output": "unit.o"}])
+        self.assertEqual(self.tool("unit.cpp").returncode, 1)
+        result = self.tool("--prepare", "unit.cpp")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("1 translation units compile", result.stdout)
+
+
 class CheckCompileDatabaseNulTests(unittest.TestCase):
     def test_rejects_embedded_nul_in_command_fields(self):
         import check_compile
@@ -335,10 +377,10 @@ class CheckCompileRecordedCommandTests(CheckCompileFixture):
         self.assertEqual(json.loads(seen.read_text(encoding="utf-8")),
                          ["-fsyntax-only", *flags, str(source)])
 
-    def test_nothing_checked_is_a_failure(self):
+    def test_nothing_checked_is_a_distinct_result(self):
         self.manifest([])
         result = self.tool("orphan.cpp")
-        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.returncode, 3)
         self.assertIn("orphan.cpp: no compile command in", result.stderr)
         self.assertIn("no translation unit to check in", result.stderr)
 
