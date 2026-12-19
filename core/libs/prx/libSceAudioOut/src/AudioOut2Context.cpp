@@ -585,7 +585,7 @@ int APS5_VABI sceAudioOut2ContextResetParam(AudioOut2ContextParam* params) {
 
 int APS5_VABI sceAudioOut2ContextSetAttributes(AudioOut2ContextHandle ctx, const AudioOut2Attribute* attributes, uint32_t num) {
     auto* context = AudioOut2FindContext(ctx);
-    if (!context) return SCE_AUDIO_OUT2_ERROR_INVALID_HANDLE;
+    if (!context && ctx != 0) return SCE_AUDIO_OUT2_ERROR_INVALID_HANDLE;
     constexpr int ErrorInvalidParam = static_cast<int>(0x80268001);
     if (!attributes) return ErrorInvalidParam;
     for (uint32_t index = 0; index < num; index++) {

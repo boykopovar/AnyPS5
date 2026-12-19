@@ -9,6 +9,7 @@
 #include FT_CID_H
 #include FT_SIZES_H
 #include FT_MODULE_H
+#include FT_PARAMETER_TAGS_H
 #include <freetype/ftgxval.h>
 
 #include <algorithm>
@@ -72,18 +73,34 @@ void FinalizeFace(void* object) {
     if (entry != faces.end()) faces.erase(entry);
 }
 
-void PublishFace(GuestLibrary* library, std::unique_ptr<GuestFace> face, FT_Face host, GuestFaceRec** aface) {
+static bool CopyGuestOut(void* dst, const void* src, std::size_t size);
+
+FT_Error PublishFace(GuestLibrary* library, std::unique_ptr<GuestFace> face, FT_Face host, GuestFaceRec** aface, const char* exportName) {
     std::unique_ptr<FT_FaceRec, decltype(&FT_Done_Face)> hostOwner(host, &FT_Done_Face);
     face->library = library;
     face->host = host;
     SyncFace(*face);
     auto* owner = face.get();
+    if (!GuestWritable_nid_no_patch(aface, sizeof(*aface))) GuestFault_nid_no_patch(exportName);
     library->faces.push_back(std::move(face));
     host->generic = {owner, FinalizeFace};
     if (host->glyph) host->glyph->generic = {owner, FinalizeSlot};
     if (host->size) host->size->generic = {&owner->size, FinalizeSize};
-    *aface = &owner->rec;
+    GuestFaceRec* published = &owner->rec;
+    if (!CopyGuestOut(aface, &published, sizeof(published))) {
+        host->generic = {};
+        if (host->glyph) host->glyph->generic = {};
+        if (host->size) host->size->generic = {};
+        auto& faces = library->faces;
+        const auto entry = std::find_if(faces.begin(), faces.end(), [owner](const auto& candidate) { return candidate.get() == owner; });
+        if (entry != faces.end()) {
+            face = std::move(*entry);
+            faces.erase(entry);
+        }
+        GuestFault_nid_no_patch(exportName);
+    }
     hostOwner.release();
+    return 0;
 }
 
 bool ReadFontFile(const char* path, std::vector<unsigned char>& bytes) {
@@ -284,8 +301,7 @@ int APS5_VABI FT_New_Face_nid_postfix(GuestLibrary* library, const char* filepat
     FT_Face host = nullptr;
     const FT_Error error = FT_New_Memory_Face(library->host, face->bytes.data(), static_cast<FT_Long>(face->bytes.size()), static_cast<FT_Long>(faceIndex), aface ? &host : nullptr);
     if (error != 0 || !aface) return error;
-    PublishFace(library, std::move(face), host, aface);
-    return 0;
+    return PublishFace(library, std::move(face), host, aface, "FT_New_Face");
 }
 
 int APS5_VABI FT_New_Memory_Face_nid_postfix(GuestLibrary* library, const unsigned char* fileBase, std::int64_t fileSize, std::int64_t faceIndex, GuestFaceRec** aface) {
@@ -298,8 +314,7 @@ int APS5_VABI FT_New_Memory_Face_nid_postfix(GuestLibrary* library, const unsign
     FT_Face host = nullptr;
     const FT_Error error = FT_New_Memory_Face(library->host, fileBase, static_cast<FT_Long>(fileSize), static_cast<FT_Long>(OpenFaceIndex(faceIndex)), aface ? &host : nullptr);
     if (error != 0 || !aface) return error;
-    PublishFace(library, std::move(face), host, aface);
-    return 0;
+    return PublishFace(library, std::move(face), host, aface, "FT_New_Memory_Face");
 }
 
 int APS5_VABI FT_Open_Face_nid_postfix(GuestLibrary* library, const GuestOpenArgs* args, std::int64_t faceIndex, GuestFaceRec** aface) {
@@ -309,8 +324,24 @@ int APS5_VABI FT_Open_Face_nid_postfix(GuestLibrary* library, const GuestOpenArg
     if (!CopyGuestIn(&guestArgs, args, sizeof(guestArgs))) GuestFault_nid_no_patch("FT_Open_Face");
     args = &guestArgs;
     if ((args->flags & FT_OPEN_MEMORY) && (args->flags & FT_OPEN_PATHNAME)) return FT_Err_Invalid_Argument;
-    if (args->flags & (FT_OPEN_DRIVER | FT_OPEN_PARAMS)) {
-        throw std::runtime_error("FT_Open_Face: opening with a driver or parameters is not implemented");
+    if (args->flags & FT_OPEN_DRIVER) {
+        NotImplemented_nid_no_patch(__func__);
+    }
+    std::vector<FT_Parameter> parameters;
+    if (args->flags & FT_OPEN_PARAMS) {
+        const auto address = reinterpret_cast<std::uintptr_t>(args->params);
+        if (args->num_params < 0 || (args->num_params > 0 && !address)) return FT_Err_Invalid_Argument;
+        const auto count = static_cast<std::uintptr_t>(args->num_params);
+        if (count > (std::numeric_limits<std::uintptr_t>::max() - address) / sizeof(GuestParameter)) return FT_Err_Invalid_Argument;
+        for (std::uintptr_t i = 0; i < count; ++i) {
+            GuestParameter parameter{};
+            const auto* entry = reinterpret_cast<const void*>(address + i * sizeof(GuestParameter));
+            if (!CopyGuestIn(&parameter, entry, sizeof(parameter))) return FT_Err_Invalid_Argument;
+            if (parameter.tag != FT_PARAM_TAG_IGNORE_TYPOGRAPHIC_FAMILY && parameter.tag != FT_PARAM_TAG_IGNORE_TYPOGRAPHIC_SUBFAMILY) {
+                NotImplemented_nid_no_patch(__func__);
+            }
+            parameters.push_back({static_cast<FT_ULong>(parameter.tag), nullptr});
+        }
     }
     auto face = std::make_unique<GuestFace>();
     FT_Open_Args native{};
@@ -345,11 +376,15 @@ int APS5_VABI FT_Open_Face_nid_postfix(GuestLibrary* library, const GuestOpenArg
         native.memory_base = face->bytes.data();
         native.memory_size = static_cast<FT_Long>(face->bytes.size());
     }
+    if (args->flags & FT_OPEN_PARAMS) {
+        native.flags |= FT_OPEN_PARAMS;
+        native.num_params = args->num_params;
+        native.params = parameters.data();
+    }
     FT_Face host = nullptr;
     const FT_Error error = FT_Open_Face(library->host, &native, static_cast<FT_Long>(OpenFaceIndex(faceIndex)), aface ? &host : nullptr);
     if (error != 0 || !aface) return error;
-    PublishFace(library, std::move(face), host, aface);
-    return 0;
+    return PublishFace(library, std::move(face), host, aface, "FT_Open_Face");
 }
 
 int APS5_VABI FT_Attach_File_nid_postfix(GuestFaceRec* face, const char* filepathname) {

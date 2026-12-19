@@ -3,6 +3,7 @@
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -18,6 +19,7 @@
 #include <barrier>
 #include <mutex>
 #include <new>
+#include <optional>
 #include <thread>
 #include <stdexcept>
 #include <string>
@@ -1908,6 +1910,15 @@ void ConcurrentCache() {
     failAt = 0;
     calls.store(0, std::memory_order_relaxed);
     constexpr int Workers = 4;
+    // Grow the process-wide host-write tracker before measuring per-certificate allocations.
+    {
+        std::array<unsigned char, Workers> scratch{};
+        std::array<std::optional<GuestArena::HostWrite>, Workers> guards{};
+        for (std::size_t index = 0; index < guards.size(); ++index) {
+            auto& guard = guards[index].emplace(&scratch[index], sizeof(scratch[index]));
+            Require(guard.Open(), "pre-sizing concurrent host-write guard capacity succeeds");
+        }
+    }
     const auto run = [&](const char* pem, int rounds, bool checkPkeyAllocation) {
         for (int round = 0; round < rounds; ++round) {
             auto* certificate = ReadCertificate(pem);

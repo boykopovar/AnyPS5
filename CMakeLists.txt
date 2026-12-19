@@ -459,6 +459,8 @@ if(BUILD_TESTING)
         add_test(NAME run_report_summary COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_run_report_summary.py)
         set_tests_properties(run_report_summary PROPERTIES TIMEOUT 30)
+        add_test(NAME investigate_runs COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_investigate.py)
         add_test(NAME frame_timing_report COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_frame_timing_report.py)
         set_tests_properties(frame_timing_report PROPERTIES TIMEOUT 30)
@@ -1047,6 +1049,14 @@ if(BUILD_TESTING)
         endforeach()
         add_test(NAME behavior_replay COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_behavior_replay.py)
+        set(diagnostics_test_source "${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_diagnostics.py")
+        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${diagnostics_test_source}")
+        file(STRINGS "${diagnostics_test_source}" diagnostics_cases REGEX "^    def test_")
+        foreach(test_case IN LISTS diagnostics_cases)
+            string(REGEX MATCH "test_[a-z0-9_]+" case_name "${test_case}")
+            add_test(NAME diagnostics_${case_name} COMMAND ${Python3_EXECUTABLE}
+                "${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_diagnostics.py" DiagnosticsTests.${case_name})
+        endforeach()
         add_test(NAME trace_digest COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_trace_digest.py)
         add_test(NAME memory_trace_address COMMAND ${Python3_EXECUTABLE}
@@ -1101,6 +1111,9 @@ if(BUILD_TESTING)
         add_test(NAME conventions_alignment COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_check_conventions_alignment.py)
         set_tests_properties(conventions_alignment PROPERTIES TIMEOUT 20)
+        add_test(NAME conventions_heap_table COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_check_conventions_heap_table.py)
+        set_tests_properties(conventions_heap_table PROPERTIES TIMEOUT 20)
         add_test(NAME conventions_comment_masking COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_check_conventions_comment_masking.py)
         set_tests_properties(conventions_comment_masking PROPERTIES TIMEOUT 20)

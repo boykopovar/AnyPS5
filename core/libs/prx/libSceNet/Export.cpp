@@ -61,6 +61,7 @@
 #include "prx/libkernel/Pthread/include/Mutex.hpp"
 #include "prx/libkernel/Pthread/include/Cond.hpp"
 #include "src/ResolverTestHooks.hpp"
+#include "common/DnsOverride.hpp"
 #include <unordered_map>
 
 // Guest socket descriptors retain PS5 semantics while their transport is backed by host sockets.
@@ -282,6 +283,7 @@ struct NativeSocketHandle : KernelSocketPoll::NativeOwner {
 #endif
     std::atomic<bool> nonblock{false};
     std::mutex statusMutex;
+    std::mutex shutdownMutex;
     int status = 0;
     GuestSockets::SocketOptionState ipOptions;
     std::atomic<int> receiveTimeout{0};
@@ -646,6 +648,7 @@ std::atomic<GuestSceNetTest::ResolverLookup> g_resolverLookupForTests{nullptr};
 std::atomic<GuestSceNetTest::ConnectStart> g_connectStartForTests{nullptr};
 std::atomic<GuestSceNetTest::ConnectStart> g_sendPolledForTests{nullptr};
 std::atomic<GuestSceNetTest::ConnectStart> g_sendStartForTests{nullptr};
+std::atomic<GuestSceNetTest::ConnectStart> g_shutdownStartForTests{nullptr};
 std::atomic<GuestSceNetTest::ResolverReverseLookup> g_resolverReverseLookupForTests{nullptr};
 std::atomic<std::uint32_t> g_lo0_flags{NET_IFF_LO0_DEFAULT};
 
@@ -1036,8 +1039,8 @@ auto native_transfer(const NativeSocketHandle& socket, int flags, bool send, TOp
         descriptor.fd = socket.value;
         descriptor.events = send ? POLLWRNORM : POLLRDNORM;
         const int ready = WSAPoll(&descriptor, 1, milliseconds);
-        KernelReapRaisedDeliveries_nid_no_patch();
         if (ready < 0) return transferred > 0 ? static_cast<Result>(transferred) : static_cast<Result>(-1);
+        if (ready == 0) KernelReapRaisedDeliveries_nid_no_patch();
     }
 #else
     static_cast<void>(socket);
@@ -1267,6 +1270,10 @@ void GuestSceNetTest::SetSendPolledForTests_nid_no_patch(ConnectStart hook) noex
 
 void GuestSceNetTest::SetSendStartForTests_nid_no_patch(ConnectStart hook) noexcept {
     g_sendStartForTests.store(hook);
+}
+
+void GuestSceNetTest::SetShutdownStartForTests_nid_no_patch(ConnectStart hook) noexcept {
+    g_shutdownStartForTests.store(hook);
 }
 
 void GuestSceNetTest::SetResolverReverseLookupForTests_nid_no_patch(ResolverReverseLookup lookup) noexcept {
@@ -1661,6 +1668,7 @@ int APS5_VABI sceNetSocket(const char* name, int family, int type, int protocol)
     s.protocol = protocol;
     if (protocol == 0 && type == NET_SOCK_STREAM) s.protocol = IPPROTO_TCP;
     if (protocol == 0 && type == NET_SOCK_DGRAM) s.protocol = IPPROTO_UDP;
+    if (protocol == 0 && type == NET_SOCK_RAW) s.protocol = IPPROTO_RAW;
     s.tcpMaximumSegment = family == NET_AF_INET6 ? NET_TCP_DEFAULT_MAXSEG6 : NET_TCP_DEFAULT_MAXSEG;
     s.snd_buffer = type == NET_SOCK_STREAM ? 32768 : 9216;
     s.rcv_buffer = type == NET_SOCK_STREAM ? 65536 : 42080;
@@ -2697,6 +2705,7 @@ int APS5_VABI sceNetShutdown(int s, int how) {
         socket = it->second;
     }
     if (how < 0 || how > 2) return fail(NET_EINVAL);
+    std::lock_guard shutdownLock(socket.native->shutdownMutex);
     sockaddr_storage peer{};
     NativeLength peerLength = sizeof(peer);
     const bool unconnected = socket.listening || (socket.type == NET_SOCK_DGRAM &&
@@ -2705,6 +2714,7 @@ int APS5_VABI sceNetShutdown(int s, int how) {
     if (how != 1) flags |= KernelSocketPoll::ReceiveShut;
     if (how != 0) flags |= KernelSocketPoll::SendShut;
     const unsigned previous = socket.native->shutdownFlags.fetch_or(flags);
+    if (const auto hook = g_shutdownStartForTests.load()) hook(s);
     if (::shutdown(socket.native->value, how) != 0) {
         const int error = native_error();
 #if defined(_WIN32) || defined(__APPLE__)
@@ -2955,7 +2965,6 @@ int APS5_VABI sceNetGetsockopt(int s, int level, int optname, void* optval, uint
         return 0;
     }
     if (level == NET_SOL_SOCKET && optname == NET_SO_PROTOCOL) {
-        if (socket.type == NET_SOCK_RAW && socket.protocol == 0) NotImplemented_nid_no_patch(__func__);
         const int protocol = socket.type == NET_SOCK_RAW && !RawProtocolEntry(socket.family, socket.protocol) ? 0 : socket.protocol;
         std::uint32_t length = 0;
         if (!GuestCopyIn_nid_no_patch(&length, optlen, sizeof(length))) return fail(NET_EFAULT);
@@ -3679,7 +3688,6 @@ int APS5_VABI sceNetEpollWait(int eid, NetEpollEvent* events, int maxevents, int
         }
 #ifdef _WIN32
         const int ready_count = WSAPoll(descriptors.data(), static_cast<ULONG>(descriptors.size()), wait_ms);
-        KernelReapRaisedDeliveries_nid_no_patch();
         for (std::size_t index = 0; index < descriptors.size(); ++index)
             if (!watches[index].kernelOwner)
                 descriptors[index].revents = closed_stream_events(watches[index].socket, descriptors[index].revents, descriptors[index].events);
@@ -3722,6 +3730,9 @@ int APS5_VABI sceNetEpollWait(int eid, NetEpollEvent* events, int maxevents, int
             }
         }
         if (timeout == 0) return 0;
+#ifdef _WIN32
+        KernelReapRaisedDeliveries_nid_no_patch();
+#endif
     }
 }
 
@@ -3904,6 +3915,19 @@ int lookup_host(int rid, const char* hostname, const char* func, int family, std
         if (!lookup(guestHostname.c_str(), family, addresses) || addresses.empty()) {
             set_errno(NET_ENOENT);
             log_soft(func, "host DNS lookup failed");
+            return end_lookup(rid, generation, NET_ERROR_RESOLVER_ENODNS);
+        }
+        return end_lookup(rid, generation, 0);
+    }
+    DnsOverride::Address overridden{};
+    if (DnsOverride::LookupOverride(guestHostname.c_str(), overridden)) {
+        if (family == AF_INET) {
+            std::array<std::uint8_t, 16> address{};
+            std::memcpy(address.data(), overridden.data(), overridden.size());
+            if (std::find(addresses.begin(), addresses.end(), address) == addresses.end()) addresses.push_back(address);
+        }
+        if (addresses.empty()) {
+            set_errno(NET_ENOENT);
             return end_lookup(rid, generation, NET_ERROR_RESOLVER_ENODNS);
         }
         return end_lookup(rid, generation, 0);

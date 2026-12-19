@@ -15,6 +15,7 @@
 
 #include "prx/libSceIcu/StringEnumerationObject.hpp"
 #include "prx/libSceIcu/Api.hpp"
+#include "prx/libSceIcu/CanonicalIteratorObject.hpp"
 #include "prx/libSceIcu/Configuration.hpp"
 #include "prx/libSceIcu/Enumeration.hpp"
 #include "prx/libSceIcu/Invariant.hpp"
