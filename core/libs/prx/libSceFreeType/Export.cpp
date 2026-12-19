@@ -192,7 +192,7 @@ bool BindGuestStream(GuestStreamBridge& bridge, GuestStreamRec* guest) {
 
 extern "C" {
 
-int APS5_VABI FT_Init_FreeType_nid_postfix(GuestLibrary** alibrary) {
+int APS5_VABI FreeTypeInitFreeType_nid_no_patch(GuestLibrary** alibrary) {
     if (!alibrary) return FT_Err_Invalid_Argument;
     auto library = std::make_unique<GuestLibrary>();
     const FT_Error error = FT_Init_FreeType(&library->host);
@@ -207,6 +207,10 @@ int APS5_VABI FT_Init_FreeType_nid_postfix(GuestLibrary** alibrary) {
     native.release();
     library.release();
     return 0;
+}
+
+int APS5_VABI FT_Init_FreeType_nid_postfix(GuestLibrary** alibrary) {
+    return FreeTypeInitFreeType_nid_no_patch(alibrary);
 }
 
 int APS5_VABI FreeTypeNewLibrary_nid_no_patch(GuestMemoryRec* memory, GuestLibrary** alibrary) {
