@@ -348,6 +348,19 @@ void GuestPointers() {
     std::array<std::int64_t, 9> offsets{};
     std::array<std::int32_t, 9> errors{};
 
+    {
+        std::int64_t* badOffsets = nullptr;
+        std::int64_t badCount = 0;
+        Require(FaultsKeepingErrno([&] {
+                    FT_Raccess_Get_DataOffsets_nid_postfix(unmappedLibrary, &session.stream, 0, 0, 0, &badOffsets, &badCount);
+                }),
+                "data offsets fault on an unmapped library, as the console dereference does");
+        Require(FaultsKeepingErrno([&] {
+                    FT_Raccess_Get_DataOffsets_nid_postfix(nullptr, &session.stream, 0, 0, 0, &badOffsets, &badCount);
+                }),
+                "data offsets fault on a null library");
+    }
+
     Require(FaultsKeepingErrno([&] {
                 FT_Raccess_Guess_nid_postfix(unmappedLibrary, nullptr, mutableBase, newNames.data(), offsets.data(), errors.data());
             }),
