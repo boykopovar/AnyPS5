@@ -379,7 +379,7 @@ public:
         };
         request.useCache = false;
         auto result = ShaderRecompiler::Recompile(request);
-        if (!runtimeFetch) Require(result.vertexOffsetSgpr == (folded ? static_cast<std::int32_t>(BaseVertexSgpr) : -1) && result.instanceOffsetSgpr == (folded ? static_cast<std::int32_t>(StartInstanceSgpr) : -1), "the fetch adds of s16 and s17 were not folded into the draw as expected (vertex " + std::to_string(result.vertexOffsetSgpr) + ", instance " + std::to_string(result.instanceOffsetSgpr) + ")");
+        if (!runtimeFetch) Require(result.vertexOffsetSgpr == (folded ? static_cast<std::int32_t>(BaseVertexSgpr) : -1) && result.instanceOffsetSgpr == (folded ? static_cast<std::int32_t>(StartInstanceSgpr) : -1) && (folded || (result.vertexInputs.empty() && result.vertexAttributes.empty())), "the fetch adds of s16 and s17 were not folded into the draw as expected (vertex " + std::to_string(result.vertexOffsetSgpr) + ", instance " + std::to_string(result.instanceOffsetSgpr) + ")");
         return result;
     }
 
