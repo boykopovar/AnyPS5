@@ -520,9 +520,9 @@ void PipelineCache::SaveUnlessBusy() {
 }
 
 std::chrono::seconds PipelineCache::SaveInterval() {
-    constexpr auto name = "APS5_PIPELINE_CACHE_SAVE_INTERVAL_S";
+    constexpr auto saveIntervalName = "APS5_PIPELINE_CACHE_SAVE_INTERVAL_S";
     constexpr std::uint64_t longestSeconds = 100ull * 365u * 24u * 60u * 60u;
-    const auto value = setting(name, std::getenv(name), 0u, 4u).value_or(SaveIntervalSeconds);
+    const auto value = setting(saveIntervalName, std::getenv(saveIntervalName), 0u, 4u).value_or(SaveIntervalSeconds);
     return std::chrono::seconds(std::min(value, longestSeconds));
 }
 
