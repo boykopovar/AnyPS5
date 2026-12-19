@@ -978,8 +978,7 @@ int APS5_VABI LibraryGetOutlineProfile(FontObj* obj, FontOutlineProfile* profile
     const FT_Face face = obj ? FaceOf(obj) : nullptr;
     if (!face) return SCE_FONT_ERROR_INVALID_FONT_HANDLE;
     const auto* maxp = static_cast<const TT_MaxProfile*>(FT_Get_Sfnt_Table(face, FT_SFNT_MAXP));
-    if (!maxp) throw std::runtime_error("FontFt: outline profile of a face without a maxp table");
-    if (maxp->version < 0x10000) return SCE_FONT_ERROR_NO_SUPPORT_FUNCTION;
+    if (!maxp || maxp->version < 0x10000) return SCE_FONT_ERROR_NO_SUPPORT_FUNCTION;
     profile->maxContours = maxp->maxContours;
     profile->maxPoints = maxp->maxPoints;
     profile->maxCompositeContours = maxp->maxCompositeContours;
@@ -995,7 +994,6 @@ int APS5_VABI LibraryGetFontStyleInformation(FontObj* obj, FontStyleInformation*
     const FT_Face face = obj ? FaceOf(obj) : nullptr;
     if (!face || !information) return SCE_FONT_ERROR_FATAL;
     const auto* header = static_cast<const TT_Header*>(FT_Get_Sfnt_Table(face, FT_SFNT_HEAD));
-    if (!header) throw std::runtime_error("FontFt: style information of a face without a head table");
     const auto* os2 = static_cast<const TT_OS2*>(FT_Get_Sfnt_Table(face, FT_SFNT_OS2));
     if (os2 && os2->version == 0xFFFF) os2 = nullptr;
     information->familyName = face->family_name;
@@ -1003,7 +1001,7 @@ int APS5_VABI LibraryGetFontStyleInformation(FontObj* obj, FontStyleInformation*
     information->styleFlags = static_cast<std::uint16_t>(face->style_flags & (FT_STYLE_FLAG_ITALIC | FT_STYLE_FLAG_BOLD));
     information->weight = os2 ? WeightClass(os2->usWeightClass) : 0;
     information->width = os2 && os2->usWidthClass < 10 ? os2->usWidthClass : 0;
-    information->layoutFlags = static_cast<std::uint16_t>(1 + (header->Font_Direction < 0 ? 1 : 0) + (FT_HAS_VERTICAL(face) ? 0x80 : 0));
+    information->layoutFlags = static_cast<std::uint16_t>(1 + (header && header->Font_Direction < 0 ? 1 : 0) + (FT_HAS_VERTICAL(face) ? 0x80 : 0));
     return SCE_FONT_OK;
 }
 
