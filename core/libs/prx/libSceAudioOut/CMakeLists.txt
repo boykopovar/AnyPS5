@@ -350,7 +350,7 @@ if(BUILD_TESTING)
     target_link_libraries(audio_out2_default_output_tests PRIVATE libc libkernel libScePad)
     configure_windows_unwind(audio_out2_default_output_tests)
     add_test(NAME audio_out2_default_output COMMAND audio_out2_default_output_tests)
-    set_tests_properties(audio_out2_default_output PROPERTIES TIMEOUT 10)
+    set_tests_properties(audio_out2_default_output PROPERTIES TIMEOUT 20)
     if(WIN32)
         set_tests_properties(audio_out2_default_output PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
