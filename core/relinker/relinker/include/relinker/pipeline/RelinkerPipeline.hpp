@@ -17,7 +17,7 @@ namespace Relinker {
 
 class RelinkerPipeline : public IRelinkerPipeline {
 public:
-    RelinkerPipeline(std::shared_ptr<IElfReader> elfReader, std::shared_ptr<ISyscallScanner> syscallScanner, std::shared_ptr<ICallSiteResolver> callSiteResolver, std::shared_ptr<IValidationPolicy> validationPolicy, std::shared_ptr<ISysVDynamicSectionBuilder> dynamicSectionBuilder, std::shared_ptr<IUnusedNidFilter> unusedNidFilter, std::uint32_t unusedFilterLevel, Domain::IProgress& progress, bool functionSymbolRoots = false, bool lazyBinding = false, std::optional<std::vector<CodeRange>> dataTables = std::nullopt, bool preserveExecutablePreinit = false);
+    RelinkerPipeline(std::shared_ptr<IElfReader> elfReader, std::shared_ptr<ISyscallScanner> syscallScanner, std::shared_ptr<ICallSiteResolver> callSiteResolver, std::shared_ptr<IValidationPolicy> validationPolicy, std::shared_ptr<ISysVDynamicSectionBuilder> dynamicSectionBuilder, std::shared_ptr<IUnusedNidFilter> unusedNidFilter, std::uint32_t unusedFilterLevel, Domain::IProgress& progress, bool functionSymbolRoots = false, bool lazyBinding = false, std::optional<std::vector<CodeRange>> dataTables = std::nullopt, bool preserveExecutablePreinit = false, bool rejectDuplicateExecutableExports = false);
 
     RelinkResult Relink() override;
 
@@ -32,6 +32,7 @@ private:
     Domain::IProgress& progress;
     bool functionSymbolRoots;
     bool lazyBinding;
+    bool rejectDuplicateExecutableExports;
     std::optional<std::vector<CodeRange>> knownDataTables;
     bool preserveExecutablePreinit;
 

@@ -8,6 +8,7 @@ import tempfile
 from test_call_registry import make_image
 from test_linux_dynamic_strings import dynamic_strings, file_offset as linux_file_offset
 from test_linux_load_alignment import loads
+from test_macos_output import MachO
 from test_windows_fixed_base import file_offset as pe_file_offset, pe_headers
 
 
@@ -241,6 +242,38 @@ def main():
                 assert pe_read_u64(data, SLOT) == WINDOWS_BASE + WINDOWS_LOAD_RVA + 0x200
                 assert (WINDOWS_LOAD_RVA + SLOT) in pe_base_relocations(data)
 
+        for label, value, addend in (("pc32-forward", 0x200, 0x18), ("pc32-backward", 0x240, -0x10),
+                                     ("pc32-crosses-nothing", 0x800, 0x20)):
+            image = build_image(2, 0, 0, value=value, addend=addend)
+            expected = struct.pack("<i", value + addend - SLOT)
+            for target, options, magic in TARGETS:
+                data, registry = run_case(f"{label}-{target}", image, options)
+                assert data.startswith(magic), (label, target)
+                assert registry == [], (label, target, registry)
+                if target == "linux":
+                    offset = linux_file_offset(data, loads(data), DEFAULT_BASE + SLOT)
+                elif target == "pie":
+                    offset = linux_file_offset(data, loads(data), SLOT)
+                elif target == "windows":
+                    offset = pe_file_offset(data, WINDOWS_LOAD_RVA + SLOT)
+                else:
+                    macho = MachO(data)
+                    segment = next(segment for segment in macho.segments
+                                   if segment["name"].startswith("__ELF0") and segment["fileoff"])
+                    offset = segment["fileoff"] + SLOT
+                assert data[offset:offset + 4] == expected, (label, target, data[offset:offset + 4], expected)
+            pc32_out_of_range = build_image(2, 0, 0, value=SLOT + 0x80000001, addend=0)
+            run_case("pc32-out-of-range", pc32_out_of_range, [],
+                     expected_error="R_X86_64_PC32 relocation result exceeds the signed 32-bit range")
+            pc32_absolute_symbol = build_image(2, 0, 0, section=SHN_ABS, value=0x1234)
+            run_case("pc32-absolute-symbol", pc32_absolute_symbol, [],
+                     expected_error="R_X86_64_PC32 against an absolute defined local, hidden or internal symbol")
+            pc32_unmapped_symbol = build_image(2, 0, 0, value=0x5000)
+            run_case("pc32-unmapped-symbol", pc32_unmapped_symbol, [],
+                     expected_error="Defined local, hidden or internal symbol is not inside a matching PT_LOAD segment")
+            run_case("pc32-unbacked-slot", build_image(2, 0, 0, value=0x200, slot=0xFFFFC), [],
+                     expected_error="writable file-backed PT_LOAD segment")
+
         data, registry = run_case("nonzero-globdat-addend", build_image(6, 1, 2, value=0x200, addend=8), [])
         assert registry == []
         rela, jmprel = linux_relocations(data)
@@ -248,10 +281,8 @@ def main():
         assert jmprel == [], jmprel
         run_case("nonzero-jumpslot-addend", build_image(7, 0, 0, addend=4), [],
                  expected_error="JUMP_SLOT relocation has a nonzero addend")
-        run_case("unsupported-pc32", build_image(2, 0, 0), [],
-                 expected_error="Unsupported relocation type for defined local, hidden or internal symbol")
         run_case("unsupported-32", build_image(10, 1, 2), [],
-                 expected_error="Unsupported relocation type for defined local, hidden or internal symbol")
+                 expected_error="R_X86_64_32 against a defined local, hidden or internal symbol")
         run_case("unsupported-section", build_image(1, 0, 0, section=SHN_COMMON), [],
                  expected_error="Unsupported defined symbol section")
         run_case("unsupported-ifunc", build_image(1, 1, 2, sym_type=10), [],
