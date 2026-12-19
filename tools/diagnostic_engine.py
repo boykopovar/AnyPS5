@@ -179,11 +179,12 @@ def trace_data(item, data, options, summary):
                 "Unrecorded work is unknown", "Retry with a shorter capture")
     if options.thread:
         trace.select_threads(options.thread)
+    end = None
     if summary:
         performance.validate(summary)
+        end = trace.summary_end(summary) if hasattr(trace, "summary_end") else summary["window"]["ms"] * 1000
         if "device_allocations" in summary:
             item["memory"] = {"device_allocations": summary["device_allocations"]}
-    end = summary["window"]["ms"] * 1000 if summary else None
     intervals = sorted((b - a) / 1000 for _, a, b, _ in trace.frames(end) if b > a)
     count = len(intervals)
     item.update(kind="trace", metadata={"summary": summary, "threads": options.thread})
