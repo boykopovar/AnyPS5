@@ -325,9 +325,29 @@ public:
         GuestAllocations::Mutation().Add(view, bytes, true, true, true);
         return reinterpret_cast<std::uintptr_t>(view);
     }
+    std::uint64_t MapApartViews(std::size_t count) {
+        Require(section != nullptr, "resident staging: only a shared region takes more views");
+        for (std::size_t index = 0; index < count; ++index) {
+            auto* apart = static_cast<std::uint8_t*>(GuestArena::GuestArenaAllocate_nid_postfix(bytes + BlockBytes, BlockBytes));
+            Require(apart != nullptr, "resident staging: cannot allocate one more guest view");
+            GuestArena::GuestArenaMap_nid_postfix(apart, bytes, section, 0, PAGE_READWRITE);
+            GuestAllocations::Mutation().Add(apart, bytes, true, true, true);
+            apartViews.push_back(apart);
+        }
+        return reinterpret_cast<std::uintptr_t>(apartViews.back());
+    }
+    void UnmapApartViews() {
+        for (auto* apart : apartViews) {
+            GuestAllocations::Mutation().Remove(apart);
+            GuestArena::GuestArenaReset_nid_postfix(apart, bytes);
+            GuestArena::GuestArenaRelease_nid_postfix(apart, bytes + BlockBytes);
+        }
+        apartViews.clear();
+    }
 #endif
     ~Region() {
 #ifdef _WIN32
+        UnmapApartViews();
         if (view != nullptr) {
             GuestAllocations::Mutation().Remove(view);
             GuestArena::GuestArenaReset_nid_postfix(view, bytes);
@@ -373,6 +393,7 @@ private:
 #ifdef _WIN32
     HANDLE section = nullptr;
     std::uint8_t* view = nullptr;
+    std::vector<std::uint8_t*> apartViews;
 #endif
 };
 
@@ -1221,6 +1242,32 @@ std::string LaterViewSeesOwedBytes(const Scene& scene) {
     return Join({failure, NodeMismatches(shared, true, false), TargetMismatches(scene.targetA), SwitchOffChecks(scene, counts), NothingLeftOwed()});
 }
 
+std::string UnlistableViewSeesOwedBytes(const Scene& scene) {
+    if (scene.shared == nullptr) return {};
+    auto& shared = *scene.shared;
+    scene.Reset();
+    const Delta delta;
+    std::vector<std::uint32_t> draw;
+    AppendDraw(draw, scene.targetA.Address(), shared.Address(), StorePixelCode.data());
+    Submit(draw);
+    scene.Settle(delta);
+    const auto idle = delta.Now();
+    const auto view = shared.MapApartViews(32);
+    AgcDriver::GuestMemory::FlushGpuWrites(view, shared.bytes);
+    const auto viewed = delta.Now();
+    auto failure = NodeMismatchesAt(view, true, false);
+    if (!failure.empty()) failure = "read through a view past the view list's capacity: " + failure;
+    if (failure.empty() && scene.CountsChecked()) {
+        if (idle.owed != 1 || idle.landed != 0) failure = "the storing draw did not leave its shadow owed: " + Describe(idle);
+        else if (viewed.landedAccess != 1 || viewed.owed != 0) failure = "the access through a view the list could not hold did not copy the owed shadow back: " + Describe(viewed);
+    }
+    shared.UnmapApartViews();
+    AgcDriver::GuestMemory::FlushGpuWrites(shared.Address(), shared.bytes);
+    scene.Release();
+    const auto counts = delta.Now();
+    return Join({failure, NodeMismatches(shared, true, false), TargetMismatches(scene.targetA), SwitchOffChecks(scene, counts), NothingLeftOwed()});
+}
+
 std::string OtherViewWaitsForCopyBack(const Scene& scene) {
     if (scene.shared == nullptr) return {};
     auto& shared = *scene.shared;
@@ -1325,6 +1372,12 @@ std::string OtherDeviceLeavesShadowOwed(const Scene& scene) {
         static_cast<void>(StorageTexture::FlushPending(scene.nodes.Address(), scene.nodes.bytes, nullptr, "test unscoped flush"));
         const auto unscoped = delta.Now();
         if (failure.empty() && scene.CountsChecked() && (unscoped.owed != 1 || unscoped.landed != 0 || unscoped.lost != 0)) failure = "a flush while another device's recorder was active dropped the driver's owed shadow: " + Describe(unscoped);
+    }
+    if (AgcDriver::Graphics::Recorder::Active() == nullptr) {
+        static_cast<void>(AgcDriver::Graphics::StorageTexture::FlushPending(scene.nodes.Address(), scene.nodes.bytes, nullptr, "test flush without a recorder"));
+        AgcDriver::Graphics::StorageTexture::StoreReadbackBeforeLabel("readback before label");
+        const auto orphaned = delta.Now();
+        if (failure.empty() && scene.CountsChecked() && (orphaned.owed != 1 || orphaned.landed != 0 || orphaned.lost != 0)) failure = "a flush and a label with no active recorder dropped the driver's owed shadow: " + Describe(orphaned);
     }
     {
         std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
@@ -1579,6 +1632,7 @@ void RunAll(const Scene& scene, std::vector<std::string>& failures) {
         {"a CPU access through a second view while the copy-back is in flight", OtherViewWaitsForCopyBack},
         {"a draw after a store through a second view into a copied-back range", LandedShadowWithSecondView},
         {"a label after the device lock's holder read a trapped page", LockHolderReadBeforeLabel},
+        {"a CPU access through a view past the view list's capacity", UnlistableViewSeesOwedBytes},
 #endif
         {"overlap queries before, during and after a shadow is owed", OverlapQueriesFollowTheShadow},
         {"a flush over an owed buffer read by the CPU afterwards", FlushLeavesCopyBackToItsReader},
