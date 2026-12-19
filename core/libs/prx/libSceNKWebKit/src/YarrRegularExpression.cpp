@@ -86,20 +86,6 @@ bool CopyOutAtOffset(void* base, std::size_t offset, const void* source, std::si
     return CopyOutBytes(reinterpret_cast<void*>(address + offset), source, bytes);
 }
 
-bool Writable(void* destination, std::size_t bytes) {
-    if (bytes == 0) return true;
-    if (!ValidSpan(destination, bytes)) return false;
-    const ErrnoGuard savedErrno;
-    const GuestArena::HostWrite write(destination, bytes);
-    return write.Open() && GuestWritable_nid_no_patch(destination, bytes);
-}
-
-bool ValidTarget(RegularExpressionPrivate* state) {
-    RegularExpressionPrivate value{};
-    if (!CopyIn(state, value) || value.refCount == 0) return false;
-    return Writable(state, sizeof(value));
-}
-
 bool IncrementReference(RegularExpressionPrivate* state, std::uint32_t& previous) {
     if (!CopyInBytes(&previous, reinterpret_cast<const std::byte*>(state) + offsetof(RegularExpressionPrivate, refCount), sizeof(previous)))
         return false;
@@ -149,7 +135,7 @@ RegularExpression* APS5_VABI _ZN3JSC4Yarr17RegularExpressionaSERKS1_(RegularExpr
     RegularExpression target{};
     if (!CopyIn(self, target))
         throw std::invalid_argument("JSC::Yarr::RegularExpression::operator=: unreadable this");
-    if (target.d && !ValidTarget(target.d))
+    if (target.d && !JscRegularExpressionValidate_nid_no_patch(target.d))
         throw std::invalid_argument("JSC::Yarr::RegularExpression::operator=: invalid target state");
     std::uint32_t previousRefCount = 0;
     if (source.d && !IncrementReference(source.d, previousRefCount))

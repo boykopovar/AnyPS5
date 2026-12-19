@@ -242,6 +242,12 @@ void TestGuestPointers() {
     Require(ThrowsInvalid([&] { Assign(&zeroTarget, &expression); }));
     Require(zeroTarget.d == &zeroState && zeroState.refCount == 0);
     Require(expression.d == d && d->refCount == 1 && live.size() == 1);
+    RegularExpressionPrivate unownedState{};
+    unownedState.refCount = 1;
+    RegularExpression unownedTarget{&unownedState};
+    Require(ThrowsInvalid([&] { Assign(&unownedTarget, &expression); }));
+    Require(unownedTarget.d == &unownedState && unownedState.refCount == 1);
+    Require(expression.d == d && d->refCount == 1 && live.size() == 1);
 
     Destroy(&expression);
     Require(live.empty());
