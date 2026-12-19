@@ -18,6 +18,7 @@ import progress
 ROOT = Path(__file__).resolve().parent.parent
 PRX = ROOT / "core" / "libs" / "prx"
 MODULE_SUFFIX = "#"
+TLS_GET_ADDR_NID = nid_names.compute_nid("__tls_get_addr")
 CLASSES = ("implemented", "partial", "stub", "absent", "module")
 CONDITIONAL = re.compile(r"(?:if|else|for|while|do|switch|case|default|try|catch|co_await|co_yield)\b")
 BRANCHING = re.compile(r"\?|&&|\|\||\b(?:and|or)\b")
@@ -1243,6 +1244,18 @@ def audit(imports, exports, stubs, libraries, modules, module_imports=None, modu
             listed.add("libc.prx")
         searched = {system_library(name) for name in listed}
 
+    def outside_host_search(library, nid, hosts):
+        if searched is None or not hosts or nid == TLS_GET_ADDR_NID:
+            return False
+        owner = system_library(library)
+        name = needed_name(library)
+        if owner not in searched or owner not in windows_libraries or name == "libSceLibcInternal.prx":
+            return False
+        allowed = {owner, system_library("libc.prx")}
+        if name in kernel_family:
+            allowed.update(system_library(name) for name in kernel_family)
+        return allowed.isdisjoint(hosts) and all(provider in windows_libraries for provider in hosts)
+
     guest_names = {}
     for provider in modules:
         names = {provider, provider.removesuffix(".guest.prx")}
@@ -1274,6 +1287,9 @@ def audit(imports, exports, stubs, libraries, modules, module_imports=None, modu
                 needed = (module_imports or {})[module][1] if module else needed_libraries
                 selected = {provider for name in needed for provider in guest_matches(name)}
                 guests = [provider for provider in guests if provider == module or provider in selected]
+        if library and not selected and outside_host_search(library, record["nid"], hosts):
+            record["unsearched_providers"] = sorted(set(record["unsearched_providers"]) | set(hosts))
+            hosts = []
         return sorted(set(hosts) | set(guests)), guests
 
     records = {}
@@ -1485,9 +1501,7 @@ def render(summary, records, missing, stops, missing_hosts=(), located=None):
         lines.extend(f"  {label(record)} -> {nid_names.compute_nid(record['nid'])}" for record in mismatched)
     unsearched = sum(1 for record in records if record["unsearched_providers"])
     if unsearched:
-        lines.extend(["", f"Absent imports that only libraries the loader does not search export ({unsearched}): Windows searches an import without a library "
-                      "only in the title's modules, its needed libraries, the kernel family when it needs a kernel library, and libc.prx when it needs "
-                      "a kernel library or libSceLibcInternal.prx"])
+        lines.extend(["", f"Absent imports with exports outside the Windows search scope ({unsearched})"])
         lines.extend(f"  {library}: {count} imports" for library, count in summary["unsearched_providers"].items())
     if stops:
         lines.append("")

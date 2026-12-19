@@ -698,6 +698,62 @@ class ImportAuditTests(unittest.TestCase):
                 self.assertEqual((classes["SSSSSSSSSSS"], classes["WWWWWWWWWWW"], classes["CCCCCCCCCCC"]), expected)
                 self.assertEqual(code, 0 if expected[0] == "implemented" else 1)
 
+    def test_named_windows_host_ignores_unrelated_exports(self):
+        work = self.work
+        host, other = "host.prx", "other.prx"
+        (work.libs / host).write_bytes(build_pe([]))
+        (work.libs / other).write_bytes(build_pe(["shared"]))
+        registry, report = work.root / "game.registry.json", work.root / "audit.json"
+        write_registry(registry, [("shared", host, True), ("shared", ""), ("shared", "host.sprx")])
+        for needed in ([host], [host, other]):
+            with self.subTest(needed=needed):
+                import_audit.needed_registry_path(registry).write_text(json.dumps(needed))
+                code, out, err = work.run(registry, "--json", str(report))
+                self.assertEqual((code, err), (1, ""))
+                data = json.loads(report.read_text())
+                records = {record["library"]: record for record in data["imports"]}
+                for owner in (host, "host.sprx"):
+                    record = records[owner]
+                    self.assertEqual((record["class"], record["providers"], record["unsearched_providers"]), ("absent", [], [other]))
+                self.assertTrue(records[host]["weak"])
+                self.assertEqual(records[""]["providers"], [other] if other in needed else [])
+                self.assertEqual(data["stops"][0]["library"], "host.sprx" if other in needed else "")
+                self.assertEqual(data["unsearched_providers"], {other: 2 if other in needed else 3})
+                self.assertIn("outside the Windows search scope", out)
+
+    def test_named_windows_host_search_boundaries(self):
+        host, other, libc = "host.prx", "other.prx", "libc.prx"
+        kernel, sibling = "libkernel.prx", "libkernel_sys.prx"
+        internal = "libSceLibcInternal.prx"
+        windows = {host, other, libc, kernel, sibling, internal}
+        for owner, needed, providers, expected in (
+                (host, [], [other], [other]),
+                (host, [other], [other], [other]),
+                (host, [host], [other, "elf.prx"], [other, "elf.prx"]),
+                (host, [host, libc], [libc, other], [libc, other]),
+                (host, [host, kernel], [sibling], []),
+                ("libkernel.sprx", [kernel], [sibling], [sibling]),
+                (kernel, [kernel, other], [other], []),
+                ("libSceLibcInternal.sprx", [internal], [other], [other])):
+            with self.subTest(owner=owner, needed=needed, providers=providers):
+                records, _ = import_audit.audit([("shared", owner, False)], {"shared": providers}, {}, windows, set(),
+                                                needed_libraries=needed, windows_libraries=windows)
+                self.assertEqual(records[0]["providers"], sorted(expected))
+
+    def test_named_windows_host_retries_and_platform_resolver(self):
+        host, other = "host.prx", "other.prx"
+        resolver = nid_names.compute_nid("__tls_get_addr")
+        exports = {"shared": [other], nid_names.compute_nid("shared"): [host], resolver: [other]}
+        imports = [(resolver, host, False), ("shared", host, False)]
+        records, _ = import_audit.audit(imports, exports, {}, {host, other}, {"side.prx.guest.prx"},
+                                        needed_libraries=[host], windows_libraries={host, other})
+        by_nid = {record["nid"]: record for record in records}
+        self.assertEqual(by_nid[resolver]["providers"], [other])
+        self.assertEqual(by_nid["shared"]["unsearched_providers"], [])
+        self.assertTrue(by_nid["shared"]["symbol_mismatch"])
+        self.assertEqual(by_nid["shared"]["providers"], [host])
+        self.assertEqual(import_audit.current_stop(imports, records)["nid"], "shared")
+
     def test_unscoped_windows_name_fallback_skips_unsearched_literal_exports(self):
         work = self.work
         name, nid = "strlen", nid_names.compute_nid("strlen")
