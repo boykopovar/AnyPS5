@@ -73,41 +73,23 @@ int NoCarryOffsets() {
             words.insert(words.end(), code.begin(), code.end());
             return analyze(RdnaInstructionDecoder{}.Decode(words));
         };
-        const auto reloaded = prefixed({0xf40c0401u, 0xfa000000u});
-        if (reloaded.vertexOffsetSgpr != -1 || reloaded.instanceOffsetSgpr != -1) {
-            std::fprintf(stderr, "wave%u: offsets added from registers an earlier s_load_dwordx8 reloaded were admitted: vertex=%d instance=%d\n", wave, reloaded.vertexOffsetSgpr, reloaded.instanceOffsetSgpr);
+        const auto expect = [&](const char* label, std::initializer_list<std::uint32_t> prefix, std::size_t loads, std::int32_t vertex, std::int32_t instance, bool vertexConflict = false) {
+            const auto plan = prefixed(prefix);
+            if (plan.loads.size() == loads && plan.vertexOffsetSgpr == vertex && plan.instanceOffsetSgpr == instance && plan.vertexOffsetConflict == vertexConflict) return;
+            std::fprintf(stderr, "wave%u: %s: loads=%zu vertex=%d instance=%d conflict=%d, expected loads=%zu vertex=%d instance=%d conflict=%d\n", wave, label, plan.loads.size(), plan.vertexOffsetSgpr, plan.instanceOffsetSgpr, plan.vertexOffsetConflict, loads, vertex, instance, vertexConflict);
             ++failures;
-        }
-        const auto overwritten = prefixed({0xbe900380u});
-        if (overwritten.vertexOffsetSgpr != -1 || overwritten.instanceOffsetSgpr != 17) {
-            std::fprintf(stderr, "wave%u: an offset register an earlier s_mov_b32 overwrote: vertex=%d instance=%d\n", wave, overwritten.vertexOffsetSgpr, overwritten.instanceOffsetSgpr);
-            ++failures;
-        }
-        const auto pairOverwritten = prefixed({0xbe900480u});
-        if (pairOverwritten.loads.size() != 1 || pairOverwritten.vertexOffsetSgpr != -1 || pairOverwritten.instanceOffsetSgpr != -1) {
-            std::fprintf(stderr, "wave%u: offset registers an earlier s_mov_b64 overwrote: loads=%zu vertex=%d instance=%d\n", wave, pairOverwritten.loads.size(), pairOverwritten.vertexOffsetSgpr, pairOverwritten.instanceOffsetSgpr);
-            ++failures;
-        }
-        const auto conditional = prefixed({0xbe900580u});
-        if (conditional.loads.size() != 1 || conditional.vertexOffsetSgpr != -1 || conditional.instanceOffsetSgpr != 17) {
-            std::fprintf(stderr, "wave%u: an offset register an earlier s_cmov_b32 may have overwritten: loads=%zu vertex=%d instance=%d\n", wave, conditional.loads.size(), conditional.vertexOffsetSgpr, conditional.instanceOffsetSgpr);
-            ++failures;
-        }
-        const auto relative = prefixed({0xbea84900u});
-        if (!relative.loads.empty() || relative.vertexOffsetSgpr != -1 || relative.instanceOffsetSgpr != -1) {
-            std::fprintf(stderr, "wave%u: a lift or an offset survived an earlier s_movrelsd_2_b32: loads=%zu vertex=%d instance=%d\n", wave, relative.loads.size(), relative.vertexOffsetSgpr, relative.instanceOffsetSgpr);
-            ++failures;
-        }
-        const auto carryOut = prefixed({0xd70f1102u, 0x00020100u});
-        if (carryOut.loads.size() != 1 || carryOut.vertexOffsetSgpr != 16 || carryOut.instanceOffsetSgpr != -1) {
-            std::fprintf(stderr, "wave%u: an offset register an earlier add's carry-out overwrote: loads=%zu vertex=%d instance=%d\n", wave, carryOut.loads.size(), carryOut.vertexOffsetSgpr, carryOut.instanceOffsetSgpr);
-            ++failures;
-        }
-        const auto unrelated = prefixed({0xbe920380u});
-        if (unrelated.vertexOffsetSgpr != 16 || unrelated.instanceOffsetSgpr != 17) {
-            std::fprintf(stderr, "wave%u: an earlier write to another user register dropped the offsets: vertex=%d instance=%d\n", wave, unrelated.vertexOffsetSgpr, unrelated.instanceOffsetSgpr);
-            ++failures;
-        }
+        };
+        expect("offset registers an earlier s_load_dwordx8 reloaded", {0xf40c0401u, 0xfa000000u}, 0, -1, -1);
+        expect("an offset register an earlier s_mov_b32 overwrote", {0xbe900380u}, 0, -1, -1);
+        expect("offset registers an earlier s_mov_b64 overwrote", {0xbe900480u}, 0, -1, -1);
+        expect("an offset register an earlier s_cmov_b32 may have overwritten", {0xbe900580u}, 0, -1, -1);
+        expect("an earlier s_movrelsd_2_b32", {0xbea84900u}, 0, -1, -1);
+        expect("an offset register an earlier add's carry-out overwrote", {0xd70f1102u, 0x00020100u}, 0, -1, -1);
+        expect("an earlier carry-out to s15", {0xd70f0f02u, 0x00020100u}, wave == 64u ? 0u : 1u, wave == 64u ? -1 : 16, wave == 64u ? -1 : 17);
+        expect("an earlier v_readfirstlane_b32 s15", {0x7e1e0500u}, 1, 16, 17);
+        expect("a second vertex add of a register written in between", {0x4a0a0a10u, 0xbe920381u, 0x4a0a0a12u}, 0, -1, -1);
+        expect("a second vertex add of another untouched user register", {0x4a0a0a12u}, 1, -1, 17, true);
+        expect("an earlier write to another user register", {0xbe920380u}, 1, 16, 17);
         auto sharedCode = std::vector<std::uint32_t>(code.begin(), code.end());
         sharedCode.insert(sharedCode.end() - 1, 0x7e080210u);
         const auto shared = analyze(RdnaInstructionDecoder{}.Decode(sharedCode));

@@ -406,10 +406,11 @@ bool writesSgprMask(const RdnaInstruction& inst, std::uint32_t sgpr, std::uint32
 
 bool mayWriteSgpr(const RdnaInstruction& inst, std::uint32_t sgpr, std::uint32_t waveSize) {
     if (inst.op == RdnaOpcode::SMovreldB32 || inst.op == RdnaOpcode::SMovreldB64 || inst.op == RdnaOpcode::SMovrelsd2B32) return true;
-    if (writesSgprMask(inst, sgpr, waveSize)) return true;
-    if (!isScalarOperand(inst.destination)) return false;
-    const auto first = scalarSlot(inst.destination);
-    return sgpr >= first && sgpr < first + std::max(inst.is64Bit ? 2u : 1u, decodedDstSize(inst));
+    const auto covers = [&](const RdnaOperand& operand, std::uint32_t width) { return isScalarOperand(operand) && sgpr >= scalarSlot(operand) && sgpr < scalarSlot(operand) + width; };
+    const std::uint32_t laneMask = waveSize == 64u ? 2u : 1u;
+    if (covers(inst.destination2, laneMask)) return true;
+    if (isVectorAlu(inst) && inst.op != RdnaOpcode::VReadlaneB32 && inst.op != RdnaOpcode::VReadfirstlaneB32) return covers(inst.destination, laneMask);
+    return covers(inst.destination, std::max(inst.is64Bit ? 2u : 1u, decodedDstSize(inst)));
 }
 
 bool carryObserved(const RdnaProgram& program, std::size_t addIndex, std::uint32_t waveSize) {
@@ -462,6 +463,7 @@ EmbeddedFetchPlan EmbeddedVertexFetchAnalyzer::Analyze(const RdnaProgram& progra
     bool instanceOffsetConflict = false;
     std::vector<std::uint32_t> vertexAddPcs;
     std::vector<std::uint32_t> instanceAddPcs;
+    bool unsafeOffsetAdd = false;
 
     for (const auto& inst : program.instructions) {
         const bool vertexIndexAccumulator = isVectorOperand(inst.destination) && (inst.destination.reg == 0u || (userDataBaseRegister == 8u && inst.destination.reg == kVertexIndexVgpr));
@@ -475,7 +477,8 @@ EmbeddedFetchPlan EmbeddedVertexFetchAnalyzer::Analyze(const RdnaProgram& progra
               tryConstantOperand(sgprs, inst.source1, sadZero) && sadZero == 0u));
         if (plan.loads.empty() && indexOffsetAdd) {
             const auto reg = scalarSlot(inst.source0);
-            if (reg >= userDataBaseRegister && reg - userDataBaseRegister < userDataCount && std::none_of(program.instructions.data(), &inst, [&](const RdnaInstruction& earlier) { return mayWriteSgpr(earlier, reg, waveSize); })) {
+            if (reg >= userDataBaseRegister && reg - userDataBaseRegister < userDataCount) {
+                if (std::any_of(program.instructions.data(), &inst, [&](const RdnaInstruction& earlier) { return mayWriteSgpr(earlier, reg, waveSize); })) unsafeOffsetAdd = true;
                 auto& candidate = vertexIndexAccumulator ? vertexOffsetCandidate : instanceOffsetCandidate;
                 auto& conflict = vertexIndexAccumulator ? vertexOffsetConflict : instanceOffsetConflict;
                 if (candidate >= 0 && candidate != static_cast<std::int32_t>(reg)) {
@@ -660,6 +663,7 @@ EmbeddedFetchPlan EmbeddedVertexFetchAnalyzer::Analyze(const RdnaProgram& progra
         }
     }
 
+    if (unsafeOffsetAdd && !plan.loads.empty()) return EmbeddedFetchPlan{};
     plan.vertexOffsetConflict = vertexOffsetConflict;
     plan.instanceOffsetConflict = instanceOffsetConflict;
     const auto shared = [&](std::int32_t sgpr, const std::vector<std::uint32_t>& addPcs) {
