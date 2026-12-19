@@ -413,7 +413,8 @@ bool mayWriteSgpr(const RdnaInstruction& inst, std::uint32_t sgpr, std::uint32_t
     if (writesSgprMask(inst, sgpr, waveSize)) return true;
     if (isVectorAlu(inst) || !isScalarOperand(inst.destination)) return false;
     const auto first = scalarSlot(inst.destination);
-    return sgpr >= first && sgpr < first + std::max(inst.is64Bit ? 2u : 1u, decodedDstSize(inst));
+    const bool timer = inst.op == RdnaOpcode::SMemtime || inst.op == RdnaOpcode::SMemrealtime;
+    return sgpr >= first && sgpr < first + std::max(timer || inst.is64Bit ? 2u : 1u, decodedDstSize(inst));
 }
 
 bool carryObserved(const RdnaProgram& program, std::size_t addIndex, std::uint32_t waveSize) {

@@ -90,6 +90,14 @@ int NoCarryOffsets() {
         expect("a second vertex add of a register written in between", {0x4a0a0a10u, 0xbe920381u, 0x4a0a0a12u}, 0, -1, -1);
         expect("a second vertex add of another untouched user register", {0x4a0a0a12u}, 1, -1, 17, true);
         expect("an earlier write to another user register", {0xbe920380u}, 1, 16, 17);
+        for (const auto timer : {0xf4900400u, 0xf4940400u}) {
+            std::vector<std::uint32_t> words{timer, 0x00000000u, 0x4a0a0a11u};
+            words.insert(words.end(), code.begin() + 1, code.end());
+            const auto timed = analyze(RdnaInstructionDecoder{}.Decode(words));
+            if (timed.loads.empty() && timed.vertexOffsetSgpr == -1 && timed.instanceOffsetSgpr == -1) continue;
+            std::fprintf(stderr, "wave%u: s17 offset after an earlier %s s[16:17]: loads=%zu vertex=%d instance=%d\n", wave, timer == 0xf4900400u ? "s_memtime" : "s_memrealtime", timed.loads.size(), timed.vertexOffsetSgpr, timed.instanceOffsetSgpr);
+            ++failures;
+        }
         auto sharedCode = std::vector<std::uint32_t>(code.begin(), code.end());
         sharedCode.insert(sharedCode.end() - 1, 0x7e080210u);
         const auto shared = analyze(RdnaInstructionDecoder{}.Decode(sharedCode));
