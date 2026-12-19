@@ -21,6 +21,7 @@
 #include <bit>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <iostream>
 #include <span>
@@ -47,6 +48,7 @@ constexpr std::uint32_t Type2DArray = 13;
 alignas(256) std::array<std::uint32_t, Records> Keys{};
 alignas(256) std::array<std::uint32_t, Records> ArrayKeys{};
 alignas(256) std::array<std::uint32_t, Lanes * 8> Output{};
+bool HeapPath = false;
 alignas(256) std::array<std::uint32_t, 32> Srt{};
 
 alignas(256) constexpr std::array<std::uint32_t, 40> TableCode{
@@ -178,7 +180,9 @@ ShaderRecompiler::RecompileResult Compile(AgcDriver::VulkanDevice& device, const
     };
     auto result = ShaderRecompiler::Recompile(request);
     const auto binding = std::find_if(result.bindings.begin(), result.bindings.end(), [](const ShaderRecompiler::DescriptorBinding& candidate) { return candidate.role == ShaderRecompiler::DescriptorRole::ImageTable; });
-    Require(binding != result.bindings.end(), "image table array views: the shader binds no image table");
+    HeapPath = result.bindlessHeap;
+    if (HeapPath) Require(binding == result.bindings.end(), "image table array views: the heap-lowered shader also binds an image table");
+    else Require(binding != result.bindings.end(), "image table array views: the shader binds no image table");
     return result;
 }
 
@@ -187,7 +191,16 @@ struct Rows {
     std::vector<std::uint32_t> array;
 };
 
-Rows Dispatch(AgcDriver::VulkanDevice& device, const ShaderRecompiler::RecompileResult& result, std::uint32_t flat, std::uint32_t array) {
+bool LazyHeapPath() {
+    const char* value = std::getenv("APS5_BINDLESS_LAZY");
+    return HeapPath && value != nullptr && std::string(value) == "1";
+}
+
+bool NullSampleWord(std::uint32_t word) {
+    return word == 0u || word == 1u || word == std::bit_cast<std::uint32_t>(1.0f);
+}
+
+Rows DispatchOnce(AgcDriver::VulkanDevice& device, const ShaderRecompiler::RecompileResult& result, std::uint32_t flat, std::uint32_t array) {
     Keys.fill(flat);
     ArrayKeys.fill(array);
     std::fill(Output.begin(), Output.end(), 0xdeadbeefu);
@@ -201,10 +214,22 @@ Rows Dispatch(AgcDriver::VulkanDevice& device, const ShaderRecompiler::Recompile
     return rows;
 }
 
+Rows Dispatch(AgcDriver::VulkanDevice& device, const ShaderRecompiler::RecompileResult& result, std::uint32_t flat, std::uint32_t array) {
+    if (!LazyHeapPath()) return DispatchOnce(device, result, flat, array);
+    const auto first = DispatchOnce(device, result, flat, array);
+    const auto second = DispatchOnce(device, result, flat, array);
+    for (std::size_t lane = 0; lane < first.flat.size(); ++lane) Require((first.flat[lane] == second.flat[lane] || NullSampleWord(first.flat[lane])) && (first.array[lane] == second.array[lane] || NullSampleWord(first.array[lane])), "image table array views, lazy: the first dispatch read a word that is neither the null sample nor the resolved one");
+    return second;
+}
+
 std::vector<std::uint32_t> Row(const float* texels) {
     std::vector<std::uint32_t> row(Lanes);
     for (std::uint32_t lane = 0; lane < Lanes; ++lane) row[lane] = std::bit_cast<std::uint32_t>(texels[lane * Wide / Lanes]);
     return row;
+}
+
+std::uint64_t SharedOnPath(std::uint64_t perDraw) {
+    return HeapPath ? 0u : perDraw;
 }
 
 std::uint64_t Shared(const AgcDriver::Graphics::ImageTableReuseCounts& before) {
@@ -235,7 +260,7 @@ void RunShared(AgcDriver::VulkanDevice& device, const GuestBlock& block) {
     const auto rows = Dispatch(device, result, 0, 1);
     Require(rows.flat == Row(block.Texels(0)), "image table array views: the 2D entry sampled the wrong texels");
     Require(rows.array == Row(block.Texels(0)), "image table array views: the one-layer 2D array entry of the same surface sampled the wrong texels");
-    Require(Shared(before) == 1, "image table array views: the one-layer 2D array entry did not bind the 2D entry's texture (" + std::to_string(Shared(before)) + " shared)");
+    Require(Shared(before) == SharedOnPath(1), "image table array views: the one-layer 2D array entry did not bind the 2D entry's texture (" + std::to_string(Shared(before)) + " shared)");
     Fill(block.Texels(0), 9000.0f);
     AgcDriver::GuestMemory::BumpCollectEpoch();
     const auto again = Dispatch(device, result, 0, 1);
@@ -252,7 +277,7 @@ void RunOtherSurface(AgcDriver::VulkanDevice& device, const GuestBlock& block) {
     const auto rows = Dispatch(device, result, 0, 1);
     Require(rows.flat == Row(block.Texels(3)), "image table array views: the 2D entry beside another surface's array entry sampled the wrong texels");
     Require(rows.array == Row(block.Texels(4)), "image table array views: an array entry over another surface did not sample its own surface");
-    Require(Shared(before) == 0, "image table array views: an array entry over another surface borrowed the 2D entry's texture");
+    Require(Shared(before) == SharedOnPath(0), "image table array views: an array entry over another surface borrowed the 2D entry's texture");
 }
 
 void RunOtherSwizzle(AgcDriver::VulkanDevice& device, const GuestBlock& block) {
@@ -265,7 +290,7 @@ void RunOtherSwizzle(AgcDriver::VulkanDevice& device, const GuestBlock& block) {
     const auto rows = Dispatch(device, result, 0, 1);
     Require(rows.flat == Row(block.Texels(2)), "image table array views: the 2D entry beside an array entry of another swizzle sampled the wrong texels");
     Require(rows.array == std::vector<std::uint32_t>(Lanes, std::bit_cast<std::uint32_t>(1.0f)), "image table array views: an array entry whose red reads the constant 1 did not read it");
-    Require(Shared(before) == 0, "image table array views: an array entry of another swizzle borrowed the 2D entry's texture");
+    Require(Shared(before) == SharedOnPath(0), "image table array views: an array entry of another swizzle borrowed the 2D entry's texture");
 }
 
 void RunLayers(AgcDriver::VulkanDevice& device, const GuestBlock& block) {
@@ -278,7 +303,7 @@ void RunLayers(AgcDriver::VulkanDevice& device, const GuestBlock& block) {
     const auto rows = Dispatch(device, result, 0, 1);
     Require(rows.flat == Row(block.Texels(5)), "image table array views: the 2D entry beside a two-layer array entry sampled the wrong texels");
     Require(rows.array == Row(block.Texels(5)), "image table array views: slice 0 of a two-layer array entry sampled the wrong texels");
-    Require(Shared(before) == 0, "image table array views: a two-layer array entry borrowed the one-layer 2D entry's texture");
+    Require(Shared(before) == SharedOnPath(0), "image table array views: a two-layer array entry borrowed the one-layer 2D entry's texture");
 }
 
 void Store(AgcDriver::VulkanDevice& device, const GuestBlock& block, std::uint32_t texture) {
@@ -303,6 +328,10 @@ void ExpectUsed(const AgcDriver::Graphics::ImageTableReuseCounts& before, std::u
     const auto now = AgcDriver::Graphics::ImageTableReuses();
     const auto gotUsed = now.reused + now.replayed - before.reused - before.replayed;
     const auto gotResolved = now.resolved - before.resolved;
+    if (HeapPath) {
+        Require(gotResolved == 0 && gotUsed == 0, "image table array views: " + what + ": the heap path resolved " + std::to_string(gotResolved) + " and reused " + std::to_string(gotUsed) + " per-draw tables");
+        return;
+    }
     Require(gotResolved == 0 && gotUsed >= dispatches, "image table array views: " + what + ": " + std::to_string(gotUsed) + " uses of a remembered table and " + std::to_string(gotResolved) + " tables resolved, expected at least " + std::to_string(dispatches) + " and none");
 }
 
@@ -310,6 +339,7 @@ void ExpectTables(const AgcDriver::Graphics::ImageTableReuseCounts& before, std:
     const auto now = AgcDriver::Graphics::ImageTableReuses();
     const auto gotReused = now.reused - before.reused;
     const auto gotResolved = now.resolved - before.resolved;
+    if (HeapPath) reused = resolved = 0u;
     Require(gotReused == reused && gotResolved == resolved, "image table array views: " + what + ": " + std::to_string(gotReused) + " reused and " + std::to_string(gotResolved) + " resolved tables, expected " + std::to_string(reused) + " and " + std::to_string(resolved));
 }
 
@@ -330,7 +360,7 @@ void RunSharedReuse(AgcDriver::VulkanDevice& device, const GuestBlock& block) {
         Require(rows.flat == fresh.flat && rows.array == fresh.array, "image table array views: a dispatch that used the table again bound the entries differently from the fresh resolve");
     }
     ExpectUsed(afterFresh, 3, "three dispatches of a remembered table with a 2D entry and an array entry of the same surface");
-    Require(Shared(before) == 5, "image table array views: the array entry was not bound to the 2D entry's texture on every dispatch (" + std::to_string(Shared(before)) + " of 5 shared)");
+    Require(Shared(before) == SharedOnPath(5), "image table array views: the array entry was not bound to the 2D entry's texture on every dispatch (" + std::to_string(Shared(before)) + " of 5 shared)");
     const auto beforeStore = AgcDriver::Graphics::ImageTableReuses();
     Store(device, block, 0);
     std::vector<float> stored(Wide);

@@ -1,0 +1,5 @@
+# libSceAgcDriver
+
+## add Opt-in draw paths
+
+- [Bindless heap entry currency](../../../core/libs/prx/libSceAgcDriver/Graphics/src/BindlessResolvers.cpp) (`APS5_BINDLESS_IMAGES=1`) - a T# whose DCC keys over a pending image hold a clear value its format cannot encode is refused (reason "DCC keys filled over its pending image, a clear value the format has no encoding for") and retried only on a mapping, depth-surface or multisample-target change, so its entry samples zeros until one of those happens. It is not retried when the keys change: the only signal, the pending-image counter, moves on every image store, so a refused key would be prepared again at each store. A heap dispatch reads its table through buffer device addresses, so its build host-imports every importable guest allocation, also ones no table points into; the cost is unmeasured. Closes when: such a refusal is retried when the image's DCC keys change without being prepared again at every store, and heap dispatches import only the allocations their tables reach.
