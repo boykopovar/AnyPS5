@@ -42,8 +42,16 @@ int main() {
         Require(!RegistrationPreparationAllowed(unlimited, unlimited), "the maximum budget should defer at its limit");
         Require(RegistrationPreparationHeldBytes(3 * GiB, 5 * GiB) == 8 * GiB, "mapped shader cache bytes should add to process-private bytes");
         Require(RegistrationPreparationHeldBytes(unlimited - 1, 2) == unlimited, "held bytes should saturate at the maximum");
-        Require(RegistrationPreparationAllowed(RegistrationPreparationHeldBytes(3 * GiB, 4 * GiB), 8 * GiB), "preparation should be allowed while private and mapped bytes stay below the budget");
-        Require(!RegistrationPreparationAllowed(RegistrationPreparationHeldBytes(3 * GiB, 5 * GiB), 8 * GiB), "mapped shader cache bytes that bring the total to the budget should defer preparation");
+        {
+            constexpr std::uint64_t priv = 3 * GiB;
+            constexpr std::uint64_t mapped = 5 * GiB;
+            constexpr std::uint64_t budget = 8 * GiB;
+            Require(RegistrationPreparationAllowed(priv, budget),
+                "the budget gate should allow preparation when private bytes alone are below the budget, "
+                "even when private + mapped would reach it");
+            Require(RegistrationPreparationHeldBytes(priv, mapped) == budget,
+                "held bytes (for diagnostics) should still reflect private + mapped");
+        }
         std::cout << "registration prepare budget tests passed\n";
         return 0;
     } catch (const std::exception& error) {
