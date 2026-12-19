@@ -20,6 +20,7 @@ namespace {
 
 constexpr int kErrInvalidArg = static_cast<int>(0x80553102u);
 constexpr int kErrInvalidEventName = static_cast<int>(0x8055310Du);
+constexpr int kErrNullObject = static_cast<int>(0x80553119u);
 constexpr std::uint8_t kSentinel = 0xA5;
 
 void Require(bool condition, std::source_location location = std::source_location::current()) {
@@ -228,13 +229,20 @@ void CheckPropertiesAndEvents(const GuardSpan& span, const ReadOnlyPage& ro) {
     char* exactName = span.BytesFromEnd(sizeof(kEvtName));
     std::memcpy(exactName, kEvtName, sizeof(kEvtName));
 
+    NpUniversalDataSystemEventPropertyObject nonLiveObject{};
+    NpUniversalDataSystemEvent* rejectedEvent = nullptr;
+    Require(sceNpUniversalDataSystemCreateEvent(exactName, &nonLiveObject, &rejectedEvent, nullptr) == kErrNullObject);
+    Require(rejectedEvent == nullptr);
+
     Require(sceNpUniversalDataSystemCreateEvent(exactName, nullptr, span.Straddle<NpUniversalDataSystemEvent*>(), nullptr) == kErrInvalidArg);
     Require(sceNpUniversalDataSystemCreateEvent(exactName, nullptr, reinterpret_cast<NpUniversalDataSystemEvent**>(ro.base), nullptr) == kErrInvalidArg);
     Require(ro.IsIntact(sizeof(void*)));
 
     NpUniversalDataSystemEvent* tmpEvent = nullptr;
     Require(sceNpUniversalDataSystemCreateEvent(exactName, nullptr, &tmpEvent, span.Straddle<NpUniversalDataSystemEventPropertyObject*>()) == kErrInvalidArg);
+    Require(tmpEvent == nullptr);
     Require(sceNpUniversalDataSystemCreateEvent(exactName, nullptr, &tmpEvent, reinterpret_cast<NpUniversalDataSystemEventPropertyObject**>(ro.base)) == kErrInvalidArg);
+    Require(tmpEvent == nullptr);
     Require(ro.IsIntact(sizeof(void*)));
 
     NpUniversalDataSystemEvent* exactEvent = nullptr;
