@@ -22,6 +22,7 @@
 
 #include <climits>
 #include <cstring>
+#include <limits>
 #include <stdexcept>
 #include <string>
 
@@ -37,8 +38,12 @@ bool APS5_VABI _ZN7WebCore9GLContext20isExtensionSupportedEPKcS2_(const char* ex
     if (CopyGuestString_nid_no_patch(extension, 65536, localExtension) != 0)
         throw std::invalid_argument(std::string(__func__) + ": unreadable extension string");
     std::string localExtensionList;
-    if (CopyGuestString_nid_no_patch(extensionList, 65536, localExtensionList) != 0)
-        throw std::invalid_argument(std::string(__func__) + ": unreadable extension list string");
+    for (std::size_t listLimit = 65536;; listLimit *= 2) {
+        const int error = CopyGuestString_nid_no_patch(extensionList, listLimit, localExtensionList);
+        if (error == 0) break;
+        if (error != 63 || listLimit > std::numeric_limits<std::size_t>::max() / 2)
+            throw std::invalid_argument(std::string(__func__) + ": unreadable extension list string");
+    }
     auto length = localExtension.size();
     if (length > INT_MAX || (!length && !localExtensionList.empty() && localExtensionList[0] != ' '))
         NotImplemented_nid_no_patch(__func__);

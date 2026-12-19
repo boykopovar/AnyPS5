@@ -4,6 +4,7 @@
 #include <cstdlib>
 #include <exception>
 #include <source_location>
+#include <string>
 #include <type_traits>
 
 namespace {
@@ -53,6 +54,12 @@ int main() {
         Require(IsSupported("", ""));
         Require(IsSupported(" ", ""));
         Require(IsSupported(" EXT_x", ""));
+        const std::string longPrefix = "EXT_x " + std::string(70000, 'a');
+        Require(IsSupported(longPrefix.c_str(), "EXT_x"));
+        const std::string longSuffix = std::string(70000, 'a') + " EXT_x";
+        Require(IsSupported(longSuffix.c_str(), "EXT_x"));
+        const std::string longMissing(70000, 'a');
+        Require(!IsSupported(longMissing.c_str(), "EXT_x"));
         RequireThrows("EXT_x", nullptr);
         RequireThrows("", nullptr);
         RequireThrows("EXT_x", "");
