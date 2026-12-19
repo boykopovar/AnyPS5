@@ -77,10 +77,19 @@ int APS5_VABI sceNpAsmClientAbortRequest(void);
 int APS5_VABI sceNpAsmClientClearNpTitleToken(void);
 int APS5_VABI sceNpAsmClientClearNpTitleTokenA(void);
 int APS5_VABI sceNpAsmClientCreateRequest2(void);
-int APS5_VABI sceNpAsmClientCreateResourceContext(void);
+
+struct SceNpAsmClientResourceContextParams {
+    int httpCtxId;
+    void* (*mallocFn)(std::size_t);
+    void* (*reallocFn)(void*, std::size_t);
+    void (*freeFn)(void*);
+    std::uint64_t reserved;
+};
+
+int APS5_VABI sceNpAsmClientCreateResourceContext(const SceNpAsmClientResourceContextParams* params, int* outCtxId, void* (*mallocFn)(std::size_t));
 int APS5_VABI sceNpAsmClientCreateResourceContext2(void);
 int APS5_VABI sceNpAsmClientDeleteRequest(void);
-int APS5_VABI sceNpAsmClientDeleteResourceContext(void);
+int APS5_VABI sceNpAsmClientDeleteResourceContext(int ctxId);
 int APS5_VABI sceNpAsmClientDeleteResourceContext2(void);
 int APS5_VABI sceNpAsmClientGetAppId(void);
 int APS5_VABI sceNpAsmClientGetCacheControlMaxAge(void);

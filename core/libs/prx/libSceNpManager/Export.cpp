@@ -341,7 +341,10 @@ int APS5_VABI sceNpAsmClientCreateRequest2(void) {
     NotImplemented_nid_no_patch(__func__);
     return 0;
 }
-int APS5_VABI sceNpAsmClientCreateResourceContext(void) {
+int APS5_VABI sceNpAsmClientCreateResourceContext(const SceNpAsmClientResourceContextParams* params, int* outCtxId, void* (*mallocFn)(std::size_t)) {
+    (void)params;
+    (void)outCtxId;
+    (void)mallocFn;
     if (!AsmClientInitialized()) return SCE_NP_ASM_CLIENT_ERROR_NOT_INITIALIZED;
     NotImplemented_nid_no_patch(__func__);
     return 0;
@@ -356,7 +359,8 @@ int APS5_VABI sceNpAsmClientDeleteRequest(void) {
     NotImplemented_nid_no_patch(__func__);
     return 0;
 }
-int APS5_VABI sceNpAsmClientDeleteResourceContext(void) {
+int APS5_VABI sceNpAsmClientDeleteResourceContext(int ctxId) {
+    (void)ctxId;
     if (!AsmClientInitialized()) return SCE_NP_ASM_CLIENT_ERROR_NOT_INITIALIZED;
     NotImplemented_nid_no_patch(__func__);
     return 0;

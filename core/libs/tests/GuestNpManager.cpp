@@ -1266,10 +1266,8 @@ void CheckAsmCallsBeforeInitialization() {
         {sceNpAsmClientClearNpTitleToken, "sceNpAsmClientClearNpTitleToken"},
         {sceNpAsmClientClearNpTitleTokenA, "sceNpAsmClientClearNpTitleTokenA"},
         {sceNpAsmClientCreateRequest2, "sceNpAsmClientCreateRequest2"},
-        {sceNpAsmClientCreateResourceContext, "sceNpAsmClientCreateResourceContext"},
         {sceNpAsmClientCreateResourceContext2, "sceNpAsmClientCreateResourceContext2"},
         {sceNpAsmClientDeleteRequest, "sceNpAsmClientDeleteRequest"},
-        {sceNpAsmClientDeleteResourceContext, "sceNpAsmClientDeleteResourceContext"},
         {sceNpAsmClientDeleteResourceContext2, "sceNpAsmClientDeleteResourceContext2"},
         {sceNpAsmClientGetCacheControlMaxAge, "sceNpAsmClientGetCacheControlMaxAge"},
         {sceNpAsmClientGetGameNpTitleInfo, "sceNpAsmClientGetGameNpTitleInfo"},
@@ -1306,6 +1304,10 @@ void CheckAsmCallsBeforeInitialization() {
     };
     for (const Entry& entry : asmEntries) requireAnswer(entry, AsmNotInitialized);
     for (const Entry& entry : clientEntries) requireAnswer(entry, ClientNotInitialized);
+    Require(sceNpAsmClientCreateResourceContext(nullptr, nullptr, nullptr) == ClientNotInitialized,
+            "sceNpAsmClientCreateResourceContext must reject an uninitialized client");
+    Require(sceNpAsmClientDeleteResourceContext(0) == ClientNotInitialized,
+            "sceNpAsmClientDeleteResourceContext must reject an uninitialized client");
 
     Require(sceNpAsmInitialize() == 0, "sceNpAsmInitialize failed");
     for (const Entry& entry : asmEntries) requireThrow(entry);
@@ -1317,9 +1319,27 @@ void CheckAsmCallsBeforeInitialization() {
     const char param[4] = {};
     Require(sceNpAsmClientInitialize(&client, param) == 0, "sceNpAsmClientInitialize failed");
     for (const Entry& entry : clientEntries) requireThrow(entry);
+    try {
+        sceNpAsmClientCreateResourceContext(nullptr, nullptr, nullptr);
+        Require(false, "sceNpAsmClientCreateResourceContext");
+    } catch (const std::runtime_error& error) {
+        Require(std::string(error.what()) == "sceNpAsmClientCreateResourceContext not implemented",
+                "sceNpAsmClientCreateResourceContext");
+    }
+    try {
+        sceNpAsmClientDeleteResourceContext(0);
+        Require(false, "sceNpAsmClientDeleteResourceContext");
+    } catch (const std::runtime_error& error) {
+        Require(std::string(error.what()) == "sceNpAsmClientDeleteResourceContext not implemented",
+                "sceNpAsmClientDeleteResourceContext");
+    }
     for (const Entry& entry : asmEntries) requireAnswer(entry, AsmNotInitialized);
     Require(sceNpAsmClientTerminate(&client) == 0, "sceNpAsmClientTerminate failed");
     for (const Entry& entry : clientEntries) requireAnswer(entry, ClientNotInitialized);
+    Require(sceNpAsmClientCreateResourceContext(nullptr, nullptr, nullptr) == ClientNotInitialized,
+            "sceNpAsmClientCreateResourceContext must reject a terminated client");
+    Require(sceNpAsmClientDeleteResourceContext(0) == ClientNotInitialized,
+            "sceNpAsmClientDeleteResourceContext must reject a terminated client");
 }
 
 void CheckEmptyDestructors() {
