@@ -2,6 +2,7 @@ import contextlib
 import hashlib
 import io
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -198,6 +199,31 @@ class CatalogValidatorTests(unittest.TestCase):
         self.assertIn("Catalog validation:", result.stderr)
         self.assertNotIn("Traceback", result.stderr)
         self.assertTrue(loop.is_symlink())
+
+
+    def test_closed_output_pipe_keeps_the_exit_status_without_a_traceback(self):
+        index = self.catalog / "index.json"
+        index.write_text(json.dumps({"format": 1, "entries": [self.entry]}), encoding="utf-8")
+        command = [sys.executable, str(Path(validate_patch_catalog.__file__)), "--catalog", str(self.catalog)]
+        for options, code in (([], 0), (["--json"], 0)):
+            with self.subTest(options=options):
+                read_fd, write_fd = os.pipe()
+                os.close(read_fd)
+                try:
+                    result = subprocess.run([*command, *options], stdout=write_fd, stderr=subprocess.PIPE)
+                finally:
+                    os.close(write_fd)
+                self.assertEqual(result.returncode, code, result.stderr)
+                self.assertEqual(result.stderr, b"")
+        index.write_text("{not json", encoding="utf-8")
+        read_fd, write_fd = os.pipe()
+        os.close(read_fd)
+        try:
+            result = subprocess.run([*command, "--json"], stdout=write_fd, stderr=subprocess.PIPE)
+        finally:
+            os.close(write_fd)
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertEqual(result.stderr, b"")
 
 
 class UniqueKeyTests(unittest.TestCase):
