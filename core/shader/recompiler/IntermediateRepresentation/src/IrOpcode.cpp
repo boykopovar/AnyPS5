@@ -551,6 +551,8 @@ constexpr std::array<OpcodeMeta, static_cast<std::size_t>(IrOpcode::Count)> Meta
     makeMeta("NanPropagateF32", F32, F32, U32, U1, F32, F32, F32),
     makeMeta("ResolveWave32VccLane", U1, U32, U1),
     makeMeta("ResolveWave32VccZero", U1, U32, U1),
+    makeMeta("GuestRelease", Void),
+    makeMeta("GuestAcquire", Void),
 }};
 
 const OpcodeMeta& metaOf(IrOpcode opcode) {
@@ -948,6 +950,8 @@ static constexpr bool computeHasSideEffects(IrOpcode opcode) {
         case IrOpcode::MeshAllocate:
         case IrOpcode::Barrier:
         case IrOpcode::Waitcnt:
+        case IrOpcode::GuestRelease:
+        case IrOpcode::GuestAcquire:
         case IrOpcode::Sendmsg:
         case IrOpcode::TtraceData:
         case IrOpcode::InstPrefetch:
