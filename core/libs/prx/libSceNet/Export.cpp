@@ -3777,9 +3777,6 @@ int APS5_VABI sceNetInetPton(int af, const char* src, void* dst) {
     if (af != NET_AF_INET && af != NET_AF_INET6) {
         return fail(NET_EAFNOSUPPORT);
     }
-    if (dst == nullptr && af == NET_AF_INET6) {
-        return fail(NET_EINVAL);
-    }
     const auto convert = [](int family, const std::string& text, unsigned char* address) {
 #ifdef __APPLE__
         if (family == AF_INET) {
@@ -3818,6 +3815,7 @@ int APS5_VABI sceNetInetPton(int af, const char* src, void* dst) {
     }
     if (af == NET_AF_INET6 && !dottedTail && whitespace) return 0;
     const int converted = af == NET_AF_INET6 ? __inet_pton_nid_postfix(af, head.c_str(), address.data()) : convert(AF_INET, head, address.data());
+    if (converted == 1 && dst == nullptr && af == NET_AF_INET6) GuestFault_nid_no_patch(__func__);
     if (converted == 1 && dst != nullptr &&
         !GuestCopyOut_nid_no_patch(dst, address.data(), af == NET_AF_INET ? 4 : 16)) return fail(NET_EFAULT);
     return converted;

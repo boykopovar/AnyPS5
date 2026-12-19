@@ -38,6 +38,7 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -61,6 +62,16 @@ static void Check(bool condition, int line) {
     }
 }
 #define Require(...) Check((__VA_ARGS__), __LINE__)
+
+template<typename TCall>
+static bool Faults(TCall call) {
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        return std::string_view(error.what()).find("faults on") != std::string_view::npos;
+    }
+    return false;
+}
 
 static bool FailResolverLookup(const char* hostname, int family, std::vector<std::array<std::uint8_t, 16>>&) {
     Require(hostname != nullptr && (std::strcmp(hostname, "guest-sce-net.invalid.") == 0 ||
@@ -2101,7 +2112,7 @@ static void CheckInetPtonSourceFaults() {
     std::array<std::uint8_t, 16> address{};
     const auto* unreadable = static_cast<const char*>(boundary);
     Require(Failed(sceNetInetPton(99, unreadable, address.data()), 47));
-    Require(Failed(sceNetInetPton(28, unreadable, nullptr), 22));
+    Require(Failed(sceNetInetPton(28, unreadable, nullptr), 14));
     Require(Failed(sceNetInetPton(2, unreadable, nullptr), 14));
     Require(Failed(sceNetInetPton(2, nullptr, address.data()), 22));
     std::memcpy(boundary - 4, "::1 ", 4);
@@ -2142,7 +2153,10 @@ static void CheckInetPtonWhitespace() {
     *sceNetErrnoLoc() = 123;
     Require(sceNetInetPton(2, "1.2.3.4", nullptr) == 1 && *sceNetErrnoLoc() == 123);
     Require(sceNetInetPton(2, "abc", nullptr) == 0 && *sceNetErrnoLoc() == 123);
-    Require(sceNetInetPton(28, "::1", nullptr) < 0 && *sceNetErrnoLoc() == 22);
+    Require(sceNetInetPton(28, "::1 x", nullptr) == 0 && *sceNetErrnoLoc() == 123);
+    Require(Faults([] { sceNetInetPton(28, "::1", nullptr); }));
+    Require(Faults([] { sceNetInetPton(28, "::ffff:1.2.3.4 x", nullptr); }));
+    Require(Faults([] { sceNetInetPtonEx(28, "::1", nullptr, 0); }));
     *sceNetErrnoLoc() = 123;
     Require(sceNetInetPton(28, nullptr, full.data()) < 0 && *sceNetErrnoLoc() == 22);
 }
