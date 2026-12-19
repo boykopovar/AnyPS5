@@ -1,5 +1,6 @@
 #if defined(__linux__) && defined(__x86_64__)
 #include "prx/libc/include/specifics/linux/GuestFaultCopy.hpp"
+#include "prx/libc/include/GuestWriteWatch.hpp"
 
 #include <atomic>
 #include <cerrno>
@@ -114,6 +115,14 @@ void Chain(int signal, siginfo_t* info, void* context) {
 }
 
 void OnCopyFault(int signal, siginfo_t* info, void* context) {
+    if (signal == SIGSEGV && info != nullptr && info->si_code > 0 && context != nullptr) {
+        const int savedErrno = errno;
+        const auto* state = static_cast<const ucontext_t*>(context);
+        if ((state->uc_mcontext.gregs[REG_ERR] & 2) != 0 && GuestWriteWatch::GuestWriteWatchHandleFault_nid_postfix(reinterpret_cast<std::uintptr_t>(info->si_addr), true)) {
+            errno = savedErrno;
+            return;
+        }
+    }
     if (GuestFaultCopy::Resume(info, context)) return;
     const int savedErrno = errno;
     Chain(signal, info, context);
