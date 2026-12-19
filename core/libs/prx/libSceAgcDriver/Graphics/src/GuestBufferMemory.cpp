@@ -9849,6 +9849,18 @@ std::pair<std::uint64_t, std::uint64_t> trapPages(std::uint64_t begin, std::uint
     return {begin & ~(TrapPage - 1), (end + TrapPage - 1) & ~(TrapPage - 1)};
 }
 
+bool trapPagesClosed(const ResidentShadow& shadow) {
+#ifdef _WIN32
+    const auto [first, last] = trapPages(shadow.begin, shadow.end);
+    std::uint64_t closed = 0;
+    GuestWriteWatch::GuestWriteWatchReadTraps_nid_postfix(static_cast<std::uintptr_t>(shadow.begin), static_cast<std::size_t>(shadow.end - shadow.begin), +[](void* context, std::uintptr_t begin, std::uintptr_t end) { *static_cast<std::uint64_t*>(context) += end - begin; }, &closed);
+    return closed == last - first;
+#else
+    static_cast<void>(shadow);
+    return true;
+#endif
+}
+
 bool pagesOverlap(Range left, Range right) {
     const auto [leftFirst, leftLast] = trapPages(left.first, left.second);
     const auto [rightFirst, rightLast] = trapPages(right.first, right.second);
@@ -10346,6 +10358,7 @@ void SettleResidentShadowsAtLabel(bool (*trap)(std::uint64_t address, std::size_
                     trapsLive.fetch_sub(1, std::memory_order_acq_rel);
                 }
             }
+            keep = keep && trapPagesClosed(*shadow);
         }
         if (keep) continue;
         if (recorder != nullptr) {

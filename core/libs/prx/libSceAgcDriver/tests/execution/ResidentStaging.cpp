@@ -996,6 +996,31 @@ std::string OtherViewWaitsForCopyBack(const Scene& scene) {
     const auto counts = delta.Now();
     return Join({failure, NodeMismatches(shared, true, false), TargetMismatches(scene.targetA), SwitchOffChecks(scene, counts), NothingLeftOwed()});
 }
+
+std::string LockHolderReadBeforeLabel(const Scene& scene) {
+    scene.Reset();
+    const Delta delta;
+    std::vector<std::uint32_t> draw;
+    AppendDraw(draw, scene.targetA.Address(), scene.nodes.Address(), StorePixelCode.data());
+    auto failure = scene.Wait(draw);
+    const auto trapped = delta.Now();
+    {
+        std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+        static_cast<void>(scene.nodes.Word(0));
+    }
+    std::vector<std::uint32_t> label;
+    if (failure.empty()) failure = scene.Wait(label);
+    const auto labelled = delta.Now();
+    if (failure.empty()) failure = NodeMismatches(scene.nodes, true, false);
+    if (!failure.empty()) failure = "a read after the label that followed a read by the device lock's holder: " + failure;
+    if (failure.empty() && scene.CountsChecked() && scene.traps) {
+        if (trapped.trapped != 1 || trapped.owed != 1) failure = "the label after the storing draw did not keep the owed shadow behind a read trap: " + Describe(trapped);
+        else if (labelled.landedLabel != 1 || labelled.owed != 0) failure = "the label after a read opened a page of the trap kept the shadow owed instead of copying it back: " + Describe(labelled);
+    }
+    scene.Release();
+    const auto counts = delta.Now();
+    return Join({failure, TargetMismatches(scene.targetA), SwitchOffChecks(scene, counts), NothingLeftOwed()});
+}
 #endif
 
 std::string LandedShadowWithSecondView(const Scene& scene) {
@@ -1124,6 +1149,7 @@ void RunAll(const Scene& scene, std::vector<std::string>& failures) {
         {"a CPU access through a guest view mapped after a draw stored", LaterViewSeesOwedBytes},
         {"a CPU access through a second view while the copy-back is in flight", OtherViewWaitsForCopyBack},
         {"a draw after a store through a second view into a copied-back range", LandedShadowWithSecondView},
+        {"a label after the device lock's holder read a trapped page", LockHolderReadBeforeLabel},
 #endif
         {"work scoped to a second device", OtherDeviceLeavesShadowOwed},
     };
