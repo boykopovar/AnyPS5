@@ -709,9 +709,17 @@ void RunGuestSamplerResourceTests() {
         Require(decoded.magFilter == VK_FILTER_LINEAR && decoded.minFilter == VK_FILTER_LINEAR, "Z filter changed 2D filtering");
     }
 
-    Fields badMipFilter = base;
-    badMipFilter.mipFilter = 3;
-    rejectFields(badMipFilter, "unknown mip filter");
+    Fields anisoAdjustedPoint = base;
+    anisoAdjustedPoint.mipFilter = 3;
+    Fields plainPoint = base;
+    plainPoint.mipFilter = 1;
+    const auto adjusted = DecodeSamplerResource(pack(anisoAdjustedPoint));
+    const auto pointMip = DecodeSamplerResource(pack(plainPoint));
+    Require(adjusted.mipmapMode == VK_SAMPLER_MIPMAP_MODE_NEAREST && adjusted.minLod == pointMip.minLod && adjusted.maxLod == pointMip.maxLod && !adjusted.anisotropyEnable, "POINT_ANISO_ADJ without anisotropic filtering did not decode as point mip filtering");
+    anisoAdjustedPoint.xyMinFilter = 3;
+    anisoAdjustedPoint.maxAnisoRatio = 2;
+    const auto anisotropic = DecodeSamplerResource(pack(anisoAdjustedPoint));
+    Require(anisotropic.mipmapMode == VK_SAMPLER_MIPMAP_MODE_NEAREST && anisotropic.anisotropyEnable && anisotropic.maxAnisotropy == 4.0f, "POINT_ANISO_ADJ with anisotropic filtering did not decode as point mip filtering of the anisotropy-adjusted LOD");
 
     const std::array compareOps{VK_COMPARE_OP_NEVER, VK_COMPARE_OP_LESS, VK_COMPARE_OP_EQUAL, VK_COMPARE_OP_LESS_OR_EQUAL, VK_COMPARE_OP_GREATER, VK_COMPARE_OP_NOT_EQUAL, VK_COMPARE_OP_GREATER_OR_EQUAL, VK_COMPARE_OP_ALWAYS};
     for (std::uint32_t function = 0; function < compareOps.size(); ++function) {
@@ -879,14 +887,34 @@ void RunGuestSamplerResourceTests() {
     const auto combinedResult = DecodeSamplerResource(pack(secLodBias));
     Require(nearlyEqual(combinedResult.lodBias, 1.0f), "nonzero secondary LOD bias must leave primary lodBias unaffected");
 
-    Fields badPreclamp = base;
-    badPreclamp.pointPreclamp = true;
-    rejectFields(badPreclamp, "point preclamping");
+    Fields preclamped = base;
+    preclamped.mipFilter = 1;
+    preclamped.minLodRaw = 0x99;
+    preclamped.maxLodRaw = 0x1b3;
+    preclamped.pointPreclamp = true;
+    preclamped.xyMagFilter = preclamped.xyMinFilter == 0u ? 1u : 0u;
+    for (const auto mipFilter : {1u, 3u}) {
+        preclamped.mipFilter = mipFilter;
+        const auto clamped = DecodeSamplerResource(pack(preclamped));
+        preclamped.pointPreclamp = false;
+        const auto unclamped = DecodeSamplerResource(pack(preclamped));
+        preclamped.pointPreclamp = true;
+        Require(clamped.mipmapMode == unclamped.mipmapMode && clamped.minFilter == unclamped.minFilter && clamped.magFilter == unclamped.magFilter && nearlyEqual(clamped.minLod, 0x99 / 256.0f) && nearlyEqual(clamped.maxLod, 0x1b3 / 256.0f) && clamped.minLod == unclamped.minLod && clamped.maxLod == unclamped.maxLod, "MIP_POINT_PRECLAMP changed the sampler, where gfx1036 reads the same level with the bit set or clear");
+    }
+    preclamped.mipFilter = 1;
+    preclamped.minLodRaw = 0;
+    preclamped.maxLodRaw = 0x71;
+    const auto lowMax = DecodeSamplerResource(pack(preclamped));
+    Require(nearlyEqual(lowMax.minLod, 0.0f) && nearlyEqual(lowMax.maxLod, 0x71 / 256.0f), "MIP_POINT_PRECLAMP truncated a maximum LOD between 0 and 1, which makes the host magnify at every LOD");
+
+    Fields badAnisoRatio = base;
+    badAnisoRatio.xyMinFilter = 3;
+    badAnisoRatio.maxAnisoRatio = 5;
     {
-        const auto words = pack(badPreclamp);
+        const auto words = pack(badAnisoRatio);
         char expected[48];
         std::snprintf(expected, sizeof(expected), "(S# %08x %08x %08x %08x)", words[0], words[1], words[2], words[3]);
-        rejectFields(badPreclamp, expected);
+        rejectFields(badAnisoRatio, expected);
     }
 
     Fields anisoOverride = base;
@@ -915,9 +943,11 @@ void RunGuestSamplerResourceTests() {
     const auto linearPlain = DecodeSamplerResource(*SingleLevelSamplerWords(pack(anisoOverride), true, false));
     Require(!linearPlain.anisotropyEnable && linearPlain.magFilter == VK_FILTER_LINEAR && linearPlain.minFilter == VK_FILTER_LINEAR, "ANISO_OVERRIDE did not keep linear filtering");
 
-    Fields badBlendZero = base;
-    badBlendZero.blendZeroPrt = true;
-    rejectFields(badBlendZero, "PRT blend-zero");
+    Fields blendZero = base;
+    blendZero.blendZeroPrt = true;
+    const auto prtBlend = DecodeSamplerResource(pack(blendZero));
+    const auto residentBase = DecodeSamplerResource(pack(base));
+    Require(prtBlend.mipmapMode == residentBase.mipmapMode && prtBlend.minFilter == residentBase.minFilter && prtBlend.magFilter == residentBase.magFilter && prtBlend.minLod == residentBase.minLod && prtBlend.maxLod == residentBase.maxLod && prtBlend.borderColor == residentBase.borderColor, "BLEND_ZERO_PRT changed a sampler whose images are always fully resident");
 
     Fields unusedTable = base;
     unusedTable.borderColorType = 3;
