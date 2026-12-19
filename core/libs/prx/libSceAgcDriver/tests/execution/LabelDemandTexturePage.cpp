@@ -9,6 +9,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/TextureTiling.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/GuestArena.hpp"
+#include "prx/libc/include/GuestWriteWatch.hpp"
 #include "VulkanTestDevice.hpp"
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -161,6 +162,14 @@ bool Run(AgcDriver::VulkanDevice& device) {
     LabelDemand::ReleaseAll();
     recorder.Sync();
     Require(holds(0x43), Text("the label did not store the image on the demand label page"));
+
+    Require(LabelDemand::Arm(context, resource.baseAddress + 16, 4), Text("the label page was not armed again"));
+    write(0x65);
+    label();
+    Require(!pending(), Text("a label shared the read trap of a demand label page with a pending image"));
+    LabelDemand::Resolve(static_cast<std::uintptr_t>(resource.baseAddress), static_cast<std::uintptr_t>(resource.baseAddress + PageBytes));
+    GuestWriteWatch::GuestWriteWatchReleaseReads_nid_postfix(static_cast<std::uintptr_t>(resource.baseAddress), PageBytes);
+    Require(holds(0x65), Text("a demand read returned before the image write-back reached the page"));
     return true;
 }
 #endif

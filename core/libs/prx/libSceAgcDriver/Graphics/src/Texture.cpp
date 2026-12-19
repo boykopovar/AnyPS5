@@ -6313,7 +6313,10 @@ bool SharesTrapBlocks(const StorageTexture* other) {
 // A texture trap over exactly a label demand page would share that page's trap, and a read of it
 // would resolve as a label read, which does not publish the texture: such a texture is stored instead.
 bool TrapTextureReads(std::uint64_t address, std::size_t bytes) {
-    if (LabelDemand::Owns(static_cast<std::uintptr_t>(address), static_cast<std::uintptr_t>(address + bytes))) return false;
+    if (LabelDemand::Owns(static_cast<std::uintptr_t>(address), static_cast<std::uintptr_t>(address + bytes))) {
+        LabelDemand::NoteImage(static_cast<std::uintptr_t>(address), static_cast<std::uintptr_t>(address + bytes));
+        return false;
+    }
     return GuestWriteWatch::GuestWriteWatchTrapReads_nid_postfix(static_cast<std::uintptr_t>(address), bytes);
 }
 

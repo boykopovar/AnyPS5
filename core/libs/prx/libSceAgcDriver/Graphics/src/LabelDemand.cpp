@@ -26,6 +26,7 @@ constexpr std::uint64_t PageBytes = 4096;
 struct Traps {
     std::mutex mutex;
     std::vector<std::uint64_t> pages;
+    std::vector<std::uint64_t> imagePages;
     std::atomic<std::size_t> armed{0};
 };
 
@@ -97,13 +98,12 @@ bool Owns(std::uintptr_t begin, std::uintptr_t end) {
     return std::find(state.pages.begin(), state.pages.end(), static_cast<std::uint64_t>(begin)) != state.pages.end();
 }
 
-void Resolve(std::uintptr_t begin, std::uintptr_t end) {
-    if (PerformanceTrace::Configured()) PerformanceTrace::BindThread("read traps");
-    PerformanceTimer timing("LabelDemand.Resolve");
+namespace {
+
+void SubmitOpenBatch(std::uintptr_t begin, std::uintptr_t end) {
     auto& mutex = GuestMemory::GpuMutex();
     if (mutex.HeldByThisThread()) {
         Count("Graphics.LabelDemand.read_under_lock");
-        Resolved(begin, end);
         return;
     }
     std::unique_lock lock(mutex, std::defer_lock);
@@ -111,7 +111,6 @@ void Resolve(std::uintptr_t begin, std::uintptr_t end) {
     while (!lock.try_lock()) {
         if (std::chrono::steady_clock::now() >= deadline) {
             Count("Graphics.LabelDemand.read_lock_busy");
-            Resolved(begin, end);
             return;
         }
         std::this_thread::sleep_for(std::chrono::microseconds(20));
@@ -121,6 +120,35 @@ void Resolve(std::uintptr_t begin, std::uintptr_t end) {
         const PerformanceTrace::SubmitCauseScope cause(SubmitCause::LabelRead);
         recorder->Submit();
         Count("Graphics.LabelDemand.read_submit");
+    }
+}
+
+bool HoldsImage(std::uintptr_t page) {
+    auto& state = State();
+    std::lock_guard lock(state.mutex);
+    return std::find(state.imagePages.begin(), state.imagePages.end(), static_cast<std::uint64_t>(page)) != state.imagePages.end();
+}
+
+}
+
+void NoteImage(std::uintptr_t begin, std::uintptr_t end) {
+    static_cast<void>(end);
+    auto& state = State();
+    std::lock_guard lock(state.mutex);
+    const auto page = static_cast<std::uint64_t>(begin);
+    if (std::find(state.pages.begin(), state.pages.end(), page) == state.pages.end()) return;
+    if (std::find(state.imagePages.begin(), state.imagePages.end(), page) != state.imagePages.end()) return;
+    state.imagePages.push_back(page);
+}
+
+void Resolve(std::uintptr_t begin, std::uintptr_t end) {
+    if (PerformanceTrace::Configured()) PerformanceTrace::BindThread("read traps");
+    PerformanceTimer timing("LabelDemand.Resolve");
+    const bool image = HoldsImage(begin);
+    SubmitOpenBatch(begin, end);
+    if (image) {
+        GuestMemory::FlushGpuWrites(begin, static_cast<std::size_t>(end - begin));
+        Count("Graphics.LabelDemand.read_image_flush");
     }
     Resolved(begin, end);
 }
@@ -134,6 +162,7 @@ void Resolved(std::uintptr_t begin, std::uintptr_t end) {
         const auto found = std::find(state.pages.begin(), state.pages.end(), static_cast<std::uint64_t>(begin));
         if (found != state.pages.end()) {
             state.pages.erase(found);
+            std::erase(state.imagePages, static_cast<std::uint64_t>(begin));
             state.armed.store(state.pages.size(), std::memory_order_release);
             held = true;
         }
@@ -150,6 +179,7 @@ void ReleaseAll() {
     {
         std::lock_guard lock(state.mutex);
         pages.swap(state.pages);
+        state.imagePages.clear();
         state.armed.store(0, std::memory_order_release);
     }
     for (const auto page : pages) {
@@ -196,6 +226,9 @@ bool Arm(const Context&, std::uint64_t, std::size_t) {
 
 bool Owns(std::uintptr_t, std::uintptr_t) {
     return false;
+}
+
+void NoteImage(std::uintptr_t, std::uintptr_t) {
 }
 
 void Resolved(std::uintptr_t, std::uintptr_t) {
