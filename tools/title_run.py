@@ -1125,8 +1125,19 @@ def prepare(title_id, found, entry, platform, build, work):
     source = work / "input"
     stage_inputs(package, entry, source)
     kept = staged_folders(source)
-    shipped = {library.stem.lower() for library in (build / "core/libs/libs").glob("*.prx")}
+    libraries = sorted((build / "core/libs/libs").glob("*.prx"))
+    shipped = {library.stem.lower() for library in libraries}
     remaining = stage_other_modules(package, entry, source, kept, shipped)
+    libs = work / "libs"
+
+    def stage_libraries():
+        libs.mkdir()
+        for library in libraries:
+            link_file(library, libs / library.name)
+
+    defer_libraries = platform == "linux" and bool(remaining) and "--omit-unavailable-dependencies" in entry.get("relink", [])
+    if platform == "linux" and not defer_libraries:
+        stage_libraries()
     executable = work / (title_id + (".exe" if platform == "windows" else ""))
     relinker = build / "core/relinker" / ("relinker.exe" if platform == "windows" else "relinker")
     log_path = work / "relink.log"
@@ -1142,14 +1153,17 @@ def prepare(title_id, found, entry, platform, build, work):
             log.seek(log_offset)
             round_log = log.read().decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
         needed = needed_module_dirs(round_log, remaining)
-        if not needed:
+        if not needed and not defer_libraries:
             break
         for directory in needed:
             remaining.pop(directory)
             discovered.append(directory)
+        if defer_libraries and (not needed or not remaining):
+            stage_libraries()
+            defer_libraries = False
         flags = [argument for directory in discovered for argument in ("--module-dir", directory)]
         with log_path.open("a", encoding="utf-8") as log:
-            log.write(f"Relinking with {' '.join(flags)}\n")
+            log.write(f"Relinking with {' '.join(flags) or 'staged libraries'}\n")
             log.flush()
             log_offset = os.fstat(log.fileno()).st_size
             second_command = [
@@ -1164,9 +1178,9 @@ def prepare(title_id, found, entry, platform, build, work):
     for paths in remaining.values():
         unstage(paths, source, kept)
     link_tree(package, work / "app0", {"sce_module"})
-    libs = work / "libs"
-    libs.mkdir()
-    for library in sorted((build / "core/libs/libs").glob("*.prx")) + native_auxiliary_runtimes(platform, build):
+    if platform != "linux":
+        stage_libraries()
+    for library in native_auxiliary_runtimes(platform, build):
         link_file(library, libs / library.name)
     if platform == "windows":
         runtime = windows_runtime(build)
