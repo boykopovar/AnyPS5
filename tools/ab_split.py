@@ -1,8 +1,10 @@
 import argparse
 import codecs
+import errno
 import io
 import json
 import math
+import os
 import re
 import sys
 from pathlib import Path
@@ -330,7 +332,20 @@ def main(arguments=None):
             result = split(source, options.program, options.classes)
         except ValueError as error:
             raise ValueError(f"{error} (input: {options.log})") from error
-    sys.stdout.write(json.dumps(result, indent=1) + "\n" if options.json else text_report(result))
+    output = json.dumps(result, indent=1) + "\n" if options.json else text_report(result)
+    try:
+        sys.stdout.write(output)
+        sys.stdout.flush()
+    except OSError as error:
+        if not (isinstance(error, BrokenPipeError) or (sys.platform == "win32" and error.errno == errno.EINVAL)):
+            raise
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        try:
+            os.dup2(devnull, sys.stdout.fileno())
+        except (AttributeError, OSError, ValueError):
+            pass
+        finally:
+            os.close(devnull)
     return 0
 
 

@@ -150,6 +150,16 @@ class Tests(unittest.TestCase):
         self.assertEqual((code, out), (2, ""))
         self.assertIn("smaller than the SELF header area", err)
 
+    def test_format_errors_name_the_input(self):
+        source = self.root / "bad.self"
+        source.write_bytes(bytes(0x500))
+        result = self.run_tool(source)
+        self.assertEqual(result.returncode, 2)
+        self.assertEqual(result.stdout, "")
+        self.assertIn("not a SELF container", result.stderr)
+        self.assertIn(str(source), result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+
     def test_missing_input_is_reported_as_usage_error(self):
         code, out, err = self.run_main(self.root / "absent.self")
         self.assertEqual((code, out), (2, ""))

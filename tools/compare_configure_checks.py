@@ -1,5 +1,7 @@
 import argparse
+import errno
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -26,7 +28,20 @@ def main(argv=None):
     removed = [{"name": name, **record(before[name])} for name in sorted(before.keys() - after.keys())]
     changed = [{"name": name, "before": record(before[name]), "after": record(after[name])}
                for name in sorted(before.keys() & after.keys()) if before[name] != after[name]]
-    print(json.dumps({"added": added, "removed": removed, "changed": changed}, ensure_ascii=False, indent=2))
+    output = json.dumps({"added": added, "removed": removed, "changed": changed}, ensure_ascii=False, indent=2)
+    try:
+        print(output)
+        sys.stdout.flush()
+    except OSError as error:
+        if not (isinstance(error, BrokenPipeError) or (sys.platform == "win32" and error.errno == errno.EINVAL)):
+            raise
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        try:
+            os.dup2(devnull, sys.stdout.fileno())
+        except (AttributeError, OSError, ValueError):
+            pass
+        finally:
+            os.close(devnull)
     return int(bool(added or removed or changed))
 
 
