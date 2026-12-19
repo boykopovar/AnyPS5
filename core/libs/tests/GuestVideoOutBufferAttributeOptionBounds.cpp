@@ -55,7 +55,7 @@ static bool ThrowsRegisterBuffers2(int handle, int setIndex, int bufferIndexStar
     return false;
 }
 
-int main() {
+static int GuestMain(int, char**) {
     VideoOutTestEnvironment environment;
 
     Require(ThrowsAddOption(nullptr, 0));
@@ -143,3 +143,5 @@ int main() {
     LibcRunShutdown_nid_postfix();
     return 0;
 }
+
+int main(int argc, char** argv) { return RunAsGuest(argc, argv, GuestMain); }
