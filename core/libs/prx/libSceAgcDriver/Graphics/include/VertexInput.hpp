@@ -123,7 +123,10 @@ inline bool VertexFetchUsesZeroBuffer(const ShaderRecompiler::VertexAttribute& a
 
 inline bool VertexFetchNeedsResolvedIndex(const ShaderRecompiler::VertexAttribute& attribute) {
     const auto stride = (attribute.resource.fields[1] >> 16u) & 0x3fffu;
-    return !NullVertexDescriptor(attribute) && stride != 0 && attribute.resource.fields[2] == 0 && VertexBufferOutOfBoundsSelect(attribute) == 1u;
+    if (NullVertexDescriptor(attribute) || stride == 0) return false;
+    const auto select = VertexBufferOutOfBoundsSelect(attribute);
+    if (select == 1u) return attribute.resource.fields[2] == 0;
+    return select >= 2u && !VertexFetchOutOfRange(attribute);
 }
 
 inline VertexFormat ZeroVertexFormat(const ShaderRecompiler::VertexAttribute& attribute) {
@@ -358,8 +361,8 @@ inline std::size_t VertexBufferReadSize(const ShaderRecompiler::VertexAttribute&
     const auto index = attribute.fetchIndex == 0 ? maxIndex : firstInstance + instances - 1u;
     const auto bytes = DecodeVertexFormat(attribute).bytes;
     const auto select = VertexBufferOutOfBoundsSelect(attribute);
-    const auto recordsUnchecked = stride == 0 ? select != 1u : select <= 1u;
-    if (!recordsUnchecked && index >= records) {
+    const auto indexChecked = stride == 0 && select == 1u;
+    if (indexChecked && index >= records) {
         Require(false, "vertex fetch exceeds descriptor record count: OOB_SELECT " + std::to_string(select) + ", stride " + std::to_string(stride) + ", NUM_RECORDS " + std::to_string(records) + (attribute.fetchIndex == 0 ? ", vertex index " : ", instance index ") + std::to_string(index));
     }
     const auto required = static_cast<std::uint64_t>(stride) * index + bytes;
