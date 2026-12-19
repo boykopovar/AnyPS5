@@ -68,17 +68,6 @@ template<typename TAction> bool ThrowsInvalidArgument(TAction action) {
     return false;
 }
 
-template<typename TAction> bool ThrowsLengthError(TAction action) {
-    try {
-        action();
-    } catch (const std::length_error&) {
-        return true;
-    } catch (...) {
-        return false;
-    }
-    return false;
-}
-
 void TestEmpty() {
     ProxyServerVector none{nullptr, 0, 0};
     const String direct = ToString(&none);
@@ -195,6 +184,17 @@ void TestWidth() {
     };
     text = Convert(mixed);
     Require(Text(text) == std::u16string(u"PROXY n:1; SOCKS ab:2; PROXY ") + char16_t(0xE9) + u":3; DIRECT" && !Is8Bit(text));
+}
+
+template<typename TAction> bool ThrowsLengthError(TAction action) {
+    try {
+        action();
+    } catch (const std::length_error&) {
+        return true;
+    } catch (...) {
+        return false;
+    }
+    return false;
 }
 
 void TestInvalid() {
