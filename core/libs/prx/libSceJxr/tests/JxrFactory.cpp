@@ -126,6 +126,25 @@ void Factory() {
     Require(PKFree_nid_postfix(&stream) == 0 && !stream, "stream release fails");
 
     Require(factory->release(&factory) == 0 && !factory, "factory release fails");
+
+    const int blocksBeforeDirectRelease = liveBlocks;
+    void* directFactory = nullptr;
+    Require(PKCreateFactory_nid_postfix(&directFactory, 0x0101) == 0 && directFactory, "direct factory creation fails");
+    Require(liveBlocks == blocksBeforeDirectRelease + 1, "direct factory is not one guest block");
+    Require(reinterpret_cast<void*>(static_cast<Jxr::Factory*>(directFactory)->release) ==
+                reinterpret_cast<void*>(Exported("PKCreateFactory_Release_nid_postfix",
+                                                 &PKCreateFactory_Release_nid_postfix)),
+            "factory release slot mismatch");
+    Require(PKCreateFactory_Release_nid_postfix(&directFactory) == 0 && !directFactory, "direct factory release fails");
+    Require(liveBlocks == blocksBeforeDirectRelease, "direct factory release leaks");
+    Require(PKCreateFactory_Release_nid_postfix(&directFactory) == 0 && !directFactory, "repeat factory release fails");
+    Require(liveBlocks == blocksBeforeDirectRelease, "repeat factory release alters block count");
+    Require(PKCreateFactory_Release_nid_postfix(nullptr) == 0, "null PKCreateFactory_Release failed");
+    errno = 71;
+    RequireInvalidArgument([] { PKCreateFactory_Release_nid_postfix(reinterpret_cast<void**>(0x10)); },
+                           "unmapped PKCreateFactory_Release pointer is accepted");
+    Require(errno == 71, "PKCreateFactory_Release unmapped pointer changed errno");
+
     Require(PKFree_nid_postfix(nullptr) == 0, "null PKFree failed");
     errno = 71;
     RequireInvalidArgument([] { PKFree_nid_postfix(reinterpret_cast<void**>(0x10)); }, "unmapped PKFree pointer is accepted");
