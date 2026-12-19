@@ -143,6 +143,8 @@ public:
     // resize, device replacement, CPU fill fallback and APS5_DRAIN_ALL; the packet-loop drains use the
     // three-step form below so the GPU wait happens without the mutex.
     void WaitIdle();
+    enum class CpuStoreSettle { None, Writers, Drain };
+    CpuStoreSettle SettleForCpuStore(std::uint64_t address, std::size_t bytes);
     void PrepareForReplacement();
     void DropGraphicsPipelines();
     void startJournalReplay();
