@@ -1,5 +1,6 @@
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
 #include "prx/libSceJsc/include/Api.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 
 #include <cstdint>
 #include <cstdio>
@@ -65,6 +66,15 @@ static void Expect(const GuestJSString* string, std::u16string_view expected) {
     Require(JSStringGetLength_nid_postfix(string) == expected.size());
     const auto* characters = JSStringGetCharactersPtr_nid_postfix(string);
     for (std::size_t i = 0; i < expected.size(); ++i) Require(characters[i] == expected[i]);
+}
+
+static StringImpl g_mutatedImpl{};
+static bool g_mutateImpl = false;
+
+static void MutatingReadHook(std::uintptr_t address, std::size_t) {
+    if (!g_mutateImpl || address != reinterpret_cast<std::uintptr_t>(g_mutatedImpl.data)) return;
+    g_mutateImpl = false;
+    g_mutatedImpl.data = reinterpret_cast<const void*>(std::uintptr_t{0x10});
 }
 
 int main() {
@@ -167,6 +177,20 @@ int main() {
             charactersThrew = true;
         }
         Require(charactersThrew);
+    }
+    {
+        g_mutatedImpl = StringImpl{};
+        g_mutatedImpl.refCount = 4;
+        g_mutatedImpl.length = 3;
+        g_mutatedImpl.data = "abc";
+        g_mutatedImpl.hashAndFlags = 4;
+        String mutableString{&g_mutatedImpl};
+        g_mutateImpl = true;
+        GuestArena::GuestArenaSetHostReadHook_nid_no_patch(&MutatingReadHook);
+        auto result = _ZN14OpaqueJSString9tryCreateERKN3WTF6StringE(&mutableString);
+        GuestArena::GuestArenaSetHostReadHook_nid_no_patch(nullptr);
+        g_mutateImpl = false;
+        Expect(result.ptr, u"abc");
     }
     return 0;
 }

@@ -32,9 +32,11 @@
 
 #include <cerrno>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <memory>
 #include <stdexcept>
+#include <vector>
 
 namespace {
 
@@ -73,19 +75,29 @@ bool WriteEmpty(String* string) {
 
 OpaqueJSStringPtr Create(StringImpl* impl) {
     if (!impl) return OpaqueJSStringPtr(nullptr);
-    if (!GuestJSStringValidLength<char16_t>(impl->length))
+    StringImpl state{};
+    {
+        const ErrnoGuard savedErrno;
+        if (!Readable(impl, sizeof(state)) || !GuestCopyIn_nid_no_patch(&state, impl, sizeof(state)))
+            throw std::invalid_argument("OpaqueJSString::tryCreate: unreadable WTF::String implementation");
+    }
+    if (!GuestJSStringValidLength<char16_t>(state.length))
         throw std::length_error("OpaqueJSString::tryCreate: length above the string limit");
-    if (impl->length && !impl->data) throw std::invalid_argument("null WTF::String storage");
-    const std::size_t unit = (impl->hashAndFlags & 4) ? sizeof(std::uint8_t) : sizeof(std::uint16_t);
-    if (impl->length && !Readable(impl->data, static_cast<std::size_t>(impl->length) * unit))
-        throw std::invalid_argument("OpaqueJSString::tryCreate: unreadable WTF::String characters");
+    if (state.length && !state.data) throw std::invalid_argument("null WTF::String storage");
+    const bool is8Bit = (state.hashAndFlags & 4) != 0;
+    const std::size_t bytes = static_cast<std::size_t>(state.length) * (is8Bit ? sizeof(std::uint8_t) : sizeof(std::uint16_t));
+    std::vector<std::uint8_t> characters(bytes);
+    if (bytes != 0) {
+        const ErrnoGuard savedErrno;
+        if (!Readable(state.data, bytes) || !GuestCopyIn_nid_no_patch(characters.data(), state.data, bytes))
+            throw std::invalid_argument("OpaqueJSString::tryCreate: unreadable WTF::String characters");
+    }
     auto result = std::make_unique<GuestJSString>();
-    if (impl->hashAndFlags & 4) {
-        const auto* characters = static_cast<const std::uint8_t*>(impl->data);
-        result->characters.assign(characters, characters + impl->length);
+    if (is8Bit) {
+        result->characters.assign(characters.begin(), characters.end());
     } else {
-        const auto* characters = static_cast<const std::uint16_t*>(impl->data);
-        result->characters.assign(characters, characters + impl->length);
+        result->characters.resize(state.length);
+        if (bytes != 0) std::memcpy(result->characters.data(), characters.data(), bytes);
     }
     result->characters.push_back(0);
     return OpaqueJSStringPtr(result.release());
