@@ -832,7 +832,8 @@ int APS5_VABI sceKernelGetKqueueFromEqueue(KernelEqueue eq, int* kq) {
     const int savedErrno = errno;
     const bool written = GuestCopyOut_nid_no_patch(kq, &descriptor, sizeof(descriptor));
     errno = savedErrno;
-    return written ? 0 : SCE_KERNEL_ERROR_EINVAL;
+    if (!written) GuestFault_nid_no_patch(__func__);
+    return 0;
 }
 
 int APS5_VABI sceKernelGetMemoryPstate(void) {

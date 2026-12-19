@@ -13,6 +13,7 @@
 #include FT_STROKER_H
 #include FT_GLYPH_H
 #include <freetype/ftgxval.h>
+#include <freetype/ftotval.h>
 #include FT_MODULE_H
 #include FT_RENDER_H
 #include FT_TRUETYPE_TABLES_H
@@ -51,6 +52,7 @@ extern "C" {
 
 #if ANYPS5_FREETYPE_BUNDLED
 extern const FT_Module_Class gxv_module_class;
+extern const FT_Module_Class otv_module_class;
 #endif
 int (APS5_VABI *FreeTypeOtValidatorSetjmpTarget)(std::uint64_t*) = nullptr;
 [[gnu::returns_twice]] int APS5_VABI FreeTypeOtValidatorSetjmp(std::uint64_t* buffer);
@@ -148,6 +150,10 @@ struct ForwardedExports {
     decltype(&FT_Render_Glyph_nid_postfix) renderGlyph;
     decltype(&FT_ClassicKern_Validate_nid_postfix) validateClassicKern;
     decltype(&FT_ClassicKern_Free_nid_postfix) freeClassicKern;
+    decltype(&FT_TrueTypeGX_Validate_nid_postfix) validateTrueTypeGx;
+    decltype(&FT_TrueTypeGX_Free_nid_postfix) freeTrueTypeGx;
+    decltype(&FT_OpenType_Validate_nid_postfix) validateOpenType;
+    decltype(&FT_OpenType_Free_nid_postfix) freeOpenType;
 };
 
 ForwardedExports forwarded;
@@ -490,6 +496,139 @@ void ClassicKern() {
     check(kernBytes, 0, &kern);
     check(invalidBytes, -1, nullptr);
     Require(forwarded.finish(library) == 0 && FT_Done_FreeType(native) == 0, "release classic kern libraries");
+}
+
+void TrueTypeGxValidation() {
+    const std::map<std::string, std::vector<unsigned char>> layout{
+        {"feat", FontFixture::Words({1, 0, 0, 0, 0, 0})}, {"prop", FontFixture::Words({1, 0, 0, 0})}, {"trak", FontFixture::Words({1, 0, 0, 0, 0, 0})}};
+    auto malformed = layout;
+    malformed["trak"] = FontFixture::Words({1, 0, 1, 0, 0, 0});
+    const std::array<std::pair<std::size_t, const char*>, 3> indexes{{{FT_VALIDATE_feat_INDEX, "feat"}, {FT_VALIDATE_trak_INDEX, "trak"}, {FT_VALIDATE_prop_INDEX, "prop"}}};
+    FreeType::GuestLibrary* library = nullptr;
+    FT_Library native = nullptr;
+    Require(forwarded.init(&library) == 0 && library && FT_Init_FreeType(&native) == 0, "initialize TrueTypeGX validation libraries");
+#if ANYPS5_FREETYPE_BUNDLED
+    if (FT_Get_Module(native, "gxvalid") == nullptr) Require(FT_Add_Module(native, &gxv_module_class) == 0, "add the gxvalid module to the TrueTypeGX oracle library");
+#endif
+    const bool hasGx = FT_Get_Module(native, "gxvalid") != nullptr;
+    const auto unset = reinterpret_cast<const unsigned char*>(1);
+    const auto check = [&](const std::map<std::string, std::vector<unsigned char>>& tables, int expectedError) {
+        const std::vector<unsigned char> bytes = FontFixture::BuildFont(3, tables);
+        FreeType::GuestFaceRec* face = nullptr;
+        FT_Face oracle = nullptr;
+        Require(forwarded.newMemoryFace(library, bytes.data(), static_cast<std::int64_t>(bytes.size()), 0, &face) == 0 && face, "open TrueTypeGX guest face");
+        Require(FT_New_Memory_Face(native, bytes.data(), static_cast<FT_Long>(bytes.size()), 0, &oracle) == 0 && oracle, "open TrueTypeGX oracle face");
+        Require(forwarded.validateTrueTypeGx(face, FT_VALIDATE_GX, nullptr, FT_VALIDATE_GX_LENGTH) == FT_TrueTypeGX_Validate(oracle, FT_VALIDATE_GX, nullptr, FT_VALIDATE_GX_LENGTH),
+                "a TrueTypeGX validation without a table array was not rejected like the host");
+        for (const std::uint32_t flags : {static_cast<std::uint32_t>(FT_VALIDATE_GX), static_cast<std::uint32_t>(FT_VALIDATE_trak), 0u}) {
+            for (const std::uint32_t length : {0u, 8u, static_cast<std::uint32_t>(FT_VALIDATE_GX_LENGTH), static_cast<std::uint32_t>(FT_VALIDATE_GX_LENGTH + 2)}) {
+                std::array<const unsigned char*, FT_VALIDATE_GX_LENGTH + 3> actual{};
+                std::array<FT_Bytes, FT_VALIDATE_GX_LENGTH + 3> expected{};
+                actual.fill(unset);
+                expected.fill(unset);
+                const int result = forwarded.validateTrueTypeGx(face, flags, actual.data(), length);
+                Require(result == FT_TrueTypeGX_Validate(oracle, flags, expected.data(), length), "TrueTypeGX validation disagrees with the host");
+                const int expectedResult = !hasGx ? FT_Err_Unimplemented_Feature : (flags & FT_VALIDATE_trak) && length > FT_VALIDATE_trak_INDEX ? expectedError : 0;
+                Require(expectedResult < 0 ? result != 0 : result == expectedResult, "TrueTypeGX validation returned an unexpected error");
+                for (std::size_t index = 0; index < actual.size(); ++index) {
+                    Require((actual[index] == unset) == (expected[index] == unset) && (actual[index] == nullptr) == (expected[index] == nullptr),
+                            "TrueTypeGX table slot disagrees with the host");
+                    Require((actual[index] == unset) == (!hasGx || index >= length), "TrueTypeGX validation wrote the wrong table slots");
+                    if (actual[index] == unset || actual[index] == nullptr) continue;
+                    const auto found = std::find_if(indexes.begin(), indexes.end(), [&](const auto& entry) { return entry.first == index; });
+                    Require(result == 0 && found != indexes.end(), "TrueTypeGX validation returned an unexpected table");
+                    const auto& table = tables.at(found->second);
+                    Require(std::memcmp(actual[index], table.data(), table.size()) == 0 && std::memcmp(actual[index], expected[index], table.size()) == 0,
+                            "TrueTypeGX table differs from the fixture or the host");
+                    forwarded.freeTrueTypeGx(face, actual[index]);
+                    FT_TrueTypeGX_Free(oracle, expected[index]);
+                }
+            }
+        }
+        if (hasGx) {
+            bool faulted = false;
+            try {
+                forwarded.validateTrueTypeGx(face, FT_VALIDATE_GX, reinterpret_cast<const std::uint8_t**>(1), 2);
+            } catch (const std::exception& error) {
+                faulted = IsGuestFault(error);
+            }
+            Require(faulted, "TrueTypeGX validation did not fault on an inaccessible table array");
+        }
+        Require(forwarded.doneFace(face) == 0 && FT_Done_Face(oracle) == 0, "close TrueTypeGX faces");
+    };
+    check({}, 0);
+    check(layout, 0);
+    check(malformed, -1);
+    Require(forwarded.finish(library) == 0 && FT_Done_FreeType(native) == 0, "release TrueTypeGX validation libraries");
+}
+
+void OpenTypeValidation() {
+    const auto script = FontFixture::Words({1, 0, 10, 12, 14, 0, 0, 0});
+    const std::map<std::string, std::vector<unsigned char>> layout{{"BASE", FontFixture::Words({1, 0, 0, 0})}, {"GDEF", FontFixture::Words({1, 0, 0, 0, 0, 0})},
+                                                                   {"GPOS", script}, {"GSUB", script}, {"JSTF", FontFixture::Words({1, 0, 0})}};
+    auto malformed = layout;
+    malformed["GSUB"] = FontFixture::Words({2, 0, 10, 12, 14, 0, 0, 0});
+    const std::array<const char*, 5> tags{"BASE", "GDEF", "GPOS", "GSUB", "JSTF"};
+    FreeType::GuestLibrary* library = nullptr;
+    FT_Library native = nullptr;
+    Require(forwarded.init(&library) == 0 && library && FT_Init_FreeType(&native) == 0, "initialize OpenType validation libraries");
+#if ANYPS5_FREETYPE_BUNDLED
+    if (FT_Get_Module(native, "otvalid") == nullptr) Require(FT_Add_Module(native, &otv_module_class) == 0, "add the otvalid module to the OpenType oracle library");
+#endif
+    const bool hasOt = FT_Get_Module(native, "otvalid") != nullptr;
+    const auto unset = reinterpret_cast<const unsigned char*>(1);
+    const auto check = [&](const std::map<std::string, std::vector<unsigned char>>& tables, int expectedError) {
+        const std::vector<unsigned char> bytes = FontFixture::BuildFont(3, tables);
+        FreeType::GuestFaceRec* face = nullptr;
+        FT_Face oracle = nullptr;
+        Require(forwarded.newMemoryFace(library, bytes.data(), static_cast<std::int64_t>(bytes.size()), 0, &face) == 0 && face, "open OpenType guest face");
+        Require(FT_New_Memory_Face(native, bytes.data(), static_cast<FT_Long>(bytes.size()), 0, &oracle) == 0 && oracle, "open OpenType oracle face");
+        for (const std::uint32_t flags : {static_cast<std::uint32_t>(FT_VALIDATE_OT), static_cast<std::uint32_t>(FT_VALIDATE_GSUB | FT_VALIDATE_JSTF), 0u}) {
+            for (std::size_t missing = 0; missing <= tags.size(); ++missing) {
+                std::array<const unsigned char*, 5> actual{};
+                std::array<FT_Bytes, 5> expected{};
+                actual.fill(unset);
+                expected.fill(unset);
+                const auto slot = [&](auto& outputs, std::size_t index) { return index == missing ? nullptr : &outputs[index]; };
+                const int result = forwarded.validateOpenType(face, flags, slot(actual, 0), slot(actual, 1), slot(actual, 2), slot(actual, 3), slot(actual, 4));
+                Require(result == FT_OpenType_Validate(oracle, flags, slot(expected, 0), slot(expected, 1), slot(expected, 2), slot(expected, 3), slot(expected, 4)),
+                        "OpenType validation disagrees with the host");
+                const int expectedResult = missing < tags.size() ? FT_Err_Invalid_Argument
+                                           : !hasOt                ? FT_Err_Unimplemented_Feature
+                                           : (flags & FT_VALIDATE_GSUB) ? expectedError
+                                                                        : 0;
+                Require(expectedResult < 0 ? result != 0 : result == expectedResult, "OpenType validation returned an unexpected error");
+                for (std::size_t index = 0; index < tags.size(); ++index) {
+                    Require((actual[index] == unset) == (expected[index] == unset) && (actual[index] == nullptr) == (expected[index] == nullptr),
+                            "OpenType table output disagrees with the host");
+                    Require((actual[index] == unset) == (result != 0), "OpenType validation wrote the wrong outputs");
+                    const bool loaded = result == 0 && (flags & (FT_VALIDATE_BASE << index)) && tables.count(tags[index]) != 0;
+                    Require((actual[index] != nullptr && actual[index] != unset) == loaded, "OpenType validation returned an unexpected table");
+                    if (!loaded) continue;
+                    const auto& table = tables.at(tags[index]);
+                    Require(std::memcmp(actual[index], table.data(), table.size()) == 0 && std::memcmp(actual[index], expected[index], table.size()) == 0,
+                            "OpenType table differs from the fixture or the host");
+                    forwarded.freeOpenType(face, actual[index]);
+                    FT_OpenType_Free(oracle, expected[index]);
+                }
+            }
+        }
+        if (hasOt) {
+            std::array<const unsigned char*, 4> outputs{};
+            bool faulted = false;
+            try {
+                forwarded.validateOpenType(face, FT_VALIDATE_BASE, &outputs[0], &outputs[1], &outputs[2], &outputs[3], reinterpret_cast<const std::uint8_t**>(1));
+            } catch (const std::exception& error) {
+                faulted = IsGuestFault(error);
+            }
+            Require(faulted, "OpenType validation did not fault on an inaccessible output");
+        }
+        Require(forwarded.doneFace(face) == 0 && FT_Done_Face(oracle) == 0, "close OpenType faces");
+    };
+    check({}, 0);
+    check(layout, 0);
+    check(malformed, -1);
+    Require(forwarded.finish(library) == 0 && FT_Done_FreeType(native) == 0, "release OpenType validation libraries");
 }
 
 void Synthesis() {
@@ -1184,6 +1323,22 @@ int main(int argc, char** argv) {
     Require(forwarded.validateClassicKern(nullptr, 0, nullptr) == FT_ClassicKern_Validate(nullptr, 0, nullptr), "a classic kern validation of a missing face was not rejected like the host");
     forwarded.freeClassicKern(nullptr, nullptr);
 #ifdef _WIN32
+    Resolve(forwarded.validateTrueTypeGx, library, patched, "4+SScYDT5Pg", "FT_TrueTypeGX_ValidateForward_nid_no_patch");
+    Resolve(forwarded.freeTrueTypeGx, library, patched, "4xG87W9dTSg", "FT_TrueTypeGX_FreeForward_nid_no_patch");
+    Resolve(forwarded.validateOpenType, library, patched, "g8eLxL9VAhU", "FT_OpenType_ValidateForward_nid_no_patch");
+    Resolve(forwarded.freeOpenType, library, patched, "C-PpdS5zris", "FT_OpenType_FreeForward_nid_no_patch");
+#else
+    Resolve(forwarded.validateTrueTypeGx, library, patched, "4+SScYDT5Pg", "FT_TrueTypeGX_Validate_nid_postfix");
+    Resolve(forwarded.freeTrueTypeGx, library, patched, "4xG87W9dTSg", "FT_TrueTypeGX_Free_nid_postfix");
+    Resolve(forwarded.validateOpenType, library, patched, "g8eLxL9VAhU", "FT_OpenType_Validate_nid_postfix");
+    Resolve(forwarded.freeOpenType, library, patched, "C-PpdS5zris", "FT_OpenType_Free_nid_postfix");
+#endif
+    Require(forwarded.validateTrueTypeGx(nullptr, 0, nullptr, 0) == FT_TrueTypeGX_Validate(nullptr, 0, nullptr, 0), "a TrueTypeGX validation of a missing face was not rejected like the host");
+    forwarded.freeTrueTypeGx(nullptr, nullptr);
+    Require(forwarded.validateOpenType(nullptr, 0, nullptr, nullptr, nullptr, nullptr, nullptr) == FT_OpenType_Validate(nullptr, 0, nullptr, nullptr, nullptr, nullptr, nullptr),
+            "an OpenType validation of a missing face was not rejected like the host");
+    forwarded.freeOpenType(nullptr, nullptr);
+#ifdef _WIN32
     void* guestLibc = GetModuleHandleA("libc.prx");
 #else
     void* guestLibc = library;
@@ -1221,6 +1376,8 @@ int main(int argc, char** argv) {
         Reallocations();
         Glyphs();
         ClassicKern();
+        TrueTypeGxValidation();
+        OpenTypeValidation();
         Synthesis();
         Emboldening();
     }

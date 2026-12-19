@@ -438,7 +438,7 @@ std::int64_t APS5_VABI StringbufXsputn(void* self, const char* source, std::int6
 
 extern "C" {
 
-constinit const GuestLocale::StringbufVtable _ZTVNSt3__115basic_stringbufIcNS_11char_traitsIcEENS_9allocatorIcEEEE_nid_postfix {
+extern constinit const GuestLocale::StringbufVtable _ZTVNSt3__115basic_stringbufIcNS_11char_traitsIcEENS_9allocatorIcEEEE_nid_postfix {
     0,
     &StringbufTypeInfo,
     {
