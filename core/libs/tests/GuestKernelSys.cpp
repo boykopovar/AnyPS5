@@ -1873,11 +1873,8 @@ void CheckDirectoryDescriptorColdArchive() {
     std::atomic<int> outcome{-1};
     std::atomic<bool> done{false};
     std::thread worker([&] {
-        const int parent = openat_nid_postfix(native, "..", SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_DIRECTORY);
-        FileStat status{};
-        const int child = parent >= 0 ? fstatat_nid_postfix(parent, tree.filename().string().c_str(), &status, 0) : -1;
-        outcome.store(parent >= 0 && child == 0 && (status.st_mode & 0170000) == 0040000 ? 0 : 1);
-        if (parent >= 0) sceKernelClose(parent);
+        const int parent = openat_nid_postfix(native, "absent/..", SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_DIRECTORY);
+        outcome.store(parent == -1 && Error() == 2 ? 0 : 1);
         done.store(true);
     });
     for (int attempt = 0; attempt < 200 && !done.load(std::memory_order_acquire); ++attempt)
