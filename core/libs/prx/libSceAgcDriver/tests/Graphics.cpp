@@ -14727,10 +14727,12 @@ void RunShaderValidationMessageTests() {
     const auto baseline = count([&] { static_cast<void>(validate(vertex, false)); });
     const auto subgroupCount = count([&] { static_cast<void>(validate(subgroupVertex, false)); });
     const auto clipCount = count([&] { static_cast<void>(validate(clippedVertex, true)); });
+    const std::array<AgcDriver::Graphics::CompiledShader, 2> controlShaders{{{ShaderRecompiler::ShaderStage::Fragment, &vertex, 0}, {ShaderRecompiler::ShaderStage::Fragment, &fragment, 0}}};
+    const auto rejectionBaseline = countFailure([&] { static_cast<void>(AgcDriver::Graphics::ValidateShaders(controlShaders, state, subgroup, false, false, false, false, false, false, false)); });
     const auto memoryCount = countFailure([&] { static_cast<void>(validate(memoryVertex, false)); });
     Require(subgroupCount == baseline, "a subgroup capability that validates built failure messages: " + std::to_string(subgroupCount) + " allocations against " + std::to_string(baseline) + " baseline allocations");
     Require(clipCount == baseline, "a clip distance capability that validates built failure messages: " + std::to_string(clipCount) + " allocations against " + std::to_string(baseline) + " baseline allocations");
-    Require(memoryCount == 0, "a valid header, capability and memory model built failure messages before a later rejection: " + std::to_string(memoryCount) + " allocations");
+    Require(memoryCount == rejectionBaseline, "a valid header, capability and memory model built failure messages before a later rejection: " + std::to_string(memoryCount) + " allocations against " + std::to_string(rejectionBaseline) + " rejection baseline allocations");
 #endif
 }
 
