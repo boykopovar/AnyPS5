@@ -86,10 +86,13 @@ OpaqueJSStringPtr Create(StringImpl* impl) {
     if (state.length && !state.data) throw std::invalid_argument("null WTF::String storage");
     const bool is8Bit = (state.hashAndFlags & 4) != 0;
     const std::size_t bytes = static_cast<std::size_t>(state.length) * (is8Bit ? sizeof(std::uint8_t) : sizeof(std::uint16_t));
-    std::vector<std::uint8_t> characters(bytes);
+    std::vector<std::uint8_t> characters;
     if (bytes != 0) {
         const ErrnoGuard savedErrno;
-        if (!Readable(state.data, bytes) || !GuestCopyIn_nid_no_patch(characters.data(), state.data, bytes))
+        if (!Readable(state.data, bytes))
+            throw std::invalid_argument("OpaqueJSString::tryCreate: unreadable WTF::String characters");
+        characters.resize(bytes);
+        if (!GuestCopyIn_nid_no_patch(characters.data(), state.data, bytes))
             throw std::invalid_argument("OpaqueJSString::tryCreate: unreadable WTF::String characters");
     }
     auto result = std::make_unique<GuestJSString>();
@@ -119,6 +122,21 @@ OpaqueJSStringPtr APS5_VABI _ZN14OpaqueJSString9tryCreateEON3WTF6StringE(String*
     StringImpl* impl = nullptr;
     if (!ReadImpl(string, impl)) throw std::invalid_argument("OpaqueJSString::tryCreate: unreadable WTF::String");
     auto result = Create(impl);
+    if (impl) {
+        StringImpl state{};
+        {
+            const ErrnoGuard savedErrno;
+            if (!Readable(impl, sizeof(state)) || !GuestCopyIn_nid_no_patch(&state, impl, sizeof(state)))
+                throw std::invalid_argument("OpaqueJSString::tryCreate: unreadable WTF::String implementation");
+        }
+        if (state.refCount != 2) {
+            const int savedErrno = errno;
+            const GuestArena::HostWrite write(impl, sizeof(state));
+            const bool writable = write.Open() && GuestWritable_nid_no_patch(impl, sizeof(state));
+            errno = savedErrno;
+            if (!writable) throw std::invalid_argument("OpaqueJSString::tryCreate: unwritable WTF::String implementation");
+        }
+    }
     if (!WriteEmpty(string)) throw std::invalid_argument("OpaqueJSString::tryCreate: unwritable WTF::String");
     NKWebKit::WtfAbi::Release(impl);
     return result;

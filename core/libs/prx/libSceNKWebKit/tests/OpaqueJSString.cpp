@@ -59,6 +59,24 @@ static void UnmapPage(unsigned char* page) {
 #endif
 }
 
+static unsigned char* MapReadOnlyBytes(const void* data, std::size_t size) {
+    Require(size <= 4096);
+#ifdef _WIN32
+    auto* page = static_cast<unsigned char*>(VirtualAlloc(nullptr, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    Require(page != nullptr);
+    std::memcpy(page, data, size);
+    DWORD previous = 0;
+    Require(VirtualProtect(page, 4096, PAGE_READONLY, &previous) != 0);
+#else
+    void* mapped = mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+    Require(mapped != MAP_FAILED);
+    auto* page = static_cast<unsigned char*>(mapped);
+    std::memcpy(page, data, size);
+    Require(mprotect(page, 4096, PROT_READ) == 0);
+#endif
+    return page;
+}
+
 static void Expect(const GuestJSString* string, std::u16string_view expected) {
     Require(string);
     Require(!string->nullString);
@@ -191,6 +209,40 @@ int main() {
         GuestArena::GuestArenaSetHostReadHook_nid_no_patch(nullptr);
         g_mutateImpl = false;
         Expect(result.ptr, u"abc");
+    }
+    {
+        StringImpl huge{};
+        huge.refCount = 4;
+        huge.length = 0x7ffffff3;
+        huge.data = reinterpret_cast<const void*>(std::uintptr_t{0x10});
+        huge.hashAndFlags = 0;
+        String hugeString{&huge};
+        bool hugeThrew = false;
+        try {
+            _ZN14OpaqueJSString9tryCreateERKN3WTF6StringE(&hugeString);
+        } catch (const std::invalid_argument&) {
+            hugeThrew = true;
+        }
+        Require(hugeThrew);
+    }
+    {
+        StringImpl readOnlyHeader{};
+        readOnlyHeader.refCount = 4;
+        readOnlyHeader.length = 3;
+        readOnlyHeader.data = "abc";
+        readOnlyHeader.hashAndFlags = 4;
+        unsigned char* page = MapReadOnlyBytes(&readOnlyHeader, sizeof(readOnlyHeader));
+        String readOnlyImpl{reinterpret_cast<StringImpl*>(page)};
+        bool headerThrew = false;
+        try {
+            _ZN14OpaqueJSString9tryCreateEON3WTF6StringE(&readOnlyImpl);
+        } catch (const std::invalid_argument&) {
+            headerThrew = true;
+        }
+        Require(headerThrew);
+        Require(readOnlyImpl.impl == reinterpret_cast<StringImpl*>(page));
+        readOnlyImpl.impl = nullptr;
+        UnmapPage(page);
     }
     return 0;
 }
