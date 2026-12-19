@@ -2284,9 +2284,9 @@ void APS5_VABI SetSceV2Precision_nid_no_patch(GuestLocale::SceV2IosBase* stream,
 }
 
 void APS5_VABI SetSceV2Width_nid_no_patch(GuestLocale::SceV2IosBase* stream, std::uint64_t width) {
-    if (stream == nullptr) throw std::invalid_argument("setw: null stream");
+    if (stream == nullptr) GuestFault_nid_no_patch(__func__);
     auto* field = reinterpret_cast<unsigned char*>(stream) + offsetof(GuestLocale::SceV2IosBase, width);
-    if (!GuestCopyOut_nid_no_patch(field, &width, sizeof(width))) throw std::invalid_argument("setw: unwritable stream width");
+    if (!GuestCopyOut_nid_no_patch(field, &width, sizeof(width))) GuestFault_nid_no_patch(__func__);
 }
 
 }
