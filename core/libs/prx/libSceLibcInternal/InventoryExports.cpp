@@ -39,8 +39,6 @@ void ReleaseStandardStreamInit(int& count) {
 
 extern "C" {
 
-[[noreturn]] void abort_nid_postfix(std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t);
-
 int APS5_VABI libSceLibcInternalInventory_000_nid_no_patch() {
     NotImplemented_nid_no_patch(__func__);
 }

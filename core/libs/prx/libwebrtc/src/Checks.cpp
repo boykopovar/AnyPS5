@@ -53,10 +53,6 @@
 #include <cstring>
 #include <string>
 
-extern "C" {
-[[noreturn]] void abort_nid_postfix(std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t);
-}
-
 namespace {
 
 struct GuestStringView {
