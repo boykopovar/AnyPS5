@@ -11,8 +11,10 @@
 #include FT_MODULE_H
 #include FT_PARAMETER_TAGS_H
 #include <freetype/ftgxval.h>
+#include <freetype/ftotval.h>
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cerrno>
 #include <cstdint>
@@ -22,6 +24,7 @@
 #include <iterator>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <vector>
 
@@ -252,13 +255,19 @@ int APS5_VABI FT_Done_FreeType_nid_postfix(GuestLibrary* library) {
 
 extern const FT_Module_Class gxv_module_class;
 
+#ifndef ANYPS5_FREETYPE_SYSTEM_DEPS
+static void AddValidatorModule(FT_Library library, const char* name, const FT_Module_Class* moduleClass) {
+    static std::mutex registration;
+    std::lock_guard lock(registration);
+    if (FT_Get_Module(library, name) == nullptr) static_cast<void>(FT_Add_Module(library, moduleClass));
+}
+#endif
+
 int APS5_VABI FreeTypeClassicKernValidate_nid_no_patch(GuestFaceRec* face, std::uint32_t validationFlags, const std::uint8_t** ckernTable) {
     const GuestFace* owner = FaceOf(face);
     if (!owner || !ckernTable) return FT_ClassicKern_Validate(owner ? owner->host : nullptr, validationFlags, nullptr);
 #ifndef ANYPS5_FREETYPE_SYSTEM_DEPS
-    if (owner->library && owner->library->host && FT_Get_Module(owner->library->host, "gxvalid") == nullptr) {
-        static_cast<void>(FT_Add_Module(owner->library->host, &gxv_module_class));
-    }
+    if (owner->library && owner->library->host) AddValidatorModule(owner->library->host, "gxvalid", &gxv_module_class);
 #endif
     FT_Bytes table = nullptr;
     const FT_Error error = FT_ClassicKern_Validate(owner->host, validationFlags, &table);
@@ -280,6 +289,60 @@ int APS5_VABI FT_ClassicKern_Validate_nid_postfix(GuestFaceRec* face, std::uint3
 
 void APS5_VABI FT_ClassicKern_Free_nid_postfix(GuestFaceRec* face, const std::uint8_t* table) {
     FreeTypeClassicKernFree_nid_no_patch(face, table);
+}
+
+int APS5_VABI FT_TrueTypeGX_Validate_nid_postfix(GuestFaceRec* face, std::uint32_t validationFlags, const std::uint8_t** tables, std::uint32_t tableLength) {
+    const GuestFace* owner = FaceOf(face);
+#ifndef ANYPS5_FREETYPE_SYSTEM_DEPS
+    if (owner && tables && owner->library && owner->library->host) AddValidatorModule(owner->library->host, "gxvalid", &gxv_module_class);
+#endif
+    std::array<FT_Bytes, FT_VALIDATE_GX_LENGTH> loaded{};
+    const auto unset = reinterpret_cast<FT_Bytes>(&loaded);
+    loaded.fill(unset);
+    const auto count = static_cast<FT_UInt>(std::min<std::uint32_t>(tableLength, FT_VALIDATE_GX_LENGTH));
+    const FT_Error error = FT_TrueTypeGX_Validate(owner ? owner->host : nullptr, validationFlags, tables ? loaded.data() : nullptr, count);
+    if (count == 0 || loaded[0] == unset) return error;
+    static constexpr std::array<FT_Bytes, FT_VALIDATE_GX_LENGTH> cleared{};
+    bool written = CopyGuestOut(tables, loaded.data(), count * sizeof(FT_Bytes));
+    for (std::uint64_t index = count; written && index < tableLength; index += cleared.size()) {
+        written = CopyGuestOut(tables + index, cleared.data(), std::min<std::uint64_t>(cleared.size(), tableLength - index) * sizeof(FT_Bytes));
+    }
+    if (written) return error;
+    for (FT_UInt index = 0; index < count; ++index) FT_TrueTypeGX_Free(owner->host, loaded[index]);
+    GuestFault_nid_no_patch(__func__);
+}
+
+void APS5_VABI FT_TrueTypeGX_Free_nid_postfix(GuestFaceRec* face, const std::uint8_t* table) {
+    const GuestFace* owner = FaceOf(face);
+    FT_TrueTypeGX_Free(owner ? owner->host : nullptr, reinterpret_cast<FT_Bytes>(table));
+}
+
+extern const FT_Module_Class otv_module_class;
+
+int APS5_VABI FT_OpenType_Validate_nid_postfix(GuestFaceRec* face, std::uint32_t validationFlags, const std::uint8_t** baseTable, const std::uint8_t** gdefTable,
+                                              const std::uint8_t** gposTable, const std::uint8_t** gsubTable, const std::uint8_t** jstfTable) {
+    const GuestFace* owner = FaceOf(face);
+    const std::array<const std::uint8_t**, 5> outputs{baseTable, gdefTable, gposTable, gsubTable, jstfTable};
+#ifndef ANYPS5_FREETYPE_SYSTEM_DEPS
+    if (owner && std::find(outputs.begin(), outputs.end(), nullptr) == outputs.end() && owner->library && owner->library->host) {
+        AddValidatorModule(owner->library->host, "otvalid", &otv_module_class);
+    }
+#endif
+    std::array<FT_Bytes, outputs.size()> tables{};
+    const FT_Error error = FT_OpenType_Validate(owner ? owner->host : nullptr, validationFlags, baseTable ? &tables[0] : nullptr, gdefTable ? &tables[1] : nullptr,
+                                                gposTable ? &tables[2] : nullptr, gsubTable ? &tables[3] : nullptr, jstfTable ? &tables[4] : nullptr);
+    if (error != 0) return error;
+    for (std::size_t index = 0; index < outputs.size(); ++index) {
+        if (CopyGuestOut(outputs[index], &tables[index], sizeof(tables[index]))) continue;
+        for (const FT_Bytes table : tables) FT_OpenType_Free(owner->host, table);
+        GuestFault_nid_no_patch(__func__);
+    }
+    return 0;
+}
+
+void APS5_VABI FT_OpenType_Free_nid_postfix(GuestFaceRec* face, const std::uint8_t* table) {
+    const GuestFace* owner = FaceOf(face);
+    FT_OpenType_Free(owner ? owner->host : nullptr, reinterpret_cast<FT_Bytes>(table));
 }
 
 int APS5_VABI FT_Select_Size_nid_postfix(GuestFaceRec* face, std::int32_t strikeIndex) {

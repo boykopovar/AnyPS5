@@ -79,6 +79,16 @@ class Tests(unittest.TestCase):
                 self.assertIn("stale seed", result.stdout)
                 self.assertEqual(seed.read_bytes(), modified)
 
+    def test_nonregular_cache_error_names_the_input(self):
+        cache = self.root / "cache-dir"
+        cache.mkdir()
+        seed = self.root / "seed"
+        result = self.run_tool(cache, seed)
+        self.assertEqual(result.returncode, 2)
+        self.assertEqual(result.stdout, "")
+        self.assertIn(str(cache), result.stderr)
+        self.assertIn("regular file", result.stderr)
+
     def test_missing_cache_is_usage_error(self):
         result = self.run_tool(self.root / "nocache", self.root / "seed")
         self.assertEqual(result.returncode, 2)
