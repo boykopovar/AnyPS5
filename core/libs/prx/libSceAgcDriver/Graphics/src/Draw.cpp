@@ -4412,7 +4412,7 @@ AttachmentMemo& attachmentMemo() {
 }
 
 bool PassAttachmentMemoEnabled() {
-    return !RuntimeSwitches::Set(RuntimeSwitch::NoPassAttachmentMemo) && ShaderResources::EpochProofs();
+    return !RuntimeSwitches::Set(RuntimeSwitch::NoPassAttachmentMemo) && DrawPipelineEnabled();
 }
 
 bool VerifyPassAttachments() {
