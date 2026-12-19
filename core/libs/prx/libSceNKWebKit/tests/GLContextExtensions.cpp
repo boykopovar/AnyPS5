@@ -97,6 +97,15 @@ int main() {
         std::memset(straddlingList, 'a', sizeof(straddlingList) - 1);
         std::memcpy(straddlingList + 4093, " EXT_x ", 7);
         Require(IsSupported(straddlingList, "EXT_x"));
+        Require(!IsSupported("aaa", "aa"));
+        Require(IsSupported("aa", "aa"));
+        Require(IsSupported("aaaa", "aa"));
+        Require(!IsSupported("aaab", "aa"));
+        Require(IsSupported("xaa", "aa"));
+        Require(IsSupported("xaa ", "aa"));
+        Require(!IsSupported("aaa a", "aa"));
+        const std::string strideChunk(4096, 'a');
+        Require(IsSupported(strideChunk.c_str(), "aa"));
         unsigned char* guarded = MapGuardedPage();
         std::memcpy(guarded, "EXT_x ", 6);
         std::memset(guarded + 6, 'a', 4096 - 6);

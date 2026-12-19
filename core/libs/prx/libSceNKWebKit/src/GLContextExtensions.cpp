@@ -36,6 +36,7 @@ bool ListMatchesExtension(const char* list, const std::string& extension, const 
     char first = '\0';
     std::string carried;
     std::size_t offset = 0;
+    std::size_t scanStart = 0;
     bool matched = false;
     for (;;) {
         const auto address = reinterpret_cast<std::uintptr_t>(list) + offset;
@@ -55,17 +56,24 @@ bool ListMatchesExtension(const char* list, const std::string& extension, const 
             if (end) break;
         } else {
             const std::string window = carried + chunk;
+            const std::size_t windowStart = offset - carried.size();
             if (!matched) {
-                for (std::size_t position = window.find(extension); position != std::string::npos;
-                     position = window.find(extension, position + 1)) {
+                std::size_t position = window.find(extension, scanStart > windowStart ? scanStart - windowStart : 0);
+                while (position != std::string::npos) {
                     const std::size_t trailing = position + extensionLength;
                     if (trailing < window.size()) {
-                        if (window[trailing] == ' ') matched = true;
+                        if (window[trailing] == ' ') {
+                            matched = true;
+                            break;
+                        }
+                        scanStart = windowStart + trailing;
                     } else if (end) {
                         matched = true;
+                        break;
                     } else {
                         break;
                     }
+                    position = window.find(extension, scanStart - windowStart);
                 }
             }
             if (end) break;
