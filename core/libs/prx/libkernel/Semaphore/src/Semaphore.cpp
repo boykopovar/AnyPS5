@@ -2,9 +2,7 @@
 #include "prx/libkernel/include/Api.hpp"
 #include "prx/libkernel/Time/include/Time.hpp"
 #include "prx/libc/include/General.hpp"
-#include "prx/libc/include/GuestArena.hpp"
 #include <algorithm>
-#include <cerrno>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -142,6 +140,10 @@ int APS5_VABI sceKernelWaitSema(KernelSema handle, int need, KernelUseconds* tim
  if (sem == nullptr) {
   return SCE_KERNEL_ERROR_ESRCH;
  }
+ KernelUseconds requestedTime = 0;
+ if (time != nullptr && (!GuestCopyIn_nid_no_patch(&requestedTime, time, sizeof(requestedTime)) || !GuestCopyOut_nid_no_patch(time, &requestedTime, sizeof(requestedTime)))) {
+  return SCE_KERNEL_ERROR_EFAULT;
+ }
  if (need <= 0 || need > sem->maxCount) {
   return SCE_KERNEL_ERROR_EINVAL;
  }
@@ -172,30 +174,10 @@ int APS5_VABI sceKernelWaitSema(KernelSema handle, int need, KernelUseconds* tim
   traceSyncWaitEnd(KERNEL_SEMA_OK);
   return KERNEL_SEMA_OK;
  }
- KernelUseconds requestedTime = 0;
- if (time != nullptr && !GuestCopyIn_nid_no_patch(&requestedTime, time, sizeof(requestedTime))) {
-  traceSyncWaitEnd(SCE_KERNEL_ERROR_EFAULT);
-  return SCE_KERNEL_ERROR_EFAULT;
- }
  if (time != nullptr && requestedTime == 0) {
   if (KernelTraceWaitEnabled()) KernelTraceWait_nid_postfix("sema", caller, 0, true);
   traceSyncWaitEnd(SCE_KERNEL_ERROR_ETIMEDOUT);
   return SCE_KERNEL_ERROR_ETIMEDOUT;
- }
- if (time != nullptr) {
-  if (!GuestWritable_nid_no_patch(time, sizeof(*time))) {
-   const int savedErrno = errno;
-   bool writable = false;
-   {
-    const GuestArena::HostWrite guard(time, sizeof(*time));
-    writable = guard.Open() && GuestWritable_nid_no_patch(time, sizeof(*time));
-   }
-   errno = savedErrno;
-   if (!writable) {
-    traceSyncWaitEnd(SCE_KERNEL_ERROR_EFAULT);
-    return SCE_KERNEL_ERROR_EFAULT;
-   }
-  }
  }
  const std::uint64_t generation = sem->cancelGeneration;
  KernelSemaWaiter waiter{need};
