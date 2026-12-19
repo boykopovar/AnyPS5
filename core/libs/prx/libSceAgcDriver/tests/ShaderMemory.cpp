@@ -61,6 +61,7 @@
 #include <stdexcept>
 #include <span>
 #include <atomic>
+#include <barrier>
 #include <functional>
 #include <new>
 #include <chrono>
@@ -5979,6 +5980,178 @@ void verifySharedDecodeMemo() {
         require(after.decodes - before.decodes == 2u && after.decodesShared == before.decodesShared, "shared decode memo: isolated interface flag collided");
     }
 
+}
+
+void verifyColumnDecodeMemo() {
+    using namespace ShaderRecompiler;
+    namespace Abi = ImageTableAbi;
+    constexpr std::uint32_t Count = 64u;
+    const auto makeColumnSnapshot = [](std::uint32_t tableCount, std::uint32_t tableIndex, const std::vector<DescriptorValue>& words) {
+        ResourceSnapshot snapshot;
+        snapshot.tables.tables.resize(tableCount);
+        auto& column = snapshot.tables.tables[tableIndex];
+        column.base = 0x300000u + tableIndex * 0x1000u;
+        column.size = 32u * static_cast<std::uint64_t>(words.size());
+        column.records = static_cast<std::uint32_t>(words.size());
+        column.keys = static_cast<std::uint32_t>(words.size());
+        std::vector<std::uint32_t> codes(words.size());
+        for (std::uint32_t index = 0; index < words.size(); ++index) codes[index] = index;
+        column.codes = SharedValues<std::uint32_t>(codes);
+        column.words = SharedValues<DescriptorValue>(words);
+        return snapshot;
+    };
+    const auto recordFlags = [](const ResolvedImageTables& resolved, std::uint32_t tableIndex, std::uint32_t key) {
+        const auto mapStart = resolved.map.at(Abi::TableHeader(tableIndex) + Abi::TableMapStart);
+        const auto record = resolved.map.at(mapStart + key);
+        return resolved.map.at(record + Abi::ImageRecordFlags);
+    };
+    std::vector<DescriptorValue> baseWords;
+    baseWords.reserve(Count);
+    for (std::uint32_t index = 0; index < Count; ++index) {
+        baseWords.push_back({TableT(reinterpret_cast<const void*>(std::uintptr_t{0x310000000ull + index * 256ull}), TableFormat32UInt, TableType2D), 8u, 0xffu});
+    }
+    ImageResource firstImage;
+    firstImage.source = 2u;
+    firstImage.firstUsePc = 0x20u;
+    firstImage.resourceClass = ImageResourceClass::Sampled;
+    firstImage.dimension = RdnaImageDimension::Dim2D;
+    firstImage.numericClass = IrTextureNumericClass::Uint;
+    firstImage.read = true;
+    firstImage.table = 0u;
+    firstImage.tableOperation = TableOperation::Supported;
+    ShaderInfo firstInfo;
+    firstInfo.images.push_back(firstImage);
+    firstInfo.runtimeImageModes.push_back(ResourceMaterializer::RuntimeImageModes(firstImage));
+
+    ImageResource secondImage = firstImage;
+    secondImage.source = 9u;
+    secondImage.firstUsePc = 0x80u;
+    secondImage.table = 1u;
+    ImageResource unusedImage;
+    unusedImage.resourceClass = ImageResourceClass::Sampled;
+    unusedImage.dimension = RdnaImageDimension::Dim2D;
+    unusedImage.read = true;
+    ShaderInfo secondInfo;
+    secondInfo.images.push_back(unusedImage);
+    secondInfo.images.push_back(secondImage);
+    secondInfo.runtimeImageModes.push_back(ResourceMaterializer::RuntimeImageModes(unusedImage));
+    secondInfo.runtimeImageModes.push_back(ResourceMaterializer::RuntimeImageModes(secondImage));
+
+    const auto firstSnapshot = makeColumnSnapshot(1u, 0u, baseWords);
+    const auto secondSnapshot = makeColumnSnapshot(2u, 1u, baseWords);
+
+    const auto beforeFirst = ResourceMaterializer::TableReuse();
+    const auto firstResolved = ResourceMaterializer::ResolveImageTables(firstInfo, firstSnapshot, 0x636f6c756d6e0001ull);
+    const auto afterFirst = ResourceMaterializer::TableReuse();
+    require(firstResolved.faults == 0u && firstResolved.elements.size() == Count, "column decode memo: first resolution failed");
+    require(afterFirst.decodes - beforeFirst.decodes == Count && afterFirst.columnHits - beforeFirst.columnHits == 0u, "column decode memo: cold column did not decode all entries");
+
+    const auto secondResolved = ResourceMaterializer::ResolveImageTables(secondInfo, secondSnapshot, 0x636f6c756d6e0002ull);
+    const auto afterSecond = ResourceMaterializer::TableReuse();
+    require(secondResolved.faults == 0u && secondResolved.elements.size() == Count, "column decode memo: second resolution failed");
+    require(afterSecond.columnHits - afterFirst.columnHits == Count && afterSecond.decodes - afterFirst.decodes == 0u && afterSecond.decodesShared - afterFirst.decodesShared == 0u, "column decode memo: second shader variant did not hit the cached column");
+    for (std::uint32_t index = 0; index < Count; ++index) {
+        require(recordFlags(secondResolved, 1u, index) == recordFlags(firstResolved, 0u, index) && secondResolved.elements[index].words == baseWords[index].dwords, "column decode memo: cached column returned different record");
+    }
+
+    {
+        auto mixedWords = baseWords;
+        for (std::uint32_t index = 1u; index < Count; index += 2u) {
+            mixedWords[index] = {TableT(reinterpret_cast<const void*>(std::uintptr_t{0x350000000ull + index * 256ull}), static_cast<std::uint32_t>(IrBufferFormat::Format32Float), TableType2D), 8u, 0xffu};
+        }
+        mixedWords.back() = {TableT(reinterpret_cast<const void*>(std::uintptr_t{0x360000000ull}), 0u, TableType2D), 8u, 0xffu};
+        auto mixedInfo = firstInfo;
+        auto floatMode = firstImage;
+        floatMode.numericClass = IrTextureNumericClass::Float;
+        mixedInfo.runtimeImageModes[0] = std::vector<ImageResource>{firstImage, floatMode};
+        const auto mixedSnapshot = makeColumnSnapshot(1u, 0u, mixedWords);
+        const auto cold = ResourceMaterializer::ResolveImageTables(mixedInfo, mixedSnapshot, 0x636f6c756d6e2000ull);
+        const auto beforeWarm = ResourceMaterializer::TableReuse();
+        const auto warm = ResourceMaterializer::ResolveImageTables(mixedInfo, mixedSnapshot, 0x636f6c756d6e2001ull);
+        const auto afterWarm = ResourceMaterializer::TableReuse();
+        require(cold.faults == 1u && warm.faults == 1u && warm.map == cold.map, "column decode memo: heterogeneous poison column changed on reuse");
+        require(afterWarm.columnHits - beforeWarm.columnHits == Count && afterWarm.decodes == beforeWarm.decodes, "column decode memo: heterogeneous column missed cache");
+        for (std::uint32_t index = 0u; index + 1u < Count; ++index) {
+            const auto flags = recordFlags(warm, 0u, index);
+            require((flags & Abi::PoisonFlag) == 0u && (flags >> Abi::ModeShift) == index % 2u && warm.elements[index].words == mixedWords[index].dwords, "column decode memo: heterogeneous mode or descriptor index changed");
+        }
+        const auto flags = recordFlags(warm, 0u, Count - 1u);
+        require((flags & Abi::PoisonFlag) != 0u && warm.poison.at(flags & ~Abi::PoisonFlag).reason == Abi::PoisonReason::InvalidFormat, "column decode memo: poison slot lost its reason");
+    }
+
+    for (std::uint32_t round = 0; round < 4u; ++round) {
+        std::vector<DescriptorValue> concurrentWords(8192u, baseWords.front());
+        concurrentWords.back() = {TableT(reinterpret_cast<const void*>(std::uintptr_t{0x330000000ull + round * 256ull}), TableFormat32UInt, TableType2D), 8u, 0xffu};
+        std::array<ResourceSnapshot, 8> snapshots;
+        for (auto& snapshot : snapshots) snapshot = makeColumnSnapshot(1u, 0u, concurrentWords);
+        std::array<std::promise<ResolvedImageTables>, 8> outputs;
+        std::array<std::thread, 8> workers;
+        std::barrier start(static_cast<std::ptrdiff_t>(workers.size()));
+        const auto beforeConcurrent = ResourceMaterializer::TableReuse();
+        for (std::size_t index = 0; index < workers.size(); ++index) {
+            workers[index] = std::thread([&, index] {
+                start.arrive_and_wait();
+                try {
+                    outputs[index].set_value(ResourceMaterializer::ResolveImageTables(firstInfo, snapshots[index], 0x636f6c756d6e1000ull + round * workers.size() + index));
+                } catch (...) {
+                    outputs[index].set_exception(std::current_exception());
+                }
+            });
+        }
+        for (auto& worker : workers) worker.join();
+        for (auto& output : outputs) {
+            const auto resolved = output.get_future().get();
+            require(resolved.faults == 0u && resolved.elements.size() == 2u && resolved.elements.back().words == concurrentWords.back().dwords, "column decode memo: concurrent resolution returned different records");
+        }
+        const auto afterConcurrent = ResourceMaterializer::TableReuse();
+        require(afterConcurrent.columnInsertions - beforeConcurrent.columnInsertions == 1u, "column decode memo: concurrent resolutions published duplicate columns");
+        const auto warm = ResourceMaterializer::ResolveImageTables(firstInfo, snapshots.front(), 0x636f6c756d6e2000ull + round);
+        const auto afterWarm = ResourceMaterializer::TableReuse();
+        require(warm.faults == 0u && afterWarm.columnHits - afterConcurrent.columnHits == concurrentWords.size(), "column decode memo: published column lost decoded slots");
+    }
+
+    auto modifiedWords = baseWords;
+    modifiedWords[17] = {TableT(reinterpret_cast<const void*>(std::uintptr_t{0x320000000ull}), TableFormat32UInt, TableType2D), 8u, 0xffu};
+    const auto modifiedSnapshot = makeColumnSnapshot(1u, 0u, modifiedWords);
+    const auto beforeModified = ResourceMaterializer::TableReuse();
+    const auto modifiedResolved = ResourceMaterializer::ResolveImageTables(firstInfo, modifiedSnapshot, 0x636f6c756d6e0003ull);
+    const auto afterModified = ResourceMaterializer::TableReuse();
+    require(modifiedResolved.faults == 0u && modifiedResolved.elements.size() == Count && modifiedResolved.elements[17].words == modifiedWords[17].dwords, "column decode memo: modified column did not resolve updated entry");
+    require(afterModified.columnHits - beforeModified.columnHits == 0u && afterModified.decodes > beforeModified.decodes && (afterModified.decodes - beforeModified.decodes) + (afterModified.decodesShared - beforeModified.decodesShared) == Count, "column decode memo: modified column erroneously reused old column");
+
+    for (std::uint32_t index = 0; index < Count; ++index) {
+        require(modifiedResolved.elements[index].words == modifiedWords[index].dwords && recordFlags(modifiedResolved, 0u, index) == recordFlags(firstResolved, 0u, index), "column decode memo: modified column changed descriptor contents or flags");
+    }
+
+    ImageResource compareImage = firstImage;
+    compareImage.depthCompare = true;
+    compareImage.numericClass = IrTextureNumericClass::Float;
+    ShaderInfo compareInfo;
+    compareInfo.images.push_back(compareImage);
+    compareInfo.runtimeImageModes.push_back(ResourceMaterializer::RuntimeImageModes(compareImage));
+    const auto beforeCompare = ResourceMaterializer::TableReuse();
+    const auto compareResolved = ResourceMaterializer::ResolveImageTables(compareInfo, firstSnapshot, 0x636f6c756d6e0004ull);
+    const auto afterCompare = ResourceMaterializer::TableReuse();
+    const auto compareFlags = recordFlags(compareResolved, 0u, 0u);
+    require(compareResolved.faults == Count && (compareFlags & Abi::PoisonFlag) != 0u && compareResolved.poison.at(compareFlags & ~Abi::PoisonFlag).reason == Abi::PoisonReason::NumericClass, "column decode memo: depthCompare interface collided with non-compare column");
+    require(afterCompare.columnHits - beforeCompare.columnHits == 0u && afterCompare.decodes - beforeCompare.decodes == Count, "column decode memo: depthCompare interface hit non-compare column");
+
+    {
+        struct GcnGuard {
+            bool previous;
+            ~GcnGuard() { SetGcnGuestShaders(previous); }
+        } guard{GcnGuestShaders()};
+        SetGcnGuestShaders(true);
+        const auto beforeGcn = ResourceMaterializer::TableReuse();
+        const auto gcnResolved = ResourceMaterializer::ResolveImageTables(firstInfo, firstSnapshot, 0x636f6c756d6e0005ull);
+        const auto afterGcn = ResourceMaterializer::TableReuse();
+        require(afterGcn.columnHits - beforeGcn.columnHits == 0u && gcnResolved.map.size() != 0u, "column decode memo: GCN resolution hit RDNA cached column");
+    }
+
+    auto malformedWords = baseWords;
+    malformedWords[3].dwordCount = 4u;
+    const auto malformedSnapshot = makeColumnSnapshot(1u, 0u, malformedWords);
+    expectFailure([&] { static_cast<void>(ResourceMaterializer::ResolveImageTables(firstInfo, malformedSnapshot, 0x636f6c756d6e0006ull)); }, "runtime image descriptor must contain eight dwords", "column decode memo: malformed dwordCount != 8 descriptor was accepted");
 }
 
 void verifyImageTableResolutionGrowth() {
@@ -15917,6 +16090,7 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "--shared-table-resolution") {
             verifySharedImageTableResolution();
             verifySharedDecodeMemo();
+            verifyColumnDecodeMemo();
             std::cout << "Shared image table resolutions reuse allocations and preserve sampler invalidation\n";
             return 0;
         }
