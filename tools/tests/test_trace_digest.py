@@ -1228,6 +1228,15 @@ class TraceDigestTests(unittest.TestCase):
         self.assertEqual(result["frames"], 3)
         self.assertAlmostEqual(result["window_ms"], 40.0)
 
+    def test_matching_summary_preserves_the_precise_window_end(self):
+        for marker, summary_ms in [(31667.25, 31.667), (31667.75, 31.668)]:
+            trace = trace_digest.Trace([EVENTS[-3], {"name": "present window end", "ph": "i", "ts": marker}])
+            result = trace_digest.digest(trace, {"window": {"ms": summary_ms}})
+            self.assertEqual(result["window_ms"], marker / 1000)
+            self.assertEqual(trace.frames(summary_ms * 1000)[0][2], summary_ms * 1000)
+            clipped = trace_digest.digest(trace, {"window": {"ms": 30}})
+            self.assertEqual(clipped["window_ms"], 30)
+
     def test_frames_clip_at_a_window_end_before_the_last_present(self):
         trace = trace_digest.Trace([])
         trace.presents = [(0, 10), (5000, 11), (10000, 12), (15000, 13)]
