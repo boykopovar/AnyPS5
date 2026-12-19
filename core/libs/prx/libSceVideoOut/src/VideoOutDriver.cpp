@@ -949,6 +949,7 @@ void VideoOutDriver::presentLoop(std::stop_token token, std::promise<void>& star
                 }
                 padInput->Update(window);
                 updateDisplayRefreshRate();
+                window.RefreshTitle();
                 return false;
             });
             if (quit) {
