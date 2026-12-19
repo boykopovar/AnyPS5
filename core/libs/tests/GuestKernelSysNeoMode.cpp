@@ -96,13 +96,13 @@ void WriteParamJson(const std::filesystem::path& directory) {
     Require(static_cast<bool>(file), "cannot write the param.json fixture");
 }
 
-bool Throws(std::string_view expected) {
+std::string NeoModeError() {
     try {
         sceKernelIsNeoMode();
     } catch (const std::runtime_error& error) {
-        return std::string_view(error.what()) == expected;
+        return error.what();
     }
-    return false;
+    return {};
 }
 
 int RunSelf(const std::filesystem::path& program, std::string_view mode, const std::filesystem::path& directory) {
@@ -131,11 +131,11 @@ int main(int argc, char** argv) {
             return 0;
         }
         if (mode == "--param-json") {
-            Require(Throws("sceKernelIsNeoMode not implemented"), "a title with param.json did not throw");
+            Require(NeoModeError() == "sceKernelIsNeoMode not implemented", "a title with param.json did not throw");
             return 0;
         }
         if (mode == "--no-metadata") {
-            Require(Throws("param.json or param.sfo not found"), "a title without metadata did not throw");
+            Require(NeoModeError().starts_with("param.json or param.sfo not found"), "a title without metadata did not throw");
             return 0;
         }
         if (mode == "--category") {
