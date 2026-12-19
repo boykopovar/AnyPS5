@@ -439,6 +439,8 @@ if(BUILD_TESTING)
         set_tests_properties(agc_resident_storage_trap PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
+    add_test(NAME agc_resident_adopted_overlap COMMAND agc_driver_recorder_tests --resident-adopted-overlap-only)
+    set_tests_properties(agc_resident_adopted_overlap PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30)
     add_test(NAME agc_resident_buffer_shadow COMMAND agc_driver_recorder_tests --resident-buffer-shadow-only)
     set_tests_properties(agc_resident_buffer_shadow PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30)
     if(WIN32)

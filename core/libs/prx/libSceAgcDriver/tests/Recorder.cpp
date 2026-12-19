@@ -6191,6 +6191,10 @@ bool residentPendingReachTests(const Device& device, Recorder& recorder) {
         std::cout << "skipped, resident buffer shadows need changed copy-backs (APS5_NO_CHANGED_COPY_BACK)\n";
         return false;
     }
+    if (const char* minimum = std::getenv("APS5_RESIDENT_BUFFER_SHADOW_MIN_KIB"); minimum != nullptr && std::strtoull(minimum, nullptr, 10) > 256u) {
+        std::cout << "skipped, APS5_RESIDENT_BUFFER_SHADOW_MIN_KIB is above the 256 KiB test ranges\n";
+        return false;
+    }
     constexpr std::size_t bytes = 4u << 20u;
     void* block = AllocateWatched(bytes, std::max<std::size_t>(65536, context.hostImportAlignment));
     if (block == nullptr) {
@@ -6288,6 +6292,10 @@ bool residentStorageReadTrapTests(const Device& device, Recorder& recorder) {
         std::cout << "skipped, resident buffer shadows need changed copy-backs (APS5_NO_CHANGED_COPY_BACK)\n";
         return false;
     }
+    if (const char* minimum = std::getenv("APS5_RESIDENT_BUFFER_SHADOW_MIN_KIB"); minimum != nullptr && std::strtoull(minimum, nullptr, 10) > 256u) {
+        std::cout << "skipped, APS5_RESIDENT_BUFFER_SHADOW_MIN_KIB is above the 256 KiB test ranges\n";
+        return false;
+    }
     constexpr std::size_t bytes = 4u << 20u;
     void* block = AllocateWatched(bytes, std::max<std::size_t>(65536, context.hostImportAlignment));
     if (block == nullptr) {
@@ -6366,6 +6374,115 @@ bool residentStorageReadTrapTests(const Device& device, Recorder& recorder) {
     GuestWriteWatch::GuestWriteWatchSetReadTrapResolver_nid_postfix(nullptr);
     return true;
 #endif
+}
+
+bool residentAdoptedOverlapTests(const Device& device, Recorder& recorder) {
+    const auto& context = device.GetContext();
+    if (context.hostImportAlignment == 0 || !ResidentBufferShadowsEnabled()) {
+        std::cout << "skipped, host imports or resident buffer shadows unavailable\n";
+        return false;
+    }
+    if (std::getenv("APS5_NO_CHANGED_COPY_BACK") != nullptr) {
+        std::cout << "skipped, resident buffer shadows need changed copy-backs (APS5_NO_CHANGED_COPY_BACK)\n";
+        return false;
+    }
+    if (const char* minimum = std::getenv("APS5_RESIDENT_BUFFER_SHADOW_MIN_KIB"); minimum != nullptr && std::strtoull(minimum, nullptr, 10) > 256u) {
+        std::cout << "skipped, APS5_RESIDENT_BUFFER_SHADOW_MIN_KIB is above the 256 KiB test ranges\n";
+        return false;
+    }
+    constexpr std::size_t bytes = 4u << 20u;
+    void* block = AllocateWatched(bytes, std::max<std::size_t>(65536, context.hostImportAlignment));
+    if (block == nullptr) {
+        std::cout << "skipped, watched guest memory unavailable\n";
+        return false;
+    }
+    struct FreeBlock {
+        void* pointer;
+        std::size_t size;
+        ~FreeBlock() {
+            GuestAllocations::Mutation mutation;
+            mutation.Remove(pointer);
+            ReleaseWatched(pointer, size);
+        }
+    } guard{block, bytes};
+    std::memset(block, 0x11, bytes);
+    const auto address = reinterpret_cast<std::uint64_t>(block);
+    {
+        GuestAllocations::Mutation mutation;
+        mutation.Add(block, bytes, true, true, true);
+    }
+    if (HostImportFor(context, address, bytes) == nullptr || !AgcDriver::GuestMemory::Watched(address, bytes)) {
+        std::cout << "skipped, watched host import unavailable\n";
+        return false;
+    }
+    constexpr std::size_t elementBytes = 256u << 10u;
+    const auto element = address + 65536;
+    const auto overlapping = element + elementBytes / 2;
+    struct ResetBudget {
+        ~ResetBudget() { SetResidentBufferShadowBudgetForTests(0); }
+    } budgetGuard;
+    SetResidentBufferShadowBudgetForTests(8 * elementBytes);
+    const auto fill = [&](const VkDescriptorBufferInfo& info, std::uint32_t value) {
+        const auto commands = recorder.Commands();
+        RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+        context.Function<PFN_vkCmdFillBuffer>("vkCmdFillBuffer")(commands, info.buffer, info.offset, elementBytes, value);
+        RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
+    };
+    const auto allBytes = [](std::uint64_t addr, std::size_t len, std::uint8_t expected) {
+        const auto* ptr = reinterpret_cast<const std::uint8_t*>(addr);
+        return std::all_of(ptr, ptr + len, [expected](std::uint8_t value) { return value == expected; });
+    };
+
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    static_cast<void>(AgcDriver::GuestMemory::CollectWrites(element, 2 * elementBytes));
+    {
+        GuestBufferMemory writer(context);
+        writer.AllowDeviceStaging();
+        writer.AllowResidentStaging();
+        writer.AddWritable(element, elementBytes, false, true);
+        writer.Upload(false);
+        std::uint32_t adjust = 0;
+        fill(writer.Descriptor(element, elementBytes, adjust), 0x55555555u);
+        recorder.NotePendingWrites(writer.Writes());
+        writer.MarkDirectWrites(recorder);
+        writer.NoteResidentShadows(recorder);
+        recorder.Sync();
+    }
+    Require(AnyShadowedOverlaps(element, elementBytes), "the first dispatch left no dirty resident buffer shadow");
+
+    const auto hitsBefore = ResidentBufferShadowCounters().hits;
+    GuestBufferMemory adopter(context);
+    adopter.AllowDeviceStaging();
+    adopter.AllowResidentStaging();
+    adopter.AddWritable(element, elementBytes, false, true);
+    adopter.Upload(false);
+    Require(ResidentBufferShadowCounters().hits == hitsBefore + 1, "the second dispatch did not adopt the resident buffer shadow");
+    GuestBufferMemory overlap(context);
+    overlap.AllowDeviceStaging();
+    overlap.AllowResidentStaging();
+    overlap.AddWritable(overlapping, elementBytes, false, true);
+    overlap.Upload(false);
+    GuestBufferMemory probe(context);
+    probe.AllowDeviceStaging();
+    probe.AllowResidentStaging();
+    probe.AddWritable(element, elementBytes, false, true);
+    const auto hitsBeforeProbe = ResidentBufferShadowCounters().hits;
+    probe.Upload(false);
+    Require(ResidentBufferShadowCounters().hits == hitsBeforeProbe + 1, "an overlapping region dropped the shadow the second dispatch still uses");
+    std::uint32_t adjustAdopter = 0;
+    fill(adopter.Descriptor(element, elementBytes, adjustAdopter), 0x11111111u);
+    recorder.NotePendingWrites(adopter.Writes());
+    adopter.MarkDirectWrites(recorder);
+    adopter.NoteResidentShadows(recorder);
+    recorder.NotePendingWrites(overlap.Writes());
+    overlap.MarkDirectWrites(recorder);
+    overlap.NoteResidentShadows(recorder);
+    recorder.Sync();
+
+    Require(PublishShadow(element, elementBytes, PublishScope::Whole, PublishReason::Label) >= 0, "the label publish failed");
+    recorder.Sync();
+    Require(allBytes(element, elementBytes, 0x11u), "the second dispatch's bytes were lost when an overlapping region dropped the shadow it adopted");
+    return true;
 }
 
 bool residentBufferShadowTests(const Device& device, Recorder& recorder) {
@@ -22882,6 +22999,11 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "--resident-storage-trap-only") {
             if (!residentStorageReadTrapTests(device, recorder)) return 77;
             std::cout << "resident storage read trap tests passed\n";
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--resident-adopted-overlap-only") {
+            if (!residentAdoptedOverlapTests(device, recorder)) return 77;
+            std::cout << "resident adopted overlap tests passed\n";
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--resident-buffer-shadow-only") {

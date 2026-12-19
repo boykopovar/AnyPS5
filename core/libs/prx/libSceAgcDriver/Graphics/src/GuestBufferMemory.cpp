@@ -9080,6 +9080,8 @@ struct ResidentBufferShadow {
     bool publishListed = false;
     std::uint64_t admittedRecorder = 0;
     std::uint64_t admittedBatch = 0;
+    std::uint64_t adoptedRecorder = 0;
+    std::uint64_t adoptedBatch = 0;
     std::uint64_t readTrapGeneration = 0;
     std::uint64_t readTrapToken = 0;
     std::uint64_t trapPublishToken = 0;
@@ -9635,6 +9637,7 @@ std::size_t publishResidentShadows(std::span<const std::shared_ptr<ResidentBuffe
     auto* recorder = Recorder::Active();
     std::vector<PreparedPublish*> recorded;
     std::vector<PreparedPublish*> immediate;
+    std::vector<std::size_t> progress;
     recorded.reserve(prepared.size());
     bool syncBeforeImmediate = false;
     try {
@@ -9653,6 +9656,7 @@ std::size_t publishResidentShadows(std::span<const std::shared_ptr<ResidentBuffe
             entry.owed = std::move(words);
             recorded.push_back(&entry);
         }
+        progress.assign(recorded.size(), 0);
     } catch (...) {
         std::vector<ResidentObligation> unpublished;
         unpublished.reserve(prepared.size());
@@ -9677,8 +9681,12 @@ std::size_t publishResidentShadows(std::span<const std::shared_ptr<ResidentBuffe
             reoweFrom(immediate);
             throw;
         }
-        std::vector<std::size_t> progress(recorded.size(), 0);
         try {
+            {
+                auto& reg = ResidentShadows();
+                std::lock_guard lock(reg.mutex);
+                reg.publishing.reserve(reg.publishing.size() + recorded.size());
+            }
             const auto timing = recorder->BeginGpuTiming(StagingCopyBackKey);
             constexpr BarrierMask leading{VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_SHADER_READ_BIT};
             if (!Recorder::ElideCovered(Recorder::CommandClass::StagingOut, leading, covered)) {
@@ -9687,7 +9695,6 @@ std::size_t publishResidentShadows(std::span<const std::shared_ptr<ResidentBuffe
                 ++barriers;
             }
             std::vector<std::pair<std::uint64_t, std::uint64_t>> allOwed;
-            bool needSnapshots = false;
             std::vector<std::pair<std::uint64_t, std::uint64_t>> trappedRanges;
             std::vector<ResidentTrapRelease> trapReleases;
             for (std::size_t r = 0; r < recorded.size(); ++r) {
@@ -9701,22 +9708,17 @@ std::size_t publishResidentShadows(std::span<const std::shared_ptr<ResidentBuffe
                     progress[r] = i + 1;
                     copiedBytes += to - from;
                     allOwed.emplace_back(from, to);
+                    if (!entry->dropEntry) {
+                        RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
+                        Recorder::CountBarriers(Recorder::CommandClass::StagingOut);
+                        ++barriers;
+                        CopyBuffer(shadow->context, commands, shadow->buffer->Handle(), from - shadow->begin, shadow->snapshot->Handle(), from - shadow->begin, to - from);
+                        recorder->Keep(shadow->snapshot);
+                    }
                 }
-                if (!entry->dropEntry) needSnapshots = true;
                 if (entry->wasReadTrapped) {
                     trappedRanges.emplace_back(begin, end);
                     trapReleases.push_back({shadow, entry->readTrapToken});
-                }
-            }
-            if (needSnapshots) {
-                RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
-                Recorder::CountBarriers(Recorder::CommandClass::StagingOut);
-                ++barriers;
-                for (const auto* entry : recorded) {
-                    if (entry->dropEntry) continue;
-                    const auto& shadow = entry->shadow;
-                    for (const auto& [from, to] : entry->owed) CopyBuffer(shadow->context, commands, shadow->buffer->Handle(), from - shadow->begin, shadow->snapshot->Handle(), from - shadow->begin, to - from);
-                    recorder->Keep(shadow->snapshot);
                 }
             }
             if (Recorder::BarrierValidate()) recorder->NoteAccess(Recorder::CommandClass::StagingOut, Recorder::Access{{}, allOwed, {}, VK_PIPELINE_STAGE_TRANSFER_BIT});
@@ -10350,6 +10352,7 @@ void GuestBufferMemory::recordGpuCopies(std::span<Region* const> copies, bool ad
     const bool useResident = ResidentBufferShadowsEnabled() && residentStaging && !passStaging && !capture;
     std::vector<Region*> misses;
     misses.reserve(copies.size());
+    std::vector<const Region*> overlapsAdopted;
     for (auto* region : copies) {
         region->residentOwned = false;
         const bool layoutEligible = !region->sparse && region->mirror == nullptr && region->bufferEnd == 0;
@@ -10404,6 +10407,8 @@ void GuestBufferMemory::recordGpuCopies(std::span<Region* const> copies, bool ad
                                     auto& reg = ResidentShadows();
                                     std::lock_guard lock(reg.mutex);
                                     touchResidentShadowLocked(reg, *shadow);
+                                    shadow->adoptedRecorder = recorder->Id();
+                                    shadow->adoptedBatch = recorder->OpenBatchSerial();
                                 }
                                 ResidentCounters().hits.fetch_add(1, std::memory_order_relaxed);
                                 countResidentUse(ResidentUse::Hit);
@@ -10415,12 +10420,22 @@ void GuestBufferMemory::recordGpuCopies(std::span<Region* const> copies, bool ad
                 }
             }
             std::vector<std::shared_ptr<ResidentBufferShadow>> overlapping;
+            std::vector<std::shared_ptr<ResidentBufferShadow>> adopted;
             {
                 auto& reg = ResidentShadows();
                 std::lock_guard lock(reg.mutex);
                 overlapping = overlappingResidentLocked(reg, region->begin, region->end);
+                std::erase_if(overlapping, [&](const std::shared_ptr<ResidentBufferShadow>& shadow) {
+                    if (shadow->adoptedRecorder != recorder->Id() || shadow->adoptedBatch != recorder->OpenBatchSerial()) return false;
+                    adopted.push_back(shadow);
+                    return true;
+                });
             }
             if (!overlapping.empty()) static_cast<void>(publishResidentShadows(overlapping, PublishReason::Region, true, false));
+            if (!adopted.empty()) {
+                static_cast<void>(publishResidentShadows(adopted, PublishReason::Region, false, false));
+                overlapsAdopted.push_back(region);
+            }
         }
         if (useResident) countResidentUse(use);
         misses.push_back(region);
@@ -10581,6 +10596,10 @@ void GuestBufferMemory::recordGpuCopies(std::span<Region* const> copies, bool ad
         for (auto* region : misses) {
             if (!region->deviceLocal || region->resident || region->buffer == nullptr || region->sparse || region->mirror != nullptr || region->bufferEnd != 0) {
                 countResidentAdmit(ResidentAdmit::Ineligible);
+                continue;
+            }
+            if (std::ranges::find(overlapsAdopted, region) != overlapsAdopted.end()) {
+                countResidentAdmit(ResidentAdmit::Aliased);
                 continue;
             }
             const auto bytes = static_cast<std::size_t>(region->end - region->begin);
