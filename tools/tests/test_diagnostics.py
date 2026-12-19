@@ -165,6 +165,19 @@ class DiagnosticsTests(unittest.TestCase):
         self.assertEqual(len(self.cli("findings", path, "--severity", "high")["findings"]), 1)
         self.assertTrue(self.cli("compare", FIXTURES / "stop-none.json", path)["comparisons"][0]["new"])
 
+    def test_timeline_thread_filter_preserves_capture_window(self):
+        events = [
+            {"ph": "M", "tid": 1, "name": "thread_name", "args": {"name": "worker"}},
+            {"ph": "M", "tid": 3, "name": "thread_name", "args": {"name": "idle"}},
+            {"ph": "X", "tid": 1, "name": "work", "ts": 0, "dur": 2000},
+            {"ph": "X", "tid": 2, "name": "later", "ts": 8000, "dur": 2000},
+        ]
+        self.trace.write_bytes(gzip.compress(json.dumps(events).encode()))
+        output = self.folder / "worker.html"
+        self.assertEqual(self.cli("timeline", self.trace, "--thread", "worker", "--output", output)["bars"], 1)
+        self.assertIn('width="200.00"', output.read_text(encoding="utf8"))
+        self.assertEqual(self.cli("timeline", self.trace, "--thread", "idle", "--output", self.folder / "idle.html")["bars"], 0)
+
     def test_timeline(self):
         output = self.folder / "page.html"
         self.assertGreater(self.cli("timeline", self.trace, "--output", output)["bars"], 0)

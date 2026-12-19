@@ -473,12 +473,12 @@ def timeline(options):
     if not options.path.is_file():
         raise ValueError("expected a trace file")
     trace = digest.Trace(read_document(options.path))
-    if options.thread:
-        trace.select_threads(options.thread)
     end = max(max(trace.frame_boundaries(), default=0), max((t + duration for rows in trace.slices.values()
                                                             for t, duration, *_ in rows), default=0))
     if end <= 0:
         raise ValueError("no timeline window")
+    if options.thread:
+        trace.select_threads(options.thread)
     slices = trace_timeline.iter_window_slices(trace, 0, end, options.thread)
     layout = trace_timeline.layout(slices, 0, end, 1000, 5000, trace.presents)
     notes = [f"{layout['left_out']} bars omitted", f"{sum(x[2] for x in trace.losses)} recorded lost events"]
