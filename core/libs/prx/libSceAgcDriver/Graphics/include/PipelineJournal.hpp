@@ -48,6 +48,7 @@ struct GraphicsPipelineRecipe {
 [[nodiscard]] bool DecodeGraphicsPipelineRecipe(std::span<const std::byte> bytes, GraphicsPipelineRecipe& recipe);
 
 struct PipelineJournalCounters {
+    bool loadedHeaderValid = false;
     std::uint64_t loadedRecipes = 0;
     std::uint64_t loadedModules = 0;
     std::uint64_t loadedBytes = 0;
@@ -57,6 +58,7 @@ struct PipelineJournalCounters {
     std::uint64_t replayedCompute = 0;
     std::uint64_t replayPresent = 0;
     std::uint64_t replaySkipped = 0;
+    std::uint64_t replayMemoryRefused = 0;
     std::uint64_t replayRejected = 0;
     std::uint64_t replayFailed = 0;
     double replayMs = 0;
@@ -104,10 +106,29 @@ public:
     [[nodiscard]] virtual bool Done() const = 0;
 };
 
+enum class ComputePipelineReplayStatus { Built, Present, MemoryRefused, Skipped };
+
 struct PipelineJournalHooks {
-    std::function<bool(const ShaderRecompiler::RecompileResult& shader, bool pushConstants)> compute;
+    std::function<ComputePipelineReplayStatus(const ShaderRecompiler::RecompileResult& shader, bool pushConstants)> compute;
+    bool computeOnly = false;
 };
 
+class PipelineJournalUse {
+public:
+    enum class Mode { Shared, Exclusive };
+    enum class Failure { Io, Contended };
+    [[nodiscard]] static std::unique_ptr<PipelineJournalUse> TryAcquire(const std::filesystem::path& directory, Mode mode, Failure* failure = nullptr);
+    ~PipelineJournalUse();
+    PipelineJournalUse(const PipelineJournalUse&) = delete;
+    PipelineJournalUse& operator=(const PipelineJournalUse&) = delete;
+
+private:
+    struct Lock;
+    explicit PipelineJournalUse(std::unique_ptr<Lock> lock);
+    std::unique_ptr<Lock> lock;
+};
+
+[[nodiscard]] std::filesystem::path PipelineJournalDirectory();
 [[nodiscard]] std::uint64_t PipelineJournalDeviceFingerprint(const VkPhysicalDeviceProperties& properties);
 [[nodiscard]] std::shared_ptr<PipelineJournalReplay> StartPipelineJournalReplay(const Context& context, std::uint64_t deviceFingerprint, PipelineJournalHooks hooks);
 
