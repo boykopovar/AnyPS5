@@ -40,6 +40,20 @@ bool ThrowsInvalidArgumentWith(Callable&& callable, const char* text) {
     return false;
 }
 
+template <typename Callable>
+bool ThrowsGuestFault(Callable&& callable, const char* function) {
+    try {
+        callable();
+    } catch (const std::runtime_error& error) {
+        const char* message = error.what();
+        return std::strncmp(message, function, std::strlen(function)) == 0 && std::strstr(message, "faults on") != nullptr;
+    }
+    return false;
+}
+
+constexpr const char* ParserInterfaceC1 = "_ZN23sceMetadataReaderWriter15ParserInterfaceC1ERKS0_";
+constexpr const char* ParserInterfaceC2 = "_ZN23sceMetadataReaderWriter15ParserInterfaceC2ERKS0_";
+
 struct Fields {
     std::uint32_t reserved;
     std::uint32_t count;
@@ -83,7 +97,7 @@ int main() {
     Require(destination == source);
     _ZN23sceMetadataReaderWriter15ParserInterfaceC1ERKS0_(source.data(), source.data());
     Require(source[0] == std::byte{1});
-    Require(ThrowsInvalidArgument([] { _ZN23sceMetadataReaderWriter15ParserInterfaceC1ERKS0_(nullptr, nullptr); }));
+    Require(ThrowsGuestFault([] { _ZN23sceMetadataReaderWriter15ParserInterfaceC1ERKS0_(nullptr, nullptr); }, ParserInterfaceC1));
 
     Value original{2u, 0xDEADBEEFu, 0x1122334455667788ull, 0x99AABBCCDDEEFF00ull};
     Value assigned{9u, 0xAAAA5555u, 0xBBBBCCCCDDDDEEEEull, 0x0123456789ABCDEFull};
@@ -125,11 +139,11 @@ int main() {
     Require(ThrowsInvalidArgument([&] { _ZN23sceMetadataReaderWriter5ValueaSERS0_(nullptr, &original); }));
     Require(ThrowsInvalidArgument([] { _ZN23sceMetadataReaderWriter5ValueaSERS0_(nullptr, nullptr); }));
 
-    Require(ThrowsInvalidArgument([&] { _ZN23sceMetadataReaderWriter15ParserInterfaceC2ERKS0_(nullptr, source.data()); }));
-    Require(ThrowsInvalidArgument([&] { _ZN23sceMetadataReaderWriter15ParserInterfaceC2ERKS0_(destination.data(), nullptr); }));
-    Require(ThrowsInvalidArgument([] { _ZN23sceMetadataReaderWriter15ParserInterfaceC2ERKS0_(nullptr, nullptr); }));
-    Require(ThrowsInvalidArgument([&] { _ZN23sceMetadataReaderWriter15ParserInterfaceC1ERKS0_(reinterpret_cast<void*>(1), source.data()); }));
-    Require(ThrowsInvalidArgument([&] { _ZN23sceMetadataReaderWriter15ParserInterfaceC1ERKS0_(destination.data(), reinterpret_cast<const void*>(1)); }));
+    Require(ThrowsGuestFault([&] { _ZN23sceMetadataReaderWriter15ParserInterfaceC2ERKS0_(nullptr, source.data()); }, ParserInterfaceC2));
+    Require(ThrowsGuestFault([&] { _ZN23sceMetadataReaderWriter15ParserInterfaceC2ERKS0_(destination.data(), nullptr); }, ParserInterfaceC2));
+    Require(ThrowsGuestFault([] { _ZN23sceMetadataReaderWriter15ParserInterfaceC2ERKS0_(nullptr, nullptr); }, ParserInterfaceC2));
+    Require(ThrowsGuestFault([&] { _ZN23sceMetadataReaderWriter15ParserInterfaceC1ERKS0_(reinterpret_cast<void*>(1), source.data()); }, ParserInterfaceC1));
+    Require(ThrowsGuestFault([&] { _ZN23sceMetadataReaderWriter15ParserInterfaceC1ERKS0_(destination.data(), reinterpret_cast<const void*>(1)); }, ParserInterfaceC1));
     {
         auto* source38 = static_cast<std::byte*>(GuestHeap::GuestHeapAllocate_nid_postfix(0x38));
         auto* destination38 = static_cast<std::byte*>(GuestHeap::GuestHeapAllocate_nid_postfix(0x38));
@@ -176,7 +190,7 @@ int main() {
     _ZN23sceMetadataReaderWriter15ParserInterfaceC1ERKS0_(destination.data(), source.data());
     Require(errno == 2468);
     errno = 1357;
-    Require(ThrowsInvalidArgument([&] { _ZN23sceMetadataReaderWriter15ParserInterfaceC1ERKS0_(nullptr, nullptr); }));
+    Require(ThrowsGuestFault([&] { _ZN23sceMetadataReaderWriter15ParserInterfaceC1ERKS0_(nullptr, nullptr); }, ParserInterfaceC1));
     Require(errno == 1357);
 
     Value errnoValue{1u, 0u, 2u, 3u};
