@@ -1676,8 +1676,10 @@ std::optional<std::chrono::steady_clock::time_point> Recorder::PendingUncoveredL
 bool Recorder::UncoverPendingLabels() {
     const auto since = pendingLabelSince.load(std::memory_order_acquire);
     if (since == NoPendingLabel) return false;
-    auto expected = NoPendingLabel;
-    pendingUncoveredLabelSince.compare_exchange_strong(expected, since, std::memory_order_acq_rel);
+    auto current = pendingUncoveredLabelSince.load(std::memory_order_acquire);
+    while (current == NoPendingLabel || current > since) {
+        if (pendingUncoveredLabelSince.compare_exchange_weak(current, since, std::memory_order_acq_rel)) break;
+    }
     return true;
 }
 
