@@ -6274,6 +6274,100 @@ bool residentPendingReachTests(const Device& device, Recorder& recorder) {
     return true;
 }
 
+bool residentStorageReadTrapTests(const Device& device, Recorder& recorder) {
+#ifndef _WIN32
+    std::cout << "skipped, the shared exact-range trap check is tested on Windows\n";
+    return false;
+#else
+    const auto& context = device.GetContext();
+    if (context.hostImportAlignment == 0 || !ResidentBufferShadowsEnabled()) {
+        std::cout << "skipped, host imports or resident buffer shadows unavailable\n";
+        return false;
+    }
+    if (std::getenv("APS5_NO_CHANGED_COPY_BACK") != nullptr) {
+        std::cout << "skipped, resident buffer shadows need changed copy-backs (APS5_NO_CHANGED_COPY_BACK)\n";
+        return false;
+    }
+    constexpr std::size_t bytes = 4u << 20u;
+    void* block = AllocateWatched(bytes, std::max<std::size_t>(65536, context.hostImportAlignment));
+    if (block == nullptr) {
+        std::cout << "skipped, watched guest memory unavailable\n";
+        return false;
+    }
+    struct FreeBlock {
+        void* pointer;
+        std::size_t size;
+        ~FreeBlock() {
+            GuestAllocations::Mutation mutation;
+            mutation.Remove(pointer);
+            ReleaseWatched(pointer, size);
+        }
+    } guard{block, bytes};
+    std::memset(block, 0x11, bytes);
+    const auto address = reinterpret_cast<std::uint64_t>(block);
+    {
+        GuestAllocations::Mutation mutation;
+        mutation.Add(block, bytes, true, true, true);
+    }
+    if (HostImportFor(context, address, bytes) == nullptr || !AgcDriver::GuestMemory::Watched(address, bytes)) {
+        std::cout << "skipped, watched host import unavailable\n";
+        return false;
+    }
+    constexpr std::size_t elementBytes = 256u << 10u;
+    const auto element = address + 65536;
+    const auto control = element + elementBytes + 65536;
+    struct ResetBudget {
+        ~ResetBudget() { SetResidentBufferShadowBudgetForTests(0); }
+    } budgetGuard;
+    SetResidentBufferShadowBudgetForTests(8 * elementBytes);
+    const auto dirtyAt = [&](std::uint64_t begin) {
+        AgcDriver::GuestMemory::BumpCollectEpoch();
+        static_cast<void>(AgcDriver::GuestMemory::CollectWrites(begin, elementBytes));
+        GuestBufferMemory writer(context);
+        writer.AllowDeviceStaging();
+        writer.AllowResidentStaging();
+        writer.AddWritable(begin, elementBytes, false, true);
+        writer.Upload(false);
+        std::uint32_t adjust = 0;
+        const auto info = writer.Descriptor(begin, elementBytes, adjust);
+        const auto commands = recorder.Commands();
+        RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+        context.Function<PFN_vkCmdFillBuffer>("vkCmdFillBuffer")(commands, info.buffer, info.offset, elementBytes, 0x55555555u);
+        RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
+        recorder.NotePendingWrites(writer.Writes());
+        writer.MarkDirectWrites(recorder);
+        writer.NoteResidentShadows(recorder);
+        recorder.Sync();
+    };
+    const auto protectionAt = [](std::uint64_t begin) {
+        MEMORY_BASIC_INFORMATION info{};
+        VirtualQuery(reinterpret_cast<const void*>(begin), &info, sizeof(info));
+        return info.Protect;
+    };
+
+    Require(GuestWriteWatch::GuestWriteWatchSetReadTrapResolver_nid_postfix(+[](std::uintptr_t, std::uintptr_t) {}), "cannot set the read trap resolver");
+    dirtyAt(element);
+    TrapOrPublishResidentBufferShadowsBeforeLabel(context.device, true, 4096);
+    Require(protectionAt(element) == PAGE_NOACCESS, "the dirty shadow's label trap did not close its pages");
+    Require(GuestWriteWatch::GuestWriteWatchTrapReads_nid_postfix(element, elementBytes), "a storage image could not join the shadow's trap");
+    NoteStorageReadTrap(element, elementBytes);
+    static_cast<void>(PublishShadow(element, elementBytes, PublishScope::Whole, PublishReason::Teardown));
+    recorder.Sync();
+    Require(protectionAt(element) == PAGE_NOACCESS, "the shadow's release dropped the trap a storage image still holds");
+    ReleaseStorageReadTrap(element, elementBytes);
+    Require(protectionAt(element) != PAGE_NOACCESS, "the storage image's release left the trap armed");
+
+    dirtyAt(control);
+    TrapOrPublishResidentBufferShadowsBeforeLabel(context.device, true, 4096);
+    Require(protectionAt(control) == PAGE_NOACCESS, "the control shadow's label trap did not close its pages");
+    static_cast<void>(PublishShadow(control, elementBytes, PublishScope::Whole, PublishReason::Teardown));
+    recorder.Sync();
+    Require(protectionAt(control) != PAGE_NOACCESS, "a shadow without another holder kept its trap after release");
+    GuestWriteWatch::GuestWriteWatchSetReadTrapResolver_nid_postfix(nullptr);
+    return true;
+#endif
+}
+
 bool residentBufferShadowTests(const Device& device, Recorder& recorder) {
     const auto& context = device.GetContext();
     if (context.hostImportAlignment == 0 || !ResidentBufferShadowsEnabled()) {
@@ -22783,6 +22877,11 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "--resident-pending-reach-only") {
             if (!residentPendingReachTests(device, recorder)) return 77;
             std::cout << "resident pending reach tests passed\n";
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--resident-storage-trap-only") {
+            if (!residentStorageReadTrapTests(device, recorder)) return 77;
+            std::cout << "resident storage read trap tests passed\n";
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--resident-buffer-shadow-only") {

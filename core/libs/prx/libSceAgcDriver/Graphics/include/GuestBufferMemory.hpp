@@ -394,6 +394,8 @@ void RetireResidentBufferShadows(VkDevice device, const HostImport& import, cons
 bool RetireResidentBufferShadowsReadsRegistered(const HostImport& import);
 void PublishAllResidentBufferShadows(const Context& context, PublishReason reason);
 void TrapOrPublishResidentBufferShadowsBeforeLabel(VkDevice device, bool trap, std::uint64_t trapPage);
+void NoteStorageReadTrap(std::uintptr_t address, std::size_t bytes);
+void ReleaseStorageReadTrap(std::uintptr_t address, std::size_t bytes);
 void DestroyResidentBufferShadows(VkDevice device);
 void SetResidentBufferShadowBudgetForTests(std::uint64_t bytes);
 

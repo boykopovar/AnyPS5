@@ -9357,20 +9357,29 @@ void endTrapPublicationLocked(ResidentBufferShadowRegistry& reg, ResidentBufferS
 
 using TrapRelease = std::pair<std::uint64_t, std::size_t>;
 
-void appendTrapReleasesLocked(ResidentBufferShadowRegistry& reg, const ResidentBufferShadow* skip, std::uint64_t begin, std::uint64_t end, std::vector<TrapRelease>& releases) {
-    std::vector<std::pair<std::uint64_t, std::uint64_t>> held;
-    const auto collect = [&](const ResidentBufferShadow& shadow) {
-        if (&shadow != skip && shadow.readTrapped && shadow.begin < end && begin < shadow.end) held.emplace_back(std::max(begin, shadow.begin), std::min(end, shadow.end));
-    };
-    for (const auto& shadow : overlappingResidentLocked(reg, begin, end)) collect(*shadow);
-    for (const auto& shadow : reg.trapPublications) collect(*shadow);
-    std::sort(held.begin(), held.end());
-    auto cursor = begin;
-    for (const auto& [from, to] : held) {
-        if (from > cursor) releases.emplace_back(cursor, static_cast<std::size_t>(from - cursor));
-        cursor = std::max(cursor, to);
+struct StorageReadTrapRegistry {
+    AgcDriver::Mutex mutex;
+    std::multiset<std::pair<std::uint64_t, std::uint64_t>> ranges;
+};
+
+StorageReadTrapRegistry& StorageReadTraps() {
+    static StorageReadTrapRegistry registry;
+    return registry;
+}
+
+bool identicalTrapHolderLocked(ResidentBufferShadowRegistry& reg, const ResidentBufferShadow* skip, std::uint64_t begin, std::uint64_t end) {
+    if (const auto it = reg.byBegin.find(begin); it != reg.byBegin.end() && it->second.get() != skip && it->second->readTrapped && it->second->end == end) return true;
+    for (const auto& held : reg.trapPublications) {
+        if (held.get() != skip && held->readTrapped && held->begin == begin && held->end == end) return true;
     }
-    if (cursor < end) releases.emplace_back(cursor, static_cast<std::size_t>(end - cursor));
+    auto& storage = StorageReadTraps();
+    std::lock_guard lock(storage.mutex);
+    return storage.ranges.contains({begin, end});
+}
+
+void appendTrapReleasesLocked(ResidentBufferShadowRegistry& reg, const ResidentBufferShadow* skip, std::uint64_t begin, std::uint64_t end, std::vector<TrapRelease>& releases) {
+    if (identicalTrapHolderLocked(reg, skip, begin, end)) return;
+    releases.emplace_back(begin, static_cast<std::size_t>(end - begin));
 }
 
 bool residentPublishDropReason(PublishReason reason) {
@@ -10000,6 +10009,29 @@ void PublishAllResidentBufferShadows(const Context& context, PublishReason reaso
         }
     }
     publishResidentShadows(shadows, reason, true, false);
+}
+
+void NoteStorageReadTrap(std::uintptr_t address, std::size_t bytes) {
+    auto& storage = StorageReadTraps();
+    std::lock_guard lock(storage.mutex);
+    storage.ranges.emplace(static_cast<std::uint64_t>(address), static_cast<std::uint64_t>(address) + bytes);
+}
+
+void ReleaseStorageReadTrap(std::uintptr_t address, std::size_t bytes) {
+    const auto begin = static_cast<std::uint64_t>(address);
+    const auto end = begin + bytes;
+    bool release = false;
+    {
+        auto& reg = ResidentShadows();
+        std::lock_guard lock(reg.mutex);
+        {
+            auto& storage = StorageReadTraps();
+            std::lock_guard storageLock(storage.mutex);
+            if (const auto it = storage.ranges.find({begin, end}); it != storage.ranges.end()) storage.ranges.erase(it);
+        }
+        release = !identicalTrapHolderLocked(reg, nullptr, begin, end);
+    }
+    if (release) GuestWriteWatch::GuestWriteWatchReleaseReads_nid_postfix(address, bytes);
 }
 
 void TrapOrPublishResidentBufferShadowsBeforeLabel(VkDevice device, bool trap, std::uint64_t trapPage) {
