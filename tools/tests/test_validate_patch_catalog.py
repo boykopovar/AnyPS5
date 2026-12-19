@@ -222,14 +222,18 @@ class CatalogValidatorTests(unittest.TestCase):
             def write(self, text):
                 raise BrokenPipeError(32, "broken pipe")
 
+            def fileno(self):
+                return 1
+
         original = validate_patch_catalog.sys.stdout
         devnull = os.open(os.devnull, os.O_WRONLY)
         try:
             broken = BrokenPipe()
             validate_patch_catalog.sys.stdout = broken
             with patch.object(validate_patch_catalog.os, "open", return_value=devnull), \
-                    patch.object(validate_patch_catalog.os, "dup2", side_effect=OSError(22, "invalid argument")):
+                    patch.object(validate_patch_catalog.os, "dup2", side_effect=OSError(22, "invalid argument")) as dup2:
                 validate_patch_catalog.write_stdout("validation output")
+            dup2.assert_called_once_with(devnull, 1)
             self.assertIsNot(validate_patch_catalog.sys.stdout, broken)
             validate_patch_catalog.sys.stdout.flush()
         finally:
