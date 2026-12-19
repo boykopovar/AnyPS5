@@ -391,6 +391,11 @@ std::atomic<std::uint64_t> collectDirtyRuns{0};
 #endif
 std::atomic<std::uint64_t> trackerWaits{0};
 std::atomic<std::uint64_t> trackerAcquisitions{0};
+std::atomic<std::uint32_t> trackerForegroundWaiters{0};
+std::atomic<bool> trackerPrefetchHolding{false};
+std::atomic<std::uint64_t> prefetchContentionEvents{0};
+thread_local bool collectPrefetchThread = false;
+thread_local bool collectPrefetchYielded = false;
 std::uintptr_t PagesBase();
 std::size_t PagesSize();
 std::uintptr_t ImagePagesBase();
@@ -2137,24 +2142,46 @@ class TrackerLock {
 public:
     explicit TrackerLock(WriteTracker& tracker) : tracker(tracker), lock(tracker.mutex, std::defer_lock) {
         static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
-        if (!profile) {
-            lock.lock();
-            return;
-        }
         if (!lock.try_lock()) {
-            trackerWaits.fetch_add(1, std::memory_order_relaxed);
-            lock.lock();
+            if (profile) trackerWaits.fetch_add(1, std::memory_order_relaxed);
+            if (!collectPrefetchThread) {
+                trackerForegroundWaiters.fetch_add(1, std::memory_order_acq_rel);
+                if (trackerPrefetchHolding.load(std::memory_order_acquire)) prefetchContentionEvents.fetch_add(1, std::memory_order_relaxed);
+                lock.lock();
+                trackerForegroundWaiters.fetch_sub(1, std::memory_order_release);
+            } else {
+                lock.lock();
+            }
         }
-        trackerAcquisitions.fetch_add(1, std::memory_order_relaxed);
+        if (profile) trackerAcquisitions.fetch_add(1, std::memory_order_relaxed);
+    }
+    TrackerLock(WriteTracker& tracker, std::try_to_lock_t) : tracker(tracker), lock(tracker.mutex, std::defer_lock) {
+        static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
+        if (trackerForegroundWaiters.load(std::memory_order_acquire) == 0 && lock.try_lock()) {
+            if (collectPrefetchThread) {
+                prefetchOwned = true;
+                trackerPrefetchHolding.store(true, std::memory_order_release);
+            }
+            if (profile) trackerAcquisitions.fetch_add(1, std::memory_order_relaxed);
+        }
     }
     ~TrackerLock() {
+        if (prefetchOwned) trackerPrefetchHolding.store(false, std::memory_order_release);
         if (lock.owns_lock()) publish();
     }
     TrackerLock(const TrackerLock&) = delete;
     TrackerLock& operator=(const TrackerLock&) = delete;
 
+    bool OwnsLock() const {
+        return lock.owns_lock();
+    }
+
     void Unlock() {
         publish();
+        if (prefetchOwned) {
+            trackerPrefetchHolding.store(false, std::memory_order_release);
+            prefetchOwned = false;
+        }
         lock.unlock();
     }
 
@@ -2195,6 +2222,7 @@ private:
 
     WriteTracker& tracker;
     std::unique_lock<AgcDriver::Mutex> lock;
+    bool prefetchOwned = false;
 };
 
 TrackerLock lockTracker(WriteTracker& tracker) {
@@ -2374,6 +2402,10 @@ struct CollectPrefetch {
     static constexpr std::size_t RangesPerEpoch = 8192;
     static constexpr std::size_t GapsBeforeDecay = 4096;
     static constexpr std::size_t KnownRanges = 1u << 16;
+    static constexpr std::size_t TrackedSlots = 256;
+    static constexpr std::uint64_t EfficiencyWindow = 64;
+    static constexpr std::uint64_t InitialBackoffBumps = 16;
+    static constexpr std::uint64_t MaxBackoffBumps = 256;
     std::mutex mutex;
     std::condition_variable wake;
     std::array<std::vector<std::pair<std::uint64_t, std::uint64_t>>, Slots> ranges;
@@ -2381,6 +2413,12 @@ struct CollectPrefetch {
     std::array<std::uint64_t, Slots> gaps{};
     std::size_t gapSamples = 0;
     std::unordered_map<std::uint64_t, std::uint64_t> lastWalk;
+    std::array<std::atomic<std::uint64_t>, TrackedSlots> trackedKeys{};
+    std::atomic<std::uint64_t> windowWalks{0};
+    std::atomic<std::uint64_t> windowHits{0};
+    std::atomic<std::uint64_t> backoffUntilBump{0};
+    std::uint64_t backoffBumps = 0;
+    std::uint64_t seenContention = 0;
     std::atomic<std::uint64_t> bumps{0};
     std::uint64_t served = 0;
     bool started = false;
@@ -2389,6 +2427,39 @@ struct CollectPrefetch {
 CollectPrefetch& collectPrefetch() {
     static auto* prefetch = new CollectPrefetch();
     return *prefetch;
+}
+
+std::uint64_t prefetchRangeKey(std::uint64_t first, std::uint64_t stop) {
+    return (first * 0x9e3779b97f4a7c15ull ^ stop) | 1ull;
+}
+
+void notePrefetchWalkedKey(std::uint64_t first, std::uint64_t stop) {
+    auto& prefetch = collectPrefetch();
+    const auto key = prefetchRangeKey(first, stop);
+    prefetch.trackedKeys[key & (CollectPrefetch::TrackedSlots - 1)].store(key, std::memory_order_relaxed);
+    prefetch.windowWalks.fetch_add(1, std::memory_order_relaxed);
+}
+
+void notePrefetchMemoHit(std::uint64_t first, std::uint64_t stop) {
+    auto& prefetch = collectPrefetch();
+    const auto key = prefetchRangeKey(first, stop);
+    auto& slot = prefetch.trackedKeys[key & (CollectPrefetch::TrackedSlots - 1)];
+    if (slot.load(std::memory_order_relaxed) != key) return;
+    auto expected = key;
+    if (slot.compare_exchange_strong(expected, 0, std::memory_order_relaxed)) {
+        prefetch.windowHits.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
+void resetPrefetchBackoff() {
+    auto& prefetch = collectPrefetch();
+    std::lock_guard lock(prefetch.mutex);
+    prefetch.backoffBumps = 0;
+    prefetch.backoffUntilBump.store(0, std::memory_order_relaxed);
+    prefetch.seenContention = prefetchContentionEvents.load(std::memory_order_relaxed);
+    prefetch.windowWalks.store(0, std::memory_order_relaxed);
+    prefetch.windowHits.store(0, std::memory_order_relaxed);
+    for (auto& slot : prefetch.trackedKeys) slot.store(0, std::memory_order_relaxed);
 }
 
 std::atomic<int> collectPrefetchSetting{-1};
@@ -2401,8 +2472,6 @@ bool collectPrefetchEnabled() {
 bool collectPrefetchWalking() {
     return collectPrefetchEnabled() && collectPrefetchSetting.load(std::memory_order_relaxed) != 0;
 }
-
-thread_local bool collectPrefetchThread = false;
 
 std::uint64_t prefetchPeriod(const CollectPrefetch& prefetch) {
     std::size_t best = 0;
@@ -2452,9 +2521,20 @@ Observation observe(std::uint64_t address, std::size_t bytes, bool memoized) {
     const auto since = shared && sharedCollectWalks.load(std::memory_order_relaxed) ? HostThreadSlot<std::uint64_t, CollectSinceSlot>::Get() : 0;
     if (shared && tracker.observedSince(first, stop, epoch, since, unwatchSerial.load(std::memory_order_acquire), GuestAllocations::GuestAllocationsGeneration_nid_postfix())) {
         collectMemoHits.fetch_add(1, std::memory_order_relaxed);
+        if (!collectPrefetchThread && collectPrefetchWalking()) notePrefetchMemoHit(first, stop);
         return {Status::Complete, tracker.stable.load(std::memory_order_acquire)};
     }
-    auto lock = lockTracker(tracker);
+    std::optional<TrackerLock> guard;
+    if (collectPrefetchThread) {
+        guard.emplace(tracker, std::try_to_lock);
+        if (!guard->OwnsLock()) {
+            collectPrefetchYielded = true;
+            return {Status::Uncovered, 0};
+        }
+    } else {
+        guard.emplace(tracker);
+    }
+    auto& lock = *guard;
     tracker.initialize();
     if (!tracker.watched || !tracker.covers(address, bytes)) return {Status::Uncovered, 0};
     syncObservationContext(tracker, unwatchSerial.load(std::memory_order_acquire), GuestAllocations::GuestAllocationsGeneration_nid_postfix());
@@ -2496,6 +2576,7 @@ Observation observe(std::uint64_t address, std::size_t bytes, bool memoized) {
     if (runs.empty()) {
         collectMemoHits.fetch_add(1, std::memory_order_relaxed);
         if (hitByTime) sharedWalkHits.fetch_add(1, std::memory_order_relaxed);
+        if (!collectPrefetchThread && collectPrefetchWalking()) notePrefetchMemoHit(first, stop);
     }
     std::optional<TimedAccess> timed;
     if (!runs.empty()) timed.emplace(CounterCollect, bytes);
@@ -2503,6 +2584,10 @@ Observation observe(std::uint64_t address, std::size_t bytes, bool memoized) {
     std::size_t done = 0;
     auto status = Status::Complete;
     for (auto& run : runs) {
+        if (collectPrefetchThread && trackerForegroundWaiters.load(std::memory_order_acquire) != 0) {
+            collectPrefetchYielded = true;
+            break;
+        }
         bool complete = walkWrites(tracker, run.first, run.stop, StampKind::Cpu);
         if (!complete && (run.first < first || run.stop > stop)) {
             run = {std::max(first, run.first), std::min(stop, run.stop), true};
@@ -2529,7 +2614,10 @@ Observation observe(std::uint64_t address, std::size_t bytes, bool memoized) {
         if (end > from) tracker.publishObserved(from, end - 1, tick, walkStarted);
     }
     if (collectPrefetchThread) {
-        if (done != 0) prefetchWalks.fetch_add(1, std::memory_order_relaxed);
+        if (done != 0) {
+            prefetchWalks.fetch_add(1, std::memory_order_relaxed);
+            notePrefetchWalkedKey(first, stop);
+        }
     } else if (shared && done != 0 && status == Status::Complete && collectPrefetchEnabled()) {
         notePrefetchRange(first, stop);
     }
@@ -2542,6 +2630,12 @@ void runCollectPrefetch() {
     auto& prefetch = collectPrefetch();
     std::vector<std::pair<std::uint64_t, std::uint64_t>> pending;
     std::unordered_set<std::uint64_t> seen;
+    const auto applyBackoff = [&](std::uint64_t bump) {
+        prefetch.backoffBumps = prefetch.backoffBumps == 0
+            ? CollectPrefetch::InitialBackoffBumps
+            : std::min(prefetch.backoffBumps * 2, CollectPrefetch::MaxBackoffBumps);
+        prefetch.backoffUntilBump.store(bump + prefetch.backoffBumps, std::memory_order_relaxed);
+    };
     for (;;) {
         std::uint64_t bump = 0;
         {
@@ -2551,6 +2645,20 @@ void runCollectPrefetch() {
             prefetch.served = bump;
             pending.clear();
             if (!collectPrefetchWalking()) continue;
+            const auto contention = prefetchContentionEvents.load(std::memory_order_relaxed);
+            if (contention != prefetch.seenContention) {
+                prefetch.seenContention = contention;
+                applyBackoff(bump);
+            }
+            const auto walks = prefetch.windowWalks.load(std::memory_order_relaxed);
+            if (walks >= CollectPrefetch::EfficiencyWindow) {
+                const auto hits = prefetch.windowHits.exchange(0, std::memory_order_relaxed);
+                prefetch.windowWalks.store(0, std::memory_order_relaxed);
+                if (hits * 4 < walks) applyBackoff(bump);
+                else if (hits * 2 >= walks) prefetch.backoffBumps /= 2;
+            }
+            if (bump < prefetch.backoffUntilBump.load(std::memory_order_relaxed)) continue;
+            if (trackerForegroundWaiters.load(std::memory_order_acquire) != 0) continue;
             const auto period = prefetchPeriod(prefetch);
             if (period == 0 || bump < period) continue;
             const auto source = bump - period;
@@ -2559,13 +2667,23 @@ void runCollectPrefetch() {
             pending = prefetch.ranges[slot];
         }
         seen.clear();
+        collectPrefetchYielded = false;
         HostThreadSlot<std::uint64_t, CollectEpochSlot>::Set(lastBumpedEpoch.load(std::memory_order_acquire));
         HostThreadSlot<std::uint64_t, CollectSinceSlot>::Set(SteadyNanoseconds());
         for (const auto& [first, stop] : pending) {
             if (prefetch.bumps.load(std::memory_order_acquire) != bump) break;
+            if (trackerForegroundWaiters.load(std::memory_order_acquire) != 0) {
+                collectPrefetchYielded = true;
+                break;
+            }
             if (!seen.insert(first * 0x9e3779b97f4a7c15ull ^ stop).second) continue;
             prefetchRanges.fetch_add(1, std::memory_order_relaxed);
             static_cast<void>(observe(first, static_cast<std::size_t>(stop - first), true));
+            if (collectPrefetchYielded) break;
+        }
+        if (collectPrefetchYielded) {
+            std::lock_guard lock(prefetch.mutex);
+            if (prefetch.backoffUntilBump.load(std::memory_order_relaxed) <= bump) applyBackoff(bump);
         }
     }
 }
@@ -2573,16 +2691,18 @@ void runCollectPrefetch() {
 void bumpCollectPrefetch() {
     if (!collectPrefetchEnabled()) return;
     auto& prefetch = collectPrefetch();
+    bool notify = false;
     {
         std::lock_guard lock(prefetch.mutex);
-        prefetch.bumps.fetch_add(1, std::memory_order_release);
+        const auto bump = prefetch.bumps.fetch_add(1, std::memory_order_release) + 1;
         if (!collectPrefetchWalking()) return;
         if (!prefetch.started) {
             prefetch.started = true;
             Libc::StartHostThread(runCollectPrefetch).detach();
         }
+        notify = bump >= prefetch.backoffUntilBump.load(std::memory_order_relaxed);
     }
-    prefetch.wake.notify_one();
+    if (notify) prefetch.wake.notify_one();
 }
 
 }
@@ -2816,6 +2936,7 @@ std::uint64_t CollectEpochBumps() {
 
 void SetCollectPrefetch(bool enabled) {
     collectPrefetchSetting.store(enabled ? 1 : 0, std::memory_order_relaxed);
+    if (enabled) resetPrefetchBackoff();
 }
 
 std::uint64_t CollectPrefetchWalks() {
