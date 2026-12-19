@@ -3,6 +3,7 @@
 #include "Recompiler.hpp"
 #include "Translation/InstructionTranslator.hpp"
 #include "BdaAbi.hpp"
+#include <spirv/unified1/spirv.hpp>
 #include <algorithm>
 #include <array>
 #include <cstdint>
@@ -90,9 +91,23 @@ std::vector<std::uint32_t> opcodeSequence(const IrProgram& program) {
     return sequence;
 }
 
+std::vector<std::uint32_t> interpolationModes(const IrProgram& program) {
+    std::vector<std::uint32_t> modes;
+    for (const auto& block : program.Blocks()) {
+        for (const auto* instruction : block->Instructions()) {
+            if (instruction->Opcode() != IrOpcode::FPInterpolateF32) continue;
+            const auto* mode = instruction->Argument(3)->Resolve();
+            if (mode->HasImmediate()) modes.push_back(mode->ImmediateU32());
+        }
+    }
+    return modes;
+}
+
 constexpr std::uint32_t endProgram = 0xbf810000;
 constexpr std::uint32_t getregMode = 0xb9141801;
 constexpr std::uint32_t vAddF32 = 0x06000300;
+constexpr std::uint32_t vMulF32 = 0x10000300;
+constexpr std::uint32_t vFractF32 = 0x7e004000;
 constexpr std::uint32_t vCvtF32I32 = 0x7e000b00;
 constexpr std::uint32_t vCvtF32U32 = 0x7e000d00;
 constexpr std::uint32_t vCvtF32F64 = 0x7e001f00;
@@ -115,12 +130,30 @@ void requireOpcode(std::uint32_t word, RdnaOpcode expected) {
 
 void verifyEncodings() {
     for (const auto& [word, opcode] : {std::pair{vAddF32, RdnaOpcode::VAddF32}, {vCvtF32I32, RdnaOpcode::VCvtF32I32}, {vCvtF32U32, RdnaOpcode::VCvtF32U32},
-                                       {vCvtF16F32, RdnaOpcode::VCvtF16F32}, {vAddF16, RdnaOpcode::VAddF16}, {roundMode(8), RdnaOpcode::SRoundMode}}) {
+                                       {vCvtF16F32, RdnaOpcode::VCvtF16F32}, {vAddF16, RdnaOpcode::VAddF16}, {vMulF32, RdnaOpcode::VMulF32},
+                                       {vFractF32, RdnaOpcode::VFractF32}, {roundMode(8), RdnaOpcode::SRoundMode}}) {
         const std::array<std::uint32_t, 2> code{word, endProgram};
         const auto decoded = RdnaInstructionDecoder{}.Decode(code);
         require(decoded.instructions.front().op == opcode, "test encoding " + std::to_string(word) + " does not decode to the expected opcode");
     }
     requireOpcode(0xba801801, RdnaOpcode::SSetregImm32B32);
+    const std::array<std::uint32_t, 3> fma{0xd54b000eu, 0x041a0b04u, endProgram};
+    require(RdnaInstructionDecoder{}.Decode(fma).instructions.front().op == RdnaOpcode::VFmaF32, "v_fma_f32 encoding does not decode");
+    for (const auto& [words, opcode] : {
+             std::pair{std::vector<std::uint32_t>{0x0e000300u, endProgram}, RdnaOpcode::VMulLegacyF32},
+             std::pair{std::vector<std::uint32_t>{0xd5500000u, 0x040a0300u, endProgram}, RdnaOpcode::VMullitF32},
+             std::pair{std::vector<std::uint32_t>{0xd56d6a00u, 0x040a0300u, endProgram}, RdnaOpcode::VDivScaleF32},
+             std::pair{std::vector<std::uint32_t>{0xc8000001u, endProgram}, RdnaOpcode::VInterpP1F32},
+             std::pair{std::vector<std::uint32_t>{0xc8010002u, endProgram}, RdnaOpcode::VInterpP2F32},
+             std::pair{std::vector<std::uint32_t>{0xd7420000u, 0x00020200u, endProgram}, RdnaOpcode::VInterpP1llF16},
+             std::pair{std::vector<std::uint32_t>{0xd7430000u, 0x040a0200u, endProgram}, RdnaOpcode::VInterpP1lvF16},
+             std::pair{std::vector<std::uint32_t>{0xb9810801u, endProgram}, RdnaOpcode::SSetregB32},
+             std::pair{std::vector<std::uint32_t>{0xb9810901u, endProgram}, RdnaOpcode::SSetregB32},
+             std::pair{std::vector<std::uint32_t>{0xb9813801u, endProgram}, RdnaOpcode::SSetregB32},
+         }) {
+        const auto decoded = RdnaInstructionDecoder{}.Decode(words);
+        require(decoded.instructions.front().op == opcode, "remaining directed test encoding does not decode to expected opcode");
+    }
     const std::array<std::uint32_t, 2> denorm{denormMode(12), endProgram};
     require(RdnaInstructionDecoder{}.Decode(denorm).instructions.front().op == RdnaOpcode::SDenormMode, "s_denorm_mode encoding does not decode");
     const std::array<std::uint32_t, 2> sgpr{0xb9800001, endProgram};
@@ -350,8 +383,276 @@ void verifyUntouchedFieldsStayAccepted() {
 
 void verifyUnmodelledDirectedRounding() {
     for (std::uint32_t directed = 1; directed < 4; ++directed) {
-        const std::array<std::uint32_t, 3> f32{roundMode(directed), vAddF32, endProgram};
+        const std::array<std::uint32_t, 4> f32{roundMode(directed), 0xcc134000u, 0x1c0e0501u, endProgram};
         expectRejected(f32, ShaderFloatMode{0xc0}, "does not model directed rounding", 4);
+    }
+}
+
+void verifyDirectedF32Arithmetic() {
+    for (const auto instruction : {vAddF32, vMulF32}) {
+        std::vector<std::vector<std::uint32_t>> modesByRounding;
+        for (std::uint32_t rounding = 1; rounding < 4; ++rounding) {
+            const std::array<std::uint32_t, 3> runtime{roundMode(rounding), instruction, endProgram};
+            const std::array<std::uint32_t, 2> declared{instruction, endProgram};
+            const auto lowered = translate(runtime, ShaderFloatMode{0xc0});
+            const auto directed = translate(declared, ShaderFloatMode{0xc0u | rounding});
+            require(opcodeSequence(lowered) == opcodeSequence(directed), "runtime f32 rounding does not match the declared rounding");
+            require(interpolationModes(lowered) == interpolationModes(directed), "runtime f32 rounding emits different interpolation mode constants than the declared rounding");
+            require(opcodeSequence(lowered) != opcodeSequence(translate(declared, ShaderFloatMode{0xc0})), "runtime f32 rounding did not change the arithmetic");
+            require(!interpolationModes(directed).empty(), "declared directed f32 rounding emits no interpolation mode constant");
+            modesByRounding.push_back(interpolationModes(directed));
+        }
+        require(modesByRounding[0] != modesByRounding[1] && modesByRounding[1] != modesByRounding[2] && modesByRounding[0] != modesByRounding[2],
+                "the interpolation mode constants do not follow the declared f32 rounding");
+    }
+    std::vector<std::vector<std::uint32_t>> fmaModesByRounding;
+    for (std::uint32_t rounding = 1; rounding < 4; ++rounding) {
+        const std::array<std::uint32_t, 4> runtime{roundMode(rounding), 0xd54b000eu, 0x041a0b04u, endProgram};
+        const std::array<std::uint32_t, 3> declared{0xd54b000eu, 0x041a0b04u, endProgram};
+        const auto lowered = translate(runtime, ShaderFloatMode{0xc0});
+        const auto directed = translate(declared, ShaderFloatMode{0xc0u | rounding});
+        require(opcodeSequence(lowered) == opcodeSequence(directed), "runtime f32 fma rounding does not match the declared rounding");
+        require(interpolationModes(lowered) == interpolationModes(directed), "runtime f32 fma rounding emits different interpolation mode constants than the declared rounding");
+        require(opcodeSequence(lowered) != opcodeSequence(translate(declared, ShaderFloatMode{0xc0})), "runtime f32 fma rounding did not change the arithmetic");
+        require(!interpolationModes(directed).empty(), "declared directed f32 fma rounding emits no interpolation mode constant");
+        fmaModesByRounding.push_back(interpolationModes(directed));
+    }
+    require(fmaModesByRounding[0] != fmaModesByRounding[1] && fmaModesByRounding[1] != fmaModesByRounding[2] && fmaModesByRounding[0] != fmaModesByRounding[2],
+            "the fma interpolation mode constants do not follow the declared f32 rounding");
+}
+
+IrProgram translateWithOptions(std::span<const std::uint32_t> code, const TranslateOptions& baseOptions) {
+    const auto decoded = RdnaInstructionDecoder{}.Decode(code);
+    const auto graph = GraphBuilder{}.Build(decoded);
+    return InstructionTranslator{}.Translate(decoded, graph, baseOptions);
+}
+
+void expectRejectedWithOptions(std::span<const std::uint32_t> code, const TranslateOptions& options, std::string_view diagnostic) {
+    try {
+        static_cast<void>(translateWithOptions(code, options));
+    } catch (const std::runtime_error& error) {
+        require(std::string(error.what()).find(diagnostic) != std::string::npos, "unexpected diagnostic: " + std::string(error.what()));
+        return;
+    }
+    throw std::runtime_error("expected rejection for diagnostic: " + std::string(diagnostic));
+}
+
+void verifyRemainingDirectedF32() {
+    constexpr std::uint32_t setUnknownRound32 = 0xb9810801u;
+    constexpr std::uint32_t setUnknownDenorm32 = 0xb9810901u;
+    constexpr std::uint32_t setUnknownAll32 = 0xb9813801u;
+    const auto computeOptions = [](std::optional<ShaderFloatMode> mode, bool denormPreserve = true) {
+        static const ShaderComputeInputInfo compute{};
+        TranslateOptions options;
+        options.stage = ShaderStageKind::Compute;
+        options.waveSize = 32;
+        options.floatMode = mode;
+        options.float32DenormPreserve = denormPreserve;
+        options.float64 = true;
+        options.inputInfo.compute = &compute;
+        return options;
+    };
+    const auto overflowImmediates = [](const IrProgram& program) {
+        std::vector<std::uint32_t> constants;
+        for (const auto& block : program.Blocks()) {
+            for (const auto* instruction : block->Instructions()) {
+                for (std::size_t i = 0; i < instruction->ArgumentCount(); ++i) {
+                    const auto* arg = instruction->Argument(i)->Resolve();
+                    if (!arg->HasImmediate()) continue;
+                    const std::uint32_t value = arg->ImmediateU32();
+                    if (value == 0x7f7fffffu || value == 0x7f800000u || value == 0xff7fffffu || value == 0xff800000u) constants.push_back(value);
+                }
+            }
+        }
+        return constants;
+    };
+    for (const auto words : {std::vector<std::uint32_t>{0x0e000300u}, std::vector<std::uint32_t>{0xd5500000u, 0x040a0300u}}) {
+        for (const std::uint32_t denorm : {0x00u, 0x10u, 0x20u, 0x30u}) {
+            std::vector<std::vector<std::uint32_t>> modesByRounding;
+            for (std::uint32_t rounding = 1u; rounding < 4u; ++rounding) {
+                std::vector<std::uint32_t> runtime{roundMode(rounding)};
+                runtime.insert(runtime.end(), words.begin(), words.end());
+                runtime.push_back(endProgram);
+                std::vector<std::uint32_t> declared(words.begin(), words.end());
+                declared.push_back(endProgram);
+                const auto lowered = translateWithOptions(runtime, computeOptions(ShaderFloatMode{denorm, true, true, false}));
+                const auto directed = translateWithOptions(declared, computeOptions(ShaderFloatMode{denorm | rounding, true, true, false}));
+                require(opcodeSequence(lowered) == opcodeSequence(directed), "runtime rounding disagrees with declared rounding for legacy/mullit f32");
+                require(interpolationModes(lowered) == interpolationModes(directed), "runtime interpolation mode disagrees for legacy/mullit f32");
+                require(!interpolationModes(directed).empty(), "missing interpolation mode constant for directed legacy/mullit f32");
+                modesByRounding.push_back(interpolationModes(directed));
+            }
+            require(modesByRounding[0] != modesByRounding[1] && modesByRounding[1] != modesByRounding[2] && modesByRounding[0] != modesByRounding[2],
+                    "legacy/mullit interpolation modes must distinguish rounding modes");
+        }
+        std::vector<std::uint32_t> unknownRound{setUnknownRound32};
+        unknownRound.insert(unknownRound.end(), words.begin(), words.end());
+        unknownRound.push_back(endProgram);
+        expectRejectedWithOptions(unknownRound, computeOptions(ShaderFloatMode{0x00u, true, true, false}), "reads MODE bits");
+        std::vector<std::uint32_t> unknownDenorm{setUnknownDenorm32};
+        unknownDenorm.insert(unknownDenorm.end(), words.begin(), words.end());
+        unknownDenorm.push_back(endProgram);
+        expectRejectedWithOptions(unknownDenorm, computeOptions(ShaderFloatMode{0x00u, true, true, false}), "reads MODE bits");
+        std::vector<std::uint32_t> declaredDenorm1(words.begin(), words.end());
+        declaredDenorm1.push_back(endProgram);
+        expectRejectedWithOptions(declaredDenorm1, computeOptions(ShaderFloatMode{0x11u, true, true, false}, false), "needs DenormPreserve 32");
+    }
+    {
+        const std::array<std::uint32_t, 2> divScale{0xd56d6a00u, 0x040a0300u};
+        for (const std::uint32_t denorm : {0x00u, 0x10u, 0x20u, 0x30u}) {
+            std::vector<std::vector<std::uint32_t>> overflowByRounding;
+            for (std::uint32_t rounding = 1u; rounding < 4u; ++rounding) {
+                const std::array<std::uint32_t, 4> runtime{roundMode(rounding), divScale[0], divScale[1], endProgram};
+                const std::array<std::uint32_t, 3> declared{divScale[0], divScale[1], endProgram};
+                const auto lowered = translateWithOptions(runtime, computeOptions(ShaderFloatMode{denorm, true, true, false}));
+                const auto directed = translateWithOptions(declared, computeOptions(ShaderFloatMode{denorm | rounding, true, true, false}));
+                require(opcodeSequence(lowered) == opcodeSequence(directed), "runtime rounding disagrees with declared rounding for v_div_scale_f32");
+                require(overflowImmediates(lowered) == overflowImmediates(directed), "runtime overflow constants disagree for v_div_scale_f32");
+                overflowByRounding.push_back(overflowImmediates(directed));
+            }
+            require(overflowByRounding[0] != overflowByRounding[1] && overflowByRounding[1] != overflowByRounding[2] && overflowByRounding[0] != overflowByRounding[2],
+                    "v_div_scale_f32 overflow constants must reflect directed rounding");
+        }
+        const std::array<std::uint32_t, 4> unknownRound{setUnknownRound32, divScale[0], divScale[1], endProgram};
+        expectRejectedWithOptions(unknownRound, computeOptions(ShaderFloatMode{0x00u, true, true, false}), "reads MODE bits");
+        const std::array<std::uint32_t, 4> declaredDenorm1{roundMode(1), divScale[0], divScale[1], endProgram};
+        expectRejectedWithOptions(declaredDenorm1, computeOptions(ShaderFloatMode{0x10u, true, true, false}, false), "needs DenormPreserve 32");
+    }
+    {
+        ShaderPixelInputInfo pixelInfo{};
+        pixelInfo.inputNum = 1u;
+        pixelInfo.interpolatorSettings[0] = 0x02u;
+        const auto pixelOptions = [&](std::optional<ShaderFloatMode> mode, bool fp16 = false) {
+            static ShaderPixelInputInfo fp16PixelInfo{};
+            fp16PixelInfo.inputNum = 1u;
+            fp16PixelInfo.interpolatorSettings[0] = fp16 ? 0x03080000u : 0x02u;
+            TranslateOptions options;
+            options.stage = ShaderStageKind::Pixel;
+            options.waveSize = 32;
+            options.floatMode = mode;
+            options.float32DenormPreserve = true;
+            options.float64 = true;
+            options.fragmentShaderBarycentricEnabled = false;
+            options.inputInfo.pixel = &fp16PixelInfo;
+            return options;
+        };
+        const std::array<std::uint32_t, 3> p1p2Declared{0xc8000001u, 0xc8010002u, endProgram};
+        const auto hostIr = opcodeSequence(translateWithOptions(p1p2Declared, pixelOptions(ShaderFloatMode{0x00u, true, true, false})));
+        require(std::find(hostIr.begin(), hostIr.end(), static_cast<std::uint32_t>(IrOpcode::InterpolateHostP1)) != hostIr.end(),
+                "round32=0 pixel interpolation should emit InterpolateHostP1");
+        std::vector<std::vector<std::uint32_t>> interpModes;
+        for (std::uint32_t rounding = 1u; rounding < 4u; ++rounding) {
+            const std::array<std::uint32_t, 4> runtime{roundMode(rounding), 0xc8000001u, 0xc8010002u, endProgram};
+            const auto lowered = translateWithOptions(runtime, pixelOptions(ShaderFloatMode{0x00u, true, true, false}));
+            const auto declared = translateWithOptions(p1p2Declared, pixelOptions(ShaderFloatMode{rounding, true, true, false}));
+            const auto loweredIr = opcodeSequence(lowered);
+            const auto directedIr = opcodeSequence(declared);
+            require(loweredIr == directedIr, "runtime directed p1/p2 f32 does not match declared rounding");
+            require(interpolationModes(lowered) == interpolationModes(declared), "runtime directed p1/p2 f32 mode differs from declared rounding");
+            require(std::find(directedIr.begin(), directedIr.end(), static_cast<std::uint32_t>(IrOpcode::InterpolateHostP1)) == directedIr.end(),
+                    "directed p1/p2 f32 must not emit InterpolateHostP1");
+            interpModes.push_back(interpolationModes(declared));
+        }
+        require(interpModes[0] != interpModes[1] && interpModes[1] != interpModes[2] && interpModes[0] != interpModes[2],
+                "directed p1/p2 f32 interpolation modes must distinguish rounding modes");
+        const std::array<std::uint32_t, 4> unknownRoundPixel{setUnknownRound32, 0xc8000001u, 0xc8010002u, endProgram};
+        expectRejectedWithOptions(unknownRoundPixel, pixelOptions(ShaderFloatMode{0x00u, true, true, false}), "reads MODE bits");
+        const std::array<std::uint32_t, 4> unknownDenormPixel{setUnknownDenorm32, 0xc8000001u, 0xc8010002u, endProgram};
+        static_cast<void>(translateWithOptions(unknownDenormPixel, pixelOptions(ShaderFloatMode{0x01u, true, true, false})));
+        for (const auto& [w0, w1] : {std::pair{0xd7420000u, 0x00020200u}, {0xd7430000u, 0x040a0200u}}) {
+            std::vector<std::uint32_t> modesSeen;
+            for (std::uint32_t rounding = 1u; rounding < 4u; ++rounding) {
+                const std::array<std::uint32_t, 4> runtime{roundMode(rounding), w0, w1, endProgram};
+                const std::array<std::uint32_t, 3> declared{w0, w1, endProgram};
+                const auto lowered = translateWithOptions(runtime, pixelOptions(ShaderFloatMode{0xf0u, true, true, false}, true));
+                const auto directed = translateWithOptions(declared, pixelOptions(ShaderFloatMode{0xf0u | rounding, true, true, false}, true));
+                require(interpolationModes(lowered) == interpolationModes(directed) && interpolationModes(directed).size() == 1u,
+                        "directed f16->f32 interpolation mode mismatch");
+                modesSeen.push_back(interpolationModes(directed).front());
+            }
+            require(modesSeen[0] == ((1u << InterpolationRound32Shift) | 1u) && modesSeen[1] == ((2u << InterpolationRound32Shift) | 1u) &&
+                    modesSeen[2] == ((3u << InterpolationRound32Shift) | 1u),
+                    "directed f16->f32 interpolation mode did not encode InterpolationRound32Shift");
+        }
+        static constexpr std::array<std::uint32_t, 4> capabilities{
+            static_cast<std::uint32_t>(spv::CapabilityShader),
+            static_cast<std::uint32_t>(spv::CapabilityFloat64),
+            static_cast<std::uint32_t>(spv::CapabilityInt64),
+            static_cast<std::uint32_t>(spv::CapabilityFragmentBarycentricKHR),
+        };
+        static constexpr std::array<std::string_view, 1> extensions{"VK_KHR_fragment_shader_barycentric"};
+        SpirvTarget target{};
+        target.vulkanVersion = (1u << 22u) | (3u << 12u);
+        target.spirvVersion = 0x00010500u;
+        target.subgroupSize = 32;
+        target.supportedCapabilities = capabilities;
+        target.supportedExtensions = extensions;
+        target.fragmentShaderBarycentricEnabled = true;
+        target.hostInterpolationFirst = true;
+        target.float32DenormPreserve = true;
+        ShaderPixelStageInfo stagePixel{};
+        stagePixel.interpolatorCount = 1u;
+        stagePixel.interpolatorSettings[0] = 0x02u;
+        stagePixel.wave32 = true;
+        stagePixel.inputAddr = PixelInputBit(PixelInput::PerspectiveCenter);
+        stagePixel.hasPerspectiveCenterVgpr = true;
+        stagePixel.targetOutputMode[0] = 4u;
+        stagePixel.targetExportMapping[0] = 0xfu;
+        const std::array<std::uint32_t, 5> psDraw{0xc8080000u, 0xc8090001u, 0xf800180fu, 0x02020202u, endProgram};
+        const std::array<std::uint32_t, 6> psDrawRuntime{roundMode(1), 0xc8080000u, 0xc8090001u, 0xf800180fu, 0x02020202u, endProgram};
+        const auto loadsBarycentricBuiltin = [](const RecompileResult& compiled) {
+            const auto words = compiled.spirv.Words();
+            std::vector<std::uint32_t> barycentricPointers;
+            for (std::size_t offset = 5; offset < words.size();) {
+                const auto count = words[offset] >> 16u;
+                require(count != 0u && count <= words.size() - offset, "invalid SPIR-V instruction size");
+                const auto op = static_cast<spv::Op>(words[offset] & 0xffffu);
+                if (op == spv::OpDecorate && count == 4u && words[offset + 2u] == spv::DecorationBuiltIn &&
+                    (words[offset + 3u] == spv::BuiltInBaryCoordKHR || words[offset + 3u] == spv::BuiltInBaryCoordNoPerspKHR)) {
+                    barycentricPointers.push_back(words[offset + 1u]);
+                }
+                const bool readsPointer = op == spv::OpLoad || op == spv::OpAccessChain || op == spv::OpInBoundsAccessChain;
+                if (readsPointer && count >= 4u && std::ranges::find(barycentricPointers, words[offset + 3u]) != barycentricPointers.end()) {
+                    if (op == spv::OpLoad) return true;
+                    barycentricPointers.push_back(words[offset + 2u]);
+                }
+                offset += count;
+            }
+            return false;
+        };
+        const auto interpolationRounds = [](const RecompileResult& compiled) {
+            const auto words = compiled.spirv.Words();
+            const std::string_view bytes(reinterpret_cast<const char*>(words.data()), words.size_bytes());
+            constexpr std::string_view prefix = "interpolate_f32_mode_";
+            std::vector<std::uint32_t> rounds;
+            for (auto at = bytes.find(prefix); at != std::string_view::npos; at = bytes.find(prefix, at + 1u)) {
+                auto digit = at + prefix.size();
+                if (digit >= bytes.size() || bytes[digit] < '0' || bytes[digit] > '9') continue;
+                std::uint32_t mode = 0u;
+                for (; digit < bytes.size() && bytes[digit] >= '0' && bytes[digit] <= '9'; ++digit) mode = mode * 10u + static_cast<std::uint32_t>(bytes[digit] - '0');
+                rounds.push_back((mode >> InterpolationRound32Shift) & 3u);
+            }
+            return rounds;
+        };
+        const auto roundsUpOnly = [&](const RecompileResult& compiled) {
+            const auto rounds = interpolationRounds(compiled);
+            return !rounds.empty() && std::ranges::all_of(rounds, [](std::uint32_t rounding) { return rounding == 1u; });
+        };
+        RecompileRequest request{{ShaderStage::Fragment, 0x30000, psDraw, 0, {}}, {32, 0, {}, std::nullopt, stagePixel, std::nullopt, {}}, target, {0, 0, 0, 128}, {}, false};
+        request.context.floatMode = ShaderFloatMode{0x00u, true, true, false};
+        const auto compiledNearest = Recompile(request);
+        require(!compiledNearest.barycentricEmulation.active && !loadsBarycentricBuiltin(compiledNearest) && interpolationRounds(compiledNearest).empty() &&
+                    std::ranges::any_of(compiledNearest.fragmentParameters, [](const FragmentParameter& parameter) { return !parameter.perVertex; }),
+                "round32=0 pixel shader must keep host interpolation");
+        request.context.floatMode = ShaderFloatMode{0x01u, true, true, false};
+        const auto compiledDirected = Recompile(request);
+        require(!compiledDirected.barycentricEmulation.active && loadsBarycentricBuiltin(compiledDirected) && roundsUpOnly(compiledDirected),
+                "directed p1/p2 f32 pixel shader must fall back to barycentric builtins on barycentric-capable target");
+        request.shader = {ShaderStage::Fragment, 0x31000, psDrawRuntime, 0, {}};
+        request.context.floatMode = ShaderFloatMode{0x00u, true, true, false};
+        const auto compiledRuntime = Recompile(request);
+        require(!compiledRuntime.barycentricEmulation.active && loadsBarycentricBuiltin(compiledRuntime) && roundsUpOnly(compiledRuntime),
+                "runtime s_round_mode directed p1/p2 f32 pixel shader must fall back to barycentric builtins");
     }
 }
 
@@ -552,14 +853,14 @@ int main() {
         const char* name;
         void (*run)();
     };
-    constexpr std::array<Check, 25> checks{{
+    constexpr std::array<Check, 27> checks{{
         {"encodings", verifyEncodings}, {"reads", verifyReads}, {"dynamicWrites", verifyDynamicWrites},
         {"partialOverwrite", verifyDynamicWriteSurvivesPartialOverwrite}, {"immediateWrites", verifyImmediateWrites},
         {"denormalImmediateWrites", verifyDenormalImmediateWrites}, {"roundInstruction", verifyRoundInstruction},
         {"denormInstruction", verifyDenormInstruction}, {"unsupportedReads", verifyUnsupportedReads}, {"branch", verifyBranch},
         {"diamond", verifyDiamond}, {"directed32", verifyRoundingBeforeDirected32Use}, {"restored", verifyRoundingRestoredBeforeUse},
         {"untouchedFields", verifyUntouchedFieldsStayAccepted}, {"unmodelled", verifyUnmodelledDirectedRounding}, {"directed64", verifyDirectedF64Arithmetic},
-        {"directedF16", verifyDirectedF16Conversion}, {"denormBeforeUse", verifyDenormBeforeUse}, {"denormDiamond", verifyDenormDiamond},
+        {"directedF16", verifyDirectedF16Conversion}, {"directedF32", verifyDirectedF32Arithmetic}, {"remainingDirectedF32", verifyRemainingDirectedF32}, {"denormBeforeUse", verifyDenormBeforeUse}, {"denormDiamond", verifyDenormDiamond},
         {"loop", verifyRoundingInLoop}, {"propagation", verifyRecompilePropagation}, {"denormalAfterRounding", verifyDenormalReadsAfterRoundingWrites},
         {"outputModifierRounding", verifyOutputModifierRounding},
         {"statusBitfields", verifyStatusBitfieldReads},
