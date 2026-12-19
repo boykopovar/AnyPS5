@@ -2087,7 +2087,231 @@ void CheckOrdinarySymlinkParent() {
 }
 #endif
 
+#ifndef _WIN32
+void CheckDirectoryDescriptorSearchPermission() {
+    if (::geteuid() == 0) return;
+    const auto stamp = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    const std::filesystem::path tree("anyps5-dirfd-search-" + stamp);
+    Require(std::filesystem::create_directories(tree / "child"));
+    {
+        std::ofstream out(tree / "marker.txt");
+        out << "MARKER";
+    }
+    std::filesystem::permissions(tree / "child", std::filesystem::perms::owner_read, std::filesystem::perm_options::replace);
+    FileStat status{};
+    Require(fstatat_nid_postfix(-100, (tree / "child").string().c_str(), &status, 0) == 0);
+    Require(fstatat_nid_postfix(-100, (tree / "marker.txt").string().c_str(), &status, 0) == 0);
+    const int directory = sceKernelOpen(tree.string().c_str(), SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_DIRECTORY, 0);
+    Require(directory >= 0);
+    *__error_nid_postfix() = 0;
+    Require(fstatat_nid_postfix(directory, "child/../marker.txt", &status, 0) == -1 && Error() == 13);
+    *__error_nid_postfix() = 0;
+    Require(openat_nid_postfix(directory, "child/../marker.txt", SCE_KERNEL_O_RDONLY) == -1 && Error() == 13);
+    *__error_nid_postfix() = 0;
+    Require(fstatat_nid_postfix(directory, "child/.", &status, 0) == -1 && Error() == 13);
+    Require(sceKernelClose(directory) == 0);
+    std::filesystem::permissions(tree / "child", std::filesystem::perms::owner_all, std::filesystem::perm_options::replace);
+    Require(std::filesystem::remove_all(tree) != 0);
+}
+
+void CheckDirectoryDescriptorAnchoredSearchPermission() {
+    if (::geteuid() == 0) return;
+    const auto stamp = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    const std::filesystem::path own("anyps5-dirfd-anchored-search-" + stamp);
+    const std::filesystem::path aliased = std::filesystem::path("..") / ("anyps5-dirfd-anchored-search-alias-" + stamp);
+    Require(std::filesystem::create_directories(own / "inner" / "child"));
+    Require(std::filesystem::create_directory(aliased));
+    {
+        std::ofstream out(own / "inner" / "marker.txt");
+        out << "MARKER";
+    }
+    const std::string mount = "/" + own.generic_string();
+    const int directory = sceKernelOpen((own / "inner").string().c_str(), SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_DIRECTORY, 0);
+    Require(directory >= 0);
+    AddPathAlias_nid_no_patch(mount.c_str(), std::filesystem::canonical(aliased).string().c_str());
+    std::filesystem::permissions(own / "inner" / "child", std::filesystem::perms::owner_read, std::filesystem::perm_options::replace);
+    FileStat status{};
+    *__error_nid_postfix() = 0;
+    Require(fstatat_nid_postfix(directory, "child/../marker.txt", &status, 0) == -1 && Error() == 13);
+    *__error_nid_postfix() = 0;
+    Require(openat_nid_postfix(directory, "child/../marker.txt", SCE_KERNEL_O_RDONLY) == -1 && Error() == 13);
+    *__error_nid_postfix() = 0;
+    Require(fstatat_nid_postfix(directory, "child/.", &status, 0) == -1 && Error() == 13);
+    Require(sceKernelClose(directory) == 0);
+    std::filesystem::permissions(own / "inner" / "child", std::filesystem::perms::owner_all, std::filesystem::perm_options::replace);
+    RemovePathAlias_nid_no_patch(mount.c_str());
+    Require(std::filesystem::remove_all(aliased) != 0);
+    Require(std::filesystem::remove_all(own) != 0);
+}
+#endif
+
+void CheckDirectoryDescriptorChildAlias() {
+    const auto stamp = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    const std::filesystem::path base("anyps5-dirfd-child-" + stamp);
+    const std::filesystem::path volume = std::filesystem::path("..") / ("anyps5-dirfd-child-volume-" + stamp);
+    Require(std::filesystem::create_directories(base / "child"));
+    Require(std::filesystem::create_directory(volume));
+    {
+        std::ofstream out(base / "child" / "marker.txt");
+        out << "OWNER";
+    }
+    {
+        std::ofstream out(volume / "marker.txt");
+        out << "OTHER";
+    }
+    const std::string mount = "/" + base.generic_string() + "/child";
+    AddPathAlias_nid_no_patch(mount.c_str(), std::filesystem::canonical(volume).string().c_str());
+    const int directory = sceKernelOpen(base.string().c_str(), SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_DIRECTORY, 0);
+    Require(directory >= 0);
+    const int opened = openat_nid_postfix(directory, "child/marker.txt", SCE_KERNEL_O_RDONLY);
+    Require(opened >= 0);
+    char text[5]{};
+    Require(sceKernelRead(opened, text, sizeof(text)) == sizeof(text) && std::memcmp(text, "OTHER", sizeof(text)) == 0);
+    Require(sceKernelClose(opened) == 0);
+    FileStat status{};
+    Require(fstatat_nid_postfix(directory, "child/marker.txt", &status, 0) == 0 && status.st_size == 5);
+    const int absolute = open_nid_postfix((mount + "/marker.txt").c_str(), 0, 0);
+    Require(absolute >= 0);
+    char absoluteText[5]{};
+    Require(sceKernelRead(absolute, absoluteText, sizeof(absoluteText)) == sizeof(absoluteText) && std::memcmp(absoluteText, "OTHER", sizeof(absoluteText)) == 0);
+    Require(sceKernelClose(absolute) == 0);
+    Require(sceKernelClose(directory) == 0);
+    RemovePathAlias_nid_no_patch(mount.c_str());
+    Require(std::filesystem::remove_all(volume) != 0);
+    Require(std::filesystem::remove_all(base) != 0);
+}
+
+void CheckDirectoryDescriptorAliasRemap() {
+    const auto stamp = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    const std::filesystem::path first = std::filesystem::path("..") / ("anyps5-dirfd-remap-a-" + stamp);
+    const std::filesystem::path second = std::filesystem::path("..") / ("anyps5-dirfd-remap-b-" + stamp);
+    Require(std::filesystem::create_directories(first / "sub"));
+    Require(std::filesystem::create_directories(second / "sub"));
+    {
+        std::ofstream out(first / "sub" / "marker.txt");
+        out << "OWNER";
+    }
+    {
+        std::ofstream out(second / "sub" / "marker.txt");
+        out << "OTHER";
+    }
+    const std::string mount = "/anyps5-dirfd-remap-" + stamp;
+    const std::string firstRoot = std::filesystem::canonical(first).string();
+    const std::string secondRoot = std::filesystem::canonical(second).string();
+    AddPathAlias_nid_no_patch(mount.c_str(), firstRoot.c_str());
+    const int directory = sceKernelOpen((mount + "/sub").c_str(), SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_DIRECTORY, 0);
+    Require(directory >= 0);
+    std::atomic<bool> stop{false};
+    const auto flip = [&] {
+        while (!stop.load(std::memory_order_acquire)) {
+            AddPathAlias_nid_no_patch(mount.c_str(), secondRoot.c_str());
+            AddPathAlias_nid_no_patch(mount.c_str(), firstRoot.c_str());
+        }
+    };
+    std::thread flipper(flip);
+    std::thread secondFlipper(flip);
+    int mismatches = 0;
+    for (int attempt = 0; attempt < 100000; ++attempt) {
+        const int opened = openat_nid_postfix(directory, "marker.txt", SCE_KERNEL_O_RDONLY);
+        Require(opened >= 0);
+        char text[5]{};
+        if (sceKernelRead(opened, text, sizeof(text)) != sizeof(text) || std::memcmp(text, "OWNER", sizeof(text)) != 0) ++mismatches;
+        Require(sceKernelClose(opened) == 0);
+    }
+    stop.store(true, std::memory_order_release);
+    flipper.join();
+    secondFlipper.join();
+    Require(mismatches == 0);
+    Require(sceKernelClose(directory) == 0);
+    RemovePathAlias_nid_no_patch(mount.c_str());
+    Require(std::filesystem::remove_all(second) != 0);
+    Require(std::filesystem::remove_all(first) != 0);
+}
+
+#ifdef _WIN32
+void CheckDirectoryDescriptorAnchoredFileParent() {
+    const auto stamp = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    const std::filesystem::path own("anyps5-dirfd-fileparent-" + stamp);
+    const std::filesystem::path aliased = std::filesystem::path("..") / ("anyps5-dirfd-fileparent-alias-" + stamp);
+    Require(std::filesystem::create_directory(own));
+    Require(std::filesystem::create_directory(aliased));
+    {
+        std::ofstream out(own / "file");
+        out << "TOPTOP";
+    }
+    const std::string mount = "/" + own.generic_string();
+    const int directory = sceKernelOpen(own.string().c_str(), SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_DIRECTORY, 0);
+    Require(directory >= 0);
+    AddPathAlias_nid_no_patch(mount.c_str(), std::filesystem::canonical(aliased).string().c_str());
+    FileStat status{};
+    *__error_nid_postfix() = 0;
+    Require(fstatat_nid_postfix(directory, "file/x/../file", &status, 0) == -1 && Error() == 20);
+    *__error_nid_postfix() = 0;
+    Require(openat_nid_postfix(directory, "file/x/../file", SCE_KERNEL_O_RDONLY) == -1 && Error() == 20);
+    *__error_nid_postfix() = 0;
+    Require(fstatat_nid_postfix(directory, "file/.", &status, 0) == -1 && Error() == 20);
+    Require(sceKernelClose(directory) == 0);
+    RemovePathAlias_nid_no_patch(mount.c_str());
+    Require(std::filesystem::remove_all(aliased) != 0);
+    Require(std::filesystem::remove_all(own) != 0);
+}
+
+void CheckDirectoryDescriptorCaseFoldedAlias() {
+    const auto stamp = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    const std::filesystem::path tree = std::filesystem::path("..") / ("anyps5-dirfd-case-" + stamp);
+    Require(std::filesystem::create_directory(tree));
+    const auto sensitiveHandle = CreateFileW(std::filesystem::absolute(tree).c_str(), FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (sensitiveHandle == INVALID_HANDLE_VALUE) {
+        Require(std::filesystem::remove(tree));
+        return;
+    }
+    FILE_CASE_SENSITIVE_INFO information{};
+    information.Flags = FILE_CS_FLAG_CASE_SENSITIVE_DIR;
+    DWORD returned = 0;
+    const bool sensitive = DeviceIoControl(sensitiveHandle, FSCTL_SET_CASE_SENSITIVE_DIR, &information, sizeof(information), nullptr, 0, &returned, nullptr) != FALSE;
+    CloseHandle(sensitiveHandle);
+    if (!sensitive) {
+        Require(std::filesystem::remove(tree));
+        return;
+    }
+    Require(std::filesystem::create_directories(tree / "Mount" / "sub"));
+    Require(std::filesystem::create_directories(tree / "mount" / "sub"));
+    {
+        std::ofstream out(tree / "Mount" / "sub" / "marker.txt");
+        out << "OTHER";
+    }
+    {
+        std::ofstream out(tree / "mount" / "sub" / "marker.txt");
+        out << "OWNER";
+    }
+    std::error_code identityError;
+    Require(!std::filesystem::equivalent(tree / "Mount", tree / "mount", identityError) && !identityError);
+    const std::string mount = "/anyps5-dirfd-case-mount-" + stamp;
+    AddPathAlias_nid_no_patch(mount.c_str(), std::filesystem::canonical(tree / "Mount").string().c_str());
+    const int directory = sceKernelOpen(std::filesystem::absolute(tree / "mount" / "sub").string().c_str(), SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_DIRECTORY, 0);
+    Require(directory >= 0);
+    const int opened = openat_nid_postfix(directory, "marker.txt", SCE_KERNEL_O_RDONLY);
+    Require(opened >= 0);
+    char text[5]{};
+    Require(sceKernelRead(opened, text, sizeof(text)) == sizeof(text) && std::memcmp(text, "OWNER", sizeof(text)) == 0);
+    Require(sceKernelClose(opened) == 0);
+    FileStat status{};
+    Require(fstatat_nid_postfix(directory, "marker.txt", &status, 0) == 0 && status.st_size == 5);
+    Require(sceKernelClose(directory) == 0);
+    RemovePathAlias_nid_no_patch(mount.c_str());
+    Require(std::filesystem::remove_all(tree) != 0);
+}
+#endif
+
 int main() {
+    const auto fixture = std::filesystem::absolute("anyps5-kernel-sys-fixture-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    Require(std::filesystem::create_directory(fixture));
+    Require(std::filesystem::create_directory(fixture / "root"));
+    Require(std::filesystem::create_directory(fixture / "outside"));
+    std::error_code fixtureError;
+    std::filesystem::current_path(fixture / "root", fixtureError);
+    Require(!fixtureError);
 #ifdef _WIN32
     auto hostDirectorySpelling = std::filesystem::current_path().native();
     CharUpperBuffW(hostDirectorySpelling.data(), static_cast<DWORD>(hostDirectorySpelling.size()));
@@ -3003,6 +3227,16 @@ int main() {
     CheckDirectoryDescriptorResolveErrors();
     CheckDirectoryDescriptorShadowedRoot();
     CheckDirectoryDescriptorReverseAlias();
+    CheckDirectoryDescriptorChildAlias();
+    CheckDirectoryDescriptorAliasRemap();
+#ifndef _WIN32
+    CheckDirectoryDescriptorSearchPermission();
+    CheckDirectoryDescriptorAnchoredSearchPermission();
+#endif
+#ifdef _WIN32
+    CheckDirectoryDescriptorAnchoredFileParent();
+    CheckDirectoryDescriptorCaseFoldedAlias();
+#endif
 #ifndef _WIN32
     CheckDirectoryDescriptorSymlinkAnchoredParent();
     CheckDirectoryDescriptorAnchoredSymlinkParent();
@@ -3051,5 +3285,9 @@ int main() {
         Require(!std::filesystem::exists(std::filesystem::symlink_status(throughLink)));
     }
     RemoveTree(root);
+    std::error_code teardownError;
+    std::filesystem::current_path(fixture.parent_path(), teardownError);
+    Require(!teardownError);
+    Require(std::filesystem::remove_all(fixture) != 0);
     return 0;
 }
