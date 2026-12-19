@@ -365,6 +365,7 @@ std::vector<std::uint32_t> SpirvEmitter::Emit(const IrProgram& program, const Sh
     if (state.narrowWave) state.requirements.subgroupLocalInvocationId = true;
     state.bdaSpanReadInline = state.laneCount == 2u && target.twoLaneSpanReadInline;
     state.allowBdaLookupUnroll = target.allowBdaLookupUnroll;
+    state.inlineNanRepairs = target.inlineNanRepairs;
     if (state.spannedWave) {
         state.requirements.subgroupLocalInvocationId = true;
         state.requirements.subgroupBallot = true;

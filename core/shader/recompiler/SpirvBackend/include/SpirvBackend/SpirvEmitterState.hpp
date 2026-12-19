@@ -153,6 +153,7 @@ struct SpirvEmitterState {
     bool bdaSpanReadInline = false;
     std::uint32_t splitWaves = 1;
     bool allowBdaLookupUnroll = false;
+    bool inlineNanRepairs = false;
     std::uint32_t spannedExchangeVariable = 0;
     std::uint32_t spannedBallotVariable = 0;
     std::uint32_t spannedBallotParityVariable = 0;

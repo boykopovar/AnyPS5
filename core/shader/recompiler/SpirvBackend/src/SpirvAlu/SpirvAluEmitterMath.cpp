@@ -1864,8 +1864,9 @@ std::uint32_t SampleNanQuery(SpirvValueEmitContext& ctx, const IrValue* source, 
 }
 
 std::uint32_t EmitSampleNanQuery(SpirvValueEmitContext& ctx, const IrValue& inst) {
-    const auto fallback = inst.Opcode() == IrOpcode::FPIsNan32 ? EmitFPIsNan32(ctx.state, ctx.Arg(inst, 0)) : EmitUGreaterThan32(ctx.state, ctx.Arg(inst, 0), ctx.Arg(inst, 1));
     const auto source = NanQuerySource(&inst);
+    const bool floatSource = ctx.state.inlineNanRepairs && source != nullptr && source->Opcode() == IrOpcode::BitCastU32F32;
+    const auto fallback = inst.Opcode() == IrOpcode::FPIsNan32 ? EmitFPIsNan32(ctx.state, ctx.Arg(inst, 0)) : floatSource ? EmitFPIsNan32(ctx.state, ctx.Def(source->Argument(0))) : EmitUGreaterThan32(ctx.state, ctx.Arg(inst, 0), ctx.Arg(inst, 1));
     return source != nullptr ? SampleNanQuery(ctx, source, fallback) : fallback;
 }
 

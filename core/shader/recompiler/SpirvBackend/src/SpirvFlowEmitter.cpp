@@ -1344,7 +1344,7 @@ void EmitStructuredBlock(SpirvValueEmitContext& ctx, StructuredFunctionState& fu
     std::unordered_map<const IrValue*, std::vector<const IrValue*>> regions;
     std::unordered_set<const IrValue*> grouped;
     const auto* info = BlockInfoFor(state.program, block);
-    if (state.laneCount == 1u && !state.continueTarget && info != nullptr && !info->terminator.loopHeader) {
+    if (state.laneCount == 1u && !state.inlineNanRepairs && !state.continueTarget && info != nullptr && !info->terminator.loopHeader) {
         std::vector<const IrValue*> region;
         const auto finish = [&] {
             if (region.size() > 1u) {
@@ -1601,7 +1601,7 @@ std::uint32_t EmitNanPropagateF32(SpirvValueEmitContext& ctx, const IrValue& ins
     bool anySource = false;
     for (std::uint32_t index = 0; index < count; ++index) anySource = anySource || mayBeNan(index);
     const auto bits = Unary(state, spv::OpBitcast, u32, result);
-    const auto resultNan = isNan(bits);
+    const auto resultNan = state.inlineNanRepairs ? EmitFPIsNan32(state, result) : isNan(bits);
     if (!anySource) return Unary(state, spv::OpBitcast, TypeF32(state), Select(state, u32, resultNan, ConstantU32(state, 0xffc00000u), bits));
     auto propagated = ConstantU32(state, 0xffc00000u);
     const bool guardedAddend = count == 3u && !(inst.Argument(2)->Resolve()->HasImmediate() && !inst.Argument(2)->Resolve()->ImmediateBool());
@@ -1615,7 +1615,7 @@ std::uint32_t EmitNanPropagateF32(SpirvValueEmitContext& ctx, const IrValue& ins
         if (!mayBeNan(index) || repeatsEarlier(index)) continue;
         const IrValue* source = inst.Argument(3u + index)->Resolve();
         const auto sourceBits = source->HasImmediate() ? ConstantU32(state, source->ImmediateU32()) : Unary(state, spv::OpBitcast, u32, sources[index]);
-        auto selected = isNan(sourceBits);
+        auto selected = state.inlineNanRepairs && !source->HasImmediate() ? EmitFPIsNan32(state, sources[index]) : isNan(sourceBits);
         if (guardedAddend && index == 2u) selected = Binary(state, spv::OpLogicalAnd, boolean, selected, Unary(state, spv::OpLogicalNot, boolean, invalid));
         propagated = Select(state, u32, selected, sourceBits, propagated);
     }

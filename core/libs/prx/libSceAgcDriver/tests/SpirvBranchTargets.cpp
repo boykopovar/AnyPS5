@@ -57,7 +57,7 @@ std::vector<std::uint32_t> recompile(std::span<const std::uint32_t> code) {
 
 enum class SampleSelection { Plain, Entry, Arithmetic, EntryLoop, Loop };
 
-void requireUniformSampleSelection(SampleSelection shape) {
+void requireUniformSampleSelection(SampleSelection shape, bool inlineNanRepairs = false) {
     const bool selected = shape != SampleSelection::Plain;
     const bool arithmetic = shape == SampleSelection::Arithmetic;
     const bool loop = shape == SampleSelection::EntryLoop || shape == SampleSelection::Loop;
@@ -161,6 +161,7 @@ void requireUniformSampleSelection(SampleSelection shape) {
     target.vulkanVersion = 0x00401000u;
     target.spirvVersion = 0x00010300u;
     target.subgroupSize = 32u;
+    target.inlineNanRepairs = inlineNanRepairs;
     std::vector<std::uint32_t> words;
     try {
         words = SpirvEmitter().Emit(program, inputs, bindings, target);
@@ -191,7 +192,7 @@ void requireUniformSampleSelection(SampleSelection shape) {
         cursor += count;
     }
     require(loop ? loopLabel != 0u && backedgeFound : loopLabel == 0u, "uniform sample selection: unexpected loop structure");
-    require(selections == (selected && !loop ? 1u : 0u) + (arithmetic ? 1u : 0u), "uniform sample selection: unexpected guarded sample region count");
+    require(selections == (selected && !loop ? 1u : 0u) + (arithmetic && !inlineNanRepairs ? 1u : 0u), "uniform sample selection: unexpected guarded region count");
 #if ANYPS5_ENABLE_SPIRV_TOOLS
     std::string diagnostics;
     spvtools::SpirvTools validator(SPV_ENV_VULKAN_1_1);
@@ -325,6 +326,7 @@ int main() {
         requireUniformSampleSelection(SampleSelection::Plain);
         requireUniformSampleSelection(SampleSelection::Entry);
         requireUniformSampleSelection(SampleSelection::Arithmetic);
+        requireUniformSampleSelection(SampleSelection::Arithmetic, true);
         requireUniformSampleSelection(SampleSelection::EntryLoop);
         requireUniformSampleSelection(SampleSelection::Loop);
         constexpr std::array<std::uint32_t, 2> zeroOffsetBranch{0xbf840000u, 0xbf810000u};
