@@ -274,6 +274,7 @@ IrProgram PrepareResourceProgram(const RecompileRequest& request) {
 }
 
 IrProgram PrepareResourceProgram(const RecompileRequest& request, ShaderPreparationContext* preparation) {
+    const std::optional<ScopedGcnGuestShadersOverride> gcnOverride = request.gcnGuestShaders ? std::optional<ScopedGcnGuestShadersOverride>(std::in_place, *request.gcnGuestShaders) : std::nullopt;
     frontEndBuilds.fetch_add(1, std::memory_order_relaxed);
     ShaderPreparationContext local;
     auto& context = preparation != nullptr ? *preparation : local;
@@ -2902,6 +2903,7 @@ std::uint64_t MetadataBytes(const RecompileResult& result) {
 }
 
 std::shared_ptr<const IrResourcePlan> GetResourcePlan(const RecompileRequest& request) {
+    const std::optional<ScopedGcnGuestShadersOverride> gcnOverride = request.gcnGuestShaders ? std::optional<ScopedGcnGuestShadersOverride>(std::in_place, *request.gcnGuestShaders) : std::nullopt;
     static_cast<void>(RequestInputInfo(request));
     if (request.useCache) {
         const auto source = getSource(request);
@@ -2943,6 +2945,7 @@ void materializeCapture(ResourceCapture& capture, const SrtRuntime& runtime, boo
 static std::shared_ptr<const ResourceCapture> captureResources(const RecompileRequest& request, const SrtRuntime& runtime);
 
 std::shared_ptr<const ResourceCapture> CaptureResources(const RecompileRequest& request, const SrtRuntime& runtime) {
+    const std::optional<ScopedGcnGuestShadersOverride> gcnOverride = request.gcnGuestShaders ? std::optional<ScopedGcnGuestShadersOverride>(std::in_place, *request.gcnGuestShaders) : std::nullopt;
     return withNanSpeculationFallback(request, [&] { return captureResources(request, runtime); });
 }
 
@@ -2965,6 +2968,7 @@ static std::shared_ptr<const ResourceCapture> captureResources(const RecompileRe
 }
 
 std::shared_ptr<const SourceHandle> ResolveSource(const RecompileRequest& request) {
+    const std::optional<ScopedGcnGuestShadersOverride> gcnOverride = request.gcnGuestShaders ? std::optional<ScopedGcnGuestShadersOverride>(std::in_place, *request.gcnGuestShaders) : std::nullopt;
     if (!request.useCache) return nullptr;
     static_cast<void>(RequestInputInfo(request));
     return std::make_shared<const SourceHandle>(SourceHandle{getSource(request)});
@@ -2975,6 +2979,7 @@ std::shared_ptr<const SourceHandle> PrepareShader(const RecompileRequest& reques
 }
 
 std::shared_ptr<const SourceHandle> PrepareShader(const RecompileRequest& request, ShaderPreparationContext* preparation) {
+    const std::optional<ScopedGcnGuestShadersOverride> gcnOverride = request.gcnGuestShaders ? std::optional<ScopedGcnGuestShadersOverride>(std::in_place, *request.gcnGuestShaders) : std::nullopt;
     auto prepared = recompileReporting(request, [&] { return withNanSpeculationFallback(request, [&]() -> std::shared_ptr<const SourceHandle> {
         static_cast<void>(RequestInputInfo(request));
         auto handle = std::make_shared<SourceHandle>();
@@ -3114,6 +3119,7 @@ std::shared_ptr<const RecompileResult> MaterializeShader(const RecompileRequest&
 }
 
 std::shared_ptr<const ResourceCapture> CaptureResources(const RecompileRequest& request, const SrtRuntime& runtime, const SourceHandle& handle) {
+    const std::optional<ScopedGcnGuestShadersOverride> gcnOverride = request.gcnGuestShaders ? std::optional<ScopedGcnGuestShadersOverride>(std::in_place, *request.gcnGuestShaders) : std::nullopt;
     if (handle.source == nullptr) throw std::runtime_error("ShaderRecompiler: source handle is missing");
     if (handle.artifact != nullptr && !MatchesPreparedShader(request, handle)) throw std::runtime_error("ShaderRecompiler: prepared artifact does not match the static ABI");
     static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;

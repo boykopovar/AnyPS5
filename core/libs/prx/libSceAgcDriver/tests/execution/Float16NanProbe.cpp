@@ -152,6 +152,14 @@ int main(int argc, char** argv) {
                     if (!ShaderRecompiler::GcnGuestShaders()) flipped.store(true, std::memory_order_relaxed);
                 }
             });
+            struct WatcherJoin {
+                std::atomic<bool>& running;
+                std::thread& watcher;
+                ~WatcherJoin() {
+                    running.store(false, std::memory_order_relaxed);
+                    if (watcher.joinable()) watcher.join();
+                }
+            } watcherGuard{running, watcher};
             const auto concurrent = AgcDriver::ProbeFloat16HostNans(*device, target);
             running.store(false, std::memory_order_relaxed);
             watcher.join();

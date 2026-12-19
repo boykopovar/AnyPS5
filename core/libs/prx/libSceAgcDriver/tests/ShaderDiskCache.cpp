@@ -3402,6 +3402,26 @@ int main(int argc, char** argv) {
         verifySharedPlanBudget();
         verifyQueuedPlanWrite();
         verifyPlanReport();
+        {
+            struct GcnRestore {
+                bool previous;
+                ~GcnRestore() { ShaderRecompiler::SetGcnGuestShaders(previous); }
+            } restore{ShaderRecompiler::GcnGuestShaders()};
+            ShaderRecompiler::SetGcnGuestShaders(false);
+            ComputeRequest gcn(false);
+            gcn.code = {0xc7400000u, 0xbf810000u};
+            gcn.request.shader.code = gcn.code;
+            gcn.request.shader.codeAddress = 0x51540u;
+            gcn.request.useCache = true;
+            gcn.request.gcnGuestShaders = true;
+            const auto plan = ShaderRecompiler::GetResourcePlan(gcn.request);
+            require(plan != nullptr, "per-request GCN GetResourcePlan returned null");
+            const auto source = ShaderRecompiler::ResolveSource(gcn.request);
+            require(source != nullptr, "per-request GCN ResolveSource returned null");
+            const auto recompiled = ShaderRecompiler::Recompile(gcn.request);
+            require(!recompiled.spirv.empty(), "per-request GCN Recompile returned empty SPIR-V");
+            require(!ShaderRecompiler::GcnGuestShaders(), "per-request GCN calls altered global GCN decoding mode");
+        }
         ShaderRecompiler::ShaderDiskCache::Flush();
         removeCacheDirectory(directory);
         std::cout << "shader disk cache tests passed\n";
