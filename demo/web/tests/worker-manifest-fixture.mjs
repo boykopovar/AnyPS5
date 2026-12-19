@@ -14,10 +14,10 @@ async function load(release, options = {}) {
   const progress = [];
   let cancelled = false;
   const context = vm.createContext({ console, Uint8Array, Blob, ReadableStream, WritableStream, performance, crypto: webcrypto,
-    self: { postMessage(event) { progress.push(event); } }, fetch: async url => {
+    self: { postMessage(event) { progress.push(event); } }, fetch: async (url, init) => {
       requests.push(url);
       if (url === "./release.json") return { ok: true, json: async () => release };
-      if (url.startsWith("https:")) return options.latestResponse ?? (options.rateLimit ? { ok: false, status: 403, headers: new Map([["x-ratelimit-remaining", "0"]]) } : { ok: true, json: async () => ({ tag_name: release.tag }) });
+      if (url.startsWith("https:")) return options.latestResponseFor?.(init) ?? options.latestResponse ?? (options.rateLimit ? { ok: false, status: 403, headers: new Map([["x-ratelimit-remaining", "0"]]) } : { ok: true, json: async () => ({ tag_name: release.tag }) });
       if (options.noBody) return new Response(null, { status: 204 });
       const contents = options.contents ?? bytes;
       return { ok: true, body: new ReadableStream({ start(controller) { controller.enqueue(contents); if (!options.keepOpen) controller.close(); }, cancel() { cancelled = true; } }) };
@@ -133,6 +133,30 @@ for (const target of ["linux", "windows"]) {
     assert(progress.some(event => event.phaseKey === "phaseDownloadingLibraries"));
     validCount++;
   }
+}
+for (const scenario of ["matching", "updated", "old", "denied"]) {
+  const release = valid("linux");
+  const getTag = tag_name => Response.json({ tag_name });
+  const cacheModes = [];
+  const { api, requests } = await load(release, {
+    latestResponseFor({ cache }) {
+      cacheModes.push(cache);
+      if (scenario === "matching" || (scenario === "updated" && cache === "no-cache")) return getTag(release.tag);
+      if (scenario === "denied" && cache === "no-cache") return new Response(null, {
+        status: 403, headers: { "x-ratelimit-remaining": "0" }
+      });
+      return getTag("v1.2.2");
+    }
+  });
+  if (scenario === "matching" || scenario === "updated") {
+    const downloaded = await api.downloadLibraries("linux");
+    assert.deepEqual(new Uint8Array(await downloaded.file.arrayBuffer()), bytes);
+    assert.equal(requests.at(-1), release.platforms.linux.path);
+  } else {
+    await assert.rejects(api.downloadLibraries("linux"), scenario === "old" ? /being published/u : /Cannot verify the latest release \(403\)/u);
+    assert.equal(requests.includes(release.platforms.linux.path), false);
+  }
+  assert.deepEqual(cacheModes, scenario === "matching" ? [undefined] : [undefined, "no-cache"]);
 }
 const throttleResponse = new Response(null, {
   status: 403, headers: { "x-ratelimit-remaining": "57", "retry-after": "60" }

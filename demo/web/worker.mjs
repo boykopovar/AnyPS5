@@ -43,7 +43,9 @@ export async function downloadLibraries(target, locale = "en") {
       || asset.path !== `libraries/${target}-${asset.sha256}.zip`
       || !Number.isSafeInteger(asset.size) || asset.size <= 0 || asset.size > 512 * 1024 * 1024
       || !Number.isSafeInteger(asset.expandedBytes) || asset.expandedBytes < 0 || asset.expandedBytes > 512 * 1024 * 1024) throw new Error(translate(locale, "invalidReleaseManifest"));
-  const latestResponse = await fetch("https://api.github.com/repos/boykopovar/AnyPS5/releases/latest", { headers: { Accept: "application/vnd.github+json" } });
+  const latestUrl = "https://api.github.com/repos/boykopovar/AnyPS5/releases/latest";
+  const headers = { Accept: "application/vnd.github+json" };
+  const latestResponse = await fetch(latestUrl, { headers });
   if (!latestResponse.ok) {
     const rateLimited = latestResponse.status === 429 || (latestResponse.status === 403
       && (latestResponse.headers.get("x-ratelimit-remaining") === "0" || latestResponse.headers.has("retry-after")));
@@ -51,7 +53,11 @@ export async function downloadLibraries(target, locale = "en") {
     report({ phase: translate(locale, "phaseDownloadingLibraries"), phaseKey: "phaseDownloadingLibraries", message: translate(locale, "rateLimited") });
   } else {
     const latest = await latestResponse.json();
-    if (latest.tag_name !== release.tag) throw new Error(translate(locale, "releasePublishing"));
+    if (latest.tag_name !== release.tag) {
+      const refreshed = await fetch(latestUrl, { headers, cache: "no-cache" });
+      if (!refreshed.ok) throw new Error(translate(locale, "cannotVerifyRelease", { status: refreshed.status }));
+      if ((await refreshed.json()).tag_name !== release.tag) throw new Error(translate(locale, "releasePublishing"));
+    }
   }
   const download = await fetch(asset.path);
   if (!download.ok) throw new Error(translate(locale, "cannotDownloadLibraries", { status: download.status }));
