@@ -11,6 +11,7 @@
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PerformanceTimer.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Pm4.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/State.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
@@ -691,7 +692,7 @@ DrawVerdict Driver::draw(QueueState& queue, std::span<const std::uint32_t> packe
             if (recordsUnqueued()) {
                 GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Indirect);
                 std::unique_lock settledLock(GuestMemory::GpuMutex(), std::try_to_lock);
-                if (settledLock.owns_lock() && !Graphics::LeaseWritesMayBePending() && localDevice->CpuReadSettled(indirect.arguments, static_cast<std::size_t>(indirect.RangeBytes())) && (!indirect.countIndirect || localDevice->CpuReadSettled(indirect.countAddress, 4))) {
+                if (settledLock.owns_lock() && !Graphics::LeaseWritesPending() && localDevice->CpuReadSettled(indirect.arguments, static_cast<std::size_t>(indirect.RangeBytes())) && (!indirect.countIndirect || localDevice->CpuReadSettled(indirect.countAddress, 4))) {
                     constexpr std::uint32_t SettledScanRecords = 1024;
                     const auto count = std::min(indirect.countIndirect ? Pm4::ReadDrawCount(indirect) : indirect.count, indirect.count);
                     bool any = count > SettledScanRecords;
@@ -1809,7 +1810,10 @@ void Driver::commitDraw(std::shared_ptr<VulkanDevice> localDevice, std::uint32_t
     };
     if (recipe != nullptr) {
         const auto result = localDevice->DrawFromRecipe(graphics, drawParameters, stages, snapshots, recipe, tracePtr, deviceCurrent);
-        if (result == RecipeOutcome::Recorded) return;
+        if (result == RecipeOutcome::Recorded) {
+            Graphics::Recorder::NoteCommittedWork();
+            return;
+        }
         if (result == RecipeOutcome::RecorderLost) {
             skipDraw();
             return;
@@ -1821,6 +1825,7 @@ void Driver::commitDraw(std::shared_ptr<VulkanDevice> localDevice, std::uint32_t
         skipDraw();
         return;
     }
+    Graphics::Recorder::NoteCommittedWork();
     if (built != nullptr) attachDrawRecipe(drawKey, recipeStages, std::move(built), recipeDonor);
 }
 

@@ -1,3 +1,4 @@
+#include "prx/libc/include/CodecvtUtf.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestLocale.hpp"
@@ -129,6 +130,9 @@ LibcxxLocaleImp* MakeClassic() {
     const auto codecvtIndex = static_cast<std::size_t>(
         _ZNSt3__16locale2id5__getEv_nid_postfix(&_ZNSt3__17codecvtIcc11__mbstate_tE2idE_nid_postfix));
     imp->facets[codecvtIndex] = ClassicCharCodecvt();
+    const auto utf32CodecvtIndex = static_cast<std::size_t>(
+        _ZNSt3__16locale2id5__getEv_nid_postfix(&_ZNSt3__17codecvtIDic11__mbstate_tE2idE_nid_postfix));
+    imp->facets[utf32CodecvtIndex] = GuestLocale::LibcxxClassicUtf32Codecvt_nid_no_patch();
     return imp.release();
 }
 

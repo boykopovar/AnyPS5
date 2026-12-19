@@ -5,6 +5,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#if defined(_WIN32) && !defined(PNGCBAPI)
+#define PNGCBAPI APS5_VABI
+#endif
 #include <png.h>
 #include <string>
 #include <vector>
@@ -20,6 +23,14 @@ struct Stream {
     std::vector<png_byte> bytes;
     std::size_t offset = 0;
     int flushes = 0;
+};
+
+struct BenignTrace {
+    int warnings = 0;
+    int errors = 0;
+    std::string lastWarning;
+    std::string lastError;
+    std::vector<std::string> events;
 };
 
 int errors = 0;
@@ -57,6 +68,21 @@ void APS5_VABI OnError(png_structp png, png_const_charp) {
 }
 
 void APS5_VABI OnWarning(png_structp, png_const_charp) {}
+
+void APS5_VABI OnBenignWarning(png_structp png, png_const_charp message) {
+    auto* trace = static_cast<BenignTrace*>(png_get_error_ptr_nid_postfix(png));
+    ++trace->warnings;
+    trace->lastWarning = message != nullptr ? message : "";
+    trace->events.push_back("warn:" + trace->lastWarning);
+}
+
+void APS5_VABI OnBenignError(png_structp png, png_const_charp message) {
+    auto* trace = static_cast<BenignTrace*>(png_get_error_ptr_nid_postfix(png));
+    ++trace->errors;
+    trace->lastError = message != nullptr ? message : "";
+    trace->events.push_back("err:" + trace->lastError);
+    png_longjmp_nid_postfix(png, 11);
+}
 
 void APS5_VABI Jump(jmp_buf environment, int value) {
     longjmp_nid_postfix(reinterpret_cast<std::uint64_t*>(environment), value);
@@ -260,6 +286,106 @@ void RejectedOpen() {
     Require(png_image_write_to_file_nid_postfix(Public(description), "/dev/random", 0, image.data(), 0, nullptr) == 0, "rejected open reports failure");
 }
 
+struct BenignState {
+    int warnings = 0;
+    int errors = 0;
+    std::string lastWarning;
+    std::string lastError;
+};
+
+void APS5_VABI TrackBenignError(png_structp png, png_const_charp message) {
+    auto* state = static_cast<BenignState*>(png_get_error_ptr_nid_postfix(png));
+    ++state->errors;
+    state->lastError = message != nullptr ? message : "";
+    png_longjmp_nid_postfix(png, 9);
+}
+
+void APS5_VABI TrackBenignWarning(png_structp png, png_const_charp message) {
+    auto* state = static_cast<BenignState*>(png_get_error_ptr_nid_postfix(png));
+    ++state->warnings;
+    state->lastWarning = message != nullptr ? message : "";
+}
+
+void ChunkBenignError() {
+    BenignState state{};
+    png_structp png = png_create_read_struct_nid_postfix(PNG_LIBPNG_VER_STRING, &state, TrackBenignError, TrackBenignWarning);
+    Require(png != nullptr, "benign error struct");
+
+    png_set_benign_errors_nid_postfix(png, 1);
+    png_chunk_benign_error_nid_postfix(png, "soft chunk issue");
+    Require(state.warnings == 1 && state.errors == 0, "benign error warns when allowed");
+    Require(state.lastWarning.find("soft chunk issue") != std::string::npos, "benign warning message");
+
+    png_chunk_benign_error_nid_postfix(png, nullptr);
+    Require(state.warnings == 2 && state.errors == 0, "benign error handles null message in warning mode");
+
+    jmp_buf* environment = png_set_longjmp_fn_nid_postfix(png, Jump, GuestJumpWords * sizeof(std::uint64_t));
+    Require(environment != nullptr, "benign error jump buffer");
+    png_set_benign_errors_nid_postfix(png, 0);
+    const int jumped = setjmp_nid_postfix(reinterpret_cast<std::uint64_t*>(*environment));
+    if (jumped == 0) {
+        png_chunk_benign_error_nid_postfix(png, "fatal chunk issue");
+        Require(false, "benign error was ignored");
+    }
+    Require(jumped == 9 && state.errors == 1 && state.warnings == 2, "benign error jumps when disallowed");
+    Require(state.lastError.find("fatal chunk issue") != std::string::npos, "benign error message");
+
+    png_set_benign_errors_nid_postfix(png, 1);
+    png_chunk_benign_error_nid_postfix(png, "recovered chunk issue");
+    Require(state.warnings == 3 && state.errors == 1, "benign error warns again after re-allowing");
+    Require(state.lastWarning.find("recovered chunk issue") != std::string::npos, "benign recovered warning message");
+
+    png_destroy_read_struct_nid_postfix(&png, nullptr, nullptr);
+    Require(png == nullptr && GuestPngJumpCount_nid_no_patch() == 0, "benign error destroy releases jump record");
+}
+
+void BenignError() {
+    BenignTrace trace;
+    png_structp png = png_create_read_struct_nid_postfix(PNG_LIBPNG_VER_STRING, &trace, OnBenignError, OnBenignWarning);
+    Require(png != nullptr, "benign read struct");
+    jmp_buf* environment = png_set_longjmp_fn_nid_postfix(png, Jump, GuestJumpWords * sizeof(std::uint64_t));
+    Require(environment != nullptr, "benign jump buffer");
+
+    png_benign_error_nid_postfix(png, "benign-default");
+    Require(trace.warnings == 1 && trace.errors == 0 && trace.lastWarning == "benign-default", "read benign error warns by default");
+
+    png_set_benign_errors_nid_postfix(png, 0);
+    const int jumped = setjmp_nid_postfix(reinterpret_cast<std::uint64_t*>(*environment));
+    if (jumped == 0) {
+        png_benign_error_nid_postfix(png, "benign-fatal");
+        Require(false, "disallowed benign error did not jump");
+    }
+    Require(jumped == 11 && trace.errors == 1 && trace.warnings == 1 && trace.lastError == "benign-fatal", "disallowed benign error raises error");
+
+    png_set_benign_errors_nid_postfix(png, 1);
+    png_benign_error_nid_postfix(png, "benign-allowed");
+    Require(trace.warnings == 2 && trace.errors == 1 && trace.lastWarning == "benign-allowed", "re-enabled benign error warns");
+    Require(trace.events == (std::vector<std::string>{"warn:benign-default", "err:benign-fatal", "warn:benign-allowed"}), "benign event order");
+
+    png_destroy_read_struct_nid_postfix(&png, nullptr, nullptr);
+    Require(png == nullptr && GuestPngJumpCount_nid_no_patch() == 0, "benign read destroy releases jump record");
+
+    BenignTrace writeTrace;
+    png_structp writePng = png_create_write_struct_nid_postfix(PNG_LIBPNG_VER_STRING, &writeTrace, OnBenignError, OnBenignWarning);
+    Require(writePng != nullptr, "benign write struct");
+    jmp_buf* writeEnv = png_set_longjmp_fn_nid_postfix(writePng, Jump, GuestJumpWords * sizeof(std::uint64_t));
+    Require(writeEnv != nullptr, "benign write jump buffer");
+
+    const int writeJumped = setjmp_nid_postfix(reinterpret_cast<std::uint64_t*>(*writeEnv));
+    if (writeJumped == 0) {
+        png_benign_error_nid_postfix(writePng, "write-default");
+        Require(false, "write default benign error did not jump");
+    }
+    Require(writeJumped == 11 && writeTrace.errors == 1 && writeTrace.warnings == 0 && writeTrace.lastError == "write-default", "write benign error fails by default");
+
+    png_set_benign_errors_nid_postfix(writePng, 1);
+    png_benign_error_nid_postfix(writePng, "write-allowed");
+    Require(writeTrace.warnings == 1 && writeTrace.errors == 1 && writeTrace.lastWarning == "write-allowed", "write benign error warns when allowed");
+
+    png_destroy_write_struct_nid_postfix(&writePng, nullptr);
+    Require(writePng == nullptr && GuestPngJumpCount_nid_no_patch() == 0, "benign write destroy releases jump record");
+}
+
 }
 
 int main() {
@@ -275,5 +401,7 @@ int main() {
     Require(remove_nid_postfix("libpng16-guest-stream.png") == 0, "guest file cleanup");
     SimplifiedFiles();
     RejectedOpen();
+    ChunkBenignError();
+    BenignError();
     return 0;
 }
