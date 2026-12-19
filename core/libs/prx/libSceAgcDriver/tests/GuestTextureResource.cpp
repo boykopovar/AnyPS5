@@ -273,6 +273,19 @@ static void RunUnmappedArrayViewTests() {
     const bool kept = UnmappedArrayViewSlice(backed).depthOrLastArray == 80u;
     munmap(unregistered, backedBytes);
     Require(kept, "a huge array view in readable memory with no registered allocation was clamped");
+    const auto layerOffset = [&](std::uint32_t layer) { return static_cast<std::size_t>(DescribeSurface(backed).GuestLayerOffset(layer)); };
+    const auto clampWithReadable = [&](std::size_t offset) {
+        void* const sparse = mmap(nullptr, backedBytes, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+        Require(sparse != MAP_FAILED, "the unmapped view test could not map its sparse backing");
+        Require(mprotect(static_cast<std::uint8_t*>(sparse) + offset, 65536, PROT_READ) == 0, "the unmapped view test could not make one block readable");
+        auto sparseView = backed;
+        sparseView.baseAddress = reinterpret_cast<std::uintptr_t>(sparse);
+        const auto last = UnmappedArrayViewSlice(sparseView).depthOrLastArray;
+        munmap(sparse, backedBytes);
+        return last;
+    };
+    Require(clampWithReadable(layerOffset(2)) == 2u, "a huge array view readable only in its first slice was not read as that slice");
+    Require(clampWithReadable(layerOffset(40)) == 80u, "a huge array view readable only in a later slice was read as its first slice");
 #endif
     auto plain = view;
     plain.dimension = TextureDimension::k2D;

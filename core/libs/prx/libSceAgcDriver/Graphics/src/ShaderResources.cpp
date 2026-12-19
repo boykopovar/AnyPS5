@@ -2264,9 +2264,10 @@ GuestTextureResource UnmappedArrayViewSlice(const GuestTextureResource& resource
     if (DescribeSurface(resource).levelMajor || StorageTexture::FindPending(resource.baseAddress, guestBytes) != nullptr) return resource;
     auto slice = resource;
     slice.depthOrLastArray = slice.baseArray;
-    std::uint64_t committed = 0;
-    for (const auto& [begin, end] : GuestMemory::CommittedRanges(resource.baseAddress, static_cast<std::size_t>(guestBytes))) committed += end - begin;
-    if (committed > SurfaceGuestBytes(slice)) return resource;
+    const auto sliceEnd = resource.baseAddress + SurfaceGuestBytes(slice);
+    for (const auto& [begin, end] : GuestMemory::CommittedRanges(resource.baseAddress, static_cast<std::size_t>(guestBytes))) {
+        if (end > sliceEnd) return resource;
+    }
     static std::atomic<std::uint64_t> clamped{0};
     const auto count = clamped.fetch_add(1) + 1;
     if (count <= 5 || (count & (count - 1)) == 0) std::fprintf(stderr, "[gpu] array view 0x%llx (%ux%u format %u, slices %u..%u, %llu MiB) starts in no registered guest allocation; read as its first slice; %llu such views\n", static_cast<unsigned long long>(resource.baseAddress), resource.width, resource.height, resource.format, resource.baseArray, resource.depthOrLastArray, static_cast<unsigned long long>(guestBytes >> 20u), static_cast<unsigned long long>(count));
