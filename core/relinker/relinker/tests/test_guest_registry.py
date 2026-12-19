@@ -7,7 +7,8 @@ import tempfile
 
 from test_guest_intel_trampolines import main_fixture
 from test_guest_symbol_names import guest_module, importing_executable
-from test_windows_import_modules import consumer
+from test_needed_libraries import executable_with_dependencies
+from test_windows_import_modules import consumer, provider
 
 RELA = 0x900
 RELASZ = 0x668
@@ -78,10 +79,31 @@ def declared_imports(relinker, case, options, guest_owner):
     assert actual == expected, (options, guest_owner, actual, expected)
 
 
+def windows_guest_libc(relinker, case, first, second):
+    modules = case / "sce_module"
+    modules.mkdir(parents=True)
+    (modules / "LibC.prx").write_bytes(provider(21))
+    (modules / "consumer.prx").write_bytes(consumer("libSceLibcInternal.prx", module_name="libSceLibcInternal"))
+    source = case / "input.elf"
+    source.write_bytes(executable_with_dependencies([first, "consumer"]))
+    options = []
+    if second:
+        (case / "picker.bin").write_bytes(executable_with_dependencies([second, "consumer"]))
+        options = ["--executable", "picker.bin"]
+    result = subprocess.run([str(relinker), "--registry", "--windows", *options, str(source), str(case / "output.exe")],
+                            capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, (result.stdout, result.stderr)
+    record, = read(case / "output.consumer.prx.guest.prx.registry.json")
+    expected = "LibC.prx.guest.prx" if first == "libc" and second in (None, "libc") else None
+    assert record.get("guestLibcFallback") == expected, (first, second, record)
+
+
 def main():
     relinker = Path(sys.argv[1]).resolve()
     with tempfile.TemporaryDirectory(prefix="anyps5-guest-registry-") as directory:
         work = Path(directory)
+        for index, (first, second) in enumerate((("libc", None), ("LibC", None), ("libc", "LibC"), ("LibC", "libc"), ("libc", "libc"))):
+            windows_guest_libc(relinker, work / f"internal-{index}", first, second)
         for name, options in (("linux", []), ("windows", ["--windows"]), ("macos", ["--macos"])):
             for guest_owner in (False, True):
                 declared_imports(relinker, work / f"declared-{name}-{guest_owner}", options, guest_owner)

@@ -717,6 +717,7 @@ int APS5_VABI getaddrinfo_nid_postfix(const char* node, const char* service,
     }
     std::array<char, 16> overriddenNode{};
     const char* queryNode = node;
+    bool overriddenFamilyMissing = false;
     if (node && !(hints && (hints->flags & 4))) {
         DnsOverride::Address overridden{};
         if (DnsOverride::LookupOverride(node, overridden)) {
@@ -724,6 +725,7 @@ int APS5_VABI getaddrinfo_nid_postfix(const char* node, const char* service,
                 overridden[0], overridden[1], overridden[2], overridden[3]);
             queryNode = overriddenNode.data();
             numericName = node;
+            overriddenFamilyMissing = nativeHints.ai_family == AF_INET6 && !mapped;
         }
     }
     std::array<addrinfo, 2> queries{nativeHints, nativeHints};
@@ -770,7 +772,7 @@ int APS5_VABI getaddrinfo_nid_postfix(const char* node, const char* service,
             nativeService = numericPort.data();
             queries[query].ai_flags |= AI_NUMERICSERV;
         }
-        if (invalidNumericHost) { failure = 8; break; }
+        if (invalidNumericHost || overriddenFamilyMissing) { failure = 8; break; }
         addrinfo* native = nullptr;
         const auto error = ::getaddrinfo(queryNode, nativeService, &queries[query], &native);
         if (error) {
