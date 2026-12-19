@@ -38,7 +38,7 @@ void RequireInvalid(int handle, const char* which) {
 
 }
 
-int main() {
+static int GuestMain(int, char**) {
     VideoOutTestEnvironment environment;
 
     int handle = 0;
@@ -62,3 +62,5 @@ int main() {
     LibcRunShutdown_nid_postfix();
     return 0;
 }
+
+int main(int argc, char** argv) { return RunAsGuest(argc, argv, GuestMain); }
