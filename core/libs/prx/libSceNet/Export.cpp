@@ -192,6 +192,10 @@ constexpr int NET_IPPROTO_TCP = 6;
 constexpr int NET_IPPROTO_IPV6 = 41;
 constexpr int NET_TCP_NODELAY = 1;
 constexpr int NET_TCP_MAXSEG = 2;
+constexpr int NET_TCP_NOPUSH = 4;
+constexpr int NET_TCP_NOOPT = 8;
+constexpr int NET_TCP_OPTION_80 = 0x80;
+constexpr int NET_TF_NOPUSH = 0x1000;
 constexpr int NET_TCP_KEEPIDLE = 0x100;
 constexpr int NET_TCP_KEEPINTVL = 0x200;
 constexpr int NET_TCP_KEEPCNT = 0x400;
@@ -1897,6 +1901,7 @@ int APS5_VABI sceNetAccept(int s, void* addr, uint32_t* addrlen) {
     {
         std::lock_guard statusLock(listener.native->statusMutex);
         inheritNonblock = listener.native->nonblock;
+        connection.native->ipOptions.tcpFlags = listener.native->ipOptions.tcpFlags & NET_TF_NOPUSH;
         connection.native->status = listener.native->status;
         connection.native->ipOptions.ipTimeToLive = listener.native->ipOptions.ipTimeToLive;
         connection.native->ipOptions.ipTypeOfService = listener.native->ipOptions.ipTypeOfService;
@@ -2814,6 +2819,13 @@ int APS5_VABI sceNetSetsockopt(int s, int level, int optname, const void* optval
         (optname == NET_TCP_KEEPIDLE ? it->second.tcpKeepIdle : it->second.tcpKeepInterval) = unsignedValue;
         return 0;
     }
+    if (level == NET_IPPROTO_TCP && (optname == NET_TCP_NOPUSH || optname == NET_TCP_NOOPT || optname == NET_TCP_OPTION_80)) {
+        if (!optval) return fail(NET_EINVAL);
+        std::lock_guard statusLock(socket.native->statusMutex);
+        const int error = GuestSocketSetTcpLevelOption_nid_no_patch(static_cast<std::uintptr_t>(socket.native->value), &socket.native->ipOptions,
+            true, optname, optval, optlen);
+        return error == 0 ? 0 : fail(error);
+    }
     if (level == NET_IPPROTO_TCP) return fail(NET_ENOPROTOOPT);
     if (level != NET_SOL_SOCKET) return fail(NET_EOPNOTSUPP);
     if (optname == NET_SO_RCVTIMEO || optname == NET_SO_SNDTIMEO) {
@@ -3033,6 +3045,19 @@ int APS5_VABI sceNetGetsockopt(int s, int level, int optname, void* optval, uint
         if (!GuestCopyOut_nid_no_patch(optval, &value, length) ||
             !GuestCopyOut_nid_no_patch(optlen, &length, sizeof(length))) return fail(NET_EFAULT);
         return 0;
+    }
+    if (level == NET_IPPROTO_TCP && (optname == NET_TCP_NOPUSH || optname == NET_TCP_NOOPT || optname == NET_TCP_OPTION_80)) {
+        std::uint32_t length = 0;
+        if (!GuestCopyIn_nid_no_patch(&length, optlen, sizeof(length)) ||
+            !GuestCopyOut_nid_no_patch(optlen, &length, sizeof(length))) return fail(NET_EFAULT);
+        int error = 0;
+        {
+            std::lock_guard statusLock(socket.native->statusMutex);
+            error = GuestSocketGetTcpLevelOption_nid_no_patch(static_cast<std::uintptr_t>(socket.native->value), &socket.native->ipOptions,
+                true, optname, optval, &length);
+        }
+        if (error != 0) return fail(error);
+        return GuestCopyOut_nid_no_patch(optlen, &length, sizeof(length)) ? 0 : fail(NET_EFAULT);
     }
     if (level == NET_IPPROTO_TCP &&
         (optname == NET_TCP_MAXSEG || optname == NET_TCP_KEEPIDLE || optname == NET_TCP_KEEPINTVL || optname == NET_TCP_KEEPCNT)) {
