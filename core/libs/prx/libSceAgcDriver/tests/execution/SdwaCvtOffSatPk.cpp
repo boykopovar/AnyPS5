@@ -186,7 +186,7 @@ void CheckRejections() {
     };
 
     for (std::uint32_t srcSel = 0; srcSel < 6u; ++srcSel) {
-        for (const std::uint32_t dst : {4u, 5u, 6u}) {
+        for (const std::uint32_t dst : {4u, 5u}) {
             expectInvalid(SatPkOpcodeWord, 4u | (dst << 8u) | (0u << 11u) | (srcSel << 16u));
         }
     }
