@@ -622,6 +622,36 @@ class ImportAuditTests(unittest.TestCase):
         self.assertEqual([(stop["registry"], stop["nid"], stop["linux_lookup"]) for stop in stops],
                          [(str(literal), name, name), (str(hashed), name, nid)])
 
+    def test_linux_lookup_lists_all_built_providers(self):
+        work = self.work
+        registry, report = work.root / "game.registry.json", work.root / "audit.json"
+        registry.write_text(json.dumps([{"nid": "shared", "library": "", "linuxLookup": "shared"}]))
+        import_audit.needed_registry_path(registry).write_text(json.dumps(["host.prx"]))
+        providers = ["a.prx", "b.prx"]
+        for name in providers:
+            (work.libs / name).write_bytes(exporting("shared"))
+        host = work.libs / "host.prx"
+        for needed in (providers, providers[::-1], []):
+            with self.subTest(needed=needed):
+                host.write_bytes(build_elf([], needed))
+                code, _, err = work.run(registry, "--json", str(report))
+                self.assertEqual((code, err), (0, ""))
+                data = json.loads(report.read_text())
+                self.assertEqual(data["needed_libraries"], ["host.prx"])
+                self.assertCountEqual(data["imports"][0]["providers"], providers)
+                self.assertIsNone(data["stops"][0]["nid"])
+
+        host.write_bytes(build_elf([], providers))
+        (work.libs / "b.prx").unlink()
+        code, _, err = work.run(registry, "--json", str(report))
+        self.assertEqual((code, err), (1, ""))
+        data = json.loads(report.read_text())
+        self.assertEqual(data["imports"][0]["providers"], ["a.prx"])
+        self.assertIsNone(data["stops"][0]["nid"])
+        self.assertEqual(data["missing_host_dependencies"], [
+            {"importer": "host.prx", "chain": ["host.prx", "b.prx"]},
+        ])
+
     def test_linux_lookup_preserves_weak_and_legacy_imports(self):
         name, nid = "strlen", nid_names.compute_nid("strlen")
         registry, report = self.work.root / "app.registry.json", self.work.root / "audit.json"
