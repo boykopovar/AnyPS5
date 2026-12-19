@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
@@ -6,6 +7,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/UnitShadow.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestWriteWatch.hpp"
@@ -44,6 +46,14 @@ namespace AgcDriver {
 struct VulkanDeviceTestAccess {
     static Graphics::Context ContextOf(const VulkanDevice& device) { return device.graphicsContext(); }
 };
+
+namespace DriverDetail {
+
+struct DriverTestAccess {
+    static std::shared_ptr<VulkanDevice> Device() { return Driver::Get().device.Load(); }
+};
+
+}
 
 }
 
@@ -1111,6 +1121,51 @@ std::string ShutdownCopiesBack(const Scene& scene) {
     }
     return failure;
 }
+
+constexpr std::uint32_t UnitShadowWord = 0x5ad0beefu;
+
+std::string ShutdownPublishesAfterFailedCopyBack(const Scene& scene) {
+    using namespace AgcDriver::Graphics;
+    RuntimeSwitches::Assign(RuntimeSwitch::ResidentStaging, true);
+    RuntimeSwitches::Assign(RuntimeSwitch::PassStaging, false);
+    scene.Reset();
+    const Delta delta;
+    std::vector<std::uint32_t> draw;
+    AppendDraw(draw, scene.targetA.Address(), scene.nodes.Address(), StorePixelCode.data());
+    Submit(draw);
+    scene.Settle(delta);
+    const auto idle = delta.Now();
+    if (idle.owed != 1) return "the storing draw did not leave its shadow owed before the shutdown: " + Describe(idle);
+    const auto unit = scene.otherNodes.Address();
+    Require(AgcDriver::GuestMemory::Watched(unit, BlockBytes), "resident staging: the second node buffer is not write-watched");
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        const auto device = AgcDriver::DriverDetail::DriverTestAccess::Device();
+        Require(device != nullptr, "resident staging: the driver has no device");
+        const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(*device);
+        const auto* import = ExistingHostImportFor(context, unit, BlockBytes);
+        Require(import != nullptr, "resident staging: the second node buffer has no host import");
+        static_cast<void>(AgcDriver::GuestMemory::CollectWritesUncached(unit, BlockBytes));
+        auto destination = ShadowDestinationFor(context, *import, unit, unit + BlockBytes);
+        Require(destination.has_value() && destination->seedUnits.empty(), "resident staging: cannot shadow a whole unit of the second node buffer");
+        CommandBatch batch(context);
+        context.Function<PFN_vkCmdFillBuffer>("vkCmdFillBuffer")(batch.Handle(), destination->buffer, destination->offset, BlockBytes, UnitShadowWord);
+        const VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT};
+        context.Function<PFN_vkCmdPipelineBarrier>("vkCmdPipelineBarrier")(batch.Handle(), VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &barrier, 0, nullptr, 0, nullptr);
+        batch.SubmitAndWait();
+        const auto generation = AgcDriver::GuestMemory::MarkWritten(unit, BlockBytes);
+        const std::array<ShadowedRange, 1> ranges{{{unit, unit + BlockBytes, destination->slab}}};
+        MarkShadowed(*import, ranges, generation);
+        Require(!LiveShadowedRanges(unit, BlockBytes, PublishScope::Whole).empty(), "resident staging: the unit shadow is not live before the shutdown");
+    }
+    SetResidentLandFailuresForTests(1);
+    AgcDriverShutdown_nid_postfix();
+    SetResidentLandFailuresForTests(0);
+    const auto counts = delta.Now();
+    if (counts.landedAccess != 0 || counts.lost != 1) return "the injected copy-back failure did not reach the shutdown's copy-back: " + Describe(counts);
+    const auto published = scene.otherNodes.Word(0);
+    return published == UnitShadowWord ? std::string{} : "a failed resident copy-back at the shutdown skipped the unit shadow publish: the unit holds " + Hex(published) + ", not " + Hex(UnitShadowWord);
+}
 #endif
 
 void RunAll(const Scene& scene, std::vector<std::string>& failures) {
@@ -1165,8 +1220,10 @@ void RunAll(const Scene& scene, std::vector<std::string>& failures) {
 
 }
 
-int main() {
+int main(int argc, char** argv) {
     try {
+        const bool failedCopyBack = argc == 2 && std::string(argv[1]) == "--shutdown-after-failed-copy-back";
+        Require(argc == 1 || failedCopyBack, "resident staging: unknown arguments");
 #ifdef _WIN32
         _putenv_s("APS5_PROFILE_DRAW", "1");
 #else
@@ -1216,6 +1273,21 @@ int main() {
             return VulkanTestSkipped;
         }
         std::vector<std::string> failures;
+        if (failedCopyBack) {
+#ifdef _WIN32
+            if (!deferrable || !StagingExpected() || !AgcDriver::Graphics::UnitShadowEnabled()) {
+                std::puts("resident staging shutdown after a failed copy-back skipped, owed shadows or unit shadows are unavailable");
+                return VulkanTestSkipped;
+            }
+            const auto failure = ShutdownPublishesAfterFailedCopyBack(Scene{control, targetA, targetB, nodes, otherNodes, fills, true, deferrable, traps, nullptr});
+            std::printf("resident staging, a driver shutdown whose copy-back fails (%s): %s\n", Reported.c_str(), failure.empty() ? "passed" : failure.c_str());
+            Require(failure.empty(), "resident staging: " + failure);
+            return 0;
+#else
+            std::puts("resident staging shutdown after a failed copy-back skipped, resident staging is Windows only");
+            return VulkanTestSkipped;
+#endif
+        }
 #ifdef _WIN32
         RunAll(Scene{control, targetA, targetB, nodes, otherNodes, fills, true, deferrable, traps, shared ? &*shared : nullptr}, failures);
 #endif
