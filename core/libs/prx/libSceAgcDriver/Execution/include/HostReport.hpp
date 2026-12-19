@@ -26,6 +26,13 @@ enum class HostDriverVersionScheme {
     MoltenVk,
 };
 
+struct HostMemoryFacts {
+    std::uint64_t hostVisibleDeviceLocalMiB = 0;
+    std::uint64_t hostImportAlignment = 0;
+    bool placedMaps = false;
+    bool hostImport = false;
+};
+
 struct HostGpuFacts {
     std::string name;
     std::string type;
@@ -42,6 +49,7 @@ struct HostGpuFacts {
     std::vector<std::string> presentModes;
     std::string requestedPresentMode;
     std::vector<HostRequirement> requirements;
+    HostMemoryFacts memory;
 };
 
 struct HostShaderCacheFacts {

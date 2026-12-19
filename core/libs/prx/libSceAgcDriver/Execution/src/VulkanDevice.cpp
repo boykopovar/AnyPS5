@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Execution/include/MeshWorkGroupLimits.hpp"
+#include "prx/libSceAgcDriver/Execution/include/ProfileSettings.hpp"
 #include "prx/libSceAgcDriver/Graphics/shaders/SplitSelect_spv.h"
 #include "prx/libSceAgcDriver/Execution/include/HostStall.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
@@ -32,6 +33,7 @@
 #include "prx/libSceAgcDriver/Execution/include/BdaFeatures.hpp"
 #include "prx/libSceAgcDriver/Execution/include/HostReportSources.hpp"
 #include "prx/libSceAgcDriver/Execution/include/HostReportVulkan.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Profiles.hpp"
 #include "prx/libSceAgcDriver/Execution/include/BdaAtomics.hpp"
 #include "prx/libSceAgcDriver/Execution/include/RasterOrderGroup.hpp"
 #include "prx/libSceAgcDriver/Execution/include/DeviceFault.hpp"
@@ -506,16 +508,7 @@ void require(bool condition, const char* reason) {
     if (!condition) throw std::runtime_error(std::string("Vulkan presentation: ") + reason);
 }
 
-void checkHostRequirements(const HostGpuQuery& query, bool printReport) {
-    HostGpuFacts gpu;
-    try {
-        gpu = CollectHostGpuFacts(query);
-    } catch (const std::exception& error) {
-        if (printReport) std::fprintf(stderr, "AnyPS5 host report: the GPU could not be queried: %s\n", error.what());
-        return;
-    }
-    const bool lacking = !MissingRequirements(gpu).empty();
-    if (!printReport && !lacking) return;
+void reportHost(const HostGpuFacts& gpu, bool printReport, bool lacking) {
     auto facts = printReport ? CollectHostFacts(SystemHostSources()) : HostFacts{};
     if (!printReport) {
         try {
@@ -533,6 +526,20 @@ void checkHostRequirements(const HostGpuQuery& query, bool printReport) {
         }
     }
     if (lacking) throw std::runtime_error(DescribeMissingRequirements(gpu, facts.redactions));
+}
+
+void checkHostRequirements(const HostGpuQuery& query, bool printReport, bool profiles) {
+    HostGpuFacts gpu;
+    try {
+        gpu = CollectHostGpuFacts(query);
+    } catch (const std::exception& error) {
+        if (printReport) std::fprintf(stderr, "AnyPS5 host report: the GPU could not be queried: %s\n", error.what());
+        if (profiles && ParseProfilesSetting(std::getenv("ANYPS5_PROFILES"))) throw std::runtime_error(std::string("ANYPS5_PROFILES: the GPU could not be queried: ") + error.what());
+        return;
+    }
+    const bool lacking = !MissingRequirements(gpu).empty();
+    if (printReport || lacking) reportHost(gpu, printReport, lacking);
+    if (profiles) ApplyHostProfiles(gpu);
 }
 
 bool CoreVulkanCapability(std::uint32_t capability) {
@@ -2009,7 +2016,8 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly) :
         hostQuery.extensions = availableExtensions;
         hostQuery.candidates = candidateList;
         hostQuery.requestedPresentMode = std::getenv("ANYPS5_PRESENT_MODE");
-        checkHostRequirements(hostQuery, hostReport);
+        hostQuery.hostImportsAllowed = std::getenv("APS5_NO_HOST_IMPORT") == nullptr;
+        checkHostRequirements(hostQuery, hostReport, !state->compileOnly);
     }
     if (driverId == VK_DRIVER_ID_NVIDIA_PROPRIETARY && hasExtension(VK_NV_SHADER_SM_BUILTINS_EXTENSION_NAME)) {
         VkPhysicalDeviceShaderSMBuiltinsPropertiesNV smBuiltins{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SM_BUILTINS_PROPERTIES_NV};
@@ -2281,7 +2289,7 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly) :
         state->InstanceFunction<PFN_vkGetPhysicalDeviceProperties2>("vkGetPhysicalDeviceProperties2")(selected, &properties);
     }
 #ifndef _WIN32
-    state->dmaBufImport = importsAllowed && driverProperties.driverID != VK_DRIVER_ID_NVIDIA_PROPRIETARY && hasExtension(VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME) && hasExtension(VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME);
+    state->dmaBufImport = importsAllowed && DmaBufImportUsable(driverProperties.driverID, hasExtension(VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME), hasExtension(VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME));
 #endif
     if (state->hostPointerImport || state->dmaBufImport) {
 #ifdef _WIN32
@@ -2291,9 +2299,10 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly) :
         state->hostImportAlignment = state->hostPointerImport ? hostProperties.minImportedHostPointerAlignment : static_cast<VkDeviceSize>(sysconf(_SC_PAGESIZE));
         constexpr bool windows = false;
 #endif
-        state->drawInputsInPlace = std::getenv("APS5_NO_DRAW_INPUTS_IN_PLACE") == nullptr && (std::getenv("APS5_DRAW_INPUTS_IN_PLACE") != nullptr || DrawInputsInPlaceUsable(driverProperties.driverID, windows, state->properties.deviceType));
+        const auto drawInputs = ResolveDrawInputs(std::getenv("APS5_NO_DRAW_INPUTS_IN_PLACE"), std::getenv("APS5_DRAW_INPUTS_IN_PLACE"));
+        state->drawInputsInPlace = !drawInputs.copied && (drawInputs.inPlace || DrawInputsInPlaceUsable(driverProperties.driverID, windows, state->properties.deviceType));
         const char* inPlaceBelow = std::getenv("APS5_DRAW_INPUTS_IN_PLACE_BELOW");
-        state->drawInputsInPlaceBelow = std::getenv("APS5_NO_DRAW_INPUTS_IN_PLACE") != nullptr ? 0 : inPlaceBelow != nullptr ? static_cast<std::size_t>(std::strtoull(inPlaceBelow, nullptr, 10)) : DrawInputsInPlaceBelow(driverProperties.driverID, windows, state->properties.deviceType);
+        state->drawInputsInPlaceBelow = drawInputs.copied ? 0 : inPlaceBelow != nullptr ? static_cast<std::size_t>(std::strtoull(inPlaceBelow, nullptr, 10)) : DrawInputsInPlaceBelow(driverProperties.driverID, windows, state->properties.deviceType);
         if (!compileOnly) Graphics::SetHostImportWindow(8ull << 20u);
         if (!compileOnly) Graphics::SetHostImportMaxBytes(maintenance3.maxMemoryAllocationSize);
         if (!compileOnly) Pm4::RequestImportableGds(state->hostPointerImport && state->properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU);
