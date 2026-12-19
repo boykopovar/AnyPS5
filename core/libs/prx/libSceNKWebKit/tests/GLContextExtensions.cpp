@@ -2,6 +2,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <exception>
 #include <source_location>
 #include <string>
@@ -60,6 +61,10 @@ int main() {
         Require(IsSupported(longSuffix.c_str(), "EXT_x"));
         const std::string longMissing(70000, 'a');
         Require(!IsSupported(longMissing.c_str(), "EXT_x"));
+        alignas(4096) char straddlingList[8192 + 8] = {};
+        std::memset(straddlingList, 'a', sizeof(straddlingList) - 1);
+        std::memcpy(straddlingList + 4093, " EXT_x ", 7);
+        Require(IsSupported(straddlingList, "EXT_x"));
         RequireThrows("EXT_x", nullptr);
         RequireThrows("", nullptr);
         RequireThrows("EXT_x", "");
