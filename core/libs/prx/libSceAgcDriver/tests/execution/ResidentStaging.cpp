@@ -35,6 +35,7 @@
 #include <iostream>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <optional>
 #include <string>
 #include <thread>
@@ -623,6 +624,37 @@ std::string LandAndRetire(const Scene& scene, std::uint64_t address, std::size_t
     return {};
 }
 
+std::string FailedLandingRetries(const Scene& scene) {
+    scene.Reset();
+    const Delta delta;
+    std::vector<std::uint32_t> draw;
+    AppendDraw(draw, scene.targetA.Address(), scene.nodes.Address(), StorePixelCode.data());
+    Submit(draw);
+    scene.Settle(delta);
+    const auto idle = delta.Now();
+    std::string failure;
+    if (scene.CountsChecked()) {
+        bool thrown = false;
+        AgcDriver::Graphics::SetResidentLandListFailuresForTests(1);
+        try {
+            static_cast<void>(AgcDriver::Graphics::LandResidentShadows(scene.nodes.Address(), scene.nodes.bytes, AgcDriver::Graphics::ResidentLand::Access));
+        } catch (const std::bad_alloc&) {
+            thrown = true;
+        }
+        AgcDriver::Graphics::SetResidentLandListFailuresForTests(0);
+        if (idle.owed != 1) failure = "the storing draw did not leave its shadow owed: " + Describe(idle);
+        else if (!thrown) failure = "the injected allocation failure did not reach the copy-back: " + Describe(delta.Measure());
+    }
+    AgcDriver::GuestMemory::FlushGpuWrites(scene.nodes.Address(), scene.nodes.bytes);
+    const auto flushed = delta.Now();
+    if (failure.empty()) failure = NodeMismatches(scene.nodes, true, false);
+    if (failure.empty() && scene.CountsChecked() && (flushed.landedAccess != 1 || flushed.owed != 0)) failure = "the flush for the CPU did not copy back the shadow whose first copy-back failed: " + Describe(flushed);
+    if (!failure.empty()) failure = "a flush for the CPU after a copy-back that could not copy its ranges: " + failure;
+    scene.Release();
+    const auto counts = delta.Now();
+    return Join({failure, TargetMismatches(scene.targetA), SwitchOffChecks(scene, counts), NothingLeftOwed()});
+}
+
 std::string LandedShadowRejoins(const Scene& scene) {
     scene.Reset();
     const Delta delta;
@@ -1207,6 +1239,7 @@ void RunAll(const Scene& scene, std::vector<std::string>& failures) {
         {"a label after the device lock's holder read a trapped page", LockHolderReadBeforeLabel},
 #endif
         {"work scoped to a second device", OtherDeviceLeavesShadowOwed},
+        {"a flush for the CPU after a copy-back that could not copy its ranges", FailedLandingRetries},
     };
     const char* mode = scene.resident ? "with resident staging" : "without resident staging";
     for (const auto& [name, test] : cases) {
