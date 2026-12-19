@@ -753,6 +753,7 @@ struct DescriptorBinding {
     std::vector<std::uint32_t> bufferReadBound;
     std::vector<std::uint32_t> bufferReadExtent;
     std::vector<ImageOverwrite> imageOverwrites;
+    std::vector<std::uint32_t> imageMips;
 };
 
 struct ImageTableEntryPoison {
