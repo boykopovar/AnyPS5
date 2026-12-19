@@ -3133,10 +3133,12 @@ std::shared_ptr<const ResourceCapture> CaptureResources(const RecompileRequest& 
 }
 
 RecompileResult Recompile(const RecompileRequest& request) {
+    const std::optional<ScopedGcnGuestShadersOverride> gcnOverride = request.gcnGuestShaders ? std::optional<ScopedGcnGuestShadersOverride>(std::in_place, *request.gcnGuestShaders) : std::nullopt;
     return recompileReporting(request, [&] { return withNanSpeculationFallback(request, [&] { return RecompileImpl(request); }); });
 }
 
 std::shared_ptr<const RecompileResult> Recompile(const RecompileRequest& request, const ResourceCapture& capture, bool* memoHit) {
+    const std::optional<ScopedGcnGuestShadersOverride> gcnOverride = request.gcnGuestShaders ? std::optional<ScopedGcnGuestShadersOverride>(std::in_place, *request.gcnGuestShaders) : std::nullopt;
     if (memoHit != nullptr) *memoHit = false;
     requireCaptureLowering(request, capture);
     return recompileReporting(request, [&] {
