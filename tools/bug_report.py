@@ -1,7 +1,9 @@
 import codecs
 import argparse
 from contextlib import suppress
+import errno
 import getpass
+import io
 from io import BytesIO, TextIOWrapper
 import json
 import os
@@ -11,6 +13,32 @@ import re
 import socket
 import sys
 import zipfile
+
+
+def write_stdout(text):
+    if sys.stdout is None:
+        return
+    try:
+        sys.stdout.write(text)
+        sys.stdout.flush()
+    except OSError as error:
+        if not (isinstance(error, BrokenPipeError) or (sys.platform == "win32" and error.errno == errno.EINVAL)):
+            raise
+        redirected = False
+        try:
+            devnull = os.open(os.devnull, os.O_WRONLY)
+        except OSError:
+            devnull = None
+        if devnull is not None:
+            try:
+                os.dup2(devnull, sys.stdout.fileno())
+                redirected = True
+            except (AttributeError, OSError, ValueError):
+                pass
+            finally:
+                os.close(devnull)
+        if not redirected:
+            sys.stdout = io.StringIO()
 
 from performance_compare import unique_json_object
 
@@ -186,7 +214,7 @@ def main(argv=None):
         if args.preview:
             sizes = sorted((name, len(content)) for name, content in bundle_members(args.report, **inputs))
             for name, size in sizes:
-                print(f"{name} ({size} bytes)")
+                write_stdout(f"{name} ({size} bytes)\n")
             return 0
         names = make_bundle(args.report, args.out, **inputs)
     except (OSError, ValueError, RecursionError) as error:
@@ -195,7 +223,7 @@ def main(argv=None):
             message = "could not prepare the preview. Check the run report and input files."
         print(f"bug_report: {message}", file=sys.stderr)
         return 1
-    print(f"wrote {args.out}: {', '.join(names)}")
+    write_stdout(f"wrote {args.out}: {', '.join(names)}\n")
     return 0
 
 
