@@ -181,6 +181,31 @@ inline constexpr std::uint32_t One = 3u;
 
 }
 
+namespace Packed4444Blend {
+
+inline constexpr std::uint32_t Enabled = 1u << 30u;
+inline constexpr std::uint32_t EquationMask = 0x7ffu;
+inline constexpr std::uint32_t AlphaShift = 11u;
+inline constexpr std::uint32_t MappingShift = 22u;
+
+constexpr std::uint32_t EncodeEquation(std::uint32_t source, std::uint32_t destination, std::uint32_t operation) {
+    return source | (destination << 4u) | (operation << 8u);
+}
+
+constexpr std::uint32_t Encode(std::uint32_t mapping, std::uint32_t color, std::uint32_t alpha) {
+    return Enabled | (mapping << MappingShift) | (alpha << AlphaShift) | color;
+}
+
+constexpr bool SupportsFactor(std::uint32_t factor) {
+    return factor <= 9u || factor == 14u;
+}
+
+constexpr bool ValidEquation(std::uint32_t equation) {
+    return SupportsFactor(equation & 0xfu) && SupportsFactor((equation >> 4u) & 0xfu) && (equation >> 8u) <= 4u;
+}
+
+}
+
 struct TargetBlend {
     bool enabled = false;
     bool snorm = false;
