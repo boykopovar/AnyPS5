@@ -96,7 +96,7 @@ def main():
 
         elf = image()
         struct.pack_into("<I", elf, HASH + 8, 0xFFFFFFFF)
-        run(relinker, work, "bloom-out-of-bounds", elf, "unmapped address")
+        run(relinker, work, "bloom-out-of-bounds", elf, "GNU hash bloom filter")
 
         elf = image()
         struct.pack_into("<Q", elf, 0x400 + 5 * 16 + 8, 0xFF8)
@@ -109,7 +109,7 @@ def main():
 
         elf = image(names=())
         struct.pack_into("<I", elf, HASH + 4, 0xFFFFFFFF)
-        run(relinker, work, "symbols-out-of-bounds", elf, "unmapped address")
+        run(relinker, work, "symbols-out-of-bounds", elf, "Dynamic symbol table: unmapped address")
 
         elf = image()
         struct.pack_into("<Q", elf, 0x708, (5 << 32) | 7)
@@ -118,7 +118,7 @@ def main():
 
         elf = image(bucket_count=1)
         struct.pack_into("<Q", elf, SYMBOLS + 4 * 24 + 8, 0x2000)
-        run(relinker, work, "last-export-is-analyzed", elf, "invalid function range")
+        run(relinker, work, "last-export-is-analyzed", elf, "Executable export charlie at 0x2000")
     print("GNU hash code analysis tests passed")
 
 
