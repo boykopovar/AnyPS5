@@ -3,11 +3,13 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
-#include <vector>
 #include <limits>
+#include <memory>
 #include <unordered_map>
+#include <vector>
 
 namespace AgcDriver::GuestMemory {
 
@@ -16,13 +18,14 @@ public:
     void Initialize(std::uint64_t address, std::size_t bytes, bool summarize = true) {
         base = address;
         size = bytes;
-        excluded.assign(bytes / BlockBytes + (bytes % BlockBytes != 0), 0);
+        excludedCount = bytes / BlockBytes + (bytes % BlockBytes != 0);
+        excluded = excludedCount != 0 ? std::make_unique<std::atomic<std::uint16_t>[]>(excludedCount) : nullptr;
         excludedGenerations.clear();
-        summary.clear();
-        if (summarize) summary.assign((excluded.size() + BlocksPerWord - 1) / BlocksPerWord, 0);
+        summaryCount = summarize && excludedCount != 0 ? (excludedCount + BlocksPerWord - 1) / BlocksPerWord : 0;
+        summary = summaryCount != 0 ? std::make_unique<std::atomic<std::uint64_t>[]>(summaryCount) : nullptr;
     }
 
-    bool Summarized() const { return !summary.empty(); }
+    bool Summarized() const { return summaryCount != 0; }
 
     bool Covers(std::uint64_t address, std::size_t bytes) const {
         if (bytes == 0 || bytes > size || address < base || address - base > size - bytes) return false;
@@ -30,10 +33,13 @@ public:
         const auto last = (address - base + bytes - 1) / BlockBytes;
         const auto firstPage = (address - base) % BlockBytes / PageBytes;
         const auto lastPage = (address - base + bytes - 1) % BlockBytes / PageBytes;
-        if (first == last) return (excluded[first] & pageMask(firstPage, lastPage + 1)) == 0;
-        if ((excluded[first] & pageMask(firstPage, PagesPerBlock)) != 0 || (excluded[last] & pageMask(0, lastPage + 1)) != 0) return false;
-        if (!summary.empty()) return noneExcluded(first + 1, last);
-        return std::none_of(excluded.begin() + first + 1, excluded.begin() + last, [](auto mask) { return mask != 0; });
+        if (first == last) return (excluded[first].load(std::memory_order_acquire) & pageMask(firstPage, lastPage + 1)) == 0;
+        if ((excluded[first].load(std::memory_order_acquire) & pageMask(firstPage, PagesPerBlock)) != 0 || (excluded[last].load(std::memory_order_acquire) & pageMask(0, lastPage + 1)) != 0) return false;
+        if (summaryCount != 0) return noneExcluded(first + 1, last);
+        for (auto block = first + 1; block < last; ++block) {
+            if (excluded[block].load(std::memory_order_acquire) != 0) return false;
+        }
+        return true;
     }
 
     bool ExcludedSpan(std::uint64_t address, std::size_t bytes, std::uint64_t* begin, std::uint64_t* end) const {
@@ -56,10 +62,11 @@ public:
             const auto from = block == first ? firstPage % PagesPerBlock : 0;
             const auto to = block == last ? (endPage - 1) % PagesPerBlock + 1 : PagesPerBlock;
             const auto mask = pageMask(from, to);
-            changed = changed || (excluded[block] & mask) != mask;
+            const auto current = excluded[block].load(std::memory_order_relaxed);
+            changed = changed || (current & mask) != mask;
             auto& stamps = excludedGenerations[block];
             for (auto page = from; page < to; ++page) stamps[page] = std::max(stamps[page], std::max<std::uint64_t>(generation, 1));
-            excluded[block] |= mask;
+            excluded[block].store(static_cast<std::uint16_t>(current | mask), std::memory_order_release);
             updateSummary(block);
         }
         return changed;
@@ -85,15 +92,17 @@ public:
         for (auto block = first; block <= last; ++block) {
             const auto from = block == first ? firstPage % PagesPerBlock : 0;
             const auto to = block == last ? (endPage - 1) % PagesPerBlock + 1 : PagesPerBlock;
-            if ((excluded[block] & pageMask(from, to)) == 0) continue;
+            auto current = excluded[block].load(std::memory_order_relaxed);
+            if ((current & pageMask(from, to)) == 0) continue;
             const auto& stamps = excludedGenerations.at(block);
             for (auto page = from; page < to; ++page) {
                 const auto bit = static_cast<std::uint16_t>(1u << page);
-                if ((excluded[block] & bit) == 0 || stamps[page] >= generation) continue;
-                excluded[block] &= static_cast<std::uint16_t>(~bit);
+                if ((current & bit) == 0 || stamps[page] >= generation) continue;
+                current = static_cast<std::uint16_t>(current & ~bit);
                 changed = true;
             }
-            if (excluded[block] == 0) excludedGenerations.erase(block);
+            excluded[block].store(current, std::memory_order_release);
+            if (current == 0) excludedGenerations.erase(block);
             updateSummary(block);
         }
         return changed;
@@ -104,10 +113,11 @@ private:
         return static_cast<std::uint16_t>(((1u << end) - 1u) & ~((1u << first) - 1u));
     }
     void updateSummary(std::size_t block) {
-        if (summary.empty()) return;
+        if (summaryCount == 0) return;
         const auto bit = std::uint64_t{1} << (block % BlocksPerWord);
-        if (excluded[block] != 0) summary[block / BlocksPerWord] |= bit;
-        else summary[block / BlocksPerWord] &= ~bit;
+        auto& word = summary[block / BlocksPerWord];
+        const auto current = word.load(std::memory_order_relaxed);
+        word.store(excluded[block].load(std::memory_order_relaxed) != 0 ? (current | bit) : (current & ~bit), std::memory_order_release);
     }
     bool noneExcluded(std::size_t from, std::size_t to) const {
         if (from >= to) return true;
@@ -115,9 +125,12 @@ private:
         const auto lastWord = (to - 1) / BlocksPerWord;
         const auto lowMask = ~std::uint64_t{0} << (from % BlocksPerWord);
         const auto highMask = ~std::uint64_t{0} >> (BlocksPerWord - 1 - (to - 1) % BlocksPerWord);
-        if (firstWord == lastWord) return (summary[firstWord] & lowMask & highMask) == 0;
-        if ((summary[firstWord] & lowMask) != 0 || (summary[lastWord] & highMask) != 0) return false;
-        return std::none_of(summary.begin() + firstWord + 1, summary.begin() + lastWord, [](auto word) { return word != 0; });
+        if (firstWord == lastWord) return (summary[firstWord].load(std::memory_order_acquire) & lowMask & highMask) == 0;
+        if ((summary[firstWord].load(std::memory_order_acquire) & lowMask) != 0 || (summary[lastWord].load(std::memory_order_acquire) & highMask) != 0) return false;
+        for (auto word = firstWord + 1; word < lastWord; ++word) {
+            if (summary[word].load(std::memory_order_acquire) != 0) return false;
+        }
+        return true;
     }
     bool excludedBlocks(std::uint64_t address, std::size_t bytes, std::size_t& first, std::size_t& last) const {
         if (bytes == 0 || size == 0) return false;
@@ -139,8 +152,10 @@ private:
     static constexpr std::size_t BlocksPerWord = 64;
     std::uint64_t base = 0;
     std::size_t size = 0;
-    std::vector<std::uint16_t> excluded;
-    std::vector<std::uint64_t> summary;
+    std::unique_ptr<std::atomic<std::uint16_t>[]> excluded;
+    std::size_t excludedCount = 0;
+    std::unique_ptr<std::atomic<std::uint64_t>[]> summary;
+    std::size_t summaryCount = 0;
     std::unordered_map<std::uint64_t, std::array<std::uint64_t, PagesPerBlock>> excludedGenerations;
 };
 
