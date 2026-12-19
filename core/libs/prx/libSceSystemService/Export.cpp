@@ -143,11 +143,12 @@ HostLaunch PrepareLaunch(const char* path, const char* const* arguments) {
 }
 
 void StartHostExecutable(HostLaunch& launch) {
+    const auto directory = HostExecutable::LaunchDirectory("sceSystemServiceLoadExec");
     LogFileRelease_nid_no_patch();
     STARTUPINFOW startup{};
     startup.cb = sizeof(startup);
     PROCESS_INFORMATION process{};
-    if (!CreateProcessW(launch.executable.c_str(), launch.commandLine.data(), nullptr, nullptr, TRUE, 0, nullptr, nullptr, &startup, &process)) {
+    if (!CreateProcessW(launch.executable.c_str(), launch.commandLine.data(), nullptr, nullptr, TRUE, 0, nullptr, directory.c_str(), &startup, &process)) {
         throw std::runtime_error("sceSystemServiceLoadExec: CreateProcessW failed with error " + std::to_string(GetLastError()));
     }
     CloseHandle(process.hThread);
@@ -408,9 +409,8 @@ int APS5_VABI sceSystemServiceGetDisplaySafeAreaInfo(SystemServiceDisplaySafeAre
  if (info == nullptr) {
   return SYSTEM_SERVICE_ERROR_PARAMETER;
  }
- SystemServiceDisplaySafeAreaInfo localInfo{};
- localInfo.ratio = 1.0f;
- const bool copied = GuestCopyOut_nid_no_patch(info, &localInfo, sizeof(localInfo));
+ const float ratio = 1.0f;
+ const bool copied = GuestCopyOut_nid_no_patch(info, &ratio, sizeof(ratio));
  if (!copied) {
   return SYSTEM_SERVICE_ERROR_PARAMETER;
  }
@@ -451,13 +451,9 @@ int APS5_VABI sceSystemServiceGetNoticeScreenSkipFlag(bool* value) {
 }
 
 int APS5_VABI sceSystemServiceGetStatus(SystemServiceStatus* status) {
- if (status == nullptr) {
-  return SYSTEM_SERVICE_ERROR_PARAMETER;
- }
  SystemServiceStatus localStatus{};
- const bool copied = GuestCopyOut_nid_no_patch(status, &localStatus, sizeof(localStatus));
- if (!copied) {
-  return SYSTEM_SERVICE_ERROR_PARAMETER;
+ if (!GuestCopyOut_nid_no_patch(status, &localStatus, sizeof(localStatus))) {
+  GuestFault_nid_no_patch(__func__);
  }
  return SYSTEM_SERVICE_OK;
 }
@@ -472,8 +468,8 @@ int APS5_VABI sceLncUtilBlockAppSuspend(const char* reason) {
 int APS5_VABI sceLncUtilUnblockAppSuspend(const char* reason) {
     std::lock_guard lock(appSuspendBlockMutex);
     if (appSuspendBlocks == 0) return SCE_KERNEL_ERROR_EBUSY;
-    if (reason == nullptr) NotImplemented_nid_no_patch("sceLncUtilUnblockAppSuspend with a null reason while a block is held");
     --appSuspendBlocks;
+    if (reason == nullptr) GuestFault_nid_no_patch(__func__);
     return SYSTEM_SERVICE_OK;
 }
 
@@ -542,7 +538,9 @@ bool APS5_VABI sceSystemStateMgrIsShellUIShutdownInProgress() {
 }
 
 int APS5_VABI sceShellCoreUtilGetSocialScreenStatus(bool* active) {
-    return WriteStatusOrRefuse(active, false, SHELL_CORE_UTIL_ERROR_INVALID_ARGUMENT);
+    const bool value = false;
+    if (!GuestCopyOut_nid_no_patch(active, &value, sizeof(value))) GuestFault_nid_no_patch(__func__);
+    return SYSTEM_SERVICE_OK;
 }
 
 int APS5_VABI sceShellCoreUtilIsEyeToEyeDistanceAdjusted(std::uint32_t userId, std::uint8_t* adjusted) {
@@ -644,13 +642,6 @@ int APS5_VABI sceSystemServiceReceiveEvent(SystemServiceEvent* event) {
  return SYSTEM_SERVICE_ERROR_NO_EVENT;
 }
 
-int APS5_VABI sceAppMessagingTryReceiveMsg(AppMessagingMessage* message) {
- if (message == nullptr) {
-  return APP_MESSAGING_ERROR_NULL_POINTER;
- }
- return APP_MESSAGING_ERROR_NO_MESSAGE;
-}
-
 int APS5_VABI sceSystemServiceReportAbnormalTermination(const void* info) {
  (void)info;
  return SYSTEM_SERVICE_OK;
@@ -662,7 +653,7 @@ int APS5_VABI sceSystemServiceSetNoticeScreenSkipFlag(void) {
 }
 
 void APS5_VABI sceSystemServiceInitializePlayerDialogParam(SystemServicePlayerDialogParam* param) {
- if (param == nullptr) APS5_INVALID_ARG_EX;
+ if (param == nullptr) GuestFault_nid_no_patch(__func__);
  SystemServicePlayerDialogParam local{};
  local.size = sizeof(local);
  local.user_id = -1;
@@ -711,16 +702,40 @@ int APS5_VABI sceSystemServiceDisableMusicPlayer(void) {
  return SYSTEM_SERVICE_OK;
 }
 
-int APS5_VABI sceSystemServiceOpenChallengeActivity(void) {
+static_assert(sizeof(SystemServiceChallengeActivityParam) == 32);
+static_assert(offsetof(SystemServiceChallengeActivityParam, activityId) == 8);
+static_assert(offsetof(SystemServiceChallengeActivityParam, userId) == 16);
+static_assert(offsetof(SystemServiceChallengeActivityParam, screen) == 20);
+static_assert(offsetof(SystemServiceChallengeActivityParam, cohort) == 24);
+
+int APS5_VABI sceSystemServiceOpenChallengeActivity(const SystemServiceChallengeActivityParam* param) {
+ if (param == nullptr) return SYSTEM_SERVICE_ERROR_PARAMETER;
+ const int savedErrno = errno;
+ std::uint64_t size = 0;
+ SystemServiceChallengeActivityParam local{};
+ const bool copied = GuestCopyIn_nid_no_patch(&size, param, sizeof(size)) && size == sizeof(local) &&
+                     GuestCopyIn_nid_no_patch(&local, param, sizeof(local));
+ errno = savedErrno;
+ if (!copied || local.size != sizeof(local) || local.activityId == nullptr || local.screen > 1) return SYSTEM_SERVICE_ERROR_PARAMETER;
  return SYSTEM_SERVICE_OK;
 }
 
 static_assert(sizeof(SystemServiceTournamentOccurrenceParam) == 32);
-static_assert(offsetof(SystemServiceTournamentOccurrenceParam, occurrenceId) == 8);
+static_assert(offsetof(SystemServiceTournamentOccurrenceParam, tournamentId) == 8);
 static_assert(offsetof(SystemServiceTournamentOccurrenceParam, userId) == 16);
-static_assert(offsetof(SystemServiceTournamentOccurrenceParam, context) == 24);
+static_assert(offsetof(SystemServiceTournamentOccurrenceParam, occurrenceId) == 24);
 
 int APS5_VABI sceSystemServiceOpenTournamentOccurrence(const SystemServiceTournamentOccurrenceParam* param) {
+ if (param == nullptr) return SYSTEM_SERVICE_ERROR_PARAMETER;
+ const int savedErrno = errno;
+ std::uint64_t size = 0;
+ SystemServiceTournamentOccurrenceParam local{};
+ char first = '\0';
+ const bool copied = GuestCopyIn_nid_no_patch(&size, param, sizeof(size)) && size == sizeof(local) &&
+                     GuestCopyIn_nid_no_patch(&local, param, sizeof(local)) && local.size == sizeof(local) &&
+                     local.tournamentId != nullptr && GuestCopyIn_nid_no_patch(&first, local.tournamentId, sizeof(first));
+ errno = savedErrno;
+ if (!copied || first == '\0') return SYSTEM_SERVICE_ERROR_PARAMETER;
  return SYSTEM_SERVICE_OK;
 }
 

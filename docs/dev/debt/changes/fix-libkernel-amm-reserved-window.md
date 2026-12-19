@@ -31,4 +31,4 @@
 
 ## add Functional
 
-- [AMM pages in the write tracker](../../../core/libs/prx/libSceAgcDriver/Execution/src/GuestMemory.cpp) (libSceAgcDriver) - on Windows the write tracker, the page-state cache and owned-draw proofs cover only the user arena, so AMM pages are re-uploaded at every use; frame captures record them as host ranges that replay does not restore
+- [AMM pages in the write tracker](../../../core/libs/prx/libSceAgcDriver/Execution/src/GuestMemory.cpp) (libSceAgcDriver) - on Windows the write tracker and owned-draw proofs cover only the user arena, so AMM pages are re-uploaded at every use; frame captures record them as host ranges that replay does not restore

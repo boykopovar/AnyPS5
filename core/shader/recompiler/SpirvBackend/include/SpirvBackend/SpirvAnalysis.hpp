@@ -36,11 +36,14 @@ struct SpirvRequirements {
     bool bufferU64View = false;
     bool imageInt64Atomics = false;
     bool gdsInt64Atomics = false;
+    bool gdsAtomics = false;
+    bool gdsAtomicLocks = false;
     bool imageAtomicLocks = false;
     bool narrowImageAtomicLocks = false;
     bool sharedInt64Atomics = false;
     bool float64 = false;
     bool float64NeedsDevice = false;
+    bool float64Rounded = false;
     bool float64Interpolation = false;
     bool coherentBuffers = false;
     bool coherentBufferAlias = false;

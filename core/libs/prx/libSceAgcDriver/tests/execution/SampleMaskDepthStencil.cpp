@@ -204,15 +204,14 @@ int main() {
         }
         storing.shaderControl = EarlyZThenLateZ;
         storing.depthWrite = true;
-        try {
-            Draw(*device, storing);
-        } catch (const std::exception& error) {
-            Require(std::string(error.what()).find("for this draw that writes depth or stencil") != std::string::npos, std::string("a storing early-Z pixel program with depth writes under a quad mask failed for another reason: ") + error.what());
-            std::puts("quad sample mask depth and stencil tests passed");
-            return 0;
+        Draw(*device, storing);
+        Check([](std::uint32_t x, std::uint32_t y) { return Covered(0x1, x, y); }, "the storing early-Z pixel program with depth writes under quad pixel mask 1");
+        for (std::uint32_t pixel = 0; pixel < Width * Height; ++pixel) {
+            const auto expected = Covered(0x1, pixel % Width, pixel / Width) ? 1u : 0u;
+            Require(Stores[pixel] == expected, "the storing early-Z pixel program with depth writes under quad pixel mask 1 stored " + std::to_string(Stores[pixel]) + " at pixel " + std::to_string(pixel) + ", expected " + std::to_string(expected));
         }
-        Require(false, "a quad-masked early-Z pixel program that stores to memory was drawn with depth writes");
-        return 1;
+        std::puts("quad sample mask depth and stencil tests passed");
+        return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;

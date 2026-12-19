@@ -41,6 +41,10 @@ inline bool IdenticalOrdinaryFunctionExport(const GuestSymbol& left, const Guest
         left.Section == right.Section && left.Value == right.Value && left.Size == right.Size;
 }
 
+inline bool OwnTlsSymbol(const GuestSymbol& symbol) {
+    return symbol.Section == 0 && symbol.Value == 0 && symbol.Name.empty() && symbol.Info == 6;
+}
+
 struct GuestImage {
     std::filesystem::path SourcePath;
     std::string OutputName;
@@ -62,6 +66,7 @@ struct GuestImage {
     bool HasFini = false;
     std::uint64_t Got = 0;
     std::set<std::size_t> PlatformTlsResolverImports;
+    bool HasTlsDescriptors = false;
     bool Symbolic = false;
     bool FunctionSymbolRoots = false;
     std::uint64_t IgnoredGlobDatAddends = 0;
@@ -103,7 +108,7 @@ std::vector<BackupCopy> RemoveBackupCopies(std::vector<GuestModuleInput>& module
 
 class GuestModuleBuilder {
 public:
-    std::vector<GuestArtifact> Build(const std::filesystem::path& inputPath, const std::filesystem::path& outputPath, Domain::SysVDynamicSection& dynamic, bool windows, bool macos, bool toIntel, Codegen::Amd64OnlyTarget target, ISyscallScanner& syscallScanner, bool lazyBinding, bool omitUnavailableDependencies, const std::string& runPath, const std::set<std::string>& excludedModules, const std::filesystem::path& root, const std::vector<std::filesystem::path>& runtimeDirectories, std::vector<GuestModuleInput> modules, Domain::IProgress& progress, bool functionSymbolRoots = false, const std::set<std::string>& executableModuleNames = {}) const;
+    std::vector<GuestArtifact> Build(const std::filesystem::path& inputPath, const std::filesystem::path& outputPath, Domain::SysVDynamicSection& dynamic, bool windows, bool macos, bool toIntel, Codegen::Amd64OnlyTarget target, ISyscallScanner& syscallScanner, bool lazyBinding, bool omitUnavailableDependencies, const std::string& runPath, const std::set<std::string>& excludedModules, const std::filesystem::path& root, const std::vector<std::filesystem::path>& runtimeDirectories, std::vector<GuestModuleInput> modules, Domain::IProgress& progress, bool functionSymbolRoots = false, const std::set<std::string>& executableModuleNames = {}, bool rosettaReportHostFeatures = false) const;
 };
 
 }

@@ -229,10 +229,10 @@ BackgroundWaitScope::~BackgroundWaitScope() {
     HostThreadSlot<bool, BackgroundWaitTag>::Set(previous);
 }
 
-bool AwaitBackgroundJob(std::mutex& mutex, const bool& finished, bool& waited) {
+bool AwaitBackgroundJob(std::mutex& mutex, const bool& finished, bool& waited, bool expected) {
     {
         std::lock_guard lock(mutex);
-        if (finished) return true;
+        if (finished == expected) return true;
         if (waited || !HostThreadSlot<bool, BackgroundWaitTag>::Get() || AsyncDispatchWait().count() <= 0) return false;
         waited = true;
     }
@@ -244,7 +244,7 @@ bool AwaitBackgroundJob(std::mutex& mutex, const bool& finished, bool& waited) {
     while (true) {
         {
             std::lock_guard lock(mutex);
-            done = finished;
+            done = finished == expected;
         }
         if (done || std::chrono::steady_clock::now() >= deadline) break;
         std::this_thread::sleep_for(std::chrono::milliseconds(1));

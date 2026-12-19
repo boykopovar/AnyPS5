@@ -19,6 +19,8 @@
 #include "SpirvBackend/SpirvSpecialization.hpp"
 #include "RdnaDecoder/RdnaDescriptorFormat.hpp"
 #include "ShaderDiskCache.hpp"
+#include "HostMemory.hpp"
+#include <deque>
 #include <list>
 #include <functional>
 #include <map>
@@ -365,7 +367,7 @@ IrProgram PrepareResourceProgram(const RecompileRequest& request, ShaderPreparat
         }
         dumpIr("fold");
 
-        const auto readLaneStats = readLaneEliminator.Eliminate(program, translateOptions.waveSize);
+        const auto readLaneStats = readLaneEliminator.Eliminate(program, translateOptions.waveSize, HostSubgroupSize(request));
         if (readLaneStats.rewrittenReads != 0u) {
             constantFolder.Fold(program);
             deadCodeEliminator.RemoveIdentities(program);
@@ -414,11 +416,17 @@ IrProgram PrepareResourceProgram(const RecompileRequest& request, ShaderPreparat
         simplify();
     }
     if (stageKind == ShaderStageKind::Pixel && !translateOptions.fragmentShaderBarycentricEnabled) program.Metadata().barycentricBuiltinsUnnormalized = request.target.fragmentBarycentricBuiltins && !hostInterpolationFirst;
+    const auto hostInputs = stageKind == ShaderStageKind::Pixel && !translateOptions.fragmentShaderBarycentricEnabled && !hostInterpolationFirst ? HostInterpolationChecker{}.HostInputs(program, *inputInfo.pixel) : 0u;
     if (stageKind == ShaderStageKind::Pixel && !translateOptions.fragmentShaderBarycentricEnabled && !HostInterpolationChecker{}.Lower(program, *inputInfo.pixel, request.target.fragmentBarycentricBuiltins && !hostInterpolationFirst, !hostInterpolationFirst)) {
         translateOptions.fragmentShaderBarycentricEnabled = true;
-        program = translator.Translate(decoded, cfg, translateOptions);
-        program.Metadata().barycentricEmulation = !hostInterpolationFirst;
-        simplify();
+        const auto translatePerVertex = [&](std::uint32_t inputs) {
+            translateOptions.hostInterpolatedInputs = inputs;
+            program = translator.Translate(decoded, cfg, translateOptions);
+            program.Metadata().barycentricEmulation = !hostInterpolationFirst;
+            simplify();
+        };
+        translatePerVertex(hostInputs);
+        if (hostInputs != 0u && !HostInterpolationChecker{}.LowerHostInputs(program, *inputInfo.pixel)) translatePerVertex(0u);
     }
 
     if (NanSpeculation().enabled) {
@@ -503,7 +511,23 @@ struct EmissionFailure {
 
 constexpr std::size_t ResultMemoSets = 64;
 constexpr std::size_t ResultMemoWays = 16;
-using ResultMemoTable = std::array<ResultMemoEntry, ResultMemoSets * ResultMemoWays>;
+std::atomic<std::uint64_t>& resultMemoTableBytes() {
+    static std::atomic<std::uint64_t> bytes{0};
+    return bytes;
+}
+
+struct ResultMemoTable {
+    std::vector<ResultMemoEntry> entries = std::vector<ResultMemoEntry>(ResultMemoWays);
+    std::size_t sets = 1;
+    ResultMemoTable() { resultMemoTableBytes().fetch_add(entries.size() * sizeof(ResultMemoEntry), std::memory_order_relaxed); }
+    ResultMemoTable(const ResultMemoTable&) = delete;
+    ResultMemoTable& operator=(const ResultMemoTable&) = delete;
+    ~ResultMemoTable() { resultMemoTableBytes().fetch_sub(entries.size() * sizeof(ResultMemoEntry), std::memory_order_relaxed); }
+    auto begin() { return entries.begin(); }
+    auto end() { return entries.end(); }
+    auto begin() const { return entries.begin(); }
+    auto end() const { return entries.end(); }
+};
 
 struct SourceEntry : std::enable_shared_from_this<SourceEntry> {
     std::mutex mutex;
@@ -554,7 +578,9 @@ struct ResourceProgram {
         clearRegisterState(program->Blocks());
         clearRegisterState(program->Resources().blockStorage);
         if (reclaim) program->ReclaimUnusedValues();
-        plan = std::make_shared<const IrResourcePlan>(ResourceMaterializer{}.ExtractPlan(*program));
+        auto extracted = ResourceMaterializer{}.ExtractPlan(*program);
+        if (std::getenv("APS5_VERIFY_SRT_COMPACT") == nullptr) ResourceMaterializer::DropIrStorage(extracted);
+        plan = std::make_shared<const IrResourcePlan>(std::move(extracted));
     }
 
     std::unique_ptr<IrProgram> program;
@@ -629,7 +655,7 @@ std::uint64_t resourcePlanBytes(const IrResourcePlan& plan) {
         total += bytes(value.OperandUses());
     }
     total += bytes(plan.blockStorage) + bytes(plan.memoryInfo) + bytes(plan.descriptorSources) + bytes(plan.controlFlow) + bytes(plan.materializationSources) + bytes(plan.srtReads) + bytes(plan.guardedSrtSlots) + bytes(plan.cleanFlatSlots) + bytes(plan.pureFlatSlots);
-    total += bytes(plan.compact.values) + bytes(plan.compact.arguments) + bytes(plan.compact.sourceDwords) + bytes(plan.compact.srtReads) + bytes(plan.compact.conditions);
+    total += bytes(plan.compact.values) + bytes(plan.compact.arguments) + bytes(plan.compact.phiBlockIds) + bytes(plan.compact.phiBlocks) + bytes(plan.compact.sourceDwords) + bytes(plan.compact.srtReads) + bytes(plan.compact.conditions);
     return total;
 }
 
@@ -905,6 +931,7 @@ CompiledVariant emitVariant(const RecompileRequest& request, IrProgram& program)
     targetOptions.spannedWaves = request.target.spannedWaves;
     targetOptions.spannedAnySubgroup = request.target.spannedAnySubgroup;
     targetOptions.windowSelects = request.target.windowSelects;
+    targetOptions.splitWaveGroups = request.target.splitWaveGroups;
     targetOptions.robustBufferAccess2 = request.target.robustBufferAccess2;
     targetOptions.exactRobustLoads = request.target.exactRobustLoads;
     targetOptions.float32FlushToZero = HardwareFloat32Flush(request);
@@ -957,6 +984,8 @@ CompiledVariant emitVariant(const RecompileRequest& request, IrProgram& program)
     targetOptions.spannedUnreachableStays = request.target.spannedUnreachableStays || request.target.spannedUnreachableVerify;
     targetOptions.spannedUnreachableVerify = request.target.spannedUnreachableVerify;
     targetOptions.bindlessImages = BindlessLowering(request);
+    targetOptions.twoLaneSpanReadInline = request.target.twoLaneSpanReadInline;
+    targetOptions.allowBdaLookupUnroll = request.target.allowBdaLookupUnroll;
 
     constexpr SpirvEmitter spirvEmitter;
     CompiledShaderArtifact result;
@@ -1004,6 +1033,7 @@ CompiledVariant emitVariant(const RecompileRequest& request, IrProgram& program)
     result.hostSubgroupSize = emitted.anySubgroupSize ? 0u : HostSubgroupSize(request);
     result.fullSubgroups = emitted.fullSubgroups;
     result.windowSelects = emitted.windowSelects;
+    result.groupMultiplier = emitted.groupMultiplier;
     result.functionLdsBuffer = emitted.functionLdsBuffer;
     result.meshWindowBuffer = emitted.meshWindowBuffer;
     result.dispatchThreadLimit = bindings.layout.dispatchThreadLimit;
@@ -1092,6 +1122,7 @@ struct SpecializedModule {
     std::vector<std::uint32_t> bindings;
     bool pushData = false;
     SpirvContentHash hash;
+    std::size_t words = 0;
     mutable std::mutex mutex;
     mutable SharedSpirv::Weak spirv;
 };
@@ -1258,9 +1289,13 @@ std::vector<std::byte> specializedCacheKey(const CompiledShaderArtifact& artifac
     return key;
 }
 
-std::vector<std::uint32_t> cachedSpecializeWords(const CompiledShaderArtifact& artifact, std::span<const std::uint32_t> classes, std::span<const PipelineSpecializationConstant> constants, const SpirvTarget& target) {
+bool specializedCacheEnabled() {
     static const bool enabled = std::getenv("APS5_NO_SPECIALIZED_CACHE") == nullptr && ShaderDiskCache::Enabled();
-    if (!enabled) return specializeWords(artifact, classes, constants, target);
+    return enabled;
+}
+
+std::vector<std::uint32_t> cachedSpecializeWords(const CompiledShaderArtifact& artifact, std::span<const std::uint32_t> classes, std::span<const PipelineSpecializationConstant> constants, const SpirvTarget& target) {
+    if (!specializedCacheEnabled()) return specializeWords(artifact, classes, constants, target);
     auto key = specializedCacheKey(artifact, classes, constants, target);
     std::vector<std::uint32_t> words;
     if (ShaderDiskCache::LoadSpecialized(key, words)) return words;
@@ -1317,17 +1352,58 @@ SpecializedSpirv buildSpecializedModule(const CompiledShaderArtifact& artifact, 
     }
     auto spirv = InternSpirv(std::move(materialized));
     module->hash = spirv.ContentHash();
+    module->words = spirv.size();
     module->spirv = spirv.Weaken();
     module->specializationId = constants.empty() ? 0u : nextVariantId();
     keepSpecializedWords(spirv);
     return {std::move(module), std::move(spirv)};
 }
 
+struct SpecializedWordsCounts {
+    std::atomic<std::uint64_t> rebuilt{0}, reloadedFile{0}, reloadedPending{0}, reloadedBytes{0}, diskMisses{0}, mismatches{0};
+};
+
+SpecializedWordsCounts& specializedWordsCounts() {
+    static SpecializedWordsCounts counts;
+    return counts;
+}
+
 SharedSpirv specializedWords(const SpecializedModule& module, const CompiledShaderArtifact& artifact, std::span<const std::uint32_t> classes, std::span<const PipelineSpecializationConstant> constants, const SpirvTarget& target) {
     std::lock_guard lock(module.mutex);
     if (auto spirv = module.spirv.Lock(); !spirv.empty()) return spirv;
+    auto& counts = specializedWordsCounts();
+    std::vector<std::byte> key;
+    if (specializedCacheEnabled()) {
+        SharedSpirv loaded;
+        bool pending = false;
+        try {
+            key = specializedCacheKey(artifact, classes, constants, target);
+            std::vector<std::uint32_t> words;
+            if (ShaderDiskCache::LoadSpecialized(key, words, &pending, module.words)) loaded = InternSpirv(std::move(words));
+        } catch (const std::bad_alloc&) {
+            loaded = SharedSpirv{};
+        }
+        if (loaded.empty()) {
+            counts.diskMisses.fetch_add(1, std::memory_order_relaxed);
+        } else if (loaded.ContentHash() != module.hash) {
+            counts.mismatches.fetch_add(1, std::memory_order_relaxed);
+        } else {
+            (pending ? counts.reloadedPending : counts.reloadedFile).fetch_add(1, std::memory_order_relaxed);
+            counts.reloadedBytes.fetch_add(loaded.size() * sizeof(std::uint32_t), std::memory_order_relaxed);
+            module.spirv = loaded.Weaken();
+            keepSpecializedWords(loaded);
+            return loaded;
+        }
+    }
     auto spirv = InternSpirv(specializeWords(artifact, classes, constants, target));
     if (spirv.ContentHash() != module.hash) throw std::runtime_error("ShaderRecompiler: a specialized module built again from its key differs from its first build");
+    counts.rebuilt.fetch_add(1, std::memory_order_relaxed);
+    if (!key.empty()) {
+        try {
+            ShaderDiskCache::StoreSpecialized(std::move(key), spirv.Copy());
+        } catch (const std::bad_alloc&) {
+        }
+    }
     module.spirv = spirv.Weaken();
     keepSpecializedWords(spirv);
     return spirv;
@@ -1421,6 +1497,7 @@ std::shared_ptr<PreparedBindingPlan> preparedBindingPlan(const CompiledVariant& 
         key.push_back(fields.word1);
         key.push_back(fields.word3);
         key.push_back(fields.present ? 4u | fields.misalignment | fields.tail << 3u : 0u);
+        key.push_back(BaseFormattedReadExtent(variant.info.info.buffers[index], fields.word3, snapshot));
     }
     for (std::size_t index = 0; index < variant.info.info.images.size(); ++index) {
         const auto& descriptor = snapshot.images.at(index);
@@ -1665,6 +1742,7 @@ RecompileResult materializeResult(const CompiledVariant& variant, const Recompil
         .hostSubgroupSize = artifact.hostSubgroupSize,
         .fullSubgroups = artifact.fullSubgroups,
         .windowSelects = artifact.windowSelects,
+        .groupMultiplier = artifact.groupMultiplier,
         .functionLdsBuffer = artifact.functionLdsBuffer,
         .meshWindowBuffer = artifact.meshWindowBuffer,
         .dispatchThreadLimit = artifact.dispatchThreadLimit,
@@ -1863,6 +1941,8 @@ RecompileResult materializeResult(const CompiledVariant& variant, const Recompil
         result.imageTableRanges = snapshot.tables.ranges;
         result.imageTableReadRanges.reserve(snapshot.tables.tables.size());
         for (const auto& table : snapshot.tables.tables) result.imageTableReadRanges.push_back(table.readRanges.Copy());
+        result.imageTableRecords.reserve(snapshot.tables.tables.size());
+        for (const auto& table : snapshot.tables.tables) result.imageTableRecords.push_back({table.recordStart, table.recordStride, table.recordBytes});
         result.imageTableShader = snapshot.tables.shader;
         result.imageTableFaults = tables.faults;
     }
@@ -2054,7 +2134,8 @@ RecompileResult materializeVariant(SourceEntry& source, const RecompileRequest& 
 RecompileResult recompileOnce(const RecompileRequest& request) {
     static_cast<void>(RequestInputInfo(request));
     RequestMemoryView memory(request.context.memory);
-    const auto runtime = memory.MakeRuntime(request.context.userData, request.shader.codeAddress);
+    auto runtime = memory.MakeRuntime(request.context.userData, request.shader.codeAddress);
+    runtime.bindlessImages = BindlessLowering(request);
     ResourceSnapshot snapshot;
     constexpr ResourceMaterializer materializer;
     if (!request.useCache) {
@@ -2106,13 +2187,31 @@ bool VerifyMaskedResultMemo() {
     return verify;
 }
 
+std::size_t memoSetOf(std::uint64_t index, std::size_t sets) {
+    return static_cast<std::size_t>((index ^ (index >> 32u)) % sets);
+}
+
 ResultMemoEntry* memoSet(const std::unique_ptr<ResultMemoTable>& table, std::uint64_t index) {
     if (table == nullptr) return nullptr;
-    return table->data() + static_cast<std::size_t>((index ^ (index >> 32u)) % ResultMemoSets) * ResultMemoWays;
+    return table->entries.data() + memoSetOf(index, table->sets) * ResultMemoWays;
+}
+
+void growMemoTable(ResultMemoTable& table) {
+    const auto sets = table.sets * 2u;
+    std::vector<ResultMemoEntry> entries(sets * ResultMemoWays);
+    for (auto& entry : table.entries) {
+        if (entry.result == nullptr) continue;
+        auto* set = entries.data() + memoSetOf((entry.variantId * 0x9e3779b97f4a7c15ull) ^ entry.hash, sets) * ResultMemoWays;
+        auto* slot = std::find_if(set, set + ResultMemoWays, [](const ResultMemoEntry& candidate) { return candidate.result == nullptr; });
+        *slot = std::move(entry);
+    }
+    resultMemoTableBytes().fetch_add((entries.size() - table.entries.size()) * sizeof(ResultMemoEntry), std::memory_order_relaxed);
+    table.entries = std::move(entries);
+    table.sets = sets;
 }
 
 struct ResultMemoCounters {
-    std::atomic<std::uint64_t> hits{0}, patched{0}, misses{0}, evictions{0}, trimmed{0}, populateNanoseconds{0}, patchNanoseconds{0}, mismatches{0};
+    std::atomic<std::uint64_t> hits{0}, patched{0}, misses{0}, evictions{0}, trimmed{0}, populateNanoseconds{0}, patchNanoseconds{0}, mismatches{0}, ghostHits{0}, growths{0};
     std::atomic<std::int64_t> lastReport{0};
     std::atomic<std::uint64_t> clock{0}, heldBytes{0}, heldEntries{0};
 };
@@ -2152,6 +2251,7 @@ const char* patchedResultDifference(const RecompileResult& patched, const Recomp
         const auto& right = full.bindings[index];
         if (left.role != right.role || left.binding != right.binding || left.count != right.count) return "binding shape";
         if (left.guestDescriptor != right.guestDescriptor) return "binding words";
+        if (left.bufferReadExtent != right.bufferReadExtent) return "buffer read extent";
     }
     return nullptr;
 }
@@ -2179,12 +2279,12 @@ std::uint64_t vectorBytes(const ElementFlags& values) {
 }
 
 std::uint64_t descriptorBindingBytes(const DescriptorBinding& binding) {
-    return vectorBytes(binding.guestDescriptor) + vectorBytes(binding.imageShapes) + vectorBytes(binding.imageSamplers) + vectorBytes(binding.bufferExtent) + vectorBytes(binding.samplerDepthCompare) + vectorBytes(binding.imageWritten) + vectorBytes(binding.imageDepthCompare) + vectorBytes(binding.imageAtomic) + vectorBytes(binding.imageAtomic64) + vectorBytes(binding.imageUintStorage) + vectorBytes(binding.bufferAtomic) + vectorBytes(binding.bufferWritten) + vectorBytes(binding.samplerUnnormalized) + vectorBytes(binding.samplerIntegerBorder) + vectorBytes(binding.samplerCoordinatesIgnored) + vectorBytes(binding.imageUnnormalized) + vectorBytes(binding.imageUnnormalizedBaseLevel) + vectorBytes(binding.bufferRead) + vectorBytes(binding.imageOverwrites);
+    return vectorBytes(binding.guestDescriptor) + vectorBytes(binding.imageShapes) + vectorBytes(binding.imageSamplers) + vectorBytes(binding.bufferExtent) + vectorBytes(binding.bufferReadBound) + vectorBytes(binding.bufferReadExtent) + vectorBytes(binding.samplerDepthCompare) + vectorBytes(binding.imageWritten) + vectorBytes(binding.imageDepthCompare) + vectorBytes(binding.imageAtomic) + vectorBytes(binding.imageAtomic64) + vectorBytes(binding.imageUintStorage) + vectorBytes(binding.bufferAtomic) + vectorBytes(binding.bufferWritten) + vectorBytes(binding.samplerUnnormalized) + vectorBytes(binding.samplerIntegerBorder) + vectorBytes(binding.samplerCoordinatesIgnored) + vectorBytes(binding.imageUnnormalized) + vectorBytes(binding.imageUnnormalizedBaseLevel) + vectorBytes(binding.bufferRead) + vectorBytes(binding.imageOverwrites) + vectorBytes(binding.imageMips);
 }
 
 std::uint64_t resultBytes(const RecompileResult& result) {
     const auto bytes = [](const auto& values) { return vectorBytes(values); };
-    auto total = static_cast<std::uint64_t>(sizeof(RecompileResult)) + bytes(result.vertexInputPatches) + bytes(result.runtimeImageResources) + bytes(result.vertexInputs) + bytes(result.parameterExports) + bytes(result.fragmentParameters) + bytes(result.stencilReferences) + bytes(result.shaderDataUserWords) + bytes(result.specialization) + bytes(result.bindings) + bytes(result.pushConstants) + bytes(result.vertexAttributes) + bytes(result.imageTablePoison) + bytes(result.imageTableRanges) + bytes(result.imageTableReadRanges) + bytes(result.bindlessTables);
+    auto total = static_cast<std::uint64_t>(sizeof(RecompileResult)) + bytes(result.vertexInputPatches) + bytes(result.runtimeImageResources) + bytes(result.vertexInputs) + bytes(result.parameterExports) + bytes(result.fragmentParameters) + bytes(result.stencilReferences) + bytes(result.shaderDataUserWords) + bytes(result.specialization) + bytes(result.bindings) + bytes(result.pushConstants) + bytes(result.vertexAttributes) + bytes(result.imageTablePoison) + bytes(result.imageTableRanges) + bytes(result.imageTableReadRanges) + bytes(result.imageTableRecords) + bytes(result.bindlessTables);
     for (const auto& ranges : result.imageTableReadRanges) total += bytes(ranges);
     for (const auto& table : result.bindlessTables) total += bytes(table.uses);
     for (const auto& binding : result.bindings) total += descriptorBindingBytes(binding);
@@ -2210,6 +2310,117 @@ std::uint64_t resultMemoBudget() {
     return resultMemoBudgetBytes().load(std::memory_order_relaxed);
 }
 
+std::atomic<std::uint64_t>& resultMemoConfiguredBytes() {
+    static std::atomic<std::uint64_t> configured{resultMemoBudgetBytes().load(std::memory_order_relaxed)};
+    return configured;
+}
+
+std::atomic<bool>& resultMemoGrowthEnabled() {
+    static std::atomic<bool> enabled{std::getenv("APS5_NO_RESULT_MEMO_GROWTH") == nullptr};
+    return enabled;
+}
+
+std::atomic<std::uint64_t>& resultMemoGrowthCapBytes() {
+    static std::atomic<std::uint64_t> cap{0};
+    return cap;
+}
+
+std::uint64_t resultMemoGrowthCap() {
+    const auto configured = resultMemoConfiguredBytes().load(std::memory_order_relaxed);
+    auto cap = resultMemoGrowthCapBytes().load(std::memory_order_relaxed);
+    if (cap == 0) {
+        static const std::uint64_t physical = HostPhysicalMemoryBytes();
+        cap = physical != 0 ? physical / 16u : configured * 8u;
+    }
+    return std::max(cap, configured);
+}
+
+constexpr std::uint64_t ResultMemoGrowthWindow = 32;
+constexpr std::size_t ResultMemoGhostKeys = 16384;
+
+struct ResultMemoGhostKey {
+    std::uint64_t variantId = 0;
+    std::uint64_t hash = 0;
+    bool masked = false;
+    bool operator==(const ResultMemoGhostKey&) const = default;
+};
+
+struct ResultMemoGhostKeyHash {
+    std::size_t operator()(const ResultMemoGhostKey& key) const {
+        return static_cast<std::size_t>((key.variantId * 0x9e3779b97f4a7c15ull) ^ key.hash ^ (key.masked ? 0xd6e8feb86659fd93ull : 0u));
+    }
+};
+
+struct ResultMemoGhosts {
+    std::mutex mutex;
+    std::unordered_map<ResultMemoGhostKey, std::uint64_t, ResultMemoGhostKeyHash> keys;
+    std::deque<std::pair<ResultMemoGhostKey, std::uint64_t>> order;
+    std::uint64_t sequence = 0;
+    std::uint64_t windowMisses = 0;
+    std::uint64_t windowGhosts = 0;
+};
+
+ResultMemoGhosts& resultMemoGhosts() {
+    static ResultMemoGhosts ghosts;
+    return ghosts;
+}
+
+void rememberTrimmedResult(const ResultMemoGhostKey& key) {
+    auto& ghosts = resultMemoGhosts();
+    std::lock_guard lock(ghosts.mutex);
+    const auto sequence = ++ghosts.sequence;
+    ghosts.keys[key] = sequence;
+    ghosts.order.emplace_back(key, sequence);
+    while (ghosts.order.size() > ResultMemoGhostKeys) {
+        const auto [oldest, stamp] = ghosts.order.front();
+        ghosts.order.pop_front();
+        if (const auto found = ghosts.keys.find(oldest); found != ghosts.keys.end() && found->second == stamp) ghosts.keys.erase(found);
+    }
+}
+
+void growResultMemoBudget() {
+    auto& budget = resultMemoBudgetBytes();
+    const auto cap = resultMemoGrowthCap();
+    auto current = budget.load(std::memory_order_relaxed);
+    while (current != 0 && current < cap) {
+        const auto next = current > cap / 2u ? cap : current * 2u;
+        if (budget.compare_exchange_weak(current, next, std::memory_order_relaxed)) {
+            resultMemoCounters().growths.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+    }
+}
+
+void forgetTrimmedResult(const ResultMemoGhostKey& key) {
+    auto& ghosts = resultMemoGhosts();
+    std::lock_guard lock(ghosts.mutex);
+    ghosts.keys.erase(key);
+}
+
+void noteResultMemoMiss(std::span<const ResultMemoGhostKey> keys) {
+    auto& ghosts = resultMemoGhosts();
+    bool ghost = false;
+    bool grow = false;
+    {
+        std::lock_guard lock(ghosts.mutex);
+        for (const auto key : keys) {
+            if (const auto found = ghosts.keys.find(key); found != ghosts.keys.end()) {
+                ghosts.keys.erase(found);
+                ghost = true;
+            }
+        }
+        ++ghosts.windowMisses;
+        if (ghost) ++ghosts.windowGhosts;
+        if (ghosts.windowMisses >= ResultMemoGrowthWindow) {
+            grow = ghosts.windowGhosts * 2u >= ghosts.windowMisses;
+            ghosts.windowMisses = 0;
+            ghosts.windowGhosts = 0;
+        }
+    }
+    if (ghost) resultMemoCounters().ghostHits.fetch_add(1, std::memory_order_relaxed);
+    if (grow && resultMemoGrowthEnabled().load(std::memory_order_relaxed)) growResultMemoBudget();
+}
+
 struct ResultMemoRegistry {
     std::mutex mutex;
     std::vector<std::weak_ptr<SourceEntry>> sources;
@@ -2230,10 +2441,13 @@ std::function<void()>& resultMemoTrimHook() {
     return hook;
 }
 
-void trimResultMemo(std::uint64_t budget) {
+void trimResultMemo() {
     std::lock_guard trim(resultMemoTrimMutex());
     auto& counters = resultMemoCounters();
-    for (auto held = counters.heldBytes.load(std::memory_order_relaxed); held > budget; held = counters.heldBytes.load(std::memory_order_relaxed)) {
+    for (;;) {
+        const auto budget = resultMemoBudget();
+        const auto held = counters.heldBytes.load(std::memory_order_relaxed);
+        if (budget == 0 || held <= budget) return;
         if (auto hook = std::exchange(resultMemoTrimHook(), nullptr)) hook();
         std::vector<std::shared_ptr<SourceEntry>> sources;
         {
@@ -2269,8 +2483,10 @@ void trimResultMemo(std::uint64_t budget) {
             std::lock_guard lock(source->mutex);
             for (auto* table : {source->memo.get(), source->maskedMemo.get()}) {
                 if (table == nullptr) continue;
+                const bool masked = table == source->maskedMemo.get();
                 for (auto& entry : *table) {
                     if (entry.result == nullptr || entry.used > threshold) continue;
+                    rememberTrimmedResult({entry.variantId, entry.hash, masked});
                     counters.heldBytes.fetch_sub(entry.bytes, std::memory_order_relaxed);
                     counters.heldEntries.fetch_sub(1, std::memory_order_relaxed);
                     counters.trimmed.fetch_add(1, std::memory_order_relaxed);
@@ -2310,8 +2526,9 @@ void reportResultMemo() {
     const auto populate = counters.populateNanoseconds.exchange(0, std::memory_order_relaxed);
     const auto patching = counters.patchNanoseconds.exchange(0, std::memory_order_relaxed);
     const auto mismatches = counters.mismatches.exchange(0, std::memory_order_relaxed);
+    const auto ghostHits = counters.ghostHits.exchange(0, std::memory_order_relaxed);
     const auto total = static_cast<double>(hits + patched + misses);
-    ProfileLine("[recompile] result memo (10 s): %llu hits, %llu patched, %llu misses (%.1f%% hits, %.1f%% patched), Populate %.1f us per miss / %.1f ms in total, patch %.1f us each / %.1f ms in total, %llu evictions, %llu patch mismatches, %llu trimmed; %llu results held, %.1f MiB\n", static_cast<unsigned long long>(hits), static_cast<unsigned long long>(patched), static_cast<unsigned long long>(misses), total != 0.0 ? 100.0 * static_cast<double>(hits) / total : 0.0, total != 0.0 ? 100.0 * static_cast<double>(patched) / total : 0.0, misses != 0 ? static_cast<double>(populate) / 1000.0 / static_cast<double>(misses) : 0.0, static_cast<double>(populate) / 1e6, patched != 0 ? static_cast<double>(patching) / 1000.0 / static_cast<double>(patched) : 0.0, static_cast<double>(patching) / 1e6, static_cast<unsigned long long>(evictions), static_cast<unsigned long long>(mismatches), static_cast<unsigned long long>(trimmed), static_cast<unsigned long long>(counters.heldEntries.load(std::memory_order_relaxed)), static_cast<double>(counters.heldBytes.load(std::memory_order_relaxed)) / 1048576.0);
+    ProfileLine("[recompile] result memo (10 s): %llu hits, %llu patched, %llu misses (%.1f%% hits, %.1f%% patched), Populate %.1f us per miss / %.1f ms in total, patch %.1f us each / %.1f ms in total, %llu evictions, %llu patch mismatches, %llu trimmed, %llu misses of trimmed results; %llu results held, %.1f MiB of a %.1f MiB budget (%llu growths)\n", static_cast<unsigned long long>(hits), static_cast<unsigned long long>(patched), static_cast<unsigned long long>(misses), total != 0.0 ? 100.0 * static_cast<double>(hits) / total : 0.0, total != 0.0 ? 100.0 * static_cast<double>(patched) / total : 0.0, misses != 0 ? static_cast<double>(populate) / 1000.0 / static_cast<double>(misses) : 0.0, static_cast<double>(populate) / 1e6, patched != 0 ? static_cast<double>(patching) / 1000.0 / static_cast<double>(patched) : 0.0, static_cast<double>(patching) / 1e6, static_cast<unsigned long long>(evictions), static_cast<unsigned long long>(mismatches), static_cast<unsigned long long>(trimmed), static_cast<unsigned long long>(ghostHits), static_cast<unsigned long long>(counters.heldEntries.load(std::memory_order_relaxed)), static_cast<double>(counters.heldBytes.load(std::memory_order_relaxed)) / 1048576.0, static_cast<double>(resultMemoBudget()) / 1048576.0, static_cast<unsigned long long>(counters.growths.load(std::memory_order_relaxed)));
     auto& plans = resourcePlans();
     const auto interval = TakeResourcePlanInterval();
     ProfileLine("[recompile] resource plans (10 s): %llu reloaded, %llu evicted; %llu plans held, %.1f MiB of a %.1f MiB budget\n", static_cast<unsigned long long>(interval.reloads), static_cast<unsigned long long>(interval.evictions), static_cast<unsigned long long>(plans.heldPlans.load(std::memory_order_relaxed)), static_cast<double>(plans.heldBytes.load(std::memory_order_relaxed)) / 1048576.0, static_cast<double>(resourcePlanBudgetBytes().load(std::memory_order_relaxed)) / 1048576.0);
@@ -2320,7 +2537,7 @@ void reportResultMemo() {
 // Everything materializeResult reads besides the variant: the snapshot (the descriptor words, the
 // flattened SRT, the user data, the uniform fill) and, for the vertex family, the V# table the
 // attributes are resolved from.
-std::uint64_t snapshotHash(const RecompileRequest& request, const ResourceSnapshot& snapshot, bool masked) {
+std::uint64_t snapshotHash(const RecompileRequest& request, const ResourceSnapshot& snapshot, const ShaderInfo& info, bool masked) {
     std::uint64_t hash = 0xcbf29ce484222325ull;
     const auto mix = [&](std::uint64_t value) {
         hash ^= value;
@@ -2352,6 +2569,12 @@ std::uint64_t snapshotHash(const RecompileRequest& request, const ResourceSnapsh
         }
     } else {
         mixDescriptors(snapshot.buffers);
+    }
+    for (std::size_t index = 0; index < info.buffers.size(); ++index) {
+        const auto& buffer = info.buffers[index];
+        if (!buffer.baseFormattedReads) continue;
+        const auto fields = BufferSpecializationFields(snapshot.buffers.at(index));
+        mix(BaseFormattedReadExtent(buffer, fields.word3, snapshot));
     }
     mixDescriptors(snapshot.images);
     mixDescriptors(snapshot.samplers);
@@ -2461,7 +2684,7 @@ std::uint64_t snapshotHash(const RecompileRequest& request, const ResourceSnapsh
 std::shared_ptr<const RecompileResult> materializePreparedMemoized(SourceEntry& source, const std::shared_ptr<const CompiledVariant>& variant, const RecompileRequest& request, const ResourceSnapshot& snapshot, bool cacheHit, bool* memoHit, bool memoOnly = false, bool* contended = nullptr) {
     static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
     const auto variantId = variant->artifact.variantId;
-    const auto hash = snapshotHash(request, snapshot, false);
+    const auto hash = snapshotHash(request, snapshot, variant->info.info, false);
     const auto index = (variantId * 0x9e3779b97f4a7c15ull) ^ hash;
     auto& counters = resultMemoCounters();
     const auto acquire = [&](std::unique_lock<std::mutex>& lock) {
@@ -2489,7 +2712,7 @@ std::shared_ptr<const RecompileResult> materializePreparedMemoized(SourceEntry& 
         }
     }
     const bool masking = MaskedResultMemo();
-    const auto maskedHash = masking ? snapshotHash(request, snapshot, true) : 0u;
+    const auto maskedHash = masking ? snapshotHash(request, snapshot, variant->info.info, true) : 0u;
     const auto maskedIndex = (variantId * 0x9e3779b97f4a7c15ull) ^ maskedHash;
     std::shared_ptr<const RecompileResult> donor;
     std::shared_ptr<const MemoPatch> donorPatch;
@@ -2522,6 +2745,8 @@ std::shared_ptr<const RecompileResult> materializePreparedMemoized(SourceEntry& 
         result = std::make_shared<RecompileResult>(materializeResult(*variant, request, snapshot, false, patch.get()));
         if (profile) counters.populateNanoseconds.fetch_add(static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - started).count()), std::memory_order_relaxed);
         counters.misses.fetch_add(1, std::memory_order_relaxed);
+        const std::array<ResultMemoGhostKey, 2> trimmedKeys{{{variantId, hash, false}, {variantId, maskedHash, true}}};
+        noteResultMemoMiss(std::span<const ResultMemoGhostKey>(trimmedKeys.data(), masking ? 2u : 1u));
     }
     result->cacheHit = cacheHit;
     std::shared_ptr<const RecompileResult> shared = std::move(result);
@@ -2541,13 +2766,19 @@ std::shared_ptr<const RecompileResult> materializePreparedMemoized(SourceEntry& 
         }
         auto* set = memoSet(table, at);
         auto* victim = set;
-        for (std::size_t way = 0; way < ResultMemoWays; ++way) {
-            auto& entry = set[way];
-            if (entry.result != nullptr && entry.variantId == variantId && entry.hash == key) {
-                entry.used = nextMemoUse();
-                return entry.result;
+        for (;;) {
+            victim = set;
+            for (std::size_t way = 0; way < ResultMemoWays; ++way) {
+                auto& entry = set[way];
+                if (entry.result != nullptr && entry.variantId == variantId && entry.hash == key) {
+                    entry.used = nextMemoUse();
+                    return entry.result;
+                }
+                if (entry.used < victim->used) victim = &entry;
             }
-            if (entry.used < victim->used) victim = &entry;
+            if (victim->result == nullptr || table->sets >= ResultMemoSets) break;
+            growMemoTable(*table);
+            set = memoSet(table, at);
         }
         if (victim->result != nullptr) {
             if (count) counters.evictions.fetch_add(1, std::memory_order_relaxed);
@@ -2565,7 +2796,9 @@ std::shared_ptr<const RecompileResult> materializePreparedMemoized(SourceEntry& 
         shared = insert(source.memo, index, hash, nullptr, true);
         if (patch != nullptr && patch->valid) static_cast<void>(insert(source.maskedMemo, maskedIndex, maskedHash, patch, false));
     }
-    if (const auto budget = resultMemoBudget(); budget != 0 && counters.heldBytes.load(std::memory_order_relaxed) > budget) trimResultMemo(budget);
+    forgetTrimmedResult({variantId, hash, false});
+    if (patch != nullptr && patch->valid) forgetTrimmedResult({variantId, maskedHash, true});
+    if (const auto budget = resultMemoBudget(); budget != 0 && counters.heldBytes.load(std::memory_order_relaxed) > budget) trimResultMemo();
     reportResultMemo();
     return shared;
 }
@@ -2582,6 +2815,10 @@ std::shared_ptr<const RecompileResult> materializeMemoized(SourceEntry& source, 
 
 // The capture already resolved the source entry (stage input validation included) and materialized
 // the request over exactly the words the driver captured, so neither is repeated here.
+void requireCaptureLowering(const RecompileRequest& request, const ResourceCapture& capture) {
+    if (capture.snapshot.tables.layoutOnly && !BindlessLowering(request)) throw std::runtime_error("ShaderRecompiler: resource capture keeps only the layout of a bindless image table, but the request does not lower images to the bindless heap");
+}
+
 std::shared_ptr<const RecompileResult> RecompileImpl(const RecompileRequest& request, const ResourceCapture& capture, bool* memoHit) {
     if (!request.useCache || capture.source == nullptr) {
         auto program = PrepareResourceProgram(request);
@@ -2683,10 +2920,11 @@ namespace {
 
 // The capture's materialization; with pure flat slots in the plan the walk's read addresses are
 // traced into the capture (ResourceCapture::readTrace).
-void materializeCapture(ResourceCapture& capture, const SrtRuntime& runtime) {
+void materializeCapture(ResourceCapture& capture, const SrtRuntime& runtime, bool bindlessImages) {
     const auto& plan = *capture.plan;
     SrtRuntime traced = runtime;
     traced.userDataUse = &capture.userDataUse;
+    traced.bindlessImages = bindlessImages;
     if (std::none_of(plan.pureFlatSlots.begin(), plan.pureFlatSlots.end(), [](std::uint8_t pure) { return pure != 0u; })) {
         ResourceMaterializer{}.Materialize(plan, traced, capture.snapshot);
         return;
@@ -2722,7 +2960,7 @@ static std::shared_ptr<const ResourceCapture> captureResources(const RecompileRe
         capture->plan = makeResourcePlan(request);
     }
     if (profile) capture->sourceNanoseconds = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - started).count());
-    materializeCapture(*capture, runtime);
+    materializeCapture(*capture, runtime, BindlessLowering(request));
     return capture;
 }
 
@@ -2810,13 +3048,14 @@ std::shared_ptr<const ResourceCapture> PreparedShaderInvocation::Capture(const S
         capture->source = handle->source;
         capture->plan = acquirePlan(request, handle->source, true, handle.get());
         trimResourcePlansOverBudget();
-        materializeCapture(*capture, runtime);
+        materializeCapture(*capture, runtime, BindlessLowering(request));
         return capture;
     });
 }
 
 std::shared_ptr<const RecompileResult> PreparedShaderInvocation::Materialize(const ResourceCapture& capture) const {
     if (capture.source != handle->source) throw std::runtime_error("ShaderRecompiler: resource capture belongs to another prepared shader");
+    requireCaptureLowering(request, capture);
     if (request.useCache && ResultMemo()) return materializePreparedMemoized(*handle->source, handle->artifact, request, capture.snapshot, true, nullptr);
     auto result = std::make_shared<RecompileResult>(materializeResult(*handle->artifact, request, capture.snapshot));
     result->cacheHit = true;
@@ -2825,6 +3064,7 @@ std::shared_ptr<const RecompileResult> PreparedShaderInvocation::Materialize(con
 
 std::shared_ptr<const RecompileResult> PreparedShaderInvocation::MaterializeIfMemoized(const ResourceCapture& capture, bool* contended) const {
     if (capture.source != handle->source) throw std::runtime_error("ShaderRecompiler: resource capture belongs to another prepared shader");
+    requireCaptureLowering(request, capture);
     if (!request.useCache || !ResultMemo()) return nullptr;
     return materializePreparedMemoized(*handle->source, handle->artifact, request, capture.snapshot, true, nullptr, true, contended);
 }
@@ -2835,7 +3075,7 @@ PreparedShaderInvocation PreparedShaderInvocation::Rebound(const RecompileReques
 
 std::uint64_t PreparedShaderInvocation::SnapshotKey(const ResourceCapture& capture) const {
     if (capture.source != handle->source) throw std::runtime_error("ShaderRecompiler: resource capture belongs to another prepared shader");
-    std::uint64_t key = snapshotHash(request, capture.snapshot, false);
+    std::uint64_t key = snapshotHash(request, capture.snapshot, handle->artifact->info.info, false);
     for (const std::uint64_t value : {static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(handle.get())), static_cast<std::uint64_t>(handle->artifact->artifact.variantId), static_cast<std::uint64_t>(request.layout.descriptorSet), static_cast<std::uint64_t>(request.layout.pushConstantSizeBytes)}) {
         key ^= value;
         key *= 0x100000001b3ull;
@@ -2859,12 +3099,14 @@ std::shared_ptr<const RecompileResult> RegistrationResult(const RecompileRequest
     snapshot.samplers.assign(info.samplers.size(), {{}, 4u});
     snapshot.userData.assign(RuntimeAbi::UserDataCapacity, 0u);
     snapshot.flattenedSrt.assign(1u, 0u);
+    snapshot.tables.tables.resize(ResourceMaterializer::ImageTableCount(info));
     return std::make_shared<RecompileResult>(materializeResult(*handle.artifact, request, snapshot, true));
 }
 
 std::shared_ptr<const RecompileResult> MaterializeShader(const RecompileRequest& request, const ResourceCapture& capture, const SourceHandle& handle) {
     if (!MatchesPreparedShader(request, handle)) throw std::runtime_error("ShaderRecompiler: prepared artifact does not match the static ABI");
     if (capture.source != handle.source) throw std::runtime_error("ShaderRecompiler: resource capture belongs to another prepared shader");
+    requireCaptureLowering(request, capture);
     if (request.useCache && ResultMemo()) return materializePreparedMemoized(*handle.source, handle.artifact, request, capture.snapshot, true, nullptr);
     auto result = std::make_shared<RecompileResult>(materializeResult(*handle.artifact, request, capture.snapshot));
     result->cacheHit = true;
@@ -2885,7 +3127,7 @@ std::shared_ptr<const ResourceCapture> CaptureResources(const RecompileRequest& 
         capture->plan = acquirePlan(request, handle.source, true, &handle);
         trimResourcePlansOverBudget();
         if (profile) capture->sourceNanoseconds = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - started).count());
-        materializeCapture(*capture, runtime);
+        materializeCapture(*capture, runtime, BindlessLowering(request));
         return capture;
     });
 }
@@ -2896,6 +3138,7 @@ RecompileResult Recompile(const RecompileRequest& request) {
 
 std::shared_ptr<const RecompileResult> Recompile(const RecompileRequest& request, const ResourceCapture& capture, bool* memoHit) {
     if (memoHit != nullptr) *memoHit = false;
+    requireCaptureLowering(request, capture);
     return recompileReporting(request, [&] {
         return withNanSpeculationFallback(
             request, [&] { return RecompileImpl(request, capture, memoHit); },
@@ -2914,8 +3157,15 @@ void InjectNanSpeculationFailures(std::uint32_t count, bool includingExact) {
 }
 
 void SetResultMemoBudget(std::uint64_t bytes) {
+    resultMemoConfiguredBytes().store(bytes, std::memory_order_relaxed);
     resultMemoBudgetBytes().store(bytes, std::memory_order_relaxed);
-    if (bytes != 0 && resultMemoCounters().heldBytes.load(std::memory_order_relaxed) > bytes) trimResultMemo(bytes);
+    {
+        auto& ghosts = resultMemoGhosts();
+        std::lock_guard lock(ghosts.mutex);
+        ghosts.windowMisses = 0;
+        ghosts.windowGhosts = 0;
+    }
+    if (bytes != 0 && resultMemoCounters().heldBytes.load(std::memory_order_relaxed) > bytes) trimResultMemo();
 }
 
 void SetResultMemoTrimHook(std::function<void()> hook) {
@@ -2925,6 +3175,22 @@ void SetResultMemoTrimHook(std::function<void()> hook) {
 
 std::uint64_t ResultMemoBytes() {
     return resultMemoCounters().heldBytes.load(std::memory_order_relaxed);
+}
+
+std::uint64_t ResultMemoTableBytes() {
+    return resultMemoTableBytes().load(std::memory_order_relaxed);
+}
+
+std::uint64_t ResultMemoBudget() {
+    return resultMemoBudget();
+}
+
+void SetResultMemoGrowth(bool enabled) {
+    resultMemoGrowthEnabled().store(enabled, std::memory_order_relaxed);
+}
+
+void SetResultMemoGrowthCap(std::uint64_t bytes) {
+    resultMemoGrowthCapBytes().store(bytes, std::memory_order_relaxed);
 }
 
 void SetResourcePlanBudget(std::uint64_t bytes) {
@@ -2946,6 +3212,12 @@ void SetResourcePlanReportHook(std::function<void()> hook) {
     auto& plans = resourcePlans();
     std::lock_guard lock(plans.reportMutex);
     plans.reportHook = std::move(hook);
+}
+
+SpecializedWordsCounters SpecializedWordsTotals() {
+    auto& counts = specializedWordsCounts();
+    const auto pending = counts.reloadedPending.load(std::memory_order_relaxed);
+    return {counts.rebuilt.load(std::memory_order_relaxed), counts.reloadedFile.load(std::memory_order_relaxed) + pending, counts.reloadedBytes.load(std::memory_order_relaxed), pending, counts.diskMisses.load(std::memory_order_relaxed), counts.mismatches.load(std::memory_order_relaxed)};
 }
 
 ResourcePlanCounters ResourcePlanTotals() {

@@ -432,6 +432,18 @@ void CheckStoredAllSince() {
     Require(MarkWritten(base + 3 * Block, Block) == 0, "an unwatched whole store acquired trusted driver coverage");
     Require(!StoredAllSince_nid_no_patch(base + 3 * Block, Block, before), "unwatched stores prove complete coverage");
     Require(!StoredAllSince_nid_no_patch(base + 3 * Block - 1, 2, before), "a range entering unwatched memory has complete coverage");
+    const auto unwatched = base + 3 * Block;
+    const std::vector<std::byte> original(Block, std::byte{0x11});
+    auto current = original;
+    current.front() = std::byte{0x22};
+    current.back() = std::byte{0x33};
+    before = TrackerGeneration();
+    WriteChanged(unwatched, current, original);
+    Require(!OverwrittenAllSince_nid_no_patch(unwatched, Block, before), "split changed stores prove coverage across an unwritten interior");
+    Require(OverwrittenAllSince_nid_no_patch(unwatched, 1, before) && OverwrittenAllSince_nid_no_patch(unwatched + Block - 1, 1, before), "split changed stores lost their exact endpoint coverage");
+    Require(!OverwrittenAllSince_nid_no_patch(unwatched + 1, Block - 2, before), "changed stores overwrite their unchanged interior");
+    StoreOwnBytes(unwatched + 1, std::span<const std::byte>(current).subspan(1, Block - 2));
+    Require(OverwrittenAllSince_nid_no_patch(unwatched, Block, before), "exact stores did not complete the unwatched block coverage");
     std::array<std::uint8_t, 16> outside{};
     const auto outsideAddress = reinterpret_cast<std::uint64_t>(outside.data());
     if (!Watched(outsideAddress, outside.size())) {
@@ -1166,6 +1178,31 @@ void CheckUnwatchKeepsRewatchOfOtherPages() {
     Require(written.size() == 1 && written[0] == std::pair(import, import + 4096), "a rewatched page was listed as a CPU store after another page of its block left the watch");
 }
 
+void CheckUnwatchKeepsRewatchProofOfOtherPages() {
+    ImportFixture fixture(2 * Block, 2 * Block);
+    const auto import = fixture.Base();
+    const auto kept = import + 8192;
+    CollectWrites(import, Block);
+    const auto since = TrackerGeneration();
+    UnwatchImport(import, 4096);
+    UnwatchImport(kept, 4096);
+    Rewatch(PageSpan(import, 4096));
+    Rewatch(PageSpan(kept, 4096));
+    Require(OnlyRewatchedSince(kept, 4096, since) && Rewatched(kept, 4096), "a rewatched page does not read as only rewatched");
+    UnwatchImport(import, 4096);
+    Require(!OnlyRewatchedSince(import, 4096, since) && !Rewatched(import, 4096), "a page out of the watch reads as only rewatched");
+    Require(OnlyRewatchedSince(kept, 4096, since) && Rewatched(kept, 4096), "a page no longer reads as only rewatched after another page of its block left the watch");
+    *reinterpret_cast<volatile std::uint8_t*>(import) = 0x22;
+    Rewatch(PageSpan(import, 4096));
+    *reinterpret_cast<volatile std::uint8_t*>(kept) = 0x33;
+    CollectWrites(import, Block);
+    Require(!OnlyRewatchedSince(kept, 4096, since), "a page stored to after its rewatch still reads as only rewatched");
+    UnwatchImport(import, 4096);
+    UnwatchImport(kept, 4096);
+    Rewatch(PageSpan(kept, 4096));
+    Require(OnlyRewatchedSince(kept, 4096, TrackerGeneration() - 1), "a page rewatched after its whole block left the watch does not read as only rewatched");
+}
+
 void CheckRewatchImportPages() {
     CheckRewatchWholeBlockImport();
     CheckRewatchImportTail();
@@ -1173,7 +1210,7 @@ void CheckRewatchImportPages() {
     CheckRewatchImportBesideUnwatchedImport();
     CheckRewatchIsNotListedAsAStore();
     std::string failures;
-    for (const auto check : {&CheckRewatchesOfOneBlockAreNotListed, &CheckRewatchBeforeSecondUnwatchIsListed, &CheckUnwatchKeepsRewatchOfOtherPages}) {
+    for (const auto check : {&CheckRewatchesOfOneBlockAreNotListed, &CheckRewatchBeforeSecondUnwatchIsListed, &CheckUnwatchKeepsRewatchOfOtherPages, &CheckUnwatchKeepsRewatchProofOfOtherPages}) {
         try {
             check();
         } catch (const std::exception& error) {

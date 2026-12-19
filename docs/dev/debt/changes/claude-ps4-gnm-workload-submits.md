@@ -2,7 +2,7 @@
 
 ## change [NeoMode-only imports]
 
-- [NeoMode-only imports](../../../core/libs/prx/libSceGnmDriver/Export.cpp) (libSceGnmDriver, PS4) - the 19 imports inFAMOUS Second Son asks of `libSceGnmDriver` that only `libSceGnmDriverForNeoMode` exported are now exported here too: `sceGnmSetEmbeddedPsShader` and `sceGnmSetEmbeddedVsShader` reuse the same embedded shader producers, `sceGnmSubmitCommandBuffersForWorkload`, `sceGnmSubmitAndFlipCommandBuffersForWorkload` and `sceGnmDingDongForWorkload` run as their versions without a workload (see Workload submissions), `sceGnmMapComputeQueueWithPriority` maps a queue as `sceGnmMapComputeQueue` does (see Compute queue priorities), and the other 13 throw `NotImplemented_nid_no_patch` until their console behavior is measured (#17581).
+- [NeoMode-only imports](../../../core/libs/prx/libSceGnmDriver/Export.cpp) (libSceGnmDriver, PS4) - the 19 imports inFAMOUS Second Son asks of `libSceGnmDriver` that only `libSceGnmDriverForNeoMode` exported are now exported here too: `sceGnmSetEmbeddedPsShader` and `sceGnmSetEmbeddedVsShader` reuse the same embedded shader producers, `sceGnmSubmitCommandBuffersForWorkload`, `sceGnmSubmitAndFlipCommandBuffersForWorkload` and `sceGnmDingDongForWorkload` run as their versions without a workload (see Workload submissions), `sceGnmMapComputeQueueWithPriority` maps a queue as `sceGnmMapComputeQueue` does (see Compute queue priorities), eleven others answer from the Neo provider's disassembly without modelling GPU state (see Workload stream and queue exports and Constant GPU query exports), and `sceGnmDrawIndexMultiInstanced` and `sceGnmDrawOpaqueAuto` throw `NotImplemented_nid_no_patch` until their console behavior is measured (#17581).
 
 ## add Functional
 
