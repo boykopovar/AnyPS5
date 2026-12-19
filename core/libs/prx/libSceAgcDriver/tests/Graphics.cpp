@@ -4,6 +4,9 @@
 #include "BdaTests.hpp"
 #include "GraphicsTests.hpp"
 #include "CommandStateLog.hpp"
+#ifdef APS5_AGC_ALLOCATION_COUNT
+#include "AllocationCounter.hpp"
+#endif
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Memory/DrawWriteRanges.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
@@ -15361,6 +15364,32 @@ void meshLimitTests() {
     AgcDriver::Graphics::ValidateMeshLimits(context, mesh, 96);
 }
 
+void RunMeshLimitsMessageTests() {
+#ifdef APS5_AGC_ALLOCATION_COUNT
+    AgcDriver::Graphics::Context context{};
+    context.meshLimits.maxMeshWorkGroupInvocations = 128;
+    context.meshLimits.maxMeshWorkGroupSize[0] = 96;
+    context.meshLimits.maxMeshOutputVertices = 256;
+    context.meshLimits.maxMeshOutputPrimitives = 512;
+    context.meshLimits.maxMeshSharedMemorySize = 12284;
+    ShaderRecompiler::MeshConfiguration mesh{
+        .inputPrimitive = 4u,
+        .primitivesPerGroup = 32u,
+        .verticesPerGroup = 96u,
+        .maxVertices = 256u,
+        .maxPrimitives = 512u,
+        .threadsPerGroup = 128u,
+        .ldsSizeDwords = 3071u,
+        .provokingVertex = 0u,
+        .esgsItemSize = 4u,
+    };
+    BeginAllocationCount_nid_no_patch();
+    AgcDriver::Graphics::ValidateMeshLimits(context, mesh, 96);
+    const auto allocations = EndAllocationCount_nid_no_patch();
+    Require(allocations == 0, "a valid mesh shader's limits built failure messages: " + std::to_string(allocations) + " allocations");
+#endif
+}
+
 void debugBranchTests() {
     for (const auto opcode : {0x17u, 0x18u, 0x19u, 0x1au}) Require(recompilesDebugBranch(opcode), "a conditional debug branch did not recompile");
 }
@@ -17423,6 +17452,15 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "--texture-descriptor-message-free") {
 #ifdef APS5_AGC_ALLOCATION_COUNT
             RunGuestTextureResourceMessageTests();
+            return 0;
+#else
+            std::fputs("the allocation counter is not built into this binary\n", stderr);
+            return 77;
+#endif
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--mesh-limits-message-free") {
+#ifdef APS5_AGC_ALLOCATION_COUNT
+            RunMeshLimitsMessageTests();
             return 0;
 #else
             std::fputs("the allocation counter is not built into this binary\n", stderr);
