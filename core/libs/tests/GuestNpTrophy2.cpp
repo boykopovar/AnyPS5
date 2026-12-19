@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <stdexcept>
 
 static void Require(bool value) { if (!value) std::abort(); }
@@ -15,30 +16,31 @@ static void Require(bool value) { if (!value) std::abort(); }
 static void APS5_VABI OnUnlock(int, int, void*) {}
 
 static void ResolvePendingExports(const std::filesystem::path& path) {
+    using ExportFn = int (APS5_VABI*)(void);
     struct Export {
-        int (APS5_VABI* function)(void);
+        ExportFn function;
         const char* name;
     };
     const Export exports[] = {
-        {sceNpTrophy2SystemAbortHandle, "sceNpTrophy2SystemAbortHandle"},
-        {sceNpTrophy2SystemBuildGroupIconUri, "sceNpTrophy2SystemBuildGroupIconUri"},
-        {sceNpTrophy2SystemBuildRewardIconUri, "sceNpTrophy2SystemBuildRewardIconUri"},
-        {sceNpTrophy2SystemBuildTrophyIconUri, "sceNpTrophy2SystemBuildTrophyIconUri"},
+        {reinterpret_cast<ExportFn>(&sceNpTrophy2SystemAbortHandle), "sceNpTrophy2SystemAbortHandle"},
+        {reinterpret_cast<ExportFn>(&sceNpTrophy2SystemBuildGroupIconUri), "sceNpTrophy2SystemBuildGroupIconUri"},
+        {reinterpret_cast<ExportFn>(&sceNpTrophy2SystemBuildRewardIconUri), "sceNpTrophy2SystemBuildRewardIconUri"},
+        {reinterpret_cast<ExportFn>(&sceNpTrophy2SystemBuildTrophyIconUri), "sceNpTrophy2SystemBuildTrophyIconUri"},
         {sceNpTrophy2SystemCheckCallback, "sceNpTrophy2SystemCheckCallback"},
         {sceNpTrophy2SystemCheckNetSyncTitles, "sceNpTrophy2SystemCheckNetSyncTitles"},
-        {sceNpTrophy2SystemCreateHandle, "sceNpTrophy2SystemCreateHandle"},
+        {reinterpret_cast<ExportFn>(&sceNpTrophy2SystemCreateHandle), "sceNpTrophy2SystemCreateHandle"},
         {sceNpTrophy2SystemDebugLockTrophy, "sceNpTrophy2SystemDebugLockTrophy"},
         {sceNpTrophy2SystemDebugUnlockTrophy, "sceNpTrophy2SystemDebugUnlockTrophy"},
-        {sceNpTrophy2SystemDestroyContext, "sceNpTrophy2SystemDestroyContext"},
+        {reinterpret_cast<ExportFn>(&sceNpTrophy2SystemDestroyContext), "sceNpTrophy2SystemDestroyContext"},
         {sceNpTrophy2SystemGetTrophyDetails, "sceNpTrophy2SystemGetTrophyDetails"},
         {sceNpTrophy2SystemGetTrophyGroupConf, "sceNpTrophy2SystemGetTrophyGroupConf"},
         {sceNpTrophy2SystemGetTrophySetArray, "sceNpTrophy2SystemGetTrophySetArray"},
         {sceNpTrophy2SystemGetTrophyTitleConf, "sceNpTrophy2SystemGetTrophyTitleConf"},
         {sceNpTrophy2SystemGetTrophyTitleDetails, "sceNpTrophy2SystemGetTrophyTitleDetails"},
         {sceNpTrophy2SystemGetTrpIconByUri, "sceNpTrophy2SystemGetTrpIconByUri"},
-        {sceNpTrophy2SystemIsServerAvailable, "sceNpTrophy2SystemIsServerAvailable"},
-        {sceNpTrophy2SystemRegisterTitleSyncedCallback, "sceNpTrophy2SystemRegisterTitleSyncedCallback"},
-        {sceNpTrophy2SystemRegisterTitleUpdateCallback, "sceNpTrophy2SystemRegisterTitleUpdateCallback"},
+        {reinterpret_cast<ExportFn>(&sceNpTrophy2SystemIsServerAvailable), "sceNpTrophy2SystemIsServerAvailable"},
+        {reinterpret_cast<ExportFn>(&sceNpTrophy2SystemRegisterTitleSyncedCallback), "sceNpTrophy2SystemRegisterTitleSyncedCallback"},
+        {reinterpret_cast<ExportFn>(&sceNpTrophy2SystemRegisterTitleUpdateCallback), "sceNpTrophy2SystemRegisterTitleUpdateCallback"},
         {sceNpTrophy2SystemRemoveAll, "sceNpTrophy2SystemRemoveAll"},
         {sceNpTrophy2SystemRemoveTitleData, "sceNpTrophy2SystemRemoveTitleData"},
         {sceNpTrophy2SystemRemoveUserData, "sceNpTrophy2SystemRemoveUserData"},
@@ -142,4 +144,48 @@ int main(int argc, char** argv) {
     Require(RefusesKeepingErrno([bad] { sceNpTrophy2GetGameIcon(1, 1, nullptr, static_cast<std::size_t*>(bad)); }));
     Require(RefusesKeepingErrno([bad] { sceNpTrophy2GetGroupIcon(1, 1, 0, nullptr, static_cast<std::size_t*>(bad)); }));
     Require(RefusesKeepingErrno([bad] { sceNpTrophy2GetTrophyIcon(1, 1, 0, nullptr, static_cast<std::size_t*>(bad)); }));
+
+    struct SystemNpCommId {
+        char data[9];
+        char term;
+        std::uint8_t num;
+        char dummy;
+    };
+    static_assert(sizeof(SystemNpCommId) == 12);
+    constexpr int kErrInvalidArgument = static_cast<int>(0x80553904u);
+    const SystemNpCommId validComm{{'N', 'P', 'W', 'R', '1', '2', '3', '4', '5'}, '\0', 99, '\0'};
+    const SystemNpCommId badComm100{{'N', 'P', 'W', 'R', '1', '2', '3', '4', '5'}, '\0', 100, '\0'};
+    const SystemNpCommId badCommMax{{'N', 'P', 'W', 'R', '1', '2', '3', '4', '5'}, '\0', 255, '\0'};
+    char uriBuf[128]{};
+
+    Require(sceNpTrophy2SystemBuildTitleIconUri(&validComm, uriBuf, sizeof(uriBuf)) == SCE_NP_TROPHY2_OK);
+    Require(std::strcmp(uriBuf, "trp2://localfile/NPWR12345_99/icon") == 0);
+    Require(sceNpTrophy2SystemBuildGroupIconUri(&validComm, -1, uriBuf, sizeof(uriBuf)) == SCE_NP_TROPHY2_OK);
+    Require(std::strcmp(uriBuf, "trp2://localfile/NPWR12345_99/trophyGroups/default/icon") == 0);
+    Require(sceNpTrophy2SystemBuildTrophyIconUri(&validComm, 3, uriBuf, sizeof(uriBuf)) == SCE_NP_TROPHY2_OK);
+    Require(std::strcmp(uriBuf, "trp2://localfile/NPWR12345_99/trophies/3/icon") == 0);
+    Require(sceNpTrophy2SystemBuildRewardIconUri(&validComm, 4, uriBuf, sizeof(uriBuf)) == SCE_NP_TROPHY2_OK);
+    Require(std::strcmp(uriBuf, "trp2://localfile/NPWR12345_99/rewards/4/icon") == 0);
+    Require(sceNpTrophy2SystemBuildBgImageIconUri(&validComm, 5, uriBuf, sizeof(uriBuf)) == SCE_NP_TROPHY2_OK);
+    Require(std::strcmp(uriBuf, "trp2://localfile/NPWR12345_99/bgImages/5/icon") == 0);
+
+    for (const auto& invalidComm : {badComm100, badCommMax}) {
+        std::memset(uriBuf, 0xA5, sizeof(uriBuf));
+        errno = 71;
+        Require(sceNpTrophy2SystemBuildTitleIconUri(&invalidComm, uriBuf, sizeof(uriBuf)) == kErrInvalidArgument && errno == 71);
+        Require(static_cast<unsigned char>(uriBuf[0]) == 0xA5);
+        Require(sceNpTrophy2SystemBuildGroupIconUri(&invalidComm, 1, uriBuf, sizeof(uriBuf)) == kErrInvalidArgument && errno == 71);
+        Require(static_cast<unsigned char>(uriBuf[0]) == 0xA5);
+        Require(sceNpTrophy2SystemBuildTrophyIconUri(&invalidComm, 0, uriBuf, sizeof(uriBuf)) == kErrInvalidArgument && errno == 71);
+        Require(static_cast<unsigned char>(uriBuf[0]) == 0xA5);
+        Require(sceNpTrophy2SystemBuildRewardIconUri(&invalidComm, 0, uriBuf, sizeof(uriBuf)) == kErrInvalidArgument && errno == 71);
+        Require(static_cast<unsigned char>(uriBuf[0]) == 0xA5);
+        Require(sceNpTrophy2SystemBuildBgImageIconUri(&invalidComm, 0, uriBuf, sizeof(uriBuf)) == kErrInvalidArgument && errno == 71);
+        Require(static_cast<unsigned char>(uriBuf[0]) == 0xA5);
+    }
+
+    errno = 71;
+    Require(sceNpTrophy2SystemBuildTitleIconUri(bad, uriBuf, sizeof(uriBuf)) == kErrInvalidArgument && errno == 71);
+    errno = 71;
+    Require(sceNpTrophy2SystemBuildTitleIconUri(&validComm, static_cast<char*>(bad), sizeof(uriBuf)) == kErrInvalidArgument && errno == 71);
 }
