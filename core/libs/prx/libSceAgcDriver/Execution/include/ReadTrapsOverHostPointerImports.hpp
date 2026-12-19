@@ -6,7 +6,11 @@
 namespace AgcDriver {
 
 inline bool ReadTrapsOverHostPointerImportsUsable(VkDriverId driver) {
+#ifdef _WIN32
+    return driver == VK_DRIVER_ID_NVIDIA_PROPRIETARY || driver == VK_DRIVER_ID_AMD_PROPRIETARY;
+#else
     return driver == VK_DRIVER_ID_NVIDIA_PROPRIETARY;
+#endif
 }
 
 }
