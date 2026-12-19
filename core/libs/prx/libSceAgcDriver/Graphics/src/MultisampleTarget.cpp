@@ -711,14 +711,14 @@ public:
         return target.tileMode == ColorTileMode::RenderTarget && target.dccAddress == 0u && target.cmaskAddress == 0u && !target.fmaskCompression && !guestColorBaseline.empty();
     }
 
-    MultisampleColorSnapshot ColorSnapshot() {
+    MultisampleColorSnapshot ColorSnapshot(const std::vector<std::pair<std::uint64_t, std::uint64_t>>& kept = {}) {
         Require(target.tileMode == ColorTileMode::RenderTarget && target.dccAddress == 0 && target.cmaskAddress == 0 && !target.fmaskCompression, "guest color snapshots with unsupported tiling or multisample metadata are not implemented");
         Require(!guestColorBaseline.empty(), "guest color snapshot has no initial footprint");
         readbackRecorder().Sync();
         Require(active->load(std::memory_order_acquire), "multisampled color target was retired before guest color snapshot");
-        auto original = currentGuestColor();
+        auto original = currentGuestColor(kept);
         const auto samples = ReadSamples();
-        Require(currentGuestColor() == original, "guest color changed during native multisample snapshot");
+        Require(currentGuestColor(kept) == original, "guest color changed during native multisample snapshot");
         auto current = original;
         if (paddingFill) {
             for (std::size_t offset = 0; offset < current.size(); offset += sizeof(*paddingFill)) std::memcpy(current.data() + offset, &*paddingFill, sizeof(*paddingFill));
@@ -726,7 +726,8 @@ public:
         const MultisampleTextureLayout layout(TextureTileMode::kR64KBX, target.elementBytes, target.samples, target.extent.width, target.extent.height, 1u, target.pipeBankXor);
         Require(layout.Bytes() == current.size(), "guest color snapshot layout and footprint differ");
         layout.Tile(samples, current);
-        return {std::move(original), std::move(current)};
+        keepStored(kept, original, current);
+        return {std::move(original), std::move(current), kept};
     }
 
     void PublishColorSnapshot(const MultisampleColorSnapshot& snapshot) {
@@ -740,7 +741,7 @@ public:
         const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> ranges{{{target.address, end}}};
         Require(!StorageTexture::AnyPendingOverlaps(ranges), "pending storage image results overlap native color publication");
         const auto used = use->writes.load(std::memory_order_acquire);
-        Require(used == 0 || !GuestMemory::Watched(target.address, bytes) || (GuestMemory::UnchangedSinceCollected(target.address, bytes, used) && !GuestMemory::StoredOver(target.address, bytes, used)), "guest color was written before native multisample publication");
+        Require(used == 0 || !GuestMemory::Watched(target.address, bytes) || (GuestMemory::UnchangedSinceCollected(target.address, bytes, used) && (snapshot.kept.empty() ? !GuestMemory::StoredOver(target.address, bytes, used) : GuestMemory::DriverStoredRanges_nid_no_patch(target.address, static_cast<std::size_t>(guardedColorBytes(target)), used) == snapshot.kept)), "guest color was written before native multisample publication");
         GuestMemory::StoreOwnBytes(target.address, bytes, [&] {
             Require(active->load(std::memory_order_acquire), "multisampled color target was retired before publication");
             Require(GuestMemory::CompareMapped(target.address, snapshot.original) == GuestMemory::Compare::Equal, "guest color changed before native multisample publication");
@@ -1156,12 +1157,24 @@ private:
         return leases;
     }
 
-    std::vector<std::byte> currentGuestColor() const {
+    void keepStored(const std::vector<std::pair<std::uint64_t, std::uint64_t>>& kept, std::span<const std::byte> source, std::span<std::byte> destination) const {
+        for (const auto& [first, stop] : kept) {
+            const auto begin = std::max(first, target.address) - target.address;
+            const auto end = std::min<std::uint64_t>(stop - target.address, destination.size());
+            if (begin < end) std::memcpy(destination.data() + begin, source.data() + begin, static_cast<std::size_t>(end - begin));
+        }
+    }
+
+    std::vector<std::byte> currentGuestColor(const std::vector<std::pair<std::uint64_t, std::uint64_t>>& kept = {}) const {
         const auto leases = pinGuestColor(false);
-        if (GuestMemory::CompareMapped(target.address, guestColorBaseline) == GuestMemory::Compare::Equal) return guestColorBaseline;
+        const std::span guest(reinterpret_cast<const std::byte*>(target.address), guestColorBaseline.size());
+        auto baseline = guestColorBaseline;
+        keepStored(kept, guest, baseline);
+        if (GuestMemory::CompareMapped(target.address, baseline) == GuestMemory::Compare::Equal) return baseline;
         if (paddingFill) {
             auto filled = guestColorBaseline;
             for (std::size_t offset = 0; offset < filled.size(); offset += sizeof(*paddingFill)) std::memcpy(filled.data() + offset, &*paddingFill, sizeof(*paddingFill));
+            keepStored(kept, guest, filled);
             if (GuestMemory::CompareMapped(target.address, filled) == GuestMemory::Compare::Equal) return filled;
         }
         throw std::runtime_error("AGC graphics: guest color no longer matches its initial contents or a known full fill");
@@ -2240,13 +2253,26 @@ MultisampleColorSnapshot ReadMultisampleTargetColorSnapshot_nid_no_patch(const C
 static void publishTargetColor(const Context& context, const ColorTarget& target, bool retireChanged) {
     std::lock_guard gpu(GuestMemory::GpuMutex());
     const auto owner = snapshotTarget(context, target);
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> kept;
     const auto retireReusedOwner = [&] {
         const auto colorBytes = guardedColorBytes(owner->target);
         Require(colorBytes <= std::numeric_limits<std::size_t>::max() && colorBytes <= std::numeric_limits<std::uint64_t>::max() - target.address, "reused color publication range overflows");
         const auto bytes = static_cast<std::size_t>(colorBytes);
         const auto used = owner->use->writes.load(std::memory_order_acquire);
+        kept.clear();
         if (!owner->use->claimed.load(std::memory_order_acquire) && (used == 0 || !GuestMemory::Watched(target.address, bytes) || (GuestMemory::UnchangedSinceCollected(target.address, bytes, used) && !GuestMemory::StoredOver(target.address, bytes, used)))) return false;
-        if (!retireChanged) return true;
+        auto retire = retireChanged;
+        if (!retireChanged && !owner->use->claimed.load(std::memory_order_acquire) && GuestMemory::UnchangedSinceCollected(target.address, bytes, used)) {
+            auto stored = GuestMemory::DriverStoredRanges_nid_no_patch(target.address, bytes, used);
+            const std::pair whole{target.address, target.address + bytes};
+            const bool known = stored && !stored->empty();
+            if (known && !(stored->size() == 1u && stored->front() == whole)) {
+                kept = std::move(*stored);
+                return false;
+            }
+            retire = known;
+        }
+        if (!retire) return true;
         {
             std::unique_lock lock(guardedMutex());
             owner->active->store(false, std::memory_order_release);
@@ -2258,8 +2284,9 @@ static void publishTargetColor(const Context& context, const ColorTarget& target
         return true;
     };
     if (retireReusedOwner()) return;
-    const auto snapshot = owner->ColorSnapshot();
+    const auto snapshot = owner->ColorSnapshot(kept);
     if (retireReusedOwner()) return;
+    Require(kept == snapshot.kept, "driver stores over guest color changed during native multisample snapshot");
     const auto bytes = snapshot.current.size();
     Require(bytes <= std::numeric_limits<std::uint64_t>::max() - target.address, "guest color publication range overflows");
     RequireNoResidentDepthRead_nid_no_patch(target.address, bytes);

@@ -106,6 +106,7 @@ std::shared_ptr<Texture> MultisampleTargetFirstSample(const Context& context, co
 struct MultisampleColorSnapshot {
     std::vector<std::byte> original;
     std::vector<std::byte> current;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> kept;
 };
 
 std::vector<std::byte> ReadMultisampleTargetSamples_nid_no_patch(const Context& context, const ColorTarget& target);

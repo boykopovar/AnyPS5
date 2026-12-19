@@ -2129,11 +2129,11 @@ int ReusedPublication(AgcDriver::VulkanDevice& device, std::string_view cause, s
     using namespace AgcDriver::Graphics;
     const bool automatic = route != "explicit" && route != "gpu";
     Require(route == "explicit" || route == "gpu" || route == "cpu" || route == "display" || route == "display_texels", "unknown publication read route");
-    Require(cause == "live" || cause == "claimed" || cause == "written" || cause == "same_cpu" || cause == "same_driver" || cause == "same_gpu" || cause == "adjacent_driver", "unknown publication reuse case");
+    Require(cause == "live" || cause == "claimed" || cause == "written" || cause == "same_cpu" || cause == "same_driver" || cause == "same_gpu" || cause == "adjacent_driver" || cause == "stored_driver" || cause == "stored_whole_driver", "unknown publication reuse case");
     const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(device);
     if (!InitialCountSupported(context, VK_FORMAT_R16G16B16A16_SFLOAT, Samples)) return VulkanTestSkipped;
     Block block(2u * BlockBytes, true);
-    if ((cause == "written" || cause.starts_with("same_") || cause == "adjacent_driver") && !AgcDriver::GuestMemory::Watched(block.Address(), block.bytes)) return VulkanTestSkipped;
+    if ((cause == "written" || cause.starts_with("same_") || cause.ends_with("_driver")) && !AgcDriver::GuestMemory::Watched(block.Address(), block.bytes)) return VulkanTestSkipped;
     const auto color = DecodeTarget(block);
     StoreInitial(block, Samples, 0u, false);
     Draw(device, TargetState(color));
@@ -2158,13 +2158,18 @@ int ReusedPublication(AgcDriver::VulkanDevice& device, std::string_view cause, s
     }
     if (cause == "same_gpu") AgcDriver::GuestMemory::MarkWritten(tail, 16u);
     if (cause == "adjacent_driver") AgcDriver::GuestMemory::MarkWritten(block.Address() + colorBytes, 16u);
+    const bool storedInside = route == "gpu" && (cause == "same_driver" || cause == "same_gpu" || cause == "stored_driver");
+    const auto storedOffset = cause == "stored_driver" ? colorBytes / 2u : cause == "stored_whole_driver" ? 0u : colorBytes - 16u;
+    const auto storedBytes = cause == "stored_driver" ? 256u : cause == "stored_whole_driver" ? colorBytes : 16u;
+    if (cause == "stored_driver" || cause == "stored_whole_driver") AgcDriver::GuestMemory::StoreOwnBytes(block.Address() + storedOffset, std::vector<std::byte>(storedBytes, std::byte{0x5au}));
     const auto* begin = reinterpret_cast<const std::byte*>(block.data);
     const std::vector<std::byte> before(begin, begin + block.bytes);
     auto expected = before;
-    if (cause == "live" || cause == "adjacent_driver") {
+    if (cause == "live" || cause == "adjacent_driver" || storedInside) {
         const MultisampleTextureLayout layout(TextureTileMode::kR64KBX, color.elementBytes, Samples, Side, Side, 1u, 0u);
         layout.Tile(HalfSamples(loaded), std::span(expected).first(colorBytes));
         Require(expected != before, "the live publication control has no changed native samples");
+        if (storedInside) std::copy_n(before.begin() + storedOffset, storedBytes, expected.begin() + storedOffset);
     }
     if (automatic) {
         std::array<std::byte, 16> read{};
@@ -2192,7 +2197,7 @@ int ReusedPublication(AgcDriver::VulkanDevice& device, std::string_view cause, s
             std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
             PublishMultisampleColorUnderGpuRead_nid_no_patch(block.Address(), 64u);
         }
-        if (cause != "live" && cause != "adjacent_driver") {
+        if (cause != "live" && cause != "adjacent_driver" && !storedInside && cause != "stored_whole_driver") {
             Require(std::equal(before.begin(), before.end(), begin), "a GPU read publication changed the bytes of a changed owner");
             Require(guardText() == guardBefore, "a GPU read publication dropped a changed owner without its samples");
             std::printf("native color publication reuse: %.*s, GPU read, changed owner %s\n", static_cast<int>(cause.size()), cause.data(), guardBefore.empty() ? "already retired by the guest write" : "kept and refused");
@@ -2202,7 +2207,7 @@ int ReusedPublication(AgcDriver::VulkanDevice& device, std::string_view cause, s
     Require(std::equal(expected.begin(), expected.end(), begin), "publication overwrote reused guest data or lost live native samples");
     RequireReadbackRefused(context, color, "requires an existing resident target");
     RequireNoMultisampleTarget(block.Address(), colorBytes, "after publication of a reused or live owner");
-    std::printf("native color publication reuse: %.*s, %s, complete bytes and retirement passed\n", static_cast<int>(cause.size()), cause.data(), automatic ? "CPU read" : "explicit");
+    std::printf("native color publication reuse: %.*s, %s, complete bytes and retirement passed\n", static_cast<int>(cause.size()), cause.data(), automatic ? "CPU read" : route == "gpu" ? "GPU read" : "explicit");
     return 0;
 }
 
