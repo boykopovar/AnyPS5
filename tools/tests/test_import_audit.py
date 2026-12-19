@@ -596,9 +596,16 @@ class ImportAuditTests(unittest.TestCase):
                     self.assertEqual(records[missing]["class"], "absent")
                     self.assertEqual(records[export]["providers"], ["host.prx"])
                     unresolved = literal if missing == name else hashed
-                    for path, stop in zip((first, second), data["stops"], strict=True):
-                        self.assertEqual(stop["nid"], name if path == unresolved else None)
+                    self.assertEqual([stop["nid"] for stop in data["stops"]],
+                                     [name if path == unresolved else None for path in (first, second)])
                     self.assertIn(missing, out)
+
+        (work.libs / "host.prx").write_bytes(exporting("other"))
+        code, _, err = work.run(literal, "--json", str(report), registries=[hashed])
+        self.assertEqual((code, err), (1, ""))
+        stops = json.loads(report.read_text())["stops"]
+        self.assertEqual([(stop["registry"], stop["nid"], stop["linux_lookup"]) for stop in stops],
+                         [(str(literal), name, name), (str(hashed), name, nid)])
 
     def test_linux_lookup_preserves_weak_and_legacy_imports(self):
         name, nid = "strlen", nid_names.compute_nid("strlen")

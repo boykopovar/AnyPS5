@@ -1579,10 +1579,13 @@ def main(argv=None):
         stops = [{"registry": str(path), "stop": current_stop(entries, records)} for path, entries in registries]
         if args.json:
             commit, dirty = git_stamp(Path(args.source))
-            json_stops = [{"registry": entry["registry"],
-                           "nid": entry["stop"]["nid"] if entry["stop"] else None,
-                           "library": entry["stop"]["library"] if entry["stop"] else None,
-                           "name": entry["stop"]["name"] if entry["stop"] else None} for entry in stops]
+            json_stops = []
+            for entry in stops:
+                stop = entry["stop"] or {}
+                row = {"registry": entry["registry"], "nid": stop.get("nid"), "library": stop.get("library"), "name": stop.get("name")}
+                if "linux_lookup" in stop:
+                    row["linux_lookup"] = stop["linux_lookup"]
+                json_stops.append(row)
             result = {"source_commit": commit, "source_dirty": dirty, "registries": [str(path) for path in args.registries], "dependency_registries": [str(path) for path in dependency_registries], "needed_libraries": needed, **summary, "stops": json_stops, "imports": records}
             write_json(args.json, result)
         located = locate_missing(missing, {locate_search_root(path) for path in args.registries}, fold=modules.fold) if missing else None
