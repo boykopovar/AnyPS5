@@ -601,6 +601,14 @@ class HostTextTests(unittest.TestCase):
 
 
 class WriteStdoutTests(unittest.TestCase):
+    def test_write_stdout_ignores_absent_stdout(self):
+        original = bug_report.sys.stdout
+        try:
+            bug_report.sys.stdout = None
+            bug_report.write_stdout("output")
+        finally:
+            bug_report.sys.stdout = original
+
     def test_write_stdout_discards_pending_output_when_the_null_device_open_fails(self):
         class BrokenPipe:
             def write(self, text):
