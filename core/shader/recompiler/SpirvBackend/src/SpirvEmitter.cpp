@@ -320,7 +320,7 @@ std::vector<std::uint32_t> SpirvEmitter::Emit(const IrProgram& program, const Sh
         state.requirements.ldsLock = false;
         state.requirements.ldsBufferInt64Atomics = true;
     }
-    if (state.requirements.ldsLock && program.Resources().stage == IrShaderStage::Compute && !LdsInDeviceMemory(state) && target.sharedInt64Atomics && state.inputInfo.compute != nullptr && LdsDwordCount(state) >= 2u) {
+    if (state.requirements.ldsLock && program.Resources().stage == IrShaderStage::Compute && !LdsInDeviceMemory(state) && target.sharedInt64Atomics && target.spirvVersion >= 0x00010400u && state.inputInfo.compute != nullptr && LdsDwordCount(state) >= 2u) {
         state.requirements.ldsLock = false;
         state.requirements.ldsSharedInt64Atomics = true;
         state.nextWorkgroupOffset = LdsDwordCount(state) * 4u;

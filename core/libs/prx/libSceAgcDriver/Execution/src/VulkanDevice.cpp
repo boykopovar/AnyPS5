@@ -1640,7 +1640,8 @@ ComputePipelineReplayResult VulkanDevice::ReplayComputePipeline(const ComputePip
     for (std::size_t cursor = 5; cursor < capture.spirv.size(); cursor += capture.spirv[cursor] >> 16u) {
         const auto count = capture.spirv[cursor] >> 16u;
         if ((capture.spirv[cursor] & 0xffffu) == spv::OpCapability) {
-            require(count == 2 && (CoreVulkanCapability(capture.spirv[cursor + 1]) || std::ranges::find(target.supportedCapabilities, capture.spirv[cursor + 1]) != target.supportedCapabilities.end()), "captured SPIR-V capability is not enabled");
+            const bool supported = CoreVulkanCapability(capture.spirv[cursor + 1]) || (target.sharedInt64Atomics && capture.spirv[cursor + 1] == spv::CapabilityInt64Atomics) || std::ranges::find(target.supportedCapabilities, capture.spirv[cursor + 1]) != target.supportedCapabilities.end();
+            require(count == 2 && supported, "captured SPIR-V capability is not enabled");
         }
     }
     if (validateSpirv) {
@@ -2136,7 +2137,7 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly) :
         VkPhysicalDeviceFeatures2 features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &explicitLayoutFeatures};
         state->InstanceFunction<PFN_vkGetPhysicalDeviceFeatures2>("vkGetPhysicalDeviceFeatures2")(selected, &features);
     }
-    const bool sharedInt64Atomics = rawSharedInt64Atomics && explicitLayoutFeatures.workgroupMemoryExplicitLayout == VK_TRUE;
+    const bool sharedInt64Atomics = state->meshShader && rawSharedInt64Atomics && explicitLayoutFeatures.workgroupMemoryExplicitLayout == VK_TRUE;
     atomicInt64Features = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_INT64_FEATURES_KHR};
     if (bufferInt64Atomics) atomicInt64Features.shaderBufferInt64Atomics = VK_TRUE;
     if (sharedInt64Atomics) atomicInt64Features.shaderSharedInt64Atomics = VK_TRUE;

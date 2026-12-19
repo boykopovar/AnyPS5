@@ -141,7 +141,7 @@ std::set<std::uint32_t> compareExchangeWidths(std::span<const std::uint32_t> wor
     return found;
 }
 
-RecompileResult compile(std::uint32_t waveSize, std::uint32_t limit, bool int64Atomics, bool sharedInt64Atomics = false) {
+RecompileResult compile(std::uint32_t waveSize, std::uint32_t limit, bool int64Atomics, bool sharedInt64Atomics = false, std::uint32_t scratchDwords = 0u) {
     static constexpr std::array<std::uint32_t, 8> code{
         0x7e020280u, 0x7e0402c1u, 0x7e060280u, 0x7e080281u,
         0xd9000000u, 0x00000201u, 0xbf8cc07fu, 0xbf810000u
@@ -153,7 +153,7 @@ RecompileResult compile(std::uint32_t waveSize, std::uint32_t limit, bool int64A
     request.shader = {ShaderStage::Compute, 0x20000u, code, 0, {}};
     request.context.waveSize = waveSize;
     request.context.userData = userData;
-    request.context.compute = ShaderComputeStageInfo{{64u, 1u, 1u}, 16u, {false, false, false}, false, 1u};
+    request.context.compute = ShaderComputeStageInfo{{64u, 1u, 1u}, 16u, {false, false, false}, false, 1u, {}, scratchDwords};
     request.target.vulkanVersion = 0x00403000u;
     request.target.spirvVersion = 0x00010600u;
     request.target.subgroupSize = 32;
@@ -180,6 +180,13 @@ void verifyNativeSharedInt64(std::uint32_t waveSize, std::uint32_t limit) {
     require(widths.contains(64u), "native shared int64 LDS did not emit a 64-bit compare exchange");
     require(!widths.contains(32u), "native shared int64 LDS kept the 32-bit workgroup lock");
     require(result.bdaAbiVersion == 1u, "a 64-bit LDS atomic did not get the fault buffer for a misaligned address at limit " + std::to_string(limit));
+}
+
+void verifyNativeSharedInt64ScratchBudget() {
+    const auto spilled = compile(32u, 64u, true, true, 4u);
+    require(spilled.workgroupMemoryDwords == 18u, "native shared int64 LDS with scratch did not reserve 4 bytes for scratch_pool_slot at exact limit 64");
+    const auto fits = compile(32u, 68u, true, true, 4u);
+    require(fits.workgroupMemoryDwords == 0u, "native shared int64 LDS with scratch unexpectedly spilled at limit 68");
 }
 
 void verify(std::uint32_t waveSize, std::uint32_t limit, bool int64Atomics) {
@@ -331,6 +338,14 @@ int main() {
                 std::cerr << "LDS lock budget: " << name << ": " << message.substr(0, message.find("RecompileRequest:")) << '\n';
             }
         }
+    }
+    try {
+        verifyNativeSharedInt64ScratchBudget();
+        std::cout << "LDS lock budget: native shared int64 scratch budget passed\n";
+    } catch (const std::exception& error) {
+        ++failures;
+        const std::string message(error.what());
+        std::cerr << "LDS lock budget: native shared int64 scratch budget: " << message.substr(0, message.find("RecompileRequest:")) << '\n';
     }
     if (failures != 0) return 1;
     std::cout << "LDS lock budget tests passed\n";

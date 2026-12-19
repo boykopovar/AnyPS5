@@ -53,7 +53,7 @@ void Require(bool condition, const std::string& message) {
     if (!condition) throw std::runtime_error(message);
 }
 
-std::vector<std::uint32_t> RecompileProgram(std::span<const std::uint32_t> code, bool ldsLockFences, bool sharedInt64Atomics = false, std::uint32_t waveSize = 32u, std::uint32_t subgroupSize = 32u, bool spannedWaves = false) {
+std::vector<std::uint32_t> RecompileProgram(std::span<const std::uint32_t> code, bool ldsLockFences, bool sharedInt64Atomics = false, std::uint32_t waveSize = 32u, std::uint32_t subgroupSize = 32u, bool spannedWaves = false, std::uint32_t spirvVersion = 0x00010600u) {
     const std::array<std::uint32_t, 9> capabilities{spv::CapabilityShader, spv::CapabilityGroupNonUniform, spv::CapabilityGroupNonUniformBallot, spv::CapabilityGroupNonUniformShuffle, spv::CapabilityInt64, spv::CapabilityPhysicalStorageBufferAddresses, spv::CapabilityStorageBuffer8BitAccess, spv::CapabilityInt64Atomics, spv::CapabilityWorkgroupMemoryExplicitLayoutKHR};
     const std::array<std::uint32_t, 4> userData{};
     const std::array<std::string_view, 3> extensions{"SPV_KHR_physical_storage_buffer", "SPV_KHR_8bit_storage", "SPV_KHR_workgroup_memory_explicit_layout"};
@@ -64,7 +64,7 @@ std::vector<std::uint32_t> RecompileProgram(std::span<const std::uint32_t> code,
     request.context.userData = userData;
     request.context.compute = ShaderComputeStageInfo{{64u, 1u, 1u}, 4u, {false, false, false}, false, 1u};
     request.target.vulkanVersion = 0x00403000u;
-    request.target.spirvVersion = 0x00010600u;
+    request.target.spirvVersion = spirvVersion;
     request.target.subgroupSize = subgroupSize;
     request.target.bdaAbiVersion = 1;
     request.target.supportedCapabilities = std::span(capabilities).first(sharedInt64Atomics ? 9u : 7u);
@@ -314,6 +314,10 @@ void CheckNativeSharedInt64() {
 
     const auto narrowWords = RecompileProgram(makeCode({DsAddU64, DsOperands, 0xd8340000u, 0x00000100u}), false, true, 32u, 8u, false);
     VerifyExplicitLayout(narrowWords, "native 64-bit LDS with narrow subgroup");
+
+    const auto spirv13Words = RecompileProgram(makeCode({DsAddU64, DsOperands}), false, true, 32u, 32u, false, 0x00010300u);
+    const auto spirv13 = Scan(spirv13Words);
+    Require(spirv13.elects == 1 && spirv13.exchanges == 1 && spirv13.releases == 1, "SPIR-V 1.3 target did not fall back to the workgroup lock for 64-bit LDS atomics");
 }
 
 }
