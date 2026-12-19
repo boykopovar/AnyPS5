@@ -382,7 +382,13 @@ void TestPthreadAttrSchedulingBounds() {
     readBack = {};
     Require(pthread_attr_getschedparam_nid_postfix(&attr, &readBack) == 0);
     Require(readBack.sched_priority == 620);
-    Require(pthread_attr_getschedparam_nid_postfix(&attr, reinterpret_cast<KernelSchedParam*>(0x10)) == PosixEfault);
+    bool faulted = false;
+    try {
+        pthread_attr_getschedparam_nid_postfix(&attr, reinterpret_cast<KernelSchedParam*>(0x10));
+    } catch (const std::runtime_error& error) {
+        faulted = std::strstr(error.what(), "faults on") != nullptr;
+    }
+    Require(faulted);
 
     Require(scePthreadAttrDestroy(&attr) == 0);
 }
