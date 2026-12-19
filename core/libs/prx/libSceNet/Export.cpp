@@ -61,6 +61,7 @@
 #include "prx/libkernel/Pthread/include/Mutex.hpp"
 #include "prx/libkernel/Pthread/include/Cond.hpp"
 #include "src/ResolverTestHooks.hpp"
+#include "common/DnsOverride.hpp"
 #include <unordered_map>
 
 // Guest socket descriptors retain PS5 semantics while their transport is backed by host sockets.
@@ -1661,6 +1662,7 @@ int APS5_VABI sceNetSocket(const char* name, int family, int type, int protocol)
     s.protocol = protocol;
     if (protocol == 0 && type == NET_SOCK_STREAM) s.protocol = IPPROTO_TCP;
     if (protocol == 0 && type == NET_SOCK_DGRAM) s.protocol = IPPROTO_UDP;
+    if (protocol == 0 && type == NET_SOCK_RAW) s.protocol = IPPROTO_RAW;
     s.tcpMaximumSegment = family == NET_AF_INET6 ? NET_TCP_DEFAULT_MAXSEG6 : NET_TCP_DEFAULT_MAXSEG;
     s.snd_buffer = type == NET_SOCK_STREAM ? 32768 : 9216;
     s.rcv_buffer = type == NET_SOCK_STREAM ? 65536 : 42080;
@@ -2955,7 +2957,6 @@ int APS5_VABI sceNetGetsockopt(int s, int level, int optname, void* optval, uint
         return 0;
     }
     if (level == NET_SOL_SOCKET && optname == NET_SO_PROTOCOL) {
-        if (socket.type == NET_SOCK_RAW && socket.protocol == 0) NotImplemented_nid_no_patch(__func__);
         const int protocol = socket.type == NET_SOCK_RAW && !RawProtocolEntry(socket.family, socket.protocol) ? 0 : socket.protocol;
         std::uint32_t length = 0;
         if (!GuestCopyIn_nid_no_patch(&length, optlen, sizeof(length))) return fail(NET_EFAULT);
@@ -3906,6 +3907,19 @@ int lookup_host(int rid, const char* hostname, const char* func, int family, std
         if (!lookup(guestHostname.c_str(), family, addresses) || addresses.empty()) {
             set_errno(NET_ENOENT);
             log_soft(func, "host DNS lookup failed");
+            return end_lookup(rid, generation, NET_ERROR_RESOLVER_ENODNS);
+        }
+        return end_lookup(rid, generation, 0);
+    }
+    DnsOverride::Address overridden{};
+    if (DnsOverride::LookupOverride(guestHostname.c_str(), overridden)) {
+        if (family == AF_INET) {
+            std::array<std::uint8_t, 16> address{};
+            std::memcpy(address.data(), overridden.data(), overridden.size());
+            if (std::find(addresses.begin(), addresses.end(), address) == addresses.end()) addresses.push_back(address);
+        }
+        if (addresses.empty()) {
+            set_errno(NET_ENOENT);
             return end_lookup(rid, generation, NET_ERROR_RESOLVER_ENODNS);
         }
         return end_lookup(rid, generation, 0);
