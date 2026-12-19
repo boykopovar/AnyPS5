@@ -387,6 +387,12 @@ if(BUILD_TESTING)
     endif()
 endif()
 
+if(BUILD_TESTING AND MINGW)
+    add_test(NAME agc_shader_validation_message_free COMMAND agc_driver_graphics_tests --shader-validation-message-free)
+    set_tests_properties(agc_shader_validation_message_free PROPERTIES TIMEOUT 60)
+    set_tests_properties(agc_shader_validation_message_free PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+endif()
+
 if(BUILD_TESTING)
     add_test(NAME agc_driver_recorded_draw_retention COMMAND agc_driver_graphics_tests --recorded-draw-retention)
     set_tests_properties(agc_driver_recorded_draw_retention PROPERTIES TIMEOUT 30)

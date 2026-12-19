@@ -40,6 +40,7 @@
 #include "ImageTableAbi.hpp"
 #include "SpirvBackend/SpirvSpecialization.hpp"
 #include "SpirvBackend/SpirvVertexLayer.hpp"
+#include "AllocationCounter.hpp"
 #include <spirv/unified1/GLSL.std.450.h>
 #include <limits>
 #include "RdnaDecoder/RdnaInstructionDecoder.hpp"
@@ -14683,6 +14684,56 @@ void ReversedBlendShaderTests() {
     expectFailure([&] { static_cast<void>(ShaderRecompiler::Recompile(both)); }, "reversed-order blending cannot be combined with dual-source blending");
 }
 
+void RunShaderValidationMessageTests() {
+#ifdef APS5_AGC_ALLOCATION_COUNT
+    AgcDriver::Graphics::State state{};
+    state.stages.path = AgcDriver::Graphics::ShaderPath::Vertex;
+    VkPhysicalDeviceSubgroupProperties subgroup{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES};
+    subgroup.supportedStages = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
+    subgroup.supportedOperations = VK_SUBGROUP_FEATURE_BASIC_BIT;
+    ShaderRecompiler::RecompileResult fragment;
+    fragment.spirv = makeModule({.fragment = true});
+    const auto count = [](auto&& action) {
+        BeginAllocationCount_nid_no_patch();
+        action();
+        return EndAllocationCount_nid_no_patch();
+    };
+    const auto countFailure = [](auto&& action) {
+        BeginAllocationCount_nid_no_patch();
+        try {
+            action();
+        } catch (const std::runtime_error&) {
+        }
+        return EndAllocationCount_nid_no_patch();
+    };
+    const auto validate = [&](ShaderRecompiler::RecompileResult& vertex, bool clip) {
+        const std::array<AgcDriver::Graphics::CompiledShader, 2> shaders{{{ShaderRecompiler::ShaderStage::Vertex, &vertex, 0}, {ShaderRecompiler::ShaderStage::Fragment, &fragment, 0}}};
+        return AgcDriver::Graphics::ValidateShaders(shaders, state, subgroup, false, false, false, false, false, false, clip);
+    };
+    const auto withCapability = [](std::vector<std::uint32_t> words, spv::Capability capability) {
+        const std::uint32_t instruction[2]{(2u << 16u) | static_cast<std::uint32_t>(spv::OpCapability), static_cast<std::uint32_t>(capability)};
+        words.insert(words.begin() + 5, std::begin(instruction), std::end(instruction));
+        return words;
+    };
+    const auto baseWords = makeModule({.parameterOutput = true});
+    ShaderRecompiler::RecompileResult vertex;
+    vertex.spirv = baseWords;
+    ShaderRecompiler::RecompileResult subgroupVertex;
+    subgroupVertex.spirv = withCapability(baseWords, spv::CapabilityGroupNonUniform);
+    ShaderRecompiler::RecompileResult clippedVertex;
+    clippedVertex.spirv = withCapability(baseWords, spv::CapabilityClipDistance);
+    ShaderRecompiler::RecompileResult memoryVertex;
+    memoryVertex.spirv = {spv::MagicNumber, 0x10300, 0, 64, 0, (2u << 16u) | static_cast<std::uint32_t>(spv::OpCapability), static_cast<std::uint32_t>(spv::CapabilityShader), (3u << 16u) | static_cast<std::uint32_t>(spv::OpMemoryModel), spv::AddressingModelLogical, spv::MemoryModelGLSL450, (5u << 16u) | static_cast<std::uint32_t>(spv::OpEntryPoint), spv::ExecutionModelFragment, 1, 0x6e69616du, 0};
+    const auto baseline = count([&] { static_cast<void>(validate(vertex, false)); });
+    const auto subgroupCount = count([&] { static_cast<void>(validate(subgroupVertex, false)); });
+    const auto clipCount = count([&] { static_cast<void>(validate(clippedVertex, true)); });
+    const auto memoryCount = countFailure([&] { static_cast<void>(validate(memoryVertex, false)); });
+    Require(subgroupCount == baseline, "a subgroup capability that validates built failure messages: " + std::to_string(subgroupCount) + " allocations against " + std::to_string(baseline) + " baseline allocations");
+    Require(clipCount == baseline, "a clip distance capability that validates built failure messages: " + std::to_string(clipCount) + " allocations against " + std::to_string(baseline) + " baseline allocations");
+    Require(memoryCount == 0, "a valid header, capability and memory model built failure messages before a later rejection: " + std::to_string(memoryCount) + " allocations");
+#endif
+}
+
 void validationTests() {
     AgcDriver::Graphics::State state{};
     state.stages.path = AgcDriver::Graphics::ShaderPath::Vertex;
@@ -17414,6 +17465,15 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "--sampler-border-color-message-free") {
 #ifdef APS5_AGC_ALLOCATION_COUNT
             RunSamplerBorderColorMessageTests();
+            return 0;
+#else
+            std::fputs("the allocation counter is not built into this binary\n", stderr);
+            return 77;
+#endif
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--shader-validation-message-free") {
+#ifdef APS5_AGC_ALLOCATION_COUNT
+            RunShaderValidationMessageTests();
             return 0;
 #else
             std::fputs("the allocation counter is not built into this binary\n", stderr);
