@@ -1443,10 +1443,36 @@ class ImportAuditTests(unittest.TestCase):
                 resolved, = [record for record in data["imports"] if not record["symbol_mismatch"]]
                 self.assertEqual((resolved["providers"], resolved["references"]), (["leaf.prx"], 1))
         import_audit.needed_registry_path(game).write_text('["leaf.prx"]')
-        code, _, err = work.run(game, "--json", str(report), registries=[plugin, sibling])
+        alternate = work.libs / ".." / game.name
+        code, _, err = work.run(alternate, "--json", str(report), registries=[plugin, sibling])
         self.assertEqual((code, err), (0, ""))
-        record, = json.loads(report.read_text())["imports"]
+        data = json.loads(report.read_text())
+        self.assertEqual(data["registries"], [str(alternate), str(plugin), str(sibling)])
+        record, = data["imports"]
         self.assertEqual((record["providers"], record["references"]), (["leaf.prx"], 3))
+
+    def test_linux_plugin_can_reach_a_host_through_a_guest_dependency(self):
+        work = self.work
+        game, report = work.root / "game.registry.json", work.root / "audit.json"
+        plugin = work.root / "game.plugin.prx.guest.prx.registry.json"
+        child = work.root / "game.child.prx.guest.prx.registry.json"
+        (work.libs / "leaf.prx").write_bytes(exporting("shared"))
+        (work.modules / "Game.prx").write_bytes(exporting(nid_names.compute_nid("shared")))
+        (work.modules / "child.prx").write_bytes(build_identified_module([], ["leaf.prx"], declared=["Child"]))
+        write_registry(game, [("shared", "Game.prx")])
+        write_registry(plugin, [("shared", "Game.prx")])
+        write_registry(child, [])
+        import_audit.needed_registry_path(plugin).write_text("[]")
+        import_audit.needed_registry_path(child).write_text('["leaf.prx"]')
+        for filename, needed in (("plugin.prx", []), ("plugin.prx", ["Child.prx"]),
+                                 ("plugin.prx.guest.prx", []), ("plugin.prx.guest.prx", ["$ORIGIN/child.prx.guest.prx"])):
+            with self.subTest(filename=filename, needed=needed):
+                (work.modules / filename).write_bytes(build_sectionless_elf([], needed))
+                code, _, err = work.run(game, "--json", str(report), registries=[child, plugin])
+                self.assertEqual((code, err), (1, ""))
+                data = json.loads(report.read_text())
+                self.assertEqual([stop["nid"] for stop in data["stops"]], ["shared", None, None if needed else "shared"])
+                self.assertEqual(data["references"], 2)
 
     def test_linux_guest_literal_ignores_hosts_needed_only_by_a_deferred_module(self):
         work = self.work

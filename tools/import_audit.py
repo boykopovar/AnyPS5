@@ -746,24 +746,66 @@ def linux_reachable_hosts(elf, names, loaded=()):
     return reachable
 
 
-def linux_registry_imports(registries, dependencies, elf, exports, modules):
-    startup = {path: linux_reachable_hosts(elf, dependencies.get(needed_registry_path(path), ()))
-               for path, _ in registries if not path.name.endswith(".guest.prx.registry.json")}
-    for path, entries in registries:
+def linux_module_hosts(path, app, dependencies, module_imports, modules):
+    stem = path.name.removesuffix(".registry.json")
+    if app is None:
+        candidates = (module_registry_name(name) for name in module_imports)
+        module = max((name for name in candidates if stem.endswith("." + name)), key=len, default=None)
+        if not module:
+            return dependencies.get(needed_registry_path(path), ())
+    else:
+        module = stem.removeprefix(app.name.removesuffix(".registry.json") + ".")
+    prefix = stem.removesuffix(module)
+    pending = deque([module])
+    seen = {module}
+    hosts = []
+    while pending:
+        output = pending.popleft()
+        name = output
+        if output not in module_imports:
+            name = output.removesuffix(".guest.prx")
+            companion = path.with_name(prefix + output + ".needed.json")
+            hosts.extend(dependencies.get(companion, ()))
+        for dependency in module_imports.get(name, ((), ()))[1]:
+            target = origin_name(dependency)
+            if target.removesuffix(".guest.prx") not in modules.files:
+                target = modules.named(target) or modules.declared(target)
+            if target is None:
+                if name == output:
+                    hosts.append(dependency)
+                continue
+            child = module_registry_name(target)
+            if child not in seen:
+                seen.add(child)
+                pending.append(child)
+    return hosts
+
+
+def linux_registry_imports(registries, dependencies, elf, exports, modules, module_imports):
+    directories = {parent: Path(os.path.realpath(parent)) for parent in {path.parent for path, _ in registries}}
+    dependencies = {directories[path.parent] / path.name: names for path, names in dependencies.items()}
+    startup = {}
+    for original, _ in registries:
+        if not original.name.endswith(".guest.prx.registry.json"):
+            path = directories[original.parent] / original.name
+            startup[path] = linux_reachable_hosts(elf, dependencies.get(needed_registry_path(path), ()))
+    for original, entries in registries:
+        path = directories[original.parent] / original.name
         if path in startup:
             hosts = startup[path]
         else:
             parents = (app for app in startup if app.parent == path.parent
                        and path.name.startswith(app.name.removesuffix(".registry.json") + "."))
             app = max(parents, key=lambda p: len(p.name), default=None)
-            hosts = linux_reachable_hosts(elf, dependencies.get(needed_registry_path(path), ()), startup.get(app, ()))
+            names = linux_module_hosts(path, app, dependencies, module_imports, modules)
+            hosts = linux_reachable_hosts(elf, names, startup.get(app, ()))
         scoped = []
         for nid, library, weak, lookup, guest, _ in registry_imports(entries):
             providers = None
             if library and library in modules:
                 providers = tuple(host for host in exports.get(nid, ()) if host in hosts)
             scoped.append((nid, library, weak, lookup, guest, providers))
-        yield path, scoped
+        yield original, scoped
 
 
 def audit_host_dependencies(direct, libraries, modules, windows=()):
@@ -844,7 +886,7 @@ def read_modules(directories):
                 identities[file.name] = (None, ())
             else:
                 symbols, needed = elf_imports(file, data)
-                imports[file.name] = (sorted(symbols.items()), sorted(needed))
+                imports[file.name] = (sorted(symbols.items()), list(needed))
                 names = elf_exports(file, data)
                 identities[file.name] = elf_module_identity(file, data)
             if is_pe:
@@ -1828,7 +1870,7 @@ def main(argv=None):
         host_dependencies, windows, elf = built_host_dependencies(args.libs, available=libraries | modules)
         modules = ModuleNames(modules, fold=bool(windows), identities=identities)
         if elf.keys() == libraries and not windows_exports:
-            registries = list(linux_registry_imports(registries, dependencies, elf, exports, modules))
+            registries = list(linux_registry_imports(registries, dependencies, elf, exports, modules, module_imports))
         imports = [entry for _, entries in registries for entry in entries]
         stubs, partial = source_stub_classes(args.source)
         records, missing = audit(imports, exports, stubs, libraries, modules, module_imports, module_exports,
