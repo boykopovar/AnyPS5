@@ -50,6 +50,17 @@ const ShaderWorkgroupInputInfo* ShaderWorkgroupInputFor(const SpirvEmitterState&
     }
 }
 
+bool LaneOrdersLdsAtomics(const SpirvEmitterState& state) {
+    const auto stage = state.program.Resources().stage;
+    if (!state.laneOrderedLdsAtomics || state.requirements.ldsLock || (stage != IrShaderStage::Compute && stage != IrShaderStage::Mesh)) return false;
+    for (const auto* block : state.program.BlockOrder()) {
+        for (const auto* instruction : block->Instructions()) {
+            if (SharedAccessOf(instruction->Opcode()) == SharedAccess::Atomic && LaneOrderedLdsAtomic(state, *instruction)) return true;
+        }
+    }
+    return false;
+}
+
 std::uint32_t SplitWaveCount(const SpirvEmitterState& state, const ShaderWorkgroupInputInfo& workgroup) {
     const auto& program = state.program;
     if (program.Resources().stage != IrShaderStage::Compute || program.Metadata().splitState || state.inputInfo.compute == nullptr || state.inputInfo.compute->partialGroups) return 1u;
@@ -306,6 +317,7 @@ std::vector<std::uint32_t> SpirvEmitter::Emit(const IrProgram& program, const Sh
     state.fusedExactArithmetic = target.fusedExactArithmetic;
     state.deviceScopeLdsMemoryBarriers = target.deviceScopeLdsMemoryBarriers;
     state.ldsLockFences = target.ldsLockFences;
+    state.laneOrderedLdsAtomics = target.laneOrderedLdsAtomics;
     state.deviceAtomicWorkgroupMemoryBarriers = target.deviceAtomicWorkgroupMemoryBarriers;
     state.float16WidenNans = target.float16WidenNans;
     state.float16NarrowNans = target.float16NarrowNans;
@@ -319,6 +331,11 @@ std::vector<std::uint32_t> SpirvEmitter::Emit(const IrProgram& program, const Sh
     if (state.requirements.ldsLock && LdsInDeviceMemory(state) && std::find(target.supportedCapabilities.begin(), target.supportedCapabilities.end(), static_cast<std::uint32_t>(spv::CapabilityInt64Atomics)) != target.supportedCapabilities.end()) {
         state.requirements.ldsLock = false;
         state.requirements.ldsBufferInt64Atomics = true;
+    }
+    if (LaneOrdersLdsAtomics(state)) {
+        state.requirements.subgroupBallot = true;
+        state.requirements.subgroupShuffle = true;
+        state.requirements.subgroupLocalInvocationId = true;
     }
     const bool int64Atomics = std::ranges::find(state.supportedCapabilities, static_cast<std::uint32_t>(spv::CapabilityInt64Atomics)) != state.supportedCapabilities.end();
     if (!int64Atomics && state.requirements.bufferInt64Atomics && !state.requirements.bufferInt64AtomicsExact) {
@@ -421,8 +438,13 @@ std::vector<std::uint32_t> SpirvEmitter::Emit(const IrProgram& program, const Sh
                 if (info != nullptr) info->keptPastUnreachable = *exits;
             }
         }
-    } else if (state.usedNarrowReadFirstLaneExchange) {
-        if (auto reason = SpannedBarrierInDivergentFlow(words)) throw NarrowReadFirstLaneUnsupported(*reason);
+    } else {
+        if (state.laneOrderRounds) {
+            if (auto reason = SubgroupBarrierInDivergentFlow(words)) throw std::runtime_error("lane-ordered LDS atomic rounds: " + *reason);
+        }
+        if (state.usedNarrowReadFirstLaneExchange) {
+            if (auto reason = SpannedBarrierInDivergentFlow(words)) throw NarrowReadFirstLaneUnsupported(*reason);
+        }
     }
     if (state.splitWaves > 1u && state.numWorkgroupsVariable != 0u) throw SpannedWaveUnsupported(std::string("a workgroup split into its waves reads the number of workgroups, which the split changes"));
     if (info != nullptr) {
