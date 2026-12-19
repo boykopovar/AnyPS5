@@ -198,7 +198,7 @@ public:
             _publicationState.unlock();
             return false;
         }
-        noteReadTrapProtectionChange(first, last);
+        for (const auto& run : opened) noteReadTrapProtectionChange(run.begin, run.end);
         _publicationState.unlock();
         return true;
     }
@@ -209,7 +209,7 @@ public:
             if (::mprotect(reinterpret_cast<void*>(run.begin), run.end - run.begin, run.protection) != 0) restored = false;
         }
         if (restored) {
-            noteReadTrapProtectionChange(_publicationBegin.load(std::memory_order_relaxed), _publicationEnd.load(std::memory_order_relaxed));
+            for (const auto& run : opened) noteReadTrapProtectionChange(run.begin, run.end);
             recordPublicationRangeLocked();
             clearPublicationRunsLocked();
             _publicationRecovery.store(false, std::memory_order_release);
@@ -240,7 +240,9 @@ public:
             _publicationState.unlock();
             return;
         }
-        noteReadTrapProtectionChange(_publicationBegin.load(std::memory_order_relaxed), _publicationEnd.load(std::memory_order_relaxed));
+        for (const auto& run : runs) {
+            if ((run.protection & PROT_WRITE) != 0) noteReadTrapProtectionChange(run.begin, run.end);
+        }
         recordPublicationRangeLocked();
         clearPublicationRunsLocked();
         _publicationRecovery.store(false, std::memory_order_release);
@@ -279,6 +281,7 @@ public:
         unsigned spins = 0;
         for (;;) {
             if (_publicationRecovery.load(std::memory_order_acquire)) {
+                if (publicationPageWritable(address)) return true;
                 if (!RecoverPublication()) return false;
                 continue;
             }
@@ -788,11 +791,12 @@ private:
     }
 
     bool restorePublicationRuns(std::span<const PublicationRun> runs) const noexcept {
+        bool restored = true;
         for (const auto& run : runs) {
             if ((run.protection & PROT_WRITE) == 0) continue;
-            if (!restorePublicationRun(run)) return false;
+            if (!restorePublicationRun(run)) restored = false;
         }
-        return true;
+        return restored;
     }
 
     bool publicationPageWritable(std::uintptr_t address) const noexcept {
@@ -892,7 +896,9 @@ private:
         const std::span<const PublicationRun> runs(_publicationSnapshot.data(), count);
         armPublicationRuns(runs);
         if (!restorePublicationRuns(runs) || !verifyPublicationRuns(runs)) return false;
-        noteReadTrapProtectionChange(_publicationBegin.load(std::memory_order_relaxed), _publicationEnd.load(std::memory_order_relaxed));
+        for (const auto& run : runs) {
+            if ((run.protection & PROT_WRITE) != 0) noteReadTrapProtectionChange(run.begin, run.end);
+        }
         recordPublicationRangeLocked();
         clearPublicationRunsLocked();
         _publicationRecovery.store(false, std::memory_order_release);

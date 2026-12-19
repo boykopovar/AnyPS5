@@ -352,6 +352,13 @@ void ReportCallTrace() {
 
 void OnFatalSignal(int signal, siginfo_t* info, void* context) {
     const int savedErrno = errno;
+    if (signal == SIGSEGV && info != nullptr && info->si_code > 0 && context != nullptr) {
+        const auto* state = static_cast<const ucontext_t*>(context);
+        if ((state->uc_mcontext.gregs[REG_ERR] & 2) != 0 && GuestWriteWatch::GuestWriteWatchHandleFault_nid_postfix(reinterpret_cast<std::uintptr_t>(info->si_addr), true)) {
+            errno = savedErrno;
+            return;
+        }
+    }
     if (GuestFaultCopy::Resume(info, context)) {
         errno = savedErrno;
         return;
@@ -359,13 +366,6 @@ void OnFatalSignal(int signal, siginfo_t* info, void* context) {
     if (HandleClwb(signal, context)) {
         errno = savedErrno;
         return;
-    }
-    if (signal == SIGSEGV && info->si_code > 0 && context != nullptr) {
-        const auto* state = static_cast<const ucontext_t*>(context);
-        if ((state->uc_mcontext.gregs[REG_ERR] & 2) != 0 && GuestWriteWatch::GuestWriteWatchHandleFault_nid_postfix(reinterpret_cast<std::uintptr_t>(info->si_addr), true)) {
-            errno = savedErrno;
-            return;
-        }
     }
     if (!g_reporting.exchange(true, std::memory_order_acq_rel)) {
         Report(signal, info, static_cast<const ucontext_t*>(context));
