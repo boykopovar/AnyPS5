@@ -1,9 +1,16 @@
 #include "prx/libkernel/include/Api.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
+#include "prx/libkernel/System/include/ProcessWait.hpp"
 #include <cstdlib>
+#include <exception>
 #include <initializer_list>
+#include <limits>
+#ifdef __linux__
+#include <unistd.h>
+#endif
 
+constexpr int noSuchProcess = 3;
 constexpr int noChild = 10;
 constexpr int invalidArgument = 22;
 constexpr int untouched = 0x5a5a5a5a;
@@ -26,6 +33,27 @@ int main() {
         for (int options : {0x40, 0x41, 0x80, 0x100, 0x40000000, static_cast<int>(0x80000040u), static_cast<int>(0xffffffffu)})
             RequireFailure(pid, options, invalidArgument);
     }
+#ifdef __linux__
+    const pid_t child = ::fork();
+    if (child == 0) ::_exit(7);
+    Require(child > 0);
+    int kept = untouched;
+    Require(waitpid_nid_postfix(child, &kept, 8) == child && kept == 0x700);
+    kept = untouched;
+    Require(waitpid_nid_postfix(child, &kept, 8 | 1) == child && kept == 0x700);
+    GuestResourceUsage usage{};
+    bool refused = false;
+    try {
+        WaitProcess_nid_no_patch(child, &kept, 8, &usage);
+    } catch (const std::exception&) {
+        refused = true;
+    }
+    Require(refused);
+    kept = untouched;
+    Require(waitpid_nid_postfix(child, &kept, 0) == child && kept == 0x700);
+    RequireFailure(child, 8, noChild);
+    RequireFailure(std::numeric_limits<int>::min(), 8, noSuchProcess);
+#endif
     int status = untouched;
     *__error_nid_postfix() = invalidArgument;
     Require(wait_nid_postfix(&status) == -1);
