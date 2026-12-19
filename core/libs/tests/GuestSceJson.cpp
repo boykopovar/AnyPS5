@@ -539,6 +539,77 @@ static void AllocationFailures() {
         "{\"k\":\"a value text longer than sixteen bytes\"}");
 }
 
+static void Dirty(Value& value) {
+    std::memset(&value, 0x5a, sizeof(value));
+}
+
+static void ScalarConstructors() {
+    const long allocations = liveAllocations;
+    for (const bool complete : {true, false}) {
+        for (const bool flag : {false, true}) {
+            Value value {};
+            Dirty(value);
+            if (complete) _ZN3sce4Json5ValueC1Eb_nid_no_patch(&value, flag);
+            else _ZN3sce4Json5ValueC2Eb_nid_no_patch(&value, flag);
+            Require(value.parent == nullptr && value.root == nullptr);
+            Require(_ZNK3sce4Json5Value7getTypeEv_nid_no_patch(&value) == TypeBoolean);
+            Require(value.payload.uinteger == (flag ? 1u : 0u));
+            Require(_ZNK3sce4Json5Value10getBooleanEv_nid_no_patch(&value) == &value.payload.boolean);
+            Require(*_ZNK3sce4Json5Value10getBooleanEv_nid_no_patch(&value) == flag);
+            Require(_ZNK3sce4Json5ValuecvbEv_nid_no_patch(&value) == flag);
+            Require(_ZNK3sce4Json5Value10getIntegerEv_nid_no_patch(&value) == &_ZN3sce4Json5Value13s_nullintegerE_nid_no_patch);
+            Require(_ZNK3sce4Json5Value7getRealEv_nid_no_patch(&value) == &_ZN3sce4Json5Value10s_nullrealE_nid_no_patch);
+            Require(Serialize(value) == (flag ? "true" : "false"));
+            _ZN3sce4Json5ValueD1Ev_nid_no_patch(&value);
+        }
+        for (const std::uint64_t number : {0ull, 1ull, 0x8000000000000000ull, 18446744073709551615ull}) {
+            Value value {};
+            Dirty(value);
+            if (complete) _ZN3sce4Json5ValueC1Em_nid_no_patch(&value, number);
+            else _ZN3sce4Json5ValueC2Em_nid_no_patch(&value, number);
+            Require(value.parent == nullptr && value.root == nullptr);
+            Require(_ZNK3sce4Json5Value7getTypeEv_nid_no_patch(&value) == TypeUInteger);
+            Require(_ZNK3sce4Json5Value11getUIntegerEv_nid_no_patch(&value) == &value.payload.uinteger);
+            Require(*_ZNK3sce4Json5Value11getUIntegerEv_nid_no_patch(&value) == number);
+            Require(*_ZNK3sce4Json5Value10getIntegerEv_nid_no_patch(&value) == static_cast<std::int64_t>(number));
+            Require(_ZNK3sce4Json5Value10getBooleanEv_nid_no_patch(&value) == &_ZN3sce4Json5Value10s_nullboolE_nid_no_patch);
+            Require(_ZNK3sce4Json5ValuecvbEv_nid_no_patch(&value) == (number != 0));
+            Require(Serialize(value) == std::to_string(number));
+            _ZN3sce4Json5ValueD1Ev_nid_no_patch(&value);
+        }
+        struct RealCase { double number; const char* text; };
+        for (const RealCase& real : {RealCase{0.0, "0"}, RealCase{3.0, "3"}, RealCase{-1.5, "-1.500000"}, RealCase{0.25, "0.250000"}}) {
+            Value value {};
+            Dirty(value);
+            if (complete) _ZN3sce4Json5ValueC1Ed_nid_no_patch(&value, real.number);
+            else _ZN3sce4Json5ValueC2Ed_nid_no_patch(&value, real.number);
+            Require(value.parent == nullptr && value.root == nullptr);
+            Require(_ZNK3sce4Json5Value7getTypeEv_nid_no_patch(&value) == TypeReal);
+            Require(_ZNK3sce4Json5Value7getRealEv_nid_no_patch(&value) == &value.payload.real);
+            Require(*_ZNK3sce4Json5Value7getRealEv_nid_no_patch(&value) == real.number);
+            Require(_ZNK3sce4Json5Value10getIntegerEv_nid_no_patch(&value) == &_ZN3sce4Json5Value13s_nullintegerE_nid_no_patch);
+            Require(_ZNK3sce4Json5Value11getUIntegerEv_nid_no_patch(&value) == &_ZN3sce4Json5Value14s_nulluintegerE_nid_no_patch);
+            Require(_ZNK3sce4Json5ValuecvbEv_nid_no_patch(&value) == (real.number != 0.0));
+            Require(Serialize(value) == real.text);
+            _ZN3sce4Json5ValueD1Ev_nid_no_patch(&value);
+        }
+    }
+    Value integer {};
+    Dirty(integer);
+    _ZN3sce4Json5ValueC2El_nid_no_patch(&integer, -9223372036854775807ll - 1);
+    Require(_ZNK3sce4Json5Value7getTypeEv_nid_no_patch(&integer) == TypeInteger);
+    Require(*_ZNK3sce4Json5Value11getUIntegerEv_nid_no_patch(&integer) == 0x8000000000000000ull);
+    Require(Serialize(integer) == "-9223372036854775808");
+    _ZN3sce4Json5ValueD1Ev_nid_no_patch(&integer);
+    Value typed {};
+    Dirty(typed);
+    _ZN3sce4Json5ValueC2ENS0_9ValueTypeE_nid_no_patch(&typed, TypeReal);
+    Require(_ZNK3sce4Json5Value7getTypeEv_nid_no_patch(&typed) == TypeReal);
+    Require(*_ZNK3sce4Json5Value7getRealEv_nid_no_patch(&typed) == 0.0 && !std::signbit(*_ZNK3sce4Json5Value7getRealEv_nid_no_patch(&typed)));
+    _ZN3sce4Json5ValueD1Ev_nid_no_patch(&typed);
+    Require(liveAllocations == allocations);
+}
+
 int main() {
     Uninitialized();
     Initializer initializer {};
@@ -554,6 +625,7 @@ int main() {
     _ZN3sce4Json5ValueC1Ev_nid_no_patch(&value);
     Require(_ZN3sce4Json6Parser5parseERNS0_5ValueEPKc_nid_no_patch(&value, "missing.json") == ErrorFileBufferSize);
     Document();
+    ScalarConstructors();
     NullAccess();
     Errors();
     Tree();
