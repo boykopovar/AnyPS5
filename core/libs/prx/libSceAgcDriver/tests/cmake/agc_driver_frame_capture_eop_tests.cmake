@@ -66,6 +66,31 @@ if(BUILD_TESTING)
                         "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
             endif()
         endforeach()
+        add_test(NAME agc_driver_frame_capture_before_first_busy COMMAND agc_driver_frame_capture_eop_tests before_first)
+        set_tests_properties(agc_driver_frame_capture_before_first_busy PROPERTIES
+                ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;APS5_FRAME_CAPTURE=${CMAKE_CURRENT_BINARY_DIR}/frame-capture-before_first_busy;APS5_FRAME_CAPTURE_FRAMES=1;APS5_FRAME_CAPTURE_BEFORE_FIRST_SUBMIT=1;APS5_FRAME_CAPTURE_BUSY_START_MS=300;APS5_FRAME_CAPTURE_MIN_FREE_BYTES=0"
+                TIMEOUT 120)
+        add_test(NAME agc_driver_frame_capture_park_refusals COMMAND agc_driver_frame_capture_eop_tests park_refusals)
+        set_tests_properties(agc_driver_frame_capture_park_refusals PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1" TIMEOUT 120)
+        add_test(NAME agc_driver_frame_capture_refusal_reason COMMAND agc_driver_frame_capture_eop_tests refusal_reason)
+        set_tests_properties(agc_driver_frame_capture_refusal_reason PROPERTIES
+                ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;APS5_FRAME_CAPTURE=${CMAKE_CURRENT_BINARY_DIR}/frame-capture-refusal-reason;APS5_FRAME_CAPTURE_TRIGGER=${CMAKE_CURRENT_BINARY_DIR}/frame-capture-refusal-reason-trigger;APS5_FRAME_CAPTURE_FRAMES=1;APS5_FRAME_CAPTURE_MIN_FREE_BYTES=0"
+                TIMEOUT 120)
+        foreach(mode IN ITEMS busy_held busy_refused)
+            add_test(NAME agc_driver_frame_capture_${mode} COMMAND agc_driver_frame_capture_eop_tests ${mode})
+            set_tests_properties(agc_driver_frame_capture_${mode} PROPERTIES
+                    ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;APS5_FRAME_CAPTURE=${CMAKE_CURRENT_BINARY_DIR}/frame-capture-${mode};APS5_FRAME_CAPTURE_TRIGGER=${CMAKE_CURRENT_BINARY_DIR}/frame-capture-${mode}-trigger;APS5_FRAME_CAPTURE_FRAMES=1;APS5_FRAME_CAPTURE_BUSY_START_MS=300;APS5_FRAME_CAPTURE_MIN_FREE_BYTES=0"
+                    TIMEOUT 120)
+        endforeach()
+        add_test(NAME agc_driver_frame_capture_busy_changed COMMAND agc_driver_frame_capture_eop_tests busy_changed)
+        set_tests_properties(agc_driver_frame_capture_busy_changed PROPERTIES
+                ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;APS5_FRAME_CAPTURE=${CMAKE_CURRENT_BINARY_DIR}/frame-capture-busy_changed;APS5_FRAME_CAPTURE_TRIGGER=${CMAKE_CURRENT_BINARY_DIR}/frame-capture-busy_changed-trigger;APS5_FRAME_CAPTURE_FRAMES=1;APS5_FRAME_CAPTURE_BUSY_START_MS=5000;APS5_FRAME_CAPTURE_MIN_FREE_BYTES=0"
+                SKIP_RETURN_CODE 77 TIMEOUT 120)
+        if(WIN32)
+            set_tests_properties(agc_driver_frame_capture_before_first_busy agc_driver_frame_capture_park_refusals agc_driver_frame_capture_refusal_reason agc_driver_frame_capture_busy_held
+                    agc_driver_frame_capture_busy_refused agc_driver_frame_capture_busy_changed PROPERTIES ENVIRONMENT_MODIFICATION
+                    "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+        endif()
         foreach(mode IN ITEMS rewind rewind_held)
             add_test(NAME agc_driver_frame_capture_${mode} COMMAND agc_driver_frame_capture_eop_tests ${mode})
             set_tests_properties(agc_driver_frame_capture_${mode} PROPERTIES

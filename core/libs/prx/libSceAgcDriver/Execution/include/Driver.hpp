@@ -22,6 +22,7 @@ struct AwaitedWait {
     std::uint64_t mask = 0;
     std::uint32_t function = 0;
     std::uint32_t bytes = 0;
+    bool operator==(const AwaitedWait&) const = default;
 };
 
 struct RetiredOwners {

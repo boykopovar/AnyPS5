@@ -7,6 +7,7 @@
 #include <future>
 #include <iterator>
 #include <map>
+#include <random>
 #include <stdexcept>
 #include <system_error>
 #include <thread>
@@ -201,19 +202,106 @@ std::string_view FrameCallName(FrameCallKind kind) {
     throw std::runtime_error("frame capture: unknown call kind " + std::to_string(static_cast<std::uint32_t>(kind)));
 }
 
-FrameCaptureWriter::FrameCaptureWriter(const std::filesystem::path& directory, int level, std::uint32_t callsFormat) : directory(directory), level(level) {
+FrameCaptureWriter::FrameCaptureWriter(const std::filesystem::path& directory, int level, std::uint32_t callsFormat, bool stage) : directory(directory), level(level) {
     requireCapture(callsFormat == 2 || callsFormat == CallsVersionResumed, "calls format " + std::to_string(callsFormat) + " cannot be written");
     const auto callsMagic = callsFormat == CallsVersionResumed ? CallsMagicResumed : CallsMagic;
     std::error_code error;
-    std::filesystem::create_directories(directory, error);
+    createdDirectory = std::filesystem::create_directories(directory, error) && stage;
     requireCapture(!error && std::filesystem::is_directory(directory), "cannot create the directory " + directory.string());
-    for (const auto name : {CallsName, MemoryName, HeaderName}) std::filesystem::remove(directory / name, error);
-    calls.open(directory / CallsName, std::ios::binary | std::ios::trunc);
-    memory.open(directory / MemoryName, std::ios::binary | std::ios::trunc);
-    requireCapture(calls.is_open() && memory.is_open(), "cannot create the capture files in " + directory.string());
-    calls.write(callsMagic.data(), static_cast<std::streamsize>(callsMagic.size()));
-    memory.write(MemoryMagic.data(), static_cast<std::streamsize>(MemoryMagic.size()));
-    requireCapture(calls.good() && memory.good(), "cannot write the capture files in " + directory.string());
+    try {
+        if (stage) {
+            const auto candidate = directory / (".capture-start-" + std::to_string(std::random_device{}()));
+            requireCapture(std::filesystem::create_directory(candidate), "cannot create the staging directory " + candidate.string());
+            staging = candidate;
+        } else {
+            for (const auto name : {CallsName, MemoryName, HeaderName}) std::filesystem::remove(directory / name, error);
+        }
+        const auto& files = stage ? staging : directory;
+        calls.open(files / CallsName, std::ios::binary | std::ios::trunc);
+        memory.open(files / MemoryName, std::ios::binary | std::ios::trunc);
+        requireCapture(calls.is_open() && memory.is_open(), "cannot create the capture files in " + files.string());
+        calls.write(callsMagic.data(), static_cast<std::streamsize>(callsMagic.size()));
+        memory.write(MemoryMagic.data(), static_cast<std::streamsize>(MemoryMagic.size()));
+        requireCapture(calls.good() && memory.good(), "cannot write the capture files in " + files.string());
+    } catch (...) {
+        if (calls.is_open()) calls.close();
+        if (memory.is_open()) memory.close();
+        removeStaging();
+        throw;
+    }
+}
+
+FrameCaptureWriter::~FrameCaptureWriter() {
+    if (staging.empty()) return;
+    if (calls.is_open()) calls.close();
+    if (memory.is_open()) memory.close();
+    removeStaging();
+}
+
+void FrameCaptureWriter::removeStaging() noexcept {
+    std::error_code error;
+    if (!staging.empty()) {
+        for (const auto name : {CallsName, MemoryName, HeaderName}) {
+            std::filesystem::remove(staging / name, error);
+            std::filesystem::remove(staging / "previous" / name, error);
+        }
+        std::filesystem::remove(staging / "previous", error);
+        std::filesystem::remove(staging, error);
+    }
+    if (createdDirectory) std::filesystem::remove(directory, error);
+}
+
+void FrameCaptureWriter::Publish() {
+    std::lock_guard lock(mutex);
+    if (staging.empty()) return;
+    calls.close();
+    memory.close();
+    requireCapture(calls.good() && memory.good(), "cannot close the staged capture files in " + staging.string());
+    constexpr std::array names{CallsName, MemoryName, HeaderName};
+    const auto previous = staging / "previous";
+    std::array<bool, names.size()> saved{};
+    std::array<bool, 2> promoted{};
+    try {
+        std::filesystem::create_directory(previous);
+        for (std::size_t i = 0; i < names.size(); ++i) {
+            const auto existing = directory / names[i];
+            const auto status = std::filesystem::symlink_status(existing);
+            if (!std::filesystem::exists(status)) continue;
+            requireCapture(std::filesystem::is_regular_file(status) || std::filesystem::is_symlink(status), "cannot replace " + existing.string());
+            std::filesystem::rename(existing, previous / names[i]);
+            saved[i] = true;
+        }
+        for (std::size_t i = 0; i < promoted.size(); ++i) {
+            std::filesystem::rename(staging / names[i], directory / names[i]);
+            promoted[i] = true;
+        }
+        calls.open(directory / CallsName, std::ios::binary | std::ios::app);
+        memory.open(directory / MemoryName, std::ios::binary | std::ios::app);
+        requireCapture(calls.good() && memory.good(), "cannot reopen the capture files in " + directory.string());
+    } catch (...) {
+        if (calls.is_open()) calls.close();
+        if (memory.is_open()) memory.close();
+        std::error_code error;
+        bool restored = true;
+        for (std::size_t i = 0; i < promoted.size(); ++i) {
+            if (!promoted[i]) continue;
+            std::filesystem::remove(directory / names[i], error);
+            restored = restored && !error;
+        }
+        for (std::size_t i = 0; i < saved.size(); ++i) {
+            if (!saved[i]) continue;
+            std::filesystem::rename(previous / names[i], directory / names[i], error);
+            restored = restored && !error;
+        }
+        if (!restored) {
+            staging.clear();
+            throw std::runtime_error("frame capture: could not restore the previous files from " + previous.string());
+        }
+        throw;
+    }
+    createdDirectory = false;
+    removeStaging();
+    staging.clear();
 }
 
 void FrameCaptureWriter::WriteCall(const FrameCall& call) {
@@ -321,7 +409,8 @@ void FrameCaptureWriter::Finish(std::string_view header) {
     requireCapture(calls.good() && memory.good(), "cannot flush the capture files in " + directory.string());
     calls.close();
     memory.close();
-    const auto published = directory / HeaderName;
+    const auto& files = staging.empty() ? directory : staging;
+    const auto published = files / HeaderName;
     auto partial = published;
     partial += ".partial";
     {
