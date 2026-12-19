@@ -9,6 +9,7 @@
 #include <cstring>
 #include <exception>
 #include <filesystem>
+#include <limits>
 #include <utility>
 #include <stdexcept>
 
@@ -148,6 +149,28 @@ int main() {
     const int pool_a = sceCustomMusicNetPoolCreate("anyps5-music-pool", 0, 0);
     const int pool_b = sceNetPoolCreate("anyps5-music-pool", 0, 0);
     Require((pool_a < 0) == (pool_b < 0) && (pool_a < 0 ? pool_a == pool_b : true), __LINE__);
+    {
+        const int valid_pool = sceCustomMusicNetPoolCreate("anyps5-music-pool-destroy", 0x1000, 0);
+        Require(valid_pool > 0, __LINE__);
+        Require(sceCustomMusicNetPoolDestroy(valid_pool) == 0, __LINE__);
+        *sceCustomMusicNetErrnoLoc() = 33;
+        Require(sceCustomMusicNetPoolDestroy(valid_pool) < 0 && *sceCustomMusicNetErrnoLoc() == 9, __LINE__);
+        *sceNetErrnoLoc() = 33;
+        Require(sceNetPoolDestroy(valid_pool) < 0 && *sceNetErrnoLoc() == 9, __LINE__);
+        const int net_pool = sceNetPoolCreate("anyps5-net-pool-destroy", 0x1000, 0);
+        Require(net_pool > 0 && net_pool != valid_pool, __LINE__);
+        Require(sceCustomMusicNetPoolDestroy(net_pool) == 0, __LINE__);
+        for (const int invalid_id : {0, -1, std::numeric_limits<int>::min(), std::numeric_limits<int>::max()}) {
+            *sceCustomMusicNetErrnoLoc() = 33;
+            const int wrapper_result = sceCustomMusicNetPoolDestroy(invalid_id);
+            const int wrapper_errno = *sceCustomMusicNetErrnoLoc();
+            *sceNetErrnoLoc() = 33;
+            const int callee_result = sceNetPoolDestroy(invalid_id);
+            const int callee_errno = *sceNetErrnoLoc();
+            Require(wrapper_result < 0 && wrapper_result == callee_result, __LINE__);
+            Require(wrapper_errno == 9 && wrapper_errno == callee_errno, __LINE__);
+        }
+    }
     {
         bool wrapper_threw = false;
         bool callee_threw = false;
