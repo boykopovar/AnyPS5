@@ -1,5 +1,6 @@
 #include "prx/libSceMouse/libSceMouse.hpp"
 #include "prx/libSceMouse/include/mouse_structs.h"
+#include "prx/libSceMouse/include/MouseState.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include <array>
 #include <cerrno>
@@ -7,6 +8,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <stdexcept>
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -25,6 +27,16 @@ void Require(bool condition, const char* message) {
     if (condition) return;
     std::fprintf(stderr, "MOUSE_BOUNDS: %s\n", message);
     std::abort();
+}
+
+template <typename TCall>
+bool ThrowsRuntime(TCall&& call) {
+    try {
+        call();
+    } catch (const std::runtime_error&) {
+        return true;
+    }
+    return false;
 }
 
 void ClobberErrno(std::uintptr_t, std::size_t) {
@@ -208,14 +220,44 @@ void CheckReadStateAndScalePositionBounds(const GuardSpan& span) {
     GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
 }
 
+void CheckDriverExports(const GuardSpan& span) {
+    std::array<std::uint8_t, 5> param{};
+    std::array<std::uint8_t, 16> out{};
+    Require(sceMouseVirtualDeviceAddDevice(nullptr, out.data()) == MOUSE_ERROR_INVALID_ARG, "AddDevice: null param");
+    Require(sceMouseVirtualDeviceAddDevice(param.data(), nullptr) == MOUSE_ERROR_INVALID_ARG, "AddDevice: null out");
+    param[4] = 1;
+    Require(sceMouseVirtualDeviceAddDevice(param.data(), out.data()) == static_cast<int>(0x803B0001u), "AddDevice: nonzero byte 4");
+    param[4] = 0;
+    Require(sceMouseVirtualDeviceAddDevice(reinterpret_cast<const void*>(span.End() - 2), out.data()) == MOUSE_ERROR_INVALID_ARG, "AddDevice: guard param");
+    Require(ThrowsRuntime([&] { sceMouseVirtualDeviceAddDevice(param.data(), out.data()); }), "AddDevice: valid reaches the HID driver");
+    Require(ThrowsRuntime([] { sceMouseVirtualDeviceDeleteDevice(1); }), "DeleteDevice: valid reaches the HID driver");
+    Require(sceMouseVirtualDeviceGetCursor(1, nullptr) == MOUSE_ERROR_INVALID_ARG, "GetCursor: null cursor");
+    Require(ThrowsRuntime([&] { sceMouseVirtualDeviceGetCursor(1, out.data()); }), "GetCursor: valid reaches the HID driver");
+
+    Require(sceMouseDisconnectAll() == MOUSE_OK, "DisconnectAll: initialized");
+    std::int32_t deviceId = Stale;
+    Require(sceMouseDebugGetDeviceId(MOUSE_HANDLE, &deviceId) == MOUSE_OK && deviceId == -1, "DisconnectAll: disconnected");
+    MouseInputEvent reconnect{};
+    reconnect.connectionChange = true;
+    reconnect.connected = true;
+    MousePublishInput_nid_no_patch(reconnect);
+    deviceId = Stale;
+    Require(sceMouseDebugGetDeviceId(MOUSE_HANDLE, &deviceId) == MOUSE_OK && deviceId == MOUSE_DEVICE_ID, "DisconnectAll: reconnect");
+}
+
 }
 
 int main() {
+    Require(sceMouseDisconnectAll() == MOUSE_ERROR_NOT_INITIALIZED, "DisconnectAll: uninitialized");
+    Require(sceMouseVirtualDeviceAddDevice(nullptr, nullptr) == MOUSE_ERROR_NOT_INITIALIZED, "AddDevice: uninitialized");
+    Require(sceMouseVirtualDeviceDeleteDevice(1) == MOUSE_ERROR_NOT_INITIALIZED, "DeleteDevice: uninitialized");
+    Require(sceMouseVirtualDeviceGetCursor(1, nullptr) == MOUSE_ERROR_NOT_INITIALIZED, "GetCursor: uninitialized");
     Require(sceMouseInit() == MOUSE_OK, "Init");
     const GuardSpan span;
     CheckOpenAndConfigBounds(span);
     CheckCursorAndDeviceIdBounds(span);
     CheckReadStateAndScalePositionBounds(span);
+    CheckDriverExports(span);
     Require(sceMouseClose(MOUSE_HANDLE) == MOUSE_OK, "Close");
     std::puts("Mouse bounds tests passed");
     return 0;

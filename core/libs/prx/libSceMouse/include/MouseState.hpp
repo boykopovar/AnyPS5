@@ -37,6 +37,10 @@ int SetAbsoluteVirtualScreenSize(std::int32_t handle, std::int32_t size);
 int SetAbsoluteHighPrecisionMode(std::int32_t handle, std::int32_t mode);
 int ReadAbsolutePosition(std::int32_t handle, MouseAbsoluteData* data, std::int32_t num);
 int DebugGetDeviceId(std::int32_t handle, std::int32_t* deviceId);
+int DisconnectAll();
+int VirtualDeviceAddDevice(const void* param, void* out);
+int VirtualDeviceDeleteDevice(std::int32_t id);
+int VirtualDeviceGetCursor(std::int32_t id, void* cursor);
 void Publish(const MouseInputEvent& event);
 }
 

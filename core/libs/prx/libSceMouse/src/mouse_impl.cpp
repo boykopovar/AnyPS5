@@ -452,6 +452,41 @@ int DebugGetDeviceId(std::int32_t handle, std::int32_t* deviceId) {
     return MOUSE_OK;
 }
 
+int DisconnectAll() {
+    std::lock_guard lock(mouseMutex);
+    if (!initialized) return MOUSE_ERROR_NOT_INITIALIZED;
+    connected = false;
+    buttons = 0;
+    absoluteHead = 0;
+    absoluteCount = 0;
+    return MOUSE_OK;
+}
+
+int VirtualDeviceAddDevice(const void* param, void* out) {
+    std::lock_guard lock(mouseMutex);
+    if (!initialized) return MOUSE_ERROR_NOT_INITIALIZED;
+    if (param == nullptr || out == nullptr) return MOUSE_ERROR_INVALID_ARG;
+    std::array<std::uint8_t, 5> local{};
+    if (!GuestCopyIn_nid_no_patch(local.data(), param, local.size())) return MOUSE_ERROR_INVALID_ARG;
+    if (local[4] != 0) return static_cast<int>(0x803B0001u);
+    NotImplemented_nid_no_patch("sceMouseVirtualDeviceAddDevice: HID driver ioctl");
+}
+
+int VirtualDeviceDeleteDevice(std::int32_t id) {
+    std::lock_guard lock(mouseMutex);
+    (void)id;
+    if (!initialized) return MOUSE_ERROR_NOT_INITIALIZED;
+    NotImplemented_nid_no_patch("sceMouseVirtualDeviceDeleteDevice: HID driver ioctl");
+}
+
+int VirtualDeviceGetCursor(std::int32_t id, void* cursor) {
+    std::lock_guard lock(mouseMutex);
+    (void)id;
+    if (!initialized) return MOUSE_ERROR_NOT_INITIALIZED;
+    if (cursor == nullptr) return MOUSE_ERROR_INVALID_ARG;
+    NotImplemented_nid_no_patch("sceMouseVirtualDeviceGetCursor: HID driver ioctl");
+}
+
 void Publish(const MouseInputEvent& event) {
     std::lock_guard lock(mouseMutex);
     if (event.connectionChange) {
