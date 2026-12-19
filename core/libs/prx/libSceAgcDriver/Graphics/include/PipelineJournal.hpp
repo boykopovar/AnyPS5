@@ -7,12 +7,15 @@
 #include "prx/libSceAgcDriver/Graphics/include/State.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/VertexInput.hpp"
 #include "Recompiler.hpp"
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <span>
+#include <string>
 #include <vector>
 
 namespace AgcDriver::Graphics {
@@ -92,7 +95,7 @@ struct JournalComputePipeline {
 };
 [[nodiscard]] std::vector<JournalComputePipeline> ReadJournalComputePipelines(const std::filesystem::path& path);
 [[nodiscard]] std::shared_ptr<const ShaderRecompiler::RecompileResult> ReadJournalComputeModule(const std::filesystem::path& path, const JournalComputePipeline& pipeline);
-void ReportPipelineJournal();
+void ReportPipelineJournal() noexcept;
 
 // Cancel stops the threads taking further entries (the pipeline each is building completes);
 // Wait joins them. A device cancels its replay before it is replaced or destroyed.
@@ -104,9 +107,18 @@ public:
     [[nodiscard]] virtual bool Done() const = 0;
 };
 
+enum class PipelineReplayOutcome { Built, Present, Building, Empty, Refused };
+
 struct PipelineJournalHooks {
-    std::function<bool(const ShaderRecompiler::RecompileResult& shader, bool pushConstants)> compute;
+    std::function<PipelineReplayOutcome(const ShaderRecompiler::RecompileResult& shader, bool pushConstants)> compute;
 };
+
+using PipelineIdText = std::array<char, 40>;
+
+[[nodiscard]] bool PipelineIdsTraced() noexcept;
+[[nodiscard]] PipelineIdText ComputePipelineId(std::uint64_t high, std::uint64_t low, bool pushConstants) noexcept;
+[[nodiscard]] PipelineIdText GraphicsPipelineId(const GraphicsPipelineRecipe& recipe) noexcept;
+void TracePipelineId(const char* site, const char* id, const char* outcome, const char* detail = "") noexcept;
 
 [[nodiscard]] std::uint64_t PipelineJournalDeviceFingerprint(const VkPhysicalDeviceProperties& properties);
 [[nodiscard]] std::shared_ptr<PipelineJournalReplay> StartPipelineJournalReplay(const Context& context, std::uint64_t deviceFingerprint, PipelineJournalHooks hooks);
