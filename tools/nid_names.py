@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
 import argparse
+import contextlib
+import errno
+import io
 import shutil
 import hashlib
 import json
@@ -579,6 +582,31 @@ def main(argv=None):
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(encoding="utf-8", errors="backslashreplace")
+    output = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(output):
+            return report(argv)
+    finally:
+        write_output(output.getvalue())
+
+
+def write_output(text):
+    try:
+        sys.stdout.write(text)
+        sys.stdout.flush()
+    except OSError as error:
+        if not (isinstance(error, BrokenPipeError) or (sys.platform == "win32" and error.errno == errno.EINVAL)):
+            raise
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        try:
+            os.dup2(devnull, sys.stdout.fileno())
+        except (AttributeError, OSError, ValueError):
+            pass
+        finally:
+            os.close(devnull)
+
+
+def report(argv):
     parser = argparse.ArgumentParser(
         description="Suggest real names for Unknown NID stubs")
     parser.add_argument("--db", default=os.environ.get("ANYPS5_NID_DB"),
@@ -616,7 +644,7 @@ def main(argv=None):
                 if re.fullmatch(r"[A-Za-z0-9+\-]{11}", nid) is None:
                     parser.error(f"invalid NID {nid!r}: expected 11 characters from A-Z, a-z, 0-9, + or -")
             rows = source_locations(nids)
-        except (OSError, UnicodeError) as error:
+        except (OSError, ValueError) as error:
             parser.error(str(error))
         if args.json:
             print(json.dumps({"locations": rows}, indent=1))

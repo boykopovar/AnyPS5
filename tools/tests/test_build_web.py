@@ -74,14 +74,21 @@ class LibraryPublicationTests(unittest.TestCase):
             license_file = source / "3rdparty/vgmstream/COPYING"
             license_file.parent.mkdir(parents=True)
             license_file.write_bytes(b"decoder license")
+            atrac9_license = source / "3rdparty/LibAtrac9/LICENSE"
+            atrac9_license.parent.mkdir(parents=True)
+            atrac9_license.write_bytes(b"ATRAC9 license")
             allocator_license = source / "3rdparty/mimalloc/LICENSE"
             allocator_license.parent.mkdir(parents=True)
             allocator_license.write_bytes(b"allocator license")
+            compression_license = source / "3rdparty/zstd/LICENSE"
+            compression_license.parent.mkdir(parents=True)
+            compression_license.write_bytes(b"compression license")
             ffmpeg_notices = root / "prebuilt FFmpeg" / "share/ffmpeg"
             ffmpeg_notices.mkdir(parents=True)
             for name in ("copyright", "SOURCE.txt"):
                 (ffmpeg_notices / name).write_bytes(name.encode())
             (build / "release-ffmpeg-notices.txt").write_text(ffmpeg_notices.as_posix() + "\n", encoding="utf-8")
+            (source / "core/libs/Winpthreads-COPYING.txt").write_bytes(b"winpthreads notice")
             runtime = root / "compiler"
             runtime.mkdir()
             for name in ("libgcc_s_seh-1.dll", "libstdc++-6.dll", "libwinpthread-1.dll"):
@@ -113,11 +120,16 @@ class LibraryPublicationTests(unittest.TestCase):
                             modules,
                         )
                         self.assertEqual(packaged.read("libs/licenses/vgmstream.txt"), b"decoder license")
+                        self.assertEqual(packaged.read("libs/licenses/libatrac9.txt"), b"ATRAC9 license")
                         self.assertEqual(packaged.read("libs/licenses/mimalloc.txt"), b"allocator license")
+                        self.assertEqual(packaged.read("libs/licenses/zstd.txt"), b"compression license")
                         for name in ("copyright", "SOURCE.txt"):
                             self.assertEqual(packaged.read("libs/licenses/ffmpeg/" + name), name.encode())
                         if platform == "windows":
                             self.assertEqual(packaged.read("libs/libstdc++-6.dll"), b"compiler runtime")
+                            self.assertEqual(packaged.read("libs/licenses/winpthreads.txt"), b"winpthreads notice")
+                        else:
+                            self.assertNotIn("libs/licenses/winpthreads.txt", packaged.namelist())
             self.publish(archives["windows"], archives["linux"])
             manifest = json.loads(self.manifest.read_text(encoding="utf-8"))
             self.assertEqual(manifest["tag"], "v1")
@@ -806,6 +818,14 @@ class WebReleaseValidationTests(unittest.TestCase):
                 patch.object(build_web.urllib.request, "urlopen", return_value="response") as urlopen:
             build_web.request("https://api.github.com/repos/x/releases")
             self.assertIsNone(urlopen.call_args[0][0].get_header("Authorization"))
+
+
+class MetadataAcceptTests(unittest.TestCase):
+    def test_valid_asset_and_release_metadata_are_returned_unchanged(self):
+        asset = {'name': 'a.zip', 'size': 5, 'browser_download_url': 'https://example.invalid/a.zip', 'digest': 'sha256:' + '0' * 64}
+        self.assertEqual(build_web.asset_metadata(asset, 10), asset)
+        release = {'tag_name': 'v1.0', 'html_url': 'https://example.invalid/r', 'assets': [asset]}
+        self.assertEqual(build_web.release_metadata(release), release)
 
 
 if __name__ == "__main__":

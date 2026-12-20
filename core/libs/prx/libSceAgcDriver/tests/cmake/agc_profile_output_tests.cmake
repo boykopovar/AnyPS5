@@ -5,8 +5,13 @@ if(BUILD_TESTING)
     configure_windows_unwind(agc_profile_output_tests)
     add_test(NAME agc_profile_output COMMAND agc_profile_output_tests)
     set_tests_properties(agc_profile_output PROPERTIES TIMEOUT 20)
+    add_test(NAME agc_profile_output_merged COMMAND ${CMAKE_COMMAND}
+            -DFIXTURE=$<TARGET_FILE:agc_profile_output_tests>
+            -DOUTPUT_ROOT=${CMAKE_CURRENT_BINARY_DIR}/profile-output-tests
+            -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/ProfileOutputMerged.cmake)
+    set_tests_properties(agc_profile_output_merged PROPERTIES TIMEOUT 25)
     if(WIN32)
-        set_tests_properties(agc_profile_output PROPERTIES ENVIRONMENT_MODIFICATION
+        set_tests_properties(agc_profile_output agc_profile_output_merged PROPERTIES ENVIRONMENT_MODIFICATION
                 "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
 endif()

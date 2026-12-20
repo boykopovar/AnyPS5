@@ -10,7 +10,17 @@
 #include <cstring>
 #include <limits>
 #include <stdexcept>
+#include <string>
+#include <vector>
 #include <initializer_list>
+#ifdef _WIN32
+#include <fcntl.h>
+#include <io.h>
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 static constexpr int INVALID_ARGUMENT = static_cast<int>(0x80550003);
 static constexpr int NP_UTIL_INVALID_ARGUMENT = static_cast<int>(0x80550601);
@@ -241,6 +251,11 @@ static void* APS5_VABI returnTicket(void* arg) {
     return reinterpret_cast<void*>(reinterpret_cast<std::uintptr_t>(arg) + 1);
 }
 
+static void* APS5_VABI returnProcessId(void* arg) {
+    *static_cast<int*>(arg) = sceNpGetProcessId();
+    return nullptr;
+}
+
 struct Wakeup {
     PthreadCond cond = nullptr;
     PthreadMutex mutex = nullptr;
@@ -331,6 +346,23 @@ static int testSync() {
     void* retval = nullptr;
     ok &= expect(scePthreadCreate(&thread, nullptr, returnTicket, reinterpret_cast<void*>(0x4140), "np-join") == 0, "the thread was not created");
     ok &= expect(sceNpJoinThread(thread, &retval) == 0 && retval == reinterpret_cast<void*>(0x4141), "the join did not return the thread result");
+
+    const int pid = sceNpGetProcessId();
+    ok &= expect(pid > 0, "sceNpGetProcessId did not return a positive process ID");
+    ok &= expect(pid == getpid_nid_postfix(), "sceNpGetProcessId did not match getpid");
+#ifdef _WIN32
+    ok &= expect(pid == static_cast<int>(GetCurrentProcessId()), "sceNpGetProcessId did not match GetCurrentProcessId");
+#else
+    ok &= expect(pid == static_cast<int>(::getpid()), "sceNpGetProcessId did not match POSIX getpid");
+#endif
+    errno = 71;
+    ok &= expect(sceNpGetProcessId() == pid, "sceNpGetProcessId was not consistent across calls");
+    ok &= expect(errno == 71, "sceNpGetProcessId altered errno");
+
+    Pthread pidThread = nullptr;
+    int threadPid = 0;
+    ok &= expect(scePthreadCreate(&pidThread, nullptr, returnProcessId, &threadPid, "np-pid") == 0, "the process ID thread was not created");
+    ok &= expect(sceNpJoinThread(pidThread, nullptr) == 0 && threadPid == pid, "sceNpGetProcessId on a worker thread did not match the process ID");
     return ok ? 0 : 1;
 }
 
@@ -377,6 +409,43 @@ static int testClock() {
     return ok ? 0 : 1;
 }
 
+class UnreadablePageEdge {
+public:
+    UnreadablePageEdge() {
+#ifdef _WIN32
+        SYSTEM_INFO info{};
+        GetSystemInfo(&info);
+        page = info.dwPageSize;
+        base = static_cast<char*>(VirtualAlloc(nullptr, page * 2, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        DWORD previous{};
+        if (base != nullptr && VirtualProtect(base + page, page, PAGE_NOACCESS, &previous) == 0) base = nullptr;
+#else
+        page = static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
+        void* mapped = mmap(nullptr, page * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        base = mapped == MAP_FAILED ? nullptr : static_cast<char*>(mapped);
+        if (base != nullptr && mprotect(base + page, page, PROT_NONE) != 0) base = nullptr;
+#endif
+    }
+
+    ~UnreadablePageEdge() {
+#ifdef _WIN32
+        if (base != nullptr) VirtualFree(base, 0, MEM_RELEASE);
+#else
+        if (base != nullptr) munmap(base, page * 2);
+#endif
+    }
+
+    UnreadablePageEdge(const UnreadablePageEdge&) = delete;
+    UnreadablePageEdge& operator=(const UnreadablePageEdge&) = delete;
+
+    char* End() const { return base + page; }
+    bool Ready() const { return base != nullptr; }
+
+private:
+    char* base = nullptr;
+    std::size_t page = 0;
+};
+
 int testUtf8() {
     bool ok = expect(_sceNpMsgPackStrUtilIsValidUtf8String("hello"), "plain ASCII was not valid");
     ok &= expect(_sceNpMsgPackStrUtilIsValidUtf8String(""), "an empty string was not valid");
@@ -406,6 +475,22 @@ int testUtf8() {
     ok &= expect(_sceNpMsgPackStrUtilIsValidUtf8StringWithSize(sized, 3), "a sized sequence was not valid");
     ok &= expect(!_sceNpMsgPackStrUtilIsValidUtf8StringWithSize(sized, 2), "a truncated sized sequence was accepted");
     ok &= expect(_sceNpMsgPackStrUtilIsValidUtf8StringWithSize(sized, 0), "a zero size was not valid");
+    const auto* unreadable = reinterpret_cast<const char*>(std::uintptr_t{0x10});
+    ok &= expect(!_sceNpMsgPackStrUtilIsValidUtf8String(nullptr), "a null string was valid");
+    ok &= expect(!_sceNpMsgPackStrUtilIsValidUtf8String(unreadable), "an unreadable string was valid");
+    ok &= expect(!_sceNpMsgPackStrUtilIsValidUtf8StringWithSize(unreadable, 4), "an unreadable sized string was valid");
+    ok &= expect(!_sceNpMsgPackStrUtilIsValidUtf8StringWithSize(nullptr, 4), "a null sized string was valid");
+    ok &= expect(_sceNpMsgPackStrUtilIsValidUtf8StringWithSize(nullptr, 0), "a null empty sized string was not valid");
+    UnreadablePageEdge edge;
+    ok &= expect(edge.Ready(), "the unreadable page edge was not set up");
+    if (edge.Ready()) {
+        std::memcpy(edge.End() - 3, "ab\0", 3);
+        ok &= expect(_sceNpMsgPackStrUtilIsValidUtf8String(edge.End() - 3), "a text ending in the last readable bytes was not valid");
+        std::memcpy(edge.End() - 3, "abc", 3);
+        ok &= expect(!_sceNpMsgPackStrUtilIsValidUtf8String(edge.End() - 3), "a text running into an unreadable page was valid");
+        ok &= expect(_sceNpMsgPackStrUtilIsValidUtf8StringWithSize(edge.End() - 3, 3), "a sized text ending at the page edge was not valid");
+        ok &= expect(!_sceNpMsgPackStrUtilIsValidUtf8StringWithSize(edge.End() - 3, 4), "a sized text running into an unreadable page was valid");
+    }
 
     ok &= expect(sceNpUtilNumChars(nullptr) == NP_UTIL_INVALID_ARGUMENT, "a null string was counted");
     ok &= expect(sceNpUtilNumChars("") == 0, "an empty string did not count zero");
@@ -458,6 +543,70 @@ static void APS5_VABI recordRelease(void* pointer, void* context) {
     std::free(pointer);
 }
 
+static bool captureHeapShowStat(const NpHeap* heap, std::string& output) {
+    output.clear();
+    std::fflush(stdout);
+    int fds[2] = {-1, -1};
+#ifdef _WIN32
+    if (::_pipe(fds, 4096, _O_BINARY) != 0) return false;
+    const int stdoutFd = ::_fileno(stdout);
+    const int saved = ::_dup(stdoutFd);
+    if (saved < 0 || ::_dup2(fds[1], stdoutFd) != 0) {
+        if (saved >= 0) ::_close(saved);
+        ::_close(fds[0]);
+        ::_close(fds[1]);
+        return false;
+    }
+    ::_close(fds[1]);
+#else
+    if (::pipe(fds) != 0) return false;
+    const int stdoutFd = ::fileno(stdout);
+    const int saved = ::dup(stdoutFd);
+    if (saved < 0 || ::dup2(fds[1], stdoutFd) < 0) {
+        if (saved >= 0) ::close(saved);
+        ::close(fds[0]);
+        ::close(fds[1]);
+        return false;
+    }
+    ::close(fds[1]);
+#endif
+    sceNpHeapShowStat(heap);
+    std::fflush(stdout);
+#ifdef _WIN32
+    ::_dup2(saved, stdoutFd);
+    ::_close(saved);
+#else
+    ::dup2(saved, stdoutFd);
+    ::close(saved);
+#endif
+    char buffer[256];
+    for (;;) {
+#ifdef _WIN32
+        const int count = ::_read(fds[0], buffer, sizeof(buffer));
+#else
+        const ssize_t count = ::read(fds[0], buffer, sizeof(buffer));
+#endif
+        if (count <= 0) break;
+        output.append(buffer, static_cast<std::size_t>(count));
+    }
+#ifdef _WIN32
+    ::_close(fds[0]);
+#else
+    ::close(fds[0]);
+#endif
+    return true;
+}
+
+static std::string formatExpectedHeapStat(const NpHeapStat& stat) {
+    char expected[256];
+    std::snprintf(expected, sizeof(expected),
+        "[NpCommon] heap: system %llu bytes, peak in use %llu bytes, in use %llu bytes\n",
+        static_cast<unsigned long long>(stat.maxSystemSize),
+        static_cast<unsigned long long>(stat.maxInuseSize),
+        static_cast<unsigned long long>(stat.currentInuseSize));
+    return expected;
+}
+
 static int testAlloc() {
     NpHeap emptyHeap {};
     bool ok = expect(_sceNpHeapMalloc(&emptyHeap, 8) == nullptr, "an unset heap allocated memory");
@@ -468,6 +617,16 @@ static int testAlloc() {
     _sceNpHeapFree(&emptyHeap, &untracked);
     _sceNpHeapFree(&emptyHeap, nullptr);
 
+    std::string statOutput;
+    ok &= expect(captureHeapShowStat(nullptr, statOutput)
+        && statOutput == "[NpCommon] heap statistics unavailable\n", "a null heap showed statistics");
+    errno = 71;
+    ok &= expect(captureHeapShowStat(reinterpret_cast<const NpHeap*>(0x10), statOutput)
+        && statOutput == "[NpCommon] heap statistics unavailable\n", "an unmapped heap showed statistics");
+    ok &= expect(errno == 71, "sceNpHeapShowStat altered errno on unmapped heap");
+    ok &= expect(captureHeapShowStat(&emptyHeap, statOutput)
+        && statOutput == "[NpCommon] heap statistics unavailable\n", "an unset heap showed statistics");
+
     alignas(16) std::array<char, 65536> arena {};
     NpHeap heap {};
     ok &= expect(sceNpHeapInit(&heap, arena.data(), arena.size(), "test") == 0, "the test heap did not initialise");
@@ -477,15 +636,35 @@ static int testAlloc() {
         "the test heap allocated outside its arena");
     void* grown = _sceNpHeapRealloc(&heap, block, 256);
     ok &= expect(grown != nullptr, "the test heap did not reallocate");
+    NpHeapStat activeStat {};
+    ok &= expect(sceNpHeapGetStat(&heap, &activeStat) == 0 && activeStat.maxSystemSize > 0
+        && activeStat.maxInuseSize >= 256 && activeStat.currentInuseSize >= 256,
+        "the active heap did not report valid statistics");
+    ok &= expect(captureHeapShowStat(&heap, statOutput)
+        && statOutput == formatExpectedHeapStat(activeStat),
+        "sceNpHeapShowStat output did not match active heap statistics");
     char* copy = _sceNpHeapStrdup(&heap, "heap text");
     ok &= expect(copy != nullptr && std::strcmp(copy, "heap text") == 0, "the heap did not duplicate a string");
     char* truncated = _sceNpHeapStrndup(&heap, "abcdef", 3);
     ok &= expect(truncated != nullptr && std::strcmp(truncated, "abc") == 0, "the heap did not truncate a string");
+    const auto* unreadable = reinterpret_cast<const char*>(std::uintptr_t{0x10});
+    ok &= expect(_sceNpHeapStrdup(&heap, unreadable) == nullptr, "the heap duplicated an unreadable string");
+    ok &= expect(_sceNpHeapStrndup(&heap, unreadable, 4) == nullptr, "the heap truncated an unreadable string");
     _sceNpHeapFree(&heap, grown);
     _sceNpHeapFree(&heap, copy);
     _sceNpHeapFree(&heap, truncated);
+    NpHeapStat freedStat {};
+    ok &= expect(sceNpHeapGetStat(&heap, &freedStat) == 0
+        && freedStat.currentInuseSize < activeStat.currentInuseSize
+        && freedStat.maxInuseSize >= activeStat.maxInuseSize,
+        "the freed heap did not update in-use statistics");
+    ok &= expect(captureHeapShowStat(&heap, statOutput)
+        && statOutput == formatExpectedHeapStat(freedStat),
+        "sceNpHeapShowStat output did not match freed heap statistics");
     sceNpHeapDestroy(&heap);
     ok &= expect(heap.mspace == nullptr, "the destroyed heap kept an mspace");
+    ok &= expect(captureHeapShowStat(&heap, statOutput)
+        && statOutput == "[NpCommon] heap statistics unavailable\n", "a destroyed heap showed statistics");
 
     NpHeap badHeap {};
     ok &= expect(sceNpHeapInit(&badHeap, nullptr, 4096, "bad") == HEAP_CREATE, "a heap initialised without an arena");
@@ -507,6 +686,11 @@ static int testAlloc() {
     record.fail = true;
     ok &= expect(_sceNpAllocatorStrndup(&allocator, "abcdef", 4) == nullptr, "the allocator copied a failed strndup");
     record.fail = false;
+    const int allocationsBefore = record.allocations;
+    ok &= expect(_sceNpAllocatorStrdup(&allocator, unreadable) == nullptr && record.allocations == allocationsBefore,
+        "the allocator duplicated an unreadable string");
+    ok &= expect(_sceNpAllocatorStrndup(&allocator, unreadable, 4) == nullptr && record.allocations == allocationsBefore,
+        "the allocator truncated an unreadable string");
     _sceNpAllocatorFree(&allocator, resized);
     ok &= expect(record.releases == 1 && record.lastPointer == resized && record.lastContext == &record,
         "the allocator did not forward a free");
@@ -529,6 +713,172 @@ static int testJws() {
     return ok ? 0 : 1;
 }
 
+struct JsonRecord {
+    std::int32_t event;
+    std::uint32_t depth;
+    std::string key;
+    std::uint32_t valueType;
+    std::string value;
+};
+
+struct JsonCapture {
+    std::vector<JsonRecord> records;
+};
+
+static int APS5_VABI recordJsonEvent(void*, std::int32_t event, std::uint32_t depth, std::int32_t,
+    const char* key, const void* value, std::int32_t, void* user) {
+    auto* capture = static_cast<JsonCapture*>(user);
+    JsonRecord entry{event, depth, key != nullptr ? key : "", 0, ""};
+    if (event == 6 && value != nullptr) {
+        std::memcpy(&entry.valueType, value, sizeof(entry.valueType));
+        if (entry.valueType == 4 || entry.valueType == 3) {
+            entry.value = static_cast<const char*>(value) + sizeof(entry.valueType);
+        }
+    }
+    capture->records.push_back(entry);
+    return 0;
+}
+
+static int APS5_VABI recordJsonExEvent(void*, std::int32_t event, std::uint32_t depth, std::int32_t,
+    const char* key, const void* value, std::int32_t, std::uint32_t, void* user) {
+    auto* capture = static_cast<JsonCapture*>(user);
+    JsonRecord entry{event, depth, key != nullptr ? key : "", 0, ""};
+    if (event == 6 && value != nullptr) {
+        struct ExValue {
+            std::uint32_t type;
+            const char* text;
+            std::uint32_t last;
+        };
+        const auto* ex = static_cast<const ExValue*>(value);
+        entry.valueType = ex->type;
+        if (ex->text != nullptr) entry.value = ex->text;
+    }
+    capture->records.push_back(entry);
+    return 0;
+}
+
+static bool runSplitJson(const NpJsonRuleSet* rules, std::initializer_list<const char*> chunks, JsonCapture& capture) {
+    capture.records.clear();
+    alignas(8) std::array<std::uint8_t, 0x760> context{};
+    if (sceNpJsonParseInit(context.data(), rules, recordJsonEvent, &capture) != 0) return false;
+    for (const char* chunk : chunks) {
+        if (sceNpJsonParse(context.data(), chunk, static_cast<int>(std::strlen(chunk))) != 0) return false;
+    }
+    return true;
+}
+
+static bool runSplitJsonEx(const NpJsonRuleSet* rules, std::initializer_list<const char*> chunks, JsonCapture& capture) {
+    capture.records.clear();
+    alignas(8) std::array<std::uint8_t, 0x110> context{};
+    char keyBuf[128]{};
+    char valueBuf[128]{};
+    if (sceNpJsonParseExInit(context.data(), rules, keyBuf, sizeof(keyBuf), valueBuf, sizeof(valueBuf),
+            recordJsonExEvent, &capture) != 0) {
+        return false;
+    }
+    for (const char* chunk : chunks) {
+        if (sceNpJsonParseEx(context.data(), chunk, static_cast<int>(std::strlen(chunk))) != 0) return false;
+    }
+    return true;
+}
+
+static bool hasJsonValue(const JsonCapture& capture, const char* key, const char* value) {
+    for (const auto& record : capture.records) {
+        if (record.event == 6 && record.key == key && record.valueType == 4 && record.value == value) return true;
+    }
+    return false;
+}
+
+static bool hasJsonKey(const JsonCapture& capture, const char* key) {
+    for (const auto& record : capture.records) {
+        if (record.event == 5 && record.key == key) return true;
+    }
+    return false;
+}
+
+static bool hasJsonEvent(const JsonCapture& capture, std::int32_t event) {
+    for (const auto& record : capture.records) {
+        if (record.event == event) return true;
+    }
+    return false;
+}
+
+static int testJson() {
+    static constexpr NpJsonRule ROOT_RULE[] = {{1, nullptr, 1}, {0, nullptr, 0}};
+    static constexpr NpJsonRule AB_RULES[] = {{1, "a", 0}, {1, "b", 0}, {0, nullptr, 0}};
+    static constexpr NpJsonRule KEEP_RULES[] = {{1, "keep", 0}, {0, nullptr, 0}};
+    static constexpr NpJsonRule KEY_ESCAPE_RULES[] = {{1, "k\\u12", 0}, {0, nullptr, 0}};
+    static constexpr const NpJsonRule* AB_LEVELS[] = {ROOT_RULE, AB_RULES};
+    static constexpr const NpJsonRule* KEEP_LEVELS[] = {ROOT_RULE, KEEP_RULES};
+    static constexpr const NpJsonRule* KEY_ESCAPE_LEVELS[] = {ROOT_RULE, KEY_ESCAPE_RULES};
+    const NpJsonRuleSet abRuleSet{AB_LEVELS, 2};
+    const NpJsonRuleSet keepRuleSet{KEEP_LEVELS, 2};
+    const NpJsonRuleSet keyEscapeRuleSet{KEY_ESCAPE_LEVELS, 2};
+
+    JsonCapture capture;
+    bool ok = expect(runSplitJson(&abRuleSet, {"{\"a\":\"\\u12", "3\",\"b\":\"ok\"}"}, capture),
+        "split 3-digit malformed escape did not parse");
+    ok &= expect(hasJsonValue(capture, "a", "\\u123") && hasJsonValue(capture, "b", "ok")
+        && hasJsonEvent(capture, 2), "split 3-digit malformed escape corrupted following members");
+
+    ok &= expect(runSplitJsonEx(nullptr, {"{\"a\":\"\\u12", "3\",\"b\":\"ok\"}"}, capture),
+        "split 3-digit malformed escape did not parse in Ex");
+    ok &= expect(hasJsonValue(capture, "a", "\\u123") && hasJsonValue(capture, "b", "ok")
+        && hasJsonEvent(capture, 2), "split 3-digit malformed escape corrupted following members in Ex");
+
+    ok &= expect(runSplitJson(&abRuleSet, {"{\"a\":\"\\u1", "2\",\"b\":\"ok\"}"}, capture),
+        "split 2-digit malformed escape did not parse");
+    ok &= expect(hasJsonValue(capture, "a", "\\u12") && hasJsonValue(capture, "b", "ok")
+        && hasJsonEvent(capture, 2), "split 2-digit malformed escape corrupted following members");
+
+    ok &= expect(runSplitJsonEx(nullptr, {"{\"a\":\"\\u1", "2\",\"b\":\"ok\"}"}, capture),
+        "split 2-digit malformed escape did not parse in Ex");
+    ok &= expect(hasJsonValue(capture, "a", "\\u12") && hasJsonValue(capture, "b", "ok")
+        && hasJsonEvent(capture, 2), "split 2-digit malformed escape corrupted following members in Ex");
+
+    ok &= expect(runSplitJson(&keepRuleSet, {"{\"skip\":\"\\u12", "3\",\"keep\":\"yes\"}"}, capture),
+        "split malformed escape in skipped string did not parse");
+    ok &= expect(!hasJsonKey(capture, "skip") && hasJsonValue(capture, "keep", "yes")
+        && hasJsonEvent(capture, 2), "split malformed escape in skipped string consumed following member");
+
+    ok &= expect(runSplitJsonEx(&keepRuleSet, {"{\"skip\":\"\\u12", "3\",\"keep\":\"yes\"}"}, capture),
+        "split malformed escape in skipped string did not parse in Ex");
+    ok &= expect(!hasJsonKey(capture, "skip") && hasJsonValue(capture, "keep", "yes")
+        && hasJsonEvent(capture, 2), "split malformed escape in skipped string consumed following member in Ex");
+
+    ok &= expect(runSplitJson(&keyEscapeRuleSet, {"{\"k\\u1", "2\":\"val\"}"}, capture),
+        "split malformed escape in key did not parse");
+    ok &= expect(hasJsonKey(capture, "k\\u12") && hasJsonValue(capture, "k\\u12", "val")
+        && hasJsonEvent(capture, 2), "split malformed escape in key corrupted key or value");
+
+    ok &= expect(runSplitJsonEx(nullptr, {"{\"k\\u1", "2\":\"val\"}"}, capture),
+        "split malformed escape in key did not parse in Ex");
+    ok &= expect(hasJsonKey(capture, "k\\u12") && hasJsonValue(capture, "k\\u12", "val")
+        && hasJsonEvent(capture, 2), "split malformed escape in key corrupted key or value in Ex");
+
+    ok &= expect(runSplitJson(&abRuleSet, {"{\"a\":\"\\", "\"\\\"\"}"} , capture),
+        "valid split escaped quote pair did not parse");
+    ok &= expect(hasJsonValue(capture, "a", "\"\"") && hasJsonEvent(capture, 2),
+        "valid split escaped quote pair decoded wrongly");
+
+    ok &= expect(runSplitJsonEx(nullptr, {"{\"a\":\"\\", "\"\\\"\"}"} , capture),
+        "valid split escaped quote pair did not parse in Ex");
+    ok &= expect(hasJsonValue(capture, "a", "\"\"") && hasJsonEvent(capture, 2),
+        "valid split escaped quote pair decoded wrongly in Ex");
+
+    ok &= expect(runSplitJson(&abRuleSet, {"{\"a\":\"\\u00", "41\"}"}, capture),
+        "valid split unicode escape did not parse");
+    ok &= expect(hasJsonValue(capture, "a", "A") && hasJsonEvent(capture, 2),
+        "valid split unicode escape decoded wrongly");
+
+    ok &= expect(runSplitJsonEx(nullptr, {"{\"a\":\"\\u00", "41\"}"}, capture),
+        "valid split unicode escape did not parse in Ex");
+    ok &= expect(hasJsonValue(capture, "a", "A") && hasJsonEvent(capture, 2),
+        "valid split unicode escape decoded wrongly in Ex");
+
+    return ok ? 0 : 1;
+}
+
 static int testXml() {
     bool ok = expect(sceNpXmlParseInit(nullptr, nullptr, nullptr, nullptr) == NP_UTIL_INVALID_ARGUMENT,
         "a null context was initialised");
@@ -542,6 +892,7 @@ static int testXml() {
     ok &= expect(cleared, "the parser state was not cleared");
     ok &= expect(*reinterpret_cast<void**>(context.data() + 0x250) == &arg3, "the third argument was not stored at offset 0x250");
     ok &= expect(*reinterpret_cast<void**>(context.data() + 0x258) == &arg4, "the fourth argument was not stored at offset 0x258");
+    ok &= testJson() == 0;
     return ok ? 0 : 1;
 }
 

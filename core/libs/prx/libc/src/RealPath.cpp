@@ -10,6 +10,7 @@
 #include <cerrno>
 #include <cstddef>
 #include <cstring>
+#include <exception>
 #include <filesystem>
 #include <new>
 #include <string>
@@ -19,11 +20,13 @@
 namespace {
 constexpr std::size_t PathMax = 1024;
 constexpr std::string_view Separators = "/\\";
+constexpr int OperationNotPermitted = 1;
 constexpr int NoEntry = 2;
 constexpr int InputOutput = 5;
 constexpr int NoMemory = 12;
 constexpr int PermissionDenied = 13;
 constexpr int NotDirectory = 20;
+constexpr int IsDirectory = 21;
 constexpr int InvalidArgument = 22;
 constexpr int TooManyLinks = 62;
 constexpr int NameTooLong = 63;
@@ -31,8 +34,12 @@ constexpr unsigned MaxSymbolicLinks = 32;
 
 int StatusError(const std::error_code& error) {
     if (error == std::errc::no_such_file_or_directory) return NoEntry;
+    if (error == std::errc::illegal_byte_sequence) return NoEntry;
     if (error == std::errc::not_a_directory) return NotDirectory;
+    if (error == std::errc::is_a_directory) return IsDirectory;
     if (error == std::errc::permission_denied) return PermissionDenied;
+    if (error == std::errc::operation_not_permitted) return OperationNotPermitted;
+    if (error == std::errc::invalid_argument) return InvalidArgument;
     if (error == std::errc::filename_too_long) return NameTooLong;
     if (error == std::errc::too_many_symbolic_link_levels) return TooManyLinks;
     if (error == std::errc::not_enough_memory) return NoMemory;
@@ -45,7 +52,10 @@ void LeaveTrouble(char* resolved, const std::string& trouble) {
     char buffer[PathMax];
     std::memcpy(buffer, trouble.data(), length);
     buffer[length] = '\0';
-    GuestCopyOut_nid_no_patch(resolved, buffer, length + 1);
+    try {
+        GuestCopyOut_nid_no_patch(resolved, buffer, length + 1);
+    } catch (const std::exception&) {
+    }
 }
 
 void DropLastComponent(std::string& result) {
@@ -123,8 +133,9 @@ bool ResolveGuest(const char* path, std::string& result, int& error) {
     } else {
         char current[PathMax];
         if (getcwd_nid_postfix(current, sizeof(current)) == nullptr) {
+            const int failure = errno;
             result = ".";
-            error = errno;
+            error = failure;
             return false;
         }
         result = current;
@@ -222,19 +233,25 @@ extern "C" char* APS5_VABI realpath_nid_postfix(const char* path, char* resolved
         errno = InvalidArgument;
         return nullptr;
     }
-    std::string copy;
-    if (const int error = CopyGuestString_nid_no_patch(path, 4096, copy)) {
-        errno = error;
-        return nullptr;
-    }
-    if (copy.empty()) {
-        errno = NoEntry;
-        return nullptr;
-    }
-    std::string result;
-    int error = 0;
     try {
-        if (!ResolveGuest(copy.c_str(), result, error)) {
+        std::string copy;
+        if (const int error = CopyGuestString_nid_no_patch(path, 4096, copy)) {
+            errno = error;
+            return nullptr;
+        }
+        if (copy.empty()) {
+            errno = NoEntry;
+            return nullptr;
+        }
+        std::string result;
+        int error = 0;
+        bool found = false;
+        try {
+            found = ResolveGuest(copy.c_str(), result, error);
+        } catch (const std::filesystem::filesystem_error& failure) {
+            error = StatusError(failure.code());
+        }
+        if (!found) {
             LeaveTrouble(resolved, result);
             errno = error;
             return nullptr;
@@ -255,10 +272,6 @@ extern "C" char* APS5_VABI realpath_nid_postfix(const char* path, char* resolved
         return resolved;
     } catch (const std::bad_alloc&) {
         errno = NoMemory;
-        return nullptr;
-    } catch (const std::filesystem::filesystem_error& failure) {
-        LeaveTrouble(resolved, result);
-        errno = StatusError(failure.code());
         return nullptr;
     }
 }

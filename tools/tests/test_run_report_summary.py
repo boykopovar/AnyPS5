@@ -176,6 +176,23 @@ class RunReportSummaryTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, f"run\\.{flag}"):
                     render(report)
 
+    def test_rejects_another_report_format_or_version(self):
+        for change in ({"format": "other"}, {"version": 2}, {"version": True}):
+            with self.subTest(change=change):
+                report = self.report("stop-none.json")
+                report.update(change)
+                with self.assertRaisesRegex(ValueError, "expected an AnyPS5 run report, version 1"):
+                    render(report)
+
+    def test_rejects_a_diagnostic_list_holding_a_non_object(self):
+        for section, key in (("missing", "functions"), ("shaders", "unsupported")):
+            for value in ("text", [1], {"function": 1}):
+                with self.subTest(section=section, key=key, value=value):
+                    report = self.report("stop-none.json")
+                    report[section][key] = value
+                    with self.assertRaisesRegex(ValueError, f"report field '{section}\\.{key}' must be an array of objects"):
+                        render(report)
+
     def test_cli_rejects_non_boolean_run_lifecycle_flags(self):
         with tempfile.TemporaryDirectory() as directory:
             for flag in ("recovered", "incomplete"):
@@ -248,6 +265,81 @@ class RunReportSummaryTests(unittest.TestCase):
             )
         self.assertEqual(result.returncode, 0, result.stderr.decode("ascii", errors="backslashreplace"))
         self.assertIn(f"Game: {title} (PPSA12345)", result.stdout.decode("utf-8").splitlines())
+
+    def test_summary_includes_build_stop_source_and_frame_times(self):
+        report = self.report("stop-missing-function.json")
+        report["anyps5"] = {"release": "v0.2.0", "commit": "0123456789abcdef0123456789abcdef01234567", "modified": False}
+        report["stop"]["source"] = "core/libs/prx/libSceNpTrophy/Export.cpp:42"
+        report["run"]["frameMs"] = {"p50": 16.5, "p90": 18.25, "p99": 24}
+        report["run"]["longestFrameMs"] = 41.2
+        summary = render(report)
+        self.assertIn("Build: v0.2.0, commit 0123456789ab, clean", summary)
+        self.assertIn("Frame times: p50 16.50 ms, p90 18.25 ms, p99 24.00 ms; longest 41.20 ms", summary)
+        self.assertIn("Stop: missing-function (runtime-stop) at core/libs/prx/libSceNpTrophy/Export.cpp:42:", summary)
+
+    def test_summary_handles_older_report_without_optional_fields(self):
+        report = self.report("stop-none.json")
+        report.pop("anyps5", None)
+        report["run"].pop("frameMs", None)
+        report["run"].pop("longestFrameMs", None)
+        report["stop"].pop("source", None)
+        summary = render(report)
+        self.assertNotIn("Build:", summary)
+        self.assertNotIn("Frame times:", summary)
+        self.assertIn("Stop: none (guest-exit):", summary)
+
+    def test_cli_recipe_displays_sorted_settings_and_checks_run_id(self):
+        report = self.report("stop-missing-function.json")
+        matching_recipe = {
+            "format": "anyps5-recipe",
+            "version": 1,
+            "run": {"id": report["run"]["id"]},
+            "environment": {"ANYPS5_PRESENT_MODE": "immediate", "ANYPS5_GPU": "Radeon"},
+            "configFiles": ["anyps5-input.ini"],
+            "input": {"replay": "anyps5-pad.txt", "keyboardIgnored": True},
+        }
+        mismatched_recipe = dict(matching_recipe, run={"id": "ffffffffffffffffffffffffffffffff"})
+        with tempfile.TemporaryDirectory() as directory:
+            report_path = Path(directory) / "anyps5-report.json"
+            recipe_path = Path(directory) / "anyps5-recipe.json"
+            mismatch_path = Path(directory) / "mismatch-recipe.json"
+            bad_path = Path(directory) / "bad-recipe.json"
+            report_path.write_text(json.dumps(report), encoding="utf-8")
+            recipe_path.write_text(json.dumps(matching_recipe), encoding="utf-8")
+            mismatch_path.write_text(json.dumps(mismatched_recipe), encoding="utf-8")
+            bad_path.write_text('{"format":"anyps5-recipe","version":1,"version":1}', encoding="utf-8")
+
+            matched = subprocess.run(
+                [sys.executable, str(ROOT / "tools/run_report_summary.py"), "--recipe", str(recipe_path), str(report_path)],
+                capture_output=True, text=True, encoding="utf-8", timeout=15,
+            )
+            self.assertEqual(matched.returncode, 0, matched.stderr)
+            self.assertIn("Recipe settings:\n  - ANYPS5_GPU=Radeon\n  - ANYPS5_PRESENT_MODE=immediate", matched.stdout)
+            self.assertIn("  - config files: anyps5-input.ini", matched.stdout)
+            self.assertIn("  - input: replay=anyps5-pad.txt, keyboardIgnored=true", matched.stdout)
+            self.assertNotIn("recipe run ID does not match", matched.stdout)
+
+            mismatched = subprocess.run(
+                [sys.executable, str(ROOT / "tools/run_report_summary.py"), "--recipe", str(mismatch_path), str(report_path)],
+                capture_output=True, text=True, encoding="utf-8", timeout=15,
+            )
+            self.assertEqual(mismatched.returncode, 0, mismatched.stderr)
+            self.assertIn("Warning: recipe run ID does not match report run ID", mismatched.stdout)
+            self.assertIn("Stop: missing-function", mismatched.stdout)
+
+            invalid = subprocess.run(
+                [sys.executable, str(ROOT / "tools/run_report_summary.py"), "--recipe", str(bad_path), str(report_path)],
+                capture_output=True, text=True, encoding="utf-8", timeout=15,
+            )
+            self.assertEqual(invalid.returncode, 2)
+            self.assertEqual(invalid.stdout, "")
+
+            conflict = subprocess.run(
+                [sys.executable, str(ROOT / "tools/run_report_summary.py"), "--triage", "--recipe", str(recipe_path), str(report_path)],
+                capture_output=True, text=True, encoding="utf-8", timeout=15,
+            )
+            self.assertEqual(conflict.returncode, 2)
+            self.assertIn("--recipe cannot be combined with --triage", conflict.stderr)
 
     def test_unnamed_instruction_with_opcode_zero_shows_its_number(self):
         report = self.report("stop-none.json")
@@ -535,6 +627,54 @@ class RunReportTriageTests(unittest.TestCase):
                     self.assertIn("report 2", result.stderr)
                     self.assertIn(diagnostic, result.stderr)
                     self.assertNotIn(str(directory), result.stderr)
+
+    def test_multiple_reports_without_triage_are_a_usage_error(self):
+        report = self.fixtures / "stop-none.json"
+        result = subprocess.run(
+            [sys.executable, str(ROOT / "tools/run_report_summary.py"), str(report), str(report)],
+            capture_output=True, text=True, encoding="utf-8", timeout=15,
+        )
+        self.assertEqual(result.returncode, 2)
+        self.assertEqual(result.stdout, "")
+        self.assertIn("error: multiple report paths require --triage", result.stderr)
+
+    def test_triage_rejects_reports_that_contradict_their_coverage(self):
+        valid = self.fixtures / "stop-none.json"
+        with tempfile.TemporaryDirectory() as directory:
+            stage = self.write_report(directory, "stage.json", coverage={"milestones": False})
+            functions = self.write_report(directory, "functions.json", coverage={"missing": False})
+            for other, diagnostic in (
+                (stage, "report 2: report contains a recorded stage with coverage.milestones off"),
+                (functions, "report 2: report contains missing function data with coverage.missing off"),
+            ):
+                with self.subTest(input=other.name):
+                    result = self.triage(valid, other)
+                    self.assertEqual(result.returncode, 2)
+                    self.assertEqual(result.stdout, "")
+                    self.assertIn(diagnostic, result.stderr)
+
+    def test_triage_requires_missing_functions_and_a_valid_build_record(self):
+        valid = self.fixtures / "stop-none.json"
+        base = json.loads((self.fixtures / "stop-missing-function.json").read_text(encoding="utf-8"))
+        without_functions = json.loads(json.dumps(base))
+        del without_functions["missing"]["functions"]
+        build_not_object = json.loads(json.dumps(base))
+        build_not_object["anyps5"] = "v1.0"
+        modified_not_boolean = json.loads(json.dumps(base))
+        modified_not_boolean["anyps5"]["modified"] = "yes"
+        with tempfile.TemporaryDirectory() as directory:
+            for name, report, diagnostic in (
+                ("functions.json", without_functions, "report 2: report field 'missing.functions' is required"),
+                ("build.json", build_not_object, "report 2: report field 'anyps5' must be an object"),
+                ("modified.json", modified_not_boolean, "report 2: invalid report field 'anyps5.modified'"),
+            ):
+                with self.subTest(input=name):
+                    path = Path(directory) / name
+                    path.write_text(json.dumps(report), encoding="utf-8")
+                    result = self.triage(valid, path)
+                    self.assertEqual(result.returncode, 2)
+                    self.assertEqual(result.stdout, "")
+                    self.assertIn(diagnostic, result.stderr)
 
 
 if __name__ == "__main__":

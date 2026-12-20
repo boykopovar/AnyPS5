@@ -12,6 +12,7 @@
 #include <optional>
 #include <span>
 #include <stdexcept>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -19,6 +20,7 @@
 #include "SceTypes.hpp"
 #include "prx/libc/include/General.hpp"
 #include "png.h"
+#include "zlib.h"
 
 static_assert(sizeof(PngDecCreateParam) == 0xC);
 static_assert(sizeof(PngDecParseParam) == 0x10);
@@ -150,16 +152,6 @@ constexpr std::uint32_t IHDR_SIZE = 13;
 constexpr std::uint32_t MAX_CHUNK_LENGTH = 0x7FFFFFFF;
 constexpr std::uint32_t MAX_PALETTE_SIZE = MAX_PALETTE_ENTRIES * 3;
 constexpr std::uint8_t ANCILLARY_BIT = 0x20;
-constexpr std::array<std::uint32_t, 256> CRC_TABLE = [] {
-    std::array<std::uint32_t, 256> table{};
-    for (std::uint32_t index = 0; index < table.size(); ++index) {
-        std::uint32_t value = index;
-        for (int bit = 0; bit < 8; ++bit) value = (value >> 1) ^ ((value & 1) != 0 ? 0xEDB88320u : 0u);
-        table[index] = value;
-    }
-    return table;
-}();
-
 constexpr std::size_t INPUT_BLOCK_SIZE = 0x400;
 constexpr std::size_t PARSE_BLOCK_SIZE = 16;
 
@@ -168,21 +160,30 @@ std::uint32_t readBigEndian32(const std::uint8_t* bytes) {
         | static_cast<std::uint32_t>(bytes[2]) << 8 | static_cast<std::uint32_t>(bytes[3]);
 }
 
+void appendBigEndian32(std::vector<std::uint8_t>& output, std::uint32_t value) {
+    const std::array<std::uint8_t, 4> bytes = {
+        static_cast<std::uint8_t>(value >> 24),
+        static_cast<std::uint8_t>(value >> 16),
+        static_cast<std::uint8_t>(value >> 8),
+        static_cast<std::uint8_t>(value),
+    };
+    output.insert(output.end(), bytes.begin(), bytes.end());
+}
+
 std::uint32_t chunkCrc(const std::uint8_t* type, std::span<const std::uint8_t> data) {
-    std::uint32_t crc = 0xFFFFFFFFu;
-    for (std::size_t i = 0; i < 4; ++i) crc = (crc >> 8) ^ CRC_TABLE[(crc ^ type[i]) & 0xFF];
-    for (const std::uint8_t byte : data) crc = (crc >> 8) ^ CRC_TABLE[(crc ^ byte) & 0xFF];
-    return ~crc;
+    uLong crc = crc32_z(0u, type, 4);
+    if (!data.empty()) crc = crc32_z(crc, data.data(), data.size());
+    return static_cast<std::uint32_t>(crc);
 }
 
 void appendChunk(std::vector<std::uint8_t>& output, const char* type, std::span<const std::uint8_t> data, std::optional<std::uint32_t> knownCrc = std::nullopt) {
     const auto size = static_cast<std::uint32_t>(data.size());
     const auto* typeBytes = reinterpret_cast<const std::uint8_t*>(type);
-    const std::uint32_t crc = knownCrc.value_or(chunkCrc(typeBytes, data));
-    for (int shift = 24; shift >= 0; shift -= 8) output.push_back(static_cast<std::uint8_t>(size >> shift));
+    const std::uint32_t crc = knownCrc ? *knownCrc : chunkCrc(typeBytes, data);
+    appendBigEndian32(output, size);
     output.insert(output.end(), typeBytes, typeBytes + 4);
     output.insert(output.end(), data.begin(), data.end());
-    for (int shift = 24; shift >= 0; shift -= 8) output.push_back(static_cast<std::uint8_t>(crc >> shift));
+    appendBigEndian32(output, crc);
 }
 
 struct Chunk {
@@ -202,22 +203,37 @@ struct Chunk {
     }
 };
 
-std::optional<Chunk> readChunk(std::span<const std::uint8_t> png, std::size_t offset) {
-    if (png.size() - offset < CHUNK_HEADER_SIZE) return std::nullopt;
+enum class ChunkStatus {
+    Incomplete,
+    Invalid,
+    Valid,
+};
+
+struct ChunkRead {
+    ChunkStatus status = ChunkStatus::Incomplete;
+    Chunk chunk{};
+};
+
+ChunkRead readChunk(std::span<const std::uint8_t> png, std::size_t offset) {
+    if (offset > png.size() || png.size() - offset < CHUNK_HEADER_SIZE) {
+        return {ChunkStatus::Incomplete, {}};
+    }
     Chunk chunk{&png[offset + 4], readBigEndian32(&png[offset]), false, {}, false};
     for (std::size_t i = 0; i < 4; ++i) {
         const std::uint8_t letter = chunk.type[i] & static_cast<std::uint8_t>(~ANCILLARY_BIT);
-        if (letter < 'A' || letter > 'Z') return std::nullopt;
+        if (letter < 'A' || letter > 'Z') return {ChunkStatus::Invalid, {}};
     }
-    if (chunk.length > MAX_CHUNK_LENGTH) return std::nullopt;
+    if (chunk.length > MAX_CHUNK_LENGTH) return {ChunkStatus::Invalid, {}};
     const std::size_t available = png.size() - offset - CHUNK_HEADER_SIZE;
     if (chunk.length <= available) chunk.data = png.subspan(offset + CHUNK_HEADER_SIZE, chunk.length);
     if (static_cast<std::uint64_t>(chunk.length) + CHUNK_CRC_SIZE <= available) {
         chunk.complete = true;
-        chunk.crc = chunkCrc(chunk.type, chunk.data);
-        chunk.crcValid = readBigEndian32(&png[offset + CHUNK_HEADER_SIZE + chunk.length]) == chunk.crc;
+        if (chunk.critical() || chunk.is("tRNS")) {
+            chunk.crc = chunkCrc(chunk.type, chunk.data);
+            chunk.crcValid = readBigEndian32(&png[offset + CHUNK_HEADER_SIZE + chunk.length]) == chunk.crc;
+        }
     }
-    return chunk;
+    return {ChunkStatus::Valid, chunk};
 }
 
 struct ChunkScan {
@@ -244,11 +260,12 @@ std::int32_t scanImageChunks(std::span<const std::uint8_t> png, std::size_t offs
     bool inImageData = true;
     std::int32_t result = 0;
     while (true) {
-        const std::optional<Chunk> chunk = readChunk(png, offset);
-        if (!chunk) {
+        const ChunkRead read = readChunk(png, offset);
+        if (read.status != ChunkStatus::Valid) {
             result = SCE_PNG_DEC_ERROR_DECODE_ERROR;
             break;
         }
+        const Chunk* chunk = &read.chunk;
         if (chunk->is("IDAT")) {
             if (!inImageData) {
                 result = SCE_PNG_DEC_ERROR_DECODE_ERROR;
@@ -299,11 +316,12 @@ ChunkScan scanChunks(std::span<const std::uint8_t> png, bool padPalette = true) 
     std::vector<std::uint8_t> transparency;
     std::size_t offset = SIGNATURE.size();
     while (true) {
-        const std::optional<Chunk> chunk = readChunk(png, offset);
-        if (!chunk) {
+        const ChunkRead read = readChunk(png, offset);
+        if (read.status == ChunkStatus::Incomplete || read.status == ChunkStatus::Invalid) {
             scan.headerResult = SCE_PNG_DEC_ERROR_DECODE_ERROR;
             return scan;
         }
+        const Chunk* chunk = &read.chunk;
         if (!colorType) {
             if (chunk->is("IDAT") || chunk->is("PLTE") || chunk->is("tRNS")) {
                 scan.headerResult = SCE_PNG_DEC_ERROR_INVALID_DATA;
@@ -348,6 +366,7 @@ ChunkScan scanChunks(std::span<const std::uint8_t> png, bool padPalette = true) 
                 scan.headerResult = SCE_PNG_DEC_ERROR_INVALID_DATA;
                 return scan;
             }
+            scan.png.reserve(png.size() + MAX_PALETTE_SIZE);
             colorType = chunk->data[9];
             bitDepth = chunk->data[8];
             appendChunk(scan.png, "IHDR", chunk->data, chunk->crc);
@@ -377,68 +396,14 @@ ChunkScan scanChunks(std::span<const std::uint8_t> png, bool padPalette = true) 
     return scan;
 }
 
-struct PartialImage {
-    const Decoder::Png::Header& header;
-    const PngDecDecodeParam& param;
-    std::size_t pitch;
-    std::int32_t result = SCE_PNG_DEC_ERROR_DECODE_ERROR;
-};
-
-void beginPartialImage(png_structp reader, png_infop info) {
-    const auto& image = *static_cast<const PartialImage*>(png_get_progressive_ptr(reader));
-    png_set_expand(reader);
-    png_set_strip_16(reader);
-    png_set_gray_to_rgb(reader);
-    if (!image.header.hasTransparency && !(png_get_color_type(reader, info) & PNG_COLOR_MASK_ALPHA)) {
-        const auto alpha = hasAlpha(image.header) ? 0xFF : image.param.alpha_value;
-        png_set_add_alpha(reader, alpha, PNG_FILLER_AFTER);
-    }
-    if (image.param.pixel_format == PIXEL_FORMAT_B8G8R8A8) png_set_bgr(reader);
-    png_read_update_info(reader, info);
-    if (png_get_rowbytes(reader, info) != static_cast<std::size_t>(image.header.width) * BYTES_PER_PIXEL) {
-        png_error(reader, "Unexpected PNG output row size");
-    }
-}
-
-void copyPartialRow(png_structp reader, png_bytep row, png_uint_32 rowNumber, int) {
-    auto& image = *static_cast<PartialImage*>(png_get_progressive_ptr(reader));
-    if (rowNumber >= image.header.height) png_error(reader, "Unexpected PNG output row");
-    auto* output = static_cast<std::uint8_t*>(image.param.image_mem_addr) + rowNumber * image.pitch;
-    if (!CopyOutPreservingErrno(output, row, static_cast<std::size_t>(image.header.width) * BYTES_PER_PIXEL)) {
-        image.result = SCE_PNG_DEC_ERROR_INVALID_ADDR;
-        png_error(reader, "Unwritable PNG output row");
-    }
-}
-
-void ignorePngWarning(png_structp, png_const_charp) {}
-
-void abortPartialImage(png_structp reader, png_const_charp) {
-    png_longjmp(reader, 1);
-}
-
-void readPartialRows(png_structp reader, png_infop info, const ChunkScan& scan, PartialImage& image) {
-    if (setjmp(png_jmpbuf(reader)) != 0) return;
-    png_set_user_limits(reader, image.header.width, image.header.height);
-    png_set_progressive_read_fn(reader, &image, beginPartialImage, copyPartialRow, nullptr);
-    png_process_data(reader, info, const_cast<png_bytep>(scan.png.data()), scan.png.size() - CHUNK_HEADER_SIZE - CHUNK_CRC_SIZE);
-    if (!scan.shortIdat.empty()) {
-        png_process_data(reader, info, const_cast<png_bytep>(scan.shortIdat.data()), scan.shortIdat.size());
-    }
-}
-
-std::int32_t decodePartialImage(const ChunkScan& scan, const Decoder::Png::Header& header,
-                                const PngDecDecodeParam& param, std::size_t pitch) {
-    if (header.interlaced) return SCE_PNG_DEC_ERROR_DECODE_ERROR;
-    png_structp reader = png_create_read_struct(PNG_LIBPNG_VER_STRING, nullptr, abortPartialImage, ignorePngWarning);
-    if (!reader) return SCE_PNG_DEC_ERROR_DECODE_ERROR;
-    png_infop info = png_create_info_struct(reader);
-    PartialImage image{header, param, pitch};
-    if (info) readPartialRows(reader, info, scan, image);
-    png_destroy_read_struct(&reader, &info, nullptr);
-    return image.result;
-}
-
 struct InputStream {
+    struct HeaderState {
+        bool signatureChecked = false;
+        std::optional<std::uint8_t> colorType;
+        bool paletteSeen = false;
+        std::size_t offset = 0;
+    };
+
     PngDecInputCallback input = nullptr;
     void* argument = nullptr;
     std::vector<std::uint8_t> data;
@@ -446,6 +411,7 @@ struct InputStream {
     std::uint32_t chunkSize = 0;
     std::int32_t status = 0;
     std::atomic<bool> busy = false;
+    HeaderState header;
 };
 
 std::mutex streamMutex;
@@ -525,24 +491,48 @@ void pullImage(InputStream& stream) {
     }
 }
 
-bool headerAvailable(const std::vector<std::uint8_t>& data) {
-    constexpr std::size_t firstChunk = SIGNATURE.size();
-    constexpr std::size_t chunkOverhead = 12;
-    constexpr std::size_t ihdrSize = 13;
-    if (data.size() < firstChunk) return false;
-    if (!std::equal(SIGNATURE.begin(), SIGNATURE.end(), data.begin())) return true;
-    if (data.size() < firstChunk + chunkOverhead + ihdrSize) return false;
-    if (readBigEndian32(&data[firstChunk]) != ihdrSize || std::memcmp(&data[firstChunk + 4], "IHDR", 4) != 0) return true;
-    std::size_t offset = firstChunk + chunkOverhead + ihdrSize;
-    while (data.size() - offset >= chunkOverhead) {
-        const std::uint32_t length = readBigEndian32(&data[offset]);
-        const std::uint8_t* type = &data[offset + 4];
-        if (std::memcmp(type, "IDAT", 4) == 0 || std::memcmp(type, "IEND", 4) == 0) return true;
-        if (length > data.size() - offset - chunkOverhead) return false;
-        if (std::memcmp(type, "tRNS", 4) == 0) return true;
-        offset += chunkOverhead + length;
+bool headerAvailable(InputStream& stream) {
+    const std::vector<std::uint8_t>& data = stream.data;
+    InputStream::HeaderState& state = stream.header;
+    if (!state.signatureChecked) {
+        if (data.size() < SIGNATURE.size()) return false;
+        if (!std::equal(SIGNATURE.begin(), SIGNATURE.end(), data.begin())) return true;
+        state.signatureChecked = true;
+        state.offset = SIGNATURE.size();
     }
-    return false;
+    while (true) {
+        const ChunkRead read = readChunk(data, state.offset);
+        if (read.status == ChunkStatus::Incomplete) return false;
+        if (read.status == ChunkStatus::Invalid) return true;
+        const Chunk& chunk = read.chunk;
+        if (!state.colorType) {
+            if (chunk.is("IDAT") || chunk.is("PLTE") || chunk.is("tRNS") || chunk.is("IEND")) return true;
+            if (chunk.critical() && !chunk.is("IHDR")) return true;
+        }
+        if (chunk.is("IHDR")) {
+            if (state.colorType || chunk.length != IHDR_SIZE) return true;
+            if (!chunk.complete) return false;
+            if (!chunk.crcValid) return true;
+            std::vector<std::uint8_t> ihdr(SIGNATURE.begin(), SIGNATURE.end());
+            appendChunk(ihdr, "IHDR", chunk.data, chunk.crc);
+            if (!Decoder::Png::ParseHeader(ihdr)) return true;
+            state.colorType = chunk.data[9];
+            state.offset += CHUNK_HEADER_SIZE + chunk.length + CHUNK_CRC_SIZE;
+            continue;
+        }
+        if (chunk.is("IDAT")) return true;
+        if (chunk.is("IEND") || (chunk.critical() && !chunk.is("PLTE"))) return true;
+        if (chunk.is("PLTE")) {
+            const bool validLength = chunk.length % 3 == 0 && chunk.length <= MAX_PALETTE_SIZE;
+            if (state.paletteSeen || (*state.colorType == static_cast<std::uint8_t>(Decoder::Png::ColorType::Palette) && !validLength)) {
+                return true;
+            }
+        }
+        if (!chunk.complete) return false;
+        if (chunk.critical() && !chunk.crcValid) return true;
+        if (chunk.is("PLTE")) state.paletteSeen = true;
+        state.offset += CHUNK_HEADER_SIZE + chunk.length + CHUNK_CRC_SIZE;
+    }
 }
 
 void readPngMemory(png_structp reader, png_bytep output, png_size_t size) {
@@ -552,11 +542,64 @@ void readPngMemory(png_structp reader, png_bytep output, png_size_t size) {
     remaining = remaining.subspan(size);
 }
 
+void abortPngRead(png_structp reader, png_const_charp) {
+    png_longjmp(reader, 1);
+}
+
+void checkImageDataWarning(png_structp reader, png_const_charp message) {
+    const std::string_view warning{message};
+    if (warning.starts_with("IDAT: ") && warning != "IDAT: Extra compressed data" && warning != "IDAT: Too much image data") {
+        png_error(reader, message);
+    }
+}
+
+std::int32_t decodeImageRows(ChunkScan& scan, const Decoder::Png::Header& header, const PngDecDecodeParam& param, std::size_t pitch) {
+    if (!scan.shortIdat.empty()) {
+        scan.png.resize(scan.png.size() - CHUNK_HEADER_SIZE - CHUNK_CRC_SIZE);
+        appendChunk(scan.png, "IDAT", scan.shortIdat.subspan(CHUNK_HEADER_SIZE));
+        appendChunk(scan.png, "IEND", {});
+    }
+    std::span<const std::uint8_t> data = scan.png;
+    std::vector<std::uint8_t> row(static_cast<std::size_t>(header.width) * BYTES_PER_PIXEL);
+    png_structp reader = png_create_read_struct(PNG_LIBPNG_VER_STRING, nullptr, abortPngRead, checkImageDataWarning);
+    if (!reader) return SCE_PNG_DEC_ERROR_DECODE_ERROR;
+    png_infop info = png_create_info_struct(reader);
+    if (!info) {
+        png_destroy_read_struct(&reader, nullptr, nullptr);
+        return SCE_PNG_DEC_ERROR_DECODE_ERROR;
+    }
+    if (setjmp(png_jmpbuf(reader))) {
+        png_destroy_read_struct(&reader, &info, nullptr);
+        return SCE_PNG_DEC_ERROR_DECODE_ERROR;
+    }
+    png_set_user_limits(reader, header.width, header.height);
+    png_set_read_fn(reader, &data, readPngMemory);
+    png_read_info(reader, info);
+    png_set_expand(reader);
+    png_set_strip_16(reader);
+    png_set_gray_to_rgb(reader);
+    if (!header.hasTransparency && !(png_get_color_type(reader, info) & PNG_COLOR_MASK_ALPHA)) {
+        png_set_add_alpha(reader, hasAlpha(header) ? 0xFF : param.alpha_value, PNG_FILLER_AFTER);
+    }
+    if (param.pixel_format == PIXEL_FORMAT_B8G8R8A8) png_set_bgr(reader);
+    png_read_update_info(reader, info);
+    if (png_get_rowbytes(reader, info) != row.size()) png_error(reader, "Unexpected PNG output row size");
+    auto* output = static_cast<std::uint8_t*>(param.image_mem_addr);
+    for (std::size_t y = 0; y < header.height; ++y) {
+        png_read_row(reader, row.data(), nullptr);
+        if (!CopyOutPreservingErrno(output + y * pitch, row.data(), row.size())) {
+            png_destroy_read_struct(&reader, &info, nullptr);
+            return SCE_PNG_DEC_ERROR_INVALID_ADDR;
+        }
+    }
+    png_destroy_read_struct(&reader, &info, nullptr);
+    return scan.imageResult;
+}
+
 int readIndexedImage(std::span<const std::uint8_t> png, const Decoder::Png::Header& header,
                      std::uint8_t* indices, std::uint8_t* palette) {
-    const auto fail = [](png_structp reader, png_const_charp) { png_longjmp(reader, 1); };
     const auto ignoreWarning = [](png_structp, png_const_charp) {};
-    png_structp reader = png_create_read_struct(PNG_LIBPNG_VER_STRING, nullptr, fail, ignoreWarning);
+    png_structp reader = png_create_read_struct(PNG_LIBPNG_VER_STRING, nullptr, abortPngRead, ignoreWarning);
     if (!reader) return 0;
     png_infop info = png_create_info_struct(reader);
     if (!info) {
@@ -605,22 +648,47 @@ int readIndexedImage(std::span<const std::uint8_t> png, const Decoder::Png::Head
 std::int32_t decodeIndexedImage(std::span<const std::uint8_t> png, const Decoder::Png::Header& header,
                                 void* destination, std::size_t pitch) {
     std::array<std::uint8_t, OUTPUT_PALETTE_SIZE> palette{};
-    std::vector<std::uint8_t> indices(static_cast<std::size_t>(header.width) * header.height);
-    const int entries = readIndexedImage(png, header, indices.data(), palette.data());
+    const auto indices = std::make_unique_for_overwrite<std::uint8_t[]>(static_cast<std::size_t>(header.width) * header.height);
+    const int entries = readIndexedImage(png, header, indices.get(), palette.data());
     if (entries == 0) return SCE_PNG_DEC_ERROR_DECODE_ERROR;
     auto* output = static_cast<std::uint8_t*>(destination);
     if (!CopyOutPreservingErrno(output, palette.data(), entries * BYTES_PER_PIXEL)) return SCE_PNG_DEC_ERROR_INVALID_ADDR;
     for (std::size_t y = 0; y < header.height; ++y) {
-        if (!CopyOutPreservingErrno(output + palette.size() + y * pitch, indices.data() + y * header.width, header.width)) {
+        if (!CopyOutPreservingErrno(output + palette.size() + y * pitch, indices.get() + y * header.width, header.width)) {
             return SCE_PNG_DEC_ERROR_INVALID_ADDR;
         }
     }
     return 0;
 }
 
+template<bool SwapRedBlue, bool FillAlpha>
+std::int32_t copyConvertedDecodedRows(const Decoder::Png::Image& image, std::uint8_t* output, std::size_t rowSize,
+                                      std::size_t pitch, std::uint8_t alpha) {
+    const auto rowBuffer = std::make_unique_for_overwrite<std::uint8_t[]>(rowSize);
+    for (std::uint32_t y = 0; y < image.height; ++y) {
+        const std::uint8_t* source = image.pixels.data() + y * rowSize;
+        std::uint8_t* destination = rowBuffer.get();
+        for (std::uint32_t x = 0; x < image.width; ++x) {
+            const std::size_t offset = static_cast<std::size_t>(x) * BYTES_PER_PIXEL;
+            if constexpr (SwapRedBlue) {
+                destination[offset + 0] = source[offset + 2];
+                destination[offset + 1] = source[offset + 1];
+                destination[offset + 2] = source[offset + 0];
+            } else {
+                destination[offset + 0] = source[offset + 0];
+                destination[offset + 1] = source[offset + 1];
+                destination[offset + 2] = source[offset + 2];
+            }
+            destination[offset + 3] = FillAlpha ? alpha : source[offset + 3];
+        }
+        if (!CopyOutPreservingErrno(output + y * pitch, rowBuffer.get(), rowSize)) return SCE_PNG_DEC_ERROR_INVALID_ADDR;
+    }
+    return 0;
+}
+
 std::int32_t decodePngBytes(const Context& context, const PngDecDecodeParam& param, std::span<const std::uint8_t> pngBytes, PngDecImageInfo* imageInfo) {
     const bool indexed = param.pixel_format == PIXEL_FORMAT_CLUT;
-    const ChunkScan scan = scanChunks(pngBytes, !indexed);
+    ChunkScan scan = scanChunks(pngBytes, !indexed);
     if (scan.headerResult != 0) return scan.headerResult;
     const std::span<const std::uint8_t> png = scan.png;
     const std::optional<Decoder::Png::Header> header = Decoder::Png::ParseHeader(png);
@@ -655,25 +723,38 @@ std::int32_t decodePngBytes(const Context& context, const PngDecDecodeParam& par
         return scan.imageResult != 0 ? scan.imageResult : dimensions;
     }
 
+    if (!header->interlaced) {
+        const auto result = decodeImageRows(scan, *header, param, static_cast<std::size_t>(pitch));
+        return result != 0 ? result : dimensions;
+    }
     const std::optional<Decoder::Png::Image> image = Decoder::Png::Decode(png);
-    if (!image) return decodePartialImage(scan, *header, param, static_cast<std::size_t>(pitch));
+    if (!image) return SCE_PNG_DEC_ERROR_DECODE_ERROR;
     if (image->width != header->width || image->height != header->height) return SCE_PNG_DEC_ERROR_DECODE_ERROR;
 
     const bool swapRedBlue = param.pixel_format == PIXEL_FORMAT_B8G8R8A8;
     const bool fillAlpha = !hasAlpha(*header);
     const auto alpha = static_cast<std::uint8_t>(param.alpha_value);
     auto* output = static_cast<std::uint8_t*>(param.image_mem_addr);
-    std::vector<std::uint8_t> rowBuffer(rowSize);
-    for (std::uint32_t y = 0; y < image->height; ++y) {
-        const std::uint8_t* in = image->pixels.data() + y * rowSize;
-        std::memcpy(rowBuffer.data(), in, rowSize);
-        for (std::uint32_t x = 0; x < image->width; ++x) {
-            std::uint8_t* pixel = rowBuffer.data() + x * BYTES_PER_PIXEL;
-            if (swapRedBlue) std::swap(pixel[0], pixel[2]);
-            if (fillAlpha) pixel[3] = alpha;
+    const auto rowStride = static_cast<std::size_t>(rowSize);
+    const auto pitchStride = static_cast<std::size_t>(pitch);
+    if (!swapRedBlue && !fillAlpha) {
+        for (std::uint32_t y = 0; y < image->height; ++y) {
+            if (!CopyOutPreservingErrno(output + y * pitchStride, image->pixels.data() + y * rowStride, rowStride)) {
+                return SCE_PNG_DEC_ERROR_INVALID_ADDR;
+            }
         }
-        std::uint8_t* out = output + y * pitch;
-        if (!CopyOutPreservingErrno(out, rowBuffer.data(), rowSize)) return SCE_PNG_DEC_ERROR_INVALID_ADDR;
+    } else if (swapRedBlue && fillAlpha) {
+        if (const auto copyResult = copyConvertedDecodedRows<true, true>(*image, output, rowStride, pitchStride, alpha); copyResult != 0) {
+            return copyResult;
+        }
+    } else if (swapRedBlue) {
+        if (const auto copyResult = copyConvertedDecodedRows<true, false>(*image, output, rowStride, pitchStride, alpha); copyResult != 0) {
+            return copyResult;
+        }
+    } else {
+        if (const auto copyResult = copyConvertedDecodedRows<false, true>(*image, output, rowStride, pitchStride, alpha); copyResult != 0) {
+            return copyResult;
+        }
     }
 
     if (scan.imageResult != 0) return scan.imageResult;
@@ -703,6 +784,7 @@ int32_t APS5_VABI scePngDecCreate(const PngDecCreateParam* param, void* memoryAd
         return SCE_PNG_DEC_ERROR_INVALID_ADDR;
     }
     auto* context = reinterpret_cast<Context*>(aligned);
+    forgetStream(context);
     if (!CopyOutPreservingErrno(handle, &context, sizeof(context))) {
         Context cleared{};
         CopyOutPreservingErrno(reinterpret_cast<void*>(aligned), &cleared, sizeof(cleared));
@@ -723,9 +805,9 @@ int32_t APS5_VABI scePngDecDecode(void* handle, const PngDecDecodeParam* param, 
         && localParam.pixel_format != PIXEL_FORMAT_CLUT) return SCE_PNG_DEC_ERROR_INVALID_PARAM;
     if (localParam.alpha_value > 0xFF) return SCE_PNG_DEC_ERROR_INVALID_PARAM;
 
-    std::vector<std::uint8_t> pngBytes(localParam.png_mem_size);
-    if (!CopyInPreservingErrno(pngBytes.data(), localParam.png_mem_addr, pngBytes.size())) return SCE_PNG_DEC_ERROR_INVALID_ADDR;
-    return decodePngBytes(localContext, localParam, pngBytes, imageInfo);
+    const auto pngBytes = std::make_unique_for_overwrite<std::uint8_t[]>(localParam.png_mem_size);
+    if (!CopyInPreservingErrno(pngBytes.get(), localParam.png_mem_addr, localParam.png_mem_size)) return SCE_PNG_DEC_ERROR_INVALID_ADDR;
+    return decodePngBytes(localContext, localParam, std::span<const std::uint8_t>(pngBytes.get(), localParam.png_mem_size), imageInfo);
 }
 
 int32_t APS5_VABI scePngDecDelete(void* handle) {
@@ -783,9 +865,11 @@ int32_t APS5_VABI scePngDecDecodeWithInputControl(void* handle, const PngDecInpu
             streams[context] = stream;
         }
         const StreamUse use(stream);
-        while (!headerAvailable((*use).data) && (*use).status == 0) pull(*use, PARSE_BLOCK_SIZE);
+        while (!headerAvailable(*use) && (*use).status == 0) pull(*use, PARSE_BLOCK_SIZE);
         if ((*use).status < 0) return (*use).status;
-        const std::optional<Decoder::Png::Header> header = Decoder::Png::ParseHeader((*use).data);
+        const ChunkScan scan = scanChunks((*use).data);
+        if (scan.headerResult != 0) return SCE_PNG_DEC_ERROR_INVALID_DATA;
+        const std::optional<Decoder::Png::Header> header = Decoder::Png::ParseHeader(scan.png);
         if (!header) return SCE_PNG_DEC_ERROR_INVALID_DATA;
         PngDecImageInfo localInfo{};
         fillImageInfo(*header, &localInfo);
