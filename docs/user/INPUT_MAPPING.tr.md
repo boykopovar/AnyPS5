@@ -209,7 +209,7 @@ Burada Z ilk basışta R2'ye basar, ikincide bırakır ve Q (varsayılan olarak 
 
 ## Oyun başına profiller
 
-`anyps5-input.ini` yanında (ya da `ANYPS5_INPUT_CONFIG`'in adlandırdığı dosyanın yanında) `anyps5-input.<TITLEID>.ini` adlı bir dosya, çalışan oyunun o kimliği olduğunda, ondan sonra okunur; örneğin `anyps5-input.PPSA00001.ini`. Profil aynı biçime sahiptir ve yalnızca listelediği eylemleri, ayarları ve SDL kumanda düğmelerini geçersiz kılar. Diğer oyunlar onu okumaz. Bir oyun kimliği harf, rakam, `_` ve `-` içerebilir. Bir profildeki geçersiz satır, profilin dosyasını ve satır numarasını bildirir.
+`anyps5-input.ini` yanında (ya da `ANYPS5_INPUT_CONFIG`'in adlandırdığı dosyanın yanında) `anyps5-input.<TITLEID>.ini` adlı bir dosya, çalışan oyunun o kimliği olduğunda, ondan sonra okunur; örneğin `anyps5-input.<TITLEID>.ini`. Profil aynı biçime sahiptir ve yalnızca listelediği eylemleri, ayarları ve SDL kumanda düğmelerini geçersiz kılar. Diğer oyunlar onu okumaz. Bir oyun kimliği harf, rakam, `_` ve `-` içerebilir. Bir profildeki geçersiz satır, profilin dosyasını ve satır numarasını bildirir.
 
 Bu profil, tek bir oyun için fare hassasiyetini düşürür ve Cross eylemini V tuşuna atar.
 
@@ -248,7 +248,7 @@ Geçersiz bir satır, video çıkışı başladığında oyunu, dosyayı ve sat�
 
 `ToggleFullscreen` gibi bir emülatör eylemi için bir bağlama ekleyin, girdi türü olarak `PAD`'i seçin ve bağlama değerinde bir ya da daha fazla kumanda düğmesi seçin. İçe aktarılmış bir `PAD:` bağlamasını düğmelerini düzenlemek için aynı şekilde açın.
 
-Yapılandırma sayfasında, [oyun başına profili](#oyun-başına-profiller), örneğin `anyps5-input.PPSA00001.ini`, indirmek için oyunun tam kimliğini girin. Paylaşılan `anyps5-input.ini` dosyasını indirmek için alanı boş bırakın.
+Yapılandırma sayfasında, [oyun başına profili](#oyun-başına-profiller), örneğin `anyps5-input.<TITLEID>.ini`, indirmek için oyunun tam kimliğini girin. Paylaşılan `anyps5-input.ini` dosyasını indirmek için alanı boş bırakın.
 
 `MouseSensitivity` ya da `ToggleActions` gibi ayarları ve `SDLButton:` satırlarını elle ekleyin. Yapılandırıcı bunları içe aktarmada doğrular ve INI önizlemesinde, kopyalanan metinde ve indirilen dosyada korur. Geçersiz veya yinelenen ayarlar ve kumanda girdileri satır numaralarıyla bildirilir.
 
