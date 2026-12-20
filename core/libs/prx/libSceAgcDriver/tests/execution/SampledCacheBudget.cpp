@@ -2270,6 +2270,13 @@ void clampedSliceViewTests(Context context) {
         whole->Flush();
     }
     Require(UnmappedArrayViewSlice(array).depthOrLastArray == 0u, "an array view was not read as its first slice once no pending image held its layers");
+    auto secondSlice = slice;
+    secondSlice.baseAddress += sliceBytes;
+    const auto second = CachedStorageSurface(context, secondSlice);
+    Require(second != nullptr, "no storage image over the second slice");
+    second->MarkDirty();
+    Require(UnmappedArrayViewSlice(array).depthOrLastArray == layers - 1u, "an array view whose later slice a pending storage image holds was read as its first slice");
+    second->Flush();
     surface.Commit(sliceBytes, sliceBytes, 0x5a);
     const auto grown = CachedSampledTexture(context, words);
     Require(grown != clamped && !grown->ViewsStorageImage(), "an array view kept its one-slice view after a second slice became readable");

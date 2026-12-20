@@ -2265,10 +2265,12 @@ GuestTextureResource UnmappedArrayViewSlice(const GuestTextureResource& resource
     if (resource.dimension != TextureDimension::k2DArray && resource.dimension != TextureDimension::k1DArray) return resource;
     const auto guestBytes = SurfaceGuestBytes(resource);
     if (guestBytes < (1ull << 30u) || GuestAllocations::GuestAllocationsLookup_nid_postfix(resource.baseAddress, false) != nullptr) return resource;
-    if (DescribeSurface(resource).levelMajor || StorageTexture::FindPending(resource.baseAddress, guestBytes) != nullptr) return resource;
+    if (DescribeSurface(resource).levelMajor) return resource;
     auto slice = resource;
     slice.depthOrLastArray = slice.baseArray;
     const auto sliceEnd = resource.baseAddress + SurfaceGuestBytes(slice);
+    const std::array later{std::pair{sliceEnd, resource.baseAddress + guestBytes}};
+    if (StorageTexture::AnyPendingOverlaps(later)) return resource;
     for (const auto& [begin, end] : GuestMemory::CommittedRanges(resource.baseAddress, static_cast<std::size_t>(guestBytes))) {
         if (end > sliceEnd) return resource;
     }
