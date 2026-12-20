@@ -1,4 +1,5 @@
 #include "Runtime.hpp"
+#include "Archive.hpp"
 #include "prx/libSceFios2/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/Shutdown.hpp"
@@ -516,15 +517,22 @@ bool SyncWait(SceFiosOp op, Completion& completion) {
     return true;
 }
 
+namespace {
+
+bool OpDoneLocked(const std::shared_ptr<Op>& found, SceFiosOp op) {
+    if (IsSelfOrAncestorCallback(Global(), std::this_thread::get_id(), op)) {
+        return found->done || found->ioDone;
+    }
+    return found->done;
+}
+
+}
+
 bool OpDone(SceFiosOp op) {
     const std::lock_guard lock(Global().mutex);
     const auto found = FindOp(Global(), op);
     if (!found) return false;
-    const std::thread::id threadId = std::this_thread::get_id();
-    if (IsSelfOrAncestorCallback(Global(), threadId, op)) {
-        return found->done || found->ioDone;
-    }
-    return found->done;
+    return OpDoneLocked(found, op);
 }
 
 bool DeleteOp(SceFiosOp op) {
@@ -641,6 +649,21 @@ std::int32_t SetOpBuffer(SceFiosOp op, void* buffer) {
     if (found->queued || found->executing) return SCE_FIOS_ERROR_BUSY;
     found->buffer = buffer;
     return SCE_FIOS_OK;
+}
+
+void SetOpPriority(SceFiosOp op, std::int32_t priority) {
+    const std::lock_guard lock(Global().mutex);
+    const auto found = FindOp(Global(), op);
+    if (!found || OpDoneLocked(found, op)) return;
+    found->attr.priority = std::clamp<std::int32_t>(priority, -128, 127);
+}
+
+bool OpPriority(SceFiosOp op, std::int32_t& priority) {
+    const std::lock_guard lock(Global().mutex);
+    const auto found = FindOp(Global(), op);
+    if (!found || OpDoneLocked(found, op)) return false;
+    priority = found->attr.priority;
+    return true;
 }
 
 const SceFiosOpAttr* OpAttr(SceFiosOp op) {
@@ -849,6 +872,7 @@ void Terminate() {
         }
     }
 
+    ArchiveUnmountAll();
     CloseAllFiles();
 
     {
@@ -999,6 +1023,7 @@ void FillStat(const FileStat& native, SceFiosStat& stat) {
 } // namespace
 
 std::int32_t StatPath(const std::string& path, SceFiosStat& stat) {
+    if (ArchiveStatPath(path, stat)) return SCE_FIOS_OK;
     FileStat native{};
     if (const int result = sceKernelStat(path.c_str(), &native); result < 0) return FromKernelError(result);
     FillStat(native, stat);
