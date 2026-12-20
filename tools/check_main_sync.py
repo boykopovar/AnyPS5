@@ -10,6 +10,26 @@ import base_ref
 
 PULL_REQUEST = re.compile(r"Merge pull request #(\d+)|\(#(\d+)\)$")
 BASES = base_ref.CANDIDATES
+PATHSPEC_CHUNK = 200
+PATHSPEC_CHARS = 24000
+
+
+def command_units(command):
+    return len(subprocess.list2cmdline(command).encode("utf-16-le")) // 2
+
+
+def pathspec_chunks(paths, fixed=()):
+    base = command_units(fixed) + 1
+    chunk, size = [], base
+    for path in paths:
+        units = command_units([path]) + 1
+        if chunk and (len(chunk) >= PATHSPEC_CHUNK or size + units > PATHSPEC_CHARS):
+            yield chunk
+            chunk, size = [], base
+        chunk.append(path)
+        size += units
+    if chunk:
+        yield chunk
 
 
 def git(repo, *args, check=True):
@@ -29,8 +49,45 @@ def names(repo, *args):
     return [name for name in git(repo, *args).stdout.split("\0") if name]
 
 
+def remote_head(repo, remote):
+    sym = git(repo, "symbolic-ref", "--quiet", f"refs/remotes/{remote}/HEAD", check=False)
+    if sym.returncode == 0:
+        target = getattr(sym, "stdout", "").strip()
+        if target:
+            return target
+    return None
+
+
+def advertised_remote_head(repo, remote):
+    ls = git(repo, "ls-remote", "--symref", "--quiet", "--", remote, "HEAD", check=False)
+    if ls.returncode == 0:
+        for line in getattr(ls, "stdout", "").splitlines():
+            if line.startswith("ref: ") and line.endswith("\tHEAD"):
+                target = line[5:-5].strip()
+                if target.startswith("refs/heads/"):
+                    return f"refs/remotes/{remote}/{target.removeprefix('refs/heads/')}"
+    return None
+
+
+def default_candidates(repo):
+    ordered = []
+    for candidate in (remote_head(repo, "upstream"), BASES[0], remote_head(repo, "origin"), *BASES[1:]):
+        if candidate and candidate not in ordered:
+            ordered.append(candidate)
+    return tuple(ordered)
+
+
+def fetch_candidates(repo, remote):
+    ordered = []
+    for candidate in (advertised_remote_head(repo, remote), remote_head(repo, remote), f"refs/remotes/{remote}/main"):
+        if candidate and candidate not in ordered:
+            ordered.append(candidate)
+    return tuple(ordered)
+
+
 def resolve_base(repo, name):
-    for candidate in (name,) if name else BASES:
+    candidates = (name,) if name else default_candidates(repo)
+    for candidate in candidates:
         if git(repo, "rev-parse", "--verify", "--quiet", f"{candidate}^0", check=False).returncode == 0:
             return candidate
     raise RuntimeError(f"no base ref found ({name or ', '.join(BASES)}); fetch the upstream remote first")
@@ -58,9 +115,13 @@ def merged_pull_requests(repo, mergebase, base, paths):
     found = {}
     if not paths:
         return found
-    for line in lines(repo, "--literal-pathspecs", "-c", "core.quotepath=off", "log", "--first-parent", "--no-renames", "--format=%h %s", f"{mergebase}..{base}", "--", *paths):
+    log = ("--literal-pathspecs", "-c", "core.quotepath=off", "log", "--first-parent", "--no-renames", "--format=%h %s", f"{mergebase}..{base}", "--")
+    touched = set()
+    for chunk in pathspec_chunks(paths, ["git", "-C", str(repo), *log]):
+        touched.update(lines(repo, *log, *chunk))
+    for line in lines(repo, *log):
         match = PULL_REQUEST.search(line)
-        if match:
+        if match and line in touched:
             found[int(match.group(1) or match.group(2))] = line.split(" ", 1)[0]
     return found
 
@@ -110,7 +171,7 @@ def main(argv=None):
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(errors="backslashreplace")
     parser = argparse.ArgumentParser(description="report whether a branch is in step with the upstream main before you push or test")
-    parser.add_argument("--base", help="the main ref to compare against (default: upstream/main, then origin/main, then main)")
+    parser.add_argument("--base", help="the base ref to compare against (default: remote HEAD or upstream/main, origin/main, main)")
     parser.add_argument("--head", default="HEAD", help="the branch or commit to check (default: HEAD)")
     parser.add_argument("--repo", type=Path, default=Path("."), help="the repository to check (default: the current directory)")
     parser.add_argument("--fetch", action="store_true", help="fetch the base's remote first")
@@ -126,19 +187,30 @@ def main(argv=None):
             git(args.repo, "fetch", "--quiet", "--no-recurse-submodules", "--refmap=", "--", remote,
                 f"+refs/heads/{branch}:refs/remotes/{ref}")
 
+        fetched_base = None
         if args.fetch:
             if args.base:
                 fetch(args.base)
             else:
                 remotes = set(lines(args.repo, "remote"))
-                for candidate in BASES:
-                    if not candidate.startswith("refs/remotes/"):
-                        continue
-                    remote, _, branch = candidate.removeprefix("refs/remotes/").partition("/")
-                    if branch and remote in remotes:
-                        fetch(candidate)
-                        break
-        base = resolve_base(args.repo, args.base)
+                target_remote = "upstream" if "upstream" in remotes else ("origin" if "origin" in remotes else None)
+                if target_remote is not None:
+                    last_error = None
+                    for candidate in fetch_candidates(args.repo, target_remote):
+                        if not candidate.startswith("refs/remotes/"):
+                            continue
+                        remote, _, branch = candidate.removeprefix("refs/remotes/").partition("/")
+                        if branch and remote == target_remote:
+                            result = git(args.repo, "fetch", "--quiet", "--no-recurse-submodules", "--refmap=", "--",
+                                         remote, f"+refs/heads/{branch}:refs/remotes/{remote}/{branch}", check=False)
+                            if result.returncode == 0:
+                                fetched_base = candidate
+                                break
+                            if last_error is None:
+                                last_error = f"git fetch --quiet failed: {result.stderr.strip()}"
+                    if fetched_base is None:
+                        raise RuntimeError(last_error or f"cannot fetch default base branch from {target_remote}")
+        base = resolve_base(args.repo, args.base or fetched_base)
         data = report(args.repo, base, args.head)
     except (RuntimeError, OSError) as error:
         parser.error(str(error))

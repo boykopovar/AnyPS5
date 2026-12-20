@@ -60,7 +60,7 @@ class StubgenTests(unittest.TestCase):
         expected = stubgen.generate("libSceAmpr", nids, {})
         self.assertIn("sceAmprUnknown00", expected[0])
         self.assertIn("core/libs/prx/libSceAmpr/", expected[1])
-        for spelling in ("libSceAmpr.prx", "libSceAmpr.PRX"):
+        for spelling in ("libSceAmpr.prx", "libSceAmpr.PRX", "libSceAmpr.sprx", "libSceAmpr.SPRX"):
             with self.subTest(spelling=spelling):
                 self.assertEqual(stubgen.generate(spelling, nids, {}), expected)
 

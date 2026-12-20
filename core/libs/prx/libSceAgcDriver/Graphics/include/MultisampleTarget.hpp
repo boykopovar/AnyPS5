@@ -114,6 +114,7 @@ void PublishMultisampleTargetColor_nid_no_patch(const Context& context, const Co
 void SynchronizeMultisampleTargetRead_nid_no_patch(std::uint64_t address, std::size_t bytes);
 VkImageView MultisampleTargetView(const Context& context, const ColorTarget& target, VkImage* image = nullptr);
 VkImageView MultisampleTargetView(const Context& context, const ColorTarget& target, std::shared_ptr<void>& owner, VkImage* image = nullptr);
+bool RepeatMultisampleTargetView(const Context& context, const ColorTarget& target, const std::shared_ptr<void>& owner, VkImage image, VkImageView view);
 void PrepareMultisampleTargetForDraw_nid_no_patch(const Context& context, const ColorTarget& target);
 void KeepMultisampleTarget_nid_no_patch(const std::shared_ptr<void>& owner);
 void MaterializeMultisampleTargetClear(const Context& context, const ColorTarget& target);
@@ -128,6 +129,8 @@ bool MultisampleDccUnwatchLocksGpu(std::span<const std::pair<std::uint64_t, std:
 void SaveMultisampleDccBeforeUnwatch(std::uint64_t address, std::size_t bytes);
 void SetMultisampleDccPublishHookForTest(void (*hook)());
 void SetMultisampleDccCopyHookForTest(void (*hook)());
+void SetMultisampleDccMaterializeHookForTest(void (*hook)());
+void SetMultisampleDccRecreateHookForTest(void (*hook)());
 std::uint64_t MultisampleTargetRangeGeneration();
 std::uint64_t MultisampleClaimSerial();
 std::optional<std::vector<ShaderRecompiler::BdaAbi::Range>> ExcludeMultisampleTargetRanges(

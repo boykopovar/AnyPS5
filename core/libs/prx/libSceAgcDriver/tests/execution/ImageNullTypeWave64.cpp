@@ -11,6 +11,7 @@
 #include <iostream>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace {
@@ -29,6 +30,7 @@ alignas(256) std::array<std::uint32_t, Width> Texels{};
 alignas(256) std::array<std::uint32_t, Width> NullStored{};
 alignas(256) std::array<std::uint32_t, Width> Stored{};
 std::vector<std::string> Mismatches;
+bool CheckResinfo = true;
 
 alignas(256) constexpr std::array<std::uint32_t, 34> Code{
     0x7e500300u, 0x7e520280u, 0x7e540280u, 0x7e580d00u, 0x065858f0u, 0x105858ffu, 0x3c800000u, 0x7e5a02f0u,
@@ -102,6 +104,7 @@ void Run(AgcDriver::VulkanDevice& device, std::uint32_t waveSize, const ShaderRe
     const auto prefix = run + " TYPE " + std::to_string(type) + " FORMAT " + std::to_string(format);
     for (std::uint32_t lane = 0; lane < waveSize; ++lane) {
         for (std::uint32_t index = 0; index < Checked; ++index) {
+            if (!CheckResinfo && std::string_view(Names[index]).starts_with("image_get_resinfo")) continue;
             const auto actual = Output[lane * Results + index];
             if (actual != 0u) Mismatches.push_back(prefix + " lane " + std::to_string(lane) + " " + Names[index] + " is " + Hex(actual) + ", expected 0");
         }
@@ -120,6 +123,8 @@ int main() {
     try {
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
+        CheckResinfo = device->graphicsContext().nullDescriptors;
+        if (!CheckResinfo) std::puts("the device has no VK_EXT_robustness2 nullDescriptor: image_get_resinfo not checked");
         GuestAllocations::Mutation().Add(NullStored.data(), sizeof(NullStored), true, true, true);
         GuestAllocations::Mutation().Add(Stored.data(), sizeof(Stored), true, true, true);
         for (const auto type : {0u, 1u}) {

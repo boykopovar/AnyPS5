@@ -293,4 +293,16 @@ bool FillLinkStat(const std::filesystem::path& nativePath, FileStat* sb) {
     return true;
 }
 
+bool TryReadFileIdentity(const std::filesystem::path& nativePath, FileIdentity* identity) {
+    NativeStat st{};
+    if (DoStat(nativePath, &st) != 0) return false;
+#ifdef _WIN32
+    if (!st.hasIdentity) return false;
+    *identity = FileIdentity{st.identity.dwVolumeSerialNumber, (static_cast<std::uint64_t>(st.identity.nFileIndexHigh) << 32) | st.identity.nFileIndexLow, false};
+#else
+    *identity = FileIdentity{static_cast<std::uint64_t>(st.st_dev), static_cast<std::uint64_t>(st.st_ino), false};
+#endif
+    return true;
+}
+
 }

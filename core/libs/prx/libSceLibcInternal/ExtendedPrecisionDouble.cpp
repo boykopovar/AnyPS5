@@ -85,21 +85,21 @@ double* Setw(double* p, int n, double x) {
     short errx = 0;
     short xexp = 0;
     if (n > 0) {
-        if (n == 1 || (errx = _Dunscale_nid_postfix(&xexp, &x0)) == 0) {
+        if (n == 1 || (errx = UnscaleDouble_nid_no_patch(&xexp, &x0)) == 0) {
             p[0] = x0;
         } else if (0 < errx) {
             p[0] = x0;
             p[1] = 0.0;
         } else {
             _Dint_nid_postfix(&x0, WordBits);
-            _Dscale_nid_postfix(&x0, xexp);
+            ScaleDouble_nid_no_patch(&x0, xexp);
             p[0] = x0;
             p[1] = x - x0;
             if ((Bits & 1) != 0 && 2 < n && p[1] != 0.0) {
                 x = p[1];
-                _Dunscale_nid_postfix(&xexp, &p[1]);
+                UnscaleDouble_nid_no_patch(&xexp, &p[1]);
                 _Dint_nid_postfix(&p[1], WordBits);
-                _Dscale_nid_postfix(&p[1], xexp);
+                ScaleDouble_nid_no_patch(&p[1], xexp);
                 p[2] = x - p[1];
                 if (3 < n && p[2] != 0.0) p[3] = 0.0;
             } else if (2 < n) {
@@ -115,7 +115,7 @@ double* Addh(double* p, int n, double x0) {
     short errx = 0;
     short xexp = 0;
     if (n == 0) return p;
-    if (0 < (errx = _Dunscale_nid_postfix(&xexp, &xscaled))) {
+    if (0 < (errx = UnscaleDouble_nid_no_patch(&xexp, &xscaled))) {
         if (errx == NotANumberCode || (errx = _Dtest_nid_postfix(&p[0])) <= 0) {
             p[0] = x0;
         } else if (errx != NotANumberCode && std::signbit(x0) != std::signbit(p[0])) {
@@ -132,7 +132,7 @@ double* Addh(double* p, int n, double x0) {
         double yscaled = p[k];
         const int mybits = WordBits;
         short yexp = 0;
-        if (0 < (errx = _Dunscale_nid_postfix(&yexp, &yscaled))) break;
+        if (0 < (errx = UnscaleDouble_nid_no_patch(&yexp, &yscaled))) break;
         if (errx == 0) {
             p[k] = x0;
             if (k + 1 < n) p[k + 1] = 0.0;
@@ -161,29 +161,29 @@ double* Addh(double* p, int n, double x0) {
                 if (p[k] == 0.0) break;
             }
             x0 = p[k];
-            _Dunscale_nid_postfix(&xexp, &x0);
+            UnscaleDouble_nid_no_patch(&xexp, &x0);
             if (prevexp - mybits < xexp) {
                 _Dint_nid_postfix(&x0, static_cast<short>(xexp - (prevexp - mybits)));
-                _Dscale_nid_postfix(&x0, xexp);
+                ScaleDouble_nid_no_patch(&x0, xexp);
                 if ((p[k] -= x0) == 0.0) CopyUp(p, k, n);
                 if (--k == 0) {
                     prevexp = BigExponent;
                 } else {
                     xscaled = p[k - 1];
-                    _Dunscale_nid_postfix(&yexp, &xscaled);
+                    UnscaleDouble_nid_no_patch(&yexp, &xscaled);
                     prevexp = yexp;
                 }
             } else if (k + 1 == n) {
                 break;
             } else {
                 x0 = p[k];
-                _Dunscale_nid_postfix(&yexp, &p[k]);
+                UnscaleDouble_nid_no_patch(&yexp, &p[k]);
                 _Dint_nid_postfix(&p[k], WordBits);
-                _Dscale_nid_postfix(&p[k], yexp);
+                ScaleDouble_nid_no_patch(&p[k], yexp);
                 x0 -= p[k];
                 prevexp = yexp;
                 xscaled = x0 != 0.0 ? x0 : p[k];
-                _Dunscale_nid_postfix(&xexp, &xscaled);
+                UnscaleDouble_nid_no_patch(&xexp, &xscaled);
                 ++k;
             }
         }
@@ -220,9 +220,9 @@ double* Mulh(double* p, int n, double x0) {
         int i = 0;
         double y0 = buf[0];
         short xexp = 0;
-        _Dunscale_nid_postfix(&xexp, &y0);
+        UnscaleDouble_nid_no_patch(&xexp, &y0);
         _Dint_nid_postfix(&y0, WordBits);
-        _Dscale_nid_postfix(&y0, xexp);
+        ScaleDouble_nid_no_patch(&y0, xexp);
         Addh(p, n, y0);
         Addh(p, n, buf[0] - y0);
         while (++i < j) {

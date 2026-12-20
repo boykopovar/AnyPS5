@@ -11,6 +11,7 @@
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestWriteWatch.hpp"
+#include "prx/libc/include/Shutdown.hpp"
 #include "prx/libc/include/RunReport.hpp"
 #include "SceTypes.hpp"
 #include <algorithm>
@@ -20,6 +21,7 @@
 #include <charconv>
 #include <chrono>
 #include <condition_variable>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -91,6 +93,7 @@ struct Options {
     std::size_t submits = 0;
     bool traceSerials = false;
     bool coldPipelines = false;
+    bool gpuTime = false;
 };
 
 class Frames {
@@ -162,6 +165,69 @@ std::uint64_t headerNumber(const std::string& header, std::string_view key) {
     return std::strtoull(header.c_str() + at + quoted.size(), nullptr, 10);
 }
 
+bool recordedGpuWrites(const std::string& header) {
+    if (header.empty()) throw std::runtime_error("frame replay: missing capture header; GPU write policy is unknown");
+    std::optional<bool> recorded;
+    std::size_t depth = 0;
+    for (std::size_t at = 0; at < header.size(); ++at) {
+        const auto token = header[at];
+        if (token == '{' || token == '[') ++depth;
+        else if (token == '}' || token == ']') {
+            if (depth == 0) throw std::runtime_error("frame replay: invalid capture header nesting");
+            --depth;
+        } else if (token == '"') {
+            std::string key;
+            bool closed = false;
+            while (++at < header.size()) {
+                auto character = header[at];
+                if (character == '"') {
+                    closed = true;
+                    break;
+                }
+                if (character == '\\') {
+                    if (++at == header.size()) break;
+                    character = header[at];
+                    if (character == 'u') {
+                        if (header.size() - at <= 4) break;
+                        unsigned value = 0;
+                        const auto parsed = std::from_chars(header.data() + at + 1, header.data() + at + 5, value, 16);
+                        if (parsed.ec != std::errc{} || parsed.ptr != header.data() + at + 5) throw std::runtime_error("frame replay: invalid capture header escape");
+                        character = value < 128 ? static_cast<char>(value) : '?';
+                        at += 4;
+                    } else {
+                        const auto escape = std::string_view("\"\\/bfnrt").find(character);
+                        if (escape == std::string_view::npos) throw std::runtime_error("frame replay: invalid capture header escape");
+                        character = std::string_view("\"\\/\b\f\n\r\t")[escape];
+                    }
+                }
+                key += character;
+            }
+            if (!closed) throw std::runtime_error("frame replay: unterminated capture header string");
+            if (depth != 1 || key != "gpu_write_access") continue;
+            auto value = header.find_first_not_of(" \t\r\n", at + 1);
+            if (value == std::string::npos || header[value] != ':') continue;
+            value = header.find_first_not_of(" \t\r\n", value + 1);
+            if (value == std::string::npos || (header[value] != '0' && header[value] != '1')) throw std::runtime_error("frame replay: invalid gpu_write_access");
+            const auto end = header.find_first_not_of(" \t\r\n", value + 1);
+            if (end == std::string::npos || (header[end] != ',' && header[end] != '}') || recorded.has_value()) throw std::runtime_error("frame replay: invalid or duplicate gpu_write_access");
+            recorded = header[value] == '1';
+        }
+    }
+    if (depth != 0) throw std::runtime_error("frame replay: invalid capture header nesting");
+    return recorded.value_or(false);
+}
+
+void validateRangeOverlaps(const FrameCaptureReader& reader) {
+    std::vector<const FrameMemoryChunk*> ranges;
+    for (const auto& chunk : reader.Chunks()) {
+        if (chunk.kind == FrameMemoryKind::Range) ranges.push_back(&chunk);
+    }
+    std::sort(ranges.begin(), ranges.end(), [](const auto* left, const auto* right) { return left->address < right->address; });
+    for (std::size_t index = 1; index < ranges.size(); ++index) {
+        if (ranges[index]->address - ranges[index - 1]->address < ranges[index - 1]->bytes) throw std::runtime_error("frame replay: overlapping captured ranges");
+    }
+}
+
 void restore(const FrameCaptureReader& reader, const FrameMemoryChunk& chunk) {
     reader.Read(chunk, std::span(reinterpret_cast<std::byte*>(static_cast<std::uintptr_t>(chunk.address)), static_cast<std::size_t>(chunk.bytes)));
 }
@@ -188,6 +254,29 @@ bool committedWritable(std::uint64_t address, std::uint64_t bytes) {
     static_cast<void>(bytes);
     return false;
 #endif
+}
+
+std::vector<GuestAllocations::Range> registeredOwners(std::uint64_t address, std::uint64_t bytes) {
+    std::vector<GuestAllocations::Range> owners;
+    for (auto at = address; at < address + bytes;) {
+        const auto owner = GuestAllocations::GuestAllocationsLookup_nid_postfix(static_cast<std::uintptr_t>(at), false);
+        if (owner == nullptr || at < owner->address || at - owner->address >= owner->bytes) return {};
+        owners.push_back(*owner);
+        at = owner->address + owner->bytes;
+    }
+    return owners;
+}
+
+void grantGpuAccess(GuestAllocations::Mutation& mutation, const FrameMemoryChunk& chunk, std::span<const GuestAllocations::Range> owners, bool gpuWritable) {
+    for (const auto& owner : owners) {
+        const auto begin = std::max(chunk.address, owner.address);
+        const auto end = std::min<std::uint64_t>(chunk.address + chunk.bytes, owner.address + owner.bytes);
+        const bool readable = owner.readable || (chunk.access & FrameRangeAccess::Readable) != 0;
+        const bool writable = owner.writable || (chunk.access & FrameRangeAccess::Writable) != 0;
+        const bool canGpuWrite = owner.gpuWritable || gpuWritable;
+        if (owner.gpu && readable == owner.readable && writable == owner.writable && canGpuWrite == owner.gpuWritable) continue;
+        mutation.Protect(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(begin)), static_cast<std::size_t>(end - begin), readable, writable, true, canGpuWrite, [] {});
+    }
 }
 
 void commit(const FrameMemoryChunk& chunk) {
@@ -230,18 +319,26 @@ struct Skipped {
     }
 };
 
-void mapHostRanges(const FrameCaptureReader& reader, Skipped& skipped) {
+bool hostOnly(const FrameMemoryChunk& chunk) {
+    return chunk.kind == FrameMemoryKind::Range && chunk.rangeKind == FrameRangeKind::Host &&
+           !GuestArena::GuestArenaContains_nid_postfix(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(chunk.address)), static_cast<std::size_t>(chunk.bytes));
+}
+
+std::vector<const FrameMemoryChunk*> mapHostRanges(const FrameCaptureReader& reader, Skipped& skipped) {
     std::vector<const FrameMemoryChunk*> host;
     for (const auto& chunk : reader.Chunks()) {
-        if (chunk.kind == FrameMemoryKind::Range && chunk.rangeKind == FrameRangeKind::Host) host.push_back(&chunk);
+        if (hostOnly(chunk)) host.push_back(&chunk);
     }
+    std::sort(host.begin(), host.end(), [](const auto* left, const auto* right) { return left->address < right->address; });
+    std::vector<const FrameMemoryChunk*> mapped;
 #ifdef _WIN32
     constexpr std::uint64_t Granularity = 64u * 1024u;
+    std::sort(host.begin(), host.end(), [](const auto* left, const auto* right) { return left->address < right->address; });
     std::vector<std::pair<std::uint64_t, std::uint64_t>> envelopes;
     for (const auto* chunk : host) {
         const auto begin = chunk->address & ~(Granularity - 1);
         const auto end = (chunk->address + chunk->bytes + Granularity - 1) & ~(Granularity - 1);
-        if (!envelopes.empty() && begin <= envelopes.back().second) envelopes.back().second = std::max(envelopes.back().second, end);
+        if (!envelopes.empty() && begin < envelopes.back().second) envelopes.back().second = std::max(envelopes.back().second, end);
         else envelopes.emplace_back(begin, end);
     }
     std::vector<std::pair<std::uint64_t, std::uint64_t>> refused;
@@ -250,13 +347,15 @@ void mapHostRanges(const FrameCaptureReader& reader, Skipped& skipped) {
     }
     for (const auto* chunk : host) {
         const bool blocked = std::any_of(refused.begin(), refused.end(), [&](const auto& range) { return chunk->address < range.second && range.first < chunk->address + chunk->bytes; });
-        if (!blocked && VirtualAlloc(reinterpret_cast<void*>(static_cast<std::uintptr_t>(chunk->address)), static_cast<SIZE_T>(chunk->bytes), MEM_COMMIT, PAGE_READWRITE) != nullptr) continue;
+        if (!blocked && VirtualAlloc(reinterpret_cast<void*>(static_cast<std::uintptr_t>(chunk->address)), static_cast<SIZE_T>(chunk->bytes), MEM_COMMIT, PAGE_READWRITE) != nullptr) {
+            mapped.push_back(chunk);
+            continue;
+        }
         if ((chunk->access & FrameRangeAccess::Gpu) != 0) throw std::runtime_error("frame replay: cannot map the GPU-visible host range at " + std::to_string(chunk->address));
         skipped.Add(*chunk);
     }
 #elif defined(__linux__)
     const auto page = static_cast<std::uint64_t>(sysconf(_SC_PAGESIZE));
-    std::sort(host.begin(), host.end(), [](const auto* left, const auto* right) { return left->address < right->address; });
     std::vector<std::pair<std::uint64_t, std::uint64_t>> envelopes;
     for (const auto* chunk : host) {
         const auto begin = chunk->address & ~(page - 1);
@@ -275,13 +374,17 @@ void mapHostRanges(const FrameCaptureReader& reader, Skipped& skipped) {
     }
     for (const auto* chunk : host) {
         const bool blocked = std::any_of(refused.begin(), refused.end(), [&](const auto& range) { return chunk->address < range.second && range.first < chunk->address + chunk->bytes; });
-        if (!blocked) continue;
+        if (!blocked) {
+            mapped.push_back(chunk);
+            continue;
+        }
         if ((chunk->access & FrameRangeAccess::Gpu) != 0) throw std::runtime_error("frame replay: cannot map the GPU-visible host range at " + std::to_string(chunk->address));
         skipped.Add(*chunk);
     }
 #else
     for (const auto* chunk : host) skipped.Add(*chunk);
 #endif
+    return mapped;
 }
 
 void restoreSnapshot(const FrameCaptureReader& reader, const Skipped& skipped) {
@@ -317,21 +420,42 @@ Skipped restoreMemory(const FrameCaptureReader& reader) {
     std::size_t size = 0;
     GuestArena::GuestArenaRange_nid_postfix(&base, &size);
     if (!reader.Header().empty() && headerNumber(reader.Header(), "arena_base") != base) throw std::runtime_error("frame replay: the guest arena is at a different address than in the capture");
+    const bool gpuWritesRecorded = recordedGpuWrites(reader.Header());
+    validateRangeOverlaps(reader);
     progress();
     Skipped skipped;
-    mapHostRanges(reader, skipped);
-    std::vector<bool> owned;
-    for (const auto& chunk : reader.Chunks()) owned.push_back(chunk.kind == FrameMemoryKind::Range && chunk.rangeKind != FrameRangeKind::Host && committedWritable(chunk.address, chunk.bytes));
+    const auto host = mapHostRanges(reader, skipped);
+    std::vector<std::vector<GuestAllocations::Range>> owners;
+    for (const auto& chunk : reader.Chunks()) {
+        const bool candidate = chunk.kind == FrameMemoryKind::Range && !hostOnly(chunk) && committedWritable(chunk.address, chunk.bytes);
+        owners.push_back(candidate ? registeredOwners(chunk.address, chunk.bytes) : std::vector<GuestAllocations::Range>{});
+    }
+    std::uint64_t assumedRanges = 0;
+    std::uint64_t assumedBytes = 0;
+    const auto gpuWritable = [&](const FrameMemoryChunk& chunk) {
+        if ((chunk.access & FrameRangeAccess::Gpu) == 0) return false;
+        if (gpuWritesRecorded) return (chunk.access & FrameRangeAccess::GpuWritable) != 0;
+        if ((chunk.access & FrameRangeAccess::Writable) == 0) {
+            ++assumedRanges;
+            assumedBytes += chunk.bytes;
+        }
+        return true;
+    };
     {
         GuestAllocations::Mutation mutation;
+        for (const auto* chunk : host) {
+            if ((chunk->access & FrameRangeAccess::Gpu) == 0) continue;
+            mutation.Add(reinterpret_cast<void*>(static_cast<std::uintptr_t>(chunk->address)), static_cast<std::size_t>(chunk->bytes), (chunk->access & FrameRangeAccess::Readable) != 0, (chunk->access & FrameRangeAccess::Writable) != 0, true, gpuWritable(*chunk));
+        }
         for (std::size_t index = 0; index < reader.Chunks().size(); ++index) {
             const auto& chunk = reader.Chunks()[index];
-            if (chunk.kind != FrameMemoryKind::Range || chunk.rangeKind == FrameRangeKind::Host) continue;
+            if (chunk.kind != FrameMemoryKind::Range || hostOnly(chunk)) continue;
             const bool gpu = (chunk.access & FrameRangeAccess::Gpu) != 0;
-            if (owned[index]) {
+            if (!owners[index].empty()) {
                 if (!gpu) {
                     skipped.Add(chunk);
                 } else {
+                    grantGpuAccess(mutation, chunk, owners[index], gpuWritable(chunk));
                     std::memset(reinterpret_cast<void*>(static_cast<std::uintptr_t>(chunk.address)), 0, static_cast<std::size_t>(chunk.bytes));
 #ifdef __linux__
                     if (chunk.rangeKind == FrameRangeKind::Watched) requireWatch(chunk);
@@ -352,8 +476,12 @@ Skipped restoreMemory(const FrameCaptureReader& reader) {
 #ifdef __linux__
             if (chunk.rangeKind == FrameRangeKind::Watched) requireWatch(chunk);
 #endif
-            mutation.Add(pointer, bytes, (chunk.access & FrameRangeAccess::Readable) != 0, (chunk.access & FrameRangeAccess::Writable) != 0, gpu);
+            mutation.Add(pointer, bytes, (chunk.access & FrameRangeAccess::Readable) != 0, (chunk.access & FrameRangeAccess::Writable) != 0, gpu, gpuWritable(chunk));
         }
+    }
+    if (assumedRanges != 0) {
+        std::fprintf(stderr, "[frame-replay] the capture does not record which GPU ranges the GPU may write; %llu GPU ranges (%.1f MiB) without CPU write access are restored as GPU-writable\n",
+                     static_cast<unsigned long long>(assumedRanges), static_cast<double>(assumedBytes) / (1024.0 * 1024.0));
     }
     restoreSnapshot(reader, skipped);
     return skipped;
@@ -752,8 +880,13 @@ struct Replay {
             const auto& wait = awaited[slot];
             if (wait.address == 0) continue;
             char entry[128];
-            std::snprintf(entry, sizeof(entry), " 0x%llx (function %u, reference 0x%llx, mask 0x%llx, now 0x%llx)", static_cast<unsigned long long>(wait.address), static_cast<unsigned>(wait.function),
-                          static_cast<unsigned long long>(wait.reference), static_cast<unsigned long long>(wait.mask), static_cast<unsigned long long>(load(wait.address, wait.bytes == 8 ? 8 : 4)));
+            if (rewindWait(wait)) {
+                std::snprintf(entry, sizeof(entry), " 0x%llx (REWIND, control 0x%llx)", static_cast<unsigned long long>(wait.address),
+                              static_cast<unsigned long long>(load(wait.address, 4)));
+            } else {
+                std::snprintf(entry, sizeof(entry), " 0x%llx (function %u, reference 0x%llx, mask 0x%llx, now 0x%llx)", static_cast<unsigned long long>(wait.address), static_cast<unsigned>(wait.function),
+                              static_cast<unsigned long long>(wait.reference), static_cast<unsigned long long>(wait.mask), static_cast<unsigned long long>(load(wait.address, wait.bytes == 8 ? 8 : 4)));
+            }
             text += entry;
         }
         return text.empty() ? " nothing" : text;
@@ -1270,7 +1403,7 @@ struct Replay {
 
 int usage() {
     std::fprintf(stderr, "usage: agc_frame_replay <capture directory> [--no-pace] [--pace-timeout-ms <n>] [--no-release] [--release-after-ms <n>] [--strict]\n"
-                         "                        [--repeat <n>] [--cold-pipelines] [--dump <address>:<bytes>:<file>]...\n"
+                         "                        [--repeat <n>] [--cold-pipelines] [--gpu-time] [--dump <address>:<bytes>:<file>]...\n"
                          "  replays the driver calls and guest memory that APS5_FRAME_CAPTURE=<directory> recorded, through this\n"
                          "  build's AGC driver with no title running, and prints one JSON line with the frame times\n"
                          "  --no-pace           issues calls without waiting for the in-flight depth the title had\n"
@@ -1285,6 +1418,8 @@ int usage() {
                          "  --repeat <n>        replays the frames n times in this process, restoring the snapshot before each pass;\n"
                          "                      with n > 1 the frame times come from passes 2 to n, after the first warmed the caches\n"
                          "  --cold-pipelines    starts with an empty Vulkan pipeline cache instead of the title's pipeline cache file\n"
+                         "  --gpu-time          writes a timestamp pair around each recorder batch, so that each pass reports the\n"
+                         "                      GPU time of its batches as gpu_busy_ms\n"
                          "  --shaders           replays nothing and maps no guest memory; lists each shader registration with its code\n"
                          "                      address, size and code hash as the snapshot and the captured writes before it hold them,\n"
                          "                      and how many registrations share that code\n"
@@ -1295,7 +1430,9 @@ int usage() {
                          "  --submits <n>       replays nothing; lists the first n submissions and flips of the captured frames with\n"
                          "                      their queue and serials, the packets of each and the fields of its waits and releases\n"
                          "  --dump              writes guest memory to a file after the replay (hexadecimal or decimal)\n"
-                         "  --frames <dir>      writes each recorded and replayed display buffer as reference-<n>.bmp and replay-<n>.bmp\n");
+                         "  --frames <dir>      writes each recorded and replayed display buffer as reference-<n>.bmp and replay-<n>.bmp,\n"
+                         "                      as opaque previews; pixels_identical and max_channel_diff compare all four bytes\n"
+                         "                      of each pixel, alpha included\n");
     return 2;
 }
 
@@ -1654,7 +1791,57 @@ struct Pass {
     double verifySeconds = 0.0;
     std::size_t resetWorkers = 0;
     AgcDriver::RetiredOwners retired;
+    AgcDriver::WorkCounters work;
+    AgcDriver::DrawProfileTotals drawProfile;
 };
+
+AgcDriver::WorkCounters workCounters() {
+    AgcDriver::WorkCounters counters;
+    AgcDriverWorkCounters_nid_postfix(&counters);
+    return counters;
+}
+
+AgcDriver::WorkCounters workSince(const AgcDriver::WorkCounters& start) {
+    const auto now = workCounters();
+    return {now.draws - start.draws, now.dispatches - start.dispatches, now.stampedBatches - start.stampedBatches, now.stampedNanoseconds - start.stampedNanoseconds, start.batchStamps && now.batchStamps};
+}
+
+std::string workJson(const AgcDriver::WorkCounters& work) {
+    char gpu[32] = "null";
+    if (work.batchStamps) std::snprintf(gpu, sizeof(gpu), "%.3f", static_cast<double>(work.stampedNanoseconds) / 1e6);
+    char text[192];
+    std::snprintf(text, sizeof(text), ",\"draws\":%llu,\"dispatches\":%llu,\"gpu_busy_ms\":%s,\"timed_batches\":%llu", static_cast<unsigned long long>(work.draws), static_cast<unsigned long long>(work.dispatches), gpu, static_cast<unsigned long long>(work.stampedBatches));
+    return text;
+}
+
+AgcDriver::DrawProfileTotals drawProfileTotals() {
+    AgcDriver::DrawProfileTotals totals;
+    AgcDriverDrawProfileTotals_nid_no_patch(&totals);
+    return totals;
+}
+
+AgcDriver::DrawProfileTotals drawProfileSince(const AgcDriver::DrawProfileTotals& start) {
+    auto totals = drawProfileTotals();
+    totals.enabled = start.enabled && totals.enabled && start.phases == totals.phases;
+    totals.draws -= start.draws;
+    totals.drawPacketNanoseconds -= start.drawPacketNanoseconds;
+    totals.dispatchPacketNanoseconds -= start.dispatchPacketNanoseconds;
+    for (std::size_t phase = 0; phase < totals.phases; ++phase) totals.phaseMicroseconds[phase] -= start.phaseMicroseconds[phase];
+    return totals;
+}
+
+std::string drawProfileJson(const AgcDriver::DrawProfileTotals& totals) {
+    if (!totals.enabled) return {};
+    char text[192];
+    std::snprintf(text, sizeof(text), ",\"profiled_draws\":%llu,\"draw_packet_ms\":%.3f,\"dispatch_packet_ms\":%.3f,\"draw_phase_totals_ms\":{", static_cast<unsigned long long>(totals.draws), static_cast<double>(totals.drawPacketNanoseconds) / 1e6, static_cast<double>(totals.dispatchPacketNanoseconds) / 1e6);
+    std::string json = text;
+    for (std::size_t phase = 0; phase < totals.phases; ++phase) {
+        std::snprintf(text, sizeof(text), "%s\"%s\":%.3f", phase == 0 ? "" : ",", totals.phaseNames[phase], totals.phaseMicroseconds[phase] / 1000.0);
+        json += text;
+    }
+    json += '}';
+    return json;
+}
 
 double percentile(std::vector<double> values, double fraction) {
     if (values.empty()) return 0.0;
@@ -1669,6 +1856,7 @@ int run(const Options& options) {
     relaunchIfHostRegionBlocks(reader);
 #endif
     if (reader.Truncated()) std::fprintf(stderr, "[frame-replay] the capture is truncated; replaying the complete records\n");
+    if (options.gpuTime) AgcDriverRequestBatchStamps_nid_postfix();
     AgcDriverTrackRewindTails_nid_postfix();
     auto skipped = restoreMemory(reader);
     auto resetSince = options.repeat > 1 ? watchBaseline(reader, skipped) : 0;
@@ -1695,6 +1883,7 @@ int run(const Options& options) {
         if (pass > 0) {
             const auto resetStart = Clock::now();
             reset = resetMemory(reader, replay.skipped, resetSince, options.resetFault, options.verifyReset);
+            if (reader.Version() == AgcDriver::FrameCaptureWriter::CallsVersionResumed) AgcDriverResetReplayQueueState_nid_no_patch();
             resetSeconds = std::chrono::duration<double>(Clock::now() - resetStart).count() - reset.verifySeconds;
             replay.pass = pass;
             replay.recording = false;
@@ -1713,16 +1902,21 @@ int run(const Options& options) {
                 replay.outputs.emplace(handle, std::move(output));
             }
             for (auto call = calls.begin(); call != frameStart; ++call) {
-                if (call->kind == FrameCallKind::ReserveEopFlip) replay.execute(*call);
+                if (call->kind == FrameCallKind::ReserveEopFlip || (reader.Version() == AgcDriver::FrameCaptureWriter::CallsVersionResumed && call->kind == FrameCallKind::Submit)) replay.execute(*call);
             }
         }
         Pass measured{replay.frames.Times().size(), 0, 0.0, replay.paceTimeouts.load(), replay.syntheticReleases.load(), reset.rewritten, reset.rewrittenOwned, reset.compared, reset.flushed, reset.rangeBytes, resetSeconds, reset.verifySeconds, reset.workers, reset.retired};
         replay.recording = true;
+        const auto workStart = workCounters();
+        const auto drawStart = drawProfileTotals();
         replay.startedAt = Clock::now();
         if (frameStart != calls.end()) replay.runWindow(std::span(calls).subspan(static_cast<std::size_t>(frameStart - calls.begin()) + 1));
         else AgcDriverWaitIdle_nid_postfix();
         replay.endedAt = Clock::now();
         if (const auto failure = replay.frames.Failure()) std::rethrow_exception(failure);
+        if (workStart.batchStamps && replay.unfinished == 0) AgcDriverWaitIdle_nid_postfix();
+        measured.work = workSince(workStart);
+        measured.drawProfile = drawProfileSince(drawStart);
         measured.frames = replay.frames.Times().size() - measured.firstFrame;
         measured.seconds = std::chrono::duration<double>(replay.endedAt - replay.startedAt).count();
         measured.paceTimeouts = replay.paceTimeouts.load() - measured.paceTimeouts;
@@ -1748,10 +1942,13 @@ int run(const Options& options) {
         std::vector<double> passMs;
         for (auto frame = measured.firstFrame + 1; frame < measured.firstFrame + measured.frames; ++frame) passMs.push_back(std::chrono::duration<double, std::milli>(ready[frame] - ready[frame - 1]).count());
         char entry[640];
-        std::snprintf(entry, sizeof(entry), "%s{\"replay_s\":%.3f,\"frames\":%zu,\"p50\":%.3f,\"pace_timeouts\":%llu,\"synthesized\":%llu,\"rewritten_bytes\":%llu,\"rewritten_owned_bytes\":%llu,\"compared_bytes\":%llu,\"flushed_bytes\":%llu,\"range_bytes\":%llu,\"reset_ms\":%.1f,\"verify_ms\":%.1f,\"reset_workers\":%zu,\"retired_color\":%llu,\"retired_depth_owners\":%llu,\"retired_depth_surfaces\":%llu,\"discarded_depth_planes\":%llu}", passList.empty() ? "" : ",", measured.seconds, measured.frames,
+        std::snprintf(entry, sizeof(entry), "%s{\"replay_s\":%.3f,\"frames\":%zu,\"p50\":%.3f,\"pace_timeouts\":%llu,\"synthesized\":%llu,\"rewritten_bytes\":%llu,\"rewritten_owned_bytes\":%llu,\"compared_bytes\":%llu,\"flushed_bytes\":%llu,\"range_bytes\":%llu,\"reset_ms\":%.1f,\"verify_ms\":%.1f,\"reset_workers\":%zu,\"retired_color\":%llu,\"retired_depth_owners\":%llu,\"retired_depth_surfaces\":%llu,\"discarded_depth_planes\":%llu", passList.empty() ? "" : ",", measured.seconds, measured.frames,
                       percentile(passMs, 0.5), static_cast<unsigned long long>(measured.paceTimeouts), static_cast<unsigned long long>(measured.synthesized), static_cast<unsigned long long>(measured.rewrittenBytes), static_cast<unsigned long long>(measured.rewrittenOwnedBytes), static_cast<unsigned long long>(measured.comparedBytes), static_cast<unsigned long long>(measured.flushedBytes), static_cast<unsigned long long>(measured.rangeBytes), measured.resetSeconds * 1000.0, measured.verifySeconds * 1000.0, measured.resetWorkers,
                       static_cast<unsigned long long>(measured.retired.color), static_cast<unsigned long long>(measured.retired.depthOwners), static_cast<unsigned long long>(measured.retired.depthSurfaces), static_cast<unsigned long long>(measured.retired.depthPlanes));
         passList += entry;
+        passList += workJson(measured.work);
+        passList += drawProfileJson(measured.drawProfile);
+        passList += '}';
         if (index < firstMeasured) continue;
         for (const auto value : passMs) frameList += (frameList.empty() ? "" : ",") + std::to_string(static_cast<long long>(value));
         frameMs.insert(frameMs.end(), passMs.begin(), passMs.end());
@@ -1759,12 +1956,12 @@ int run(const Options& options) {
         frames += measured.frames;
     }
     const auto slowest = frameMs.empty() ? 0.0 : *std::max_element(frameMs.begin(), frameMs.end());
-    std::printf("{\"frames\":%zu,\"replay_s\":%.3f,\"fps\":%.3f,\"frame_ms\":{\"p50\":%.3f,\"p90\":%.3f,\"max\":%.3f,\"each\":[%s]},\"passes\":[%s],\"kept_reservations\":%llu,\"submits\":%llu,\"delta_mib\":%.1f,\"kept_words\":%llu,\"park_restores\":%llu,\"pace_timeouts\":%llu,\"pace_wait_s\":%.3f,\"stale_registrations\":%llu,\"failed_registrations\":%llu,\"skipped_mib\":%.1f,\"threads\":%zu,\"released_waits\":%llu,\"of_them_from_earlier_writes\":%llu,\"of_them_synthesized\":%llu,\"unfinished\":%llu,\"frames_compared\":%zu,\"pixels_identical\":%.6f,\"max_channel_diff\":%d,\"load_s\":%.3f,\"journal_s\":%.3f}\n",
+    std::printf("{\"frames\":%zu,\"replay_s\":%.3f,\"fps\":%.3f,\"frame_ms\":{\"p50\":%.3f,\"p90\":%.3f,\"max\":%.3f,\"each\":[%s]},\"passes\":[%s],\"kept_reservations\":%llu,\"submits\":%llu,\"delta_mib\":%.1f,\"kept_words\":%llu,\"park_restores\":%llu,\"pace_timeouts\":%llu,\"pace_wait_s\":%.3f,\"stale_registrations\":%llu,\"failed_registrations\":%llu,\"skipped_mib\":%.1f,\"skipped_bytes\":%llu,\"threads\":%zu,\"released_waits\":%llu,\"of_them_from_earlier_writes\":%llu,\"of_them_synthesized\":%llu,\"unfinished\":%llu,\"frames_compared\":%zu,\"pixels_identical\":%.6f,\"max_channel_diff\":%d,\"load_s\":%.3f,\"journal_s\":%.3f}\n",
                 frames, seconds, seconds > 0 ? static_cast<double>(frames) / seconds : 0.0, percentile(frameMs, 0.5), percentile(frameMs, 0.9), slowest, frameList.c_str(), passList.c_str(),
                 static_cast<unsigned long long>(replay.keptReservations.load()),
                 static_cast<unsigned long long>(replay.submits.load()), static_cast<double>(replay.deltaBytes.load()) / (1024.0 * 1024.0), static_cast<unsigned long long>(replay.keptWords.load()), static_cast<unsigned long long>(replay.parkRestores.load()), static_cast<unsigned long long>(replay.paceTimeouts.load()),
                 replay.paceWaitedSeconds(), static_cast<unsigned long long>(replay.staleRegistrations.load()), static_cast<unsigned long long>(replay.failedRegistrations.load()),
-                static_cast<double>(replay.skipped.bytes) / (1024.0 * 1024.0), replay.threads, static_cast<unsigned long long>(replay.earlyReleases.load()), static_cast<unsigned long long>(replay.lateReleases.load()),
+                static_cast<double>(replay.skipped.bytes) / (1024.0 * 1024.0), static_cast<unsigned long long>(replay.skipped.bytes), replay.threads, static_cast<unsigned long long>(replay.earlyReleases.load()), static_cast<unsigned long long>(replay.lateReleases.load()),
                 static_cast<unsigned long long>(replay.syntheticReleases.load()),
                 static_cast<unsigned long long>(replay.unfinished), check.compared, check.identical, check.maxDifference, std::chrono::duration<double>(loaded - loadStart).count(), journalSeconds);
     std::fflush(stdout);
@@ -1772,14 +1969,49 @@ int run(const Options& options) {
     return replay.unfinished == 0 ? 0 : 3;
 }
 
-void configureEnvironment(const Options& options) {
+struct ColdDriverCacheGuard {
+    std::filesystem::path dir;
+    void Cleanup() noexcept {
+        if (dir.empty()) return;
+        std::error_code ignored;
+        std::filesystem::remove_all(dir, ignored);
+        dir.clear();
+    }
+    ~ColdDriverCacheGuard() { Cleanup(); }
+};
+
+void configureEnvironment(const Options& options, ColdDriverCacheGuard& coldDriverCache) {
+    std::string cachePath;
+    if (options.coldPipelines) {
+        std::error_code ec;
+        const auto base = std::filesystem::temp_directory_path(ec);
+        if (!ec) {
+            const auto stamp = static_cast<unsigned long long>(
+                std::chrono::steady_clock::now().time_since_epoch().count());
+            const auto tag = static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(&options));
+            const auto dir = base / ("anyps5-cold-gl-" + std::to_string(stamp) + "-" + std::to_string(tag));
+            if (std::filesystem::create_directories(dir, ec)) {
+                coldDriverCache.dir = dir;
+                cachePath = dir.string();
+            }
+        }
+    }
 #ifdef _WIN32
     _putenv_s("APS5_FRAME_CAPTURE", "");
     _putenv_s("APS5_HEADLESS_PIPELINE_CACHE", options.coldPipelines ? "" : "1");
+    if (options.coldPipelines) {
+        _putenv_s("__GL_SHADER_DISK_CACHE", "0");
+        if (!cachePath.empty()) _putenv_s("__GL_SHADER_DISK_CACHE_PATH", cachePath.c_str());
+    }
 #else
     unsetenv("APS5_FRAME_CAPTURE");
-    if (options.coldPipelines) unsetenv("APS5_HEADLESS_PIPELINE_CACHE");
-    else setenv("APS5_HEADLESS_PIPELINE_CACHE", "1", 1);
+    if (options.coldPipelines) {
+        unsetenv("APS5_HEADLESS_PIPELINE_CACHE");
+        setenv("__GL_SHADER_DISK_CACHE", "0", 1);
+        if (!cachePath.empty()) setenv("__GL_SHADER_DISK_CACHE_PATH", cachePath.c_str(), 1);
+    } else {
+        setenv("APS5_HEADLESS_PIPELINE_CACHE", "1", 1);
+    }
 #endif
 }
 
@@ -1825,31 +2057,37 @@ int main(int argc, char** argv) {
             if (error != std::errc{} || end != value.data() + value.size() || options.submits == 0) return usage();
         } else if (argument == "--trace-serials") options.traceSerials = true;
         else if (argument == "--cold-pipelines") options.coldPipelines = true;
+        else if (argument == "--gpu-time") options.gpuTime = true;
         else if (argument == "--dump" && index + 1 < count) options.dumps.push_back(parseDump(paths[++index]));
         else if (argument == "--frames" && index + 1 < count) options.frames = paths[++index];
         else if (!argument.starts_with("-") && options.directory.empty()) options.directory = paths[index];
         else return usage();
     }
     if (options.directory.empty()) return usage();
-    configureEnvironment(options);
     int code = 2;
     const bool listing = options.shaders || options.submits != 0;
+    ColdDriverCacheGuard coldDriverCache;
     try {
+        configureEnvironment(options, coldDriverCache);
         code = options.shaders ? listShaders(options) : options.submits != 0 ? listSubmits(options) : run(options);
     } catch (const std::exception& error) {
         std::fprintf(stderr, "agc_frame_replay: %s\n", error.what());
     }
-    if (!listing) {
+    if (!listing && code == 0) {
         try {
             AgcDriverShutdown_nid_postfix();
         } catch (const std::exception& error) {
             std::fprintf(stderr, "agc_frame_replay: %s\n", error.what());
-            if (code == 0) code = 2;
+            code = 2;
+        }
+        coldDriverCache.Cleanup();
+        if (code == 0) {
+            LibcRunReportFinishExit_nid_no_patch(code);
+            return 0;
         }
     }
-    LibcRunReportFinishExit_nid_no_patch(code);
-    if (!listing && code == 0) return 0;
+    coldDriverCache.Cleanup();
     std::fflush(stdout);
     std::fflush(stderr);
-    std::_Exit(code);
+    LibcTerminate_nid_no_patch(code);
 }
