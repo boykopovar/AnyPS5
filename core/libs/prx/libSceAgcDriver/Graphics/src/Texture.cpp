@@ -311,6 +311,7 @@ std::atomic<void (*)()> publishHookForTest{nullptr};
 std::atomic<void (*)()> flushSelectedHookForTest{nullptr};
 std::atomic<void (*)()> flushingHookForTest{nullptr};
 std::atomic<void (*)(std::uint64_t, std::size_t)> pendingHookForTest{nullptr};
+std::atomic<void (*)(std::uint64_t, std::size_t)> storePreparedHookForTest{nullptr};
 std::atomic<void (*)(std::uint64_t, std::size_t)> storeRoundTripHookForTest{nullptr};
 std::atomic<void (*)(std::uint64_t, std::size_t)> storeSettleHookForTest{nullptr};
 
@@ -6519,6 +6520,10 @@ void StorageTexture::SetPendingHookForTest(void (*hook)(std::uint64_t address, s
     pendingHookForTest.store(hook, std::memory_order_release);
 }
 
+void StorageTexture::SetStorePreparedHookForTest(void (*hook)(std::uint64_t address, std::size_t bytes)) {
+    storePreparedHookForTest.store(hook, std::memory_order_release);
+}
+
 void StorageTexture::SetStoreRoundTripHookForTest(void (*hook)(std::uint64_t address, std::size_t bytes)) {
     storeRoundTripHookForTest.store(hook, std::memory_order_release);
 }
@@ -9237,6 +9242,15 @@ void StorageTexture::storeLayers(const std::vector<bool>& layers) {
     constexpr std::uint64_t block = 65536;
     const auto spanBegin = firstStored & ~(block - 1);
     const auto spanBlocks = static_cast<std::size_t>((lastStored - spanBegin + block - 1) / block);
+    std::vector<ImportSegment> segments;
+    if (const auto* import = HostImportFor(context, descriptor.baseAddress, static_cast<std::size_t>(guestBytes))) segments.push_back({import, descriptor.baseAddress, descriptor.baseAddress + guestBytes});
+    else segments = importSegments();
+    if (flushReason != nullptr && std::strcmp(flushReason, "idle") == 0 && GuestMemory::Watched(firstStored, static_cast<std::size_t>(lastStored - firstStored))) segments.clear();
+    std::vector<bool> readEarly(trackedLayers, false);
+    for (std::uint32_t layer = 0; layer < trackedLayers && segments.empty(); ++layer) readEarly[layer] = layers[layer] && !layerOriginal[layer];
+    const auto earlyRuns = unitRuns(readEarly);
+    if (!earlyRuns.empty()) original.resize(static_cast<std::size_t>(guestBytes));
+    for (const auto& [begin, end] : earlyRuns) GuestMemory::ReadCommitted(descriptor.baseAddress + begin, std::span(original).subspan(static_cast<std::size_t>(begin), static_cast<std::size_t>(end - begin)));
     // The keep-blocks decision must see every CPU write to the stored span up to now, so it
     // bypasses the per-packet collect memo (a Refresh collect earlier in the same packet would
     // satisfy it); the unselected layers keep their own generations and are collected by their
@@ -9350,7 +9364,6 @@ void StorageTexture::storeLayers(const std::vector<bool>& layers) {
     // own stamps, so every later import writer stamps newer.
     std::vector<ShadowedRange> shadowed;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> imported;
-    std::vector<ImportSegment> segments;
     const auto markShadowed = [&](std::uint64_t generation) {
         for (const auto& segment : segments) {
             std::vector<ShadowedRange> ranges;
@@ -9404,9 +9417,6 @@ void StorageTexture::storeLayers(const std::vector<bool>& layers) {
         settle(true);
         return;
     }
-    if (const auto* import = HostImportFor(context, descriptor.baseAddress, static_cast<std::size_t>(guestBytes))) segments.push_back({import, descriptor.baseAddress, descriptor.baseAddress + guestBytes});
-    else segments = importSegments();
-    if (flushReason != nullptr && std::strcmp(flushReason, "idle") == 0 && GuestMemory::Watched(firstStored, static_cast<std::size_t>(lastStored - firstStored))) segments.clear();
     if (!segments.empty()) {
         Require(!unsavedOutsideWatch, unsavedCause);
         // Outside the write watch the stored bytes are what the next store compares with.
@@ -9638,6 +9648,7 @@ void StorageTexture::storeLayers(const std::vector<bool>& layers) {
         }
         return;
     }
+    if (const auto hook = storePreparedHookForTest.load(std::memory_order_acquire)) hook(descriptor.baseAddress, static_cast<std::size_t>(guestBytes));
     original.resize(static_cast<std::size_t>(guestBytes));
     // The store below compares against the guest bytes, read now when `original` does not hold
     // them (a GPU clear, a dropped or kept unit). Reading them says nothing about the image: a
@@ -9646,6 +9657,7 @@ void StorageTexture::storeLayers(const std::vector<bool>& layers) {
     Require(!unsavedOutsideWatch, unsavedCause);
     std::vector<bool> unsaved = layerOriginal;
     unsaved.flip();
+    for (std::uint32_t layer = 0; layer < trackedLayers; ++layer) unsaved[layer] = unsaved[layer] && !readEarly[layer];
     for (const auto& [begin, end] : unitRuns(unsaved)) {
         if (drawn.rect) {
             GuestMemory::ReadCommitted(descriptor.baseAddress + begin, std::span(original).subspan(static_cast<std::size_t>(begin), static_cast<std::size_t>(end - begin)));

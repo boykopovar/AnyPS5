@@ -213,6 +213,20 @@ int main() {
         hookCalls.store(0, std::memory_order_relaxed);
         hookBegin.store(unitBegin, std::memory_order_relaxed);
         hookEnd.store(unitBegin + 0x1000, std::memory_order_relaxed);
+        StorageTexture::SetStorePreparedHookForTest(&GuestWritesDuringRoundTrip);
+        IdleStore();
+        StorageTexture::SetStorePreparedHookForTest(nullptr);
+        Require(hookCalls.load(std::memory_order_relaxed) != 0, "idle store guest writes: the idle store did not reach its prepared store");
+        std::vector<std::byte> decided(0x1000);
+        AgcDriver::GuestMemory::Read(unitBegin, decided);
+        const auto decidedLost = CountNot(decided, GuestPattern);
+        std::printf("idle store guest writes: %zu of %zu bytes the guest wrote after the store was prepared were overwritten\n", decidedLost, decided.size());
+        Require(decidedLost == 0, "idle store guest writes: the idle store overwrote bytes the guest wrote after it was prepared");
+
+        Produce(surface);
+        hookCalls.store(0, std::memory_order_relaxed);
+        hookBegin.store(unitBegin, std::memory_order_relaxed);
+        hookEnd.store(unitBegin + 0x1000, std::memory_order_relaxed);
         storeHookPoint.store(0, std::memory_order_relaxed);
         AgcDriver::GuestMemory::SetConditionalStoreHookForTest(&GuestWritesDuringStore);
         IdleStore();
@@ -314,6 +328,7 @@ int main() {
         std::puts("idle store guest write tests passed");
         return 0;
     } catch (const std::exception& error) {
+        StorageTexture::SetStorePreparedHookForTest(nullptr);
         StorageTexture::SetStoreRoundTripHookForTest(nullptr);
         StorageTexture::SetStoreSettleHookForTest(nullptr);
         StorageTexture::SetRefreshUnchangedHookForTest(nullptr);
