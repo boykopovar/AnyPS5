@@ -139,6 +139,11 @@ int FailAsHelper(const std::filesystem::path& capturePath) {
     }
 #endif
     if (mode == "silent-once") return ranBefore ? 0 : 1;
+#ifdef _WIN32
+    if (mode == "silent-then-unstartable") return ranBefore ? static_cast<int>(0xc0000135u) : 1;
+#else
+    if (mode == "silent-then-unstartable") return ranBefore ? 127 : 1;
+#endif
     if (mode == "silent") return 1;
     if (mode == "pid") {
         WriteProcessId(capturePath);
@@ -214,6 +219,8 @@ int CheckSilentHelperRunsOnceMore(const char* self) {
     Require(!logged("the helper starts"), "the log reported a wait before a first run that was admitted without waiting");
     ran = run("silent", runs, error);
     Require(!ran && runs == 2 && error.find("failed twice") != std::string::npos, "a helper that failed silently twice was run " + std::to_string(runs) + " times or did not say so: " + error);
+    ran = run("silent-then-unstartable", runs, error);
+    Require(!ran && runs == 2 && error.starts_with("helper could not start: "), "a helper whose second run could not start after a silent first run was not reported as unable to start (" + std::to_string(runs) + " runs): " + error);
     ran = run("message-once", runs, error);
     Require(waits == 1, "a helper that printed its own error waited for host memory a second time (" + std::to_string(waits) + " waits)");
     Require(!ran && runs == 1, "a helper that printed its own error was run once more (" + std::to_string(runs) + " runs): " + error);
@@ -241,11 +248,22 @@ int CheckUnstartableHelper(const char* self) {
     const std::filesystem::path selfPath(selfName);
     std::ofstream(capture, std::ios::binary) << "error-mode\n";
     UINT previous = SetErrorMode(0);
-    const bool ranWithMode = AgcDriver::VulkanDevice::RunComputeCompileHelperProcess(selfPath, capture, directory / "mode.vkcache", error, 20s);
+    std::atomic<bool> watching{true};
+    std::atomic<bool> changed{false};
+    std::thread watcher([&] {
+        while (watching.load(std::memory_order_relaxed)) {
+            if ((GetErrorMode() & SEM_FAILCRITICALERRORS) != 0u) changed.store(true, std::memory_order_relaxed);
+        }
+    });
+    bool ranWithMode = true;
+    for (int launch = 0; launch < 8 && ranWithMode; ++launch) ranWithMode = AgcDriver::VulkanDevice::RunComputeCompileHelperProcess(selfPath, capture, directory / ("mode-" + std::to_string(launch) + ".vkcache"), error, 20s);
+    watching.store(false, std::memory_order_relaxed);
+    watcher.join();
     const UINT after = SetErrorMode(previous);
     std::string mode;
     std::getline(std::ifstream(WithSuffix(capture, ".mode"), std::ios::binary), mode);
     Require(after == 0u, "starting a helper left the process error mode changed to " + std::to_string(after));
+    Require(!changed.load(), "the process error mode had SEM_FAILCRITICALERRORS while a helper started, so a process another thread created then would inherit it");
     Require(ranWithMode && mode == "1", "a helper started without SEM_FAILCRITICALERRORS, so Windows can show a dialog when it cannot load a library (mode " + mode + "): " + error);
     const auto isolated = selfPath.parent_path() / ("aps5-compute-helper-isolated-" + stamp);
     std::filesystem::create_directories(isolated);
@@ -272,7 +290,23 @@ int CheckUnstartableHelper(const char* self) {
     const bool ranAgain = AgcDriver::VulkanDevice::RunComputeCompileHelperOnceMore(helper, capture, directory / "again.vkcache", again, runs, {}, {}, "0x1234 (5 SPIR-V words)", [](const std::string&) {});
     static_cast<void>(self);
 #endif
+    const auto marked = directory / "marked.aps5cp";
+    std::ofstream(marked, std::ios::binary) << "silent\n";
+    bool markedUnstartable = false;
+    std::string skipped;
+    unsigned skippedRuns = 0;
+#ifdef _WIN32
+    const auto& markedHelper = selfPath;
+#else
+    const auto markedHelper = std::filesystem::absolute(self);
+#endif
+    const bool ranMarked = AgcDriver::VulkanDevice::RunComputeCompileHelperOnceMore(markedHelper, marked, directory / "marked.vkcache", skipped, skippedRuns, {}, [&] {
+        markedUnstartable = true;
+        return AgcDriver::ComputeHelperMemory::Admission{};
+    }, "0x1234 (5 SPIR-V words)", [](const std::string&) {}, {}, [&] { return markedUnstartable; });
+    const bool markedRan = std::filesystem::exists(WithSuffix(marked, ".ran"));
     std::filesystem::remove_all(directory, ignored);
+    Require(!ranMarked && skippedRuns == 0u && !markedRan && skipped.starts_with("helper could not start: "), "a build that waited for its slot while another build found the helper unable to start still started it (" + std::to_string(skippedRuns) + " runs, ran " + std::to_string(markedRan) + "): " + skipped);
     Require(!ran && error.starts_with("helper could not start: "), "a helper that could not load its libraries was not reported as unable to start: " + error);
     Require(took < 15s, "a helper that could not start took " + std::to_string(std::chrono::duration_cast<std::chrono::seconds>(took).count()) + " s to report it, as if it waited on a dialog");
     Require(!ranAgain && runs == 1u && again.starts_with("helper could not start: "), "a helper that could not start was run " + std::to_string(runs) + " times: " + again);
@@ -304,6 +338,22 @@ int CheckHelperDiscovery() {
     Require(libraries == unpatched && noLibraries.empty(), "the helper's library directory was not the unpatched directory beside the driver: " + libraries.string() + ", " + noLibraries.string());
     Require(relative.empty(), "a helper was looked up in a relative directory: " + relative.string());
     Require(beside == libs / name, "a helper beside the driver was not found when no unpatched one exists: " + beside.string());
+#ifdef _WIN32
+    const auto entries = [](const std::vector<wchar_t>& block) {
+        std::vector<std::wstring> out;
+        for (const wchar_t* entry = block.data(); !block.empty() && *entry != L'\0'; entry += std::wcslen(entry) + 1) out.emplace_back(entry);
+        return out;
+    };
+    const std::filesystem::path deployed(L"C:\\title\\libs\\unpatched");
+    const wchar_t withoutPath[] = L"=C:=C:\\title\0APS5_COMPUTE_COMPILE_HELPER=C:\\helper.exe\0KEEP=1\0";
+    const wchar_t withPath[] = L"Path=C:\\Windows\0aps5_pipeline_stats=1\0";
+    const auto added = entries(AgcDriver::VulkanDevice::ComputeCompileHelperEnvironment(withoutPath, deployed));
+    const auto prepended = entries(AgcDriver::VulkanDevice::ComputeCompileHelperEnvironment(withPath, deployed));
+    const auto untouched = entries(AgcDriver::VulkanDevice::ComputeCompileHelperEnvironment(withPath, {}));
+    Require(added == std::vector<std::wstring>{L"=C:=C:\\title", L"KEEP=1", L"PATH=C:\\title\\libs\\unpatched"}, "a helper started without PATH did not get the unpatched libraries as its PATH");
+    Require(prepended == std::vector<std::wstring>{L"Path=C:\\title\\libs\\unpatched;C:\\Windows"}, "the unpatched libraries were not put first on the helper's PATH");
+    Require(untouched == std::vector<std::wstring>{L"Path=C:\\Windows"}, "the helper's PATH changed without an unpatched library directory");
+#endif
     std::cout << "compute compile helper discovery prefers the unpatched directory\n";
     return 0;
 }
@@ -592,6 +642,7 @@ int CheckUnstartableHelperFallsBack() {
     std::size_t lines = 0;
     for (auto at = text.find("could not start"); at != std::string::npos; at = text.find("could not start", at + 1u)) ++lines;
     Require(device->ComputePipelinesCreated() == created + 2u && device->ComputePipelinesCompiledByHelper() == 0u, "programs whose helper could not start were not compiled in process");
+    Require(device->ComputeHelperRuns() == 1u, "a helper that could not start was started " + std::to_string(device->ComputeHelperRuns()) + " times for two programs");
     Require(lines == 1u && text.find("compute pipelines compile in process from now on") != std::string::npos, "a helper that could not start was not reported exactly once (" + std::to_string(lines) + " lines)");
     std::cout << "programs whose helper could not start were compiled in process, with one log line\n";
     return 0;

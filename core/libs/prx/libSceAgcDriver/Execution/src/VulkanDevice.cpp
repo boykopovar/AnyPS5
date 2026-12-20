@@ -775,6 +775,15 @@ bool LoaderFailure(DWORD exitCode) {
             return false;
     }
 }
+
+LONG SetHelperHardErrorMode(HANDLE process) {
+    using SetInformation = LONG(NTAPI*)(HANDLE, ULONG, PVOID, ULONG);
+    static const auto set = reinterpret_cast<SetInformation>(reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtSetInformationProcess")));
+    if (set == nullptr) return static_cast<LONG>(0xc0000139u);
+    constexpr ULONG ProcessDefaultHardErrorModeClass = 12u;
+    ULONG mode = (GetErrorMode() | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX) & ~static_cast<ULONG>(SEM_FAILCRITICALERRORS);
+    return set(process, ProcessDefaultHardErrorModeClass, &mode, sizeof(mode));
+}
 #endif
 
 #ifndef _WIN32
@@ -873,24 +882,7 @@ bool RunComputeCompileHelper(const std::filesystem::path& helper, const std::fil
     std::wstring commandLine = quote(helper.wstring()) + L" " + quote(capturePath.wstring()) + L" --cache-out " + quote(cacheOutPath.wstring()) + L" --no-validate --exact-specialization --capture-device";
     std::vector<wchar_t> environment;
     if (wchar_t* block = GetEnvironmentStringsW(); block != nullptr) {
-        for (const wchar_t* entry = block; *entry != L'\0';) {
-            const std::size_t length = std::wcslen(entry);
-            const std::wstring_view view(entry, length);
-            const auto eq = view.find(L'=');
-            const std::wstring_view key = eq != std::wstring_view::npos ? view.substr(0, eq) : view;
-            const std::wstring keyText(key);
-            const bool skip = _wcsicmp(keyText.c_str(), L"APS5_COMPUTE_COMPILE_HELPER") == 0
-                || _wcsicmp(keyText.c_str(), L"APS5_PIPELINE_STATS") == 0;
-            const auto& libraries = ComputeCompileHelperLibraryDirectory();
-            if (!libraries.empty() && eq != std::wstring_view::npos && _wcsicmp(keyText.c_str(), L"PATH") == 0) {
-                const std::wstring path = keyText + L"=" + libraries.wstring() + L";" + std::wstring(view.substr(eq + 1));
-                environment.insert(environment.end(), path.c_str(), path.c_str() + path.size() + 1);
-            } else if (!skip) {
-                environment.insert(environment.end(), entry, entry + length + 1);
-            }
-            entry += length + 1;
-        }
-        environment.push_back(L'\0');
+        environment = VulkanDevice::ComputeCompileHelperEnvironment(block, ComputeCompileHelperLibraryDirectory());
         FreeEnvironmentStringsW(block);
     }
     SECURITY_ATTRIBUTES security{};
@@ -918,20 +910,25 @@ bool RunComputeCompileHelper(const std::filesystem::path& helper, const std::fil
     const bool listed = initialised && UpdateProcThreadAttribute(attributes, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, inherited.data(), inherited.size() * sizeof(HANDLE), nullptr, nullptr) != 0;
     if (listed) startup.lpAttributeList = attributes;
     PROCESS_INFORMATION process{};
-    static std::mutex errorModeMutex;
-    std::unique_lock errorModeLock(errorModeMutex);
-    const UINT errorMode = GetErrorMode();
-    SetErrorMode(errorMode | SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
-    const BOOL started = CreateProcessW(helper.c_str(), commandLine.data(), nullptr, nullptr, listed ? TRUE : FALSE, CREATE_NO_WINDOW | (listed ? EXTENDED_STARTUPINFO_PRESENT : 0u) | (environment.empty() ? 0u : CREATE_UNICODE_ENVIRONMENT), environment.empty() ? nullptr : environment.data(), nullptr, &startup.StartupInfo, &process);
+    const BOOL started = CreateProcessW(helper.c_str(), commandLine.data(), nullptr, nullptr, listed ? TRUE : FALSE, CREATE_SUSPENDED | CREATE_NO_WINDOW | (listed ? EXTENDED_STARTUPINFO_PRESENT : 0u) | (environment.empty() ? 0u : CREATE_UNICODE_ENVIRONMENT), environment.empty() ? nullptr : environment.data(), nullptr, &startup.StartupInfo, &process);
     const DWORD startError = started ? 0u : GetLastError();
-    SetErrorMode(errorMode);
-    errorModeLock.unlock();
     if (initialised) DeleteProcThreadAttributeList(attributes);
     if (nullIn != INVALID_HANDLE_VALUE) CloseHandle(nullIn);
     if (nullOut != INVALID_HANDLE_VALUE) CloseHandle(nullOut);
     if (errorOut != INVALID_HANDLE_VALUE) CloseHandle(errorOut);
     if (!started) {
         error = std::string(ComputeCompileHelperStartFailure) + "CreateProcessW failed with error " + std::to_string(startError);
+        return false;
+    }
+    const LONG modeStatus = SetHelperHardErrorMode(process.hProcess);
+    const DWORD resumed = modeStatus >= 0 ? ResumeThread(process.hThread) : static_cast<DWORD>(-1);
+    if (resumed == static_cast<DWORD>(-1)) {
+        const DWORD resumeError = modeStatus >= 0 ? GetLastError() : 0u;
+        TerminateProcess(process.hProcess, 1);
+        WaitForSingleObject(process.hProcess, static_cast<DWORD>(std::chrono::duration_cast<std::chrono::milliseconds>(ComputeCompileHelperStopWait).count()));
+        CloseHandle(process.hThread);
+        CloseHandle(process.hProcess);
+        error = std::string(ComputeCompileHelperStartFailure) + (modeStatus < 0 ? "its error mode could not be set (status " + HexCode(static_cast<ULONG>(modeStatus)) + ")" : "ResumeThread failed with error " + std::to_string(resumeError));
         return false;
     }
     const auto deadline = std::chrono::steady_clock::now() + timeout;
@@ -1544,6 +1541,7 @@ struct VulkanDevice::State {
     ComputeHelperSlots computeHelperSlots;
     std::atomic<std::uint64_t> computePipelinesCompiledByHelper{0};
     std::atomic<std::uint64_t> computeHelperCapturesNotPrepared{0};
+    std::atomic<std::uint64_t> computeHelperRuns{0};
     std::atomic<bool> computeHelperJournalCancelled{false};
     std::atomic<bool> computeHelperUnstartable{false};
     std::unique_ptr<Graphics::DescriptorCache> descriptorCache;
@@ -3925,7 +3923,11 @@ std::uint64_t VulkanDevice::ComputeHelperCapturesNotPrepared() const {
     return state->computeHelperCapturesNotPrepared.load(std::memory_order_relaxed);
 }
 
-bool VulkanDevice::RunComputeCompileHelperOnceMore(const std::filesystem::path& helper, const std::filesystem::path& capturePath, const std::filesystem::path& cacheOutPath, std::string& error, unsigned& runs, const std::function<void(std::uint64_t)>& observe, const std::function<ComputeHelperMemory::Admission()>& awaitRoom, std::string_view label, const std::function<void(const std::string&)>& log, const std::function<bool()>& cancelled) {
+std::uint64_t VulkanDevice::ComputeHelperRuns() const {
+    return state->computeHelperRuns.load(std::memory_order_relaxed);
+}
+
+bool VulkanDevice::RunComputeCompileHelperOnceMore(const std::filesystem::path& helper, const std::filesystem::path& capturePath, const std::filesystem::path& cacheOutPath, std::string& error, unsigned& runs, const std::function<void(std::uint64_t)>& observe, const std::function<ComputeHelperMemory::Admission()>& awaitRoom, std::string_view label, const std::function<void(const std::string&)>& log, const std::function<bool()>& cancelled, const std::function<bool()>& unstartable) {
     const auto say = [&](const std::string& line) {
         if (log) log(line);
         else std::fprintf(stderr, "%s\n", line.c_str());
@@ -3938,6 +3940,11 @@ bool VulkanDevice::RunComputeCompileHelperOnceMore(const std::filesystem::path& 
         const auto waitStarted = std::chrono::steady_clock::now();
         const auto admission = awaitRoom ? awaitRoom() : ComputeHelperMemory::Admission{};
         const auto waited = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - waitStarted).count();
+        if (unstartable && unstartable()) {
+            --runs;
+            error = std::string(ComputeCompileHelperStartFailure) + "another build found that it cannot start" + (first.empty() ? std::string() : "; the first run: " + first);
+            return false;
+        }
         const auto held = " after waiting " + std::to_string(waited) + " ms for a helper slot and host memory" + (admission.room ? std::string() : std::string(", which still had no room after ") + std::to_string(ComputeCompileHelperRetryWait.count()) + " s, so it starts anyway");
         if (runs == 2) say("[compute-helper] " + name + ": the helper's second run starts" + held);
         else if (admission.waited || !admission.room) say("[compute-helper] " + name + ": the helper starts" + held);
@@ -3950,7 +3957,7 @@ bool VulkanDevice::RunComputeCompileHelperOnceMore(const std::filesystem::path& 
         }
         const bool silent = error.starts_with("helper exited with code ") && error.find("compute pipeline replay:") == std::string::npos;
         if (runs >= 2 || !silent || (cancelled && cancelled())) {
-            if (!first.empty()) error = "the helper failed twice: " + error + "; the first run: " + first;
+            if (!first.empty()) error = (error.starts_with(ComputeCompileHelperStartFailure) ? error : "the helper failed twice: " + error) + "; the first run: " + first;
             return false;
         }
         first = error;
@@ -3990,6 +3997,35 @@ std::filesystem::path VulkanDevice::ComputeCompileHelperLibraries(const std::fil
     std::error_code error;
     return std::filesystem::is_directory(directory, error) ? directory : std::filesystem::path{};
 }
+
+#ifdef _WIN32
+std::vector<wchar_t> VulkanDevice::ComputeCompileHelperEnvironment(const wchar_t* block, const std::filesystem::path& libraries) {
+    std::vector<wchar_t> environment;
+    const auto add = [&](std::wstring_view entry) {
+        environment.insert(environment.end(), entry.begin(), entry.end());
+        environment.push_back(L'\0');
+    };
+    bool hasPath = false;
+    for (const wchar_t* entry = block; entry != nullptr && *entry != L'\0';) {
+        const std::wstring_view view(entry);
+        const auto eq = view.find(L'=', 1);
+        const std::wstring key(eq != std::wstring_view::npos ? view.substr(0, eq) : view);
+        entry += view.size() + 1;
+        if (_wcsicmp(key.c_str(), L"APS5_COMPUTE_COMPILE_HELPER") == 0 || _wcsicmp(key.c_str(), L"APS5_PIPELINE_STATS") == 0) continue;
+        if (eq != std::wstring_view::npos && _wcsicmp(key.c_str(), L"PATH") == 0) {
+            hasPath = true;
+            if (!libraries.empty()) {
+                add(key + L"=" + libraries.wstring() + L";" + std::wstring(view.substr(eq + 1)));
+                continue;
+            }
+        }
+        add(view);
+    }
+    if (!hasPath && !libraries.empty()) add(L"PATH=" + libraries.wstring());
+    environment.push_back(L'\0');
+    return environment;
+}
+#endif
 
 void VulkanDevice::RemoveComputeCompileHelperDirectory(const std::filesystem::path& directory) noexcept {
     RemoveComputeCompileHelperDirectories(directory);
@@ -8224,7 +8260,8 @@ std::shared_ptr<ComputePipelineObjects> VulkanDevice::createComputePipeline(cons
                             unsigned runs = 0;
                             char label[96];
                             std::snprintf(label, sizeof(label), "0x%llx (%zu SPIR-V words)", static_cast<unsigned long long>(programAddress), spirvWords);
-                            ran = RunComputeCompileHelperOnceMore(state->computeCompileHelper, capturePath, cacheOutPath, helperError, runs, [&](std::uint64_t used) { memoryScope.NoteUsed(used); }, awaitRoom, label, {}, cancelled);
+                            ran = RunComputeCompileHelperOnceMore(state->computeCompileHelper, capturePath, cacheOutPath, helperError, runs, [&](std::uint64_t used) { memoryScope.NoteUsed(used); }, awaitRoom, label, {}, cancelled, [this] { return state->computeHelperUnstartable.load(std::memory_order_relaxed); });
+                            state->computeHelperRuns.fetch_add(runs, std::memory_order_relaxed);
                         }
                         if (!ran && cancelled()) throw ComputeHelperCancelled();
                         if (ran) {
