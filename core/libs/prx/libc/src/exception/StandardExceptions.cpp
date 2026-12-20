@@ -81,12 +81,12 @@ void ReleaseMessage(const char* message) {
     }
 }
 void DestroyPlain(ExceptionObject*) {}
-void DeletePlain(ExceptionObject* object) { std::free(object); }
+void DeletePlain(ExceptionObject* object) { _ZdlPv_nid_postfix(object); }
 void DestroyMessage(ExceptionObject* object) { ReleaseMessage(object->message); object->message = nullptr; }
 static void APS5_VABI DestroyGuestMessage_nid_no_patch(void* object) {
     DestroyMessage(static_cast<ExceptionObject*>(object));
 }
-void DeleteMessage(ExceptionObject* object) { DestroyMessage(object); std::free(object); }
+void DeleteMessage(ExceptionObject* object) { DestroyMessage(object); _ZdlPv_nid_postfix(object); }
 const char* PlainWhat(const ExceptionObject* object) {
     const void* vtable = nullptr;
     std::memcpy(&vtable, object, sizeof(vtable));
@@ -502,10 +502,10 @@ void APS5_VABI _ZNSt3__112bad_weak_ptrD1Ev_nid_postfix(LibcException::ExceptionO
     LibcException::DestroyPlain(self);
 }
 
-constinit const LibcException::TypeRecord _ZTINSt3__112bad_weak_ptrE_nid_postfix {
+extern constinit const LibcException::TypeRecord _ZTINSt3__112bad_weak_ptrE_nid_postfix {
     LibcException::SingleTypeVtable + 2, "NSt3__112bad_weak_ptrE", &_ZTISt9exception_nid_postfix,
 };
-constinit const LibcException::ExceptionVtable _ZTVNSt3__112bad_weak_ptrE_nid_postfix {
+extern constinit const LibcException::ExceptionVtable _ZTVNSt3__112bad_weak_ptrE_nid_postfix {
     0, &_ZTINSt3__112bad_weak_ptrE_nid_postfix, _ZNSt3__112bad_weak_ptrD1Ev_nid_postfix,
     LibcException::GuestDeletePlain_nid_no_patch, LibcException::GuestPlainWhat_nid_no_patch,
 };
@@ -668,6 +668,7 @@ void APS5_VABI _ZNSt11range_errorD0Ev_nid_postfix(LibcException::ExceptionObject
 LibcException::TypeRecord _ZTISt14overflow_error_nid_postfix {LibcException::SingleTypeVtable + 2, "St14overflow_error", &_ZTISt13runtime_error_nid_postfix};
 LibcException::ExceptionVtable _ZTVSt14overflow_error_nid_postfix {0, &_ZTISt14overflow_error_nid_postfix, LibcException::GuestDestroyMessage_nid_no_patch, LibcException::GuestDeleteMessage_nid_no_patch, LibcException::GuestMessageWhat_nid_no_patch};
 void APS5_VABI _ZNSt14overflow_errorD1Ev_nid_postfix(LibcException::ExceptionObject* self) { LibcException::DestroyMessage(self); }
+void APS5_VABI _ZNSt14overflow_errorC1EPKc_nid_postfix(LibcException::ExceptionObject* self, const char* message) { LibcException::Construct(self, _ZTVSt14overflow_error_nid_postfix, message); }
 
 LibcException::TypeRecord _ZTISt15underflow_error_nid_postfix {LibcException::SingleTypeVtable + 2, "St15underflow_error", &_ZTISt13runtime_error_nid_postfix};
 LibcException::ExceptionVtable _ZTVSt15underflow_error_nid_postfix {0, &_ZTISt15underflow_error_nid_postfix, LibcException::GuestDestroyMessage_nid_no_patch, LibcException::GuestDeleteMessage_nid_no_patch, LibcException::GuestMessageWhat_nid_no_patch};
@@ -848,7 +849,7 @@ static std::string WhatArgument(const char* what) {
 }
 
 extern "C" {
-constinit const LibcException::TypeRecord _ZTINSt3__114error_categoryE_nid_postfix {
+extern constinit const LibcException::TypeRecord _ZTINSt3__114error_categoryE_nid_postfix {
     LibcException::ClassTypeVtable + 2, "NSt3__114error_categoryE", nullptr,
 };
 void APS5_VABI _ZNSt3__114error_categoryD2Ev_nid_postfix(LibcException::CategoryObject*) noexcept {}
@@ -856,7 +857,7 @@ const LibcException::CategoryObject* APS5_VABI _ZNSt3__116generic_categoryEv_nid
     return &LibcException::Libcxx::GenericCategory;
 }
 
-constinit const LibcException::TypeRecord _ZTINSt3__112system_errorE_nid_postfix {
+extern constinit const LibcException::TypeRecord _ZTINSt3__112system_errorE_nid_postfix {
     LibcException::SingleTypeVtable + 2, "NSt3__112system_errorE", &_ZTISt13runtime_error_nid_postfix,
 };
 void APS5_VABI _ZNSt3__112system_errorD1Ev_nid_postfix(LibcException::LibcxxSystemErrorObject* self) noexcept {
@@ -865,7 +866,7 @@ void APS5_VABI _ZNSt3__112system_errorD1Ev_nid_postfix(LibcException::LibcxxSyst
 void APS5_VABI _ZNSt3__112system_errorD2Ev_nid_postfix(LibcException::LibcxxSystemErrorObject* self) noexcept {
     LibcException::DestroyMessage(&self->base);
 }
-constinit const LibcException::ExceptionVtable _ZTVNSt3__112system_errorE_nid_postfix {
+extern constinit const LibcException::ExceptionVtable _ZTVNSt3__112system_errorE_nid_postfix {
     0, &_ZTINSt3__112system_errorE_nid_postfix, LibcException::GuestDestroyMessage_nid_no_patch,
     LibcException::GuestDeleteMessage_nid_no_patch, LibcException::GuestMessageWhat_nid_no_patch,
 };
@@ -918,18 +919,22 @@ static void ConstructFailure(LibcxxSystemErrorObject* self, std::string what, co
     ConstructSystemError(self, *code, std::move(what));
     self->base.vtable = &_ZTVNSt3__18ios_base7failureE_nid_postfix.destroy;
 }
+static void APS5_VABI DeleteFailure_nid_no_patch(ExceptionObject* self) noexcept {
+    DestroyMessage(self);
+    _ZdlPv_nid_postfix(self);
+}
 }
 
 extern "C" {
 const LibcException::CategoryObject* APS5_VABI _ZNSt3__117iostream_categoryEv_nid_postfix() noexcept {
     return &LibcException::Libcxx::IostreamCategory;
 }
-constinit const LibcException::TypeRecord _ZTINSt3__18ios_base7failureE_nid_postfix {
+extern constinit const LibcException::TypeRecord _ZTINSt3__18ios_base7failureE_nid_postfix {
     LibcException::SingleTypeVtable + 2, "NSt3__18ios_base7failureE", &_ZTINSt3__112system_errorE_nid_postfix,
 };
-constinit const LibcException::ExceptionVtable _ZTVNSt3__18ios_base7failureE_nid_postfix {
+extern constinit const LibcException::ExceptionVtable _ZTVNSt3__18ios_base7failureE_nid_postfix {
     0, &_ZTINSt3__18ios_base7failureE_nid_postfix, LibcException::GuestDestroyMessage_nid_no_patch,
-    LibcException::GuestDeleteMessage_nid_no_patch, LibcException::GuestMessageWhat_nid_no_patch,
+    LibcException::Libcxx::DeleteFailure_nid_no_patch, LibcException::GuestMessageWhat_nid_no_patch,
 };
 void APS5_VABI _ZNSt3__18ios_base7failureC1EPKcRKNS_10error_codeE_nid_postfix(
     LibcException::LibcxxSystemErrorObject* self, const char* what, const LibcException::LibcxxErrorCode* code) {
@@ -1103,7 +1108,7 @@ static void APS5_VABI DestroyFutureError_nid_no_patch(LibcException::FutureError
 }
 static void APS5_VABI DeleteFutureError_nid_no_patch(LibcException::FutureErrorObject* self) {
     DestroyFutureErrorString(&self->message);
-    std::free(self);
+    _ZdlPv_nid_postfix(self);
 }
 static const char* APS5_VABI FutureErrorWhat_nid_no_patch(const LibcException::FutureErrorObject* self) {
     return LibcException::FutureErrorMessage(self->code.value);
@@ -1194,7 +1199,7 @@ void DestroyFilesystemError(ExceptionObject* object) {
     DestroyMessage(object);
 }
 static void APS5_VABI GuestDestroyFilesystemError_nid_no_patch(ExceptionObject* object) { DestroyFilesystemError(object); }
-static void APS5_VABI GuestDeleteFilesystemError_nid_no_patch(ExceptionObject* object) { DestroyFilesystemError(object); std::free(object); }
+static void APS5_VABI GuestDeleteFilesystemError_nid_no_patch(ExceptionObject* object) { DestroyFilesystemError(object); _ZdlPv_nid_postfix(object); }
 static void APS5_VABI DestroyThrownFilesystemError_nid_no_patch(void* object) { DestroyFilesystemError(static_cast<ExceptionObject*>(object)); }
 const TypeRecord FilesystemErrorType {SingleTypeVtable + 2, "NSt10filesystem16filesystem_errorE", &_ZTISt12system_error_nid_postfix};
 const ExceptionVtable FilesystemError {0, &FilesystemErrorType, GuestDestroyFilesystemError_nid_no_patch, GuestDeleteFilesystemError_nid_no_patch, GuestMessageWhat_nid_no_patch};

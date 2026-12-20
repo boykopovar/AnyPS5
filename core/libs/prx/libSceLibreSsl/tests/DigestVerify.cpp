@@ -44,8 +44,14 @@ struct ForeignKeyContext {
 };
 
 static_assert(sizeof(PkeyHeader) == 56);
+static_assert(offsetof(PkeyHeader, type) == 0);
+static_assert(offsetof(PkeyHeader, saveType) == 4);
 static_assert(offsetof(PkeyHeader, references) == 8);
+static_assert(offsetof(PkeyHeader, ameth) == 16);
+static_assert(offsetof(PkeyHeader, engine) == 24);
 static_assert(offsetof(PkeyHeader, key) == 32);
+static_assert(offsetof(PkeyHeader, saveParameters) == 40);
+static_assert(offsetof(PkeyHeader, attributes) == 48);
 static_assert(sizeof(EvpMdContext) == 48);
 static_assert(offsetof(EvpMdContext, pkeyContext) == 32);
 static_assert(sizeof(LibreSslOcspSingleResponse) == 40);
@@ -654,6 +660,25 @@ void OcspSingleStatusFieldReads() {
     }
 }
 
+void PkeyNewLayoutAndInitialization() {
+    ERR_clear_error_nid_postfix();
+    void* pkey = EVP_PKEY_new_nid_postfix();
+    Require(pkey != nullptr, "EVP_PKEY_new allocates a key object");
+    RequireErrors({}, "successful EVP_PKEY_new queues no error");
+    PkeyHeader expected {};
+    std::memset(&expected, 0, sizeof(expected));
+    expected.references = 1;
+    expected.saveParameters = 1;
+    Require(std::memcmp(pkey, &expected, sizeof(expected)) == 0,
+        "EVP_PKEY_new initializes all 56 bytes including padding");
+    const auto* header = static_cast<const PkeyHeader*>(pkey);
+    Require(header->type == 0 && header->saveType == 0 && header->references == 1 &&
+        header->ameth == nullptr && header->engine == nullptr && header->key == nullptr &&
+        header->saveParameters == 1 && header->attributes == nullptr,
+        "EVP_PKEY_new sets LibreSSL 2.5.4 default field values");
+    EVP_PKEY_free_nid_postfix(pkey);
+}
+
 void ReleaseKey(const Key& key) {
     EVP_PKEY_free_nid_postfix(key.pkey);
 }
@@ -662,14 +687,22 @@ int allocations = 0;
 int callocs = 0;
 int frees = 0;
 int failAllocationAt = 0;
+std::size_t lastAllocationSize = 0;
+bool fillAllocationWithPattern = false;
+void* fixedAllocation = nullptr;
 
 void* APS5_VABI Allocate_nid_no_patch(std::size_t size) {
+    lastAllocationSize = size;
     if (++allocations == failAllocationAt) return nullptr;
-    return std::malloc(size);
+    if (fixedAllocation) return fixedAllocation;
+    void* pointer = std::malloc(size);
+    if (pointer && fillAllocationWithPattern) std::memset(pointer, 0xa5, size);
+    return pointer;
 }
 
 void APS5_VABI Free_nid_no_patch(void* pointer) {
     if (pointer) ++frees;
+    if (pointer && pointer == fixedAllocation) return;
     std::free(pointer);
 }
 
@@ -691,8 +724,76 @@ void RegisterHeap() {
     ApplicationHeapRegister_nid_no_patch(api.data());
 }
 
+void PkeyNewAllocator() {
+    PkeyHeader expected {};
+    std::memset(&expected, 0, sizeof(expected));
+    expected.references = 1;
+    expected.saveParameters = 1;
+
+    ERR_clear_error_nid_postfix();
+    allocations = callocs = frees = 0;
+    lastAllocationSize = 0;
+    fillAllocationWithPattern = true;
+    void* dirtyKey = EVP_PKEY_new_nid_postfix();
+    fillAllocationWithPattern = false;
+    Require(dirtyKey != nullptr && allocations == 1 && callocs == 0 && lastAllocationSize == sizeof(PkeyHeader),
+        "EVP_PKEY_new allocates 56 bytes via malloc");
+    Require(std::memcmp(dirtyKey, &expected, sizeof(expected)) == 0,
+        "EVP_PKEY_new zeroes all fields and padding over dirty memory");
+    RequireErrors({}, "EVP_PKEY_new queues no error on success");
+    EVP_PKEY_free_nid_postfix(dirtyKey);
+    Require(frees == 1, "EVP_PKEY_free releases the key allocated by EVP_PKEY_new");
+
+    ERR_clear_error_nid_postfix();
+    allocations = callocs = frees = 0;
+    failAllocationAt = 1;
+    errno = 71;
+    Require(EVP_PKEY_new_nid_postfix() == nullptr, "EVP_PKEY_new returns null on allocation failure");
+    failAllocationAt = 0;
+    Require(errno == 12, "EVP_PKEY_new propagates allocator ENOMEM errno on allocation failure");
+    Require(allocations == 1 && callocs == 0 && frees == 0,
+        "failed EVP_PKEY_new makes one allocation attempt and frees nothing");
+    RequireErrors({MallocFailure}, "failed EVP_PKEY_new queues ERR_R_MALLOC_FAILURE");
+
+    GuardedPage page;
+    fixedAllocation = page.Base();
+    GuardedPage::Protect(page.Base(), page.Size(), true, false);
+    AccessHookState writeState {
+        reinterpret_cast<std::uintptr_t>(page.Base()),
+        reinterpret_cast<std::uintptr_t>(page.Base()) + sizeof(PkeyHeader),
+        page.Base(),
+        page.Size(),
+        0,
+    };
+    activeWriteHook = &writeState;
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&TestWriteHook);
+    allocations = callocs = frees = 0;
+    errno = 71;
+    void* watchedKey = EVP_PKEY_new_nid_postfix();
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+    activeWriteHook = nullptr;
+    Require(watchedKey == page.Base() && errno == 71 && writeState.hits >= 1,
+        "EVP_PKEY_new writes initial layout through guest write guard");
+    Require(std::memcmp(watchedKey, &expected, sizeof(expected)) == 0,
+        "watched EVP_PKEY_new initializes full 56-byte layout");
+    EVP_PKEY_free_nid_postfix(watchedKey);
+    Require(frees == 1, "watched EVP_PKEY_new allocation is freed");
+
+    GuardedPage::Protect(page.Base(), page.Size(), true, false);
+    ERR_clear_error_nid_postfix();
+    allocations = callocs = frees = 0;
+    errno = 71;
+    RequireThrows([] { EVP_PKEY_new_nid_postfix(); }, "EVP_PKEY_new throws when allocator returns unwritable memory");
+    Require(errno == 71, "unwritable EVP_PKEY_new preserves errno");
+    Require(allocations == 1 && frees == 1, "unwritable EVP_PKEY_new frees the allocated block before throwing");
+    RequireErrors({}, "unwritable EVP_PKEY_new queues no OpenSSL error");
+    fixedAllocation = nullptr;
+    GuardedPage::Protect(page.Base(), page.Size(), true, true);
+}
+
 void Allocator() {
     RegisterHeap();
+    PkeyNewAllocator();
     allocations = callocs = frees = 0;
     const Key key = LoadKey();
     const int keyBlocks = allocations - frees;
@@ -763,6 +864,7 @@ int main(int argc, char** argv) {
     CopyAndCleanup(key);
     OcspSingleStatusFieldReads();
     GuestPointers(key);
+    PkeyNewLayoutAndInitialization();
     ReleaseKey(key);
     return 0;
 }

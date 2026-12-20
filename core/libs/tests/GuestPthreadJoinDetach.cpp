@@ -6,6 +6,8 @@
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <stdexcept>
 #include <mutex>
 #include <thread>
 #ifdef _WIN32
@@ -17,6 +19,16 @@
 
 static constexpr int SCE_OK = 0;
 static constexpr int GuestEfault = 14;
+
+template <typename Call>
+static bool Faults(Call call) {
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        return std::strstr(error.what(), "faults on") != nullptr;
+    }
+    return false;
+}
 
 static void Require(bool condition, const char* message) {
     if (!condition) {
@@ -96,7 +108,7 @@ static void CheckBadPointers() {
     Joinee waiting;
     Require(scePthreadCreate(&waiting.thread, nullptr, Wait, &waiting, "waiting") == SCE_OK, "create a thread to time out on");
     for (void* pointer : bad) {
-        Require(pthread_timedjoin_np_nid_postfix(waiting.thread, nullptr, static_cast<const KernelTimespec*>(pointer)) == GuestEfault, "an unreadable deadline gives EFAULT");
+        Require(Faults([&] { pthread_timedjoin_np_nid_postfix(waiting.thread, nullptr, static_cast<const KernelTimespec*>(pointer)); }), "an unreadable deadline faults");
     }
     Require(pthread_timedjoin_np_nid_postfix(waiting.thread, nullptr, nullptr) == 22, "a null deadline keeps giving EINVAL");
     waiting.release.store(true);

@@ -420,6 +420,7 @@ set(agcDriverSources
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/HostHdr.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/Driver/DeviceAccess.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/Driver/Diagnostics.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/Driver/Dispatch/CapturedChunks.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/Driver/Dispatch/DataHitVerification.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/Driver/Dispatch/Dispatch.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/Driver/Dispatch/DispatchAhead.cpp
@@ -465,6 +466,7 @@ set(agcDriverSources
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/Driver/Queues/StallPrompt.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/Driver/Queues/SubmissionRing.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/Driver/Queues/WorkerAffinity.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/Driver/Shaders/OffsetTwins.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/Driver/Shaders/ShaderDiagnostics.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/Driver/Shaders/ShaderRegistry.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/Driver/Synchronization/DeferredLabels.cpp
@@ -524,6 +526,8 @@ set(agcDriverSources
         ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/PipelineCache.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/PipelineJournal.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/RuntimeSwitches.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/PipelineInputs.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/PipelineInputRecording.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/Resources.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/CommandCheckpoints.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/DeferredDestruction.cpp
@@ -914,7 +918,7 @@ endfunction()
 
 if(BUILD_TESTING)
     foreach(agcTest IN LISTS agcExecutionTests)
-        if(agcTest STREQUAL "agc_driver_constant_store_tests" OR agcTest STREQUAL "agc_driver_flat_apertures_tests" OR agcTest STREQUAL "agc_driver_pipeline_optimized_readback_tests" OR agcTest STREQUAL "agc_driver_rcp_hardware_tests" OR (NOT WIN32 AND agcTest STREQUAL "agc_driver_submit_cause_summary_tests"))
+        if(agcTest STREQUAL "agc_driver_constant_store_tests" OR agcTest STREQUAL "agc_driver_flat_apertures_tests" OR agcTest STREQUAL "agc_driver_pipeline_optimized_readback_tests" OR agcTest STREQUAL "agc_driver_rcp_hardware_tests" OR agcTest STREQUAL "agc_driver_root_hardware_tests" OR agcTest STREQUAL "agc_driver_transcendental_hardware_tests" OR (NOT WIN32 AND agcTest STREQUAL "agc_driver_submit_cause_summary_tests"))
             continue()
         endif()
         agc_add_default_test(${agcTest})
@@ -1196,6 +1200,47 @@ if(MINGW)
                 VERBATIM
         )
     endforeach()
+endif()
+
+add_executable(agc_pipeline_journal_replay EXCLUDE_FROM_ALL tools/PipelineJournalReplay.cpp)
+target_include_directories(agc_pipeline_journal_replay PRIVATE
+        ${LIBS_INCLUDE_DIR}
+        ${CMAKE_SOURCE_DIR}/core/shader/recompiler
+        ${ANYPS5_VULKAN_HEADERS_INCLUDE_DIR}
+        ${ANYPS5_SPIRV_HEADERS_INCLUDE_DIR}
+)
+target_link_libraries(agc_pipeline_journal_replay PRIVATE libSceAgcDriver libc)
+set_target_properties(agc_pipeline_journal_replay PROPERTIES CXX_EXTENSIONS OFF)
+if(MINGW)
+    target_link_options(agc_pipeline_journal_replay PRIVATE -municode)
+endif()
+configure_windows_unwind(agc_pipeline_journal_replay)
+
+if(BUILD_TESTING AND Python3_Interpreter_FOUND)
+    add_test_executable(agc_pipeline_journal_replay_fixture tests/PipelineJournalReplayFixture.cpp)
+    target_include_directories(agc_pipeline_journal_replay_fixture PRIVATE
+            ${LIBS_INCLUDE_DIR}
+            ${CMAKE_SOURCE_DIR}/core/shader/recompiler
+            ${ANYPS5_VULKAN_HEADERS_INCLUDE_DIR}
+            ${ANYPS5_SPIRV_HEADERS_INCLUDE_DIR})
+    target_link_libraries(agc_pipeline_journal_replay_fixture PRIVATE libSceAgcDriver libc)
+    configure_windows_unwind(agc_pipeline_journal_replay_fixture)
+    add_dependencies(agc_pipeline_journal_replay_fixture agc_pipeline_journal_replay)
+
+    set(journalReplayTestScript ${CMAKE_CURRENT_SOURCE_DIR}/tests/PipelineJournalReplayCli.py)
+    add_test(NAME agc_pipeline_journal_replay_existing_root
+            COMMAND "${Python3_EXECUTABLE}" "${journalReplayTestScript}" existing-root --
+                    $<TARGET_FILE:agc_pipeline_journal_replay_fixture> $<TARGET_FILE:agc_pipeline_journal_replay>)
+    add_test(NAME agc_pipeline_journal_replay_cache_lifecycle
+            COMMAND "${Python3_EXECUTABLE}" "${journalReplayTestScript}" cache-lifecycle --
+                    $<TARGET_FILE:agc_pipeline_journal_replay_fixture> $<TARGET_FILE:agc_pipeline_journal_replay>)
+    set_tests_properties(agc_pipeline_journal_replay_existing_root PROPERTIES TIMEOUT 30)
+    set_tests_properties(agc_pipeline_journal_replay_cache_lifecycle PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
+    if(WIN32)
+        set_tests_properties(agc_pipeline_journal_replay_existing_root agc_pipeline_journal_replay_cache_lifecycle
+                PROPERTIES ENVIRONMENT_MODIFICATION
+                "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>;PATH=path_list_prepend:$<TARGET_FILE_DIR:agc_pipeline_journal_replay_fixture>")
+    endif()
 endif()
 
 add_executable(agc_compute_pipeline_replay EXCLUDE_FROM_ALL tools/ComputePipelineReplay.cpp)

@@ -3,6 +3,7 @@ import contextlib
 import errno
 import importlib.util
 import hashlib
+import heapq
 import json
 import os
 import re
@@ -1504,7 +1505,7 @@ def details(icon, title, column, items):
     if not items:
         return []
     rows = [f"<details>\n<summary>{icon} {len(items)} {title}</summary>\n", f"| {column} | Name |", "| - | - |"]
-    rows += [f"| {group} | `{name}` |" for group, name in sorted(items)[:REPORT_ROWS]]
+    rows += [f"| {group} | `{name}` |" for group, name in heapq.nsmallest(REPORT_ROWS, items)]
     if len(items) > REPORT_ROWS:
         rows.append(f"| ... | {len(items) - REPORT_ROWS} more |")
     return rows + ["\n</details>"]

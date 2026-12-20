@@ -4,6 +4,7 @@
 #include "SpirvBackend/SpirvMemory/SpirvConstants.hpp"
 #include "SpirvBackend/SpirvEmitterHelpers.hpp"
 #include "PipelineSpecialization.hpp"
+#include "RdnaDecoder/RdnaDescriptorFormat.hpp"
 #include <spirv/unified1/spirv.hpp>
 #include <algorithm>
 #include <stdexcept>
@@ -66,6 +67,21 @@ std::uint32_t RuntimeMipCount(SpirvEmitterState& state, std::uint32_t resource) 
     const auto first = EmitAndConstant(state, Binary(state, spv::OpShiftRightLogical, TypeU32(state), word, ConstantU32(state, 12u)), 0xfu);
     const auto last = EmitAndConstant(state, Binary(state, spv::OpShiftRightLogical, TypeU32(state), word, ConstantU32(state, 16u)), 0xfu);
     return Binary(state, spv::OpIAdd, TypeU32(state), Binary(state, spv::OpISub, TypeU32(state), last, first), ConstantU32(state, 1u));
+}
+
+std::uint32_t CubeFaceLimit(SpirvEmitterState& state, std::uint32_t resource) {
+    if (!state.registrationModules) return state.module.SpecializationConstant(TypeU32(state), PipelineSpecialization::CubeFaceLimitBase + resource, 0u);
+    const auto descriptorDword = offsetof(RuntimeAbi::ResourceMetadata, descriptor) / sizeof(std::uint32_t);
+    const auto typeWord = RuntimeImageDword(state, resource, descriptorDword + 3u);
+    const auto word = RuntimeImageDword(state, resource, descriptorDword + 4u);
+    const auto type = EmitAndConstant(state, Binary(state, spv::OpShiftRightLogical, TypeU32(state), typeWord, ConstantU32(state, 28u)), 0xfu);
+    const auto cube = Binary(state, spv::OpIEqual, TypeBool(state), type, ConstantU32(state, static_cast<std::uint32_t>(ImageType::Cube)));
+    const auto depth = EmitAndConstant(state, Binary(state, spv::OpBitwiseAnd, TypeU32(state), word, ConstantU32(state, 0x1fffu)), 0x1fffu);
+    const auto base = EmitAndConstant(state, Binary(state, spv::OpShiftRightLogical, TypeU32(state), word, ConstantU32(state, 16u)), 0x1fffu);
+    const auto span = Binary(state, spv::OpISub, TypeU32(state), depth, base);
+    const auto shortRange = Binary(state, spv::OpLogicalAnd, TypeBool(state), Binary(state, spv::OpULessThan, TypeBool(state), base, depth), Binary(state, spv::OpULessThan, TypeBool(state), span, ConstantU32(state, 5u)));
+    const auto shortCube = Binary(state, spv::OpLogicalAnd, TypeBool(state), cube, shortRange);
+    return Select(state, TypeU32(state), shortCube, Binary(state, spv::OpIAdd, TypeU32(state), span, ConstantU32(state, 1u)), ConstantU32(state, 0u));
 }
 
 void DecorateTableNonUniform(SpirvEmitterState& state, std::uint32_t id) {
@@ -201,8 +217,16 @@ std::uint32_t LoadSamplerDescriptor(SpirvEmitterState& state, std::uint32_t samp
     }
     if (samplerResource.table != NoTable) {
         if (state.tableSamplerVariable == 0 || !state.tableAccess.active) ExitDescriptorBindingFailure(state, DescriptorBindingKind::SamplerTable, sampler, "sampler table array was not emitted");
-        const auto variant = image != nullptr && image->depthCompare ? 2u : 0u;
-        const auto element = Binary(state, spv::OpIAdd, TypeU32(state), state.tableAccess.samplerElement, ConstantU32(state, variant + (point ? 1u : 0u)));
+        const bool integerImage = image != nullptr && (image->numericClass == IrTextureNumericClass::Uint || image->numericClass == IrTextureNumericClass::Sint);
+        std::uint32_t offsetId = 0;
+        if (integerImage && state.tableAccess.samplerHasIntegerBorder != 0u) {
+            offsetId = state.module.AllocateId();
+            state.module.AddFunction(spv::OpSelect, TypeU32(state), offsetId, state.tableAccess.samplerHasIntegerBorder, ConstantU32(state, 4u), ConstantU32(state, 1u));
+        } else {
+            const std::uint32_t offset = integerImage ? 1u : ((image != nullptr && image->depthCompare ? 2u : 0u) + (point ? 1u : 0u));
+            offsetId = ConstantU32(state, offset);
+        }
+        const auto element = Binary(state, spv::OpIAdd, TypeU32(state), state.tableAccess.samplerElement, offsetId);
         const auto pointer = state.module.AllocateId();
         state.module.AddFunction(spv::OpAccessChain, pointerType, pointer, state.tableSamplerVariable, element);
         DecorateTableNonUniform(state, pointer);
