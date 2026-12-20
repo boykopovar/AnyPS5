@@ -2,6 +2,7 @@
 #include "IntermediateRepresentation/IrProgram.hpp"
 #include "Optimization/NanPayloadEliminator.hpp"
 #include "Recompiler.hpp"
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <cstddef>
@@ -272,6 +273,22 @@ int main() {
         b.keep(observed);
         b.eliminate();
         return first.Argument(0)->Opcode() == IrOpcode::NanPropagateF32 && observed.Argument(0)->Opcode() == IrOpcode::NanPropagateF32 && clamped.Argument(0)->Opcode() != IrOpcode::NanPropagateF32;
+    });
+
+    passed &= run("a clamped repair is removed beside a long chain of observed ones", [] {
+        Builder b;
+        auto& clamped = b.conditionalNanRule(b.unknown(), b.unknown());
+        b.keep(b.saturate(clamped));
+        IrValue* link = &b.unknown();
+        std::vector<IrValue*> chain;
+        for (int index = 0; index < 20; ++index) {
+            chain.push_back(&b.conditionalNanRule(*link, b.unknown()));
+            link = &b.emit(IrOpcode::BitwiseXor32, IrType::U32, {chain.back(), &b.constant(0x7f800000u)});
+        }
+        b.keep(*link);
+        const auto stats = b.eliminate();
+        const bool chainKept = std::ranges::all_of(chain, [](const IrValue* value) { return value->Argument(0)->Opcode() == IrOpcode::NanPropagateF32; });
+        return stats.removedSelects == 1u && chainKept && clamped.Argument(0)->Opcode() != IrOpcode::NanPropagateF32;
     });
 
     passed &= run("bit work on conditional repair remains observable through a clamp", [] {
