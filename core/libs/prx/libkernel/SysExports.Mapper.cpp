@@ -76,7 +76,7 @@ int APS5_VABI sceKernelWriteMapCommand(void* dst, std::uint64_t address, std::ui
 }
 
 int APS5_VABI sceKernelWriteMapCommand2(void* dst, std::uint64_t address, std::uint64_t size, std::int32_t type, std::int32_t protection, std::int32_t prt, std::uint64_t* outSize) {
-    if (prt == 0) return sceKernelWriteMapCommand(dst, address, size, static_cast<std::uint32_t>(type), static_cast<std::uint32_t>(protection), outSize);
+    if (prt == 0) return WriteAmmCommand(__func__, {static_cast<std::uint32_t>(protection)}, Apr::EncodeAmmMap(Apr::Opcode::AmmMap, address, 0, size, type, protection), dst, outSize);
     if (!InsideAmmMapRange(address, size)) return SCE_KERNEL_ERROR_EINVAL;
     if (type != 0 || protection != 0) NotImplemented_nid_no_patch("sceKernelWriteMapCommand2: a PRT map with a type or protection");
     return WriteCommand(__func__, dst, Apr::AmmUnmapCommand{{Apr::Opcode::AmmMapAsPrt, sizeof(Apr::AmmUnmapCommand)}, address & GuestAddressMask, size & AmmSizeMask}, outSize);

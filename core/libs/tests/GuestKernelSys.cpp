@@ -948,6 +948,7 @@ void CheckAmmCommandWriterFaults() {
 #define CHECK_WRITER(function, ...) check(#function, [&](void* dst, std::uint64_t* size) { return function(dst, __VA_ARGS__, size); })
     CHECK_WRITER(sceKernelWriteEventQueueOnCompletionCommand, 0x1234, 1, 2);
     CHECK_WRITER(sceKernelWriteMapCommand, address, page, 0, 0x03);
+    CHECK_WRITER(sceKernelWriteMapCommand2, address, page, 0, 0x03, 0);
     CHECK_WRITER(sceKernelWriteMapCommand2, address, page, 0, 0, 1);
     CHECK_WRITER(sceKernelWriteMapDirectCommand, address, 0, page, 0, 0x03);
     CHECK_WRITER(sceKernelWriteMapDirectWithGpuMaskIdCommand, address, 0, page, 0, 0x03, 0);
