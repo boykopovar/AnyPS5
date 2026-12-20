@@ -129,6 +129,55 @@ void TestWrite() {
     BIO_free_nid_postfix(bio);
 }
 
+void TestSetNidBeforeEncoding() {
+    const std::array<unsigned char, 1> leadingContinuation{0x80};
+    LibreSslAsn1Object named = Encoded(leadingContinuation);
+    named.nid = 6;
+    int result = 0;
+    Require(Text(named, result) == "rsaEncryption" && result == 13);
+    Require(Written(&named, result) == "rsaEncryption" && result == 13);
+    std::array<char, 16> buffer{};
+    buffer.fill('x');
+    Require(OBJ_obj2txt_nid_postfix(buffer.data(), static_cast<int>(buffer.size()), reinterpret_cast<const Asn1Object_nid_no_patch*>(&named), 1) == 0);
+    Require(buffer[0] == '\0');
+
+    named.length = 0;
+    Require(Text(named, result).empty() && result == 0);
+    Require(Written(&named, result) == "<INVALID>" && result == 9);
+
+    const LibreSslAsn1Object unnamed = Encoded(leadingContinuation);
+    Require(Text(unnamed, result).empty() && result == 0);
+    Require(Written(&unnamed, result) == "<INVALID>" && result == 9);
+}
+
+void TestEmptyTableName() {
+    int nid = 0;
+    int index = 0;
+    for (; nid < 1056; ++index) {
+        Require(index < 128);
+        const std::string oid = "1.3.6.1.4.1.99999.5." + std::to_string(index);
+        nid = OBJ_create_nid_postfix(oid.c_str(), "", "");
+        Require(nid > 0);
+    }
+    const std::array<unsigned char, 10> registered{0x2b, 0x06, 0x01, 0x04, 0x01, 0x86, 0x8d, 0x1f, 0x05, static_cast<unsigned char>(index - 1)};
+    int result = 0;
+
+    LibreSslAsn1Object numbered = Encoded(Unknown);
+    numbered.nid = nid;
+    numbered.longName = "own";
+    Require(Text(numbered, result).empty() && result == 0);
+    Require(Written(&numbered, result).empty() && result == 0);
+    std::array<char, 16> buffer{};
+    Require(OBJ_obj2txt_nid_postfix(buffer.data(), static_cast<int>(buffer.size()), reinterpret_cast<const Asn1Object_nid_no_patch*>(&numbered), 1) == 9);
+    Require(std::string(buffer.data()) == "1.2.3.4.5");
+
+    LibreSslAsn1Object matched = Encoded(registered);
+    matched.longName = "own";
+    Require(Text(matched, result).empty() && result == 0);
+    Require(Written(&matched, result).empty() && result == 0);
+    OBJ_cleanup_nid_postfix();
+}
+
 void TestAddedObjectsLongEncoding() {
     Require(OBJ_create_nid_postfix("1.3.6.1.4.1.99999.4", "aps5-text", "AnyPS5 text") > 0);
     std::vector<unsigned char> longOid(2048, 0x01);
@@ -153,6 +202,8 @@ int main() {
     ApplicationHeapRegister_nid_no_patch(heapApi.data());
     TestText();
     TestWrite();
+    TestSetNidBeforeEncoding();
+    TestEmptyTableName();
     TestAddedObjectsLongEncoding();
     return 0;
 }

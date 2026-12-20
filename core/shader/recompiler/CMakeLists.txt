@@ -320,6 +320,8 @@ function(add_shader_recompiler target runtimeTarget)
             ReadWholeFile
             RelocateVertexLayerOutput
             RetargetTableCallPointer
+            SamplerMaxLod
+            SamplerMinLod
             SetDiagnosticSink
             Recompile
             RecompileCacheKey::ContextHash
