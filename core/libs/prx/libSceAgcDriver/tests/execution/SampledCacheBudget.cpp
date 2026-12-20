@@ -1719,10 +1719,23 @@ void reportStorageHeapFull(const Context& context, bool full) {
     ReadStorageBudget(context);
 }
 
-bool inHostHeap(const Context& context, const std::weak_ptr<StorageTexture>& image, std::uint32_t heap) {
-    const auto held = image.lock();
-    const auto placed = held != nullptr ? held->MemoryHeap() : std::nullopt;
+bool inHostHeap(const Context& context, const StorageTexture& image, std::uint32_t heap) {
+    const auto placed = image.MemoryHeap();
     return placed && *placed != heap && (context.memory.memoryHeaps[*placed].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) == 0;
+}
+
+std::optional<std::weak_ptr<StorageTexture>> cachedHostStorage(const Context& context, std::uint64_t address, std::uint32_t heap) {
+    const auto image = CachedStorageSurface(context, Resource(address));
+    Require(image != nullptr, "the fixture made no storage image while the device-local heap was full");
+    if (!inHostHeap(context, *image, heap)) return std::nullopt;
+    Require(image->Cached(), "a storage image placed in a host heap was not cached");
+    return image;
+}
+
+std::weak_ptr<StorageTexture> nextHostStorage(const Context& context, std::uint64_t address, std::uint32_t heap) {
+    const auto image = CachedStorageSurface(context, Resource(address));
+    Require(image != nullptr && inHostHeap(context, *image, heap), "a storage image made while the device-local heap was full was not placed in a host heap");
+    return image;
 }
 
 bool storageCached(std::uint64_t address) {
@@ -1747,12 +1760,10 @@ bool TestStorageBudgetCachedHost(Context context) {
     auto uncached = uncachedDeviceStorage(context, block, 4, 2, heap);
     reportStorageHeapFull(context, true);
     const auto hostAddress = block.Surface(0);
-    std::weak_ptr<StorageTexture> host = CachedStorageSurface(context, Resource(hostAddress));
-    if (!inHostHeap(context, host, heap)) {
+    if (!cachedHostStorage(context, hostAddress, heap)) {
         std::puts("skipped, the device placed no storage image in a host heap");
         return false;
     }
-    Require(storageCached(hostAddress), "the fixture did not cache a storage image while the device-local heap was full");
     reportStorageHeapFull(context, false);
     const auto firstAddress = block.Surface(1);
     const auto secondAddress = block.Surface(2);
@@ -1776,16 +1787,15 @@ bool TestStorageBudgetForcedHost(Context context) {
     Block block(context);
     reportStorageHeapFull(context, true);
     const std::array addresses{block.Surface(0), block.Surface(1), block.Surface(2)};
-    std::weak_ptr<StorageTexture> oldest = CachedStorageSurface(context, Resource(addresses[0]));
-    if (!inHostHeap(context, oldest, heap)) {
+    const auto oldest = cachedHostStorage(context, addresses[0], heap);
+    if (!oldest) {
         std::puts("skipped, the device placed no storage image in a host heap");
         return false;
     }
-    const auto each = oldest.lock()->BudgetBytes();
+    const auto each = oldest->lock()->BudgetBytes();
     OverrideCacheBudgetForTest(2u * each);
     for (std::size_t index = 1; index < addresses.size(); ++index) {
-        const std::weak_ptr<StorageTexture> image = CachedStorageSurface(context, Resource(addresses[index]));
-        Require(inHostHeap(context, image, heap), "a storage image made while the device-local heap was full was not placed in a host heap");
+        nextHostStorage(context, addresses[index], heap);
     }
     const auto cachedCount = [&] { return std::count_if(addresses.begin(), addresses.end(), storageCached); };
     Require(cachedCount() == 2 && !storageCached(addresses[0]), "a forced storage budget of two images below the ceiling left " + std::to_string(cachedCount()) + " cached host-heap images");
@@ -1799,23 +1809,50 @@ bool TestStorageBudgetForcedHost(Context context) {
     return true;
 }
 
+bool TestStorageBudgetOversized(Context context) {
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    const auto heap = prepareStorageHeap(context);
+    Block block(context);
+    Recorder recorder(context);
+    recorder.Activate();
+    const auto address = block.Surface(0);
+    auto image = CachedStorageSurface(context, Resource(address));
+    Require(image != nullptr && image->MemoryHeap() == heap, "the storage image was not placed in the device-local heap");
+    const auto each = image->BudgetBytes();
+    image.reset();
+    ClearCachedTextures(context.device);
+    OverrideCacheBudgetForTest(each / 2u);
+    image = CachedStorageSurface(context, Resource(address));
+    Require(image != nullptr && image->Cached(), "a storage image larger than the forced storage budget was not cached for its first use");
+    recorder.Sync();
+    gpu.unlock();
+    gpu.lock();
+    Require(recorder.ReapForSubmission() == nullptr && storageCached(address), "the submit-time reclaim evicted a storage image its caller still holds");
+    image.reset();
+    Require(recorder.ReapForSubmission() == nullptr, "the submit-time reclaim failed");
+    Require(!storageCached(address), "an idle storage image larger than the forced storage budget stayed cached after a submission");
+    OverrideCacheBudgetForTest(0);
+    recorder.Sync();
+    std::puts("storage budget oversized image tests passed");
+    return true;
+}
+
 bool TestStorageEntriesHost(Context context) {
     const auto heap = prepareStorageHeap(context);
     Block block(context);
     auto uncached = uncachedDeviceStorage(context, block, 4, 4, heap);
     reportStorageHeapFull(context, true);
     const std::array addresses{block.Surface(0), block.Surface(1), block.Surface(2)};
-    std::weak_ptr<StorageTexture> oldest = CachedStorageSurface(context, Resource(addresses[0]));
-    if (!inHostHeap(context, oldest, heap)) {
+    const auto oldest = cachedHostStorage(context, addresses[0], heap);
+    if (!oldest) {
         std::puts("skipped, the device placed no storage image in a host heap");
         return false;
     }
-    const auto each = oldest.lock()->BudgetBytes();
+    const auto each = oldest->lock()->BudgetBytes();
     OverrideCacheBudgetForTest(3u * each);
     Require(StorageTexture::LiveBudgetBytes(context.device, heap) > 3u * each, "the uncached device-local images did not put the heap over its storage budget");
     for (std::size_t index = 1; index < addresses.size(); ++index) {
-        const std::weak_ptr<StorageTexture> image = CachedStorageSurface(context, Resource(addresses[index]));
-        Require(inHostHeap(context, image, heap), "a storage image made while the device-local heap was full was not placed in a host heap");
+        nextHostStorage(context, addresses[index], heap);
     }
     const auto cachedCount = std::count_if(addresses.begin(), addresses.end(), storageCached);
     Require(cachedCount == 2 && storageCached(addresses[2]), "a storage cache entry limit of 2 held " + std::to_string(cachedCount) + " host-heap entries while the device-local heap was over its budget");
@@ -2510,7 +2547,7 @@ int main(int argc, char** argv) {
     try {
         const std::string mode = argc > 1 ? argv[1] : "";
         const bool memory = mode == "memory";
-        const bool dynamicBudget = memory || mode == "budget-report-age" || mode == "budget-pressure" || mode == "budget-heap" || mode == "budget-storage-heap" || mode == "budget-storage-cached-host" || mode == "budget-storage-forced-host" || mode == "budget-storage-entries-host";
+        const bool dynamicBudget = memory || mode == "budget-report-age" || mode == "budget-pressure" || mode == "budget-heap" || mode == "budget-storage-heap" || mode == "budget-storage-cached-host" || mode == "budget-storage-forced-host" || mode == "budget-storage-entries-host" || mode == "budget-storage-oversized";
         if (mode == "collect-refusals" || mode == "pending-fail-count" || mode.starts_with("lookup-memo-proofs")) {
 #ifdef _WIN32
             _putenv_s("APS5_PROFILE_DRAW", "1");
@@ -2602,6 +2639,12 @@ int main(int argc, char** argv) {
             const bool ran = mode == "budget-storage-forced-host" ? TestStorageBudgetForcedHost(context) : TestStorageEntriesHost(context);
             ClearCachedTextures(context.device);
             return ran ? 0 : VulkanTestSkipped;
+        }
+        if (mode == "budget-storage-oversized") {
+            TestStorageBudgetOversized(context);
+            std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+            ClearCachedTextures(context.device);
+            return 0;
         }
         if (resources) {
             std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());

@@ -873,12 +873,26 @@ std::uint64_t reclaimIdleSampled(const SampledRelease& release) {
     return freed;
 }
 
+void reportUnreadStorageBudget(const Context& context, std::uint64_t budget) {
+    if (!MemoryAccounting::Enabled()) return;
+    static std::atomic<std::int64_t> reportedAt{std::numeric_limits<std::int64_t>::min()};
+    const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    auto previous = reportedAt.load(std::memory_order_relaxed);
+    if ((previous != std::numeric_limits<std::int64_t>::min() && now - previous < 1000) || !reportedAt.compare_exchange_strong(previous, now, std::memory_order_relaxed)) return;
+    const auto cached = storageCacheBytes(context.device);
+    const auto live = liveStorageBytes(context, largestDeviceLocalHeap(context.BudgetMemory()));
+    std::fprintf(stderr, "[gpu-memory] storage heap=none storage_cached=%llu cap=%llu selected=%llu storage_live=%llu storage_over_budget=%llu storage_over_cap=%llu\n",
+        static_cast<unsigned long long>(cached), static_cast<unsigned long long>(budget), static_cast<unsigned long long>(budget), static_cast<unsigned long long>(live),
+        static_cast<unsigned long long>(live - std::min(live, budget)), static_cast<unsigned long long>(cached - std::min(cached, budget)));
+}
+
 std::uint64_t storageBudget(const Context& context, std::uint64_t required = 0, std::optional<std::chrono::steady_clock::time_point>* calculatedAt = nullptr, bool evictsRecent = false, std::uint64_t* cachedLimit = nullptr) {
     if (calculatedAt != nullptr) calculatedAt->reset();
     const auto forced = forcedCacheBudget();
     const auto unread = [&] {
         const auto budget = forced != 0 ? forced : TextureCacheBudget(context.BudgetMemory());
         if (cachedLimit != nullptr) *cachedLimit = budget;
+        reportUnreadStorageBudget(context, budget);
         return budget;
     };
     if (forced != 0 && !MemoryAccounting::Enabled()) return unread();
@@ -1928,12 +1942,17 @@ std::uint64_t storageCacheBytes(VkDevice device) {
 }
 
 void countStorageBytes(StorageTextureCache& cache, const CachedStorageTexture& entry, bool added) {
-    if (added) cache.bytes += entry.accounted;
-    else cache.bytes -= entry.accounted;
     std::lock_guard lock(cache.deviceBytesMutex);
-    auto& bytes = cache.deviceBytes[entry.key.device];
-    bytes = added ? bytes + entry.accounted : bytes - std::min(bytes, entry.accounted);
-    if (bytes == 0) cache.deviceBytes.erase(entry.key.device);
+    if (added) {
+        cache.deviceBytes.try_emplace(entry.key.device, 0).first->second += entry.accounted;
+        cache.bytes += entry.accounted;
+        return;
+    }
+    cache.bytes -= entry.accounted;
+    const auto found = cache.deviceBytes.find(entry.key.device);
+    if (found == cache.deviceBytes.end()) return;
+    found->second -= std::min(found->second, entry.accounted);
+    if (found->second == 0) cache.deviceBytes.erase(found);
 }
 
 std::list<CachedStorageTexture>::iterator findStorage(StorageTextureCache& cache, const StorageKey& key) {
@@ -2217,10 +2236,13 @@ std::shared_ptr<StorageTexture> cachedStorageTexture(const Context& context, std
                 return !budgetHeap || (cached.key.device == context.device && cached.texture->MemoryHeap() == budgetHeap);
             };
             if (scan == cache.entries.begin()) storageBudget(context, heapRequired());
+            std::optional<std::pair<std::uint64_t, std::uint64_t>> scanned;
             while (scan != cache.entries.begin()) {
                 const auto required = heapRequired();
                 std::uint64_t cachedLimit = 0;
                 const auto budget = storageBudget(context, required, nullptr, false, &cachedLimit);
+                if (scanned && *scanned != std::pair{budget, cachedLimit} && scan != cache.entries.end()) scan = cache.entries.end();
+                scanned.emplace(budget, cachedLimit);
                 const bool heapOver = required > budget;
                 const bool limitOver = storageCacheBytes(context.device) + entry.accounted > cachedLimit;
                 const bool atAllocationLimit = !configuredCap && cache.entries.size() >= allocations;
@@ -2274,10 +2296,22 @@ std::shared_ptr<StorageTexture> cachedStorageTexture(const Context& context, std
             }
             texture = entry.texture;
             cache.entries.push_front(std::move(entry));
-            cache.index[key] = cache.entries.begin();
-            cache.byImage[texture.get()] = cache.entries.begin();
-            countStorageBytes(cache, cache.entries.front(), true);
+            try {
+                cache.index[key] = cache.entries.begin();
+                cache.byImage[texture.get()] = cache.entries.begin();
+                countStorageBytes(cache, cache.entries.front(), true);
+            } catch (...) {
+                cache.index.erase(key);
+                cache.byImage.erase(texture.get());
+                cache.entries.pop_front();
+                throw;
+            }
             texture->SetCached(true);
+            std::uint64_t cachedLimit = 0;
+            storageBudget(context, 0, nullptr, false, &cachedLimit);
+            if (storageCacheBytes(context.device) > cachedLimit && GuestMemory::GpuMutex().HeldByThisThread()) {
+                if (auto* active = Recorder::Active(); active != nullptr) active->RequestStorageReclaim();
+            }
             counters.storageCreated.fetch_add(1, std::memory_order_relaxed);
             if (profile) LookupOutcomes::Add(LookupOutcomes::StorageMade, start);
         }
