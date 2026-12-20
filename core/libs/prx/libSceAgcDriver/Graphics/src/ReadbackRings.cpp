@@ -137,7 +137,7 @@ void Hit(std::uint64_t begin, std::uint64_t end, std::uint64_t flip, bool read) 
     auto& table = Rings();
     std::lock_guard lock(table.mutex);
     for (auto& entry : table.entries) {
-        if (!entry.armed || entry.end <= begin || end <= entry.begin) continue;
+        if (!entry.armed || entry.begin != begin || entry.end != end) continue;
         entry.armed = false;
         const bool inRow = read && consecutive(entry, flip);
         if (entry.probing) {

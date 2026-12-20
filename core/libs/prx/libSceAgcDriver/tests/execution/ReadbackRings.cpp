@@ -360,6 +360,16 @@ void FailedTrapResetsTheStreak() {
     Require(PromotedRange(0), "three hits in a row after a failed trap did not promote the range");
 }
 
+void HitCountsOnlyForItsOwnRange() {
+    const RingScope scope(true, 1000);
+    ReadFrames(0, PromoteAfter - 1, 0);
+    Require(Arm(0, false, 0) == ReadbackRings::Decision::Trap, "the third label did not trap the range");
+    const auto begin = RangeAt(0) + RangeBytes / 2;
+    Require(ReadbackRings::AtLabel(begin, begin + RangeBytes, false, 0) == ReadbackRings::Decision::Trap, "a range overlapping another was not trapped");
+    ReadbackRings::Hit(begin, begin + RangeBytes, 0);
+    Require(!PromotedRange(0), "a read of an overlapping range counted toward the streak of a range whose own trap was not read");
+}
+
 void OnlyRecordedCopiesCountTowardTheProbe() {
     constexpr std::uint32_t Interval = 1;
     const RingScope scope(true, Interval);
@@ -707,6 +717,7 @@ int main() {
         ProbeOpenAcrossFlipsDemotes();
         LateHitStartsNoStreak();
         FailedTrapResetsTheStreak();
+        HitCountsOnlyForItsOwnRange();
         OnlyRecordedCopiesCountTowardTheProbe();
         WriteHitsAreNoReads();
         StoresCountOnlyAfterAStoreDecision();
