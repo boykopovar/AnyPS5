@@ -550,7 +550,6 @@ static std::optional<std::filesystem::path> RelativeComponents(const std::filesy
     auto hostPart = host.begin();
 #ifdef _WIN32
     bool folded = false;
-    std::size_t foldedRemaining = 0;
 #endif
     for (auto rootPart = root.begin(); rootPart != root.end(); ++rootPart) {
         if (rootPart->empty()) continue;
@@ -560,10 +559,7 @@ static std::optional<std::filesystem::path> RelativeComponents(const std::filesy
         const auto& right = rootPart->native();
         if (left != right) {
             if (CompareStringOrdinal(left.c_str(), static_cast<int>(left.size()), right.c_str(), static_cast<int>(right.size()), TRUE) != CSTR_EQUAL) return std::nullopt;
-            if (!folded) {
-                folded = true;
-                for (auto part = hostPart; part != host.end(); ++part) ++foldedRemaining;
-            }
+            folded = true;
         }
 #else
         if (*hostPart != *rootPart) return std::nullopt;
@@ -576,9 +572,7 @@ static std::optional<std::filesystem::path> RelativeComponents(const std::filesy
         std::size_t remaining = 0;
         for (auto part = hostPart; part != host.end(); ++part) ++remaining;
         for (std::size_t index = 0; index < remaining; ++index) hostPrefix = hostPrefix.parent_path();
-        auto foldedParent = host;
-        for (std::size_t index = 0; index < foldedRemaining; ++index) foldedParent = foldedParent.parent_path();
-        if (!CaseInsensitiveDirectoryWindows(foldedParent) && !SameDirectoryIdentity(hostPrefix, root)) return std::nullopt;
+        if (!SameDirectoryIdentity(hostPrefix, root)) return std::nullopt;
     }
 #endif
     std::filesystem::path relative;
@@ -600,6 +594,7 @@ static std::optional<std::filesystem::path> LongHostPath(const std::filesystem::
 static std::optional<std::filesystem::path> HostRelative(const std::filesystem::path& host, const std::filesystem::path& root) {
     if (const auto relative = RelativeComponents(host, root)) return relative;
 #ifdef _WIN32
+    if (host.native().find(L'~') == std::wstring::npos && root.native().find(L'~') == std::wstring::npos) return std::nullopt;
     const auto longHost = LongHostPath(host);
     const auto longRoot = LongHostPath(root);
     if (!longHost || !longRoot) return std::nullopt;

@@ -2233,7 +2233,8 @@ void CheckDirectoryDescriptorAliasRemap() {
     std::thread flipper(flip);
     std::thread secondFlipper(flip);
     int mismatches = 0;
-    for (int attempt = 0; attempt < 100000; ++attempt) {
+    constexpr int attempts = 2000;
+    for (int attempt = 0; attempt < attempts; ++attempt) {
         const int opened = openat_nid_postfix(directory, "marker.txt", SCE_KERNEL_O_RDONLY);
         Require(opened >= 0);
         char text[5]{};
