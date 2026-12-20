@@ -992,6 +992,16 @@ bool isVopcFloat64CompareOpcode(RdnaOpcode opcode) {
     }
 }
 
+bool isVopcInteger64CompareOpcodeId(std::uint32_t opcode) {
+    constexpr std::uint32_t CompareGroupMask = ~0x7u;
+    constexpr std::uint32_t SignedCompares = 0xa0u;
+    constexpr std::uint32_t SignedExecCompares = 0xb0u;
+    constexpr std::uint32_t UnsignedCompares = 0xe0u;
+    constexpr std::uint32_t UnsignedExecCompares = 0xf0u;
+    const std::uint32_t group = opcode & CompareGroupMask;
+    return group == SignedCompares || group == SignedExecCompares || group == UnsignedCompares || group == UnsignedExecCompares;
+}
+
 bool isVopcFloatCompareOpcode(RdnaOpcode opcode) {
     if (isVopcFloat64CompareOpcode(opcode)) {
         return true;
@@ -1632,6 +1642,86 @@ VopcSdwaFields decodeVopcSdwaFields(std::uint32_t modifier) {
     return fields;
 }
 
+bool isVopcIntegerCompareOpcode(RdnaOpcode opcode) {
+    switch (opcode) {
+        case RdnaOpcode::VCmpLtI16:
+        case RdnaOpcode::VCmpEqI16:
+        case RdnaOpcode::VCmpLeI16:
+        case RdnaOpcode::VCmpGtI16:
+        case RdnaOpcode::VCmpNeI16:
+        case RdnaOpcode::VCmpGeI16:
+        case RdnaOpcode::VCmpLtU16:
+        case RdnaOpcode::VCmpEqU16:
+        case RdnaOpcode::VCmpLeU16:
+        case RdnaOpcode::VCmpGtU16:
+        case RdnaOpcode::VCmpNeU16:
+        case RdnaOpcode::VCmpGeU16:
+        case RdnaOpcode::VCmpLtI32:
+        case RdnaOpcode::VCmpEqI32:
+        case RdnaOpcode::VCmpLeI32:
+        case RdnaOpcode::VCmpGtI32:
+        case RdnaOpcode::VCmpNeI32:
+        case RdnaOpcode::VCmpGeI32:
+        case RdnaOpcode::VCmpLtU32:
+        case RdnaOpcode::VCmpEqU32:
+        case RdnaOpcode::VCmpLeU32:
+        case RdnaOpcode::VCmpGtU32:
+        case RdnaOpcode::VCmpNeU32:
+        case RdnaOpcode::VCmpGeU32:
+        case RdnaOpcode::VCmpLtI64:
+        case RdnaOpcode::VCmpEqI64:
+        case RdnaOpcode::VCmpLeI64:
+        case RdnaOpcode::VCmpGtI64:
+        case RdnaOpcode::VCmpNeI64:
+        case RdnaOpcode::VCmpGeI64:
+        case RdnaOpcode::VCmpLtU64:
+        case RdnaOpcode::VCmpEqU64:
+        case RdnaOpcode::VCmpLeU64:
+        case RdnaOpcode::VCmpGtU64:
+        case RdnaOpcode::VCmpNeU64:
+        case RdnaOpcode::VCmpGeU64:
+        case RdnaOpcode::VCmpxLtI16:
+        case RdnaOpcode::VCmpxEqI16:
+        case RdnaOpcode::VCmpxLeI16:
+        case RdnaOpcode::VCmpxGtI16:
+        case RdnaOpcode::VCmpxNeI16:
+        case RdnaOpcode::VCmpxGeI16:
+        case RdnaOpcode::VCmpxLtU16:
+        case RdnaOpcode::VCmpxEqU16:
+        case RdnaOpcode::VCmpxLeU16:
+        case RdnaOpcode::VCmpxGtU16:
+        case RdnaOpcode::VCmpxNeU16:
+        case RdnaOpcode::VCmpxGeU16:
+        case RdnaOpcode::VCmpxLtI32:
+        case RdnaOpcode::VCmpxEqI32:
+        case RdnaOpcode::VCmpxLeI32:
+        case RdnaOpcode::VCmpxGtI32:
+        case RdnaOpcode::VCmpxNeI32:
+        case RdnaOpcode::VCmpxGeI32:
+        case RdnaOpcode::VCmpxLtU32:
+        case RdnaOpcode::VCmpxEqU32:
+        case RdnaOpcode::VCmpxLeU32:
+        case RdnaOpcode::VCmpxGtU32:
+        case RdnaOpcode::VCmpxNeU32:
+        case RdnaOpcode::VCmpxGeU32:
+        case RdnaOpcode::VCmpxLtI64:
+        case RdnaOpcode::VCmpxEqI64:
+        case RdnaOpcode::VCmpxLeI64:
+        case RdnaOpcode::VCmpxGtI64:
+        case RdnaOpcode::VCmpxNeI64:
+        case RdnaOpcode::VCmpxGeI64:
+        case RdnaOpcode::VCmpxLtU64:
+        case RdnaOpcode::VCmpxEqU64:
+        case RdnaOpcode::VCmpxLeU64:
+        case RdnaOpcode::VCmpxGtU64:
+        case RdnaOpcode::VCmpxNeU64:
+        case RdnaOpcode::VCmpxGeU64:
+            return true;
+        default:
+            return false;
+    }
+}
+
 bool isVopcCompareExec(RdnaOpcode opcode) {
     switch (opcode) {
         case RdnaOpcode::VCmpxLtF32:
@@ -1775,6 +1865,10 @@ void decodeVopcDpp(std::uint32_t programCounter, std::span<const std::uint32_t> 
     const auto* info = findVectorOpcodeEntry(vopcOpcodes, opcode);
     if (info == nullptr || !info->supportsDpp) {
         throw std::invalid_argument("VOPC DPP modifier is not supported for opcode");
+    }
+    constexpr std::uint32_t SourceModifierBits = 0xfu << 20u;
+    if (isVopcIntegerCompareOpcode(instruction.op) && (modifier & SourceModifierBits) != 0u) {
+        throw std::invalid_argument("VOPC DPP source modifiers are not supported for opcode");
     }
     instruction.source1 = DecodeRdnaVectorGpr(vsrc1);
     instruction.source0 = DecodeRdnaScalarSource(src0 + 256u, programCounter);
@@ -2008,7 +2102,8 @@ void applyNativeVop3F16PackModifiers(RdnaInstruction& instruction, std::uint32_t
 }
 
 bool supportsNativeVop3SourceModifiers(RdnaOpcode opcode) {
-    if (isVop1FloatSourceOpcode(opcode) || isVopcFloatCompareOpcode(opcode) || isNativeVop3F16TernaryOpcode(opcode)) {
+    if (isVop1FloatSourceOpcode(opcode) || isVopcFloatCompareOpcode(opcode) || isVopcIntegerCompareOpcode(opcode) ||
+        isNativeVop3F16TernaryOpcode(opcode)) {
         return true;
     }
     switch (opcode) {
@@ -2204,8 +2299,9 @@ void checkNativeVop3Modifiers(RdnaOpcode opcode, bool permlane, bool carryInOut,
     }
     if (carryInOut || scalarDst) {
         const bool floatCompare = scalarDst && isVopcFloatCompareOpcode(opcode);
+        const bool integerCompare = scalarDst && isVopcIntegerCompareOpcode(opcode);
         const bool divScale = opcode == RdnaOpcode::VDivScaleF32 || opcode == RdnaOpcode::VDivScaleF64;
-        if ((clamp != 0u && !isVop3BMadU64Opcode(opcode) && !isVop3BCarryOpcode(opcode) && !floatCompare) || (omod != 0u && !divScale) || (neg != 0u && !floatCompare && !divScale)) {
+        if ((clamp != 0u && !isVop3BMadU64Opcode(opcode) && !isVop3BCarryOpcode(opcode) && !floatCompare) || (omod != 0u && !divScale) || (neg != 0u && !floatCompare && !integerCompare && !divScale)) {
             throw std::invalid_argument("VOP3 source modifiers are not implemented");
         }
         return;
@@ -2466,7 +2562,7 @@ RdnaInstruction DecodeRdnaVopc(std::uint32_t programCounter, std::span<const std
 
     if (src0 == 249u) {
         instruction.op = lookupVectorOpcode(vopcOpcodes, opcode, "VOPC", opcode, "VOPC SDWA opcode is not implemented");
-        if (isVopcFloat64CompareOpcode(instruction.op)) {
+        if (isVopcFloat64CompareOpcode(instruction.op) || isVopcInteger64CompareOpcodeId(opcode)) {
             throw std::invalid_argument("VOPC SDWA modifier is not supported for opcode");
         }
         instruction.destination.kind = isVopcCompareExec(instruction.op) ? RdnaOperandKind::ExecLo : RdnaOperandKind::VccLo;
