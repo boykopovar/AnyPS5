@@ -548,10 +548,10 @@ public:
 
     ~WatchedGuestDeadline() {
         Unlink();
+        ThreadCancel::CleanupRestore(cleanupMark);
 #ifdef APS5_SLEEP_HOLD_TESTING
         if (const auto hook = Stall().watchTeardown.load()) hook();
 #endif
-        ThreadCancel::CleanupRestore(cleanupMark);
         TimedWait::DeliverDeferred();
     }
 
@@ -1058,10 +1058,6 @@ bool GuestSleepWatchesLinkedForTesting() {
 void SetGuestSleepWatchHooksForTesting(void (*locked)(), void (*teardown)()) {
     Stall().watchLocked.store(locked);
     Stall().watchTeardown.store(teardown);
-}
-
-bool GuestSleepConditionsQueuedForTesting() {
-    return ClockPause().resumed.HasWaiters() || Stall().ended.HasWaiters();
 }
 
 std::uint64_t GuestClockResumeWaitersForTesting() {

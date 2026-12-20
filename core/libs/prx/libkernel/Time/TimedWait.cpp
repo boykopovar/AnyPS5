@@ -215,15 +215,20 @@ struct Waiter {
     Waiter* previous = nullptr;
     Waiter* next = nullptr;
     Waiter* nested = nullptr;
-    Condition* condition = nullptr;
     const void* key = nullptr;
     HANDLE wake = nullptr;
     std::uint64_t shortSleepRunStartNanos = 0;
     std::uint64_t shortSleepEndNanos = 0;
-    std::atomic<bool> queued{false};
+    bool queued = false;
     bool busy = false;
 
-    ~Waiter();
+    ~Waiter() {
+        delete nested;
+        if (event) CloseHandle(event);
+        if (wake) CloseHandle(wake);
+        if (timer) CloseHandle(timer);
+        for (const auto sleepTimer : sleepTimers) if (sleepTimer) CloseHandle(sleepTimer);
+    }
 };
 
 std::atomic<void (*)()>& DrainPostHook() {
@@ -355,7 +360,6 @@ void QueueLock::unlock() noexcept {
 Waiter* Condition::enqueue() {
     Waiter* waiter = AcquireWaiter();
     std::lock_guard lock(queueLock);
-    waiter->condition = this;
     waiter->queued = true;
     waiter->next = nullptr;
     waiter->previous = tail;
@@ -486,7 +490,6 @@ Waiter* BeginPark(const void* key) {
     {
         DeliveryDeferral deferral;
         waiter = AcquireWaiter();
-        waiter->condition = nullptr;
         waiter->key = key;
         bucket.parked.fetch_add(1, std::memory_order_seq_cst);
         std::lock_guard lock(bucket.lock);
@@ -530,35 +533,6 @@ void Unpark(const void* key) {
         }
     }
     DrainApcs();
-}
-
-Waiter::~Waiter() {
-    delete nested;
-    if (queued.load(std::memory_order_seq_cst)) {
-        if (condition) {
-            std::lock_guard lock(condition->queueLock);
-            if (queued.load(std::memory_order_seq_cst)) condition->unlink(this);
-        } else {
-            auto& bucket = ParkBucketFor(key);
-            std::lock_guard lock(bucket.lock);
-            if (queued.load(std::memory_order_seq_cst)) {
-                UnlinkParked(bucket, this);
-                bucket.parked.fetch_sub(1, std::memory_order_seq_cst);
-            }
-        }
-    }
-    if (wake) {
-        std::lock_guard lock(ChangeSleepersMutex());
-        auto& sleepers = ChangeSleepers();
-        if (const auto found = std::find(sleepers.begin(), sleepers.end(), wake); found != sleepers.end()) {
-            sleepers.erase(found);
-            ChangeSleeperCount().fetch_sub(1, std::memory_order_seq_cst);
-        }
-        CloseHandle(wake);
-    }
-    if (event) CloseHandle(event);
-    if (timer) CloseHandle(timer);
-    for (const auto sleepTimer : sleepTimers) if (sleepTimer) CloseHandle(sleepTimer);
 }
 
 #else
@@ -726,16 +700,6 @@ bool SingleWaiterCondition::waitSignal(const std::uint64_t* deadlineNanos) {
 #endif
 
 #endif
-
-bool Condition::HasWaiters() {
-#ifdef _WIN32
-    if (!Coarse()) {
-        std::lock_guard lock(queueLock);
-        return head != nullptr;
-    }
-#endif
-    return coarseWaiters.load(std::memory_order_seq_cst) != 0;
-}
 
 void BindThreadWaitState(std::atomic<int>* state) {
     auto& local = WaitState();
