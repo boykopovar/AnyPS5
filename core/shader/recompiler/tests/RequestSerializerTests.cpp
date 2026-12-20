@@ -200,7 +200,19 @@ void VerifyTessellationInstancePatches() {
 
 }
 
+std::vector<std::uint8_t> Version68Bytes(std::vector<std::uint8_t> bytes) {
+    Require(bytes.size() > 29u && bytes[4] == 69u);
+    const auto replay = ShaderRecompiler::RequestSerializer{}.Deserialize(EncodeBase64(bytes));
+    const std::size_t barycentrics = replay.request.graphics.has_value() && replay.request.graphics->emulateBarycentrics ? 1u : 0u;
+    const auto at = bytes.end() - static_cast<std::ptrdiff_t>(1u + barycentrics);
+    Require(*at == (replay.request.target.meshSpannedWaves ? 1u : 0u));
+    bytes.erase(at);
+    bytes[4] = 68u;
+    return bytes;
+}
+
 std::vector<std::uint8_t> Version67Bytes(std::vector<std::uint8_t> bytes) {
+    if (bytes.size() > 4u && bytes[4] == 69u) bytes = Version68Bytes(std::move(bytes));
     Require(bytes.size() > 29u && bytes[4] == 68u);
     const auto replay = ShaderRecompiler::RequestSerializer{}.Deserialize(EncodeBase64(bytes));
     const std::size_t barycentrics = replay.request.graphics.has_value() && replay.request.graphics->emulateBarycentrics ? 1u : 0u;
@@ -220,6 +232,7 @@ std::vector<std::uint8_t> Version66Bytes(std::vector<std::uint8_t> bytes) {
 }
 
 std::vector<std::uint8_t> Version65Bytes(std::vector<std::uint8_t> bytes) {
+    if (bytes.size() > 4u && bytes[4] == 69u) bytes = Version68Bytes(std::move(bytes));
     if (bytes.size() > 4u && bytes[4] == 68u) bytes = Version67Bytes(std::move(bytes));
     if (bytes.size() > 4u && bytes[4] == 67u) bytes = Version66Bytes(std::move(bytes));
     Require(bytes.size() > 28u && bytes[4] == 66u);
@@ -281,7 +294,7 @@ void VerifySampleContexts() {
             Require(!legacy.request.context.convertedSamples && !legacy.request.context.layerRowSamples);
             if (graphics != 0u) Require(legacy.request.graphics->emulateBarycentrics == (graphics == 2u));
             const auto bytes = DecodeBase64(encoded);
-            Require(bytes[4] == 68u);
+            Require(bytes[4] == 69u);
             const auto tail = graphics == 2u ? 1u : 0u;
             auto trailing = bytes;
             trailing.push_back(0u);
@@ -921,7 +934,7 @@ int VerifyVersion56Compatibility() {
         version40[4] = 40u;
         const auto replay40 = serializer.Deserialize(EncodeBase64(version40));
         Require(!replay40.request.target.float32DenormPreserve && replay40.request.target.float32FlushToZero == !preserve);
-        for (const std::uint8_t unwritten : {58u, 59u, 60u, 61u, 69u}) {
+        for (const std::uint8_t unwritten : {58u, 59u, 60u, 61u, 70u}) {
             auto future = bytes;
             future[4] = unwritten;
             bool futureRejected = false;
@@ -1038,10 +1051,15 @@ int VerifyVersion56Compatibility() {
         request.target.spannedAnySubgroup = spanned;
         request.target.windowSelects = !spanned;
         request.target.splitWaveGroups = spanned;
-        const auto version68 = DecodeBase64(serializer.Serialize(request));
+        request.target.meshSpannedWaves = spanned;
+        const auto version69 = DecodeBase64(serializer.Serialize(request));
+        Require(version69[4] == 69u && version69.back() == (spanned ? 1u : 0u));
+        const auto replay69 = serializer.Deserialize(EncodeBase64(version69));
+        Require(replay69.request.target.spannedAnySubgroup == spanned && replay69.request.target.windowSelects == !spanned && replay69.request.target.splitWaveGroups == spanned && replay69.request.target.meshSpannedWaves == spanned);
+        const auto version68 = Version68Bytes(version69);
         Require(version68[4] == 68u && version68.back() == (spanned ? 1u : 0u));
         const auto replay68 = serializer.Deserialize(EncodeBase64(version68));
-        Require(replay68.request.target.spannedAnySubgroup == spanned && replay68.request.target.windowSelects == !spanned && replay68.request.target.splitWaveGroups == spanned);
+        Require(replay68.request.target.spannedAnySubgroup == spanned && replay68.request.target.windowSelects == !spanned && replay68.request.target.splitWaveGroups == spanned && !replay68.request.target.meshSpannedWaves);
         const auto version67 = Version67Bytes(version68);
         const auto replay67 = serializer.Deserialize(EncodeBase64(version67));
         Require(replay67.request.target.spannedAnySubgroup == spanned && replay67.request.target.windowSelects == !spanned && !replay67.request.target.splitWaveGroups);
@@ -1063,6 +1081,7 @@ int VerifyVersion56Compatibility() {
         Require(replay62.request.target.spannedAnySubgroup == spanned && !replay62.request.target.windowSelects);
         request.target.windowSelects = false;
         request.target.splitWaveGroups = false;
+        request.target.meshSpannedWaves = false;
         auto version57 = version62;
         version57[4] = 57u;
         version57.pop_back();
@@ -1418,7 +1437,7 @@ void VerifySplitState() {
     request.target.meshInlineFunctions = true;
     const auto encoded = serializer.Serialize(request);
     auto bytes = DecodeBase64(encoded);
-    Require(bytes[4] == 68u);
+    Require(bytes[4] == 69u);
     const auto replay = serializer.Deserialize(encoded);
     Require(std::ranges::equal(replay.request.context.splitState, state));
     Require(replay.request.target.meshInlineFunctions);
@@ -1426,7 +1445,7 @@ void VerifySplitState() {
     Require(std::ranges::equal(legacy.request.context.splitState, state));
     Require(!legacy.request.target.meshInlineFunctions);
     Require(serializer.Serialize(replay.request) == encoded);
-    for (std::size_t missing = 1u; missing <= 4u * state.size() + 12u; ++missing) {
+    for (std::size_t missing = 1u; missing <= 4u * state.size() + 13u; ++missing) {
         auto truncated = bytes;
         truncated.resize(truncated.size() - missing);
         bool rejected = false;
@@ -1437,7 +1456,7 @@ void VerifySplitState() {
         }
         Require(rejected);
     }
-    bytes.resize(bytes.size() - 21u - 4u * state.size());
+    bytes.resize(bytes.size() - 22u - 4u * state.size());
     bytes[4] = 63u;
     Require(serializer.Deserialize(EncodeBase64(bytes)).request.context.splitState.empty());
 }

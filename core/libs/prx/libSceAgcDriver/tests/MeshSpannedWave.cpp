@@ -85,6 +85,7 @@ struct ModuleStats {
     std::uint32_t exchangeLength = 0;
     std::uint32_t ballotLength = 0;
     std::uint32_t workgroupBarriers = 0;
+    bool ldsStoreBarrierLoad = false;
     bool allInterfaceVarsListed = true;
     std::string missingVar;
 };
@@ -99,7 +100,10 @@ ModuleStats InspectModule(std::span<const std::uint32_t> words) {
     std::unordered_map<std::uint32_t, std::string> names;
     std::unordered_set<std::uint32_t> entryInterface;
     std::unordered_set<std::uint32_t> usedVars;
+    std::unordered_set<std::uint32_t> workgroupPointers;
     bool inFunction = false;
+    bool seenWorkgroupStore = false;
+    bool barrierAfterWorkgroupStore = false;
     for (std::size_t at = 5; at < words.size();) {
         const std::uint32_t wc = words[at] >> 16u;
         require(wc != 0u && at + wc <= words.size(), "malformed SPIR-V instruction");
@@ -136,6 +140,7 @@ ModuleStats InspectModule(std::span<const std::uint32_t> words) {
         } else if (op == spv::OpVariable && wc >= 4u) {
             varTypes[inst[2]] = inst[1];
             varStorage[inst[2]] = inst[3];
+            if (inst[3] == spv::StorageClassWorkgroup) workgroupPointers.insert(inst[2]);
             if (const auto found = names.find(inst[2]); found != names.end()) {
                 const auto pointee = pointerPointees.find(inst[1]);
                 const auto len = pointee != pointerPointees.end() ? arrayLengths.find(pointee->second) : arrayLengths.end();
@@ -147,12 +152,22 @@ ModuleStats InspectModule(std::span<const std::uint32_t> words) {
         } else if (op == spv::OpControlBarrier && wc >= 4u) {
             if (const auto scope = u32Constants.find(inst[1]); scope != u32Constants.end() && scope->second == spv::ScopeWorkgroup) {
                 ++stats.workgroupBarriers;
+                if (inFunction && seenWorkgroupStore) barrierAfterWorkgroupStore = true;
             }
         } else if (op == spv::OpFunction) {
             inFunction = true;
+            seenWorkgroupStore = false;
+            barrierAfterWorkgroupStore = false;
         } else if (op == spv::OpFunctionEnd) {
             inFunction = false;
         } else if (inFunction) {
+            if ((op == spv::OpAccessChain || op == spv::OpInBoundsAccessChain) && wc >= 4u && workgroupPointers.contains(inst[3])) {
+                workgroupPointers.insert(inst[2]);
+            } else if (op == spv::OpStore && wc >= 3u && workgroupPointers.contains(inst[1])) {
+                seenWorkgroupStore = true;
+            } else if (op == spv::OpLoad && wc >= 4u && barrierAfterWorkgroupStore && workgroupPointers.contains(inst[3])) {
+                stats.ldsStoreBarrierLoad = true;
+            }
             bool hasResult = false;
             bool hasType = false;
             spv::HasResultAndType(op, &hasResult, &hasType);
@@ -307,7 +322,7 @@ int main() {
                 const auto spanned = ShaderRecompiler::Recompile(MakeRequest(ldsUniform, threads, 128u, 32768u, 128u, true, false));
                 const auto stats = InspectModule(spanned.spirv.Words());
                 require(spanned.fullSubgroups && stats.localSize == std::array<std::uint32_t, 3>{threads, 1u, 1u}, "uniform LDS mesh did not stay spanned");
-                require(stats.workgroupBarriers > 0u, "uniform LDS spanned mesh emitted no workgroup barrier");
+                require(stats.ldsStoreBarrierLoad, "uniform LDS spanned mesh did not separate the LDS store and load with a workgroup barrier");
                 require(stats.allInterfaceVarsListed, "uniform LDS spanned mesh missing interface variable: " + stats.missingVar);
                 if (waves > 1u) {
                     const auto fallback = ShaderRecompiler::Recompile(MakeRequest(ldsDivergent, threads, 128u, 32768u, 128u, true, false));
