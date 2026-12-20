@@ -310,13 +310,13 @@ public:
         {
             std::lock_guard lock(queue->mutex);
             if (!queue->failure) queue->failure = error;
+            queue->changed.NotifyAll();
         }
         {
             std::lock_guard lock(cfg->mutex);
             if (!cfg->failure) cfg->failure = error;
             cfg->vblankCond.notify_all();
         }
-        queue->changed.NotifyAll();
     }
 
 private:
@@ -328,12 +328,19 @@ private:
 
 FlipRequest::~FlipRequest() {
     if (!reserved) return;
-    std::lock_guard lock(cfg->mutex);
-    ReleaseLocked();
+    bool released = false;
+    {
+        std::lock_guard lock(cfg->mutex);
+        released = ReleaseLocked();
+    }
+    if (released) {
+        std::lock_guard queueLock(queue->mutex);
+        queue->changed.NotifyAll();
+    }
 }
 
-void FlipRequest::ReleaseLocked() noexcept {
-    if (!reserved || terminal) return;
+bool FlipRequest::ReleaseLocked() noexcept {
+    if (!reserved || terminal) return false;
     --cfg->flipStatus.flipPendingNum;
     --queue->reservations;
     if (index >= 0) {
@@ -342,14 +349,19 @@ void FlipRequest::ReleaseLocked() noexcept {
     }
     terminal = true;
     cfg->vblankCond.notify_all();
+    return true;
 }
 
 void FlipRequest::Cancel() noexcept {
+    bool released = false;
     {
         std::lock_guard lock(cfg->mutex);
-        ReleaseLocked();
+        released = ReleaseLocked();
     }
-    queue->changed.NotifyAll();
+    if (released) {
+        std::lock_guard queueLock(queue->mutex);
+        queue->changed.NotifyAll();
+    }
 }
 
 void FlipRequest::GpuReady(const std::shared_ptr<AgcDriver::FrameTiming>& frameTiming) {
@@ -364,7 +376,7 @@ void FlipRequest::GpuReady(const std::shared_ptr<AgcDriver::FrameTiming>& frameT
         std::lock_guard lock(cfg->mutex);
         cfg->CheckAlive();
         if (cfg->Closed()) {
-            ReleaseLocked();
+            if (ReleaseLocked()) queue->changed.NotifyAll();
             return;
         }
         require(reserved && !ready && !terminal && cfg->generation == generation, "invalid flip readiness transition");
@@ -390,9 +402,12 @@ void FlipRequest::GpuReady(const std::shared_ptr<AgcDriver::FrameTiming>& frameT
 
 void FlipRequest::Fail(std::exception_ptr error) noexcept {
     if (!error) std::terminate();
-    std::lock_guard lock(cfg->mutex);
-    if (!cfg->failure) cfg->failure = error;
-    ReleaseLocked();
+    {
+        std::lock_guard lock(cfg->mutex);
+        if (!cfg->failure) cfg->failure = error;
+        ReleaseLocked();
+    }
+    std::lock_guard queueLock(queue->mutex);
     queue->changed.NotifyAll();
 }
 
@@ -991,6 +1006,7 @@ void VideoOutDriver::presentLoop(std::stop_token token, std::promise<void>& star
             }
             if (current) {
                 current.reset();
+                std::lock_guard lock(flipQueue->mutex);
                 flipQueue->changed.NotifyAll();
             }
         }
@@ -1026,6 +1042,7 @@ void VideoOutDriver::presentLoop(std::stop_token token, std::promise<void>& star
     } catch (...) {
         std::lock_guard lock(flipQueue->mutex);
         if (!flipQueue->failure) flipQueue->failure = std::current_exception();
+        flipQueue->changed.NotifyAll();
     }
     hdrProbe.Release();
     OnMainThread([&] {
