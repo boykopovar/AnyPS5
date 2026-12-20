@@ -789,7 +789,7 @@ void RunGuestSamplerResourceTests() {
     blendZero.blendZeroPrt = true;
     const auto prtBlend = DecodeSamplerResource(pack(blendZero));
     const auto residentBase = DecodeSamplerResource(pack(base));
-    Require(prtBlend.mipmapMode == residentBase.mipmapMode && prtBlend.minFilter == residentBase.minFilter && prtBlend.magFilter == residentBase.magFilter && prtBlend.minLod == residentBase.minLod && prtBlend.maxLod == residentBase.maxLod && prtBlend.borderColor == residentBase.borderColor, "BLEND_ZERO_PRT changed a sampler whose images are always fully resident");
+    Require(prtBlend.mipmapMode == residentBase.mipmapMode && prtBlend.minFilter == residentBase.minFilter && prtBlend.magFilter == residentBase.magFilter && prtBlend.minLod == residentBase.minLod && prtBlend.maxLod == residentBase.maxLod && prtBlend.borderColor == residentBase.borderColor, "BLEND_ZERO_PRT changed the decoded sampler");
 
     Fields unusedTable = base;
     unusedTable.borderColorType = 3;
