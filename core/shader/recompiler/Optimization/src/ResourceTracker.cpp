@@ -155,9 +155,6 @@ std::uint32_t possibleU32UpperBoundDepth(const IrValue* value, std::uint32_t dep
             for (std::uint32_t index = 0; index < value->ArgumentCount(); ++index) upper |= possibleU32UpperBoundDepth(value->Argument(index), depth - 1u);
             return upper;
         }
-        case IrOpcode::FindILsb32:
-        case IrOpcode::FindUMsb32:
-            return 31u;
         default:
             return std::numeric_limits<std::uint32_t>::max();
     }

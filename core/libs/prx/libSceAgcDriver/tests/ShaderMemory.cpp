@@ -7290,11 +7290,7 @@ void verifyImageTableKeyBounds() {
         const auto request = TableRequest(code, userData);
         const auto plan = GetResourcePlan(request);
         const auto column = columnOf(*plan);
-        require(column.maxKey == 62u && Abi::KeyRecords(column.maxKey, column.stride) == 63u, "image table key bounds: adding two findLSB sentinels was not bounded to their sum");
-        const auto compiled = CompileTable(request);
-        const auto& snapshot = compiled.capture->snapshot.tables.tables.at(0);
-        require(snapshot.keys == 63u && snapshot.records == 63u && !snapshot.outside && snapshot.codes.size() == 63u && std::none_of(snapshot.codes.begin(), snapshot.codes.end(), [](std::uint32_t code) { return (code & Abi::PoisonFlag) != 0u; }), "image table key bounds: adding two findLSB bounds did not enumerate 63 keys");
-        require(TableCovered(compiled.regions, heap[62].data(), sizeof(heap[62])), "image table key bounds: the last summed findLSB key's record was not captured");
+        require(column.maxKey == 0xffffffffu, "image table key bounds: adding two FindILsb32 results must stay unbounded because zero yields 0xffffffff");
     }
     {
         FillTableSrt(guest, heap.data(), 32u, 128u);
@@ -7302,11 +7298,19 @@ void verifyImageTableKeyBounds() {
         const auto request = TableRequest(code, userData);
         const auto plan = GetResourcePlan(request);
         const auto column = columnOf(*plan);
-        require(column.maxKey == 40u && Abi::KeyRecords(column.maxKey, column.stride) == 41u, "image table key bounds: an unsigned max of a findLSB sentinel and 40 was not bounded to 40");
+        require(column.maxKey == 0xffffffffu, "image table key bounds: unsigned max of FindILsb32 and 40 must stay unbounded because zero yields 0xffffffff");
+    }
+    {
+        FillTableSrt(guest, heap.data(), 32u, 64u);
+        const auto code = wholeWith({0x7e007500u, 0x360000bfu});
+        const auto request = TableRequest(code, userData);
+        const auto plan = GetResourcePlan(request);
+        const auto column = columnOf(*plan);
+        require(column.maxKey == 63u && Abi::KeyRecords(column.maxKey, column.stride) == 64u, "image table key bounds: FindILsb32 masked by 63 must keep key 63 reachable");
         const auto compiled = CompileTable(request);
         const auto& snapshot = compiled.capture->snapshot.tables.tables.at(0);
-        require(snapshot.keys == 41u && snapshot.records == 41u && !snapshot.outside && snapshot.codes.size() == 41u && std::none_of(snapshot.codes.begin(), snapshot.codes.end(), [](std::uint32_t code) { return (code & Abi::PoisonFlag) != 0u; }), "image table key bounds: the sentinel-preserving unsigned max did not enumerate 41 keys");
-        require(TableCovered(compiled.regions, heap[40].data(), sizeof(heap[40])), "image table key bounds: the unsigned max key's record was not captured");
+        require(snapshot.keys == 64u && snapshot.records == 64u && !snapshot.outside && snapshot.codes.size() == 64u && std::none_of(snapshot.codes.begin(), snapshot.codes.end(), [](std::uint32_t code) { return (code & Abi::PoisonFlag) != 0u; }), "image table key bounds: FindILsb32 masked by 63 did not capture key 63");
+        require(TableCovered(compiled.regions, heap[63].data(), sizeof(heap[63])), "image table key bounds: key 63 record was not captured");
     }
 }
 
