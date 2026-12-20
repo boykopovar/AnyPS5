@@ -62,7 +62,8 @@ void SetData(AudioOut2PortHandle port, const void* data) {
     Require(sceAudioOut2PortSetAttributes(port, &attribute, 1) == 0);
 }
 
-std::vector<float> Play(const std::function<void(AudioOut2ContextHandle, AudioOut2PortHandle)>& feed, bool advanced = false, std::uint32_t queueDepth = 1) {
+std::vector<float> Play(const std::function<void(AudioOut2ContextHandle, AudioOut2PortHandle)>& feed, bool advanced = false, std::uint32_t queueDepth = 1,
+                        std::uint32_t drainGrains = silentGrains) {
     const auto path = std::filesystem::temp_directory_path() / ("anyps5_audio_out2_port_buffers-" + std::to_string(std::random_device{}()) + ".raw");
     std::filesystem::remove(path);
     SetEnvironment("SDL_DISKAUDIOFILE", path.string());
@@ -80,7 +81,7 @@ std::vector<float> Play(const std::function<void(AudioOut2ContextHandle, AudioOu
     AudioOut2PortHandle port = 0;
     Require(sceAudioOut2PortCreate(context, &portParams, &port) == 0);
     feed(context, port);
-    for (std::uint32_t push = 0; push < silentGrains; push++) {
+    for (std::uint32_t push = 0; push < drainGrains; push++) {
         if (advanced) {
             SetData(port, nullptr);
             Require(sceAudioOut2ContextAdvance(context) == 0);
@@ -151,6 +152,17 @@ void TestBurstThenGapKeepsEveryBuffer() {
         Require(sceAudioOut2ContextPush(context, 1) == 0);
     });
     RequirePlayed(played, {&first, &second, &third});
+}
+
+void TestShortPlaybackDrainsWithoutAnotherPush(bool advanced) {
+    const auto samples = Grain(0.05f);
+    const auto played = Play([&](AudioOut2ContextHandle context, AudioOut2PortHandle port) {
+        SetData(port, samples.data());
+        if (advanced) Require(sceAudioOut2ContextAdvance(context) == 0);
+        Require(sceAudioOut2ContextPush(context, 1) == 0);
+        std::this_thread::sleep_for(std::chrono::milliseconds(250));
+    }, advanced, 2, 0);
+    RequirePlayed(played, {&samples});
 }
 
 void TestAdvancingPortWithoutNewBufferPlaysSilence() {
@@ -477,6 +489,8 @@ int main() {
     TestPushingThreadWaitsForAdvance();
     TestBuffersSetBeforeOnePushPlayInOrder();
     TestBurstThenGapKeepsEveryBuffer();
+    TestShortPlaybackDrainsWithoutAnotherPush(false);
+    TestShortPlaybackDrainsWithoutAnotherPush(true);
     TestAdvancingPortWithoutNewBufferPlaysSilence();
     TestRewrittenBufferRepeats();
     TestAdvancedRegivenBufferPlaysSilenceWithoutANewSet();

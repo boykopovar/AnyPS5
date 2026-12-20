@@ -1,6 +1,8 @@
 #include <atomic>
+#include <cerrno>
 #include <cstddef>
 #include <cstring>
+#include <memory>
 #include <new>
 #include <stdexcept>
 #include <string>
@@ -22,16 +24,58 @@ struct Pkey {
     void* attributes;
 };
 static_assert(sizeof(int) == 4 && sizeof(void*) == 8, "layout assumes LP64");
+static_assert(sizeof(Pkey) == 56);
+static_assert(offsetof(Pkey, type) == 0);
+static_assert(offsetof(Pkey, saveType) == 4);
+static_assert(offsetof(Pkey, references) == 8);
+static_assert(offsetof(Pkey, ameth) == 16);
+static_assert(offsetof(Pkey, engine) == 24);
+static_assert(offsetof(Pkey, key) == 32);
+static_assert(offsetof(Pkey, saveParameters) == 40);
+static_assert(offsetof(Pkey, attributes) == 48);
 
 constexpr int PkeyRsa = 6;
 constexpr int PkeyEc = 408;
 constexpr int LibraryEvp = 6;
 constexpr int FunctionUnknown = 0xfff;
 constexpr int ReasonDifferentKeyTypes = 101;
+constexpr int ReasonMallocFailure = 65;
+constexpr int ReasonMissingParameters = 103;
 constexpr int ReasonExpectingAnRsaKey = 127;
 constexpr int ReasonExpectingAnEcKey = 142;
 
 const int RsaMethod = PkeyRsa;
+
+struct Asn1Method {
+    int pkeyId;
+    int pkeyBaseId;
+    std::uint64_t pkeyFlags;
+    char* pemString;
+    char* info;
+    void* publicDecode;
+    void* publicEncode;
+    void* publicCompare;
+    void* publicPrint;
+    void* privateDecode;
+    void* privateEncode;
+    void* privatePrint;
+    void* pkeySize;
+    void* pkeyBits;
+    void* parameterDecode;
+    void* parameterEncode;
+    int (APS5_VABI* parameterMissing)(const void* pkey);
+    int (APS5_VABI* parameterCopy)(void* to, const void* from);
+};
+static_assert(offsetof(Asn1Method, parameterMissing) == 120 && offsetof(Asn1Method, parameterCopy) == 128);
+
+Asn1Method ReadAsn1Method(const void* method, const char* function) {
+    Asn1Method copy{};
+    const int savedErrno = errno;
+    const bool read = GuestCopyIn_nid_no_patch(&copy, method, sizeof(copy));
+    errno = savedErrno;
+    if (!read) throw std::invalid_argument(std::string(function) + ": unreadable algorithm method");
+    return copy;
+}
 
 void FreeKey(Pkey& pkey) {
     if (pkey.engine) NotImplemented_nid_no_patch("EVP_PKEY_free_it of a key with an ENGINE");
@@ -48,12 +92,19 @@ void FreeKey(Pkey& pkey) {
 extern "C" {
 
 void* APS5_VABI EVP_PKEY_new_nid_postfix(void) {
-    auto* pkey = static_cast<Pkey*>(malloc_nid_postfix(sizeof(Pkey)));
-    if (!pkey) return nullptr;
-    std::memset(pkey, 0, sizeof(Pkey));
-    pkey->references = 1;
-    pkey->saveParameters = 1;
-    return pkey;
+    const auto freeKey = [](Pkey* key) { free_nid_postfix(key); };
+    std::unique_ptr<Pkey, decltype(freeKey)> pkey(static_cast<Pkey*>(malloc_nid_postfix(sizeof(Pkey))), freeKey);
+    if (!pkey) {
+        LibreSslPutError_nid_no_patch(LibraryEvp, FunctionUnknown, ReasonMallocFailure);
+        return nullptr;
+    }
+    Pkey initial{};
+    std::memset(&initial, 0, sizeof(initial));
+    initial.references = 1;
+    initial.saveParameters = 1;
+    if (!GuestCopyOut_nid_no_patch(pkey.get(), &initial, sizeof(initial)))
+        throw std::invalid_argument(std::string(__func__) + ": unwritable key");
+    return pkey.release();
 }
 
 void APS5_VABI EVP_PKEY_free_nid_postfix(void* value) {
@@ -119,9 +170,13 @@ int APS5_VABI EVP_PKEY_copy_parameters_nid_postfix(void* to, const void* from) {
         LibreSslPutError_nid_no_patch(LibraryEvp, FunctionUnknown, ReasonDifferentKeyTypes);
         return 0;
     }
-    if (source.ameth && source.ameth != &RsaMethod)
-        NotImplemented_nid_no_patch("EVP_PKEY_copy_parameters of a key with an unknown algorithm method");
-    return 0;
+    if (!source.ameth || source.ameth == &RsaMethod) return 0;
+    const Asn1Method method = ReadAsn1Method(source.ameth, __func__);
+    if (method.parameterMissing && method.parameterMissing(from)) {
+        LibreSslPutError_nid_no_patch(LibraryEvp, FunctionUnknown, ReasonMissingParameters);
+        return 0;
+    }
+    return method.parameterCopy ? method.parameterCopy(to, from) : 0;
 }
 
 }

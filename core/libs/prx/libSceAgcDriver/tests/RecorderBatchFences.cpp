@@ -2,6 +2,7 @@
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -69,6 +70,7 @@ struct MockDevice {
     VkResult submitResult = VK_SUCCESS;
     VkResult createSemaphoreResult = VK_SUCCESS;
     VkResult waitResult = VK_SUCCESS;
+    VkResult watcherResult = VK_SUCCESS;
     VkResult pollResult = VK_SUCCESS;
     VkResult idleResult = VK_SUCCESS;
     bool lateHandlers = false;
@@ -205,6 +207,11 @@ VKAPI_ATTR VkResult VKAPI_CALL mockGetSemaphoreCounterValue(VkDevice, VkSemaphor
 
 VKAPI_ATTR VkResult VKAPI_CALL mockWaitSemaphores(VkDevice, const VkSemaphoreWaitInfo* info, std::uint64_t) {
     if (!Owner()) {
+        {
+            std::lock_guard lock(mockLock);
+            if (mock.watcherResult != VK_SUCCESS) return mock.watcherResult;
+            if (mock.timelineValue >= info->pValues[0]) return VK_SUCCESS;
+        }
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
         return VK_TIMEOUT;
     }
@@ -665,6 +672,63 @@ std::vector<std::string> Walk(Mode mode) {
     return trace;
 }
 
+void BusyCheckFollowsTheWatcher() {
+    const auto mode = Mode::Fenceless;
+    Begin(mode);
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    {
+        auto recorder = Make(mode);
+        Batch(*recorder, 0);
+        Batch(*recorder, 1);
+        mock.counterReads = 0;
+        Expect(mode, recorder->SubmittedWorkRunning() && mock.counterReads == 0, "two unfinished batches did not count as running without a timeline read");
+        Complete(1);
+        Expect(mode, recorder->SubmittedWorkRunning() && mock.counterReads == 0, "a finished first batch hid the unfinished last one");
+        Complete(1);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (recorder->SubmittedWorkRunning() && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        Expect(mode, !recorder->SubmittedWorkRunning() && mock.counterReads == 0, "the finished last batch was not seen through the progress watcher without a timeline read");
+        Expect(mode, recorder->Reap() && recorder->Idle(), "the finished batches were not retired");
+    }
+    ExpectNoLeaks(mode);
+}
+
+void WatcherReportsDeviceLoss() {
+    const auto mode = Mode::Fenceless;
+    Begin(mode);
+    mock.watcherResult = VK_ERROR_DEVICE_LOST;
+    std::atomic<bool> entered{false};
+    std::atomic<bool> finish{false};
+    std::atomic<bool> removed{false};
+    std::atomic<int> reports{0};
+    SetDeviceLostHook([&] {
+        entered.store(true);
+        while (!finish.load()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        reports.fetch_add(1);
+    });
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    {
+        auto recorder = Make(mode);
+        Batch(*recorder, 0);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (!entered.load() && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        Expect(mode, entered.load(), "a device loss seen only by the progress watcher was not reported");
+        std::thread remover([&removed] {
+            SetDeviceLostHook({});
+            removed.store(true);
+        });
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        Expect(mode, !removed.load(), "the device-lost hook was removed while the watcher was running it");
+        finish.store(true);
+        remover.join();
+        Expect(mode, reports.load() == 1, "the report the watcher started did not run once to its end");
+        CompleteAll();
+        recorder->Sync();
+        Expect(mode, recorder->Idle(), "the sync after the watcher stopped left a batch in flight");
+    }
+    ExpectNoLeaks(mode);
+}
+
 void WalksAgree() {
     const auto reference = Walk(Mode::NoTimeline);
     for (const auto mode : {Mode::Fenceless, Mode::Fenced}) {
@@ -803,6 +867,8 @@ int main() {
             FailedPoll(mode);
         }
         TimelineCreationFails();
+        BusyCheckFollowsTheWatcher();
+        WatcherReportsDeviceLoss();
         WalksAgree();
         SampleQueryPoolsOutliveLateHandlers();
         SampleQueryBatchesNeedNoFenceOffMoltenVk();

@@ -1,4 +1,5 @@
 #include "prx/libSceIcu/libSceIcu.hpp"
+#include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libkernel/include/Api.hpp"
 #include "ucnv_bld.h"
@@ -11,9 +12,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <exception>
 #include <limits>
 #include <source_location>
+#include <stdexcept>
 #include <vector>
 
 namespace {
@@ -159,29 +160,27 @@ void NoAccess(Mapping& mapping) {
     Require(std::equal(before.begin(), before.end(), source));
 }
 
+bool Faults(const Converter& converter, char16_t* source, std::int32_t length, int marker) {
+    errno = marker;
+    const auto notImplemented = NotImplementedCalls_nid_no_patch();
+    bool faulted = false;
+    try {
+        ucnv_fixFileSeparator_nid_postfix(converter.Guest(), source, length);
+    } catch (const std::runtime_error& error) {
+        faulted = std::strstr(error.what(), " called with an input the console module faults on") != nullptr;
+    }
+    return faulted && errno == marker && NotImplementedCalls_nid_no_patch() == notImplemented;
+}
+
 void RejectedDestinations(Mapping& mapping) {
     Converter converter("ibm-943_P130-1999");
     auto* invalid = reinterpret_cast<char16_t*>(std::uintptr_t{0x10});
-    errno = 71;
-    bool rejected = false;
-    try {
-        ucnv_fixFileSeparator_nid_postfix(converter.Guest(), invalid, 1);
-    } catch (const std::exception&) {
-        rejected = true;
-    }
-    Require(rejected && errno == 71);
+    Require(Faults(converter, invalid, 1, 71));
 
     mapping.Fill(0x00a5);
     auto* source = mapping.data + 23;
     mapping.ReadOnly();
-    errno = 72;
-    rejected = false;
-    try {
-        ucnv_fixFileSeparator_nid_postfix(converter.Guest(), source, 2);
-    } catch (const std::exception&) {
-        rejected = true;
-    }
-    Require(rejected && errno == 72);
+    Require(Faults(converter, source, 2, 72));
     Require(source[0] == 0x00a5 && source[1] == 0x00a5);
 
     mapping.Fill(0x1234);

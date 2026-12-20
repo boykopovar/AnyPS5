@@ -73,6 +73,22 @@ assert.equal(event.appName, "game.zip");
 assert.equal(event.completed, 1);
 await workerProgress.self.onmessage({ data: { type: "convert", locale: "en", target: "linux", mode: "memory" } });
 assert(workerProgress.progress.some(item => item.type === "progress" && item.phaseKey === "phaseLoadingConverter"));
+const invalidArchiveName = "very-long-selected-input-component-component-component.zip";
+const invalidArchive = { name: invalidArchiveName, file: { invalid: true } };
+for (const inputs of [[invalidArchive], [{ name: "good.zip", file: {} }, invalidArchive]]) {
+  const inspection = await load(valid("linux"), { Archive: class {
+    constructor(file) { this.file = file; }
+    async inspect() {
+      if (this.file.invalid) throw "No PS5 app fixture";
+      return {};
+    }
+    async close() {}
+  } });
+  await inspection.self.onmessage({ data: { type: "inspect", locale: "en", inputs } });
+  const message = inspection.progress.find(event => event.type === "error")?.message;
+  assert.equal(message, inputs.length > 1 ? invalidArchiveName + ": No PS5 app fixture" : "No PS5 app fixture");
+}
+
 const revisionSha = "0123456789abcdef0123456789abcdef01234567";
 for (const [revision, expectedRevision, target, toIntel] of [
   [revisionSha, revisionSha, "linux", true],

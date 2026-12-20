@@ -570,6 +570,7 @@ public:
 
     TraceSummary summary;
     std::vector<TraceThread::Clock::time_point> presents;
+    std::vector<std::uint64_t> firstBatches;
     std::vector<TraceThread::Snapshot> threads;
     std::uint64_t process = 0;
     std::size_t presenter = 0;
@@ -625,7 +626,7 @@ public:
         return stage == nullptr ? std::string(scope) : std::string(scope) + "." + stage;
     }
 
-    static std::string Events(std::uint64_t process, Clock::time_point origin, std::span<const TraceThread::Snapshot> threads, std::size_t presenter, std::span<const Clock::time_point> presents, std::uint64_t firstPresent) {
+    static std::string Events(std::uint64_t process, Clock::time_point origin, std::span<const TraceThread::Snapshot> threads, std::size_t presenter, std::span<const Clock::time_point> presents, std::uint64_t firstPresent, std::span<const std::uint64_t> firstBatches = {}) {
         std::string output = "{\"traceEvents\":[\n";
         bool first = true;
         const auto event = [&](std::string_view name, const char* phase, Clock::time_point at, std::size_t tid) {
@@ -668,7 +669,13 @@ public:
         }
         for (std::size_t index = 0; index + 1 < presents.size(); ++index) {
             event("present", "i", presents[index], presenter + 1);
-            output += ",\"s\":\"g\",\"args\":{\"present\":" + std::to_string(firstPresent + index) + "}}";
+            output += ",\"s\":\"g\",\"args\":{\"present\":" + std::to_string(firstPresent + index);
+            if (index < firstBatches.size() && firstBatches[index] != 0) output += ",\"first_batch\":" + std::to_string(firstBatches[index]);
+            output += "}}";
+        }
+        if (presents.size() > 1) {
+            event("present window end", "i", presents.back(), presenter + 1);
+            output += ",\"s\":\"g\"}";
         }
         output += "\n]}\n";
         return output;
@@ -706,7 +713,7 @@ public:
     static bool GraphicsTrackScope(const std::string_view scope) {
         return scope == "Graphics.RenderPass" || scope == "Graphics.RenderPass.Continued" ||
                scope.starts_with("Graphics.RenderPass.Close.") || scope.starts_with("Graphics.Barrier.") ||
-               scope.starts_with("Graphics.BarrierMerged.") || scope == "Graphics.Copy" || scope == "Graphics.Copy.bytes";
+               scope.starts_with("Graphics.BarrierMerged.") || scope.starts_with("Graphics.DirectCensus.") || scope == "Graphics.Copy" || scope == "Graphics.Copy.bytes";
     }
 
     static std::string Summary(const TraceSummary& summary, std::span<const TraceThread::Snapshot> threads, std::span<const Clock::time_point> presents) {
