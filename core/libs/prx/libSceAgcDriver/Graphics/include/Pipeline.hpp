@@ -156,6 +156,7 @@ struct GraphicsStageCreateInfos {
 };
 GraphicsStageCreateInfos GraphicsStageInfos(const Context& context, const State& state, std::span<const CompiledShader> shaders);
 std::string TracedGraphicsStages(const Context& context, const State& state, std::span<const CompiledShader> shaders);
+bool DefersDrawPipelineBuild(const Context& context, const State& state, std::span<const CompiledShader> shaders);
 std::shared_ptr<Pipeline> ResidentPipelineOrDeferredBuild(const Context& context, const State& state, const VertexInputLayout& vertexInput, const PipelineSetLayouts& resources, std::span<const CompiledShader> shaders, VkImageLayout attachmentLayout, std::uint64_t* storeHash);
 std::shared_ptr<Pipeline> TouchCachedPipeline(const Context& context, std::uint64_t hash, const std::weak_ptr<Pipeline>& expected);
 // Cumulative pipeline store outcomes since start-up (the [pipecache] line reports 10 s windows).

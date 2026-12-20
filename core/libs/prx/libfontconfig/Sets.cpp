@@ -43,7 +43,7 @@ FcFontSet* APS5_VABI FcFontSetCreate() {
 int APS5_VABI FcFontSetAdd(FcFontSet* set, FcPattern* pattern) {
     if (!set || !pattern) return 0;
     FcFontSet record{};
-    if (!ReadGuestBytes(&record, set, sizeof(record))) NotImplemented_nid_no_patch(__func__);
+    if (!ReadGuestBytes(&record, set, sizeof(record))) GuestFault_nid_no_patch(__func__);
     if (record.nfont < 0 || record.sfont < 0 || record.nfont >= 1024)
         return 0;
     const bool grows = record.nfont >= record.sfont / static_cast<int>(sizeof(FcPattern*));
@@ -59,7 +59,7 @@ int APS5_VABI FcFontSetAdd(FcFontSet* set, FcPattern* pattern) {
         const auto existing = static_cast<std::size_t>(record.nfont) * sizeof(FcPattern*);
         if (existing && !ReadGuestBytes(grown, record.fonts, existing)) {
             std::free(grown);
-            NotImplemented_nid_no_patch(__func__);
+            GuestFault_nid_no_patch(__func__);
         }
         updated.fonts = static_cast<FcPattern**>(grown);
         updated.sfont = static_cast<int>(next);
@@ -72,13 +72,13 @@ int APS5_VABI FcFontSetAdd(FcFontSet* set, FcPattern* pattern) {
     if (!WriteGuestBytes(&updated.fonts[updated.nfont], &duplicate, sizeof(duplicate))) {
         if (grown) std::free(grown);
         FcPatternDestroy_nid_postfix(duplicate);
-        NotImplemented_nid_no_patch(__func__);
+        GuestFault_nid_no_patch(__func__);
     }
     ++updated.nfont;
     if (!WriteGuestBytes(set, &updated, sizeof(updated))) {
         if (grown) std::free(grown);
         FcPatternDestroy_nid_postfix(duplicate);
-        NotImplemented_nid_no_patch(__func__);
+        GuestFault_nid_no_patch(__func__);
     }
     if (grown) std::free(record.fonts);
     return 1;
@@ -87,10 +87,10 @@ int APS5_VABI FcFontSetAdd(FcFontSet* set, FcPattern* pattern) {
 void APS5_VABI FcFontSetDestroy(FcFontSet* set) {
     if (!set) return;
     FcFontSet record{};
-    if (!ReadGuestBytes(&record, set, sizeof(record))) NotImplemented_nid_no_patch(__func__);
+    if (!ReadGuestBytes(&record, set, sizeof(record))) GuestFault_nid_no_patch(__func__);
     for (int i = 0; i < record.nfont; ++i) {
         FcPattern* pattern = nullptr;
-        if (!ReadGuestBytes(&pattern, &record.fonts[i], sizeof(pattern))) NotImplemented_nid_no_patch(__func__);
+        if (!ReadGuestBytes(&pattern, &record.fonts[i], sizeof(pattern))) GuestFault_nid_no_patch(__func__);
         FcPatternDestroy_nid_postfix(pattern);
     }
     std::free(record.fonts);
@@ -163,10 +163,10 @@ FcObjectSet* APS5_VABI FcObjectSetBuild(const char* first, ...) {
 void APS5_VABI FcObjectSetDestroy(FcObjectSet* set) {
     if (!set) return;
     FcObjectSet record{};
-    if (!ReadGuestBytes(&record, set, sizeof(record))) NotImplemented_nid_no_patch(__func__);
+    if (!ReadGuestBytes(&record, set, sizeof(record))) GuestFault_nid_no_patch(__func__);
     for (int i = 0; i < record.nobject; ++i) {
         const char* object = nullptr;
-        if (!ReadGuestBytes(&object, &record.objects[i], sizeof(object))) NotImplemented_nid_no_patch(__func__);
+        if (!ReadGuestBytes(&object, &record.objects[i], sizeof(object))) GuestFault_nid_no_patch(__func__);
         std::free(const_cast<char*>(object));
     }
     std::free(set);

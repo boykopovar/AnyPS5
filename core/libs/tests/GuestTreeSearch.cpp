@@ -164,6 +164,16 @@ int main() {
     Require(Throws([&] { tfind_nid_postfix(&missing, &root, nullptr); }));
     Require(Throws([&] { tsearch_nid_postfix(&missing, &root, nullptr); }));
     Require(Throws([&] { tdelete_nid_postfix(&missing, &root, nullptr); }));
+    {
+        void* empty = nullptr;
+        Require(tfind_nid_postfix(&missing, &empty, nullptr) == nullptr && empty == nullptr);
+        Require(tdelete_nid_postfix(&missing, &empty, nullptr) == nullptr && empty == nullptr);
+        void* const* slot = static_cast<void* const*>(tsearch_nid_postfix(&missing, &empty, nullptr));
+        Require(slot != nullptr && *slot == &missing && empty != nullptr);
+        Require(Throws([&] { tsearch_nid_postfix(&values[0], &empty, nullptr); }));
+        Require(Throws([&] { tfind_nid_postfix(&missing, &empty, nullptr); }));
+        Require(tdelete_nid_postfix(&missing, &empty, CompareInts) == &empty && empty == nullptr);
+    }
     twalk_nid_postfix(root, nullptr);
     Require(root != nullptr);
     {
