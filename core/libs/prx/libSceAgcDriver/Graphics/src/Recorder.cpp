@@ -21,6 +21,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ParallelCompare.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/ShaderResources.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DeferredDestruction.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/SubmissionSnapshots.hpp"
@@ -1453,6 +1454,11 @@ void TeardownCheckpointMarkers() noexcept {
     state = CheckpointMarkerDevice{};
 }
 
+void SetDeviceLostHook(std::function<void()> hook) {
+    const std::lock_guard lock(DeviceLostMutex());
+    DeviceLostHook() = std::move(hook);
+}
+
 struct Recorder::ProgressWatcher {
     std::atomic<std::uint64_t> submitted{0};
     std::atomic<std::uint64_t> reached{0};
@@ -1482,6 +1488,7 @@ struct Recorder::ProgressWatcher {
                 if (result != VK_SUCCESS) {
                     std::fprintf(stderr, "[gpu] progress watcher: vkWaitSemaphoresKHR failed (%d), watcher stops\n", static_cast<int>(result));
                     watching.store(false, std::memory_order_release);
+                    if (result == VK_ERROR_DEVICE_LOST) ReportDeviceLost();
                     return;
                 }
                 std::uint64_t value = target;
@@ -2578,6 +2585,11 @@ VkFence Recorder::takeFence() {
     return fence;
 }
 
+static bool BatchDetailEnabled() {
+    static const bool enabled = std::getenv("APS5_TRACE_GPU_BATCH_DETAIL") != nullptr;
+    return enabled && PerformanceTrace::CapturingEvents();
+}
+
 void Recorder::ensureOpen() {
     GuestMemory::AssertGpuLockHeld("Recorder::Commands");
     if (open == nullptr) {
@@ -2624,9 +2636,15 @@ void Recorder::ensureOpen() {
         } catch (...) {
         }
         if (PerformanceTrace::Recording()) {
-            std::lock_guard lock(presentMarkMutex);
-            open->traceId = traceBatchIds.fetch_add(1, std::memory_order_relaxed) + 1;
-            open->classTimed = ClassTimingSampled();
+            {
+                std::lock_guard lock(presentMarkMutex);
+                open->traceId = traceBatchIds.fetch_add(1, std::memory_order_relaxed) + 1;
+                open->classTimed = ClassTimingSampled();
+            }
+            if (auto* trace = BatchDetailEnabled() ? PerformanceTrace::Thread() : nullptr) {
+                const auto now = std::chrono::steady_clock::now();
+                trace->AddBatchDetail("Recorder.Batch.open", nullptr, now, now, open->traceId);
+            }
         } else {
             open->classTimed = ClassTimingSampled();
         }
@@ -3345,12 +3363,14 @@ void Recorder::RecordStorePageGather(VkCommandBuffer commands, const StorePageGa
         std::uint64_t base;
         std::uint32_t count;
         std::uint32_t slots;
-        std::uint32_t writtenCountWord;
-        std::uint32_t writtenSlotsWord;
-        std::uint32_t writtenListWord;
+        std::uint32_t writtenDirtyWord;
+        std::uint32_t writtenPageMapWord;
+        std::uint32_t writtenPageMapWords;
         std::uint32_t overflowWord;
+        std::uint32_t writtenBlockBits;
+        std::uint32_t padding;
     };
-    static_assert(sizeof(Parameters) == 56);
+    static_assert(sizeof(Parameters) == 64);
     if (storePageGatherPipeline == VK_NULL_HANDLE) {
         VkShaderModule module = VK_NULL_HANDLE;
         try {
@@ -3375,7 +3395,7 @@ void Recorder::RecordStorePageGather(VkCommandBuffer commands, const StorePageGa
     }
     recordBarrier(commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
     context.BindComputePipeline(commands, storePageGatherPipeline);
-    const Parameters parameters{gather.fault, gather.pages, gather.targets, gather.base, gather.count, gather.slots, Abi::WrittenCountWord, Abi::WrittenSlotsWord, Abi::WrittenListWord, Abi::StorePageOverflowWord};
+    const Parameters parameters{gather.fault, gather.pages, gather.targets, gather.base, gather.count, gather.slots, Abi::WrittenDirtyWord, Abi::WrittenPageMapWord, Abi::WrittenPageMapWords, Abi::StorePageOverflowWord, Abi::WrittenBlockBits, 0};
     function(cmdPushConstants, "vkCmdPushConstants")(commands, storePageGatherLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(parameters), &parameters);
     function(cmdDispatch, "vkCmdDispatch")(commands, 64, 1, 1);
     recordBarrier(commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
@@ -3423,7 +3443,7 @@ std::uint64_t Recorder::SamplesTotal() {
 void Recorder::NoteSampledDraw(VkCommandBuffer commands) {
     if (open == nullptr) return;
     if (segmentMode()) {
-        if (countingSamples && commands == open->commands && !open->segmentActive) beginSegment(*open);
+        if (countingSamples && !sampledDrawsHeld && commands == open->commands && !open->segmentActive) beginSegment(*open);
         return;
     }
     if (open->sampleActive) open->samplesDrawn = true;
@@ -3603,6 +3623,19 @@ void Recorder::PrepareSampleSlot() {
 
 void Recorder::EndPassSamples() {
     if (open != nullptr && open->segmentActive) endSegment(*open);
+}
+
+bool Recorder::CanHoldSampledDraws(std::uint32_t resumes) const {
+    return countingSamples && segmentMode() && open != nullptr && open->segments != VK_NULL_HANDLE && resumes <= SegmentSlots && open->segmentNext <= SegmentSlots - resumes;
+}
+
+void Recorder::HoldSampledDraws() {
+    if (open != nullptr && open->segmentActive) endSegment(*open);
+    sampledDrawsHeld = true;
+}
+
+void Recorder::ResumeSampledDraws() {
+    sampledDrawsHeld = false;
 }
 
 void Recorder::RecordUncounted(const std::function<void(CommandState&)>& record) {
@@ -4106,7 +4139,13 @@ void Recorder::readGpuTiming(Batch& batch) {
             continue;
         }
         const auto key = batch.timedKeys[i];
-        if (key >= ClassKey(CommandClass::DispatchLeading) && key < ClassKey(CommandClass::Count)) PerformanceTrace::GpuRange(CommandClassNames[key - ClassKey(CommandClass::DispatchLeading)], static_cast<double>(stamps[i * 2]) * period, static_cast<double>(stamps[i * 2 + 1]) * period, batch.traceId);
+        const auto beginNs = static_cast<double>(stamps[i * 2]) * period;
+        const auto endNs = static_cast<double>(stamps[i * 2 + 1]) * period;
+        if (key >= ClassKey(CommandClass::DispatchLeading) && key < ClassKey(CommandClass::Count)) {
+            PerformanceTrace::GpuRange(CommandClassNames[key - ClassKey(CommandClass::DispatchLeading)], beginNs, endNs, batch.traceId);
+        } else if (BatchDetailEnabled() && batch.traceId != 0) {
+            PerformanceTrace::GpuRange("program " + TimingKeyLabel(key), beginNs, endNs, batch.traceId);
+        }
         auto& totals = timingByKey[key];
         ++totals.count;
         totals.ms += ns / 1e6;
@@ -5531,6 +5570,8 @@ void Recorder::Submit() {
     dropStaleHoldKept();
     if (open == nullptr) return;
     GuestMemory::AssertGpuLockHeld("Recorder::Submit");
+    auto* batchTrace = BatchDetailEnabled() ? PerformanceTrace::Thread() : nullptr;
+    const auto sealStart = batchTrace != nullptr ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     flushDeferredDispatch();
     sealPrelude();
     if (!open->keyStores.empty()) recordKeyStores(false);
@@ -5618,6 +5659,7 @@ void Recorder::Submit() {
     const auto submitStart = std::chrono::steady_clock::now();
     batch->submitStarted.store(true, std::memory_order_release);
     const auto result = function(queueSubmit, "vkQueueSubmit")(context.queue, 1, &submission, batch->fence);
+    const auto submitEnd = batchTrace != nullptr ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     if (result == VK_ERROR_DEVICE_LOST) {
         const auto idle = context.Function<PFN_vkDeviceWaitIdle>("vkDeviceWaitIdle")(context.device);
         if (idle != VK_SUCCESS && idle != VK_ERROR_DEVICE_LOST) std::terminate();
@@ -5629,6 +5671,10 @@ void Recorder::Submit() {
     AgcDriver::PerformanceTrace::Submitted();
     if (hold != VK_NULL_HANDLE) heldSerial = batch->serial;
     batch->submittedAt = std::chrono::steady_clock::now();
+    if (batchTrace != nullptr) {
+        batchTrace->AddBatchDetail("Recorder.Batch.seal", nullptr, sealStart, submitStart, batch->traceId);
+        batchTrace->AddBatchDetail("Recorder.Batch.submit", hold == VK_NULL_HANDLE ? "queue_order" : "semaphore_wait", submitStart, submitEnd, batch->traceId);
+    }
     CaptureTrace::Log("submit-confirmed batch=%llu tokens=%s", static_cast<unsigned long long>(batch->serial), tokensStr.c_str());
     if (DrawProfiled()) {
         const auto us = std::chrono::duration<double, std::micro>(batch->submittedAt - submitStart).count();
@@ -5787,6 +5833,10 @@ void Recorder::Sync() {
 void Recorder::FlushDeferredReleases() {
     holdKept.clear();
     ReleaseDeferredKeeps();
+}
+
+void Recorder::ReleaseFinishedKeeps() {
+    DestroyDeferred(TakeDeferred(), false);
 }
 
 void Recorder::SyncThrough(std::uint64_t address, std::size_t bytes, bool waitUnlocked) {
@@ -5990,7 +6040,17 @@ bool Recorder::syncThroughUnlocked(std::uint64_t address, std::uint64_t end, int
         }
     }
     const bool counted = AgcDriver::PerformanceTrace::CountsSubmitWaits();
-    const auto start = profile || trace || counted ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    auto* batchTrace = BatchDetailEnabled() ? PerformanceTrace::Thread() : nullptr;
+    std::uint64_t traceId = 0;
+    if (batchTrace != nullptr) {
+        for (const auto& batch : inFlight) {
+            if (batch->serial != targetSerial) continue;
+            traceId = batch->traceId;
+            break;
+        }
+    }
+    const bool measureWait = profile || trace || counted || batchTrace != nullptr;
+    const auto start = measureWait ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     auto waited = start;
     auto& mutex = GuestMemory::GpuMutex();
     VkResult result = VK_SUCCESS;
@@ -6000,11 +6060,16 @@ bool Recorder::syncThroughUnlocked(std::uint64_t address, std::uint64_t end, int
         mutex.unlock();
         result = WaitTimeline(device, semaphore, waitSemaphores, targetSerial);
         // Read before the relock: the GPU wait, not the wait for the mutex behind it.
-        if (profile || trace || counted) waited = std::chrono::steady_clock::now();
+        if (measureWait) waited = std::chrono::steady_clock::now();
     }
     if (counted) AgcDriver::PerformanceTrace::WaitedForGpuWrite(waited - start);
     GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Hook);
+    const auto relockStart = batchTrace != nullptr ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     mutex.lock();
+    if (batchTrace != nullptr) {
+        batchTrace->AddBatchDetail("Recorder.Batch.wait", "unlocked", start, waited, traceId);
+        batchTrace->AddBatchDetail("Recorder.Batch.relock", nullptr, relockStart, std::chrono::steady_clock::now(), traceId);
+    }
     const auto ms = std::chrono::duration<double, std::milli>(waited - start).count();
     if (profile) {
         // The GPU wait is charged like a locked wait, so the per-source, per-thread and per-site
@@ -6130,6 +6195,17 @@ bool Recorder::Reap() {
     return inFlight.empty();
 }
 
+std::exception_ptr Recorder::ReapForSubmission() {
+    Reap();
+    if (!GuestMemory::GpuMutex().HeldByThisThread() || Active() != this || !storageReclaimRequested) return nullptr;
+    try {
+        storageReclaimRequested = ReclaimCompletedStorageImage(context, *this);
+    } catch (...) {
+        return std::current_exception();
+    }
+    return nullptr;
+}
+
 void Recorder::finish(std::unique_ptr<Batch> batch, bool wait, int source, bool releaseNow, bool publishActions) {
     inFlightKeptBytes -= batch->keptBytes;
     // The batch's writes stay published until its completions ran, on every exit path.
@@ -6203,6 +6279,8 @@ void Recorder::finish(std::unique_ptr<Batch> batch, bool wait, int source, bool 
             return reached;
         };
         const auto waitFences = function(waitForFences, "vkWaitForFences");
+        auto* batchTrace = BatchDetailEnabled() ? PerformanceTrace::Thread() : nullptr;
+        const auto batchWaitStart = batchTrace != nullptr ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         auto result = fenceless ? waitTimeline() : waitFences(context.device, 1, &batch->fence, VK_TRUE, 5'000'000'000ull);
         const char* failedWait = fenceless ? "vkWaitSemaphoresKHR recorder" : "vkWaitForFences recorder";
         if (result == VK_SUCCESS && fenceless && batch->fence != VK_NULL_HANDLE) {
@@ -6214,6 +6292,7 @@ void Recorder::finish(std::unique_ptr<Batch> batch, bool wait, int source, bool 
             std::fprintf(stderr, "[gpu] recorded batch still running on the GPU after %d s\n", waited);
             result = waitFences(context.device, 1, &batch->fence, VK_TRUE, 5'000'000'000ull);
         }
+        if (batchTrace != nullptr) batchTrace->AddBatchDetail("Recorder.Batch.wait", "locked", batchWaitStart, std::chrono::steady_clock::now(), batch->traceId);
         if (result != VK_SUCCESS && result != VK_ERROR_DEVICE_LOST) {
             const auto idle = context.Function<PFN_vkDeviceWaitIdle>("vkDeviceWaitIdle")(context.device);
             Check(idle, "vkDeviceWaitIdle after recorder fence failure");

@@ -123,6 +123,7 @@ static_assert(offsetof(LibreSsl3PkeyAsn1Method, getPublicKey) == 256);
 
 const LibreSsl3PkeyMethod* FindNativePkeyMethod_nid_no_patch(std::int32_t keyType);
 const LibreSsl3PkeyMethod* HkdfPkeyMethod_nid_no_patch();
+const LibreSsl3PkeyMethod* Tls1PrfPkeyMethod_nid_no_patch();
 int HkdfExtract_nid_no_patch(std::uint8_t* prk, std::size_t* prkLength, const EvpMd* digest, const std::uint8_t* secret,
     std::size_t secretLength, const std::uint8_t* salt, std::size_t saltLength);
 int HkdfExpand_nid_no_patch(std::uint8_t* out, std::size_t outLength, const EvpMd* digest, const std::uint8_t* prk,
