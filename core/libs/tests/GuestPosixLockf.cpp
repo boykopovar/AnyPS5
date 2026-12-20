@@ -3,6 +3,7 @@
 #include "prx/libkernel/File/include/FileFlags.hpp"
 #include "prx/libScePosixForWebKit/include/Api.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -102,16 +103,32 @@ void CheckCrossProcessLock(const char* program, int descriptor, const std::files
     *__error_nid_postfix() = 0;
     Require(lockf_nid_postfix(descriptor, FunctionTryLock, 0) == -1);
     Require(*__error_nid_postfix() == GuestEagain);
-    std::thread releaser([&] {
-        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    std::atomic<bool> entered{false};
+    std::atomic<bool> finished{false};
+    int lockResult = -1;
+    std::thread waiter([&] {
+        entered.store(true, std::memory_order_release);
+        lockResult = lockf_nid_postfix(descriptor, FunctionLock, 0);
+        finished.store(true, std::memory_order_release);
+    });
+    const auto enteredDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (!entered.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < enteredDeadline) {
+        std::this_thread::yield();
+    }
+    Require(entered.load(std::memory_order_acquire));
+    const auto blockedDeadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(250);
+    while (!finished.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < blockedDeadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    Require(!finished.load(std::memory_order_acquire));
+    {
         std::ofstream marker(release, std::ios::binary);
         marker << "release";
-    });
-    Require(lockf_nid_postfix(descriptor, FunctionLock, 0) == 0);
-    const bool released = std::filesystem::exists(release);
-    releaser.join();
+        Require(static_cast<bool>(marker));
+    }
+    waiter.join();
+    Require(lockResult == 0);
     child.join();
-    Require(released);
     Require(childStatus == 0);
     Require(lockf_nid_postfix(descriptor, FunctionUnlock, 0) == 0);
 }
