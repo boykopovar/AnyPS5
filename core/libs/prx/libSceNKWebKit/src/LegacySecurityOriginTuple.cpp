@@ -209,10 +209,15 @@ StringImpl* Create(GuestText& text, unsigned start, unsigned length) {
     void* characters = nullptr;
     StringImpl* impl = NKWebKit::WtfAbi::TryCreateUninitialized(length, text.is8Bit, characters);
     if (!impl) throw std::bad_alloc();
-    for (unsigned index = 0; index < length; ++index) {
-        const char16_t unit = text.At(start + index);
-        if (text.is8Bit) static_cast<unsigned char*>(characters)[index] = static_cast<unsigned char>(unit);
-        else static_cast<char16_t*>(characters)[index] = unit;
+    try {
+        for (unsigned index = 0; index < length; ++index) {
+            const char16_t unit = text.At(start + index);
+            if (text.is8Bit) static_cast<unsigned char*>(characters)[index] = static_cast<unsigned char>(unit);
+            else static_cast<char16_t*>(characters)[index] = unit;
+        }
+    } catch (...) {
+        NKWebKit::WtfAbi::Release(impl);
+        throw;
     }
     return impl;
 }
