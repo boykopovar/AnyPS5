@@ -1297,7 +1297,10 @@ void verifySpecializedStore() {
     require(after.specializedHits == before.specializedHits + 1 && after.specializedMisses == before.specializedMisses + 2, "the specialized loads were not counted");
     require(after.writes == before.writes && after.planWrites == before.planWrites, "a specialized module was counted as another entry kind");
 
-    const auto path = ShaderDiskCache::EntryDirectory() / ShaderDiskCache::EntryName(key);
+    auto stored = key;
+    const auto switches = ShaderDiskCache::SwitchKey([](const char* name) -> const char* { return std::getenv(name); });
+    stored.insert(stored.end(), switches.begin(), switches.end());
+    const auto path = ShaderDiskCache::EntryDirectory() / ShaderDiskCache::EntryName(stored);
     std::vector<std::byte> file;
     require(ReadWholeFile(path, file), "cannot read the specialized entry back");
 #ifdef _WIN32
@@ -3455,8 +3458,10 @@ void verifyCachedImageComponents(bool warm) {
                 words.assign(data->guestDescriptor.begin(), data->guestDescriptor.end());
             }
             const auto expected = swizzle | ((selector == 1 ? 192u : selector == 0 ? 64u : 0u) << 12);
-            require(result->shaderDataDwords == 18 && words.size() == 18 && words.at(17) == expected,
-                    "cached dispatch lost its image component word at dword 17");
+            const auto runtimeImages = PipelineSpecialization::RuntimeDescriptorFields(true) ? 1u : 0u;
+            const auto component = 17u + runtimeImages * static_cast<std::uint32_t>(sizeof(RuntimeAbi::ResourceMetadata) / sizeof(std::uint32_t));
+            require(result->runtimeImageCount == runtimeImages && result->shaderDataDwords == component + 1u && words.size() == component + 1u && words.at(component) == expected,
+                    "cached dispatch lost its image component word after the user data and runtime image metadata");
         }
         std::cout << "pushBytes=" << pushBytes << " identity=" << first.low << "/" << first.high << '\n';
     }

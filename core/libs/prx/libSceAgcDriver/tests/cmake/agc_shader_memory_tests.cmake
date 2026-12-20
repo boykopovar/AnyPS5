@@ -176,6 +176,7 @@ if(BUILD_TESTING)
     if(WIN32)
         set_tests_properties(agc_shader_memory_coherent_atomic_loads PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
+    set_property(TEST agc_shader_memory agc_shader_memory_coherent_atomic_loads APPEND PROPERTY ENVIRONMENT_MODIFICATION "APS5_RUNTIME_DESCRIPTOR_FIELDS=unset:")
 
 endif()
 

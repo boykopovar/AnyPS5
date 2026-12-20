@@ -5,7 +5,9 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cstring>
 #include <iostream>
+#include <vector>
 
 namespace {
 
@@ -100,7 +102,18 @@ void RunMixedAlpha(AgcDriver::VulkanDevice& device, std::uint32_t pushBytes) {
 }
 
 
-void RunTwoImageSelectors(AgcDriver::VulkanDevice& device, std::uint32_t pushBytes) {
+std::vector<std::uint32_t> DispatchData(const ShaderRecompiler::RecompileResult& shader) {
+    std::vector<std::uint32_t> words(shader.pushConstants.size() / sizeof(std::uint32_t));
+    if (!words.empty()) {
+        std::memcpy(words.data(), shader.pushConstants.data(), words.size() * sizeof(std::uint32_t));
+        return words;
+    }
+    const auto data = std::ranges::find(shader.bindings, ShaderRecompiler::DescriptorRole::ShaderData, &ShaderRecompiler::DescriptorBinding::role);
+    Require(data != shader.bindings.end(), "two-image shader has neither push constants nor a shader data buffer");
+    return {data->guestDescriptor.begin(), data->guestDescriptor.end()};
+}
+
+ShaderRecompiler::PipelineIdentity RunTwoImageSelectors(AgcDriver::VulkanDevice& device, std::uint32_t pushBytes, const ShaderRecompiler::PipelineIdentity& previous) {
     constexpr std::array program{
         0x7e3c02ffu, 0x3fa00000u, 0x7e3e02ffu, 0x3f000000u,
         0xf0800808u, 0x00610a1eu,
@@ -131,7 +144,7 @@ void RunTwoImageSelectors(AgcDriver::VulkanDevice& device, std::uint32_t pushByt
     const ShaderRecompiler::ShaderComputeStageInfo compute{{32u, 1u, 1u}, 0u, {false, false, false}, false, 1u};
     std::shared_ptr<const ShaderRecompiler::SourceHandle> prepared;
     ShaderRecompiler::PipelineIdentity firstIdentity{};
-    std::vector<std::byte> firstPush;
+    std::vector<std::uint32_t> firstData;
     const auto before = device.ComputePipelineCounts().created;
     for (const bool constant : {true, false}) {
         bind(16u, 1u, constant ? 0x3acu : 0x9acu);
@@ -147,9 +160,11 @@ void RunTwoImageSelectors(AgcDriver::VulkanDevice& device, std::uint32_t pushByt
         Require(captured != nullptr, "two-image shader capture failed");
         const auto shader = invocation->Materialize(*captured);
         Require(shader != nullptr, "two-image shader materialization failed");
-        Require(shader->pushConstants.empty() == (pushBytes == 0u), "two-image shader used the wrong dispatch data path");
-        if (constant) firstPush = shader->pushConstants;
-        else if (pushBytes != 0u) Require(shader->pushConstants != firstPush, "the second image selectors did not travel in push constants");
+        const bool push = shader->shaderDataDwords != 0u && shader->shaderDataDwords * sizeof(std::uint32_t) <= pushBytes;
+        Require(shader->pushConstants.empty() != push, "two-image shader used the wrong dispatch data path");
+        const auto data = DispatchData(*shader);
+        if (constant) firstData = data;
+        else Require(data != firstData, "the second image selectors did not travel in the dispatch data");
         const auto identity = AgcDriver::Graphics::DescribedPipelineIdentity(*shader);
         Require(!identity.Empty(), "two-image shader has no compute pipeline identity");
         if (constant) firstIdentity = identity;
@@ -161,7 +176,9 @@ void RunTwoImageSelectors(AgcDriver::VulkanDevice& device, std::uint32_t pushByt
             Require(output[lane + 32u] == (constant ? one : secondValue), "second image read used the wrong selector word");
         }
     }
-    Require(device.ComputePipelineCounts().created - before == 1u, "two-image selector change created another native pipeline");
+    const auto created = device.ComputePipelineCounts().created - before;
+    Require(created == (firstIdentity == previous ? 0u : 1u), "two-image selector change created another native pipeline");
+    return firstIdentity;
 }
 
 }
@@ -173,8 +190,8 @@ int main() {
         Run(*device);
         RunMixedAlpha(*device, 128u);
         RunMixedAlpha(*device, 0u);
-        RunTwoImageSelectors(*device, 128u);
-        RunTwoImageSelectors(*device, 0u);
+        const auto pushed = RunTwoImageSelectors(*device, 128u, {});
+        static_cast<void>(RunTwoImageSelectors(*device, 0u, pushed));
         std::cout << "runtime image and sampler tests passed\n";
         return 0;
     } catch (const std::exception& error) {
