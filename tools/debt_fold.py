@@ -253,7 +253,8 @@ def read_debt(path, name):
     try:
         text = raw.decode("utf-8")
     except UnicodeDecodeError as error:
-        line = raw[:error.start].count(b"\n") + 1
+        prefix = raw[:error.start].replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+        line = prefix.count(b"\n") + 1
         raise FoldError(f"{name}:{line}: {error}") from error
     return text.replace("\r\n", "\n").replace("\r", "\n")
 

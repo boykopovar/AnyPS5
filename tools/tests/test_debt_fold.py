@@ -68,6 +68,17 @@ class FoldTests(unittest.TestCase):
         self.assertIn("utf-8", errors.getvalue())
         self.assertNotIn("Traceback", errors.getvalue())
 
+    def test_decode_line_counts_crlf_and_bare_cr_line_endings(self):
+        path = self.root / DEBT
+        for content, line in ((b"a\rb\r\xff", 3), (b"a\r\nb\xff", 2), (b"a\nb\xff", 2)):
+            with self.subTest(content=content):
+                path.write_bytes(content)
+                errors = io.StringIO()
+                with contextlib.redirect_stderr(errors):
+                    status = debt_fold.main(["--root", str(self.root), "--show", "libSceExample"])
+                self.assertEqual(status, 1)
+                self.assertIn(f"{DEBT}:{line}:", errors.getvalue())
+
     def write(self, name, text):
         path = self.root / name
         path.parent.mkdir(parents=True, exist_ok=True)
