@@ -386,6 +386,7 @@ void APS5_VABI releaseUlthreadJoin(void* argument) {
 }
 
 int joinUlthread(void* ulthread, std::int32_t* status, bool blocking) {
+    const UltRestoreErrno restore;
     if (ulthread == nullptr) return ULT_ERROR_NULL;
     std::shared_ptr<UltUlthreadState> state;
     {
@@ -424,10 +425,7 @@ int joinUlthread(void* ulthread, std::int32_t* status, bool blocking) {
     }
     if (status == nullptr) return ULT_OK;
     const auto exitStatus = static_cast<std::int32_t>(reinterpret_cast<std::intptr_t>(result));
-    const int savedErrno = errno;
-    const bool copied = GuestCopyOut_nid_no_patch(status, &exitStatus, sizeof(exitStatus));
-    errno = savedErrno;
-    return copied ? ULT_OK : ULT_ERROR_NULL;
+    return GuestCopyOut_nid_no_patch(status, &exitStatus, sizeof(exitStatus)) ? ULT_OK : ULT_ERROR_NULL;
 }
 
 }
