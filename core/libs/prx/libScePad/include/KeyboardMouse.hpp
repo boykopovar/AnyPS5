@@ -56,6 +56,7 @@ private:
 
 struct InputRequests {
     bool toggleFullscreen = false;
+    bool toggleBorderless = false;
     bool togglePerformanceOverlay = false;
     bool screenshot = false;
     bool showPadStatus = false;
@@ -83,6 +84,7 @@ public:
     void SetTitleReadsMouse(bool reads);
     void Release();
     bool MouseMode() const;
+    const char* MouseModeShortcut(bool guestReadsMouse) const;
     PadInputState Compose(const PadInputState& controller) const;
     const InputConfiguration& Configuration() const;
 
@@ -97,9 +99,11 @@ private:
     bool advanceAxes(Clock::time_point now);
     bool isToggleBinding(const InputBinding& binding) const;
     bool bindingHeld(std::size_t index) const;
+    bool turboOn(std::size_t index) const;
 
     InputConfiguration configuration;
     std::vector<bool> pressed;
+    std::vector<Clock::time_point> pressedAt;
     std::vector<Clock::time_point> wheelReleaseTimes;
     ToggleLatch toggles;
     MouseStick mouse;

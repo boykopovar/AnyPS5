@@ -20,8 +20,19 @@
 #include <initializer_list>
 #include <limits>
 #include <random>
+#include <stdexcept>
 
 static void Require(bool value) { if (!value) std::abort(); }
+
+template<typename TCall>
+static bool Faults(TCall call) {
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        return std::string_view(error.what()).find("faults on") != std::string_view::npos;
+    }
+    return false;
+}
 
 static void SetTimeZone(const char* zone) {
 #ifdef _WIN32
@@ -112,6 +123,28 @@ static void SetConfFollowsTheMeasuredContract() {
     for (int index = 0; index < 1000; index++) {
         Require(sceRtcSetConf(0, 0, index, -2) == setConfInvalid && TimezoneIs(499, 0));
     }
+    const RtcTick leapDay{63844806896789000ull};
+    RtcTick convertedLocal{};
+    char localText[64];
+    Require(sceRtcSetConf(0, 0, 330, 0) == 0 && TimezoneIs(330, 0));
+    Require(sceRtcFormatRFC3339LocalTime(localText, &leapDay) == 0 && std::strcmp(localText, "2024-02-29T18:04:56.78+05:30") == 0);
+    Require(sceRtcFormatRFC2822LocalTime(localText, &leapDay) == 0 && std::strcmp(localText, "Thu, 29 Feb 2024 18:04:56 +0530") == 0);
+    Require(sceRtcFormatRFC3339PreciseLocalTime(localText, &leapDay, 2) == 0 && std::strcmp(localText, "2024-02-29T18:04:56.78+05:30") == 0);
+    Require(sceRtcConvertUtcToLocalTime(&leapDay, &convertedLocal) == 0 && convertedLocal.tick == leapDay.tick + 19800000000ull);
+    Require(sceRtcConvertLocalTimeToUtc(&convertedLocal, &convertedLocal) == 0 && convertedLocal.tick == leapDay.tick);
+    Require(sceRtcSetConf(0, 0, -300, 0) == 0 && TimezoneIs(-300, 0));
+    Require(sceRtcFormatRFC3339LocalTime(localText, &leapDay) == 0 && std::strcmp(localText, "2024-02-29T07:34:56.78-05:00") == 0);
+    Require(sceRtcFormatRFC2822LocalTime(localText, &leapDay) == 0 && std::strcmp(localText, "Thu, 29 Feb 2024 07:34:56 -0500") == 0);
+    Require(sceRtcConvertUtcToLocalTime(&leapDay, &convertedLocal) == 0 && convertedLocal.tick == leapDay.tick - 18000000000ull);
+    Require(sceRtcSetConf(0, 0, 720, -1) == 0 && TimezoneIs(720, 0));
+    Require(sceRtcFormatRFC3339LocalTime(localText, &leapDay) == 0 && std::strcmp(localText, "2024-03-01T00:34:56.78+12:00") == 0);
+    Require(sceRtcFormatRFC2822LocalTime(localText, &leapDay) == 0 && std::strcmp(localText, "Fri, 01 Mar 2024 00:34:56 +1200") == 0);
+    Require(sceRtcSetConf(0, 0, INT32_MAX, INT32_MAX) == 0 && TimezoneIs(INT32_MAX, INT32_MAX));
+    constexpr int invalidValue = static_cast<int>(0x80B50003);
+    Require(sceRtcFormatRFC3339LocalTime(localText, &leapDay) == invalidValue);
+    Require(sceRtcFormatRFC2822LocalTime(localText, &leapDay) == invalidValue);
+    Require(sceRtcFormatRFC3339PreciseLocalTime(localText, &leapDay, 2) == invalidValue);
+    Require(sceRtcConvertUtcToLocalTime(&leapDay, &convertedLocal) == invalidValue);
     ResetGuestTimezone_nid_no_patch();
     Require(TimezoneIs(host.tz_minuteswest, host.tz_dsttime));
     SetTimeZone("UTC0");
@@ -164,6 +197,8 @@ int main(int argc, char** argv) {
     constexpr int invalidMonth = static_cast<int>(0x80B50009);
     constexpr int invalidDay = static_cast<int>(0x80B5000A);
     constexpr int invalidHour = static_cast<int>(0x80B5000B);
+    constexpr int invalidMinute = static_cast<int>(0x80B5000C);
+    constexpr int invalidSecond = static_cast<int>(0x80B5000D);
     constexpr int invalidMicrosecond = static_cast<int>(0x80B5000E);
     constexpr std::uint64_t unixEpochTick = 62135596800000000ull;
     constexpr std::uint64_t leapDayTick = 63844806896789000ull;
@@ -171,11 +206,23 @@ int main(int argc, char** argv) {
 
     Require(sceRtcGetTickResolution() == 1000000);
     Require(sceRtcIsLeapYear(2000) == 1 && sceRtcIsLeapYear(1900) == 0 && sceRtcIsLeapYear(2024) == 1);
+    Require(sceRtcIsLeapYear(2100) == 0 && sceRtcIsLeapYear(2400) == 1);
     Require(sceRtcIsLeapYear(0) == invalidYear);
+    Require(sceRtcIsLeapYear(-1) == invalidYear);
+    Require(sceRtcIsLeapYear(std::numeric_limits<int>::min()) == invalidYear);
     Require(sceRtcIsLeapYear(10000) == 1);
     Require(sceRtcIsLeapYear(9999) == 0 && sceRtcIsLeapYear(9996) == 1);
     Require(sceRtcGetDaysInMonth(2023, 2) == 28 && sceRtcGetDaysInMonth(2024, 2) == 29 && sceRtcGetDaysInMonth(2024, 4) == 30);
-    Require(sceRtcGetDaysInMonth(2024, 13) == invalidMonth);
+    Require(sceRtcGetDaysInMonth(1900, 2) == 28 && sceRtcGetDaysInMonth(2000, 2) == 29 && sceRtcGetDaysInMonth(2100, 2) == 28);
+    for (const int month : {1, 3, 5, 7, 8, 10, 12}) Require(sceRtcGetDaysInMonth(2024, month) == 31);
+    for (const int month : {4, 6, 9, 11}) Require(sceRtcGetDaysInMonth(2024, month) == 30);
+    for (const int badYear : {0, -1, std::numeric_limits<int>::min()}) {
+        Require(sceRtcGetDaysInMonth(badYear, 2) == invalidYear);
+        Require(sceRtcGetDaysInMonth(badYear, 0) == invalidYear);
+        Require(sceRtcGetDaysInMonth(badYear, 13) == invalidYear);
+    }
+    for (const int badMonth : {0, -1, std::numeric_limits<int>::min(), 13, std::numeric_limits<int>::max()})
+        Require(sceRtcGetDaysInMonth(2024, badMonth) == invalidMonth);
     Require(sceRtcGetDaysInMonth(10000, 1) == 31);
     Require(sceRtcGetDaysInMonth(9999, 1) == 31);
     Require(sceRtcGetDayOfWeek(1, 1, 1) == 1 && sceRtcGetDayOfWeek(2026, 9, 26) == 6);
@@ -184,16 +231,56 @@ int main(int argc, char** argv) {
 
     RtcDateTime leapDay{2024, 2, 29, 12, 34, 56, 789000};
     Require(sceRtcCheckValid(&leapDay) == 0);
+    const RtcDateTime firstValid{1, 1, 1, 0, 0, 0, 0};
+    const RtcDateTime lastValid{9999, 12, 31, 23, 59, 59, 999999};
+    Require(sceRtcCheckValid(&firstValid) == 0);
+    Require(sceRtcCheckValid(&lastValid) == 0);
     Require(sceRtcCheckValid(nullptr) == invalidPointer);
-    errno = 71;
-    Require(sceRtcCheckValid(reinterpret_cast<const RtcDateTime*>(0x10)) == invalidPointer);
-    Require(errno == 71);
+    Require(Faults([] { sceRtcCheckValid(reinterpret_cast<const RtcDateTime*>(0x10)); }));
     RtcDateTime invalid = leapDay;
     invalid.year = 2023;
     Require(sceRtcCheckValid(&invalid) == invalidDay);
     invalid = leapDay;
+    invalid.year = 0;
+    invalid.month = 0;
+    invalid.day = 0;
     invalid.hour = 24;
+    invalid.minute = 60;
+    invalid.second = 60;
+    invalid.microsecond = 1000000;
+    Require(sceRtcCheckValid(&invalid) == invalidYear);
+    invalid = leapDay;
+    invalid.year = 10000;
+    Require(sceRtcCheckValid(&invalid) == invalidYear);
+    invalid = leapDay;
+    invalid.month = 0;
+    invalid.day = 0;
+    Require(sceRtcCheckValid(&invalid) == invalidMonth);
+    invalid = leapDay;
+    invalid.month = 13;
+    Require(sceRtcCheckValid(&invalid) == invalidMonth);
+    invalid = {2024, 1, 0, 0, 0, 0, 0};
+    Require(sceRtcCheckValid(&invalid) == invalidDay);
+    invalid = {2024, 1, 32, 0, 0, 0, 0};
+    Require(sceRtcCheckValid(&invalid) == invalidDay);
+    invalid = {2024, 4, 31, 0, 0, 0, 0};
+    Require(sceRtcCheckValid(&invalid) == invalidDay);
+    invalid = {2024, 2, 30, 0, 0, 0, 0};
+    Require(sceRtcCheckValid(&invalid) == invalidDay);
+    invalid = {2100, 2, 29, 0, 0, 0, 0};
+    Require(sceRtcCheckValid(&invalid) == invalidDay);
+    invalid = leapDay;
+    invalid.hour = 24;
+    invalid.minute = 60;
     Require(sceRtcCheckValid(&invalid) == invalidHour);
+    invalid = leapDay;
+    invalid.minute = 60;
+    invalid.second = 60;
+    Require(sceRtcCheckValid(&invalid) == invalidMinute);
+    invalid = leapDay;
+    invalid.second = 60;
+    invalid.microsecond = 1000000;
+    Require(sceRtcCheckValid(&invalid) == invalidSecond);
     invalid = leapDay;
     invalid.microsecond = 1000000;
     Require(sceRtcCheckValid(&invalid) == invalidMicrosecond);
@@ -561,7 +648,9 @@ int main(int argc, char** argv) {
     Require(sceRtcTickAddMicroseconds(&result, nullptr, 1) == invalidPointer);
     const auto* unreadableTick = reinterpret_cast<const RtcTick*>(std::uintptr_t{0x10});
     auto* unwritableTick = reinterpret_cast<RtcTick*>(std::uintptr_t{0x10});
+    Require(Faults([&] { sceRtcTickAddTicks(unwritableTick, &source, 1); }));
     errno = 71;
+    Require(sceRtcTickAddTicks(&result, unreadableTick, 1) == invalidPointer && result.tick == 123 && errno == 71);
     Require(sceRtcTickAddSeconds(&result, unreadableTick, 1) == invalidPointer && result.tick == 123 && errno == 71);
     Require(sceRtcTickAddSeconds(unwritableTick, &source, 1) == invalidPointer && errno == 71);
     Require(sceRtcTickAddMonths(&result, unreadableTick, 1) == invalidPointer && result.tick == 123 && errno == 71);
@@ -1173,6 +1262,33 @@ int main(int argc, char** argv) {
         Require(sceRtcParseDateTime(reinterpret_cast<RtcTick*>(0x10), "Thu, 29 Feb 2024 12:34:56 +0000") == invalidPointer);
         Require(sceRtcGetTick(&validDate, reinterpret_cast<RtcTick*>(0x10)) == invalidPointer);
         Require(sceRtcSetTime_t(reinterpret_cast<RtcDateTime*>(0x10), 0) == invalidPointer);
+        RtcTick tickOutput{999};
+        RtcDateTime dateOutput = sentinel;
+        std::int64_t timeTOutput = -77;
+        std::uint64_t win32Output = 555;
+        Require(sceRtcGetTick(nullptr, &tickOutput) == invalidPointer && tickOutput.tick == 999);
+        Require(sceRtcGetTick(&validDate, nullptr) == invalidPointer);
+        Require(sceRtcGetTick(nullptr, nullptr) == invalidPointer);
+        Require(sceRtcSetTick(nullptr, &shifted) == invalidPointer);
+        Require(sceRtcSetTick(&dateOutput, nullptr) == invalidPointer && Equal(dateOutput, sentinel));
+        Require(sceRtcSetTick(nullptr, nullptr) == invalidPointer);
+        Require(sceRtcConvertDateTimeToTick(nullptr, &tickOutput) == invalidPointer && tickOutput.tick == 999);
+        Require(sceRtcConvertDateTimeToTick(&validDate, nullptr) == invalidPointer);
+        Require(sceRtcConvertTickToDateTime(nullptr, &dateOutput) == invalidPointer && Equal(dateOutput, sentinel));
+        Require(sceRtcConvertTickToDateTime(&shifted, nullptr) == invalidPointer);
+        Require(sceRtcGetTime_t(nullptr, &timeTOutput) == invalidPointer && timeTOutput == -77);
+        Require(sceRtcGetTime_t(&validDate, nullptr) == invalidPointer);
+        Require(sceRtcGetTime_t(nullptr, nullptr) == invalidPointer);
+        Require(sceRtcSetTime_t(nullptr, 0) == invalidPointer);
+        Require(sceRtcSetTime_t(nullptr, 946684800) == invalidPointer);
+        Require(sceRtcConvertDateTimeToTime_t(nullptr, &timeTOutput) == invalidPointer && timeTOutput == -77);
+        Require(sceRtcConvertDateTimeToTime_t(&validDate, nullptr) == invalidPointer);
+        Require(sceRtcConvertTime_tToDateTime(0, nullptr) == invalidPointer);
+        Require(sceRtcGetWin32FileTime(nullptr, &win32Output) == invalidPointer && win32Output == 555);
+        Require(sceRtcGetWin32FileTime(&validDate, nullptr) == invalidPointer);
+        Require(sceRtcGetWin32FileTime(nullptr, nullptr) == invalidPointer);
+        Require(sceRtcSetWin32FileTime(nullptr, 0) == invalidPointer);
+        Require(sceRtcSetWin32FileTime(nullptr, 116444736000000000ull) == invalidPointer);
         Require(errno == 71);
     }
     for (const std::uint64_t value : {maxTick + 1, std::uint64_t{1} << 63, std::numeric_limits<std::uint64_t>::max()}) {

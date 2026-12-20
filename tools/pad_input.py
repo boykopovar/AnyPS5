@@ -5,12 +5,14 @@ import os
 from pathlib import Path
 import re
 import stat
+import sys
 import tempfile
 import time
 
 
 COMMAND_FILE_BYTES = 64 * 1024
 MAX_COMMAND_LINE_BYTES = 126
+MAX_SEQUENCE = 2**64 - 1
 
 
 BUTTONS = {
@@ -40,7 +42,7 @@ def timeline_sequence(command, header):
     if fields is None:
         return 0
     version, sequence, count = [int(token) for token in fields.groups()]
-    if version != 1 or not 1 <= sequence <= 2**64 - 1 or not 1 <= count <= 4096:
+    if version != 1 or not 1 <= sequence <= MAX_SEQUENCE or not 1 <= count <= 4096:
         return 0
     previous_end = 0
     for _ in range(count):
@@ -72,7 +74,9 @@ def timeline_sequence(command, header):
 
 def previous_sequence(path):
     try:
-        with path.open("rb") as source:
+        with open(path, "rb", opener=lambda name, flags: os.open(name, flags | getattr(os, "O_NONBLOCK", 0))) as source:
+            if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
+                raise ValueError(f"{path}: command file must be a regular file")
             contents = source.read(COMMAND_FILE_BYTES + 1)
     except FileNotFoundError:
         return 0
@@ -110,7 +114,7 @@ def previous_sequence(path):
 
 def next_sequence(path):
     sequence = max(time.monotonic_ns(), previous_sequence(path) + 1)
-    if sequence > 2**64 - 1:
+    if sequence > MAX_SEQUENCE:
         raise ValueError("controller command sequence is exhausted")
     return sequence
 
@@ -139,7 +143,11 @@ def button_mask(value):
     return mask
 
 
-def main():
+def main(argv=None):
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="backslashreplace")
+    if hasattr(sys.stderr, "reconfigure"):
+        sys.stderr.reconfigure(encoding="utf-8", errors="backslashreplace")
     parser = argparse.ArgumentParser(description="Queue a controller pulse for APS5_PAD_INPUT_FILE.")
     parser.add_argument("path", type=Path)
     parser.add_argument("button", help=f"a button name ({', '.join(BUTTONS)}), or several joined by '+' to press them together (for example l1+r1); release must be used alone")
@@ -148,13 +156,21 @@ def main():
     parser.add_argument("--right-stick", type=int, nargs=2, metavar=("X", "Y"))
     parser.add_argument("--touch", type=int, nargs=4, metavar=("X", "Y", "ID", "ACTIVE"),
                         help="touch contact: X 0..1919, Y 0..1079, ID 0..127, ACTIVE 0 or 1; keep ID while moving, use 0 to lift")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     try:
         mask = button_mask(args.button)
     except argparse.ArgumentTypeError as error:
         parser.error(str(error))
+    requested_path = args.path
+    if requested_path.is_symlink():
+        try:
+            args.path = requested_path.resolve()
+        except (OSError, RuntimeError) as error:
+            parser.error(str(error))
+        if args.path.is_symlink():
+            parser.error(f"symbolic link loop: {requested_path}")
     if args.path.is_dir():
-        parser.error(f"{args.path} is a directory")
+        parser.error(f"{requested_path} is a directory")
     if not args.path.parent.is_dir():
         parser.error(f"directory does not exist: {args.path.parent}")
     if not 1 <= args.hold_ms <= 5000:
@@ -194,7 +210,8 @@ def main():
         if temporary is not None:
             temporary.unlink(missing_ok=True)
     print(f"Queued {args.button}{' with sticks' + sticks if sticks else ''} for {args.hold_ms} ms in {args.path}")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

@@ -112,6 +112,13 @@ class TimelinePreviewTests(unittest.TestCase):
             with self.subTest(repeat=repeat, gap=gap), self.assertRaises(ValueError):
                 preview_pad_timeline.preview(DOCUMENT, repeat, gap)
 
+    def test_preview_accounts_for_full_command_header(self):
+        document = {"version": 1, "events": [{"at_ms": 0, "hold_ms": 1, "buttons": ["cross"],
+                                                "left_stick": [255, 255], "right_stick": [255, 255]}]}
+        self.assertEqual(preview_pad_timeline.preview(document, repeat=2296, gap_ms=0)["event_count"], 2296)
+        with self.assertRaisesRegex(ValueError, "runtime reads at most 65536"):
+            preview_pad_timeline.preview(document, repeat=2297, gap_ms=0)
+
     def test_bad_json_and_invalid_events_return_usage_errors_without_a_preview(self):
         with tempfile.TemporaryDirectory() as directory:
             timeline = Path(directory) / "timeline.json"
@@ -121,6 +128,7 @@ class TimelinePreviewTests(unittest.TestCase):
                                         capture_output=True, timeout=5)
                 self.assertEqual(result.returncode, 2)
                 self.assertEqual(result.stdout, b"")
+                self.assertIn(str(timeline).encode("utf-8"), result.stderr)
                 self.assertNotIn(b"Traceback", result.stderr)
 
     def test_duplicate_json_fields_are_not_previewed(self):
@@ -133,6 +141,23 @@ class TimelinePreviewTests(unittest.TestCase):
             self.assertEqual(result.returncode, 2, result.stderr)
             self.assertIn(b"duplicate timeline field 'buttons'", result.stderr)
             self.assertEqual(result.stdout, b"")
+
+
+    def test_closed_output_pipe_keeps_the_exit_status_without_a_traceback(self):
+        with tempfile.TemporaryDirectory() as directory:
+            timeline = Path(directory) / "timeline.json"
+            timeline.write_text(json.dumps(DOCUMENT), encoding="utf-8")
+            for options in ([], ["--json"]):
+                with self.subTest(options=options):
+                    read_fd, write_fd = os.pipe()
+                    os.close(read_fd)
+                    try:
+                        result = subprocess.run([sys.executable, preview_pad_timeline.__file__, str(timeline), *options],
+                                                stdout=write_fd, stderr=subprocess.PIPE)
+                    finally:
+                        os.close(write_fd)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(result.stderr, b"")
 
 
 if __name__ == "__main__":
