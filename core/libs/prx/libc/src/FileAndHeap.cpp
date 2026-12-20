@@ -1558,36 +1558,19 @@ static std::size_t NextFputsGuestChunk(const char* str, std::size_t offset, char
     return count;
 }
 
-static void ScanFputsGuestText(const char* str, char first) {
-    if (first == '\0') return;
+static std::string CopyFputsGuestText(const char* str, char first) {
+    std::string text;
+    if (first == '\0') return text;
+    text.push_back(first);
     const std::size_t page = FputsHostPageSize();
     char chunk[256];
     for (std::size_t offset = 1;;) {
         const auto count = NextFputsGuestChunk(str, offset, chunk, sizeof(chunk), page);
-        if (std::memchr(chunk, 0, count) != nullptr) return;
-        offset += count;
-    }
-}
-
-static int WriteFputsHostChunk(std::FILE* native, const char* chunk, std::size_t length) {
-    if (length == 0) return 0;
-    char text[257];
-    std::memcpy(text, chunk, length);
-    text[length] = '\0';
-    return std::fputs(text, native) == EOF ? EOF : 0;
-}
-
-static int WriteFputsGuestText(std::FILE* native, const char* str, char first) {
-    if (first == '\0') return std::fputs("", native);
-    if (WriteFputsHostChunk(native, &first, 1) == EOF) return EOF;
-    const std::size_t page = FputsHostPageSize();
-    char chunk[256];
-    for (std::size_t offset = 1;;) {
-        const auto count = NextFputsGuestChunk(str, offset, chunk, sizeof(chunk), page);
-        const auto* end = static_cast<const char*>(std::memchr(chunk, 0, count));
-        const auto length = end ? static_cast<std::size_t>(end - chunk) : count;
-        if (WriteFputsHostChunk(native, chunk, length) == EOF) return EOF;
-        if (end) return 0;
+        if (const auto* end = static_cast<const char*>(std::memchr(chunk, 0, count))) {
+            text.append(chunk, static_cast<std::size_t>(end - chunk));
+            return text;
+        }
+        text.append(chunk, count);
         offset += count;
     }
 }
@@ -1601,10 +1584,10 @@ int APS5_VABI fputs_nid_postfix(const char* str, FileStream* stream) {
     char first = 0;
     CopyFputsGuestChunk(&first, str, 1);
     if (first != '\0' && !stream->SwitchToWriting()) return -1;
-    ScanFputsGuestText(str, first);
+    const std::string text = CopyFputsGuestText(str, first);
     const int previousError = errno;
     errno = 0;
-    const int result = WriteFputsGuestText(native, str, first);
+    const int result = std::fputs(text.c_str(), native);
     const int nativeError = errno;
     if (result == EOF) stream->DropFailedUnbufferedWrite();
     stream->SyncStatus();

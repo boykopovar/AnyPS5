@@ -77,8 +77,11 @@ static void WriteUnterminated(FileStream* stream) { fputs_nid_postfix(reinterpre
 int main() {
     FileStream stream(TemporaryFile::Open());
     Require(stream.IsOpen());
-    Require(fputs_nid_postfix("ok", &stream) >= 0);
-    Require(fputs_nid_postfix("", &stream) >= 0);
+    std::FILE* host = TemporaryFile::Open();
+    Require(host != nullptr);
+    Require(fputs_nid_postfix("ok", &stream) == std::fputs("ok", host));
+    Require(fputs_nid_postfix("", &stream) == std::fputs("", host));
+    Require(std::fclose(host) == 0);
     Require(Faults(WriteNull, &stream));
 
     char longText[600];
@@ -103,21 +106,29 @@ int main() {
     gPageEnd[-1] = 'z';
     Require(Faults(WriteUnterminated, &stream));
 
-    const auto path = std::filesystem::temp_directory_path() / "anyps5-fputs-readonly.tmp";
-    {
-        std::FILE* seed = std::fopen(path.string().c_str(), "wb");
-        Require(seed != nullptr);
-        Require(std::fputs("seed", seed) >= 0);
-        Require(std::fclose(seed) == 0);
-    }
-    std::FILE* input = std::fopen(path.string().c_str(), "rb");
+#ifdef _WIN32
+    char path[MAX_PATH];
+    Require(GetTempFileNameA(".", "ap5", 0, path) != 0);
+    std::FILE* seed = std::fopen(path, "wb");
+#else
+    const auto pattern = (std::filesystem::temp_directory_path() / "anyps5-fputs-ro-XXXXXX").string();
+    std::string pathStorage = pattern;
+    char* path = pathStorage.data();
+    const int descriptor = mkstemp(path);
+    Require(descriptor >= 0);
+    std::FILE* seed = fdopen(descriptor, "wb");
+#endif
+    Require(seed != nullptr);
+    Require(std::fputs("seed", seed) >= 0);
+    Require(std::fclose(seed) == 0);
+    std::FILE* input = std::fopen(path, "rb");
     Require(input != nullptr);
     FileStream refused(input);
     Require(fputs_nid_postfix(longText, &refused) == -1);
     Require(fputs_nid_postfix(reinterpret_cast<const char*>(gPageEnd - 2), &refused) == -1);
     Require(Faults(WriteUnreadable, &refused));
     Require(fclose_nid_postfix(&refused) == 0);
-    Require(std::filesystem::remove(path));
+    Require(std::remove(path) == 0);
 
     stream.Close();
     Require(fputs_nid_postfix(reinterpret_cast<const char*>(gPageEnd), &stream) == -1);
