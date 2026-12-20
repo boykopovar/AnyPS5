@@ -27,7 +27,7 @@ void visitWrittenBuffers(const ShaderRecompiler::RecompileResult& compiled, TVis
             const auto words = std::span<const std::uint32_t>(binding.guestDescriptor).subspan(static_cast<std::size_t>(element) * 4, 4);
             const ShaderRecompiler::ShaderBufferResource descriptor{{words[0], words[1], words[2], words[3]}};
             const auto base = descriptor.Base48();
-            const auto size = descriptor.GetSize();
+            const auto size = descriptor.Type() == 3u ? static_cast<std::uint64_t>(descriptor.NumRecords()) : descriptor.GetSize();
             if (base == 0 || size == 0) continue;
             visit(element, base, base + size, element < binding.bufferAtomic.size() && binding.bufferAtomic[element]);
         }
@@ -183,7 +183,7 @@ std::vector<std::pair<std::uint64_t, std::uint64_t>> QueuedDrawReadRanges(const 
             for (std::uint32_t element = 0; element < binding.count; ++element) {
                 const auto* words = binding.guestDescriptor.data() + static_cast<std::size_t>(element) * 4u;
                 const ShaderRecompiler::ShaderBufferResource descriptor{{words[0], words[1], words[2], words[3]}};
-                add(descriptor.Base48(), descriptor.GetSize());
+                add(descriptor.Base48(), Graphics::ShaderResources::GuestBufferBytes(binding, element));
             }
         }
     }

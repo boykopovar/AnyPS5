@@ -2,7 +2,7 @@
 
 ## change [193 exports (59 without a known name, bound by NID)]
 
-- [77 exports (8 without a known name, bound by NID)](../../../core/libs/prx/libwebrtc/Export.cpp) (libwebrtc) - every function export of `libwebrtc.sprx` from the firmware 13.60 export table that the next section does not implement, named only where `tools/nid_names.py` `compute_nid` reproduces the NID: from aerolib.csv, or from the declarations in the webrtc-sdk headers at `8d78f5de` and abseil, mangled with the console's standard library namespace `std::__sce_v2` and its ABI tag (`_ZNK3rtc9IPAddress8ToStringB8__sce_v2Ev`). The 8 left match no declaration in the M125, M134 or M137 headers. Parameter layouts and behaviour are unknown; every export throws through `NotImplemented_nid_no_patch`
+- [69 exports (8 without a known name, bound by NID)](../../../core/libs/prx/libwebrtc/Export.cpp) (libwebrtc) - every function export of `libwebrtc.sprx` from the firmware 13.60 export table that the next section does not implement, named only where `tools/nid_names.py` `compute_nid` reproduces the NID: from aerolib.csv, or from the declarations in the webrtc-sdk headers at `8d78f5de` and abseil, mangled with the console's standard library namespace `std::__sce_v2` and its ABI tag (`_ZNK3rtc9IPAddress8ToStringB8__sce_v2Ev`). The 8 left match no declaration in the M125, M134 or M137 headers. Parameter layouts and behaviour are unknown; every export throws through `NotImplemented_nid_no_patch`
 
 ## change [31 data exports]
 
