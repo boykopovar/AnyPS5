@@ -58,6 +58,7 @@ ConversionOutput Conversion::Convert(ConversionInput input, const ConversionOpti
     if (options.WindowsDiagnostics && options.Target != TargetSystem::Windows) throw Domain::RelinkerException("Windows diagnostics require the Windows target");
     if (options.LinuxFixedBase && options.Target != TargetSystem::Linux) throw Domain::RelinkerException("A fixed Linux base requires the Linux target");
     if (options.MacosFixedBase && options.Target != TargetSystem::MacOs) throw Domain::RelinkerException("A fixed macOS base requires the macOS target");
+    if (options.LinuxPageZeroAlias && options.Target != TargetSystem::Linux) throw Domain::RelinkerException("The page-zero alias requires the Linux target");
     const bool windows = options.Target == TargetSystem::Windows;
     const bool macos = options.Target == TargetSystem::MacOs;
     for (const auto& [copy, kept, match] : RemoveBackupCopies(input.Modules, options.FunctionSymbolRoots))
@@ -133,7 +134,7 @@ ConversionOutput Conversion::Convert(ConversionInput input, const ConversionOpti
         std::make_shared<Relinker::ValidationPolicy>(),
         std::make_shared<Relinker::SysVDynamicSectionBuilder>(),
         options.UnusedFilterLevel == 2 ? Relinker::MakeStrictUnusedNidFilter(inputProgress) : Relinker::MakeUnusedNidFilter(),
-        options.UnusedFilterLevel, inputProgress, options.FunctionSymbolRoots, options.LazyBinding, std::move(dataTables)
+        options.UnusedFilterLevel, inputProgress, options.FunctionSymbolRoots, options.LazyBinding, std::move(dataTables), options.Target == TargetSystem::Linux
     );
 
     { std::ostringstream message; message << "System: " << (windows ? "Windows" : macos ? "macOS" : "Linux") << "; unused-filter=" << options.UnusedFilterLevel << "\n"; inputProgress.Message(message.str()); }
@@ -214,7 +215,8 @@ ConversionOutput Conversion::Convert(ConversionInput input, const ConversionOpti
             std::make_shared<Elfpatcher::SectionHeaderTableBuilder>(byteWriter),
             byteWriter,
             linuxBase,
-            options.TraceImports
+            options.TraceImports,
+            options.LinuxPageZeroAlias
         );
     }
 
@@ -235,6 +237,14 @@ ConversionOutput Conversion::Convert(ConversionInput input, const ConversionOpti
     if (!windows) inputProgress.Report({Domain::ProgressStage::Image, Io::Utf8Path(input.InputPath), 1, 1});
     std::string diagnostics;
     if (windows) diagnostics = std::static_pointer_cast<Elfpatcher::Windows::WindowsPePatcher>(patcher)->GetDiagnostics();
+    if (options.Target == TargetSystem::Linux) {
+        const auto& names = std::static_pointer_cast<Elfpatcher::Linux::LinuxElfPatcher>(patcher)->ImportNames();
+        for (auto& entry : result.RegistryEntries) {
+            if (!entry.Library.empty() || entry.Nid.find('#') != std::string::npos) continue;
+            const auto name = names.find({entry.TargetOffset, entry.Nid});
+            if (name != names.end()) entry.LinuxLookup = name->second;
+        }
+    }
     inputProgress.Report({Domain::ProgressStage::Executable, Io::Utf8Path(input.InputPath), 1, 1});
     return {std::move(executableBytes), std::move(guestArtifacts), std::move(result), std::move(diagnostics), std::move(appliedPatches), linuxBase};
 } catch (Domain::RelinkerException& error) {
