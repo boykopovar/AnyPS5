@@ -211,8 +211,25 @@ static void TestInvalidArguments() {
     Require(ThrowsInvalidArgument([&] { fromDatabaseIdentifier(reinterpret_cast<LegacyOptionalSecurityOriginTuple*>(page), &text); }));
 #ifdef _WIN32
     Require(VirtualFree(page, 0, MEM_RELEASE) != 0);
+    auto* split = static_cast<unsigned char*>(VirtualAlloc(nullptr, 8192, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    Require(split != nullptr);
+    std::memset(split, 0xA5, 8192);
+    DWORD splitPrevious = 0;
+    Require(VirtualProtect(split + 4096, 4096, PAGE_READONLY, &splitPrevious) != 0);
 #else
     Require(munmap(page, 4096) == 0);
+    void* splitMapped = mmap(nullptr, 8192, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+    Require(splitMapped != MAP_FAILED);
+    auto* split = static_cast<unsigned char*>(splitMapped);
+    std::memset(split, 0xA5, 8192);
+    Require(mprotect(split + 4096, 4096, PROT_READ) == 0);
+#endif
+    Require(ThrowsInvalidArgument([&] { fromDatabaseIdentifier(reinterpret_cast<LegacyOptionalSecurityOriginTuple*>(split + 4095), &text); }));
+    Require(split[4095] == 0xA5);
+#ifdef _WIN32
+    Require(VirtualFree(split, 0, MEM_RELEASE) != 0);
+#else
+    Require(munmap(split, 8192) == 0);
 #endif
 }
 

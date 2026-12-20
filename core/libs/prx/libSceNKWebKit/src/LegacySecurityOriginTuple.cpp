@@ -219,6 +219,8 @@ LegacyOptionalSecurityOriginTuple* APS5_VABI _ZN7WebCore18SecurityOriginData22fr
         value.value.port.engaged = portEngaged;
         value.value.port.value = portValue;
         try {
+            if (!GuestWritable_nid_no_patch(result, sizeof(value)))
+                throw std::invalid_argument("WebCore::SecurityOriginData::fromDatabaseIdentifier: unwritable result");
             const GuestArena::HostWrite write(result, sizeof(value));
             if (!write.Open() || !GuestCopyOut_nid_no_patch(result, &value, sizeof(value)))
                 throw std::invalid_argument("WebCore::SecurityOriginData::fromDatabaseIdentifier: unwritable result");
