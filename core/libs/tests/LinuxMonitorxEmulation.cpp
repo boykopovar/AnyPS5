@@ -29,6 +29,20 @@ bool HasNativeMwaitx() {
     return (ecx & (1u << 29)) != 0;
 }
 
+bool ExecutesMonitorxNatively() {
+    const pid_t child = fork();
+    if (child < 0) return false;
+    if (child == 0) {
+        signal(SIGILL, SIG_DFL);
+        alignas(64) std::uint8_t line[64]{};
+        asm volatile("mov %0, %%rax\n\txor %%ecx, %%ecx\n\txor %%edx, %%edx\n\t.byte 0x0f, 0x01, 0xfa" : : "r"(line) : "rax", "rcx", "rdx", "cc");
+        _exit(0);
+    }
+    int status = 0;
+    if (waitpid(child, &status, 0) != child) return false;
+    return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+
 int ExpectFatalChild(const char* libcPath, bool disableEmulation, bool lockPrefix) {
     int pipeFds[2]{-1, -1};
     if (pipe(pipeFds) != 0) {
@@ -164,7 +178,7 @@ int main(int argc, char** argv) {
     }
     if (ExpectOneShotChild(argv[1]) != 0) return 1;
     if (ExpectFatalChild(argv[1], false, true) != 0) return 1;
-    if (!HasNativeMwaitx() && ExpectFatalChild(argv[1], true, false) != 0) return 1;
+    if (!HasNativeMwaitx() && !ExecutesMonitorxNatively() && ExpectFatalChild(argv[1], true, false) != 0) return 1;
 
     unsetenv("APS5_NO_MONITORX_EMULATION");
     if (dlopen(argv[1], RTLD_NOW | RTLD_LOCAL) == nullptr) {

@@ -152,6 +152,8 @@ struct SpirvEmitterState {
     bool splitSubgroup = false;
     bool spannedWave = false;
     bool narrowWave = false;
+    bool narrowWaveExchange = false;
+    bool usedNarrowWaveExchange = false;
     bool spannedAnySubgroup = false;
     bool spannedShuffleThroughMemory = false;
     bool narrowReadFirstLaneExchange = false;
