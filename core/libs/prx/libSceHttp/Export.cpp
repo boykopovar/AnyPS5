@@ -9,6 +9,7 @@
 #include <windows.h>
 #endif
 #include "SceTypes.hpp"
+#include "prx/libc/include/ApplicationHeap.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libSceHttp/src/Cookies.hpp"
 #include "prx/libSceHttp/src/GuestAccess.hpp"
@@ -23,6 +24,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -129,11 +131,63 @@ static void MarkDestroyed(HttpEpoll& epoll) {
     epoll.wake.NotifyAll();
 }
 
+constexpr std::uint32_t HeaderOverwrite = 0;
+constexpr std::uint32_t HeaderAdd = 1;
+constexpr std::size_t HeaderNameLimit = 0xfff;
+constexpr std::size_t HeaderValueLimit = 0xffff;
+constexpr std::uint32_t HttpsOptionFlags = 0x20ffu;
+constexpr std::uint32_t ResolveTimeOutSdkVersion = 0x01700000u;
+constexpr std::uint32_t ResolveTimeOutMinimum = 1000000u;
+constexpr std::uint32_t ChunkedTransferSdkVersion = 0x03000000u;
+constexpr std::uint32_t SslVersionOnRequestSdkVersion = 0x02000000u;
+
+static int CheckHttpObject(int id) {
+    if (!HttpInitialised()) return ERROR_BEFORE_INIT;
+    return FindHttpObjectKind(id) ? 0 : ERROR_INVALID_ID;
+}
+
+static int CheckNonzeroOption(int id, std::uint64_t value) {
+    if (const int error = CheckHttpObject(id)) return error;
+    return value == 0 ? ERROR_INVALID_VALUE : 0;
+}
+
+static bool IsHttpRequest(int id) {
+    return FindHttpObjectKind(id) == HttpObjectKind::Request;
+}
+
+static int CheckHttpRequest(int id) {
+    if (!HttpInitialised()) return ERROR_BEFORE_INIT;
+    return IsHttpRequest(id) ? 0 : ERROR_INVALID_ID;
+}
+
+static int AnswerUnsentRequest(int id, bool outputs) {
+    if (!HttpInitialised()) return ERROR_BEFORE_INIT;
+    if (!outputs) return ERROR_INVALID_VALUE;
+    return IsHttpRequest(id) ? ERROR_BEFORE_SEND : ERROR_INVALID_ID;
+}
+
+static int CheckSslObject(int id, std::uint32_t requestSdkLimit) {
+    if (!HttpInitialised()) return ERROR_BEFORE_INIT;
+    const auto kind = FindHttpObjectKind(id);
+    if (!kind || (*kind == HttpObjectKind::Request && ApplicationCompiledSdkVersion() >= requestSdkLimit)) return ERROR_INVALID_ID;
+    return 0;
+}
+
+static int CheckHttpsFlags(std::uint32_t sslFlags) {
+    if (!HttpInitialised()) return ERROR_BEFORE_INIT;
+    return (sslFlags & ~HttpsOptionFlags) != 0 ? ERROR_INVALID_VALUE : 0;
+}
+
+static int CheckHttpContext(int httpCtxId) {
+    std::lock_guard lock(g_stateMutex);
+    if (g_contexts.empty()) return ERROR_BEFORE_INIT;
+    return g_contexts.contains(httpCtxId) ? 0 : ERROR_INVALID_ID;
+}
+
 extern "C" {
 
 int APS5_VABI sceHttpAbortRequest(int request_id) {
-    (void)request_id;
-    return 0;
+    return CheckHttpRequest(request_id);
 }
 
 int APS5_VABI sceHttpAbortRequestForce(int request_id) {
@@ -141,11 +195,16 @@ int APS5_VABI sceHttpAbortRequestForce(int request_id) {
 }
 
 int APS5_VABI sceHttpAddRequestHeader(int id, const char* name, const char* value, uint32_t mode) {
-    (void)id;
-    (void)name;
-    (void)value;
-    (void)mode;
-    return 0;
+    if (!HttpInitialised()) return ERROR_BEFORE_INIT;
+    if (mode > HeaderAdd) return ERROR_INVALID_VALUE;
+    std::string headerName;
+    const bool named = name && HttpGuest::CopyText(name, HeaderNameLimit, headerName);
+    if (!FindHttpObjectKind(id)) return ERROR_INVALID_ID;
+    if (!named) return ERROR_INVALID_VALUE;
+    std::string headerValue;
+    std::optional<std::string> copiedValue;
+    if (value && HttpGuest::CopyText(value, HeaderValueLimit, headerValue)) copiedValue.emplace(std::move(headerValue));
+    return AddHttpHeader(id, std::move(headerName), std::move(copiedValue), mode == HeaderOverwrite);
 }
 
 int APS5_VABI sceHttpAuthCacheFlush(int httpCtxId) {
@@ -178,7 +237,7 @@ int APS5_VABI sceHttpCreateConnection(int tmpl_id, const char* server_name, cons
     (void)port;
     (void)enable_keep_alive;
     const int id = g_nextHandle.fetch_add(1, std::memory_order_relaxed);
-    AddHttpChild(id, tmpl_id);
+    AddHttpChild(id, tmpl_id, HttpObjectKind::Connection);
     return id;
 }
 
@@ -186,7 +245,7 @@ int APS5_VABI sceHttpCreateConnectionWithURL(int tmpl_id, const char* url, int e
     (void)url;
     (void)enable_keep_alive;
     const int id = g_nextHandle.fetch_add(1, std::memory_order_relaxed);
-    AddHttpChild(id, tmpl_id);
+    AddHttpChild(id, tmpl_id, HttpObjectKind::Connection);
     return id;
 }
 
@@ -210,7 +269,7 @@ int APS5_VABI sceHttpCreateRequest(int conn_id, int method, const char* path, ui
     (void)path;
     (void)content_length;
     const int id = g_nextHandle.fetch_add(1, std::memory_order_relaxed);
-    AddHttpChild(id, conn_id);
+    AddHttpChild(id, conn_id, HttpObjectKind::Request);
     return id;
 }
 
@@ -219,16 +278,17 @@ int APS5_VABI sceHttpCreateRequestWithURL2(int conn_id, const char* method, cons
     (void)url;
     (void)content_length;
     const int id = g_nextHandle.fetch_add(1, std::memory_order_relaxed);
-    AddHttpChild(id, conn_id);
+    AddHttpChild(id, conn_id, HttpObjectKind::Request);
     return id;
 }
 
 int APS5_VABI sceHttpCreateTemplate(int http_ctx_id, const char* user_agent, int http_ver, int is_auto_proxy_conf) {
-    (void)user_agent;
     (void)http_ver;
     (void)is_auto_proxy_conf;
+    std::string agent;
+    if (user_agent && !HttpGuest::CopyText(user_agent, HeaderValueLimit, agent)) agent.clear();
     const int id = g_nextHandle.fetch_add(1, std::memory_order_relaxed);
-    AddHttpTemplate(id, http_ctx_id);
+    AddHttpTemplate(id, http_ctx_id, std::move(agent));
     return id;
 }
 
@@ -265,23 +325,15 @@ int APS5_VABI sceHttpDestroyEpoll(int http_ctx_id, HttpEpollHandle eh) {
 }
 
 int APS5_VABI sceHttpGetAllResponseHeaders(int request_id, char** header, size_t* header_size) {
-    (void)request_id;
-    (void)header;
-    (void)header_size;
-    return ERROR_NETWORK;
+    return AnswerUnsentRequest(request_id, header && header_size);
 }
 
 int APS5_VABI sceHttpGetResponseContentLength(int request_id, int* result, uint64_t* content_length) {
-    (void)request_id;
-    (void)result;
-    (void)content_length;
-    return ERROR_NETWORK;
+    return AnswerUnsentRequest(request_id, result && content_length);
 }
 
 int APS5_VABI sceHttpGetStatusCode(int request_id, int* status_code) {
-    (void)request_id;
-    (void)status_code;
-    return ERROR_NETWORK;
+    return AnswerUnsentRequest(request_id, status_code != nullptr);
 }
 
 int APS5_VABI sceHttpInit_nid_postfix(int memid, int ssl_ctx_id, uint64_t pool_size) {
@@ -302,15 +354,12 @@ int APS5_VABI sceHttpInit_nid_postfix(int memid, int ssl_ctx_id, uint64_t pool_s
 }
 
 int APS5_VABI sceHttpsDisableOption(int id, uint32_t ssl_flags) {
-    (void)id;
-    (void)ssl_flags;
-    return 0;
+    if (const int error = CheckHttpsFlags(ssl_flags)) return error;
+    return CheckHttpObject(id);
 }
 
-int APS5_VABI sceHttpSendRequest(int request_id, const void* post_data, size_t size) {
-    (void)request_id;
-    (void)post_data;
-    (void)size;
+int APS5_VABI sceHttpSendRequest(int request_id, const void*, size_t) {
+    if (const int error = CheckHttpRequest(request_id)) return error;
     return ERROR_NETWORK;
 }
 
@@ -319,11 +368,8 @@ int APS5_VABI sceHttpSetAuthEnabled(int id, int enable) {
     return SetHttpOption(id, &HttpOptions::authEnabled, enable != 0) ? 0 : ERROR_INVALID_ID;
 }
 
-int APS5_VABI sceHttpSetAuthInfoCallback(int id, HttpAuthInfoCallback callback, void* userArg) {
-    (void)id;
-    (void)callback;
-    (void)userArg;
-    return 0;
+int APS5_VABI sceHttpSetAuthInfoCallback(int id, HttpAuthInfoCallback, void*) {
+    return CheckHttpObject(id);
 }
 
 int APS5_VABI sceHttpSetCookieEnabled(int id, int enable) {
@@ -336,9 +382,7 @@ int APS5_VABI sceHttpSetAutoRedirect(int id, int enable) {
 }
 
 int APS5_VABI sceHttpSetConnectTimeOut(int id, uint32_t usec) {
-    (void)id;
-    (void)usec;
-    return 0;
+    return CheckNonzeroOption(id, usec);
 }
 
 int APS5_VABI sceHttpSetEpoll(int id, HttpEpollHandle eh, void* user_arg) {
@@ -358,58 +402,43 @@ int APS5_VABI sceHttpTrySetNonblock(int id, int enable) {
 }
 
 int APS5_VABI sceHttpSetRecvTimeOut(int id, uint32_t usec) {
-    (void)id;
-    (void)usec;
-    return 0;
+    return CheckNonzeroOption(id, usec);
 }
 
-int APS5_VABI sceHttpSetRecvBlockSize(int id, uint32_t block_size) {
-    (void)id;
-    (void)block_size;
-    return 0;
+int APS5_VABI sceHttpSetRecvBlockSize(int id, uint32_t) {
+    return CheckHttpObject(id);
 }
 
-int APS5_VABI sceHttpSetResponseHeaderMaxSize(int id, uint64_t header_size) {
-    (void)id;
-    (void)header_size;
-    return 0;
+int APS5_VABI sceHttpSetResponseHeaderMaxSize(int id, uint64_t) {
+    return CheckHttpObject(id);
 }
 
-int APS5_VABI sceHttpSetRequestContentLength(int request_id, uint64_t content_length) {
-    (void)request_id;
-    (void)content_length;
-    return 0;
+int APS5_VABI sceHttpSetRequestContentLength(int request_id, uint64_t) {
+    return CheckHttpRequest(request_id);
 }
 
 int APS5_VABI sceHttpSetResolveRetry(int id, int32_t retry) {
-    (void)id;
-    (void)retry;
-    return 0;
+    if (!HttpInitialised()) return ERROR_BEFORE_INIT;
+    if (retry < 0) return ERROR_INVALID_VALUE;
+    return CheckNonzeroOption(id, static_cast<std::uint32_t>(retry));
 }
 
 int APS5_VABI sceHttpSetResolveTimeOut(int id, uint32_t usec) {
-    (void)id;
-    (void)usec;
-    return 0;
+    if (!HttpInitialised()) return ERROR_BEFORE_INIT;
+    if (ApplicationCompiledSdkVersion() >= ResolveTimeOutSdkVersion && usec < ResolveTimeOutMinimum) return ERROR_INVALID_VALUE;
+    return CheckNonzeroOption(id, usec);
 }
 
 int APS5_VABI sceHttpSetSendTimeOut(int id, uint32_t usec) {
-    (void)id;
-    (void)usec;
-    return 0;
+    return CheckNonzeroOption(id, usec);
 }
 
-int APS5_VABI sceHttpsSetMinSslVersion(int id, uint32_t ssl_version) {
-    (void)id;
-    (void)ssl_version;
-    return 0;
+int APS5_VABI sceHttpsSetMinSslVersion(int id, uint32_t) {
+    return CheckSslObject(id, SslVersionOnRequestSdkVersion);
 }
 
-int APS5_VABI sceHttpsSetSslCallback(int id, HttpsCallback cbfunc, void* user_arg) {
-    (void)id;
-    (void)cbfunc;
-    (void)user_arg;
-    return 0;
+int APS5_VABI sceHttpsSetSslCallback(int id, HttpsCallback, void*) {
+    return CheckSslObject(id, 0);
 }
 
 int APS5_VABI sceHttpTerm_nid_postfix(int http_ctx_id) {
@@ -458,26 +487,22 @@ int APS5_VABI sceHttpCreateRequestWithURL(int conn_id, int method, const char* u
     (void)url;
     (void)content_length;
     const int id = g_nextHandle.fetch_add(1, std::memory_order_relaxed);
-    AddHttpChild(id, conn_id);
+    AddHttpChild(id, conn_id, HttpObjectKind::Request);
     return id;
 }
 
-int APS5_VABI sceHttpReadData(int request_id, void* data, size_t size) {
-    (void)request_id;
-    (void)data;
-    (void)size;
-    return ERROR_NETWORK;
+int APS5_VABI sceHttpReadData(int request_id, void* data, size_t) {
+    return AnswerUnsentRequest(request_id, data != nullptr);
 }
 
 int APS5_VABI sceHttpRedirectCacheFlush(int http_ctx_id) {
-    (void)http_ctx_id;
-    return 0;
+    return CheckHttpContext(http_ctx_id);
 }
 
 int APS5_VABI sceHttpSetChunkedTransferEnabled(int id, int enable) {
-    (void)id;
-    (void)enable;
-    return 0;
+    if (!HttpInitialised()) return ERROR_BEFORE_INIT;
+    if (ApplicationCompiledSdkVersion() >= ChunkedTransferSdkVersion && static_cast<std::uint32_t>(enable) > 1) return ERROR_INVALID_VALUE;
+    return CheckHttpObject(id);
 }
 
 int APS5_VABI sceHttpSetInflateGZIPEnabled(int id, int enable) {
@@ -595,28 +620,21 @@ int APS5_VABI sceHttpCreateRequest2(int conn_id, const char* method, const char*
     (void)path;
     (void)content_length;
     const int id = g_nextHandle.fetch_add(1, std::memory_order_relaxed);
-    AddHttpChild(id, conn_id);
+    AddHttpChild(id, conn_id, HttpObjectKind::Request);
     return id;
 }
 
 int APS5_VABI sceHttpsEnableOption(int id, uint32_t ssl_flags) {
-    (void)id;
-    (void)ssl_flags;
-    return 0;
+    if (const int error = CheckHttpsFlags(ssl_flags)) return error;
+    return CheckHttpObject(id);
 }
 
-int APS5_VABI sceHttpsLoadCert(int http_ctx_id, int num, void* ca_list, void* cert, void* key) {
-    (void)http_ctx_id;
-    (void)num;
-    (void)ca_list;
-    (void)cert;
-    (void)key;
-    return 0;
+int APS5_VABI sceHttpsLoadCert(int http_ctx_id, int, void*, void*, void*) {
+    return CheckHttpContext(http_ctx_id);
 }
 
 int APS5_VABI sceHttpsUnloadCert(int http_ctx_id) {
-    (void)http_ctx_id;
-    return 0;
+    return CheckHttpContext(http_ctx_id);
 }
 
 int APS5_VABI sceHttpGetLastErrno(int request_id, int* errno_out) {
@@ -648,24 +666,16 @@ int APS5_VABI sceHttpsGetSslError(int id, int* err_num, uint32_t* detail) {
     return 0;
 }
 
-int APS5_VABI sceHttpSetCookieRecvCallback(int id, HttpCookieRecvCallback cbfunc, void* user_arg) {
-    (void)id;
-    (void)cbfunc;
-    (void)user_arg;
-    return 0;
+int APS5_VABI sceHttpSetCookieRecvCallback(int id, HttpCookieRecvCallback, void*) {
+    return CheckHttpObject(id);
 }
 
-int APS5_VABI sceHttpsSetSslVersion(int id, int ssl_version) {
-    (void)id;
-    (void)ssl_version;
-    return 0;
+int APS5_VABI sceHttpsSetSslVersion(int id, int) {
+    return CheckSslObject(id, SslVersionOnRequestSdkVersion);
 }
 
-int APS5_VABI sceHttpSetRedirectCallback(int id, HttpRedirectCallback cbfunc, void* user_arg) {
-    (void)id;
-    (void)cbfunc;
-    (void)user_arg;
-    return 0;
+int APS5_VABI sceHttpSetRedirectCallback(int id, HttpRedirectCallback, void*) {
+    return CheckHttpObject(id);
 }
 
 int APS5_VABI sceHttpAbortWaitRequest(HttpEpollHandle eh) {
@@ -751,9 +761,12 @@ int APS5_VABI sceHttpAddRequestHeaderRaw(int id, const char* header, int mode) {
 }
 
 int APS5_VABI sceHttpRemoveRequestHeader(int id, const char* name) {
-    (void)id;
-    (void)name;
-    return 0;
+    if (!HttpInitialised()) return ERROR_BEFORE_INIT;
+    if (!name) return ERROR_HTTP_NOT_FOUND;
+    if (!FindHttpObjectKind(id)) return ERROR_INVALID_ID;
+    std::string headerName;
+    if (!HttpGuest::CopyText(name, HeaderNameLimit, headerName)) return ERROR_INVALID_VALUE;
+    return RemoveHttpHeader(id, headerName);
 }
 
 int APS5_VABI sceHttpGetAuthEnabled(int id, int* enable) {
@@ -789,11 +802,8 @@ int APS5_VABI sceHttpGetCookieEnabled(int id, int* enable) {
     return 0;
 }
 
-int APS5_VABI sceHttpSetCookieSendCallback(std::int32_t id, HttpCookieSendCallback callback, void* userArg) {
-    (void)id;
-    (void)callback;
-    (void)userArg;
-    return 0;
+int APS5_VABI sceHttpSetCookieSendCallback(std::int32_t id, HttpCookieSendCallback, void*) {
+    return CheckHttpObject(id);
 }
 
 int APS5_VABI sceHttpCookieExport(int contextId, void* buffer, std::size_t size, std::size_t* requiredSize) {
@@ -863,9 +873,8 @@ int APS5_VABI sceHttpGetConnectionStat(std::int32_t connectionId, HttpConnection
 }
 
 int APS5_VABI sceHttpAddQuery(int id, const char* query) {
-    (void)id;
-    (void)query;
-    return 0;
+    if (!query) return ERROR_INVALID_VALUE;
+    return IsHttpRequest(id) ? 0 : ERROR_INVALID_ID;
 }
 
 int APS5_VABI sceHttpSetDelayBuildRequestEnabled(int id, int enabled) {

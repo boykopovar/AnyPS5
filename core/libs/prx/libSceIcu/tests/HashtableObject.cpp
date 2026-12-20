@@ -3,6 +3,7 @@
 #include "prx/libSceIcu/libSceIcu.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include <algorithm>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -495,6 +496,72 @@ void UnpublishedTable() {
     Require(VirtualFree(pages, 0, MEM_RELEASE));
     readOnlyPage = nullptr;
 }
+
+void HideStatusPage() {
+    DWORD old = 0;
+    Require(VirtualProtect(readOnlyPage, readOnlyBytes, PAGE_NOACCESS, &old));
+}
+
+void HiddenStatus() {
+    SYSTEM_INFO info{};
+    GetSystemInfo(&info);
+    readOnlyBytes = info.dwPageSize;
+    auto* pages = static_cast<unsigned char*>(VirtualAlloc(nullptr, readOnlyBytes * 2, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    Require(pages != nullptr);
+    readOnlyPage = pages;
+    auto* status = reinterpret_cast<std::int32_t*>(pages + readOnlyBytes - sizeof(std::int32_t));
+    *status = 0;
+    UHashtableObject table = Garbage();
+    onAllocate = HideStatusPage;
+    RequireThrows([&] { _ZN6icu_689HashtableC1ER10UErrorCode_nid_postfix(&table, status); });
+    onAllocate = nullptr;
+    Require(table.hash == nullptr);
+    Require(!liveBlocks.empty());
+    table.hash = &table.hashObj;
+    _ZN6icu_689HashtableD1Ev_nid_postfix(&table);
+    Require(liveBlocks.empty());
+    DWORD old = 0;
+    Require(VirtualProtect(pages, readOnlyBytes, PAGE_READWRITE, &old));
+    Require(VirtualFree(pages, 0, MEM_RELEASE));
+    readOnlyPage = nullptr;
+}
+
+void ReadOnlyStatusPage() {
+    DWORD old = 0;
+    Require(VirtualProtect(readOnlyPage, readOnlyBytes, PAGE_READONLY, &old));
+}
+
+void ReadOnlyStatus() {
+    SYSTEM_INFO info{};
+    GetSystemInfo(&info);
+    readOnlyBytes = info.dwPageSize;
+    auto* pages = static_cast<unsigned char*>(VirtualAlloc(nullptr, readOnlyBytes * 2, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    Require(pages != nullptr);
+    readOnlyPage = pages;
+    auto* status = reinterpret_cast<std::int32_t*>(pages + readOnlyBytes - sizeof(std::int32_t));
+    *status = 0;
+    UHashtableObject table = Garbage();
+    onAllocate = ReadOnlyStatusPage;
+    _ZN6icu_689HashtableC1ER10UErrorCode_nid_postfix(&table, status);
+    onAllocate = nullptr;
+    Require(table.hash == &table.hashObj);
+    _ZN6icu_689HashtableD1Ev_nid_postfix(&table);
+    Require(liveBlocks.empty());
+    DWORD old = 0;
+    Require(VirtualProtect(pages, readOnlyBytes, PAGE_READWRITE, &old));
+    *status = 0;
+    table = Garbage();
+    allowedAllocations = 0;
+    onAllocate = ReadOnlyStatusPage;
+    RequireThrows([&] { _ZN6icu_689HashtableC1ER10UErrorCode_nid_postfix(&table, status); });
+    onAllocate = nullptr;
+    allowedAllocations = -1;
+    Require(table.hash == nullptr);
+    Require(liveBlocks.empty());
+    Require(VirtualProtect(pages, readOnlyBytes, PAGE_READWRITE, &old));
+    Require(VirtualFree(pages, 0, MEM_RELEASE));
+    readOnlyPage = nullptr;
+}
 #endif
 
 void CaseSensitive() {
@@ -668,6 +735,53 @@ void Equality() {
 
 }
 
+void GuestPointers() {
+    auto rejectsKeepingErrno = [](auto&& call) {
+        errno = 71;
+        bool threw = false;
+        try {
+            call();
+        } catch (const std::exception&) {
+            threw = true;
+        }
+        Require(threw && errno == 71);
+    };
+
+    auto* const badStatus = reinterpret_cast<std::int32_t*>(std::uintptr_t{0x10});
+    UHashtableObject table = Garbage();
+    rejectsKeepingErrno([&] { _ZN6icu_689HashtableC1ER10UErrorCode_nid_postfix(&table, badStatus); });
+    rejectsKeepingErrno([&] { _ZN6icu_689HashtableC2ER10UErrorCode_nid_postfix(&table, badStatus); });
+    rejectsKeepingErrno([&] { _ZN6icu_689HashtableC1EaR10UErrorCode_nid_postfix(&table, 0, badStatus); });
+    rejectsKeepingErrno([&] { _ZN6icu_689HashtableC2EaR10UErrorCode_nid_postfix(&table, 0, badStatus); });
+    rejectsKeepingErrno([&] { _ZN6icu_689HashtableC1EaiR10UErrorCode_nid_postfix(&table, 0, 10, badStatus); });
+    rejectsKeepingErrno([&] { _ZN6icu_689HashtableC2EaiR10UErrorCode_nid_postfix(&table, 0, 10, badStatus); });
+    rejectsKeepingErrno([&] { _ZN6icu_689HashtableC1EPFa8UElementS1_ES3_R10UErrorCode_nid_postfix(&table, uhash_compareLong_nid_postfix, uhash_compareChars_nid_postfix, badStatus); });
+    rejectsKeepingErrno([&] { _ZN6icu_689HashtableC2EPFa8UElementS1_ES3_R10UErrorCode_nid_postfix(&table, uhash_compareLong_nid_postfix, uhash_compareChars_nid_postfix, badStatus); });
+    rejectsKeepingErrno([&] { _ZN6icu_689Hashtable4initEPFi8UElementEPFaS1_S1_ES5_R10UErrorCode_nid_postfix(&table, uhash_hashLong_nid_postfix, uhash_compareLong_nid_postfix, nullptr, badStatus); });
+    rejectsKeepingErrno([&] { _ZN6icu_689Hashtable8initSizeEPFi8UElementEPFaS1_S1_ES5_iR10UErrorCode_nid_postfix(&table, uhash_hashLong_nid_postfix, uhash_compareLong_nid_postfix, nullptr, 10, badStatus); });
+}
+
+std::int32_t* allocatorStatus = nullptr;
+
+void FailAllocatorStatus() {
+    if (allocatorStatus) *allocatorStatus = 7;
+}
+
+void AllocatorStatus() {
+    UHashtableObject table = Garbage();
+    std::int32_t status = 0;
+    allocatorStatus = &status;
+    onAllocate = FailAllocatorStatus;
+    _ZN6icu_689HashtableC1ER10UErrorCode_nid_postfix(&table, &status);
+    onAllocate = nullptr;
+    allocatorStatus = nullptr;
+    Require(status == 7);
+    Require(table.hash == nullptr);
+    table.hash = &table.hashObj;
+    _ZN6icu_689HashtableD1Ev_nid_postfix(&table);
+    Require(liveBlocks.empty());
+}
+
 int main() {
     std::int32_t status = 0;
     u_setMemoryFunctions_nid_postfix(nullptr, Allocate, Reallocate, Release, &status);
@@ -675,10 +789,14 @@ int main() {
     Constructors();
     Failures();
     Init();
+    GuestPointers();
+    AllocatorStatus();
     HostWrites();
 #ifdef _WIN32
     HeldWrites();
     UnpublishedTable();
+    HiddenStatus();
+    ReadOnlyStatus();
 #endif
     CaseSensitive();
     Caseless();

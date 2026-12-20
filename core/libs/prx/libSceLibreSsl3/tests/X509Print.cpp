@@ -74,6 +74,7 @@ struct Output {
 
 const unsigned char OidCommonName[] = {0x55, 0x04, 0x03};
 const unsigned char OidCountry[] = {0x55, 0x04, 0x06};
+const unsigned char OidJurisdictionCountry[] = {0x2b, 0x06, 0x01, 0x04, 0x01, 0x82, 0x37, 0x3c, 0x02, 0x01, 0x03};
 const unsigned char OidSha256WithRsa[] = {0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0b};
 const unsigned char CommonNameText[] = "AnyPS5 test";
 const unsigned char CountryText[] = "JP";
@@ -210,6 +211,23 @@ void CheckPrintedCertificate() {
     Require(liveBlocks == 0, "the flat name buffer is released");
 }
 
+void CheckModuleNameAttribute() {
+    Certificate fixture = MakeCertificate();
+    fixture.Wire();
+    LibreSslAsn1Object jurisdiction {nullptr, nullptr, 0, 11, OidJurisdictionCountry, 0};
+    fixture.subjectEntries[0].object = &jurisdiction;
+    Output output;
+    printed.clear();
+    Require(X509_print_nid_postfix(&output.bio, &fixture.certificate) == 1, "a subject with a module object prints");
+    std::string expected = Expected();
+    const std::string subject = "Subject: C=JP";
+    const std::size_t position = expected.find(subject);
+    Require(position != std::string::npos, "the literal has the subject line");
+    expected.replace(position, subject.size(), "Subject: jurisdictionCountryName=JP");
+    Require(printed == expected, "the subject names jurisdictionCountryName from the module table");
+    Require(liveBlocks == 0, "the flat name buffer is released");
+}
+
 void CheckNegativeControl() {
     Certificate fixture = MakeCertificate();
     fixture.signatureBytes[0] ^= 0x01;
@@ -296,6 +314,7 @@ void CheckFailedWrites() {
 int main() {
     InitializeHeap();
     CheckPrintedCertificate();
+    CheckModuleNameAttribute();
     CheckNegativeControl();
     CheckVersionZeroAndNegativeSerial();
     CheckLongSerial();
