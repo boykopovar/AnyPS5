@@ -232,6 +232,7 @@ std::shared_ptr<const RangeList> listReadable() {
 std::atomic<std::uint64_t> generation{1};
 std::atomic<std::uint64_t> mapGeneration{1};
 std::atomic<std::size_t> retiringRanges{0};
+std::atomic<std::uint64_t> retiringLapses{0};
 
 struct ChangeEntry {
     std::uint64_t generation;
@@ -365,7 +366,7 @@ void retire(MutationState* state, std::span<const std::pair<std::uintptr_t, std:
 void unretire(std::pair<std::uintptr_t, std::uintptr_t> span) noexcept {
     auto& retiring = registry().retiring;
     retiring.erase(std::find(retiring.begin(), retiring.end(), span));
-    retiringRanges.fetch_sub(1, std::memory_order_release);
+    if (retiringRanges.fetch_sub(1, std::memory_order_release) == 1) retiringLapses.fetch_add(1, std::memory_order_relaxed);
     dropListedOverlapping(span.first, span.second - span.first);
 }
 
@@ -842,8 +843,8 @@ bool GuestAllocationsWaitedForPins_nid_postfix(void* mutation, const std::pair<s
         std::this_thread::yield();
         return true;
     }
-    releaseWaiting(state, spans);
     retire(state, spans, true);
+    releaseWaiting(state, spans);
     const auto waiter = pinWaiter.load(std::memory_order_acquire);
     bool progressed = false;
     state->lock.unlock();
@@ -1272,6 +1273,10 @@ std::shared_ptr<const Range> GuestAllocationsPinReadable_nid_no_patch(std::uintp
 
 bool GuestAllocationsRetiring_nid_no_patch() {
     return retiringRanges.load(std::memory_order_acquire) != 0;
+}
+
+std::uint64_t GuestAllocationsRetiringLapsesForTest_nid_no_patch() {
+    return retiringLapses.load(std::memory_order_relaxed);
 }
 
 Lease GuestAllocationsAcquireAll_nid_postfix() {
