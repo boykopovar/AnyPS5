@@ -488,7 +488,13 @@ std::filesystem::path Resolve(WorkingDirectory& state, const char* path, ModuleL
     constexpr std::size_t MaxName = 255;
     if (text.size() >= MaxPath) throw std::filesystem::filesystem_error("Guest path is too long", std::make_error_code(std::errc::filename_too_long));
 #ifdef _WIN32
-    const bool native = std::filesystem::path(text).has_root_name();
+    const bool native = [&] {
+        try {
+            return std::filesystem::path(text).has_root_name();
+        } catch (const std::filesystem::filesystem_error&) {
+            return text.size() > 1 && text[1] == ':';
+        }
+    }();
 #else
     constexpr bool native = false;
 #endif

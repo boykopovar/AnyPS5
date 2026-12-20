@@ -60,10 +60,16 @@ int main() {
     Require(TooLong(below + longName + "/"), "a long component followed by a trailing slash must fail with ENAMETOOLONG (63)");
     Require(TooLong(below + std::string(200, 'n') + "\\" + std::string(100, 'n')), "a backslash is a name character for NAME_MAX, so a 301-byte name containing one must fail with ENAMETOOLONG (63)");
     Require(!TooLong(below + std::string(127, 'n') + "\\" + std::string(127, 'n')), "a 255-byte name containing a backslash must not be too long");
+    std::string undecodable = longName;
+    undecodable[100] = '\xff';
+    Require(TooLong(below + undecodable), "a 256-byte component containing a byte that is not UTF-8 must fail with ENAMETOOLONG (63)");
+    Require(Fails(access_nid_postfix((below + undecodable).c_str(), 0), ErrorNameTooLong), "access of a 256-byte component containing a byte that is not UTF-8 must fail with ENAMETOOLONG (63)");
 #ifdef _WIN32
     const std::string native = std::filesystem::current_path().make_preferred().string() + "\\anyps5_name_length\\";
     Require(!TooLong(native + std::string(200, 'n') + "\\" + std::string(100, 'n')), "a backslash separates components of a native Windows path, so 200 + 100 bytes around it must not be too long");
     Require(TooLong(native + longName + "\\x"), "a 256-byte component of a native Windows path must fail with ENAMETOOLONG (63)");
+    Require(TooLong(native + undecodable), "a 256-byte component of a native Windows path containing a byte that is not UTF-8 must fail with ENAMETOOLONG (63)");
+    Require(!TooLong(native + std::string(200, 'n') + "\\" + undecodable.substr(0, 101)), "a backslash separates components of a native Windows path containing a byte that is not UTF-8, so 200 + 101 bytes around it must not be too long");
 #endif
     const std::string block = name255 + "/";
 #ifndef __APPLE__
