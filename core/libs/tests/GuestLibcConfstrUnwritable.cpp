@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <stdexcept>
 
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
@@ -20,6 +21,16 @@ static void Require(bool condition, const char* message) {
         std::fprintf(stderr, "confstr unwritable check failed: %s\n", message);
         std::abort();
     }
+}
+
+template <typename Call>
+static bool Throws(Call call) {
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        return std::strstr(error.what(), "faults on") != nullptr;
+    }
+    return false;
 }
 
 static std::size_t PageBytes() {
@@ -71,14 +82,10 @@ int main() {
     Require(!GuestCopyOut_nid_no_patch(unwritable, &probe, 1), "qualify unwritable page");
     Require(!GuestCopyOut_nid_no_patch(straddling, Path, 5), "qualify straddling write");
 
-    *__error_nid_postfix() = 73;
-    Require(confstr_nid_postfix(CsPath, unwritable, sizeof(Path)) == 0, "unwritable buffer returns 0");
-    Require(*__error_nid_postfix() == 14, "unwritable buffer errno");
+    Require(Throws([&] { confstr_nid_postfix(CsPath, unwritable, sizeof(Path)); }), "unwritable buffer faults");
 
     std::memset(straddling, 'x', 4);
-    *__error_nid_postfix() = 73;
-    Require(confstr_nid_postfix(CsPath, straddling, 5) == 0, "straddling buffer returns 0");
-    Require(*__error_nid_postfix() == 14, "straddling buffer errno");
+    Require(Throws([&] { confstr_nid_postfix(CsPath, straddling, 5); }), "straddling buffer faults");
     Require(straddling[0] == 'x' && straddling[1] == 'x' && straddling[2] == 'x' && straddling[3] == 'x', "straddling buffer stays untouched");
 
 #ifdef _WIN32
@@ -87,9 +94,7 @@ int main() {
 #else
     Require(mprotect(pages, page, PROT_READ) == 0, "read-only page");
 #endif
-    *__error_nid_postfix() = 73;
-    Require(confstr_nid_postfix(CsPath, reinterpret_cast<char*>(pages), sizeof(Path)) == 0, "read-only buffer returns 0");
-    Require(*__error_nid_postfix() == 14, "read-only buffer errno");
+    Require(Throws([&] { confstr_nid_postfix(CsPath, reinterpret_cast<char*>(pages), sizeof(Path)); }), "read-only buffer faults");
 
     ReleasePages(pages);
 

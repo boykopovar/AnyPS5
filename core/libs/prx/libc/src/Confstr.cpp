@@ -37,7 +37,6 @@
 namespace {
 
 constexpr int GuestEinval = 22;
-constexpr int GuestEfault = 14;
 constexpr std::size_t MaximumTextBytes = sizeof("unsupported programming environment");
 constexpr int CsPath = 1;
 constexpr int CsPosixV6WidthRestrictedEnvs = 14;
@@ -93,8 +92,7 @@ extern "C" std::size_t APS5_VABI confstr_nid_postfix(int name, char* buffer, std
         if (written == length && length < textBytes) local[length - 1] = '\0';
         const int savedError = *__error_nid_postfix();
         if (!GuestWritable_nid_no_patch(buffer, written) || !GuestCopyOut_nid_no_patch(buffer, local, written)) {
-            *__error_nid_postfix() = GuestEfault;
-            return 0;
+            GuestFault_nid_no_patch(__func__);
         }
         *__error_nid_postfix() = savedError;
     }
