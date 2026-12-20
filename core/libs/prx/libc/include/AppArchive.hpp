@@ -40,6 +40,7 @@ void AppArchiveRefuseDescriptor_nid_no_patch(int descriptor, const char* operati
 std::filesystem::path AppArchivePath_nid_no_patch();
 bool AppArchiveOnly_nid_no_patch(const std::filesystem::path& hostPath);
 bool AppArchiveHasDirectory_nid_no_patch(const std::filesystem::path& hostPath);
+bool AppArchiveHasFilePrefix_nid_no_patch(const std::filesystem::path& directory);
 int AppArchiveCreateError_nid_no_patch(const std::filesystem::path& hostPath);
 
 void AppArchiveAttach_nid_no_patch(int descriptor, const AppArchiveNode& node);
@@ -52,6 +53,8 @@ int AppArchiveMaterialize_nid_no_patch(const AppArchiveNode& node, std::uint64_t
 bool AppArchiveMappingDescriptor_nid_no_patch(int descriptor, std::uint64_t offset, std::uint64_t length, int* backing);
 bool AppArchiveDescriptorRead_nid_no_patch(int descriptor, const AppArchiveBuffer* buffers, int count, const std::int64_t* offset, std::uint64_t* read);
 bool AppArchiveDescriptorSeek_nid_no_patch(int descriptor, std::int64_t offset, int whence, std::int64_t* position);
+int AppArchiveLock_nid_no_patch(std::uint32_t handle, int* held, int operation);
+bool AppArchiveDescriptorLock_nid_no_patch(int descriptor, int operation, int* error);
 
 }
 

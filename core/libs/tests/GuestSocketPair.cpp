@@ -193,8 +193,31 @@ static void CheckReceiveMessageFaults() {
         *__error_nid_postfix() = 0;
         Require(recvmsg_nid_postfix(pair[1], &message, flag) == -1 && *__error_nid_postfix() == 45);
     }
+    message = {nullptr, 0, &good, 1, nullptr, 0, 0};
+    for (const int flag : {1, -1, Peek | 1, NoSignal | 1}) {
+        *__error_nid_postfix() = 0;
+        Require(sendmsg_nid_postfix(pair[0], &message, flag) == -1 && *__error_nid_postfix() == 45);
+    }
 
     Require(close_nid_postfix(pair[0]) == 0 && close_nid_postfix(pair[1]) == 0);
+
+    Require(socketpair_nid_postfix(Unix, Stream, 0, pair) == 0);
+    Require(Queue(pair[0], pair[1], "abc"));
+    vector = {inaccessible, sizeof(data)};
+    message = {nullptr, 0, &vector, 1, nullptr, 0, -1};
+    Require(ReceiveFaults(pair[1], &message));
+    char kept[8]{};
+    Require(recv_nid_postfix(pair[1], kept, sizeof(kept), Peek | 0x80) == 3);
+    vector.base = readOnly + 128;
+    Require(ReceiveFaults(pair[1], &message));
+    *__error_nid_postfix() = 0;
+    Require(recvmsg_nid_postfix(pair[1], &message, 0x40) == -1 && *__error_nid_postfix() == 14);
+    KernelIovec split[2]{{inaccessible, 0}, {kept, sizeof(kept)}};
+    GuestMsghdr skipped{nullptr, 0, split, 2, nullptr, 0, -1};
+    Require(recvmsg_nid_postfix(pair[1], &skipped, 0x80) == 3 && std::memcmp(kept, "abc", 3) == 0);
+    Require(close_nid_postfix(pair[0]) == 0);
+    Require(recvmsg_nid_postfix(pair[1], &message, 0) == 0);
+    Require(close_nid_postfix(pair[1]) == 0);
     Require(sceKernelMprotect(memory, page * 3, 3) == 0 && sceKernelMunmap(reinterpret_cast<std::uint64_t>(memory), page * 3) == 0);
 }
 
@@ -615,6 +638,24 @@ int main(int argc, char** argv) {
     *__error_nid_postfix() = 0;
     Require(fstat_nid_disambig1_nid_postfix(pair[0], &status) == -1 && *__error_nid_postfix() == 9);
     Require(sceKernelFstat(pair[1], &status) == static_cast<int>(0x80020009u));
+
+    const int idle = socket_nid_postfix(2, Stream, 0);
+    Require(idle >= 0 && fstat_nid_disambig1_nid_postfix(idle, &status) == 0 && status.st_mode == 0140666);
+    Require(close_nid_postfix(idle) == 0);
+
+    Require(socketpair_nid_postfix(Unix, Stream, 0, pair) == 0);
+    Require(send_nid_postfix(pair[0], "hi", 2, 0) == 2 && Readable(pair[1]));
+    Require(shutdown_nid_postfix(pair[0], 1) == 0 && Readable(pair[1], In | Hup));
+    Require(fstat_nid_disambig1_nid_postfix(pair[1], &status) == 0 && status.st_mode == 0140666 && status.st_size == 2);
+    Require(recv_nid_postfix(pair[1], received, sizeof(received), 0) == 2);
+    Require(fstat_nid_disambig1_nid_postfix(pair[1], &status) == 0 && status.st_mode == 0140222 && status.st_size == 0);
+    Require(fstat_nid_disambig1_nid_postfix(pair[0], &status) == 0 && status.st_mode == 0140444);
+    Require(close_nid_postfix(pair[0]) == 0 && close_nid_postfix(pair[1]) == 0);
+
+    Require(socketpair_nid_postfix(Unix, Stream, 0, pair) == 0);
+    Require(close_nid_postfix(pair[0]) == 0 && Readable(pair[1], In | Hup));
+    Require(fstat_nid_disambig1_nid_postfix(pair[1], &status) == 0 && (status.st_mode & 0444) == 0 && status.st_size == 0);
+    Require(close_nid_postfix(pair[1]) == 0);
 
     Require(socketpair_nid_postfix(Unix, Datagram, 0, pair) == 0);
     Require(fcntl_nid_postfix(pair[0], 3) == 2);

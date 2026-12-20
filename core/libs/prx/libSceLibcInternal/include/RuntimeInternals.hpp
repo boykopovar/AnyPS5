@@ -1,9 +1,12 @@
 #pragma once
 
 #include "SceTypes.hpp"
+#include "prx/libc/include/FileStream.hpp"
 #include "prx/libc/include/GuestTime.hpp"
 #include <cstddef>
 #include <cstdint>
+
+struct GuestTm;
 
 struct LibcCollationState {
     const std::uint16_t* tables[16];
@@ -26,13 +29,13 @@ void APS5_VABI _Deletegloballocale_nid_postfix(void* pointer);
 void APS5_VABI _Do_call_nid_postfix(void* target);
 int APS5_VABI _Fac_tidy_nid_postfix();
 int APS5_VABI _Fail_s_nid_postfix();
-int APS5_VABI _Fgpos_nid_postfix();
+std::int64_t APS5_VABI _Fgpos_nid_postfix(FileStream* stream, std::int64_t* position);
 int APS5_VABI _Fofind_nid_postfix();
 int APS5_VABI _Fofree_nid_postfix();
 int APS5_VABI _Fopen_nid_postfix();
 int APS5_VABI _Foprep_nid_postfix();
 int APS5_VABI _Frprep_nid_postfix();
-int APS5_VABI _Fspos_nid_postfix();
+int APS5_VABI _Fspos_nid_postfix(FileStream* stream, const std::int64_t* position, std::int64_t offset, int way);
 int APS5_VABI _Fwprep_nid_postfix();
 int APS5_VABI _Genld_nid_postfix();
 const char* APS5_VABI _Gentime_nid_postfix(const void* time, const void* info, char qualifier, char code, int* length, char* buffer);
@@ -48,6 +51,7 @@ LibcCollationState* APS5_VABI _Getpwcostate_nid_postfix();
 size_t APS5_VABI _Strxfrmx_nid_postfix(char* destination, const char* source, size_t count, LibcCollationState* state);
 int APS5_VABI _Wcscollx_nid_postfix(const char16_t* first, const char16_t* second, LibcCollationState* state);
 size_t APS5_VABI _Wcsxfrmx_nid_postfix(char16_t* destination, const char16_t* source, size_t count, LibcCollationState* state);
+size_t APS5_VABI _Wcsftime_nid_postfix(char16_t* destination, size_t count, const char16_t* format, const GuestTm* time, void* locale);
 const void* APS5_VABI _Getpwctrtab_nid_postfix();
 const void* APS5_VABI _Getpwctytab_nid_postfix();
 int APS5_VABI _Getstr_nid_postfix();
@@ -69,5 +73,9 @@ int APS5_VABI _Putfld_nid_postfix();
 int APS5_VABI _Putstr_nid_postfix();
 int APS5_VABI _Puttxt_nid_postfix();
 int APS5_VABI _Readloc_nid_postfix();
+int APS5_VABI iswctype_nid_disambig1_nid_postfix(std::uint32_t character, std::uint64_t descriptor);
+std::uint32_t APS5_VABI towctrans_nid_disambig1_nid_postfix(std::uint32_t character, std::uint64_t descriptor);
+std::uint64_t APS5_VABI wctrans_nid_disambig1_nid_postfix(const char* property);
+std::uint64_t APS5_VABI wctype_nid_disambig1_nid_postfix(const char* property);
 
 }

@@ -26,7 +26,13 @@ bool CopyInPreservingErrno(void* destination, const void* source, std::size_t si
 
 bool CopyOutPreservingErrno(void* destination, const void* source, std::size_t size) {
     const int savedErrno = errno;
-    const bool copied = GuestCopyOut_nid_no_patch(destination, source, size);
+    bool copied = false;
+    {
+        const GuestArena::HostWrite guard(destination, size);
+        copied = guard.Open() &&
+            GuestWritable_nid_no_patch(destination, size) &&
+            GuestCopyOut_nid_no_patch(destination, source, size);
+    }
     errno = savedErrno;
     return copied;
 }
@@ -260,7 +266,7 @@ int OpenDialog(const Param* param, const ExtendedParam* extended, bool withSubIn
     if (withSubInfo) {
         std::uint32_t subInfoWord = 0;
         if (subInfo == nullptr || !CopyInPreservingErrno(&subInfoWord, static_cast<const std::uint8_t*>(subInfo) + SubInfoWordOffset, sizeof(subInfoWord))) {
-            throw std::runtime_error("sceImeDialogInitInternalWithSubInfo: the console faults reading +0x10 of this sub-info");
+            GuestFault_nid_no_patch("sceImeDialogInitInternalWithSubInfo");
         }
     }
     if (localParam.max_text_length == 0 || localParam.max_text_length > MaxTextLength) return ErrorInvalidMaxTextLength;
@@ -305,10 +311,7 @@ int APS5_VABI sceImeDialogGetPanelPositionAndForm(PositionAndForm* form) {
     PositionAndForm localForm{};
     localForm.width = 1920;
     localForm.height = 1080;
-    const int savedErrno = errno;
-    const bool copied = GuestCopyOut_nid_no_patch(form, &localForm, sizeof(localForm));
-    errno = savedErrno;
-    if (!copied) return ErrorInvalidAddress;
+    if (!CopyOutPreservingErrno(form, &localForm, sizeof(localForm))) return ErrorInvalidAddress;
     return 0;
 }
 

@@ -11,6 +11,13 @@ void Require(bool value) { if (!value) std::abort(); }
 constexpr int kErrInvalidArg = static_cast<int>(0x80ef0003);
 constexpr std::uint32_t kFill = 0xaaaaaaaau;
 
+void CheckGetVersion() {
+    errno = 71;
+    Require(sceMoveTrackerGetVersion() == 2);
+    Require(errno == 71);
+    Require(sceMoveTrackerGetVersion() == 2);
+}
+
 void CheckInitValidation() {
     std::uint8_t memory[16]{};
     Require(sceMoveTrackerInit(nullptr, 1, 0, 0) == kErrInvalidArg);
@@ -23,10 +30,21 @@ void CheckInitValidation() {
     Require(errno == 71);
 }
 
+void CheckRecordStop() {
+    errno = 71;
+    Require(sceMoveTrackerRecordStop() == 0);
+    Require(errno == 71);
+    errno = 0;
+    Require(sceMoveTrackerRecordStop() == 0);
+    Require(errno == 0);
+}
+
 }
 
 int main() {
+    CheckGetVersion();
     CheckInitValidation();
+    CheckRecordStop();
     std::array<std::uint32_t, 2> total{kFill, kFill};
     std::array<std::uint32_t, 2> processing{kFill, kFill};
 

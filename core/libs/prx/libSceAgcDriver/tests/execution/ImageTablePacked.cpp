@@ -703,26 +703,22 @@ void UnsupportedStores(AgcDriver::VulkanDevice& device) {
     FillTexture(1u, Format{11u, 2u, 1u});
     FillInput(false);
     const auto initial = Texels;
+    std::vector<std::vector<std::uint32_t>> programs;
     for (const auto opcode : {0x52u, 0x53u, 0x5au, 0x5bu}) {
-        for (const auto table : {false, true}) {
-            const auto code = Code(opcode, (opcode & 1u) != 0u ? 15u : 3u, table);
-            std::string refusal;
-            try {
-                Run(device, code, 0u, 1u, false);
-            } catch (const std::exception& error) {
-                refusal = error.what();
-            }
-            Require(refusal.find("stores are not implemented") != std::string::npos, "unsupported BY store opcode " + std::to_string(opcode) + " was not rejected before GPU submission: " + refusal);
-            Require(Texels == initial, "unsupported BY store compilation modified an image");
-        }
+        const auto dmask = (opcode & 1u) != 0u ? 15u : 3u;
+        const auto direct = Run(device, Code(opcode, dmask, false), 0u, 1u, false);
+        Require(direct.faults == 0u && direct.tables == 0u, "BY2/BY4 store opcode " + std::to_string(opcode) + " rejected a direct identity-swizzled 2D image");
+        const auto table = Run(device, programs.emplace_back(Code(opcode, dmask, true)), 0u);
+        Require(table.log.find("image table:") != std::string::npos, "BY2/BY4 store opcode " + std::to_string(opcode) + " through an image table was not poisoned:\n" + table.log);
+        Require(Texels == initial, "BY2/BY4 store through an image table modified an image");
     }
     SetEntry(0u, Descriptor(0u, Format{5u, 1u, 1u}));
     for (const auto opcode : {0x76u, 0x77u, 0x79u, 0x7au}) {
-        const auto poisoned = Run(device, Code(opcode, 1u, true), 0u);
+        const auto poisoned = Run(device, programs.emplace_back(Code(opcode, 1u, true)), 0u);
         Require(poisoned.faults != 0u && poisoned.log.find("image table:") != std::string::npos, "PCK store opcode " + std::to_string(opcode) + " through an image table was not poisoned");
         Require(Texels == initial, "PCK store opcode " + std::to_string(opcode) + " through an image table modified an image");
     }
-    std::cout << "BY stores rejected without GPU submission and PCK stores through image tables poisoned\n";
+    std::cout << "BY stores accepted directly and poisoned through image tables; PCK stores poisoned through image tables\n";
 }
 
 struct Rejection {
@@ -748,7 +744,6 @@ void RejectedEntries(AgcDriver::VulkanDevice& device) {
         Rejection{0x70u, 1u, {20u, 4u, 1u}, Identity},
         Rejection{0x71u, 1u, {11u, 2u, 1u}, Identity},
         Rejection{0x74u, 1u, {18u, 2u, 2u}, Identity},
-        Rejection{0x70u, 1u, {5u, 1u, 1u}, 0xf2eu},
         Rejection{10u, 1u, {44u, 4u, 4u}, Identity},
         Rejection{10u, 1u, {6u, 1u, 1u}, Identity},
         Rejection{10u, 1u, {61u, 4u, 4u}, Identity},

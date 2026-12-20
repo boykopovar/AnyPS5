@@ -33,8 +33,8 @@ std::optional<std::uint32_t> mapOpcode(const std::array<std::pair<std::uint16_t,
     return found->second;
 }
 
-[[noreturn]] void unsupported(const char* family, std::uint32_t opcode, std::uint32_t programCounter) {
-    throw UnsupportedInstructionError(std::string("GCN ") + family + " opcode " + std::to_string(opcode) + " at program counter " + std::to_string(programCounter) + " is not implemented", family, opcode, __FILE__, __LINE__);
+[[noreturn]] void unsupported(const char* family, std::uint32_t opcode, std::uint32_t programCounter, const char* encoding = nullptr) {
+    throw UnsupportedInstructionError(std::string("GCN ") + family + " opcode " + std::to_string(opcode) + " at program counter " + std::to_string(programCounter) + " is not implemented", encoding != nullptr ? encoding : family, opcode, __FILE__, __LINE__);
 }
 
 std::uint32_t replaceBits(std::uint32_t word, std::uint32_t shift, std::uint32_t width, std::uint32_t value) {
@@ -129,7 +129,7 @@ Encoded encodeSmrd(std::span<const std::uint32_t> code, std::uint32_t index, std
     out.words[0] = (0x3du << 26u) | (*mapped << 18u) | (sdst << 6u) | sbase;
     if (literalOffset) {
         const auto dwords = literalAt(code, index + 1, programCounter);
-        if (dwords > MaxSmemByteOffset / 4u) unsupported("SMRD literal offset past the RDNA offset range,", opcode, programCounter);
+        if (dwords > MaxSmemByteOffset / 4u) unsupported("SMRD literal offset past the RDNA offset range,", opcode, programCounter, "SMRD_LITERAL_OFFSET");
         out.words[1] = (NullSoffset << 25u) | (dwords * 4u);
     } else {
         out.words[1] = immediate ? (NullSoffset << 25u) | (offset * 4u) : (offset << 25u);
@@ -212,7 +212,7 @@ Encoded encodeVop3(std::span<const std::uint32_t> code, std::uint32_t index, std
 Encoded promoteToVop3(std::uint32_t gcnVop3Opcode, std::uint32_t vdst, std::uint32_t src0, std::uint32_t src1, std::uint32_t src2, bool carryOut, std::span<const std::uint32_t> code, std::uint32_t index, std::uint32_t programCounter) {
     const auto shift = reversedShift(gcnVop3Opcode);
     const auto mapped = shift ? shift : mapOpcode(GcnTables::Vop3, gcnVop3Opcode);
-    if (!mapped) unsupported("VOP3-promoted", gcnVop3Opcode, programCounter);
+    if (!mapped) unsupported("VOP3-promoted", gcnVop3Opcode, programCounter, "VOP3_PROMOTED");
     const std::uint32_t word0 = carryOut ? (vdst | (VccSdst << 8u)) : vdst;
     const std::uint32_t word1 = shift ? (src1 | (src0 << 9u) | (src2 << 18u)) : (src0 | (src1 << 9u) | (src2 << 18u));
     auto out = encodeVop3Words(word0, word1, *mapped, carryOut);
@@ -310,7 +310,7 @@ Encoded encodeMubuf(std::span<const std::uint32_t> code, std::uint32_t index, st
     const auto opcode = (word0 >> 18u) & 0x7fu;
     const auto mapped = mapOpcode(GcnTables::Mubuf, opcode);
     if (!mapped) unsupported("MUBUF", opcode, programCounter);
-    if (((word0 >> 15u) & 1u) != 0) unsupported("MUBUF addr64", opcode, programCounter);
+    if (((word0 >> 15u) & 1u) != 0) unsupported("MUBUF addr64", opcode, programCounter, "MUBUF_ADDR64");
     Encoded out;
     out.words[0] = replaceBits(replaceBits(word0, 18, 7, *mapped & 0x7fu), 25, 1, *mapped >> 7u);
     out.words[1] = code[index + 1];
@@ -322,12 +322,12 @@ Encoded encodeMtbuf(std::span<const std::uint32_t> code, std::uint32_t index, st
     if (index + 1 >= code.size()) throw std::out_of_range("truncated GCN MTBUF instruction");
     const auto word0 = code[index];
     const auto opcode = (word0 >> 16u) & 7u;
-    if (((word0 >> 15u) & 1u) != 0) unsupported("MTBUF addr64", opcode, programCounter);
+    if (((word0 >> 15u) & 1u) != 0) unsupported("MTBUF addr64", opcode, programCounter, "MTBUF_ADDR64");
     const auto dataFormat = (word0 >> 19u) & 0xfu;
     const auto numberFormat = (word0 >> 23u) & 7u;
     const auto format = GcnBufferFormats()[(dataFormat << 3u) | numberFormat];
     if (format == 0) {
-        throw UnsupportedInstructionError("GCN MTBUF opcode " + std::to_string(opcode) + " at program counter " + std::to_string(programCounter) + " uses data format " + std::to_string(dataFormat) + " with number format " + std::to_string(numberFormat) + ", which has no RDNA buffer format");
+        throw UnsupportedInstructionError("GCN MTBUF opcode " + std::to_string(opcode) + " at program counter " + std::to_string(programCounter) + " uses data format " + std::to_string(dataFormat) + " with number format " + std::to_string(numberFormat) + ", which has no RDNA buffer format", "MTBUF_FORMAT", opcode, __FILE__, __LINE__);
     }
     Encoded out;
     out.words[0] = replaceBits(word0, 19, 7, format);

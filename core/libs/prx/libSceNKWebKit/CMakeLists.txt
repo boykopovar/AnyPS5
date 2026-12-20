@@ -70,6 +70,9 @@ if(BUILD_TESTING)
             target_link_libraries(nkwebkit_${testName}_tests PRIVATE libkernel)
         endif()
         add_test(NAME nkwebkit_${testName} COMMAND nkwebkit_${testName}_tests)
+        if(testName STREQUAL "jsctimelimit")
+            set_tests_properties(nkwebkit_${testName} PROPERTIES SKIP_RETURN_CODE 77)
+        endif()
         if(ANYPS5_ENABLE_ASAN AND testName STREQUAL "wtf")
             add_asan_test_options(nkwebkit_${testName} allocator_may_return_null=1)
             add_asan_test_options(nkwebkit_${testName} detect_stack_use_after_return=0)
@@ -87,7 +90,7 @@ if(BUILD_TESTING)
                 set_tests_properties(nkwebkit_${testName}_us_zone nkwebkit_${testName}_eu_zone PROPERTIES ENVIRONMENT_MODIFICATION
                     "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceNKWebKit>")
             endif()
-            if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND
+            if((CMAKE_SYSTEM_NAME STREQUAL "Linux" OR APPLE) AND
                 EXISTS "/usr/share/zoneinfo/America/New_York" AND EXISTS "/usr/share/zoneinfo/Europe/Rome")
                 add_test(NAME nkwebkit_${testName}_posix_new_york COMMAND nkwebkit_${testName}_tests America/New_York)
                 set_tests_properties(nkwebkit_${testName}_posix_new_york PROPERTIES SKIP_RETURN_CODE 77)
