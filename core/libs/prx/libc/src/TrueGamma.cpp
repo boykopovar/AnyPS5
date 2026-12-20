@@ -87,6 +87,9 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#include <immintrin.h>
+#endif
 
 namespace {
 
@@ -204,194 +207,300 @@ double HighPart(double x) {
     return std::bit_cast<double>(std::bit_cast<std::uint64_t>(x) & ~std::uint64_t{0x7ffffff});
 }
 
-template<std::size_t N>
-double Polynomial(double x, const double (&coefficients)[N]) {
-    double value = coefficients[N - 1];
-    for (std::size_t i = N - 1; i != 0; --i) {
-        value = std::fma(x, value, coefficients[i - 1]);
-    }
-    return value;
+[[gnu::noinline, gnu::cold]] double SlowFrexpScale(double x, int* exponent) {
+    const double g = std::frexp(x, exponent) * 2.0;
+    --(*exponent);
+    return g;
 }
 
-Parts LogParts(double x) {
-    int exponent = 0;
-    const double g = std::frexp(x, &exponent) * 2.0;
-    --exponent;
-    const int index = static_cast<int>(std::fma(128.0, g - 1.0, 0.5));
-    const double center = 1.0 + index / 128.0;
-    const double residual = g - center;
-    const double reciprocal = 1.0 / (2.0 * center + residual);
-    const double u = 2.0 * residual * reciprocal;
-    const double v = u * u;
-    const double series = Polynomial(v, LogPolynomial);
-    double high = exponent || index ? (u + 513.0) - 513.0 : HighPart(u);
-    const double numerator = std::fma(2.0, std::fma(-center, high, residual), -(high * residual));
-    double low = std::fma(numerator, reciprocal, LogTail[index]);
-    high += std::fma(static_cast<double>(exponent), LogHead[128], LogHead[index]);
-    low = std::fma(u * v, series, low);
-    low = std::fma(LogTail[128], static_cast<double>(exponent), low);
-    const double rounded = HighPart(high + low);
-    return {rounded, (high - rounded) + low};
-}
-
-double ExpParts(Parts argument) {
-    const double x = argument.high;
-    const int exponent = static_cast<int>(std::fma(0x1.71547652b82fep0, x, std::copysign(0.5, x)));
-    const double high = std::fma(-static_cast<double>(exponent), 0x1.62e42fee00000p-1, x);
-    const double low = std::fma(static_cast<double>(exponent), 0x1.a39ef35793c76p-33, -argument.low);
-    const double reduced = high - low;
-    const double square = reduced * reduced;
-    const double correction = std::fma(-square, Polynomial(square, ExpPolynomial), reduced);
-    const double tail = reduced * correction / (2.0 - correction);
-    double result = 1.0 + (high - (low - tail));
+[[gnu::noinline, gnu::cold]] double SlowDscale(double result, int exponent) {
     _ZNSt8__sce_v27_DscaleEPdl_nid_postfix(&result, exponent);
     return result;
 }
 
-Parts StirlingLog(double x) {
-    const double invSquare = 1.0 / (x * x);
-    const double correction = Polynomial(invSquare, Stirling) / x;
-    auto logarithm = LogParts(x);
-    logarithm.high -= 1.0;
-    const double shifted = x - 0.5;
-    const double high = HighPart(shifted);
-    const double product = high * logarithm.high;
-    double low = std::fma(shifted - high, logarithm.high, shifted * logarithm.low);
-    low += -.000006779295327258219670263595;
-    low += correction;
-    constexpr double constant = .4189453125;
-    const double sum = (constant + low) + product;
-    return {sum, ((product - sum) + constant) + low};
+[[gnu::noinline, gnu::cold]] double NegativeIntegerEdom(double x) {
+    errno = EDOM;
+    volatile double zero = 0.0;
+    return (x - x) / zero;
 }
 
-Parts GammaAtMinimum(double z, double correction) {
-    const double ratio = Polynomial(z, GammaNumerator) / Polynomial(z, GammaDenominator);
-    const double high = HighPart(z);
-    double low = ((z - high) + correction) * (high + z);
-    const double square = high * high;
-    const double squareHigh = HighPart(square);
-    low += square - squareHigh;
-    const double ratioHigh = HighPart(ratio);
-    low = std::fma(low, ratio, squareHigh * (ratio - ratioHigh)) + MinimumLow;
-    const double product = squareHigh * ratioHigh;
-    const double rounded = HighPart(product + MinimumHigh);
-    return {rounded, ((MinimumHigh - rounded) + product) + low};
-}
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+const bool kTrueGammaCpuHasFma = [] {
+    __builtin_cpu_init();
+    return __builtin_cpu_supports("fma") != 0;
+}();
+#define APS5_TG_INLINE [[gnu::always_inline]] static inline
+#else
+#define APS5_TG_INLINE static inline
+#endif
 
-double ReducedGamma(double x) {
-    double y = x - 1.0;
-    if (y <= 1.0 + (Left + Center)) {
-        const auto result = GammaAtMinimum(y - Center, 0.0);
-        return result.high + result.low;
+template<bool UseHwFma>
+struct TrueGammaOps {
+    APS5_TG_INLINE double Fma(double a, double b, double c) {
+        return std::fma(a, b, c);
     }
-    double high = HighPart(y);
-    double factor = high - 1.0;
-    y -= 1.0;
-    const double residual = y - factor;
-    double low = residual;
-    for (double next = y - 1.0; next > Left + Center; next -= 1.0) {
-        const double product = high * factor;
-        low = std::fma(high, residual, y * low);
-        high = HighPart(product);
-        low += product - high;
-        y = next;
-        factor -= 1.0;
-    }
-    const auto result = GammaAtMinimum(y - Center, 0.0);
-    const double productLow = std::fma(low, result.high + result.low, high * result.low);
-    return std::fma(result.high, high, productLow);
-}
 
-double SmallGamma(double x) {
-    double high = HighPart(x);
-    double low = x - high;
-    double shifted = x - Center;
-    double correction = (-Center - shifted) + x;
-    if (x < Center + Left) {
-        const double residual = (high + x) * low;
+    template<std::size_t I, std::size_t N>
+    APS5_TG_INLINE double PolynomialStep(double x, const double (&coefficients)[N], double value) {
+        if constexpr (I == 0) return value;
+        else return PolynomialStep<I - 1, N>(x, coefficients, Fma(x, value, coefficients[I - 1]));
+    }
+
+    template<std::size_t N>
+    APS5_TG_INLINE double Polynomial(double x, const double (&coefficients)[N]) {
+        return PolynomialStep<N - 1, N>(x, coefficients, coefficients[N - 1]);
+    }
+
+    APS5_TG_INLINE double TruncNoExc(double x) {
+        if constexpr (UseHwFma) {
+            return std::trunc(x);
+        } else {
+            double integer = 0.0;
+            std::modf(x, &integer);
+            return integer;
+        }
+    }
+
+    APS5_TG_INLINE bool IsEvenInteger(double integer) {
+        if constexpr (UseHwFma) {
+            const double half = integer * 0.5;
+            return std::trunc(half) == half;
+        } else {
+            return std::fmod(integer, 2.0) == 0.0;
+        }
+    }
+
+    APS5_TG_INLINE Parts LogParts(double x) {
+        int exponent = 0;
+        double g;
+        const auto bits = std::bit_cast<std::uint64_t>(x);
+        if (bits >= 0x0010000000000000ull && bits < 0x7ff0000000000000ull) [[likely]] {
+            exponent = static_cast<int>((bits >> 52) & 0x7ffu) - 1023;
+            g = std::bit_cast<double>((bits & 0x000fffffffffffffull) | 0x3ff0000000000000ull);
+        } else {
+            g = SlowFrexpScale(x, &exponent);
+        }
+        const int index = static_cast<int>(Fma(128.0, g - 1.0, 0.5));
+        const double center = 1.0 + index / 128.0;
+        const double residual = g - center;
+        const double reciprocal = 1.0 / (2.0 * center + residual);
+        const double u = 2.0 * residual * reciprocal;
+        const double v = u * u;
+        const double series = Polynomial(v, LogPolynomial);
+        double high = exponent || index ? (u + 513.0) - 513.0 : HighPart(u);
+        const double numerator = Fma(2.0, Fma(-center, high, residual), -(high * residual));
+        double low = Fma(numerator, reciprocal, LogTail[index]);
+        high += Fma(static_cast<double>(exponent), LogHead[128], LogHead[index]);
+        low = Fma(u * v, series, low);
+        low = Fma(LogTail[128], static_cast<double>(exponent), low);
+        const double rounded = HighPart(high + low);
+        return {rounded, (high - rounded) + low};
+    }
+
+    APS5_TG_INLINE double ExpParts(Parts argument) {
+        const double x = argument.high;
+        const int exponent = static_cast<int>(Fma(0x1.71547652b82fep0, x, std::copysign(0.5, x)));
+        const double high = Fma(-static_cast<double>(exponent), 0x1.62e42fee00000p-1, x);
+        const double low = Fma(static_cast<double>(exponent), 0x1.a39ef35793c76p-33, -argument.low);
+        const double reduced = high - low;
+        const double square = reduced * reduced;
+        const double correction = Fma(-square, Polynomial(square, ExpPolynomial), reduced);
+        const double tail = reduced * correction / (2.0 - correction);
+        double result = 1.0 + (high - (low - tail));
+        if (exponent >= -1020 && exponent <= 1020) [[likely]] {
+            return result * std::bit_cast<double>(static_cast<std::uint64_t>(exponent + 1023) << 52);
+        }
+        return SlowDscale(result, exponent);
+    }
+
+    APS5_TG_INLINE Parts StirlingLog(double x) {
+        const double invSquare = 1.0 / (x * x);
+        const double correction = Polynomial(invSquare, Stirling) / x;
+        auto logarithm = LogParts(x);
+        logarithm.high -= 1.0;
+        const double shifted = x - 0.5;
+        const double high = HighPart(shifted);
+        const double product = high * logarithm.high;
+        double low = Fma(shifted - high, logarithm.high, shifted * logarithm.low);
+        low += -.000006779295327258219670263595;
+        low += correction;
+        constexpr double constant = .4189453125;
+        const double sum = (constant + low) + product;
+        return {sum, ((product - sum) + constant) + low};
+    }
+
+    APS5_TG_INLINE Parts GammaAtMinimum(double z, double correction) {
+        const double ratio = Polynomial(z, GammaNumerator) / Polynomial(z, GammaDenominator);
+        const double high = HighPart(z);
+        double low = ((z - high) + correction) * (high + z);
         const double square = high * high;
-        high = HighPart(square + x);
-        low = ((x - high) + square) + residual;
-        shifted = (1.0 - Center) + x;
-        correction = ((1.0 - Center) - shifted) + x;
-        x = high + low;
+        const double squareHigh = HighPart(square);
+        low += square - squareHigh;
+        const double ratioHigh = HighPart(ratio);
+        low = Fma(low, ratio, squareHigh * (ratio - ratioHigh)) + MinimumLow;
+        const double product = squareHigh * ratioHigh;
+        const double rounded = HighPart(product + MinimumHigh);
+        return {rounded, ((MinimumHigh - rounded) + product) + low};
     }
-    auto result = GammaAtMinimum(shifted, correction);
-    const double quotient = HighPart(result.high / x);
-    result.high = std::fma(-quotient, high, result.high);
-    result.high = std::fma(-quotient, low, result.high);
-    return quotient + (result.high + result.low) / x;
-}
 
-double PositiveGamma(double x) {
-    if (x >= 6.0) return ExpParts(StirlingLog(x));
-    if (x >= 1.0 + Left + Center) return ReducedGamma(x);
-    return x > 1.e-17 ? SmallGamma(x) : 1.0 / x;
-}
+    APS5_TG_INLINE double ReducedGamma(double x) {
+        double y = x - 1.0;
+        if (y <= 1.0 + (Left + Center)) {
+            const auto result = GammaAtMinimum(y - Center, 0.0);
+            return result.high + result.low;
+        }
+        double high = HighPart(y);
+        double factor = high - 1.0;
+        y -= 1.0;
+        const double residual = y - factor;
+        double low = residual;
+        for (double next = y - 1.0; next > Left + Center; next -= 1.0) {
+            const double product = high * factor;
+            low = Fma(high, residual, y * low);
+            high = HighPart(product);
+            low += product - high;
+            y = next;
+            factor -= 1.0;
+        }
+        const auto result = GammaAtMinimum(y - Center, 0.0);
+        const double productLow = Fma(low, result.high + result.low, high * result.low);
+        return Fma(result.high, high, productLow);
+    }
 
-double ReflectionFactor(double distance) {
-    const bool useSine = distance < 0.25;
-    const double x = Pi * (useSine ? distance : 0.5 - distance);
-    if (x < (useSine ? 0x1p-26 : 0x1.6a09ep-27)) {
-        volatile double angle = x;
-        [[maybe_unused]] volatile int integral = static_cast<int>(angle);
-        return useSine ? x : 1.0;
+    APS5_TG_INLINE double SmallGamma(double x) {
+        double high = HighPart(x);
+        double low = x - high;
+        double shifted = x - Center;
+        double correction = (-Center - shifted) + x;
+        if (x < Center + Left) {
+            const double residual = (high + x) * low;
+            const double square = high * high;
+            high = HighPart(square + x);
+            low = ((x - high) + square) + residual;
+            shifted = (1.0 - Center) + x;
+            correction = ((1.0 - Center) - shifted) + x;
+            x = high + low;
+        }
+        auto result = GammaAtMinimum(shifted, correction);
+        const double quotient = HighPart(result.high / x);
+        result.high = Fma(-quotient, high, result.high);
+        result.high = Fma(-quotient, low, result.high);
+        return quotient + (result.high + result.low) / x;
     }
-    const double square = x * x;
-    const double fourth = square * square;
-    if (useSine) {
-        constexpr double s1 = -1.66666666666666324348e-01, s2 = 8.33333333332248946124e-03;
-        constexpr double s3 = -1.98412698298579493134e-04, s4 = 2.75573137070700676789e-06;
-        constexpr double s5 = -2.50507602534068634195e-08, s6 = 1.58969099521155010221e-10;
-        const double first = std::fma(square, std::fma(square, s4, s3), s2);
-        const double rest = std::fma(square * fourth, std::fma(square, s6, s5), first);
-        return std::fma(square * x, std::fma(square, rest, s1), x);
-    }
-    constexpr double c1 = 4.16666666666666019037e-02, c2 = -1.38888888888741095749e-03;
-    constexpr double c3 = 2.48015872894767294178e-05, c4 = -2.75573143513906633035e-07;
-    constexpr double c5 = 2.08757232129817482790e-09, c6 = -1.13596475577881948265e-11;
-    const double first = std::fma(square, std::fma(square, c3, c2), c1);
-    const double tail = fourth * fourth * std::fma(square, std::fma(square, c6, c5), c4);
-    const double rest = std::fma(square, first, tail);
-    const double half = 0.5 * square;
-    const double high = 1.0 - half;
-    return high + (((1.0 - high) - half) + square * rest);
-}
 
-double NegativeGamma(double x) {
-    double integer;
-    std::modf(x, &integer);
-    if (integer == x) {
-        errno = EDOM;
-        volatile double zero = 0.0;
-        return (x - x) / zero;
+    APS5_TG_INLINE double PositiveGamma(double x) {
+        if (x >= 6.0) return ExpParts(StirlingLog(x));
+        if (x >= 1.0 + Left + Center) return ReducedGamma(x);
+        return x > 1.e-17 ? SmallGamma(x) : 1.0 / x;
     }
+
+    APS5_TG_INLINE double ReflectionFactor(double distance) {
+        const bool useSine = distance < 0.25;
+        const double x = Pi * (useSine ? distance : 0.5 - distance);
+        if (x < (useSine ? 0x1p-26 : 0x1.6a09ep-27)) {
+            volatile double angle = x;
+            [[maybe_unused]] volatile int integral = static_cast<int>(angle);
+            return useSine ? x : 1.0;
+        }
+        const double square = x * x;
+        const double fourth = square * square;
+        if (useSine) {
+            constexpr double s1 = -1.66666666666666324348e-01, s2 = 8.33333333332248946124e-03;
+            constexpr double s3 = -1.98412698298579493134e-04, s4 = 2.75573137070700676789e-06;
+            constexpr double s5 = -2.50507602534068634195e-08, s6 = 1.58969099521155010221e-10;
+            const double first = Fma(square, Fma(square, s4, s3), s2);
+            const double rest = Fma(square * fourth, Fma(square, s6, s5), first);
+            return Fma(square * x, Fma(square, rest, s1), x);
+        }
+        constexpr double c1 = 4.16666666666666019037e-02, c2 = -1.38888888888741095749e-03;
+        constexpr double c3 = 2.48015872894767294178e-05, c4 = -2.75573143513906633035e-07;
+        constexpr double c5 = 2.08757232129817482790e-09, c6 = -1.13596475577881948265e-11;
+        const double first = Fma(square, Fma(square, c3, c2), c1);
+        const double tail = fourth * fourth * Fma(square, Fma(square, c6, c5), c4);
+        const double rest = Fma(square, first, tail);
+        const double half = 0.5 * square;
+        const double high = 1.0 - half;
+        return high + (((1.0 - high) - half) + square * rest);
+    }
+
+    APS5_TG_INLINE double NegativeGamma(double x) {
+        const double integer = TruncNoExc(x);
+        if (integer == x) [[unlikely]] return NegativeIntegerEdom(x);
+        double distance = integer - x;
+        if (distance > 0.5) distance = 1.0 - distance;
+        const bool negative = IsEvenInteger(integer);
+        const double reflection = ReflectionFactor(distance);
+        if (x < -170.0) {
+            if (x < -190.0) {
+                [[maybe_unused]] volatile double evaluated = reflection;
+                return negative ? -0.0 : 0.0;
+            }
+            const auto gamma = StirlingLog(1.0 - x);
+            const auto sine = LogParts(Pi / reflection);
+            const double high = gamma.high - sine.high;
+            const double low = gamma.low - sine.low;
+            const double exponent = -(high + low);
+            const double result = ExpParts({exponent, (exponent + high) + low});
+            return negative ? -result : result;
+        }
+        const double complement = 1.0 - x;
+        double magnitude = 1.0 - complement == x ? PositiveGamma(complement) : -x * PositiveGamma(-x);
+        if (negative) magnitude = -magnitude;
+        return Pi / (magnitude * reflection);
+    }
+};
+
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+[[gnu::target("fma")]] double PositiveGammaFma(double x) { return TrueGammaOps<true>::PositiveGamma(x); }
+
+[[gnu::target("fma"), gnu::noinline]] double NegativeGammaFma(double x) {
+    const double integer = TrueGammaOps<true>::TruncNoExc(x);
+    if (integer == x) [[unlikely]] return NegativeIntegerEdom(x);
     double distance = integer - x;
     if (distance > 0.5) distance = 1.0 - distance;
-    const bool negative = std::fmod(integer, 2.0) == 0.0;
-    const double reflection = ReflectionFactor(distance);
-    if (x < -170.0) {
+    const bool negative = TrueGammaOps<true>::IsEvenInteger(integer);
+    const double reflection = TrueGammaOps<true>::ReflectionFactor(distance);
+    if (x < -170.0) [[unlikely]] {
         if (x < -190.0) {
             [[maybe_unused]] volatile double evaluated = reflection;
             return negative ? -0.0 : 0.0;
         }
-        const auto gamma = StirlingLog(1.0 - x);
-        const auto sine = LogParts(Pi / reflection);
+        const auto gamma = TrueGammaOps<true>::StirlingLog(1.0 - x);
+        const auto sine = TrueGammaOps<true>::LogParts(Pi / reflection);
         const double high = gamma.high - sine.high;
         const double low = gamma.low - sine.low;
         const double exponent = -(high + low);
-        const double result = ExpParts({exponent, (exponent + high) + low});
+        const double result = TrueGammaOps<true>::ExpParts({exponent, (exponent + high) + low});
         return negative ? -result : result;
     }
     const double complement = 1.0 - x;
-    double magnitude = 1.0 - complement == x ? PositiveGamma(complement) : -x * PositiveGamma(-x);
+    double magnitude = 1.0 - complement == x ? PositiveGammaFma(complement) : -x * PositiveGammaFma(-x);
     if (negative) magnitude = -magnitude;
     return Pi / (magnitude * reflection);
 }
 
+[[gnu::target("fma")]] double EvalTrueGammaFma(double x) {
+    const auto bits = std::bit_cast<std::uint64_t>(x);
+    if ((bits << 1) >= 0xffe0000000000000ull) [[unlikely]] {
+        if (bits == 0x7ff0000000000000ull) return x;
+        return x - x;
+    }
+    if (x > 171.63) [[unlikely]] {
+        static volatile double zero = 0.0;
+        return x / zero;
+    }
+    if (x > 1.e-17) [[likely]] return PositiveGammaFma(x);
+    if (x > -1.e-17) [[unlikely]] return 1.0 / x;
+    return NegativeGammaFma(x);
+}
+#endif
+
 }
 
 extern "C" double APS5_VABI tgamma_nid_postfix(double x) {
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    if (kTrueGammaCpuHasFma) [[likely]] return EvalTrueGammaFma(x);
+#endif
     const auto bits = std::bit_cast<std::uint64_t>(x);
     if ((bits << 1) >= 0xffe0000000000000ull) {
         if (bits == 0x7ff0000000000000ull) return x;
@@ -401,7 +510,7 @@ extern "C" double APS5_VABI tgamma_nid_postfix(double x) {
         static volatile double zero = 0.0;
         return x / zero;
     }
-    if (x > 1.e-17) return PositiveGamma(x);
+    if (x > 1.e-17) return TrueGammaOps<false>::PositiveGamma(x);
     if (x > -1.e-17) return 1.0 / x;
-    return NegativeGamma(x);
+    return TrueGammaOps<false>::NegativeGamma(x);
 }
