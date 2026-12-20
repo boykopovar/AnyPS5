@@ -112,7 +112,8 @@ void CheckModeNames() {
     every.layerRows = true;
     every.emulatedCompare = ShaderRecompiler::EmulatedCompare::Enabled | ShaderRecompiler::EmulatedCompare::NativeOffsetUnsupported;
     every.constantSwizzle = true;
-    RequireLine(name(every), "uint 2d_array conversion=43 packed=20 cube depth-bits d16 srgb layer-rows emulated-compare constant-swizzle", "a mode with every field set");
+    every.byTexelBytes = 2u;
+    RequireLine(name(every), "uint 2d_array conversion=43 packed=20 cube depth-bits d16 srgb layer-rows emulated-compare constant-swizzle texel-bytes=2", "a mode with every field set");
     auto compareFlags = plain;
     compareFlags.emulatedCompare = ShaderRecompiler::EmulatedCompare::NativeOffsetUnsupported | ShaderRecompiler::EmulatedCompare::RequiresSingleLevel;
     RequireLine(name(compareFlags), "float 2d", "a mode whose compare state has flags but not the emulated compare");
@@ -146,6 +147,34 @@ void CheckModeNames() {
     for (const char* expected : {"uint 2d", "sint 2d", "uint 2d conversion=34", "uint 2d conversion=41", "uint 2d conversion=48", "float 2d depth-bits", "float 2d depth-bits d16", "float 2d constant-swizzle"}) {
         Require(std::ranges::count(names, std::string(expected)) == 1, std::string("the modes of a sampled 2D image do not name \"") + expected + "\" once");
     }
+
+    const auto distinctNames = [&](const ImageResource& image, const std::string& what) {
+        const auto modes = ResourceMaterializer::RuntimeImageModes(image);
+        for (std::size_t i = 0; i < modes.size(); ++i) {
+            for (std::size_t j = i + 1; j < modes.size(); ++j) {
+                Require(modes[i] == modes[j] || name(modes[i]) != name(modes[j]), what + ": modes " + std::to_string(i) + " and " + std::to_string(j) + " differ but are both named \"" + name(modes[i]) + "\"");
+            }
+        }
+        std::vector<std::string> modeNames;
+        for (const auto& mode : modes) modeNames.push_back(name(mode));
+        return modeNames;
+    };
+    static_cast<void>(distinctNames(sampled, "a sampled 2D image"));
+    ImageResource narrow;
+    narrow.resourceClass = ShaderRecompiler::ImageResourceClass::Storage;
+    narrow.dimension = RdnaImageDimension::Dim2D;
+    narrow.written = true;
+    narrow.byElements = 2u;
+    narrow.byComponents = 1u;
+    const auto pairNames = distinctNames(narrow, "a 2D storage image written two elements at a time");
+    for (const char* expected : {"uint 2d texel-bytes=1", "uint 2d texel-bytes=2"}) {
+        Require(std::ranges::count(pairNames, std::string(expected)) == 1, std::string("the modes of a 2D storage image written two elements at a time do not name \"") + expected + "\" once");
+    }
+    auto quad = narrow;
+    quad.byElements = 4u;
+    const auto quadNames = distinctNames(quad, "a 2D storage image written four elements at a time");
+    Require(std::ranges::count(quadNames, std::string("uint 2d texel-bytes=1")) == 1, "the modes of a 2D storage image written four elements at a time do not name \"uint 2d texel-bytes=1\" once");
+    Require(std::ranges::none_of(quadNames, [](const std::string& mode) { return mode.find("texel-bytes=2") != std::string::npos; }), "a 2D storage image written four elements at a time has a mode of two-byte texels");
 }
 
 void CheckImageModes() {

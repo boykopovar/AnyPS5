@@ -3594,6 +3594,7 @@ std::string ResourceMaterializer::RuntimeImageModeName(const ImageResource& mode
     if (mode.layerRows) name += " layer-rows";
     if ((mode.emulatedCompare & EmulatedCompare::Enabled) != 0u) name += " emulated-compare";
     if (mode.constantSwizzle) name += " constant-swizzle";
+    if (mode.byTexelBytes != 0u) name += " texel-bytes=" + std::to_string(mode.byTexelBytes);
     return name;
 }
 
