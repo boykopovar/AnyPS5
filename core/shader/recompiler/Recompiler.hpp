@@ -630,18 +630,59 @@ public:
     };
 
     ElementFlags() = default;
-    explicit ElementFlags(std::size_t size) : count(size), spill(SpillWords(size)) {}
+    explicit ElementFlags(std::size_t size) { grow(size); }
     ElementFlags(std::initializer_list<bool> flags) {
-        for (const bool flag : flags) push_back(flag);
+        grow(flags.size());
+        std::size_t index = 0;
+        for (const bool flag : flags) set(index++, flag);
     }
+    ElementFlags(const ElementFlags& other) : count(other.count) {
+        if (Words(count) > 1) {
+            heapWords = static_cast<std::uint32_t>(Words(count));
+            heap = new std::uint64_t[heapWords];
+            std::copy_n(other.data(), heapWords, heap);
+        } else {
+            bits = Words(count) == 0 ? 0 : other.data()[0];
+        }
+    }
+    ElementFlags(ElementFlags&& other) noexcept : count(other.count), heapWords(other.heapWords) {
+        if (heapWords != 0) {
+            heap = other.heap;
+        } else {
+            bits = other.bits;
+        }
+        other.bits = 0;
+        other.count = 0;
+        other.heapWords = 0;
+    }
+    ElementFlags& operator=(const ElementFlags& other) {
+        if (this != &other) *this = ElementFlags(other);
+        return *this;
+    }
+    ElementFlags& operator=(ElementFlags&& other) noexcept {
+        if (this != &other) {
+            release();
+            count = other.count;
+            heapWords = other.heapWords;
+            if (heapWords != 0) {
+                heap = other.heap;
+            } else {
+                bits = other.bits;
+            }
+            other.bits = 0;
+            other.count = 0;
+            other.heapWords = 0;
+        }
+        return *this;
+    }
+    ~ElementFlags() { release(); }
     std::size_t size() const { return count; }
     bool empty() const { return count == 0; }
-    void reserve(std::size_t size) { spill.reserve(SpillWords(size)); }
-    std::size_t SpillBytes() const { return spill.capacity() * sizeof(std::uint64_t); }
-    bool operator[](std::size_t index) const {
-        const auto word = index < InlineFlags ? bits : spill[index / InlineFlags - 1];
-        return ((word >> (index % InlineFlags)) & 1u) != 0;
+    void reserve(std::size_t size) {
+        if (Words(size) > std::max<std::size_t>(heapWords, 1)) reallocate(Words(size));
     }
+    std::size_t SpillBytes() const { return static_cast<std::size_t>(heapWords) * sizeof(std::uint64_t); }
+    bool operator[](std::size_t index) const { return ((data()[index / WordFlags] >> (index % WordFlags)) & 1u) != 0; }
     reference operator[](std::size_t index) { return {*this, index}; }
     bool back() const { return (*this)[count - 1]; }
     reference back() { return {*this, count - 1}; }
@@ -650,32 +691,36 @@ public:
         return (*this)[index];
     }
     void push_back(bool flag) {
-        if (count >= InlineFlags && count % InlineFlags == 0) spill.push_back(0);
-        if (flag) set(count, true);
-        ++count;
+        grow(static_cast<std::size_t>(count) + 1u);
+        if (flag) set(count - 1u, true);
     }
     void clear() {
-        bits = 0;
+        std::fill_n(data(), std::max<std::size_t>(heapWords, 1), std::uint64_t{0});
         count = 0;
-        spill.clear();
     }
     void assign(std::size_t size, bool flag) {
         clear();
-        for (std::size_t index = 0; index < size; ++index) push_back(flag);
+        resize(size, flag);
     }
     void resize(std::size_t size, bool flag = false) {
         if (size < count) {
-            ElementFlags kept;
-            for (std::size_t index = 0; index < size; ++index) kept.push_back((*this)[index]);
-            *this = std::move(kept);
+            auto* words = data();
+            const auto kept = Words(size);
+            if (size % WordFlags != 0) words[kept - 1] &= (std::uint64_t{1} << (size % WordFlags)) - 1u;
+            std::fill(words + kept, words + Words(count), std::uint64_t{0});
+            count = static_cast<std::uint32_t>(size);
             return;
         }
-        while (count < size) push_back(flag);
+        const std::size_t first = count;
+        grow(size);
+        if (flag) {
+            for (std::size_t index = first; index < size; ++index) set(index, true);
+        }
     }
     const_iterator begin() const { return {this, 0}; }
     const_iterator end() const { return {this, count}; }
     bool operator==(const ElementFlags& other) const {
-        return count == other.count && bits == other.bits && spill == other.spill;
+        return count == other.count && std::equal(data(), data() + Words(count), other.data());
     }
     bool operator==(const std::vector<bool>& other) const {
         if (count != other.size()) return false;
@@ -686,25 +731,47 @@ public:
     }
     template<typename TVisit>
     void ForEachSet(TVisit&& visit) const {
-        const auto scan = [&](std::uint64_t word, std::size_t base) {
-            for (; word != 0; word &= word - 1) visit(base + static_cast<std::size_t>(std::countr_zero(word)));
-        };
-        scan(bits, 0);
-        for (std::size_t i = 0; i < spill.size(); ++i) scan(spill[i], (i + 1) * InlineFlags);
+        const auto* words = data();
+        for (std::size_t i = 0; i < Words(count); ++i) {
+            for (auto word = words[i]; word != 0; word &= word - 1) visit(i * WordFlags + static_cast<std::size_t>(std::countr_zero(word)));
+        }
     }
 
 private:
-    static constexpr std::size_t SpillWords(std::size_t size) { return size == 0 ? 0 : (size - 1) / InlineFlags; }
+    static constexpr std::size_t WordFlags = 64;
+    static constexpr std::size_t Words(std::size_t size) { return (size + WordFlags - 1u) / WordFlags; }
+    std::uint64_t* data() { return heapWords != 0 ? heap : &bits; }
+    const std::uint64_t* data() const { return heapWords != 0 ? heap : &bits; }
     void set(std::size_t index, bool flag) {
-        auto& word = index < InlineFlags ? bits : spill[index / InlineFlags - 1];
-        const auto bit = std::uint64_t{1} << (index % InlineFlags);
+        auto& word = data()[index / WordFlags];
+        const auto bit = std::uint64_t{1} << (index % WordFlags);
         word = flag ? word | bit : word & ~bit;
     }
+    void reallocate(std::size_t words) {
+        if (words > std::numeric_limits<std::uint32_t>::max()) throw std::length_error("ElementFlags");
+        auto* grown = new std::uint64_t[words]();
+        std::copy_n(data(), Words(count), grown);
+        release();
+        heap = grown;
+        heapWords = static_cast<std::uint32_t>(words);
+    }
+    void grow(std::size_t size) {
+        if (size > std::numeric_limits<std::uint32_t>::max()) throw std::length_error("ElementFlags");
+        if (Words(size) > std::max<std::size_t>(heapWords, 1)) reallocate(std::max<std::size_t>(Words(size), std::size_t{heapWords} * 2u));
+        count = static_cast<std::uint32_t>(size);
+    }
+    void release() {
+        if (heapWords != 0) delete[] heap;
+        heapWords = 0;
+        bits = 0;
+    }
 
-    static constexpr std::size_t InlineFlags = 64;
-    std::uint64_t bits = 0;
-    std::size_t count = 0;
-    std::vector<std::uint64_t> spill;
+    union {
+        std::uint64_t bits = 0;
+        std::uint64_t* heap;
+    };
+    std::uint32_t count = 0;
+    std::uint32_t heapWords = 0;
 };
 
 struct DescriptorBinding {

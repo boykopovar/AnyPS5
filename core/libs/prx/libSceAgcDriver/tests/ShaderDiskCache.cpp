@@ -570,6 +570,17 @@ void verifyElementFlags() {
     require(flags == std::vector<bool>{true, true, true}, "assigned element flags kept spilled entries");
     flags.clear();
     require(flags.empty() && flags == ElementFlags{}, "cleared element flags are not empty");
+    static_assert(sizeof(ElementFlags) == 2 * sizeof(std::uint64_t), "element flags grew past one word and a pointer");
+    ElementFlags grown;
+    for (std::size_t index = 0; index < 300; ++index) grown.push_back(index % 7 == 0);
+    auto moved = std::move(grown);
+    require(grown.empty() && grown.SpillBytes() == 0 && grown == ElementFlags{}, "moved-from spilled element flags kept their storage");
+    require(moved.size() == 300 && moved[0] && moved[294] && !moved[295] && moved.SpillBytes() >= 40, "moved spilled element flags lost entries");
+    auto copied = moved;
+    copied[294] = false;
+    require(moved[294] && !copied[294], "a copy of spilled element flags shares storage");
+    grown = std::move(copied);
+    require(!grown[294] && grown[287] && grown.size() == 300, "move-assigned element flags lost entries");
 }
 
 void verifyEntryRoundTrip() {
