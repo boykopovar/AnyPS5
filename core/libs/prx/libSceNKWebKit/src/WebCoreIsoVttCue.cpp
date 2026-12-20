@@ -100,6 +100,33 @@ bool ShouldEncodeUnit(unsigned character) {
         std::string_view("\"#/:;<=>?@[\\]^`{|}").find(static_cast<char>(character)) != std::string_view::npos;
 }
 
+void CountEscapedUnit(std::uint64_t& total, unsigned& pendingHigh, unsigned unit, bool is8Bit) {
+    if (is8Bit) {
+        total += unit < 0x80 ? (ShouldEncodeUnit(unit) ? 3U : 1U) : 6U;
+        return;
+    }
+    if (pendingHigh != 0) {
+        if (unit >= 0xDC00 && unit <= 0xDFFF) {
+            total += 12;
+            pendingHigh = 0;
+            return;
+        }
+        total += 9;
+        pendingHigh = 0;
+    }
+    if (unit >= 0xD800 && unit <= 0xDBFF) {
+        pendingHigh = unit;
+    } else if (unit >= 0xDC00 && unit <= 0xDFFF) {
+        total += 9;
+    } else if (unit < 0x80) {
+        total += ShouldEncodeUnit(unit) ? 3U : 1U;
+    } else if (unit < 0x800) {
+        total += 6;
+    } else {
+        total += 9;
+    }
+}
+
 std::uint64_t EncodedLength(const std::uint8_t* source, unsigned length, bool is8Bit) {
     constexpr unsigned ChunkLength = 4096;
     unsigned char narrow[ChunkLength];
@@ -112,36 +139,20 @@ std::uint64_t EncodedLength(const std::uint8_t* source, unsigned length, bool is
         const bool copied = is8Bit ? GuestCopyIn_nid_no_patch(narrow, source + index, count)
                                    : GuestCopyIn_nid_no_patch(wide, source + index * sizeof(char16_t), count * sizeof(char16_t));
         if (!copied) throw std::invalid_argument("WebCore::ISOWebVTTCue::toJSONString: unreadable string characters");
-        for (unsigned offset = 0; offset < count; ++offset) {
-            if (is8Bit) {
-                const unsigned unit = narrow[offset];
-                total += unit < 0x80 ? (ShouldEncodeUnit(unit) ? 3U : 1U) : 6U;
-                continue;
-            }
-            const unsigned unit = wide[offset];
-            if (pendingHigh != 0) {
-                if (unit >= 0xDC00 && unit <= 0xDFFF) {
-                    total += 12;
-                    pendingHigh = 0;
-                    continue;
-                }
-                total += 9;
-                pendingHigh = 0;
-            }
-            if (unit >= 0xD800 && unit <= 0xDBFF) {
-                pendingHigh = unit;
-            } else if (unit >= 0xDC00 && unit <= 0xDFFF) {
-                total += 9;
-            } else if (unit < 0x80) {
-                total += ShouldEncodeUnit(unit) ? 3U : 1U;
-            } else if (unit < 0x800) {
-                total += 6;
-            } else {
-                total += 9;
-            }
-        }
+        for (unsigned offset = 0; offset < count; ++offset) CountEscapedUnit(total, pendingHigh, is8Bit ? narrow[offset] : wide[offset], is8Bit);
         index += count;
     }
+    if (pendingHigh != 0) total += 9;
+    return total;
+}
+
+std::uint64_t HostEncodedLength(const StringImpl* impl) {
+    const bool is8Bit = (impl->hashAndFlags & 4) != 0;
+    const auto* narrow = static_cast<const unsigned char*>(impl->data);
+    const auto* wide = static_cast<const char16_t*>(impl->data);
+    std::uint64_t total = 0;
+    unsigned pendingHigh = 0;
+    for (unsigned index = 0; index < impl->length; ++index) CountEscapedUnit(total, pendingHigh, is8Bit ? narrow[index] : wide[index], is8Bit);
     if (pendingHigh != 0) total += 9;
     return total;
 }
@@ -174,6 +185,11 @@ String CopyGuestString(const WebVTTCue* self, std::size_t offset, const StringBu
     String value(snapshot);
     if (!ReadBytes(characters, header.data, bytes))
         throw std::invalid_argument("WebCore::ISOWebVTTCue::toJSONString: unreadable string characters");
+    if (escaped) {
+        const std::uint64_t actual = HostEncodedLength(value.impl);
+        if (builderUsed > BuilderCapacityLimit || actual > (BuilderCapacityLimit - builderUsed) / 6)
+            throw std::length_error("WTF::StringBuilder overflowed");
+    }
     return value;
 }
 
