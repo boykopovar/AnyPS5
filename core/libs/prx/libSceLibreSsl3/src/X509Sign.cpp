@@ -121,6 +121,7 @@
 #include "prx/libSceLibreSsl3/libSceLibreSsl3.hpp"
 #include "prx/libSceLibreSsl3/include/Objects.hpp"
 #include "prx/libSceLibreSsl3/include/X509.hpp"
+#include "prx/libSceLibreSsl/include/Error.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
 
@@ -154,6 +155,9 @@ constexpr std::int64_t BitsLeftFlag = 0x08;
 constexpr std::int64_t BitsLeftMask = BitsLeftFlag | 0x07;
 constexpr int RsaKeyType = 6;
 constexpr int Ed25519KeyType = 952;
+constexpr int Asn1Library = 13;
+constexpr int AnyFunction = 0xfff;
+constexpr int DigestAndKeyTypeNotSupported = 198;
 constexpr unsigned char BooleanTag = 0x01;
 constexpr unsigned char IntegerTag = 0x02;
 constexpr unsigned char BitStringTag = 0x03;
@@ -576,6 +580,20 @@ bool SignBytes(const std::vector<unsigned char>& tbs, LibreSsl3EvpPkey* key, con
     return true;
 }
 
+bool DigestSignInitializes(LibreSsl3EvpPkey* key, const LibreSsl3::DigestMethod* digest) {
+    auto* context = EVP_MD_CTX_new_nid_postfix();
+    if (!context) return false;
+    int initialized = 0;
+    try {
+        initialized = EVP_DigestSignInit_nid_postfix(context, nullptr, digest, nullptr, key);
+    } catch (...) {
+        EVP_MD_CTX_free_nid_postfix(context);
+        throw;
+    }
+    EVP_MD_CTX_free_nid_postfix(context);
+    return initialized != 0;
+}
+
 LibreSsl3Asn1Type* NewNullParameter() {
     auto* const allocated = static_cast<LibreSsl3Asn1Type*>(calloc_nid_postfix(1, sizeof(LibreSsl3Asn1Type)));
     if (!allocated) return nullptr;
@@ -646,7 +664,11 @@ extern "C" int APS5_VABI X509_sign_nid_postfix(LibreSsl3Certificate* certificate
     const auto* const digestMethod = reinterpret_cast<const LibreSsl3::DigestMethod*>(digest);
     const int digestNid = digestMethod->type;
     const int signatureNid = SignatureNid(digestNid, keyType);
-    if (signatureNid == 0) NotImplemented_nid_no_patch("X509_sign: digest and key type without a signature algorithm");
+    if (signatureNid == 0) {
+        if (!DigestSignInitializes(key, digestMethod)) return 0;
+        LibreSslPutError_nid_no_patch(Asn1Library, AnyFunction, DigestAndKeyTypeNotSupported);
+        return 0;
+    }
     const auto* const object = LibreSsl3::ObjectByNid(signatureNid);
     if (!object) NotImplemented_nid_no_patch("X509_sign: digest and key type without a signature algorithm");
 

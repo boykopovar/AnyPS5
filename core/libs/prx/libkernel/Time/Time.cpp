@@ -527,6 +527,7 @@ static void SleepUntilComplete(std::uint64_t nanos) {
     ThreadCancel::Check();
     const auto deadline = SleepDeadline(TimedWait::NowNanos(), nanos);
     SleepWake::Sleep(nanos);
+    ParkCurrentGuestThread_nid_no_patch();
     HoldForHostStall(nanos, deadline, false);
     ThreadCancel::Check();
 }
@@ -1136,6 +1137,14 @@ void ResetGuestTimezone_nid_no_patch() {
     std::lock_guard lock(guestTimezoneMutex);
     guestTimezoneStored = false;
     guestTimezone = KernelTimezone{};
+}
+
+bool StoredGuestTimezone_nid_no_patch(std::int32_t* minutesEast, std::int32_t* daylightMinutes) {
+    std::lock_guard lock(guestTimezoneMutex);
+    if (!guestTimezoneStored) return false;
+    if (minutesEast != nullptr) *minutesEast = guestTimezone.tz_minuteswest;
+    if (daylightMinutes != nullptr) *daylightMinutes = guestTimezone.tz_dsttime;
+    return true;
 }
 
 int APS5_VABI sceKernelGettimezone(KernelTimezone* tz) {

@@ -1,0 +1,8 @@
+if(BUILD_TESTING AND WIN32)
+    add_test_executable(guest_cancel_in_libc_wait_tests ${LIBS_INCLUDE_DIR}/tests/GuestCancelInLibcWait.cpp)
+    target_include_directories(guest_cancel_in_libc_wait_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_cancel_in_libc_wait_tests PRIVATE libkernel libc)
+    configure_windows_unwind(guest_cancel_in_libc_wait_tests)
+    add_test(NAME guest_cancel_in_libc_wait COMMAND guest_cancel_in_libc_wait_tests)
+    set_tests_properties(guest_cancel_in_libc_wait PROPERTIES TIMEOUT 30)
+endif()
