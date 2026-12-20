@@ -642,6 +642,7 @@ int CheckUnstartableHelperFallsBack() {
     std::size_t lines = 0;
     for (auto at = text.find("could not start"); at != std::string::npos; at = text.find("could not start", at + 1u)) ++lines;
     Require(device->ComputePipelinesCreated() == created + 2u && device->ComputePipelinesCompiledByHelper() == 0u, "programs whose helper could not start were not compiled in process");
+    std::cout << "helper runs for two programs: " << device->ComputeHelperRuns() << '\n';
     Require(device->ComputeHelperRuns() == 1u, "a helper that could not start was started " + std::to_string(device->ComputeHelperRuns()) + " times for two programs");
     Require(lines == 1u && text.find("compute pipelines compile in process from now on") != std::string::npos, "a helper that could not start was not reported exactly once (" + std::to_string(lines) + " lines)");
     std::cout << "programs whose helper could not start were compiled in process, with one log line\n";
