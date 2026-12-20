@@ -195,6 +195,11 @@ String CopyGuestString(const WebVTTCue* self, std::size_t offset, const StringBu
     return value;
 }
 
+String EncodeGuestString(const WebVTTCue* self, std::size_t offset, const StringBuilder& builder) {
+    const String snapshot = CopyGuestString(self, offset, builder, true);
+    return _ZN3WTF28encodeWithURLEscapeSequencesERKNS_6StringE(snapshot);
+}
+
 NKWebKit::MediaAbi::MediaTime ReadTime(const WebVTTCue* self, std::size_t offset) {
     std::uint8_t bytes[sizeof(NKWebKit::MediaAbi::MediaTime)]{};
     if (!ReadBytes(bytes, reinterpret_cast<const std::uint8_t*>(self) + offset, sizeof(bytes)))
@@ -256,13 +261,13 @@ String APS5_VABI _ZNK7WebCore12ISOWebVTTCue12toJSONStringEv(const WebVTTCue* sel
     AppendKey(builder, "text");
     AppendQuotedMember(builder, CopyGuestString(self, offsetof(WebVTTCue, cueText), builder, false));
     AppendKey(builder, "sourceId");
-    AppendQuotedMember(builder, _ZN3WTF28encodeWithURLEscapeSequencesERKNS_6StringE(CopyGuestString(self, offsetof(WebVTTCue, sourceID), builder, true)));
+    AppendQuotedMember(builder, EncodeGuestString(self, offsetof(WebVTTCue, sourceID), builder));
     AppendKey(builder, "id");
-    AppendQuotedMember(builder, _ZN3WTF28encodeWithURLEscapeSequencesERKNS_6StringE(CopyGuestString(self, offsetof(WebVTTCue, identifier), builder, true)));
+    AppendQuotedMember(builder, EncodeGuestString(self, offsetof(WebVTTCue, identifier), builder));
     AppendKey(builder, "originalStartTime");
-    AppendQuotedMember(builder, _ZN3WTF28encodeWithURLEscapeSequencesERKNS_6StringE(CopyGuestString(self, offsetof(WebVTTCue, originalStartTime), builder, true)));
+    AppendQuotedMember(builder, EncodeGuestString(self, offsetof(WebVTTCue, originalStartTime), builder));
     AppendKey(builder, "settings");
-    AppendQuotedMember(builder, _ZN3WTF28encodeWithURLEscapeSequencesERKNS_6StringE(CopyGuestString(self, offsetof(WebVTTCue, settings), builder, true)));
+    AppendQuotedMember(builder, EncodeGuestString(self, offsetof(WebVTTCue, settings), builder));
     AppendMember(builder, "presentationTime", ReadTime(self, offsetof(WebVTTCue, presentationTime)));
     AppendMember(builder, "duration", ReadTime(self, offsetof(WebVTTCue, duration)));
     AppendCharacter(builder, '}');
