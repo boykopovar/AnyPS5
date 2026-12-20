@@ -170,13 +170,16 @@ int Ngs2CheckCustomRack(std::uint32_t rackId, const Ngs2CustomRackOption& option
         if (result != SCE_NGS2_OK) return result;
     }
     if (option.num_buffers != 1) {
-        if (rackId != SCE_NGS2_RACK_ID_CUSTOM_SUBMIXER) throw std::runtime_error("NGS2: multiple custom buffers outside a custom submixer are not implemented");
+        const bool nativeSampler = !PS4_LIBRARY && rackId == SCE_NGS2_RACK_ID_CUSTOM_SAMPLER;
+        if (rackId != SCE_NGS2_RACK_ID_CUSTOM_SUBMIXER && !nativeSampler) {
+            throw std::runtime_error("NGS2: multiple custom buffers on this rack are not implemented");
+        }
         for (std::uint32_t m = 0; m < option.num_modules; m++) {
             const auto moduleId = option.module[m].module_id;
             if (moduleId != SCE_NGS2_CUSTOM_MODULE_ID_GAIN && moduleId != SCE_NGS2_CUSTOM_MODULE_ID_USER_FX && moduleId != SCE_NGS2_CUSTOM_MODULE_ID_REVERB &&
                 moduleId != SCE_NGS2_CUSTOM_MODULE_ID_CHANNEL_MIXER && moduleId != SCE_NGS2_CUSTOM_MODULE_ID_FILTER &&
                 (moduleId != SCE_NGS2_CUSTOM_MODULE_ID_CONVOLUTION || option.module[m].extra_buffer_id != 0)) {
-                throw std::runtime_error("NGS2: custom module id " + Ngs2Hex(moduleId) + " in a submixer with multiple custom buffers is not implemented");
+                throw std::runtime_error("NGS2: custom module id " + Ngs2Hex(moduleId) + " with multiple custom buffers is not implemented");
             }
         }
     }
@@ -491,8 +494,9 @@ static void SetCustomFilter(Ngs2Voice& voice, const Ngs2SamplerVoiceFilterParam&
 static void ProcessFilter(Ngs2Voice& voice, std::size_t module, std::uint32_t grain, std::uint32_t sampleRate) {
     const auto& info = voice.rack->customModules[module];
     CopyCustomBuffer(voice, info.source_buffer_id, info.dest_buffer_id);
-    auto& filter = voice.customFilter[module];
-    if (!filter.enabled) return;
+    auto& filters = voice.IsMultiBufferSampler() ? voice.filters : voice.customFilter;
+    if (module >= filters.size() || !filters[module].enabled) return;
+    auto& filter = filters[module];
     if (filter.pending) {
         Ngs2ConfigureFilter(filter, filter.parameter, static_cast<float>(sampleRate));
         filter.pending = false;
@@ -849,7 +853,7 @@ void Ngs2ApplyCustomParam(Ngs2Voice& voice, const Ngs2VoiceParamHeader& param) {
         if (modules[index] != SCE_NGS2_CUSTOM_MODULE_ID_FILTER) throw std::runtime_error("NGS2: a custom filter param naming a module other than a filter is not implemented");
         if (param.size < sizeof(Ngs2CustomVoiceFilterParam)) throw Ngs2ReturnCode{SCE_NGS2_ERROR_INVALID_VOICE_CONTROL_SIZE};
         const auto& custom = reinterpret_cast<const Ngs2CustomVoiceFilterParam&>(param);
-        if (custom.type >= 1 && custom.type <= 11 && rackId == SCE_NGS2_RACK_ID_CUSTOM_SAMPLER &&
+        if (custom.type >= 1 && custom.type <= 11 && rackId == SCE_NGS2_RACK_ID_CUSTOM_SAMPLER && voice.customBuffers.empty() &&
             std::any_of(modules.begin(), modules.begin() + index, [](std::uint32_t id) { return id != SCE_NGS2_CUSTOM_MODULE_ID_FILTER; })) {
             throw std::runtime_error("NGS2: a custom filter module after another module is not implemented");
         }
@@ -975,7 +979,7 @@ void Ngs2ProcessUserFx(Ngs2Voice& voice, std::uint32_t grain, std::uint32_t samp
             continue;
         }
         if (voice.rack->customModuleIds[m] == SCE_NGS2_CUSTOM_MODULE_ID_FILTER &&
-            (voice.rack->rackId == SCE_NGS2_RACK_ID_CUSTOM_SUBMIXER || (PS4_LIBRARY && voice.customFilter[m].enabled))) {
+            (voice.rack->rackId == SCE_NGS2_RACK_ID_CUSTOM_SUBMIXER || voice.IsMultiBufferSampler() || (PS4_LIBRARY && voice.customFilter[m].enabled))) {
             ProcessFilter(voice, m, grain, sampleRate);
             continue;
         }

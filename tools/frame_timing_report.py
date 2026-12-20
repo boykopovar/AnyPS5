@@ -18,8 +18,11 @@ def summarize(lines, start=0.0, end=None):
     first = None
     frames = 0
     stages = {}
-    for line in lines:
+    for line_number, line in enumerate(lines, 1):
         if not line.startswith('[FrameTiming]'):
+            continue
+        if not line.endswith('\n'):
+            print(f'warning: line {line_number}: skipped unterminated frame timing record', file=sys.stderr)
             continue
         flip = FLIP.search(line)
         if flip is None:
@@ -31,7 +34,10 @@ def summarize(lines, start=0.0, end=None):
         if offset < start or (end is not None and offset > end):
             continue
         frames += 1
-        for name, count, total, maximum, size in METRIC.findall(line):
+        metrics = METRIC.findall(line)
+        if len(metrics) != line.count('=('):
+            raise ValueError(f'line {line_number}: malformed frame timing metric')
+        for name, count, total, maximum, size in metrics:
             stage = stages.setdefault(name, {'count': 0, 'total_ms': 0.0, 'max_ms': 0.0, 'bytes': 0})
             stage['count'] += int(count)
             stage['total_ms'] += float(total)
