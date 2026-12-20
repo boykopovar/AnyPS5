@@ -115,11 +115,10 @@ String CopyGuestString(const WebVTTCue* self, std::size_t offset, const StringBu
     void* characters = nullptr;
     StringImpl* snapshot = NKWebKit::WtfAbi::TryCreateUninitialized(header.length, is8Bit, characters);
     if (!snapshot) throw std::bad_alloc();
-    if (!ReadBytes(characters, header.data, bytes)) {
-        NKWebKit::WtfAbi::Release(snapshot);
+    String value(snapshot);
+    if (!ReadBytes(characters, header.data, bytes))
         throw std::invalid_argument("WebCore::ISOWebVTTCue::toJSONString: unreadable string characters");
-    }
-    return String(snapshot);
+    return value;
 }
 
 NKWebKit::MediaAbi::MediaTime ReadTime(const WebVTTCue* self, std::size_t offset) {
@@ -183,13 +182,13 @@ String APS5_VABI _ZNK7WebCore12ISOWebVTTCue12toJSONStringEv(const WebVTTCue* sel
     AppendKey(builder, "text");
     AppendQuotedMember(builder, CopyGuestString(self, offsetof(WebVTTCue, cueText), builder, 6));
     AppendKey(builder, "sourceId");
-    AppendQuotedMember(builder, _ZN3WTF28encodeWithURLEscapeSequencesERKNS_6StringE(CopyGuestString(self, offsetof(WebVTTCue, sourceID), builder, 9)));
+    AppendQuotedMember(builder, _ZN3WTF28encodeWithURLEscapeSequencesERKNS_6StringE(CopyGuestString(self, offsetof(WebVTTCue, sourceID), builder, 54)));
     AppendKey(builder, "id");
-    AppendQuotedMember(builder, _ZN3WTF28encodeWithURLEscapeSequencesERKNS_6StringE(CopyGuestString(self, offsetof(WebVTTCue, identifier), builder, 9)));
+    AppendQuotedMember(builder, _ZN3WTF28encodeWithURLEscapeSequencesERKNS_6StringE(CopyGuestString(self, offsetof(WebVTTCue, identifier), builder, 54)));
     AppendKey(builder, "originalStartTime");
-    AppendQuotedMember(builder, _ZN3WTF28encodeWithURLEscapeSequencesERKNS_6StringE(CopyGuestString(self, offsetof(WebVTTCue, originalStartTime), builder, 9)));
+    AppendQuotedMember(builder, _ZN3WTF28encodeWithURLEscapeSequencesERKNS_6StringE(CopyGuestString(self, offsetof(WebVTTCue, originalStartTime), builder, 54)));
     AppendKey(builder, "settings");
-    AppendQuotedMember(builder, _ZN3WTF28encodeWithURLEscapeSequencesERKNS_6StringE(CopyGuestString(self, offsetof(WebVTTCue, settings), builder, 9)));
+    AppendQuotedMember(builder, _ZN3WTF28encodeWithURLEscapeSequencesERKNS_6StringE(CopyGuestString(self, offsetof(WebVTTCue, settings), builder, 54)));
     AppendMember(builder, "presentationTime", ReadTime(self, offsetof(WebVTTCue, presentationTime)));
     AppendMember(builder, "duration", ReadTime(self, offsetof(WebVTTCue, duration)));
     AppendCharacter(builder, '}');
