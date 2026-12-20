@@ -1,12 +1,11 @@
 #include "prx/libSceNet/include/Net.hpp"
+#include "prx/libSceNet/src/ResolverTestHooks.hpp"
 #include <array>
-#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <source_location>
-#include <thread>
 
 static void Require(bool condition, std::source_location location = std::source_location::current()) {
     if (!condition) {
@@ -51,15 +50,21 @@ int main() {
     int client = sceNetResolverConnect(conn, "127.0.0.1", port, &opt);
     Require(client >= 0);
     Require(sceNetSocketClose(client) == 0);
-    Require(sceNetSocketClose(listener) == 0);
+    int accepted = sceNetAccept(listener, nullptr, nullptr);
+    Require(accepted >= 0);
+    Require(sceNetSocketClose(accepted) == 0);
 
-    std::thread aborter([conn]() {
-        std::this_thread::sleep_for(std::chrono::milliseconds(20));
-        sceNetResolverConnectAbort(conn, 0);
+    static NetResolverConnection* abortConnection = conn;
+    static bool aborted = false;
+    GuestSceNetTest::SetConnectStartForTests_nid_no_patch([](int) {
+        Require(sceNetResolverConnectAbort(abortConnection, 0) == 0);
+        aborted = true;
     });
-    int abortedRc = sceNetResolverConnect(conn, "192.0.2.1", 80, &opt);
-    aborter.join();
-    Require(abortedRc < 0);
+    int abortedRc = sceNetResolverConnect(conn, "127.0.0.1", port, &opt);
+    GuestSceNetTest::SetConnectStartForTests_nid_no_patch(nullptr);
+    Failed(abortedRc, 4);
+    Require(aborted);
+    Require(sceNetSocketClose(listener) == 0);
 
     Require(sceNetResolverConnectDestroy(conn) == 0);
     Failed(sceNetResolverConnectDestroy(conn), 9);

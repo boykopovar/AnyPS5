@@ -400,6 +400,13 @@ public:
         return blank;
     }
 
+    std::uint64_t Replacements() const noexcept { return mutex.Replacements(); }
+
+    bool ReplacedSince(std::uint64_t replacements) {
+        std::lock_guard lock(mutex);
+        return mutex.Replacements() != replacements;
+    }
+
     bool BeginHostWrite(std::uintptr_t address, std::size_t bytes, bool store = true) {
         std::lock_guard lock(mutex);
         const auto first = views.lower_bound(address & ~(pageBytes - 1));
@@ -951,13 +958,21 @@ private:
             return pthread ? fallback.try_lock() : TryAcquireSRWLockExclusive(&native) != 0;
         }
         void unlock() {
+            if (replaced) {
+                replaced = false;
+                replacements.fetch_add(1, std::memory_order_release);
+            }
             if (pthread) fallback.unlock();
             else ReleaseSRWLockExclusive(&native);
         }
+        void Replace() noexcept { replaced = true; }
+        std::uint64_t Replacements() const noexcept { return replacements.load(std::memory_order_acquire); }
 
     private:
         SRWLOCK native = SRWLOCK_INIT;
         std::mutex fallback;
+        std::atomic<std::uint64_t> replacements{0};
+        bool replaced = false;
         bool pthread;
     };
 
@@ -1551,6 +1566,7 @@ private:
     }
 
     void demote(std::uintptr_t address, bool alias = false) {
+        mutex.Replace();
         const auto run = std::prev(residentRuns.upper_bound(address));
         const auto start = run->first;
         const auto stop = run->second.end;
@@ -1808,6 +1824,7 @@ private:
     }
 
     void reset(std::uintptr_t address, std::size_t bytes) {
+        mutex.Replace();
         disown(address, address + bytes);
         forgetOwnedPending(address, address + bytes);
         forgetZero(address, address + bytes);
