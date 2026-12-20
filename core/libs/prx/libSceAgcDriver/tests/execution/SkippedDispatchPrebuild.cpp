@@ -3,6 +3,7 @@
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/PipelineJournal.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Submit/include/Acb.hpp"
 #include "SceShaders.hpp"
 #include <array>
@@ -53,7 +54,7 @@ constexpr std::uint32_t CountedThreads = 24;
 constexpr std::chrono::milliseconds Settle{5000};
 std::uint32_t Serial = 0;
 
-enum Slot : std::size_t { Main = FloodPrograms, Held, HeldSrt, Stale, Unchanged, UnchangedQueued, Failing, AdmissionSlot, IdentitySlot, SecondProgram, Flooded, Close0, Close1, Close2, Close3, Registered };
+enum Slot : std::size_t { Main = FloodPrograms, Held, HeldSrt, Stale, Unchanged, UnchangedQueued, Failing, AdmissionSlot, IdentitySlot, SecondProgram, Flooded, Close0, Close1, Close2, Close3, Registered, GpuPath };
 
 std::uint32_t Low(const volatile void* pointer) {
     return static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(pointer));
@@ -271,6 +272,59 @@ int RegisteredWithCachedPlan() {
     return 0;
 }
 
+int PrebuildOnGpuPath(bool off) {
+    WarmUp();
+    const auto* code = CounterProgram(GpuPath);
+    const auto before = AgcDriver::VulkanDevice::ComputePipelineCounts();
+    const auto beforePrebuilds = Prebuilds();
+    RunIndirect(code, Empty, "an empty indirect dispatch on the GPU argument path");
+    AwaitPrebuilds("the skip on the GPU argument path");
+    const auto skipped = AgcDriver::VulkanDevice::ComputePipelineCounts();
+    const auto counts = Prebuilds();
+    if (off) {
+        Require(skipped.created == before.created && counts.submitted == beforePrebuilds.submitted, "APS5_NO_SKIPPED_DISPATCH_PREBUILD=1 still prebuilt on the GPU argument path: " + Describe(counts));
+    } else {
+        Require(counts.submitted == beforePrebuilds.submitted + 1 && counts.prebuilt == beforePrebuilds.prebuilt + 1 && counts.failed == beforePrebuilds.failed, "the empty dispatch on the GPU argument path was not prebuilt exactly once: " + Describe(counts));
+        Require(counts.preparations == beforePrebuilds.preparations && counts.waitPointsOnSkip == beforePrebuilds.waitPointsOnSkip, "the GPU argument path prebuild ran a speculative preparation: " + Describe(counts));
+        Require(skipped.created == before.created + 1 && skipped.ahead == before.ahead + 1, "the skipped empty dispatch on the GPU argument path created " + std::to_string(skipped.created - before.created) + " compute pipelines, " + std::to_string(skipped.ahead - before.ahead) + " ahead, expected 1 ahead");
+    }
+    RunIndirect(code, Counted, "the counted indirect dispatch on the GPU argument path");
+    const auto counted = AgcDriver::VulkanDevice::ComputePipelineCounts();
+    Require(counted.created == skipped.created + (off ? 1u : 0u), "the counted dispatch on the GPU argument path created " + std::to_string(counted.created - skipped.created) + " compute pipelines, expected " + (off ? "1" : "0"));
+    std::cout << "skipped dispatch prebuild test passed (GPU argument path, prebuild " << (off ? "off" : "on") << "): " << Describe(Prebuilds()) << '\n';
+    return 0;
+}
+
+int QueuedLabelRefusal() {
+    using AgcDriver::Graphics::Recorder;
+    using AgcDriver::GuestMemory::WaitRefusal;
+    static std::uint32_t recorded = 0;
+    Recorder::SetQueuedLabelRecorder([] { ++recorded; });
+    struct Reset {
+        ~Reset() {
+            Recorder::ForgetQueuedLabels();
+            Recorder::SetQueuedLabelRecorder(nullptr);
+        }
+    } reset;
+    const auto address = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(Counter.data()));
+    const std::array<std::byte, 4> value{std::byte{1}, std::byte{0}, std::byte{0}, std::byte{0}};
+    Recorder::NoteQueuedLabel(address, value, 1, AgcDriver::GuestMemory::GpuLockThreadTag());
+    {
+        const AgcDriver::GuestMemory::RefuseWaits refuse;
+        auto reason = WaitRefusal::None;
+        try {
+            static_cast<void>(Recorder::RecordQueuedLabelsOver(address, sizeof(std::uint32_t)));
+        } catch (const AgcDriver::GuestMemory::WouldWait& error) {
+            reason = error.Reason();
+        }
+        Require(reason == WaitRefusal::PendingWrite && refuse.Refused() == WaitRefusal::PendingWrite, "a speculative read over a queued label was not refused as a pending write");
+        Require(recorded == 0, "a speculative read recorded the queued label group, which leaves a batch to submit");
+    }
+    Require(Recorder::RecordQueuedLabelsOver(address, sizeof(std::uint32_t)) && recorded == 1, "an ordinary read over a queued label did not record its group");
+    std::cout << "skipped dispatch prebuild test passed (queued label refusal)\n";
+    return 0;
+}
+
 int BeforeDevice() {
     Arguments = {Empty[0], Empty[1], Empty[2], 0u};
     Counter = {};
@@ -323,6 +377,7 @@ int JournalReplay() {
 int main(int argc, char** argv) {
     try {
         const auto mode = argc > 1 ? std::string_view(argv[1]) : std::string_view{};
+        if (mode == "--queued-label-refusal") return QueuedLabelRefusal();
         {
             const auto device = OpenVulkanTestDevice();
             if (!device) return VulkanTestSkipped;
@@ -334,6 +389,7 @@ int main(int argc, char** argv) {
         else if (mode == "--registered") status = RegisteredWithCachedPlan();
         else if (mode == "--journal-record") status = JournalRecord();
         else if (mode == "--journal-replay") status = JournalReplay();
+        else if (mode == "--gpu-path" || mode == "--gpu-path-off") status = PrebuildOnGpuPath(mode == "--gpu-path-off");
         AgcDriverShutdown_nid_postfix();
         return status;
     } catch (const std::exception& error) {

@@ -75,6 +75,10 @@ enum class ComputeBuildOrigin { AtUse, Ahead, JournalReplay };
 SpirvShape DescribeSpirvShape(std::span<const std::uint32_t> words);
 std::string ComputePipelineBuildDetails(std::uint64_t program, ComputeBuildOrigin origin, const SpirvShape& shape);
 
+struct ComputePrebuildOptions {
+    bool settleAhead = true;
+};
+
 class VulkanUnavailable final : public std::runtime_error {
 public:
     using std::runtime_error::runtime_error;
@@ -114,7 +118,7 @@ public:
     ColdIndirectResult CheckColdIndirectArguments(std::uint64_t arguments, std::array<std::uint32_t, 3>& counts);
     bool ComputePipelineReady(const ShaderRecompiler::RecompileResult& shader) const;
     enum class ComputePrebuildOutcome { Built, Present, Failed, Pending };
-    ComputePrebuildOutcome PrebuildComputePipeline(const ShaderRecompiler::RecompileResult& shader, std::uint64_t programAddress = 0, bool settleAhead = true);
+    ComputePrebuildOutcome PrebuildComputePipeline(const ShaderRecompiler::RecompileResult& shader, std::uint64_t programAddress = 0, ComputePrebuildOptions options = {});
     enum class PipelineAhead { Built, Building, Start, Unavailable };
     PipelineAhead ComputePipelineAhead(const ShaderRecompiler::RecompileResult& shader);
     void AbandonComputePipelineAhead(const ShaderRecompiler::RecompileResult& shader);
@@ -137,6 +141,7 @@ public:
     void PrimeBindlessDraw(std::span<const std::shared_ptr<const ShaderRecompiler::RecompileResult>> programs) const;
     std::string DriverInfo() const;
     VkDriverId DriverId() const;
+    std::uint64_t PipelineJournalFingerprint() const;
     bool SupportsImageFormat(VkFormat format, VkImageUsageFlags usage) const;
     bool SupportsVertexBufferFormat(VkFormat format) const;
     bool BdaAtomicsUsable() const;
@@ -206,6 +211,7 @@ public:
     bool RecordedWritesSettled(std::uint64_t address, std::size_t bytes) const;
     bool StoresPendingOver(std::uint64_t address, std::size_t bytes) const;
     void SyncRecordedWrites(std::uint64_t address, std::size_t bytes);
+    bool CpuReadSettled(std::uint64_t address, std::size_t bytes) const;
     // Fills [address, address + bytes) of host-imported guest memory with a repeating 16-byte pattern,
     // recorded behind the open batch; false when the range is not imported (the caller stores it).
     // Recorded GPU stores over the range are ordered before the fill by its barrier; finished

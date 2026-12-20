@@ -1051,6 +1051,11 @@ class IdentityTests(unittest.TestCase):
             with self.assertRaisesRegex(gate.GateError, "full lowercase"):
                 gate.identity(root, "abc123")
 
+    def test_identity_refuses_an_uppercase_non_hex_or_short_commit(self):
+        for expected in ("A" * 40, "g" * 40, "0" * 39):
+            with self.subTest(expected=expected), self.assertRaisesRegex(gate.GateError, "full lowercase"):
+                gate.identity(Path("."), expected)
+
     def test_identity_refuses_a_head_that_differs(self):
         with tempfile.TemporaryDirectory() as directory:
             root, _ = self.make_repo(directory)

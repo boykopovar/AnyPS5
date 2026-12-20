@@ -18,6 +18,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <unordered_map>
 
@@ -77,14 +78,16 @@ void RunHook(Stage stage) {
 
 class Ticket {
 public:
-    Ticket(std::uint64_t gate, std::uint64_t bytes, bool job) : gate(gate), bytes(bytes), job(job) {}
+    Ticket(std::optional<std::uint64_t> gate, std::uint64_t bytes, bool job) : gate(gate), bytes(bytes), job(job) {}
     ~Ticket() {
         auto& state = Prebuilds();
         if (job && !finished) state.abandoned.Add();
         std::lock_guard lock(state.mutex);
         --state.items;
         state.bytes -= bytes;
-        if (const auto found = state.identities.find(gate); found != state.identities.end()) {
+        if (!gate) {
+            --state.active;
+        } else if (const auto found = state.identities.find(*gate); found != state.identities.end()) {
             auto& identity = found->second;
             if (--identity.tickets == 0 && !identity.capturing) --state.active;
         }
@@ -96,17 +99,18 @@ public:
         finished = true;
         auto& state = Prebuilds();
         std::lock_guard lock(state.mutex);
-        if (const auto found = state.identities.find(gate); found != state.identities.end() && settled) found->second.settled = true;
+        if (!gate) return;
+        if (const auto found = state.identities.find(*gate); found != state.identities.end() && settled) found->second.settled = true;
     }
 
 private:
-    std::uint64_t gate;
+    std::optional<std::uint64_t> gate;
     std::uint64_t bytes;
     bool job;
     bool finished = false;
 };
 
-std::shared_ptr<Ticket> Admit(std::uint64_t gate, std::uint64_t bytes, bool job) {
+std::shared_ptr<Ticket> Admit(std::optional<std::uint64_t> gate, std::uint64_t bytes, bool job) {
     auto& state = Prebuilds();
     std::unique_lock lock(state.mutex, std::try_to_lock);
     if (!lock.owns_lock() || state.closed.load(std::memory_order_acquire) || state.items >= ItemLimit || bytes > ByteLimit - state.bytes) return nullptr;
@@ -115,7 +119,8 @@ std::shared_ptr<Ticket> Admit(std::uint64_t gate, std::uint64_t bytes, bool job)
     state.bytes += bytes;
     state.peakItems = std::max(state.peakItems, state.items);
     state.peakBytes = std::max(state.peakBytes, state.bytes);
-    if (const auto found = state.identities.find(gate); found != state.identities.end()) ++found->second.tickets;
+    if (!gate) ++state.active;
+    else if (const auto found = state.identities.find(*gate); found != state.identities.end()) ++found->second.tickets;
     return ticket;
 }
 
@@ -193,6 +198,16 @@ void EndAttempt(std::uint64_t gate, bool settled) {
     }
 }
 
+void CountOutcome(VulkanDevice::ComputePrebuildOutcome outcome) {
+    auto& state = Prebuilds();
+    switch (outcome) {
+        case VulkanDevice::ComputePrebuildOutcome::Built: state.prebuilt.Add(); break;
+        case VulkanDevice::ComputePrebuildOutcome::Present: state.present.Add(); break;
+        case VulkanDevice::ComputePrebuildOutcome::Failed: state.failed.Add(); break;
+        case VulkanDevice::ComputePrebuildOutcome::Pending: break;
+    }
+}
+
 void RunPrebuild(const std::shared_ptr<Ticket>& ticket, const std::shared_ptr<VulkanDevice>& localDevice, const ShaderRecompiler::PreparedShaderInvocation& rebound, const std::shared_ptr<const ShaderRecompiler::ResourceCapture>& capture, std::uint64_t address) {
     auto& state = Prebuilds();
     auto outcome = VulkanDevice::ComputePrebuildOutcome::Failed;
@@ -203,16 +218,11 @@ void RunPrebuild(const std::shared_ptr<Ticket>& ticket, const std::shared_ptr<Vu
         if (const auto limit = MaxComputeSpirvWords(); limit != 0 && result->spirv.size() > limit) throw std::runtime_error("above APS5_MAX_COMPUTE_SPIRV_WORDS");
         RunHook(JobMaterialized);
         if (state.closed.load(std::memory_order_acquire)) return;
-        outcome = localDevice->PrebuildComputePipeline(*result, address, false);
+        outcome = localDevice->PrebuildComputePipeline(*result, address, {.settleAhead = false});
     } catch (...) {
         outcome = VulkanDevice::ComputePrebuildOutcome::Failed;
     }
-    switch (outcome) {
-        case VulkanDevice::ComputePrebuildOutcome::Built: state.prebuilt.Add(); break;
-        case VulkanDevice::ComputePrebuildOutcome::Present: state.present.Add(); break;
-        case VulkanDevice::ComputePrebuildOutcome::Failed: state.failed.Add(); break;
-        case VulkanDevice::ComputePrebuildOutcome::Pending: break;
-    }
+    CountOutcome(outcome);
     ticket->Settle(outcome != VulkanDevice::ComputePrebuildOutcome::Pending);
 }
 
@@ -383,6 +393,52 @@ void Driver::prebuildSkippedDispatch(const QueueState& queue, std::uint32_t init
         }
     }
     EndAttempt(gate, settled);
+}
+
+void Driver::prebuildSkippedPipeline(const std::shared_ptr<VulkanDevice>& localDevice, const std::shared_ptr<const ShaderRecompiler::RecompileResult>& result, std::uint64_t address) {
+    if (!SkippedDispatchPrebuildEnabled()) return;
+    auto& state = Prebuilds();
+    if (state.closed.load(std::memory_order_acquire)) {
+        state.closedSkips.Add();
+        return;
+    }
+    if (const auto limit = MaxComputeSpirvWords(); limit != 0 && result->spirv.size() > limit) {
+        state.noPipeline.Add();
+        return;
+    }
+    auto ticket = Admit(std::nullopt, result->spirv.size() * sizeof(std::uint32_t), true);
+    if (ticket == nullptr) {
+        state.overBudget.Add();
+        return;
+    }
+    const auto ahead = localDevice->ComputePipelineAhead(*result);
+    if (ahead != VulkanDevice::PipelineAhead::Start) {
+        if (ahead == VulkanDevice::PipelineAhead::Built) state.present.Add();
+        else if (ahead == VulkanDevice::PipelineAhead::Unavailable) state.noPipeline.Add();
+        ticket->Settle(true);
+        return;
+    }
+    try {
+        SubmitComputePrebuild([ticket, localDevice, result, address] {
+            if (Prebuilds().closed.load(std::memory_order_acquire)) {
+                localDevice->AbandonComputePipelineAhead(*result);
+                return;
+            }
+            auto outcome = VulkanDevice::ComputePrebuildOutcome::Failed;
+            try {
+                outcome = localDevice->PrebuildComputePipeline(*result, address);
+            } catch (...) {
+                outcome = VulkanDevice::ComputePrebuildOutcome::Failed;
+            }
+            CountOutcome(outcome);
+            ticket->Settle(true);
+        });
+    } catch (const std::exception&) {
+        localDevice->AbandonComputePipelineAhead(*result);
+        state.failed.Add();
+        return;
+    }
+    state.submitted.Add();
 }
 
 void Driver::CloseSkippedPrebuilds() {
