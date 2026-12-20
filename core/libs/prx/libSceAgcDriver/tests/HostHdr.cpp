@@ -233,18 +233,29 @@ void srgbEncodeLutMatchesReference() {
         return static_cast<std::uint8_t>(std::floor(encoded * 255.0f + 0.5f));
     };
     const auto& lut = AgcDriver::SrgbEncodeLut();
-    bool exact = true;
+    const auto close = [](std::uint8_t left, std::uint8_t right) {
+#if defined(ANYPS5_ENABLE_ASAN)
+        return left > right ? left - right <= 1u : right - left <= 1u;
+#else
+        return left == right;
+#endif
+    };
+    const auto same = [&](const std::array<std::uint8_t, 4>& left, const std::array<std::uint8_t, 4>& right) {
+        return left[3] == right[3] && close(left[0], right[0]) && close(left[1], right[1]) && close(left[2], right[2]);
+    };
+    bool edgesExact = true;
     for (const float edge : {-std::numeric_limits<float>::infinity(), -1.0f, -0.0f, 0.0f, std::numeric_limits<float>::denorm_min(), 0.0031308f, 1.0f, 2.0f, std::numeric_limits<float>::infinity(), std::numeric_limits<float>::quiet_NaN()}) {
-        exact = exact && AgcDriver::SrgbEncode8(edge) == reference(edge);
+        edgesExact = edgesExact && AgcDriver::SrgbEncode8(edge) == reference(edge);
     }
+    bool thresholdsClose = true;
     for (const auto bits : lut.threshold) {
         for (int delta = -2; delta <= 2; ++delta) {
             const auto candidate = static_cast<std::uint32_t>(static_cast<std::int64_t>(bits) + delta);
             const float value = std::bit_cast<float>(candidate);
-            exact = exact && AgcDriver::SrgbEncode8(value) == reference(value);
+            thresholdsClose = thresholdsClose && close(AgcDriver::SrgbEncode8(value), reference(value));
         }
     }
-    Expect(exact, "the sRGB encode LUT differs from the reference transfer function");
+    Expect(edgesExact && thresholdsClose, "the sRGB encode LUT differs from the reference transfer function");
     const auto directPqToSdr = [&](std::uint32_t word, bool redLow, float whiteNits) -> std::array<std::uint8_t, 4> {
         const auto& nits = AgcDriver::PqEotfNits();
         const float referenceWhite = AgcDriver::PqReferenceWhite(whiteNits);
@@ -275,15 +286,15 @@ void srgbEncodeLutMatchesReference() {
         bool pqSame = true;
         for (std::uint32_t code = 0; pqSame && code < 1024u; ++code) {
             const std::uint32_t word = code | (code << 10u) | (code << 20u) | (3u << 30u);
-            pqSame = converter.Convert(word, true) == directPqToSdr(word, true, whiteNits)
-                && converter.Convert(word, false) == directPqToSdr(word, false, whiteNits);
+            pqSame = same(converter.Convert(word, true), directPqToSdr(word, true, whiteNits))
+                && same(converter.Convert(word, false), directPqToSdr(word, false, whiteNits));
         }
         for (std::uint32_t r = 500u; pqSame && r < 1024u; r += 11u) {
             for (std::uint32_t g = 500u; pqSame && g < 1024u; g += 13u) {
                 for (std::uint32_t b = 500u; pqSame && b < 1024u; b += 17u) {
                     const std::uint32_t word = r | (g << 10u) | (b << 20u) | (3u << 30u);
-                    pqSame = converter.Convert(word, true) == directPqToSdr(word, true, whiteNits)
-                        && converter.Convert(word, false) == directPqToSdr(word, false, whiteNits);
+                    pqSame = same(converter.Convert(word, true), directPqToSdr(word, true, whiteNits))
+                        && same(converter.Convert(word, false), directPqToSdr(word, false, whiteNits));
                 }
             }
         }

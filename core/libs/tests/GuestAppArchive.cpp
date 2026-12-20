@@ -108,18 +108,35 @@ void Present(const std::filesystem::path& root) {
     Require(fopen_nid_postfix("/app0/Data/New.txt", "r+") == nullptr && errno == 2, "fopen for update of a missing file in an archived directory did not report ENOENT");
     errno = 0;
     Require(fopen_nid_postfix("/app0/Readme.TXT/New.txt", "w") == nullptr && errno == 20, "fopen creating a file under an archived file did not report ENOTDIR");
-    bool refused = false;
-    try { (void)fopen_nid_postfix("/app0/Data", "r"); } catch (const std::runtime_error& error) { refused = std::strstr(error.what(), "not implemented") != nullptr; }
-    Require(refused, "fopen of an archived directory did not throw");
     Require(access_nid_postfix("/app0/Data/Big.bin", 0) == 0 && access_nid_postfix("/app0/Data/Big.bin", 4) == 0, "access did not find an archived file");
     Require(access_nid_postfix("/app0/Data", 5) == 0, "access did not search an archived directory");
     errno = 0;
     Require(access_nid_postfix("/app0/Data/Big.bin", 1) == -1 && errno == 13, "access granted execution of an archived file");
-    refused = false;
-    try { (void)access_nid_postfix("/app0/Data/Big.bin", 2); } catch (const std::runtime_error& error) { refused = std::strstr(error.what(), "not implemented") != nullptr; }
-    Require(refused, "access for writing to an archived file did not throw");
+    for (const int mode : {2, 3, 6, 7}) {
+        errno = 0;
+        Require(access_nid_postfix("/app0/Data/Big.bin", mode) == -1 && errno == 30, "access for writing to an archived file did not report EROFS");
+        errno = 0;
+        Require(access_nid_postfix("/app0/Data", mode) == -1 && errno == 30, "access for writing to an archived directory did not report EROFS");
+    }
     errno = 0;
     Require(access_nid_postfix("/app0/Data/Missing.bin", 0) == -1 && errno == 2, "access found a path missing everywhere");
+    Require(access_nid_postfix("/app0/Data/", 5) == 0, "access refused a trailing slash on an archived directory");
+    for (const auto* path : {"/app0/Data/Big.bin/", "/app0/data/BIG.BIN/child", "/app0/Data/Big.bin/a/b",
+                             "/app0/Data/Big.bin/.", "/app0/Data/Big.bin/../Sub"}) {
+        for (const int mode : {0, 1, 2, 4}) {
+            errno = 0;
+            const int result = access_nid_postfix(path, mode);
+            const int error = errno;
+            if (result != -1 || error != 20) std::cerr << "access(" << path << ", " << mode << ") returned " << result << ", errno " << error << '\n';
+            Require(result == -1 && error == 20, "access did not report ENOTDIR for an archived file used as a directory");
+        }
+    }
+    std::filesystem::create_directory(root / "app0" / "Readme.TXT");
+    { std::ofstream child(root / "app0" / "Readme.TXT" / "child"); child << "loose"; }
+    Require(access_nid_postfix("/app0/Readme.TXT/child", 0) == 0, "access ignored a loose directory shadowing an archived file");
+    errno = 0;
+    Require(access_nid_postfix("/app0/Readme.TXT/missing", 0) == -1 && errno == 2, "access treated a shadowed archive entry as a file prefix");
+    Require(access_nid_postfix("/app0/Readme.TXT/../Data/Sub/.", 0) == 0, "access refused dot components through a loose and an archived directory");
 
     bool rejected = false;
     std::vector<char> buffer(BigSize + 64, 0);
