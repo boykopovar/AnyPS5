@@ -146,10 +146,13 @@ int main() {
     RequireInvalidArgument([&] { WKBundleFrameGetDocumentBackgroundColor(dummy.Get(), &r, &g, &b, &a); });
 
     unsigned char* page = MapReadOnlyPage();
+    r = -1.0;
+    g = -2.0;
+    b = -3.0;
     RequireInvalidArgument([&] {
         WKBundleFrameGetDocumentBackgroundColor(frameRef, &r, &g, &b, reinterpret_cast<double*>(page));
     });
-    Require(r == 0.1 && g == 0.2 && b == 0.3);
+    Require(r == -1.0 && g == -2.0 && b == -3.0);
     UnmapPage(page);
 
     return 0;
