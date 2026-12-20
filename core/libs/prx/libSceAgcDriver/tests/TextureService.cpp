@@ -1102,6 +1102,7 @@ void crowdedTests(const Device& device) {
         message = error.what();
     }
     Require(message.find("has no bucket for a key (" + std::to_string(Table::ProbeSteps) + " entries in 64 buckets, under the load limit)") != std::string::npos, "a key refused for its full probe window was not reported as such: " + message);
+    Require(message.find(": the " + std::to_string(Table::ProbeSteps) + " buckets from its home bucket hold keys that cannot move out of their own probe windows") != std::string::npos, "a key refused for its full probe window did not name the window and its length: " + message);
     Require(message.find("is full") == std::string::npos, "a key table under its load limit was reported full: " + message);
     recorder.Sync();
     std::cout << "crowded key table: a key whose probe window is full in a table at a quarter load reported as having no bucket, not as a full table\n";
