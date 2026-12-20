@@ -85,6 +85,20 @@ void RequireInvalid(Function function) {
     Require(thrown);
 }
 
+template<class Function>
+void RequireGuestFault(Function function, const char* name, const char* message) {
+    bool faulted = false;
+    try {
+        function();
+    } catch (const std::runtime_error& error) {
+        faulted = std::strncmp(error.what(), name, std::strlen(name)) == 0 && std::strstr(error.what(), "faults on") != nullptr;
+    }
+    if (!faulted) {
+        std::fprintf(stderr, "Ctype case check failed: %s\n", message);
+        std::abort();
+    }
+}
+
 unsigned char Mapped(unsigned value, bool upper) {
     return static_cast<unsigned char>(upper ? value * 151 + 201 : value * 73 + 19);
 }
@@ -330,7 +344,8 @@ void CheckDestructors() {
         DestructorMethods[1],
         {reinterpret_cast<Destructor>(_ZTVSt5ctypeIcE_nid_postfix[2]), reinterpret_cast<Destructor>(_ZTVSt5ctypeIcE_nid_postfix[3])}
     }};
-    for (const auto& methods : destructors) {
+    for (std::size_t index = 0; index < destructors.size(); ++index) {
+        const auto& methods = destructors[index];
         Facet facet = tables.MakeFacet();
         facet.classification = _Getpctype_nid_postfix();
         releasedCount = 0;
@@ -381,8 +396,13 @@ void CheckDestructors() {
         Require(releasedCount == 1 && released[0] == owned);
 
         releasedCount = 0;
-        RequireInvalid([&] { methods.destroy(nullptr); });
-        RequireInvalid([&] { methods.deleteObject(nullptr); });
+        if (index == 0) {
+            RequireGuestFault([&] { methods.destroy(nullptr); }, "_ZNSt5ctypeIcED1Ev_nid_postfix", "the libc ctype destructor faults on a null facet");
+            RequireGuestFault([&] { methods.deleteObject(nullptr); }, "_ZNSt5ctypeIcED0Ev_nid_postfix", "the libc ctype deleting destructor faults on a null facet");
+        } else {
+            RequireInvalid([&] { methods.destroy(nullptr); });
+            RequireInvalid([&] { methods.deleteObject(nullptr); });
+        }
         Require(releasedCount == 0);
     }
 }

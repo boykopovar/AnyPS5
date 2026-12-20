@@ -4638,10 +4638,12 @@ const char* APS5_VABI _ZNKSt5ctypeIcE10do_toupperEPcPKc_nid_postfix(const GuestL
 }
 
 void APS5_VABI _ZNSt5ctypeIcED1Ev_nid_postfix(GuestLocale::CtypeFacet* self) {
+    if (self == nullptr) GuestFault_nid_no_patch(__func__);
     CtypeDestroy_nid_no_patch(self);
 }
 
 void APS5_VABI _ZNSt5ctypeIcED0Ev_nid_postfix(GuestLocale::CtypeFacet* self) {
+    if (self == nullptr) GuestFault_nid_no_patch(__func__);
     CtypeDelete_nid_no_patch(self);
 }
 
