@@ -106,9 +106,11 @@ void CheckCrossProcessLock(const char* program, int descriptor, const std::files
     std::atomic<bool> entered{false};
     std::atomic<bool> finished{false};
     int lockResult = -1;
+    int lockErrno = 0;
     std::thread waiter([&] {
         entered.store(true, std::memory_order_release);
         lockResult = lockf_nid_postfix(descriptor, FunctionLock, 0);
+        lockErrno = *__error_nid_postfix();
         finished.store(true, std::memory_order_release);
     });
     const auto enteredDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
@@ -127,6 +129,7 @@ void CheckCrossProcessLock(const char* program, int descriptor, const std::files
         Require(static_cast<bool>(marker));
     }
     waiter.join();
+    *__error_nid_postfix() = lockErrno;
     Require(lockResult == 0);
     child.join();
     Require(childStatus == 0);
