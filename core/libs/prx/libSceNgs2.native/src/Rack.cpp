@@ -246,6 +246,7 @@ static int CreateRack(Ngs2Handle systemHandle, std::uint32_t rackId, const RackO
     if (system == nullptr || system->uid != systemUid) return SCE_NGS2_ERROR_INVALID_SYSTEM_HANDLE;
     rack->uid = system->nextRackUid++;
     system->racks.push_back(rack);
+    ++system->topologyGeneration;
     pending.release();
     *handle = reinterpret_cast<Ngs2Handle>(rack);
     return SCE_NGS2_OK;
@@ -255,6 +256,7 @@ int Ngs2DestroyRack(Ngs2Rack& rack, Ngs2ContextBufferInfo* outBufferInfo) {
     if (rack.lockDepth != 0) Ngs2LeaveExclusive(rack.lockDepth);
     rack.destroying = true;
     auto& racks = rack.system != nullptr ? rack.system->racks : Ngs2DetachedRacks();
+    if (rack.system != nullptr) ++rack.system->topologyGeneration;
     std::erase(racks, &rack);
     Ngs2NotifyWaiters();
     for (auto* other : racks) {

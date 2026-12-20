@@ -192,6 +192,8 @@ std::uint64_t guardedColorBytes(const ColorTarget& target) {
 
 std::atomic<void (*)()> dccPublishHookForTest{nullptr};
 std::atomic<void (*)()> dccCopyHookForTest{nullptr};
+std::atomic<void (*)()> dccMaterializeHookForTest{nullptr};
+std::atomic<void (*)()> dccRecreateHookForTest{nullptr};
 
 class DccPublication {
 public:
@@ -1205,7 +1207,10 @@ private:
             }
             Require(GuestMemory::Watched(range.address, range.bytes), "initial multisampled DCC contents require watched guest memory");
             GuestMemory::MaterializeKnownZero(range.address, range.bytes);
-            if (index != 0u) GuestMemory::MaterializeKnownZero(range.address, range.bytes);
+            if (index == 0) {
+                if (const auto hook = dccMaterializeHookForTest.load(std::memory_order_acquire)) hook();
+                GuestMemory::MaterializeCommitted_nid_no_patch(range.address, range.bytes);
+            }
             range.generation = collectBlocks(range.address, range.bytes);
             Require(range.generation != 0, "initial multisampled DCC contents have no write generation");
             watched.push_back(range);
@@ -1627,13 +1632,24 @@ MultisampleTarget* acquireExisting(const Context& context, const ColorTarget& re
             {
                 std::unique_lock lock(guardedMutex());
                 if (!target->active->load(std::memory_order_acquire)) continue;
-                std::erase_if(guarded(), [&](const auto& range) { return range.active == target->active; });
+                if (std::erase_if(guarded(), [&](const auto& range) { return range.active == target->active; }) != 0u) {
+                    guardedGeneration().fetch_add(1, std::memory_order_release);
+                    moveGuardSpans();
+                }
                 anyGuarded().store(!guarded().empty(), std::memory_order_release);
             }
-            target->Recreate(use);
-            target->use->hostOnly.store(true, std::memory_order_release);
-            guard(context, use, target->active, target->metadataValid, target->use, target);
-            target->ApplyFastClear(use);
+            try {
+                target->Keep();
+                target->Recreate(use);
+                if (const auto hook = dccRecreateHookForTest.load(std::memory_order_acquire)) hook();
+                target->use->hostOnly.store(true, std::memory_order_release);
+                guard(context, use, target->active, target->metadataValid, target->use, target);
+                target->ApplyFastClear(use);
+            } catch (...) {
+                RetireMultisampleColorTarget(target->active);
+                UpdateResidentImageUnmapObserver_nid_no_patch();
+                throw;
+            }
             return target.get();
         }
         {
@@ -2652,6 +2668,14 @@ void SetMultisampleDccPublishHookForTest(void (*hook)()) {
 
 void SetMultisampleDccCopyHookForTest(void (*hook)()) {
     dccCopyHookForTest.store(hook, std::memory_order_release);
+}
+
+void SetMultisampleDccMaterializeHookForTest(void (*hook)()) {
+    dccMaterializeHookForTest.store(hook, std::memory_order_release);
+}
+
+void SetMultisampleDccRecreateHookForTest(void (*hook)()) {
+    dccRecreateHookForTest.store(hook, std::memory_order_release);
 }
 
 void ClaimMultisampleTargetMemory(std::uint64_t address, std::uint64_t bytes) {

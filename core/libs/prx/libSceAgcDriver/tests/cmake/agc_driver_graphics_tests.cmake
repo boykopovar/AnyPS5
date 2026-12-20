@@ -4,6 +4,7 @@ add_test_executable(agc_driver_pm4_tests EXCLUDE_FROM_ALL
 
 target_include_directories(agc_driver_pm4_tests PRIVATE
         ${LIBS_INCLUDE_DIR}
+        ${ANYPS5_VULKAN_HEADERS_INCLUDE_DIR}
 )
 
 target_link_libraries(agc_driver_pm4_tests PRIVATE
@@ -57,6 +58,14 @@ if(BUILD_TESTING AND MINGW)
 endif()
 
 if(BUILD_TESTING)
+    foreach(mode IN ITEMS stencil-baseline stencil-retry depth-replacement)
+        string(REPLACE "-" "_" name "${mode}")
+        add_test(NAME agc_driver_unwatched_${name} COMMAND agc_driver_graphics_tests --depth-surface-refresh ${mode})
+        set_tests_properties(agc_driver_unwatched_${name} PROPERTIES TIMEOUT 60)
+        if(WIN32)
+            set_tests_properties(agc_driver_unwatched_${name} PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+        endif()
+    endforeach()
     add_test(NAME agc_driver_stencil_ref_export_push_budget COMMAND agc_driver_graphics_tests --stencil-ref-export)
     set_tests_properties(agc_driver_stencil_ref_export_push_budget PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1" TIMEOUT 30)
     if(WIN32)
@@ -124,6 +133,18 @@ if(BUILD_TESTING)
     agc_add_default_test(agc_driver_pm4_tests)
     add_test(NAME agc_driver_pm4_context_reg_rmw COMMAND agc_driver_pm4_tests context-reg-rmw)
     set_tests_properties(agc_driver_pm4_context_reg_rmw PROPERTIES TIMEOUT 30)
+    add_test(NAME agc_driver_pm4_draw_cache_shared_pages COMMAND agc_driver_pm4_tests draw-cache-shared-pages)
+    set_tests_properties(agc_driver_pm4_draw_cache_shared_pages PROPERTIES TIMEOUT 60)
+    set_property(TEST agc_driver_pm4_draw_cache_shared_pages APPEND PROPERTY ENVIRONMENT "APS5_DRAW_CACHE_BYTES=2097152")
+    set_property(TEST agc_driver_pm4_draw_cache_shared_pages APPEND PROPERTY ENVIRONMENT_MODIFICATION "APS5_NO_DRAW_CACHE_SHARED_PAGES=unset:")
+    add_test(NAME agc_driver_pm4_dispatch_cache_shared_pages COMMAND agc_driver_pm4_tests dispatch-cache-shared-pages)
+    set_tests_properties(agc_driver_pm4_dispatch_cache_shared_pages PROPERTIES TIMEOUT 60)
+    set_property(TEST agc_driver_pm4_dispatch_cache_shared_pages APPEND PROPERTY ENVIRONMENT "APS5_DISPATCH_CACHE_BYTES=2097152")
+    set_property(TEST agc_driver_pm4_dispatch_cache_shared_pages APPEND PROPERTY ENVIRONMENT_MODIFICATION "APS5_NO_DISPATCH_CACHE_SHARED_PAGES=unset:" "APS5_DISPATCH_STAMP_VALIDATE=unset:")
+    if(WIN32)
+        set_property(TEST agc_driver_pm4_draw_cache_shared_pages agc_driver_pm4_dispatch_cache_shared_pages APPEND PROPERTY ENVIRONMENT_MODIFICATION
+                "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
     if(WIN32)
         set_tests_properties(agc_driver_pm4_context_reg_rmw PROPERTIES ENVIRONMENT_MODIFICATION
                 "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
@@ -371,5 +392,15 @@ if(BUILD_TESTING)
     set_tests_properties(agc_driver_recorded_draw_retention PROPERTIES TIMEOUT 30)
     if(WIN32)
         set_tests_properties(agc_driver_recorded_draw_retention PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
+endif()
+
+if(BUILD_TESTING)
+    add_test(NAME agc_driver_buffer_read_extents COMMAND agc_driver_graphics_tests --buffer-read-extents)
+    add_test(NAME agc_driver_buffer_read_extents_all_written COMMAND agc_driver_graphics_tests --buffer-read-extents-all-written)
+    set_tests_properties(agc_driver_buffer_read_extents agc_driver_buffer_read_extents_all_written PROPERTIES TIMEOUT 30)
+    set_tests_properties(agc_driver_buffer_read_extents_all_written PROPERTIES ENVIRONMENT "APS5_ALL_BUFFERS_WRITTEN=1")
+    if(WIN32)
+        set_tests_properties(agc_driver_buffer_read_extents agc_driver_buffer_read_extents_all_written PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
 endif()
