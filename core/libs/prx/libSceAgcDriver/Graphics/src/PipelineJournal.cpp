@@ -47,7 +47,7 @@ static_assert(sizeof(VkStencilOpState) == 28, "VkStencilOpState changed: update 
 static_assert(sizeof(VkVertexInputBindingDescription) == 12, "VkVertexInputBindingDescription changed: update the recipe codec");
 static_assert(sizeof(VkVertexInputAttributeDescription) == 16, "VkVertexInputAttributeDescription changed: update the recipe codec");
 #if defined(__linux__) && defined(__x86_64__) && defined(__GLIBCXX__)
-static_assert(sizeof(State) == 1016, "State changed: update CanonicalPipelineState and the recipe codec");
+static_assert(sizeof(State) == 1048, "State changed: update CanonicalPipelineState and the recipe codec");
 static_assert(sizeof(ShaderStages) == 172, "ShaderStages changed: update the recipe codec");
 static_assert(sizeof(ShaderRecompiler::MeshConfiguration) == 44, "MeshConfiguration changed: update the recipe codec");
 static_assert(sizeof(ShaderRecompiler::TessellationConfiguration) == 40, "TessellationConfiguration changed: update the recipe codec");
@@ -56,7 +56,7 @@ static_assert(sizeof(ShaderRecompiler::TessellationConfiguration) == 40, "Tessel
 constexpr std::uint32_t FileMagic = 0x4c4a5041u;
 // Bumped when the recipe codec, CanonicalPipelineState or the store key change in a way the
 // layout guards above do not catch (a field renumbered or reinterpreted at the same size).
-constexpr std::uint32_t FileFormat = 22u;
+constexpr std::uint32_t FileFormat = 23u;
 constexpr std::uint32_t ModuleRecord = 1u;
 constexpr std::uint32_t GraphicsRecord = 2u;
 constexpr std::uint32_t ComputeRecord = 3u;
@@ -226,7 +226,7 @@ void encodeState(Writer& writer, const State& state) {
     writer.U32(static_cast<std::uint32_t>(state.topology));
     writer.Bool(state.primitiveRestart);
     writer.Bool(state.negativeOneToOne);
-    writer.Bool(state.depthClamp);
+    writer.Raw(state.depthClamp);
     writer.U32(static_cast<std::uint32_t>(state.conservativeRasterization));
     writer.U32(state.cullMode);
     writer.U32(static_cast<std::uint32_t>(state.polygonMode));
@@ -240,6 +240,7 @@ void encodeState(Writer& writer, const State& state) {
     writer.Bool(state.perSampleShading);
     writer.Bool(state.mergedCoverage);
     writer.Bool(state.truncatedCoverage);
+    writer.U32(state.depthAnchorSamples);
     for (const auto mask : state.quadSampleMask) writer.Raw(mask);
     writer.Bool(state.pixelEarlyZ);
     writer.U32(state.depthRemap.mode);
@@ -303,7 +304,8 @@ void decodeState(Reader& reader, State& state) {
     state.topology = static_cast<VkPrimitiveTopology>(reader.U32());
     state.primitiveRestart = reader.Bool();
     state.negativeOneToOne = reader.Bool();
-    state.depthClamp = reader.Bool();
+    state.depthClamp = reader.Raw<RasterDepthClamp>();
+    if (state.depthClamp > RasterDepthClamp::WithClip) reader.Fail();
     state.conservativeRasterization = static_cast<VkConservativeRasterizationModeEXT>(reader.U32());
     state.cullMode = reader.U32();
     state.polygonMode = static_cast<VkPolygonMode>(reader.U32());
@@ -317,6 +319,7 @@ void decodeState(Reader& reader, State& state) {
     state.perSampleShading = reader.Bool();
     state.mergedCoverage = reader.Bool();
     state.truncatedCoverage = reader.Bool();
+    state.depthAnchorSamples = reader.U32();
     for (auto& mask : state.quadSampleMask) mask = reader.Raw<std::uint16_t>();
     state.pixelEarlyZ = reader.Bool();
     state.depthRemap.mode = reader.U32();
@@ -807,6 +810,23 @@ public:
         enqueue(std::move(pending));
     }
 
+    bool Run(std::function<void()> work, std::size_t bytes) {
+        if (path.empty()) return false;
+        {
+            std::lock_guard lock(mutex);
+            if (mismatched.load(std::memory_order_relaxed)) return false;
+            constexpr std::size_t MaxInputBytes = std::size_t{64} << 20u;
+            if (bytes > MaxInputBytes - queuedInputBytes) return false;
+            Pending pending;
+            pending.input = std::move(work);
+            pending.inputBytes = bytes;
+            queue.push_back(std::move(pending));
+            queuedInputBytes += bytes;
+        }
+        wake.notify_one();
+        return true;
+    }
+
     void Flush() {
         std::unique_lock lock(mutex);
         idle.wait(lock, [&] { return queue.empty() && !writing; });
@@ -846,6 +866,8 @@ private:
         std::uint32_t kind = 0;
         std::vector<PendingModule> modules;
         std::vector<std::byte> payload;
+        std::function<void()> input;
+        std::size_t inputBytes = 0;
     };
 
     static std::atomic<Journal*>& created() {
@@ -1036,7 +1058,16 @@ private:
                 writing = true;
             }
             try {
-                write(pending);
+                if (pending.input) {
+                    if (Enabled()) {
+                        std::filesystem::create_directories(path.parent_path());
+                        CacheFileLock lock(lockPath);
+                        if (!lock.Held()) throw std::runtime_error("could not lock the pipeline input store");
+                        pending.input();
+                    }
+                } else {
+                    write(pending);
+                }
             } catch (const std::exception& error) {
                 counters.writeFailures.fetch_add(1, std::memory_order_relaxed);
                 static std::atomic<std::uint64_t> reported{0};
@@ -1044,6 +1075,8 @@ private:
             }
             {
                 std::lock_guard lock(mutex);
+                pending.input = {};
+                queuedInputBytes -= pending.inputBytes;
                 writing = false;
                 if (queue.empty()) idle.notify_all();
             }
@@ -1277,6 +1310,7 @@ private:
     std::condition_variable wake;
     std::condition_variable idle;
     std::deque<Pending> queue;
+    std::size_t queuedInputBytes = 0;
     bool writing = false;
     bool indexed = false;
     bool headerValid = false;
@@ -1577,6 +1611,7 @@ State CanonicalPipelineState(const State& state) {
     canonical.perSampleShading = state.perSampleShading;
     canonical.mergedCoverage = state.mergedCoverage;
     canonical.truncatedCoverage = state.truncatedCoverage;
+    canonical.depthAnchorSamples = state.depthAnchorSamples;
     canonical.quadSampleMask = state.quadSampleMask;
     canonical.pixelEarlyZ = state.pixelEarlyZ;
     canonical.depthRemap.mode = state.depthRemap.mode;
@@ -1667,8 +1702,15 @@ static std::filesystem::path NativeJournalPath(const std::filesystem::path& path
 #endif
 }
 
-std::vector<JournalComputePipeline> ReadJournalComputePipelines(const std::filesystem::path& requested) {
-    const auto path = NativeJournalPath(requested);
+namespace {
+
+struct ComputeJournalScan {
+    std::uint64_t sourceVersion = 0;
+    bool complete = false;
+    std::vector<JournalComputePipeline> pipelines;
+};
+
+ComputeJournalScan readComputeJournal(const std::filesystem::path& path, bool sameSourceVersion) {
     Require(std::filesystem::is_regular_file(path), "the pipeline journal is not a regular file");
     std::ifstream file(path, std::ios::binary | std::ios::ate);
     Require(file.good(), "cannot open the pipeline journal");
@@ -1679,10 +1721,11 @@ std::vector<JournalComputePipeline> ReadJournalComputePipelines(const std::files
     FileHeader header{};
     file.read(reinterpret_cast<char*>(&header), sizeof(header));
     Require(file.gcount() == sizeof(header) && header.magic == FileMagic, "not a pipeline journal");
-    Require(header.format == FileFormat && header.runtimeAbi == ShaderRecompiler::RuntimeAbi::Version && header.sourceVersion == ShaderRecompiler::ShaderDiskCache::SourceVersion(), "the pipeline journal was written by another build");
+    Require(header.format == FileFormat && header.runtimeAbi == ShaderRecompiler::RuntimeAbi::Version && (!sameSourceVersion || header.sourceVersion == ShaderRecompiler::ShaderDiskCache::SourceVersion()), "the pipeline journal was written by another build");
     std::map<ShaderRecompiler::PipelineIdentity, JournalComputePipeline> modules;
     std::set<std::pair<ShaderRecompiler::PipelineIdentity, bool>> finished;
     auto cursor = padded(sizeof(FileHeader));
+    bool validRecords = true;
     for (; cursor <= size && size - cursor >= sizeof(RecordHeader);) {
         RecordHeader record{};
         file.seekg(static_cast<std::streamoff>(cursor), std::ios::beg);
@@ -1706,22 +1749,55 @@ std::vector<JournalComputePipeline> ReadJournalComputePipelines(const std::files
                 modules.try_emplace(identity, JournalComputePipeline{identity, false, payloadOffset, record.payloadBytes, record.payloadHash, bytes, header.device});
             }
         } else if (record.kind == ComputeRecord && record.payloadBytes == 17u) {
+            validRecords &= std::to_integer<std::uint8_t>(payload[16]) <= 1u;
             Reader reader(payload);
             const ShaderRecompiler::PipelineIdentity identity{reader.U64(), reader.U64()};
             const bool pushConstants = reader.Bool();
             if (reader.Done()) finished.emplace(identity, pushConstants);
+        } else if (record.kind == ComputeRecord) {
+            validRecords = false;
         }
         cursor = padded(payloadOffset + record.payloadBytes);
     }
-    Require(cursor == size, "the pipeline journal scan was incomplete");
-    std::vector<JournalComputePipeline> result;
+    ComputeJournalScan result{header.sourceVersion, validRecords && cursor == size, {}};
     for (const auto& [identity, pushConstants] : finished) {
         const auto module = modules.find(identity);
-        Require(module != modules.end(), "a recorded compute pipeline has no module");
-        result.push_back(module->second);
-        result.back().pushConstants = pushConstants;
+        if (module == modules.end()) {
+            result.complete = false;
+            continue;
+        }
+        result.pipelines.push_back(module->second);
+        result.pipelines.back().pushConstants = pushConstants;
     }
     return result;
+}
+
+}
+
+std::vector<JournalComputePipeline> ReadJournalComputePipelines(const std::filesystem::path& path) {
+    auto scan = readComputeJournal(NativeJournalPath(path), true);
+    Require(scan.complete, "the pipeline journal scan was incomplete");
+    return std::move(scan.pipelines);
+}
+
+std::optional<JournalComputeRecipes> ReadJournalComputeRecipes(const std::filesystem::path& path) {
+    try {
+#ifdef _WIN32
+        std::error_code error;
+        const auto native = ShaderRecompiler::NativeCachePath_nid_no_patch(path, error);
+        if (error) return std::nullopt;
+#else
+        const auto& native = path;
+#endif
+        const auto scan = readComputeJournal(native, false);
+        if (!scan.complete) return std::nullopt;
+        JournalComputeRecipes recipes{scan.sourceVersion, {}};
+        recipes.keys.reserve(scan.pipelines.size());
+        for (const auto& pipeline : scan.pipelines) recipes.keys.emplace_back(pipeline.identity, pipeline.pushConstants);
+        return recipes;
+    } catch (const std::exception&) {
+        return std::nullopt;
+    }
 }
 
 std::shared_ptr<const ShaderRecompiler::RecompileResult> ReadJournalComputeModule(const std::filesystem::path& requested, const JournalComputePipeline& pipeline) {
@@ -1743,9 +1819,13 @@ void RecordComputePipeline(const ShaderRecompiler::RecompileResult& shader, bool
     Journal::Instance().RecordCompute(shader, pushConstants);
 }
 
+bool RunOnPipelineJournalWriter(std::function<void()> work, std::size_t bytes) {
+    return Journal::Instance().Run(std::move(work), bytes);
+}
+
 void FlushPipelineJournal() {
     auto* journal = Journal::Existing();
-    if (journal != nullptr && journal->Enabled()) journal->Flush();
+    if (journal != nullptr && !journal->Path().empty()) journal->Flush();
 }
 
 void ReportPipelineJournal() {
@@ -1758,9 +1838,7 @@ void ReportPipelineJournal() {
 }
 
 std::uint64_t PipelineJournalDeviceFingerprint(const VkPhysicalDeviceProperties& properties) {
-    std::array<std::uint32_t, 7> words{properties.vendorID, properties.deviceID, properties.driverVersion, 0u, 0u, 0u, 0u};
-    static_assert(VK_UUID_SIZE == 16);
-    std::memcpy(words.data() + 3, properties.pipelineCacheUUID, VK_UUID_SIZE);
+    const std::array<std::uint32_t, 3> words{properties.vendorID, properties.deviceID, properties.driverVersion};
     return ShaderRecompiler::HashSpirvWords(words, 0x6a6f75726e616c01ull);
 }
 

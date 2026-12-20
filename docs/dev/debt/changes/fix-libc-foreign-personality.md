@@ -1,0 +1,5 @@
+# libc
+
+## add Functional
+
+- On Linux an exception from a host library with its own copy of the C++ runtime (`-static-libstdc++`, as MangoHud is) is not supported when it must unwind through guest frames, and the result is unmeasured: libc hands such an exception to the host unwinder, which cannot call the guest personalities. A libc `std::current_exception` in a handler for it returns an empty `exception_ptr`, as before. For an exception it did not create, the libc [unwinder](../../../core/libs/prx/libc/src/exception/Unwind.cpp) calls the `_Unwind_RaiseException` or `_Unwind_Resume_or_Rethrow` the calling module resolves, or else unwinds it, and the `_Unwind_Resume` the caller resolves, or else the next definition; the plain [personality](../../../core/libs/prx/libc/src/exception/Personality.cpp) exports forward to the next definition; and for a GNU exception the libc [catch entries](../../../core/libs/prx/libc/src/exception/Runtime.cpp) return its `adjustedPtr` and `__cxa_rethrow` uses the host unwinder.

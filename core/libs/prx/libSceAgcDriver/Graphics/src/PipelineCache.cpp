@@ -64,6 +64,11 @@ constexpr std::uint64_t LargestDefaultReserveBytes = std::uint64_t{4096} << 20u;
 std::atomic<std::uint64_t> mappedSaves{0};
 std::atomic<std::uint64_t> mappedWindows{0};
 std::atomic<std::uint64_t> postponedSaves{0};
+std::atomic<std::uint64_t> loadedTotal{0};
+
+bool switchedOn(const char* value) {
+    return value != nullptr && *value != '\0' && std::strcmp(value, "0") != 0;
+}
 
 struct HostMemory {
     std::uint64_t available = 0;
@@ -118,6 +123,8 @@ std::mutex& pathMutex(const std::filesystem::path& path) {
 
 PipelineCache::PipelineCache(const Context& context, const VkPhysicalDeviceProperties& properties, bool loadFromFile) : context(context), properties(properties) {
     static_assert(sizeof(FileHeader) == 24);
+    const bool skipLoad = switchedOn(std::getenv("APS5_PIPELINE_CACHE_NO_LOAD"));
+    saving = !skipLoad && !switchedOn(std::getenv("APS5_PIPELINE_CACHE_NO_SAVE"));
     const auto directory = ShaderRecompiler::ShaderCacheDirectory();
     if (!directory.empty()) {
         std::string uuid;
@@ -135,7 +142,9 @@ PipelineCache::PipelineCache(const Context& context, const VkPhysicalDevicePrope
     std::vector<std::byte> initialData;
     if (!path.empty()) {
         std::lock_guard pathLock(pathMutex(path));
-        if (loadFromFile) load(initialData);
+        if (skipLoad) std::fprintf(stderr, "[pipeline-cache] starting empty without reading or writing %s (APS5_PIPELINE_CACHE_NO_LOAD)\n", path.string().c_str());
+        else if (loadFromFile) load(initialData);
+        if (!skipLoad && !saving) std::fprintf(stderr, "[pipeline-cache] not saving to %s (APS5_PIPELINE_CACHE_NO_SAVE)\n", path.string().c_str());
     }
     VkPipelineCacheCreateInfo info{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
     info.initialDataSize = initialData.size();
@@ -153,7 +162,7 @@ PipelineCache::PipelineCache(const Context& context, const VkPhysicalDevicePrope
     }
     Check(result, "vkCreatePipelineCache");
     try {
-        if (!path.empty()) saver = Libc::StartHostThread([this] { run(); });
+        if (!path.empty() && saving) saver = Libc::StartHostThread([this] { run(); });
     } catch (...) {
         context.Function<PFN_vkDestroyPipelineCache>("vkDestroyPipelineCache")(context.device, cache, nullptr);
         throw;
@@ -260,11 +269,12 @@ void PipelineCache::load(std::vector<std::byte>& initialData) {
     settledBytes = initialData.size();
     settledFile = file.header;
     holdsFile = true;
+    loadedTotal.fetch_add(initialData.size(), std::memory_order_relaxed);
     std::fprintf(stderr, "[pipeline-cache] loaded %.1f KiB from %s\n", static_cast<double>(initialData.size()) / 1024.0, path.string().c_str());
 }
 
 void PipelineCache::save(bool final, bool waitForPipelines) try {
-    if (path.empty()) return;
+    if (path.empty() || !saving) return;
     const bool retried = skippedSave.exchange(false, std::memory_order_acq_rel);
     const auto skipped = [&] {
         if (waitForPipelines) return;
@@ -485,6 +495,10 @@ std::optional<std::uint64_t> PipelineCache::ParseSetting(std::string_view text, 
     if (text.empty() || parsed.ec != std::errc{} || parsed.ptr != end) return std::nullopt;
     if (value > (std::numeric_limits<std::uint64_t>::max() >> shift)) return std::nullopt;
     return value << shift;
+}
+
+std::uint64_t PipelineCache::LoadedBytes() {
+    return loadedTotal.load(std::memory_order_relaxed);
 }
 
 std::uint64_t PipelineCache::PostponedSaves() {
