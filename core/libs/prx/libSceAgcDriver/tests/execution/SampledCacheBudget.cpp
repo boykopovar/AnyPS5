@@ -2248,16 +2248,27 @@ void clampedSliceViewTests(Context context) {
     Require(SurfaceGuestBytes(gcn) >= (1ull << 30u) && UnmappedArrayViewSlice(gcn).depthOrLastArray == 0u, "a huge single-level PS4 array view in no registered allocation was not read as its first slice");
     gcn.mipCount = 2;
     Require(DescribeSurface(gcn).levelMajor && UnmappedArrayViewSlice(gcn).depthOrLastArray == layers - 1u, "a huge level-major PS4 array view was clamped, which moves the levels after its first");
+    gcn.mipCount = 1;
+    gcn.fmaskCmaskAddress = 0x7e0100000000ull;
+    Require(UnmappedArrayViewSlice(gcn).depthOrLastArray == layers - 1u, "a huge FMASK array view was clamped, which lets a multi-slice request past the FMASK array check");
     auto source = CachedStorageSurface(context, slice);
     source->MarkDirty();
     const auto clamped = CachedSampledTexture(context, words);
     Require(clamped->SharedStorageSource() == source, "an unregistered array view with one readable slice was not served by the pending image of that slice");
     const auto array = DecodeTextureResource(words);
-    const auto whole = CachedStorageSurface(context, array);
-    Require(whole != nullptr, "no storage image over the whole array");
-    whole->MarkDirty();
-    Require(UnmappedArrayViewSlice(array).depthOrLastArray == layers - 1u, "an array view whose layers a pending storage image holds was read as its first slice");
-    whole->Flush();
+    VkDeviceSize deviceLocal = 0;
+    for (std::uint32_t heap = 0; heap < context.memory.memoryHeapCount; ++heap) {
+        if ((context.memory.memoryHeaps[heap].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0) deviceLocal = std::max(deviceLocal, context.memory.memoryHeaps[heap].size);
+    }
+    if (deviceLocal < 4 * DescribeSurface(array).guestBytes) {
+        std::puts("device-local memory below four whole arrays: the pending whole-array case is not tested");
+    } else {
+        const auto whole = CachedStorageSurface(context, array);
+        Require(whole != nullptr, "no storage image over the whole array");
+        whole->MarkDirty();
+        Require(UnmappedArrayViewSlice(array).depthOrLastArray == layers - 1u, "an array view whose layers a pending storage image holds was read as its first slice");
+        whole->Flush();
+    }
     Require(UnmappedArrayViewSlice(array).depthOrLastArray == 0u, "an array view was not read as its first slice once no pending image held its layers");
     surface.Commit(sliceBytes, sliceBytes, 0x5a);
     const auto grown = CachedSampledTexture(context, words);

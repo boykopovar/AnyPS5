@@ -2261,7 +2261,7 @@ std::uint64_t SampledTextureCacheBudget(const Context& context) {
 
 GuestTextureResource UnmappedArrayViewSlice(const GuestTextureResource& resource) {
     static const bool disabled = std::getenv("APS5_NO_UNMAPPED_VIEW_CLAMP") != nullptr;
-    if (disabled || resource.depthOrLastArray <= resource.baseArray) return resource;
+    if (disabled || resource.depthOrLastArray <= resource.baseArray || resource.fmaskCmaskAddress != 0u) return resource;
     if (resource.dimension != TextureDimension::k2DArray && resource.dimension != TextureDimension::k1DArray) return resource;
     const auto guestBytes = SurfaceGuestBytes(resource);
     if (guestBytes < (1ull << 30u) || GuestAllocations::GuestAllocationsLookup_nid_postfix(resource.baseAddress, false) != nullptr) return resource;
