@@ -1,5 +1,6 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 
 #include <cstdint>
 #include <cstdio>
@@ -180,6 +181,34 @@ static void TestWideStrings() {
     Require(!parsed.get()->engaged);
 }
 
+std::uintptr_t g_rangeStart = 0;
+std::size_t g_rangeBytes = 0;
+std::size_t g_rangeTotal = 0;
+
+void CountRangeHook(std::uintptr_t address, std::size_t bytes) {
+    if (address >= g_rangeStart && address < g_rangeStart + g_rangeBytes) g_rangeTotal += bytes;
+}
+
+static void TestChunkBoundary() {
+    std::string identifier(5000, 'p');
+    identifier += "_host_80";
+    Origin(identifier, std::u16string(5000, u'p'), u"host", 80);
+}
+
+static void TestIdentifierReadBudget() {
+    const std::string identifier(1000, 'a');
+    const String text = Text(identifier);
+    LegacyOptionalSecurityOriginTuple parsed{};
+    g_rangeStart = reinterpret_cast<std::uintptr_t>(text.impl->data);
+    g_rangeBytes = text.impl->length;
+    g_rangeTotal = 0;
+    GuestArena::GuestArenaSetHostReadHook_nid_no_patch(&CountRangeHook);
+    Require(fromDatabaseIdentifier(&parsed, &text) == &parsed);
+    GuestArena::GuestArenaSetHostReadHook_nid_no_patch(nullptr);
+    Require(!parsed.engaged);
+    Require(g_rangeTotal == 2 * identifier.size());
+}
+
 static void TestInvalidArguments() {
     const String text = Text("http_host_80");
     LegacyOptionalSecurityOriginTuple parsed{};
@@ -237,6 +266,8 @@ int main() {
     TestTheSeparators();
     TestThePort();
     TestWideStrings();
+    TestChunkBoundary();
+    TestIdentifierReadBudget();
     TestInvalidArguments();
     std::puts("libSceNKWebKit legacy security origin tuple tests passed");
     return 0;

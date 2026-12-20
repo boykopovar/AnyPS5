@@ -104,20 +104,19 @@
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 
+#include <algorithm>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <new>
 #include <stdexcept>
-#include <vector>
 
 namespace {
 
 using NKWebKit::WebCoreAbi::LegacyOptionalSecurityOriginTuple;
-using NKWebKit::WtfAbi::CodeUnitAt;
 using NKWebKit::WtfAbi::String;
 using NKWebKit::WtfAbi::StringImpl;
-using NKWebKit::WtfAbi::StringView;
 
 struct ErrnoGuard {
     int savedErrno = errno;
@@ -153,27 +152,52 @@ bool IsDigit(char16_t c) {
     return c >= u'0' && c <= u'9';
 }
 
-int ToInt(const StringView& view, unsigned start, bool& ok) {
+struct GuestText {
+    const std::uint8_t* source;
+    unsigned length;
+    bool is8Bit;
+    unsigned cachedStart = 0;
+    unsigned cachedCount = 0;
+    unsigned char narrow[4096];
+    char16_t wide[4096];
+
+    void Load(unsigned index) {
+        constexpr unsigned ChunkLength = 4096;
+        cachedStart = index;
+        cachedCount = static_cast<unsigned>(std::min<std::size_t>(ChunkLength, length - index));
+        const ErrnoGuard savedErrno;
+        const bool copied = is8Bit ? GuestCopyIn_nid_no_patch(narrow, source + index, cachedCount)
+                                   : GuestCopyIn_nid_no_patch(wide, source + index * sizeof(char16_t), cachedCount * sizeof(char16_t));
+        if (!copied) throw std::invalid_argument("WebCore::SecurityOriginData::fromDatabaseIdentifier: unreadable WTF::String characters");
+    }
+
+    char16_t At(unsigned index) {
+        if (index < cachedStart || index >= cachedStart + cachedCount) Load(index);
+        return is8Bit ? static_cast<char16_t>(narrow[index - cachedStart]) : wide[index - cachedStart];
+    }
+};
+
+int ToInt(GuestText& text, unsigned start, bool& ok) {
     ok = false;
     unsigned end = start;
-    while (end != view.length && IsSpaceOrNewline(CodeUnitAt(view, end))) ++end;
-    if (end != view.length && (CodeUnitAt(view, end) == u'+' || CodeUnitAt(view, end) == u'-')) ++end;
-    while (end != view.length && IsDigit(CodeUnitAt(view, end))) ++end;
+    while (end != text.length && IsSpaceOrNewline(text.At(end))) ++end;
+    if (end != text.length && (text.At(end) == u'+' || text.At(end) == u'-')) ++end;
+    while (end != text.length && IsDigit(text.At(end))) ++end;
 
     unsigned position = start;
-    while (position != end && IsSpaceOrNewline(CodeUnitAt(view, position))) ++position;
+    while (position != end && IsSpaceOrNewline(text.At(position))) ++position;
     bool negative = false;
-    if (position != end && CodeUnitAt(view, position) == u'-') {
+    if (position != end && text.At(position) == u'-') {
         ++position;
         negative = true;
-    } else if (position != end && CodeUnitAt(view, position) == u'+') {
+    } else if (position != end && text.At(position) == u'+') {
         ++position;
     }
-    if (position == end || !IsDigit(CodeUnitAt(view, position))) return 0;
+    if (position == end || !IsDigit(text.At(position))) return 0;
     constexpr std::uint32_t max = std::numeric_limits<int>::max();
     std::uint32_t value = 0;
     for (; position != end; ++position) {
-        const std::uint32_t digit = CodeUnitAt(view, position) - u'0';
+        const std::uint32_t digit = text.At(position) - u'0';
         if (value > max / 10 || (value == max / 10 && digit > max % 10 + (negative ? 1U : 0U))) return 0;
         value = value * 10 + digit;
     }
@@ -181,12 +205,13 @@ int ToInt(const StringView& view, unsigned start, bool& ok) {
     return static_cast<int>(negative ? 0U - value : value);
 }
 
-StringImpl* Create(const StringView& view, unsigned start, unsigned length) {
+StringImpl* Create(GuestText& text, unsigned start, unsigned length) {
     void* characters = nullptr;
-    StringImpl* impl = NKWebKit::WtfAbi::CreateUninitialized(length, view.is8Bit, characters);
+    StringImpl* impl = NKWebKit::WtfAbi::TryCreateUninitialized(length, text.is8Bit, characters);
+    if (!impl) throw std::bad_alloc();
     for (unsigned index = 0; index < length; ++index) {
-        const char16_t unit = CodeUnitAt(view, start + index);
-        if (view.is8Bit) static_cast<unsigned char*>(characters)[index] = static_cast<unsigned char>(unit);
+        const char16_t unit = text.At(start + index);
+        if (text.is8Bit) static_cast<unsigned char*>(characters)[index] = static_cast<unsigned char>(unit);
         else static_cast<char16_t*>(characters)[index] = unit;
     }
     return impl;
@@ -240,28 +265,16 @@ LegacyOptionalSecurityOriginTuple* APS5_VABI _ZN7WebCore18SecurityOriginData22fr
     if (!ReadBytes(&header, guestImpl, sizeof(header)))
         throw std::invalid_argument("WebCore::SecurityOriginData::fromDatabaseIdentifier: unreadable WTF::String implementation");
     const bool is8Bit = (header.hashAndFlags & 4) != 0;
-    std::vector<std::uint8_t> narrow;
-    std::vector<char16_t> wide;
-    if (header.length) {
-        if (!header.data) throw std::invalid_argument("WebCore::SecurityOriginData::fromDatabaseIdentifier: null WTF::String storage");
-        const std::size_t bytes = static_cast<std::size_t>(header.length) * (is8Bit ? sizeof(std::uint8_t) : sizeof(std::uint16_t));
-        if (!Readable(header.data, bytes))
-            throw std::invalid_argument("WebCore::SecurityOriginData::fromDatabaseIdentifier: unreadable WTF::String characters");
-        if (is8Bit) {
-            narrow.resize(header.length);
-            if (!ReadBytes(narrow.data(), header.data, bytes))
-                throw std::invalid_argument("WebCore::SecurityOriginData::fromDatabaseIdentifier: unreadable WTF::String characters");
-        } else {
-            wide.resize(header.length);
-            if (!ReadBytes(wide.data(), header.data, bytes))
-                throw std::invalid_argument("WebCore::SecurityOriginData::fromDatabaseIdentifier: unreadable WTF::String characters");
-        }
-    }
-    const StringView view{is8Bit ? static_cast<const void*>(narrow.data()) : static_cast<const void*>(wide.data()), header.length, is8Bit};
+    if (!header.length) return finish(false, nullptr, nullptr, false, 0);
+    if (!header.data) throw std::invalid_argument("WebCore::SecurityOriginData::fromDatabaseIdentifier: null WTF::String storage");
+    const std::size_t bytes = static_cast<std::size_t>(header.length) * (is8Bit ? sizeof(std::uint8_t) : sizeof(std::uint16_t));
+    if (!Readable(header.data, bytes))
+        throw std::invalid_argument("WebCore::SecurityOriginData::fromDatabaseIdentifier: unreadable WTF::String characters");
+    GuestText view{static_cast<const std::uint8_t*>(header.data), header.length, is8Bit};
     unsigned first = kNotFound;
     unsigned last = kNotFound;
     for (unsigned index = 0; index < view.length; ++index) {
-        if (CodeUnitAt(view, index) != kSeparator) continue;
+        if (view.At(index) != kSeparator) continue;
         if (first == kNotFound) first = index;
         last = index;
     }
