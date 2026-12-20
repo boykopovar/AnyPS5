@@ -24,6 +24,7 @@ VALIDATION_ID = re.compile(
     rf"|{DIAGNOSTIC.pattern}\s*\((?:ERROR|WARNING)\s*/")
 MISSING_LAYER = "was not found but was requested by env var VK_INSTANCE_LAYERS"
 INSERTED_LAYER = 'Insert instance layer "VK_LAYER_KHRONOS_validation"'
+DRAIN_SECONDS = 10
 
 if os.name == "nt":
     import ctypes
@@ -66,7 +67,6 @@ if os.name == "nt":
     KILL_ON_JOB_CLOSE, LIMITS, ACCOUNTING = 0x2000, 9, 1
     PROCESS_SET_QUOTA_AND_TERMINATE = 0x0101
     INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
-    DRAIN_SECONDS = 10
 
 
 class GateError(Exception):
@@ -225,6 +225,32 @@ def run_in_job(command, log, environment, timeout):
         return code
 
 
+def kill_group(process):
+    deadline = time.monotonic() + DRAIN_SECONDS
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+        return
+    except ProcessLookupError:
+        return
+    except PermissionError:
+        if sys.platform != "darwin":
+            raise
+    with contextlib.suppress(OSError):
+        process.kill()
+    with contextlib.suppress(subprocess.TimeoutExpired):
+        process.wait(timeout=max(0.0, deadline - time.monotonic()))
+    while True:
+        try:
+            os.killpg(process.pid, 0)
+        except ProcessLookupError:
+            return
+        except PermissionError:
+            pass
+        if time.monotonic() >= deadline:
+            raise GateError("command process group remains after termination")
+        time.sleep(0.02)
+
+
 def run(command, log, environment, timeout):
     if os.name == "nt":
         return run_in_job(command, log, environment, timeout)
@@ -234,10 +260,7 @@ def run(command, log, environment, timeout):
         try:
             return process.wait(timeout=timeout)
         finally:
-            try:
-                os.killpg(process.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
+            kill_group(process)
             process.wait()
 
 

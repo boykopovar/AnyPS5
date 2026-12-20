@@ -78,10 +78,24 @@ Pass the printed outputs to `cmake --build build --target <outputs...>`, then ru
 `ctest --test-dir build -R '^guest_sysmodule$' --output-on-failure`. A matching script-only test can
 produce no build outputs. A regular expression that matches no tests is an error.
 
+Run `python3 tools/select_tests.py references sceAudioInGetGain` to find whole-word matches in tracked
+`core/**/tests/**/*.cpp` files, including shared guest tests. Add `--graph test-graph.json` to list the
+executable outputs whose saved inputs contain each file and the test names using those outputs.
+`executables: null` means no graph was supplied. An empty list means no matching executable was recorded.
+Check that the graph matches the revision and build configuration. Comments and strings can match,
+a shared executable can run different modes, and a missing reference does not rule out indirect calls.
+Inspect the lines and confirm the candidate names and fixtures with CTest before choosing a focused run.
+
 Use `python3 tools/select_tests.py explain test-graph.json changed.txt` to review a saved selection without
 its build directory. The JSON gives graph-selected test names and their triggering paths. `tests: []` means
 the graph selected no tests. `tests: null` means the paths in `full_run_paths` triggered a full run.
-CTest can add fixtures when it runs the selection.
+`executable_outputs` lists distinct build outputs recorded as the selected tests' executables. It omits
+scripts without a build executable and does not list every argument or fixture target. CTest can add fixtures
+when it runs the selection. Use `targets` on the configured tree to resolve a test regex before building.
+`paths_without_exact_match` lists changed paths absent from selected executable inputs, command arguments
+and registration files, even when a directory fallback selects tests. Both fields are null for a full run.
+Use repository-relative Git paths with forward slashes. Review unmatched paths against the wider component
+and check the graph's configuration and age. An exact input match does not establish behavioral coverage.
 
 [`tools/build_changed_guest_tests.py`](../../tools/build_changed_guest_tests.py) builds and runs the guest and host-only `core/libs` tests that a change touches, from the build directory and an optional changed-paths argument; `--output-log` writes its log to a file. [`tools/build_mingw_host_only_tests.py`](../../tools/build_mingw_host_only_tests.py) builds the `core/libs` test executables that do not link guest libc. It prints the executables it selects, and `--list-only` stops there without building them.
 
@@ -89,7 +103,7 @@ CTest can add fixtures when it runs the selection.
 
 Use [`tools/ctest_bundle.py`](../../tools/ctest_bundle.py) to collect a CTest invocation's original JUnit and text reports. Run `prepare` from the checkout before testing and give each invocation a fresh directory outside the build cache. Direct CTest's `--output-junit` and `--output-log` to `ctest.xml` and `ctest.log` in that directory. Call `finish --directory <dir> --outcome <success|failure|skipped|cancelled>` with the actual step outcome. Keep CTest's exit status independently.
 
-`finish` creates `published/manifest.json` with version 1 provenance, including the actual checked-out Git commit and tree, tracked-change state, and any allowlisted CI context. Included reports retain their original bytes and SHA-256 hashes. Missing, linked, and oversized reports have explicit manifest states. The recorded outcome belongs to the invoking step. Test execution and verdict attribution require the original reports.
+`finish` creates `published/manifest.json` with version 1 provenance, including the actual checked-out Git commit and tree, tracked-change state, and any allowlisted CI context. Included reports retain their original bytes and SHA-256 hashes. Missing, linked, and oversized reports have explicit manifest states. The recorded outcome belongs to the invoking step. Test execution and verdict attribution require the original reports. To compare two local collections, pass their `published/` directories to the [CTest bundle comparator](#ctest-bundle-comparison).
 
 ## Requirements
 
@@ -242,6 +256,17 @@ The producer writes JSON even when it exits 1 for unexpected failures. The compa
 
 The comparison exits 1 if a test is newly unexpected, including when a failing test loses its known-failure exemption. It exits 0 when there are no newly unexpected tests and 2 for invalid or unreadable input. Use `sanitizer_report.py` to check for any unexpected failure in a single run.
 
+To keep a CI summary alongside the comparison input, request both formats in one run:
+
+```sh
+python tools/sanitizer_report.py current.xml --title "Current ASan" --json --summary summary.md > current.json
+```
+
+This example checks all failures without a known-failure list. The shell replaces `current.json` and the
+tool appends a Markdown section to `summary.md`. Use a fresh summary path for a standalone report.
+If the command exits 1, keep both files for diagnosis. In CI, make sure the artifact upload also runs
+after a failed step.
+
 Build configuration parameters:
 
 | Flag                                   | Value                                                              |
@@ -324,6 +349,21 @@ with this syntax checker.
 
 `tools/compile_database_inventory.py` reads a saved compilation database and prints JSON that groups its records by source directory and file, with the number of variants of each file. Each database entry counts as one variant, including identical commands.
 The JSON keeps each entry's `arguments` or `command` and its `output` field when present. It does not invoke a compiler or a build tool.
+
+To add compile timings, pass the saved Ninja log and the original directory where Ninja ran. For example,
+if Ninja ran in `/original/build` and the two files have since been copied to the current directory, run:
+
+```sh
+python tools/compile_database_inventory.py compile_commands.json --ninja-log .ninja_log --ninja-build-dir /original/build
+```
+
+Relative log outputs resolve from that directory. Relative compilation outputs resolve from each entry's
+`directory`. A matching record gets `ninja_duration_ms` from the last log entry for that output. Check
+`entries_without_output` under `ninja_timings` first. An entry without an explicit `output` gets no timing,
+even if its command contains `-o`. Such entries are excluded from `compile_outputs`, so matching all known
+outputs can still leave gaps. Compare `matched_compile_outputs` with `compile_outputs` for the remaining entries.
+`summed_compile_duration_ms` counts each matched output once. Parallel commands can overlap, so the sum
+can exceed the elapsed build time.
 
 ## Pinned frame replay comparisons
 
@@ -710,11 +750,11 @@ Changed-test selection uses the configured CMake target sources. Windows CI repl
 
 ## CTest bundle comparison
 
-[`tools/ctest_bundle_compare.py`](../../tools/ctest_bundle_compare.py) reads two extracted `anyps5-ctest-bundle/1` artifact directories from the [CTest bundle publisher](https://github.com/boykopovar/AnyPS5/pull/22004). Point each directory at its collected `manifest.json` and allowlisted `ctest.xml` and `ctest.log`, rather than the publisher's prepared directory. The reader makes no network requests and runs no tests or commands from the reports.
+[`tools/ctest_bundle_compare.py`](../../tools/ctest_bundle_compare.py) reads two extracted `anyps5-ctest-bundle/1` artifact directories from the [CTest bundle publisher](https://github.com/boykopovar/AnyPS5/pull/22004). Each argument is the directory containing `manifest.json` directly, together with any retained reports. For local runs use the `published/` directory created by `finish`, not the directory passed to `prepare`. For downloaded CI artifacts use the corresponding directory after extraction. The reader makes no network requests and runs no tests or commands from the reports.
 
 ```sh
-python tools/ctest_bundle_compare.py --baseline baseline-bundle --candidate candidate-bundle
-python tools/ctest_bundle_compare.py --baseline baseline-bundle --candidate candidate-bundle --json
+python3 tools/ctest_bundle_compare.py --baseline baseline-run/published --candidate candidate-run/published
+python3 tools/ctest_bundle_compare.py --baseline baseline-run/published --candidate candidate-run/published --json
 ```
 
 `--expect-baseline-head` and `--expect-candidate-head` can be supplied together with full Git commit IDs. These refer to the manifest's actual checked-out source heads, which can differ from its PR, event and workflow SHAs. The requested identities must be recorded consistently with a clean, unchanged source. Without expected heads the report shows the bundle's recorded identities and their verification gaps.
@@ -727,7 +767,10 @@ In JSON, inspect `cases[NAME]` to separate outcome, diagnostic and content chang
 retained testcase element, including attributes such as duration. `diagnostics_equal` compares the recorded status,
 outcome details and captured output. `output_equal` compares only the captured stdout and stderr. The three
 fingerprint comparisons are null when the case was observed on only one side. The text report shows up to 50
-noteworthy cases and up to 20 entries each for context differences, unknown fields and evidence gaps. Use
+noteworthy cases and up to 20 entries each for context differences, unknown fields and evidence gaps.
+Candidate failures and errors come first, with changed or newly observed outcomes before unchanged ones.
+Other state changes follow, then remaining observations. Names break ties. This order does not establish
+a regression when the contexts differ. Use
 `--json` for the full lists, including unchanged passing cases.
 
 ## Checker scripts

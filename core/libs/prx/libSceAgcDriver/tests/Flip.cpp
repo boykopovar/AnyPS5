@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PresentMode.hpp"
 #include "prx/libSceAgcDriver/Execution/include/SwapchainImages.hpp"
 #include "prx/libc/include/Shutdown.hpp"
@@ -32,6 +33,16 @@
 #define APS5_CLOSE close
 #define APS5_FILENO fileno
 #endif
+
+namespace AgcDriver::DriverDetail {
+
+struct DriverTestAccess {
+    static bool FlipSubmissionHeld() {
+        return Driver::Get().flipHolders.load(std::memory_order_acquire) != 0;
+    }
+};
+
+}
 
 namespace {
 
@@ -598,6 +609,31 @@ void testCpuFlipBehindReadyingFlip() {
         check(order->changed.wait_for(lock, std::chrono::seconds(5), [&] { return order->entered; }), "the GPU flip did not reach its output");
     }
     cpuFlip(8);
+    if (APS5_ENABLE_TIMING_LOG) {
+        std::thread samePort([&] { cpuFlip(7); });
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (!AgcDriver::DriverDetail::DriverTestAccess::FlipSubmissionHeld() && std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
+        const bool heldSubmission = AgcDriver::DriverDetail::DriverTestAccess::FlipSubmissionHeld();
+        bool noneLanded = false;
+        {
+            std::lock_guard lock(order->mutex);
+            noneLanded = order->landed.empty();
+            order->block = false;
+        }
+        order->changed.notify_all();
+        samePort.join();
+        check(heldSubmission, "the CPU flip did not wait for the preceding queued flip");
+        check(noneLanded, "a profiled CPU flip bypassed the held GPU flip");
+        check(landedWithin(3, std::chrono::seconds(5)), "the profiled flips did not all reach their outputs");
+        {
+            std::lock_guard lock(order->mutex);
+            check(order->landed == std::vector<std::uint32_t>({71, 81, 72}), "the profiled flips reached their outputs out of order");
+        }
+        AgcDriverWaitIdle_nid_postfix();
+        AgcDriverUnregisterVideoOutput_nid_postfix(7, held);
+        AgcDriverUnregisterVideoOutput_nid_postfix(8, other);
+        return;
+    }
     check(landedWithin(1, std::chrono::seconds(5)), "a CPU flip waited for another port's flip that was still being readied");
     cpuFlip(7);
     {
