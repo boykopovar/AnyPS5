@@ -360,6 +360,20 @@ void FailedTrapResetsTheStreak() {
     Require(PromotedRange(0), "three hits in a row after a failed trap did not promote the range");
 }
 
+void FailedProbeTrapRetriesTheProbe() {
+    constexpr std::uint32_t Interval = 2;
+    const RingScope scope(true, Interval);
+    Promote(0, 0);
+    for (std::uint32_t store = 0; store < Interval; ++store) Require(StoredEagerly(0, 0), "a promoted range was trapped before its probe was due");
+    Require(Arm(0, false, 0) == ReadbackRings::Decision::Trap, "the due probe did not trap the range");
+    ReadbackRings::Disarm(RangeAt(0), RangeAt(0) + RangeBytes);
+    Require(PromotedRange(0), "a probe whose trap could not be installed demoted the range");
+    Require(Arm(0, false, 0) == ReadbackRings::Decision::Trap, "the label after a probe whose trap could not be installed copied the range back instead of probing it");
+    Require(ReadbackRings::Counts().probes == 1, "a probe whose trap could not be installed was counted");
+    HitRange(0, 0);
+    Require(PromotedRange(0) && StoredEagerly(0, 0), "a read of the retried probe did not keep the range promoted");
+}
+
 void HitCountsOnlyForItsOwnRange() {
     const RingScope scope(true, 1000);
     ReadFrames(0, PromoteAfter - 1, 0);
@@ -717,6 +731,7 @@ int main() {
         ProbeOpenAcrossFlipsDemotes();
         LateHitStartsNoStreak();
         FailedTrapResetsTheStreak();
+        FailedProbeTrapRetriesTheProbe();
         HitCountsOnlyForItsOwnRange();
         OnlyRecordedCopiesCountTowardTheProbe();
         WriteHitsAreNoReads();

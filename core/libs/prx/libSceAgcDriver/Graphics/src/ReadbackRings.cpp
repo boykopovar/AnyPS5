@@ -187,6 +187,10 @@ void Disarm(std::uint64_t begin, std::uint64_t end) {
     auto& table = Rings();
     std::lock_guard lock(table.mutex);
     if (auto* entry = find(table, begin, end)) {
+        if (entry->probing) {
+            entry->storesSinceProbe = probeEvery.load(std::memory_order_relaxed);
+            probes.fetch_sub(1, std::memory_order_relaxed);
+        }
         entry->armed = false;
         entry->probing = false;
         entry->streak = 0;
