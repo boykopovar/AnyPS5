@@ -356,18 +356,29 @@ ProfileResolution ResolveProfiles(const ProfileCapabilities& capabilities, const
         for (const auto& option : group.options)
             for (const auto& setting : option.settings) optionsOf[setting.first].push_back(option.name);
         std::string top;
-        for (const auto& [name, options] : optionsOf) {
-            const auto found = chosen.find(name);
-            if (found != chosen.end() && (top.empty() || outranks(found->second, chosen.at(top)))) top = name;
+        std::string winner;
+        for (const auto& option : group.options) {
+            for (const auto& setting : option.settings) {
+                if (top.empty() && environment.value && environment.value(setting.first)) {
+                    top = setting.first;
+                    winner = "the environment";
+                }
+            }
         }
-        if (top.empty()) continue;
+        if (top.empty()) {
+            for (const auto& [name, options] : optionsOf) {
+                const auto found = chosen.find(name);
+                if (found != chosen.end() && (top.empty() || outranks(found->second, chosen.at(top)))) top = name;
+            }
+            if (top.empty()) continue;
+            winner = chosen.at(top).origin;
+        }
         const auto& kept = optionsOf.at(top);
         for (const auto& [name, options] : optionsOf) {
             const auto found = chosen.find(name);
             if (name == top || found == chosen.end()) continue;
             if (std::any_of(options.begin(), options.end(), [&](const auto& option) { return std::find(kept.begin(), kept.end(), option) != kept.end(); })) continue;
-            const auto& winner = chosen.at(top);
-            resolution.dropped.push_back(name + ": dropped, " + found->second.value + " from " + found->second.origin + " conflicts in " + group.name + " with " + top + " from " + winner.origin);
+            resolution.dropped.push_back(name + ": dropped, " + found->second.value + " from " + found->second.origin + " conflicts in " + group.name + " with " + top + " from " + winner);
             chosen.erase(found);
         }
     }

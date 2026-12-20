@@ -189,6 +189,22 @@ void DrawInputsResolveAsOneGroup() {
     std::vector<AgcDriver::Profile> same{AgcDriver::ParseProfile("[strategies]\ndraw_inputs = in_place\n[settings]\nAPS5_NO_DRAW_INPUTS_IN_PLACE = 1\n", "defaults.profile", false)};
     const auto direct = AgcDriver::ResolveProfiles(Capabilities(), same, NoEnvironment());
     Check(Setting(direct, "APS5_DRAW_INPUTS_IN_PLACE") == nullptr && Setting(direct, "APS5_NO_DRAW_INPUTS_IN_PLACE") != nullptr, "a direct setting did not win over the strategy of the same file");
+    AgcDriver::ProfileEnvironment copiedEnvironment;
+    copiedEnvironment.value = [](const std::string& name) -> std::optional<std::string> {
+        if (name == "APS5_NO_DRAW_INPUTS_IN_PLACE") return std::string("1");
+        return std::nullopt;
+    };
+    const auto environment = AgcDriver::ResolveProfiles(Capabilities(), profiles, copiedEnvironment);
+    const auto* kept = Setting(environment, "APS5_NO_DRAW_INPUTS_IN_PLACE");
+    Check(kept != nullptr && kept->environment && kept->value == "1" && Setting(environment, "APS5_DRAW_INPUTS_IN_PLACE") == nullptr, "a profile choice replaced the environment's copied draw inputs in the report");
+    Check(environment.dropped.size() == 1 && environment.dropped[0] == "APS5_DRAW_INPUTS_IN_PLACE: dropped, 1 from strategy draw_inputs=in_place from mine.profile (user) conflicts in draw_inputs with APS5_NO_DRAW_INPUTS_IN_PLACE from the environment", "the in-place choice the environment overrides was not reported as dropped");
+    AgcDriver::ProfileEnvironment inPlaceEnvironment;
+    inPlaceEnvironment.value = [](const std::string& name) -> std::optional<std::string> {
+        if (name == "APS5_DRAW_INPUTS_IN_PLACE") return std::string("1");
+        return std::nullopt;
+    };
+    const auto inPlace = AgcDriver::ResolveProfiles(Capabilities(), lower, inPlaceEnvironment);
+    Check(Setting(inPlace, "APS5_NO_DRAW_INPUTS_IN_PLACE") == nullptr && Setting(inPlace, "APS5_DRAW_INPUTS_IN_PLACE")->environment, "a profile copied setting stayed over the environment's in-place choice");
     std::vector<AgcDriver::Profile> staging{AgcDriver::ParseProfile("[strategies]\naddress_staging = in_place\n", "defaults.profile", false)};
     const auto together = AgcDriver::ResolveProfiles(Capabilities(), staging, NoEnvironment());
     Check(Setting(together, "APS5_NO_BDA_STAGING") != nullptr && Setting(together, "APS5_NO_ATOMIC_STAGING") != nullptr && together.dropped.empty(), "variables of one option were dropped as conflicting");
