@@ -98,6 +98,10 @@ std::vector<std::uint8_t> MacOsMachOPatcher::Patch(std::vector<std::uint8_t> sou
     input.Rebases = relocations.BaseRelocations;
     input.TlsModuleSlots = relocations.TlsModuleRelocations;
     for (const auto& import : relocations.Imports) {
+        if (import.RelocationType == 16 || import.RelocationType == 17) {
+            input.TlsImports.push_back({"_" + import.Name, import.TargetRva, import.RelocationType == 16, static_cast<std::int64_t>(import.Addend)});
+            continue;
+        }
         const auto name = import.Name == "vNe1w4diLCs" ? std::string("Aps5GuestTlsGetAddr_nid_no_patch") : import.Name;
         input.Binds.push_back({"_" + name, import.TargetRva, static_cast<std::int64_t>(import.Addend), import.Weak});
         if (traceImports && import.Function && import.Addend == 0 && !import.Name.empty())
