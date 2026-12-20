@@ -9371,16 +9371,18 @@ void StorageTexture::storeLayers(const std::vector<bool>& layers) {
         if (!advances && adjacent.empty() && shadowed.empty()) return;
         const auto now = memoizedCollect ? GuestMemory::CollectWrites(firstStored, static_cast<std::size_t>(lastStored - firstStored)) : GuestMemory::CollectWritesUncached(firstStored, static_cast<std::size_t>(lastStored - firstStored));
         for (std::uint32_t layer = 0; layer < trackedLayers; ++layer) {
-            if (layers[layer] && !skippedLayer[layer] && cpuSince != 0u) {
-                const auto begin = layerBegin(layer);
-                const auto bytes = static_cast<std::size_t>(layerBytes(layer));
-                if (GuestMemory::Watched(begin, bytes) && !GuestMemory::CpuUnchangedSinceLastCollect(begin, bytes, cpuSince) && !GuestMemory::EqualsCommittedUnsynced(begin, std::span<const std::byte>(original).subspan(static_cast<std::size_t>(begin - descriptor.baseAddress), bytes))) {
-                    skippedLayer[layer] = true;
-                    layerOriginal[layer] = false;
-                }
-            }
             if (layers[layer] && !skippedLayer[layer]) {
-                layerGeneration[layer] = collectedLayerGeneration(layer, now, !memoizedCollect);
+                const auto generation = collectedLayerGeneration(layer, now, !memoizedCollect);
+                if (cpuSince != 0u) {
+                    const auto begin = layerBegin(layer);
+                    const auto bytes = static_cast<std::size_t>(layerBytes(layer));
+                    if (GuestMemory::Watched(begin, bytes) && !GuestMemory::CpuUnchangedSinceLastCollect(begin, bytes, cpuSince) && !GuestMemory::EqualsCommittedUnsynced(begin, std::span<const std::byte>(original).subspan(static_cast<std::size_t>(begin - descriptor.baseAddress), bytes))) {
+                        skippedLayer[layer] = true;
+                        layerOriginal[layer] = false;
+                        continue;
+                    }
+                }
+                layerGeneration[layer] = generation;
                 forgetUnwatchHash(layer, 1);
                 if (memoizedCollect && baselineHeld()) {
                     baselineDue[layer] = true;

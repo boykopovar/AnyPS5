@@ -2222,6 +2222,7 @@ std::atomic<std::uint64_t> nextCollectEpoch{1};
 struct CollectEpochSlot {};
 std::atomic<std::uint64_t> lastBumpedEpoch{0};
 std::atomic<void (*)(int)> observationHook{nullptr};
+std::atomic<void (*)(std::uint64_t, std::size_t)> conditionalStoreHook{nullptr};
 
 std::uint64_t currentCollectEpoch() {
     if (const auto epoch = HostThreadSlot<std::uint64_t, CollectEpochSlot>::Get(); epoch != 0) return epoch;
@@ -2603,6 +2604,10 @@ std::uint64_t CollectWritesUncached(std::uint64_t address, std::size_t bytes) {
 
 void SetObservationHookForTest(void (*hook)(int point)) {
     observationHook.store(hook, std::memory_order_release);
+}
+
+void SetConditionalStoreHookForTest(void (*hook)(std::uint64_t address, std::size_t bytes)) {
+    conditionalStoreHook.store(hook, std::memory_order_release);
 }
 
 std::uint64_t WriteGeneration() {
@@ -4913,6 +4918,35 @@ static bool writeChanged(std::uint64_t address, std::span<const std::byte> curre
             if (tracker.watched && tracker.covers(address, size) && !tracker.cpuUnchanged(address, size, cpuUnchangedSince) && std::memcmp(destination, original.data(), size) != 0) {
                 refused = true;
                 return OwnStoreRanges{};
+            }
+            if (tracker.watched && tracker.covers(address, size)) {
+                if (const auto hook = conditionalStoreHook.load(std::memory_order_acquire)) hook(address, size);
+                const auto exchange = [&](std::size_t index) {
+                    if (current[index] == original[index]) return;
+                    auto expected = std::to_integer<std::uint8_t>(original[index]);
+                    if (std::atomic_ref<std::uint8_t>(*reinterpret_cast<std::uint8_t*>(destination + index)).compare_exchange_strong(expected, std::to_integer<std::uint8_t>(current[index]))) appendStored(exactStored, address + index, address + index + 1);
+                    else refused = true;
+                };
+                std::size_t next = 0;
+                for (; next < size && ((address + next) & 7u) != 0u; ++next) exchange(next);
+                for (; next + 8 <= size; next += 8) {
+                    std::uint64_t wanted, held;
+                    std::memcpy(&wanted, current.data() + next, 8);
+                    std::memcpy(&held, original.data() + next, 8);
+                    if (wanted == held) continue;
+                    if (!std::atomic_ref<std::uint64_t>(*reinterpret_cast<std::uint64_t*>(destination + next)).compare_exchange_strong(held, wanted)) {
+                        for (std::size_t index = next; index < next + 8; ++index) exchange(index);
+                        continue;
+                    }
+                    for (std::size_t index = next; index < next + 8; ++index) {
+                        if (current[index] != original[index]) appendStored(exactStored, address + index, address + index + 1);
+                    }
+                }
+                for (; next < size; ++next) exchange(next);
+                for (const auto& [begin, end] : exactStored) {
+                    for (auto index = static_cast<std::size_t>(begin - address); index < static_cast<std::size_t>(end - address) && index < image.size(); ++index) image[index] = current[index];
+                }
+                return OwnStoreRanges{exactStored};
             }
         }
         std::size_t at = 0;

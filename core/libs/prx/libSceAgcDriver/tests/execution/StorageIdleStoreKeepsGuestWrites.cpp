@@ -44,12 +44,21 @@ std::atomic<std::uint64_t> hookCalls{0};
 std::atomic<std::uint64_t> hookBegin{0};
 std::atomic<std::uint64_t> hookEnd{0};
 std::atomic<std::uint64_t> refreshesUnchanged{0};
+std::atomic<bool> storeHookArmed{false};
 
 void GuestWritesDuringRoundTrip(std::uint64_t, std::size_t) {
     hookCalls.fetch_add(1, std::memory_order_relaxed);
     const auto begin = hookBegin.load(std::memory_order_relaxed);
     const auto end = hookEnd.load(std::memory_order_relaxed);
     if (begin < end) std::memset(reinterpret_cast<void*>(static_cast<std::uintptr_t>(begin)), GuestPattern, static_cast<std::size_t>(end - begin));
+}
+
+void GuestWritesDuringStore(std::uint64_t address, std::size_t bytes) {
+    const auto begin = hookBegin.load(std::memory_order_relaxed);
+    const auto end = hookEnd.load(std::memory_order_relaxed);
+    if (begin < address || begin >= address + bytes || !storeHookArmed.exchange(false, std::memory_order_relaxed)) return;
+    hookCalls.fetch_add(1, std::memory_order_relaxed);
+    std::memset(reinterpret_cast<void*>(static_cast<std::uintptr_t>(begin)), GuestPattern, static_cast<std::size_t>(end - begin));
 }
 
 void CountUnchangedRefresh(std::uint64_t, std::size_t) {
@@ -203,6 +212,21 @@ int main() {
         hookCalls.store(0, std::memory_order_relaxed);
         hookBegin.store(unitBegin, std::memory_order_relaxed);
         hookEnd.store(unitBegin + 0x1000, std::memory_order_relaxed);
+        storeHookArmed.store(true, std::memory_order_relaxed);
+        AgcDriver::GuestMemory::SetConditionalStoreHookForTest(&GuestWritesDuringStore);
+        IdleStore();
+        AgcDriver::GuestMemory::SetConditionalStoreHookForTest(nullptr);
+        Require(hookCalls.load(std::memory_order_relaxed) == 1, "idle store guest writes: the idle store did not reach the unit's checked store");
+        std::vector<std::byte> during(0x1000);
+        AgcDriver::GuestMemory::Read(unitBegin, during);
+        const auto duringLost = CountNot(during, GuestPattern);
+        std::printf("idle store guest writes: %zu of %zu bytes the guest wrote between a unit's check and its store were overwritten\n", duringLost, during.size());
+        Require(duringLost == 0, "idle store guest writes: the idle store overwrote bytes the guest wrote after the unit's check");
+
+        Produce(surface);
+        hookCalls.store(0, std::memory_order_relaxed);
+        hookBegin.store(unitBegin, std::memory_order_relaxed);
+        hookEnd.store(unitBegin + 0x1000, std::memory_order_relaxed);
         StorageTexture::SetStoreSettleHookForTest(&GuestWritesDuringRoundTrip);
         IdleStore();
         StorageTexture::SetStoreSettleHookForTest(nullptr);
@@ -262,6 +286,7 @@ int main() {
         StorageTexture::SetStoreRoundTripHookForTest(nullptr);
         StorageTexture::SetStoreSettleHookForTest(nullptr);
         StorageTexture::SetRefreshUnchangedHookForTest(nullptr);
+        AgcDriver::GuestMemory::SetConditionalStoreHookForTest(nullptr);
         std::cerr << error.what() << "\n";
         AgcDriverShutdown_nid_postfix();
         return 1;
