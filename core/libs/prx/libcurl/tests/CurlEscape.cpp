@@ -114,6 +114,11 @@ static void CheckValid() {
     Check(encoded != nullptr && std::strcmp(encoded, "A%00B") == 0);
     curl_free(encoded);
 
+    const std::string longInput(300, 'a');
+    encoded = curl_easy_escape(nullptr, longInput.c_str(), 300);
+    Check(encoded != nullptr && std::strcmp(encoded, longInput.c_str()) == 0);
+    curl_free(encoded);
+
     Check(curl_easy_escape(nullptr, "input", -1) == nullptr);
     Check(curl_easy_unescape(nullptr, "input", -1, &outputLength) == nullptr);
     Check(Throws([&] { curl_easy_escape(nullptr, nullptr, 0); }));
@@ -125,9 +130,11 @@ static void CheckUnmapped() {
     auto* unmappedLength = reinterpret_cast<int*>(0x10);
     Check(Faults([&] { curl_easy_escape(nullptr, unmapped, 0); }));
     Check(Faults([&] { curl_easy_escape(nullptr, unmapped, 1); }));
+    Check(Faults([&] { curl_easy_escape(nullptr, unmapped, 2147483647); }));
     Check(Faults([&] { curl_escape(unmapped, 0); }));
     Check(Faults([&] { curl_easy_unescape(nullptr, unmapped, 0, nullptr); }));
     Check(Faults([&] { curl_easy_unescape(nullptr, unmapped, 1, nullptr); }));
+    Check(Faults([&] { curl_easy_unescape(nullptr, unmapped, 2147483647, nullptr); }));
     Check(Faults([&] { curl_unescape(unmapped, 0); }));
     Check(Faults([&] { curl_easy_unescape(nullptr, "a%20b", 0, unmappedLength); }));
     Check(curl_easy_escape(nullptr, unmapped, -1) == nullptr);
