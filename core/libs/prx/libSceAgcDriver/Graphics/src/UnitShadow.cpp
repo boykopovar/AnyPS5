@@ -167,8 +167,10 @@ struct UnitShadow {
     }
     void RebuildLiveRanges() {
         liveRanges.clear();
-        rangesDirty = false;
-        if (liveUnits == 0) return;
+        if (liveUnits == 0) {
+            rangesDirty = false;
+            return;
+        }
         const auto total = Units();
         const auto append = [&](std::uint64_t runFirst, std::uint64_t runLast) {
             const auto begin = UnitRange(runFirst).first;
@@ -195,6 +197,7 @@ struct UnitShadow {
                 word &= ~((~std::uint64_t{0} >> (64u - runLen)) << startBit);
             }
         }
+        rangesDirty = false;
     }
     void Recount() {
         std::fill(liveBits.begin(), liveBits.end(), 0);
