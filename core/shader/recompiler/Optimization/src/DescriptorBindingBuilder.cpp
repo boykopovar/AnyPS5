@@ -313,7 +313,7 @@ void RequireShaderMinLod(const ShaderInfo& info, const ResourceSnapshot& snapsho
         const auto& words = snapshot.samplers.at(pair.sampler).dwords;
         const bool unnormalized = (words[0] & ForceUnnormalizedBit) != 0u;
         const bool mipmapped = !unnormalized && ((words[2] >> 26u) & 3u) != 0u;
-        const auto maxLod = mipmapped ? (words[1] >> 12u) & 0xfffu : 0u;
+        const auto maxLod = mipmapped ? SamplerMaxLod(words[1]) : 0u;
         if (!unnormalized && maxLod == 0u) {
             if (((words[2] >> 20u) & 3u) != ((words[2] >> 22u) & 3u)) fail(prefix + " and " + name + ", which holds the LOD at 0, has different magnification and minification filters, between which the clamp moves the choice, which is not implemented");
             for (const auto& other : info.sampledPairs) {
@@ -519,7 +519,7 @@ DescriptorBindingPlan DescriptorBindingBuilder::Prepare(const IrBindingLayout& l
         if ((info.samplers[index].uses & SamplerUseGatherLod) != 0u && info.samplers[index].table == NoTable) {
             const auto& words = snapshot.samplers.at(index).dwords;
             const auto mipNone = ((words[2] >> 26u) & 3u) == 0u;
-            const auto state = (words[1] & 0xffffffu) | ((words[0] & 0x3fu) << 24u) | (mipNone ? 1u << 30u : 0u);
+            const auto state = SamplerMinLod(words[1]) | (SamplerMaxLod(words[1]) << 12u) | ((words[0] & 0x3fu) << 24u) | (mipNone ? 1u << 30u : 0u);
             const auto bias = static_cast<float>(static_cast<std::int32_t>(((words[2] & 0x3fffu) ^ 0x2000u) - 0x2000u)) / 256.0f;
             plan.specialization.push_back({PipelineSpecialization::GatherLodBase + index, state});
             plan.specialization.push_back({PipelineSpecialization::GatherLodBiasBase + index, std::bit_cast<std::uint32_t>(bias)});

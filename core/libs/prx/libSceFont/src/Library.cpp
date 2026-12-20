@@ -491,8 +491,12 @@ int APS5_VABI sceFontSetFontsOpenMode(FontLibrary library, std::uint32_t openMod
 }
 
 int APS5_VABI sceFontSupportGlyphs(const FontGlyphSupport* support) {
-    const auto* tags = reinterpret_cast<const std::uint16_t*>(support);
-    if (!tags || tags[0] != 0x0F1F) return SCE_FONT_ERROR_INVALID_PARAMETER;
+    if (!support) return SCE_FONT_ERROR_INVALID_PARAMETER;
+    std::array<std::uint16_t, 3> tags{};
+    const int savedErrno = errno;
+    const bool copied = CopyInGuest(tags, reinterpret_cast<const std::array<std::uint16_t, 3>*>(support));
+    errno = savedErrno;
+    if (!copied || tags[0] != 0x0F1F) return SCE_FONT_ERROR_INVALID_PARAMETER;
     if (tags[2] != 0x0F03) return SCE_FONT_ERROR_FATAL;
     for (;;) {
         std::uint32_t current = glyphSupportLock.load(std::memory_order_acquire);

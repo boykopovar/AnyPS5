@@ -2531,9 +2531,9 @@ void EmitSetAttribute(SpirvValueEmitContext& ctx, const IrValue& inst) {
             value = state.registrationModules ? EmitValueIfElse(state, EmitCompareU32Constant(state, spv::OpIEqual, EmitAndConstant(state, mapping, 0xffu), identityMapping), vectorType, [&] { return exported; }, mapped) : mapped();
             if (exp.index == 0u && !uintOutput && AlphaToCoverage(state)) {
                 if (preserveInactive) {
-                    EmitIfCondition(state, exec, [&]() { StoreAlphaCoverage(state, value); });
+                    EmitIfCondition(state, exec, [&]() { StoreAlphaCoverage(state, exported); });
                 } else {
-                    StoreAlphaCoverage(state, value);
+                    StoreAlphaCoverage(state, exported);
                 }
             }
             const auto mode = MrtOutputMode(state, exp);
