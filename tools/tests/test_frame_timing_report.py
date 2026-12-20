@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import frame_timing_report
@@ -65,6 +66,43 @@ class FrameTimingReportTest(unittest.TestCase):
                             os.close(writer)
                         self.assertEqual(result.returncode, expected, result.stderr)
                         self.assertEqual(result.stderr, b'')
+
+    def test_failed_pipe_redirect_falls_back_to_a_discarding_sink(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'frame-timing.log'
+            path.write_text(''.join(LOG), encoding='utf-8')
+
+            class BrokenPipe:
+                def write(self, text):
+                    raise BrokenPipeError(32, 'broken pipe')
+
+                def flush(self):
+                    raise BrokenPipeError(32, 'broken pipe')
+
+                def fileno(self):
+                    return 1
+
+            for operation in ('open', 'dup2'):
+                with self.subTest(operation=operation):
+                    broken = BrokenPipe()
+                    original = sys.stdout
+                    sys.stdout = broken
+                    try:
+                        with contextlib.redirect_stderr(io.StringIO()):
+                            if operation == 'open':
+                                with patch.object(frame_timing_report.os, 'open', side_effect=OSError(24, 'too many open files')):
+                                    status = frame_timing_report.main([str(path), '--json'])
+                            else:
+                                devnull = os.open(os.devnull, os.O_WRONLY)
+                                with patch.object(frame_timing_report.os, 'open', return_value=devnull), \
+                                        patch.object(frame_timing_report.os, 'dup2', side_effect=OSError(22, 'invalid argument')):
+                                    status = frame_timing_report.main([str(path), '--json'])
+                        self.assertEqual(status, 0)
+                        self.assertIsNot(sys.stdout, broken)
+                        sys.stdout.write('')
+                        sys.stdout.flush()
+                    finally:
+                        sys.stdout = original
 
     def test_cli_window_boundaries(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -2,6 +2,7 @@
 import argparse
 from decimal import Decimal, InvalidOperation
 import errno
+import io
 import json
 import os
 import re
@@ -102,11 +103,21 @@ def main(argv=None):
     except OSError as error:
         if not (isinstance(error, BrokenPipeError) or (sys.platform == 'win32' and error.errno == errno.EINVAL)):
             parser.error(str(error))
-        devnull = os.open(os.devnull, os.O_WRONLY)
+        redirected = False
         try:
-            os.dup2(devnull, sys.stdout.fileno())
-        finally:
-            os.close(devnull)
+            devnull = os.open(os.devnull, os.O_WRONLY)
+        except OSError:
+            devnull = None
+        if devnull is not None:
+            try:
+                os.dup2(devnull, sys.stdout.fileno())
+                redirected = True
+            except (AttributeError, OSError, ValueError):
+                pass
+            finally:
+                os.close(devnull)
+        if not redirected:
+            sys.stdout = io.StringIO()
     return 0 if frames else 1
 
 
