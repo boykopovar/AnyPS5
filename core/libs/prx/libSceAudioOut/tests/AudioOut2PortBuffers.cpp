@@ -343,7 +343,7 @@ void TestRenderingSizedByLevelStaysWithinQueueDepth() {
 
 void TestBufferReusedAcrossPortsKeepsEachPortsGrain(bool advanced) {
     const auto voice = Grain(0.01f);
-    const std::vector<float> silence(voice.size(), 0.0f);
+    const auto effect = Grain(0.02f);
     auto shared = voice;
     const auto played = Play([&](AudioOut2ContextHandle context, AudioOut2PortHandle port) {
         AudioOut2PortParam portParams{};
@@ -353,14 +353,19 @@ void TestBufferReusedAcrossPortsKeepsEachPortsGrain(bool advanced) {
         AudioOut2PortHandle other = 0;
         Require(sceAudioOut2PortCreate(context, &portParams, &other) == 0);
         SetData(port, shared.data());
-        shared = silence;
+        std::fill(shared.begin(), shared.end(), 0.0f);
+        SetData(other, shared.data());
+        if (advanced) Require(sceAudioOut2ContextAdvance(context) == 0);
+        Require(sceAudioOut2ContextPush(context, 1) == 0);
+        SetData(port, shared.data());
+        std::copy(effect.begin(), effect.end(), shared.begin());
         SetData(other, shared.data());
         if (advanced) Require(sceAudioOut2ContextAdvance(context) == 0);
         Require(sceAudioOut2ContextPush(context, 1) == 0);
         SetData(port, nullptr);
         SetData(other, nullptr);
     }, advanced);
-    RequirePlayed(played, {&voice});
+    RequirePlayed(played, {&voice, &effect});
 }
 
 void TestNonFiniteContributionsDoNotPoisonStereoMix() {
