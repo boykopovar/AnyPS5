@@ -3222,8 +3222,8 @@ void SetResultMemoBudget(std::uint64_t bytes) {
     if (bytes != 0 && resultMemoCounters().heldBytes.load(std::memory_order_relaxed) > bytes) trimResultMemo();
 }
 
-std::uint64_t MaskedResultMemoKey(const RecompileRequest& request, const ResourceSnapshot& snapshot) {
-    return snapshotHash(request, snapshot, true);
+std::uint64_t MaskedResultMemoKey(const RecompileRequest& request, const ResourceSnapshot& snapshot, const ShaderInfo& info) {
+    return snapshotHash(request, snapshot, info, true);
 }
 
 void SetResultMemoTrimHook(std::function<void()> hook) {

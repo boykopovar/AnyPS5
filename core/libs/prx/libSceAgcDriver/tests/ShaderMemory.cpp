@@ -896,17 +896,17 @@ void verifyResultMemoImageAddress() {
         SetResultMemoBudget(0u);
         const auto full = compile(moved);
         require(!full.hit && full.inserted && sameBindings(*full.result, *patched.result), "result memo image address: the patched result differs from materializing the moved image in full");
-        const auto far = imageAt(textureAddress(textures[1]) ^ (1ull << 40u), 3u);
-        require((far[1] & 0xffu) != (moved[1] & 0xffu) && (far[1] & ~0xffu) == (moved[1] & ~0xffu), "result memo image address: the far image does not differ in address bits 40 to 47 only");
-        const auto patchedFar = compile(far);
-        require(!patchedFar.hit && !patchedFar.inserted, "result memo image address: an image that moved across address bits 40 to 47 was materialized again instead of patched from the memo");
-        const auto farWords = imageWords(*patchedFar.result);
-        require(farWords.empty() || (std::equal(far.begin(), far.begin() + 2, farWords.begin()) && farWords[2] == far[2]), "result memo image address: the patched result does not hold address bits 40 to 47 of the moved image");
-        require(!metadata || holdsAddress(shaderDataWords(*patchedFar.result), far), "result memo image address: the patched shader data does not hold address bits 40 to 47 of the moved image");
+        const auto highMoved = imageAt(textureAddress(textures[1]) ^ (1ull << 40u), 3u);
+        require((highMoved[1] & 0xffu) != (moved[1] & 0xffu) && (highMoved[1] & ~0xffu) == (moved[1] & ~0xffu), "result memo image address: the high-bits image does not differ in address bits 40 to 47 only");
+        const auto patchedHigh = compile(highMoved);
+        require(!patchedHigh.hit && !patchedHigh.inserted, "result memo image address: an image that moved across address bits 40 to 47 was materialized again instead of patched from the memo");
+        const auto highWords = imageWords(*patchedHigh.result);
+        require(highWords.empty() || (std::equal(highMoved.begin(), highMoved.begin() + 2, highWords.begin()) && highWords[2] == highMoved[2]), "result memo image address: the patched result does not hold address bits 40 to 47 of the moved image");
+        require(!metadata || holdsAddress(shaderDataWords(*patchedHigh.result), highMoved), "result memo image address: the patched shader data does not hold address bits 40 to 47 of the moved image");
         SetResultMemoBudget(1u);
         SetResultMemoBudget(0u);
-        const auto fullFar = compile(far);
-        require(!fullFar.hit && fullFar.inserted && sameBindings(*fullFar.result, *patchedFar.result), "result memo image address: the result patched across address bits 40 to 47 differs from materializing it in full");
+        const auto fullHigh = compile(highMoved);
+        require(!fullHigh.hit && fullHigh.inserted && sameBindings(*fullHigh.result, *patchedHigh.result), "result memo image address: the result patched across address bits 40 to 47 differs from materializing it in full");
         const auto resized = compile(image(textures[2], 1u));
         require(!resized.hit && resized.inserted, "result memo image address: an image that changed more than its address was patched from the memo");
     }
@@ -941,15 +941,16 @@ void verifyResultMemoMaskedTableViews() {
         return result;
     };
     const RecompileRequest request{};
-    const auto fourLayers = MaskedResultMemoKey(request, snapshot(3u, 0x1000u));
-    require(MaskedResultMemoKey(request, snapshot(3u, 0x2000u)) == fourLayers, "result memo masked table views: a direct image that only moved changed the masked key");
-    require(MaskedResultMemoKey(request, snapshot(1u, 0x1000u)) != fourLayers, "result memo masked table views: a table image whose normalized layer count changed kept the masked key");
+    const ShaderInfo info{};
+    const auto fourLayers = MaskedResultMemoKey(request, snapshot(3u, 0x1000u), info);
+    require(MaskedResultMemoKey(request, snapshot(3u, 0x2000u), info) == fourLayers, "result memo masked table views: a direct image that only moved changed the masked key");
+    require(MaskedResultMemoKey(request, snapshot(1u, 0x1000u), info) != fourLayers, "result memo masked table views: a table image whose normalized layer count changed kept the masked key");
     auto other = snapshot(3u, 0x1000u);
     other.tables.tables[0].resourceViews[0].resource = 2u;
-    require(MaskedResultMemoKey(request, other) != fourLayers, "result memo masked table views: a table view of another resource kept the masked key");
+    require(MaskedResultMemoKey(request, other, info) != fourLayers, "result memo masked table views: a table view of another resource kept the masked key");
     auto dropped = snapshot(3u, 0x1000u);
     dropped.tables.tables[0].resourceViews.clear();
-    require(MaskedResultMemoKey(request, dropped) != fourLayers, "result memo masked table views: a table without normalized views kept the masked key");
+    require(MaskedResultMemoKey(request, dropped, info) != fourLayers, "result memo masked table views: a table without normalized views kept the masked key");
 }
 
 std::uint64_t resultMemoRoundMisses(std::uint32_t first, std::uint32_t count) {
