@@ -161,6 +161,25 @@ void TestCustomTable() {
     const size_t length = _CStrftime_nid_postfix(buffer, sizeof(buffer), nullptr, &time, &names);
     REQUIRE(length == std::strlen("2020/01/01"));
     REQUIRE(std::strcmp(buffer, "2020/01/01") == 0);
+
+    static constexpr char trailingPercentFormats[] = "|%|%m|%H|%I";
+    names.formats = trailingPercentFormats;
+    names.dateTimeFormat = trailingPercentFormats;
+    names.dateFormat = trailingPercentFormats;
+    names.timeFormat = trailingPercentFormats;
+    names.timeFormatAmPm = trailingPercentFormats;
+    Check("%cY", &names, "%Y");
+}
+
+void TestOutOfRangeNames() {
+    GuestTm time = MakeTime();
+    time.tm_wday = 2147483647;
+    time.tm_mon = -2147483647 - 1;
+    char buffer[32];
+    std::memset(buffer, '#', sizeof(buffer));
+    const size_t length = _CStrftime_nid_postfix(buffer, sizeof(buffer), "%a|%A|%b|%B", &time, DefaultNames());
+    REQUIRE(length == 3);
+    REQUIRE(std::strcmp(buffer, "|||") == 0);
 }
 
 void TestUnreadableFormat() {
@@ -189,6 +208,7 @@ int main() {
     TestNullNames();
     TestDefaultTable();
     TestCustomTable();
+    TestOutOfRangeNames();
     TestUnreadableFormat();
     TestLongLiteralFormat();
     std::puts("guest libc internal cstrftime tests passed");

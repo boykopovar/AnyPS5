@@ -120,8 +120,12 @@ CStrftimeNames CStrftimeCopyNames(const GuestLocale::TimeInfo* names) {
 void CStrftimeExpand(std::string& rewritten, const std::string& format, const CStrftimeNames& names, const GuestTm& time, int depth) {
     if (depth > 8) throw std::invalid_argument("_CStrftime: a time information pattern is nested too deeply");
     for (std::size_t index = 0; index < format.size(); ++index) {
-        if (format[index] != '%' || index + 1 == format.size()) {
+        if (format[index] != '%') {
             rewritten.push_back(format[index]);
+            continue;
+        }
+        if (index + 1 == format.size()) {
+            rewritten.append("%%");
             continue;
         }
         std::size_t conversion = index + 1;
@@ -137,10 +141,10 @@ void CStrftimeExpand(std::string& rewritten, const std::string& format, const CS
         if (code == 'c' || code == 'x' || code == 'X' || code == 'r') {
             const int field = code == 'c' ? 0 : code == 'x' ? 1 : code == 'X' ? 2 : 3;
             CStrftimeExpand(rewritten, CStrftimeTableField(era ? names.eraFormats : names.formats, field), names, time, depth + 1);
-        } else if (code == 'a') CStrftimeAppendLiteral(rewritten, CStrftimeTableField(names.days, 2 * time.tm_wday));
-        else if (code == 'A') CStrftimeAppendLiteral(rewritten, CStrftimeTableField(names.days, 2 * time.tm_wday + 1));
-        else if (code == 'b' || code == 'h') CStrftimeAppendLiteral(rewritten, CStrftimeTableField(names.months, 2 * time.tm_mon));
-        else if (code == 'B') CStrftimeAppendLiteral(rewritten, CStrftimeTableField(names.months, 2 * time.tm_mon + 1));
+        } else if (code == 'a') CStrftimeAppendLiteral(rewritten, time.tm_wday >= 0 && time.tm_wday <= 6 ? CStrftimeTableField(names.days, 2 * time.tm_wday) : std::string());
+        else if (code == 'A') CStrftimeAppendLiteral(rewritten, time.tm_wday >= 0 && time.tm_wday <= 6 ? CStrftimeTableField(names.days, 2 * time.tm_wday + 1) : std::string());
+        else if (code == 'b' || code == 'h') CStrftimeAppendLiteral(rewritten, time.tm_mon >= 0 && time.tm_mon <= 11 ? CStrftimeTableField(names.months, 2 * time.tm_mon) : std::string());
+        else if (code == 'B') CStrftimeAppendLiteral(rewritten, time.tm_mon >= 0 && time.tm_mon <= 11 ? CStrftimeTableField(names.months, 2 * time.tm_mon + 1) : std::string());
         else if (code == 'p') CStrftimeAppendLiteral(rewritten, CStrftimeTableField(names.amPm, time.tm_hour < 12 ? 0 : 1));
         else rewritten.append(format, index, conversion - index + 1);
         index = conversion;
