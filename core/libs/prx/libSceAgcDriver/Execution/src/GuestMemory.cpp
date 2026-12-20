@@ -2685,7 +2685,18 @@ std::uint64_t CollectWrittenBlocks(std::uint64_t address, std::size_t bytes, std
     std::uint64_t spanBegin = 0;
     std::uint64_t spanEnd = 0;
     const auto walkSpan = [&] {
-        if (spanEnd > spanBegin) walkWrites(tracker, spanBegin & ~std::uint64_t{WritePageBytes - 1}, (spanEnd + WritePageBytes - 1) & ~std::uint64_t{WritePageBytes - 1}, StampKind::Cpu);
+        if (spanEnd > spanBegin) {
+            const auto from = spanBegin & ~std::uint64_t{WritePageBytes - 1};
+            const auto to = (spanEnd + WritePageBytes - 1) & ~std::uint64_t{WritePageBytes - 1};
+            const auto lastBlock = tracker.blockOf(to - 1);
+            auto block = tracker.blockOf(from);
+            if (!walkWrites(tracker, from, to, StampKind::Cpu) && block != lastBlock) {
+                for (; block <= lastBlock; ++block) {
+                    const auto begin = tracker.blockBegin(block);
+                    walkWrites(tracker, std::max(from, begin), std::min<std::uint64_t>(to, begin + WriteBlockBytes), StampKind::Cpu);
+                }
+            }
+        }
         spanBegin = spanEnd = 0;
     };
     const auto extend = [&](std::uint64_t begin, std::uint64_t stop) {
