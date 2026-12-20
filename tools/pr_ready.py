@@ -311,7 +311,7 @@ def closed_with_label(repo, base="main"):
     seen = set()
     while True:
         args = ["api", "graphql", "-f", f"query={CLOSED_QUERY}", "-F", f"owner={owner}",
-                "-F", f"name={name}", "-f", f"label={QUEUE_LABEL}", "-F", f"base={base}"]
+                "-F", f"name={name}", "-f", f"label={QUEUE_LABEL}", "-f", f"base={base}"]
         if after:
             args += ["-f", f"after={after}"]
         page = json.loads(pr_labels.gh(*args))

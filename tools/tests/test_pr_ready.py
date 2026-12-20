@@ -455,6 +455,21 @@ class MainTests(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertIn("#7 is not an open pull request to AnyKyty", err)
 
+    def test_closed_with_label_passes_numeric_base_as_string(self):
+        captured = []
+        def fake(*args):
+            captured.append(args)
+            return json.dumps({"data": {"repository": {"pullRequests": {
+                "pageInfo": {"hasNextPage": False, "endCursor": None},
+                "nodes": [{"number": 42}]}}}})
+        with patch("pr_ready.pr_labels.gh", side_effect=fake):
+            self.assertEqual(pr_ready.closed_with_label("owner/repo", base="123"), [42])
+        self.assertEqual(len(captured), 1)
+        args = captured[0]
+        pairs = list(zip(args, args[1:]))
+        self.assertIn(("-f", "base=123"), pairs)
+        self.assertNotIn(("-F", "base=123"), pairs)
+
     def test_a_malformed_response_is_an_error(self):
         code, _, err = self.run_main([], [{"number": 7}], [])
         self.assertEqual(code, 2)
