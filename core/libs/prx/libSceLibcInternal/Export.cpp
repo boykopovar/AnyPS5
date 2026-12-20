@@ -149,23 +149,6 @@ int APS5_VABI _ZNKSt9money_getIcSt19istreambuf_iteratorIcSt11char_traitsIcEEE8_G
     return 0;
 }
 
-
-int APS5_VABI _ZNKSt9money_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEE6do_getES3_S3_bRSt8ios_baseRNSt5_IosbIiE8_IostateERSbIwS2_SaIwEE_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI _ZNKSt9money_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEE6do_getES3_S3_bRSt8ios_baseRNSt5_IosbIiE8_IostateERe_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI _ZNKSt9money_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEE8_GetmfldERS3_S5_bRSt8ios_basePw_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-
 int APS5_VABI _ZNKSt9money_putIcSt19ostreambuf_iteratorIcSt11char_traitsIcEEE6do_putES3_bRSt8ios_basecRKSs_nid_postfix() {
     NotImplemented_nid_no_patch(__func__);
     return 0;
@@ -177,22 +160,6 @@ int APS5_VABI _ZNKSt9money_putIcSt19ostreambuf_iteratorIcSt11char_traitsIcEEE6do
 }
 
 int APS5_VABI _ZNKSt9money_putIcSt19ostreambuf_iteratorIcSt11char_traitsIcEEE8_PutmfldES3_bRSt8ios_basecbSsc_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-
-int APS5_VABI _ZNKSt9money_putIwSt19ostreambuf_iteratorIwSt11char_traitsIwEEE6do_putES3_bRSt8ios_basewRKSbIwS2_SaIwEE_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI _ZNKSt9money_putIwSt19ostreambuf_iteratorIwSt11char_traitsIwEEE6do_putES3_bRSt8ios_basewe_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI _ZNKSt9money_putIwSt19ostreambuf_iteratorIwSt11char_traitsIwEEE8_PutmfldES3_bRSt8ios_basewbSbIwS2_SaIwEEw_nid_postfix() {
     NotImplemented_nid_no_patch(__func__);
     return 0;
 }
@@ -220,24 +187,6 @@ APS5_EXPORT("9HILqEoh24E", sceLibcInternalPending4_109_nid_no_patch);
     FilesystemErrorTwoPaths_nid_no_patch(message, path1, path2, code);
 }
 APS5_EXPORT("Wut42WAe7Rw", sceLibcInternalPending4_123_nid_no_patch);
-
-int APS5_VABI sceLibcInternalPending4_130_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-APS5_EXPORT("mU88GYCirhI", sceLibcInternalPending4_130_nid_no_patch);
-
-int APS5_VABI sceLibcInternalPending4_140_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-APS5_EXPORT("BuxsERsopss", sceLibcInternalPending4_140_nid_no_patch);
-
-int APS5_VABI sceLibcInternalPending4_150_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-APS5_EXPORT("0OjBJZd9VeM", sceLibcInternalPending4_150_nid_no_patch);
 
 }
 
@@ -509,7 +458,6 @@ unsigned int APS5_VABI alarm_nid_postfix(unsigned int seconds) {
     return GuestAlarm_nid_no_patch(seconds);
 }
 
-
 int APS5_VABI _Atqexit_nid_postfix(void (APS5_VABI *func)()) {
     if (func == nullptr)
         return 0;
@@ -591,9 +539,8 @@ int APS5_VABI _Fail_s_nid_postfix() {
     return 0;
 }
 
-int APS5_VABI _Fgpos_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+std::int64_t APS5_VABI _Fgpos_nid_postfix(FileStream* stream, std::int64_t* position) {
+    return LibcFilePosition_nid_no_patch(stream, position);
 }
 
 int APS5_VABI _Fofind_nid_postfix() {
@@ -621,9 +568,8 @@ int APS5_VABI _Frprep_nid_postfix() {
     return 0;
 }
 
-int APS5_VABI _Fspos_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI _Fspos_nid_postfix(FileStream* stream, const std::int64_t* position, std::int64_t offset, int way) {
+    return LibcSetFilePosition_nid_no_patch(stream, position, offset, way);
 }
 
 int APS5_VABI _Fwprep_nid_postfix() {
