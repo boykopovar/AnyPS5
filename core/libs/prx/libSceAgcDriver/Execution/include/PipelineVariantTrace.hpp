@@ -48,6 +48,8 @@ public:
     static constexpr std::uint64_t LinesPerRun = 1500;
     static constexpr std::size_t TrackedPrograms = 65536;
     static constexpr std::uint64_t BootFileBytes = std::uint64_t{64} << 20u;
+    static constexpr std::size_t BootFileModules = std::size_t{1} << 18u;
+    static constexpr std::size_t TooManyModules = std::numeric_limits<std::size_t>::max();
     static constexpr std::string_view BootFileHeader = "aps5 specialization variants 1";
 
     struct Module {
@@ -152,6 +154,11 @@ public:
         throwForTest = true;
     }
 
+    void SetBootModuleLimitForTest(std::size_t modules) {
+        std::lock_guard lock(mutex);
+        bootModuleLimit = modules;
+    }
+
     [[nodiscard]] std::size_t RememberedModulesForTest() {
         std::lock_guard lock(mutex);
         std::size_t modules = 0;
@@ -250,6 +257,9 @@ private:
             } else if (const auto bad = loadBootFile(content, unfinished); bad == 1u) {
                 bootModules.clear();
                 return name + " is not a list of specialization variants" + untouched;
+            } else if (bad == TooManyModules) {
+                bootModules.clear();
+                return name + " holds more than " + counted(bootModuleLimit, "module") + ", more than a boot writes" + untouched;
             } else if (bad != 0u) {
                 bootModules.clear();
                 message = name + " has a record it cannot read (line " + std::to_string(bad) + "): nothing to compare this boot with";
@@ -277,6 +287,7 @@ private:
             return unwritten;
         }
         bootBytes = header.size();
+        bootRecords = 0;
         bootLock = std::move(fileLock);
         return message + "; this boot's modules are recorded in it";
     }
@@ -309,9 +320,14 @@ private:
                 closeBootFile();
                 bootLock.Release();
                 lines.push_back("the boot file reached its limit of " + std::to_string(bootLimit) + " bytes: this boot's later modules are not recorded");
+            } else if (bootRecords >= bootModuleLimit) {
+                closeBootFile();
+                bootLock.Release();
+                lines.push_back("the boot file reached its limit of " + counted(bootModuleLimit, "module") + ": this boot's later modules are not recorded");
             } else {
                 if (writeBootFile(record)) {
                     bootBytes += record.size();
+                    ++bootRecords;
                 } else {
                     closeBootFile();
                     bootLock.Release();
@@ -537,6 +553,7 @@ private:
     [[nodiscard]] std::size_t loadBootFile(std::string_view content, bool& unfinished) {
         auto end = content.find('\n');
         if (end == std::string_view::npos || content.substr(0, end) != BootFileHeader) return 1u;
+        std::size_t modules = 0;
         for (std::size_t start = end + 1u, number = 2;; ++number) {
             end = content.find('\n', start);
             if (end == std::string_view::npos) {
@@ -546,6 +563,7 @@ private:
             std::uint64_t program = 0;
             BootModule module;
             if (!parseRecord(content.substr(start, end - start), program, module)) return number;
+            if (++modules > bootModuleLimit) return TooManyModules;
             bootModules[program].push_back(std::move(module));
             start = end + 1u;
         }
@@ -637,6 +655,8 @@ private:
     bool failureReported = false;
     std::uint64_t bootBytes = 0;
     std::uint64_t bootLimit = BootFileBytes;
+    std::size_t bootModuleLimit = BootFileModules;
+    std::size_t bootRecords = 0;
     std::unordered_map<std::uint64_t, std::vector<BootModule>> bootModules;
     std::unordered_map<std::uint64_t, std::unordered_set<std::uint64_t>> recordedThisBoot;
     std::unordered_map<std::uint64_t, std::uint32_t> bootLines;

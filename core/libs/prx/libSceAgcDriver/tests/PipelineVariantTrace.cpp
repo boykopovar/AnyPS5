@@ -761,6 +761,37 @@ void CheckBootMemory() {
     Require(second.RememberedModulesForTest() == remembered + Tracker::LinesPerProgram, "after recording ended, " + std::to_string(second.RememberedModulesForTest() - remembered) + " modules of a program past its line limit were kept, expected 8");
 }
 
+void CheckBootModuleCap() {
+    Require(Tracker::BootFileModules == 262144u, "the boot file's module limit is not 2^18");
+    const TemporaryFile file(BootFilePath("module-cap"));
+    const auto module = [](std::uint64_t value) { return Tracker::Module{1u, 100u, {}, 200u, {}, {value, 0u}}; };
+    {
+        Tracker first;
+        first.SetBootModuleLimitForTest(4u);
+        static_cast<void>(first.OpenBootFile(file.path));
+        for (std::uint64_t value = 1; value <= 4u; ++value) Require(first.NextBoot(1u, module(value)).empty(), "a module under the module limit printed a line");
+        RequireLine(Only(first.NextBoot(1u, module(5u)), "the fifth module over a limit of 4"), "the boot file reached its limit of 4 modules: this boot's later modules are not recorded", "the fifth module over a limit of 4");
+        Require(first.NextBoot(1u, module(6u)).empty(), "a module after the module limit printed a line");
+    }
+    const auto name = "the boot file " + file.path.string();
+    {
+        Tracker second;
+        second.SetBootModuleLimitForTest(4u);
+        Require(second.OpenBootFile(file.path).find(" holds 4 modules of 1 program ") != std::string::npos, "a boot did not read the 4 modules a boot with that limit wrote");
+    }
+    const auto content = std::string(Tracker::BootFileHeader) + "\n1 100 200 1,0 0 0\n1 100 200 2,0 0 0\n1 100 200 3,0 0 0\n1 100 200 4,0 0 0\n1 100 200 5,0 0 0\n";
+    WriteFile(file.path, content);
+    {
+        Tracker third;
+        third.SetBootModuleLimitForTest(4u);
+        RequireLine(third.OpenBootFile(file.path), name + " holds more than 4 modules, more than a boot writes: it is left as it is, nothing is compared and this boot's modules are not recorded", "a file of 5 modules over a limit of 4");
+        Require(third.NextBoot(1u, module(9u)).empty(), "a boot that refused the file compared a module");
+    }
+    Require(ReadFile(file.path) == content, "a file over the module limit was changed");
+    Tracker fourth;
+    Require(fourth.OpenBootFile(file.path).find(" holds 5 modules of 1 program ") != std::string::npos, "a file of 5 modules was not read under the default limit");
+}
+
 void CheckNamedValuesCap() {
     Tracker tracker;
     Constants first;
@@ -859,6 +890,7 @@ int main() {
         CheckBootFileReplace();
         CheckBootLineCap();
         CheckBootMemory();
+        CheckBootModuleCap();
         CheckNamedValuesCap();
         CheckLineCaps();
         CheckSmallModules();
