@@ -158,6 +158,7 @@ void WriteTransaction(const std::string& scenario) {
         request.user_id = 7;
         request.dir_name = &name;
         request.mount_mode = 2 | 32;
+        request.blocks = 96;
         request.resource = prepare[i].resource;
         Require(sceSaveDataMount3(&request, &mounted[i]) == 0);
         const auto& point = mounted[i].mount_point;
