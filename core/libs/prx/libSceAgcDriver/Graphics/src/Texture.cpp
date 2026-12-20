@@ -311,6 +311,7 @@ std::atomic<void (*)()> publishHookForTest{nullptr};
 std::atomic<void (*)()> flushSelectedHookForTest{nullptr};
 std::atomic<void (*)()> flushingHookForTest{nullptr};
 std::atomic<void (*)(std::uint64_t, std::size_t)> pendingHookForTest{nullptr};
+std::atomic<void (*)(std::uint64_t, std::size_t)> storeRoundTripHookForTest{nullptr};
 
 LiveImages& Live() {
     static LiveImages live;
@@ -6517,6 +6518,10 @@ void StorageTexture::SetPendingHookForTest(void (*hook)(std::uint64_t address, s
     pendingHookForTest.store(hook, std::memory_order_release);
 }
 
+void StorageTexture::SetStoreRoundTripHookForTest(void (*hook)(std::uint64_t address, std::size_t bytes)) {
+    storeRoundTripHookForTest.store(hook, std::memory_order_release);
+}
+
 bool StorageTexture::UnwatchHookLocksGpu(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) {
     if (MultisampleDccUnwatchLocksGpu(ranges)) return true;
     if (AnyPendingOverlaps(ranges)) return true;
@@ -9232,6 +9237,7 @@ void StorageTexture::storeLayers(const std::vector<bool>& layers) {
     // satisfy it); the unselected layers keep their own generations and are collected by their
     // own refreshes. One tracker lock then reads the span's stamps against the layers' generations.
     GuestMemory::CollectWritesUncached(firstStored, static_cast<std::size_t>(lastStored - firstStored));
+    const auto decidedAt = GuestMemory::TrackerGeneration();
     std::vector<std::uint64_t> generations(spanBlocks, 0);
     for (std::uint32_t layer = 0; layer < trackedLayers; ++layer) {
         if (!layers[layer]) continue;
@@ -9696,6 +9702,7 @@ void StorageTexture::storeLayers(const std::vector<bool>& layers) {
     APS5_LOG_CHARS_OUT_DEBUG("StorageTexture writeback submit");
     batch.SubmitAndWait();
     APS5_LOG_CHARS_OUT_DEBUG("StorageTexture writeback done");
+    if (const auto hook = storeRoundTripHookForTest.load(std::memory_order_acquire)) hook(descriptor.baseAddress, static_cast<std::size_t>(guestBytes));
     std::uint64_t storedBytes = 0;
     for (const auto& [from, to] : stores) storedBytes += to - from;
     countStorageWriteBack(drawn.rect ? storedBytes : guestBytes, false, drawn.drawn);
@@ -9714,10 +9721,14 @@ void StorageTexture::storeLayers(const std::vector<bool>& layers) {
     // survive; `original` follows for the stored layers (the others' guest bytes are unchanged).
     const auto current = host.Bytes();
     for (const auto& [from, to] : stores) {
-        const auto offset = static_cast<std::size_t>(from - descriptor.baseAddress);
-        const auto length = static_cast<std::size_t>(to - from);
-        GuestMemory::WriteChangedCommitted(from, current.subspan(offset, length), std::span<const std::byte>(original).subspan(offset, length));
-        std::memcpy(original.data() + offset, current.data() + offset, length);
+        for (auto at = from; at < to;) {
+            const auto next = std::min(to, (at & ~(block - 1)) + block);
+            const auto offset = static_cast<std::size_t>(at - descriptor.baseAddress);
+            const auto length = static_cast<std::size_t>(next - at);
+            if (GuestMemory::WriteChangedCommittedIfCpuUnchanged(at, current.subspan(offset, length), std::span<const std::byte>(original).subspan(offset, length), decidedAt)) std::memcpy(original.data() + offset, current.data() + offset, length);
+            else skippedLayer[std::min<std::uint32_t>(trackedLayers - 1, static_cast<std::uint32_t>((at - descriptor.baseAddress) / trackedLayerBytes))] = true;
+            at = next;
+        }
     }
     // The texels now hold the whole image, so later reads must see them rather than a fast clear
     // (the keys may be host-imported although the texels were not: then a recorded fill, else a CPU store).

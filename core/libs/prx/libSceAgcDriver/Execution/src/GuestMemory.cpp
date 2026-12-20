@@ -4882,7 +4882,7 @@ static void appendStored(std::vector<std::pair<std::uint64_t, std::uint64_t>>& s
     else stored.emplace_back(begin, end);
 }
 
-static void writeChanged(std::uint64_t address, std::span<const std::byte> current, std::span<const std::byte> original, std::uint32_t byteStoreLimit, bool keepGuest, std::vector<std::pair<std::uint64_t, std::uint64_t>>* stored);
+static bool writeChanged(std::uint64_t address, std::span<const std::byte> current, std::span<const std::byte> original, std::uint32_t byteStoreLimit, bool keepGuest, std::vector<std::pair<std::uint64_t, std::uint64_t>>* stored, std::uint64_t cpuUnchangedSince = 0);
 
 void WriteChanged(std::uint64_t address, std::span<const std::byte> current, std::span<const std::byte> original) {
     writeChanged(address, current, original, ChangedByteStoreLimit(), false, nullptr);
@@ -4892,10 +4892,10 @@ void WriteChanged(std::uint64_t address, std::span<const std::byte> current, std
     writeChanged(address, current, original, ChangedByteStoreLimit(), false, &stored);
 }
 
-static void writeChanged(std::uint64_t address, std::span<const std::byte> current, std::span<const std::byte> original, [[maybe_unused]] std::uint32_t byteStoreLimit, bool keepGuest, std::vector<std::pair<std::uint64_t, std::uint64_t>>* stored) {
+static bool writeChanged(std::uint64_t address, std::span<const std::byte> current, std::span<const std::byte> original, [[maybe_unused]] std::uint32_t byteStoreLimit, bool keepGuest, std::vector<std::pair<std::uint64_t, std::uint64_t>>* stored, std::uint64_t cpuUnchangedSince) {
     require(current.size() == original.size(), "write-back snapshot sizes differ");
     BreakProofs();
-    if (current.empty()) return;
+    if (current.empty()) return true;
     // A store: the hook sync it makes orders this write after a pending GPU write, whatever a read
     // site above it was doing (the [hooksync] line counts stores apart).
     const ReadSiteScope site(ReadSite::Store);
@@ -4905,7 +4905,15 @@ static void writeChanged(std::uint64_t address, std::span<const std::byte> curre
     const auto size = current.size();
     // Stamped like a GPU write: a collect memoized for this packet would not see the page fault.
     std::vector<OwnStoreRange> exactStored;
+    bool refused = false;
     storeOwn(address, size, true, [&](std::span<std::byte> image) {
+        if (cpuUnchangedSince != 0u) {
+            const auto& tracker = Tracker();
+            if (tracker.watched && tracker.covers(address, size) && !tracker.cpuUnchanged(address, size, cpuUnchangedSince)) {
+                refused = true;
+                return OwnStoreRanges{};
+            }
+        }
         CheckRange(destination, size, 1, true);
         std::size_t at = 0;
 #if defined(__x86_64__) || defined(_M_X64)
@@ -4948,6 +4956,7 @@ static void writeChanged(std::uint64_t address, std::span<const std::byte> curre
         return OwnStoreRanges{exactStored};
     });
     if (stored != nullptr) for (const auto& range : exactStored) appendStored(*stored, range.first, range.second);
+    return !refused;
 }
 
 void WriteChanged(std::uint64_t address, std::span<const std::byte> current, std::span<const std::byte> original, std::uint32_t byteStoreLimit) {
@@ -4956,6 +4965,18 @@ void WriteChanged(std::uint64_t address, std::span<const std::byte> current, std
 
 void WriteChangedKeepingGuest(std::uint64_t address, std::span<const std::byte> current, std::span<const std::byte> original) {
     writeChanged(address, current, original, ChangedByteStoreLimit(), true, nullptr);
+}
+
+bool WriteChangedCommittedIfCpuUnchanged(std::uint64_t address, std::span<const std::byte> current, std::span<const std::byte> original, std::uint64_t generation) {
+    require(current.size() == original.size(), "write-back snapshot sizes differ");
+    if (Accessible(reinterpret_cast<const void*>(address), current.size(), true)) return writeChanged(address, current, original, ChangedByteStoreLimit(), false, nullptr, generation);
+    bool stored = true;
+    for (const auto& [begin, end] : CommittedRanges(address, current.size(), true)) {
+        const auto offset = static_cast<std::size_t>(begin - address);
+        const auto length = static_cast<std::size_t>(end - begin);
+        stored = writeChanged(begin, current.subspan(offset, length), original.subspan(offset, length), ChangedByteStoreLimit(), false, nullptr, generation) && stored;
+    }
+    return stored;
 }
 
 static_assert(std::atomic_ref<std::uint64_t>::is_always_lock_free && std::atomic_ref<std::uint8_t>::is_always_lock_free);
