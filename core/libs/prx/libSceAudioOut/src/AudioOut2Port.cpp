@@ -20,6 +20,7 @@
 #include "AudioOutShutdown.hpp"
 
 static constexpr std::uint16_t OUTPUT_MAIN = 1;
+static constexpr std::uint16_t OUTPUT_PAD = 4;
 static constexpr std::int16_t VOLUME_MAX = 127;
 // Attribute sets are traced in full for the first few calls of a port, then once per this many.
 static constexpr std::uint64_t ATTRIBUTE_TRACE_FULL = 8;
@@ -44,6 +45,14 @@ static std::mutex g_portsLock;
 // Grows on demand: the title opens its bed ports plus max_object_ports object ports at once.
 static std::vector<AudioOut2Port> g_ports;
 static std::uint64_t g_portGeneration = 0;
+
+static std::uint16_t OutputForPort(const AudioOut2Port& port) {
+    const bool padSpeakerOnController =
+        AudioOut2RouteForPort(port.type, port.channels) == AudioOut2Route::PadSpeaker &&
+        port.context != nullptr &&
+        port.context->hasPadDevice.load(std::memory_order_acquire);
+    return padSpeakerOnController ? OUTPUT_PAD : OUTPUT_MAIN;
+}
 
 static AudioOut2Port* FromHandle(AudioOut2PortHandle handle) {
     const auto index = handle - 1;
@@ -303,6 +312,7 @@ int APS5_VABI sceAudioOut2PortCreate(AudioOut2ContextHandle ctx, const AudioOut2
         }
     }
     std::lock_guard lock(g_portsLock);
+    if (AudioOut2FindContext(ctx) != context) return SCE_AUDIO_OUT2_ERROR_INVALID_HANDLE;
     std::size_t index = 0;
     while (index < g_ports.size() && g_ports[index].used) index++;
     if (index == g_ports.size()) g_ports.emplace_back();
@@ -358,7 +368,7 @@ int APS5_VABI sceAudioOut2PortGetState(AudioOut2PortHandle port, AudioOut2PortSt
     if (!entry) return SCE_AUDIO_OUT2_ERROR_INVALID_HANDLE;
     if (!state) return SCE_AUDIO_OUT2_ERROR_INVALID_ARGUMENT;
     AudioOut2PortState result{};
-    result.output = OUTPUT_MAIN;
+    result.output = OutputForPort(*entry);
     result.num_channels = static_cast<std::uint8_t>(entry->channels);
     result.volume = VOLUME_MAX;
     const int savedErrno = errno;

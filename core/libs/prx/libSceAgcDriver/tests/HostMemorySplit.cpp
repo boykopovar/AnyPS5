@@ -172,6 +172,7 @@ void SegmentHeap() {
     Check(heap != nullptr && second != nullptr, "RtlCreateHeap of two segment heaps");
     if (heap == nullptr || second == nullptr) return;
     std::vector<void*> blocks;
+    std::map<std::uintptr_t, std::uint64_t> large;
     for (int index = 0; index < 4000; ++index) blocks.push_back(HeapAlloc(heap, 0, 256));
     const std::size_t sizes[] = {300 * 1024, 300 * 1024, 1 * MiB, 4 * MiB, 20 * MiB, 24 * MiB, 40 * MiB};
     for (const auto size : sizes) {
@@ -180,19 +181,22 @@ void SegmentHeap() {
         if (block == nullptr) return;
         std::memset(block, 1, size);
         blocks.push_back(block);
+        if (size >= 20 * MiB) {
+            const auto region = RegionOf(block);
+            Check(region.committed >= size, "the large allocation commits its full requested size");
+            Check(large.emplace(region.base, region.committed).second, "large blocks have distinct reservations");
+        }
     }
     const auto own = RegionOf(heap);
     const auto secondRegion = RegionOf(second);
     const bool shared = secondRegion.base == own.base;
     std::map<std::uintptr_t, std::uintptr_t> owners;
-    std::map<std::uintptr_t, std::uint64_t> large;
     owners.try_emplace(own.base, 0);
     owners.try_emplace(secondRegion.base, 0);
     for (void* block : blocks) {
         if (block == nullptr) continue;
         const auto region = RegionOf(block);
-        if (reinterpret_cast<std::uintptr_t>(block) == region.base) large[region.base] = region.committed;
-        else owners.try_emplace(region.base, 0);
+        if (!large.contains(region.base)) owners.try_emplace(region.base, 0);
     }
     Check(large.size() >= 3 && Sum(large) >= 84 * MiB, "the blocks of 20 MiB and more each have their own allocation");
     const auto heapAddress = reinterpret_cast<std::uintptr_t>(heap);

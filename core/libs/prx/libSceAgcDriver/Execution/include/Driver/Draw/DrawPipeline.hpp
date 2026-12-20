@@ -48,6 +48,7 @@ public:
     static std::size_t Depth();
     static std::size_t ResumeDepth();
     static std::size_t QueuedItems();
+    static bool DueCheckQueuedBehindCommit();
     class ActiveFlag {
     public:
         operator bool() const;
