@@ -129,8 +129,77 @@ void TestWrite() {
     BIO_free_nid_postfix(bio);
 }
 
+void TestSetNidBeforeEncoding() {
+    const std::array<unsigned char, 1> leadingContinuation{0x80};
+    LibreSslAsn1Object named = Encoded(leadingContinuation);
+    named.nid = 6;
+    int result = 0;
+    Require(Text(named, result) == "rsaEncryption" && result == 13);
+    Require(Written(&named, result) == "rsaEncryption" && result == 13);
+    std::array<char, 16> buffer{};
+    buffer.fill('x');
+    Require(OBJ_obj2txt_nid_postfix(buffer.data(), static_cast<int>(buffer.size()), reinterpret_cast<const Asn1Object_nid_no_patch*>(&named), 1) == 0);
+    Require(buffer[0] == '\0');
+
+    named.length = 0;
+    Require(Text(named, result).empty() && result == 0);
+    Require(Written(&named, result) == "<INVALID>" && result == 9);
+
+    const LibreSslAsn1Object unnamed = Encoded(leadingContinuation);
+    Require(Text(unnamed, result).empty() && result == 0);
+    Require(Written(&unnamed, result) == "<INVALID>" && result == 9);
+}
+
+void TestEmptyTableName() {
+    OBJ_cleanup_nid_disambig1_nid_postfix();
+    const int nid = OBJ_create_nid_disambig1_nid_postfix("1.3.6.1.4.1.99999.5.0", "", "");
+    Require(nid >= 1056);
+    const std::array<unsigned char, 10> registered{0x2b, 0x06, 0x01, 0x04, 0x01, 0x86, 0x8d, 0x1f, 0x05, 0x00};
+    int result = 0;
+
+    LibreSslAsn1Object numbered = Encoded(registered);
+    numbered.nid = nid;
+    numbered.longName = "own";
+    Require(Text(numbered, result).empty() && result == 0);
+    Require(Written(&numbered, result).empty() && result == 0);
+    std::array<char, 32> buffer{};
+    Require(OBJ_obj2txt_nid_postfix(buffer.data(), static_cast<int>(buffer.size()), reinterpret_cast<const Asn1Object_nid_no_patch*>(&numbered), 1) == 21);
+    Require(std::string(buffer.data()) == "1.3.6.1.4.1.99999.5.0");
+
+    LibreSslAsn1Object matched = Encoded(registered);
+    matched.longName = "own";
+    Require(Text(matched, result).empty() && result == 0);
+    Require(Written(&matched, result).empty() && result == 0);
+
+    const int emptyLongNid = OBJ_create_nid_disambig1_nid_postfix("1.3.6.1.4.1.99999.5.1", "aps5-empty-ln", "");
+    Require(emptyLongNid == nid + 1);
+    const std::array<unsigned char, 10> emptyLongOid{0x2b, 0x06, 0x01, 0x04, 0x01, 0x86, 0x8d, 0x1f, 0x05, 0x01};
+    LibreSslAsn1Object emptyLong = Encoded(emptyLongOid);
+    emptyLong.longName = "own";
+    Require(Text(emptyLong, result).empty() && result == 0);
+    Require(Written(&emptyLong, result).empty() && result == 0);
+
+    LibreSslAsn1Object mismatched = Encoded(Unknown);
+    mismatched.nid = nid;
+    mismatched.longName = "own";
+    Require(Text(mismatched, result) == "own" && result == 3);
+    Require(Written(&mismatched, result) == "own" && result == 3);
+
+    const std::array<unsigned char, 1> leadingContinuation{0x80};
+    LibreSslAsn1Object malformed = Encoded(leadingContinuation);
+    malformed.nid = nid;
+    Require(Text(malformed, result).empty() && result == 0);
+    Require(Written(&malformed, result) == "<INVALID>" && result == 9);
+
+    OBJ_cleanup_nid_disambig1_nid_postfix();
+    Require(Text(numbered, result) == "own" && result == 3);
+    Require(Written(&numbered, result) == "own" && result == 3);
+    Require(Text(matched, result) == "own" && result == 3);
+    Require(Written(&matched, result) == "own" && result == 3);
+}
+
 void TestAddedObjectsLongEncoding() {
-    Require(OBJ_create_nid_postfix("1.3.6.1.4.1.99999.4", "aps5-text", "AnyPS5 text") > 0);
+    Require(OBJ_create_nid_disambig1_nid_postfix("1.3.6.1.4.1.99999.4", "aps5-text", "AnyPS5 text") >= 1056);
     std::vector<unsigned char> longOid(2048, 0x01);
     longOid[0] = 0x2a;
     std::string expected = "1.2";
@@ -143,7 +212,7 @@ void TestAddedObjectsLongEncoding() {
     Require(expected == buffer.data());
     int result = 0;
     Require(Written(&object, result) == expected && result == static_cast<int>(expected.size()));
-    OBJ_cleanup_nid_postfix();
+    OBJ_cleanup_nid_disambig1_nid_postfix();
 }
 
 void TestModuleDynamicObjects() {
@@ -185,6 +254,12 @@ void TestModuleDynamicObjects() {
     Require(Text(mismatchedCached, result) == "1.3.6.1.4.1.99999.22" && result == 20);
     Require(Written(&mismatchedCached, result) == "1.3.6.1.4.1.99999.22" && result == 20);
 
+    constexpr std::array<unsigned char, 1> LeadingContinuation{0x80};
+    LibreSslAsn1Object malformedCached = Encoded(LeadingContinuation);
+    malformedCached.nid = created;
+    Require(Text(malformedCached, result).empty() && result == 0);
+    Require(Written(&malformedCached, result) == "<INVALID>" && result == 9);
+
     LibreSslAsn1Object carried = Encoded(DynamicNameless);
     carried.longName = "Carried Long";
     Require(Text(carried, result) == "Carried Long" && result == 12);
@@ -207,6 +282,8 @@ int main() {
     ApplicationHeapRegister_nid_no_patch(heapApi.data());
     TestText();
     TestWrite();
+    TestSetNidBeforeEncoding();
+    TestEmptyTableName();
     TestAddedObjectsLongEncoding();
     TestModuleDynamicObjects();
     return 0;

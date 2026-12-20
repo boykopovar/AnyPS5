@@ -423,7 +423,7 @@ static bool CopyObjectNameWithPreference(
     const auto copyName = [&output, shortOnly](const LibreSslAsn1Object* entry) {
         if (!entry || entry->nid == 0) return false;
         const char* name = !shortOnly && entry->longName ? entry->longName : entry->shortName;
-        if (!name || (!shortOnly && *name == '\0')) return false;
+        if (!name) return false;
         output = name;
         return true;
     };
