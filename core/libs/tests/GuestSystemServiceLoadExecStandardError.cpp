@@ -27,12 +27,24 @@ std::string Drain(int descriptor) {
 }
 
 bool HostOutputIs(const std::string& text, const std::string& line) {
-    constexpr std::string_view WriteWatchUnavailable = "[memory] write watch unavailable: ";
+    constexpr std::string_view Prefixes[] = {
+        "[memory] write watch unavailable: ",
+        "[memory] direct memory: ",
+        "[kyty] second view of guest memory ",
+    };
     std::size_t begin = 0;
-    if (text.compare(0, WriteWatchUnavailable.size(), WriteWatchUnavailable) == 0) {
-        const std::size_t end = text.find('\n');
-        if (end == std::string::npos) return false;
-        begin = end + 1;
+    while (true) {
+        bool matched = false;
+        for (const std::string_view prefix: Prefixes) {
+            if (text.compare(begin, prefix.size(), prefix) == 0) {
+                const std::size_t end = text.find('\n', begin);
+                if (end == std::string::npos) return false;
+                begin = end + 1;
+                matched = true;
+                break;
+            }
+        }
+        if (!matched) break;
     }
     return text.compare(begin, std::string::npos, line) == 0;
 }

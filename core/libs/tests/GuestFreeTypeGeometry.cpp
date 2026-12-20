@@ -39,6 +39,11 @@ static int CheckWatched() {
         return 77;
 #endif
     }
+#elif defined(ANYPS5_KYTY)
+    if (!GuestArenaWriteWatched_nid_postfix()) {
+        std::cout << "Kyty builds do not watch guest arena writes\n";
+        return 77;
+    }
 #else
     if (!GuestArenaWriteWatched_nid_postfix()) std::abort();
 #endif
