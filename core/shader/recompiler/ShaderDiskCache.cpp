@@ -2361,8 +2361,8 @@ void EncodeResult(const RecompileResult& result, std::vector<std::byte>& out) {
     writer.Values(std::span<const std::uint32_t>(result.shaderDataUserWords));
 }
 
-bool DecodeResult(std::span<const std::byte> bytes, RecompileResult& result, std::shared_ptr<const void> owner) {
-    Reader reader(bytes, std::move(owner));
+bool DecodeResult(std::span<const std::byte> bytes, RecompileResult& result) {
+    Reader reader(bytes);
     decodeArtifact(reader, result);
     decodeInvocation(reader, result);
     reader.Value(result.workgroupMemoryDwords);

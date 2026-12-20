@@ -360,6 +360,7 @@ function(add_shader_recompiler target runtimeTarget)
             ShaderDiskCache::EncodeResult
             ShaderDiskCache::EntryDirectory
             ShaderDiskCache::MappedBytes
+            ShaderDiskCache::ReleaseMapped
             ShaderDiskCache::SourceVersion
             SrgbDecodeBit
             SrgbUnormFormat

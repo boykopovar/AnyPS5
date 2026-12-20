@@ -1416,10 +1416,10 @@ private:
     std::shared_ptr<const ShaderRecompiler::RecompileResult> readModule(const ShaderRecompiler::PipelineIdentity& identity, const LoadedModule& module) const {
         std::vector<std::byte> payload(static_cast<std::size_t>(module.payloadBytes));
         if (loaded.file == nullptr || !loaded.file->Read(module.payloadOffset, payload) || ShaderRecompiler::HashBytes(payload) != module.payloadHash) return nullptr;
-        auto bytes = std::make_shared<std::vector<std::byte>>();
-        if (!expandModule(payload, *bytes)) return nullptr;
+        std::vector<std::byte> bytes;
+        if (!expandModule(payload, bytes)) return nullptr;
         auto result = std::make_shared<ShaderRecompiler::RecompileResult>();
-        if (!ShaderRecompiler::ShaderDiskCache::DecodeResult(*bytes, *result, bytes) || !((module.stage == ShaderRecompiler::ShaderStage::Compute ? DescribedPipelineIdentity(*result) : result->Identity()) == identity)) return nullptr;
+        if (!ShaderRecompiler::ShaderDiskCache::DecodeResult(bytes, *result) || !((module.stage == ShaderRecompiler::ShaderStage::Compute ? DescribedPipelineIdentity(*result) : result->Identity()) == identity)) return nullptr;
         return result;
     }
 
@@ -1734,9 +1734,9 @@ std::shared_ptr<const ShaderRecompiler::RecompileResult> ReadJournalComputeModul
     file.seekg(static_cast<std::streamoff>(pipeline.moduleOffset), std::ios::beg);
     file.read(reinterpret_cast<char*>(payload.data()), static_cast<std::streamsize>(payload.size()));
     Require(file.gcount() == static_cast<std::streamsize>(payload.size()) && ShaderRecompiler::HashBytes(payload) == pipeline.modulePayloadHash, "the journal module record is unreadable");
-    auto bytes = std::make_shared<std::vector<std::byte>>();
+    std::vector<std::byte> bytes;
     auto result = std::make_shared<ShaderRecompiler::RecompileResult>();
-    Require(expandModule(payload, *bytes) && ShaderRecompiler::ShaderDiskCache::DecodeResult(*bytes, *result, bytes) && DescribedPipelineIdentity(*result) == pipeline.identity, "the journal module does not decode to its identity");
+    Require(expandModule(payload, bytes) && ShaderRecompiler::ShaderDiskCache::DecodeResult(bytes, *result) && DescribedPipelineIdentity(*result) == pipeline.identity, "the journal module does not decode to its identity");
     return result;
 }
 
