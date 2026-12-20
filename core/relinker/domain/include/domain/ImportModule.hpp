@@ -30,6 +30,10 @@ inline std::string NeededLibraryName(std::string name) {
     return name;
 }
 
+inline bool GuestLibcFallback(const GuestRuntime& guest, const std::string& symbol) {
+    return std::find(guest.Names.begin(), guest.Names.end(), "libc.prx") != guest.Names.end() && !guest.ZeroReturnExports.contains(symbol);
+}
+
 inline std::string ImportModuleName(std::string name) {
     name.resize(name.size() - ModuleSuffix(name).size());
     if (name.ends_with("-module")) name.resize(name.size() - 7);

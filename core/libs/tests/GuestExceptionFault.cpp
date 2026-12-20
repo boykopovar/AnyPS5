@@ -575,7 +575,7 @@ static int RemoveAndReturnChild() {
 #ifdef _WIN32
     SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
 #else
-    const rlimit noCore{0, 0};
+    const rlimit noCore{1, 1};
     setrlimit(RLIMIT_CORE, &noCore);
 #endif
     Require(sceKernelInstallExceptionHandler(GUEST_SIGSEGV, reinterpret_cast<void*>(&Handler)) == 0);
