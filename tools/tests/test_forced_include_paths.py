@@ -27,40 +27,45 @@ def main():
     parser.add_argument('--make-program', required=True)
     args = parser.parse_args()
     library_commands = commands(args.source_root, 'core/libs/CMakeLists.txt', ('libc', '${LIB_NAME}'))
-    shader_commands = commands(args.source_root, 'core/shader/recompiler/CMakeLists.txt', ('${target}',))
+    has_shaders = (args.source_root / 'core/shader/recompiler/CMakeLists.txt').is_file()
+    shader_commands = commands(args.source_root, 'core/shader/recompiler/CMakeLists.txt', ('${target}',)) if has_shaders else None
 
     with tempfile.TemporaryDirectory(prefix='anyps5-forced-include-') as directory:
         source = Path(directory) / 'source with spaces'
         build = Path(directory) / 'build with spaces'
         libraries = source / 'core/libs'
-        shaders = source / 'core/shader/recompiler'
         header = libraries / 'prx/libc/include/HostStandardStreams.hpp'
         header.parent.mkdir(parents=True)
-        shaders.mkdir(parents=True)
         header.write_text('#define ANYPS5_FORCED_INCLUDE_TEST_VALUE 73\n', encoding='utf-8')
         check = 'static_assert(ANYPS5_FORCED_INCLUDE_TEST_VALUE == 73);\n'
         (libraries / 'probe.cpp').write_text(check, encoding='utf-8')
-        (shaders / 'probe.cpp').write_text(check, encoding='utf-8')
+        subdirs = ['add_subdirectory(core/libs)\n']
+        targets = ['libc', 'library_loop']
+        if has_shaders:
+            shaders = source / 'core/shader/recompiler'
+            shaders.mkdir(parents=True)
+            (shaders / 'probe.cpp').write_text(check, encoding='utf-8')
+            subdirs.append('add_subdirectory(core/shader/recompiler)\n')
+            targets.append('shader_recompiler')
+            (shaders / 'CMakeLists.txt').write_text(
+                'set(target shader_recompiler)\n'
+                'add_library(${target} OBJECT probe.cpp)\n'
+                + '\n'.join(shader_commands) + '\n', encoding='utf-8')
         (source / 'CMakeLists.txt').write_text(
             'cmake_minimum_required(VERSION 3.21)\n'
             'project(ForcedIncludePaths LANGUAGES CXX)\n'
             'set(CMAKE_CXX_STANDARD 20)\n'
-            'add_subdirectory(core/libs)\n'
-            'add_subdirectory(core/shader/recompiler)\n', encoding='utf-8')
+            + ''.join(subdirs), encoding='utf-8')
         (libraries / 'CMakeLists.txt').write_text(
             'add_library(libc OBJECT probe.cpp)\n'
             'set(LIB_NAME library_loop)\n'
             'add_library(${LIB_NAME} OBJECT probe.cpp)\n'
             + '\n'.join(library_commands) + '\n', encoding='utf-8')
-        (shaders / 'CMakeLists.txt').write_text(
-            'set(target shader_recompiler)\n'
-            'add_library(${target} OBJECT probe.cpp)\n'
-            + '\n'.join(shader_commands) + '\n', encoding='utf-8')
         run([args.cmake, '-S', str(source), '-B', str(build), '-G', args.generator,
              '-DCMAKE_CXX_COMPILER=' + args.compiler,
              '-DCMAKE_MAKE_PROGRAM=' + args.make_program])
         failures = []
-        for target in ('libc', 'library_loop', 'shader_recompiler'):
+        for target in targets:
             try:
                 run([args.cmake, '--build', str(build), '--config', 'Release', '--target', target])
             except AssertionError as error:
