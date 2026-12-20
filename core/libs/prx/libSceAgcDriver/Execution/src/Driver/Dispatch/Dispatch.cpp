@@ -298,6 +298,7 @@ void Driver::dispatchSplitTableCall(QueueState& queue, std::span<const std::uint
             current.listed = listed;
             if (select != nullptr) current.selectTargets = *select;
             current.selectBegin = selectBegin;
+            current.selectedTarget = SplitTableCallPartTarget(split, part);
             localDevice->SetSplitSlice(current);
             try {
                 if (indirectArguments != 0) {

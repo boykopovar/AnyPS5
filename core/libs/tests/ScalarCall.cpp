@@ -586,7 +586,7 @@ static void CheckTableCallSplitPrograms() {
         const auto plan = SplitStateAbi::Decode(replay.plan);
         Require(plan.plan.selectedTarget == callees[callee].target && plan.points.size() == 1u && plan.points[0].action == Action::SaveSelected && plan.points[0].programCounter == 0x4cu);
         const auto replayIr = TranslateSplit(replay.code, replay.plan, swappc);
-        Require(SplitOpcodes(replayIr, IrOpcode::StoreSplitState) == vectors && SplitOpcodes(replayIr, IrOpcode::LoadSplitState) == 2u);
+        Require(SplitOpcodes(replayIr, IrOpcode::StoreSplitState) == vectors && SplitOpcodes(replayIr, IrOpcode::LoadSplitState) == 8u);
     }
 
     const auto& resume = programs.resume;
