@@ -5249,6 +5249,20 @@ void surfaceKeyPitchAndGcnTests(const Device& device, Recorder& recorder) {
     Require(texA != texB && texA != texC && texA != texD, "GCN pitch or layout flags reused a cached StorageTexture");
     Require(!Texture::CanCopyFrom(*texA, gcnB) && !Texture::CanCopyFrom(*texA, gcnC) && !Texture::CanCopyFrom(*texA, gcnD), "GCN pitch or layout flags passed CanCopyFrom");
     Require(!texA->SameSurfaceShape(*texB) && !texA->SameSurfaceShape(*texC) && !texA->SameSurfaceShape(*texD), "GCN pitch or layout flags passed SameSurfaceShape");
+    auto blockSourceDesc = makeDesc(1u, 0u, 16u, false, false);
+    blockSourceDesc.width = 16u;
+    blockSourceDesc.height = 16u;
+    blockSourceDesc.format = 75u;
+    const auto blockSource = CachedStorageSurface(context, blockSourceDesc);
+    auto blockTargetDesc = blockSourceDesc;
+    blockTargetDesc.width = 64u;
+    blockTargetDesc.height = 64u;
+    blockTargetDesc.format = 173u;
+    blockTargetDesc.gcnPow2Pad = true;
+    Require(!Texture::CanBlockCopyFrom(*blockSource, blockTargetDesc), "CanBlockCopyFrom accepted a compressed descriptor with mismatched gcnPow2Pad");
+    blockTargetDesc.gcnPow2Pad = false;
+    blockTargetDesc.gcnLinearGeneral = true;
+    Require(!Texture::CanBlockCopyFrom(*blockSource, blockTargetDesc), "CanBlockCopyFrom accepted a compressed descriptor with mismatched gcnLinearGeneral");
     static_cast<void>(recorder);
 }
 
