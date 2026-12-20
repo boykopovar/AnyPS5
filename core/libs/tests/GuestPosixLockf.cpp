@@ -3,12 +3,21 @@
 #include "prx/libkernel/File/include/FileFlags.hpp"
 #include "prx/libScePosixForWebKit/include/Api.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <random>
 #include <source_location>
 #include <string>
+#include <string_view>
+#include <thread>
+#include <vector>
+#ifdef _WIN32
+#include <process.h>
+#endif
 
 namespace {
 
@@ -18,6 +27,7 @@ constexpr int FunctionTryLock = 2;
 constexpr int FunctionTest = 3;
 constexpr int GuestEinval = 22;
 constexpr int GuestEbadf = 9;
+constexpr int GuestEagain = 35;
 
 void Require(bool condition, std::source_location location = std::source_location::current()) {
     if (!condition) {
@@ -26,9 +36,83 @@ void Require(bool condition, std::source_location location = std::source_locatio
     }
 }
 
+int HoldLock(const std::filesystem::path& directory, const std::filesystem::path& ready, const std::filesystem::path& release) {
+    AddPathAlias_nid_no_patch("/anyps5-lockf-test", directory.string().c_str());
+    const int descriptor = open_nid_postfix("/anyps5-lockf-test/file.bin", SCE_KERNEL_O_RDWR, 0600);
+    if (descriptor < 0) return 10;
+    if (lockf_nid_postfix(descriptor, FunctionLock, 0) != 0) return 11;
+    {
+        std::ofstream marker(ready, std::ios::binary);
+        marker << "held";
+        if (!marker) return 12;
+    }
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (!std::filesystem::exists(release)) {
+        if (std::chrono::steady_clock::now() >= deadline) return 13;
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    if (lockf_nid_postfix(descriptor, FunctionUnlock, 0) != 0) return 14;
+    if (close_nid_postfix(descriptor) != 0) return 15;
+    RemovePathAlias_nid_no_patch("/anyps5-lockf-test");
+    return 0;
 }
 
-int main() {
+int RunHolder(const char* program, const std::filesystem::path& directory, const std::filesystem::path& ready,
+              const std::filesystem::path& release) {
+#ifdef _WIN32
+    const std::wstring programPath = std::filesystem::path(program).native();
+    const std::vector<std::wstring> arguments{programPath, L"--lockf-holder", directory.native(), ready.native(), release.native()};
+    std::vector<const wchar_t*> argv;
+    argv.reserve(arguments.size() + 1);
+    for (const auto& argument : arguments) argv.push_back(argument.c_str());
+    argv.push_back(nullptr);
+    return static_cast<int>(_wspawnv(_P_WAIT, programPath.c_str(), argv.data()));
+#else
+    const std::string command = "\"" + std::string(program) + "\" --lockf-holder \"" + directory.string() + "\" \""
+        + ready.string() + "\" \"" + release.string() + "\"";
+    return std::system(command.c_str());
+#endif
+}
+
+void CheckCrossProcessLock(const char* program, int descriptor, const std::filesystem::path& root) {
+    const auto ready = root / "ready";
+    const auto release = root / "release";
+    std::error_code error;
+    std::filesystem::remove(ready, error);
+    std::filesystem::remove(release, error);
+    int childStatus = -1;
+    std::thread child([&] { childStatus = RunHolder(program, root, ready, release); });
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (!std::filesystem::exists(ready) && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    Require(std::filesystem::exists(ready));
+    *__error_nid_postfix() = 0;
+    Require(lockf_nid_postfix(descriptor, FunctionTest, 0) == -1);
+    Require(*__error_nid_postfix() == GuestEagain);
+    *__error_nid_postfix() = 0;
+    Require(lockf_nid_postfix(descriptor, FunctionTryLock, 0) == -1);
+    Require(*__error_nid_postfix() == GuestEagain);
+    std::thread releaser([&] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        std::ofstream marker(release, std::ios::binary);
+        marker << "release";
+    });
+    Require(lockf_nid_postfix(descriptor, FunctionLock, 0) == 0);
+    const bool released = std::filesystem::exists(release);
+    releaser.join();
+    child.join();
+    Require(released);
+    Require(childStatus == 0);
+    Require(lockf_nid_postfix(descriptor, FunctionUnlock, 0) == 0);
+}
+
+}
+
+int main(int argc, char** argv) {
+#ifndef _WIN32
+    if (argc == 5 && std::string_view(argv[1]) == "--lockf-holder") return HoldLock(argv[2], argv[3], argv[4]);
+#endif
     std::random_device random;
     const auto root = std::filesystem::temp_directory_path() / ("anyps5-lockf-test-" + std::to_string(random()));
     std::filesystem::create_directory(root);
@@ -67,6 +151,9 @@ int main() {
     Require(lockf_nid_postfix(readOnly, FunctionTest, 0) == 0);
     Require(close_nid_postfix(readOnly) == 0);
 
+#ifndef _WIN32
+    CheckCrossProcessLock(argv[0], descriptor, root);
+#endif
     Require(close_nid_postfix(descriptor) == 0);
     RemovePathAlias_nid_no_patch("/anyps5-lockf-test");
     std::filesystem::remove_all(root);
