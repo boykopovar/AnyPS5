@@ -672,8 +672,9 @@ std::optional<std::vector<std::string>> PhysicalParent(WorkingDirectory& state, 
 }
 static std::filesystem::path ResolveAnchored(WorkingDirectory& state, const std::filesystem::path& directory, const char* path, bool archived) {
     std::vector<std::string> names;
-    if (const auto relative = HostRelative(directory, state.root))
-        for (const auto& part : *relative) if (!part.empty()) names.push_back(part.generic_string());
+    const auto relative = HostRelative(directory, state.root);
+    if (!relative) throw std::filesystem::filesystem_error("Guest descriptor directory is outside the guest root", directory, std::make_error_code(std::errc::no_such_file_or_directory));
+    for (const auto& part : *relative) if (!part.empty()) names.push_back(part.generic_string());
     std::string text(path);
     for (auto& character : text) if (character == '\\') character = '/';
     bool trailing = true;
@@ -728,14 +729,16 @@ std::filesystem::path Resolve(WorkingDirectory& state, const char* path, const A
     std::vector<std::string> names;
     bool trailing = true;
     bool endsWithDot = false;
-    bool rootReference = false;
     bool anchored = false;
     const auto parts = SplitNames(text);
     for (std::size_t i = 0; i < parts.size(); ++i) {
         const auto& name = parts[i];
         if (name.empty() && i + 1 != parts.size()) continue;
         if (!name.empty()) endsWithDot = name == ".";
-        if ((name == "." || name == "..") && names.empty()) rootReference = true;
+        if ((name == "." || name == "..") && names.empty()) {
+            if (anchored) RequireAnchoredDirectory(state, names, archived);
+            else RequireHostDirectory(state, names, aliases, archived);
+        }
         if (name == ".." && !names.empty()) {
             if (anchored) RequireAnchoredDirectory(state, WithTrailingSeparator(names, trailing), archived);
             else RequireHostDirectory(state, WithTrailingSeparator(names, trailing), aliases, archived);
@@ -752,7 +755,7 @@ std::filesystem::path Resolve(WorkingDirectory& state, const char* path, const A
         trailing = name.empty() || name == "." || name == "..";
         if (!trailing) names.push_back(name);
     }
-    if (names.empty() ? rootReference : endsWithDot) {
+    if (endsWithDot) {
         if (anchored) RequireAnchoredDirectory(state, names, archived);
         else RequireHostDirectory(state, names, aliases, archived);
     }

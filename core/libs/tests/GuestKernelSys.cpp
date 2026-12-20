@@ -2136,6 +2136,42 @@ void CheckGuestRootDescriptorSearchPermission() {
     Require(sceKernelClose(directory) == 0);
 }
 
+void CheckGuestRootDescriptorDiscardedSearchPermission() {
+    if (::geteuid() == 0) return;
+    const auto stamp = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    const std::filesystem::path outside = std::filesystem::path("..") / ("anyps5-root-discard-alias-" + stamp);
+    Require(std::filesystem::create_directory(outside));
+    {
+        std::ofstream out(outside / "marker.txt");
+        out << "OUTSIDE";
+    }
+    const std::string mount = "/anyps5-root-discard-mount-" + stamp;
+    AddPathAlias_nid_no_patch(mount.c_str(), std::filesystem::canonical(outside).string().c_str());
+    const int directory = sceKernelOpen("/", SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_DIRECTORY, 0);
+    Require(directory >= 0);
+    const auto root = std::filesystem::current_path();
+    const auto original = std::filesystem::status(root).permissions();
+    std::filesystem::permissions(root, std::filesystem::perms::owner_read, std::filesystem::perm_options::replace);
+    const std::string alias = mount.substr(1);
+    const std::string parentDot = "../" + alias + "/marker.txt";
+    const std::string currentDot = "./" + alias + "/marker.txt";
+    FileStat status{};
+    Require(sceKernelStat("/", &status) == 0);
+    *__error_nid_postfix() = 0;
+    Require(fstatat_nid_postfix(directory, parentDot.c_str(), &status, 0) == -1 && Error() == 13);
+    *__error_nid_postfix() = 0;
+    Require(openat_nid_postfix(directory, parentDot.c_str(), SCE_KERNEL_O_RDONLY) == -1 && Error() == 13);
+    *__error_nid_postfix() = 0;
+    Require(fstatat_nid_postfix(directory, currentDot.c_str(), &status, 0) == -1 && Error() == 13);
+    *__error_nid_postfix() = 0;
+    Require(openat_nid_postfix(directory, currentDot.c_str(), SCE_KERNEL_O_RDONLY) == -1 && Error() == 13);
+    std::filesystem::permissions(root, original, std::filesystem::perm_options::replace);
+    Require(sceKernelClose(directory) == 0);
+    RemovePathAlias_nid_no_patch(mount.c_str());
+    Require(std::filesystem::remove(outside / "marker.txt"));
+    Require(std::filesystem::remove(outside));
+}
+
 void CheckDirectoryDescriptorAnchoredSearchPermission() {
     if (::geteuid() == 0) return;
     const auto stamp = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
@@ -3254,6 +3290,7 @@ int main() {
 #ifndef _WIN32
     CheckDirectoryDescriptorSearchPermission();
     CheckGuestRootDescriptorSearchPermission();
+    CheckGuestRootDescriptorDiscardedSearchPermission();
     CheckDirectoryDescriptorAnchoredSearchPermission();
 #endif
 #ifdef _WIN32
