@@ -733,6 +733,34 @@ void CheckBootLineCap() {
     Require(printed == Tracker::LinesPerRun, std::to_string(printed) + " lines were printed against the previous boot in one run, expected 1500");
 }
 
+void CheckBootMemory() {
+    const TemporaryFile file(BootFilePath("memory"));
+    const std::uint64_t compared = 0x6000a000u;
+    const std::uint64_t unknown = 0x6000b000u;
+    std::vector<Constants> values;
+    for (std::uint32_t value = 0u; value < 1002u; ++value) values.push_back(Constants{{S::BufferBase, value}});
+    const auto module = [&](std::uint32_t value) { return Tracker::Module{1u, 100u, values.at(value), 200u, {}, {value, 0u}}; };
+    {
+        Tracker first;
+        static_cast<void>(first.OpenBootFile(file.path));
+        Require(first.NextBoot(compared, module(0u)).empty(), "the first boot printed a line");
+    }
+    Tracker second;
+    Require(second.OpenBootFile(file.path).find(" holds 1 module of 1 program ") != std::string::npos, "the first boot did not record its module");
+    second.SetBootFileFailureForTest();
+    RequireLine(Only(second.NextBoot(unknown, module(1u)), "a record whose write fails"), "the boot file could not be written: this boot's later modules are not recorded", "a record whose write fails");
+    const auto remembered = second.RememberedModulesForTest();
+    for (std::uint32_t value = 2u; value < 1002u; ++value) Require(second.NextBoot(unknown, module(value)).empty(), "a module of a program the previous boot does not have printed a line");
+    Require(second.RememberedModulesForTest() == remembered, "after recording ended, " + std::to_string(second.RememberedModulesForTest() - remembered) + " modules of a program the previous boot does not have were kept");
+    std::size_t printed = 0;
+    for (std::uint32_t value = 2u; value < 1002u; ++value) {
+        printed += second.NextBoot(compared, module(value)).size();
+        if (value == 2u) Require(second.NextBoot(compared, module(value)).empty(), "after recording ended, the same module was compared twice");
+    }
+    Require(printed == Tracker::LinesPerProgram, std::to_string(printed) + " lines were printed for one program against the previous boot, expected 8");
+    Require(second.RememberedModulesForTest() == remembered + Tracker::LinesPerProgram, "after recording ended, " + std::to_string(second.RememberedModulesForTest() - remembered) + " modules of a program past its line limit were kept, expected 8");
+}
+
 void CheckNamedValuesCap() {
     Tracker tracker;
     Constants first;
@@ -830,6 +858,7 @@ int main() {
         CheckBootLock();
         CheckBootFileReplace();
         CheckBootLineCap();
+        CheckBootMemory();
         CheckNamedValuesCap();
         CheckLineCaps();
         CheckSmallModules();

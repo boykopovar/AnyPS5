@@ -152,6 +152,13 @@ public:
         throwForTest = true;
     }
 
+    [[nodiscard]] std::size_t RememberedModulesForTest() {
+        std::lock_guard lock(mutex);
+        std::size_t modules = 0;
+        for (const auto& [program, keys] : recordedThisBoot) modules += keys.size();
+        return modules;
+    }
+
 private:
     [[nodiscard]] std::string nextPipeline(std::uint64_t program, const Module& module, std::size_t minimumWords) {
         std::vector<ShaderRecompiler::PipelineSpecializationConstant> constants(module.constants.begin(), module.constants.end());
@@ -290,6 +297,10 @@ private:
         std::lock_guard lock(mutex);
         std::vector<std::string> lines;
         if (!bootOpen) return lines;
+        if (bootFile == nullptr) {
+            const auto programLines = bootLines.find(program);
+            if (!bootModules.contains(program) || bootPrinted >= LinesPerRun || (programLines != bootLines.end() && programLines->second >= LinesPerProgram)) return lines;
+        }
         if (recordedThisBoot.size() >= TrackedPrograms && !recordedThisBoot.contains(program)) recordedThisBoot.clear();
         if (!recordedThisBoot[program].insert(key).second) return lines;
         if (bootFile != nullptr) {
