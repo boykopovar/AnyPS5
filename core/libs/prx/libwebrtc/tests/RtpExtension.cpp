@@ -150,7 +150,7 @@ void RequireConstructed(std::string_view uri, std::int32_t id, std::size_t capac
     Construct(&extension, uri, id);
     Require(extension.uri.size == uri.size() && extension.uri.capacity == capacity && extension.id == id && !extension.encrypt, location);
     const char* data = WebRtcGuestStringData(extension.uri);
-    Require(std::memcmp(data, uri.data(), uri.size()) == 0 && data[uri.size()] == '\0', location);
+    Require(std::string_view(data, uri.size()) == uri && data[uri.size()] == '\0', location);
     void* expectedFree = capacity + 1 >= 0x1000 ? static_cast<void**>(static_cast<void*>(extension.uri.pointer))[-1] : static_cast<void*>(extension.uri.pointer);
     const int before = frees;
     _ZN6webrtc12RtpExtensionD1Ev_nid_postfix(&extension);

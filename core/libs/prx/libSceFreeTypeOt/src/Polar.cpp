@@ -24,7 +24,9 @@ namespace {
 
 constexpr std::int64_t AnglePi = 180ll << 16;
 constexpr std::int64_t AnglePi2 = 90ll << 16;
+constexpr std::int64_t Angle2Pi = 360ll << 16;
 constexpr std::uint64_t TrigScale = 0x9B74EDA8;
+constexpr std::int64_t TrigCoscale = 0x26DD3B6A;
 constexpr int NormalBits = 27;
 constexpr std::array<std::int64_t, 23> ArctanTable{
     2949120, 1740967, 919879, 466945, 234379, 117304, 58666, 29335, 14668, 7334, 3667, 1833,
@@ -143,6 +145,22 @@ GuestVector Rotated(const GuestVector& vector, std::int64_t angle, const char* f
     return GuestVector{ShiftLeft(scaled.x, -shift), ShiftLeft(scaled.y, -shift)};
 }
 
+GuestVector UnitRotated(std::int64_t angle) {
+    return PseudoRotate({TrigCoscale >> 2, 0}, angle);
+}
+
+std::int64_t Cosine(std::int64_t angle) {
+    return UnitRotated(angle).x / (1 << 12);
+}
+
+std::int64_t DivFix(std::int64_t a, std::int64_t b) {
+    const bool negative = (a < 0) != (b < 0);
+    const std::int64_t numerator = a < 0 ? -a : a;
+    const std::int64_t denominator = b < 0 ? -b : b;
+    const std::uint32_t quotient = denominator == 0 ? 0x7FFFFFFF : static_cast<std::uint32_t>(((numerator << 16) + (denominator >> 1)) / denominator);
+    return negative ? -static_cast<std::int64_t>(quotient) : static_cast<std::int64_t>(quotient);
+}
+
 bool GuestWritable(void* destination, std::size_t bytes) {
     const int savedErrno = errno;
     bool writable = false;
@@ -213,5 +231,43 @@ void APS5_VABI sceFreeTypeOtVectorRotate_nid_no_patch(GuestVector* vector, std::
     if (!GuestCopyOut_nid_no_patch(vector, &rotated, sizeof(rotated))) GuestFault_nid_no_patch(__func__);
 }
 APS5_EXPORT("6wJwUIVwAxg", sceFreeTypeOtVectorRotate_nid_no_patch);
+
+std::int64_t APS5_VABI sceFreeTypeOtCos_nid_no_patch(std::int64_t angle) {
+    return Cosine(angle);
+}
+APS5_EXPORT("yD4-QaNSink", sceFreeTypeOtCos_nid_no_patch);
+
+std::int64_t APS5_VABI sceFreeTypeOtSin_nid_no_patch(std::int64_t angle) {
+    const __int128 complement = static_cast<__int128>(AnglePi2) - angle;
+    if (complement > std::numeric_limits<std::int64_t>::max()) SignedOverflow(__func__);
+    return Cosine(static_cast<std::int64_t>(complement));
+}
+APS5_EXPORT("L1uHkWTazkI", sceFreeTypeOtSin_nid_no_patch);
+
+std::int64_t APS5_VABI sceFreeTypeOtTan_nid_no_patch(std::int64_t angle) {
+    const GuestVector rotated = UnitRotated(angle);
+    return DivFix(rotated.y, rotated.x);
+}
+APS5_EXPORT("dojyaLKzKN0", sceFreeTypeOtTan_nid_no_patch);
+
+void APS5_VABI sceFreeTypeOtVectorUnit_nid_no_patch(GuestVector* vector, std::int64_t angle) {
+    if (!vector) return;
+    GuestArena::HostWrite write(vector, sizeof(*vector));
+    if (!write.Open() || !GuestWritable_nid_no_patch(vector, sizeof(*vector))) return;
+    const GuestVector rotated = UnitRotated(angle);
+    const GuestVector unit{rotated.x >> 12, rotated.y >> 12};
+    GuestCopyOut_nid_no_patch(vector, &unit, sizeof(unit));
+}
+APS5_EXPORT("3WpTQrvGUcU", sceFreeTypeOtVectorUnit_nid_no_patch);
+
+std::int64_t APS5_VABI sceFreeTypeOtAngleDiff_nid_no_patch(std::int64_t first, std::int64_t second) {
+    const __int128 difference = static_cast<__int128>(second) - first;
+    if (difference < std::numeric_limits<std::int64_t>::min() || difference > std::numeric_limits<std::int64_t>::max()) SignedOverflow(__func__);
+    std::int64_t delta = static_cast<std::int64_t>(difference) % Angle2Pi;
+    if (delta < 0) delta += Angle2Pi;
+    if (delta > AnglePi) delta -= Angle2Pi;
+    return delta;
+}
+APS5_EXPORT("D1l8+Bu+-Y8", sceFreeTypeOtAngleDiff_nid_no_patch);
 
 }

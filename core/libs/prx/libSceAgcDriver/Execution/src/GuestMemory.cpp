@@ -8,6 +8,7 @@
 #include "prx/libSceAgcDriver/Execution/include/ThreadScratch.hpp"
 #include "ThreadOwned.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
+#include "prx/libc/include/PageZeroAlias.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestWriteWatch.hpp"
@@ -15,6 +16,7 @@
 #include "prx/libc/include/HostThreadSlot.hpp"
 #include "prx/libc/include/HostThread.hpp"
 #include <cerrno>
+#include <deque>
 #include <unordered_set>
 #include <condition_variable>
 #include <mutex>
@@ -330,6 +332,57 @@ std::atomic<std::uint64_t> collectEpochBumps{0};
 std::atomic<std::uint64_t> prefetchRanges{0};
 std::atomic<std::uint64_t> prefetchWalks{0};
 std::atomic<std::uint64_t> unwatchSerial{0};
+
+struct UnwatchChange {
+    std::uint64_t serial;
+    std::uint64_t begin;
+    std::uint64_t end;
+};
+
+struct UnwatchLog {
+    std::mutex mutex;
+    std::deque<UnwatchChange> entries;
+    std::uint64_t incompleteThrough = 0;
+};
+
+UnwatchLog& unwatchLog() {
+    static auto* log = new UnwatchLog;
+    return *log;
+}
+
+void bumpUnwatchSerial(std::span<const std::pair<std::uint64_t, std::uint64_t>> spans) {
+    constexpr std::size_t LogEntries = 4096;
+#ifdef _WIN32
+    constexpr std::uint64_t page = 4096;
+#else
+    const auto page = std::max<std::uint64_t>(4096, ::getpagesize());
+#endif
+    auto& log = unwatchLog();
+    const std::lock_guard lock(log.mutex);
+    const auto serial = unwatchSerial.fetch_add(1, std::memory_order_release) + 1;
+    try {
+        for (const auto& [begin, end] : spans) {
+            if (end < begin || end > std::numeric_limits<std::uint64_t>::max() - (page - 1)) {
+                log.incompleteThrough = serial;
+                continue;
+            }
+            if (begin == end) continue;
+            log.entries.push_back({serial, begin & ~(page - 1), (end + page - 1) & ~(page - 1)});
+        }
+    } catch (const std::bad_alloc&) {
+        log.incompleteThrough = serial;
+    }
+    while (log.entries.size() > LogEntries) {
+        log.incompleteThrough = std::max(log.incompleteThrough, log.entries.front().serial);
+        log.entries.pop_front();
+    }
+}
+
+void bumpUnwatchSerial(std::uint64_t address, std::size_t bytes) {
+    const bool wraps = bytes > std::numeric_limits<std::uint64_t>::max() - address;
+    const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> span{{{address, wraps ? 0 : address + bytes}}};
+    bumpUnwatchSerial(span);
+}
 // Walks that reported at least one written page (the ones the probe pass used to double), and the
 // tracker mutex acquisitions that had to wait (APS5_PROFILE_DRAW; see lockTracker).
 std::atomic<std::uint64_t> collectDirty{0};
@@ -876,16 +929,10 @@ void ForgetInaccessiblePages(std::uintptr_t address, std::size_t bytes) {
 
 #ifdef __linux__
 int mainImageExtent(dl_phdr_info* info, std::size_t, void* data) {
-    constexpr auto mask = static_cast<std::uintptr_t>(PageBytes - 1);
     auto& span = *static_cast<PageSpan*>(data);
     std::uintptr_t first = std::numeric_limits<std::uintptr_t>::max();
     std::uintptr_t last = 0;
-    for (int index = 0; index < info->dlpi_phnum; ++index) {
-        const auto& header = info->dlpi_phdr[index];
-        if (header.p_type != PT_LOAD || header.p_memsz == 0) continue;
-        first = std::min(first, static_cast<std::uintptr_t>(info->dlpi_addr + header.p_vaddr) & ~mask);
-        last = std::max(last, static_cast<std::uintptr_t>(info->dlpi_addr + header.p_vaddr + header.p_memsz + mask) & ~mask);
-    }
+    MergeGuestImageExtent(*info, first, last);
     if (first < last) {
         span.base = first;
         span.size = static_cast<std::size_t>(last - first);
@@ -1349,6 +1396,18 @@ Commitment DescribeCommitted(std::uint64_t address, std::size_t bytes, bool writ
 std::vector<std::pair<std::uint64_t, std::uint64_t>> CommittedRanges(std::uint64_t address, std::size_t bytes, bool writable) {
     return DescribeCommitted(address, bytes, writable).ranges;
 }
+
+#ifdef __linux__
+void MergeGuestImageExtent(const dl_phdr_info& image, std::uintptr_t& first, std::uintptr_t& last) noexcept {
+    constexpr auto mask = static_cast<std::uintptr_t>(PageBytes - 1);
+    for (int index = 0; index < image.dlpi_phnum; ++index) {
+        const auto& header = image.dlpi_phdr[index];
+        if (header.p_type != PT_LOAD || header.p_memsz == 0 || IsPageZeroAlias(image, header)) continue;
+        first = std::min(first, static_cast<std::uintptr_t>(image.dlpi_addr + header.p_vaddr) & ~mask);
+        last = std::max(last, static_cast<std::uintptr_t>(image.dlpi_addr + header.p_vaddr + header.p_memsz + mask) & ~mask);
+    }
+}
+#endif
 
 namespace {
 
@@ -2155,7 +2214,7 @@ void watchPrivateMapping(std::uintptr_t address, std::size_t bytes, std::uint64_
         if (const auto found = tracker.driverPieces.find(block); found != tracker.driverPieces.end()) found->second.dropped = std::max<std::uint64_t>(found->second.dropped, tracker.generation);
         tracker.stamp(block, tracker.generation, StampKind::Cpu);
     }
-    unwatchSerial.fetch_add(1, std::memory_order_release);
+    bumpUnwatchSerial(address, bytes);
 }
 #endif
 
@@ -2736,6 +2795,16 @@ std::uint64_t UnwatchSerial() {
     return unwatchSerial.load(std::memory_order_acquire);
 }
 
+bool UnwatchChangesSince(std::uint64_t since, std::vector<std::pair<std::uint64_t, std::uint64_t>>& spans, std::uint64_t& current) {
+    auto& log = unwatchLog();
+    const std::lock_guard lock(log.mutex);
+    current = UnwatchSerial();
+    if (since < log.incompleteThrough || since > current) return false;
+    const auto first = std::upper_bound(log.entries.begin(), log.entries.end(), since, [](std::uint64_t value, const UnwatchChange& entry) { return value < entry.serial; });
+    for (auto it = first; it != log.entries.end(); ++it) spans.emplace_back(it->begin, it->end);
+    return true;
+}
+
 void AdoptLatestCollectEpoch() {
     const auto latest = lastBumpedEpoch.load(std::memory_order_acquire);
     if (latest > HostThreadSlot<std::uint64_t, CollectEpochSlot>::Get()) HostThreadSlot<std::uint64_t, CollectEpochSlot>::Set(latest);
@@ -2888,7 +2957,7 @@ void unwatchLocked(WriteTracker& tracker, std::uint64_t address, std::size_t byt
 #ifdef _WIN32
     tracker.startHints(address, bytes);
     if (tracker.coverage.Exclude(address, bytes, GuestArena::GuestArenaCommitGeneration_nid_postfix())) {
-        unwatchSerial.fetch_add(1, std::memory_order_release);
+        bumpUnwatchSerial(address, bytes);
         bumpSubscriptions(address, bytes, WriteBumpSource::Unwatch);
         noteLeftWatch(address, bytes);
     }
@@ -2899,7 +2968,7 @@ void unwatchLocked(WriteTracker& tracker, std::uint64_t address, std::size_t byt
     }
 #else
     if (GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(reinterpret_cast<const void*>(address), bytes, true)) {
-        unwatchSerial.fetch_add(1, std::memory_order_release);
+        bumpUnwatchSerial(address, bytes);
         bumpSubscriptions(address, bytes, WriteBumpSource::Unwatch);
         noteLeftWatch(address, bytes);
     }
@@ -3040,7 +3109,7 @@ void Rewatch(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) {
         }
         restored = true;
     }
-    if (restored) unwatchSerial.fetch_add(1, std::memory_order_release);
+    if (restored) bumpUnwatchSerial(ranges);
 #else
     static_cast<void>(ranges);
 #endif
@@ -4168,6 +4237,21 @@ void MaterializeKnownZero(std::uint64_t address, std::size_t bytes) {
     GuestArena::GuestArenaKnownZero_nid_no_patch(static_cast<std::uintptr_t>(address), bytes, [](void*, std::uintptr_t first, std::uintptr_t last) {
         for (auto page = first; page < last; page += 4096) static_cast<void>(*reinterpret_cast<const volatile unsigned char*>(page));
     }, nullptr);
+#else
+    static_cast<void>(address);
+    static_cast<void>(bytes);
+#endif
+}
+
+void MaterializeCommitted_nid_no_patch(std::uint64_t address, std::size_t bytes) {
+#ifdef _WIN32
+    for (const auto& [begin, end] : CommittedRanges(address, bytes)) {
+        for (auto page = begin; page < end;) {
+            std::byte value{};
+            require(CopyMapped(page, std::span(&value, 1u)) == Compare::Equal, "guest memory became unreadable while materialising committed pages");
+            page += std::min<std::uint64_t>(end - page, WritePageBytes - page % WritePageBytes);
+        }
+    }
 #else
     static_cast<void>(address);
     static_cast<void>(bytes);

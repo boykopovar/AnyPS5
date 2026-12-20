@@ -114,19 +114,6 @@ private:
     }
 };
 
-bool Ngs2Voice::IsSampler() const {
-    return rack != nullptr && (rack->rackId == SCE_NGS2_RACK_ID_SAMPLER || rack->rackId == SCE_NGS2_RACK_ID_CUSTOM_SAMPLER);
-}
-
-bool Ngs2Voice::IsMixer() const {
-    return rack != nullptr && (rack->rackId == SCE_NGS2_RACK_ID_SUBMIXER || rack->rackId == SCE_NGS2_RACK_ID_CUSTOM_SUBMIXER ||
-        rack->rackId == SCE_NGS2_RACK_ID_MASTERING || rack->rackId == SCE_NGS2_RACK_ID_CUSTOM_MASTERING);
-}
-
-bool Ngs2Voice::IsMastering() const {
-    return rack != nullptr && (rack->rackId == SCE_NGS2_RACK_ID_MASTERING || rack->rackId == SCE_NGS2_RACK_ID_CUSTOM_MASTERING);
-}
-
 std::uint32_t Ngs2Voice::UserFxFlags(std::uint32_t flags) const {
     if (outputTransition == Ngs2VoiceTransition::Stop) flags |= 8;
     else if (outputTransition == Ngs2VoiceTransition::Kill) flags |= 32;
@@ -260,6 +247,10 @@ void Ngs2Voice::ResetSetup() {
     SetEvent(SCE_NGS2_VOICE_EVENT_STOP_IMM);
     Ngs2ResetCustomReverb(*this);
     Ngs2ResetPitchShift(*this);
+    if (rack != nullptr && rack->system != nullptr &&
+        std::any_of(ports.begin(), ports.end(), [](const Ngs2Port& port) { return port.dest != nullptr; })) {
+        ++rack->system->topologyGeneration;
+    }
     std::fill(ports.begin(), ports.end(), Ngs2Port{});
     for (auto& matrix : matrices) matrix.clear();
     filters.clear();
@@ -297,10 +288,6 @@ void Ngs2Voice::ResetSetup() {
     peakMeterCount = 0;
     peakMeterCursor = 0;
     peakHeight = 0.0f;
-}
-
-const std::uint8_t* Ngs2Voice::WaveformData() const {
-    return waveformData;
 }
 
 static Ngs2Port& PortAt(Ngs2Voice& voice, std::uint32_t port) {
@@ -381,10 +368,6 @@ static bool IsAddBlocks(const Ngs2Voice& voice, std::uint32_t id) {
 
 static bool IsSamplerSetup(const Ngs2Voice& voice, std::uint32_t id) {
     return voice.IsSampler() && (id >> 16) == voice.rack->rackId && (id == SCE_NGS2_SAMPLER_VOICE_PARAM_SETUP || id == SCE_NGS2_CUSTOM_SAMPLER_VOICE_PARAM_SETUP);
-}
-
-bool Ngs2DecodePending(const Ngs2Voice& voice) {
-    return voice.waveformType == SCE_NGS2_WAVEFORM_TYPE_ATRAC9 ? voice.atrac9.remainingSamples != 0 : voice.pcmRemaining != 0;
 }
 
 void Ngs2PublishBlockCount(Ngs2Voice& voice) {
@@ -920,6 +903,7 @@ void Ngs2Voice::ApplyPendingControls() {
                     if (param.id == SCE_NGS2_VOICE_PARAM_PATCH && PatchDestGone(value)) {
                         const auto& patch = reinterpret_cast<const Ngs2VoicePatchParam&>(param);
                         auto& port = ports[patch.port];
+                        if (port.dest != nullptr && rack->system != nullptr) ++rack->system->topologyGeneration;
                         port.dest = nullptr;
                         port.detachedDest = 0;
                         port.destInput = patch.dest_input_id;
@@ -968,7 +952,9 @@ static Ngs2Voice* PatchDest(const Ngs2Voice& voice, const Ngs2VoicePatchParam& p
 
 static void Patch(Ngs2Voice& voice, const Ngs2VoicePatchParam& patch) {
     auto& port = PortAt(voice, patch.port);
-    port.dest = PatchDest(voice, patch);
+    auto* dest = PatchDest(voice, patch);
+    if (port.dest != dest && voice.rack->system != nullptr) ++voice.rack->system->topologyGeneration;
+    port.dest = dest;
     port.detachedDest = 0;
     port.destInput = patch.dest_input_id;
 }
@@ -1109,19 +1095,6 @@ void Ngs2SetFilter(Ngs2Voice& voice, const Ngs2SamplerVoiceFilterParam& param) {
     filter.history.resize(voice.channels);
     if (filter.pending) return;
     Ngs2ConfigureFilter(filter, param, static_cast<float>(voice.rack->system->option.sample_rate));
-}
-
-void Ngs2PublishSamplerState(Ngs2Voice& voice) {
-    auto& state = voice.publishedSampler;
-    state = {};
-    state.voice_state.state_flags = voice.stateFlags;
-    if (voice.state == Ngs2PlayState::Empty) return;
-    state.envelope_height = 1.0f;
-    state.peak_height = voice.peakHeight;
-    state.num_decoded_samples = voice.decodedSamples;
-    state.decoded_data_size = voice.decodedBytes;
-    state.user_data = voice.waveformUserData;
-    state.waveform_data = voice.WaveformData();
 }
 
 void Ngs2SetPeakMeter(Ngs2Voice& voice, std::uint32_t detectType) {
