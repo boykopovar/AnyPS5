@@ -1,5 +1,8 @@
 #include "prx/libSceAgcDriver/Execution/include/PushChannel.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include <algorithm>
+#include <array>
+#include <cstdint>
 #include <iostream>
 #include <set>
 #include <stdexcept>
@@ -136,6 +139,20 @@ void coverageTests() {
     Require(!subscription.SweepDue().has_value(), "removed swept ranges were still swept");
 }
 
+bool hostStackTests() {
+    alignas(4096) std::array<std::uint32_t, 2048> table{};
+    const auto begin = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(table.data()));
+    const auto end = begin + sizeof(table);
+    if (!GuestArena::GuestArenaContains_nid_postfix(table.data(), sizeof(table))) return false;
+    PushSubscription subscription;
+    AgcDriver::GuestPushPages pages;
+    Require(subscription.HoldAndArm(pages, begin, end, false) == 0u, "a table on the calling thread's stack inside the guest window was armed");
+    Require(subscription.Cover(pages, begin, end) != PushCoverage::Trapped, "a table on the calling thread's stack inside the guest window was covered by write traps");
+    for (std::uint32_t index = 0; index < table.size(); ++index) table[index] = index + 1u;
+    Require(table.front() == 1u && table.back() == table.size(), "a table on the calling thread's stack lost a store after it was offered to the write traps");
+    return true;
+}
+
 void blockIndexTests() {
     PushBlockIndex<int> index;
     const int first = 1;
@@ -166,7 +183,8 @@ int main() {
         fanOutTests();
         coverageTests();
         blockIndexTests();
-        std::cout << "push channel tests passed\n";
+        const bool stack = hostStackTests();
+        std::cout << "push channel tests passed" << (stack ? "" : " (the calling thread's stack is outside the guest window)") << "\n";
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
