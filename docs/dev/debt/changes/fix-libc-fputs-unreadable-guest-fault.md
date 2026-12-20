@@ -2,4 +2,4 @@
 
 ## add Functional
 
-- [fputs](../../../core/libs/prx/libc/src/FileAndHeap.cpp) (libc) - a null string faults, as the SDK 7.00 `libc.prx` does. A non-null string is copied through guest memory and an unreadable or unterminated pointer faults instead of reading host-side. The console's result for an inaccessible non-null `fputs` string is not measured. Closes when: measured on a PS5
+- [fputs](../../../core/libs/prx/libc/src/FileAndHeap.cpp) (libc) - a null string faults, as the SDK 7.00 `libc.prx` does. The first byte is copied through guest memory; a nonempty write that the stream refuses returns -1 without scanning the rest, and a permitted write copies the remainder in bounded chunks. An unreadable or unterminated pointer faults instead of reading host-side. The console's result for an inaccessible non-null `fputs` string is not measured. Closes when: measured on a PS5

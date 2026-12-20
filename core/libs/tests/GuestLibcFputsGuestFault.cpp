@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <stdexcept>
 #include <string>
 
@@ -18,13 +19,13 @@
 #include <unistd.h>
 #endif
 
-static void Require(bool condition) {
+static void Require(bool condition, int line) {
     if (!condition) {
-        std::fprintf(stderr, "fputs guest fault check failed");
-        std::fputc(10, stderr);
+        std::fprintf(stderr, "fputs guest fault check failed at %d\n", line);
         std::abort();
     }
 }
+#define Require(condition) Require((condition), __LINE__)
 
 static std::size_t PageBytes() {
 #ifdef _WIN32
@@ -80,6 +81,16 @@ int main() {
     Require(fputs_nid_postfix("", &stream) >= 0);
     Require(Faults(WriteNull, &stream));
 
+    char longText[600];
+    std::memset(longText, 'b', sizeof(longText) - 1);
+    longText[sizeof(longText) - 1] = '\0';
+    Require(fputs_nid_postfix(longText, &stream) >= 0);
+    Require(fflush_nid_postfix(&stream) == 0);
+    Require(fseek_nid_postfix(&stream, 0, SEEK_SET) == 0);
+    char written[608];
+    Require(fgets_nid_postfix(written, sizeof(written), &stream) == written);
+    Require(std::strcmp(written, (std::string("ok") + longText).c_str()) == 0);
+
     const std::size_t page = PageBytes();
     unsigned char* pages = ReadableThenUnreadablePages(1);
     gPageEnd = pages + page;
@@ -91,6 +102,22 @@ int main() {
     gPageEnd[-2] = 'z';
     gPageEnd[-1] = 'z';
     Require(Faults(WriteUnterminated, &stream));
+
+    const auto path = std::filesystem::temp_directory_path() / "anyps5-fputs-readonly.tmp";
+    {
+        std::FILE* seed = std::fopen(path.string().c_str(), "wb");
+        Require(seed != nullptr);
+        Require(std::fputs("seed", seed) >= 0);
+        Require(std::fclose(seed) == 0);
+    }
+    std::FILE* input = std::fopen(path.string().c_str(), "rb");
+    Require(input != nullptr);
+    FileStream refused(input);
+    Require(fputs_nid_postfix(longText, &refused) == -1);
+    Require(fputs_nid_postfix(reinterpret_cast<const char*>(gPageEnd - 2), &refused) == -1);
+    Require(Faults(WriteUnreadable, &refused));
+    Require(fclose_nid_postfix(&refused) == 0);
+    Require(std::filesystem::remove(path));
 
     stream.Close();
     Require(fputs_nid_postfix(reinterpret_cast<const char*>(gPageEnd), &stream) == -1);
