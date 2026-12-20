@@ -3421,6 +3421,54 @@ int main(int argc, char** argv) {
             const auto recompiled = ShaderRecompiler::Recompile(gcn.request);
             require(!recompiled.spirv.empty(), "per-request GCN Recompile returned empty SPIR-V");
             require(!ShaderRecompiler::GcnGuestShaders(), "per-request GCN calls altered global GCN decoding mode");
+            ShaderRecompiler::ShaderPreparationContext preparation;
+            const auto firstFrontend = preparation.AcquireFrontend(gcn.request);
+            auto rdna = gcn;
+            rdna.request.gcnGuestShaders = false;
+            bool rdnaRejected = false;
+            try {
+                static_cast<void>(preparation.AcquireFrontend(rdna.request));
+            } catch (const std::exception&) {
+                rdnaRejected = true;
+            }
+            require(rdnaRejected, "AcquireFrontend reused a GCN frontend for an RDNA request with the same code");
+            auto sameEnd = ComputeRequest(false);
+            sameEnd.code = {0xbf810000u};
+            sameEnd.request.shader.code = sameEnd.code;
+            sameEnd.request.gcnGuestShaders = true;
+            const auto endGcn = preparation.AcquireFrontend(sameEnd.request);
+            sameEnd.request.gcnGuestShaders = false;
+            const auto endRdna = preparation.AcquireFrontend(sameEnd.request);
+            require(endGcn != endRdna, "AcquireFrontend reused a frontend across GCN modes");
+            ShaderRecompiler::SetGcnGuestShaders(true);
+            auto explicitRdna = ComputeRequest(false);
+            explicitRdna.code = {0xbf810000u};
+            explicitRdna.request.shader.code = explicitRdna.code;
+            explicitRdna.request.shader.codeAddress = 0x51544u;
+            explicitRdna.request.useCache = true;
+            explicitRdna.request.gcnGuestShaders = false;
+            const auto rdnaHandle = ShaderRecompiler::PrepareShader(explicitRdna.request);
+            const auto rdnaInvocation = ShaderRecompiler::PreparedShaderInvocation::TryCreate(explicitRdna.request, rdnaHandle);
+            require(rdnaInvocation.has_value(), "PreparedShaderInvocation rejected explicit RDNA handle");
+            ShaderRecompiler::RequestMemoryView emptyView({});
+            const auto runtime = emptyView.MakeRuntime(explicitRdna.request.context.userData, explicitRdna.request.shader.codeAddress);
+            const auto rdnaCapture = rdnaInvocation->Capture(runtime);
+            require(!rdnaInvocation->Materialize(*rdnaCapture)->spirv.empty(), "PreparedShaderInvocation::Materialize failed for explicit RDNA");
+            require(!ShaderRecompiler::MaterializeShader(explicitRdna.request, *rdnaCapture, *rdnaHandle)->spirv.empty(), "MaterializeShader failed for explicit RDNA");
+            static_cast<void>(ShaderRecompiler::RegistrationResult(explicitRdna.request, *rdnaHandle));
+            ShaderRecompiler::SetGcnGuestShaders(false);
+            auto unsetMode = ComputeRequest(false);
+            unsetMode.code = {0xbf810000u};
+            unsetMode.request.shader.code = unsetMode.code;
+            unsetMode.request.shader.codeAddress = 0x51548u;
+            unsetMode.request.useCache = true;
+            const auto unsetHandle = ShaderRecompiler::PrepareShader(unsetMode.request);
+            const auto unsetInvocation = ShaderRecompiler::PreparedShaderInvocation::TryCreate(unsetMode.request, unsetHandle);
+            require(unsetInvocation.has_value(), "PreparedShaderInvocation rejected unset-mode handle");
+            ShaderRecompiler::SetGcnGuestShaders(true);
+            const auto unsetCapture = unsetInvocation->Capture(runtime);
+            require(!unsetInvocation->Materialize(*unsetCapture)->spirv.empty(), "PreparedShaderInvocation failed after global GCN mode changed");
+            require(ShaderRecompiler::GcnGuestShaders(), "pinned PreparedShaderInvocation modified global GCN mode");
         }
         ShaderRecompiler::ShaderDiskCache::Flush();
         removeCacheDirectory(directory);
