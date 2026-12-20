@@ -128,6 +128,8 @@ def main(argv=None):
         print(f"compare_sanitizer_runs: {error}", file=sys.stderr)
         return 2
     output = json.dumps(comparison, ensure_ascii=False, allow_nan=False, indent=2) + "\n" if args.json else markdown(comparison)
+    if sys.stdout is None:
+        return 1 if comparison["new_unexpected_failure"] else 0
     try:
         sys.stdout.write(output)
         sys.stdout.flush()

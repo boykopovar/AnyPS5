@@ -1,10 +1,13 @@
+import contextlib
 import copy
+import io
 import json
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 import xml.etree.ElementTree as ET
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -33,6 +36,17 @@ class ComparisonTests(unittest.TestCase):
         path = self.root / name
         path.write_text(json.dumps(data, ensure_ascii=False), encoding=encoding)
         return path
+
+    def test_absent_stdout_is_a_no_op(self):
+        baseline = self.write(report(entry("draw")), "baseline.json")
+        for outcome, flags in (("passed", []), ("passed", ["--json"]), ("failed", [])):
+            current = self.write(report(entry("draw", outcome)))
+            with self.subTest(outcome=outcome, flags=flags):
+                errors = io.StringIO()
+                with patch.object(sys, "stdout", None), contextlib.redirect_stderr(errors):
+                    code = comparison.main([str(baseline), str(current), *flags])
+                self.assertEqual(code, 1 if outcome == "failed" else 0)
+                self.assertEqual(errors.getvalue(), "")
 
     def cli(self, baseline, current, *options):
         return subprocess.run([sys.executable, str(TOOLS / "compare_sanitizer_runs.py"), str(baseline), str(current), *options],
