@@ -2,6 +2,7 @@
 #include "SpirvBackend/SpirvMemory/SpirvTypes.hpp"
 #include "SpirvBackend/SpirvMemory/SpirvConstants.hpp"
 #include "SpirvBackend/SpirvEmitterInstructions.hpp"
+#include "DeviceImageTableAbi.hpp"
 #include <spirv/unified1/GLSL.std.450.h>
 #include <algorithm>
 #include <bit>
@@ -13,6 +14,19 @@
 #include <utility>
 
 namespace ShaderRecompiler {
+
+std::uint32_t BdaReadAddress(SpirvEmitterState& state, std::uint32_t address, std::uint32_t readable) {
+    if (state.bindlessHeaderVariable == 0u) return address;
+    const auto word = [&](std::uint32_t index) {
+        const auto value = state.module.AllocateId();
+        state.module.AddFunction(spv::OpLoad, TypeU32(state), value, BdaWord(state, state.bindlessHeaderVariable, ConstantU32(state, index)));
+        return Unary(state, spv::OpUConvert, TypeScalarU64(state), value);
+    };
+    const auto low = word(DeviceImageTableAbi::HeaderTableLow);
+    const auto high = word(DeviceImageTableAbi::HeaderTableHigh);
+    const auto fallback = Binary(state, spv::OpBitwiseOr, TypeScalarU64(state), low, Binary(state, spv::OpShiftLeftLogical, TypeScalarU64(state), high, BdaConstant(state, 32u)));
+    return Select(state, TypeScalarU64(state), readable, address, fallback);
+}
 
 namespace {
 
@@ -42,6 +56,14 @@ std::uint32_t EmitBdaByte(SpirvEmitterState& state, std::uint32_t guest, std::ui
     const auto physical = state.module.AllocateId();
     state.module.AddFunction(spv::OpFunctionCall, TypeScalarU64(state), physical, state.bdaPointerFunction, guest, ConstantU32(state, 1u), instruction);
     if (state.bdaStopsInvocations) StopBdaInvocationIf(state, Binary(state, spv::OpIEqual, TypeBool(state), physical, BdaConstant(state, 0u)));
+    if (state.bindlessHeaderVariable != 0u) {
+        const auto mapped = Binary(state, spv::OpINotEqual, TypeBool(state), physical, BdaConstant(state, 0u));
+        const auto pointer = state.module.AllocateId();
+        state.module.AddFunction(spv::OpConvertUToPtr, bytePointer, pointer, BdaReadAddress(state, physical, mapped));
+        const auto loaded = state.module.AllocateId();
+        state.module.AddFunction(spv::OpLoad, byteType, loaded, pointer, accessMask, 1u);
+        return Select(state, TypeU32(state), mapped, Unary(state, spv::OpUConvert, TypeU32(state), loaded), ConstantU32(state, 0u));
+    }
     if (state.bdaStopsInvocations && (!state.bdaFaultMasksWrites || state.bdaStopValue != 0)) {
         const auto pointer = state.module.AllocateId();
         state.module.AddFunction(spv::OpConvertUToPtr, bytePointer, pointer, physical);
@@ -156,15 +178,16 @@ std::uint32_t DefineBdaSpanLoadFunction(SpirvEmitterState& state, bool coherent)
     std::array<std::uint32_t, 4> loaded{};
     for (std::uint32_t dword = 0; dword < 4u; ++dword) {
         const auto isUsed = Binary(state, spv::OpINotEqual, TypeBool(state), Binary(state, spv::OpBitwiseAnd, u32, used, ConstantU32(state, 1u << dword)), ConstantU32(state, 0u));
-        loaded[dword] = EmitValueOrZeroIfCondition(state, isUsed, [&] {
+        const auto load = [&] {
             const auto delta = Unary(state, spv::OpUConvert, u64, Binary(state, spv::OpISub, u32, ConstantU32(state, dword * 4u), firstBytes));
             const auto pointer = state.module.AllocateId();
-            state.module.AddFunction(spv::OpConvertUToPtr, TypePhysicalU32Pointer(state), pointer, Binary(state, spv::OpIAdd, u64, physical, delta));
+            state.module.AddFunction(spv::OpConvertUToPtr, TypePhysicalU32Pointer(state), pointer, BdaReadAddress(state, Binary(state, spv::OpIAdd, u64, physical, delta), isUsed));
             const auto value = state.module.AllocateId();
             if (coherent) state.module.AddFunction(spv::OpAtomicLoad, u32, value, pointer, ConstantU32(state, spv::ScopeDevice), ConstantU32(state, 0u));
             else state.module.AddFunction(spv::OpLoad, u32, value, pointer, BdaAccessMask(coherent), 4u);
             return value;
-        });
+        };
+        loaded[dword] = state.bindlessHeaderVariable != 0u ? Select(state, u32, isUsed, load(), ConstantU32(state, 0u)) : EmitValueOrZeroIfCondition(state, isUsed, load);
     }
     const auto result = state.module.AllocateId();
     state.module.AddFunction(spv::OpCompositeConstruct, values, result, loaded[0], loaded[1], loaded[2], loaded[3]);

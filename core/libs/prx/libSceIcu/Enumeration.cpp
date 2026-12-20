@@ -9,7 +9,6 @@
 
 namespace {
 
-constexpr std::int32_t IllegalArgumentError = 1;
 constexpr std::int32_t MemoryAllocationError = 7;
 constexpr std::int32_t UnsupportedError = 16;
 constexpr std::int32_t BufferPad = 8;
@@ -301,10 +300,7 @@ const char* APS5_VABI uenum_nextDefault_nid_postfix(UEnumeration* enumeration, s
 UEnumeration* APS5_VABI uenum_openCharStringsEnumeration_nid_postfix(const char* const strings[], std::int32_t count, std::int32_t* status) {
     std::int32_t localStatus = 0;
     if (CopyStatusIn(status, localStatus)) return nullptr;
-    if (count < 0 || (count > 0 && strings == nullptr)) {
-        WriteStatusOut(status, IllegalArgumentError);
-        return nullptr;
-    }
+    if (count < 0 || (count > 0 && strings == nullptr)) return nullptr;
     auto* result = static_cast<CharStringsEnumeration*>(malloc_nid_postfix(sizeof(CharStringsEnumeration)));
     if (!result) {
         WriteStatusOut(status, MemoryAllocationError);
@@ -326,10 +322,7 @@ UEnumeration* APS5_VABI uenum_openCharStringsEnumeration_nid_postfix(const char*
 UEnumeration* APS5_VABI uenum_openUCharStringsEnumeration_nid_postfix(const char16_t* const strings[], std::int32_t count, std::int32_t* status) {
     std::int32_t localStatus = 0;
     if (CopyStatusIn(status, localStatus)) return nullptr;
-    if (count < 0 || (count > 0 && strings == nullptr)) {
-        WriteStatusOut(status, IllegalArgumentError);
-        return nullptr;
-    }
+    if (count < 0 || (count > 0 && strings == nullptr)) return nullptr;
     auto* result = static_cast<CharStringsEnumeration*>(malloc_nid_postfix(sizeof(CharStringsEnumeration)));
     if (!result) {
         WriteStatusOut(status, MemoryAllocationError);
