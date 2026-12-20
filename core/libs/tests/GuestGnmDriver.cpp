@@ -2,6 +2,7 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
 #include "prx/libSceGnmDriver/include/Api.hpp"
 #include "prx/libc/include/Shutdown.hpp"
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cstdio>
@@ -10,6 +11,16 @@
 #include <iostream>
 #include <stdexcept>
 #include <string>
+#include <vector>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -43,6 +54,147 @@ bool ThrowsRuntimeError(TFunction function) {
     return false;
 }
 
+using ColorMarkerWriter = int (APS5_VABI*)(std::uint32_t*, std::uint32_t, const char*, std::uint32_t);
+
+void TestColorMarker(ColorMarkerWriter write, std::uint32_t kind, const std::string& name) {
+    struct Case {
+        std::string text;
+        std::uint32_t size;
+    };
+    const std::array<Case, 11> cases{{{"", 9}, {"a", 9}, {"ab", 9}, {"abc", 9}, {"abcd", 10}, {"abcdefg", 10}, {"abcdefgh", 13}, {"abcdefghijk", 13},
+        {"abcdefghijkl", 14}, {std::string(15, 'x'), 14}, {std::string(40, 'y'), 29}}};
+    constexpr std::uint32_t color = 0x11223344u;
+    std::array<std::uint32_t, 32> words{};
+    words.fill(0xdeadbeefu);
+    const auto unchanged = words;
+    check(write(nullptr, 9, "ab", color) == -1, "a " + name + " marker without a buffer was accepted");
+    check(write(words.data(), 9, nullptr, color) == -1 && words == unchanged, "a " + name + " marker without text was accepted");
+    for (const auto& [text, size] : cases) {
+        const auto what = " " + name + " marker of " + std::to_string(text.size()) + " characters";
+        words = unchanged;
+        for (const auto wrong : {0u, 2u, size - 1, size + 1, 0xffffffffu})
+            check(write(words.data(), wrong, text.c_str(), color) == -1 && words == unchanged, "the wrong size was accepted for a" + what);
+        auto expected = unchanged;
+        expected[0] = Header(0x10, size - 1);
+        expected[1] = kind;
+        std::memset(&expected[2], 0, (size - 2) * sizeof(std::uint32_t));
+        auto* payload = reinterpret_cast<char*>(&expected[2]);
+        std::memcpy(payload, text.c_str(), text.size() + 1);
+        std::memcpy(payload + text.size() + 1, &color, sizeof(color));
+        check(write(words.data(), size, text.c_str(), color) == 0, "nothing was written for a" + what);
+        check(words == expected && WholePackets(words.data(), size), "the packet is wrong for a" + what);
+    }
+}
+
+class GuardedPage {
+public:
+    GuardedPage() {
+#ifdef _WIN32
+        SYSTEM_INFO info{};
+        GetSystemInfo(&info);
+        size = info.dwPageSize;
+        base = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, size * 2, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        DWORD previous = 0;
+        check(base && VirtualProtect(base + size, size, PAGE_NOACCESS, &previous), "cannot map a guarded page");
+#else
+        size = static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
+        void* const mapped = mmap(nullptr, size * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        check(mapped != MAP_FAILED, "cannot map a guarded page");
+        base = static_cast<std::uint8_t*>(mapped);
+        check(mprotect(base + size, size, PROT_NONE) == 0, "cannot guard a page");
+#endif
+    }
+    ~GuardedPage() {
+#ifdef _WIN32
+        VirtualFree(base, 0, MEM_RELEASE);
+#else
+        munmap(base, size * 2);
+#endif
+    }
+    GuardedPage(const GuardedPage&) = delete;
+    GuardedPage& operator=(const GuardedPage&) = delete;
+    std::uint8_t* End() const { return base + size; }
+    void MakeReadOnly() const {
+#ifdef _WIN32
+        DWORD previous = 0;
+        check(VirtualProtect(base, size, PAGE_READONLY, &previous) != 0, "cannot make a page read-only");
+#else
+        check(mprotect(base, size, PROT_READ) == 0, "cannot make a page read-only");
+#endif
+    }
+
+private:
+    std::uint8_t* base = nullptr;
+    std::size_t size = 0;
+};
+
+template <typename TWrite>
+void TestMarkerMemory(TWrite write, std::size_t colorBytes, const std::string& name) {
+    const auto sizeOf = [colorBytes](std::size_t length) {
+        const auto bytes = length + colorBytes;
+        return static_cast<std::uint32_t>(((bytes + 8) >> 2) + ((bytes + 12) >> 3) * 2 + 2);
+    };
+    const GuardedPage page;
+    std::vector<std::uint32_t> words(1024, 0xdeadbeefu);
+    const auto unchanged = words;
+    const auto* const unmapped = reinterpret_cast<const char*>(0x10);
+    check(write(words.data(), sizeOf(2), unmapped) == -1 && words == unchanged, "an unmapped text was accepted for a " + name + " marker");
+    check(write(words.data(), sizeOf(2), reinterpret_cast<const char*>(page.End())) == -1 && words == unchanged, "an unreadable text was accepted for a " + name + " marker");
+    for (const std::size_t length : {0u, 2u, 255u, 256u, 300u, 1000u}) {
+        const auto what = " " + name + " marker of " + std::to_string(length) + " characters";
+        const std::string text(length, 'x');
+        auto* const last = reinterpret_cast<char*>(page.End()) - length - 1;
+        std::memcpy(last, text.c_str(), length + 1);
+        const auto size = sizeOf(length);
+        auto expected = unchanged;
+        check(write(expected.data(), size, text.c_str()) == 0, "nothing was written for a" + what);
+        words = unchanged;
+        check(write(words.data(), size, last) == 0 && words == expected, "the packet is wrong for a page-end" + what);
+
+        auto* const before = reinterpret_cast<std::uint32_t*>(page.End()) - size;
+        std::memset(before, 0, size * sizeof(std::uint32_t));
+        check(write(before, size, text.c_str()) == 0 && std::memcmp(before, expected.data(), size * sizeof(std::uint32_t)) == 0, "the packet is wrong in a page-end buffer for a" + what);
+        const std::vector<std::uint32_t> kept(before + 1, before + size);
+        check(write(before + 1, size, text.c_str()) == -1, "a buffer one dword short was accepted for a" + what);
+        check(std::equal(kept.begin(), kept.end(), before + 1), "the writable part of a buffer one dword short changed for a" + what);
+
+        std::memset(page.End() - length - 1, 'x', length + 1);
+        words = unchanged;
+        check(write(words.data(), size, last) == -1 && words == unchanged, "a text without an end was accepted for a" + what);
+    }
+    check(write(reinterpret_cast<std::uint32_t*>(0x10), sizeOf(2), "ab") == -1, "an unmapped buffer was accepted for a " + name + " marker");
+    page.MakeReadOnly();
+    check(write(reinterpret_cast<std::uint32_t*>(page.End()) - 64, sizeOf(2), "ab") == -1, "a read-only buffer was accepted for a " + name + " marker");
+}
+
+template <typename TWrite>
+void TestMarkerLimit(TWrite write, std::uint32_t kind, std::size_t colorBytes, const std::string& name) {
+    struct Case {
+        std::size_t payload;
+        std::uint32_t size;
+        bool fits;
+    };
+    constexpr std::array<Case, 9> cases{{{32748, 16381, true}, {32752, 16382, true}, {32755, 16382, true}, {32756, 16385, false}, {32759, 16385, false},
+        {32760, 16386, false}, {32763, 16386, false}, {32764, 16389, false}, {65536, 32774, false}}};
+    std::vector<std::uint32_t> words(32776, 0xdeadbeefu);
+    const auto unchanged = words;
+    for (const auto& [payload, size, fits] : cases) {
+        const std::string text(payload - colorBytes, 'x');
+        const auto what = " " + name + " marker of " + std::to_string(text.size()) + " characters";
+        words = unchanged;
+        check(write(words.data(), size - 1, text.c_str()) == -1 && write(words.data(), size + 1, text.c_str()) == -1 && words == unchanged,
+            "the wrong size was accepted for a" + what);
+        if (!fits) {
+            check(ThrowsRuntimeError([&] { write(words.data(), size, text.c_str()); }), "no error for a" + what);
+            check(words == unchanged, "a refused packet was written for a" + what);
+            continue;
+        }
+        check(write(words.data(), size, text.c_str()) == 0, "nothing was written for a" + what);
+        check(words[0] == Header(0x10, size - 1) && words[1] == kind && WholePackets(words.data(), size) && words[size] == 0xdeadbeefu
+            && std::memcmp(&words[2], text.c_str(), text.size() + 1) == 0, "the packet is wrong for a" + what);
+    }
+}
+
 void TestWriters() {
     check(sceGnmGetOffChipTessellationBufferSize_nid_disambig1() == 0x800000, "the off-chip tessellation buffer size is not 8 MiB");
     check(!sceGnmDriverTraceInProgress_nid_disambig1(), "a retail driver trace was reported in progress");
@@ -52,6 +204,24 @@ void TestWriters() {
     check(sceGnmDrawInitDefaultHardwareState175(words.data(), 0x100) == 0x100, "the draw default state is not 256 dwords");
     check(words[0] == Header(0x28, 2) && words[1] == 0x80000000u && words[2] == 0x80000000u && words[3] == Header(0x12, 1) && words[5] == Header(0x58, 6), "the draw default state does not start with CONTEXT_CONTROL, CLEAR_STATE and ACQUIRE_MEM");
     check(WholePackets(words.data(), words.size()), "the draw default state is not whole PM4 packets");
+
+    std::array<std::uint32_t, 0x101> baseWords{};
+    baseWords.fill(0xdeadbeefu);
+    check(sceGnmDrawInitDefaultHardwareState_nid_disambig1(baseWords.data(), 0xff) == 0, "the base draw default state accepted a short buffer");
+    for (const auto word : baseWords) check(word == 0xdeadbeefu, "the base draw default state wrote into a short buffer");
+    check(sceGnmDrawInitDefaultHardwareState_nid_disambig1(baseWords.data(), 0x101) == 0x100, "the base draw default state is not 256 dwords");
+    check(baseWords[0x100] == 0xdeadbeefu, "the base draw default state wrote after 256 dwords");
+    check(baseWords[0] == Header(0x28, 2) && baseWords[1] == 0x80000000u && baseWords[2] == 0x80000000u && baseWords[3] == Header(0x12, 1) && baseWords[5] == Header(0x58, 6), "the base draw default state has the wrong opening packets");
+    check(WholePackets(baseWords.data(), 0x100), "the base draw default state is not whole PM4 packets");
+    std::size_t modeIndex = 0x100;
+    for (std::size_t at = 0; at < 0x100; at += ((baseWords[at] >> 16) & 0x3fffu) + 2) {
+        if (baseWords[at] == Header(0x69, 2) && baseWords[at + 1] == 0x293) {
+            check(modeIndex == 0x100, "the base draw default state writes the mode twice");
+            modeIndex = at + 2;
+        }
+    }
+    check(modeIndex < 0x100 && baseWords[modeIndex] == 0x6000000 && words[modeIndex] == 0x6020000, "the draw modes do not write their expected SC_MODE_CNTL_1 values");
+    for (std::size_t i = 0; i < 0x100; ++i) check(i == modeIndex || baseWords[i] == words[i], "the base and 175 draw states differ outside SC_MODE_CNTL_1");
 
     words.fill(0xdeadbeefu);
     check(sceGnmDispatchInitDefaultHardwareState(words.data(), 0x100) == 0x100, "the dispatch default state is not 256 dwords");
@@ -82,18 +252,18 @@ void TestWriters() {
     check(words[0] == Header(0x10, 5) && words[1] == 0x68750003u && std::memcmp(&words[2], "ab\0\0", 4) == 0 && words[3] == 0 && words[4] == 0 && words[5] == 0
         && words[6] == 0xdeadbeefu && WholePackets(words.data(), 6), "the set marker packet is wrong");
 
-    words.fill(0xdeadbeefu);
-    unchanged = words;
-    check(sceGnmInsertPushColorMarker(words.data(), 9, nullptr, 0x11223344u) == -1 && sceGnmInsertPushColorMarker(nullptr, 9, "ab", 0x11223344u) == -1, "a color marker without a buffer or text was accepted");
-    check(sceGnmInsertPushColorMarker(words.data(), 6, "ab", 0x11223344u) == -1 && sceGnmInsertPushColorMarker(words.data(), 8, "ab", 0x11223344u) == -1 && words == unchanged,
-        "a color marker was written into the wrong size");
-    check(sceGnmInsertPushColorMarker(words.data(), 9, "ab", 0x11223344u) == 0, "the color marker was not written");
-    std::array<std::uint8_t, 28> colorText{};
-    std::memcpy(colorText.data(), "ab", 3);
-    const std::uint32_t color = 0x11223344u;
-    std::memcpy(colorText.data() + 11, &color, sizeof(color));
-    check(words[0] == Header(0x10, 8) && words[1] == 0x6875000eu && std::memcmp(&words[2], colorText.data(), colorText.size()) == 0 && words[9] == 0xdeadbeefu
-        && WholePackets(words.data(), 9), "the color marker packet is wrong");
+    TestColorMarker(sceGnmInsertPushColorMarker, 0x6875000eu, "push color");
+    TestColorMarker(sceGnmInsertSetColorMarker, 0x6875000fu, "set color");
+    const auto pushColor = [](std::uint32_t* cmd, std::uint32_t size, const char* text) { return sceGnmInsertPushColorMarker(cmd, size, text, 0x11223344u); };
+    const auto setColor = [](std::uint32_t* cmd, std::uint32_t size, const char* text) { return sceGnmInsertSetColorMarker(cmd, size, text, 0x11223344u); };
+    TestMarkerLimit(sceGnmInsertPushMarker, 0x68750001u, 0, "push");
+    TestMarkerLimit(sceGnmInsertSetMarker, 0x68750003u, 0, "set");
+    TestMarkerLimit(pushColor, 0x6875000eu, 4, "push color");
+    TestMarkerLimit(setColor, 0x6875000fu, 4, "set color");
+    TestMarkerMemory(sceGnmInsertPushMarker, 0, "push");
+    TestMarkerMemory(sceGnmInsertSetMarker, 0, "set");
+    TestMarkerMemory(pushColor, 4, "push color");
+    TestMarkerMemory(setColor, 4, "set color");
 
     words.fill(0xdeadbeefu);
     unchanged = words;

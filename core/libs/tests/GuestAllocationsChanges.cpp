@@ -122,6 +122,10 @@ void Retiring(const Region& region) {
     }
     Require(refused, "changes are answered while a range waits for its lease");
     Require(GuestAllocations::GuestAllocationsRetiring_nid_no_patch(), "a range waiting for its lease is not reported retiring");
+    std::size_t lapses = 0;
+    const auto watched = std::chrono::steady_clock::now() + std::chrono::milliseconds(200);
+    while (std::chrono::steady_clock::now() < watched) lapses += GuestAllocations::GuestAllocationsRetiring_nid_no_patch() ? 0u : 1u;
+    Require(lapses == 0, "a range waiting for its lease stopped being reported retiring between wait rounds");
     Require(!done.load(), "a leased range was removed");
     Require(GuestAllocations::GuestAllocationsPinReadable_nid_no_patch(region.At(0x1000), 0x1000) == nullptr, "a retiring range accepts a new pin");
     pin.reset();

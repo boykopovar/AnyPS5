@@ -157,7 +157,7 @@ std::uint32_t Level(float lod, const Variant& variant) {
     if (variant.mipFilter == MipNone) return std::min(variant.textureMinLodRaw / 256u, Levels - 1u);
     const auto clamp = [](float value, float low, float high) { return std::isnan(value) ? low : std::min(std::max(value, low), high); };
     const float biased = lod + static_cast<float>(variant.biasRaw) / 256.0f;
-    const float sampled = std::min(std::isnan(biased) ? static_cast<float>(variant.minLodRaw) / 256.0f : std::max(biased, static_cast<float>(variant.minLodRaw) / 256.0f), static_cast<float>(variant.maxLodRaw) / 256.0f);
+    const float sampled = std::min(std::isnan(biased) ? static_cast<float>(variant.minLodRaw) / 256.0f : std::max(biased, static_cast<float>(variant.minLodRaw) / 256.0f), static_cast<float>(std::max(variant.maxLodRaw, variant.minLodRaw)) / 256.0f);
     const float limited = clamp(std::max(sampled, static_cast<float>(variant.textureMinLodRaw) / 256.0f), 0.0f, static_cast<float>(Levels - 1u));
     return static_cast<std::uint32_t>(std::clamp(std::ceil(limited + 0.5f) - 1.0f, 0.0f, static_cast<float>(Levels - 1u)));
 }
@@ -234,6 +234,7 @@ int main() {
         Run(*device, {Format8888UNorm, ClampEdge, ClampWrap, FilterBilinear, MipPoint, 0u, AllLevels, 0, 0u, "bilinear x/y"});
         Run(*device, {Format8888UNorm, ClampEdge, ClampEdge, FilterPoint, MipPoint, 320u, 704u, 0, 0u, "MIN_LOD 1.25, MAX_LOD 2.75"});
         Run(*device, {Format8888UNorm, ClampEdge, ClampEdge, FilterPoint, MipPoint, 512u, 512u, 0, 0u, "MIN_LOD = MAX_LOD = 2"});
+        Run(*device, {Format8888UNorm, ClampEdge, ClampEdge, FilterPoint, MipPoint, 704u, 320u, 0, 0u, "MIN_LOD 2.75 past MAX_LOD 1.25"});
         Run(*device, {Format8888UNorm, ClampEdge, ClampEdge, FilterPoint, MipPoint, 0u, AllLevels, -192, 0u, "LOD_BIAS -0.75"});
         Run(*device, {Format8888UNorm, ClampEdge, ClampEdge, FilterPoint, MipNone, 0u, AllLevels, 0, 0u, "MIP_FILTER none"});
         Run(*device, {Format8888UInt, ClampEdge, ClampWrap, FilterBilinear, MipPoint, 0u, AllLevels, 0, 0u, "8_8_8_8 UINT with a bilinear sampler"});
