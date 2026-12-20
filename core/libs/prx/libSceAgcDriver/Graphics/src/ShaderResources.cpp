@@ -3898,7 +3898,7 @@ std::optional<BorderColor> ShaderResources::readBorderColor(std::span<const std:
 }
 
 void ShaderResources::noteReusable() {
-    const bool spaceReusable = !htileClear.has_value() && drawBuild && usesBda && bdaReadOnly && !SpaceReuseDisabled() && guestMemory.SpaceOnly() && !guestMemory.HasCopiedWrites() && multisampleSources.empty() && !(bda != nullptr && LoopGuardEnabled());
+    const bool spaceReusable = !htileClear.has_value() && drawBuild && usesBda && bdaReadOnly && !SpaceReuseDisabled() && (guestMemory.SpaceOnly() || guestMemory.SpaceWithInPlaceRegions()) && !guestMemory.HasCopiedWrites() && multisampleSources.empty() && !(bda != nullptr && LoopGuardEnabled());
     // Taken whether or not the object turns out reusable: the lookups' records are this build's.
     captureValidation(spaceReusable);
     reusable = false;
@@ -3914,8 +3914,16 @@ void ShaderResources::noteReusable() {
     perUseTextures = perUse;
     if (TemplateDataRefresh() && std::any_of(allocations.begin(), allocations.end(), [](const Allocation& allocation) { return allocation.buffer != nullptr && !allocation.guest && allocation.role != ShaderRecompiler::DescriptorRole::ImageTableMap && allocation.size > MaxRefreshBytes; })) return;
     if (spaceReusable) {
+        if (!guestMemory.SpaceOnly()) {
+            for (const auto& [begin, end] : guestMemory.OwnRegions()) {
+                const auto serial = HostImportSerial(context, begin, static_cast<std::size_t>(end - begin), false);
+                if (serial == 0) return;
+                directRegions.push_back({begin, end, serial});
+            }
+        }
         spaceReuse = true;
         reusable = true;
+        tableOverlaid = guestMemory.HasShadowOverlays();
         return;
     }
     const auto regions = guestMemory.DirectRegions();
@@ -9182,6 +9190,21 @@ void ShaderResources::WriteBackBuffers() {
 
 std::span<const std::byte> ShaderResources::AddressTableBytes() const {
     return bda != nullptr ? bda->TableBytes() : std::span<const std::byte>{};
+}
+
+bool ShaderResources::RetakeSpace() {
+    if (!guestMemory.RetakeSpace()) return false;
+    if (!guestMemory.OverlaysOnRetake() || bda == nullptr || tableDescriptors.empty() || (!tableOverlaid && !guestMemory.HasShadowOverlays())) return true;
+    auto* recorder = Recorder::Active();
+    if (recorder == nullptr) {
+        static_cast<void>(guestMemory.ReleaseSpace());
+        return false;
+    }
+    bda->Retable(context, guestMemory, *recorder);
+    tableOverlaid = guestMemory.HasShadowOverlays();
+    for (const auto position : tableDescriptors) descriptorBuffers[position] = bda->Table();
+    rebound = true;
+    return true;
 }
 
 bool ShaderResources::RebaseSpace() {

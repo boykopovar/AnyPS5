@@ -703,9 +703,10 @@ void Counters(Scene& scene) {
     const auto plain = scene.snapshots;
     scene.snapshots.push_back({AddressOf(OutsideWords.data()), std::as_bytes(std::span(OutsideWords))});
     counted(AddressDrawReuse::SnapshotOutside, 1, "a draw with a snapshot outside the address space");
-    counted(AddressDrawReuse::NotSpaceOnly, 2, "draws whose build copies that snapshot");
+    static const bool regionReuse = std::getenv("APS5_NO_SPACE_REGION_REUSE") == nullptr;
+    counted(regionReuse ? AddressDrawReuse::Reused : AddressDrawReuse::NotSpaceOnly, 2, "draws whose build copies that snapshot");
     scene.snapshots = plain;
-    counted(AddressDrawReuse::Built, 1, "the draw without it");
+    counted(regionReuse ? AddressDrawReuse::SnapshotOutside : AddressDrawReuse::Built, 1, "the draw without it");
     Pages straddle{2 * BlockBytes};
     straddle.Register(false, BlockBytes);
     settle();
