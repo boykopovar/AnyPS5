@@ -2920,7 +2920,6 @@ void RetireMultisampleColorTarget(const std::shared_ptr<std::atomic<bool>>& acti
 void RetireMultisampleColorTargetsOnFmaskWrite(std::uint64_t address, std::size_t bytes) {
     if (bytes == 0 || !anyGuarded().load(std::memory_order_acquire)) return;
     std::unique_lock lock(guardedMutex());
-    bool changed = false;
     std::vector<std::shared_ptr<std::atomic<bool>>> retired;
     for (const auto& range : guarded()) {
         if (!range.fmask && range.plane != fmaskPlane) continue;
