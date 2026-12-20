@@ -1427,6 +1427,9 @@ std::uint32_t PackImageTexel(SpirvValueEmitContext& ctx, const ImageEmitAccess& 
         ctx.Fail(access.inst, "stores a 10_10_10_2 float image, which is not implemented");
     }
     const bool unorm = info.type == SpirvFormatComponentType::Unorm || info.type == SpirvFormatComponentType::Float;
+    const bool unormTiesUp = info.format == IrBufferFormat::Format5_6_5UNorm ||
+                             info.format == IrBufferFormat::Format5_5_5_1UNorm ||
+                             info.format == IrBufferFormat::Format4_4_4_4UNorm;
     if (unorm) {
         RequireConvertedUnormAccess(ctx, access, info);
     }
@@ -1437,7 +1440,7 @@ std::uint32_t PackImageTexel(SpirvValueEmitContext& ctx, const ImageEmitAccess& 
         auto clamped = value;
         if (unorm) {
             if (access.mem.dataBits == 16u) clamped = Unary(state, spv::OpBitcast, TypeU32(state), EmitF16BitsToF32(state, value));
-            clamped = EmitFormatStoreComponent(state, info, component, clamped);
+            clamped = EmitFormatStoreComponent(state, info, component, clamped, unormTiesUp);
         } else {
             const auto maximum = ConstantU32(state, info.componentBits[component] == 32u ? UINT32_MAX : (1u << info.componentBits[component]) - 1u);
             const auto within = Binary(state, spv::OpULessThan, TypeBool(state), value, maximum);
