@@ -106,6 +106,7 @@ public:
 
     void NotifyOne();
     void NotifyAll();
+    bool HasWaiters();
 
     template <class TLock>
     void Wait(TLock& lock) {
@@ -163,6 +164,7 @@ private:
     };
 
 #ifdef _WIN32
+    friend struct Waiter;
     Waiter* enqueue();
     void unlink(Waiter* waiter);
     void waitSignal(Waiter* waiter);
