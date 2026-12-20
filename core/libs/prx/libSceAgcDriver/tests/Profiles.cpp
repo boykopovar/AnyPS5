@@ -329,6 +329,25 @@ void PublishedSettingsYieldToTheEnvironment() {
     AgcDriver::PublishedProfileSettings().store(nullptr);
 }
 
+void GpuChangeKeepsOnlyMatchingSettings() {
+    const AgcDriver::ProfileSettingValues slabs{{"APS5_IMAGE_SLABS", "1"}};
+    Check(!AgcDriver::ProfileGpuChange("AMD GPU", slabs, "NVIDIA GPU", slabs), "a device change with the same settings was refused");
+    const auto change = AgcDriver::ProfileGpuChange("AMD GPU", slabs, "NVIDIA GPU", {});
+    Check(change && *change == "ANYPS5_PROFILES: the profiles were applied for the GPU AMD GPU, and the device now uses NVIDIA GPU, for which they choose other settings; set ANYPS5_GPU to keep one GPU", "a device change that the profiles resolve differently was accepted");
+    std::vector<AgcDriver::Profile> profiles{AgcDriver::ParseProfile("[strategies]\nimage_slabs = on\n", "defaults.profile", false)};
+    auto amd = SmallBarNvidia();
+    amd.vendorId = 0x1002;
+    const auto first = AgcDriver::ResolveProfiles(AgcDriver::DescribeProfileCapabilities(amd, "PPSA00001", "windows", 8, 32768), profiles, NoEnvironment());
+    const auto second = AgcDriver::ResolveProfiles(Capabilities(), profiles, NoEnvironment());
+    const auto effective = [](const AgcDriver::ProfileResolution& resolution) {
+        AgcDriver::ProfileSettingValues values;
+        for (const auto& setting : resolution.settings)
+            if (!setting.environment) values.emplace(setting.name, setting.value);
+        return values;
+    };
+    Check(AgcDriver::ProfileGpuChange("AMD GPU", effective(first), "NVIDIA GPU", effective(second)).has_value(), "image slabs chosen on an AMD GPU were kept for an NVIDIA GPU");
+}
+
 void SettingIsParsed() {
     Check(!AgcDriver::ParseProfilesSetting(nullptr) && !AgcDriver::ParseProfilesSetting("") && !AgcDriver::ParseProfilesSetting("0"), "an unset, empty or 0 setting turned profiles on");
     Check(AgcDriver::ParseProfilesSetting("profiles") == std::optional<std::filesystem::path>("profiles"), "a directory setting was not kept");
@@ -378,6 +397,7 @@ int main() {
     ReportIsStable();
     SettingsAreChecked();
     PublishedSettingsYieldToTheEnvironment();
+    GpuChangeKeepsOnlyMatchingSettings();
     SettingIsParsed();
     ProfilesAreLoaded();
     return failures == 0 ? 0 : 1;

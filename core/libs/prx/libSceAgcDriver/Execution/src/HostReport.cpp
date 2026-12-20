@@ -458,10 +458,6 @@ std::string FormatHostReport(const HostFacts& original) {
         std::sort(presentModes.begin(), presentModes.end());
         line(output, "present_modes", presentModes.empty() ? "unknown" : join(presentModes));
         line(output, "present_mode_requested", gpu.requestedPresentMode.empty() ? "default" : gpu.requestedPresentMode);
-        output += "[memory]\n";
-        line(output, "host_visible_device_local_mib", std::to_string(gpu.memory.hostVisibleDeviceLocalMiB));
-        line(output, "host_import_alignment", gpu.memory.hostImportAlignment == 0 ? "unsupported" : std::to_string(gpu.memory.hostImportAlignment));
-        line(output, "placed_maps", gpu.memory.placedMaps ? "supported" : "unsupported");
         output += "[vulkan]\n";
         auto requirements = gpu.requirements;
         std::sort(requirements.begin(), requirements.end(), [](const auto& left, const auto& right) {
@@ -494,6 +490,12 @@ std::string FormatHostReport(const HostFacts& original) {
         std::sort(unavailable.begin(), unavailable.end());
         output += "[unavailable]\n";
         for (const auto& item : unavailable) output += item + "\n";
+    }
+    if (facts.gpu) {
+        output += "[memory]\n";
+        line(output, "host_visible_device_local_mib", std::to_string(facts.gpu->memory.hostVisibleDeviceLocalMiB));
+        line(output, "host_import_alignment", facts.gpu->memory.hostImportAlignment == 0 ? "unsupported" : std::to_string(facts.gpu->memory.hostImportAlignment));
+        line(output, "placed_maps", facts.gpu->memory.placedMaps ? "supported" : "unsupported");
     }
     return output;
 }

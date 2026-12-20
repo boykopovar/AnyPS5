@@ -10,6 +10,10 @@
 #include <cstring>
 #include <exception>
 #include <memory>
+#include <mutex>
+#include <optional>
+#include <stdexcept>
+#include <utility>
 
 namespace AgcDriver {
 
@@ -40,9 +44,11 @@ std::optional<TValue> attempt(const std::function<TValue()>& source) {
 }
 
 void ApplyHostProfiles(const HostGpuFacts& gpu) {
-    static std::atomic<bool> applied{false};
+    static std::mutex mutex;
+    static std::optional<std::pair<std::string, ProfileSettingValues>> applied;
     const auto directory = ParseProfilesSetting(std::getenv("ANYPS5_PROFILES"));
-    if (!directory || applied.exchange(true)) return;
+    if (!directory) return;
+    const std::lock_guard lock(mutex);
     const auto userSetting = ParseProfilesSetting(std::getenv("ANYPS5_PROFILE_USER"));
     const auto profiles = LoadProfiles(*directory, userSetting);
     const auto sources = SystemHostSources();
@@ -63,11 +69,18 @@ void ApplyHostProfiles(const HostGpuFacts& gpu) {
     const auto strategyVariables = StrategyVariables();
     const auto strategyVariable = [&](const std::string& name) { return std::binary_search(strategyVariables.begin(), strategyVariables.end(), name); };
     CheckProfileSettings(resolution, [&](const std::string& name) { return strategyVariable(name) || Graphics::RuntimeSwitches::Find(name).has_value(); });
+    ProfileSettingValues effective;
+    for (const auto& setting : resolution.settings)
+        if (!setting.environment) effective.emplace(setting.name, setting.value);
+    if (applied) {
+        if (const auto change = ProfileGpuChange(applied->first, applied->second, gpu.name, effective)) throw std::runtime_error(*change);
+        return;
+    }
+    applied.emplace(gpu.name, effective);
     auto published = std::make_unique<ProfileSettingValues>();
-    for (const auto& setting : resolution.settings) {
-        if (setting.environment) continue;
-        if (strategyVariable(setting.name)) published->emplace(setting.name, setting.value);
-        if (const auto runtime = Graphics::RuntimeSwitches::Find(setting.name)) Graphics::RuntimeSwitches::AssignFromProfile(*runtime);
+    for (const auto& [name, value] : effective) {
+        if (strategyVariable(name)) published->emplace(name, value);
+        if (const auto runtime = Graphics::RuntimeSwitches::Find(name)) Graphics::RuntimeSwitches::AssignFromProfile(*runtime);
     }
     PublishedProfileSettings().store(published.release(), std::memory_order_release);
     const auto text = FormatProfileReport(resolution);

@@ -4,6 +4,7 @@
 #include <atomic>
 #include <cstdlib>
 #include <map>
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -22,6 +23,11 @@ inline const char* ProfileOr(const char* name, const char* environment) {
     if (settings == nullptr) return nullptr;
     const auto found = settings->find(name);
     return found == settings->end() ? nullptr : found->second.c_str();
+}
+
+inline std::optional<std::string> ProfileGpuChange(const std::string& appliedGpu, const ProfileSettingValues& applied, const std::string& gpu, const ProfileSettingValues& settings) {
+    if (settings == applied) return std::nullopt;
+    return "ANYPS5_PROFILES: the profiles were applied for the GPU " + appliedGpu + ", and the device now uses " + gpu + ", for which they choose other settings; set ANYPS5_GPU to keep one GPU";
 }
 
 struct DrawInputsChoice {

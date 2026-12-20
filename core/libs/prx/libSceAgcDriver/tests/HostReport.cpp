@@ -84,10 +84,6 @@ constexpr const char* Golden =
     "candidates: Test GPU, Other GPU\n"
     "present_modes: fifo, immediate, mailbox\n"
     "present_mode_requested: default\n"
-    "[memory]\n"
-    "host_visible_device_local_mib: 256\n"
-    "host_import_alignment: 4096\n"
-    "placed_maps: supported\n"
     "[vulkan]\n"
     "VK_KHR_swapchain: extension required present\n"
     "shaderInt64: feature required present\n"
@@ -98,7 +94,11 @@ constexpr const char* Golden =
     "size_mib: 512\n"
     "[environment]\n"
     "ANYPS5_OVERLAY: 1\n"
-    "APS5_PROFILE_GPU: 1\n";
+    "APS5_PROFILE_GPU: 1\n"
+    "[memory]\n"
+    "host_visible_device_local_mib: 256\n"
+    "host_import_alignment: 4096\n"
+    "placed_maps: supported\n";
 
 void GoldenOutput() {
     Check(AgcDriver::FormatHostReport(SampleFacts()) == Golden, "the report differs from the golden text");
@@ -133,8 +133,10 @@ void MissingFactsAreNamed() {
 void MemoryFactsAreNamed() {
     auto facts = SampleFacts();
     facts.gpu->memory = AgcDriver::HostMemoryFacts{};
+    facts.unavailable = {"cpu: cpuid"};
     const auto text = AgcDriver::FormatHostReport(facts);
     Check(text.find("[memory]\nhost_visible_device_local_mib: 0\n") != std::string::npos, "a GPU without a host visible device local heap does not report zero");
+    Check(text.find("[memory]") > text.find("[environment]") && text.find("[memory]") > text.find("[unavailable]"), "the memory section is not last, where readers of the earlier layout stop without rejecting the report");
     Check(text.find("host_import_alignment: unsupported\n") != std::string::npos, "a GPU without host pointer import is not reported as unsupported");
     Check(text.find("placed_maps: unsupported\n") != std::string::npos, "a GPU without placed maps is not reported as unsupported");
     facts.gpu->memory.hostVisibleDeviceLocalMiB = 24576;
