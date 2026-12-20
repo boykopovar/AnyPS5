@@ -6620,6 +6620,41 @@ void SingleSampleDitherStateProbe() {
     }
 }
 
+void AlphaToCoverageTargetTests(AgcDriver::QueueState queue) {
+    using ShaderRecompiler::ColorExportPacking;
+    struct Target {
+        std::uint32_t format;
+        std::uint32_t number;
+        std::uint32_t swap;
+        std::uint8_t mapping;
+        ColorExportPacking packing;
+    };
+    const std::uint32_t info = queue.context.at(0x31c) & ~0x1f7cu;
+    const auto select = [&](std::uint32_t format, std::uint32_t number, std::uint32_t swap) { queue.context[0x31c] = info | (format << 2u) | (number << 8u) | (swap << 11u); };
+    constexpr std::array<Target, 8> targets{{
+        {10, 0, 2, 0x1b, ColorExportPacking::None}, {10, 0, 3, 0x93, ColorExportPacking::None}, {16, 0, 0, 0xc6, ColorExportPacking::None}, {5, 7, 1, 0xec, ColorExportPacking::None},
+        {2, 7, 3, 0xe7, ColorExportPacking::None}, {7, 7, 0, 0xe4, ColorExportPacking::Float11_11_10}, {7, 7, 2, 0xc6, ColorExportPacking::Float11_11_10}, {19, 0, 2, 0x1b, ColorExportPacking::Unorm4_4_4_4},
+    }};
+    for (const auto& target : targets) {
+        select(target.format, target.number, target.swap);
+        const auto state = AgcDriver::Graphics::DecodeState(queue);
+        Require(state.alphaToCoverage && state.color.componentMapping == target.mapping && state.color.packing == target.packing, "alpha-to-coverage lost the component order or packing of color format " + std::to_string(target.format) + " component swap " + std::to_string(target.swap));
+        Require(AgcDriver::Graphics::DrawRejection(queue, false).empty(), "the precheck rejected alpha-to-coverage into a component-swapped or packed target");
+    }
+    const std::uint32_t targetMask = queue.context.at(0x8e);
+    queue.context[0x8e] = 1;
+    expectFailure([&] { AgcDriver::Graphics::DecodeState(queue); }, "alpha-to-coverage with blending into or a partial write of a packed MRT0 target");
+    queue.context[0x8e] = targetMask;
+    for (const auto format : {1u, 2u, 3u, 4u, 5u, 9u, 10u, 11u, 12u, 14u}) {
+        select(format, 4, 0);
+        expectFailure([&] { AgcDriver::Graphics::DecodeState(queue); }, "alpha-to-coverage into an unsigned integer MRT0 target");
+    }
+    for (const auto swap : {0u, 1u, 2u, 3u}) {
+        select(4, 5, swap);
+        expectFailure([&] { AgcDriver::Graphics::DecodeState(queue); }, "alpha-to-coverage into a signed integer MRT0 target");
+    }
+}
+
 void AlphaToCoverageTests() {
     UnditheredAlphaToCoverageTests();
     TwoSampleDitheredAlphaToCoverageTests();
@@ -6690,7 +6725,7 @@ void AlphaToCoverageTests() {
         queue.context[0x1c5] = (exportFormat & ~0xfu) | format;
         expectFailure([&] { AgcDriver::Graphics::DecodeState(queue); }, "floating-point alpha");
     }
-    const auto targetMask = queue.context.at(0x8e);
+    const std::uint32_t targetMask = queue.context.at(0x8e);
     queue.context[0x8e] = 0;
     queue.context[0x1c5] = (exportFormat & ~0xfu) | 3u;
     const auto depthOnly = AgcDriver::Graphics::DecodeState(queue);
@@ -6700,6 +6735,7 @@ void AlphaToCoverageTests() {
     expectFailure([&] { AgcDriver::Graphics::DecodeState(queue); }, "floating-point alpha");
     queue.context[0x8e] = targetMask;
     queue.context[0x1c5] = exportFormat;
+    AlphaToCoverageTargetTests(queue);
 }
 
 void InitialContextTests() {

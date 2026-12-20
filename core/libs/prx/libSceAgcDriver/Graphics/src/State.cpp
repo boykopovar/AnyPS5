@@ -2385,7 +2385,9 @@ State DecodeState(const QueueState& queue, bool vertexWorkgroup) {
         const auto format = read(cx, 0x1c5) & 0xfu;
         Require(format == 3u || format == 4u || format == 5u || format == 6u || format == 9u, "alpha-to-coverage needs an MRT0 export format with a floating-point alpha");
         Require(!result.ditheredAlphaToCoverage || format == 4u || format == 9u, "dithered alpha-to-coverage needs an FP16_ABGR or 32_ABGR export");
-        Require(mrt0 == result.colors.end() || (mrt0->componentMapping == 0xe4u && mrt0->packing == ShaderRecompiler::ColorExportPacking::None), "alpha-to-coverage into a component-swapped or packed MRT0 target is unsupported");
+        Require(mrt0 == result.colors.end() || !UintPacked(mrt0->packing), "alpha-to-coverage into an unsigned integer MRT0 target is unsupported");
+        Require(mrt0 == result.colors.end() || mrt0->format != VK_FORMAT_R32_SINT, "alpha-to-coverage into a signed integer MRT0 target is unsupported");
+        Require(mrt0 == result.colors.end() || !WordPacked(mrt0->packing) || (mrt0->partialWriteMask == 0 && !mrt0->staged), "alpha-to-coverage with blending into or a partial write of a packed MRT0 target is not implemented");
     }
     APS5_LOG_OUT_DEBUG("DecodeState done colorTarget=%u render=%ux%u topology=%u", result.hasColorTarget ? 1u : 0u, result.renderExtent.width, result.renderExtent.height, static_cast<unsigned>(result.topology));
     return result;
