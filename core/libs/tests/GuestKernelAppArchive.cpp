@@ -633,6 +633,19 @@ void WithoutArchive() {
     Check(sceKernelStat("/app0/Data/Small.txt", &status) == SCE_KERNEL_ERROR_ENOENT);
     const int directory = sceKernelOpen("/app0/sce_sys", SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_DIRECTORY, 0);
     Check(directory >= 0 && sceKernelClose(directory) == 0);
+
+    Check(sceKernelOpen("/hostapp/Plain.txt", SCE_KERNEL_O_RDONLY, 0) == SCE_KERNEL_ERROR_ENOENT);
+    Check(std::filesystem::create_directory("hostapp"));
+    { std::ofstream file("hostapp/Host.txt", std::ios::binary); file << "host"; }
+    Check(sceKernelOpen("/hostapp/Plain.txt", SCE_KERNEL_O_RDONLY, 0) == SCE_KERNEL_ERROR_ENOENT);
+    Check(sceKernelStat("/hostapp/Plain.txt", &status) == SCE_KERNEL_ERROR_ENOENT);
+    Check(sceKernelOpen("/app0/Host.txt", SCE_KERNEL_O_RDONLY, 0) == SCE_KERNEL_ERROR_ENOENT);
+    std::filesystem::rename("hostapp/Host.txt", "hostapp/Plain.txt");
+    const int host = sceKernelOpen("/hostapp/Plain.txt", SCE_KERNEL_O_RDONLY, 0);
+    Check(host >= 0);
+    Check(sceKernelRead(host, buffer, sizeof(buffer)) == 4 && std::memcmp(buffer, "host", 4) == 0);
+    Check(sceKernelClose(host) == 0);
+    Check(sceKernelStat("/app0/Plain.txt", &status) == 0 && status.st_size == 5);
 }
 
 void NativeDirectoryIdentity(const std::filesystem::path& root) {
