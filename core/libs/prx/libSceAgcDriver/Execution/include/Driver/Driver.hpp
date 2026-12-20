@@ -71,6 +71,7 @@ public:
     ~Driver();
     void Shutdown();
     void WaitIdle();
+    void WaitForVideoOutReopen(std::uint32_t handle, std::uint64_t address, std::size_t bytes);
     std::uint64_t DispatchesAdoptedAhead() const;
     std::uint64_t DispatchesRejectedAhead() const;
     void SetAheadAdoptHook(void (*hook)());
@@ -144,10 +145,17 @@ public:
     };
     DispatchCacheFootprint DispatchCacheSize();
     DispatchCacheFootprint DrawCacheSize();
+    CapturedChunkFootprint DrawCacheChunks();
+    CapturedChunkFootprint DispatchCacheChunks();
+    static bool DrawCacheSharedPages();
+    static bool DispatchCacheSharedPages();
+    static void ShareDispatchWords(DispatchVariant& variant);
     static std::uint64_t DispatchCacheBytes();
     static std::size_t DrawCacheEntries();
     static std::size_t DrawKeySightingKeys();
     static std::uint64_t DrawCacheBytes();
+    static std::uint64_t DrawCacheEntryBytes();
+    static std::uint64_t DrawCacheEntryLimit(std::uint64_t budget, const char* configured);
     static ShaderMemory::PendingWrite QueryPendingSpan(std::uint64_t address, std::size_t bytes, std::span<std::byte> known);
     std::shared_ptr<const ShaderRegistry> RegisteredShaders();
     static void SetCaptureCheckHook(void (*hook)());
@@ -232,6 +240,7 @@ private:
     static std::uint64_t variantBytes(const DispatchVariant& variant);
     void accountVariant(const DispatchVariant& variant, bool added);
     void eraseDispatchEntry(std::unordered_map<std::uint64_t, std::shared_ptr<DispatchEntry>>::iterator it);
+    void storeDispatchVariant(std::uint64_t key, std::shared_ptr<DispatchVariant> fresh, const std::shared_ptr<DispatchEntry>& missedEntry, std::shared_ptr<DispatchVariant>& attachVariant);
     void classifyDiffering(std::uint64_t program, std::uint64_t key, const DispatchVariant& old, const DispatchVariant& fresh, const ShaderRecompiler::ResourceCapture* capture, EntryCounters& counters);
     void reportDispatchCache(EntryCounters& counters);
     void lookupDispatch(std::uint64_t address, const Submission& submission, std::uint64_t key, bool noDispatchCache, bool traceCache, bool profile, std::span<const ShaderRecompiler::MemoryRegion> memory, DispatchPhaseTiming& phaseTiming, std::array<double, DriverPhaseCount>& phaseMs, std::shared_ptr<const ShaderRecompiler::RecompileResult>& compiledResult, std::shared_ptr<DispatchVariant>& keepVariant, std::vector<ShaderRecompiler::MemoryRegion>& captured, std::vector<std::uint32_t>& liveWords, bool& dataHit, bool& cached, bool& validated, std::shared_ptr<DispatchEntry>& missedEntry, bool& missedDiffering);
@@ -257,7 +266,7 @@ private:
     void promoteDrawEntry(std::shared_ptr<DrawEntry>& entry, std::span<const std::size_t> ranks, std::span<const std::shared_ptr<DispatchVariant>> matched);
     void trimDrawCache();
     void accountDrawVariant(const DispatchVariant& variant, bool added);
-    void insertDrawEntry(std::uint64_t key, std::vector<std::shared_ptr<DispatchVariant>>& fresh, std::shared_ptr<const DrawDecode> decode, std::uint64_t shape = 0, bool replaceShape = false);
+    bool insertDrawEntry(std::uint64_t key, std::vector<std::shared_ptr<DispatchVariant>>& fresh, std::shared_ptr<const DrawDecode> decode, std::uint64_t shape = 0, bool replaceShape = false);
     bool admitDrawKey(std::uint64_t key, std::uint64_t shape);
     void eraseDrawEntry(std::uint64_t key, const std::shared_ptr<DrawEntry>& expected);
     std::shared_ptr<const DrawRecipe> findDrawRecipe(std::uint64_t key, const std::vector<std::shared_ptr<DispatchVariant>>& stages, const std::shared_ptr<DrawEntry>& donor = nullptr);
@@ -272,7 +281,8 @@ private:
     static std::uint64_t drawIdentityKey(const QueueState& queue, const ShaderRegistry& registry);
     static bool drawRelocationEnabled();
     static void patchForwardedWord(ShaderRecompiler::RecompileResult& result, std::uint32_t slot, std::uint32_t value);
-    void learnPendingRelocation();
+    void learnPendingRelocation(std::uint64_t key);
+    void learnPendingRelocation(const DrawRelocationPending& pending);
     void relocateDrawEntry(const QueueState& queue, std::uint64_t alias, std::shared_ptr<DrawEntry>& entry, std::shared_ptr<const DrawDecode>& decode, std::vector<DrawUserPatch>& patches);
     void reportDrawRelocation();
     static bool sameVertexInfo(const ShaderRecompiler::ShaderVertexStageInfo& a, const ShaderRecompiler::ShaderVertexStageInfo& b);
@@ -487,6 +497,7 @@ private:
     void deliverGuestEopInterrupt(std::uint32_t queue, std::uint32_t context);
     static std::optional<std::uint32_t> releaseInterrupt(std::span<const std::uint32_t> packet, std::uint32_t opcode, bool carriesFlip);
     void markCompleted(std::uint64_t serial);
+    void waitVulkanIdle();
     static const std::atomic<std::uint64_t>*& workerQueued();
     static std::atomic<std::uint64_t>*& workerPacket();
     void reapCompletionLabels();
@@ -549,6 +560,8 @@ private:
 
     std::uint64_t dispatchCacheVariants = 0;
     std::uint64_t dispatchCacheVariantBytes = 0;
+    std::unordered_map<const ShaderRecompiler::RecompileResult*, std::size_t> dispatchCacheResultReferences;
+    CapturedChunkTable dispatchCacheChunks;
 
     EntryCounters entryCounters;
 
@@ -558,12 +571,13 @@ private:
 
     std::unordered_map<std::uint64_t, std::shared_ptr<DrawEntry>> drawCache;
     std::unordered_map<const ShaderRecompiler::RecompileResult*, std::size_t> drawCacheResultReferences;
+    CapturedChunkTable drawCacheChunks;
     std::unordered_map<std::uint64_t, std::uint64_t> drawShapes;
     std::unordered_set<std::uint64_t> traceShapes, traceKeysSeen, traceKeysEvicted;
     std::list<std::uint64_t> drawOrder;
     std::unordered_map<std::uint64_t, std::shared_ptr<const DrawRelocation>> drawRelocations;
     std::unordered_map<std::uint64_t, std::uint64_t> drawAliases;
-    DrawRelocationPending drawRelocationPending;
+    std::unordered_map<std::uint64_t, DrawRelocationPending> drawRelocationsPending;
     std::unordered_map<std::uint64_t, DrawRelocationTrial> drawRelocationTrials;
     DrawRelocationCounters drawRelocationCounters;
     AgcDriver::Mutex drawCacheMutex;
@@ -590,6 +604,12 @@ private:
     std::map<std::uint32_t, EopFlip> eopFlips;
     std::set<std::pair<std::uint32_t, std::uint32_t>> renderingWaitTargets;
     std::uint32_t nextEopToken = EopFlipTokenBase;
+    struct ReopenExemption {
+        std::uint32_t flipHandle = 0;
+        std::uint64_t address = 0;
+        std::size_t bytes = 0;
+    };
+    std::map<std::uint64_t, ReopenExemption> reopenExemptions;
     DevicePointer device;
 
     AgcDriver::Mutex labelStoresMutex;
