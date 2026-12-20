@@ -308,6 +308,17 @@ The AGC driver's hot paths (the queue worker, the draw finisher and the draw com
 
 `-DCMAKE_CXX_FLAGS="-march=x86-64-v3"` adds a further small gain on CPUs that have AVX2; such a build does not run on older CPUs. libc keeps `-ffp-contract=off` either way.
 
+## Save transaction restart check
+
+When changing save preparation, commit or unmount, run this optional check from the repository root with a full Linux build configured with `BUILD_TESTING=ON`:
+
+```sh
+cmake --build build --target guest_savedata_backup_recovery_tests
+build/tests/guest_savedata_backup_recovery_tests transactions
+```
+
+Each case writes two temporary saves and reopens them in a fresh process. The output shows which version survived in each slot. For example, `commit-a: first-0 old-1` means that committing A left B unchanged and invalidating both mounts discarded later writes. The check also covers a shared resource, committing B, and skipping commit with both ordinary and invalidating unmounts. It checks the current mode-zero transaction rules and runs outside the default CTest suite.
+
 ## HTTP locale tests
 
 The Linux HTTP URI locale regression needs an ISO-8859-1 locale. With tests enabled, CMake uses host `localedef` and installed locale sources (`locales` on Debian/Ubuntu; `glibc-locale-source` on Fedora) to generate a private `en_US.ISO8859-1` under the HTTP build directory. This runs from the checked-out PR tree, including when CI dispatches the workflow from `main`, and changes no system locales. `-DANYPS5_HTTP_TEST_LOCALE_DIR=<directory>` overrides generation. Only `guest_http_uri_locale` receives the private directory through `LOCPATH`. If `localedef` or its source data is unavailable, configuration reports it and leaves the test to probe installed locales. Without an effective Latin-1 locale the test explicitly skips; the CI skip audit rejects that loss of coverage. Windows requires `.1252`.

@@ -6416,6 +6416,35 @@ void verifyImageTableKeyScanScale() {
     require(small.keys == 1024u && small.codes[0] != outside && small.codes[2] != outside, "image table key scan scale: a 409-position key buffer narrowed a 1,024-record column");
 }
 
+void verifyImageTableKeyWrittenAtRunTime() {
+    using namespace ShaderRecompiler;
+    static TableTexture textures[2];
+    alignas(4096) static TableGuest guest;
+    auto& heap = guest.heap;
+    std::fill(heap.begin(), heap.end(), std::array<std::uint32_t, 8>{});
+    heap[0] = TableT(textures[0].bytes.data(), TableFormat8888UNorm, TableType2D);
+    heap[1] = TableT(textures[1].bytes.data(), TableFormat32UInt, TableType2D);
+    guest.materials = {{{0u, 1u, 0u, 0u}, {0u, 0u, 0u, 0u}, {0u, 1u, 0u, 0u}}};
+    FillTableSrt(guest, heap.data(), 32u, 4u);
+    const auto userData = TableUserData(guest);
+    auto keyStore = TableMaterialCode;
+    const auto store = std::find(keyStore.begin(), keyStore.end(), 0xe0700000u);
+    require(store != keyStore.end() && store + 1 != keyStore.end() && store[1] == 0x80070000u, "image table key written at run time: the program has no store through the output V#");
+    store[1] = 0x80030000u;
+    const auto keyDomains = [&](const std::vector<std::uint32_t>& code, bool runtimeBuffers) {
+        auto request = TableRequest(code, userData);
+        request.target.runtimeBufferDescriptors = runtimeBuffers;
+        const auto plan = GetResourcePlan(request);
+        require(plan->info.images.size() == 1u && plan->info.images[0].table == 0u, "image table key written at run time: the T# was not planned as a table");
+        const auto& column = plan->descriptorSources.at(plan->info.images[0].source).tableColumn;
+        require(column.has_value(), "image table key written at run time: the table has no column");
+        return column->keyDomains.size();
+    };
+    require(keyDomains(TableMaterialCode, true) == 1u, "image table key written at run time: run-time buffer descriptors dropped the key domain of a key buffer the program does not write");
+    require(keyDomains(keyStore, false) == 0u, "image table key written at run time: a specialized store to the key buffer kept its key domain");
+    require(keyDomains(keyStore, true) == 0u, "image table key written at run time: a store through a run-time buffer descriptor to the key buffer kept its key domain");
+}
+
 void verifyImageTables() {
     using namespace ShaderRecompiler;
     namespace Abi = ImageTableAbi;
@@ -12717,15 +12746,45 @@ void verifyUnusedUnnormalizedSampler() {
     msaaArrayImage.numericClass = IrTextureNumericClass::Float;
     msaaArrayImage.dimension = RdnaImageDimension::Dim2DMsaaArray;
     msaaArrayImage.read = true;
-    ShaderInfo msaaArrayInfo;
-    msaaArrayInfo.images = {msaaArrayImage};
-    msaaArrayInfo.runtimeImageModes = {ResourceMaterializer::RuntimeImageModes(msaaArrayImage)};
-    BindingAllocationResult msaaArrayAllocation;
-    msaaArrayAllocation.layout.descriptors = {{DescriptorBindingForImage(msaaArrayImage), {0u}}};
     auto msaaArraySnapshot = snapshot;
     msaaArraySnapshot.images[0].dwords[3] = 0xf0020facu;
     msaaArraySnapshot.images[0].dwords[5] = 0x00000020u;
-    DescriptorBindingBuilder{}.Populate(msaaArrayAllocation, msaaArrayInfo, IrShaderStage::Compute, 0u, msaaArraySnapshot, {});
+    auto invalidArray = msaaArraySnapshot.images[0];
+    invalidArray.dwords[4] = (2u << 16u) | 1u;
+    const auto invalidRange = ResourceMaterializer::TryRuntimeImageMode(msaaArrayImage, invalidArray, ResourceMaterializer::RuntimeImageModes(msaaArrayImage));
+    require(!invalidRange.mode && invalidRange.reason == ImageTableAbi::PoisonReason::Dimension, "MSAA array accepted a base slice past its last slice");
+    for (auto flag : {&ImageResource::written, &ImageResource::atomic, &ImageResource::depthCompare}) {
+        auto excluded = msaaArrayImage;
+        excluded.*flag = true;
+        require(!ResourceMaterializer::DescriptorOnlyMsaaArray(excluded), "MSAA array write, atomic or depth comparison used the dimension-only path");
+    }
+    auto tableArray = msaaArrayImage;
+    tableArray.table = 0u;
+    require(!ResourceMaterializer::DescriptorOnlyMsaaArray(tableArray), "an image table used the direct MSAA array query path");
+    ShaderInfo queryInfo;
+    queryInfo.images = {msaaArrayImage};
+    queryInfo.runtimeImageModes = {ResourceMaterializer::RuntimeImageModes(msaaArrayImage)};
+    IrBindingLayout queryLayout{};
+    queryLayout.runtimeImageCount = 1u;
+    for (const auto type : {0u, 1u, 15u}) {
+        auto registered = msaaArraySnapshot;
+        registered.images[0].dwords[3] = (type << 28u) | 0x00020facu;
+        const auto plan = DescriptorBindingBuilder{}.Prepare(queryLayout, queryInfo, IrShaderStage::Pixel, registered, std::array<std::uint8_t, 8>{}, true);
+        require(plan.imageMetadata.size() == 1u && (plan.imageMetadata[0].metadata.flags & 1u) == (type <= 1u), "incorrect registration null flag for an MSAA array query");
+    }
+    const auto bindMsaaArray = [&](bool dimensionQueryOnly) {
+        auto image = msaaArrayImage;
+        image.dimensionQueryOnly = dimensionQueryOnly;
+        ShaderInfo arrayInfo;
+        arrayInfo.images = {image};
+        arrayInfo.runtimeImageModes = {ResourceMaterializer::RuntimeImageModes(image)};
+        BindingAllocationResult allocation;
+        allocation.layout.descriptors = {{DescriptorBindingForImage(image), {0u}}};
+        DescriptorBindingBuilder{}.Populate(allocation, arrayInfo, IrShaderStage::Compute, 0u, msaaArraySnapshot, {});
+        return allocation;
+    };
+    require(bindMsaaArray(true).bindings.empty(), "a dimension-only multisampled array query allocated an image binding");
+    const auto msaaArrayAllocation = bindMsaaArray(false);
     require(msaaArrayAllocation.bindings.size() == 1u && msaaArrayAllocation.bindings[0].imageShape == DescriptorImageShape::Image2DMultisampleArray, "multisampled array image resource did not receive Image2DMultisampleArray descriptor shape");
 }
 
@@ -16281,6 +16340,7 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "--bindless") {
             verifyImageTableKeys();
             verifyImageTables();
+            verifyImageTableKeyWrittenAtRunTime();
             verifyImageTableBulkReads();
             verifyImageTableScratchReuse();
             verifyImageTableBulkKeyScan();
@@ -16424,6 +16484,7 @@ int main(int argc, char** argv) {
         verifyTargetFeatureKey();
         verifyImageTableKeys();
         verifyImageTables();
+        verifyImageTableKeyWrittenAtRunTime();
         verifyImageTableKeyBounds();
         verifySpecializedModuleRelease();
         verifyLayerSpecializationRelease();
