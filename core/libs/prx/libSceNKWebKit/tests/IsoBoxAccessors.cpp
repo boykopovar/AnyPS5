@@ -30,6 +30,16 @@ static bool ThrowsInvalidArgument(Action action) {
     return false;
 }
 
+template <typename Action>
+static bool ThrowsLengthError(Action action) {
+    try {
+        action();
+    } catch (const std::length_error&) {
+        return true;
+    }
+    return false;
+}
+
 static ByteVector Bytes(const char* text) {
     ByteVector bytes;
     for (const char* c = text; *c; ++c) bytes.append(static_cast<std::uint8_t>(*c));
@@ -180,6 +190,13 @@ static void WebVTTCueJSON() {
         WebVTTCue bad{};
         bad.cueText.impl = &badImpl;
         Require(ThrowsInvalidArgument([&] { _ZNK7WebCore12ISOWebVTTCue12toJSONStringEv(&bad); }));
+        bad.cueText.impl = nullptr;
+    }
+    {
+        NKWebKit::WtfAbi::StringImpl hugeImpl{2, 0x7fffffff, reinterpret_cast<const void*>(std::uintptr_t{0x10}), 4};
+        WebVTTCue bad{};
+        bad.cueText.impl = &hugeImpl;
+        Require(ThrowsLengthError([&] { _ZNK7WebCore12ISOWebVTTCue12toJSONStringEv(&bad); }));
         bad.cueText.impl = nullptr;
     }
     const void* originalData = cue.cueText.impl->data;

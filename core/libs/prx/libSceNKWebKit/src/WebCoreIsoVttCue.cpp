@@ -93,7 +93,7 @@ bool ReadBytes(void* destination, const void* source, std::size_t bytes) {
     return GuestCopyIn_nid_no_patch(destination, source, bytes);
 }
 
-String CopyGuestString(const WebVTTCue* self, std::size_t offset) {
+String CopyGuestString(const WebVTTCue* self, std::size_t offset, const StringBuilder& builder) {
     const ErrnoGuard savedErrno;
     StringImpl* impl = nullptr;
     if (!ReadBytes(&impl, reinterpret_cast<const std::uint8_t*>(self) + offset, sizeof(impl)))
@@ -104,6 +104,10 @@ String CopyGuestString(const WebVTTCue* self, std::size_t offset) {
         throw std::invalid_argument("WebCore::ISOWebVTTCue::toJSONString: unreadable string implementation");
     if (!header.length) return String();
     if (!header.data) throw std::invalid_argument("invalid WebCore::ISOWebVTTCue string");
+    constexpr std::uint64_t BuilderCapacityLimit = 0x40000000u;
+    const std::uint64_t builderUsed = static_cast<std::uint64_t>(static_cast<unsigned>(builder.length)) + 2;
+    if (builderUsed > BuilderCapacityLimit || static_cast<std::uint64_t>(header.length) > (BuilderCapacityLimit - builderUsed) / 6)
+        throw std::length_error("WTF::StringBuilder overflowed");
     const bool is8Bit = (header.hashAndFlags & 4) != 0;
     const std::size_t bytes = static_cast<std::size_t>(header.length) * (is8Bit ? sizeof(std::uint8_t) : sizeof(std::uint16_t));
     if (!Readable(header.data, bytes))
@@ -147,11 +151,15 @@ void AppendKey(StringBuilder& builder, const char* name) {
     AppendCString(builder, "\":");
 }
 
-void AppendMember(StringBuilder& builder, const char* name, const String& string) {
+void AppendQuotedMember(StringBuilder& builder, const String& string) {
     if (string.impl && string.impl->length && !string.impl->data)
         throw std::invalid_argument("invalid WebCore::ISOWebVTTCue string");
-    AppendKey(builder, name);
     _ZN3WTF13StringBuilder22appendQuotedJSONStringERKNS_6StringE(&builder, string);
+}
+
+void AppendMember(StringBuilder& builder, const char* name, const String& string) {
+    AppendKey(builder, name);
+    AppendQuotedMember(builder, string);
 }
 
 void AppendMember(StringBuilder& builder, const char* name, const NKWebKit::MediaAbi::MediaTime& time) {
@@ -174,11 +182,16 @@ String APS5_VABI _ZNK7WebCore12ISOWebVTTCue12toJSONStringEv(const WebVTTCue* sel
     JSONBuilder json;
     auto& builder = json.builder;
     AppendCharacter(builder, '{');
-    AppendMember(builder, "text", CopyGuestString(self, offsetof(WebVTTCue, cueText)));
-    AppendMember(builder, "sourceId", _ZN3WTF28encodeWithURLEscapeSequencesERKNS_6StringE(CopyGuestString(self, offsetof(WebVTTCue, sourceID))));
-    AppendMember(builder, "id", _ZN3WTF28encodeWithURLEscapeSequencesERKNS_6StringE(CopyGuestString(self, offsetof(WebVTTCue, identifier))));
-    AppendMember(builder, "originalStartTime", _ZN3WTF28encodeWithURLEscapeSequencesERKNS_6StringE(CopyGuestString(self, offsetof(WebVTTCue, originalStartTime))));
-    AppendMember(builder, "settings", _ZN3WTF28encodeWithURLEscapeSequencesERKNS_6StringE(CopyGuestString(self, offsetof(WebVTTCue, settings))));
+    AppendKey(builder, "text");
+    AppendQuotedMember(builder, CopyGuestString(self, offsetof(WebVTTCue, cueText), builder));
+    AppendKey(builder, "sourceId");
+    AppendQuotedMember(builder, _ZN3WTF28encodeWithURLEscapeSequencesERKNS_6StringE(CopyGuestString(self, offsetof(WebVTTCue, sourceID), builder)));
+    AppendKey(builder, "id");
+    AppendQuotedMember(builder, _ZN3WTF28encodeWithURLEscapeSequencesERKNS_6StringE(CopyGuestString(self, offsetof(WebVTTCue, identifier), builder)));
+    AppendKey(builder, "originalStartTime");
+    AppendQuotedMember(builder, _ZN3WTF28encodeWithURLEscapeSequencesERKNS_6StringE(CopyGuestString(self, offsetof(WebVTTCue, originalStartTime), builder)));
+    AppendKey(builder, "settings");
+    AppendQuotedMember(builder, _ZN3WTF28encodeWithURLEscapeSequencesERKNS_6StringE(CopyGuestString(self, offsetof(WebVTTCue, settings), builder)));
     AppendMember(builder, "presentationTime", ReadTime(self, offsetof(WebVTTCue, presentationTime)));
     AppendMember(builder, "duration", ReadTime(self, offsetof(WebVTTCue, duration)));
     AppendCharacter(builder, '}');
