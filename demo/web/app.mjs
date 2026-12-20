@@ -7,6 +7,7 @@ const $ = id => document.getElementById(id);
 let locale = current();
 apply(locale);
 let releaseRequest;
+let releaseFailure;
 let releaseVersion = 0;
 let worker;
 let selectedInputs = [];
@@ -20,12 +21,14 @@ let outputDirectory;
 let outputTransaction;
 let downloadUrl;
 let completedResult;
+let patchRead;
 let logs = [];
 let release;
 let progressState = null;
 const canSaveZip = typeof window.showSaveFilePicker === "function" && window.isSecureContext;
 const folderLocks = window.navigator?.locks;
 const canStream = typeof window.showDirectoryPicker === "function" && typeof folderLocks?.request === "function" && window.isSecureContext;
+const canChooseFolder = "webkitdirectory" in $("folder");
 const supported = window.isSecureContext && window.Worker && window.WebAssembly && window.ReadableStream && window.WritableStream && window.crypto?.subtle;
 $("save").querySelector('[value="disk"]').disabled = !canStream;
 $("save").querySelector('[value="zip"]').disabled = !canSaveZip;
@@ -37,6 +40,21 @@ function bytes(value) {
   return `${(value / 1024 ** unit).toFixed(1)} ${["B", "KiB", "MiB", "GiB"][unit]}`;
 }
 
+const MAX_ZIP_STEM_BYTES = 80;
+
+function zipFilename(inputs, target) {
+  if (inputs.length > 1) return `anyps5-${target}-apps.zip`;
+  const encoder = new TextEncoder();
+  let bytes = 0;
+  let stem = "";
+  for (const character of inputs[0].name.replace(/\.zip$/iu, "")) {
+    bytes += encoder.encode(character).byteLength;
+    if (bytes > MAX_ZIP_STEM_BYTES) break;
+    stem += character;
+  }
+  return `${stem}-${target}.zip`;
+}
+
 function sum(values) {
   let total = 0;
   for (const value of values) {
@@ -46,8 +64,8 @@ function sum(values) {
   return total;
 }
 
-function updateLocaleButton() {
-  $("locale").textContent = locale.toUpperCase();
+function updateLocaleLabels() {
+  if (!canChooseFolder) $("choose-folder").title = translate(locale, "folderUnsupported");
 }
 
 function renderSelection() {
@@ -89,10 +107,15 @@ function update() {
   const inspected = inspectionComplete && summaries.length === selectedInputs.length;
   $("patch-options").hidden = !inspected || multi;
   $("patch").disabled = working || !inspected || multi;
+  $("remove-patch").hidden = !inspected || multi || !$("patch").files?.length;
+  $("remove-patch").disabled = $("patch").disabled;
   const folderBlocked = $("save").value === "disk" && (target === "windows" || multi);
   const folderOption = $("save").querySelector('[value="disk"]');
   folderOption.disabled = !canStream || target === "windows" || multi;
   folderOption.textContent = target === "windows" ? translate(locale, "saveFolderWindowsBlocked") : multi ? translate(locale, "saveFolderBatchBlocked") : translate(locale, "saveOptionDisk");
+  const patch = inspected && !multi && $("patch").files?.[0];
+  $("patch-active").hidden = !patch;
+  $("patch-active").textContent = patch ? patch.name : "";
   const libraryBytes = release?.platforms[target]?.expandedBytes;
   const selectedBytes = inspected ? sum(summaries.map(summary => target === "windows" ? summary.windowsSelectedBytes : summary.selectedBytes)) : null;
   const conversionTooLarge = inspected && summaries.some(summary => (target === "windows" ? summary.windowsSelectedBytes : summary.selectedBytes) > 256 * 1024 * 1024);
@@ -128,6 +151,12 @@ function update() {
   $("save-note").textContent = multi
     ? $("save").value === "memory" ? translate(locale, "saveNoteBatchMemory") : translate(locale, "saveNoteBatchZip")
     : $("save").value === "disk" ? translate(locale, "saveNoteDisk") : $("save").value === "zip" ? translate(locale, "saveNoteZip") : translate(locale, "saveNoteDefault");
+  if (inspected && estimate !== null) {
+    $("save-note").textContent += " " + translate(locale, "downloadEstimate", { size: bytes(estimate), limit: bytes(MEMORY_LIMIT) });
+    if (tooLarge && !memoryBlocked && !folderBlocked && !conversionBlocked) {
+      $("save-note").textContent += " " + translate(locale, "directRecommended");
+    }
+  }
   $("browser-note").hidden = supported && canStream && canSaveZip && !memoryBlocked && !folderBlocked && !conversionBlocked;
   $("browser-note").textContent = !supported ? translate(locale, "browserUnsupported")
     : folderBlocked && multi ? translate(locale, "browserFolderBlockedBatch")
@@ -137,17 +166,21 @@ function update() {
     : estimateOverflow ? translate(locale, "estimateOverflow")
     : tooLarge ? translate(locale, "memoryBlockedHint")
     : translate(locale, "browserDefault");
-  const hasWarnings = inspected && warningsFor(target).length > 0;
-  $("convert").disabled = !supported || working || !inspected || !release || conversionBlocked || memoryBlocked || folderBlocked || (hasWarnings && !$("acknowledge").checked);
+  const needsAcknowledgement = inspected && warningsFor(target).length > 0 && !$("acknowledge").checked;
+  $("convert").disabled = !supported || working || patchRead?.pending || !inspected || !release || conversionBlocked || memoryBlocked || folderBlocked || needsAcknowledgement;
   $("ready-note").textContent = inspected
     ? (folderBlocked && multi ? translate(locale, "readyFolderBlockedBatch")
       : folderBlocked ? translate(locale, "readyFolderBlockedWindows")
       : iconTooLarge ? translate(locale, "iconTooLargeHint")
       : conversionTooLarge ? translate(locale, "conversionTooLargeHint", { target })
       : memoryBlocked ? translate(locale, "readyMemoryRequired")
+      : release && needsAcknowledgement ? translate(locale, "readyWarnings")
       : release ? translate(locale, "readyLibraries", { tag: release.tag, mode: multi ? translate(locale, "readyModeBatch") : $("save").value === "disk" ? translate(locale, "readyModeDisk") : translate(locale, "readyModeZip") })
       : translate(locale, "readyLoading"))
     : translate(locale, "readyChooseInput");
+  $("release-failure").hidden = !inspected || !releaseFailure;
+  $("release-message").textContent = inspected && releaseFailure ? messageText(releaseFailure) : "";
+  $("ready-note").hidden = !$("release-failure").hidden;
   renderProgress();
   renderError();
 }
@@ -165,7 +198,7 @@ function renderProgress() {
 }
 
 function lock(value) {
-  for (const id of ["choose", "choose-folder", "change", "target", "save", "intel"]) $(id).disabled = value || !supported || (id === "choose-folder" && !("webkitdirectory" in $("folder")));
+  for (const id of ["choose", "choose-folder", "change", "target", "save", "intel"]) $(id).disabled = value || !supported || (id === "choose-folder" && !canChooseFolder);
 }
 
 let errorState = null;
@@ -212,11 +245,12 @@ function renderError() {
   errorState.renderedLocale = locale;
 }
 
-async function fail(value, { keepInspection = false } = {}) {
+async function fail(value, { keepInspection = false, patchError = false } = {}) {
   if (failing) return;
   failing = true;
   errorState = {
     message: value,
+    patchError,
     appended: [],
     progress: progressState,
     context: {
@@ -246,6 +280,8 @@ async function fail(value, { keepInspection = false } = {}) {
   selectedInputs = [];
   summaries = [];
   inspectionComplete = false;
+  $("patch").value = "";
+  patchRead = undefined;
   const transaction = outputTransaction;
   outputTransaction = null;
   outputDirectory = null;
@@ -301,6 +337,7 @@ async function onMessage({ data }, currentWorker) {
     } else if (data.type === "inspected") {
       summaries[data.index] = data.summary;
     } else if (data.type === "inspection-complete") {
+      const restoreFocus = document.activeElement === $("cancel");
       progressState = null;
       inspectionComplete = true;
       working = false;
@@ -312,10 +349,11 @@ async function onMessage({ data }, currentWorker) {
         return summary.warnings.map(warning => ({ ...warning, name }));
       });
       renderWarnings();
-      $("status").hidden = true;
+      $("status").dataset.inspectionComplete = "";
       $("cancel").hidden = true;
       lock(false);
       update();
+      if (restoreFocus) $("change").focus();
     } else if (data.type === "directory" || data.type === "open-file") {
       if (!outputDirectory) throw localizedError(() => translate(locale, "noOutputFolderOpen"));
       const parts = data.name.replace(/\/$/u, "").split("/");
@@ -372,7 +410,7 @@ async function onMessage({ data }, currentWorker) {
       if (data.blob) {
         downloadUrl = URL.createObjectURL(data.blob);
         $("download").href = downloadUrl;
-        $("download").download = outputName + ".zip";
+        $("download").download = zipFilename(selectedInputs, completedResult.target);
         $("download").hidden = false;
       }
       outputDirectory = null;
@@ -382,6 +420,8 @@ async function onMessage({ data }, currentWorker) {
       selectedInputs = [];
       summaries = [];
       inspectionComplete = false;
+      $("patch").value = "";
+      patchRead = undefined;
       worker.terminate();
       worker = null;
       lock(false);
@@ -407,7 +447,7 @@ function renderResult() {
     info += translate(locale, "resultSavedIn", { name: folderName });
     if (target === "linux") info += translate(locale, "resultLinuxChmod", { name: outputName });
   }
-  $("result-info").textContent = info;
+  $("result-info").textContent = (target === "windows" ? "Windows" : "Linux") + " · " + info;
   let note = translate(locale, apps > 1 ? "resultNoteBatch" : "resultNoteSingle");
   if (apps > 1 && target === "linux") note += " " + translate(locale, "resultNoteBatchLinux");
   $("result-note").textContent = note;
@@ -424,6 +464,7 @@ async function selectInputs(inputs) {
   if (downloadUrl) { URL.revokeObjectURL(downloadUrl); downloadUrl = null; }
   selectedInputs = inputs;
   $("patch").value = "";
+  patchRead = undefined;
   summaries = [];
   inspectionComplete = false;
   working = true;
@@ -433,6 +474,7 @@ async function selectInputs(inputs) {
   for (const id of ["error", "done", "download", "warnings", "selection"]) $(id).hidden = true;
   $("result-announcement").textContent = "";
   $("acknowledge").checked = false;
+  delete $("status").dataset.inspectionComplete;
   $("status").hidden = false;
   $("cancel").hidden = false;
   $("phase").textContent = translate(locale, "inspectingFiles");
@@ -459,15 +501,19 @@ $("choose").onclick = () => { $("file").value = ""; $("file").click(); };
 $("change").onclick = () => {
   if (working) return;
   const restoreFocus = document.activeElement === $("change");
+  releaseVersion++;
+  releaseRequest = null;
   worker?.terminate();
   worker = null;
   if (downloadUrl) { URL.revokeObjectURL(downloadUrl); downloadUrl = null; }
   selectedInputs = [];
   summaries = [];
   inspectionComplete = false;
+  $("status").hidden = true;
   $("file").value = "";
   $("folder").value = "";
   $("patch").value = "";
+  patchRead = undefined;
   $("app-list").replaceChildren();
   for (const id of ["selection", "warnings", "error", "done", "download", "app-list"]) $(id).hidden = true;
   $("result-announcement").textContent = "";
@@ -479,6 +525,7 @@ $("change").onclick = () => {
 $("choose-folder").onclick = () => { $("folder").value = ""; $("folder").click(); };
 $("folder").onchange = () => {
   const files = [...$("folder").files].map(file => ({ path: file.webkitRelativePath, file }));
+  $("folder").value = "";
   if (files.length) selectInputs([{ name: files[0].path.split("/")[0], files }]);
 };
 $("file").onchange = () => {
@@ -545,16 +592,56 @@ async function createZipSink(name, current) {
     throw error;
   }
 }
+$("remove-patch").onclick = () => {
+  if ($("remove-patch").disabled || $("remove-patch").hidden) return;
+  const restoreFocus = document.activeElement === $("remove-patch");
+  $("patch").value = "";
+  $("patch").onchange();
+  if (restoreFocus) $("patch").focus();
+};
+$("patch").onchange = async () => {
+  if (errorState?.patchError) {
+    errorState = null;
+    $("error").hidden = true;
+  }
+  const source = $("patch").files?.[0];
+  if (!source || source.size > PATCH_LIMIT) {
+    patchRead = undefined;
+    update();
+    return;
+  }
+  const read = { source, pending: true };
+  patchRead = read;
+  update();
+  try {
+    const bytes = await source.arrayBuffer();
+    new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+    read.file = new File([bytes], source.name, { type: source.type, lastModified: source.lastModified });
+  } catch {
+    read.file = undefined;
+  }
+  read.pending = false;
+  if (patchRead === read) update();
+};
 $("convert").onclick = async () => {
   if ($("convert").disabled) return;
-  const patchFile = selectedInputs.length === 1 ? $("patch").files?.[0] : undefined;
-  if (patchFile && patchFile.size > PATCH_LIMIT) {
-    await fail(() => translate(locale, "patchTooLarge"), { keepInspection: true });
+  const selectedPatch = selectedInputs.length === 1 ? $("patch").files?.[0] : undefined;
+  if (selectedPatch && selectedPatch.size > PATCH_LIMIT) {
+    await fail(() => translate(locale, "patchTooLarge"), { keepInspection: true, patchError: true });
+    return;
+  }
+  const patchFile = patchRead?.source === selectedPatch ? patchRead?.file : undefined;
+  if (selectedPatch && !patchFile) {
+    await fail(() => translate(locale, "patchReadError"), { keepInspection: true, patchError: true });
     return;
   }
   const currentWorker = worker;
   const count = selectedInputs.length;
+  const restoreFocus = document.activeElement === $("convert");
   let preparingOutput = true;
+  const status = $("status");
+  status.hidden = true;
+  delete status.dataset.inspectionComplete;
   working = true;
   progressState = count > 1
     ? { phaseKey: "phasePreparingConversion", fileKey: "batchArchiveName", fileValues: { count } }
@@ -570,7 +657,7 @@ $("convert").onclick = async () => {
     const target = document.querySelector('input[name="target"]:checked').value;
     if ($("save").value === "zip") {
       $("cancel").hidden = false;
-      const name = selectedInputs.length > 1 ? `anyps5-${target}-apps.zip` : `${selectedInputs[0].name.replace(/\.zip$/iu, "")}-${target}.zip`;
+      const name = zipFilename(selectedInputs, target);
       const writable = await createZipSink(name, () => currentWorker === worker);
       if (writable === null) return;
       sink = writable;
@@ -594,41 +681,62 @@ $("convert").onclick = async () => {
     $("error").hidden = true;
     currentWorker.postMessage({ type: "convert", target, toIntel: $("intel").checked, mode: $("save").value, patchFile, locale });
   } catch (error) {
-    if (currentWorker === worker && preparingOutput && error.name !== "AbortError") {
-      await fail(error, { keepInspection: true });
-      return;
-    }
     if (currentWorker !== worker) return;
-    if (error.name === "AbortError") {
+    if (preparingOutput && error.name !== "AbortError") {
+      await fail(error, { keepInspection: true });
+    } else if (error.name === "AbortError") {
       progressState = null;
       $("status").hidden = true;
       $("cancel").hidden = true;
       working = false;
       lock(false);
       update();
-    } else await fail(error);
+    } else return fail(error);
+    if (currentWorker === worker && restoreFocus && document.activeElement === document.body) $("convert").focus();
   }
+};
+$("advanced").onclick = () => {
+  $("advanced").ariaExpanded = $("advanced").ariaExpanded === "true" ? "false" : "true";
 };
 $("theme").onclick = () => {
   const dark = document.documentElement.dataset.theme ? document.documentElement.dataset.theme === "dark" : matchMedia("(prefers-color-scheme: dark)").matches;
   document.documentElement.dataset.theme = dark ? "light" : "dark";
 };
-$("locale").onclick = () => {
-  const index = locales.findIndex(item => item.code === locale);
-  locale = locales[(index + 1) % locales.length].code;
+const localeSelect = $("locale");
+for (const { code, name, direction } of locales) {
+  const option = document.createElement("option");
+  option.value = code;
+  option.textContent = name;
+  option.lang = code;
+  option.dir = direction;
+  localeSelect.append(option);
+}
+localeSelect.value = locale;
+localeSelect.hidden = false;
+localeSelect.onchange = () => {
+  locale = localeSelect.value;
   $("result-announcement").textContent = "";
   setLocale(locale);
-  updateLocaleButton();
+  updateLocaleLabels();
   if (inspectionComplete && selectedInputs.length > 1) renderSelection();
   if (!$("warnings").hidden) renderWarnings();
   renderResult();
   update();
 };
-updateLocaleButton();
+updateLocaleLabels();
 update();
 lock(false);
+$("retry-release").onclick = () => {
+  if (!inspectionComplete || working || !releaseFailure || releaseRequest) return;
+  const restoreFocus = document.activeElement === $("retry-release");
+  loadReleaseInfo();
+  update();
+  if (restoreFocus) $("save").focus();
+};
+
 function loadReleaseInfo() {
   if (releaseRequest) return;
+  releaseFailure = undefined;
   release = undefined;
   const version = ++releaseVersion;
   releaseRequest = fetch("./release.json", { cache: "no-cache" }).then(response => { if (!response.ok) throw localizedError(() => translate(locale, "cannotLoadReleaseInfo", { status: response.status, hint: response.status === 404 ? translate(locale, "cannotLoadReleaseInfoHint") : "" })); return response.json(); }).then(value => {
@@ -640,13 +748,12 @@ function loadReleaseInfo() {
     release = value;
     update();
   }).catch(error => {
-    if (version === releaseVersion) return fail(error instanceof TypeError ? () => translate(locale, "cannotReachReleaseInfo") : error);
+    if (version !== releaseVersion) return;
+    const message = error instanceof TypeError ? () => translate(locale, "cannotReachReleaseInfo") : error;
+    if (!worker) return fail(message);
+    releaseFailure = message;
+    update();
   }).finally(() => { if (version === releaseVersion) releaseRequest = null; });
 }
 
 if (supported) loadReleaseInfo();
-
-if (!("webkitdirectory" in $("folder"))) {
-  $("choose-folder").disabled = true;
-  $("choose-folder").title = translate(locale, "folderUnsupported");
-}

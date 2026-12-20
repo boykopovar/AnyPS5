@@ -19,7 +19,7 @@ import package_release
 import test_web
 
 FILES = ("index.html", "app.css", "app.mjs", "archive.mjs", "batch.mjs", "failure-report.mjs", "i18n.mjs", "output-directory.mjs", "worker.mjs",
-         "native/relinker_wasm.mjs", "native/relinker_wasm.wasm")
+         "native/relinker_wasm.mjs", "native/relinker_wasm.wasm", "LICENSE")
 REVISION = "a" * 40
 LATEST = "https://api.github.com/repos/boykopovar/AnyPS5/releases/latest"
 
@@ -87,6 +87,7 @@ class WebReleaseTests(unittest.TestCase):
         self.output = self.build / "web"
         self.output.mkdir(parents=True)
         self.contents = {name: ("release " + name).encode() for name in FILES}
+        self.contents["LICENSE"] = (package_release.ROOT / "LICENSE").read_bytes()
         self.metadata = {"tag": "v1", "revision": REVISION}
         self.entries = [*self.contents.items(), ("web-release.json", json.dumps(self.metadata).encode())]
         self.responses = {}
@@ -208,6 +209,39 @@ class WebReleaseTests(unittest.TestCase):
             with self.assertRaisesRegex(PermissionError, "publication blocked"):
                 self.publish()
         self.assertEqual(self.snapshot(), previous)
+        self.assertEqual(list(self.build.glob(".web-release-*")), [])
+
+    def test_interruption_after_backup_restores_the_previous_site(self):
+        self.seed_previous()
+        previous = self.snapshot()
+        rename = Path.rename
+
+        def interrupted_rename(path, destination):
+            moved = rename(path, destination)
+            if path == self.output:
+                raise KeyboardInterrupt
+            return moved
+
+        with patch.object(Path, "rename", interrupted_rename), self.assertRaises(KeyboardInterrupt):
+            self.publish()
+        self.assertEqual(self.snapshot(), previous)
+        self.assertEqual(list(self.build.glob(".web-release-*")), [])
+
+    def test_interruption_after_promotion_keeps_the_new_site(self):
+        self.seed_previous()
+        rename = Path.rename
+
+        def interrupted_rename(path, destination):
+            moved = rename(path, destination)
+            if path.name == "site":
+                raise KeyboardInterrupt
+            return moved
+
+        with patch.object(Path, "rename", interrupted_rename), self.assertRaises(KeyboardInterrupt):
+            self.publish()
+        self.assertEqual((self.output / "index.html").read_bytes(), self.contents["index.html"])
+        self.assertEqual(json.loads((self.output / "web-release.json").read_text()), self.metadata)
+        self.assertFalse((self.output / "libraries/old.zip").exists())
         self.assertEqual(list(self.build.glob(".web-release-*")), [])
 
     def test_publication_retries_a_briefly_locked_rename(self):
@@ -403,6 +437,8 @@ class WebReleaseTests(unittest.TestCase):
     def test_packaged_web_archive_is_accepted_by_the_publisher(self):
         local = self.root / "local/web"
         for name, content in self.contents.items():
+            if name == "LICENSE":
+                continue
             path = local / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(content)
@@ -428,6 +464,8 @@ class WebPackageTests(unittest.TestCase):
         self.asset = self.output / "web-v1.zip"
         self.asset.write_bytes(b"previous asset")
         for name in FILES:
+            if name == "LICENSE":
+                continue
             path = self.build / "web" / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(name.encode())
@@ -444,13 +482,30 @@ class WebPackageTests(unittest.TestCase):
                     package_release.package_web(self.build, self.output, "v1", REVISION)
                 self.assertEqual(self.asset.read_bytes(), b"previous asset")
 
+    def test_missing_or_empty_project_license_preserves_previous_archive(self):
+        project = self.root / "source"
+        project.mkdir()
+        license_file = project / "LICENSE"
+        (self.build / "web/LICENSE").write_bytes(b"stale staged license")
+        with patch.object(package_release, "ROOT", project):
+            for empty in (False, True):
+                with self.subTest(empty=empty):
+                    if empty:
+                        license_file.touch()
+                    with self.assertRaises(RuntimeError) as error:
+                        package_release.package_web(self.build, self.output, "v1", REVISION)
+                    self.assertEqual(str(error.exception), f"Missing or empty web release file: {license_file}")
+                    self.assertEqual(self.asset.read_bytes(), b"previous asset")
+
     def test_package_includes_every_frontend_source(self):
         frontend = {file.name: file.read_bytes() for file in (package_release.ROOT / "demo/web").iterdir() if file.is_file()}
         for name, content in frontend.items():
             (self.build / "web" / name).write_bytes(content)
         package_release.package_web(self.build, self.output, "v1", REVISION)
         with zipfile.ZipFile(self.asset) as archive:
-            self.assertEqual(set(archive.namelist()), {*frontend, "native/relinker_wasm.mjs", "native/relinker_wasm.wasm", "web-release.json"})
+            self.assertEqual(set(archive.namelist()),
+                             {*frontend, "native/relinker_wasm.mjs", "native/relinker_wasm.wasm", "LICENSE", "web-release.json"})
+            self.assertEqual(archive.read("LICENSE"), (package_release.ROOT / "LICENSE").read_bytes())
             for name, content in frontend.items():
                 self.assertEqual(archive.read(name), content)
 

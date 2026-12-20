@@ -3,6 +3,7 @@
 #include "SceTypes.hpp"
 
 using GuestRudpEventHandler = RudpEventHandler;
+using GuestRudpSocketEventHandler = int (APS5_VABI*)(int eventId, int socketId, const std::uint8_t* data, std::uint32_t dataLength, const void* address, std::uint32_t addressLength, void* arg);
 
 extern "C" {
 
@@ -13,7 +14,7 @@ int APS5_VABI sceRudpEnd(void);
 int APS5_VABI sceRudpTerminate(int ctxId);
 int APS5_VABI sceRudpEnableInternalIOThread(uint32_t stackSize, uint32_t priority);
 int APS5_VABI sceRudpEnableInternalIOThread2(uint32_t stackSize, uint32_t priority, uint64_t affinity);
-int APS5_VABI sceRudpSetEventHandler(GuestRudpEventHandler handler, void* arg);
+int APS5_VABI sceRudpSetEventHandler(GuestRudpSocketEventHandler handler, void* arg);
 int APS5_VABI sceRudpCreateContext(GuestRudpEventHandler handler, void* arg, int* ctxId);
 int APS5_VABI sceRudpBind(int ctxId, int socketId, uint16_t vport, uint8_t muxMode);
 int APS5_VABI sceRudpSetOption(int ctxId, int option, const void* value, uint32_t len);
