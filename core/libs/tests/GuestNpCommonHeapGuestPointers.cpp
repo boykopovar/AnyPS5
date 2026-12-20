@@ -19,7 +19,7 @@
 
 namespace {
 
-constexpr int HeapCreate = static_cast<int>(0x8055800Au);
+constexpr int HeapCreateError = static_cast<int>(0x8055800Au);
 constexpr int NullObject = static_cast<int>(0x80558005u);
 
 void Require(bool condition, std::source_location location = std::source_location::current()) {
@@ -127,15 +127,15 @@ int main() {
     Require(_sceNpHeapMalloc_nid_postfix(unmappedHeap, 8) == nullptr);
     Require(errno == 71);
 
-    Require(sceNpHeapInit(unmappedHeap, span.base, span.pageSize, "unmapped") == HeapCreate);
+    Require(sceNpHeapInit(unmappedHeap, span.base, span.pageSize, "unmapped") == HeapCreateError);
     sceNpHeapDestroy(unmappedHeap);
-    Require(sceNpMemoryHeapInit(unmappedMemoryHeap, 0x1000, "unmapped") == HeapCreate);
+    Require(sceNpMemoryHeapInit(unmappedMemoryHeap, 0x1000, "unmapped") == HeapCreateError);
     sceNpMemoryHeapDestroy(unmappedMemoryHeap);
     Require(sceNpMemoryHeapInit(nullptr, 0x1000, "null") == NullObject);
 
     auto* straddledHeap = span.Straddle<NpHeap>();
     Require(_sceNpHeapMalloc(straddledHeap, 8) == nullptr);
-    Require(sceNpHeapInit(straddledHeap, span.base, span.pageSize, "straddle") == HeapCreate);
+    Require(sceNpHeapInit(straddledHeap, span.base, span.pageSize, "straddle") == HeapCreateError);
 
     alignas(16) std::array<char, 65536> arena{};
     auto* exactHeap = span.ExactEnd<NpHeap>();
@@ -262,6 +262,25 @@ int main() {
 #else
     munmap(heapPage, page);
     munmap(memoryPage, page);
+#endif
+
+#ifdef _WIN32
+    auto* partialPages = static_cast<std::byte*>(VirtualAlloc(nullptr, page * 2, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    Require(partialPages != nullptr);
+    Require(VirtualProtect(partialPages + page, page, PAGE_READONLY, &previous) != 0);
+#else
+    auto* partialPages = static_cast<std::byte*>(mmap(nullptr, page * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    Require(partialPages != MAP_FAILED);
+    Require(mprotect(partialPages + page, page, PROT_READ) == 0);
+#endif
+    auto* partialHeap = reinterpret_cast<NpHeap*>(partialPages + page - sizeof(NpHeap) / 2);
+    Require(sceNpHeapInit(partialHeap, arena.data(), arena.size(), "partial") == HeapCreateError);
+    auto* partialMemoryHeap = reinterpret_cast<NpMemoryHeap*>(partialPages + page - sizeof(NpMemoryHeap) / 2);
+    Require(sceNpMemoryHeapInit(partialMemoryHeap, 0x1000, "partial-memory") == HeapCreateError);
+#ifdef _WIN32
+    VirtualFree(partialPages, 0, MEM_RELEASE);
+#else
+    munmap(partialPages, page * 2);
 #endif
 
     return 0;

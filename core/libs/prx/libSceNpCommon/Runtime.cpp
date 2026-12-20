@@ -376,6 +376,7 @@ void UnmapKernelMemory(NpKernelMemory* memory) {
 int InitHeap(NpHeap* heap, void* base, std::size_t size, const char* name) {
     NpHeap local{};
     if (!CopyGuestHeap(local, heap)) return NP_ERROR_HEAP_CREATE;
+    if (!GuestHeapWritable(heap, sizeof(local))) return NP_ERROR_HEAP_CREATE;
     local.mspace = sceLibcMspaceCreate_nid_postfix(name, base, size, 0);
     if (local.mspace == nullptr) return NP_ERROR_HEAP_CREATE;
     if (!StoreGuestHeap(heap, local)) {
@@ -399,6 +400,7 @@ int InitMemoryHeap(NpMemoryHeap* heap, std::uint64_t size, const char* name) {
     if (heap == nullptr) return NP_ERROR_NULL_OBJECT;
     NpMemoryHeap local{};
     if (!CopyGuestMemoryHeap(local, heap)) return NP_ERROR_HEAP_CREATE;
+    if (!GuestHeapWritable(heap, sizeof(local))) return NP_ERROR_HEAP_CREATE;
     int result = MapKernelMemory(&local.memory, AlignKernelMemory(size), name);
     if (result < 0) return result;
     local.heap.mspace = sceLibcMspaceCreate_nid_postfix(name, local.memory.address, local.memory.size, 0);
