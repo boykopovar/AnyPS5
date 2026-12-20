@@ -85,6 +85,10 @@ struct LibreSsl3SslSession {
     std::int64_t time;
     std::int32_t references;
     std::uint16_t cipherValue;
+    char* tlsextHostname;
+    unsigned char* tlsextTick;
+    std::uint64_t tlsextTicklen;
+    std::uint32_t tlsextTickLifetimeHint;
 };
 
 static_assert(sizeof(LibreSsl3SslMethod) == 16);
@@ -102,6 +106,10 @@ static_assert(offsetof(LibreSsl3Ssl, quicTransportParams) == 280);
 static_assert(offsetof(LibreSsl3Ssl, infoCallback) == 312);
 static_assert(offsetof(LibreSsl3SslSession, masterKeyLength) == 8);
 static_assert(offsetof(LibreSsl3SslSession, masterKey) == 16);
-static_assert(sizeof(LibreSsl3SslSession) == 192);
+static_assert(sizeof(LibreSsl3SslSession) == 224);
 static_assert(offsetof(LibreSsl3SslSession, references) == 184);
 static_assert(offsetof(LibreSsl3SslSession, cipherValue) == 188);
+static_assert(offsetof(LibreSsl3SslSession, tlsextHostname) == 192);
+static_assert(offsetof(LibreSsl3SslSession, tlsextTick) == 200);
+static_assert(offsetof(LibreSsl3SslSession, tlsextTicklen) == 208);
+static_assert(offsetof(LibreSsl3SslSession, tlsextTickLifetimeHint) == 216);

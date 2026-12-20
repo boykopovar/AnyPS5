@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <initializer_list>
 #include <iterator>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <span>
@@ -750,7 +751,9 @@ struct DescriptorBinding {
     ElementFlags bufferRead;
     std::vector<std::uint32_t> bufferExtent;
     std::vector<std::uint32_t> bufferReadBound;
+    std::vector<std::uint32_t> bufferReadExtent;
     std::vector<ImageOverwrite> imageOverwrites;
+    std::vector<std::uint32_t> imageMips;
 };
 
 struct ImageTableEntryPoison {
@@ -975,6 +978,26 @@ struct CompiledShaderArtifact {
     std::uint64_t variantId = 0;
 };
 
+struct ImageTableRecordLayout {
+    std::uint64_t start = 0;
+    std::uint32_t stride = 0;
+    std::uint32_t bytes = 0;
+
+    bool operator==(const ImageTableRecordLayout& other) const = default;
+
+    [[nodiscard]] std::pair<std::uint64_t, std::uint64_t> KeysOverlapping(std::uint64_t address, std::uint64_t length, std::uint64_t keys) const {
+        constexpr auto top = std::numeric_limits<std::uint64_t>::max();
+        if (length == 0u || bytes == 0u || stride == 0u || keys == 0u) return {0u, 0u};
+        const auto last = address + std::min<std::uint64_t>(length - 1u, top - address);
+        if (last < start) return {0u, 0u};
+        const auto firstLast = start + std::min<std::uint64_t>(bytes - 1u, top - start);
+        const auto lastKey = (last - start) / stride;
+        const auto past = lastKey >= keys ? keys : lastKey + 1u;
+        const auto missed = address <= firstLast ? 0u : (address - firstLast - 1u) / stride + 1u;
+        return {std::min(missed, past), past};
+    }
+};
+
 struct ShaderInvocation {
     std::vector<PipelineSpecializationConstant> specialization;
     std::uint64_t specializationId = 0;
@@ -987,6 +1010,7 @@ struct ShaderInvocation {
     std::vector<ImageTableEntryPoison> imageTablePoison;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> imageTableRanges;
     std::vector<std::vector<std::pair<std::uint64_t, std::uint64_t>>> imageTableReadRanges;
+    std::vector<ImageTableRecordLayout> imageTableRecords;
     std::uint64_t imageTableShader = 0;
     std::uint32_t imageTableFaults = 0;
     std::vector<BindlessImageAbi::TableRegistration> bindlessTables;
@@ -1073,6 +1097,7 @@ struct ResourceCapture;
 [[nodiscard]] std::shared_ptr<const RecompileResult> Recompile(const RecompileRequest& request, const ResourceCapture& capture, bool* memoHit = nullptr);
 void SetResultMemoBudget(std::uint64_t bytes);
 [[nodiscard]] std::uint64_t ResultMemoBytes();
+[[nodiscard]] std::uint64_t ResultMemoTableBytes();
 [[nodiscard]] std::uint64_t ResultMemoBudget();
 void SetResultMemoGrowth(bool enabled);
 void SetResultMemoGrowthCap(std::uint64_t bytes);
@@ -1090,6 +1115,15 @@ struct ResourcePlanInterval {
     std::uint64_t evictions = 0;
 };
 [[nodiscard]] ResourcePlanInterval TakeResourcePlanInterval();
+struct SpecializedWordsCounters {
+    std::uint64_t rebuilt = 0;
+    std::uint64_t reloaded = 0;
+    std::uint64_t reloadedBytes = 0;
+    std::uint64_t reloadedPending = 0;
+    std::uint64_t diskMisses = 0;
+    std::uint64_t mismatches = 0;
+};
+[[nodiscard]] SpecializedWordsCounters SpecializedWordsTotals();
 void SetResourcePlanReportHook(std::function<void()> hook);
 
 // Debug aid (see DebugProbe in Translation/TranslationContext.hpp): the APS5_PROBE register probe is
