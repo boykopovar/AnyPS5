@@ -194,12 +194,6 @@ XmlNodeId MakeWritableNode(const Generation* generation, const DomNode* node) {
     return id;
 }
 
-void SetInvalid(XmlNodeId* result) {
-    result->first = nullptr;
-    result->second = nullptr;
-    result->flag = 0;
-}
-
 static_assert(std::is_trivially_copyable_v<XmlNodeId>);
 
 void SetString(XmlString* result, const char* text, const char* function) {

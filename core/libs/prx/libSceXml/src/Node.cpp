@@ -92,9 +92,7 @@ bool NodeHasAttributes(const XmlNode* self) {
 XmlNodeId* NodeRelative(XmlNodeId* result, const XmlNode* self, NodeQuery query, const char* function) {
     if (self == nullptr || result == nullptr) throw std::invalid_argument("sce::Xml::Dom::Node: null object");
     if (self->document == nullptr) {
-        result->first = nullptr;
-        result->second = nullptr;
-        result->flag = 0;
+        WriteInvalidNodeId(result, function);
         return result;
     }
     Generation* generation = static_cast<Generation*>(self->document);

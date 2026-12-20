@@ -256,6 +256,22 @@ void TestUnwritableStringResults() {
     Require(writable->size == 0, "Node::getNodeValue fills a writable result for an unavailable node");
     rejected([&] { _ZNK3sce3Xml3Dom4Node12getNodeValueEv(unwritable, &unavailable); });
 
+    auto* const unwritableId = reinterpret_cast<XmlNodeId*>(page.data + page.size);
+    const auto rejectedNode = [&](auto&& call) {
+        bool threw = false;
+        try {
+            call();
+        } catch (const std::logic_error&) {
+            threw = true;
+        }
+        Require(threw, "a NodeId result that cannot be written throws instead of faulting");
+    };
+    rejectedNode([&] { _ZNK3sce3Xml3Dom4Node13getFirstChildEv(unwritableId, &unavailable); });
+    rejectedNode([&] { _ZNK3sce3Xml3Dom4Node12getLastChildEv(unwritableId, &unavailable); });
+    rejectedNode([&] { _ZNK3sce3Xml3Dom4Node13getParentNodeEv(unwritableId, &unavailable); });
+    rejectedNode([&] { _ZNK3sce3Xml3Dom4Node14getNextSiblingEv(unwritableId, &unavailable); });
+    rejectedNode([&] { _ZNK3sce3Xml3Dom4Node13getFirstChildEv(unwritableId, &root); });
+
     _ZN3sce3Xml3Dom4NodeD1Ev(&unavailable);
     _ZN3sce3Xml3Dom4NodeD1Ev(&attribute);
     _ZN3sce3Xml3Dom4NodeD1Ev(&textNode);
