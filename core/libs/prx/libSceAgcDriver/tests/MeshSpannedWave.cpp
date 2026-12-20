@@ -150,7 +150,10 @@ ModuleStats InspectModule(std::span<const std::uint32_t> words) {
                 }
             }
         } else if (op == spv::OpControlBarrier && wc >= 4u) {
-            if (const auto scope = u32Constants.find(inst[1]); scope != u32Constants.end() && scope->second == spv::ScopeWorkgroup) {
+            const auto execScope = u32Constants.find(inst[1]);
+            const auto memScope = u32Constants.find(inst[2]);
+            const auto semantics = u32Constants.find(inst[3]);
+            if (execScope != u32Constants.end() && execScope->second == spv::ScopeWorkgroup && memScope != u32Constants.end() && memScope->second == spv::ScopeWorkgroup && semantics != u32Constants.end() && (semantics->second & spv::MemorySemanticsWorkgroupMemoryMask) != 0u && (semantics->second & spv::MemorySemanticsAcquireReleaseMask) != 0u) {
                 ++stats.workgroupBarriers;
                 if (inFunction) {
                     barrieredRoots.insert(storedRoots.begin(), storedRoots.end());
