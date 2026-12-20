@@ -12,12 +12,14 @@
 #include <filesystem>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <span>
+#include <utility>
 #include <vector>
 
 namespace AgcDriver::Graphics {
 
-inline constexpr std::uint32_t PipelineJournalFileFormat = 22u;
+inline constexpr std::uint32_t PipelineJournalFileFormat = 23u;
 
 // What a graphics pipeline is built from besides the device: the stage results (named by their
 // run-stable identity), the vertex input layout, the descriptor set layout keys and the state
@@ -84,6 +86,13 @@ void RecordGraphicsPipeline(const GraphicsPipelineRecipe& recipe, std::span<cons
 void RecordComputePipeline(const ShaderRecompiler::RecompileResult& shader, bool pushConstants);
 [[nodiscard]] bool RunOnPipelineJournalWriter(std::function<void()> work, std::size_t bytes);
 void FlushPipelineJournal();
+struct JournalComputeRecipes {
+    std::uint64_t sourceVersion = 0;
+    std::vector<std::pair<ShaderRecompiler::PipelineIdentity, bool>> keys;
+};
+
+[[nodiscard]] std::optional<JournalComputeRecipes> ReadJournalComputeRecipes(const std::filesystem::path& path);
+
 struct JournalComputePipeline {
     ShaderRecompiler::PipelineIdentity identity;
     bool pushConstants = false;

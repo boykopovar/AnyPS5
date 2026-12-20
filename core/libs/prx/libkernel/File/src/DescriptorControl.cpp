@@ -269,6 +269,7 @@ std::int64_t LockOffset(int fd, Kind kind) {
 
 std::int64_t LockFileSize(int fd, Kind kind) {
     if (kind == Kind::Directory) Unsupported("fcntl", "a record lock from the end", kind, fd);
+    if (kind == Kind::RandomDevice || File::IsNullDevice(fd)) return 0;
     const auto size = ::_filelengthi64(fd);
     if (size < 0) throw std::runtime_error("fcntl: cannot read the size of descriptor " + std::to_string(fd) + ", errno=" + std::to_string(errno));
     return size;
@@ -448,7 +449,10 @@ int RecordLock(int fd, int command, std::intptr_t argument) {
     if (File::IsVirtualDirectoryDescriptor(fd)) return Fail(GuestEinval);
     const auto kind = Classify(fd, "fcntl");
     if (!kind || *kind == Kind::Pipe || *kind == Kind::Socket) return Fail(GuestEbadf);
-    if (*kind != Kind::File && *kind != Kind::Directory) Unsupported("fcntl", "a record lock", *kind, fd);
+    const bool device = *kind == Kind::RandomDevice || File::IsNullDevice(fd);
+    if (*kind != Kind::File && *kind != Kind::Directory && !device) Unsupported("fcntl", "a record lock", *kind, fd);
+    if (*kind == Kind::RandomDevice && lock.whence == FromCurrent && (current != GetLock || lock.type == ReadLock || lock.type == WriteLock || lock.type == Unlock))
+        Unsupported("fcntl", "a record lock from the current offset", *kind, fd);
 #ifdef _WIN32
     return ProcessRecordLock(fd, *kind, current, lock, pointer, size);
 #else
@@ -722,7 +726,7 @@ void ShareDescriptor(int from, int to) {
     File::ShareArchivedFile(from, to);
     std::lock_guard lock(g_mutex);
     auto& source = Materialize(from);
-    if (source.pipe && !source.owner) source.owner = std::make_shared<int>(0);
+    if (!source.owner) source.owner = std::make_shared<int>(0);
     auto copy = source;
     copy.closeOnExec = false;
     g_entries[to] = std::move(copy);
