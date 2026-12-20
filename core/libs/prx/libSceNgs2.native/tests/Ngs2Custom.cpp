@@ -721,6 +721,12 @@ static void TestCustomRackChecks() {
     sampler.max_channel_works = 1;
     sampler.max_waveform_blocks = 1;
     Require(sceNgs2RackCreate(system, SCE_NGS2_RACK_ID_CUSTOM_SAMPLER, &sampler.custom_rack_option.rack_option, &info, &rack) == SCE_NGS2_ERROR_INVALID_NUM_BUFFERS);
+    sampler.custom_rack_option.num_buffers = SCE_NGS2_CUSTOM_MAX_BUFFERS + 1;
+    Require(sceNgs2RackCreate(system, SCE_NGS2_RACK_ID_CUSTOM_SAMPLER, &sampler.custom_rack_option.rack_option, &info, &rack) == SCE_NGS2_ERROR_INVALID_NUM_BUFFERS);
+    sampler.custom_rack_option.num_buffers = 2;
+    sampler.custom_rack_option.module[0].dest_buffer_id = 2;
+    Require(sceNgs2RackCreate(system, SCE_NGS2_RACK_ID_CUSTOM_SAMPLER, &sampler.custom_rack_option.rack_option, &info, &rack) == SCE_NGS2_ERROR_INVALID_BUFFER_INDEX);
+    sampler.custom_rack_option.module[0].dest_buffer_id = 0;
     sampler.custom_rack_option.num_buffers = 1;
     sampler.custom_rack_option.module[0].extra_buffer_id = 1;
     Require(sceNgs2RackCreate(system, SCE_NGS2_RACK_ID_CUSTOM_SAMPLER, &sampler.custom_rack_option.rack_option, &info, &rack) == SCE_NGS2_ERROR_INVALID_BUFFER_INDEX);
@@ -1196,7 +1202,7 @@ static void TestCustomConvolution(std::uint32_t grain, bool routed = false) {
 #endif
 }
 
-static void TestCustomSamplerGain() {
+static void TestCustomSamplerGain(std::uint32_t bufferCount) {
     const auto system = CreateSystem();
     const auto master = Mastering(system, 2);
 
@@ -1207,9 +1213,11 @@ static void TestCustomSamplerGain() {
     common.max_voices = 1;
     common.max_matrices = 1;
     common.max_ports = 1;
-    option.custom_rack_option.num_buffers = 1;
+    option.custom_rack_option.num_buffers = bufferCount;
     option.custom_rack_option.num_modules = 1;
     option.custom_rack_option.module[0].module_id = SCE_NGS2_CUSTOM_MODULE_ID_GAIN;
+    option.custom_rack_option.module[0].dest_buffer_id = bufferCount - 1;
+    option.custom_rack_option.port[0].source_buffer_id = bufferCount - 1;
     option.max_channel_works = 1;
     option.max_waveform_blocks = 1;
 
@@ -1475,15 +1483,21 @@ static void TestCustomModuleQuery() {
 }
 #endif
 
-static uintptr_t CustomSamplerVoice(uintptr_t system, Ngs2CustomSamplerRackOption option) {
-    option.custom_rack_option.rack_option.size = sizeof(option);
-    option.custom_rack_option.rack_option.max_grain_samples = 512;
-    option.custom_rack_option.rack_option.max_voices = 2;
-    option.custom_rack_option.rack_option.max_matrices = 1;
-    option.custom_rack_option.rack_option.max_ports = 1;
-    option.custom_rack_option.num_buffers = 1;
+static Ngs2CustomSamplerRackOption CustomSamplerOption(std::uint32_t bufferCount, std::uint32_t ports) {
+    Ngs2CustomSamplerRackOption option{};
+    auto& custom = option.custom_rack_option;
+    custom.rack_option.size = sizeof(option);
+    custom.rack_option.max_grain_samples = 512;
+    custom.rack_option.max_voices = 2;
+    custom.rack_option.max_matrices = 1;
+    custom.rack_option.max_ports = ports;
+    custom.num_buffers = bufferCount;
     option.max_channel_works = 1;
     option.max_waveform_blocks = 1;
+    return option;
+}
+
+static uintptr_t CustomSamplerVoice(uintptr_t system, const Ngs2CustomSamplerRackOption& option) {
     Ngs2ContextBufferInfo query{};
     Require(sceNgs2RackQueryBufferSize(SCE_NGS2_RACK_ID_CUSTOM_SAMPLER, &option.custom_rack_option.rack_option, &query) == SCE_NGS2_OK);
     const auto info = Buffer(query);
@@ -1492,10 +1506,90 @@ static uintptr_t CustomSamplerVoice(uintptr_t system, Ngs2CustomSamplerRackOptio
     return Voice(rack);
 }
 
+static std::vector<float> SamplerBufferOutput(std::uint32_t bufferCount, std::uint32_t output, bool filtered) {
+    const auto system = CreateSystem();
+    const auto master = Mastering(system, 2);
+    auto option = CustomSamplerOption(bufferCount, 2);
+    auto& custom = option.custom_rack_option;
+    const auto source = bufferCount > 1 ? 1u : 0u;
+    if (bufferCount > 1) custom.module[custom.num_modules++] = {nullptr, SCE_NGS2_CUSTOM_MODULE_ID_USER_FX, 0, 0, source};
+    const auto dest = bufferCount == 4 ? 2u : bufferCount - 1;
+    const auto filterIndex = custom.num_modules;
+    custom.module[custom.num_modules++] = {nullptr, SCE_NGS2_CUSTOM_MODULE_ID_FILTER, source, 0, dest};
+    if (bufferCount == 4) custom.module[custom.num_modules++] = {nullptr, SCE_NGS2_CUSTOM_MODULE_ID_USER_FX, 2, 1, 3};
+    custom.port[1].source_buffer_id = output;
+    const auto voice = CustomSamplerVoice(system, option);
+    Control(voice, SCE_NGS2_CUSTOM_SAMPLER_VOICE_PARAM_SETUP,
+            Ngs2SamplerVoiceSetupParam{{}, {SCE_NGS2_WAVEFORM_TYPE_PCM_I16L, 2, 48000, 0, 0, 0}});
+    std::vector<std::int16_t> pcm(Grain * 2 * 4);
+    pcm[2 * (Grain - 5)] = 16384;
+    pcm[2 * (Grain - 5) + 1] = -8192;
+    const Ngs2WaveformBlock block{0, pcm.size() * sizeof(std::int16_t), 0, 0, static_cast<std::uint32_t>(pcm.size() / 2), 0, 0};
+    Control(voice, SCE_NGS2_CUSTOM_SAMPLER_VOICE_PARAM_ADD_WAVEFORM_BLOCKS,
+            Ngs2SamplerVoiceWaveformBlocksParam{{}, pcm.data(), 0, 1, &block});
+    if (filtered) {
+        Ngs2CustomVoiceFilterParam filter{};
+        filter.type = 1;
+        filter.channel_mask = 2;
+        filter.param.fcq.frequency = 1000.0f;
+        filter.param.fcq.q = 0.707f;
+        Control(voice, SCE_NGS2_CUSTOM_VOICE_PARAM_FILTER | filterIndex, filter);
+    }
+    Control(voice, SCE_NGS2_VOICE_PARAM_PATCH, Ngs2VoicePatchParam{{}, 1, 0, master});
+    Event(voice, SCE_NGS2_VOICE_EVENT_PLAY);
+    auto out = Render(system);
+    const auto next = Render(system);
+    out.insert(out.end(), next.begin(), next.end());
+    Require(sceNgs2SystemDestroy(system, nullptr) == SCE_NGS2_OK);
+    return out;
+}
+
+static void TestCustomSamplerBuffers() {
+#ifdef APS5_NGS2_PS4_LIBRARY
+    Require(CreateSamplerThrows<std::runtime_error>(CustomSamplerOption(2, 1)));
+#else
+    const auto dry = SamplerBufferOutput(1, 0, false);
+    const auto wet = SamplerBufferOutput(1, 0, true);
+    Require(dry[2 * (Grain - 2)] == 0.5f && wet[2 * Grain] != 0.0f);
+    Require(wet[2 * (Grain - 2) + 1] == -0.25f);
+    for (const auto count : {2u, 3u, 4u}) {
+        Require(SamplerBufferOutput(count, count - 1, true) == wet);
+        Require(SamplerBufferOutput(count, count - 1, false) == dry);
+        Require(SamplerBufferOutput(count, 0, true) == dry);
+    }
+#endif
+}
+
+static void TestSamplerBufferGuards() {
+    auto option = CustomSamplerOption(2, 1);
+    auto& custom = option.custom_rack_option;
+    custom.num_modules = 1;
+    custom.module[0].module_id = SCE_NGS2_CUSTOM_MODULE_ID_PITCH_SHIFT;
+    Require(CreateSamplerThrows<std::runtime_error>(option));
+    custom.module[0] = {nullptr, SCE_NGS2_CUSTOM_MODULE_ID_USER_FX, 0, 0, 1};
+    custom.port[0].source_buffer_id = 1;
+    const auto system = CreateSystem();
+    const auto master = Mastering(system, 2);
+    const auto voice = CustomSamplerVoice(system, option);
+    Control(voice, SCE_NGS2_CUSTOM_SAMPLER_VOICE_PARAM_SETUP,
+            Ngs2SamplerVoiceSetupParam{{}, {SCE_NGS2_WAVEFORM_TYPE_PCM_I16L, 2, 48000, 0, 0, 0}});
+    Patch(voice, master);
+    Event(voice, SCE_NGS2_VOICE_EVENT_PLAY);
+    Event(voice, SCE_NGS2_VOICE_EVENT_PAUSE);
+    bool refused = false;
+    try {
+        Render(system);
+    } catch (const std::runtime_error& error) {
+        refused = std::string(error.what()).find("multi-buffer custom sampler transitions") != std::string::npos;
+    }
+    Require(refused);
+    Require(sceNgs2SystemDestroy(system, nullptr) == SCE_NGS2_OK);
+}
+
 static void TestCustomFilterCodes() {
     const auto system = CreateSystem();
     const auto master = Mastering(system, 1);
-    Ngs2CustomSamplerRackOption option{};
+    auto option = CustomSamplerOption(1, 1);
     option.custom_rack_option.num_modules = 1;
     option.custom_rack_option.module[0].module_id = SCE_NGS2_CUSTOM_MODULE_ID_FILTER;
     const auto voice = CustomSamplerVoice(system, option);
@@ -2113,7 +2207,12 @@ int main() {
 #endif
     for (const auto moduleIndex : {0u, 1u, 23u}) TestCustomLegacyUserFx(moduleIndex);
     for (const auto moduleIndex : {0u, 1u}) TestCustomSamplerLegacyUserFx(moduleIndex);
-    TestCustomSamplerGain();
+    TestCustomSamplerGain(1);
+#ifndef APS5_NGS2_PS4_LIBRARY
+    TestCustomSamplerGain(2);
+    TestSamplerBufferGuards();
+#endif
+    TestCustomSamplerBuffers();
     TestCustomGain();
     TestCustomUserFxBuffers();
 #ifndef APS5_NGS2_PS4_LIBRARY

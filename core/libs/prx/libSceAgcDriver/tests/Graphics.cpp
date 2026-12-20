@@ -6661,6 +6661,41 @@ void SingleSampleDitherStateProbe() {
     }
 }
 
+void AlphaToCoverageTargetTests(AgcDriver::QueueState queue) {
+    using ShaderRecompiler::ColorExportPacking;
+    struct Target {
+        std::uint32_t format;
+        std::uint32_t number;
+        std::uint32_t swap;
+        std::uint8_t mapping;
+        ColorExportPacking packing;
+    };
+    const std::uint32_t info = queue.context.at(0x31c) & ~0x1f7cu;
+    const auto select = [&](std::uint32_t format, std::uint32_t number, std::uint32_t swap) { queue.context[0x31c] = info | (format << 2u) | (number << 8u) | (swap << 11u); };
+    constexpr std::array<Target, 8> targets{{
+        {10, 0, 2, 0x1b, ColorExportPacking::None}, {10, 0, 3, 0x93, ColorExportPacking::None}, {16, 0, 0, 0xc6, ColorExportPacking::None}, {5, 7, 1, 0xec, ColorExportPacking::None},
+        {2, 7, 3, 0xe7, ColorExportPacking::None}, {7, 7, 0, 0xe4, ColorExportPacking::Float11_11_10}, {7, 7, 2, 0xc6, ColorExportPacking::Float11_11_10}, {19, 0, 2, 0x1b, ColorExportPacking::Unorm4_4_4_4},
+    }};
+    for (const auto& target : targets) {
+        select(target.format, target.number, target.swap);
+        const auto state = AgcDriver::Graphics::DecodeState(queue);
+        Require(state.alphaToCoverage && state.color.componentMapping == target.mapping && state.color.packing == target.packing, "alpha-to-coverage lost the component order or packing of color format " + std::to_string(target.format) + " component swap " + std::to_string(target.swap));
+        Require(AgcDriver::Graphics::DrawRejection(queue, false).empty(), "the precheck rejected alpha-to-coverage into a component-swapped or packed target");
+    }
+    const std::uint32_t targetMask = queue.context.at(0x8e);
+    queue.context[0x8e] = 1;
+    expectFailure([&] { AgcDriver::Graphics::DecodeState(queue); }, "alpha-to-coverage with blending into or a partial write of a packed MRT0 target");
+    queue.context[0x8e] = targetMask;
+    for (const auto format : {1u, 2u, 3u, 4u, 5u, 9u, 10u, 11u, 12u, 14u}) {
+        select(format, 4, 0);
+        expectFailure([&] { AgcDriver::Graphics::DecodeState(queue); }, "alpha-to-coverage into an unsigned integer MRT0 target");
+    }
+    for (const auto swap : {0u, 1u, 2u, 3u}) {
+        select(4, 5, swap);
+        expectFailure([&] { AgcDriver::Graphics::DecodeState(queue); }, "alpha-to-coverage into a signed integer MRT0 target");
+    }
+}
+
 void AlphaToCoverageTests() {
     UnditheredAlphaToCoverageTests();
     TwoSampleDitheredAlphaToCoverageTests();
@@ -6731,7 +6766,7 @@ void AlphaToCoverageTests() {
         queue.context[0x1c5] = (exportFormat & ~0xfu) | format;
         expectFailure([&] { AgcDriver::Graphics::DecodeState(queue); }, "floating-point alpha");
     }
-    const auto targetMask = queue.context.at(0x8e);
+    const std::uint32_t targetMask = queue.context.at(0x8e);
     queue.context[0x8e] = 0;
     queue.context[0x1c5] = (exportFormat & ~0xfu) | 3u;
     const auto depthOnly = AgcDriver::Graphics::DecodeState(queue);
@@ -6741,6 +6776,7 @@ void AlphaToCoverageTests() {
     expectFailure([&] { AgcDriver::Graphics::DecodeState(queue); }, "floating-point alpha");
     queue.context[0x8e] = targetMask;
     queue.context[0x1c5] = exportFormat;
+    AlphaToCoverageTargetTests(queue);
 }
 
 void InitialContextTests() {
@@ -14001,6 +14037,51 @@ void unorm4_4_4_4TargetTests() {
     const auto packings = AgcDriver::Graphics::ExportPackings(state);
     Require(packings[0] == ColorExportPacking::Unorm4_4_4_4 && std::all_of(packings.begin() + 1, packings.end(), [](ColorExportPacking packing) { return packing == ColorExportPacking::None; }), "export 0 did not carry the 4_4_4_4 unorm packing");
     Require(state.color.partialWriteMask == 0u && state.blends[0].colorWriteMask == 0xfu && AgcDriver::Graphics::ExportTargetMerges(state).empty(), "a full write of a 4_4_4_4 unorm target merged into the target");
+
+    {
+        auto blending = queue;
+        blending.context[0x31c] = (blending.context.at(0x31c) & ~((3u << 11u) | 0x10000u)) | (1u << 11u);
+        blending.context[0x8e] = 0xfu;
+        blending.context[0x1e0] = 0x61010001u;
+        expectFailure([&] { AgcDriver::Graphics::DecodeState(blending); }, "blending into a 4_4_4_4 unorm color target is unsupported");
+
+        blending.context[0x8e] = 7u;
+        const auto rgbOnly = AgcDriver::Graphics::DecodeState(blending);
+        Require(!rgbOnly.blend.blendEnable && rgbOnly.color.partialWriteMask == 0x0fffu, "a 4_4_4_4 write that excludes alpha must replace RGB and preserve the alpha nibble");
+
+        blending.context[0x8e] = 0xfu;
+        blending.context[0x1e0] = 0x60010001u;
+        Require(!AgcDriver::Graphics::DecodeState(blending).blend.blendEnable, "a 4_4_4_4 replacement equation must disable blending");
+
+        blending.context[0x31d] = 0x20000u;
+        blending.context[0x1e0] = 0x67060001u;
+        Require(!AgcDriver::Graphics::DecodeState(blending).blend.blendEnable, "a 4_4_4_4 replacement equation with an opaque destination must disable blending");
+    }
+
+    {
+        auto alphaOnly = queue;
+        alphaOnly.context[0x31c] &= ~((3u << 11u) | 0x10000u);
+        alphaOnly.context[0x8e] = 8u;
+        alphaOnly.context[0x1e0] = 0x60010504u;
+        const auto result = AgcDriver::Graphics::DecodeState(alphaOnly);
+        Require(!result.blend.blendEnable && result.color.partialWriteMask == 0xf000u, "an alpha-only 4_4_4_4 replacement must ignore the RGB blend equation");
+
+        alphaOnly.context[0x8e] = 0xfu;
+        expectFailure([&] { AgcDriver::Graphics::DecodeState(alphaOnly); }, "blending into a 4_4_4_4 unorm color target is unsupported");
+    }
+
+    {
+        auto replacement = queue;
+        replacement.context[0x1e0] = 0x40000001u;
+        for (const auto& [swap, mapping] : {std::pair{2u, 0x1bu}, std::pair{3u, 0x93u}}) {
+            replacement.context[0x31c] = (replacement.context.at(0x31c) & ~((3u << 11u) | 0x10000u)) | (swap << 11u);
+            const auto result = AgcDriver::Graphics::DecodeState(replacement);
+            Require(!result.blend.blendEnable && result.color.componentMapping == mapping, "a reversed 4_4_4_4 replacement must keep its component order and bypass blending");
+        }
+        replacement.context[0x1e0] = 0x61010001u;
+        expectFailure([&] { AgcDriver::Graphics::DecodeState(replacement); }, "blending into a color target with a reversed component order");
+    }
+
     auto changed = queue;
     for (const auto& [targetMask, wordMask] : {std::pair{1u, 0xf000u}, std::pair{7u, 0xfff0u}, std::pair{8u, 0x000fu}, std::pair{0xau, 0x0f0fu}}) {
         changed.context[0x8e] = targetMask;
@@ -14337,10 +14418,23 @@ void unorm4_4_4_4TargetTests() {
         unmergedCounting.context.pixel->targetMerges = {};
         static_cast<void>(ShaderRecompiler::Recompile(unmergedCounting));
     }
-    for (const auto& [number, swap] : {std::pair{1u, 2u}, std::pair{4u, 2u}, std::pair{0u, 0u}, std::pair{0u, 1u}, std::pair{0u, 3u}}) {
+    for (const auto& [swap, redMask] : {std::pair{0u, 0x000fu}, std::pair{1u, 0x0f00u}, std::pair{2u, 0xf000u}, std::pair{3u, 0x00f0u}}) {
         changed = queue;
-        changed.context[0x31c] = (changed.context[0x31c] & ~((7u << 8u) | (3u << 11u))) | (number << 8u) | (swap << 11u);
-        expectFailure([&] { AgcDriver::Graphics::DecodeState(changed); }, "unsupported color format 19 number type " + std::to_string(number) + " component swap " + std::to_string(swap));
+        changed.context[0x31c] = (changed.context[0x31c] & ~(3u << 11u)) | (swap << 11u);
+        changed.context[0x8e] = 1u;
+        const auto partial = AgcDriver::Graphics::DecodeState(changed);
+        Require(partial.color.partialWriteMask == redMask, "a red-only 4_4_4_4 write selected the wrong nibble for component swap " + std::to_string(swap));
+
+        changed.context[0x202] = 0x10u;
+        expectFailure([&] { AgcDriver::Graphics::DecodeState(changed); }, "a partial write of a 4_4_4_4 unorm color target under a color logic operation");
+        changed.context[0x8e] = 0xfu;
+        const auto fullClear = AgcDriver::Graphics::DecodeState(changed);
+        Require(fullClear.color.partialWriteMask == 0u && AgcDriver::Graphics::LogicOpFromRop(fullClear.colorRop) == VK_LOGIC_OP_CLEAR, "a full 4_4_4_4 write with the CLEAR logic operation left the attachment path");
+    }
+    for (const auto number : {1u, 4u}) {
+        changed = queue;
+        changed.context[0x31c] |= number << 8u;
+        expectFailure([&] { AgcDriver::Graphics::DecodeState(changed); }, "unsupported color format 19 number type " + std::to_string(number) + " component swap 2");
     }
     changed = queue;
     changed.context[0x31c] |= 0x10000000u;

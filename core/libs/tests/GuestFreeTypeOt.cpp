@@ -14,6 +14,7 @@
 #include FT_GLYPH_H
 #include <freetype/ftgxval.h>
 #include <freetype/ftotval.h>
+#include FT_DRIVER_H
 #include FT_MODULE_H
 #include FT_RENDER_H
 #include FT_TRUETYPE_TABLES_H
@@ -123,9 +124,11 @@ void ValidatorRun(decltype(&ft_validator_run_nid_postfix) run) {
 
 struct ForwardedExports {
     decltype(&FT_Init_FreeType_nid_postfix) init;
+    decltype(&FT_Add_Default_Modules_nid_postfix) addDefaultModules;
     decltype(&FT_Done_FreeType_nid_postfix) finish;
     decltype(&FT_Library_Version_nid_postfix) version;
     decltype(&FT_New_Memory_Face_nid_postfix) newMemoryFace;
+    decltype(&FT_New_Face_nid_postfix) newFace;
     decltype(&FT_Done_Face_nid_postfix) doneFace;
     decltype(&FT_Set_Pixel_Sizes_nid_postfix) pixelSizes;
     decltype(&FT_Request_Size_nid_postfix) requestSize;
@@ -373,7 +376,7 @@ void Libraries() {
     std::uint32_t initial = 0;
     FT_UInt nativeInitial = 0;
     Require(forwarded.propertyGet(library, "truetype", "interpreter-version", &initial) == 0, "get interpreter version");
-    Require(FT_Property_Get(native, "truetype", "interpreter-version", &nativeInitial) == 0 && initial == nativeInitial, "interpreter version matches");
+    Require(initial == TT_INTERPRETER_VERSION_35, "a new library uses the classic TrueType interpreter");
     for (const std::uint32_t requested : {35u, 36u, initial}) {
         const FT_UInt nativeRequested = requested;
         std::uint32_t version = 0;
@@ -407,6 +410,63 @@ void Libraries() {
     Require(forwarded.removeModule(library, module) == FT_Remove_Module(native, nativeModule), "remove truetype module");
     Require(forwarded.getModule(library, "truetype") == nullptr && FT_Get_Module(native, "truetype") == nullptr, "truetype module removed");
     Require(forwarded.finish(library) == 0 && FT_Done_FreeType(native) == 0, "release libraries");
+}
+
+std::vector<unsigned char> InstructedGlyphFont() {
+    const std::vector<unsigned char> instructions{0x01, 0xB0, 0x02, 0x2F};
+    std::vector<unsigned char> glyf = FontFixture::Words({1, 0, 0, 550, 700, 3, static_cast<int>(instructions.size())});
+    glyf.insert(glyf.end(), instructions.begin(), instructions.end());
+    glyf.insert(glyf.end(), {1, 1, 1, 1});
+    const std::vector<unsigned char> coordinates = FontFixture::Words({0, 0, 550, 0, 0, 700, 0, -700});
+    glyf.insert(glyf.end(), coordinates.begin(), coordinates.end());
+    return FontFixture::BuildFont(2, {{"fpgm", {0xB0, 0x00, 0x21}},
+                                      {"glyf", glyf},
+                                      {"loca", FontFixture::Words({0, 0, static_cast<int>(glyf.size() / 2)})},
+                                      {"maxp", FontFixture::Words({1, 0, 2, 4, 1, 0, 0, 2, 0, 0, 0, 0, 8, static_cast<int>(instructions.size()), 0, 0})}});
+}
+
+void InstructedGlyph(FreeType::GuestLibrary* library, FT_Library classic, const std::vector<unsigned char>& bytes) {
+    FreeType::GuestFaceRec* face = nullptr;
+    FT_Face oracle = nullptr;
+    Require(forwarded.newMemoryFace(library, bytes.data(), static_cast<std::int64_t>(bytes.size()), 0, &face) == 0 && face && face->glyph,
+            "open instructed face");
+    Require(FT_New_Memory_Face(classic, bytes.data(), static_cast<FT_Long>(bytes.size()), 0, &oracle) == 0, "open instructed oracle face");
+    Require(forwarded.pixelSizes(face, 0, 18) == 0 && FT_Set_Pixel_Sizes(oracle, 0, 18) == 0, "instructed pixel sizes");
+    const std::array<std::int64_t, 8> rounded{0, 0, 0, 806, 640, 806, 634, 0};
+    for (const std::int32_t flags : {FT_LOAD_DEFAULT, FT_LOAD_TARGET_LCD}) {
+        Require(forwarded.load(face, 1, flags) == 0 && FT_Load_Glyph(oracle, 1, flags) == 0, "load instructed glyph");
+        const GuestOutline& outline = face->glyph->outline;
+        Require(outline.n_points == 4, "instructed glyph points");
+        for (unsigned index = 0; index < 4; ++index) {
+            Require(outline.points[index].x == rounded[index * 2] && outline.points[index].y == rounded[index * 2 + 1],
+                    "MDAP rounds the x coordinate as the FreeType 2.4.11 interpreter does");
+        }
+        const FreeType::GuestGlyphMetrics& metrics = face->glyph->metrics;
+        const FT_Glyph_Metrics& expected = oracle->glyph->metrics;
+        Require(metrics.width == expected.width && metrics.height == expected.height && metrics.horiBearingX == expected.horiBearingX &&
+                metrics.horiBearingY == expected.horiBearingY && metrics.horiAdvance == expected.horiAdvance &&
+                face->glyph->advance.x == oracle->glyph->advance.x, "instructed glyph metrics");
+    }
+    Require(forwarded.doneFace(face) == 0 && FT_Done_Face(oracle) == 0, "release instructed faces");
+}
+
+void ClassicInterpreter() {
+    const std::vector<unsigned char> bytes = InstructedGlyphFont();
+    FreeType::GuestLibrary* library = nullptr;
+    FT_Library classic = nullptr;
+    Require(forwarded.init(&library) == 0 && library && FT_Init_FreeType(&classic) == 0, "initialize interpreter libraries");
+    const FT_UInt version = TT_INTERPRETER_VERSION_35;
+    Require(FT_Property_Set(classic, "truetype", "interpreter-version", &version) == 0, "select the classic oracle interpreter");
+    InstructedGlyph(library, classic, bytes);
+    void* truetype = forwarded.getModule(library, "truetype");
+    Require(truetype && forwarded.removeModule(library, truetype) == 0 && !forwarded.getModule(library, "truetype"), "remove the truetype driver");
+    forwarded.addDefaultModules(library);
+    forwarded.addDefaultModules(nullptr);
+    std::uint32_t restored = 0;
+    Require(forwarded.propertyGet(library, "truetype", "interpreter-version", &restored) == 0 && restored == TT_INTERPRETER_VERSION_35,
+            "default modules use the classic TrueType interpreter");
+    InstructedGlyph(library, classic, bytes);
+    Require(forwarded.finish(library) == 0 && FT_Done_FreeType(classic) == 0, "release interpreter libraries");
 }
 
 void Glyphs() {
@@ -629,6 +689,69 @@ void OpenTypeValidation() {
     check(layout, 0);
     check(malformed, -1);
     Require(forwarded.finish(library) == 0 && FT_Done_FreeType(native) == 0, "release OpenType validation libraries");
+}
+
+const std::filesystem::path& GuestAppRoot() {
+    static const std::filesystem::path root = [] {
+        const auto path = std::filesystem::temp_directory_path() / ("anyps5-freetype-ot-app-" + std::to_string(std::random_device{}()));
+        Require(std::filesystem::create_directories(path / "app0"), "create the guest app0 directory");
+        return path;
+    }();
+    return root;
+}
+
+std::vector<unsigned char> TypographicMetricsFont() {
+    return FontFixture::BuildFont(1, {{"OS/2", FontFixture::Words({0, 500, 400, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                                                                   0xC0, 0x20, 0x7E, 900, -300, 100, 1100, 300})}});
+}
+
+void RequireHorizontalHeaderMetrics(FreeType::GuestFaceRec* face, const char* message) {
+    Require(face && face->ascender == 800 && face->descender == -200 && face->height == 1000 && face->max_advance_height == 1000, message);
+    Require(forwarded.pixelSizes(face, 0, 18) == 0 && face->size->metrics.ascender == 960 && face->size->metrics.descender == -256 &&
+                face->size->metrics.height == 1152,
+            "size metrics scale the hhea line metrics as FreeType 2.4.11 does");
+    Require(forwarded.doneFace(face) == 0, "release line metrics face");
+}
+
+void LineMetrics() {
+    const auto bytes = TypographicMetricsFont();
+    FT_Library native = nullptr;
+    FT_Face oracle = nullptr;
+    Require(FT_Init_FreeType(&native) == 0 && FT_New_Memory_Face(native, bytes.data(), static_cast<FT_Long>(bytes.size()), 0, &oracle) == 0,
+            "open line metrics oracle");
+    Require(oracle->ascender == 900 && oracle->descender == -300 && oracle->height == 1300, "the bundled FreeType reads the typographic line metrics");
+    Require(FT_Done_Face(oracle) == 0 && FT_Done_FreeType(native) == 0, "release line metrics oracle");
+
+    FreeType::GuestLibrary* library = nullptr;
+    Require(forwarded.init(&library) == 0 && library, "initialize line metrics library");
+    FreeType::GuestFaceRec* face = nullptr;
+    Require(forwarded.newMemoryFace(library, bytes.data(), static_cast<std::int64_t>(bytes.size()), 0, &face) == 0, "open line metrics memory face");
+    RequireHorizontalHeaderMetrics(face, "FT_New_Memory_Face keeps the hhea line metrics of a USE_TYPO_METRICS font as FreeType 2.4.11 does");
+
+    FreeType::GuestOpenArgs args{};
+    args.flags = FT_OPEN_MEMORY;
+    args.memory_base = bytes.data();
+    args.memory_size = static_cast<std::int64_t>(bytes.size());
+    face = nullptr;
+    Require(forwarded.open(library, &args, 0, &face) == 0, "open line metrics face through FT_Open_Face");
+    RequireHorizontalHeaderMetrics(face, "FT_Open_Face keeps the hhea line metrics of a USE_TYPO_METRICS font as FreeType 2.4.11 does");
+
+    const auto& root = GuestAppRoot();
+    const auto path = root / "app0" / "typo.ttf";
+    {
+        std::ofstream file(path, std::ios::binary);
+        file.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+        Require(static_cast<bool>(file), "write line metrics font");
+    }
+    const auto previous = std::filesystem::current_path();
+    std::filesystem::current_path(root);
+    face = nullptr;
+    const int error = forwarded.newFace(library, "/app0/typo.ttf", 0, &face);
+    std::filesystem::current_path(previous);
+    Require(std::filesystem::remove(path), "remove line metrics font");
+    Require(error == 0, "open line metrics face through FT_New_Face");
+    RequireHorizontalHeaderMetrics(face, "FT_New_Face keeps the hhea line metrics of a USE_TYPO_METRICS font as FreeType 2.4.11 does");
+    Require(forwarded.finish(library) == 0, "release line metrics library");
 }
 
 void Synthesis() {
@@ -1090,6 +1213,66 @@ void Outlines() {
     Require(ot.copy(nullptr, &copy) == FT_Err_Invalid_Outline, "copy null source");
 }
 
+struct LoadedBitmapExports {
+    decltype(&FT_Set_Pixel_Sizes_nid_postfix) pixelSizes;
+    decltype(&FT_Load_Glyph_nid_postfix) loadGlyph;
+    decltype(&FT_Load_Char_nid_postfix) loadChar;
+    decltype(&FT_Render_Glyph_nid_postfix) render;
+} loadedBitmaps;
+
+bool ClearedBitmap(const FreeType::GuestGlyphSlotRec& slot, std::uint16_t grays) {
+    const FreeType::GuestBitmap& bitmap = slot.bitmap;
+    return bitmap.rows == 0 && bitmap.width == 0 && bitmap.pitch == 0 && bitmap.buffer == nullptr && bitmap.pixel_mode == 0 &&
+           bitmap.num_grays == grays && slot.bitmap_left == 0 && slot.bitmap_top == 0;
+}
+
+bool SameBitmap(const FreeType::GuestGlyphSlotRec& slot, FT_GlyphSlot expected) {
+    const FreeType::GuestBitmap& bitmap = slot.bitmap;
+    const FT_Bitmap& oracle = expected->bitmap;
+    return bitmap.rows == oracle.rows && bitmap.width == oracle.width && bitmap.pitch == oracle.pitch && bitmap.num_grays == oracle.num_grays &&
+           bitmap.pixel_mode == oracle.pixel_mode && slot.bitmap_left == expected->bitmap_left && slot.bitmap_top == expected->bitmap_top &&
+           oracle.rows != 0 && bitmap.buffer && std::memcmp(bitmap.buffer, oracle.buffer, std::size_t{oracle.rows} * static_cast<std::size_t>(oracle.pitch)) == 0;
+}
+
+bool SameLoadedGlyph(const FreeType::GuestGlyphSlotRec& slot, FT_GlyphSlot expected) {
+    const auto& metrics = slot.metrics;
+    const FT_Glyph_Metrics& oracle = expected->metrics;
+    return metrics.width == oracle.width && metrics.height == oracle.height && metrics.horiBearingX == oracle.horiBearingX &&
+           metrics.horiBearingY == oracle.horiBearingY && metrics.horiAdvance == oracle.horiAdvance && slot.advance.x == expected->advance.x &&
+           slot.format == static_cast<std::uint32_t>(expected->format) && slot.outline.n_points == expected->outline.n_points;
+}
+
+void LoadedBitmaps() {
+    const std::vector<unsigned char> bytes = SquareGlyphFont('A', 700);
+    FreeType::GuestLibrary* library = nullptr;
+    FT_Library native = nullptr;
+    FreeType::GuestFaceRec* face = nullptr;
+    FT_Face oracle = nullptr;
+    Require(forwarded.init(&library) == 0 && FT_Init_FreeType(&native) == 0, "initialize loaded bitmap libraries");
+    Require(forwarded.newMemoryFace(library, bytes.data(), static_cast<std::int64_t>(bytes.size()), 0, &face) == 0 && face && face->glyph &&
+                FT_New_Memory_Face(native, bytes.data(), static_cast<FT_Long>(bytes.size()), 0, &oracle) == 0,
+            "open loaded bitmap faces");
+    Require(loadedBitmaps.pixelSizes(face, 0, 18) == 0 && FT_Set_Pixel_Sizes(oracle, 0, 18) == 0, "size loaded bitmap faces");
+    const FreeType::GuestGlyphSlotRec& slot = *face->glyph;
+
+    Require(loadedBitmaps.loadGlyph(face, 1, FT_LOAD_DEFAULT) == 0 && FT_Load_Glyph(oracle, 1, FT_LOAD_DEFAULT) == 0, "load an unrendered glyph");
+    Require(oracle->glyph->bitmap.width != 0 && oracle->glyph->bitmap.rows != 0, "bundled FreeType presets the bitmap of an unrendered glyph");
+    Require(SameLoadedGlyph(slot, oracle->glyph) && ClearedBitmap(slot, 0), "a fresh slot keeps a cleared bitmap and zero num_grays");
+
+    Require(loadedBitmaps.loadGlyph(face, 1, FT_LOAD_RENDER) == 0 && FT_Load_Glyph(oracle, 1, FT_LOAD_RENDER) == 0, "load a rendered glyph");
+    Require(SameLoadedGlyph(slot, oracle->glyph) && SameBitmap(slot, oracle->glyph), "FT_LOAD_RENDER renders the bitmap");
+
+    Require(loadedBitmaps.loadChar(face, 'A', FT_LOAD_TARGET_MONO) == 0 && FT_Load_Char(oracle, 'A', FT_LOAD_TARGET_MONO) == 0, "load an unrendered character");
+    Require(oracle->glyph->bitmap.pixel_mode == FT_PIXEL_MODE_MONO, "bundled FreeType presets a monochrome bitmap");
+    Require(SameLoadedGlyph(slot, oracle->glyph) && ClearedBitmap(slot, 256), "an unrendered load frees the bitmap and keeps num_grays");
+
+    Require(loadedBitmaps.render(face->glyph, FT_RENDER_MODE_MONO) == 0 && FT_Render_Glyph(oracle->glyph, FT_RENDER_MODE_MONO) == 0, "render the loaded character");
+    Require(SameBitmap(slot, oracle->glyph), "FT_Render_Glyph renders a slot with a cleared bitmap");
+
+    Require(forwarded.doneFace(face) == 0 && FT_Done_Face(oracle) == 0, "release loaded bitmap faces");
+    Require(forwarded.finish(library) == 0 && FT_Done_FreeType(native) == 0, "release loaded bitmap libraries");
+}
+
 void CharVariantIsDefault(decltype(&FT_Face_GetCharVariantIsDefault_nid_postfix) query) {
     auto cmap = FontFixture::Words({0, 2, 3, 1, 0, 20, 0, 5, 0, 52,
         4, 32, 0, 4, 4, 1, 0, 'A', 0xFFFF, 0, 'A', 0xFFFF, 1 - 'A', 1, 0, 0});
@@ -1350,6 +1533,8 @@ int main(int argc, char** argv) {
     ValidatorErrors(validatorError);
     ValidatorErrorStoresBeforeFault(validatorError);
     if (forwards) {
+        Resolve(forwarded.init, library, patched, "GNsiLzm4SH8", "sceFreeTypeOtInitFreeType_nid_no_patch");
+        Resolve(forwarded.addDefaultModules, library, patched, "pSgOzwkzx4Y", "sceFreeTypeOtAddDefaultModules_nid_no_patch");
         Resolve(forwarded.version, library, patched, "5qqbXOGlHw4", "sceFreeTypeOtLibraryVersion_nid_no_patch");
         Resolve(forwarded.pixelSizes, library, patched, "lJxMIwj81SQ", "FT_Set_Pixel_Sizes_nid_postfix");
         Resolve(forwarded.requestSize, library, patched, "PaDk9bdmdhU", "FT_Request_Size_nid_postfix");
@@ -1368,17 +1553,21 @@ int main(int argc, char** argv) {
         Resolve(forwarded.qrealloc, library, patched, "KVbmKCGGowg", "FT_QRealloc_nid_postfix");
         Resolve(forwarded.getModule, dependency, patched, "swrIPzOxcmM", "FT_Get_Module_nid_postfix");
         Resolve(forwarded.removeModule, library, patched, "5ipBcLYVc2k", "FT_Remove_Module_nid_postfix");
-        Resolve(forwarded.open, library, patched, "OeNH41MA2Vs", "FT_Open_Face_nid_postfix");
+        Resolve(forwarded.open, library, patched, "OeNH41MA2Vs", "sceFreeTypeOtOpenFace_nid_no_patch");
+        Resolve(forwarded.newFace, library, patched, "j-uMQE+unFY", "sceFreeTypeOtNewFace_nid_no_patch");
+        Resolve(forwarded.newMemoryFace, library, patched, "40Wa2neSLM0", "sceFreeTypeOtNewMemoryFace_nid_no_patch");
         Resolve(forwarded.oblique, library, patched, "wBKAYO7yEXw", "FT_GlyphSlot_Oblique_nid_postfix");
         Resolve(forwarded.embolden, library, patched, "73vg+nRH68g", "sceFreeTypeOtGlyphSlotEmbolden_nid_no_patch");
         Resolve(forwarded.renderGlyph, library, patched, "TCRmigbq7lc", "FT_Render_Glyph_nid_postfix");
         Libraries();
         Reallocations();
         Glyphs();
+        ClassicInterpreter();
         ClassicKern();
         TrueTypeGxValidation();
         OpenTypeValidation();
         Synthesis();
+        LineMetrics();
         Emboldening();
     }
     AttachMetrics(library, dependency, patched);
@@ -1456,6 +1645,11 @@ int main(int argc, char** argv) {
     Resolve(charVariantIsDefault, library, patched, "Vrab2WK1mgk", "FT_Face_GetCharVariantIsDefault_nid_postfix");
 #endif
     CharVariantIsDefault(charVariantIsDefault);
+    Resolve(loadedBitmaps.pixelSizes, faceProvider, patched, "lJxMIwj81SQ", "FT_Set_Pixel_Sizes_nid_postfix");
+    Resolve(loadedBitmaps.loadGlyph, library, patched, "M156RuYoUbU", "sceFreeTypeOtLoadGlyph_nid_no_patch");
+    Resolve(loadedBitmaps.loadChar, library, patched, "wPQ0rMK4-JU", "sceFreeTypeOtLoadChar_nid_no_patch");
+    Resolve(loadedBitmaps.render, faceProvider, patched, "TCRmigbq7lc", "FT_Render_Glyph_nid_postfix");
+    LoadedBitmaps();
     if (forwards) {
         Resolve(strokers.init, library, patched, "GNsiLzm4SH8", "FT_Init_FreeType_nid_postfix");
         Resolve(strokers.finish, library, patched, "dH02CpEEcYk", "FT_Done_FreeType_nid_postfix");
@@ -1497,10 +1691,8 @@ void AttachMetrics(void* library, void* dependency, bool patched) {
     Resolve(release, dependency, patched, "OgFczHko0w8", "FT_Done_Face_nid_postfix");
     Resolve(kerning, dependency, patched, "LPtlB241JSg", "FT_Get_Kerning_nid_postfix");
 
-    const auto root = std::filesystem::temp_directory_path() / ("anyps5-freetype-ot-attach-" + std::to_string(std::random_device{}()));
-    Require(std::filesystem::create_directory(root), "create attach fixture directory");
+    const auto& root = GuestAppRoot();
     const auto app0 = root / "app0";
-    Require(std::filesystem::create_directory(app0), "create app0 for attach fixture");
     const auto path = app0 / "fixture.afm";
     {
         std::ofstream file(path, std::ios::binary);
