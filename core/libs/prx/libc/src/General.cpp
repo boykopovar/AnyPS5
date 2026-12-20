@@ -492,7 +492,8 @@ std::filesystem::path Resolve(WorkingDirectory& state, const char* path, ModuleL
         try {
             return std::filesystem::path(text).has_root_name();
         } catch (const std::filesystem::filesystem_error&) {
-            return text.size() > 1 && text[1] == ':';
+            const auto separator = [](char character) { return character == '/' || character == '\\'; };
+            return (text.size() > 1 && text[1] == ':') || (text.size() > 2 && separator(text[0]) && separator(text[1]) && !separator(text[2]));
         }
     }();
 #else

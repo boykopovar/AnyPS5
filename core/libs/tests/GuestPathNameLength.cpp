@@ -70,6 +70,8 @@ int main() {
     Require(TooLong(native + longName + "\\x"), "a 256-byte component of a native Windows path must fail with ENAMETOOLONG (63)");
     Require(TooLong(native + undecodable), "a 256-byte component of a native Windows path containing a byte that is not UTF-8 must fail with ENAMETOOLONG (63)");
     Require(!TooLong(native + std::string(200, 'n') + "\\" + undecodable.substr(0, 101)), "a backslash separates components of a native Windows path containing a byte that is not UTF-8, so 200 + 101 bytes around it must not be too long");
+    Require(!TooLong("\\\\anyps5.invalid\\share\\" + std::string(200, 'n') + "\\" + undecodable.substr(0, 101)), "a backslash separates components of a UNC path containing a byte that is not UTF-8, so 200 + 101 bytes around it must not be too long");
+    Require(!TooLong("//anyps5.invalid/share/" + std::string(200, 'n') + "\\" + undecodable.substr(0, 101)), "a backslash separates components of a UNC path written with slashes containing a byte that is not UTF-8, so 200 + 101 bytes around it must not be too long");
 #endif
     const std::string block = name255 + "/";
 #ifndef __APPLE__
