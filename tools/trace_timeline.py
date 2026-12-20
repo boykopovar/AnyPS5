@@ -43,8 +43,11 @@ def iter_window_slices(trace, start_us, end_us, threads=None):
                     upper = middle
             slices = islice(slices, lower)
         for ts, dur, slice_name, depth, _ in slices:
+            finish = ts + dur
+            if finish <= start_us:
+                continue
             begin = max(ts, start_us)
-            end = min(ts + dur, end_us)
+            end = min(finish, end_us)
             if end > begin:
                 yield {"thread": name, "tid": tid, "ts": begin, "dur": end - begin,
                        "name": slice_name, "depth": depth}

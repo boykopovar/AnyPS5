@@ -305,6 +305,7 @@ namespace {
 // keeps two users' in-memory saves from colliding on the same console.
 constexpr char MEM_DIR[] = "_sd_mem";
 constexpr std::size_t MEM_MAX_SIZE = 32u * 1024u * 1024u;
+constexpr std::uint32_t LEGACY_MEMORY_SLOT_COUNT = 4;
 std::mutex g_mem_mutex;
 
 std::string mem_path(std::int32_t user_id, std::uint32_t slot, const char* ext) {
@@ -332,7 +333,22 @@ bool write_file_replace(const std::string& path, const std::vector<char>& data) 
     return savedata::replace_file(path, data.data(), data.size());
 }
 
-bool read_file_all(const std::filesystem::path& path, std::vector<char>& out) {
+bool write_new_memory_file(const std::string& path, const std::vector<char>& data) {
+    return savedata::replace_file_with(path, data.data(), data.size(), [](const auto& temporary, const auto& destination) {
+#ifdef _WIN32
+        return ::MoveFileExW(temporary.c_str(), destination.c_str(), MOVEFILE_WRITE_THROUGH) != 0;
+#else
+        std::error_code error;
+        std::filesystem::create_hard_link(temporary, destination, error);
+        if (error) return false;
+        std::filesystem::remove(temporary, error);
+        return true;
+#endif
+    });
+}
+
+bool read_file_all(const std::filesystem::path& path, std::vector<char>& out,
+                   std::uintmax_t maxSize = std::numeric_limits<std::uintmax_t>::max()) {
     std::error_code ec;
     if (!std::filesystem::is_regular_file(path, ec)) {
         return false;
@@ -343,7 +359,7 @@ bool read_file_all(const std::filesystem::path& path, std::vector<char>& out) {
     }
     f.seekg(0, std::ios::end);
     const auto end = f.tellg();
-    if (end < 0 || static_cast<std::uintmax_t>(end) > out.max_size() ||
+    if (end < 0 || static_cast<std::uintmax_t>(end) > maxSize || static_cast<std::uintmax_t>(end) > out.max_size() ||
         static_cast<std::uintmax_t>(end) > static_cast<std::uintmax_t>(std::numeric_limits<std::streamsize>::max())) return false;
     const auto n = static_cast<std::size_t>(end);
     f.seekg(0);
@@ -1203,6 +1219,15 @@ static int deleteSave(const SaveDataDelete* del, std::string* traceDir) {
         return SAVE_DATA_ERROR_PARAMETER;
     }
     if (traceDir != nullptr) *traceDir = dirName;
+    if (localDel.title_id != nullptr) {
+        SceSaveDataTitleId localTitle{};
+        if (!readGuest(localDel.title_id, localTitle)) {
+            return SAVE_DATA_ERROR_PARAMETER;
+        }
+        if (std::strncmp(localTitle.data, GetAppTitleId_nid_postfix().value, sizeof(localTitle.data)) != 0) {
+            return SAVE_DATA_ERROR_NOT_FOUND;
+        }
+    }
     const std::string path = save_root() + "/" + dirName;
     std::lock_guard lock(g_slots_mutex);
     const int recovery = recover_publication_if_needed();
@@ -2133,8 +2158,20 @@ static int setupSaveDataMemory2(const SaveDataMemorySetup2* setup_param, SaveDat
     const std::string path = mem_path(localParam.user_id, localParam.slot_id, "bin");
     std::size_t existed = 0;
     const bool have = file_size_of(path, &existed);
-    if (!have) {
-        existed = 0;
+    std::vector<char> legacyData;
+    bool importLegacy = false;
+    if (!have && localParam.user_id >= 0 && localParam.slot_id < LEGACY_MEMORY_SLOT_COUNT) {
+        std::string legacyDirectory = "sce_sdmemory";
+        if (localParam.slot_id != 0) legacyDirectory += std::to_string(localParam.slot_id);
+        const auto legacyPath = std::filesystem::path(SAVE_DIR) / legacyDirectory / std::to_string(localParam.user_id) / "memory.dat";
+        std::error_code error;
+        const auto status = std::filesystem::status(legacyPath, error);
+        if (error && error != std::errc::no_such_file_or_directory) return SAVE_DATA_ERROR_INTERNAL;
+        if (std::filesystem::exists(status)) {
+            if (!read_file_all(legacyPath, legacyData, MEM_MAX_SIZE)) return SAVE_DATA_ERROR_INTERNAL;
+            existed = legacyData.size();
+            importLegacy = true;
+        }
     }
     const std::string paramPath = mem_path(localParam.user_id, localParam.slot_id, "param");
     std::size_t paramSize = 0;
@@ -2150,19 +2187,19 @@ static int setupSaveDataMemory2(const SaveDataMemorySetup2* setup_param, SaveDat
             }
         }
         if (!have || existed < localParam.memory_size) {
-            std::vector<char> data;
+            std::vector<char> data = std::move(legacyData);
             if (have && !read_file_all(path, data)) {
                 return SAVE_DATA_ERROR_INTERNAL;
             }
-            data.resize(localParam.memory_size, 0);
-            if (!write_file_replace(path, data)) {
+            if (!importLegacy || data.size() < localParam.memory_size) data.resize(localParam.memory_size, 0);
+            if (!(importLegacy ? write_new_memory_file(path, data) : write_file_replace(path, data))) {
                 return SAVE_DATA_ERROR_INTERNAL;
             }
         }
     }
     if (result != nullptr) {
         SaveDataMemorySetupResult localResult{};
-        localResult.existed_memory_size = have ? existed : 0;
+        localResult.existed_memory_size = existed;
         const int savedErrnoResult = errno;
         const bool copiedResult = GuestCopyOut_nid_no_patch(result, &localResult, sizeof(localResult));
         errno = savedErrnoResult;
@@ -2859,10 +2896,18 @@ int APS5_VABI sceSaveDataIsDeletingUsbDb(void) {
     return 0;
 }
 
-int APS5_VABI sceSaveDataIsMounted() {
+int APS5_VABI sceSaveDataIsMounted(std::int32_t /*unknown*/, std::uint32_t* result) {
     if (g_initializations == 0) return SAVE_DATA_ERROR_NOT_INITIALIZED;
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    if (result == nullptr) NotImplemented_nid_no_patch(__func__);
+    std::uint32_t value;
+    {
+        std::lock_guard lock(g_slots_mutex);
+        value = any_slot_used() ? 1u : 0u;
+    }
+    const int savedErrno = errno;
+    const bool written = GuestCopyOut_nid_no_patch(result, &value, sizeof(value));
+    errno = savedErrno;
+    return written ? SAVE_DATA_OK : SAVE_DATA_ERROR_PARAMETER;
 }
 
 int APS5_VABI sceSaveDataManualDelete(void) {
