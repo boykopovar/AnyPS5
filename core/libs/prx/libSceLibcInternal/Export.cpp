@@ -62,10 +62,38 @@ const char* CStrftimeLocalePattern(char conversion) {
     return nullptr;
 }
 
+std::string CStrftimeCopyFormat(const char* format) {
+    std::string source;
+    const auto base = reinterpret_cast<std::uintptr_t>(format);
+    constexpr std::size_t PageBytes = 0x1000;
+    char chunk[PageBytes];
+    std::size_t offset = 0;
+    for (;;) {
+        if (offset > std::numeric_limits<std::uintptr_t>::max() - base) throw std::invalid_argument("_CStrftime: unreadable format");
+        const std::uintptr_t current = base + offset;
+        const std::size_t pageRemaining = PageBytes - static_cast<std::size_t>(current % PageBytes);
+        if (GuestCopyIn_nid_no_patch(chunk, reinterpret_cast<const void*>(current), pageRemaining)) {
+            if (const auto* end = static_cast<const char*>(std::memchr(chunk, 0, pageRemaining))) {
+                source.append(chunk, static_cast<std::size_t>(end - chunk));
+                return source;
+            }
+            source.append(chunk, pageRemaining);
+            offset += pageRemaining;
+            continue;
+        }
+        for (std::size_t index = 0; index < pageRemaining; ++index) {
+            char value = 0;
+            if (!GuestCopyIn_nid_no_patch(&value, reinterpret_cast<const void*>(current + index), 1)) throw std::invalid_argument("_CStrftime: unreadable format");
+            if (value == 0) return source;
+            source.push_back(value);
+        }
+        offset += pageRemaining;
+    }
+}
+
 std::string CStrftimeFormat(const char* format) {
     if (format == nullptr) return CStrftimeDateTime;
-    std::string source;
-    if (CopyGuestString_nid_no_patch(format, 65536, source) != 0) throw std::invalid_argument("_CStrftime: unreadable format");
+    const std::string source = CStrftimeCopyFormat(format);
     std::string rewritten;
     rewritten.reserve(source.size());
     for (std::size_t index = 0; index < source.size(); ++index) {

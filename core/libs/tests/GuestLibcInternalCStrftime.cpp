@@ -153,6 +153,16 @@ void TestUnreadableFormat() {
     REQUIRE(Rejects([&] { (void)_CStrftime_nid_postfix(buffer, sizeof(buffer), reinterpret_cast<const char*>(0x10), &time); }));
 }
 
+void TestLongLiteralFormat() {
+    const GuestTm time = MakeTime();
+    const std::string format(65536, 'A');
+    std::string buffer(65537, '#');
+    const size_t length = _CStrftime_nid_postfix(buffer.data(), buffer.size(), format.c_str(), &time);
+    REQUIRE(length == 65536);
+    REQUIRE(buffer[65536] == '\0');
+    REQUIRE(buffer.compare(0, 65536, format) == 0);
+}
+
 }
 
 int main() {
@@ -164,6 +174,7 @@ int main() {
     TestCLocaleDateConversions();
     TestHostTimeFormatIgnored();
     TestUnreadableFormat();
+    TestLongLiteralFormat();
     std::puts("guest libc internal cstrftime tests passed");
     return 0;
 }
