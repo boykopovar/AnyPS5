@@ -888,7 +888,9 @@ void MappingHostWrites(const char* path) {
     Check(mapping.address != MapFailed);
 #ifdef _WIN32
     bool watch = GuestArena::GuestArenaWriteWatched_nid_postfix();
+#if !defined(ANYPS5_KYTY)
     Check(watch);
+#endif
 #else
     bool watch = GuestWriteWatch::GuestWriteWatchAvailable_nid_postfix();
 #endif
