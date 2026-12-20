@@ -5175,11 +5175,7 @@ void surfaceKeyPitchAndGcnTests(const Device& device, Recorder& recorder) {
     }
     constexpr std::uint32_t side = 64;
     constexpr std::size_t bytes = 0x20000;
-#ifdef _WIN32
-    void* block = VirtualAlloc(nullptr, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-#else
-    void* block = std::aligned_alloc(65536, bytes);
-#endif
+    void* block = AllocateWatched(bytes, 65536);
     Require(block != nullptr, "cannot allocate the SurfaceKey test block");
     std::memset(block, 0x33, bytes);
     const auto address = reinterpret_cast<std::uint64_t>(block);
@@ -5198,11 +5194,7 @@ void surfaceKeyPitchAndGcnTests(const Device& device, Recorder& recorder) {
                 mutation.Remove(block);
             }
             HostImportFor(context, address, bytes);
-#ifdef _WIN32
-            VirtualFree(block, 0, MEM_RELEASE);
-#else
-            std::free(block);
-#endif
+            ReleaseWatched(block, bytes);
         }
     } unregister{base, block, address};
     if (HostImportFor(base, address, bytes) == nullptr) {
@@ -5301,14 +5293,17 @@ void surfaceKeyPitchAndGcnTests(const Device& device, Recorder& recorder) {
     alias1Desc.width = 32u;
     alias1Desc.height = 17u;
     alias1Desc.tileMode = TextureTileMode::kGcnThin1D;
+    auto aliasCompatDesc = alias1Desc;
+    aliasCompatDesc.format = 60u;
     auto alias2Desc = makeDesc(2u, 0u, 584u, false, false);
     alias2Desc.baseAddress = address + 0x10000u;
     alias2Desc.width = 32u;
     alias2Desc.height = 17u;
     alias2Desc.tileMode = TextureTileMode::kGcnThin1D;
     const auto alias1 = CachedStorageSurface(context, alias1Desc);
+    const auto aliasCompat = CachedStorageSurface(context, aliasCompatDesc);
     const auto alias2 = CachedStorageSurface(context, alias2Desc);
-    Require(alias1 != alias2 && alias1->GuestBytes() == 65536u && alias2->GuestBytes() == 65536u, "mismatched 2-mip GCN alias fixtures did not have distinct 65536-byte images");
+    Require(alias1 != aliasCompat && alias1 != alias2 && alias1->GuestBytes() == 65536u && aliasCompat->GuestBytes() == 65536u && alias2->GuestBytes() == 65536u, "mismatched 2-mip GCN alias fixtures did not have distinct 65536-byte images");
     const auto commands = recorder.Commands();
     recorder.Keep(alias1);
     const VkImageSubresourceRange aliasRange{VK_IMAGE_ASPECT_COLOR_BIT, 0u, 2u, 0u, 1u};
@@ -5318,6 +5313,8 @@ void surfaceKeyPitchAndGcnTests(const Device& device, Recorder& recorder) {
     RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
     alias1->MarkDirty();
     Require(StorageTexture::FindPending(alias1Desc.baseAddress, 65536u) == alias1, "pending GCN alias fixture was not marked pending");
+    aliasCompat->Refresh();
+    Require(StorageTexture::FindPending(alias1Desc.baseAddress, 65536u) == alias1, "compatible-layout control did not borrow the pending GCN surface");
     alias2->Refresh();
     Require(StorageTexture::FindPending(alias1Desc.baseAddress, 65536u) == nullptr, "Refresh borrowed a pending GCN surface with a different pitch and pow2Pad layout");
     recorder.Submit();
