@@ -345,7 +345,8 @@ void checkFoldedSwitch(const std::vector<std::uint32_t>& words, std::uint32_t de
     }
     const std::string context = std::string(" (") + what + ")";
     check(!counts.contains(spv::OpUnreachable), ("blocks the folded switch left unreachable were kept" + context).c_str());
-    check(counts.at(spv::OpLabel) == 3u, ("the specialized function does not have exactly its three live blocks" + context).c_str());
+    check(counts.at(spv::OpLabel) == 1u && !counts.contains(spv::OpBranch),
+          ("the folded switch did not collapse into one straight-line block" + context).c_str());
     check(storesFolded && constants.contains(14u), ("the folded product the live case stores is missing" + context).c_str());
     check(!constants.contains(deadSum), ("a folded constant without uses was kept" + context).c_str());
 }
@@ -353,6 +354,56 @@ void checkFoldedSwitch(const std::vector<std::uint32_t>& words, std::uint32_t de
 void testFoldingLeavesNoDeadBlocksOrConstants() {
     checkFoldedSwitch(foldedSwitchModule(13u, {1u, 1u, 1u}), 13u, "no literal names a dead id");
     checkFoldedSwitch(foldedSwitchModule(32u, {15u, 16u, 1u}), 32u, "the OpTypeInt width and the LocalSize literals equal the dead ids");
+}
+
+void testEarlyReturnNestedSelectionKeepsOuterMerge() {
+    const auto op = [](std::uint32_t count, spv::Op code) { return (count << 16u) | static_cast<std::uint32_t>(code); };
+    const std::vector<std::uint32_t> words{
+        spv::MagicNumber, 0x00010300u, 0u, 30u, 0u,
+        op(2, spv::OpCapability), spv::CapabilityShader,
+        op(3, spv::OpMemoryModel), spv::AddressingModelLogical, spv::MemoryModelGLSL450,
+        op(6, spv::OpEntryPoint), spv::ExecutionModelGLCompute, 11u, 0x6e69616du, 0u, 9u,
+        op(6, spv::OpExecutionMode), 11u, spv::ExecutionModeLocalSize, 8u, 1u, 1u,
+        op(4, spv::OpDecorate), 9u, spv::DecorationBuiltIn, spv::BuiltInLocalInvocationIndex,
+        op(2, spv::OpTypeVoid), 1u,
+        op(2, spv::OpTypeBool), 2u,
+        op(4, spv::OpTypeInt), 3u, 32u, 0u,
+        op(4, spv::OpTypePointer), 4u, spv::StorageClassInput, 3u,
+        op(4, spv::OpTypePointer), 5u, spv::StorageClassPrivate, 3u,
+        op(3, spv::OpTypeFunction), 6u, 1u,
+        op(4, spv::OpConstant), 3u, 7u, 0u,
+        op(4, spv::OpVariable), 4u, 9u, spv::StorageClassInput,
+        op(4, spv::OpVariable), 5u, 10u, spv::StorageClassPrivate,
+        op(5, spv::OpFunction), 1u, 11u, 0u, 6u,
+        op(2, spv::OpLabel), 12u,
+        op(4, spv::OpLoad), 3u, 13u, 9u,
+        op(5, spv::OpIEqual), 2u, 14u, 13u, 7u,
+        op(3, spv::OpSelectionMerge), 20u, spv::SelectionControlMaskNone,
+        op(5, spv::OpSwitch), 7u, 15u, 1u, 19u,
+        op(2, spv::OpLabel), 15u,
+        op(3, spv::OpSelectionMerge), 17u, spv::SelectionControlMaskNone,
+        op(4, spv::OpBranchConditional), 14u, 16u, 17u,
+        op(2, spv::OpLabel), 16u,
+        op(3, spv::OpStore), 10u, 13u,
+        op(1, spv::OpReturn),
+        op(2, spv::OpLabel), 17u,
+        op(2, spv::OpBranch), 20u,
+        op(2, spv::OpLabel), 19u,
+        op(3, spv::OpStore), 10u, 7u,
+        op(2, spv::OpBranch), 20u,
+        op(2, spv::OpLabel), 20u,
+        op(1, spv::OpReturn),
+        op(1, spv::OpFunctionEnd),
+    };
+    const auto specialized = ShaderRecompiler::SpecializeSpirv(words);
+    const auto counts = opcodeCounts(specialized);
+    check(!counts.contains(spv::OpUnreachable), "dead switch arm left an unreachable block");
+    check(counts.contains(spv::OpSelectionMerge) && counts.at(spv::OpSelectionMerge) == 2u, "early-returning nested selection dropped the outer selection merge");
+    check(counts.contains(spv::OpSwitch) && counts.at(spv::OpSwitch) == 1u, "early-returning nested selection dropped the outer switch");
+    check(counts.contains(spv::OpStore) && counts.at(spv::OpStore) == 1u, "dead switch arm store was kept");
+    check(counts.contains(spv::OpLabel) && counts.at(spv::OpLabel) == 5u, "unexpected block count for early-returning nested selection");
+    check(counts.contains(spv::OpReturn) && counts.at(spv::OpReturn) == 2u, "early return was not preserved");
+    check(ShaderRecompiler::SpecializeSpirv(specialized) == specialized, "early-returning nested selection specialization is not stable");
 }
 
 void testIdsBeyondTheBoundAreRejected() {
@@ -1357,6 +1408,7 @@ int main() {
     testFoldedBitcastsAndNanTests();
     testFoldedBitNanTests();
     testFoldingLeavesNoDeadBlocksOrConstants();
+    testEarlyReturnNestedSelectionKeepsOuterMerge();
     testIdsBeyondTheBoundAreRejected();
     testStructExtractsAreNotShuffled();
     testPrivateCompositeTableLoadFolding();
