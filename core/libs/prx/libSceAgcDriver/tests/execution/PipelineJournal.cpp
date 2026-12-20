@@ -1672,7 +1672,7 @@ int main(int argc, char** argv) {
                     Require(std::filesystem::file_size(path) == recovered.bytes, "the rewritten input store does not keep the size the writer last saw");
                     std::filesystem::last_write_time(path, writerStamp + std::chrono::seconds(1));
                 }
-                static_cast<void>(CompileCompute(*device, code, words, 32, true));
+                static_cast<void>(CompileCompute(*device, code, words, 32, nullptr, true));
                 FlushPipelineInputs();
                 const auto current = ReadPipelineInputs(path);
                 Require(current.headerValid && current.requests.size() == 2 && current.compute.size() == 1 &&
