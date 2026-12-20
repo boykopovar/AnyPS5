@@ -19,6 +19,7 @@
 #include <random>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 #ifdef _WIN32
 #include <windows.h>
@@ -341,7 +342,7 @@ void TestRenderingSizedByLevelStaysWithinQueueDepth() {
     RequirePlayed(played, order);
 }
 
-void TestBufferReusedAcrossPortsKeepsEachPortsGrain(bool advanced) {
+void TestBufferReusedAcrossPortsKeepsEachPortsGrain(bool advanced, bool reverse) {
     const auto voice = Grain(0.01f);
     const auto effect = Grain(0.02f);
     auto shared = voice;
@@ -352,6 +353,7 @@ void TestBufferReusedAcrossPortsKeepsEachPortsGrain(bool advanced) {
         portParams.sampling_freq = frequency;
         AudioOut2PortHandle other = 0;
         Require(sceAudioOut2PortCreate(context, &portParams, &other) == 0);
+        if (reverse) std::swap(port, other);
         SetData(port, shared.data());
         std::fill(shared.begin(), shared.end(), 0.0f);
         SetData(other, shared.data());
@@ -500,8 +502,10 @@ int main() {
     TestRewrittenBufferRepeats();
     TestAdvancedRegivenBufferPlaysSilenceWithoutANewSet();
     TestRenderingSizedByLevelStaysWithinQueueDepth();
-    TestBufferReusedAcrossPortsKeepsEachPortsGrain(false);
-    TestBufferReusedAcrossPortsKeepsEachPortsGrain(true);
+    for (bool reverse : {false, true}) {
+        TestBufferReusedAcrossPortsKeepsEachPortsGrain(false, reverse);
+        TestBufferReusedAcrossPortsKeepsEachPortsGrain(true, reverse);
+    }
     TestNonFiniteContributionsDoNotPoisonStereoMix();
     TestSetAttributesRejectsUnreadablePointers();
     TestPortRejectsPcmCrossingUnreadablePage();
