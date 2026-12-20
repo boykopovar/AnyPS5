@@ -2223,7 +2223,6 @@ std::shared_ptr<StorageTexture> cachedStorageTexture(const Context& context, std
             if (auto* recorder = Recorder::Active(); keepNew && recorder != nullptr && GuestMemory::GpuMutex().HeldByThisThread() && recorder->Recording()) recorder->Keep(entry.texture);
             entry.accounted = heldBytes(*entry.texture);
             const auto present = Recorder::Presents();
-            bool reclaimed = false;
             const auto configuredCap = storageEntries();
             const auto allocations = storageAllocationLimit(context);
             touchStorageHold(cache, entry);
@@ -2240,18 +2239,14 @@ std::shared_ptr<StorageTexture> cachedStorageTexture(const Context& context, std
             const auto relievesHeap = [&](const CachedStorageTexture& cached) {
                 return !budgetHeap || (cached.key.device == context.device && cached.texture->MemoryHeap() == budgetHeap);
             };
-            if (scan == cache.entries.begin()) storageBudget(context, heapRequired());
-            std::optional<std::pair<std::uint64_t, std::uint64_t>> scanned;
-            bool restarted = false;
+            std::uint64_t cachedLimit = 0;
+            auto budget = storageBudget(context, heapRequired(), nullptr, false, &cachedLimit);
+            if (heapRequired() > budget && present != 0u) {
+                const auto oldest = std::find_if(cache.entries.rbegin(), cache.entries.rend(), relievesHeap);
+                if (oldest != cache.entries.rend() && std::max(oldest->lastPresent, oldest->texture->ProvedPresent()) + 1u >= present) budget = storageBudget(context, heapRequired(), nullptr, true, &cachedLimit);
+            }
             while (scan != cache.entries.begin()) {
                 const auto required = heapRequired();
-                std::uint64_t cachedLimit = 0;
-                const auto budget = storageBudget(context, required, nullptr, false, &cachedLimit);
-                if (!restarted && scanned && *scanned != std::pair{budget, cachedLimit} && scan != cache.entries.end()) {
-                    scan = cache.entries.end();
-                    restarted = true;
-                }
-                scanned.emplace(budget, cachedLimit);
                 const bool heapOver = required > budget;
                 const bool limitOver = storageCacheBytes(context.device) + entry.accounted > cachedLimit;
                 const bool atAllocationLimit = !configuredCap && cache.entries.size() >= allocations;
@@ -2286,9 +2281,6 @@ std::shared_ptr<StorageTexture> cachedStorageTexture(const Context& context, std
                 }
                 if (back->texture->TakeUsed()) {
                     cache.entries.splice(cache.entries.begin(), cache.entries, back);
-                } else if (overBudget && !reclaimed && present != 0u && std::max(back->lastPresent, back->texture->ProvedPresent()) + 1u >= present) {
-                    reclaimed = true;
-                    storageBudget(context, required, nullptr, true);
                 } else {
                     const bool clean = !back->texture->Dirty();
                     const bool relieved = relievesHeap(*back);
