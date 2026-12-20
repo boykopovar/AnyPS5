@@ -5,6 +5,7 @@
 #include "prx/libc/include/GuestLocale.hpp"
 #include "prx/libc/include/General.hpp"
 #include "SceTypes.hpp"
+#include <algorithm>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -49,24 +50,20 @@ GuestLocale::Facet* APS5_VABI ReleaseMoneyFacet(GuestLocale::Facet* self) {
     return std::atomic_ref<std::uint32_t>(self->references).fetch_sub(1) == 1 ? self : nullptr;
 }
 
-GuestLocale::InputIterator APS5_VABI WideMoneyDoGetLongDouble(const GuestLocale::Facet*, GuestLocale::InputIterator first, GuestLocale::InputIterator, bool, GuestLocale::IosBase*, std::int32_t*, long double*) {
-    _ZNKSt9money_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEE6do_getES3_S3_bRSt8ios_baseRNSt5_IosbIiE8_IostateERe_nid_postfix();
-    return first;
+GuestLocale::InputIterator APS5_VABI WideMoneyDoGetLongDouble(const GuestLocale::Facet* self, GuestLocale::InputIterator first, GuestLocale::InputIterator last, bool international, GuestLocale::IosBase* stream, std::int32_t* state, long double* value) {
+    return _ZNKSt9money_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEE6do_getES3_S3_bRSt8ios_baseRNSt5_IosbIiE8_IostateERe_nid_postfix(self, first, last, international, stream, state, value);
 }
 
-GuestLocale::InputIterator APS5_VABI WideMoneyDoGetString(const GuestLocale::Facet*, GuestLocale::InputIterator first, GuestLocale::InputIterator, bool, GuestLocale::IosBase*, std::int32_t*, void*) {
-    _ZNKSt9money_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEE6do_getES3_S3_bRSt8ios_baseRNSt5_IosbIiE8_IostateERSbIwS2_SaIwEE_nid_postfix();
-    return first;
+GuestLocale::InputIterator APS5_VABI WideMoneyDoGetString(const GuestLocale::Facet* self, GuestLocale::InputIterator first, GuestLocale::InputIterator last, bool international, GuestLocale::IosBase* stream, std::int32_t* state, void* value) {
+    return _ZNKSt9money_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEE6do_getES3_S3_bRSt8ios_baseRNSt5_IosbIiE8_IostateERSbIwS2_SaIwEE_nid_postfix(self, first, last, international, stream, state, static_cast<GuestLocale::String*>(value));
 }
 
-GuestLocale::OutputIterator APS5_VABI WideMoneyDoPutLongDouble(const GuestLocale::Facet*, GuestLocale::OutputIterator out, bool, GuestLocale::IosBase*, std::uint16_t, long double) {
-    _ZNKSt9money_putIwSt19ostreambuf_iteratorIwSt11char_traitsIwEEE6do_putES3_bRSt8ios_basewe_nid_postfix();
-    return out;
+GuestLocale::OutputIterator APS5_VABI WideMoneyDoPutLongDouble(const GuestLocale::Facet* self, GuestLocale::OutputIterator out, bool international, GuestLocale::IosBase* stream, std::uint16_t fill, long double value) {
+    return _ZNKSt9money_putIwSt19ostreambuf_iteratorIwSt11char_traitsIwEEE6do_putES3_bRSt8ios_basewe_nid_postfix(self, out, international, stream, fill, value);
 }
 
-GuestLocale::OutputIterator APS5_VABI WideMoneyDoPutString(const GuestLocale::Facet*, GuestLocale::OutputIterator out, bool, GuestLocale::IosBase*, std::uint16_t, const void*) {
-    _ZNKSt9money_putIwSt19ostreambuf_iteratorIwSt11char_traitsIwEEE6do_putES3_bRSt8ios_basewRKSbIwS2_SaIwEE_nid_postfix();
-    return out;
+GuestLocale::OutputIterator APS5_VABI WideMoneyDoPutString(const GuestLocale::Facet* self, GuestLocale::OutputIterator out, bool international, GuestLocale::IosBase* stream, std::uint16_t fill, const void* value) {
+    return _ZNKSt9money_putIwSt19ostreambuf_iteratorIwSt11char_traitsIwEEE6do_putES3_bRSt8ios_basewRKSbIwS2_SaIwEE_nid_postfix(self, out, international, stream, fill, static_cast<const GuestLocale::String*>(value));
 }
 
 const GuestLocale::WideMoneyGetVtable g_wideMoneyGetVtable{
@@ -165,7 +162,16 @@ void APS5_VABI _ZNSt9money_putIwSt19ostreambuf_iteratorIwSt11char_traitsIwEEEC2E
 
 GuestLocale::OutputIterator APS5_VABI _ZNSt9money_putIwSt19ostreambuf_iteratorIwSt11char_traitsIwEEE4_PutES3_St22_String_const_iteratorISt11_String_valISt13_Simple_typesIwEEEm_nid_postfix(GuestLocale::OutputIterator out, const std::uint16_t* source, std::size_t count) {
     if (count != 0 && source == nullptr) throw std::invalid_argument("money_put<wchar_t>::_Put: null source");
-    for (std::size_t index = 0; index < count && !out.failed; ++index) PutWideElement(out, source[index]);
+    constexpr std::size_t Chunk = 256;
+    std::uint16_t elements[Chunk];
+    std::size_t offset = 0;
+    while (offset < count && !out.failed) {
+        const std::size_t size = std::min(count - offset, Chunk);
+        if (!GuestCopyIn_nid_no_patch(elements, source + offset, size * sizeof(std::uint16_t)))
+            throw std::invalid_argument("money_put<wchar_t>::_Put: an unreadable source");
+        for (std::size_t index = 0; index < size && !out.failed; ++index) PutWideElement(out, elements[index]);
+        offset += size;
+    }
     return out;
 }
 

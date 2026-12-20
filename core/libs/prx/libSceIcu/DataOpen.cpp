@@ -44,7 +44,7 @@ UDataMemory* OpenData(const char* path, const char* type, const char* name, std:
     const int savedErrno = errno;
     const bool readable = GuestCopyIn_nid_no_patch(&incoming, status, sizeof(incoming));
     errno = savedErrno;
-    if (!readable) NotImplemented_nid_no_patch(caller);
+    if (!readable) GuestFault_nid_no_patch(caller);
     if (incoming > 0) return nullptr;
     const std::int32_t entered = incoming < U_ERROR_WARNING_START ? 0 : incoming;
     auto hostStatus = static_cast<UErrorCode>(entered);
@@ -67,7 +67,7 @@ UDataMemory* OpenData(const char* path, const char* type, const char* name, std:
     const auto outgoing = static_cast<std::int32_t>(hostStatus);
     if (outgoing != entered) {
         const bool written = GuestCopyOut_nid_no_patch(status, &outgoing, sizeof(outgoing));
-        if (!written) NotImplemented_nid_no_patch(caller);
+        if (!written) GuestFault_nid_no_patch(caller);
     }
     if (data && U_SUCCESS(hostStatus)) {
         IcuDataMemoryOwnership::Register(data.get(), data->pHeader, data->mapAddr, data->map);
