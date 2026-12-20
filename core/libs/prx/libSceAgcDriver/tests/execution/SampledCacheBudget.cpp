@@ -2345,6 +2345,13 @@ void clampedSliceGuardTests(Context context) {
         message = error.what();
     }
     Require(message.find("a texture read") != std::string::npos && message.find("multisampled color target") != std::string::npos, "a table read of an array view read as its first slice did not refuse a multisampled target inside that slice: " + message);
+    message.clear();
+    try {
+        CachedSampledTexture(context, words);
+    } catch (const std::exception& error) {
+        message = error.what();
+    }
+    Require(message.find("a texture read") != std::string::npos && message.find("multisampled color target") != std::string::npos, "a sampled read of an array view read as its first slice did not refuse a multisampled target inside that slice: " + message);
     source->Flush();
 }
 
