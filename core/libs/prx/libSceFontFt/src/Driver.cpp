@@ -3,9 +3,11 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <memory>
+#include <new>
 #include <stdexcept>
 #include <thread>
 #include <cmath>
@@ -350,12 +352,67 @@ int APS5_VABI LibraryGetGlyphsCount(FontObj* obj, std::uint32_t* outCount) {
     return SCE_FONT_OK;
 }
 
+struct FtCmapCacheEntry {
+    bool valid = false;
+    std::uint32_t codepoint = 0;
+    std::uint32_t glyphIndex = 0;
+};
+
+struct FtFaceCache {
+    std::array<FtCmapCacheEntry, 256> cmap{};
+    bool hasSize = false;
+    FT_F26Dot6 charW = 0;
+    FT_F26Dot6 charH = 0;
+    std::uint32_t dpiX = 0;
+    std::uint32_t dpiY = 0;
+    float outScaleX = 0.0f;
+    float outScaleY = 0.0f;
+    FT_Fixed appliedXScale = 0;
+    FT_Fixed appliedYScale = 0;
+    FT_UShort appliedXPpem = 0;
+    FT_UShort appliedYPpem = 0;
+};
+
+void DestroyFtFaceCache(void* object) {
+    const auto face = static_cast<FT_Face>(object);
+    if (!face) return;
+    delete static_cast<FtFaceCache*>(face->generic.data);
+    face->generic.data = nullptr;
+    face->generic.finalizer = nullptr;
+}
+
+FtFaceCache* GetOrCreateFtFaceCache(FT_Face face) {
+    if (!face || !face->memory || !face->memory->user) return nullptr;
+    if (face->generic.finalizer == DestroyFtFaceCache && face->generic.data) {
+        return static_cast<FtFaceCache*>(face->generic.data);
+    }
+    if (face->generic.data != nullptr || face->generic.finalizer != nullptr) return nullptr;
+    auto* cache = new (std::nothrow) FtFaceCache();
+    if (!cache) return nullptr;
+    face->generic.data = cache;
+    face->generic.finalizer = DestroyFtFaceCache;
+    return cache;
+}
+
 int APS5_VABI LibraryGetGlyphIndex(FontObj* obj, std::uint32_t codepoint, std::uint32_t* outGlyphIndex) {
     if (!obj || !outGlyphIndex) return SCE_FONT_ERROR_FATAL;
     const FT_Face face = FaceOf(obj);
     if (!face) {
         *outGlyphIndex = 0;
         return SCE_FONT_ERROR_FATAL;
+    }
+    if (FtFaceCache* cache = GetOrCreateFtFaceCache(face)) {
+        FtCmapCacheEntry& entry = cache->cmap[codepoint & 255u];
+        if (entry.valid && entry.codepoint == codepoint) {
+            *outGlyphIndex = entry.glyphIndex;
+            return entry.glyphIndex ? SCE_FONT_OK : SCE_FONT_ERROR_NO_SUPPORT_GLYPH;
+        }
+        const std::uint32_t glyphIndex = ResolveGlyphIndexWithFallback(face, codepoint);
+        entry.valid = true;
+        entry.codepoint = codepoint;
+        entry.glyphIndex = glyphIndex;
+        *outGlyphIndex = glyphIndex;
+        return glyphIndex ? SCE_FONT_OK : SCE_FONT_ERROR_NO_SUPPORT_GLYPH;
     }
     const std::uint32_t glyphIndex = ResolveGlyphIndexWithFallback(face, codepoint);
     *outGlyphIndex = glyphIndex;
@@ -368,11 +425,44 @@ int APS5_VABI LibrarySetCharSizeWithDpi(FontObj* obj, std::uint32_t dpiX, std::u
     if (!face) return SCE_FONT_ERROR_FATAL;
     const auto charW = static_cast<FT_F26Dot6>(static_cast<std::int32_t>(scaleX * 64.0f));
     const auto charH = static_cast<FT_F26Dot6>(static_cast<std::int32_t>(scaleY * 64.0f));
-    if (SetCharSizeCompat(face, charW, charH, dpiX, dpiY) != 0) return SCE_FONT_ERROR_FATAL;
-    if (!face->size) return SCE_FONT_ERROR_FATAL;
+    FtFaceCache* cache = GetOrCreateFtFaceCache(face);
+    if (cache && cache->hasSize &&
+        cache->charW == charW && cache->charH == charH && cache->dpiX == dpiX && cache->dpiY == dpiY &&
+        face->size &&
+        face->size->metrics.x_scale == cache->appliedXScale &&
+        face->size->metrics.y_scale == cache->appliedYScale &&
+        face->size->metrics.x_ppem == cache->appliedXPpem &&
+        face->size->metrics.y_ppem == cache->appliedYPpem) {
+        *outScaleX = cache->outScaleX;
+        *outScaleY = cache->outScaleY;
+        return SCE_FONT_OK;
+    }
+    if (SetCharSizeCompat(face, charW, charH, dpiX, dpiY) != 0) {
+        if (cache) cache->hasSize = false;
+        return SCE_FONT_ERROR_FATAL;
+    }
+    if (!face->size) {
+        if (cache) cache->hasSize = false;
+        return SCE_FONT_ERROR_FATAL;
+    }
     const std::uint16_t units = face->units_per_EM;
-    *outScaleX = FixedMulUnitsToF26Dot6(static_cast<std::int64_t>(face->size->metrics.x_scale), units);
-    *outScaleY = FixedMulUnitsToF26Dot6(static_cast<std::int64_t>(face->size->metrics.y_scale), units);
+    const float resultScaleX = FixedMulUnitsToF26Dot6(static_cast<std::int64_t>(face->size->metrics.x_scale), units);
+    const float resultScaleY = FixedMulUnitsToF26Dot6(static_cast<std::int64_t>(face->size->metrics.y_scale), units);
+    if (cache) {
+        cache->hasSize = true;
+        cache->charW = charW;
+        cache->charH = charH;
+        cache->dpiX = dpiX;
+        cache->dpiY = dpiY;
+        cache->outScaleX = resultScaleX;
+        cache->outScaleY = resultScaleY;
+        cache->appliedXScale = face->size->metrics.x_scale;
+        cache->appliedYScale = face->size->metrics.y_scale;
+        cache->appliedXPpem = face->size->metrics.x_ppem;
+        cache->appliedYPpem = face->size->metrics.y_ppem;
+    }
+    *outScaleX = resultScaleX;
+    *outScaleY = resultScaleY;
     return SCE_FONT_OK;
 }
 

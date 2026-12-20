@@ -5,6 +5,7 @@
 #include "prx/libc/include/General.hpp"
 
 #include <cerrno>
+#include <limits>
 #include <string>
 #include <system_error>
 
@@ -47,6 +48,7 @@ std::optional<int> OpenArchivedFile(const std::filesystem::path& native, int fla
     if (!AppArchiveOnly_nid_no_patch(native)) return std::nullopt;
     AppArchiveNode node{};
     if (!AppArchiveLookup_nid_no_patch(native, &node)) throw std::logic_error("OpenArchivedFile: " + native.string() + " left app0.zar while opening");
+    if (!node.Directory && !native.has_filename()) return -ENOTDIR;
     if ((flags & (SCE_KERNEL_O_CREAT | SCE_KERNEL_O_EXCL)) == (SCE_KERNEL_O_CREAT | SCE_KERNEL_O_EXCL)) return -EEXIST;
     if ((flags & SCE_KERNEL_O_ACCMODE) != SCE_KERNEL_O_RDONLY || (flags & SCE_KERNEL_O_TRUNC) != 0) return -EROFS;
     if (node.Directory) NotImplemented_nid_no_patch(("opening the app0.zar directory " + native.string()).c_str());
@@ -84,6 +86,15 @@ std::optional<std::int64_t> ReadArchivedIovecs(int fd, const void* iov, int iovc
 }
 
 std::optional<std::int64_t> SeekArchivedFile(int fd, std::int64_t offset, int whence) {
+    AppArchiveNode node{};
+    std::uint64_t current = 0;
+    if (!AppArchiveDescriptor_nid_no_patch(fd, &node, &current)) return std::nullopt;
+    if (offset > 0 && (whence == 1 || whence == 2)) {
+        const std::uint64_t base = whence == 1 ? current : node.Size;
+        if (base > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()) - static_cast<std::uint64_t>(offset)) {
+            return -EOVERFLOW;
+        }
+    }
     std::int64_t position = 0;
     if (!AppArchiveDescriptorSeek_nid_no_patch(fd, offset, whence, &position)) return std::nullopt;
     return position < 0 ? -EINVAL : position;
