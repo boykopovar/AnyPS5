@@ -4907,14 +4907,14 @@ static bool writeChanged(std::uint64_t address, std::span<const std::byte> curre
     std::vector<OwnStoreRange> exactStored;
     bool refused = false;
     storeOwn(address, size, true, [&](std::span<std::byte> image) {
+        CheckRange(destination, size, 1, true);
         if (cpuUnchangedSince != 0u) {
             const auto& tracker = Tracker();
-            if (tracker.watched && tracker.covers(address, size) && !tracker.cpuUnchanged(address, size, cpuUnchangedSince)) {
+            if (tracker.watched && tracker.covers(address, size) && !tracker.cpuUnchanged(address, size, cpuUnchangedSince) && std::memcmp(destination, original.data(), size) != 0) {
                 refused = true;
                 return OwnStoreRanges{};
             }
         }
-        CheckRange(destination, size, 1, true);
         std::size_t at = 0;
 #if defined(__x86_64__) || defined(_M_X64)
         bool masked = false;

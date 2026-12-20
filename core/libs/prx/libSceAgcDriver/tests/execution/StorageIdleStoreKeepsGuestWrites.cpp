@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <cstring>
 #include <iostream>
+#include <memory>
 #include <mutex>
 #include <span>
 #include <stdexcept>
@@ -42,12 +43,17 @@ alignas(256) constexpr std::array<std::uint32_t, 11> WriteCode{
 std::atomic<std::uint64_t> hookCalls{0};
 std::atomic<std::uint64_t> hookBegin{0};
 std::atomic<std::uint64_t> hookEnd{0};
+std::atomic<std::uint64_t> refreshesUnchanged{0};
 
-void GuestWritesDuringRoundTrip(std::uint64_t address, std::size_t bytes) {
+void GuestWritesDuringRoundTrip(std::uint64_t, std::size_t) {
     hookCalls.fetch_add(1, std::memory_order_relaxed);
-    const auto begin = std::max<std::uint64_t>(address, hookBegin.load(std::memory_order_relaxed));
-    const auto end = std::min<std::uint64_t>(address + bytes, hookEnd.load(std::memory_order_relaxed));
+    const auto begin = hookBegin.load(std::memory_order_relaxed);
+    const auto end = hookEnd.load(std::memory_order_relaxed);
     if (begin < end) std::memset(reinterpret_cast<void*>(static_cast<std::uintptr_t>(begin)), GuestPattern, static_cast<std::size_t>(end - begin));
+}
+
+void CountUnchangedRefresh(std::uint64_t, std::size_t) {
+    refreshesUnchanged.fetch_add(1, std::memory_order_relaxed);
 }
 
 class GuestSurface {
@@ -94,14 +100,23 @@ private:
     std::uint8_t* block = nullptr;
 };
 
-void Produce(GuestSurface& surface) {
+struct Shape {
+    std::uint32_t width;
+    std::uint32_t height;
+    std::uint32_t swizzle;
+};
+
+constexpr Shape Tiled{Width, Height, 0x09u};
+constexpr Shape Linear{96, 120, 0x01u};
+
+void Produce(GuestSurface& surface, const Shape& shape = Tiled) {
     std::memset(surface.Data(), 0, SurfaceBytes);
     const auto address = surface.Address();
     const std::array<std::uint32_t, 14> data{
         static_cast<std::uint32_t>(address >> 8u),
-        static_cast<std::uint32_t>((address >> 40u) & 0xffu) | (71u << 20u) | (((Width - 1u) & 3u) << 30u),
-        ((Width - 1u) >> 2u) | ((Height - 1u) << 14u),
-        0xfacu | (0x09u << 20u) | (9u << 28u),
+        static_cast<std::uint32_t>((address >> 40u) & 0xffu) | (71u << 20u) | (((shape.width - 1u) & 3u) << 30u),
+        ((shape.width - 1u) >> 2u) | ((shape.height - 1u) << 14u),
+        0xfacu | (shape.swizzle << 20u) | (9u << 28u),
         0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 7u,
     };
     std::vector<std::uint32_t> words;
@@ -110,20 +125,26 @@ void Produce(GuestSurface& surface) {
         words.push_back(first);
         words.insert(words.end(), values.begin(), values.end());
     };
-    const std::array<std::uint32_t, 3> shape{8, 8, 1};
-    registers(0x207, shape);
+    const std::array<std::uint32_t, 3> group{8, 8, 1};
+    registers(0x207, group);
     const auto code = reinterpret_cast<std::uintptr_t>(WriteCode.data());
     const std::array<std::uint32_t, 2> program{static_cast<std::uint32_t>(code >> 8u), static_cast<std::uint32_t>(code >> 40u)};
     registers(0x20c, program);
     const std::array<std::uint32_t, 1> resource{(static_cast<std::uint32_t>(data.size()) << 1u) | (7u << 7u) | (1u << 11u)};
     registers(0x213, resource);
     registers(0x240, data);
-    words.insert(words.end(), {0xc0031500u, Width / 8u, Height / 8u, 1u, 0x41u});
+    words.insert(words.end(), {0xc0031500u, shape.width / 8u, shape.height / 8u, 1u, 0x41u});
     Packet packet{words.data(), static_cast<std::uint32_t>(words.size()), 0, {}};
     AgcDriver::Submit(&packet, 0);
     AgcDriverSuspendPoint_nid_postfix();
     AgcDriverWaitIdle_nid_postfix();
-    Require(StorageTexture::FindPending(surface.Address(), SurfaceBytes) != nullptr, "idle store guest writes: the GPU producer left no pending image");
+    Require(StorageTexture::FindPending(surface.Address(), 1) != nullptr, "idle store guest writes: the GPU producer left no pending image");
+}
+
+std::uint64_t PendingBytes(GuestSurface& surface) {
+    const auto pending = StorageTexture::FindPending(surface.Address(), 1);
+    Require(pending != nullptr, "idle store guest writes: the GPU producer left no pending image");
+    return pending->GuestBytes();
 }
 
 void IdleStore() {
@@ -147,6 +168,11 @@ int main() {
 
         Produce(surface);
         IdleStore();
+        if (!AgcDriver::GuestMemory::Watched(surface.Address(), SurfaceBytes)) {
+            std::puts("idle store guest write tests skipped: the guest surface is not write-watched");
+            AgcDriverShutdown_nid_postfix();
+            return VulkanTestSkipped;
+        }
         std::vector<std::byte> produced(SurfaceBytes);
         AgcDriver::GuestMemory::Read(surface.Address(), produced);
         const auto producedBytes = CountNot(produced, 0);
@@ -171,13 +197,71 @@ int main() {
         const auto lost = CountNot(after, GuestPattern);
         std::printf("idle store guest writes: %zu of %zu bytes the guest wrote during the GPU round trip were overwritten (the store without a guest write changed %zu bytes)\n", lost, after.size(), producedBytes);
         Require(lost == 0, "idle store guest writes: the idle store overwrote bytes the guest wrote during its GPU round trip with the image's older results");
-        Require(StorageTexture::FindPending(surface.Address(), SurfaceBytes) == nullptr, "idle store guest writes: the image stayed pending after the idle store");
+        Require(StorageTexture::FindPending(surface.Address(), 1) == nullptr, "idle store guest writes: the image stayed pending after the idle store");
+
+        Produce(surface);
+        hookCalls.store(0, std::memory_order_relaxed);
+        hookBegin.store(unitBegin, std::memory_order_relaxed);
+        hookEnd.store(unitBegin + 0x1000, std::memory_order_relaxed);
+        StorageTexture::SetStoreSettleHookForTest(&GuestWritesDuringRoundTrip);
+        IdleStore();
+        StorageTexture::SetStoreSettleHookForTest(nullptr);
+        Require(hookCalls.load(std::memory_order_relaxed) != 0, "idle store guest writes: the idle store did not reach its settle step");
+        std::vector<std::byte> settled(0x1000);
+        AgcDriver::GuestMemory::Read(unitBegin, settled);
+        Require(CountNot(settled, GuestPattern) == 0, "idle store guest writes: a guest write after the store did not survive it");
+        std::shared_ptr<StorageTexture> image;
+        {
+            std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+            image = StorageTexture::FindLive(surface.Address(), SurfaceBytes);
+        }
+        Require(image != nullptr, "idle store guest writes: the surface has no storage image after the idle store");
+        refreshesUnchanged.store(0, std::memory_order_relaxed);
+        StorageTexture::SetRefreshUnchangedHookForTest(&CountUnchangedRefresh);
+        {
+            std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+            image->Refresh();
+        }
+        StorageTexture::SetRefreshUnchangedHookForTest(nullptr);
+        image.reset();
+        std::printf("idle store guest writes: a refresh after a guest write between the store and its settle step found the image unchanged %llu times\n", static_cast<unsigned long long>(refreshesUnchanged.load(std::memory_order_relaxed)));
+        Require(refreshesUnchanged.load(std::memory_order_relaxed) == 0, "idle store guest writes: the image counted a guest write made after the store as already in it");
+
+        Produce(surface, Linear);
+        const auto linearBytes = PendingBytes(surface);
+        IdleStore();
+        std::vector<std::byte> linear(SurfaceBytes);
+        AgcDriver::GuestMemory::Read(surface.Address(), linear);
+        Require(CountNot(std::span<const std::byte>(linear).first(static_cast<std::size_t>(linearBytes)), 0) != 0, "idle store guest writes: the idle store of the linear image stored nothing");
+        const auto imageEnd = surface.Address() + linearBytes;
+        const auto besideEnd = (imageEnd + 0xfff) & ~std::uint64_t{0xfff};
+        Require(besideEnd > imageEnd && besideEnd <= surface.Address() + SurfaceBytes, "idle store guest writes: the linear image does not end inside a page of the surface");
+        Produce(surface, Linear);
+        hookCalls.store(0, std::memory_order_relaxed);
+        hookBegin.store(imageEnd, std::memory_order_relaxed);
+        hookEnd.store(besideEnd, std::memory_order_relaxed);
+        StorageTexture::SetStoreRoundTripHookForTest(&GuestWritesDuringRoundTrip);
+        IdleStore();
+        StorageTexture::SetStoreRoundTripHookForTest(nullptr);
+        Require(hookCalls.load(std::memory_order_relaxed) != 0, "idle store guest writes: the idle store with a write after the image did not take the CPU write-back path");
+        std::vector<std::byte> beside(SurfaceBytes);
+        AgcDriver::GuestMemory::Read(surface.Address(), beside);
+        const auto imageSize = static_cast<std::size_t>(linearBytes);
+        std::size_t missing = 0;
+        for (std::size_t index = 0; index < imageSize; ++index) missing += beside[index] != linear[index] ? 1u : 0u;
+        const auto besideLost = CountNot(std::span<const std::byte>(beside).subspan(imageSize, static_cast<std::size_t>(besideEnd - imageEnd)), GuestPattern);
+        std::printf("idle store guest writes: with a guest write to 0x%llx bytes after the 0x%llx-byte image, %zu image bytes differ from the store without it and %zu written bytes were lost\n", static_cast<unsigned long long>(besideEnd - imageEnd), static_cast<unsigned long long>(linearBytes), missing, besideLost);
+        Require(missing == 0, "idle store guest writes: a guest write after the image kept the image's results out of guest memory");
+        Require(besideLost == 0, "idle store guest writes: the idle store overwrote a guest write after the image");
+        Require(StorageTexture::FindPending(surface.Address(), 1) == nullptr, "idle store guest writes: the image stayed pending after the idle store with a write after it");
 
         AgcDriverShutdown_nid_postfix();
         std::puts("idle store guest write tests passed");
         return 0;
     } catch (const std::exception& error) {
         StorageTexture::SetStoreRoundTripHookForTest(nullptr);
+        StorageTexture::SetStoreSettleHookForTest(nullptr);
+        StorageTexture::SetRefreshUnchangedHookForTest(nullptr);
         std::cerr << error.what() << "\n";
         AgcDriverShutdown_nid_postfix();
         return 1;

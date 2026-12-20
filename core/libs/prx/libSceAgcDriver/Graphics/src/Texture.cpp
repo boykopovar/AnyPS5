@@ -312,6 +312,7 @@ std::atomic<void (*)()> flushSelectedHookForTest{nullptr};
 std::atomic<void (*)()> flushingHookForTest{nullptr};
 std::atomic<void (*)(std::uint64_t, std::size_t)> pendingHookForTest{nullptr};
 std::atomic<void (*)(std::uint64_t, std::size_t)> storeRoundTripHookForTest{nullptr};
+std::atomic<void (*)(std::uint64_t, std::size_t)> storeSettleHookForTest{nullptr};
 
 LiveImages& Live() {
     static LiveImages live;
@@ -6522,6 +6523,10 @@ void StorageTexture::SetStoreRoundTripHookForTest(void (*hook)(std::uint64_t add
     storeRoundTripHookForTest.store(hook, std::memory_order_release);
 }
 
+void StorageTexture::SetStoreSettleHookForTest(void (*hook)(std::uint64_t address, std::size_t bytes)) {
+    storeSettleHookForTest.store(hook, std::memory_order_release);
+}
+
 bool StorageTexture::UnwatchHookLocksGpu(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) {
     if (MultisampleDccUnwatchLocksGpu(ranges)) return true;
     if (AnyPendingOverlaps(ranges)) return true;
@@ -9357,7 +9362,7 @@ void StorageTexture::storeLayers(const std::vector<bool>& layers) {
             if (!ranges.empty()) MarkShadowed(*segment.import, ranges, generation);
         }
     };
-    const auto settle = [&](bool memoizedCollect) {
+    const auto settle = [&](bool memoizedCollect, std::uint64_t cpuSince = 0) {
         for (std::uint32_t layer = 0; layer < trackedLayers; ++layer) {
             if (layers[layer]) layerPending[layer] = false;
         }
@@ -9366,6 +9371,14 @@ void StorageTexture::storeLayers(const std::vector<bool>& layers) {
         if (!advances && adjacent.empty() && shadowed.empty()) return;
         const auto now = memoizedCollect ? GuestMemory::CollectWrites(firstStored, static_cast<std::size_t>(lastStored - firstStored)) : GuestMemory::CollectWritesUncached(firstStored, static_cast<std::size_t>(lastStored - firstStored));
         for (std::uint32_t layer = 0; layer < trackedLayers; ++layer) {
+            if (layers[layer] && !skippedLayer[layer] && cpuSince != 0u) {
+                const auto begin = layerBegin(layer);
+                const auto bytes = static_cast<std::size_t>(layerBytes(layer));
+                if (GuestMemory::Watched(begin, bytes) && !GuestMemory::CpuUnchangedSinceLastCollect(begin, bytes, cpuSince) && !GuestMemory::EqualsCommittedUnsynced(begin, std::span<const std::byte>(original).subspan(static_cast<std::size_t>(begin - descriptor.baseAddress), bytes))) {
+                    skippedLayer[layer] = true;
+                    layerOriginal[layer] = false;
+                }
+            }
             if (layers[layer] && !skippedLayer[layer]) {
                 layerGeneration[layer] = collectedLayerGeneration(layer, now, !memoizedCollect);
                 forgetUnwatchHash(layer, 1);
@@ -9746,7 +9759,8 @@ void StorageTexture::storeLayers(const std::vector<bool>& layers) {
     // watch: a memoized collect would leave them for the next walk to stamp newer than this value
     // (the shared edge block included, undoing the advance), so the walk is made here and
     // consumes them.
-    settle(false);
+    if (const auto hook = storeSettleHookForTest.load(std::memory_order_acquire)) hook(descriptor.baseAddress, static_cast<std::size_t>(guestBytes));
+    settle(false, decidedAt);
     if (profile) Profile().storageStore += timer.lap();
 }
 
