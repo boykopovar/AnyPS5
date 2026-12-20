@@ -150,6 +150,11 @@ void TestElement() {
     _ZN3sce3Xml3Dom8Document9terminateEv(&document);
 }
 
+void TestParameterlessNodeQueries() {
+    Require(_ZNK3sce3Xml3Dom4Node13getAttributesEv() == 0, "Node::getAttributes without a list returns");
+    Require(_ZNK3sce3Xml3Dom4Node13getChildNodesEv() == 0, "Node::getChildNodes without a list returns");
+}
+
 void TestUnavailable() {
     XmlNode empty{};
     empty.document = reinterpret_cast<void*>(0x6666);
@@ -609,6 +614,7 @@ void TestWritableNodeMutations() {
 
 int main() {
     TestElement();
+    TestParameterlessNodeQueries();
     TestUnavailable();
     TestNavigation();
     TestTraversalAndOwnerDocument();
