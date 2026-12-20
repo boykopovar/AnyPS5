@@ -1,5 +1,6 @@
 import hashlib
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -51,6 +52,38 @@ class SeedManifestTests(unittest.TestCase):
             self.assertEqual(result.returncode, 2)
             self.assertEqual(result.stdout, "")
             self.assertNotIn("Traceback", result.stderr)
+            self.assertIn("corpus entry is not a regular file:", result.stderr)
+            self.assertIn("nested", result.stderr)
+
+    def test_a_missing_corpus_or_a_file_corpus_is_a_usage_error(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            seed = root / "seed.bin"
+            seed.write_bytes(bytes([1]))
+            for corpus in (root / "missing", seed):
+                with self.subTest(corpus=corpus.name):
+                    result = subprocess.run([sys.executable, str(TOOL), str(corpus)], capture_output=True, text=True)
+                    self.assertEqual(result.returncode, 2)
+                    self.assertEqual(result.stdout, "")
+                    self.assertNotIn("Traceback", result.stderr)
+                    self.assertIn("relinker_seed_manifest.py: error:", result.stderr)
+                    self.assertIn(corpus.name, result.stderr)
+            self.assertEqual(sorted(path.name for path in root.iterdir()), ["seed.bin"])
+
+    def test_symlink_in_the_corpus_is_rejected(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            target = root / "target.bin"
+            target.write_bytes(bytes([9]) + b"payload")
+            try:
+                os.symlink(target, root / "link.bin")
+            except (OSError, NotImplementedError):
+                self.skipTest("symbolic links are not available")
+            result = subprocess.run([sys.executable, str(TOOL), directory], capture_output=True, text=True)
+            self.assertEqual(result.returncode, 2)
+            self.assertEqual(result.stdout, "")
+            self.assertNotIn("Traceback", result.stderr)
+            self.assertIn("not a regular file", result.stderr)
 
 
 if __name__ == "__main__":

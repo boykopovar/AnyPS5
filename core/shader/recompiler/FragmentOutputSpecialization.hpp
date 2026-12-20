@@ -3,6 +3,7 @@
 
 #include "PipelineSpecialization.hpp"
 #include "Recompiler.hpp"
+#include "SpirvBackend/src/SpirvInstructionOperands.hpp"
 #include <array>
 #include <initializer_list>
 #include <limits>
@@ -32,7 +33,7 @@ inline std::vector<std::uint32_t> SpecializeFragmentOutputs(std::vector<std::uin
             reversed = constant.value;
         }
         if (constant.id < PipelineSpecialization::ExportPackingBase || constant.id >= PipelineSpecialization::ExportPackingBase + 8u) continue;
-        if (constant.value > static_cast<std::uint32_t>(ColorExportPacking::UintMask16)) throw std::runtime_error("invalid prepared fragment export packing");
+        if (constant.value > static_cast<std::uint32_t>(ColorExportPacking::UintMask10_10_10_2)) throw std::runtime_error("invalid prepared fragment export packing");
         if (constant.value != static_cast<std::uint32_t>(ColorExportPacking::None)) packed.insert(constant.id - PipelineSpecialization::ExportPackingBase);
     }
     if (packed.empty() && !dualSource && reversed == 0u) return words;
@@ -43,9 +44,8 @@ inline std::vector<std::uint32_t> SpecializeFragmentOutputs(std::vector<std::uin
     std::map<std::vector<std::uint32_t>, std::uint32_t> types;
     std::map<std::uint32_t, std::uint32_t> outputs;
     for (std::size_t cursor = 5; cursor < words.size();) {
-        const auto count = words[cursor] >> 16u;
+        const auto count = SpirvInstructions::InstructionWordCount(words, cursor);
         const auto op = static_cast<spv::Op>(words[cursor] & 0xffffu);
-        if (count == 0u || count > words.size() - cursor) throw std::runtime_error("truncated fragment output specialization instruction");
         if (op == spv::OpDecorate && count == 4u && words[cursor + 2u] == spv::DecorationLocation) locations.emplace(words[cursor + 1u], words[cursor + 3u]);
         if (op == spv::OpDecorate && count == 4u && words[cursor + 2u] == spv::DecorationIndex) indexed.insert(words[cursor + 1u]);
         if ((op == spv::OpTypeInt || op == spv::OpTypeFloat || op == spv::OpTypeVector || op == spv::OpTypePointer) && count >= 3u) {
@@ -135,7 +135,7 @@ inline std::vector<std::uint32_t> SpecializeFragmentOutputs(std::vector<std::uin
     };
     bool inserted = false;
     for (std::size_t cursor = 5; cursor < words.size();) {
-        const auto count = words[cursor] >> 16u;
+        const auto count = SpirvInstructions::InstructionWordCount(words, cursor);
         const auto op = static_cast<spv::Op>(words[cursor] & 0xffffu);
         const auto operand = [&](std::size_t index) { return index < count ? words[cursor + index] : 0u; };
         if (op == spv::OpVariable && retyped.contains(operand(2u))) {
@@ -158,6 +158,7 @@ inline std::vector<std::uint32_t> SpecializeFragmentOutputs(std::vector<std::uin
             continue;
         }
         if (op == spv::OpEntryPoint && secondColor != 0u) {
+            if (count == std::numeric_limits<std::uint16_t>::max()) throw std::runtime_error("fragment output specialization entry point word count overflow");
             result.push_back(((count + 1u) << 16u) | spv::OpEntryPoint);
             result.insert(result.end(), words.begin() + cursor + 1u, words.begin() + cursor + count);
             result.push_back(secondColor);

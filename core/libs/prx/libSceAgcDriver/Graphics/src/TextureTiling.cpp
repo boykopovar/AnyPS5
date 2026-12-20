@@ -8,6 +8,7 @@
 #include <bit>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <span>
 #include <stdexcept>
 
@@ -76,7 +77,8 @@ BlockLayout GetBlockLayout(TextureTileMode tileMode, std::uint32_t bytesPerEleme
         case TextureTileMode::kGcnDisplay2DPrt:
         case TextureTileMode::kGcnThinPrt:
         case TextureTileMode::kGcnThin2DPrt:
-        case TextureTileMode::kGcnThick1D: {
+        case TextureTileMode::kGcnThick1D:
+        case TextureTileMode::kGcnThick2D: {
             const auto geometry = GcnTiling(tileMode, bytesPerElement);
             return {geometry.blockBytes, geometry.blockWidth, geometry.blockHeight};
         }
@@ -138,7 +140,8 @@ bool GetMipTailLayout(TextureTileMode tileMode, const BlockLayout& block, std::u
         case TextureTileMode::kGcnDisplay2DPrt:
         case TextureTileMode::kGcnThinPrt:
         case TextureTileMode::kGcnThin2DPrt:
-        case TextureTileMode::kGcnThick1D: return false;
+        case TextureTileMode::kGcnThick1D:
+        case TextureTileMode::kGcnThick2D: return false;
         case TextureTileMode::kStandard4KB:
         case TextureTileMode::kD4KB:
         case TextureTileMode::kS4KBX:
@@ -336,6 +339,10 @@ std::array<std::uint32_t, 3> ThickBlockExtent(TextureTileMode tileMode, std::uin
         case TextureTileMode::kS64KBX:
         case TextureTileMode::kD64KBX: return {1u << thick64KB[index][0], 1u << thick64KB[index][1], 1u << thick64KB[index][2]};
         case TextureTileMode::kGcnThick1D: return {8u, 8u, 4u};
+        case TextureTileMode::kGcnThick2D: {
+            const auto geometry = GcnTiling(tileMode, bytesPerElement);
+            return {geometry.blockWidth, geometry.blockHeight, 4u};
+        }
         default: throw std::runtime_error("AGC graphics: thick 3D textures are only supported in SW_4KB_S, SW_4KB_S_X, SW_64KB_S, SW_64KB_S_X and SW_64KB_D_X, not in swizzle mode " + std::to_string(EquationSwizzleMode(tileMode)) + " at " + std::to_string(bytesPerElement) + " bytes per element");
     }
 }
@@ -458,10 +465,15 @@ std::uint32_t GcnLevelSlices(std::uint32_t slices, std::uint32_t level, bool pow
     return pow2Pad ? std::bit_ceil(levelSlices) : levelSlices;
 }
 
+bool GcnMultisampleTiled(TextureTileMode tileMode) {
+    return IsGcnDepthTiled(tileMode) || tileMode == TextureTileMode::kGcnDisplay2D || tileMode == TextureTileMode::kGcnThin2D;
 }
 
-std::vector<TileMipLayout> ComputeGcnMipLayout(TextureTileMode tileMode, std::uint32_t format, std::uint32_t width, std::uint32_t height, std::uint32_t pitch, bool pow2Pad, std::uint32_t mipCount, bool linearGeneral, std::uint32_t layers, bool volume) {
+}
+
+std::vector<TileMipLayout> ComputeGcnMipLayout(TextureTileMode tileMode, std::uint32_t format, std::uint32_t width, std::uint32_t height, std::uint32_t pitch, bool pow2Pad, std::uint32_t mipCount, bool linearGeneral, std::uint32_t layers, bool volume, std::uint32_t samples) {
     Require(layers != 0, "a PS4 surface has at least one slice");
+    Require(samples == 1u || (GcnMultisampleTiled(tileMode) && mipCount == 1u && layers == 1u && !volume), "a PS4 multisampled surface is modeled only as one level and one slice in a depth tile mode or a 2D color tile mode");
     Require(!linearGeneral || tileMode == TextureTileMode::kLinear, "LINEAR_GENERAL is a linear layout");
     Require(width != 0 && height != 0 && pitch >= width, "cannot compute the mip layout of an empty PS4 texture");
     Require(mipCount != 0 && mipCount <= 16u, "texture mip count is out of range");
@@ -482,7 +494,7 @@ std::vector<TileMipLayout> ComputeGcnMipLayout(TextureTileMode tileMode, std::ui
         std::uint32_t macroWidth = 0;
         std::uint32_t splitSlices = 1;
         if (IsGcnMacroTiled(tileMode)) {
-            const auto geometry = GcnTiling(tileMode, bytes);
+            const auto geometry = GcnTiling(tileMode, bytes, samples);
             macro = level == 0 || (rowElements >= geometry.blockWidth && rows >= geometry.blockHeight);
             if (macro) {
                 macroWidth = geometry.blockWidth;
@@ -508,9 +520,9 @@ std::vector<TileMipLayout> ComputeGcnMipLayout(TextureTileMode tileMode, std::ui
         mip.height = TexelLevelDimension(height, level, texelHeight);
         mip.blocksPerRow = macro ? rowElements / macroWidth : micro ? rowElements / 8u : rowElements;
         mip.gcnMicroTiled = micro && IsGcnMacroTiled(tileMode);
-        mip.gcnSplitStride = splitSlices > 1u ? static_cast<std::uint32_t>(static_cast<std::uint64_t>(rowElements) * rows * bytes / splitSlices) : 0u;
-        mip.pitchBytes = rowElements * bytes;
-        mip.tiledSize = static_cast<std::uint64_t>(rowElements) * rows * bytes;
+        mip.gcnSplitStride = splitSlices > 1u ? static_cast<std::uint32_t>(static_cast<std::uint64_t>(rowElements) * rows * bytes * samples / splitSlices) : 0u;
+        mip.pitchBytes = rowElements * bytes * samples;
+        mip.tiledSize = static_cast<std::uint64_t>(rowElements) * rows * bytes * samples;
         mip.linearSize = static_cast<std::uint64_t>(mip.pitchBytes) * mip.height;
         mip.tiledOffset = offset;
         mip.linearOffset = linearOffset;
@@ -523,11 +535,26 @@ std::vector<TileMipLayout> ComputeGcnMipLayout(TextureTileMode tileMode, std::ui
     return mips;
 }
 
-GcnTileGeometry GcnTiling(TextureTileMode tileMode, std::uint32_t bytesPerElement) {
+std::uint32_t GcnDepthTileSplit(TextureTileMode tileMode) {
+    switch (tileMode) {
+        case TextureTileMode::kGcnDepth2D64: return 64u;
+        case TextureTileMode::kGcnDepth2D128: return 128u;
+        case TextureTileMode::kGcnDepth2D256:
+        case TextureTileMode::kGcnDepthPrt256: return 256u;
+        case TextureTileMode::kGcnDepth2D512: return 512u;
+        case TextureTileMode::kGcnDepth2D1K:
+        case TextureTileMode::kGcnDepthPrt1K: return 1024u;
+        default: return 0u;
+    }
+}
+
+GcnTileGeometry GcnTiling(TextureTileMode tileMode, std::uint32_t bytesPerElement, std::uint32_t samples) {
     Require(IsGcnTiled(tileMode), "PS4 tile geometry needs a PS4 tiled mode");
     Require(std::has_single_bit(bytesPerElement) && bytesPerElement <= 16u, "unsupported bytes per element for PS4 tiling");
+    Require(samples == 1u || ((samples == 2u || samples == 4u || samples == 8u) && GcnMultisampleTiled(tileMode)), "PS4 multisampled tiling is only modeled for 2, 4 or 8 samples in a depth tile mode or a 2D color tile mode");
     const auto x = [](std::uint32_t bit) { return 1u << bit; };
     const auto y = [](std::uint32_t bit) { return 1u << (12u + bit); };
+    const auto s = [](std::uint32_t bit) { return 1u << (GcnSampleShift + bit); };
     const std::array<std::uint32_t, 6> thin{x(0), y(0), x(1), y(1), x(2), y(2)};
     const std::array<std::array<std::uint32_t, 6>, 5> display{{
         {x(0), x(1), x(2), y(1), y(0), y(2)}, {x(0), x(1), x(2), y(0), y(1), y(2)}, {x(0), x(1), y(0), x(2), y(1), y(2)},
@@ -535,35 +562,37 @@ GcnTileGeometry GcnTiling(TextureTileMode tileMode, std::uint32_t bytesPerElemen
     }};
     const auto log2Bytes = static_cast<std::uint32_t>(std::countr_zero(bytesPerElement));
     const bool displayOrder = tileMode == TextureTileMode::kGcnDisplay1D || tileMode == TextureTileMode::kGcnDisplay2D || tileMode == TextureTileMode::kGcnDisplayPrt || tileMode == TextureTileMode::kGcnDisplay2DPrt;
-    const auto& order = displayOrder ? display[log2Bytes] : thin;
-    const auto microBytes = 64u * bytesPerElement;
+    const auto z = [](std::uint32_t bit) { return 1u << (24u + bit); };
+    const std::array<std::uint32_t, 8> thick = log2Bytes <= 1u ? std::array<std::uint32_t, 8>{x(0), y(0), x(1), y(1), z(0), z(1), x(2), y(2)} : log2Bytes == 2u ? std::array<std::uint32_t, 8>{x(0), y(0), x(1), z(0), y(1), z(1), x(2), y(2)} : std::array<std::uint32_t, 8>{x(0), y(0), z(0), x(1), y(1), z(1), x(2), y(2)};
+    const bool thickMacro = tileMode == TextureTileMode::kGcnThick2D;
+    const auto log2Samples = static_cast<std::uint32_t>(std::countr_zero(samples));
+    const bool depthOrder = IsGcnDepthTiled(tileMode);
+    std::array<std::uint32_t, 9> order{};
+    if (thickMacro) {
+        std::ranges::copy(thick, order.begin());
+    } else {
+        for (std::uint32_t bit = 0; bit < log2Samples; ++bit) order[(depthOrder ? 0u : 6u) + bit] = s(bit);
+        std::ranges::copy(displayOrder ? display[log2Bytes] : thin, order.begin() + (depthOrder ? log2Samples : 0u));
+    }
+    const auto orderBits = thickMacro ? static_cast<std::uint32_t>(thick.size()) : log2Samples + 6u;
+    const auto microBytes = (thickMacro ? 256u : 64u) * bytesPerElement * samples;
     GcnTileGeometry geometry{};
     if (tileMode == TextureTileMode::kGcnThick1D) {
-        const auto z = [](std::uint32_t bit) { return 1u << (24u + bit); };
-        const std::array<std::uint32_t, 8> thick = log2Bytes <= 1u ? std::array<std::uint32_t, 8>{x(0), y(0), x(1), y(1), z(0), z(1), x(2), y(2)} : log2Bytes == 2u ? std::array<std::uint32_t, 8>{x(0), y(0), x(1), z(0), y(1), z(1), x(2), y(2)} : std::array<std::uint32_t, 8>{x(0), y(0), z(0), x(1), y(1), z(1), x(2), y(2)};
         geometry = {256u * bytesPerElement, 8u, 8u, {}};
         for (std::uint32_t bit = 0; bit < thick.size(); ++bit) geometry.equation[log2Bytes + bit] = thick[bit];
         return geometry;
     }
     if (IsGcnMicroTiled(tileMode)) {
         geometry = {microBytes, 8u, 8u, {}};
-        for (std::uint32_t bit = 0; bit < order.size(); ++bit) geometry.equation[log2Bytes + bit] = order[bit];
+        for (std::uint32_t bit = 0; bit < orderBits; ++bit) geometry.equation[log2Bytes + bit] = order[bit];
         return geometry;
     }
     struct MacroMode { std::uint32_t bankHeight; std::uint32_t banks; std::uint32_t aspect; };
     constexpr std::array<MacroMode, 5> macroModes{{{4u, 16u, 4u}, {2u, 16u, 2u}, {1u, 16u, 2u}, {1u, 16u, 2u}, {1u, 8u, 1u}}};
     constexpr std::array<MacroMode, 5> prtMacroModes{{{8u, 16u, 4u}, {4u, 16u, 4u}, {2u, 16u, 2u}, {1u, 16u, 2u}, {1u, 8u, 1u}}};
-    std::uint32_t tileSplit = std::min(1024u, std::max(256u, 2u * microBytes));
-    switch (tileMode) {
-        case TextureTileMode::kGcnDepth2D64: tileSplit = 64u; break;
-        case TextureTileMode::kGcnDepth2D128: tileSplit = 128u; break;
-        case TextureTileMode::kGcnDepth2D256:
-        case TextureTileMode::kGcnDepthPrt256: tileSplit = 256u; break;
-        case TextureTileMode::kGcnDepth2D512: tileSplit = 512u; break;
-        case TextureTileMode::kGcnDepth2D1K:
-        case TextureTileMode::kGcnDepthPrt1K: tileSplit = 1024u; break;
-        default: break;
-    }
+    std::uint32_t tileSplit = std::min(1024u, std::max(256u, thickMacro ? microBytes : 2u * 64u * bytesPerElement));
+    Require(!thickMacro || microBytes <= tileSplit, "PS4 2D thick tile mode with elements over 4 bytes splits its micro tiles, which is not implemented");
+    if (const auto depthSplit = GcnDepthTileSplit(tileMode); depthSplit != 0u) tileSplit = depthSplit;
     const bool prt = IsGcnPrtTiled(tileMode);
     const bool splitRotation = tileMode != TextureTileMode::kGcnDisplayPrt && tileMode != TextureTileMode::kGcnThinPrt;
     const bool pipe8x16 = tileMode == TextureTileMode::kGcnDisplayPrt || tileMode == TextureTileMode::kGcnThinPrt;
@@ -581,7 +610,8 @@ GcnTileGeometry GcnTiling(TextureTileMode tileMode, std::uint32_t bytesPerElemen
     geometry.blockBytes = macroBytes * pipes * mode.banks;
     const auto elementBits = log2TileBytes - log2Bytes;
     geometry.splitSlices = microBytes / tileBytes;
-    for (auto bit = elementBits; bit < order.size(); ++bit) geometry.splitMasks[bit - elementBits] = order[bit];
+    Require(orderBits - elementBits <= geometry.splitMasks.size(), "a PS4 depth micro tile split into more than 16 slices is not implemented");
+    for (auto bit = elementBits; bit < orderBits; ++bit) geometry.splitMasks[bit - elementBits] = order[bit];
     std::array<std::uint32_t, 16> inner{};
     for (std::uint32_t bit = 0; bit < elementBits; ++bit) inner[log2Bytes + bit] = order[bit];
     auto innerBits = log2TileBytes;
@@ -608,9 +638,69 @@ GcnTileGeometry GcnTiling(TextureTileMode tileMode, std::uint32_t bytesPerElemen
     for (std::uint32_t bit = 0; bit < bankBits; ++bit) geometry.equation[pipeInterleaveBits + log2Pipes + bit] = bank[bit];
     for (auto bit = pipeInterleaveBits; bit < innerBits; ++bit) geometry.equation[bit + log2Pipes + bankBits] = inner[bit];
     geometry.layerBankStep = prt ? 0u : mode.banks / 2u - 1u;
+    geometry.layerThickness = thickMacro ? 4u : 1u;
     geometry.bankMask = mode.banks - 1u;
     geometry.bankShift = pipeInterleaveBits + log2Pipes;
     return geometry;
+}
+
+GcnMultisampleTextureLayout::GcnMultisampleTextureLayout(TextureTileMode tileMode, std::uint32_t elementBytes, std::uint32_t fragments, std::uint32_t width, std::uint32_t height) : elementBytes(elementBytes), fragments(fragments), width(width), height(height) {
+    Require(IsGcnDepthTiled(tileMode) && (elementBytes == 1u || elementBytes == 2u || elementBytes == 4u) && (fragments == 2u || fragments == 4u || fragments == 8u), "PS4 multisampled depth layout needs a 2D or PRT depth tile mode, 1, 2 or 4 bytes and 2, 4 or 8 samples");
+    Require(width != 0u && width <= 16384u && height != 0u && height <= 16384u, "invalid PS4 multisampled depth extent");
+    const auto geometry = GcnTiling(tileMode, elementBytes, fragments);
+    blockWidth = geometry.blockWidth;
+    blockHeight = geometry.blockHeight;
+    blockBytes = geometry.blockBytes;
+    splitSlices = geometry.splitSlices;
+    Require(width % blockWidth == 0u, "PS4 multisampled depth pitch is not a whole number of macro tiles");
+    sliceBytes = static_cast<std::uint64_t>(width / blockWidth) * ((height + blockHeight - 1u) / blockHeight) * blockBytes;
+    const auto bits = [&](std::uint32_t coordinate) {
+        std::uint32_t value = 0u;
+        for (std::uint32_t bit = 0; bit < 16u; ++bit) value |= static_cast<std::uint32_t>(std::popcount(coordinate & geometry.equation[bit]) & 1) << bit;
+        for (std::uint32_t bit = 0; bit < geometry.splitMasks.size(); ++bit) value |= static_cast<std::uint32_t>(std::popcount(coordinate & geometry.splitMasks[bit]) & 1) << (16u + bit);
+        return value;
+    };
+    xBits.resize(width);
+    yBits.resize(height);
+    fragmentBits.resize(fragments);
+    for (std::uint32_t x = 0; x < width; ++x) xBits[x] = bits(x & 0xfffu);
+    for (std::uint32_t y = 0; y < height; ++y) yBits[y] = bits((y & 0xfffu) << 12u);
+    for (std::uint32_t fragment = 0; fragment < fragments; ++fragment) fragmentBits[fragment] = bits(fragment << GcnSampleShift);
+}
+
+std::uint64_t GcnMultisampleTextureLayout::offset(std::uint32_t x, std::uint32_t y, std::uint32_t fragment) const {
+    const auto block = static_cast<std::uint64_t>(y / blockHeight) * (width / blockWidth) + x / blockWidth;
+    const auto bits = xBits[x] ^ yBits[y] ^ fragmentBits[fragment];
+    return (bits >> 16u) * sliceBytes + block * blockBytes + (bits & 0xffffu);
+}
+
+std::uint64_t GcnMultisampleTextureLayout::Offset(std::uint32_t x, std::uint32_t y, std::uint32_t fragment) const {
+    Require(x < width && y < height && fragment < fragments, "PS4 multisampled depth coordinate is outside its extent");
+    return offset(x, y, fragment);
+}
+
+void GcnMultisampleTextureLayout::transfer(std::span<const std::byte> source, std::span<std::byte> destination, bool retile) const {
+    const auto sourceBytes = retile ? LinearBytes() : Bytes();
+    const auto destinationBytes = retile ? Bytes() : LinearBytes();
+    Require(source.size() >= sourceBytes && destination.size() >= destinationBytes, "PS4 multisampled depth transfer buffer is too small");
+    std::uint64_t linear = 0;
+    for (std::uint32_t y = 0; y < height; ++y) {
+        for (std::uint32_t x = 0; x < width; ++x) {
+            for (std::uint32_t fragment = 0; fragment < fragments; ++fragment) {
+                const auto tiled = offset(x, y, fragment);
+                std::memcpy(destination.data() + (retile ? tiled : linear), source.data() + (retile ? linear : tiled), elementBytes);
+                linear += elementBytes;
+            }
+        }
+    }
+}
+
+void GcnMultisampleTextureLayout::Detile(std::span<const std::byte> source, std::span<std::byte> destination) const {
+    transfer(source, destination, false);
+}
+
+void GcnMultisampleTextureLayout::TileHoisted(std::span<const std::byte> source, std::span<std::byte> destination) const {
+    transfer(source, destination, true);
 }
 
 namespace {
@@ -622,6 +712,9 @@ SurfaceGeometry describeGcnVolume(const GuestTextureResource& descriptor) {
     const auto texelHeight = BlockHeight(descriptor.format);
     Require(texelWidth == 1u && texelHeight == 1u, "PS4 block-compressed volumes are tiled thin, which is not implemented");
     const auto depth = descriptor.depthOrLastArray + 1u;
+    const bool macro = IsGcnMacroTiled(descriptor.tileMode);
+    Require(!macro || descriptor.mipCount == 1u, "PS4 2D thick volumes with several mip levels are not implemented");
+    const auto block = macro ? GcnTiling(descriptor.tileMode, bytes) : GcnTileGeometry{0u, 8u, 8u, {}};
     SurfaceGeometry geometry;
     geometry.mips.resize(descriptor.mipCount);
     std::uint64_t offset = 0, linearOffset = 0;
@@ -635,8 +728,8 @@ SurfaceGeometry describeGcnVolume(const GuestTextureResource& descriptor) {
             levelDepth = std::bit_ceil(levelDepth);
         }
         const bool thin = level != 0 && levelDepth < 4u;
-        auto rowElements = AlignUp(levelWidth, 8u);
-        const auto rows = AlignUp(levelHeight, 8u);
+        auto rowElements = AlignUp(levelWidth, block.blockWidth);
+        const auto rows = AlignUp(levelHeight, block.blockHeight);
         if (thin) while ((rowElements * rows * bytes) % 256u != 0) rowElements += 8u;
         const auto thickness = thin ? 1u : 4u;
         const auto slabs = (levelDepth + thickness - 1u) / thickness;
@@ -644,7 +737,7 @@ SurfaceGeometry describeGcnVolume(const GuestTextureResource& descriptor) {
         auto& mip = geometry.mips[level];
         mip.width = TexelLevelDimension(descriptor.width, level, texelWidth);
         mip.height = TexelLevelDimension(descriptor.height, level, texelHeight);
-        mip.blocksPerRow = rowElements / 8u;
+        mip.blocksPerRow = rowElements / block.blockWidth;
         mip.pitchBytes = rowElements * bytes;
         mip.tiledSize = static_cast<std::uint64_t>(rowElements) * rows * thickness * bytes;
         mip.gcnMicroTiled = thin;
@@ -665,10 +758,23 @@ SurfaceGeometry describeGcnVolume(const GuestTextureResource& descriptor) {
     return geometry;
 }
 
+SurfaceGeometry describeGcnMultisampled(const GuestTextureResource& descriptor) {
+    Require(GcnMultisampleTiled(descriptor.tileMode), "PS4 multisampled textures outside the depth tile modes and the 2D color tile modes are not implemented");
+    Require(descriptor.samples == 2u || descriptor.samples == 4u || descriptor.samples == 8u, "a PS4 multisampled texture of " + std::to_string(descriptor.samples) + " samples is not implemented");
+    Require(descriptor.mipCount == 1u && descriptor.baseArray == 0u && descriptor.depthOrLastArray == 0u, "PS4 multisampled texture mip levels or array layers are not implemented");
+    Require(!IsBlockCompressed(descriptor.format), "a PS4 multisampled block-compressed texture is not implemented");
+    SurfaceGeometry geometry;
+    geometry.mips = ComputeGcnMipLayout(descriptor.tileMode, descriptor.format, descriptor.width, descriptor.height, descriptor.gcnPitch, descriptor.gcnPow2Pad, 1u, false, 1u, false, descriptor.samples);
+    geometry.guestBytes = geometry.mips[0].tiledSize;
+    geometry.layerBytes = geometry.guestBytes;
+    geometry.sliceLinearBytes = geometry.mips[0].linearSize;
+    return geometry;
+}
+
 SurfaceGeometry describeGcnSurface(const GuestTextureResource& descriptor) {
     Require(!IsGcnThick(descriptor.tileMode) || descriptor.dimension == TextureDimension::k3D, "PS4 thick tile modes are only implemented for 3D textures");
     if (IsGcnThick(descriptor.tileMode)) return describeGcnVolume(descriptor);
-    Require(descriptor.dimension != TextureDimension::k2DMsaa, "PS4 multisampled textures are not implemented");
+    if (descriptor.dimension == TextureDimension::k2DMsaa) return describeGcnMultisampled(descriptor);
     const bool volume = descriptor.dimension == TextureDimension::k3D;
     const bool layered = volume || descriptor.dimension == TextureDimension::k2DArray || descriptor.dimension == TextureDimension::k1DArray || descriptor.dimension == TextureDimension::kCube;
     SurfaceGeometry geometry;
@@ -762,6 +868,22 @@ std::uint64_t DescribeSurfaceGuestBytes(const GuestTextureResource& descriptor) 
 
 std::uint64_t SurfaceGuestBytes(const GuestTextureResource& descriptor) {
     return RuntimeSwitches::Set(RuntimeSwitch::NoSizeOnlySurfaceBytes) ? DescribeSurface(descriptor).guestBytes : DescribeSurfaceGuestBytes(descriptor);
+}
+
+std::optional<MinLodResidency> MinLodResidentLevels(const GuestTextureResource& descriptor) {
+    if (descriptor.baseLevel != 0u || descriptor.dccAddress != 0u || descriptor.samples != 1u || descriptor.gcnPitch != 0u) return std::nullopt;
+    if (descriptor.dimension != TextureDimension::k2D && descriptor.dimension != TextureDimension::k2DArray) return std::nullopt;
+    const auto clamp = static_cast<std::uint32_t>(EffectiveMinLod(descriptor));
+    if (clamp == 0u) return std::nullopt;
+    const auto geometry = DescribeSurface(descriptor);
+    if (geometry.thick || geometry.levelMajor || geometry.layers != 1u || clamp >= geometry.mips.size()) return std::nullopt;
+    std::uint64_t resident = 0;
+    for (std::size_t level = clamp; level < geometry.mips.size(); ++level) resident = std::max(resident, geometry.mips[level].tiledOffset + geometry.mips[level].tiledSize);
+    for (std::uint32_t level = 0; level < clamp; ++level) {
+        if (geometry.mips[level].tail || geometry.mips[level].tiledOffset < resident) return std::nullopt;
+    }
+    if (resident == 0u || resident >= geometry.guestBytes) return std::nullopt;
+    return MinLodResidency{clamp, resident};
 }
 
 bool LevelsFitAllocation(const GuestTextureResource& surface, std::uint32_t levels) {
