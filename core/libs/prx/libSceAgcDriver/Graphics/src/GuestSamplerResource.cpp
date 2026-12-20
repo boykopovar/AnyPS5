@@ -155,7 +155,7 @@ GuestSamplerResource decodeSamplerResource(std::span<const std::uint32_t> words,
                 border = integerBorder ? VK_BORDER_COLOR_INT_TRANSPARENT_BLACK : VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK;
                 break;
             }
-            Require(tableColor != nullptr, "guest sampler descriptor reads border color table entry " + std::to_string(words[3] & 0xfffu) + ", which was not read from the table");
+            if (tableColor == nullptr) Require(false, "guest sampler descriptor reads border color table entry " + std::to_string(words[3] & 0xfffu) + ", which was not read from the table");
             Require(!integerBorder, "guest sampler descriptor reads an integer border color from the border color table, which is not implemented");
             border = VK_BORDER_COLOR_FLOAT_CUSTOM_EXT;
             break;

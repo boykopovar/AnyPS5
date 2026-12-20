@@ -2,6 +2,7 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/FrameCapture.hpp"
 #include "prx/libSceAgcDriver/Execution/include/FrameRecorder.hpp"
+#include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Pm4.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VideoOutput.hpp"
 #include "prx/libSceAgcDriver/Submit/include/Dcb.hpp"
@@ -454,6 +455,27 @@ void testRecorderBeforeFirstSubmission(const std::string& mode) {
     const std::array<std::uint32_t, 5> write{0xc0033700u, 0x00100200u, static_cast<std::uint32_t>(address), static_cast<std::uint32_t>(address >> 32u), 1u};
     std::memcpy(block, write.data(), sizeof(write));
     const Packet packet{reinterpret_cast<std::uint32_t*>(block), static_cast<std::uint32_t>(write.size()), 0, {}};
+    if (mode == "before_failure") {
+        const auto callsDirectory = directory / FrameCaptureWriter::CallsName;
+        std::filesystem::create_directories(callsDirectory);
+        { std::ofstream(callsDirectory / "occupied").put('x'); }
+        bool failed = false;
+        bool accepted = false;
+        try {
+            recorder->Submit(packet, 0, [&] { accepted = true; });
+        } catch (const std::runtime_error& failure) {
+            failed = std::string_view(failure.what()).find("cannot create the capture files") != std::string_view::npos;
+        }
+        check(failed && !accepted, "a capture startup with an unwritable calls file was accepted");
+        constexpr std::size_t PageBytes = 4096;
+        const auto page = reinterpret_cast<std::uintptr_t>(block);
+        AgcDriver::GuestMemory::SeedComparedPages(page, std::span<const std::byte>(block, PageBytes));
+        block[PageBytes - 1] ^= std::byte{1};
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> changed;
+        AgcDriver::GuestMemory::ChangedComparedPages(page, PageBytes, changed);
+        check(changed.empty(), "failed capture startup left page comparison enabled");
+        return;
+    }
     if (mode == "before_prior") {
         driver.Submit(&packet, 0);
         AgcDriverWaitIdle_nid_postfix();

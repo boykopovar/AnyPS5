@@ -7,7 +7,7 @@
 
 namespace ShaderRecompiler::ImageTableAbi {
 
-inline constexpr std::uint32_t Version = 4;
+inline constexpr std::uint32_t Version = 5;
 
 inline constexpr std::uint32_t HeaderVersion = 0;
 inline constexpr std::uint32_t HeaderElementBase = 1;
@@ -38,6 +38,13 @@ inline constexpr std::uint32_t SamplerRecordFlags = 0;
 inline constexpr std::uint32_t SamplerRecordElement = 1;
 inline constexpr std::uint32_t SamplerRecordWords = 2;
 inline constexpr std::uint32_t SamplerEntryElements = 4;
+inline constexpr std::uint32_t SamplerBorderEntryElements = 5;
+inline constexpr std::uint32_t SamplerHasIntegerBorderFlag = 1u;
+
+constexpr bool SamplerClampsToBorder(std::uint32_t dword0) {
+    const auto clamp = [](std::uint32_t raw) { return raw == 4u || raw == 6u; };
+    return clamp(dword0 & 0x7u) || clamp((dword0 >> 3u) & 0x7u) || clamp((dword0 >> 6u) & 0x7u);
+}
 
 inline constexpr std::uint32_t NullCode = 0;
 inline constexpr std::uint32_t PoisonFlag = 0x80000000u;

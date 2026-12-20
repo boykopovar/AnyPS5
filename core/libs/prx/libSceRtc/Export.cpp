@@ -168,6 +168,10 @@ bool hostLocalTime(std::time_t seconds, std::tm& local) {
 }
 
 std::int64_t localOffsetSeconds(std::uint64_t utcTick) {
+    std::int32_t guestMinutesEast = 0;
+    std::int32_t guestDaylightMinutes = 0;
+    if (StoredGuestTimezone_nid_no_patch(&guestMinutesEast, &guestDaylightMinutes))
+        return (static_cast<std::int64_t>(guestMinutesEast) + guestDaylightMinutes) * 60;
     constexpr std::int64_t GREGORIAN_CYCLE_SECONDS = 146097LL * 86400;
     const auto elapsed = std::chrono::microseconds{static_cast<std::int64_t>(utcTick) - static_cast<std::int64_t>(UNIX_EPOCH_TICK)};
     auto seconds = static_cast<std::time_t>(std::chrono::floor<std::chrono::seconds>(elapsed).count());
@@ -190,7 +194,9 @@ constexpr const char* WEEKDAY_NAMES[] = {"Sun", "Mon", "Tue", "Wed", "Thu", "Fri
 constexpr const char* MONTH_NAMES[] = {"Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
 
 int localOffsetMinutes(const RtcTick& utc) {
-    return static_cast<int>(localOffsetSeconds(utc.tick) / 60);
+    const std::int64_t minutes = localOffsetSeconds(utc.tick) / 60;
+    if (minutes < std::numeric_limits<int>::min() || minutes > std::numeric_limits<int>::max()) return std::numeric_limits<int>::max();
+    return static_cast<int>(minutes);
 }
 
 template <typename T>
@@ -458,7 +464,7 @@ extern "C" {
 int APS5_VABI sceRtcCheckValid(const RtcDateTime* time) {
     if (!time) return SCE_RTC_ERROR_INVALID_POINTER;
     RtcDateTime localTime{};
-    if (!readGuest(time, localTime)) return SCE_RTC_ERROR_INVALID_POINTER;
+    if (!readGuest(time, localTime)) GuestFault_nid_no_patch(__func__);
     return validate(&localTime);
 }
 
@@ -746,7 +752,12 @@ int APS5_VABI sceRtcParseDateTime(RtcTick* utc, const char* date_time) {
 }
 
 int APS5_VABI sceRtcTickAddTicks(RtcTick* dst, const RtcTick* src, int64_t ticks) {
-    return addTicksWrapping(dst, src, ticks, 1);
+    if (!dst || !src) return SCE_RTC_ERROR_INVALID_POINTER;
+    RtcTick source{};
+    if (!readGuest(src, source)) return SCE_RTC_ERROR_INVALID_POINTER;
+    const RtcTick result{source.tick + static_cast<std::uint64_t>(ticks)};
+    if (!writeGuest(dst, &result, sizeof(result))) GuestFault_nid_no_patch(__func__);
+    return 0;
 }
 
 int APS5_VABI sceRtcTickAddMicroseconds(RtcTick* dst, const RtcTick* src, int64_t usec) {

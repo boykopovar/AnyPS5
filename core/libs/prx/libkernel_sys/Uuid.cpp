@@ -83,6 +83,15 @@ void GenerateUuidV1(GuestUuid* destination, int count) {
     }
 }
 
+struct UuidgenRegistration {
+    UuidgenRegistration() { RegisterUuidgen_nid_no_patch(&uuidgen_nid_postfix); }
+    ~UuidgenRegistration() { RegisterUuidgen_nid_no_patch(nullptr); }
+    UuidgenRegistration(const UuidgenRegistration&) = delete;
+    UuidgenRegistration& operator=(const UuidgenRegistration&) = delete;
+};
+
+const UuidgenRegistration uuidgenRegistration;
+
 }
 
 extern "C" {

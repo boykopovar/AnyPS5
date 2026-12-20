@@ -81,6 +81,17 @@ struct PipelineJournalCounters {
 void RecordGraphicsPipeline(const GraphicsPipelineRecipe& recipe, std::span<const CompiledShader> shaders);
 void RecordComputePipeline(const ShaderRecompiler::RecompileResult& shader, bool pushConstants);
 void FlushPipelineJournal();
+struct JournalComputePipeline {
+    ShaderRecompiler::PipelineIdentity identity;
+    bool pushConstants = false;
+    std::uint64_t moduleOffset = 0;
+    std::uint64_t modulePayloadBytes = 0;
+    std::uint64_t modulePayloadHash = 0;
+    std::uint32_t moduleBytes = 0;
+    std::uint64_t device = 0;
+};
+[[nodiscard]] std::vector<JournalComputePipeline> ReadJournalComputePipelines(const std::filesystem::path& path);
+[[nodiscard]] std::shared_ptr<const ShaderRecompiler::RecompileResult> ReadJournalComputeModule(const std::filesystem::path& path, const JournalComputePipeline& pipeline);
 void ReportPipelineJournal();
 
 // Cancel stops the threads taking further entries (the pipeline each is building completes);
@@ -97,8 +108,6 @@ struct PipelineJournalHooks {
     std::function<bool(const ShaderRecompiler::RecompileResult& shader, bool pushConstants)> compute;
 };
 
-// The journal belongs to the device that wrote it, named by the same properties as the driver's
-// pipeline cache file; a replay for another device starts the file over.
 [[nodiscard]] std::uint64_t PipelineJournalDeviceFingerprint(const VkPhysicalDeviceProperties& properties);
 [[nodiscard]] std::shared_ptr<PipelineJournalReplay> StartPipelineJournalReplay(const Context& context, std::uint64_t deviceFingerprint, PipelineJournalHooks hooks);
 
