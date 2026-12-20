@@ -106,42 +106,50 @@ int RunEmulate(const char* libcPath) {
 
     if (!HasNativeMwaitx()) {
         const std::uint8_t prefixedAddr32Stub[] = {
+            0x53,
             0x67, 0x0f, 0x01, 0xfa,
             0x64, 0x67, 0x48, 0x0f, 0x01, 0xfa,
+            0xbb, 0x01, 0x00, 0x00, 0x00,
+            0xb9, 0x02, 0x00, 0x00, 0x00,
             0x0f, 0x01, 0xfb,
             0xb8, 0xef, 0xbe, 0xad, 0xde,
+            0x5b,
             0xc3,
         };
         std::uint8_t* addr32Entry = pages + pageSize - sizeof(prefixedAddr32Stub);
         std::memcpy(addr32Entry, prefixedAddr32Stub, sizeof(prefixedAddr32Stub));
         FlushInstructionCache(GetCurrentProcess(), addr32Entry, sizeof(prefixedAddr32Stub));
 
-        std::uint64_t observed[6]{};
+        std::uint64_t observed[7]{};
+        std::uint64_t raxReg = reinterpret_cast<std::uintptr_t>(watchedLine);
+        std::uint64_t rcxReg = 0;
+        std::uint64_t rdxReg = 0;
         asm volatile(
             "movabs $0x1111222233334444, %%r8\n\t"
             "movabs $0x5555666677778888, %%r9\n\t"
             "movabs $0x9999aaaabbbbcccc, %%r10\n\t"
             "movabs $0xddddeeeeffff0000, %%r11\n\t"
-            "movabs $0x0123456789abcdef, %%rdx\n\t"
             "sub $32, %%rsp\n\t"
-            "call *%%rcx\n\t"
+            "call *%4\n\t"
             "add $32, %%rsp\n\t"
-            "mov %%rax, 0(%0)\n\t"
-            "mov %%r8, 8(%0)\n\t"
-            "mov %%r9, 16(%0)\n\t"
-            "mov %%r10, 24(%0)\n\t"
-            "mov %%r11, 32(%0)\n\t"
-            "mov %%rdx, 40(%0)\n\t"
-            :
-            : "S"(observed), "c"(addr32Entry)
-            : "rax", "rdx", "r8", "r9", "r10", "r11", "cc", "memory");
+            "mov %%rax, 0(%3)\n\t"
+            "mov %%r8, 8(%3)\n\t"
+            "mov %%r9, 16(%3)\n\t"
+            "mov %%r10, 24(%3)\n\t"
+            "mov %%r11, 32(%3)\n\t"
+            "mov %%rdx, 40(%3)\n\t"
+            "mov %%rcx, 48(%3)\n\t"
+            : "+a"(raxReg), "+c"(rcxReg), "+d"(rdxReg)
+            : "S"(observed), "D"(addr32Entry)
+            : "r8", "r9", "r10", "r11", "cc", "memory");
         if (observed[0] != 0xdeadbeefu || observed[1] != 0x1111222233334444ull || observed[2] != 0x5555666677778888ull ||
-            observed[3] != 0x9999aaaabbbbccccull || observed[4] != 0xddddeeeeffff0000ull || observed[5] != 0x0123456789abcdefull) {
+            observed[3] != 0x9999aaaabbbbccccull || observed[4] != 0xddddeeeeffff0000ull || observed[5] != 0u || observed[6] != 2u) {
             std::fprintf(stderr,
-                "prefixed/register preservation check failed: rax=0x%llx r8=0x%llx r9=0x%llx r10=0x%llx r11=0x%llx rdx=0x%llx\n",
+                "prefixed/register preservation check failed: rax=0x%llx r8=0x%llx r9=0x%llx r10=0x%llx r11=0x%llx rdx=0x%llx rcx=0x%llx\n",
                 static_cast<unsigned long long>(observed[0]), static_cast<unsigned long long>(observed[1]),
                 static_cast<unsigned long long>(observed[2]), static_cast<unsigned long long>(observed[3]),
-                static_cast<unsigned long long>(observed[4]), static_cast<unsigned long long>(observed[5]));
+                static_cast<unsigned long long>(observed[4]), static_cast<unsigned long long>(observed[5]),
+                static_cast<unsigned long long>(observed[6]));
             VirtualFree(pages, 0, MEM_RELEASE);
             return 1;
         }

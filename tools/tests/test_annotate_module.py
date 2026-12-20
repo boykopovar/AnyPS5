@@ -536,6 +536,71 @@ class AnnotateModuleTests(unittest.TestCase):
                 self.annotate(build_module(code=code, symbols=[(EXPORT_NAME, section, kind, target)], relocations=()))
                 self.assertNotIn("; ->", instruction(self.read(".asm").splitlines(), "call"))
 
+    def test_listing_names_lifecycle_targets_before_unwind_ranges(self):
+        code = b"\xe8\x05\x00\x00\x00\xe9\x00\x00\x00\x00\x90\xc3"
+        target = CODE_ADDRESS + 10
+        image = unwind_image([target], code=code, relocations=())
+        self.annotate(append_dynamic_tags(image, [(12, target), (13, EXPORT_ADDRESS)]))
+        listing = self.read(".asm").splitlines()
+        self.assertEqual(listing[listing.index("; ===== elf_init") + 1], instruction(listing, "nop"))
+        for mnemonic in ("call", "jmp"):
+            self.assertTrue(instruction(listing, mnemonic).endswith("; -> elf_init"), listing)
+        self.assertIn("; ===== export " + EXPORT_NAME, listing)
+        self.assertNotIn("elf_fini", self.read(".asm"))
+        self.assertNotIn("unwind_", self.read(".asm"))
+        self.assertNotIn("elf_init", self.read(".exports.txt"))
+
+    def test_listing_names_relocated_and_stored_lifecycle_aliases(self):
+        code = b"\xe8\x00\x00\x00\x00\xc3"
+        target = CODE_ADDRESS + 5
+        image = build_module(code=code, symbols=(), relocations=(), tags=DEFAULT_TAGS + (7, 8), values={8: 24})
+        image = bytearray(append_dynamic_tags(image, [(25, DATA_ADDRESS + 0x600), (27, 16), (13, target)]))
+        struct.pack_into("<QQq", image, 0x2200, DATA_ADDRESS + 0x600, 8, target)
+        struct.pack_into("<Q", image, 0x2608, target)
+        self.annotate(image)
+        listing = self.read(".asm").splitlines()
+        names = "elf_fini, elf_init_array_0, elf_init_array_1"
+        self.assertIn("; ===== " + names, listing)
+        self.assertTrue(instruction(listing, "call").endswith("; -> " + names), listing)
+
+    def test_listing_ignores_array_targets_inside_instructions_and_at_stubs(self):
+        image = bytearray(append_dynamic_tags(build_module(), [(25, DATA_ADDRESS + 0x600), (27, 16)]))
+        struct.pack_into("<QQ", image, 0x2600, CODE_ADDRESS, CALL_ADDRESS + 1)
+        self.annotate(image)
+        listing = self.read(".asm").splitlines()
+        self.assertNotIn("elf_init", self.read(".asm"))
+        self.assertTrue(instruction(listing, "call").endswith("; -> " + IMPORT_NAME))
+
+    def test_listing_restarts_at_dynamic_entries_after_padding(self):
+        image = build_module(code=b"\x00\x90\xc3\x00\x90\xc3", symbols=(), relocations=())
+        self.annotate(append_dynamic_tags(image, [(13, CODE_ADDRESS + 4), (12, CODE_ADDRESS + 1)]))
+        listing = self.read(".asm").splitlines()
+        for name, address in (("elf_init", CODE_ADDRESS + 1), ("elf_fini", CODE_ADDRESS + 4)):
+            line = listing[listing.index("; ===== " + name) + 1]
+            self.assertEqual(int(line.split(":")[0], 16), address)
+            self.assertIn("nop", line)
+
+    def test_listing_labels_tlsdesc_and_only_executable_preinit_arrays(self):
+        image = build_module(code=b"\x90\xc3", symbols=(), relocations=())
+        image = bytearray(append_dynamic_tags(image, [(annotate_module.DT_TLSDESC_PLT, CODE_ADDRESS),
+                                                      (32, DATA_ADDRESS + 0x600), (33, 8)]))
+        struct.pack_into("<Q", image, 0x2600, CODE_ADDRESS + 1)
+        self.annotate(image)
+        self.assertIn("; ===== elf_tlsdesc_plt", self.read(".asm"))
+        self.assertNotIn("elf_preinit_array", self.read(".asm"))
+        struct.pack_into("<H", image, 16, 2)
+        self.annotate(image)
+        self.assertIn("; ===== elf_preinit_array_0", self.read(".asm"))
+
+    def test_malformed_lifecycle_array_keeps_the_listing(self):
+        image = append_dynamic_tags(build_module(), [(12, CALL_ADDRESS), (25, DATA_ADDRESS), (27, 9)])
+        warning = io.StringIO()
+        with contextlib.redirect_stderr(warning):
+            self.annotate(image)
+        self.assertIn("DT_INIT_ARRAYSZ", warning.getvalue())
+        self.assertIn("; ===== elf_init", self.read(".asm"))
+        self.assertIn("; ===== export " + EXPORT_NAME, self.read(".asm"))
+
     def test_listing_names_calls_and_jumps_to_unnamed_unwind_ranges(self):
         private = CODE_ADDRESS + 10
         code = b"\xe8\x05\x00\x00\x00\xe9\x00\x00\x00\x00\x90\xc3"

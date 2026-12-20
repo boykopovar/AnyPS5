@@ -321,10 +321,18 @@ void FrameCaptureWriter::Finish(std::string_view header) {
     requireCapture(calls.good() && memory.good(), "cannot flush the capture files in " + directory.string());
     calls.close();
     memory.close();
-    std::ofstream file(directory / HeaderName, std::ios::binary | std::ios::trunc);
-    file.write(header.data(), static_cast<std::streamsize>(header.size()));
-    file.flush();
-    requireCapture(file.good(), "cannot write " + (directory / HeaderName).string());
+    const auto published = directory / HeaderName;
+    auto partial = published;
+    partial += ".partial";
+    {
+        std::ofstream file(partial, std::ios::binary | std::ios::trunc);
+        file.write(header.data(), static_cast<std::streamsize>(header.size()));
+        file.flush();
+        requireCapture(file.good(), "cannot write " + partial.string());
+    }
+    std::error_code error;
+    std::filesystem::rename(partial, published, error);
+    requireCapture(!error, "cannot publish " + published.string() + ": " + error.message());
 }
 
 std::uint64_t FrameCaptureWriter::RawBytes() const {

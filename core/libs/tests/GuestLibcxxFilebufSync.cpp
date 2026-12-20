@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <limits>
 #include <new>
 #include <stdexcept>
 #include <string_view>
@@ -33,14 +34,14 @@ struct FilebufMethods {
 };
 
 struct CodecvtMethods {
-    void* beforeOut[3]{};
+    GuestLocale::LibcxxFacetVtable facet{};
     int (APS5_VABI* out)(const void*, ConversionState*, const char*, const char*, const char**,
                         char*, char*, char**){};
     int (APS5_VABI* in)(const void*, ConversionState*, const char*, const char*, const char**,
                        char*, char*, char**){};
     int (APS5_VABI* unshift)(const void*, ConversionState*, char*, char*, char**){};
     int (APS5_VABI* encoding)(const void*){};
-    void* alwaysNoconv{};
+    bool (APS5_VABI* alwaysNoconv)(const void*){};
     int (APS5_VABI* length)(const void*, ConversionState*, const char*, const char*, std::size_t){};
 };
 
@@ -661,6 +662,90 @@ void CheckSyncWithOverflow(const char* path) {
     RequireBytes(file, "ABxy");
 }
 
+int APS5_VABI FailedImbueSync(Filebuf* buffer) {
+    buffer->conversion.back() = std::byte{0x64};
+    return -1;
+}
+
+bool APS5_VABI UsesConversion(const void*) { return false; }
+
+void APS5_VABI RetainImbueFixture(GuestLocale::LibcxxFacet*) {}
+
+void MarkAreas(Filebuf& buffer, char* bytes) {
+    buffer.getBegin = buffer.putBegin = bytes;
+    buffer.getCurrent = buffer.putCurrent = bytes + 1;
+    buffer.getEnd = buffer.putEnd = bytes + 2;
+}
+
+bool EmptyAreas(const Filebuf& buffer) {
+    return !buffer.getBegin && !buffer.getCurrent && !buffer.getEnd &&
+           !buffer.putBegin && !buffer.putCurrent && !buffer.putEnd;
+}
+
+void CheckImbue() {
+    const FilebufMethods methods{.sync = FailedImbueSync};
+    const CodecvtMethods conversion{.facet = {nullptr, nullptr, RetainImbueFixture}, .alwaysNoconv = UsesConversion};
+    GuestLocale::LibcxxFacet facet{&conversion.facet, 0};
+    const auto* const classic = _ZNSt3__16locale7classicEv_nid_postfix();
+    auto* const id = &_ZNSt3__17codecvtIcc11__mbstate_tE2idE_nid_postfix;
+    const auto* const classicFacet = _ZNKSt3__16locale9use_facetERNS0_2idE_nid_postfix(classic, id);
+    GuestLocale::LibcxxLocale converted{};
+    _ZNSt3__16locale14__install_ctorERKS0_PNS0_5facetEl_nid_postfix(
+        &converted, classic, &facet, _ZNSt3__16locale2id5__getEv_nid_postfix(id));
+    const auto imbue = _ZNSt3__113basic_filebufIcNS_11char_traitsIcEEE5imbueERKNS_6localeE_nid_postfix;
+
+    char borrowed[16]{};
+    Filebuf buffer{.methods = &methods, .external = borrowed, .externalSize = sizeof(borrowed), .noConversion = 1};
+    MarkAreas(buffer, borrowed);
+    imbue(&buffer, classic);
+    Require(buffer.codecvt == reinterpret_cast<const Codecvt*>(classicFacet) && buffer.noConversion &&
+            buffer.getCurrent == borrowed + 1 && buffer.putCurrent == borrowed + 1 &&
+            buffer.conversion.back() == std::byte{0x64},
+            "synchronize before installing the real classic facet and preserve areas with the same conversion mode");
+
+    imbue(&buffer, &converted);
+    Require(buffer.codecvt == reinterpret_cast<const Codecvt*>(&facet) && !buffer.noConversion && EmptyAreas(buffer) &&
+            buffer.internal == borrowed && buffer.internalSize == sizeof(borrowed) && !buffer.ownsInternal &&
+            buffer.external && buffer.external != borrowed && buffer.externalSize == sizeof(borrowed) &&
+            buffer.ownsExternal, "move borrowed raw storage to the internal side when conversion begins");
+    MarkAreas(buffer, borrowed);
+    buffer.externalCurrent = buffer.external;
+    buffer.externalEnd = buffer.external + 1;
+    imbue(&buffer, classic);
+    Require(buffer.noConversion && EmptyAreas(buffer) && buffer.external == borrowed &&
+            buffer.externalSize == sizeof(borrowed) && !buffer.ownsExternal &&
+            !buffer.internal && !buffer.internalSize && !buffer.ownsInternal &&
+            !buffer.externalCurrent && !buffer.externalEnd,
+            "restore borrowed raw storage and drop pointers into the released conversion buffer");
+
+    for (bool embedded : {false, true}) {
+        Filebuf owned{.methods = &methods, .noConversion = 1};
+        Setbuf(&owned, nullptr, embedded ? 0 : 24);
+        auto* const original = owned.external;
+        imbue(&owned, &converted);
+        Require(owned.external == original && owned.internal && owned.internal != original &&
+                owned.internalSize == owned.externalSize && owned.ownsInternal && owned.ownsExternal == !embedded,
+                "keep the existing external buffer and allocate a separate internal buffer");
+        auto* const internal = owned.internal;
+        imbue(&owned, classic);
+        Require(owned.external == internal && owned.ownsExternal && !owned.internal && !owned.ownsInternal,
+                "transfer owned internal storage to the raw side");
+        Setbuf(&owned, nullptr, 0);
+    }
+
+    buffer.externalSize = std::numeric_limits<std::size_t>::max();
+    bool failed = false;
+    try {
+        imbue(&buffer, &converted);
+    } catch (const std::bad_alloc&) {
+        failed = true;
+    }
+    Require(failed && buffer.external == borrowed && !buffer.internal && !buffer.ownsExternal &&
+            buffer.noConversion && buffer.codecvt == reinterpret_cast<const Codecvt*>(classicFacet),
+            "allocation failure keeps the previous buffers and facet");
+    _ZNSt3__16localeD1Ev_nid_postfix(&converted);
+}
+
 void CheckSetbuf() {
     char caller[32]{};
     Filebuf buffer{.getBegin = caller, .getCurrent = caller + 1, .getEnd = caller + 5,
@@ -835,6 +920,12 @@ void CheckInput(const char* path, const InputCase& fixture) {
 }
 
 int main(int argc, char** argv) {
+    if (argc == 2 && std::string_view(argv[1]) == "--imbue") {
+        ApplicationHeapInitialize_nid_no_patch(ApplicationEmptyProcessParameters_nid_no_patch());
+        CheckImbue();
+        std::puts("PASS: libc++ filebuf imbue");
+        return 0;
+    }
     if (argc == 3 && std::string_view(argv[2]) == "--putback") {
         CheckPutback(argv[1]);
         CheckPutbackAfterRefill(argv[1]);

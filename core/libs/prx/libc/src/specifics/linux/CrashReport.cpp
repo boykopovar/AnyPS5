@@ -3,7 +3,9 @@
 #include "prx/libc/include/ClwbEmulation.hpp"
 #include "prx/libc/include/Shutdown.hpp"
 #include "prx/libc/include/CrashText.hpp"
+#include "prx/libc/include/SyncTrace.hpp"
 #include "prx/libc/include/FailureReport.hpp"
+#include "prx/libc/include/HangWatchdogConfig.hpp"
 #include "prx/libc/include/HostFault.hpp"
 #include "prx/libc/include/LogFile.hpp"
 #include "prx/libc/include/MonitorxEmulation.hpp"
@@ -42,12 +44,12 @@ struct Mapping {
 };
 
 struct sigaction g_previous[std::size(FatalSignals)]{};
+std::atomic<bool> g_oneShotClaimed[std::size(FatalSignals)]{};
 Mapping g_mappings[MappingCapacity];
 std::size_t g_mappingCount = 0;
 bool g_mappingsTruncated = false;
 std::atomic<bool> g_reporting{false};
 bool g_monitorxEmulation = true;
-std::atomic<bool> g_sigillOneshotDispatched{false};
 alignas(16) unsigned char g_alternateStack[64 * 1024];
 bool g_clwbTrace = false;
 std::atomic<unsigned long long> g_clwbEmulated{0};
@@ -369,35 +371,34 @@ bool TryEmulateMonitorx(const siginfo_t* info, void* context) noexcept {
 
 void OnFatalSignal(int signal, siginfo_t* info, void* context) {
     if (GuestFaultCopy::Resume(info, context)) return;
-    if (signal == SIGILL && TryEmulateMonitorx(info, context)) return;
     if (HandleClwb(signal, context)) return;
+    if (signal == SIGILL && TryEmulateMonitorx(info, context)) return;
     const int savedErrno = errno;
     if (!g_reporting.exchange(true, std::memory_order_acq_rel)) {
         Report(signal, info, static_cast<const ucontext_t*>(context));
         ReportCallTrace();
+        SyncTraceReportRing_nid_no_patch();
         g_reporting.store(false, std::memory_order_release);
     } else {
         const timespec pause{0, 1000000};
         for (int waited = 0; waited < 2000 && g_reporting.load(std::memory_order_acquire); ++waited) nanosleep(&pause, nullptr);
     }
+    errno = savedErrno;
     std::size_t slot = 0;
     while (slot < std::size(FatalSignals) && FatalSignals[slot] != signal) ++slot;
-    const struct sigaction& previous = g_previous[slot];
-    bool forwardPrevious = true;
-    if (signal == SIGILL && g_monitorxEmulation && (previous.sa_flags & SA_RESETHAND) != 0) {
-        struct sigaction current{};
-        if (sigaction(signal, nullptr, &current) == 0 && (current.sa_flags & SA_SIGINFO) != 0 && current.sa_sigaction == OnFatalSignal) {
-            if (g_sigillOneshotDispatched.exchange(true, std::memory_order_acq_rel)) {
-                forwardPrevious = false;
-            }
-        }
+    struct sigaction previous = g_previous[slot];
+    if ((previous.sa_flags & SA_RESETHAND) != 0) {
+        struct sigaction reset{};
+        reset.sa_handler = SIG_DFL;
+        sigemptyset(&reset.sa_mask);
+        if (g_oneShotClaimed[slot].exchange(true, std::memory_order_acq_rel)) previous = reset;
+        else sigaction(signal, &reset, nullptr);
     }
-    errno = savedErrno;
-    if (forwardPrevious && (previous.sa_flags & SA_SIGINFO) != 0 && previous.sa_sigaction != nullptr) {
+    if ((previous.sa_flags & SA_SIGINFO) != 0 && previous.sa_sigaction != nullptr) {
         previous.sa_sigaction(signal, info, context);
         return;
     }
-    if (forwardPrevious && previous.sa_handler != SIG_DFL && previous.sa_handler != SIG_IGN && previous.sa_handler != nullptr) {
+    if (previous.sa_handler != SIG_DFL && previous.sa_handler != SIG_IGN && previous.sa_handler != nullptr) {
         previous.sa_handler(signal);
         return;
     }
@@ -570,15 +571,17 @@ void* HangWatchdog(void*) {
 }
 
 void StartHangWatchdog() {
-    const char* value = std::getenv("APS5_HANG_DUMP_SECS");
-    if (value == nullptr || *value == '\0') return;
-    std::uint64_t seconds = 0;
-    for (const char* digit = value; *digit != '\0'; ++digit) {
-        if (*digit < '0' || *digit > '9' || seconds > 86400) return;
-        seconds = seconds * 10 + static_cast<std::uint64_t>(*digit - '0');
-    }
-    if (seconds == 0) return;
+    const auto parsed = Libc::ParseHangDumpSeconds(std::getenv("APS5_HANG_DUMP_SECS"));
     ReportLine line;
+    if (parsed.status == Libc::HangDumpParseStatus::Invalid) {
+        line.Text("[libc] APS5_HANG_DUMP_SECS: ignoring invalid value (expected 1 to ")
+            .Decimal(Libc::MaxHangDumpSeconds)
+            .Text(" seconds, or 0 to disable)")
+            .Write();
+        return;
+    }
+    if (parsed.status != Libc::HangDumpParseStatus::Enabled) return;
+    const std::uint64_t seconds = parsed.seconds;
     const int signal = SIGRTMAX - 1;
     struct sigaction previous{};
     if (signal < SIGRTMIN || sigaction(signal, nullptr, &previous) != 0 || (previous.sa_flags & SA_SIGINFO) != 0 || previous.sa_handler != SIG_DFL) {
@@ -633,10 +636,7 @@ const bool g_installed = [] {
         if (previous.sa_handler == SIG_IGN) continue;
         struct sigaction action{};
         action.sa_sigaction = OnFatalSignal;
-        const int copiedFlags = (FatalSignals[slot] == SIGILL && g_monitorxEmulation)
-            ? (SA_RESTART | SA_NODEFER)
-            : (SA_RESTART | SA_NODEFER | SA_RESETHAND);
-        action.sa_flags = SA_SIGINFO | SA_ONSTACK | (previous.sa_flags & copiedFlags);
+        action.sa_flags = SA_SIGINFO | SA_ONSTACK | (previous.sa_flags & (SA_RESTART | SA_NODEFER));
         action.sa_mask = previous.sa_mask;
         if (sigaction(FatalSignals[slot], &action, nullptr) != 0) {
             constexpr char message[] = "[libc] crash report: cannot install signal handler\n";

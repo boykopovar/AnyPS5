@@ -5,6 +5,7 @@
 #endif
 #include "prx/libScePosixForWebKit/include/Api.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
+#include "tests/GuardedBuffer.hpp"
 #include <algorithm>
 #include <array>
 #include <cerrno>
@@ -751,21 +752,20 @@ int main() {
     Require(__inet_aton_nid_postfix("1.2.3.4", nullptr) == 1);
     errno = 71;
     Require(__inet_aton_nid_postfix("1.2.3.4", reinterpret_cast<void*>(0x10)) == 0 && errno == 71);
-    bool atonNullThrew = false;
-    try {
-        unsigned char address[4] = {0xA5, 0xA5, 0xA5, 0xA5};
-        __inet_aton_nid_postfix(nullptr, address);
-    } catch (const std::invalid_argument&) {
-        atonNullThrew = true;
-    }
-    Require(atonNullThrew);
-    bool addrNullThrew = false;
-    try {
-        __inet_addr_nid_postfix(nullptr);
-    } catch (const std::invalid_argument&) {
-        addrNullThrew = true;
-    }
-    Require(addrNullThrew);
+    const auto inetFaults = [](auto&& call) {
+        errno = 71;
+        try {
+            call();
+        } catch (const std::runtime_error& error) {
+            const std::string message = error.what();
+            return message.starts_with("__inet_aton_nid_postfix") && message.find("faults on") != std::string::npos && errno == 71;
+        }
+        return false;
+    };
+    unsigned char nullTextAddress[4] = {0xA5, 0xA5, 0xA5, 0xA5};
+    Require(inetFaults([&] { __inet_aton_nid_postfix(nullptr, nullTextAddress); }));
+    Require(nullTextAddress[0] == 0xA5 && nullTextAddress[3] == 0xA5);
+    Require(inetFaults([] { __inet_addr_nid_postfix(nullptr); }));
     for (const char* invalid : {"", " 1.2.3.4", "1.2.3.4.5", "256.1.1.1", "1.2.3.256", "1.2.65536", "08", "1..2", "a.b.c.d",
              "1.2.3.4x", "0x", "1.2.3.", "-1"}) {
         unsigned char address[4] = {0xA5, 0xA5, 0xA5, 0xA5};
@@ -1054,6 +1054,18 @@ int main() {
     std::memset(modeRow, '!', sizeof(modeRow));
     strmode_nid_postfix(0106755, modeRow + 1);
     Require(modeRow[0] == '!' && std::memcmp(modeRow + 1, "-rwsr-sr-x ", 12) == 0 && modeRow[13] == '!');
+    {
+        GuardedBuffer output;
+        char* const full = output.At<char>(sizeof(modeBuffer));
+        strmode_nid_postfix(0100644, full);
+        Require(std::memcmp(full, "-rw-r--r-- ", sizeof(modeBuffer)) == 0);
+        for (std::size_t available = 1; available < sizeof(modeBuffer); ++available) {
+            *__error_nid_postfix() = 71;
+            strmode_nid_postfix(0040755, output.At<char>(available));
+            Require(*__error_nid_postfix() == 71);
+            Require(std::memcmp(full, "-rw-r--r-- ", sizeof(modeBuffer)) == 0);
+        }
+    }
     {
         auto rejects = [](auto&& call) {
             errno = 71;

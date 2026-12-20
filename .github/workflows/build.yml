@@ -937,7 +937,7 @@ jobs:
           fi
           echo "$(cygpath -w "$(dirname "$dll")")" >> "$GITHUB_PATH"
           echo "loader: $dll"
-      - uses: hendrikmuhs/ccache-action@v1.2.26
+      - uses: hendrikmuhs/ccache-action@v1.2.27
         with:
           key: ${{ github.event_name == 'workflow_dispatch' && 'dispatch-windows' || 'windows' }}
           restore-keys: ${{ github.event_name == 'workflow_dispatch' && 'windows' || '' }}

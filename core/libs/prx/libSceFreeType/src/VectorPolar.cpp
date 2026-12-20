@@ -8,6 +8,7 @@
 #include FT_TRIGONOMETRY_H
 
 #include <cerrno>
+#include <cmath>
 #include <cstdint>
 #include <limits>
 #include <stdexcept>
@@ -27,6 +28,14 @@ FT_Fixed HostValue(std::int64_t value, const char* function) {
 FT_Angle HostAngle(std::int64_t angle) {
     const auto normalized = NormalizeAngle_nid_no_patch(angle);
     return normalized == 0 && angle != 0 ? FT_ANGLE_2PI : normalized;
+}
+
+std::int64_t WideAtan2(std::int64_t x, std::int64_t y) {
+    if (y == 0) return x < 0 ? 180ll << 16 : 0ll;
+    if (x == 0) return y > 0 ? 90ll << 16 : -(90ll << 16);
+    constexpr double radiansPerTurn = 6.283185307179586476925286766559;
+    const double angle = std::atan2(static_cast<double>(y), static_cast<double>(x));
+    return static_cast<std::int64_t>(std::llround(angle * (360.0 * 65536.0 / radiansPerTurn)));
 }
 
 FT_Vector LoadVector(const GuestVector* vector, const char* function) {
@@ -53,7 +62,11 @@ bool IsGuestWritable(void* address, std::size_t size) {
 extern "C" {
 
 std::int64_t APS5_VABI FT_Atan2_nid_postfix(std::int64_t x, std::int64_t y) {
-    const FT_Angle angle = FT_Atan2(HostValue(x, __func__), HostValue(y, __func__));
+    if (x < std::numeric_limits<FT_Fixed>::min() || x > std::numeric_limits<FT_Fixed>::max()
+        || y < std::numeric_limits<FT_Fixed>::min() || y > std::numeric_limits<FT_Fixed>::max()) {
+        return WideAtan2(x, y);
+    }
+    const FT_Angle angle = FT_Atan2(static_cast<FT_Fixed>(x), static_cast<FT_Fixed>(y));
     return x < 0 && y == 0 ? FT_ANGLE_PI : angle;
 }
 
