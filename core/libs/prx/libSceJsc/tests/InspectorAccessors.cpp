@@ -1,6 +1,7 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceJsc/libSceJsc.hpp"
 
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -75,8 +76,6 @@ void TestRemoteAutomationTargetCopy() {
     Require(Throws([&] { _ZN9Inspector22RemoteAutomationTargetC2ERKS0_(nullptr, &source); }));
     Require(Throws([&] { _ZN9Inspector22RemoteAutomationTargetC2ERKS0_(&copy, nullptr); }));
     Require(Throws([&] { _ZN9Inspector22RemoteAutomationTargetC2ERKS0_(&copy, reinterpret_cast<const RemoteTarget*>(std::uintptr_t{0x10})); }));
-    std::uint32_t* untouched = reinterpret_cast<std::uint32_t*>(reinterpret_cast<unsigned char*>(&copy) + 8);
-    const std::uint32_t before = *untouched;
 #ifdef _WIN32
     auto* page = static_cast<unsigned char*>(VirtualAlloc(nullptr, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
     Require(page != nullptr);
@@ -90,14 +89,17 @@ void TestRemoteAutomationTargetCopy() {
     std::memset(page, 0xA5, 4096);
     Require(mprotect(page, 4096, PROT_READ) == 0);
 #endif
+    unsigned char expected[sizeof(RemoteTarget)];
+    std::memcpy(expected, page, sizeof(expected));
+    errno = 1234;
     Require(Throws([&] { _ZN9Inspector22RemoteAutomationTargetC2ERKS0_(reinterpret_cast<RemoteTarget*>(page), &source); }));
-    Require(page[8] == 0xA5);
+    Require(errno == 1234);
+    Require(std::memcmp(page, expected, sizeof(expected)) == 0);
 #ifdef _WIN32
     Require(VirtualFree(page, 0, MEM_RELEASE) != 0);
 #else
     Require(munmap(page, 4096) == 0);
 #endif
-    Require(*untouched == before);
 }
 
 void TestSavedResultAlias() {
