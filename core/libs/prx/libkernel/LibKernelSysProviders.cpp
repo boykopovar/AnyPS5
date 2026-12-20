@@ -28,8 +28,8 @@
 
 extern "C" {
 
-int APS5_VABI __Ux86_64_setcontext_nid_no_patch(void) {
-    return __Ux86_64_setcontext();
+int APS5_VABI __Ux86_64_setcontext_nid_no_patch(const UserUcontext* context) {
+    return __Ux86_64_setcontext(context);
 }
 
 int APS5_VABI __elf_phdr_match_addr_nid_no_patch(const ModuleInfoEx* module, void* addr) {

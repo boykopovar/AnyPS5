@@ -21,7 +21,7 @@
 
 extern "C" {
 
-int APS5_VABI __Ux86_64_setcontext_nid_disambig1_nid_postfix(void);
+int APS5_VABI __Ux86_64_setcontext_nid_disambig1_nid_postfix(const UserUcontext* context);
 int APS5_VABI __elf_phdr_match_addr_nid_disambig1_nid_postfix(const ModuleInfoEx* module, void* addr);
 int* APS5_VABI __error_nid_disambig2_nid_postfix(void);
 const char* APS5_VABI __inet_ntop_nid_disambig1_nid_postfix(int family, const void* source, char* destination, std::uint32_t capacity);
@@ -149,15 +149,12 @@ int APS5_VABI issetugid_nid_disambig1_nid_postfix(void);
 int APS5_VABI kevent_nid_disambig1_nid_postfix(int descriptor, const KernelEvent* changelist, int nchanges, KernelEvent* eventlist, int nevents, const KernelTimespec* timeout);
 int APS5_VABI kill_nid_disambig1_nid_postfix(int pid, int guest);
 int APS5_VABI kqueue_nid_disambig1_nid_postfix(void);
-int APS5_VABI ksem_close_nid_disambig1_nid_postfix(void);
 int APS5_VABI ksem_destroy_nid_disambig1_nid_postfix(std::intptr_t id);
 int APS5_VABI ksem_getvalue_nid_disambig1_nid_postfix(std::intptr_t id, int* value);
 int APS5_VABI ksem_init_nid_disambig1_nid_postfix(std::intptr_t* idp, unsigned int value);
-int APS5_VABI ksem_open_nid_disambig1_nid_postfix(void);
 int APS5_VABI ksem_post_nid_disambig1_nid_postfix(std::intptr_t id);
 int APS5_VABI ksem_timedwait_nid_disambig1_nid_postfix(std::intptr_t id, const KernelTimespec* abstime);
 int APS5_VABI ksem_trywait_nid_disambig1_nid_postfix(std::intptr_t id);
-int APS5_VABI ksem_unlink_nid_disambig1_nid_postfix(void);
 int APS5_VABI ksem_wait_nid_disambig1_nid_postfix(std::intptr_t id);
 int APS5_VABI ktimer_create_nid_disambig1_nid_postfix(int clock, const GuestSigevent* event, int* timerid);
 int APS5_VABI ktimer_delete_nid_disambig1_nid_postfix(int id);
@@ -335,8 +332,8 @@ int APS5_VABI pthread_spin_init_nid_disambig1_nid_postfix(PthreadSpinlockPrivate
 int APS5_VABI pthread_spin_lock_nid_disambig1_nid_postfix(PthreadSpinlockPrivate** lock);
 int APS5_VABI pthread_spin_trylock_nid_disambig1_nid_postfix(PthreadSpinlockPrivate** lock);
 int APS5_VABI pthread_spin_unlock_nid_disambig1_nid_postfix(PthreadSpinlockPrivate** lock);
-int APS5_VABI pthread_suspend_all_np_nid_disambig1_nid_postfix(void);
-int APS5_VABI pthread_suspend_np_nid_disambig1_nid_postfix(void);
+void APS5_VABI pthread_suspend_all_np_nid_disambig1_nid_postfix(void);
+int APS5_VABI pthread_suspend_np_nid_disambig1_nid_postfix(Pthread thread);
 int APS5_VABI pthread_suspend_user_context_np_nid_disambig1_nid_postfix(void);
 int APS5_VABI pthread_switch_add_np_nid_disambig1_nid_postfix(void);
 int APS5_VABI pthread_switch_delete_np_nid_disambig1_nid_postfix(void);
@@ -992,8 +989,8 @@ int APS5_VABI scePthreadSetprio_nid_disambig1_nid_postfix(Pthread thread, int pr
 int APS5_VABI scePthreadSetschedparam_nid_disambig1_nid_postfix(Pthread thread, int policy, const KernelSchedParam* param);
 int APS5_VABI scePthreadSetspecific_nid_disambig1_nid_postfix(PthreadKey key, void* value);
 int APS5_VABI scePthreadSingle_nid_disambig1_nid_postfix(void);
-int APS5_VABI scePthreadSuspend_nid_disambig1_nid_postfix(void);
-int APS5_VABI scePthreadSuspendAll_nid_disambig1_nid_postfix(void);
+int APS5_VABI scePthreadSuspend_nid_disambig1_nid_postfix(Pthread thread);
+void APS5_VABI scePthreadSuspendAll_nid_disambig1_nid_postfix(void);
 void APS5_VABI scePthreadTestcancel_nid_disambig1_nid_postfix(void);
 int APS5_VABI scePthreadTimedjoin_nid_disambig1_nid_postfix(Pthread thread, void** value, KernelUseconds usec);
 void APS5_VABI scePthreadYield_nid_disambig1_nid_postfix(void);
@@ -1048,7 +1045,6 @@ int APS5_VABI sigismember_nid_disambig1_nid_postfix(const GuestSignalSet* set, i
 GuestHandler APS5_VABI signal_nid_disambig1_nid_postfix(int guest, GuestHandler handler);
 int APS5_VABI sigpending_nid_disambig1_nid_postfix(GuestSignalSet* set);
 int APS5_VABI sigprocmask_nid_disambig1_nid_postfix(int how, const void* set, void* previousSet);
-int APS5_VABI sigqueue_nid_disambig1_nid_postfix(void);
 int APS5_VABI sigreturn_nid_disambig1_nid_postfix(const UserUcontext* context);
 int APS5_VABI sigsuspend_nid_disambig1_nid_postfix(const GuestSignalSet* set);
 int APS5_VABI sigtimedwait_nid_disambig1_nid_postfix(const GuestSignalSet* set, void* info, const KernelTimespec* timeout);

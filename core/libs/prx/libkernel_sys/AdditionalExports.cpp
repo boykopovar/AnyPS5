@@ -2045,18 +2045,6 @@ int APS5_VABI is_in_sandbox_nid_no_patch(void) {
     return is_in_sandbox_nid_postfix();
 }
 
-int APS5_VABI ksem_close_nid_no_patch(void) {
-    return ksem_close_nid_postfix();
-}
-
-int APS5_VABI ksem_open_nid_no_patch(void) {
-    return ksem_open_nid_postfix();
-}
-
-int APS5_VABI ksem_unlink_nid_no_patch(void) {
-    return ksem_unlink_nid_postfix();
-}
-
 int APS5_VABI mdbg_service_nid_no_patch(void) {
     return mdbg_service_nid_postfix();
 }
@@ -2145,12 +2133,12 @@ int APS5_VABI pthread_single_np_nid_no_patch(void) {
     return pthread_single_np_nid_postfix();
 }
 
-int APS5_VABI pthread_suspend_all_np_nid_no_patch(void) {
-    return pthread_suspend_all_np_nid_postfix();
+void APS5_VABI pthread_suspend_all_np_nid_no_patch(void) {
+    pthread_suspend_all_np_nid_postfix();
 }
 
-int APS5_VABI pthread_suspend_np_nid_no_patch(void) {
-    return pthread_suspend_np_nid_postfix();
+int APS5_VABI pthread_suspend_np_nid_no_patch(Pthread thread) {
+    return pthread_suspend_np_nid_postfix(thread);
 }
 
 int APS5_VABI pthread_suspend_user_context_np_nid_no_patch(void) {
@@ -2185,8 +2173,8 @@ int APS5_VABI settimeofday_nid_no_patch(const KernelTimeval* tv, const KernelTim
     return settimeofday_nid_postfix(tv, tz);
 }
 
-int APS5_VABI sigqueue_nid_no_patch(void) {
-    return sigqueue_nid_postfix();
+int APS5_VABI sigqueue_nid_no_patch(int pid, int guest, void* value) {
+    return sigqueue_nid_postfix(pid, guest, value);
 }
 
 int APS5_VABI sigreturn_nid_no_patch(const UserUcontext* context) {
@@ -3531,12 +3519,12 @@ int APS5_VABI scePthreadSingle_nid_no_patch(void) {
     return scePthreadSingle();
 }
 
-int APS5_VABI scePthreadSuspend_nid_no_patch(void) {
-    return scePthreadSuspend();
+int APS5_VABI scePthreadSuspend_nid_no_patch(Pthread thread) {
+    return scePthreadSuspend(thread);
 }
 
-int APS5_VABI scePthreadSuspendAll_nid_no_patch(void) {
-    return scePthreadSuspendAll();
+void APS5_VABI scePthreadSuspendAll_nid_no_patch(void) {
+    scePthreadSuspendAll();
 }
 
 int APS5_VABI scePthreadTimedjoin_nid_no_patch(Pthread thread, void** value, KernelUseconds usec) {
@@ -3561,9 +3549,6 @@ __asm__(".protected get_self_auth_info_nid_postfix");
 __asm__(".protected get_vm_map_timestamp_nid_postfix");
 __asm__(".protected ipmimgr_call_nid_postfix");
 __asm__(".protected is_in_sandbox_nid_postfix");
-__asm__(".protected ksem_close_nid_postfix");
-__asm__(".protected ksem_open_nid_postfix");
-__asm__(".protected ksem_unlink_nid_postfix");
 __asm__(".protected mdbg_service_nid_postfix");
 __asm__(".protected openintr_nid_postfix");
 __asm__(".protected profil_nid_postfix");

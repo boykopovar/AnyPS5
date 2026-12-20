@@ -10,8 +10,8 @@ extern "C" {
 
 [[noreturn]] void APS5_VABI __stack_chk_fail_nid_postfix(void);
 
-int APS5_VABI __Ux86_64_setcontext_nid_disambig1_nid_postfix(void) {
-    return __Ux86_64_setcontext_nid_no_patch();
+int APS5_VABI __Ux86_64_setcontext_nid_disambig1_nid_postfix(const UserUcontext* context) {
+    return __Ux86_64_setcontext_nid_no_patch(context);
 }
 
 int APS5_VABI __elf_phdr_match_addr_nid_disambig1_nid_postfix(const ModuleInfoEx* module, void* addr) {
@@ -522,10 +522,6 @@ int APS5_VABI kqueue_nid_disambig1_nid_postfix(void) {
     return kqueue_nid_no_patch();
 }
 
-int APS5_VABI ksem_close_nid_disambig1_nid_postfix(void) {
-    return ksem_close_nid_no_patch();
-}
-
 int APS5_VABI ksem_destroy_nid_disambig1_nid_postfix(std::intptr_t id) {
     return ksem_destroy_nid_no_patch(id);
 }
@@ -538,10 +534,6 @@ int APS5_VABI ksem_init_nid_disambig1_nid_postfix(std::intptr_t* idp, unsigned i
     return ksem_init_nid_no_patch(idp, value);
 }
 
-int APS5_VABI ksem_open_nid_disambig1_nid_postfix(void) {
-    return ksem_open_nid_no_patch();
-}
-
 int APS5_VABI ksem_post_nid_disambig1_nid_postfix(std::intptr_t id) {
     return ksem_post_nid_no_patch(id);
 }
@@ -552,10 +544,6 @@ int APS5_VABI ksem_timedwait_nid_disambig1_nid_postfix(std::intptr_t id, const K
 
 int APS5_VABI ksem_trywait_nid_disambig1_nid_postfix(std::intptr_t id) {
     return ksem_trywait_nid_no_patch(id);
-}
-
-int APS5_VABI ksem_unlink_nid_disambig1_nid_postfix(void) {
-    return ksem_unlink_nid_no_patch();
 }
 
 int APS5_VABI ksem_wait_nid_disambig1_nid_postfix(std::intptr_t id) {
@@ -1266,12 +1254,12 @@ int APS5_VABI pthread_spin_unlock_nid_disambig1_nid_postfix(PthreadSpinlockPriva
     return pthread_spin_unlock_nid_no_patch(lock);
 }
 
-int APS5_VABI pthread_suspend_all_np_nid_disambig1_nid_postfix(void) {
-    return pthread_suspend_all_np_nid_no_patch();
+void APS5_VABI pthread_suspend_all_np_nid_disambig1_nid_postfix(void) {
+    pthread_suspend_all_np_nid_no_patch();
 }
 
-int APS5_VABI pthread_suspend_np_nid_disambig1_nid_postfix(void) {
-    return pthread_suspend_np_nid_no_patch();
+int APS5_VABI pthread_suspend_np_nid_disambig1_nid_postfix(Pthread thread) {
+    return pthread_suspend_np_nid_no_patch(thread);
 }
 
 int APS5_VABI pthread_suspend_user_context_np_nid_disambig1_nid_postfix(void) {
@@ -3894,12 +3882,12 @@ int APS5_VABI scePthreadSingle_nid_disambig1_nid_postfix(void) {
     return scePthreadSingle_nid_no_patch();
 }
 
-int APS5_VABI scePthreadSuspend_nid_disambig1_nid_postfix(void) {
-    return scePthreadSuspend_nid_no_patch();
+int APS5_VABI scePthreadSuspend_nid_disambig1_nid_postfix(Pthread thread) {
+    return scePthreadSuspend_nid_no_patch(thread);
 }
 
-int APS5_VABI scePthreadSuspendAll_nid_disambig1_nid_postfix(void) {
-    return scePthreadSuspendAll_nid_no_patch();
+void APS5_VABI scePthreadSuspendAll_nid_disambig1_nid_postfix(void) {
+    scePthreadSuspendAll_nid_no_patch();
 }
 
 void APS5_VABI scePthreadTestcancel_nid_disambig1_nid_postfix(void) {
@@ -4116,10 +4104,6 @@ int APS5_VABI sigpending_nid_disambig1_nid_postfix(GuestSignalSet* set) {
 
 int APS5_VABI sigprocmask_nid_disambig1_nid_postfix(int how, const void* set, void* previousSet) {
     return sigprocmask_nid_no_patch(how, set, previousSet);
-}
-
-int APS5_VABI sigqueue_nid_disambig1_nid_postfix(void) {
-    return sigqueue_nid_no_patch();
 }
 
 int APS5_VABI sigreturn_nid_disambig1_nid_postfix(const UserUcontext* context) {
