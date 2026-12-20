@@ -590,49 +590,11 @@ static std::optional<std::filesystem::path> LongHostPath(const std::filesystem::
         if (length < requested) return std::filesystem::path(buffer);
     }
 }
-static bool ShortNameComponent(const std::wstring& component) {
-    const auto dot = component.rfind(L'.');
-    const auto stem = dot == std::wstring::npos ? component : component.substr(0, dot);
-    const auto extension = dot == std::wstring::npos ? std::wstring() : component.substr(dot + 1);
-    if (stem.empty() || stem.size() > 8 || extension.size() > 3) return false;
-    const auto invalid = [](wchar_t character) {
-        return character <= L' ' || character == L'"' || character == L'*' || character == L'/' || character == L':' ||
-            character == L'<' || character == L'>' || character == L'?' || character == L'\\' || character == L'|' ||
-            character == L'+' || character == L',' || character == L';' || character == L'=' || character == L'[' ||
-            character == L']' || character == L'.';
-    };
-    for (const auto character : stem) if (invalid(character)) return false;
-    for (const auto character : extension) if (invalid(character)) return false;
-    return true;
-}
-static std::wstring ComparedRootName(const std::filesystem::path& path) {
-    std::wstring name = path.root_name().native();
-    if (name.starts_with(L"\\\\?\\UNC\\")) name.replace(0, 8, L"\\\\");
-    else if (name.starts_with(L"\\\\?\\")) name.erase(0, 4);
-    return name;
-}
-static bool LongNameRetryApplies(const std::filesystem::path& host, const std::filesystem::path& root) {
-    const auto hostName = ComparedRootName(host);
-    const auto rootName = ComparedRootName(root);
-    if (CompareStringOrdinal(hostName.c_str(), static_cast<int>(hostName.size()), rootName.c_str(), static_cast<int>(rootName.size()), TRUE) != CSTR_EQUAL) return false;
-    auto hostPart = std::next(host.begin());
-    auto rootPart = std::next(root.begin());
-    for (; rootPart != root.end(); ++rootPart) {
-        if (hostPart == host.end()) return false;
-        const auto& hostComponent = hostPart->native();
-        const auto& rootComponent = rootPart->native();
-        ++hostPart;
-        if (hostComponent == rootComponent) continue;
-        if (CompareStringOrdinal(hostComponent.c_str(), static_cast<int>(hostComponent.size()), rootComponent.c_str(), static_cast<int>(rootComponent.size()), TRUE) == CSTR_EQUAL) continue;
-        return ShortNameComponent(hostComponent) != ShortNameComponent(rootComponent);
-    }
-    return false;
-}
 #endif
 static std::optional<std::filesystem::path> HostRelative(const std::filesystem::path& host, const std::filesystem::path& root) {
     if (const auto relative = RelativeComponents(host, root)) return relative;
 #ifdef _WIN32
-    if (!LongNameRetryApplies(host, root)) return std::nullopt;
+    if (host.native().find(L'~') == std::wstring::npos && root.native().find(L'~') == std::wstring::npos) return std::nullopt;
     const auto longHost = LongHostPath(host);
     const auto longRoot = LongHostPath(root);
     if (!longHost || !longRoot) return std::nullopt;
@@ -761,7 +723,10 @@ std::filesystem::path Resolve(WorkingDirectory& state, const char* path, const A
     // Preserve the existing ability to pass explicit native drive paths.
     if (std::filesystem::path input(text); input.has_root_name()) return PathOrRelinkedModule(input, module);
 #endif
-    if (text.empty() || text.front() != '/') text = state.current.lexically_relative(state.root).generic_string() + "/" + text;
+    if (text.empty() || text.front() != '/') {
+        const auto current = state.current.lexically_relative(state.root).generic_string();
+        text = (current == "." ? std::string() : current) + "/" + text;
+    }
     std::vector<std::string> names;
     bool trailing = true;
     bool endsWithDot = false;
