@@ -1,7 +1,9 @@
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/FileStream.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "tests/TemporaryFile.hpp"
+#include <cerrno>
 #include <climits>
 #include <cstdlib>
 #include <fcntl.h>
@@ -18,10 +20,16 @@
 #include <atomic>
 #include <thread>
 #include <stdexcept>
+#include <algorithm>
+#include <csignal>
+#include <string>
 #ifdef _WIN32
 #include <fcntl.h>
+#include <process.h>
 #include <windows.h>
 #else
+#include <sys/mman.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #endif
 extern "C" {
@@ -192,8 +200,10 @@ static void CheckUnlockedQueries() {
     Require(fileno_unlocked_nid_postfix(nullptr) == -1);
     bool halted = false;
     std::size_t length = 0;
-    try { fgetln_nid_postfix(&stream, &length); } catch (const std::runtime_error&) { halted = true; }
+    try { fgetln_nid_postfix(&stream, &length); } catch (const std::runtime_error& error) { halted = std::strstr(error.what(), "called with an input the console module faults on") != nullptr; }
     Require(halted);
+    Require(stream.Close() == 0);
+    Require(fileno_unlocked_nid_postfix(&stream) == -1);
 }
 
 static void CheckTryLock() {
@@ -357,8 +367,36 @@ static void CheckSupplementaryWideCharacters() {
     Require(ungetwc_nid_postfix(u'X', &stream) == u'X');
     Require(getwc_nid_postfix(&stream) == u'X' && getwc_nid_postfix(&stream) == 0xde00 && getwc_nid_postfix(&stream) == u'\n');
     rewind_nid_postfix(&stream);
+    static int fgetwsHostWrites = 0;
+    const auto fgetwsHook = [](std::uintptr_t, std::size_t) {
+        ++fgetwsHostWrites;
+        errno = 99;
+    };
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(fgetwsHook);
+    fgetwsHostWrites = 0;
     *__error_nid_postfix() = 0;
     Require(fgetws_nid_postfix(reinterpret_cast<char16_t*>(0x10), 8, &stream) == nullptr && *__error_nid_postfix() == 22 && ferror_nid_postfix(&stream) != 0);
+    Require(fgetwsHostWrites > 0);
+    clearerr_nid_postfix(&stream);
+#ifdef _WIN32
+    SYSTEM_INFO sysInfo{};
+    GetSystemInfo(&sysInfo);
+    const std::size_t roSize = sysInfo.dwPageSize;
+    void* const roPage = VirtualAlloc(nullptr, roSize, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    Require(roPage != nullptr);
+    DWORD oldProtect = 0;
+    Require(VirtualProtect(roPage, roSize, PAGE_READONLY, &oldProtect) != 0);
+#else
+    const long rawPageSize = sysconf(_SC_PAGESIZE);
+    Require(rawPageSize > 0);
+    const std::size_t roSize = static_cast<std::size_t>(rawPageSize);
+    void* const roPage = mmap(nullptr, roSize, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    Require(roPage != MAP_FAILED);
+#endif
+    fgetwsHostWrites = 0;
+    *__error_nid_postfix() = 0;
+    Require(fgetws_nid_postfix(static_cast<char16_t*>(roPage), 8, &stream) == nullptr && *__error_nid_postfix() == 22 && ferror_nid_postfix(&stream) != 0);
+    Require(fgetwsHostWrites > 0);
     clearerr_nid_postfix(&stream);
     Require(getwc_nid_postfix(&stream) == u'A');
     stream.Close();
@@ -367,7 +405,17 @@ static void CheckSupplementaryWideCharacters() {
     Require(fputwc_nid_postfix(0xd83d, &units) == 0xd83d && fputwc_nid_postfix(0xde00, &units) == 0xde00);
     rewind_nid_postfix(&units);
     Require(getwc_nid_postfix(&units) == 0xd83d && getwc_nid_postfix(&units) == 0xde00 && getwc_nid_postfix(&units) == -1);
+    fgetwsHostWrites = 0;
+    errno = 71;
+    *__error_nid_postfix() = 71;
+    Require(fgetws_nid_postfix(line, 8, &units) == nullptr && fgetwsHostWrites > 0 && errno == 71 && *__error_nid_postfix() == 71 && ferror_nid_postfix(&units) == 0);
     units.Close();
+#ifdef _WIN32
+    Require(VirtualFree(roPage, 0, MEM_RELEASE) != 0);
+#else
+    Require(munmap(roPage, roSize) == 0);
+#endif
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
 
     for (const std::string_view malformed : {"\xC0\x80", "\xE0\x9F\xBF", "\xF0\x8F\xBF\xBF", "\xF4\x90\x80\x80", "\xF8\x88\x80\x80\x80"}) {
         FileStream input(TemporaryFile::Open());
@@ -473,6 +521,8 @@ static void CheckRewind() {
         *__error_nid_postfix() = 0;
         Require(fseeko_nid_postfix(&pipe, 0, origin) == -1 && *__error_nid_postfix() == 29);
     }
+    *__error_nid_postfix() = 7;
+    Require(fseeko_nid_postfix(&pipe, -1, SEEK_SET) == -1 && *__error_nid_postfix() == 7);
     *__error_nid_postfix() = 0;
     Require(ftello_nid_postfix(&pipe) == -1 && *__error_nid_postfix() == 29 && ferror_nid_postfix(&pipe) == 0);
     Require(fgetc_nid_postfix(&pipe) == 'q' && fgetc_nid_postfix(&pipe) == EOF && feof_nid_postfix(&pipe) != 0);
@@ -701,10 +751,12 @@ static void CheckDescriptorAccessModes() {
 static void CheckClosedStreamWrites() {
     FileStream stream(TemporaryFile::Open());
     Require(freopen_nid_postfix("missing-closed-stream-dir/out.log", "w", &stream) == nullptr);
-    Require(fputs_nid_postfix("text", &stream) == -1 && *__error_nid_postfix() == 9);
-    Require(fprintf_nid_postfix(&stream, "%d", 1) == -1 && *__error_nid_postfix() == 9);
+    *__error_nid_postfix() = 77;
+    Require(fputs_nid_postfix("text", &stream) == -1 && *__error_nid_postfix() == 77);
+    Require(fprintf_nid_postfix(&stream, "%d", 1) == -1 && *__error_nid_postfix() == 22);
     Require(fwrite_nid_postfix("text", 1, 4, &stream) == 0 && *__error_nid_postfix() == 9);
-    Require(fputc_nid_postfix('t', &stream) == -1 && *__error_nid_postfix() == 9);
+    *__error_nid_postfix() = 77;
+    Require(fputc_nid_postfix('t', &stream) == -1 && *__error_nid_postfix() == 77);
     Require(putc_unlocked_nid_postfix('t', &stream) == -1 && *__error_nid_postfix() == 9);
     Require(fflush_nid_postfix(&stream) == -1 && *__error_nid_postfix() == 9);
     char buffer[8] = {};
@@ -738,10 +790,10 @@ static void CheckClosedStreamReopen() {
     FileStream stream(TemporaryFile::Open());
     Require(fclose_nid_postfix(&stream) == 0);
     Require(freopen_nid_postfix("missing-closed-stream-dir/out.log", "w", &stream) == nullptr && *__error_nid_postfix() == 2);
-    Require(fputs_nid_postfix("text", &stream) == -1 && *__error_nid_postfix() == 9);
+    Require(fputs_nid_postfix("text", &stream) == -1 && *__error_nid_postfix() == 2);
     const std::string overlong(300, 'n');
     Require(freopen_nid_postfix(overlong.c_str(), "w", &stream) == nullptr && *__error_nid_postfix() == 63);
-    Require(fputs_nid_postfix("text", &stream) == -1 && *__error_nid_postfix() == 9);
+    Require(fputs_nid_postfix("text", &stream) == -1 && *__error_nid_postfix() == 63);
     Require(freopen_nid_postfix(nullptr, "w", &stream) == nullptr && *__error_nid_postfix() == 9);
     fwide_nid_postfix(&stream, 1);
     Require(freopen_nid_postfix(filename.c_str(), "w", &stream) == &stream);
@@ -780,7 +832,8 @@ static int CheckClosedStandardOutput() {
     Require(printf_s_nid_postfix("%d", 1) == -1 && *__error_nid_postfix() == 9);
     *__error_nid_postfix() = 0;
     Require(printf_s_nid_postfix("%p", nullptr) == -1 && *__error_nid_postfix() == 9);
-    Require(fputs_nid_postfix("text", __stdoutp_nid_postfix) == -1 && *__error_nid_postfix() == 9);
+    *__error_nid_postfix() = 77;
+    Require(fputs_nid_postfix("text", __stdoutp_nid_postfix) == -1 && *__error_nid_postfix() == 77);
     *__error_nid_postfix() = 0;
     Require(wprintf_nid_postfix(u"%d", 1) == -1 && *__error_nid_postfix() == 9);
     *__error_nid_postfix() = 0;
@@ -823,16 +876,14 @@ static int CheckUpdateStandardOutput() {
     Require(wprintf_nid_postfix(u"E") == 1);
     Require(ferror_nid_postfix(stream) == 0);
     Require(freopen_nid_postfix(filename.c_str(), "rb", stream) == stream && fgetc_nid_postfix(stream) == '0');
-    *__error_nid_postfix() = 0;
-    Require(puts_nid_postfix("A") == EOF && *__error_nid_postfix() == 9);
-    *__error_nid_postfix() = 0;
-    Require(printf_nid_postfix("%s", "B") == -1 && *__error_nid_postfix() == 9);
-    *__error_nid_postfix() = 0;
-    Require(PrintStandard("%s", "C") == -1 && *__error_nid_postfix() == 9);
-    *__error_nid_postfix() = 0;
-    Require(printf_s_nid_postfix("%s", "D") == -1 && *__error_nid_postfix() == 9);
-    *__error_nid_postfix() = 0;
-    Require(wprintf_nid_postfix(u"E") == -1 && *__error_nid_postfix() == 9);
+    *__error_nid_postfix() = 77;
+    Require(puts_nid_postfix("A") == EOF && *__error_nid_postfix() == 77);
+    Require(printf_nid_postfix("%s", "B") == -1 && *__error_nid_postfix() == 77);
+    Require(PrintStandard("%s", "C") == -1 && *__error_nid_postfix() == 77);
+    Require(printf_s_nid_postfix("%s", "D") == -1 && *__error_nid_postfix() == 77);
+    Require(wprintf_nid_postfix(u"E") == -1 && *__error_nid_postfix() == 77);
+    Require(printf_nid_postfix("%p", nullptr) == -1 && *__error_nid_postfix() == 77);
+    Require(PrintStandard("%f", 1.0) == -1 && *__error_nid_postfix() == 77);
     Require(ferror_nid_postfix(stream) != 0 && fclose_nid_postfix(stream) == 0);
     Require(CheckFileBytes(filename, "0123456789A\nBCDE", "a+b", true));
     Require(std::filesystem::remove(filename));
@@ -923,11 +974,76 @@ static void CheckStandardStreamDeleteSharing() {
 }
 #endif
 
+static void RunGuestAssertChild(const char* probe, const char* variant) {
+    if (std::freopen(probe, "w", stderr) == nullptr) std::exit(2);
+    if (std::string_view(variant) == "unreadable") {
+        _Assert_nid_postfix(reinterpret_cast<const char*>(0x10), nullptr);
+    }
+    _Assert_nid_postfix("message", "location");
+}
+
+static int SpawnSelf(const char* executable, const char* mode, const char* probe, const char* variant) {
+#ifdef _WIN32
+    std::string program = "\"" + std::string(executable) + "\"";
+    std::string flag = "\"" + std::string(mode) + "\"";
+    std::string path = "\"" + std::string(probe) + "\"";
+    std::string selection = "\"" + std::string(variant) + "\"";
+#else
+    std::string program(executable), flag(mode), path(probe), selection(variant);
+#endif
+    char* arguments[] = {program.data(), flag.data(), path.data(), selection.data(), nullptr};
+#ifdef _WIN32
+    return static_cast<int>(_spawnv(_P_WAIT, executable, arguments));
+#else
+    const pid_t child = ::fork();
+    Require(child >= 0);
+    if (child == 0) {
+        ::execv(executable, arguments);
+        ::_exit(127);
+    }
+    int status = 0;
+    Require(::waitpid(child, &status, 0) == child);
+    return status;
+#endif
+}
+
+static bool Aborted(int status) {
+#ifdef _WIN32
+    return static_cast<unsigned int>(status) == 0xC0000409u;
+#else
+    return WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT;
+#endif
+}
+
+
+static void CheckGuestAssert(const char* executable) {
+    const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+    const std::filesystem::path probe = std::filesystem::temp_directory_path() /
+        ("anyps5-guest-assert-" + std::to_string(stamp) + ".txt");
+    const std::string path = probe.string();
+    auto content = [&probe] {
+        std::ifstream stream(probe, std::ios::binary);
+        std::string text{std::istreambuf_iterator<char>(stream), std::istreambuf_iterator<char>()};
+        text.erase(std::remove(text.begin(), text.end(), '\r'), text.end());
+        return text;
+    };
+    Require(Aborted(SpawnSelf(executable, "--guest-assert-child", path.c_str(), "readable")));
+    Require(content().starts_with("[libc] guest assertion failed: message (location)\n"));
+    Require(Aborted(SpawnSelf(executable, "--guest-assert-child", path.c_str(), "unreadable")));
+    Require(content().starts_with("[libc] guest assertion failed: ? (?)\n"));
+    Require(std::filesystem::remove(probe));
+}
+
 int main(int argc, char** argv) {
     if (argc > 1 && std::string_view(argv[1]) == "--update-stdout") return CheckUpdateStandardOutput();
     if (argc > 1 && std::string_view(argv[1]) == "--closed-stdout") return CheckClosedStandardOutput();
     if (argc > 1 && std::string_view(argv[1]) == "--exclusive-stdout") return CheckExclusiveStandardOutput();
     if (argc > 1 && std::string_view(argv[1]) == "--reopen-closed-stdout") return CheckReopenedClosedStandardOutput();
+    if (argc > 1 && std::string_view(argv[1]) == "--guest-assert-child") {
+        Require(argc == 4);
+        RunGuestAssertChild(argv[2], argv[3]);
+    }
+    CheckGuestAssert(argv[0]);
     CheckClosedStreamWrites();
     CheckClosedStreamReopen();
     CheckSetvbufInvalidMode();

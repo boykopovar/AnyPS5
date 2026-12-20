@@ -1,5 +1,6 @@
 #include "prx/libkernel/include/Api.hpp"
 #include "prx/libSceLibcInternal/include/Api.hpp"
+#include "prx/libSceLibcInternal/include/GuestWords.hpp"
 #include "prx/libSceLibcInternal/include/MathInternals.hpp"
 #include "SceTypes.hpp"
 #include "prx/libSceLibcInternal/include/PendingExports.hpp"
@@ -16,6 +17,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -147,23 +149,6 @@ int APS5_VABI _ZNKSt9money_getIcSt19istreambuf_iteratorIcSt11char_traitsIcEEE8_G
     return 0;
 }
 
-
-int APS5_VABI _ZNKSt9money_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEE6do_getES3_S3_bRSt8ios_baseRNSt5_IosbIiE8_IostateERSbIwS2_SaIwEE_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI _ZNKSt9money_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEE6do_getES3_S3_bRSt8ios_baseRNSt5_IosbIiE8_IostateERe_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI _ZNKSt9money_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEE8_GetmfldERS3_S5_bRSt8ios_basePw_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-
 int APS5_VABI _ZNKSt9money_putIcSt19ostreambuf_iteratorIcSt11char_traitsIcEEE6do_putES3_bRSt8ios_basecRKSs_nid_postfix() {
     NotImplemented_nid_no_patch(__func__);
     return 0;
@@ -179,34 +164,6 @@ int APS5_VABI _ZNKSt9money_putIcSt19ostreambuf_iteratorIcSt11char_traitsIcEEE8_P
     return 0;
 }
 
-
-int APS5_VABI _ZNKSt9money_putIwSt19ostreambuf_iteratorIwSt11char_traitsIwEEE6do_putES3_bRSt8ios_basewRKSbIwS2_SaIwEE_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI _ZNKSt9money_putIwSt19ostreambuf_iteratorIwSt11char_traitsIwEEE6do_putES3_bRSt8ios_basewe_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI _ZNKSt9money_putIwSt19ostreambuf_iteratorIwSt11char_traitsIwEEE8_PutmfldES3_bRSt8ios_basewbSbIwS2_SaIwEEw_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI sceLibcInternalPending4_103_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-APS5_EXPORT("6ZDv6ZusiFg", sceLibcInternalPending4_103_nid_no_patch);
-
-int APS5_VABI sceLibcInternalPending4_104_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-APS5_EXPORT("tJU-ttrsXsk", sceLibcInternalPending4_104_nid_no_patch);
-
 int APS5_VABI sceLibcInternalPending4_105_nid_no_patch() {
     NotImplemented_nid_no_patch(__func__);
     return 0;
@@ -219,154 +176,17 @@ int APS5_VABI sceLibcInternalPending4_106_nid_no_patch() {
 }
 APS5_EXPORT("nk+0yTWvoRE", sceLibcInternalPending4_106_nid_no_patch);
 
-int APS5_VABI _ZNSoD0Ev_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI sceLibcInternalPending4_108_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-APS5_EXPORT("HpCeP12cuNY", sceLibcInternalPending4_108_nid_no_patch);
-
 int APS5_VABI sceLibcInternalPending4_109_nid_no_patch() {
     NotImplemented_nid_no_patch(__func__);
     return 0;
 }
 APS5_EXPORT("9HILqEoh24E", sceLibcInternalPending4_109_nid_no_patch);
 
-int APS5_VABI sceLibcInternalPending4_119_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-APS5_EXPORT("XD9FmX1mavU", sceLibcInternalPending4_119_nid_no_patch);
-
-int APS5_VABI sceLibcInternalPending4_120_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-APS5_EXPORT("Yl10kSufa5k", sceLibcInternalPending4_120_nid_no_patch);
-
-int APS5_VABI sceLibcInternalPending4_123_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+[[noreturn]] void APS5_VABI sceLibcInternalPending4_123_nid_no_patch(const char* message, const GuestLocale::String* path1,
+    const GuestLocale::String* path2, LibcException::ErrorCode code) {
+    FilesystemErrorTwoPaths_nid_no_patch(message, path1, path2, code);
 }
 APS5_EXPORT("Wut42WAe7Rw", sceLibcInternalPending4_123_nid_no_patch);
-
-int APS5_VABI sceLibcInternalPending4_130_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-APS5_EXPORT("mU88GYCirhI", sceLibcInternalPending4_130_nid_no_patch);
-
-int APS5_VABI sceLibcInternalPending4_131_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-APS5_EXPORT("5afBJmEfUQI", sceLibcInternalPending4_131_nid_no_patch);
-
-int APS5_VABI _ZNSt10moneypunctIcLb0EEC1ERKSt8_Locinfomb_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI _ZNSt10moneypunctIcLb0EEC1Em_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI _ZNSt10moneypunctIcLb0EEC2EPKcm_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI _ZNSt10moneypunctIcLb0EEC2ERKSt8_Locinfomb_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI _ZNSt10moneypunctIcLb0EEC2Em_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI _ZNSt10moneypunctIcLb0EED0Ev_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI sceLibcInternalPending4_138_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-APS5_EXPORT("3cW6MrkCKt0", sceLibcInternalPending4_138_nid_no_patch);
-
-int APS5_VABI sceLibcInternalPending4_139_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-APS5_EXPORT("mbGmSOLXgN0", sceLibcInternalPending4_139_nid_no_patch);
-
-int APS5_VABI sceLibcInternalPending4_140_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-APS5_EXPORT("BuxsERsopss", sceLibcInternalPending4_140_nid_no_patch);
-
-int APS5_VABI sceLibcInternalPending4_141_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-APS5_EXPORT("9S960jA8tB0", sceLibcInternalPending4_141_nid_no_patch);
-
-int APS5_VABI sceLibcInternalPending4_142_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-APS5_EXPORT("TRn3cMU4mjY", sceLibcInternalPending4_142_nid_no_patch);
-
-int APS5_VABI sceLibcInternalPending4_143_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-APS5_EXPORT("nbTAoMwiO38", sceLibcInternalPending4_143_nid_no_patch);
-
-int APS5_VABI _ZNSt10moneypunctIcLb1EEC2EPKcm_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI _ZNSt10moneypunctIcLb1EEC2ERKSt8_Locinfomb_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI _ZNSt10moneypunctIcLb1EEC2Em_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI _ZNSt10moneypunctIcLb1EED0Ev_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI _ZNSt10moneypunctIcLb1EED1Ev_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI _ZNSt10moneypunctIcLb1EED2Ev_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI sceLibcInternalPending4_150_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-APS5_EXPORT("0OjBJZd9VeM", sceLibcInternalPending4_150_nid_no_patch);
 
 }
 
@@ -382,6 +202,12 @@ struct ThreadDestructorsTag {};
 
 std::vector<ThreadDestructor>& ThreadDestructors() {
     return HostThreadLocal<std::vector<ThreadDestructor>, ThreadDestructorsTag>();
+}
+
+struct ThreadExitCallbacksTag {};
+
+std::vector<GuestExitCallback>& ThreadExitCallbacks() {
+    return HostThreadLocal<std::vector<GuestExitCallback>, ThreadExitCallbacksTag>();
 }
 
 bool IsInLoadedImage(const void* address) {
@@ -408,10 +234,18 @@ void CallThreadDestructor(const ThreadDestructor& destructor) {
 
 void APS5_VABI RunThreadDestructors_nid_no_patch() {
     auto& destructors = ThreadDestructors();
-    while (!destructors.empty()) {
-        const ThreadDestructor destructor = destructors.back();
-        destructors.pop_back();
-        CallThreadDestructor(destructor);
+    auto& callbacks = ThreadExitCallbacks();
+    while (!destructors.empty() || !callbacks.empty()) {
+        while (!destructors.empty()) {
+            const ThreadDestructor destructor = destructors.back();
+            destructors.pop_back();
+            CallThreadDestructor(destructor);
+        }
+        if (!callbacks.empty()) {
+            const auto callback = callbacks.back();
+            callbacks.pop_back();
+            callback();
+        }
     }
 }
 
@@ -468,9 +302,9 @@ struct GentimeText {
     int length;
 };
 
-GentimeText GentimeField(const char* guest, int index) {
+GentimeText GentimeField(const char* guest, int index, const char* function = "_Gentime") {
     std::string copy;
-    if (CopyGuestString_nid_no_patch(guest, 0x10000, copy) != 0) throw std::invalid_argument("_Gentime: an unreadable time information string");
+    if (CopyGuestString_nid_no_patch(guest, 0x10000, copy) != 0) throw std::invalid_argument(std::string(function) + ": an unreadable time information string");
     if (copy.empty()) return {guest, 0};
     const char separator = copy[0];
     std::size_t start = 1;
@@ -624,30 +458,34 @@ unsigned int APS5_VABI alarm_nid_postfix(unsigned int seconds) {
     return GuestAlarm_nid_no_patch(seconds);
 }
 
+int APS5_VABI _Atqexit_nid_postfix(void (APS5_VABI *func)()) {
+    if (func == nullptr)
+        return 0;
+    return at_quick_exit_nid_postfix(func);
+}
 
-int APS5_VABI _Atqexit_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
+int APS5_VABI _Atthreadexit_nid_postfix(void (APS5_VABI *func)()) {
+    if (func == nullptr)
+        return 0;
+    RegisterThreadExitHook();
+    ThreadExitCallbacks().push_back(func);
     return 0;
 }
 
-int APS5_VABI _Atthreadexit_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+size_t APS5_VABI _CStrftime_nid_postfix(char* destination, size_t count, const char* format, const GuestTm* time) {
+    return strftime_nid_postfix(destination, count, format, time);
 }
 
-int APS5_VABI _CStrftime_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+size_t APS5_VABI _CStrxfrm_nid_postfix(char* destination, const char* source, size_t count) {
+    size_t result = 0;
+    result = strxfrm_nid_postfix(destination, source, count);
+    return result;
 }
 
-int APS5_VABI _CStrxfrm_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI _CWcsxfrm_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+size_t APS5_VABI _CWcsxfrm_nid_postfix(char16_t* destination, const char16_t* source, size_t count) {
+    size_t result = 0;
+    result = wcsxfrm_nid_postfix(destination, source, count);
+    return result;
 }
 
 int APS5_VABI _Closreg_nid_postfix() {
@@ -667,11 +505,6 @@ int APS5_VABI _Daysto_nid_postfix(int year, int month) {
     return static_cast<int>(leapDays + static_cast<std::uint32_t>(common ? DaysBeforeMonth[month] : LeapDaysBeforeMonth[month]));
 }
 
-int APS5_VABI _Deletegloballocale_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
 double APS5_VABI _Erfc_nid_postfix(double x) {
     return ErfcTail(x, erfc_nid_postfix, __func__);
 }
@@ -680,40 +513,20 @@ float APS5_VABI _FErfc_nid_postfix(float x) {
     return ErfcTail(x, erfcf_nid_postfix, __func__);
 }
 
-int APS5_VABI _FHypot_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI _FQuad_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI _FQuadph_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI _FRint_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI _FTgamma_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
 float APS5_VABI _FXp_getw_nid_postfix(const float* parts, int count) {
     if (count == 0) return 0.0f;
-    if (count == 1 || parts[0] == 0.0f || parts[1] == 0.0f) return parts[0];
-    if (count == 2 || parts[2] == 0.0f) return parts[0] + parts[1];
-    const float head = parts[0] + parts[1];
-    float tail = parts[2];
-    if (count >= 4) tail += parts[3];
-    if (head - parts[0] == parts[1]) return head + tail;
-    return parts[0] + (parts[1] + tail);
+    const float first = ExtendedPrecisionWords::ReadWord(parts, 0, "_FXp_getw");
+    if (count == 1 || first == 0.0f) return first;
+    const float second = ExtendedPrecisionWords::ReadWord(parts, 1, "_FXp_getw");
+    if (second == 0.0f) return first;
+    if (count == 2) return first + second;
+    const float third = ExtendedPrecisionWords::ReadWord(parts, 2, "_FXp_getw");
+    if (third == 0.0f) return first + second;
+    const float head = first + second;
+    float tail = third;
+    if (count >= 4) tail += ExtendedPrecisionWords::ReadWord(parts, 3, "_FXp_getw");
+    if (head - first == second) return head + tail;
+    return first + (second + tail);
 }
 
 int APS5_VABI _Fac_tidy_nid_postfix() {
@@ -726,9 +539,8 @@ int APS5_VABI _Fail_s_nid_postfix() {
     return 0;
 }
 
-int APS5_VABI _Fgpos_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+std::int64_t APS5_VABI _Fgpos_nid_postfix(FileStream* stream, std::int64_t* position) {
+    return LibcFilePosition_nid_no_patch(stream, position);
 }
 
 int APS5_VABI _Fofind_nid_postfix() {
@@ -756,9 +568,8 @@ int APS5_VABI _Frprep_nid_postfix() {
     return 0;
 }
 
-int APS5_VABI _Fspos_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI _Fspos_nid_postfix(FileStream* stream, const std::int64_t* position, std::int64_t offset, int way) {
+    return LibcSetFilePosition_nid_no_patch(stream, position, offset, way);
 }
 
 int APS5_VABI _Fwprep_nid_postfix() {
@@ -872,18 +683,26 @@ int APS5_VABI _Getcloc_nid_postfix() {
     return 0;
 }
 
-int APS5_VABI _Getctyptab_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
 const char* APS5_VABI _Getdst_nid_postfix(const char* s) {
-    if (s == nullptr || *s == '\0') {
+    if (s == nullptr) {
         return nullptr;
     }
-    const char sep = *s;
+    const char* const begin = s;
+    const auto readByte = [&](const char* p) -> char {
+        if (p - begin >= 0x10000) throw std::invalid_argument("_Getdst: an unterminated rule string");
+        char value;
+        const int savedErrno = errno;
+        const bool read = GuestCopyIn_nid_no_patch(&value, p, sizeof(value));
+        errno = savedErrno;
+        if (!read) throw std::invalid_argument("_Getdst: an unreadable rule string");
+        return value;
+    };
+    if (readByte(s) == '\0') {
+        return nullptr;
+    }
+    const char sep = readByte(s);
     ++s;
-    if (*s == '\0') {
+    if (readByte(s) == '\0') {
         return nullptr;
     }
 
@@ -898,25 +717,33 @@ const char* APS5_VABI _Getdst_nid_postfix(const char* s) {
     std::vector<Rule> rules;
     std::uint8_t lastYear = 0;
 
-    while (*s != '\0') {
-        if (*s == sep) {
+    while (true) {
+        const char head = readByte(s);
+        if (head == '\0') {
+            break;
+        }
+        if (head == sep) {
             return nullptr;
         }
 
         std::uint8_t ruleYear = lastYear;
-        if (*s == '(') {
+        if (head == '(') {
             ++s;
             int yearVal = 0;
             int digits = 0;
-            while (*s >= '0' && *s <= '9') {
-                yearVal = yearVal * 10 + (*s - '0');
+            while (true) {
+                const char digit = readByte(s);
+                if (digit < '0' || digit > '9') {
+                    break;
+                }
+                yearVal = yearVal * 10 + (digit - '0');
                 ++digits;
                 ++s;
                 if (digits > 4) {
                     return nullptr;
                 }
             }
-            if (digits != 4 || *s != ')' || yearVal < 1900) {
+            if (digits != 4 || readByte(s) != ')' || yearVal < 1900) {
                 return nullptr;
             }
             ++s;
@@ -926,9 +753,13 @@ const char* APS5_VABI _Getdst_nid_postfix(const char* s) {
 
         int dateDigits = 0;
         char dateBuf[7] = {};
-        while (*s >= '0' && *s <= '9') {
+        while (true) {
+            const char digit = readByte(s);
+            if (digit < '0' || digit > '9') {
+                break;
+            }
             if (dateDigits < 6) {
-                dateBuf[dateDigits] = *s;
+                dateBuf[dateDigits] = digit;
             }
             ++dateDigits;
             ++s;
@@ -953,13 +784,14 @@ const char* APS5_VABI _Getdst_nid_postfix(const char* s) {
         }
 
         std::uint8_t suffixByte = 0;
-        if (*s == '+' || *s == '-') {
-            char sign = *s;
+        const char sign = readByte(s);
+        if (sign == '+' || sign == '-') {
             ++s;
-            if (*s < '0' || *s > '6') {
+            const char weight = readByte(s);
+            if (weight < '0' || weight > '6') {
                 return nullptr;
             }
-            int w = *s - '0';
+            int w = weight - '0';
             ++s;
             int v = (w == 0) ? 7 : w;
             if (sign == '+') {
@@ -969,7 +801,8 @@ const char* APS5_VABI _Getdst_nid_postfix(const char* s) {
             }
         }
 
-        if (*s != '\0' && *s != sep) {
+        const char stop = readByte(s);
+        if (stop != '\0' && stop != sep) {
             return nullptr;
         }
 
@@ -981,9 +814,9 @@ const char* APS5_VABI _Getdst_nid_postfix(const char* s) {
         r.year = ruleYear;
         rules.push_back(r);
 
-        if (*s == sep) {
+        if (stop == sep) {
             ++s;
-            if (*s == '\0') {
+            if (readByte(s) == '\0') {
                 return nullptr;
             }
         }
@@ -1027,11 +860,6 @@ int APS5_VABI _Getfloat_nid_postfix() {
     return 0;
 }
 
-int APS5_VABI _Getgloballocale_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
 int APS5_VABI _Getint_nid_postfix() {
     NotImplemented_nid_no_patch(__func__);
     return 0;
@@ -1043,44 +871,16 @@ int APS5_VABI _Getstr_nid_postfix() {
 }
 
 const char* APS5_VABI _Gettime_nid_postfix(const char* s, int n, int* len) {
-    if (s == nullptr) {
-        if (len != nullptr) *len = 0;
-        return "";
-    }
-    const char sep = *s;
-    if (sep == '\0' || n < 0) {
-        while (*s != '\0') ++s;
-        if (len != nullptr) *len = 0;
-        return s;
-    }
-    ++s;
-    for (; 0 < n; --n) {
-        while (*s != '\0' && *s != sep) {
-            ++s;
-        }
-        if (*s == '\0') {
-            if (len != nullptr) *len = 0;
-            return s;
-        }
-        ++s;
-    }
-    const char* start = s;
-    while (*s != '\0' && *s != sep) {
-        ++s;
-    }
-    if (len != nullptr) {
-        *len = static_cast<int>(s - start);
-    }
-    return start;
+    const int savedErrno = errno;
+    const GentimeText field = s == nullptr ? GentimeText{"", 0} : GentimeField(s, n < 0 ? std::numeric_limits<int>::max() : n, "_Gettime");
+    const bool stored = len == nullptr || GuestCopyOut_nid_no_patch(len, &field.length, sizeof(field.length));
+    errno = savedErrno;
+    if (!stored) throw std::invalid_argument("_Gettime: an unwritable length");
+    return field.text;
 }
 
 const char* APS5_VABI _Getzone_nid_postfix() {
     return ":";
-}
-
-int APS5_VABI _Hypot_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
 }
 
 int APS5_VABI _Isdst_nid_postfix() {
@@ -1089,31 +889,6 @@ int APS5_VABI _Isdst_nid_postfix() {
 
 long double APS5_VABI _LErfc_nid_postfix(long double x) {
     return ErfcTail(x, erfcl_nid_postfix, __func__);
-}
-
-int APS5_VABI _LHypot_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI _LQuad_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI _LQuadph_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI _LRint_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI _LTgamma_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
 }
 
 int APS5_VABI _Ldtob_nid_postfix() {
@@ -1165,11 +940,6 @@ int APS5_VABI _Makewct_nid_postfix() {
     return 0;
 }
 
-int APS5_VABI _Mbtowc_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
 int APS5_VABI _Nnl_nid_postfix() {
     NotImplemented_nid_no_patch(__func__);
     return 0;
@@ -1191,16 +961,6 @@ int APS5_VABI _Putstr_nid_postfix() {
 }
 
 int APS5_VABI _Puttxt_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI _Quad_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI _Quadph_nid_postfix() {
     NotImplemented_nid_no_patch(__func__);
     return 0;
 }

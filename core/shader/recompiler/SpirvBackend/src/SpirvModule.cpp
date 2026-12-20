@@ -1,3 +1,5 @@
+#define SPV_ENABLE_UTILITY_CODE
+#include "SpirvInstructionOperands.hpp"
 #include "SpirvBackend/SpirvModule.hpp"
 
 #include <algorithm>
@@ -91,6 +93,7 @@ std::vector<std::uint32_t> SpirvModule::Finalize() const {
         throw std::runtime_error("SpirvModule::Finalize called with unpatched OpPhi incoming pairs");
     }
     if (inHelperFunction) throw std::runtime_error("SpirvModule::Finalize called inside a helper function");
+    if (capturing) throw std::runtime_error("SpirvModule::Finalize called inside a capture");
     std::vector<std::uint32_t> module;
     module.reserve(5u + capabilities.size() + extensions.size() + extInstImports.size() + memoryModel.size() + entryPoints.size() + executionModes.size() + debug.size() + annotations.size() + typeDeclarations.size() + declarations.size() + globalVariables.size() + functionInstructions.size() + helperFunctionInstructions.size());
     module.push_back(spv::MagicNumber);
@@ -104,8 +107,22 @@ std::vector<std::uint32_t> SpirvModule::Finalize() const {
     module.insert(module.end(), memoryModel.begin(), memoryModel.end());
     module.insert(module.end(), entryPoints.begin(), entryPoints.end());
     module.insert(module.end(), executionModes.begin(), executionModes.end());
-    module.insert(module.end(), debug.begin(), debug.end());
-    module.insert(module.end(), annotations.begin(), annotations.end());
+    const auto appendKept = [&](const std::vector<std::uint32_t>& section, std::initializer_list<std::uint32_t> opcodes) {
+        if (droppedTargets.empty()) {
+            module.insert(module.end(), section.begin(), section.end());
+            return;
+        }
+        for (std::size_t offset = 0; offset < section.size();) {
+            const auto count = section[offset] >> spv::WordCountShift;
+            if (count == 0u || count > section.size() - offset) throw std::runtime_error("SpirvModule malformed debug or annotation instruction");
+            const auto opcode = section[offset] & spv::OpCodeMask;
+            const bool dropped = count >= 2u && std::ranges::find(opcodes, opcode) != opcodes.end() && droppedTargets.contains(section[offset + 1u]);
+            if (!dropped) module.insert(module.end(), section.begin() + static_cast<std::ptrdiff_t>(offset), section.begin() + static_cast<std::ptrdiff_t>(offset + count));
+            offset += count;
+        }
+    };
+    appendKept(debug, {spv::OpName, spv::OpMemberName});
+    appendKept(annotations, {spv::OpDecorate, spv::OpDecorateId, spv::OpDecorateString, spv::OpMemberDecorate});
     module.insert(module.end(), typeDeclarations.begin(), typeDeclarations.end());
     module.insert(module.end(), declarations.begin(), declarations.end());
     module.insert(module.end(), globalVariables.begin(), globalVariables.end());
@@ -121,6 +138,292 @@ std::vector<std::uint32_t> SpirvModule::Finalize() const {
         }
     }
     return module;
+}
+
+void SpirvModule::BeginCapture() {
+    if (capturing) throw std::runtime_error("SpirvModule captures cannot nest");
+    if (inHelperFunction) throw std::runtime_error("SpirvModule captures cannot start inside a helper function");
+    scanBallots();
+    capturedInstructions.clear();
+    std::swap(functionInstructions, capturedInstructions);
+    capturedBallots = ballots;
+    ballots.scanned = 0;
+    capturing = true;
+}
+
+std::vector<std::uint32_t> SpirvModule::EndCapture() {
+    if (!capturing) throw std::runtime_error("SpirvModule::EndCapture without a capture");
+    std::swap(functionInstructions, capturedInstructions);
+    std::swap(ballots, capturedBallots);
+    capturing = false;
+    return std::move(capturedInstructions);
+}
+
+void SpirvModule::AppendCaptured(std::span<const std::uint32_t> words) {
+    if (capturing || inHelperFunction) throw std::runtime_error("SpirvModule captured words are appended only to the entry function");
+    const auto base = functionInstructions.size();
+    functionInstructions.insert(functionInstructions.end(), words.begin(), words.end());
+    ballots.results = std::move(capturedBallots.results);
+    ballots.scanned = base + std::min(capturedBallots.scanned, words.size());
+    capturedBallots = {};
+}
+
+void SpirvModule::AbandonCapture() noexcept {
+    if (!capturing) return;
+    std::swap(functionInstructions, capturedInstructions);
+    std::swap(ballots, capturedBallots);
+    capturing = false;
+    capturedInstructions.clear();
+    capturedBallots.results.clear();
+    capturedBallots.scanned = 0;
+}
+
+void SpirvModule::AppendHelperFunction(std::span<const std::uint32_t> words) {
+    if (inHelperFunction || capturing) throw std::runtime_error("SpirvModule helper functions are appended only from the entry function");
+    helperFunctionInstructions.insert(helperFunctionInstructions.end(), words.begin(), words.end());
+}
+
+void SpirvModule::indexResults() const {
+    if (capturing || inHelperFunction) throw std::runtime_error("SpirvModule results are indexed only from the entry function");
+    const std::array<const std::vector<std::uint32_t>*, 6> sections{&extInstImports, &typeDeclarations, &declarations, &globalVariables, &helperFunctionInstructions, &functionInstructions};
+    for (std::size_t index = 0; index < sections.size(); ++index) {
+        if (resultIndex.scanned[index] > sections[index]->size()) {
+            resultIndex = {};
+            break;
+        }
+    }
+    for (std::size_t index = 0; index < sections.size(); ++index) {
+        const auto& section = *sections[index];
+        const bool function = index >= 4u;
+        const bool entry = index == 5u;
+        auto& offset = resultIndex.scanned[index];
+        while (offset < section.size()) {
+            const auto count = section[offset] >> spv::WordCountShift;
+            if (count == 0u || count > section.size() - offset) throw std::runtime_error("SpirvModule malformed instruction while indexing results");
+            const auto opcode = static_cast<spv::Op>(section[offset] & spv::OpCodeMask);
+            if (function) {
+                if (opcode == spv::OpFunction && count >= 3u) resultIndex.moduleScope.insert(section[offset + 2u]);
+                if (entry && opcode == spv::OpLabel && count >= 2u) resultIndex.functionLabels.insert(section[offset + 1u]);
+                bool hasResult = false;
+                bool hasType = false;
+                spv::HasResultAndType(opcode, &hasResult, &hasType);
+                if (entry && hasResult && hasType && count >= 3u) resultIndex.functionTypes.emplace(section[offset + 2u], section[offset + 1u]);
+            } else {
+                bool hasResult = false;
+                bool hasType = false;
+                spv::HasResultAndType(opcode, &hasResult, &hasType);
+                if (hasResult && count > (hasType ? 2u : 1u)) resultIndex.moduleScope.insert(section[offset + (hasType ? 2u : 1u)]);
+            }
+            offset += count;
+        }
+    }
+}
+
+const std::unordered_set<std::uint32_t>& SpirvModule::ModuleScopeResults() const {
+    indexResults();
+    return resultIndex.moduleScope;
+}
+
+std::optional<std::uint32_t> SpirvModule::FunctionResultType(std::uint32_t id) const {
+    indexResults();
+    const auto found = resultIndex.functionTypes.find(id);
+    if (found == resultIndex.functionTypes.end()) return std::nullopt;
+    return found->second;
+}
+
+bool SpirvModule::FunctionLabel(std::uint32_t id) const {
+    indexResults();
+    return resultIndex.functionLabels.contains(id);
+}
+
+bool SpirvModule::computeValueType(std::uint32_t type) const {
+    for (const auto* section : {&typeDeclarations, &declarations}) {
+        for (std::size_t offset = 0; offset < section->size();) {
+            const auto count = (*section)[offset] >> spv::WordCountShift;
+            if (count == 0u) break;
+            const auto opcode = (*section)[offset] & spv::OpCodeMask;
+            if (count >= 2u && (*section)[offset + 1u] == type && opcode >= spv::OpTypeVoid && opcode <= spv::OpTypeForwardPointer) {
+                switch (opcode) {
+                case spv::OpTypeBool:
+                case spv::OpTypeInt:
+                case spv::OpTypeFloat:
+                case spv::OpTypeVector:
+                    return true;
+                case spv::OpTypeStruct:
+                case spv::OpTypeArray: {
+                    for (std::size_t member = 2u; member < count; ++member) {
+                        if (opcode == spv::OpTypeArray && member == 3u) break;
+                        if (!ValueType((*section)[offset + member])) return false;
+                    }
+                    return true;
+                }
+                default:
+                    return false;
+                }
+            }
+            offset += count;
+        }
+    }
+    return false;
+}
+
+bool SpirvModule::ValueType(std::uint32_t type) const {
+    if (const auto found = resultIndex.valueTypes.find(type); found != resultIndex.valueTypes.end()) return found->second;
+    const bool value = computeValueType(type);
+    resultIndex.valueTypes.emplace(type, value);
+    return value;
+}
+
+void SpirvModule::indexAnnotations() const {
+    if (resultIndex.annotationsScanned > annotations.size()) {
+        resultIndex.annotationsScanned = 0;
+        resultIndex.decorations.clear();
+        resultIndex.decorationWords.clear();
+    }
+    while (resultIndex.annotationsScanned < annotations.size()) {
+        const auto offset = resultIndex.annotationsScanned;
+        const auto count = annotations[offset] >> spv::WordCountShift;
+        if (count == 0u || count > annotations.size() - offset) throw std::runtime_error("SpirvModule malformed annotation");
+        const auto opcode = annotations[offset] & spv::OpCodeMask;
+        if (opcode == spv::OpDecorate && count >= 3u && !droppedTargets.contains(annotations[offset + 1u])) resultIndex.decorations[annotations[offset + 1u]].push_back(annotations[offset + 2u]);
+        if ((opcode == spv::OpDecorate || opcode == spv::OpDecorateId || opcode == spv::OpDecorateString) && count >= 3u && !droppedTargets.contains(annotations[offset + 1u])) {
+            std::vector<std::uint32_t> words{opcode};
+            words.insert(words.end(), annotations.begin() + static_cast<std::ptrdiff_t>(offset + 2u), annotations.begin() + static_cast<std::ptrdiff_t>(offset + count));
+            resultIndex.decorationWords[annotations[offset + 1u]].push_back(std::move(words));
+        }
+        resultIndex.annotationsScanned += count;
+    }
+}
+
+std::vector<std::uint32_t> SpirvModule::DecorationKey(std::uint32_t target) const {
+    indexAnnotations();
+    const auto found = resultIndex.decorationWords.find(target);
+    if (found == resultIndex.decorationWords.end()) return {};
+    auto sorted = found->second;
+    std::ranges::sort(sorted);
+    sorted.erase(std::unique(sorted.begin(), sorted.end()), sorted.end());
+    std::vector<std::uint32_t> key;
+    for (const auto& words : sorted) {
+        key.push_back(static_cast<std::uint32_t>(words.size()));
+        key.insert(key.end(), words.begin(), words.end());
+    }
+    return key;
+}
+
+bool SpirvModule::Decorated(std::uint32_t target, std::uint32_t decoration) const {
+    indexAnnotations();
+    const auto found = resultIndex.decorations.find(target);
+    return found != resultIndex.decorations.end() && std::ranges::find(found->second, decoration) != found->second.end();
+}
+
+void SpirvModule::RemoveDecorationsAndNames(const std::unordered_set<std::uint32_t>& targets) {
+    indexAnnotations();
+    for (const auto target : targets) {
+        droppedTargets.insert(target);
+        resultIndex.decorations.erase(target);
+        resultIndex.decorationWords.erase(target);
+    }
+}
+
+std::size_t SpirvModule::FunctionSize() const {
+    if (capturing || inHelperFunction) throw std::runtime_error("SpirvModule entry function size is read only from the entry function");
+    return functionInstructions.size();
+}
+
+void SpirvModule::ReplaceFunctionRange(std::size_t offset, std::size_t words, std::vector<std::uint32_t> replacement, std::unordered_set<std::uint32_t> removed) {
+    if (offset > functionInstructions.size() || words > functionInstructions.size() - offset) throw std::runtime_error("SpirvModule replaced range lies outside the entry function");
+    functionReplacements.push_back({offset, words, std::move(replacement), std::move(removed)});
+}
+
+void SpirvModule::ApplyFunctionReplacements() {
+    if (functionReplacements.empty()) return;
+    if (capturing || inHelperFunction) throw std::runtime_error("SpirvModule replacements are applied only from the entry function");
+    if (!pendingDeferredPhis.empty() || unpatchedPhiIncomings != 0) throw std::runtime_error("SpirvModule replacements are applied only after every deferred phi is patched");
+    std::ranges::sort(functionReplacements, {}, &FunctionReplacement::offset);
+    for (std::size_t index = 1; index < functionReplacements.size(); ++index) {
+        const auto& previous = functionReplacements[index - 1u];
+        if (previous.offset + previous.words > functionReplacements[index].offset) throw std::runtime_error("SpirvModule replaced ranges overlap");
+    }
+    std::unordered_map<std::uint32_t, std::size_t> owners;
+    for (std::size_t index = 0; index < functionReplacements.size(); ++index) {
+        for (const auto id : functionReplacements[index].removed) owners.emplace(id, index);
+    }
+    std::vector<bool> kept(functionReplacements.size(), true);
+    const auto imports = SpirvInstructions::ExtInstImportsOf(extInstImports);
+    bool changed = false;
+    const auto scanRange = [&](std::span<const std::uint32_t> stream, std::optional<std::size_t> self) {
+        for (std::size_t offset = 0; offset < stream.size();) {
+            const auto count = stream[offset] >> spv::WordCountShift;
+            if (count == 0u || count > stream.size() - offset) throw std::runtime_error("SpirvModule malformed instruction while checking replacements");
+            const auto instruction = stream.subspan(offset, count);
+            const auto use = [&](std::size_t operand) {
+                if (operand >= instruction.size()) return;
+                const auto found = owners.find(instruction[operand]);
+                if (found == owners.end() || found->second == self || !kept[found->second]) return;
+                kept[found->second] = false;
+                changed = true;
+            };
+            if (!SpirvInstructions::VisitIdOperands(instruction, 1u, imports, use)) {
+                for (std::size_t operand = 1u; operand < instruction.size(); ++operand) use(operand);
+            }
+            offset += count;
+        }
+    };
+    const std::span<const std::uint32_t> entryStream(functionInstructions);
+    do {
+        changed = false;
+        std::size_t copied = 0;
+        for (std::size_t index = 0; index < functionReplacements.size(); ++index) {
+            const auto& replacement = functionReplacements[index];
+            scanRange(entryStream.subspan(copied, replacement.offset - copied), std::nullopt);
+            if (kept[index]) scanRange(replacement.replacement, index);
+            else scanRange(entryStream.subspan(replacement.offset, replacement.words), std::nullopt);
+            copied = replacement.offset + replacement.words;
+        }
+        scanRange(entryStream.subspan(copied), std::nullopt);
+        scanRange(helperFunctionInstructions, std::nullopt);
+    } while (changed);
+    std::vector<std::uint32_t> rebuilt;
+    rebuilt.reserve(functionInstructions.size());
+    std::size_t copied = 0;
+    for (std::size_t index = 0; index < functionReplacements.size(); ++index) {
+        auto& replacement = functionReplacements[index];
+        if (!kept[index]) continue;
+        rebuilt.insert(rebuilt.end(), functionInstructions.begin() + static_cast<std::ptrdiff_t>(copied), functionInstructions.begin() + static_cast<std::ptrdiff_t>(replacement.offset));
+        rebuilt.insert(rebuilt.end(), replacement.replacement.begin(), replacement.replacement.end());
+        copied = replacement.offset + replacement.words;
+        droppedTargets.insert(replacement.removed.begin(), replacement.removed.end());
+    }
+    rebuilt.insert(rebuilt.end(), functionInstructions.begin() + static_cast<std::ptrdiff_t>(copied), functionInstructions.end());
+    functionInstructions = std::move(rebuilt);
+    functionReplacements.clear();
+    resultIndex = {};
+    ballots = {};
+}
+
+void SpirvModule::AllowInliningSingleCalls(std::span<const std::uint32_t> functions) {
+    if (capturing || inHelperFunction) throw std::runtime_error("SpirvModule function controls are changed only from the entry function");
+    if (functions.empty()) return;
+    std::unordered_map<std::uint32_t, std::size_t> calls;
+    for (const auto function : functions) calls.emplace(function, 0u);
+    for (const auto* stream : {&functionInstructions, &helperFunctionInstructions}) {
+        for (std::size_t offset = 0; offset < stream->size();) {
+            const auto count = (*stream)[offset] >> spv::WordCountShift;
+            if (count == 0u || count > stream->size() - offset) throw std::runtime_error("SpirvModule malformed instruction while counting calls");
+            if (((*stream)[offset] & spv::OpCodeMask) == spv::OpFunctionCall && count >= 4u) {
+                if (const auto found = calls.find((*stream)[offset + 3u]); found != calls.end()) ++found->second;
+            }
+            offset += count;
+        }
+    }
+    for (std::size_t offset = 0; offset < helperFunctionInstructions.size();) {
+        const auto count = helperFunctionInstructions[offset] >> spv::WordCountShift;
+        if ((helperFunctionInstructions[offset] & spv::OpCodeMask) == spv::OpFunction && count >= 5u) {
+            const auto found = calls.find(helperFunctionInstructions[offset + 2u]);
+            if (found != calls.end() && found->second == 1u) helperFunctionInstructions[offset + 3u] &= ~static_cast<std::uint32_t>(spv::FunctionControlDontInlineMask);
+        }
+        offset += count;
+    }
 }
 
 void SpirvModule::BeginHelperFunction() {
@@ -239,7 +542,7 @@ void SpirvModule::AddFunction(std::span<const std::uint32_t> words) {
     AppendInstructionWords(functionInstructions, words);
 }
 
-void SpirvModule::AddSubgroupBallot(std::uint32_t type, std::uint32_t result, std::uint32_t scope, std::uint32_t predicate) {
+void SpirvModule::scanBallots() {
     if (ballots.scanned > functionInstructions.size()) throw std::runtime_error("SpirvModule function instructions shrank under a subgroup ballot");
     for (auto offset = ballots.scanned; offset < functionInstructions.size();) {
         const auto wordCount = functionInstructions[offset] >> spv::WordCountShift;
@@ -257,6 +560,11 @@ void SpirvModule::AddSubgroupBallot(std::uint32_t type, std::uint32_t result, st
         }
         offset += wordCount;
     }
+    ballots.scanned = functionInstructions.size();
+}
+
+void SpirvModule::AddSubgroupBallot(std::uint32_t type, std::uint32_t result, std::uint32_t scope, std::uint32_t predicate) {
+    scanBallots();
     const auto [found, inserted] = ballots.results.try_emplace({type, scope, predicate}, result);
     if (inserted) {
         appendInstruction(functionInstructions, spv::OpGroupNonUniformBallot, type, result, scope, predicate);
@@ -282,6 +590,7 @@ void SpirvModule::appendString(std::vector<std::uint32_t>& words, const std::str
 }
 
 SpirvDeferredPhi SpirvModule::AddDeferredPhi(std::uint32_t type, std::uint32_t result, std::size_t incomingCount) {
+    if (capturing) throw std::runtime_error("SpirvModule deferred phis cannot be added inside a capture");
     std::vector<std::uint32_t> words = {spv::OpPhi, type, result};
     words.resize(words.size() + incomingCount * 2u);
     const SpirvDeferredPhi phi {functionInstructions.size()};
@@ -292,6 +601,7 @@ SpirvDeferredPhi SpirvModule::AddDeferredPhi(std::uint32_t type, std::uint32_t r
 }
 
 void SpirvModule::PatchDeferredPhi(SpirvDeferredPhi phi, std::size_t incoming, std::uint32_t value, std::uint32_t parent) {
+    if (capturing) throw std::runtime_error("SpirvModule deferred phis cannot be patched inside a capture");
     const auto it = pendingDeferredPhis.find(phi.wordOffset);
     if (it == pendingDeferredPhis.end()) {
         throw std::runtime_error("SpirvModule::PatchDeferredPhi target offset is not a pending deferred phi");

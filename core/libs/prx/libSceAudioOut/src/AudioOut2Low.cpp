@@ -77,6 +77,7 @@ int APS5_VABI sceAudioOut2LoContextDestroy(AudioOut2ContextHandle ctx) {
 }
 
 int APS5_VABI sceAudioOut2LoContextSetAttributes(AudioOut2ContextHandle ctx, const AudioOut2Attribute* attributes, uint32_t num) {
+    if (!AudioOut2FindContext(ctx)) return SCE_AUDIO_OUT2_ERROR_INVALID_HANDLE;
     return sceAudioOut2ContextSetAttributes(ctx, attributes, num);
 }
 
@@ -131,6 +132,26 @@ int APS5_VABI sceAudioOut2LoPortSetAttributesEx(AudioOut2PortHandle port, const 
 
 int APS5_VABI sceAudioOut2LoPortGetState(AudioOut2PortHandle port, AudioOut2PortState* state) {
     return sceAudioOut2PortGetState(port, state);
+}
+
+int APS5_VABI sceAudioOut2LoPortGetStateEx(AudioOut2PortHandle port, AudioOut2PortState* state, uint8_t* extra) {
+    if (state == nullptr) {
+        return static_cast<int>(0x80268001);
+    }
+    const int result = sceAudioOut2PortGetState(port, state);
+    if (result != 0) {
+        return result;
+    }
+    if (extra != nullptr) {
+        uint8_t zero = 0;
+        const int savedErrno = errno;
+        const bool copied = GuestCopyOut_nid_no_patch(extra, &zero, sizeof(zero));
+        errno = savedErrno;
+        if (!copied) {
+            return static_cast<int>(0x80268001);
+        }
+    }
+    return 0;
 }
 
 }

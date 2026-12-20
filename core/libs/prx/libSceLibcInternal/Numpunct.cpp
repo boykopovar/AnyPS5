@@ -1,4 +1,5 @@
 #include "prx/libSceLibcInternal/include/Api.hpp"
+#include "prx/libSceLibcInternal/include/InventoryExports6.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestLocale.hpp"
@@ -19,6 +20,18 @@ const GuestLocale::WideNumpunctVtable& WidePunctuation(const GuestLocale::WideNu
 }
 
 extern "C" {
+
+void APS5_VABI _ZNSt8numpunctIcEC1EPKcmb_nid_postfix(GuestLocale::NumpunctFacet* self, const char* name, std::size_t references, bool isDefault) {
+    NumpunctConstructNamed_nid_no_patch(self, name, references, isDefault);
+}
+
+void APS5_VABI _ZNSt8numpunctIcEC2ERKSt8_Locinfomb_nid_postfix(GuestLocale::NumpunctFacet* self, const GuestLocale::LocinfoStorage* locinfo, std::size_t references, bool isDefault) {
+    NumpunctConstructFromLocinfo_nid_no_patch(self, locinfo, references, isDefault);
+}
+
+void APS5_VABI _ZNSt8numpunctIcED0Ev_nid_postfix(GuestLocale::NumpunctFacet* self) {
+    NumpunctDelete_nid_no_patch(self);
+}
 
 char APS5_VABI sceLibcInternalNumpunctDoDecimalPoint_nid_no_patch(const GuestLocale::NumpunctFacet* self) {
     return NumpunctDoDecimalPoint_nid_no_patch(self);

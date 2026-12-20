@@ -56,7 +56,7 @@ struct Recipe {
 
 // Recorded: the dispatch went into the open batch from the recipe; Rebuild: the proof failed or an
 // object went away, the caller runs the ordinary path (the recipe is re-attached after it).
-enum class RecipeOutcome { Recorded, Rebuild };
+enum class RecipeOutcome { Recorded, Rebuild, RecorderLost };
 
 // What a recorded draw needs to record again from its draw-cache hit without looking anything up
 // (design_cpu_final M8, step 8b): the resource-cache template the draw's stages were served with
@@ -70,12 +70,17 @@ enum class RecipeOutcome { Recorded, Rebuild };
 // pipeline stages. Built at the end of a recorded, cacheable, reusable, non-indirect draw and
 // attached to the draw entry's matched stage variants; immutable.
 struct DrawRecipe {
+    struct MultisampleAttachment {
+        std::weak_ptr<void> owner;
+        VkImage image;
+    };
     VkDevice device = VK_NULL_HANDLE;
     std::weak_ptr<Graphics::ShaderResources> templateRef;
     Graphics::ResourceCache::Key key;
     std::weak_ptr<Graphics::Pipeline> pipeline;
     std::weak_ptr<Graphics::Framebuffer> framebuffer;
     std::vector<std::weak_ptr<Graphics::StorageTexture>> targets;
+    std::vector<MultisampleAttachment> multisampleAttachments;
     std::vector<VkImageView> targetViews;
     std::uint64_t passKey = 0;
     Graphics::VertexInputLayout vertexInput;

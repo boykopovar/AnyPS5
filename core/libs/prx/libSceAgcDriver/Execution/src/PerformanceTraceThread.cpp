@@ -14,6 +14,50 @@ void PerformanceTrace::CountOwnedDraw(const char* scope, std::uint64_t amount) {
 std::uint64_t PerformanceTrace::OwnedDrawUnbound() {
     return ownedDrawUnbound.load(std::memory_order_relaxed);
 }
+
+std::array<std::array<std::atomic<std::uint64_t>, 4>, AllocationPoolNames.size()> PerformanceTrace::allocationCounts{};
+
+void PerformanceTrace::AddAllocation(AllocationPool pool, std::uint64_t bytes, bool freed) noexcept {
+    auto& counts = allocationCounts[static_cast<std::size_t>(pool)];
+    const std::size_t first = freed ? 2 : 0;
+    counts[first].fetch_add(1, std::memory_order_relaxed);
+    counts[first + 1].fetch_add(bytes, std::memory_order_relaxed);
+}
+
+Allocations PerformanceTrace::AllocationTotals() {
+    Allocations totals{};
+    for (std::size_t index = 0; index < totals.size(); ++index) {
+        const auto& counts = allocationCounts[index];
+        totals[index] = {counts[0].load(std::memory_order_relaxed), counts[1].load(std::memory_order_relaxed), counts[2].load(std::memory_order_relaxed), counts[3].load(std::memory_order_relaxed)};
+    }
+    return totals;
+}
+
+std::array<std::atomic<std::uint64_t>, SubmitCauseNames.size()> PerformanceTrace::submitted{};
+std::atomic<std::uint64_t> PerformanceTrace::gpuWriteWaits{0};
+std::atomic<std::uint64_t> PerformanceTrace::gpuWriteWaitNs{0};
+thread_local SubmitCause PerformanceTrace::submitCause = SubmitCause::Other;
+
+SubmitCause PerformanceTrace::ExchangeSubmitCause(SubmitCause cause) {
+    return std::exchange(submitCause, cause);
+}
+
+void PerformanceTrace::AddSubmitted() {
+    submitted[static_cast<std::size_t>(submitCause)].fetch_add(1, std::memory_order_relaxed);
+}
+
+void PerformanceTrace::AddGpuWriteWait(std::chrono::steady_clock::duration waited) {
+    gpuWriteWaits.fetch_add(1, std::memory_order_relaxed);
+    gpuWriteWaitNs.fetch_add(static_cast<std::uint64_t>(std::max<std::int64_t>(0, std::chrono::duration_cast<std::chrono::nanoseconds>(waited).count())), std::memory_order_relaxed);
+}
+
+SubmitWaitCounts PerformanceTrace::SubmitWaits() {
+    SubmitWaitCounts counts;
+    for (std::size_t index = 0; index < counts.submits.size(); ++index) counts.submits[index] = submitted[index].load(std::memory_order_relaxed);
+    counts.gpuWriteWaits = gpuWriteWaits.load(std::memory_order_relaxed);
+    counts.gpuWriteWaitNs = gpuWriteWaitNs.load(std::memory_order_relaxed);
+    return counts;
+}
 thread_local TraceThread* PerformanceTrace::local = nullptr;
 thread_local const char* PerformanceTrace::localName = nullptr;
 std::atomic<TraceThread* (*)()> PerformanceTrace::binder{nullptr};
@@ -31,6 +75,5 @@ extern "C" AgcDriver::TraceThread* AgcDriverTraceThread_nid_postfix() {
 }
 
 extern "C" void AgcDriverTraceCount_nid_postfix(const char* scope) {
-    if (AgcDriver::PerformanceTrace::binder.load(std::memory_order_relaxed) == nullptr) return;
     if (auto* thread = AgcDriverTraceThread_nid_postfix()) thread->Add(scope, nullptr, {}, {});
 }

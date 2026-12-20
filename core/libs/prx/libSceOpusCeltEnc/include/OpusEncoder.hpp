@@ -82,8 +82,15 @@ public:
         if (!acceptedRate(sampleRate)) return error(codes.rateErrorOffset);
         if (channels != 1 && channels != 2) return error(codes.channelsErrorOffset);
         if (createApplication != requiredApplication) return error(codes.applicationErrorOffset);
-        std::lock_guard lock(mutex);
-        Make(state, 0, sampleRate, channels);
+        std::shared_ptr<Encoder> replaced;
+        {
+            std::lock_guard lock(mutex);
+            replaced = Make(state, 0, sampleRate, channels);
+        }
+        if (replaced) {
+            std::lock_guard oldLock(replaced->mutex);
+            replaced->destroyed = true;
+        }
         return 0;
     }
 
@@ -92,9 +99,16 @@ public:
         if (!acceptedRate(sampleRate)) return error(codes.rateErrorOffset);
         if (channels != 1 && channels != 2) return error(codes.channelsErrorOffset);
         if (createApplication != requiredApplication) return error(codes.applicationErrorOffset);
-        std::lock_guard lock(mutex);
-        if (!contexts.contains(*context)) fail("unknown context");
-        Make(state, *context, sampleRate, channels);
+        std::shared_ptr<Encoder> replaced;
+        {
+            std::lock_guard lock(mutex);
+            if (!contexts.contains(*context)) fail("unknown context");
+            replaced = Make(state, *context, sampleRate, channels);
+        }
+        if (replaced) {
+            std::lock_guard oldLock(replaced->mutex);
+            replaced->destroyed = true;
+        }
         return 0;
     }
 
@@ -103,12 +117,18 @@ public:
         if (!samples) return error(codes.nullSamplesErrorOffset);
         if (!data) return error(codes.nullDataErrorOffset);
         if (maxDataBytes == 0) return error(codes.sizeErrorOffset);
-        std::lock_guard lock(mutex);
-        if (!hasMarker(state)) return error(codes.destroyStateErrorOffset);
-        if (!acceptedFrame(stateRate(state), frameSize)) return error(codes.frameErrorOffset);
-        const auto found = encoders.find(stateWord(state, codes.stateInstanceOffset));
-        if (found == encoders.end()) fail("state does not reference a live encoder");
-        const int bytes = opus_encode(found->second->codec.get(), samples, frameSize, data, maxDataBytes);
+        std::shared_ptr<Encoder> encoder;
+        {
+            std::lock_guard lock(mutex);
+            if (!hasMarker(state)) return error(codes.destroyStateErrorOffset);
+            if (!acceptedFrame(stateRate(state), frameSize)) return error(codes.frameErrorOffset);
+            const auto found = encoders.find(stateWord(state, codes.stateInstanceOffset));
+            if (found == encoders.end()) fail("state does not reference a live encoder");
+            encoder = found->second;
+        }
+        std::lock_guard encoderLock(encoder->mutex);
+        if (encoder->destroyed) return error(codes.destroyStateErrorOffset);
+        const int bytes = opus_encode(encoder->codec.get(), samples, frameSize, data, maxDataBytes);
         if (bytes < 0) fail("libopus rejected the frame");
         return bytes;
     }
@@ -117,26 +137,94 @@ public:
         if (!state) return error(codes.nullErrorOffset);
         if (!samples) return error(codes.nullSamplesErrorOffset);
         if (frameSize == 0) return error(codes.frameErrorOffset);
-        std::lock_guard lock(mutex);
-        if (!hasMarker(state)) return error(codes.destroyStateErrorOffset);
-        if (frameSize < 0) fail("the converted frame reservation does not fit the stack");
-        if (static_cast<std::uint64_t>(frameSize) * stateWord(state, codes.stateChannelsOffset) * 4 > 0x800000) fail("the converted frame reservation does not fit the stack");
-        if (!data) return error(codes.nullDataErrorOffset);
-        if (maxDataBytes == 0) return error(codes.sizeErrorOffset);
-        if (!acceptedFrame(stateRate(state), frameSize)) return error(codes.frameErrorOffset);
-        const auto found = encoders.find(stateWord(state, codes.stateInstanceOffset));
-        if (found == encoders.end()) fail("state does not reference a live encoder");
-        const int bytes = opus_encode_float(found->second->codec.get(), samples, frameSize, data, maxDataBytes);
+        std::shared_ptr<Encoder> encoder;
+        {
+            std::lock_guard lock(mutex);
+            if (!hasMarker(state)) return error(codes.destroyStateErrorOffset);
+            if (frameSize < 0) fail("the converted frame reservation does not fit the stack");
+            if (static_cast<std::uint64_t>(frameSize) * stateWord(state, codes.stateChannelsOffset) * 4 > 0x800000) fail("the converted frame reservation does not fit the stack");
+            if (!data) return error(codes.nullDataErrorOffset);
+            if (maxDataBytes == 0) return error(codes.sizeErrorOffset);
+            if (!acceptedFrame(stateRate(state), frameSize)) return error(codes.frameErrorOffset);
+            const auto found = encoders.find(stateWord(state, codes.stateInstanceOffset));
+            if (found == encoders.end()) fail("state does not reference a live encoder");
+            encoder = found->second;
+        }
+        std::lock_guard encoderLock(encoder->mutex);
+        if (encoder->destroyed) return error(codes.destroyStateErrorOffset);
+        const int bytes = opus_encode_float(encoder->codec.get(), samples, frameSize, data, maxDataBytes);
         if (bytes < 0) fail("libopus rejected the frame");
         return bytes;
     }
 
+    enum class CtlArgument { None, Value, Unsupported };
+
+    static CtlArgument CtlArgumentKind(int request) {
+        switch (request) {
+        case OPUS_RESET_STATE: return CtlArgument::None;
+        case OPUS_SET_BITRATE_REQUEST:
+        case OPUS_SET_MAX_BANDWIDTH_REQUEST:
+        case OPUS_SET_VBR_REQUEST:
+        case OPUS_SET_BANDWIDTH_REQUEST:
+        case OPUS_SET_COMPLEXITY_REQUEST:
+        case OPUS_SET_INBAND_FEC_REQUEST:
+        case OPUS_SET_PACKET_LOSS_PERC_REQUEST:
+        case OPUS_SET_DTX_REQUEST:
+        case OPUS_SET_VBR_CONSTRAINT_REQUEST:
+        case OPUS_SET_FORCE_CHANNELS_REQUEST:
+        case OPUS_SET_SIGNAL_REQUEST:
+        case OPUS_SET_LSB_DEPTH_REQUEST:
+        case OPUS_SET_EXPERT_FRAME_DURATION_REQUEST:
+        case OPUS_SET_PREDICTION_DISABLED_REQUEST:
+        case OPUS_SET_PHASE_INVERSION_DISABLED_REQUEST: return CtlArgument::Value;
+        }
+        return CtlArgument::Unsupported;
+    }
+
+    template <typename TReadValue>
+    static std::int32_t ReadCtlValue(int request, TReadValue readValue) {
+        return CtlArgumentKind(request) == CtlArgument::Value ? readValue() : 0;
+    }
+
+    int Ctl(void* state, int request, std::int32_t value) {
+        const CtlArgument kind = CtlArgumentKind(request);
+        if (kind == CtlArgument::Unsupported) fail(("request " + std::to_string(request) + " is not implemented").c_str());
+        std::shared_ptr<Encoder> encoder;
+        {
+            std::lock_guard lock(mutex);
+            if (!hasMarker(state)) return error(codes.destroyStateErrorOffset);
+            const auto found = encoders.find(stateWord(state, codes.stateInstanceOffset));
+            if (found == encoders.end()) fail("state does not reference a live encoder");
+            encoder = found->second;
+        }
+        std::lock_guard encoderLock(encoder->mutex);
+        if (encoder->destroyed) return error(codes.destroyStateErrorOffset);
+        OpusEncoder* codec = encoder->codec.get();
+        if (kind == CtlArgument::None) {
+            if (opus_encoder_ctl(codec, OPUS_RESET_STATE) != OPUS_OK) fail("libopus did not reset the encoder");
+            return 0;
+        }
+        if (opus_encoder_ctl(codec, request, static_cast<opus_int32>(value)) != OPUS_OK) fail(("the answer to request " + std::to_string(request) + " with a value libopus refuses is not known").c_str());
+        return 0;
+    }
+
     int Destroy(void* state) {
         if (!state) return error(codes.nullErrorOffset);
-        if (!hasMarker(state)) return error(codes.destroyStateErrorOffset);
-        std::lock_guard lock(mutex);
-        encoders.erase(stateWord(state, codes.stateInstanceOffset));
-        setWord(state, codes.stateMagicOffset, 0);
+        std::shared_ptr<Encoder> encoder;
+        {
+            std::lock_guard lock(mutex);
+            if (!hasMarker(state)) return error(codes.destroyStateErrorOffset);
+            const auto found = encoders.find(stateWord(state, codes.stateInstanceOffset));
+            if (found != encoders.end()) {
+                encoder = std::move(found->second);
+                encoders.erase(found);
+            }
+            setWord(state, codes.stateMagicOffset, 0);
+        }
+        if (encoder) {
+            std::lock_guard encoderLock(encoder->mutex);
+            encoder->destroyed = true;
+        }
         return 0;
     }
 
@@ -145,15 +233,24 @@ private:
         std::uint32_t context;
         int channels;
         int sampleRate;
+        bool destroyed = false;
+        std::mutex mutex;
         std::unique_ptr<OpusEncoder, void (*)(OpusEncoder*)> codec{nullptr, opus_encoder_destroy};
     };
 
-    void Make(void* state, std::uint32_t context, int sampleRate, int channels) {
-        if (hasMarker(state)) encoders.erase(stateWord(state, codes.stateInstanceOffset));
+    std::shared_ptr<Encoder> Make(void* state, std::uint32_t context, int sampleRate, int channels) {
+        std::shared_ptr<Encoder> replaced;
+        if (hasMarker(state)) {
+            const auto found = encoders.find(stateWord(state, codes.stateInstanceOffset));
+            if (found != encoders.end()) {
+                replaced = std::move(found->second);
+                encoders.erase(found);
+            }
+        }
         const auto instanceId = nextInstanceId++;
         std::memset(state, 0, codes.stateSize);
         codes.setupState(state, instanceId, sampleRate, channels);
-        auto encoder = std::make_unique<Encoder>();
+        auto encoder = std::make_shared<Encoder>();
         encoder->context = context;
         encoder->channels = channels;
         encoder->sampleRate = sampleRate;
@@ -168,6 +265,7 @@ private:
             fail("cannot create libopus encoder");
         }
         encoders.emplace(instanceId, std::move(encoder));
+        return replaced;
     }
 
     static bool acceptedRate(int rate) {
@@ -206,7 +304,7 @@ private:
     std::uint32_t errorBase;
     std::mutex mutex;
     std::unordered_map<std::uint32_t, std::uint32_t*> contexts;
-    std::unordered_map<std::uint32_t, std::unique_ptr<Encoder>> encoders;
+    std::unordered_map<std::uint32_t, std::shared_ptr<Encoder>> encoders;
     std::uint32_t nextContext = 1;
     std::uint32_t nextInstanceId = 1;
 
