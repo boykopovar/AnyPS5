@@ -1,6 +1,7 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
 
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -167,6 +168,20 @@ static void WebVTTCueJSON() {
         u"{\"text\":\"<caf\u00e9> \\\"hi\\\"\\n\",\"sourceId\":\"cam%C3%A9ra%20%2F%201\",\"id\":\"cue%231\","
         u"\"originalStartTime\":\"00%3A00%3A01.500\",\"settings\":\"align%3Astart\",\"presentationTime\":1.5,\"duration\":0.25}"));
     Require(ThrowsInvalidArgument([] { _ZNK7WebCore12ISOWebVTTCue12toJSONStringEv(nullptr); }));
+    Require(ThrowsInvalidArgument([] { _ZNK7WebCore12ISOWebVTTCue12toJSONStringEv(reinterpret_cast<const WebVTTCue*>(std::uintptr_t{0x10})); }));
+    {
+        WebVTTCue bad{};
+        bad.cueText.impl = reinterpret_cast<decltype(bad.cueText.impl)>(std::uintptr_t{0x10});
+        Require(ThrowsInvalidArgument([&] { _ZNK7WebCore12ISOWebVTTCue12toJSONStringEv(&bad); }));
+        bad.cueText.impl = nullptr;
+    }
+    {
+        NKWebKit::WtfAbi::StringImpl badImpl{2, 3, reinterpret_cast<const void*>(std::uintptr_t{0x10}), 4};
+        WebVTTCue bad{};
+        bad.cueText.impl = &badImpl;
+        Require(ThrowsInvalidArgument([&] { _ZNK7WebCore12ISOWebVTTCue12toJSONStringEv(&bad); }));
+        bad.cueText.impl = nullptr;
+    }
     const void* originalData = cue.cueText.impl->data;
     cue.cueText.impl->data = nullptr;
     const bool rejected = ThrowsInvalidArgument([&] { _ZNK7WebCore12ISOWebVTTCue12toJSONStringEv(&cue); });
