@@ -13,6 +13,7 @@
 #include "prx/libc/include/GuestAllocations.hpp"
 #include <array>
 #include <chrono>
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -91,6 +92,9 @@ public:
     // replay's hook, on its threads): false when the device already holds a pipeline for the module.
     Graphics::PipelineReplayOutcome ReplayComputePipeline(const ShaderRecompiler::RecompileResult& shader, bool pushConstants);
     bool HasComputePipeline(const ShaderRecompiler::RecompileResult& shader) const;
+    bool HasReadyComputePipeline(const ShaderRecompiler::RecompileResult& shader) const;
+    enum class ColdIndirectResult : std::uint8_t { Empty, NonEmpty, Unreadable };
+    ColdIndirectResult CheckColdIndirectArguments(std::uint64_t arguments, std::array<std::uint32_t, 3>& counts);
     bool ComputePipelineReady(const ShaderRecompiler::RecompileResult& shader) const;
     void PrebuildComputePipeline(const ShaderRecompiler::RecompileResult& shader, std::uint64_t programAddress = 0);
     enum class PipelineAhead { Built, Building, Start, Unavailable };
@@ -116,6 +120,7 @@ public:
     void PrimeBindlessDraw(std::span<const std::shared_ptr<const ShaderRecompiler::RecompileResult>> programs) const;
     std::string DriverInfo() const;
     VkDriverId DriverId() const;
+    std::uint64_t PipelineJournalFingerprint() const;
     bool SupportsImageFormat(VkFormat format, VkImageUsageFlags usage) const;
     bool SupportsVertexBufferFormat(VkFormat format) const;
     bool BdaAtomicsUsable() const;
@@ -185,6 +190,7 @@ public:
     bool RecordedWritesSettled(std::uint64_t address, std::size_t bytes) const;
     bool StoresPendingOver(std::uint64_t address, std::size_t bytes) const;
     void SyncRecordedWrites(std::uint64_t address, std::size_t bytes);
+    bool CpuReadSettled(std::uint64_t address, std::size_t bytes) const;
     // Fills [address, address + bytes) of host-imported guest memory with a repeating 16-byte pattern,
     // recorded behind the open batch; false when the range is not imported (the caller stores it).
     // Recorded GPU stores over the range are ordered before the fill by its barrier; finished
@@ -269,6 +275,11 @@ public:
     };
     static ComputePipelineCreation ComputePipelineCounts();
     static void SetComputeCreateHookForTest(void (*hook)(bool background));
+    struct ColdIndirectCheck {
+        std::uint64_t checked, emptySkipped, nonEmpty, unreadable;
+        double checkMs;
+    };
+    static ColdIndirectCheck ColdIndirectCounts();
     struct DispatchMoveCount {
         std::uint64_t checked, exact, moved, refused, filtered, rebuilt, kept, served, inPlace;
     };

@@ -43,12 +43,15 @@ std::size_t ParserInterfaceObjectBytes(const void* object) {
     }
 }
 
-void CopyParserInterface(void* self, const void* source) {
-    if (self == nullptr || source == nullptr) throw std::invalid_argument("sceMetadataReaderWriter::ParserInterface: null object");
+void CopyParserInterface(void* self, const void* source, const char* function) {
+    if (self == nullptr || source == nullptr) GuestFault_nid_no_patch(function);
     const std::size_t bytes = std::min({ParserInterfaceBytes, ParserInterfaceObjectBytes(self), ParserInterfaceObjectBytes(source)});
     std::byte copy[ParserInterfaceBytes] {};
-    ReadGuestBytes(copy, source, bytes, "sceMetadataReaderWriter::ParserInterface: unreadable source");
-    WriteGuestBytes(self, copy, bytes, "sceMetadataReaderWriter::ParserInterface: unwritable destination");
+    const int savedErrno = errno;
+    const bool read = GuestCopyIn_nid_no_patch(copy, source, bytes);
+    const bool written = read && GuestCopyOut_nid_no_patch(self, copy, bytes);
+    errno = savedErrno;
+    if (!written) GuestFault_nid_no_patch(function);
 }
 
 } // namespace
@@ -86,11 +89,11 @@ int APS5_VABI _ZN23sceMetadataReaderWriter13writeMetadataERKSsRKNS_8MetadataEjPS
 }
 
 void APS5_VABI _ZN23sceMetadataReaderWriter15ParserInterfaceC1ERKS0_(void* self, const void* source) {
-    CopyParserInterface(self, source);
+    CopyParserInterface(self, source, __func__);
 }
 
 void APS5_VABI _ZN23sceMetadataReaderWriter15ParserInterfaceC2ERKS0_(void* self, const void* source) {
-    CopyParserInterface(self, source);
+    CopyParserInterface(self, source, __func__);
 }
 
 int APS5_VABI _ZN23sceMetadataReaderWriter16extractThumbnailERKSsjRNS_9ThumbnailE() {

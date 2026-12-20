@@ -346,11 +346,13 @@ void ValidateProvokingVertex(const Context& context, const State& state, std::sp
         }
         return;
     }
-    const bool observed = std::any_of(shaders.begin(), shaders.end(), [&](const CompiledShader& shader) {
-        if (shader.stage == ShaderRecompiler::ShaderStage::Fragment) return shader.program == nullptr || ReadsProvokingVertex(*shader.program);
-        return shader.program != nullptr && WritesProvokingVertexBuiltIn(*shader.program);
-    });
-    if (!context.provokingVertexLast && !observed) return;
+    if (!context.provokingVertexLast) {
+        const bool observed = std::any_of(shaders.begin(), shaders.end(), [&](const CompiledShader& shader) {
+            if (shader.stage == ShaderRecompiler::ShaderStage::Fragment) return shader.program == nullptr || ReadsProvokingVertex(*shader.program);
+            return shader.program != nullptr && WritesProvokingVertexBuiltIn(*shader.program);
+        });
+        if (!observed) return;
+    }
     Require(context.provokingVertexLast, "last provoking vertex requires VK_EXT_provoking_vertex with provokingVertexLast enabled");
     for (const auto& shader : shaders) {
         if (shader.stage != ShaderRecompiler::ShaderStage::Fragment || shader.program == nullptr) continue;
@@ -370,7 +372,7 @@ void ValidateProvokingVertex(const Context& context, const State& state, std::sp
 bool ValidateSampleLocations(const Context& context, const State& state) {
     const bool extensionSupportsSamples = (context.sampleLocationSampleCounts & state.samples) != 0;
     Require(!state.customSampleLocations || extensionSupportsSamples, "custom sample locations require VK_EXT_sample_locations support for the draw's sample count");
-    const bool enabled = extensionSupportsSamples && (state.samples > 1 || state.customSampleLocations) && (!state.depth || SampleLocationsCompatibleDepth(context, HostDepthFormat(context, state.depth->format), state.depth->samples));
+    const bool enabled = extensionSupportsSamples && (state.samples > 1 || state.customSampleLocations) && (!state.depth || SampleLocationsCompatibleDepth(context, HostDepthFormat(context, state.depth->format), state.depthAnchorSamples != 0 ? state.samples : state.depth->samples));
     Require(!state.customSampleLocations || enabled, "custom sample locations require a compatible depth format and sample count");
     return enabled;
 }
@@ -2362,6 +2364,10 @@ bool DefersPipelineBuild(std::span<const CompiledShader> shaders) {
         words += shader.program->spirv.size();
     }
     return words >= threshold;
+}
+
+bool DefersDrawPipelineBuild(const Context& context, const State& state, std::span<const CompiledShader> shaders) {
+    return DefersPipelineBuild(shaders) && !(DepthStencilWrites(state) && SampleMaskAfterEarlyTests(context, state, shaders));
 }
 
 std::shared_ptr<Pipeline> ResidentPipelineOrDeferredBuild(const Context& context, const State& state, const VertexInputLayout& vertexInput, const PipelineSetLayouts& resources, std::span<const CompiledShader> shaders, VkImageLayout attachmentLayout, std::uint64_t* storeHash) {
