@@ -2,7 +2,7 @@
 #define CODEGEN_X86_LENGTHCHANGINGFIXUPS_HPP
 
 #include <codegen/AddressMap.hpp>
-#include <domain/Types.hpp>
+#include <domain/AddressTypes.hpp>
 #include <cstdint>
 #include <span>
 
