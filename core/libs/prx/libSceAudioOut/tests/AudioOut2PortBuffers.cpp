@@ -346,7 +346,7 @@ void TestBufferReusedAcrossPortsKeepsEachPortsGrain(bool advanced, bool reverse)
     const auto voice = Grain(0.01f);
     const auto effect = Grain(0.02f);
     auto shared = voice;
-    const auto played = Play([&](AudioOut2ContextHandle context, AudioOut2PortHandle port) {
+    auto played = Play([&](AudioOut2ContextHandle context, AudioOut2PortHandle port) {
         AudioOut2PortParam portParams{};
         portParams.port_type = portTypeMain;
         portParams.data_format = formatStereoFloat;
@@ -367,6 +367,11 @@ void TestBufferReusedAcrossPortsKeepsEachPortsGrain(bool advanced, bool reverse)
         SetData(port, nullptr);
         SetData(other, nullptr);
     }, advanced);
+    Require(played.size() >= voice.size() + effect.size() && played.size() % channels == 0);
+    const auto gap = played.begin() + voice.size();
+    const auto second = played.end() - effect.size();
+    Require(std::all_of(gap, second, [](float sample) { return sample == 0.0f; }));
+    played.erase(gap, second);
     RequirePlayed(played, {&voice, &effect});
 }
 
