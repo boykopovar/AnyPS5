@@ -31,10 +31,16 @@ namespace {
 
 using AgcDriver::Graphics::Require;
 using AgcDriver::Graphics::StorageTexture;
+using AgcDriver::Graphics::DescribeSurface;
+using AgcDriver::Graphics::GuestTextureResource;
+using AgcDriver::Graphics::TextureDimension;
+using AgcDriver::Graphics::TextureTileMode;
 constexpr std::uint32_t Width = 128;
 constexpr std::uint32_t Height = 120;
 constexpr std::size_t SurfaceBytes = 0x20000;
 constexpr std::uint8_t GuestPattern = 0x5a;
+constexpr std::uint32_t Format32Float = 22;
+constexpr std::size_t UnitBytes = 0x10000;
 alignas(256) constexpr std::array<std::uint32_t, 11> WriteCode{
     0xd7460004u, 0x0401060eu, 0xd7460005u, 0x0405060fu, 0x7e100d04u, 0x7e120d05u,
     0x7e140c0du, 0x7e1602f2u, 0xf0200f08u, 0x00000804u, 0xbf810000u,
@@ -45,6 +51,10 @@ std::atomic<std::uint64_t> hookBegin{0};
 std::atomic<std::uint64_t> hookEnd{0};
 std::atomic<std::uint64_t> refreshesUnchanged{0};
 std::atomic<int> storeHookPoint{-1};
+std::atomic<std::uint64_t> outerBase{0};
+std::atomic<std::uint64_t> innerBase{0};
+std::atomic<std::uint64_t> outerStores{0};
+std::atomic<std::uint64_t> innerStores{0};
 
 void GuestWritesDuringRoundTrip(std::uint64_t, std::size_t) {
     hookCalls.fetch_add(1, std::memory_order_relaxed);
@@ -64,6 +74,12 @@ void GuestWritesDuringStore(std::uint64_t address, std::size_t bytes, bool store
 
 void CountUnchangedRefresh(std::uint64_t, std::size_t) {
     refreshesUnchanged.fetch_add(1, std::memory_order_relaxed);
+}
+
+void CountStoresByImage(std::uint64_t address, std::size_t) {
+    hookCalls.fetch_add(1, std::memory_order_relaxed);
+    if (address == outerBase.load(std::memory_order_relaxed)) outerStores.fetch_add(1, std::memory_order_relaxed);
+    else if (address == innerBase.load(std::memory_order_relaxed)) innerStores.fetch_add(1, std::memory_order_relaxed);
 }
 
 class GuestSurface {
@@ -162,8 +178,88 @@ void IdleStore() {
     StorageTexture::FlushAllPending("idle");
 }
 
+std::uint64_t UnchangedRefreshes(GuestSurface& surface) {
+    std::shared_ptr<StorageTexture> image;
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        image = StorageTexture::FindLive(surface.Address(), SurfaceBytes);
+    }
+    Require(image != nullptr, "idle store guest writes: the surface has no storage image after the idle store");
+    refreshesUnchanged.store(0, std::memory_order_relaxed);
+    StorageTexture::SetRefreshUnchangedHookForTest(&CountUnchangedRefresh);
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        image->Refresh();
+    }
+    StorageTexture::SetRefreshUnchangedHookForTest(nullptr);
+    return refreshesUnchanged.load(std::memory_order_relaxed);
+}
+
 std::size_t CountNot(std::span<const std::byte> bytes, std::uint8_t value) {
     return static_cast<std::size_t>(std::count_if(bytes.begin(), bytes.end(), [value](std::byte byte) { return byte != std::byte{value}; }));
+}
+
+GuestTextureResource StorageSurface(std::uint64_t address, std::uint32_t height) {
+    GuestTextureResource resource{};
+    resource.baseAddress = address;
+    resource.width = Width;
+    resource.height = height;
+    resource.mipCount = 1;
+    resource.tileMode = TextureTileMode::kStandard64KB;
+    resource.dimension = TextureDimension::k2D;
+    resource.format = Format32Float;
+    resource.dstSelX = 4;
+    resource.dstSelY = 5;
+    resource.dstSelZ = 6;
+    resource.dstSelW = 7;
+    return resource;
+}
+
+int TwoPendingWriteBack(GuestSurface& surface) {
+    const auto device = OpenVulkanTestDevice();
+    if (!device) return VulkanTestSkipped;
+    for (std::size_t at = 0; at < SurfaceBytes; ++at) surface.Data()[at] = static_cast<std::uint8_t>(at * 31u + 7u);
+    AgcDriver::GuestMemory::CollectWrites(surface.Address(), SurfaceBytes);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    if (!AgcDriver::GuestMemory::Watched(surface.Address(), SurfaceBytes)) {
+        std::puts("two pending write-back test skipped: the guest surface is not write-watched");
+        return VulkanTestSkipped;
+    }
+    const auto outerResource = StorageSurface(surface.Address(), 2u * Width);
+    const auto innerResource = StorageSurface(surface.Address() + UnitBytes, Width);
+    const auto outerBytes = DescribeSurface(outerResource).guestBytes;
+    const auto innerBytes = DescribeSurface(innerResource).guestBytes;
+    Require(outerBytes == SurfaceBytes && innerBytes == UnitBytes, "two pending write-back: the outer image does not cover the surface or the inner image its second 64 KiB unit");
+    const auto context = device->graphicsContext();
+    {
+        const auto outer = StorageTexture::Create(context, *context.detiler, outerResource, 0);
+        const auto inner = StorageTexture::Create(context, *context.detiler, innerResource, 0);
+        outer->MarkWholeWritten();
+        inner->MarkWholeWritten();
+        Require(StorageTexture::FindPending(outerResource.baseAddress, outerBytes) == outer, "two pending write-back: the outer image is not pending");
+        Require(StorageTexture::FindPending(innerResource.baseAddress, innerBytes) == inner, "two pending write-back: the inner image is not pending beside the outer one");
+        hookCalls.store(0, std::memory_order_relaxed);
+        outerStores.store(0, std::memory_order_relaxed);
+        innerStores.store(0, std::memory_order_relaxed);
+        outerBase.store(outerResource.baseAddress, std::memory_order_relaxed);
+        innerBase.store(innerResource.baseAddress, std::memory_order_relaxed);
+        StorageTexture::SetStoreRoundTripHookForTest(&CountStoresByImage);
+        {
+            std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+            outer->WriteBack();
+        }
+        StorageTexture::SetStoreRoundTripHookForTest(nullptr);
+        device->WaitIdle();
+        std::printf("two pending write-back: the outer image was stored %llu times and the inner image %llu times in %llu GPU round trips\n", static_cast<unsigned long long>(outerStores.load(std::memory_order_relaxed)), static_cast<unsigned long long>(innerStores.load(std::memory_order_relaxed)), static_cast<unsigned long long>(hookCalls.load(std::memory_order_relaxed)));
+        Require(innerStores.load(std::memory_order_relaxed) == 1, "two pending write-back: the outer image's read of its guest bytes did not store the pending inner image exactly once");
+        Require(outerStores.load(std::memory_order_relaxed) == 1, "two pending write-back: a direct write-back stored its image again from inside the store of the overlapping image its own read flushed");
+        Require(hookCalls.load(std::memory_order_relaxed) == 2, "two pending write-back: the direct write-back stored an image other than the two over the surface");
+        Require(StorageTexture::FindPending(outerResource.baseAddress, outerBytes) == nullptr, "two pending write-back: the outer image stayed pending after its direct write-back");
+        Require(StorageTexture::FindPending(innerResource.baseAddress, innerBytes) == nullptr, "two pending write-back: the inner image stayed pending after the outer image's direct write-back");
+    }
+    device->WaitIdle();
+    std::puts("two pending write-back test passed");
+    return 0;
 }
 
 }
@@ -175,6 +271,7 @@ int main(int argc, char** argv) {
             if (!device) return VulkanTestSkipped;
         }
         GuestSurface surface;
+        if (argc > 1 && std::string(argv[1]) == "--two-pending-write-back") return TwoPendingWriteBack(surface);
 
         Produce(surface);
         IdleStore();
@@ -242,6 +339,26 @@ int main(int argc, char** argv) {
         const auto decidedLost = CountNot(decided, GuestPattern);
         std::printf("idle store guest writes: %zu of %zu bytes the guest wrote after the store was prepared were overwritten\n", decidedLost, decided.size());
         Require(decidedLost == 0, "idle store guest writes: the idle store overwrote bytes the guest wrote after it was prepared");
+        const auto unchangedAfterPrepared = UnchangedRefreshes(surface);
+        std::printf("idle store guest writes: a refresh after a guest write after the store was prepared found the image unchanged %llu times\n", static_cast<unsigned long long>(unchangedAfterPrepared));
+        Require(unchangedAfterPrepared == 0, "idle store guest writes: the image counted a guest write made after the store was prepared as already in it");
+
+        Produce(surface);
+        hookCalls.store(0, std::memory_order_relaxed);
+        hookBegin.store(unitBegin, std::memory_order_relaxed);
+        hookEnd.store(unitBegin + 0x1000, std::memory_order_relaxed);
+        StorageTexture::SetStoreSnapshotHookForTest(&GuestWritesDuringRoundTrip);
+        IdleStore();
+        StorageTexture::SetStoreSnapshotHookForTest(nullptr);
+        Require(hookCalls.load(std::memory_order_relaxed) != 0, "idle store guest writes: the idle store did not reach its keep decision");
+        std::vector<std::byte> snapshotted(0x1000);
+        AgcDriver::GuestMemory::Read(unitBegin, snapshotted);
+        const auto snapshotLost = CountNot(snapshotted, GuestPattern);
+        std::printf("idle store guest writes: %zu of %zu bytes the guest wrote between the store's snapshot and its keep decision were overwritten\n", snapshotLost, snapshotted.size());
+        Require(snapshotLost == 0, "idle store guest writes: the idle store overwrote bytes the guest wrote between its snapshot and its keep decision");
+        const auto unchangedAfterSnapshot = UnchangedRefreshes(surface);
+        std::printf("idle store guest writes: a refresh after a guest write between the store's snapshot and its keep decision found the image unchanged %llu times\n", static_cast<unsigned long long>(unchangedAfterSnapshot));
+        Require(unchangedAfterSnapshot == 0, "idle store guest writes: the image counted a guest write made between its snapshot and its keep decision as already in it");
 
         Produce(surface);
         hookCalls.store(0, std::memory_order_relaxed);
@@ -348,6 +465,7 @@ int main(int argc, char** argv) {
         std::puts("idle store guest write tests passed");
         return 0;
     } catch (const std::exception& error) {
+        StorageTexture::SetStoreSnapshotHookForTest(nullptr);
         StorageTexture::SetStorePreparedHookForTest(nullptr);
         StorageTexture::SetStoreRoundTripHookForTest(nullptr);
         StorageTexture::SetStoreSettleHookForTest(nullptr);

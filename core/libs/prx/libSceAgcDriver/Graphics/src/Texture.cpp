@@ -311,6 +311,7 @@ std::atomic<void (*)()> publishHookForTest{nullptr};
 std::atomic<void (*)()> flushSelectedHookForTest{nullptr};
 std::atomic<void (*)()> flushingHookForTest{nullptr};
 std::atomic<void (*)(std::uint64_t, std::size_t)> pendingHookForTest{nullptr};
+std::atomic<void (*)(std::uint64_t, std::size_t)> storeSnapshotHookForTest{nullptr};
 std::atomic<void (*)(std::uint64_t, std::size_t)> storePreparedHookForTest{nullptr};
 std::atomic<void (*)(std::uint64_t, std::size_t)> storeRoundTripHookForTest{nullptr};
 std::atomic<void (*)(std::uint64_t, std::size_t)> storeSettleHookForTest{nullptr};
@@ -2656,6 +2657,20 @@ bool FillClearColor(VkFormat format, std::uint32_t elementBytes, std::span<const
 // so the comparison with guest memory must not flush them.
 struct RefreshingTag;
 using Refreshing = HostThreadSlot<const StorageTexture*, RefreshingTag>;
+
+struct StoringLink {
+    const StorageTexture* texture;
+    const StoringLink* outer;
+};
+struct StoringTag;
+using Storing = HostThreadSlot<const StoringLink*, StoringTag>;
+
+bool ExemptOnThisThread(const StorageTexture* texture) {
+    if (texture == Refreshing::Get()) return true;
+    for (const auto* link = Storing::Get(); link != nullptr; link = link->outer)
+        if (link->texture == texture) return true;
+    return false;
+}
 
 void FlushHook(std::uint64_t address, std::size_t bytes) {
     StorageTexture::FlushPending(address, bytes);
@@ -6201,8 +6216,7 @@ bool StorageTexture::FlushPending(std::uint64_t address, std::size_t bytes, cons
         if (pending.flushingCount.load(std::memory_order_acquire) != 0) return false;
         if (!pending.textures.SurelyClear(address, bytes)) {
             std::lock_guard lock(pending.mutex);
-            const auto* exempt = Refreshing::Get();
-            if (pending.textures.MayOverlap(address, bytes) && std::any_of(pending.textures.begin(), pending.textures.end(), [&](const StorageTexture* texture) { return texture != except && texture != exempt && texture->overlaps(address, bytes) && texture->pendingUnitInside(address, bytes); })) return false;
+            if (pending.textures.MayOverlap(address, bytes) && std::any_of(pending.textures.begin(), pending.textures.end(), [&](const StorageTexture* texture) { return texture != except && !ExemptOnThisThread(texture) && texture->overlaps(address, bytes) && texture->pendingUnitInside(address, bytes); })) return false;
             if (pending.flushingCount.load(std::memory_order_acquire) != 0) return false;
         }
         return scope == PublishScope::None || !AnyShadowedOverlaps(address, bytes);
@@ -6237,10 +6251,9 @@ bool StorageTexture::FlushPending(std::uint64_t address, std::size_t bytes, cons
             drawnHold = std::unique_lock(GuestMemory::GpuMutex());
             lock.lock();
         }
-        const auto* exempt = Refreshing::Get();
         for (auto it = pending.textures.MayOverlap(address, bytes) ? pending.textures.begin() : pending.textures.end(); it != pending.textures.end();) {
             auto* texture = *it;
-            if (texture != except && texture != exempt && (device == VK_NULL_HANDLE || texture->context.device == device) && texture->overlaps(address, bytes)) {
+            if (texture != except && !ExemptOnThisThread(texture) && (device == VK_NULL_HANDLE || texture->context.device == device) && texture->overlaps(address, bytes)) {
                 if (!texture->pendingUnitInside(address, bytes)) {
                     pretestSkipped.fetch_add(1, std::memory_order_relaxed);
                     ++it;
@@ -6263,7 +6276,7 @@ bool StorageTexture::FlushPending(std::uint64_t address, std::size_t bytes, cons
             for (auto it = pending.textures.begin(); it != pending.textures.end();) {
                 auto* texture = *it;
                 const auto covered = [&](const std::shared_ptr<StorageTexture>& stored) { return stored->overlaps(texture->descriptor.baseAddress, static_cast<std::size_t>(texture->guestBytes)); };
-                if (texture == except || texture == exempt || !texture->readTrapped.load(std::memory_order_acquire) || std::none_of(flush.begin(), flush.begin() + static_cast<std::ptrdiff_t>(selected), covered)) {
+                if (texture == except || ExemptOnThisThread(texture) || !texture->readTrapped.load(std::memory_order_acquire) || std::none_of(flush.begin(), flush.begin() + static_cast<std::ptrdiff_t>(selected), covered)) {
                     ++it;
                     continue;
                 }
@@ -6445,11 +6458,10 @@ bool StorageTexture::FlushPending(std::uint64_t address, std::size_t bytes, cons
 bool StorageTexture::WaitForFlushing(std::uint64_t address, std::size_t bytes, const StorageTexture* except) {
     auto& pending = Pending();
     if (pending.flushingCount.load(std::memory_order_acquire) == 0 || GuestMemory::GpuMutex().HeldByThisThread()) return false;
-    const auto* exempt = Refreshing::Get();
     for (bool waited = false;; waited = true) {
         {
             std::lock_guard lock(pending.mutex);
-            if (std::none_of(pending.flushing.begin(), pending.flushing.end(), [&](const StorageTexture* texture) { return texture != except && texture != exempt && texture->overlaps(address, bytes); })) return waited;
+            if (std::none_of(pending.flushing.begin(), pending.flushing.end(), [&](const StorageTexture* texture) { return texture != except && !ExemptOnThisThread(texture) && texture->overlaps(address, bytes); })) return waited;
         }
         { std::lock_guard gpu(GuestMemory::GpuMutex()); }
         std::this_thread::yield();
@@ -6518,6 +6530,10 @@ void StorageTexture::SetFlushingHookForTest(void (*hook)()) {
 
 void StorageTexture::SetPendingHookForTest(void (*hook)(std::uint64_t address, std::size_t bytes)) {
     pendingHookForTest.store(hook, std::memory_order_release);
+}
+
+void StorageTexture::SetStoreSnapshotHookForTest(void (*hook)(std::uint64_t address, std::size_t bytes)) {
+    storeSnapshotHookForTest.store(hook, std::memory_order_release);
 }
 
 void StorageTexture::SetStorePreparedHookForTest(void (*hook)(std::uint64_t address, std::size_t bytes)) {
@@ -7401,9 +7417,8 @@ std::vector<std::shared_ptr<StorageTexture>> StorageTexture::overlappingPending(
     if (pending.textures.SurelyClear(address, bytes)) return overlapping;
     std::lock_guard lock(pending.mutex);
     if (!pending.textures.MayOverlap(address, bytes)) return overlapping;
-    const auto* exempt = Refreshing::Get();
     for (auto* texture : pending.textures) {
-        if (texture == exempt || !texture->overlaps(address, bytes) || !texture->pendingUnitInside(address, bytes)) continue;
+        if (ExemptOnThisThread(texture) || !texture->overlaps(address, bytes) || !texture->pendingUnitInside(address, bytes)) continue;
         if (auto alive = texture->weak_from_this().lock()) overlapping.push_back(std::move(alive));
     }
     return overlapping;
@@ -7888,10 +7903,9 @@ std::size_t StorageTexture::DiscardPendingCovered(std::span<const std::pair<std:
     std::lock_guard lock(pending.mutex);
     if (std::any_of(pending.flushing.begin(), pending.flushing.end(), [&](const StorageTexture* texture) { return texture != self && touches(*texture); })) return 0;
     std::size_t discarded = 0;
-    const auto* exempt = Refreshing::Get();
     for (auto it = pending.textures.begin(); it != pending.textures.end();) {
         auto* texture = *it;
-        if (texture == self || texture == exempt || !touches(*texture) || !storedByUnits(texture)) {
+        if (texture == self || ExemptOnThisThread(texture) || !touches(*texture) || !storedByUnits(texture)) {
             ++it;
             continue;
         }
@@ -7934,11 +7948,10 @@ std::size_t StorageTexture::DiscardPendingInside(std::uint64_t address, std::siz
     std::lock_guard lock(pending.mutex);
     std::size_t discarded = 0;
     const auto end = address + bytes;
-    const auto* exempt = Refreshing::Get();
     for (auto it = pending.textures.begin(); it != pending.textures.end();) {
         auto* texture = *it;
         const auto begin = texture->descriptor.baseAddress;
-        if (texture != exempt && begin >= address && begin + texture->guestBytes <= end) {
+        if (!ExemptOnThisThread(texture) && begin >= address && begin + texture->guestBytes <= end) {
             // The content no longer matches guest memory anywhere: the next use re-uploads once the
             // fill stamped the range, never from a matching `original` (the fill may not have
             // touched the bytes a CPU-path upload copied).
@@ -7949,7 +7962,7 @@ std::size_t StorageTexture::DiscardPendingInside(std::uint64_t address, std::siz
             texture->forgetDrawn();
             it = pending.textures.erase(it);
             ++discarded;
-        } else if (texture != exempt && texture->blockUnits && texture->overlaps(address, bytes)) {
+        } else if (!ExemptOnThisThread(texture) && texture->blockUnits && texture->overlaps(address, bytes)) {
             // Its units wholly inside the range are dead too (re-uploaded from the range's bytes at
             // the next use, never from a matching `original`: the dropped units hold results the
             // bytes never received); the others stay pending.
@@ -9247,21 +9260,22 @@ void StorageTexture::storeLayers(const std::vector<bool>& layers) {
     else segments = importSegments();
     if (flushReason != nullptr && std::strcmp(flushReason, "idle") == 0 && GuestMemory::Watched(firstStored, static_cast<std::size_t>(lastStored - firstStored))) segments.clear();
     struct OwnStoreExempt {
-        const StorageTexture* previous = nullptr;
+        StoringLink link;
         bool active = false;
         ~OwnStoreExempt() {
-            if (active) Refreshing::Set(previous);
+            if (active) Storing::Set(link.outer);
         }
-    } ownStoreExempt;
+    } ownStoreExempt{{this, Storing::Get()}};
     if (segments.empty()) {
-        ownStoreExempt = {Refreshing::Get(), true};
-        Refreshing::Set(this);
+        ownStoreExempt.active = true;
+        Storing::Set(&ownStoreExempt.link);
     }
     std::vector<bool> readEarly(trackedLayers, false);
     for (std::uint32_t layer = 0; layer < trackedLayers && segments.empty(); ++layer) readEarly[layer] = layers[layer] && !layerOriginal[layer];
     const auto earlyRuns = unitRuns(readEarly);
     if (!earlyRuns.empty()) original.resize(static_cast<std::size_t>(guestBytes));
     for (const auto& [begin, end] : earlyRuns) GuestMemory::ReadCommitted(descriptor.baseAddress + begin, std::span(original).subspan(static_cast<std::size_t>(begin), static_cast<std::size_t>(end - begin)));
+    if (const auto hook = storeSnapshotHookForTest.load(std::memory_order_acquire)) hook(descriptor.baseAddress, static_cast<std::size_t>(guestBytes));
     // The keep-blocks decision must see every CPU write to the stored span up to now, so it
     // bypasses the per-packet collect memo (a Refresh collect earlier in the same packet would
     // satisfy it); the unselected layers keep their own generations and are collected by their

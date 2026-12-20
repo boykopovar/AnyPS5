@@ -321,6 +321,7 @@ public:
     static void SetFlushSelectedHookForTest(void (*hook)());
     static void SetFlushingHookForTest(void (*hook)());
     static void SetPendingHookForTest(void (*hook)(std::uint64_t address, std::size_t bytes));
+    static void SetStoreSnapshotHookForTest(void (*hook)(std::uint64_t address, std::size_t bytes));
     static void SetStorePreparedHookForTest(void (*hook)(std::uint64_t address, std::size_t bytes));
     static void SetStoreRoundTripHookForTest(void (*hook)(std::uint64_t address, std::size_t bytes));
     static void SetStoreSettleHookForTest(void (*hook)(std::uint64_t address, std::size_t bytes));
