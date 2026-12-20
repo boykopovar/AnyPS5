@@ -423,10 +423,11 @@ int APS5_VABI sceHttp2ReadDataAsync(int req_id, void* data, size_t size, void* k
         ++state->inFlight[1];
     }
     std::thread([request, state, async, data, size, req_id] {
-        std::vector<std::uint8_t> staged(size);
+        std::vector<std::uint8_t> staged;
         int result = 0;
         std::exception_ptr failure;
         try {
+            staged.resize(size);
             result = request->Read(size ? staged.data() : nullptr, size);
         } catch (...) {
             failure = std::current_exception();
