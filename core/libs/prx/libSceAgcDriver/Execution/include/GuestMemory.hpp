@@ -14,7 +14,15 @@
 #include <utility>
 #include <vector>
 
+#ifdef __linux__
+#include <link.h>
+#endif
+
 namespace AgcDriver::GuestMemory {
+
+#ifdef __linux__
+void MergeGuestImageExtent(const dl_phdr_info& image, std::uintptr_t& first, std::uintptr_t& last) noexcept;
+#endif
 
 void CheckRange(const void* pointer, std::size_t bytes, std::size_t alignment, bool writable = false);
 // CheckRange without throwing: whether the whole range is mapped with the requested access.
@@ -139,6 +147,7 @@ std::uint64_t MarkPossiblyWritten(std::uint64_t address, std::size_t bytes, std:
 void ForgetKnownZero(std::uint64_t address, std::size_t bytes);
 std::uint64_t KnownZeroMarks();
 void MaterializeKnownZero(std::uint64_t address, std::size_t bytes);
+void MaterializeCommitted_nid_no_patch(std::uint64_t address, std::size_t bytes);
 std::uint64_t StoreOwnBytes(std::uint64_t address, std::size_t bytes, const std::function<void()>& store);
 std::uint64_t StoreOwnBytes(std::uint64_t address, std::size_t bytes, const std::function<void(std::span<std::byte>)>& store);
 std::uint64_t StoreOwnBytes(std::uint64_t address, std::span<const std::byte> source);
@@ -193,6 +202,7 @@ void SetCollectPrefetch(bool enabled);
 std::uint64_t CollectPrefetchWalks();
 std::uint64_t ThreadCollectEpoch();
 std::uint64_t UnwatchSerial();
+bool UnwatchChangesSince(std::uint64_t since, std::vector<std::pair<std::uint64_t, std::uint64_t>>& spans, std::uint64_t& current);
 std::uint64_t CollectWritesUncached(std::uint64_t address, std::size_t bytes);
 struct GpuUseObservation {
     std::uint64_t address = 0;

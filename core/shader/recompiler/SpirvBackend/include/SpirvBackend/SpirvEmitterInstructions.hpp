@@ -138,7 +138,7 @@ std::uint32_t EmitIAddCarry32(SpirvEmitterState& state, std::uint32_t arg0, std:
 std::uint32_t EmitShiftLeftLogical32(SpirvEmitterState& state, std::uint32_t arg0, std::uint32_t arg1);
 std::uint32_t EmitShiftRightLogical32(SpirvEmitterState& state, std::uint32_t arg0, std::uint32_t arg1);
 std::uint32_t EmitShiftRightArithmetic32(SpirvEmitterState& state, std::uint32_t arg0, std::uint32_t arg1);
-std::uint32_t EmitBitwiseAnd32(SpirvEmitterState& state, std::uint32_t arg0, std::uint32_t arg1);
+std::uint32_t EmitBitwiseAnd32(SpirvValueEmitContext& ctx, const IrValue& inst, std::uint32_t arg0, std::uint32_t arg1);
 std::uint32_t EmitBitwiseOr32(SpirvEmitterState& state, std::uint32_t arg0, std::uint32_t arg1);
 std::uint32_t EmitBitwiseXor32(SpirvEmitterState& state, std::uint32_t arg0, std::uint32_t arg1);
 std::uint32_t EmitBitwiseNot32(SpirvEmitterState& state, std::uint32_t arg0);
