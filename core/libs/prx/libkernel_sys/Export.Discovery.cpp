@@ -298,7 +298,7 @@ int APS5_VABI pthread_single_np_nid_postfix(void) {
 
 void APS5_VABI pthread_suspend_all_np_nid_postfix(void) {
     SuspendAllGuestThreads_nid_no_patch();
-    scePthreadTestcancel();
+    scePthreadTestcancel_nid_no_patch();
 }
 
 int APS5_VABI pthread_suspend_np_nid_postfix(Pthread thread) {
