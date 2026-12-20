@@ -94,6 +94,8 @@ void CheckInputValidation(const std::string& base) {
     Check(Aps5HttpClient_Seek_nid_postfix(client.get(), 0, 1) == 0, "invalid read changed the source position");
     Read(client.get(), 0, 13);
     Invalid([&] { Aps5HttpClient_Open_nid_postfix(client.get(), nullptr); });
+    Invalid([&] { Aps5HttpClient_Open_nid_postfix(client.get(), reinterpret_cast<const char*>(std::uintptr_t{0x10})); });
+    Check(Aps5HttpClient_Seek_nid_postfix(client.get(), 0, 1) == 13, "unreadable URL changed the source position");
     Invalid([&] { Aps5HttpClient_Read_nid_postfix(client.get(), &byte, -1); });
     Invalid([&] { Aps5HttpClient_Read_nid_postfix(client.get(), nullptr, 1); });
     Check(byte == 0xa5, "invalid read changed the destination");

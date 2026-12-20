@@ -20,6 +20,7 @@
 #include <cerrno>
 #include <chrono>
 #include <cstddef>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <limits>
@@ -577,6 +578,23 @@ struct HttpClientState : Aps5HttpClient {
 
 };
 
+bool CopyGuestUrl(const char* source, std::string& destination) {
+    destination.clear();
+    auto address = reinterpret_cast<std::uintptr_t>(source);
+    for (;;) {
+        char chunk[256];
+        const std::size_t count = std::min<std::size_t>(sizeof(chunk), 0x1000 - address % 0x1000);
+        if (address > UINTPTR_MAX - count) return false;
+        if (!GuestCopyIn_nid_no_patch(chunk, reinterpret_cast<const void*>(address), count)) return false;
+        if (const void* end = std::memchr(chunk, 0, count)) {
+            destination.append(chunk, static_cast<const char*>(end) - chunk);
+            return true;
+        }
+        destination.append(chunk, count);
+        address += count;
+    }
+}
+
 HttpClientState& Checked(Aps5HttpClient* client) {
     if (!client) throw std::invalid_argument("HTTP client is null");
     return *static_cast<HttpClientState*>(client);
@@ -602,7 +620,9 @@ void APS5_VABI Aps5HttpClient_Destroy_nid_postfix(Aps5HttpClient* client) {
 std::int32_t APS5_VABI Aps5HttpClient_Open_nid_postfix(Aps5HttpClient* client, const char* url) {
     auto& state = Checked(client);
     if (!url) throw std::invalid_argument("HTTP client URL is null");
-    state.Reset(url);
+    std::string copied;
+    if (!CopyGuestUrl(url, copied)) throw std::invalid_argument("HTTP client URL is not readable");
+    state.Reset(copied.c_str());
     try {
         state.Fetch(0, 65536);
         return 1;
