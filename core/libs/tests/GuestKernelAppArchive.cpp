@@ -1365,7 +1365,9 @@ void ArchivedDirectoryDescriptorResolution() {
     char shadowedText[3]{};
     Check(sceKernelRead(shadowedFile, shadowedText, sizeof(shadowedText)) == sizeof(shadowedText) && std::memcmp(shadowedText, "zar", 3) == 0);
     Check(sceKernelClose(shadowedFile) == 0);
-    Check(OpenInDirectory_nid_no_patch(shadowedParent, "Data\\", SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_DIRECTORY, 0) >= 0);
+    const int shadowedDirectory = OpenInDirectory_nid_no_patch(shadowedParent, "Data\\", SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_DIRECTORY, 0);
+    Check(shadowedDirectory >= 0);
+    Check(sceKernelClose(shadowedDirectory) == 0);
     Check(OpenInDirectory_nid_no_patch(directory, "Small.txt\\", SCE_KERNEL_O_RDONLY, 0) == SCE_KERNEL_ERROR_ENOTDIR);
     Check(StatInDirectory_nid_no_patch(directory, "Small.txt\\", &status, true) == SCE_KERNEL_ERROR_ENOTDIR);
     Check(sceKernelClose(shadowedParent) == 0);

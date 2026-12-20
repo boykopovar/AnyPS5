@@ -2114,6 +2114,28 @@ void CheckDirectoryDescriptorSearchPermission() {
     Require(std::filesystem::remove_all(tree) != 0);
 }
 
+void CheckGuestRootDescriptorSearchPermission() {
+    if (::geteuid() == 0) return;
+    const int directory = sceKernelOpen("/", SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_DIRECTORY, 0);
+    Require(directory >= 0);
+    const auto root = std::filesystem::current_path();
+    const auto original = std::filesystem::status(root).permissions();
+    std::filesystem::permissions(root, std::filesystem::perms::owner_read, std::filesystem::perm_options::replace);
+    FileStat status{};
+    Require(sceKernelStat("/", &status) == 0);
+    *__error_nid_postfix() = 0;
+    Require(fstatat_nid_postfix(directory, ".", &status, 0) == -1 && Error() == 13);
+    *__error_nid_postfix() = 0;
+    Require(openat_nid_postfix(directory, ".", SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_DIRECTORY) == -1 && Error() == 13);
+    *__error_nid_postfix() = 0;
+    Require(fstatat_nid_postfix(directory, "..", &status, 0) == -1 && Error() == 13);
+    *__error_nid_postfix() = 0;
+    Require(openat_nid_postfix(directory, "..", SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_DIRECTORY) == -1 && Error() == 13);
+    std::filesystem::permissions(root, original, std::filesystem::perm_options::replace);
+    Require(fstatat_nid_postfix(directory, ".", &status, 0) == 0 && (status.st_mode & 0170000) == 0040000);
+    Require(sceKernelClose(directory) == 0);
+}
+
 void CheckDirectoryDescriptorAnchoredSearchPermission() {
     if (::geteuid() == 0) return;
     const auto stamp = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
@@ -2266,10 +2288,9 @@ void CheckDirectoryDescriptorCaseFoldedAlias() {
         Require(std::filesystem::remove(tree));
         return;
     }
-    FILE_CASE_SENSITIVE_INFO information{};
-    information.Flags = FILE_CS_FLAG_CASE_SENSITIVE_DIR;
-    DWORD returned = 0;
-    const bool sensitive = DeviceIoControl(sensitiveHandle, FSCTL_SET_CASE_SENSITIVE_DIR, &information, sizeof(information), nullptr, 0, &returned, nullptr) != FALSE;
+    struct { ULONG flags; } information{FILE_CS_FLAG_CASE_SENSITIVE_DIR};
+    constexpr auto caseSensitiveInfo = static_cast<FILE_INFO_BY_HANDLE_CLASS>(23);
+    const bool sensitive = SetFileInformationByHandle(sensitiveHandle, caseSensitiveInfo, &information, sizeof(information)) != FALSE;
     CloseHandle(sensitiveHandle);
     if (!sensitive) {
         Require(std::filesystem::remove(tree));
@@ -3231,6 +3252,7 @@ int main() {
     CheckDirectoryDescriptorAliasRemap();
 #ifndef _WIN32
     CheckDirectoryDescriptorSearchPermission();
+    CheckGuestRootDescriptorSearchPermission();
     CheckDirectoryDescriptorAnchoredSearchPermission();
 #endif
 #ifdef _WIN32

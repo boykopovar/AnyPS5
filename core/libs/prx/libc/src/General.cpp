@@ -682,9 +682,11 @@ static std::filesystem::path ResolveAnchored(WorkingDirectory& state, const std:
     std::string text(path);
     for (auto& character : text) if (character == '\\') character = '/';
     bool trailing = true;
+    bool rootReference = false;
     for (const auto& name : SplitNames(text)) {
         if (name.empty() || name == ".") {
             if (name == "." && !names.empty()) RequireAnchoredDirectory(state, WithTrailingSeparator(names, true), archived);
+            if (name == "." && names.empty()) rootReference = true;
             trailing = true;
             continue;
         }
@@ -693,13 +695,14 @@ static std::filesystem::path ResolveAnchored(WorkingDirectory& state, const std:
                 RequireAnchoredDirectory(state, WithTrailingSeparator(names, trailing), archived);
                 if (const auto physicalParent = PhysicalParent(state, names)) names = *physicalParent;
                 else names.pop_back();
-            }
+            } else rootReference = true;
             trailing = true;
             continue;
         }
         names.push_back(name);
         trailing = false;
     }
+    if (names.empty() && rootReference) RequireAnchoredDirectory(state, names, archived);
     const bool directoryTarget = trailing && !names.empty();
     auto resolved = ResolveHostPath(state.root, WithTrailingSeparator(names, trailing)).make_preferred();
     if (directoryTarget) RejectNonDirectory(resolved, archived);
@@ -730,12 +733,14 @@ std::filesystem::path Resolve(WorkingDirectory& state, const char* path, const A
     std::vector<std::string> names;
     bool trailing = true;
     bool endsWithDot = false;
+    bool rootReference = false;
     bool anchored = false;
     const auto parts = SplitNames(text);
     for (std::size_t i = 0; i < parts.size(); ++i) {
         const auto& name = parts[i];
         if (name.empty() && i + 1 != parts.size()) continue;
         if (!name.empty()) endsWithDot = name == ".";
+        if ((name == "." || name == "..") && names.empty()) rootReference = true;
         if (name == ".." && !names.empty()) {
             if (anchored) RequireAnchoredDirectory(state, WithTrailingSeparator(names, trailing), archived);
             else RequireHostDirectory(state, WithTrailingSeparator(names, trailing), aliases, archived);
@@ -752,7 +757,7 @@ std::filesystem::path Resolve(WorkingDirectory& state, const char* path, const A
         trailing = name.empty() || name == "." || name == "..";
         if (!trailing) names.push_back(name);
     }
-    if (endsWithDot && !names.empty()) {
+    if (names.empty() ? rootReference : endsWithDot) {
         if (anchored) RequireAnchoredDirectory(state, names, archived);
         else RequireHostDirectory(state, names, aliases, archived);
     }
