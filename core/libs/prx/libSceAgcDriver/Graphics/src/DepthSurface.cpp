@@ -654,7 +654,7 @@ DepthSamplingState prepareDepthSampling(const Context& context, const DepthTarge
     if (stencil != (target.stencilAddress != 0u) || (!stencil && target.htileStencil)) return refuse("native multisample stencil import is not implemented");
     if (stencil && !stencilPlane && (!target.htileStencil || target.htileDepthOnly)) return refuse("native multisample stencil import requires HTILE stencil metadata");
     if (stencil && !target.gcn && (target.stencilAddress & 65535u) != 0u) return refuse("native multisample stencil base is not aligned");
-    if (target.htileAddress == 0u || (target.htileAddress & 255u) != 0u || (!target.gcn && !target.htilePipeAligned && !target.htileDepthOnly) || target.htileVrsEncoding != 0u) return refuse("native multisample depth initial import requires pipe-aligned or depth-only HTILE without VRS");
+    if (target.htileAddress == 0u || (target.htileAddress & 255u) != 0u || (!target.gcn && !target.htilePipeAligned && !target.htileDepthOnly) || (target.htileVrsEncoding != 0u && (target.htileVrsEncoding != 1u || target.htileDepthOnly))) return refuse("native multisample depth initial import requires pipe-aligned or depth-only HTILE without VRS or with the two-bit VRS encoding");
     if (target.clearDepth != 0.0f && target.clearDepth != 1.0f) return refuse("native multisample depth initial clear value is not implemented");
     if (target.gcn) {
         if (target.format != VK_FORMAT_D32_SFLOAT_S8_UINT) return refuse("PS4 native multisample depth import is only implemented for D32 S8 targets with HTILE");
@@ -3816,9 +3816,9 @@ void releaseRetired(const Context& context) {
     }
 }
 
-std::uint32_t expandedHtileWord(std::uint32_t word, bool stencilInHtile, VkImageAspectFlags cleared) {
+std::uint32_t expandedHtileWord(std::uint32_t word, bool stencilInHtile, VkImageAspectFlags cleared, bool twoBitVrs) {
     if (!stencilInHtile) return (cleared & VK_IMAGE_ASPECT_DEPTH_BIT) != 0 ? 0xfffc000fu : word;
-    if ((cleared & VK_IMAGE_ASPECT_DEPTH_BIT) != 0) word = (word & 0x3f0u) | 0xfffff00fu;
+    if ((cleared & VK_IMAGE_ASPECT_DEPTH_BIT) != 0) word = (word & (twoBitVrs ? 0xff0u : 0x3f0u)) | 0xfffff00fu;
     if ((cleared & VK_IMAGE_ASPECT_STENCIL_BIT) != 0) word |= 0x3f0u;
     return word;
 }
@@ -3900,7 +3900,7 @@ bool DepthSurface::PublishToGuest(DepthReadCause cause) {
         for (std::size_t offset = 0u; offset < result[1].size(); offset += 4u) {
             std::uint32_t word;
             std::memcpy(&word, result[1].data() + offset, 4u);
-            word = expandedHtileWord(word, !target.htileDepthOnly, stencilOwner ? VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT : VK_IMAGE_ASPECT_DEPTH_BIT);
+            word = expandedHtileWord(word, !target.htileDepthOnly, stencilOwner ? VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT : VK_IMAGE_ASPECT_DEPTH_BIT, target.htileVrsEncoding == 1u);
             std::memcpy(result[1].data() + offset, &word, 4u);
         }
     }
@@ -4299,7 +4299,7 @@ VkImageAspectFlags storeBackClearedHtile(const Context& context, const DepthTarg
                 htileReads()[target.htileAddress] = {bytes, collected};
                 return 0;
             }
-            if (storeHtileOnGpu(context, *recorder, target.htileAddress, bytes, expandedHtileWord(*landed, target.htileStencil, cleared))) {
+            if (storeHtileOnGpu(context, *recorder, target.htileAddress, bytes, expandedHtileWord(*landed, target.htileStencil, cleared, target.htileVrsEncoding == 1u))) {
                 const auto generation = GuestMemory::CollectWrites(target.htileAddress, bytes);
                 std::lock_guard lock(htileReadsMutex());
                 htileReads()[target.htileAddress] = {bytes, generation};
@@ -4318,7 +4318,7 @@ VkImageAspectFlags storeBackClearedHtile(const Context& context, const DepthTarg
     for (const auto word : words) cleared &= HtileFillClears(word, target.htileStencil);
     auto generation = collected;
     if (cleared != 0) {
-        for (auto& word : words) word = expandedHtileWord(word, target.htileStencil, cleared);
+        for (auto& word : words) word = expandedHtileWord(word, target.htileStencil, cleared, target.htileVrsEncoding == 1u);
         GuestMemory::Write(target.htileAddress, std::as_bytes(std::span(words)), 4);
         generation = GuestMemory::CollectWrites(target.htileAddress, bytes);
     }

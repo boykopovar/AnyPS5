@@ -8325,8 +8325,15 @@ void verifyBindlessHeapLowering() {
 
     auto bindlessRequest = TableRequest(TableWholeCode, userData);
     bindlessRequest.target.bindlessImages = true;
+    const bool resolvesUnbound = std::getenv("APS5_RESOLVE_UNBOUND_IMAGE_TABLES") != nullptr;
+    const auto resolutions = [] {
+        const auto counts = ResourceMaterializer::TableReuse();
+        return counts.resolutions + counts.resolutionsShared;
+    };
+    const auto resolvedBefore = resolutions();
     const auto bindless = CompileTable(bindlessRequest);
     require(bindless.result && bindless.result->bindlessHeap, "bindless heap lowering: TableWholeCode was not lowered to the bindless heap");
+    require((resolutions() != resolvedBefore) == resolvesUnbound, "bindless heap lowering: the image table of a module that binds none was resolved against the switch");
     require(TableBinding(*bindless.result, DescriptorRole::ImageTable) == nullptr, "bindless heap lowering: bindless lowering kept an ImageTable binding");
     require(bindless.result->bindlessTables.size() == 1u, "bindless heap lowering: expected 1 bindless table registration");
     const auto& reg = bindless.result->bindlessTables[0];
@@ -8336,6 +8343,7 @@ void verifyBindlessHeapLowering() {
     const auto disabledRequest = TableRequest(TableWholeCode, userData);
     const auto disabled = CompileTable(disabledRequest);
     require(disabled.result && !disabled.result->bindlessHeap && disabled.result->bindlessTables.empty() && TableBinding(*disabled.result, DescriptorRole::ImageTable) != nullptr, "bindless heap fallback: disabled target used the bindless heap");
+    require(!bindless.result->imageTableRanges.empty() && bindless.result->imageTableRanges == disabled.result->imageTableRanges, "bindless heap lowering: a module that binds no image table lost the table ranges the texture service reads");
 
     const auto storageCode = WithImageOperation(TableWholeCode, 0xf0200f08u, false);
     auto storageRequest = TableRequest(storageCode, userData);
