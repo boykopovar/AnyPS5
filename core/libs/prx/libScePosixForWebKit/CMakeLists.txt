@@ -1,4 +1,4 @@
-add_library(libScePosixForWebKit SHARED EXCLUDE_FROM_ALL Export.cpp Resolver.cpp Filesystem.cpp TemporaryFile.cpp Wrap.cpp Alarm.cpp FileTree.cpp RecordLock.cpp FileWalk.cpp)
+add_library(libScePosixForWebKit SHARED EXCLUDE_FROM_ALL Export.cpp Resolver.cpp Filesystem.cpp TemporaryFile.cpp Wrap.cpp Alarm.cpp FileTree.cpp RecordLock.cpp FileWalk.cpp ${LIBS_INCLUDE_DIR}/common/DnsOverride.cpp)
 target_include_directories(libScePosixForWebKit PRIVATE ${LIBS_INCLUDE_DIR})
 target_link_libraries(libScePosixForWebKit PRIVATE libSceNet libkernel_sys libSceLibcInternal)
 target_sources(libScePosixForWebKit PRIVATE Times.cpp)
@@ -192,6 +192,7 @@ if(BUILD_TESTING)
         add_test_executable(guest_resolver_system_errors_tests
             ${LIBS_INCLUDE_DIR}/tests/ResolverSystemErrors.cpp
             ${CMAKE_CURRENT_SOURCE_DIR}/Resolver.cpp
+            ${LIBS_INCLUDE_DIR}/common/DnsOverride.cpp
             ${CMAKE_CURRENT_SOURCE_DIR}/../libc/src/HostErrno.cpp)
         target_include_directories(guest_resolver_system_errors_tests PRIVATE ${LIBS_INCLUDE_DIR})
         target_compile_options(guest_resolver_system_errors_tests PRIVATE -ffunction-sections -fdata-sections)
@@ -236,6 +237,12 @@ if(BUILD_TESTING)
     configure_windows_unwind(guest_raw_resolver_tests)
     add_test(NAME guest_raw_resolver COMMAND guest_raw_resolver_tests)
     set_tests_properties(guest_raw_resolver PROPERTIES TIMEOUT 30)
+    add_test_executable(guest_resolver_dns_override_tests ${LIBS_INCLUDE_DIR}/tests/ResolverDnsOverride.cpp)
+    target_include_directories(guest_resolver_dns_override_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_resolver_dns_override_tests PRIVATE libScePosixForWebKit libc)
+    configure_windows_unwind(guest_resolver_dns_override_tests)
+    add_test(NAME guest_resolver_dns_override COMMAND guest_resolver_dns_override_tests)
+    set_tests_properties(guest_resolver_dns_override PROPERTIES TIMEOUT 30)
     add_test_executable(guest_resolver_socket_types_tests ${LIBS_INCLUDE_DIR}/tests/ResolverSocketTypes.cpp)
     target_include_directories(guest_resolver_socket_types_tests PRIVATE ${LIBS_INCLUDE_DIR})
     target_link_libraries(guest_resolver_socket_types_tests PRIVATE libScePosixForWebKit libc)

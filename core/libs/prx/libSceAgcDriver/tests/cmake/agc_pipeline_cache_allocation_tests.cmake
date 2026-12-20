@@ -54,7 +54,7 @@ if(BUILD_TESTING)
         foreach(mode mapped mapped-low-memory mapped-sweep-retry mapped-default mapped-no-slot mapped-no-protection mapped-no-helper mapped-working-set mapped-stress mapped-starved)
             string(REPLACE "-" "_" name ${mode})
             add_test(NAME agc_pipeline_cache_${name} COMMAND agc_pipeline_cache_allocation_tests ${mode})
-            set_tests_properties(agc_pipeline_cache_${name} PROPERTIES TIMEOUT 25 ENVIRONMENT "${pipeline_cache_test_environment}" ENVIRONMENT_MODIFICATION
+            set_tests_properties(agc_pipeline_cache_${name} PROPERTIES TIMEOUT 25 RESOURCE_LOCK agc_pipeline_cache_mapped_disk ENVIRONMENT "${pipeline_cache_test_environment}" ENVIRONMENT_MODIFICATION
                 "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
         endforeach()
     endif()

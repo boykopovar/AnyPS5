@@ -552,7 +552,8 @@ Toggle ResolveToggle(std::optional<std::string_view> flag, std::optional<std::st
         if (!value) return Choice::Default;
         if (*value == on) return Choice::On;
         if (*value == off) return Choice::Off;
-        toggle.warnings.push_back(std::string("ignoring the invalid ") + source + " value '" + std::string(*value) + "'");
+        toggle.warnings.push_back(std::string("ignoring the invalid ") + source + " value '" + std::string(*value) +
+                                  "' (expected " + std::string(on) + " or " + std::string(off) + ")");
         return Choice::Default;
     };
     Choice choice = parse(flag, "on", "off", "--aps5-report");
