@@ -2,7 +2,7 @@
 
 ## add Unknown function info
 
-- [sceAmprAprCommandBufferReadFile](../../../core/libs/prx/libSceAmpr/Export.cpp) (libSceAmpr) - inaccessible command-buffer fields or packet memory throw through `NotImplemented_nid_no_patch`; native memory-fault delivery and partial writes on faults are unverified. Recording and the four-argument `sceAmprMeasureCommandSizeReadFile` follow the supplied PPSA02530 01.300.000 `libSceAmpr.sprx` entries 0x2e6d0 and 0x2f750, checked locally against the library instructions, not on a console.
+- [sceAmprAprCommandBufferReadFile](../../../core/libs/prx/libSceAmpr/Export.cpp) (libSceAmpr) - inaccessible command-buffer fields or packet memory fault through `GuestFault_nid_no_patch`; native memory-fault delivery and partial writes on faults are unverified. Recording and the four-argument `sceAmprMeasureCommandSizeReadFile` follow the supplied PPSA02530 01.300.000 `libSceAmpr.sprx` entries 0x2e6d0 and 0x2f750, checked locally against the library instructions, not on a console.
 
 ## change [AMPR command buffer offsets]
 

@@ -143,6 +143,22 @@ std::optional<Font::SystemFontFile> FindFamilyFile(const std::filesystem::path& 
     const auto& familyFiles = HostFonts[static_cast<std::size_t>(family)];
     const auto fontDirectory = std::filesystem::path(systemDirectory.data()) / L"Fonts";
     return FirstExisting(fontDirectory, {{std::filesystem::path(familyFiles[weight]), 0}, {std::filesystem::path(familyFiles[1]), 0}});
+#elif defined(__linux__)
+    if (const char* configured = std::getenv("ANYPS5_SYSTEM_FONTS"); configured && *configured) return std::nullopt;
+    constexpr std::array<std::string_view, 4> directories{
+        "/usr/share/fonts/truetype/noto", "/usr/share/fonts/opentype/noto",
+        "/usr/share/fonts/noto", "/usr/share/fonts/noto-cjk",
+    };
+    const auto& files = FAMILY_FILES[static_cast<std::size_t>(family)];
+    for (const auto candidateWeight : {weight, std::size_t{1}}) {
+        const std::vector<Font::SystemFontFile> candidates{
+            {std::filesystem::path(files.substitute[candidateWeight]), files.substituteSubFont},
+        };
+        for (const auto path : directories) {
+            if (auto file = FirstExisting(std::filesystem::path(path), candidates)) return file;
+        }
+    }
+    return std::nullopt;
 #else
     return std::nullopt;
 #endif
