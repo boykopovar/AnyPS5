@@ -189,11 +189,12 @@ void MemoryAccounting::Report(const Context& context, const VkPhysicalDeviceMemo
         std::fprintf(stderr, "[gpu-memory] uncached storage images=%zu allocation_bytes=%llu\n", uncachedCount, static_cast<unsigned long long>(uncachedBytes));
         const auto liveStorage = storage.heap ? StorageTexture::LiveBudgetBytes(context.device, *storage.heap) : StorageTexture::LiveBudgetBytes();
         const auto overBudget = liveStorage - std::min(liveStorage, storage.selectedBudget);
+        const auto overCap = storage.storageBytes - std::min(storage.storageBytes, storage.ceiling);
         if (storage.heap) {
-            std::fprintf(stderr, "[gpu-memory] storage heap=%u sampled_live=%llu storage_cached=%llu reserved=%llu available=%llu cap=%llu selected=%llu storage_live=%llu storage_over_budget=%llu\n", *storage.heap,
+            std::fprintf(stderr, "[gpu-memory] storage heap=%u sampled_live=%llu storage_cached=%llu reserved=%llu available=%llu cap=%llu selected=%llu storage_live=%llu storage_over_budget=%llu storage_over_cap=%llu\n", *storage.heap,
                 static_cast<unsigned long long>(storage.sampledBytes), static_cast<unsigned long long>(storage.storageBytes), static_cast<unsigned long long>(storage.reserved),
                 static_cast<unsigned long long>(storage.available), static_cast<unsigned long long>(storage.ceiling), static_cast<unsigned long long>(storage.selectedBudget),
-                static_cast<unsigned long long>(liveStorage), static_cast<unsigned long long>(overBudget));
+                static_cast<unsigned long long>(liveStorage), static_cast<unsigned long long>(overBudget), static_cast<unsigned long long>(overCap));
         }
     } catch (...) {
         accounting().complete = false;
