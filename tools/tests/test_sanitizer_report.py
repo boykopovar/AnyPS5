@@ -276,6 +276,7 @@ class SanitizerReportTests(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertEqual(stdout, "")
         self.assertIn(str(known), stderr)
+        self.assertTrue(stderr.startswith("sanitizer_report: "))
         self.assertNotIn("Traceback", stderr)
 
     def write_known(self, *lines):
