@@ -1,0 +1,5 @@
+# libSceXml
+
+## change [Initializer::initialize]
+
+- [Initializer::initialize](../../../core/libs/prx/libSceXml/Export.cpp) (libSceXml) allocates the 16-byte wrapper and 200-byte engine block firmware 13.42's module allocates, through the same allocator and order, but zero-fills the module's vtable pointer and state and keeps neither module global (an allocator-change flag, an `initialize` status), unread by any export. The wrapper records its owner's block and a host registry keyed by it, so a preserved wrapper returns to its allocator when its owner terminates. The gate is a host `compare_exchange` serialising `initialize`; only the claiming handle clears it, and only an initialized handle builds it; the module takes no lock. A teardown whose deallocator throws retires the handle with its blocks still allocated and clears the wrapper pointer, so the wrapper leaks; unmeasured. Copies the parameter via GuestCopyIn_nid_no_patch; 0x80850003 for unreadable memory is a host fallback. Run under an emulator, not measured on a console.

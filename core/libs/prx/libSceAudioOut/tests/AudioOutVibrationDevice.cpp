@@ -272,6 +272,25 @@ int main(int argc, char** argv) {
             catch (const std::runtime_error&) { threw = true; }
             Require(threw && opened == 0 && queued == 0, "a failed native open silently changed routes");
             failOpen = false;
+            const int live = sceAudioOutOpen(0x10000000, 10, 0, frames, frequency, 1);
+            Require(live == 1 && opened == 1, "first vibration device did not open");
+            std::array<std::int16_t, frames * 2> samples{};
+            for (int cycle = 0; cycle < 4; ++cycle) {
+                failOpen = true;
+                threw = false;
+                try { static_cast<void>(sceAudioOutOpen(0x10000000, 10, 0, frames, frequency, 1)); }
+                catch (const std::runtime_error&) { threw = true; }
+                failOpen = false;
+                Require(threw && opened == 1 && closed == 0 && queued == cycle, "failed open changed live device ownership");
+                available = false;
+                const int recovered = sceAudioOutOpen(0x10000000, 10, 0, frames, frequency, 1);
+                available = true;
+                Require(recovered == 2, "failed open retained the second vibration slot");
+                Require(sceAudioOutClose(recovered) == 0 && closed == 0, "virtual close released the live device");
+                Require(sceAudioOutOutput(live, samples.data()) == static_cast<int>(frames) && queued == cycle + 1,
+                    "the original device stopped receiving vibration after rollback");
+            }
+            Require(sceAudioOutClose(live) == 0 && closed == 1, "original vibration device was not released exactly once");
         }
         if (mode == "discovery_failure") {
             for (bool* failure : {&failInitialize, &failEnumeration}) {
@@ -283,6 +302,7 @@ int main(int argc, char** argv) {
                 *failure = false;
             }
         }
+        const int expectedOpens = mode == "open_failure" ? 65 : 64;
         for (auto rate : {24000u, 48000u}) {
             frequency = rate;
             for (auto format : {0u, 1u, 3u, 4u})
@@ -293,9 +313,9 @@ int main(int argc, char** argv) {
             bool threw = false;
             try { static_cast<void>(sceAudioOutOpen(0x10000000, 10, 0, frames, frequency, format)); }
             catch (const std::runtime_error&) { threw = true; }
-            Require(threw && opened == 64, "an unknown multichannel vibration layout was accepted");
+            Require(threw && opened == expectedOpens, "an unknown multichannel vibration layout was accepted");
         }
-        Require(opened == closed && opened == 64, "native vibration device ownership changed");
+        Require(opened == closed && opened == expectedOpens, "native vibration device ownership changed");
         Require(!PadFetchOutput_nid_postfix(&seen, &state), "native waveform output also sent motor approximation");
         std::puts("legacy vibration device tests passed");
         return 0;
