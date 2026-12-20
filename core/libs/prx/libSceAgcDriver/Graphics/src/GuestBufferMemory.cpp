@@ -4953,6 +4953,13 @@ bool LeaseWorkPending() {
     return recorder != nullptr && recorder == state.leaseRecorder && state.newestLeaseSerial > recorder->CompletedThrough();
 }
 
+bool LeaseWritesPending() {
+    GuestMemory::AssertGpuLockHeld("LeaseWritesPending");
+    const auto& state = Leases();
+    const auto* recorder = Recorder::Active();
+    return recorder != nullptr && recorder == state.leaseRecorder && state.newestWritingLeaseSerial > recorder->CompletedThrough();
+}
+
 bool LeaseWritesMayBePending() {
     const auto& state = Leases();
     return state.notedWritingLeases.load() > state.finishedWritingLeases.load();

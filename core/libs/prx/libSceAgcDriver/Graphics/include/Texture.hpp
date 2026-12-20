@@ -587,7 +587,7 @@ public:
     DccKeyProof& KeyProof() const { return keyProof; }
     DccRangeProof& TargetKeyProof() const { return targetKeyProof; }
     DccKeys ProvedKeys() const;
-    bool ServesKeysAt(std::uint64_t dccAddress) const;
+    bool ServesKeysAt(std::uint64_t dccAddress, bool alphaOnMsb) const;
     // Brings the image up to date with guest memory before another use; returns whether its content
     // was still current (nothing uploaded).
     // Keeps the image current with guest memory (see GuestMemory::CollectWrites).

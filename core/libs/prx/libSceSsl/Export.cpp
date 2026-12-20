@@ -997,10 +997,12 @@ int CreateConnection(int sslCtxId, int sockId, const char* host, bool singleTran
     if (!host) return ErrorInvalidValue;
     std::lock_guard lock(State().mutex);
     if (!State().contexts.contains(sslCtxId)) return ErrorInvalidId;
+    std::string copiedHost;
+    if (!CopyGuestCString(copiedHost, host, 65536u)) return ErrorInvalidValue;
     auto& state = State();
     if (state.nextHandle > static_cast<unsigned>(std::numeric_limits<int>::max())) throw std::overflow_error("SSL connection handles exhausted");
     const auto id = static_cast<int>(state.nextHandle);
-    state.connections.emplace(id, SslConnection{sslCtxId, sockId, host, nullptr, nullptr});
+    state.connections.emplace(id, SslConnection{sslCtxId, sockId, std::move(copiedHost), nullptr, nullptr});
     state.connections.at(id).singleTransfer = singleTransfer;
     ++state.nextHandle;
     return id;
