@@ -20,6 +20,8 @@ constexpr int POSIX_PROCESS_PRIVATE = 0;
 constexpr int GUEST_REALTIME_CLOCK = 0;
 constexpr int POSIX_PRIO_PROTECT = 2;
 constexpr int POSIX_SCHED_RR = 3;
+constexpr int POSIX_MUTEX_CEILING_MAX = 800;
+constexpr int POSIX_MUTEX_CEILING_REJECTED_FROM = 900;
 constexpr std::uintptr_t POSIX_ADAPTIVE_MUTEX_INITIALIZER = 1;
 constexpr std::uintptr_t POSIX_MUTEX_DESTROYED = 2;
 
@@ -116,8 +118,14 @@ int APS5_VABI pthread_mutex_trylock_nid_postfix(PthreadMutex* mutex) {
 }
 
 int APS5_VABI pthread_mutex_unlock_nid_postfix(PthreadMutex* mutex) {
-    _initializeStatic(mutex, __func__);
-    return PosixThread::ToErrno(scePthreadMutexUnlock(mutex));
+    if (!mutex) throw std::runtime_error("pthread_mutex_unlock: null mutex");
+    PthreadMutex probe = nullptr;
+    if (!MutexOperations::ProbeSlot(mutex, &probe)) return PosixThread::GUEST_EFAULT;
+    if (_isStaticInitializer(probe)) {
+        if (!GuestWritable_nid_no_patch(mutex, sizeof(*mutex))) return PosixThread::GUEST_EFAULT;
+        _initializeStatic(mutex, __func__);
+    }
+    return PosixThread::ToErrno(MutexOperations::Unlock(mutex));
 }
 
 int APS5_VABI pthread_mutex_reltimedlock_np_nid_postfix(PthreadMutex* mutex, KernelUseconds usec) {
@@ -142,8 +150,9 @@ int APS5_VABI pthread_mutex_getprioceiling_nid_postfix(const PthreadMutex* mutex
 int APS5_VABI pthread_mutex_setprioceiling_nid_postfix(PthreadMutex* mutex, int ceiling, int* oldCeiling) {
     auto* current = _priorityProtected(mutex, "pthread_mutex_setprioceiling");
     if (!current) return POSIX_EINVAL;
-    if (ceiling < sched_get_priority_min_nid_postfix(POSIX_SCHED_RR) || ceiling > sched_get_priority_max_nid_postfix(POSIX_SCHED_RR))
-        throw std::runtime_error("pthread_mutex_setprioceiling: ceiling " + std::to_string(ceiling) + " outside the SCHED_RR priority range");
+    if (ceiling < sched_get_priority_min_nid_postfix(POSIX_SCHED_RR) || ceiling >= POSIX_MUTEX_CEILING_REJECTED_FROM) return POSIX_EINVAL;
+    if (ceiling > POSIX_MUTEX_CEILING_MAX)
+        throw std::runtime_error("pthread_mutex_setprioceiling: ceiling " + std::to_string(ceiling) + " is not measured on the console");
     if (oldCeiling) {
         const int probeValue = current->_ceiling;
         const int savedErrno = errno;
@@ -286,7 +295,12 @@ int APS5_VABI pthread_mutexattr_getkind_np_nid_postfix(PthreadMutexattr attr) {
         *__error_nid_postfix() = POSIX_EINVAL;
         return -1;
     }
-    return static_cast<int>(attr->type);
+    MutexType type{};
+    if (!GuestCopyIn_nid_no_patch(&type, &attr->type, sizeof(type))) {
+        *__error_nid_postfix() = PosixThread::GUEST_EFAULT;
+        return -1;
+    }
+    return static_cast<int>(type);
 }
 
 int APS5_VABI scePthreadMutexattrGettype(const PthreadMutexattr* attr, int* type) {

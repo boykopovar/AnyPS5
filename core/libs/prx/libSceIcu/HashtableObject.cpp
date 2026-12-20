@@ -59,6 +59,24 @@ private:
     GuestArena::HostWrite guard;
 };
 
+std::int32_t ReadStatus(const std::int32_t* status, const char* function) {
+    Icu::RequireStatus(status);
+    const int savedErrno = errno;
+    std::int32_t value = 0;
+    const bool copied = GuestCopyIn_nid_no_patch(&value, status, sizeof(value));
+    errno = savedErrno;
+    if (!copied) throw std::invalid_argument(std::string(function) + ": unreadable status");
+    return value;
+}
+
+void WriteStatus(std::int32_t* status, std::int32_t incoming, std::int32_t outgoing, const char* function) {
+    if (outgoing == incoming) return;
+    const int savedErrno = errno;
+    const bool copied = GuestCopyOut_nid_no_patch(status, &outgoing, sizeof(outgoing));
+    errno = savedErrno;
+    if (!copied) throw std::invalid_argument(std::string(function) + ": unwritable status");
+}
+
 UHashtableObject* Object(UHashtableObject* self, const char* function) {
     if (!self) throw std::invalid_argument(std::string(function) + ": null Hashtable");
     return self;
@@ -103,18 +121,24 @@ void Publish(UHashtableObject* self, const char* function) {
 }
 
 void Init(UHashtableObject* self, UHashFunction keyHash, UKeyComparator keyComp, UValueComparator valueComp, std::int32_t* status, const char* function) {
-    if (Icu::Failure(status)) return;
+    const std::int32_t incoming = ReadStatus(status, function);
+    if (incoming > 0) return;
     const Access access(Object(self, function), sizeof(*self), function);
-    uhash_init_nid_postfix(&self->hashObj, keyHash, keyComp, valueComp, status);
-    if (Icu::Failure(status)) return;
+    std::int32_t local = incoming;
+    uhash_init_nid_postfix(&self->hashObj, keyHash, keyComp, valueComp, &local);
+    WriteStatus(status, incoming, local, function);
+    if (local > 0 || ReadStatus(status, function) > 0) return;
     Publish(self, function);
 }
 
 void InitSize(UHashtableObject* self, UHashFunction keyHash, UKeyComparator keyComp, UValueComparator valueComp, std::int32_t size, std::int32_t* status, const char* function) {
-    if (Icu::Failure(status)) return;
+    const std::int32_t incoming = ReadStatus(status, function);
+    if (incoming > 0) return;
     const Access access(Object(self, function), sizeof(*self), function);
-    uhash_initSize_nid_postfix(&self->hashObj, keyHash, keyComp, valueComp, size, status);
-    if (Icu::Failure(status)) return;
+    std::int32_t local = incoming;
+    uhash_initSize_nid_postfix(&self->hashObj, keyHash, keyComp, valueComp, size, &local);
+    WriteStatus(status, incoming, local, function);
+    if (local > 0 || ReadStatus(status, function) > 0) return;
     Publish(self, function);
 }
 

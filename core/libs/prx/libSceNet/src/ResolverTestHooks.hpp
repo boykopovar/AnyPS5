@@ -14,4 +14,5 @@ using ConnectStart = void (*)(int);
 void SetConnectStartForTests_nid_no_patch(ConnectStart hook) noexcept;
 void SetSendPolledForTests_nid_no_patch(ConnectStart hook) noexcept;
 void SetSendStartForTests_nid_no_patch(ConnectStart hook) noexcept;
+void SetShutdownStartForTests_nid_no_patch(ConnectStart hook) noexcept;
 }
