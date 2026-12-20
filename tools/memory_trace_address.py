@@ -144,6 +144,8 @@ def main(argv=None):
                 raise ValueError(f"{args.trace}: {error}") from error
     except (OSError, ValueError) as error:
         parser.error(str(error))
+    if sys.stdout is None:
+        return 0
     try:
         sys.stdout.write(output)
         sys.stdout.flush()

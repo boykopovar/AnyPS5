@@ -238,6 +238,15 @@ class CliTests(FeatureRequired):
             self.assertEqual(output.getvalue().splitlines()[1:],
                              ["Showing the last 1 of 2 matching events.", "line 2: unmap 0x1000+0x10"])
 
+    def test_absent_stdout_is_a_no_op(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "run.log"
+            path.write_text("[memory] map anon 0x1000+0x1000 prot=0x3 flags=0x0\n", encoding="utf-8")
+            diagnostic = io.StringIO()
+            with patch.object(sys, "stdout", None), redirect_stderr(diagnostic):
+                self.assertEqual(trace.main([str(path), "--address", "0x1000"]), 0)
+            self.assertEqual(diagnostic.getvalue(), "")
+
     def test_cli_prints_only_operations_overlapping_the_requested_range(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "run.log"
