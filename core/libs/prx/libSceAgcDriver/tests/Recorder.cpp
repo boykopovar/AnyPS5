@@ -5167,6 +5167,91 @@ void viewPastLastMipTests(const Device& device, Recorder& recorder) {
     Require(texel(*past, 3) == 0x77777777u, "the level past the last mip was not read from its addrlib tail slot");
 }
 
+void surfaceKeyPitchAndGcnTests(const Device& device, Recorder& recorder) {
+    const auto& base = device.GetContext();
+    if (base.hostImportAlignment == 0) {
+        std::cout << "host imports unavailable: SurfaceKey pitch and GCN layout tests skipped\n";
+        return;
+    }
+    constexpr std::uint32_t side = 64;
+    constexpr std::size_t bytes = 0x20000;
+#ifdef _WIN32
+    void* block = VirtualAlloc(nullptr, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+#else
+    void* block = std::aligned_alloc(65536, bytes);
+#endif
+    Require(block != nullptr, "cannot allocate the SurfaceKey test block");
+    std::memset(block, 0x33, bytes);
+    const auto address = reinterpret_cast<std::uint64_t>(block);
+    {
+        GuestAllocations::Mutation mutation;
+        mutation.Add(block, bytes, true, true, true);
+    }
+    struct Unregister {
+        const Context& context;
+        void* block;
+        std::uint64_t address;
+        ~Unregister() {
+            ClearCachedTextures(context.device);
+            {
+                GuestAllocations::Mutation mutation;
+                mutation.Remove(block);
+            }
+            HostImportFor(context, address, bytes);
+#ifdef _WIN32
+            VirtualFree(block, 0, MEM_RELEASE);
+#else
+            std::free(block);
+#endif
+        }
+    } unregister{base, block, address};
+    if (HostImportFor(base, address, bytes) == nullptr) {
+        std::cout << "host import refused: SurfaceKey pitch and GCN layout tests skipped\n";
+        return;
+    }
+    TextureDetiler detiler(base);
+    auto context = base;
+    context.detiler = &detiler;
+    const auto makeDesc = [&](std::uint32_t mips, std::uint32_t linearPitch, std::uint32_t gcnPitch, bool pow2Pad, bool linearGeneral) {
+        GuestTextureResource resource{};
+        resource.baseAddress = address;
+        resource.width = side;
+        resource.height = side;
+        resource.mipCount = mips;
+        resource.tileMode = TextureTileMode::kLinear;
+        resource.dimension = TextureDimension::k2D;
+        resource.format = 56;
+        resource.linearPitch = linearPitch;
+        resource.gcnPitch = gcnPitch;
+        resource.gcnPow2Pad = pow2Pad;
+        resource.gcnLinearGeneral = linearGeneral;
+        resource.dstSelX = 4;
+        resource.dstSelY = 5;
+        resource.dstSelZ = 6;
+        resource.dstSelW = 7;
+        return resource;
+    };
+    const auto defaultPitch = makeDesc(1u, 0u, 0u, false, false);
+    const auto widePitch = makeDesc(1u, 128u, 0u, false, false);
+    const auto defaultTex = CachedStorageSurface(context, defaultPitch);
+    const auto wideTex = CachedStorageSurface(context, widePitch);
+    Require(defaultTex != wideTex, "linearPitch collision reused a cached StorageTexture");
+    Require(defaultTex->GuestBytes() == 16384u && wideTex->GuestBytes() == 32768u, "pitched StorageTextures have unexpected guest byte sizes");
+    Require(!Texture::CanCopyFrom(*defaultTex, widePitch) && !defaultTex->SameSurfaceShape(*wideTex), "linearPitch mismatch passed copy/shape checks");
+    const auto gcnA = makeDesc(2u, 0u, 64u, false, false);
+    const auto gcnB = makeDesc(2u, 0u, 128u, false, false);
+    const auto gcnC = makeDesc(2u, 0u, 64u, true, false);
+    const auto gcnD = makeDesc(2u, 0u, 64u, false, true);
+    const auto texA = CachedStorageSurface(context, gcnA);
+    const auto texB = CachedStorageSurface(context, gcnB);
+    const auto texC = CachedStorageSurface(context, gcnC);
+    const auto texD = CachedStorageSurface(context, gcnD);
+    Require(texA != texB && texA != texC && texA != texD, "GCN pitch or layout flags reused a cached StorageTexture");
+    Require(!Texture::CanCopyFrom(*texA, gcnB) && !Texture::CanCopyFrom(*texA, gcnC) && !Texture::CanCopyFrom(*texA, gcnD), "GCN pitch or layout flags passed CanCopyFrom");
+    Require(!texA->SameSurfaceShape(*texB) && !texA->SameSurfaceShape(*texC) && !texA->SameSurfaceShape(*texD), "GCN pitch or layout flags passed SameSurfaceShape");
+    static_cast<void>(recorder);
+}
+
 void resourceReadTests(const Device& device, Recorder& recorder) {
     const auto& context = device.GetContext();
     if (context.hostImportAlignment == 0) {
@@ -22568,6 +22653,7 @@ int main(int argc, char** argv) {
 #endif
         movedMetadataTests(device, recorder);
         viewPastLastMipTests(device, recorder);
+        surfaceKeyPitchAndGcnTests(device, recorder);
         keysFillTests(device, recorder);
         clearHandOverTests(device, recorder, false);
         clearHandOverTests(device, recorder, true);
