@@ -983,6 +983,27 @@ test('reloading restores the draft without changing its bindings, settings, rema
     });
 });
 
+test('restoring a title-only draft retains a TURBO binding', async t => {
+    const storage = draftStorage();
+    const ini = 'Cross = TURBO KEY:J\nCircle = KEY:K\n';
+    await t.test('import and change only the title ID', async sub => {
+        const app = await setup(sub, 'draft-turbo-edit', storage);
+        await app.importFile('anyps5-input.PPSA00001.ini', ini);
+        changeValue(app.get('profile-title-id'), 'PPSA01234', 'input');
+        const draft = JSON.parse(storage.getItem(draftKey));
+        assert.equal(draft.mappingDirty, false);
+        assert.equal(draft.entries[0].mode, 'TURBO');
+    });
+    await t.test('restore the title and preserve the exported bindings', async sub => {
+        const app = await setup(sub, 'draft-turbo-restore', storage);
+        app.get('restore-draft').click();
+        assert.equal(app.get('preview-name').textContent, 'anyps5-input.PPSA01234.ini');
+        assert.equal(app.get('preview').value, ini);
+        app.get('download').click();
+        assert.equal(storage.getItem(draftKey), null);
+    });
+});
+
 test('discarding the startup draft removes it and keeps a clean editor', async t => {
     const storage = draftStorage(storedConfiguration());
     const app = await setup(t, 'draft-discard', storage);

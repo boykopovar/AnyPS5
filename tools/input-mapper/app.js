@@ -151,7 +151,8 @@ function readDraft() {
             typeof draft.mappingDirty !== 'boolean' || typeof draft.titleDirty !== 'boolean' ||
             (!draft.mappingDirty && !draft.titleDirty)) return;
         if (!Array.isArray(draft.entries) || !draft.entries.every(entry => entry && actions.includes(entry.action) &&
-            (entry.type === '' || typesForAction(entry.action).includes(entry.type)) && typeof entry.value === 'string')) return;
+            (entry.type === '' || typesForAction(entry.action).includes(entry.type)) && typeof entry.value === 'string' &&
+            (entry.mode === undefined || entry.mode === 'TURBO'))) return;
         if (!Array.isArray(draft.settings) || !draft.settings.every(item => item && settingNames.has(item.name) &&
             typeof item.value === 'string') || new Set(draft.settings.map(({name}) => name)).size !== draft.settings.length) return;
         if (!Array.isArray(draft.controllerRemaps) || !draft.controllerRemaps.every(item => item &&
@@ -186,7 +187,7 @@ function resolveDraft(restore) {
     pendingDraft = undefined;
     pendingRecovery.close();
     if (restore) {
-        entries = draft.entries.map(({action, type, value}) => ({action, type, value}));
+        entries = draft.entries.map(({action, type, value, mode}) => ({action, type, value, ...(mode ? {mode} : {})}));
         settings = draft.settings.map(({name, value}) => ({name, value}));
         controllerRemaps = draft.controllerRemaps.map(({button, destination}) => ({button, destination}));
         byId('profile-title-id').value = draft.titleId;
