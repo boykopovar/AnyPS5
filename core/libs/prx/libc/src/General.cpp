@@ -44,6 +44,9 @@
 #elif defined(__APPLE__)
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
+#if defined(__x86_64__)
+#include "prx/libc/include/specifics/macos/GuestFaultCopy.hpp"
+#endif
 #endif
 #include <unistd.h>
 #ifdef __linux__
@@ -116,6 +119,9 @@ bool CopyGuestBytes(void* destination, const void* source, std::size_t bytes, bo
     errno = saved;
     return copied >= 0 && static_cast<std::size_t>(copied) == bytes;
 #elif defined(__APPLE__)
+#if defined(__x86_64__)
+    if (GuestFaultCopy::Ready()) return GuestFaultCopy::Copy(destination, source, bytes);
+#endif
     mach_vm_size_t copied = 0;
     return mach_vm_read_overwrite(mach_task_self(), reinterpret_cast<mach_vm_address_t>(source), bytes,
                reinterpret_cast<mach_vm_address_t>(destination), &copied) == KERN_SUCCESS && copied == bytes;
@@ -430,7 +436,7 @@ std::filesystem::path HostPath(WorkingDirectory& state, const std::vector<std::s
     if (!FitsHostPath(Child(state.root, JoinNames(names)))) return ResolveHostPath({}, names, module);
     return ResolveHostPath(state.root, names, module).make_preferred();
 }
-void RequireHostDirectory(WorkingDirectory& state, const std::vector<std::string>& names) {
+void RequireHostDirectory(WorkingDirectory& state, const std::vector<std::string>& names, bool archived) {
     const auto host = HostPath(state, names);
     std::error_code error;
 #ifdef _WIN32
@@ -445,6 +451,10 @@ void RequireHostDirectory(WorkingDirectory& state, const std::vector<std::string
 #endif
     if (std::filesystem::is_directory(status)) return;
     if (!error) error = std::make_error_code(std::filesystem::exists(status) ? std::errc::not_a_directory : std::errc::no_such_file_or_directory);
+    if (archived && error == std::errc::no_such_file_or_directory) {
+        if (AppArchiveHasDirectory_nid_no_patch(host) && AppArchiveOnly_nid_no_patch(host)) return;
+        if (AppArchiveHasFilePrefix_nid_no_patch(host)) error = std::make_error_code(std::errc::not_a_directory);
+    }
 #ifdef _WIN32
     if (error == std::errc::no_such_file_or_directory) {
         for (auto prefix = host.parent_path(); prefix.has_relative_path(); prefix = prefix.parent_path()) {
@@ -458,12 +468,14 @@ void RequireHostDirectory(WorkingDirectory& state, const std::vector<std::string
 #endif
     throw std::filesystem::filesystem_error("Guest path component is not a directory", host, error);
 }
-void RejectNonDirectory(const std::filesystem::path& host) {
+void RejectNonDirectory(const std::filesystem::path& host, bool archived) {
     auto target = host;
     while (!target.has_filename() && target.has_relative_path()) target = target.parent_path();
     std::error_code error;
     const auto status = std::filesystem::status(target, error);
-    if (std::filesystem::exists(status) && !std::filesystem::is_directory(status))
+    if (std::filesystem::is_directory(status)) return;
+    if (std::filesystem::exists(status) ||
+        (archived && AppArchiveOnly_nid_no_patch(target) && !AppArchiveHasDirectory_nid_no_patch(target)))
         throw std::filesystem::filesystem_error("Guest path with a trailing slash is not a directory", host, std::make_error_code(std::errc::not_a_directory));
 }
 std::vector<std::string> WithTrailingSeparator(std::vector<std::string> names, bool trailing) {
@@ -501,16 +513,16 @@ std::filesystem::path Resolve(WorkingDirectory& state, const char* path, ModuleL
         if (name.empty() && i + 1 != parts.size()) continue;
         if (!name.empty()) endsWithDot = name == ".";
         if (name == ".." && !names.empty()) {
-            if (!(archived && AppArchiveHasDirectory_nid_no_patch(HostPath(state, names)))) RequireHostDirectory(state, WithTrailingSeparator(names, trailing));
+            RequireHostDirectory(state, WithTrailingSeparator(names, trailing), archived);
             names.pop_back();
         }
         trailing = name.empty() || name == "." || name == "..";
         if (!trailing) names.push_back(name);
     }
-    if (endsWithDot && !names.empty() && !(archived && AppArchiveHasDirectory_nid_no_patch(HostPath(state, names)))) RequireHostDirectory(state, names);
+    if (endsWithDot && !names.empty()) RequireHostDirectory(state, names, archived);
     const bool directory = trailing && !names.empty();
     auto resolved = HostPath(state, WithTrailingSeparator(std::move(names), trailing), module);
-    if (directory) RejectNonDirectory(resolved);
+    if (directory) RejectNonDirectory(resolved, archived);
     return resolved;
 }
 #ifdef _WIN32
@@ -829,23 +841,43 @@ std::atomic<std::FILE*> g_hostStandardOutputFile{nullptr};
 std::atomic<std::FILE*> g_hostStandardErrorFile{nullptr};
 }
 
+extern "C" void WriteUnbufferedStreamWhole_nid_no_patch(std::FILE* stream) {
+    constexpr long bufferedOrUnbuffered = 0x04c0;
+    constexpr long unbuffered = 0x0400;
+    auto* const state = reinterpret_cast<UcrtStreamState*>(stream);
+    ::_lock_file(stream);
+    if (stream == __acrt_iob_func(2) && (std::atomic_ref<long>(state->flags).load() & bufferedOrUnbuffered) == 0) {
+        std::setvbuf(stream, nullptr, _IONBF, 0);
+    }
+    if ((std::atomic_ref<long>(state->flags).load() & unbuffered) != 0 && state->bufferSize == 2) state->bufferSize = 1;
+    ::_unlock_file(stream);
+}
+
+namespace {
+std::FILE* writingWhole(std::FILE* stream) {
+    WriteUnbufferedStreamWhole_nid_no_patch(stream);
+    return stream;
+}
+}
+
 extern "C" bool AdoptHostStandardStream_nid_no_patch(int standard, int saved) {
     std::fflush(__acrt_iob_func(standard));
     std::FILE* stream = ::_fdopen(saved, "w");
     if (stream == nullptr) return false;
     std::setvbuf(stream, nullptr, _IONBF, 0);
+    WriteUnbufferedStreamWhole_nid_no_patch(stream);
     (standard == 1 ? g_hostStandardOutputFile : g_hostStandardErrorFile).store(stream, std::memory_order_release);
     return true;
 }
 
 extern "C" std::FILE* HostStandardOutputFile_nid_no_patch() {
     if (std::FILE* kept = g_hostStandardOutputFile.load(std::memory_order_acquire)) return kept;
-    return __acrt_iob_func(1);
+    return writingWhole(__acrt_iob_func(1));
 }
 
 extern "C" std::FILE* HostStandardErrorFile_nid_no_patch() {
     if (std::FILE* kept = g_hostStandardErrorFile.load(std::memory_order_acquire)) return kept;
-    return __acrt_iob_func(2);
+    return writingWhole(__acrt_iob_func(2));
 }
 
 namespace {
@@ -1176,6 +1208,9 @@ extern "C" bool GuestCopyOut_nid_no_patch(void* destination, const void* source,
     }
     return static_cast<std::size_t>(copied) == bytes;
 #elif defined(__APPLE__)
+#if defined(__x86_64__)
+    if (GuestFaultCopy::Ready()) return GuestFaultCopy::Copy(destination, source, bytes);
+#endif
     return ::mach_vm_write(::mach_task_self(), reinterpret_cast<mach_vm_address_t>(destination),
         reinterpret_cast<vm_offset_t>(source), static_cast<mach_msg_type_number_t>(bytes)) == KERN_SUCCESS;
 #else
@@ -1247,7 +1282,7 @@ extern "C" bool GuestCopyOutRows_nid_no_patch(void* destination, std::size_t des
 }
 
 extern "C" void GuestFaultCopyReinstall_nid_no_patch() {
-#if defined(__linux__) && defined(__x86_64__)
+#if (defined(__linux__) || defined(__APPLE__)) && defined(__x86_64__)
     GuestFaultCopy::Reinstall();
 #endif
 }
@@ -1460,7 +1495,7 @@ extern "C" [[noreturn]] void (GuestFault_nid_no_patch)(const char* funcName) {
 extern "C" [[noreturn]] void GuestFaultAt_nid_no_patch(const char* funcName, const char* file, int line) {
     std::string message = std::string(funcName) + " called with an input the console module faults on";
     if (file != nullptr && *file != '\0') message += std::string(" at ") + file + ":" + std::to_string(line);
-    throw std::runtime_error(message);
+    throw GuestFaultError(message);
 }
 
 extern "C" std::uint64_t NotImplementedCalls_nid_no_patch() {
