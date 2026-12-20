@@ -608,66 +608,53 @@ void ValidateReplayPipelineCache(std::span<const std::byte> data, const VkPhysic
     for (std::size_t index = 0; index < VK_UUID_SIZE; ++index) require(std::to_integer<std::uint8_t>(data[16 + index]) == properties.pipelineCacheUUID[index], "replay pipeline cache UUID differs from the driver");
 }
 
-std::filesystem::path DiscoverComputeCompileHelperPath() {
-    std::error_code error;
 #ifdef _WIN32
-    constexpr std::wstring_view helperName = L"agc_compute_pipeline_replay.exe";
-    const auto modulePath = [](HMODULE module) -> std::filesystem::path {
-        std::wstring buffer(MAX_PATH, L'\0');
-        for (;;) {
-            const DWORD len = GetModuleFileNameW(module, buffer.data(), static_cast<DWORD>(buffer.size()));
-            if (len == 0u) return {};
-            if (len < buffer.size()) {
-                buffer.resize(len);
-                return std::filesystem::path(buffer);
-            }
-            buffer.resize(buffer.size() * 2u);
+std::filesystem::path ModuleFilePath(HMODULE module) {
+    std::wstring buffer(MAX_PATH, L'\0');
+    for (;;) {
+        const DWORD len = GetModuleFileNameW(module, buffer.data(), static_cast<DWORD>(buffer.size()));
+        if (len == 0u) return {};
+        if (len < buffer.size()) {
+            buffer.resize(len);
+            return std::filesystem::path(buffer);
         }
-    };
-    const auto probeDir = [&](const std::filesystem::path& dir) -> std::filesystem::path {
-        if (!dir.is_absolute()) return {};
-        for (const auto& candidate : {
-                 dir / helperName,
-                 (dir / ".." / ".." / "prx" / "libSceAgcDriver" / helperName).lexically_normal(),
-                 (dir / ".." / "core" / "libs" / "prx" / "libSceAgcDriver" / helperName).lexically_normal(),
-             }) {
-            if (std::filesystem::is_regular_file(candidate, error) && !error) return candidate;
-            error.clear();
-        }
-        return {};
-    };
-    HMODULE selfModule = nullptr;
-    if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, reinterpret_cast<LPCWSTR>(&DiscoverComputeCompileHelperPath), &selfModule)) {
-        const auto selfPath = modulePath(selfModule);
-        if (const auto found = probeDir(selfPath.parent_path()); !found.empty()) return found;
+        buffer.resize(buffer.size() * 2u);
     }
-    const auto exePath = modulePath(nullptr);
-    if (const auto found = probeDir(exePath.parent_path()); !found.empty()) return found;
-#else
-    constexpr std::string_view helperName = "agc_compute_pipeline_replay";
-    const auto probeDir = [&](const std::filesystem::path& dir) -> std::filesystem::path {
-        if (!dir.is_absolute()) return {};
-        for (const auto& candidate : {
-                 dir / helperName,
-                 (dir / ".." / ".." / "prx" / "libSceAgcDriver" / helperName).lexically_normal(),
-                 (dir / ".." / "core" / "libs" / "prx" / "libSceAgcDriver" / helperName).lexically_normal(),
-             }) {
-            if (std::filesystem::is_regular_file(candidate, error) && !error) return candidate;
-            error.clear();
-        }
-        return {};
-    };
-    Dl_info info{};
-    if (dladdr(reinterpret_cast<const void*>(&DiscoverComputeCompileHelperPath), &info) != 0 && info.dli_fname != nullptr && info.dli_fname[0] != '\0') {
-        if (const auto found = probeDir(std::filesystem::path(info.dli_fname).parent_path()); !found.empty()) return found;
-    }
-    const auto exePath = std::filesystem::read_symlink("/proc/self/exe", error);
-    if (!error && !exePath.empty()) {
-        if (const auto found = probeDir(exePath.parent_path()); !found.empty()) return found;
-    }
-#endif
-    return {};
 }
+#endif
+
+std::filesystem::path DriverModuleDirectory() {
+#ifdef _WIN32
+    HMODULE selfModule = nullptr;
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, reinterpret_cast<LPCWSTR>(&DriverModuleDirectory), &selfModule)) return {};
+    return ModuleFilePath(selfModule).parent_path();
+#else
+    Dl_info info{};
+    if (dladdr(reinterpret_cast<const void*>(&DriverModuleDirectory), &info) == 0 || info.dli_fname == nullptr || info.dli_fname[0] == '\0') return {};
+    return std::filesystem::path(info.dli_fname).parent_path();
+#endif
+}
+
+std::filesystem::path ExecutableDirectory() {
+#ifdef _WIN32
+    return ModuleFilePath(nullptr).parent_path();
+#else
+    std::error_code error;
+    const auto path = std::filesystem::read_symlink("/proc/self/exe", error);
+    return error ? std::filesystem::path{} : path.parent_path();
+#endif
+}
+
+std::filesystem::path DiscoverComputeCompileHelperPath() {
+    return VulkanDevice::FindComputeCompileHelper({DriverModuleDirectory(), ExecutableDirectory()});
+}
+
+#ifdef _WIN32
+const std::filesystem::path& ComputeCompileHelperLibraryDirectory() {
+    static const std::filesystem::path directory = VulkanDevice::ComputeCompileHelperLibraries(DriverModuleDirectory());
+    return directory;
+}
+#endif
 
 std::filesystem::path ReadComputeCompileHelperPath() {
 #ifdef _WIN32
@@ -709,7 +696,7 @@ std::uint32_t ReadComputeCompileHelperJobs() {
 
 std::uint64_t ComputeCompileHelperReserve() {
     static const std::uint64_t reserve = [] {
-        const auto standard = std::max(std::uint64_t{4096} << 20u, InstalledHostMemory() / 8u);
+        const auto standard = ComputeHelperDefaultReserve(InstalledHostMemory());
         const char* text = std::getenv("APS5_COMPUTE_COMPILE_HELPER_RESERVE_MIB");
         if (text == nullptr || *text == '\0') return standard;
         std::uint64_t mebibytes = 0;
@@ -772,6 +759,23 @@ std::string HexCode(std::uint64_t value) {
     std::snprintf(text, sizeof(text), "0x%llx", static_cast<unsigned long long>(value));
     return text;
 }
+
+constexpr std::string_view ComputeCompileHelperStartFailure = "helper could not start: ";
+
+#ifdef _WIN32
+bool LoaderFailure(DWORD exitCode) {
+    switch (exitCode) {
+        case 0xc0000135u:
+        case 0xc0000138u:
+        case 0xc0000139u:
+        case 0xc000007bu:
+        case 0xc0000142u:
+            return true;
+        default:
+            return false;
+    }
+}
+#endif
 
 #ifndef _WIN32
 std::optional<std::uint64_t> HelperPrivateBytes(pid_t process) {
@@ -877,7 +881,11 @@ bool RunComputeCompileHelper(const std::filesystem::path& helper, const std::fil
             const std::wstring keyText(key);
             const bool skip = _wcsicmp(keyText.c_str(), L"APS5_COMPUTE_COMPILE_HELPER") == 0
                 || _wcsicmp(keyText.c_str(), L"APS5_PIPELINE_STATS") == 0;
-            if (!skip) {
+            const auto& libraries = ComputeCompileHelperLibraryDirectory();
+            if (!libraries.empty() && eq != std::wstring_view::npos && _wcsicmp(keyText.c_str(), L"PATH") == 0) {
+                const std::wstring path = keyText + L"=" + libraries.wstring() + L";" + std::wstring(view.substr(eq + 1));
+                environment.insert(environment.end(), path.c_str(), path.c_str() + path.size() + 1);
+            } else if (!skip) {
                 environment.insert(environment.end(), entry, entry + length + 1);
             }
             entry += length + 1;
@@ -910,14 +918,20 @@ bool RunComputeCompileHelper(const std::filesystem::path& helper, const std::fil
     const bool listed = initialised && UpdateProcThreadAttribute(attributes, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, inherited.data(), inherited.size() * sizeof(HANDLE), nullptr, nullptr) != 0;
     if (listed) startup.lpAttributeList = attributes;
     PROCESS_INFORMATION process{};
+    static std::mutex errorModeMutex;
+    std::unique_lock errorModeLock(errorModeMutex);
+    const UINT errorMode = GetErrorMode();
+    SetErrorMode(errorMode | SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
     const BOOL started = CreateProcessW(helper.c_str(), commandLine.data(), nullptr, nullptr, listed ? TRUE : FALSE, CREATE_NO_WINDOW | (listed ? EXTENDED_STARTUPINFO_PRESENT : 0u) | (environment.empty() ? 0u : CREATE_UNICODE_ENVIRONMENT), environment.empty() ? nullptr : environment.data(), nullptr, &startup.StartupInfo, &process);
     const DWORD startError = started ? 0u : GetLastError();
+    SetErrorMode(errorMode);
+    errorModeLock.unlock();
     if (initialised) DeleteProcThreadAttributeList(attributes);
     if (nullIn != INVALID_HANDLE_VALUE) CloseHandle(nullIn);
     if (nullOut != INVALID_HANDLE_VALUE) CloseHandle(nullOut);
     if (errorOut != INVALID_HANDLE_VALUE) CloseHandle(errorOut);
     if (!started) {
-        error = "CreateProcessW failed with error " + std::to_string(startError);
+        error = std::string(ComputeCompileHelperStartFailure) + "CreateProcessW failed with error " + std::to_string(startError);
         return false;
     }
     const auto deadline = std::chrono::steady_clock::now() + timeout;
@@ -961,6 +975,10 @@ bool RunComputeCompileHelper(const std::filesystem::path& helper, const std::fil
     GetExitCodeProcess(process.hProcess, &exitCode);
     CloseHandle(process.hThread);
     CloseHandle(process.hProcess);
+    if (LoaderFailure(exitCode)) {
+        error = WithComputeCompileHelperStderr(std::string(ComputeCompileHelperStartFailure) + "the loader ended it with " + HexCode(exitCode) + ", a library it needs or an entry point in one is missing", errorPath);
+        return false;
+    }
     if (exitCode != 0) {
         error = WithComputeCompileHelperStderr("helper exited with code " + HexCode(exitCode), errorPath);
         return false;
@@ -1001,7 +1019,7 @@ bool RunComputeCompileHelper(const std::filesystem::path& helper, const std::fil
     if (initialised) posix_spawn_file_actions_destroy(&actions);
     if (output >= 0) close(output);
     if (spawned != 0) {
-        error = "posix_spawn failed: " + std::string(std::strerror(spawned));
+        error = std::string(ComputeCompileHelperStartFailure) + "posix_spawn failed: " + std::string(std::strerror(spawned));
         return false;
     }
     const auto deadline = std::chrono::steady_clock::now() + timeout;
@@ -1050,6 +1068,10 @@ bool RunComputeCompileHelper(const std::filesystem::path& helper, const std::fil
     }
     if (WIFSIGNALED(status)) {
         error = WithComputeCompileHelperStderr("helper was stopped by signal " + std::to_string(WTERMSIG(status)) + " (wait status " + HexCode(static_cast<unsigned>(status)) + ")", errorPath);
+        return false;
+    }
+    if (WIFEXITED(status) && WEXITSTATUS(status) == 127) {
+        error = WithComputeCompileHelperStderr(std::string(ComputeCompileHelperStartFailure) + "it exited with code 0x7f, which the dynamic loader and a failed exec return", errorPath);
         return false;
     }
     if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
@@ -1523,6 +1545,7 @@ struct VulkanDevice::State {
     std::atomic<std::uint64_t> computePipelinesCompiledByHelper{0};
     std::atomic<std::uint64_t> computeHelperCapturesNotPrepared{0};
     std::atomic<bool> computeHelperJournalCancelled{false};
+    std::atomic<bool> computeHelperUnstartable{false};
     std::unique_ptr<Graphics::DescriptorCache> descriptorCache;
     std::unique_ptr<Graphics::VertexInputCache> vertexInputs;
     Graphics::VertexBufferFormats vertexFormats;
@@ -3937,6 +3960,35 @@ bool VulkanDevice::RunComputeCompileHelperOnceMore(const std::filesystem::path& 
 
 bool VulkanDevice::RunComputeCompileHelperProcess(const std::filesystem::path& helper, const std::filesystem::path& capturePath, const std::filesystem::path& cacheOutPath, std::string& error, std::chrono::milliseconds timeout) {
     return RunComputeCompileHelper(helper, capturePath, cacheOutPath, error, {}, {}, timeout);
+}
+
+std::filesystem::path VulkanDevice::FindComputeCompileHelper(const std::vector<std::filesystem::path>& directories) {
+#ifdef _WIN32
+    const std::filesystem::path helperName(L"agc_compute_pipeline_replay.exe");
+#else
+    const std::filesystem::path helperName("agc_compute_pipeline_replay");
+#endif
+    std::error_code error;
+    for (const auto& dir : directories) {
+        if (!dir.is_absolute()) continue;
+        for (const auto& candidate : {
+                 dir / "unpatched" / helperName,
+                 dir / helperName,
+                 (dir / ".." / ".." / "prx" / "libSceAgcDriver" / helperName).lexically_normal(),
+                 (dir / ".." / "core" / "libs" / "prx" / "libSceAgcDriver" / helperName).lexically_normal(),
+             }) {
+            if (std::filesystem::is_regular_file(candidate, error) && !error) return candidate;
+            error.clear();
+        }
+    }
+    return {};
+}
+
+std::filesystem::path VulkanDevice::ComputeCompileHelperLibraries(const std::filesystem::path& driverDirectory) {
+    if (!driverDirectory.is_absolute()) return {};
+    auto directory = driverDirectory / "unpatched";
+    std::error_code error;
+    return std::filesystem::is_directory(directory, error) ? directory : std::filesystem::path{};
 }
 
 void VulkanDevice::RemoveComputeCompileHelperDirectory(const std::filesystem::path& directory) noexcept {
@@ -8117,7 +8169,7 @@ std::shared_ptr<ComputePipelineObjects> VulkanDevice::createComputePipeline(cons
     const auto createPipelines = state->DeviceFunction<PFN_vkCreateComputePipelines>("vkCreateComputePipelines");
     bool built = false;
     bool viaHelper = false;
-    if (!state->computeCompileHelper.empty() && !state->compileOnly && !state->probingFloatControls && state->pipelineCreationCacheControl && (pipelineFlags & VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR) == 0 && context.pipelineCache != VK_NULL_HANDLE && state->pipelineCache != nullptr && context.descriptorCache != nullptr && shader.spirv.size() >= state->computeCompileHelperMinWords) {
+    if (!state->computeCompileHelper.empty() && !state->computeHelperUnstartable.load(std::memory_order_relaxed) && !state->compileOnly && !state->probingFloatControls && state->pipelineCreationCacheControl && (pipelineFlags & VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR) == 0 && context.pipelineCache != VK_NULL_HANDLE && state->pipelineCache != nullptr && context.descriptorCache != nullptr && shader.spirv.size() >= state->computeCompileHelperMinWords) {
         const VkResult probe = TryCreateComputePipeline(state->device, createPipelines, context.pipelineCache, objects->module, objects->layout, pipelineFlags | VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT_EXT, stageFlags, specialization.Info(), subgroupSize, &objects->pipeline, context.pipelineCacheSynchronization);
         if (probe == VK_SUCCESS) {
             built = true;
@@ -8217,6 +8269,8 @@ std::shared_ptr<ComputePipelineObjects> VulkanDevice::createComputePipeline(cons
                                     }
                                 }
                             }
+                        } else if (helperError.starts_with(ComputeCompileHelperStartFailure)) {
+                            if (!state->computeHelperUnstartable.exchange(true, std::memory_order_relaxed)) std::fprintf(stderr, "[compute-helper] %s: %s; compute pipelines compile in process from now on\n", state->computeCompileHelper.string().c_str(), helperError.c_str());
                         } else {
                             std::fprintf(stderr, "[compute-helper] 0x%llx (%zu SPIR-V words): %s; falling back to in-process compile\n", static_cast<unsigned long long>(programAddress), shader.spirv.size(), helperError.c_str());
                         }

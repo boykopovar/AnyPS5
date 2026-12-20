@@ -24,6 +24,10 @@ inline std::uint32_t ComputeHelperSlotLimitFor(std::uint32_t configuredJobs, uns
     return std::clamp(byMemory, 1u, maxJobs);
 }
 
+inline std::uint64_t ComputeHelperDefaultReserve(std::uint64_t installedBytes) {
+    return std::max(std::uint64_t{512} << 20u, installedBytes / 32u);
+}
+
 enum class ComputeHelperReaper { Thread, NextRun, None };
 
 class ComputeHelperCancelled : public std::runtime_error {

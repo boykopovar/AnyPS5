@@ -132,6 +132,12 @@ int FailAsHelper(const std::filesystem::path& capturePath) {
         }
         return 0;
     }
+#ifdef _WIN32
+    if (mode == "error-mode") {
+        std::ofstream(WithSuffix(capturePath, ".mode"), std::ios::binary) << ((GetErrorMode() & SEM_FAILCRITICALERRORS) != 0u ? "1" : "0") << '\n';
+        return 0;
+    }
+#endif
     if (mode == "silent-once") return ranBefore ? 0 : 1;
     if (mode == "silent") return 1;
     if (mode == "pid") {
@@ -216,6 +222,89 @@ int CheckSilentHelperRunsOnceMore(const char* self) {
     ran = run("silent-once", runs, error);
     Require(ran && runs == 2 && logged("the helper starts after waiting") && logged("still had no room"), "a helper that started without host memory room was not reported as starting anyway");
     std::cout << "compute compile helper runs once more after a silent exit\n";
+    return 0;
+}
+
+int CheckUnstartableHelper(const char* self) {
+    const auto stamp = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    const auto directory = std::filesystem::temp_directory_path() / ("aps5-compute-helper-unstartable-" + stamp);
+    std::filesystem::create_directories(directory);
+    const auto capture = directory / "capture.aps5cp";
+    std::string error;
+    std::string again;
+    unsigned runs = 0;
+    std::error_code ignored;
+#ifdef _WIN32
+    static_cast<void>(self);
+    std::wstring selfName(MAX_PATH, L'\0');
+    selfName.resize(GetModuleFileNameW(nullptr, selfName.data(), static_cast<DWORD>(selfName.size())));
+    const std::filesystem::path selfPath(selfName);
+    std::ofstream(capture, std::ios::binary) << "error-mode\n";
+    UINT previous = SetErrorMode(0);
+    const bool ranWithMode = AgcDriver::VulkanDevice::RunComputeCompileHelperProcess(selfPath, capture, directory / "mode.vkcache", error, 20s);
+    const UINT after = SetErrorMode(previous);
+    std::string mode;
+    std::getline(std::ifstream(WithSuffix(capture, ".mode"), std::ios::binary), mode);
+    Require(after == 0u, "starting a helper left the process error mode changed to " + std::to_string(after));
+    Require(ranWithMode && mode == "1", "a helper started without SEM_FAILCRITICALERRORS, so Windows can show a dialog when it cannot load a library (mode " + mode + "): " + error);
+    const auto isolated = selfPath.parent_path() / ("aps5-compute-helper-isolated-" + stamp);
+    std::filesystem::create_directories(isolated);
+    const auto helper = isolated / selfPath.filename();
+    std::filesystem::copy_file(selfPath, helper);
+    std::wstring savedPath(32767, L'\0');
+    savedPath.resize(GetEnvironmentVariableW(L"PATH", savedPath.data(), static_cast<DWORD>(savedPath.size())));
+    wchar_t system[MAX_PATH];
+    const UINT systemLength = GetSystemDirectoryW(system, MAX_PATH);
+    SetEnvironmentVariableW(L"PATH", systemLength != 0u && systemLength < MAX_PATH ? system : L"");
+    previous = SetErrorMode(0);
+    const auto started = std::chrono::steady_clock::now();
+    const bool ran = AgcDriver::VulkanDevice::RunComputeCompileHelperProcess(helper, capture, directory / "isolated.vkcache", error, 20s);
+    const auto took = std::chrono::steady_clock::now() - started;
+    const bool ranAgain = AgcDriver::VulkanDevice::RunComputeCompileHelperOnceMore(helper, capture, directory / "again.vkcache", again, runs, {}, {}, "0x1234 (5 SPIR-V words)", [](const std::string&) {});
+    SetErrorMode(previous);
+    SetEnvironmentVariableW(L"PATH", savedPath.empty() ? nullptr : savedPath.c_str());
+    std::filesystem::remove_all(isolated, ignored);
+#else
+    const auto helper = directory / "missing-helper";
+    const auto started = std::chrono::steady_clock::now();
+    const bool ran = AgcDriver::VulkanDevice::RunComputeCompileHelperProcess(helper, capture, directory / "missing.vkcache", error, 20s);
+    const auto took = std::chrono::steady_clock::now() - started;
+    const bool ranAgain = AgcDriver::VulkanDevice::RunComputeCompileHelperOnceMore(helper, capture, directory / "again.vkcache", again, runs, {}, {}, "0x1234 (5 SPIR-V words)", [](const std::string&) {});
+    static_cast<void>(self);
+#endif
+    std::filesystem::remove_all(directory, ignored);
+    Require(!ran && error.starts_with("helper could not start: "), "a helper that could not load its libraries was not reported as unable to start: " + error);
+    Require(took < 15s, "a helper that could not start took " + std::to_string(std::chrono::duration_cast<std::chrono::seconds>(took).count()) + " s to report it, as if it waited on a dialog");
+    Require(!ranAgain && runs == 1u && again.starts_with("helper could not start: "), "a helper that could not start was run " + std::to_string(runs) + " times: " + again);
+    std::cout << "compute compile helper that cannot start: " << error << '\n';
+    return 0;
+}
+
+int CheckHelperDiscovery() {
+    const auto root = std::filesystem::temp_directory_path() / ("aps5-compute-helper-discovery-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    const auto libs = root / "libs";
+    const auto unpatched = libs / "unpatched";
+    std::filesystem::create_directories(unpatched);
+#ifdef _WIN32
+    const std::filesystem::path name("agc_compute_pipeline_replay.exe");
+#else
+    const std::filesystem::path name("agc_compute_pipeline_replay");
+#endif
+    std::ofstream(libs / name, std::ios::binary) << "patched";
+    std::ofstream(unpatched / name, std::ios::binary) << "unpatched";
+    const auto preferred = AgcDriver::VulkanDevice::FindComputeCompileHelper({root / "missing", libs});
+    const auto libraries = AgcDriver::VulkanDevice::ComputeCompileHelperLibraries(libs);
+    const auto noLibraries = AgcDriver::VulkanDevice::ComputeCompileHelperLibraries(unpatched);
+    const auto relative = AgcDriver::VulkanDevice::FindComputeCompileHelper({std::filesystem::path("libs")});
+    std::filesystem::remove(unpatched / name);
+    const auto beside = AgcDriver::VulkanDevice::FindComputeCompileHelper({libs});
+    std::error_code ignored;
+    std::filesystem::remove_all(root, ignored);
+    Require(preferred == unpatched / name, "the helper beside the unpatched libraries was not preferred to the one beside the patched libraries: " + preferred.string());
+    Require(libraries == unpatched && noLibraries.empty(), "the helper's library directory was not the unpatched directory beside the driver: " + libraries.string() + ", " + noLibraries.string());
+    Require(relative.empty(), "a helper was looked up in a relative directory: " + relative.string());
+    Require(beside == libs / name, "a helper beside the driver was not found when no unpatched one exists: " + beside.string());
+    std::cout << "compute compile helper discovery prefers the unpatched directory\n";
     return 0;
 }
 
@@ -469,6 +558,43 @@ std::array<AgcDriver::Graphics::GuestMemorySnapshot, 2> WriterSnapshots() {
         {reinterpret_cast<std::uint64_t>(WriterCode.data()), std::as_bytes(std::span(WriterCode))},
         {reinterpret_cast<std::uint64_t>(OutputDescriptor.data()), std::as_bytes(std::span(OutputDescriptor))},
     }};
+}
+
+int CheckUnstartableHelperFallsBack() {
+    const char* minWords = std::getenv("APS5_COMPUTE_COMPILE_HELPER_MIN_WORDS");
+    Require(minWords != nullptr && std::string_view(minWords) == "0", "the unstartable helper test needs APS5_COMPUTE_COMPILE_HELPER_MIN_WORDS=0, or its programs are too small to be offered to the helper");
+    const auto device = OpenVulkanTestDevice();
+    if (!device) return VulkanTestSkipped;
+    if (!device->PipelineCreationCacheControl()) {
+        std::puts("skipped, the device lacks pipelineCreationCacheControl, so no build is offered to the helper");
+        return VulkanTestSkipped;
+    }
+    const auto stamp = static_cast<std::uint32_t>(std::chrono::steady_clock::now().time_since_epoch().count()) | 0x00010001u;
+    const auto log = std::filesystem::temp_directory_path() / ("aps5-compute-helper-unstartable-" + std::to_string(stamp) + ".log");
+    std::fflush(stderr);
+    Require(std::freopen(log.string().c_str(), "w", stderr) != nullptr, "stderr could not be redirected to " + log.string());
+    const auto created = device->ComputePipelinesCreated();
+    const auto snapshots = WriterSnapshots();
+    for (std::uint32_t index = 0; index < 2u; ++index) {
+        const auto salt = stamp ^ (index << 24u);
+        const auto compiled = RecompileWriter(*device, salt);
+        device->Dispatch(compiled, 1u, 1u, 1u, snapshots, reinterpret_cast<std::uint64_t>(WriterCode.data()));
+        device->WaitIdle();
+        Require(Output[0] == salt && Output[1] == 0x55667788u && Output[2] == 0x99aabbccu, "a program whose helper could not start did not run after its in-process compile");
+    }
+    std::fflush(stderr);
+    std::ifstream stream(log, std::ios::binary);
+    const std::string text((std::istreambuf_iterator<char>(stream)), std::istreambuf_iterator<char>());
+    stream.close();
+    std::error_code ignored;
+    std::filesystem::remove(log, ignored);
+    std::cout << text;
+    std::size_t lines = 0;
+    for (auto at = text.find("could not start"); at != std::string::npos; at = text.find("could not start", at + 1u)) ++lines;
+    Require(device->ComputePipelinesCreated() == created + 2u && device->ComputePipelinesCompiledByHelper() == 0u, "programs whose helper could not start were not compiled in process");
+    Require(lines == 1u && text.find("compute pipelines compile in process from now on") != std::string::npos, "a helper that could not start was not reported exactly once (" + std::to_string(lines) + " lines)");
+    std::cout << "programs whose helper could not start were compiled in process, with one log line\n";
+    return 0;
 }
 
 int CheckCaptureFailureFallsBack() {
@@ -750,6 +876,18 @@ int CheckHelperScheduler() {
     Require(ComputeHelperSlotLimitFor(0u, 32u, 0u, 2u * GiB, 262144u) == 2u, "auto helper job limit did not use a configured reserve of zero");
     Require(ComputeHelperSlotLimitFor(0u, 32u, 4u * GiB, std::uint64_t{0}, 262144u) == 1u, "auto helper job limit allowed more than one job when host memory was measured with nothing left");
     Require(ComputeHelperSlotLimitFor(0u, 32u, 4u * GiB, std::nullopt, 262144u) == 2u, "auto helper job limit did not allow two jobs when host memory could not be measured");
+    Require(AgcDriver::ComputeHelperDefaultReserve(32u * GiB) == GiB && AgcDriver::ComputeHelperDefaultReserve(64u * GiB) == 2u * GiB, "the default helper reserve is not 1/32 of installed memory");
+    Require(AgcDriver::ComputeHelperDefaultReserve(8u * GiB) == GiB / 2u && AgcDriver::ComputeHelperDefaultReserve(0u) == GiB / 2u, "the default helper reserve fell below 512 MiB");
+    {
+        constexpr std::size_t LargeModuleBytes = std::size_t{800000} * sizeof(std::uint32_t);
+        std::uint64_t available = 0;
+        ComputeHelperMemory host([&] { return std::optional<std::uint64_t>{available}; }, AgcDriver::ComputeHelperDefaultReserve(32u * GiB), 1ms);
+        available = (std::uint64_t{1536} << 20u) + host.Estimate(LargeModuleBytes);
+        ComputeHelperMemory::Scope large(host, host.Estimate(LargeModuleBytes));
+        ComputeHelperSlots alone;
+        const auto taken = alone.Take(ComputeHelperSlots::Need::AtUse, [] { return 8u; }, {}, &large, 50ms);
+        Require(taken.memory.room && !taken.memory.waited, "with the default reserve of a 32 GiB host, an 800000-word build waited for host memory that a 1536 MiB reserve would have left free");
+    }
 
     ComputeHelperSlots slots;
     std::vector<ComputeHelperSlots::Need> order;
@@ -925,6 +1063,9 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::strcmp(argv[1], "--cache-users") == 0) return CheckRecorderPipelinesExcludeMerges();
         if (argc == 2 && std::strcmp(argv[1], "--other-device") == 0) return CheckHelperDeclinesOtherDevice();
         if (argc == 2 && std::strcmp(argv[1], "--reaper") == 0) return CheckStoppedHelperReapedWithoutThread(argv[0]);
+        if (argc == 2 && std::strcmp(argv[1], "--unstartable") == 0) return CheckUnstartableHelper(argv[0]);
+        if (argc == 2 && std::strcmp(argv[1], "--unstartable-device") == 0) return CheckUnstartableHelperFallsBack();
+        if (argc == 2 && std::strcmp(argv[1], "--discovery") == 0) return CheckHelperDiscovery();
         const char* statisticsEnv = std::getenv("APS5_PIPELINE_STATS");
         const bool statistics = statisticsEnv != nullptr && std::string_view(statisticsEnv) == "1";
         std::unique_ptr<AgcDriver::VulkanDevice> device;
