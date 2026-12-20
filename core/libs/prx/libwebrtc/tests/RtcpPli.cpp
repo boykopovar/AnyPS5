@@ -2,12 +2,20 @@
 #include "prx/libc/libc.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
 
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <source_location>
 #include <stdexcept>
+
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 #include <vector>
 
 namespace {
@@ -26,6 +34,49 @@ template<typename TAction> void RequireInvalidArgument(TAction action, std::sour
     }
     Require(false, location);
 }
+
+enum class Access { ReadOnly, None };
+
+struct GuardedPages {
+    std::size_t size = 0;
+    unsigned char* base = nullptr;
+
+    GuardedPages() {
+#ifdef _WIN32
+        SYSTEM_INFO info{};
+        GetSystemInfo(&info);
+        size = info.dwPageSize;
+        base = static_cast<unsigned char*>(VirtualAlloc(nullptr, size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+#else
+        size = static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
+        void* mapped = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        base = mapped == MAP_FAILED ? nullptr : static_cast<unsigned char*>(mapped);
+#endif
+        Require(base != nullptr);
+    }
+
+    ~GuardedPages() {
+#ifdef _WIN32
+        VirtualFree(base, 0, MEM_RELEASE);
+#else
+        munmap(base, size);
+#endif
+    }
+
+    GuardedPages(const GuardedPages&) = delete;
+    GuardedPages& operator=(const GuardedPages&) = delete;
+
+    template<typename T> T* As() const { return reinterpret_cast<T*>(base); }
+
+    void Protect(Access access) const {
+#ifdef _WIN32
+        DWORD previous = 0;
+        Require(VirtualProtect(base, size, access == Access::ReadOnly ? PAGE_READONLY : PAGE_NOACCESS, &previous) != 0);
+#else
+        Require(mprotect(base, size, access == Access::ReadOnly ? PROT_READ : PROT_NONE) == 0);
+#endif
+    }
+};
 
 WebRtcRtcpPli Filled() {
     WebRtcRtcpPli pli;
@@ -86,6 +137,27 @@ void TestNullArgumentsThrow() {
     header.payload = nullptr;
     RequireInvalidArgument([&] { _ZN6webrtc4rtcp3Pli5ParseERKNS0_12CommonHeaderE_nid_postfix(&pli, &header); });
     Require(Unchanged(pli));
+}
+
+void TestInaccessibleGuestPointersThrow() {
+    GuardedPages readOnly;
+    readOnly.Protect(Access::ReadOnly);
+    GuardedPages hidden;
+    hidden.Protect(Access::None);
+    std::vector<std::uint8_t> payload {0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC, 0xDE, 0xF0};
+    WebRtcRtcpCommonHeader header {206, 1, 0, 8, payload.data()};
+    WebRtcRtcpCommonHeader hiddenPayload {206, 1, 0, 8, hidden.As<std::uint8_t>()};
+    WebRtcRtcpPli pli = Filled();
+    errno = 71;
+    RequireInvalidArgument([&] { _ZN6webrtc4rtcp3Pli5ParseERKNS0_12CommonHeaderE_nid_postfix(&pli, hidden.As<WebRtcRtcpCommonHeader>()); });
+    RequireInvalidArgument([&] { _ZN6webrtc4rtcp3Pli5ParseERKNS0_12CommonHeaderE_nid_postfix(&pli, &hiddenPayload); });
+    Require(Unchanged(pli));
+    RequireInvalidArgument([&] { _ZN6webrtc4rtcp3Pli5ParseERKNS0_12CommonHeaderE_nid_postfix(readOnly.As<WebRtcRtcpPli>(), &header); });
+    RequireInvalidArgument([&] { _ZN6webrtc4rtcp3Pli5ParseERKNS0_12CommonHeaderE_nid_postfix(hidden.As<WebRtcRtcpPli>(), &header); });
+    RequireInvalidArgument([] { _ZN6webrtc4rtcp3PliC1Ev_nid_postfix(nullptr); });
+    RequireInvalidArgument([&] { _ZN6webrtc4rtcp3PliC1Ev_nid_postfix(readOnly.As<WebRtcRtcpPli>()); });
+    RequireInvalidArgument([&] { _ZN6webrtc4rtcp3PliC1Ev_nid_postfix(hidden.As<WebRtcRtcpPli>()); });
+    Require(errno == 71);
 }
 
 }
@@ -180,6 +252,7 @@ int main() {
     TestLongerPayloadReadsTheCommonFeedbackOnly();
     TestShortPayloadLeavesThePacketUntouched();
     TestNullArgumentsThrow();
+    TestInaccessibleGuestPointersThrow();
     TestConstructor();
     TestCreateWritesHeaderAndSsrcs();
     TestCreateFlushesAFullBuffer();

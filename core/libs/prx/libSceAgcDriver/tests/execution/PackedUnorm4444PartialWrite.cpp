@@ -1107,13 +1107,30 @@ int main(int argc, char** argv) {
         SplitCountRefusal(*device);
         const auto dumped = CountedKill(*device, block, countedDepth, layout, color, true);
         const auto totalled = CountedKill(*device, block, countedDepth, layout, color, false);
+        struct SwapCase {
+            std::uint32_t swap;
+            std::uint32_t redMask;
+            std::uint32_t alphaMask;
+            std::uint32_t packed;
+        };
         const auto red = Float32Program({1.0f, 0.0f, 0.0f, 0.0f});
-        for (const auto& [swap, redMask] : {std::pair{1u, 0x0f00u}, std::pair{0u, 0x000fu}, std::pair{3u, 0x00f0u}}) {
+        const auto distinct = Float32Program({1.0f / 15.0f, 2.0f / 15.0f, 7.0f / 15.0f, 14.0f / 15.0f});
+        const std::array<SwapCase, 3> swaps{{
+            {1u, 0x0f00u, 0xf000u, 0xe127u},
+            {0u, 0x000fu, 0xf000u, 0xe721u},
+            {3u, 0x00f0u, 0x000fu, 0x721eu},
+        }};
+        for (const auto& [swap, redMask, alphaMask, packed] : swaps) {
+            const auto target = DecodeTarget(block, swap);
             before = Fill(block, 601u + swap);
-            DrawCase(*device, DecodeTarget(block, swap), 1u, redMask, Float32Export, red);
+            DrawCase(*device, target, 1u, redMask, Float32Export, red);
             ExpectSurface(*device, block, layout, before, redMask, redMask, "a red-only 4_4_4_4 write with component swap " + std::to_string(swap));
+            before = ReadBack(*device, block);
+            const auto redAlphaMask = redMask | alphaMask;
+            DrawCase(*device, target, 9u, redAlphaMask, Float32Export, distinct);
+            ExpectSurface(*device, block, layout, before, packed, redAlphaMask, "a red-and-alpha 4_4_4_4 write with component swap " + std::to_string(swap));
         }
-        std::printf("4_4_4_4 unorm partial write tests passed: %zu masked draws, 3 back-to-back sequences, 4 checkerboard-killing draws, 2 same-draw overdraws of 16 layers, a depth-rejected merge, %zu occlusion intervals around killing merges counted by GPU dumps and %zu by the CPU total (hardware intervals %s), into a %ux%u tiled target, the killed, rejected and unscissored pixels kept\n", cases.size() + 4u, dumped, totalled, device->graphicsContext().occlusionQueryPrecise ? "exact" : "nonzero", Width, Height);
+        std::printf("4_4_4_4 unorm partial write tests passed: %zu masked draws, 3 back-to-back sequences, 4 checkerboard-killing draws, 2 same-draw overdraws of 16 layers, a depth-rejected merge, %zu occlusion intervals around killing merges counted by GPU dumps and %zu by the CPU total (hardware intervals %s), into a %ux%u tiled target, the killed, rejected and unscissored pixels kept\n", cases.size() + 7u, dumped, totalled, device->graphicsContext().occlusionQueryPrecise ? "exact" : "nonzero", Width, Height);
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
