@@ -1,13 +1,16 @@
 #include "prx/libSceLibreSsl3/include/Objects.hpp"
 #include "prx/libSceLibreSsl/include/Error.hpp"
 #include "prx/libSceLibreSsl/include/ObjectTable.hpp"
+#include "prx/libc/include/General.hpp"
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <iterator>
 #include <limits>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 namespace {
@@ -189,6 +192,35 @@ const std::vector<std::uint16_t>& Order() {
     return order;
 }
 
+const std::vector<std::uint16_t>& ShortNameOrder() {
+    static const std::vector<std::uint16_t> order = [] {
+        std::vector<std::uint16_t> nids(LibreSslObjectShortNameOrder_nid_no_patch,
+            LibreSslObjectShortNameOrder_nid_no_patch + LibreSslObjectShortNameOrderCount);
+        for (const auto& object : LaterObjects) nids.push_back(static_cast<std::uint16_t>(object.nid));
+        std::stable_sort(nids.begin(), nids.end(), [](std::uint16_t first, std::uint16_t second) {
+            return std::strcmp(Entry(first).shortName, Entry(second).shortName) < 0;
+        });
+        return nids;
+    }();
+    return order;
+}
+
+std::string GuestShortName(const char* name) {
+    constexpr std::size_t Chunk = 4096;
+    std::string text;
+    char chunk[Chunk];
+    auto address = reinterpret_cast<std::uintptr_t>(name);
+    for (;;) {
+        const std::size_t step = Chunk - address % Chunk;
+        if (!GuestCopyIn_nid_no_patch(chunk, reinterpret_cast<const void*>(address), step))
+            throw std::invalid_argument("OBJ_sn2nid: unreadable name");
+        if (const void* end = std::memchr(chunk, 0, step))
+            return text.append(chunk, static_cast<std::size_t>(static_cast<const char*>(end) - chunk));
+        text.append(chunk, step);
+        address += step;
+    }
+}
+
 } // namespace
 
 namespace LibreSsl3 {
@@ -225,9 +257,7 @@ int ObjectNid(const LibreSslAsn1Object* object) {
     if (object->nid != 0) return object->nid;
     if (object->length == 0) return 0;
     if (LibreSslAddedObjectsExist_nid_no_patch()) {
-        if (object->length < 0 || object->length > std::numeric_limits<int>::max() >> 20)
-            throw std::overflow_error("OBJ_obj2nid: encoded length overflows the added-object hash");
-        if (!object->data) throw std::invalid_argument("OBJ_obj2nid: null encoded data");
+        if (object->length > 0 && !object->data) throw std::invalid_argument("OBJ_obj2nid: null encoded data");
         if (const int nid = LibreSslAddedObjectNid_nid_no_patch(object)) return nid;
     }
     const std::vector<std::uint16_t>& order = Order();
@@ -244,4 +274,38 @@ int ObjectNid(const LibreSslAsn1Object* object) {
     return 0;
 }
 
+int ShortNameNid(const char* name) {
+    if (const int added = LibreSslAddedObjectShortNameNid_nid_no_patch(name)) return added;
+    const std::vector<std::uint16_t>& order = ShortNameOrder();
+    const std::uint16_t* base = order.data();
+    for (std::size_t limit = order.size(); limit != 0; limit >>= 1) {
+        const std::uint16_t* probe = base + (limit >> 1);
+        const int comparison = std::strcmp(name, Entry(*probe).shortName);
+        if (comparison == 0) return *probe;
+        if (comparison > 0) {
+            base = probe + 1;
+            --limit;
+        }
+    }
+    return 0;
+}
+
 } // namespace LibreSsl3
+
+extern "C" {
+
+const char* APS5_VABI OBJ_nid2sn_nid_disambig1_nid_postfix(int nid) {
+    const LibreSslAsn1Object* object = LibreSsl3::ObjectByNid(nid);
+    return object ? object->shortName : nullptr;
+}
+
+int APS5_VABI OBJ_sn2nid_nid_disambig1_nid_postfix(const char* name) {
+    if (!name) throw std::invalid_argument("OBJ_sn2nid: null name");
+    return LibreSsl3::ShortNameNid(GuestShortName(name).c_str());
+}
+
+int APS5_VABI OBJ_obj2nid_nid_disambig1_nid_postfix(const LibreSslAsn1Object* object) {
+    return LibreSsl3::ObjectNid(object);
+}
+
+}
