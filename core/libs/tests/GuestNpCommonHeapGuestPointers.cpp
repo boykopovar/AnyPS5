@@ -133,6 +133,8 @@ int main() {
     Require(ThrowsGuestFault([&] { _sceNpHeapMalloc(unmappedHeap, 8); }));
     Require(ThrowsGuestFault([&] { _sceNpHeapRealloc(unmappedHeap, nullptr, 8); }));
     Require(ThrowsGuestFault([&] { _sceNpHeapFree(unmappedHeap, reinterpret_cast<void*>(std::uintptr_t{0x20})); }));
+    _sceNpHeapFree(unmappedHeap, nullptr);
+    _sceNpHeapFree(nullptr, nullptr);
     Require(ThrowsGuestFault([&] { _sceNpHeapStrdup(unmappedHeap, "text"); }));
     Require(ThrowsGuestFault([&] { _sceNpHeapStrndup(unmappedHeap, "text", 4); }));
     Require(ThrowsGuestFault([&] { _sceNpHeapMalloc_nid_postfix(unmappedHeap, 8); }));

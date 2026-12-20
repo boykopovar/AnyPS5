@@ -1137,8 +1137,9 @@ void* APS5_VABI _sceNpHeapRealloc(NpHeap* heap, void* pointer, std::size_t size)
 }
 
 void APS5_VABI _sceNpHeapFree(NpHeap* heap, void* pointer) {
+    if (pointer == nullptr) return;
     const NpHeap local = LoadGuestHeap(heap, __func__);
-    if (pointer != nullptr && local.mspace != nullptr) sceLibcMspaceFree_nid_postfix(local.mspace, pointer);
+    if (local.mspace != nullptr) sceLibcMspaceFree_nid_postfix(local.mspace, pointer);
 }
 
 void* APS5_VABI _sceNpHeapMalloc_nid_postfix(NpHeap* heap, std::size_t size) {
