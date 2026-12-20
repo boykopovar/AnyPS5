@@ -68,8 +68,17 @@ int RunHolder(const char* program, const std::filesystem::path& directory, const
     argv.push_back(nullptr);
     return static_cast<int>(_wspawnv(_P_WAIT, programPath.c_str(), argv.data()));
 #else
-    const std::string command = "\"" + std::string(program) + "\" --lockf-holder \"" + directory.string() + "\" \""
-        + ready.string() + "\" \"" + release.string() + "\"";
+    const auto quote = [](const std::string& text) {
+        std::string quoted = "'";
+        for (const char c : text) {
+            if (c == '\'') quoted += "'\\''";
+            else quoted += c;
+        }
+        quoted += "'";
+        return quoted;
+    };
+    const std::string command = quote(program) + " --lockf-holder " + quote(directory.string()) + " "
+        + quote(ready.string()) + " " + quote(release.string());
     return std::system(command.c_str());
 #endif
 }
