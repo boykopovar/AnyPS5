@@ -2159,6 +2159,10 @@ State DecodeState(const QueueState& queue, bool vertexWorkgroup) {
         result.viewport.minDepth = result.depth->clearDepth;
         result.viewport.maxDepth = result.depth->clearDepth;
         result.depthBias = false;
+        result.depthBiasPerFace = false;
+    }
+    if (result.polygonMode == VK_POLYGON_MODE_LINE && result.depthBiasPerFace) {
+        throw std::runtime_error("AGC graphics: " + zeroMessage(0x205, raster, "per-face depth bias in line polygon mode"));
     }
     APS5_LOG_OUT_DEBUG("Viewport x=%f y=%f w=%f h=%f minDepth=%f maxDepth=%f", result.viewport.x, result.viewport.y, result.viewport.width, result.viewport.height, result.viewport.minDepth, result.viewport.maxDepth);
     result.scissor = {{0, 0}, result.renderExtent};
