@@ -208,7 +208,7 @@ AgcDriver::QueueState Queue(const Block& block, const Format& format, const Swap
         {0x318, static_cast<std::uint32_t>(block.Address() >> 8u)}, {0x390, static_cast<std::uint32_t>(block.Address() >> 40u)},
         {0x31b, 0}, {0x31c, (format.format << 2u) | (format.number << 8u) | (swap.value << 11u) | (format.normalized ? 0x8000u : 0u)}, {0x31d, 0},
         {0x3b0, ((Width - 1u) << 14u) | (Height - 1u)}, {0x3b8, TiledAttrib3}, {0x1e0, control},
-        {0x105, std::bit_cast<std::uint32_t>(BlendConstants[0])}, {0x107, std::bit_cast<std::uint32_t>(BlendConstants[1])}, {0x106, std::bit_cast<std::uint32_t>(BlendConstants[2])}, {0x108, std::bit_cast<std::uint32_t>(BlendConstants[3])},
+        {0x105, std::bit_cast<std::uint32_t>(BlendConstants[0])}, {0x106, std::bit_cast<std::uint32_t>(BlendConstants[1])}, {0x107, std::bit_cast<std::uint32_t>(BlendConstants[2])}, {0x108, std::bit_cast<std::uint32_t>(BlendConstants[3])},
         {0xc, 0}, {0xd, (Height << 16u) | Width},
         {0x81, 0x80000000}, {0x82, (Height << 16u) | Width},
         {0x90, 0x80000000}, {0x91, (Height << 16u) | Width},
