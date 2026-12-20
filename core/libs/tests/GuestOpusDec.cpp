@@ -4,12 +4,14 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <cstdio>
 #include <span>
 #include <stdexcept>
+#include <thread>
 #include <opus.h>
 
 namespace {
@@ -42,6 +44,86 @@ const std::uint8_t OPUS_NARROWBAND[] = {
     13, 0, 0x08, 0x96, 0x51, 0x3A, 0x33, 0x4A, 0xF8, 0x29, 0xF5, 0xBE, 0x40, 0x15, 0x98,
     10, 0, 0x08, 0x85, 0x89, 0x9D, 0x73, 0x0F, 0xC2, 0xB1, 0xE2, 0x48,
 };
+
+void CheckContextWords() {
+    std::array<std::uint32_t, 0x290 / sizeof(std::uint32_t)> state{};
+    state[0x88 / 4] = 0x81234567;
+    state[0x90 / 4] = 0xfedcba98;
+    std::array<std::uint32_t, 4> result{11, 22, 33, 44};
+    Require(sceOpusDecGetAjmContext(state.data(), &result[1]) == 0);
+    Require(sceOpusMultistreamDecGetAjmContext(state.data(), &result[2]) == 0);
+    Require(result == std::array<std::uint32_t, 4>{11, 0x81234567, 0xfedcba98, 44});
+    for (const auto get : {sceOpusDecGetAjmContext, sceOpusMultistreamDecGetAjmContext}) {
+        auto* inaccessible = reinterpret_cast<std::uint32_t*>(0x10);
+        Require(get(nullptr, nullptr) == static_cast<int>(0x81740000u));
+        Require(get(inaccessible, nullptr) == 0);
+        errno = 71;
+        RequireThrows([&] { get(inaccessible, &result[0]); });
+        Require(errno == 71 && result[0] == 11);
+        RequireThrows([&] { get(reinterpret_cast<void*>(UINTPTR_MAX - 1), &result[0]); });
+        RequireThrows([&] { get(state.data(), inaccessible); });
+    }
+}
+
+void CheckDecoderContext(bool multistream) {
+    const auto init = multistream ? sceOpusMultistreamDecInitialize : sceOpusDecInitialize;
+    const auto get = multistream ? sceOpusMultistreamDecGetAjmContext : sceOpusDecGetAjmContext;
+    const auto destroy = multistream ? sceOpusMultistreamDecDestroy : sceOpusDecDestroy;
+    const auto terminate = multistream ? sceOpusMultistreamDecTerminate : sceOpusDecTerminate;
+    const auto create = [&](const std::uint32_t* context, void* state) {
+        if (multistream) return sceOpusMultistreamDecCreateEx(context, state, 48000, 2, 0, 1, 1);
+        return sceOpusDecCreateEx(context, state, 48000, 2);
+    };
+    const auto createImplicit = [&](void* state) {
+        if (multistream) return sceOpusMultistreamDecCreate(state, 8000, 1, 0, 1, 0);
+        return sceOpusDecCreate(state, 8000, 1);
+    };
+
+    std::array<std::uint32_t, 0x290 / sizeof(std::uint32_t)> state;
+    state.fill(0xabababab);
+    const auto index = (multistream ? 0x90 : 0x88) / sizeof(std::uint32_t);
+    std::uint32_t first = 0, second = 0, value = 0;
+    Require(init(&first) == 0 && init(&second) == 0 && first != second);
+    auto* inaccessible = reinterpret_cast<void*>(0x10);
+    if (!multistream) {
+        RequireThrows([&] { create(static_cast<const std::uint32_t*>(inaccessible), state.data()); });
+        Require(state[index] == 0xabababab);
+    }
+    RequireThrows([&] { create(&first, inaccessible); });
+    Require(destroy(inaccessible) == static_cast<int>(0x81740001u));
+    Require(create(&first, state.data()) == 0);
+    Require(state[index - 1] == 0xabababab && state[index] == first && state[index + 1] == 0xabababab);
+    Require(get(state.data(), &value) == 0 && value == first);
+    RequireThrows([&] { create(&second, state.data()); });
+    Require(state[index] == first);
+    state[index] = 0xf1234567;
+    Require(get(state.data(), &value) == 0 && value == 0xf1234567);
+    std::array<std::int16_t, 1920> pcm{};
+    const int bytes = multistream
+        ? sceOpusMultistreamDecDecode(state.data(), OPUS_STEREO + 2, OPUS_STEREO[0], pcm.data(), sizeof(pcm))
+        : sceOpusDecDecode(state.data(), OPUS_STEREO + 2, OPUS_STEREO[0], pcm.data(), sizeof(pcm));
+    Require(bytes == sizeof(pcm) && std::any_of(pcm.begin(), pcm.end(), [](auto sample) { return sample != 0; }));
+    RequireThrows([&] { terminate(&first); });
+    Require(destroy(state.data()) == 0);
+    Require(terminate(&first) == 0);
+    Require(create(&second, state.data()) == 0);
+    Require(get(state.data(), &value) == 0 && value == second);
+    Require(destroy(state.data()) == 0);
+    Require(terminate(&second) == 0);
+
+    std::uint32_t module = 0;
+    Require(createImplicit(state.data()) == 0);
+    Require(get(state.data(), &module) == 0 && module != 0 && module != second);
+    Require(destroy(state.data()) == 0);
+    Require(createImplicit(state.data()) == 0);
+    Require(get(state.data(), &value) == 0 && value == module);
+    Require(destroy(state.data()) == 0);
+    Require(terminate(&module) == 0);
+    Require(createImplicit(state.data()) == 0);
+    Require(get(state.data(), &value) == 0 && value != 0);
+    Require(destroy(state.data()) == 0);
+    Require(terminate(&value) == 0);
+}
 
 void CheckReference(int rate, int channels) {
     std::uint32_t context = 0;
@@ -91,15 +173,95 @@ void CheckReference(int rate, int channels) {
     Require(sceOpusDecTerminate(&context) == 0);
 }
 
+void RequireConcurrentDestroyAndIndependentDecoders() {
+    std::uint32_t context = 0;
+    Require(sceOpusDecInitialize(&context) == 0);
+    const int packetBytes = OPUS_STEREO[0] | (OPUS_STEREO[1] << 8);
+    const auto* packet = OPUS_STEREO + 2;
+    bool sawCompleted = false;
+    bool sawDestroyed = false;
+    for (int round = 0; round < 64; ++round) {
+        std::array<std::uint8_t, 640> state{};
+        Require(sceOpusDecCreateEx(&context, state.data(), 48000, 2) == 0);
+        std::array<std::int16_t, 1920> pcm{};
+        pcm.fill(0x2345);
+        std::atomic<bool> started{false};
+        int result = 0;
+        std::thread worker([&] {
+            started.store(true, std::memory_order_release);
+            result = sceOpusDecDecode(state.data(), packet, packetBytes, pcm.data(), 3840);
+        });
+        while (!started.load(std::memory_order_acquire)) {}
+        Require(sceOpusDecDestroy(state.data()) == 0);
+        pcm.fill(0x5a5a);
+        worker.join();
+        Require(result == 3840 || result == static_cast<int>(0x81740001u));
+        if (result == 3840) sawCompleted = true;
+        else sawDestroyed = true;
+        Require(std::all_of(pcm.begin(), pcm.end(), [](std::int16_t value) { return value == 0x5a5a; }));
+    }
+    Require(sawCompleted || sawDestroyed);
+
+    std::array<std::uint8_t, 640> stateA{}, stateB{};
+    Require(sceOpusDecCreateEx(&context, stateA.data(), 48000, 2) == 0);
+    Require(sceOpusDecCreateEx(&context, stateB.data(), 48000, 2) == 0);
+    const auto runWorker = [&](std::uint8_t* decoderState) {
+        int opusError = OPUS_OK;
+        auto* reference = opus_decoder_create(48000, 2, &opusError);
+        Require(reference && opusError == OPUS_OK);
+        std::array<std::int16_t, 1920> pcm{}, expected{};
+        for (int iter = 0; iter < 16; ++iter) {
+            std::size_t offset = 0;
+            while (offset < sizeof(OPUS_STEREO)) {
+                const int bytes = OPUS_STEREO[offset] | (OPUS_STEREO[offset + 1] << 8);
+                const auto* frame = OPUS_STEREO + offset + 2;
+                const int got = sceOpusDecDecode(decoderState, frame, bytes, pcm.data(), 3840);
+                const int expSamples = opus_decode(reference, frame, bytes, expected.data(), 960, 0);
+                Require(expSamples == 960 && got == 3840);
+                Require(pcm == expected);
+                offset += static_cast<std::size_t>(bytes) + 2u;
+            }
+        }
+        opus_decoder_destroy(reference);
+    };
+    std::thread threadA(runWorker, stateA.data());
+    std::thread threadB(runWorker, stateB.data());
+    threadA.join();
+    threadB.join();
+    Require(sceOpusDecDestroy(stateA.data()) == 0);
+    Require(sceOpusDecDestroy(stateB.data()) == 0);
+    Require(sceOpusDecTerminate(&context) == 0);
+}
+
 } // namespace
 
 int main() {
+    CheckContextWords();
+    CheckDecoderContext(false);
+    CheckDecoderContext(true);
     constexpr std::uint32_t errorBase = 0x81740000u;
     Require(sceOpusDecInitialize(nullptr) == static_cast<int>(errorBase + 13));
     errno = 71;
     Require(sceOpusDecInitialize(reinterpret_cast<std::uint32_t*>(0x10)) == static_cast<int>(errorBase + 13));
     Require(errno == 71);
     Require(sceOpusDecDestroy(nullptr) == static_cast<int>(errorBase));
+    std::array<std::uint8_t, 640> implicitState{};
+    Require(sceOpusDecCreate(nullptr, 0, 0) == static_cast<int>(errorBase));
+    Require(sceOpusDecCreate(implicitState.data(), 0, 0) == static_cast<int>(errorBase + 2));
+    Require(sceOpusDecCreate(implicitState.data(), 48000, 0) == static_cast<int>(errorBase + 3));
+    Require(sceOpusDecCreate(implicitState.data(), 48000, 2) == 0);
+    Require(sceOpusDecDestroy(implicitState.data()) == 0);
+    Require(sceOpusDecCreate(implicitState.data(), 8000, 1) == 0);
+    int implicitError = OPUS_OK;
+    auto* implicitReference = opus_decoder_create(8000, 1, &implicitError);
+    Require(implicitReference && implicitError == OPUS_OK);
+    std::array<std::int16_t, 960> implicitExpected{}, implicitActual{};
+    const int implicitSamples = opus_decode(implicitReference, OPUS_NARROWBAND + 2, OPUS_NARROWBAND[0], implicitExpected.data(), 960, 0);
+    Require(implicitSamples > 0);
+    Require(sceOpusDecDecode(implicitState.data(), OPUS_NARROWBAND + 2, OPUS_NARROWBAND[0], implicitActual.data(), 1920) == implicitSamples * 2);
+    Require(implicitExpected == implicitActual);
+    opus_decoder_destroy(implicitReference);
+    Require(sceOpusDecDestroy(implicitState.data()) == 0);
     for (int rate : {8000, 12000, 16000, 24000, 48000})
         for (int channels : {1, 2}) CheckReference(rate, channels);
     std::uint32_t context = 0, otherContext = 0;
@@ -302,4 +464,5 @@ int main() {
     Require(sceOpusMultistreamDecGetSize(1, 1, 1) == 0x290);
     Require(sceOpusMultistreamDecGetSize(12, 6, 6) == 0x290);
     Require(sceOpusMultistreamDecGetSize(12, 12, 0) == 0x290);
+    RequireConcurrentDestroyAndIndependentDecoders();
 }

@@ -1,0 +1,5 @@
+# libSceLibreSsl3
+
+## change [OPENSSL_init_ssl]
+
+- [OPENSSL_init_ssl](../../../core/libs/prx/libSceLibreSsl3/src/InitSsl.cpp) (libSceLibreSsl3) - not checked on the console. It returns 1 as [LibreSSL 4.0.0](https://github.com/libressl/openbsd/blob/ce488b78e0bd994780569df718596b9776ff681a/src/lib/libssl/ssl_init.c#L29-L58) `ssl_init.c` does; `SSL_load_error_strings` is empty in the [firmware 13.42 module](https://github.com/boykopovar/AnyPS5/pull/9535#issuecomment-6407060914). The first `OPENSSL_INIT_NO_LOAD_CONFIG` or `OPENSSL_INIT_LOAD_CONFIG` settles the configuration once, checked in that order. `OPENSSL_INIT_LOAD_CONFIG` runs the `conf_sap.c` step with the parent's `OPENSSL_load_builtin_modules` and `CONF_modules_load_file` on `/etc/ssl/openssl.cnf`, so their module list, with the 2.5.4 `engines` module, and error queue are shared; a failure prints `Auto configuration failed` and the errors to stderr and exits with 1. The 3.7.3 engine loading and `OPENSSL_cpuid_setup` are not modelled. Closes when: compared with the console.

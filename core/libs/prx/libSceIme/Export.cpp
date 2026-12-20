@@ -110,6 +110,11 @@ struct DeferredFilter {
     std::u16string oldText;
 };
 
+struct EditOutcome {
+    std::optional<DeferredFilter> deferred;
+    bool invalidAddress = false;
+};
+
 std::mutex g_keyboardMutex;
 std::set<int32_t> g_openKeyboards;
 std::mutex g_imeMutex;
@@ -175,13 +180,25 @@ std::u16string DecodeUtf8(const char* text, std::size_t size) {
     return units;
 }
 
-void SyncBuffers(Session& session) {
-    const std::size_t bytes = session.text.size() * sizeof(char16_t);
-    std::memcpy(session.param.input_text_buffer, session.text.data(), bytes);
-    session.param.input_text_buffer[session.text.size()] = u'\0';
+bool TextDestinationsWritable(const Session& session, std::size_t units) {
+    const std::size_t bytes = units * sizeof(char16_t);
+    return GuestWritable_nid_no_patch(session.param.input_text_buffer, bytes) &&
+           GuestWritable_nid_no_patch(session.param.work, bytes);
+}
+
+bool SyncBuffers(Session& session, const std::u16string& text) {
+    if (!TextDestinationsWritable(session, text.size() + 1)) return false;
+    const std::size_t bytes = text.size() * sizeof(char16_t);
+    std::memcpy(session.param.input_text_buffer, text.data(), bytes);
+    session.param.input_text_buffer[text.size()] = u'\0';
     auto* work = static_cast<char16_t*>(session.param.work);
-    std::memcpy(work, session.text.data(), bytes);
-    work[session.text.size()] = u'\0';
+    std::memcpy(work, text.data(), bytes);
+    work[text.size()] = u'\0';
+    return true;
+}
+
+bool SyncBuffers(Session& session) {
+    return SyncBuffers(session, session.text);
 }
 
 void QueueText(Session& session, uint32_t id, uint32_t index, int32_t delta) {
@@ -245,28 +262,42 @@ bool RunTextFilter(ImeTextFilter filter, const std::u16string& text, std::uint32
     return true;
 }
 
-void CommitFilteredEdit(Session& session, const std::u16string* filtered, const std::u16string& oldText) {
+bool CommitFilteredEdit(Session& session, const std::u16string* filtered, const std::u16string& oldText) {
     if (filtered) {
+        if (!TextDestinationsWritable(session, filtered->size() + 1)) {
+            session.text = oldText;
+            NormalizeCaret(session);
+            return false;
+        }
         session.text = *filtered;
         NormalizeCaret(session);
     }
-    if (session.text == oldText) return;
-    SyncBuffers(session);
+    if (session.text == oldText) return true;
+    if (!SyncBuffers(session)) {
+        session.text = oldText;
+        NormalizeCaret(session);
+        return false;
+    }
     const EditDelta edit = ComputeEditDelta(oldText, session.text);
     QueueText(session, EventUpdateText, edit.index, edit.length);
+    return true;
 }
 
-std::optional<DeferredFilter> CommitEdit(Session& session, const std::u16string& oldText, std::uint32_t plainIndex,
-                                         std::int32_t plainDelta) {
+EditOutcome CommitEdit(Session& session, const std::u16string& oldText, std::uint32_t plainIndex,
+                       std::int32_t plainDelta) {
     if (session.param.filter) {
-        return DeferredFilter{oldText};
+        return {DeferredFilter{oldText}, false};
     }
-    SyncBuffers(session);
+    if (!SyncBuffers(session)) {
+        session.text = oldText;
+        NormalizeCaret(session);
+        return {std::nullopt, true};
+    }
     QueueText(session, EventUpdateText, plainIndex, plainDelta);
-    return std::nullopt;
+    return {std::nullopt, false};
 }
 
-std::optional<DeferredFilter> Insert(Session& session, std::u16string units) {
+EditOutcome Insert(Session& session, std::u16string units) {
     const bool multiline = (session.param.option & OptionMultiline) != 0;
     std::u16string accepted;
     for (const char16_t unit : units) {
@@ -276,7 +307,8 @@ std::optional<DeferredFilter> Insert(Session& session, std::u16string units) {
     const std::size_t room = session.param.max_text_length - session.text.size();
     std::size_t count = std::min(accepted.size(), room);
     if (count > 0 && count < accepted.size() && IsHighSurrogate(accepted[count - 1])) --count;
-    if (count == 0) return std::nullopt;
+    if (count == 0) return {};
+    if (!TextDestinationsWritable(session, session.text.size() + count + 1)) return {std::nullopt, true};
     const uint32_t index = session.caret;
     const std::u16string oldText = session.text;
     session.text.insert(index, accepted, 0, count);
@@ -296,18 +328,19 @@ std::size_t UnitsAfter(const Session& session) {
     return caret + 1 < session.text.size() && IsHighSurrogate(session.text[caret]) && IsLowSurrogate(session.text[caret + 1]) ? 2 : 1;
 }
 
-std::optional<DeferredFilter> Apply(Session& session, const PendingInput& pending) {
+EditOutcome Apply(Session& session, const PendingInput& pending) {
     const ImeHostInput& input = pending.input;
     if (input.kind == ImeHostInputKind::Preedit) {
         session.composition.Set(pending.paste, input.start, input.length);
-        return std::nullopt;
+        return {};
     }
     if (ImeRouteWhileComposing(session.composition, input.kind) == ImeCompositionRoute::Swallow) {
         if (pending.pad) ImeDialog::PadKeyboardNoteInsert(session.keyboard, false);
-        return std::nullopt;
+        return {};
     }
     if (pending.clear) {
-        if (session.text.empty()) return std::nullopt;
+        if (session.text.empty()) return {};
+        if (!TextDestinationsWritable(session, 1)) return {std::nullopt, true};
         const std::u16string oldText = session.text;
         session.text.clear();
         session.caret = 0;
@@ -321,7 +354,8 @@ std::optional<DeferredFilter> Apply(Session& session, const PendingInput& pendin
         }
         case ImeHostInputKind::Backspace: {
             const std::size_t units = UnitsBefore(session);
-            if (units == 0) return std::nullopt;
+            if (units == 0) return {};
+            if (!TextDestinationsWritable(session, session.text.size() - units + 1)) return {std::nullopt, true};
             const std::u16string oldText = session.text;
             session.caret -= static_cast<uint32_t>(units);
             session.text.erase(session.caret, units);
@@ -329,7 +363,8 @@ std::optional<DeferredFilter> Apply(Session& session, const PendingInput& pendin
         }
         case ImeHostInputKind::Delete: {
             const std::size_t units = UnitsAfter(session);
-            if (units == 0) return std::nullopt;
+            if (units == 0) return {};
+            if (!TextDestinationsWritable(session, session.text.size() - units + 1)) return {std::nullopt, true};
             const std::u16string oldText = session.text;
             session.text.erase(session.caret, units);
             return CommitEdit(session, oldText, session.caret, -static_cast<int32_t>(units));
@@ -338,13 +373,13 @@ std::optional<DeferredFilter> Apply(Session& session, const PendingInput& pendin
             const std::size_t units = UnitsBefore(session);
             session.caret -= static_cast<uint32_t>(units);
             QueueCaretSteps(session, CaretMoveLeft, units);
-            return std::nullopt;
+            return {};
         }
         case ImeHostInputKind::Right: {
             const std::size_t units = UnitsAfter(session);
             session.caret += static_cast<uint32_t>(units);
             QueueCaretSteps(session, CaretMoveRight, units);
-            return std::nullopt;
+            return {};
         }
         case ImeHostInputKind::Home: {
             std::size_t target = 0;
@@ -355,7 +390,7 @@ std::optional<DeferredFilter> Apply(Session& session, const PendingInput& pendin
             const std::size_t units = session.caret - target;
             session.caret = static_cast<uint32_t>(target);
             QueueCaretSteps(session, CaretMoveLeft, units);
-            return std::nullopt;
+            return {};
         }
         case ImeHostInputKind::End: {
             std::size_t target = session.text.size();
@@ -366,7 +401,7 @@ std::optional<DeferredFilter> Apply(Session& session, const PendingInput& pendin
             const std::size_t units = target - session.caret;
             session.caret = static_cast<uint32_t>(target);
             QueueCaretSteps(session, CaretMoveRight, units);
-            return std::nullopt;
+            return {};
         }
         case ImeHostInputKind::Enter:
             if (!pending.pad && (session.param.option & OptionMultiline) != 0) {
@@ -377,18 +412,18 @@ std::optional<DeferredFilter> Apply(Session& session, const PendingInput& pendin
                 clipboardSink(utf8.c_str(), utf8.size());
             }
             QueueText(session, EventPressEnter, session.caret, 0);
-            return std::nullopt;
+            return {};
         case ImeHostInputKind::Escape:
             QueueText(session, EventPressClose, session.caret, 0);
-            return std::nullopt;
+            return {};
         case ImeHostInputKind::Paste: {
             const std::size_t before = session.text.size();
-            std::optional<DeferredFilter> deferred = Insert(session, pending.paste);
+            const EditOutcome outcome = Insert(session, pending.paste);
             if (pending.pad) ImeDialog::PadKeyboardNoteInsert(session.keyboard, session.text.size() != before);
-            return deferred;
+            return outcome;
         }
         case ImeHostInputKind::Preedit:
-            return std::nullopt;
+            return {};
     }
     throw std::invalid_argument("IME host input: unknown input kind");
 }
@@ -731,8 +766,8 @@ int APS5_VABI sceImeOpen_nid_postfix(const Param* param, const ExtendedParam* ex
     session.extKeyboardFilter = extended ? localExt.ext_keyboard_filter : nullptr;
     session.text = std::move(localText);
     session.caret = static_cast<uint32_t>(session.text.size());
+    if (!SyncBuffers(session)) return ErrorInvalidAddress;
     session.keyboard = ImeDialog::PadKeyboardOpen(KeyboardOptions(localParam, extended ? &localExt : nullptr));
-    SyncBuffers(session);
     ImeEvent open{};
     open.id = EventOpen;
     open.param.rect.x = localParam.posx;
@@ -883,10 +918,10 @@ int APS5_VABI sceImeSetText(const char16_t* text, uint32_t length) {
     if (!ValidText(localText.data(), localText.size(), (session.param.option & OptionMultiline) != 0)) {
         return ErrorInvalidText;
     }
+    if (!SyncBuffers(session, localText)) return ErrorInvalidAddress;
     session.text = std::move(localText);
     ++session.revision;
     NormalizeCaret(session);
-    SyncBuffers(session);
     return 0;
 }
 
@@ -932,11 +967,13 @@ int APS5_VABI sceImeUpdate(EventHandler handler) {
             } else if (!g_session->hostInputs.empty()) {
                 const PendingInput pending = std::move(g_session->hostInputs.front());
                 g_session->hostInputs.pop_front();
-                if (const std::optional<DeferredFilter> deferred = Apply(*g_session, pending)) {
+                const EditOutcome outcome = Apply(*g_session, pending);
+                if (outcome.invalidAddress) return ErrorInvalidAddress;
+                if (outcome.deferred) {
                     runFilter = true;
                     filter = g_session->param.filter;
                     filterText = g_session->text;
-                    filterOldText = deferred->oldText;
+                    filterOldText = outcome.deferred->oldText;
                     filterMaxLength = g_session->param.max_text_length;
                     filterMultiline = (g_session->param.option & OptionMultiline) != 0;
                     sessionId = g_session->id;
@@ -952,7 +989,7 @@ int APS5_VABI sceImeUpdate(EventHandler handler) {
             std::lock_guard lock(g_imeMutex);
             if (g_session && g_session->id == sessionId) {
                 if (g_session->revision == sessionRevision) {
-                    CommitFilteredEdit(*g_session, accepted ? &filtered : nullptr, filterOldText);
+                    if (!CommitFilteredEdit(*g_session, accepted ? &filtered : nullptr, filterOldText)) return ErrorInvalidAddress;
                 } else if (g_session->text == filterText) {
                     g_session->text = filterOldText;
                     NormalizeCaret(*g_session);
