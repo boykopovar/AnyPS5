@@ -7521,6 +7521,14 @@ bool residentHolds(std::uint64_t begin, std::uint64_t end, const std::shared_ptr
     return true;
 }
 
+void residentRefuse(std::uint64_t begin, std::uint64_t end) {
+    auto& residents = Residents();
+    std::lock_guard lock(residents.mutex);
+    const std::pair key{begin, end};
+    residents.ranges.erase(key);
+    residents.heat[key] = ResidentRefused;
+}
+
 std::shared_ptr<Buffer> residentBuffer(const Context& context, std::uint64_t begin, std::uint64_t end, bool only) {
     if (RuntimeSwitches::Set(RuntimeSwitch::NoResidentRanges) || end - begin < ResidentMinBytes || end - begin > (only ? residentWrittenMax() : ResidentShadowMaxBytes)) return nullptr;
     auto& residents = Residents();
@@ -7870,16 +7878,24 @@ bool GuestBufferMemory::adaptiveInPlace(const Region& region, bool use) const {
     return AdaptiveStagingGate::Get().InPlace(region.begin, region.end, use);
 }
 
-bool GuestBufferMemory::StagingDecisionsCurrent() const {
+bool GuestBufferMemory::StagingDecisionsCurrent() {
     if (passStaging) {
         const bool shared = RuntimeSwitches::Set(RuntimeSwitch::PassStaging);
         for (const auto& region : regions) {
-            if (region.gpuCopy && region.deviceLocal && region.sharedShadow != shared) return false;
+            if (region.gpuCopy && region.deviceLocal && !region.residentOnly && region.sharedShadow != shared) return false;
         }
     }
-    for (const auto& region : regions) {
+    for (auto& region : regions) {
         if (!region.residentOnly) continue;
-        if (region.gpuCopy && region.deviceLocal ? !residentHolds(region.begin, region.end, region.buffer) : region.direct != nullptr && residentUse(context, region.begin, region.end, true)) return false;
+        if (!(region.gpuCopy && region.deviceLocal)) {
+            if (region.direct != nullptr && residentUse(context, region.begin, region.end, true)) return false;
+            continue;
+        }
+        if (!residentHolds(region.begin, region.end, region.buffer)) return false;
+        if (!residentSnapshot(region)) {
+            residentRefuse(region.begin, region.end);
+            return false;
+        }
     }
     if (!AdaptiveStagingGate::Enabled()) return true;
     for (const auto& region : regions) {
@@ -7901,7 +7917,7 @@ GuestBufferMemory::StagingWindow GuestBufferMemory::stagingWindow(const Region& 
     if (region.atomic && atomicStagingEnabled() && bytes <= atomicStageMax()) return StagingWindow::Shadow;
     if (!writtenShadowEnabled() || bytes < writtenShadowMin()) return StagingWindow::None;
     if (bytes <= (region.swept ? std::max(writtenShadowMax(context.discreteGpu), context.discreteGpu ? DiscreteSweptShadowMax : SweptShadowMax) : writtenShadowMax(context.discreteGpu))) return StagingWindow::Shadow;
-    return context.discreteGpu && !region.swept && !region.overlay && bytes >= ResidentMinBytes && bytes <= residentWrittenMax() ? StagingWindow::ResidentOnly : StagingWindow::None;
+    return context.discreteGpu && !region.swept && !region.overlay && bytes >= ResidentMinBytes && bytes <= residentWrittenMax() && changedCopyBacks(context) && region.begin % 4u == 0 ? StagingWindow::ResidentOnly : StagingWindow::None;
 }
 
 bool GuestBufferMemory::overlayCandidate(const Region& inside, bool readOnly) const {
@@ -8318,7 +8334,11 @@ void GuestBufferMemory::UploadFinish(bool addressable, std::optional<std::pair<s
             // A staged region (see stagingEligible) is copied out of the import even when aligned;
             // without a recorder to record the copies it binds in place like any other.
             region.residentOnly = region.residentOnly || (recorder != nullptr && stagingWindow(region, addressable) == StagingWindow::ResidentOnly);
-            const bool staged = recorder != nullptr && stagingEligible(region, addressable);
+            bool staged = recorder != nullptr && stagingEligible(region, addressable);
+            if (region.residentOnly && !(staged && stageResident(region, entry, addressable))) {
+                staged = false;
+                unstageResident(region);
+            }
             if (entry != nullptr && !staged && bindableInPlace(HostImportOffset(*entry, region.begin), addressable)) {
                 if (region.residentOnly) static_cast<void>(residentUse(context, region.begin, region.end, true));
                 region.direct = entry;
@@ -9105,10 +9125,46 @@ std::shared_ptr<Buffer> GuestBufferMemory::regionShadow(Region& region, bool add
     const auto usage = gpuCopyUsage(context, addressable);
     region.sharedShadow = !region.residentOnly && passStaging && !addressable && RuntimeSwitches::Set(RuntimeSwitch::PassStaging);
     if (region.sharedShadow) return sharedStagingBuffer(context, region.begin, region.end, usage);
+    if (region.residentOnly && !residentSnapshot(region)) {
+        residentRefuse(region.begin, region.end);
+        unstageResident(region);
+        return nullptr;
+    }
     region.buffer = residentBuffer(context, region.begin, region.end, region.residentOnly);
     region.resident = region.buffer != nullptr;
-    if (region.resident || region.residentOnly) return region.buffer;
-    return stagingBuffer(context, static_cast<std::size_t>(region.end - region.begin), usage);
+    if (!region.residentOnly) return region.resident ? region.buffer : stagingBuffer(context, static_cast<std::size_t>(region.end - region.begin), usage);
+    if (region.resident && !(addressedChangedCopyBacks(context) && region.buffer->DeviceAddress() == 0)) return region.buffer;
+    residentRefuse(region.begin, region.end);
+    region.buffer.reset();
+    unstageResident(region);
+    return nullptr;
+}
+
+bool GuestBufferMemory::residentSnapshot(Region& region) const {
+    const bool addressed = addressedChangedCopyBacks(context);
+    if (region.shadowCopy == nullptr) region.shadowCopy = region.releasedShadowCopy.lock();
+    if (region.shadowCopy == nullptr) region.shadowCopy = changedCopySnapshot(context, static_cast<std::size_t>(region.end - region.begin), addressed);
+    if (region.shadowCopy != nullptr && addressed && region.shadowCopy->DeviceAddress() == 0) region.shadowCopy = nullptr;
+    return region.shadowCopy != nullptr;
+}
+
+bool GuestBufferMemory::stageResident(Region& region, const HostImport* entry, bool addressable) const {
+    bool changedCopy = false;
+    if (entry != nullptr) {
+        const auto start = HostImportBufferStart(*entry);
+        changedCopy = start.guest % 4u == 0 && (addressedChangedCopyBacks(context) ? start.device != 0 : entry->buffer != VK_NULL_HANDLE);
+    }
+    if (changedCopy && ((region.deviceLocal && region.buffer != nullptr && region.shadowCopy != nullptr) || regionShadow(region, addressable) != nullptr)) return true;
+    residentRefuse(region.begin, region.end);
+    region.unstaged = true;
+    return false;
+}
+
+void GuestBufferMemory::unstageResident(Region& region) const {
+    if (region.deviceLocal) region.buffer.reset();
+    region.deviceLocal = false;
+    region.resident = false;
+    region.shadowCopy = nullptr;
 }
 
 bool GuestBufferMemory::joinPassShadows(Recorder& recorder, std::span<Region* const> copies) {
@@ -9393,6 +9449,7 @@ void GuestBufferMemory::recordGpuCopies(std::span<Region* const> copies, bool ad
             recorder->Keep(region->shadowCopy);
         }
     }
+    for (const auto* region : copies) Require(!(region->residentOnly && region->deviceLocal) || region->shadowCopy != nullptr, "a resident-only range was staged without its copy-back snapshot");
     if (stagedAny) reportStaging();
     // The copied bytes are visible to the shaders bound to the buffers, which may also store into
     // them. Every stage: dispatches and draws share this path, and draws run mesh, task and

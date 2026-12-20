@@ -477,7 +477,7 @@ public:
     // were confirmed unchanged): the previous use's copy-back left the shadow behind, and the next
     // RecordCopyBacks copies it back again. Nothing to do without staged regions.
     void RecordStagingCopies(Recorder& recorder);
-    bool StagingDecisionsCurrent() const;
+    bool StagingDecisionsCurrent();
     void AddSnapshot(const GuestMemorySnapshot& snapshot);
     // Upload is the two stages below back to back. UploadPrepare needs no device lock: it merges the
     // regions, binds the image mirrors and host imports that already serve them (an import pointer is
@@ -718,6 +718,9 @@ private:
     void addAddressStoreSpans();
     bool joinPassShadows(Recorder& recorder, std::span<Region* const> copies);
     std::shared_ptr<Buffer> regionShadow(Region& region, bool addressable) const;
+    bool residentSnapshot(Region& region) const;
+    bool stageResident(Region& region, const HostImport* entry, bool addressable) const;
+    void unstageResident(Region& region) const;
     void takeHeapReferences();
     void recordHeapReferences();
     std::span<const std::byte> heapReference(std::uint64_t begin);

@@ -6181,7 +6181,11 @@ bool residentPendingWriterTests(const Device& device, Recorder& recorder) {
     return true;
 }
 
-bool residentOnlyStagingTests(const Device& device, Recorder& recorder, bool refused, bool small) {
+enum class ResidentOnlyCase { Promoted, Refused, Small, Snapshot };
+
+bool residentOnlyStagingTests(const Device& device, Recorder& recorder, ResidentOnlyCase tested) {
+    const bool refused = tested == ResidentOnlyCase::Refused;
+    const bool small = tested == ResidentOnlyCase::Small;
     const auto& context = device.GetContext();
     if (context.hostImportAlignment == 0) {
         std::cout << "host imports unavailable: resident-only staging not tested\n";
@@ -6191,7 +6195,11 @@ bool residentOnlyStagingTests(const Device& device, Recorder& recorder, bool ref
         std::cout << "resident ranges are disabled: resident-only staging not tested\n";
         return false;
     }
-    constexpr std::size_t bytes = 16u << 20u;
+    if (!small && (!(context.pushDescriptors || context.bufferDeviceAddress) || std::getenv("APS5_NO_CHANGED_COPY_BACK") != nullptr)) {
+        std::cout << "changed copy-backs are unavailable: resident-only staging not tested\n";
+        return false;
+    }
+    constexpr std::size_t bytes = 24u << 20u;
 #ifdef _WIN32
     void* block = VirtualAlloc(nullptr, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
 #else
@@ -6237,6 +6245,7 @@ bool residentOnlyStagingTests(const Device& device, Recorder& recorder, bool ref
     const auto build = [&](const Context& gpu) -> GuestBufferMemory& {
         auto& memory = *kept.emplace_back(std::make_unique<GuestBufferMemory>(gpu));
         memory.AllowDeviceStaging();
+        if (RuntimeSwitches::Set(RuntimeSwitch::PassStaging)) memory.AllowPassStaging();
         memory.AddWritable(element, elementBytes, false, false);
         memory.Upload(false);
         return memory;
@@ -6303,6 +6312,83 @@ bool residentOnlyStagingTests(const Device& device, Recorder& recorder, bool ref
         }
         Require(rebuilds >= 1 && rebuilds <= 2, "a cached build of an element refused as a resident range was rebuilt " + std::to_string(rebuilds) + " times in 32 uses, expected once per refusal");
         Require(unchanged(), "builds of an element refused as a resident range changed the guest bytes");
+        return true;
+    }
+    if (tested == ResidentOnlyCase::Snapshot) {
+        const auto holder = element + elementBytes + 65536;
+        constexpr std::size_t holderBytes = 6u << 20u;
+        auto* word = reinterpret_cast<std::uint32_t*>(element + 4096);
+        const auto store = [&](std::uint32_t value) {
+            std::atomic_ref<std::uint32_t>(*word).store(value, std::memory_order_release);
+            AgcDriver::GuestMemory::BumpCollectEpoch();
+        };
+        const auto stored = [&] { return std::atomic_ref<std::uint32_t>(*word).load(std::memory_order_acquire); };
+        const auto promote = [&]() -> GuestBufferMemory& {
+            kept.clear();
+            ClearResidentRanges(context.device);
+            for (std::uint32_t round = 0; round < promoteAfter; ++round) {
+                Require(use(discrete), "a written-only 12 MiB element was staged before its eighth use under a 16 MiB live-shadow limit");
+            }
+            auto& staged = build(discrete);
+            Require(!inPlace(staged) && ResidentCounts().resident == 1, "a written-only 12 MiB element with room for its copy-back snapshot was not staged as a resident range");
+            return staged;
+        };
+        const auto hold = [&] {
+            auto& held = *kept.emplace_back(std::make_unique<GuestBufferMemory>(discrete));
+            held.AllowDeviceStaging();
+            held.AddWritable(holder, holderBytes, false, false);
+            held.Upload(false);
+            Require(held.InPlaceReads().empty(), "the 6 MiB element that fills the live-shadow limit was not staged");
+            held.RecordCopyBacks(recorder);
+            recorder.NotePendingWrites(held.Writes());
+            held.MarkDirectWrites(recorder);
+            recorder.Sync();
+        };
+        const auto storeDuring = [&](GuestBufferMemory& memory, std::uint32_t value, const std::string& what) {
+            recorder.Sync();
+            store(value);
+            finish(memory);
+            Require(stored() == value, what + " rolled back a CPU store made between its copy-in and its copy-back");
+            store(0x11111111u);
+        };
+
+        auto* staged = &promote();
+        storeDuring(*staged, 0x22222222u, "the changed copy-back of a resident range");
+        Require(staged->StagingDecisionsCurrent(), "a build holding the current resident range and room for its snapshot was not reusable");
+        staged->RecordStagingCopies(recorder);
+        storeDuring(*staged, 0x33333333u, "the changed copy-back of a reused build over a resident range");
+
+        hold();
+        auto refusedBefore = StagingShadowsRefused();
+        const bool reusable = staged->StagingDecisionsCurrent();
+        auto* direct = staged;
+        if (reusable) staged->RecordStagingCopies(recorder);
+        else direct = &build(discrete);
+        const bool rebuiltInPlace = !reusable && inPlace(*direct);
+        storeDuring(*direct, 0x44444444u, "the reuse of a build over a resident range without room for its copy-back snapshot");
+        Require(!reusable, "a build over a resident range stayed reusable without room for its copy-back snapshot");
+        Require(StagingShadowsRefused() > refusedBefore, "the copy-back snapshot of a reused build was not refused by the live-shadow limit");
+        Require(rebuiltInPlace, "the rebuild of a build refused its copy-back snapshot was staged");
+        Require(ResidentCounts().resident == 0, "a refused copy-back snapshot left the range resident");
+        for (std::uint32_t round = 2; round < promoteAfter / 2; ++round) {
+            Require(direct->StagingDecisionsCurrent(), "a cached in-place build of a range refused its copy-back snapshot was refused at use " + std::to_string(round));
+        }
+
+        staged = &promote();
+        finish(*staged);
+        hold();
+        refusedBefore = StagingShadowsRefused();
+        direct = &build(discrete);
+        const bool builtInPlace = inPlace(*direct);
+        storeDuring(*direct, 0x55555555u, "a new build over a resident range without room for its copy-back snapshot");
+        Require(StagingShadowsRefused() > refusedBefore, "the copy-back snapshot of a new build was not refused by the live-shadow limit");
+        Require(builtInPlace, "a new build over a resident range was staged without room for its copy-back snapshot");
+        Require(ResidentCounts().resident == 0, "a copy-back snapshot refused to a new build left the range resident");
+        Require(!staged->StagingDecisionsCurrent(), "a build holding a range dropped for a refused snapshot stayed reusable");
+
+        staged = &promote();
+        finish(*staged);
+        Require(unchanged(), "resident-only staging under a live-shadow limit changed the guest bytes");
         return true;
     }
     for (std::uint32_t round = 0; round < promoteAfter; ++round) {
@@ -22292,8 +22378,9 @@ int main(int argc, char** argv) {
             std::cout << "resident pending writer tests passed\n";
             return 0;
         }
-        if (argc == 2 && (std::string_view(argv[1]) == "--resident-only-staging-only" || std::string_view(argv[1]) == "--resident-only-staging-refused-only" || std::string_view(argv[1]) == "--resident-only-staging-small-only")) {
-            if (!residentOnlyStagingTests(device, recorder, std::string_view(argv[1]) == "--resident-only-staging-refused-only", std::string_view(argv[1]) == "--resident-only-staging-small-only")) return 77;
+        if (argc == 2 && (std::string_view(argv[1]) == "--resident-only-staging-only" || std::string_view(argv[1]) == "--resident-only-staging-refused-only" || std::string_view(argv[1]) == "--resident-only-staging-small-only" || std::string_view(argv[1]) == "--resident-only-staging-snapshot-only")) {
+            const auto tested = std::string_view(argv[1]) == "--resident-only-staging-refused-only" ? ResidentOnlyCase::Refused : std::string_view(argv[1]) == "--resident-only-staging-small-only" ? ResidentOnlyCase::Small : std::string_view(argv[1]) == "--resident-only-staging-snapshot-only" ? ResidentOnlyCase::Snapshot : ResidentOnlyCase::Promoted;
+            if (!residentOnlyStagingTests(device, recorder, tested)) return 77;
             std::cout << "resident-only staging tests passed\n";
             return 0;
         }
