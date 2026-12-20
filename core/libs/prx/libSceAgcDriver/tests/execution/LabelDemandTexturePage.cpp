@@ -193,6 +193,29 @@ bool Run(AgcDriver::VulkanDevice& device) {
     recorder.Submit();
     Require(!LabelDemand::Owns(page, page + PageBytes), Text("a submit kept a demand page with no image write-back in flight"));
     LabelDemand::ReleaseAll();
+
+    auto wide = resource;
+    wide.baseAddress = address;
+    wide.height = 32;
+    const auto wideBytes = static_cast<std::size_t>(DescribeSurface(wide).guestBytes);
+    Require(wideBytes == 2 * PageBytes, Text("the second linear image does not cover exactly two pages"));
+    image->Flush("label demand texture page wide image");
+    recorder.Sync();
+    image = StorageTexture::Create(context, detiler, wide, 0);
+    image->Refresh();
+    recorder.Sync();
+    const auto second = static_cast<std::uintptr_t>(wide.baseAddress + PageBytes);
+    Require(LabelDemand::Arm(context, second + 16, 4), Text("the label page under part of an image was not armed"));
+    write(0x9A);
+    label();
+    Require(StorageTexture::FindPending(wide.baseAddress, wideBytes) == nullptr, Text("a label trapped an image over part of a demand label page"));
+    recorder.Submit();
+    Require(LabelDemand::Owns(second, second + PageBytes), Text("a demand page under part of an image was not marked for its write-back"));
+    LabelDemand::Resolve(second, second + PageBytes);
+    GuestWriteWatch::GuestWriteWatchReleaseReads_nid_postfix(second, PageBytes);
+    const auto* stored = block.Data() + PageBytes;
+    Require(static_cast<std::size_t>(std::count(stored, stored + PageBytes, std::uint8_t{0x9A})) == PageBytes, Text("a demand read returned before the write-back of an image over part of the page"));
+    LabelDemand::ReleaseAll();
     return true;
 }
 #endif

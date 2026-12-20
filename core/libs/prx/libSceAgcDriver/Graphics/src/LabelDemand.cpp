@@ -131,14 +131,17 @@ bool HoldsImage(std::uintptr_t page) {
 
 }
 
-void NoteImage(std::uintptr_t begin, std::uintptr_t end) {
-    static_cast<void>(end);
+bool NoteImage(std::uintptr_t begin, std::uintptr_t end) {
     auto& state = State();
+    if (state.armed.load(std::memory_order_acquire) == 0) return false;
     std::lock_guard lock(state.mutex);
-    const auto page = static_cast<std::uint64_t>(begin);
-    if (std::find(state.pages.begin(), state.pages.end(), page) == state.pages.end()) return;
-    if (std::find(state.imagePages.begin(), state.imagePages.end(), page) != state.imagePages.end()) return;
-    state.imagePages.push_back(page);
+    bool overlapped = false;
+    for (const auto page : state.pages) {
+        if (page >= end || begin >= page + PageBytes) continue;
+        overlapped = true;
+        if (std::find(state.imagePages.begin(), state.imagePages.end(), page) == state.imagePages.end()) state.imagePages.push_back(page);
+    }
+    return overlapped;
 }
 
 void Resolve(std::uintptr_t begin, std::uintptr_t end) {
@@ -253,7 +256,8 @@ bool Owns(std::uintptr_t, std::uintptr_t) {
     return false;
 }
 
-void NoteImage(std::uintptr_t, std::uintptr_t) {
+bool NoteImage(std::uintptr_t, std::uintptr_t) {
+    return false;
 }
 
 void Resolved(std::uintptr_t, std::uintptr_t) {
