@@ -537,6 +537,10 @@ bool GuestArenaContains_nid_postfix(const void* pointer, std::size_t bytes) {
     return Arena::Get().Contains(pointer, bytes);
 }
 
+bool GuestArenaHostRegionOverlaps_nid_postfix(std::uintptr_t address, std::size_t bytes) {
+    return Arena::Get().OverlapsHostRegion(address, bytes);
+}
+
 void* GuestArenaAllocate_nid_postfix(std::size_t bytes, std::size_t alignment) {
     return Arena::Get().Allocate(bytes, alignment);
 }
@@ -983,10 +987,6 @@ bool GuestArenaCollectArmedWrites_nid_postfix(std::uintptr_t address, std::size_
 
 bool GuestArenaCollectFreshWrites_nid_postfix(std::uintptr_t address, std::size_t bytes, void** pages, std::size_t* count, bool clear) {
     return WindowsMappings::Get().Collect(address, bytes, pages, count, clear, WindowsMappings::Collection::Fresh);
-}
-
-bool GuestArenaHostRegionOverlaps_nid_postfix(std::uintptr_t address, std::size_t bytes) {
-    return Arena::Get().OverlapsHostRegion(address, bytes);
 }
 
 std::size_t GuestArenaHostRegions_nid_no_patch(std::uintptr_t* regions, std::size_t capacity) {

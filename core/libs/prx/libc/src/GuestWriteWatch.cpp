@@ -1264,7 +1264,7 @@ public:
         const auto first = pageStart(begin);
         const auto last = pageEnd(end);
         if (quietOverlaps(first, last)) return 0;
-        if (!GuestArena::GuestArenaContains_nid_postfix(reinterpret_cast<const void*>(first), last - first)) return 0;
+        if (!GuestArena::GuestArenaContains_nid_postfix(reinterpret_cast<const void*>(first), last - first) || GuestArena::GuestArenaHostRegionOverlaps_nid_postfix(first, last - first)) return 0;
         std::size_t armed = 0;
         static_cast<void>(ReadTraps::Get().ProtectUntrapped(first, last, [&] {
             const std::lock_guard lock(_lock);
@@ -2887,7 +2887,7 @@ public:
         const auto first = pageStart(begin);
         const auto last = pageEnd(end);
         if (quietOverlaps(first, last)) return 0;
-        if (!GuestArena::GuestArenaContains_nid_postfix(reinterpret_cast<const void*>(first), last - first)) return 0;
+        if (!GuestArena::GuestArenaContains_nid_postfix(reinterpret_cast<const void*>(first), last - first) || GuestArena::GuestArenaHostRegionOverlaps_nid_postfix(first, last - first)) return 0;
         if (GuestArena::WindowsMappings::Get().ProtectsItself(first, last - first))
             return GuestArena::WindowsMappings::Get().ArmNotice(first, last - first) ? (last - first) / PageBytes : 0;
         std::size_t armed = 0;
