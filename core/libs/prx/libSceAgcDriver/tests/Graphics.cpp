@@ -17381,6 +17381,116 @@ void commandStateTests() {
     statePipelines.clear();
 }
 
+std::atomic<bool> g_watchOptimizedAfterClear{false};
+std::atomic<std::uint32_t> g_optimizedAfterClear{0};
+
+void deferredRelinkAfterClearTests() {
+    using namespace AgcDriver::Graphics;
+    const auto saveEnv = [](const char* name) -> std::optional<std::string> {
+        if (const char* value = std::getenv(name); value != nullptr) return std::string(value);
+        return std::nullopt;
+    };
+    const auto prevNoCache = saveEnv("ANYPS5_NO_SHADER_CACHE");
+    const auto prevCacheDir = saveEnv("ANYPS5_SHADER_CACHE_DIR");
+    const auto prevJournalThreads = saveEnv("APS5_PIPELINE_JOURNAL_THREADS");
+    const auto root = std::filesystem::temp_directory_path() / ("aps5-deferred-relink-" + std::to_string(std::random_device{}()));
+    std::filesystem::create_directories(root);
+    struct Cleanup {
+        std::filesystem::path directory;
+        std::optional<std::string> noCache;
+        std::optional<std::string> cacheDir;
+        std::optional<std::string> journalThreads;
+        ~Cleanup() {
+            g_watchOptimizedAfterClear.store(false);
+            ShaderRecompiler::ShaderDiskCache::Shutdown();
+            const auto restore = [](const char* name, const std::optional<std::string>& value) {
+#ifdef _WIN32
+                _putenv_s(name, value ? value->c_str() : "");
+#else
+                if (value) setenv(name, value->c_str(), 1);
+                else unsetenv(name);
+#endif
+            };
+            restore("ANYPS5_NO_SHADER_CACHE", noCache);
+            restore("ANYPS5_SHADER_CACHE_DIR", cacheDir);
+            restore("APS5_PIPELINE_JOURNAL_THREADS", journalThreads);
+            std::error_code error;
+            std::filesystem::remove_all(directory, error);
+        }
+    } cleanup{root, prevNoCache, prevCacheDir, prevJournalThreads};
+#ifdef _WIN32
+    _putenv_s("ANYPS5_NO_SHADER_CACHE", "0");
+    _wputenv_s(L"ANYPS5_SHADER_CACHE_DIR", root.c_str());
+    _putenv_s("APS5_PIPELINE_JOURNAL_THREADS", "1");
+#else
+    setenv("ANYPS5_NO_SHADER_CACHE", "0", 1);
+    setenv("ANYPS5_SHADER_CACHE_DIR", root.string().c_str(), 1);
+    setenv("APS5_PIPELINE_JOURNAL_THREADS", "1", 1);
+#endif
+    Require(PipelineJournalEnabled(), "the journal is disabled for the deferred relink test");
+    g_watchOptimizedAfterClear.store(false);
+    g_optimizedAfterClear.store(0);
+    mock = MockVulkan{};
+    const auto functions = CommandStateLog::stateFunctions();
+    auto context = mockContext();
+    context.device = makeHandle<VkDevice>();
+    context.functions = &functions;
+    context.graphicsPipelineLibrary = true;
+    context.pipelineLinkTimeOptimization = true;
+    context.limits.framebufferNoAttachmentsSampleCounts = VK_SAMPLE_COUNT_1_BIT;
+    context.deviceProc = +[](VkDevice device, const char* name) -> PFN_vkVoidFunction {
+        if (std::strcmp(name, "vkCreateGraphicsPipelines") == 0) {
+            return reinterpret_cast<PFN_vkVoidFunction>(+[](VkDevice device, VkPipelineCache cache, std::uint32_t count, const VkGraphicsPipelineCreateInfo* infos, const VkAllocationCallbacks* allocator, VkPipeline* pipelines) -> VkResult {
+                if (g_watchOptimizedAfterClear.load(std::memory_order_acquire) && count != 0 && (infos[0].flags & VK_PIPELINE_CREATE_LINK_TIME_OPTIMIZATION_BIT_EXT) != 0) {
+                    g_optimizedAfterClear.fetch_add(1u, std::memory_order_relaxed);
+                }
+                return mockCreateGraphicsPipelines(device, cache, count, infos, allocator, pipelines);
+            });
+        }
+        return mockProc(device, name);
+    };
+    ShaderRecompiler::RecompileResult vertex, fragment;
+    vertex.spirv = makeModule({});
+    fragment.spirv = makeModule({.fragment = true});
+    vertex.variantId = 601;
+    fragment.variantId = 602;
+    const std::array<CompiledShader, 2> shaders{{{ShaderRecompiler::ShaderStage::Vertex, &vertex, 0}, {ShaderRecompiler::ShaderStage::Fragment, &fragment, PipelinePushSlotBytes}}};
+    auto cache = std::make_unique<DescriptorCache>(context);
+    context.descriptorCache = cache.get();
+    const auto layouts = DescribeSetLayouts(context, shaders);
+    const auto resources = layouts.View();
+    constexpr std::uint64_t fingerprint = 0x5eed'0000'0000'0009ull;
+    {
+        auto absent = StartPipelineJournalReplay(context, fingerprint, {});
+        Require(absent != nullptr, "the initial deferred relink replay did not start");
+        absent->Wait();
+    }
+    static_cast<void>(CachedPipeline(context, State{}, VertexInputLayout{}, resources, shaders));
+    FlushPipelineJournal();
+    WaitForOptimizedPipelines(context.device);
+    ClearCachedPipelines(context.device);
+    auto replay = StartPipelineJournalReplay(context, fingerprint, {});
+    Require(replay != nullptr, "the deferred relink replay did not start");
+    replay->Wait();
+    auto replayed = CachedPipeline(context, State{}, VertexInputLayout{}, resources, shaders);
+    Require(replayed != nullptr && !replayed->Optimized(), "the replayed pipeline did not defer its optimized relink");
+    ClearCachedPipelines(context.device);
+    g_watchOptimizedAfterClear.store(true, std::memory_order_release);
+    CommandState tracker;
+    tracker.Begin(makeHandle<VkCommandBuffer>());
+    replayed->Continue(tracker, State{});
+    WaitForOptimizedPipelines(context.device);
+    const auto lateLinks = g_optimizedAfterClear.load(std::memory_order_acquire);
+    replayed.reset();
+    ClearPipelineLibraries(context.device);
+    context.descriptorCache = nullptr;
+    cache.reset();
+    CommandStateLog::stateLog.clear();
+    CommandStateLog::statePipelines.clear();
+    Require(lateLinks == 0u, "a deferred optimized relink ran after ClearPipelineLibraries destroyed its libraries");
+    Require(mock.live == 0, "deferred relink after clear leaked Vulkan objects");
+}
+
 int main(int argc, char** argv) {
 #ifdef _WIN32
     _putenv_s("APS5_PIN_WAIT_MS", "200");
@@ -17494,6 +17604,11 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "--pipeline-library-clear-waits-for-build") {
             pipelineLibraryClearWaitsForBuildTests();
             std::cout << "pipeline library clear waits for active part builds\n";
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--pipeline-library-deferred-relink-after-clear") {
+            deferredRelinkAfterClearTests();
+            std::cout << "deferred optimized relink is skipped after pipeline libraries are cleared\n";
             return 0;
         }
 #if defined(_WIN32) || defined(__APPLE__)
