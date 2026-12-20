@@ -5,6 +5,8 @@
 #include "../include/Mutex.hpp"
 #include "prx/libkernel/KernelErrors.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
+#include "prx/libc/include/GuestWriteWatch.hpp"
 #include "prx/libkernel/Time/include/TimedWait.hpp"
 #include <algorithm>
 #include <atomic>
@@ -17,6 +19,9 @@
 #include <thread>
 #if defined(__x86_64__) || defined(_M_X64)
 #include <immintrin.h>
+#endif
+#if defined(__linux__) || defined(__APPLE__)
+#include <unistd.h>
 #endif
 
 namespace {
@@ -54,18 +59,21 @@ PthreadMutex resolveMutex(PthreadMutex* mutex, bool initialize) {
     if (const auto current = slot.load(std::memory_order_acquire); isInitializedMutex(current))
         return current;
     std::lock_guard lock(InitializationMutex());
-    const auto current = slot.load(std::memory_order_acquire);
-    if (current == destroyedMutex())
-        return nullptr;
-    if (current && current != adaptiveInitializer())
-        return current;
-    if (!initialize)
-        throw std::runtime_error("Mutex is not initialized");
-    auto* created = new PthreadMutexPrivate();
-    if (current == adaptiveInitializer())
-        created->SetType(MutexType::Adaptive);
-    slot.store(created, std::memory_order_release);
-    return created;
+    auto current = slot.load(std::memory_order_acquire);
+    for (;;) {
+        if (current == destroyedMutex())
+            return nullptr;
+        if (current && current != adaptiveInitializer())
+            return current;
+        if (!initialize)
+            throw std::runtime_error("Mutex is not initialized");
+        auto* created = new PthreadMutexPrivate();
+        if (current == adaptiveInitializer())
+            created->SetType(MutexType::Adaptive);
+        if (slot.compare_exchange_strong(current, created, std::memory_order_acq_rel, std::memory_order_acquire))
+            return created;
+        delete created;
+    }
 }
 
 std::atomic<std::uint64_t> g_mutexYields{0};
@@ -165,6 +173,7 @@ int MutexOperations::Timedlock(PthreadMutex* mutex, const KernelTimespec* abstim
         }
 #else
         static_cast<void>(current);
+        const TimedWait::SuspendSafeWait safe;
         return native.try_lock_until(deadline);
 #endif
     }, sceTimedOut, false);
@@ -270,15 +279,60 @@ int APS5_VABI scePthreadMutexLock(PthreadMutex* mutex) {
         return TimedWait::ParkAcquire(current, [&] { return native.try_lock(); }, nullptr);
 #else
         static_cast<void>(current);
+        const TimedWait::SuspendSafeWait safe;
         native.lock();
         return true;
 #endif
     }, 0, false);
 }
 
+bool MutexOperations::ProbeSlot(const PthreadMutex* mutex, PthreadMutex* value) {
+    PthreadMutex probe = nullptr;
+#ifdef _WIN32
+    if (!GuestArena::GuestArenaCopyGuarded_nid_no_patch(reinterpret_cast<std::uintptr_t>(mutex), &probe, sizeof(probe)))
+        return false;
+#elif defined(__linux__) || defined(__APPLE__)
+    const auto copyIn = [&] { return GuestCopyInUnsynced_nid_no_patch(&probe, mutex, sizeof(probe)); };
+    if (!copyIn()) {
+        const auto first = reinterpret_cast<std::uintptr_t>(mutex);
+        if (first == 0 || sizeof(probe) - 1 > std::numeric_limits<std::uintptr_t>::max() - first)
+            return false;
+        const auto last = first + sizeof(probe) - 1;
+        static const std::uintptr_t pageMask = [] {
+            const long pageBytes = sysconf(_SC_PAGESIZE);
+            const auto page = pageBytes > 0 ? static_cast<std::uintptr_t>(pageBytes) : std::uintptr_t{4096};
+            return ~(page - 1);
+        }();
+        bool copied = false;
+        for (int attempt = 0; attempt < 2 && !copied; ++attempt) {
+            bool resolved = GuestWriteWatch::GuestWriteWatchHandleFault_nid_postfix(first);
+            if ((last & pageMask) != (first & pageMask))
+                resolved = GuestWriteWatch::GuestWriteWatchHandleFault_nid_postfix(last) || resolved;
+            if (!resolved)
+                return false;
+            copied = copyIn();
+        }
+        if (!copied)
+            return false;
+    }
+#else
+    if (!GuestCopyInUnsynced_nid_no_patch(&probe, mutex, sizeof(probe)))
+        return false;
+#endif
+    if (value)
+        *value = probe;
+    return true;
+}
+
 int APS5_VABI scePthreadMutexUnlock(PthreadMutex* mutex) {
     if (!mutex)
         throw std::invalid_argument("Mutex pointer is null");
+    if (!MutexOperations::ProbeSlot(mutex))
+        return SCE_KERNEL_ERROR_EFAULT;
+    return MutexOperations::Unlock(mutex);
+}
+
+int MutexOperations::Unlock(PthreadMutex* mutex) {
     auto* current = std::atomic_ref<PthreadMutex>(*mutex).load(std::memory_order_acquire);
     if (current == destroyedMutex())
         return SCE_KERNEL_ERROR_EINVAL;
@@ -310,7 +364,12 @@ int APS5_VABI scePthreadMutexTimedlock(PthreadMutex* mutex, KernelUseconds usec)
         return sceTimedOut;
     }
     return acquireMutex(current, [=](auto& native) {
-        return TimedWait::AcquireUntil(current, deadline, [&] { return native.try_lock(); }, [&](std::uint64_t micros) { return native.try_lock_for(std::chrono::microseconds(micros)); });
+        return TimedWait::AcquireUntil(current, deadline, [&] { return native.try_lock(); }, [&](std::uint64_t micros) {
+#ifndef _WIN32
+            const TimedWait::SuspendSafeWait safe;
+#endif
+            return native.try_lock_for(std::chrono::microseconds(micros));
+        });
     }, sceTimedOut, false);
 }
 
@@ -334,11 +393,10 @@ int APS5_VABI scePthreadMutexGetspinloops(PthreadMutex* mutex, int* count) {
 }
 
 int APS5_VABI scePthreadMutexSetspinloops(PthreadMutex* mutex, int count) {
-    if (mutex) {
-        PthreadMutex probe = nullptr;
-        if (!GuestCopyIn_nid_no_patch(&probe, mutex, sizeof(probe)))
-            return SCE_KERNEL_ERROR_EFAULT;
-    }
+    if (!mutex) GuestFault_nid_no_patch(__func__);
+    PthreadMutex probe = nullptr;
+    if (!GuestCopyIn_nid_no_patch(&probe, mutex, sizeof(probe)))
+        return SCE_KERNEL_ERROR_EFAULT;
     auto* current = resolveMutex(mutex, true);
     if (!current)
         return SCE_KERNEL_ERROR_EINVAL;

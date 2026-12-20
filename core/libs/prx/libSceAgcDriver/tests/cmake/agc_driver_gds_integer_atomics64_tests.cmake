@@ -1,6 +1,6 @@
 if(BUILD_TESTING)
     set_tests_properties(agc_driver_gds_integer_atomics64 PROPERTIES TIMEOUT 30 SKIP_RETURN_CODE 77)
-    foreach(mode IN ITEMS exchanges contention bounds requirements alignment coherence exchange-contention)
+    foreach(mode IN ITEMS exchanges contention bounds requirements alignment coherence exchange-contention mixed-contention)
         set(name agc_driver_gds_integer_atomics64_${mode})
         add_test(NAME ${name} COMMAND agc_driver_gds_integer_atomics64_tests ${mode})
         set_tests_properties(${name} PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1" SKIP_RETURN_CODE 77 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}" TIMEOUT 30)
