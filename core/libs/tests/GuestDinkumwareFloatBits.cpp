@@ -1,5 +1,6 @@
 #include "prx/libc/libc.hpp"
 #include <bit>
+#include <cerrno>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -58,6 +59,52 @@ static void CheckNorm(short (APS5_VABI* function)(std::uint16_t*), T input, shor
     Require(function(reinterpret_cast<std::uint16_t*>(&value)) == code && SameBits(value, expected));
 }
 
+template <typename Call>
+static bool RejectsKeepingErrno(Call call) {
+    errno = 71;
+    bool caught = false;
+    try { call(); }
+    catch (const std::invalid_argument&) { caught = true; }
+    return caught && errno == 71;
+}
+
+static void CheckScalingGuestPointers() {
+    static const double readOnlyDouble = 1.5;
+    static const float readOnlyFloat = 1.5f;
+    static const double readOnlyInfinity = INFINITY;
+    static const short readOnlyExponent = 7;
+    auto* const unmappedDouble = reinterpret_cast<double*>(std::uintptr_t{0x10});
+    auto* const unmappedFloat = reinterpret_cast<float*>(std::uintptr_t{0x10});
+    auto* const unmappedExponent = reinterpret_cast<short*>(std::uintptr_t{0x10});
+    auto* const lockedExponent = const_cast<short*>(&readOnlyExponent);
+    double doubleValue = 12.0;
+    float floatValue = 12.0f;
+    short exponent = 77;
+    Require(RejectsKeepingErrno([&] { _Dscale_nid_postfix(unmappedDouble, 3); }));
+    Require(RejectsKeepingErrno([&] { _Dscale_nid_postfix(const_cast<double*>(&readOnlyDouble), 3); }));
+    Require(RejectsKeepingErrno([&] { _FDscale_nid_postfix(unmappedFloat, 3); }));
+    Require(RejectsKeepingErrno([&] { _FDscale_nid_postfix(const_cast<float*>(&readOnlyFloat), 3); }));
+    Require(RejectsKeepingErrno([&] { _Dunscale_nid_postfix(&exponent, unmappedDouble); }));
+    Require(RejectsKeepingErrno([&] { _Dunscale_nid_postfix(unmappedExponent, &doubleValue); }));
+    Require(RejectsKeepingErrno([&] { _Dunscale_nid_postfix(lockedExponent, &doubleValue); }));
+    Require(RejectsKeepingErrno([&] { _Dunscale_nid_postfix(&exponent, const_cast<double*>(&readOnlyDouble)); }));
+    Require(RejectsKeepingErrno([&] { _FDunscale_nid_postfix(&exponent, unmappedFloat); }));
+    Require(RejectsKeepingErrno([&] { _FDunscale_nid_postfix(unmappedExponent, &floatValue); }));
+    Require(RejectsKeepingErrno([&] { _FDunscale_nid_postfix(&exponent, const_cast<float*>(&readOnlyFloat)); }));
+    Require(SameBits(doubleValue, 12.0) && SameBits(floatValue, 12.0f));
+    Require(*static_cast<const volatile double*>(&readOnlyDouble) == 1.5);
+    Require(*static_cast<const volatile float*>(&readOnlyFloat) == 1.5f);
+    Require(*static_cast<const volatile short*>(&readOnlyExponent) == 7);
+    Require(_Dscale_nid_postfix(const_cast<double*>(&readOnlyInfinity), 3) == 1);
+    exponent = 77;
+    Require(_Dunscale_nid_postfix(&exponent, const_cast<double*>(&readOnlyInfinity)) == 1 && exponent == 0);
+    errno = 71;
+    Require(_Dscale_nid_postfix(&doubleValue, 2) == -1 && SameBits(doubleValue, 48.0) && errno == 71);
+    Require(_Dunscale_nid_postfix(&exponent, &doubleValue) == -1 && exponent == 6 && SameBits(doubleValue, 0.75) && errno == 71);
+    Require(_FDscale_nid_postfix(&floatValue, -2) == -1 && SameBits(floatValue, 3.0f) && errno == 71);
+    Require(_FDunscale_nid_postfix(&exponent, &floatValue) == -1 && exponent == 2 && SameBits(floatValue, 0.75f) && errno == 71);
+}
+
 template <typename Checks>
 static void AtX87Control(std::uint16_t control, Checks checks) {
     std::uint16_t saved = 0;
@@ -106,6 +153,7 @@ static void CheckExtendedScalingKeepsBitsAndFlags() {
 
 int main() {
     CheckExtendedScalingKeepsBitsAndFlags();
+    CheckScalingGuestPointers();
     CheckInt(_Dint_nid_postfix, D(0x4006000000000000ull), 0, -1, D(0x4000000000000000ull));
     CheckInt(_Dint_nid_postfix, D(0xc006000000000000ull), 1, -1, D(0xc004000000000000ull));
     CheckInt(_Dint_nid_postfix, D(0x4008000000000000ull), 0, 0, D(0x4008000000000000ull));

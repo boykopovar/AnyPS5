@@ -1173,63 +1173,493 @@ std::uint32_t EmitFPFrexpExp64(SpirvEmitterState& state, std::uint32_t arg0) {
 
 namespace {
 
-std::uint32_t DenormalOperand(SpirvEmitterState& state, const F64Class& cls) {
-    const auto field = ExponentField(state, cls.bits.high);
-    return Binary(state, spv::OpLogicalAnd, TypeBool(state), Binary(state, spv::OpIEqual, TypeBool(state), field, ConstantU32(state, 0u)),
-                  Unary(state, spv::OpLogicalNot, TypeBool(state), cls.zero));
+struct DatapathRow {
+    std::int64_t base = 0;
+    std::int32_t slope = 0;
+    std::int32_t curve = 0;
+    std::int32_t cubic = 0;
+    std::uint32_t cubicShift = 0;
+};
+
+struct DatapathUnit {
+    std::uint32_t segmentBits = 0;
+    std::uint32_t squareShift = 0;
+    std::uint32_t coarseLog = 0;
+    std::uint32_t narrowLog = 0;
+    std::uint32_t wideLog = 0;
+    std::uint32_t switchBits = 0;
+    std::uint32_t extensionBits = 0;
+    std::uint32_t cubicBits = 0;
+};
+
+constexpr DatapathUnit ReciprocalUnit{18u, 1u, 6u, 5u, 6u, 29u, 6u, 2u};
+constexpr DatapathUnit RootReciprocalUnit{18u, 1u, 7u, 5u, 6u, 29u, 6u, 2u};
+constexpr DatapathUnit RootUnit{19u, 2u, 6u, 6u, 7u, 30u, 5u, 1u};
+
+constexpr std::array<DatapathRow, 32> ReciprocalRows{{
+    {34359738337ll, -1073734656, 33516544, -1925, 10u},
+    {33318534369ll, -1009646592, 30562816, -1705, 10u},
+    {32338577121ll, -951129088, 27945984, -379, 8u},
+    {31414617825ll, -897555968, 25619968, -169, 7u},
+    {30541989601ll, -848384512, 23544832, -605, 9u},
+    {29716530401ll, -803145728, 21687808, -543, 9u},
+    {28934516449ll, -761431552, 20021248, -977, 10u},
+    {28192605921ll, -722884608, 18521088, -441, 9u},
+    {27487790817ll, -687192064, 17166848, -399, 9u},
+    {26817356513ll, -654079488, 15941632, -181, 8u},
+    {26178848481ll, -623303680, 14830592, -329, 9u},
+    {25570037985ll, -594650112, 13819904, -599, 10u},
+    {24988900577ll, -567927808, 12899328, -547, 10u},
+    {24433591521ll, -542967296, 12058624, -501, 10u},
+    {23902426849ll, -519616512, 11289600, -459, 10u},
+    {23393864417ll, -497740288, 10584576, -421, 10u},
+    {22906492129ll, -477217280, 9936896, -97, 8u},
+    {22439012577ll, -457937920, 9340928, -357, 10u},
+    {21990232289ll, -439803392, 8791552, -165, 9u},
+    {21559051489ll, -422725632, 8284672, -305, 10u},
+    {21144454369ll, -406623232, 7816192, -141, 9u},
+    {20745502433ll, -391424000, 7382016, -131, 9u},
+    {20361326305ll, -377060864, 6979584, -243, 10u},
+    {19991120609ll, -363474432, 6605824, -113, 9u},
+    {19634136289ll, -350608896, 6258176, -105, 9u},
+    {19289677537ll, -338414592, 5934592, -49, 8u},
+    {18957097185ll, -326845952, 5633024, -183, 10u},
+    {18635790049ll, -315860480, 5351424, -171, 10u},
+    {18325193953ll, -305419264, 5088256, -10, 6u},
+    {18024780513ll, -295487488, 4842496, -75, 9u},
+    {17734058721ll, -286032896, 4611584, -35, 8u},
+    {17452565729ll, -277024256, 4395520, -131, 10u},
+}};
+
+constexpr std::array<DatapathRow, 64> RootReciprocalRows{{
+    {68719476673ll, -1073737728, 25144320, -303, 8u},
+    {67670263233ll, -1025303552, 23283712, -545, 9u},
+    {66667685313ll, -980404224, 21610496, -491, 9u},
+    {65708387777ll, -938688512, 20100096, -445, 9u},
+    {64789343681ll, -899849216, 18734080, -403, 9u},
+    {63907814849ll, -863617024, 17494016, -367, 9u},
+    {63061317057ll, -829752320, 16366592, -335, 9u},
+    {62247588289ll, -798044160, 15337472, -153, 8u},
+    {61464568257ll, -768305152, 14397440, -35, 6u},
+    {60710373825ll, -740368384, 13536256, -257, 9u},
+    {59983276481ll, -714085376, 12744704, -237, 9u},
+    {59281694145ll, -689320960, 12016640, -109, 8u},
+    {58604166593ll, -665955328, 11345920, -201, 9u},
+    {57949351361ll, -643879936, 10726400, -93, 8u},
+    {57316005313ll, -622998528, 10152960, -173, 9u},
+    {56702982593ll, -603222016, 9621504, -20, 6u},
+    {56109218241ll, -584469504, 9127936, -149, 9u},
+    {55533723073ll, -566669312, 8670208, -139, 9u},
+    {54975581633ll, -549754880, 8243200, -129, 9u},
+    {54433936833ll, -533664768, 7844864, -121, 9u},
+    {53907993025ll, -518344704, 7473152, -113, 9u},
+    {53397004737ll, -503744512, 7126016, -105, 9u},
+    {52900277697ll, -489816064, 6800384, -99, 9u},
+    {52417159617ll, -476518400, 6495232, -93, 9u},
+    {51947041217ll, -463811584, 6209536, -87, 9u},
+    {51489349057ll, -451659776, 5941248, -41, 8u},
+    {51043545537ll, -440030208, 5688320, -77, 9u},
+    {50609124801ll, -428890112, 5449728, -73, 9u},
+    {50185609665ll, -418212864, 5225472, -17, 7u},
+    {49772552641ll, -407970816, 5014528, -65, 9u},
+    {49369529793ll, -398140416, 4814848, -61, 9u},
+    {48976140737ll, -388699136, 4625408, -29, 8u},
+    {48592007105ll, -759246848, 17779712, -107, 7u},
+    {47850101185ll, -724999168, 16463872, -385, 9u},
+    {47141171649ll, -693250048, 15280128, -347, 9u},
+    {46462846401ll, -663752704, 14213120, -157, 8u},
+    {45812984257ll, -636289024, 13246464, -285, 9u},
+    {45189649857ll, -610668544, 12369920, -259, 9u},
+    {44591084993ll, -586723328, 11572224, -59, 7u},
+    {44015691201ll, -564301824, 10845184, -27, 6u},
+    {43462013377ll, -543273984, 10180608, -99, 8u},
+    {42928716225ll, -523520000, 9571328, -91, 8u},
+    {42414582209ll, -504934400, 9012224, -167, 9u},
+    {41918488001ll, -487422976, 8497152, -77, 8u},
+    {41439403457ll, -470900736, 8023040, -71, 8u},
+    {40976379329ll, -455291904, 7584768, -33, 7u},
+    {40528536001ll, -440526848, 7179264, -61, 8u},
+    {40095063489ll, -426542080, 6803456, -113, 9u},
+    {39675208129ll, -413282304, 6454272, -105, 9u},
+    {39268272577ll, -400695296, 6130688, -49, 8u},
+    {38873606593ll, -388734976, 5828608, -91, 9u},
+    {38490606017ll, -377358336, 5547008, -85, 9u},
+    {38118707649ll, -366525440, 5283840, -10, 6u},
+    {37757384129ll, -356200448, 5038080, -37, 8u},
+    {37406144961ll, -346352640, 4808704, -35, 8u},
+    {37064529345ll, -336949248, 4592640, -65, 9u},
+    {36732105153ll, -327964672, 4390912, -61, 9u},
+    {36408467905ll, -319372288, 4200448, -29, 8u},
+    {36093237697ll, -311147520, 4022272, -27, 8u},
+    {35786055105ll, -303270912, 3853312, -51, 9u},
+    {35486585281ll, -295720960, 3695616, -6, 6u},
+    {35194509761ll, -288479232, 3545088, -45, 9u},
+    {34909529537ll, -281528320, 3404800, -43, 9u},
+    {34631360961ll, -274851840, 3270656, -41, 9u},
+}};
+
+constexpr std::array<DatapathRow, 32> RootRows{{
+    {34359738848ll, 1073737216, -16753664, 237, 9u},
+    {35417207264ll, 1041678848, -15299584, 409, 10u},
+    {36444005856ll, 1012330496, -14044672, 89, 8u},
+    {37442656736ll, 985330688, -12952064, 39, 7u},
+    {38415355360ll, 960381440, -11993600, 275, 10u},
+    {39364025824ll, 937236992, -11148288, 61, 8u},
+    {40290364896ll, 915688448, -10397696, 109, 9u},
+    {41195878880ll, 895561216, -9727488, 195, 10u},
+    {42081913312ll, 876705280, -9126400, 11, 6u},
+    {42949673440ll, 858992128, -8584704, 159, 10u},
+    {43800243680ll, 842311168, -8094720, 145, 10u},
+    {44634609120ll, 826566144, -7649280, 33, 8u},
+    {45453661664ll, 811671552, -7243264, 15, 7u},
+    {46258213344ll, 797554688, -6872064, 55, 9u},
+    {47049009632ll, 784149504, -6531584, 51, 9u},
+    {47826730976ll, 771398144, -6218240, 47, 9u},
+    {48592007648ll, 1518494208, -23693312, 335, 9u},
+    {50087495136ll, 1473156608, -21637120, 289, 9u},
+    {51539608032ll, 1431651328, -19862016, 503, 10u},
+    {52951912928ll, 1393467904, -18316800, 441, 10u},
+    {54327516640ll, 1358184960, -16962048, 389, 10u},
+    {55669138912ll, 1325453312, -15766016, 173, 9u},
+    {56979180000ll, 1294979072, -14704640, 77, 8u},
+    {58259770848ll, 1266514944, -13756928, 277, 10u},
+    {59512813024ll, 1239848448, -12906496, 249, 10u},
+    {60740010464ll, 1214798848, -12140544, 225, 10u},
+    {61942899168ll, 1191208448, -11447296, 205, 10u},
+    {63122869728ll, 1168941056, -10818048, 93, 9u},
+    {64281184736ll, 1147877376, -10244096, 171, 10u},
+    {65418993120ll, 1127912448, -9718784, 39, 8u},
+    {66537347552ll, 1108954624, -9237504, 9, 6u},
+    {67637212128ll, 1090921984, -8794112, 133, 10u},
+}};
+
+class Datapath {
+public:
+    explicit Datapath(SpirvEmitterState& state) : state(state), u32(TypeU32(state)), boolean(TypeBool(state)) {}
+
+    std::uint32_t Constant(std::uint32_t value) { return ConstantU32(state, value); }
+    std::uint32_t Op(std::uint32_t opcode, std::uint32_t lhs, std::uint32_t rhs) { return Binary(state, opcode, u32, lhs, rhs); }
+    std::uint32_t Test(std::uint32_t opcode, std::uint32_t lhs, std::uint32_t rhs) { return Binary(state, opcode, boolean, lhs, rhs); }
+    std::uint32_t Pick(std::uint32_t condition, std::uint32_t whenTrue, std::uint32_t whenFalse) { return Select(state, u32, condition, whenTrue, whenFalse); }
+    std::uint32_t And(std::uint32_t lhs, std::uint32_t rhs) { return Binary(state, spv::OpLogicalAnd, boolean, lhs, rhs); }
+    std::uint32_t Or(std::uint32_t lhs, std::uint32_t rhs) { return Binary(state, spv::OpLogicalOr, boolean, lhs, rhs); }
+    std::uint32_t Not(std::uint32_t value) { return Unary(state, spv::OpLogicalNot, boolean, value); }
+    std::uint32_t Msb(std::uint32_t value) { return Glsl(state, u32, GLSLstd450FindUMsb, value); }
+
+    template<std::size_t Rows>
+    std::uint32_t DefineRows(const std::array<DatapathRow, Rows>& rows) {
+        std::array<std::uint32_t, Rows * 6u> words{};
+        for (std::size_t row = 0; row < Rows; ++row) {
+            const auto base = static_cast<std::uint64_t>(rows[row].base);
+            const std::array<std::uint32_t, 6> values{static_cast<std::uint32_t>(base), static_cast<std::uint32_t>(base >> 32u), static_cast<std::uint32_t>(rows[row].slope),
+                                                      static_cast<std::uint32_t>(rows[row].curve), static_cast<std::uint32_t>(rows[row].cubic), rows[row].cubicShift};
+            for (std::size_t column = 0; column < values.size(); ++column) words[row * 6u + column] = Constant(values[column]);
+        }
+        const auto arrayType = state.module.Type(spv::OpTypeArray, u32, Constant(static_cast<std::uint32_t>(words.size())));
+        return state.module.DefineInitializedGlobalVariable(TypePointer(state, spv::StorageClassPrivate, arrayType), spv::StorageClassPrivate,
+                                                            state.module.Constant(spv::OpConstantComposite, arrayType, std::span<const std::uint32_t>(words)));
+    }
+
+    template<std::size_t Rows>
+    std::array<std::uint32_t, 6> Row(std::uint32_t slot, const std::array<DatapathRow, Rows>& rows, std::uint32_t index) {
+        auto& table = state.datapathTables[slot];
+        if (table == 0u) table = DefineRows(rows);
+        std::array<std::uint32_t, 6> result{};
+        const auto first = Op(spv::OpIMul, index, Constant(6u));
+        for (std::uint32_t column = 0; column < result.size(); ++column) {
+            const auto pointer = state.module.AllocateId();
+            state.module.AddFunction(spv::OpAccessChain, TypePointer(state, spv::StorageClassPrivate, u32), pointer, table, Op(spv::OpIAdd, first, Constant(column)));
+            result[column] = state.module.AllocateId();
+            state.module.AddFunction(spv::OpLoad, u32, result[column], pointer);
+        }
+        return result;
+    }
+
+    F64Bits Multiply(std::uint32_t opcode, std::uint32_t lhs, std::uint32_t rhs) {
+        const auto product = state.module.AllocateId();
+        state.module.AddFunction(opcode, TypeU32Pair(state), product, lhs, rhs);
+        F64Bits result{state.module.AllocateId(), state.module.AllocateId()};
+        state.module.AddFunction(spv::OpCompositeExtract, u32, result.low, product, 0u);
+        state.module.AddFunction(spv::OpCompositeExtract, u32, result.high, product, 1u);
+        return result;
+    }
+
+    F64Bits Add(F64Bits lhs, F64Bits rhs) {
+        const auto sum = state.module.AllocateId();
+        state.module.AddFunction(spv::OpIAddCarry, TypeU32Pair(state), sum, lhs.low, rhs.low);
+        const auto low = state.module.AllocateId();
+        state.module.AddFunction(spv::OpCompositeExtract, u32, low, sum, 0u);
+        const auto carry = state.module.AllocateId();
+        state.module.AddFunction(spv::OpCompositeExtract, u32, carry, sum, 1u);
+        return {low, Op(spv::OpIAdd, Op(spv::OpIAdd, lhs.high, rhs.high), carry)};
+    }
+
+    F64Bits Widen(std::uint32_t value) { return {value, Op(spv::OpShiftRightArithmetic, value, Constant(31u))}; }
+
+    std::uint32_t Magnitude(F64Bits value) {
+        const auto negative = Test(spv::OpSLessThan, value.high, Constant(0u));
+        const auto negated = Op(spv::OpIAdd, Unary(state, spv::OpNot, u32, value.high), Pick(Test(spv::OpIEqual, value.low, Constant(0u)), Constant(1u), Constant(0u)));
+        return Pick(negative, negated, value.high);
+    }
+
+    std::uint32_t RoundUp(std::uint32_t floor, std::uint32_t half, std::uint32_t sticky) {
+        const auto odd = Test(spv::OpINotEqual, Op(spv::OpBitwiseAnd, floor, Constant(1u)), Constant(0u));
+        return Pick(And(half, Or(sticky, odd)), Constant(1u), Constant(0u));
+    }
+
+    std::uint32_t RoundShift(F64Bits value, std::uint32_t shift) {
+        const auto floor = Op(spv::OpBitwiseOr, Op(spv::OpShiftLeftLogical, value.high, Op(spv::OpISub, Constant(32u), shift)), Op(spv::OpShiftRightLogical, value.low, shift));
+        const auto below = Op(spv::OpISub, shift, Constant(1u));
+        const auto half = Test(spv::OpINotEqual, Op(spv::OpBitwiseAnd, Op(spv::OpShiftRightLogical, value.low, below), Constant(1u)), Constant(0u));
+        const auto sticky = Test(spv::OpINotEqual, Op(spv::OpBitwiseAnd, value.low, Op(spv::OpISub, Op(spv::OpShiftLeftLogical, Constant(1u), below), Constant(1u))), Constant(0u));
+        return Op(spv::OpIAdd, floor, RoundUp(floor, half, sticky));
+    }
+
+    std::uint32_t RoundShift(std::uint32_t value, std::uint32_t shift) {
+        const auto floor = Op(spv::OpShiftRightArithmetic, value, shift);
+        const auto below = Op(spv::OpISub, shift, Constant(1u));
+        const auto half = Test(spv::OpINotEqual, Op(spv::OpBitwiseAnd, Op(spv::OpShiftRightLogical, value, below), Constant(1u)), Constant(0u));
+        const auto sticky = Test(spv::OpINotEqual, Op(spv::OpBitwiseAnd, value, Op(spv::OpISub, Op(spv::OpShiftLeftLogical, Constant(1u), below), Constant(1u))), Constant(0u));
+        return Op(spv::OpIAdd, floor, RoundUp(floor, half, sticky));
+    }
+
+    F64Bits ShiftLeft(F64Bits value, std::uint32_t shift) {
+        const auto wide = Test(spv::OpUGreaterThanEqual, shift, Constant(32u));
+        const auto narrow = Glsl(state, u32, GLSLstd450UMin, shift, Constant(31u));
+        const auto carried = Pick(Test(spv::OpIEqual, narrow, Constant(0u)), Constant(0u), Op(spv::OpShiftRightLogical, value.low, Op(spv::OpISub, Constant(32u), narrow)));
+        const auto high = Op(spv::OpBitwiseOr, Op(spv::OpShiftLeftLogical, value.high, narrow), carried);
+        const auto wideHigh = Op(spv::OpShiftLeftLogical, value.low, Op(spv::OpISub, Glsl(state, u32, GLSLstd450UMax, shift, Constant(32u)), Constant(32u)));
+        return {Pick(wide, Constant(0u), Op(spv::OpShiftLeftLogical, value.low, narrow)), Pick(wide, wideHigh, high)};
+    }
+
+    F64Bits ShiftRight(F64Bits value, std::uint32_t shift) {
+        const auto wide = Test(spv::OpUGreaterThanEqual, shift, Constant(32u));
+        const auto narrow = Glsl(state, u32, GLSLstd450UMin, shift, Constant(31u));
+        const auto carried = Pick(Test(spv::OpIEqual, narrow, Constant(0u)), Constant(0u), Op(spv::OpShiftLeftLogical, value.high, Op(spv::OpISub, Constant(32u), narrow)));
+        const auto low = Op(spv::OpBitwiseOr, Op(spv::OpShiftRightLogical, value.low, narrow), carried);
+        const auto wideLow = Op(spv::OpShiftRightLogical, value.high, Op(spv::OpISub, Glsl(state, u32, GLSLstd450UMax, shift, Constant(32u)), Constant(32u)));
+        return {Pick(wide, wideLow, low), Pick(wide, Constant(0u), Op(spv::OpShiftRightLogical, value.high, narrow))};
+    }
+
+    F64Bits Internal(const std::array<std::uint32_t, 6>& row, const DatapathUnit& unit, std::uint32_t step, std::uint32_t extension, std::uint32_t linearExtension) {
+        const auto extended = Op(spv::OpBitwiseOr, Op(spv::OpShiftLeftLogical, step, Constant(unit.extensionBits)), extension);
+        const auto linear = Multiply(spv::OpSMulExtended, row[2], Op(spv::OpBitwiseOr, Op(spv::OpShiftLeftLogical, step, Constant(unit.extensionBits)), linearExtension));
+        const auto narrow = Test(spv::OpULessThan, Magnitude(linear), Constant(1u << (unit.switchBits + unit.segmentBits + unit.extensionBits - 32u)));
+        const auto quantum = Pick(narrow, Constant(unit.narrowLog), Constant(unit.wideLog));
+        const auto steps = RoundShift(linear, Op(spv::OpIAdd, quantum, Constant(unit.segmentBits + unit.extensionBits)));
+        const auto sum = Add({row[0], row[1]}, Widen(Op(spv::OpShiftLeftLogical, steps, quantum)));
+        const auto mask = (1u << unit.coarseLog) - 1u;
+        const auto half = Test(spv::OpINotEqual, Op(spv::OpBitwiseAnd, sum.low, Constant(1u << (unit.coarseLog - 1u))), Constant(0u));
+        const auto sticky = Test(spv::OpINotEqual, Op(spv::OpBitwiseAnd, sum.low, Constant(mask >> 1u)), Constant(0u));
+        const auto coarseFloor = Op(spv::OpShiftRightLogical, sum.low, Constant(unit.coarseLog));
+        const auto coarse = Add({Op(spv::OpBitwiseAnd, sum.low, Constant(~mask)), sum.high}, {Op(spv::OpShiftLeftLogical, RoundUp(coarseFloor, half, sticky), Constant(unit.coarseLog)), Constant(0u)});
+        const auto root = Op(spv::OpShiftRightLogical, step, Constant(unit.squareShift));
+        const auto squared = Multiply(spv::OpUMulExtended, root, root);
+        const auto square = Op(spv::OpBitwiseOr, Op(spv::OpShiftLeftLogical, squared.high, Constant(22u)), Op(spv::OpShiftRightLogical, squared.low, Constant(10u)));
+        const auto cubicStep = Op(spv::OpShiftRightLogical, extended, Constant(unit.extensionBits - unit.cubicBits));
+        const auto cubic = RoundShift(Op(spv::OpIMul, row[4], Op(spv::OpIAdd, cubicStep, Constant(1u))), Op(spv::OpIAdd, row[5], Constant(unit.cubicBits)));
+        const auto weight = Op(spv::OpIAdd, row[3], Op(spv::OpShiftLeftLogical, cubic, Constant(1u)));
+        const auto product = Multiply(spv::OpSMulExtended, weight, square);
+        const auto magnitude = Magnitude(product);
+        const auto shift = Pick(Test(spv::OpUGreaterThanEqual, magnitude, Constant(1u << 16u)), Op(spv::OpIAdd, Msb(magnitude), Constant(9u)), Constant(24u));
+        const auto fine = Op(spv::OpShiftLeftLogical, RoundShift(product, shift), Op(spv::OpISub, shift, Constant(24u)));
+        return Add(coarse, Widen(fine));
+    }
+
+    F64Bits Make(std::uint32_t sign, F64Bits value, std::uint32_t power) {
+        const auto lead = Pick(Test(spv::OpINotEqual, value.high, Constant(0u)), Op(spv::OpIAdd, Msb(value.high), Constant(32u)), Msb(value.low));
+        const auto exponent = Op(spv::OpIAdd, lead, power);
+        const auto mantissa = ShiftLeft(value, Op(spv::OpISub, Constant(52u), lead));
+        const auto biased = Op(spv::OpShiftLeftLogical, Op(spv::OpIAdd, exponent, Constant(1023u)), Constant(20u));
+        const F64Bits normal{mantissa.low, Op(spv::OpBitwiseOr, sign, Op(spv::OpBitwiseOr, biased, Op(spv::OpBitwiseAnd, mantissa.high, Constant(0x000fffffu))))};
+        const auto denormalShift = Op(spv::OpISub, Constant(static_cast<std::uint32_t>(-1074)), power);
+        const auto rightShift = Test(spv::OpSGreaterThan, denormalShift, Constant(0u));
+        const auto shifted = SelectBits(state, rightShift, ShiftRight(value, Glsl(state, u32, GLSLstd450UMin, denormalShift, Constant(63u))), ShiftLeft(value, Glsl(state, u32, GLSLstd450UMin, Unary(state, spv::OpSNegate, u32, denormalShift), Constant(63u))));
+        const auto vanished = Test(spv::OpSGreaterThanEqual, denormalShift, Constant(64u));
+        const F64Bits denormal{Pick(vanished, Constant(0u), shifted.low), Op(spv::OpBitwiseOr, sign, Pick(vanished, Constant(0u), shifted.high))};
+        auto result = SelectBits(state, Test(spv::OpSLessThan, exponent, Constant(static_cast<std::uint32_t>(-1022))), denormal, normal);
+        return SelectBits(state, Test(spv::OpSGreaterThan, exponent, Constant(1023u)), {Constant(0u), Op(spv::OpBitwiseOr, sign, Constant(0x7ff00000u))}, result);
+    }
+
+    F64Bits Nudge(F64Bits value, std::uint32_t up, std::uint32_t down) {
+        const auto magnitudeHigh = Op(spv::OpBitwiseAnd, value.high, Constant(0x7fffffffu));
+        const auto zero = Test(spv::OpIEqual, Op(spv::OpBitwiseOr, magnitudeHigh, value.low), Constant(0u));
+        const auto infinite = And(Test(spv::OpIEqual, magnitudeHigh, Constant(0x7ff00000u)), Test(spv::OpIEqual, value.low, Constant(0u)));
+        const auto fixed = Or(zero, infinite);
+        const auto increment = Pick(And(up, Not(fixed)), Constant(1u), Constant(0u));
+        const auto decrement = Pick(And(down, Not(fixed)), Constant(0xffffffffu), Constant(0u));
+        return Add(Add(value, {increment, Constant(0u)}), {decrement, decrement});
+    }
+
+    SpirvEmitterState& state;
+    std::uint32_t u32 = 0;
+    std::uint32_t boolean = 0;
+};
+
+struct DatapathInput {
+    F64Class cls;
+    std::uint32_t sign = 0;
+    std::uint32_t high = 0;
+    std::uint32_t low = 0;
+    std::uint32_t exponent = 0;
+    std::uint32_t zeroFraction = 0;
+    std::uint32_t lowOnly = 0;
+    std::uint32_t top = 0;
+};
+
+DatapathInput ReadDatapathInput(Datapath& path, std::uint32_t arg0) {
+    DatapathInput input;
+    input.cls = Classify(path.state, arg0);
+    const auto frexp = FrexpFields(path.state, input.cls);
+    input.sign = path.Op(spv::OpBitwiseAnd, input.cls.bits.high, path.Constant(0x80000000u));
+    input.high = path.Op(spv::OpBitwiseAnd, frexp.mantissa.high, path.Constant(0x000fffffu));
+    input.low = frexp.mantissa.low;
+    input.exponent = path.Op(spv::OpISub, frexp.exponent, path.Constant(1u));
+    input.zeroFraction = path.Test(spv::OpIEqual, path.Op(spv::OpBitwiseOr, input.high, input.low), path.Constant(0u));
+    const auto topZero = path.And(path.Test(spv::OpIEqual, input.high, path.Constant(0u)), path.Test(spv::OpULessThan, input.low, path.Constant(1u << 23u)));
+    input.lowOnly = path.And(topZero, path.Not(input.zeroFraction));
+    input.top = path.Op(spv::OpBitwiseOr, path.Op(spv::OpShiftLeftLogical, input.high, path.Constant(3u)), path.Op(spv::OpShiftRightLogical, input.low, path.Constant(29u)));
+    return input;
 }
 
-F64Bits DenormalTimes2Pow128(SpirvEmitterState& state, const F64Class& cls) {
-    const auto frexp = FrexpFields(state, cls);
-    return WithExponent(state, frexp.mantissa, Binary(state, spv::OpIAdd, TypeU32(state), frexp.exponent, ConstantU32(state, 1150u)));
+std::uint32_t Parity(Datapath& path, std::uint32_t exponent) {
+    return path.Op(spv::OpBitwiseAnd, exponent, path.Constant(1u));
+}
+
+std::uint32_t HalfExponent(Datapath& path, std::uint32_t exponent) {
+    return path.Op(spv::OpShiftRightArithmetic, path.Op(spv::OpISub, exponent, Parity(path, exponent)), path.Constant(1u));
+}
+
+std::uint32_t Negate(Datapath& path, std::uint32_t value) {
+    return Unary(path.state, spv::OpSNegate, path.u32, value);
 }
 
 }
 
 std::uint32_t EmitFPRcp64(SpirvEmitterState& state, std::uint32_t arg0) {
-    const auto cls = Classify(state, arg0);
-    const auto sign = Binary(state, spv::OpBitwiseAnd, TypeU32(state), cls.bits.high, ConstantU32(state, 0x80000000u));
-    const auto field = ExponentField(state, cls.bits.high);
-    const auto denormal = DenormalOperand(state, cls);
-    const auto huge = Binary(state, spv::OpLogicalAnd, TypeBool(state), Binary(state, spv::OpUGreaterThanEqual, TypeBool(state), field, ConstantU32(state, 0x7fdu)),
-                             Binary(state, spv::OpULessThan, TypeBool(state), field, ConstantU32(state, 0x7ffu)));
-    const auto scaledDown = WithExponent(state, cls.bits, Binary(state, spv::OpISub, TypeU32(state), field, ConstantU32(state, 128u)));
-    const auto operand = SelectBits(state, denormal, DenormalTimes2Pow128(state, cls), SelectBits(state, huge, scaledDown, cls.bits));
-    const auto reciprocal = Exact(state, spv::OpFDiv, ConstantF64(state, 0x3ff0000000000000ull), ToF64(state, Join(state, operand)));
-    const auto factor = Select(state, TypeF64(state), denormal, ConstantF64(state, 0x47f0000000000000ull), ConstantF64(state, 0x37f0000000000000ull));
-    const auto rescaled = Select(state, TypeF64(state), Binary(state, spv::OpLogicalOr, TypeBool(state), denormal, huge), Exact(state, spv::OpFMul, reciprocal, factor), reciprocal);
-    const auto quotient = Split(state, FromF64(state, rescaled));
-    auto result = SelectBits(state, cls.zero, {ConstantU32(state, 0u), Binary(state, spv::OpBitwiseOr, TypeU32(state), sign, ConstantU32(state, 0x7ff00000u))}, quotient);
-    result = SelectBits(state, cls.infinite, {ConstantU32(state, 0u), sign}, result);
-    return Join(state, SelectBits(state, cls.nan, Quiet(state, cls.bits), result));
+    Datapath path(state);
+    const auto in = ReadDatapathInput(path, arg0);
+    const auto allOnes = path.And(path.Test(spv::OpIEqual, in.high, path.Constant(0x000fffffu)), path.Test(spv::OpIEqual, in.low, path.Constant(0xffffffffu)));
+    const auto extension = path.Op(spv::OpBitwiseAnd, path.Op(spv::OpShiftRightLogical, in.low, path.Constant(23u)), path.Constant(63u));
+    const auto row = path.Row(0u, ReciprocalRows, path.Op(spv::OpShiftRightLogical, in.top, path.Constant(18u)));
+    const auto internal = path.Internal(row, ReciprocalUnit, path.Op(spv::OpBitwiseAnd, in.top, path.Constant(0x3ffffu)), extension, extension);
+    const auto nudged = path.Or(in.lowOnly, allOnes);
+    auto value = SelectBits(state, in.zeroFraction, {path.Constant(0u), path.Constant(8u)}, internal);
+    value = SelectBits(state, nudged, {path.Constant(1u), path.Constant(0u)}, value);
+    const auto negated = Negate(path, in.exponent);
+    auto power = path.Op(spv::OpISub, path.Constant(static_cast<std::uint32_t>(-35)), in.exponent);
+    power = path.Pick(in.lowOnly, negated, path.Pick(allOnes, path.Op(spv::OpISub, negated, path.Constant(1u)), power));
+    auto result = path.Nudge(path.Make(in.sign, value, power), allOnes, in.lowOnly);
+    result = SelectBits(state, in.cls.zero, {path.Constant(0u), path.Op(spv::OpBitwiseOr, in.sign, path.Constant(0x7ff00000u))}, result);
+    result = SelectBits(state, in.cls.infinite, {path.Constant(0u), in.sign}, result);
+    return Join(state, SelectBits(state, in.cls.nan, Quiet(state, in.cls.bits), result));
 }
 
 std::uint32_t EmitFPRsq64(SpirvEmitterState& state, std::uint32_t arg0) {
-    const auto cls = Classify(state, arg0);
-    const auto sign = Binary(state, spv::OpBitwiseAnd, TypeU32(state), cls.bits.high, ConstantU32(state, 0x80000000u));
-    const auto denormal = DenormalOperand(state, cls);
-    const auto operand = ToF64(state, Join(state, SelectBits(state, denormal, DenormalTimes2Pow128(state, cls), cls.bits)));
-    const auto root = Glsl(state, TypeF64(state), GLSLstd450Sqrt, operand);
-    const auto reciprocal = Exact(state, spv::OpFDiv, ConstantF64(state, 0x3ff0000000000000ull), root);
-    const auto rescaled = Select(state, TypeF64(state), denormal, Exact(state, spv::OpFMul, reciprocal, ConstantF64(state, 0x43f0000000000000ull)), reciprocal);
-    auto result = Split(state, FromF64(state, rescaled));
-    result = SelectBits(state, cls.negative, {ConstantU32(state, 0u), ConstantU32(state, 0xfff80000u)}, result);
-    result = SelectBits(state, cls.zero, {ConstantU32(state, 0u), Binary(state, spv::OpBitwiseOr, TypeU32(state), sign, ConstantU32(state, 0x7ff00000u))}, result);
-    result = SelectBits(state, cls.infinite, SelectBits(state, cls.negative, result, {ConstantU32(state, 0u), ConstantU32(state, 0u)}), result);
-    return Join(state, SelectBits(state, cls.nan, Quiet(state, cls.bits), result));
+    Datapath path(state);
+    const auto in = ReadDatapathInput(path, arg0);
+    const auto parity = Parity(path, in.exponent);
+    const auto even = path.Test(spv::OpIEqual, parity, path.Constant(0u));
+    const auto half = HalfExponent(path, in.exponent);
+    const auto segment = path.Op(spv::OpShiftRightLogical, in.top, path.Constant(18u));
+    const auto extension = path.Op(spv::OpBitwiseAnd, path.Op(spv::OpShiftRightLogical, in.low, path.Constant(23u)), path.Constant(63u));
+    const auto linearExtension = path.Pick(path.Test(spv::OpIEqual, segment, path.Constant(31u)), path.Op(spv::OpBitwiseAnd, extension, path.Constant(15u)), extension);
+    const auto row = path.Row(1u, RootReciprocalRows, path.Op(spv::OpIAdd, path.Op(spv::OpShiftLeftLogical, parity, path.Constant(5u)), segment));
+    const auto internal = path.Internal(row, RootReciprocalUnit, path.Op(spv::OpBitwiseAnd, in.top, path.Constant(0x3ffffu)), extension, linearExtension);
+    const auto nudged = path.And(even, in.lowOnly);
+    auto value = SelectBits(state, path.And(even, in.zeroFraction), {path.Constant(0u), path.Constant(16u)}, internal);
+    value = SelectBits(state, nudged, {path.Constant(1u), path.Constant(0u)}, value);
+    const auto power = path.Pick(nudged, Negate(path, half), path.Op(spv::OpISub, path.Constant(static_cast<std::uint32_t>(-36)), half));
+    auto result = path.Nudge(path.Make(path.Constant(0u), value, power), ConstantBool(state, false), nudged);
+    result = SelectBits(state, in.cls.negative, {path.Constant(0u), path.Constant(0xfff80000u)}, result);
+    result = SelectBits(state, in.cls.zero, {path.Constant(0u), path.Op(spv::OpBitwiseOr, in.sign, path.Constant(0x7ff00000u))}, result);
+    result = SelectBits(state, in.cls.infinite, SelectBits(state, in.cls.negative, result, {path.Constant(0u), path.Constant(0u)}), result);
+    return Join(state, SelectBits(state, in.cls.nan, Quiet(state, in.cls.bits), result));
 }
 
 std::uint32_t EmitFPSqrt64(SpirvEmitterState& state, std::uint32_t arg0) {
-    const auto cls = Classify(state, arg0);
-    const auto denormal = DenormalOperand(state, cls);
-    const auto operand = ToF64(state, Join(state, SelectBits(state, denormal, DenormalTimes2Pow128(state, cls), cls.bits)));
-    const auto root = Glsl(state, TypeF64(state), GLSLstd450Sqrt, operand);
-    const auto rescaled = Select(state, TypeF64(state), denormal, Exact(state, spv::OpFMul, root, ConstantF64(state, 0x3bf0000000000000ull)), root);
-    auto result = Split(state, FromF64(state, rescaled));
-    result = SelectBits(state, cls.negative, {ConstantU32(state, 0u), ConstantU32(state, 0xfff80000u)}, result);
-    const auto passthrough = Binary(state, spv::OpLogicalOr, TypeBool(state), cls.zero, Binary(state, spv::OpLogicalAnd, TypeBool(state), cls.infinite, Unary(state, spv::OpLogicalNot, TypeBool(state), cls.negative)));
-    result = SelectBits(state, passthrough, cls.bits, result);
-    return Join(state, SelectBits(state, cls.nan, Quiet(state, cls.bits), result));
+    Datapath path(state);
+    const auto in = ReadDatapathInput(path, arg0);
+    const auto parity = Parity(path, in.exponent);
+    const auto extension = path.Op(spv::OpBitwiseAnd, path.Op(spv::OpShiftRightLogical, in.low, path.Constant(24u)), path.Constant(31u));
+    const auto row = path.Row(2u, RootRows, path.Op(spv::OpIAdd, path.Op(spv::OpShiftLeftLogical, parity, path.Constant(4u)), path.Op(spv::OpShiftRightLogical, in.top, path.Constant(19u))));
+    const auto internal = path.Internal(row, RootUnit, path.Op(spv::OpBitwiseAnd, in.top, path.Constant(0x7ffffu)), extension, extension);
+    auto result = path.Make(path.Constant(0u), internal, path.Op(spv::OpIAdd, path.Constant(static_cast<std::uint32_t>(-35)), HalfExponent(path, in.exponent)));
+    result = SelectBits(state, in.cls.negative, {path.Constant(0u), path.Constant(0xfff80000u)}, result);
+    const auto passthrough = path.Or(in.cls.zero, path.And(in.cls.infinite, path.Not(in.cls.negative)));
+    result = SelectBits(state, passthrough, in.cls.bits, result);
+    return Join(state, SelectBits(state, in.cls.nan, Quiet(state, in.cls.bits), result));
+}
+
+namespace {
+
+enum class Datapath32 {
+    Reciprocal,
+    RootReciprocal,
+    Root,
+};
+
+std::uint32_t Hardware32(SpirvEmitterState& state, std::uint32_t value, std::uint32_t fallback, Datapath32 unit) {
+    Datapath path(state);
+    const auto bits = Unary(state, spv::OpBitcast, path.u32, value);
+    const auto field = path.Op(spv::OpBitwiseAnd, path.Op(spv::OpShiftRightLogical, bits, path.Constant(23u)), path.Constant(0xffu));
+    const auto exponent = path.Op(spv::OpISub, field, path.Constant(127u));
+    const auto mantissa = path.Op(spv::OpBitwiseAnd, bits, path.Constant(0x7fffffu));
+    const auto parity = Parity(path, exponent);
+    const auto half = HalfExponent(path, exponent);
+    const auto segmentBits = unit == Datapath32::Root ? RootUnit.segmentBits : ReciprocalUnit.segmentBits;
+    const auto segment = path.Op(spv::OpShiftRightLogical, mantissa, path.Constant(segmentBits));
+    const auto step = path.Op(spv::OpBitwiseAnd, mantissa, path.Constant((1u << segmentBits) - 1u));
+    const auto zero = path.Constant(0u);
+    const auto noFraction = path.Test(spv::OpIEqual, mantissa, zero);
+    F64Bits internal{};
+    std::uint32_t exact = 0;
+    std::uint32_t power = 0;
+    std::uint32_t roundBits = 12u;
+    std::uint32_t sign = zero;
+    if (unit == Datapath32::Reciprocal) {
+        const auto row = path.Row(0u, ReciprocalRows, segment);
+        internal = SelectBits(state, noFraction, {zero, path.Constant(8u)}, path.Internal(row, ReciprocalUnit, step, zero, zero));
+        exact = path.Test(spv::OpIEqual, segment, zero);
+        power = path.Op(spv::OpISub, Negate(path, exponent), path.Constant(1u));
+        roundBits = 11u;
+        sign = path.Op(spv::OpBitwiseAnd, bits, path.Constant(0x80000000u));
+    } else if (unit == Datapath32::RootReciprocal) {
+        const auto row = path.Row(1u, RootReciprocalRows, path.Op(spv::OpIAdd, path.Op(spv::OpShiftLeftLogical, parity, path.Constant(5u)), segment));
+        const auto even = path.Test(spv::OpIEqual, parity, zero);
+        internal = SelectBits(state, path.And(even, noFraction), {zero, path.Constant(16u)}, path.Internal(row, RootReciprocalUnit, step, zero, zero));
+        exact = path.Test(spv::OpIEqual, segment, zero);
+        power = path.Op(spv::OpISub, Negate(path, half), path.Constant(1u));
+    } else {
+        const auto row = path.Row(2u, RootRows, path.Op(spv::OpIAdd, path.Op(spv::OpShiftLeftLogical, parity, path.Constant(4u)), segment));
+        internal = path.Internal(row, RootUnit, step, zero, zero);
+        exact = path.Test(spv::OpIEqual, segment, path.Constant(15u));
+        power = half;
+    }
+    const auto offset = path.Pick(exact, zero, path.Constant(static_cast<std::uint32_t>(unit == Datapath32::Reciprocal ? -256 : -512)));
+    const auto sum = path.Add(internal, path.Widen(offset));
+    const auto rounded = path.RoundShift(sum, path.Constant(roundBits));
+    const auto carry = path.Op(spv::OpShiftRightLogical, rounded, path.Constant(24u));
+    const auto significand = path.Op(spv::OpShiftRightLogical, rounded, carry);
+    const auto biased = path.Op(spv::OpIAdd, path.Op(spv::OpIAdd, power, carry), path.Constant(127u));
+    const auto result = path.Op(spv::OpBitwiseOr, sign, path.Op(spv::OpBitwiseOr, path.Op(spv::OpShiftLeftLogical, biased, path.Constant(23u)), path.Op(spv::OpBitwiseAnd, significand, path.Constant(0x7fffffu))));
+    const auto normalInput = path.And(path.Test(spv::OpINotEqual, field, zero), path.Test(spv::OpINotEqual, field, path.Constant(0xffu)));
+    const auto normal = path.And(normalInput, path.Test(spv::OpSGreaterThan, biased, zero));
+    return Select(state, TypeF32(state), normal, Unary(state, spv::OpBitcast, TypeF32(state), result), fallback);
+}
+
+}
+
+std::uint32_t HardwareReciprocal32(SpirvEmitterState& state, std::uint32_t value, std::uint32_t fallback) {
+    return Hardware32(state, value, fallback, Datapath32::Reciprocal);
+}
+
+std::uint32_t HardwareRootReciprocal32(SpirvEmitterState& state, std::uint32_t value, std::uint32_t fallback) {
+    return Hardware32(state, value, fallback, Datapath32::RootReciprocal);
+}
+
+std::uint32_t HardwareRoot32(SpirvEmitterState& state, std::uint32_t value, std::uint32_t fallback) {
+    return Hardware32(state, value, fallback, Datapath32::Root);
 }
 
 std::uint32_t EmitFPTrigPreop64(SpirvEmitterState& state, std::uint32_t arg0, std::uint32_t arg1) {
