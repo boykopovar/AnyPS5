@@ -1639,6 +1639,24 @@ public:
         return !GuestMemory::UnchangedSinceAll(sampling.initial);
     }
 
+    bool GuestRewroteDrawnDepth() {
+        if (target.samples == 1u || !samplingActive || !sampling.refusal.empty() || !sampleable || hostFormat != target.format || !hostWritten->load(std::memory_order_acquire)) return false;
+        if (publicationInProgress || publicationFailed || publicationFailure || publication.empty()) return false;
+        if (clearPending || clearGeneration != 0u || stencilClearGeneration != 0u || pendingClear != 0u) return false;
+        if (sampling.aliasDepth || sampling.aliasStencil || sampling.depthAlias || sampling.stencilAlias) return false;
+        const auto& depth = sampling.initial[0];
+        GuestMemory::CollectWritesForGpuUse(depth, samplingObservations[0]);
+        if (GuestMemory::UnchangedSince(depth.address, depth.bytes, depth.generation) || !GuestMemory::Watched(depth.address, depth.bytes)) return false;
+        auto* recorder = RecorderFor(context);
+        if (recorder != nullptr && std::ranges::any_of(sampling.initial, [&](const auto& range) { return recorder->PendingWriteOverlaps(range.address, range.bytes); })) return false;
+        constexpr std::size_t pageBytes = 4096u;
+        for (std::size_t offset = 0u; offset < depth.bytes; offset += pageBytes) {
+            const auto bytes = std::min(pageBytes, depth.bytes - offset);
+            if (GuestMemory::CpuUnchangedSinceLastCollect(depth.address + offset, bytes, depth.generation) || GuestMemory::StoreUnchangedSinceLastCollect(depth.address + offset, bytes, depth.generation)) return false;
+        }
+        return true;
+    }
+
     bool GuestHoldsSamples() const {
         return target.samples != 1u && uniformPlaneTarget(target) && samplingActive && sampling.refusal.empty() && !hostWritten->load(std::memory_order_acquire);
     }
@@ -1662,6 +1680,7 @@ public:
     std::shared_ptr<std::atomic<bool>> hostWritten = std::make_shared<std::atomic<bool>>(false);
     std::shared_ptr<std::atomic<bool>> hostEverWritten = std::make_shared<std::atomic<bool>>(false);
     bool retired = false;
+    std::size_t restoredGuestBytes = 0u;
     std::optional<RenderedSampleLocations> rendered;
     bool replacedHtile = false;
     VkImageAspectFlags replacementClear = 0;
@@ -3951,6 +3970,7 @@ bool DepthSurface::PublishToGuest(DepthReadCause cause) {
         ~PublicationScope() { inProgress = false; }
     } scope{publicationInProgress};
     publicationInProgress = true;
+    restoredGuestBytes = 0u;
     if (publicationFailure) std::rethrow_exception(publicationFailure);
     const bool bare = bareDepthTarget(target);
     const bool htile = !uniformPlaneTarget(target) && !bare;
@@ -4060,6 +4080,7 @@ bool DepthSurface::PublishToGuest(DepthReadCause cause) {
                                 continue;
                             }
                             tookGuest[index] = true;
+                            ++restoredGuestBytes;
                             result[index][offset] = current[index][offset];
                         }
                     }
@@ -5261,7 +5282,13 @@ VkImageView DepthSurfaceViewWithStencilWriteIntent(const Context& context, const
     const bool cleared = takeClearedHtile(target);
     endSurfacesUnderReusedHtile(context, target);
     auto* surface = drawnSurface(context, target);
+    const bool rewritten = surface != nullptr && surface->GuestRewroteDrawnDepth();
+    if (rewritten) surface->PublishToGuest(DepthReadCause::Reuse);
     if (surface != nullptr && ((overwrittenStencil && surface->PublishedUnderStorage()) || surface->GuestReplacedSincePublication())) {
+        if (rewritten) {
+            static std::atomic<std::uint32_t> reports{0};
+            if (reports.fetch_add(1) < 8) std::fprintf(stderr, "[gpu] native multisample depth 0x%llx (%ux%u, %u samples) ends: the CPU rewrote its drawn depth plane; %zu drawn bytes of its planes went back to the guest's older value\n", static_cast<unsigned long long>(surface->target.address), surface->target.extent.width, surface->target.extent.height, surface->target.samples, surface->restoredGuestBytes);
+        }
         std::unique_lock guardLock(depthGuardMutex());
         surface->active->store(false, std::memory_order_release);
         std::erase_if(depthGuards(), [&](const auto& range) { return range.active == surface->active; });
@@ -6205,6 +6232,15 @@ std::shared_ptr<Texture> DepthSurfaceTexture(const Context& context, std::span<c
     }
     std::lock_guard gpu(GuestMemory::GpuMutex());
     settlePendingHtileClear(context, resource.baseAddress);
+    if (resource.dimension == TextureDimension::k2DMsaa && !depthCopySourceActive) {
+        std::optional<DepthTarget> rewritten;
+        {
+            std::lock_guard lock(surfacesMutex());
+            auto* owner = planeSurface(context.device, resource.baseAddress);
+            if (owner != nullptr && owner->GuestRewroteDrawnDepth()) rewritten = owner->target;
+        }
+        if (rewritten) DepthSurfaceViewWithStencilWriteIntent(context, *rewritten, false, false, false);
+    }
     std::lock_guard lock(surfacesMutex());
     auto* found = planeSurface(context.device, resource.baseAddress);
     if (found == nullptr) return nullptr;
@@ -6308,7 +6344,10 @@ bool DepthSurfaceHolds(const Context& context, const GuestTextureResource& resou
     std::lock_guard lock(surfacesMutex());
     auto* found = planeSurface(context.device, address);
     if (found == nullptr || !found->Holds(texture)) return false;
-    if (!depthCopySourceActive) found->CheckCurrent();
+    if (!depthCopySourceActive) {
+        if (found->GuestRewroteDrawnDepth()) return false;
+        found->CheckCurrent();
+    }
     found->CheckResource(resource);
     return true;
 }
