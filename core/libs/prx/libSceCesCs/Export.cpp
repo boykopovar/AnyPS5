@@ -318,12 +318,18 @@ constexpr uint8_t SJIS_X0208_TAG[8] = {'S', 'J', 'I', 'S', 'X', '2', '0', 0};
 constexpr uint8_t EUC_JIS2004_TAG[8] = {'E', 'U', 'C', 'J', 'I', 'S', '0', '4'};
 constexpr uint8_t SJIS2004_TAG[8] = {'S', 'J', 'I', 'S', '2', '0', '0', '4'};
 
+bool copyProfileBytes(void* destination, const void* profile, std::size_t bytes) {
+    return profile != nullptr && CesGuest::CopyIn(destination, profile, bytes);
+}
+
 bool hasTag(const void* profile, const uint8_t (&tag)[8]) {
-    return profile != nullptr && std::memcmp(profile, tag, sizeof(tag)) == 0;
+    uint8_t bytes[8]{};
+    return copyProfileBytes(bytes, profile, sizeof(bytes)) && std::memcmp(bytes, tag, sizeof(tag)) == 0;
 }
 
 bool hasSheetTag(const void* profile, const uint8_t (&tag)[8]) {
-    return profile != nullptr && std::memcmp(profile, tag, sizeof(tag) - 1) == 0;
+    uint8_t bytes[7]{};
+    return copyProfileBytes(bytes, profile, sizeof(bytes)) && std::memcmp(bytes, tag, sizeof(bytes)) == 0;
 }
 
 bool isEucJpX0208(const void* profile) {
@@ -407,18 +413,20 @@ constexpr uint32_t GBK_UDA_DECODED_FIRST = 0xE234;
 constexpr uint32_t GB_UDA_LAST = 0xE765;
 
 bool gbUdaMapped(const void* profile) {
-    return static_cast<const uint8_t*>(profile)[GB_UDA_BYTE] != 0;
+    uint8_t value = 0;
+    return CesGuest::CopyIn(&value, static_cast<const uint8_t*>(profile) + GB_UDA_BYTE, sizeof(value)) && value != 0;
 }
 
 bool isGbUda(uint32_t code) {
     return code >= GB_UDA_FIRST && code <= GB_UDA_LAST;
 }
 
-void initGbSheet(void* sheet, const uint8_t (&tag)[8], uint8_t range, uint8_t uda) {
-    auto* bytes = static_cast<uint8_t*>(sheet);
+bool initGbSheet(void* sheet, const uint8_t (&tag)[8], uint8_t range, uint8_t uda) {
+    uint8_t bytes[10]{};
     std::memcpy(bytes, tag, sizeof(tag));
     bytes[GB_RANGE_BYTE] = range;
     bytes[GB_UDA_BYTE] = uda;
+    return CesGuest::CopyOut(sheet, bytes, sizeof(bytes));
 }
 
 uint32_t gbkUserDefined(uint32_t cell);
@@ -615,7 +623,8 @@ const Gb18030Range* gb18030Range(int value) {
 }
 
 bool gb18030FourByteMapped(const void* profile, const Gb18030Tables& tables, uint32_t code) {
-    const uint8_t stored = static_cast<const uint8_t*>(profile)[GB_RANGE_BYTE];
+    uint8_t stored = 0;
+    if (!CesGuest::CopyIn(&stored, static_cast<const uint8_t*>(profile) + GB_RANGE_BYTE, sizeof(stored))) return false;
     const Gb18030Range* range = gb18030Range(stored);
     if (!range) throw std::runtime_error("GB 18030 profile: the sheet holds no valid four-byte range");
     if (code <= 0xFFFF) return range->fourByteBmp;
@@ -840,7 +849,8 @@ ClassifiedProfile classifyMbcsProfile(const void* profile) {
     if (const uint8_t idx = sbcProfileIndex(profile); idx != 0) return {profile, MbcsKind::Sbc, idx};
     if (hasTag(profile, EUC_JIS2004_TAG)) return {profile, MbcsKind::EucJis2004, 0};
     if (hasTag(profile, SJIS2004_TAG)) return {profile, MbcsKind::Sjis2004, 0};
-    const uint8_t rawSheet = static_cast<const uint8_t*>(profile)[7];
+    uint8_t rawSheet = 0;
+    if (!CesGuest::CopyIn(&rawSheet, static_cast<const uint8_t*>(profile) + 7, sizeof(rawSheet))) return {};
     const uint8_t sheetIdx = rawSheet <= std::size(PROFILES) ? rawSheet : 0;
     if (hasSheetTag(profile, EUC_KR_TAG)) return {profile, MbcsKind::EucKr, sheetIdx};
     if (hasSheetTag(profile, UHC_TAG)) return {profile, MbcsKind::Uhc, sheetIdx};
@@ -867,8 +877,7 @@ int setSheetSbcs(void* sheet, const void* sbcs, bool family, std::initializer_li
     if (std::find(accepted.begin(), accepted.end(), static_cast<const uint8_t*>(sbcs)) == accepted.end()) return CES_ERROR_INVALID_PROFILE;
     const uint8_t index = sbcProfileIndex(sbcs);
     if (index == 0) return CES_ERROR_INVALID_PROFILE;
-    static_cast<uint8_t*>(sheet)[7] = index;
-    return 0;
+    return CesGuest::CopyOut(static_cast<uint8_t*>(sheet) + 7, &index, sizeof(index)) ? 0 : CES_ERROR_INVALID_PROFILE;
 }
 
 struct Replacement {
@@ -3201,19 +3210,19 @@ void* APS5_VABI sceCesUcsProfileInitEucCnGb2312(void* sheet) {
 
 void* APS5_VABI sceCesUcsProfileInitGbkCp936(void* sheet) {
     if (!sheet) return nullptr;
-    initGbSheet(sheet, GBK_TAG, 0, 0);
+    if (!initGbSheet(sheet, GBK_TAG, 0, 0)) return nullptr;
     return sheet;
 }
 
 void* APS5_VABI sceCesUcsProfileInitGb18030_2000(void* sheet) {
     if (!sheet) return nullptr;
-    initGbSheet(sheet, GB18030_2000_TAG, GB18030_2000.defaultRange, 1);
+    if (!initGbSheet(sheet, GB18030_2000_TAG, GB18030_2000.defaultRange, 1)) return nullptr;
     return sheet;
 }
 
 void* APS5_VABI sceCesUcsProfileInitGb18030_2005(void* sheet) {
     if (!sheet) return nullptr;
-    initGbSheet(sheet, GB18030_2005_TAG, GB18030_2005.defaultRange, 1);
+    if (!initGbSheet(sheet, GB18030_2005_TAG, GB18030_2005.defaultRange, 1)) return nullptr;
     return sheet;
 }
 
@@ -3223,7 +3232,10 @@ void* APS5_VABI sceCesUcsProfileInitGb18030_2022(void* sheet) {
         errno = savedErrno;
         return nullptr;
     }
-    initGbSheet(sheet, GB18030_2022_TAG, GB18030_2022.defaultRange, 1);
+    if (!initGbSheet(sheet, GB18030_2022_TAG, GB18030_2022.defaultRange, 1)) {
+        errno = savedErrno;
+        return nullptr;
+    }
     errno = savedErrno;
     return sheet;
 }
