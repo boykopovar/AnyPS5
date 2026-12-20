@@ -125,28 +125,40 @@ void TestDefaultTable() {
 
 void TestCustomTable() {
     static constexpr char amPm[] = ":AA:PP";
-    static constexpr char days[] = ":Xx:Xday:Yy:Yday:Zz:Zday:Ww:Wday:Vv:Vday:Uu:Uday:Tt:Tday";
-    static constexpr char months[] = ":Ja:Janua:Fe:Febru:Mr:March:Ap:April:My:May:Jn:June:Jl:July:Au:August:Se:Sept:Oc:Octo:No:Nov:De:Dec";
-    static constexpr char formats[] = "|%Y/%m/%d|%d.%m.%Y|%H.%M|%I:%M %p";
-    static constexpr char eraFormats[] = "|ERA %Y|ERA-D|ERA-T|ERA-R";
+    static constexpr char days[] = ":D0:D1:D2:D3:D4:D5:D6:D7:D8:D9:D10:D11:D12:D13";
+    static constexpr char abbreviatedDays[] = ":Xx:Xday:Yy:Yday:Zz:Zday:Ww:Wday:Vv:Vday:Uu:Uday:Tt:Tday";
+    static constexpr char fullDays[] = ":Fx:Fxday:Fy:Fyday:Fz:Fzday:Fw:Fwday:Fv:Fvday:Fu:Fuday:Ft:Ftday";
+    static constexpr char months[] = ":M0:M1:M2:M3:M4:M5:M6:M7:M8:M9:M10:M11:M12:M13:M14:M15:M16:M17:M18:M19:M20:M21:M22:M23";
+    static constexpr char abbreviatedMonths[] = ":Ja:Janua:Fe:Febru:Mr:March:Ap:April:My:May:Jn:June:Jl:July:Au:August:Se:Sept:Oc:Octo:No:Nov:De:Dec";
+    static constexpr char fullMonths[] = ":Fja:Fjanua:Ffe:Ffebru:Fmr:Fmarch:Fap:Fapril:Fmy:Fmay:Fjn:Fjune:Fjl:Fjuly:Fau:Faugust:Fse:Fsept:Foc:Focto:Fno:Fnov:Fde:Fdec";
+    static constexpr char formats[] = "|SHARED-C|SHARED-X|SHARED-T|SHARED-R";
+    static constexpr char dateTimeFormat[] = "|%Y/%m/%d|DT1|DT2|DT3";
+    static constexpr char dateFormat[] = "|DF0|%d.%m.%Y|DF2|DF3";
+    static constexpr char timeFormat[] = "|TF0|TF1|%H.%M|TF3";
+    static constexpr char timeFormatAmPm[] = "|TR0|TR1|TR2|%I:%M %p";
+    static constexpr char eraFormats[] = "|SHARED-EC|SHARED-EX|SHARED-ET|SHARED-ER";
+    static constexpr char eraDateTimeFormat[] = "|ERA %Y|EDT1|EDT2|EDT3";
+    static constexpr char eraDateFormat[] = "|EDF0|ERA-D|EDF2|EDF3";
+    static constexpr char eraTimeFormat[] = "|ETF0|ETF1|ERA-T|ETF3";
+    static constexpr char eraTimeFormatAmPm[] = "|ETR0|ETR1|ETR2|ERA-R";
     GuestLocale::TimeInfo names{};
     names.amPm = amPm;
     names.days = days;
-    names.abbreviatedDays = days;
-    names.fullDays = days;
+    names.abbreviatedDays = abbreviatedDays;
+    names.fullDays = fullDays;
     names.months = months;
-    names.abbreviatedMonths = months;
-    names.fullMonths = months;
+    names.abbreviatedMonths = abbreviatedMonths;
+    names.fullMonths = fullMonths;
     names.formats = formats;
-    names.dateTimeFormat = formats;
-    names.dateFormat = formats;
-    names.timeFormat = formats;
-    names.timeFormatAmPm = formats;
+    names.dateTimeFormat = dateTimeFormat;
+    names.dateFormat = dateFormat;
+    names.timeFormat = timeFormat;
+    names.timeFormatAmPm = timeFormatAmPm;
     names.eraFormats = eraFormats;
-    names.eraDateTimeFormat = eraFormats;
-    names.eraDateFormat = eraFormats;
-    names.eraTimeFormat = eraFormats;
-    names.eraTimeFormatAmPm = eraFormats;
+    names.eraDateTimeFormat = eraDateTimeFormat;
+    names.eraDateFormat = eraDateFormat;
+    names.eraTimeFormat = eraTimeFormat;
+    names.eraTimeFormatAmPm = eraTimeFormatAmPm;
     Check("%c", &names, "2020/01/01");
     Check("%x", &names, "01.01.2020");
     Check("%X", &names, "12.34");
@@ -154,7 +166,8 @@ void TestCustomTable() {
     Check("%Ec", &names, "ERA 2020");
     Check("%Ex", &names, "ERA-D");
     Check("%EX", &names, "ERA-T");
-    Check("%a|%A|%b|%B|%h|%p", &names, "Ww|Wday|Ja|Janua|Ja|PP");
+    Check("%Er", &names, "ERA-R");
+    Check("%a|%A|%b|%B|%h|%p", &names, "Ww|Fwday|Ja|Fjanua|Ja|PP");
     const GuestTm time = MakeTime();
     char buffer[64];
     std::memset(buffer, '#', sizeof(buffer));
@@ -162,12 +175,8 @@ void TestCustomTable() {
     REQUIRE(length == std::strlen("2020/01/01"));
     REQUIRE(std::strcmp(buffer, "2020/01/01") == 0);
 
-    static constexpr char trailingPercentFormats[] = "|%|%m|%H|%I";
-    names.formats = trailingPercentFormats;
-    names.dateTimeFormat = trailingPercentFormats;
-    names.dateFormat = trailingPercentFormats;
-    names.timeFormat = trailingPercentFormats;
-    names.timeFormatAmPm = trailingPercentFormats;
+    static constexpr char trailingPercentDateTime[] = "|%|%m|%H|%I";
+    names.dateTimeFormat = trailingPercentDateTime;
     Check("%cY", &names, "%Y");
 }
 

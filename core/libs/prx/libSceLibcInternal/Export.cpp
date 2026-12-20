@@ -53,10 +53,18 @@ Slot MessagesSlot(const void* self, Slot GuestLocale::MessagesVtable::*member, c
 
 struct CStrftimeNames {
     std::string amPm;
-    std::string days;
-    std::string months;
-    std::string formats;
-    std::string eraFormats;
+    std::string abbreviatedDays;
+    std::string fullDays;
+    std::string abbreviatedMonths;
+    std::string fullMonths;
+    std::string dateTimeFormat;
+    std::string dateFormat;
+    std::string timeFormat;
+    std::string timeFormatAmPm;
+    std::string eraDateTimeFormat;
+    std::string eraDateFormat;
+    std::string eraTimeFormat;
+    std::string eraTimeFormatAmPm;
 };
 
 std::string CStrftimeCopyFormat(const char* format) {
@@ -112,9 +120,14 @@ CStrftimeNames CStrftimeCopyNames(const GuestLocale::TimeInfo* names) {
     if (names == nullptr) throw std::invalid_argument("_CStrftime: unreadable time information");
     GuestLocale::TimeInfo local{};
     if (!GuestCopyIn_nid_no_patch(&local, names, sizeof(local))) throw std::invalid_argument("_CStrftime: unreadable time information");
-    if (local.amPm == nullptr || local.days == nullptr || local.months == nullptr || local.formats == nullptr || local.eraFormats == nullptr)
+    if (local.amPm == nullptr || local.abbreviatedDays == nullptr || local.fullDays == nullptr || local.abbreviatedMonths == nullptr || local.fullMonths == nullptr ||
+        local.dateTimeFormat == nullptr || local.dateFormat == nullptr || local.timeFormat == nullptr || local.timeFormatAmPm == nullptr ||
+        local.eraDateTimeFormat == nullptr || local.eraDateFormat == nullptr || local.eraTimeFormat == nullptr || local.eraTimeFormatAmPm == nullptr)
         throw std::invalid_argument("_CStrftime: unreadable time information");
-    return {CStrftimeCopyFormat(local.amPm), CStrftimeCopyFormat(local.days), CStrftimeCopyFormat(local.months), CStrftimeCopyFormat(local.formats), CStrftimeCopyFormat(local.eraFormats)};
+    return {CStrftimeCopyFormat(local.amPm), CStrftimeCopyFormat(local.abbreviatedDays), CStrftimeCopyFormat(local.fullDays), CStrftimeCopyFormat(local.abbreviatedMonths),
+        CStrftimeCopyFormat(local.fullMonths), CStrftimeCopyFormat(local.dateTimeFormat), CStrftimeCopyFormat(local.dateFormat), CStrftimeCopyFormat(local.timeFormat),
+        CStrftimeCopyFormat(local.timeFormatAmPm), CStrftimeCopyFormat(local.eraDateTimeFormat), CStrftimeCopyFormat(local.eraDateFormat), CStrftimeCopyFormat(local.eraTimeFormat),
+        CStrftimeCopyFormat(local.eraTimeFormatAmPm)};
 }
 
 void CStrftimeExpand(std::string& rewritten, const std::string& format, const CStrftimeNames& names, const GuestTm& time, int depth) {
@@ -140,11 +153,15 @@ void CStrftimeExpand(std::string& rewritten, const std::string& format, const CS
         const char code = format[conversion];
         if (code == 'c' || code == 'x' || code == 'X' || code == 'r') {
             const int field = code == 'c' ? 0 : code == 'x' ? 1 : code == 'X' ? 2 : 3;
-            CStrftimeExpand(rewritten, CStrftimeTableField(era ? names.eraFormats : names.formats, field), names, time, depth + 1);
-        } else if (code == 'a') CStrftimeAppendLiteral(rewritten, time.tm_wday >= 0 && time.tm_wday <= 6 ? CStrftimeTableField(names.days, 2 * time.tm_wday) : std::string());
-        else if (code == 'A') CStrftimeAppendLiteral(rewritten, time.tm_wday >= 0 && time.tm_wday <= 6 ? CStrftimeTableField(names.days, 2 * time.tm_wday + 1) : std::string());
-        else if (code == 'b' || code == 'h') CStrftimeAppendLiteral(rewritten, time.tm_mon >= 0 && time.tm_mon <= 11 ? CStrftimeTableField(names.months, 2 * time.tm_mon) : std::string());
-        else if (code == 'B') CStrftimeAppendLiteral(rewritten, time.tm_mon >= 0 && time.tm_mon <= 11 ? CStrftimeTableField(names.months, 2 * time.tm_mon + 1) : std::string());
+            const std::string& pattern = code == 'c' ? (era ? names.eraDateTimeFormat : names.dateTimeFormat) :
+                code == 'x' ? (era ? names.eraDateFormat : names.dateFormat) :
+                code == 'X' ? (era ? names.eraTimeFormat : names.timeFormat) :
+                (era ? names.eraTimeFormatAmPm : names.timeFormatAmPm);
+            CStrftimeExpand(rewritten, CStrftimeTableField(pattern, field), names, time, depth + 1);
+        } else if (code == 'a') CStrftimeAppendLiteral(rewritten, time.tm_wday >= 0 && time.tm_wday <= 6 ? CStrftimeTableField(names.abbreviatedDays, 2 * time.tm_wday) : std::string());
+        else if (code == 'A') CStrftimeAppendLiteral(rewritten, time.tm_wday >= 0 && time.tm_wday <= 6 ? CStrftimeTableField(names.fullDays, 2 * time.tm_wday + 1) : std::string());
+        else if (code == 'b' || code == 'h') CStrftimeAppendLiteral(rewritten, time.tm_mon >= 0 && time.tm_mon <= 11 ? CStrftimeTableField(names.abbreviatedMonths, 2 * time.tm_mon) : std::string());
+        else if (code == 'B') CStrftimeAppendLiteral(rewritten, time.tm_mon >= 0 && time.tm_mon <= 11 ? CStrftimeTableField(names.fullMonths, 2 * time.tm_mon + 1) : std::string());
         else if (code == 'p') CStrftimeAppendLiteral(rewritten, CStrftimeTableField(names.amPm, time.tm_hour < 12 ? 0 : 1));
         else rewritten.append(format, index, conversion - index + 1);
         index = conversion;
@@ -156,7 +173,7 @@ std::string CStrftimeFormat(const char* format, const GuestLocale::TimeInfo* nam
     GuestTm local{};
     if (!GuestCopyIn_nid_no_patch(&local, time, sizeof(local))) throw std::invalid_argument("strftime: unreadable time");
     const CStrftimeNames table = CStrftimeCopyNames(names);
-    const std::string source = format == nullptr ? CStrftimeTableField(table.formats, 0) : CStrftimeCopyFormat(format);
+    const std::string source = format == nullptr ? CStrftimeTableField(table.dateTimeFormat, 0) : CStrftimeCopyFormat(format);
     std::string rewritten;
     rewritten.reserve(source.size());
     CStrftimeExpand(rewritten, source, table, local, 0);
