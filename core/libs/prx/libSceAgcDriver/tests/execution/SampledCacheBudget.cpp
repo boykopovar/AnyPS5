@@ -2260,8 +2260,9 @@ void clampedSliceViewTests(Context context) {
     for (std::uint32_t heap = 0; heap < context.memory.memoryHeapCount; ++heap) {
         if ((context.memory.memoryHeaps[heap].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0) deviceLocal = std::max(deviceLocal, context.memory.memoryHeaps[heap].size);
     }
-    if (deviceLocal < 4 * DescribeSurface(array).guestBytes) {
-        std::puts("device-local memory below four whole arrays: the pending whole-array case is not tested");
+    const bool wholeFits = deviceLocal >= 4 * DescribeSurface(array).guestBytes;
+    if (!wholeFits) {
+        std::puts("device-local memory below four whole arrays: the whole-array cases are not tested");
     } else {
         const auto whole = CachedStorageSurface(context, array);
         Require(whole != nullptr, "no storage image over the whole array");
@@ -2277,9 +2278,11 @@ void clampedSliceViewTests(Context context) {
     second->MarkDirty();
     Require(UnmappedArrayViewSlice(array).depthOrLastArray == layers - 1u, "an array view whose later slice a pending storage image holds was read as its first slice");
     second->Flush();
-    surface.Commit(sliceBytes, sliceBytes, 0x5a);
-    const auto grown = CachedSampledTexture(context, words);
-    Require(grown != clamped && !grown->ViewsStorageImage(), "an array view kept its one-slice view after a second slice became readable");
+    if (wholeFits) {
+        surface.Commit(sliceBytes, sliceBytes, 0x5a);
+        const auto grown = CachedSampledTexture(context, words);
+        Require(grown != clamped && !grown->ViewsStorageImage(), "an array view kept its one-slice view after a second slice became readable");
+    }
     source->Flush();
 }
 
