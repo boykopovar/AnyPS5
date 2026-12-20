@@ -1,5 +1,6 @@
 #include "prx/libkernel/include/Api.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestWriteWatch.hpp"
 #include "SceTypes.hpp"
 #include <cstdint>
@@ -25,11 +26,16 @@ int Protection(const void* address) {
 int main() {
     try {
         constexpr std::size_t Page = 4096;
-        auto* writable = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, 2 * Page, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
-        auto* readOnly = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, Page, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
-        Require(writable != nullptr && readOnly != nullptr, "cannot allocate the test pages");
-        DWORD previous = 0;
-        Require(VirtualProtect(readOnly, Page, PAGE_READONLY, &previous) != 0, "cannot make the read-only page");
+        constexpr std::size_t Block = 65536;
+        auto* writable = static_cast<std::uint8_t*>(GuestArena::GuestArenaAllocate_nid_postfix(Block, Block));
+        Require(writable != nullptr, "cannot allocate the test pages in the guest arena");
+        GuestArena::GuestArenaCommit_nid_postfix(writable, Block, PAGE_READWRITE, Block);
+        struct Release {
+            std::uint8_t* base;
+            ~Release() { GuestArena::GuestArenaRelease_nid_postfix(base, 65536); }
+        } release{writable};
+        auto* readOnly = writable + Block / 2;
+        GuestArena::GuestArenaSetProtection_nid_postfix(reinterpret_cast<std::uintptr_t>(readOnly), Page, PAGE_READONLY);
         Require((Protection(writable) & 2) != 0, "an unarmed read-write page reads as not writable");
         if (GuestWriteWatch::GuestWriteWatchArmWrites_nid_postfix(reinterpret_cast<std::uintptr_t>(writable), Page) == 0u) {
             std::puts("virtual query of armed pages: skipped, write traps are unavailable");
