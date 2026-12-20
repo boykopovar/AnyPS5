@@ -8455,6 +8455,25 @@ bool keptInputMirrorTests(const Device& device) {
         Require(!remapped.reused && dropped(totals(), beforeRemap, Drop::Remap) == 1, "a remap of a mirrored draw input's range kept the mirror");
         KeepDrawInput(&cache, address, remapped, Use::Vertex, 0);
         settle();
+
+        {
+            GuestAllocations::Mutation mutation;
+            mutation.Add(reinterpret_cast<void*>(address + block), block, true, true, false);
+        }
+        const auto registered = draw();
+        KeepDrawInput(&cache, address, registered, Use::Vertex, 0);
+        const auto registeredMirror = draw();
+        Require(registeredMirror.reused && !registeredMirror.buffer->Mapped(), "a draw input over a mapped block was not mirrored");
+        settle();
+        const auto beforeUnmap = totals();
+        {
+            GuestAllocations::Mutation mutation;
+            mutation.Unmap(reinterpret_cast<void*>(address + block), block, [](const void*, std::size_t, const void*, bool) {});
+        }
+        const auto unmapped = draw();
+        Require(!unmapped.reused && dropped(totals(), beforeUnmap, Drop::Remap) == 1, "a guest unmap inside a mirrored draw input's range kept the mirror");
+        KeepDrawInput(&cache, address, unmapped, Use::Vertex, 0);
+        settle();
     }
 
     constexpr std::size_t indexBytes = block;
@@ -8560,7 +8579,7 @@ void drawInputReuseTests(const Device& device, Recorder& recorder) {
     MarkWritten(address + 128, 4);
     const auto marked = CopyDrawInput(context, &recorder, address, size, 4, Use::Index32);
     const bool keptMirrors = Recorder::KeepInputMirrors() && !DrawPipelineEnabled();
-    Require(keptMirrors ? marked.reused : !marked.reused && equalsGuest(marked), "a draw input outlived a stamped GPU store, or a kept one was not reused after a stamp that changed no bytes");
+    Require(marked.reused == keptMirrors && (keptMirrors ? drawInputHolds(context, recorder, marked.buffer, address, size) : equalsGuest(marked)), "a draw input outlived a stamped GPU store, or a kept one was not reused after a stamp that changed no bytes");
     KeepDrawInput(&recorder, address, marked, Use::Index32, 1);
     Require(CopyDrawInput(context, &recorder, address, size, 4, Use::Index32).reused, "the copy after the GPU store was not kept");
     alignas(64) static std::byte other[64];
@@ -8572,7 +8591,9 @@ void drawInputReuseTests(const Device& device, Recorder& recorder) {
         GuestAllocations::Mutation mutation;
         mutation.Remove(other);
     }
-    Require(CopyDrawInput(context, &recorder, address, size, 4, Use::Index32).reused == (keptMirrors && AgcDriver::GuestMemory::ForgetTracked()), "a draw input outlived a registry mutation of another range, or a kept one was dropped by it");
+    const auto elsewhere = CopyDrawInput(context, &recorder, address, size, 4, Use::Index32);
+    const bool keptElsewhere = keptMirrors && AgcDriver::GuestMemory::ForgetTracked();
+    Require(elsewhere.reused == keptElsewhere && (keptElsewhere ? drawInputHolds(context, recorder, elsewhere.buffer, address, size) : equalsGuest(elsewhere)), "a draw input outlived a registry mutation of another range, or a kept one was dropped by it");
     const auto pool = address + 8192;
     const auto whole = CopyDrawInput(context, &recorder, pool, 12288, 1, Use::Vertex);
     Require(!whole.reused && std::memcmp(whole.buffer->Bytes().data(), reinterpret_cast<const void*>(pool), 12288) == 0, "the vertex pool copy is wrong");
