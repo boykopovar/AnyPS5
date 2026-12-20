@@ -1831,7 +1831,7 @@ LoadStatus unwrapEntry(std::span<const std::byte> file, std::span<const std::byt
         stablePayload->assign(payload.begin(), payload.end());
         payload = *stablePayload;
     }
-    if (HashBytes(payload) != header.payloadHash) return LoadStatus::Rejected;
+    if (HashBytes(payload) != header.payloadHash) return fixed.empty() ? LoadStatus::Rejected : LoadStatus::Stale;
     return LoadStatus::Loaded;
 }
 
@@ -1977,13 +1977,13 @@ std::function<void(const std::filesystem::path&)>& refreshProbe() {
 
 std::optional<std::uint64_t> refreshEntry(const std::filesystem::path& path, std::span<const std::byte> key, std::span<const std::byte> fixed, std::span<const std::byte> payload) {
     FileHeader current{};
+    std::uint64_t written = sizeof(FileHeader);
     {
         PatchFile file(path);
         if (!file.Open()) return std::nullopt;
         FileHeader header{};
         if (!file.Read(0, std::as_writable_bytes(std::span(&header, 1)))) return std::nullopt;
         if (header.magic != FileMagic || header.layout != EntryLayoutVersion || header.reserved != 0u || header.sourceVersion != SourceVersion() || header.keyBytes != key.size() || header.fixedBytes != fixed.size() || header.fixedHash != HashBytes(fixed)) return std::nullopt;
-        if (header.payloadBytes != payload.size() || header.payloadHash != HashBytes(payload)) return std::nullopt;
         const auto fixedOffset = FixedOffset(key.size());
         const auto payloadOffset = AlignEntry(fixedOffset + fixed.size());
         const auto size = file.Size();
@@ -1993,10 +1993,17 @@ std::optional<std::uint64_t> refreshEntry(const std::filesystem::path& path, std
             const auto bytes = std::span(stored).first(expected.size());
             return file.Read(offset, bytes) && std::ranges::equal(bytes, expected);
         };
-        if (!matches(sizeof(FileHeader), key) || !matches(fixedOffset, fixed) || !matches(payloadOffset, payload)) return std::nullopt;
+        if (!matches(sizeof(FileHeader), key) || !matches(fixedOffset, fixed)) return std::nullopt;
+        const bool samePayload = header.payloadBytes == payload.size() && header.payloadHash == HashBytes(payload) && matches(payloadOffset, payload);
+        if (!samePayload) {
+            if (!file.Write(payloadOffset, payload)) return std::nullopt;
+            written += payload.size();
+        }
         current = header;
         current.format = FormatVersion;
         current.frontVersion = FrontVersion();
+        current.payloadBytes = payload.size();
+        current.payloadHash = HashBytes(payload);
         current.keyHash = entryKeyHash(current, key);
         if (const auto& probe = refreshProbe()) probe(path);
         if (!file.Write(0, std::as_bytes(std::span(&current, 1)))) return std::nullopt;
@@ -2004,7 +2011,7 @@ std::optional<std::uint64_t> refreshEntry(const std::filesystem::path& path, std
     PatchFile published(path);
     FileHeader onPath{};
     if (!published.Open() || !published.Read(0, std::as_writable_bytes(std::span(&onPath, 1))) || std::memcmp(&onPath, &current, sizeof(current)) != 0) return std::nullopt;
-    return sizeof(FileHeader);
+    return written;
 }
 
 std::atomic<unsigned> runningWriters{0};
