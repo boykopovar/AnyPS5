@@ -11,11 +11,15 @@ if(BUILD_TESTING)
     set_tests_properties(agc_driver_sampled_cache_budget_memory PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;APS5_TEXTURE_BUDGET_DEMAND=0" SKIP_RETURN_CODE 77 TIMEOUT 30)
     add_test(NAME agc_driver_sampled_cache_budget_memory_demand COMMAND agc_driver_sampled_cache_budget_tests memory)
     set_tests_properties(agc_driver_sampled_cache_budget_memory_demand PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;APS5_TEXTURE_BUDGET_DEMAND=1" SKIP_RETURN_CODE 77 TIMEOUT 30)
-    foreach(sampledBudgetMode IN ITEMS pressure pressure-zero heap storage-heap storage-cached-host)
+    foreach(sampledBudgetMode IN ITEMS pressure pressure-zero heap storage-heap storage-cached-host storage-forced-host storage-entries-host)
         string(REPLACE "-" "_" sampledBudgetTest "agc_driver_sampled_cache_budget_${sampledBudgetMode}")
         add_test(NAME ${sampledBudgetTest} COMMAND agc_driver_sampled_cache_budget_tests budget-${sampledBudgetMode})
+        set(sampledBudgetEnvironment "ANYPS5_NO_SHADER_CACHE=1;APS5_TEXTURE_CACHE_MIB=;APS5_TEXTURE_BUDGET_DEMAND=1;APS5_TRACE_MEMORY_BUDGET=1;APS5_STAGING_POOL_MIB=128")
+        if(sampledBudgetMode STREQUAL "storage-entries-host")
+            list(APPEND sampledBudgetEnvironment "APS5_STORAGE_CACHE_ENTRIES=2")
+        endif()
         set_tests_properties(${sampledBudgetTest} PROPERTIES
-            ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;APS5_TEXTURE_CACHE_MIB=;APS5_TEXTURE_BUDGET_DEMAND=1;APS5_TRACE_MEMORY_BUDGET=1;APS5_STAGING_POOL_MIB=128"
+            ENVIRONMENT "${sampledBudgetEnvironment}"
             SKIP_RETURN_CODE 77 TIMEOUT 30)
         if(WIN32)
             set_tests_properties(${sampledBudgetTest} PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
