@@ -107,7 +107,7 @@ public:
     const T& operator[](std::size_t index) const { return data_[index]; }
 
 private:
-    std::array<T, InlineCount> inline_;
+    std::array<T, InlineCount> inline_{};
     std::vector<T> heap_;
     T* data_;
 };
