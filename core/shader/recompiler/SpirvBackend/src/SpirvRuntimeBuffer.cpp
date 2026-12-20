@@ -368,7 +368,7 @@ RuntimeAddress address(SpirvValueEmitContext& context, const IrValue& instructio
     const auto bytesAddress = byteAddress(context, instruction, resource, offset, ConstantU32(state, bytes));
     if (!context.Memory(instruction).gpuDescriptor) return bytesAddress;
     const auto base = AlignsRawDwordAddress(context, instruction) ? Binary(state, spv::OpBitwiseAnd, TypeScalarU64(state), resource.base, BdaConstant(state, ~3ull)) : resource.base;
-    return {AddBdaAddress(context, instruction, base, Unary(state, spv::OpUConvert, TypeScalarU64(state), bytesAddress.guest), false), bytesAddress.inBounds};
+    return {Binary(state, spv::OpIAdd, TypeScalarU64(state), base, Unary(state, spv::OpUConvert, TypeScalarU64(state), bytesAddress.guest)), bytesAddress.inBounds};
 }
 
 MemoryResourceAccess directAccess(SpirvValueEmitContext& context, const IrValue& instruction, bool wide = false, bool plainLoad = false) {
@@ -782,7 +782,7 @@ std::uint32_t genericFormattedStore(SpirvValueEmitContext& context, const IrValu
         addresses[component] = byteAddress(context, instruction, resource, offset, bytes);
         const auto relative = addresses[component].guest;
         addresses[component].guest = EmitValueIfElse(state, active, u64, [&] {
-            return AddBdaAddress(context, instruction, resource.base, Unary(state, spv::OpUConvert, u64, relative), false);
+            return Binary(state, spv::OpIAdd, u64, resource.base, Unary(state, spv::OpUConvert, u64, relative));
         }, [&] { return BdaConstant(state, 0u); });
         inBounds = Select(state, boolean, active, both(state, inBounds, addresses[component].inBounds), inBounds);
     }
@@ -893,11 +893,7 @@ std::uint32_t genericFormattedLoad(SpirvValueEmitContext& context, const IrValue
         addresses[component] = byteAddress(context, instruction, resource, offset, bytes);
         if (memory.gpuDescriptor) {
             const auto u64 = TypeScalarU64(state);
-            const auto guest = Binary(state, spv::OpIAdd, u64, resource.base, Unary(state, spv::OpUConvert, u64, addresses[component].guest));
-            const auto overflow = Select(state, boolean, active[component], Binary(state, spv::OpULessThan, boolean, guest, resource.base), ConstantBool(state, false));
-            EmitIfCondition(state, overflow, [&] { RecordBdaFault(state, resource.base, constant(0u), BdaInstructionPc(state, instruction), BdaAbi::FaultReason::Overflow); });
-            StopBdaInvocationIf(state, overflow);
-            addresses[component].guest = guest;
+            addresses[component].guest = Binary(state, spv::OpIAdd, u64, resource.base, Unary(state, spv::OpUConvert, u64, addresses[component].guest));
         }
         inBounds = Select(state, boolean, required[component], both(state, inBounds, addresses[component].inBounds), inBounds);
     }
