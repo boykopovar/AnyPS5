@@ -912,9 +912,6 @@ APS5_EXPORT("vDVTsfukSuU", BN_bn2bin_nid_no_patch);
 __asm__(APS5_ASM_FUNCTION("SSL_CTX_set_cert_store_nid_no_patch") "jmp *__imp_SSL_CTX_set_cert_store_nid_postfix(%rip)\n");
 APS5_EXPORT("vIZ550rGxVU", SSL_CTX_set_cert_store_nid_no_patch);
 
-__asm__(APS5_ASM_FUNCTION("ECDSA_size_nid_no_patch") "jmp *__imp_ECDSA_size_nid_postfix(%rip)\n");
-APS5_EXPORT("vMPn2lAhggg", ECDSA_size_nid_no_patch);
-
 __asm__(APS5_ASM_FUNCTION("SSL_CTX_use_PrivateKey_file_nid_no_patch") "jmp *__imp_SSL_CTX_use_PrivateKey_file_nid_postfix(%rip)\n");
 APS5_EXPORT("wPBtYd5mlzo", SSL_CTX_use_PrivateKey_file_nid_no_patch);
 
