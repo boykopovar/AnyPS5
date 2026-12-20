@@ -976,6 +976,18 @@ static void ClearPictureValidity(void* info, const char* function) {
     if (!CopyOutGuestBytes(static_cast<std::uint8_t*>(info) + 8, &cleared, sizeof(cleared))) GuestFault_nid_no_patch(function);
 }
 
+static void WritePictureInfoRecord(void* destination, void* record, std::size_t bytes, const char* function) {
+    auto* raw = static_cast<std::uint8_t*>(record);
+    std::uint32_t validity = 0;
+    std::memcpy(&validity, raw + 8, sizeof(validity));
+    const std::uint32_t cleared = 0;
+    std::memcpy(raw + 8, &cleared, sizeof(cleared));
+    if (!CopyOutGuestBytes(destination, record, bytes)) GuestFault_nid_no_patch(function);
+    if (validity != 0 && !CopyOutGuestBytes(static_cast<std::uint8_t*>(destination) + 8, &validity, sizeof(validity))) {
+        GuestFault_nid_no_patch(function);
+    }
+}
+
 static int PictureArguments(const OutputInfo* output, void* first, void* second, OutputInfo& localOutput, const char* function) {
     if (!first) return Videodec2ErrorArgumentPointer;
     ClearPictureValidity(first, function);
@@ -1015,21 +1027,21 @@ static int GetPictureInfo(const OutputInfo* output, void* first, void* second, c
         if (decoder->codec == CodecVp9 && size == sizeof(Vp9PictureInfo)) {
             auto info = found->second.vp9;
             info.thisSize = size;
-            if (!CopyOutGuest(static_cast<Vp9PictureInfo*>(first), info)) GuestFault_nid_no_patch(function);
+            WritePictureInfoRecord(first, &info, sizeof(info), function);
             return 0;
         }
         if (decoder->codec == CodecHevc && size == sizeof(Videodec2Hevc::PictureInfo)) {
             if (!found->second.hevc.unsupported.empty()) throw UnsupportedPictureInfo{found->second.hevc.unsupported};
             auto info = found->second.hevc.info;
             info.thisSize = size;
-            if (!CopyOutGuest(static_cast<Videodec2Hevc::PictureInfo*>(first), info)) GuestFault_nid_no_patch(function);
+            WritePictureInfoRecord(first, &info, sizeof(info), function);
             return 0;
         }
         if (decoder->codec == CodecAvc && size == sizeof(Videodec2Avc::PictureInfo)) {
             if (!found->second.avc.unsupported.empty()) throw UnsupportedPictureInfo{found->second.avc.unsupported};
             auto info = found->second.avc.info;
             info.thisSize = size;
-            if (!CopyOutGuest(static_cast<Videodec2Avc::PictureInfo*>(first), info)) GuestFault_nid_no_patch(function);
+            WritePictureInfoRecord(first, &info, sizeof(info), function);
             return 0;
         }
         throw UnsupportedPictureInfo{"a picture info size this decoder's codec doesn't use"};

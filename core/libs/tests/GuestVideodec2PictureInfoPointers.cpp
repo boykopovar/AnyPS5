@@ -1,10 +1,14 @@
 #include "prx/libSceVideodec2/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
+#include "H264Fixture.hpp"
+#include "HevcFixture.hpp"
 #include <cerrno>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <stdexcept>
 #include <string>
+#include <vector>
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -19,6 +23,8 @@
 #endif
 
 using namespace SceVideodec2;
+
+static_assert(offsetof(AvcPictureInfo, isValid) == 8);
 
 namespace {
 
@@ -129,6 +135,55 @@ void CheckReadOnlyDestination() {
 #endif
 }
 
+void CheckPartialPictureWrite() {
+    const DecoderConfigInfo config{sizeof(DecoderConfigInfo), 0, 1, 1, 0, static_cast<std::int32_t>(H264Fixture::Width), static_cast<std::int32_t>(H264Fixture::Height), 4, 1};
+    DecoderMemoryInfo memory{sizeof(DecoderMemoryInfo)};
+    Require(sceVideodec2QueryDecoderMemoryInfo_nid_postfix(&config, &memory) == 0, "query decoder memory");
+    std::uint64_t handle = 0;
+    Require(sceVideodec2CreateDecoder_nid_postfix(&config, &memory, &handle) == 0, "create decoder");
+    std::vector<std::uint8_t> storage;
+    const auto buffer = HevcFixture::AlignedFrameStorage(storage, memory.maxFrameBufferSize, memory.frameBufferAlignment);
+    FrameBuffer frame{sizeof(FrameBuffer), buffer.data(), buffer.size(), false};
+    OutputInfo output{sizeof(OutputInfo)};
+    InputData input{sizeof(InputData), nullptr, 0, 0, 0, 0};
+    for (const auto& unit : H264Fixture::accessUnits(false)) {
+        input.auData = unit.data();
+        input.auSize = unit.size();
+        Require(sceVideodec2Decode_nid_postfix(handle, &input, &frame, &output) == 0, "decode access unit");
+        if (output.isValid) break;
+    }
+    if (!output.isValid) Require(sceVideodec2Flush_nid_postfix(handle, &frame, &output) == 0 && output.isValid, "flush produced no picture");
+#ifdef _WIN32
+    SYSTEM_INFO info{};
+    GetSystemInfo(&info);
+    const auto page = static_cast<std::size_t>(info.dwPageSize);
+    void* memoryPages = VirtualAlloc(nullptr, 2 * page, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    Require(memoryPages != nullptr, "allocate straddling picture info pages");
+    auto* avc = reinterpret_cast<AvcPictureInfo*>(static_cast<std::uint8_t*>(memoryPages) + page - 16);
+    *avc = {sizeof(AvcPictureInfo)};
+    avc->isValid = true;
+    DWORD previous = 0;
+    Require(VirtualProtect(static_cast<std::uint8_t*>(memoryPages) + page, page, PAGE_READONLY, &previous), "protect straddling picture info tail");
+    RequireGuestFault([&] { sceVideodec2GetAvcPictureInfo_nid_postfix(&output, avc, nullptr); }, "sceVideodec2GetAvcPictureInfo_nid_postfix");
+    Require(!avc->isValid, "partial picture write left isValid set");
+    Require(VirtualProtect(static_cast<std::uint8_t*>(memoryPages) + page, page, PAGE_READWRITE, &previous), "restore straddling picture info tail");
+    Require(VirtualFree(memoryPages, 0, MEM_RELEASE), "release straddling picture info pages");
+#else
+    const auto page = static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
+    void* memoryPages = mmap(nullptr, 2 * page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    Require(memoryPages != MAP_FAILED, "allocate straddling picture info pages");
+    auto* avc = reinterpret_cast<AvcPictureInfo*>(static_cast<std::uint8_t*>(memoryPages) + page - 16);
+    *avc = {sizeof(AvcPictureInfo)};
+    avc->isValid = true;
+    Require(mprotect(static_cast<std::uint8_t*>(memoryPages) + page, page, PROT_READ) == 0, "protect straddling picture info tail");
+    RequireGuestFault([&] { sceVideodec2GetAvcPictureInfo_nid_postfix(&output, avc, nullptr); }, "sceVideodec2GetAvcPictureInfo_nid_postfix");
+    Require(!avc->isValid, "partial picture write left isValid set");
+    Require(mprotect(static_cast<std::uint8_t*>(memoryPages) + page, page, PROT_READ | PROT_WRITE) == 0, "restore straddling picture info tail");
+    Require(munmap(memoryPages, 2 * page) == 0, "release straddling picture info pages");
+#endif
+    Require(sceVideodec2DeleteDecoder_nid_postfix(handle) == 0, "delete decoder");
+}
+
 }
 
 int main() {
@@ -136,6 +191,7 @@ int main() {
         CheckNullAndMappedErrors();
         CheckUnmappedPointers();
         CheckReadOnlyDestination();
+        CheckPartialPictureWrite();
         return 0;
     } catch (const std::exception& error) {
         std::fprintf(stderr, "%s\n", error.what());
