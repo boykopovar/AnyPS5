@@ -1,5 +1,6 @@
 import contextlib
 import io
+import json
 import locale
 import os
 import subprocess
@@ -10,6 +11,7 @@ from pathlib import Path, PureWindowsPath
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 import audit_dump
 import unwrap_self
 
@@ -18,6 +20,7 @@ ELF = b"\x7fELF" + b"\0" * 12 + b"\x18\xfe" + b"\0" * 46
 EXECUTABLE = b"\x7fELF" + b"\0" * 12 + b"\x10\xfe" + b"\0" * 46
 PAYLOAD = b"\x7fELF" + b"\0" * 12 + b"\x03\x00" + b"\0" * 46
 REFUSAL = "FAIL: Forbidden syscall instruction at code offset 0x52c7; it is a ps5-payload-dev SDK syscall stub"
+NO_ENTRY_REFUSAL = "FAIL: Code analysis: no code entry points"
 
 
 def fake_unwrap(source, destination, verbose=False):
@@ -323,6 +326,71 @@ class AuditDumpTests(unittest.TestCase):
         self.assertEqual(argv[:2], [str(output / "app.libc.prx.guest.prx.registry.json"), str(output / "app.registry.json")])
         self.assertEqual(argv[2:], ["--libs", "libs-a", "--libs", "libs-b", "--modules", str(work / "source" / "sce_module"), "--json", "report.json"])
 
+    def test_linux_converted_dependencies(self):
+        from test_import_audit import build_sectionless_elf, exporting, write_registry
+
+        libs, source, report = self.root / "libs", self.root / "src", self.root / "audit.json"
+        libs.mkdir()
+        source.mkdir()
+        (libs / "host.prx").write_bytes(exporting("shared"))
+        self.module("sce_module/Game.prx", exporting("9E8ipSX3c9g"))
+        self.module("Media/Plugins/plugin.prx", build_sectionless_elf([], ["Game.prx"]))
+        self.module("child.prx", build_sectionless_elf([], ["host.prx"]))
+
+        def relink(relinker, source, executable, *args):
+            output = executable.parent
+            write_registry(output / "app.registry.json", [])
+            write_registry(output / "app.plugin.prx.guest.prx.registry.json", [("shared", "Game.prx")])
+            write_registry(output / "app.child.prx.guest.prx.registry.json", [])
+            plugins = output / "app0/Media/Plugins"
+            plugins.mkdir(parents=True)
+            (output / "app0/Game.prx.guest.prx").write_bytes(exporting("9E8ipSX3c9g"))
+            (plugins / "plugin.prx.guest.prx").write_bytes(build_sectionless_elf([], needed))
+            (output / "app0/child.prx.guest.prx").write_bytes(build_sectionless_elf([], ["host.prx"]))
+            return subprocess.CompletedProcess([], 0)
+
+        for needed in (["$ORIGIN/../../child.prx.guest.prx"], []):
+            with self.subTest(needed=needed), mock.patch.object(audit_dump, "convert", side_effect=relink), \
+                    mock.patch.object(audit_dump.import_audit, "PRX", source):
+                code, err = self.run_main(self.dump, "--relinker", self.relinker, "--libs", libs, "--json", report)
+                self.assertEqual((code, err), (int(not needed), ""))
+                data = json.loads(report.read_text())
+                record, = data["imports"]
+                self.assertEqual((record["references"], record["providers"], record["symbol_mismatch"]),
+                                 (1, ["host.prx" if needed else "Game.prx"], not needed))
+                self.assertEqual([s["nid"] for s in data["stops"] if s["nid"]], [] if needed else ["shared"])
+
+    def test_windows_pairs_converted_exports_with_their_source_modules(self):
+        self.module("sce_module/skipped.prx")
+        self.module("Media/Plugins/skipped.prx")
+        self.module("beside.prx")
+        self.module("Media/Plugins/first.prx")
+        self.module("Media/Plugins/second.prx")
+        work = self.root / "work"
+        output = work / "output"
+        app = output / "app0"
+
+        def relink(command, **options):
+            (output / "app.registry.json").write_text("[]")
+            for name in converted:
+                path = app / (name + ".guest.prx")
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(b"MZ")
+            return subprocess.CompletedProcess(command, 0, "", "")
+
+        for converted in (["beside.prx", "Media/Plugins/first.prx", "Media/Plugins/second.prx"], []):
+            with self.subTest(converted=converted), mock.patch.object(subprocess, "run", side_effect=relink), \
+                    mock.patch.object(audit_dump.import_audit, "main", return_value=1) as audit:
+                code, _ = self.run_main(self.dump, "--windows", "--relinker", self.relinker, "--libs", "libs", "--work", work)
+                self.assertEqual(code, 1)
+                argv = audit.call_args.args[0]
+                self.assertEqual(argv[:3], [str(output / "app.registry.json"), "--libs", "libs"])
+                directories = [Path(path) for path in argv[4::2]]
+                self.assertEqual(argv[3::2], ["--modules"] * (4 if converted else 0))
+                files = sorted(path.name for directory in directories for path in directory.iterdir() if path.is_file())
+                originals = [Path(name).name for name in converted]
+                self.assertEqual(files, sorted(originals + [name + ".guest.prx" for name in originals]))
+
     def refusing(self, work, name, diagnostic=REFUSAL):
         commands = []
 
@@ -409,6 +477,29 @@ class AuditDumpTests(unittest.TestCase):
         self.assertEqual(len(commands), 1)
         self.assertIn("Forbidden syscall instruction at code offset 0x1a0: syscall number 20", errors)
         self.assertTrue((work / "source" / "lapy.elf").is_file())
+        audit.assert_not_called()
+
+    def test_a_file_found_by_its_header_with_no_code_entry_points_is_skipped(self):
+        self.module("sce_module/libc.prx")
+        self.module("disc-helper.elf", PAYLOAD)
+        work = self.root / "work"
+        code, commands, audit, printed, errors = self.run_refusing(work, "disc-helper.elf", NO_ENTRY_REFUSAL)
+        self.assertEqual(code, 0)
+        self.assertEqual(errors, "")
+        self.assertEqual(len(commands), 2)
+        self.assertNotIn("--module-dir", commands[1])
+        self.assertFalse((work / "source" / "disc-helper.elf").exists())
+        self.assertIn("skipped disc-helper.elf: Code analysis: no code entry points", printed)
+        self.assertEqual(audit.call_args.args[0][2:], ["--libs", "libs", "--modules", str(work / "source" / "sce_module")])
+
+    def test_a_module_with_a_module_suffix_and_no_code_entry_points_still_fails(self):
+        self.module("sce_module/odd.prx", PAYLOAD)
+        work = self.root / "work"
+        code, commands, audit, printed, errors = self.run_refusing(work, "sce_module/odd.prx", NO_ENTRY_REFUSAL)
+        self.assertEqual(code, 2)
+        self.assertEqual(len(commands), 1)
+        self.assertIn("Code analysis: no code entry points", errors)
+        self.assertTrue((work / "source" / "sce_module" / "odd.prx").is_file())
         audit.assert_not_called()
 
     def test_the_modules_beside_eboot_are_audited_without_the_executable(self):

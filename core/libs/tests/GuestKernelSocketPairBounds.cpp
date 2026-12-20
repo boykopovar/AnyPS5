@@ -106,6 +106,28 @@ void AuditPointerFaults() {
     RequireFailure(socketpair_nid_postfix(guestAfUnix, guestSockStream, 0, unmappedHigh), posixEfault);
     *__error_nid_postfix() = 0;
     RequireFailure(socketpair_nid_postfix(guestAfUnix, guestSockDgram, 0, unmappedHigh), posixEfault);
+
+    int live[2]{};
+    Require(socketpair_nid_postfix(guestAfUnix, guestSockDgram, 0, live) == 0);
+    int expected[2]{};
+    Require(socketpair_nid_postfix(guestAfUnix, guestSockDgram, 0, expected) == 0);
+    Require(close_nid_postfix(expected[0]) == 0);
+    Require(close_nid_postfix(expected[1]) == 0);
+    for (char marker = 'a'; marker <= 'd'; ++marker) {
+        Require(send_nid_postfix(live[0], &marker, 1, 0) == 1);
+        RequireFailure(socketpair_nid_postfix(guestAfUnix, guestSockDgram | guestSockNonblock, 0, unmappedLow), posixEfault);
+        int recovered[2]{};
+        Require(socketpair_nid_postfix(guestAfUnix, guestSockDgram, 0, recovered) == 0);
+        for (int i = 0; i < 2; ++i) {
+            Require(recovered[i] == expected[i]);
+            Require((fcntl_nid_postfix(recovered[i], getFlags) & nonBlocking) == 0);
+            Require(close_nid_postfix(recovered[i]) == 0);
+        }
+        char received = 0;
+        Require(recv_nid_postfix(live[1], &received, 1, 0) == 1 && received == marker);
+    }
+    Require(close_nid_postfix(live[0]) == 0);
+    Require(close_nid_postfix(live[1]) == 0);
 }
 
 void AuditStreamSocketPair() {

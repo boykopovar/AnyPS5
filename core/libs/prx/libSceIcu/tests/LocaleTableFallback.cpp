@@ -162,18 +162,21 @@ struct FallbackCase {
     std::int32_t expectedNullLength = -1;
 };
 
+void CheckLineOrientation();
+
 void CheckFallback() {
     static_assert(std::is_same_v<decltype(&uloc_getTableStringWithFallback_nid_postfix),
                                  const char16_t* (APS5_VABI*)(const char*, const char*, const char*, const char*,
                                                               const char*, std::int32_t*, std::int32_t*)>);
 
     const std::vector<std::uint32_t> root = BuildBundle({
-        {"Countries", {{"US", u"root-country"}}}, {"layout", {{"ltr", u"left-to-right"}}}});
+        {"Countries", {{"US", u"root-country"}}}, {"layout", {{"lines", u"top-to-bottom"}, {"ltr", u"left-to-right"}}}});
     const std::vector<std::uint32_t> de = BuildBundle({
-        {"Countries", {{"RS", u"replacement"}}}, {"labels", {{"none", u"\u2205\u2205\u2205"}, {"yes", u"ja"}}}});
-    const std::vector<std::uint32_t> sr = BuildBundle({{"Countries", {{"RS", u"serbia"}}}});
+        {"Countries", {{"RS", u"replacement"}}}, {"labels", {{"none", u"\u2205\u2205\u2205"}, {"yes", u"ja"}}},
+        {"layout", {{"lines", u"right-to-left"}}}});
+    const std::vector<std::uint32_t> sr = BuildBundle({{"Countries", {{"RS", u"serbia"}}}, {"layout", {{"lines", u"diagonal"}}}});
     const std::vector<std::uint32_t> deXx = BuildNestedBundle();
-    const std::vector<std::uint32_t> en = BuildBundle({{"layout", {{"rtl", u"right-to-left"}}}});
+    const std::vector<std::uint32_t> en = BuildBundle({{"layout", {{"lines", u"bottom-to-top"}, {"rtl", u"right-to-left"}}}});
     const std::vector<std::uint32_t> ptBr = BuildBundle({{"Countries", {{"Fallback", u"de"}}}});
     const DataPackage package{
         {{sizeof(DataHeader), 0xda, 0x27}, {sizeof(UDataInfo), 0, U_IS_BIG_ENDIAN, U_CHARSET_FAMILY,
@@ -285,6 +288,89 @@ void CheckFallback() {
     });
     RequireThrows([&] { uloc_getTableStringWithFallback_nid_postfix(nullptr, "de", nullptr, nullptr, "yes", nullptr, &code); });
     Require(code == 0, "throwing calls keep the status untouched");
+
+    CheckLineOrientation();
+}
+
+void CheckLineOrientation() {
+    static_assert(std::is_same_v<decltype(&uloc_getLineOrientation_nid_postfix),
+                                 std::int32_t (APS5_VABI*)(const char*, std::int32_t*)>);
+
+    struct LineCase {
+        const char* locale;
+        std::int32_t expected;
+        std::int32_t expectedStatus;
+    };
+    constexpr LineCase cases[] = {
+        {"de", ULOC_LAYOUT_RTL, U_ZERO_ERROR},
+        {"de_AT", ULOC_LAYOUT_RTL, U_USING_FALLBACK_WARNING},
+        {"en", ULOC_LAYOUT_BTT, U_ZERO_ERROR},
+        {"en_US", ULOC_LAYOUT_BTT, U_USING_FALLBACK_WARNING},
+        {"root", ULOC_LAYOUT_TTB, U_ZERO_ERROR},
+        {"sr", ULOC_LAYOUT_UNKNOWN, U_INTERNAL_PROGRAM_ERROR},
+    };
+    for (const auto& item : cases) {
+        for (const std::int32_t incoming : {static_cast<std::int32_t>(U_ZERO_ERROR),
+                                            static_cast<std::int32_t>(U_USING_DEFAULT_WARNING)}) {
+            std::int32_t guestStatus = incoming;
+            const std::int32_t guest = uloc_getLineOrientation_nid_postfix(item.locale, &guestStatus);
+            UErrorCode hostStatus = static_cast<UErrorCode>(incoming);
+            const std::int32_t host = uloc_getLineOrientation(item.locale, &hostStatus);
+            Require(guest == host, "line orientation matches native ICU");
+            Require(guestStatus == static_cast<std::int32_t>(hostStatus), "line orientation status matches native ICU");
+            if (incoming == U_ZERO_ERROR) {
+                Require(guest == item.expected, "line orientation value");
+                Require(guestStatus == item.expectedStatus, "line orientation status");
+            }
+        }
+    }
+
+    const std::string longLocale = "de@x=" + std::string(200, 'a');
+    std::int32_t longStatus = 0;
+    Require(uloc_getLineOrientation_nid_postfix(longLocale.c_str(), &longStatus) == ULOC_LAYOUT_UNKNOWN,
+            "a canonical locale ID past ULOC_FULLNAME_CAPACITY has no orientation");
+    Require(longStatus == U_BUFFER_OVERFLOW_ERROR, "a canonical locale ID past ULOC_FULLNAME_CAPACITY overflows");
+
+    for (const std::int32_t failure : {1, 5, 15, 0x7fffffff}) {
+        std::int32_t status = failure;
+        Require(uloc_getLineOrientation_nid_postfix("de", &status) == ULOC_LAYOUT_UNKNOWN,
+                "a failing status returns unknown");
+        Require(status == failure, "a failing status stays unchanged");
+    }
+
+    for (const char* moduleDefault : {"de", "de@collation=phonebook"}) {
+        std::int32_t defaultStatus = 0;
+        uloc_setDefault_nid_postfix(moduleDefault, &defaultStatus);
+        Require(defaultStatus == 0, "the module default is set");
+        std::int32_t nullStatus = 0;
+        Require(uloc_getLineOrientation_nid_postfix(nullptr, &nullStatus) == ULOC_LAYOUT_RTL,
+                "a null locale uses the module default");
+        for (const char* id : {"i-default_US", "i-default.utf8", "i-default@currency=EUR"}) {
+            std::int32_t guestStatus = 0;
+            Require(uloc_getLineOrientation_nid_postfix(id, &guestStatus) == ULOC_LAYOUT_RTL,
+                    "i-default resolves to the module default");
+            UErrorCode hostStatus = U_ZERO_ERROR;
+            uloc_getLineOrientation(std::string_view(id) == "i-default@currency=EUR" ? "de@currency=EUR" : moduleDefault, &hostStatus);
+            Require(guestStatus == static_cast<std::int32_t>(hostStatus), "i-default status matches the module default's");
+        }
+        for (const char* tag : {"i-default", "i-default-extra"}) {
+            std::int32_t guestStatus = 0;
+            const std::int32_t guest = uloc_getLineOrientation_nid_postfix(tag, &guestStatus);
+            UErrorCode hostStatus = U_ZERO_ERROR;
+            const std::int32_t host = uloc_getLineOrientation(tag, &hostStatus);
+            Require(guest == ULOC_LAYOUT_BTT && guest == host, "an i-default language tag is the English private use locale");
+            Require(guestStatus == static_cast<std::int32_t>(hostStatus), "an i-default language tag status matches native ICU");
+        }
+    }
+    std::int32_t resetStatus = 0;
+    uloc_setDefault_nid_postfix(nullptr, &resetStatus);
+    Require(resetStatus == 0, "the module default is reset");
+
+    std::int32_t status = 0;
+    RequireThrows([&] { uloc_getLineOrientation_nid_postfix("de", nullptr); });
+    RequireThrows([&] { uloc_getLineOrientation_nid_postfix("de", reinterpret_cast<std::int32_t*>(0x10)); });
+    RequireThrows([&] { uloc_getLineOrientation_nid_postfix(reinterpret_cast<const char*>(0x10), &status); });
+    Require(status == 0, "an unreadable locale leaves the status untouched");
 }
 
 }

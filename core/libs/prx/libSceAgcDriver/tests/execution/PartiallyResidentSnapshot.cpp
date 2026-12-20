@@ -389,6 +389,66 @@ void LargeTracked(const Context& context, ReservedSurface& surface, std::size_t 
     surface.Decommit(0, committedBytes);
 }
 
+void SmallTracked(const Context& context, ReservedSurface& surface) {
+    constexpr std::uint32_t before = 0x5a5a5a5au;
+    constexpr std::uint32_t stored = 0x13579bdfu;
+    const auto address = surface.Address();
+    const auto words = Descriptor(address);
+    surface.Commit(0, SurfaceBytes);
+    std::memset(surface.Data(), 0x5a, SurfaceBytes);
+    surfaceBegin = address;
+    surfaceEnd = address + SurfaceBytes;
+    std::shared_ptr<Texture> previous;
+    const auto sample = [&](const std::string& when, bool compared, bool same) {
+        AgcDriver::GuestMemory::BumpCollectEpoch();
+        surfaceReads = 0;
+        auto texture = CachedSampledTexture(context, words);
+        Require(texture != nullptr && !texture->ViewsStorageImage(), "the small tracked surface was not sampled through a snapshot " + when);
+        const auto reads = surfaceReads.load();
+        if (compared && reads == 0) throw std::runtime_error("the small tracked surface was not read again " + when);
+        if (!compared && reads != 0) throw std::runtime_error("the small tracked surface was read again " + when + " although nothing marked it written (" + std::to_string(reads) + " reads)");
+        if (previous != nullptr && same != (texture == previous)) throw std::runtime_error(std::string("sampling the small tracked surface ") + when + (same ? " replaced the snapshot" : " kept the stale snapshot"));
+        const auto held = TextureCacheUsage();
+        Require(held.snapshotBytes == 0 && held.digestEntries == 1 && held.digestBytes < SurfaceBytes, "the sampled cache retained a full host snapshot " + when);
+        previous = texture;
+    };
+    AgcDriver::GuestMemory::SetFlushHook(&CountReads);
+    try {
+        sample("at its first use", true, false);
+        sample("again", false, true);
+        AgcDriver::GuestMemory::MarkWritten(address + 0x200, 4);
+        sample("after a driver store of the bytes already there", true, true);
+        sample("after the compare that followed the driver store", false, true);
+        auto* same = static_cast<volatile std::uint8_t*>(surface.Data()) + 2 * BlockBytes + 0x40;
+        *same = *same;
+        sample("after a CPU store of the bytes already there", true, true);
+        sample("after the compare that followed that store", false, true);
+        *reinterpret_cast<volatile std::uint32_t*>(surface.Data()) = stored;
+        AgcDriver::GuestMemory::BumpCollectEpoch();
+        const auto written = CachedSampledTexture(context, words);
+        Require(written != nullptr, "the small tracked surface was not sampled after a CPU write");
+        const auto texels = FetchTexels(context, *written, Side);
+        Require(texels.front() == stored, "the GPU read the old texel of the small tracked surface after a CPU write");
+        Require(std::all_of(texels.begin() + 1, texels.end(), [](std::uint32_t texel) { return texel == before; }), "the GPU read texels of the small tracked surface the CPU write did not store");
+        Require(written != previous, "the small tracked surface kept its snapshot object after a CPU write");
+        previous = written;
+        sample("after the upload of the written surface", false, true);
+#ifdef _WIN32
+        AgcDriver::GuestMemory::Unwatch(address, SurfaceBytes);
+        Require(!AgcDriver::GuestMemory::Watched(address, SurfaceBytes) && AgcDriver::GuestMemory::UntrackedHint(address, SurfaceBytes) != 0, "the small surface did not leave the write watch with an untracked hint");
+        sample("after it left the write watch unchanged", true, true);
+        sample("after the compare that followed the unwatch", false, true);
+        surface.Data()[0x100] = 0x11;
+        sample("after a CPU write outside the write watch", true, false);
+        sample("after the re-read outside the write watch", false, true);
+#endif
+    } catch (...) {
+        AgcDriver::GuestMemory::SetFlushHook(nullptr);
+        throw;
+    }
+    AgcDriver::GuestMemory::SetFlushHook(nullptr);
+}
+
 #ifdef _WIN32
 void UntrackedHint(const Context& context, ReservedSurface& surface) {
     const auto address = surface.Address();
@@ -950,6 +1010,7 @@ int main(int argc, char** argv) {
                 LargeTracked(context, surface, LargeSurfaceBytes);
                 LargeTracked(context, surface, BlockBytes);
             } else if (argc == 2 && std::string_view(argv[1]) == "--pending-stores") PendingStores(context, surface);
+            else if (mode == "--small-tracked") SmallTracked(context, surface);
             else if (argc == 2 && std::string_view(argv[1]) == "--compared-shared") {
 #ifdef _WIN32
                 ComparedShared(context);

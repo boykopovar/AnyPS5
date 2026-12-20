@@ -58,6 +58,13 @@ struct ImageSampleLayout {
     std::uint32_t gradY = NoImageComponent;
 };
 
+struct F32NanSource {
+    std::uint32_t bits = 0;
+    std::uint32_t magnitude = 0;
+    std::uint32_t nan = 0;
+    std::uint32_t defaultPayload = 0;
+};
+
 struct F32Class {
     std::uint32_t bits = 0;
     std::uint32_t nan = 0;
@@ -80,10 +87,21 @@ struct SpirvTableImageVariable {
     std::uint32_t variable = 0;
 };
 
+struct SpirvSwizzleSelector {
+    std::uint32_t selector = 0;
+    std::uint32_t index = 0;
+    std::uint32_t channel = 0;
+    std::uint32_t one = 0;
+};
+
 struct SpirvTableAccess {
     std::uint32_t element = 0;
     std::uint32_t dword3 = 0;
+    std::array<SpirvSwizzleSelector, 4> swizzle{};
+    std::uint32_t modeSelector = 0;
+    std::vector<std::pair<std::uint32_t, const ImageResource*>> conversionModes;
     std::uint32_t samplerElement = 0;
+    std::uint32_t samplerHasIntegerBorder = 0;
     bool active = false;
     bool uniform = false;
     bool bindless = false;
@@ -101,9 +119,24 @@ struct SpirvBindlessProbe {
     std::uint32_t unreadable = 0;
 };
 
+struct SpirvInlineSite {
+    std::size_t offset = 0;
+    std::size_t words = 0;
+    std::uint32_t result = 0;
+    std::uint32_t merge = 0;
+    std::vector<std::uint32_t> arguments;
+    std::vector<std::uint32_t> defined;
+};
+
+struct SpirvOutlinedRegion {
+    std::uint32_t function = 0;
+    std::vector<SpirvInlineSite> sites;
+};
+
 struct SpirvEmitterState {
     const ImageResource* runtimeImage = nullptr;
     SpirvTableAccess tableAccess;
+    std::map<std::vector<std::uint32_t>, SpirvOutlinedRegion> outlinedRegions;
     SpirvEmitterState(const IrProgram& program, const ShaderStageInputInfo& inputInfo);
 
     SpirvModule module;
@@ -118,6 +151,7 @@ struct SpirvEmitterState {
     std::uint32_t hostSubgroupSize = 0;
     bool splitSubgroup = false;
     bool spannedWave = false;
+    bool narrowWave = false;
     bool spannedAnySubgroup = false;
     bool spannedShuffleThroughMemory = false;
     bool narrowReadFirstLaneExchange = false;
@@ -125,6 +159,7 @@ struct SpirvEmitterState {
     std::uint32_t narrowReadFirstLaneVariable = 0;
     bool bdaSpanReadInline = false;
     std::uint32_t splitWaves = 1;
+    bool allowBdaLookupUnroll = false;
     std::uint32_t spannedExchangeVariable = 0;
     std::uint32_t spannedBallotVariable = 0;
     std::uint32_t spannedBallotParityVariable = 0;
@@ -181,6 +216,7 @@ struct SpirvEmitterState {
         std::uint32_t guard = 0;
     };
     std::map<std::vector<std::uint32_t>, std::vector<FaultCheckEntry>> faultChecks;
+    std::unordered_map<std::uint32_t, std::unordered_set<const IrBlock*>> checkedSrtGuards;
     std::unordered_map<const IrBlock*, const IrBlock*> faultDominators;
     bool faultCheckDedup = false;
     struct BufferLengthCacheEntry {
@@ -213,8 +249,9 @@ struct SpirvEmitterState {
     bool f16DenormPreserveEmitted = false;
     std::uint32_t dot2F32F16Function = 0;
     std::uint32_t fmaScaleF32Function = 0;
-    std::uint32_t reciprocalCorrectionFunction = 0;
-    std::array<std::uint32_t, 3> reciprocalTables {};
+    std::array<std::uint32_t, 3> datapathTables {};
+    std::array<std::uint32_t, 3> transcendentalTables {};
+    std::array<std::uint32_t, 4> transcendentalFunctions {};
     std::map<std::pair<bool, std::uint32_t>, std::uint32_t> interpolateFunctions;
     std::map<std::pair<bool, std::uint32_t>, std::uint32_t> fastInterpolateFunctions;
     bool integerInterpolation = false;
@@ -324,6 +361,8 @@ struct SpirvEmitterState {
     std::uint32_t meshCull = 0;
     std::uint32_t entryLabel = 0;
     std::uint32_t currentLabel = 0;
+    std::uint32_t f32NanSourceLabel = 0;
+    std::unordered_map<std::uint32_t, F32NanSource> f32NanSources;
     const IrBlock* currentBlock = nullptr;
     std::uint32_t pixelValidMaskVariable = 0;
     std::vector<std::uint32_t> mergeValueVariables;
