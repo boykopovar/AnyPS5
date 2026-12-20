@@ -384,6 +384,7 @@ int main() {
         GuestBlock cleared(ClearedMips(), ResidentBytes(ClearedMips()));
         const auto clearedAboveMinLod = ClearedTextureBytes(context, cleared.Texels(), MinLodLevel);
         const auto clearedWhole = ClearedTextureBytes(context, cleared.Texels(), 0u);
+        device->WaitIdle();
         Require(clearedAboveMinLod != 0 && clearedAboveMinLod == clearedWhole, "sparse texture levels: a cleared texture with levels 0 and 1 unmapped holds " + std::to_string(clearedAboveMinLod) + " bytes at MIN_LOD 2 and " + std::to_string(clearedWhole) + " at MIN_LOD 0; the clear covers every level, so it must be made whole");
         const auto first = SampleTexture(*device, streamed.Texels(), MinLodLevel, "levels above the minimum LOD unmapped");
         const auto full = SampleTexture(*device, whole.Texels(), MinLodLevel, "every level mapped");
