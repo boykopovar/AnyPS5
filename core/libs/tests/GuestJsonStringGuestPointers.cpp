@@ -1,13 +1,12 @@
 #include "prx/libSceJson2/include/Api.hpp"
+#include "prx/libc/include/General.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <exception>
 #include <map>
-#include <stdexcept>
 
 #ifdef _WIN32
 #include <windows.h>
@@ -41,7 +40,7 @@ void ExpectThrow(TCall&& call, int line) {
     bool threw = false;
     try {
         call();
-    } catch (const std::exception&) {
+    } catch (const GuestFaultError&) {
         threw = true;
     }
     Require(threw, line);

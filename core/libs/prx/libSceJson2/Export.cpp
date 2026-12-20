@@ -635,7 +635,7 @@ void Construct(Array& array, Array* guestTarget = nullptr, const char* function 
     array.items->head = NewArrayHead();
     array.items->SetOwner(nullptr);
 }
-void Destroy(String& string);
+void Destroy(String& string, const void* guestOwner = nullptr);
 void BindChildren(Value& value);
 void AssignNode(Value& destination, const Value& source, const Value* sourceKey = nullptr);
 void TransferPayload(Value& destination, Value& source);
@@ -1122,14 +1122,15 @@ void CopyInto(Value& destination, const Value& source, const Value* sourceKey);
 
 void SetDefaultHeaderRetired(ValueType type, const void* owner, bool retired);
 
-void Destroy(String& s) {
+void Destroy(String& s, const void* guestOwner) {
     if (!s.text) return;
     ClearText(s);
-    SetDefaultHeaderRetired(TypeString, &s, true);
+    const void* owner = guestOwner ? guestOwner : static_cast<const void*>(&s);
+    SetDefaultHeaderRetired(TypeString, owner, true);
     PoisonText(*s.text);
     Release(s.text);
     s.text = nullptr;
-    SetDefaultHeaderRetired(TypeString, &s, false);
+    SetDefaultHeaderRetired(TypeString, owner, false);
 }
 void Destroy(Array& a, Array* guestTarget = nullptr, const char* function = nullptr) {
     if (!a.items) return;
@@ -2128,6 +2129,9 @@ Text LoadGuestJsonText(const Text* source, const char* function) {
         if (text.length == std::numeric_limits<std::uint32_t>::max() ||
             !GuestBufferReadable(text.characters, static_cast<std::size_t>(text.length) + 1))
             FaultGuestJsonString(function);
+        char terminator = 0;
+        if (!GuestCopyIn_nid_no_patch(&terminator, text.characters + text.length, 1) || terminator != 0)
+            FaultGuestJsonString(function);
     }
     return text;
 }
@@ -3120,29 +3124,29 @@ std::size_t _ZN3sce4Json6String4nposE = static_cast<std::size_t>(-1);
 
 void APS5_VABI _ZN3sce4Json6StringC1Ev(String* self) {
     RequireGuestJsonStringStorage(self, __func__);
-    String local{};
-    Construct(local, std::string_view{});
-    StoreGuestJsonString(self, local, __func__);
+    ScopedString local{std::string_view{}};
+    StoreGuestJsonString(self, local.string, __func__);
+    local.string = {};
 }
 void APS5_VABI _ZN3sce4Json6StringC1EPKc(String* self, const char* text) {
     RequireGuestJsonStringStorage(self, __func__);
     std::size_t length = 0;
     if (text && !GuestTextLength(text, length)) text = nullptr;
-    String local{};
-    Construct(local, text ? std::string_view{text, length} : std::string_view{""});
-    StoreGuestJsonString(self, local, __func__);
+    ScopedString local{text ? std::string_view{text, length} : std::string_view{""}};
+    StoreGuestJsonString(self, local.string, __func__);
+    local.string = {};
 }
 void APS5_VABI _ZN3sce4Json6StringC1ERKS1_(String* self, const String* other) {
     const auto source = LoadGuestJsonString(other, __func__);
     RequireGuestJsonStringStorage(self, __func__);
     if (GuestRangesOverlap(self, sizeof(String), other, sizeof(String))) FaultGuestJsonString(__func__);
-    String local{};
-    Construct(local, source);
-    StoreGuestJsonString(self, local, __func__);
+    ScopedString local{source};
+    StoreGuestJsonString(self, local.string, __func__);
+    local.string = {};
 }
 void APS5_VABI _ZN3sce4Json6StringD1Ev(String* self) {
     auto local = LoadWritableGuestJsonString(self, __func__, true);
-    Destroy(local);
+    Destroy(local, self);
     StoreGuestJsonString(self, local, __func__);
 }
 String* APS5_VABI _ZN3sce4Json6StringaSERKS1_(String* self, const String* other) {
@@ -3222,10 +3226,10 @@ String* APS5_VABI _ZNK3sce4Json6String6substrEmm(String* result, const String* s
     if (position > source.size()) throw std::out_of_range("sce::Json::String::substr: position past the end");
     RequireGuestJsonStringStorage(result, __func__);
     if (GuestRangesOverlap(result, sizeof(String), self, sizeof(String))) FaultGuestJsonString(__func__);
-    String local{};
-    Construct(local, std::string_view{});
-    AssignText(local, source.substr(position, length), true);
-    StoreGuestJsonString(result, local, __func__);
+    ScopedString local{std::string_view{}};
+    AssignText(local.string, source.substr(position, length), true);
+    StoreGuestJsonString(result, local.string, __func__);
+    local.string = {};
     return result;
 }
 char APS5_VABI _ZNK3sce4Json6String2atEm(const String* self, std::size_t index) {
