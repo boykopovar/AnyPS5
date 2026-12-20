@@ -272,11 +272,16 @@ void CheckB2AdditionalCtorsAndGetcat(bool hasLibrary) {
     Require(FaultsAsGuest([] { libSceLibcInternalInventory_184_nid_no_patch(nullptr); }), "char time_get D1 null faults");
     Require(FaultsAsGuest([] { libSceLibcInternalInventory_192_nid_no_patch(nullptr); }), "wide time_get D1 null faults");
     GuestLocale::Facet* nullCat = nullptr;
-    Require(Throws([&] { _ZNSt8time_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEE7_GetcatEPPKNSt6locale5facetEPKS5__nid_postfix(&nullCat, nullptr); }), "wide time_get _Getcat null locale throws");
+    Require(FaultsAsGuest([&] { _ZNSt8time_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEE7_GetcatEPPKNSt6locale5facetEPKS5__nid_postfix(&nullCat, nullptr); }), "wide time_get _Getcat null locale faults");
+    const GuestLocale::Implementation* noImplementation = nullptr;
+    const std::uint64_t beforeEmptyName = NotImplementedCalls_nid_no_patch();
+    Require(Throws([&] { _ZNSt8time_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEE7_GetcatEPPKNSt6locale5facetEPKS5__nid_postfix(&nullCat, &noImplementation); }), "wide time_get _Getcat asks _Locinfo for the empty name of a locale without implementation");
+    Require(nullCat == nullptr && NotImplementedCalls_nid_no_patch() == beforeEmptyName, "wide time_get _Getcat does not report a locale without implementation through NotImplemented");
     Require(FaultsAsGuest([] { _ZNSt8time_putIcSt19ostreambuf_iteratorIcSt11char_traitsIcEEEC1Em_nid_postfix(nullptr, 0); }), "char time_put C1Em null faults");
     TimePutCharStorage tmpPutChar{};
-    Require(Throws([&] { _ZNSt8time_putIcSt19ostreambuf_iteratorIcSt11char_traitsIcEEE5_InitERKSt8_Locinfo_nid_postfix(nullptr, &info); }), "char time_put _Init null self throws");
-    Require(Throws([&] { _ZNSt8time_putIcSt19ostreambuf_iteratorIcSt11char_traitsIcEEE5_InitERKSt8_Locinfo_nid_postfix(&tmpPutChar.base, nullptr); }), "char time_put _Init null locinfo throws");
+    Require(FaultsAsGuest([&] { _ZNSt8time_putIcSt19ostreambuf_iteratorIcSt11char_traitsIcEEE5_InitERKSt8_Locinfo_nid_postfix(nullptr, &info); }), "char time_put _Init null self faults");
+    _ZNSt8time_putIcSt19ostreambuf_iteratorIcSt11char_traitsIcEEE5_InitERKSt8_Locinfo_nid_postfix(&tmpPutChar.base, nullptr);
+    Require(std::memcmp(&tmpPutChar.names, expectedTimes, sizeof(*expectedTimes)) == 0, "char time_put _Init reads the names without the _Locinfo");
     Require(Throws([] { _ZNSt8time_putIcSt19ostreambuf_iteratorIcSt11char_traitsIcEEED0Ev_nid_postfix(nullptr); }), "char time_put D0 null throws");
     Require(Throws([] { libSceLibcInternalInventory_197_nid_no_patch(); }), "unsupported wide time_put constructor remains throwing");
     Require(Throws([] { libSceLibcInternalInventory_198_nid_no_patch(); }), "unsupported wide time_put constructor remains throwing");
@@ -390,8 +395,11 @@ void CheckGroup1ConstructionAndLifetime() {
     Require(putBaseFromLocinfo.base.vtable == putFromLocinfo.base.vtable && putBaseFromLocinfo.base.references == 4 && putBaseFromLocinfo.base.reserved == 0,
         "time_put<char> C2 locinfo ctor sets the facet header as C1 does");
     Require(std::memcmp(&putBaseFromLocinfo.names, expectedTimes, sizeof(*expectedTimes)) == 0, "time_put<char> C2 locinfo ctor populates TimeInfo");
-    Require(Throws([&] { _ZNSt8time_putIcSt19ostreambuf_iteratorIcSt11char_traitsIcEEEC2ERKSt8_Locinfom_nid_postfix(nullptr, &info, 0); }), "time_put<char> C2 locinfo ctor null self throws");
-    Require(Throws([&] { _ZNSt8time_putIcSt19ostreambuf_iteratorIcSt11char_traitsIcEEEC2ERKSt8_Locinfom_nid_postfix(&putBaseFromLocinfo.base, nullptr, 0); }), "time_put<char> C2 locinfo ctor null locinfo throws");
+    Require(FaultsAsGuest([&] { _ZNSt8time_putIcSt19ostreambuf_iteratorIcSt11char_traitsIcEEEC2ERKSt8_Locinfom_nid_postfix(nullptr, &info, 0); }), "time_put<char> C2 locinfo ctor null self faults");
+    TimePutCharStorage putBaseWithoutLocinfo{};
+    _ZNSt8time_putIcSt19ostreambuf_iteratorIcSt11char_traitsIcEEEC2ERKSt8_Locinfom_nid_postfix(&putBaseWithoutLocinfo.base, nullptr, 6);
+    Require(putBaseWithoutLocinfo.base.vtable == putFromLocinfo.base.vtable && putBaseWithoutLocinfo.base.references == 6 &&
+        std::memcmp(&putBaseWithoutLocinfo.names, expectedTimes, sizeof(*expectedTimes)) == 0, "time_put<char> C2 locinfo ctor does not read the _Locinfo");
 
     GuestTm tm{};
     tm.tm_year = 126;
@@ -429,8 +437,11 @@ void CheckGroup1ConstructionAndLifetime() {
     Require(Throws([&] { _ZNSt8time_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEEC2EPKcm_nid_postfix(&invalidStorage.base, "en_US", 0); }), "wide time_get C2 non-C name throws");
     Require(FaultsAsGuest([] { _ZNSt8time_getIcSt19istreambuf_iteratorIcSt11char_traitsIcEEED2Ev_nid_postfix(nullptr); }), "char time_get D2 null faults");
     Require(FaultsAsGuest([] { _ZNSt8time_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEED2Ev_nid_postfix(nullptr); }), "wide time_get D2 null faults");
-    Require(Throws([&] { _ZNSt8time_putIcSt19ostreambuf_iteratorIcSt11char_traitsIcEEEC1ERKSt8_Locinfom_nid_postfix(nullptr, &info, 0); }), "char time_put C1 null self throws");
-    Require(Throws([&] { _ZNSt8time_putIcSt19ostreambuf_iteratorIcSt11char_traitsIcEEEC1ERKSt8_Locinfom_nid_postfix(&putFromLocinfo.base, nullptr, 0); }), "char time_put C1 null locinfo throws");
+    Require(FaultsAsGuest([&] { _ZNSt8time_putIcSt19ostreambuf_iteratorIcSt11char_traitsIcEEEC1ERKSt8_Locinfom_nid_postfix(nullptr, &info, 0); }), "char time_put C1 null self faults");
+    TimePutCharStorage putWithoutLocinfo{};
+    _ZNSt8time_putIcSt19ostreambuf_iteratorIcSt11char_traitsIcEEEC1ERKSt8_Locinfom_nid_postfix(&putWithoutLocinfo.base, nullptr, 2);
+    Require(putWithoutLocinfo.base.vtable == putFromLocinfo.base.vtable && putWithoutLocinfo.base.references == 2 &&
+        std::memcmp(&putWithoutLocinfo.names, expectedTimes, sizeof(*expectedTimes)) == 0, "char time_put C1 does not read the _Locinfo");
     Require(FaultsAsGuest([] { _ZNSt8time_putIcSt19ostreambuf_iteratorIcSt11char_traitsIcEEEC2Em_nid_postfix(nullptr, 0); }), "char time_put C2 null self faults");
     Require(FaultsAsGuest([] { _ZNSt8time_putIwSt19ostreambuf_iteratorIwSt11char_traitsIwEEEC1Em_nid_postfix(nullptr, 0); }), "wide time_put C1 null self faults");
     GuestLocale::Facet reinitWideFacet{nullptr, 4, 0};
@@ -438,9 +449,12 @@ void CheckGroup1ConstructionAndLifetime() {
     Require(reinitWideFacet.vtable == &putWideVtable->facet && reinitWideFacet.references == 4, "wide time_put _Init installs vtable without touching references");
     _ZNSt8time_putIwSt19ostreambuf_iteratorIwSt11char_traitsIwEEE5_InitERKSt8_Locinfo_nid_postfix(&putWideGuarded.base, &info);
     Require(putWideGuarded.base.vtable != nullptr && putWideGuarded.base.references == 4 && putWideGuarded.guard == expectedGuard, "wide time_put _Init preserves guarded storage");
-    Require(Throws([&] { _ZNSt8time_putIwSt19ostreambuf_iteratorIwSt11char_traitsIwEEE5_InitERKSt8_Locinfo_nid_postfix(nullptr, &info); }), "wide time_put _Init null self throws");
-    Require(Throws([&] { _ZNSt8time_putIwSt19ostreambuf_iteratorIwSt11char_traitsIwEEE5_InitERKSt8_Locinfo_nid_postfix(&putWideGuarded.base, nullptr); }), "wide time_put _Init null locinfo throws");
-    Require(NotImplementedCalls_nid_no_patch() > before, "error paths reported via NotImplemented");
+    Require(FaultsAsGuest([&] { _ZNSt8time_putIwSt19ostreambuf_iteratorIwSt11char_traitsIwEEE5_InitERKSt8_Locinfo_nid_postfix(nullptr, &info); }), "wide time_put _Init null self faults");
+    GuestLocale::Facet wideWithoutLocinfo{nullptr, 8, 0};
+    _ZNSt8time_putIwSt19ostreambuf_iteratorIwSt11char_traitsIwEEE5_InitERKSt8_Locinfo_nid_postfix(&wideWithoutLocinfo, nullptr);
+    Require(wideWithoutLocinfo.vtable == &putWideVtable->facet && wideWithoutLocinfo.references == 8, "wide time_put _Init does not read the _Locinfo");
+    Require(FaultsAsGuest([] { _ZNSt8time_putIcSt19ostreambuf_iteratorIcSt11char_traitsIcEEED0Ev_nid_postfix(nullptr); }), "char time_put D0 null faults");
+    Require(NotImplementedCalls_nid_no_patch() == before, "construction error paths fault or throw without NotImplemented");
 }
 
 template<typename TChar>

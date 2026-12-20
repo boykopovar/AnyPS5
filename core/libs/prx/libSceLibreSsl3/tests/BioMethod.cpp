@@ -29,7 +29,7 @@
 #else
 #include <sys/mman.h>
 #include <unistd.h>
-#ifdef __linux__
+#if defined(__linux__) || defined(__APPLE__)
 #include <sys/resource.h>
 #endif
 #endif
@@ -72,10 +72,14 @@ void RequireInvalidArgumentPreservingErrno(TAction action, std::source_location 
 }
 
 long PeakKilobytes() {
-#ifdef __linux__
+#if defined(__linux__) || defined(__APPLE__)
     rusage usage{};
     getrusage(RUSAGE_SELF, &usage);
+#ifdef __APPLE__
+    return usage.ru_maxrss / 1024;
+#else
     return usage.ru_maxrss;
+#endif
 #else
     return 0;
 #endif

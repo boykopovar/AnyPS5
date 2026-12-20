@@ -159,11 +159,12 @@ void AuditSecurityTopLevelAndMibBounds() {
     Require(*__error_nid_postfix() == PosixEnoent);
     Require(length == sizeof(mibBuf) && Untouched(mibBuf, sizeof(mibBuf)));
 
-    Require(Throws([&] {
-        int writeVal = 1;
-        std::size_t len = sizeof(mibBuf);
-        sysctl_nid_postfix(securityMib, 3, mibBuf, &len, &writeVal, sizeof(writeVal));
-    }));
+    const int writeVal = 1;
+    length = sizeof(mibBuf);
+    *__error_nid_postfix() = 13;
+    Require(sysctl_nid_postfix(securityMib, 3, mibBuf, &length, &writeVal, sizeof(writeVal)) == -1);
+    Require(*__error_nid_postfix() == PosixEnoent);
+    Require(length == sizeof(mibBuf) && Untouched(mibBuf, sizeof(mibBuf)));
 
     const int unknownKernMib[] = {1, 9999};
     Require(Throws([&] {
