@@ -14,6 +14,7 @@
 #include "prx/libc/include/ApplicationHeap.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/FileStream.hpp"
+#include "prx/libc/include/General.hpp"
 #include <algorithm>
 #include <cctype>
 #include <chrono>
@@ -589,6 +590,49 @@ static void TestMimeFileGuestPath() {
     Require(remove_nid_postfix(guestPath.c_str()) == 0);
 }
 
+static void TestHttpPostTransfer() {
+    guest_curl_httppost* form = nullptr;
+    guest_curl_httppost* last = nullptr;
+    Require(curl_formadd_nid_postfix(&form, &last, CURLFORM_COPYNAME, "first", CURLFORM_COPYCONTENTS, "alpha", CURLFORM_END) == CURL_FORMADD_OK);
+    static const char binaryContents[] = {'b', '\0', 'c'};
+    Require(curl_formadd_nid_postfix(&form, &last, CURLFORM_COPYNAME, "second", CURLFORM_PTRCONTENTS, binaryContents,
+        CURLFORM_CONTENTSLENGTH, std::int64_t{3}, CURLFORM_CONTENTTYPE, "application/x-test", CURLFORM_END) == CURL_FORMADD_OK);
+
+    auto* easy = curl_easy_init_nid_postfix();
+    Require(easy != nullptr);
+    Server server;
+    const std::string url = "http://127.0.0.1:" + std::to_string(server.port) + "/";
+    std::string responseBody;
+    Require(curl_easy_setopt_nid_postfix(easy, CURLOPT_URL, url.c_str()) == CURLE_OK);
+    Require(curl_easy_setopt_nid_postfix(easy, CURLOPT_HTTPPOST, form) == CURLE_OK);
+    Require(curl_easy_setopt_nid_postfix(easy, CURLOPT_NOPROXY, "*") == CURLE_OK);
+    Require(curl_easy_setopt_nid_postfix(easy, CURLOPT_HTTP_VERSION, static_cast<std::int64_t>(CURL_HTTP_VERSION_1_0)) == CURLE_OK);
+    Require(curl_easy_setopt_nid_postfix(easy, CURLOPT_TIMEOUT, static_cast<std::int64_t>(10)) == CURLE_OK);
+    Require(curl_easy_setopt_nid_postfix(easy, CURLOPT_WRITEFUNCTION, Write) == CURLE_OK);
+    Require(curl_easy_setopt_nid_postfix(easy, CURLOPT_WRITEDATA, &responseBody) == CURLE_OK);
+    auto* duplicate = curl_easy_duphandle_nid_postfix(easy);
+    Require(duplicate != nullptr);
+    curl_easy_cleanup_nid_postfix(easy);
+    Require(curl_easy_setopt_nid_postfix(duplicate, CURLOPT_WRITEDATA, &responseBody) == CURLE_OK);
+    Require(curl_easy_perform_nid_postfix(duplicate) == CURLE_OK);
+
+    const std::string& request = server.Request();
+    const std::size_t requestHeaderEnd = request.find("\r\n\r\n");
+    Require(requestHeaderEnd != std::string::npos);
+    Require(request.starts_with("POST / "));
+    const auto parts = SplitMultipartParts(request.substr(requestHeaderEnd + 4), ExtractMultipartBoundary(request.substr(0, requestHeaderEnd)));
+    Require(parts.size() == 2);
+    Require(parts[0].find("Content-Disposition: form-data; name=\"first\"") != std::string::npos);
+    Require(parts[0].ends_with("\r\n\r\nalpha"));
+    Require(parts[1].find("Content-Disposition: form-data; name=\"second\"") != std::string::npos);
+    Require(parts[1].find("Content-Type: application/x-test") != std::string::npos);
+    Require(parts[1].ends_with(std::string("\r\n\r\nb\0c", 7)));
+
+    curl_easy_reset_nid_postfix(duplicate);
+    curl_easy_cleanup_nid_postfix(duplicate);
+    curl_formfree_nid_postfix(form);
+}
+
 #ifndef _WIN32
 static CURLcode PerformThroughEnvironmentProxy() {
     auto* easy = curl_easy_init_nid_postfix();
@@ -628,6 +672,77 @@ static void TestInternalLookupsReadGuestEnvironment() {
     for (const char* name : names) Require(unsetenv_nid_postfix(name) == 0);
     for (const auto& [name, value] : savedHost) Require(::setenv(name.c_str(), value.c_str(), 1) == 0);
 }
+
+static void TestNetrcFromGuestHome() {
+    const char* savedHome = getenv_nid_postfix("HOME");
+    const bool hadHome = savedHome != nullptr;
+    const std::string saved = hadHome ? savedHome : "";
+    const std::string directory = "/anyps5-curl-home-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    Require(mkdir_nid_postfix(directory.c_str(), 0755) == 0);
+    const std::string netrc = directory + "/.netrc";
+    WriteGuestFile(netrc, "machine 127.0.0.1 login guest password secret\n");
+    Require(setenv_nid_postfix("HOME", directory.c_str(), 1) == 0);
+
+    auto* easy = curl_easy_init_nid_postfix();
+    Require(easy != nullptr);
+    Server server;
+    const std::string url = "http://127.0.0.1:" + std::to_string(server.port) + "/";
+    std::string responseBody;
+    Require(curl_easy_setopt_nid_postfix(easy, CURLOPT_URL, url.c_str()) == CURLE_OK);
+    Require(curl_easy_setopt_nid_postfix(easy, CURLOPT_NOPROXY, "*") == CURLE_OK);
+    Require(curl_easy_setopt_nid_postfix(easy, CURLOPT_HTTP_VERSION, static_cast<std::int64_t>(CURL_HTTP_VERSION_1_0)) == CURLE_OK);
+    Require(curl_easy_setopt_nid_postfix(easy, CURLOPT_TIMEOUT, static_cast<std::int64_t>(10)) == CURLE_OK);
+    Require(curl_easy_setopt_nid_postfix(easy, CURLOPT_NETRC, static_cast<std::int64_t>(CURL_NETRC_REQUIRED)) == CURLE_OK);
+    Require(curl_easy_setopt_nid_postfix(easy, CURLOPT_WRITEFUNCTION, Write) == CURLE_OK);
+    Require(curl_easy_setopt_nid_postfix(easy, CURLOPT_WRITEDATA, &responseBody) == CURLE_OK);
+    const auto result = static_cast<CURLcode>(curl_easy_perform_nid_postfix(easy));
+    curl_easy_cleanup_nid_postfix(easy);
+
+    Require(hadHome ? setenv_nid_postfix("HOME", saved.c_str(), 1) == 0 : unsetenv_nid_postfix("HOME") == 0);
+    Require(remove_nid_postfix(netrc.c_str()) == 0);
+    Require(rmdir_nid_postfix(directory.c_str()) == 0);
+    Require(result == CURLE_OK);
+    const std::string& request = server.Request();
+    const auto headers = SplitLinesCrlf(request.substr(0, request.find("\r\n\r\n")));
+    Require(HasExactHeader(headers, "Authorization: Basic Z3Vlc3Q6c2VjcmV0"));
+}
+
+static void TestAmbiguousGuestHome() {
+    const std::string directory = "/anyps5-curl-case-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    Require(mkdir_nid_postfix(directory.c_str(), 0755) == 0);
+    const auto host = ResolvePath_nid_no_patch(directory.c_str());
+    Require(std::filesystem::create_directory(host / "Home"));
+    const bool caseSensitive = std::filesystem::create_directory(host / "HOME");
+    if (caseSensitive) {
+        const char* savedHome = getenv_nid_postfix("HOME");
+        const bool hadHome = savedHome != nullptr;
+        const std::string saved = hadHome ? savedHome : "";
+        Require(setenv_nid_postfix("HOME", (directory + "/home").c_str(), 1) == 0);
+
+        auto* easy = curl_easy_init_nid_postfix();
+        Require(easy != nullptr);
+        Server server;
+        const std::string url = "http://127.0.0.1:" + std::to_string(server.port) + "/";
+        std::string responseBody;
+        Require(curl_easy_setopt_nid_postfix(easy, CURLOPT_URL, url.c_str()) == CURLE_OK);
+        Require(curl_easy_setopt_nid_postfix(easy, CURLOPT_NOPROXY, "*") == CURLE_OK);
+        Require(curl_easy_setopt_nid_postfix(easy, CURLOPT_HTTP_VERSION, static_cast<std::int64_t>(CURL_HTTP_VERSION_1_0)) == CURLE_OK);
+        Require(curl_easy_setopt_nid_postfix(easy, CURLOPT_TIMEOUT, static_cast<std::int64_t>(10)) == CURLE_OK);
+        Require(curl_easy_setopt_nid_postfix(easy, CURLOPT_NETRC, static_cast<std::int64_t>(CURL_NETRC_OPTIONAL)) == CURLE_OK);
+        Require(curl_easy_setopt_nid_postfix(easy, CURLOPT_WRITEFUNCTION, Write) == CURLE_OK);
+        Require(curl_easy_setopt_nid_postfix(easy, CURLOPT_WRITEDATA, &responseBody) == CURLE_OK);
+        const auto result = static_cast<CURLcode>(curl_easy_perform_nid_postfix(easy));
+        curl_easy_cleanup_nid_postfix(easy);
+
+        Require(hadHome ? setenv_nid_postfix("HOME", saved.c_str(), 1) == 0 : unsetenv_nid_postfix("HOME") == 0);
+        Require(std::filesystem::remove(host / "HOME"));
+        Require(result == CURLE_OK);
+        const std::string& request = server.Request();
+        Require(request.find("Authorization:") == std::string::npos);
+    }
+    Require(std::filesystem::remove(host / "Home"));
+    Require(rmdir_nid_postfix(directory.c_str()) == 0);
+}
 #endif
 
 int main() {
@@ -650,6 +765,8 @@ int main() {
     TestGuestFileOptions();
 #ifndef _WIN32
     TestInternalLookupsReadGuestEnvironment();
+    TestNetrcFromGuestHome();
+    TestAmbiguousGuestHome();
 #endif
     auto* easy = curl_easy_init_nid_postfix();
     Require(easy);
@@ -807,6 +924,7 @@ int main() {
     std::filesystem::remove(uploadPath);
     TestMimeBase64Transfer();
     TestMimeFileGuestPath();
+    TestHttpPostTransfer();
     curl_global_cleanup_nid_postfix();
 #ifdef _WIN32
     WSACleanup();

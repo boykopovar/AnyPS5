@@ -5,6 +5,7 @@
 #include <cstdlib>
 #include <initializer_list>
 #include <stdexcept>
+#include <string_view>
 #ifdef _WIN32
 #include <windows.h>
 #else
@@ -15,6 +16,16 @@
 static constexpr int SCE_OK = 0;
 
 static void Require(bool value) { if (!value) std::abort(); }
+
+template<typename TCall>
+static bool Faults(TCall call) {
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        return std::string_view(error.what()).find("faults on") != std::string_view::npos;
+    }
+    return false;
+}
 
 class GuardPage {
 public:
@@ -156,7 +167,8 @@ int main() {
     std::size_t size = 0;
     int state = 0;
     KernelCpumask mask = 0;
-    Require(scePthreadAttrGetaffinity(&attr, nullptr) == SCE_KERNEL_ERROR_EINVAL);
+    Require(Faults([] { scePthreadAttrInit(nullptr); }));
+    Require(Faults([&] { scePthreadAttrGetaffinity(&attr, nullptr); }));
     Require(scePthreadAttrGetsolosched(&attr, nullptr) == SCE_KERNEL_ERROR_EINVAL);
     Require(scePthreadAttrGetstacksize(&attr, nullptr) == SCE_KERNEL_ERROR_EINVAL);
     Require(scePthreadAttrGetdetachstate(&attr, nullptr) == SCE_KERNEL_ERROR_EINVAL);
