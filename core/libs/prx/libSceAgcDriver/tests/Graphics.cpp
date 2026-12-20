@@ -9081,6 +9081,12 @@ void sampledGammaAllocationTests() {
                     made = true;
                     Require(((image.flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT) != 0) == skip, "ordinary sRGB images must stay immutable; only SKIP_DEGAMMA requests mutable images");
                 }
+                if (skip) {
+                    AgcDriver::Graphics::Recorder recorder(context);
+                    recorder.Activate();
+                    const std::array<AgcDriver::Graphics::CompiledShader, 2> stages{{{ShaderRecompiler::ShaderStage::Vertex, &vertex, 0}, {ShaderRecompiler::ShaderStage::Fragment, &fragment, 0}}};
+                    Require(resources.Revalidate(stages), "a SKIP_DEGAMMA sampled set was not proved current");
+                }
                 if (skip || before == 0u) Require(made, "a first-use sRGB allocation or its SKIP-capable replacement was not created");
             }
         } catch (...) {
