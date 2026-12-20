@@ -339,6 +339,30 @@ static Outcome PauseAfterTheGuestDeadlineLeavesTheChainLimit() {
     return woke && slept >= milliseconds(4650) && slept < milliseconds(5000) ? Outcome::Held : Outcome::Released;
 }
 
+static std::atomic<int> watchPhase{0};
+static std::uint64_t watchEntryNanos = 0;
+
+static void HoldBeforeTheWatch() {
+    if (watchPhase.load() != 0) return;
+    watchEntryNanos = KernelGuestClockNanos_nid_no_patch();
+    watchPhase.store(1);
+    Require(WaitUntilTrue([] { return watchPhase.load() == 2; }, milliseconds(10000)));
+}
+
+static void PauseBeforeTheWatchIsNotCredited() {
+    watchPhase.store(0);
+    SetBeforeGuestSleepWatchHookForTesting(&HoldBeforeTheWatch);
+    Sleeper sleeper(Usleep500);
+    Require(WaitUntilTrue([] { return watchPhase.load() == 1; }, milliseconds(5000)));
+    SetBeforeGuestSleepWatchHookForTesting(nullptr);
+    const auto entered = std::chrono::nanoseconds(watchEntryNanos);
+    Require(WaitUntilTrue([&] { return std::chrono::nanoseconds(KernelGuestClockNanos_nid_no_patch()) >= entered + milliseconds(520); }, milliseconds(5000)));
+    PauseGuestClockFor(milliseconds(600));
+    watchPhase.store(2);
+    Require(WaitFor(sleeper.done, milliseconds(5000)));
+    Require(LastHeldSleepPausedCreditForTesting() < 300000000ULL);
+}
+
 int main(int argc, char** argv) {
     Require(argc == 2);
     const std::string_view mode = argv[1];
@@ -352,6 +376,7 @@ int main(int argc, char** argv) {
         RequireHeld([] { return PausedSleepHoldsAStallBeforeItsGuestDeadline(Usleep500, milliseconds(500)); });
         RequireHeld([] { return PausedSleepHoldsAStallBeforeItsGuestDeadline(Nanosleep600, milliseconds(600)); });
         RequireHeld(PauseAfterTheGuestDeadlineLeavesTheChainLimit);
+        PauseBeforeTheWatchIsNotCredited();
         return 0;
     }
     Require(mode == "ordinary");

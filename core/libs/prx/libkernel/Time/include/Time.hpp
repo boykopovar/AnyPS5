@@ -41,6 +41,8 @@ extern "C" {
     std::uint64_t GuestSleepHoldEntriesForTesting();
     std::uint64_t HoldingGuestSleepsForTesting();
     std::uint64_t ChainHoldingGuestSleepsForTesting();
+    void SetBeforeGuestSleepWatchHookForTesting(void (*hook)());
+    std::uint64_t LastHeldSleepPausedCreditForTesting();
 #endif
 
     bool KernelGuestClockPauseEnabled_nid_no_patch();

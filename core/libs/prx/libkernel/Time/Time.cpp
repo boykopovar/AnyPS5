@@ -151,39 +151,6 @@ GuestClockPause& ClockPause() {
     return pause;
 }
 
-class WatchedGuestDeadline {
-public:
-    explicit WatchedGuestDeadline(std::uint64_t deadline) {
-        watch.deadline = deadline;
-        auto& pause = ClockPause();
-        std::lock_guard lock(pause.mutex);
-        watch.next = pause.deadlines;
-        if (watch.next != nullptr) watch.next->previous = &watch;
-        pause.deadlines = &watch;
-    }
-
-    ~WatchedGuestDeadline() {
-        auto& pause = ClockPause();
-        std::lock_guard lock(pause.mutex);
-        if (watch.previous != nullptr) watch.previous->next = watch.next;
-        else pause.deadlines = watch.next;
-        if (watch.next != nullptr) watch.next->previous = watch.previous;
-    }
-
-    WatchedGuestDeadline(const WatchedGuestDeadline&) = delete;
-    WatchedGuestDeadline& operator=(const WatchedGuestDeadline&) = delete;
-
-    std::uint64_t PausedNanosAtDeadline() const {
-        auto& pause = ClockPause();
-        std::lock_guard lock(pause.mutex);
-        if (watch.passed) return watch.pausedAtDeadline;
-        return pause.paused.load() ? RawMonotonicNanos() - pause.pausedAt.load() : pause.pausedNanos.load();
-    }
-
-private:
-    GuestDeadlineWatch watch;
-};
-
 struct OpenStall {
     std::uint64_t guest = 0;
     std::uint64_t host = 0;
@@ -200,6 +167,8 @@ struct HostStall {
     std::uint64_t chaining = 0;
 #ifdef APS5_SLEEP_HOLD_TESTING
     std::uint64_t waitEntries = 0;
+    std::atomic<void (*)()> beforeWatch{nullptr};
+    std::atomic<std::uint64_t> pausedCredit{0};
 #endif
 };
 
@@ -522,6 +491,42 @@ std::uint64_t SleepDeadline(std::uint64_t start, std::uint64_t nanos) {
     return start + std::min(nanos, std::numeric_limits<std::uint64_t>::max() - start);
 }
 
+class WatchedGuestDeadline {
+public:
+    explicit WatchedGuestDeadline(std::uint64_t nanos) {
+        auto& pause = ClockPause();
+        std::lock_guard lock(pause.mutex);
+        pausedBefore = KernelGuestClockPausedNanos_nid_no_patch();
+        watch.deadline = SleepDeadline(PausedRawMonotonicNanos(), nanos);
+        watch.next = pause.deadlines;
+        if (watch.next != nullptr) watch.next->previous = &watch;
+        pause.deadlines = &watch;
+    }
+
+    ~WatchedGuestDeadline() {
+        auto& pause = ClockPause();
+        std::lock_guard lock(pause.mutex);
+        if (watch.previous != nullptr) watch.previous->next = watch.next;
+        else pause.deadlines = watch.next;
+        if (watch.next != nullptr) watch.next->previous = watch.previous;
+    }
+
+    WatchedGuestDeadline(const WatchedGuestDeadline&) = delete;
+    WatchedGuestDeadline& operator=(const WatchedGuestDeadline&) = delete;
+
+    std::uint64_t Deadline() const { return watch.deadline; }
+
+    std::uint64_t PausedNanosBeforeDeadline() const {
+        auto& pause = ClockPause();
+        std::lock_guard lock(pause.mutex);
+        return (watch.passed ? watch.pausedAtDeadline : KernelGuestClockPausedNanos_nid_no_patch()) - pausedBefore;
+    }
+
+private:
+    GuestDeadlineWatch watch;
+    std::uint64_t pausedBefore = 0;
+};
+
 bool StallChainContinues(const HostStall& stall, std::uint64_t now) {
     return !stall.open.empty() || (stall.lastChainEnd != 0 && now - stall.lastChainEnd < STALL_CHAIN_GAP_NANOS);
 }
@@ -565,14 +570,19 @@ void SleepThroughHostStalls(std::uint64_t nanos, bool cancelHostStall, TSleep sl
         afterSleep();
         return;
     }
-    const auto pausedBefore = KernelGuestClockPausedNanos_nid_no_patch();
     const auto hostDeadline = SleepDeadline(TimedWait::NowNanos(), nanos);
-    const auto deadline = SleepDeadline(PausedRawMonotonicNanos(), nanos);
-    const WatchedGuestDeadline watched(deadline);
-    SleepGuestUntil(deadline, cancelHostStall, sleep);
+#ifdef APS5_SLEEP_HOLD_TESTING
+    if (const auto hook = Stall().beforeWatch.load()) hook();
+#endif
+    const WatchedGuestDeadline watched(nanos);
+    SleepGuestUntil(watched.Deadline(), cancelHostStall, sleep);
     afterSleep();
     const int savedErrno = errno;
-    HoldForHostStall(deadline, SleepDeadline(hostDeadline, watched.PausedNanosAtDeadline() - pausedBefore), cancelHostStall);
+    const auto pausedCredit = watched.PausedNanosBeforeDeadline();
+#ifdef APS5_SLEEP_HOLD_TESTING
+    Stall().pausedCredit.store(pausedCredit);
+#endif
+    HoldForHostStall(watched.Deadline(), SleepDeadline(hostDeadline, pausedCredit), cancelHostStall);
     errno = savedErrno;
 }
 
@@ -936,6 +946,14 @@ std::uint64_t ChainHoldingGuestSleepsForTesting() {
     auto& stall = Stall();
     std::lock_guard lock(stall.mutex);
     return stall.chaining;
+}
+
+void SetBeforeGuestSleepWatchHookForTesting(void (*hook)()) {
+    Stall().beforeWatch.store(hook);
+}
+
+std::uint64_t LastHeldSleepPausedCreditForTesting() {
+    return Stall().pausedCredit.load();
 }
 #endif
 
