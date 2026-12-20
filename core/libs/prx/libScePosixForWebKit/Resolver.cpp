@@ -518,11 +518,14 @@ void StoreNameInfoGuest(void* destination, const void* source, std::size_t bytes
 
 int HexName(const unsigned char* bytes, std::size_t size, char* host, std::size_t hostLength) {
     if (!host) NullHostName();
-    if (FormatOverflows(host, hostLength)) return 6;
     char* out = host;
     *out = '\0';
     std::size_t remaining = NameInfoWriteCapacity(hostLength);
     for (std::size_t index = 0; index < size; ++index) {
+        if (FormatOverflows(out, hostLength)) {
+            *host = '\0';
+            return 6;
+        }
         const int written = std::snprintf(out, remaining, "%s%02x", index ? ":" : "", bytes[index]);
         if (written < 0 || remaining == 0 || static_cast<std::size_t>(written) >= remaining ||
             static_cast<std::size_t>(written) >= hostLength) {
@@ -865,6 +868,8 @@ int APS5_VABI getnameinfo_nid_postfix(const void* address, std::uint32_t length,
             StoreNameInfoGuest(service, &nul, 1);
         }
         if (!host) return format(bytes, host, hostLength);
+        const bool localNoWrite = format == LocalName && (!hostLength || bytes[0] == 1);
+        if (localNoWrite) return format(bytes, host, hostLength);
         std::array<char, NameInfoHostCapacity> staged{};
         const std::size_t stagedBytes = hostLength == 0 ? 1 :
             (hostLength > NameInfoHostCapacity ? NameInfoHostCapacity : hostLength);

@@ -140,6 +140,10 @@ int main() {
     Require(getnameinfo_nid_postfix(local, 8, host, sizeof(host), nullptr, 0, 0) == 0);
     Require(std::strcmp(host, "/var/s") == 0);
     RequireGuestFault([&] { getnameinfo_nid_postfix(local, 8, hosts.End(), 16, nullptr, 0, 0); });
+    unsigned char shortLocal[]{1, 1, '/'};
+    std::memset(host, 'H', sizeof(host));
+    Require(getnameinfo_nid_postfix(shortLocal, 3, host, 1026, nullptr, 0, 0) == 0);
+    Require(host[0] == 'H');
 
     Pages linkPages;
     auto* link = reinterpret_cast<unsigned char*>(linkPages.End(9));
@@ -150,6 +154,11 @@ int main() {
     Require(getnameinfo_nid_postfix(link, 9, host, sizeof(host), nullptr, 0, 0) == 0);
     Require(std::strcmp(host, "link#7") == 0);
     RequireGuestFault([&] { getnameinfo_nid_postfix(linkPages.End(), 9, host, sizeof(host), nullptr, 0, 0); });
+    unsigned char emptyHex[]{9, 18, 7, 0, 6, 0, 0, 1, 0};
+    std::memset(host, 'H', sizeof(host));
+    errno = 0;
+    Require(getnameinfo_nid_postfix(emptyHex, 9, host, (std::size_t{1} << 31) + 1, nullptr, 0, 0) == 0);
+    Require(host[0] == '\0' && host[1] == 'H' && errno == 0);
 
     Require(getnameinfo_nid_postfix(nullptr, 16, host, sizeof(host), nullptr, 0, 10) == 4);
     std::puts("getnameinfo guest access tests passed");
