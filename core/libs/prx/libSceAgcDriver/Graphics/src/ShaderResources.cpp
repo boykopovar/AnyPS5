@@ -877,9 +877,8 @@ std::uint64_t storageBudget(const Context& context, std::uint64_t required = 0, 
     if (calculatedAt != nullptr) calculatedAt->reset();
     const auto forced = forcedCacheBudget();
     const auto unread = [&] {
-        const auto ceiling = TextureCacheBudget(context.BudgetMemory());
-        const auto budget = forced != 0 ? forced : ceiling;
-        if (cachedLimit != nullptr) *cachedLimit = std::max(budget, ceiling);
+        const auto budget = forced != 0 ? forced : TextureCacheBudget(context.BudgetMemory());
+        if (cachedLimit != nullptr) *cachedLimit = budget;
         return budget;
     };
     if (forced != 0 && !MemoryAccounting::Enabled()) return unread();
@@ -927,7 +926,7 @@ std::uint64_t storageBudget(const Context& context, std::uint64_t required = 0, 
             }
         }
         budget = forced != 0 ? forced : cached.budget;
-        const auto limit = std::max(budget, forced != 0 ? TextureCacheBudget(context.BudgetMemory()) : cached.ceiling);
+        const auto limit = forced != 0 ? forced : std::max(cached.budget, cached.ceiling);
         if (cachedLimit != nullptr) *cachedLimit = limit;
         if (reported) {
             snapshot.selectedBudget = budget;
@@ -2225,16 +2224,23 @@ std::shared_ptr<StorageTexture> cachedStorageTexture(const Context& context, std
                 const bool heapOver = required > budget;
                 const bool limitOver = storageCacheBytes(context.device) + entry.accounted > cachedLimit;
                 const bool atAllocationLimit = !configuredCap && cache.entries.size() >= allocations;
-                if (!heapOver && !limitOver && (cache.entries.size() < cap || (!atAllocationLimit && capped == StorageCapEvictionsPerSurface))) break;
+                const bool budgetOver = heapOver || limitOver;
+                const bool countOver = cache.entries.size() >= cap && (atAllocationLimit || capped != StorageCapEvictionsPerSurface);
+                if (!budgetOver && !countOver) break;
                 const auto back = std::prev(scan);
                 const bool overBudget = (heapOver && relievesHeap(*back)) || (limitOver && back->key.device == context.device);
-                if ((heapOver || limitOver) && !overBudget) {
+                if (budgetOver && !overBudget && !countOver) {
                     scan = back;
                     continue;
                 }
-                if (!overBudget && !atAllocationLimit && !configuredCap && GuestMemory::GpuMutex().HeldByThisThread() && back->lastHold == cache.hold) break;
+                const bool keptFromCap = !overBudget && !atAllocationLimit && ((!configuredCap && GuestMemory::GpuMutex().HeldByThisThread() && back->lastHold == cache.hold) ||
+                    (present != 0u && back->lastPresent + StorageTexture::CapIdlePresents >= present));
+                if (keptFromCap) {
+                    if (!budgetOver) break;
+                    scan = back;
+                    continue;
+                }
                 if (!overBudget && !atAllocationLimit && present != 0u) {
-                    if (back->lastPresent + StorageTexture::CapIdlePresents >= present) break;
                     if (back->texture->ProvedPresent() + StorageTexture::CapIdlePresents >= present) {
                         back->lastPresent = present;
                         back->lastSubmission = Recorder::SubmittedBatches();
@@ -2266,11 +2272,11 @@ std::shared_ptr<StorageTexture> cachedStorageTexture(const Context& context, std
                     if (!overBudget) ++capped;
                 }
             }
-            countStorageBytes(cache, entry, true);
             texture = entry.texture;
             cache.entries.push_front(std::move(entry));
             cache.index[key] = cache.entries.begin();
             cache.byImage[texture.get()] = cache.entries.begin();
+            countStorageBytes(cache, cache.entries.front(), true);
             texture->SetCached(true);
             counters.storageCreated.fetch_add(1, std::memory_order_relaxed);
             if (profile) LookupOutcomes::Add(LookupOutcomes::StorageMade, start);
