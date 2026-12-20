@@ -128,6 +128,7 @@ struct ForwardedExports {
     decltype(&FT_Done_FreeType_nid_postfix) finish;
     decltype(&FT_Library_Version_nid_postfix) version;
     decltype(&FT_New_Memory_Face_nid_postfix) newMemoryFace;
+    decltype(&FT_New_Face_nid_postfix) newFace;
     decltype(&FT_Done_Face_nid_postfix) doneFace;
     decltype(&FT_Set_Pixel_Sizes_nid_postfix) pixelSizes;
     decltype(&FT_Request_Size_nid_postfix) requestSize;
@@ -688,6 +689,69 @@ void OpenTypeValidation() {
     check(layout, 0);
     check(malformed, -1);
     Require(forwarded.finish(library) == 0 && FT_Done_FreeType(native) == 0, "release OpenType validation libraries");
+}
+
+const std::filesystem::path& GuestAppRoot() {
+    static const std::filesystem::path root = [] {
+        const auto path = std::filesystem::temp_directory_path() / ("anyps5-freetype-ot-app-" + std::to_string(std::random_device{}()));
+        Require(std::filesystem::create_directories(path / "app0"), "create the guest app0 directory");
+        return path;
+    }();
+    return root;
+}
+
+std::vector<unsigned char> TypographicMetricsFont() {
+    return FontFixture::BuildFont(1, {{"OS/2", FontFixture::Words({0, 500, 400, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                                                                   0xC0, 0x20, 0x7E, 900, -300, 100, 1100, 300})}});
+}
+
+void RequireHorizontalHeaderMetrics(FreeType::GuestFaceRec* face, const char* message) {
+    Require(face && face->ascender == 800 && face->descender == -200 && face->height == 1000 && face->max_advance_height == 1000, message);
+    Require(forwarded.pixelSizes(face, 0, 18) == 0 && face->size->metrics.ascender == 960 && face->size->metrics.descender == -256 &&
+                face->size->metrics.height == 1152,
+            "size metrics scale the hhea line metrics as FreeType 2.4.11 does");
+    Require(forwarded.doneFace(face) == 0, "release line metrics face");
+}
+
+void LineMetrics() {
+    const auto bytes = TypographicMetricsFont();
+    FT_Library native = nullptr;
+    FT_Face oracle = nullptr;
+    Require(FT_Init_FreeType(&native) == 0 && FT_New_Memory_Face(native, bytes.data(), static_cast<FT_Long>(bytes.size()), 0, &oracle) == 0,
+            "open line metrics oracle");
+    Require(oracle->ascender == 900 && oracle->descender == -300 && oracle->height == 1300, "the bundled FreeType reads the typographic line metrics");
+    Require(FT_Done_Face(oracle) == 0 && FT_Done_FreeType(native) == 0, "release line metrics oracle");
+
+    FreeType::GuestLibrary* library = nullptr;
+    Require(forwarded.init(&library) == 0 && library, "initialize line metrics library");
+    FreeType::GuestFaceRec* face = nullptr;
+    Require(forwarded.newMemoryFace(library, bytes.data(), static_cast<std::int64_t>(bytes.size()), 0, &face) == 0, "open line metrics memory face");
+    RequireHorizontalHeaderMetrics(face, "FT_New_Memory_Face keeps the hhea line metrics of a USE_TYPO_METRICS font as FreeType 2.4.11 does");
+
+    FreeType::GuestOpenArgs args{};
+    args.flags = FT_OPEN_MEMORY;
+    args.memory_base = bytes.data();
+    args.memory_size = static_cast<std::int64_t>(bytes.size());
+    face = nullptr;
+    Require(forwarded.open(library, &args, 0, &face) == 0, "open line metrics face through FT_Open_Face");
+    RequireHorizontalHeaderMetrics(face, "FT_Open_Face keeps the hhea line metrics of a USE_TYPO_METRICS font as FreeType 2.4.11 does");
+
+    const auto& root = GuestAppRoot();
+    const auto path = root / "app0" / "typo.ttf";
+    {
+        std::ofstream file(path, std::ios::binary);
+        file.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+        Require(static_cast<bool>(file), "write line metrics font");
+    }
+    const auto previous = std::filesystem::current_path();
+    std::filesystem::current_path(root);
+    face = nullptr;
+    const int error = forwarded.newFace(library, "/app0/typo.ttf", 0, &face);
+    std::filesystem::current_path(previous);
+    Require(std::filesystem::remove(path), "remove line metrics font");
+    Require(error == 0, "open line metrics face through FT_New_Face");
+    RequireHorizontalHeaderMetrics(face, "FT_New_Face keeps the hhea line metrics of a USE_TYPO_METRICS font as FreeType 2.4.11 does");
+    Require(forwarded.finish(library) == 0, "release line metrics library");
 }
 
 void Synthesis() {
@@ -1489,7 +1553,9 @@ int main(int argc, char** argv) {
         Resolve(forwarded.qrealloc, library, patched, "KVbmKCGGowg", "FT_QRealloc_nid_postfix");
         Resolve(forwarded.getModule, dependency, patched, "swrIPzOxcmM", "FT_Get_Module_nid_postfix");
         Resolve(forwarded.removeModule, library, patched, "5ipBcLYVc2k", "FT_Remove_Module_nid_postfix");
-        Resolve(forwarded.open, library, patched, "OeNH41MA2Vs", "FT_Open_Face_nid_postfix");
+        Resolve(forwarded.open, library, patched, "OeNH41MA2Vs", "sceFreeTypeOtOpenFace_nid_no_patch");
+        Resolve(forwarded.newFace, library, patched, "j-uMQE+unFY", "sceFreeTypeOtNewFace_nid_no_patch");
+        Resolve(forwarded.newMemoryFace, library, patched, "40Wa2neSLM0", "sceFreeTypeOtNewMemoryFace_nid_no_patch");
         Resolve(forwarded.oblique, library, patched, "wBKAYO7yEXw", "FT_GlyphSlot_Oblique_nid_postfix");
         Resolve(forwarded.embolden, library, patched, "73vg+nRH68g", "sceFreeTypeOtGlyphSlotEmbolden_nid_no_patch");
         Resolve(forwarded.renderGlyph, library, patched, "TCRmigbq7lc", "FT_Render_Glyph_nid_postfix");
@@ -1501,6 +1567,7 @@ int main(int argc, char** argv) {
         TrueTypeGxValidation();
         OpenTypeValidation();
         Synthesis();
+        LineMetrics();
         Emboldening();
     }
     AttachMetrics(library, dependency, patched);
@@ -1624,10 +1691,8 @@ void AttachMetrics(void* library, void* dependency, bool patched) {
     Resolve(release, dependency, patched, "OgFczHko0w8", "FT_Done_Face_nid_postfix");
     Resolve(kerning, dependency, patched, "LPtlB241JSg", "FT_Get_Kerning_nid_postfix");
 
-    const auto root = std::filesystem::temp_directory_path() / ("anyps5-freetype-ot-attach-" + std::to_string(std::random_device{}()));
-    Require(std::filesystem::create_directory(root), "create attach fixture directory");
+    const auto& root = GuestAppRoot();
     const auto app0 = root / "app0";
-    Require(std::filesystem::create_directory(app0), "create app0 for attach fixture");
     const auto path = app0 / "fixture.afm";
     {
         std::ofstream file(path, std::ios::binary);

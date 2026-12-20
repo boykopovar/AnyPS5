@@ -356,7 +356,7 @@ int APS5_VABI FT_Select_Size_nid_postfix(GuestFaceRec* face, std::int32_t strike
     return error;
 }
 
-int APS5_VABI FT_New_Face_nid_postfix(GuestLibrary* library, const char* filepathname, std::int64_t face_index, GuestFaceRec** aface) {
+int APS5_VABI FreeTypeNewFace_nid_no_patch(GuestLibrary* library, const char* filepathname, std::int64_t face_index, GuestFaceRec** aface) {
     if (!filepathname) return FT_Err_Invalid_Argument;
     const std::int64_t faceIndex = OpenFaceIndex(face_index);
     if (!library) return FT_Err_Invalid_Library_Handle;
@@ -371,7 +371,7 @@ int APS5_VABI FT_New_Face_nid_postfix(GuestLibrary* library, const char* filepat
     return PublishFace(library, std::move(face), host, aface, "FT_New_Face");
 }
 
-int APS5_VABI FT_New_Memory_Face_nid_postfix(GuestLibrary* library, const unsigned char* fileBase, std::int64_t fileSize, std::int64_t faceIndex, GuestFaceRec** aface) {
+int APS5_VABI FreeTypeNewMemoryFace_nid_no_patch(GuestLibrary* library, const unsigned char* fileBase, std::int64_t fileSize, std::int64_t faceIndex, GuestFaceRec** aface) {
     if (!fileBase) return FT_Err_Invalid_Argument;
     if (!library) return FT_Err_Invalid_Library_Handle;
     if (fileSize < std::numeric_limits<FT_Long>::min() || fileSize > std::numeric_limits<FT_Long>::max()) {
@@ -384,7 +384,7 @@ int APS5_VABI FT_New_Memory_Face_nid_postfix(GuestLibrary* library, const unsign
     return PublishFace(library, std::move(face), host, aface, "FT_New_Memory_Face");
 }
 
-int APS5_VABI FT_Open_Face_nid_postfix(GuestLibrary* library, const GuestOpenArgs* args, std::int64_t faceIndex, GuestFaceRec** aface) {
+int APS5_VABI FreeTypeOpenFace_nid_no_patch(GuestLibrary* library, const GuestOpenArgs* args, std::int64_t faceIndex, GuestFaceRec** aface) {
     if (!args) return FT_Err_Invalid_Argument;
     if (!library) return FT_Err_Invalid_Library_Handle;
     GuestOpenArgs guestArgs{};
@@ -392,7 +392,7 @@ int APS5_VABI FT_Open_Face_nid_postfix(GuestLibrary* library, const GuestOpenArg
     args = &guestArgs;
     if ((args->flags & FT_OPEN_MEMORY) && (args->flags & FT_OPEN_PATHNAME)) return FT_Err_Invalid_Argument;
     if (args->flags & FT_OPEN_DRIVER) {
-        NotImplemented_nid_no_patch(__func__);
+        NotImplemented_nid_no_patch("FT_Open_Face_nid_postfix");
     }
     std::vector<FT_Parameter> parameters;
     if (args->flags & FT_OPEN_PARAMS) {
@@ -405,7 +405,7 @@ int APS5_VABI FT_Open_Face_nid_postfix(GuestLibrary* library, const GuestOpenArg
             const auto* entry = reinterpret_cast<const void*>(address + i * sizeof(GuestParameter));
             if (!CopyGuestIn(&parameter, entry, sizeof(parameter))) return FT_Err_Invalid_Argument;
             if (parameter.tag != FT_PARAM_TAG_IGNORE_TYPOGRAPHIC_FAMILY && parameter.tag != FT_PARAM_TAG_IGNORE_TYPOGRAPHIC_SUBFAMILY) {
-                NotImplemented_nid_no_patch(__func__);
+                NotImplemented_nid_no_patch("FT_Open_Face_nid_postfix");
             }
             parameters.push_back({static_cast<FT_ULong>(parameter.tag), nullptr});
         }
@@ -452,6 +452,18 @@ int APS5_VABI FT_Open_Face_nid_postfix(GuestLibrary* library, const GuestOpenArg
     const FT_Error error = FT_Open_Face(library->host, &native, static_cast<FT_Long>(OpenFaceIndex(faceIndex)), aface ? &host : nullptr);
     if (error != 0 || !aface) return error;
     return PublishFace(library, std::move(face), host, aface, "FT_Open_Face");
+}
+
+int APS5_VABI FT_New_Face_nid_postfix(GuestLibrary* library, const char* filepathname, std::int64_t face_index, GuestFaceRec** aface) {
+    return FreeTypeNewFace_nid_no_patch(library, filepathname, face_index, aface);
+}
+
+int APS5_VABI FT_New_Memory_Face_nid_postfix(GuestLibrary* library, const unsigned char* fileBase, std::int64_t fileSize, std::int64_t faceIndex, GuestFaceRec** aface) {
+    return FreeTypeNewMemoryFace_nid_no_patch(library, fileBase, fileSize, faceIndex, aface);
+}
+
+int APS5_VABI FT_Open_Face_nid_postfix(GuestLibrary* library, const GuestOpenArgs* args, std::int64_t faceIndex, GuestFaceRec** aface) {
+    return FreeTypeOpenFace_nid_no_patch(library, args, faceIndex, aface);
 }
 
 int APS5_VABI FT_Attach_File_nid_postfix(GuestFaceRec* face, const char* filepathname) {
