@@ -313,6 +313,14 @@ bool StoreGuestMemoryHeap(NpMemoryHeap* heap, const NpMemoryHeap& local) {
     return copied;
 }
 
+bool GuestHeapWritable(void* heap, std::size_t size) {
+    if (heap == nullptr) return false;
+    const int savedErrno = errno;
+    const bool writable = GuestWritable_nid_no_patch(heap, size);
+    errno = savedErrno;
+    return writable;
+}
+
 void* APS5_VABI HeapAllocate(std::size_t size, void* context) {
     NpHeap local{};
     if (!CopyGuestHeap(local, static_cast<const NpHeap*>(context))) return nullptr;
@@ -380,9 +388,11 @@ int InitHeap(NpHeap* heap, void* base, std::size_t size, const char* name) {
 void DestroyHeap(NpHeap* heap) {
     NpHeap local{};
     if (!CopyGuestHeap(local, heap) || local.mspace == nullptr) return;
-    sceLibcMspaceDestroy_nid_postfix(local.mspace);
+    if (!GuestHeapWritable(heap, sizeof(local))) return;
+    void* const mspace = local.mspace;
     local.mspace = nullptr;
-    StoreGuestHeap(heap, local);
+    if (!StoreGuestHeap(heap, local)) return;
+    sceLibcMspaceDestroy_nid_postfix(mspace);
 }
 
 int InitMemoryHeap(NpMemoryHeap* heap, std::uint64_t size, const char* name) {
@@ -407,10 +417,14 @@ int InitMemoryHeap(NpMemoryHeap* heap, std::uint64_t size, const char* name) {
 void DestroyMemoryHeap(NpMemoryHeap* heap) {
     NpMemoryHeap local{};
     if (!CopyGuestMemoryHeap(local, heap)) return;
-    if (local.heap.mspace != nullptr) sceLibcMspaceDestroy_nid_postfix(local.heap.mspace);
-    UnmapKernelMemory(&local.memory);
+    if (!GuestHeapWritable(heap, sizeof(local))) return;
+    void* const mspace = local.heap.mspace;
+    NpKernelMemory memory = local.memory;
     local.heap.mspace = nullptr;
-    StoreGuestMemoryHeap(heap, local);
+    local.memory.address = nullptr;
+    if (!StoreGuestMemoryHeap(heap, local)) return;
+    if (mspace != nullptr) sceLibcMspaceDestroy_nid_postfix(mspace);
+    UnmapKernelMemory(&memory);
 }
 
 NpAllocator MemoryHeapAllocator(NpMemoryHeap* heap) {

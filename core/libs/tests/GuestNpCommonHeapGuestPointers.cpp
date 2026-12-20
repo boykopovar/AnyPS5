@@ -190,5 +190,79 @@ int main() {
     _sceNpAllocatorFree(&memoryAllocator, memoryBlock);
     sceNpMemoryHeapDestroy(&memoryHeap);
 
+    const std::size_t page = PageSize();
+#ifdef _WIN32
+    auto* heapPage = static_cast<std::byte*>(VirtualAlloc(nullptr, page, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    Require(heapPage != nullptr);
+#else
+    auto* heapPage = static_cast<std::byte*>(mmap(nullptr, page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    Require(heapPage != MAP_FAILED);
+#endif
+    auto* readOnlyHeap = reinterpret_cast<NpHeap*>(heapPage);
+    *readOnlyHeap = {};
+    Require(sceNpHeapInit(readOnlyHeap, arena.data(), arena.size(), "readonly") == 0);
+    void* const savedMspace = readOnlyHeap->mspace;
+    Require(savedMspace != nullptr);
+#ifdef _WIN32
+    DWORD previous = 0;
+    Require(VirtualProtect(heapPage, page, PAGE_READONLY, &previous) != 0);
+#else
+    Require(mprotect(heapPage, page, PROT_READ) == 0);
+#endif
+    sceNpHeapDestroy(readOnlyHeap);
+    Require(readOnlyHeap->mspace == savedMspace);
+#ifdef _WIN32
+    Require(VirtualProtect(heapPage, page, PAGE_READWRITE, &previous) != 0);
+#else
+    Require(mprotect(heapPage, page, PROT_READ | PROT_WRITE) == 0);
+#endif
+    void* kept = _sceNpHeapMalloc(readOnlyHeap, 16);
+    Require(kept != nullptr);
+    _sceNpHeapFree(readOnlyHeap, kept);
+    sceNpHeapDestroy(readOnlyHeap);
+    Require(readOnlyHeap->mspace == nullptr);
+
+#ifdef _WIN32
+    auto* memoryPage = static_cast<std::byte*>(VirtualAlloc(nullptr, page, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    Require(memoryPage != nullptr);
+#else
+    auto* memoryPage = static_cast<std::byte*>(mmap(nullptr, page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    Require(memoryPage != MAP_FAILED);
+#endif
+    auto* readOnlyMemoryHeap = reinterpret_cast<NpMemoryHeap*>(memoryPage);
+    *readOnlyMemoryHeap = {};
+    Require(sceNpMemoryHeapInit(readOnlyMemoryHeap, 0x1000, "readonly-memory") == 0);
+    void* const savedMemoryMspace = readOnlyMemoryHeap->heap.mspace;
+    void* const savedAddress = readOnlyMemoryHeap->memory.address;
+    Require(savedMemoryMspace != nullptr && savedAddress != nullptr);
+#ifdef _WIN32
+    Require(VirtualProtect(memoryPage, page, PAGE_READONLY, &previous) != 0);
+#else
+    Require(mprotect(memoryPage, page, PROT_READ) == 0);
+#endif
+    sceNpMemoryHeapDestroy(readOnlyMemoryHeap);
+    Require(readOnlyMemoryHeap->heap.mspace == savedMemoryMspace);
+    Require(readOnlyMemoryHeap->memory.address == savedAddress);
+#ifdef _WIN32
+    Require(VirtualProtect(memoryPage, page, PAGE_READWRITE, &previous) != 0);
+#else
+    Require(mprotect(memoryPage, page, PROT_READ | PROT_WRITE) == 0);
+#endif
+    NpAllocator keptAllocator{};
+    sceNpMemoryHeapGetAllocator(readOnlyMemoryHeap, &keptAllocator);
+    void* keptMemory = _sceNpAllocatorMalloc(&keptAllocator, 16);
+    Require(keptMemory != nullptr);
+    _sceNpAllocatorFree(&keptAllocator, keptMemory);
+    sceNpMemoryHeapDestroy(readOnlyMemoryHeap);
+    Require(readOnlyMemoryHeap->heap.mspace == nullptr);
+    Require(readOnlyMemoryHeap->memory.address == nullptr);
+#ifdef _WIN32
+    VirtualFree(heapPage, 0, MEM_RELEASE);
+    VirtualFree(memoryPage, 0, MEM_RELEASE);
+#else
+    munmap(heapPage, page);
+    munmap(memoryPage, page);
+#endif
+
     return 0;
 }
