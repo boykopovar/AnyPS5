@@ -692,12 +692,17 @@ void MergeBlendTarget(SpirvEmitterState& state, std::size_t entry, std::uint32_t
     const auto stored = EmitStorageImageRead(state, resource, coord, sample);
     std::array<std::uint32_t, 4> source{};
     std::array<std::uint32_t, 4> destination{};
+    const auto low = ConstantF32(state, std::bit_cast<std::uint32_t>(blend.snorm ? -1.0f : 0.0f));
+    const auto high = ConstantF32(state, std::bit_cast<std::uint32_t>(1.0f));
     for (std::uint32_t channel = 0; channel < 4u; ++channel) {
         source[channel] = BlendComponent(state, color, channel);
         destination[channel] = BlendComponent(state, stored, channel);
+        if (blend.clampSource) {
+            const auto clamped = state.module.AllocateId();
+            state.module.AddFunction(spv::OpExtInst, TypeF32(state), clamped, GlslStd450(state), GLSLstd450NClamp, source[channel], low, high);
+            source[channel] = clamped;
+        }
     }
-    const auto low = ConstantF32(state, std::bit_cast<std::uint32_t>(blend.snorm ? -1.0f : 0.0f));
-    const auto high = ConstantF32(state, std::bit_cast<std::uint32_t>(1.0f));
     std::array<std::uint32_t, 4> result{};
     for (std::uint32_t channel = 0; channel < 4u; ++channel) {
         const bool alpha = channel == blend.alphaChannel;

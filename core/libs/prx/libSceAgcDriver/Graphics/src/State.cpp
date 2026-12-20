@@ -2249,7 +2249,8 @@ State DecodeState(const QueueState& queue, bool vertexWorkgroup) {
                 if (!reversed || (color.format != VK_FORMAT_R8G8B8A8_UNORM && color.format != VK_FORMAT_R16G16B16A16_UNORM)) return false;
                 const auto destinationAlpha = [](VkBlendFactor factor) { return factor == VK_BLEND_FACTOR_DST_ALPHA || factor == VK_BLEND_FACTOR_ONE_MINUS_DST_ALPHA || factor == VK_BLEND_FACTOR_SRC_ALPHA_SATURATE; };
                 const auto operation = blendOp((blend >> 5u) & 7u);
-                if (operation == VK_BLEND_OP_MIN || operation == VK_BLEND_OP_MAX) return false;
+                const auto alphaOperation = blendOp((((blend & 0x20000000u) != 0 ? blend >> 16u : blend) >> 5u) & 7u);
+                if (operation == VK_BLEND_OP_MIN || operation == VK_BLEND_OP_MAX || alphaOperation == VK_BLEND_OP_MIN || alphaOperation == VK_BLEND_OP_MAX) return false;
                 auto source = blendFactor(blend & 0x1fu);
                 auto destination = blendFactor((blend >> 8u) & 0x1fu);
                 if (opaqueDestination) {
@@ -2281,6 +2282,7 @@ State DecodeState(const QueueState& queue, bool vertexWorkgroup) {
                 Require(color.samples == 1u && color.packing == ShaderRecompiler::ColorExportPacking::None, "blending a destination alpha factor into a multisampled or packed color target with a reversed component order is not implemented" + where);
                 Require(std::ranges::none_of(result.colors, [&](const ColorTarget& other) { return &other != &color && other.partialWriteMask != 0 && other.partialWriteMask != UnclampedBlendMask; }), "blending a destination alpha factor into a color target with a reversed component order cannot join a partial write of a packed color target in one draw" + where);
                 color.partialWriteMask = UnclampedBlendMask;
+                color.mergeClampsSource = (read(cx, 0x31c + slot * 0xfu) & 0x8000u) != 0;
             } else if (reversed) {
                 const auto translated = translateReversedBlendWith(blend, mapping, color.format, opaqueDestination, [&](std::uint32_t component) { return readFloat(cx, 0x105 + component); });
                 state.srcColorBlendFactor = translated.blend.srcColorBlendFactor;
@@ -2557,6 +2559,7 @@ std::vector<ShaderRecompiler::TargetMerge> ExportTargetMerges(const State& state
         auto& blend = merge.blend;
         blend.enabled = true;
         blend.snorm = SignedNormalizedFormat(color.format);
+        blend.clampSource = color.mergeClampsSource;
         for (std::uint8_t channel = 0; channel < 4u; ++channel) {
             if (((color.componentMapping >> (2u * channel)) & 3u) == 3u) blend.alphaChannel = channel;
         }

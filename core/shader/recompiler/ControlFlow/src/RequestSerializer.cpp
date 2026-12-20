@@ -11,6 +11,7 @@ constexpr std::uint32_t TargetBlendFlag = 1u;
 constexpr std::uint32_t FurtherMergeShift = 1u;
 constexpr std::uint32_t FurtherMergeMask = 7u << FurtherMergeShift;
 constexpr std::uint32_t TargetBlendAlphaChannelFlag = 1u << 4u;
+constexpr std::uint32_t TargetBlendClampSourceFlag = 1u << 5u;
 
 constexpr char kBase64Alphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
@@ -383,7 +384,7 @@ void writePixelInfo(Writer& writer, const ShaderPixelStageInfo& info) {
         writer.WriteBool(merge.depthStencilWrites);
         writer.WriteBool(merge.depthStencilTests);
         const bool movedAlpha = merge.blend.enabled && merge.blend.alphaChannel != 3u;
-        writer.WriteU8(static_cast<std::uint8_t>((merge.blend.enabled ? TargetBlendFlag : 0u) | (movedAlpha ? TargetBlendAlphaChannelFlag : 0u) | (index == 0u ? further << FurtherMergeShift : 0u)));
+        writer.WriteU8(static_cast<std::uint8_t>((merge.blend.enabled ? TargetBlendFlag : 0u) | (movedAlpha ? TargetBlendAlphaChannelFlag : 0u) | (merge.blend.enabled && merge.blend.clampSource ? TargetBlendClampSourceFlag : 0u) | (index == 0u ? further << FurtherMergeShift : 0u)));
         if (merge.blend.enabled) {
             const auto& blend = merge.blend;
             writer.WriteBool(blend.snorm);
@@ -494,7 +495,8 @@ ShaderPixelStageInfo readPixelInfo(Reader& reader, std::uint32_t version) {
         merge.depthStencilWrites = reader.ReadBool();
         merge.depthStencilTests = reader.ReadBool();
         const std::uint32_t flags = version < 55u ? word >> TargetMergeFlagShift : reader.ReadU8();
-        if ((flags & ~(TargetBlendFlag | TargetBlendAlphaChannelFlag | (index == 0u ? FurtherMergeMask : 0u))) != 0u || ((flags & TargetBlendAlphaChannelFlag) != 0u && (flags & TargetBlendFlag) == 0u)) throw std::runtime_error("invalid recompile request target merge mask");
+        const std::uint32_t blendFlags = version >= 69u ? TargetBlendAlphaChannelFlag | TargetBlendClampSourceFlag : 0u;
+        if ((flags & ~(TargetBlendFlag | blendFlags | (index == 0u ? FurtherMergeMask : 0u))) != 0u || ((flags & blendFlags) != 0u && (flags & TargetBlendFlag) == 0u)) throw std::runtime_error("invalid recompile request target merge mask");
         count += (flags & FurtherMergeMask) >> FurtherMergeShift;
         if ((flags & TargetBlendFlag) != 0u) {
             auto& blend = merge.blend;
@@ -509,6 +511,7 @@ ShaderPixelStageInfo readPixelInfo(Reader& reader, std::uint32_t version) {
             blend.writeMask = reader.ReadU8();
             for (std::uint32_t& constant : blend.constants) constant = reader.ReadU32();
             if ((flags & TargetBlendAlphaChannelFlag) != 0u) blend.alphaChannel = reader.ReadU8();
+            blend.clampSource = (flags & TargetBlendClampSourceFlag) != 0u;
         }
         if (version >= 55u) {
             merge.packing = readColorExportPacking(reader);
@@ -932,7 +935,7 @@ std::string RequestSerializer::Serialize(const RecompileRequest& request) const 
     std::string buffer;
     Writer writer(buffer);
     writer.WriteU32(0x41505335u);
-    writer.WriteU32(68u);
+    writer.WriteU32(69u);
     writeShaderBinary(writer, request.shader);
     writeGuestContext(writer, request.context);
     writeSpirvTarget(writer, request.target);
@@ -1009,7 +1012,7 @@ DeserializedRequest RequestSerializer::Deserialize(std::string_view text) const 
     Reader reader(decoded);
     if (reader.ReadU32() != 0x41505335u) throw std::runtime_error("invalid recompile request signature");
     const auto version = reader.ReadU32();
-    if (version < 1u || version > 68u || version == 50u || (version >= 58u && version <= 61u)) throw std::runtime_error("unsupported recompile request serialization version");
+    if (version < 1u || version > 69u || version == 50u || (version >= 58u && version <= 61u)) throw std::runtime_error("unsupported recompile request serialization version");
     DeserializedRequest result{};
     result.request.shader = readShaderBinary(reader, result.shaderCode, result.shaderHeader);
     result.request.context = readGuestContext(reader, result, version);

@@ -2489,16 +2489,20 @@ void ReversedComponentOrderBlendTests() {
                 Require(direct.shaderCode == code && direct.blend.srcColorBlendFactor == blend.srcColorBlendFactor && direct.blend.dstColorBlendFactor == blend.dstColorBlendFactor && direct.blend.srcAlphaBlendFactor == blend.srcAlphaBlendFactor && direct.blend.dstAlphaBlendFactor == blend.dstAlphaBlendFactor && direct.blend.colorBlendOp == blend.colorBlendOp && direct.blend.alphaBlendOp == blend.alphaBlendOp, std::string(what) + ": TranslateReversedBlend disagrees with DecodeState");
             }
         }
+        for (const bool clamp : {false, true})
         for (const std::uint32_t control : {0x40000706u, 0x4000000au, 0x65000206u}) {
-            const auto queue = reversedBlendQueue(10u, 0u, swap, control);
+            auto queue = reversedBlendQueue(10u, 0u, swap, control);
+            queue.context[0x31c] = clamp ? queue.context[0x31c] | 0x8000u : queue.context[0x31c] & ~0x8000u;
             const auto state = DecodeState(queue);
             char what[112];
-            std::snprintf(what, sizeof(what), "CB_BLEND0_CONTROL 0x%08x with component mapping 0x%02x", control, mapping);
+            std::snprintf(what, sizeof(what), "CB_BLEND0_CONTROL 0x%08x with component mapping 0x%02x, BLEND_CLAMP %d", control, mapping, clamp ? 1 : 0);
             Require(state.colors.size() == 1 && state.colors[0].partialWriteMask == AgcDriver::Graphics::UnclampedBlendMask && state.reversedBlend == 0u, std::string(what) + ": a destination alpha factor in the color equation was not blended in the pixel shader");
             const auto merges = AgcDriver::Graphics::ExportTargetMerges(state);
             const std::uint8_t alphaChannel = 0u;
             Require(merges.size() == 1 && merges[0].blend.enabled && merges[0].blend.alphaChannel == alphaChannel && merges[0].blend.colorSource == static_cast<std::uint8_t>(state.blends.at(0).srcColorBlendFactor) && merges[0].blend.writeMask == state.blends.at(0).colorWriteMask, std::string(what) + ": the pixel shader blend does not read the guest alpha from the channel the target keeps it in");
+            Require(merges[0].blend.clampSource == clamp, std::string(what) + ": the pixel shader blend does not clamp the source as BLEND_CLAMP asks");
         }
+        expectFailure([&] { DecodeState(reversedBlendQueue(10u, 0u, swap, 0x61410706u)); }, "blending into a color target with a reversed component order");
         for (const auto& [control, reason] : refused) {
             const auto queue = reversedBlendQueue(10u, 0u, swap, control);
             expectFailure([&] { DecodeState(queue); }, std::string("blending into a color target with a reversed component order ") + reason);

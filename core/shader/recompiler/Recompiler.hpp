@@ -193,6 +193,7 @@ struct TargetBlend {
     std::uint8_t writeMask = 0;
     std::array<std::uint32_t, 4> constants{};
     std::uint8_t alphaChannel = 3;
+    bool clampSource = false;
 
     bool operator==(const TargetBlend&) const = default;
 };
