@@ -3465,10 +3465,10 @@ struct PipelineWaitClockPause {
 };
 }
 
-VulkanDevice::ComputePrebuildOutcome VulkanDevice::PrebuildComputePipeline(const ShaderRecompiler::RecompileResult& shader, std::uint64_t programAddress, bool settleAhead) {
+VulkanDevice::ComputePrebuildOutcome VulkanDevice::PrebuildComputePipeline(const ShaderRecompiler::RecompileResult& shader, std::uint64_t programAddress, ComputePrebuildOptions options) {
     std::optional<ComputePipelineKey> key;
     const auto settle = [&](bool failed) {
-        if (!settleAhead || !key || key->identity.Empty()) return;
+        if (!options.settleAhead || !key || key->identity.Empty()) return;
         std::lock_guard pipelines(state->computePipelinesMutex);
         state->computePipelinesQueued.erase(*key);
         if (failed) state->computePipelinesFailed.insert(*key);

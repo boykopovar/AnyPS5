@@ -74,6 +74,10 @@ enum class ComputeBuildOrigin { AtUse, Ahead, JournalReplay };
 SpirvShape DescribeSpirvShape(std::span<const std::uint32_t> words);
 std::string ComputePipelineBuildDetails(std::uint64_t program, ComputeBuildOrigin origin, const SpirvShape& shape);
 
+struct ComputePrebuildOptions {
+    bool settleAhead = true;
+};
+
 class VulkanUnavailable final : public std::runtime_error {
 public:
     using std::runtime_error::runtime_error;
@@ -96,7 +100,7 @@ public:
     ColdIndirectResult CheckColdIndirectArguments(std::uint64_t arguments, std::array<std::uint32_t, 3>& counts);
     bool ComputePipelineReady(const ShaderRecompiler::RecompileResult& shader) const;
     enum class ComputePrebuildOutcome { Built, Present, Failed, Pending };
-    ComputePrebuildOutcome PrebuildComputePipeline(const ShaderRecompiler::RecompileResult& shader, std::uint64_t programAddress = 0, bool settleAhead = true);
+    ComputePrebuildOutcome PrebuildComputePipeline(const ShaderRecompiler::RecompileResult& shader, std::uint64_t programAddress = 0, ComputePrebuildOptions options = {});
     enum class PipelineAhead { Built, Building, Start, Unavailable };
     PipelineAhead ComputePipelineAhead(const ShaderRecompiler::RecompileResult& shader);
     void AbandonComputePipelineAhead(const ShaderRecompiler::RecompileResult& shader);
