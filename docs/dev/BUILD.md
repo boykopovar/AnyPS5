@@ -20,7 +20,7 @@ Use a separate build directory for the full build.
 
 ### Guest import checks
 
-On x86-64 Linux or Windows, `ctest --test-dir build-relinker -R '^guest_import_audit$' --output-on-failure` compares the loader and the import audit against expected results for four synthetic imports. To check changes to module identity or dependency lookup, run the extended cases from the repository root:
+On x86-64 Linux or Windows, `ctest --test-dir build-relinker -R '^guest_import_audit$' --no-tests=error --output-on-failure` compares the loader and the import audit against expected results for four synthetic imports. To check changes to module identity or dependency lookup, run the extended cases from the repository root:
 
 ```sh
 python3 core/relinker/relinker/tests/test_guest_import_audit.py build-relinker/core/relinker/relinker --extended
