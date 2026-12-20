@@ -2237,11 +2237,15 @@ std::shared_ptr<StorageTexture> cachedStorageTexture(const Context& context, std
             };
             if (scan == cache.entries.begin()) storageBudget(context, heapRequired());
             std::optional<std::pair<std::uint64_t, std::uint64_t>> scanned;
+            bool restarted = false;
             while (scan != cache.entries.begin()) {
                 const auto required = heapRequired();
                 std::uint64_t cachedLimit = 0;
                 const auto budget = storageBudget(context, required, nullptr, false, &cachedLimit);
-                if (scanned && *scanned != std::pair{budget, cachedLimit} && scan != cache.entries.end()) scan = cache.entries.end();
+                if (!restarted && scanned && *scanned != std::pair{budget, cachedLimit} && scan != cache.entries.end()) {
+                    scan = cache.entries.end();
+                    restarted = true;
+                }
                 scanned.emplace(budget, cachedLimit);
                 const bool heapOver = required > budget;
                 const bool limitOver = storageCacheBytes(context.device) + entry.accounted > cachedLimit;
@@ -2307,11 +2311,6 @@ std::shared_ptr<StorageTexture> cachedStorageTexture(const Context& context, std
                 throw;
             }
             texture->SetCached(true);
-            std::uint64_t cachedLimit = 0;
-            storageBudget(context, 0, nullptr, false, &cachedLimit);
-            if (storageCacheBytes(context.device) > cachedLimit && GuestMemory::GpuMutex().HeldByThisThread()) {
-                if (auto* active = Recorder::Active(); active != nullptr) active->RequestStorageReclaim();
-            }
             counters.storageCreated.fetch_add(1, std::memory_order_relaxed);
             if (profile) LookupOutcomes::Add(LookupOutcomes::StorageMade, start);
         }
@@ -2526,6 +2525,14 @@ void ClearCachedTextures(VkDevice device) {
 
 std::uint64_t StorageReclaimScans() {
     return StorageTextures().reclaimScans.load(std::memory_order_relaxed);
+}
+
+bool StorageCacheOverCap(const Context& context) {
+    const auto cached = storageCacheBytes(context.device);
+    if (cached == 0) return false;
+    std::uint64_t cachedLimit = 0;
+    storageBudget(context, 0, nullptr, false, &cachedLimit);
+    return cached > cachedLimit;
 }
 
 bool ReclaimCompletedStorageImage(const Context& context, const Recorder& recorder) {
