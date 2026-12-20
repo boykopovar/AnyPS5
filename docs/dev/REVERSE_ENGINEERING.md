@@ -138,6 +138,13 @@ buffer did not, so the export still throws. A silent stub is allowed only when i
    overlapping relocations, and targets without executable file backing are omitted. Existing function exports
    keep their names. This static map does not execute initializers or apply runtime symbol interposition.
 
+   The assembly listing also labels these functions and the TLS descriptor trampoline (`elf_tlsdesc_plt`).
+   Look for `; ===== elf_init_array_0` to find the first initializer and `; -> elf_init_array_0` to find
+   direct calls and jumps to it. Disassembly restarts at `DT_INIT`, `DT_FINI` and `DT_TLSDESC_PLT` so that
+   padding before an entry cannot hide its first instruction. Array targets get labels only at decoded
+   instruction starts. Existing exports, import slots and stubs keep their names. If the array metadata
+   is malformed, the listing skips array labels with a warning. The Ghidra export rejects malformed arrays.
+
    This mode reads only a local NID database or cache, prints to stdout and cannot be combined with `--symbols-json`
    or `--out`. Without a local database it uses NIDs; `--no-names` skips the database entirely.
 
@@ -154,6 +161,32 @@ buffer did not, so the export still throws. A silent stub is allowed only when i
 
 The same steps work on a module: the code of a firmware module or of one in `sce_module/` gives the library's side of
 the contract.
+
+## Comparing measured calls
+
+For two authorized measurements, save one JSON object per line in each capture. For example, a call that
+returns the same handle it received could look like this:
+
+```json
+{"function":"lookup","args":[{"$handle":7}],"result":{"$handle":7},"thread":"worker"}
+```
+
+Run `python3 tools/behavior_replay.py reference.jsonl actual.jsonl`. A consistent change from handle 7 to
+handle 12 in the second capture still matches. Give each lifetime a distinct identity. Use `$pointer` for
+pointers and JSON `null` for a null pointer.
+
+All comparison modes ignore the top-level `tid` and `time_us` fields. If elapsed time is part of the behavior
+you want to compare, record it in both captures in a field such as `elapsed_us`.
+
+The default comparison follows call order. Use `--per-thread` for stable logical thread names when interleaving
+can vary, or `--cases` for independent records with unique string `case` IDs. The report gives the first
+divergence in each mismatching track. Exit status 0 means the measurements match, 1 means they differ,
+and 2 indicates an input or usage error.
+
+For floating-point measurements, `python3 tools/behavior_replay.py reference.jsonl actual.jsonl --atol 0.125`
+accepts `1.0` versus `1.125` but reports `1.0` versus `1.25`. The limit is absolute and applies to every
+floating-point field, so check that the same tolerance makes sense for all recorded units. Integers still
+compare exactly. A change from `1` to `1.0` changes the parsed type and still counts as a divergence.
 
 ## Citing it
 
@@ -177,6 +210,26 @@ debt entry, never in code or test names.
   exists ([libSceIme](debt/libSceIme.md) rebuilds its codepage checks from Unicode's tables).
 - The goal is interoperability: what a title needs from a system library to run. Nothing here is for bypassing
   licence, entitlement or online checks.
+
+## Rechecking an import tracker
+
+To revisit a startup log after updating your checkout, put the observed symbols in a Markdown file such as
+`tracker.md`. Use one row per symbol and put any candidate AnyPS5 pull request URLs in the third column.
+
+```markdown
+| Symbol | Kind | PR links |
+| --- | --- | --- |
+| `sceAudioOutOpen` | Function | |
+| `example_global` | Data | |
+```
+
+Run `python3 tools/import_retest.py tracker.md` from the checkout to inspect its `HEAD`. Pass
+`--observed <full-lowercase-commit-id>` to record the revision that produced the log. To include candidate
+states, pass `--prs pulls.json` with a saved `gh pr list --state all --json number,state,mergeable,body`
+snapshot from the upstream repository. A linked PR absent from that snapshot has unknown status.
+
+Data rows need manual review. A function match describes the source and can still leave some inputs
+unimplemented. Rerun startup to confirm whether the original failure is gone.
 
 ## Export and NID tools
 
