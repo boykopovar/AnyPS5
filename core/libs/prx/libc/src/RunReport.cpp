@@ -25,6 +25,8 @@
 #endif
 #include <tuple>
 
+#include <vulkan/vulkan.hpp>
+
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -621,7 +623,7 @@ bool RecipeVariableAllowed(std::string_view name) {
 #else
     const std::string_view matchingName = name;
 #endif
-    if (!matchingName.starts_with("ANYPS5_")) return false;
+    if (!matchingName.starts_with("ANYPS5_") && !matchingName.starts_with("KYTY_")) return false;
     for (const char* secret : {"TOKEN", "KEY", "PASSWORD", "PASSCODE", "SECRET", "CREDENTIAL", "COOKIE", "AUTH", "SESSION", "LOGIN"}) {
         if (upper.find(secret) != std::string::npos) return false;
     }
@@ -936,6 +938,15 @@ void NormalizeObservations(Observations& o, const HostIdentifiers& host) {
         if (*seconds && !(**seconds >= 0.0 && **seconds <= 1.0e9)) seconds->reset();
     }
     for (auto* counter : {&o.shadersCompiled, &o.shadersFailed}) if (*counter < 0) *counter = 0;
+    for (auto& failure : o.renderFailures) {
+        failure.cause = SafeText(failure.cause, host).value_or("detail-unavailable");
+        failure.format = SafeText(failure.format, host).value_or("detail-unavailable");
+    }
+    std::ranges::sort(o.renderFailures, [](const auto& a, const auto& b) {
+        return a.count != b.count ? a.count > b.count :
+               std::tie(a.kind, a.cause, a.format) < std::tie(b.kind, b.cause, b.format);
+    });
+    if (o.renderFailures.size() > MaxListedFormats) o.renderFailures.resize(MaxListedFormats);
     if (o.cacheHits && *o.cacheHits < 0) o.cacheHits = 0;
 }
 
@@ -1038,6 +1049,54 @@ std::string RenderReport(const Report& report) {
     if (o.cacheHits) json.Int("cacheHits", o.cacheHits);
     if (o.shaderCompileMs) json.Number("compileMs", *o.shaderCompileMs);
     if (o.slowCompiles) json.Int("slowCompiles", o.slowCompiles);
+    if (o.renderFailureCount != 0) {
+        json.BeginObject("renderFailures");
+        json.Int("total", o.renderFailureCount);
+        json.BeginArray("causes");
+        for (const auto& failure : o.renderFailures) {
+            json.BeginObject();
+            json.String("kind", std::string_view(failure.kind));
+            json.String("cause", std::string_view(failure.cause));
+            json.String("format", std::string_view(failure.format));
+            json.Int("count", failure.count);
+            json.EndObject();
+        }
+        json.EndArray();
+        json.EndObject();
+    }
+    if (o.computeCompileDefects != 0) {
+        json.BeginObject("computeCompileDefects");
+        json.String("severity", std::string_view("DEFECT"));
+        json.Int("count", o.computeCompileDefects);
+        json.BeginArray("programs");
+        for (const auto hash : o.computeCompilePrograms) {
+            char text[17];
+            std::snprintf(text, sizeof(text), "%016llx", static_cast<unsigned long long>(hash));
+            json.String(nullptr, std::string_view(text));
+        }
+        json.EndArray();
+        json.Int("unlisted", o.computeCompileUnlisted);
+        json.EndObject();
+    }
+    if (o.graphicsCompileDefects != 0) {
+        json.BeginObject("graphicsCompileDefects");
+        json.String("severity", std::string_view("DEFECT"));
+        json.Int("count", o.graphicsCompileDefects);
+        json.BeginObject("programs");
+        constexpr std::array<const char*, RunReport::GraphicsCompileStages> stages{"pr", "fs", "whole"};
+        for (std::size_t stage = 0; stage < stages.size(); ++stage) {
+            json.BeginArray(stages[stage]);
+            for (const auto hash : o.graphicsCompilePrograms[stage]) {
+                char text[17];
+                std::snprintf(text, sizeof(text), "%016llx", static_cast<unsigned long long>(hash));
+                json.String(nullptr, std::string_view(text));
+            }
+            json.EndArray();
+        }
+        json.EndObject();
+        json.Int("unlisted", o.graphicsCompileUnlisted);
+        json.EndObject();
+    }
     json.BeginArray("unsupported");
     for (const auto& entry : o.unsupported) {
         json.BeginObject();
@@ -1134,15 +1193,17 @@ std::string Serialize(const Report& original, const HostIdentifiers& host) {
         auto text = RenderReport(report);
         if (text.size() <= MaxBytes) return text;
         auto& o = report.observed;
-        const std::size_t sizes[4] = {o.functions.size(), o.unsupported.size(), o.imageFormats.size(), o.descriptors.size()};
+        const std::array sizes{o.functions.size(), o.unsupported.size(), o.imageFormats.size(),
+                               o.descriptors.size(), o.renderFailures.size()};
         std::size_t longest = 0;
-        for (std::size_t index = 1; index < 4; ++index) if (sizes[index] > sizes[longest]) longest = index;
+        for (std::size_t index = 1; index < sizes.size(); ++index) if (sizes[index] > sizes[longest]) longest = index;
         if (sizes[longest] == 0) throw std::runtime_error("run report: the serialized report exceeds 65,536 bytes");
         switch (longest) {
             case 0: o.functions.pop_back(); ++o.truncated.functions; break;
             case 1: o.unsupported.pop_back(); ++o.truncated.unsupported; break;
             case 2: o.imageFormats.pop_back(); ++o.truncated.imageFormats; break;
-            default: o.descriptors.pop_back(); ++o.truncated.descriptors; break;
+            case 3: o.descriptors.pop_back(); ++o.truncated.descriptors; break;
+            default: o.renderFailures.pop_back(); break;
         }
     }
 }
@@ -1470,6 +1531,32 @@ struct Collector::GameState {
 
 constexpr std::size_t TrackedEntries = 512;
 
+constexpr std::array ExtraFailureFormats {
+    vk::Format::eA4R4G4B4UnormPack16, vk::Format::eA4B4G4R4UnormPack16, vk::Format::eA1B5G5R5UnormPack16
+};
+constexpr size_t CoreFailureFormats = static_cast<size_t>(vk::Format::eAstc12x12SrgbBlock) + 1;
+constexpr size_t OtherFailureFormat = CoreFailureFormats + ExtraFailureFormats.size();
+constexpr size_t FailureFormatCount = OtherFailureFormat + 1;
+
+size_t FailureFormatIndex(int32_t format) noexcept {
+    if (static_cast<uint32_t>(format) < CoreFailureFormats) return static_cast<size_t>(format);
+    switch (static_cast<vk::Format>(format)) {
+        case ExtraFailureFormats[0]: return CoreFailureFormats;
+        case ExtraFailureFormats[1]: return CoreFailureFormats + 1;
+        case ExtraFailureFormats[2]: return CoreFailureFormats + 2;
+        default: return OtherFailureFormat;
+    }
+}
+
+std::string FailureFormatName(size_t index) {
+    if (index == OtherFailureFormat) return "other Vulkan format";
+    const auto format = index < CoreFailureFormats ? static_cast<vk::Format>(index)
+                                                  : ExtraFailureFormats[index - CoreFailureFormats];
+    return vk::to_string(format);
+}
+
+static_assert(std::atomic<std::int64_t>::is_always_lock_free);
+
 struct Collector::Tables {
     std::timed_mutex mutex;
     std::vector<FunctionEntry> functions;
@@ -1479,7 +1566,39 @@ struct Collector::Tables {
     Truncated dropped;
     std::set<std::string> droppedFunctionKeys, droppedUnsupportedKeys, droppedFormatKeys;
     bool droppedSaturated = false;
+    std::array<std::array<std::array<std::atomic<std::int64_t>, FailureFormatCount>, FailureFormatCount>,
+               NullImageNames.size()> nullImages{};
+    std::array<std::array<std::atomic<std::int64_t>, SkipCauseNames.size()>, 2> skipped{};
+    struct BufferDefectSlot {
+        std::atomic<std::uint64_t> key{0};
+        std::atomic<std::uint64_t> program{0};
+        std::atomic<std::uint8_t> cause{0};
+        std::atomic<std::int64_t> count{0};
+    };
+    std::array<BufferDefectSlot, 64> bufferDefects{};
+    std::array<std::atomic<std::int64_t>, BufferDefectNames.size()> otherBufferDefects{};
 };
+
+void NoteBufferDefect(Collector::Tables& tables, std::uint64_t program, std::uint8_t cause) noexcept {
+    const auto defect = cause >> BufferDefectFormatBits;
+    if (defect >= BufferDefectNames.size()) return;
+    const auto key = ((program ^ (std::uint64_t{cause} * 0x9e3779b97f4a7c15ull)) * 0xff51afd7ed558ccdull) | 1u;
+    auto& slots = tables.bufferDefects;
+    for (size_t probe = 0; probe < slots.size(); ++probe) {
+        auto& slot = slots[(key + probe) % slots.size()];
+        auto current = slot.key.load(std::memory_order_acquire);
+        if (current == 0 && slot.key.compare_exchange_strong(current, key, std::memory_order_acq_rel)) {
+            slot.program.store(program, std::memory_order_relaxed);
+            slot.cause.store(cause, std::memory_order_relaxed);
+            current = key;
+        }
+        if (current == key) {
+            slot.count.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+    }
+    tables.otherBufferDefects[defect].fetch_add(1, std::memory_order_relaxed);
+}
 
 Collector::Collector(Settings value) : settings(std::move(value)), game(std::make_shared<GameState>()), tables(std::make_shared<Tables>()) {
     for (auto& nanos : milestoneNanos) nanos = -1;
@@ -1664,6 +1783,29 @@ void Collector::NoteShader(int what) {
     (what == 0 ? compiled : what == 1 ? failedShaders : cacheHitCount).fetch_add(1, std::memory_order_relaxed);
 }
 
+void Collector::NoteRenderFailure(FailureKind kind, uint8_t cause, int32_t format, int32_t viewFormat) noexcept {
+    if (!started_) return;
+    switch (kind) {
+        case FailureKind::NullImage:
+            if (cause < NullImageNames.size()) {
+                tables->nullImages[cause][FailureFormatIndex(format)][FailureFormatIndex(viewFormat)]
+                    .fetch_add(1, std::memory_order_relaxed);
+            }
+            break;
+        case FailureKind::Draw:
+        case FailureKind::Dispatch:
+            if (cause < SkipCauseNames.size()) {
+                tables->skipped[kind == FailureKind::Draw ? 0 : 1][cause].fetch_add(1, std::memory_order_relaxed);
+            }
+            break;
+        case FailureKind::Buffer:
+            NoteBufferDefect(*tables, (static_cast<std::uint64_t>(static_cast<std::uint32_t>(viewFormat)) << 32u) |
+                                          static_cast<std::uint32_t>(format), cause);
+            break;
+        case FailureKind::Count: break;
+    }
+}
+
 void Collector::NoteCompileTime(long long nanoseconds) {
     if (!started_ || nanoseconds < 0) return;
     compileNanos.fetch_add(nanoseconds, std::memory_order_relaxed);
@@ -1778,6 +1920,30 @@ void Collector::NoteMissingFunction(std::string_view library, std::string_view n
     }
 }
 
+void Collector::NoteComputeCompileDefect(std::uint64_t programHash) noexcept {
+    computeCompileDefects.fetch_add(1, std::memory_order_relaxed);
+    if (programHash != 0) {
+        for (auto& slot : computeCompilePrograms) {
+            auto seen = slot.load(std::memory_order_relaxed);
+            if (seen == 0 && slot.compare_exchange_strong(seen, programHash, std::memory_order_relaxed)) return;
+            if (seen == programHash) return;
+        }
+    }
+    computeCompileUnlisted.fetch_add(1, std::memory_order_relaxed);
+}
+
+void Collector::NoteGraphicsCompileDefect(std::uint32_t stage, std::uint64_t programHash) noexcept {
+    graphicsCompileDefects.fetch_add(1, std::memory_order_relaxed);
+    if (programHash != 0 && stage < graphicsCompilePrograms.size()) {
+        for (auto& slot : graphicsCompilePrograms[stage]) {
+            auto seen = slot.load(std::memory_order_relaxed);
+            if (seen == 0 && slot.compare_exchange_strong(seen, programHash, std::memory_order_relaxed)) return;
+            if (seen == programHash) return;
+        }
+    }
+    graphicsCompileUnlisted.fetch_add(1, std::memory_order_relaxed);
+}
+
 Observations Collector::Observe() const {
     Observations o;
     o.coverage = settings.coverage;
@@ -1803,6 +1969,22 @@ Observations Collector::Observe() const {
     }
     o.shadersCompiled = compiled;
     o.shadersFailed = failedShaders;
+    o.computeCompileDefects = static_cast<std::int64_t>(computeCompileDefects.load(std::memory_order_relaxed));
+    for (const auto& slot : computeCompilePrograms) {
+        const auto hash = slot.load(std::memory_order_relaxed);
+        if (hash == 0) break;
+        o.computeCompilePrograms.push_back(hash);
+    }
+    o.computeCompileUnlisted = static_cast<std::int64_t>(computeCompileUnlisted.load(std::memory_order_relaxed));
+    o.graphicsCompileDefects = static_cast<std::int64_t>(graphicsCompileDefects.load(std::memory_order_relaxed));
+    for (std::size_t stage = 0; stage < graphicsCompilePrograms.size(); ++stage) {
+        for (const auto& slot : graphicsCompilePrograms[stage]) {
+            const auto hash = slot.load(std::memory_order_relaxed);
+            if (hash == 0) break;
+            o.graphicsCompilePrograms[stage].push_back(hash);
+        }
+    }
+    o.graphicsCompileUnlisted = static_cast<std::int64_t>(graphicsCompileUnlisted.load(std::memory_order_relaxed));
     if (settings.coverage.shaders) {
         o.cacheHits = cacheHitCount.load();
         o.shaderCompileMs = CompileMilliseconds();
@@ -1821,6 +2003,42 @@ Observations Collector::Observe() const {
             const auto count = counters[format].load(std::memory_order_relaxed);
             if (count != 0) o.imageFormats.push_back({static_cast<std::int64_t>(format), std::nullopt, Status::Accepted, 5, static_cast<std::int64_t>(count)});
         }
+    }
+    for (size_t cause = 0; cause < NullImageNames.size(); ++cause) {
+        for (size_t format = 0; format < FailureFormatCount; ++format) {
+            for (size_t view = 0; view < FailureFormatCount; ++view) {
+                const auto count = tables->nullImages[cause][format][view].load(std::memory_order_relaxed);
+                if (count == 0) continue;
+                o.renderFailureCount += count;
+                o.renderFailures.push_back({"null-image", std::string(NullImageNames[cause]),
+                                           FailureFormatName(format) + " as " + FailureFormatName(view), count});
+            }
+        }
+    }
+    for (size_t kind = 0; kind < tables->skipped.size(); ++kind) {
+        for (size_t cause = 0; cause < SkipCauseNames.size(); ++cause) {
+            const auto count = tables->skipped[kind][cause].load(std::memory_order_relaxed);
+            if (count == 0) continue;
+            o.renderFailureCount += count;
+            o.renderFailures.push_back({kind == 0 ? "draw" : "dispatch", std::string(SkipCauseNames[cause]), "n/a", count});
+        }
+    }
+    for (const auto& slot : tables->bufferDefects) {
+        const auto count = slot.count.load(std::memory_order_relaxed);
+        if (count == 0) continue;
+        const auto cause = slot.cause.load(std::memory_order_relaxed);
+        char where[64];
+        std::snprintf(where, sizeof(where), "format %u in program %016llx",
+                      static_cast<unsigned>(cause & ((1u << BufferDefectFormatBits) - 1u)),
+                      static_cast<unsigned long long>(slot.program.load(std::memory_order_relaxed)));
+        o.renderFailureCount += count;
+        o.renderFailures.push_back({"buffer", std::string(BufferDefectNames[cause >> BufferDefectFormatBits]), where, count});
+    }
+    for (size_t defect = 0; defect < tables->otherBufferDefects.size(); ++defect) {
+        const auto count = tables->otherBufferDefects[defect].load(std::memory_order_relaxed);
+        if (count == 0) continue;
+        o.renderFailureCount += count;
+        o.renderFailures.push_back({"buffer", std::string(BufferDefectNames[defect]), "other programs", count});
     }
     std::unique_lock guard(tables->mutex, std::defer_lock);
     if (guard.try_lock_for(settings.tableWait)) {
@@ -1999,7 +2217,11 @@ bool StartRunReport() noexcept {
         if (APS5_REPORT_MODIFIED >= 0) settings.build.modified = APS5_REPORT_MODIFIED != 0;
         settings.game = ProvideGame;
         settings.requiredComponents = {"libkernel", "libSceVideoOut", "libSceAgcDriver"};
-        settings.coverage = {true, true, true, true, true, true};
+#if defined(ANYPS5_KYTY)
+        settings.coverage = RunReport::BackendCoverage(true);
+#else
+        settings.coverage = RunReport::BackendCoverage(false);
+#endif
         settings.arguments = arguments;
         settings.environment = RunReport::ProcessEnvironment();
         settings.configFiles = RunReport::ConfigFileNames(settings.environment);
@@ -2111,8 +2333,20 @@ extern "C" void LibcRunReportShader_nid_no_patch(int what) noexcept {
     if (collector != nullptr) collector->NoteShader(what);
 }
 
+extern "C" void LibcRunReportRenderFailure_nid_no_patch(uint8_t kind, uint8_t cause, int32_t format, int32_t viewFormat) noexcept {
+    if (collector != nullptr) collector->NoteRenderFailure(static_cast<RunReport::FailureKind>(kind), cause, format, viewFormat);
+}
+
 extern "C" void LibcRunReportShaderCompileTime_nid_no_patch(long long nanoseconds) noexcept {
     if (collector != nullptr) collector->NoteCompileTime(nanoseconds);
+}
+
+extern "C" void LibcRunReportComputeCompileDefect_nid_no_patch(std::uint64_t programHash) noexcept {
+    if (collector != nullptr) collector->NoteComputeCompileDefect(programHash);
+}
+
+extern "C" void LibcRunReportGraphicsCompileDefect_nid_no_patch(std::uint32_t stage, std::uint64_t programHash) noexcept {
+    if (collector != nullptr) collector->NoteGraphicsCompileDefect(stage, programHash);
 }
 
 extern "C" void LibcRunReportUnsupportedInstruction_nid_no_patch(const char* encoding, const char* opcode, long long opcodeValue, const char* file, int line) noexcept {

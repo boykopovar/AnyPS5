@@ -163,6 +163,64 @@
         "cacheHits": { "$ref": "#/$defs/count" },
         "compileMs": { "type": "number", "minimum": 0, "maximum": 1000000000 },
         "slowCompiles": { "$ref": "#/$defs/count" },
+        "renderFailures": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["total", "causes"],
+          "properties": {
+            "total": { "$ref": "#/$defs/positiveCount" },
+            "causes": {
+              "type": "array",
+              "maxItems": 100,
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["kind", "cause", "format", "count"],
+                "properties": {
+                  "kind": { "enum": ["null-image", "draw", "dispatch", "buffer"] },
+                  "cause": { "type": "string" },
+                  "format": { "type": "string" },
+                  "count": { "$ref": "#/$defs/positiveCount" }
+                }
+              }
+            }
+          }
+        },
+        "computeCompileDefects": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["severity", "count", "programs", "unlisted"],
+          "properties": {
+            "severity": { "const": "DEFECT" },
+            "count": { "$ref": "#/$defs/positiveCount" },
+            "programs": {
+              "type": "array",
+              "maxItems": 128,
+              "items": { "type": "string", "pattern": "^[0-9a-f]{16}$" }
+            },
+            "unlisted": { "$ref": "#/$defs/count" }
+          }
+        },
+        "graphicsCompileDefects": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["severity", "count", "programs", "unlisted"],
+          "properties": {
+            "severity": { "const": "DEFECT" },
+            "count": { "$ref": "#/$defs/positiveCount" },
+            "programs": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["pr", "fs", "whole"],
+              "properties": {
+                "pr": { "$ref": "#/$defs/graphicsDefectPrograms" },
+                "fs": { "$ref": "#/$defs/graphicsDefectPrograms" },
+                "whole": { "$ref": "#/$defs/graphicsDefectPrograms" }
+              }
+            },
+            "unlisted": { "$ref": "#/$defs/count" }
+          }
+        },
         "unsupported": {
           "type": "array",
           "maxItems": 200,
@@ -260,6 +318,11 @@
     "text": { "type": "string", "minLength": 1, "maxLength": 300, "pattern": "^[^\\u0000-\\u001f\\u007f]+$" },
     "nullableText": { "type": ["string", "null"], "minLength": 1, "maxLength": 300, "pattern": "^[^\\u0000-\\u001f\\u007f]+$" },
     "formatUsage": { "enum": ["sampled", "storage", "color-target", "depth-target", "transfer", "other"] },
-    "descriptorUsage": { "enum": ["read", "write", "atomic", "other"] }
+    "descriptorUsage": { "enum": ["read", "write", "atomic", "other"] },
+    "graphicsDefectPrograms": {
+      "type": "array",
+      "maxItems": 128,
+      "items": { "type": "string", "pattern": "^[0-9a-f]{16}$" }
+    }
   }
 }

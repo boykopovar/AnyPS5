@@ -333,6 +333,8 @@ target_sources(libc PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxSharedMutex.cpp
 )
 
+set_property(SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/src/RunReport.cpp TARGET_DIRECTORY libc APPEND PROPERTY INCLUDE_DIRECTORIES "${ANYPS5_VULKAN_HEADERS_INCLUDE_DIR}")
+
 find_package(Git QUIET)
 set(runReportRevisionRoot ${CMAKE_CURRENT_BINARY_DIR}/run_report_generated)
 add_custom_target(run_report_revision
@@ -445,7 +447,7 @@ if(BUILD_TESTING)
     add_test(NAME hang_watchdog_config COMMAND hang_watchdog_config_tests)
     set_tests_properties(hang_watchdog_config PROPERTIES TIMEOUT 20)
     add_test_executable(run_report_tests ${LIBS_INCLUDE_DIR}/tests/RunReport.cpp)
-    target_include_directories(run_report_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_include_directories(run_report_tests PRIVATE ${LIBS_INCLUDE_DIR} ${ANYPS5_VULKAN_HEADERS_INCLUDE_DIR})
     target_link_libraries(run_report_tests PRIVATE libc)
     if(WIN32)
         target_link_libraries(run_report_tests PRIVATE shell32)
