@@ -363,6 +363,47 @@ static void PauseBeforeTheWatchIsNotCredited() {
     Require(LastHeldSleepPausedCreditForTesting() < 300000000ULL);
 }
 
+static std::atomic<bool> resumeWaitEntered{false};
+
+static void ObserveResumeWait(bool wokeAfterPause) {
+    if (wokeAfterPause) resumeWaitEntered.store(true);
+}
+
+static void* APS5_VABI LongSleepWorker(void*) {
+    cancelSleepStarted.store(true);
+    const KernelTimespec request{1, 0};
+    nanosleep_nid_postfix(&request, nullptr);
+    return nullptr;
+}
+
+static void CancelBeforeTheDeadlineUnlinksTheWatch(bool duringPause) {
+    cancelSleepStarted.store(false);
+    resumeWaitEntered.store(false);
+    if (duringPause) KernelSetGuestSleepObserverForTests_nid_no_patch(&ObserveResumeWait);
+    Pthread thread = nullptr;
+    Require(scePthreadCreate(&thread, nullptr, LongSleepWorker, nullptr, "sleep_watch_cancel") == 0);
+    Require(WaitFor(cancelSleepStarted, milliseconds(5000)));
+    Require(WaitUntilTrue([] { return GuestSleepWatchesLinkedForTesting(); }, milliseconds(5000)));
+    if (duringPause) {
+        KernelPauseGuestClock_nid_no_patch();
+        Require(WaitFor(resumeWaitEntered, milliseconds(5000)));
+    }
+    const auto cancelled = Clock::now();
+    Require(scePthreadCancel(thread) == 0);
+    void* result = nullptr;
+    Require(scePthreadJoin(thread, &result) == 0);
+    const auto took = Since(cancelled);
+    if (duringPause) {
+        KernelResumeGuestClock_nid_no_patch();
+        KernelSetGuestSleepObserverForTests_nid_no_patch(nullptr);
+    }
+    Require(result == CANCELED && took < milliseconds(2000) && !GuestSleepWatchesLinkedForTesting());
+    Sleeper sleeper(Usleep500);
+    Require(WaitFor(sleeper.done, milliseconds(5000)));
+    PauseGuestClockFor(milliseconds(50));
+    Require(!GuestSleepWatchesLinkedForTesting());
+}
+
 int main(int argc, char** argv) {
     Require(argc == 2);
     const std::string_view mode = argv[1];
@@ -377,6 +418,8 @@ int main(int argc, char** argv) {
         RequireHeld([] { return PausedSleepHoldsAStallBeforeItsGuestDeadline(Nanosleep600, milliseconds(600)); });
         RequireHeld(PauseAfterTheGuestDeadlineLeavesTheChainLimit);
         PauseBeforeTheWatchIsNotCredited();
+        CancelBeforeTheDeadlineUnlinksTheWatch(false);
+        CancelBeforeTheDeadlineUnlinksTheWatch(true);
         return 0;
     }
     Require(mode == "ordinary");
@@ -388,6 +431,7 @@ int main(int argc, char** argv) {
     RequireHeld(ChainOfShortStallsHoldsTheSleep);
     CancelEndsAHeldSleep();
     CancelEndsASleepTheChainHolds();
+    CancelBeforeTheDeadlineUnlinksTheWatch(false);
     ShortSleepIsNotHeld();
     LongSleepWithoutAStallReturnsOnTime();
     return 0;
