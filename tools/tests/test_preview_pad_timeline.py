@@ -64,6 +64,23 @@ class TimelinePreviewTests(unittest.TestCase):
                 "0 300 0x0 left [255, 128] right [128, 128]",
                 f"400 100 0x{pad_timeline.BUTTONS['cross']:x}"])
 
+    def test_absent_stdout_is_a_no_op(self):
+        with tempfile.TemporaryDirectory() as directory:
+            timeline = Path(directory) / "timeline.json"
+            timeline.write_text(json.dumps(DOCUMENT), encoding="utf-8")
+            tool = str(Path(preview_pad_timeline.__file__))
+            for options in ([], ["--json"]):
+                with self.subTest(options=options):
+                    driver = ("import runpy, sys\n"
+                              f"sys.path.insert(0, {str(Path(tool).parent)!r})\n"
+                              "sys.stdout = None\n"
+                              f"sys.argv = [{tool!r}, {str(timeline)!r}, *{options!r}]\n"
+                              f"runpy.run_path({tool!r}, run_name='__main__')\n")
+                    result = subprocess.run([sys.executable, "-c", driver], capture_output=True, text=True,
+                                            encoding="utf-8", errors="replace", timeout=5)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(result.stderr, "")
+
     def test_missing_timeline_is_a_usage_error_without_a_preview(self):
         with tempfile.TemporaryDirectory() as directory:
             timeline = Path(directory) / "missing.json"

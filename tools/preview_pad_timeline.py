@@ -48,6 +48,8 @@ def main(argv=None):
             sticks = f" left {event['left_stick']} right {event['right_stick']}" if "left_stick" in event else ""
             lines.append(f"{event['at_ms']} {event['hold_ms']} 0x{event['buttons']:x}{sticks}")
         output = "\n".join(lines) + "\n"
+    if sys.stdout is None:
+        return 0
     try:
         sys.stdout.write(output)
         sys.stdout.flush()
