@@ -462,7 +462,8 @@ void TestMethodTable() {
         RequireQueue(Conf(nid, "critical,"), {0x22fff067});
         LibreSsl3X509Extension* generic = Conf(nid, "DER:0400");
         Require(generic != nullptr);
-        RequireNotImplemented([generic] { X509V3_EXT_d2i_nid_postfix(generic); });
+        Require(X509V3_EXT_d2i_nid_postfix(generic) == nullptr);
+        Require(ERR_get_error_nid_postfix() == 0x33fff069);
         Require(ERR_get_error_nid_postfix() == 0);
         CheckValue(generic, nid, 0, {0x04, 0x00});
     }

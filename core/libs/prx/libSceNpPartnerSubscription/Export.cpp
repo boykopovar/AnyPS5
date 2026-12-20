@@ -5,6 +5,7 @@
 
 namespace {
 
+constexpr int ErrorNotInitialized = static_cast<int>(0x819D2001u);
 std::atomic<bool> g_initialized{false};
 
 }
@@ -17,7 +18,9 @@ int APS5_VABI sceNpPartnerSubscriptionInitialize(void) {
 }
 
 int APS5_VABI sceNpPartnerSubscriptionTerminate(void) {
-    g_initialized.store(false);
+    if (!g_initialized.load()) {
+        return ErrorNotInitialized;
+    }
     return 0;
 }
 
