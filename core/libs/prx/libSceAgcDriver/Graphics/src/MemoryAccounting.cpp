@@ -187,7 +187,7 @@ void MemoryAccounting::Report(const Context& context, const VkPhysicalDeviceMemo
         }
         const auto [uncachedCount, uncachedBytes] = StorageTexture::LiveUncached(context.device);
         std::fprintf(stderr, "[gpu-memory] uncached storage images=%zu allocation_bytes=%llu\n", uncachedCount, static_cast<unsigned long long>(uncachedBytes));
-        const auto liveStorage = StorageTexture::LiveBudgetBytes();
+        const auto liveStorage = storage.heap ? StorageTexture::LiveBudgetBytes(context.device, *storage.heap) : StorageTexture::LiveBudgetBytes();
         const auto overBudget = liveStorage - std::min(liveStorage, storage.selectedBudget);
         if (storage.heap) {
             std::fprintf(stderr, "[gpu-memory] storage heap=%u sampled_live=%llu storage_cached=%llu reserved=%llu available=%llu cap=%llu selected=%llu storage_live=%llu storage_over_budget=%llu\n", *storage.heap,

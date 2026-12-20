@@ -556,6 +556,7 @@ public:
     static std::shared_ptr<StorageTexture> FindLive(std::uint64_t address, std::uint64_t bytes);
     static std::pair<VkDeviceSize, VkDeviceSize> CachedMemoryOnHeap(VkDevice device, std::uint32_t heap);
     static std::uint64_t LiveBudgetBytes();
+    static std::uint64_t LiveBudgetBytes(VkDevice device, std::uint32_t heap);
     static std::pair<std::size_t, std::uint64_t> LiveUncached(VkDevice device);
     // Whether the two surfaces differ in nothing but their address (and DCC metadata).
     bool SameSurfaceShape(const StorageTexture& other) const;
@@ -625,6 +626,7 @@ public:
         return bytes;
     }
     VkDeviceSize AllocationBytes() const { return memoryBytes; }
+    std::optional<std::uint32_t> MemoryHeap() const;
     VkDeviceSize AllocationFootprint() const { return imageAllocation.Footprint(); }
     bool StandaloneAllocation() const { return imageAllocation && !imageAllocation.Slab(); }
     bool AnyLayerPending() const;
