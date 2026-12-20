@@ -21,8 +21,10 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <limits>
+#include <mutex>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -35,6 +37,7 @@
 #include <string>
 #include <thread>
 #include <tuple>
+#include <utility>
 #include <vector>
 #ifdef _WIN32
 #include <windows.h>
@@ -2414,6 +2417,89 @@ void CheckDirectoryDescriptorAmbiguousCase() {
     Require(std::filesystem::remove_all(tree) != 0);
 }
 
+std::mutex g_supersededGrantMutex;
+std::condition_variable g_supersededGrantCondition;
+bool g_supersededGrantEntered = false;
+bool g_supersededGrantReleased = false;
+std::filesystem::path g_supersededGrantTarget;
+
+std::filesystem::path SupersededGrantProvider(const std::filesystem::path&) {
+    std::unique_lock lock(g_supersededGrantMutex);
+    g_supersededGrantEntered = true;
+    g_supersededGrantCondition.notify_all();
+    g_supersededGrantCondition.wait(lock, [] { return g_supersededGrantReleased; });
+    return g_supersededGrantTarget;
+}
+
+void CheckSupersededMountGrantDenied() {
+    const auto stamp = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    const std::filesystem::path parked = std::filesystem::path("..") / ("anyps5-mount-grant-" + stamp);
+    Require(std::filesystem::create_directories(parked / "mounted" / "sub"));
+    {
+        std::ofstream out(parked / "mounted" / "file.txt");
+        out << "GRANT";
+    }
+    {
+        std::ofstream out(parked / "mounted" / "sub" / "file.txt");
+        out << "SUBGR";
+    }
+    const std::string providerGuest = "/anyps5-mount-park-" + stamp;
+    g_supersededGrantTarget = std::filesystem::canonical(parked);
+    AddPathProvider_nid_no_patch(providerGuest.c_str(), &SupersededGrantProvider);
+    const auto interleave = [&](const std::string& mount, const auto& lookup) {
+        {
+            std::lock_guard lock(g_supersededGrantMutex);
+            g_supersededGrantEntered = false;
+            g_supersededGrantReleased = false;
+        }
+        int parkedResult = SCE_KERNEL_ERROR_ENOENT;
+        std::thread parkedLookup([&] {
+            parkedResult = sceKernelOpen(providerGuest.c_str(), SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_DIRECTORY, 0);
+            if (parkedResult >= 0) sceKernelClose(parkedResult);
+        });
+        {
+            std::unique_lock lock(g_supersededGrantMutex);
+            Require(g_supersededGrantCondition.wait_for(lock, std::chrono::seconds(30), [] { return g_supersededGrantEntered; }));
+        }
+        std::atomic<bool> finished{false};
+        int result = 0;
+        int error = 0;
+        std::thread supersededLookup([&] {
+            *__error_nid_postfix() = 0;
+            result = lookup();
+            error = Error();
+            finished.store(true, std::memory_order_release);
+        });
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        Require(!finished.load(std::memory_order_acquire));
+        BlockPathAlias_nid_no_patch(mount.c_str());
+        {
+            std::lock_guard lock(g_supersededGrantMutex);
+            g_supersededGrantReleased = true;
+        }
+        g_supersededGrantCondition.notify_all();
+        parkedLookup.join();
+        supersededLookup.join();
+        Require(parkedResult >= 0);
+        return std::pair<int, int>{result, error};
+    };
+    for (int iteration = 0; iteration < 8; ++iteration) {
+        const std::string mount = "/anyps5-mount-open-" + stamp + "-" + std::to_string(iteration);
+        AddPathAlias_nid_no_patch(mount.c_str(), std::filesystem::canonical(parked / "mounted").string().c_str());
+        const std::string guestFile = mount + "/file.txt";
+        const auto superseded = interleave(mount, [&] { return sceKernelOpen(guestFile.c_str(), SCE_KERNEL_O_RDONLY, 0); });
+        Require(superseded.first == SCE_KERNEL_ERROR_ENOENT);
+        *__error_nid_postfix() = 0;
+        Require(sceKernelOpen(guestFile.c_str(), SCE_KERNEL_O_RDONLY, 0) == SCE_KERNEL_ERROR_ENOENT && Error() == 2);
+    }
+    const std::string chdirMount = "/anyps5-mount-chdir-" + stamp;
+    AddPathAlias_nid_no_patch(chdirMount.c_str(), std::filesystem::canonical(parked / "mounted").string().c_str());
+    const std::string chdirTarget = chdirMount + "/sub";
+    const auto chdirSuperseded = interleave(chdirMount, [&] { return chdir_nid_postfix(chdirTarget.c_str()); });
+    Require(chdirSuperseded.first == -1 && chdirSuperseded.second == 2);
+    Require(std::filesystem::remove_all(parked) != 0);
+}
+
 int main() {
     const auto fixture = std::filesystem::absolute("anyps5-kernel-sys-fixture-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     Require(std::filesystem::create_directory(fixture));
@@ -3339,6 +3425,7 @@ int main() {
     CheckDirectoryDescriptorReverseAlias();
     CheckDirectoryDescriptorChildAlias();
     CheckDirectoryDescriptorAliasRemap();
+    CheckSupersededMountGrantDenied();
 #ifndef _WIN32
     CheckDirectoryDescriptorAmbiguousCase();
     CheckDirectoryDescriptorSearchPermission();

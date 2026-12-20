@@ -1303,8 +1303,8 @@ static std::filesystem::path ResolveLocked(const char* path, ModuleLookup module
     if (!path) { APS5_INVALID_ARG_EX; }
     if (archived) AppArchiveReady_nid_no_patch();
     auto& state = Directories();
-    const auto aliases = SnapshotAliases();
     std::lock_guard lock(state.mutex);
+    const auto aliases = SnapshotAliases();
     return Resolve(state, path, aliases, module, archived);
 }
 
@@ -1319,9 +1319,9 @@ extern "C" int ResolvePathInDirectory_nid_no_patch(const std::filesystem::path& 
         if (path == nullptr) { APS5_INVALID_ARG_EX; }
         auto& state = Directories();
         AppArchiveReady_nid_no_patch();
+        std::lock_guard lock(state.mutex);
         const auto aliases = SnapshotAliases();
         if (path[0] == '/') {
-            std::lock_guard lock(state.mutex);
             resolved = Resolve(state, path, aliases, ModuleLookup::None, true);
             return 0;
         }
@@ -1331,11 +1331,9 @@ extern "C" int ResolvePathInDirectory_nid_no_patch(const std::filesystem::path& 
             return 0;
         }
         if (guestDirectory->anchoredRoot) {
-            std::lock_guard lock(state.mutex);
             resolved = ResolveAnchored(state, guestDirectory->path, path, true);
             return 0;
         }
-        std::lock_guard lock(state.mutex);
         const std::string guest = (guestDirectory->path.empty() ? std::string("/") : "/" + guestDirectory->path + "/") + path;
         resolved = Resolve(state, guest.c_str(), aliases, ModuleLookup::None, true, true);
         return 0;
@@ -1678,8 +1676,8 @@ extern "C" int APS5_VABI chdir_nid_postfix(const char* path) {
     try {
         AppArchiveReady_nid_no_patch();
         auto& state = Directories();
-        const auto aliases = SnapshotAliases();
         std::lock_guard lock(state.mutex);
+        const auto aliases = SnapshotAliases();
         const auto resolved = Resolve(state, copy.c_str(), aliases, ModuleLookup::None, true);
         AppArchiveRefuseOnly_nid_no_patch(resolved, copy.c_str(), "changing the working directory to");
         const int error = SetWorkingDirectory(state, resolved);
