@@ -49,6 +49,11 @@ std::vector<std::uint8_t> ComputePureFlatSlots(const IrResourcePlan& plan) {
     for (const auto& source : plan.descriptorSources) {
         for (std::uint32_t i = 0; i < source.dwordCount && i < source.dwords.size(); ++i) mark(source.dwords[i]);
     }
+    for (const auto& buffer : plan.info.buffers) {
+        for (const auto& proof : buffer.baseReadZeroMasks) {
+            if (proof.slot < pure.size()) pure[proof.slot] = 0u;
+        }
+    }
     for (const auto& block : plan.controlFlow) mark(block.condition);
     if (plan.uniformFill.fill.kind != UniformFillKind::None) {
         for (std::uint32_t i = 0; i < plan.uniformFill.fill.words; ++i) mark(plan.uniformFill.values[i]);

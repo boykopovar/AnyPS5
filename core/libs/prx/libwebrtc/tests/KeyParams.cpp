@@ -108,6 +108,25 @@ void TestEcdsa() {
     Require(publicExponent == 0xA5A5A5A5u);
 }
 
+void TestRsa() {
+    GuardedPage page;
+    auto* params = page.As<WebRtcKeyParams>();
+    *params = Filled();
+    errno = 72;
+    _ZN3rtc9KeyParamsC1ENS_7KeyTypeE_nid_postfix(params, WebRtcKeyTypeRsa);
+    Require(errno == 72);
+    Require(params->type == WebRtcKeyTypeRsa);
+    Require(params->rsa.modSize == 2048);
+    Require(params->rsa.publicExponent == 65537);
+    const unsigned char expected[] = {0, 0, 0, 0, 0x00, 0x08, 0, 0, 0x01, 0x00, 0x01, 0x00};
+    static_assert(sizeof(expected) == sizeof(WebRtcKeyParams));
+    Require(std::memcmp(params, expected, sizeof(expected)) == 0);
+
+    _ZN3rtc9KeyParamsC1ENS_7KeyTypeE_nid_postfix(params, WebRtcKeyTypeEcdsa);
+    Require(params->type == WebRtcKeyTypeEcdsa && params->curve == WebRtcEcNistP256);
+    Require(params->rsa.publicExponent == 65537);
+}
+
 void TestUnknownTypesThrow() {
     GuardedPage page;
     auto* params = page.As<WebRtcKeyParams>();
@@ -142,6 +161,7 @@ void TestGuardedParamsThrow() {
     GuardedPage guard;
     guard.SetInaccessible();
     RequireThrows<std::invalid_argument>([&] { _ZN3rtc9KeyParamsC1ENS_7KeyTypeE_nid_postfix(guard.As<WebRtcKeyParams>(), WebRtcKeyTypeEcdsa); });
+    RequireThrows<std::invalid_argument>([&] { _ZN3rtc9KeyParamsC1ENS_7KeyTypeE_nid_postfix(guard.As<WebRtcKeyParams>(), WebRtcKeyTypeRsa); });
 
     GuardedPage readOnly;
     readOnly.SetReadOnly();
@@ -152,12 +172,17 @@ void TestGuardedParamsThrow() {
     errno = 71;
     RequireThrows<std::invalid_argument>([&] { _ZN3rtc9KeyParamsC1ENS_7KeyTypeE_nid_postfix(readOnly.As<WebRtcKeyParams>(), WebRtcKeyTypeEcdsa); });
     Require(g_expectedHostWriteHits == 1 && errno == 71);
+    errno = 73;
+    RequireThrows<std::invalid_argument>([&] { _ZN3rtc9KeyParamsC1ENS_7KeyTypeE_nid_postfix(readOnly.As<WebRtcKeyParams>(), WebRtcKeyTypeRsa); });
+    Require(g_expectedHostWriteHits == 2 && errno == 73);
+    RequireThrows<std::invalid_argument>([] { _ZN3rtc9KeyParamsC1ENS_7KeyTypeE_nid_postfix(nullptr, WebRtcKeyTypeRsa); });
 }
 
 }
 
 int main() {
     TestEcdsa();
+    TestRsa();
     TestUnknownTypesThrow();
     TestGuardedParamsThrow();
     return 0;
