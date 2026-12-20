@@ -1141,10 +1141,13 @@ std::vector<ShaderRecompiler::TableCallee> ReadTableCallees(const ShaderRecompil
         std::vector<std::uint8_t> table;
         std::vector<ShaderRecompiler::TableCallee> callees;
         std::vector<std::uint64_t> hashes;
+        std::size_t bytes = 0;
     };
     static const bool tableCache = std::getenv("APS5_NO_SPLIT_TABLE_CACHE") == nullptr;
+    constexpr std::size_t TableCacheBytes = 64u << 20u;
     static std::mutex tableMutex;
     static std::map<std::array<std::uint64_t, 4>, std::shared_ptr<const CachedTable>> tables;
+    static std::size_t tableBytes = 0;
     const std::array<std::uint64_t, 4> tableKey{descriptor.Base48(), bytes, static_cast<std::uint64_t>(call.entryOffset) << 32u | call.entryStride, call.linkRegister};
     if (split && tableCache) {
         std::shared_ptr<const CachedTable> cached;
@@ -1155,7 +1158,10 @@ std::vector<ShaderRecompiler::TableCallee> ReadTableCallees(const ShaderRecompil
         if (cached != nullptr && cached->table == table) {
             bool same = true;
             for (const auto& callee : cached->callees) {
-                DrainShaderWrites(callee.target, callee.code.size() * sizeof(std::uint32_t));
+                const auto calleeBytes = callee.code.size() * sizeof(std::uint32_t);
+                DrainShaderWrites(callee.target, calleeBytes);
+                GuestMemory::GuardRead(callee.target, calleeBytes);
+                GuestMemory::FlushGpuWrites(callee.target, calleeBytes);
                 if (GuestMemory::CompareMapped(callee.target, std::as_bytes(std::span(callee.code))) != GuestMemory::Compare::Equal) {
                     same = false;
                     break;
@@ -1190,11 +1196,26 @@ std::vector<ShaderRecompiler::TableCallee> ReadTableCallees(const ShaderRecompil
         hashes.reserve(callees.size());
         for (const auto& callee : callees) hashes.push_back(HashWords(0xcbf29ce484222325ull, callee.code));
         if (codeHashes != nullptr) *codeHashes = hashes;
-        if (tableCache) {
-            auto entry = std::make_shared<CachedTable>(CachedTable{table, callees, std::move(hashes)});
+        std::size_t entryBytes = table.size() + hashes.size() * sizeof(std::uint64_t);
+        for (const auto& callee : callees) entryBytes += callee.code.size() * sizeof(std::uint32_t);
+        if (tableCache && entryBytes <= TableCacheBytes / 4u) {
+            {
+                std::lock_guard lock(tableMutex);
+                if (const auto found = tables.find(tableKey); found != tables.end()) {
+                    tableBytes -= found->second->bytes;
+                    tables.erase(found);
+                }
+                if (tableBytes + entryBytes > TableCacheBytes) {
+                    tables.clear();
+                    tableBytes = 0;
+                }
+            }
+            auto entry = std::make_shared<CachedTable>(CachedTable{table, callees, std::move(hashes), entryBytes});
             std::lock_guard lock(tableMutex);
-            if (tables.size() >= 1024u) tables.clear();
-            tables.insert_or_assign(tableKey, std::move(entry));
+            if (tableBytes + entryBytes <= TableCacheBytes) {
+                tableBytes += entryBytes;
+                tables.insert_or_assign(tableKey, std::move(entry));
+            }
         }
     }
     return callees;
