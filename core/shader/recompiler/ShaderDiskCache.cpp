@@ -37,6 +37,7 @@
 #include <cstring>
 #include <deque>
 #include <fstream>
+#include <functional>
 #include <limits>
 #include <map>
 #include <mutex>
@@ -92,17 +93,17 @@ namespace ShaderRecompiler::ShaderDiskCache {
 
 #if defined(__linux__) && defined(__x86_64__) && defined(__GLIBCXX__)
 static_assert(sizeof(CompiledShaderArtifact) == 312, "CompiledShaderArtifact changed: update the artifact encoder");
-static_assert(sizeof(ShaderInvocation) == 240, "ShaderInvocation changed: update the invocation encoder");
+static_assert(sizeof(ShaderInvocation) == 264, "ShaderInvocation changed: update the invocation encoder");
 #if defined(__cpp_lib_atomic_shared_ptr)
-static_assert(sizeof(RecompileResult) == 608, "RecompileResult changed: update EncodeResult and DecodeResult");
+static_assert(sizeof(RecompileResult) == 632, "RecompileResult changed: update EncodeResult and DecodeResult");
 #endif
-static_assert(sizeof(DescriptorBinding) == 968, "DescriptorBinding changed: update the binding encoder");
+static_assert(sizeof(DescriptorBinding) == 1016, "DescriptorBinding changed: update the binding encoder");
 static_assert(sizeof(VertexAttribute) == 32, "VertexAttribute changed: update the attribute encoder");
 static_assert(sizeof(VertexInput) == 16, "VertexInput changed: update the vertex input encoder");
 static_assert(sizeof(FragmentParameter) == 16, "FragmentParameter changed: update the parameter encoder");
 static_assert(sizeof(CompiledShaderInfo) == 352, "CompiledShaderInfo changed: update the info encoder");
 static_assert(sizeof(ShaderInfo) == 232, "ShaderInfo changed: update the info encoder");
-static_assert(sizeof(BufferResource) == 36, "BufferResource changed: update the info encoder");
+static_assert(sizeof(BufferResource) == 64, "BufferResource changed: update the info encoder");
 static_assert(sizeof(ImageResource) == 248, "ImageResource changed: update the info encoder");
 static_assert(sizeof(SamplerResource) == 24, "SamplerResource changed: update the info encoder");
 static_assert(sizeof(SampledResourcePair) == 16, "SampledResourcePair changed: update the info encoder");
@@ -148,7 +149,7 @@ constexpr std::size_t fieldCount() {
 }
 
 static_assert(fieldCount<ShaderInfo>() == 24, "ShaderInfo changed: update the info encoder");
-static_assert(fieldCount<BufferResource>() == 14, "BufferResource changed: update the info encoder");
+static_assert(fieldCount<BufferResource>() == 16, "BufferResource changed: update the info encoder");
 static_assert(fieldCount<ImageResource>() == 57, "ImageResource changed: update the info encoder");
 static_assert(fieldCount<SamplerResource>() == 9, "SamplerResource changed: update the info encoder");
 static_assert(fieldCount<SampledResourcePair>() == 4, "SampledResourcePair changed: update the info encoder");
@@ -551,7 +552,9 @@ void encodeBinding(Writer& writer, const DescriptorBinding& binding) {
     writer.Flags(binding.bufferRead);
     writer.Values(std::span<const std::uint32_t>(binding.bufferExtent));
     writer.Values(std::span<const std::uint32_t>(binding.bufferReadBound));
+    writer.Values(std::span<const std::uint32_t>(binding.bufferReadExtent));
     writer.List(binding.imageOverwrites, [](Writer& out, const ImageOverwrite& proof) { encodeOverwrite(out, proof); });
+    writer.Values(std::span<const std::uint32_t>(binding.imageMips));
 }
 
 void decodeBinding(Reader& reader, DescriptorBinding& binding) {
@@ -583,7 +586,9 @@ void decodeBinding(Reader& reader, DescriptorBinding& binding) {
     reader.Flags(binding.bufferRead);
     reader.Values(binding.bufferExtent);
     reader.Values(binding.bufferReadBound);
+    reader.Values(binding.bufferReadExtent);
     reader.List(binding.imageOverwrites, 133, [](Reader& in, ImageOverwrite& proof) { decodeOverwrite(in, proof); });
+    reader.Values(binding.imageMips);
 }
 
 void encodeArtifact(Writer& writer, const CompiledShaderArtifact& result, bool words = true) {
@@ -769,6 +774,11 @@ void encodeInvocation(Writer& writer, const ShaderInvocation& invocation) {
             rangeWriter.Value(range.second);
         });
     });
+    writer.List(invocation.imageTableRecords, [](Writer& out, const ImageTableRecordLayout& layout) {
+        out.Value(layout.start);
+        out.Value(layout.stride);
+        out.Value(layout.bytes);
+    });
     writer.Value(invocation.imageTableShader);
     writer.Value(invocation.imageTableFaults);
     writer.List(invocation.bindlessTables, [](Writer& out, const BindlessImageAbi::TableRegistration& table) {
@@ -820,6 +830,11 @@ void decodeInvocation(Reader& reader, ShaderInvocation& invocation) {
             rangeReader.Value(range.first);
             rangeReader.Value(range.second);
         });
+    });
+    reader.List(invocation.imageTableRecords, 16, [](Reader& in, ImageTableRecordLayout& layout) {
+        in.Value(layout.start);
+        in.Value(layout.stride);
+        in.Value(layout.bytes);
     });
     reader.Value(invocation.imageTableShader);
     reader.Value(invocation.imageTableFaults);
@@ -884,6 +899,11 @@ void encodeShaderInfo(Writer& writer, const ShaderInfo& info) {
         out.Value(buffer.typedAlignment);
         out.Value(buffer.dynamicAccess);
         out.Value(buffer.staticReadExtent);
+        out.Value(buffer.baseFormattedReads);
+        out.List(buffer.baseReadZeroMasks, [](Writer& nested, const BufferReadZeroMask& proof) {
+            nested.Value(proof.slot);
+            nested.Value(proof.mask);
+        });
     });
     writer.List(info.images, [](Writer& out, const ImageResource& image) {
         out.Value(image.source);
@@ -995,7 +1015,7 @@ void encodeShaderInfo(Writer& writer, const ShaderInfo& info) {
 void decodeShaderInfo(Reader& reader, ShaderInfo& info) {
     reader.Value(info.scratchDwords);
     reader.Value(info.sharedMemoryBytes);
-    reader.List(info.buffers, 32, [](Reader& in, BufferResource& buffer) {
+    reader.List(info.buffers, 41, [](Reader& in, BufferResource& buffer) {
         in.Value(buffer.source);
         in.Value(buffer.firstUsePc);
         in.Value(buffer.maxByteExtent);
@@ -1010,6 +1030,11 @@ void decodeShaderInfo(Reader& reader, ShaderInfo& info) {
         in.Value(buffer.typedAlignment);
         in.Value(buffer.dynamicAccess);
         in.Value(buffer.staticReadExtent);
+        in.Value(buffer.baseFormattedReads);
+        in.List(buffer.baseReadZeroMasks, 8, [](Reader& nested, BufferReadZeroMask& proof) {
+            nested.Value(proof.slot);
+            nested.Value(proof.mask);
+        });
     });
     reader.List(info.images, 236, [](Reader& in, ImageResource& image) {
         in.Value(image.source);
@@ -1944,35 +1969,41 @@ private:
 #endif
 };
 
+std::function<void(const std::filesystem::path&)>& refreshProbe() {
+    static std::function<void(const std::filesystem::path&)> probe;
+    return probe;
+}
+
 std::optional<std::uint64_t> refreshEntry(const std::filesystem::path& path, std::span<const std::byte> key, std::span<const std::byte> fixed, std::span<const std::byte> payload) {
-    PatchFile file(path);
-    if (!file.Open()) return std::nullopt;
-    FileHeader header{};
-    if (!file.Read(0, std::as_writable_bytes(std::span(&header, 1)))) return std::nullopt;
-    if (header.magic != FileMagic || header.layout != EntryLayoutVersion || header.reserved != 0u || header.sourceVersion != SourceVersion() || header.keyBytes != key.size() || header.fixedBytes != fixed.size() || header.fixedHash != HashBytes(fixed)) return std::nullopt;
-    const auto payloadOffset = AlignEntry(FixedOffset(key.size()) + fixed.size());
-    const auto size = file.Size();
-    if (!size || *size < payloadOffset + header.payloadBytes) return std::nullopt;
-    std::vector<std::byte> storedKey(key.size());
-    if (!file.Read(sizeof(FileHeader), storedKey) || !std::ranges::equal(storedKey, key)) return std::nullopt;
-    FileHeader current = header;
-    current.format = FormatVersion;
-    current.frontVersion = FrontVersion();
-    current.payloadBytes = payload.size();
-    current.payloadHash = HashBytes(payload);
-    current.keyHash = entryKeyHash(current, key);
-    std::uint64_t written = sizeof(FileHeader);
-    bool samePayload = header.payloadBytes == payload.size();
-    if (samePayload && !payload.empty()) {
-        std::vector<std::byte> stored(payload.size());
-        samePayload = file.Read(payloadOffset, stored) && std::ranges::equal(stored, payload);
+    FileHeader current{};
+    {
+        PatchFile file(path);
+        if (!file.Open()) return std::nullopt;
+        FileHeader header{};
+        if (!file.Read(0, std::as_writable_bytes(std::span(&header, 1)))) return std::nullopt;
+        if (header.magic != FileMagic || header.layout != EntryLayoutVersion || header.reserved != 0u || header.sourceVersion != SourceVersion() || header.keyBytes != key.size() || header.fixedBytes != fixed.size() || header.fixedHash != HashBytes(fixed)) return std::nullopt;
+        if (header.payloadBytes != payload.size() || header.payloadHash != HashBytes(payload)) return std::nullopt;
+        const auto fixedOffset = FixedOffset(key.size());
+        const auto payloadOffset = AlignEntry(fixedOffset + fixed.size());
+        const auto size = file.Size();
+        if (!size || *size < payloadOffset + header.payloadBytes) return std::nullopt;
+        std::vector<std::byte> stored(std::max(key.size(), std::max(fixed.size(), payload.size())));
+        const auto matches = [&](std::uint64_t offset, std::span<const std::byte> expected) {
+            const auto bytes = std::span(stored).first(expected.size());
+            return file.Read(offset, bytes) && std::ranges::equal(bytes, expected);
+        };
+        if (!matches(sizeof(FileHeader), key) || !matches(fixedOffset, fixed) || !matches(payloadOffset, payload)) return std::nullopt;
+        current = header;
+        current.format = FormatVersion;
+        current.frontVersion = FrontVersion();
+        current.keyHash = entryKeyHash(current, key);
+        if (const auto& probe = refreshProbe()) probe(path);
+        if (!file.Write(0, std::as_bytes(std::span(&current, 1)))) return std::nullopt;
     }
-    if (!samePayload) {
-        if (!file.Write(payloadOffset, payload)) return std::nullopt;
-        written += payload.size();
-    }
-    if (!file.Write(0, std::as_bytes(std::span(&current, 1)))) return std::nullopt;
-    return written;
+    PatchFile published(path);
+    FileHeader onPath{};
+    if (!published.Open() || !published.Read(0, std::as_writable_bytes(std::span(&onPath, 1))) || std::memcmp(&onPath, &current, sizeof(current)) != 0) return std::nullopt;
+    return sizeof(FileHeader);
 }
 
 std::atomic<unsigned> runningWriters{0};
@@ -2835,14 +2866,18 @@ void StorePlan(std::vector<std::byte> key, std::shared_ptr<const IrResourcePlan>
     if (instance.Enabled() && plan != nullptr) instance.StorePlan(std::move(key), std::move(plan));
 }
 
+std::vector<std::byte> StoredSpecializedKey(std::span<const std::byte> key) {
+    const auto& switches = switchKey();
+    std::vector<std::byte> full(key.begin(), key.end());
+    full.insert(full.end(), switches.begin(), switches.end());
+    return full;
+}
+
 LoadStatus FindSpecialized(std::span<const std::byte> key, std::vector<std::uint32_t>& words, SpirvContentHash& input, bool* pending, std::size_t expectedWords) {
     auto& instance = store();
     if (pending != nullptr) *pending = false;
     if (!instance.Enabled()) return LoadStatus::Absent;
-    const auto& switches = switchKey();
-    std::vector<std::byte> full(key.begin(), key.end());
-    full.insert(full.end(), switches.begin(), switches.end());
-    return instance.FindSpecialized(full, words, input, pending, expectedWords);
+    return instance.FindSpecialized(StoredSpecializedKey(key), words, input, pending, expectedWords);
 }
 
 bool LoadSpecialized(std::span<const std::byte> key, std::vector<std::uint32_t>& words, bool* pending, std::size_t expectedWords) {
@@ -2866,10 +2901,7 @@ std::shared_ptr<const CompiledVariant> Refresh(std::span<const std::byte> key, c
 bool RefreshSpecialized(std::span<const std::byte> key, std::span<const std::uint32_t> words, const SpirvContentHash& input) {
     auto& instance = store();
     if (!instance.Enabled()) return false;
-    const auto& switches = switchKey();
-    std::vector<std::byte> full(key.begin(), key.end());
-    full.insert(full.end(), switches.begin(), switches.end());
-    return instance.RefreshSpecialized(full, words, input);
+    return instance.RefreshSpecialized(StoredSpecializedKey(key), words, input);
 }
 
 void NoteSpecializedFrontEndChange(bool reused) {
@@ -2885,6 +2917,10 @@ std::shared_ptr<const CompiledVariant> Persist(std::span<const std::byte> key, c
 void Flush() {
     auto& instance = store();
     if (instance.Enabled()) instance.Flush();
+}
+
+void SetRefreshProbe(std::function<void(const std::filesystem::path&)> probe) {
+    refreshProbe() = std::move(probe);
 }
 
 void HoldWrites(bool held) {

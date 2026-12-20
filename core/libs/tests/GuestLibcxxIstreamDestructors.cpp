@@ -2,6 +2,7 @@
 #include "prx/libc/include/ApplicationHeap.hpp"
 #include "prx/libc/include/LibcxxIosInit.hpp"
 #include "prx/libc/include/LibcxxIstreamDestructors.hpp"
+#include "prx/libc/include/LibcxxStreamVtables.hpp"
 #include "prx/libc/include/MallocManagedSize.hpp"
 #include <array>
 #include <cstddef>
@@ -126,6 +127,46 @@ void TestDeletingDestructors() {
     }
 }
 
+void TestExportedVtable() {
+    const auto& table = _ZTVNSt3__113basic_istreamIcNS_11char_traitsIcEEEE_nid_postfix;
+    const auto& streamType = _ZTINSt3__113basic_istreamIcNS_11char_traitsIcEEEE_nid_postfix;
+    const auto& iosType = _ZTINSt3__19basic_iosIcNS_11char_traitsIcEEEE_nid_postfix;
+    const auto* bytes = reinterpret_cast<const std::byte*>(&table);
+    Require(sizeof(table) == 0x50 && table.iosOffset == 0x10);
+    Require(reinterpret_cast<const std::byte*>(&table.primary.destructors) - bytes == 0x18);
+    Require(reinterpret_cast<const std::byte*>(&table.secondary.destructors) - bytes == 0x40);
+    Require(table.primary.offsetToTop == 0 && table.primary.type == &streamType);
+    Require(table.iosVcallOffset == -0x10 && table.secondary.offsetToTop == -0x10);
+    Require(table.secondary.type == &streamType);
+
+    const auto install = [&](Istream& stream) {
+        Build(stream);
+        stream.vtable = reinterpret_cast<const std::int64_t*>(&table.primary.destructors);
+        stream.ios.vtable = reinterpret_cast<const std::int64_t*>(&table.secondary.destructors);
+    };
+
+    for (const bool throughIos : {false, true}) {
+        Istream stackStream;
+        install(stackStream);
+        using ClassType = __cxxabiv1::__class_type_info;
+        Require(__dynamic_cast_nid_postfix(
+            &stackStream.ios, reinterpret_cast<const ClassType*>(&iosType),
+            reinterpret_cast<const ClassType*>(&streamType), -1) == &stackStream);
+
+        const auto& addressPoint = throughIos ? table.secondary.destructors : table.primary.destructors;
+        addressPoint.complete(throughIos ? static_cast<void*>(&stackStream.ios) : &stackStream);
+        RequireErased(&stackStream.ios);
+
+        const auto before = BytesInUse();
+        auto* stream = static_cast<Istream*>(_Znwm_nid_postfix(sizeof(Istream)));
+        install(*stream);
+        auto* ios = &stream->ios;
+        addressPoint.deleting(throughIos ? static_cast<void*>(ios) : stream);
+        RequireErased(ios);
+        Require(BytesInUse() == before);
+    }
+}
+
 void TestInvalid() {
     for (const auto destroy : {_ZTv0_n24_NSt3__113basic_istreamIcNS_11char_traitsIcEEED0Ev_nid_postfix, _ZTv0_n24_NSt3__113basic_istreamIcNS_11char_traitsIcEEED1Ev_nid_postfix}) {
         const std::int64_t* vtable = nullptr;
@@ -146,6 +187,7 @@ int main() {
     TestBaseDestructors();
     TestCompleteDestructors();
     TestDeletingDestructors();
+    TestExportedVtable();
     TestInvalid();
     std::puts("libc++ istream destructor tests passed");
     return 0;

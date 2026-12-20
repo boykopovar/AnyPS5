@@ -11,6 +11,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <source_location>
+#include <stdexcept>
 #include <thread>
 
 namespace {
@@ -29,6 +30,16 @@ void Require(bool condition, std::source_location location = std::source_locatio
         std::fprintf(stderr, "Require failed at line %u\n", static_cast<unsigned>(location.line()));
         std::abort();
     }
+}
+
+template <typename Call>
+bool Faults(Call call) {
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        return std::strstr(error.what(), "faults on") != nullptr;
+    }
+    return false;
 }
 
 std::atomic<std::uintptr_t> guestOutputAddress{0};
@@ -157,13 +168,21 @@ void TestSchedulingPolicyBounds() {
 
     Require(scePthreadSetschedparam(scePthreadSelf(), originalPolicy, &originalParam) == 0);
 
-    Require(pthread_getschedparam_nid_postfix(nullptr, &policy, &param) == PosixEsrch);
+    Require(pthread_getschedparam_nid_postfix(nullptr, &policy, &param) == PosixEinval);
     Require(pthread_getschedparam_nid_postfix(scePthreadSelf(), nullptr, &param) == PosixEinval);
     Require(pthread_getschedparam_nid_postfix(scePthreadSelf(), &policy, nullptr) == PosixEinval);
     Require(pthread_getschedparam_nid_postfix(scePthreadSelf(), &policy, &param) == 0);
 
     Require(pthread_setschedparam_nid_postfix(nullptr, 1, &param) == PosixEinval);
-    Require(pthread_setschedparam_nid_postfix(scePthreadSelf(), 1, nullptr) == PosixEinval);
+    const Pthread unknown = reinterpret_cast<Pthread>(0x10);
+    for (KernelSchedParam* const inaccessible : {static_cast<KernelSchedParam*>(nullptr), reinterpret_cast<KernelSchedParam*>(0x1)}) {
+        Require(Faults([&] { pthread_setschedparam_nid_postfix(scePthreadSelf(), 1, inaccessible); }));
+        Require(pthread_setschedparam_nid_postfix(nullptr, 1, inaccessible) == PosixEinval);
+        Require(pthread_setschedparam_nid_postfix(unknown, 1, inaccessible) == PosixEsrch);
+    }
+    Require(Faults([&] { pthread_getschedparam_nid_postfix(scePthreadSelf(), reinterpret_cast<int*>(0x1), &param); }));
+    Require(Faults([&] { pthread_getschedparam_nid_postfix(scePthreadSelf(), &policy, reinterpret_cast<KernelSchedParam*>(0x1)); }));
+    Require(pthread_getschedparam_nid_postfix(unknown, reinterpret_cast<int*>(0x1), &param) == PosixEsrch);
     Require(pthread_setschedparam_nid_postfix(scePthreadSelf(), 2, &param) == PosixEinval);
     Require(pthread_setschedparam_nid_postfix(scePthreadSelf(), originalPolicy, &originalParam) == 0);
 }
@@ -363,7 +382,13 @@ void TestPthreadAttrSchedulingBounds() {
     readBack = {};
     Require(pthread_attr_getschedparam_nid_postfix(&attr, &readBack) == 0);
     Require(readBack.sched_priority == 620);
-    Require(pthread_attr_getschedparam_nid_postfix(&attr, reinterpret_cast<KernelSchedParam*>(0x10)) == PosixEfault);
+    bool faulted = false;
+    try {
+        pthread_attr_getschedparam_nid_postfix(&attr, reinterpret_cast<KernelSchedParam*>(0x10));
+    } catch (const std::runtime_error& error) {
+        faulted = std::strstr(error.what(), "faults on") != nullptr;
+    }
+    Require(faulted);
 
     Require(scePthreadAttrDestroy(&attr) == 0);
 }
@@ -383,7 +408,7 @@ void TestCpuAffinityMaskBoundaries() {
     PthreadAttr attr = nullptr;
     Require(scePthreadAttrInit(&attr) == 0);
     Require(scePthreadAttrGetaffinity(nullptr, &mask) == SCE_KERNEL_ERROR_EINVAL);
-    Require(scePthreadAttrGetaffinity(&attr, nullptr) == SCE_KERNEL_ERROR_EINVAL);
+    Require(Faults([&] { scePthreadAttrGetaffinity(&attr, nullptr); }));
     Require(scePthreadAttrSetaffinity(nullptr, 0x1) == SCE_KERNEL_ERROR_EINVAL);
     Require(scePthreadAttrSetaffinity(&attr, 0x3) == 0);
     Require(scePthreadAttrGetaffinity(&attr, &mask) == 0);

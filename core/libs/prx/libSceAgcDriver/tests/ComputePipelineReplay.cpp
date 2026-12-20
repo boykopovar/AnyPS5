@@ -1,5 +1,10 @@
 #include "../tools/ComputePipelineFixture.hpp"
+#include "BindlessImageAbi.hpp"
+#include "RuntimeAbi.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
+#include <spirv/unified1/spirv.hpp>
+#include <array>
+#include <charconv>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -21,13 +26,63 @@ void CheckResult(const AgcDriver::ComputePipelineReplayResult& result) {
     Require(result.totalMilliseconds >= result.pipelineMilliseconds, "pipeline duration exceeds replay duration");
 }
 
+
+bool UsesBindlessSet(std::span<const std::uint32_t> spirv) {
+    for (std::size_t index = 5; index < spirv.size();) {
+        const auto count = spirv[index] >> 16u;
+        Require(count != 0u && count <= spirv.size() - index, "invalid captured SPIR-V instruction");
+        if ((spirv[index] & 0xffffu) == spv::OpDecorate && count == 4u && spirv[index + 2u] == spv::DecorationDescriptorSet && spirv[index + 3u] == ShaderRecompiler::BindlessImageAbi::HeapDescriptorSet) return true;
+        index += count;
+    }
+    return false;
 }
 
-int main() {
+void CheckLiveBindlessCaptures(AgcDriver::VulkanDevice& device, const std::filesystem::path& directory, const std::array<std::uint32_t, 3>& capacities) {
+    namespace Abi = ShaderRecompiler::BindlessImageAbi;
+    constexpr auto heapFlags = VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT | VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT | VK_DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING_BIT;
+    const std::array<AgcDriver::ComputeDescriptorBinding, 4> expected{{
+        {Abi::SamplerBinding, VK_DESCRIPTOR_TYPE_SAMPLER, capacities[0], VK_SHADER_STAGE_COMPUTE_BIT, heapFlags},
+        {Abi::SampledImageBinding, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, capacities[1], VK_SHADER_STAGE_COMPUTE_BIT, heapFlags},
+        {Abi::StorageImageBinding, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, capacities[2], VK_SHADER_STAGE_COMPUTE_BIT, heapFlags},
+        {Abi::HeaderBinding, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, 0},
+    }};
+    std::size_t replayed = 0;
+    std::size_t replayedWithStorageTable = 0;
+    for (const auto& entry : std::filesystem::directory_iterator(directory)) {
+        const auto record = entry.path() / "capture.aps5cp";
+        if (!std::filesystem::is_regular_file(record)) continue;
+        const auto capture = AgcDriver::ComputePipelineCapture::Read(record);
+        if (!UsesBindlessSet(capture.spirv)) continue;
+        Require(capture.sets.size() == Abi::HeapDescriptorSet + 1u, "live heap capture did not preserve descriptor set 4");
+        for (std::size_t set = 1; set < Abi::HeapDescriptorSet; ++set) {
+            Require(capture.sets[set].flags == 0 && capture.sets[set].bindings.empty(), "expected an intervening empty layout");
+        }
+        const auto& layout = capture.sets[Abi::HeapDescriptorSet];
+        Require(layout.flags == VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT && layout.bindings.size() == expected.size(), "captured heap layout flags or binding count differ");
+        for (std::size_t index = 0; index < expected.size(); ++index) {
+            const auto& actual = layout.bindings[index];
+            const auto& wanted = expected[index];
+            Require(actual.binding == wanted.binding && actual.type == wanted.type && actual.count == wanted.count && actual.stages == wanted.stages && actual.flags == wanted.flags, "captured heap binding differs from the live layout");
+        }
+        for (const auto& binding : capture.sets.front().bindings) {
+            if (binding.binding != ShaderRecompiler::RuntimeAbi::ImageStorageTableBinding) continue;
+            Require(binding.type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE && binding.flags == VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT, "captured set-0 storage image table lost its partially-bound flag");
+            ++replayedWithStorageTable;
+        }
+        const auto replay = device.ReplayComputePipeline(capture);
+        CheckResult(replay);
+        Require(replay.deviceId == capture.deviceId && replay.driverVersion == capture.driverVersion && replay.initialCacheBytes == 0, "replay target or cache policy changed");
+        ++replayed;
+    }
+    Require(replayed != 0, "no live compute capture referenced bindless descriptor set 4");
+    Require(replayedWithStorageTable != 0, "no live heap capture included a set-0 storage image table");
+    std::printf("compute pipeline replay: %zu live bindless captures preserved set 4 and its binding flags and capacities (%u samplers, %u sampled images, %u storage images)\n", replayed, capacities[0], capacities[1], capacities[2]);
+}
+
+}
+
+int main(int argc, char** argv) {
     try {
-        auto capture = AgcDriver::ComputePipelineFixture();
-        const auto encoded = capture.Encode();
-        const auto decoded = AgcDriver::ComputePipelineCapture::Decode(encoded);
         std::unique_ptr<AgcDriver::VulkanDevice> device;
         try {
             device = std::make_unique<AgcDriver::VulkanDevice>(AgcDriver::VulkanDevice::CompileOnly{});
@@ -38,6 +93,20 @@ int main() {
             std::printf("skipped, no usable Vulkan device: %s\n", error.what());
             return 77;
         }
+        if (argc != 1) {
+            Require(argc == 6 && std::string_view(argv[1]) == "--bindless-captures", "expected the capture directory and three heap capacities");
+            std::array<std::uint32_t, 3> capacities{};
+            for (std::size_t index = 0; index < capacities.size(); ++index) {
+                const std::string_view value(argv[index + 3u]);
+                const auto parsed = std::from_chars(value.begin(), value.end(), capacities[index]);
+                Require(parsed.ec == std::errc{} && parsed.ptr == value.end() && capacities[index] > 1u, "invalid heap capacity");
+            }
+            CheckLiveBindlessCaptures(*device, argv[2], capacities);
+            return 0;
+        }
+        auto capture = AgcDriver::ComputePipelineFixture();
+        const auto encoded = capture.Encode();
+        const auto decoded = AgcDriver::ComputePipelineCapture::Decode(encoded);
         auto sampled1D = decoded;
         sampled1D.spirv.insert(sampled1D.spirv.begin() + 7, {0x00020011u, 43u});
         CheckResult(device->ReplayComputePipeline(sampled1D));

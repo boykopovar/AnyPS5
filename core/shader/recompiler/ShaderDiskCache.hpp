@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <span>
 #include <string>
@@ -17,7 +18,7 @@ struct NanSpeculationConfig;
 
 namespace ShaderRecompiler::ShaderDiskCache {
 
-inline constexpr std::uint32_t FormatVersion = 126;
+inline constexpr std::uint32_t FormatVersion = 127;
 inline constexpr std::uint32_t EntryLayoutVersion = 1;
 
 enum class LoadStatus {
@@ -99,6 +100,7 @@ void Store(std::vector<std::byte> key, std::shared_ptr<const CompiledVariant> va
 [[nodiscard]] std::shared_ptr<const IrResourcePlan> LoadSharedPlan(std::span<const std::byte> key, std::uint64_t shaderHash);
 void StorePlan(std::vector<std::byte> key, std::shared_ptr<const IrResourcePlan> plan);
 [[nodiscard]] bool LoadSpecialized(std::span<const std::byte> key, std::vector<std::uint32_t>& words, bool* pending = nullptr, std::size_t expectedWords = 0);
+[[nodiscard]] std::vector<std::byte> StoredSpecializedKey(std::span<const std::byte> key);
 [[nodiscard]] LoadStatus FindSpecialized(std::span<const std::byte> key, std::vector<std::uint32_t>& words, SpirvContentHash& input, bool* pending = nullptr, std::size_t expectedWords = 0);
 void StoreSpecialized(std::vector<std::byte> key, std::vector<std::uint32_t> words, SpirvContentHash input = {});
 void NoteSpecializedFrontEndChange(bool reused);
@@ -106,6 +108,7 @@ void NoteSpecializedFrontEndChange(bool reused);
 [[nodiscard]] bool RefreshSpecialized(std::span<const std::byte> key, std::span<const std::uint32_t> words, const SpirvContentHash& input);
 void Flush();
 void HoldWrites(bool held);
+void SetRefreshProbe(std::function<void(const std::filesystem::path&)> probe);
 void ReleaseMapped(const SharedSpirv& spirv) noexcept;
 void Shutdown();
 [[nodiscard]] unsigned Writers();

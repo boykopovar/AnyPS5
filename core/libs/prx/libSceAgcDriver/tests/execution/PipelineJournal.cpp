@@ -1179,7 +1179,7 @@ void ReplacedJournalAtTheCapStartsOver() {
     const auto rewritten = ReadJournal(path);
     Require(rewritten.size() >= JournalHeaderBytes && std::equal(ownHeader.begin(), ownHeader.end(), rewritten.begin()) && rewritten.size() < 1024u * 1024u, "a journal replaced by another build was not started over under this build's header");
     const auto identities = ReadJournalComputeIdentities(path);
-    Require(!identities.empty(), "the journal started over does not hold the new pipeline");
+    Require(std::ranges::find(identities, AgcDriver::Graphics::DescribedPipelineIdentity(result)) != identities.end(), "the journal started over does not hold the new pipeline");
     for (const auto& identity : identities) Require(identity.low < 1000u || identity.low >= 1024u, "a record of the replaced journal survived the start over");
 }
 

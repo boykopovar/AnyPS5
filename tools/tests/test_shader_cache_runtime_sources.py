@@ -93,8 +93,8 @@ file(GENERATE OUTPUT "${{CMAKE_CURRENT_BINARY_DIR}}/runtime-sources-$<CONFIG>.tx
         if (self.root / 'compiler-invoked').exists():
             raise AssertionError('The generator fixture invoked a compiler: ' + (self.root / 'compiler-invoked').read_text(encoding='utf-8'))
 
-    def configure(self, flags=''):
-        self.cmake_configure(self.build, 'Ninja', '-DCMAKE_BUILD_TYPE=Release', f'-DCMAKE_CXX_FLAGS={flags}')
+    def configure(self, flags='', *options):
+        self.cmake_configure(self.build, 'Ninja', '-DCMAKE_BUILD_TYPE=Release', f'-DCMAKE_CXX_FLAGS={flags}', *options)
         self.generated = self.build / 'shader_recompiler_probe_generated'
         self.listing = self.generated / 'sources.txt'
         ninja = (self.build / 'build.ninja').read_text(encoding=select_tests.Build(self.build).encoding)
@@ -189,24 +189,23 @@ class ShaderCacheRuntimeSourceTests(unittest.TestCase):
         fixture.configure()
         self.assertEqual(fixture.version(), previous)
 
-    def assertEditChangesVersion(self, name, final=False, spirv_tools=False):
+    def assertEditChangesVersion(self, names, final=False, spirv_tools=False):
         fixture = self.fixture(spirv_tools)
         previous = fixture.version()
-        path = fixture.recompiler / name
-        before = path.read_bytes()
-        path.write_bytes(before + b'\n')
-        changed = fixture.version()
-        self.assertEqual((changed[0] != previous[0], changed[1] != previous[1]), (final, not final), name)
-        path.write_bytes(before)
+        for name in (names,) if isinstance(names, str) else names:
+            path = fixture.recompiler / name
+            before = path.read_bytes()
+            path.write_bytes(before + b'\n')
+            changed = fixture.version()
+            self.assertEqual((changed[0] != previous[0], changed[1] != previous[1]), (final, not final), name)
+            path.write_bytes(before)
         self.assertEqual(fixture.version(), previous)
 
     def test_final_step_sources_change_only_the_final_version(self):
-        for name in ('SpirvBackend/src/SpirvOptimizer.cpp', 'SpirvBackend/include/SpirvBackend/SpirvOptimizer.hpp', 'SpirvOptimizer.cmake', 'PatchSpirvTools.cmake'):
-            self.assertEditChangesVersion(name, final=True, spirv_tools=True)
+        self.assertEditChangesVersion(('SpirvBackend/src/SpirvOptimizer.cpp', 'SpirvBackend/include/SpirvBackend/SpirvOptimizer.hpp', 'SpirvOptimizer.cmake', 'PatchSpirvTools.cmake'), final=True, spirv_tools=True)
 
     def test_front_end_sources_change_only_the_front_version(self):
-        for name in ('ShaderDiskCache.cpp', 'CacheKey.hpp', 'SpirvBackend/src/SpirvEmitter.cpp', 'Translation/src/InstructionTranslator.cpp'):
-            self.assertEditChangesVersion(name, spirv_tools=True)
+        self.assertEditChangesVersion(('ShaderDiskCache.cpp', 'CacheKey.hpp', 'SpirvBackend/src/SpirvEmitter.cpp', 'Translation/src/InstructionTranslator.cpp'), spirv_tools=True)
 
     def test_every_hashed_file_is_in_exactly_one_version(self):
         fixture = self.fixture(True)
@@ -222,58 +221,41 @@ class ShaderCacheRuntimeSourceTests(unittest.TestCase):
         self.assertEqual(changed[1], previous[1])
         for path in sources - final:
             path.write_bytes(path.read_bytes() + b'\n')
-        self.assertEqual(fixture.version()[0], changed[0])
-        self.assertNotEqual(fixture.version()[1], changed[1])
+        both = fixture.version()
+        self.assertEqual(both[0], changed[0])
+        self.assertNotEqual(both[1], changed[1])
 
-    def test_final_step_include_outside_its_list_is_rejected(self):
+    def test_final_step_dependencies_outside_its_list_are_rejected(self):
         fixture = self.fixture(True)
         source = fixture.recompiler / 'SpirvBackend/src/SpirvOptimizer.cpp'
-        source.write_text('#include "Recompiler.hpp"\n' + source.read_text(encoding='utf-8'), encoding='utf-8')
-        self.assertIn('is part of the final shader step but includes core/shader/recompiler/Recompiler.hpp', fixture.version(False))
-
-    def test_final_step_header_include_outside_its_list_is_rejected(self):
-        fixture = self.fixture(True)
         header = fixture.recompiler / 'SpirvBackend/include/SpirvBackend/SpirvOptimizer.hpp'
-        header.write_text(header.read_text(encoding='utf-8').replace('#include <cstdint>', '#include "BdaAbi.hpp"\n#include <cstdint>'), encoding='utf-8')
-        self.assertIn('is part of the final shader step but includes core/shader/recompiler/BdaAbi.hpp', fixture.version(False))
-
-    def test_final_step_angle_include_outside_its_list_is_rejected(self):
-        fixture = self.fixture(True)
-        source = fixture.recompiler / 'SpirvBackend/src/SpirvOptimizer.cpp'
-        original = source.read_text(encoding='utf-8')
-        source.write_text('#include <Recompiler.hpp>\n' + original, encoding='utf-8')
-        self.assertIn('is part of the final shader step but includes core/shader/recompiler/Recompiler.hpp', fixture.version(False))
-        header = fixture.recompiler / 'SpirvBackend/include/SpirvBackend/SpirvOptimizer.hpp'
-        source.write_text(original, encoding='utf-8')
-        header.write_text(header.read_text(encoding='utf-8').replace('#include <cstdint>', '#include <BdaAbi.hpp>\n#include <cstdint>'), encoding='utf-8')
-        self.assertIn('is part of the final shader step but includes core/shader/recompiler/BdaAbi.hpp', fixture.version(False))
-
-    def test_final_step_script_include_outside_its_list_is_rejected(self):
-        fixture = self.fixture(True)
         script = fixture.recompiler / 'SpirvOptimizer.cmake'
-        script.write_text(script.read_text(encoding='utf-8') + 'include("${CMAKE_CURRENT_FUNCTION_LIST_DIR}/Unlisted.cmake")\n', encoding='utf-8')
-        self.assertIn('is part of the final shader step but includes Unlisted.cmake', fixture.version(False))
-
-    def test_final_step_unquoted_script_include_outside_its_list_is_rejected(self):
-        fixture = self.fixture(True)
-        script = fixture.recompiler / 'SpirvOptimizer.cmake'
-        script.write_text(script.read_text(encoding='utf-8') + 'include( ${CMAKE_CURRENT_LIST_DIR}/Unlisted.cmake )\n', encoding='utf-8')
-        self.assertIn('is part of the final shader step but includes Unlisted.cmake', fixture.version(False))
-
-    def test_final_step_unresolvable_script_include_is_rejected(self):
-        fixture = self.fixture(True)
-        script = fixture.recompiler / 'SpirvOptimizer.cmake'
-        script.write_text(script.read_text(encoding='utf-8') + 'include(CheckCXXSourceCompiles)\n', encoding='utf-8')
-        self.assertIn('which the shader disk cache check cannot resolve', fixture.version(False))
-
-    def test_final_step_script_include_in_any_case_is_rejected(self):
-        fixture = self.fixture(True)
-        script = fixture.recompiler / 'SpirvOptimizer.cmake'
-        original = script.read_text(encoding='utf-8')
-        for command in ('include', 'INCLUDE', 'Include'):
-            with self.subTest(command=command):
-                script.write_text(original + command + '("${CMAKE_CURRENT_FUNCTION_LIST_DIR}/Unlisted.cmake")\n', encoding='utf-8')
-                self.assertIn('is part of the final shader step but includes Unlisted.cmake', fixture.version(False))
+        unhashed = fixture.recompiler / 'tests/CacheFileReadTests.cpp'
+        self.assertNotIn(unhashed, fixture.sources())
+        source.write_text('#include "Recompiler.hpp"\n#include <CacheKey.hpp>\n' + source.read_text(encoding='utf-8'), encoding='utf-8')
+        header.write_text(header.read_text(encoding='utf-8').replace('#include <cstdint>', '#include "BdaAbi.hpp"\n#include <BindlessImageAbi.hpp>\n#include <cstdint>'), encoding='utf-8')
+        script.write_text(script.read_text(encoding='utf-8') + ''.join([
+            'include("${CMAKE_CURRENT_FUNCTION_LIST_DIR}/Quoted.cmake")\n',
+            'include( ${CMAKE_CURRENT_LIST_DIR}/Unquoted.cmake )\n',
+            'INCLUDE("${CMAKE_CURRENT_FUNCTION_LIST_DIR}/Upper.cmake")\n',
+            'Include("${CMAKE_CURRENT_FUNCTION_LIST_DIR}/Mixed.cmake")\n',
+            'include(CheckCXXSourceCompiles)\n',
+            'include("${PROJECT_SOURCE_DIR}/cmake/Elsewhere.cmake")\n']), encoding='utf-8')
+        fixture.listing.write_text(fixture.listing.read_text(encoding='utf-8') + f'final {unhashed.as_posix()}\n', encoding='utf-8')
+        output = fixture.version(False)
+        for message in ('is part of the final shader step but includes core/shader/recompiler/Recompiler.hpp',
+                        'is part of the final shader step but includes core/shader/recompiler/CacheKey.hpp',
+                        'is part of the final shader step but includes core/shader/recompiler/BdaAbi.hpp',
+                        'is part of the final shader step but includes core/shader/recompiler/BindlessImageAbi.hpp',
+                        'is part of the final shader step but includes Quoted.cmake',
+                        'is part of the final shader step but includes Unquoted.cmake',
+                        'is part of the final shader step but includes Upper.cmake',
+                        'is part of the final shader step but includes Mixed.cmake',
+                        'includes CheckCXXSourceCompiles, which the shader disk cache check cannot resolve',
+                        'includes ${PROJECT_SOURCE_DIR}/cmake/Elsewhere.cmake, which the shader disk cache check cannot resolve',
+                        'is listed as part of the final shader step but is not hashed'):
+            with self.subTest(message=message):
+                self.assertIn(message, output)
 
     def test_final_step_nested_script_include_resolves_its_directory(self):
         fixture = self.fixture(True)
@@ -286,19 +268,6 @@ class ShaderCacheRuntimeSourceTests(unittest.TestCase):
         self.assertIn('is part of the final shader step but includes optimizer/Nested.cmake', fixture.version(False))
         fixture.listing.write_text(listing + f'sources {nested.as_posix()}\nfinal {nested.as_posix()}\n', encoding='utf-8')
         fixture.version()
-
-    def test_final_step_script_include_outside_its_directory_is_rejected(self):
-        fixture = self.fixture(True)
-        script = fixture.recompiler / 'SpirvOptimizer.cmake'
-        script.write_text(script.read_text(encoding='utf-8') + 'include("${PROJECT_SOURCE_DIR}/cmake/Elsewhere.cmake")\n', encoding='utf-8')
-        self.assertIn('which the shader disk cache check cannot resolve', fixture.version(False))
-
-    def test_unhashed_final_step_entry_is_rejected(self):
-        fixture = self.fixture(True)
-        unhashed = fixture.recompiler / 'tests/CacheFileReadTests.cpp'
-        self.assertNotIn(unhashed, fixture.sources())
-        fixture.listing.write_text(fixture.listing.read_text(encoding='utf-8') + f'final {unhashed.as_posix()}\n', encoding='utf-8')
-        self.assertIn('is listed as part of the final shader step but is not hashed', fixture.version(False))
 
     def test_runtime_source_changes_version(self):
         self.assertEditChangesVersion('Recompiler.cpp')
@@ -345,6 +314,22 @@ class ShaderCacheRuntimeSourceTests(unittest.TestCase):
 
     def test_unhashed_external_include_is_rejected(self):
         fixture = self.fixture()
+        (fixture.root / 'external.hpp').write_text('int external_fixture;\n', encoding='utf-8')
+        source = fixture.recompiler / 'Recompiler.cpp'
+        source.write_text('#include "../../../external.hpp"\n' + source.read_text(encoding='utf-8'), encoding='utf-8')
+        self.assertIn('does not hash', fixture.version(False))
+
+    def test_system_package_include_is_accepted(self):
+        fixture = self.fixture(True)
+        packages = tempfile.TemporaryDirectory(prefix='shader_cache_packages_')
+        self.addCleanup(packages.cleanup)
+        include = Path(packages.name) / 'include'
+        header = include / 'spirv/unified1/spirv.hpp'
+        header.parent.mkdir(parents=True)
+        header.write_text('namespace spv {}\n', encoding='utf-8')
+        fixture.configure('', f'-DANYPS5_SPIRV_HEADERS_INCLUDE_DIR={include.as_posix()}')
+        self.assertNotIn(include, fixture.sources('includes'))
+        fixture.version()
         (fixture.root / 'external.hpp').write_text('int external_fixture;\n', encoding='utf-8')
         source = fixture.recompiler / 'Recompiler.cpp'
         source.write_text('#include "../../../external.hpp"\n' + source.read_text(encoding='utf-8'), encoding='utf-8')

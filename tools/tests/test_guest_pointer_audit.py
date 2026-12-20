@@ -637,6 +637,18 @@ class SourceCodeBlankingTests(unittest.TestCase):
         self.assertEqual((entry["function"], entry["parameter"], entry["line"], entry["kinds"]),
                          ("sceExampleSplit", "out", 3, ["dereference"]))
 
+    def test_trailing_return_and_noexcept_parentheses_do_not_hide_parameters(self):
+        for source, expected_fn in (
+            ("auto APS5_VABI sceExampleDecltype(int* q, int* out) -> decltype(0) {\n  *out = 1;\n  return 0;\n}\n",
+             "sceExampleDecltype"),
+            ("int APS5_VABI sceExampleNoexcept(int* out) noexcept(true) {\n  *out = 1;\n  return 0;\n}\n",
+             "sceExampleNoexcept"),
+        ):
+            with self.subTest(expected_fn=expected_fn):
+                entry, = guest_pointer_audit.audit_text(guest_pointer_audit.source_code(source))
+                self.assertEqual((entry["function"], entry["parameter"], entry["line"], entry["kinds"]),
+                                 (expected_fn, "out", 2, ["dereference"]))
+
 
 if __name__ == "__main__":
     unittest.main()

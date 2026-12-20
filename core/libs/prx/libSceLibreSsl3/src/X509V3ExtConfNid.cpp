@@ -263,7 +263,7 @@ const LibreSslAsn1Object* ObjectByName(std::string_view text) {
         if (object->longName && text == object->longName) return object;
     }
     const std::string name(text);
-    const int nid = OBJ_sn2nid_nid_postfix(name.c_str());
+    const int nid = LibreSsl3::ShortNameNid(name.c_str());
     if (nid == 0) return nullptr;
     return LibreSsl3::ObjectByNid(nid);
 }
