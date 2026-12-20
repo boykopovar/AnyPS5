@@ -160,7 +160,7 @@ inline bool PosixReplaceUnsupported(const std::filesystem::path& directory) {
 }
 #endif
 
-inline bool ReadWholeFile(const std::filesystem::path& path, std::vector<std::byte>& bytes) {
+inline bool ReadWholeFile(const std::filesystem::path& path, std::vector<std::byte>& bytes, std::uint64_t expectedBytes = 0) {
     bytes.clear();
     try {
 #ifdef _WIN32
@@ -182,6 +182,7 @@ inline bool ReadWholeFile(const std::filesystem::path& path, std::vector<std::by
         if (size < 0 || static_cast<std::uintmax_t>(size) > bytes.max_size() ||
             static_cast<std::uintmax_t>(size) > static_cast<std::uintmax_t>(std::numeric_limits<std::streamsize>::max()))
             return false;
+        if (expectedBytes != 0 && static_cast<std::uint64_t>(size) != expectedBytes) return false;
 #ifdef _WIN32
         bytes.resize(static_cast<std::size_t>(size));
         for (std::size_t offset = 0; offset < bytes.size();) {
