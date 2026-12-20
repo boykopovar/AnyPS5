@@ -477,12 +477,12 @@ AgcDriver::UnsettledState Driver::Unsettled() {
         state.completionsPending = completionsPending();
         for (const auto& [queue, worker] : workers) {
             if (awaitedSlots[queue == 0 ? 0 : queue - 0x20 + 1].address.load(std::memory_order_acquire) != 0) continue;
-            const auto packet = worker.executingPacket.load(std::memory_order_acquire);
-            if (packet == 0 && worker.pending.empty()) continue;
+            if (!worker.executing && worker.pending.empty()) continue;
             if (state.runningCount == state.running.size()) break;
             auto& running = state.running[state.runningCount++];
             running.queue = queue;
             running.pending = worker.pending.size();
+            const auto packet = worker.executing ? worker.executingPacket.load(std::memory_order_acquire) : 0;
             if (packet == 0) continue;
             running.executing = true;
             running.dword = (packet >> 8u) - 1u;
