@@ -17393,6 +17393,7 @@ void deferredRelinkAfterClearTests() {
     const auto prevNoCache = saveEnv("ANYPS5_NO_SHADER_CACHE");
     const auto prevCacheDir = saveEnv("ANYPS5_SHADER_CACHE_DIR");
     const auto prevJournalThreads = saveEnv("APS5_PIPELINE_JOURNAL_THREADS");
+    const auto prevJournalEntries = saveEnv("APS5_PIPELINE_JOURNAL_ENTRIES");
     const auto prevNoJournal = saveEnv("APS5_NO_PIPELINE_JOURNAL");
     const auto prevNoPipelineCache = saveEnv("APS5_NO_PIPELINE_CACHE");
     const auto prevNoPipelineLto = saveEnv("APS5_NO_PIPELINE_LTO");
@@ -17403,6 +17404,7 @@ void deferredRelinkAfterClearTests() {
         std::optional<std::string> noCache;
         std::optional<std::string> cacheDir;
         std::optional<std::string> journalThreads;
+        std::optional<std::string> journalEntries;
         std::optional<std::string> noJournal;
         std::optional<std::string> noPipelineCache;
         std::optional<std::string> noPipelineLto;
@@ -17420,17 +17422,19 @@ void deferredRelinkAfterClearTests() {
             restore("ANYPS5_NO_SHADER_CACHE", noCache);
             restore("ANYPS5_SHADER_CACHE_DIR", cacheDir);
             restore("APS5_PIPELINE_JOURNAL_THREADS", journalThreads);
+            restore("APS5_PIPELINE_JOURNAL_ENTRIES", journalEntries);
             restore("APS5_NO_PIPELINE_JOURNAL", noJournal);
             restore("APS5_NO_PIPELINE_CACHE", noPipelineCache);
             restore("APS5_NO_PIPELINE_LTO", noPipelineLto);
             std::error_code error;
             std::filesystem::remove_all(directory, error);
         }
-    } cleanup{root, prevNoCache, prevCacheDir, prevJournalThreads, prevNoJournal, prevNoPipelineCache, prevNoPipelineLto};
+    } cleanup{root, prevNoCache, prevCacheDir, prevJournalThreads, prevJournalEntries, prevNoJournal, prevNoPipelineCache, prevNoPipelineLto};
 #ifdef _WIN32
     _putenv_s("ANYPS5_NO_SHADER_CACHE", "0");
     _wputenv_s(L"ANYPS5_SHADER_CACHE_DIR", root.c_str());
     _putenv_s("APS5_PIPELINE_JOURNAL_THREADS", "1");
+    _putenv_s("APS5_PIPELINE_JOURNAL_ENTRIES", "1");
     _putenv_s("APS5_NO_PIPELINE_JOURNAL", "0");
     _putenv_s("APS5_NO_PIPELINE_CACHE", "");
     _putenv_s("APS5_NO_PIPELINE_LTO", "");
@@ -17438,6 +17442,7 @@ void deferredRelinkAfterClearTests() {
     setenv("ANYPS5_NO_SHADER_CACHE", "0", 1);
     setenv("ANYPS5_SHADER_CACHE_DIR", root.string().c_str(), 1);
     setenv("APS5_PIPELINE_JOURNAL_THREADS", "1", 1);
+    setenv("APS5_PIPELINE_JOURNAL_ENTRIES", "1", 1);
     setenv("APS5_NO_PIPELINE_JOURNAL", "0", 1);
     unsetenv("APS5_NO_PIPELINE_CACHE");
     unsetenv("APS5_NO_PIPELINE_LTO");
