@@ -168,7 +168,7 @@ std::size_t CountNot(std::span<const std::byte> bytes, std::uint8_t value) {
 
 }
 
-int main() {
+int main(int argc, char** argv) {
     try {
         {
             const auto device = OpenVulkanTestDevice();
@@ -182,6 +182,26 @@ int main() {
             std::puts("idle store guest write tests skipped: the guest surface is not write-watched");
             AgcDriverShutdown_nid_postfix();
             return VulkanTestSkipped;
+        }
+        if (argc > 1 && std::string(argv[1]) == "--direct-write-back") {
+            Produce(surface);
+            hookCalls.store(0, std::memory_order_relaxed);
+            hookBegin.store(0, std::memory_order_relaxed);
+            hookEnd.store(0, std::memory_order_relaxed);
+            StorageTexture::SetStoreRoundTripHookForTest(&GuestWritesDuringRoundTrip);
+            {
+                std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+                const auto pending = StorageTexture::FindPending(surface.Address(), 1);
+                Require(pending != nullptr, "idle store guest writes: the GPU producer left no pending image");
+                pending->WriteBack();
+            }
+            StorageTexture::SetStoreRoundTripHookForTest(nullptr);
+            std::printf("idle store guest writes: a direct write-back took %llu GPU round trips\n", static_cast<unsigned long long>(hookCalls.load(std::memory_order_relaxed)));
+            Require(hookCalls.load(std::memory_order_relaxed) == 1, "idle store guest writes: a direct write-back did not store its image exactly once (its read of the guest bytes flushed the image itself)");
+            Require(StorageTexture::FindPending(surface.Address(), 1) == nullptr, "idle store guest writes: the image stayed pending after a direct write-back");
+            AgcDriverShutdown_nid_postfix();
+            std::puts("direct write-back test passed");
+            return 0;
         }
         std::vector<std::byte> produced(SurfaceBytes);
         AgcDriver::GuestMemory::Read(surface.Address(), produced);

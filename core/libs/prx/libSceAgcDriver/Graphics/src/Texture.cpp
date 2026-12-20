@@ -9246,6 +9246,17 @@ void StorageTexture::storeLayers(const std::vector<bool>& layers) {
     if (const auto* import = HostImportFor(context, descriptor.baseAddress, static_cast<std::size_t>(guestBytes))) segments.push_back({import, descriptor.baseAddress, descriptor.baseAddress + guestBytes});
     else segments = importSegments();
     if (flushReason != nullptr && std::strcmp(flushReason, "idle") == 0 && GuestMemory::Watched(firstStored, static_cast<std::size_t>(lastStored - firstStored))) segments.clear();
+    struct OwnStoreExempt {
+        const StorageTexture* previous = nullptr;
+        bool active = false;
+        ~OwnStoreExempt() {
+            if (active) Refreshing::Set(previous);
+        }
+    } ownStoreExempt;
+    if (segments.empty()) {
+        ownStoreExempt = {Refreshing::Get(), true};
+        Refreshing::Set(this);
+    }
     std::vector<bool> readEarly(trackedLayers, false);
     for (std::uint32_t layer = 0; layer < trackedLayers && segments.empty(); ++layer) readEarly[layer] = layers[layer] && !layerOriginal[layer];
     const auto earlyRuns = unitRuns(readEarly);
