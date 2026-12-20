@@ -1466,8 +1466,12 @@ EcRootResult EcModSqrt_nid_no_patch(mbedtls_mpi& root, const mbedtls_mpi& radica
 
 extern "C" {
 
-EcGroup* APS5_VABI EC_GROUP_new_by_curve_name_nid_postfix(int nid) {
+EcGroup* LibreSslEcGroupNewByCurveName_nid_no_patch(int nid) {
     return NewGroup(nid).release();
+}
+
+EcGroup* APS5_VABI EC_GROUP_new_by_curve_name_nid_postfix(int nid) {
+    return LibreSslEcGroupNewByCurveName_nid_no_patch(nid);
 }
 
 void APS5_VABI EC_GROUP_free_nid_postfix(EcGroup* group) {
@@ -1644,12 +1648,16 @@ EcKey* APS5_VABI EC_KEY_new_nid_postfix(void) {
     return new EcKey;
 }
 
-EcKey* APS5_VABI EC_KEY_new_by_curve_name_nid_postfix(int nid) {
+EcKey* LibreSslEcKeyNewByCurveName_nid_no_patch(int nid) {
     std::unique_ptr<EcGroup> group = NewGroup(nid);
     if (!group) return nullptr;
     EcKey* key = new EcKey;
     key->group = group.release();
     return key;
+}
+
+EcKey* APS5_VABI EC_KEY_new_by_curve_name_nid_postfix(int nid) {
+    return LibreSslEcKeyNewByCurveName_nid_no_patch(nid);
 }
 
 void APS5_VABI EC_KEY_free_nid_postfix(EcKey* key) {
