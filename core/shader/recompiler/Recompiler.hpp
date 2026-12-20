@@ -184,7 +184,6 @@ inline constexpr std::uint32_t One = 3u;
 struct TargetBlend {
     bool enabled = false;
     bool snorm = false;
-    bool floating = false;
     std::uint8_t colorSource = 0;
     std::uint8_t colorDestination = 0;
     std::uint8_t colorOperation = 0;
@@ -195,6 +194,7 @@ struct TargetBlend {
     std::array<std::uint32_t, 4> constants{};
     std::uint8_t alphaChannel = 3;
     bool clampSource = false;
+    bool floating = false;
 
     bool operator==(const TargetBlend&) const = default;
 };
