@@ -1,5 +1,7 @@
 import ctypes
+import json
 import os
+import shutil
 import struct
 import subprocess
 import sys
@@ -7,6 +9,7 @@ import tempfile
 import time
 from ctypes import wintypes
 from pathlib import Path
+from unittest.mock import patch
 
 from guest_import_fixtures import dynamic, executable
 from test_guest_module_directories import module_with_symbol, needed_libraries
@@ -135,6 +138,64 @@ def provider(value, soname=None, code=None, main_stack_entry=False):
     return image
 
 
+def check_windows_import_audit(work, relinker, empty_provider, shared_provider):
+    from test_guest_module_identity import declared_provider
+    from macos.nid import nid
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[4] / 'tools'))
+    import audit_dump
+    import import_audit
+
+    internal = 'libSceLibcInternal.prx'
+    for owner, guest, symbol, stop in (
+            (internal, 'libc.prx', 'shared', None),
+            ('host.prx', 'host.prx', nid('shared'), 'shared')):
+        case = work / ('audit-' + owner)
+        dump = case / 'dump'
+        modules = dump / 'sce_module'
+        modules.mkdir(parents=True)
+        (modules / guest).write_bytes(declared_provider(22, (), symbol=symbol))
+        extra = (guest,) if owner == internal else ()
+        (dump / 'eboot.bin').write_bytes(executable(owner, extra_dependencies=extra))
+        libs = case / 'libs'
+        libs.mkdir()
+        (libs / owner).write_bytes(empty_provider.read_bytes())
+        if owner == internal:
+            (libs / guest).write_bytes(empty_provider.read_bytes())
+            (libs / 'other.prx').write_bytes(shared_provider.read_bytes())
+
+        output = case / 'work' / 'output'
+        source = case / 'source'
+        source.mkdir()
+
+        def check(audit, *args):
+            report = case / (audit.__name__ + '.json')
+            code = audit.main([*map(str, args), '--libs', str(libs), '--json', str(report)])
+            assert code == (1 if stop else 0), (owner, audit.__name__, code)
+            result = json.loads(report.read_text(encoding='utf-8'))
+            record, = result['imports']
+            assert record['nid'] == 'shared' and record['library'] == owner, record
+            providers = [guest + '.guest.prx']
+            if audit is audit_dump and owner != internal:
+                providers.insert(0, guest)
+            assert record['class'] == 'module' and sorted(record['providers']) == providers, record
+            assert record['symbol_mismatch'] == bool(stop), record
+            app, = [s for s in result['stops'] if Path(s['registry']).name == 'app.registry.json']
+            assert app['nid'] == stop, app
+
+        with patch.object(import_audit, 'PRX', source):
+            check(audit_dump, dump, '--relinker', relinker, '--windows', '--work', output.parent)
+            check(import_audit, *sorted(output.glob('*.registry.json')), '--modules', output / 'app0' / 'sce_module')
+
+        if os.name == 'nt':
+            shutil.copytree(libs, output / 'libs')
+            run = subprocess.run([str(output / 'app.exe')], capture_output=True, text=True, timeout=30)
+            if stop:
+                assert run.returncode != 0 and 'unresolved ELF import shared from host.prx' in run.stderr, run.stderr
+            else:
+                assert run.returncode == 22, (run.returncode, run.stderr)
+
+
 def check_internal_guest_libc(convert, work, relinker):
     result, dummy = convert('empty-native-provider', 'c.prx', main_stack_entry=True)
     assert result.returncode == 0, result.stderr
@@ -142,6 +203,7 @@ def check_internal_guest_libc(convert, work, relinker):
     assert result.returncode == 0, result.stderr
     empty_provider = dummy.parent / 'app0' / 'prx' / 'c.prx.guest.prx'
     shared_provider = shared.parent / 'app0' / 'prx' / 'a.prx.guest.prx'
+    check_windows_import_audit(work, relinker, empty_provider, shared_provider)
     zero = b'\x31\xc0\xc3'
     zero_xmm = b'\x66\x0f\xef\xc0\x31\xc0\xc3'
     for name, native_owner, symbol, code, expected in (
@@ -158,8 +220,11 @@ def check_internal_guest_libc(convert, work, relinker):
         source = case / 'input.elf'
         source.write_bytes(executable('libSceLibcInternal.prx', symbol, extra_dependencies=('libc.prx',)))
         output = case / 'output.exe'
-        result = subprocess.run([str(relinker), '--windows', str(source), str(output)], capture_output=True, text=True, timeout=30)
+        result = subprocess.run([str(relinker), '--windows', '--registry', str(source), str(output)], capture_output=True, text=True, timeout=30)
         assert result.returncode == 0, result.stderr
+        entry, = json.loads((case / 'output.registry.json').read_text())
+        fallback = None if code in (zero, zero_xmm) else 'libc.prx.guest.prx'
+        assert entry.get('guestLibcFallback') == fallback, (name, entry)
         (case / 'libs').mkdir()
         for owner in ('libSceLibcInternal.prx', 'libc.prx'):
             selected = shared_provider if owner == native_owner else empty_provider

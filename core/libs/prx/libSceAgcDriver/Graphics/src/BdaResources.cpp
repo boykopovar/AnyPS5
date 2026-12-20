@@ -568,8 +568,8 @@ bool LoopGuardTripped() {
     return loopGuardTripped.load(std::memory_order_relaxed);
 }
 
-void BdaResources::CheckFault() const {
-    checkFault(*this);
+void BdaResources::CheckFault(const GuestBufferMemory* memory) const {
+    checkFault(*this, memory);
 }
 
 void BdaResources::CheckUse(const BdaResources* record) const {
@@ -584,10 +584,10 @@ void BdaResources::CheckUse(const BdaResources* record) const {
     checkFault(checked);
 }
 
-void BdaResources::checkFault(const BdaResources& record) const {
+void BdaResources::checkFault(const BdaResources& record, const GuestBufferMemory* memory) const {
     if (record.faultChunk == nullptr) return;
     record.collectStorePages();
-    if (!reportOnly) markWrittenPages(record);
+    if (!reportOnly) markWrittenPages(record, memory);
     ShaderRecompiler::BdaAbi::Fault report{};
     std::memcpy(&report, record.faultBytes().data(), sizeof(report));
     if (report.state == ShaderRecompiler::BdaAbi::FaultState::Empty) {
@@ -717,24 +717,42 @@ std::vector<std::pair<std::uint64_t, std::uint64_t>> BdaResources::TakeWrittenPa
     return std::exchange(writtenPages, {});
 }
 
-void BdaResources::markWrittenPages(const BdaResources& record) const {
+void BdaResources::markWrittenPages(const BdaResources& record, const GuestBufferMemory* memory) const {
     namespace Abi = ShaderRecompiler::BdaAbi;
     auto* words = reinterpret_cast<std::uint32_t*>(record.faultBytes().data());
+    writtenPagesComplete = false;
     Require(words[Abi::WrittenOverflowWord] == 0, "more than " + std::to_string(Abi::WrittenPageSlots) + " chunks of " + std::to_string(Abi::WrittenChunkPages) + " pages stored to through the BDA table in one use are not implemented");
     const auto count = words[Abi::WrittenCountWord];
-    if (count == 0) return;
+    if (count == 0) {
+        writtenPagesComplete = true;
+        return;
+    }
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> collected;
+    const auto commitCollected = [&] {
+        if (collected.empty()) return;
+        if (memory != nullptr && memory->HasShadowOverlays()) memory->FilterShadowOverlayWrites(collected);
+        for (const auto& [begin, end] : collected) {
+            std::uint64_t order = 0;
+            static_cast<void>(GuestMemory::MarkPossiblyWritten(begin, static_cast<std::size_t>(end - begin), order));
+            writtenPagesGeneration = std::max(writtenPagesGeneration, order);
+            writtenPages.emplace_back(begin, end);
+        }
+        collected.clear();
+    };
     Require(Abi::ForEachWrittenRange(words, [&](std::uint64_t begin, std::size_t bytes) {
         const auto end = begin + bytes;
         for (const auto& [base, size] : imageTableRanges) {
             if (size != 0 && begin < base + size && base < end) {
+                commitCollected();
                 std::ostringstream message;
                 message << "image table at 0x" << std::hex << base << " is written by its own dispatch";
                 Require(false, message.str());
             }
         }
-        GuestMemory::MarkPossiblyWritten(begin, bytes);
-        writtenPages.emplace_back(begin, end);
+        collected.emplace_back(begin, end);
     }), "invalid BDA written-page record");
+    commitCollected();
+    writtenPagesComplete = true;
     for (std::uint32_t claim = 0; claim < count; ++claim) {
         const auto slot = words[Abi::WrittenListWord + claim];
         words[Abi::WrittenSlotsWord + 2 * slot] = 0;

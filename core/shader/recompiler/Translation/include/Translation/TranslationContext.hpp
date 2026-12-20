@@ -97,7 +97,7 @@ private:
     void trackInactiveExecHalves(const RdnaInstruction& inst);
     IrF32 applyF32ResultModifiers(const RdnaOperand& operand, IrF32 value);
     IrValue& f32OverflowBits(IrValue& sign);
-    IrF32 scaleF32Result(std::uint32_t omod, IrF32 value);
+    IrF32 scaleF32Result(std::uint32_t omod, IrF32 value, bool followsRoundMode);
     IrU32 scaleF16Bits(std::uint32_t omod, IrU32 bits, bool followsRoundMode);
     IrValue& scaleF64Result(std::uint32_t omod, IrValue& value);
     bool outputModifierApplies(std::uint32_t denormalShift) const;
@@ -225,7 +225,9 @@ private:
     bool dsPermuteB32(const RdnaInstruction& inst);
     IrF32 selectF32(IrU1 condition, IrF32 trueValue, IrF32 falseValue);
     IrU32 orderF16Bits(const IrU32& bits);
-    IrU32 minMaxF16Bits(bool maxValue, IrU32 lhs, IrU32 rhs);
+    IrU32 minKeyF16Bits(const IrU32& bits);
+    IrU32 maxKeyF16Bits(const IrU32& bits);
+    IrU32 minMaxF16Pair(bool maxValue, const IrU32& lhs, const IrU32& rhs);
     IrU32 convertF32ToU32Saturated(IrF32 value, float upperBound, float safeUpper, std::uint32_t highResult);
     IrU32 convertF32ToI32Saturated(IrF32 value, float lowerBound, float upperBound, float safeUpper, std::uint32_t lowerResult, std::uint32_t upperResult);
     IrU32 convertFlooredF32ToI32(IrF32 source, IrF32 floored);

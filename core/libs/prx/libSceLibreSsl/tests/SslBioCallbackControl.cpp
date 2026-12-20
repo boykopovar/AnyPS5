@@ -525,6 +525,25 @@ void TestClearCipherState() {
     Require(ThrowsRuntimeError([&] { SSL_set_connect_state_nid_postfix(ssl); }, "faults on"), "an EVP_AEAD without cleanup faults");
     Require(!ssl->encReadCtx && !ssl->internal->encWriteCtx && !ssl->internal->aeadReadCtx && ssl->internal->aeadWriteCtx, "contexts before the faulting AEAD are released");
     static_cast<TestAeadContext*>(ssl->internal->aeadWriteCtx)->aead = &CleaningAead;
+    aeadCleanups = 0;
+    SSL_set_connect_state_nid_postfix(ssl);
+    Require(CipherStateCleared(ssl) && allocations == empty && aeadCleanups == 1, "SSL_set_connect_state frees the repaired AEAD context");
+
+    FillCipherState(ssl, nullptr);
+    ssl->internal->shutdown = 3;
+    aeadCleanups = 0;
+    SSL_set_accept_state_nid_postfix(ssl);
+    Require(CipherStateCleared(ssl) && allocations == empty && aeadCleanups == 1, "SSL_set_accept_state frees the cipher, AEAD and hash contexts");
+    Require(ssl->server == 1 && ssl->internal->shutdown == 0 && ssl->internal->state == 0x6000, "SSL_set_accept_state sets the accept state");
+    SSL_set_accept_state_nid_postfix(ssl);
+    Require(CipherStateCleared(ssl) && allocations == empty && ssl->server == 1, "SSL_set_accept_state without cipher state");
+
+    SSL_set_connect_state_nid_postfix(ssl);
+    FillCipherState(ssl, &FaultingAead);
+    Require(ThrowsRuntimeError([&] { SSL_set_accept_state_nid_postfix(ssl); }, "faults on"), "SSL_set_accept_state faults on an EVP_AEAD without cleanup");
+    Require(!ssl->encReadCtx && !ssl->internal->encWriteCtx && !ssl->internal->aeadReadCtx && ssl->internal->aeadWriteCtx, "SSL_set_accept_state releases contexts before the faulting AEAD");
+    Require(ssl->server == 1 && ssl->internal->state == 0x6000, "SSL_set_accept_state sets the state before freeing");
+    static_cast<TestAeadContext*>(ssl->internal->aeadWriteCtx)->aead = &CleaningAead;
 
     aeadCleanups = 0;
     SSL_free_nid_postfix(ssl);
