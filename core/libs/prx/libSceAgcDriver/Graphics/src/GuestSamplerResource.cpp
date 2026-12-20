@@ -116,6 +116,8 @@ GuestSamplerResource decodeSamplerResource(std::span<const std::uint32_t> words,
     Require(!forceSrgb || forceDegammaPaired, "guest sampler descriptor forces sRGB decoding which is not implemented");
     // The perf fields trade mip/depth precision for speed and are accepted as is. ANISO_THRESHOLD and
     // ANISO_BIAS only tune how many anisotropic taps the hardware takes; the host filter picks its own.
+    static_cast<void>(perfMip);
+    static_cast<void>(perfZ);
     static_cast<void>(truncCoord);
     static_cast<void>(anisoThreshold);
     static_cast<void>(anisoBias);

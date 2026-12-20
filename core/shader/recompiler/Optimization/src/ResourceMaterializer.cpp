@@ -2977,6 +2977,57 @@ ResolvedImageTables ResourceMaterializer::ResolveImageTables(const ShaderInfo& i
     return resolveImageTables(info, snapshot, memoKey, GcnGuestShaders());
 }
 
+std::shared_ptr<const ResolvedImageTables> ResourceMaterializer::UnboundImageTables(const ShaderInfo& info, const ResourceSnapshot& snapshot) {
+    namespace Abi = ImageTableAbi;
+    const auto count = imageTableCount(info);
+    if (count == 0u) return ResolveImageTablesShared(info, snapshot, 0u);
+    checkImageTables(info, snapshot, count);
+    const auto reasonBit = [](std::uint32_t code) {
+        const auto reason = code & ~Abi::PoisonFlag;
+        if (reason >= static_cast<std::uint32_t>(PoisonReason::Count)) throw std::runtime_error("image table snapshot has an unknown poison code");
+        return std::uint64_t{1} << reason;
+    };
+    const auto captured = [&](const ImageTableColumnSnapshot& column) {
+        if (column.codes.size() != column.keys) throw std::runtime_error("image table snapshot has a truncated map");
+        const bool byPointer = column.nested || column.pointerKeyed;
+        if (byPointer && column.pointers.size() != column.keys) throw std::runtime_error("pointer-keyed image table snapshot has no pointer for each record");
+        std::uint64_t reasons = column.fault != 0u ? reasonBit(column.fault) : 0u;
+        if (byPointer) reasons |= std::uint64_t{1} << static_cast<std::uint32_t>(PoisonReason::Unmapped);
+        std::uint32_t flags = 0;
+        for (const auto code : column.codes) flags |= code;
+        if ((flags & Abi::PoisonFlag) == 0u) return reasons;
+        for (std::uint32_t key = 0; key < column.keys; key++) {
+            if ((column.codes[key] & Abi::PoisonFlag) != 0u && !(byPointer && column.pointers[key] == Abi::UncapturedPointer)) reasons |= reasonBit(column.codes[key]);
+        }
+        return reasons;
+    };
+    std::uint64_t nested = 0;
+    for (const auto& column : snapshot.tables.nested) nested |= captured(column);
+    auto out = std::make_shared<ResolvedImageTables>();
+    out->poison.push_back({{}, 0u, NoTable, PoisonReason::OutsideSnapshot});
+    out->poison.push_back({{}, 0u, NoTable, PoisonReason::OutsideDomain});
+    const auto append = [&](std::uint32_t resource, std::uint32_t table) {
+        const auto& column = snapshot.tables.tables.at(table);
+        auto reasons = captured(column) | (column.nested && column.fault == 0u ? nested : 0u);
+        reasons &= ~(std::uint64_t{1} << static_cast<std::uint32_t>(PoisonReason::OutsideDomain));
+        for (; reasons != 0u; reasons &= reasons - 1u) out->poison.push_back({{}, 0u, resource, static_cast<PoisonReason>(std::countr_zero(reasons))});
+    };
+    for (std::uint32_t resource = 0; resource < info.images.size(); resource++) {
+        if (info.images[resource].table != NoTable) append(resource, info.images[resource].table);
+    }
+    for (std::uint32_t resource = 0; resource < info.samplers.size(); resource++) {
+        if (info.samplers[resource].table != NoTable) append(resource, info.samplers[resource].table);
+    }
+    if (VerifyTableResolutionReuse()) {
+        const auto resolved = resolveImageTables(info, snapshot, 0u, GcnGuestShaders());
+        for (const auto reason : {PoisonReason::Unmapped, PoisonReason::Inactive}) {
+            const auto holds = [&](const ResolvedImageTables& tables) { return std::ranges::any_of(tables.poison, [&](const ImageTablePoisonRecord& record) { return record.reason == reason; }); };
+            if (holds(resolved) != holds(*out)) throw std::runtime_error("an unbound image table reports other unmapped or inactive entries than resolving it");
+        }
+    }
+    return out;
+}
+
 std::uint32_t ResourceMaterializer::ImageTableCount(const ShaderInfo& info) {
     return imageTableCount(info);
 }
