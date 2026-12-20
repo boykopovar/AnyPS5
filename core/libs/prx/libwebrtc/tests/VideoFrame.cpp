@@ -111,11 +111,10 @@ void TestDestructor() {
 
     frame = Filled();
     _ZN6webrtc10VideoFrameC1ERKNS_13scoped_refptrINS_16VideoFrameBufferEEEjlNS_13VideoRotationE_nid_postfix(&frame, &reference, 1, 2, 0);
-    frame.packetInfos = &frame;
-    RequireThrows<std::runtime_error>([&] { _ZN6webrtc10VideoFrameD1Ev_nid_postfix(&frame); });
-    Require(releases == 1);
-    frame.packetInfos = nullptr;
+    WebRtcRtpPacketInfosData infos{2, nullptr, nullptr, nullptr};
+    frame.packetInfos = &infos;
     _ZN6webrtc10VideoFrameD1Ev_nid_postfix(&frame);
+    Require(infos.refCount.load() == 1);
     Require(addRefs == 2 && releases == 2);
 }
 

@@ -42,6 +42,7 @@
 
 #include "prx/libwebrtc/libwebrtc.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libwebrtc/src/VideoPacketInfos.hpp"
 #include "prx/libc/include/GuestPtr.hpp"
 
 #include <atomic>
@@ -116,8 +117,7 @@ void APS5_VABI _ZN6webrtc10VideoFrame7BuilderD1Ev_nid_postfix(WebRtcVideoFrameBu
     WebRtcVideoFrameBuilder checked{};
     if (!GuestPtr<WebRtcVideoFrameBuilder>(builder).CopyIn(checked))
         throw std::invalid_argument("VideoFrame::Builder destructor requires a builder");
-    if (checked.packetInfos)
-        NotImplemented_nid_no_patch("VideoFrame::Builder destructor with packet infos: releasing the guest packet info vector");
+    ReleasePacketInfos(checked.packetInfos, "VideoFrame::Builder destructor requires writable packet infos");
     ReleaseVideoFrameBuffer(checked.videoFrameBuffer);
 }
 
@@ -180,9 +180,9 @@ WebRtcVideoFrame* APS5_VABI _ZN6webrtc10VideoFrame7Builder5buildEv_nid_postfix(W
     if (!GuestPtr<WebRtcVideoFrame>(result).CopyIn(frame) || !GuestWritable_nid_no_patch(result, sizeof(frame)))
         throw std::invalid_argument("VideoFrame::Builder::build requires a writable result");
     if (checked.packetInfos) {
-        if (!GuestWritable_nid_no_patch(checked.packetInfos, sizeof(WebRtcRtpPacketInfosData)))
-            throw std::invalid_argument("VideoFrame::Builder::build requires writable packet infos");
-        static_cast<WebRtcRtpPacketInfosData*>(checked.packetInfos)->refCount.fetch_add(1, std::memory_order_relaxed);
+        auto* data = static_cast<WebRtcRtpPacketInfosData*>(checked.packetInfos);
+        const PacketInfosWrite write(data, "VideoFrame::Builder::build requires writable packet infos");
+        data->refCount.fetch_add(1, std::memory_order_relaxed);
     }
     CallReference(buffer, AddRefSlot, "VideoFrame::Builder::build requires a frame buffer with a virtual AddRef");
     frame.id = checked.id;

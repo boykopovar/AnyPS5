@@ -43,7 +43,9 @@
 
 #include "prx/libwebrtc/libwebrtc.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libwebrtc/src/VideoPacketInfos.hpp"
 
+#include <cstddef>
 #include <cstdint>
 #include <stdexcept>
 
@@ -97,12 +99,12 @@ void APS5_VABI _ZN6webrtc10VideoFrameC1ERKNS_13scoped_refptrINS_16VideoFrameBuff
 }
 
 void APS5_VABI _ZN6webrtc10VideoFrameD1Ev_nid_postfix(WebRtcVideoFrame* frame) {
-    if (!frame)
+    WebRtcVideoFrame checked{};
+    if (!frame || !GuestCopyIn_nid_no_patch(&checked, frame, sizeof(checked)))
         throw std::invalid_argument("VideoFrame destructor requires a frame");
-    if (frame->packetInfos)
-        NotImplemented_nid_no_patch("VideoFrame destructor with packet infos: releasing the guest packet info vector");
-    if (frame->videoFrameBuffer)
-        CallBuffer(frame->videoFrameBuffer, ReleaseSlot, "VideoFrame destructor requires a buffer with Release");
+    ReleasePacketInfos(checked.packetInfos, "VideoFrame destructor requires writable packet infos");
+    if (checked.videoFrameBuffer)
+        CallBuffer(checked.videoFrameBuffer, ReleaseSlot, "VideoFrame destructor requires a buffer with Release");
 }
 
 }

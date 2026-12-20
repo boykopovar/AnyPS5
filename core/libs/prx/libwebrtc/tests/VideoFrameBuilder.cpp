@@ -1,4 +1,6 @@
 #include "prx/libwebrtc/libwebrtc.hpp"
+#include "prx/libc/libc.hpp"
+#include "prx/libc/include/ApplicationHeap.hpp"
 
 #include <cerrno>
 #include <cstddef>
@@ -7,8 +9,10 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <new>
 #include <source_location>
 #include <stdexcept>
+#include <unordered_map>
 
 #ifdef _WIN32
 #include <windows.h>
@@ -158,7 +162,50 @@ struct RefBuffer {
 };
 
 std::vector<int> g_order;
+std::unordered_map<void*, std::size_t> g_allocations;
+std::size_t g_allocated = 0;
+std::size_t g_freed = 0;
+std::vector<void*> g_freeOrder;
 const void* g_refVtable[4];
+
+void* APS5_VABI Allocate_nid_no_patch(std::size_t size) {
+    auto* pointer = std::malloc(size);
+    if (pointer) {
+        g_allocations.emplace(pointer, size);
+        ++g_allocated;
+        std::memset(pointer, 0xa5, size);
+    }
+    return pointer;
+}
+
+void APS5_VABI Free_nid_no_patch(void* pointer) {
+    Require(g_allocations.erase(pointer) == 1);
+    ++g_freed;
+    g_freeOrder.push_back(pointer);
+    g_order.push_back(3);
+    std::free(pointer);
+}
+
+void* APS5_VABI Calloc_nid_no_patch(std::size_t count, std::size_t size) { return std::calloc(count, size); }
+void* APS5_VABI Reallocate_nid_no_patch(void* pointer, std::size_t size) { return std::realloc(pointer, size); }
+void* APS5_VABI Align_nid_no_patch(std::size_t, std::size_t size) { return Allocate_nid_no_patch(size); }
+void* APS5_VABI Realign_nid_no_patch(void* pointer, std::size_t size, std::size_t) { return Reallocate_nid_no_patch(pointer, size); }
+int APS5_VABI PosixAlign_nid_no_patch(void** pointer, std::size_t alignment, std::size_t size) {
+    *pointer = Align_nid_no_patch(alignment, size);
+    return *pointer ? 0 : 12;
+}
+
+WebRtcRtpPacketInfosData* PacketInfos(std::int32_t refCount, std::size_t count) {
+    auto* data = static_cast<WebRtcRtpPacketInfosData*>(_Znwm_nid_postfix(sizeof(WebRtcRtpPacketInfosData)));
+    auto* entries = static_cast<WebRtcRtpPacketInfoEntry*>(_Znwm_nid_postfix(count * sizeof(WebRtcRtpPacketInfoEntry)));
+    std::memset(entries, 0, count * sizeof(WebRtcRtpPacketInfoEntry));
+    for (std::size_t i = 0; i < count; i += 2) {
+        entries[i].csrcsBegin = static_cast<std::uint32_t*>(_Znwm_nid_postfix((i + 1) * sizeof(std::uint32_t)));
+        entries[i].csrcsEnd = entries[i].csrcsBegin + i;
+        entries[i].csrcsCapacity = entries[i].csrcsBegin + i + 1;
+    }
+    return new (data) WebRtcRtpPacketInfosData{refCount, entries, entries + count, entries + count};
+}
 
 void APS5_VABI RefAddRef(const void* buffer) {
     ++const_cast<RefBuffer*>(static_cast<const RefBuffer*>(buffer))->addRefs;
@@ -359,17 +406,77 @@ void TestDestructorWithoutReleaseThrows() {
     Require(releaseCalls == 0);
 }
 
-void TestDestructorWithPacketInfosThrows() {
+void TestDestructorReleasesPacketInfos(bool frameFirst) {
+    g_refVtable[0] = reinterpret_cast<const void*>(RefAddRef);
+    g_refVtable[1] = reinterpret_cast<const void*>(RefRelease);
+
+    RefBuffer buffer{g_refVtable};
+    void* reference = &buffer;
     WebRtcVideoFrameBuilder builder = Filled();
     _ZN6webrtc10VideoFrame7BuilderC1Ev_nid_postfix(&builder);
-    builder.packetInfos = &builder;
-    bool threw = false;
-    try {
-        _ZN6webrtc10VideoFrame7BuilderD1Ev_nid_postfix(&builder);
-    } catch (const std::runtime_error&) {
-        threw = true;
+    _ZN6webrtc10VideoFrame7Builder22set_video_frame_bufferERKNS_13scoped_refptrINS_16VideoFrameBufferEEE_nid_postfix(&builder, &reference);
+    auto* infos = PacketInfos(1, 3);
+    auto* entries = infos->begin;
+    auto* csrc0 = entries[0].csrcsBegin;
+    auto* csrc2 = entries[2].csrcsBegin;
+    builder.packetInfos = infos;
+    WebRtcVideoFrame frame{};
+    std::memset(&frame, 0xCD, sizeof(frame));
+    _ZN6webrtc10VideoFrame7Builder5buildEv_nid_postfix(&frame, &builder);
+    Require(buffer.addRefs == 2 && buffer.releases == 0 && infos->refCount.load() == 2 && g_allocations.size() == 4);
+    Require(builder.packetInfos == infos && frame.packetInfos == infos);
+    g_order.clear();
+    g_freeOrder.clear();
+    const auto releaseFrame = [&] { _ZN6webrtc10VideoFrameD1Ev_nid_postfix(&frame); };
+    const auto releaseBuilder = [&] { _ZN6webrtc10VideoFrame7BuilderD1Ev_nid_postfix(&builder); };
+    if (frameFirst) releaseFrame();
+    else releaseBuilder();
+    Require(buffer.releases == 1 && infos->refCount.load() == 1 && g_allocations.size() == 4 && g_order == std::vector<int>{2});
+    g_order.clear();
+    if (frameFirst) releaseBuilder();
+    else releaseFrame();
+    Require(buffer.releases == 2 && g_allocations.empty());
+    Require(g_freeOrder == std::vector<void*>{csrc2, csrc0, entries, infos});
+    Require(g_order == std::vector<int>({3, 3, 3, 3, 2}));
+}
+
+void TestPacketInfosInvalidPointers() {
+    g_refVtable[0] = reinterpret_cast<const void*>(RefAddRef);
+    g_refVtable[1] = reinterpret_cast<const void*>(RefRelease);
+    RefBuffer buffer{g_refVtable};
+    GuardedPages hidden(sizeof(WebRtcRtpPacketInfosData));
+    hidden.Protect(Access::None);
+    GuardedPages readOnly(sizeof(WebRtcRtpPacketInfosData));
+    auto* readOnlyData = new (readOnly.As<WebRtcRtpPacketInfosData>()) WebRtcRtpPacketInfosData{1, nullptr, nullptr, nullptr};
+    readOnly.Protect(Access::ReadOnly);
+
+    WebRtcVideoFrame frame{};
+    unsigned char untouched[sizeof(frame)];
+    std::memcpy(untouched, &frame, sizeof(frame));
+    WebRtcVideoFrameBuilder builder = Filled();
+    _ZN6webrtc10VideoFrame7BuilderC1Ev_nid_postfix(&builder);
+    builder.videoFrameBuffer = &buffer;
+    for (void* invalidInfos : {
+             static_cast<void*>(hidden.As<WebRtcRtpPacketInfosData>()),
+             static_cast<void*>(readOnlyData),
+             reinterpret_cast<void*>(std::uintptr_t{1}),
+             reinterpret_cast<void*>((std::numeric_limits<std::uintptr_t>::max)() - 7),
+         }) {
+        WebRtcVideoFrame invalidFrame{};
+        invalidFrame.packetInfos = invalidInfos;
+        invalidFrame.videoFrameBuffer = &buffer;
+        Require(ThrowsInvalidArgument([&] { _ZN6webrtc10VideoFrameD1Ev_nid_postfix(&invalidFrame); }));
+        builder.packetInfos = invalidInfos;
+        errno = 71;
+        Require(ThrowsInvalidArgument([&] { _ZN6webrtc10VideoFrame7Builder5buildEv_nid_postfix(&frame, &builder); }));
+        Require(errno == 71);
+        errno = 71;
+        Require(ThrowsInvalidArgument([&] { _ZN6webrtc10VideoFrame7BuilderD1Ev_nid_postfix(&builder); }));
+        Require(errno == 71);
     }
-    Require(threw);
+    Require(std::memcmp(&frame, untouched, sizeof(frame)) == 0);
+    Require(buffer.addRefs == 0 && buffer.releases == 0 && readOnlyData->refCount.load() == 1);
+
 }
 
 void TestNullDestructorThrows() {
@@ -468,6 +575,10 @@ void TestBuildRejectsAnInaccessibleResultBeforeTakingReferences() {
 }
 
 int main() {
+    void* api[10] = {reinterpret_cast<void*>(&Allocate_nid_no_patch), reinterpret_cast<void*>(&Free_nid_no_patch),
+        reinterpret_cast<void*>(&Calloc_nid_no_patch), reinterpret_cast<void*>(&Reallocate_nid_no_patch),
+        reinterpret_cast<void*>(&Align_nid_no_patch), reinterpret_cast<void*>(&Realign_nid_no_patch), reinterpret_cast<void*>(&PosixAlign_nid_no_patch)};
+    ApplicationHeapRegister_nid_no_patch(api);
     TestTimestampMs();
     TestTimestampRtp();
     TestNtpTime();
@@ -481,11 +592,14 @@ int main() {
     TestDestructorReleasesBuffer();
     TestDestructorWithoutBufferReleasesNothing();
     TestDestructorWithoutReleaseThrows();
-    TestDestructorWithPacketInfosThrows();
+    TestDestructorReleasesPacketInfos(true);
+    TestDestructorReleasesPacketInfos(false);
+    TestPacketInfosInvalidPointers();
     TestNullDestructorThrows();
     TestRenderTimeMs();
     TestNullBuilderThrows();
     TestInaccessibleGuestPointersThrow();
     TestBuildRejectsAnInaccessibleResultBeforeTakingReferences();
+    Require(g_allocations.empty() && g_allocated == g_freed);
     return 0;
 }

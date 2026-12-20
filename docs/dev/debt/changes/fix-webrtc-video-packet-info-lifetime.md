@@ -1,0 +1,9 @@
+# libwebrtc
+
+## change [webrtc::VideoFrame::Builder destructor with packet infos]
+
+- [webrtc::VideoFrame::Builder destructor with packet infos](../../../core/libs/prx/libwebrtc/src/VideoFrameBuilder.cpp) (libwebrtc) - checks `WebRtcRtpPacketInfosData` writability with `GuestArena::HostWrite` and `GuestWritable_nid_no_patch` and calls `ReleaseRtpPacketInfos` from `EncodedImage.cpp` before releasing `video_frame_buffer_`, matching the reverse member declaration order of defaulted `~Builder()` in [video_frame.cc](https://webrtc.googlesource.com/src/+/8d78f5de6c27b2c793039989ea381f1428fb0100/api/video/video_frame.cc). Unwritable packet infos throw `std::invalid_argument` before releasing the buffer; nested vector and entry accessibility inside `ReleaseRtpPacketInfos` remains unchecked. Console layout and ABI remain unverified. Closes when: compared with the console.
+
+## change [webrtc::VideoFrame(buffer, timestamp_rtp, render_time_ms, rotation) constructor and destructor]
+
+- [webrtc::VideoFrame(buffer, timestamp_rtp, render_time_ms, rotation) constructor and destructor](../../../core/libs/prx/libwebrtc/src/VideoFrame.cpp) (libwebrtc) - unchecked on the console. Follows [video_frame.cc](https://webrtc.googlesource.com/src/+/8d78f5de6c27b2c793039989ea381f1428fb0100/api/video/video_frame.cc), the same at M127, on the 216-byte M134 layout from Clang 19 libc++ probes: the constructor stores the same bytes, leaving `id_` unset, and adds a ref via guest slot 0; the destructor reads the frame via `GuestCopyIn_nid_no_patch`, checks `WebRtcRtpPacketInfosData` with `GuestArena::HostWrite` and `GuestWritable_nid_no_patch`, calls `ReleaseRtpPacketInfos` from `EncodedImage.cpp`, then releases the buffer via slot 1. Nested vector and entry accessibility inside `ReleaseRtpPacketInfos` remains unchecked. Invalid frames, packet infos or buffers throw. Closes when: compared with the console.
