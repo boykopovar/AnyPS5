@@ -187,6 +187,18 @@ void TestChunkCopies() {
     TestDeallocate(vector.buffer);
 }
 
+void TestChunkBoundary() {
+    std::string text(4098, 'a');
+    text[4096] = '\n';
+    text[4097] = 'b';
+    StringImpl impl{2, static_cast<unsigned>(text.size()), text.data(), StringImplFlag8Bit};
+    BorrowedString string{&impl};
+    SizeVector vector = Garbage();
+    Require(_ZN9Inspector22ContentSearchUtilities11lineEndingsERKN3WTF6StringE(&vector, &string.value) == &vector);
+    Require(vector.size == 3 && vector.buffer[0] == 4097 && vector.buffer[1] == 4098 && vector.buffer[2] == 4098);
+    TestDeallocate(vector.buffer);
+}
+
 void TestFailures() {
     const std::string text = "a\nb";
     StringImpl impl{2, 3, text.data(), StringImplFlag8Bit};
@@ -248,6 +260,7 @@ int main() {
     TestEndings();
     TestCapacity();
     TestChunkCopies();
+    TestChunkBoundary();
     TestFailures();
     RegisterPersistenceAllocator_nid_no_patch(nullptr);
     Require(liveAllocations.empty());

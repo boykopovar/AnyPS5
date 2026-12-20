@@ -133,17 +133,18 @@ SizeVector* APS5_VABI _ZN9Inspector22ContentSearchUtilities11lineEndingsERKN3WTF
         char16_t wide[ChunkLength];
         const auto* base = static_cast<const unsigned char*>(view.characters);
         bool lastIsLineFeed = false;
-        for (unsigned index = 0; index < view.length; index += ChunkLength) {
-            const unsigned count = std::min(ChunkLength, view.length - index);
+        for (std::size_t index = 0; index < view.length;) {
+            const unsigned count = static_cast<unsigned>(std::min<std::size_t>(ChunkLength, view.length - index));
             const ErrnoGuard savedErrno;
             const bool copied = view.is8Bit ? GuestCopyIn_nid_no_patch(narrow, base + index, count)
-                                            : GuestCopyIn_nid_no_patch(wide, base + static_cast<std::size_t>(index) * sizeof(char16_t), count * sizeof(char16_t));
+                                            : GuestCopyIn_nid_no_patch(wide, base + index * sizeof(char16_t), count * sizeof(char16_t));
             if (!copied) throw std::invalid_argument("Inspector::ContentSearchUtilities::lineEndings: unreadable string characters");
             for (unsigned offset = 0; offset < count; ++offset) {
                 const char16_t unit = view.is8Bit ? static_cast<char16_t>(narrow[offset]) : wide[offset];
-                if (unit == u'\n') Append(endings, capacity, static_cast<std::size_t>(index) + offset + 1);
+                if (unit == u'\n') Append(endings, capacity, index + offset + 1);
             }
             lastIsLineFeed = (view.is8Bit ? narrow[count - 1] : wide[count - 1]) == u'\n';
+            index += count;
         }
         Append(endings, capacity, view.length);
         if (!lastIsLineFeed) Append(endings, capacity, view.length);
@@ -156,6 +157,7 @@ SizeVector* APS5_VABI _ZN9Inspector22ContentSearchUtilities11lineEndingsERKN3WTF
     if (!buffer) throw std::bad_alloc();
     std::memcpy(buffer, endings.data(), endings.size() * sizeof(std::size_t));
     try {
+        const ErrnoGuard savedErrno;
         const GuestArena::HostWrite resultWrite(result, sizeof(SizeVector));
         if (!resultWrite.Open())
             throw std::invalid_argument("Inspector::ContentSearchUtilities::lineEndings: unwritable return storage");
