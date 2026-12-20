@@ -248,6 +248,16 @@ def apply(text, operation):
     return "\n".join(lines)
 
 
+def read_debt(path, name):
+    raw = path.read_bytes()
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as error:
+        line = raw[:error.start].count(b"\n") + 1
+        raise FoldError(f"{name}:{line}: {error}") from error
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
 def fold(root, write):
     changes_dir = root / DEBT_CHANGES
     fragments = sorted(changes_dir.glob("*.md"))
@@ -256,11 +266,7 @@ def fold(root, write):
     states, claimed, problems = {}, {}, []
     for operation in operations:
         if operation.library not in states:
-            path = root / debt_file(operation.library)
-            try:
-                text = path.read_text(encoding="utf-8")
-            except UnicodeError as error:
-                raise FoldError(f"{path}: {error}") from error
+            text = read_debt(root / debt_file(operation.library), debt_file(operation.library))
             found, lines = spans(text)
             states[operation.library] = [lines, found]
         if operation.kind != "add":
@@ -313,9 +319,9 @@ def main(argv=None):
         text = texts.get(args.show)
         if text is None:
             try:
-                text = path.read_text(encoding="utf-8")
-            except UnicodeError as error:
-                print(FoldError(f"{path}: {error}"), file=sys.stderr)
+                text = read_debt(path, target)
+            except FoldError as error:
+                print(error, file=sys.stderr)
                 return 1
         try:
             sys.stdout.write(text)
