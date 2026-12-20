@@ -256,7 +256,11 @@ def fold(root, write):
     states, claimed, problems = {}, {}, []
     for operation in operations:
         if operation.library not in states:
-            text = (root / debt_file(operation.library)).read_text(encoding="utf-8")
+            path = root / debt_file(operation.library)
+            try:
+                text = path.read_text(encoding="utf-8")
+            except UnicodeError as error:
+                raise FoldError(f"{path}: {error}") from error
             found, lines = spans(text)
             states[operation.library] = [lines, found]
         if operation.kind != "add":
@@ -306,7 +310,13 @@ def main(argv=None):
         if not path.is_file():
             print(f"no debt file for {args.show}", file=sys.stderr)
             return 1
-        text = texts.get(args.show, path.read_text(encoding="utf-8"))
+        text = texts.get(args.show)
+        if text is None:
+            try:
+                text = path.read_text(encoding="utf-8")
+            except UnicodeError as error:
+                print(FoldError(f"{path}: {error}"), file=sys.stderr)
+                return 1
         try:
             sys.stdout.write(text)
             sys.stdout.flush()

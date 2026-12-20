@@ -45,6 +45,29 @@ class FoldTests(unittest.TestCase):
         self.assertEqual((self.root / DEBT).read_bytes(), original)
         self.assertTrue(fragment.is_file())
 
+    def test_non_utf8_debt_file_is_reported_cleanly_in_check_mode(self):
+        self.fragment("a", f"# libSceExample\n\n## add Silent stubs\n\n- [sceExampleD]({LINK}) (libSceExample) - returns 0\n")
+        path = self.root / DEBT
+        path.write_bytes(path.read_bytes() + b"\xff")
+        errors = io.StringIO()
+        with contextlib.redirect_stderr(errors):
+            status = debt_fold.main(["--root", str(self.root), "--check"])
+        self.assertEqual(status, 1)
+        self.assertIn(str(path), errors.getvalue())
+        self.assertIn("utf-8", errors.getvalue())
+        self.assertNotIn("Traceback", errors.getvalue())
+
+    def test_non_utf8_debt_file_is_reported_cleanly_in_show_mode(self):
+        path = self.root / DEBT
+        path.write_bytes(path.read_bytes() + b"\xff")
+        errors = io.StringIO()
+        with contextlib.redirect_stderr(errors):
+            status = debt_fold.main(["--root", str(self.root), "--show", "libSceExample"])
+        self.assertEqual(status, 1)
+        self.assertIn(str(path), errors.getvalue())
+        self.assertIn("utf-8", errors.getvalue())
+        self.assertNotIn("Traceback", errors.getvalue())
+
     def write(self, name, text):
         path = self.root / name
         path.parent.mkdir(parents=True, exist_ok=True)
