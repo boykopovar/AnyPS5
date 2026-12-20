@@ -538,6 +538,7 @@ static IrProgram TranslateSplit(std::span<const std::uint32_t> code, std::span<c
     auto decoded = SplitStateAbi::Decode(plan);
     decoded.plan.points = decoded.points;
     decoded.plan.registers = decoded.registers;
+    decoded.plan.targetLiterals = decoded.targetLiterals;
     ShaderComputeInputInfo computeInfo{};
     TranslateOptions options{};
     options.stage = ShaderStageKind::Compute;
@@ -585,6 +586,7 @@ static void CheckTableCallSplitPrograms() {
         Require(std::search(replay.code.begin(), replay.code.end(), callees[1u - callee].code.begin(), callees[1u - callee].code.end() - 1) == replay.code.end());
         const auto plan = SplitStateAbi::Decode(replay.plan);
         Require(plan.plan.selectedTarget == callees[callee].target && plan.points.size() == 1u && plan.points[0].action == Action::SaveSelected && plan.points[0].programCounter == 0x4cu);
+        Require(plan.targetLiterals.size() == 4u && (plan.targetLiterals[0] & SplitStateAbi::TargetLiteralKindMask) == SplitStateAbi::TargetCompareLow && replay.code[plan.targetLiterals[0] / 4u + 1u] == static_cast<std::uint32_t>(callees[callee].target));
         const auto replayIr = TranslateSplit(replay.code, replay.plan, swappc);
         Require(SplitOpcodes(replayIr, IrOpcode::StoreSplitState) == vectors && SplitOpcodes(replayIr, IrOpcode::LoadSplitState) == 8u);
     }

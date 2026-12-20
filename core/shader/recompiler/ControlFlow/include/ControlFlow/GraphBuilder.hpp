@@ -132,6 +132,7 @@ struct TableCallContinuationFrame {
 struct LinkedCalls {
     std::vector<std::uint32_t> code;
     std::vector<std::uint32_t> fallbacks;
+    std::vector<std::uint32_t> targetLiterals;
 };
 
 [[nodiscard]] LinkedCalls LinkCalls(const RdnaProgram& program, std::span<const UserDataCall> userDataCalls, std::span<const std::vector<std::uint32_t>> userDataCallees,

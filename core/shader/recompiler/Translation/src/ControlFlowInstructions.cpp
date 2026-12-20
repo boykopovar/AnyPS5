@@ -502,6 +502,9 @@ bool TranslationContext::TranslateSelectedTargetLiteral(const RdnaInstruction& d
     using namespace SplitStateAbi;
     static const bool enabled = std::getenv("APS5_NO_SPLIT_RUNTIME_TARGET") == nullptr;
     if (!enabled || plan.selectedTarget == 0u || decoded.wordCount != 2u) return false;
+    const auto recorded = std::ranges::find_if(plan.targetLiterals, [&](std::uint32_t literal) { return (literal & ~TargetLiteralKindMask) == decoded.programCounter; });
+    if (recorded == plan.targetLiterals.end()) return false;
+    const auto kind = *recorded & TargetLiteralKindMask;
     RdnaInstruction inst = decoded;
     inst.destination = destinationOperand(decoded);
     currentOpcode = inst.op;
@@ -517,22 +520,29 @@ bool TranslationContext::TranslateSelectedTargetLiteral(const RdnaInstruction& d
         emitCompareResult(inst, IrU1(ir.INotEqual(value, header(dword))), true, false);
         return true;
     };
-    if (word == (0xbf07ff00u | plan.targetRegister) && literal == targetLow) return compare(plan.targetRegister, SelectedTargetDword);
-    if (word == (0xbf07ff00u | (plan.targetRegister + 1u)) && literal == targetHigh) return compare(plan.targetRegister + 1u, SelectedTargetDword + 1u);
-    if ((word & 0xff80ffffu) != 0xbe8003ffu) return false;
+    const auto mismatch = [&] { return std::runtime_error("the split part's target literal at program counter " + std::to_string(decoded.programCounter) + " is not the instruction the builder recorded"); };
+    if (kind == TargetCompareLow) {
+        if (word != (0xbf07ff00u | plan.targetRegister) || literal != targetLow) throw mismatch();
+        return compare(plan.targetRegister, SelectedTargetDword);
+    }
+    if (kind == TargetCompareHigh) {
+        if (word != (0xbf07ff00u | (plan.targetRegister + 1u)) || literal != targetHigh) throw mismatch();
+        return compare(plan.targetRegister + 1u, SelectedTargetDword + 1u);
+    }
+    if ((word & 0xff80ffffu) != 0xbe8003ffu) throw mismatch();
     const auto reg = (word >> 16u) & 0x7fu;
-    constexpr std::uint32_t Window = 1u << 24u;
-    if (const auto offset = literal - targetLow; offset < Window) {
+    if (kind == TargetAddressLow) {
+        const auto offset = literal - targetLow;
         selectedTargetOffsets[reg + 1u] = offset;
         IrValue& low = ir.IAdd(header(SelectedTargetDword), ir.Constant(offset));
         writeOperand(inst.destination, &low);
         return true;
     }
     const auto pending = selectedTargetOffsets.find(reg);
-    if (pending == selectedTargetOffsets.end()) return false;
+    if (pending == selectedTargetOffsets.end()) throw mismatch();
     const auto offset = pending->second;
     selectedTargetOffsets.erase(pending);
-    if (literal != static_cast<std::uint32_t>((plan.selectedTarget + offset) >> 32u)) return false;
+    if (literal != static_cast<std::uint32_t>((plan.selectedTarget + offset) >> 32u)) throw mismatch();
     IrValue& baseLow = header(SelectedTargetDword);
     IrValue& carry = ir.Select(ir.ULessThan(ir.IAdd(baseLow, ir.Constant(offset)), baseLow), ir.Constant(1u), ir.Constant(0u));
     IrValue& high = ir.IAdd(header(SelectedTargetDword + 1u), carry);

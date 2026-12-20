@@ -1586,16 +1586,16 @@ std::shared_ptr<const ShaderRecompiler::SplitTableCallProgram> CanonicalizeSplit
     const auto canonicalLow = static_cast<std::uint32_t>(CanonicalSplitTarget);
     const auto canonicalHigh = static_cast<std::uint32_t>(CanonicalSplitTarget >> 32u);
     auto& code = copy->code;
-    constexpr std::uint32_t Window = 1u << 24u;
-    for (std::size_t word = 0; word + 1u < code.size(); ++word) {
-        const auto op = code[word];
-        if (op == (0xbf07ff00u | targetRegister) && code[word + 1u] == low) code[word + 1u] = canonicalLow;
-        else if (op == (0xbf07ff00u | (targetRegister + 1u)) && code[word + 1u] == high) code[word + 1u] = canonicalHigh;
-        else if ((op & 0xff80ffffu) == 0xbe8003ffu && code[word + 1u] - low < Window && word + 3u < code.size() && code[word + 2u] == (0xbe8003ffu | ((((op >> 16u) & 0x7fu) + 1u) << 16u)) &&
-                 code[word + 3u] == static_cast<std::uint32_t>((target + (code[word + 1u] - low)) >> 32u)) {
-            const auto offset = code[word + 1u] - low;
-            code[word + 1u] = canonicalLow + offset;
-            code[word + 3u] = static_cast<std::uint32_t>((CanonicalSplitTarget + offset) >> 32u);
+    const auto decoded = ShaderRecompiler::SplitStateAbi::Decode(plan);
+    std::uint32_t offset = 0;
+    for (const auto literal : decoded.targetLiterals) {
+        const auto word = (literal & ~ShaderRecompiler::SplitStateAbi::TargetLiteralKindMask) / 4u + 1u;
+        require(word < code.size(), "a split part's target literal lies outside its code");
+        switch (literal & ShaderRecompiler::SplitStateAbi::TargetLiteralKindMask) {
+        case ShaderRecompiler::SplitStateAbi::TargetCompareLow: require(code[word] == low && code[word - 1u] == (0xbf07ff00u | targetRegister), "a split part's target compare differs from its plan"); code[word] = canonicalLow; break;
+        case ShaderRecompiler::SplitStateAbi::TargetCompareHigh: require(code[word] == high && code[word - 1u] == (0xbf07ff00u | (targetRegister + 1u)), "a split part's target compare differs from its plan"); code[word] = canonicalHigh; break;
+        case ShaderRecompiler::SplitStateAbi::TargetAddressLow: offset = code[word] - low; code[word] = canonicalLow + offset; break;
+        default: require(code[word] == static_cast<std::uint32_t>((target + offset) >> 32u), "a split part's target address differs from its plan"); code[word] = static_cast<std::uint32_t>((CanonicalSplitTarget + offset) >> 32u); break;
         }
     }
     plan[2] = canonicalLow;

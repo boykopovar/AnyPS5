@@ -200,6 +200,10 @@ void RunLinked(AgcDriver::VulkanDevice& device, const ShaderRecompiler::SpirvTar
     Check("linked", expectedOf);
 }
 
+std::uint64_t PlanTarget(const ShaderRecompiler::SplitTableCallProgram& program) {
+    return static_cast<std::uint64_t>(program.plan[2]) | static_cast<std::uint64_t>(program.plan[3]) << 32u;
+}
+
 void RunContinued(AgcDriver::VulkanDevice& device, const ShaderRecompiler::SpirvTarget& target, const ShaderRecompiler::SplitTableCallPrograms& programs, bool gpuRounds = false) {
     Prepare();
     Require(programs.continuation, "the loop caller's programs do not continue across dispatches");
@@ -215,6 +219,7 @@ void RunContinued(AgcDriver::VulkanDevice& device, const ShaderRecompiler::Spirv
     for (std::uint32_t slice = 0; slice * SliceGroups < Groups; ++slice) {
         const auto run = [&](std::size_t part, bool readTargets, std::int32_t listed = -1, const std::vector<std::uint64_t>* select = nullptr, bool selectBegin = false) {
             AgcDriver::VulkanDevice::SplitSlice current{capacity, slice * SliceGroups, SliceGroups, ShaderRecompiler::SplitStateAbi::TotalSlots(programs.stateVectors), readTargets, ShaderRecompiler::SplitStateAbi::TargetSlot(programs.stateVectors)};
+            current.selectedTarget = PlanTarget(*parts[part]);
             if (gpuRounds) {
                 current.listTargets = AgcDriver::VulkanDevice::SplitSelectMaxTargets;
                 current.lanesPerGroup = Lanes;
@@ -279,7 +284,9 @@ void RunSplit(AgcDriver::VulkanDevice& device, const ShaderRecompiler::SpirvTarg
     const auto slices = indirect ? (Groups + SliceGroups - 1u) / SliceGroups + 1u : (Groups + SliceGroups - 1u) / SliceGroups;
     for (std::uint32_t slice = 0; slice < slices; ++slice) {
         for (std::size_t part = 0; part < results.size(); ++part) {
-            device.SetSplitSlice(AgcDriver::VulkanDevice::SplitSlice{SliceGroups * Lanes, slice * SliceGroups, SliceGroups, ShaderRecompiler::SplitStateAbi::TotalSlots(programs.stateVectors)});
+            AgcDriver::VulkanDevice::SplitSlice current{SliceGroups * Lanes, slice * SliceGroups, SliceGroups, ShaderRecompiler::SplitStateAbi::TotalSlots(programs.stateVectors)};
+            current.selectedTarget = PlanTarget(*parts[part]);
+            device.SetSplitSlice(current);
             if (threads != 0) device.DispatchIndirect(results[part], reinterpret_cast<std::uintptr_t>(ThreadArguments.data()), {}, 0x710000u + part * 0x1000u, nullptr, nullptr, {Lanes, 1, 1});
             else if (indirect) device.DispatchIndirect(results[part], reinterpret_cast<std::uintptr_t>(Arguments.data()), {}, 0x710000u + part * 0x1000u);
             else device.Dispatch(results[part], Groups, 1, 1, {}, 0x710000u + part * 0x1000u);
