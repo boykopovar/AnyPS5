@@ -1075,16 +1075,16 @@ const char* GenerationNodeName(const Generation& generation, XmlNodeId id) {
     return Reader(generation.buffers).NodeName(OffsetOf(id));
 }
 
-const std::string& DocumentSerialize(const XmlHandle* document, bool declaration) {
+const std::string& DocumentSerialize(const XmlHandle* document, bool declaration, const char* function) {
     if (document == nullptr || document->impl == nullptr) throw std::invalid_argument("sce::Xml::Dom::Document: null object");
     const Generation& generation = Live(document);
     DocumentRef* ref = RefOf(document);
     if (generation.writable && generation.tree != nullptr) {
         const WritableSerializerView view{*generation.tree};
-        ref->serialized = Serializer<WritableSerializerView>(view).Run(declaration);
+        ref->serialized = Serializer<WritableSerializerView>(view).Run(declaration, function);
     } else {
         const Reader reader(generation.buffers);
-        ref->serialized = Serializer<Reader>(reader).Run(declaration);
+        ref->serialized = Serializer<Reader>(reader).Run(declaration, function);
     }
     return ref->serialized;
 }

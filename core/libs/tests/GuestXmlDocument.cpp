@@ -1,5 +1,6 @@
 #include "prx/libSceXml/include/Api.hpp"
 #include "prx/libSceXml/include/InventoryExports.hpp"
+#include "prx/libSceXml/src/Serializer.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -779,6 +780,34 @@ std::string SerializedText(const char* text, bool declaration) {
     return result;
 }
 
+struct NullNameTree {
+    using Node = int;
+    int Root() const { return 1; }
+    int NodeType(int) const { return 4; }
+    const char* NodeName(int) const { return nullptr; }
+    int FirstAttribute(int) const { return 0; }
+    int NextAttribute(int) const { return 0; }
+    const char* AttributeName(int) const { return nullptr; }
+    const char* AttributeValue(int) const { return nullptr; }
+    int EntityType(int) const { return 0; }
+    const char* Entity(int) const { return nullptr; }
+    const char* Text(int) const { return nullptr; }
+    const char* SkippedText(int) const { return nullptr; }
+    int FirstChild(int) const { return 0; }
+    int Sibling(int) const { return 0; }
+};
+
+void TestSerializeNullElementName() {
+    const NullNameTree tree;
+    constexpr const char* name = "_ZN3sce3Xml3Dom8Document9serializeEPKNS0_18SerializeParameterEPNS0_6StringE";
+    bool faulted = false;
+    try {
+        XmlDom::Serializer<NullNameTree>(tree).Run(false, name);
+    } catch (const std::runtime_error& error) {
+        faulted = std::strncmp(error.what(), name, std::strlen(name)) == 0 && std::strstr(error.what(), "faults on") != nullptr;
+    }
+    Require(faulted, "a null element name faults, as the console's strlen does");
+}
 void TestSerialize() {
     const std::string declaration = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n";
     const char* mixed = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><!-- c --><root a=\"1\" b=\"t&amp;w\">x&lt;y<child>hello</child><e/><![CDATA[cd]]><?pi data?>tail</root>";
@@ -882,6 +911,7 @@ int main() {
     TestWritableBuildAndEdit();
     TestSetWritableFromParsedDocument();
     TestWritableErrorsAndSafety();
+    TestSerializeNullElementName();
     TestSerialize();
     std::puts("guest_xml_document: all checks passed");
     return 0;

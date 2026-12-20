@@ -1,5 +1,6 @@
 #pragma once
 
+#include "prx/libc/include/General.hpp"
 #include <array>
 #include <cstdint>
 #include <stdexcept>
@@ -15,8 +16,10 @@ template <typename TTree>
 class Serializer {
 public:
     explicit Serializer(const TTree& tree) : tree(tree) {}
+    const char* function = nullptr;
 
-    std::string Run(bool declaration) {
+    std::string Run(bool declaration, const char* functionName) {
+        function = functionName;
         out.clear();
         startTagOpen = false;
         if (declaration) out += SerializeDeclaration;
@@ -53,7 +56,7 @@ private:
             case Element:
             case EmptyElement: {
                 closeName = tree.NodeName(node);
-                if (closeName == nullptr) throw std::logic_error("sce::Xml::Dom::Document::serialize: the console measures a null element name with strlen and faults");
+                if (closeName == nullptr) GuestFault_nid_no_patch(function);
                 CloseStartTag();
                 out += '<';
                 out += closeName;

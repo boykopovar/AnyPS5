@@ -64,7 +64,7 @@ int GenerationAttributes(Generation& generation, XmlNodeId node, XmlHandle* list
 int DocumentChildNodes(const XmlHandle* document, XmlNodeId node, XmlHandle* list);
 int DocumentAttributes(const XmlHandle* document, XmlNodeId node, XmlHandle* list);
 XmlNodeId NodeListFindByName(const XmlHandle* list, const std::string& name);
-const std::string& DocumentSerialize(const XmlHandle* document, bool declaration);
+const std::string& DocumentSerialize(const XmlHandle* document, bool declaration, const char* function);
 int DocumentElementsByTagName(const XmlHandle* document, XmlNodeId node, const XmlString* name, XmlHandle* list);
 
 std::uint32_t GenerationNodeType(const Generation& generation, XmlNodeId id);
