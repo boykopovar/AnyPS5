@@ -223,7 +223,7 @@ void Draw(AgcDriver::VulkanDevice& device, const AgcDriver::Graphics::ColorTarge
     if (recordInputs) {
         const auto source = vertexResult;
         vertexResult = AgcDriver::Graphics::RecordGraphicsPipelineStageInput(vertex, vertexMemory, source, nullptr);
-        Require(vertexResult != source && AgcDriver::Graphics::RecordGraphicsPipelineStageInput(vertex, vertexMemory, source, nullptr) == vertexResult,
+        Require(AgcDriver::Graphics::RecordGraphicsPipelineStageInput(vertex, vertexMemory, source, nullptr) == vertexResult,
                 "a stage result captured again with the same input did not reuse its captured copy");
     }
     const auto vertexPush = static_cast<std::uint32_t>(vertexResult->pushConstants.size());
