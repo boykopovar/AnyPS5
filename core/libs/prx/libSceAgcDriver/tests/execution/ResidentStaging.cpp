@@ -1318,7 +1318,7 @@ std::string UnlistableViewSeesOwedBytes(const Scene& scene) {
     return Join({failure, NodeMismatches(shared, true, false), TargetMismatches(scene.targetA), SwitchOffChecks(scene, counts), NothingLeftOwed()});
 }
 
-std::string UnlistableViewWaitsForCopyBack(const Scene& scene) {
+std::string UnlistableViewWaitsForCopyBack(const Scene& scene, bool label) {
     if (scene.shared == nullptr) return {};
     auto& shared = *scene.shared;
     scene.Reset();
@@ -1329,14 +1329,15 @@ std::string UnlistableViewWaitsForCopyBack(const Scene& scene) {
     scene.Settle(delta);
     const auto idle = delta.Now();
     const auto view = shared.MapApartViews(32);
-    static_cast<void>(AgcDriver::Graphics::LandResidentShadows(shared.Address(), shared.bytes, AgcDriver::Graphics::ResidentLand::Access));
+    if (label) AgcDriver::Graphics::SettleResidentShadowsAtLabel(nullptr);
+    else static_cast<void>(AgcDriver::Graphics::LandResidentShadows(shared.Address(), shared.bytes, AgcDriver::Graphics::ResidentLand::Access));
     const auto recorded = delta.Now();
     AgcDriver::GuestMemory::FlushGpuWrites(view, shared.bytes);
     auto failure = NodeMismatchesAt(view, true, false);
     if (!failure.empty()) failure = "read through a view past the view list's capacity while the copy-back was recorded but not yet run: " + failure;
     if (failure.empty() && scene.CountsChecked()) {
         if (idle.owed != 1 || idle.landed != 0) failure = "the storing draw did not leave its shadow owed: " + Describe(idle);
-        else if (recorded.landedAccess != 1 || recorded.owed != 0) failure = "the access through the first view did not record the copy-back: " + Describe(recorded);
+        else if ((label ? recorded.landedLabel : recorded.landedAccess) != 1 || recorded.owed != 0) failure = std::string(label ? "the label" : "the access through the first view") + " did not record the copy-back: " + Describe(recorded);
     }
     shared.UnmapApartViews();
     AgcDriver::GuestMemory::FlushGpuWrites(shared.Address(), shared.bytes);
@@ -1710,7 +1711,8 @@ void RunAll(const Scene& scene, std::vector<std::string>& failures) {
         {"a draw after a store through a second view into a copied-back range", LandedShadowWithSecondView},
         {"a label after the device lock's holder read a trapped page", LockHolderReadBeforeLabel},
         {"a CPU access through a view past the view list's capacity", UnlistableViewSeesOwedBytes},
-        {"a CPU access through a view past the view list's capacity while the copy-back is in flight", UnlistableViewWaitsForCopyBack},
+        {"a CPU access through a view past the view list's capacity while the copy-back is in flight", [](const Scene& scene) { return UnlistableViewWaitsForCopyBack(scene, false); }},
+        {"a CPU access through a view past the view list's capacity while a label's copy-back is in flight", [](const Scene& scene) { return UnlistableViewWaitsForCopyBack(scene, true); }},
         {"a resident probe while another read trap is released", ProbeOutlivesOtherTrapRelease},
 #endif
         {"overlap queries before, during and after a shadow is owed", OverlapQueriesFollowTheShadow},
