@@ -288,18 +288,25 @@ int APS5_VABI sceAppContentGetAddcontInfoList(uint32_t serviceLabel, AppContentA
 int APS5_VABI sceAppContentAppParamGetInt(uint32_t param_id, int32_t* value) {
     if (!initialized.load()) return SCE_APP_CONTENT_ERROR_NOT_INITIALIZED;
     if (!value) return SCE_APP_CONTENT_ERROR_PARAMETER;
+    const int savedErrno = errno;
     int32_t result;
     switch (param_id) {
     case APPPARAM_ID_SKU_FLAG:
         result = SKU_FLAG_FULL;
         break;
     case 1: case 2: case 3: case 4:
-        result = GetAppUserDefinedParam_nid_postfix(param_id - 1);
+        try {
+            result = GetAppUserDefinedParam_nid_postfix(param_id - 1);
+        } catch (const std::exception&) {
+            errno = savedErrno;
+            return SCE_APP_CONTENT_ERROR_PARAMETER;
+        }
         break;
     default:
         return SCE_APP_CONTENT_ERROR_PARAMETER;
     }
     const bool copied = GuestCopyOut_nid_no_patch(value, &result, sizeof(result));
+    errno = savedErrno;
     if (!copied) return SCE_APP_CONTENT_ERROR_PARAMETER;
     return 0;
 }
@@ -324,8 +331,18 @@ int APS5_VABI sceAppContentDownloadDataGetAvailableSpaceKb(const AppContentMount
     const int savedErrno = errno;
     std::uint64_t quotaKb = 0;
     if (std::strncmp(mount->data, DOWNLOAD_MOUNT_POINT, sizeof(mount->data)) == 0) {
-        const std::uint64_t quotaMiB = std::max(GetAppDownloadDataSizeMiB_nid_postfix(), download0ExpandedMiB.load());
-        if (quotaMiB > std::numeric_limits<std::uint64_t>::max() / 1024u) throw std::overflow_error("AppContent download quota exceeds KiB range");
+        std::uint64_t downloadDataSizeMiB = 0;
+        try {
+            downloadDataSizeMiB = GetAppDownloadDataSizeMiB_nid_postfix();
+        } catch (const std::exception&) {
+            errno = savedErrno;
+            return SCE_APP_CONTENT_ERROR_PARAMETER;
+        }
+        const std::uint64_t quotaMiB = std::max(downloadDataSizeMiB, download0ExpandedMiB.load());
+        if (quotaMiB > std::numeric_limits<std::uint64_t>::max() / 1024u) {
+            errno = savedErrno;
+            return SCE_APP_CONTENT_ERROR_PARAMETER;
+        }
         quotaKb = quotaMiB * 1024u;
     } else if (std::strncmp(mount->data, "/download1", sizeof(mount->data)) == 0) {
         quotaKb = download1QuotaBytes.load() / 1024u;

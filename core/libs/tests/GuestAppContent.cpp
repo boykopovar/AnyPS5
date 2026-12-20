@@ -129,6 +129,35 @@ int main() {
     Require(legacyWriteOnlyBoot->attr == 0);
     munmap(legacyWriteOnlyPage, 4096);
 #endif
+    {
+        const std::filesystem::path paramJson = "app0/sce_sys/param.json";
+        const std::filesystem::path hiddenParamJson = "app0/sce_sys/param.json.metadata-less";
+        Require(std::filesystem::exists(paramJson));
+        std::filesystem::rename(paramJson, hiddenParamJson);
+        for (uint32_t id = 1; id <= 4; ++id) {
+            int32_t metadataLessParam = 0x5a5a5a5a;
+            errno = EBUSY;
+            Require(sceAppContentAppParamGetInt(id, &metadataLessParam) == ErrorParameter);
+            Require(metadataLessParam == 0x5a5a5a5a && errno == EBUSY);
+        }
+        AppContentMountPoint metadataLessDownload{};
+        std::memcpy(metadataLessDownload.data, "/download0", 11);
+        size_t metadataLessSpace = 0x5a5a5a5a;
+        errno = EBUSY;
+        Require(sceAppContentDownloadDataGetAvailableSpaceKb(&metadataLessDownload, &metadataLessSpace) == ErrorParameter);
+        Require(metadataLessSpace == 0x5a5a5a5a && errno == EBUSY);
+        {
+            std::ofstream malformed(paramJson, std::ios::binary);
+            malformed << '{';
+            Require(static_cast<bool>(malformed));
+        }
+        int32_t malformedParam = 0x5a5a5a5a;
+        errno = EBUSY;
+        Require(sceAppContentAppParamGetInt(1, &malformedParam) == ErrorParameter);
+        Require(malformedParam == 0x5a5a5a5a && errno == EBUSY);
+        std::filesystem::remove(paramJson);
+        std::filesystem::rename(hiddenParamJson, paramJson);
+    }
     AppContentMountPoint download{};
     std::memcpy(download.data, "/download0", 11);
     const auto reachesService = [](auto call) {
