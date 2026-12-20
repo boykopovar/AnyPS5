@@ -2,6 +2,7 @@
 #include "SpirvBackend/SpirvFlowEmitter.hpp"
 #include "PipelineSpecialization.hpp"
 #include "SpirvBackend/SpirvBda.hpp"
+#include "SpirvBackend/SpirvEmitterHelpers.hpp"
 #include "SpirvBackend/SpirvEmitterInstructions.hpp"
 #include "SpirvBackend/SpirvRuntimeBuffer.hpp"
 #include "SpirvBackend/SpirvMemory/SpirvSubgroup.hpp"
@@ -944,7 +945,10 @@ void EmitUnlessInvocationFaulted(SpirvValueEmitContext& ctx, StructuredFunctionS
     state.module.AddFunction(spv::OpSelectionMerge, merge, spv::SelectionControlMaskNone);
     state.module.AddFunction(spv::OpBranchConditional, faulted, skip, body);
     EmitLabel(state, body);
-    EmitStructuredInstruction(ctx, functionState, inst);
+    {
+        const NestedRegionGuard nested(state);
+        EmitStructuredInstruction(ctx, functionState, inst);
+    }
     const auto value = returnsValue ? ctx.Def(&inst) : 0u;
     const auto exit = state.currentLabel;
     state.module.AddFunction(spv::OpBranch, merge);

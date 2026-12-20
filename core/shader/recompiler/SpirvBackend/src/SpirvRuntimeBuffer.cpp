@@ -455,6 +455,7 @@ MemoryResourceAccess directAccess(SpirvValueEmitContext& context, const IrValue&
         const auto found = std::find_if(state.bufferLengths.begin(), state.bufferLengths.end(), [&](const auto& entry) {
             if (entry.variable != variable || entry.element != element || entry.inHelper != inHelper) return false;
             if (entry.label == state.currentLabel) return true;
+            if (entry.block == state.currentBlock) return false;
             return !inHelper && entry.topLevel && state.currentBlock != nullptr && faultBlockDominates(state, entry.block, state.currentBlock);
         });
         if (found != state.bufferLengths.end()) access.length = found->length;
