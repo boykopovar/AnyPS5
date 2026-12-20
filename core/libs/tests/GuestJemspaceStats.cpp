@@ -8,6 +8,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <stdexcept>
+#include <string>
 
 
 namespace {
@@ -77,8 +79,20 @@ void CheckOverlap() {
 
 }
 
+void CheckUnwritableOutput() {
+    auto space = MakeSpace();
+    bool thrown = false;
+    try {
+        sceJemspaceGetStats(space.data(), reinterpret_cast<void*>(std::uintptr_t{0x10}));
+    } catch (const std::runtime_error& error) {
+        thrown = std::string(error.what()).starts_with("sceJemspaceGetStats");
+    }
+    Require(thrown, "An unwritable statistics output must fault instead of crashing the host");
+}
+
 int main() {
     CheckCopy();
+    CheckUnwritableOutput();
     CheckNulls();
     CheckOverlap();
 }
