@@ -3866,6 +3866,12 @@ void DepthBoundsBiasTests() {
     };
     Require(polygonMode(0x8u) == VK_POLYGON_MODE_POINT, "POLY_MODE with point fronts and backs did not decode to the point polygon mode");
     Require(polygonMode(0x128u) == VK_POLYGON_MODE_LINE, "POLY_MODE with line fronts and backs did not decode to the line polygon mode");
+    queue.context[0x205] = 0x0100192cu;
+    state = AgcDriver::Graphics::DecodeState(queue);
+    Require(state.polygonMode == VK_POLYGON_MODE_LINE && state.lineWidth == 1.0f && state.frontFace == VK_FRONT_FACE_CLOCKWISE, "biased wireframe changed polygon mode, width or winding");
+    Require(state.depthBias && state.depthBiasPerFace && state.depthBiasSlope == 2.0f && state.depthBiasConstant == 4.0f && state.backDepthBiasSlope == -4.0f && state.backDepthBiasConstant == 8.0f, "wireframe lost per-face depth bias");
+    Require(polygonMode(0x3928u) == VK_POLYGON_MODE_LINE, "the non-triangle offset bit changed biased triangle edges");
+    expectFailure([&] { polygonMode(0x2128u); }, "depth bias or nonstandard rasterization");
     Require(polygonMode(0x248u) == VK_POLYGON_MODE_FILL, "POLY_MODE with filled fronts and backs did not decode to the fill polygon mode");
     Require(polygonMode(0x20u) == VK_POLYGON_MODE_FILL, "polygon types without POLY_MODE did not keep the triangles filled");
     Require(polygonMode(0x4au) == VK_POLYGON_MODE_FILL, "the point type of culled back faces changed the filled front faces");

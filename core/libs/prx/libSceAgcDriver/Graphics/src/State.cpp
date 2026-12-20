@@ -111,7 +111,9 @@ VkPolygonMode decodePolygonMode(const Registers& cx, std::uint32_t raster, const
     const auto type = frontDrawn ? front : back;
     if (type == 2) return VK_POLYGON_MODE_FILL;
     if (state.rectList) throw std::runtime_error("AGC graphics: " + zeroMessage(0x205, raster, "a point or line polygon mode on a rect list"));
-    if ((raster & 0x3800u) != 0) throw std::runtime_error("AGC graphics: " + zeroMessage(0x205, raster, "depth bias with a point or line polygon mode"));
+    if ((raster & 0x3800u) != 0 && (type != 1 || RasterPrimitiveOf(state) != ShaderRecompiler::RasterPrimitive::Triangle)) {
+        throw std::runtime_error("AGC graphics: " + zeroMessage(0x205, raster, "depth bias with a point or line polygon mode"));
+    }
     if (type == 1) {
         const auto line = find(cx, 0x282);
         if (line == cx.end()) throw std::runtime_error("AGC graphics: a line polygon mode needs PA_SU_LINE_CNTL");
