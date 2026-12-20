@@ -1139,6 +1139,7 @@ private:
     std::vector<std::byte> EncodeModule(const PendingModule& module) {
         std::vector<std::byte> encoded;
         ShaderRecompiler::ShaderDiskCache::EncodeResult(*module.result, encoded);
+        ShaderRecompiler::ShaderDiskCache::ReleaseMapped(module.result->spirv);
         if (encoded.size() > std::numeric_limits<std::uint32_t>::max()) return {};
         std::vector<std::byte> payload;
         Writer writer(payload);
