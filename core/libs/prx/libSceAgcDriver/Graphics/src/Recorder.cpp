@@ -5912,7 +5912,7 @@ void Recorder::Submit() {
     if (activeRecorder == this) {
         pendingLabelSince.store(NoPendingLabel, std::memory_order_release);
         pendingUncoveredLabelSince.store(NoPendingLabel, std::memory_order_release);
-        LabelDemand::ReleaseAll();
+        LabelDemand::ReleaseSubmitted(*this);
     }
 }
 

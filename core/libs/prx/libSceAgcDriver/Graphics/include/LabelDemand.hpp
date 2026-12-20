@@ -7,6 +7,7 @@
 namespace AgcDriver::Graphics {
 
 struct Context;
+class Recorder;
 
 namespace LabelDemand {
 
@@ -16,6 +17,7 @@ bool Owns(std::uintptr_t begin, std::uintptr_t end);
 void NoteImage(std::uintptr_t begin, std::uintptr_t end);
 void Resolve(std::uintptr_t begin, std::uintptr_t end);
 void Resolved(std::uintptr_t begin, std::uintptr_t end);
+void ReleaseSubmitted(const Recorder& recorder);
 void ReleaseAll();
 std::size_t Armed();
 bool StillClosed();

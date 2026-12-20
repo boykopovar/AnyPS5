@@ -172,6 +172,35 @@ void Resolved(std::uintptr_t begin, std::uintptr_t end) {
     if (Recorder::UncoverPendingLabels()) Count("Graphics.LabelDemand.read_left_pending");
 }
 
+namespace {
+
+void Release(const std::vector<std::uint64_t>& pages) {
+    for (const auto page : pages) {
+        if (ClosedBytes(page) != PageBytes) Count("Graphics.LabelDemand.opened");
+        GuestWriteWatch::GuestWriteWatchReleaseReads_nid_postfix(static_cast<std::uintptr_t>(page), PageBytes);
+        Count("Graphics.LabelDemand.release");
+    }
+}
+
+}
+
+void ReleaseSubmitted(const Recorder& recorder) {
+    auto& state = State();
+    if (state.armed.load(std::memory_order_acquire) == 0) return;
+    std::vector<std::uint64_t> pages;
+    {
+        std::lock_guard lock(state.mutex);
+        std::erase_if(state.imagePages, [&](std::uint64_t page) { return !recorder.PendingWriteOverlaps(page, PageBytes); });
+        std::erase_if(state.pages, [&](std::uint64_t page) {
+            if (std::find(state.imagePages.begin(), state.imagePages.end(), page) != state.imagePages.end()) return false;
+            pages.push_back(page);
+            return true;
+        });
+        state.armed.store(state.pages.size(), std::memory_order_release);
+    }
+    Release(pages);
+}
+
 void ReleaseAll() {
     auto& state = State();
     if (state.armed.load(std::memory_order_acquire) == 0) return;
@@ -182,11 +211,7 @@ void ReleaseAll() {
         state.imagePages.clear();
         state.armed.store(0, std::memory_order_release);
     }
-    for (const auto page : pages) {
-        if (ClosedBytes(page) != PageBytes) Count("Graphics.LabelDemand.opened");
-        GuestWriteWatch::GuestWriteWatchReleaseReads_nid_postfix(static_cast<std::uintptr_t>(page), PageBytes);
-        Count("Graphics.LabelDemand.release");
-    }
+    Release(pages);
 }
 
 std::size_t Armed() {
@@ -235,6 +260,9 @@ void Resolved(std::uintptr_t, std::uintptr_t) {
 }
 
 void Resolve(std::uintptr_t, std::uintptr_t) {
+}
+
+void ReleaseSubmitted(const Recorder&) {
 }
 
 void ReleaseAll() {

@@ -170,6 +170,29 @@ bool Run(AgcDriver::VulkanDevice& device) {
     LabelDemand::Resolve(static_cast<std::uintptr_t>(resource.baseAddress), static_cast<std::uintptr_t>(resource.baseAddress + PageBytes));
     GuestWriteWatch::GuestWriteWatchReleaseReads_nid_postfix(static_cast<std::uintptr_t>(resource.baseAddress), PageBytes);
     Require(holds(0x65), Text("a demand read returned before the image write-back reached the page"));
+
+    const auto page = static_cast<std::uintptr_t>(resource.baseAddress);
+    const auto read = [&] {
+        LabelDemand::Resolve(page, page + PageBytes);
+        GuestWriteWatch::GuestWriteWatchReleaseReads_nid_postfix(page, PageBytes);
+    };
+    Require(LabelDemand::Arm(context, resource.baseAddress + 16, 4), Text("the label page was not armed before a submit"));
+    write(0x87);
+    label();
+    recorder.Submit();
+    Require(LabelDemand::Owns(page, page + PageBytes), Text("a submit released a demand page whose image write-back was still in flight"));
+    read();
+    Require(holds(0x87), Text("a demand read after a submit returned before the image write-back"));
+
+    Require(LabelDemand::Arm(context, resource.baseAddress + 16, 4), Text("the label page was not armed before two submits"));
+    write(0x88);
+    label();
+    recorder.Submit();
+    recorder.Sync();
+    write(0x89);
+    recorder.Submit();
+    Require(!LabelDemand::Owns(page, page + PageBytes), Text("a submit kept a demand page with no image write-back in flight"));
+    LabelDemand::ReleaseAll();
     return true;
 }
 #endif
