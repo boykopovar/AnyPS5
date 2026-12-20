@@ -12,4 +12,13 @@ if(BUILD_TESTING)
         set_tests_properties(guest_mbus PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceMbus>")
     endif()
+    add_test_executable(guest_mbus_bounds_tests ${LIBS_INCLUDE_DIR}/tests/GuestMbusBounds.cpp)
+    target_include_directories(guest_mbus_bounds_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_mbus_bounds_tests PRIVATE libSceMbus libc)
+    configure_windows_unwind(guest_mbus_bounds_tests)
+    add_test(NAME guest_mbus_bounds COMMAND guest_mbus_bounds_tests)
+    if(WIN32)
+        set_tests_properties(guest_mbus_bounds PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceMbus>")
+    endif()
 endif()
