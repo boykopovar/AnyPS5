@@ -45,6 +45,8 @@ extern "C" {
 
 extern const GuestLocale::SimpleStreamVtable _ZTVNSt3__18ios_baseE_nid_postfix;
 extern const GuestLocale::SimpleStreamVtable _ZTVNSt3__19basic_iosIcNS_11char_traitsIcEEEE_nid_postfix;
+extern const GuestLocale::VirtualIosStreamVtable _ZTVNSt3__113basic_istreamIcNS_11char_traitsIcEEEE_nid_postfix;
+extern const LibcException::MultipleTypeRecord<1> _ZTINSt3__113basic_istreamIcNS_11char_traitsIcEEEE_nid_postfix;
 extern const GuestLocale::VirtualIosStreamVtable _ZTVNSt3__113basic_ostreamIcNS_11char_traitsIcEEEE_nid_postfix;
 extern const std::array<const void*, 2> _ZTTNSt3__113basic_ostreamIcNS_11char_traitsIcEEEE_nid_postfix;
 extern const LibcException::TypeRecord _ZTINSt3__19basic_iosIcNS_11char_traitsIcEEEE_nid_postfix;

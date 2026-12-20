@@ -23,6 +23,9 @@ extern "C" int APS5_VABI X509_set_pubkey_nid_postfix(LibreSsl3X509* certificate,
     if (!stored) return 0;
     EVP_PKEY_up_ref_nid_postfix(key);
     stored->pkey = key;
-    reinterpret_cast<CertInfo*>(certificate->certInfo)->key = stored;
+    auto* info = reinterpret_cast<CertInfo*>(certificate->certInfo);
+    LibreSsl3X509Pubkey* previous = info->key;
+    info->key = stored;
+    X509_PUBKEY_free_nid_no_patch(previous);
     return 1;
 }

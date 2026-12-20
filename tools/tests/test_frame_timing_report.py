@@ -139,6 +139,44 @@ class FrameTimingReportTest(unittest.TestCase):
             self.assertEqual(status, 1)
             self.assertIn('0 frames', output.getvalue())
 
+    def test_cli_rejects_malformed_terminated_metric(self):
+        broken = frame(1016.0, [('Driver.Draw.total', '(10,7.000,2.000)'),
+                                ('Async.Graphics.Draw.total', '(20,12.')])
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'frame-timing.log'
+            path.write_text(''.join(LOG[:2]) + broken, encoding='utf-8')
+            with contextlib.redirect_stderr(io.StringIO()) as error, \
+                    contextlib.redirect_stdout(io.StringIO()) as output, self.assertRaises(SystemExit) as status:
+                frame_timing_report.main([str(path), '--json'])
+            self.assertEqual(status.exception.code, 2)
+            self.assertIn('line 3: malformed frame timing metric', error.getvalue())
+            self.assertEqual(output.getvalue(), '')
+
+    def test_cli_skips_unterminated_last_record(self):
+        complete = frame(1016.0, [('Driver.Draw.total', '(10,7.000,2.000)')])
+        tails = (
+            complete.rstrip('\n'),
+            frame(1016.0, [('Driver.Draw.total', '(10,7.')]).rstrip('\n'),
+            '[FrameTiming] frame=2 submissions=3:',
+            '[FrameTiming] flip_complete_at_ms=1016.',
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'frame-timing.log'
+            path.write_text(''.join(LOG[:2]), encoding='utf-8')
+            with contextlib.redirect_stdout(io.StringIO()) as output:
+                frame_timing_report.main([str(path), '--json'])
+            expected = json.loads(output.getvalue())
+            for tail in tails:
+                with self.subTest(tail=tail):
+                    path.write_text(''.join(LOG[:2]) + tail, encoding='utf-8')
+                    with contextlib.redirect_stderr(io.StringIO()) as error, \
+                            contextlib.redirect_stdout(io.StringIO()) as output:
+                        status = frame_timing_report.main([str(path), '--json'])
+                    self.assertEqual(status, 0)
+                    self.assertEqual(json.loads(output.getvalue()), expected)
+                    self.assertEqual(error.getvalue(),
+                                     'warning: line 3: skipped unterminated frame timing record\n')
+
 
 if __name__ == '__main__':
     unittest.main()
