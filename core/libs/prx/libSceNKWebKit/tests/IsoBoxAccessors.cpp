@@ -218,6 +218,7 @@ static void WebVTTCueJSON() {
         const std::u16string suffix = u"\",\"id\":\"\",\"originalStartTime\":\"\",\"settings\":\"\",\"presentationTime\":null,\"duration\":null}";
         Require(view.length == prefix.size() + largeAscii.size() + suffix.size());
         for (std::size_t i = 0; i < prefix.size(); ++i) Require(NKWebKit::WtfAbi::CodeUnitAt(view, i) == prefix[i]);
+        for (std::size_t i = prefix.size(); i < view.length - suffix.size(); ++i) Require(NKWebKit::WtfAbi::CodeUnitAt(view, i) == u'A');
         for (std::size_t i = 0; i < suffix.size(); ++i) Require(NKWebKit::WtfAbi::CodeUnitAt(view, view.length - suffix.size() + i) == suffix[i]);
     }
     {
