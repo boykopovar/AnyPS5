@@ -9362,7 +9362,7 @@ void StorageTexture::storeLayers(const std::vector<bool>& layers) {
             if (!ranges.empty()) MarkShadowed(*segment.import, ranges, generation);
         }
     };
-    const auto settle = [&](bool memoizedCollect, std::uint64_t cpuSince = 0) {
+    const auto settle = [&](bool memoizedCollect, bool checkGuest = false) {
         for (std::uint32_t layer = 0; layer < trackedLayers; ++layer) {
             if (layers[layer]) layerPending[layer] = false;
         }
@@ -9373,10 +9373,10 @@ void StorageTexture::storeLayers(const std::vector<bool>& layers) {
         for (std::uint32_t layer = 0; layer < trackedLayers; ++layer) {
             if (layers[layer] && !skippedLayer[layer]) {
                 const auto generation = collectedLayerGeneration(layer, now, !memoizedCollect);
-                if (cpuSince != 0u) {
+                if (checkGuest) {
                     const auto begin = layerBegin(layer);
                     const auto bytes = static_cast<std::size_t>(layerBytes(layer));
-                    if (GuestMemory::Watched(begin, bytes) && !GuestMemory::CpuUnchangedSinceLastCollect(begin, bytes, cpuSince) && !GuestMemory::EqualsCommittedUnsynced(begin, std::span<const std::byte>(original).subspan(static_cast<std::size_t>(begin - descriptor.baseAddress), bytes))) {
+                    if (GuestMemory::Watched(begin, bytes) && !GuestMemory::EqualsCommittedUnsynced(begin, std::span<const std::byte>(original).subspan(static_cast<std::size_t>(begin - descriptor.baseAddress), bytes))) {
                         skippedLayer[layer] = true;
                         layerOriginal[layer] = false;
                         continue;
@@ -9762,7 +9762,7 @@ void StorageTexture::storeLayers(const std::vector<bool>& layers) {
     // (the shared edge block included, undoing the advance), so the walk is made here and
     // consumes them.
     if (const auto hook = storeSettleHookForTest.load(std::memory_order_acquire)) hook(descriptor.baseAddress, static_cast<std::size_t>(guestBytes));
-    settle(false, decidedAt);
+    settle(false, true);
     if (profile) Profile().storageStore += timer.lap();
 }
 

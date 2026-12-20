@@ -2222,7 +2222,7 @@ std::atomic<std::uint64_t> nextCollectEpoch{1};
 struct CollectEpochSlot {};
 std::atomic<std::uint64_t> lastBumpedEpoch{0};
 std::atomic<void (*)(int)> observationHook{nullptr};
-std::atomic<void (*)(std::uint64_t, std::size_t)> conditionalStoreHook{nullptr};
+std::atomic<void (*)(std::uint64_t, std::size_t, bool)> conditionalStoreHook{nullptr};
 
 std::uint64_t currentCollectEpoch() {
     if (const auto epoch = HostThreadSlot<std::uint64_t, CollectEpochSlot>::Get(); epoch != 0) return epoch;
@@ -2606,7 +2606,7 @@ void SetObservationHookForTest(void (*hook)(int point)) {
     observationHook.store(hook, std::memory_order_release);
 }
 
-void SetConditionalStoreHookForTest(void (*hook)(std::uint64_t address, std::size_t bytes)) {
+void SetConditionalStoreHookForTest(void (*hook)(std::uint64_t address, std::size_t bytes, bool stored)) {
     conditionalStoreHook.store(hook, std::memory_order_release);
 }
 
@@ -4920,7 +4920,7 @@ static bool writeChanged(std::uint64_t address, std::span<const std::byte> curre
                 return OwnStoreRanges{};
             }
             if (tracker.watched && tracker.covers(address, size)) {
-                if (const auto hook = conditionalStoreHook.load(std::memory_order_acquire)) hook(address, size);
+                if (const auto hook = conditionalStoreHook.load(std::memory_order_acquire)) hook(address, size, false);
                 const auto exchange = [&](std::size_t index) {
                     if (current[index] == original[index]) return;
                     auto expected = std::to_integer<std::uint8_t>(original[index]);
@@ -4943,6 +4943,7 @@ static bool writeChanged(std::uint64_t address, std::span<const std::byte> curre
                     }
                 }
                 for (; next < size; ++next) exchange(next);
+                if (const auto hook = conditionalStoreHook.load(std::memory_order_acquire)) hook(address, size, true);
                 for (const auto& [begin, end] : exactStored) {
                     for (auto index = static_cast<std::size_t>(begin - address); index < static_cast<std::size_t>(end - address) && index < image.size(); ++index) image[index] = current[index];
                 }
