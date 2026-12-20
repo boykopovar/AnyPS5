@@ -345,7 +345,18 @@ struct LiveImages {
     MapImportGate::LeafMutex<AgcDriver::Mutex> mutex;
     std::vector<StorageTexture*> textures;
     std::atomic<std::uint64_t> budgetBytes{0};
+    std::map<VkDevice, std::array<std::uint64_t, VK_MAX_MEMORY_HEAPS>> heapBytes;
 };
+
+void countLiveHeapBytes(LiveImages& live, const StorageTexture& texture, bool added) {
+    const auto heap = texture.MemoryHeap();
+    if (!heap) return;
+    const auto device = texture.Device();
+    auto& heaps = live.heapBytes[device];
+    if (added) heaps[*heap] += texture.BudgetBytes();
+    else heaps[*heap] -= std::min(heaps[*heap], texture.BudgetBytes());
+    if (std::all_of(heaps.begin(), heaps.end(), [](auto bytes) { return bytes == 0; })) live.heapBytes.erase(device);
+}
 
 std::atomic<void (*)()> publishHookForTest{nullptr};
 std::atomic<void (*)()> flushSelectedHookForTest{nullptr};
@@ -2258,6 +2269,7 @@ std::shared_ptr<StorageTexture> StorageTexture::CreateWithStorageFormat(const Co
         std::lock_guard lock(live.mutex);
         live.textures.push_back(texture.get());
         live.budgetBytes.fetch_add(texture->BudgetBytes(), std::memory_order_relaxed);
+        countLiveHeapBytes(live, *texture, true);
     }
     if (profile) {
         auto& totals = Profile();
@@ -8499,9 +8511,7 @@ std::pair<VkDeviceSize, VkDeviceSize> StorageTexture::CachedMemoryOnHeap(VkDevic
     std::lock_guard lock(live.mutex);
     std::pair<VkDeviceSize, VkDeviceSize> total{};
     for (const auto* texture : live.textures) {
-        if (texture->context.device != device || !texture->Cached() || !texture->imageAllocation) continue;
-        const auto type = texture->imageAllocation.MemoryType();
-        if (texture->context.memory.memoryTypes[type].heapIndex != heap) continue;
+        if (texture->context.device != device || !texture->Cached() || texture->MemoryHeap() != heap) continue;
         total.first += texture->AllocationBytes();
         total.second += texture->BudgetBytes();
     }
@@ -8510,6 +8520,22 @@ std::pair<VkDeviceSize, VkDeviceSize> StorageTexture::CachedMemoryOnHeap(VkDevic
 
 std::uint64_t StorageTexture::LiveBudgetBytes() {
     return Live().budgetBytes.load(std::memory_order_relaxed);
+}
+
+std::uint64_t StorageTexture::LiveBudgetBytes(VkDevice device, std::uint32_t heap) {
+    auto& live = Live();
+    std::lock_guard lock(live.mutex);
+    const auto entry = live.heapBytes.find(device);
+    return entry == live.heapBytes.end() || heap >= VK_MAX_MEMORY_HEAPS ? 0 : entry->second[heap];
+}
+
+std::optional<std::uint32_t> StorageTexture::MemoryHeap() const {
+    if (!imageAllocation) return std::nullopt;
+    const auto type = imageAllocation.MemoryType();
+    if (type >= std::min<std::uint32_t>(context.memory.memoryTypeCount, VK_MAX_MEMORY_TYPES)) return std::nullopt;
+    const auto heap = context.memory.memoryTypes[type].heapIndex;
+    if (heap >= std::min<std::uint32_t>(context.memory.memoryHeapCount, VK_MAX_MEMORY_HEAPS)) return std::nullopt;
+    return heap;
 }
 
 std::pair<std::size_t, std::uint64_t> StorageTexture::LiveUncached(VkDevice device) {
@@ -9806,7 +9832,10 @@ StorageTexture::~StorageTexture() {
     {
         auto& live = Live();
         std::lock_guard lock(live.mutex);
-        if (std::erase(live.textures, this) != 0) live.budgetBytes.fetch_sub(BudgetBytes(), std::memory_order_relaxed);
+        if (std::erase(live.textures, this) != 0) {
+            live.budgetBytes.fetch_sub(BudgetBytes(), std::memory_order_relaxed);
+            countLiveHeapBytes(live, *this, false);
+        }
     }
     // Cache eviction flushes first; anything still pending here is being torn down with the device.
     {

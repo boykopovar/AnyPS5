@@ -1725,6 +1725,68 @@ std::uint64_t ReadStorageBudget(const Context& context) {
     return StorageTextureCacheBudget(context);
 }
 
+struct StorageHeapProbe {
+    std::uint32_t heap = 0;
+    bool full = true;
+    std::uint64_t usage = 0;
+} storageHeapProbe;
+
+void VKAPI_PTR ReportStorageHeap(VkPhysicalDevice, VkPhysicalDeviceMemoryProperties2* properties) {
+    const auto& probe = storageHeapProbe;
+    auto* reported = static_cast<VkPhysicalDeviceMemoryBudgetPropertiesEXT*>(properties->pNext);
+    for (std::uint32_t heap = 0; heap < VK_MAX_MEMORY_HEAPS; ++heap) {
+        reported->heapBudget[heap] = ReportedBudget;
+        reported->heapUsage[heap] = 0;
+    }
+    reported->heapUsage[probe.heap] = probe.full ? ReportedBudget : probe.usage;
+}
+
+bool TestStorageBudgetHeap(Context context) {
+    const auto heap = LargestDeviceLocalHeap(context.BudgetMemory());
+    Require(heap.has_value(), "the storage heap fixture needs a device-local heap");
+    context.memory.memoryHeaps[*heap].size = std::max<VkDeviceSize>(context.memory.memoryHeaps[*heap].size, ReportedBudget);
+    context.cacheReclaim = nullptr;
+    storageHeapProbe.heap = *heap;
+    storageHeapProbe.full = true;
+    storageHeapProbe.usage = ReportedBudget - ReportedBudget / (demandBudgetForTest() ? 16u : 8u) - GiB;
+    context.memoryProperties2 = ReportStorageHeap;
+    Block block(context);
+    auto host = CachedStorageSurface(context, Resource(block.Surface(0)));
+    Require(host != nullptr && host->Cached(), "the fixture did not cache a storage image while the device-local heap was full");
+    const auto hostHeap = host->MemoryHeap();
+    if (!hostHeap || *hostHeap == *heap || (context.memory.memoryHeaps[*hostHeap].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0) {
+        std::puts("skipped, the device placed no storage image in a host heap");
+        return false;
+    }
+    storageHeapProbe.full = false;
+    ClearCachedTextures(context.device);
+    Require(!host->Cached() && StorageTexture::LiveBudgetBytes(context.device, *hostHeap) >= host->BudgetBytes(), "the host-heap storage image did not stay live outside the cache");
+    Require(StorageTexture::LiveBudgetBytes(context.device, *heap) == 0, "the host-heap storage image was counted on the device-local heap");
+    VkPhysicalDeviceMemoryBudgetPropertiesEXT reported{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
+    VkPhysicalDeviceMemoryProperties2 properties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2, &reported};
+    ReportStorageHeap(context.physical, &properties);
+    const auto expected = StorageTextureBudget(context.BudgetMemory(), &reported, SampledTextureMemory(context.device)[*heap], 0, demandBudgetForTest());
+    const auto storageLimit = ReadStorageBudget(context);
+    Require(storageLimit == expected, "an uncached storage image on the host heap was credited against the device-local heap's usage: storage budget " + std::to_string(storageLimit >> 10u) + " KiB, not " + std::to_string(expected >> 10u) + " KiB");
+
+    const auto firstAddress = block.Surface(1);
+    const auto secondAddress = block.Surface(2);
+    std::weak_ptr<StorageTexture> first = CachedStorageSurface(context, Resource(firstAddress));
+    Require(!first.expired() && first.lock()->MemoryHeap() == heap, "the first storage image was not placed in the device-local heap");
+    OverrideCacheBudgetForTest(2u * first.lock()->BudgetBytes());
+    std::weak_ptr<StorageTexture> second = CachedStorageSurface(context, Resource(secondAddress));
+    Require(!second.expired() && second.lock()->MemoryHeap() == heap, "the second storage image was not placed in the device-local heap");
+    const auto cached = [](std::uint64_t address) { return StorageTexture::FindLive(address, SurfaceBytes) != nullptr; };
+    Require(cached(firstAddress) && cached(secondAddress), "the uncached host-heap storage image took the device-local storage budget, and a second device-local image evicted the first");
+    for (int round = 0; round < 4; ++round) {
+        Require(CachedStorageSurface(context, Resource(firstAddress)) == first.lock() && CachedStorageSurface(context, Resource(secondAddress)) == second.lock(), "alternating between two device-local storage images made one of them again");
+    }
+    OverrideCacheBudgetForTest(0);
+    host.reset();
+    std::puts("storage budget heap tests passed");
+    return true;
+}
+
 void memoryTests(Context context) {
     context.memoryProperties2 = &ReportBudget;
     const auto before = SampledTextureMemory();
@@ -2410,7 +2472,7 @@ int main(int argc, char** argv) {
     try {
         const std::string mode = argc > 1 ? argv[1] : "";
         const bool memory = mode == "memory";
-        const bool dynamicBudget = memory || mode == "budget-report-age" || mode == "budget-pressure" || mode == "budget-pressure-zero" || mode == "budget-heap";
+        const bool dynamicBudget = memory || mode == "budget-report-age" || mode == "budget-pressure" || mode == "budget-pressure-zero" || mode == "budget-heap" || mode == "budget-storage-heap";
         if (mode == "collect-refusals" || mode == "pending-fail-count" || mode.starts_with("lookup-memo-proofs")) {
 #ifdef _WIN32
             _putenv_s("APS5_PROFILE_DRAW", "1");
@@ -2484,6 +2546,12 @@ int main(int argc, char** argv) {
             TestSampledBudgetHeap(context);
             ClearCachedTextures(context.device);
             return 0;
+        }
+        if (mode == "budget-storage-heap") {
+            std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+            const bool ran = TestStorageBudgetHeap(context);
+            ClearCachedTextures(context.device);
+            return ran ? 0 : VulkanTestSkipped;
         }
         if (resources) {
             std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
