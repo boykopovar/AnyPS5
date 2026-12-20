@@ -51,9 +51,9 @@ static_assert(sizeof(State) == 1048, "State changed: update CanonicalPipelineSta
 static_assert(sizeof(ShaderStages) == 172, "ShaderStages changed: update the recipe codec");
 static_assert(sizeof(ShaderRecompiler::MeshConfiguration) == 44, "MeshConfiguration changed: update the recipe codec");
 static_assert(sizeof(ShaderRecompiler::TessellationConfiguration) == 40, "TessellationConfiguration changed: update the recipe codec");
-static_assert(sizeof(ShaderRecompiler::CompiledShaderArtifact) == 304, "CompiledShaderArtifact changed: update encodeStage and decodeStage if pipeline creation reads the new field");
-static_assert(sizeof(ShaderRecompiler::ShaderInvocation) == 240, "ShaderInvocation changed: update encodeStage and decodeStage if pipeline creation reads the new field");
-static_assert(sizeof(ShaderRecompiler::DescriptorBinding) == 944, "DescriptorBinding changed: update encodeStage and decodeStage if pipeline creation reads the new field");
+static_assert(sizeof(ShaderRecompiler::CompiledShaderArtifact) == 312, "CompiledShaderArtifact changed: update encodeStage and decodeStage if pipeline creation reads the new field");
+static_assert(sizeof(ShaderRecompiler::ShaderInvocation) == 264, "ShaderInvocation changed: update encodeStage and decodeStage if pipeline creation reads the new field");
+static_assert(sizeof(ShaderRecompiler::DescriptorBinding) == 1016, "DescriptorBinding changed: update encodeStage and decodeStage if pipeline creation reads the new field");
 #endif
 
 constexpr std::uint32_t FileMagic = 0x4c4a5041u;
