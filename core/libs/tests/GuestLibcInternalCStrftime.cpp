@@ -98,6 +98,61 @@ void TestMatchesLibcNullFormat() {
     REQUIRE(std::memcmp(buffer, expected, sizeof(buffer)) == 0);
 }
 
+void CheckCLocale(const char* format, const char* expected) {
+    const GuestTm time = MakeTime();
+    char buffer[64];
+    std::memset(buffer, '#', sizeof(buffer));
+    const size_t length = _CStrftime_nid_postfix(buffer, sizeof(buffer), format, &time);
+    REQUIRE(length == std::strlen(expected));
+    REQUIRE(std::strcmp(buffer, expected) == 0);
+}
+
+void TestCLocaleDateConversions() {
+    CheckCLocale("%c", "Wed Jan  1 12:34:56 2020");
+    CheckCLocale("%x", "01/01/20");
+    CheckCLocale("%X", "12:34:56");
+    CheckCLocale("%Ec", "Wed Jan  1 12:34:56 2020");
+    CheckCLocale("%Ex", "01/01/20");
+    CheckCLocale("%EX", "12:34:56");
+    CheckCLocale("%Oc", "Wed Jan  1 12:34:56 2020");
+    CheckCLocale("%%c", "%c");
+    CheckCLocale("%c|%x|%X", "Wed Jan  1 12:34:56 2020|01/01/20|12:34:56");
+}
+
+void SetHostTimeFormat() {
+#ifdef _WIN32
+    REQUIRE(_putenv_s("ANYPS5_TIME_FORMAT", "host") == 0);
+#else
+    REQUIRE(setenv("ANYPS5_TIME_FORMAT", "host", 1) == 0);
+#endif
+}
+
+void ClearHostTimeFormat() {
+#ifdef _WIN32
+    REQUIRE(_putenv_s("ANYPS5_TIME_FORMAT", "") == 0);
+#else
+    REQUIRE(unsetenv("ANYPS5_TIME_FORMAT") == 0);
+#endif
+}
+
+void TestHostTimeFormatIgnored() {
+    SetHostTimeFormat();
+    TestCLocaleDateConversions();
+    char buffer[128];
+    std::memset(buffer, '#', sizeof(buffer));
+    const GuestTm time = MakeTime();
+    const size_t length = _CStrftime_nid_postfix(buffer, sizeof(buffer), nullptr, &time);
+    REQUIRE(length == std::strlen("Wed Jan  1 12:34:56 2020"));
+    REQUIRE(std::strcmp(buffer, "Wed Jan  1 12:34:56 2020") == 0);
+    ClearHostTimeFormat();
+}
+
+void TestUnreadableFormat() {
+    const GuestTm time = MakeTime();
+    char buffer[32];
+    REQUIRE(Rejects([&] { (void)_CStrftime_nid_postfix(buffer, sizeof(buffer), reinterpret_cast<const char*>(0x10), &time); }));
+}
+
 }
 
 int main() {
@@ -106,6 +161,9 @@ int main() {
     TestZeroCount();
     TestNullTime();
     TestMatchesLibcNullFormat();
+    TestCLocaleDateConversions();
+    TestHostTimeFormatIgnored();
+    TestUnreadableFormat();
     std::puts("guest libc internal cstrftime tests passed");
     return 0;
 }

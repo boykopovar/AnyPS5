@@ -51,6 +51,44 @@ Slot MessagesSlot(const void* self, Slot GuestLocale::MessagesVtable::*member, c
     return slot;
 }
 
+constexpr char CStrftimeDateTime[] = "%a %b %e %H:%M:%S %Y";
+constexpr char CStrftimeDate[] = "%m/%d/%y";
+constexpr char CStrftimeClock[] = "%H:%M:%S";
+
+const char* CStrftimeLocalePattern(char conversion) {
+    if (conversion == 'c') return CStrftimeDateTime;
+    if (conversion == 'x') return CStrftimeDate;
+    if (conversion == 'X') return CStrftimeClock;
+    return nullptr;
+}
+
+std::string CStrftimeFormat(const char* format) {
+    if (format == nullptr) return CStrftimeDateTime;
+    std::string source;
+    if (CopyGuestString_nid_no_patch(format, 65536, source) != 0) throw std::invalid_argument("_CStrftime: unreadable format");
+    std::string rewritten;
+    rewritten.reserve(source.size());
+    for (std::size_t index = 0; index < source.size(); ++index) {
+        if (source[index] != '%' || index + 1 == source.size()) {
+            rewritten.push_back(source[index]);
+            continue;
+        }
+        std::size_t conversion = index + 1;
+        if (source[conversion] == 'E' || source[conversion] == 'O') {
+            if (conversion + 1 == source.size()) {
+                rewritten.append(source, index, std::string::npos);
+                break;
+            }
+            ++conversion;
+        }
+        const char* pattern = CStrftimeLocalePattern(source[conversion]);
+        if (pattern != nullptr) rewritten.append(pattern);
+        else rewritten.append(source, index, conversion - index + 1);
+        index = conversion;
+    }
+    return rewritten;
+}
+
 }
 
 extern "C" {
@@ -473,7 +511,8 @@ int APS5_VABI _Atthreadexit_nid_postfix(void (APS5_VABI *func)()) {
 }
 
 size_t APS5_VABI _CStrftime_nid_postfix(char* destination, size_t count, const char* format, const GuestTm* time) {
-    return strftime_nid_postfix(destination, count, format, time);
+    const std::string formatText = CStrftimeFormat(format);
+    return strftime_nid_postfix(destination, count, formatText.c_str(), time);
 }
 
 size_t APS5_VABI _CStrxfrm_nid_postfix(char* destination, const char* source, size_t count) {
