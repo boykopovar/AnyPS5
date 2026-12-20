@@ -101,10 +101,15 @@
 #include "prx/libSceNKWebKit/include/LegacySecurityOriginTupleExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
 #include "prx/libSceIcu/Properties.hpp"
+#include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 
+#include <cerrno>
+#include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <stdexcept>
+#include <vector>
 
 namespace {
 
@@ -113,6 +118,27 @@ using NKWebKit::WtfAbi::CodeUnitAt;
 using NKWebKit::WtfAbi::String;
 using NKWebKit::WtfAbi::StringImpl;
 using NKWebKit::WtfAbi::StringView;
+
+struct ErrnoGuard {
+    int savedErrno = errno;
+    ~ErrnoGuard() noexcept { errno = savedErrno; }
+};
+
+bool Readable(const void* source, std::size_t bytes) {
+    if (bytes == 0) return true;
+    if (source == nullptr) return false;
+    const auto address = reinterpret_cast<std::uintptr_t>(source);
+    if (bytes - 1 > std::numeric_limits<std::uintptr_t>::max() - address) return false;
+    const ErrnoGuard savedErrno;
+    GuestArena::GuestArenaPrepareHostRead_nid_no_patch(source, bytes);
+    return GuestReadable_nid_no_patch(source, bytes);
+}
+
+bool ReadBytes(void* destination, const void* source, std::size_t bytes) {
+    if (!Readable(source, bytes)) return false;
+    const ErrnoGuard savedErrno;
+    return GuestCopyIn_nid_no_patch(destination, source, bytes);
+}
 
 constexpr std::int32_t kWhiteSpaceNeutral = 9;
 constexpr char16_t kSeparator = u'_';
@@ -174,9 +200,62 @@ LegacyOptionalSecurityOriginTuple* APS5_VABI _ZN7WebCore18SecurityOriginData22fr
     LegacyOptionalSecurityOriginTuple* result, const String* databaseIdentifier) {
     if (!result) throw std::invalid_argument("WebCore::SecurityOriginData::fromDatabaseIdentifier: null result");
     if (!databaseIdentifier) throw std::invalid_argument("WebCore::SecurityOriginData::fromDatabaseIdentifier: null WTF::String");
-    result->engaged = false;
-    if (!databaseIdentifier->impl) return result;
-    const StringView view = NKWebKit::WtfAbi::ViewOf(databaseIdentifier->impl);
+    if (!GuestWritable_nid_no_patch(result, sizeof(bool)))
+        throw std::invalid_argument("WebCore::SecurityOriginData::fromDatabaseIdentifier: unwritable result");
+    const ErrnoGuard savedErrno;
+
+    const auto finish = [result](bool engaged, StringImpl* protocol, StringImpl* host, bool portEngaged, std::uint16_t portValue) -> LegacyOptionalSecurityOriginTuple* {
+        if (!engaged) {
+            const bool falseValue = false;
+            const GuestArena::HostWrite write(result, sizeof(falseValue));
+            if (!write.Open() || !GuestCopyOut_nid_no_patch(result, &falseValue, sizeof(falseValue)))
+                throw std::invalid_argument("WebCore::SecurityOriginData::fromDatabaseIdentifier: unwritable result");
+            return result;
+        }
+        LegacyOptionalSecurityOriginTuple value{};
+        value.engaged = true;
+        value.value.protocol = protocol;
+        value.value.host = host;
+        value.value.port.engaged = portEngaged;
+        value.value.port.value = portValue;
+        try {
+            const GuestArena::HostWrite write(result, sizeof(value));
+            if (!write.Open() || !GuestCopyOut_nid_no_patch(result, &value, sizeof(value)))
+                throw std::invalid_argument("WebCore::SecurityOriginData::fromDatabaseIdentifier: unwritable result");
+        } catch (...) {
+            NKWebKit::WtfAbi::Release(protocol);
+            NKWebKit::WtfAbi::Release(host);
+            throw;
+        }
+        return result;
+    };
+
+    StringImpl* guestImpl = nullptr;
+    if (!ReadBytes(&guestImpl, databaseIdentifier, sizeof(guestImpl)))
+        throw std::invalid_argument("WebCore::SecurityOriginData::fromDatabaseIdentifier: unreadable WTF::String");
+    if (!guestImpl) return finish(false, nullptr, nullptr, false, 0);
+    StringImpl header{};
+    if (!ReadBytes(&header, guestImpl, sizeof(header)))
+        throw std::invalid_argument("WebCore::SecurityOriginData::fromDatabaseIdentifier: unreadable WTF::String implementation");
+    const bool is8Bit = (header.hashAndFlags & 4) != 0;
+    std::vector<std::uint8_t> narrow;
+    std::vector<char16_t> wide;
+    if (header.length) {
+        if (!header.data) throw std::invalid_argument("WebCore::SecurityOriginData::fromDatabaseIdentifier: null WTF::String storage");
+        const std::size_t bytes = static_cast<std::size_t>(header.length) * (is8Bit ? sizeof(std::uint8_t) : sizeof(std::uint16_t));
+        if (!Readable(header.data, bytes))
+            throw std::invalid_argument("WebCore::SecurityOriginData::fromDatabaseIdentifier: unreadable WTF::String characters");
+        if (is8Bit) {
+            narrow.resize(header.length);
+            if (!ReadBytes(narrow.data(), header.data, bytes))
+                throw std::invalid_argument("WebCore::SecurityOriginData::fromDatabaseIdentifier: unreadable WTF::String characters");
+        } else {
+            wide.resize(header.length);
+            if (!ReadBytes(wide.data(), header.data, bytes))
+                throw std::invalid_argument("WebCore::SecurityOriginData::fromDatabaseIdentifier: unreadable WTF::String characters");
+        }
+    }
+    const StringView view{is8Bit ? static_cast<const void*>(narrow.data()) : static_cast<const void*>(wide.data()), header.length, is8Bit};
     unsigned first = kNotFound;
     unsigned last = kNotFound;
     for (unsigned index = 0; index < view.length; ++index) {
@@ -184,18 +263,21 @@ LegacyOptionalSecurityOriginTuple* APS5_VABI _ZN7WebCore18SecurityOriginData22fr
         if (first == kNotFound) first = index;
         last = index;
     }
-    if (first == kNotFound || first == last) return result;
+    if (first == kNotFound || first == last) return finish(false, nullptr, nullptr, false, 0);
     bool portOkay = false;
     const int port = ToInt(view, last + 1, portOkay);
     const bool portAbsent = last == view.length - 1;
-    if (!portOkay && !portAbsent) return result;
-    if (port < 0 || port > std::numeric_limits<std::uint16_t>::max()) return result;
-    result->value.protocol = Create(view, 0, first);
-    result->value.host = Create(view, first + 1, last - first - 1);
-    result->value.port.engaged = port != 0;
-    result->value.port.value = static_cast<std::uint16_t>(port);
-    result->engaged = true;
-    return result;
+    if (!portOkay && !portAbsent) return finish(false, nullptr, nullptr, false, 0);
+    if (port < 0 || port > std::numeric_limits<std::uint16_t>::max()) return finish(false, nullptr, nullptr, false, 0);
+    StringImpl* protocol = Create(view, 0, first);
+    StringImpl* host = nullptr;
+    try {
+        host = Create(view, first + 1, last - first - 1);
+    } catch (...) {
+        NKWebKit::WtfAbi::Release(protocol);
+        throw;
+    }
+    return finish(true, protocol, host, port != 0, static_cast<std::uint16_t>(port));
 }
 
 }

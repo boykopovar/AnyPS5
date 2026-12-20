@@ -1,11 +1,18 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
 
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 #include <string>
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#endif
 
 using NKWebKit::WebCoreAbi::LegacyOptionalSecurityOriginTuple;
 using NKWebKit::WtfAbi::String;
@@ -179,6 +186,34 @@ static void TestInvalidArguments() {
     Require(ThrowsInvalidArgument([&] { fromDatabaseIdentifier(nullptr, &text); }));
     Require(ThrowsInvalidArgument([&] { fromDatabaseIdentifier(&parsed, nullptr); }));
     Require(!parsed.engaged && text.impl->refCount == 2);
+    Require(ThrowsInvalidArgument([&] { fromDatabaseIdentifier(&parsed, reinterpret_cast<const String*>(std::uintptr_t{0x10})); }));
+    StringImpl* const badImpl = reinterpret_cast<StringImpl*>(std::uintptr_t{0x10});
+    alignas(String) unsigned char rawString[sizeof(String)]{};
+    std::memcpy(rawString, &badImpl, sizeof(badImpl));
+    Require(ThrowsInvalidArgument([&] { fromDatabaseIdentifier(&parsed, reinterpret_cast<const String*>(rawString)); }));
+    StringImpl badChars{4, 3, reinterpret_cast<const void*>(std::uintptr_t{0x10}), 4};
+    String badString{&badChars};
+    Require(ThrowsInvalidArgument([&] { fromDatabaseIdentifier(&parsed, &badString); }));
+    Require(badChars.refCount == 4);
+#ifdef _WIN32
+    auto* page = static_cast<unsigned char*>(VirtualAlloc(nullptr, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    Require(page != nullptr);
+    std::memset(page, 0xA5, 4096);
+    DWORD previous = 0;
+    Require(VirtualProtect(page, 4096, PAGE_READONLY, &previous) != 0);
+#else
+    void* mapped = mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+    Require(mapped != MAP_FAILED);
+    auto* page = static_cast<unsigned char*>(mapped);
+    std::memset(page, 0xA5, 4096);
+    Require(mprotect(page, 4096, PROT_READ) == 0);
+#endif
+    Require(ThrowsInvalidArgument([&] { fromDatabaseIdentifier(reinterpret_cast<LegacyOptionalSecurityOriginTuple*>(page), &text); }));
+#ifdef _WIN32
+    Require(VirtualFree(page, 0, MEM_RELEASE) != 0);
+#else
+    Require(munmap(page, 4096) == 0);
+#endif
 }
 
 int main() {
