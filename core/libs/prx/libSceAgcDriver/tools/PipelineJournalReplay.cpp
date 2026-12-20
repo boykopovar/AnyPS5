@@ -149,9 +149,19 @@ int run(int argc, TChar** argv) {
                     const auto started = std::chrono::steady_clock::now();
                     write("compute_begin", 0, "started");
                     try {
-                        const auto built = device->ReplayComputePipeline(shader, push);
-                        write("compute_end", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count(), built ? "built" : "present");
-                        return built;
+                        const auto outcome = device->ReplayComputePipeline(shader, push);
+                        const auto status = [&] {
+                            switch (outcome) {
+                                case AgcDriver::Graphics::PipelineReplayOutcome::Built: return "built";
+                                case AgcDriver::Graphics::PipelineReplayOutcome::Present: return "present";
+                                case AgcDriver::Graphics::PipelineReplayOutcome::Building: return "building";
+                                case AgcDriver::Graphics::PipelineReplayOutcome::Empty: return "empty";
+                                case AgcDriver::Graphics::PipelineReplayOutcome::Refused: return "refused";
+                            }
+                            return "unknown";
+                        }();
+                        write("compute_end", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count(), status);
+                        return outcome;
                     } catch (...) {
                         write("compute_end", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count(), "failed");
                         throw;
