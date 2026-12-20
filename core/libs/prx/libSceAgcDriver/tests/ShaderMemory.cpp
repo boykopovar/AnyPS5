@@ -8599,6 +8599,7 @@ void verifyDescriptorPhis() {
     const auto twoLaneRegions = twoLaneMemory.Regions();
     twoLane.context.memory = twoLaneRegions;
     const auto twoLaneCompiled = Recompile(twoLane, *twoLaneCapture);
+    require(twoLaneCapture->plan->info.samplers.size() == 2u && twoLaneCapture->plan->info.sampledPairs.size() == 2u, "descriptor Phi: the two-lane edges were not given one resource each");
     require(countOps(twoLaneCompiled->spirv, OpImageSampleExplicitLod) == sampleSites(*twoLaneCompiled, *twoLaneCapture->plan, 2u), "descriptor Phi: the two-lane SPIR-V does not sample once per edge, image mode and half");
 
     auto dynamic = makeRequest(dynamicCode);

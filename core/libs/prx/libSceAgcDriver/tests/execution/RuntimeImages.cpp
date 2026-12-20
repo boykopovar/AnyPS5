@@ -113,7 +113,12 @@ std::vector<std::uint32_t> DispatchData(const ShaderRecompiler::RecompileResult&
     return {data->guestDescriptor.begin(), data->guestDescriptor.end()};
 }
 
-ShaderRecompiler::PipelineIdentity RunTwoImageSelectors(AgcDriver::VulkanDevice& device, std::uint32_t pushBytes, const ShaderRecompiler::PipelineIdentity& previous) {
+struct TwoImageRun {
+    ShaderRecompiler::PipelineIdentity identity;
+    bool push = false;
+};
+
+TwoImageRun RunTwoImageSelectors(AgcDriver::VulkanDevice& device, std::uint32_t pushBytes, const TwoImageRun* previous) {
     constexpr std::array program{
         0x7e3c02ffu, 0x3fa00000u, 0x7e3e02ffu, 0x3f000000u,
         0xf0800808u, 0x00610a1eu,
@@ -145,6 +150,7 @@ ShaderRecompiler::PipelineIdentity RunTwoImageSelectors(AgcDriver::VulkanDevice&
     std::shared_ptr<const ShaderRecompiler::SourceHandle> prepared;
     ShaderRecompiler::PipelineIdentity firstIdentity{};
     std::vector<std::uint32_t> firstData;
+    bool firstPush = false;
     const auto before = device.ComputePipelineCounts().created;
     for (const bool constant : {true, false}) {
         bind(16u, 1u, constant ? 0x3acu : 0x9acu);
@@ -163,8 +169,10 @@ ShaderRecompiler::PipelineIdentity RunTwoImageSelectors(AgcDriver::VulkanDevice&
         const bool push = shader->shaderDataDwords != 0u && shader->shaderDataDwords * sizeof(std::uint32_t) <= pushBytes;
         Require(shader->pushConstants.empty() != push, "two-image shader used the wrong dispatch data path");
         const auto data = DispatchData(*shader);
-        if (constant) firstData = data;
-        else Require(data != firstData, "the second image selectors did not travel in the dispatch data");
+        if (constant) {
+            firstData = data;
+            firstPush = push;
+        } else Require(data != firstData, "the second image selectors did not travel in the dispatch data");
         const auto identity = AgcDriver::Graphics::DescribedPipelineIdentity(*shader);
         Require(!identity.Empty(), "two-image shader has no compute pipeline identity");
         if (constant) firstIdentity = identity;
@@ -176,9 +184,11 @@ ShaderRecompiler::PipelineIdentity RunTwoImageSelectors(AgcDriver::VulkanDevice&
             Require(output[lane + 32u] == (constant ? one : secondValue), "second image read used the wrong selector word");
         }
     }
+    const bool shared = previous != nullptr && !previous->push && !firstPush;
+    if (shared) Require(firstIdentity == previous->identity, "two budgets that both use the shader data buffer gave different pipeline identities");
     const auto created = device.ComputePipelineCounts().created - before;
-    Require(created == (firstIdentity == previous ? 0u : 1u), "two-image selector change created another native pipeline");
-    return firstIdentity;
+    Require(created == (shared ? 0u : 1u), "two-image selector change created another native pipeline");
+    return {firstIdentity, firstPush};
 }
 
 }
@@ -190,8 +200,8 @@ int main() {
         Run(*device);
         RunMixedAlpha(*device, 128u);
         RunMixedAlpha(*device, 0u);
-        const auto pushed = RunTwoImageSelectors(*device, 128u, {});
-        static_cast<void>(RunTwoImageSelectors(*device, 0u, pushed));
+        const auto pushed = RunTwoImageSelectors(*device, 128u, nullptr);
+        static_cast<void>(RunTwoImageSelectors(*device, 0u, &pushed));
         std::cout << "runtime image and sampler tests passed\n";
         return 0;
     } catch (const std::exception& error) {
