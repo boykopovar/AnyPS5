@@ -21,6 +21,7 @@ std::int32_t APS5_VABI FT_Outline_GetInsideBorder_nid_postfix(const FreeType::Gu
 std::int32_t APS5_VABI FT_Outline_GetOutsideBorder_nid_postfix(const FreeType::GuestOutline* outline);
 
 int APS5_VABI FT_Init_FreeType_nid_postfix(FreeType::GuestLibrary** alibrary);
+int APS5_VABI FreeTypeInitFreeType_nid_no_patch(FreeType::GuestLibrary** alibrary);
 int APS5_VABI FT_Done_FreeType_nid_postfix(FreeType::GuestLibrary* library);
 int APS5_VABI FT_ClassicKern_Validate_nid_postfix(FreeType::GuestFaceRec* face, std::uint32_t validationFlags, const std::uint8_t** ckernTable);
 void APS5_VABI FT_ClassicKern_Free_nid_postfix(FreeType::GuestFaceRec* face, const std::uint8_t* table);
@@ -195,6 +196,7 @@ void* APS5_VABI FT_Get_Module_nid_postfix(FreeType::GuestLibrary* library, const
 void* APS5_VABI FT_Get_Renderer_nid_postfix(FreeType::GuestLibrary* library, std::uint32_t format);
 int APS5_VABI FT_Remove_Module_nid_postfix(FreeType::GuestLibrary* library, void* module);
 void APS5_VABI FT_Add_Default_Modules_nid_postfix(FreeType::GuestLibrary* library);
+void APS5_VABI FreeTypeAddDefaultModules_nid_no_patch(FreeType::GuestLibrary* library);
 }
 
 namespace FreeType {

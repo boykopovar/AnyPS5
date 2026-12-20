@@ -11,10 +11,6 @@ int APS5_VABI FT_Activate_SizeForward_nid_no_patch(FreeType::GuestSizeRec* size)
 }
 APS5_EXPORT("EBvr2CZnjVo", FT_Activate_SizeForward_nid_no_patch);
 
-void APS5_VABI FT_Add_Default_ModulesForward_nid_no_patch(FreeType::GuestLibrary* library) {
-    return FT_Add_Default_Modules_nid_postfix(library);
-}
-APS5_EXPORT("pSgOzwkzx4Y", FT_Add_Default_ModulesForward_nid_no_patch);
 std::int32_t APS5_VABI FT_AllocForward_nid_no_patch(FreeType::GuestMemoryRec* memory, std::int64_t size, void** block) {
     return FT_Alloc_nid_postfix(memory, size, block);
 }
@@ -267,11 +263,6 @@ int APS5_VABI FT_Has_PS_Glyph_NamesForward_nid_no_patch(FreeType::GuestFaceRec* 
     return FT_Has_PS_Glyph_Names_nid_postfix(face);
 }
 APS5_EXPORT("x8y0qzLiYOU", FT_Has_PS_Glyph_NamesForward_nid_no_patch);
-
-int APS5_VABI FT_Init_FreeTypeForward_nid_no_patch(FreeType::GuestLibrary** alibrary) {
-    return FT_Init_FreeType_nid_postfix(alibrary);
-}
-APS5_EXPORT("GNsiLzm4SH8", FT_Init_FreeTypeForward_nid_no_patch);
 
 void APS5_VABI FT_List_AddForward_nid_no_patch(FreeType::GuestListRec* list, FreeType::GuestListNodeRec* node) {
     return FT_List_Add_nid_postfix(list, node);

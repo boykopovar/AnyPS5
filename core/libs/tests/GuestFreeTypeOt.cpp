@@ -14,6 +14,7 @@
 #include FT_GLYPH_H
 #include <freetype/ftgxval.h>
 #include <freetype/ftotval.h>
+#include FT_DRIVER_H
 #include FT_MODULE_H
 #include FT_RENDER_H
 #include FT_TRUETYPE_TABLES_H
@@ -123,6 +124,7 @@ void ValidatorRun(decltype(&ft_validator_run_nid_postfix) run) {
 
 struct ForwardedExports {
     decltype(&FT_Init_FreeType_nid_postfix) init;
+    decltype(&FT_Add_Default_Modules_nid_postfix) addDefaultModules;
     decltype(&FT_Done_FreeType_nid_postfix) finish;
     decltype(&FT_Library_Version_nid_postfix) version;
     decltype(&FT_New_Memory_Face_nid_postfix) newMemoryFace;
@@ -373,7 +375,7 @@ void Libraries() {
     std::uint32_t initial = 0;
     FT_UInt nativeInitial = 0;
     Require(forwarded.propertyGet(library, "truetype", "interpreter-version", &initial) == 0, "get interpreter version");
-    Require(FT_Property_Get(native, "truetype", "interpreter-version", &nativeInitial) == 0 && initial == nativeInitial, "interpreter version matches");
+    Require(initial == TT_INTERPRETER_VERSION_35, "a new library uses the classic TrueType interpreter");
     for (const std::uint32_t requested : {35u, 36u, initial}) {
         const FT_UInt nativeRequested = requested;
         std::uint32_t version = 0;
@@ -407,6 +409,63 @@ void Libraries() {
     Require(forwarded.removeModule(library, module) == FT_Remove_Module(native, nativeModule), "remove truetype module");
     Require(forwarded.getModule(library, "truetype") == nullptr && FT_Get_Module(native, "truetype") == nullptr, "truetype module removed");
     Require(forwarded.finish(library) == 0 && FT_Done_FreeType(native) == 0, "release libraries");
+}
+
+std::vector<unsigned char> InstructedGlyphFont() {
+    const std::vector<unsigned char> instructions{0x01, 0xB0, 0x02, 0x2F};
+    std::vector<unsigned char> glyf = FontFixture::Words({1, 0, 0, 550, 700, 3, static_cast<int>(instructions.size())});
+    glyf.insert(glyf.end(), instructions.begin(), instructions.end());
+    glyf.insert(glyf.end(), {1, 1, 1, 1});
+    const std::vector<unsigned char> coordinates = FontFixture::Words({0, 0, 550, 0, 0, 700, 0, -700});
+    glyf.insert(glyf.end(), coordinates.begin(), coordinates.end());
+    return FontFixture::BuildFont(2, {{"fpgm", {0xB0, 0x00, 0x21}},
+                                      {"glyf", glyf},
+                                      {"loca", FontFixture::Words({0, 0, static_cast<int>(glyf.size() / 2)})},
+                                      {"maxp", FontFixture::Words({1, 0, 2, 4, 1, 0, 0, 2, 0, 0, 0, 0, 8, static_cast<int>(instructions.size()), 0, 0})}});
+}
+
+void InstructedGlyph(FreeType::GuestLibrary* library, FT_Library classic, const std::vector<unsigned char>& bytes) {
+    FreeType::GuestFaceRec* face = nullptr;
+    FT_Face oracle = nullptr;
+    Require(forwarded.newMemoryFace(library, bytes.data(), static_cast<std::int64_t>(bytes.size()), 0, &face) == 0 && face && face->glyph,
+            "open instructed face");
+    Require(FT_New_Memory_Face(classic, bytes.data(), static_cast<FT_Long>(bytes.size()), 0, &oracle) == 0, "open instructed oracle face");
+    Require(forwarded.pixelSizes(face, 0, 18) == 0 && FT_Set_Pixel_Sizes(oracle, 0, 18) == 0, "instructed pixel sizes");
+    const std::array<std::int64_t, 8> rounded{0, 0, 0, 806, 640, 806, 634, 0};
+    for (const std::int32_t flags : {FT_LOAD_DEFAULT, FT_LOAD_TARGET_LCD}) {
+        Require(forwarded.load(face, 1, flags) == 0 && FT_Load_Glyph(oracle, 1, flags) == 0, "load instructed glyph");
+        const GuestOutline& outline = face->glyph->outline;
+        Require(outline.n_points == 4, "instructed glyph points");
+        for (unsigned index = 0; index < 4; ++index) {
+            Require(outline.points[index].x == rounded[index * 2] && outline.points[index].y == rounded[index * 2 + 1],
+                    "MDAP rounds the x coordinate as the FreeType 2.4.11 interpreter does");
+        }
+        const FreeType::GuestGlyphMetrics& metrics = face->glyph->metrics;
+        const FT_Glyph_Metrics& expected = oracle->glyph->metrics;
+        Require(metrics.width == expected.width && metrics.height == expected.height && metrics.horiBearingX == expected.horiBearingX &&
+                metrics.horiBearingY == expected.horiBearingY && metrics.horiAdvance == expected.horiAdvance &&
+                face->glyph->advance.x == oracle->glyph->advance.x, "instructed glyph metrics");
+    }
+    Require(forwarded.doneFace(face) == 0 && FT_Done_Face(oracle) == 0, "release instructed faces");
+}
+
+void ClassicInterpreter() {
+    const std::vector<unsigned char> bytes = InstructedGlyphFont();
+    FreeType::GuestLibrary* library = nullptr;
+    FT_Library classic = nullptr;
+    Require(forwarded.init(&library) == 0 && library && FT_Init_FreeType(&classic) == 0, "initialize interpreter libraries");
+    const FT_UInt version = TT_INTERPRETER_VERSION_35;
+    Require(FT_Property_Set(classic, "truetype", "interpreter-version", &version) == 0, "select the classic oracle interpreter");
+    InstructedGlyph(library, classic, bytes);
+    void* truetype = forwarded.getModule(library, "truetype");
+    Require(truetype && forwarded.removeModule(library, truetype) == 0 && !forwarded.getModule(library, "truetype"), "remove the truetype driver");
+    forwarded.addDefaultModules(library);
+    forwarded.addDefaultModules(nullptr);
+    std::uint32_t restored = 0;
+    Require(forwarded.propertyGet(library, "truetype", "interpreter-version", &restored) == 0 && restored == TT_INTERPRETER_VERSION_35,
+            "default modules use the classic TrueType interpreter");
+    InstructedGlyph(library, classic, bytes);
+    Require(forwarded.finish(library) == 0 && FT_Done_FreeType(classic) == 0, "release interpreter libraries");
 }
 
 void Glyphs() {
@@ -1410,6 +1469,8 @@ int main(int argc, char** argv) {
     ValidatorErrors(validatorError);
     ValidatorErrorStoresBeforeFault(validatorError);
     if (forwards) {
+        Resolve(forwarded.init, library, patched, "GNsiLzm4SH8", "sceFreeTypeOtInitFreeType_nid_no_patch");
+        Resolve(forwarded.addDefaultModules, library, patched, "pSgOzwkzx4Y", "sceFreeTypeOtAddDefaultModules_nid_no_patch");
         Resolve(forwarded.version, library, patched, "5qqbXOGlHw4", "sceFreeTypeOtLibraryVersion_nid_no_patch");
         Resolve(forwarded.pixelSizes, library, patched, "lJxMIwj81SQ", "FT_Set_Pixel_Sizes_nid_postfix");
         Resolve(forwarded.requestSize, library, patched, "PaDk9bdmdhU", "FT_Request_Size_nid_postfix");
@@ -1435,6 +1496,7 @@ int main(int argc, char** argv) {
         Libraries();
         Reallocations();
         Glyphs();
+        ClassicInterpreter();
         ClassicKern();
         TrueTypeGxValidation();
         OpenTypeValidation();
