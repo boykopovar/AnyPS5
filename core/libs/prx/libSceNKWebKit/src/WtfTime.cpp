@@ -145,16 +145,6 @@ static bool isLeapYear(int year) {
     return (year % 400 == 0);
 }
 
-static int dayInYear(int year, int month, int day) {
-    static const int firstDayOfMonth[2][12] = {
-        {0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334},
-        {0, 31, 60, 91, 121, 152, 182, 213, 244, 274, 305, 335}
-    };
-    bool leap = isLeapYear(year);
-    int m = (month >= 0 && month < 12) ? month : 0;
-    return firstDayOfMonth[leap ? 1 : 0][m] + day - 1;
-}
-
 static double daysFrom1970ToYear(int year) {
     const double yMinus1 = static_cast<double>(year) - 1.0;
     const double by4 = std::floor(yMinus1 / 4.0) - (1970 / 4);
