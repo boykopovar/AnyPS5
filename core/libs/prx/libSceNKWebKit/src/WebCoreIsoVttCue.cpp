@@ -64,8 +64,8 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <new>
 #include <stdexcept>
-#include <vector>
 
 namespace {
 
@@ -93,7 +93,7 @@ bool ReadBytes(void* destination, const void* source, std::size_t bytes) {
     return GuestCopyIn_nid_no_patch(destination, source, bytes);
 }
 
-String CopyGuestString(const WebVTTCue* self, std::size_t offset, const StringBuilder& builder) {
+String CopyGuestString(const WebVTTCue* self, std::size_t offset, const StringBuilder& builder, std::uint64_t expansion) {
     const ErrnoGuard savedErrno;
     StringImpl* impl = nullptr;
     if (!ReadBytes(&impl, reinterpret_cast<const std::uint8_t*>(self) + offset, sizeof(impl)))
@@ -106,22 +106,20 @@ String CopyGuestString(const WebVTTCue* self, std::size_t offset, const StringBu
     if (!header.data) throw std::invalid_argument("invalid WebCore::ISOWebVTTCue string");
     constexpr std::uint64_t BuilderCapacityLimit = 0x40000000u;
     const std::uint64_t builderUsed = static_cast<std::uint64_t>(static_cast<unsigned>(builder.length)) + 2;
-    if (builderUsed > BuilderCapacityLimit || static_cast<std::uint64_t>(header.length) > (BuilderCapacityLimit - builderUsed) / 6)
+    if (builderUsed > BuilderCapacityLimit || static_cast<std::uint64_t>(header.length) > (BuilderCapacityLimit - builderUsed) / expansion)
         throw std::length_error("WTF::StringBuilder overflowed");
     const bool is8Bit = (header.hashAndFlags & 4) != 0;
     const std::size_t bytes = static_cast<std::size_t>(header.length) * (is8Bit ? sizeof(std::uint8_t) : sizeof(std::uint16_t));
     if (!Readable(header.data, bytes))
         throw std::invalid_argument("WebCore::ISOWebVTTCue::toJSONString: unreadable string characters");
-    if (is8Bit) {
-        std::vector<std::uint8_t> characters(header.length);
-        if (!ReadBytes(characters.data(), header.data, bytes))
-            throw std::invalid_argument("WebCore::ISOWebVTTCue::toJSONString: unreadable string characters");
-        return _ZN3WTF10StringImpl6createEPKhj(characters.data(), header.length);
-    }
-    std::vector<char16_t> characters(header.length);
-    if (!ReadBytes(characters.data(), header.data, bytes))
+    void* characters = nullptr;
+    StringImpl* snapshot = NKWebKit::WtfAbi::TryCreateUninitialized(header.length, is8Bit, characters);
+    if (!snapshot) throw std::bad_alloc();
+    if (!ReadBytes(characters, header.data, bytes)) {
+        NKWebKit::WtfAbi::Release(snapshot);
         throw std::invalid_argument("WebCore::ISOWebVTTCue::toJSONString: unreadable string characters");
-    return _ZN3WTF10StringImpl6createEPKDsj(characters.data(), header.length);
+    }
+    return String(snapshot);
 }
 
 NKWebKit::MediaAbi::MediaTime ReadTime(const WebVTTCue* self, std::size_t offset) {
@@ -183,15 +181,15 @@ String APS5_VABI _ZNK7WebCore12ISOWebVTTCue12toJSONStringEv(const WebVTTCue* sel
     auto& builder = json.builder;
     AppendCharacter(builder, '{');
     AppendKey(builder, "text");
-    AppendQuotedMember(builder, CopyGuestString(self, offsetof(WebVTTCue, cueText), builder));
+    AppendQuotedMember(builder, CopyGuestString(self, offsetof(WebVTTCue, cueText), builder, 6));
     AppendKey(builder, "sourceId");
-    AppendQuotedMember(builder, _ZN3WTF28encodeWithURLEscapeSequencesERKNS_6StringE(CopyGuestString(self, offsetof(WebVTTCue, sourceID), builder)));
+    AppendQuotedMember(builder, _ZN3WTF28encodeWithURLEscapeSequencesERKNS_6StringE(CopyGuestString(self, offsetof(WebVTTCue, sourceID), builder, 9)));
     AppendKey(builder, "id");
-    AppendQuotedMember(builder, _ZN3WTF28encodeWithURLEscapeSequencesERKNS_6StringE(CopyGuestString(self, offsetof(WebVTTCue, identifier), builder)));
+    AppendQuotedMember(builder, _ZN3WTF28encodeWithURLEscapeSequencesERKNS_6StringE(CopyGuestString(self, offsetof(WebVTTCue, identifier), builder, 9)));
     AppendKey(builder, "originalStartTime");
-    AppendQuotedMember(builder, _ZN3WTF28encodeWithURLEscapeSequencesERKNS_6StringE(CopyGuestString(self, offsetof(WebVTTCue, originalStartTime), builder)));
+    AppendQuotedMember(builder, _ZN3WTF28encodeWithURLEscapeSequencesERKNS_6StringE(CopyGuestString(self, offsetof(WebVTTCue, originalStartTime), builder, 9)));
     AppendKey(builder, "settings");
-    AppendQuotedMember(builder, _ZN3WTF28encodeWithURLEscapeSequencesERKNS_6StringE(CopyGuestString(self, offsetof(WebVTTCue, settings), builder)));
+    AppendQuotedMember(builder, _ZN3WTF28encodeWithURLEscapeSequencesERKNS_6StringE(CopyGuestString(self, offsetof(WebVTTCue, settings), builder, 9)));
     AppendMember(builder, "presentationTime", ReadTime(self, offsetof(WebVTTCue, presentationTime)));
     AppendMember(builder, "duration", ReadTime(self, offsetof(WebVTTCue, duration)));
     AppendCharacter(builder, '}');

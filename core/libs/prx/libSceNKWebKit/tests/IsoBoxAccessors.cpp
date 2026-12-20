@@ -199,6 +199,13 @@ static void WebVTTCueJSON() {
         Require(ThrowsLengthError([&] { _ZNK7WebCore12ISOWebVTTCue12toJSONStringEv(&bad); }));
         bad.cueText.impl = nullptr;
     }
+    {
+        NKWebKit::WtfAbi::StringImpl hugeEscaped{2, 120000000, reinterpret_cast<const void*>(std::uintptr_t{0x10}), 0};
+        WebVTTCue bad{};
+        bad.sourceID.impl = &hugeEscaped;
+        Require(ThrowsLengthError([&] { _ZNK7WebCore12ISOWebVTTCue12toJSONStringEv(&bad); }));
+        bad.sourceID.impl = nullptr;
+    }
     const void* originalData = cue.cueText.impl->data;
     cue.cueText.impl->data = nullptr;
     const bool rejected = ThrowsInvalidArgument([&] { _ZNK7WebCore12ISOWebVTTCue12toJSONStringEv(&cue); });
