@@ -49,9 +49,13 @@
 
 #include "prx/libSceJsc/include/ContentSearchUtilitiesExports.hpp"
 #include "prx/libSceJsc/src/WtfFastMalloc.hpp"
+#include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 
 #include <algorithm>
+#include <cerrno>
 #include <cstddef>
+#include <cstdint>
 #include <cstring>
 #include <limits>
 #include <new>
@@ -69,6 +73,21 @@ constexpr std::size_t NotFound = static_cast<std::size_t>(-1);
 constexpr std::size_t VectorMinCapacity = 16;
 constexpr std::size_t VectorMaxCapacity = std::numeric_limits<unsigned>::max() / sizeof(std::size_t);
 
+struct ErrnoGuard {
+    int savedErrno = errno;
+    ~ErrnoGuard() noexcept { errno = savedErrno; }
+};
+
+bool ReadBytes(void* destination, const void* source, std::size_t bytes) {
+    if (bytes == 0) return true;
+    if (source == nullptr) return false;
+    const auto address = reinterpret_cast<std::uintptr_t>(source);
+    if (bytes - 1 > std::numeric_limits<std::uintptr_t>::max() - address) return false;
+    const ErrnoGuard savedErrno;
+    GuestArena::GuestArenaPrepareHostRead_nid_no_patch(source, bytes);
+    return GuestReadable_nid_no_patch(source, bytes) && GuestCopyIn_nid_no_patch(destination, source, bytes);
+}
+
 struct Text {
     const void* characters;
     unsigned length;
@@ -76,10 +95,22 @@ struct Text {
 };
 
 std::size_t FindLineFeed(const Text& text, unsigned start) {
-    for (unsigned index = start; index < text.length; ++index) {
-        const char16_t unit = text.is8Bit ? static_cast<const unsigned char*>(text.characters)[index]
-                                          : static_cast<const char16_t*>(text.characters)[index];
-        if (unit == u'\n') return index;
+    constexpr unsigned ChunkLength = 4096;
+    unsigned char narrow[ChunkLength];
+    char16_t wide[ChunkLength];
+    const auto* base = static_cast<const unsigned char*>(text.characters);
+    unsigned index = start;
+    while (index < text.length) {
+        const unsigned count = std::min(ChunkLength, text.length - index);
+        const ErrnoGuard savedErrno;
+        const bool copied = text.is8Bit ? GuestCopyIn_nid_no_patch(narrow, base + index, count)
+                                        : GuestCopyIn_nid_no_patch(wide, base + static_cast<std::size_t>(index) * sizeof(char16_t), count * sizeof(char16_t));
+        if (!copied) throw std::invalid_argument("Inspector::ContentSearchUtilities::lineEndings: unreadable string characters");
+        for (unsigned offset = 0; offset < count; ++offset) {
+            const char16_t unit = text.is8Bit ? static_cast<char16_t>(narrow[offset]) : wide[offset];
+            if (unit == u'\n') return index + offset;
+        }
+        index += count;
     }
     return NotFound;
 }
@@ -101,9 +132,20 @@ extern "C" {
 SizeVector* APS5_VABI _ZN9Inspector22ContentSearchUtilities11lineEndingsERKN3WTF6StringE(SizeVector* result, const String* text) {
     if (!result) throw std::invalid_argument("Inspector::ContentSearchUtilities::lineEndings: null return storage");
     if (!text) throw std::invalid_argument("Inspector::ContentSearchUtilities::lineEndings requires a string");
+    const int savedResultErrno = errno;
+    const GuestArena::HostWrite resultWrite(result, sizeof(SizeVector));
+    const bool resultWritable = resultWrite.Open() && GuestWritable_nid_no_patch(result, sizeof(SizeVector));
+    errno = savedResultErrno;
+    if (!resultWritable)
+        throw std::invalid_argument("Inspector::ContentSearchUtilities::lineEndings: unwritable return storage");
 
-    const StringImpl* impl = text->impl;
-    const Text view{impl ? impl->data : nullptr, impl ? impl->length : 0, !impl || (impl->hashAndFlags & StringImplFlag8Bit)};
+    StringImpl* guestImpl = nullptr;
+    if (!ReadBytes(&guestImpl, text, sizeof(guestImpl)))
+        throw std::invalid_argument("Inspector::ContentSearchUtilities::lineEndings: unreadable string");
+    StringImpl impl{};
+    if (guestImpl && !ReadBytes(&impl, guestImpl, sizeof(impl)))
+        throw std::invalid_argument("Inspector::ContentSearchUtilities::lineEndings: unreadable string implementation");
+    const Text view{guestImpl ? impl.data : nullptr, guestImpl ? impl.length : 0, !guestImpl || (impl.hashAndFlags & StringImplFlag8Bit)};
     if (view.length && !view.characters)
         throw std::invalid_argument("Inspector::ContentSearchUtilities::lineEndings: string has no characters");
 

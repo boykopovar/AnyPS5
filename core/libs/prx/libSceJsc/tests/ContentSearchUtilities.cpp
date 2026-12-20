@@ -11,6 +11,12 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#endif
 
 using namespace Jsc::WtfAbi;
 
@@ -167,6 +173,34 @@ void TestFailures() {
     StringImpl missing{2, 3, nullptr, StringImplFlag8Bit};
     BorrowedString missingString{&missing};
     Require(Throws<std::invalid_argument>([&] { _ZN9Inspector22ContentSearchUtilities11lineEndingsERKN3WTF6StringE(&vector, &missingString.value); }));
+    Require(Throws<std::invalid_argument>([&] { _ZN9Inspector22ContentSearchUtilities11lineEndingsERKN3WTF6StringE(&vector, reinterpret_cast<const String*>(std::uintptr_t{0x10})); }));
+    StringImpl* const badImplementation = reinterpret_cast<StringImpl*>(std::uintptr_t{0x10});
+    alignas(String) unsigned char rawString[sizeof(String)]{};
+    std::memcpy(rawString, &badImplementation, sizeof(badImplementation));
+    Require(Throws<std::invalid_argument>([&] { _ZN9Inspector22ContentSearchUtilities11lineEndingsERKN3WTF6StringE(&vector, reinterpret_cast<const String*>(rawString)); }));
+    StringImpl badCharacters{2, 3, reinterpret_cast<const void*>(std::uintptr_t{0x10}), StringImplFlag8Bit};
+    BorrowedString badCharactersString{&badCharacters};
+    Require(Throws<std::invalid_argument>([&] { _ZN9Inspector22ContentSearchUtilities11lineEndingsERKN3WTF6StringE(&vector, &badCharactersString.value); }));
+#ifdef _WIN32
+    auto* page = static_cast<unsigned char*>(VirtualAlloc(nullptr, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    Require(page != nullptr);
+    std::memset(page, 0xa5, 4096);
+    DWORD previous = 0;
+    Require(VirtualProtect(page, 4096, PAGE_READONLY, &previous) != 0);
+#else
+    void* mapped = mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+    Require(mapped != MAP_FAILED);
+    auto* page = static_cast<unsigned char*>(mapped);
+    std::memset(page, 0xa5, 4096);
+    Require(mprotect(page, 4096, PROT_READ) == 0);
+#endif
+    Require(Throws<std::invalid_argument>([&] { _ZN9Inspector22ContentSearchUtilities11lineEndingsERKN3WTF6StringE(reinterpret_cast<SizeVector*>(page), &string.value); }));
+#ifdef _WIN32
+    Require(VirtualFree(page, 0, MEM_RELEASE) != 0);
+#else
+    Require(munmap(page, 4096) == 0);
+#endif
+    Require(vector.buffer == Garbage().buffer && vector.capacity == 77 && vector.size == 99);
 
     const unsigned allocations = allocateCalls;
     failNext = true;
