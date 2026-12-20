@@ -599,12 +599,16 @@ std::uint32_t APS5_VABI sceGnmDrawInitToDefaultContextState400_nid_disambig1(std
 
 std::uint32_t APS5_VABI sceGnmDispatchInitDefaultHardwareState(std::uint32_t* cmd, std::uint32_t size) {
     if (size < HwInitPacketWords) return 0;
-    auto* at = Emit(cmd, OpSetShReg, {0x216, 0xffffffffu}, true);
+    std::array<std::uint32_t, HwInitPacketWords> local{};
+    auto* at = Emit(local.data(), OpSetShReg, {0x216, 0xffffffffu}, true);
     at = Emit(at, OpSetShReg, {0x217, 0xffffffffu}, true);
     at = Emit(at, OpSetShReg, {0x215, 0x170}, true);
     at = Emit(at, OpAcquireMem, {0x28000000u, 0, 0, 0, 0, 10});
-    Nop(at, static_cast<std::uint32_t>(cmd + HwInitPacketWords - at) - 1);
-    return HwInitPacketWords;
+    Nop(at, static_cast<std::uint32_t>(local.data() + local.size() - at) - 1);
+    if (cmd == nullptr) return static_cast<std::uint32_t>(-1);
+    const GuestArena::HostWrite scope(cmd, sizeof(local));
+    if (!scope.Open() || !GuestWritable_nid_no_patch(cmd, sizeof(local))) return static_cast<std::uint32_t>(-1);
+    return GuestCopyOut_nid_no_patch(cmd, local.data(), sizeof(local)) ? HwInitPacketWords : static_cast<std::uint32_t>(-1);
 }
 
 int APS5_VABI sceGnmSetVgtControl_nid_disambig1(std::uint32_t* cmdbuf, std::uint32_t size, std::uint32_t primGroupSizeMinusOne, std::uint32_t partialVsWaveMode, std::uint32_t switchOnlyOnEop) {
