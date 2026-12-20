@@ -271,12 +271,16 @@ helper.ctest_tests = lambda *args: [
     for i in range(1, 6)
 ]
 helper.registered_test_commands = lambda *args: {}
-helper.run(Path("build"), ["fixture"], {"fixture": "fixture", "extra": "extra"})
+if sys.argv[3] == "second":
+    helper.build_targets(Path("build"), [["a", "b"], ["second"]], "selected test targets")
+else:
+    helper.run(Path("build"), ["fixture"], {"fixture": "fixture", "extra": "extra"})
 """
         tools = Path(build_changed_guest_tests.__file__).parent
         phases = (
             ("libs", "build libs (requested_targets=1)"),
             ("fixture", "build selected test targets (requested_targets=1, batches=1)"),
+            ("second", "selected test targets batch 2/2 (requested_targets=1)"),
             ("extra", "build additional test owners (requested_targets=1, batches=1)"),
             ("ctest", "ctest (scheduled_tests=5, selected_indices=3)"),
         )
@@ -296,6 +300,9 @@ helper.run(Path("build"), ["fixture"], {"fixture": "fixture", "extra": "extra"})
                         stdout, stderr = child.communicate(timeout=10)
                     self.assertTrue(ready.exists(), stderr)
                 self.assertEqual(stdout.splitlines()[-1:], [f"[ci-timing] starting {expected}"])
+                if target == "second":
+                    self.assertRegex(stdout.splitlines()[-2],
+                                     r"^\[ci-timing\] selected test targets batch 1/2: \d+\.\d s \(requested_targets=2\)$")
 
 
 class CompilerCacheReport(unittest.TestCase):
@@ -852,7 +859,7 @@ int main(int argc, char **argv) {
                 self.assertEqual(result, int(failing))
                 self.assertTrue(all((build / f"ran-host-{index}").exists() for index in range(2)))
                 self.assertFalse((build / "unrelated").exists())
-        self.assertEqual(builds, [["libs"], ["host_tests"], ["libs"], ["host_tests"]])
+        self.assertEqual(builds, [["host_tests"], ["host_tests"]])
 
     def test_changed_shared_test_library_selects_registered_commands_and_builds_their_inputs(self):
         source = "core/libs/tests/SharedFixture.cpp"
@@ -887,7 +894,7 @@ int main(int argc, char **argv) {
         with mock.patch.object(build_changed_guest_tests.subprocess, "run", side_effect=execute), contextlib.redirect_stdout(output):
             self.assertEqual(self.main(build, [source]), 0)
         self.assertEqual(selections, ["0,0,0,1,2\n"])
-        self.assertEqual(builds, [["libs"], ["companion", "fixture", "runner"]])
+        self.assertEqual(builds, [["companion", "fixture", "runner"]])
         self.assertIn("additional_owner_targets=3", output.getvalue())
         self.assertIn("selected_indices=2", output.getvalue())
 
@@ -899,6 +906,50 @@ int main(int argc, char **argv) {
         self.assertEqual(code, 0)
         self.assertIn(["cmake", "--build", str(build), "--parallel", "3", "--target", "libs"], calls)
         self.assertFalse([cmd for cmd in calls if cmd[0] == "ctest"])
+
+    def test_a_test_only_change_skips_the_full_library_build(self):
+        build = self.fixture([self.target("guest_pad_tests", source="core/libs/tests/Guest.cpp", fragment="libc.prx")])
+        calls = []
+        def execute(cmd, **_):
+            calls.append(cmd)
+            return run_result(self.listing() if "--show-only=json-v1" in cmd else "")
+        with mock.patch.object(build_changed_guest_tests.subprocess, "run", side_effect=execute):
+            code = self.main(build, ["core/libs/tests/Guest.cpp"])
+        self.assertEqual(code, 0)
+        builds = [cmd[cmd.index("--target") + 1:] for cmd in calls if cmd[0] == "cmake" and "--target" in cmd]
+        flattened = [name for batch in builds for name in batch]
+        self.assertNotIn("libs", flattened)
+        self.assertIn("guest_pad_tests", flattened)
+        self.assertTrue([cmd for cmd in calls if cmd[0] == "ctest" and "--show-only=json-v1" not in cmd])
+
+    def test_a_product_source_change_builds_only_its_owning_library(self):
+        product = self.target("libScePad", "SHARED_LIBRARY", "core/libs/prx/libScePad/Export.cpp")
+        guest = self.target("guest_pad_tests", source="core/libs/tests/Guest.cpp", fragment="libc.prx")
+        build = self.fixture([product, guest])
+        calls = []
+        with mock.patch.object(build_changed_guest_tests.subprocess, "run", side_effect=lambda cmd, **_: calls.append(cmd) or run_result()):
+            code = self.main(build, ["core/libs/prx/libScePad/Export.cpp"])
+        self.assertEqual(code, 0)
+        builds = [cmd[cmd.index("--target") + 1:] for cmd in calls if cmd[0] == "cmake" and "--target" in cmd]
+        self.assertEqual(builds, [["libScePad"]])
+        self.assertFalse([cmd for cmd in calls if cmd[0] == "ctest"])
+
+    def test_library_build_plan_scopes_to_changed_product_libraries(self):
+        product = self.target("libScePad", "SHARED_LIBRARY", "core/libs/prx/libScePad/Export.cpp")
+        build = self.fixture([product])
+        source_root, targets = build_changed_guest_tests.host_only.read_reply(build.resolve())
+
+        def plan(changed):
+            return build_changed_guest_tests.library_build_plan(source_root, targets, changed)
+
+        self.assertEqual(plan(None), (True, set()))
+        self.assertEqual(plan(["core/libs/tests/Guest.cpp"]), (False, set()))
+        self.assertEqual(plan(["core/libs/prx/libScePad/Export.cpp"]), (False, {"libScePad"}))
+        self.assertEqual(plan(["core/libs/prx/libScePad/include/Pad.hpp"]), (True, set()))
+        self.assertEqual(plan(["CMakeLists.txt"]), (True, set()))
+        self.assertEqual(plan(["3rdparty/ZArchive"]), (True, set()))
+        self.assertEqual(plan(["core/libs/prx/Other/Source.cpp"]), (True, set()))
+        self.assertEqual(plan(["core/libs/prx/libScePad/tests/Test.cpp"]), (False, set()))
 
     def test_selected_target_with_a_renamed_executable_runs_its_ctest(self):
         guest = self.target("guest_pad_tests", source="core/libs/tests/Guest.cpp", fragment="libc.prx")
@@ -932,7 +983,7 @@ int main(int argc, char **argv) {
             code = self.main(build, ["core/libs/tests/Guest.cpp"])
         self.assertEqual(code, 1)
         reported = output.getvalue()
-        self.assertIn("[ci-timing] build libs:", reported)
+        self.assertIn("[ci-timing] build libraries:", reported)
         self.assertIn("[ci-timing] build selected test targets: ", reported)
         self.assertIn("[ci-timing] ctest discovery: ", reported)
         self.assertIn("[ci-timing] ctest: ", reported)

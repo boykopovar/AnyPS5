@@ -286,11 +286,12 @@ int RunWorkingSet(const std::filesystem::path& root) {
 int RunStress(const std::filesystem::path& root) {
     const std::size_t bytes = std::size_t{8} << 20u;
     const std::size_t pages = bytes / PageBytes;
+    const std::size_t window = std::size_t{512} << 10u;
     std::uint64_t opened = 0;
     std::uint64_t churned = 0;
     std::uint64_t committed = 0;
     for (int round = 0; round < 4; ++round) {
-        auto shared = MappedCacheFile::Create(root / "shared", bytes, std::size_t{64} << 10u, {});
+        auto shared = MappedCacheFile::Create(root / "shared", bytes, window, {});
         Check(shared != nullptr, "the shared mapped file could not be created");
         std::atomic<bool> done{false};
         std::thread churn([&] {
@@ -319,7 +320,7 @@ int RunStress(const std::filesystem::path& root) {
         for (auto& writer : writers) writer.join();
         done = true;
         churn.join();
-        Check(shared->WindowsOpened() >= 1 && shared->WindowsOpened() <= 127, "the shared file was not opened a window at a time");
+        Check(shared->WindowsOpened() >= 1 && shared->WindowsOpened() <= bytes / window - 1, "the shared file was not opened a window at a time");
         opened += shared->WindowsOpened();
         Check(shared->Commit(bytes), "the shared file was not committed");
         std::vector<std::byte> saved;

@@ -51,7 +51,7 @@ int StoreOutput(Value* destination, const Value& value) {
 extern "C" {
 
 int APS5_VABI scePthreadAttrInit(PthreadAttr* attr) {
-    if (!attr) throw std::runtime_error(std::string(__func__) + ": null attr");
+    if (!attr) GuestFault_nid_no_patch(__func__);
     std::unique_ptr<PthreadAttrPrivate> created(new (std::nothrow) PthreadAttrPrivate{});
     if (!created) return SCE_KERNEL_ERROR_ENOMEM;
     created->_stacksize = GetDefaultStackSize_nid_no_patch();
@@ -139,6 +139,7 @@ int APS5_VABI scePthreadAttrGet(Pthread thread, PthreadAttr* attr) {
 int APS5_VABI scePthreadAttrGetaffinity(const PthreadAttr* attr, KernelCpumask* mask) {
     PthreadAttr handle = nullptr;
     if (const int error = LoadAttribute(attr, handle)) return error;
+    if (!mask) GuestFault_nid_no_patch(__func__);
     return StoreOutput<KernelCpumask>(mask, handle->_affinity);
 }
 
