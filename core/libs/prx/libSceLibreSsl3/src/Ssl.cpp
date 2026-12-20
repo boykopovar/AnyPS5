@@ -103,6 +103,12 @@ void WriteField(TObject* object, TField TObject::* field, const std::type_identi
     WriteGuest(&(object->*field), value, function);
 }
 
+bool ParentContext(const LibreSsl3SslCtx* context, const char* function) {
+    const void* method = ReadField(context, &LibreSsl3SslCtx::method, function);
+    return method == TLS_client_method_nid_postfix() || method == SSLv23_server_method_nid_postfix() ||
+           method == DTLSv1_client_method_nid_postfix() || method == DTLSv1_server_method_nid_postfix();
+}
+
 bool ValidGuestAlpnList(const std::uint8_t* list, std::uint32_t length, const char* function) {
     std::array<std::uint8_t, 4096> chunk;
     std::uint32_t next = 0;
@@ -401,6 +407,7 @@ std::size_t APS5_VABI SSL_get_client_random_nid_postfix(const LibreSsl3Ssl* ssl,
 void APS5_VABI SSL_CTX_set_keylog_callback_nid_postfix(LibreSsl3SslCtx* context, LibreSsl3KeylogCallback callback) {
     if (!context)
         throw std::invalid_argument("SSL_CTX_set_keylog_callback requires a context");
+    if (ParentContext(context, __func__)) return;
     WriteField(context, &LibreSsl3SslCtx::keylogCallback, reinterpret_cast<void*>(callback), __func__);
 }
 
