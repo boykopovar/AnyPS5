@@ -44,7 +44,7 @@ namespace {
 using AgcDriver::Graphics::Require;
 
 constexpr std::uint64_t Unit = 65536;
-constexpr std::size_t MappingBytes = std::size_t{1} << 20u;
+constexpr std::size_t MappingBytes = std::size_t{2} << 20u;
 constexpr std::uint32_t ShadowWord = 0x5AD0BEEFu;
 constexpr std::uint8_t HostByte = 0x11;
 constexpr std::uint8_t AroundByte = 0x33;
@@ -231,6 +231,8 @@ int main() {
         std::memset(mapping, AroundByte, MappingBytes);
 
         const auto address = reinterpret_cast<std::uint64_t>(mapping);
+        const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(*device);
+        if (context.hostImportAlignment == 0) return Skip("the device does not import host memory");
         GuestAllocations::Mutation().Add(mapping, MappingBytes, true, true, true);
         GuestAllocations::Mapped ranges;
         for (const auto& range : GuestAllocations::GuestAllocationsAcquire_nid_postfix()) {
@@ -238,10 +240,10 @@ int main() {
         }
         Require(ranges.size() == 1, "host write over a shadowed unit: the allocation is not registered");
         Require(device->ImportGuestMemory(ranges, GuestAllocations::GuestAllocationsGeneration_nid_postfix(), false), "host write over a shadowed unit: the import made without the GPU lock was refused");
+        Require(HostImportCovers(context, address, MappingBytes), "host write over a shadowed unit: the mapping was not imported when it was mapped");
         GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(mapping, MappingBytes);
 
         const auto firstUnit = (address + Unit - 1) & ~(Unit - 1);
-        const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(*device);
         const HostImport* import = nullptr;
         {
             std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());

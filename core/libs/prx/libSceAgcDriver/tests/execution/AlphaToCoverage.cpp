@@ -1582,6 +1582,7 @@ void DccPublishGateTests(AgcDriver::VulkanDevice& device) {
     {
         std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
         Require(AgcDriver::Graphics::ImportMappedRanges(context, mapped, GuestAllocations::GuestAllocationsGeneration_nid_postfix(), true), "the color import failed when retried under the GPU lock");
+        Require(AgcDriver::Graphics::HostImportCovers(context, source.Address(), source.bytes), "the color import retried under the GPU lock left the color range unimported");
         Draw(device, target, false, Float32Export, Program({0.25f, 0.25f, 0.25f, 0.25f}, Float32Export, 1u), false, true);
     }
     std::puts("multisample color publication: no-GPU import waited, deferred and retried under the GPU lock");
