@@ -200,16 +200,24 @@ static void WebVTTCueJSON() {
         bad.cueText.impl = nullptr;
     }
     {
-        NKWebKit::WtfAbi::StringImpl hugeEscaped{2, 120000000, reinterpret_cast<const void*>(std::uintptr_t{0x10}), 0};
-        WebVTTCue bad{};
-        bad.sourceID.impl = &hugeEscaped;
-        Require(ThrowsLengthError([&] { _ZNK7WebCore12ISOWebVTTCue12toJSONStringEv(&bad); }));
-        bad.sourceID.impl = nullptr;
+        std::string largeAscii(20000000, 'A');
+        NKWebKit::WtfAbi::StringImpl large{2, 20000000, largeAscii.data(), 4};
+        WebVTTCue live{};
+        live.sourceID.impl = &large;
+        const String result = _ZNK7WebCore12ISOWebVTTCue12toJSONStringEv(&live);
+        live.sourceID.impl = nullptr;
+        const auto view = NKWebKit::WtfAbi::ViewOf(result.impl);
+        const std::u16string prefix = u"{\"text\":\"\",\"sourceId\":\"";
+        const std::u16string suffix = u"\",\"id\":\"\",\"originalStartTime\":\"\",\"settings\":\"\",\"presentationTime\":null,\"duration\":null}";
+        Require(view.length == prefix.size() + largeAscii.size() + suffix.size());
+        for (std::size_t i = 0; i < prefix.size(); ++i) Require(NKWebKit::WtfAbi::CodeUnitAt(view, i) == prefix[i]);
+        for (std::size_t i = 0; i < suffix.size(); ++i) Require(NKWebKit::WtfAbi::CodeUnitAt(view, view.length - suffix.size() + i) == suffix[i]);
     }
     {
-        NKWebKit::WtfAbi::StringImpl reservedEscaped{2, 20000000, reinterpret_cast<const void*>(std::uintptr_t{0x10}), 0};
+        std::u16string expanded(20000000, u'\u0800');
+        NKWebKit::WtfAbi::StringImpl wide{2, 20000000, expanded.data(), 0};
         WebVTTCue bad{};
-        bad.sourceID.impl = &reservedEscaped;
+        bad.sourceID.impl = &wide;
         Require(ThrowsLengthError([&] { _ZNK7WebCore12ISOWebVTTCue12toJSONStringEv(&bad); }));
         bad.sourceID.impl = nullptr;
     }
