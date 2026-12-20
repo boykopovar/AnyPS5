@@ -228,6 +228,17 @@ int IndexProvenanceAdmission() {
         sadAdd.erase(sadAdd.begin());
         sadAdd.insert(sadAdd.begin(), {0xd55d0005u, 0x04150010u});
         accepted("unclamped SAD-form vertex add", sadAdd, 12u, {28u});
+        auto liveSadZero = baseline;
+        liveSadZero.erase(liveSadZero.begin());
+        liveSadZero.insert(liveSadZero.begin(), {0xbe940380u, 0xd55d0005u, 0x04142810u});
+        accepted("SAD-form vertex add with a modelled live zero register", liveSadZero, 16u, {32u});
+        auto staleSadZero = liveSadZero;
+        staleSadZero.insert(staleSadZero.begin() + 1u, 0x89141481u);
+        rejected("SAD-form vertex add with a zero register invalidated by an unmodelled scalar write", staleSadZero);
+        auto timestampedOffset = baseline;
+        timestampedOffset.erase(timestampedOffset.begin());
+        timestampedOffset.insert(timestampedOffset.begin(), {0xf4900400u, 0xfa000000u});
+        rejected("timestamp write overwrites the instance entry offset before its add", timestampedOffset);
     }
     return failures;
 }

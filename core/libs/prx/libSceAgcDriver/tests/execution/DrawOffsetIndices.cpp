@@ -226,6 +226,18 @@ alignas(256) constexpr std::array<std::uint32_t, 30> SadCode{
     0xbf810000,
 };
 
+alignas(256) constexpr auto StaleSadCode = [] {
+    std::array<std::uint32_t, 33> code{};
+    code[0] = PostAddCode[0];
+    code[1] = PostAddCode[1];
+    code[2] = 0xbe940380;
+    code[3] = 0x89141481;
+    code[4] = 0xd55d0005;
+    code[5] = 0x04142810;
+    std::copy(PostAddCode.begin() + 4, PostAddCode.end(), code.begin() + 6);
+    return code;
+}();
+
 alignas(256) constexpr std::array<std::uint32_t, 30> ExecAllCode{
     0xbefe04c1, 0x7e040280,
     0xd70f7d05, 0x00020a10,
@@ -559,7 +571,7 @@ std::string Analysis(Fixture& fixture) {
         bool instance;
         bool folded = true;
     };
-    const std::array<Case, 12> cases{{
+    const std::array<Case, 13> cases{{
         {"a program that copies v5 and v8 before its fetch adds", VertexCode, true, true},
         {"a program whose fetch adds are the only readers of v5, v8, s16 and s17", PostAddCode, false, false},
         {"a program that reads the instance add's carry", CarryCode, false, true},
@@ -569,6 +581,7 @@ std::string Analysis(Fixture& fixture) {
         {"a program that writes another add's carry to s17 before its fetch adds", CarryWriteCode, false, false, false},
         {"a program whose s16 add writes v0, not v5", OtherVgprCode, false, false, false},
         {"a program whose vertex add is an unclamped v_sad_u32", SadCode, false, false},
+        {"a program whose vertex add is a v_sad_u32 with a zero register invalidated by an unmodelled scalar write", StaleSadCode, false, false, false},
         {"a program that sets every EXEC bit with s_mov_b64 before its fetch adds", ExecAllCode, false, false},
         {"a program that reloads s16 and s17 with s_load_dwordx2 from s[14:15] after its fetch adds and reads them", ReloadCode, false, false},
         {"a program that reads s16 and s17 after a branch that can skip the write of s16", SkippedReloadCode, true, true},
@@ -986,7 +999,7 @@ int main(int argc, char** argv) {
         if (!device) return VulkanTestSkipped;
         Fixture fixture(device);
         std::string failures;
-        const bool originProbe = argc == 2 && argv[1][1] == '\0' && (argv[1][0] == 'A' || argv[1][0] == 'B' || argv[1][0] == 'C');
+        const bool originProbe = argc == 2 && (argv[1][0] == 'A' || argv[1][0] == 'B' || argv[1][0] == 'C') && argv[1][1] == '\0';
         if (argc == 1) failures = Run(fixture);
         else if (originProbe) failures = RunFetchOrigin(fixture, argv[1][0], false);
         else {

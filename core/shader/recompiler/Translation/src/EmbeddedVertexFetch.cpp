@@ -180,6 +180,21 @@ std::uint32_t embeddedFetchDstSize(const RdnaInstruction& inst) {
     }
 }
 
+std::uint32_t scalarWriteDwords(const RdnaInstruction& inst, std::uint32_t waveSize) {
+    switch (inst.family) {
+    case RdnaInstructionFamily::SMEM:
+        return inst.op == RdnaOpcode::SMemtime || inst.op == RdnaOpcode::SMemrealtime ? 2u : decodedDstSize(inst);
+    case RdnaInstructionFamily::VOP1:
+    case RdnaInstructionFamily::VOP2:
+    case RdnaInstructionFamily::VOP3:
+    case RdnaInstructionFamily::VOP3P:
+    case RdnaInstructionFamily::VOPC:
+        return inst.op == RdnaOpcode::VReadlaneB32 || inst.op == RdnaOpcode::VReadfirstlaneB32 || waveSize == 32u ? 1u : 2u;
+    default:
+        return decodedDstSize(inst);
+    }
+}
+
 // How many consecutive SGPRs a scalar operand of the instruction names, over-estimated where the
 // decoder does not say (descriptor bases, 64-bit pairs, carry-ins): a register counted as read that
 // is not only costs the driver's fold decision, never its correctness.
@@ -483,8 +498,8 @@ bool hasInitialEmbeddedIndices(const RdnaProgram& program, const EmbeddedFetchPl
             const auto first = scalarSlot(destination);
             for (std::uint32_t i = 0u; i < width && first + i < initialUserData.size(); i++) initialUserData[first + i] = false;
         };
-        invalidateScalar(inst.destination, std::max(decodedDstSize(inst), inst.is64Bit || (isVectorAlu(inst) && waveSize == 64u) ? 2u : 1u));
-        invalidateScalar(inst.destination2, 2u);
+        invalidateScalar(inst.destination, scalarWriteDwords(inst, waveSize));
+        invalidateScalar(inst.destination2, scalarWriteDwords(inst, waveSize));
         const auto invalidateVector = [&](const RdnaOperand& destination, std::uint32_t width) {
             if (!isVectorOperand(destination)) return;
             for (std::uint32_t i = 0u; i < width && destination.reg + i < origins.size(); i++) origins[destination.reg + i] = EmbeddedIndexOrigin{};
@@ -711,6 +726,13 @@ EmbeddedFetchPlan EmbeddedVertexFetchAnalyzer::Analyze(const RdnaProgram& progra
                     load.attributeId = buffer.attributeId;
                     load.componentCount = decodedDstSize(inst);
                     load.prologLoads = buffer.loadPcs;
+                }
+            } else {
+                if (isScalarOperand(inst.destination)) {
+                    clearScalarRange(sgprs, inst.destination, scalarWriteDwords(inst, waveSize));
+                }
+                if (isScalarOperand(inst.destination2)) {
+                    clearScalarRange(sgprs, inst.destination2, scalarWriteDwords(inst, waveSize));
                 }
             }
             break;
