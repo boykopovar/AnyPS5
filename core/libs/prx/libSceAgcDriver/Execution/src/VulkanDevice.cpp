@@ -922,13 +922,17 @@ bool RunComputeCompileHelper(const std::filesystem::path& helper, const std::fil
     }
     const LONG modeStatus = SetHelperHardErrorMode(process.hProcess);
     const DWORD resumed = modeStatus >= 0 ? ResumeThread(process.hThread) : static_cast<DWORD>(-1);
-    if (resumed == static_cast<DWORD>(-1)) {
-        const DWORD resumeError = modeStatus >= 0 ? GetLastError() : 0u;
-        TerminateProcess(process.hProcess, 1);
-        WaitForSingleObject(process.hProcess, static_cast<DWORD>(std::chrono::duration_cast<std::chrono::milliseconds>(ComputeCompileHelperStopWait).count()));
+    if (resumed != 1u) {
+        const DWORD resumeError = modeStatus >= 0 && resumed == static_cast<DWORD>(-1) ? GetLastError() : 0u;
+        const BOOL terminated = TerminateProcess(process.hProcess, 1);
+        const DWORD terminateError = terminated ? 0u : GetLastError();
+        const bool exited = WaitForSingleObject(process.hProcess, static_cast<DWORD>(std::chrono::duration_cast<std::chrono::milliseconds>(ComputeCompileHelperStopWait).count())) == WAIT_OBJECT_0;
         CloseHandle(process.hThread);
         CloseHandle(process.hProcess);
-        error = std::string(ComputeCompileHelperStartFailure) + (modeStatus < 0 ? "its error mode could not be set (status " + HexCode(static_cast<ULONG>(modeStatus)) + ")" : "ResumeThread failed with error " + std::to_string(resumeError));
+        std::string reason = modeStatus < 0 ? "its error mode could not be set (status " + HexCode(static_cast<ULONG>(modeStatus)) + ")" : resumed == static_cast<DWORD>(-1) ? "ResumeThread failed with error " + std::to_string(resumeError) : "ResumeThread found its thread suspended " + std::to_string(resumed) + " times instead of once";
+        if (!terminated) reason += "; TerminateProcess failed with error " + std::to_string(terminateError);
+        if (!exited) reason += "; it had not exited " + std::to_string(ComputeCompileHelperStopWait.count()) + " s later and was left behind";
+        error = std::string(ComputeCompileHelperStartFailure) + reason;
         return false;
     }
     const auto deadline = std::chrono::steady_clock::now() + timeout;
@@ -3927,7 +3931,7 @@ std::uint64_t VulkanDevice::ComputeHelperRuns() const {
     return state->computeHelperRuns.load(std::memory_order_relaxed);
 }
 
-bool VulkanDevice::RunComputeCompileHelperOnceMore(const std::filesystem::path& helper, const std::filesystem::path& capturePath, const std::filesystem::path& cacheOutPath, std::string& error, unsigned& runs, const std::function<void(std::uint64_t)>& observe, const std::function<ComputeHelperMemory::Admission()>& awaitRoom, std::string_view label, const std::function<void(const std::string&)>& log, const std::function<bool()>& cancelled, const std::function<bool()>& unstartable) {
+bool VulkanDevice::RunComputeCompileHelperOnceMore(const std::filesystem::path& helper, const std::filesystem::path& capturePath, const std::filesystem::path& cacheOutPath, std::string& error, unsigned& runs, const std::function<void(std::uint64_t)>& observe, const std::function<ComputeHelperMemory::Admission()>& awaitRoom, std::string_view label, const std::function<void(const std::string&)>& log, const std::function<bool()>& cancelled, std::atomic<bool>* unstartable) {
     const auto say = [&](const std::string& line) {
         if (log) log(line);
         else std::fprintf(stderr, "%s\n", line.c_str());
@@ -3940,7 +3944,7 @@ bool VulkanDevice::RunComputeCompileHelperOnceMore(const std::filesystem::path& 
         const auto waitStarted = std::chrono::steady_clock::now();
         const auto admission = awaitRoom ? awaitRoom() : ComputeHelperMemory::Admission{};
         const auto waited = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - waitStarted).count();
-        if (unstartable && unstartable()) {
+        if (unstartable != nullptr && unstartable->load(std::memory_order_relaxed)) {
             --runs;
             error = std::string(ComputeCompileHelperStartFailure) + "another build found that it cannot start" + (first.empty() ? std::string() : "; the first run: " + first);
             return false;
@@ -3958,6 +3962,7 @@ bool VulkanDevice::RunComputeCompileHelperOnceMore(const std::filesystem::path& 
         const bool silent = error.starts_with("helper exited with code ") && error.find("compute pipeline replay:") == std::string::npos;
         if (runs >= 2 || !silent || (cancelled && cancelled())) {
             if (!first.empty()) error = (error.starts_with(ComputeCompileHelperStartFailure) ? error : "the helper failed twice: " + error) + "; the first run: " + first;
+            if (unstartable != nullptr && error.starts_with(ComputeCompileHelperStartFailure) && !unstartable->exchange(true, std::memory_order_relaxed)) say("[compute-helper] " + helper.string() + ": " + error + "; compute pipelines compile in process from now on");
             return false;
         }
         first = error;
@@ -8260,7 +8265,7 @@ std::shared_ptr<ComputePipelineObjects> VulkanDevice::createComputePipeline(cons
                             unsigned runs = 0;
                             char label[96];
                             std::snprintf(label, sizeof(label), "0x%llx (%zu SPIR-V words)", static_cast<unsigned long long>(programAddress), spirvWords);
-                            ran = RunComputeCompileHelperOnceMore(state->computeCompileHelper, capturePath, cacheOutPath, helperError, runs, [&](std::uint64_t used) { memoryScope.NoteUsed(used); }, awaitRoom, label, {}, cancelled, [this] { return state->computeHelperUnstartable.load(std::memory_order_relaxed); });
+                            ran = RunComputeCompileHelperOnceMore(state->computeCompileHelper, capturePath, cacheOutPath, helperError, runs, [&](std::uint64_t used) { memoryScope.NoteUsed(used); }, awaitRoom, label, {}, cancelled, &state->computeHelperUnstartable);
                             state->computeHelperRuns.fetch_add(runs, std::memory_order_relaxed);
                         }
                         if (!ran && cancelled()) throw ComputeHelperCancelled();
@@ -8306,9 +8311,7 @@ std::shared_ptr<ComputePipelineObjects> VulkanDevice::createComputePipeline(cons
                                     }
                                 }
                             }
-                        } else if (helperError.starts_with(ComputeCompileHelperStartFailure)) {
-                            if (!state->computeHelperUnstartable.exchange(true, std::memory_order_relaxed)) std::fprintf(stderr, "[compute-helper] %s: %s; compute pipelines compile in process from now on\n", state->computeCompileHelper.string().c_str(), helperError.c_str());
-                        } else {
+                        } else if (!helperError.starts_with(ComputeCompileHelperStartFailure)) {
                             std::fprintf(stderr, "[compute-helper] 0x%llx (%zu SPIR-V words): %s; falling back to in-process compile\n", static_cast<unsigned long long>(programAddress), shader.spirv.size(), helperError.c_str());
                         }
                     }

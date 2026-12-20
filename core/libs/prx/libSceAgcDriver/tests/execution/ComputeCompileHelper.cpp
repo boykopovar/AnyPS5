@@ -292,7 +292,7 @@ int CheckUnstartableHelper(const char* self) {
 #endif
     const auto marked = directory / "marked.aps5cp";
     std::ofstream(marked, std::ios::binary) << "silent\n";
-    bool markedUnstartable = false;
+    std::atomic<bool> markedUnstartable{false};
     std::string skipped;
     unsigned skippedRuns = 0;
 #ifdef _WIN32
@@ -301,9 +301,9 @@ int CheckUnstartableHelper(const char* self) {
     const auto markedHelper = std::filesystem::absolute(self);
 #endif
     const bool ranMarked = AgcDriver::VulkanDevice::RunComputeCompileHelperOnceMore(markedHelper, marked, directory / "marked.vkcache", skipped, skippedRuns, {}, [&] {
-        markedUnstartable = true;
+        markedUnstartable.store(true);
         return AgcDriver::ComputeHelperMemory::Admission{};
-    }, "0x1234 (5 SPIR-V words)", [](const std::string&) {}, {}, [&] { return markedUnstartable; });
+    }, "0x1234 (5 SPIR-V words)", [](const std::string&) {}, {}, &markedUnstartable);
     const bool markedRan = std::filesystem::exists(WithSuffix(marked, ".ran"));
     std::filesystem::remove_all(directory, ignored);
     Require(!ranMarked && skippedRuns == 0u && !markedRan && skipped.starts_with("helper could not start: "), "a build that waited for its slot while another build found the helper unable to start still started it (" + std::to_string(skippedRuns) + " runs, ran " + std::to_string(markedRan) + "): " + skipped);
@@ -311,6 +311,48 @@ int CheckUnstartableHelper(const char* self) {
     Require(took < 15s, "a helper that could not start took " + std::to_string(std::chrono::duration_cast<std::chrono::seconds>(took).count()) + " s to report it, as if it waited on a dialog");
     Require(!ranAgain && runs == 1u && again.starts_with("helper could not start: "), "a helper that could not start was run " + std::to_string(runs) + " times: " + again);
     std::cout << "compute compile helper that cannot start: " << error << '\n';
+    return 0;
+}
+
+int CheckUnstartableHelperConcurrentBuilds() {
+    using Need = AgcDriver::ComputeHelperSlots::Need;
+    const auto directory = std::filesystem::temp_directory_path() / ("aps5-compute-helper-unstartable-concurrent-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    std::filesystem::create_directories(directory);
+    const auto helper = directory / "missing-helper";
+    AgcDriver::ComputeHelperSlots slots;
+    std::atomic<bool> unstartable{false};
+    std::atomic<bool> firstHolds{false};
+    std::array<unsigned, 2> runs{};
+    std::array<std::string, 2> errors;
+    std::array<std::vector<std::string>, 2> lines;
+    const auto build = [&](std::size_t index) {
+        const auto capture = directory / ("capture-" + std::to_string(index) + ".aps5cp");
+        std::ofstream(capture, std::ios::binary) << "silent\n";
+        std::optional<AgcDriver::ComputeHelperSlots::Slot> slot;
+        AgcDriver::VulkanDevice::RunComputeCompileHelperOnceMore(helper, capture, directory / ("capture-" + std::to_string(index) + ".vkcache"), errors[index], runs[index], {}, [&] {
+            slot.reset();
+            auto taken = slots.Take(Need::AtUse, [] { return 1u; });
+            slot.emplace(std::move(taken.slot));
+            if (index == 0u) {
+                firstHolds.store(true);
+                while (slots.Waiting(Need::AtUse) != 1u) std::this_thread::sleep_for(1ms);
+            }
+            return taken.memory;
+        }, "0x1234 (5 SPIR-V words)", [&](const std::string& line) { lines[index].push_back(line); }, {}, &unstartable);
+    };
+    std::thread first(build, 0u);
+    while (!firstHolds.load()) std::this_thread::sleep_for(1ms);
+    std::thread second(build, 1u);
+    first.join();
+    second.join();
+    std::error_code ignored;
+    std::filesystem::remove_all(directory, ignored);
+    const auto reported = [&](std::size_t index) { return std::ranges::count_if(lines[index], [](const std::string& line) { return line.find("compute pipelines compile in process from now on") != std::string::npos; }); };
+    std::cout << "helper runs for two builds that shared one slot: " << runs[0] << " + " << runs[1] << '\n';
+    Require(unstartable.load() && runs[0] == 1u && runs[1] == 0u, "a build that waited for the only helper slot started a helper another build had found unable to start (" + std::to_string(runs[0]) + " + " + std::to_string(runs[1]) + " runs): " + errors[1]);
+    Require(errors[0].starts_with("helper could not start: ") && errors[1].starts_with("helper could not start: another build found that it cannot start"), "the two builds did not report the helper as unable to start: " + errors[0] + " / " + errors[1]);
+    Require(reported(0) == 1 && reported(1) == 0, "a helper that could not start was not reported exactly once");
+    std::cout << "a build queued for the only helper slot did not start a helper another build found unable to start\n";
     return 0;
 }
 
@@ -1117,6 +1159,7 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::strcmp(argv[1], "--reaper") == 0) return CheckStoppedHelperReapedWithoutThread(argv[0]);
         if (argc == 2 && std::strcmp(argv[1], "--unstartable") == 0) return CheckUnstartableHelper(argv[0]);
         if (argc == 2 && std::strcmp(argv[1], "--unstartable-device") == 0) return CheckUnstartableHelperFallsBack();
+        if (argc == 2 && std::strcmp(argv[1], "--unstartable-concurrent") == 0) return CheckUnstartableHelperConcurrentBuilds();
         if (argc == 2 && std::strcmp(argv[1], "--discovery") == 0) return CheckHelperDiscovery();
         const char* statisticsEnv = std::getenv("APS5_PIPELINE_STATS");
         const bool statistics = statisticsEnv != nullptr && std::string_view(statisticsEnv) == "1";
