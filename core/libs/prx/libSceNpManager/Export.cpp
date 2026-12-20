@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <string>
 #include "SceTypes.hpp"
+#include "prx/libc/include/ApplicationHeap.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libSceUserService/UserService.hpp"
 #include <algorithm>
@@ -31,6 +32,7 @@ static constexpr int SCE_NP_ERROR_REQUEST_MAX = static_cast<int>(0x80550013);
 static constexpr int SCE_NP_ERROR_REQUEST_NOT_FOUND = static_cast<int>(0x80550014);
 static constexpr int SCE_NP_ERROR_INVALID_ID = static_cast<int>(0x80550015);
 static constexpr int SCE_NP_ERROR_CALLBACK_MAX = static_cast<int>(0x8055001D);
+static constexpr int SCE_NP_ERROR_INVALID_NP_TITLE_ID = static_cast<int>(0x8055001E);
 static constexpr int NP_ID_MAPPER_REFUSED_ARGUMENT = static_cast<int>(0x80553083);
 static constexpr int NP_ID_MAPPER_REFUSED_REQUEST_ID = static_cast<int>(0x80553085);
 static constexpr int NP_MANAGER_INT_REQUEST_DUPLICATE = static_cast<int>(0x80559D03);
@@ -49,6 +51,13 @@ static constexpr std::uint64_t NP_ASYNC_REQUEST_PARAMETER_SIZE = 0x18;
 static bool CopyGuestOut(void* dst, const void* src, std::size_t size) {
     const auto preserved = errno;
     const bool ok = GuestCopyOut_nid_no_patch(dst, src, size);
+    errno = preserved;
+    return ok;
+}
+
+static bool CopyGuestIn(void* dst, const void* src, std::size_t size) {
+    const auto preserved = errno;
+    const bool ok = GuestCopyIn_nid_no_patch(dst, src, size);
     errno = preserved;
     return ok;
 }
@@ -198,6 +207,73 @@ int SignedOutRequest(int reqId) {
     if (reqId == 0) return SCE_NP_ERROR_INVALID_ARGUMENT;
     std::lock_guard lock(requestMutex);
     return FindLiveRequestSlot(reqId) >= 0 ? SCE_NP_ERROR_SIGNED_OUT : SCE_NP_ERROR_REQUEST_NOT_FOUND;
+}
+
+int SignedOutLookedUpRequest(int reqId) {
+    if (reqId < 0) return SCE_NP_ERROR_INVALID_ARGUMENT;
+    return SignedOutRequest(reqId);
+}
+
+constexpr std::uint64_t NP_PREMIUM_PARAMETER_SIZE = 0x38;
+constexpr std::uint64_t NP_PREMIUM_FEATURE_REALTIME_MULTIPLAY = 1;
+constexpr std::uint64_t NP_REALTIME_MULTIPLAY_PROPERTIES_MAX = 3;
+
+struct NpPremiumParameterFields {
+    std::uint64_t size;
+    std::int32_t userId;
+    std::uint8_t padding[4];
+    std::uint64_t features;
+    std::uint8_t rest[0x20];
+};
+static_assert(sizeof(NpPremiumParameterFields) == NP_PREMIUM_PARAMETER_SIZE);
+
+bool AllZero(const std::uint8_t* bytes, std::size_t size) {
+    return std::all_of(bytes, bytes + size, [](std::uint8_t byte) { return byte == 0; });
+}
+
+int ReadPremiumParameter(const void* param, NpPremiumParameterFields& fields) {
+    if (!CopyGuestIn(&fields.size, param, sizeof(fields.size))) return SCE_NP_ERROR_INVALID_ARGUMENT;
+    if (fields.size != NP_PREMIUM_PARAMETER_SIZE) return SCE_NP_ERROR_INVALID_SIZE;
+    if (!CopyGuestIn(&fields, param, sizeof(fields))) return SCE_NP_ERROR_INVALID_ARGUMENT;
+    if (fields.size != NP_PREMIUM_PARAMETER_SIZE) return SCE_NP_ERROR_INVALID_SIZE;
+    if (fields.userId == USER_SERVICE_USER_ID_INVALID || fields.features != NP_PREMIUM_FEATURE_REALTIME_MULTIPLAY) {
+        return SCE_NP_ERROR_INVALID_ARGUMENT;
+    }
+    return 0;
+}
+
+std::mutex premiumEventMutex;
+void* premiumEventCallback = nullptr;
+
+int RegisterPremiumEventCallback(void* callback) {
+    if (!callback) return SCE_NP_ERROR_INVALID_ARGUMENT;
+    std::lock_guard lock(premiumEventMutex);
+    if (premiumEventCallback) return SCE_NP_ERROR_CALLBACK_ALREADY_REGISTERED;
+    premiumEventCallback = callback;
+    return 0;
+}
+
+int UnregisterPremiumEventCallback() {
+    std::lock_guard lock(premiumEventMutex);
+    if (!premiumEventCallback) return SCE_NP_ERROR_CALLBACK_NOT_REGISTERED;
+    premiumEventCallback = nullptr;
+    return 0;
+}
+
+bool ReadsAsNpTitleId(const NpTitleId* titleId, bool& wellFormed) {
+    constexpr std::size_t NpTitleIdLength = 12;
+    constexpr std::size_t NpTitleIdSeparator = 9;
+    char text[NpTitleIdLength + 1]{};
+    const auto address = reinterpret_cast<std::uintptr_t>(titleId);
+    if (address > UINTPTR_MAX - (sizeof(text) - 1)) return false;
+    for (std::size_t index = 0; index < sizeof(text); ++index) {
+        if (!CopyGuestIn(&text[index], reinterpret_cast<const void*>(address + index), sizeof(char))) return false;
+        if (text[index] != 0) continue;
+        wellFormed = index == NpTitleIdLength && text[NpTitleIdSeparator] == '_';
+        return true;
+    }
+    wellFormed = false;
+    return true;
 }
 
 constexpr int NP_STATE_CALLBACK_MAX = 8;
@@ -1035,16 +1111,16 @@ int APS5_VABI sceNpCheckNpAvailability(std::int32_t requestId, const NpOnlineId*
 }
 
 int APS5_VABI sceNpCheckNpReachability(int req_id, int user_id) {
- (void)req_id;
- (void)user_id;
- return SCE_NP_ERROR_SIGNED_OUT;
+    if (req_id == 0 || user_id == USER_SERVICE_USER_ID_INVALID) return SCE_NP_ERROR_INVALID_ARGUMENT;
+    return SignedOutLookedUpRequest(req_id);
 }
 
 int APS5_VABI sceNpCheckPremium(int req_id, const NpCheckPremiumParameter* param, NpCheckPremiumResult* result) {
-    (void)req_id;
-    (void)param;
-    (void)result;
-    return SCE_NP_ERROR_SIGNED_OUT;
+    if (req_id == 0 || !param || !result) return SCE_NP_ERROR_INVALID_ARGUMENT;
+    NpPremiumParameterFields fields{};
+    if (const int refused = ReadPremiumParameter(param, fields)) return refused;
+    if (!AllZero(fields.rest, sizeof(fields.rest))) return SCE_NP_ERROR_INVALID_ARGUMENT;
+    return SignedOutLookedUpRequest(req_id);
 }
 
 int APS5_VABI sceNpCreateAsyncRequest(const NpCreateAsyncRequestParameter* param) {
@@ -1263,14 +1339,12 @@ int APS5_VABI sceNpUnregisterNpReachabilityStateCallback(void) {
 
 int APS5_VABI sceNpRegisterPlusEventCallback(void* callback, void* userdata) {
     (void)userdata;
-    if (!callback) return SCE_NP_ERROR_INVALID_ARGUMENT;
-    return 0;
+    return RegisterPremiumEventCallback(callback);
 }
 
 int APS5_VABI sceNpRegisterPremiumEventCallback(void* callback, void* userdata) {
     (void)userdata;
-    if (!callback) return SCE_NP_ERROR_INVALID_ARGUMENT;
-    return 0;
+    return RegisterPremiumEventCallback(callback);
 }
 
 int APS5_VABI sceNpRegisterStateCallback(NpStateCallback callback, void* userdata) {
@@ -1298,9 +1372,12 @@ int APS5_VABI sceNpSetContentRestriction(const NpContentRestriction* restriction
 }
 
 int APS5_VABI sceNpSetNpTitleId(const NpTitleId* title_id, const NpTitleSecret* title_secret) {
-    (void)title_id;
-    (void)title_secret;
-    return 0;
+    constexpr std::uint32_t NpTitleIdCheckedSdkVersion = 0x04500000u;
+    if (!title_id || !title_secret) return SCE_NP_ERROR_INVALID_ARGUMENT;
+    if (ApplicationCompiledSdkVersion() < NpTitleIdCheckedSdkVersion) return 0;
+    bool wellFormed = false;
+    if (!ReadsAsNpTitleId(title_id, wellFormed)) return SCE_NP_ERROR_INVALID_ARGUMENT;
+    return wellFormed ? 0 : SCE_NP_ERROR_INVALID_NP_TITLE_ID;
 }
 
 int APS5_VABI sceNpSetTimeout(int reqId, int32_t resolveRetry, uint32_t resolveTimeout, uint32_t connTimeout,
@@ -1341,14 +1418,19 @@ int APS5_VABI sceNpUnregisterStateCallbackForToolkit(void) {
 }
 
 int APS5_VABI sceNpGetAccountLanguage2(int req_id, int user_id, void* language) {
-    (void)req_id;
-    (void)user_id;
-    (void)language;
-    return SCE_NP_ERROR_SIGNED_OUT;
+    if (req_id == 0 || user_id == USER_SERVICE_USER_ID_INVALID || !language) return SCE_NP_ERROR_INVALID_ARGUMENT;
+    return SignedOutLookedUpRequest(req_id);
 }
 
 int APS5_VABI sceNpNotifyPremiumFeature(const void* param) {
-    (void)param;
+    if (!param) return SCE_NP_ERROR_INVALID_ARGUMENT;
+    NpPremiumParameterFields fields{};
+    if (const int refused = ReadPremiumParameter(param, fields)) return refused;
+    std::uint64_t properties = 0;
+    std::memcpy(&properties, fields.rest, sizeof(properties));
+    if (properties > NP_REALTIME_MULTIPLAY_PROPERTIES_MAX || !AllZero(fields.rest + sizeof(properties), sizeof(fields.rest) - sizeof(properties))) {
+        return SCE_NP_ERROR_INVALID_ARGUMENT;
+    }
     return 0;
 }
 
@@ -1376,11 +1458,11 @@ int APS5_VABI sceNpUnregisterStateCallbackA(int callbackId) {
 }
 
 int APS5_VABI sceNpUnregisterPremiumEventCallback(void) {
-    return 0;
+    return UnregisterPremiumEventCallback();
 }
 
 int APS5_VABI sceNpUnregisterPlusEventCallback(void) {
-    return 0;
+    return UnregisterPremiumEventCallback();
 }
 
 int APS5_VABI sceNpGetUserIdByAccountId(uint64_t account_id, int* user_id) {
