@@ -323,6 +323,9 @@ void APS5_VABI OCSP_CERTID_free_nid_postfix(OCSP_CERTID* id);
 OCSP_CERTID* APS5_VABI OCSP_cert_to_id_nid_postfix(const EvpMd* digest, const LibreSsl3Certificate* subject, const LibreSsl3Certificate* issuer);
 int APS5_VABI OCSP_resp_find_status_nid_postfix(LibreSslOcspBasicResponse* bs, OCSP_CERTID* id, int* status, int* reason, Asn1String** revtime, Asn1String** thisupd, Asn1String** nextupd);
 const char* APS5_VABI OpenSSL_version_nid_postfix(int type);
+int APS5_VABI CRYPTO_num_locks_nid_disambig1_nid_postfix(void);
+int APS5_VABI CRYPTO_THREADID_set_callback_nid_disambig1_nid_postfix(void* callback);
+void APS5_VABI CRYPTO_THREADID_set_numeric_nid_disambig1_nid_postfix(void* id, std::uint64_t value);
 LibreSsl3Rsa* APS5_VABI PEM_read_RSAPrivateKey_nid_disambig1_nid_postfix(
     FileStream* stream, LibreSsl3Rsa** rsa, LibreSslPemPasswordCallback passwordCallback, void* userData);
 void APS5_VABI PKCS7_free_nid_postfix(LibreSsl3Pkcs7* pkcs7);
