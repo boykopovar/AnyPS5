@@ -34,6 +34,19 @@ static bool ThrowsInvalidArgument(TFunction function) {
     }
     return false;
 }
+template<typename TFunction>
+static bool Faults(const char* function, TFunction call) {
+    constexpr const char* suffix = " called with an input the console module faults on";
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        const char* message = error.what();
+        const std::size_t functionLength = std::strlen(function);
+        return std::strncmp(message, function, functionLength) == 0
+            && std::strncmp(message + functionLength, suffix, std::strlen(suffix)) == 0;
+    }
+    return false;
+}
 static ModuleInfoEx Query(const void* address, int expected) {
     ModuleInfoEx info{};
     info.st_size = sizeof(ModuleInfoEx);
@@ -133,8 +146,8 @@ int main(int argc, char** argv) {
     Require(sceKernelGetLibkernelTextLocation_nid_postfix(&textAddress, &textSize) == 0);
     Require(reinterpret_cast<std::uintptr_t>(textAddress) == program.segments[0].address);
     Require(textSize == program.segments[0].size);
-    Require(ThrowsInvalidArgument([&] { sceKernelGetLibkernelTextLocation_nid_postfix(nullptr, &textSize); }));
-    Require(ThrowsInvalidArgument([&] { sceKernelGetLibkernelTextLocation_nid_postfix(&textAddress, nullptr); }));
+    Require(Faults("sceKernelGetLibkernelTextLocation_nid_postfix", [&] { sceKernelGetLibkernelTextLocation_nid_postfix(nullptr, &textSize); }));
+    Require(Faults("sceKernelGetLibkernelTextLocation_nid_postfix", [&] { sceKernelGetLibkernelTextLocation_nid_postfix(&textAddress, nullptr); }));
     errno = 71;
     Require(ThrowsInvalidArgument([&] { sceKernelGetLibkernelTextLocation_nid_postfix(reinterpret_cast<void**>(0x10), &textSize); }));
     Require(errno == 71);

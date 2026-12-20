@@ -52,7 +52,7 @@ extern "C" {
 int APS5_VABI sceKernelCreateSema(KernelSema* sem, const char* name, uint32_t attr, int init, int max, void* opt) {
  (void)opt;
  if (sem == nullptr) {
-  APS5_INVALID_ARG_EX;
+  GuestFault_nid_no_patch(__func__);
  }
  if ((attr & ~0x103u) != 0 || (attr & 3u) == 3u || name == nullptr || init < 0 || max <= 0 || init > max) {
   return SCE_KERNEL_ERROR_EINVAL;

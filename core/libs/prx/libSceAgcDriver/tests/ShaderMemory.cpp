@@ -13806,6 +13806,40 @@ void verifyGuardedNullPointers() {
     require(chainCalls == 0u && chainStores == 0u && chainLatches == mappedChain->plan->guardedSrtSlots.size(), "guarded pointer: a continuing chain must latch once per guard without overwriting the guard word or calling record_bda_fault");
     require(samePipeline(*chainResult, *mappedChainResult) && samePipeline(*nullChainResult, *mappedChainResult), "guarded pointer: a chain's poison changed the variant, the specialization or the module");
 
+    const std::vector<std::uint32_t> dominatedCode{0xf4080100u, 0xfa000000u, 0xf4000200u, 0xfa000010u, 0xf4040280u, 0xfa000018u, 0xbe8c03ffu, 0x11111111u,
+        0xbf8cc07fu, 0xbf068008u, 0xbf85000au, 0xf4000305u, 0xfa000000u, 0xbf8cc07fu, 0xbf8a0000u, 0xbf068108u, 0xbf850004u, 0xf4000345u, 0xfa000000u, 0xbf8cc07fu,
+        0x800c0d0cu, 0x7e02020cu, 0x34040082u, 0xe0701000u, 0x80010102u, 0xbf810000u};
+    const std::vector<std::uint32_t> siblingCode{0xf4080100u, 0xfa000000u, 0xf4000200u, 0xfa000010u, 0xf4040280u, 0xfa000018u, 0xbe8c03ffu, 0x11111111u,
+        0xbf8cc07fu, 0xbf068108u, 0xbf840004u, 0xf4000305u, 0xfa000000u, 0xbf8cc07fu, 0xbf820005u, 0xbf068208u, 0xbf840003u, 0xf4000305u, 0xfa000000u, 0xbf8cc07fu,
+        0x7e02020cu, 0x34040082u, 0xe0701000u, 0x80010102u, 0xbf8a0000u, 0xbf810000u};
+    point(payloadAddress);
+    root[4] = 2u;
+    NestedRequest dominated(dominatedCode, root.data());
+    AgcDriver::ShaderMemory dominatedMemory({});
+    const auto dominatedCapture = dominatedMemory.Capture(dominated.request);
+    require(dominatedCapture->snapshot.srtPoison.empty() && dominatedCapture->plan->guardedSrtSlots.size() == 1u && GuardRecords(*dominatedCapture), "guarded pointer: dominated duplicate guarded SRT setup failed");
+    const auto dominatedRegions = dominatedMemory.Regions();
+    dominated.request.context.memory = dominatedRegions;
+    const auto dominatedResult = Recompile(dominated.request, *dominatedCapture);
+    const auto [domCalls, domStores, domLatches] = guardSites(*dominatedResult);
+    require(domCalls == 0u && domStores == 0u && domLatches == 1u, "guarded pointer: dominated duplicate guarded SRT read emitted more than one check");
+#if ANYPS5_ENABLE_SPIRV_TOOLS
+    static_cast<void>(ValidateAndOptimizeSpirv(dominatedResult->spirv, dominated.request.target.vulkanVersion, dominated.request.target.spirvVersion));
+#endif
+    NestedRequest sibling(siblingCode, root.data());
+    AgcDriver::ShaderMemory siblingMemory({});
+    const auto siblingCapture = siblingMemory.Capture(sibling.request);
+    require(siblingCapture->snapshot.srtPoison.empty() && siblingCapture->plan->guardedSrtSlots.size() == 1u && GuardRecords(*siblingCapture), "guarded pointer: sibling guarded SRT setup failed");
+    const auto siblingRegions = siblingMemory.Regions();
+    sibling.request.context.memory = siblingRegions;
+    const auto siblingResult = Recompile(sibling.request, *siblingCapture);
+    const auto [sibCalls, sibStores, sibLatches] = guardSites(*siblingResult);
+    require(sibCalls == 0u && sibStores == 0u && sibLatches == 2u, "guarded pointer: non-dominated sibling guarded SRT branches must each emit their own check");
+#if ANYPS5_ENABLE_SPIRV_TOOLS
+    static_cast<void>(ValidateAndOptimizeSpirv(siblingResult->spirv, sibling.request.target.vulkanVersion, sibling.request.target.spirvVersion));
+#endif
+    root[4] = 1u;
+
     const auto poisonedWords = [](const ResourceCapture& capture, std::uint32_t pc, std::uint64_t base) {
         std::vector<std::uint64_t> addresses;
         for (const auto& entry : capture.snapshot.srtPoison) {
@@ -15541,6 +15575,34 @@ void verifyDynamicStorageMipChain() {
     require(ResourceMaterializer::TryRuntimeImageMode(image, allLevels, modes).mode.has_value(), "a dynamic-mip storage image with sixteen levels was rejected");
 }
 
+void verifyDynamicStorageMipsBesidePlainStore() {
+    using namespace ShaderRecompiler;
+    ImageResource plain{};
+    plain.resourceClass = ImageResourceClass::Storage;
+    plain.numericClass = IrTextureNumericClass::Float;
+    plain.dimension = RdnaImageDimension::Dim2D;
+    plain.written = true;
+    plain.fmaskCompatible = false;
+    auto dynamic = plain;
+    dynamic.mipMode = ImageMipMode::DynamicStorage;
+    DescriptorValue levels{{0x12366e00u, 0xc2400000u, 0x007fc07fu, 0xd1b903acu, 0x17u, 0x00700090u, 0u, 0u}, 8u};
+    levels.dwords[3] = (levels.dwords[3] & ~0xff000u) | (1u << 12u) | (4u << 16u);
+    ShaderInfo info;
+    info.images = {plain, dynamic};
+    info.runtimeImageModes = {ResourceMaterializer::RuntimeImageModes(plain), ResourceMaterializer::RuntimeImageModes(dynamic)};
+    ResourceSnapshot snapshot;
+    snapshot.images = {levels, levels};
+    const auto kind = DescriptorBindingForImage(info.runtimeImageModes[0][ResourceMaterializer::RuntimeImageMode(plain, levels, info.runtimeImageModes[0])]);
+    IrBindingLayout layout;
+    IrDescriptorBinding images{kind, {0u}};
+    for (std::uint32_t slot = 0; slot < RuntimeAbi::StorageMipSlots; ++slot) images.resources.push_back(1u);
+    layout.descriptors = {images};
+    const auto plan = DescriptorBindingBuilder{}.Prepare(layout, info, IrShaderStage::Compute, snapshot);
+    const auto found = std::ranges::find_if(plan.bindings, [](const auto& entry) { return entry.descriptor.role == DescriptorRole::GuestImages; });
+    require(found != plan.bindings.end(), "dynamic mips beside a plain store: no storage image binding was prepared");
+    require(found->descriptor.imageMips == std::vector<std::uint32_t>{0u, 0u, 1u, 2u, 3u}, "dynamic mips beside a plain store: an element is not bound at its own mip level");
+}
+
 void verifyArrayVolumeStoreMode() {
     using namespace ShaderRecompiler;
     const DescriptorValue descriptor{{0x11800100u, 0xc3800000u, 0x0003c003u, 0xd0900facu, 0u, 0x00700000u, 0u, 0u}, 8u};
@@ -16427,6 +16489,7 @@ int main(int argc, char** argv) {
         verifyVolumeBiasTableRejection();
         verifySamplerTableDeduplication();
         verifyDynamicStorageMipChain();
+        verifyDynamicStorageMipsBesidePlainStore();
         verifyGcnRuntimeImageDimensions();
         verifyGcnSampleThroughVolume();
         verifyGcnSampleAddresses();

@@ -38,6 +38,7 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -61,6 +62,16 @@ static void Check(bool condition, int line) {
     }
 }
 #define Require(...) Check((__VA_ARGS__), __LINE__)
+
+template<typename TCall>
+static bool Faults(TCall call) {
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        return std::string_view(error.what()).find("faults on") != std::string_view::npos;
+    }
+    return false;
+}
 
 static bool FailResolverLookup(const char* hostname, int family, std::vector<std::array<std::uint8_t, 16>>&) {
     Require(hostname != nullptr && (std::strcmp(hostname, "guest-sce-net.invalid.") == 0 ||
@@ -2101,7 +2112,7 @@ static void CheckInetPtonSourceFaults() {
     std::array<std::uint8_t, 16> address{};
     const auto* unreadable = static_cast<const char*>(boundary);
     Require(Failed(sceNetInetPton(99, unreadable, address.data()), 47));
-    Require(Failed(sceNetInetPton(28, unreadable, nullptr), 22));
+    Require(Failed(sceNetInetPton(28, unreadable, nullptr), 14));
     Require(Failed(sceNetInetPton(2, unreadable, nullptr), 14));
     Require(Failed(sceNetInetPton(2, nullptr, address.data()), 22));
     std::memcpy(boundary - 4, "::1 ", 4);
@@ -2142,7 +2153,10 @@ static void CheckInetPtonWhitespace() {
     *sceNetErrnoLoc() = 123;
     Require(sceNetInetPton(2, "1.2.3.4", nullptr) == 1 && *sceNetErrnoLoc() == 123);
     Require(sceNetInetPton(2, "abc", nullptr) == 0 && *sceNetErrnoLoc() == 123);
-    Require(sceNetInetPton(28, "::1", nullptr) < 0 && *sceNetErrnoLoc() == 22);
+    Require(sceNetInetPton(28, "::1 x", nullptr) == 0 && *sceNetErrnoLoc() == 123);
+    Require(Faults([] { sceNetInetPton(28, "::1", nullptr); }));
+    Require(Faults([] { sceNetInetPton(28, "::ffff:1.2.3.4 x", nullptr); }));
+    Require(Faults([] { sceNetInetPtonEx(28, "::1", nullptr, 0); }));
     *sceNetErrnoLoc() = 123;
     Require(sceNetInetPton(28, nullptr, full.data()) < 0 && *sceNetErrnoLoc() == 22);
 }
@@ -2724,6 +2738,43 @@ static void CheckTcpNoDelay() {
     Require(Failed(sceNetGetsockopt(datagram, 6, 1, &value, &size), 22));
     Require(Failed(sceNetSetsockopt(datagram, 6, 2, &on, sizeof(on)), 22));
     Require(sceNetSocketClose(stream) == 0 && sceNetSocketClose(datagram) == 0);
+}
+
+static void CheckTcpFlagOptions() {
+    const auto read = [](int socket, int option) {
+        int value = -1;
+        std::uint32_t size = sizeof(value);
+        Require(sceNetGetsockopt(socket, 6, option, &value, &size) == 0 && size == sizeof(value));
+        return value;
+    };
+    const int on = 7;
+    const int off = 0;
+    const int listener = sceNetSocket("tcp-flags", 2, 1, 6);
+    const int client = sceNetSocket("tcp-flags-client", 2, 1, 6);
+    const int datagram = sceNetSocket("tcp-flags-udp", 2, 2, 17);
+    Require(listener >= 0 && client >= 0 && datagram >= 0);
+    for (const auto [option, bit] : {std::array{4, 0x1000}, std::array{8, 0x8}, std::array{0x80, 0x10000}}) {
+        Require(read(listener, option) == 0);
+        Require(sceNetSetsockopt(listener, 6, option, &on, sizeof(on)) == 0 && read(listener, option) == bit);
+        Require(Failed(sceNetSetsockopt(listener, 6, option, &off, sizeof(off) - 1), 22));
+        Require(Failed(sceNetSetsockopt(listener, 6, option, nullptr, sizeof(off)), 22) && read(listener, option) == bit);
+        Require(sceNetSetsockopt(listener, 6, option, &off, sizeof(off)) == 0 && read(listener, option) == 0);
+        int value = 0;
+        std::uint32_t size = sizeof(value);
+        Require(Failed(sceNetSetsockopt(datagram, 6, option, &on, sizeof(on)), 22) && Failed(sceNetGetsockopt(datagram, 6, option, &value, &size), 22));
+        Require(sceNetSetsockopt(listener, 6, option, &on, sizeof(on)) == 0);
+    }
+    int noDelay = -1;
+    std::uint32_t noDelaySize = sizeof(noDelay);
+    Require(sceNetGetsockopt(listener, 6, 1, &noDelay, &noDelaySize) == 0 && noDelay == 0);
+    std::array<std::uint8_t, 16> address{16, 2, 0, 0, 127, 0, 0, 1};
+    std::uint32_t size = address.size();
+    Require(sceNetBind_nid_postfix(listener, address.data(), address.size()) == 0 && sceNetListen(listener, 1) == 0);
+    Require(sceNetGetsockname(listener, address.data(), &size) == 0 && sceNetConnect(client, address.data(), size) == 0);
+    const int accepted = sceNetAccept(listener, nullptr, nullptr);
+    Require(accepted >= 0);
+    Require(read(accepted, 4) == 0x1000 && read(accepted, 8) == 0 && read(accepted, 0x80) == 0 && read(client, 4) == 0);
+    for (const int descriptor : {accepted, client, listener, datagram}) Require(sceNetSocketClose(descriptor) == 0);
 }
 
 static bool ipv6Unavailable = false;
@@ -4166,6 +4217,7 @@ int main(int argc, char** argv) {
     CheckEpollClosedStream();
     CheckConnectedStreamSendto();
     CheckTcpNoDelay();
+    CheckTcpFlagOptions();
     CheckLinkLocalAllNodesIpv6();
     CheckUnboundSocketName();
     CheckUnboundDatagramReceive();

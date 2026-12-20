@@ -205,6 +205,25 @@ void StartHostExecutable(HostLaunch&) {}
 #endif
 
 constexpr std::size_t TitleIdBufferSize = 10;
+constexpr std::size_t LoadExecArgumentLimit = 65536;
+
+bool CopyLoadExecArguments(const char* const* arguments, std::vector<std::string>& values, std::vector<const char*>& pointers) {
+    values.clear();
+    pointers.clear();
+    if (arguments == nullptr) return true;
+    for (std::size_t index = 0;; ++index) {
+        const char* guest = nullptr;
+        if (!GuestCopyIn_nid_no_patch(&guest, arguments + index, sizeof(guest))) return false;
+        if (guest == nullptr) break;
+        std::string value;
+        if (CopyGuestString_nid_no_patch(guest, LoadExecArgumentLimit, value) != 0) return false;
+        values.push_back(std::move(value));
+    }
+    pointers.reserve(values.size() + 1);
+    for (const auto& value : values) pointers.push_back(value.c_str());
+    pointers.push_back(nullptr);
+    return true;
+}
 
 std::string RunningTitleId() {
     const AppTitleId titleId = GetAppTitleId_nid_postfix();
@@ -390,9 +409,13 @@ int APS5_VABI sceSystemServiceLoadExec(const char* guestPath, const char* const*
     const char* const path = copiedPath.c_str();
     if (!*path) return SYSTEM_SERVICE_ERROR_PARAMETER;
     if (std::strcmp(path, "exit") == 0) LibcExitWithoutHandlers_nid_no_patch(0);
-    auto launch = PrepareLaunch(path, arguments);
+    std::vector<std::string> copiedArgumentValues;
+    std::vector<const char*> copiedArgumentPointers;
+    if (!CopyLoadExecArguments(arguments, copiedArgumentValues, copiedArgumentPointers)) return SYSTEM_SERVICE_ERROR_PARAMETER;
+    const char* const* const hostArguments = arguments == nullptr ? nullptr : copiedArgumentPointers.data();
+    auto launch = PrepareLaunch(path, hostArguments);
 #if defined(_WIN32) || defined(__linux__) || defined(__APPLE__)
-    LoadConvertedExecutable_nid_no_patch(std::filesystem::path(launch.executable), arguments);
+    LoadConvertedExecutable_nid_no_patch(std::filesystem::path(launch.executable), hostArguments);
 #endif
     LibcStartExit_nid_postfix();
     LibcRunShutdown_nid_postfix();
@@ -451,13 +474,9 @@ int APS5_VABI sceSystemServiceGetNoticeScreenSkipFlag(bool* value) {
 }
 
 int APS5_VABI sceSystemServiceGetStatus(SystemServiceStatus* status) {
- if (status == nullptr) {
-  return SYSTEM_SERVICE_ERROR_PARAMETER;
- }
  SystemServiceStatus localStatus{};
- const bool copied = GuestCopyOut_nid_no_patch(status, &localStatus, sizeof(localStatus));
- if (!copied) {
-  return SYSTEM_SERVICE_ERROR_PARAMETER;
+ if (!GuestCopyOut_nid_no_patch(status, &localStatus, sizeof(localStatus))) {
+  GuestFault_nid_no_patch(__func__);
  }
  return SYSTEM_SERVICE_OK;
 }
@@ -657,7 +676,7 @@ int APS5_VABI sceSystemServiceSetNoticeScreenSkipFlag(void) {
 }
 
 void APS5_VABI sceSystemServiceInitializePlayerDialogParam(SystemServicePlayerDialogParam* param) {
- if (param == nullptr) APS5_INVALID_ARG_EX;
+ if (param == nullptr) GuestFault_nid_no_patch(__func__);
  SystemServicePlayerDialogParam local{};
  local.size = sizeof(local);
  local.user_id = -1;

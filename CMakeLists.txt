@@ -689,9 +689,16 @@ if(BUILD_TESTING)
         add_test(NAME preview_pad_timeline COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_preview_pad_timeline.py)
         set_tests_properties(preview_pad_timeline PROPERTIES TIMEOUT 20)
-        add_test(NAME conventions_git_errors COMMAND ${Python3_EXECUTABLE}
-            ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_check_conventions_git.py)
-        set_tests_properties(conventions_git_errors PROPERTIES TIMEOUT 20)
+        foreach(shard RANGE 0 3)
+            if(shard EQUAL 0)
+                set(conventions_git_errors_test_name conventions_git_errors)
+            else()
+                set(conventions_git_errors_test_name conventions_git_errors_shard_${shard})
+            endif()
+            add_test(NAME ${conventions_git_errors_test_name} COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_check_conventions_git.py --shard ${shard}/4)
+            set_tests_properties(${conventions_git_errors_test_name} PROPERTIES TIMEOUT 20)
+        endforeach()
         add_test(NAME tools_base_ref COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_base_ref.py)
         set_tests_properties(tools_base_ref PROPERTIES TIMEOUT 20)

@@ -230,6 +230,7 @@ void APS5_VABI InfoLine(const LibreSsl3Ssl*, int, int) {}
 void CheckInfoCallback() {
     Guarded<LibreSsl3Ssl> guarded;
     std::memset(&guarded, 0x5A, sizeof(guarded));
+    guarded.object.method = TLS_method_nid_postfix();
     auto expected = Bytes(guarded);
     const auto offset = offsetof(Guarded<LibreSsl3Ssl>, object) + 312;
     const LibreSsl3InfoCallback callback = InfoLine;
@@ -251,6 +252,7 @@ void CheckInfoCallback() {
 void CheckAlpnProtos() {
     Guarded<LibreSsl3Ssl> guarded;
     std::memset(&guarded, 0x5A, sizeof(guarded));
+    guarded.object.method = TLS_method_nid_postfix();
     guarded.object.alpnClientProtoList = nullptr;
     guarded.object.alpnClientProtoListLength = 0;
     const auto start = Bytes(guarded);
@@ -293,6 +295,7 @@ void CheckAlpnProtos() {
 void CheckQuic() {
     Guarded<LibreSsl3Ssl> guarded;
     std::memset(&guarded, 0x5A, sizeof(guarded));
+    guarded.object.method = TLS_method_nid_postfix();
     guarded.object.quicMethod = nullptr;
     guarded.object.quicTransportParams = nullptr;
     guarded.object.quicTransportParamsLength = 0;
@@ -743,6 +746,7 @@ void CheckGuestPointers() {
 
     LibreSsl3Ssl ssl;
     std::memset(&ssl, 0x5A, sizeof(ssl));
+    ssl.method = TLS_method_nid_postfix();
     ssl.alpnClientProtoList = nullptr;
     ssl.alpnClientProtoListLength = 0;
     ssl.s3 = reinterpret_cast<LibreSsl3Ssl3State*>(0x10);

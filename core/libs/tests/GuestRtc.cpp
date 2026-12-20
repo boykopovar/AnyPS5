@@ -20,8 +20,19 @@
 #include <initializer_list>
 #include <limits>
 #include <random>
+#include <stdexcept>
 
 static void Require(bool value) { if (!value) std::abort(); }
+
+template<typename TCall>
+static bool Faults(TCall call) {
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        return std::string_view(error.what()).find("faults on") != std::string_view::npos;
+    }
+    return false;
+}
 
 static void SetTimeZone(const char* zone) {
 #ifdef _WIN32
@@ -225,9 +236,7 @@ int main(int argc, char** argv) {
     Require(sceRtcCheckValid(&firstValid) == 0);
     Require(sceRtcCheckValid(&lastValid) == 0);
     Require(sceRtcCheckValid(nullptr) == invalidPointer);
-    errno = 71;
-    Require(sceRtcCheckValid(reinterpret_cast<const RtcDateTime*>(0x10)) == invalidPointer);
-    Require(errno == 71);
+    Require(Faults([] { sceRtcCheckValid(reinterpret_cast<const RtcDateTime*>(0x10)); }));
     RtcDateTime invalid = leapDay;
     invalid.year = 2023;
     Require(sceRtcCheckValid(&invalid) == invalidDay);
@@ -639,7 +648,9 @@ int main(int argc, char** argv) {
     Require(sceRtcTickAddMicroseconds(&result, nullptr, 1) == invalidPointer);
     const auto* unreadableTick = reinterpret_cast<const RtcTick*>(std::uintptr_t{0x10});
     auto* unwritableTick = reinterpret_cast<RtcTick*>(std::uintptr_t{0x10});
+    Require(Faults([&] { sceRtcTickAddTicks(unwritableTick, &source, 1); }));
     errno = 71;
+    Require(sceRtcTickAddTicks(&result, unreadableTick, 1) == invalidPointer && result.tick == 123 && errno == 71);
     Require(sceRtcTickAddSeconds(&result, unreadableTick, 1) == invalidPointer && result.tick == 123 && errno == 71);
     Require(sceRtcTickAddSeconds(unwritableTick, &source, 1) == invalidPointer && errno == 71);
     Require(sceRtcTickAddMonths(&result, unreadableTick, 1) == invalidPointer && result.tick == 123 && errno == 71);

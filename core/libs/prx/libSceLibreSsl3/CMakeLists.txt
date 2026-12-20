@@ -1596,6 +1596,17 @@ if(BUILD_TESTING)
         set_tests_properties(guest_libressl3_ssl_do_handshake PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceLibreSsl3>")
     endif()
+
+    add_test_executable(guest_libressl3_ssl_parent_connection_setters_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/SslParentConnectionSetters.cpp)
+    target_include_directories(guest_libressl3_ssl_parent_connection_setters_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_libressl3_ssl_parent_connection_setters_tests PRIVATE libSceLibreSsl3 libSceLibreSsl libc)
+    configure_windows_unwind(guest_libressl3_ssl_parent_connection_setters_tests)
+    add_test(NAME guest_libressl3_ssl_parent_connection_setters COMMAND guest_libressl3_ssl_parent_connection_setters_tests)
+    set_tests_properties(guest_libressl3_ssl_parent_connection_setters PROPERTIES TIMEOUT 20)
+    if(WIN32)
+        set_tests_properties(guest_libressl3_ssl_parent_connection_setters PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceLibreSsl3>")
+    endif()
 endif()
 
 if(BUILD_TESTING)
@@ -1782,6 +1793,17 @@ if(BUILD_TESTING)
     set_tests_properties(guest_libressl3_ssl_version PROPERTIES TIMEOUT 20)
     if(WIN32)
         set_tests_properties(guest_libressl3_ssl_version PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceLibreSsl3>")
+    endif()
+
+    add_test_executable(guest_libressl3_ssl_session_getters_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/SslSessionGetters.cpp)
+    target_include_directories(guest_libressl3_ssl_session_getters_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_libressl3_ssl_session_getters_tests PRIVATE libSceLibreSsl3 libSceLibreSsl libc)
+    configure_windows_unwind(guest_libressl3_ssl_session_getters_tests)
+    add_test(NAME guest_libressl3_ssl_session_getters COMMAND guest_libressl3_ssl_session_getters_tests)
+    set_tests_properties(guest_libressl3_ssl_session_getters PROPERTIES TIMEOUT 20)
+    if(WIN32)
+        set_tests_properties(guest_libressl3_ssl_session_getters PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceLibreSsl3>")
     endif()
 endif()

@@ -1,5 +1,6 @@
 #include "prx/libSceLibreSsl3/libSceLibreSsl3.hpp"
 #include "prx/libSceLibreSsl3/include/Reference.hpp"
+#include "prx/libSceLibreSsl/include/SslInternal.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
 
@@ -119,6 +120,34 @@ bool ValidGuestAlpnList(const std::uint8_t* list, std::uint32_t length, const ch
     return true;
 }
 
+template <typename TLength>
+int ReplaceAlpnList(std::uint8_t** list, TLength* listLength, const std::uint8_t* protos, std::uint32_t protosLength,
+                    const char* function) {
+    auto* const previous = ReadGuest(list, function);
+    WriteGuest(list, nullptr, function);
+    WriteGuest(listLength, 0, function);
+    free_nid_postfix(previous);
+    if (protosLength == 0)
+        return 0;
+    auto* copy = static_cast<std::uint8_t*>(malloc_nid_postfix(protosLength));
+    if (!copy)
+        return 1;
+    const int savedErrno = errno;
+    const bool copied = GuestCopyIn_nid_no_patch(copy, protos, protosLength);
+    errno = savedErrno;
+    if (!copied) {
+        free_nid_postfix(copy);
+        NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
+    }
+    WriteGuest(list, copy, function);
+    WriteGuest(listLength, protosLength, function);
+    return 0;
+}
+
+LibreSslSslInternal* ParentInternal(LibreSsl3Ssl* ssl, const char* function) {
+    return ReadField(reinterpret_cast<const LibreSslSsl*>(ssl), &LibreSslSsl::internal, function);
+}
+
 int SetContextVersionBound(LibreSsl3SslCtx* context, std::uint16_t version, bool minimum, const char* function) {
     const auto* method =
         context ? static_cast<const LibreSsl3SslMethod*>(ReadField(context, &LibreSsl3SslCtx::method, function)) : nullptr;
@@ -145,6 +174,10 @@ int RetainGuest(T* object, const char* function) {
     return Retain_nid_no_patch(*references);
 }
 
+const LibreSslSession* ParentSession(const LibreSsl3Ssl* ssl, const char* function) {
+    return static_cast<const LibreSslSession*>(ReadField(reinterpret_cast<const LibreSslSsl*>(ssl), &LibreSslSsl::session, function));
+}
+
 void FreeZero(void* data, std::size_t length) {
     if (!data)
         return;
@@ -152,6 +185,11 @@ void FreeZero(void* data, std::size_t length) {
     for (std::size_t i = 0; i < length; ++i)
         bytes[i] = 0;
     free_nid_postfix(data);
+}
+
+bool ParentLayout(const LibreSsl3Ssl* ssl, const char* function) {
+    const LibreSsl3SslMethod* method = ReadField(ssl, &LibreSsl3Ssl::method, function);
+    return method != nullptr && method != TLS_method_nid_postfix();
 }
 
 } // namespace
@@ -184,6 +222,10 @@ APS5_EXPORT("lhgt7StD7RM", libreSsl3NewContext_nid_no_patch);
 void APS5_VABI SSL_set_info_callback_nid_postfix(LibreSsl3Ssl* ssl, LibreSsl3InfoCallback callback) {
     if (!ssl)
         throw std::invalid_argument("SSL_set_info_callback requires an SSL");
+    if (ParentLayout(ssl, __func__)) {
+        WriteField(ParentInternal(ssl, __func__), &LibreSslSslInternal::infoCallback, reinterpret_cast<void*>(callback), __func__);
+        return;
+    }
     WriteField(ssl, &LibreSsl3Ssl::infoCallback, reinterpret_cast<void*>(callback), __func__);
 }
 
@@ -194,30 +236,20 @@ int APS5_VABI SSL_set_alpn_protos_nid_postfix(LibreSsl3Ssl* ssl, const std::uint
         protosLength = 0;
     if (protosLength > 0 && !ValidGuestAlpnList(protos, protosLength, __func__))
         return 1;
-    auto* const previous = ReadField(ssl, &LibreSsl3Ssl::alpnClientProtoList, __func__);
-    WriteField(ssl, &LibreSsl3Ssl::alpnClientProtoList, nullptr, __func__);
-    WriteField(ssl, &LibreSsl3Ssl::alpnClientProtoListLength, 0, __func__);
-    free_nid_postfix(previous);
-    if (protosLength == 0)
-        return 0;
-    auto* copy = static_cast<std::uint8_t*>(malloc_nid_postfix(protosLength));
-    if (!copy)
-        return 1;
-    const int savedErrno = errno;
-    const bool copied = GuestCopyIn_nid_no_patch(copy, protos, protosLength);
-    errno = savedErrno;
-    if (!copied) {
-        free_nid_postfix(copy);
-        NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    if (ParentLayout(ssl, __func__)) {
+        auto* const internal = reinterpret_cast<unsigned char*>(ParentInternal(ssl, __func__));
+        return ReplaceAlpnList(reinterpret_cast<std::uint8_t**>(internal + SslLayout::InternalAlpnList),
+                               reinterpret_cast<unsigned int*>(internal + SslLayout::InternalAlpnListLength), protos,
+                               protosLength, __func__);
     }
-    WriteField(ssl, &LibreSsl3Ssl::alpnClientProtoList, copy, __func__);
-    WriteField(ssl, &LibreSsl3Ssl::alpnClientProtoListLength, protosLength, __func__);
-    return 0;
+    return ReplaceAlpnList(&ssl->alpnClientProtoList, &ssl->alpnClientProtoListLength, protos, protosLength, __func__);
 }
 
 int APS5_VABI SSL_is_quic_nid_postfix(const LibreSsl3Ssl* ssl) {
     if (!ssl)
         throw std::invalid_argument("SSL_is_quic requires an SSL");
+    if (ParentLayout(ssl, __func__))
+        return 0;
     return ssl->quicMethod != nullptr ? 1 : 0;
 }
 
@@ -258,12 +290,21 @@ int APS5_VABI SSL_set_session_nid_disambig1_nid_postfix(LibreSslSsl* ssl, LibreS
 
 LibreSsl3SslSession* APS5_VABI SSL_get1_session_nid_disambig1_nid_postfix(LibreSsl3Ssl* ssl) {
     if (!ssl) APS5_INVALID_ARG_EX;
+    if (ParentLayout(ssl, __func__)) {
+        if (ParentSession(ssl, __func__) == nullptr) return nullptr;
+        NotImplemented_nid_no_patch("SSL_get1_session of a libSceLibreSsl session");
+    }
     if (ReadField(ssl, &LibreSsl3Ssl::session, __func__) == nullptr) return nullptr;
     NotImplemented_nid_no_patch("SSL_get1_session of a libSceLibreSsl3 session");
 }
 
 LibreSsl3X509* APS5_VABI SSL_get_peer_certificate_nid_disambig1_nid_postfix(const LibreSsl3Ssl* ssl) {
     if (!ssl) return nullptr;
+    if (ParentLayout(ssl, __func__)) {
+        const LibreSslSession* session = ParentSession(ssl, __func__);
+        if (session == nullptr || ReadField(session, &LibreSslSession::peer, __func__) == nullptr) return nullptr;
+        NotImplemented_nid_no_patch("SSL_get_peer_certificate of a libSceLibreSsl session");
+    }
     if (ReadField(ssl, &LibreSsl3Ssl::session, __func__) == nullptr) return nullptr;
     NotImplemented_nid_no_patch("SSL_get_peer_certificate of a libSceLibreSsl3 session");
 }
