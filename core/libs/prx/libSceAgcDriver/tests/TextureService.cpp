@@ -1075,6 +1075,38 @@ void fullTests(const Device& device) {
     std::cout << "full key table: " << afterSecond.evicted << " idle entries evicted for the served table, the evicted table completed again on its next use, an oversized table refused\n";
 }
 
+void crowdedTests(const Device& device) {
+    Fixture fixture(device, 64u, 64u);
+    Recorder recorder(fixture.context, device.Timeline());
+    recorder.Activate();
+    TextureService::Options options;
+    options.worker = false;
+    TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+    constexpr std::uint32_t Window = 10u;
+    std::uint32_t salt = 400000u;
+    for (std::uint32_t record = 0; record <= Table::ProbeSteps; ++record) {
+        bool steered = false;
+        for (std::uint32_t attempt = 0; attempt < 65536u && !steered; ++attempt) {
+            fixture.records[record].salt = salt++;
+            steered = (Table::Hash(fixture.Key(record)) & 63u) == Window;
+        }
+        Require(steered, "the crowded key table fixture could not fill its probe window");
+        fixture.write(record, true);
+    }
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    const std::array<std::uint64_t, 1> crowded{service.Register(fixture.Registration(0u, Table::ProbeSteps + 1u))};
+    std::string message;
+    try {
+        service.Serve(crowded, recorder);
+    } catch (const std::runtime_error& error) {
+        message = error.what();
+    }
+    Require(message.find("has no bucket for a key (" + std::to_string(Table::ProbeSteps) + " entries in 64 buckets, under the load limit)") != std::string::npos, "a key refused for its full probe window was not reported as such: " + message);
+    Require(message.find("is full") == std::string::npos, "a key table under its load limit was reported full: " + message);
+    recorder.Sync();
+    std::cout << "crowded key table: a key whose probe window is full in a table at a quarter load reported as having no bucket, not as a full table\n";
+}
+
 void servingTests(const Device& device) {
     Fixture fixture(device, 64u, 128u);
     Recorder recorder(fixture.context, device.Timeline());
@@ -2404,6 +2436,7 @@ int main(int argc, char** argv) {
         lazyTests(*device);
         stormTests(*device);
         fullTests(*device);
+        crowdedTests(*device);
         servingTests(*device);
         rewrittenServedTablesTests(*device);
         pendingMissTests(*device);
