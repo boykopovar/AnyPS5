@@ -522,7 +522,7 @@ def audit_text(text):
         if internal_linkage(text, match.start(), spans):
             continue
         open_paren = text.index("(", match.start(1))
-        close_paren = text.rindex(")", 0, match.end())
+        close_paren = closing(text, open_paren)
         parameters = pointer_parameters(text[open_paren + 1:close_paren])
         if not parameters:
             continue

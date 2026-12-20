@@ -17,6 +17,7 @@ static void Require(bool value) { if (!value) std::abort(); }
 
 static std::atomic<int> handled{0};
 static std::atomic<bool> done{false};
+static std::atomic<bool> blocked{false};
 
 static void APS5_VABI Count(int) { handled.fetch_add(1); }
 
@@ -29,6 +30,7 @@ static void* APS5_VABI SuspendRounds(void* arg) {
     const GuestSignalSet user1{{1u << (SigUsr1 - 1), 0, 0, 0}};
     const GuestSignalSet empty{{0, 0, 0, 0}};
     Require(sigprocmask_nid_postfix(SigBlock, &user1, nullptr) == 0);
+    blocked.store(true);
     for (int round = 0; round < Rounds; ++round) {
         if (sigsuspend_nid_postfix(&empty) == -1 && *__error_nid_postfix() == 4) ++state.interrupted;
     }
@@ -38,6 +40,7 @@ static void* APS5_VABI SuspendRounds(void* arg) {
 
 static void* APS5_VABI SendRounds(void* arg) {
     const auto target = static_cast<Pthread>(arg);
+    while (!blocked.load()) std::this_thread::yield();
     for (int round = 0; round < Rounds; ++round) {
         while (handled.load() < round) std::this_thread::yield();
         Require(pthread_kill_nid_postfix(target, SigUsr1) == 0);

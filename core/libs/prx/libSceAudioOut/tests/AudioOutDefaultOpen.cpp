@@ -92,6 +92,21 @@ int main(int argc, char** argv) {
     try {
         Require(argc == 2, "invalid test arguments");
         const std::string_view mode = argv[1];
+        if (mode == "observe") {
+            std::array<std::int16_t, 256 * 2> samples{};
+            const int port = sceAudioOutOpen(0x10000000, 0, 0, 256, 48000, 1);
+            Require(port > 0, "observation port did not open");
+            const int output = sceAudioOutOutput(port, samples.data());
+            const int close = sceAudioOutClose(port);
+            const int written = std::printf(
+                R"({"version":1,"index":0,"function":"sceAudioOutOpen","args":[268435456,0,0,256,48000,1],"result":{"$handle":1}})" "\n"
+                R"({"version":1,"index":1,"function":"sceAudioOutOutput","args":[{"$handle":1},{"$pointer":1}],"result":%d})" "\n"
+                R"({"version":1,"index":2,"function":"sceAudioOutClose","args":[{"$handle":1}],"result":%d,"complete":true})" "\n",
+                output, close);
+            Require(written > 0 && std::fflush(stdout) == 0, "could not write the observation");
+            Require(output == 256 && close == 0, "unexpected output or close result");
+            return 0;
+        }
         if (mode == "slow_reopen_multiple") {
             std::array<AudioOutOutputParam, 16> outputs{};
             std::array<std::int16_t, 256 * 2> samples{};
