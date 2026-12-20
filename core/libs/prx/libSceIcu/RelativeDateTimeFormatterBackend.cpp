@@ -1,6 +1,10 @@
 #include "prx/libSceIcu/RelativeDateTimeFormatterBackend.hpp"
+#include "unicode/brkiter.h"
+#include "unicode/locid.h"
+#include "unicode/udisplaycontext.h"
 #include "unicode/ureldatefmt.h"
 #include <cstdint>
+#include <memory>
 
 namespace Icu::RelativeDateTimeFormatterBackend {
 
@@ -12,6 +16,16 @@ void* Open(const char* locale, void* nfToAdopt, std::int32_t width, std::int32_t
         static_cast<UDisplayContext>(capitalizationContext), &local);
     *status = static_cast<std::int32_t>(local);
     return fmt;
+}
+
+bool AdoptsNumberFormat(const char* locale, std::int32_t width, std::int32_t capitalizationContext) {
+    if (width < 0 || width >= UDAT_STYLE_COUNT) return false;
+    if ((capitalizationContext >> 8) != UDISPCTX_TYPE_CAPITALIZATION) return false;
+    if (capitalizationContext != UDISPCTX_CAPITALIZATION_FOR_BEGINNING_OF_SENTENCE) return true;
+    UErrorCode status = U_ZERO_ERROR;
+    const std::unique_ptr<icu::BreakIterator> sentences(
+        icu::BreakIterator::createSentenceInstance(icu::Locale(locale), status));
+    return U_SUCCESS(status);
 }
 
 void Close(void* formatter) {
