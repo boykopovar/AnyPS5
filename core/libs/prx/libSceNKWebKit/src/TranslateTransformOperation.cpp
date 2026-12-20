@@ -100,6 +100,7 @@
 #include "prx/libSceNKWebKit/include/WebCoreLayoutExports.hpp"
 #include "prx/libSceNKWebKit/include/WebCoreTransformExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
+#include "prx/libSceNKWebKit/src/TransformOperationGuest.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -111,44 +112,13 @@
 namespace {
 
 using NKWebKit::WtfAbi::TextStream;
+using namespace NKWebKit::TransformOperationGuest;
 
 static_assert(std::is_trivially_copyable_v<WebCore::Length>);
 static_assert(std::is_trivially_copyable_v<WebCore::FloatSize>);
 static_assert(std::is_trivially_copyable_v<WebCore::TransformOperation>);
 static_assert(std::is_trivially_copyable_v<WebCore::TranslateTransformOperation>);
 static_assert(std::is_trivially_copyable_v<WebCore::TransformationMatrix>);
-
-constexpr unsigned NumberRespectingIntegers = 1u << 1;
-
-template<typename T>
-T ReadGuestValue(const T* pointer, const char* function) {
-    T value{};
-    if (!GuestCopyIn_nid_no_patch(&value, pointer, sizeof(T)))
-        NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
-    return value;
-}
-
-void RequireWritableGuestBytes(void* pointer, std::size_t size, const char* function) {
-    if (!size) return;
-    bool ok = false;
-    {
-        const GuestArena::HostWrite guard(pointer, size);
-        ok = guard.Open() && GuestWritable_nid_no_patch(pointer, size);
-    }
-    if (!ok) NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
-}
-
-template<typename T>
-void RequireWritableGuestValue(T* pointer, const char* function) {
-    RequireWritableGuestBytes(pointer, sizeof(T), function);
-}
-
-template<typename T>
-bool TryPublishGuestValue(T* pointer, const T& value, const T& previous) {
-    if (GuestCopyOut_nid_no_patch(pointer, &value, sizeof(T))) return true;
-    static_cast<void>(GuestCopyOut_nid_no_patch(pointer, &previous, sizeof(T)));
-    return false;
-}
 
 void IncrementGuestRefCount(WebCore::TranslateTransformOperation* self, const char* function) {
     auto* const refCountPtr = reinterpret_cast<std::uint32_t*>(
@@ -158,19 +128,6 @@ void IncrementGuestRefCount(WebCore::TranslateTransformOperation* self, const ch
     if (!TryPublishGuestValue(refCountPtr, previous + 1, previous))
         NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
 }
-
-struct FastMallocGuard {
-    void* ptr = nullptr;
-
-    ~FastMallocGuard() {
-        if (ptr) {
-            try {
-                _ZN3WTF8fastFreeEPv(ptr);
-            } catch (...) {
-            }
-        }
-    }
-};
 
 WebCore::TranslateTransformOperation* Checked(WebCore::TranslateTransformOperation* self, const char* operation) {
     if (!self) throw std::invalid_argument(std::string("WebCore::TranslateTransformOperation::") + operation + ": null this");
@@ -313,31 +270,6 @@ WebCore::Length BlendLength(const WebCore::Length& from, const WebCore::Length& 
     float fromValue = IsZero(from) ? 0.0f : LengthValue(from);
     float toValue = IsZero(to) ? 0.0f : LengthValue(to);
     return WebCore::Length{static_cast<float>(fromValue + (toValue - fromValue) * progress), resultType};
-}
-
-TextStream& Text(TextStream& stream, const char* text) {
-    return _ZN3WTF10TextStreamlsEPKc(&stream, text);
-}
-
-TextStream& RespectingIntegers(TextStream& stream, double value, const char* function) {
-    auto* const flagsPtr = reinterpret_cast<unsigned*>(
-        reinterpret_cast<unsigned char*>(&stream) + offsetof(TextStream, formattingFlags));
-    const unsigned previousFlags = ReadGuestValue(flagsPtr, function);
-    RequireWritableGuestValue(flagsPtr, function);
-    const unsigned updatedFlags = previousFlags | NumberRespectingIntegers;
-    if (!TryPublishGuestValue(flagsPtr, updatedFlags, previousFlags))
-        NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
-    struct Restore {
-        unsigned* target;
-        unsigned flags;
-        ~Restore() {
-            try {
-                static_cast<void>(GuestCopyOut_nid_no_patch(target, &flags, sizeof(flags)));
-            } catch (...) {
-            }
-        }
-    } restore{flagsPtr, previousFlags};
-    return _ZN3WTF10TextStreamlsEd(&stream, value);
 }
 
 void DumpType(TextStream& stream, WebCore::TransformOperation::Type type) {
