@@ -1584,7 +1584,18 @@ int APS5_VABI fputs_nid_postfix(const char* str, FileStream* stream) {
     char first = 0;
     CopyFputsGuestChunk(&first, str, 1);
     if (first != '\0' && !stream->SwitchToWriting()) return -1;
-    const std::string text = CopyFputsGuestText(str, first);
+    std::string text;
+    try {
+        text = CopyFputsGuestText(str, first);
+    } catch (const std::bad_alloc&) {
+        stream->SyncStatus();
+        errno = 12;
+        return EOF;
+    } catch (const std::length_error&) {
+        stream->SyncStatus();
+        errno = 12;
+        return EOF;
+    }
     const int previousError = errno;
     errno = 0;
     const int result = std::fputs(text.c_str(), native);
