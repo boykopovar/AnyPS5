@@ -20,6 +20,10 @@ class GuestFaultError : public std::runtime_error {
 public:
     using std::runtime_error::runtime_error;
 };
+class GuestPathAmbiguityError : public std::runtime_error {
+public:
+    using std::runtime_error::runtime_error;
+};
 extern "C" [[noreturn]] void GuestFault_nid_no_patch(const char* funcName);
 extern "C" [[noreturn]] void GuestFaultAt_nid_no_patch(const char* funcName, const char* file, int line);
 #define GuestFault_nid_no_patch(name) GuestFaultAt_nid_no_patch(name, __FILE__, __LINE__)

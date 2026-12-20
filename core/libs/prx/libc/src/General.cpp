@@ -257,7 +257,7 @@ std::error_code MatchNames(const std::filesystem::path& directory, std::span<Nam
 }
 
 std::filesystem::path MatchedModuleOrPath(const std::filesystem::path& path, const std::filesystem::path& relinked, const NameMatch& match) {
-    if (match.ambiguous) throw std::runtime_error("Ambiguous case-insensitive guest path: " + relinked.string());
+    if (match.ambiguous) throw GuestPathAmbiguityError("Ambiguous case-insensitive guest path: " + relinked.string());
     std::error_code error;
     return match.path && std::filesystem::is_regular_file(*match.path, error) ? *match.path : path;
 }
@@ -355,7 +355,7 @@ std::filesystem::path ResolveHostPath(std::filesystem::path root, const std::vec
         const auto relinked = RelinkedModuleName(candidate);
         NameMatch names[] = {{*part}, {relinked.filename().string()}};
         error = MatchNames(root, std::span(names, last ? 2 : 1));
-        if (names[0].ambiguous) throw std::runtime_error("Ambiguous case-insensitive guest path: " + candidate.string());
+        if (names[0].ambiguous) throw GuestPathAmbiguityError("Ambiguous case-insensitive guest path: " + candidate.string());
         const bool matched = !error && names[0].path;
         root = matched ? *names[0].path : candidate;
         if (!last || matched) continue;
@@ -590,11 +590,49 @@ static std::optional<std::filesystem::path> LongHostPath(const std::filesystem::
         if (length < requested) return std::filesystem::path(buffer);
     }
 }
+static bool ShortNameComponent(const std::wstring& component) {
+    const auto dot = component.rfind(L'.');
+    const auto stem = dot == std::wstring::npos ? component : component.substr(0, dot);
+    const auto extension = dot == std::wstring::npos ? std::wstring() : component.substr(dot + 1);
+    if (stem.empty() || stem.size() > 8 || extension.size() > 3) return false;
+    const auto invalid = [](wchar_t character) {
+        return character <= L' ' || character == L'"' || character == L'*' || character == L'/' || character == L':' ||
+            character == L'<' || character == L'>' || character == L'?' || character == L'\\' || character == L'|' ||
+            character == L'+' || character == L',' || character == L';' || character == L'=' || character == L'[' ||
+            character == L']' || character == L'.';
+    };
+    for (const auto character : stem) if (invalid(character)) return false;
+    for (const auto character : extension) if (invalid(character)) return false;
+    return true;
+}
+static std::wstring ComparedRootName(const std::filesystem::path& path) {
+    std::wstring name = path.root_name().native();
+    if (name.starts_with(L"\\\\?\\UNC\\")) name.replace(0, 8, L"\\\\");
+    else if (name.starts_with(L"\\\\?\\")) name.erase(0, 4);
+    return name;
+}
+static bool LongNameRetryApplies(const std::filesystem::path& host, const std::filesystem::path& root) {
+    const auto hostName = ComparedRootName(host);
+    const auto rootName = ComparedRootName(root);
+    if (CompareStringOrdinal(hostName.c_str(), static_cast<int>(hostName.size()), rootName.c_str(), static_cast<int>(rootName.size()), TRUE) != CSTR_EQUAL) return false;
+    auto hostPart = std::next(host.begin());
+    auto rootPart = std::next(root.begin());
+    for (; rootPart != root.end(); ++rootPart) {
+        if (hostPart == host.end()) return false;
+        const auto& hostComponent = hostPart->native();
+        const auto& rootComponent = rootPart->native();
+        ++hostPart;
+        if (hostComponent == rootComponent) continue;
+        if (CompareStringOrdinal(hostComponent.c_str(), static_cast<int>(hostComponent.size()), rootComponent.c_str(), static_cast<int>(rootComponent.size()), TRUE) == CSTR_EQUAL) continue;
+        return ShortNameComponent(hostComponent) != ShortNameComponent(rootComponent);
+    }
+    return false;
+}
 #endif
 static std::optional<std::filesystem::path> HostRelative(const std::filesystem::path& host, const std::filesystem::path& root) {
     if (const auto relative = RelativeComponents(host, root)) return relative;
 #ifdef _WIN32
-    if (host.native().find(L'~') == std::wstring::npos && root.native().find(L'~') == std::wstring::npos) return std::nullopt;
+    if (!LongNameRetryApplies(host, root)) return std::nullopt;
     const auto longHost = LongHostPath(host);
     const auto longRoot = LongHostPath(root);
     if (!longHost || !longRoot) return std::nullopt;
@@ -670,11 +708,9 @@ std::optional<std::vector<std::string>> PhysicalParent(WorkingDirectory& state, 
     for (const auto& part : *relative) if (!part.empty()) parent.push_back(part.generic_string());
     return parent;
 }
-static std::filesystem::path ResolveAnchored(WorkingDirectory& state, const std::filesystem::path& directory, const char* path, bool archived) {
+static std::filesystem::path ResolveAnchored(WorkingDirectory& state, const std::string& guestDirectory, const char* path, bool archived) {
     std::vector<std::string> names;
-    const auto relative = HostRelative(directory, state.root);
-    if (!relative) throw std::filesystem::filesystem_error("Guest descriptor directory is outside the guest root", directory, std::make_error_code(std::errc::no_such_file_or_directory));
-    for (const auto& part : *relative) if (!part.empty()) names.push_back(part.generic_string());
+    for (const auto& part : SplitNames(guestDirectory)) if (!part.empty()) names.push_back(part);
     std::string text(path);
     for (auto& character : text) if (character == '\\') character = '/';
     bool trailing = true;
@@ -1296,13 +1332,15 @@ extern "C" int ResolvePathInDirectory_nid_no_patch(const std::filesystem::path& 
         }
         if (guestDirectory->anchoredRoot) {
             std::lock_guard lock(state.mutex);
-            resolved = ResolveAnchored(state, directory, path, true);
+            resolved = ResolveAnchored(state, guestDirectory->path, path, true);
             return 0;
         }
         std::lock_guard lock(state.mutex);
         const std::string guest = (guestDirectory->path.empty() ? std::string("/") : "/" + guestDirectory->path + "/") + path;
         resolved = Resolve(state, guest.c_str(), aliases, ModuleLookup::None, true, true);
         return 0;
+    } catch (const GuestPathAmbiguityError&) {
+        return 2;
     } catch (const std::filesystem::filesystem_error& error) {
         if (error.code() == std::errc::illegal_byte_sequence) return 2;
         return FilesystemError(error.code());
@@ -1648,6 +1686,7 @@ extern "C" int APS5_VABI chdir_nid_postfix(const char* path) {
         if (error) { errno = error == 2 ? NotFoundError_nid_no_patch(resolved) : error; return -1; }
         return 0;
     } catch (const std::bad_alloc&) { errno = 12; return -1; }
+      catch (const GuestPathAmbiguityError&) { errno = 2; return -1; }
       catch (const std::filesystem::filesystem_error& error) { errno = DirectoryFailure(error.code()); return -1; }
 }
 

@@ -2362,6 +2362,43 @@ void CheckDirectoryDescriptorCaseFoldedAlias() {
 }
 #endif
 
+void CheckDirectoryDescriptorAmbiguousCase() {
+    const auto stamp = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    const std::filesystem::path tree = "anyps5-dirfd-ambiguous-" + stamp;
+    Require(std::filesystem::create_directories(tree / "inner"));
+    {
+        std::ofstream out(tree / "inner" / "item.txt");
+        out << "LOWER";
+    }
+    {
+        std::ofstream out(tree / "inner" / "ITEM.TXT");
+        out << "UPPER";
+    }
+    {
+        std::ofstream out(tree / "inner" / "unique.txt");
+        out << "UNIQUE\n";
+    }
+    const int directory = sceKernelOpen(tree.string().c_str(), SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_DIRECTORY, 0);
+    Require(directory >= 0);
+    const int folded = openat_nid_postfix(directory, "inner/UNIQUE.TXT", SCE_KERNEL_O_RDONLY);
+    Require(folded >= 0);
+    char text[7]{};
+    Require(sceKernelRead(folded, text, sizeof(text)) == sizeof(text) && std::memcmp(text, "UNIQUE\n", sizeof(text)) == 0);
+    Require(sceKernelClose(folded) == 0);
+    FileStat status{};
+    *__error_nid_postfix() = 0;
+    Require(openat_nid_postfix(directory, "inner/Item.txt", SCE_KERNEL_O_RDONLY) == -1 && Error() == 2);
+    *__error_nid_postfix() = 0;
+    Require(fstatat_nid_postfix(directory, "inner/Item.txt", &status, 0) == -1 && Error() == 2);
+    *__error_nid_postfix() = 0;
+    Require(chdir_nid_postfix("inner/Item.txt") == -1 && Error() == 2);
+    const std::string absolute = "/" + (tree / "inner" / "Item.txt").generic_string();
+    *__error_nid_postfix() = 0;
+    Require(sceKernelOpen(absolute.c_str(), SCE_KERNEL_O_RDONLY, 0) == SCE_KERNEL_ERROR_ENOENT);
+    Require(sceKernelClose(directory) == 0);
+    Require(std::filesystem::remove_all(tree) != 0);
+}
+
 int main() {
     const auto fixture = std::filesystem::absolute("anyps5-kernel-sys-fixture-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     Require(std::filesystem::create_directory(fixture));
@@ -3288,6 +3325,7 @@ int main() {
     CheckDirectoryDescriptorChildAlias();
     CheckDirectoryDescriptorAliasRemap();
 #ifndef _WIN32
+    CheckDirectoryDescriptorAmbiguousCase();
     CheckDirectoryDescriptorSearchPermission();
     CheckGuestRootDescriptorSearchPermission();
     CheckGuestRootDescriptorDiscardedSearchPermission();
