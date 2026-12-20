@@ -26,6 +26,18 @@ static void Require(bool value) {
     if (!value) std::abort();
 }
 
+template <typename Callable>
+bool Faults(const char* function, Callable&& callable) {
+    try {
+        callable();
+    } catch (const std::runtime_error& error) {
+        const char* message = error.what();
+        const std::size_t length = std::strlen(function);
+        return std::strncmp(message, function, length) == 0 && std::strstr(message, "faults on") != nullptr;
+    }
+    return false;
+}
+
 static void TestForwardTransformExecution() {
     std::uint32_t context = 0;
     Require(sceAcmContextCreate(&context) == 0);
@@ -227,10 +239,8 @@ static std::uintptr_t AdvanceRing(std::byte* ring, std::uint32_t capacity, std::
 
 static void TestRingAdvance() {
     Require(libSceAcmUnknown_9_plus_f3tPdeyP0_nid_no_patch(nullptr) == nullptr);
-    errno = 71;
-    Require(libSceAcmUnknown_9_plus_f3tPdeyP0_nid_no_patch(reinterpret_cast<void*>(0x10)) == nullptr);
-    Require(libSceAcmUnknown_9_plus_f3tPdeyP0_nid_no_patch(reinterpret_cast<void*>(~std::uintptr_t{0})) == nullptr);
-    Require(errno == 71);
+    Require(Faults("libSceAcmUnknown_9_plus_f3tPdeyP0_nid_no_patch", [] { libSceAcmUnknown_9_plus_f3tPdeyP0_nid_no_patch(reinterpret_cast<void*>(0x10)); }));
+    Require(Faults("libSceAcmUnknown_9_plus_f3tPdeyP0_nid_no_patch", [] { libSceAcmUnknown_9_plus_f3tPdeyP0_nid_no_patch(reinterpret_cast<void*>(~std::uintptr_t{0})); }));
     alignas(8) std::byte ring[0x18];
     std::memset(ring, 0xEE, sizeof(ring));
     const std::uint64_t base = 0x123400000ull;
