@@ -308,16 +308,6 @@ void APS5_VABI FT_List_UpForward_nid_no_patch(FreeType::GuestListRec* list, Free
 }
 APS5_EXPORT("QgnaYvwDlPs", FT_List_UpForward_nid_no_patch);
 
-int APS5_VABI FT_Load_CharForward_nid_no_patch(FreeType::GuestFaceRec* face, std::uint64_t charCode, std::int32_t loadFlags) {
-    return FT_Load_Char_nid_postfix(face, charCode, loadFlags);
-}
-APS5_EXPORT("wPQ0rMK4-JU", FT_Load_CharForward_nid_no_patch);
-
-int APS5_VABI FT_Load_GlyphForward_nid_no_patch(FreeType::GuestFaceRec* face, std::uint32_t glyphIndex, std::int32_t loadFlags) {
-    return FT_Load_Glyph_nid_postfix(face, glyphIndex, loadFlags);
-}
-APS5_EXPORT("M156RuYoUbU", FT_Load_GlyphForward_nid_no_patch);
-
 int APS5_VABI FT_OpenType_ValidateForward_nid_no_patch(FreeType::GuestFaceRec* face, std::uint32_t validationFlags, const std::uint8_t** baseTable,
                                                      const std::uint8_t** gdefTable, const std::uint8_t** gposTable, const std::uint8_t** gsubTable,
                                                      const std::uint8_t** jstfTable) {
