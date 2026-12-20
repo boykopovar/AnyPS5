@@ -33,10 +33,12 @@
 #include <functional>
 #include <initializer_list>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <new>
 #include <optional>
+#include <span>
 #include <string>
 #include <thread>
 #include <utility>
@@ -688,6 +690,40 @@ std::string DiscardedCopyBackStaysOwed(const Scene& scene) {
     return Join({failure, TargetMismatches(scene.targetA), SwitchOffChecks(scene, counts), NothingLeftOwed()});
 }
 
+std::string CpuCopyReadsOwedSource(const Scene& scene) {
+    scene.Reset();
+    const Delta delta;
+    std::vector<std::uint32_t> draw;
+    AppendDraw(draw, scene.targetA.Address(), scene.nodes.Address(), StorePixelCode.data());
+    Submit(draw);
+    scene.Settle(delta);
+    const auto idle = delta.Now();
+    const auto device = AgcDriver::DriverDetail::DriverTestAccess::Device();
+    Require(device != nullptr, "resident staging: the driver has no device");
+    AgcDriver::VulkanDevice::CopyOutcome outcome{};
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        outcome = device->CopyBuffer(scene.otherNodes.Address(), scene.nodes.Address(), DmaBytes, DmaBytes, std::numeric_limits<std::size_t>::max(), 0, 0, 0, [](std::span<const std::byte>, std::uint64_t) {});
+    }
+    AgcDriver::GuestMemory::FlushGpuWrites(scene.otherNodes.Address(), scene.otherNodes.bytes);
+    std::size_t wrong = 0;
+    std::string first;
+    for (std::uint32_t index = 0; index < DmaBytes / 4u; ++index) {
+        const auto expected = ExpectedRecord(index, true, false);
+        const auto copied = scene.otherNodes.Word(std::size_t{index} * 4u);
+        if (copied != expected && wrong++ == 0) first = " (word " + std::to_string(index) + " is " + Hex(copied) + ", not " + Hex(expected) + ")";
+    }
+    std::string failure = wrong == 0 ? std::string{} : std::to_string(wrong) + " words the buffer copy wrote do not hold the records the draw stored" + first;
+    if (failure.empty() && scene.CountsChecked()) {
+        if (idle.owed != 1) failure = "the storing draw did not leave its shadow owed: " + Describe(idle);
+        else if (outcome.path == 0) failure = "the CPU copied a source whose shadow was owed";
+    }
+    if (!failure.empty()) failure = "a buffer copy reading a range a draw stored to: " + failure;
+    scene.Release();
+    const auto counts = delta.Now();
+    return Join({failure, NodeMismatches(scene.nodes, true, false), TargetMismatches(scene.targetA), SwitchOffChecks(scene, counts), NothingLeftOwed()});
+}
+
 std::string LandedShadowRejoins(const Scene& scene) {
     scene.Reset();
     const Delta delta;
@@ -1267,6 +1303,7 @@ void RunAll(const Scene& scene, std::vector<std::string>& failures) {
         {"a fill packet over a range a draw stored to", FillOverOwedRange},
         {"a new build binding an owed range with device memory full", NewBuildJoinsWhenFull},
         {"a copy packet reading a buffer a draw stored to", CopyPacketReadsShaderBytes},
+        {"a buffer copy the CPU may make from a buffer a draw stored to", CpuCopyReadsOwedSource},
         {"a second staged buffer past the cap", EvictionCopiesBackFirst},
         {"two dispatches filling one staged buffer", DispatchesShareOneShadow},
 #ifdef _WIN32
