@@ -3876,6 +3876,20 @@ void DepthBoundsBiasTests() {
     Require(AgcDriver::Graphics::DecodeState(queue).depthBiasPerFace, "a depth clear suppressed per-face bias on the next filled draw");
     expectFailure([&] { polygonMode(0x0100192cu); }, "per-face depth bias in line polygon mode");
     Require(polygonMode(0x192au) == VK_POLYGON_MODE_LINE, "a culled back face forced a wireframe split");
+    for (const auto mode : {0x928u, 0x1128u}) {
+        auto zeroBias = queue;
+        zeroBias.context[0x205] = mode;
+        const auto scale = mode == 0x928u ? 0x2e0u : 0x2e2u;
+        zeroBias.context[scale] = bits(-0.0f);
+        zeroBias.context[scale + 1u] = 0u;
+        state = AgcDriver::Graphics::DecodeState(zeroBias);
+        Require(!state.depthBiasPerFace && state.depthBiasSlope == 0.0f && state.depthBiasConstant == 0.0f, "a disabled face forced a split against zero wireframe bias");
+        for (const auto offset : {scale, scale + 1u}) {
+            zeroBias.context[offset] = bits(1.0f);
+            expectFailure([&] { AgcDriver::Graphics::DecodeState(zeroBias); }, "per-face depth bias in line polygon mode");
+            zeroBias.context[offset] = 0u;
+        }
+    }
     auto wireframe = queue;
     wireframe.context[0x2e2] = bits(32.0f);
     wireframe.context[0x2e3] = bits(4.0f);
