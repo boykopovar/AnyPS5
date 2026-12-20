@@ -343,6 +343,7 @@ struct Ngs2Voice {
     void KillForRender(bool killed) { std::atomic_ref<bool>(killCurrent).store(killed, std::memory_order_relaxed); }
     void ResetSetup();
     inline bool IsSampler() const;
+    bool IsMultiBufferSampler() const { return IsSampler() && !customBuffers.empty(); }
     inline bool IsMixer() const;
     inline bool IsMastering() const;
     std::uint32_t UserFxFlags(std::uint32_t flags) const;
