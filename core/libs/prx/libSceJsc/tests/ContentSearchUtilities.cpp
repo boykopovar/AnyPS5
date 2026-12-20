@@ -1,5 +1,6 @@
 #include "prx/libSceJsc/include/ContentSearchUtilitiesExports.hpp"
 #include "prx/libSceJsc/include/WtfSha1Exports.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -161,6 +162,31 @@ void TestCapacity() {
     Require(large.values[1000] == 2001 && large.values[1001] == 2001);
 }
 
+std::uintptr_t g_watchedStart = 0;
+std::size_t g_watchedBytes = 0;
+std::size_t g_watchedTotal = 0;
+
+void CountReadHook(std::uintptr_t address, std::size_t bytes) {
+    if (address >= g_watchedStart && address < g_watchedStart + g_watchedBytes) g_watchedTotal += bytes;
+}
+
+void TestChunkCopies() {
+    std::string text;
+    for (unsigned index = 0; index < 5000; ++index) text += "x\n";
+    StringImpl impl{2, static_cast<unsigned>(text.size()), text.data(), StringImplFlag8Bit};
+    BorrowedString string{&impl};
+    SizeVector vector = Garbage();
+    g_watchedStart = reinterpret_cast<std::uintptr_t>(impl.data);
+    g_watchedBytes = text.size();
+    g_watchedTotal = 0;
+    GuestArena::GuestArenaSetHostReadHook_nid_no_patch(&CountReadHook);
+    const bool completed = _ZN9Inspector22ContentSearchUtilities11lineEndingsERKN3WTF6StringE(&vector, &string.value) == &vector;
+    GuestArena::GuestArenaSetHostReadHook_nid_no_patch(nullptr);
+    Require(completed);
+    Require(g_watchedTotal == text.size());
+    TestDeallocate(vector.buffer);
+}
+
 void TestFailures() {
     const std::string text = "a\nb";
     StringImpl impl{2, 3, text.data(), StringImplFlag8Bit};
@@ -221,6 +247,7 @@ int main() {
     RegisterPersistenceAllocator_nid_no_patch(&allocator);
     TestEndings();
     TestCapacity();
+    TestChunkCopies();
     TestFailures();
     RegisterPersistenceAllocator_nid_no_patch(nullptr);
     Require(liveAllocations.empty());

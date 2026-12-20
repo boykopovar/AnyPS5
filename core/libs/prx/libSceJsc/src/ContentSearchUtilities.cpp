@@ -69,7 +69,6 @@ using Jsc::WtfAbi::String;
 using Jsc::WtfAbi::StringImpl;
 using Jsc::WtfAbi::StringImplFlag8Bit;
 
-constexpr std::size_t NotFound = static_cast<std::size_t>(-1);
 constexpr std::size_t VectorMinCapacity = 16;
 constexpr std::size_t VectorMaxCapacity = std::numeric_limits<unsigned>::max() / sizeof(std::size_t);
 
@@ -94,27 +93,6 @@ struct Text {
     bool is8Bit;
 };
 
-std::size_t FindLineFeed(const Text& text, unsigned start) {
-    constexpr unsigned ChunkLength = 4096;
-    unsigned char narrow[ChunkLength];
-    char16_t wide[ChunkLength];
-    const auto* base = static_cast<const unsigned char*>(text.characters);
-    unsigned index = start;
-    while (index < text.length) {
-        const unsigned count = std::min(ChunkLength, text.length - index);
-        const ErrnoGuard savedErrno;
-        const bool copied = text.is8Bit ? GuestCopyIn_nid_no_patch(narrow, base + index, count)
-                                        : GuestCopyIn_nid_no_patch(wide, base + static_cast<std::size_t>(index) * sizeof(char16_t), count * sizeof(char16_t));
-        if (!copied) throw std::invalid_argument("Inspector::ContentSearchUtilities::lineEndings: unreadable string characters");
-        for (unsigned offset = 0; offset < count; ++offset) {
-            const char16_t unit = text.is8Bit ? static_cast<char16_t>(narrow[offset]) : wide[offset];
-            if (unit == u'\n') return index + offset;
-        }
-        index += count;
-    }
-    return NotFound;
-}
-
 void Append(std::vector<std::size_t>& values, std::size_t& capacity, std::size_t value) {
     if (values.size() == capacity) {
         const std::size_t expanded = std::max(values.size() + 1, std::max(VectorMinCapacity, capacity + capacity / 4 + 1));
@@ -132,11 +110,7 @@ extern "C" {
 SizeVector* APS5_VABI _ZN9Inspector22ContentSearchUtilities11lineEndingsERKN3WTF6StringE(SizeVector* result, const String* text) {
     if (!result) throw std::invalid_argument("Inspector::ContentSearchUtilities::lineEndings: null return storage");
     if (!text) throw std::invalid_argument("Inspector::ContentSearchUtilities::lineEndings requires a string");
-    const int savedResultErrno = errno;
-    const GuestArena::HostWrite resultWrite(result, sizeof(SizeVector));
-    const bool resultWritable = resultWrite.Open() && GuestWritable_nid_no_patch(result, sizeof(SizeVector));
-    errno = savedResultErrno;
-    if (!resultWritable)
+    if (!GuestWritable_nid_no_patch(result, sizeof(SizeVector)))
         throw std::invalid_argument("Inspector::ContentSearchUtilities::lineEndings: unwritable return storage");
 
     StringImpl* guestImpl = nullptr;
@@ -151,18 +125,29 @@ SizeVector* APS5_VABI _ZN9Inspector22ContentSearchUtilities11lineEndingsERKN3WTF
 
     std::vector<std::size_t> endings;
     std::size_t capacity = 0;
-    std::size_t start = 0;
-    while (start < view.length) {
-        std::size_t nextStart = FindLineFeed(view, static_cast<unsigned>(start));
-        if (nextStart == NotFound || nextStart == view.length - 1) {
-            Append(endings, capacity, view.length);
-            break;
+    if (!view.length) {
+        Append(endings, capacity, 0);
+    } else {
+        constexpr unsigned ChunkLength = 4096;
+        unsigned char narrow[ChunkLength];
+        char16_t wide[ChunkLength];
+        const auto* base = static_cast<const unsigned char*>(view.characters);
+        bool lastIsLineFeed = false;
+        for (unsigned index = 0; index < view.length; index += ChunkLength) {
+            const unsigned count = std::min(ChunkLength, view.length - index);
+            const ErrnoGuard savedErrno;
+            const bool copied = view.is8Bit ? GuestCopyIn_nid_no_patch(narrow, base + index, count)
+                                            : GuestCopyIn_nid_no_patch(wide, base + static_cast<std::size_t>(index) * sizeof(char16_t), count * sizeof(char16_t));
+            if (!copied) throw std::invalid_argument("Inspector::ContentSearchUtilities::lineEndings: unreadable string characters");
+            for (unsigned offset = 0; offset < count; ++offset) {
+                const char16_t unit = view.is8Bit ? static_cast<char16_t>(narrow[offset]) : wide[offset];
+                if (unit == u'\n') Append(endings, capacity, static_cast<std::size_t>(index) + offset + 1);
+            }
+            lastIsLineFeed = (view.is8Bit ? narrow[count - 1] : wide[count - 1]) == u'\n';
         }
-        nextStart += 1;
-        Append(endings, capacity, nextStart);
-        start = nextStart;
+        Append(endings, capacity, view.length);
+        if (!lastIsLineFeed) Append(endings, capacity, view.length);
     }
-    Append(endings, capacity, view.length);
 
     const auto* allocator = Jsc::WtfAbi::RegisteredFastMalloc();
     if (!allocator || !allocator->allocate || !allocator->deallocate)
@@ -170,7 +155,15 @@ SizeVector* APS5_VABI _ZN9Inspector22ContentSearchUtilities11lineEndingsERKN3WTF
     auto* buffer = static_cast<std::size_t*>(allocator->allocate(capacity * sizeof(std::size_t)));
     if (!buffer) throw std::bad_alloc();
     std::memcpy(buffer, endings.data(), endings.size() * sizeof(std::size_t));
-    *result = SizeVector{buffer, static_cast<unsigned>(capacity), static_cast<unsigned>(endings.size())};
+    try {
+        const GuestArena::HostWrite resultWrite(result, sizeof(SizeVector));
+        if (!resultWrite.Open())
+            throw std::invalid_argument("Inspector::ContentSearchUtilities::lineEndings: unwritable return storage");
+        *result = SizeVector{buffer, static_cast<unsigned>(capacity), static_cast<unsigned>(endings.size())};
+    } catch (...) {
+        allocator->deallocate(buffer);
+        throw;
+    }
     return result;
 }
 
