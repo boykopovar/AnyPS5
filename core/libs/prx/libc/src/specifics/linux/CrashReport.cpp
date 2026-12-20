@@ -3,6 +3,7 @@
 #include "prx/libc/include/ClwbEmulation.hpp"
 #include "prx/libc/include/Shutdown.hpp"
 #include "prx/libc/include/CrashText.hpp"
+#include "prx/libc/include/SyncTrace.hpp"
 #include "prx/libc/include/FailureReport.hpp"
 #include "prx/libc/include/HangWatchdogConfig.hpp"
 #include "prx/libc/include/LogFile.hpp"
@@ -355,6 +356,7 @@ void OnFatalSignal(int signal, siginfo_t* info, void* context) {
     if (!g_reporting.exchange(true, std::memory_order_acq_rel)) {
         Report(signal, info, static_cast<const ucontext_t*>(context));
         ReportCallTrace();
+        SyncTraceReportRing_nid_no_patch();
         g_reporting.store(false, std::memory_order_release);
     } else {
         const timespec pause{0, 1000000};

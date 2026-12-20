@@ -20,8 +20,19 @@
 #include <initializer_list>
 #include <limits>
 #include <random>
+#include <stdexcept>
 
 static void Require(bool value) { if (!value) std::abort(); }
+
+template<typename TCall>
+static bool Faults(TCall call) {
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        return std::string_view(error.what()).find("faults on") != std::string_view::npos;
+    }
+    return false;
+}
 
 static void SetTimeZone(const char* zone) {
 #ifdef _WIN32
@@ -112,6 +123,28 @@ static void SetConfFollowsTheMeasuredContract() {
     for (int index = 0; index < 1000; index++) {
         Require(sceRtcSetConf(0, 0, index, -2) == setConfInvalid && TimezoneIs(499, 0));
     }
+    const RtcTick leapDay{63844806896789000ull};
+    RtcTick convertedLocal{};
+    char localText[64];
+    Require(sceRtcSetConf(0, 0, 330, 0) == 0 && TimezoneIs(330, 0));
+    Require(sceRtcFormatRFC3339LocalTime(localText, &leapDay) == 0 && std::strcmp(localText, "2024-02-29T18:04:56.78+05:30") == 0);
+    Require(sceRtcFormatRFC2822LocalTime(localText, &leapDay) == 0 && std::strcmp(localText, "Thu, 29 Feb 2024 18:04:56 +0530") == 0);
+    Require(sceRtcFormatRFC3339PreciseLocalTime(localText, &leapDay, 2) == 0 && std::strcmp(localText, "2024-02-29T18:04:56.78+05:30") == 0);
+    Require(sceRtcConvertUtcToLocalTime(&leapDay, &convertedLocal) == 0 && convertedLocal.tick == leapDay.tick + 19800000000ull);
+    Require(sceRtcConvertLocalTimeToUtc(&convertedLocal, &convertedLocal) == 0 && convertedLocal.tick == leapDay.tick);
+    Require(sceRtcSetConf(0, 0, -300, 0) == 0 && TimezoneIs(-300, 0));
+    Require(sceRtcFormatRFC3339LocalTime(localText, &leapDay) == 0 && std::strcmp(localText, "2024-02-29T07:34:56.78-05:00") == 0);
+    Require(sceRtcFormatRFC2822LocalTime(localText, &leapDay) == 0 && std::strcmp(localText, "Thu, 29 Feb 2024 07:34:56 -0500") == 0);
+    Require(sceRtcConvertUtcToLocalTime(&leapDay, &convertedLocal) == 0 && convertedLocal.tick == leapDay.tick - 18000000000ull);
+    Require(sceRtcSetConf(0, 0, 720, -1) == 0 && TimezoneIs(720, 0));
+    Require(sceRtcFormatRFC3339LocalTime(localText, &leapDay) == 0 && std::strcmp(localText, "2024-03-01T00:34:56.78+12:00") == 0);
+    Require(sceRtcFormatRFC2822LocalTime(localText, &leapDay) == 0 && std::strcmp(localText, "Fri, 01 Mar 2024 00:34:56 +1200") == 0);
+    Require(sceRtcSetConf(0, 0, INT32_MAX, INT32_MAX) == 0 && TimezoneIs(INT32_MAX, INT32_MAX));
+    constexpr int invalidValue = static_cast<int>(0x80B50003);
+    Require(sceRtcFormatRFC3339LocalTime(localText, &leapDay) == invalidValue);
+    Require(sceRtcFormatRFC2822LocalTime(localText, &leapDay) == invalidValue);
+    Require(sceRtcFormatRFC3339PreciseLocalTime(localText, &leapDay, 2) == invalidValue);
+    Require(sceRtcConvertUtcToLocalTime(&leapDay, &convertedLocal) == invalidValue);
     ResetGuestTimezone_nid_no_patch();
     Require(TimezoneIs(host.tz_minuteswest, host.tz_dsttime));
     SetTimeZone("UTC0");
@@ -203,9 +236,7 @@ int main(int argc, char** argv) {
     Require(sceRtcCheckValid(&firstValid) == 0);
     Require(sceRtcCheckValid(&lastValid) == 0);
     Require(sceRtcCheckValid(nullptr) == invalidPointer);
-    errno = 71;
-    Require(sceRtcCheckValid(reinterpret_cast<const RtcDateTime*>(0x10)) == invalidPointer);
-    Require(errno == 71);
+    Require(Faults([] { sceRtcCheckValid(reinterpret_cast<const RtcDateTime*>(0x10)); }));
     RtcDateTime invalid = leapDay;
     invalid.year = 2023;
     Require(sceRtcCheckValid(&invalid) == invalidDay);
@@ -617,7 +648,9 @@ int main(int argc, char** argv) {
     Require(sceRtcTickAddMicroseconds(&result, nullptr, 1) == invalidPointer);
     const auto* unreadableTick = reinterpret_cast<const RtcTick*>(std::uintptr_t{0x10});
     auto* unwritableTick = reinterpret_cast<RtcTick*>(std::uintptr_t{0x10});
+    Require(Faults([&] { sceRtcTickAddTicks(unwritableTick, &source, 1); }));
     errno = 71;
+    Require(sceRtcTickAddTicks(&result, unreadableTick, 1) == invalidPointer && result.tick == 123 && errno == 71);
     Require(sceRtcTickAddSeconds(&result, unreadableTick, 1) == invalidPointer && result.tick == 123 && errno == 71);
     Require(sceRtcTickAddSeconds(unwritableTick, &source, 1) == invalidPointer && errno == 71);
     Require(sceRtcTickAddMonths(&result, unreadableTick, 1) == invalidPointer && result.tick == 123 && errno == 71);

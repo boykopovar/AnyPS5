@@ -2509,6 +2509,13 @@ class DiagnosticComparisonTests(unittest.TestCase):
         self.assertIn("unsupported instructions occurrences:", text)
         self.assertIn("V_EXAMPLE (VOP3, opcode value 4): 7 -> 1000", text)
 
+    def test_instruction_comparison_keeps_modifiers_visible(self):
+        before = self.run_summary(instructions=[dict(self.instruction(2), modifiers=["clamp"])])
+        now = self.run_summary(instructions=[dict(self.instruction(2), modifiers=[])])
+        text = self.render(before, now)
+        self.assertIn('only before: V_EXAMPLE (VOP3, opcode value 4, modifiers ["clamp"]): 2', text)
+        self.assertIn("only now: V_EXAMPLE (VOP3, opcode value 4, modifiers []): 2", text)
+
     def test_partial_function_lists_show_retained_and_omitted_counts(self):
         before = self.run_summary([self.missing("old", 1)], functions_omitted=3)
         now = self.run_summary([self.missing("new", 1)], functions_omitted=7)
@@ -2848,6 +2855,10 @@ class DiffEntriesTests(unittest.TestCase):
 
     def test_non_integer_counts_add_nothing(self):
         diff = title_run.diff_entries([{"a": 1, "n": "x"}], [{"a": 1, "n": 2.5}], ["a"], "n")
+        self.assertEqual(diff["both"], [{"a": 1, "before": 0, "now": 0}])
+
+    def test_boolean_counts_add_nothing(self):
+        diff = title_run.diff_entries([{"a": 1, "n": True}], [{"a": 1, "n": False}], ["a"], "n")
         self.assertEqual(diff["both"], [{"a": 1, "before": 0, "now": 0}])
 
     def test_empty_inputs_give_empty_lists(self):

@@ -293,6 +293,7 @@ void CountLeaseOutcome(bool synced, std::uint64_t batchSerial, bool writes);
 void FinishLeaseWork();
 void FinishLeaseWrites();
 bool LeaseWorkPending();
+bool LeaseWritesPending();
 bool LeaseWritesMayBePending();
 struct LeaseStats {
     std::uint64_t deferred = 0;

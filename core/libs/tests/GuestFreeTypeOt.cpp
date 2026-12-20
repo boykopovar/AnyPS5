@@ -11,9 +11,9 @@
 #include FT_MULTIPLE_MASTERS_H
 #include FT_OUTLINE_H
 #include FT_STROKER_H
-#include FT_TRIGONOMETRY_H
 #include FT_GLYPH_H
 #include <freetype/ftgxval.h>
+#include <freetype/ftotval.h>
 #include FT_MODULE_H
 #include FT_RENDER_H
 #include FT_TRUETYPE_TABLES_H
@@ -33,6 +33,7 @@
 #include <cstring>
 #include <exception>
 #include <random>
+#include <stdexcept>
 #include <string>
 #include <vector>
 #ifdef _WIN32
@@ -51,6 +52,7 @@ extern "C" {
 
 #if ANYPS5_FREETYPE_BUNDLED
 extern const FT_Module_Class gxv_module_class;
+extern const FT_Module_Class otv_module_class;
 #endif
 int (APS5_VABI *FreeTypeOtValidatorSetjmpTarget)(std::uint64_t*) = nullptr;
 [[gnu::returns_twice]] int APS5_VABI FreeTypeOtValidatorSetjmp(std::uint64_t* buffer);
@@ -126,6 +128,7 @@ struct ForwardedExports {
     decltype(&FT_New_Memory_Face_nid_postfix) newMemoryFace;
     decltype(&FT_Done_Face_nid_postfix) doneFace;
     decltype(&FT_Set_Pixel_Sizes_nid_postfix) pixelSizes;
+    decltype(&FT_Request_Size_nid_postfix) requestSize;
     decltype(&FT_Load_Glyph_nid_postfix) load;
     decltype(&FT_Has_PS_Glyph_Names_nid_postfix) hasGlyphNames;
     decltype(&FT_Get_Glyph_nid_postfix) getGlyph;
@@ -144,8 +147,13 @@ struct ForwardedExports {
     decltype(&FT_Open_Face_nid_postfix) open;
     decltype(&FT_GlyphSlot_Oblique_nid_postfix) oblique;
     decltype(&FT_GlyphSlot_Embolden_nid_postfix) embolden;
+    decltype(&FT_Render_Glyph_nid_postfix) renderGlyph;
     decltype(&FT_ClassicKern_Validate_nid_postfix) validateClassicKern;
     decltype(&FT_ClassicKern_Free_nid_postfix) freeClassicKern;
+    decltype(&FT_TrueTypeGX_Validate_nid_postfix) validateTrueTypeGx;
+    decltype(&FT_TrueTypeGX_Free_nid_postfix) freeTrueTypeGx;
+    decltype(&FT_OpenType_Validate_nid_postfix) validateOpenType;
+    decltype(&FT_OpenType_Free_nid_postfix) freeOpenType;
 };
 
 ForwardedExports forwarded;
@@ -294,13 +302,25 @@ void Libraries() {
             "reject a missing renderer");
     for (FreeType::GuestLibrary* queried : {library, static_cast<FreeType::GuestLibrary*>(nullptr)}) {
         std::array<std::int32_t, 3> actual{-1, -1, -1};
-        std::array<FT_Int, 3> expected{-1, -1, -1};
+        const std::array<std::int32_t, 3> expected = queried ? std::array<std::int32_t, 3>{2, 4, 11} : std::array<std::int32_t, 3>{};
         forwarded.version(queried, &actual[0], &actual[1], &actual[2]);
-        FT_Library_Version(queried ? native : nullptr, &expected[0], &expected[1], &expected[2]);
-        Require(actual[0] == expected[0] && actual[1] == expected[1] && actual[2] == expected[2], "library version");
+        Require(actual == expected, "library version");
         std::int32_t minor = -1;
         forwarded.version(queried, nullptr, &minor, nullptr);
         Require(minor == expected[1], "library minor version alone");
+        std::int32_t shared = -1;
+        forwarded.version(queried, &shared, &shared, &shared);
+        Require(shared == expected[2], "library version into one output");
+    }
+    {
+        std::array<std::int32_t, 3> untouched{-1, -1, -1};
+        bool refused = false;
+        try {
+            forwarded.version(reinterpret_cast<FreeType::GuestLibrary*>(std::uintptr_t{1}), &untouched[0], &untouched[1], &untouched[2]);
+        } catch (const std::invalid_argument& error) {
+            refused = std::strcmp(error.what(), "FT_Library_Version: unreadable library") == 0;
+        }
+        Require(refused && untouched == std::array<std::int32_t, 3>{-1, -1, -1}, "library version of an unreadable library");
     }
 
     GuestOutline outline{1, 2, nullptr, nullptr, nullptr, 3};
@@ -478,6 +498,139 @@ void ClassicKern() {
     Require(forwarded.finish(library) == 0 && FT_Done_FreeType(native) == 0, "release classic kern libraries");
 }
 
+void TrueTypeGxValidation() {
+    const std::map<std::string, std::vector<unsigned char>> layout{
+        {"feat", FontFixture::Words({1, 0, 0, 0, 0, 0})}, {"prop", FontFixture::Words({1, 0, 0, 0})}, {"trak", FontFixture::Words({1, 0, 0, 0, 0, 0})}};
+    auto malformed = layout;
+    malformed["trak"] = FontFixture::Words({1, 0, 1, 0, 0, 0});
+    const std::array<std::pair<std::size_t, const char*>, 3> indexes{{{FT_VALIDATE_feat_INDEX, "feat"}, {FT_VALIDATE_trak_INDEX, "trak"}, {FT_VALIDATE_prop_INDEX, "prop"}}};
+    FreeType::GuestLibrary* library = nullptr;
+    FT_Library native = nullptr;
+    Require(forwarded.init(&library) == 0 && library && FT_Init_FreeType(&native) == 0, "initialize TrueTypeGX validation libraries");
+#if ANYPS5_FREETYPE_BUNDLED
+    if (FT_Get_Module(native, "gxvalid") == nullptr) Require(FT_Add_Module(native, &gxv_module_class) == 0, "add the gxvalid module to the TrueTypeGX oracle library");
+#endif
+    const bool hasGx = FT_Get_Module(native, "gxvalid") != nullptr;
+    const auto unset = reinterpret_cast<const unsigned char*>(1);
+    const auto check = [&](const std::map<std::string, std::vector<unsigned char>>& tables, int expectedError) {
+        const std::vector<unsigned char> bytes = FontFixture::BuildFont(3, tables);
+        FreeType::GuestFaceRec* face = nullptr;
+        FT_Face oracle = nullptr;
+        Require(forwarded.newMemoryFace(library, bytes.data(), static_cast<std::int64_t>(bytes.size()), 0, &face) == 0 && face, "open TrueTypeGX guest face");
+        Require(FT_New_Memory_Face(native, bytes.data(), static_cast<FT_Long>(bytes.size()), 0, &oracle) == 0 && oracle, "open TrueTypeGX oracle face");
+        Require(forwarded.validateTrueTypeGx(face, FT_VALIDATE_GX, nullptr, FT_VALIDATE_GX_LENGTH) == FT_TrueTypeGX_Validate(oracle, FT_VALIDATE_GX, nullptr, FT_VALIDATE_GX_LENGTH),
+                "a TrueTypeGX validation without a table array was not rejected like the host");
+        for (const std::uint32_t flags : {static_cast<std::uint32_t>(FT_VALIDATE_GX), static_cast<std::uint32_t>(FT_VALIDATE_trak), 0u}) {
+            for (const std::uint32_t length : {0u, 8u, static_cast<std::uint32_t>(FT_VALIDATE_GX_LENGTH), static_cast<std::uint32_t>(FT_VALIDATE_GX_LENGTH + 2)}) {
+                std::array<const unsigned char*, FT_VALIDATE_GX_LENGTH + 3> actual{};
+                std::array<FT_Bytes, FT_VALIDATE_GX_LENGTH + 3> expected{};
+                actual.fill(unset);
+                expected.fill(unset);
+                const int result = forwarded.validateTrueTypeGx(face, flags, actual.data(), length);
+                Require(result == FT_TrueTypeGX_Validate(oracle, flags, expected.data(), length), "TrueTypeGX validation disagrees with the host");
+                const int expectedResult = !hasGx ? FT_Err_Unimplemented_Feature : (flags & FT_VALIDATE_trak) && length > FT_VALIDATE_trak_INDEX ? expectedError : 0;
+                Require(expectedResult < 0 ? result != 0 : result == expectedResult, "TrueTypeGX validation returned an unexpected error");
+                for (std::size_t index = 0; index < actual.size(); ++index) {
+                    Require((actual[index] == unset) == (expected[index] == unset) && (actual[index] == nullptr) == (expected[index] == nullptr),
+                            "TrueTypeGX table slot disagrees with the host");
+                    Require((actual[index] == unset) == (!hasGx || index >= length), "TrueTypeGX validation wrote the wrong table slots");
+                    if (actual[index] == unset || actual[index] == nullptr) continue;
+                    const auto found = std::find_if(indexes.begin(), indexes.end(), [&](const auto& entry) { return entry.first == index; });
+                    Require(result == 0 && found != indexes.end(), "TrueTypeGX validation returned an unexpected table");
+                    const auto& table = tables.at(found->second);
+                    Require(std::memcmp(actual[index], table.data(), table.size()) == 0 && std::memcmp(actual[index], expected[index], table.size()) == 0,
+                            "TrueTypeGX table differs from the fixture or the host");
+                    forwarded.freeTrueTypeGx(face, actual[index]);
+                    FT_TrueTypeGX_Free(oracle, expected[index]);
+                }
+            }
+        }
+        if (hasGx) {
+            bool faulted = false;
+            try {
+                forwarded.validateTrueTypeGx(face, FT_VALIDATE_GX, reinterpret_cast<const std::uint8_t**>(1), 2);
+            } catch (const std::exception& error) {
+                faulted = IsGuestFault(error);
+            }
+            Require(faulted, "TrueTypeGX validation did not fault on an inaccessible table array");
+        }
+        Require(forwarded.doneFace(face) == 0 && FT_Done_Face(oracle) == 0, "close TrueTypeGX faces");
+    };
+    check({}, 0);
+    check(layout, 0);
+    check(malformed, -1);
+    Require(forwarded.finish(library) == 0 && FT_Done_FreeType(native) == 0, "release TrueTypeGX validation libraries");
+}
+
+void OpenTypeValidation() {
+    const auto script = FontFixture::Words({1, 0, 10, 12, 14, 0, 0, 0});
+    const std::map<std::string, std::vector<unsigned char>> layout{{"BASE", FontFixture::Words({1, 0, 0, 0})}, {"GDEF", FontFixture::Words({1, 0, 0, 0, 0, 0})},
+                                                                   {"GPOS", script}, {"GSUB", script}, {"JSTF", FontFixture::Words({1, 0, 0})}};
+    auto malformed = layout;
+    malformed["GSUB"] = FontFixture::Words({2, 0, 10, 12, 14, 0, 0, 0});
+    const std::array<const char*, 5> tags{"BASE", "GDEF", "GPOS", "GSUB", "JSTF"};
+    FreeType::GuestLibrary* library = nullptr;
+    FT_Library native = nullptr;
+    Require(forwarded.init(&library) == 0 && library && FT_Init_FreeType(&native) == 0, "initialize OpenType validation libraries");
+#if ANYPS5_FREETYPE_BUNDLED
+    if (FT_Get_Module(native, "otvalid") == nullptr) Require(FT_Add_Module(native, &otv_module_class) == 0, "add the otvalid module to the OpenType oracle library");
+#endif
+    const bool hasOt = FT_Get_Module(native, "otvalid") != nullptr;
+    const auto unset = reinterpret_cast<const unsigned char*>(1);
+    const auto check = [&](const std::map<std::string, std::vector<unsigned char>>& tables, int expectedError) {
+        const std::vector<unsigned char> bytes = FontFixture::BuildFont(3, tables);
+        FreeType::GuestFaceRec* face = nullptr;
+        FT_Face oracle = nullptr;
+        Require(forwarded.newMemoryFace(library, bytes.data(), static_cast<std::int64_t>(bytes.size()), 0, &face) == 0 && face, "open OpenType guest face");
+        Require(FT_New_Memory_Face(native, bytes.data(), static_cast<FT_Long>(bytes.size()), 0, &oracle) == 0 && oracle, "open OpenType oracle face");
+        for (const std::uint32_t flags : {static_cast<std::uint32_t>(FT_VALIDATE_OT), static_cast<std::uint32_t>(FT_VALIDATE_GSUB | FT_VALIDATE_JSTF), 0u}) {
+            for (std::size_t missing = 0; missing <= tags.size(); ++missing) {
+                std::array<const unsigned char*, 5> actual{};
+                std::array<FT_Bytes, 5> expected{};
+                actual.fill(unset);
+                expected.fill(unset);
+                const auto slot = [&](auto& outputs, std::size_t index) { return index == missing ? nullptr : &outputs[index]; };
+                const int result = forwarded.validateOpenType(face, flags, slot(actual, 0), slot(actual, 1), slot(actual, 2), slot(actual, 3), slot(actual, 4));
+                Require(result == FT_OpenType_Validate(oracle, flags, slot(expected, 0), slot(expected, 1), slot(expected, 2), slot(expected, 3), slot(expected, 4)),
+                        "OpenType validation disagrees with the host");
+                const int expectedResult = missing < tags.size() ? FT_Err_Invalid_Argument
+                                           : !hasOt                ? FT_Err_Unimplemented_Feature
+                                           : (flags & FT_VALIDATE_GSUB) ? expectedError
+                                                                        : 0;
+                Require(expectedResult < 0 ? result != 0 : result == expectedResult, "OpenType validation returned an unexpected error");
+                for (std::size_t index = 0; index < tags.size(); ++index) {
+                    Require((actual[index] == unset) == (expected[index] == unset) && (actual[index] == nullptr) == (expected[index] == nullptr),
+                            "OpenType table output disagrees with the host");
+                    Require((actual[index] == unset) == (result != 0), "OpenType validation wrote the wrong outputs");
+                    const bool loaded = result == 0 && (flags & (FT_VALIDATE_BASE << index)) && tables.count(tags[index]) != 0;
+                    Require((actual[index] != nullptr && actual[index] != unset) == loaded, "OpenType validation returned an unexpected table");
+                    if (!loaded) continue;
+                    const auto& table = tables.at(tags[index]);
+                    Require(std::memcmp(actual[index], table.data(), table.size()) == 0 && std::memcmp(actual[index], expected[index], table.size()) == 0,
+                            "OpenType table differs from the fixture or the host");
+                    forwarded.freeOpenType(face, actual[index]);
+                    FT_OpenType_Free(oracle, expected[index]);
+                }
+            }
+        }
+        if (hasOt) {
+            std::array<const unsigned char*, 4> outputs{};
+            bool faulted = false;
+            try {
+                forwarded.validateOpenType(face, FT_VALIDATE_BASE, &outputs[0], &outputs[1], &outputs[2], &outputs[3], reinterpret_cast<const std::uint8_t**>(1));
+            } catch (const std::exception& error) {
+                faulted = IsGuestFault(error);
+            }
+            Require(faulted, "OpenType validation did not fault on an inaccessible output");
+        }
+        Require(forwarded.doneFace(face) == 0 && FT_Done_Face(oracle) == 0, "close OpenType faces");
+    };
+    check({}, 0);
+    check(layout, 0);
+    check(malformed, -1);
+    Require(forwarded.finish(library) == 0 && FT_Done_FreeType(native) == 0, "release OpenType validation libraries");
+}
+
 void Synthesis() {
     const std::vector<unsigned char> bytes = SquareGlyphFont('A', 700);
     FreeType::GuestLibrary* library = nullptr;
@@ -490,7 +643,7 @@ void Synthesis() {
     FreeType::GuestFaceRec* face = nullptr;
     Require(forwarded.open(library, nullptr, 0, &face) == FT_Err_Invalid_Argument && face == nullptr, "open face without arguments");
     Require(forwarded.open(nullptr, &args, 0, &face) == FT_Err_Invalid_Library_Handle && face == nullptr, "open face without library");
-    for (const bool embolden : {false, true}) {
+    {
         Require(forwarded.open(library, &args, 0, &face) == 0 && face && face->glyph, "open memory face through FT_Open_Face");
         FT_Face oracle = nullptr;
         Require(FT_New_Memory_Face(native, bytes.data(), static_cast<FT_Long>(bytes.size()), 0, &oracle) == 0, "open synthesis oracle face");
@@ -499,13 +652,8 @@ void Synthesis() {
         Require(forwarded.load(face, 1, FT_LOAD_DEFAULT) == 0 && FT_Load_Glyph(oracle, 1, FT_LOAD_DEFAULT) == 0, "load synthesis glyph");
         Require(oracle->glyph->outline.n_points > 0, "synthesis glyph has an outline");
         std::vector<FT_Vector> before(oracle->glyph->outline.points, oracle->glyph->outline.points + oracle->glyph->outline.n_points);
-        if (embolden) {
-            forwarded.embolden(face->glyph);
-            FT_GlyphSlot_Embolden(oracle->glyph);
-        } else {
-            forwarded.oblique(face->glyph);
-            FT_GlyphSlot_Oblique(oracle->glyph);
-        }
+        forwarded.oblique(face->glyph);
+        FT_GlyphSlot_Oblique(oracle->glyph);
         const FreeType::GuestGlyphSlotRec& actual = *face->glyph;
         const FT_GlyphSlot expected = oracle->glyph;
         Require(actual.advance.x == expected->advance.x && actual.advance.y == expected->advance.y, "synthesized advance");
@@ -525,6 +673,87 @@ void Synthesis() {
     forwarded.oblique(nullptr);
     forwarded.embolden(nullptr);
     Require(forwarded.finish(library) == 0 && FT_Done_FreeType(native) == 0, "release synthesis libraries");
+}
+
+void Emboldening() {
+    const std::vector<unsigned char> bytes = SquareGlyphFont('A', 700);
+    FreeType::GuestLibrary* library = nullptr;
+    FreeType::GuestFaceRec* face = nullptr;
+    Require(forwarded.init(&library) == 0 && forwarded.newMemoryFace(library, bytes.data(), static_cast<std::int64_t>(bytes.size()), 0, &face) == 0 &&
+                face && face->glyph,
+            "open emboldening face");
+    FreeType::GuestGlyphSlotRec* const slot = face->glyph;
+    const auto same = [slot](const std::array<std::int64_t, 9>& metrics, const std::vector<GuestVector>& points) {
+        const auto& actual = slot->metrics;
+        bool equal = std::array<std::int64_t, 9>{actual.width, actual.height, actual.horiBearingX, actual.horiBearingY, actual.horiAdvance,
+                                                 actual.vertBearingX, actual.vertBearingY, actual.vertAdvance, slot->advance.x} == metrics &&
+                     slot->advance.y == 0 && slot->outline.n_points == points.size();
+        for (std::size_t index = 0; equal && index < points.size(); ++index) {
+            equal = slot->outline.points[index].x == points[index].x && slot->outline.points[index].y == points[index].y;
+        }
+        return equal;
+    };
+
+    Require(forwarded.pixelSizes(face, 18, 18) == 0 && forwarded.load(face, 1, FT_LOAD_DEFAULT) == 0, "load the 18 pixel glyph");
+    forwarded.embolden(slot);
+    const std::array<std::int64_t, 9> bold18{688, 880, 64, 832, 880, -384, 192, 1200, 880};
+    Require(same(bold18, {{115, 0}, {115, 854}, {739, 854}, {739, 0}}), "emboldening by FT_MulFix(units_per_EM, y_scale) / 24 keeps horiBearingY");
+    Require(forwarded.renderGlyph(slot, FT_RENDER_MODE_NORMAL) == 0 && slot->format == FT_GLYPH_FORMAT_BITMAP, "render the emboldened glyph");
+    const auto& rendered = slot->metrics;
+    Require(rendered.width == 688 && rendered.height == 880 && rendered.horiBearingY == 832 && rendered.vertAdvance == 1200 && slot->advance.x == 880,
+            "rendering keeps the emboldened metrics");
+
+    Require(forwarded.pixelSizes(face, 16, 16) == 0 && forwarded.load(face, 1, FT_LOAD_DEFAULT) == 0 && slot->outline.n_points == 4, "load the 16 pixel glyph");
+    const GuestVector quadrilateral[] = {{0, 0}, {640, 0}, {640, 60}, {600, 20}};
+    for (std::size_t index = 0; index < 4; ++index) slot->outline.points[index] = quadrilateral[index];
+    forwarded.embolden(slot);
+    Require(same({618, 810, 64, 768, 746, -320, 192, 1066, 746}, {{21, 21}, {682, 0}, {682, 130}, {612, 62}}),
+            "emboldening moves points along the 2.4.11 bisector");
+
+    Require(forwarded.pixelSizes(face, 24, 24) == 0 && forwarded.load(face, 1, FT_LOAD_RENDER) == 0 && slot->format == FT_GLYPH_FORMAT_BITMAP,
+            "load the 24 pixel bitmap");
+    const FreeType::GuestGlyphSlotRec before = *slot;
+    forwarded.embolden(slot);
+    Require(slot->bitmap.width == before.bitmap.width + 1 && slot->bitmap.rows == before.bitmap.rows + 1 && slot->bitmap_top == before.bitmap_top + 1 &&
+                slot->metrics.width == before.metrics.width + 64 && slot->metrics.height == before.metrics.height + 64 &&
+                slot->metrics.horiBearingY == before.metrics.horiBearingY && slot->metrics.horiAdvance == before.metrics.horiAdvance + 64 &&
+                slot->metrics.vertAdvance == before.metrics.vertAdvance + 64 && slot->advance.x == before.advance.x + 64,
+            "a bitmap grows by the 2.4.11 strength rounded down to whole pixels");
+
+    if constexpr (sizeof(FT_Long) == sizeof(std::int64_t)) {
+        Require(forwarded.pixelSizes(face, 18, 18) == 0 && forwarded.load(face, 1, FT_LOAD_DEFAULT) == 0 && slot->format == FT_GLYPH_FORMAT_OUTLINE,
+                "reload the 18 pixel glyph");
+        const FreeType::GuestSizeRequestRec huge{FT_SIZE_REQUEST_TYPE_NOMINAL, 0, 3 * (std::int64_t{1} << 46), 0, 0};
+        Require(forwarded.requestSize(face, &huge) == FT_Err_Invalid_Pixel_Size && face->size->metrics.y_scale == 13835058055282164,
+                "a failed size request leaves its scale");
+        const FreeType::GuestGlyphSlotRec loaded = *slot;
+        const std::vector<GuestVector> loadedPoints(slot->outline.points, slot->outline.points + slot->outline.n_points);
+        bool overflowed = false;
+        try {
+            forwarded.embolden(slot);
+        } catch (const std::exception& error) {
+            overflowed = std::strstr(error.what(), "signed 64-bit overflow") != nullptr;
+        }
+        bool samePoints = slot->outline.n_points == loadedPoints.size();
+        for (std::size_t index = 0; samePoints && index < loadedPoints.size(); ++index) {
+            samePoints = slot->outline.points[index].x == loadedPoints[index].x && slot->outline.points[index].y == loadedPoints[index].y;
+        }
+        Require(overflowed && std::memcmp(&loaded.metrics, &slot->metrics, sizeof(loaded.metrics)) == 0 && slot->advance.x == loaded.advance.x && samePoints,
+                "a strength whose FT_MulFix product overflows throws and leaves the slot");
+
+        Require(forwarded.pixelSizes(face, 24, 24) == 0 && forwarded.load(face, 1, FT_LOAD_RENDER) == 0 && slot->format == FT_GLYPH_FORMAT_BITMAP &&
+                    slot->bitmap.buffer && slot->bitmap.rows > 0,
+                "reload the 24 pixel bitmap");
+        const FreeType::GuestSizeRequestRec tall{FT_SIZE_REQUEST_TYPE_NOMINAL, 0, std::int64_t{1} << 44, 0, 0};
+        Require(forwarded.requestSize(face, &tall) == FT_Err_Invalid_Pixel_Size && face->size->metrics.y_scale == 1152921504606847,
+                "a failed size request leaves a scale whose vertical strength passes FT_INT_MAX pixels");
+        const FreeType::GuestGlyphSlotRec rendered = *slot;
+        const std::vector<unsigned char> pixels(slot->bitmap.buffer, slot->bitmap.buffer + std::size_t{slot->bitmap.rows} * static_cast<std::size_t>(slot->bitmap.pitch));
+        forwarded.embolden(slot);
+        Require(std::memcmp(&rendered, slot, sizeof(rendered)) == 0 && std::equal(pixels.begin(), pixels.end(), slot->bitmap.buffer),
+                "a bitmap strength past FT_INT_MAX pixels leaves the slot and its buffer");
+    }
+    Require(forwarded.doneFace(face) == 0 && forwarded.finish(library) == 0, "release emboldening face and library");
 }
 
 void Variations() {
@@ -624,17 +853,26 @@ void TrackKerning(const TrackKerningExports& api) {
 }
 
 void Trigonometry() {
-    std::mt19937 random(0x0F7u);
-    std::uniform_int_distribution<std::int32_t> angles(INT32_MIN, INT32_MAX);
-    for (int sample = 0; sample < 4096; ++sample) {
-        const std::int32_t angle = angles(random);
-        Require(ot.sin(angle) == FT_Sin(angle), "FT_Sin");
-        Require(static_cast<std::int32_t>(ot.tan(angle)) == FT_Tan(angle), "FT_Tan");
-        FT_Vector expected{};
+    struct Case {
+        std::int64_t angle;
+        std::int64_t sine;
+        std::int64_t tangent;
+        GuestVector unit;
+    };
+    constexpr std::int64_t degree = 1 << 16;
+    const std::array<Case, 5> cases{{
+        {0, 0, 0, {65536, -1}},
+        {30 * degree, 32768, 37837, {56755, 32768}},
+        {45 * degree, 46340, 65536, {46340, 46340}},
+        {120 * degree, 56755, -113512, {-32769, 56755}},
+        {-30 * degree, -32768, -37837, {56755, -32769}},
+    }};
+    for (const Case& test : cases) {
+        Require(ot.sin(test.angle) == test.sine, "FT_Sin follows FreeType 2.4.11");
+        Require(ot.tan(test.angle) == test.tangent, "FT_Tan follows FreeType 2.4.11");
         GuestVector actual{};
-        FT_Vector_Unit(&expected, angle);
-        ot.vectorUnit(&actual, angle);
-        Require(actual.x == expected.x && actual.y == expected.y, "FT_Vector_Unit");
+        ot.vectorUnit(&actual, test.angle);
+        Require(actual.x == test.unit.x && actual.y == test.unit.y, "FT_Vector_Unit follows FreeType 2.4.11");
     }
 }
 
@@ -802,6 +1040,30 @@ void Outlines() {
     Require(ot.orientation(&outline) == FT_Outline_Get_Orientation(&native), "orientation");
     Require(ot.orientation(&outline) == FT_ORIENTATION_POSTSCRIPT, "counter-clockwise outline");
     Require(ot.orientation(nullptr) == FT_ORIENTATION_TRUETYPE, "null outline orientation");
+
+    constexpr std::int64_t largeOffset = 0x1000100;
+    std::vector<GuestVector> translated{{largeOffset, largeOffset}, {largeOffset + 640, largeOffset},
+                                        {largeOffset + 640, largeOffset + 640}, {largeOffset, largeOffset + 640}};
+    std::vector<unsigned char> translatedTags(4, FT_CURVE_TAG_ON);
+    std::vector<std::uint16_t> translatedContours{3};
+    GuestOutline translatedOutline{1, 4, translated.data(), translatedTags.data(), translatedContours.data(), 0};
+    Require(ot.orientation(&translatedOutline) == FT_ORIENTATION_POSTSCRIPT, "translated counter-clockwise outline");
+
+    std::vector<GuestVector> reversed(translated.rbegin(), translated.rend());
+    GuestOutline reversedOutline{1, 4, reversed.data(), translatedTags.data(), translatedContours.data(), 0};
+    Require(ot.orientation(&reversedOutline) == FT_ORIENTATION_TRUETYPE, "reversed translated clockwise outline");
+
+    std::vector<GuestVector> degenerate{{largeOffset, largeOffset}, {largeOffset + 320, largeOffset}, {largeOffset + 640, largeOffset}};
+    std::vector<std::uint16_t> degenerateContours{2};
+    GuestOutline degenerateOutline{1, 3, degenerate.data(), translatedTags.data(), degenerateContours.data(), 0};
+    Require(ot.orientation(&degenerateOutline) == FT_ORIENTATION_NONE, "degenerate translated outline");
+
+    GuestOutline emptyOutline{};
+    Require(ot.orientation(&emptyOutline) == FT_ORIENTATION_TRUETYPE, "empty outline orientation");
+    GuestOutline zeroContours{0, 4, translated.data(), nullptr, nullptr, 0};
+    Require(ot.orientation(&zeroContours) == FT_ORIENTATION_NONE, "zero contour outline orientation");
+    GuestOutline negativePoints{1, 0x8000, nullptr, nullptr, nullptr, 0};
+    Require(ot.orientation(&negativePoints) == FT_ORIENTATION_TRUETYPE, "signed negative point count orientation");
 
     for (const auto [shift, delta] : {std::pair{0, std::int64_t{0}}, std::pair{2, std::int64_t{-7}}}) {
         Events actual;
@@ -1061,6 +1323,22 @@ int main(int argc, char** argv) {
     Require(forwarded.validateClassicKern(nullptr, 0, nullptr) == FT_ClassicKern_Validate(nullptr, 0, nullptr), "a classic kern validation of a missing face was not rejected like the host");
     forwarded.freeClassicKern(nullptr, nullptr);
 #ifdef _WIN32
+    Resolve(forwarded.validateTrueTypeGx, library, patched, "4+SScYDT5Pg", "FT_TrueTypeGX_ValidateForward_nid_no_patch");
+    Resolve(forwarded.freeTrueTypeGx, library, patched, "4xG87W9dTSg", "FT_TrueTypeGX_FreeForward_nid_no_patch");
+    Resolve(forwarded.validateOpenType, library, patched, "g8eLxL9VAhU", "FT_OpenType_ValidateForward_nid_no_patch");
+    Resolve(forwarded.freeOpenType, library, patched, "C-PpdS5zris", "FT_OpenType_FreeForward_nid_no_patch");
+#else
+    Resolve(forwarded.validateTrueTypeGx, library, patched, "4+SScYDT5Pg", "FT_TrueTypeGX_Validate_nid_postfix");
+    Resolve(forwarded.freeTrueTypeGx, library, patched, "4xG87W9dTSg", "FT_TrueTypeGX_Free_nid_postfix");
+    Resolve(forwarded.validateOpenType, library, patched, "g8eLxL9VAhU", "FT_OpenType_Validate_nid_postfix");
+    Resolve(forwarded.freeOpenType, library, patched, "C-PpdS5zris", "FT_OpenType_Free_nid_postfix");
+#endif
+    Require(forwarded.validateTrueTypeGx(nullptr, 0, nullptr, 0) == FT_TrueTypeGX_Validate(nullptr, 0, nullptr, 0), "a TrueTypeGX validation of a missing face was not rejected like the host");
+    forwarded.freeTrueTypeGx(nullptr, nullptr);
+    Require(forwarded.validateOpenType(nullptr, 0, nullptr, nullptr, nullptr, nullptr, nullptr) == FT_OpenType_Validate(nullptr, 0, nullptr, nullptr, nullptr, nullptr, nullptr),
+            "an OpenType validation of a missing face was not rejected like the host");
+    forwarded.freeOpenType(nullptr, nullptr);
+#ifdef _WIN32
     void* guestLibc = GetModuleHandleA("libc.prx");
 #else
     void* guestLibc = library;
@@ -1072,8 +1350,9 @@ int main(int argc, char** argv) {
     ValidatorErrors(validatorError);
     ValidatorErrorStoresBeforeFault(validatorError);
     if (forwards) {
-        Resolve(forwarded.version, library, patched, "5qqbXOGlHw4", "FT_Library_Version_nid_postfix");
+        Resolve(forwarded.version, library, patched, "5qqbXOGlHw4", "sceFreeTypeOtLibraryVersion_nid_no_patch");
         Resolve(forwarded.pixelSizes, library, patched, "lJxMIwj81SQ", "FT_Set_Pixel_Sizes_nid_postfix");
+        Resolve(forwarded.requestSize, library, patched, "PaDk9bdmdhU", "FT_Request_Size_nid_postfix");
         Resolve(forwarded.load, library, patched, "M156RuYoUbU", "FT_Load_Glyph_nid_postfix");
         Resolve(forwarded.hasGlyphNames, library, patched, "x8y0qzLiYOU", "FT_Has_PS_Glyph_Names_nid_postfix");
         Resolve(forwarded.getGlyph, dependency, patched, "eMKHL+Cj50k", "FT_Get_Glyph_nid_postfix");
@@ -1091,12 +1370,16 @@ int main(int argc, char** argv) {
         Resolve(forwarded.removeModule, library, patched, "5ipBcLYVc2k", "FT_Remove_Module_nid_postfix");
         Resolve(forwarded.open, library, patched, "OeNH41MA2Vs", "FT_Open_Face_nid_postfix");
         Resolve(forwarded.oblique, library, patched, "wBKAYO7yEXw", "FT_GlyphSlot_Oblique_nid_postfix");
-        Resolve(forwarded.embolden, library, patched, "73vg+nRH68g", "FT_GlyphSlot_Embolden_nid_postfix");
+        Resolve(forwarded.embolden, library, patched, "73vg+nRH68g", "sceFreeTypeOtGlyphSlotEmbolden_nid_no_patch");
+        Resolve(forwarded.renderGlyph, library, patched, "TCRmigbq7lc", "FT_Render_Glyph_nid_postfix");
         Libraries();
         Reallocations();
         Glyphs();
         ClassicKern();
+        TrueTypeGxValidation();
+        OpenTypeValidation();
         Synthesis();
+        Emboldening();
     }
     AttachMetrics(library, dependency, patched);
     Resolve(variations.mmBlend, library, patched, "zetC8Tp1S8w", "sceFreeTypeOtSetMMBlendCoordinates_nid_no_patch");
@@ -1119,9 +1402,9 @@ int main(int argc, char** argv) {
     Resolve(track.newMemoryFace, dependency, patched, "40Wa2neSLM0", "FT_New_Memory_Face_nid_postfix");
     Resolve(track.doneFace, dependency, patched, "OgFczHko0w8", "FT_Done_Face_nid_postfix");
     TrackKerning(track);
-    Resolve(ot.sin, library, patched, "L1uHkWTazkI", "FT_Sin_nid_postfix");
-    Resolve(ot.tan, library, patched, "dojyaLKzKN0", "FT_Tan_nid_postfix");
-    Resolve(ot.vectorUnit, library, patched, "3WpTQrvGUcU", "FT_Vector_Unit_nid_postfix");
+    Resolve(ot.sin, library, patched, "L1uHkWTazkI", "sceFreeTypeOtSin_nid_no_patch");
+    Resolve(ot.tan, library, patched, "dojyaLKzKN0", "sceFreeTypeOtTan_nid_no_patch");
+    Resolve(ot.vectorUnit, library, patched, "3WpTQrvGUcU", "sceFreeTypeOtVectorUnit_nid_no_patch");
     decltype(&FT_Face_GetCharVariantIndex_nid_postfix) charVariantIndex = nullptr;
 #ifdef _WIN32
     Resolve(charVariantIndex, library, patched, "dPcZ76eZb64", "FT_Face_GetCharVariantIndexForward_nid_no_patch");
@@ -1129,7 +1412,7 @@ int main(int argc, char** argv) {
     Resolve(charVariantIndex, library, patched, "dPcZ76eZb64", "FT_Face_GetCharVariantIndex_nid_postfix");
 #endif
     CharVariantIndex(charVariantIndex);
-    Resolve(ot.orientation, library, patched, "weVsBCT+TTQ", "FT_Outline_Get_Orientation_nid_postfix");
+    Resolve(ot.orientation, library, patched, "weVsBCT+TTQ", "sceFreeTypeOtOutlineGetOrientation_nid_no_patch");
     Resolve(ot.copy, library, patched, "Bhm8Injl0KA", "FT_Outline_Copy_nid_postfix");
     decltype(&FT_Get_Multi_Master_nid_postfix) multiMaster = nullptr;
 #ifdef _WIN32
