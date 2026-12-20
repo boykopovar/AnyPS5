@@ -3,6 +3,7 @@
 #include "prx/libkernel/DirectMemory/DirectMemory.hpp"
 #include "prx/libc/include/General.hpp"
 #include "SceTypes.hpp"
+#include "tests/CommandLineArgument.hpp"
 #include <cerrno>
 #include <chrono>
 #include <cstdint>
@@ -15,6 +16,16 @@
 #include <string_view>
 
 static void Require(bool value) { if (!value) std::abort(); }
+
+template<typename TCall>
+static bool Faults(TCall call) {
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        return std::string_view(error.what()).find("faults on") != std::string_view::npos;
+    }
+    return false;
+}
 
 struct AppInfo {
     std::uint32_t appId;
@@ -36,18 +47,18 @@ static void WriteParamSfo(const std::filesystem::path& path) {
     std::ofstream(path, std::ios::binary).write(reinterpret_cast<const char*>(bytes), sizeof(bytes));
 }
 
-static int RunSelf(const char* program, std::string_view mode, const std::filesystem::path& directory) {
-    const std::string arguments = "\"" + std::string(program) + "\" " + std::string(mode) + " \"" + directory.string() + "\"";
+static int RunSelf(const std::filesystem::path& program, std::string_view mode, const std::filesystem::path& directory) {
 #ifdef _WIN32
-    const std::string command = "\"" + arguments + "\"";
+    const std::wstring arguments = L"\"" + program.native() + L"\" " + std::filesystem::path(std::string(mode)).native() + L" \"" + directory.native() + L"\"";
+    return _wsystem((L"\"" + arguments + L"\"").c_str());
 #else
-    const std::string command = arguments;
+    return std::system(("\"" + program.string() + "\" " + std::string(mode) + " \"" + directory.string() + "\"").c_str());
 #endif
-    return std::system(command.c_str());
 }
 
 static std::filesystem::path EnterTemporaryRoot(std::string_view name) {
-    const auto root = std::filesystem::temp_directory_path() / (std::string(name) + std::to_string(getpid_nid_postfix()));
+    auto root = std::filesystem::temp_directory_path() / (std::string(name) + std::to_string(getpid_nid_postfix()));
+    root += u8"_\u00e9\u6e2c";
     std::filesystem::remove_all(root);
     std::filesystem::create_directories(root);
     std::filesystem::current_path(root);
@@ -56,7 +67,7 @@ static std::filesystem::path EnterTemporaryRoot(std::string_view name) {
 
 int main(int argc, char** argv) {
     if (argc == 3 && std::string_view(argv[1]) == "--without-param-json") {
-        std::filesystem::current_path(argv[2]);
+        std::filesystem::current_path(ArgumentPath(argv, 2));
         AppInfo info{};
         try { sceKernelGetAppInfo(getpid_nid_postfix(), &info); }
         catch (const std::runtime_error& error) {
@@ -65,7 +76,7 @@ int main(int argc, char** argv) {
         return 1;
     }
     if (argc == 3 && std::string_view(argv[1]) == "--with-param-sfo") {
-        std::filesystem::current_path(argv[2]);
+        std::filesystem::current_path(ArgumentPath(argv, 2));
         AppInfo info{};
         Require(sceKernelGetAppInfo(getpid_nid_postfix(), &info) == 0);
         Require(std::strcmp(info.titleId, "CUSA00000") == 0);
@@ -111,16 +122,18 @@ int main(int argc, char** argv) {
     Require(errno == 71);
     std::filesystem::current_path(previous);
     std::filesystem::remove_all(root);
-    const auto empty = std::filesystem::temp_directory_path() / ("guest_app_info_empty_" + std::to_string(self));
+    auto empty = std::filesystem::temp_directory_path() / ("guest_app_info_empty_" + std::to_string(self));
+    empty += u8"_\u00e9\u6e2c";
     std::filesystem::remove_all(empty);
     std::filesystem::create_directories(empty);
-    Require(RunSelf(argv[0], "--without-param-json", empty) == 0);
+    Require(RunSelf(ArgumentPath(argv, 0), "--without-param-json", empty) == 0);
     std::filesystem::remove_all(empty);
-    const auto sfo = std::filesystem::temp_directory_path() / ("guest_app_info_sfo_" + std::to_string(self));
+    auto sfo = std::filesystem::temp_directory_path() / ("guest_app_info_sfo_" + std::to_string(self));
+    sfo += u8"_\u00e9\u6e2c";
     std::filesystem::remove_all(sfo);
     std::filesystem::create_directories(sfo / "app0" / "sce_sys");
     WriteParamSfo(sfo / "app0" / "sce_sys" / "param.sfo");
-    Require(RunSelf(argv[0], "--with-param-sfo", sfo) == 0);
+    Require(RunSelf(ArgumentPath(argv, 0), "--with-param-sfo", sfo) == 0);
     std::filesystem::remove_all(sfo);
 
     Require(sceKernelUuidCreate(nullptr) == SCE_KERNEL_ERROR_EINVAL);
@@ -152,7 +165,7 @@ int main(int argc, char** argv) {
     }
 
     Require(sceKernelCreateUuidV4(nullptr) == SCE_KERNEL_ERROR_EINVAL);
-    Require(sceKernelCreateUuidV4(reinterpret_cast<std::uint8_t*>(0x10)) == SCE_KERNEL_ERROR_EFAULT);
+    Require(Faults([] { sceKernelCreateUuidV4(reinterpret_cast<std::uint8_t*>(0x10)); }));
     std::uint8_t third[16]{};
     std::uint8_t fourth[16]{};
     Require(sceKernelCreateUuidV4(third) == 0 && sceKernelCreateUuidV4(fourth) == 0);

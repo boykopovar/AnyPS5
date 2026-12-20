@@ -301,6 +301,13 @@ void GuestPointers() {
     Input input{u"u0041", {}};
     RequireRejected([&] { u_unescapeAt_nid_postfix(Read_nid_no_patch, reinterpret_cast<std::int32_t*>(std::uintptr_t{0x10}), 5, &input); });
     RequireRejected([&] { u_unescapeAt_nid_postfix(Read_nid_no_patch, offset, 5, &input); });
+    std::int32_t validOffset = 0;
+    auto* nonExecCallback = reinterpret_cast<Icu::UnescapeCharacterAt>(readOnly.Tail(32));
+    RequireRejected([&] { u_unescapeAt_nid_postfix(nonExecCallback, &validOffset, 5, &input); });
+    Require(validOffset == 0);
+    GuardedPage straddling;
+    auto* straddlingOffset = reinterpret_cast<std::int32_t*>(straddling.Tail(2));
+    RequireRejected([&] { u_unescapeAt_nid_postfix(Read_nid_no_patch, straddlingOffset, 5, &input); });
     Require(input.positions.empty());
 }
 

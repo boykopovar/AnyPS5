@@ -7,4 +7,10 @@ endif()
 
 if(BUILD_TESTING)
     agc_add_spirv_mode_tests(agc_spirv_optimizer_tests)
+    if(TARGET agc_spirv_optimizer_tests)
+        add_test(NAME agc_spirv_optimizer_duplicate_ballots_none COMMAND ${CMAKE_COMMAND} -E env
+                ANYPS5_NO_SHADER_CACHE=1 APS5_SPIRV_OPT=none "$<TARGET_FILE:agc_spirv_optimizer_tests>" --none-duplicate-ballots)
+        set_tests_properties(agc_spirv_optimizer_duplicate_ballots_none PROPERTIES
+                TIMEOUT 30 SKIP_RETURN_CODE 77 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+    endif()
 endif()

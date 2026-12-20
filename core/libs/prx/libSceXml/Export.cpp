@@ -17,8 +17,10 @@
 #include "prx/libc/include/General.hpp"
 #include <cstring>
 #include <atomic>
+#include <new>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace {
 
@@ -38,7 +40,7 @@ struct XmlAllocatorWrapper {
 
 static_assert(sizeof(XmlAllocatorWrapper) == XmlAllocatorWrapperSize);
 
-int g_xmlActiveInitializers = 0;
+std::atomic<XmlHandle*> g_xmlInitializerClaim = nullptr;
 XmlAllocatorWrapper* g_xmlAllocatorWrapper = nullptr;
 std::atomic<int> g_xmlEngineUsers = 0;
 void* g_xmlEngineState = nullptr;
@@ -53,6 +55,25 @@ void XmlDeallocate(XmlMemAllocator* allocator, void* pointer, void* userData) {
     allocator->vtable->deallocate(allocator, pointer, userData);
 }
 
+struct ActiveInitializerGate {
+    XmlHandle* claim = nullptr;
+
+    explicit ActiveInitializerGate(XmlHandle* claimed) : claim(claimed) {}
+
+    ~ActiveInitializerGate() {
+        if (claim == nullptr) return;
+        XmlHandle* expected = claim;
+        g_xmlInitializerClaim.compare_exchange_strong(expected, nullptr);
+    }
+
+    ActiveInitializerGate(const ActiveInitializerGate&) = delete;
+    ActiveInitializerGate& operator=(const ActiveInitializerGate&) = delete;
+
+    void release() noexcept {
+        claim = nullptr;
+    }
+};
+
 int XmlEngineAcquire() {
     if (g_xmlEngineUsers.fetch_add(1) != 0) return 0;
     g_xmlEngineState = XmlAllocate(g_xmlEngineAllocator, XmlEngineStateSize, g_xmlEngineUserData);
@@ -65,6 +86,43 @@ void XmlEngineRelease() {
     if (g_xmlEngineUsers.fetch_sub(1) != 1) return;
     if (g_xmlEngineState != nullptr) XmlDeallocate(g_xmlEngineAllocator, g_xmlEngineState, g_xmlEngineUserData);
     g_xmlEngineState = nullptr;
+}
+
+struct XmlWrapperOwner {
+    void* impl;
+    XmlAllocatorWrapper* wrapper;
+};
+
+std::vector<XmlWrapperOwner> g_xmlWrapperOwners;
+
+bool RegisterWrapperOwner(void* impl, XmlAllocatorWrapper* wrapper) {
+    for (XmlWrapperOwner& owner : g_xmlWrapperOwners) {
+        if (owner.impl == impl) {
+            owner.wrapper = wrapper;
+            return true;
+        }
+    }
+    try {
+        g_xmlWrapperOwners.push_back({impl, wrapper});
+    } catch (const std::bad_alloc&) {
+        return false;
+    }
+    return true;
+}
+
+XmlAllocatorWrapper* FindWrapperOwner(void* impl) {
+    for (const XmlWrapperOwner& owner : g_xmlWrapperOwners) {
+        if (owner.impl == impl) return owner.wrapper;
+    }
+    return nullptr;
+}
+
+void RemoveWrapperOwner(void* impl) {
+    for (std::size_t index = 0; index < g_xmlWrapperOwners.size(); ++index) {
+        if (g_xmlWrapperOwners[index].impl != impl) continue;
+        g_xmlWrapperOwners.erase(g_xmlWrapperOwners.begin() + static_cast<std::ptrdiff_t>(index));
+        return;
+    }
 }
 
 constexpr std::size_t XmlNodeIdFieldsSize = offsetof(XmlNodeId, flag) + sizeof(std::uint8_t);
@@ -137,14 +195,23 @@ std::size_t GuestStringLength(const char* buffer) {
 void XmlTerminate(XmlHandle* self) {
     XmlHandle localSelf{};
     if (!CopyInGuest(localSelf, self) || localSelf.impl == nullptr) return;
+    ActiveInitializerGate gate(self);
     const auto* impl = static_cast<const XmlInitParameter*>(localSelf.impl);
-    XmlEngineRelease();
-    if (g_xmlActiveInitializers > 0) --g_xmlActiveInitializers;
-    if (g_xmlAllocatorWrapper != nullptr) {
-        XmlDeallocate(impl->allocator, g_xmlAllocatorWrapper, impl->userData);
+    try {
+        XmlEngineRelease();
+        XmlAllocatorWrapper* wrapper = FindWrapperOwner(localSelf.impl);
+        if (wrapper != nullptr) {
+            RemoveWrapperOwner(localSelf.impl);
+            if (g_xmlAllocatorWrapper == wrapper) g_xmlAllocatorWrapper = nullptr;
+            XmlDeallocate(impl->allocator, wrapper, impl->userData);
+        }
+        XmlDeallocate(impl->allocator, localSelf.impl, impl->userData);
+    } catch (...) {
+        RemoveWrapperOwner(localSelf.impl);
         g_xmlAllocatorWrapper = nullptr;
+        ClearHandle(self);
+        throw;
     }
-    XmlDeallocate(impl->allocator, localSelf.impl, impl->userData);
     localSelf.impl = nullptr;
     CopyOutGuest(self, localSelf);
 }
@@ -217,12 +284,15 @@ int APS5_VABI _ZN3sce3Xml11Initializer10initializeEPKNS0_13InitParameterE(XmlHan
     if (!CopyInGuest(localSelf, self)) return XmlErrorInvalidParameter;
     if (localSelf.impl != nullptr) return XmlAlreadyInitialized;
     if (parameter == nullptr) return XmlErrorInvalidParameter;
-    if (g_xmlActiveInitializers > 0) return XmlAlreadyInitialized;
+    XmlHandle* expected = nullptr;
+    if (!g_xmlInitializerClaim.compare_exchange_strong(expected, self)) return XmlAlreadyInitialized;
+    ActiveInitializerGate gate(self);
     XmlInitParameter localParam{};
     if (!CopyInGuest(localParam, parameter)) return XmlErrorInvalidParameter;
     if (localParam.allocator == nullptr) throw std::invalid_argument("sce::Xml::Initializer::initialize: null allocator");
     void* impl = XmlAllocate(localParam.allocator, XmlInitializerImplSize, localParam.userData);
     if (impl == nullptr) return XmlErrorNoMemory;
+    RemoveWrapperOwner(impl);
     std::memcpy(impl, &localParam, XmlInitializerImplSize);
     localSelf.impl = impl;
     if (!CopyOutGuest(self, localSelf)) {
@@ -231,16 +301,22 @@ int APS5_VABI _ZN3sce3Xml11Initializer10initializeEPKNS0_13InitParameterE(XmlHan
     }
     auto* wrapper = static_cast<XmlAllocatorWrapper*>(XmlAllocate(localParam.allocator, XmlAllocatorWrapperSize, localParam.userData));
     if (wrapper == nullptr) {
+        gate.release();
         XmlTerminate(self);
         return XmlErrorNoMemory;
     }
-    *wrapper = {nullptr, localParam.allocator};
+    *wrapper = {impl, localParam.allocator};
+    if (!RegisterWrapperOwner(impl, wrapper)) {
+        XmlDeallocate(localParam.allocator, wrapper, localParam.userData);
+        XmlTerminate(self);
+        return XmlErrorNoMemory;
+    }
     g_xmlAllocatorWrapper = wrapper;
     g_xmlEngineAllocator = localParam.allocator;
     g_xmlEngineUserData = localParam.userData;
     const int result = XmlEngineAcquire();
     if (result < 0) return result;
-    ++g_xmlActiveInitializers;
+    gate.release();
     return result;
 }
 
@@ -383,16 +459,16 @@ void APS5_VABI _ZN3sce3Xml3Dom15DocumentBuilderD2Ev(XmlHandle* self) {
     XmlDom::BuilderDestroy(self);
 }
 
-int APS5_VABI _ZN3sce3Xml3Dom4Node11appendChildENS1_6NodeIdE() {
-    NotImplemented_nid_no_patch(__func__);
+XmlNodeId* APS5_VABI _ZN3sce3Xml3Dom4Node11appendChildENS1_6NodeIdE(XmlNodeId* result, XmlNode* self, XmlNodeId child) {
+    return XmlDom::NodeAppendChild(result, self, child);
 }
 
-int APS5_VABI _ZN3sce3Xml3Dom4Node11removeChildENS1_6NodeIdE() {
-    NotImplemented_nid_no_patch(__func__);
+XmlNodeId* APS5_VABI _ZN3sce3Xml3Dom4Node11removeChildENS1_6NodeIdE(XmlNodeId* result, XmlNode* self, XmlNodeId child) {
+    return XmlDom::NodeRemoveChild(result, self, child);
 }
 
-int APS5_VABI _ZN3sce3Xml3Dom4Node12insertBeforeENS1_6NodeIdES3_() {
-    NotImplemented_nid_no_patch(__func__);
+XmlNodeId* APS5_VABI _ZN3sce3Xml3Dom4Node12insertBeforeENS1_6NodeIdES3_(XmlNodeId* result, XmlNode* self, XmlNodeId newChild, XmlNodeId refChild) {
+    return XmlDom::NodeInsertBefore(result, self, newChild, refChild);
 }
 
 void APS5_VABI _ZN3sce3Xml3Dom4NodeC1ENS1_6NodeIdE(XmlNode* self, XmlNodeId id) {
@@ -930,8 +1006,8 @@ XmlNodeId* APS5_VABI _ZNK3sce3Xml3Dom4Node14getNextSiblingEv(XmlNodeId* result, 
     return XmlDom::NodeRelative(result, self, XmlDom::NodeQuery::Sibling);
 }
 
-int APS5_VABI _ZNK3sce3Xml3Dom4Node16getOwnerDocumentEv() {
-    NotImplemented_nid_no_patch(__func__);
+XmlHandle* APS5_VABI _ZNK3sce3Xml3Dom4Node16getOwnerDocumentEv(XmlHandle* result, const XmlNode* self) {
+    return XmlDom::NodeGetOwnerDocument(result, self);
 }
 
 XmlNodeId* APS5_VABI _ZNK3sce3Xml3Dom8Document10getDocRootEv(XmlNodeId* result, const XmlHandle* self) {

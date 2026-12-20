@@ -51,6 +51,16 @@ if(BUILD_TESTING)
         set_property(TEST loadexec_arguments APPEND PROPERTY ENVIRONMENT_MODIFICATION
             "TMPDIR=set:${relinkerTestTemp};TEMP=set:${relinkerTestTemp};TMP=set:${relinkerTestTemp};PYTHONUTF8=set:1")
     endif()
+    add_test_executable(guest_system_service_load_exec_arguments_tests ${LIBS_INCLUDE_DIR}/tests/GuestSystemServiceLoadExecArguments.cpp)
+    target_include_directories(guest_system_service_load_exec_arguments_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_system_service_load_exec_arguments_tests PRIVATE libSceSystemService libc)
+    configure_windows_unwind(guest_system_service_load_exec_arguments_tests)
+    add_test(NAME guest_system_service_load_exec_arguments COMMAND guest_system_service_load_exec_arguments_tests)
+    set_tests_properties(guest_system_service_load_exec_arguments PROPERTIES TIMEOUT 20)
+    if(WIN32)
+        set_tests_properties(guest_system_service_load_exec_arguments PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
     add_test_executable(guest_system_exit_tests ${LIBS_INCLUDE_DIR}/tests/GuestSystemExit.cpp)
     target_include_directories(guest_system_exit_tests PRIVATE ${LIBS_INCLUDE_DIR})
     target_link_libraries(guest_system_exit_tests PRIVATE libSceSystemService libc)
@@ -144,7 +154,7 @@ if(BUILD_TESTING)
     endif()
     add_test_executable(guest_system_service_language_tests ${LIBS_INCLUDE_DIR}/tests/GuestSystemServiceLanguage.cpp)
     target_include_directories(guest_system_service_language_tests PRIVATE ${LIBS_INCLUDE_DIR})
-    target_link_libraries(guest_system_service_language_tests PRIVATE libSceSystemService libc)
+    target_link_libraries(guest_system_service_language_tests PRIVATE libSceSystemService libc system_service_host_locale)
     configure_windows_unwind(guest_system_service_language_tests)
     add_test(NAME guest_system_service_language COMMAND guest_system_service_language_tests)
     if(WIN32)
@@ -184,7 +194,10 @@ if(BUILD_TESTING)
                 "1,-,-,de_DE.UTF-8,lt:C:fr,auto,1"
                 "1,-,-,de_DE.UTF-8,lt:POSIX:fr,auto,1"
                 "1,-,-,de_DE.UTF-8,lt:C.UTF-8:fr,auto,1"
-                "2,-,-,de_DE.UTF-8,fr:C:de,auto,0")
+                "2,-,-,de_DE.UTF-8,fr:C:de,auto,0"
+                "2,-,-,fr_FR.UTF-8,-,-,0"
+                "4,-,-,en_US.UTF-8,de,-,0"
+                "1,-,-,C,-,-,1")
             string(REPLACE "," ";" languageAutoArguments "${languageAutoCase}")
             add_test(NAME guest_system_service_language_auto_${languageAutoIndex} COMMAND guest_system_service_language_auto_tests ${languageAutoArguments})
             set_tests_properties(guest_system_service_language_auto_${languageAutoIndex} PROPERTIES TIMEOUT 20)
@@ -385,3 +398,17 @@ if(BUILD_TESTING)
 endif()
 
 target_sources(libSceSystemService PRIVATE InventoryExports.cpp)
+target_sources(libSceSystemService PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/AppMessaging.cpp)
+
+if(BUILD_TESTING)
+    add_test_executable(guest_system_service_app_messaging_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/GuestSystemServiceAppMessaging.cpp)
+    target_include_directories(guest_system_service_app_messaging_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_system_service_app_messaging_tests PRIVATE libSceSystemService libc)
+    configure_windows_unwind(guest_system_service_app_messaging_tests)
+    add_test(NAME guest_system_service_app_messaging COMMAND guest_system_service_app_messaging_tests)
+    set_tests_properties(guest_system_service_app_messaging PROPERTIES TIMEOUT 20)
+    if(WIN32)
+        set_tests_properties(guest_system_service_app_messaging PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
+endif()
