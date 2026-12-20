@@ -196,7 +196,8 @@ String CopyGuestString(const WebVTTCue* self, std::size_t offset, const StringBu
 }
 
 String EncodeGuestString(const WebVTTCue* self, std::size_t offset, const StringBuilder& builder) {
-    const String snapshot = CopyGuestString(self, offset, builder, true);
+    String snapshot = CopyGuestString(self, offset, builder, true);
+    if (!snapshot.impl || HostEncodedLength(snapshot.impl) == snapshot.impl->length) return snapshot;
     return _ZN3WTF28encodeWithURLEscapeSequencesERKNS_6StringE(snapshot);
 }
 
