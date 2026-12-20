@@ -779,6 +779,10 @@ void RunGuestSamplerResourceTests() {
     const auto unequal = DecodeSamplerResource(pack(unequalFilters), true);
     requireUnnormalized(unequal, "unnormalized S# with different min and mag filters");
     Require(unequal.magFilter == VK_FILTER_LINEAR && unequal.minFilter == VK_FILTER_LINEAR, "unnormalized coordinates must use mag filter for both filters");
+    unequalFilters.minLodRaw = 1;
+    const auto minified = DecodeSamplerResource(pack(unequalFilters), true);
+    requireUnnormalized(minified, "unnormalized S# with different min and mag filters and a minimum LOD");
+    Require(minified.magFilter == VK_FILTER_NEAREST && minified.minFilter == VK_FILTER_NEAREST, "unnormalized coordinates with a minimum LOD above 0 must use min filter for both filters");
     Fields unnormalizedAniso = unnormalizedBase;
     unnormalizedAniso.xyMagFilter = 2;
     unnormalizedAniso.xyMinFilter = 2;
