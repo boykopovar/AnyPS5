@@ -260,6 +260,11 @@ static JpegBinding* FindBinding(NKWebKit::GuestJpegDecompress* cinfo) {
     return nullptr;
 }
 
+static void InvalidateSyncedMarkers(JpegBinding* b) {
+    b->synced_marker_head = nullptr;
+    b->synced_marker_tail = nullptr;
+}
+
 static void SyncMarkersToGuest(JpegBinding* b) {
     auto* g = b->guest_cinfo;
     auto* h = &b->host_cinfo;
@@ -560,6 +565,9 @@ int APS5_VABI jpeg_read_header_nid_postfix(NKWebKit::GuestJpegDecompress* cinfo,
     auto* b = FindBinding(cinfo);
     if (!b) throw std::invalid_argument("libjpeg: the decompression object was not created by jpeg_CreateDecompress");
     int ret = 0;
+    if (b->host_cinfo.global_state == 200) {
+        InvalidateSyncedMarkers(b);
+    }
     SyncGuestToHost(b);
     if (!RunGuarded(b, [&] { ret = jpeg_read_header(&b->host_cinfo, require_image ? TRUE : FALSE); })) {
         HandleException(b);
@@ -604,6 +612,9 @@ int APS5_VABI jpeg_finish_decompress_nid_postfix(NKWebKit::GuestJpegDecompress* 
         HandleException(b);
         return 0;
     }
+    if (ret) {
+        InvalidateSyncedMarkers(b);
+    }
     SyncHostToGuest(b);
     return ret ? 1 : 0;
 }
@@ -623,6 +634,9 @@ int APS5_VABI jpeg_consume_input_nid_postfix(NKWebKit::GuestJpegDecompress* cinf
     auto* b = FindBinding(cinfo);
     if (!b) throw std::invalid_argument("libjpeg: the decompression object was not created by jpeg_CreateDecompress");
     int ret = 0;
+    if (b->host_cinfo.global_state == 200) {
+        InvalidateSyncedMarkers(b);
+    }
     SyncGuestToHost(b);
     if (!RunGuarded(b, [&] { ret = jpeg_consume_input(&b->host_cinfo); })) {
         HandleException(b);

@@ -50,10 +50,10 @@ extern "C" int APS5_VABI pthread_once_nid_postfix(
         readable = ReadControlState(control, state);
         return !readable || state != 2;
     });
-    if (!readable) return 14;
+    if (!readable) GuestFault_nid_no_patch(__func__);
     if (state == 1) return 0;
     if (state != 0) return 22;
-    if (!WriteControlState(control, 2)) return 14;
+    if (!WriteControlState(control, 2)) GuestFault_nid_no_patch(__func__);
     lock.unlock();
     // Initializers may initialize other once controls. Never run guest code
     // under the shared lock. The lock publishes all initializer writes.

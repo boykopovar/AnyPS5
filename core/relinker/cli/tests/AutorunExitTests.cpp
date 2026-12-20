@@ -6,6 +6,7 @@
 #include <chrono>
 #include <csignal>
 #ifndef _WIN32
+#include <sys/resource.h>
 #include <sys/stat.h>
 #endif
 #include <filesystem>
@@ -67,7 +68,13 @@ int main(int, char* argv[]) {
     }
 #endif
     if (name.starts_with("anyps5-autorun-child-")) {
-        if (name.find("signal") != std::string::npos) std::raise(SIGILL);
+        if (name.find("signal") != std::string::npos) {
+#ifndef _WIN32
+            const rlimit noCore{1, 1};
+            setrlimit(RLIMIT_CORE, &noCore);
+#endif
+            std::raise(SIGILL);
+        }
         return 42;
     }
     auto child = std::filesystem::temp_directory_path() / ("anyps5-autorun-child-" +

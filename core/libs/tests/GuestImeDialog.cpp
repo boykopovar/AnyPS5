@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <stdexcept>
 #include <string>
 
 namespace {
@@ -29,6 +30,7 @@ constexpr int ErrorNotInUse = static_cast<int>(0x80bc0107u);
 constexpr int ErrorInvalidMaxTextLength = static_cast<int>(0x80bc0016u);
 constexpr int ErrorInvalidInputTextBuffer = static_cast<int>(0x80bc0017u);
 constexpr int ErrorInvalidAddress = static_cast<int>(0x80bc0031u);
+constexpr int ErrorInternal = static_cast<int>(0x80bc00ffu);
 
 void Require(bool value) { if (!value) std::abort(); }
 
@@ -383,6 +385,20 @@ int main() {
     Require(errno == 71);
     {
         unsigned char subInfo[0x128] = {};
+        const auto subInfoFaults = [&](const void* value) {
+            try {
+                sceImeDialogInitInternalWithSubInfo(&param, nullptr, value);
+            } catch (const std::runtime_error& error) {
+                const char* message = error.what();
+                constexpr const char* name = "sceImeDialogInitInternalWithSubInfo";
+                return std::strncmp(message, name, std::strlen(name)) == 0 && std::strstr(message, "faults on") != nullptr;
+            }
+            return false;
+        };
+        Require(subInfoFaults(nullptr));
+        Require(sceImeDialogGetStatus() == StatusNone);
+        Require(subInfoFaults(reinterpret_cast<const void*>(0x10)));
+        Require(sceImeDialogGetStatus() == StatusNone);
         Require(sceImeDialogInitInternalWithSubInfo(nullptr, nullptr, subInfo) == ErrorInvalidAddress);
         Require(sceImeDialogInitInternalWithSubInfo(nullptr, nullptr, nullptr) == ErrorInvalidAddress);
         Require(sceImeDialogInitInternalWithSubInfo(&param, nullptr, subInfo) == 0);
@@ -392,6 +408,22 @@ int main() {
         Require(sceImeDialogTerm() == 0);
         Require(sceImeDialogGetStatus() == StatusNone);
     }
+    errno = 71;
+    Require(sceImeDialogForTestFunction() == ErrorInternal);
+    Require(errno == 71);
+    Require(sceImeDialogGetStatus() == StatusNone);
+    Open(param);
+    errno = 71;
+    Require(sceImeDialogForTestFunction() == ErrorInternal);
+    Require(errno == 71);
+    Require(sceImeDialogGetStatus() == StatusRunning);
+    Require(sceImeDialogAbort() == 0);
+    errno = 71;
+    Require(sceImeDialogForTestFunction() == ErrorInternal);
+    Require(errno == 71);
+    Require(sceImeDialogGetStatus() == StatusFinished);
+    Require(EndStatus() == EndStatusAborted);
+    Close();
     GuestArena::GuestArenaSetHostReadHook_nid_no_patch(nullptr);
     GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
 }

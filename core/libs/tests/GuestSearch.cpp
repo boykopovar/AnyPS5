@@ -75,10 +75,22 @@ int main() {
     try { bsearch_nid_postfix(&key, records.data(), 1, sizeof(Record), nullptr); }
     catch (const std::invalid_argument&) { rejected = true; }
     Require(rejected);
-    rejected = false;
-    try { bsearch_nid_postfix(&key, nullptr, 1, sizeof(Record), Compare); }
-    catch (const std::invalid_argument&) { rejected = true; }
-    Require(rejected);
+    {
+        calls = 0;
+        answer = -1;
+        Require(bsearch_nid_postfix(&key, nullptr, 5, sizeof(Record), Fixed) == nullptr && calls == 3);
+        Require(probes[0] == reinterpret_cast<const void*>(2 * sizeof(Record)));
+        Require(probes[1] == reinterpret_cast<const void*>(sizeof(Record)) && probes[2] == nullptr);
+        calls = 0;
+        answer = 1;
+        Require(bsearch_nid_postfix(&key, nullptr, 5, sizeof(Record), Fixed) == nullptr && calls == 2);
+        Require(probes[0] == reinterpret_cast<const void*>(2 * sizeof(Record)));
+        Require(probes[1] == reinterpret_cast<const void*>(4 * sizeof(Record)));
+        calls = 0;
+        answer = 0;
+        Require(bsearch_nid_postfix(&key, nullptr, 5, sizeof(Record), Fixed) == reinterpret_cast<void*>(2 * sizeof(Record)) && calls == 1);
+        calls = 0;
+    }
     rejected = false;
     try { bsearch_nid_postfix(&key, records.data(), 5, 0, nullptr); }
     catch (const std::invalid_argument&) { rejected = true; }
@@ -171,10 +183,17 @@ int main() {
     {
         bool caught = false;
         std::size_t nel = 1;
-        try { lfind_nid_postfix(&key, nullptr, &nel, sizeof(Record), Compare); }
-        catch (const std::invalid_argument&) { caught = true; }
-        Require(caught);
-        caught = false;
+        calls = 0;
+        answer = 1;
+        nel = 3;
+        Require(lfind_nid_postfix(&key, nullptr, &nel, sizeof(Record), Fixed) == nullptr && calls == 3 && nel == 3);
+        Require(probes[0] == nullptr && probes[1] == reinterpret_cast<const void*>(sizeof(Record)));
+        Require(probes[2] == reinterpret_cast<const void*>(2 * sizeof(Record)));
+        calls = 0;
+        answer = 0;
+        Require(lfind_nid_postfix(&key, nullptr, &nel, sizeof(Record), Fixed) == nullptr && calls == 1);
+        calls = 0;
+        nel = 1;
         try { lfind_nid_postfix(&key, records.data(), &nel, sizeof(Record), nullptr); }
         catch (const std::invalid_argument&) { caught = true; }
         Require(caught);
