@@ -97,7 +97,7 @@ std::string CStrftimeCopyFormat(const char* format) {
 }
 
 std::string CStrftimeTableField(const std::string& table, int index) {
-    if (table.empty() || index < 0) return {};
+    if (table.empty()) return {};
     const char separator = table[0];
     std::size_t start = 1;
     for (; index > 0; --index) {
@@ -158,10 +158,10 @@ void CStrftimeExpand(std::string& rewritten, const std::string& format, const CS
                 code == 'X' ? (era ? names.eraTimeFormat : names.timeFormat) :
                 (era ? names.eraTimeFormatAmPm : names.timeFormatAmPm);
             CStrftimeExpand(rewritten, CStrftimeTableField(pattern, field), names, time, depth + 1);
-        } else if (code == 'a') CStrftimeAppendLiteral(rewritten, time.tm_wday >= 0 && time.tm_wday <= 6 ? CStrftimeTableField(names.abbreviatedDays, 2 * time.tm_wday) : std::string());
-        else if (code == 'A') CStrftimeAppendLiteral(rewritten, time.tm_wday >= 0 && time.tm_wday <= 6 ? CStrftimeTableField(names.fullDays, 2 * time.tm_wday + 1) : std::string());
-        else if (code == 'b' || code == 'h') CStrftimeAppendLiteral(rewritten, time.tm_mon >= 0 && time.tm_mon <= 11 ? CStrftimeTableField(names.abbreviatedMonths, 2 * time.tm_mon) : std::string());
-        else if (code == 'B') CStrftimeAppendLiteral(rewritten, time.tm_mon >= 0 && time.tm_mon <= 11 ? CStrftimeTableField(names.fullMonths, 2 * time.tm_mon + 1) : std::string());
+        } else if (code == 'a') CStrftimeAppendLiteral(rewritten, CStrftimeTableField(names.abbreviatedDays, static_cast<int>(static_cast<unsigned>(time.tm_wday) * 2u)));
+        else if (code == 'A') CStrftimeAppendLiteral(rewritten, CStrftimeTableField(names.fullDays, static_cast<int>(static_cast<unsigned>(time.tm_wday) * 2u + 1u)));
+        else if (code == 'b' || code == 'h') CStrftimeAppendLiteral(rewritten, CStrftimeTableField(names.abbreviatedMonths, static_cast<int>(static_cast<unsigned>(time.tm_mon) * 2u)));
+        else if (code == 'B') CStrftimeAppendLiteral(rewritten, CStrftimeTableField(names.fullMonths, static_cast<int>(static_cast<unsigned>(time.tm_mon) * 2u + 1u)));
         else if (code == 'p') CStrftimeAppendLiteral(rewritten, CStrftimeTableField(names.amPm, time.tm_hour < 12 ? 0 : 1));
         else rewritten.append(format, index, conversion - index + 1);
         index = conversion;

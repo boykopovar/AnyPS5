@@ -187,8 +187,8 @@ void TestOutOfRangeNames() {
     char buffer[32];
     std::memset(buffer, '#', sizeof(buffer));
     const size_t length = _CStrftime_nid_postfix(buffer, sizeof(buffer), "%a|%A|%b|%B", &time, DefaultNames());
-    REQUIRE(length == 3);
-    REQUIRE(std::strcmp(buffer, "|||") == 0);
+    REQUIRE(length == 19);
+    REQUIRE(std::strcmp(buffer, "Sun|Sun|Jan|January") == 0);
 }
 
 void TestUnreadableFormat() {
