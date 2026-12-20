@@ -145,6 +145,10 @@ int RetainGuest(T* object, const char* function) {
     return Retain_nid_no_patch(*references);
 }
 
+const LibreSslSession* ParentSession(const LibreSsl3Ssl* ssl, const char* function) {
+    return static_cast<const LibreSslSession*>(ReadField(reinterpret_cast<const LibreSslSsl*>(ssl), &LibreSslSsl::session, function));
+}
+
 void FreeZero(void* data, std::size_t length) {
     if (!data)
         return;
@@ -152,6 +156,11 @@ void FreeZero(void* data, std::size_t length) {
     for (std::size_t i = 0; i < length; ++i)
         bytes[i] = 0;
     free_nid_postfix(data);
+}
+
+bool ParentLayout(const LibreSsl3Ssl* ssl, const char* function) {
+    const LibreSsl3SslMethod* method = ReadField(ssl, &LibreSsl3Ssl::method, function);
+    return method != nullptr && method != TLS_method_nid_postfix();
 }
 
 } // namespace
@@ -258,12 +267,21 @@ int APS5_VABI SSL_set_session_nid_disambig1_nid_postfix(LibreSslSsl* ssl, LibreS
 
 LibreSsl3SslSession* APS5_VABI SSL_get1_session_nid_disambig1_nid_postfix(LibreSsl3Ssl* ssl) {
     if (!ssl) APS5_INVALID_ARG_EX;
+    if (ParentLayout(ssl, __func__)) {
+        if (ParentSession(ssl, __func__) == nullptr) return nullptr;
+        NotImplemented_nid_no_patch("SSL_get1_session of a libSceLibreSsl session");
+    }
     if (ReadField(ssl, &LibreSsl3Ssl::session, __func__) == nullptr) return nullptr;
     NotImplemented_nid_no_patch("SSL_get1_session of a libSceLibreSsl3 session");
 }
 
 LibreSsl3X509* APS5_VABI SSL_get_peer_certificate_nid_disambig1_nid_postfix(const LibreSsl3Ssl* ssl) {
     if (!ssl) return nullptr;
+    if (ParentLayout(ssl, __func__)) {
+        const LibreSslSession* session = ParentSession(ssl, __func__);
+        if (session == nullptr || ReadField(session, &LibreSslSession::peer, __func__) == nullptr) return nullptr;
+        NotImplemented_nid_no_patch("SSL_get_peer_certificate of a libSceLibreSsl session");
+    }
     if (ReadField(ssl, &LibreSsl3Ssl::session, __func__) == nullptr) return nullptr;
     NotImplemented_nid_no_patch("SSL_get_peer_certificate of a libSceLibreSsl3 session");
 }
