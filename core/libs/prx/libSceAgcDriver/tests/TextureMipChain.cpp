@@ -1086,6 +1086,10 @@ void TestShaderLevelsPastTheView(const Context& context, TextureDetiler& detiler
     Require(pastBase.levels == 0u && pastBase.base, "a single extra-base view lost its unrepresented base");
     Require(!accepts(ShaderRecompiler::ImageLevelUseLoad, ShaderRecompiler::NoTable, extraBase), "a plain load at an unrepresented array base must still be refused");
     Require(accepts(ShaderRecompiler::ImageLevelUseQuery, ShaderRecompiler::NoTable, extraBase), "a size-only query at an extra array base must retain its one level");
+    const auto unallocatedLevel = imageWords(13, 1, 1, 1, 9, 9, 0);
+    const auto rebased = DecodeTextureResource(unallocatedLevel.dwords);
+    Require(rebased.width == 1u && rebased.height == 1u && rebased.mipCount == 1u && rebased.baseLevel == 0u && rebased.lastLevel == 0u, "a single level beyond MAX_MIP did not retain main's one-level surface");
+    Require(accepts(ShaderRecompiler::ImageLevelUseLoad, ShaderRecompiler::NoTable, unallocatedLevel), "a plain load of a single rebased level beyond MAX_MIP must reach the surface decoder");
     const auto single = imageWords(13, 28, 1, 4, 7, 7, 9);
     Require(accepts(ShaderRecompiler::ImageLevelUseQuery, ShaderRecompiler::NoTable, single), "a single-level query past the chain must retain its one level");
     Require(accepts(ShaderRecompiler::ImageLevelUseQuery, 0u, single), "a single-level image table query past the chain needs no missing-level metadata");
