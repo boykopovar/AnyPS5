@@ -623,14 +623,14 @@ class SourceCollectionTests(unittest.TestCase):
         (self.module / "Bad.cpp").write_bytes(b"\xff\xfe int Bad;\n")
         with self.assertRaises(ValueError) as raised:
             nid_names.collect_unknowns()
-        self.assertIn("Bad.cpp", str(raised.exception))
+        self.assertIn(str(self.module / "Bad.cpp"), str(raised.exception))
         self.assertIn("can't decode", str(raised.exception))
 
     def test_invalid_utf8_source_names_the_file_in_name_collection(self):
         (self.module / "Bad.cpp").write_bytes(b"\xff\xfe int Bad;\n")
         with self.assertRaises(ValueError) as raised:
             nid_names.collect_real_names()
-        self.assertIn("Bad.cpp", str(raised.exception))
+        self.assertIn(str(self.module / "Bad.cpp"), str(raised.exception))
         self.assertIn("can't decode", str(raised.exception))
 
     def test_invalid_utf8_source_names_the_file_in_where(self):
