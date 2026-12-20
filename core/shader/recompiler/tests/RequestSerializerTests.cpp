@@ -921,7 +921,7 @@ int VerifyVersion56Compatibility() {
         version40[4] = 40u;
         const auto replay40 = serializer.Deserialize(EncodeBase64(version40));
         Require(!replay40.request.target.float32DenormPreserve && replay40.request.target.float32FlushToZero == !preserve);
-        for (const std::uint8_t unwritten : {58u, 59u, 60u, 61u, 69u}) {
+        for (const std::uint8_t unwritten : {58u, 59u, 60u, 61u, 70u}) {
             auto future = bytes;
             future[4] = unwritten;
             bool futureRejected = false;
@@ -1396,7 +1396,7 @@ void VerifySingleSampleVersion63() {
             Require(replay.request.target.maxImageArrayLayers == (version >= 57u ? 4097u : 0u) && replay.request.target.fixedPushSlots == (version >= 57u) && replay.request.target.spannedAnySubgroup == (version >= 62u));
         }
     }
-    for (const auto [version, dither] : {std::pair{63u, 5u}, std::pair{69u, 3u}}) {
+    for (const auto [version, dither] : {std::pair{63u, 5u}, std::pair{70u, 3u}}) {
         auto invalid = first;
         invalid[4] = version;
         invalid[ditherByte] = dither;
@@ -1442,11 +1442,65 @@ void VerifySplitState() {
     Require(serializer.Deserialize(EncodeBase64(bytes)).request.context.splitState.empty());
 }
 
+void VerifySharedInt64AtomicsOption() {
+    const ShaderRecompiler::RequestSerializer serializer;
+    for (const bool emulated : {false, true}) {
+        ShaderRecompiler::RecompileRequest request{};
+        if (emulated) {
+            request.graphics.emplace();
+            request.graphics->emulateBarycentrics = true;
+        }
+        const auto unsetEncoded = serializer.Serialize(request);
+        const auto unsetBytes = DecodeBase64(unsetEncoded);
+        Require(unsetBytes[4] == 68u);
+        const auto unsetReplay = serializer.Deserialize(unsetEncoded);
+        Require(!unsetReplay.request.target.sharedInt64Atomics);
+        if (emulated) Require(unsetReplay.request.graphics.has_value() && unsetReplay.request.graphics->emulateBarycentrics);
+
+        request.target.sharedInt64Atomics = true;
+        const auto setEncoded = serializer.Serialize(request);
+        const auto setBytes = DecodeBase64(setEncoded);
+        Require(setBytes[4] == 69u);
+        const std::size_t flagIndex = setBytes.size() - 1u - (emulated ? 1u : 0u);
+        Require(setBytes[flagIndex] == 1u);
+        const auto setReplay = serializer.Deserialize(setEncoded);
+        Require(setReplay.request.target.sharedInt64Atomics);
+        if (emulated) Require(setReplay.request.graphics.has_value() && setReplay.request.graphics->emulateBarycentrics);
+        Require(serializer.Serialize(setReplay.request) == setEncoded);
+
+        auto downgraded = setBytes;
+        downgraded.erase(downgraded.begin() + static_cast<std::ptrdiff_t>(flagIndex));
+        downgraded[4] = 68u;
+        const auto downgradedReplay = serializer.Deserialize(EncodeBase64(downgraded));
+        Require(!downgradedReplay.request.target.sharedInt64Atomics);
+        if (emulated) Require(downgradedReplay.request.graphics.has_value() && downgradedReplay.request.graphics->emulateBarycentrics);
+
+        auto explicitFalse = setBytes;
+        explicitFalse[flagIndex] = 0u;
+        const auto explicitFalseReplay = serializer.Deserialize(EncodeBase64(explicitFalse));
+        Require(!explicitFalseReplay.request.target.sharedInt64Atomics);
+        if (emulated) Require(explicitFalseReplay.request.graphics.has_value() && explicitFalseReplay.request.graphics->emulateBarycentrics);
+
+        if (!emulated) {
+            auto truncated = setBytes;
+            truncated.pop_back();
+            bool rejected = false;
+            try {
+                static_cast<void>(serializer.Deserialize(EncodeBase64(truncated)));
+            } catch (const std::runtime_error& error) {
+                rejected = std::string_view(error.what()) == "RequestSerializer: truncated data";
+            }
+            Require(rejected);
+        }
+    }
+}
+
 int main() {
     VerifySplitState();
     VerifySampleContexts();
     VerifyReplayOptions();
     VerifySingleSampleVersion63();
     VerifyTargetOptions();
+    VerifySharedInt64AtomicsOption();
     return VerifyVersion56Compatibility();
 }

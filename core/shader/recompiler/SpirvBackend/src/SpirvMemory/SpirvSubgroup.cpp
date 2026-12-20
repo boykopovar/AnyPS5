@@ -1,5 +1,6 @@
 #include "SpirvBackend/SpirvEmitter.hpp"
 #include "SpirvBackend/SpirvEmitterHelpers.hpp"
+#include "SpirvBackend/SpirvMemory/SpirvBufferAccess.hpp"
 #include "SpirvBackend/SpirvMemory/SpirvSubgroup.hpp"
 #include <algorithm>
 #include <spirv/unified1/GLSL.std.450.h>
@@ -41,12 +42,9 @@ namespace ShaderRecompiler
 
         std::uint32_t SpannedSlot(SpirvEmitterState& state, std::uint32_t index) {
             if (state.spannedExchangeVariable == 0u) {
-                state.spannedExchangeVariable = state.module.DefineGlobalVariable(TypeU32ArrayPointer(state, spv::StorageClassWorkgroup, 64u), spv::StorageClassWorkgroup);
-                state.module.AddName(state.spannedExchangeVariable, "wave_exchange");
+                state.spannedExchangeVariable = DefineWorkgroupU32Array(state, "wave_exchange", 64u);
             }
-            const auto pointer = state.module.AllocateId();
-            state.module.AddFunction(spv::OpAccessChain, TypeU32ElementPointer(state, spv::StorageClassWorkgroup), pointer, state.spannedExchangeVariable, index);
-            return pointer;
+            return EmitWorkgroupU32ElementPointer(state, state.spannedExchangeVariable, index);
         }
 
         void SpannedBarrier(SpirvEmitterState& state) {
@@ -61,12 +59,9 @@ namespace ShaderRecompiler
 
         std::uint32_t SpannedBallotSlot(SpirvEmitterState& state, std::uint32_t index) {
             if (state.spannedBallotVariable == 0u) {
-                state.spannedBallotVariable = state.module.DefineGlobalVariable(TypeU32ArrayPointer(state, spv::StorageClassWorkgroup, 4u), spv::StorageClassWorkgroup);
-                state.module.AddName(state.spannedBallotVariable, "wave_ballot");
+                state.spannedBallotVariable = DefineWorkgroupU32Array(state, "wave_ballot", 4u);
             }
-            const auto pointer = state.module.AllocateId();
-            state.module.AddFunction(spv::OpAccessChain, TypeU32ElementPointer(state, spv::StorageClassWorkgroup), pointer, state.spannedBallotVariable, index);
-            return pointer;
+            return EmitWorkgroupU32ElementPointer(state, state.spannedBallotVariable, index);
         }
 
         std::uint32_t SpannedBallotParity(SpirvEmitterState& state) {
