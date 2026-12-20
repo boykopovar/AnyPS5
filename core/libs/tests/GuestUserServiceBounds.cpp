@@ -10,6 +10,8 @@
 #include <exception>
 #include <initializer_list>
 #include <limits>
+#include <stdexcept>
+#include <string_view>
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -50,6 +52,16 @@ void RequireThrows(Fn&& fn, const char* what) {
         threw = true;
     }
     Require(threw, what);
+}
+
+template<typename TCall>
+bool Faults(TCall call) {
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        return std::string_view(error.what()).find("faults on") != std::string_view::npos;
+    }
+    return false;
 }
 
 class GuardedPage {
@@ -129,8 +141,8 @@ void CheckPreInit() {
 }
 
 void CheckInitAndLifecycle(GuardedPage& guard) {
-    Require(RequireErrno(0x1101, [&] { return sceUserServiceInitialize(guard.UnmappedPtr<UserServiceInitParam>()); }, "Initialize unmapped errno") == USER_SERVICE_ERROR_INVALID_ARGUMENT, "Initialize unmapped");
-    Require(RequireErrno(0x1102, [&] { return sceUserServiceInitialize(guard.StraddlingPtr<UserServiceInitParam>(2)); }, "Initialize straddling errno") == USER_SERVICE_ERROR_INVALID_ARGUMENT, "Initialize straddling");
+    Require(Faults([&] { sceUserServiceInitialize(guard.UnmappedPtr<UserServiceInitParam>()); }), "Initialize unmapped");
+    Require(Faults([&] { sceUserServiceInitialize(guard.StraddlingPtr<UserServiceInitParam>(2)); }), "Initialize straddling");
 
     const UserServiceInitParam lowPrio{USER_SERVICE_THREAD_PRIORITY_MIN - 1};
     const UserServiceInitParam highPrio{USER_SERVICE_THREAD_PRIORITY_MAX + 1};
@@ -183,7 +195,7 @@ void CheckEventQueue(GuardedPage& guard) {
 
 void CheckAccessibilityAndPresets(GuardedPage& guard) {
     std::int32_t value = -1;
-    Require(sceUserServiceGetAccessibilityKeyremapEnable(USER_SERVICE_USER_ID_INVALID, nullptr) == USER_SERVICE_ERROR_NOT_LOGGED_IN, "Keyremap invalid user");
+    Require(sceUserServiceGetAccessibilityKeyremapEnable(USER_SERVICE_USER_ID_INVALID, nullptr) == USER_SERVICE_ERROR_INVALID_ARGUMENT, "Keyremap null before user");
     Require(sceUserServiceGetAccessibilityKeyremapEnable(USER_SERVICE_INITIAL_USER_ID, nullptr) == USER_SERVICE_ERROR_INVALID_ARGUMENT, "Keyremap null");
     RequireThrows([&] {
         sceUserServiceGetAccessibilityKeyremapEnable(USER_SERVICE_INITIAL_USER_ID, &value);
