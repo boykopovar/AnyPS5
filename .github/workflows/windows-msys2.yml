@@ -73,7 +73,7 @@ jobs:
         env:
           MSYS2_LOCATION: ${{ steps.msys2.outputs.msys2-location }}
         run: Add-Content -LiteralPath $env:GITHUB_PATH -Value "$env:MSYS2_LOCATION\ucrt64\bin"
-      - uses: hendrikmuhs/ccache-action@v1.2.26
+      - uses: hendrikmuhs/ccache-action@v1.2.27
         with:
           key: msys2
           save: ${{ github.ref == 'refs/heads/main' }}
@@ -83,8 +83,51 @@ jobs:
         with:
           path: build/externals
           key: ffmpeg-${{ runner.os }}-msys2-${{ steps.submodules.outputs.ffmpeg }}
+      - id: seed-inputs
+        name: Identify the MSYS2 packages and configure inputs
+        shell: msys2 {0}
+        run: |
+          set -eo pipefail
+          packages=$(pacman -Q | sha256sum | cut -d' ' -f1)
+          echo "packages=$packages" >> "$GITHUB_OUTPUT"
+      - id: seed-cache
+        continue-on-error: true
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            ${{ runner.temp }}/configure-seed.cmake
+            ${{ runner.temp }}/configure-seed.sha256
+          key: configure-seed-msys2-${{ runner.arch }}-${{ steps.seed-inputs.outputs.packages }}-${{ steps.submodules.outputs.key }}-${{ hashFiles('CMakeLists.txt', 'cmake/**', 'core/**/CMakeLists.txt', 'core/**/*.cmake', 'tools/configure_seed.py', '.github/workflows/windows-msys2.yml') }}
+      - id: verify-seed
+        if: steps.seed-cache.outcome == 'success' && steps.seed-cache.outputs.cache-hit == 'true'
+        shell: bash
+        run: |
+          cd "$RUNNER_TEMP"
+          if [ -s configure-seed.cmake ] && [ -f configure-seed.sha256 ] && [ "$(sha256sum configure-seed.cmake)" = "$(cat configure-seed.sha256)" ]; then
+            echo "valid=true" >> "$GITHUB_OUTPUT"
+          fi
       - shell: cmd
-        run: cmake -S . -B build %CONFIGURE% "-DANYPS5_AGC_EXECUTION_TESTS=F16ToF32Unpack;F64FmaSubnormals;RegistrationPrepareShutdown"
+        env:
+          SEED_VALID: ${{ steps.verify-seed.outputs.valid }}
+        run: |
+          if "%SEED_VALID%"=="true" set CONFIGURE=-C "%RUNNER_TEMP%\configure-seed.cmake" %CONFIGURE%
+          cmake -S . -B build %CONFIGURE% "-DANYPS5_AGC_EXECUTION_TESTS=F16ToF32Unpack;F64FmaSubnormals;RegistrationPrepareShutdown"
+      - id: write-seed
+        if: steps.seed-cache.outcome == 'success' && steps.seed-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        shell: bash
+        run: |
+          python tools/configure_seed.py build/CMakeCache.txt "$RUNNER_TEMP/configure-seed.cmake"
+          cd "$RUNNER_TEMP"
+          sha256sum configure-seed.cmake > configure-seed.sha256
+      - if: steps.write-seed.outcome == 'success'
+        uses: actions/cache/save@v6
+        continue-on-error: true
+        with:
+          path: |
+            ${{ runner.temp }}/configure-seed.cmake
+            ${{ runner.temp }}/configure-seed.sha256
+          key: ${{ steps.seed-cache.outputs.cache-primary-key }}
       - if: steps.ffmpeg-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v6
         continue-on-error: true
