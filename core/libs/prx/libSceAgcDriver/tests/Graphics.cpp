@@ -17393,6 +17393,9 @@ void deferredRelinkAfterClearTests() {
     const auto prevNoCache = saveEnv("ANYPS5_NO_SHADER_CACHE");
     const auto prevCacheDir = saveEnv("ANYPS5_SHADER_CACHE_DIR");
     const auto prevJournalThreads = saveEnv("APS5_PIPELINE_JOURNAL_THREADS");
+    const auto prevNoJournal = saveEnv("APS5_NO_PIPELINE_JOURNAL");
+    const auto prevNoPipelineCache = saveEnv("APS5_NO_PIPELINE_CACHE");
+    const auto prevNoPipelineLto = saveEnv("APS5_NO_PIPELINE_LTO");
     const auto root = std::filesystem::temp_directory_path() / ("aps5-deferred-relink-" + std::to_string(std::random_device{}()));
     std::filesystem::create_directories(root);
     struct Cleanup {
@@ -17400,6 +17403,9 @@ void deferredRelinkAfterClearTests() {
         std::optional<std::string> noCache;
         std::optional<std::string> cacheDir;
         std::optional<std::string> journalThreads;
+        std::optional<std::string> noJournal;
+        std::optional<std::string> noPipelineCache;
+        std::optional<std::string> noPipelineLto;
         ~Cleanup() {
             g_watchOptimizedAfterClear.store(false);
             ShaderRecompiler::ShaderDiskCache::Shutdown();
@@ -17414,18 +17420,27 @@ void deferredRelinkAfterClearTests() {
             restore("ANYPS5_NO_SHADER_CACHE", noCache);
             restore("ANYPS5_SHADER_CACHE_DIR", cacheDir);
             restore("APS5_PIPELINE_JOURNAL_THREADS", journalThreads);
+            restore("APS5_NO_PIPELINE_JOURNAL", noJournal);
+            restore("APS5_NO_PIPELINE_CACHE", noPipelineCache);
+            restore("APS5_NO_PIPELINE_LTO", noPipelineLto);
             std::error_code error;
             std::filesystem::remove_all(directory, error);
         }
-    } cleanup{root, prevNoCache, prevCacheDir, prevJournalThreads};
+    } cleanup{root, prevNoCache, prevCacheDir, prevJournalThreads, prevNoJournal, prevNoPipelineCache, prevNoPipelineLto};
 #ifdef _WIN32
     _putenv_s("ANYPS5_NO_SHADER_CACHE", "0");
     _wputenv_s(L"ANYPS5_SHADER_CACHE_DIR", root.c_str());
     _putenv_s("APS5_PIPELINE_JOURNAL_THREADS", "1");
+    _putenv_s("APS5_NO_PIPELINE_JOURNAL", "0");
+    _putenv_s("APS5_NO_PIPELINE_CACHE", "");
+    _putenv_s("APS5_NO_PIPELINE_LTO", "");
 #else
     setenv("ANYPS5_NO_SHADER_CACHE", "0", 1);
     setenv("ANYPS5_SHADER_CACHE_DIR", root.string().c_str(), 1);
     setenv("APS5_PIPELINE_JOURNAL_THREADS", "1", 1);
+    setenv("APS5_NO_PIPELINE_JOURNAL", "0", 1);
+    unsetenv("APS5_NO_PIPELINE_CACHE");
+    unsetenv("APS5_NO_PIPELINE_LTO");
 #endif
     Require(PipelineJournalEnabled(), "the journal is disabled for the deferred relink test");
     g_watchOptimizedAfterClear.store(false);
@@ -17468,12 +17483,16 @@ void deferredRelinkAfterClearTests() {
     static_cast<void>(CachedPipeline(context, State{}, VertexInputLayout{}, resources, shaders));
     FlushPipelineJournal();
     WaitForOptimizedPipelines(context.device);
+    Require(PipelineLibraryCountersOf(context.device).optimized == 1u, "deferred relink test requires pipeline link-time optimization enabled");
     ClearCachedPipelines(context.device);
     auto replay = StartPipelineJournalReplay(context, fingerprint, {});
     Require(replay != nullptr, "the deferred relink replay did not start");
     replay->Wait();
+    Require(PipelineJournalTotals().replayedGraphics == 1u, "the deferred relink test did not replay the recorded graphics pipeline");
+    const auto storeBefore = PipelineStoreTotals();
     auto replayed = CachedPipeline(context, State{}, VertexInputLayout{}, resources, shaders);
-    Require(replayed != nullptr && !replayed->Optimized(), "the replayed pipeline did not defer its optimized relink");
+    const auto storeAfter = PipelineStoreTotals();
+    Require(replayed != nullptr && storeAfter.hits == storeBefore.hits + 1u && !replayed->Optimized(), "the replayed pipeline did not hit the cache with a deferred optimized relink");
     ClearCachedPipelines(context.device);
     g_watchOptimizedAfterClear.store(true, std::memory_order_release);
     CommandState tracker;
