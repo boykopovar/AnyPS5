@@ -96,6 +96,7 @@ constexpr std::size_t StringCapacityMask = 15;
 constexpr std::int64_t MinusInfinity = INT64_MIN;
 constexpr int LineRefSinkSlot = 8;
 constexpr int StringSeveritySinkSlot = 3;
+constexpr int StringSinkSlot = 4;
 constexpr int StringViewSinkSlot = 7;
 constexpr std::size_t GuestChunk = 4096;
 
@@ -276,6 +277,52 @@ template<typename TFunction> TFunction ReadSinkSlot(const WebRtcLogSink* sink, i
     if (!read)
         throw std::invalid_argument(message);
     return reinterpret_cast<TFunction>(function);
+}
+
+std::string ReadCString(const char* text, const char* message) {
+    if (!text)
+        throw std::invalid_argument(message);
+    std::string result;
+    std::array<char, GuestChunk> chunk{};
+    auto address = reinterpret_cast<std::uintptr_t>(text);
+    for (;;) {
+        const std::size_t count = GuestChunk - address % GuestChunk;
+        if (!GuestCopyIn_nid_no_patch(chunk.data(), reinterpret_cast<const void*>(address), count))
+            throw std::invalid_argument(message);
+        if (const auto* end = static_cast<const char*>(std::memchr(chunk.data(), 0, count))) {
+            result.append(chunk.data(), static_cast<std::size_t>(end - chunk.data()));
+            return result;
+        }
+        result.append(chunk.data(), count);
+        address += count;
+    }
+}
+
+std::string ReadView(WebRtcStringView view, const char* message) {
+    try {
+        return ReadText(view.data, view.size);
+    } catch (const std::invalid_argument&) {
+        throw std::invalid_argument(message);
+    }
+}
+
+template<typename TFunction, typename... TArguments> void CallWithString(WebRtcLogSink* sink, int slot, std::string_view text, const char* message, TArguments... arguments) {
+    const auto function = ReadSinkSlot<TFunction>(sink, slot, message);
+    WebRtcGuestString guest;
+    InitString(guest);
+    try {
+        Append(guest, text);
+        function(sink, &guest, arguments...);
+    } catch (...) {
+        ReleaseString(guest);
+        throw;
+    }
+    ReleaseString(guest);
+}
+
+void ForwardTagged(WebRtcLogSink* sink, const char* tag, std::string_view text, std::int32_t severity, const char* message) {
+    const std::string line = ReadCString(tag, message) + ": " + std::string(text);
+    CallWithString<void (APS5_VABI*)(WebRtcLogSink*, const WebRtcGuestString*, std::int32_t)>(sink, StringSeveritySinkSlot, line, message, severity);
 }
 
 #ifdef _WIN32
@@ -530,6 +577,30 @@ void APS5_VABI _ZN3rtc7LogSink12OnLogMessageERKNS_10LogLineRefE_nid_postfix(WebR
 
 void APS5_VABI _ZN3rtc7LogSink12OnLogMessageENSt8__sce_v217basic_string_viewIcNS1_11char_traitsIcEEEENS_15LoggingSeverityE_nid_postfix(WebRtcLogSink* sink, WebRtcStringView message, std::int32_t) {
     ReadSinkSlot<void (APS5_VABI*)(WebRtcLogSink*, WebRtcStringView)>(sink, StringViewSinkSlot, "LogSink::OnLogMessage requires a readable sink with a string_view overload")(sink, message);
+}
+
+void APS5_VABI _ZN3rtc7LogSink12OnLogMessageERKNSt8__sce_v212basic_stringIcNS1_11char_traitsIcEENS1_9allocatorIcEEEENS_15LoggingSeverityEPKc_nid_postfix(WebRtcLogSink* sink, const WebRtcGuestString* message, std::int32_t severity, const char* tag) {
+    constexpr const char* error = "LogSink::OnLogMessage(string, severity, tag) requires a readable sink, message and tag";
+    WebRtcGuestString host{};
+    if (!message || !GuestPtr<WebRtcGuestString>(message).CopyIn(host) || host.size > host.capacity)
+        throw std::invalid_argument(error);
+    std::string text;
+    try {
+        text = ReadString(host);
+    } catch (const std::invalid_argument&) {
+        throw std::invalid_argument(error);
+    }
+    ForwardTagged(sink, tag, text, severity, error);
+}
+
+void APS5_VABI _ZN3rtc7LogSink12OnLogMessageENSt8__sce_v217basic_string_viewIcNS1_11char_traitsIcEEEENS_15LoggingSeverityEPKc_nid_postfix(WebRtcLogSink* sink, WebRtcStringView message, std::int32_t severity, const char* tag) {
+    constexpr const char* error = "LogSink::OnLogMessage(string_view, severity, tag) requires a readable sink, message and tag";
+    ForwardTagged(sink, tag, ReadView(message, error), severity, error);
+}
+
+void APS5_VABI _ZN3rtc7LogSink12OnLogMessageENSt8__sce_v217basic_string_viewIcNS1_11char_traitsIcEEEE_nid_postfix(WebRtcLogSink* sink, WebRtcStringView message) {
+    constexpr const char* error = "LogSink::OnLogMessage(string_view) requires a readable sink and message";
+    CallWithString<void (APS5_VABI*)(WebRtcLogSink*, const WebRtcGuestString*)>(sink, StringSinkSlot, ReadView(message, error), error);
 }
 
 void APS5_VABI _ZN3rtc19webrtc_logging_impl3LogEPKNS0_10LogArgTypeEz_nid_postfix(const WebRtcLogArgType* format, ...) {
