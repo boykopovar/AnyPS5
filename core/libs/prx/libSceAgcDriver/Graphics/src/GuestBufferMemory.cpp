@@ -10384,6 +10384,10 @@ void recordOwedCopyBack(const Context& context, Recorder& recorder, const Staged
             Copies().stagedOutBytes.fetch_add(to - from, std::memory_order_relaxed);
         }
     }
+    if (landFailures.load(std::memory_order_acquire) != 0) {
+        landFailures.fetch_sub(1, std::memory_order_acq_rel);
+        throw std::runtime_error("a resident shadow copy-back failed (injected by a test)");
+    }
     RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
     Recorder::CountBarriers(Recorder::CommandClass::StagingOut);
     for (const auto& [from, to] : owed) CopyBuffer(context, commands, staged.buffer->Handle(), from - staged.begin, staged.snapshot->Handle(), from - staged.begin, to - from);
@@ -10485,10 +10489,6 @@ bool land(const std::shared_ptr<ResidentShadow>& shadow, Recorder& recorder, Res
     static_cast<void>(GuestMemory::CollectWrites(shadow->begin, bytes));
     const bool unchanged = GuestMemory::UnchangedSince(shadow->begin, bytes, shadow->in.generation);
     try {
-        if (landFailures.load(std::memory_order_acquire) != 0) {
-            landFailures.fetch_sub(1, std::memory_order_acq_rel);
-            throw std::runtime_error("a resident shadow copy-back failed (injected by a test)");
-        }
         recordCopyBack(*shadow->back.context, *shadow, recorder);
         if (!owed.empty()) {
             recorder.NotePendingWrites(owed);

@@ -39,6 +39,7 @@
 #include <new>
 #include <optional>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <utility>
@@ -626,7 +627,7 @@ std::string LandAndRetire(const Scene& scene, std::uint64_t address, std::size_t
     return {};
 }
 
-std::string FailedLandingRetries(const Scene& scene) {
+std::string FailedLandingRetries(const Scene& scene, bool recording) {
     scene.Reset();
     const Delta delta;
     std::vector<std::uint32_t> draw;
@@ -637,21 +638,25 @@ std::string FailedLandingRetries(const Scene& scene) {
     std::string failure;
     if (scene.CountsChecked()) {
         bool thrown = false;
-        AgcDriver::Graphics::SetResidentLandListFailuresForTests(1);
+        if (recording) AgcDriver::Graphics::SetResidentLandFailuresForTests(1);
+        else AgcDriver::Graphics::SetResidentLandListFailuresForTests(1);
         try {
             static_cast<void>(AgcDriver::Graphics::LandResidentShadows(scene.nodes.Address(), scene.nodes.bytes, AgcDriver::Graphics::ResidentLand::Access));
         } catch (const std::bad_alloc&) {
-            thrown = true;
+            thrown = !recording;
+        } catch (const std::runtime_error&) {
+            thrown = recording;
         }
+        AgcDriver::Graphics::SetResidentLandFailuresForTests(0);
         AgcDriver::Graphics::SetResidentLandListFailuresForTests(0);
         if (idle.owed != 1) failure = "the storing draw did not leave its shadow owed: " + Describe(idle);
-        else if (!thrown) failure = "the injected allocation failure did not reach the copy-back: " + Describe(delta.Measure());
+        else if (!thrown) failure = "the injected failure did not reach the copy-back: " + Describe(delta.Measure());
     }
     AgcDriver::GuestMemory::FlushGpuWrites(scene.nodes.Address(), scene.nodes.bytes);
     const auto flushed = delta.Now();
     if (failure.empty()) failure = NodeMismatches(scene.nodes, true, false);
     if (failure.empty() && scene.CountsChecked() && (flushed.landedAccess != 1 || flushed.owed != 0)) failure = "the flush for the CPU did not copy back the shadow whose first copy-back failed: " + Describe(flushed);
-    if (!failure.empty()) failure = "a flush for the CPU after a copy-back that could not copy its ranges: " + failure;
+    if (!failure.empty()) failure = std::string(recording ? "a flush for the CPU after a copy-back that failed while it was recorded: " : "a flush for the CPU after a copy-back that could not copy its ranges: ") + failure;
     scene.Release();
     const auto counts = delta.Now();
     return Join({failure, TargetMismatches(scene.targetA), SwitchOffChecks(scene, counts), NothingLeftOwed()});
@@ -1314,7 +1319,8 @@ void RunAll(const Scene& scene, std::vector<std::string>& failures) {
 #endif
         {"work scoped to a second device", OtherDeviceLeavesShadowOwed},
         {"a flush for the CPU after the batch holding the copy-back was discarded", DiscardedCopyBackStaysOwed},
-        {"a flush for the CPU after a copy-back that could not copy its ranges", FailedLandingRetries},
+        {"a flush for the CPU after a copy-back that could not copy its ranges", [](const Scene& scene) { return FailedLandingRetries(scene, false); }},
+        {"a flush for the CPU after a copy-back that failed while it was recorded", [](const Scene& scene) { return FailedLandingRetries(scene, true); }},
     };
     const char* mode = scene.resident ? "with resident staging" : "without resident staging";
     for (const auto& [name, test] : cases) {
