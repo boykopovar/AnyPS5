@@ -41,6 +41,13 @@ class SanitizerReportTests(unittest.TestCase):
             code = sanitizer_report.main([str(arg) for arg in args])
         return code, stdout.getvalue(), stderr.getvalue()
 
+    def test_stdout_and_stderr_have_separate_diagnostic_lines(self):
+        split = "<system-out>ERROR: Address</system-out><system-err>Sanitizer: overflow</system-err>"
+        whole = "<system-out>progress</system-out><system-err>ERROR: AddressSanitizer: overflow</system-err>"
+        path = self.write(suite(case("split", body=split), case("whole", body=whole)))
+        self.assertEqual(sanitizer_report.results(path), {"split": "passed", "whole": "failed"})
+
+
     def test_main_uses_one_junit_parse_for_outcomes_and_diagnostics(self):
         path = self.write(suite(case("broken", "fail", '<system-err>ERROR: AddressSanitizer: sample</system-err>')))
         original_parse = sanitizer_report.ET.parse
