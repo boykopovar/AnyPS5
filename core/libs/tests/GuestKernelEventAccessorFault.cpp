@@ -66,6 +66,21 @@ static void* UnreadablePage() {
     return page;
 }
 
+static void* ReadableThenUnmappedPages() {
+    const std::size_t bytes = PageBytes();
+#ifdef _WIN32
+    void* pages = VirtualAlloc(nullptr, bytes * 2, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    Require(pages != nullptr);
+    DWORD previous = 0;
+    Require(VirtualProtect(static_cast<char*>(pages) + bytes, bytes, PAGE_NOACCESS, &previous) != 0);
+#else
+    void* pages = mmap(nullptr, bytes * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    Require(pages != MAP_FAILED);
+    Require(mprotect(static_cast<char*>(pages) + bytes, bytes, PROT_NONE) == 0);
+#endif
+    return pages;
+}
+
 int main() {
     KernelEvent event{};
     event.ident = 42;
@@ -104,5 +119,25 @@ int main() {
     Require(Throws([&] { sceKernelGetEventFilter(nullptr); }));
     Require(Throws([&] { sceKernelGetEventId(nullptr); }));
     Require(Throws([&] { sceKernelGetEventUserData(nullptr); }));
+
+    void* const pages = ReadableThenUnmappedPages();
+    const std::size_t pageBytes = PageBytes();
+    auto* const partial = reinterpret_cast<KernelEvent*>(static_cast<char*>(pages) + pageBytes - offsetof(KernelEvent, udata));
+    const std::uintptr_t ident = 42;
+    const std::int16_t filter = -11;
+    const std::uint32_t fflags = 5;
+    const std::intptr_t data = -7;
+    std::memcpy(reinterpret_cast<char*>(partial) + offsetof(KernelEvent, ident), &ident, sizeof(ident));
+    std::memcpy(reinterpret_cast<char*>(partial) + offsetof(KernelEvent, filter), &filter, sizeof(filter));
+    std::memcpy(reinterpret_cast<char*>(partial) + offsetof(KernelEvent, fflags), &fflags, sizeof(fflags));
+    std::memcpy(reinterpret_cast<char*>(partial) + offsetof(KernelEvent, data), &data, sizeof(data));
+    errno = 33;
+    Require(sceKernelGetEventId(partial) == 42);
+    Require(sceKernelGetEventFilter(partial) == -11);
+    Require(sceKernelGetEventFflags(partial) == 5);
+    Require(sceKernelGetEventData(partial) == -7);
+    Require(sceKernelGetEventError(partial) == static_cast<int>(0x80020005));
+    Require(errno == 33);
+    Require(Faults([&] { sceKernelGetEventUserData(partial); }));
     return 0;
 }
