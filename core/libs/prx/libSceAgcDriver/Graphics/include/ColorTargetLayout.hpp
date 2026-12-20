@@ -31,16 +31,17 @@ enum class ColorTileMode : std::uint32_t {
     GcnDisplay2DPrt = 0x106,
     GcnThinPrt = 0x107,
     GcnThin2DPrt = 0x108,
+    GcnLinearGeneral = 0x109,
     GcnThick1D = 0x10a
 };
 
 constexpr bool ColorTileModeIsGcn(ColorTileMode mode) {
     return mode == ColorTileMode::GcnThin1D || mode == ColorTileMode::GcnDisplay1D || mode == ColorTileMode::GcnDisplay2D || mode == ColorTileMode::GcnThin2D || mode == ColorTileMode::GcnLinear
-        || mode == ColorTileMode::GcnDisplayPrt || mode == ColorTileMode::GcnDisplay2DPrt || mode == ColorTileMode::GcnThinPrt || mode == ColorTileMode::GcnThin2DPrt || mode == ColorTileMode::GcnThick1D;
+        || mode == ColorTileMode::GcnDisplayPrt || mode == ColorTileMode::GcnDisplay2DPrt || mode == ColorTileMode::GcnThinPrt || mode == ColorTileMode::GcnThin2DPrt || mode == ColorTileMode::GcnThick1D || mode == ColorTileMode::GcnLinearGeneral;
 }
 
 constexpr bool ColorTileModeIsLinear(ColorTileMode mode) {
-    return mode == ColorTileMode::Linear || mode == ColorTileMode::GcnLinear;
+    return mode == ColorTileMode::Linear || mode == ColorTileMode::GcnLinear || mode == ColorTileMode::GcnLinearGeneral;
 }
 
 constexpr bool ColorTileModeIsXor(ColorTileMode mode) {
@@ -48,6 +49,7 @@ constexpr bool ColorTileModeIsXor(ColorTileMode mode) {
 }
 
 constexpr std::uint32_t ColorTileModeBlockBytes(ColorTileMode mode) {
+    if (mode == ColorTileMode::GcnLinearGeneral) return 1u;
     return ColorTileModeIsLinear(mode) ? 256u : mode == ColorTileMode::Standard4KB || mode == ColorTileMode::S4KBX || mode == ColorTileMode::D4KBX ? 4096u : 65536u;
 }
 
