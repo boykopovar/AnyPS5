@@ -317,7 +317,10 @@ int GuestFileLock_nid_no_patch(int fd, int operation) {
         return 0;
     }
     if (state->mode == 0 && state->locker == nullptr && (WindowsHandleAccess_nid_no_patch(handle, fd, "flock") & (FILE_READ_DATA | FILE_WRITE_DATA)) == 0) {
-        const auto locker = ::ReOpenFile(handle, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, 0);
+        auto locker = ::ReOpenFile(handle, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, 0);
+        if (locker == INVALID_HANDLE_VALUE) {
+            locker = ::ReOpenFile(handle, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, 0);
+        }
         if (locker == INVALID_HANDLE_VALUE) return -1;
         state->locker = locker;
     }

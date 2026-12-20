@@ -510,16 +510,18 @@ void HoldForHostStall(std::uint64_t deadline, std::uint64_t hostDeadline, bool c
     if (waited) ++stall.held;
 }
 
-template <class TSleep>
-void SleepThroughHostStalls(std::uint64_t nanos, bool cancelHostStall, TSleep sleep) {
+template <class TSleep, class TAfterSleep>
+void SleepThroughHostStalls(std::uint64_t nanos, bool cancelHostStall, TSleep sleep, TAfterSleep afterSleep) {
     if (nanos < HELD_SLEEP_NANOS || !HoldSleepsForHostStalls()) {
         SleepGuestNanos(nanos, cancelHostStall, sleep);
+        afterSleep();
         return;
     }
     const auto pausedBefore = KernelGuestClockPausedNanos_nid_no_patch();
     const auto hostDeadline = SleepDeadline(TimedWait::NowNanos(), nanos);
     const auto deadline = SleepDeadline(PausedRawMonotonicNanos(), nanos);
     SleepGuestUntil(deadline, cancelHostStall, sleep);
+    afterSleep();
     const int savedErrno = errno;
     HoldForHostStall(deadline, SleepDeadline(hostDeadline, KernelGuestClockPausedNanos_nid_no_patch() - pausedBefore), cancelHostStall);
     errno = savedErrno;
@@ -651,13 +653,13 @@ static void CancellableRealSleep(std::uint64_t nanos, std::uint64_t requestedNan
 }
 
 static void CancellableSleep(std::uint64_t nanos) {
-    SleepThroughHostStalls(nanos, true, [nanos](std::uint64_t remaining) { CancellableRealSleep(remaining, nanos); });
+    SleepThroughHostStalls(nanos, true, [nanos](std::uint64_t remaining) { CancellableRealSleep(remaining, nanos); }, [] {});
     ThreadCancel::Check();
 }
 
 static void SleepUntilComplete(std::uint64_t nanos) {
     ThreadCancel::Check();
-    SleepThroughHostStalls(nanos, false, [nanos](std::uint64_t remaining) { SleepWake::Sleep(remaining, nanos); });
+    SleepThroughHostStalls(nanos, false, [nanos](std::uint64_t remaining) { SleepWake::Sleep(remaining, nanos); }, [] { ParkCurrentGuestThread_nid_no_patch(); });
     ThreadCancel::Check();
 }
 
@@ -1272,6 +1274,14 @@ void ResetGuestTimezone_nid_no_patch() {
     std::lock_guard lock(guestTimezoneMutex);
     guestTimezoneStored = false;
     guestTimezone = KernelTimezone{};
+}
+
+bool StoredGuestTimezone_nid_no_patch(std::int32_t* minutesEast, std::int32_t* daylightMinutes) {
+    std::lock_guard lock(guestTimezoneMutex);
+    if (!guestTimezoneStored) return false;
+    if (minutesEast != nullptr) *minutesEast = guestTimezone.tz_minuteswest;
+    if (daylightMinutes != nullptr) *daylightMinutes = guestTimezone.tz_dsttime;
+    return true;
 }
 
 int APS5_VABI sceKernelGettimezone(KernelTimezone* tz) {
