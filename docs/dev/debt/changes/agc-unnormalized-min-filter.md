@@ -1,0 +1,5 @@
+# libSceAgcDriver
+
+## change [unnormalized S#]
+
+- An [unnormalized S#](../../../core/libs/prx/libSceAgcDriver/Graphics/src/GuestSamplerResource.cpp) (libSceAgcDriver) follows RDNA2 (gfx1036) [hardware oracle](../HW_ORACLE.md) measurements, not gfx1013: clamp mode 0 acts as clamp-to-last-texel; modes 1, 3, 5 and 7 mirror texel index i < 0 to -i - 1 after the texel offset; past the edge 6 and 7 read the border, 4 and 5 the last texel when point-filtered, and a bilinear 4 or 5 clamps the coordinate to [0, level size] and reads the border. The shader maps a negative mirrored coordinate c to the float just below -c, then to at least 0.5. With unequal filters the min filter is used if MIN_LOD is above 0, else the mag filter; the hardware also minifies with MIN_LOD 0 where a sample's LOD plus bias is above 0 and MAX_LOD is not 0, which is not implemented. Anisotropy and MC_COORD_TRUNC throw. LOD_BIAS_SEC is ignored, as measured. High on Life (PPSA15388, #4736) uses LOD_BIAS_SEC and clamp mode 0 with unequal filters.

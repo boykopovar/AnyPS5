@@ -2,6 +2,7 @@
 #include "prx/libc/include/ApplicationHeap.hpp"
 #include "prx/libc/include/GuestLocale.hpp"
 #include "prx/libc/include/LibcxxIosInit.hpp"
+#include "prx/libc/include/LibcxxStreamVtables.hpp"
 #include "prx/libc/include/LibcxxOstringstreamVtable.hpp"
 #include <array>
 #include <cstddef>
@@ -166,7 +167,7 @@ void TestCompleteAndVirtualDestruction() {
     const auto* iosDestructors = static_cast<const GuestLocale::OstringstreamDestructors*>(stream.ios.vtable);
     iosDestructors->complete(&stream.ios);
     Require(eraseCallbackHits == 1);
-    Require(observedIosVtable == _ZTTNSt3__119basic_ostringstreamIcNS_11char_traitsIcEENS_9allocatorIcEEEE_nid_postfix[2]);
+    Require(observedIosVtable == &_ZTVNSt3__18ios_baseE_nid_postfix.destructors);
 }
 
 void TestDeletingDestructors() {
