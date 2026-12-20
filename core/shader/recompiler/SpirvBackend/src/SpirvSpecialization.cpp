@@ -1247,11 +1247,13 @@ std::vector<std::uint32_t> UseIncoherentReadOnlyLoads(std::span<const std::uint3
     for (const auto header : reachable) {
         const auto merge = blocks.at(header).merge;
         if (merge == none) continue;
+        std::set<std::uint32_t> visited;
         std::vector<std::uint32_t> body{header};
         while (!body.empty()) {
             const auto block = body.back();
             body.pop_back();
-            if (block == merge || !reachable.contains(block) || !inLoop.insert(block).second) continue;
+            if (block == merge || !reachable.contains(block) || !visited.insert(block).second) continue;
+            inLoop.insert(block);
             for (const auto successor : blocks.at(block).successors) body.push_back(successor);
         }
     }

@@ -1334,7 +1334,7 @@ void testUntypedResultsAtTheBoundAreRejected() {
     check(!normalizedOrEmpty(module, "an OpTypeVoid at bound - 1 was not normalized").empty(), "an OpTypeVoid at bound - 1 was rejected");
 }
 
-enum class CoherentLoadCase { NoStore, DeadStore, LiveStore, PhysicalStore, LoopLoad };
+enum class CoherentLoadCase { NoStore, DeadStore, LiveStore, PhysicalStore, LoopLoad, NestedLoopLoad };
 
 std::vector<std::uint32_t> coherentLoadModule(CoherentLoadCase shape, std::uint32_t& plain, std::uint32_t& coherent) {
     SpirvModule module;
@@ -1404,6 +1404,28 @@ std::vector<std::uint32_t> coherentLoadModule(CoherentLoadCase shape, std::uint3
         module.AddFunction(spv::OpLabel, next);
         module.AddFunction(spv::OpBranchConditional, unknown, header, merge);
         module.AddFunction(spv::OpLabel, merge);
+    } else if (shape == CoherentLoadCase::NestedLoopLoad) {
+        const auto innerHeader = module.AllocateId();
+        const auto innerNext = module.AllocateId();
+        const auto innerMerge = module.AllocateId();
+        const auto outerHeader = module.AllocateId();
+        const auto outerNext = module.AllocateId();
+        const auto outerMerge = module.AllocateId();
+        module.AddFunction(spv::OpBranch, outerHeader);
+        module.AddFunction(spv::OpLabel, outerHeader);
+        module.AddFunction(spv::OpLoopMerge, outerMerge, outerNext, spv::LoopControlMaskNone);
+        module.AddFunction(spv::OpBranch, innerHeader);
+        module.AddFunction(spv::OpLabel, innerHeader);
+        module.AddFunction(spv::OpLoopMerge, innerMerge, innerNext, spv::LoopControlMaskNone);
+        module.AddFunction(spv::OpBranch, innerNext);
+        module.AddFunction(spv::OpLabel, innerNext);
+        module.AddFunction(spv::OpBranchConditional, unknown, innerHeader, innerMerge);
+        module.AddFunction(spv::OpLabel, innerMerge);
+        load();
+        module.AddFunction(spv::OpBranch, outerNext);
+        module.AddFunction(spv::OpLabel, outerNext);
+        module.AddFunction(spv::OpBranchConditional, unknown, outerHeader, outerMerge);
+        module.AddFunction(spv::OpLabel, outerMerge);
     } else {
         load();
     }
@@ -1443,7 +1465,8 @@ void testIncoherentReadOnlyLoads() {
         Shape{CoherentLoadCase::DeadStore, true, "a coherent load stayed coherent although the only store is behind a false guard"},
         Shape{CoherentLoadCase::LiveStore, false, "a coherent load became incoherent in a program that stores to a buffer"},
         Shape{CoherentLoadCase::PhysicalStore, false, "a coherent load became incoherent in a program that stores through a buffer address"},
-        Shape{CoherentLoadCase::LoopLoad, false, "a coherent load inside a loop became incoherent"}};
+        Shape{CoherentLoadCase::LoopLoad, false, "a coherent load inside a loop became incoherent"},
+        Shape{CoherentLoadCase::NestedLoopLoad, false, "a coherent load after an inner loop whose header has the lower id became incoherent inside the outer loop"}};
     for (const auto& shape : shapes) {
         std::uint32_t plain = 0;
         std::uint32_t coherent = 0;
