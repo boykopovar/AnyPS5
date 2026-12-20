@@ -7,7 +7,14 @@ import subprocess
 import sys
 from pathlib import Path
 
-CANDIDATES = ("refs/remotes/upstream/main", "refs/remotes/origin/main", "refs/heads/main")
+CANDIDATES = (
+    "refs/remotes/upstream/main",
+    "refs/remotes/origin/main",
+    "refs/heads/main",
+    "refs/remotes/upstream/AnyKyty",
+    "refs/remotes/origin/AnyKyty",
+    "refs/heads/AnyKyty",
+)
 NO_NEWLINE = "\\ No newline at end of file"
 
 
@@ -238,7 +245,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description="check that a rebased branch kept its added and deleted lines, Git-classified binary contents, file modes, authors and commits")
     parser.add_argument("old", help="the branch or commit before the rebase")
     parser.add_argument("new", help="the branch or commit after the rebase")
-    parser.add_argument("--onto", help="the branch the new commits sit on (default: upstream/main, then origin/main, then main)")
+    parser.add_argument("--onto", help="the branch the new commits sit on (default: upstream/main, origin/main, main, or their AnyKyty equivalents)")
     parser.add_argument("--repo", type=Path, default=Path("."), help="the repository to check (default: the current directory)")
     args = parser.parse_args(argv)
     try:

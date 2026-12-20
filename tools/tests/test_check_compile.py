@@ -1882,6 +1882,38 @@ class CheckCompileEntriesTests(unittest.TestCase):
                 check_compile.entries(Path(directory) / "missing-build")
 
 
+class CheckCompileDefaultBaseTests(unittest.TestCase):
+    def _init_repo(self, directory, branch):
+        repo = Path(directory) / "repo"
+        repo.mkdir()
+        subprocess.run(["git", "-C", str(repo), "init", "-b", branch], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(repo), "config", "user.email", "test@example.com"], check=True)
+        subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], check=True)
+        (repo / "README.md").write_text("hi\n")
+        subprocess.run(["git", "-C", str(repo), "add", "README.md"], check=True)
+        subprocess.run(["git", "-C", str(repo), "commit", "-m", "init"], check=True, capture_output=True)
+        return repo
+
+    def test_prefers_origin_head_symref_over_stale_main(self):
+        with tempfile.TemporaryDirectory() as directory:
+            repo = self._init_repo(directory, "AnyKyty")
+            subprocess.run(["git", "-C", str(repo), "update-ref", "refs/remotes/origin/AnyKyty", "HEAD"], check=True)
+            subprocess.run(["git", "-C", str(repo), "update-ref", "refs/remotes/origin/main", "HEAD"], check=True)
+            subprocess.run(["git", "-C", str(repo), "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/AnyKyty"], check=True)
+            self.assertEqual(check_compile.resolve_base(repo), "refs/remotes/origin/AnyKyty")
+
+    def test_falls_back_to_anykyty_without_origin_head(self):
+        with tempfile.TemporaryDirectory() as directory:
+            repo = self._init_repo(directory, "AnyKyty")
+            subprocess.run(["git", "-C", str(repo), "update-ref", "refs/remotes/origin/AnyKyty", "HEAD"], check=True)
+            self.assertEqual(check_compile.resolve_base(repo), "refs/remotes/origin/AnyKyty")
+
+    def test_explicit_base_passes_through(self):
+        with tempfile.TemporaryDirectory() as directory:
+            repo = self._init_repo(directory, "AnyKyty")
+            self.assertEqual(check_compile.resolve_base(repo, "custom/base"), "custom/base")
+
+
 class CheckCompileCompilationOutputTests(unittest.TestCase):
     def test_reads_joined_long_nested_launcher_and_response_outputs(self):
         with tempfile.TemporaryDirectory() as directory:

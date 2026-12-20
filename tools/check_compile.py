@@ -234,6 +234,21 @@ def index(build, root):
     return commands
 
 
+def ref_exists(root, ref):
+    return capture(["git", "-C", str(root), "rev-parse", "--verify", "--quiet", f"{ref}^0"]).returncode == 0
+
+
+def resolve_base(root, name=None):
+    if name:
+        return base_ref.resolve(root, name)
+    for head in ("refs/remotes/upstream/HEAD", "refs/remotes/origin/HEAD"):
+        sym = capture(["git", "-C", str(root), "symbolic-ref", "--quiet", head])
+        target = sym.stdout.strip()
+        if sym.returncode == 0 and target and ref_exists(root, target):
+            return target
+    return base_ref.resolve(root, None)
+
+
 def changed(root, base, suffixes=CPP):
     fork = capture(["git", "-C", str(root), "merge-base", base, "HEAD"])
     if fork.returncode != 0:
@@ -765,7 +780,7 @@ def main(argv=None):
                         help="a configured Ninja build directory of this checkout (default: build)")
     parser.add_argument("--jobs", type=positive_integer, default=1, metavar="N",
                         help="check up to N translation units concurrently; diagnostics retain input order (default 1)")
-    parser.add_argument("--base", help="branch the change is against (default: upstream/main, then origin/main, then main)")
+    parser.add_argument("--base", help="branch the change is against (default: remote HEAD, or main / AnyKyty)")
     parser.add_argument("paths", nargs="*", help="files to check instead of the changed ones")
     parser.add_argument("--headers", action="store_true",
                         help="include headers using recorded Ninja dependencies from an existing build")
@@ -776,7 +791,7 @@ def main(argv=None):
         if args.paths:
             files = [Path(path) for path in args.paths]
         else:
-            base = base_ref.resolve(root, args.base)
+            base = resolve_base(root, args.base)
             suffixes = CPP + HEADERS if args.headers else CPP
             files = [root / path for path in changed(root, base, suffixes)]
             if not files:
