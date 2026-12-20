@@ -4,7 +4,14 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <stdexcept>
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#endif
 
 using Jsc::InspectorAbi::AsyncCallIdentifier;
 using Jsc::InspectorAbi::InjectedScriptHost;
@@ -67,6 +74,30 @@ void TestRemoteAutomationTargetCopy() {
     Require(copy.identifier == 0 && !copy.flag);
     Require(Throws([&] { _ZN9Inspector22RemoteAutomationTargetC2ERKS0_(nullptr, &source); }));
     Require(Throws([&] { _ZN9Inspector22RemoteAutomationTargetC2ERKS0_(&copy, nullptr); }));
+    Require(Throws([&] { _ZN9Inspector22RemoteAutomationTargetC2ERKS0_(&copy, reinterpret_cast<const RemoteTarget*>(std::uintptr_t{0x10})); }));
+    std::uint32_t* untouched = reinterpret_cast<std::uint32_t*>(reinterpret_cast<unsigned char*>(&copy) + 8);
+    const std::uint32_t before = *untouched;
+#ifdef _WIN32
+    auto* page = static_cast<unsigned char*>(VirtualAlloc(nullptr, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    Require(page != nullptr);
+    std::memset(page, 0xA5, 4096);
+    DWORD previous = 0;
+    Require(VirtualProtect(page, 4096, PAGE_READONLY, &previous) != 0);
+#else
+    void* mapped = mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+    Require(mapped != MAP_FAILED);
+    auto* page = static_cast<unsigned char*>(mapped);
+    std::memset(page, 0xA5, 4096);
+    Require(mprotect(page, 4096, PROT_READ) == 0);
+#endif
+    Require(Throws([&] { _ZN9Inspector22RemoteAutomationTargetC2ERKS0_(reinterpret_cast<RemoteTarget*>(page), &source); }));
+    Require(page[8] == 0xA5);
+#ifdef _WIN32
+    Require(VirtualFree(page, 0, MEM_RELEASE) != 0);
+#else
+    Require(munmap(page, 4096) == 0);
+#endif
+    Require(*untouched == before);
 }
 
 void TestSavedResultAlias() {
