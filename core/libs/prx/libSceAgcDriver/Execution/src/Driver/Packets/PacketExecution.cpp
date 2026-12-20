@@ -162,6 +162,7 @@ std::uint64_t StatePackets() {
 }
 
 void Driver::deliverGuestEopInterrupt(std::uint32_t queue, std::uint32_t context) {
+    GuestMemory::NoteGuestSignal();
     AgcDriverDeliverEopInterrupt(queue, context);
 }
 
