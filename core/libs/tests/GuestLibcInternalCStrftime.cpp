@@ -1,4 +1,5 @@
 #include "prx/libc/include/Api.hpp"
+#include "prx/libc/include/GuestLocale.hpp"
 #include "prx/libc/include/GuestTime.hpp"
 #include "prx/libSceLibcInternal/libSceLibcInternal.hpp"
 #include <cstdio>
@@ -11,7 +12,7 @@
 namespace {
 
 static_assert(std::is_same_v<decltype(&_CStrftime_nid_postfix),
-                             size_t (APS5_VABI*)(char*, size_t, const char*, const GuestTm*)>);
+                             size_t (APS5_VABI*)(char*, size_t, const char*, const GuestTm*, const GuestLocale::TimeInfo*)>);
 
 void Require(bool condition, int line) {
     if (!condition) {
@@ -44,6 +45,19 @@ GuestTm MakeTime() {
     return time;
 }
 
+const GuestLocale::TimeInfo* DefaultNames() {
+    return _Getptimes_nid_postfix();
+}
+
+void Check(const char* format, const GuestLocale::TimeInfo* names, const char* expected) {
+    const GuestTm time = MakeTime();
+    char buffer[128];
+    std::memset(buffer, '#', sizeof(buffer));
+    const size_t length = _CStrftime_nid_postfix(buffer, sizeof(buffer), format, &time, names);
+    REQUIRE(length == std::strlen(expected));
+    REQUIRE(std::strcmp(buffer, expected) == 0);
+}
+
 void TestFormats() {
     const GuestTm time = MakeTime();
     char buffer[64];
@@ -51,7 +65,7 @@ void TestFormats() {
     std::memset(buffer, '#', sizeof(buffer));
     std::memset(expected, '#', sizeof(expected));
 
-    const size_t length = _CStrftime_nid_postfix(buffer, sizeof(buffer), "%Y-%m-%d", &time);
+    const size_t length = _CStrftime_nid_postfix(buffer, sizeof(buffer), "%Y-%m-%d", &time, DefaultNames());
     const size_t expectedLength = strftime_nid_postfix(expected, sizeof(expected), "%Y-%m-%d", &time);
     REQUIRE(length == 10);
     REQUIRE(length == expectedLength);
@@ -60,7 +74,7 @@ void TestFormats() {
 
     std::memset(buffer, '#', sizeof(buffer));
     std::memset(expected, '#', sizeof(expected));
-    const size_t clockLength = _CStrftime_nid_postfix(buffer, sizeof(buffer), "%H:%M:%S", &time);
+    const size_t clockLength = _CStrftime_nid_postfix(buffer, sizeof(buffer), "%H:%M:%S", &time, DefaultNames());
     const size_t clockExpected = strftime_nid_postfix(expected, sizeof(expected), "%H:%M:%S", &time);
     REQUIRE(clockLength == 8);
     REQUIRE(clockLength == clockExpected);
@@ -72,92 +86,94 @@ void TestShortBuffer() {
     const GuestTm time = MakeTime();
     char buffer[8];
     std::memset(buffer, '#', sizeof(buffer));
-    REQUIRE(_CStrftime_nid_postfix(buffer, sizeof(buffer), "%Y-%m-%d", &time) == 0);
+    REQUIRE(_CStrftime_nid_postfix(buffer, sizeof(buffer), "%Y-%m-%d", &time, DefaultNames()) == 0);
 }
 
 void TestZeroCount() {
     const GuestTm time = MakeTime();
-    REQUIRE(_CStrftime_nid_postfix(nullptr, 0, "%Y", &time) == 0);
+    REQUIRE(_CStrftime_nid_postfix(nullptr, 0, "%Y", &time, DefaultNames()) == 0);
 }
 
 void TestNullTime() {
     char buffer[32];
-    REQUIRE(Rejects([&] { (void)_CStrftime_nid_postfix(buffer, sizeof(buffer), "%Y", nullptr); }));
+    REQUIRE(Rejects([&] { (void)_CStrftime_nid_postfix(buffer, sizeof(buffer), "%Y", nullptr, DefaultNames()); }));
 }
 
-void TestMatchesLibcNullFormat() {
+void TestNullNames() {
+    const GuestTm time = MakeTime();
+    char buffer[32];
+    REQUIRE(Rejects([&] { (void)_CStrftime_nid_postfix(buffer, sizeof(buffer), "%Y", &time, nullptr); }));
+}
+
+void TestDefaultTable() {
+    Check("%c", DefaultNames(), "Wed Jan  1 12:34:56 2020");
+    Check("%x", DefaultNames(), "01/01/20");
+    Check("%X", DefaultNames(), "12:34:56");
+    Check("%Ec", DefaultNames(), "Wed Jan  1 12:34:56 2020");
+    Check("%Ex", DefaultNames(), "01/01/20");
+    Check("%EX", DefaultNames(), "12:34:56");
+    Check("%a|%A|%b|%B|%h|%p", DefaultNames(), "Wed|Wednesday|Jan|January|Jan|PM");
+    Check("%%c", DefaultNames(), "%c");
+    Check("%c|%x|%X", DefaultNames(), "Wed Jan  1 12:34:56 2020|01/01/20|12:34:56");
     const GuestTm time = MakeTime();
     char buffer[128];
-    char expected[128];
     std::memset(buffer, '#', sizeof(buffer));
-    std::memset(expected, '#', sizeof(expected));
-    const size_t length = _CStrftime_nid_postfix(buffer, sizeof(buffer), nullptr, &time);
-    const size_t expectedLength = strftime_nid_postfix(expected, sizeof(expected), nullptr, &time);
-    REQUIRE(length == expectedLength);
-    REQUIRE(length != 0);
-    REQUIRE(std::memcmp(buffer, expected, sizeof(buffer)) == 0);
+    const size_t length = _CStrftime_nid_postfix(buffer, sizeof(buffer), nullptr, &time, DefaultNames());
+    REQUIRE(length == std::strlen("Wed Jan  1 12:34:56 2020"));
+    REQUIRE(std::strcmp(buffer, "Wed Jan  1 12:34:56 2020") == 0);
 }
 
-void CheckCLocale(const char* format, const char* expected) {
+void TestCustomTable() {
+    static constexpr char amPm[] = ":AA:PP";
+    static constexpr char days[] = ":Xx:Xday:Yy:Yday:Zz:Zday:Ww:Wday:Vv:Vday:Uu:Uday:Tt:Tday";
+    static constexpr char months[] = ":Ja:Janua:Fe:Febru:Mr:March:Ap:April:My:May:Jn:June:Jl:July:Au:August:Se:Sept:Oc:Octo:No:Nov:De:Dec";
+    static constexpr char formats[] = "|%Y/%m/%d|%d.%m.%Y|%H.%M|%I:%M %p";
+    static constexpr char eraFormats[] = "|ERA %Y|ERA-D|ERA-T|ERA-R";
+    GuestLocale::TimeInfo names{};
+    names.amPm = amPm;
+    names.days = days;
+    names.abbreviatedDays = days;
+    names.fullDays = days;
+    names.months = months;
+    names.abbreviatedMonths = months;
+    names.fullMonths = months;
+    names.formats = formats;
+    names.dateTimeFormat = formats;
+    names.dateFormat = formats;
+    names.timeFormat = formats;
+    names.timeFormatAmPm = formats;
+    names.eraFormats = eraFormats;
+    names.eraDateTimeFormat = eraFormats;
+    names.eraDateFormat = eraFormats;
+    names.eraTimeFormat = eraFormats;
+    names.eraTimeFormatAmPm = eraFormats;
+    Check("%c", &names, "2020/01/01");
+    Check("%x", &names, "01.01.2020");
+    Check("%X", &names, "12.34");
+    Check("%r", &names, "12:34 PP");
+    Check("%Ec", &names, "ERA 2020");
+    Check("%Ex", &names, "ERA-D");
+    Check("%EX", &names, "ERA-T");
+    Check("%a|%A|%b|%B|%h|%p", &names, "Ww|Wday|Ja|Janua|Ja|PP");
     const GuestTm time = MakeTime();
     char buffer[64];
     std::memset(buffer, '#', sizeof(buffer));
-    const size_t length = _CStrftime_nid_postfix(buffer, sizeof(buffer), format, &time);
-    REQUIRE(length == std::strlen(expected));
-    REQUIRE(std::strcmp(buffer, expected) == 0);
-}
-
-void TestCLocaleDateConversions() {
-    CheckCLocale("%c", "Wed Jan  1 12:34:56 2020");
-    CheckCLocale("%x", "01/01/20");
-    CheckCLocale("%X", "12:34:56");
-    CheckCLocale("%Ec", "Wed Jan  1 12:34:56 2020");
-    CheckCLocale("%Ex", "01/01/20");
-    CheckCLocale("%EX", "12:34:56");
-    CheckCLocale("%Oc", "Wed Jan  1 12:34:56 2020");
-    CheckCLocale("%%c", "%c");
-    CheckCLocale("%c|%x|%X", "Wed Jan  1 12:34:56 2020|01/01/20|12:34:56");
-}
-
-void SetHostTimeFormat() {
-#ifdef _WIN32
-    REQUIRE(_putenv_s("ANYPS5_TIME_FORMAT", "host") == 0);
-#else
-    REQUIRE(setenv("ANYPS5_TIME_FORMAT", "host", 1) == 0);
-#endif
-}
-
-void ClearHostTimeFormat() {
-#ifdef _WIN32
-    REQUIRE(_putenv_s("ANYPS5_TIME_FORMAT", "") == 0);
-#else
-    REQUIRE(unsetenv("ANYPS5_TIME_FORMAT") == 0);
-#endif
-}
-
-void TestHostTimeFormatIgnored() {
-    SetHostTimeFormat();
-    TestCLocaleDateConversions();
-    char buffer[128];
-    std::memset(buffer, '#', sizeof(buffer));
-    const GuestTm time = MakeTime();
-    const size_t length = _CStrftime_nid_postfix(buffer, sizeof(buffer), nullptr, &time);
-    REQUIRE(length == std::strlen("Wed Jan  1 12:34:56 2020"));
-    REQUIRE(std::strcmp(buffer, "Wed Jan  1 12:34:56 2020") == 0);
-    ClearHostTimeFormat();
+    const size_t length = _CStrftime_nid_postfix(buffer, sizeof(buffer), nullptr, &time, &names);
+    REQUIRE(length == std::strlen("2020/01/01"));
+    REQUIRE(std::strcmp(buffer, "2020/01/01") == 0);
 }
 
 void TestUnreadableFormat() {
     const GuestTm time = MakeTime();
     char buffer[32];
-    REQUIRE(Rejects([&] { (void)_CStrftime_nid_postfix(buffer, sizeof(buffer), reinterpret_cast<const char*>(0x10), &time); }));
+    REQUIRE(Rejects([&] { (void)_CStrftime_nid_postfix(buffer, sizeof(buffer), reinterpret_cast<const char*>(0x10), &time, DefaultNames()); }));
 }
 
 void TestLongLiteralFormat() {
     const GuestTm time = MakeTime();
     const std::string format(65536, 'A');
     std::string buffer(65537, '#');
-    const size_t length = _CStrftime_nid_postfix(buffer.data(), buffer.size(), format.c_str(), &time);
+    const size_t length = _CStrftime_nid_postfix(buffer.data(), buffer.size(), format.c_str(), &time, DefaultNames());
     REQUIRE(length == 65536);
     REQUIRE(buffer[65536] == '\0');
     REQUIRE(buffer.compare(0, 65536, format) == 0);
@@ -170,9 +186,9 @@ int main() {
     TestShortBuffer();
     TestZeroCount();
     TestNullTime();
-    TestMatchesLibcNullFormat();
-    TestCLocaleDateConversions();
-    TestHostTimeFormatIgnored();
+    TestNullNames();
+    TestDefaultTable();
+    TestCustomTable();
     TestUnreadableFormat();
     TestLongLiteralFormat();
     std::puts("guest libc internal cstrftime tests passed");

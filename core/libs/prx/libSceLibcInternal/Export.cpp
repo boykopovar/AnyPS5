@@ -51,16 +51,13 @@ Slot MessagesSlot(const void* self, Slot GuestLocale::MessagesVtable::*member, c
     return slot;
 }
 
-constexpr char CStrftimeDateTime[] = "%a %b %e %H:%M:%S %Y";
-constexpr char CStrftimeDate[] = "%m/%d/%y";
-constexpr char CStrftimeClock[] = "%H:%M:%S";
-
-const char* CStrftimeLocalePattern(char conversion) {
-    if (conversion == 'c') return CStrftimeDateTime;
-    if (conversion == 'x') return CStrftimeDate;
-    if (conversion == 'X') return CStrftimeClock;
-    return nullptr;
-}
+struct CStrftimeNames {
+    std::string amPm;
+    std::string days;
+    std::string months;
+    std::string formats;
+    std::string eraFormats;
+};
 
 std::string CStrftimeCopyFormat(const char* format) {
     std::string source;
@@ -91,29 +88,74 @@ std::string CStrftimeCopyFormat(const char* format) {
     }
 }
 
-std::string CStrftimeFormat(const char* format) {
-    if (format == nullptr) return CStrftimeDateTime;
-    const std::string source = CStrftimeCopyFormat(format);
-    std::string rewritten;
-    rewritten.reserve(source.size());
-    for (std::size_t index = 0; index < source.size(); ++index) {
-        if (source[index] != '%' || index + 1 == source.size()) {
-            rewritten.push_back(source[index]);
+std::string CStrftimeTableField(const std::string& table, int index) {
+    if (table.empty() || index < 0) return {};
+    const char separator = table[0];
+    std::size_t start = 1;
+    for (; index > 0; --index) {
+        const std::size_t next = table.find(separator, start);
+        if (next == std::string::npos) return {};
+        start = next + 1;
+    }
+    const std::size_t end = table.find(separator, start);
+    return table.substr(start, end == std::string::npos ? std::string::npos : end - start);
+}
+
+void CStrftimeAppendLiteral(std::string& destination, const std::string& text) {
+    for (const char value : text) {
+        if (value == '%') destination.append("%%");
+        else destination.push_back(value);
+    }
+}
+
+CStrftimeNames CStrftimeCopyNames(const GuestLocale::TimeInfo* names) {
+    if (names == nullptr) throw std::invalid_argument("_CStrftime: unreadable time information");
+    GuestLocale::TimeInfo local{};
+    if (!GuestCopyIn_nid_no_patch(&local, names, sizeof(local))) throw std::invalid_argument("_CStrftime: unreadable time information");
+    if (local.amPm == nullptr || local.days == nullptr || local.months == nullptr || local.formats == nullptr || local.eraFormats == nullptr)
+        throw std::invalid_argument("_CStrftime: unreadable time information");
+    return {CStrftimeCopyFormat(local.amPm), CStrftimeCopyFormat(local.days), CStrftimeCopyFormat(local.months), CStrftimeCopyFormat(local.formats), CStrftimeCopyFormat(local.eraFormats)};
+}
+
+void CStrftimeExpand(std::string& rewritten, const std::string& format, const CStrftimeNames& names, const GuestTm& time, int depth) {
+    if (depth > 8) throw std::invalid_argument("_CStrftime: a time information pattern is nested too deeply");
+    for (std::size_t index = 0; index < format.size(); ++index) {
+        if (format[index] != '%' || index + 1 == format.size()) {
+            rewritten.push_back(format[index]);
             continue;
         }
         std::size_t conversion = index + 1;
-        if (source[conversion] == 'E' || source[conversion] == 'O') {
-            if (conversion + 1 == source.size()) {
-                rewritten.append(source, index, std::string::npos);
+        const bool era = format[conversion] == 'E';
+        if (format[conversion] == 'E' || format[conversion] == 'O') {
+            if (conversion + 1 == format.size()) {
+                rewritten.append(format, index, std::string::npos);
                 break;
             }
             ++conversion;
         }
-        const char* pattern = CStrftimeLocalePattern(source[conversion]);
-        if (pattern != nullptr) rewritten.append(pattern);
-        else rewritten.append(source, index, conversion - index + 1);
+        const char code = format[conversion];
+        if (code == 'c' || code == 'x' || code == 'X' || code == 'r') {
+            const int field = code == 'c' ? 0 : code == 'x' ? 1 : code == 'X' ? 2 : 3;
+            CStrftimeExpand(rewritten, CStrftimeTableField(era ? names.eraFormats : names.formats, field), names, time, depth + 1);
+        } else if (code == 'a') CStrftimeAppendLiteral(rewritten, CStrftimeTableField(names.days, 2 * time.tm_wday));
+        else if (code == 'A') CStrftimeAppendLiteral(rewritten, CStrftimeTableField(names.days, 2 * time.tm_wday + 1));
+        else if (code == 'b' || code == 'h') CStrftimeAppendLiteral(rewritten, CStrftimeTableField(names.months, 2 * time.tm_mon));
+        else if (code == 'B') CStrftimeAppendLiteral(rewritten, CStrftimeTableField(names.months, 2 * time.tm_mon + 1));
+        else if (code == 'p') CStrftimeAppendLiteral(rewritten, CStrftimeTableField(names.amPm, time.tm_hour < 12 ? 0 : 1));
+        else rewritten.append(format, index, conversion - index + 1);
         index = conversion;
     }
+}
+
+std::string CStrftimeFormat(const char* format, const GuestLocale::TimeInfo* names, const GuestTm* time) {
+    if (time == nullptr) throw std::invalid_argument("strftime: null time");
+    GuestTm local{};
+    if (!GuestCopyIn_nid_no_patch(&local, time, sizeof(local))) throw std::invalid_argument("strftime: unreadable time");
+    const CStrftimeNames table = CStrftimeCopyNames(names);
+    const std::string source = format == nullptr ? CStrftimeTableField(table.formats, 0) : CStrftimeCopyFormat(format);
+    std::string rewritten;
+    rewritten.reserve(source.size());
+    CStrftimeExpand(rewritten, source, table, local, 0);
     return rewritten;
 }
 
@@ -538,8 +580,8 @@ int APS5_VABI _Atthreadexit_nid_postfix(void (APS5_VABI *func)()) {
     return 0;
 }
 
-size_t APS5_VABI _CStrftime_nid_postfix(char* destination, size_t count, const char* format, const GuestTm* time) {
-    const std::string formatText = CStrftimeFormat(format);
+size_t APS5_VABI _CStrftime_nid_postfix(char* destination, size_t count, const char* format, const GuestTm* time, const GuestLocale::TimeInfo* names) {
+    const std::string formatText = CStrftimeFormat(format, names, time);
     return strftime_nid_postfix(destination, count, formatText.c_str(), time);
 }
 
