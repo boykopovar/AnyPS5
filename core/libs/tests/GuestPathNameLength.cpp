@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <string>
 
 namespace {
@@ -59,6 +60,11 @@ int main() {
     Require(TooLong(below + longName + "/"), "a long component followed by a trailing slash must fail with ENAMETOOLONG (63)");
     Require(TooLong(below + std::string(200, 'n') + "\\" + std::string(100, 'n')), "a backslash is a name character for NAME_MAX, so a 301-byte name containing one must fail with ENAMETOOLONG (63)");
     Require(!TooLong(below + std::string(127, 'n') + "\\" + std::string(127, 'n')), "a 255-byte name containing a backslash must not be too long");
+#ifdef _WIN32
+    const std::string native = std::filesystem::current_path().make_preferred().string() + "\\anyps5_name_length\\";
+    Require(!TooLong(native + std::string(200, 'n') + "\\" + std::string(100, 'n')), "a backslash separates components of a native Windows path, so 200 + 100 bytes around it must not be too long");
+    Require(TooLong(native + longName + "\\x"), "a 256-byte component of a native Windows path must fail with ENAMETOOLONG (63)");
+#endif
     const std::string block = name255 + "/";
 #ifndef __APPLE__
     Require(!TooLong(block + block + block + name255), "a path of exactly 1023 bytes must not be too long");
