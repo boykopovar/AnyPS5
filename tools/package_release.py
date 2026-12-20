@@ -245,6 +245,9 @@ def package(platform, build, output, version):
     files.extend(native_auxiliary_runtimes(platform, build))
     unpatched = [(build / "core/libs/libs/unpatched" / name, "libs/" + name) for name in sorted(expected)]
     unpatched.extend((file, "libs/" + file.name) for file in files if file.suffix != ".prx")
+    if "libSceAgcDriver.prx" in expected:
+        helper = "agc_compute_pipeline_replay.exe" if platform == "windows" else "agc_compute_pipeline_replay"
+        unpatched.append((build / "core/libs/libs/unpatched" / helper, "libs/" + helper))
     if platform == "windows":
         manifest = build / "core/libs/release-implibs.txt"
         imports = {}
