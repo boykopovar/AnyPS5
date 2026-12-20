@@ -21,6 +21,7 @@ namespace ShaderRecompiler {
 
 static_assert(PipelineSpecialization::ImageBase + ShaderInfo::MaxImages * PipelineSpecialization::ImageWords <= PipelineSpecialization::VertexBase);
 static_assert(PipelineSpecialization::MipCountBase + ShaderInfo::MaxImages <= PipelineSpecialization::StoreQuantizeBase);
+static_assert(PipelineSpecialization::CubeFaceLimitBase + ShaderInfo::MaxImages <= PipelineSpecialization::StoreQuantizeBase);
 static_assert(PipelineSpecialization::StoreQuantizeBase + ShaderInfo::MaxImages * PipelineSpecialization::StoreQuantizeWords <= PipelineSpecialization::DescriptorIndexBase);
 static_assert(PipelineSpecialization::CompareBase + ShaderInfo::MaxImages * PipelineSpecialization::CompareWords <= PipelineSpecialization::FoldOffsetBase);
 static_assert(PipelineSpecialization::FoldOffsetBase + ShaderInfo::MaxSamplers <= PipelineSpecialization::UnnormalizedBaseLevelBase);
@@ -48,6 +49,31 @@ namespace {
 
 [[noreturn]] void fail(const std::string& message) {
     throw std::runtime_error(message);
+}
+
+std::uint32_t bufferReadExtent(const BufferResource& buffer, std::uint32_t word3, const ResourceSnapshot& snapshot) {
+    if (!buffer.baseFormattedReads || !buffer.read || buffer.written || buffer.atomic || buffer.scalar || buffer.formattedReadMask == 0u) return 0u;
+    if (!buffer.baseReadZeroMasks.empty() && snapshot.nullRootReads != 0u) return 0u;
+    for (const auto& proof : buffer.baseReadZeroMasks) {
+        if (proof.slot >= snapshot.flattenedSrt.size() || (snapshot.flattenedSrt[proof.slot] & proof.mask) != 0u) return 0u;
+        if (std::ranges::any_of(snapshot.srtPoison, [&](const auto& poison) { return poison.slot == proof.slot; })) return 0u;
+    }
+    const auto format = (word3 >> 12u) & 0x7fu;
+    if (format == 0u || format > static_cast<std::uint32_t>(IrBufferFormat::Format32_32_32_32Float)) return 0u;
+    const auto info = GetFormatInfo(static_cast<IrBufferFormat>(format));
+    if (info.packedBitfield || info.componentCount == 0u || info.componentCount > 4u) return 0u;
+    for (std::uint32_t component = 0; component < info.componentCount; ++component) {
+        if (info.componentBits[component] != 32u) return 0u;
+    }
+    std::uint32_t sources = 0u;
+    for (std::uint32_t output = 0; output < 4u; ++output) {
+        if ((buffer.formattedReadMask & (1u << output)) == 0u) continue;
+        const auto selector = (word3 >> (output * 3u)) & 7u;
+        if (selector <= 1u) continue;
+        if (selector < 4u) return 0u;
+        sources |= 1u << ResolveFormattedSource(info, selector).component;
+    }
+    return sources == (1u << info.componentCount) - 1u ? info.byteSize : 0u;
 }
 
 // Debug aid: APS5_TRACE_BUFFER_WRITTEN=1 prints, after every Populate, how many guest buffer
@@ -332,7 +358,15 @@ UnnormalizedProof ProveUnnormalized(const ShaderInfo& info, const ResourceSnapsh
             if ((words[0] & ForceUnnormalizedBit) != 0u || ((words[0] >> 29u) & 3u) > 2u || ((words[2] >> 20u) & 0xfu) != 0u || ((words[2] >> 26u) & 3u) > 1u) fail("2D biased sampling of a one-slice volume requires a normalized point sampler");
         }
         if ((snapshot.samplers[r].dwords[0] & ForceUnnormalizedBit) == 0u) {
-            if (sampler.foldTexelOffsetsOnly) {
+            const auto cubeOnly = [&] {
+                return std::ranges::all_of(info.sampledPairs, [&](const auto& pair) {
+                    if (pair.sampler != r) return true;
+                    const auto& image = info.images.at(pair.image);
+                    const auto& modes = info.runtimeImageModes.at(pair.image);
+                    return image.table == NoTable && modes.at(ResourceMaterializer::RuntimeImageMode(image, snapshot.images.at(pair.image), modes)).cube;
+                });
+            };
+            if (sampler.foldTexelOffsetsOnly && !cubeOnly()) {
                 fail("DescriptorBindingBuilder::Populate normalized guest sampler is used with a texel offset that is not a constant, which image sampling takes only with VK_KHR_maintenance8 and shaderImageGatherExtended");
             }
             continue;
@@ -449,6 +483,10 @@ void DescriptorBindingBuilder::Populate(BindingAllocationResult& allocation, con
 
 bool BufferDescriptorPresent(const DescriptorValue& descriptor) {
     return descriptor.dwords[2] != 0u && (descriptor.dwords[0] != 0u || (descriptor.dwords[1] & 0xffffu) != 0u);
+}
+
+std::uint32_t BaseFormattedReadExtent(const BufferResource& buffer, std::uint32_t word3, const ResourceSnapshot& snapshot) {
+    return bufferReadExtent(buffer, word3, snapshot);
 }
 
 BufferFields BufferSpecializationFields(const DescriptorValue& descriptor) {
@@ -574,6 +612,7 @@ DescriptorBindingPlan DescriptorBindingBuilder::Prepare(const IrBindingLayout& l
             const auto texelFormat = (snapshot.images.at(index).dwords[1] >> 20u) & 0x1ffu;
             plan.specialization.push_back({PipelineSpecialization::D16TowardZeroBase + index, texelFormat == 22u || texelFormat == 64u || texelFormat == 74u || texelFormat == 77u ? 1u : 0u});
         }
+        plan.specialization.push_back({PipelineSpecialization::CubeFaceLimitBase + index, ResourceMaterializer::ShortCubeFaceLimit(snapshot.images.at(index))});
         if (shaderImageMinLod) {
             const auto& words = snapshot.images.at(index).dwords;
             const auto clamp = RelativeMinLod(words)[0];
@@ -679,6 +718,8 @@ DescriptorBindingPlan DescriptorBindingBuilder::Prepare(const IrBindingLayout& l
                 physical.bufferWritten.push_back(buffer.written || buffer.atomic);
                 physical.bufferRead.push_back(buffer.read);
                 physical.bufferExtent.push_back(buffer.maxByteExtent);
+                physical.bufferReadBound.push_back(buffer.dynamicAccess || buffer.written || buffer.atomic ? 0u : buffer.staticReadExtent);
+                physical.bufferReadExtent.push_back(BaseFormattedReadExtent(buffer, BufferSpecializationFields(snapshot.buffers.at(resource)).word3, snapshot));
                 if (buffer.written || buffer.atomic) ++entry.writtenBuffers;
                 else ++entry.readOnlyBuffers;
             }
@@ -700,6 +741,7 @@ DescriptorBindingPlan DescriptorBindingBuilder::Prepare(const IrBindingLayout& l
                 physical.imageSamplers.push_back(0u);
                 physical.imageAtomic64.push_back(image.atomic64);
                 physical.imageOverwrites.push_back(image.overwrite);
+                physical.imageMips.push_back(element != 0 && compact.resources[element - 1] == resource ? physical.imageMips.back() + 1u : 0u);
             }
         } else if (physical.role == DescriptorRole::GuestSamplers) {
             for (std::uint32_t element = 0; element < compact.resources.size(); ++element) {

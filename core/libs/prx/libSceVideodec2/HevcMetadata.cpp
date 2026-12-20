@@ -1,5 +1,7 @@
 #include "HevcMetadata.hpp"
 #include <algorithm>
+#include <array>
+#include <cstring>
 #include <limits>
 #include <stdexcept>
 #include <utility>
@@ -38,6 +40,43 @@ private:
     std::span<const std::uint8_t> bytes;
     std::size_t position = 0;
 };
+
+std::size_t ExtractSliceHeaderAndValidateRbsp(std::span<const std::uint8_t> nal, std::array<std::uint8_t, 16>& header) {
+    std::size_t headerLen = 0;
+    unsigned zeros = 0;
+    std::size_t index = 0;
+    const auto* data = nal.data();
+    const std::size_t size = nal.size();
+    while (index < size && headerLen < header.size()) {
+        const auto value = data[index++];
+        if (zeros == 2 && value == 3) {
+            if (index < size && data[index] > 3) throw std::runtime_error("invalid HEVC emulation prevention");
+            zeros = 0;
+            continue;
+        }
+        if (zeros == 2 && value < 3) throw std::runtime_error("missing HEVC emulation prevention");
+        header[headerLen++] = value;
+        zeros = value == 0 ? std::min(zeros + 1, 2u) : 0;
+    }
+    while (index < size) {
+        if (zeros == 0) {
+            const auto* hit = static_cast<const std::uint8_t*>(std::memchr(data + index, 0, size - index));
+            if (!hit) break;
+            index = static_cast<std::size_t>(hit - data) + 1;
+            zeros = 1;
+            continue;
+        }
+        const auto value = data[index++];
+        if (zeros == 2 && value == 3) {
+            if (index < size && data[index] > 3) throw std::runtime_error("invalid HEVC emulation prevention");
+            zeros = 0;
+            continue;
+        }
+        if (zeros == 2 && value < 3) throw std::runtime_error("missing HEVC emulation prevention");
+        zeros = value == 0 ? std::min(zeros + 1, 2u) : 0;
+    }
+    return headerLen;
+}
 
 std::vector<std::uint8_t> Rbsp(std::span<const std::uint8_t> nal) {
     std::vector<std::uint8_t> bytes;
@@ -364,10 +403,15 @@ Metadata Parse_nid_no_patch(State& state, std::span<const std::uint8_t> annexB) 
     metadata.unsupported = state.unsupported;
     PictureInfo flags{};
     std::vector<std::size_t> starts;
-    for (std::size_t position = 0; position + 2 < annexB.size(); ++position) {
-        if (annexB[position] == 0 && annexB[position + 1] == 0 && annexB[position + 2] == 1) {
-            starts.push_back(position + 3);
-            position += 2;
+    for (std::size_t position = 2; position < annexB.size();) {
+        const auto* hit = static_cast<const std::uint8_t*>(std::memchr(annexB.data() + position, 1, annexB.size() - position));
+        if (!hit) break;
+        const auto one = static_cast<std::size_t>(hit - annexB.data());
+        if (annexB[one - 2] == 0 && annexB[one - 1] == 0) {
+            starts.push_back(one + 1);
+            position = one + 3;
+        } else {
+            position = one + 1;
         }
     }
     std::optional<unsigned> pictureSps;
@@ -423,6 +467,7 @@ Metadata Parse_nid_no_patch(State& state, std::span<const std::uint8_t> annexB) 
         if (metadata.unsupported.empty()) metadata.unsupported = std::move(orderingError);
         return metadata;
     }
+    std::array<std::uint8_t, 16> sliceHeader{};
     for (std::size_t index = 0; index < starts.size(); ++index) {
         const auto start = starts[index];
         auto end = index + 1 == starts.size() ? annexB.size() : starts[index + 1] - 3;
@@ -434,43 +479,10 @@ Metadata Parse_nid_no_patch(State& state, std::span<const std::uint8_t> annexB) 
             if ((annexB[start] & 0x81) != 0 || (annexB[start + 1] & 0xf8) != 0)
                 throw std::runtime_error("multilayer HEVC picture metadata is unsupported");
             if ((annexB[start + 1] & 7) == 0) throw std::runtime_error("invalid HEVC temporal identifier");
-            const auto bytes = Rbsp(annexB.subspan(start + 2, end - start - 2));
-            Bits bits(bytes);
-            if (type == 32) {
-                flags.vpsPresent = 1;
-                auto [id, vps] = ParseVps(bits);
-                vps.bytes = bytes;
-                if (state.vps[id]) {
-                    vps.unsupported = state.vps[id]->unsupported;
-                    if (state.vps[id]->bytes != bytes) vps.unsupported = "HEVC VPS replacement metadata is unsupported until decoder recreation";
-                }
-                state.vps[id] = std::move(vps);
-            } else if (type == 33) {
-                flags.spsPresent = 1;
-                auto [id, sps] = ParseSps(bits);
-                sps.bytes = bytes;
-                if (state.sps[id]) {
-                    if (!state.sps[id]->unsupported.empty()) sps.unsupported = state.sps[id]->unsupported;
-                    if (state.sps[id]->bytes != bytes) sps.unsupported = "HEVC SPS replacement metadata is unsupported until decoder recreation";
-                }
-                state.sps[id] = std::move(sps);
-            } else if (type == 34) {
-                flags.ppsPresent = 1;
-                const auto id = bits.Unsigned(63);
-                Pps pps{bits.Unsigned(15), bytes, {}};
-                if (state.pps[id]) {
-                    pps.unsupported = state.pps[id]->unsupported;
-                    if (state.pps[id]->bytes != bytes) pps.unsupported = "HEVC PPS replacement metadata is unsupported until decoder recreation";
-                }
-                state.pps[id] = std::move(pps);
-            } else if (type == 35) flags.delimiterPresent = 1;
-            else if (type == 36) flags.endSequencePresent = 1;
-            else if (type == 37) flags.endStreamPresent = 1;
-            else if (type == 39 || type == 40) {
-                const bool afterLastSlice = lastSliceIndex.has_value() && index > *lastSliceIndex;
-                auto message = PictureTiming(bytes, flags, transferAmbiguous, type == 40, pictureSps.has_value(), afterLastSlice);
-                if (!message.empty()) timing = std::move(message);
-            } else if (type <= 9 || (type >= 16 && type <= 21)) {
+            const auto payload = annexB.subspan(start + 2, end - start - 2);
+            if (type <= 9 || (type >= 16 && type <= 21)) {
+                const auto headerLen = ExtractSliceHeaderAndValidateRbsp(payload, sliceHeader);
+                Bits bits(std::span<const std::uint8_t>(sliceHeader.data(), headerLen));
                 const bool first = bits.Read(1) != 0;
                 if (!pictureSps && !first) throw std::runtime_error("missing first HEVC slice in access unit");
                 if (type >= 16 && type <= 21) bits.Skip(1);
@@ -491,8 +503,46 @@ Metadata Parse_nid_no_patch(State& state, std::span<const std::uint8_t> annexB) 
                 }
                 pictureSps = sps;
                 picturePps = pps;
-            } else if (type == 38) flags.fillerPresent = 1;
-            else throw std::runtime_error("reserved HEVC NAL metadata is unsupported");
+            } else {
+                const auto bytes = Rbsp(payload);
+                Bits bits(bytes);
+                if (type == 32) {
+                    flags.vpsPresent = 1;
+                    auto [id, vps] = ParseVps(bits);
+                    vps.bytes = bytes;
+                    if (state.vps[id]) {
+                        vps.unsupported = state.vps[id]->unsupported;
+                        if (state.vps[id]->bytes != bytes) vps.unsupported = "HEVC VPS replacement metadata is unsupported until decoder recreation";
+                    }
+                    state.vps[id] = std::move(vps);
+                } else if (type == 33) {
+                    flags.spsPresent = 1;
+                    auto [id, sps] = ParseSps(bits);
+                    sps.bytes = bytes;
+                    if (state.sps[id]) {
+                        if (!state.sps[id]->unsupported.empty()) sps.unsupported = state.sps[id]->unsupported;
+                        if (state.sps[id]->bytes != bytes) sps.unsupported = "HEVC SPS replacement metadata is unsupported until decoder recreation";
+                    }
+                    state.sps[id] = std::move(sps);
+                } else if (type == 34) {
+                    flags.ppsPresent = 1;
+                    const auto id = bits.Unsigned(63);
+                    Pps pps{bits.Unsigned(15), bytes, {}};
+                    if (state.pps[id]) {
+                        pps.unsupported = state.pps[id]->unsupported;
+                        if (state.pps[id]->bytes != bytes) pps.unsupported = "HEVC PPS replacement metadata is unsupported until decoder recreation";
+                    }
+                    state.pps[id] = std::move(pps);
+                } else if (type == 35) flags.delimiterPresent = 1;
+                else if (type == 36) flags.endSequencePresent = 1;
+                else if (type == 37) flags.endStreamPresent = 1;
+                else if (type == 39 || type == 40) {
+                    const bool afterLastSlice = lastSliceIndex.has_value() && index > *lastSliceIndex;
+                    auto message = PictureTiming(bytes, flags, transferAmbiguous, type == 40, pictureSps.has_value(), afterLastSlice);
+                    if (!message.empty()) timing = std::move(message);
+                } else if (type == 38) flags.fillerPresent = 1;
+                else throw std::runtime_error("reserved HEVC NAL metadata is unsupported");
+            }
         } catch (const std::runtime_error& error) {
             if (metadata.unsupported.empty()) metadata.unsupported = error.what();
             if (type >= 32 && type <= 34 && state.unsupported.empty()) state.unsupported = error.what();

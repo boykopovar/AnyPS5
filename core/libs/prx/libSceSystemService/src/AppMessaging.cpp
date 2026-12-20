@@ -36,10 +36,12 @@ int APS5_VABI sceAppMessagingClearEventFlag(std::int32_t, std::uint64_t flags) {
 }
 
 int APS5_VABI sceAppMessagingReceiveMsg(AppMessagingMessage* message) {
-    if (!message) return AppMessagingNullPointer;
+    if (!message || !GuestWritable_nid_no_patch(message, sizeof(*message))) return AppMessagingNullPointer;
     std::unique_lock lock(queueMutex);
     queueReady.wait(lock, [] { return !queue.empty(); });
-    *message = queue.front();
+    const AppMessagingMessage next = queue.front();
+    const GuestArena::HostWrite guard(message, sizeof(next));
+    if (!guard.Open() || !GuestWritable_nid_no_patch(message, sizeof(next)) || !GuestCopyOut_nid_no_patch(message, &next, sizeof(next))) return AppMessagingNullPointer;
     queue.pop_front();
     return 0;
 }
@@ -74,10 +76,12 @@ int APS5_VABI sceAppMessagingTryGetEventFlag(std::uint64_t mask, std::uint64_t* 
 }
 
 int APS5_VABI sceAppMessagingTryReceiveMsg(AppMessagingMessage* message) {
-    if (!message) return AppMessagingNullPointer;
+    if (!message || !GuestWritable_nid_no_patch(message, sizeof(*message))) return AppMessagingNullPointer;
     std::lock_guard lock(queueMutex);
     if (queue.empty()) return AppMessagingNoMessage;
-    *message = queue.front();
+    const AppMessagingMessage next = queue.front();
+    const GuestArena::HostWrite guard(message, sizeof(next));
+    if (!guard.Open() || !GuestWritable_nid_no_patch(message, sizeof(next)) || !GuestCopyOut_nid_no_patch(message, &next, sizeof(next))) return AppMessagingNullPointer;
     queue.pop_front();
     return 0;
 }

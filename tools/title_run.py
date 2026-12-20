@@ -28,7 +28,7 @@ from audit_dump import comparison_path
 from package_release import native_auxiliary_runtimes, windows_runtime
 OUTCOMES = ("relink-failed", "crashed", "exited", "stalled", "frame-unreadable", "blank", "rendering")
 TITLE_ID = re.compile(r"[A-Z]{4}[0-9]{5}")
-TITLE_FIELDS = {"relink": list, "fixed_base": str, "executables": list, "seconds": int, "env": dict, "pad": dict, "files": dict, "smoke": bool}
+TITLE_FIELDS = {"relink": list, "fixed_base": str, "executables": list, "seconds": int, "env": dict, "pad": dict, "files": dict, "hostapp_from_app0": bool, "smoke": bool}
 FILE_ROOTS = ("app0", "data", "download0")
 FIXED_BASE_FLAGS = {"windows": "--windows-fixed-base", "linux": "--linux-fixed-base", "macos": "--macos-fixed-base"}
 PAD_FIELDS = {"events", "after_s", "repeat", "gap_ms"}
@@ -498,7 +498,7 @@ def tally(entries, keys, count):
     for entry in entries:
         key = json.dumps([entry.get(name) for name in keys])
         value = entry.get(count)
-        totals[key] = totals.get(key, 0) + (value if isinstance(value, int) else 0)
+        totals[key] = totals.get(key, 0) + (value if isinstance(value, int) and not isinstance(value, bool) else 0)
     return totals
 
 
@@ -560,7 +560,10 @@ def display(value):
 def label(entry):
     if "name" in entry:
         return f"{entry['library']}/{entry['name']}" if entry.get("library") else entry["name"]
-    return f"{entry.get('opcode') or 'unnamed'} ({entry.get('encoding') or 'unknown encoding'}, opcode value {entry.get('opcodeValue')})"
+    modifiers = entry.get("modifiers")
+    suffix = f", modifiers {json.dumps(modifiers)}" if modifiers is not None else ""
+    return (f"{entry.get('opcode') or 'unnamed'} ({entry.get('encoding') or 'unknown encoding'}, "
+            f"opcode value {entry.get('opcodeValue')}{suffix})")
 
 
 def names(entries):
@@ -804,16 +807,18 @@ def package_executables(package, entry):
     return [path for path in (package / "eboot.bin", *(package / name for name in entry.get("executables", []))) if path.is_file()]
 
 
-def scans_modules(entry):
-    options = iter(entry.get("relink", []))
-    for option in options:
-        if option == "--skip-sce-module":
-            return False
+def relink_option_indices(entry):
+    options = iter(enumerate(entry.get("relink", [])))
+    for index, option in options:
         if option == "--":
             break
+        yield index, option
         if option in ("--exclude-sce-module", "--module-dir", "--rpath"):
             next(options, None)
-    return True
+
+
+def scans_modules(entry):
+    return all(option != "--skip-sce-module" for _, option in relink_option_indices(entry))
 
 
 def stage_inputs(package, entry, source):
@@ -1122,13 +1127,28 @@ def prepare(title_id, found, entry, platform, build, work):
     source = work / "input"
     stage_inputs(package, entry, source)
     kept = staged_folders(source)
-    shipped = {library.stem.lower() for library in (build / "core/libs/libs").glob("*.prx")}
+    libraries = sorted((build / "core/libs/libs").glob("*.prx"))
+    shipped = {library.stem.lower() for library in libraries}
     remaining = stage_other_modules(package, entry, source, kept, shipped)
+    libs = work / "libs"
+
+    def stage_libraries():
+        libs.mkdir()
+        for library in libraries:
+            link_file(library, libs / library.name)
+
+    options = dict(relink_option_indices(entry))
+    defer_libraries = platform == "linux" and bool(remaining) and "--omit-unavailable-dependencies" in options.values()
+    relink_entry = entry
+    if defer_libraries and "--autorun" in options.values():
+        relink_entry = {**entry, "relink": [arg for i, arg in enumerate(entry["relink"]) if options.get(i) != "--autorun"]}
+    if platform == "linux" and not defer_libraries:
+        stage_libraries()
     executable = work / (title_id + (".exe" if platform == "windows" else ""))
     relinker = build / "core/relinker" / ("relinker.exe" if platform == "windows" else "relinker")
     log_path = work / "relink.log"
     with log_path.open("w", encoding="utf-8") as log:
-        command = [str(relinker), *relink_args(entry, platform, host_is_intel()), str(source / "eboot.elf"), str(executable)]
+        command = [str(relinker), *relink_args(relink_entry, platform, host_is_intel()), str(source / "eboot.elf"), str(executable)]
         relinked = retry_while_locked(lambda: subprocess.run(command, stdout=log, stderr=subprocess.STDOUT), f"cannot start {relinker}")
     if relinked.returncode != 0:
         return None
@@ -1139,19 +1159,23 @@ def prepare(title_id, found, entry, platform, build, work):
             log.seek(log_offset)
             round_log = log.read().decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
         needed = needed_module_dirs(round_log, remaining)
-        if not needed:
+        if not needed and not defer_libraries:
             break
         for directory in needed:
             remaining.pop(directory)
             discovered.append(directory)
+        if defer_libraries and (not needed or not remaining):
+            stage_libraries()
+            defer_libraries = False
+            relink_entry = entry
         flags = [argument for directory in discovered for argument in ("--module-dir", directory)]
         with log_path.open("a", encoding="utf-8") as log:
-            log.write(f"Relinking with {' '.join(flags)}\n")
+            log.write(f"Relinking with {' '.join(flags) or 'staged libraries'}\n")
             log.flush()
             log_offset = os.fstat(log.fileno()).st_size
             second_command = [
                 str(relinker),
-                *relink_args({**entry, "relink": [*flags, *entry.get("relink", [])]}, platform, host_is_intel()),
+                *relink_args({**relink_entry, "relink": [*flags, *relink_entry.get("relink", [])]}, platform, host_is_intel()),
                 str(source / "eboot.elf"),
                 str(executable),
             ]
@@ -1161,9 +1185,11 @@ def prepare(title_id, found, entry, platform, build, work):
     for paths in remaining.values():
         unstage(paths, source, kept)
     link_tree(package, work / "app0", {"sce_module"})
-    libs = work / "libs"
-    libs.mkdir()
-    for library in sorted((build / "core/libs/libs").glob("*.prx")) + native_auxiliary_runtimes(platform, build):
+    if entry.get("hostapp_from_app0"):
+        (work / "hostapp").symlink_to("app0", target_is_directory=True)
+    if platform != "linux":
+        stage_libraries()
+    for library in native_auxiliary_runtimes(platform, build):
         link_file(library, libs / library.name)
     if platform == "windows":
         runtime = windows_runtime(build)
@@ -1182,6 +1208,7 @@ if os.name == "nt":
     kernel32.CreateJobObjectW.argtypes = (ctypes.c_void_p, wintypes.LPCWSTR)
     kernel32.AssignProcessToJobObject.argtypes = (wintypes.HANDLE, wintypes.HANDLE)
     kernel32.TerminateJobObject.argtypes = (wintypes.HANDLE, wintypes.UINT)
+    kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
     kernel32.OpenProcess.restype = wintypes.HANDLE
     kernel32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
     kernel32.GetExitCodeProcess.argtypes = (wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD))
@@ -1205,6 +1232,7 @@ if os.name == "nt":
     user32.SetWinEventHook.argtypes = (wintypes.DWORD, wintypes.DWORD, wintypes.HMODULE, WinEventCallback, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD)
     user32.UnhookWinEvent.argtypes = (wintypes.HANDLE,)
     user32.GetMessageW.argtypes = (ctypes.POINTER(wintypes.MSG), wintypes.HWND, wintypes.UINT, wintypes.UINT)
+    user32.PeekMessageW.argtypes = (*user32.GetMessageW.argtypes, wintypes.UINT)
     user32.PostThreadMessageW.argtypes = (wintypes.DWORD, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
 
     def send_to_back(window):
@@ -1225,19 +1253,25 @@ class Session:
             self.job = kernel32.CreateJobObjectW(None, None)
             if not self.job or (not kernel32.AssignProcessToJobObject(self.job, int(self.process._handle)) and self.process.poll() is None):
                 error = ctypes.get_last_error()
+                if self.job:
+                    kernel32.CloseHandle(self.job)
                 self.process.kill()
                 raise ctypes.WinError(error)
             self.placed = set()
             self.watcher = None
+            self.watcher_thread = None
             if not interactive:
                 ready = threading.Event()
-                threading.Thread(target=self.watch_windows, args=(ready,), daemon=True).start()
+                self.watcher_thread = threading.Thread(target=self.watch_windows, args=(ready,), daemon=True)
+                self.watcher_thread.start()
                 ready.wait()
         else:
             self.process = retry_while_locked(lambda: subprocess.Popen(command, cwd=cwd, env=env, stdout=stdout, stderr=stderr, start_new_session=True),
                                               f"cannot start {command[0]}")
 
     def job_process_ids(self):
+        if self.job is None:
+            return set()
         listing = ProcessIdList()
         kernel32.QueryInformationJobObject(self.job, 3, ctypes.byref(listing), ctypes.sizeof(listing), None)
         return set(listing.ids[:listing.listed])
@@ -1271,9 +1305,10 @@ class Session:
 
         callback = WinEventCallback(created)
         hook = user32.SetWinEventHook(0x8000, 0x8002, None, callback, 0, 0, 2)
+        message = wintypes.MSG()
+        user32.PeekMessageW(ctypes.byref(message), None, 0, 0, 0)
         self.watcher = kernel32.GetCurrentThreadId()
         ready.set()
-        message = wintypes.MSG()
         while user32.GetMessageW(ctypes.byref(message), None, 0, 0) > 0:
             pass
         user32.UnhookWinEvent(hook)
@@ -1341,9 +1376,17 @@ class Session:
 
     def kill(self):
         if os.name == "nt":
-            kernel32.TerminateJobObject(self.job, KILLED_EXIT)
-            if self.watcher is not None:
-                user32.PostThreadMessageW(self.watcher, 0x12, 0, 0)
+            if self.job is not None:
+                kernel32.TerminateJobObject(self.job, KILLED_EXIT)
+                if self.watcher_thread is not None:
+                    user32.PostThreadMessageW(self.watcher, 0x12, 0, 0)
+                    self.watcher_thread.join()
+                for handle in self.handles.values():
+                    if handle:
+                        kernel32.CloseHandle(handle)
+                self.handles.clear()
+                kernel32.CloseHandle(self.job)
+                self.job = None
         else:
             try:
                 os.killpg(self.process.pid, signal.SIGKILL)

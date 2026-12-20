@@ -73,7 +73,24 @@ void testInvalidOperations() {
     }
     std::array<std::uint32_t, 64> words{};
     CommandBuffer buffer{words.data(), words.data() + words.size(), words.data(), words.data() + words.size(), nullptr, nullptr, 0};
-    expectFailure([&] { sceAgcDcbContextStateOp_0100(&buffer, 4); });
+    const auto before = words;
+    check(sceAgcDcbContextStateOp_0100(&buffer, 4) == nullptr, "an invalid context state operation did not return null");
+    check(words == before, "an invalid context state operation modified the buffer");
+    expectFailure([] { sceAgcDcbContextStateOp_0100(nullptr, 0); });
+
+    std::array<std::uint32_t, 64> consoleWords{};
+    consoleWords.fill(0xdeadbeefu);
+    CommandBuffer consoleBuffer{consoleWords.data(), consoleWords.data() + consoleWords.size(), consoleWords.data(), consoleWords.data() + consoleWords.size(), nullptr, nullptr, 0};
+    check(sceAgcDcbContextStateOp(&consoleBuffer, 0x11111111u) == nullptr, "an invalid unversioned context state operation did not return null");
+    check(consoleWords[0] == 0xc0001200u && consoleWords[1] == 1u, "an invalid unversioned context state operation did not write only CLEAR_STATE");
+    check(consoleBuffer.cursor_up == consoleWords.data() + 2, "an invalid unversioned context state operation advanced the cursor past CLEAR_STATE");
+
+    std::array<std::uint32_t, 64> secondWords{};
+    secondWords.fill(0xdeadbeefu);
+    CommandBuffer secondBuffer{secondWords.data(), secondWords.data() + secondWords.size(), secondWords.data(), secondWords.data() + secondWords.size(), nullptr, nullptr, 0};
+    check(sceAgcDcbContextStateOp(&secondBuffer, 0x22222222u) == nullptr, "a second invalid unversioned context state operation did not return null");
+    check(secondWords[0] == 0xc0001200u && secondWords[1] == 2u, "a second invalid unversioned context state operation did not write only CLEAR_STATE");
+    expectFailure([] { sceAgcDcbContextStateOp(nullptr, 4); });
 }
 
 }

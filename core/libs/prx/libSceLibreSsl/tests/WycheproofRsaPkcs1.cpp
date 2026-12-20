@@ -4,8 +4,7 @@
  * 65ca494727a52944c204441c860b039e6786b99b
  * (https://github.com/C2SP/wycheproof/tree/65ca494727a52944c204441c860b039e6786b99b/testvectors_v1).
  * Altered: all 1034 tests of the four files are run through RSA_verify with the digest of the message.
- * Each test that RSA_verify answers must give the result and the error codes that RSA_verify gives in
- * LibreSSL 2.5.4; a test whose DigestInfo uses a BER form that is not implemented must throw.
+ * Each test must give the result and the error codes that RSA_verify gives in LibreSSL 2.5.4.
  * LibreSSL 2.5.4 decodes the DigestInfo with its BER decoder and does not compare it with its DER
  * re-encoding, so it accepts 143 of the tests, among them every test that Project Wycheproof lists as
  * valid.
@@ -123,11 +122,6 @@ std::vector<std::uint64_t> QueuedErrors() {
     return errors;
 }
 
-bool UnimplementedBerForm(const std::runtime_error& error) {
-    const std::string_view message = error.what();
-    return message.starts_with("RSA_verify_nid_postfix: BER ") && message.ends_with(" not implemented");
-}
-
 void Verify(const std::vector<LibreSslRsa*>& keys) {
     for (const auto& vector : LibreSslWycheproofRsaPkcs1::Vectors) {
         if (vector.wycheproofResult == 1) Require(vector.expectedVerify == 1, "LibreSSL 2.5.4 accepts every valid test", &vector);
@@ -135,16 +129,8 @@ void Verify(const std::vector<LibreSslRsa*>& keys) {
         const auto digest = Hex(vector.digestHex);
         const auto signature = Hex(vector.signatureHex);
         const unsigned char empty = 0;
-        int result = 0;
-        try {
-            result = RSA_verify_nid_postfix(key.digestType, digest.data(), static_cast<unsigned int>(digest.size()),
-                signature.empty() ? &empty : signature.data(), static_cast<unsigned int>(signature.size()), keys[vector.key]);
-        } catch (const std::runtime_error& error) {
-            Require(UnimplementedBerForm(error), "RSA_verify throws only for a BER form that is not implemented", &vector);
-            Require(vector.wycheproofResult != 1, "RSA_verify answers every valid test", &vector);
-            ERR_clear_error_nid_postfix();
-            continue;
-        }
+        const int result = RSA_verify_nid_postfix(key.digestType, digest.data(), static_cast<unsigned int>(digest.size()),
+            signature.empty() ? &empty : signature.data(), static_cast<unsigned int>(signature.size()), keys[vector.key]);
         Require(result == vector.expectedVerify, "RSA_verify gives the result of LibreSSL 2.5.4", &vector);
         Require(QueuedErrors() == ExpectedErrors(vector.expectedErrors), "RSA_verify queues the errors of LibreSSL 2.5.4", &vector);
     }
