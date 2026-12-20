@@ -100,10 +100,95 @@ ModuleStats InspectModule(std::span<const std::uint32_t> words) {
     std::unordered_map<std::uint32_t, std::string> names;
     std::unordered_set<std::uint32_t> entryInterface;
     std::unordered_set<std::uint32_t> usedVars;
+    std::unordered_map<std::uint32_t, std::uint32_t> intWidths;
+    std::unordered_map<std::uint32_t, std::uint32_t> valueTypes;
     std::unordered_map<std::uint32_t, std::uint32_t> workgroupRoots;
-    std::unordered_set<std::uint32_t> storedRoots;
-    std::unordered_set<std::uint32_t> barrieredRoots;
+    struct BlockEvent {
+        enum class Kind { Store, Barrier, Load } kind;
+        std::uint32_t root = 0;
+    };
+    struct BasicBlock {
+        std::uint32_t id = 0;
+        std::vector<BlockEvent> events;
+        std::vector<std::uint32_t> successors;
+    };
+    std::vector<BasicBlock> funcBlocks;
+    std::size_t currentBlock = 0;
+    bool hasBlock = false;
+    bool funcCfgValid = true;
     bool inFunction = false;
+    const auto analyzeFunction = [&]() {
+        if (!funcCfgValid || funcBlocks.empty()) return;
+        std::unordered_map<std::uint32_t, std::size_t> blockIndex;
+        for (std::size_t i = 0; i < funcBlocks.size(); ++i) blockIndex[funcBlocks[i].id] = i;
+        std::vector<std::vector<std::size_t>> preds(funcBlocks.size());
+        std::vector<bool> reachable(funcBlocks.size(), false);
+        std::vector<std::size_t> work{0u};
+        reachable[0u] = true;
+        while (!work.empty()) {
+            const std::size_t b = work.back();
+            work.pop_back();
+            for (const std::uint32_t succId : funcBlocks[b].successors) {
+                const auto found = blockIndex.find(succId);
+                if (found == blockIndex.end()) continue;
+                preds[found->second].push_back(b);
+                if (!reachable[found->second]) {
+                    reachable[found->second] = true;
+                    work.push_back(found->second);
+                }
+            }
+        }
+        std::vector<std::unordered_set<std::uint32_t>> outStored(funcBlocks.size());
+        std::vector<std::unordered_set<std::uint32_t>> outMay(funcBlocks.size());
+        const auto computeIn = [&](std::size_t i, std::unordered_set<std::uint32_t>& inStored, std::unordered_set<std::uint32_t>& inMay) {
+            inStored.clear();
+            inMay.clear();
+            for (const std::size_t pred : preds[i]) {
+                inStored.insert(outStored[pred].begin(), outStored[pred].end());
+                inMay.insert(outMay[pred].begin(), outMay[pred].end());
+            }
+        };
+        const auto transfer = [](const BasicBlock& block, std::unordered_set<std::uint32_t>& mayStored, std::unordered_set<std::uint32_t>& mayUnbarriered) {
+            for (const auto& ev : block.events) {
+                if (ev.kind == BlockEvent::Kind::Store) {
+                    mayStored.insert(ev.root);
+                    mayUnbarriered.insert(ev.root);
+                } else if (ev.kind == BlockEvent::Kind::Barrier) {
+                    mayUnbarriered.clear();
+                }
+            }
+        };
+        bool changed = true;
+        std::unordered_set<std::uint32_t> curStored;
+        std::unordered_set<std::uint32_t> curMay;
+        while (changed) {
+            changed = false;
+            for (std::size_t i = 0; i < funcBlocks.size(); ++i) {
+                if (!reachable[i]) continue;
+                computeIn(i, curStored, curMay);
+                transfer(funcBlocks[i], curStored, curMay);
+                if (curStored != outStored[i] || curMay != outMay[i]) {
+                    outStored[i] = curStored;
+                    outMay[i] = curMay;
+                    changed = true;
+                }
+            }
+        }
+        for (std::size_t i = 0; i < funcBlocks.size(); ++i) {
+            if (!reachable[i]) continue;
+            computeIn(i, curStored, curMay);
+            for (const auto& ev : funcBlocks[i].events) {
+                if (ev.kind == BlockEvent::Kind::Store) {
+                    curStored.insert(ev.root);
+                    curMay.insert(ev.root);
+                } else if (ev.kind == BlockEvent::Kind::Barrier) {
+                    curMay.clear();
+                } else if (curStored.contains(ev.root) && !curMay.contains(ev.root)) {
+                    stats.ldsStoreBarrierLoad = true;
+                }
+            }
+        }
+    };
     for (std::size_t at = 5; at < words.size();) {
         const std::uint32_t wc = words[at] >> 16u;
         require(wc != 0u && at + wc <= words.size(), "malformed SPIR-V instruction");
@@ -129,8 +214,11 @@ ModuleStats InspectModule(std::span<const std::uint32_t> words) {
                 }
             }
             names[inst[1]] = std::move(name);
+        } else if (op == spv::OpTypeInt && wc == 4u) {
+            intWidths[inst[1]] = inst[2];
         } else if (op == spv::OpConstant && wc == 4u) {
             u32Constants[inst[2]] = inst[3];
+            valueTypes[inst[2]] = inst[1];
         } else if (op == spv::OpTypeArray && wc == 4u) {
             if (const auto found = u32Constants.find(inst[3]); found != u32Constants.end()) {
                 arrayLengths[inst[1]] = found->second;
@@ -155,37 +243,59 @@ ModuleStats InspectModule(std::span<const std::uint32_t> words) {
             const auto semantics = u32Constants.find(inst[3]);
             if (execScope != u32Constants.end() && execScope->second == spv::ScopeWorkgroup && memScope != u32Constants.end() && memScope->second == spv::ScopeWorkgroup && semantics != u32Constants.end() && (semantics->second & spv::MemorySemanticsWorkgroupMemoryMask) != 0u && (semantics->second & spv::MemorySemanticsAcquireReleaseMask) != 0u) {
                 ++stats.workgroupBarriers;
-                if (inFunction) {
-                    barrieredRoots.insert(storedRoots.begin(), storedRoots.end());
-                    storedRoots.clear();
-                }
+                if (inFunction && hasBlock) funcBlocks[currentBlock].events.push_back({BlockEvent::Kind::Barrier, 0u});
             }
         } else if (op == spv::OpFunction) {
             inFunction = true;
-            storedRoots.clear();
-            barrieredRoots.clear();
+            funcBlocks.clear();
+            hasBlock = false;
+            funcCfgValid = true;
         } else if (op == spv::OpFunctionEnd) {
+            analyzeFunction();
             inFunction = false;
-            storedRoots.clear();
-            barrieredRoots.clear();
+            funcBlocks.clear();
+            hasBlock = false;
+        } else if (op == spv::OpLabel && wc >= 2u && inFunction) {
+            currentBlock = funcBlocks.size();
+            funcBlocks.push_back({inst[1], {}, {}});
+            hasBlock = true;
         } else if (inFunction) {
-            if ((op == spv::OpAccessChain || op == spv::OpInBoundsAccessChain) && wc >= 4u) {
-                if (const auto root = workgroupRoots.find(inst[3]); root != workgroupRoots.end()) {
-                    workgroupRoots[inst[2]] = root->second;
-                }
-            } else if (op == spv::OpStore && wc >= 3u) {
-                if (const auto root = workgroupRoots.find(inst[1]); root != workgroupRoots.end()) {
-                    storedRoots.insert(root->second);
-                    barrieredRoots.erase(root->second);
-                }
-            } else if (op == spv::OpLoad && wc >= 4u) {
-                if (const auto root = workgroupRoots.find(inst[3]); root != workgroupRoots.end() && barrieredRoots.contains(root->second)) {
-                    stats.ldsStoreBarrierLoad = true;
-                }
-            }
             bool hasResult = false;
             bool hasType = false;
             spv::HasResultAndType(op, &hasResult, &hasType);
+            if (hasResult && hasType && wc >= 3u) valueTypes[inst[2]] = inst[1];
+            if (hasBlock) {
+                if ((op == spv::OpAccessChain || op == spv::OpInBoundsAccessChain) && wc >= 4u) {
+                    if (const auto root = workgroupRoots.find(inst[3]); root != workgroupRoots.end()) {
+                        workgroupRoots[inst[2]] = root->second;
+                    }
+                } else if (op == spv::OpStore && wc >= 3u) {
+                    if (const auto root = workgroupRoots.find(inst[1]); root != workgroupRoots.end()) {
+                        funcBlocks[currentBlock].events.push_back({BlockEvent::Kind::Store, root->second});
+                    }
+                } else if (op == spv::OpLoad && wc >= 4u) {
+                    if (const auto root = workgroupRoots.find(inst[3]); root != workgroupRoots.end()) {
+                        funcBlocks[currentBlock].events.push_back({BlockEvent::Kind::Load, root->second});
+                    }
+                } else if (op == spv::OpBranch && wc >= 2u) {
+                    funcBlocks[currentBlock].successors.push_back(inst[1]);
+                } else if (op == spv::OpBranchConditional && wc >= 4u) {
+                    funcBlocks[currentBlock].successors.push_back(inst[2]);
+                    funcBlocks[currentBlock].successors.push_back(inst[3]);
+                } else if (op == spv::OpSwitch && wc >= 3u) {
+                    funcBlocks[currentBlock].successors.push_back(inst[2]);
+                    const auto typeIt = valueTypes.find(inst[1]);
+                    const auto widthIt = typeIt != valueTypes.end() ? intWidths.find(typeIt->second) : intWidths.end();
+                    if (widthIt == intWidths.end() || widthIt->second == 0u) {
+                        funcCfgValid = false;
+                    } else {
+                        const std::size_t litWords = (widthIt->second + 31u) / 32u;
+                        for (std::size_t i = 3u; i + litWords < wc; i += litWords + 1u) {
+                            funcBlocks[currentBlock].successors.push_back(inst[i + litWords]);
+                        }
+                    }
+                }
+            }
             const std::size_t first = 1u + (hasType ? 1u : 0u) + (hasResult ? 1u : 0u);
             for (std::size_t i = first; i < wc; ++i) {
                 if (const auto st = varStorage.find(inst[i]); st != varStorage.end() && st->second != spv::StorageClassFunction) {
