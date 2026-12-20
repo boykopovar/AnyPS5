@@ -124,9 +124,18 @@ static std::uint64_t ClockOrigin() {
 
 namespace {
 
+struct GuestDeadlineWatch {
+    std::uint64_t deadline = 0;
+    std::uint64_t pausedAtDeadline = 0;
+    bool passed = false;
+    GuestDeadlineWatch* previous = nullptr;
+    GuestDeadlineWatch* next = nullptr;
+};
+
 struct GuestClockPause {
     std::mutex mutex;
     unsigned depth = 0;
+    GuestDeadlineWatch* deadlines = nullptr;
     std::atomic<std::uint64_t> sequence{0};
     std::atomic<bool> paused{false};
     std::atomic<std::uint64_t> pausedAt{0};
@@ -141,6 +150,39 @@ GuestClockPause& ClockPause() {
     static GuestClockPause pause;
     return pause;
 }
+
+class WatchedGuestDeadline {
+public:
+    explicit WatchedGuestDeadline(std::uint64_t deadline) {
+        watch.deadline = deadline;
+        auto& pause = ClockPause();
+        std::lock_guard lock(pause.mutex);
+        watch.next = pause.deadlines;
+        if (watch.next != nullptr) watch.next->previous = &watch;
+        pause.deadlines = &watch;
+    }
+
+    ~WatchedGuestDeadline() {
+        auto& pause = ClockPause();
+        std::lock_guard lock(pause.mutex);
+        if (watch.previous != nullptr) watch.previous->next = watch.next;
+        else pause.deadlines = watch.next;
+        if (watch.next != nullptr) watch.next->previous = watch.previous;
+    }
+
+    WatchedGuestDeadline(const WatchedGuestDeadline&) = delete;
+    WatchedGuestDeadline& operator=(const WatchedGuestDeadline&) = delete;
+
+    std::uint64_t PausedNanosAtDeadline() const {
+        auto& pause = ClockPause();
+        std::lock_guard lock(pause.mutex);
+        if (watch.passed) return watch.pausedAtDeadline;
+        return pause.paused.load() ? RawMonotonicNanos() - pause.pausedAt.load() : pause.pausedNanos.load();
+    }
+
+private:
+    GuestDeadlineWatch watch;
+};
 
 struct OpenStall {
     std::uint64_t guest = 0;
@@ -249,6 +291,12 @@ extern "C" void KernelPauseGuestClock_nid_no_patch() {
     pause.pausedAtTicks.store(OrderedTsc() - pause.pausedTicks.load());
     pause.paused.store(true);
     pause.sequence.fetch_add(1);
+    const auto pausedAt = pause.pausedAt.load();
+    for (auto* watch = pause.deadlines; watch != nullptr; watch = watch->next) {
+        if (watch->passed || watch->deadline > pausedAt) continue;
+        watch->passed = true;
+        watch->pausedAtDeadline = pause.pausedNanos.load();
+    }
 }
 
 extern "C" std::uint64_t KernelBeginHostStall_nid_no_patch() {
@@ -520,10 +568,11 @@ void SleepThroughHostStalls(std::uint64_t nanos, bool cancelHostStall, TSleep sl
     const auto pausedBefore = KernelGuestClockPausedNanos_nid_no_patch();
     const auto hostDeadline = SleepDeadline(TimedWait::NowNanos(), nanos);
     const auto deadline = SleepDeadline(PausedRawMonotonicNanos(), nanos);
+    const WatchedGuestDeadline watched(deadline);
     SleepGuestUntil(deadline, cancelHostStall, sleep);
     afterSleep();
     const int savedErrno = errno;
-    HoldForHostStall(deadline, SleepDeadline(hostDeadline, KernelGuestClockPausedNanos_nid_no_patch() - pausedBefore), cancelHostStall);
+    HoldForHostStall(deadline, SleepDeadline(hostDeadline, watched.PausedNanosAtDeadline() - pausedBefore), cancelHostStall);
     errno = savedErrno;
 }
 

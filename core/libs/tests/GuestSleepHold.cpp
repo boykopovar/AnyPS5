@@ -281,6 +281,64 @@ static Outcome PausedSleepHoldsAStallBeforeItsGuestDeadline(std::function<void()
     return HeldGuestSleepsForTesting() > heldBefore && sleeper.ended >= ended ? Outcome::Held : Outcome::Released;
 }
 
+static std::atomic<int> lateSleepPhase{0};
+static std::uint64_t lateSleepEntryNanos = 0;
+
+static void HoldLateSleeper(bool wokeAfterPause) {
+    if (!wokeAfterPause) {
+        if (lateSleepPhase.load() != 0) return;
+        lateSleepEntryNanos = KernelGuestClockNanos_nid_no_patch();
+        lateSleepPhase.store(1);
+        return;
+    }
+    int entered = 1;
+    if (!lateSleepPhase.compare_exchange_strong(entered, 2)) return;
+    Require(WaitUntilTrue([] { return lateSleepPhase.load() == 3; }, milliseconds(10000)));
+}
+
+static void PauseGuestClockFor(milliseconds length) {
+    KernelPauseGuestClock_nid_no_patch();
+    std::this_thread::sleep_for(length);
+    KernelResumeGuestClock_nid_no_patch();
+}
+
+static void ReleaseLateSleeper() {
+    lateSleepPhase.store(3);
+    KernelSetGuestSleepObserverForTests_nid_no_patch(nullptr);
+}
+
+static Outcome PauseAfterTheGuestDeadlineLeavesTheChainLimit() {
+    const auto heldBefore = HeldGuestSleepsForTesting();
+    lateSleepPhase.store(0);
+    KernelSetGuestSleepObserverForTests_nid_no_patch(&HoldLateSleeper);
+    const auto earliestDeadline = std::chrono::nanoseconds(KernelGuestClockNanos_nid_no_patch()) + milliseconds(500);
+    Sleeper sleeper(Usleep500);
+    if (!WaitUntilTrue([] { return lateSleepPhase.load() >= 1; }, milliseconds(5000))) {
+        ReleaseLateSleeper();
+        return Outcome::StartedLate;
+    }
+    const auto latestDeadline = std::chrono::nanoseconds(lateSleepEntryNanos) + milliseconds(500);
+    std::this_thread::sleep_for(milliseconds(100));
+    const auto firstPause = std::chrono::nanoseconds(KernelGuestClockNanos_nid_no_patch());
+    PauseGuestClockFor(milliseconds(200));
+    if (firstPause + milliseconds(100) >= earliestDeadline || !WaitUntilTrue([] { return lateSleepPhase.load() == 2; }, milliseconds(5000))) {
+        ReleaseLateSleeper();
+        Require(WaitFor(sleeper.done, milliseconds(5000)));
+        return Outcome::StartedLate;
+    }
+    Require(WaitUntilTrue([&] { return std::chrono::nanoseconds(KernelGuestClockNanos_nid_no_patch()) >= latestDeadline + milliseconds(20); }, milliseconds(5000)));
+    const auto stall = KernelBeginHostStall_nid_no_patch();
+    std::this_thread::sleep_for(milliseconds(10));
+    PauseGuestClockFor(milliseconds(600));
+    ReleaseLateSleeper();
+    const bool woke = WaitFor(sleeper.done, milliseconds(7000));
+    KernelEndHostStall_nid_no_patch(stall);
+    Require(WaitFor(sleeper.done, milliseconds(5000)));
+    if (HeldGuestSleepsForTesting() == heldBefore) return Outcome::StartedLate;
+    const auto slept = sleeper.ended - sleeper.began;
+    return woke && slept >= milliseconds(4650) && slept < milliseconds(5000) ? Outcome::Held : Outcome::Released;
+}
+
 int main(int argc, char** argv) {
     Require(argc == 2);
     const std::string_view mode = argv[1];
@@ -293,6 +351,7 @@ int main(int argc, char** argv) {
     if (mode == "paused") {
         RequireHeld([] { return PausedSleepHoldsAStallBeforeItsGuestDeadline(Usleep500, milliseconds(500)); });
         RequireHeld([] { return PausedSleepHoldsAStallBeforeItsGuestDeadline(Nanosleep600, milliseconds(600)); });
+        RequireHeld(PauseAfterTheGuestDeadlineLeavesTheChainLimit);
         return 0;
     }
     Require(mode == "ordinary");
