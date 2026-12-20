@@ -2460,7 +2460,7 @@ int APS5_VABI sceConvertKeycodeGetVirtualKeycode(std::uint16_t keycode, std::uin
     const auto val = static_cast<std::uint16_t>(value);
     const bool copied = GuestCopyOut_nid_no_patch(virtualKeycode, &val, sizeof(val));
     errno = savedErrno;
-    if (!copied) return kErrInvalidAddress;
+    if (!copied) GuestFault_nid_no_patch(__func__);
     return 0;
 }
 
@@ -2488,7 +2488,7 @@ int APS5_VABI sceConvertKeycodeGetCharacter(std::uint16_t keycode, std::uint32_t
     const char16_t ch = ConvertCharacter(keycode, state, type);
     const bool copied = GuestCopyOut_nid_no_patch(character, &ch, sizeof(ch));
     errno = savedErrno;
-    if (!copied) return kErrInvalidAddress;
+    if (!copied) GuestFault_nid_no_patch(__func__);
     return 0;
 }
 

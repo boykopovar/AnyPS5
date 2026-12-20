@@ -51,7 +51,7 @@ static_assert(sizeof(VkStencilOpState) == 28, "VkStencilOpState changed: update 
 static_assert(sizeof(VkVertexInputBindingDescription) == 12, "VkVertexInputBindingDescription changed: update the recipe codec");
 static_assert(sizeof(VkVertexInputAttributeDescription) == 16, "VkVertexInputAttributeDescription changed: update the recipe codec");
 #if defined(__linux__) && defined(__x86_64__) && defined(__GLIBCXX__)
-static_assert(sizeof(State) == 1032, "State changed: update CanonicalPipelineState and the recipe codec");
+static_assert(sizeof(State) == 1048, "State changed: update CanonicalPipelineState and the recipe codec");
 static_assert(sizeof(ShaderStages) == 172, "ShaderStages changed: update the recipe codec");
 static_assert(sizeof(ShaderRecompiler::MeshConfiguration) == 44, "MeshConfiguration changed: update the recipe codec");
 static_assert(sizeof(ShaderRecompiler::TessellationConfiguration) == 40, "TessellationConfiguration changed: update the recipe codec");
@@ -243,6 +243,7 @@ void encodeState(Writer& writer, const State& state) {
     writer.Bool(state.perSampleShading);
     writer.Bool(state.mergedCoverage);
     writer.Bool(state.truncatedCoverage);
+    writer.U32(state.depthAnchorSamples);
     for (const auto mask : state.quadSampleMask) writer.Raw(mask);
     writer.Bool(state.pixelEarlyZ);
     writer.U32(state.depthRemap.mode);
@@ -321,6 +322,7 @@ void decodeState(Reader& reader, State& state) {
     state.perSampleShading = reader.Bool();
     state.mergedCoverage = reader.Bool();
     state.truncatedCoverage = reader.Bool();
+    state.depthAnchorSamples = reader.U32();
     for (auto& mask : state.quadSampleMask) mask = reader.Raw<std::uint16_t>();
     state.pixelEarlyZ = reader.Bool();
     state.depthRemap.mode = reader.U32();
@@ -1712,6 +1714,7 @@ State CanonicalPipelineState(const State& state) {
     canonical.perSampleShading = state.perSampleShading;
     canonical.mergedCoverage = state.mergedCoverage;
     canonical.truncatedCoverage = state.truncatedCoverage;
+    canonical.depthAnchorSamples = state.depthAnchorSamples;
     canonical.quadSampleMask = state.quadSampleMask;
     canonical.pixelEarlyZ = state.pixelEarlyZ;
     canonical.depthRemap.mode = state.depthRemap.mode;

@@ -202,7 +202,12 @@ void Draw(AgcDriver::VulkanDevice& device, const AgcDriver::Graphics::ColorTarge
         out.close();
         Require(static_cast<bool>(out), "could not seed an incompatible input store");
     }
-    if (recordInputs) vertexResult = AgcDriver::Graphics::RecordGraphicsPipelineStageInput(vertex, vertexMemory, vertexResult, nullptr);
+    if (recordInputs) {
+        const auto source = vertexResult;
+        vertexResult = AgcDriver::Graphics::RecordGraphicsPipelineStageInput(vertex, vertexMemory, source, nullptr);
+        Require(vertexResult != source && AgcDriver::Graphics::RecordGraphicsPipelineStageInput(vertex, vertexMemory, source, nullptr) == vertexResult,
+                "a stage result captured again with the same input did not reuse its captured copy");
+    }
     const auto vertexPush = static_cast<std::uint32_t>(vertexResult->pushConstants.size());
 
     AgcDriver::Graphics::State state{};
@@ -1588,7 +1593,8 @@ int main(int argc, char** argv) {
         const bool stageRetry = argc == 2 && std::string_view(argv[1]) == "--graphics-input-stage-retry";
         const bool graphicsInput = stageRetry || (argc == 2 && std::string_view(argv[1]) == "--graphics-input");
         const bool graphicsAdmission = argc == 2 && std::string_view(argv[1]) == "--graphics-input-admission";
-        if (computeInput || graphicsInput || graphicsAdmission) {
+        const bool graphicsStoreChange = argc == 2 && std::string_view(argv[1]) == "--graphics-input-store-change";
+        if (computeInput || graphicsInput || graphicsAdmission || graphicsStoreChange) {
             SetEnvironment("APS5_PIPELINE_INPUTS", "1");
             SetEnvironment("APS5_PIPELINE_INPUTS_MAX_MIB", "4");
         }
@@ -1650,6 +1656,29 @@ int main(int argc, char** argv) {
                 auto marker = PipelineInputsPath();
                 marker += ".incomplete";
                 Require(std::filesystem::exists(marker), "the refused draw did not produce a shutdown marker");
+                return 0;
+            }
+            if (graphicsStoreChange) {
+                using namespace AgcDriver::Graphics;
+                Block target(ColorTargetLayout(Width, Height, ColorTileMode::Linear, 2).Bytes());
+                const std::array<float, 4> red{1.0f, 0.0f, 0.0f, 1.0f};
+                const auto code = Program(red);
+                const auto color = DecodeTarget(target);
+                Draw(*device, color, code, false, true);
+                FlushPipelineInputs();
+                const auto first = PipelineInputDrawRecordsForTest();
+                Draw(*device, color, code, true, true);
+                FlushPipelineInputs();
+                const auto both = PipelineInputDrawRecordsForTest();
+                Require(first != 0 && both > first, "the two pipelines did not keep their draw records");
+                Require(std::filesystem::remove(PipelineInputsPath()), "could not remove the input store");
+                std::this_thread::sleep_for(std::chrono::milliseconds(300));
+                Draw(*device, color, code, true, true);
+                FlushPipelineInputs();
+                Require(PipelineInputDrawRecordsForTest() == both - first,
+                        "a pipeline that was not drawn again kept its stale draw records after the input store changed");
+                Require(ReadPipelineInputs(PipelineInputsPath()).graphics.size() == 1, "the redrawn pipeline did not record its inputs in the new store");
+                ExpectTexel(*device, target, 0x801f, "the store change fixture");
                 return 0;
             }
             if (graphicsInput) {

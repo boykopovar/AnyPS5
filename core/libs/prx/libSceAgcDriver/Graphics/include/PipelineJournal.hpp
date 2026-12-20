@@ -21,7 +21,7 @@
 
 namespace AgcDriver::Graphics {
 
-inline constexpr std::uint32_t PipelineJournalFileFormat = 22u;
+inline constexpr std::uint32_t PipelineJournalFileFormat = 23u;
 
 // What a graphics pipeline is built from besides the device: the stage results (named by their
 // run-stable identity), the vertex input layout, the descriptor set layout keys and the state
