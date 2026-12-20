@@ -340,14 +340,14 @@ void RequireImageLine(const std::string& line, std::uint32_t pipeline, const std
     const auto modes = Number(line, at, "mode count");
     Expect(line, at, " modes, ");
     const auto sites = Number(line, at, "access site count");
-    Expect(line, at, " access sites, ");
+    Expect(line, at, sites == 1u ? " access site, " : " access sites, ");
     const auto bodies = Number(line, at, "mode body count");
     Expect(line, at, " mode bodies in ");
     const auto switchWords = Number(line, at, "mode switch word count");
     Expect(line, at, " unfolded words");
     Expect(line, at, raw);
     Require(at == line.size(), what + ": text follows the image description" + (raw.empty() ? std::string() : " and its raw descriptor words"));
-    Require(modes >= 3u && sites == 2u && bodies >= sites && bodies <= modes * sites && switchWords > 0u && switchWords < unfolded, what + ": expected at least 3 modes, 2 access sites, between 2 and modes * 2 bodies and a part of the unfolded words");
+    Require(modes >= 3u && sites >= 1u && sites <= 2u && bodies >= sites && bodies <= modes * sites && switchWords > 0u && switchWords < unfolded, what + ": expected at least 3 modes, 1 or 2 access sites for the two loads, between sites and modes * sites bodies and a part of the unfolded words");
     std::cout << "pipeline variant trace line: image pipeline " << pipeline << ": " << words << " words, " << unfolded << " unfolded; image[0] " << modes << " modes, " << sites << " access sites, " << bodies << " mode bodies in " << switchWords << " words\n";
 }
 
