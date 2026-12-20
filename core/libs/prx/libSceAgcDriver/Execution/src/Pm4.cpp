@@ -448,7 +448,6 @@ void ValidateGeneral(std::span<const std::uint32_t> packet, std::uint32_t queue,
             graphics();
             size(6);
             require(packet[3] <= 0xffffu, "unsupported index address bits");
-            require(packet[4] <= packet[1], "index count exceeds maximum index size");
             require((packet[5] & ~0x20u) == 0, "unsupported indexed draw flags");
             break;
         case 0x2a: graphics(); size(2); require(packet[1] <= 3, "unsupported index-type modifiers"); break;
@@ -467,16 +466,23 @@ void ValidateGeneral(std::span<const std::uint32_t> packet, std::uint32_t queue,
         case 0x35:
             graphics();
             size(5);
-            require(packet[3] <= packet[1], "index count exceeds maximum index size");
             require((packet[4] & ~0x20u) == 0, "unsupported indexed draw flags");
             break;
-        case 0x24: case 0x25:
+        case 0x24:
             graphics();
             size(5);
             require((packet[1] & 3u) == 0, "misaligned indirect draw offset");
             require((packet[2] >> 16u) == 0 && (packet[3] >> 16u) == 0, "start-index location semantics are not implemented");
             require(drawLocation(packet[2]) && drawLocation(packet[3]), "invalid indirect draw register location");
-            require((packet[4] & ~0x20u) == (opcode == 0x24 ? 2u : 0u), "unsupported indirect draw initiator");
+            require((packet[4] & ~0x20u) == 2u, "unsupported indirect draw initiator");
+            break;
+        case 0x25:
+            graphics();
+            size(5);
+            require((packet[1] & 3u) == 0, "misaligned indirect draw offset");
+            require((packet[3] & ~0x1000ffffu) == 0, "unsupported start-index control bits");
+            require(drawLocation(packet[2] & 0xffffu) && drawLocation(packet[3] & 0xffffu) && drawLocation(packet[2] >> 16u), "invalid indirect draw register location");
+            require((packet[4] & ~0x20u) == 0u, "unsupported indirect draw initiator");
             break;
         case 0x2c: case 0x38:
             graphics();
@@ -697,6 +703,12 @@ bool IsTagMarker(std::span<const std::uint32_t> packet) {
     return packet.size() >= 3 && ((packet[0] >> 8u) & 0xffu) == 0x79u && packet[1] == 0x342u;
 }
 
+bool GcnReleaseRunsAsWritten(std::span<const std::uint32_t> packet) {
+    if (packet.size() != 7) return false;
+    const auto interruptSelect = (packet[2] >> 24u) & 7u;
+    return (packet[1] & ~GcnReleaseEventControl) == 0 && (interruptSelect == 0 || interruptSelect == 3);
+}
+
 bool WaitCompares(std::uint32_t function, std::uint64_t reference, std::uint64_t mask, std::uint64_t value) {
     const auto masked = value & mask;
     switch (function) {
@@ -789,6 +801,12 @@ std::uint32_t ReadCondition(std::span<const std::uint32_t> packet) {
     const GuestMemory::ReadSiteScope site(GuestMemory::ReadSite::Wait);
     GuestMemory::Read(address(packet[1], packet[2]), std::as_writable_bytes(std::span(&value, 1)), 4);
     return value;
+}
+
+std::optional<LabelWrite> ExecuteReleaseMem(std::span<const std::uint32_t> packet) {
+    auto label = DecodeLabelWrite(packet);
+    if (label) GuestMemory::Write(label->address, label->Bytes(), label->Bytes().size());
+    return label;
 }
 
 std::optional<LabelWrite> DecodeLabelWrite(std::span<const std::uint32_t> packet) {
@@ -1032,10 +1050,12 @@ DrawParameters resolveIndirectDraw(std::span<const std::uint32_t> packet, const 
     indirect.countIndirect = multi && (packet[4] & (1u << 30u)) != 0;
     indirect.countAddress = multi ? address(packet[6], packet[7]) : 0;
     const auto location = [](std::uint32_t value) { return value == 0 ? 0x280u : value; };
-    indirect.baseVertexLocation = location(packet[2]);
-    indirect.startInstanceLocation = location(packet[3]);
+    indirect.baseVertexLocation = location(packet[2] & 0xffffu);
+    indirect.startInstanceLocation = location(packet[3] & 0xffffu);
     indirect.drawIndexLocation = multi ? location(packet[4] & 0xffffu) : 0x280u;
     indirect.drawIndexEnabled = multi && (packet[4] >> 31u) != 0;
+    indirect.startIndexLocation = location(packet[2] >> 16u);
+    indirect.startIndexEnabled = opcode == 0x25u && (packet[3] & (1u << 28u)) != 0;
     indirect.indxOffset = 0;
     require(indirect.RangeBytes() <= std::numeric_limits<std::uint64_t>::max() - indirect.arguments, "indirect draw record range overflow");
     // The counts are unknown here (the CP takes them from the record; NUM_INSTANCES is ignored).
@@ -1115,7 +1135,7 @@ DrawParameters ResolveDraw(std::span<const std::uint32_t> packet, const QueueSta
     require(queue.indexType <= 2, "unsupported index type");
     const std::uint32_t indexSize = queue.indexType == 0 ? 2 : queue.indexType == 1 ? 4 : 1;
     const auto base = explicitAddress ? address(packet[2], packet[3]) : queue.indexBase;
-    const auto count = explicitAddress ? packet[4] : packet[3];
+    const auto count = std::min(explicitAddress ? packet[4] : packet[3], packet[1]);
     require(base != 0 && base % indexSize == 0, "null or misaligned index base");
     const auto offset = explicitAddress ? 0 : static_cast<std::uint64_t>(packet[2]) * indexSize;
     require(offset <= std::numeric_limits<std::uint64_t>::max() - base, "index address overflow");
@@ -1337,16 +1357,9 @@ void Execute(std::span<const std::uint32_t> packet, QueueState& queue) {
                 }
             }
         }
-        case 0x49: {
-            // Earlier work has drained by the time the driver reaches this packet, so the end-of-pipe
-            // write can happen immediately.
-            const auto dataSelect = packet[2] >> 29u;
-            const auto destination = address(packet[3], packet[4]);
-            if (dataSelect == 0 || destination == 0) return;
-            const auto value = ReleaseMemValue(packet);
-            GuestMemory::Write(destination, std::as_bytes(std::span(&value, 1)).first(dataSelect == 1 ? 4 : 8), dataSelect == 1 ? 4 : 8);
+        case 0x49:
+            static_cast<void>(ExecuteReleaseMem(packet));
             return;
-        }
         case 0x51: {
             const auto offset = packet[1];
             require(queue.context.contains(offset), "CONTEXT_REG_RMW register has no known value");

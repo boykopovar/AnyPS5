@@ -55,6 +55,8 @@ struct DrawParameters {
         std::uint32_t startInstanceLocation;
         std::uint32_t drawIndexLocation;
         bool drawIndexEnabled;
+        std::uint32_t startIndexLocation;
+        bool startIndexEnabled;
         std::uint32_t indxOffset;
         bool indexLimitKnown = true;
         enum class Rule : std::uint8_t { InPlace, Constant };
@@ -65,6 +67,7 @@ struct DrawParameters {
         std::int32_t baseVertexSgpr = -1;
         std::int32_t startInstanceSgpr = -1;
         std::int32_t drawIndexSgpr = -1;
+        std::int32_t startIndexSgpr = -1;
         std::shared_ptr<const std::vector<DrawArguments>> capturedRecords {};
         // Bytes of the record range: (count - 1) * stride + recordBytes, or 0 for no records.
         std::uint64_t RangeBytes() const { return count == 0 ? 0 : static_cast<std::uint64_t>(count - 1) * stride + recordBytes; }
@@ -110,6 +113,7 @@ bool AccessesMemory(std::uint32_t header);
 // synchronization): such a packet needs a pipeline barrier, not a device drain.
 bool UsesGpuCacheBarrier(std::span<const std::uint32_t> packet);
 bool IsTagMarker(std::span<const std::uint32_t> packet);
+bool GcnReleaseRunsAsWritten(std::span<const std::uint32_t> packet);
 inline bool Predicated(std::uint32_t header) { return !FillerPacket(header) && (header & 1u) != 0; }
 bool PredicationPasses(const QueueState& queue);
 std::size_t PredicationBytes(const Predication& predication);
@@ -143,6 +147,7 @@ struct LabelWrite {
     std::span<const std::byte> Bytes() const { return inlineSize != 0 ? std::span<const std::byte>(inlineBytes).first(inlineSize) : packetBytes; }
 };
 std::optional<LabelWrite> DecodeLabelWrite(std::span<const std::uint32_t> packet);
+std::optional<LabelWrite> ExecuteReleaseMem(std::span<const std::uint32_t> packet);
 // A memory store the CPU can resolve before the GPU runs it (COPY_DATA and DMA_DATA to memory,
 // DUMP_CONST_RAM): the destination and the bytes it stores, so the driver can record the store on
 // the GPU like a label instead of draining the device and storing on the CPU. Immediate and constant

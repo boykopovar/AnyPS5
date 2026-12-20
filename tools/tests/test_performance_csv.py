@@ -40,6 +40,19 @@ class PerformanceCsvTests(unittest.TestCase):
         self.assertEqual(result.stderr, b"")
         return list(csv.DictReader(io.StringIO(result.stdout.decode("utf-8"), newline="")))
 
+    def test_cli_handles_a_closed_csv_reader(self):
+        self.baseline.write_text(json.dumps(self.before) + "\n", encoding="utf-8")
+        self.candidate.write_text(json.dumps(self.after) + "\n", encoding="utf-8")
+        reader, writer = os.pipe()
+        os.close(reader)
+        try:
+            done = subprocess.run([sys.executable, performance_csv.__file__, str(self.baseline), str(self.candidate)],
+                                  stdout=writer, stderr=subprocess.PIPE, timeout=10)
+        finally:
+            os.close(writer)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(done.stderr, b"")
+
     def test_numeric_results_preserve_the_existing_comparison(self):
         result = self.run_csv()
         rows = self.rows(result)
@@ -197,6 +210,18 @@ class PerformanceCsvTests(unittest.TestCase):
         result = subprocess.run([sys.executable, str(Path(performance_csv.__file__)), str(self.baseline), str(self.candidate),
                                  "--baseline-trace", self.before["trace"], "--candidate-trace", self.after["trace"]],
                                 capture_output=True, timeout=5)
+        rows = self.rows(result)
+        commit = next(row for row in rows if row["kind"] == "capture" and row["name"] == "commit")
+        self.assertEqual((commit["baseline"], commit["candidate"]), (self.before["commit"], self.after["commit"]))
+
+    def test_line_selector_can_be_combined_with_trace_selector_for_the_other_input(self):
+        self.before["trace"] = ""
+        other = dict(self.after, trace="")
+        self.baseline.write_text(json.dumps(other) + "\n\n" + json.dumps(self.before) + "\n", encoding="utf-8")
+        self.candidate.write_text(json.dumps(self.after) + "\n", encoding="utf-8")
+        result = subprocess.run(
+            [sys.executable, str(Path(performance_csv.__file__)), str(self.baseline), str(self.candidate),
+             "--baseline-line", "3", "--candidate-trace", self.after["trace"]], capture_output=True, timeout=5)
         rows = self.rows(result)
         commit = next(row for row in rows if row["kind"] == "capture" and row["name"] == "commit")
         self.assertEqual((commit["baseline"], commit["candidate"]), (self.before["commit"], self.after["commit"]))

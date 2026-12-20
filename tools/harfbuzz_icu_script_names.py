@@ -38,7 +38,10 @@ def main():
     for start in range(0, len(names), 10):
         lines.append("    " + ", ".join(names[start:start + 10]) + ",")
     lines += ["};", "", "}", ""]
-    args.output.write_bytes("\n".join(lines).encode("ascii"))
+    try:
+        args.output.write_bytes("\n".join(lines).encode("ascii"))
+    except OSError as error:
+        parser.error(str(error))
 
 
 if __name__ == "__main__":

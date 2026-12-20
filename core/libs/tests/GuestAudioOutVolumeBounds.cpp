@@ -12,6 +12,7 @@ constexpr int audioOutErrorInvalidHandle = static_cast<int>(0x80260003);
 constexpr int audioOutErrorClosedMainPort = static_cast<int>(0x80260001);
 constexpr int audioOutErrorInvalidPointer = static_cast<int>(0x80260004);
 constexpr int audioOutErrorInvalidVolume = static_cast<int>(0x80260009);
+constexpr int audioOutErrorInvalidFlag = static_cast<int>(0x80260013);
 constexpr int audioOutErrorPortNotPadSpk = static_cast<int>(0x8026000A);
 constexpr int audioOutErrorInvalidMixLevel = static_cast<int>(0x80260014);
 constexpr int userId = 0x10000000;
@@ -70,7 +71,7 @@ void TestVolumeChannelBoundsAndRemapping() {
     Require(sceAudioOutSetVolume(portStd, 0xFF, nullptr) == audioOutErrorInvalidPointer);
 
     int testVolumes[8] = {0, 1000, 16384, 32768, 48000, 65535, 65536, 131072};
-    Require(sceAudioOutSetVolume(portStd, 0, testVolumes) == 0);
+    Require(sceAudioOutSetVolume(portStd, 0, testVolumes) == audioOutErrorInvalidFlag);
     Require(sceAudioOutSetVolume(portStd, 1, testVolumes) == 0);
     Require(sceAudioOutSetVolume(portStd, 0x3, testVolumes) == 0);
     Require(sceAudioOutSetVolume(portStd, 0x0F, testVolumes) == 0);

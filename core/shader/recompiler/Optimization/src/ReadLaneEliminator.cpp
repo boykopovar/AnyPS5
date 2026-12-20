@@ -324,16 +324,18 @@ IrValue* getRealValue(IrProgram& program, PhiMap& phiMap, IrValue* source, std::
     return &phi;
 }
 
-// Spilled SGPRs written with v_writelane inside divergent control flow reach their v_readlane through
-// per-lane exec selects and loop phis. Lane `lane` of such a vector can only hold what some WriteLane
-// stored to that lane, so the read is collected as the set of those stored values; operands that
-// enter through a phi without any lane write (the spill slot's initial contents) are never read back.
 struct LaneValues {
     std::unordered_set<IrValue*> values;
     std::unordered_set<IrValue*> visited;
     bool failed = false;
 };
 
+// Spilled SGPRs written with v_writelane inside divergent control flow reach their v_readlane through
+// per-lane exec selects and loop phis. Lane `lane` of such a vector can only hold what some WriteLane
+// stored to that lane, so the read is collected as the set of those stored values; operands that
+// enter through a phi without any lane write (the spill slot's initial contents) are never read back.
+// A stored value computed from the read itself (a spilled loop counter) is not a fixed value.
+// A scalar phi whose operands are all `read` itself or members of `candidates` adds nothing new.
 void collectLaneValues(IrValue* value, std::uint32_t lane, std::uint32_t waveSize, bool throughPhi, LaneValues& out) {
     if (out.failed) return;
     value = value->Resolve();
@@ -370,7 +372,6 @@ void collectLaneValues(IrValue* value, std::uint32_t lane, std::uint32_t waveSiz
     }
 }
 
-// A stored value computed from the read itself (a spilled loop counter) is not a fixed value.
 bool dependsOn(IrValue* value, IrValue* target) {
     std::vector<IrValue*> pending{value};
     std::unordered_set<IrValue*> visited;
@@ -384,7 +385,6 @@ bool dependsOn(IrValue* value, IrValue* target) {
     return false;
 }
 
-// A scalar phi whose operands are all `read` itself or members of `candidates` adds nothing new.
 IrValue* uniqueLaneValue(IrValue* read, std::unordered_set<IrValue*> candidates) {
     std::unordered_set<IrValue*> expanded;
     for (bool changed = true; changed;) {
@@ -478,7 +478,186 @@ private:
 
 }
 
-ReadLaneEliminationStats ReadLaneEliminator::Eliminate(IrProgram& program, std::uint32_t waveSize) const {
+
+
+namespace {
+
+struct ElectionMatch {
+    bool matched = false;
+    IrValue* maskLo = nullptr;
+    IrValue* maskHi = nullptr;
+};
+
+bool isNonzeroTestOf(IrValue* condition, IrValue* mask) {
+    condition = condition->Resolve();
+    if (condition->Opcode() != IrOpcode::INotEqual32 && condition->Opcode() != IrOpcode::IEqual32) return false;
+    IrValue* left = condition->Argument(0)->Resolve();
+    IrValue* right = condition->Argument(1)->Resolve();
+    const auto zero = [](IrValue* value) { return value->HasImmediate() && value->Type() == IrType::U32 && value->ImmediateU32() == 0u; };
+    if (condition->Opcode() == IrOpcode::IEqual32) return false;
+    return (left == mask && zero(right)) || (right == mask && zero(left));
+}
+
+IrValue* findLsbOf(IrValue* value, IrValue*& mask) {
+    value = value->Resolve();
+    if (value->Opcode() != IrOpcode::FindILsb32) return nullptr;
+    mask = value->Argument(0)->Resolve();
+    return value;
+}
+
+ElectionMatch matchElection(IrValue* selector) {
+    ElectionMatch result;
+    selector = selector->Resolve();
+    if (selector->Opcode() != IrOpcode::SelectU32 || selector->ArgumentCount() != 3u) return result;
+    IrValue* maskLo = nullptr;
+    if (findLsbOf(selector->Argument(1), maskLo) == nullptr) return result;
+    if (!isNonzeroTestOf(selector->Argument(0)->Resolve(), maskLo)) return result;
+    IrValue* fallback = selector->Argument(2)->Resolve();
+    result.maskLo = maskLo;
+    if (fallback->HasImmediate() && fallback->Type() == IrType::U32 && fallback->ImmediateU32() == 0xffffffffu) {
+        result.matched = true;
+        return result;
+    }
+    if (fallback->Opcode() == IrOpcode::SelectU32 && fallback->ArgumentCount() == 3u) {
+        IrValue* hiBranch = fallback->Argument(1)->Resolve();
+        IrValue* maskHi = nullptr;
+        if (hiBranch->Opcode() == IrOpcode::IAdd32) {
+            IrValue* addLeft = hiBranch->Argument(0)->Resolve();
+            IrValue* addRight = hiBranch->Argument(1)->Resolve();
+            IrValue* lsb = nullptr;
+            IrValue* offset = nullptr;
+            if (findLsbOf(addLeft, maskHi) != nullptr) {
+                lsb = addLeft;
+                offset = addRight;
+            } else if (findLsbOf(addRight, maskHi) != nullptr) {
+                lsb = addRight;
+                offset = addLeft;
+            }
+            if (lsb != nullptr && offset != nullptr && offset->HasImmediate() && offset->Type() == IrType::U32 && offset->ImmediateU32() == 32u
+                && isNonzeroTestOf(fallback->Argument(0)->Resolve(), maskHi) && fallback->Argument(2)->Resolve()->HasImmediate()
+                && fallback->Argument(2)->Resolve()->ImmediateU32() == 0xffffffffu) {
+                result.maskHi = maskHi;
+                result.matched = true;
+                return result;
+            }
+        }
+        return result;
+    }
+    return result;
+}
+
+bool singleBallotMask(IrValue* value, IrValue*& ballot) {
+    std::vector<IrValue*> pending{value};
+    std::unordered_set<IrValue*> visited;
+    ballot = nullptr;
+    while (!pending.empty()) {
+        IrValue* current = pending.back()->Resolve();
+        pending.pop_back();
+        if (!visited.insert(current).second) continue;
+        if (visited.size() > 256u) return false;
+        switch (current->Opcode()) {
+        case IrOpcode::Ballot:
+            if (ballot != nullptr && ballot != current) return false;
+            ballot = current;
+            continue;
+        case IrOpcode::WqmU64:
+        case IrOpcode::CompositeExtractU32x4:
+        case IrOpcode::CompositeExtractU64:
+        case IrOpcode::CompositeConstructU64:
+            for (std::size_t index = 0; index < current->ArgumentCount(); index++) {
+                IrValue* argument = current->Argument(index)->Resolve();
+                if (!argument->HasImmediate()) pending.push_back(argument);
+            }
+            continue;
+        default:
+            if (current->IsPhi()) {
+                for (std::size_t index = 0; index < current->ArgumentCount(); index++) pending.push_back(current->Argument(index));
+                continue;
+            }
+            return false;
+        }
+    }
+    return ballot != nullptr;
+}
+
+IrValue& electionBitTest(IrProgram& program, IrBlock* block, IrValue* before, IrValue* mask, IrValue* laneBit) {
+    IrValue& shifted = program.CreateValue(IrOpcode::ShiftRightLogical32, IrType::U32);
+    block->InsertInstructionBefore(before, &shifted);
+    shifted.AddArgument(mask);
+    shifted.AddArgument(laneBit);
+    IrValue& bit = program.CreateValue(IrOpcode::BitwiseAnd32, IrType::U32);
+    block->InsertInstructionBefore(before, &bit);
+    bit.AddArgument(&shifted);
+    bit.AddArgument(&immediate(program, 1u));
+    return bit;
+}
+
+IrValue& buildElectionReadFirstLane(IrProgram& program, IrBlock* block, IrValue* inst, const ElectionMatch& election, std::uint32_t waveSize) {
+    IrValue& laneId = program.CreateValue(IrOpcode::LaneId, IrType::U32);
+    block->InsertInstructionBefore(inst, &laneId);
+    IrValue& laneBit = program.CreateValue(IrOpcode::BitwiseAnd32, IrType::U32);
+    block->InsertInstructionBefore(inst, &laneBit);
+    laneBit.AddArgument(&laneId);
+    laneBit.AddArgument(&immediate(program, 0x1fu));
+    IrValue& bitLo = electionBitTest(program, block, inst, election.maskLo, &laneBit);
+    IrValue* participation = &bitLo;
+    if (election.maskHi != nullptr) {
+        IrValue& inLow = program.CreateValue(IrOpcode::ULessThan32, IrType::Bool);
+        block->InsertInstructionBefore(inst, &inLow);
+        inLow.AddArgument(&laneId);
+        inLow.AddArgument(&immediate(program, 32u));
+        IrValue& bitHi = electionBitTest(program, block, inst, election.maskHi, &laneBit);
+        IrValue& selected = program.CreateValue(IrOpcode::SelectU32, IrType::U32);
+        block->InsertInstructionBefore(inst, &selected);
+        selected.AddArgument(&inLow);
+        selected.AddArgument(&bitLo);
+        selected.AddArgument(&bitHi);
+        participation = &selected;
+    }
+    IrValue* maskAny = election.maskLo;
+    if (election.maskHi != nullptr) {
+        IrValue& either = program.CreateValue(IrOpcode::BitwiseOr32, IrType::U32);
+        block->InsertInstructionBefore(inst, &either);
+        either.AddArgument(election.maskLo);
+        either.AddArgument(election.maskHi);
+        maskAny = &either;
+    }
+    IrValue& maskEmpty = program.CreateValue(IrOpcode::IEqual32, IrType::Bool);
+    block->InsertInstructionBefore(inst, &maskEmpty);
+    maskEmpty.AddArgument(maskAny);
+    maskEmpty.AddArgument(&immediate(program, 0u));
+    IrValue& isLastLane = program.CreateValue(IrOpcode::IEqual32, IrType::Bool);
+    block->InsertInstructionBefore(inst, &isLastLane);
+    isLastLane.AddArgument(&laneId);
+    isLastLane.AddArgument(&immediate(program, waveSize - 1u));
+    IrValue& sentinelBit = program.CreateValue(IrOpcode::SelectU32, IrType::U32);
+    block->InsertInstructionBefore(inst, &sentinelBit);
+    sentinelBit.AddArgument(&isLastLane);
+    sentinelBit.AddArgument(&immediate(program, 1u));
+    sentinelBit.AddArgument(&immediate(program, 0u));
+    IrValue& sentinelOnEmpty = program.CreateValue(IrOpcode::SelectU32, IrType::U32);
+    block->InsertInstructionBefore(inst, &sentinelOnEmpty);
+    sentinelOnEmpty.AddArgument(&maskEmpty);
+    sentinelOnEmpty.AddArgument(&sentinelBit);
+    sentinelOnEmpty.AddArgument(&immediate(program, 0u));
+    IrValue& combined = program.CreateValue(IrOpcode::BitwiseOr32, IrType::U32);
+    block->InsertInstructionBefore(inst, &combined);
+    combined.AddArgument(participation);
+    combined.AddArgument(&sentinelOnEmpty);
+    IrValue& nonzero = program.CreateValue(IrOpcode::INotEqual32, IrType::Bool);
+    block->InsertInstructionBefore(inst, &nonzero);
+    nonzero.AddArgument(&combined);
+    nonzero.AddArgument(&immediate(program, 0u));
+    IrValue& rfl = program.CreateValue(IrOpcode::ReadFirstLane, IrType::U32);
+    block->InsertInstructionBefore(inst, &rfl);
+    rfl.AddArgument(inst->Argument(0)->Resolve());
+    rfl.AddArgument(&nonzero);
+    return rfl;
+}
+
+}
+
+ReadLaneEliminationStats ReadLaneEliminator::Eliminate(IrProgram& program, std::uint32_t waveSize, std::uint32_t hostSubgroupSize) const {
     ReadLaneEliminationStats stats;
     if (waveSize != 32u && waveSize != 64u) {
         return stats;
@@ -498,6 +677,18 @@ ReadLaneEliminationStats ReadLaneEliminator::Eliminate(IrProgram& program, std::
             }
             IrValue* selector = inst->Argument(1)->Resolve();
             if (!isImmediateU32(*selector)) {
+                if (inst->Argument(0)->Resolve()->Type() == IrType::U32) {
+                    ElectionMatch election = matchElection(selector);
+                    if (election.matched && waveSize == hostSubgroupSize) {
+                    IrValue* ballotLo = nullptr;
+                    IrValue* ballotHi = nullptr;
+                    if (singleBallotMask(election.maskLo, ballotLo) && ballotLo->Parent() == inst->Parent() && (election.maskHi == nullptr || (singleBallotMask(election.maskHi, ballotHi) && ballotHi == ballotLo))) {
+                        IrValue& rfl = buildElectionReadFirstLane(program, block.get(), inst, election, waveSize);
+                        inst->ReplaceUsesWith(&rfl, true);
+                        stats.rewrittenReads++;
+                    }
+                    }
+                }
                 continue;
             }
 

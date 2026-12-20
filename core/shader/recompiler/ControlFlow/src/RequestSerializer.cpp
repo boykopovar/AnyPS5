@@ -11,7 +11,8 @@ constexpr std::uint32_t TargetBlendFlag = 1u;
 constexpr std::uint32_t FurtherMergeShift = 1u;
 constexpr std::uint32_t FurtherMergeMask = 7u << FurtherMergeShift;
 constexpr std::uint32_t TargetBlendAlphaChannelFlag = 1u << 4u;
-constexpr std::uint32_t TargetBlendFloatFlag = 1u << 5u;
+constexpr std::uint32_t TargetBlendClampSourceFlag = 1u << 5u;
+constexpr std::uint32_t TargetBlendFloatFlag = 1u << 6u;
 
 constexpr char kBase64Alphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
@@ -384,7 +385,7 @@ void writePixelInfo(Writer& writer, const ShaderPixelStageInfo& info) {
         writer.WriteBool(merge.depthStencilWrites);
         writer.WriteBool(merge.depthStencilTests);
         const bool movedAlpha = merge.blend.enabled && merge.blend.alphaChannel != 3u;
-        writer.WriteU8(static_cast<std::uint8_t>((merge.blend.enabled ? TargetBlendFlag : 0u) | (movedAlpha ? TargetBlendAlphaChannelFlag : 0u) | (merge.blend.enabled && merge.blend.floating ? TargetBlendFloatFlag : 0u) | (index == 0u ? further << FurtherMergeShift : 0u)));
+        writer.WriteU8(static_cast<std::uint8_t>((merge.blend.enabled ? TargetBlendFlag : 0u) | (movedAlpha ? TargetBlendAlphaChannelFlag : 0u) | (merge.blend.enabled && merge.blend.clampSource ? TargetBlendClampSourceFlag : 0u) | (merge.blend.enabled && merge.blend.floating ? TargetBlendFloatFlag : 0u) | (index == 0u ? further << FurtherMergeShift : 0u)));
         if (merge.blend.enabled) {
             const auto& blend = merge.blend;
             writer.WriteBool(blend.snorm);
@@ -495,13 +496,13 @@ ShaderPixelStageInfo readPixelInfo(Reader& reader, std::uint32_t version) {
         merge.depthStencilWrites = reader.ReadBool();
         merge.depthStencilTests = reader.ReadBool();
         const std::uint32_t flags = version < 55u ? word >> TargetMergeFlagShift : reader.ReadU8();
-        if ((flags & ~(TargetBlendFlag | TargetBlendAlphaChannelFlag | TargetBlendFloatFlag | (index == 0u ? FurtherMergeMask : 0u))) != 0u || ((flags & (TargetBlendAlphaChannelFlag | TargetBlendFloatFlag)) != 0u && (flags & TargetBlendFlag) == 0u)) throw std::runtime_error("invalid recompile request target merge mask");
+        const std::uint32_t blendFlags = version >= 69u ? TargetBlendAlphaChannelFlag | TargetBlendClampSourceFlag | TargetBlendFloatFlag : 0u;
+        if ((flags & ~(TargetBlendFlag | blendFlags | (index == 0u ? FurtherMergeMask : 0u))) != 0u || ((flags & blendFlags) != 0u && (flags & TargetBlendFlag) == 0u)) throw std::runtime_error("invalid recompile request target merge mask");
         count += (flags & FurtherMergeMask) >> FurtherMergeShift;
         if ((flags & TargetBlendFlag) != 0u) {
             auto& blend = merge.blend;
             blend.enabled = true;
             blend.snorm = reader.ReadBool();
-            blend.floating = (flags & TargetBlendFloatFlag) != 0u;
             blend.colorSource = reader.ReadU8();
             blend.colorDestination = reader.ReadU8();
             blend.colorOperation = reader.ReadU8();
@@ -511,6 +512,8 @@ ShaderPixelStageInfo readPixelInfo(Reader& reader, std::uint32_t version) {
             blend.writeMask = reader.ReadU8();
             for (std::uint32_t& constant : blend.constants) constant = reader.ReadU32();
             if ((flags & TargetBlendAlphaChannelFlag) != 0u) blend.alphaChannel = reader.ReadU8();
+            blend.clampSource = (flags & TargetBlendClampSourceFlag) != 0u;
+            blend.floating = (flags & TargetBlendFloatFlag) != 0u;
         }
         if (version >= 55u) {
             merge.packing = readColorExportPacking(reader);
@@ -642,6 +645,7 @@ void writeMeshConfiguration(Writer& writer, const MeshConfiguration& configurati
     writer.WriteU32(configuration.provokingVertex);
     writer.WriteU32(configuration.esgsItemSize);
     writer.WriteU32(configuration.outputPrimitiveSize);
+    writer.WriteU32(configuration.verticesPerPrimitive);
 }
 
 MeshConfiguration readMeshConfiguration(Reader& reader, std::uint32_t version) {
@@ -656,6 +660,7 @@ MeshConfiguration readMeshConfiguration(Reader& reader, std::uint32_t version) {
     configuration.provokingVertex = reader.ReadU32();
     configuration.esgsItemSize = version >= 4u ? reader.ReadU32() : 4u;
     if (version >= 31u) configuration.outputPrimitiveSize = reader.ReadU32();
+    if (version >= 67u) configuration.verticesPerPrimitive = reader.ReadU32();
     return configuration;
 }
 
@@ -932,7 +937,7 @@ std::string RequestSerializer::Serialize(const RecompileRequest& request) const 
     std::string buffer;
     Writer writer(buffer);
     writer.WriteU32(0x41505335u);
-    writer.WriteU32(66u);
+    writer.WriteU32(69u);
     writeShaderBinary(writer, request.shader);
     writeGuestContext(writer, request.context);
     writeSpirvTarget(writer, request.target);
@@ -999,6 +1004,7 @@ std::string RequestSerializer::Serialize(const RecompileRequest& request) const 
     writer.WriteBool(request.target.meshWindowBuffer);
     writer.WriteBool(request.target.float16HostNans);
     writer.WriteBool(request.target.meshInlineFunctions);
+    writer.WriteBool(request.target.splitWaveGroups);
     if (request.graphics.has_value() && request.graphics->emulateBarycentrics) writer.WriteBool(true);
     return base64Encode(buffer);
 }
@@ -1008,7 +1014,7 @@ DeserializedRequest RequestSerializer::Deserialize(std::string_view text) const 
     Reader reader(decoded);
     if (reader.ReadU32() != 0x41505335u) throw std::runtime_error("invalid recompile request signature");
     const auto version = reader.ReadU32();
-    if (version < 1u || version > 66u || version == 50u || (version >= 58u && version <= 61u)) throw std::runtime_error("unsupported recompile request serialization version");
+    if (version < 1u || version > 69u || version == 50u || (version >= 58u && version <= 61u)) throw std::runtime_error("unsupported recompile request serialization version");
     DeserializedRequest result{};
     result.request.shader = readShaderBinary(reader, result.shaderCode, result.shaderHeader);
     result.request.context = readGuestContext(reader, result, version);
@@ -1102,6 +1108,7 @@ DeserializedRequest RequestSerializer::Deserialize(std::string_view text) const 
         result.request.target.float16HostNans = reader.ReadBool();
         result.request.target.meshInlineFunctions = reader.ReadBool();
     }
+    if (version >= 68u) result.request.target.splitWaveGroups = reader.ReadBool();
     if (version >= 63u && reader.Remaining() != 0u) {
         if (!reader.ReadBool()) throw std::runtime_error("RequestSerializer: a written emulated barycentrics flag is clear");
         if (!result.request.graphics.has_value()) throw std::runtime_error("RequestSerializer: emulated barycentrics without a graphics context");

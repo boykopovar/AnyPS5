@@ -248,6 +248,13 @@ class LoadGfx1013FormsTests(unittest.TestCase):
             path.write_text("\n  # indented comment\n# comment\nV_B VOP2 base 4\n\nS_A SOP1 base 3\n", encoding="utf-8")
             self.assertEqual(isa_profiles.load_gfx1013_forms(path), [("V_B", "VOP2", "base", 4), ("S_A", "SOP1", "base", 3)])
 
+    def test_a_byte_order_mark_is_ignored(self):
+        committed = TOOLS / "gfx1013_isa_forms.txt"
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "forms.txt"
+            path.write_bytes(b"\xef\xbb\xbf" + committed.read_bytes())
+            self.assertEqual(len(isa_profiles.load_gfx1013_forms(path)), len(isa_profiles.load_gfx1013_forms(committed)))
+
     def test_invalid_line_is_reported_with_its_physical_line_number(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "forms.txt"
