@@ -178,21 +178,34 @@ void IdleStore() {
     StorageTexture::FlushAllPending("idle");
 }
 
-std::uint64_t UnchangedRefreshes(GuestSurface& surface) {
+struct RefreshOutcome {
+    bool reused = false;
+    std::uint64_t unchanged = 0;
+};
+
+RefreshOutcome RefreshAfterGuestWrite(GuestSurface& surface) {
     std::shared_ptr<StorageTexture> image;
     {
         std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
         image = StorageTexture::FindLive(surface.Address(), SurfaceBytes);
     }
     Require(image != nullptr, "idle store guest writes: the surface has no storage image after the idle store");
+    RefreshOutcome outcome;
     refreshesUnchanged.store(0, std::memory_order_relaxed);
     StorageTexture::SetRefreshUnchangedHookForTest(&CountUnchangedRefresh);
     {
         std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
-        image->Refresh();
+        outcome.reused = image->Refresh();
     }
     StorageTexture::SetRefreshUnchangedHookForTest(nullptr);
-    return refreshesUnchanged.load(std::memory_order_relaxed);
+    outcome.unchanged = refreshesUnchanged.load(std::memory_order_relaxed);
+    return outcome;
+}
+
+void RequireRefreshUploads(GuestSurface& surface, const char* when, const char* failure) {
+    const auto outcome = RefreshAfterGuestWrite(surface);
+    std::printf("idle store guest writes: a refresh after a guest write %s reused the image: %s (unchanged path %llu times)\n", when, outcome.reused ? "yes" : "no", static_cast<unsigned long long>(outcome.unchanged));
+    Require(!outcome.reused && outcome.unchanged == 0, failure);
 }
 
 std::size_t CountNot(std::span<const std::byte> bytes, std::uint8_t value) {
@@ -339,9 +352,7 @@ int main(int argc, char** argv) {
         const auto decidedLost = CountNot(decided, GuestPattern);
         std::printf("idle store guest writes: %zu of %zu bytes the guest wrote after the store was prepared were overwritten\n", decidedLost, decided.size());
         Require(decidedLost == 0, "idle store guest writes: the idle store overwrote bytes the guest wrote after it was prepared");
-        const auto unchangedAfterPrepared = UnchangedRefreshes(surface);
-        std::printf("idle store guest writes: a refresh after a guest write after the store was prepared found the image unchanged %llu times\n", static_cast<unsigned long long>(unchangedAfterPrepared));
-        Require(unchangedAfterPrepared == 0, "idle store guest writes: the image counted a guest write made after the store was prepared as already in it");
+        RequireRefreshUploads(surface, "after the store was prepared", "idle store guest writes: the image counted a guest write made after the store was prepared as already in it");
 
         Produce(surface);
         hookCalls.store(0, std::memory_order_relaxed);
@@ -356,9 +367,7 @@ int main(int argc, char** argv) {
         const auto snapshotLost = CountNot(snapshotted, GuestPattern);
         std::printf("idle store guest writes: %zu of %zu bytes the guest wrote between the store's snapshot and its keep decision were overwritten\n", snapshotLost, snapshotted.size());
         Require(snapshotLost == 0, "idle store guest writes: the idle store overwrote bytes the guest wrote between its snapshot and its keep decision");
-        const auto unchangedAfterSnapshot = UnchangedRefreshes(surface);
-        std::printf("idle store guest writes: a refresh after a guest write between the store's snapshot and its keep decision found the image unchanged %llu times\n", static_cast<unsigned long long>(unchangedAfterSnapshot));
-        Require(unchangedAfterSnapshot == 0, "idle store guest writes: the image counted a guest write made between its snapshot and its keep decision as already in it");
+        RequireRefreshUploads(surface, "between the store's snapshot and its keep decision", "idle store guest writes: the image counted a guest write made between its snapshot and its keep decision as already in it");
 
         Produce(surface);
         hookCalls.store(0, std::memory_order_relaxed);
@@ -385,25 +394,7 @@ int main(int argc, char** argv) {
         std::vector<std::byte> afterStore(0x1000);
         AgcDriver::GuestMemory::Read(unitBegin, afterStore);
         Require(CountNot(afterStore, GuestPattern) == 0, "idle store guest writes: a guest write right after the unit's store did not survive it");
-        std::uint64_t unchangedAfterStore = 0;
-        {
-            std::shared_ptr<StorageTexture> stored;
-            {
-                std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
-                stored = StorageTexture::FindLive(surface.Address(), SurfaceBytes);
-            }
-            Require(stored != nullptr, "idle store guest writes: the surface has no storage image after the idle store");
-            refreshesUnchanged.store(0, std::memory_order_relaxed);
-            StorageTexture::SetRefreshUnchangedHookForTest(&CountUnchangedRefresh);
-            {
-                std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
-                stored->Refresh();
-            }
-            StorageTexture::SetRefreshUnchangedHookForTest(nullptr);
-            unchangedAfterStore = refreshesUnchanged.load(std::memory_order_relaxed);
-        }
-        std::printf("idle store guest writes: a refresh after a guest write inside the unit's store found the image unchanged %llu times\n", static_cast<unsigned long long>(unchangedAfterStore));
-        Require(unchangedAfterStore == 0, "idle store guest writes: the image counted a guest write made inside the unit's store as already in it");
+        RequireRefreshUploads(surface, "inside the unit's store", "idle store guest writes: the image counted a guest write made inside the unit's store as already in it");
 
         Produce(surface);
         hookCalls.store(0, std::memory_order_relaxed);
@@ -416,22 +407,7 @@ int main(int argc, char** argv) {
         std::vector<std::byte> settled(0x1000);
         AgcDriver::GuestMemory::Read(unitBegin, settled);
         Require(CountNot(settled, GuestPattern) == 0, "idle store guest writes: a guest write after the store did not survive it");
-        std::shared_ptr<StorageTexture> image;
-        {
-            std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
-            image = StorageTexture::FindLive(surface.Address(), SurfaceBytes);
-        }
-        Require(image != nullptr, "idle store guest writes: the surface has no storage image after the idle store");
-        refreshesUnchanged.store(0, std::memory_order_relaxed);
-        StorageTexture::SetRefreshUnchangedHookForTest(&CountUnchangedRefresh);
-        {
-            std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
-            image->Refresh();
-        }
-        StorageTexture::SetRefreshUnchangedHookForTest(nullptr);
-        image.reset();
-        std::printf("idle store guest writes: a refresh after a guest write between the store and its settle step found the image unchanged %llu times\n", static_cast<unsigned long long>(refreshesUnchanged.load(std::memory_order_relaxed)));
-        Require(refreshesUnchanged.load(std::memory_order_relaxed) == 0, "idle store guest writes: the image counted a guest write made after the store as already in it");
+        RequireRefreshUploads(surface, "between the store and its settle step", "idle store guest writes: the image counted a guest write made after the store as already in it");
 
         Produce(surface, Linear);
         const auto linearBytes = PendingBytes(surface);
