@@ -47,7 +47,7 @@ static_assert(sizeof(VkStencilOpState) == 28, "VkStencilOpState changed: update 
 static_assert(sizeof(VkVertexInputBindingDescription) == 12, "VkVertexInputBindingDescription changed: update the recipe codec");
 static_assert(sizeof(VkVertexInputAttributeDescription) == 16, "VkVertexInputAttributeDescription changed: update the recipe codec");
 #if defined(__linux__) && defined(__x86_64__) && defined(__GLIBCXX__)
-static_assert(sizeof(State) == 1032, "State changed: update CanonicalPipelineState and the recipe codec");
+static_assert(sizeof(State) == 1048, "State changed: update CanonicalPipelineState and the recipe codec");
 static_assert(sizeof(ShaderStages) == 172, "ShaderStages changed: update the recipe codec");
 static_assert(sizeof(ShaderRecompiler::MeshConfiguration) == 44, "MeshConfiguration changed: update the recipe codec");
 static_assert(sizeof(ShaderRecompiler::TessellationConfiguration) == 40, "TessellationConfiguration changed: update the recipe codec");
@@ -56,7 +56,7 @@ static_assert(sizeof(ShaderRecompiler::TessellationConfiguration) == 40, "Tessel
 constexpr std::uint32_t FileMagic = 0x4c4a5041u;
 // Bumped when the recipe codec, CanonicalPipelineState or the store key change in a way the
 // layout guards above do not catch (a field renumbered or reinterpreted at the same size).
-constexpr std::uint32_t FileFormat = 22u;
+constexpr std::uint32_t FileFormat = 23u;
 constexpr std::uint32_t ModuleRecord = 1u;
 constexpr std::uint32_t GraphicsRecord = 2u;
 constexpr std::uint32_t ComputeRecord = 3u;
@@ -240,6 +240,7 @@ void encodeState(Writer& writer, const State& state) {
     writer.Bool(state.perSampleShading);
     writer.Bool(state.mergedCoverage);
     writer.Bool(state.truncatedCoverage);
+    writer.U32(state.depthAnchorSamples);
     for (const auto mask : state.quadSampleMask) writer.Raw(mask);
     writer.Bool(state.pixelEarlyZ);
     writer.U32(state.depthRemap.mode);
@@ -318,6 +319,7 @@ void decodeState(Reader& reader, State& state) {
     state.perSampleShading = reader.Bool();
     state.mergedCoverage = reader.Bool();
     state.truncatedCoverage = reader.Bool();
+    state.depthAnchorSamples = reader.U32();
     for (auto& mask : state.quadSampleMask) mask = reader.Raw<std::uint16_t>();
     state.pixelEarlyZ = reader.Bool();
     state.depthRemap.mode = reader.U32();
@@ -808,6 +810,23 @@ public:
         enqueue(std::move(pending));
     }
 
+    bool Run(std::function<void()> work, std::size_t bytes) {
+        if (path.empty()) return false;
+        {
+            std::lock_guard lock(mutex);
+            if (mismatched.load(std::memory_order_relaxed)) return false;
+            constexpr std::size_t MaxInputBytes = std::size_t{64} << 20u;
+            if (bytes > MaxInputBytes - queuedInputBytes) return false;
+            Pending pending;
+            pending.input = std::move(work);
+            pending.inputBytes = bytes;
+            queue.push_back(std::move(pending));
+            queuedInputBytes += bytes;
+        }
+        wake.notify_one();
+        return true;
+    }
+
     void Flush() {
         std::unique_lock lock(mutex);
         idle.wait(lock, [&] { return queue.empty() && !writing; });
@@ -847,6 +866,8 @@ private:
         std::uint32_t kind = 0;
         std::vector<PendingModule> modules;
         std::vector<std::byte> payload;
+        std::function<void()> input;
+        std::size_t inputBytes = 0;
     };
 
     static std::atomic<Journal*>& created() {
@@ -1037,7 +1058,16 @@ private:
                 writing = true;
             }
             try {
-                write(pending);
+                if (pending.input) {
+                    if (Enabled()) {
+                        std::filesystem::create_directories(path.parent_path());
+                        CacheFileLock lock(lockPath);
+                        if (!lock.Held()) throw std::runtime_error("could not lock the pipeline input store");
+                        pending.input();
+                    }
+                } else {
+                    write(pending);
+                }
             } catch (const std::exception& error) {
                 counters.writeFailures.fetch_add(1, std::memory_order_relaxed);
                 static std::atomic<std::uint64_t> reported{0};
@@ -1045,6 +1075,8 @@ private:
             }
             {
                 std::lock_guard lock(mutex);
+                pending.input = {};
+                queuedInputBytes -= pending.inputBytes;
                 writing = false;
                 if (queue.empty()) idle.notify_all();
             }
@@ -1278,6 +1310,7 @@ private:
     std::condition_variable wake;
     std::condition_variable idle;
     std::deque<Pending> queue;
+    std::size_t queuedInputBytes = 0;
     bool writing = false;
     bool indexed = false;
     bool headerValid = false;
@@ -1578,6 +1611,7 @@ State CanonicalPipelineState(const State& state) {
     canonical.perSampleShading = state.perSampleShading;
     canonical.mergedCoverage = state.mergedCoverage;
     canonical.truncatedCoverage = state.truncatedCoverage;
+    canonical.depthAnchorSamples = state.depthAnchorSamples;
     canonical.quadSampleMask = state.quadSampleMask;
     canonical.pixelEarlyZ = state.pixelEarlyZ;
     canonical.depthRemap.mode = state.depthRemap.mode;
@@ -1744,9 +1778,13 @@ void RecordComputePipeline(const ShaderRecompiler::RecompileResult& shader, bool
     Journal::Instance().RecordCompute(shader, pushConstants);
 }
 
+bool RunOnPipelineJournalWriter(std::function<void()> work, std::size_t bytes) {
+    return Journal::Instance().Run(std::move(work), bytes);
+}
+
 void FlushPipelineJournal() {
     auto* journal = Journal::Existing();
-    if (journal != nullptr && journal->Enabled()) journal->Flush();
+    if (journal != nullptr && !journal->Path().empty()) journal->Flush();
 }
 
 void ReportPipelineJournal() {

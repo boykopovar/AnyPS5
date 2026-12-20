@@ -113,6 +113,7 @@ RoundingUse RoundingUseOf(RdnaOpcode opcode) {
     case RdnaOpcode::VCvtF16I16:
         return {round1664 | denorm1664Out, RoundingUseKind::Directed16};
     case RdnaOpcode::VLdexpF64:
+    case RdnaOpcode::VDivScaleF64:
     case RdnaOpcode::VDivFixupF64:
     case RdnaOpcode::VLdexpF16:
     case RdnaOpcode::VAddF64:
@@ -252,7 +253,6 @@ RoundingUse RoundingUseOf(RdnaOpcode opcode) {
     case RdnaOpcode::FlatAtomicFmaxX2:
     case RdnaOpcode::FlatAtomicFminX2:
         return {denorm1664In, RoundingUseKind::Denormal};
-    case RdnaOpcode::VDivScaleF64:
     case RdnaOpcode::VRcpF64:
     case RdnaOpcode::VRsqF64:
     case RdnaOpcode::VSqrtF64:
