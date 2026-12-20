@@ -1,4 +1,5 @@
 #include "prx/libSceNpCommon/include/Api.hpp"
+#include "prx/libc/include/General.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 
 #include <array>
@@ -83,6 +84,16 @@ struct GuardSpan {
 };
 
 template <typename Call>
+bool ThrowsGuestFault(Call call) {
+    try {
+        call();
+    } catch (const GuestFaultError&) {
+        return true;
+    }
+    return false;
+}
+
+template <typename Call>
 bool ThrowsRuntime(Call call) {
     try {
         call();
@@ -119,23 +130,23 @@ int main() {
     auto* unmappedMemoryHeap = reinterpret_cast<NpMemoryHeap*>(std::uintptr_t{0x10});
 
     errno = 71;
-    Require(ThrowsRuntime([&] { _sceNpHeapMalloc(unmappedHeap, 8); }));
-    Require(ThrowsRuntime([&] { _sceNpHeapRealloc(unmappedHeap, nullptr, 8); }));
-    Require(ThrowsRuntime([&] { _sceNpHeapFree(unmappedHeap, reinterpret_cast<void*>(std::uintptr_t{0x20})); }));
-    Require(ThrowsRuntime([&] { _sceNpHeapStrdup(unmappedHeap, "text"); }));
-    Require(ThrowsRuntime([&] { _sceNpHeapStrndup(unmappedHeap, "text", 4); }));
-    Require(ThrowsRuntime([&] { _sceNpHeapMalloc_nid_postfix(unmappedHeap, 8); }));
+    Require(ThrowsGuestFault([&] { _sceNpHeapMalloc(unmappedHeap, 8); }));
+    Require(ThrowsGuestFault([&] { _sceNpHeapRealloc(unmappedHeap, nullptr, 8); }));
+    Require(ThrowsGuestFault([&] { _sceNpHeapFree(unmappedHeap, reinterpret_cast<void*>(std::uintptr_t{0x20})); }));
+    Require(ThrowsGuestFault([&] { _sceNpHeapStrdup(unmappedHeap, "text"); }));
+    Require(ThrowsGuestFault([&] { _sceNpHeapStrndup(unmappedHeap, "text", 4); }));
+    Require(ThrowsGuestFault([&] { _sceNpHeapMalloc_nid_postfix(unmappedHeap, 8); }));
     Require(errno == 71);
 
-    Require(ThrowsRuntime([&] { sceNpHeapInit(unmappedHeap, span.base, span.pageSize, "unmapped"); }));
-    Require(ThrowsRuntime([&] { sceNpHeapDestroy(unmappedHeap); }));
-    Require(ThrowsRuntime([&] { sceNpMemoryHeapInit(unmappedMemoryHeap, 0x1000, "unmapped"); }));
-    Require(ThrowsRuntime([&] { sceNpMemoryHeapDestroy(unmappedMemoryHeap); }));
+    Require(ThrowsGuestFault([&] { sceNpHeapInit(unmappedHeap, span.base, span.pageSize, "unmapped"); }));
+    Require(ThrowsGuestFault([&] { sceNpHeapDestroy(unmappedHeap); }));
+    Require(ThrowsGuestFault([&] { sceNpMemoryHeapInit(unmappedMemoryHeap, 0x1000, "unmapped"); }));
+    Require(ThrowsGuestFault([&] { sceNpMemoryHeapDestroy(unmappedMemoryHeap); }));
     Require(sceNpMemoryHeapInit(nullptr, 0x1000, "null") == NullObject);
 
     auto* straddledHeap = span.Straddle<NpHeap>();
-    Require(ThrowsRuntime([&] { _sceNpHeapMalloc(straddledHeap, 8); }));
-    Require(ThrowsRuntime([&] { sceNpHeapInit(straddledHeap, span.base, span.pageSize, "straddle"); }));
+    Require(ThrowsGuestFault([&] { _sceNpHeapMalloc(straddledHeap, 8); }));
+    Require(ThrowsGuestFault([&] { sceNpHeapInit(straddledHeap, span.base, span.pageSize, "straddle"); }));
 
     alignas(16) std::array<char, 65536> arena{};
     auto* exactHeap = span.ExactEnd<NpHeap>();
@@ -209,7 +220,7 @@ int main() {
 #else
     Require(mprotect(heapPage, page, PROT_READ) == 0);
 #endif
-    Require(ThrowsRuntime([&] { sceNpHeapDestroy(readOnlyHeap); }));
+    Require(ThrowsGuestFault([&] { sceNpHeapDestroy(readOnlyHeap); }));
     Require(readOnlyHeap->mspace == savedMspace);
 #ifdef _WIN32
     Require(VirtualProtect(heapPage, page, PAGE_READWRITE, &previous) != 0);
@@ -240,7 +251,7 @@ int main() {
 #else
     Require(mprotect(memoryPage, page, PROT_READ) == 0);
 #endif
-    Require(ThrowsRuntime([&] { sceNpMemoryHeapDestroy(readOnlyMemoryHeap); }));
+    Require(ThrowsGuestFault([&] { sceNpMemoryHeapDestroy(readOnlyMemoryHeap); }));
     Require(readOnlyMemoryHeap->heap.mspace == savedMemoryMspace);
     Require(readOnlyMemoryHeap->memory.address == savedAddress);
 #ifdef _WIN32
@@ -274,9 +285,9 @@ int main() {
     Require(mprotect(partialPages + page, page, PROT_READ) == 0);
 #endif
     auto* partialHeap = reinterpret_cast<NpHeap*>(partialPages + page - sizeof(NpHeap) / 2);
-    Require(ThrowsRuntime([&] { sceNpHeapInit(partialHeap, arena.data(), arena.size(), "partial"); }));
+    Require(ThrowsGuestFault([&] { sceNpHeapInit(partialHeap, arena.data(), arena.size(), "partial"); }));
     auto* partialMemoryHeap = reinterpret_cast<NpMemoryHeap*>(partialPages + page - sizeof(NpMemoryHeap) / 2);
-    Require(ThrowsRuntime([&] { sceNpMemoryHeapInit(partialMemoryHeap, 0x1000, "partial-memory"); }));
+    Require(ThrowsGuestFault([&] { sceNpMemoryHeapInit(partialMemoryHeap, 0x1000, "partial-memory"); }));
 #ifdef _WIN32
     VirtualFree(partialPages, 0, MEM_RELEASE);
 #else
