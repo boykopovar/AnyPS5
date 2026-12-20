@@ -25,7 +25,6 @@ using JsonObject = std::vector<JsonMember>;
 struct JsonValue {
     JsonType type = JsonType::Null;
     bool boolValue = false;
-    double numberValue = 0.0;
     std::string numberText;
     std::string stringValue;
     JsonArray arrayValue;
@@ -254,7 +253,6 @@ JsonValue parseJsonNumber(const std::string& text, std::size_t& position) {
     JsonValue value;
     value.type = JsonType::Number;
     value.numberText = text.substr(start, position - start);
-    value.numberValue = parseJsonNumberValue(value.numberText);
     return value;
 }
 
@@ -361,14 +359,16 @@ ParsedParamJson parseParamJson(const std::filesystem::path& paramJsonPath) {
         }
     }
     if (const JsonValue* downloadData = findObjectMember(root, "downloadDataSize")) {
-        if (downloadData->type != JsonType::Number || downloadData->numberValue < 0) throw std::runtime_error("param.json downloadDataSize is not a size");
-        if (downloadData->numberText.find_first_of("-.eE") == std::string::npos) {
-            const auto& number = downloadData->numberText;
+        if (downloadData->type != JsonType::Number) throw std::runtime_error("param.json downloadDataSize is not a size");
+        const auto& number = downloadData->numberText;
+        if (number.find_first_of("-.eE") == std::string::npos) {
             const auto parsed = std::from_chars(number.data(), number.data() + number.size(), result.downloadDataSizeMiB);
             if (parsed.ec != std::errc{} || parsed.ptr != number.data() + number.size()) throw std::runtime_error("param.json downloadDataSize exceeds uint64 range");
         } else {
-            if (downloadData->numberValue >= 0x1p64) throw std::runtime_error("param.json downloadDataSize exceeds uint64 range");
-            result.downloadDataSizeMiB = static_cast<std::uint64_t>(downloadData->numberValue);
+            const double size = parseJsonNumberValue(number);
+            if (size < 0) throw std::runtime_error("param.json downloadDataSize is not a size");
+            if (size >= 0x1p64) throw std::runtime_error("param.json downloadDataSize exceeds uint64 range");
+            result.downloadDataSizeMiB = static_cast<std::uint64_t>(size);
         }
     }
     for (int index = 0; index < 4; ++index) {

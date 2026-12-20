@@ -97,7 +97,8 @@ void run(const std::filesystem::path& root) {
     const auto titledSceSys = root / "titled" / "game" / "sce_sys";
     const auto titled = root / "titled" / "out dir" / "game";
     writeBytes(titledSceSys / "icon0.png", Png);
-    writeText(titledSceSys / "param.json", param("Some™ Game®:\\n  Edition© "));
+    const auto metadata = param("Some™ Game®:\\n  Edition© ");
+    writeText(titledSceSys / "param.json", R"({"extension":[1e400,1e-400],)" + metadata.substr(1));
     std::filesystem::create_directories(titled.parent_path());
     require(write(titledSceSys, titled) == titled.string() + ".desktop", "Unexpected desktop entry path");
     const auto fields = readEntry(titled.string() + ".desktop");

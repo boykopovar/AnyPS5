@@ -175,14 +175,14 @@ static void CheckNumberSyntax(const std::filesystem::path& path) {
     };
     for (const auto& [before, after] : fields) {
         for (const auto* text : {"0", "-0", "0.25", "-0.25", "0e3", "0E+3", "-0e-3",
-                                 "10", "-10", "1e3", "1.25", "1e01", "1e+003", "1e-003"}) {
+                                 "10", "-10", "1e3", "1.25", "1e01", "1e+003", "1e-003", "1e400", "-1e400", "1e-400"}) {
             const auto parsed = ParseText(path, prefix + before + text + after);
             Require(parsed.titleId == "PPSA00000" && parsed.title == "Example", "Title metadata changed");
         }
-        for (const auto* text : {"00", "01", "-00", "-01", "00.25", "01.25", "-01.25", "00e3", "01e3", "-01e3"}) {
+        for (const auto* text : {"00", "01", "-00", "-01", "00.25", "01.25", "-01.25", "00e3", "01e3", "-01e3", "1e", "1e+", "1."}) {
             bool rejected = false;
             try { ParseText(path, prefix + before + text + after); } catch (const std::exception&) { rejected = true; }
-            Require(rejected, std::string("Accepted leading-zero number: ") + text);
+            Require(rejected, std::string("Accepted malformed number: ") + text);
         }
     }
 }
@@ -238,7 +238,7 @@ int main() {
             Require(parsed.titleId == "PPSA00000" && parsed.title == "Example", "Title metadata changed");
         }
         for (const auto* text : {"18446744073709551616", "18446744073709551617", "1.8446744073709552e19",
-                                 "1e40", "-1", "-0.5", "true", "null", "\"4096\"", "00", "01", "00.25", "01e3", "01.25"}) {
+                                 "1e40", "1e400", "-1", "-0.5", "true", "null", "\"4096\"", "00", "01", "00.25", "01e3", "01.25"}) {
             bool rejected = false;
             try { ParseSize(path, text); } catch (const std::exception&) { rejected = true; }
             Require(rejected, std::string("Accepted invalid download size: ") + text);
