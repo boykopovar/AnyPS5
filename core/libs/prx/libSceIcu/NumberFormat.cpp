@@ -1,6 +1,8 @@
 #include "prx/libSceIcu/DefaultLocaleName.hpp"
 #include "prx/libSceIcu/FieldPositionIteratorInternal.hpp"
+#include "prx/libSceIcu/NumberFormat.hpp"
 #include "prx/libSceIcu/NumberFormatBackend.hpp"
+#include "prx/libSceIcu/NumberFormatInternal.hpp"
 #include "prx/libSceIcu/RecoveredSignatures.hpp"
 #include "prx/libSceIcu/Status.hpp"
 #include "prx/libc/include/General.hpp"
@@ -9,11 +11,13 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -29,10 +33,11 @@ constexpr std::int32_t StackBufferCapacity = 256;
 
 struct FormatSlot {
     void* handle;
+    bool owned = true;
     std::mutex mutex;
     explicit FormatSlot(void* fmt) : handle(fmt) {}
     ~FormatSlot() {
-        if (handle) Icu::NumberFormatBackend::Close(handle);
+        if (handle && owned) Icu::NumberFormatBackend::Close(handle);
     }
 };
 
@@ -196,6 +201,18 @@ std::int32_t RunFormattedQuery(char16_t* destination, std::int32_t capacity, std
     const std::int32_t fullLen = fn(hostBuffer.data(), static_cast<std::int32_t>(hostCapacity), &outgoing);
     CopyFormattedOutput(destination, capacity, hostBuffer.data(), fullLen, outgoing, caller, copyOnOverflow);
     return fullLen;
+}
+
+}
+
+namespace Icu {
+
+NumberFormatLock AcquireNumberFormat(const void* fmt) {
+    auto slot = AcquireFormat(fmt);
+    if (!slot) return {};
+    std::unique_lock lock(slot->mutex);
+    const void* handle = slot->handle;
+    return {std::move(slot), std::move(lock), handle};
 }
 
 }
@@ -496,6 +513,21 @@ void APS5_VABI unum_setTextAttribute_nid_postfix(UNumberFormat* fmt, std::int32_
         Icu::NumberFormatBackend::SetTextAttribute(slot->handle, tag, valuePtr, hostValueLen, &outgoing);
     }
     WriteStatus(status, incoming, outgoing, __func__);
+}
+
+}
+
+namespace Icu {
+
+bool AdoptNumberFormat(const void* fmt, const std::function<bool(void*)>& adopt) {
+    const auto slot = AcquireFormat(fmt);
+    if (!slot) return false;
+    std::lock_guard slotLock(slot->mutex);
+    if (!slot->owned) return false;
+    if (!adopt(slot->handle)) return true;
+    slot->owned = false;
+    UnregisterFormat(fmt);
+    return true;
 }
 
 }
