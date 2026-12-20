@@ -44,6 +44,7 @@ extern "C" {
     void SetBeforeGuestSleepWatchHookForTesting(void (*hook)());
     std::uint64_t LastHeldSleepPausedCreditForTesting();
     bool GuestSleepWatchesLinkedForTesting();
+    std::uint64_t GuestClockResumeWaitersForTesting();
 #endif
 
     bool KernelGuestClockPauseEnabled_nid_no_patch();
@@ -52,7 +53,6 @@ extern "C" {
     std::uint64_t KernelGuestClockNanos_nid_no_patch();
     std::uint64_t KernelGuestClockPausedNanos_nid_no_patch();
     std::uint64_t KernelGuestClockPauseGeneration_nid_no_patch();
-    bool KernelGuestSleepCancelled_nid_no_patch();
     void KernelWaitGuestClockResume_nid_no_patch(std::uint64_t generation, std::uint64_t deadline, bool cancellable);
     void KernelSetGuestSleepObserverForTests_nid_no_patch(void (*observer)(bool wokeAfterPause));
     void KernelNotifyGuestSleepObserver_nid_no_patch(bool wokeAfterPause);
@@ -76,14 +76,12 @@ void SleepGuestToDeadline(std::uint64_t target, std::uint64_t remaining, std::ui
     bool held = false;
     for (;;) {
         sleep(remaining);
-        if (cancellable && KernelGuestSleepCancelled_nid_no_patch()) return;
         if (KernelGuestClockPausedNanos_nid_no_patch() != pausedBefore) {
             held = true;
             KernelNotifyGuestSleepObserver_nid_no_patch(true);
             const auto generation = KernelGuestClockPauseGeneration_nid_no_patch();
             if (KernelGuestClockNanos_nid_no_patch() >= target) return;
             KernelWaitGuestClockResume_nid_no_patch(generation, target, cancellable);
-            if (cancellable && KernelGuestSleepCancelled_nid_no_patch()) return;
             pausedBefore = KernelGuestClockPausedNanos_nid_no_patch();
         } else if (!held) {
             return;

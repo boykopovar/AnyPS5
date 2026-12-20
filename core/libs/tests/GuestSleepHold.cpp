@@ -1,5 +1,6 @@
 #include "prx/libkernel/include/Api.hpp"
 #include "prx/libkernel/Time/include/Time.hpp"
+#include "prx/libkernel/Pthread/include/ThreadLifecycle.hpp"
 #include "SceTypes.hpp"
 #include <atomic>
 #include <chrono>
@@ -363,45 +364,80 @@ static void PauseBeforeTheWatchIsNotCredited() {
     Require(LastHeldSleepPausedCreditForTesting() < 300000000ULL);
 }
 
-static std::atomic<bool> resumeWaitEntered{false};
+static constexpr int GuestSigUsr1 = 30;
+static void* const HANDLER_EXIT = reinterpret_cast<void*>(std::uintptr_t{7});
 
-static void ObserveResumeWait(bool wokeAfterPause) {
-    if (wokeAfterPause) resumeWaitEntered.store(true);
-}
-
-static void* APS5_VABI LongSleepWorker(void*) {
+static void* APS5_VABI LongSleepWorker(void* seconds) {
     cancelSleepStarted.store(true);
-    const KernelTimespec request{1, 0};
+    KernelTimespec request{};
+    request.tv_sec = static_cast<decltype(request.tv_sec)>(reinterpret_cast<std::uintptr_t>(seconds));
     nanosleep_nid_postfix(&request, nullptr);
     return nullptr;
 }
 
-static void CancelBeforeTheDeadlineUnlinksTheWatch(bool duringPause) {
+static void* APS5_VABI KernelSleepWorker(void*) {
+    cancelSleepStarted.store(true);
+    sceKernelUsleep_nid_postfix(10000000);
+    return nullptr;
+}
+
+static void APS5_VABI ExitFromHandler(int, void*) {
+    scePthreadExit(HANDLER_EXIT);
+}
+
+static Pthread StartLinkedSleeper(void* (APS5_VABI* entry)(void*), std::uintptr_t seconds) {
     cancelSleepStarted.store(false);
-    resumeWaitEntered.store(false);
-    if (duringPause) KernelSetGuestSleepObserverForTests_nid_no_patch(&ObserveResumeWait);
     Pthread thread = nullptr;
-    Require(scePthreadCreate(&thread, nullptr, LongSleepWorker, nullptr, "sleep_watch_cancel") == 0);
+    Require(scePthreadCreate(&thread, nullptr, entry, reinterpret_cast<void*>(seconds), "sleep_watch_exit") == 0);
     Require(WaitFor(cancelSleepStarted, milliseconds(5000)));
-    Require(WaitUntilTrue([] { return GuestSleepWatchesLinkedForTesting(); }, milliseconds(5000)));
-    if (duringPause) {
-        KernelPauseGuestClock_nid_no_patch();
-        Require(WaitFor(resumeWaitEntered, milliseconds(5000)));
-    }
-    const auto cancelled = Clock::now();
-    Require(scePthreadCancel(thread) == 0);
+    return thread;
+}
+
+static milliseconds JoinFrom(Clock::time_point start, Pthread thread, void* expected) {
     void* result = nullptr;
     Require(scePthreadJoin(thread, &result) == 0);
-    const auto took = Since(cancelled);
-    if (duringPause) {
-        KernelResumeGuestClock_nid_no_patch();
-        KernelSetGuestSleepObserverForTests_nid_no_patch(nullptr);
-    }
-    Require(result == CANCELED && took < milliseconds(2000) && !GuestSleepWatchesLinkedForTesting());
+    Require(result == expected);
+    return Since(start);
+}
+
+static void RequireNoWatchLeft() {
+    Require(!GuestSleepWatchesLinkedForTesting());
     Sleeper sleeper(Usleep500);
     Require(WaitFor(sleeper.done, milliseconds(5000)));
     PauseGuestClockFor(milliseconds(50));
     Require(!GuestSleepWatchesLinkedForTesting());
+}
+
+static void CancelBeforeTheDeadlineUnlinksTheWatch() {
+    const auto thread = StartLinkedSleeper(LongSleepWorker, 10);
+    Require(WaitUntilTrue([] { return GuestSleepWatchesLinkedForTesting(); }, milliseconds(5000)));
+    const auto cancelled = Clock::now();
+    Require(scePthreadCancel(thread) == 0);
+    Require(JoinFrom(cancelled, thread, CANCELED) < milliseconds(2000));
+    RequireNoWatchLeft();
+}
+
+static void CancelInTheResumeWaitUnlinksTheWatch() {
+    KernelPauseGuestClock_nid_no_patch();
+    const auto thread = StartLinkedSleeper(LongSleepWorker, 1);
+    const bool blocked = WaitUntilTrue([] { return GuestClockResumeWaitersForTesting() == 1; }, milliseconds(5000));
+    const auto cancelled = Clock::now();
+    Require(scePthreadCancel(thread) == 0);
+    const auto took = JoinFrom(cancelled, thread, CANCELED);
+    KernelResumeGuestClock_nid_no_patch();
+    Require(blocked && took < milliseconds(2000));
+    RequireNoWatchLeft();
+}
+
+static void HandlerExitUnlinksTheWatch() {
+    Require(sceKernelInstallExceptionHandler(GuestSigUsr1, reinterpret_cast<void*>(&ExitFromHandler)) == 0);
+    const auto thread = StartLinkedSleeper(KernelSleepWorker, 0);
+    Require(WaitUntilTrue([] { return GuestSleepWatchesLinkedForTesting(); }, milliseconds(5000)));
+    const auto raised = Clock::now();
+    Require(sceKernelRaiseException(thread, GuestSigUsr1) == 0);
+    Require(JoinFrom(raised, thread, HANDLER_EXIT) < milliseconds(2000));
+    Require(sceKernelRemoveExceptionHandler(GuestSigUsr1) == 0);
+    RequireNoWatchLeft();
 }
 
 int main(int argc, char** argv) {
@@ -418,8 +454,9 @@ int main(int argc, char** argv) {
         RequireHeld([] { return PausedSleepHoldsAStallBeforeItsGuestDeadline(Nanosleep600, milliseconds(600)); });
         RequireHeld(PauseAfterTheGuestDeadlineLeavesTheChainLimit);
         PauseBeforeTheWatchIsNotCredited();
-        CancelBeforeTheDeadlineUnlinksTheWatch(false);
-        CancelBeforeTheDeadlineUnlinksTheWatch(true);
+        HandlerExitUnlinksTheWatch();
+        CancelBeforeTheDeadlineUnlinksTheWatch();
+        CancelInTheResumeWaitUnlinksTheWatch();
         return 0;
     }
     Require(mode == "ordinary");
@@ -431,7 +468,8 @@ int main(int argc, char** argv) {
     RequireHeld(ChainOfShortStallsHoldsTheSleep);
     CancelEndsAHeldSleep();
     CancelEndsASleepTheChainHolds();
-    CancelBeforeTheDeadlineUnlinksTheWatch(false);
+    HandlerExitUnlinksTheWatch();
+    CancelBeforeTheDeadlineUnlinksTheWatch();
     ShortSleepIsNotHeld();
     LongSleepWithoutAStallReturnsOnTime();
     return 0;

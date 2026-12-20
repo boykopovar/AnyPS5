@@ -144,6 +144,9 @@ struct GuestClockPause {
     std::atomic<std::uint64_t> pausedTicks{0};
     std::atomic<std::uint64_t> generation{0};
     TimedWait::Condition resumed;
+#ifdef APS5_SLEEP_HOLD_TESTING
+    std::uint64_t resumeWaiters = 0;
+#endif
 };
 
 GuestClockPause& ClockPause() {
@@ -337,22 +340,28 @@ extern "C" void KernelNotifyGuestSleepObserver_nid_no_patch(bool wokeAfterPause)
     if (const auto observer = guestSleepObserver.load()) observer(wokeAfterPause);
 }
 
-extern "C" bool KernelGuestSleepCancelled_nid_no_patch() {
-    return ThreadCancel::Requested();
-}
-
 extern "C" void KernelWaitGuestClockResume_nid_no_patch(std::uint64_t generation, std::uint64_t deadline, bool cancellable) {
+    if (cancellable) ThreadCancel::Check();
     auto& pause = ClockPause();
     if (!pause.paused.load() || pause.generation.load() != generation) return;
-    std::unique_lock lock(pause.mutex);
-    while (pause.depth != 0 && pause.generation.load() == generation && pause.pausedAt.load() < deadline) {
-        if (!cancellable) {
-            pause.resumed.Wait(lock);
-            continue;
+    {
+        std::unique_lock lock(pause.mutex);
+        while (pause.depth != 0 && pause.generation.load() == generation && pause.pausedAt.load() < deadline) {
+            if (!cancellable) {
+                pause.resumed.Wait(lock);
+                continue;
+            }
+            if (ThreadCancel::Requested()) break;
+#ifdef APS5_SLEEP_HOLD_TESTING
+            ++pause.resumeWaiters;
+#endif
+            ThreadCancel::Wait(pause.resumed, lock, std::nullopt);
+#ifdef APS5_SLEEP_HOLD_TESTING
+            --pause.resumeWaiters;
+#endif
         }
-        if (ThreadCancel::Requested()) return;
-        ThreadCancel::Wait(pause.resumed, lock, std::nullopt);
     }
+    if (cancellable) ThreadCancel::Check();
 }
 
 static std::uint64_t GetStartNanos() {
@@ -493,7 +502,8 @@ std::uint64_t SleepDeadline(std::uint64_t start, std::uint64_t nanos) {
 
 class WatchedGuestDeadline {
 public:
-    explicit WatchedGuestDeadline(std::uint64_t nanos) {
+    explicit WatchedGuestDeadline(std::uint64_t nanos) : cleanupMark(ThreadCancel::CleanupMark()) {
+        __pthread_cleanup_push_imp_nid_postfix(&UnlinkOnThreadExit, this, &cleanup);
         auto& pause = ClockPause();
         std::lock_guard lock(pause.mutex);
         pausedBefore = KernelGuestClockPausedNanos_nid_no_patch();
@@ -501,14 +511,12 @@ public:
         watch.next = pause.deadlines;
         if (watch.next != nullptr) watch.next->previous = &watch;
         pause.deadlines = &watch;
+        linked = true;
     }
 
     ~WatchedGuestDeadline() {
-        auto& pause = ClockPause();
-        std::lock_guard lock(pause.mutex);
-        if (watch.previous != nullptr) watch.previous->next = watch.next;
-        else pause.deadlines = watch.next;
-        if (watch.next != nullptr) watch.next->previous = watch.previous;
+        ThreadCancel::CleanupRestore(cleanupMark);
+        Unlink();
     }
 
     WatchedGuestDeadline(const WatchedGuestDeadline&) = delete;
@@ -523,8 +531,25 @@ public:
     }
 
 private:
+    static void APS5_VABI UnlinkOnThreadExit(void* watched) {
+        static_cast<WatchedGuestDeadline*>(watched)->Unlink();
+    }
+
+    void Unlink() {
+        auto& pause = ClockPause();
+        std::lock_guard lock(pause.mutex);
+        if (!linked) return;
+        linked = false;
+        if (watch.previous != nullptr) watch.previous->next = watch.next;
+        else pause.deadlines = watch.next;
+        if (watch.next != nullptr) watch.next->previous = watch.previous;
+    }
+
     GuestDeadlineWatch watch;
     std::uint64_t pausedBefore = 0;
+    bool linked = false;
+    void* cleanupMark = nullptr;
+    CleanupHandler cleanup{};
 };
 
 bool StallChainContinues(const HostStall& stall, std::uint64_t now) {
@@ -694,7 +719,7 @@ void KernelTraceWait_nid_postfix(const char* kind, const void* caller, std::uint
 }
 
 static void CancellableRealSleep(std::uint64_t nanos, std::uint64_t requestedNanos) {
-    if (ThreadCancel::Requested()) return;
+    ThreadCancel::Check();
     const int savedErrno = errno;
     if (requestedNanos <= SleepWake::MAX_WAKEABLE_NANOS) {
         SleepWake::Sleep(nanos, requestedNanos);
@@ -708,10 +733,10 @@ static void CancellableRealSleep(std::uint64_t nanos, std::uint64_t requestedNan
         }
     }
     errno = savedErrno;
+    ThreadCancel::Check();
 }
 
 static void CancellableSleep(std::uint64_t nanos) {
-    ThreadCancel::Check();
     SleepThroughHostStalls(nanos, true, [nanos](std::uint64_t remaining) { CancellableRealSleep(remaining, nanos); }, [] {});
     ThreadCancel::Check();
 }
@@ -960,6 +985,12 @@ bool GuestSleepWatchesLinkedForTesting() {
     auto& pause = ClockPause();
     std::lock_guard lock(pause.mutex);
     return pause.deadlines != nullptr;
+}
+
+std::uint64_t GuestClockResumeWaitersForTesting() {
+    auto& pause = ClockPause();
+    std::lock_guard lock(pause.mutex);
+    return pause.resumeWaiters;
 }
 #endif
 
