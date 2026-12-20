@@ -395,7 +395,6 @@ void AttachmentSetLayouts() {
 }
 
 void HeapSeed(const GuestBlock& block) {
-    AttachmentSetLayouts();
     Dispatch(block, 0);
     std::memcpy(block.Bytes(VertexOffset), TriangleVertexCode.data(), sizeof(TriangleVertexCode));
     std::memcpy(block.Bytes(PixelOffset), TablePixelCode.data(), sizeof(TablePixelCode));
@@ -622,6 +621,16 @@ bool ImportsStayWatchedThroughReads(const AgcDriver::Graphics::Context& context)
 }
 
 int main(int argc, char** argv) {
+    if (argc == 2 && std::string(argv[1]) == "--attachment-set-layouts") {
+        try {
+            AttachmentSetLayouts();
+            std::puts("attachment set layout tests passed");
+            return 0;
+        } catch (const std::exception& error) {
+            std::cerr << error.what() << '\n';
+            return 1;
+        }
+    }
     std::unique_ptr<StallWatchdog> watchdog;
     if (argc == 2 && std::string(argv[1]) == "--vouched-lookups") watchdog = std::make_unique<StallWatchdog>(30, 15);
     SetBudgets();
