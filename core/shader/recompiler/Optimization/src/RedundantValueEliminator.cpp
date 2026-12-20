@@ -7,8 +7,6 @@
 #include <span>
 #include <stdexcept>
 #include <string>
-#include <unordered_map>
-#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -600,16 +598,89 @@ private:
     std::size_t mask = 0;
 };
 
+class ReplacementMap {
+public:
+    [[nodiscard]] bool Empty() const {
+        return entries.empty();
+    }
+
+    [[nodiscard]] IrValue* Find(const IrValue* key) const {
+        if (slots.empty()) return nullptr;
+        for (std::size_t slot = Hash(key) & mask;; slot = (slot + 1u) & mask) {
+            const std::uint32_t at = slots[slot];
+            if (at == 0u) return nullptr;
+            const Entry& entry = entries[at - 1u];
+            if (entry.key == key) return entry.value;
+        }
+    }
+
+    void Emplace(const IrValue* key, IrValue* value) {
+        const std::size_t hash = Hash(key);
+        if (!slots.empty()) {
+            for (std::size_t slot = hash & mask;; slot = (slot + 1u) & mask) {
+                const std::uint32_t at = slots[slot];
+                if (at == 0u) break;
+                if (entries[at - 1u].key == key) return;
+            }
+        }
+        if ((entries.size() + 1u) * 2u > slots.size()) Grow();
+        entries.push_back(Entry{key, value, hash});
+        Place(entries.size() - 1u);
+    }
+
+private:
+    struct Entry {
+        const IrValue* key;
+        IrValue* value;
+        std::size_t hash;
+    };
+
+    static std::size_t Hash(const IrValue* key) {
+        auto x = reinterpret_cast<std::uintptr_t>(key);
+        x ^= x >> 33;
+        x *= 0xff51afd7ed558ccdull;
+        x ^= x >> 33;
+        x *= 0xc4ceb9fe1a85ec53ull;
+        x ^= x >> 33;
+        return static_cast<std::size_t>(x);
+    }
+
+    void Place(std::size_t index) {
+        std::size_t slot = entries[index].hash & mask;
+        while (slots[slot] != 0u) slot = (slot + 1u) & mask;
+        slots[slot] = static_cast<std::uint32_t>(index + 1u);
+    }
+
+    void Grow() {
+        slots.assign(std::max<std::size_t>(64u, slots.size() * 2u), 0u);
+        mask = slots.size() - 1u;
+        for (std::size_t index = 0; index < entries.size(); ++index) Place(index);
+    }
+
+    std::vector<Entry> entries;
+    std::vector<std::uint32_t> slots;
+    std::size_t mask = 0;
+};
+
+constexpr std::size_t NoBlockIndex = static_cast<std::size_t>(-1);
+
 std::vector<IrBlock*> ReversePostOrder(IrBlock& entry) {
     std::vector<IrBlock*> order;
-    std::unordered_map<const IrBlock*, bool> visited;
+    std::vector<std::uint8_t> visited(static_cast<std::size_t>(entry.Id()) + 1u, 0u);
+    const auto markVisited = [&](const IrBlock* block) {
+        const auto id = static_cast<std::size_t>(block->Id());
+        if (id >= visited.size()) visited.resize(id + 1u, 0u);
+        if (visited[id] != 0u) return false;
+        visited[id] = 1u;
+        return true;
+    };
     std::vector<std::pair<IrBlock*, std::size_t>> stack{{&entry, 0u}};
-    visited[&entry] = true;
+    markVisited(&entry);
     while (!stack.empty()) {
         auto& [block, next] = stack.back();
         if (next < block->Successors().size()) {
             IrBlock* successor = block->Successors()[next++];
-            if (visited.try_emplace(successor, true).second) stack.emplace_back(successor, 0u);
+            if (markVisited(successor)) stack.emplace_back(successor, 0u);
             continue;
         }
         order.push_back(block);
@@ -618,10 +689,12 @@ std::vector<IrBlock*> ReversePostOrder(IrBlock& entry) {
     return {order.rbegin(), order.rend()};
 }
 
-std::vector<std::vector<IrBlock*>> DominatorChildren(const std::vector<IrBlock*>& order, std::unordered_map<const IrBlock*, std::size_t>& index) {
-    for (std::size_t position = 0; position < order.size(); ++position) index[order[position]] = position;
-    constexpr std::size_t none = static_cast<std::size_t>(-1);
-    std::vector<std::size_t> dominator(order.size(), none);
+std::vector<std::vector<IrBlock*>> DominatorChildren(const std::vector<IrBlock*>& order, std::vector<std::size_t>& index) {
+    std::uint32_t maxBlockId = 0;
+    for (const IrBlock* block : order) maxBlockId = std::max(maxBlockId, block->Id());
+    index.assign(static_cast<std::size_t>(maxBlockId) + 1u, NoBlockIndex);
+    for (std::size_t position = 0; position < order.size(); ++position) index[order[position]->Id()] = position;
+    std::vector<std::size_t> dominator(order.size(), NoBlockIndex);
     dominator[0] = 0;
     const auto intersect = [&](std::size_t left, std::size_t right) {
         while (left != right) {
@@ -633,11 +706,13 @@ std::vector<std::vector<IrBlock*>> DominatorChildren(const std::vector<IrBlock*>
     for (bool changed = true; changed;) {
         changed = false;
         for (std::size_t position = 1; position < order.size(); ++position) {
-            std::size_t candidate = none;
+            std::size_t candidate = NoBlockIndex;
             for (const IrBlock* predecessor : order[position]->Predecessors()) {
-                const auto found = index.find(predecessor);
-                if (found == index.end() || dominator[found->second] == none) continue;
-                candidate = candidate == none ? found->second : intersect(candidate, found->second);
+                const auto id = static_cast<std::size_t>(predecessor->Id());
+                if (id >= index.size()) continue;
+                const std::size_t predIndex = index[id];
+                if (predIndex == NoBlockIndex || dominator[predIndex] == NoBlockIndex) continue;
+                candidate = candidate == NoBlockIndex ? predIndex : intersect(candidate, predIndex);
             }
             if (candidate != dominator[position]) {
                 dominator[position] = candidate;
@@ -655,7 +730,7 @@ std::vector<std::vector<IrBlock*>> DominatorChildren(const std::vector<IrBlock*>
 RedundantValueEliminationStats RedundantValueEliminator::Eliminate(IrProgram& program) const {
     RedundantValueEliminationStats stats;
     if (program.BlockOrder().empty()) return stats;
-    std::unordered_map<const IrValue*, IrValue*> replacements;
+    ReplacementMap replacements;
     std::vector<std::pair<IrValue*, IrValue*>> lifted;
     for (const auto& block : program.Blocks()) {
         auto& instructions = block->Instructions();
@@ -667,28 +742,32 @@ RedundantValueEliminationStats RedundantValueEliminator::Eliminate(IrProgram& pr
             }
         }
     }
+    std::vector<const IrValue*> seen;
     const auto resolveReplacement = [&](IrValue* inst, IrValue* target) {
         target = target->Resolve();
-        std::unordered_set<const IrValue*> seen;
-        while (target != inst && seen.insert(target).second) {
-            const auto found = replacements.find(target);
-            if (found == replacements.end()) break;
-            target = found->second->Resolve();
+        seen.clear();
+        while (target != inst) {
+            if (std::find(seen.begin(), seen.end(), target) != seen.end()) break;
+            seen.push_back(target);
+            IrValue* next = replacements.Find(target);
+            if (next == nullptr) break;
+            target = next->Resolve();
         }
         return target;
     };
     for (const auto& [inst, predicate] : lifted) {
         IrValue* target = resolveReplacement(inst, predicate);
         inst->ReplaceAllUsesWith(target);
-        replacements.emplace(inst, target);
+        replacements.Emplace(inst, target);
         ++stats.replacedValues;
     }
 
     const auto order = ReversePostOrder(*program.BlockOrder().front());
-    std::unordered_map<const IrBlock*, std::size_t> index;
+    std::vector<std::size_t> index;
     const auto children = DominatorChildren(order, index);
     for (const auto* block : program.BlockOrder()) {
-        if (!index.contains(block)) throw std::runtime_error("redundant value elimination: block " + std::to_string(block->Id()) + " is unreachable from the entry block");
+        const auto id = static_cast<std::size_t>(block->Id());
+        if (id >= index.size() || index[id] == NoBlockIndex) throw std::runtime_error("redundant value elimination: block " + std::to_string(block->Id()) + " is unreachable from the entry block");
     }
     std::uint64_t nextClobberEpoch = order.size() + 2u;
     std::vector<std::uint64_t> firstClobber(order.size(), 0u);
@@ -713,9 +792,9 @@ RedundantValueEliminationStats RedundantValueEliminator::Eliminate(IrProgram& pr
         for (std::size_t position = 0; position < order.size(); ++position) {
             std::uint64_t candidate = position == 0u ? 1u : 0u;
             for (const IrBlock* predecessor : order[position]->Predecessors()) {
-                const auto found = index.find(predecessor);
-                if (found == index.end()) continue;
-                const auto incoming = exitEpoch(found->second);
+                const auto id = static_cast<std::size_t>(predecessor->Id());
+                if (id >= index.size() || index[id] == NoBlockIndex) continue;
+                const auto incoming = exitEpoch(index[id]);
                 if (incoming == 0u) continue;
                 if (candidate == 0u) {
                     candidate = incoming;
@@ -741,7 +820,7 @@ RedundantValueEliminationStats RedundantValueEliminator::Eliminate(IrProgram& pr
             if (!Recomputable(inst->Opcode()) || inst->HasImmediate() || !inst->HasUses()) continue;
             if (IrValue* predicate = NormalProductNanPredicate(inst)) {
                 inst->ReplaceAllUsesWith(predicate);
-                replacements.emplace(inst, predicate);
+                replacements.Emplace(inst, predicate);
                 ++stats.replacedValues;
                 continue;
             }
@@ -752,7 +831,7 @@ RedundantValueEliminationStats RedundantValueEliminator::Eliminate(IrProgram& pr
             const auto [existing, inserted] = available.TryEmplace(key, inst);
             if (inserted) continue;
             inst->ReplaceAllUsesWith(existing);
-            replacements.emplace(inst, existing);
+            replacements.Emplace(inst, existing);
             ++stats.replacedValues;
         }
     };
@@ -762,7 +841,7 @@ RedundantValueEliminationStats RedundantValueEliminator::Eliminate(IrProgram& pr
     while (!stack.empty()) {
         auto& [position, next] = stack.back();
         if (next < children[position].size()) {
-            const auto child = index.at(children[position][next++]);
+            const auto child = index[children[position][next++]->Id()];
             scopes.push_back(available.Size());
             visit(child);
             stack.emplace_back(child, 0u);
@@ -772,10 +851,11 @@ RedundantValueEliminationStats RedundantValueEliminator::Eliminate(IrProgram& pr
         scopes.pop_back();
         stack.pop_back();
     }
+    if (replacements.Empty()) return stats;
     const auto replaced = [&](IrValue*& value) {
         if (value == nullptr) return;
-        for (auto found = replacements.find(value->Resolve()); found != replacements.end(); found = replacements.find(value->Resolve())) {
-            value = found->second;
+        for (IrValue* next = replacements.Find(value->Resolve()); next != nullptr; next = replacements.Find(value->Resolve())) {
+            value = next;
         }
     };
     for (auto& info : program.Metadata().blockInfo) {
