@@ -1964,12 +1964,15 @@ static void claimStoredMultisampleMemory(const Context& context, const GuestText
 
 // `guestBytes` is the surface size when the caller described the surface already (0: described here).
 std::shared_ptr<StorageTexture> cachedStorageTexture(const Context& context, std::span<const std::uint32_t> words, const GuestTextureResource& requested, std::uint32_t mip, std::uint64_t guestBytes, bool written, std::optional<std::pair<std::uint32_t, std::uint32_t>> layers) {
-    const auto viewed = ArrayLayerWindow(requested, context.limits.maxImageArrayLayers);
+    static const bool wholeArray = std::getenv("APS5_NO_STORAGE_VIEW_WINDOW") != nullptr;
+    const auto whole = ArrayLayerWindow(requested, context.limits.maxImageArrayLayers);
+    const auto wholeBytes = whole.baseAddress == requested.baseAddress && guestBytes != 0 ? guestBytes : SurfaceGuestBytes(whole);
+    const auto viewed = wholeArray || layers ? whole : ArrayLayerWindow(ViewedArrayWindow(requested, false), context.limits.maxImageArrayLayers);
     if (viewed.baseAddress != requested.baseAddress) guestBytes = 0;
     Require(viewed.dimension != TextureDimension::k2DMsaa, "storage image access to a multisampled texture is not implemented");
-    const auto viewedBytes = guestBytes != 0 ? guestBytes : SurfaceGuestBytes(viewed);
-    RequireNoMultisampleTarget(viewed.baseAddress, static_cast<std::size_t>(viewedBytes), "a storage image access", DepthReadCause::Reuse);
-    if (auto depth = DepthSurfaceStorage(context, words, viewed, mip)) return depth;
+    const auto viewedBytes = viewed.baseAddress == whole.baseAddress ? wholeBytes : SurfaceGuestBytes(viewed);
+    RequireNoMultisampleTarget(whole.baseAddress, static_cast<std::size_t>(wholeBytes), "a storage image access", DepthReadCause::Reuse);
+    if (auto depth = DepthSurfaceStorage(context, words, whole, mip)) return depth;
     if (viewedBytes >= (1ull << 30u)) {
         static std::atomic<std::uint64_t> large{0};
         const auto count = large.fetch_add(1) + 1;
@@ -7721,6 +7724,7 @@ void ShaderResources::resolveImageTables() {
         std::vector<std::uint32_t> samplerKey;
         for (std::uint32_t sampler = 0; sampler < table.samplerCount; ++sampler) {
             const auto& source = samplerSources.at(table.firstSampler + sampler);
+            samplerKey.push_back(source.singleLevelImage);
             samplerKey.insert(samplerKey.end(), source.words.begin(), source.words.end());
             samplerKey.push_back((source.compareEnable ? 1u : 0u) | (source.unnormalized ? 2u : 0u) | (source.integerBorder ? 4u : 0u) | (BorderMappingKey(source.borderMapping) << 4u));
         }
@@ -7746,7 +7750,8 @@ void ShaderResources::resolveImageTables() {
                     const auto descriptor = DecodeSamplerResource(source.words, source.unnormalized, true, source.integerBorder, source.tableColor.has_value() ? &*source.tableColor : nullptr);
                     const bool border = descriptor.addressModeU == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER || descriptor.addressModeV == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER || descriptor.addressModeW == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER;
                     Require(!border || source.integerBorder == integerImage, "an image table entry's sampler border color numeric class disagrees with its sampled image class, which needs dynamic pairing and is not implemented");
-                    Require(!SingleLevelSamplerWords(source.words, true, false).has_value(), "an image table entry paired with anisotropic ANISO_OVERRIDE needs dynamic texture mip-level pairing, which is not implemented");
+                    const bool keepsAnisotropy = resource.samples == 1u && resource.baseLevel < resource.lastLevel && !source.singleLevelImage;
+                    Require(keepsAnisotropy || !SingleLevelSamplerWords(source.words, true, false).has_value(), "an image table entry paired with anisotropic ANISO_OVERRIDE needs dynamic texture mip-level pairing, which is not implemented");
                 }
             } catch (const std::runtime_error& error) {
                 return error.what();
@@ -9170,10 +9175,10 @@ void ShaderResources::WriteBackBuffers() {
         } catch (const BdaUnalignedAccess&) {
             unaligned = std::current_exception();
         } catch (...) {
-            guestMemory.NoteAddressStores(bda->TakeWrittenPages(), bda->TakeWrittenPagesGeneration(), bda->TakeWrittenPagesComplete());
+            guestMemory.NoteAddressStores(bda->TakeWrittenPages(), bda->TakeCoarseWrittenPages(), bda->TakeWrittenPagesGeneration(), bda->TakeWrittenPagesComplete());
             throw;
         }
-        guestMemory.NoteAddressStores(bda->TakeWrittenPages(), bda->TakeWrittenPagesGeneration(), bda->TakeWrittenPagesComplete());
+        guestMemory.NoteAddressStores(bda->TakeWrittenPages(), bda->TakeCoarseWrittenPages(), bda->TakeWrittenPagesGeneration(), bda->TakeWrittenPagesComplete());
         guestMemory.NoteStorePages(bda->TakeStorePages());
     }
     if (!SkipWriteBack()) guestMemory.WriteBack();

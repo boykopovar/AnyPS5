@@ -81,6 +81,10 @@ struct PipelineInputsContents {
 };
 
 [[nodiscard]] PipelineInputId PipelineRequestInputId(const PipelineInputRequest& request);
+[[nodiscard]] PipelineInputTarget PipelineInputTargetFields(const ShaderRecompiler::SpirvTarget& target);
+[[nodiscard]] PipelineInputTarget PipelineInputContextFields(const ShaderRecompiler::GuestContext& context);
+[[nodiscard]] std::string ApplyPipelineInputTarget(const PipelineInputTarget& recorded, ShaderRecompiler::SpirvTarget& target, bool& gcnGuestShaders);
+[[nodiscard]] std::string ApplyPipelineInputContext(const PipelineInputTarget& recorded, ShaderRecompiler::GuestContext& context);
 [[nodiscard]] PipelineInputId ComputePipelineInputId(const PipelineInputId& request);
 void SetPipelineInputsReadLimitForTest(std::size_t bytes);
 [[nodiscard]] std::vector<std::byte> EncodePipelineInputsHeader();
@@ -92,6 +96,7 @@ void SetPipelineInputsReadLimitForTest(std::size_t bytes);
 
 [[nodiscard]] bool PipelineInputsEnabled();
 [[nodiscard]] std::filesystem::path PipelineInputsPath();
+[[nodiscard]] const PipelineInputSwitches& CurrentPipelineInputSwitches();
 bool RecordComputePipelineInput(const ShaderRecompiler::RecompileRequest& translated, ShaderRecompiler::MemoryRegionView memory,
                                 const ShaderRecompiler::RecompileResult& result, const ShaderRecompiler::ResourceCapture* capture);
 void FlushPipelineInputs();

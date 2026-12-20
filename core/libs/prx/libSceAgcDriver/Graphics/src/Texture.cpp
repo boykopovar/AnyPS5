@@ -2263,7 +2263,6 @@ StorageTexture::StorageTexture(const Context& context, TextureDetiler& detiler, 
         baselineDue.assign(trackedLayers, false);
         rebaseTicket.assign(trackedLayers, 0);
         sliceLinearBytes = geometry.sliceLinearBytes;
-        const auto linearBytes = sliceLinearBytes * arrayLayers;
 
         VkImageCreateInfo imageInfo{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
         // Sampled views of other same-size formats (sRGB, reinterpretations) read the image directly.
@@ -3159,6 +3158,12 @@ bool StorageTexture::refresh(std::uint32_t firstLayer, std::uint32_t lastLayer) 
     // flush below and the compare through the hook skip it).
     Refreshing::Set(this);
     NoteProved();
+    if (scoped && layersProved(firstLayer, lastLayer)) {
+        refreshesProved.fetch_add(1, std::memory_order_relaxed);
+        if (profile) LookupOutcomes::Add(LookupOutcomes::RefreshProved, start);
+        return true;
+    }
+    layersProof = {};
     // Results of other images pending in this memory must reach it first, except an alias's: its
     // units are taken on the device below (borrowUnits), so it stays pending. The keys read for
     // that decision are read again after the flush, which may store keys itself. The exemption
@@ -3433,6 +3438,7 @@ bool StorageTexture::refresh(std::uint32_t firstLayer, std::uint32_t lastLayer) 
         }
         refreshGeneration();
         if (layerBehind.empty()) takeRefreshProof(alias != nullptr);
+        else if (scoped) takeLayersProof(firstLayer, lastLayer);
         if (profile) LookupOutcomes::Add(stamped ? LookupOutcomes::RefreshUnchanged : LookupOutcomes::RefreshCompared, start);
         return true;
     }
@@ -3637,6 +3643,35 @@ void StorageTexture::takeRefreshProof(bool aliased) {
     const auto serial = PendingSerial();
     if (otherPendingOverlaps()) return;
     refreshProof = {generation, serial, keyProof.generation, uploadedKeys};
+}
+
+std::uint64_t StorageTexture::oldestGeneration(std::uint32_t firstLayer, std::uint32_t lastLayer) const {
+    return *std::min_element(layerGeneration.begin() + firstLayer, layerGeneration.begin() + lastLayer);
+}
+
+bool StorageTexture::layersProved(std::uint32_t firstLayer, std::uint32_t lastLayer) {
+    if (layersProof.generation == 0 || layersProof.firstLayer != firstLayer || layersProof.lastLayer != lastLayer) return false;
+    if (descriptor.dccAddress != 0 || oldestGeneration(firstLayer, lastLayer) != layersProof.generation || !GuestMemory::GpuMutex().HeldByThisThread()) return false;
+    const auto begin = layerBegin(firstLayer);
+    const auto bytes = static_cast<std::size_t>(layerBegin(lastLayer - 1) + layerBytes(lastLayer - 1) - begin);
+    if (GuestMemory::CollectWrites(begin, bytes) == 0 || !GuestMemory::UnchangedSince(begin, bytes, layersProof.generation)) return false;
+    const auto serial = PendingSerial();
+    if (serial != layersProof.pendingSerial) {
+        if (otherPendingInside(begin, bytes)) return false;
+        noteLayersBehind(firstLayer, lastLayer, {});
+        layersProof.pendingSerial = serial;
+    }
+    return true;
+}
+
+void StorageTexture::takeLayersProof(std::uint32_t firstLayer, std::uint32_t lastLayer) {
+    layersProof = {};
+    if (descriptor.dccAddress != 0 || !GuestMemory::GpuMutex().HeldByThisThread()) return;
+    const auto serial = PendingSerial();
+    const auto begin = layerBegin(firstLayer);
+    if (otherPendingInside(begin, static_cast<std::size_t>(layerBegin(lastLayer - 1) + layerBytes(lastLayer - 1) - begin))) return;
+    noteLayersBehind(firstLayer, lastLayer, {});
+    layersProof = {oldestGeneration(firstLayer, lastLayer), serial, firstLayer, lastLayer};
 }
 
 std::uint64_t StorageTexture::RefreshesProved() {
