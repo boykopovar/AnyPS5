@@ -65,6 +65,7 @@ namespace Pad {
 void Initialize();
 bool IsInitialized();
 PadData ReadState(int port = 0);
+void ReadState(int port, PadData& data);
 int Read(PadData* data, int num, int port = 0);
 void SetVibration(int port, std::uint8_t large, std::uint8_t small);
 void SetVibration(std::uint8_t large, std::uint8_t small);
