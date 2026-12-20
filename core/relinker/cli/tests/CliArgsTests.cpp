@@ -306,6 +306,8 @@ void windowsFixedBase() {
 
 void linuxFixedBase() {
     require(!parse({"input.elf", "output.elf"}).linuxFixedBase, "fixed base was enabled by default");
+    require(!parse({"input.elf", "output.elf"}).linuxPageZeroAlias, "the page-zero alias was enabled by default");
+    require(parse({"--linux-page-zero-alias", "input.elf", "output.elf"}).linuxPageZeroAlias, "--linux-page-zero-alias was ignored");
     for (const auto& value : {"0x400000", "0X400000", "4194304"})
         require(parse({"--linux-fixed-base", value, "input.elf", "output.elf"}).linuxFixedBase == 0x400000, "fixed base was parsed incorrectly");
     require(parse({"input.elf", "--linux-fixed-base", "0x10000", "output.elf"}).linuxFixedBase == 0x10000, "lowest fixed base was rejected");
@@ -321,6 +323,7 @@ void linuxFixedBase() {
     expectThrows({"--windows", "--linux-fixed-base", "0x400000", "input.elf", "output.exe"}, "--linux-fixed-base cannot be used with --windows or --macos");
     expectThrows({"--linux-fixed-base", "0x400000", "--macos", "input.elf", "output"}, "--linux-fixed-base cannot be used with --windows or --macos");
     expectThrows({"--lazy-binding", "--linux-fixed-base", "0x400000", "input.elf", "output.elf"}, "--linux-fixed-base conflicts with --lazy-binding");
+    expectThrows({"--windows", "--linux-page-zero-alias", "input.elf", "output.exe"}, "--linux-page-zero-alias cannot be used with --windows or --macos");
 }
 
 void macosFixedBase() {
