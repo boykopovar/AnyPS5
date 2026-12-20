@@ -200,6 +200,13 @@ static void WebVTTCueJSON() {
         bad.cueText.impl = nullptr;
     }
     {
+        NKWebKit::WtfAbi::StringImpl hugeEscaped{2, 0x7fffffff, reinterpret_cast<const void*>(std::uintptr_t{0x10}), 0};
+        WebVTTCue bad{};
+        bad.sourceID.impl = &hugeEscaped;
+        Require(ThrowsLengthError([&] { _ZNK7WebCore12ISOWebVTTCue12toJSONStringEv(&bad); }));
+        bad.sourceID.impl = nullptr;
+    }
+    {
         std::string largeAscii(20000000, 'A');
         NKWebKit::WtfAbi::StringImpl large{2, 20000000, largeAscii.data(), 4};
         WebVTTCue live{};

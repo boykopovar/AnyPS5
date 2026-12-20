@@ -171,10 +171,12 @@ String CopyGuestString(const WebVTTCue* self, std::size_t offset, const StringBu
     const bool is8Bit = (header.hashAndFlags & 4) != 0;
     constexpr std::uint64_t BuilderCapacityLimit = 0x40000000u;
     const std::uint64_t builderUsed = static_cast<std::uint64_t>(static_cast<unsigned>(builder.length)) + 2;
+    if (builderUsed > BuilderCapacityLimit || (escaped && static_cast<std::uint64_t>(header.length) > (BuilderCapacityLimit - builderUsed) / 6))
+        throw std::length_error("WTF::StringBuilder overflowed");
     const std::uint64_t projected = escaped
         ? EncodedLength(static_cast<const std::uint8_t*>(header.data), header.length, is8Bit)
         : static_cast<std::uint64_t>(header.length);
-    if (builderUsed > BuilderCapacityLimit || projected > (BuilderCapacityLimit - builderUsed) / 6)
+    if (projected > (BuilderCapacityLimit - builderUsed) / 6)
         throw std::length_error("WTF::StringBuilder overflowed");
     const std::size_t bytes = static_cast<std::size_t>(header.length) * (is8Bit ? sizeof(std::uint8_t) : sizeof(std::uint16_t));
     if (!Readable(header.data, bytes))
