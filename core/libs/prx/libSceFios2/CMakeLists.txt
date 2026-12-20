@@ -1,5 +1,6 @@
-add_library(libSceFios2 SHARED EXCLUDE_FROM_ALL Export.cpp src/Runtime.cpp src/Control.cpp src/PathQueries.cpp src/PathOperations.cpp src/FileHandles.cpp src/DirectoryHandles.cpp src/Time.cpp src/Diagnostics.cpp ../libkernel/Time/TimedWait.cpp)
+add_library(libSceFios2 SHARED EXCLUDE_FROM_ALL Export.cpp src/Runtime.cpp src/Archive.cpp src/Control.cpp src/PathQueries.cpp src/PathOperations.cpp src/FileHandles.cpp src/DirectoryHandles.cpp src/Time.cpp src/Diagnostics.cpp ../libkernel/Time/TimedWait.cpp)
 target_include_directories(libSceFios2 PRIVATE ${LIBS_INCLUDE_DIR})
+target_link_libraries(libSceFios2 PRIVATE zlibstatic)
 configure_windows_unwind(libSceFios2)
 
 if(BUILD_TESTING)
@@ -130,6 +131,17 @@ if(BUILD_TESTING)
     set_tests_properties(guest_fios2_diagnostics_bounds PROPERTIES TIMEOUT 20)
     if(WIN32)
         set_tests_properties(guest_fios2_diagnostics_bounds PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceFios2>")
+    endif()
+
+    add_test_executable(guest_fios2_archive_tests ${LIBS_INCLUDE_DIR}/tests/GuestFios2Archive.cpp)
+    target_include_directories(guest_fios2_archive_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_fios2_archive_tests PRIVATE libSceFios2 libkernel libc zlibstatic)
+    configure_windows_unwind(guest_fios2_archive_tests)
+    add_test(NAME guest_fios2_archive COMMAND guest_fios2_archive_tests)
+    set_tests_properties(guest_fios2_archive PROPERTIES TIMEOUT 20)
+    if(WIN32)
+        set_tests_properties(guest_fios2_archive PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceFios2>")
     endif()
 endif()

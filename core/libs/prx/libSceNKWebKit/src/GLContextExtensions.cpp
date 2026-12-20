@@ -20,10 +20,75 @@
 #include "prx/libSceNKWebKit/include/GLContextExtensionsExports.hpp"
 #include "prx/libc/include/General.hpp"
 
+#include <cerrno>
 #include <climits>
+#include <cstdint>
 #include <cstring>
 #include <stdexcept>
 #include <string>
+
+namespace {
+
+constexpr std::size_t ListChunk = 4096;
+
+bool ListMatchesExtension(const char* list, const std::string& extension, const char* function) {
+    const std::size_t extensionLength = extension.size();
+    char first = '\0';
+    std::string carried;
+    std::size_t offset = 0;
+    std::size_t scanStart = 0;
+    bool matched = false;
+    for (;;) {
+        const auto address = reinterpret_cast<std::uintptr_t>(list) + offset;
+        const std::size_t count = ListChunk - address % ListChunk;
+        std::string chunk(count, '\0');
+        const int savedErrno = errno;
+        const bool read = GuestCopyIn_nid_no_patch(chunk.data(), list + offset, count);
+        errno = savedErrno;
+        if (!read) throw std::invalid_argument(std::string(function) + ": unreadable extension list string");
+        if (offset == 0) first = chunk[0];
+        bool end = false;
+        if (const void* terminator = std::memchr(chunk.data(), '\0', count)) {
+            chunk.resize(static_cast<std::size_t>(static_cast<const char*>(terminator) - chunk.data()));
+            end = true;
+        }
+        if (extensionLength == 0) {
+            if (end) break;
+        } else {
+            const std::string window = carried + chunk;
+            const std::size_t windowStart = offset - carried.size();
+            if (!matched) {
+                std::size_t position = window.find(extension, scanStart > windowStart ? scanStart - windowStart : 0);
+                while (position != std::string::npos) {
+                    const std::size_t trailing = position + extensionLength;
+                    if (trailing < window.size()) {
+                        if (window[trailing] == ' ') {
+                            matched = true;
+                            break;
+                        }
+                        scanStart = windowStart + trailing;
+                    } else if (end) {
+                        matched = true;
+                        break;
+                    } else {
+                        break;
+                    }
+                    position = window.find(extension, scanStart - windowStart);
+                }
+            }
+            if (end) break;
+            carried = window.size() > extensionLength ? window.substr(window.size() - extensionLength) : window;
+        }
+        offset += count;
+    }
+    if (extensionLength == 0) {
+        if (first != ' ' && first != '\0') NotImplemented_nid_no_patch(function);
+        return true;
+    }
+    return matched;
+}
+
+}
 
 extern "C" {
 
@@ -36,21 +101,9 @@ bool APS5_VABI _ZN7WebCore9GLContext20isExtensionSupportedEPKcS2_(const char* ex
     std::string localExtension;
     if (CopyGuestString_nid_no_patch(extension, 65536, localExtension) != 0)
         throw std::invalid_argument(std::string(__func__) + ": unreadable extension string");
-    auto length = localExtension.size();
-    if (length > INT_MAX || (!length && *extensionList != ' ' && *extensionList != '\0'))
+    if (localExtension.size() > static_cast<std::size_t>(INT_MAX))
         NotImplemented_nid_no_patch(__func__);
-    int extensionLen = static_cast<int>(length);
-    const char* extensionText = localExtension.c_str();
-    if (!extensionText[0]) {
-        return true;
-    }
-    const char* extensionListPtr = extensionList;
-    while ((extensionListPtr = std::strstr(extensionListPtr, extensionText))) {
-        if (extensionListPtr[extensionLen] == ' ' || extensionListPtr[extensionLen] == '\0')
-            return true;
-        extensionListPtr += extensionLen;
-    }
-    return false;
+    return ListMatchesExtension(extensionList, localExtension, __func__);
 }
 
 }
