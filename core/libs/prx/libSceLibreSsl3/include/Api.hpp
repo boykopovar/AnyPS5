@@ -520,6 +520,8 @@ int APS5_VABI X509_set_issuer_name_nid_postfix(LibreSsl3Certificate* certificate
 LibreSslX509Name* X509_NAME_dup_nid_no_patch(const LibreSslX509Name* name);
 void X509_NAME_free_nid_no_patch(LibreSslX509Name* name);
 void X509_PUBKEY_free_nid_no_patch(LibreSsl3X509Pubkey* pubkey);
+int APS5_VABI X509_NAME_get_index_by_NID_nid_disambig1_nid_postfix(const LibreSslX509Name* name, int nid, int lastpos);
+int APS5_VABI X509_NAME_get_text_by_NID_nid_disambig1_nid_postfix(const LibreSslX509Name* name, int nid, char* buffer, int length);
 int APS5_VABI X509_add_ext_nid_postfix(void* x509, const void* extension, int location);
 int APS5_VABI tls_connect_socket_nid_postfix(TlsContext* context, int socket, const char* servername);
 Asn1String* APS5_VABI X509_gmtime_adj_nid_postfix(Asn1String* time, std::int64_t adjustment);
