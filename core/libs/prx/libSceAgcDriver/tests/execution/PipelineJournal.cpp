@@ -1543,6 +1543,12 @@ int main(int argc, char** argv) {
                 Require(recovered.headerValid && recovered.bytes == contents.bytes && recovered.bytes == recovered.validBytes &&
                         recovered.requests.size() == 1 && recovered.compute.size() == 1,
                         "an identical compute input did not repair the incomplete tail");
+                device->Dispatch(shader, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(code.data()));
+                device->WaitIdle();
+                FlushPipelineJournal();
+                FlushPipelineInputs();
+                const auto matched = AgcDriver::Tools::CheckPipelineInputs({path, PipelineJournalPath()});
+                Require(matched.readable && matched.compute == 1 && matched.matched == 1, "the recorded compute input does not match the journal this build wrote");
                 return 0;
             }
         }
