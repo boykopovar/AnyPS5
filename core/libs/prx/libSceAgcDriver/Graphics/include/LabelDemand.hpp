@@ -20,6 +20,7 @@ void Resolved(std::uintptr_t begin, std::uintptr_t end);
 void ReleaseSubmitted(const Recorder& recorder);
 void ReleaseAll();
 std::size_t Armed();
+void SetResolveHookForTest(void (*hook)());
 bool StillClosed();
 
 }

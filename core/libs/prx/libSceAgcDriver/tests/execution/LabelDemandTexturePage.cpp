@@ -23,6 +23,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <iostream>
 #include <memory>
 #include <mutex>
@@ -192,6 +193,18 @@ bool Run(AgcDriver::VulkanDevice& device) {
     write(0x89);
     recorder.Submit();
     Require(!LabelDemand::Owns(page, page + PageBytes), Text("a submit kept a demand page with no image write-back in flight"));
+    LabelDemand::ReleaseAll();
+
+    static std::function<void()> duringResolve;
+    duringResolve = [&] {
+        write(0x8B);
+        label();
+    };
+    Require(LabelDemand::Arm(context, resource.baseAddress + 16, 4), Text("the label page was not armed before a late image"));
+    LabelDemand::SetResolveHookForTest([] { duringResolve(); });
+    read();
+    LabelDemand::SetResolveHookForTest(nullptr);
+    Require(holds(0x8B), Text("a demand read missed the write-back of an image stored while it resolved"));
     LabelDemand::ReleaseAll();
 
     auto wide = resource;

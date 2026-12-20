@@ -28,6 +28,7 @@ struct Traps {
     std::vector<std::uint64_t> pages;
     std::vector<std::uint64_t> imagePages;
     std::atomic<std::size_t> armed{0};
+    std::atomic<void (*)()> resolveHook{nullptr};
 };
 
 Traps& State() {
@@ -147,9 +148,9 @@ bool NoteImage(std::uintptr_t begin, std::uintptr_t end) {
 void Resolve(std::uintptr_t begin, std::uintptr_t end) {
     if (PerformanceTrace::Configured()) PerformanceTrace::BindThread("read traps");
     PerformanceTimer timing("LabelDemand.Resolve");
-    const bool image = HoldsImage(begin);
+    if (const auto hook = State().resolveHook.load(std::memory_order_acquire)) hook();
     SubmitOpenBatch(begin, end);
-    if (image) {
+    if (HoldsImage(begin)) {
         GuestMemory::FlushGpuWrites(begin, static_cast<std::size_t>(end - begin));
         Count("Graphics.LabelDemand.read_image_flush");
     }
@@ -221,6 +222,10 @@ std::size_t Armed() {
     return State().armed.load(std::memory_order_acquire);
 }
 
+void SetResolveHookForTest(void (*hook)()) {
+    State().resolveHook.store(hook, std::memory_order_release);
+}
+
 bool StillClosed() {
     auto& state = State();
     if (state.armed.load(std::memory_order_acquire) == 0) return true;
@@ -274,6 +279,9 @@ void ReleaseAll() {
 
 std::size_t Armed() {
     return 0;
+}
+
+void SetResolveHookForTest(void (*)()) {
 }
 
 bool StillClosed() {
