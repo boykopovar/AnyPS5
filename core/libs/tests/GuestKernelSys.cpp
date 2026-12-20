@@ -2390,11 +2390,26 @@ void CheckDirectoryDescriptorAmbiguousCase() {
     Require(openat_nid_postfix(directory, "inner/Item.txt", SCE_KERNEL_O_RDONLY) == -1 && Error() == 2);
     *__error_nid_postfix() = 0;
     Require(fstatat_nid_postfix(directory, "inner/Item.txt", &status, 0) == -1 && Error() == 2);
+    Require(chdir_nid_postfix("/") == 0);
+    Require(chdir_nid_postfix(tree.string().c_str()) == 0);
     *__error_nid_postfix() = 0;
     Require(chdir_nid_postfix("inner/Item.txt") == -1 && Error() == 2);
+    char cwd[256]{};
+    Require(getcwd_nid_postfix(cwd, sizeof(cwd)) != nullptr && std::string(cwd) == "/" + tree.generic_string());
+    Require(chdir_nid_postfix("/") == 0);
     const std::string absolute = "/" + (tree / "inner" / "Item.txt").generic_string();
     *__error_nid_postfix() = 0;
     Require(sceKernelOpen(absolute.c_str(), SCE_KERNEL_O_RDONLY, 0) == SCE_KERNEL_ERROR_ENOENT);
+    *__error_nid_postfix() = 0;
+    Require(remove_nid_postfix(absolute.c_str()) == -1 && Error() == 2);
+    *__error_nid_postfix() = 0;
+    Require(access_nid_postfix(absolute.c_str(), 0) == -1 && Error() == 2);
+    const std::string renamed = "/" + (tree / "inner" / "renamed.txt").generic_string();
+    *__error_nid_postfix() = 0;
+    Require(rename_nid_postfix(absolute.c_str(), renamed.c_str()) == -1 && Error() == 2);
+    char resolved[256]{};
+    *__error_nid_postfix() = 0;
+    Require(realpath_nid_postfix(absolute.c_str(), resolved) == nullptr && Error() == 2);
     Require(sceKernelClose(directory) == 0);
     Require(std::filesystem::remove_all(tree) != 0);
 }
