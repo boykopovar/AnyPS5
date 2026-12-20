@@ -749,7 +749,7 @@ def linux_reachable_hosts(elf, names, loaded=()):
     return reachable
 
 
-def linux_module_hosts(path, app, dependencies, module_imports, modules):
+def linux_module_hosts(path, app, dependencies, module_imports, modules, converted):
     stem = path.name.removesuffix(".registry.json")
     if app is None:
         candidates = (module_registry_name(name) for name in module_imports)
@@ -764,6 +764,12 @@ def linux_module_hosts(path, app, dependencies, module_imports, modules):
     hosts = []
     while pending:
         output = pending.popleft()
+        if output in converted:
+            files = converted.pop(output)
+            if len(files) != 1 or output in module_imports:
+                raise AuditError(f"ambiguous guest module {output}")
+            image, = files
+            module_imports[output] = ([], elf_imports(image, image.read_bytes())[1])
         name = output
         if output not in module_imports:
             name = output.removesuffix(".guest.prx")
@@ -784,7 +790,12 @@ def linux_module_hosts(path, app, dependencies, module_imports, modules):
     return hosts
 
 
-def linux_registry_imports(registries, dependencies, elf, exports, modules, module_imports):
+def linux_registry_imports(registries, dependencies, elf, exports, modules, module_imports, linux_output):
+    converted = defaultdict(list)
+    if linux_output is not None:
+        module_imports = module_imports.copy()
+        for image in linux_output.rglob("*.guest.prx"):
+            converted[image.name].append(image)
     directories = {parent: Path(os.path.realpath(parent)) for parent in {path.parent for path, _ in registries}}
     dependencies = {directories[path.parent] / path.name: names for path, names in dependencies.items()}
     startup = {}
@@ -796,11 +807,13 @@ def linux_registry_imports(registries, dependencies, elf, exports, modules, modu
         path = directories[original.parent] / original.name
         if path in startup:
             hosts = startup[path]
+        elif not any(nid in exports and library in modules for nid, library, *_ in entries if library):
+            hosts = ()
         else:
             parents = (app for app in startup if app.parent == path.parent
                        and path.name.startswith(app.name.removesuffix(".registry.json") + "."))
             app = max(parents, key=lambda p: len(p.name), default=None)
-            names = linux_module_hosts(path, app, dependencies, module_imports, modules)
+            names = linux_module_hosts(path, app, dependencies, module_imports, modules, converted)
             hosts = linux_reachable_hosts(elf, names, startup.get(app, ()))
         scoped = []
         for nid, library, weak, lookup, guest, _ in registry_imports(entries):
@@ -1832,7 +1845,7 @@ def render(summary, records, missing, stops, missing_hosts=(), located=None):
     return "\n".join(lines)
 
 
-def main(argv=None):
+def main(argv=None, *, linux_output=None):
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="backslashreplace")
     if hasattr(sys.stderr, "reconfigure"):
@@ -1873,7 +1886,7 @@ def main(argv=None):
         host_dependencies, windows, elf = built_host_dependencies(args.libs, available=libraries | modules)
         modules = ModuleNames(modules, fold=bool(windows), identities=identities)
         if elf.keys() == libraries and not windows_exports:
-            registries = list(linux_registry_imports(registries, dependencies, elf, exports, modules, module_imports))
+            registries = list(linux_registry_imports(registries, dependencies, elf, exports, modules, module_imports, linux_output))
         imports = [entry for _, entries in registries for entry in entries]
         stubs, partial = source_stub_classes(args.source)
         records, missing = audit(imports, exports, stubs, libraries, modules, module_imports, module_exports,
