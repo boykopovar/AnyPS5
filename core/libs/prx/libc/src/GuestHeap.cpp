@@ -201,18 +201,22 @@ private:
         }
 
         void Put(void* raw, std::size_t bytes) {
-            std::lock_guard lock(_lock);
-            _order.push_back({raw, bytes});
-            _bySize[bytes].push_back(std::prev(_order.end()));
-            _cachedBytes += bytes;
-            while (_cachedBytes > budget() && !_order.empty()) {
-                const auto oldest = _order.front();
-                auto& same = _bySize[oldest.bytes];
-                same.erase(std::find(same.begin(), same.end(), _order.begin()));
-                _order.pop_front();
-                _cachedBytes -= oldest.bytes;
-                release(oldest.raw, oldest.bytes);
+            std::vector<Entry> evicted;
+            {
+                std::lock_guard lock(_lock);
+                _order.push_back({raw, bytes});
+                _bySize[bytes].push_back(std::prev(_order.end()));
+                _cachedBytes += bytes;
+                while (_cachedBytes > budget() && !_order.empty()) {
+                    const auto oldest = _order.front();
+                    auto& same = _bySize[oldest.bytes];
+                    same.erase(std::find(same.begin(), same.end(), _order.begin()));
+                    _order.pop_front();
+                    _cachedBytes -= oldest.bytes;
+                    evicted.push_back(oldest);
+                }
             }
+            for (const auto& entry : evicted) release(entry.raw, entry.bytes);
         }
 
     private:
