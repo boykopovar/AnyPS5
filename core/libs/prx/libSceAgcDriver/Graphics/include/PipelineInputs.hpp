@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <map>
 #include <span>
 #include <string>
@@ -68,6 +69,8 @@ struct PipelineInputCompute {
 struct PipelineInputsContents {
     bool present = false;
     bool headerValid = false;
+    bool repairableHeader = false;
+    bool recordErrors = false;
     std::uint32_t format = 0;
     std::vector<PipelineInputRequest> requests;
     std::vector<PipelineInputCompute> compute;
@@ -79,11 +82,19 @@ struct PipelineInputsContents {
 
 [[nodiscard]] PipelineInputId PipelineRequestInputId(const PipelineInputRequest& request);
 [[nodiscard]] PipelineInputId ComputePipelineInputId(const PipelineInputId& request);
+void SetPipelineInputsReadLimitForTest(std::size_t bytes);
 [[nodiscard]] std::vector<std::byte> EncodePipelineInputsHeader();
 [[nodiscard]] std::vector<std::byte> EncodePipelineInputRecord(PipelineInputKind kind, std::uint32_t version, std::span<const std::pair<std::uint32_t, std::vector<std::byte>>> fields);
 [[nodiscard]] std::vector<std::byte> EncodePipelineInputRequest(const PipelineInputRequest& request);
 [[nodiscard]] std::vector<std::byte> EncodePipelineInputCompute(const PipelineInputCompute& compute);
-[[nodiscard]] PipelineInputsContents ReadPipelineInputs(const std::filesystem::path& path);
+[[nodiscard]] PipelineInputsContents ReadPipelineInputs(const std::filesystem::path& path,
+    const std::function<void(const PipelineInputRequest&)>& visitRequest = {});
+
+[[nodiscard]] bool PipelineInputsEnabled();
+[[nodiscard]] std::filesystem::path PipelineInputsPath();
+bool RecordComputePipelineInput(const ShaderRecompiler::RecompileRequest& translated, ShaderRecompiler::MemoryRegionView memory,
+                                const ShaderRecompiler::RecompileResult& result, const ShaderRecompiler::ResourceCapture* capture);
+void FlushPipelineInputs();
 
 }
 

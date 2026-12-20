@@ -19,12 +19,19 @@ static constexpr int SCE_KERNEL_ERROR_EFAULT = 0x8002000E;
 static constexpr int SCE_KERNEL_ERROR_EBUSY = 0x80020010;
 static constexpr int SCE_KERNEL_ERROR_ETIMEDOUT = 0x8002003C;
 static constexpr int SCE_KERNEL_ERROR_EINVAL = 0x80020016;
+static constexpr int SCE_KERNEL_ERROR_EAGAIN = 0x80020023;
 static constexpr int FIRST_STORED_RWLOCK_TYPE = 1;
 static constexpr int LAST_STORED_RWLOCK_TYPE = 2;
 static constexpr int POSIX_EFAULT = 14;
 static constexpr int POSIX_EINVAL = 22;
 static constexpr int POSIX_EAGAIN = 35;
 static constexpr std::size_t MAX_OBJECT_NAME_BYTES = 32;
+
+static constexpr std::uint32_t RwlockWriteBit = 0x80000000u;
+static constexpr std::uint32_t RwlockWaiterBit = 0x40000000u;
+static constexpr std::uint32_t RwlockReaderMask = 0x3fffffffu;
+static constexpr std::uint32_t WaitingWriterMask = 0x0000ffffu;
+static constexpr std::uint32_t WaitingReaderMask = 0x0000ffffu;
 
 static PthreadRwlockPrivate* const DestroyedRwlock = reinterpret_cast<PthreadRwlockPrivate*>(std::uintptr_t{1});
 
@@ -48,23 +55,90 @@ static bool OwnsWrite(const PthreadRwlockPrivate* lock) {
 
 static thread_local int readLocksHeld = 0;
 
-static bool ReaderMayEnter(const PthreadRwlockPrivate* lock) {
-    return lock->_writer.load(std::memory_order_acquire) == std::thread::id{} && (lock->_waitingWriters == 0 || readLocksHeld != 0);
+static std::uint32_t WaitingWriters(const PthreadRwlockPrivate* lock) {
+    return static_cast<std::uint32_t>(lock->_waitingWriters) & WaitingWriterMask;
 }
 
-static bool WriterMayEnter(const PthreadRwlockPrivate* lock) {
-    return lock->_writer.load(std::memory_order_acquire) == std::thread::id{} && lock->_readers.load(std::memory_order_acquire) == 0;
+static std::uint32_t WaitingReaders(const PthreadRwlockPrivate* lock) {
+    return static_cast<std::uint32_t>(lock->_waitingWriters) >> 16u;
 }
 
-static int EnterRead(PthreadRwlockPrivate* lock) {
-    lock->_readers.fetch_add(1, std::memory_order_release);
-    ++readLocksHeld;
-    return SCE_OK;
+static bool AtReaderLimit(const PthreadRwlockPrivate* lock) {
+    const auto state = static_cast<std::uint32_t>(lock->_readers.load(std::memory_order_acquire));
+    return (state & RwlockWriteBit) == 0 && (state & RwlockReaderMask) == RwlockReaderMask;
 }
 
-static int EnterWrite(PthreadRwlockPrivate* lock) {
+static bool AdjustWaitingWriters(PthreadRwlockPrivate* lock, int delta) {
+    const auto waiters = static_cast<std::uint32_t>(lock->_waitingWriters);
+    const auto writers = waiters & WaitingWriterMask;
+    if (delta > 0 && writers == WaitingWriterMask) return false;
+    const auto next = (writers + static_cast<std::uint32_t>(delta)) & WaitingWriterMask;
+    lock->_waitingWriters = static_cast<int>((waiters & ~WaitingWriterMask) | next);
+    return true;
+}
+
+static bool AdjustWaitingReaders(PthreadRwlockPrivate* lock, int delta) {
+    const auto waiters = static_cast<std::uint32_t>(lock->_waitingWriters);
+    const auto readers = (waiters >> 16u) & WaitingReaderMask;
+    if (delta > 0 && readers == WaitingReaderMask) return false;
+    const auto next = (readers + static_cast<std::uint32_t>(delta)) & WaitingReaderMask;
+    lock->_waitingWriters = static_cast<int>((waiters & WaitingWriterMask) | (next << 16u));
+    return true;
+}
+
+static void SetWaiterBit(PthreadRwlockPrivate* lock) {
+    lock->_readers.fetch_or(static_cast<int>(RwlockWaiterBit), std::memory_order_acq_rel);
+}
+
+static void ClearWaiterBitIfEmpty(PthreadRwlockPrivate* lock) {
+    if (lock->_waitingWriters == 0) lock->_readers.fetch_and(static_cast<int>(~RwlockWaiterBit), std::memory_order_acq_rel);
+}
+
+static bool TryAcquireReadFast(PthreadRwlockPrivate* lock, bool allowUnderWaiter) {
+    auto state = static_cast<std::uint32_t>(lock->_readers.load(std::memory_order_acquire));
+    const std::uint32_t blockMask = allowUnderWaiter ? RwlockWriteBit : (RwlockWriteBit | RwlockWaiterBit);
+    while ((state & blockMask) == 0 && (state & RwlockReaderMask) < RwlockReaderMask) {
+        int expected = static_cast<int>(state);
+        if (lock->_readers.compare_exchange_weak(expected, static_cast<int>(state + 1u), std::memory_order_acquire, std::memory_order_acquire)) {
+            ++readLocksHeld;
+            return true;
+        }
+        state = static_cast<std::uint32_t>(expected);
+    }
+    return false;
+}
+
+static bool TryAcquireWriteFast(PthreadRwlockPrivate* lock) {
+    int expected = 0;
+    if (!lock->_readers.compare_exchange_strong(expected, static_cast<int>(RwlockWriteBit), std::memory_order_acquire, std::memory_order_relaxed)) return false;
     lock->_writer.store(std::this_thread::get_id(), std::memory_order_release);
-    return SCE_OK;
+    return true;
+}
+
+static bool TryAcquireReadLocked(PthreadRwlockPrivate* lock) {
+    auto state = static_cast<std::uint32_t>(lock->_readers.load(std::memory_order_acquire));
+    while ((state & RwlockWriteBit) == 0 && (WaitingWriters(lock) == 0 || readLocksHeld != 0) && (state & RwlockReaderMask) < RwlockReaderMask) {
+        int expected = static_cast<int>(state);
+        if (lock->_readers.compare_exchange_weak(expected, static_cast<int>(state + 1u), std::memory_order_acquire, std::memory_order_acquire)) {
+            ++readLocksHeld;
+            return true;
+        }
+        state = static_cast<std::uint32_t>(expected);
+    }
+    return false;
+}
+
+static bool TryAcquireWriteLocked(PthreadRwlockPrivate* lock) {
+    auto state = static_cast<std::uint32_t>(lock->_readers.load(std::memory_order_acquire));
+    while ((state & (RwlockWriteBit | RwlockReaderMask)) == 0) {
+        int expected = static_cast<int>(state);
+        if (lock->_readers.compare_exchange_weak(expected, static_cast<int>(state | RwlockWriteBit), std::memory_order_acquire, std::memory_order_acquire)) {
+            lock->_writer.store(std::this_thread::get_id(), std::memory_order_release);
+            return true;
+        }
+        state = static_cast<std::uint32_t>(expected);
+    }
+    return false;
 }
 
 bool RwlockOperations::LoadAttribute(const PthreadRwlockattr* attr, PthreadRwlockattr& handle) {
@@ -87,9 +161,14 @@ int APS5_VABI scePthreadRwlockDestroy(PthreadRwlock* rwlock) {
         if (lock == nullptr) return SCE_OK;
         if (lock == DestroyedRwlock) return SCE_KERNEL_ERROR_EINVAL;
     } while (!slot.compare_exchange_weak(lock, DestroyedRwlock, std::memory_order_acq_rel, std::memory_order_acquire));
-    if (lock->_writer.load(std::memory_order_acquire) == std::thread::id{} &&
-        lock->_readers.load(std::memory_order_acquire) == 0)
-        delete lock;
+    bool idle = false;
+    {
+        std::lock_guard state(lock->_state);
+        idle = lock->_writer.load(std::memory_order_acquire) == std::thread::id{} &&
+            lock->_readers.load(std::memory_order_acquire) == 0 &&
+            lock->_waitingWriters == 0;
+    }
+    if (idle) delete lock;
     return SCE_OK;
 }
 
@@ -109,83 +188,133 @@ int APS5_VABI scePthreadRwlockInit(PthreadRwlock* rwlock, const PthreadRwlockatt
 int APS5_VABI scePthreadRwlockRdlock(PthreadRwlock* rwlock) {
     auto* lock = RequireRwlock(rwlock, __func__);
     if (!lock) return SCE_KERNEL_ERROR_EINVAL;
+    if (TryAcquireReadFast(lock, readLocksHeld != 0)) return SCE_OK;
     if (OwnsWrite(lock)) return SCE_KERNEL_ERROR_EDEADLK;
     std::unique_lock state(lock->_state);
-    lock->_changed.Wait(state, [&] { return ReaderMayEnter(lock); });
-    return EnterRead(lock);
+    if (TryAcquireReadLocked(lock)) return SCE_OK;
+    if (AtReaderLimit(lock)) return SCE_KERNEL_ERROR_EAGAIN;
+    if (!AdjustWaitingReaders(lock, 1)) return SCE_KERNEL_ERROR_EAGAIN;
+    SetWaiterBit(lock);
+    lock->_changed.Wait(state, [&] { return TryAcquireReadLocked(lock); });
+    AdjustWaitingReaders(lock, -1);
+    ClearWaiterBitIfEmpty(lock);
+    return SCE_OK;
 }
 
 int APS5_VABI scePthreadRwlockTryrdlock(PthreadRwlock* rwlock) {
     auto* lock = RequireRwlock(rwlock, __func__);
     if (!lock) return SCE_KERNEL_ERROR_EINVAL;
+    if (TryAcquireReadFast(lock, readLocksHeld != 0)) return SCE_OK;
     if (OwnsWrite(lock)) return SCE_KERNEL_ERROR_EBUSY;
     std::lock_guard state(lock->_state);
-    return ReaderMayEnter(lock) ? EnterRead(lock) : SCE_KERNEL_ERROR_EBUSY;
+    if (TryAcquireReadLocked(lock)) return SCE_OK;
+    return AtReaderLimit(lock) ? SCE_KERNEL_ERROR_EAGAIN : SCE_KERNEL_ERROR_EBUSY;
 }
 
 int APS5_VABI scePthreadRwlockTimedrdlock(PthreadRwlock* rwlock, KernelUseconds usec) {
     auto* lock = RequireRwlock(rwlock, __func__);
     if (!lock) return SCE_KERNEL_ERROR_EINVAL;
+    if (TryAcquireReadFast(lock, readLocksHeld != 0)) return SCE_OK;
     const std::uint64_t deadline = TimedWait::DeadlineNanos(usec);
     if (OwnsWrite(lock)) {
         TimedWait::SleepUntil(deadline);
         return SCE_KERNEL_ERROR_ETIMEDOUT;
     }
     std::unique_lock state(lock->_state);
-    if (!lock->_changed.WaitUntil(state, deadline, [&] { return ReaderMayEnter(lock); })) return SCE_KERNEL_ERROR_ETIMEDOUT;
-    return EnterRead(lock);
+    if (TryAcquireReadLocked(lock)) return SCE_OK;
+    if (AtReaderLimit(lock)) return SCE_KERNEL_ERROR_EAGAIN;
+    if (!AdjustWaitingReaders(lock, 1)) return SCE_KERNEL_ERROR_EAGAIN;
+    SetWaiterBit(lock);
+    const bool acquired = lock->_changed.WaitUntil(state, deadline, [&] { return TryAcquireReadLocked(lock); });
+    AdjustWaitingReaders(lock, -1);
+    ClearWaiterBitIfEmpty(lock);
+    return acquired ? SCE_OK : SCE_KERNEL_ERROR_ETIMEDOUT;
 }
 
 int APS5_VABI scePthreadRwlockWrlock(PthreadRwlock* rwlock) {
     auto* lock = RequireRwlock(rwlock, __func__);
     if (!lock) return SCE_KERNEL_ERROR_EINVAL;
+    if (TryAcquireWriteFast(lock)) return SCE_OK;
     if (OwnsWrite(lock)) return SCE_KERNEL_ERROR_EDEADLK;
     std::unique_lock state(lock->_state);
-    ++lock->_waitingWriters;
-    lock->_changed.Wait(state, [&] { return WriterMayEnter(lock); });
-    --lock->_waitingWriters;
-    return EnterWrite(lock);
+    if (TryAcquireWriteLocked(lock)) return SCE_OK;
+    if (!AdjustWaitingWriters(lock, 1)) return SCE_KERNEL_ERROR_EAGAIN;
+    SetWaiterBit(lock);
+    lock->_changed.Wait(state, [&] { return TryAcquireWriteLocked(lock); });
+    AdjustWaitingWriters(lock, -1);
+    ClearWaiterBitIfEmpty(lock);
+    return SCE_OK;
 }
 
 int APS5_VABI scePthreadRwlockTrywrlock(PthreadRwlock* rwlock) {
     auto* lock = RequireRwlock(rwlock, __func__);
     if (!lock) return SCE_KERNEL_ERROR_EINVAL;
+    if (TryAcquireWriteFast(lock)) return SCE_OK;
     if (OwnsWrite(lock)) return SCE_KERNEL_ERROR_EBUSY;
     std::lock_guard state(lock->_state);
-    return WriterMayEnter(lock) ? EnterWrite(lock) : SCE_KERNEL_ERROR_EBUSY;
+    return TryAcquireWriteLocked(lock) ? SCE_OK : SCE_KERNEL_ERROR_EBUSY;
 }
 
 int APS5_VABI scePthreadRwlockTimedwrlock(PthreadRwlock* rwlock, KernelUseconds usec) {
     auto* lock = RequireRwlock(rwlock, __func__);
     if (!lock) return SCE_KERNEL_ERROR_EINVAL;
+    if (TryAcquireWriteFast(lock)) return SCE_OK;
     const std::uint64_t deadline = TimedWait::DeadlineNanos(usec);
     if (OwnsWrite(lock)) {
         TimedWait::SleepUntil(deadline);
         return SCE_KERNEL_ERROR_ETIMEDOUT;
     }
     std::unique_lock state(lock->_state);
-    ++lock->_waitingWriters;
-    const bool acquired = lock->_changed.WaitUntil(state, deadline, [&] { return WriterMayEnter(lock); });
-    --lock->_waitingWriters;
-    if (acquired) return EnterWrite(lock);
-    lock->_changed.NotifyAll();
+    if (TryAcquireWriteLocked(lock)) return SCE_OK;
+    if (!AdjustWaitingWriters(lock, 1)) return SCE_KERNEL_ERROR_EAGAIN;
+    SetWaiterBit(lock);
+    const bool acquired = lock->_changed.WaitUntil(state, deadline, [&] { return TryAcquireWriteLocked(lock); });
+    AdjustWaitingWriters(lock, -1);
+    ClearWaiterBitIfEmpty(lock);
+    if (acquired) return SCE_OK;
+    if (WaitingWriters(lock) == 0 && WaitingReaders(lock) != 0) lock->_changed.NotifyAll();
     return SCE_KERNEL_ERROR_ETIMEDOUT;
 }
 
 int APS5_VABI scePthreadRwlockUnlock(PthreadRwlock* rwlock) {
     auto* lock = RequireRwlock(rwlock, __func__);
     if (!lock) return SCE_KERNEL_ERROR_EINVAL;
-    std::unique_lock state(lock->_state);
-    if (OwnsWrite(lock)) {
+    auto state = static_cast<std::uint32_t>(lock->_readers.load(std::memory_order_acquire));
+    if ((state & RwlockWriteBit) != 0) {
+        if (!OwnsWrite(lock)) return SCE_KERNEL_ERROR_EPERM;
         lock->_writer.store(std::thread::id{}, std::memory_order_release);
-    } else {
-        if (lock->_writer.load(std::memory_order_acquire) != std::thread::id{}) return SCE_KERNEL_ERROR_EPERM;
-        if (lock->_readers.load(std::memory_order_acquire) == 0) return SCE_KERNEL_ERROR_EPERM;
-        if (readLocksHeld != 0) --readLocksHeld;
-        if (lock->_readers.fetch_sub(1, std::memory_order_acq_rel) != 1) return SCE_OK;
+        if (state == RwlockWriteBit) {
+            int expected = static_cast<int>(RwlockWriteBit);
+            if (lock->_readers.compare_exchange_strong(expected, 0, std::memory_order_release, std::memory_order_acquire)) return SCE_OK;
+        }
+        std::unique_lock lockState(lock->_state);
+        lock->_readers.fetch_and(static_cast<int>(~RwlockWriteBit), std::memory_order_release);
+        lock->_changed.NotifyAll();
+        return SCE_OK;
     }
-    lock->_changed.NotifyAll();
-    return SCE_OK;
+    while ((state & RwlockWriteBit) == 0 && (state & RwlockReaderMask) != 0) {
+        if ((state & RwlockWaiterBit) != 0 && ((state & RwlockReaderMask) == 1u || (state & RwlockReaderMask) == RwlockReaderMask)) break;
+        int expected = static_cast<int>(state);
+        if (lock->_readers.compare_exchange_weak(expected, static_cast<int>(state - 1u), std::memory_order_acq_rel, std::memory_order_acquire)) {
+            if (readLocksHeld != 0) --readLocksHeld;
+            return SCE_OK;
+        }
+        state = static_cast<std::uint32_t>(expected);
+    }
+    if ((state & RwlockWriteBit) != 0 || (state & RwlockReaderMask) == 0) return SCE_KERNEL_ERROR_EPERM;
+    std::unique_lock lockState(lock->_state);
+    state = static_cast<std::uint32_t>(lock->_readers.load(std::memory_order_acquire));
+    for (;;) {
+        if ((state & RwlockWriteBit) != 0 || (state & RwlockReaderMask) == 0) return SCE_KERNEL_ERROR_EPERM;
+        int expected = static_cast<int>(state);
+        if (lock->_readers.compare_exchange_weak(expected, static_cast<int>(state - 1u), std::memory_order_acq_rel, std::memory_order_acquire)) {
+            if (readLocksHeld != 0) --readLocksHeld;
+            const auto prevReaders = state & RwlockReaderMask;
+            if (prevReaders == 1u || prevReaders == RwlockReaderMask) lock->_changed.NotifyAll();
+            return SCE_OK;
+        }
+        state = static_cast<std::uint32_t>(expected);
+    }
 }
 
 int APS5_VABI scePthreadRwlockattrDestroy(PthreadRwlockattr* attr) {

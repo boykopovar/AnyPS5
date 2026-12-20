@@ -176,6 +176,23 @@ class RunReportSummaryTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, f"run\\.{flag}"):
                     render(report)
 
+    def test_rejects_another_report_format_or_version(self):
+        for change in ({"format": "other"}, {"version": 2}, {"version": True}):
+            with self.subTest(change=change):
+                report = self.report("stop-none.json")
+                report.update(change)
+                with self.assertRaisesRegex(ValueError, "expected an AnyPS5 run report, version 1"):
+                    render(report)
+
+    def test_rejects_a_diagnostic_list_holding_a_non_object(self):
+        for section, key in (("missing", "functions"), ("shaders", "unsupported")):
+            for value in ("text", [1], {"function": 1}):
+                with self.subTest(section=section, key=key, value=value):
+                    report = self.report("stop-none.json")
+                    report[section][key] = value
+                    with self.assertRaisesRegex(ValueError, f"report field '{section}\\.{key}' must be an array of objects"):
+                        render(report)
+
     def test_cli_rejects_non_boolean_run_lifecycle_flags(self):
         with tempfile.TemporaryDirectory() as directory:
             for flag in ("recovered", "incomplete"):

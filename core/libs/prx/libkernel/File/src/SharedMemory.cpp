@@ -954,7 +954,9 @@ std::int64_t WriteSharedMemory_nid_no_patch(int descriptor, const void* buffer, 
     if (position >= status.st_size) return 0;
     const auto count = std::min<std::uint64_t>(size, static_cast<std::uint64_t>(status.st_size - position));
 #ifdef _WIN32
-    const auto result = ::_write(fd, buffer, static_cast<unsigned int>(std::min<std::uint64_t>(count, std::numeric_limits<unsigned int>::max())));
+    const auto result = File::TransferDescriptor(reinterpret_cast<HANDLE>(::_get_osfhandle(fd)), [&] {
+        return ::_write(fd, buffer, static_cast<unsigned int>(std::min<std::uint64_t>(count, std::numeric_limits<unsigned int>::max())));
+    });
 #else
     const auto result = ::write(fd, buffer, static_cast<std::size_t>(count));
 #endif
@@ -987,10 +989,13 @@ std::int64_t PwriteSharedMemory_nid_no_patch(int descriptor, const void* buffer,
     overlapped.Offset = static_cast<DWORD>(offset);
     overlapped.OffsetHigh = static_cast<DWORD>(static_cast<std::uint64_t>(offset) >> 32u);
     DWORD written = 0;
-    const BOOL succeeded = ::WriteFile(handle, buffer, static_cast<DWORD>(std::min<std::uint64_t>(count, std::numeric_limits<DWORD>::max())), &written, &overlapped);
-    const DWORD writeError = succeeded ? ERROR_SUCCESS : ::GetLastError();
+    DWORD writeError = ERROR_SUCCESS;
+    GuestArena::RetryWhileReplaced([&] {
+        writeError = ::WriteFile(handle, buffer, static_cast<DWORD>(std::min<std::uint64_t>(count, std::numeric_limits<DWORD>::max())), &written, &overlapped) ? ERROR_SUCCESS : ::GetLastError();
+        return GuestArena::HostRefusedBuffer(writeError);
+    });
     if (!::SetFilePointerEx(handle, previous, nullptr, FILE_BEGIN)) throw std::runtime_error("pwrite: restoring the host file position failed");
-    if (!succeeded) { errno = writeError == ERROR_ACCESS_DENIED ? EBADF : EIO; return -1; }
+    if (writeError != ERROR_SUCCESS) { errno = writeError == ERROR_ACCESS_DENIED ? EBADF : EIO; return -1; }
     const auto result = written;
 #else
     const auto result = ::pwrite(fd, buffer, static_cast<std::size_t>(count), static_cast<off_t>(offset));
