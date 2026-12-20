@@ -351,6 +351,14 @@ class OutcomeTests(BundleFixture, unittest.TestCase):
                           "ordinary": "failed", "mixed": "unknown", "unrecognized": "unknown",
                           "partial exception": "unknown", "extra text": "unknown"})
 
+    def test_ctest_posix_signal_terminations_are_errors(self):
+        emitted = ("Bus error", "Subprocess killed", "Subprocess terminated", "SIGHUP", "SIGPIPE", "Signal 34")
+        unknown = ("SIGUNKNOWN", "Signal 0", "Signal 34 extra")
+        cases = [failure(message, message=message) for message in (*emitted, *unknown)]
+        parsed = subject.parse_bundle_junit(junit(cases))
+        self.assertEqual({name: case["state"] for name, case in parsed["cases"].items()},
+                         {**dict.fromkeys(emitted, "error"), **dict.fromkeys(unknown, "unknown")})
+
     def test_duplicate_and_missing_case_names_are_invalid(self):
         for raw in (junit([{"name": "same"}, {"name": "same"}]),
                     b'<testsuite><testcase status="run"/></testsuite>',
@@ -706,6 +714,22 @@ class CliTests(BundleFixture, unittest.TestCase):
         code, out, err = self.cli(baseline, candidate)
         self.assertEqual(code, 2)
         self.assertTrue(err)
+
+    def test_comparison_errors_name_the_failing_bundle(self):
+        for side in ("baseline", "candidate"):
+            for kind in ("json", "schema"):
+                with self.subTest(side=side, kind=kind):
+                    baseline, candidate = self.paired_bundles()
+                    broken = baseline if side == "baseline" else candidate
+                    if kind == "json":
+                        (broken / "manifest.json").write_text("{not json", encoding="utf-8")
+                    else:
+                        self.change(broken, lambda value: value.update(phase="prepared"))
+                    code, out, err = self.cli(baseline, candidate)
+                    self.assertEqual(code, 2)
+                    self.assertEqual(out, "")
+                    self.assertIn(str(broken), err)
+                    self.assertNotIn("Traceback", err)
 
     def test_expected_heads_are_an_optional_pair(self):
         baseline, candidate = self.paired_bundles()

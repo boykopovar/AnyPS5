@@ -353,6 +353,53 @@ void TestAlpnAndModuleIdBounds(int context) {
     Require(sceSslDeleteConnection(connection) == 0);
 }
 
+void TestCreateConnectionHostBounds(int context) {
+    GuardSpan hostSpan;
+
+    errno = 71;
+    Require(sceSslCreateConnection(context, 0, reinterpret_cast<const char*>(hostSpan.Guard())) == kErrorInvalidValue);
+    Require(errno == 71);
+
+    errno = 71;
+    Require(sceSslCreateSslConnection(context, 0, reinterpret_cast<const char*>(hostSpan.Guard())) == kErrorInvalidValue);
+    Require(errno == 71);
+
+    errno = 71;
+    Require(sceSslCreateConnection(context, 0, reinterpret_cast<const char*>(0x10)) == kErrorInvalidValue);
+    Require(errno == 71);
+
+    errno = 71;
+    Require(sceSslCreateConnection(context + 1000, 0, reinterpret_cast<const char*>(0x10)) == kErrorInvalidId);
+    Require(errno == 71);
+
+    auto* unterminated = hostSpan.Guard() - 4;
+    std::memset(unterminated, 'a', 4);
+    errno = 71;
+    Require(sceSslCreateConnection(context, 0, reinterpret_cast<const char*>(unterminated)) == kErrorInvalidValue);
+    Require(errno == 71);
+
+    constexpr char kHost[] = "example.com";
+    auto* exactHost = hostSpan.Guard() - sizeof(kHost);
+    std::memcpy(exactHost, kHost, sizeof(kHost));
+    errno = 71;
+    const int connection = sceSslCreateConnection(context, 0, reinterpret_cast<const char*>(exactHost));
+    Require(connection > 0);
+    Require(errno == 71);
+    Require(sceSslDeleteConnection(connection) == 0);
+
+    errno = 71;
+    const int single = sceSslCreateSslConnection(context, 0, reinterpret_cast<const char*>(exactHost));
+    Require(single > 0);
+    Require(errno == 71);
+    Require(sceSslDeleteSslConnection(single) == 0);
+
+    errno = 71;
+    const int empty = sceSslCreateConnection(context, 0, "");
+    Require(empty > 0);
+    Require(errno == 71);
+    Require(sceSslDeleteConnection(empty) == 0);
+}
+
 }
 
 int main() {
@@ -364,6 +411,7 @@ int main() {
     TestCaListAndCertsBounds(context);
     TestLoadCertBounds(context);
     TestAlpnAndModuleIdBounds(context);
+    TestCreateConnectionHostBounds(context);
 
     Require(sceSslTerm_nid_postfix(context) == 0);
     return 0;

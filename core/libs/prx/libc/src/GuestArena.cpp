@@ -38,7 +38,6 @@
 namespace GuestArena {
 namespace {
 
-std::atomic<void (*)(std::uintptr_t, std::size_t)> hostWriteHook{nullptr};
 std::atomic<void (*)()> openWriteHook{nullptr};
 
 constexpr std::size_t WriteLogRecords = 4096;
@@ -1147,6 +1146,12 @@ private:
 
 void GuestArenaCommit_nid_postfix(void* pointer, std::size_t bytes, std::uint32_t protection, std::size_t granule) {
     if (!Arena::Get().Contains(pointer, bytes)) throw OutsideArena("commit", pointer, bytes);
+    if (bytes != 0 && Arena::Get().OverlapsHostRegion(reinterpret_cast<std::uintptr_t>(pointer), bytes)) {
+        char message[160];
+        std::snprintf(message, sizeof(message), "guest arena commit 0x%llx+0x%zx overlaps a host region",
+            static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(pointer)), bytes);
+        throw std::runtime_error(message);
+    }
     const TrapFence fence(pointer, bytes);
     const auto generation = commitGeneration.fetch_add(1, std::memory_order_acq_rel) + 1;
     const auto created = WindowsMappings::Get().Commit(pointer, bytes, protection, granule, Arena::Get().WriteWatched());
@@ -1370,7 +1375,7 @@ bool GuestArenaWriteWatched_nid_postfix() {
 }
 
 void GuestArenaSetHostWriteHook_nid_no_patch(void (*hook)(std::uintptr_t, std::size_t)) {
-    hostWriteHook.store(hook, std::memory_order_release);
+    Hooks::hostWriteHook.store(hook, std::memory_order_release);
 }
 
 void GuestArenaSetAccessObserver_nid_postfix(void (*callback)(std::uintptr_t address, std::size_t bytes)) {
@@ -1521,7 +1526,7 @@ std::uint64_t GuestArenaAliasSerial_nid_no_patch() {
 }
 
 bool GuestArenaBeginHostWrite_nid_postfix(void* pointer, std::size_t bytes) {
-    if (const auto hook = hostWriteHook.load(std::memory_order_acquire); hook != nullptr && bytes != 0) hook(reinterpret_cast<std::uintptr_t>(pointer), bytes);
+    Hooks::PrepareHostWrite(pointer, bytes);
 #ifdef __APPLE__
     const auto first = reinterpret_cast<std::uintptr_t>(pointer);
     if (bytes != 0 && bytes <= UINTPTR_MAX - first) {
@@ -1545,7 +1550,7 @@ bool GuestArenaBeginHostWrite_nid_postfix(void* pointer, std::size_t bytes) {
 
 bool GuestArenaTryBeginHostWrite_nid_no_patch(void* pointer, std::size_t bytes) {
 #if defined(__APPLE__)
-    if (const auto hook = hostWriteHook.load(std::memory_order_acquire); hook != nullptr && bytes != 0) hook(reinterpret_cast<std::uintptr_t>(pointer), bytes);
+    Hooks::PrepareHostWrite(pointer, bytes);
     return GuestWriteWatch::GuestWriteWatchTryBeginHostWrite_nid_postfix(pointer, bytes);
 #else
     return GuestArenaBeginHostWrite_nid_postfix(pointer, bytes);
@@ -1570,6 +1575,14 @@ bool GuestArenaBeginHostImport_nid_no_patch(void* pointer, std::size_t bytes) {
 void GuestArenaEndHostImport_nid_no_patch(void* pointer, std::size_t bytes) {
     WindowsMappings::Get().EndHostWrite(reinterpret_cast<std::uintptr_t>(pointer), bytes, false);
     GuestWriteWatch::GuestWriteWatchEndHostWrite_nid_postfix(pointer, bytes);
+}
+
+std::uint64_t GuestArenaReplacements_nid_no_patch() {
+    return WindowsMappings::Get().Replacements();
+}
+
+bool GuestArenaReplacedSince_nid_no_patch(std::uint64_t replacements) {
+    return WindowsMappings::Get().ReplacedSince(replacements);
 }
 #endif
 

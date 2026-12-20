@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <stdexcept>
 #include <string>
 
 namespace {
@@ -384,6 +385,20 @@ int main() {
     Require(errno == 71);
     {
         unsigned char subInfo[0x128] = {};
+        const auto subInfoFaults = [&](const void* value) {
+            try {
+                sceImeDialogInitInternalWithSubInfo(&param, nullptr, value);
+            } catch (const std::runtime_error& error) {
+                const char* message = error.what();
+                constexpr const char* name = "sceImeDialogInitInternalWithSubInfo";
+                return std::strncmp(message, name, std::strlen(name)) == 0 && std::strstr(message, "faults on") != nullptr;
+            }
+            return false;
+        };
+        Require(subInfoFaults(nullptr));
+        Require(sceImeDialogGetStatus() == StatusNone);
+        Require(subInfoFaults(reinterpret_cast<const void*>(0x10)));
+        Require(sceImeDialogGetStatus() == StatusNone);
         Require(sceImeDialogInitInternalWithSubInfo(nullptr, nullptr, subInfo) == ErrorInvalidAddress);
         Require(sceImeDialogInitInternalWithSubInfo(nullptr, nullptr, nullptr) == ErrorInvalidAddress);
         Require(sceImeDialogInitInternalWithSubInfo(&param, nullptr, subInfo) == 0);

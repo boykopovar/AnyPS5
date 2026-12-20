@@ -2,6 +2,7 @@ import argparse
 import bisect
 import codecs
 import collections
+import decimal
 import gzip
 import heapq
 import html
@@ -281,6 +282,20 @@ class Trace:
             bounds.append(self.window_end)
         return bounds
 
+    def summary_end(self, summary):
+        if not summary:
+            return None
+        window = summary["window"]
+        if not isinstance(window, dict):
+            raise ValueError("window must be an object")
+        ms = interval_number(window["ms"], "window.ms")
+        if self.window_end is not None and round(self.window_end / 1000, 3) == ms:
+            return self.window_end
+        end = ms * 1000.0
+        if not math.isfinite(end):
+            raise ValueError("window.ms is too large to convert to microseconds")
+        return end
+
     def frames(self, end):
         starts = [ts for ts, _ in self.presents]
         if end is None:
@@ -483,14 +498,8 @@ def slowest_frames(trace, frames, worst):
 
 
 def digest(trace, summary=None, stacks=None, worst=5, top=10):
-    window_end = None
+    window_end = trace.summary_end(summary)
     if summary:
-        window = summary["window"]
-        if not isinstance(window, dict):
-            raise ValueError("window must be an object")
-        window_end = interval_number(window["ms"], "window.ms") * 1000.0
-        if not math.isfinite(window_end):
-            raise ValueError("window.ms is too large to convert to microseconds")
         validate_device_allocations(summary)
         submits_per_present(summary)
         gpu_write_waits_per_present(summary)
@@ -907,12 +916,16 @@ def positive_budget(value):
     return budget
 
 
+def frame_duration_ms(start, end):
+    return float((decimal.Decimal(str(end)) - decimal.Decimal(str(start))) / 1000)
+
+
 def hitch_runs(frames, budget, top):
     runs = []
     slow = 0
     current = None
     for _, begin, end, present in frames:
-        duration = (end - begin) / 1000
+        duration = frame_duration_ms(begin, end)
         if duration <= budget:
             current = None
             continue
@@ -978,7 +991,7 @@ def wait_context(trace, waits, top):
 def concurrency_times(trace, frames, budget, top):
     begin, end = frames[0][1], frames[-1][2]
     streams = [exclusive_segments(tid, slices, begin, end) for tid, slices in trace.slices.items()]
-    boundaries = ((start, None, None, (stop - start) / 1000 > budget) for _, start, stop, _ in frames)
+    boundaries = ((start, None, None, frame_duration_ms(start, stop) > budget) for _, start, stop, _ in frames)
     streams.append(boundaries)
     streams.append(iter([(end, None, None, False)]))
     clocks = [0.0, 0.0]
@@ -1181,7 +1194,7 @@ def main(arguments=None):
         if options.thread:
             result["thread_filter"] = sorted(set(options.thread))
         if options.budget_ms is not None:
-            end = interval_number(summary["window"]["ms"], "window.ms") * 1000 if summary else None
+            end = trace.summary_end(summary)
             result["diagnostics"] = frame_diagnostics(trace, end, options.budget_ms, options.top)
         output = json.dumps(result, indent=1) + "\n" if options.json else markdown(result)
         if not options.json and "diagnostics" in result:
