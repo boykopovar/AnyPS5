@@ -321,39 +321,49 @@ bool GuestHeapWritable(void* heap, std::size_t size) {
     return writable;
 }
 
-void* APS5_VABI HeapAllocate(std::size_t size, void* context) {
+NpHeap LoadGuestHeap(const NpHeap* heap, const char* function) {
     NpHeap local{};
-    if (!CopyGuestHeap(local, static_cast<const NpHeap*>(context))) return nullptr;
+    if (!CopyGuestHeap(local, heap)) GuestFault_nid_no_patch(function);
+    return local;
+}
+
+NpMemoryHeap LoadGuestMemoryHeap(const NpMemoryHeap* heap, const char* function) {
+    NpMemoryHeap local{};
+    if (!CopyGuestMemoryHeap(local, heap)) GuestFault_nid_no_patch(function);
+    return local;
+}
+
+void RequireGuestHeapWritable(void* heap, std::size_t size, const char* function) {
+    if (!GuestHeapWritable(heap, size)) GuestFault_nid_no_patch(function);
+}
+
+void* APS5_VABI HeapAllocate(std::size_t size, void* context) {
+    const NpHeap local = LoadGuestHeap(static_cast<const NpHeap*>(context), __func__);
     return local.mspace != nullptr ? sceLibcMspaceMalloc_nid_postfix(local.mspace, size) : nullptr;
 }
 
 void* APS5_VABI HeapReallocate(void* pointer, std::size_t size, void* context) {
-    NpHeap local{};
-    if (!CopyGuestHeap(local, static_cast<const NpHeap*>(context))) return nullptr;
+    const NpHeap local = LoadGuestHeap(static_cast<const NpHeap*>(context), __func__);
     return local.mspace != nullptr ? sceLibcMspaceRealloc_nid_postfix(local.mspace, pointer, size) : nullptr;
 }
 
 void APS5_VABI HeapRelease(void* pointer, void* context) {
-    NpHeap local{};
-    if (!CopyGuestHeap(local, static_cast<const NpHeap*>(context))) return;
+    const NpHeap local = LoadGuestHeap(static_cast<const NpHeap*>(context), __func__);
     if (local.mspace != nullptr && pointer != nullptr) sceLibcMspaceFree_nid_postfix(local.mspace, pointer);
 }
 
 void* APS5_VABI MemoryHeapAllocate(std::size_t size, void* context) {
-    NpMemoryHeap local{};
-    if (!CopyGuestMemoryHeap(local, static_cast<const NpMemoryHeap*>(context))) return nullptr;
+    const NpMemoryHeap local = LoadGuestMemoryHeap(static_cast<const NpMemoryHeap*>(context), __func__);
     return local.heap.mspace != nullptr ? sceLibcMspaceMalloc_nid_postfix(local.heap.mspace, size) : nullptr;
 }
 
 void* APS5_VABI MemoryHeapReallocate(void* pointer, std::size_t size, void* context) {
-    NpMemoryHeap local{};
-    if (!CopyGuestMemoryHeap(local, static_cast<const NpMemoryHeap*>(context))) return nullptr;
+    const NpMemoryHeap local = LoadGuestMemoryHeap(static_cast<const NpMemoryHeap*>(context), __func__);
     return local.heap.mspace != nullptr ? sceLibcMspaceRealloc_nid_postfix(local.heap.mspace, pointer, size) : nullptr;
 }
 
 void APS5_VABI MemoryHeapRelease(void* pointer, void* context) {
-    NpMemoryHeap local{};
-    if (!CopyGuestMemoryHeap(local, static_cast<const NpMemoryHeap*>(context))) return;
+    const NpMemoryHeap local = LoadGuestMemoryHeap(static_cast<const NpMemoryHeap*>(context), __func__);
     if (local.heap.mspace != nullptr && pointer != nullptr) sceLibcMspaceFree_nid_postfix(local.heap.mspace, pointer);
 }
 
@@ -374,11 +384,14 @@ void UnmapKernelMemory(NpKernelMemory* memory) {
 }
 
 int InitHeap(NpHeap* heap, void* base, std::size_t size, const char* name) {
-    NpHeap local{};
-    if (!CopyGuestHeap(local, heap)) return NP_ERROR_HEAP_CREATE;
-    if (!GuestHeapWritable(heap, sizeof(local))) return NP_ERROR_HEAP_CREATE;
+    NpHeap local = LoadGuestHeap(heap, __func__);
+    RequireGuestHeapWritable(heap, sizeof(local), __func__);
     local.mspace = sceLibcMspaceCreate_nid_postfix(name, base, size, 0);
-    if (local.mspace == nullptr) return NP_ERROR_HEAP_CREATE;
+    if (local.mspace == nullptr) {
+        const NpHeap cleared{};
+        if (!StoreGuestHeap(heap, cleared)) GuestFault_nid_no_patch(__func__);
+        return NP_ERROR_HEAP_CREATE;
+    }
     if (!StoreGuestHeap(heap, local)) {
         sceLibcMspaceDestroy_nid_postfix(local.mspace);
         return NP_ERROR_HEAP_CREATE;
@@ -387,25 +400,26 @@ int InitHeap(NpHeap* heap, void* base, std::size_t size, const char* name) {
 }
 
 void DestroyHeap(NpHeap* heap) {
-    NpHeap local{};
-    if (!CopyGuestHeap(local, heap) || local.mspace == nullptr) return;
-    if (!GuestHeapWritable(heap, sizeof(local))) return;
+    NpHeap local = LoadGuestHeap(heap, __func__);
+    RequireGuestHeapWritable(heap, sizeof(local), __func__);
+    if (local.mspace == nullptr) return;
     void* const mspace = local.mspace;
     local.mspace = nullptr;
-    if (!StoreGuestHeap(heap, local)) return;
+    if (!StoreGuestHeap(heap, local)) GuestFault_nid_no_patch(__func__);
     sceLibcMspaceDestroy_nid_postfix(mspace);
 }
 
 int InitMemoryHeap(NpMemoryHeap* heap, std::uint64_t size, const char* name) {
     if (heap == nullptr) return NP_ERROR_NULL_OBJECT;
-    NpMemoryHeap local{};
-    if (!CopyGuestMemoryHeap(local, heap)) return NP_ERROR_HEAP_CREATE;
-    if (!GuestHeapWritable(heap, sizeof(local))) return NP_ERROR_HEAP_CREATE;
+    NpMemoryHeap local = LoadGuestMemoryHeap(heap, __func__);
+    RequireGuestHeapWritable(heap, sizeof(local), __func__);
     int result = MapKernelMemory(&local.memory, AlignKernelMemory(size), name);
     if (result < 0) return result;
     local.heap.mspace = sceLibcMspaceCreate_nid_postfix(name, local.memory.address, local.memory.size, 0);
     if (local.heap.mspace == nullptr) {
         UnmapKernelMemory(&local.memory);
+        const NpMemoryHeap cleared{};
+        if (!StoreGuestMemoryHeap(heap, cleared)) GuestFault_nid_no_patch(__func__);
         return NP_ERROR_HEAP_CREATE;
     }
     if (!StoreGuestMemoryHeap(heap, local)) {
@@ -417,14 +431,13 @@ int InitMemoryHeap(NpMemoryHeap* heap, std::uint64_t size, const char* name) {
 }
 
 void DestroyMemoryHeap(NpMemoryHeap* heap) {
-    NpMemoryHeap local{};
-    if (!CopyGuestMemoryHeap(local, heap)) return;
-    if (!GuestHeapWritable(heap, sizeof(local))) return;
+    NpMemoryHeap local = LoadGuestMemoryHeap(heap, __func__);
+    RequireGuestHeapWritable(heap, sizeof(local), __func__);
     void* const mspace = local.heap.mspace;
     NpKernelMemory memory = local.memory;
     local.heap.mspace = nullptr;
     local.memory.address = nullptr;
-    if (!StoreGuestMemoryHeap(heap, local)) return;
+    if (!StoreGuestMemoryHeap(heap, local)) GuestFault_nid_no_patch(__func__);
     if (mspace != nullptr) sceLibcMspaceDestroy_nid_postfix(mspace);
     UnmapKernelMemory(&memory);
 }
@@ -1114,20 +1127,17 @@ char* APS5_VABI _sceNpAllocatorExStrndup(NpAllocatorEx* allocator, const char* t
 }
 
 void* APS5_VABI _sceNpHeapMalloc(NpHeap* heap, std::size_t size) {
-    NpHeap local{};
-    if (!CopyIn(&local, heap, sizeof(local))) return nullptr;
+    const NpHeap local = LoadGuestHeap(heap, __func__);
     return local.mspace != nullptr ? sceLibcMspaceMalloc_nid_postfix(local.mspace, size) : nullptr;
 }
 
 void* APS5_VABI _sceNpHeapRealloc(NpHeap* heap, void* pointer, std::size_t size) {
-    NpHeap local{};
-    if (!CopyIn(&local, heap, sizeof(local))) return nullptr;
+    const NpHeap local = LoadGuestHeap(heap, __func__);
     return local.mspace != nullptr ? sceLibcMspaceRealloc_nid_postfix(local.mspace, pointer, size) : nullptr;
 }
 
 void APS5_VABI _sceNpHeapFree(NpHeap* heap, void* pointer) {
-    NpHeap local{};
-    if (!CopyIn(&local, heap, sizeof(local))) return;
+    const NpHeap local = LoadGuestHeap(heap, __func__);
     if (pointer != nullptr && local.mspace != nullptr) sceLibcMspaceFree_nid_postfix(local.mspace, pointer);
 }
 
@@ -1144,8 +1154,8 @@ void APS5_VABI _sceNpHeapFree_nid_postfix(NpHeap* heap, void* pointer) {
 }
 
 char* APS5_VABI _sceNpHeapStrdup(NpHeap* heap, const char* text) {
-    NpHeap local{};
-    if (!CopyIn(&local, heap, sizeof(local)) || local.mspace == nullptr) return nullptr;
+    const NpHeap local = LoadGuestHeap(heap, __func__);
+    if (local.mspace == nullptr) return nullptr;
     std::size_t length = 0;
     if (!GuestTextLength(text, SIZE_MAX - 1, length)) return nullptr;
     auto* copy = static_cast<char*>(sceLibcMspaceMalloc_nid_postfix(local.mspace, length + 1));
@@ -1159,8 +1169,8 @@ char* APS5_VABI _sceNpHeapStrdup(NpHeap* heap, const char* text) {
 }
 
 char* APS5_VABI _sceNpHeapStrndup(NpHeap* heap, const char* text, std::size_t maxLength) {
-    NpHeap local{};
-    if (!CopyIn(&local, heap, sizeof(local)) || local.mspace == nullptr) return nullptr;
+    const NpHeap local = LoadGuestHeap(heap, __func__);
+    if (local.mspace == nullptr) return nullptr;
     std::size_t length = 0;
     if (!GuestTextLength(text, std::min(maxLength, SIZE_MAX - 1), length)) return nullptr;
     auto* copy = static_cast<char*>(sceLibcMspaceMalloc_nid_postfix(local.mspace, length + 1));

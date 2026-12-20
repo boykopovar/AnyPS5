@@ -119,23 +119,23 @@ int main() {
     auto* unmappedMemoryHeap = reinterpret_cast<NpMemoryHeap*>(std::uintptr_t{0x10});
 
     errno = 71;
-    Require(_sceNpHeapMalloc(unmappedHeap, 8) == nullptr);
-    Require(_sceNpHeapRealloc(unmappedHeap, nullptr, 8) == nullptr);
-    _sceNpHeapFree(unmappedHeap, reinterpret_cast<void*>(std::uintptr_t{0x20}));
-    Require(_sceNpHeapStrdup(unmappedHeap, "text") == nullptr);
-    Require(_sceNpHeapStrndup(unmappedHeap, "text", 4) == nullptr);
-    Require(_sceNpHeapMalloc_nid_postfix(unmappedHeap, 8) == nullptr);
+    Require(ThrowsRuntime([&] { _sceNpHeapMalloc(unmappedHeap, 8); }));
+    Require(ThrowsRuntime([&] { _sceNpHeapRealloc(unmappedHeap, nullptr, 8); }));
+    Require(ThrowsRuntime([&] { _sceNpHeapFree(unmappedHeap, reinterpret_cast<void*>(std::uintptr_t{0x20})); }));
+    Require(ThrowsRuntime([&] { _sceNpHeapStrdup(unmappedHeap, "text"); }));
+    Require(ThrowsRuntime([&] { _sceNpHeapStrndup(unmappedHeap, "text", 4); }));
+    Require(ThrowsRuntime([&] { _sceNpHeapMalloc_nid_postfix(unmappedHeap, 8); }));
     Require(errno == 71);
 
-    Require(sceNpHeapInit(unmappedHeap, span.base, span.pageSize, "unmapped") == HeapCreateError);
-    sceNpHeapDestroy(unmappedHeap);
-    Require(sceNpMemoryHeapInit(unmappedMemoryHeap, 0x1000, "unmapped") == HeapCreateError);
-    sceNpMemoryHeapDestroy(unmappedMemoryHeap);
+    Require(ThrowsRuntime([&] { sceNpHeapInit(unmappedHeap, span.base, span.pageSize, "unmapped"); }));
+    Require(ThrowsRuntime([&] { sceNpHeapDestroy(unmappedHeap); }));
+    Require(ThrowsRuntime([&] { sceNpMemoryHeapInit(unmappedMemoryHeap, 0x1000, "unmapped"); }));
+    Require(ThrowsRuntime([&] { sceNpMemoryHeapDestroy(unmappedMemoryHeap); }));
     Require(sceNpMemoryHeapInit(nullptr, 0x1000, "null") == NullObject);
 
     auto* straddledHeap = span.Straddle<NpHeap>();
-    Require(_sceNpHeapMalloc(straddledHeap, 8) == nullptr);
-    Require(sceNpHeapInit(straddledHeap, span.base, span.pageSize, "straddle") == HeapCreateError);
+    Require(ThrowsRuntime([&] { _sceNpHeapMalloc(straddledHeap, 8); }));
+    Require(ThrowsRuntime([&] { sceNpHeapInit(straddledHeap, span.base, span.pageSize, "straddle"); }));
 
     alignas(16) std::array<char, 65536> arena{};
     auto* exactHeap = span.ExactEnd<NpHeap>();
@@ -209,7 +209,7 @@ int main() {
 #else
     Require(mprotect(heapPage, page, PROT_READ) == 0);
 #endif
-    sceNpHeapDestroy(readOnlyHeap);
+    Require(ThrowsRuntime([&] { sceNpHeapDestroy(readOnlyHeap); }));
     Require(readOnlyHeap->mspace == savedMspace);
 #ifdef _WIN32
     Require(VirtualProtect(heapPage, page, PAGE_READWRITE, &previous) != 0);
@@ -240,7 +240,7 @@ int main() {
 #else
     Require(mprotect(memoryPage, page, PROT_READ) == 0);
 #endif
-    sceNpMemoryHeapDestroy(readOnlyMemoryHeap);
+    Require(ThrowsRuntime([&] { sceNpMemoryHeapDestroy(readOnlyMemoryHeap); }));
     Require(readOnlyMemoryHeap->heap.mspace == savedMemoryMspace);
     Require(readOnlyMemoryHeap->memory.address == savedAddress);
 #ifdef _WIN32
@@ -274,14 +274,20 @@ int main() {
     Require(mprotect(partialPages + page, page, PROT_READ) == 0);
 #endif
     auto* partialHeap = reinterpret_cast<NpHeap*>(partialPages + page - sizeof(NpHeap) / 2);
-    Require(sceNpHeapInit(partialHeap, arena.data(), arena.size(), "partial") == HeapCreateError);
+    Require(ThrowsRuntime([&] { sceNpHeapInit(partialHeap, arena.data(), arena.size(), "partial"); }));
     auto* partialMemoryHeap = reinterpret_cast<NpMemoryHeap*>(partialPages + page - sizeof(NpMemoryHeap) / 2);
-    Require(sceNpMemoryHeapInit(partialMemoryHeap, 0x1000, "partial-memory") == HeapCreateError);
+    Require(ThrowsRuntime([&] { sceNpMemoryHeapInit(partialMemoryHeap, 0x1000, "partial-memory"); }));
 #ifdef _WIN32
     VirtualFree(partialPages, 0, MEM_RELEASE);
 #else
     munmap(partialPages, page * 2);
 #endif
+
+    NpHeap dirtyHeap;
+    std::memset(&dirtyHeap, 0xA5, sizeof(dirtyHeap));
+    Require(sceNpHeapInit(&dirtyHeap, nullptr, 4096, "bad") == HeapCreateError);
+    Require(dirtyHeap.mspace == nullptr);
+    Require(_sceNpHeapMalloc(&dirtyHeap, 8) == nullptr);
 
     return 0;
 }
