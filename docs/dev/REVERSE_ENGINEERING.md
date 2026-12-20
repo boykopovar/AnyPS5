@@ -138,6 +138,13 @@ buffer did not, so the export still throws. A silent stub is allowed only when i
    overlapping relocations, and targets without executable file backing are omitted. Existing function exports
    keep their names. This static map does not execute initializers or apply runtime symbol interposition.
 
+   The assembly listing also labels these functions and the TLS descriptor trampoline (`elf_tlsdesc_plt`).
+   Look for `; ===== elf_init_array_0` to find the first initializer and `; -> elf_init_array_0` to find
+   direct calls and jumps to it. Disassembly restarts at `DT_INIT`, `DT_FINI` and `DT_TLSDESC_PLT` so that
+   padding before an entry cannot hide its first instruction. Array targets get labels only at decoded
+   instruction starts. Existing exports, import slots and stubs keep their names. If the array metadata
+   is malformed, the listing skips array labels with a warning. The Ghidra export rejects malformed arrays.
+
    This mode reads only a local NID database or cache, prints to stdout and cannot be combined with `--symbols-json`
    or `--out`. Without a local database it uses NIDs; `--no-names` skips the database entirely.
 
@@ -175,6 +182,11 @@ The default comparison follows call order. Use `--per-thread` for stable logical
 can vary, or `--cases` for independent records with unique string `case` IDs. The report gives the first
 divergence in each mismatching track. Exit status 0 means the measurements match, 1 means they differ,
 and 2 indicates an input or usage error.
+
+For floating-point measurements, `python3 tools/behavior_replay.py reference.jsonl actual.jsonl --atol 0.125`
+accepts `1.0` versus `1.125` but reports `1.0` versus `1.25`. The limit is absolute and applies to every
+floating-point field, so check that the same tolerance makes sense for all recorded units. Integers still
+compare exactly. A change from `1` to `1.0` changes the parsed type and still counts as a divergence.
 
 ## Citing it
 
