@@ -1,0 +1,254 @@
+#include "prx/libSceJson2/include/Api.hpp"
+#include "prx/libc/include/general/VabiMacros.hpp"
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <exception>
+#include <map>
+#include <stdexcept>
+
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
+
+using namespace SceJson2;
+
+namespace {
+
+struct Parameter {
+    void* allocator;
+    void* context;
+    std::size_t bufferSize;
+    std::int32_t mode;
+    std::uint32_t reserved[3];
+};
+
+void Require(bool condition, int line) {
+    if (condition) return;
+    std::fprintf(stderr, "libSceJson2 String guest pointer test failed at line %d\n", line);
+    std::abort();
+}
+
+#define CHECK(cond) Require((cond), __LINE__)
+
+template<typename TCall>
+void ExpectThrow(TCall&& call, int line) {
+    bool threw = false;
+    try {
+        call();
+    } catch (const std::exception&) {
+        threw = true;
+    }
+    Require(threw, line);
+}
+
+#define CHECK_THROWS(expr) ExpectThrow([&] { expr; }, __LINE__)
+
+struct Trace {
+    std::map<void*, std::size_t> live;
+};
+
+void SetPageWritable(void* page, std::size_t size, bool writable) {
+#ifdef _WIN32
+    DWORD oldProtect = 0;
+    CHECK(VirtualProtect(page, size, writable ? PAGE_READWRITE : PAGE_READONLY, &oldProtect) != 0);
+#else
+    CHECK(mprotect(page, size, writable ? (PROT_READ | PROT_WRITE) : PROT_READ) == 0);
+#endif
+}
+
+void* APS5_VABI TrackAllocate(void*, std::size_t bytes, void* context) {
+    auto& trace = *static_cast<Trace*>(context);
+    void* memory = std::malloc(bytes);
+    CHECK(memory != nullptr);
+    std::memset(memory, 0, bytes);
+    trace.live.emplace(memory, bytes);
+    return memory;
+}
+
+void APS5_VABI TrackFree(void*, void* memory, void* context) {
+    if (!memory) return;
+    auto& trace = *static_cast<Trace*>(context);
+    CHECK(trace.live.erase(memory) == 1);
+    std::free(memory);
+}
+
+void APS5_VABI TrackNotify(void*, int, std::size_t, void*) {}
+
+void* const Vtable[] = {
+    nullptr,
+    nullptr,
+    reinterpret_cast<void*>(&TrackAllocate),
+    reinterpret_cast<void*>(&TrackFree),
+    reinterpret_cast<void*>(&TrackNotify),
+};
+
+struct Allocator {
+    void* const* vtable = Vtable;
+};
+
+struct GuardPages {
+    std::byte* base = nullptr;
+    std::size_t pageSize = 0;
+
+    GuardPages() {
+#ifdef _WIN32
+        SYSTEM_INFO info{};
+        GetSystemInfo(&info);
+        pageSize = info.dwPageSize;
+        base = static_cast<std::byte*>(VirtualAlloc(nullptr, pageSize * 3, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        CHECK(base != nullptr);
+        DWORD oldProtect = 0;
+        CHECK(VirtualProtect(base + pageSize, pageSize, PAGE_NOACCESS, &oldProtect) != 0);
+        CHECK(VirtualProtect(base + pageSize * 2, pageSize, PAGE_READONLY, &oldProtect) != 0);
+#else
+        pageSize = static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
+        void* mapped = mmap(nullptr, pageSize * 3, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        CHECK(mapped != MAP_FAILED);
+        base = static_cast<std::byte*>(mapped);
+        CHECK(mprotect(base + pageSize, pageSize, PROT_NONE) == 0);
+        CHECK(mprotect(base + pageSize * 2, pageSize, PROT_READ) == 0);
+#endif
+    }
+
+    ~GuardPages() {
+        if (!base) return;
+#ifdef _WIN32
+        VirtualFree(base, 0, MEM_RELEASE);
+#else
+        munmap(base, pageSize * 3);
+#endif
+    }
+
+    std::byte* NoAccess() const { return base + pageSize; }
+    std::byte* Straddle() const { return base + pageSize - 4; }
+    std::byte* ReadOnly() const { return base + pageSize * 2; }
+};
+
+}
+
+int main() {
+    Trace trace;
+    Allocator allocator;
+    Parameter parameter{&allocator, &trace, 16384, 2, {}};
+    alignas(8) std::byte initializer[64]{};
+    _ZN3sce4Json11InitializerC1Ev(initializer);
+    CHECK(_ZN3sce4Json11Initializer10initializeEPKNS0_14InitParameter2E(initializer, reinterpret_cast<const InitParameter2*>(&parameter)) == 0);
+
+    GuardPages pages;
+    auto* badString = reinterpret_cast<String*>(pages.NoAccess());
+    auto* straddleString = reinterpret_cast<String*>(pages.Straddle());
+    auto* roString = reinterpret_cast<String*>(pages.ReadOnly());
+
+    const auto baseline = trace.live.size();
+
+    CHECK_THROWS(_ZN3sce4Json6StringC1Ev(nullptr));
+    CHECK_THROWS(_ZN3sce4Json6StringC1Ev(badString));
+    CHECK_THROWS(_ZN3sce4Json6StringC1Ev(straddleString));
+    CHECK_THROWS(_ZN3sce4Json6StringC1Ev(roString));
+    CHECK_THROWS(_ZN3sce4Json6StringC2Ev(badString));
+    CHECK(trace.live.size() == baseline);
+
+    String valid{};
+    _ZN3sce4Json6StringC1EPKc(&valid, "hello");
+    CHECK(std::strcmp(_ZNK3sce4Json6String5c_strEv(&valid), "hello") == 0);
+    CHECK(_ZNK3sce4Json6String6lengthEv(&valid) == 5);
+
+    String other{};
+    _ZN3sce4Json6StringC1EPKc(&other, "world");
+
+    const auto afterValid = trace.live.size();
+
+    CHECK_THROWS(_ZN3sce4Json6StringC1EPKc(badString, "x"));
+    CHECK_THROWS(_ZN3sce4Json6StringC1EPKc(roString, "x"));
+    CHECK_THROWS(_ZN3sce4Json6StringC1ERKS1_(badString, &valid));
+    CHECK_THROWS(_ZN3sce4Json6StringC1ERKS1_(roString, &valid));
+    String unused{};
+    CHECK_THROWS(_ZN3sce4Json6StringC1ERKS1_(&unused, badString));
+    CHECK_THROWS(_ZN3sce4Json6StringC1ERKS1_(&unused, straddleString));
+    CHECK_THROWS(_ZN3sce4Json6StringD1Ev(badString));
+    CHECK_THROWS(_ZN3sce4Json6StringD1Ev(roString));
+    CHECK_THROWS(_ZN3sce4Json6StringD2Ev(badString));
+    CHECK_THROWS(_ZN3sce4Json6StringaSERKS1_(badString, &valid));
+    CHECK_THROWS(_ZN3sce4Json6StringaSERKS1_(roString, &valid));
+    CHECK_THROWS(_ZN3sce4Json6StringaSERKS1_(&valid, badString));
+    CHECK_THROWS(_ZNK3sce4Json6String5c_strEv(badString));
+    CHECK_THROWS(_ZNK3sce4Json6String5c_strEv(straddleString));
+    CHECK_THROWS(_ZNK3sce4Json6String5emptyEv(badString));
+    CHECK_THROWS(_ZNK3sce4Json6String6lengthEv(badString));
+    CHECK_THROWS(_ZNK3sce4Json6String4sizeEv(badString));
+    CHECK_THROWS(_ZNK3sce4Json6String8capacityEv(badString));
+    CHECK_THROWS(_ZNK3sce4Json6StringeqEPKc(badString, "hello"));
+    CHECK_THROWS(_ZNK3sce4Json6StringeqERKS1_(badString, &other));
+    CHECK_THROWS(_ZNK3sce4Json6StringeqERKS1_(&valid, badString));
+    CHECK_THROWS(_ZN3sce4Json6String5clearEv(badString));
+    CHECK_THROWS(_ZN3sce4Json6String5clearEv(roString));
+    CHECK_THROWS(_ZN3sce4Json6String6resizeEm(badString, 2));
+    CHECK_THROWS(_ZN3sce4Json6String6resizeEm(roString, 2));
+    CHECK_THROWS(_ZN3sce4Json6String7reserveEm(badString, 16));
+    CHECK_THROWS(_ZN3sce4Json6String7reserveEm(roString, 16));
+    CHECK_THROWS(_ZN3sce4Json6String6appendERKS1_(badString, &other));
+    CHECK_THROWS(_ZN3sce4Json6String6appendERKS1_(roString, &other));
+    CHECK_THROWS(_ZN3sce4Json6String6appendERKS1_(&valid, badString));
+    CHECK_THROWS(_ZN3sce4Json6String6appendEPKc(badString, "x"));
+    CHECK_THROWS(_ZN3sce4Json6String6appendEPKc(roString, "x"));
+    CHECK_THROWS(_ZN3sce4Json6String6appendEPKcm(badString, "x", 1));
+    CHECK_THROWS(_ZN3sce4Json6String6appendEPKcm(roString, "x", 1));
+    CHECK_THROWS(_ZN3sce4Json6StringpLEPKc(badString, "x"));
+    CHECK_THROWS(_ZN3sce4Json6StringpLEh(badString, 'x'));
+    CHECK_THROWS(_ZN3sce4Json6StringpLEh(roString, 'x'));
+    String substrOut{};
+    CHECK_THROWS(_ZNK3sce4Json6String6substrEmm(badString, &valid, 0, 1));
+    CHECK_THROWS(_ZNK3sce4Json6String6substrEmm(&substrOut, badString, 0, 1));
+    CHECK_THROWS(_ZNK3sce4Json6String6substrEmm(roString, &valid, 0, 1));
+    CHECK_THROWS(_ZNK3sce4Json6String2atEm(badString, 0));
+    CHECK_THROWS(_ZNK3sce4Json6String4findEPKcm(badString, "h", 0));
+    CHECK_THROWS(_ZNK3sce4Json6String4findEPKcmm(badString, "h", 0, 1));
+    CHECK_THROWS(_ZNK3sce4Json6String4findERKS1_m(badString, &other, 0));
+    CHECK_THROWS(_ZNK3sce4Json6String4findERKS1_m(&valid, badString, 0));
+    CHECK_THROWS(_ZNK3sce4Json6String5rfindEPKcm(badString, "h", 0));
+    CHECK_THROWS(_ZNK3sce4Json6String5rfindEPKcmm(badString, "h", 0, 1));
+    CHECK_THROWS(_ZNK3sce4Json6String5rfindERKS1_m(badString, &other, 0));
+    CHECK_THROWS(_ZNK3sce4Json6String5rfindERKS1_m(&valid, badString, 0));
+    CHECK_THROWS(_ZNK3sce4Json6String4findEcm(badString, 'h', 0));
+    CHECK_THROWS(_ZNK3sce4Json6String5rfindEcm(badString, 'h', 0));
+    CHECK_THROWS(_ZNK3sce4Json6String7compareEPKc(badString, "hello"));
+    CHECK_THROWS(_ZNK3sce4Json6String7compareERKS1_(badString, &other));
+    CHECK_THROWS(_ZNK3sce4Json6String7compareERKS1_(&valid, badString));
+    CHECK(trace.live.size() == afterValid);
+
+    String corrupt{reinterpret_cast<Text*>(pages.NoAccess())};
+    CHECK_THROWS(_ZNK3sce4Json6String5c_strEv(&corrupt));
+    CHECK_THROWS(_ZNK3sce4Json6String6lengthEv(&corrupt));
+    CHECK_THROWS(_ZN3sce4Json6String5clearEv(&corrupt));
+    CHECK_THROWS(_ZN3sce4Json6StringD1Ev(&corrupt));
+
+    auto* roValue = reinterpret_cast<String*>(pages.ReadOnly());
+    SetPageWritable(pages.ReadOnly(), pages.pageSize, true);
+    _ZN3sce4Json6StringC1EPKc(roValue, "keep");
+    SetPageWritable(pages.ReadOnly(), pages.pageSize, false);
+    CHECK(std::strcmp(_ZNK3sce4Json6String5c_strEv(roValue), "keep") == 0);
+    CHECK(_ZNK3sce4Json6String6lengthEv(roValue) == 4);
+    CHECK_THROWS(_ZN3sce4Json6String5clearEv(roValue));
+    CHECK_THROWS(_ZN3sce4Json6String6appendEPKc(roValue, "x"));
+    CHECK(std::strcmp(_ZNK3sce4Json6String5c_strEv(roValue), "keep") == 0);
+    SetPageWritable(pages.ReadOnly(), pages.pageSize, true);
+    _ZN3sce4Json6StringD1Ev(roValue);
+
+    CHECK(std::strcmp(_ZNK3sce4Json6String5c_strEv(&valid), "hello") == 0);
+    CHECK(_ZN3sce4Json6StringaSERKS1_(&valid, &valid) == &valid);
+    _ZN3sce4Json6String6appendEPKc(&valid, "!");
+    CHECK(std::strcmp(_ZNK3sce4Json6String5c_strEv(&valid), "hello!") == 0);
+
+    _ZN3sce4Json6StringD1Ev(&other);
+    _ZN3sce4Json6StringD1Ev(&valid);
+    CHECK(_ZN3sce4Json11Initializer9terminateEv(initializer) == 0);
+    _ZN3sce4Json11InitializerD1Ev(initializer);
+    CHECK(trace.live.empty());
+    return 0;
+}
