@@ -97,6 +97,38 @@ void Overflow(const Region& region) {
     Require(Since(recent, spans, current) && spans.size() == 1 && Covers(spans, region.At(0x31000), region.At(0x31010)), "a recent generation is refused after an overflow");
 }
 
+std::atomic<std::size_t> waitRounds{0};
+std::atomic<unsigned char*> toggledGap{nullptr};
+std::atomic<bool> gapAdded{false};
+
+bool CountRound(std::uintptr_t, std::size_t) {
+    waitRounds.fetch_add(1);
+    std::this_thread::yield();
+    return false;
+}
+
+bool ToggleGap(std::uintptr_t, std::size_t) {
+    const bool add = !gapAdded.load();
+    {
+        GuestAllocations::Mutation mutation;
+        if (add) mutation.Add(toggledGap.load(), 0x4000, true, true, false);
+        else mutation.Remove(toggledGap.load());
+    }
+    gapAdded.store(add);
+    waitRounds.fetch_add(1);
+    return false;
+}
+
+void AwaitRounds(std::size_t rounds) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (waitRounds.load() < rounds && std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
+    Require(waitRounds.load() >= rounds, "the waiting mutation stopped calling its pin waiter");
+}
+
+std::uint64_t Lapses() {
+    return GuestAllocations::GuestAllocationsRetiringLapsesForTest_nid_no_patch();
+}
+
 void Retiring(const Region& region) {
     Spans spans;
     std::uint64_t current = 0;
@@ -108,6 +140,9 @@ void Retiring(const Region& region) {
     Require(!GuestAllocations::GuestAllocationsRetiring_nid_no_patch(), "a range is retiring before any mutation");
     auto pin = GuestAllocations::GuestAllocationsPinReadable_nid_no_patch(region.At(0x1000), 0x3000);
     Require(pin != nullptr && pin->address == region.At(0), "the readable pin misses its registered range");
+    waitRounds.store(0);
+    GuestAllocations::GuestAllocationsSetPinWaiter_nid_postfix(CountRound);
+    const auto lapses = Lapses();
     std::atomic<bool> done{false};
     std::thread remover([&] {
         GuestAllocations::Mutation mutation;
@@ -122,14 +157,13 @@ void Retiring(const Region& region) {
     }
     Require(refused, "changes are answered while a range waits for its lease");
     Require(GuestAllocations::GuestAllocationsRetiring_nid_no_patch(), "a range waiting for its lease is not reported retiring");
-    std::size_t lapses = 0;
-    const auto watched = std::chrono::steady_clock::now() + std::chrono::milliseconds(200);
-    while (std::chrono::steady_clock::now() < watched) lapses += GuestAllocations::GuestAllocationsRetiring_nid_no_patch() ? 0u : 1u;
-    Require(lapses == 0, "a range waiting for its lease stopped being reported retiring between wait rounds");
+    AwaitRounds(16);
+    Require(Lapses() == lapses, "a range waiting for its lease stopped being reported retiring between wait rounds");
     Require(!done.load(), "a leased range was removed");
     Require(GuestAllocations::GuestAllocationsPinReadable_nid_no_patch(region.At(0x1000), 0x1000) == nullptr, "a retiring range accepts a new pin");
     pin.reset();
     remover.join();
+    GuestAllocations::GuestAllocationsSetPinWaiter_nid_postfix(nullptr);
     Require(!GuestAllocations::GuestAllocationsRetiring_nid_no_patch(), "a range stays retiring after its mutation ended");
     Require(Since(before, spans, current) && Covers(spans, region.At(0), region.At(0x10000)), "the removal after the lease is not logged");
 }
@@ -160,6 +194,42 @@ void MultiRangeRetiring(const Region& region) {
     Require(rechecked == nullptr, "the first range accepted a fresh pin while the mutation waited for the second");
     Require(GuestAllocationsPinReadable_nid_no_patch(region.At(0), 0x1000) != nullptr, "the first range stayed retired after the mutation ended");
     Require(GuestAllocationsPinReadable_nid_no_patch(region.At(0x8000), 0x1000) != nullptr, "the second range stayed retired after the mutation ended");
+    GuestAllocations::Mutation().Remove(region.base);
+    GuestAllocations::Mutation().Remove(region.base + 0x8000);
+}
+
+void ChangedSpanRetiring(const Region& region) {
+    using GuestAllocations::GuestAllocationsPinReadable_nid_no_patch;
+    {
+        GuestAllocations::Mutation mutation;
+        mutation.Add(region.base, 0x4000, true, true, false);
+        mutation.Add(region.base + 0x8000, 0x4000, true, true, false);
+    }
+    auto pin = GuestAllocationsPinReadable_nid_no_patch(region.At(0x8000), 0x1000);
+    Require(pin != nullptr, "the second range could not be pinned");
+    toggledGap.store(region.base + 0x4000);
+    gapAdded.store(false);
+    waitRounds.store(0);
+    GuestAllocations::GuestAllocationsSetPinWaiter_nid_postfix(ToggleGap);
+    const auto lapses = Lapses();
+    std::thread mutator([&] {
+        GuestAllocations::Mutation mutation;
+        const auto deadline = GuestAllocations::GuestAllocationsPinDeadline_nid_postfix();
+        GuestAllocations::Spans spans;
+        do {
+            spans.clear();
+            mutation.ForRegistered(region.base, 0xc000, [&](const void* span, std::size_t bytes) { spans.emplace_back(reinterpret_cast<std::uintptr_t>(span), bytes); });
+        } while (mutation.WaitedForPins(spans, deadline));
+    });
+    AwaitRounds(64);
+    Require(Lapses() == lapses, "the retiring count fell to zero while a waiting mutation merged and split its spans");
+    Require(GuestAllocations::GuestAllocationsRetiring_nid_no_patch(), "a mutation whose spans changed while it waited is not reported retiring");
+    Require(GuestAllocationsPinReadable_nid_no_patch(region.At(0), 0x1000) == nullptr, "a range accepted a new pin while the waiting mutation changed its spans");
+    pin.reset();
+    mutator.join();
+    GuestAllocations::GuestAllocationsSetPinWaiter_nid_postfix(nullptr);
+    Require(!GuestAllocations::GuestAllocationsRetiring_nid_no_patch(), "a range stays retiring after a mutation with changed spans ended");
+    if (gapAdded.load()) GuestAllocations::Mutation().Remove(region.base + 0x4000);
     GuestAllocations::Mutation().Remove(region.base);
     GuestAllocations::Mutation().Remove(region.base + 0x8000);
 }
@@ -202,6 +272,7 @@ int main() {
     ReadablePin(region);
     Retiring(region);
     MultiRangeRetiring(region);
+    ChangedSpanRetiring(region);
     Untracked();
     return 0;
 }
