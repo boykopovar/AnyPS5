@@ -2432,6 +2432,31 @@ class ImportAuditTests(unittest.TestCase):
         code, out, err = work.run(registry, "--modules", str(elsewhere))
         self.assertNotIn("libSceMissing.prx is in", out)
 
+    def test_missing_library_hint_requires_a_live_file(self):
+        work = self.work
+        (work.libs / "libc.prx").write_bytes(exporting())
+        registry = work.root / "game.registry.json"
+        write_registry(registry, [])
+        import_audit.needed_registry_path(registry).write_text(json.dumps(["plugin.prx"]), encoding="utf-8")
+        elsewhere = work.root / "extra"
+        elsewhere.mkdir()
+        source = work.root / "original.elf"
+        link = elsewhere / "plugin.prx"
+        try:
+            link.symlink_to(source)
+        except (OSError, NotImplementedError):
+            self.skipTest("symbolic links are unavailable")
+        hint = f"plugin.prx is in {elsewhere.resolve()}: pass that directory with --modules"
+        code, out, err = work.run(registry)
+        self.assertEqual((code, err), (1, ""))
+        self.assertNotIn(hint, out)
+        source.write_bytes(exporting())
+        code, out, err = work.run(registry)
+        self.assertEqual((code, err), (1, ""))
+        self.assertIn(hint, out)
+        code, _, err = work.run(registry, "--modules", str(elsewhere))
+        self.assertEqual((code, err), (0, ""))
+
     def test_missing_module_hints_follow_the_audit_name_rules(self):
         work = self.work
         registry = work.root / "game.registry.json"

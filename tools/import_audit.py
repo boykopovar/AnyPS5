@@ -1786,14 +1786,16 @@ def locate_missing(names, roots, depth=4, *, fold=False):
             continue
         base = len(root.parts)
         for directory, directories, files in os.walk(root):
-            if len(Path(directory).parts) - base >= depth:
+            folder = Path(directory)
+            if len(folder.parts) - base >= depth:
                 directories[:] = []
             for file in files:
                 for filename in {file, file.removesuffix(".guest.prx")}:
                     exact = wanted_files.get(filename.lower() if fold else filename, ())
                     by_stem = wanted_stems.get(module_stem(filename, fold), ())
-                    for name in (*exact, *by_stem):
-                        found.setdefault(name, Path(directory))
+                    if (exact or by_stem) and (folder / file).is_file():
+                        for name in (*exact, *by_stem):
+                            found.setdefault(name, folder)
     return found
 
 
