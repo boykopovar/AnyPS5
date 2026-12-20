@@ -19,13 +19,8 @@ static void Require(bool condition) {
     }
 }
 
-static bool ThrowsSetFlipRate(int handle, int rate) {
-    try {
-        sceVideoOutSetFlipRate(handle, rate);
-    } catch (const std::runtime_error&) {
-        return true;
-    }
-    return false;
+static bool RefusesSetFlipRate(int handle, int rate) {
+    return sceVideoOutSetFlipRate(handle, rate) == VIDEO_OUT_ERROR_INVALID_HANDLE;
 }
 
 static bool ThrowsVrrPeg(int handle, uint64_t arg1, uint64_t arg2) {
@@ -51,10 +46,20 @@ int main() {
 
     Require(sceVideoOutAddVrrStatusFlagsPrivilege() == 0);
 
+    int handle = 0;
+    try {
+        handle = sceVideoOutOpen(SYSTEM_USER, MAIN_BUS, 0, nullptr);
+    } catch (const std::runtime_error& error) {
+        if (std::getenv("ANYPS5_REQUIRE_DISPLAY") != nullptr) throw;
+        std::printf("skipped, no display or Vulkan device: %s\n", error.what());
+        return 77;
+    }
+    Require(handle > 0);
+
     const int unopenedHandles[] = {-1, 0, 42, 9999, 0x7FFFFFFF};
     for (const int unopened : unopenedHandles) {
         for (const int rate : {-1, 0, 1, 2, 3, 60}) {
-            Require(ThrowsSetFlipRate(unopened, rate));
+            Require(RefusesSetFlipRate(unopened, rate));
         }
         if (unopened == -1) {
             Require(sceVideoOutVrrPegToFixedRate(unopened, 0, 0) == VIDEO_OUT_ERROR_INVALID_HANDLE);
@@ -70,16 +75,6 @@ int main() {
             Require(ThrowsVrrUnpeg(unopened));
         }
     }
-
-    int handle = 0;
-    try {
-        handle = sceVideoOutOpen(SYSTEM_USER, MAIN_BUS, 0, nullptr);
-    } catch (const std::runtime_error& error) {
-        if (std::getenv("ANYPS5_REQUIRE_DISPLAY") != nullptr) throw;
-        std::printf("skipped, no display or Vulkan device: %s\n", error.what());
-        return 77;
-    }
-    Require(handle > 0);
 
     for (const int rate : {0, 1, 2}) {
         Require(sceVideoOutSetFlipRate(handle, rate) == 0);
@@ -120,7 +115,7 @@ int main() {
     Require(sceVideoOutClose(handle) == 0);
 
     for (const int rate : {-1, 0, 1, 2, 3, 60}) {
-        Require(ThrowsSetFlipRate(handle, rate));
+        Require(RefusesSetFlipRate(handle, rate));
     }
     Require(ThrowsVrrPeg(handle, 0, 0));
     Require(ThrowsVrrPeg(handle, 1, 0));
