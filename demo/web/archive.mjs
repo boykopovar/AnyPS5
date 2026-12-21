@@ -307,12 +307,16 @@ export class Archive {
     const locale = this.locale;
     const selectedBytes = this.selectedBytesForTarget(target);
     if (selectedBytes > CONVERSION_LIMIT) throw new Error(translate(locale, "selectedTooLarge", { target }));
+    let reserved = selectedBytes;
     let raw = 0;
     let expanded = 0;
     const unavailableModules = [];
     const read = async item => {
       report({ phase: translate(locale, "phaseReadingInput"), phaseKey: "phaseReadingInput", input: item.name });
-      const remaining = CONVERSION_LIMIT - raw;
+      const optional = item.self && item !== this.executable;
+      const length = item.entry.uncompressedSize;
+      if (!optional) reserved -= length;
+      const remaining = CONVERSION_LIMIT - raw - reserved;
       if (!item.self) {
         const bytes = await boundedBytes(item.entry, remaining, locale);
         raw += bytes.length;
@@ -320,14 +324,13 @@ export class Archive {
         if (expanded > CONVERSION_LIMIT) throw new Error(translate(locale, "selectedTooLarge", { target }));
         return bytes;
       }
-      const optional = item !== this.executable;
-      const length = item.entry.uncompressedSize;
       const native = await loadRelinker();
       const buffer = length <= remaining ? new native.SelfInputBuffer(length) : null;
       try {
         const view = buffer?.View();
         if (view) await boundedBytes(item.entry, remaining, locale, buffer);
-        const size = view ? buffer.Measure() : null;
+        const measured = view ? buffer.Measure() : null;
+        const size = typeof measured === "number" && measured > CONVERSION_LIMIT - expanded - reserved ? null : measured;
         if (typeof size !== "number") {
           const reason = size ?? translate(locale, "memoryLimitExceeded", { name: item.name });
           if (!optional) throw new Error(reason);
@@ -337,7 +340,6 @@ export class Archive {
         }
         raw += length;
         expanded += size;
-        if (expanded > CONVERSION_LIMIT) throw new Error(translate(locale, "selectedTooLarge", { target }));
         return buffer.View().slice();
       } finally {
         buffer?.delete();

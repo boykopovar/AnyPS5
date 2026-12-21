@@ -129,6 +129,39 @@ try {
   assert(batchMemoryEstimate([{ ...summary, selectedBytes: input.selectedBytes }], "linux", 0) > MEMORY_LIMIT);
 } finally { await padded.close(); }
 
+const icon = new Uint8Array(256);
+const requiredModule = ["app/prx/required.prx", module];
+const last = aligned.slice();
+const lastSize = (64 << 20) - 7 * 16 - executable.length - module.length;
+new DataView(last.buffer).setBigUint64(0x1c0 + 16, BigInt(lastSize - 16), true);
+const candidates = Array.from({ length: 8 }, (_, i) => ["app/prx/optional" + i + ".prx", i === 7 ? last : aligned]);
+for (const entries of [[requiredModule, ...candidates], [...candidates, requiredModule]]) {
+  const archive = new Archive(await zip([["app/eboot.elf", executable], ...entries, ["app/sce_sys/icon0.png", icon]]));
+  try {
+    await archive.inspect(() => {});
+    const linux = await archive.conversionInput("linux", false, () => {});
+    assert.equal(linux.selectedBytes, CONVERSION_LIMIT);
+    assert.deepEqual(linux.unavailableModules, []);
+    const windows = await archive.conversionInput("windows", false, () => {});
+    assert.deepEqual(windows.unavailableModules, ["optional7.prx"]);
+    assert.deepEqual(windows.modules.find(item => item.name === "prx/required.prx").bytes, module);
+    assert.deepEqual(windows.icon, icon);
+    assert.equal(windows.selectedBytes, CONVERSION_LIMIT - lastSize + icon.length);
+  } finally { await archive.close(); }
+}
+
+const rawLimit = new Archive([
+  { path: "app/eboot.elf", file: new Blob([executable]) },
+  { path: "app/prx/large.prx", file: oversizedSelf.slice(0, CONVERSION_LIMIT - executable.length - module.length + 1) },
+  { path: requiredModule[0], file: new Blob([module]) }
+]);
+try {
+  await rawLimit.inspect(() => {});
+  const input = await rawLimit.conversionInput("linux", false, () => {});
+  assert.deepEqual(input.unavailableModules, ["large.prx"]);
+  assert.deepEqual(input.modules.map(item => item.name), ["prx/required.prx"]);
+} finally { await rawLimit.close(); }
+
 const source = await zip([["title/", null, { directory: true }], ["title/program.dat", executable], ["title/sce_module/library.prx.esbak", module], ["title/sce_module/library.prx", unsupported], ["title/sce_module/library.prx.esbak.guest.prx", new Uint8Array([77, 90, 0, 0])], ["title/sce_sys/param.json", new TextEncoder().encode("{}")], ["title/sce_module/assets/helper.elf", executable], ["title/shaders/example.frag", executable], ["title/content/resource.bin", resource]]);
 const folder = [
   { path: "title/program.dat", file: new Blob([executable]) },
