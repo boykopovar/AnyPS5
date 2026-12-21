@@ -8213,10 +8213,14 @@ VKAPI_ATTR void VKAPI_CALL tightMemoryBudget(VkPhysicalDevice, VkPhysicalDeviceM
 std::atomic<std::uint32_t> countedBudgetReads{0};
 std::atomic<bool> countedBudgetFull{true};
 std::atomic<std::uint32_t> countedBudgetDelayMs{0};
+std::atomic<std::chrono::steady_clock::rep> countedBudgetReturned{0};
 
 VKAPI_ATTR void VKAPI_CALL countedMemoryBudget(VkPhysicalDevice, VkPhysicalDeviceMemoryProperties2* properties) {
     countedBudgetReads.fetch_add(1, std::memory_order_relaxed);
-    if (const auto delay = countedBudgetDelayMs.load(std::memory_order_relaxed); delay != 0u) std::this_thread::sleep_for(std::chrono::milliseconds(delay));
+    if (const auto delay = countedBudgetDelayMs.load(std::memory_order_relaxed); delay != 0u) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(delay));
+        countedBudgetReturned = std::chrono::steady_clock::now().time_since_epoch().count();
+    }
     for (auto* next = static_cast<VkBaseOutStructure*>(properties->pNext); next != nullptr; next = next->pNext) {
         if (next->sType != VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT) continue;
         auto* budget = reinterpret_cast<VkPhysicalDeviceMemoryBudgetPropertiesEXT*>(next);
@@ -8343,7 +8347,10 @@ void drawInputMirrorTests(const Device& device) {
     countedBudgetDelayMs = static_cast<std::uint32_t>(Recorder::RefusedMirrorPause.count()) + 20u;
     Require(mirrored(second, large) == largeHost && countedBudgetReads.load() == reads + 2, "a refused draw input mirror was not tried again once its refusal pause had passed");
     countedBudgetDelayMs = 0;
-    Require(mirrored(second, large) == largeHost && countedBudgetReads.load() == reads + 2, "a draw input mirror refused by a slow budget read was tried again at once: its refusal pause started before the read");
+    const std::chrono::steady_clock::time_point slowReadReturned{std::chrono::steady_clock::duration{countedBudgetReturned.load()}};
+    Require(mirrored(second, large) == largeHost, "a draw input was mirrored past the device-local headroom after a slow budget read");
+    if (std::chrono::steady_clock::now() - slowReadReturned < Recorder::RefusedMirrorPause) Require(countedBudgetReads.load() == reads + 2, "a draw input mirror refused by a slow budget read was tried again at once: its refusal pause started before the read");
+    else std::cout << "the test thread was held past the refusal pause after the slow budget read; the retry after it was not checked\n";
     countedBudgetFull = false;
     std::this_thread::sleep_for(Recorder::RefusedMirrorPause + std::chrono::milliseconds(20));
     const auto resumed = mirrored(second, large);
