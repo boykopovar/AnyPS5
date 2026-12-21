@@ -257,6 +257,24 @@ alignas(256) constexpr std::array<std::uint32_t, 30> ExecAllCode{
     0xbf810000,
 };
 
+alignas(256) constexpr auto PartialExecCode = [] {
+    auto code = ExecCode;
+    code[0] = 0x87fe027eu;
+    return code;
+}();
+
+alignas(256) constexpr auto EntryLaneShiftCode = [] {
+    auto code = ExecCode;
+    code[0] = 0x907e02c1u;
+    return code;
+}();
+
+alignas(256) constexpr auto EntryLaneBitfieldCode = [] {
+    auto code = ExecCode;
+    code[0] = 0x927e8002u;
+    return code;
+}();
+
 alignas(256) constexpr std::array<std::uint32_t, 34> ReloadCode{
     0x7e020280, 0x7e040280,
     0xd70f7d05, 0x00020a10,
@@ -571,13 +589,16 @@ std::string Analysis(Fixture& fixture) {
         bool instance;
         bool folded = true;
     };
-    const std::array<Case, 13> cases{{
+    const std::array<Case, 16> cases{{
         {"a program that copies v5 and v8 before its fetch adds", VertexCode, true, true},
         {"a program whose fetch adds are the only readers of v5, v8, s16 and s17", PostAddCode, false, false},
         {"a program that reads the instance add's carry", CarryCode, false, true},
         {"a program whose vertex add is a clamped v_sad_u32", ClampCode, false, false, false},
         {"a program that adds s16 twice", TwiceCode, false, false, false},
-        {"a program that writes EXEC before its fetch adds", ExecCode, false, false, false},
+        {"a program that sets its wave32 entry lane mask with s_mov_b32 exec_lo before its fetch adds", ExecCode, false, false},
+        {"a program that masks EXEC with s_and_b64 before its fetch adds", PartialExecCode, false, false, false},
+        {"a program that sets its wave32 entry lane count with s_lshr_b32 exec_lo before its fetch adds", EntryLaneShiftCode, false, false},
+        {"a program that sets its wave32 entry lane count with s_bfm_b32 exec_lo before its fetch adds", EntryLaneBitfieldCode, false, false},
         {"a program that writes another add's carry to s17 before its fetch adds", CarryWriteCode, false, false, false},
         {"a program whose s16 add writes v0, not v5", OtherVgprCode, false, false, false},
         {"a program whose vertex add is an unclamped v_sad_u32", SadCode, false, false},

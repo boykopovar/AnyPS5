@@ -220,6 +220,29 @@ int IndexProvenanceAdmission() {
         auto execAll = baseline;
         execAll.insert(execAll.begin(), 0xbefe04c1u);
         accepted("all lanes enabled before offset adds", execAll, 12u, {28u});
+        const auto laneProlog = [&](const char* label, std::initializer_list<std::uint32_t> instruction) {
+            std::vector<std::uint32_t> code(instruction);
+            code.insert(code.end(), baseline.begin(), baseline.end());
+            const auto plan = analyze(code);
+            if (plan.loads.size() == 1 && plan.vertexOffsetSgpr == 16 && plan.instanceOffsetSgpr == 17 && !plan.vertexOffsetShared && !plan.instanceOffsetShared && !plan.vertexIndexObserved && !plan.instanceIndexObserved) return;
+            std::fprintf(stderr, "wave%u: %s lost the lift or folding: loads=%zu vertex=%d instance=%d shared=%d/%d observed=%d/%d\n", wave, label, plan.loads.size(), plan.vertexOffsetSgpr, plan.instanceOffsetSgpr, plan.vertexOffsetShared, plan.instanceOffsetShared, plan.vertexIndexObserved, plan.instanceIndexObserved);
+            ++failures;
+        };
+        if (wave == 32u) {
+            laneProlog("wave32 entry lane mask move", {0xbefe03c1u});
+            laneProlog("wave32 entry lane mask shift", {0x907e02c1u});
+            laneProlog("wave32 entry lane mask bitfield", {0x927e8002u});
+        } else {
+            laneProlog("wave64 entry lane mask shift", {0x90fe02c1u});
+            laneProlog("wave64 entry lane mask bitfield", {0x92fe8002u});
+            laneProlog("wave64 entry lane mask shift from vcc", {0x90fe6ac1u});
+        }
+        if (wave == 64u) {
+            prefixRejected("wave32 lane mask move at wave64", {0xbefe03c1u});
+            prefixRejected("wave32 lane mask shift at wave64", {0x907e02c1u});
+            prefixRejected("wave32 lane mask bitfield at wave64", {0x927e8002u});
+        }
+        prefixRejected("partial EXEC mask before offset adds", {0x87fe027eu});
         auto carryAdds = baseline;
         carryAdds.erase(carryAdds.begin(), carryAdds.begin() + 2);
         carryAdds.insert(carryAdds.begin(), {0xd70f7d05u, 0x00020a10u, 0xd70f7d08u, 0x00021011u});

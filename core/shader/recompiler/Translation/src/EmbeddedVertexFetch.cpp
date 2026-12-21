@@ -408,10 +408,26 @@ bool writesExec(const RdnaInstruction& inst) {
     }
 }
 
-bool setsExecAllOnes(const RdnaInstruction& inst) {
+bool setsEntryLaneMask(const RdnaInstruction& inst, std::uint32_t waveSize) {
+    if (inst.destination.kind != RdnaOperandKind::ExecLo) return false;
     const bool allOnes = inst.source0.kind == RdnaOperandKind::IntegerInlineConstant && inst.source0.signedVal == -1;
-    if (!allOnes || inst.destination.kind != RdnaOperandKind::ExecLo) return false;
-    return inst.op == RdnaOpcode::SMovB64;
+    const bool zero = inst.source1.kind == RdnaOperandKind::IntegerInlineConstant && inst.source1.signedVal == 0;
+    switch (inst.op) {
+    case RdnaOpcode::SMovB64:
+        return allOnes;
+    case RdnaOpcode::SMovB32:
+        return waveSize == 32u && allOnes;
+    case RdnaOpcode::SLshrB64:
+        return allOnes && isScalarOperand(inst.source1);
+    case RdnaOpcode::SBfmB64:
+        return isScalarOperand(inst.source0) && zero;
+    case RdnaOpcode::SLshrB32:
+        return waveSize == 32u && allOnes && isScalarOperand(inst.source1);
+    case RdnaOpcode::SBfmB32:
+        return waveSize == 32u && isScalarOperand(inst.source0) && zero;
+    default:
+        return false;
+    }
 }
 
 bool writesSgprMask(const RdnaInstruction& inst, std::uint32_t sgpr, std::uint32_t waveSize) {
@@ -464,7 +480,7 @@ bool hasInitialEmbeddedIndices(const RdnaProgram& program, const EmbeddedFetchPl
     for (const auto& inst : program.instructions) {
         if (inst.programCounter > lastLoad) break;
         if (leavesStraightLine(inst)) return false;
-        if (writesExec(inst) && !setsExecAllOnes(inst)) return false;
+        if (writesExec(inst) && !(provenLoads == 0u && setsEntryLaneMask(inst, waveSize))) return false;
         if (inst.family == RdnaInstructionFamily::MIMG && (inst.rawWords[0] & 0x00030000u) != 0u) return false;
         if ((inst.family == RdnaInstructionFamily::MUBUF || inst.family == RdnaInstructionFamily::MTBUF) && (inst.rawWords[1] & 0x00800000u) != 0u) return false;
         const auto load = std::find_if(plan.loads.begin(), plan.loads.end(), [&](const auto& item) { return item.programCounter == inst.programCounter; });
@@ -803,7 +819,7 @@ EmbeddedFetchPlan EmbeddedVertexFetchAnalyzer::Analyze(const RdnaProgram& progra
         if (add == program.instructions.end() || add->destination.reg != indexVgpr || add->destination.clamp || add->clampResult) return true;
         if (std::any_of(program.instructions.begin(), program.instructions.end(), [&](const RdnaInstruction& inst) { return inst.programCounter != add->programCounter && writesSgprMask(inst, static_cast<std::uint32_t>(sgpr), waveSize); })) return true;
         const auto reg = add->destination.reg;
-        if (std::any_of(program.instructions.begin(), add, [&](const RdnaInstruction& inst) { return (writesExec(inst) && !setsExecAllOnes(inst)) || mayReachVgpr(inst, reg); })) return true;
+        if (std::any_of(program.instructions.begin(), add, [&](const RdnaInstruction& inst) { return (writesExec(inst) && !setsEntryLaneMask(inst, waveSize)) || mayReachVgpr(inst, reg); })) return true;
         return carryObserved(program, static_cast<std::size_t>(add - program.instructions.begin()), waveSize);
     };
     plan.vertexIndexObserved = observed(plan.vertexOffsetSgpr, vertexAddPcs, kVertexIndexVgpr);
