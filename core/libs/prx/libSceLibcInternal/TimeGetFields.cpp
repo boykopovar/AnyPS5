@@ -38,7 +38,8 @@ void CopyIn(void* destination, const void* source, std::size_t bytes, const char
 
 void CopyOut(void* destination, const void* source, std::size_t bytes, const char* caller, const char* what) {
     const int savedErrno = errno;
-    const bool copied = GuestCopyOut_nid_no_patch(destination, source, bytes);
+    const bool writable = bytes == 0 || GuestWritable_nid_no_patch(destination, bytes);
+    const bool copied = writable && GuestCopyOut_nid_no_patch(destination, source, bytes);
     errno = savedErrno;
     if (!copied) throw std::invalid_argument(std::string(caller) + ": unwritable " + what);
 }
@@ -1010,6 +1011,11 @@ std::size_t APS5_VABI _ZNSt8time_getIwSt19istreambuf_iteratorIwSt11char_traitsIw
                 name = Load<const char*>(&implementation->name, __func__, "locale name");
                 if (name == nullptr) name = "";
             }
+            const int savedErrno = errno;
+            struct ErrnoRestore {
+                int value;
+                ~ErrnoRestore() { errno = value; }
+            } restore{savedErrno};
             struct FacetGuard {
                 void* ptr;
                 ~FacetGuard() {
