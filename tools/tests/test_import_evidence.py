@@ -1,6 +1,7 @@
 import contextlib
 import io
 import os
+import subprocess
 import sys
 import unittest
 from pathlib import Path
@@ -123,6 +124,16 @@ class ImportEvidenceTests(unittest.TestCase):
         for change in (dict(run_attempt=2), dict(run_id=15), dict(head_sha=OTHER)):
             with patch.dict(self.jobs[1], change):
                 self.assertEqual(self.render(), [])
+
+    @patch.dict(os.environ, GITHUB_REPOSITORY="example/project")
+    def test_log_cli_versions(self):
+        raw = f"\x1b[36;1mcommand\x1b[0m\n{START}\n{END}".encode()
+        unsupported = subprocess.CalledProcessError(1, "gh", stderr=b"unknown flag: --allow-escape-sequences")
+        with patch.object(subprocess, "check_output", side_effect=[raw, unsupported, raw]) as command:
+            for _ in range(2):
+                self.assertEqual(evidence.audit_result(evidence.api("actions/jobs/2/logs")), "passed")
+            self.assertIn("--allow-escape-sequences", command.call_args_list[0].args[0])
+            self.assertNotIn("--allow-escape-sequences", command.call_args.args[0])
 
     def test_ctest_boundaries(self):
         failed = END.replace("Passed", "***Failed")

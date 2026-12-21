@@ -38,11 +38,17 @@ def api(path, *, data=None, pages=False):
         command.extend(["--paginate", "--slurp"])
     if data is not None:
         command.extend(["--input", "-", "--silent"])
+    if path.endswith("/logs"):
+        try:
+            raw = subprocess.check_output([*command, "--allow-escape-sequences"], stderr=subprocess.PIPE, timeout=60)
+        except subprocess.CalledProcessError as error:
+            if b"unknown flag: --allow-escape-sequences" not in error.stderr:
+                raise
+            raw = subprocess.check_output(command, stderr=subprocess.PIPE, timeout=60)
+        return [re.sub(r"^\d{4}-\d\d-\d\dT[0-9:.]+Z\s+", "", line).strip()
+                for line in raw.decode(errors="replace").splitlines()]
     result = subprocess.run(command, input=json.dumps(data).encode() if data else None,
                             capture_output=True, check=True, timeout=60)
-    if path.endswith("/logs"):
-        return [re.sub(r"^\d{4}-\d\d-\d\dT[0-9:.]+Z\s+", "", line).strip()
-                for line in result.stdout.decode(errors="replace").splitlines()]
     if data is None:
         return json.loads(result.stdout)
 
