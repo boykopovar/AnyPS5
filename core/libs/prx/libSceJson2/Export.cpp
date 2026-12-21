@@ -2845,7 +2845,7 @@ private:
                 if (peek() >= 0 && peek() == ']') { take(); --depth; return true; }
                 for (;;) {
                     if (!out.array->items) throw GuestOutOfMemory{};
-                    if (!out.array->items->head) NotImplemented_nid_no_patch(__func__);
+                    if (!out.array->items->head) GuestFault_nid_no_patch(__func__);
                     Value placeholder{};
                     AppendArray(out.array, &placeholder);
                     if (AllocationOperation::Failed()) return false;

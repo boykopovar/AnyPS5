@@ -9,6 +9,7 @@
 #include <initializer_list>
 #include <map>
 #include <stdexcept>
+#include <string_view>
 
 using namespace SceJson2;
 
@@ -130,7 +131,7 @@ static void CheckParserCleanup(ParserTrace& live, std::size_t baseline) {
         {"{\"a\":[1]}x", true, "{\"a\":[1]}"},
         {"[{\"a\":[1]}", false, "[{\"a\":[1]}]"},
     };
-    unsigned failures = 0, refusals = 0;
+    unsigned failures = 0, faults = 0;
     for (bool callback : {false, true}) for (const auto& test : cases) {
         bool completed = false;
         for (int budget = 0; budget < 128 && !completed; ++budget) {
@@ -140,20 +141,21 @@ static void CheckParserCleanup(ParserTrace& live, std::size_t baseline) {
             const char* cursor = test.document;
             live.budget = budget;
             int status = 0;
-            bool refused = false;
+            bool faulted = false;
             try {
                 status = callback ? _ZN3sce4Json6Parser5parseERNS0_5ValueEPFiRcPvES5_(&value, ReadNext, &cursor) : Parse(value, test.document);
             } catch (const std::runtime_error& error) {
-                if (std::strcmp(error.what(), "value not implemented") != 0 || live.notifications == notifications)
+                const bool sentinelFault = std::string_view(error.what()).starts_with("value called with an input the console module faults on");
+                if (!sentinelFault || live.notifications == notifications)
                     std::fprintf(stderr, "Parser document=%s callback=%d budget=%d refusal=%s\n", test.document, callback, budget, error.what());
-                Require(std::strcmp(error.what(), "value not implemented") == 0 && live.notifications != notifications,
-                        "Only the documented allocation-failed array-sentinel path may refuse parsing");
-                refused = true;
-                ++refusals;
+                Require(sentinelFault && live.notifications != notifications,
+                        "Only the documented allocation-failed array-sentinel path may fault");
+                faulted = true;
+                ++faults;
             }
             live.budget = -1;
             const bool failed = live.notifications != notifications;
-            if (!refused) {
+            if (!faulted) {
                 const int expected = failed ? static_cast<int>(0x80848102) : test.valid ? 0 : callback ? -1 : static_cast<int>(0x80848101);
                 Require(status == expected, "Guest allocation and syntax failures must retain their public status");
                 CheckOwnedTree(value, nullptr, failed);
@@ -177,8 +179,8 @@ static void CheckParserCleanup(ParserTrace& live, std::size_t baseline) {
         Require(completed, "Every document and reader must reach its allocation-complete result");
     }
     CleanupDocument = nullptr;
-    Require(failures != 0, "Parser cleanup must exercise guest allocation failures");
-    std::printf("Parser cleanup: %u guest allocation failures, %u documented sentinel refusals, no leaks\n", failures, refusals);
+    Require(failures != 0 && faults != 0, "Parser cleanup must exercise guest allocation failures and the reference sentinel fault");
+    std::printf("Parser cleanup: %u guest allocation failures, %u documented sentinel faults, no leaks\n", failures, faults);
 }
 int main() {
     JsonTest::Allocator allocator;
