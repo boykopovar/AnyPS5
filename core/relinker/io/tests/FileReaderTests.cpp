@@ -32,6 +32,9 @@ void requireError(const TAction& action, const std::string& message) {
 void prefixes(const std::filesystem::path& path, const Bytes& expected) {
     const Io::FileReader reader;
     const auto name = Io::Utf8Path(path);
+    require(reader.ReadLimited(name, expected.size()) == expected, "Incorrect bounded read at exact size");
+    if (!expected.empty())
+        requireError([&] { reader.ReadLimited(name, expected.size() - 1); }, "File exceeds input limit: " + name);
     const auto maximum = static_cast<std::size_t>(std::numeric_limits<std::streamsize>::max());
     for (const std::size_t limit : {std::size_t{0}, std::size_t{1}, std::size_t{2}, std::size_t{4095},
             std::size_t{4096}, std::size_t{4097}, std::size_t{8191}, std::size_t{8192}, std::size_t{8193},

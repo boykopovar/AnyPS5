@@ -126,7 +126,7 @@ std::string ModuleStem(std::string name, const bool windows) {
 
 }
 
-std::vector<GuestArtifact> GuestModuleBuilder::Build(const std::filesystem::path& inputPath, const std::filesystem::path& outputPath, Domain::SysVDynamicSection& dynamic, const bool windows, const bool macos, const bool toIntel, const Codegen::Amd64OnlyTarget target, ISyscallScanner& syscallScanner, const bool lazyBinding, const bool omitUnavailableDependencies, const std::string& runPath, const std::set<std::string>& excludedModules, const std::filesystem::path& root, const std::vector<std::filesystem::path>& runtimeDirectories, std::vector<GuestModuleInput> modules, Domain::IProgress& progress, const bool functionSymbolRoots, const std::set<std::string>& executableModuleNames, const bool rosettaReportHostFeatures) const {
+std::vector<GuestArtifact> GuestModuleBuilder::Build(const std::filesystem::path& inputPath, const std::filesystem::path& outputPath, Domain::SysVDynamicSection& dynamic, const bool windows, const bool macos, const bool toIntel, const Codegen::Amd64OnlyTarget target, ISyscallScanner& syscallScanner, const bool lazyBinding, const bool omitUnavailableDependencies, const std::string& runPath, const std::set<std::string>& excludedModules, const std::filesystem::path& root, const std::vector<std::filesystem::path>& runtimeDirectories, std::vector<GuestModuleInput> modules, Domain::IProgress& progress, const bool functionSymbolRoots, const std::set<std::string>& executableModuleNames, const bool rosettaReportHostFeatures, const std::vector<std::string>& unavailableModules) const {
     std::vector<std::filesystem::path> paths;
     std::map<std::filesystem::path, GuestImage> discovered;
     const auto normalizedInput = Io::NormalizePath(inputPath);
@@ -171,8 +171,7 @@ std::vector<GuestArtifact> GuestModuleBuilder::Build(const std::filesystem::path
     };
     std::sort(paths.begin(), paths.end());
     paths.erase(std::unique(paths.begin(), paths.end()), paths.end());
-    if (paths.empty()) return {};
-    if (lazyBinding) throw Domain::RelinkerException("Guest modules require eager binding; --lazy-binding is incompatible");
+    if (!paths.empty() && lazyBinding) throw Domain::RelinkerException("Guest modules require eager binding; --lazy-binding is incompatible");
     std::vector<GuestImage> images;
     std::unordered_map<std::string, std::vector<GuestExport>> exports;
     std::map<std::string, std::set<std::size_t>> sharedExports;
@@ -234,6 +233,13 @@ std::vector<GuestArtifact> GuestModuleBuilder::Build(const std::filesystem::path
         const auto file = windowsGuestFiles.find(FoldFilename(name));
         return file == windowsGuestFiles.end() ? guestNames.end() : guestNames.emplace(name, file->second).first;
     };
+    std::set<std::string> unavailableNames;
+    std::set<std::string> unavailableStems;
+    for (const auto& name : unavailableModules) {
+        unavailableNames.insert(windows ? FoldFilename(name) : name);
+        const auto stem = ModuleStem(name, windows);
+        if (!stem.empty()) unavailableStems.insert(stem);
+    }
     const auto resolveIdentity = [&](const std::string& name) {
         if (findGuest(name) != guestNames.end()) return;
         std::size_t match = images.size();
@@ -244,9 +250,13 @@ std::vector<GuestArtifact> GuestModuleBuilder::Build(const std::filesystem::path
             match = index;
         }
         if (match != images.size()) guestNames.emplace(name, match);
+        else if (!unavailableNames.empty() && !excludedModules.contains(name) &&
+                 (unavailableNames.contains(windows ? FoldFilename(name) : name) || unavailableStems.contains(ModuleStem(name, windows))))
+            throw Domain::RelinkerException("Required SELF module unavailable: " + name);
     };
     for (const auto& name : missingNeeded) resolveIdentity(name);
     for (const auto& image : images) for (const auto& name : image.Dependencies) resolveIdentity(name);
+    if (paths.empty()) return {};
     const auto rejectSharedImport = [&](const std::string& name, const std::string& importer, const std::set<std::size_t>* scope = nullptr) {
         const auto shared = sharedExports.find(name);
         if (shared == sharedExports.end()) return;

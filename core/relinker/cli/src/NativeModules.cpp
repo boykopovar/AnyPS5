@@ -111,7 +111,7 @@ NativeModules ReadModules(const std::filesystem::path& inputPath, const std::fil
         directories.push_back(directory);
         runtimeDirectories.push_back(directory);
     }
-    std::vector<std::filesystem::path> paths;
+    std::vector<std::pair<std::filesystem::path, bool>> paths;
     std::set<std::string> unmatchedExclusions = excludedModules;
     for (const auto& directory : directories) {
         if (!std::filesystem::is_directory(directory)) throw Domain::RelinkerException("Guest module path is not a directory: " + Io::Utf8Path(directory));
@@ -128,7 +128,7 @@ NativeModules ReadModules(const std::filesystem::path& inputPath, const std::fil
                 std::cout << "Skipping unreadable file: " << entry.path().lexically_relative(root).generic_string() << '\n';
                 continue;
             }
-            if (header->Elf || header->Self) paths.push_back(entry.path());
+            if (header->Elf || header->Self) paths.emplace_back(entry.path(), header->Self);
         }
     }
     if (!unmatchedExclusions.empty()) throw Domain::RelinkerException("Excluded guest module file not found: " + *unmatchedExclusions.begin());
@@ -137,18 +137,26 @@ NativeModules ReadModules(const std::filesystem::path& inputPath, const std::fil
     result.Root = root;
     result.Directories = std::move(directories);
     result.RuntimeDirectories = std::move(runtimeDirectories);
-    for (const auto& path : paths) {
-        auto bytes = Io::FileReader().Read(Io::Utf8Path(path));
-        if (SelfReader::IsSelf(bytes)) {
-            try {
-                bytes = SelfReader::Unwrap(bytes);
-            } catch (const Domain::RelinkerException& error) {
-                std::cout << "Skipping SELF container: " << path.lexically_relative(root).generic_string()
-                          << " (" << error.what() << ")\n";
-                continue;
-            }
+    for (const auto& [path, self] : paths) {
+        if (!self) {
+            result.Modules.push_back({path, Io::FileReader().Read(Io::Utf8Path(path))});
+            continue;
         }
-        result.Modules.push_back({path, std::move(bytes)});
+        constexpr std::size_t limit = 512u << 20;
+        bool loaded = false;
+        try {
+            const auto bytes = Io::FileReader().ReadLimited(Io::Utf8Path(path), limit);
+            loaded = true;
+            result.Modules.push_back({path, SelfReader::Unwrap(bytes)});
+        } catch (const Domain::RelinkerException& error) {
+            if (!loaded) result.UnavailableModules.push_back(Io::Utf8Path(path.filename()));
+            std::cout << "Skipping SELF container: " << path.lexically_relative(root).generic_string()
+                      << " (" << error.what() << ")\n";
+        } catch (const std::bad_alloc&) {
+            result.UnavailableModules.push_back(Io::Utf8Path(path.filename()));
+            std::cout << "Skipping SELF container: " << path.lexically_relative(root).generic_string()
+                      << " (insufficient memory)\n";
+        }
     }
     for (const auto& [copy, kept, match] : RemoveBackupCopies(result.Modules))
         std::cout << "Skipping backup copy: " << copy.lexically_relative(root).generic_string() << " (" << match << " as "

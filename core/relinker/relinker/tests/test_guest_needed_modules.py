@@ -129,6 +129,21 @@ def check_needed_outside(relinker, work):
         assert convert(case, [*options, "--module-dir", nested]) == []
         assert (case / "app0" / nested / "needed.sprx.guest.prx").is_file()
 
+    case = work / "oversized-self"
+    (case / "sce_module").mkdir(parents=True)
+    oversized = case / "sce_module" / "extra.prx"
+    with oversized.open("wb") as stream:
+        stream.write(self_container)
+        stream.truncate((512 << 20) + 1)
+    assert convert(case) == []
+    oversized.rename(case / "sce_module" / "needed.sprx")
+    result = subprocess.run([str(relinker), str(case / "input.elf"), str(case / "required.elf")],
+                            capture_output=True, text=True, timeout=30)
+    assert result.returncode != 0 and "Required SELF module unavailable: needed.prx" in result.stderr, result.stderr
+    assert not (case / "required.elf").exists()
+    (case / "sce_module" / "needed.prx").write_bytes(sce_module)
+    assert convert(case) == []
+
     case = work / "outside-two-copies"
     (case / "sce_module").mkdir(parents=True)
     for name in ("first", "second"):

@@ -144,6 +144,7 @@ ConvertedExecutable Convert(const Cli::Args& args, const std::string& inputPath,
         modules = Cli::ReadModules(Io::NormalizePath(Io::AbsolutePath(Io::NativePath(args.inputPath))), Io::NativePath(args.sceModulePath), args.excludedSceModules, args.moduleDirectories);
         input.ModuleRoot = modules.Root;
         input.Modules = std::move(modules.Modules);
+        input.UnavailableModules = std::move(modules.UnavailableModules);
         input.RuntimeDirectories = modules.RuntimeDirectories;
     }
     const auto iconPath = Io::NativePath(args.inputPath).parent_path() / "sce_sys" / "icon0.png";
