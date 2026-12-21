@@ -214,7 +214,7 @@ private:
     void runQueueCensus();
     void stopQueueCensus();
     void reportQueueCensus(const char* reason, bool failing);
-    void reserveOutputs(Submission& submission);
+    void reserveOutputs(Submission& submission, const std::map<std::uint32_t, std::shared_ptr<IVideoOutput>>* submittedTo = nullptr);
     void executeRewindTail(const Submission& stalled);
     void enqueue(Submission submission);
     void noteHeldAtSubmit(Submission& submission, std::size_t cursor);
