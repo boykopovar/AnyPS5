@@ -296,10 +296,13 @@ void PipelineCache::save(bool final, bool waitForPipelines, bool periodic) try {
     if (path.empty() || !saving) return;
     copiedBytes.store(0, std::memory_order_relaxed);
     const bool retried = skippedSave.exchange(false, std::memory_order_acq_rel);
+    const bool explicitRetry = pendingExplicitSave.exchange(false, std::memory_order_acq_rel);
+    const bool periodicWork = periodic && !explicitRetry;
     const auto skipped = [&] {
         if (waitForPipelines) return;
         {
             std::lock_guard guard(mutex);
+            if (!periodicWork) pendingExplicitSave.store(true, std::memory_order_release);
             skippedSave.store(true, std::memory_order_release);
         }
         wake.notify_all();
@@ -316,7 +319,7 @@ void PipelineCache::save(bool final, bool waitForPipelines, bool periodic) try {
         }
         if (getData(context.device, cache, &liveBytes, nullptr) != VK_SUCCESS || liveBytes == 0) return;
     }
-    if (periodic && !explicitSaveInterval()) {
+    if (periodicWork && !explicitSaveInterval()) {
         const auto now = std::chrono::steady_clock::now();
         if (liveBytes != observedBytes) {
             observedBytes = liveBytes;

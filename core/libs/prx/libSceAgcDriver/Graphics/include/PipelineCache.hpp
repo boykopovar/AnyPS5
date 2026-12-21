@@ -89,6 +89,7 @@ private:
     std::condition_variable wake;
     bool stopping = false;
     std::atomic<bool> skippedSave{false};
+    std::atomic<bool> pendingExplicitSave{false};
     std::size_t observedBytes = 0;
     std::chrono::steady_clock::time_point growthSince{};
     std::chrono::steady_clock::time_point lastSavedAt{};

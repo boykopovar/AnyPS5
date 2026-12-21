@@ -493,7 +493,7 @@ int main(int argc, char** argv) {
     const std::string_view writer = concurrentSave ? argv[2] : "";
     if (concurrentSave) Check(writer == "first" || writer == "second", "expected first or second cache writer");
     const std::string_view mode(argv[1]);
-    Check(mode == "startup" || mode == "now" || mode == "busy" || mode == "destructor" || mode == "worker" || mode == "interval-on" || mode == "interval-off" || mode == "interval-size" || mode == "interval-bytes" || mode == "read-retry" || mode == "first-save" || mode == "external-merge" || mode == "unloadable-data" || mode == "mapped" || mode == "mapped-low-memory" || mode == "mapped-sweep-retry" || mode == "mapped-default" || mode == "mapped-no-slot" || mode == "mapped-no-protection" || mode == "mapped-no-helper" || mode == "mapped-working-set" || mode == "mapped-stress" || mode == "mapped-starved" || mode == "put-off" || mode == "setting" || mode == "periodic-debounce", "unknown mode");
+    Check(mode == "startup" || mode == "now" || mode == "busy" || mode == "destructor" || mode == "worker" || mode == "interval-on" || mode == "interval-off" || mode == "interval-size" || mode == "interval-bytes" || mode == "read-retry" || mode == "first-save" || mode == "external-merge" || mode == "unloadable-data" || mode == "mapped" || mode == "mapped-low-memory" || mode == "mapped-sweep-retry" || mode == "mapped-default" || mode == "mapped-no-slot" || mode == "mapped-no-protection" || mode == "mapped-no-helper" || mode == "mapped-working-set" || mode == "mapped-stress" || mode == "mapped-starved" || mode == "put-off" || mode == "setting" || mode == "periodic-debounce" || mode == "explicit-retry", "unknown mode");
     if (mode == "periodic-debounce") {
         constexpr std::size_t mib = std::size_t{1} << 20u;
         const auto due = [](std::size_t live, std::size_t settled, std::size_t observed, int growthSeconds, int saveSeconds) {
@@ -683,6 +683,21 @@ int main(int argc, char** argv) {
         cache.reset();
         Check(caches.empty(), "the first-save test leaked Vulkan objects");
         std::puts("first-save: the save after a cache's first one in a new folder wrote the file without reading it back");
+        return 0;
+    }
+    if (mode == "explicit-retry") {
+        const auto before = Read(file).size();
+        Grow(cache->Handle(), 96);
+        {
+            auto use = cache->Synchronization().LockForPipelineUse();
+            cache->SaveUnlessBusy();
+        }
+        const auto deadline = std::chrono::steady_clock::now() + 3s;
+        while (Read(file).size() == before && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(20ms);
+        Check(Read(file).size() == 24 + 96, "an explicit SaveUnlessBusy retry was delayed by the periodic debounce");
+        cache.reset();
+        Check(caches.empty(), "the explicit retry test leaked Vulkan objects");
+        std::puts("explicit-retry: a skipped explicit save was retried without periodic debounce");
         return 0;
     }
     if (mode == "external-merge") {
