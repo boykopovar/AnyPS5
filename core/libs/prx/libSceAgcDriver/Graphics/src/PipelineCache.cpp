@@ -92,6 +92,11 @@ std::optional<std::uint64_t> setting(const char* name, const char* text, unsigne
     return value;
 }
 
+bool explicitSaveInterval() {
+    constexpr auto name = "APS5_PIPELINE_CACHE_SAVE_INTERVAL_S";
+    return setting(name, std::getenv(name), 0u, 4u).has_value();
+}
+
 std::uint64_t saveReserveBytes(const HostMemory& memory) {
     const auto value = setting("APS5_PIPELINE_CACHE_SAVE_FREE_MB", std::getenv("APS5_PIPELINE_CACHE_SAVE_FREE_MB"), 20u, 0u);
     return value.has_value() ? *value : std::min(LargestDefaultReserveBytes, memory.installed / 16u);
@@ -161,6 +166,10 @@ PipelineCache::PipelineCache(const Context& context, const VkPhysicalDevicePrope
         result = create(context.device, &info, nullptr, &cache);
     }
     Check(result, "vkCreatePipelineCache");
+    const auto now = std::chrono::steady_clock::now();
+    observedBytes = settledBytes;
+    growthSince = now;
+    lastSavedAt = now;
     try {
         if (!path.empty() && saving) saver = Libc::StartHostThread([this] { run(); });
     } catch (...) {
@@ -273,7 +282,17 @@ void PipelineCache::load(std::vector<std::byte>& initialData) {
     std::fprintf(stderr, "[pipeline-cache] loaded %.1f KiB from %s\n", static_cast<double>(initialData.size()) / 1024.0, path.string().c_str());
 }
 
-void PipelineCache::save(bool final, bool waitForPipelines) try {
+bool PipelineCache::PeriodicSaveDue(std::size_t liveBytes, std::size_t settledBytes, std::size_t observedBytes,
+    std::chrono::steady_clock::duration sinceGrowth, std::chrono::steady_clock::duration sinceSave) {
+    if (sinceSave >= std::chrono::seconds(LongestSaveIntervalSeconds)) return true;
+    if (liveBytes <= settledBytes) return true;
+    if (liveBytes != observedBytes) return false;
+    if (sinceGrowth < std::chrono::seconds(QuietSaveSeconds)) return false;
+    if (liveBytes - settledBytes >= GrowthSaveBytes) return true;
+    return sinceSave >= std::chrono::seconds(MinimumPeriodicSeconds);
+}
+
+void PipelineCache::save(bool final, bool waitForPipelines, bool periodic) try {
     if (path.empty() || !saving) return;
     copiedBytes.store(0, std::memory_order_relaxed);
     const bool retried = skippedSave.exchange(false, std::memory_order_acq_rel);
@@ -296,6 +315,14 @@ void PipelineCache::save(bool final, bool waitForPipelines) try {
             return;
         }
         if (getData(context.device, cache, &liveBytes, nullptr) != VK_SUCCESS || liveBytes == 0) return;
+    }
+    if (periodic && !explicitSaveInterval()) {
+        const auto now = std::chrono::steady_clock::now();
+        if (liveBytes != observedBytes) {
+            observedBytes = liveBytes;
+            growthSince = now;
+        }
+        if (!PeriodicSaveDue(liveBytes, settledBytes, observedBytes, now - growthSince, now - lastSavedAt)) return;
     }
 
     auto lockPath = path;
@@ -333,6 +360,10 @@ void PipelineCache::save(bool final, bool waitForPipelines) try {
     const auto settle = [&](const std::optional<FileHeader>& file) {
         settledBytes = liveBytes;
         settledFile = file;
+        const auto now = std::chrono::steady_clock::now();
+        observedBytes = liveBytes;
+        growthSince = now;
+        lastSavedAt = now;
     };
     auto disk = fileUnchanged ? File{} : readFile();
     if (disk.state == FileState::Unreadable) {
@@ -531,20 +562,26 @@ std::chrono::seconds PipelineCache::SaveInterval(std::uint64_t lastSaveBytes) {
 void PipelineCache::run() {
     std::unique_lock lock(mutex);
     const auto woken = [&] { return stopping || skippedSave.load(std::memory_order_acquire); };
+    unsigned skippedAttempt = 0;
     for (;;) {
         if (skippedSave.load(std::memory_order_acquire)) {
-            static_cast<void>(wake.wait_for(lock, std::chrono::milliseconds(SkippedSaveRetryMilliseconds), [&] { return stopping; }));
+            const auto shift = std::min(skippedAttempt, 5u);
+            const auto delay = std::chrono::milliseconds(std::min(SkippedSaveRetryMilliseconds << shift, MaxSkippedSaveRetryMilliseconds));
+            static_cast<void>(wake.wait_for(lock, delay, [&] { return stopping; }));
         } else {
             const auto interval = SaveInterval(copiedBytes.load(std::memory_order_relaxed));
+            const auto polling = !explicitSaveInterval() && interval.count() > 0 ? std::min(interval, std::chrono::seconds(QuietSaveSeconds)) : interval;
             bool interrupted = true;
-            if (interval.count() == 0) wake.wait(lock, woken);
-            else interrupted = wake.wait_for(lock, interval, woken);
+            if (polling.count() == 0) wake.wait(lock, woken);
+            else interrupted = wake.wait_for(lock, polling, woken);
             if (interrupted && !stopping) continue;
         }
         if (stopping) break;
         lock.unlock();
-        save(false, false);
+        save(false, false, true);
         lock.lock();
+        if (skippedSave.load(std::memory_order_acquire)) ++skippedAttempt;
+        else skippedAttempt = 0;
     }
 }
 

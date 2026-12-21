@@ -22,7 +22,8 @@ public:
     static constexpr int SaveIntervalSeconds = 10;
     static constexpr int LongestSaveIntervalSeconds = 300;
     static constexpr std::uint64_t PeriodicSaveBytesPerSecond = std::uint64_t{16} << 20u;
-    static constexpr int SkippedSaveRetryMilliseconds = 100;
+    static constexpr int SkippedSaveRetryMilliseconds = 500;
+    static constexpr int MaxSkippedSaveRetryMilliseconds = 10000;
     static constexpr std::uint64_t PutOffsBeforeForcedSave = 6;
 
     PipelineCache(const Context& context, const VkPhysicalDeviceProperties& properties, bool loadFromFile = true);
@@ -63,8 +64,13 @@ private:
     File readFile() const;
     std::optional<FileHeader> readHeader() const;
     void load(std::vector<std::byte>& initialData);
-    void save(bool final, bool waitForPipelines);
+    void save(bool final, bool waitForPipelines, bool periodic = false);
     static std::chrono::seconds SaveInterval(std::uint64_t lastSaveBytes);
+    static constexpr int QuietSaveSeconds = 10;
+    static constexpr std::uint64_t GrowthSaveBytes = std::uint64_t{32} << 20u;
+    static constexpr int MinimumPeriodicSeconds = 120;
+    static bool PeriodicSaveDue(std::size_t liveBytes, std::size_t settledBytes, std::size_t observedBytes,
+        std::chrono::steady_clock::duration sinceGrowth, std::chrono::steady_clock::duration sinceSave);
     void run();
 
     Context context;
@@ -83,6 +89,9 @@ private:
     std::condition_variable wake;
     bool stopping = false;
     std::atomic<bool> skippedSave{false};
+    std::size_t observedBytes = 0;
+    std::chrono::steady_clock::time_point growthSince{};
+    std::chrono::steady_clock::time_point lastSavedAt{};
     std::thread saver;
 };
 
@@ -95,6 +104,10 @@ struct PipelineCacheTestAccess {
     }
     static bool HasHeader(const PipelineCache& cache) {
         return cache.readHeader().has_value();
+    }
+    static bool PeriodicSaveDue(std::size_t liveBytes, std::size_t settledBytes, std::size_t observedBytes,
+        std::chrono::steady_clock::duration sinceGrowth, std::chrono::steady_clock::duration sinceSave) {
+        return PipelineCache::PeriodicSaveDue(liveBytes, settledBytes, observedBytes, sinceGrowth, sinceSave);
     }
 };
 

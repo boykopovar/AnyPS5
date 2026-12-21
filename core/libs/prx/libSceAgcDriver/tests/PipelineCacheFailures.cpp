@@ -493,7 +493,23 @@ int main(int argc, char** argv) {
     const std::string_view writer = concurrentSave ? argv[2] : "";
     if (concurrentSave) Check(writer == "first" || writer == "second", "expected first or second cache writer");
     const std::string_view mode(argv[1]);
-    Check(mode == "startup" || mode == "now" || mode == "busy" || mode == "destructor" || mode == "worker" || mode == "interval-on" || mode == "interval-off" || mode == "interval-size" || mode == "interval-bytes" || mode == "read-retry" || mode == "first-save" || mode == "external-merge" || mode == "unloadable-data" || mode == "mapped" || mode == "mapped-low-memory" || mode == "mapped-sweep-retry" || mode == "mapped-default" || mode == "mapped-no-slot" || mode == "mapped-no-protection" || mode == "mapped-no-helper" || mode == "mapped-working-set" || mode == "mapped-stress" || mode == "mapped-starved" || mode == "put-off" || mode == "setting", "unknown mode");
+    Check(mode == "startup" || mode == "now" || mode == "busy" || mode == "destructor" || mode == "worker" || mode == "interval-on" || mode == "interval-off" || mode == "interval-size" || mode == "interval-bytes" || mode == "read-retry" || mode == "first-save" || mode == "external-merge" || mode == "unloadable-data" || mode == "mapped" || mode == "mapped-low-memory" || mode == "mapped-sweep-retry" || mode == "mapped-default" || mode == "mapped-no-slot" || mode == "mapped-no-protection" || mode == "mapped-no-helper" || mode == "mapped-working-set" || mode == "mapped-stress" || mode == "mapped-starved" || mode == "put-off" || mode == "setting" || mode == "periodic-debounce", "unknown mode");
+    if (mode == "periodic-debounce") {
+        constexpr std::size_t mib = std::size_t{1} << 20u;
+        const auto due = [](std::size_t live, std::size_t settled, std::size_t observed, int growthSeconds, int saveSeconds) {
+            return PipelineCacheTestAccess::PeriodicSaveDue(live, settled, observed, std::chrono::seconds(growthSeconds), std::chrono::seconds(saveSeconds));
+        };
+        Check(!due(1 * mib, 0, 1 * mib, 5, 200), "a growing cache was saved before it was quiet");
+        Check(!due(1 * mib, 0, 0, 0, 200), "a newly observed size was taken as an already quiet cache");
+        Check(!due(1 * mib, 0, 1 * mib, 10, 119), "a small cache grew was saved before the minimum interval");
+        Check(due(1 * mib, 0, 1 * mib, 10, 120), "a quiet small growth was never saved after the minimum interval");
+        Check(due(33 * mib, 0, 33 * mib, 10, 10), "a growth over the growth threshold was not saved after quiet");
+        Check(!due(1 * mib, 0, 1 * mib, 5, 299), "continuous growth was saved before the hard interval");
+        Check(due(1 * mib, 0, 2 * mib, 5, 300), "continuous growth was never saved at the hard interval");
+        Check(due(1 * mib, 1 * mib, 1 * mib, 0, 0), "an unchanged cache was blocked from checking the file");
+        std::puts("periodic-debounce: growth waits for quiescence and the time or size threshold, with a hard ceiling");
+        return 0;
+    }
     if (mode == "put-off") {
         const std::uint64_t mib = std::uint64_t{1} << 20u;
         const auto limit = PipelineCache::PutOffsBeforeForcedSave;
