@@ -263,25 +263,31 @@ struct Allocator {
 
 void AllocationFailure(NewGlyph call) {
     Allocator allocator;
-    GuestLibrary library;
-    Require(FT_New_Library(&allocator.memory, &library.host) == 0, "create recording allocator library");
+    GuestLibrary* library = nullptr;
+    Require(FT_Init_FreeType_nid_postfix(&library) == 0, "register guest library for allocation failure");
+    const auto defaultHost = library->host;
+    FT_Library recordingHost = nullptr;
+    Require(FT_New_Library(&allocator.memory, &recordingHost) == 0, "create recording allocator library");
+    library->host = recordingHost;
     for (const auto format : {FT_GLYPH_FORMAT_BITMAP, FT_GLYPH_FORMAT_OUTLINE}) {
         allocator.fail = true;
         const auto live = allocator.live;
         const auto attempts = allocator.attempts;
         Output output;
         FT_Glyph native = reinterpret_cast<FT_Glyph>(output.glyph);
-        const auto expected = FT_New_Glyph(library.host, format, &native);
+        const auto expected = FT_New_Glyph(recordingHost, format, &native);
         Require(expected == FT_Err_Out_Of_Memory && native == nullptr, "native allocation failure clears output");
-        Require(call(&library, format, &output.glyph) == expected, "allocation failure error");
+        Require(call(library, format, &output.glyph) == expected, "allocation failure error");
         Require(output.glyph == nullptr && allocator.live == live && allocator.attempts >= attempts + 2, "failed allocation clears output and leaks no native glyph");
         output.Guards();
         allocator.fail = false;
-        Require(call(&library, format, &output.glyph) == 0, "creation succeeds after allocation failure");
+        Require(call(library, format, &output.glyph) == 0, "creation succeeds after allocation failure");
         FT_Done_Glyph_nid_postfix(output.glyph);
         Require(allocator.live == live, "successful glyph released through native allocator");
     }
-    Require(FT_Done_Library(library.host) == 0, "destroy recording allocator library");
+    library->host = defaultHost;
+    Require(FT_Done_Library(recordingHost) == 0, "destroy recording allocator library");
+    Require(FT_Done_FreeType_nid_postfix(library) == 0, "destroy registered guest library");
     Require(allocator.live == 0, "all native allocations released");
 }
 

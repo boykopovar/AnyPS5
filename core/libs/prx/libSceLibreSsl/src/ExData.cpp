@@ -31,10 +31,11 @@ std::array<std::vector<ExDataFunctions>, ClassCount> classes;
 std::mutex storeContextLock;
 int storeContextIndex = -1;
 
-int NewIndex(int classIndex, const ExDataFunctions& functions) {
+int NewIndex(int classIndex, const ExDataFunctions& functions, bool skipZero = false) {
     std::lock_guard lock(classesLock);
     auto& registered = classes[classIndex];
     try {
+        if (skipZero && registered.empty()) registered.push_back({});
         registered.push_back(functions);
     } catch (const std::bad_alloc&) {
         LibreSslPutError_nid_no_patch(CryptoLibrary, AnyFunction, MallocFailure);
@@ -90,6 +91,14 @@ int APS5_VABI SSL_get_ex_data_X509_STORE_CTX_idx_nid_postfix(void) {
 void APS5_VABI CRYPTO_cleanup_all_ex_data_nid_postfix(void) {
     std::lock_guard lock(classesLock);
     for (auto& registered : classes) std::vector<ExDataFunctions>().swap(registered);
+}
+
+int LibreSslNewSslExIndex_nid_no_patch(std::int64_t argl, void* argp, LibreSslExNew newFunction, LibreSslExDup dupFunction, LibreSslExFree freeFunction) {
+    return NewIndex(SslClass, {argl, argp, newFunction, dupFunction, freeFunction}, true);
+}
+
+int LibreSslNewSslContextExIndex_nid_no_patch(std::int64_t argl, void* argp, LibreSslExNew newFunction, LibreSslExDup dupFunction, LibreSslExFree freeFunction) {
+    return NewIndex(SslContextClass, {argl, argp, newFunction, dupFunction, freeFunction}, true);
 }
 
 bool LibreSslNewExData_nid_no_patch(int classIndex, void* object, LibreSslExData* data) {
