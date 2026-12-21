@@ -160,6 +160,15 @@ public:
 #endif
     }
 
+    unsigned char* NoAccess() const {
+        return data + bytes;
+    }
+
+    template <typename T>
+    T* Writable() const {
+        return reinterpret_cast<T*>(data);
+    }
+
 private:
     unsigned char* data = nullptr;
     std::size_t bytes = 0;
@@ -194,6 +203,41 @@ static void CheckGuestPointers() {
     std::uint64_t limbs[] = {0x2a};
     Bn badLimbs{reinterpret_cast<std::uint64_t*>(0x10), 1, 1, 0, 2};
     Rejects([&] { BN_print_nid_postfix(nullptr, &badLimbs); });
+    auto* unmappedCtx = reinterpret_cast<BnCtx*>(0x10);
+    errno = 71;
+    Require(Faults([&] { BN_CTX_start_nid_postfix(unmappedCtx); }, "BN_CTX_start_nid_postfix"));
+    Require(errno == 71);
+    errno = 71;
+    Require(Faults([&] { BN_CTX_end_nid_postfix(unmappedCtx); }, "BN_CTX_end_nid_postfix"));
+    Require(errno == 71);
+    {
+        GuardedPage page;
+        auto* inaccessibleCtx = reinterpret_cast<BnCtx*>(page.NoAccess());
+        errno = 71;
+        Require(Faults([&] { BN_CTX_start_nid_postfix(inaccessibleCtx); }, "BN_CTX_start_nid_postfix"));
+        Require(errno == 71);
+        errno = 71;
+        Require(Faults([&] { BN_CTX_end_nid_postfix(inaccessibleCtx); }, "BN_CTX_end_nid_postfix"));
+        Require(errno == 71);
+    }
+    {
+        GuardedPage page;
+        BnCtx* readOnlyCtx = page.Writable<BnCtx>();
+        new (readOnlyCtx) BnCtx();
+        readOnlyCtx->marks.push_back(0);
+        std::array<unsigned char, sizeof(BnCtx)> snapshot {};
+        std::memcpy(snapshot.data(), readOnlyCtx, sizeof(BnCtx));
+        page.ReadOnly();
+        errno = 71;
+        Require(Faults([&] { BN_CTX_start_nid_postfix(readOnlyCtx); }, "BN_CTX_start_nid_postfix"));
+        Require(errno == 71);
+        Require(std::memcmp(readOnlyCtx, snapshot.data(), sizeof(BnCtx)) == 0);
+        errno = 71;
+        Require(Faults([&] { BN_CTX_end_nid_postfix(readOnlyCtx); }, "BN_CTX_end_nid_postfix"));
+        Require(errno == 71);
+        Require(std::memcmp(readOnlyCtx, snapshot.data(), sizeof(BnCtx)) == 0);
+        readOnlyCtx->~BnCtx();
+    }
 
     {
         GuardedPage page;
@@ -460,8 +504,12 @@ static void CleanupFailures() {
     BN_CTX_end_nid_postfix(ctx);
     BN_CTX_free_nid_postfix(ctx);
     Require(heapBlocks == std::array<HeapBlock, 16>{});
+    errno = 71;
     Require(Faults([] { BN_CTX_start_nid_postfix(nullptr); }, "BN_CTX_start_nid_postfix"));
+    Require(errno == 71);
+    errno = 71;
     Require(Faults([] { BN_CTX_end_nid_postfix(nullptr); }, "BN_CTX_end_nid_postfix"));
+    Require(errno == 71);
     for (Operation operation : {Operation::Binary, Operation::Hexadecimal, Operation::Inverse}) {
         for (bool throwing : {false, true}) {
             CheckFault(operation, false, 1, throwing, false);

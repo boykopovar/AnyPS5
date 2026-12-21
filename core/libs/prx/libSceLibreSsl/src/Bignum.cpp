@@ -326,6 +326,15 @@ bool ApplyWord(Bignum* a, std::uint64_t w, bool subtract) {
     const Int sum = AddSigned(Load(a), word);
     return Store(a, sum.mag, sum.neg);
 }
+
+BignumContext& ValidatedContext(BignumContext* ctx, const char* function) {
+    const int savedErrno = errno;
+    const bool readable = ctx && GuestReadable_nid_no_patch(ctx, sizeof(BignumContext));
+    const bool writable = readable && GuestWritable_nid_no_patch(ctx, sizeof(BignumContext));
+    errno = savedErrno;
+    if (!writable) GuestFault_nid_no_patch(function);
+    return *ctx;
+}
 }
 
 extern "C" {
@@ -346,13 +355,12 @@ void APS5_VABI BN_CTX_free_nid_postfix(BignumContext* ctx) {
 }
 
 void APS5_VABI BN_CTX_start_nid_postfix(BignumContext* ctx) {
-    if (!ctx) GuestFault_nid_no_patch(__func__);
-    ctx->marks.push_back(0);
+    ValidatedContext(ctx, __func__).marks.push_back(0);
 }
 
 void APS5_VABI BN_CTX_end_nid_postfix(BignumContext* ctx) {
-    if (!ctx) GuestFault_nid_no_patch(__func__);
-    if (!ctx->marks.empty()) ctx->marks.pop_back();
+    BignumContext& context = ValidatedContext(ctx, __func__);
+    if (!context.marks.empty()) context.marks.pop_back();
 }
 
 Bignum* APS5_VABI BN_bin2bn_nid_postfix(const unsigned char* s, int len, Bignum* ret) {

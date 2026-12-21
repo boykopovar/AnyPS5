@@ -495,7 +495,14 @@ int APS5_VABI SSL_CTX_use_certificate_file_nid_postfix(LibreSslCtx* ctx, const c
 }
 
 LibreSslStack* APS5_VABI SSL_get_peer_cert_chain_nid_postfix(const LibreSslSsl* ssl) {
-    if (!ssl || !ssl->session) return nullptr;
+    if (!ssl) return nullptr;
+    const auto* const field = reinterpret_cast<const unsigned char*>(ssl) + offsetof(LibreSslSsl, session);
+    void* session = nullptr;
+    const int savedErrno = errno;
+    const bool copied = GuestCopyIn_nid_no_patch(&session, field, sizeof(session));
+    errno = savedErrno;
+    if (!copied) GuestFault_nid_no_patch(__func__);
+    if (!session) return nullptr;
     NotImplemented_nid_no_patch(__func__);
 }
 
