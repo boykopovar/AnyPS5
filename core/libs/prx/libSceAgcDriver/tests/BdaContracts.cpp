@@ -497,4 +497,34 @@ void RunBdaContractTests() {
         const auto loops = CallSites(shader, "write_bda_bytes");
         AgcDriver::Graphics::Require(lookups == 2u && loops == 1u, "the dword-by-dword fallback of a " + std::to_string(dwords) + "-dword write has " + std::to_string(lookups) + " write lookups and " + std::to_string(loops) + " byte-loop calls, not one dword store looped over its dwords");
     }
+    {
+        const BdaAbi::WrittenBlock highBlock{BdaAbi::SrtGuardWord - 1u, BdaAbi::WrittenMaxShift};
+        const auto decodedHigh = BdaAbi::DecodeWrittenBlock(BdaAbi::EncodeWrittenBlock(highBlock));
+        AgcDriver::Graphics::Require(decodedHigh.word == highBlock.word && decodedHigh.shift == highBlock.shift, "written-page block encoding did not round-trip a word index past 16 bits");
+        std::vector<BdaAbi::Range> tenThousand;
+        tenThousand.reserve(10000);
+        for (std::uint64_t index = 0; index < 10000; ++index) {
+            const auto begin = 0x100000000ULL + index * 0x10000ULL;
+            tenThousand.push_back({begin, begin + 0x8000ULL, 0x1000, BdaAbi::Write, 0});
+        }
+        BdaAbi::WrittenAssignment used{};
+        AgcDriver::Graphics::Require(BdaAbi::AssignWrittenBlocks(tenThousand.data(), tenThousand.size(), &used) && used.writable == 10000u && used.words <= BdaAbi::WrittenPoolWords, "AssignWrittenBlocks refused 10000 writable ranges");
+        auto expectedWord = BdaAbi::WrittenPoolWord;
+        for (const auto& range : tenThousand) {
+            const auto block = BdaAbi::DecodeWrittenBlock(range.written);
+            AgcDriver::Graphics::Require(block.word == expectedWord, "assigned written-page blocks for 10000 ranges overlap or leave gaps");
+            expectedWord += static_cast<std::uint32_t>(BdaAbi::WrittenBlockWords(range.begin, range.end, block.shift));
+        }
+        AgcDriver::Graphics::Require(expectedWord - BdaAbi::WrittenPoolWord == used.words, "assigned written-page word count disagrees with block spans");
+        std::vector<BdaAbi::Range> fullPool;
+        fullPool.reserve(BdaAbi::WrittenPoolWords + 1u);
+        for (std::uint64_t index = 0; index < BdaAbi::WrittenPoolWords; ++index) {
+            const auto begin = 0x100000000ULL + index * 0x10000ULL;
+            fullPool.push_back({begin, begin + 0x8000ULL, 0x1000, BdaAbi::Write, 0});
+        }
+        BdaAbi::WrittenAssignment fullUsed{};
+        AgcDriver::Graphics::Require(BdaAbi::AssignWrittenBlocks(fullPool.data(), fullPool.size(), &fullUsed) && fullUsed.words == BdaAbi::WrittenPoolWords, "AssignWrittenBlocks did not fill WrittenPoolWords exactly");
+        fullPool.push_back({0x200000000ULL, 0x200001000ULL, 0x1000, BdaAbi::Write, 0});
+        AgcDriver::Graphics::Require(!BdaAbi::AssignWrittenBlocks(fullPool.data(), fullPool.size()), "AssignWrittenBlocks accepted more writable ranges than WrittenPoolWords");
+    }
 }
