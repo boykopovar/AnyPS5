@@ -5169,8 +5169,8 @@ void viewPastLastMipTests(const Device& device, Recorder& recorder) {
 
 void surfaceKeyPitchAndGcnTests(const Device& device, Recorder& recorder) {
     const auto& base = device.GetContext();
-    if (base.hostImportAlignment == 0) {
-        std::cout << "host imports unavailable: SurfaceKey pitch and GCN layout tests skipped\n";
+    if (base.hostImportAlignment == 0 || !AgcDriver::GuestMemory::WriteWatched()) {
+        std::cout << "host imports or write watching unavailable: SurfaceKey pitch and GCN layout tests skipped\n";
         return;
     }
     constexpr std::uint32_t side = 64;
@@ -5306,6 +5306,7 @@ void surfaceKeyPitchAndGcnTests(const Device& device, Recorder& recorder) {
     Require(alias1 != aliasCompat && alias1 != alias2 && alias1->GuestBytes() == 65536u && aliasCompat->GuestBytes() == 65536u && alias2->GuestBytes() == 65536u, "mismatched 2-mip GCN alias fixtures did not have distinct 65536-byte images");
     const auto commands = recorder.Commands();
     recorder.Keep(alias1);
+    recorder.Keep(aliasCompat);
     const VkImageSubresourceRange aliasRange{VK_IMAGE_ASPECT_COLOR_BIT, 0u, 2u, 0u, 1u};
     const VkClearColorValue clearValue{{1.0f, 0.0f, 0.0f, 1.0f}};
     RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
@@ -5315,11 +5316,25 @@ void surfaceKeyPitchAndGcnTests(const Device& device, Recorder& recorder) {
     Require(StorageTexture::FindPending(alias1Desc.baseAddress, 65536u) == alias1, "pending GCN alias fixture was not marked pending");
     aliasCompat->Refresh();
     Require(StorageTexture::FindPending(alias1Desc.baseAddress, 65536u) == alias1, "compatible-layout control did not borrow the pending GCN surface");
+    Buffer aliasReadback(context, 8u, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+    const auto readbackCommands = recorder.Commands();
+    RecordMemoryBarrier(context, readbackCommands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+    VkBufferImageCopy aliasCopies[2]{};
+    aliasCopies[0].imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 0u, 1u};
+    aliasCopies[0].imageExtent = {1u, 1u, 1u};
+    aliasCopies[1].bufferOffset = 4u;
+    aliasCopies[1].imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 1u, 0u, 1u};
+    aliasCopies[1].imageExtent = {1u, 1u, 1u};
+    context.Function<PFN_vkCmdCopyImageToBuffer>("vkCmdCopyImageToBuffer")(readbackCommands, aliasCompat->Image(), VK_IMAGE_LAYOUT_GENERAL, aliasReadback.Handle(), 2u, aliasCopies);
+    RecordMemoryBarrier(context, readbackCommands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT);
     alias2->Refresh();
     Require(StorageTexture::FindPending(alias1Desc.baseAddress, 65536u) == nullptr, "Refresh borrowed a pending GCN surface with a different pitch and pow2Pad layout");
     recorder.Submit();
     device.WaitQueue();
     recorder.Sync();
+    std::array<std::uint32_t, 2> aliasTexels{};
+    std::memcpy(aliasTexels.data(), aliasReadback.Bytes().data(), sizeof(aliasTexels));
+    Require(aliasTexels[0] == 0xff0000ffu && aliasTexels[1] == 0xff0000ffu, "compatible-layout control did not receive the pending GCN surface contents");
 }
 
 void resourceReadTests(const Device& device, Recorder& recorder) {
