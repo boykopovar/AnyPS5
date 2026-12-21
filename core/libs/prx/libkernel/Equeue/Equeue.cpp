@@ -789,9 +789,7 @@ int APS5_VABI sceKernelWaitEqueue(KernelEqueue eq, KernelEvent* ev, int num, int
     if (ev == nullptr) {
         return fail(SCE_KERNEL_ERROR_EFAULT);
     }
-    if (out == nullptr) {
-        return SCE_KERNEL_ERROR_EINVAL;
-    }
+    if (out == nullptr) GuestFault_nid_no_patch(__func__);
     KernelUseconds localTimo{};
     if (timo != nullptr) {
         const int savedErrno = errno;

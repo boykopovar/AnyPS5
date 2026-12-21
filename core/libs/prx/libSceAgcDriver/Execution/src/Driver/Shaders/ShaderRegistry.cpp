@@ -1798,23 +1798,37 @@ std::shared_ptr<const ShaderRecompiler::SourceHandle> PrepareAtUse(const ShaderS
         return handle;
     }
     if (started) {
-        const auto owned = OwnRecompileRequest(source, source.context.memory);
-        SubmitLibraryPrebuild([job, owned] {
-            std::shared_ptr<const ShaderRecompiler::SourceHandle> handle;
-            std::exception_ptr failure;
-            try {
-                handle = PrepareShaderWithDiagnostics(owned->request);
-            } catch (...) {
-                failure = std::current_exception();
-            }
+        try {
+            const auto owned = OwnRecompileRequest(source, source.context.memory);
+            SubmitLibraryPrebuild([job, owned] {
+                std::shared_ptr<const ShaderRecompiler::SourceHandle> handle;
+                std::exception_ptr failure;
+                try {
+                    handle = PrepareShaderWithDiagnostics(owned->request);
+                } catch (...) {
+                    failure = std::current_exception();
+                }
+                {
+                    std::lock_guard lock(job->mutex);
+                    job->handle = std::move(handle);
+                    job->failure = failure;
+                    job->finished = true;
+                }
+                job->done.notify_all();
+            });
+        } catch (...) {
             {
                 std::lock_guard lock(job->mutex);
-                job->handle = std::move(handle);
-                job->failure = failure;
+                job->failure = std::current_exception();
                 job->finished = true;
             }
             job->done.notify_all();
-        });
+            {
+                std::lock_guard lock(pending.mutex);
+                if (const auto found = pending.byKey.find(id); found != pending.byKey.end() && found->second == job) pending.byKey.erase(found);
+            }
+            throw;
+        }
     }
     AwaitBackgroundJob(job->mutex, job->finished, job->waited);
     std::shared_ptr<const ShaderRecompiler::SourceHandle> handle;
@@ -2503,6 +2517,7 @@ public:
         }
         if (pools[0] != nullptr) pools[0]->Close(false);
         if (pools[1] != nullptr) pools[1]->Close(true);
+        MarkPreparationClosed();
     }
 
 private:
@@ -2805,32 +2820,42 @@ void LogRegistrationPrepareDeferred() {
 
 void PrepareRegisteredInBackground(std::shared_ptr<const ShaderSnapshot> snapshot, std::shared_ptr<RegisteredPreparation> plan) {
     const auto* preparedKey = snapshot->prepared.get();
-    SubmitRegistrationPreparation([snapshot = std::move(snapshot), plan = std::move(plan)] {
-        PerformanceContext timingContext(FrameTiming::Preparation());
-        std::vector<PreparedShaders::Entry> entries;
-        std::exception_ptr failure;
-        bool deferred = false;
-        try {
-            if (RegistrationPrepareWithinMemoryBudget()) entries = PrepareRegistered(*plan);
-            else deferred = true;
-        } catch (const std::exception& error) {
-            APS5_LOG_ERR("Shader 0x%llx snapshot=0x%llx could not be prepared after registration: %s", static_cast<unsigned long long>(snapshot->codeAddress), static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(snapshot.get())), error.what());
-            failure = std::current_exception();
-        } catch (...) {
-            failure = std::current_exception();
-        }
-        auto& prepared = *snapshot->prepared;
+    try {
+        SubmitRegistrationPreparation([snapshot, plan = std::move(plan)] {
+            PerformanceContext timingContext(FrameTiming::Preparation());
+            std::vector<PreparedShaders::Entry> entries;
+            std::exception_ptr failure;
+            bool deferred = false;
+            try {
+                if (RegistrationPrepareWithinMemoryBudget()) entries = PrepareRegistered(*plan);
+                else deferred = true;
+            } catch (const std::exception& error) {
+                APS5_LOG_ERR("Shader 0x%llx snapshot=0x%llx could not be prepared after registration: %s", static_cast<unsigned long long>(snapshot->codeAddress), static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(snapshot.get())), error.what());
+                failure = std::current_exception();
+            } catch (...) {
+                failure = std::current_exception();
+            }
+            auto& prepared = *snapshot->prepared;
+            {
+                std::lock_guard lock(prepared.mutex);
+                prepared.entries.insert(prepared.entries.end(), std::make_move_iterator(entries.begin()), std::make_move_iterator(entries.end()));
+                if (failure == nullptr && !deferred && !plan->abiKey.empty()) prepared.registeredAbis.push_back(std::move(plan->abiKey));
+                prepared.deferred = prepared.deferred || deferred;
+                prepared.failure = failure;
+                prepared.pending = false;
+            }
+            if (deferred) LogRegistrationPrepareDeferred();
+            prepared.settled.notify_all();
+        }, preparedKey);
+    } catch (...) {
         {
-            std::lock_guard lock(prepared.mutex);
-            prepared.entries.insert(prepared.entries.end(), std::make_move_iterator(entries.begin()), std::make_move_iterator(entries.end()));
-            if (failure == nullptr && !deferred && !plan->abiKey.empty()) prepared.registeredAbis.push_back(std::move(plan->abiKey));
-            prepared.deferred = prepared.deferred || deferred;
-            prepared.failure = failure;
-            prepared.pending = false;
+            std::lock_guard lock(snapshot->prepared->mutex);
+            snapshot->prepared->failure = std::current_exception();
+            snapshot->prepared->pending = false;
         }
-        if (deferred) LogRegistrationPrepareDeferred();
-        prepared.settled.notify_all();
-    }, preparedKey);
+        snapshot->prepared->settled.notify_all();
+        throw;
+    }
 }
 
 }
@@ -3637,15 +3662,31 @@ void Driver::RegisterShader(const Shader* shader) {
     const auto published = std::make_shared<const ShaderSnapshot>(std::move(snapshot));
     std::lock_guard lock(mutex);
     rethrowFailure();
-    PublishRegisteredShader(shaders, published);
-    if (shaders->find(NullPixelProgramAddress()) == shaders->end()) {
-        PublishRegisteredShader(shaders, std::make_shared<const ShaderSnapshot>(PrepareNullPixelProgram(*localDevice)));
+    try {
+        PublishRegisteredShader(shaders, published);
+        if (shaders->find(NullPixelProgramAddress()) == shaders->end()) {
+            PublishRegisteredShader(shaders, std::make_shared<const ShaderSnapshot>(PrepareNullPixelProgram(*localDevice)));
+        }
+        for (const bool multisampled : {false, true}) {
+            if (shaders->find(DepthCopyPixelProgramAddress(multisampled)) == shaders->end()) PublishRegisteredShader(shaders, std::make_shared<const ShaderSnapshot>(PrepareDepthCopyPixelProgram(multisampled)));
+            if (shaders->find(StencilCopyPixelProgramAddress(multisampled)) == shaders->end()) PublishRegisteredShader(shaders, std::make_shared<const ShaderSnapshot>(PrepareStencilCopyPixelProgram(multisampled)));
+        }
+        transaction.Commit();
+    } catch (...) {
+        const auto failure = std::current_exception();
+        auto& prepared = *published->prepared;
+        bool pending = false;
+        {
+            std::lock_guard preparedLock(prepared.mutex);
+            pending = prepared.pending;
+            if (pending) {
+                prepared.failure = failure;
+                prepared.pending = false;
+            }
+        }
+        if (pending) prepared.settled.notify_all();
+        throw;
     }
-    for (const bool multisampled : {false, true}) {
-        if (shaders->find(DepthCopyPixelProgramAddress(multisampled)) == shaders->end()) PublishRegisteredShader(shaders, std::make_shared<const ShaderSnapshot>(PrepareDepthCopyPixelProgram(multisampled)));
-        if (shaders->find(StencilCopyPixelProgramAddress(multisampled)) == shaders->end()) PublishRegisteredShader(shaders, std::make_shared<const ShaderSnapshot>(PrepareStencilCopyPixelProgram(multisampled)));
-    }
-    transaction.Commit();
     if (preparation != nullptr) PrepareRegisteredInBackground(published, std::move(preparation));
 }
 

@@ -526,6 +526,8 @@ set(agcDriverSources
         ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/PipelineCache.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/PipelineJournal.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/RuntimeSwitches.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/PipelineInputs.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/PipelineInputRecording.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/Resources.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/CommandCheckpoints.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/DeferredDestruction.cpp
@@ -798,7 +800,8 @@ set(agcExecutionTestNames)
 foreach(agcExecutionTestSource IN LISTS agcExecutionTestSources)
     get_filename_component(agcExecutionTestName ${agcExecutionTestSource} NAME_WE)
     list(APPEND agcExecutionTestNames "${agcExecutionTestName}")
-    if(NOT WIN32 AND agcExecutionTestName STREQUAL "CommittedReadMapping")
+    if(NOT WIN32 AND (agcExecutionTestName STREQUAL "CommittedReadMapping"
+            OR agcExecutionTestName STREQUAL "DepthComparedShared"))
         continue()
     endif()
     if(NOT APPLE AND agcExecutionTestName STREQUAL "ImportOverReadTrap")
@@ -1200,6 +1203,47 @@ if(MINGW)
     endforeach()
 endif()
 
+add_executable(agc_pipeline_journal_replay EXCLUDE_FROM_ALL tools/PipelineJournalReplay.cpp)
+target_include_directories(agc_pipeline_journal_replay PRIVATE
+        ${LIBS_INCLUDE_DIR}
+        ${CMAKE_SOURCE_DIR}/core/shader/recompiler
+        ${ANYPS5_VULKAN_HEADERS_INCLUDE_DIR}
+        ${ANYPS5_SPIRV_HEADERS_INCLUDE_DIR}
+)
+target_link_libraries(agc_pipeline_journal_replay PRIVATE libSceAgcDriver libc)
+set_target_properties(agc_pipeline_journal_replay PROPERTIES CXX_EXTENSIONS OFF)
+if(MINGW)
+    target_link_options(agc_pipeline_journal_replay PRIVATE -municode)
+endif()
+configure_windows_unwind(agc_pipeline_journal_replay)
+
+if(BUILD_TESTING AND Python3_Interpreter_FOUND)
+    add_test_executable(agc_pipeline_journal_replay_fixture tests/PipelineJournalReplayFixture.cpp)
+    target_include_directories(agc_pipeline_journal_replay_fixture PRIVATE
+            ${LIBS_INCLUDE_DIR}
+            ${CMAKE_SOURCE_DIR}/core/shader/recompiler
+            ${ANYPS5_VULKAN_HEADERS_INCLUDE_DIR}
+            ${ANYPS5_SPIRV_HEADERS_INCLUDE_DIR})
+    target_link_libraries(agc_pipeline_journal_replay_fixture PRIVATE libSceAgcDriver libc)
+    configure_windows_unwind(agc_pipeline_journal_replay_fixture)
+    add_dependencies(agc_pipeline_journal_replay_fixture agc_pipeline_journal_replay)
+
+    set(journalReplayTestScript ${CMAKE_CURRENT_SOURCE_DIR}/tests/PipelineJournalReplayCli.py)
+    add_test(NAME agc_pipeline_journal_replay_existing_root
+            COMMAND "${Python3_EXECUTABLE}" "${journalReplayTestScript}" existing-root --
+                    $<TARGET_FILE:agc_pipeline_journal_replay_fixture> $<TARGET_FILE:agc_pipeline_journal_replay>)
+    add_test(NAME agc_pipeline_journal_replay_cache_lifecycle
+            COMMAND "${Python3_EXECUTABLE}" "${journalReplayTestScript}" cache-lifecycle --
+                    $<TARGET_FILE:agc_pipeline_journal_replay_fixture> $<TARGET_FILE:agc_pipeline_journal_replay>)
+    set_tests_properties(agc_pipeline_journal_replay_existing_root PROPERTIES TIMEOUT 30)
+    set_tests_properties(agc_pipeline_journal_replay_cache_lifecycle PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
+    if(WIN32)
+        set_tests_properties(agc_pipeline_journal_replay_existing_root agc_pipeline_journal_replay_cache_lifecycle
+                PROPERTIES ENVIRONMENT_MODIFICATION
+                "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>;PATH=path_list_prepend:$<TARGET_FILE_DIR:agc_pipeline_journal_replay_fixture>")
+    endif()
+endif()
+
 add_executable(agc_compute_pipeline_replay EXCLUDE_FROM_ALL tools/ComputePipelineReplay.cpp)
 target_include_directories(agc_compute_pipeline_replay PRIVATE
         ${LIBS_INCLUDE_DIR}
@@ -1210,6 +1254,20 @@ target_include_directories(agc_compute_pipeline_replay PRIVATE
 target_link_libraries(agc_compute_pipeline_replay PRIVATE libSceAgcDriver libc)
 set_target_properties(agc_compute_pipeline_replay PROPERTIES CXX_EXTENSIONS OFF)
 configure_windows_unwind(agc_compute_pipeline_replay)
+
+add_executable(agc_pipeline_inputs_check EXCLUDE_FROM_ALL
+    tools/PipelineInputsTool.cpp tools/PipelineInputsCheck.cpp Graphics/src/PipelineInputs.cpp)
+target_include_directories(agc_pipeline_inputs_check PRIVATE
+    ${LIBS_INCLUDE_DIR}
+    $<TARGET_PROPERTY:shader_recompiler_agc_driver,INTERFACE_INCLUDE_DIRECTORIES>
+    ${ANYPS5_VULKAN_HEADERS_INCLUDE_DIR}
+)
+target_link_libraries(agc_pipeline_inputs_check PRIVATE libSceAgcDriver libc libzstd_static)
+set_target_properties(agc_pipeline_inputs_check PROPERTIES CXX_EXTENSIONS OFF)
+configure_windows_unwind(agc_pipeline_inputs_check)
+if(MINGW)
+    target_link_options(agc_pipeline_inputs_check PRIVATE -municode)
+endif()
 
 add_executable(agc_journal_compute_bench EXCLUDE_FROM_ALL tools/JournalComputeBench.cpp)
 target_include_directories(agc_journal_compute_bench PRIVATE
