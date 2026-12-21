@@ -4,6 +4,8 @@
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
 
+#include "X509Derivation.hpp"
+
 #include <mbedtls/pk.h>
 #include <mbedtls/rsa.h>
 #include <mbedtls/x509_crt.h>
@@ -26,7 +28,6 @@ constexpr int PkeyTypeRsa = 6;
 constexpr int PkeyTypeEc = 408;
 constexpr int PkeyTypeGostR3410_2001 = 811;
 constexpr int PkeyTypeGostR3410_2001Cc = 851;
-constexpr std::int64_t MaxDerLength = 64 * 1024 * 1024;
 constexpr int ErrLibSsl = 20;
 constexpr int ErrFunctionNone = 0xfff;
 constexpr int ErrLibX509 = 11;
@@ -85,22 +86,9 @@ Certificate* CertificateStorage(LibreSslCtx* ctx, const char* function) {
     return static_cast<Certificate*>(certificate);
 }
 
-void ReadDer(const LibreSslX509CertInfo& info, std::vector<unsigned char>& der, const char* function) {
-    if (!info.enc.enc || info.enc.len <= 0) return;
-    if (info.enc.len > MaxDerLength)
-        NotImplemented_nid_no_patch((std::string(function) + ": an implausible certificate encoding length").c_str());
-    der.resize(static_cast<std::size_t>(info.enc.len));
-    const int savedErrno = errno;
-    const bool copied = GuestCopyIn_nid_no_patch(der.data(), info.enc.enc, der.size());
-    errno = savedErrno;
-    if (!copied) NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
-}
-
 std::vector<unsigned char> ReadDer(const LibreSslX509* certificate, const char* function) {
-    std::vector<unsigned char> der;
-    if (certificate && certificate->certificateInfo)
-        ReadDer(*static_cast<const LibreSslX509CertInfo*>(certificate->certificateInfo), der, function);
-    return der;
+    if (!certificate) return {};
+    return LibreSsl::FullCertificateDer(certificate, function);
 }
 
 struct ParsedCertificate {

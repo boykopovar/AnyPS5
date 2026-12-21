@@ -241,18 +241,90 @@ std::uint64_t TakeReason() {
     return ERR_get_error_nid_postfix() & 0xfff;
 }
 
+struct Asn1Type {
+    std::int32_t type;
+    std::int32_t padding;
+    const void* value;
+};
+
+struct X509Algor {
+    const LibreSslAsn1Object* algorithm;
+    const Asn1Type* parameter;
+};
+
+struct DerElement {
+    unsigned char tag;
+    std::vector<unsigned char> bytes;
+    std::vector<unsigned char> content;
+};
+
+DerElement ParseElement(const unsigned char* bytes, std::size_t offset, std::size_t end, const char* message) {
+    Require(end - offset >= 2, message);
+    std::size_t header = 2;
+    std::size_t length = bytes[offset + 1];
+    if ((length & 0x80) != 0) {
+        const std::size_t count = length & 0x7f;
+        Require(count == 2 && end - offset >= 4, message);
+        length = (static_cast<std::size_t>(bytes[offset + 2]) << 8) | bytes[offset + 3];
+        header = 4;
+    }
+    Require(header + length <= end - offset, message);
+    DerElement element;
+    element.tag = bytes[offset];
+    element.bytes.assign(bytes + offset, bytes + offset + header + length);
+    element.content.assign(bytes + offset + header, bytes + offset + header + length);
+    return element;
+}
+
 struct Fixture {
     LibreSslX509 x509 {};
     LibreSslX509CertInfo info {};
+    X509Algor algor {};
+    Asn1Type parameter {};
+    LibreSslAsn1Object algorithm {};
+    Asn1String signature {};
+    std::vector<unsigned char> tbs;
+    std::vector<unsigned char> oid;
+    std::vector<unsigned char> signatureBytes;
     std::vector<unsigned char> der;
 };
 
-Fixture* Fabricate(const std::array<unsigned char, 799>& certificate, std::int32_t references) {
+Fixture* Fabricate(const std::array<unsigned char, 799>& certificate, std::int32_t references, bool wholeCertificateInCache = false) {
     auto* fixture = new Fixture();
+    const DerElement outer = ParseElement(certificate.data(), 0, certificate.size(), "the fixture certificate is one sequence");
+    Require(outer.tag == 0x30 && outer.bytes.size() == certificate.size(), "the fixture certificate is one sequence");
+    const DerElement tbs = ParseElement(outer.content.data(), 0, outer.content.size(), "the fixture TBSCertificate");
+    const DerElement algorElement = ParseElement(outer.content.data(), tbs.bytes.size(), outer.content.size(), "the fixture signature algorithm");
+    const DerElement sigElement = ParseElement(outer.content.data(), tbs.bytes.size() + algorElement.bytes.size(), outer.content.size(), "the fixture signature");
+    Require(tbs.tag == 0x30, "the fixture TBSCertificate is a sequence");
+    Require(algorElement.tag == 0x30, "the fixture signature algorithm is a sequence");
+    Require(sigElement.tag == 0x03, "the fixture signature is a bit string");
+    Require(tbs.bytes.size() + algorElement.bytes.size() + sigElement.bytes.size() == outer.content.size(),
+            "the fixture certificate has only the three top-level elements");
+    Require(!sigElement.content.empty() && sigElement.content[0] == 0x00, "the fixture signature has no unused bits");
+    const DerElement oid = ParseElement(algorElement.content.data(), 0, algorElement.content.size(), "the fixture algorithm object");
+    const DerElement nullParameter = ParseElement(algorElement.content.data(), oid.bytes.size(), algorElement.content.size(), "the fixture algorithm parameter");
+    Require(oid.tag == 0x06 && nullParameter.tag == 0x05 && nullParameter.content.empty(),
+            "the fixture algorithm identifier is an object with a null parameter");
+    Require(oid.content.size() == 9, "the fixture signature algorithm object is SHA-256 with RSA");
+
     fixture->der.assign(certificate.begin(), certificate.end());
-    fixture->info.enc.enc = fixture->der.data();
-    fixture->info.enc.len = static_cast<std::int64_t>(fixture->der.size());
+    fixture->tbs = wholeCertificateInCache ? fixture->der : tbs.bytes;
+    fixture->oid.assign(oid.content.begin(), oid.content.end());
+    fixture->signatureBytes.assign(sigElement.content.begin() + 1, sigElement.content.end());
+    fixture->info.enc.enc = fixture->tbs.data();
+    fixture->info.enc.len = static_cast<std::int64_t>(fixture->tbs.size());
+    fixture->algorithm.length = static_cast<std::int32_t>(fixture->oid.size());
+    fixture->algorithm.data = fixture->oid.data();
+    fixture->parameter.type = 5;
+    fixture->algor.algorithm = &fixture->algorithm;
+    fixture->algor.parameter = &fixture->parameter;
+    fixture->signature.length = static_cast<std::int32_t>(fixture->signatureBytes.size());
+    fixture->signature.type = 3;
+    fixture->signature.data = fixture->signatureBytes.data();
     fixture->x509.certificateInfo = &fixture->info;
+    fixture->x509.signatureAlgorithm = &fixture->algor;
+    fixture->x509.signature = &fixture->signature;
     fixture->x509.valid = 1;
     fixture->x509.references = references;
     return fixture;
@@ -431,6 +503,17 @@ void UnmodelledKeyTypes() {
 
 }
 
+void CachedEncodingHoldsOnlyTheTbsCertificate() {
+    void* keyA = LoadKey(KeyA);
+    Fixture* whole = Fabricate(CertificateA, 1, true);
+    Fixture* split = Fabricate(CertificateA, 1);
+    RequireEq(X509_check_private_key_nid_postfix(&split->x509, keyA), 1, "check_private_key with the TBSCertificate cached");
+    RequireEq(X509_check_private_key_nid_postfix(&whole->x509, keyA), 0, "a cached encoding holding the whole certificate is not a TBSCertificate");
+    EVP_PKEY_free_nid_postfix(keyA);
+    delete whole;
+    delete split;
+}
+
 int main() {
     InitializeHeap();
     IdentityRoundTrip();
@@ -439,4 +522,5 @@ int main() {
     CheckPrivateKeyExport();
     ConnectionWithoutCertificate();
     UnmodelledKeyTypes();
+    CachedEncodingHoldsOnlyTheTbsCertificate();
 }

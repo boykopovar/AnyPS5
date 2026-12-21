@@ -475,16 +475,92 @@ struct Gate {
     }
 };
 
+struct Asn1Type {
+    std::int32_t type;
+    std::int32_t padding;
+    const void* value;
+};
+
+struct X509Algor {
+    const LibreSslAsn1Object* algorithm;
+    const Asn1Type* parameter;
+};
+
+struct DerElement {
+    unsigned char tag;
+    std::vector<unsigned char> bytes;
+    std::vector<unsigned char> content;
+};
+
+DerElement ParseElement(const unsigned char* bytes, std::size_t offset, std::size_t end, const char* message) {
+    Require(end - offset >= 2, message);
+    std::size_t header = 2;
+    std::size_t length = bytes[offset + 1];
+    if ((length & 0x80) != 0) {
+        const std::size_t count = length & 0x7f;
+        Require(count == 2 && end - offset >= 4, message);
+        length = (static_cast<std::size_t>(bytes[offset + 2]) << 8) | bytes[offset + 3];
+        header = 4;
+    }
+    Require(header + length <= end - offset, message);
+    DerElement element;
+    element.tag = bytes[offset];
+    element.bytes.assign(bytes + offset, bytes + offset + header + length);
+    element.content.assign(bytes + offset + header, bytes + offset + header + length);
+    return element;
+}
+
 struct IdentityFixture {
     LibreSslX509 x509 {};
     LibreSslX509CertInfo info {};
-    std::vector<unsigned char> der;
+    X509Algor algor {};
+    Asn1Type parameter {};
+    LibreSslAsn1Object algorithm {};
+    Asn1String signature {};
+    std::vector<unsigned char> tbs;
+    std::vector<unsigned char> oid;
+    std::vector<unsigned char> signatureBytes;
 
     IdentityFixture() {
-        der.assign(ClientIdentityCertificateDer.begin(), ClientIdentityCertificateDer.end());
-        info.enc.enc = der.data();
-        info.enc.len = static_cast<std::int64_t>(der.size());
+        const DerElement outer = ParseElement(ClientIdentityCertificateDer.data(), 0, ClientIdentityCertificateDer.size(),
+            "the fixture certificate is one sequence");
+        Require(outer.tag == 0x30 && outer.bytes.size() == ClientIdentityCertificateDer.size(),
+            "the fixture certificate is one sequence");
+        const DerElement tbsElement = ParseElement(outer.content.data(), 0, outer.content.size(), "the fixture TBSCertificate");
+        const DerElement algorElement = ParseElement(outer.content.data(), tbsElement.bytes.size(), outer.content.size(),
+            "the fixture signature algorithm");
+        const DerElement sigElement = ParseElement(outer.content.data(), tbsElement.bytes.size() + algorElement.bytes.size(),
+            outer.content.size(), "the fixture signature");
+        Require(tbsElement.tag == 0x30, "the fixture TBSCertificate is a sequence");
+        Require(algorElement.tag == 0x30, "the fixture signature algorithm is a sequence");
+        Require(sigElement.tag == 0x03, "the fixture signature is a bit string");
+        Require(tbsElement.bytes.size() + algorElement.bytes.size() + sigElement.bytes.size() == outer.content.size(),
+            "the fixture certificate has only the three top-level elements");
+        Require(!sigElement.content.empty() && sigElement.content[0] == 0x00, "the fixture signature has no unused bits");
+        const DerElement oidElement = ParseElement(algorElement.content.data(), 0, algorElement.content.size(),
+            "the fixture algorithm object");
+        const DerElement nullParameter = ParseElement(algorElement.content.data(), oidElement.bytes.size(),
+            algorElement.content.size(), "the fixture algorithm parameter");
+        Require(oidElement.tag == 0x06 && nullParameter.tag == 0x05 && nullParameter.content.empty(),
+            "the fixture algorithm identifier is an object with a null parameter");
+        Require(oidElement.content.size() == 9, "the fixture signature algorithm object is SHA-256 with RSA");
+
+        tbs = tbsElement.bytes;
+        oid = oidElement.content;
+        signatureBytes.assign(sigElement.content.begin() + 1, sigElement.content.end());
+        info.enc.enc = tbs.data();
+        info.enc.len = static_cast<std::int64_t>(tbs.size());
+        algorithm.length = static_cast<std::int32_t>(oid.size());
+        algorithm.data = oid.data();
+        parameter.type = 5;
+        algor.algorithm = &algorithm;
+        algor.parameter = &parameter;
+        signature.length = static_cast<std::int32_t>(signatureBytes.size());
+        signature.type = 3;
+        signature.data = signatureBytes.data();
         x509.certificateInfo = &info;
+        x509.signatureAlgorithm = &algor;
+        x509.signature = &signature;
         x509.valid = 1;
         x509.references = 2;
     }

@@ -1044,6 +1044,7 @@ if(BUILD_TESTING)
 endif()
 
 target_sources(libSceLibreSsl PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/PemWriteX509.cpp)
+target_sources(libSceLibreSsl PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/X509Derivation.cpp)
 
 if(BUILD_TESTING)
     add_test_executable(guest_libressl_pem_write_x509_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/PemWriteX509.cpp)
