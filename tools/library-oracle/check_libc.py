@@ -66,13 +66,13 @@ def compare(binary, modules, golden, run=subprocess.run):
 
 def main():
     parser = argparse.ArgumentParser(description="Compare each pinned libc measurement once against unpatched libc.prx")
-    parser.add_argument("--build", type=Path, default=oracle.ROOT / "build")
+    parser.add_argument("--build", type=Path, default=oracle.ROOT / "build", help="single-configuration CMake build directory (e.g. Ninja)")
     args = parser.parse_args()
     modules = args.build / "core/libs/libs/unpatched"
     binary = args.build / "tools/library-oracle" / ("library_oracle_replay.exe" if os.name == "nt" else "library_oracle_replay")
     for path in (binary, modules / "libc.prx"):
         if not path.is_file():
-            raise SystemExit(f"missing {path}. Build library_oracle_replay and libc first")
+            raise SystemExit(f"missing {path}. Build library_oracle_replay and libc in a single-configuration CMake build directory")
     try:
         golden = oracle.fetch("libc", oracle.cache_directory(os.environ))
         result = compare(binary, modules, golden)
