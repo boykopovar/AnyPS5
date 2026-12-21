@@ -38,6 +38,7 @@ struct BufferFields {
 };
 
 bool BufferDescriptorPresent(const DescriptorValue& descriptor);
+std::uint32_t BaseFormattedReadExtent(const BufferResource& buffer, std::uint32_t word3, const ResourceSnapshot& snapshot);
 BufferFields BufferSpecializationFields(const DescriptorValue& descriptor);
 
 struct DescriptorBindingPlan {
