@@ -88,7 +88,7 @@ std::shared_ptr<const ShaderRecompiler::SourceHandle> PrepareShaderWithDiagnosti
         where << "shader 0x" << std::hex << request.shader.codeAddress << " stage " << static_cast<unsigned>(request.shader.stage);
         if (!dump.empty()) where << " (" << dump << ")";
         where << ": ";
-        throw std::runtime_error(where.str() + error.what());
+        ShaderRecompiler::RethrowWithText(error, where.str() + error.what());
     }
 }
 

@@ -2,6 +2,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "Recompiler.hpp"
+#include "IntermediateRepresentation/IrMetadata/DescriptorBinding.hpp"
 #include "VulkanTestDevice.hpp"
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -191,7 +192,7 @@ bool Throws(AgcDriver::VulkanDevice& device, GuestBlock& guest, const Copy& copy
     try {
         auto built = Build(guest, copy);
         static_cast<void>(ShaderRecompiler::Recompile(RequestFor(built, device, lifted, pushBytes)));
-    } catch (const std::exception&) {
+    } catch (const ShaderRecompiler::LiftedOffsetError&) {
         return true;
     }
     return false;

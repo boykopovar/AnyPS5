@@ -1272,7 +1272,7 @@ std::shared_ptr<const PreparedShaderState::UserDataLink> LinkUserDataCallees(con
         try {
             callees.push_back(ReadUserDataCallee(address, call.linkRegister, link.dependencies));
         } catch (const std::exception& error) {
-            throw std::runtime_error("AGC driver: compute shader " + hexText(request.shader.codeAddress) + " calls user data s[" + std::to_string(call.userDataRegister) + ":" +
+            ShaderRecompiler::RethrowWithText(error, "AGC driver: compute shader " + hexText(request.shader.codeAddress) + " calls user data s[" + std::to_string(call.userDataRegister) + ":" +
                 std::to_string(call.userDataRegister + 1u) + "] at program counter " + hexText(call.programCounter) + ", but " + error.what());
         }
     }
@@ -1281,7 +1281,7 @@ std::shared_ptr<const PreparedShaderState::UserDataLink> LinkUserDataCallees(con
         try {
             tableCallees.push_back(ReadTableCallees(request, call, link.dependencies));
         } catch (const std::exception& error) {
-            throw std::runtime_error("AGC driver: compute shader " + hexText(request.shader.codeAddress) + " calls a target loaded from a table at program counter " + hexText(call.programCounter) + ", but " + error.what());
+            ShaderRecompiler::RethrowWithText(error, "AGC driver: compute shader " + hexText(request.shader.codeAddress) + " calls a target loaded from a table at program counter " + hexText(call.programCounter) + ", but " + error.what());
         }
     }
     for (std::size_t index = 0; index < tableCalls.size(); ++index) ReportTableCallSplit(request.shader.codeAddress, program, tableCalls[index], tableCallees[index], request.context.waveSize);
@@ -1472,7 +1472,7 @@ std::shared_ptr<SplitTableCallParts> SplitTableCallPartsFor(const ShaderRecompil
         std::vector<std::shared_ptr<const ShaderRecompiler::SrtGuestWords>> dependencies;
         callees = ReadTableCallees(request, call, dependencies, true);
     } catch (const std::exception& error) {
-        throw std::runtime_error("AGC driver: compute shader " + hexText(request.shader.codeAddress) + " splits the call to a target loaded from a table at program counter " + hexText(call.programCounter) + ", but " + error.what());
+        ShaderRecompiler::RethrowWithText(error, "AGC driver: compute shader " + hexText(request.shader.codeAddress) + " splits the call to a target loaded from a table at program counter " + hexText(call.programCounter) + ", but " + error.what());
     }
     ReportTableCallSplit(request.shader.codeAddress, program, call, callees, request.context.waveSize);
     std::vector<std::uint64_t> key{request.shader.codeAddress, codeHash, vectorCount, request.context.waveSize};

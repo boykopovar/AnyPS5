@@ -117,7 +117,7 @@ BindingAllocationResult BindingAllocator::Allocate(IrProgram& program, const Bin
     const auto dataSize = stencilReplay && pushSize != 0u ? pushSize - 1u : pushSize;
     next.liftedOffsetCount = static_cast<std::uint32_t>(program.Metadata().liftedOffsets.size());
     if (next.liftedOffsetCount != 0u && next.ShaderDataDwords() > dataSize && next.ShaderDataDwords() - next.liftedOffsetCount <= dataSize) {
-        fail("lifted load offsets do not fit the push constant block");
+        throw LiftedOffsetError("lifted load offsets do not fit the push constant block");
     }
     next.pushDataStartDword = next.ShaderDataDwords() != 0u && next.ShaderDataDwords() <= dataSize ? layout.pushConstantOffsetBytes / 4u : PushData::NoStart;
     if (stencilReplay) {

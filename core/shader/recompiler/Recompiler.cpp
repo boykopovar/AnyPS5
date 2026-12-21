@@ -340,7 +340,7 @@ IrProgram PrepareResourceProgram(const RecompileRequest& request, ShaderPreparat
         splitState.plan.assumed = splitState.assumed;
         translateOptions.splitState = &splitState.plan;
     }
-    if (!request.context.liftedOffsets.empty() && stageKind != ShaderStageKind::Compute) throw std::runtime_error("only a compute program lifts load offsets");
+    if (!request.context.liftedOffsets.empty() && stageKind != ShaderStageKind::Compute) throw LiftedOffsetError("only a compute program lifts load offsets");
     translateOptions.liftedOffsets = request.context.liftedOffsets;
     auto program = translator.Translate(decoded, cfg, translateOptions);
     if (emulatedBarycentrics) program.Metadata().barycentricEmulation = true;
@@ -1973,13 +1973,13 @@ RecompileResult materializeResult(const CompiledVariant& variant, const Recompil
     if (layout.liftedOffsetCount != 0u) {
         const auto& values = artifact.liftedOffsetValues;
         const auto first = layout.LiftedOffsetDword();
-        if (values.size() != layout.liftedOffsetCount) throw std::runtime_error("lifted load offsets do not match their layout");
+        if (values.size() != layout.liftedOffsetCount) throw LiftedOffsetError("lifted load offsets do not match their layout");
         if (layout.UsesPushData()) {
-            if ((first + layout.liftedOffsetCount) * sizeof(std::uint32_t) > result.pushConstants.size()) throw std::runtime_error("lifted load offsets lie outside the push data");
+            if ((first + layout.liftedOffsetCount) * sizeof(std::uint32_t) > result.pushConstants.size()) throw LiftedOffsetError("lifted load offsets lie outside the push data");
             std::memcpy(result.pushConstants.data() + first * sizeof(std::uint32_t), values.data(), values.size() * sizeof(std::uint32_t));
         } else {
             const auto data = std::ranges::find_if(result.bindings, [](const DescriptorBinding& binding) { return binding.role == DescriptorRole::ShaderData; });
-            if (data == result.bindings.end() || first + layout.liftedOffsetCount > data->guestDescriptor.size()) throw std::runtime_error("lifted load offsets lie outside the shader data");
+            if (data == result.bindings.end() || first + layout.liftedOffsetCount > data->guestDescriptor.size()) throw LiftedOffsetError("lifted load offsets lie outside the shader data");
             std::ranges::copy(values, data->guestDescriptor.begin() + first);
         }
     }
@@ -2941,7 +2941,7 @@ auto recompileReporting(const RecompileRequest& request, Impl&& impl) -> decltyp
         NoteFailureOnce();
         constexpr auto requestSerializer = RequestSerializer{};
         const char* requestHeader = request.target.runtimeBufferDescriptors ? "\nRecompileRequest (without SpirvTarget::runtimeBufferDescriptors, which it does not record: a replay compiles specialized buffers):\n" : "\nRecompileRequest:\n";
-        throw std::runtime_error(std::string("ShaderRecompiler::Recompile: ") + e.what() + requestHeader + requestSerializer.Serialize(request));
+        RethrowWithText(e, std::string("ShaderRecompiler::Recompile: ") + e.what() + requestHeader + requestSerializer.Serialize(request));
     } catch (...) {
         throw std::runtime_error("ShaderRecompiler::Recompile: unknown exception");
     }

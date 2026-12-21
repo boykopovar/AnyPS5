@@ -1,5 +1,6 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Shaders/OffsetLift.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Shaders/OffsetTwins.hpp"
+#include "IntermediateRepresentation/IrMetadata/DescriptorBinding.hpp"
 #include <cstdint>
 #include <cstdio>
 #include <exception>
@@ -178,6 +179,25 @@ void VerifyRefuse() {
     Expect(next.Plan(0x1000, Program{}.Words()), {0x0}, "the next run lifts it from the kept record");
 }
 
+void VerifyFailureKind() {
+    const auto rethrown = [](const std::exception& error, const std::string& text) -> bool {
+        try {
+            ShaderRecompiler::RethrowWithText(error, text);
+        } catch (const std::exception& wrapped) {
+            Check(std::string(wrapped.what()) == text, "the rethrown error carries the new text");
+            return AgcDriver::DriverDetail::IsLiftedOffsetFailure(wrapped);
+        }
+        return false;
+    };
+    const ShaderRecompiler::LiftedOffsetError lifted("lifted load offsets do not match their layout");
+    const std::runtime_error other("a request whose dump happens to read lift");
+    Check(AgcDriver::DriverDetail::IsLiftedOffsetFailure(lifted), "a LiftedOffsetError is a lift failure");
+    Check(!AgcDriver::DriverDetail::IsLiftedOffsetFailure(other), "another error is not one, whatever its text says");
+    Check(rethrown(lifted, "ShaderRecompiler::Recompile: wrapped"), "a lift failure stays one through a wrapper that adds text");
+    Check(!rethrown(other, "shader 0x1000 stage 7: lifted load offsets"), "another error rethrown with text about lifting stays another error");
+    Check(rethrown(ShaderRecompiler::LiftedOffsetError("x"), "once") && rethrown(ShaderRecompiler::LiftedOffsetError("once"), "twice"), "a lift failure stays one through two wrappers");
+}
+
 void VerifyPlannerFailure() {
     const std::vector<std::uint32_t> unsupported{0xd7ff0000u, 0u, SEndpgm};
     bool threw = false;
@@ -253,6 +273,7 @@ int main() {
         VerifyWrongRecords();
         VerifyCapacity();
         VerifyRefuse();
+        VerifyFailureKind();
         VerifyPlannerFailure();
         VerifyPlannerRefusal();
         VerifyRecordText();

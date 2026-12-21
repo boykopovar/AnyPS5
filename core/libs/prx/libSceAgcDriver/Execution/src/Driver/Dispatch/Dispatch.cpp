@@ -467,12 +467,12 @@ std::vector<std::uint32_t> offsetLiftPlan(const std::shared_ptr<const ShaderSnap
     }
 }
 
-void refuseOffsetLift(const std::shared_ptr<const ShaderSnapshot>& snapshot, std::size_t codeOffset, std::uint64_t address, const std::string& reason) noexcept {
+void refuseOffsetLift(const std::shared_ptr<const ShaderSnapshot>& snapshot, std::size_t codeOffset, std::uint64_t address, const std::exception& failure) noexcept {
     try {
         auto& state = offsetLift();
-        state.planner.Refuse(address, std::span(snapshot->code).subspan(codeOffset), reason.find("lift") != std::string::npos);
+        state.planner.Refuse(address, std::span(snapshot->code).subspan(codeOffset), IsLiftedOffsetFailure(failure));
         saveOffsetLiftRecord(state);
-        std::fprintf(stderr, "[offset-lift] 0x%llx: the lifted build failed (%s); building its family literal\n", static_cast<unsigned long long>(address), reason.c_str());
+        std::fprintf(stderr, "[offset-lift] 0x%llx: the lifted build failed (%s); building its family literal\n", static_cast<unsigned long long>(address), failure.what());
     } catch (const std::exception& error) {
         std::fprintf(stderr, "[offset-lift] 0x%llx: could not refuse its family (%s)\n", static_cast<unsigned long long>(address), error.what());
     }
@@ -918,7 +918,7 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
             return;
         } catch (const std::exception& error) {
             if (!request.context.liftedOffsets.empty()) {
-                refuseOffsetLift(registeredShader, codeOffset, address, error.what());
+                refuseOffsetLift(registeredShader, codeOffset, address, error);
                 if (resolving) throw;
                 const OffsetLiftLiteralRetry literalRetry;
                 dispatch(queue, packet, submission, indirectArguments);

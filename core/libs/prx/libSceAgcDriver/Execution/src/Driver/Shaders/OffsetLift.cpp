@@ -1,6 +1,7 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Shaders/OffsetLift.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Shaders/OffsetTwins.hpp"
 #include "ShaderCacheDirectory.hpp"
+#include "IntermediateRepresentation/IrMetadata/DescriptorBinding.hpp"
 #include <algorithm>
 #include <charconv>
 #include <cstdlib>
@@ -88,6 +89,10 @@ OffsetLiftRecord LoadOffsetLiftRecord(const std::filesystem::path& path) {
     std::ostringstream text;
     text << file.rdbuf();
     return ParseOffsetLiftRecord(text.str());
+}
+
+bool IsLiftedOffsetFailure(const std::exception& failure) noexcept {
+    return dynamic_cast<const ShaderRecompiler::LiftedOffsetError*>(&failure) != nullptr;
 }
 
 bool SaveOffsetLiftRecord(const std::filesystem::path& path, const OffsetLiftRecord& record) {

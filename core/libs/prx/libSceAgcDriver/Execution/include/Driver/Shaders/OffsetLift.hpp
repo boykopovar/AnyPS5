@@ -3,6 +3,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <filesystem>
 #include <map>
 #include <memory>
@@ -25,6 +26,7 @@ std::string FormatOffsetLiftRecord(const OffsetLiftRecord& record);
 OffsetLiftRecord ParseOffsetLiftRecord(std::string_view text);
 OffsetLiftRecord LoadOffsetLiftRecord(const std::filesystem::path& path);
 bool SaveOffsetLiftRecord(const std::filesystem::path& path, const OffsetLiftRecord& record);
+bool IsLiftedOffsetFailure(const std::exception& failure) noexcept;
 std::filesystem::path OffsetLiftRecordPath();
 
 class OffsetLiftRegistry {

@@ -173,7 +173,7 @@ int main(int argc, char** argv) {
         translateOptions.sharedVectorCount = sharedVectors.count;
         translateOptions.sharedMemoryBytes = request.context.compute.has_value() && static_cast<std::uint64_t>(request.context.compute->ldsSizeDwords) * 4u + 4u > request.target.maxWorkgroupSharedMemoryBytes ? request.context.compute->ldsSizeDwords * 4u : 0u;
         translateOptions.inputInfo = inputInfo;
-        if (!request.context.liftedOffsets.empty() && stageKind != ShaderStageKind::Compute) throw std::runtime_error("only a compute program lifts load offsets");
+        if (!request.context.liftedOffsets.empty() && stageKind != ShaderStageKind::Compute) throw LiftedOffsetError("only a compute program lifts load offsets");
         translateOptions.liftedOffsets = request.context.liftedOffsets;
 
         InstructionTranslator translator;
