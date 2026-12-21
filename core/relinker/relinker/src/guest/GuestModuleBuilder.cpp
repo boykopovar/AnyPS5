@@ -250,13 +250,16 @@ std::vector<GuestArtifact> GuestModuleBuilder::Build(const std::filesystem::path
             match = index;
         }
         if (match != images.size()) guestNames.emplace(name, match);
-        else if (!unavailableNames.empty() && !excludedModules.contains(name) &&
-                 (unavailableNames.contains(windows ? FoldFilename(name) : name) || unavailableStems.contains(ModuleStem(name, windows))))
-            throw Domain::RelinkerException("Required SELF module unavailable: " + name);
     };
-    for (const auto& name : missingNeeded) resolveIdentity(name);
+    const auto unavailableSelf = [&](const std::string& name) {
+        return !unavailableNames.empty() && !excludedModules.contains(name) && findGuest(name) == guestNames.end() &&
+               (unavailableNames.contains(windows ? FoldFilename(name) : name) || unavailableStems.contains(ModuleStem(name, windows)));
+    };
+    for (const auto& name : missingNeeded) {
+        resolveIdentity(name);
+        if (unavailableSelf(name)) throw Domain::RelinkerException("Required SELF module unavailable: " + name);
+    }
     for (const auto& image : images) for (const auto& name : image.Dependencies) resolveIdentity(name);
-    if (paths.empty()) return {};
     const auto rejectSharedImport = [&](const std::string& name, const std::string& importer, const std::set<std::size_t>* scope = nullptr) {
         const auto shared = sharedExports.find(name);
         if (shared == sharedExports.end()) return;
@@ -285,6 +288,7 @@ std::vector<GuestArtifact> GuestModuleBuilder::Build(const std::filesystem::path
     for (const auto& image : images) for (const auto& name : image.Dependencies) noteExecutableModule(name);
     for (const auto& name : executableModuleNames)
         if (!matchedExecutableModules.contains(name)) progress.Message("Warning: --executable-module " + name + " matches no needed module");
+    if (paths.empty()) return {};
     const auto onExecutable = [&](const std::string& name) { return dynamic.ModulesOnExecutable.contains(name); };
     std::map<std::string, std::uint8_t> executableExportTypes;
     for (std::size_t index = 1; !dynamic.ModulesOnExecutable.empty() && index < dynamic.DynSymData.size() / 24; ++index) {
@@ -566,11 +570,17 @@ std::vector<GuestArtifact> GuestModuleBuilder::Build(const std::filesystem::path
     }
     std::set<std::pair<std::size_t, std::string>> reportedDependencies;
     const auto unavailableUnused = [&](std::size_t index, const std::string& dependency) {
-        if (!runDirectoriesExist || findGuest(dependency) != guestNames.end()) return false;
+        if (findGuest(dependency) != guestNames.end()) return false;
+        const bool unavailable = unavailableSelf(dependency);
+        if (!runDirectoriesExist && !unavailable) return false;
         const auto stem = ModuleStem(dependency, windows);
-        if (stem.empty()) return false;
         const auto& symbols = images[index].Symbols;
-        if (std::any_of(symbols.begin(), symbols.end(), [&](const auto& symbol) { return symbol.Section == 0 && !symbol.Library.empty() && (symbol.Library == dependency || symbol.Library == stem || ModuleStem(symbol.Library, windows) == stem); })) return false;
+        const bool imported = std::any_of(symbols.begin(), symbols.end(), [&](const auto& symbol) {
+            return symbol.Section == 0 && !symbol.Library.empty() &&
+                   (symbol.Library == dependency || (!stem.empty() && (symbol.Library == stem || ModuleStem(symbol.Library, windows) == stem)));
+        });
+        if (imported && unavailable) throw Domain::RelinkerException("Required SELF module unavailable: " + dependency);
+        if (imported || stem.empty() || !runDirectoriesExist) return false;
         const auto file = hostLibrary(dependency);
         for (const auto& directory : runDirectories) {
             std::error_code error;

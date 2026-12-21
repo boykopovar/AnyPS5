@@ -136,6 +136,9 @@ def check_needed_outside(relinker, work):
         stream.write(self_container)
         stream.truncate((512 << 20) + 1)
     assert convert(case) == []
+    result = subprocess.run([str(relinker), "--executable-module", "Unused", str(case / "input.elf"), str(case / "warning.elf")],
+                            capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0 and "--executable-module Unused matches no needed module" in result.stdout, (result.stdout, result.stderr)
     oversized.rename(case / "sce_module" / "needed.sprx")
     result = subprocess.run([str(relinker), str(case / "input.elf"), str(case / "required.elf")],
                             capture_output=True, text=True, timeout=30)
@@ -215,7 +218,7 @@ def check_needed_outside(relinker, work):
 def check_unavailable_unused(relinker, work):
     kernel, plugin = b"libkernel.prx", b"missingPlugin.prx"
 
-    def convert(label, files, options, module, run_path="$ORIGIN/libs"):
+    def convert(label, files, options, module, run_path="$ORIGIN/libs", oversized=False, required=False):
         case = work / f"unavailable-{label}"
         (case / "prx").mkdir(parents=True)
         if files is not None:
@@ -225,9 +228,17 @@ def check_unavailable_unused(relinker, work):
         source = case / "input.elf"
         source.write_bytes(main_fixture())
         (case / "prx" / "consumer.prx").write_bytes(module)
+        if oversized:
+            with (case / "prx" / plugin.decode()).open("wb") as stream:
+                stream.write(bytes.fromhex("4f153d1d"))
+                stream.truncate((512 << 20) + 1)
         output = case / "output.elf"
         result = subprocess.run([str(relinker), "--rpath", run_path, *options, str(source), str(output)],
                                 capture_output=True, text=True, encoding="utf-8", timeout=30)
+        if required:
+            assert result.returncode != 0 and "Required SELF module unavailable: missingPlugin.prx" in result.stderr, result.stderr
+            assert not output.exists()
+            return
         assert result.returncode == 0, (label, result.stdout, result.stderr)
         artifact = needed_libraries((case / "app0" / "prx" / "consumer.prx.guest.prx").read_bytes())
         hosts = [name for name in needed_libraries(output.read_bytes()) if not name.startswith("$ORIGIN")]
@@ -270,6 +281,12 @@ def check_unavailable_unused(relinker, work):
         assert (plugin.decode() in artifact) == expected_plugin, (label, artifact)
         assert (plugin.decode() in hosts) == expected_plugin, (label, hosts)
     imported = consumer(plugin.decode(), symbol="CCCCCCCCCCC#A#B", module_name="missingPlugin")
+    for options, expected, message in ((omit, [kernel.decode()], "it is left out of the needed libraries"),
+                                       ([], both, "--omit-unavailable-dependencies leaves it out")):
+        label = "oversized-omit" if options else "oversized-keep"
+        artifact, hosts, output = convert(label, ("libkernel.prx",), options, unused, oversized=True)
+        assert artifact == expected and hosts == expected and message in output, (label, artifact, hosts, output)
+        convert(label + "-imported", (), options, imported, oversized=True, required=True)
     artifact, hosts, output = convert("imported", (), omit, imported)
     assert plugin.decode() in artifact and plugin.decode() in hosts, ("imported", artifact, hosts)
     assert "missingPlugin.prx, which" not in output, ("imported", output)
