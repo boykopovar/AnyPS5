@@ -33,12 +33,13 @@
 
 namespace {
 
+constexpr std::uint32_t GAME_PRESETS_SUBTITLES_UNSPECIFIED = 0;
 constexpr std::uint32_t GAME_PRESETS_SUBTITLES_OFF = 1;
 constexpr std::uint32_t GAME_PRESETS_SUBTITLES_ON = 2;
 
 std::uint32_t ConfiguredSubtitlesPreset() {
     const char* configured = std::getenv("ANYPS5_SUBTITLES");
-    if (configured == nullptr || configured[0] == '\0') return GAME_PRESETS_SUBTITLES_ON;
+    if (configured == nullptr || configured[0] == '\0') return GAME_PRESETS_SUBTITLES_UNSPECIFIED;
     const std::string_view text(configured);
     if (SystemServiceLocale::Detail::EqualsIgnoringCase(text, "on")) return GAME_PRESETS_SUBTITLES_ON;
     if (SystemServiceLocale::Detail::EqualsIgnoringCase(text, "off")) return GAME_PRESETS_SUBTITLES_OFF;
