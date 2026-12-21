@@ -383,6 +383,180 @@ void Shutdown() {
     Unmap(held);
 }
 
+
+using AgcDriver::Graphics::PreparedJoinCounters;
+
+constexpr std::uint64_t DefaultImportWindow = 8ull << 20u;
+
+class Seam {
+public:
+    Seam(AgcDriver::VulkanDevice& device, const char* what) : memory(4 * MappingBytes), handle(device.Device()), name(what) {
+        AgcDriver::Graphics::SetHostImportWindow(BlockBytes);
+        Map(First(), MappingBytes);
+        Map(Second(), MappingBytes);
+        Driver::DrainMapImports();
+        Require(Imported(handle, First(), MappingBytes) && Imported(handle, Second(), MappingBytes), std::string(name) + ": the two mappings were not imported at their mapping");
+        Require(!Imported(handle, First(), 2 * MappingBytes), std::string(name) + ": the two mappings were joined at their mapping");
+    }
+    ~Seam() {
+        if (!secondGone) Unmap(Second());
+        Unmap(First());
+        AgcDriver::Graphics::SetHostImportWindow(DefaultImportWindow);
+    }
+    Seam(const Seam&) = delete;
+    Seam& operator=(const Seam&) = delete;
+    std::uint8_t* First() const { return memory.At(0); }
+    std::uint8_t* Second() const { return memory.At(MappingBytes); }
+    std::uint8_t* Across() const { return memory.At(MappingBytes - BlockBytes); }
+    bool Joined() const { return Imported(handle, First(), 2 * MappingBytes); }
+    void SecondGone() { secondGone = true; }
+
+private:
+    Memory memory;
+    VkDevice handle;
+    const char* name;
+    bool secondGone = false;
+};
+
+bool FillHeld(AgcDriver::VulkanDevice& device, const void* pointer, std::size_t bytes) {
+    const std::array<std::uint32_t, 4> pattern{1u, 2u, 3u, 4u};
+    return device.FillBuffer(AddressOf(pointer), bytes, pattern);
+}
+
+template<typename Condition>
+bool WaitFor(Condition condition) {
+    const auto deadline = std::chrono::steady_clock::now() + HookLimit;
+    while (!condition()) {
+        if (std::chrono::steady_clock::now() >= deadline) return false;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return true;
+}
+
+void Prepared(AgcDriver::VulkanDevice& device) {
+    Seam seam(device, "join prepared on the map import thread");
+    Dispatch();
+    const auto before = PreparedJoinCounters();
+    const auto joinBefore = Made(ImportRequester::Join).made;
+    const auto liveBefore = AgcDriver::Graphics::HostImportCounters().live;
+    bool firstUse = true;
+    bool preparedUnderLock = false;
+    std::uint64_t publishedUnderLock = 0;
+    {
+        std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+        firstUse = FillHeld(device, seam.Across(), 2 * BlockBytes);
+        preparedUnderLock = WaitFor([&] { return PreparedJoinCounters().prepared == before.prepared + 1; });
+        publishedUnderLock = PreparedJoinCounters().published;
+    }
+    Driver::DrainMapImports();
+    const auto after = PreparedJoinCounters();
+    Require(!firstUse, "join prepared on the map import thread: the first use across the seam joined the imports under the GPU lock");
+    Require(after.requested == before.requested + 1 && after.inPlace == before.inPlace, "join prepared on the map import thread: the first use did not hand the join to the map import thread");
+    Require(preparedUnderLock, "join prepared on the map import thread: the join was not prepared while another thread held the GPU lock");
+    Require(publishedUnderLock == before.published, "join prepared on the map import thread: the join was published while another thread held the GPU lock");
+    Require(after.published == before.published + 1 && after.dropped == before.dropped && after.declined == before.declined, "join prepared on the map import thread: the prepared join was not published");
+    Require(seam.Joined(), "join prepared on the map import thread: one import does not cover both mappings after the publish");
+    Require(AgcDriver::Graphics::HostImportCounters().live == liveBefore - 1, "join prepared on the map import thread: the publish did not retire the two imports it replaced");
+    Require(Made(ImportRequester::Join).made == joinBefore + 1, "join prepared on the map import thread: the publish did not count one join");
+    Require(Fill(device, seam.Across(), 2 * BlockBytes), "join prepared on the map import thread: the use after the publish failed");
+    const auto used = PreparedJoinCounters();
+    Require(Made(ImportRequester::Join).made == joinBefore + 1 && used.inPlace == before.inPlace && used.requested == after.requested, "join prepared on the map import thread: the use after the publish made a join on the GPU lock");
+}
+
+void PreparedDropped(AgcDriver::VulkanDevice& device, bool protect) {
+    const char* name = protect ? "protect during a prepared join" : "unmap during a prepared join";
+    Seam seam(device, name);
+    Dispatch();
+    const auto before = PreparedJoinCounters();
+    std::atomic<bool> changed{false};
+    std::thread changing;
+    bool firstUse = true;
+    bool prepared = false;
+    bool droppedUnderLock = false;
+    {
+        std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+        firstUse = FillHeld(device, seam.Across(), 2 * BlockBytes);
+        prepared = WaitFor([&] { return PreparedJoinCounters().prepared == before.prepared + 1; });
+        changing = std::thread([&] {
+            if (protect) GuestAllocations::Mutation().Protect(seam.Second(), MappingBytes, true, false, true, [] {});
+            else Unmap(seam.Second());
+            changed = true;
+        });
+        droppedUnderLock = WaitFor([&] { return PreparedJoinCounters().dropped == before.dropped + 1; });
+    }
+    changing.join();
+    if (!protect) seam.SecondGone();
+    Driver::DrainMapImports();
+    const auto after = PreparedJoinCounters();
+    Require(!firstUse, std::string(name) + ": the first use across the seam joined the imports under the GPU lock");
+    Require(prepared, std::string(name) + ": the join was not prepared");
+    Require(droppedUnderLock, std::string(name) + ": the prepared join was not dropped before the change took the GPU lock");
+    Require(changed, std::string(name) + ": the change did not finish");
+    Require(after.dropped == before.dropped + 1 && after.published == before.published, std::string(name) + ": the prepared join was published after the change");
+    Require(!seam.Joined(), std::string(name) + ": a joined import covers the changed mapping");
+}
+
+void PreparedBudget(AgcDriver::VulkanDevice& device) {
+    Seam seam(device, "join over the import budget");
+    Memory other(MappingBytes);
+    Dispatch();
+    AgcDriver::Graphics::Context probe{};
+    probe.device = device.Device();
+    probe.hostImportAlignment = 1;
+    constexpr std::uint64_t Large = 1ull << 40u;
+    const auto pinned = [&] {
+        AgcDriver::Graphics::SetHostImportBudget(Large);
+        return Large - AgcDriver::Graphics::HostImportBudgetRemaining(probe);
+    };
+    const auto tried = [] {
+        const auto join = Made(ImportRequester::Join);
+        return join.made + join.refused;
+    };
+    AgcDriver::Graphics::SetHostImportBudget(pinned() + MappingBytes);
+    const auto before = PreparedJoinCounters();
+    const auto triedBefore = tried();
+    bool firstUse = false;
+    {
+        std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+        firstUse = FillHeld(device, seam.Across(), 2 * BlockBytes);
+    }
+    const auto full = PreparedJoinCounters();
+    const bool joinedFull = seam.Joined();
+    Require(full.requested == before.requested, "join over the import budget: a first use with no budget room handed the join to the map import thread");
+    Require(tried() == triedBefore + 1, "join over the import budget: a first use with no budget room did not try the join on the GPU lock");
+    Require(joinedFull == firstUse && full.inPlace == before.inPlace + (joinedFull ? 1 : 0), "join over the import budget: the join tried on the GPU lock does not serve the first use");
+    if (joinedFull) {
+        AgcDriver::Graphics::SetHostImportBudget(0);
+        return;
+    }
+    AgcDriver::Graphics::SetHostImportBudget(Large);
+    ArmHook();
+    Map(other.At(0), MappingBytes);
+    Require(WaitForHook(), "join over the import budget: the held map import never started");
+    bool queuedUse = true;
+    {
+        std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+        queuedUse = FillHeld(device, seam.Across(), 2 * BlockBytes);
+    }
+    const auto queued = PreparedJoinCounters();
+    AgcDriver::Graphics::SetHostImportBudget(pinned() + MappingBytes + MappingBytes / 2);
+    hookRelease = true;
+    Driver::DrainMapImports();
+    const auto declined = PreparedJoinCounters();
+    const auto triedDeclined = tried();
+    const bool laterUse = Fill(device, seam.Across(), 2 * BlockBytes);
+    const auto after = PreparedJoinCounters();
+    const bool joined = seam.Joined();
+    AgcDriver::Graphics::SetHostImportBudget(0);
+    Unmap(other.At(0));
+    Require(!hookTimedOut, "join over the import budget: the held map import was held past its limit");
+    Require(!queuedUse && queued.requested == full.requested + 1, "join over the import budget: a first use with budget room did not hand the join to the map import thread");
+    Require(declined.declined == queued.declined + 1 && declined.prepared == queued.prepared, "join over the import budget: the map import thread prepared a join the budget lost room for");
+    Require(after.requested == declined.requested, "join over the import budget: the use after the decline handed the join to the map import thread again");
+    Require(tried() == triedDeclined + 1, "join over the import budget: the use after the decline did not try the join on the GPU lock");
+    Require(joined == laterUse && after.inPlace == declined.inPlace + (joined ? 1 : 0), "join over the import budget: the join tried after the decline does not serve the use");
+}
+
 void Synchronous(AgcDriver::VulkanDevice& device) {
     const auto handle = device.Device();
     Memory memory(MappingBytes);
@@ -392,6 +566,13 @@ void Synchronous(AgcDriver::VulkanDevice& device) {
     Require(Made(ImportRequester::Map).made == mapBefore + 1 && Imported(handle, memory.At(0), MappingBytes), "GPU mapping with APS5_NO_MAP_IMPORT_THREAD: the mapping was not imported when the mapping call returned");
     Require(Driver::MapImportCounters().queued == queuedBefore, "GPU mapping with APS5_NO_MAP_IMPORT_THREAD: the mapping was queued to the map import thread");
     Unmap(memory.At(0));
+    Seam seam(device, "join with APS5_NO_MAP_IMPORT_THREAD");
+    const auto before = PreparedJoinCounters();
+    const auto joinBefore = Made(ImportRequester::Join).made;
+    Require(Fill(device, seam.Across(), 2 * BlockBytes), "join with APS5_NO_MAP_IMPORT_THREAD: the first use across the seam failed");
+    const auto after = PreparedJoinCounters();
+    Require(after.requested == before.requested && after.prepared == before.prepared, "join with APS5_NO_MAP_IMPORT_THREAD: the first use handed the join to the map import thread");
+    Require(after.inPlace == before.inPlace + 1 && Made(ImportRequester::Join).made == joinBefore + 1 && seam.Joined(), "join with APS5_NO_MAP_IMPORT_THREAD: the first use did not join the imports on the GPU lock");
 }
 
 }
@@ -427,6 +608,10 @@ int main(int argc, char** argv) {
         else if (mode == "--superseded") Superseded(*device);
         else if (mode == "--budget") Budget(*device);
         else if (mode == "--synchronous") Synchronous(*device);
+        else if (mode == "--prepared") Prepared(*device);
+        else if (mode == "--prepared_unmap") PreparedDropped(*device, false);
+        else if (mode == "--prepared_protect") PreparedDropped(*device, true);
+        else if (mode == "--prepared_budget") PreparedBudget(*device);
         else if (mode == "--shutdown") Shutdown();
         else throw std::invalid_argument("unknown mode " + std::string(mode));
         Unmap(adopt.At(0));
