@@ -250,6 +250,8 @@ int main() {
     local[0] = 1;
     Require(getnameinfo_nid_postfix(local.data(), local.size(), host, sizeof(host), nullptr, 0, 0) == 0);
     Require(host[0] == 'H');
+    Require(getnameinfo_nid_postfix(local.data(), local.size(), host, 1026, nullptr, 0, 0) == 0);
+    Require(host[0] == 'H');
     local[0] = 0;
     Require(getnameinfo_nid_postfix(local.data(), local.size(), host, sizeof(host), nullptr, 0, 0) == 6);
     Require(host[0] == '\0');
@@ -324,6 +326,9 @@ int main() {
     std::memset(host, 'H', sizeof(host));
     Require(getnameinfo_nid_postfix(link.data(), 54, host, sizeof(host), nullptr, 0, 0) == 0);
     Require(host[0] == '\0' && host[1] == 'H');
+    errno = 0;
+    Require(getnameinfo_nid_postfix(link.data(), 54, host, (std::size_t{1} << 31) + 1, nullptr, 0, 0) == 0);
+    Require(host[0] == '\0' && errno == 0);
     std::memset(host, 0, sizeof(host));
     Require(getnameinfo_nid_postfix(v4.data(), v4.size(), host, sizeof(host), nullptr, 0, 10 | 32) == 0);
     Require(std::strcmp(host, "127.0.0.1") == 0);

@@ -110,17 +110,7 @@ int ObjectText(char* buffer, int bufferLength, const Asn1Object_nid_no_patch* ob
     std::string text;
     if (!noName && object->length > 0) {
         const auto* const known = reinterpret_cast<const LibreSslAsn1Object*>(object);
-        int nid = 0;
-        try {
-            nid = LibreSsl3::ObjectNid(known);
-        } catch (...) {
-            nid = 0;
-        }
-        const auto* const entry = nid != 0 ? LibreSsl3::ObjectByNid(nid) : nullptr;
-        if (const char* const name = entry ? (entry->longName ? entry->longName : entry->shortName) : nullptr) {
-            text = name;
-            named = true;
-        }
+        named = LibreSsl3::CopyObjectName(known, text);
     }
     if (!named) {
         bool arcStart = true;

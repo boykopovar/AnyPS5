@@ -306,6 +306,9 @@ ImageDecode inspectImageDescriptor(const DescriptorValue& descriptor, const Imag
     if (!validImageDescriptor(descriptor, base.r128)) {
         return rejectImage(invalidImageReason(descriptor), "image descriptor is invalid");
     }
+    if (rawImageType(descriptor) == ImageType::Color2DMsaaArray && (descriptor.dwords[4] & 0x1fffu) < ((descriptor.dwords[4] >> 16u) & 0x1fffu)) {
+        return rejectImage(PoisonReason::Dimension, "multisampled array base slice exceeds its last slice");
+    }
     const bool queryLayers = base.dimension == RdnaImageDimension::Dim1D && base.dimensionQueryOnly && rawImageType(descriptor) == ImageType::Color2DArray;
     decoded.dimension = descriptorDimension(descriptor, queryLayers ? RdnaImageDimension::Dim2DArray : base.dimension);
     if (oneFragmentImage(descriptor) && multisampledDimension(decoded.dimension)) {
@@ -3780,6 +3783,10 @@ std::uint32_t ResourceMaterializer::VolumeGatherState(const ShaderInfo& info, co
 
 std::uint32_t ResourceMaterializer::EmulatedCompareState(const ShaderInfo& info, const ResourceSnapshot& snapshot, std::uint32_t index) {
     return emulatedCompareState(info, snapshot, index);
+}
+
+bool ResourceMaterializer::DescriptorOnlyMsaaArray(const ImageResource& image) {
+    return !GcnGuestShaders() && image.dimension == RdnaImageDimension::Dim2DMsaaArray && image.dimensionQueryOnly && image.table == NoTable && image.resourceClass == ImageResourceClass::Sampled && !image.written && !image.atomic && !image.depthCompare;
 }
 
 std::uint32_t ResourceMaterializer::ShortCubeFaceLimit(const DescriptorValue& descriptor) {

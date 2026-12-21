@@ -1638,6 +1638,21 @@ if(BUILD_TESTING)
     endif()
 endif()
 
+target_sources(libSceLibreSsl3 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/ExDataIndex.cpp)
+
+if(BUILD_TESTING)
+    add_test_executable(guest_libressl3_ex_data_index_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/ExDataIndex.cpp)
+    target_include_directories(guest_libressl3_ex_data_index_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_libressl3_ex_data_index_tests PRIVATE libSceLibreSsl3 libSceLibreSsl libc)
+    configure_windows_unwind(guest_libressl3_ex_data_index_tests)
+    add_test(NAME guest_libressl3_ex_data_index COMMAND guest_libressl3_ex_data_index_tests)
+    set_tests_properties(guest_libressl3_ex_data_index PROPERTIES TIMEOUT 20)
+    if(WIN32)
+        set_tests_properties(guest_libressl3_ex_data_index PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceLibreSsl3>")
+    endif()
+endif()
+
 target_sources(libSceLibreSsl3 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/SslDoHandshake.cpp)
 
 if(BUILD_TESTING)
