@@ -808,9 +808,6 @@ private:
     std::pair<std::uint32_t, std::uint32_t> refreshUnits(std::uint32_t first, std::uint32_t count) const;
     bool keysReplacedByClear() const;
     void takeRefreshProof(bool aliased);
-    std::uint64_t oldestGeneration(std::uint32_t firstLayer, std::uint32_t lastLayer) const;
-    bool layersProved(std::uint32_t firstLayer, std::uint32_t lastLayer);
-    void takeLayersProof(std::uint32_t firstLayer, std::uint32_t lastLayer);
     bool otherPendingOverlaps() const;
     bool otherPendingInside(std::uint64_t address, std::size_t bytes) const;
     // Marks `count` tracked layers from `first` pending and registers the image (MarkDirty's
@@ -942,13 +939,6 @@ private:
         DccKeys keys = DccKeys::Uncompressed;
     };
     RefreshProof refreshProof;
-    struct LayersProof {
-        std::uint64_t generation = 0;
-        std::uint64_t pendingSerial = 0;
-        std::uint32_t firstLayer = 0;
-        std::uint32_t lastLayer = 0;
-    };
-    LayersProof layersProof;
     struct ForeignKeyProof {
         std::uint64_t dccAddress = 0;
         DccKeyProof proof;

@@ -472,82 +472,6 @@ void UncommittedUnusedLayers(AgcDriver::VulkanDevice& device, std::uint32_t slic
     AgcDriver::Graphics::ClearCachedTextures(device.Device());
 }
 
-void RepeatedLayerRefresh(AgcDriver::VulkanDevice& device, std::uint8_t* texels) {
-    if (!AgcDriver::GuestMemory::WriteWatched()) return;
-    constexpr std::uint32_t lastSlice = 2;
-    const auto before = AddressOf(texels);
-    const auto surface = before + LayerBytes;
-    const auto second = surface + LayerBytes;
-    const auto third = second + LayerBytes;
-    const auto drawn = std::bit_cast<std::uint32_t>(Drawn);
-    const auto store = [&](std::uint64_t address, float value) {
-        std::fill_n(reinterpret_cast<std::uint32_t*>(address), LayerBytes / sizeof(std::uint32_t), std::bit_cast<std::uint32_t>(value));
-        AgcDriver::GuestMemory::BumpCollectEpoch();
-    };
-    std::fill_n(reinterpret_cast<std::uint32_t*>(texels), SurfaceBytes / sizeof(std::uint32_t), Initial);
-    AgcDriver::GuestMemory::CollectWrites(before, SurfaceBytes);
-    AgcDriver::GuestMemory::BumpCollectEpoch();
-    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
-    DrawSlice(device, surface, 0u, TileR64KBX, false, lastSlice);
-    const auto image = StorageTexture::FindPending(surface, LayerBytes);
-    Require(image != nullptr && image->Descriptor().baseAddress == surface && image->ImageLayers() == lastSlice + 1u, "the draw into slice 0 did not render into the image of its array");
-    store(third, 0.5f);
-    const auto repeat = [&](const std::string& when) {
-        Require(image->RefreshLayers(0u, 1u), "an unchanged slice was uploaded again " + when);
-        const auto version = image->Version();
-        for (unsigned index = 0; index < 3; ++index) {
-            AgcDriver::GuestMemory::BumpCollectEpoch();
-            const auto proved = StorageTexture::RefreshesProved();
-            Require(image->RefreshLayers(0u, 1u) && image->Version() == version, "a repeated refresh uploaded an unchanged slice " + when);
-            Require(StorageTexture::RefreshesProved() == proved + 1u, "a repeated refresh of an unchanged slice was not proved " + when);
-        }
-    };
-    repeat("while the CPU's store into another slice is not uploaded");
-    Require(image->GenerationFor(third, LayerBytes) == 0 && image->GenerationFor(second, LayerBytes) != 0, "only the slice the CPU stored into is behind its memory");
-
-    DrawSlice(device, second, 0u, TileR64KBX, false, 1u, Side);
-    Require(StorageTexture::FindPending(second, LayerBytes) != image, "the next target did not render into the image of its own array");
-    const auto proved = StorageTexture::RefreshesProved();
-    Require(image->RefreshLayers(0u, 1u) && StorageTexture::RefreshesProved() == proved + 1u, "another target's pending results in an unused slice ended the proof of the drawn slice");
-    Require(image->GenerationFor(second, LayerBytes) == 0, "a proved refresh missed another target's pending results in an unused slice");
-    LoadLayer(device, surface, 1u, TileR64KBX, lastSlice);
-    RequireOutput(drawn, drawn, "slice 1 after the next target drew into it");
-
-    store(second, 0.75f);
-    Require(image->RefreshLayers(0u, 1u), "a CPU store into slice 1 uploaded slice 0");
-    LoadLayer(device, surface, 1u, TileR64KBX, lastSlice);
-    RequireOutput(std::bit_cast<std::uint32_t>(0.75f), std::bit_cast<std::uint32_t>(0.75f), "slice 1 after a CPU store behind the proof of slice 0");
-    LoadLayer(device, surface, 2u, TileR64KBX, lastSlice);
-    RequireOutput(std::bit_cast<std::uint32_t>(0.5f), std::bit_cast<std::uint32_t>(0.5f), "slice 2 after a CPU store behind the proof of slice 0");
-    LoadLayer(device, surface, 0u, TileR64KBX, lastSlice);
-    RequireOutput(drawn, Initial, "slice 0 after the other slices were uploaded");
-
-    StorageTexture::FlushPending(surface, LayerBytes, nullptr, "test");
-    device.WaitIdle();
-    store(third, 0.6875f);
-    repeat("after its results were stored");
-    DrawSlice(device, second, 0u, TileR64KBX, false, 1u, Side);
-    Require(image->RefreshLayers(0u, 1u) && !image->RefreshLayers(1u, 1u), "the proof of slice 0 served slice 1, which another target drew into");
-    store(third, 0.625f);
-    repeat("after the other slices were refreshed");
-    DrawSlice(device, before, 1u, TileR64KBX, false, 1u, Side, 0.375f);
-    const auto preceding = StorageTexture::FindPending(before, 2u * LayerBytes);
-    Require(preceding != nullptr && preceding->Descriptor().baseAddress == before, "the preceding target has no pending results");
-    Require(!image->RefreshLayers(0u, 1u), "the proof of a slice outlived another target's pending results in it");
-    LoadLayer(device, surface, 0u, TileR64KBX, lastSlice);
-    RequireOutput(std::bit_cast<std::uint32_t>(0.375f), std::bit_cast<std::uint32_t>(0.375f), "slice 0 after the preceding target drew into it behind the proof");
-
-    store(third, 0.5625f);
-    repeat("after it took the preceding target's results");
-    store(surface, 0.875f);
-    Require(!image->RefreshLayers(0u, 1u), "the proof of a slice outlived a CPU store into it");
-    LoadLayer(device, surface, 0u, TileR64KBX, lastSlice);
-    RequireOutput(std::bit_cast<std::uint32_t>(0.875f), std::bit_cast<std::uint32_t>(0.875f), "slice 0 after a CPU store behind its proof");
-    StorageTexture::FlushPending(before, SurfaceBytes, nullptr, "test");
-    device.WaitIdle();
-    AgcDriver::Graphics::ClearCachedTextures(device.Device());
-}
-
 void OverlappingArrays(AgcDriver::VulkanDevice& device, std::uint8_t* texels, std::uint32_t swizzleMode, bool cpuWrite) {
     const auto surface = AddressOf(texels);
     const auto next = surface + LayerBytes;
@@ -877,7 +801,6 @@ int main(int argc, char** argv) {
         RetiredArrayLayer(*device);
         UncommittedUnusedLayers(*device, 0u);
         UncommittedUnusedLayers(*device, Layers - 1u);
-        RepeatedLayerRefresh(*device, block.Data());
         std::puts("array layer target tests passed");
         return 0;
     } catch (const std::exception& error) {
