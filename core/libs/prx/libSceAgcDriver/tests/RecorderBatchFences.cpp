@@ -1254,6 +1254,35 @@ void FlushOfLateLabelOverAnEarlierBatchTakesTheMutex(Mode mode) {
     ExpectNoLeaks(mode);
 }
 
+void FlushWaitCountsAsAHookWait(Mode mode) {
+    Begin(mode);
+    auto recorder = MakeActive(mode);
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        Batch(*recorder, 25, true);
+    }
+    std::uint64_t waits = 0;
+    Flush flush;
+    {
+        std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+        const auto before = ForeignWaits();
+        flush = std::async(std::launch::async, [&waits] {
+            flusherThread = true;
+            const auto start = Recorder::ThreadHookWaits();
+            AgcDriver::GuestMemory::FlushGpuWrites(Address(25), Length);
+            waits = Recorder::ThreadHookWaits() - start;
+        });
+        Expect(mode, WaitForFlusher(before), "the flush of a held batch never waited on the timeline");
+        ReleaseHeld();
+        CompleteAll();
+        Expect(mode, Returns(flush, std::chrono::seconds(2)), "a flush did not return once its batch completed while another thread held the GPU mutex");
+    }
+    Expect(mode, DriveUntilReturned(flush), "the flush did not return once its batch completed");
+    Expect(mode, waits == 1, "a flush that waited on the timeline for its batch counted " + Count(waits) + " hook waits, not one");
+    Retire(recorder);
+    ExpectNoLeaks(mode);
+}
+
 void FlushWithoutSyncThroughTakesTheMutex(Mode mode) {
     Begin(mode);
     auto recorder = MakeActive(mode);
@@ -1335,6 +1364,7 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv) {
             FlushOfRangeAlsoInTheOpenBatchTakesTheMutex(mode);
             FlushWaitsForTheNewestBatchWritingTheRange(mode);
             FlushOfLateLabelOverAnEarlierBatchTakesTheMutex(mode);
+            FlushWaitCountsAsAHookWait(mode);
             TeardownWhileAFlushWaits(mode);
             FlushUnderTheMutexReapsTheBatch(mode);
         }
