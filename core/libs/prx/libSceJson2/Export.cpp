@@ -2115,10 +2115,7 @@ void FaultGuestJsonString(const char* function) {
 }
 
 void RequireGuestJsonStringStorage(String* destination, const char* function) {
-    String probe{};
-    if (!destination || !GuestWritable_nid_no_patch(destination, sizeof(String)) ||
-        !GuestCopyIn_nid_no_patch(&probe, destination, sizeof(probe)))
-        FaultGuestJsonString(function);
+    if (!destination) FaultGuestJsonString(function);
 }
 
 Text LoadGuestJsonText(const Text* source, const char* function) {
@@ -2126,9 +2123,7 @@ Text LoadGuestJsonText(const Text* source, const char* function) {
     if (!source || !GuestCopyIn_nid_no_patch(&text, source, sizeof(text))) FaultGuestJsonString(function);
     if (!text.characters) FaultGuestJsonString(function);
     if (text.characters != emptyCharacters) {
-        if (text.length == std::numeric_limits<std::uint32_t>::max() ||
-            !GuestBufferReadable(text.characters, static_cast<std::size_t>(text.length) + 1))
-            FaultGuestJsonString(function);
+        if (text.length == std::numeric_limits<std::uint32_t>::max()) FaultGuestJsonString(function);
         char terminator = 0;
         if (!GuestCopyIn_nid_no_patch(&terminator, text.characters + text.length, 1) || terminator != 0)
             FaultGuestJsonString(function);
@@ -2140,19 +2135,6 @@ String LoadGuestJsonString(const String* source, const char* function) {
     String value{};
     if (!source || !GuestCopyIn_nid_no_patch(&value, source, sizeof(value))) FaultGuestJsonString(function);
     if (value.text) static_cast<void>(LoadGuestJsonText(value.text, function));
-    return value;
-}
-
-String LoadWritableGuestJsonString(String* destination, const char* function, bool mutateText) {
-    const auto value = LoadGuestJsonString(destination, function);
-    if (!GuestWritable_nid_no_patch(destination, sizeof(String))) FaultGuestJsonString(function);
-    if (mutateText && value.text) {
-        const auto text = LoadGuestJsonText(value.text, function);
-        if (!GuestWritable_nid_no_patch(value.text, sizeof(Text))) FaultGuestJsonString(function);
-        if (text.characters != emptyCharacters && text.capacity > 0 &&
-            !GuestWritable_nid_no_patch(text.characters, text.capacity))
-            FaultGuestJsonString(function);
-    }
     return value;
 }
 
@@ -3145,12 +3127,13 @@ void APS5_VABI _ZN3sce4Json6StringC1ERKS1_(String* self, const String* other) {
     local.string = {};
 }
 void APS5_VABI _ZN3sce4Json6StringD1Ev(String* self) {
-    auto local = LoadWritableGuestJsonString(self, __func__, true);
+    if (!self || !GuestWritable_nid_no_patch(self, sizeof(String))) FaultGuestJsonString(__func__);
+    auto local = LoadGuestJsonString(self, __func__);
     Destroy(local, self);
     StoreGuestJsonString(self, local, __func__);
 }
 String* APS5_VABI _ZN3sce4Json6StringaSERKS1_(String* self, const String* other) {
-    auto destination = LoadWritableGuestJsonString(self, __func__, true);
+    auto destination = LoadGuestJsonString(self, __func__);
     const auto source = LoadGuestJsonString(other, __func__);
     if (self != other && GuestRangesOverlap(self, sizeof(String), other, sizeof(String))) FaultGuestJsonString(__func__);
     if (destination.text != source.text && source.text) AssignText(destination, View(source), true);
@@ -3162,7 +3145,7 @@ std::size_t APS5_VABI _ZNK3sce4Json6String6lengthEv(const String* self) { return
 std::size_t APS5_VABI _ZNK3sce4Json6String4sizeEv(const String* self) { return View(LoadGuestJsonString(self, __func__)).size(); }
 std::size_t APS5_VABI _ZNK3sce4Json6String8capacityEv(const String* self) {
     const auto local = LoadGuestJsonString(self, __func__);
-    return local.text ? LoadGuestJsonText(local.text, __func__).capacity : 0;
+    return local.text ? local.text->capacity : 0;
 }
 bool APS5_VABI _ZNK3sce4Json6StringeqEPKc(const String* self, const char* text) {
     const auto local = LoadGuestJsonString(self, __func__);
@@ -3174,11 +3157,11 @@ bool APS5_VABI _ZNK3sce4Json6StringeqERKS1_(const String* self, const String* ot
     return other != nullptr && CompareText(Characters(local), Characters(LoadGuestJsonString(other, __func__))) == 0;
 }
 void APS5_VABI _ZN3sce4Json6String5clearEv(String* self) {
-    auto local = LoadWritableGuestJsonString(self, __func__, true);
+    auto local = LoadGuestJsonString(self, __func__);
     ClearText(local);
 }
 void APS5_VABI _ZN3sce4Json6String6resizeEm(String* self, std::size_t count) {
-    auto local = LoadWritableGuestJsonString(self, __func__, true);
+    auto local = LoadGuestJsonString(self, __func__);
     if (!local.text || count == local.text->length) return;
     auto& text = *local.text;
     if (count < text.length) { text.characters[count] = 0; text.length = static_cast<std::uint32_t>(count); }
@@ -3190,16 +3173,16 @@ void APS5_VABI _ZN3sce4Json6String6resizeEm(String* self, std::size_t count) {
     }
 }
 void APS5_VABI _ZN3sce4Json6String7reserveEm(String* self, std::size_t capacity) {
-    auto local = LoadWritableGuestJsonString(self, __func__, true);
+    auto local = LoadGuestJsonString(self, __func__);
     if (local.text) Grow(*local.text, capacity);
 }
 String* APS5_VABI _ZN3sce4Json6String6appendERKS1_(String* self, const String* other) {
-    auto local = LoadWritableGuestJsonString(self, __func__, true);
+    auto local = LoadGuestJsonString(self, __func__);
     AppendText(local, Characters(LoadGuestJsonString(other, __func__)));
     return self;
 }
 String* APS5_VABI _ZN3sce4Json6String6appendEPKc(String* self, const char* text) {
-    auto local = LoadWritableGuestJsonString(self, __func__, true);
+    auto local = LoadGuestJsonString(self, __func__);
     if (!text) throw std::invalid_argument("sce::Json::String::append: null text");
     std::size_t length = 0;
     if (!GuestTextLength(text, length)) throw std::invalid_argument("sce::Json::String::append: unreadable text");
@@ -3207,7 +3190,7 @@ String* APS5_VABI _ZN3sce4Json6String6appendEPKc(String* self, const char* text)
     return self;
 }
 String* APS5_VABI _ZN3sce4Json6String6appendEPKcm(String* self, const char* text, std::size_t length) {
-    auto local = LoadWritableGuestJsonString(self, __func__, true);
+    auto local = LoadGuestJsonString(self, __func__);
     if (!text && length) throw std::invalid_argument("sce::Json::String::append: null text");
     if (length && !GuestBufferReadable(text, length))
         throw std::invalid_argument("sce::Json::String::append: unreadable text");
@@ -3216,7 +3199,7 @@ String* APS5_VABI _ZN3sce4Json6String6appendEPKcm(String* self, const char* text
 }
 String* APS5_VABI _ZN3sce4Json6StringpLEPKc(String* self, const char* text) { return _ZN3sce4Json6String6appendEPKc(self, text); }
 String* APS5_VABI _ZN3sce4Json6StringpLEh(String* self, unsigned char ch) {
-    auto local = LoadWritableGuestJsonString(self, __func__, true);
+    auto local = LoadGuestJsonString(self, __func__);
     const char text[]{static_cast<char>(ch), 0};
     AppendText(local, text);
     return self;
@@ -3235,8 +3218,7 @@ String* APS5_VABI _ZNK3sce4Json6String6substrEmm(String* result, const String* s
 char APS5_VABI _ZNK3sce4Json6String2atEm(const String* self, std::size_t index) {
     const auto local = LoadGuestJsonString(self, __func__);
     if (!local.text) return 0;
-    const auto text = LoadGuestJsonText(local.text, __func__);
-    return index < text.length ? text.characters[index] : emptyCharacters[0];
+    return index < local.text->length ? local.text->characters[index] : emptyCharacters[0];
 }
 std::size_t APS5_VABI _ZNK3sce4Json6String4findEPKcm(const String* self, const char* needle, std::size_t position) {
     const auto local = LoadGuestJsonString(self, __func__);
