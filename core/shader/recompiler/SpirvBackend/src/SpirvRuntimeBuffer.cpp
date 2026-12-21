@@ -378,6 +378,10 @@ std::uint32_t boundElements(SpirvEmitterState& state, std::uint32_t block, std::
     return Select(state, TypeU32(state), nonzero(state, length), length, ConstantU32(state, addressableElements));
 }
 
+std::uint32_t withoutWrap(SpirvEmitterState& state, std::uint32_t guest, std::uint32_t descriptorByte) {
+    return Binary(state, spv::OpULessThanEqual, TypeBool(state), guest, descriptorByte);
+}
+
 MemoryResourceAccess directAccess(SpirvValueEmitContext& context, const IrValue& instruction, bool wide = false, bool plainLoad = false) {
     auto& state = context.state;
     const auto& memory = context.Memory(instruction);
@@ -1244,7 +1248,7 @@ std::optional<CoherentPair> coherentPair(SpirvValueEmitContext& context, const I
     const auto index = Binary(state, spv::OpShiftRightLogical, TypeU32(state), byte, ConstantU32(state, 3u));
     const auto aligned = both(state, equal(state, baseMisalignment(context, instruction), ConstantU32(state, 0u)), equal(state, EmitAndConstant(state, byte, 7u), ConstantU32(state, 0u)));
     const auto adjacent = equal(state, high.guest, EmitAddU32(state, low.guest, ConstantU32(state, 4u)));
-    const auto inBounds = both(state, both(state, low.inBounds, high.inBounds), EmitMemoryElementInBounds(state, wide, index));
+    const auto inBounds = both(state, both(state, both(state, low.inBounds, high.inBounds), withoutWrap(state, low.guest, byte)), EmitMemoryElementInBounds(state, wide, index));
     return CoherentPair{wide, index, both(state, both(state, aligned, adjacent), inBounds)};
 }
 
@@ -1441,8 +1445,9 @@ static std::uint32_t RuntimeBufferAtomic(SpirvValueEmitContext& context, const I
         const auto resource = descriptor(context, instruction, active);
         const auto access = address(context, instruction, resource, 0u, 4u);
         const auto storage = directAccess(context, instruction);
-        const auto index = Binary(state, spv::OpShiftRightLogical, TypeU32(state), EmitAddU32(state, access.guest, storage.byteOffset), ConstantU32(state, 2u));
-        const auto guard = both(state, active, both(state, access.inBounds, EmitMemoryElementInBounds(state, storage, index)));
+        const auto byte = EmitAddU32(state, access.guest, storage.byteOffset);
+        const auto index = Binary(state, spv::OpShiftRightLogical, TypeU32(state), byte, ConstantU32(state, 2u));
+        const auto guard = both(state, active, both(state, both(state, access.inBounds, withoutWrap(state, access.guest, byte)), EmitMemoryElementInBounds(state, storage, index)));
         const auto apply = [&] {
             const auto pointer = EmitStorageBufferElementPointer(state, storage, index, TypeStorageBufferElementPointer(state));
             if (state.requirements.bufferAtomicLocks) {
@@ -1464,7 +1469,7 @@ static std::uint32_t RuntimeBufferAtomic(SpirvValueEmitContext& context, const I
                 const auto byte = EmitAddU32(state, access.guest, storage.byteOffset);
                 const auto index = Binary(state, spv::OpShiftRightLogical, TypeU32(state), byte, ConstantU32(state, wide ? 3u : 2u));
                 const auto highIndex = split ? EmitAddU32(state, index, ConstantU32(state, 1u)) : index;
-                auto valid = EmitMemoryElementInBounds(state, storage, highIndex);
+                auto valid = both(state, withoutWrap(state, access.guest, byte), EmitMemoryElementInBounds(state, storage, highIndex));
                 if (bits == 64u) {
                     const auto unaligned = nonzero(state, EmitAndConstant(state, byte, bits / 8u - 1u));
                     const auto guest = Binary(state, spv::OpIAdd, TypeScalarU64(state), resource.base, Unary(state, spv::OpUConvert, TypeScalarU64(state), access.guest));
@@ -1546,7 +1551,7 @@ std::uint32_t EmitRuntimeBufferAtomicPair(SpirvValueEmitContext& context, const 
                     RecordBdaFaultWords(state, Unary(state, spv::OpUConvert, TypeU32(state), guest), guestHigh, ConstantU32(state, 8u), BdaInstructionPc(state, instruction), BdaAbi::FaultReason::Unaligned);
                 });
                 StopBdaInvocationIf(state, unaligned);
-                const auto valid = both(state, Unary(state, spv::OpLogicalNot, TypeBool(state), unaligned), EmitMemoryElementInBounds(state, storage, high));
+                const auto valid = both(state, both(state, Unary(state, spv::OpLogicalNot, TypeBool(state), unaligned), withoutWrap(state, access.guest, byte)), EmitMemoryElementInBounds(state, storage, high));
                 return EmitValueOrDefaultIfCondition(state, valid, type, zero, [&] {
                     const auto lowPointer = EmitStorageBufferElementPointer(state, storage, low, TypeStorageBufferElementPointer(state));
                     const auto highPointer = EmitStorageBufferElementPointer(state, storage, high, TypeStorageBufferElementPointer(state));
