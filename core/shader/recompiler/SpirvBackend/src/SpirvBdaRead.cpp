@@ -217,16 +217,7 @@ std::uint32_t DefineBdaSpanReadFunction(SpirvEmitterState& state, bool coherent,
     state.module.AddFunction(spv::OpFunctionParameter, u32, used);
     state.module.AddFunction(spv::OpFunctionParameter, u32, instruction);
     EmitLabel(state, state.module.AllocateId());
-    const auto empty = state.module.AllocateId();
-    const auto nonempty = state.module.AllocateId();
-    const auto unused = Binary(state, spv::OpIEqual, boolean, used, zero);
-    state.module.AddFunction(spv::OpSelectionMerge, nonempty, spv::SelectionControlMaskNone);
-    state.module.AddFunction(spv::OpBranchConditional, unused, empty, nonempty);
-    EmitLabel(state, empty);
-    const auto none = state.module.Constant(spv::OpConstantComposite, values, zero, zero, zero, zero);
-    state.module.AddFunction(spv::OpReturnValue, stops ? state.module.Constant(spv::OpConstantComposite, result, none, zero) : none);
-    EmitLabel(state, nonempty);
-    const auto first = EmitGlsl<GLSLstd450FindILsb, IrType::U32>(state, used);
+    const auto first = Select(state, u32, Binary(state, spv::OpIEqual, boolean, used, zero), zero, EmitGlsl<GLSLstd450FindILsb, IrType::U32>(state, used));
     const auto last = EmitGlsl<GLSLstd450FindUMsb, IrType::U32>(state, used);
     const auto firstBytes = Binary(state, spv::OpShiftLeftLogical, u32, first, ConstantU32(state, 2u));
     const auto firstAddress = AddBdaSignedOffset(state, address, Binary(state, spv::OpIAdd, u32, offset, firstBytes), instruction);
