@@ -29,6 +29,7 @@ struct Function {
 };
 
 struct Module {
+    std::uint32_t bound = 0u;
     IdOnlyExtInstImports extInstImports;
     std::unordered_map<std::uint32_t, std::uint32_t> builtins;
     std::unordered_map<std::uint32_t, std::uint32_t> storageClasses;
@@ -42,6 +43,7 @@ struct Module {
 Module Parse(std::span<const std::uint32_t> words) {
     if (words.size() < 5u) throw std::runtime_error("SPIR-V module has no header");
     Module module;
+    module.bound = words[3];
     Function* function = nullptr;
     Block* block = nullptr;
     for (std::size_t cursor = 5u; cursor < words.size();) {
@@ -91,6 +93,103 @@ Module Parse(std::span<const std::uint32_t> words) {
         }
     }
     return module;
+}
+
+bool Inlinable(const Function& function) {
+    if (function.blocks.empty()) return false;
+    for (std::size_t index = 0u; index < function.blocks.size(); ++index) {
+        const auto& body = function.blocks[index].body;
+        if (body.empty()) return false;
+        const auto op = Opcode(body.back());
+        const bool returns = op == spv::OpReturn || op == spv::OpReturnValue;
+        if (returns != (index + 1u == function.blocks.size())) return false;
+    }
+    return true;
+}
+
+template<typename TVisitor>
+void VisitIds(const IdOnlyExtInstImports& imports, Instruction& instruction, const TVisitor& visit) {
+    std::unordered_set<std::size_t> indices;
+    if (!VisitIdOperands(instruction, 1u, imports, [&](std::size_t index) { indices.insert(index); })) throw std::runtime_error("an outlined SPIR-V function holds an instruction whose id operands are not known");
+    bool hasResult = false;
+    bool hasType = false;
+    spv::HasResultAndType(Opcode(instruction), &hasResult, &hasType);
+    if (hasResult) indices.insert(hasType ? 2u : 1u);
+    for (const auto index : indices) {
+        if (index < instruction.size()) visit(instruction[index]);
+    }
+}
+
+bool InlineInto(Module& module, Function& caller, const std::unordered_map<std::uint32_t, std::size_t>& callees) {
+    const auto calls = [&](const Instruction& instruction) { return Opcode(instruction) == spv::OpFunctionCall && instruction.size() > 3u && callees.contains(instruction[3]); };
+    if (std::none_of(caller.blocks.begin(), caller.blocks.end(), [&](const Block& block) { return std::any_of(block.body.begin(), block.body.end(), calls); })) return false;
+    std::vector<Block> blocks;
+    std::vector<std::pair<std::size_t, std::size_t>> callerPhis;
+    std::unordered_map<std::uint32_t, std::uint32_t> moved;
+    for (auto& block : caller.blocks) {
+        blocks.push_back({block.label, {}});
+        for (auto& instruction : block.body) {
+            if (!calls(instruction)) {
+                if (Opcode(instruction) == spv::OpPhi) callerPhis.emplace_back(blocks.size() - 1u, blocks.back().body.size());
+                blocks.back().body.push_back(std::move(instruction));
+                continue;
+            }
+            const auto& function = module.functions[callees.at(instruction[3])];
+            if (instruction.size() != 4u + function.parameters.size()) throw std::runtime_error("SPIR-V call passes the wrong number of arguments");
+            std::unordered_map<std::uint32_t, std::uint32_t> rename;
+            for (std::size_t index = 0u; index < function.parameters.size(); ++index) rename[function.parameters[index]] = instruction[4u + index];
+            rename[function.blocks.front().label] = blocks.back().label;
+            for (std::size_t index = 0u; index < function.blocks.size(); ++index) {
+                if (index != 0u) rename[function.blocks[index].label] = module.bound++;
+                for (const auto& body : function.blocks[index].body) {
+                    if (const auto result = Result(body); result != 0u) rename[result] = module.bound++;
+                }
+            }
+            for (std::size_t index = 0u; index < function.blocks.size(); ++index) {
+                if (index != 0u) blocks.push_back({rename.at(function.blocks[index].label), {}});
+                for (const auto& body : function.blocks[index].body) {
+                    auto copy = body;
+                    VisitIds(module.extInstImports, copy, [&](std::uint32_t& id) {
+                        if (const auto found = rename.find(id); found != rename.end()) id = found->second;
+                    });
+                    if (Opcode(copy) == spv::OpReturn) continue;
+                    if (Opcode(copy) == spv::OpReturnValue) {
+                        blocks.back().body.push_back({(4u << 16u) | spv::OpCopyObject, instruction[1], instruction[2], copy.at(1)});
+                        continue;
+                    }
+                    if (Opcode(copy) == spv::OpVariable && copy.size() >= 4u) module.storageClasses[copy[2]] = copy[3];
+                    blocks.back().body.push_back(std::move(copy));
+                }
+            }
+        }
+        if (blocks.back().label != block.label) moved[block.label] = blocks.back().label;
+    }
+    for (const auto [block, position] : callerPhis) {
+        auto& phi = blocks[block].body[position];
+        for (std::size_t operand = 4u; operand < phi.size(); operand += 2u) {
+            if (const auto found = moved.find(phi[operand]); found != moved.end()) phi[operand] = found->second;
+        }
+    }
+    caller.blocks = std::move(blocks);
+    return true;
+}
+
+void InlineCalls(Module& module, std::span<const std::uint32_t> inlined) {
+    std::unordered_map<std::uint32_t, std::size_t> callees;
+    for (std::size_t index = 0u; index < module.functions.size(); ++index) {
+        const auto& function = module.functions[index];
+        if (std::find(inlined.begin(), inlined.end(), function.id) != inlined.end() && Inlinable(function)) callees.emplace(function.id, index);
+    }
+    if (callees.empty()) return;
+    for (std::size_t pass = 0u;; ++pass) {
+        if (pass > callees.size()) throw std::runtime_error("SPIR-V functions to inline call each other in a cycle");
+        bool changed = false;
+        for (auto& function : module.functions) {
+            if (!callees.contains(function.id)) changed = InlineInto(module, function, callees) || changed;
+        }
+        if (!changed) break;
+    }
+    std::erase_if(module.functions, [&](const Function& function) { return callees.contains(function.id); });
 }
 
 bool VaryingBuiltin(std::uint32_t builtin) {
@@ -633,7 +732,7 @@ bool SpannedSnapshotLoadsEnabled(const char* optOut) {
     return optOut == nullptr;
 }
 
-std::optional<std::string> SpannedBarrierInDivergentFlow(std::span<const std::uint32_t> words, std::span<const std::uint32_t> snapshotVariables, bool unreachableExits) {
+std::optional<std::string> SpannedBarrierInDivergentFlow(std::span<const std::uint32_t> words, std::span<const std::uint32_t> snapshotVariables, bool unreachableExits, std::span<const std::uint32_t> inlinedFunctions) {
     bool barrier = false;
     for (std::size_t cursor = 5u; !barrier && cursor < words.size();) {
         const auto count = InstructionWordCount(words, cursor);
@@ -641,7 +740,8 @@ std::optional<std::string> SpannedBarrierInDivergentFlow(std::span<const std::ui
         cursor += count;
     }
     if (!barrier) return std::nullopt;
-    const auto module = Parse(words);
+    auto module = Parse(words);
+    InlineCalls(module, inlinedFunctions);
     return Analysis(module, snapshotVariables, unreachableExits).Run();
 }
 
