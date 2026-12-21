@@ -10488,6 +10488,7 @@ bool land(const std::shared_ptr<ResidentShadow>& shadow, Recorder& recorder, Res
     const auto bytes = static_cast<std::size_t>(shadow->end - shadow->begin);
     static_cast<void>(GuestMemory::CollectWrites(shadow->begin, bytes));
     const bool unchanged = GuestMemory::UnchangedSince(shadow->begin, bytes, shadow->in.generation);
+    if (residentCopyHook != nullptr) residentCopyHook(shadow->begin, shadow->end, false);
     try {
         recordCopyBack(*shadow->back.context, *shadow, recorder);
         if (!owed.empty()) {
@@ -10500,7 +10501,7 @@ bool land(const std::shared_ptr<ResidentShadow>& shadow, Recorder& recorder, Res
         }
         const auto settle = [&] {
             std::lock_guard lock(Shadows().mutex);
-            if (!owed.empty() && unchanged) {
+            if (!owed.empty() && unchanged && GuestMemory::UnchangedSinceCollected(shadow->begin, bytes, shadow->in.generation)) {
                 shadow->in.generation = GuestMemory::TrackerGeneration();
                 shadow->in.forgetStamp = GuestMemory::ForgetStamp(shadow->begin, bytes);
                 shadow->in.note = recorder.NewestWriteNote(shadow->begin, bytes);
