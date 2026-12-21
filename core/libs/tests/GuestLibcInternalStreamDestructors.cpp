@@ -7,8 +7,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <cstdlib>
 #include <exception>
+#include <stdexcept>
 #include <new>
 
 extern "C" {
@@ -48,6 +50,17 @@ bool Throws(Function function) {
         function();
     } catch (const std::exception&) {
         return true;
+    }
+    return false;
+}
+
+template <typename Function>
+bool ThrowsGuestFault(Function function) {
+    try {
+        function();
+    } catch (const std::runtime_error& error) {
+        const char* message = error.what();
+        return std::strncmp(message, "sceLibcInternal", std::strlen("sceLibcInternal")) == 0 && std::strstr(message, "faults on") != nullptr;
     }
     return false;
 }
@@ -191,16 +204,16 @@ void CheckStream(const Exports& exports) {
     unreadableVtable.stream.ios.base.vtable = reinterpret_cast<const void*>(std::uintptr_t{0x28});
     releases = 0;
     for (const Destructor destructor : {exports.complete, exports.deleting}) {
-        Require(Throws([&] { destructor(nullptr); }), "a null stream is rejected");
-        Require(Throws([&] { destructor(unmapped); }), "an unmapped stream is rejected");
-        Require(Throws([&] { destructor(&broken.stream); }), "a stream without a vtable is rejected");
-        Require(Throws([&] { destructor(&unreadableVtable.stream); }), "a stream whose vtable cannot be read is rejected");
+        Require(ThrowsGuestFault([&] { destructor(nullptr); }), "a null stream is rejected");
+        Require(ThrowsGuestFault([&] { destructor(unmapped); }), "an unmapped stream is rejected");
+        Require(ThrowsGuestFault([&] { destructor(&broken.stream); }), "a stream without a vtable is rejected");
+        Require(ThrowsGuestFault([&] { destructor(&unreadableVtable.stream); }), "a stream whose vtable cannot be read is rejected");
     }
     for (const Destructor destructor : {exports.completeThunk, exports.deletingThunk}) {
-        Require(Throws([&] { destructor(nullptr); }), "a null virtual base is rejected");
-        Require(Throws([&] { destructor(unmapped); }), "an unmapped virtual base is rejected");
-        Require(Throws([&] { destructor(&broken.stream.ios); }), "a virtual base without a vtable is rejected");
-        Require(Throws([&] { destructor(&unreadableVtable.stream.ios); }), "a virtual base whose vtable cannot be read is rejected");
+        Require(ThrowsGuestFault([&] { destructor(nullptr); }), "a null virtual base is rejected");
+        Require(ThrowsGuestFault([&] { destructor(unmapped); }), "an unmapped virtual base is rejected");
+        Require(ThrowsGuestFault([&] { destructor(&broken.stream.ios); }), "a virtual base without a vtable is rejected");
+        Require(ThrowsGuestFault([&] { destructor(&unreadableVtable.stream.ios); }), "a virtual base whose vtable cannot be read is rejected");
     }
     Require(releases == 0, "a rejected stream is not freed");
     Require(broken.stream.ios.base.locale == &_ZSt21_sceLibcClassicLocale_nid_postfix && unreadableVtable.stream.ios.base.locale == &_ZSt21_sceLibcClassicLocale_nid_postfix,
