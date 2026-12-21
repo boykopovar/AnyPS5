@@ -271,6 +271,7 @@ int Ledger() {
 struct Seen {
     std::uint64_t cpu = 0;
     std::uint64_t gpu = 0;
+    std::uint64_t cpuAfterGpu = 0;
 };
 
 Seen SeenOver(std::uintptr_t address, std::size_t bytes) {
@@ -283,7 +284,7 @@ Seen SeenOver(std::uintptr_t address, std::size_t bytes) {
     };
     const auto summary = MemoryTypes::Summarize(lookup, [] { return std::vector<std::pair<int, std::uint64_t>>{}; });
     for (const auto& total : summary.types) {
-        if (total.type == TypeB) return {total.cpu, total.gpu};
+        if (total.type == TypeB) return {total.cpu, total.gpu, total.cpuAfterGpu};
     }
     return {};
 }
@@ -328,6 +329,11 @@ int Hooks() {
     GuestMemory::MarkWritten(base + Page, Page);
     const auto marked = SeenOver(base + Page, Page);
     Require(marked.gpu == Page && marked.cpu == 0, "a GPU write marked written: " + Describe(marked));
+    Allocation c(Page, TypeB);
+    Mapping uncollected(c.Physical(), Page);
+    GuestMemory::MarkWritten(uncollected.Address(), Page);
+    const auto first = SeenOver(uncollected.Address(), Page);
+    Require(first.gpu == Page && first.cpuAfterGpu == 0, "a GPU write marked before the first collect: " + Describe(first) + " cpu after gpu " + std::to_string(first.cpuAfterGpu));
     const unsigned char value = 7;
     GuestMemory::StoreOwnBytes(base + Page * 2, std::span<const std::byte>(reinterpret_cast<const std::byte*>(&value), 1));
     Collect(base + Page * 2, Page);
