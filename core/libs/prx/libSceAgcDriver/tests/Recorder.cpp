@@ -8212,9 +8212,11 @@ VKAPI_ATTR void VKAPI_CALL tightMemoryBudget(VkPhysicalDevice, VkPhysicalDeviceM
 
 std::atomic<std::uint32_t> countedBudgetReads{0};
 std::atomic<bool> countedBudgetFull{true};
+std::atomic<std::uint32_t> countedBudgetDelayMs{0};
 
 VKAPI_ATTR void VKAPI_CALL countedMemoryBudget(VkPhysicalDevice, VkPhysicalDeviceMemoryProperties2* properties) {
     countedBudgetReads.fetch_add(1, std::memory_order_relaxed);
+    if (const auto delay = countedBudgetDelayMs.load(std::memory_order_relaxed); delay != 0u) std::this_thread::sleep_for(std::chrono::milliseconds(delay));
     for (auto* next = static_cast<VkBaseOutStructure*>(properties->pNext); next != nullptr; next = next->pNext) {
         if (next->sType != VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT) continue;
         auto* budget = reinterpret_cast<VkPhysicalDeviceMemoryBudgetPropertiesEXT*>(next);
@@ -8337,6 +8339,11 @@ void drawInputMirrorTests(const Device& device) {
     const auto reads = countedBudgetReads.load();
     Require(reads <= allowed, "a refused draw input mirror was tried again on every reuse: " + std::to_string(reads) + " budget reads for " + std::to_string(reuses) + " reuses");
     Require(mirrored(third, held) == smallHost && countedBudgetReads.load() == reads + 1, "a smaller draw input mirror was not tried while a larger one was refused");
+    std::this_thread::sleep_for(Recorder::RefusedMirrorPause + std::chrono::milliseconds(20));
+    countedBudgetDelayMs = static_cast<std::uint32_t>(Recorder::RefusedMirrorPause.count()) + 20u;
+    Require(mirrored(second, large) == largeHost && countedBudgetReads.load() == reads + 2, "a refused draw input mirror was not tried again once its refusal pause had passed");
+    countedBudgetDelayMs = 0;
+    Require(mirrored(second, large) == largeHost && countedBudgetReads.load() == reads + 2, "a draw input mirror refused by a slow budget read was tried again at once: its refusal pause started before the read");
     countedBudgetFull = false;
     std::this_thread::sleep_for(Recorder::RefusedMirrorPause + std::chrono::milliseconds(20));
     const auto resumed = mirrored(second, large);

@@ -4249,13 +4249,11 @@ std::shared_ptr<Buffer> Recorder::mirrorDrawInput(std::map<DrawSnapshotKey, Draw
     if (bytes > DrawInputMirrorBudget || 2 * bytes > DrawInputBudget || !context.HostMemoryType(~0u)) return {};
     const auto host = entry->second.buffer;
     const auto copied = host->Bytes().size();
-    const auto now = std::chrono::steady_clock::now();
-    const bool paused = now < mirrorsRefusedUntil;
-    if (paused && copied >= mirrorsRefusedFrom) return {};
+    if (std::chrono::steady_clock::now() < mirrorsRefusedUntil && copied >= mirrorsRefusedFrom) return {};
     auto mirror = Buffer::WithinDeviceLocalHeadroom(context, copied, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
     if (mirror == nullptr) {
-        mirrorsRefusedFrom = paused ? std::min(mirrorsRefusedFrom, copied) : copied;
-        mirrorsRefusedUntil = now + RefusedMirrorPause;
+        mirrorsRefusedFrom = copied;
+        mirrorsRefusedUntil = std::chrono::steady_clock::now() + RefusedMirrorPause;
         return {};
     }
     for (auto oldest = pool.recency.begin(); drawInputMirrorBytes + bytes > DrawInputMirrorBudget && oldest != pool.recency.end(); ++oldest) {
