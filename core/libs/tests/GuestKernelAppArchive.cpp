@@ -455,6 +455,22 @@ void Status() {
     Check(sceKernelCheckReachability("/app0/Data/Small.txt/") == SCE_KERNEL_ERROR_ENOTDIR);
     Check(sceKernelCheckReachability("/app0/MaskedFile/") == 0);
     Check(sceKernelCheckReachability("/app0/Data/Missing.txt") == SCE_KERNEL_ERROR_ENOENT);
+
+    *__error_nid_postfix() = 71;
+    Check(lstat_nid_postfix("/app0/Data/Small.txt", &status) == 0 && *__error_nid_postfix() == 71);
+    Check(status.st_mode == (RegularType | 0444) && status.st_size == 3 && status.st_blocks == 1);
+    Check(lstat_nid_postfix("/app0/data/", &status) == 0);
+    Check(status.st_mode == (DirectoryType | 0555) && status.st_blksize == 0x10000);
+    Check(lstat_nid_postfix("/app0/eboot.bin", &status) == 0 && status.st_size == 4);
+    Check(lstat_nid_postfix("/app0/Data/Small.txt/", &status) == -1 && *__error_nid_postfix() == 20);
+    Check(lstat_nid_postfix("/app0/Data/Missing.txt", &status) == -1 && *__error_nid_postfix() == 2);
+    Check(lstat_nid_postfix("/app0/Data/Small.txt", badStatus) == -1 && *__error_nid_postfix() == 14);
+#ifndef _WIN32
+    Check(std::filesystem::create_directory("app0/Data"));
+    std::filesystem::create_symlink("missing.txt", "app0/Data/Small.txt");
+    Check(lstat_nid_postfix("/app0/Data/Small.txt", &status) == 0 && (status.st_mode & TypeMask) == 0120000);
+    Check(std::filesystem::remove("app0/Data/Small.txt") && std::filesystem::remove("app0/Data"));
+#endif
 }
 
 void CheckArchiveStatfs() {

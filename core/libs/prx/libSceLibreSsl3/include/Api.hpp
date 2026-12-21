@@ -501,6 +501,7 @@ LibreSsl3Rsa* APS5_VABI RSAPublicKey_dup_nid_postfix(const LibreSsl3Rsa* rsa);
 int APS5_VABI AES_unwrap_key_nid_postfix(AesKey* key, const unsigned char* iv, unsigned char* out, const unsigned char* in, unsigned int length);
 int APS5_VABI ASN1_OCTET_STRING_cmp_nid_postfix(const Asn1String* first, const Asn1String* second);
 int APS5_VABI X509_print_nid_postfix(LibreSsl::Bio* bio, const LibreSsl3Certificate* certificate);
+int APS5_VABI X509_print_ex_nid_disambig1_nid_postfix(LibreSsl::Bio* bio, const LibreSsl3Certificate* certificate, std::uint64_t nameFlags, std::uint64_t certFlags);
 int APS5_VABI X509_CRL_get0_by_cert_nid_postfix(LibreSsl3X509Crl* crl, LibreSsl3Revoked** revoked, const LibreSsl3Certificate* certificate);
 void APS5_VABI ERR_load_PEM_strings_nid_postfix(void);
 void APS5_VABI OpenSSL_add_all_digests_nid_postfix(void);
@@ -583,6 +584,9 @@ int APS5_VABI OBJ_obj2txt_nid_postfix(char* buffer, int bufferLength, const Asn1
 const char* APS5_VABI OBJ_nid2sn_nid_disambig1_nid_postfix(int nid);
 int APS5_VABI OBJ_sn2nid_nid_disambig1_nid_postfix(const char* name);
 int APS5_VABI OBJ_obj2nid_nid_disambig1_nid_postfix(const LibreSslAsn1Object* object);
+int APS5_VABI OBJ_create_nid_disambig1_nid_postfix(const char* oid, const char* shortName, const char* longName);
+void APS5_VABI OBJ_cleanup_nid_disambig1_nid_postfix(void);
+int APS5_VABI CONF_modules_load_file_nid_disambig1_nid_postfix(const char* filename, const char* appname, std::uint64_t flags);
 int APS5_VABI SSL_set_quic_transport_params_nid_postfix(LibreSsl3Ssl* ssl, const std::uint8_t* params, std::size_t paramsLength);
 int APS5_VABI SSL_is_quic_nid_postfix(const LibreSsl3Ssl* ssl);
 LibreSsl3X509Pubkey* APS5_VABI X509_get_X509_PUBKEY_nid_postfix(const LibreSsl3Certificate* certificate);
