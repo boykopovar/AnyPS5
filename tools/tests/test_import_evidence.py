@@ -1,0 +1,138 @@
+import contextlib
+import io
+import os
+import sys
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import import_evidence as evidence
+
+
+BASE, HEAD, OTHER = "a" * 40, "b" * 40, "c" * 40
+START = "Start 73: guest_import_audit (run 1/2)"
+END = "37/80 Test #73: guest_import_audit ........ Passed 0.41 sec"
+
+
+class ImportEvidenceTests(unittest.TestCase):
+    def setUp(self):
+        self.repo = {"full_name": "example/project", "id": 2}
+        self.run = dict(id=14, name="Build", repository=self.repo, path=".github/workflows/build.yml", workflow_id=7,
+                        event="pull_request", status="completed", conclusion="success", run_attempt=1,
+                        head_repository={"id": 9}, head_branch="feature", head_sha=HEAD)
+        self.pr = dict(number=4, state="open", changed_files=1, base={"ref": "main"},
+                       head={"sha": HEAD, "ref": "feature", "repo": {"id": 9}})
+        self.final = self.pr
+        self.files = [[dict(filename="core/relinker/cli/src/NativeModules.cpp", status="modified")]]
+        self.gate = [f"PR #4 at {HEAD} merged into main at {BASE}"]
+        self.jobs = []
+        self.logs = {1: self.gate}
+        for i, (name, label) in enumerate([("eligibility", "ubuntu-latest"),
+                                           ("relinker (ubuntu-latest, g++)", "ubuntu-latest"),
+                                           ("windows", "windows-latest"), ("linux", "linux")], 1):
+            self.jobs.append(dict(name=name, id=i, labels=[label], conclusion="success" if i < 4 else "skipped",
+                                  run_id=14, run_attempt=1, head_sha=HEAD,
+                                  steps=[dict(name="Merge the pull request into main", conclusion="success")]))
+            if i in (2, 3):
+                self.logs[i] = [f"ref: {BASE}", BASE, "PR_NUMBER: 4", f"PR_HEAD: {HEAD}", START, END]
+
+    def render(self, publish=True):
+        writes = []
+        reads = iter([self.pr, self.final])
+
+        def api(path, *, data=None, pages=False):
+            if path == "check-runs":
+                writes.append(data)
+            elif path == "actions/workflows/build.yml":
+                return {"id": 7}
+            elif path == "actions/runs/14/attempts/1/jobs?per_page=100":
+                return {"jobs": self.jobs, "total_count": len(self.jobs)}
+            elif path == "pulls/4":
+                return next(reads)
+            elif path == "pulls/8":
+                return self.pr | {"state": "closed"}
+            elif path == "pulls/4/files?per_page=100" and pages:
+                return self.files
+            elif path.endswith("/logs"):
+                return self.logs[int(path.split("/")[2])]
+            else:
+                self.fail(path)
+
+        with patch.dict(os.environ, GITHUB_REPOSITORY="example/project"), patch.object(evidence, "api", api), \
+                contextlib.redirect_stdout(io.StringIO()):
+            evidence.report_imports(self.run, publish)
+        for write in writes:
+            self.assertEqual((write["head_sha"], write["conclusion"], write["status"]), (HEAD, "neutral", "completed"))
+        return [w["output"] for w in writes]
+
+    def test_exact_fork_head_and_skipped_full_job(self):
+        self.assertEqual(self.render(False), [])
+        result, = self.render()
+        self.assertEqual(result["title"], "Both platforms observed")
+        self.assertEqual(result["summary"].count("guest_import_audit passed"), 2)
+        self.assertIn("job skipped", result["summary"])
+
+    def test_no_write_on_stale_or_unrelated_input(self):
+        for update in (dict(head_sha=OTHER), dict(workflow_id=42), dict(head_branch="other"),
+                       dict(event="push"), dict(head_repository={"id": 8}), dict(name="Other")):
+            with patch.dict(self.run, update):
+                self.assertEqual(self.render(), [])
+        self.final = self.pr | {"head": self.pr["head"] | {"sha": OTHER}}
+        self.assertEqual(self.render(), [])
+        self.final = self.pr
+        self.files = [[dict(filename="core/relinker/codegen/src/x86/RedZoneFramer.cpp", status="modified")]]
+        self.assertEqual(self.render(), [])
+        self.files[0][0].update(status="renamed", previous_filename="tools/import_audit.py")
+        self.assertEqual(len(self.render()), 1)
+        self.pr["changed_files"] = 2
+        self.assertEqual(self.render()[0]["title"], "Review needed")
+
+    def test_dispatch_checks_the_ordered_batch(self):
+        self.run.update(event="workflow_dispatch", head_sha=BASE, head_branch="main", head_repository=self.repo)
+        for job in self.jobs:
+            job["head_sha"] = BASE
+        self.gate.append(f"PR #8 at {OTHER} merged into main at {BASE}")
+        for i in (2, 3):
+            self.logs[i][2:4] = ["PR_NUMBER: 4 8", f"PR_HEAD: {HEAD} {OTHER}"]
+        result, = self.render()
+        self.assertIn("Combined build", result["summary"])
+        self.assertEqual(result["title"], "Both platforms observed")
+        self.logs[2][2:4] = ["PR_NUMBER: 8 4", f"PR_HEAD: {OTHER} {HEAD}"]
+        self.assertIn("checkout mismatch", self.render()[0]["summary"])
+        self.gate.append(self.gate[0])
+        self.assertEqual(self.render(), [])
+
+    def test_no_clean_pair_for_a_failed_job_or_missing_test(self):
+        for change in (dict(conclusion="failure"), dict(conclusion="cancelled"), dict(conclusion="skipped"),
+                       dict(labels=["wrong"]), dict(steps=[])):
+            with patch.dict(self.jobs[1], change):
+                result, = self.render()
+                self.assertEqual(result["title"], "Review needed")
+                if change.get("conclusion") == "failure":
+                    self.assertIn("job failure · guest_import_audit passed", result["summary"])
+        self.logs[2] = self.logs[2][:-2]
+        self.assertIn("not observed", self.render()[0]["summary"])
+        self.assertEqual(self.render()[0]["title"], "Review needed")
+
+    def test_changed_wiring_or_untrusted_job(self):
+        self.pr["changed_files"] = 2
+        self.files[0].append(dict(filename=".github/workflows/build.yml", status="modified"))
+        self.assertIn("Review changes", self.render()[0]["summary"])
+        self.assertEqual(self.render()[0]["title"], "Review needed")
+        for change in (dict(run_attempt=2), dict(run_id=15), dict(head_sha=OTHER)):
+            with patch.dict(self.jobs[1], change):
+                self.assertEqual(self.render(), [])
+
+    def test_ctest_boundaries(self):
+        failed = END.replace("Passed", "***Failed")
+        for lines, result in (([START, END], "passed"), ([END, START], "incomplete result"),
+                              ([START, failed], "failed"), ([START, END.replace("Passed", "***Skipped")], "skipped"),
+                              ([START, failed, START, END], "retry or repeated test"),
+                              ([START, END.replace("#73", "#72")], "incomplete result"),
+                              ([END.replace("_audit", "_audit_extended")], "not observed")):
+            self.assertEqual(evidence.audit_result(lines), result)
+
+
+if __name__ == "__main__":
+    unittest.main()
