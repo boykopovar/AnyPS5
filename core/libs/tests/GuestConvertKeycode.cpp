@@ -1,5 +1,6 @@
 #include "prx/libSceConvertKeycode/include/Api.hpp"
 #include "SceTypes.hpp"
+#include "prx/libSceUserService/UserService.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "ProcessParametersFixture.hpp"
 #include "prx/libSceConvertKeycode/ImeKeyboardType.hpp"
@@ -13,9 +14,20 @@
 #include <initializer_list>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
 
 static void Require(bool value) { if (!value) std::abort(); }
+
+template<typename TCall>
+static bool Faults(TCall call) {
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        return std::string_view(error.what()).find("faults on") != std::string_view::npos;
+    }
+    return false;
+}
 
 static_assert(ImeKeyboardType::LookUp(INT32_MIN, 0, 0) == 0);
 static_assert(ImeKeyboardType::LookUp(INT32_MAX, 0, 0) == 0);
@@ -166,6 +178,7 @@ void RequireAbnt2Layout() {
 int main() {
     static std::array<std::byte, 64> process{};
     Require(ProcessParametersFixture::Install(process.data(), process.size()));
+    Require(sceUserServiceInitialize(nullptr) == USER_SERVICE_OK);
     constexpr std::uint32_t sdkVersion = 0x09000000u;
     std::memcpy(process.data() + 16, &sdkVersion, sizeof(sdkVersion));
     constexpr int invalidAddress = static_cast<int>(0x80BC0031u);
@@ -176,15 +189,11 @@ int main() {
 
     std::uint16_t virtualKey = 0xABCD;
     Require(sceConvertKeycodeGetVirtualKeycode(4, 0, nullptr) == invalidAddress);
-    errno = 71;
-    Require(sceConvertKeycodeGetVirtualKeycode(4, 4, reinterpret_cast<std::uint16_t*>(0x10)) == invalidAddress);
-    Require(errno == 71);
+    Require(Faults([] { sceConvertKeycodeGetVirtualKeycode(4, 4, reinterpret_cast<std::uint16_t*>(0x10)); }));
     Require(sceConvertKeycodeGetVirtualKeycode(4, 0, &virtualKey) == static_cast<int>(0x80BC001Du));
     Require(virtualKey == 0xABCD);
     Require(sceConvertKeycodeGetVirtualKeycode(4, 40, &virtualKey) == static_cast<int>(0x80BC001Du));
     Require(sceConvertKeycodeGetVirtualKeycode(4, 4, &virtualKey) == 0 && virtualKey == 65);
-    errno = 71;
-    Require(sceConvertKeycodeGetVirtualKeycode(4, 4, reinterpret_cast<std::uint16_t*>(0x10)) == invalidAddress && errno == 71);
     Require(sceConvertKeycodeGetVirtualKeycode(4, 9, &virtualKey) == 0 && virtualKey == 81);
     Require(sceConvertKeycodeGetVirtualKeycode(100, 4, &virtualKey) == 0 && virtualKey == 255);
     Require(sceConvertKeycodeGetVirtualKeycode(136, 24, &virtualKey) == 0 && virtualKey == 21);
@@ -230,12 +239,11 @@ int main() {
         std::memcpy(process.data() + 16, &sdkVersion, sizeof(sdkVersion));
     }
 
-    // The exported function with the real UserService: unknown users fail, the initial user reports the US-English default (keyboard type 20 -> IME 4).
     std::uint32_t type = 0xFFFFFFFFu;
     Require(sceConvertKeycodeGetImeKeyboardType(-1, &type) == invalidUserId);
     Require(sceConvertKeycodeGetImeKeyboardType(0, &type) == invalidUserId);
     Require(type == 0xFFFFFFFFu);
-    SetLanguage(nullptr);
+    SetLanguage("1");
     Require(sceConvertKeycodeGetImeKeyboardType(0x10000000, &type) == 0 && type == 4);
     errno = 71;
     Require(sceConvertKeycodeGetImeKeyboardType(0x10000000, reinterpret_cast<uint32_t*>(0x10)) == invalidAddress && errno == 71);
@@ -271,9 +279,7 @@ int main() {
     RequireImeKeyboardTypeMapping();
     RequireAbnt2Layout();
     Require(sceConvertKeycodeGetCharacter(4, 0, 0, nullptr) == invalidAddress);
-    errno = 71;
-    Require(sceConvertKeycodeGetCharacter(4, 0, 4, reinterpret_cast<char16_t*>(0x10)) == invalidAddress);
-    Require(errno == 71);
+    Require(Faults([] { sceConvertKeycodeGetCharacter(4, 0, 4, reinterpret_cast<char16_t*>(0x10)); }));
     char16_t character = u'?';
     Require(sceConvertKeycodeGetCharacter(4, 0, 0, &character) == static_cast<int>(0x80BC001Du));
     Require(character == u'?');
@@ -364,12 +370,7 @@ int main() {
     Require(sceConvertKeycodeGetCharacterFromKeyboardData(reinterpret_cast<const KeyboardData*>(0x10), 0, 0, 4, &kbdChar) == static_cast<int>(0x80BC0031u));
     Require(errno == 71);
     constexpr int invalidParameter = static_cast<int>(0x80BC0030u);
-    errno = 71;
-    Require(sceConvertKeycodeGetCharacterFromKeyboardData(&keyData, 0, 0, 4, reinterpret_cast<char16_t*>(0x10)) == static_cast<int>(0x80BC0031u));
-    Require(errno == 71);
-    errno = 71;
-    Require(sceConvertKeycodeGetCharacter(keyData.key_code[0], 0, 4, reinterpret_cast<char16_t*>(0x10)) == static_cast<int>(0x80BC0031u));
-    Require(errno == 71);
+    Require(Faults([&] { sceConvertKeycodeGetCharacterFromKeyboardData(&keyData, 0, 0, 4, reinterpret_cast<char16_t*>(0x10)); }));
     for (std::int32_t badIndex : {-1, 1, 16}) {
         kbdChar = u'?';
         Require(sceConvertKeycodeGetCharacterFromKeyboardData(&keyData, badIndex, 0, 4, &kbdChar) == invalidParameter && kbdChar == u'?');

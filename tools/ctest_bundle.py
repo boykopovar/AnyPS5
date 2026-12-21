@@ -224,7 +224,7 @@ def main(argv=None):
             manifest = finish(args.directory, args.outcome)
         print(json.dumps(manifest, sort_keys=True, allow_nan=False))
     except (OSError, ValueError, KeyError, TypeError, RecursionError) as error:
-        print("CTest bundle: " + str(error), file=sys.stderr)
+        print(f"CTest bundle: {args.directory}: {error}", file=sys.stderr)
         return 2
     return 0
 

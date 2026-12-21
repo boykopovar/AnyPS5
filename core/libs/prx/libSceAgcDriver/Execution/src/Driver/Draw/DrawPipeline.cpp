@@ -419,6 +419,15 @@ std::size_t DrawPipeline::ResumeDepth() {
     return Depth() / 2;
 }
 
+bool DrawPipeline::DueCheckQueuedBehindCommit() {
+    auto& pipeline = Queue0();
+    if (committerPipeline != &pipeline) return false;
+    std::lock_guard lock(pipeline.mutex);
+    if (pipeline.items.size() < 2) return false;
+    const auto next = pipeline.items[1].kind;
+    return next == CommitKind::Draw || next == CommitKind::IndirectDraw || next == CommitKind::EndOfPipe;
+}
+
 std::size_t DrawPipeline::QueuedItems() {
     auto& pipeline = Queue0();
     std::lock_guard lock(pipeline.mutex);
@@ -664,7 +673,7 @@ void DrawPipeline::run() {
         bool shutdown = false;
         try {
             if (commit != nullptr) (*commit)();
-            if (!isDraw) GuestMemory::BreakProofs();
+            if (!isDraw) GuestMemory::BreakProofs(GuestMemory::StoreSite::NonDraw);
         } catch (const std::exception&) {
             failed = true;
             fatal = std::current_exception();

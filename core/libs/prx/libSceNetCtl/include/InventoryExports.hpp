@@ -5,7 +5,7 @@
 extern "C" {
 
 int APS5_VABI sceInetStatInit();
-int APS5_VABI sceInetStatTerm();
+void APS5_VABI sceInetStatTerm();
 int APS5_VABI sceNetConnSwitcherStop();
 int APS5_VABI sceNetCtlApCpUnregisterCallback();
 int APS5_VABI libSceNetCtlUnknown_1PGApDf96ao_nid_no_patch();

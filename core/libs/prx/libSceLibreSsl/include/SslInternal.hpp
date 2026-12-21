@@ -150,6 +150,8 @@ std::int64_t LibreSslSetTlsExtHostName_nid_no_patch(LibreSslSsl& connection, std
 int LibreSslStateFunction_nid_no_patch(int state);
 
 bool LibreSslNewExData_nid_no_patch(int classIndex, void* object, LibreSslExData* data);
+int LibreSslNewSslExIndex_nid_no_patch(std::int64_t argl, void* argp, LibreSslExNew newFunction, LibreSslExDup dupFunction, LibreSslExFree freeFunction);
+int LibreSslNewSslContextExIndex_nid_no_patch(std::int64_t argl, void* argp, LibreSslExNew newFunction, LibreSslExDup dupFunction, LibreSslExFree freeFunction);
 void LibreSslFreeExData_nid_no_patch(int classIndex, void* object, LibreSslExData* data);
 
 LibreSslX509VerifyParam* LibreSslNewVerifyParam_nid_no_patch();

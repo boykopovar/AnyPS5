@@ -84,6 +84,7 @@ struct DirectoryState {
     std::mutex mutex;
     std::filesystem::path path;
     bool virtualNamespace = false;
+    bool archiveOnly = false;
     bool nativeBacked = false;
     std::vector<DirectoryEntry> entries;
     std::size_t cursor = 0;
@@ -332,6 +333,7 @@ int OpenDirectoryDescriptor(const std::filesystem::path& path) {
     AppArchiveNode archiveNode{};
     const bool archiveDirectory = AppArchiveLookup_nid_no_patch(path, &archiveNode) && archiveNode.Directory;
     state->virtualNamespace = archiveDirectory;
+    state->archiveOnly = archiveDirectory && !hostDirectory;
     state->archiveHandle = archiveNode.Handle;
 #ifdef _WIN32
     state->nativeBacked = hostDirectory;
@@ -362,6 +364,11 @@ bool IsDirectoryDescriptor(int fd) {
 bool IsVirtualDirectoryDescriptor(int fd) {
     const auto state = Find(fd);
     return state && state->virtualNamespace;
+}
+
+bool IsArchiveOnlyDirectoryDescriptor(int fd) {
+    const auto state = Find(fd);
+    return state && state->archiveOnly;
 }
 
 int LockAppArchiveEntry(int fd, int operation) {

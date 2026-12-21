@@ -316,6 +316,32 @@ void CheckImageBoundary(const std::vector<std::uint8_t>& png, std::size_t chunkS
     Require(std::equal(std::begin(image), std::end(image), std::begin(expected)));
 }
 
+void CheckHeaderBeforePayload(const std::vector<std::uint8_t>& png, const std::vector<std::uint8_t>& expectedImage) {
+    constexpr std::size_t headerSize = 8 + 25 + 8;
+    Require(png.size() > headerSize && std::memcmp(png.data() + headerSize - 4, "IDAT", 4) == 0);
+    for (const std::size_t chunkSize : {std::size_t{1}, headerSize}) {
+        TestDecoder decoder(IMAGE_WIDTH);
+        Source source{&png, 0, chunkSize, static_cast<std::int32_t>(headerSize)};
+        PngDecInputControlParam param{};
+        param.input = &ReadChunk;
+        param.input_argument = &source;
+        param.operation = 0x10;
+        PngDecImageInfo info{};
+        Require(scePngDecDecodeWithInputControl(decoder.handle, &param, &info) == 0);
+        Require(info.image_width == IMAGE_WIDTH && info.image_height == IMAGE_HEIGHT);
+        Require(source.offset == headerSize && source.calls == headerSize / chunkSize);
+
+        source.errorAt = -1;
+        std::vector<std::uint8_t> image(expectedImage.size());
+        param.operation = 0x20;
+        param.image_mem_addr = image.data();
+        param.image_mem_size = static_cast<std::uint32_t>(image.size());
+        param.alpha_value = 0x77;
+        Require(scePngDecDecodeWithInputControl(decoder.handle, &param, &info) == (IMAGE_WIDTH << 16 | IMAGE_HEIGHT));
+        Require(image == expectedImage);
+    }
+}
+
 void CheckIncompleteBoundary(const std::vector<std::uint8_t>& png, bool callbackError) {
     const std::vector<std::uint8_t> truncated(png.begin(), png.end() - 1);
     TestDecoder decoder(2);
@@ -654,6 +680,7 @@ int main() {
     Require(expectedInfo.image_width == width && expectedInfo.image_height == height);
     Require(expectedInfo.color_space == 3 && expectedInfo.bit_depth == 8 && expectedInfo.image_flag == 0);
 
+    CheckHeaderBeforePayload(png, expectedImage);
     CheckGuestMemory(png, expectedImage);
     CheckShortIdat();
     CheckUnreadableChunk(png);
