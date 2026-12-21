@@ -84,6 +84,18 @@ void WriteHostSentinel(const std::filesystem::path& path) {
     Require(std::filesystem::is_regular_file(path, status) && std::filesystem::file_size(path, status) == 11 && !status);
 }
 
+template <typename Callable>
+bool Faults(const char* function, Callable&& callable) {
+    try {
+        callable();
+    } catch (const std::runtime_error& error) {
+        const char* message = error.what();
+        const std::size_t length = std::strlen(function);
+        return std::strncmp(message, function, length) == 0 && std::strstr(message, "faults on") != nullptr;
+    }
+    return false;
+}
+
 void ThreadAndSessionTests(int descriptor) {
     PthreadMutex mutex = nullptr;
     Require(scePthreadMutexIsowned(&mutex) == 0);
@@ -975,7 +987,7 @@ void CheckAmmMapperCalls() {
     std::array<std::uint64_t, 8> param{};
     param.fill(0xAAAAAAAAAAAAAAAAull);
     Require(sceKernelMapperGetParam(nullptr) == SCE_KERNEL_ERROR_EINVAL);
-    Require(sceKernelMapperGetParam(reinterpret_cast<std::uint64_t*>(0x10)) == SCE_KERNEL_ERROR_EFAULT);
+    Require(Faults("sceKernelMapperGetParam", [] { sceKernelMapperGetParam(reinterpret_cast<std::uint64_t*>(0x10)); }));
     param[0] = 0x39;
     Require(sceKernelMapperGetParam(param.data()) == SCE_KERNEL_ERROR_EINVAL && param[0] == 0x39 && param[1] == 0xAAAAAAAAAAAAAAAAull);
     param[0] = 0x28;

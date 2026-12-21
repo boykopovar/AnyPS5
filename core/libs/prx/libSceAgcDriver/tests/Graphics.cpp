@@ -4425,6 +4425,27 @@ void cmaskTests() {
     largeSliced.context[0x31b] = (1u << 13u) | 1u;
     const auto largeSliceTarget = DecodeColorBuffer(largeSliced.context, 0);
     Require(largeSliceTarget.cmaskFastClear && largeSliceTarget.cmaskAddress == largeCmaskChainBase + 2u * CmaskLayout::Alignment && largeSliceTarget.cmaskBytes == 2u * CmaskLayout::Alignment && largeSliceTarget.cmaskSlice == 1u, "a slice of a multiblock fast-clear target did not step by the CMASK of a whole slice");
+    auto mipmappedArray = mipmapped;
+    mipmappedArray.context[0x3b8] = 0x0dc6c000u | 3u;
+    const auto mipmappedArrayFirst = DecodeColorBuffer(mipmappedArray.context, 0);
+    Require(mipmappedArrayFirst.cmaskFastClear && mipmappedArrayFirst.cmaskAddress == cmaskChainBase + 0x2000 && mipmappedArrayFirst.cmaskSliceBytes == 3u * CmaskLayout::Alignment && mipmappedArrayFirst.arrayLastSlice == 3u, "slice 0 of a mipmapped fast-clear array did not take the CMASK of its whole mip chain per slice");
+    mipmappedArray.context[0x31b] = (2u << 13u) | 2u;
+    const auto mipmappedArrayThird = DecodeColorBuffer(mipmappedArray.context, 0);
+    Require(mipmappedArrayThird.cmaskFastClear && mipmappedArrayThird.cmaskAddress == cmaskChainBase + 2u * 3u * CmaskLayout::Alignment + 0x2000 && mipmappedArrayThird.cmaskBytes == 4096 && mipmappedArrayThird.cmaskSlice == 2u && mipmappedArrayThird.layers == 1u && mipmappedArrayThird.address > mipmappedArrayFirst.address, "slice 2 of a mipmapped fast-clear array did not decode at addrlib's slice size and base mip 0 offset");
+    mipmappedArray.context[0x31b] = 1u << 13u;
+    mipmappedArray.context[0x207] = 1u << 18u;
+    expectFailure([&] { DecodeColorBuffer(mipmappedArray.context, 0); }, "layered view of a mipmapped color target");
+    auto tailMipmappedArray = tailMipmapped;
+    tailMipmappedArray.context[0x3b8] |= 1u;
+    expectFailure([&] { DecodeColorBuffer(tailMipmappedArray.context, 0); }, "whose mip 0 is in the packed mip tail");
+    auto oneDimensionalMipmappedSlice = mipmapped;
+    oneDimensionalMipmappedSlice.context[0x3b8] &= ~0x03000000u;
+    oneDimensionalMipmappedSlice.context[0x3b0] = (4u << 28u) | (255u << 14u);
+    oneDimensionalMipmappedSlice.context[0x31b] = (2u << 13u) | 2u;
+    expectFailure([&] { DecodeColorBuffer(oneDimensionalMipmappedSlice.context, 0); }, "mipmapped 1D color target");
+    auto dccMipmappedArray = mipmappedArray;
+    dccMipmappedArray.context[0x31c] |= 0x10000000u;
+    expectFailure([&] { DecodeColorBuffer(dccMipmappedArray.context, 0); }, "mipmapped DCC color target");
     auto smallBppMipmapped = mipmapped;
     smallBppMipmapped.context[0x31c] = (mipmapped.context[0x31c] & ~0x7cu) | 4u;
     expectFailure([&] { DecodeColorBuffer(smallBppMipmapped.context, 0); }, "8 or 16 bpp");
@@ -6620,6 +6641,41 @@ void SingleSampleDitherStateProbe() {
     }
 }
 
+void AlphaToCoverageTargetTests(AgcDriver::QueueState queue) {
+    using ShaderRecompiler::ColorExportPacking;
+    struct Target {
+        std::uint32_t format;
+        std::uint32_t number;
+        std::uint32_t swap;
+        std::uint8_t mapping;
+        ColorExportPacking packing;
+    };
+    const std::uint32_t info = queue.context.at(0x31c) & ~0x1f7cu;
+    const auto select = [&](std::uint32_t format, std::uint32_t number, std::uint32_t swap) { queue.context[0x31c] = info | (format << 2u) | (number << 8u) | (swap << 11u); };
+    constexpr std::array<Target, 8> targets{{
+        {10, 0, 2, 0x1b, ColorExportPacking::None}, {10, 0, 3, 0x93, ColorExportPacking::None}, {16, 0, 0, 0xc6, ColorExportPacking::None}, {5, 7, 1, 0xec, ColorExportPacking::None},
+        {2, 7, 3, 0xe7, ColorExportPacking::None}, {7, 7, 0, 0xe4, ColorExportPacking::Float11_11_10}, {7, 7, 2, 0xc6, ColorExportPacking::Float11_11_10}, {19, 0, 2, 0x1b, ColorExportPacking::Unorm4_4_4_4},
+    }};
+    for (const auto& target : targets) {
+        select(target.format, target.number, target.swap);
+        const auto state = AgcDriver::Graphics::DecodeState(queue);
+        Require(state.alphaToCoverage && state.color.componentMapping == target.mapping && state.color.packing == target.packing, "alpha-to-coverage lost the component order or packing of color format " + std::to_string(target.format) + " component swap " + std::to_string(target.swap));
+        Require(AgcDriver::Graphics::DrawRejection(queue, false).empty(), "the precheck rejected alpha-to-coverage into a component-swapped or packed target");
+    }
+    const std::uint32_t targetMask = queue.context.at(0x8e);
+    queue.context[0x8e] = 1;
+    expectFailure([&] { AgcDriver::Graphics::DecodeState(queue); }, "alpha-to-coverage with blending into or a partial write of a packed MRT0 target");
+    queue.context[0x8e] = targetMask;
+    for (const auto format : {1u, 2u, 3u, 4u, 5u, 9u, 10u, 11u, 12u, 14u}) {
+        select(format, 4, 0);
+        expectFailure([&] { AgcDriver::Graphics::DecodeState(queue); }, "alpha-to-coverage into an unsigned integer MRT0 target");
+    }
+    for (const auto swap : {0u, 1u, 2u, 3u}) {
+        select(4, 5, swap);
+        expectFailure([&] { AgcDriver::Graphics::DecodeState(queue); }, "alpha-to-coverage into a signed integer MRT0 target");
+    }
+}
+
 void AlphaToCoverageTests() {
     UnditheredAlphaToCoverageTests();
     TwoSampleDitheredAlphaToCoverageTests();
@@ -6690,7 +6746,7 @@ void AlphaToCoverageTests() {
         queue.context[0x1c5] = (exportFormat & ~0xfu) | format;
         expectFailure([&] { AgcDriver::Graphics::DecodeState(queue); }, "floating-point alpha");
     }
-    const auto targetMask = queue.context.at(0x8e);
+    const std::uint32_t targetMask = queue.context.at(0x8e);
     queue.context[0x8e] = 0;
     queue.context[0x1c5] = (exportFormat & ~0xfu) | 3u;
     const auto depthOnly = AgcDriver::Graphics::DecodeState(queue);
@@ -6700,6 +6756,7 @@ void AlphaToCoverageTests() {
     expectFailure([&] { AgcDriver::Graphics::DecodeState(queue); }, "floating-point alpha");
     queue.context[0x8e] = targetMask;
     queue.context[0x1c5] = exportFormat;
+    AlphaToCoverageTargetTests(queue);
 }
 
 void InitialContextTests() {
@@ -11344,7 +11401,7 @@ void barycentricEmulationTests() {
     for (std::uint32_t location = 0; location < 11u; ++location) crowded.push_back({location, location, false, true});
     expectFailure([&] { static_cast<void>(LayoutBarycentricEmulation(crowded, {true, false, false})); }, "exceed 32 locations");
 
-    const auto compile = [&](std::span<const std::uint32_t> code, bool barycentric, std::uint32_t secondInput = 0xffffffffu, bool builtins = false) {
+    const auto compile = [&](std::span<const std::uint32_t> code, bool barycentric, std::uint32_t secondInput = 0xffffffffu, bool builtins = false, bool runtimeBuffers = false) {
         auto queue = makeState();
         queue.context[0x1b3] = 0x2u;
         queue.context[0x1b4] = 0x2u;
@@ -11360,6 +11417,7 @@ void barycentricEmulationTests() {
         request.target.subgroupSize = 64;
         request.target.fragmentShaderBarycentricEnabled = barycentric;
         request.target.fragmentBarycentricBuiltins = builtins;
+        request.target.runtimeBufferDescriptors = runtimeBuffers;
         request.layout.pushConstantSizeBytes = 128;
         request.useCache = false;
         return Recompile(request);
@@ -11394,6 +11452,7 @@ void barycentricEmulationTests() {
     Require(decorations(fragment, spv::DecorationLocation) == std::vector<std::uint32_t>{0u}, "the emulated barycentrics were not read from location 0");
     Require(!compile(readsIj, true).barycentricEmulation.active, "a device with the extension emulated barycentrics");
     Require(!compile(interpolates, false).barycentricEmulation.active, "plain v_interp_p1/p2 lost host interpolation");
+    Require(!compile(interpolates, false, 0xffffffffu, false, true).barycentricEmulation.active, "plain v_interp_p1/p2 with run-time buffer descriptors lost host interpolation");
     Require(compile(shiftsIj, false).barycentricEmulation.active, "v_interp_p1/p2 through a changed I lost exact barycentrics");
     static constexpr std::array<std::uint32_t, 6> overwritesI{0xc8080000u, 0xc8090001u, 0x7e0002f2u, 0xf800180fu, 0x02020002u, 0xbf810000u};
     static constexpr std::array<std::uint32_t, 5> accumulatesInI{0xc8000000u, 0xc8010001u, 0xf800180fu, 0x00000000u, 0xbf810000u};
@@ -13960,6 +14019,51 @@ void unorm4_4_4_4TargetTests() {
     const auto packings = AgcDriver::Graphics::ExportPackings(state);
     Require(packings[0] == ColorExportPacking::Unorm4_4_4_4 && std::all_of(packings.begin() + 1, packings.end(), [](ColorExportPacking packing) { return packing == ColorExportPacking::None; }), "export 0 did not carry the 4_4_4_4 unorm packing");
     Require(state.color.partialWriteMask == 0u && state.blends[0].colorWriteMask == 0xfu && AgcDriver::Graphics::ExportTargetMerges(state).empty(), "a full write of a 4_4_4_4 unorm target merged into the target");
+
+    {
+        auto blending = queue;
+        blending.context[0x31c] = (blending.context.at(0x31c) & ~((3u << 11u) | 0x10000u)) | (1u << 11u);
+        blending.context[0x8e] = 0xfu;
+        blending.context[0x1e0] = 0x61010001u;
+        expectFailure([&] { AgcDriver::Graphics::DecodeState(blending); }, "blending into a 4_4_4_4 unorm color target is unsupported");
+
+        blending.context[0x8e] = 7u;
+        const auto rgbOnly = AgcDriver::Graphics::DecodeState(blending);
+        Require(!rgbOnly.blend.blendEnable && rgbOnly.color.partialWriteMask == 0x0fffu, "a 4_4_4_4 write that excludes alpha must replace RGB and preserve the alpha nibble");
+
+        blending.context[0x8e] = 0xfu;
+        blending.context[0x1e0] = 0x60010001u;
+        Require(!AgcDriver::Graphics::DecodeState(blending).blend.blendEnable, "a 4_4_4_4 replacement equation must disable blending");
+
+        blending.context[0x31d] = 0x20000u;
+        blending.context[0x1e0] = 0x67060001u;
+        Require(!AgcDriver::Graphics::DecodeState(blending).blend.blendEnable, "a 4_4_4_4 replacement equation with an opaque destination must disable blending");
+    }
+
+    {
+        auto alphaOnly = queue;
+        alphaOnly.context[0x31c] &= ~((3u << 11u) | 0x10000u);
+        alphaOnly.context[0x8e] = 8u;
+        alphaOnly.context[0x1e0] = 0x60010504u;
+        const auto result = AgcDriver::Graphics::DecodeState(alphaOnly);
+        Require(!result.blend.blendEnable && result.color.partialWriteMask == 0xf000u, "an alpha-only 4_4_4_4 replacement must ignore the RGB blend equation");
+
+        alphaOnly.context[0x8e] = 0xfu;
+        expectFailure([&] { AgcDriver::Graphics::DecodeState(alphaOnly); }, "blending into a 4_4_4_4 unorm color target is unsupported");
+    }
+
+    {
+        auto replacement = queue;
+        replacement.context[0x1e0] = 0x40000001u;
+        for (const auto& [swap, mapping] : {std::pair{2u, 0x1bu}, std::pair{3u, 0x93u}}) {
+            replacement.context[0x31c] = (replacement.context.at(0x31c) & ~((3u << 11u) | 0x10000u)) | (swap << 11u);
+            const auto result = AgcDriver::Graphics::DecodeState(replacement);
+            Require(!result.blend.blendEnable && result.color.componentMapping == mapping, "a reversed 4_4_4_4 replacement must keep its component order and bypass blending");
+        }
+        replacement.context[0x1e0] = 0x61010001u;
+        expectFailure([&] { AgcDriver::Graphics::DecodeState(replacement); }, "blending into a color target with a reversed component order");
+    }
+
     auto changed = queue;
     for (const auto& [targetMask, wordMask] : {std::pair{1u, 0xf000u}, std::pair{7u, 0xfff0u}, std::pair{8u, 0x000fu}, std::pair{0xau, 0x0f0fu}}) {
         changed.context[0x8e] = targetMask;
@@ -14296,10 +14400,23 @@ void unorm4_4_4_4TargetTests() {
         unmergedCounting.context.pixel->targetMerges = {};
         static_cast<void>(ShaderRecompiler::Recompile(unmergedCounting));
     }
-    for (const auto& [number, swap] : {std::pair{1u, 2u}, std::pair{4u, 2u}, std::pair{0u, 0u}, std::pair{0u, 1u}, std::pair{0u, 3u}}) {
+    for (const auto& [swap, redMask] : {std::pair{0u, 0x000fu}, std::pair{1u, 0x0f00u}, std::pair{2u, 0xf000u}, std::pair{3u, 0x00f0u}}) {
         changed = queue;
-        changed.context[0x31c] = (changed.context[0x31c] & ~((7u << 8u) | (3u << 11u))) | (number << 8u) | (swap << 11u);
-        expectFailure([&] { AgcDriver::Graphics::DecodeState(changed); }, "unsupported color format 19 number type " + std::to_string(number) + " component swap " + std::to_string(swap));
+        changed.context[0x31c] = (changed.context[0x31c] & ~(3u << 11u)) | (swap << 11u);
+        changed.context[0x8e] = 1u;
+        const auto partial = AgcDriver::Graphics::DecodeState(changed);
+        Require(partial.color.partialWriteMask == redMask, "a red-only 4_4_4_4 write selected the wrong nibble for component swap " + std::to_string(swap));
+
+        changed.context[0x202] = 0x10u;
+        expectFailure([&] { AgcDriver::Graphics::DecodeState(changed); }, "a partial write of a 4_4_4_4 unorm color target under a color logic operation");
+        changed.context[0x8e] = 0xfu;
+        const auto fullClear = AgcDriver::Graphics::DecodeState(changed);
+        Require(fullClear.color.partialWriteMask == 0u && AgcDriver::Graphics::LogicOpFromRop(fullClear.colorRop) == VK_LOGIC_OP_CLEAR, "a full 4_4_4_4 write with the CLEAR logic operation left the attachment path");
+    }
+    for (const auto number : {1u, 4u}) {
+        changed = queue;
+        changed.context[0x31c] |= number << 8u;
+        expectFailure([&] { AgcDriver::Graphics::DecodeState(changed); }, "unsupported color format 19 number type " + std::to_string(number) + " component swap 2");
     }
     changed = queue;
     changed.context[0x31c] |= 0x10000000u;

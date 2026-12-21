@@ -282,6 +282,20 @@ class Trace:
             bounds.append(self.window_end)
         return bounds
 
+    def summary_end(self, summary):
+        if not summary:
+            return None
+        window = summary["window"]
+        if not isinstance(window, dict):
+            raise ValueError("window must be an object")
+        ms = interval_number(window["ms"], "window.ms")
+        if self.window_end is not None and round(self.window_end / 1000, 3) == ms:
+            return self.window_end
+        end = ms * 1000.0
+        if not math.isfinite(end):
+            raise ValueError("window.ms is too large to convert to microseconds")
+        return end
+
     def frames(self, end):
         starts = [ts for ts, _ in self.presents]
         if end is None:
@@ -484,14 +498,8 @@ def slowest_frames(trace, frames, worst):
 
 
 def digest(trace, summary=None, stacks=None, worst=5, top=10):
-    window_end = None
+    window_end = trace.summary_end(summary)
     if summary:
-        window = summary["window"]
-        if not isinstance(window, dict):
-            raise ValueError("window must be an object")
-        window_end = interval_number(window["ms"], "window.ms") * 1000.0
-        if not math.isfinite(window_end):
-            raise ValueError("window.ms is too large to convert to microseconds")
         validate_device_allocations(summary)
         submits_per_present(summary)
         gpu_write_waits_per_present(summary)
@@ -1186,7 +1194,7 @@ def main(arguments=None):
         if options.thread:
             result["thread_filter"] = sorted(set(options.thread))
         if options.budget_ms is not None:
-            end = interval_number(summary["window"]["ms"], "window.ms") * 1000 if summary else None
+            end = trace.summary_end(summary)
             result["diagnostics"] = frame_diagnostics(trace, end, options.budget_ms, options.top)
         output = json.dumps(result, indent=1) + "\n" if options.json else markdown(result)
         if not options.json and "diagnostics" in result:

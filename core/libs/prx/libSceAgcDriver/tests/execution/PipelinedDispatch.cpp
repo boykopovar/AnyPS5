@@ -556,6 +556,7 @@ int main() {
             const auto handling = SubmitBehindHeldCommitter(words, plane, planeBytes, "a depth plane clear dispatch");
             const auto matched = AgcDriver::Graphics::DepthClearCounts().matched - before.matched;
             std::printf("pipelined dispatch: depth plane clear round %zu: %s, %llu depth plane clears matched\n", round, Describe(handling).c_str(), static_cast<unsigned long long>(matched));
+            check(matched == 1u, "depth plane round " + std::to_string(round) + ": " + (handling.queued ? "the queued" : "the inline") + " dispatch matched " + std::to_string(matched) + " depth plane clears, expected 1");
             if (expectInline(round)) {
                 check(!handling.queued && handling.drains >= 1, "a depth plane clear dispatch did not keep the inline path in round " + std::to_string(round) + ": " + Describe(handling));
                 check(matched == 1u, "depth plane round " + std::to_string(round) + ": the inline path matched " + std::to_string(matched) + " depth plane clears, expected 1");
