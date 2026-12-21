@@ -11,5 +11,8 @@ if(BUILD_TESTING)
     if(WIN32)
         set_tests_properties(agc_recorder_batch_fences PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+        add_test(NAME agc_recorder_batch_fences_no_sync_through COMMAND agc_recorder_batch_fences_tests --no-sync-through)
+        set_tests_properties(agc_recorder_batch_fences_no_sync_through PROPERTIES ENVIRONMENT "APS5_NO_SYNC_THROUGH=1" TIMEOUT 30
+            ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
 endif()

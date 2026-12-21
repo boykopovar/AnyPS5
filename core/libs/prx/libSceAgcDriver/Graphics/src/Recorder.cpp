@@ -1226,7 +1226,7 @@ bool flushForAccess(std::uint64_t address, std::size_t bytes, const Recorder* dr
         ClearAccesses::Set(ClearAccesses::Get() + 1);
         return true;
     }
-    const bool settleEligible = UnlockedSettleEnabled() && HookSnapshotEnabled() && !HookLockedWait() && completionDepth() == 0 && GuestMemory::GpuMutex().DepthOnThisThread() == 0;
+    const bool settleEligible = UnlockedSettleEnabled() && HookSnapshotEnabled() && SyncThroughEnabled() && !HookLockedWait() && completionDepth() == 0 && GuestMemory::GpuMutex().DepthOnThisThread() == 0;
     const bool settled = settleEligible && SettledWithoutLock(address, bytes, true);
     if (!settled && (!HookSnapshotEnabled() || SnapshotOverlaps(address, bytes))) {
         hookLocks.fetch_add(1, std::memory_order_relaxed);

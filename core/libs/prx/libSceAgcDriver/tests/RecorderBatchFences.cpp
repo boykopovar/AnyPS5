@@ -1233,6 +1233,19 @@ void FlushWithoutTimelineTakesTheMutex() {
     ExpectNoLeaks(mode);
 }
 
+void FlushWithoutSyncThroughTakesTheMutex(Mode mode) {
+    Begin(mode);
+    auto recorder = MakeActive(mode);
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        Batch(*recorder, 26);
+    }
+    CompleteAll();
+    Expect(mode, FlushBlockedByTheMutex(mode, 26, "APS5_NO_SYNC_THROUGH"), "a flush with APS5_NO_SYNC_THROUGH set returned while another thread held the GPU mutex");
+    Retire(recorder);
+    ExpectNoLeaks(mode);
+}
+
 void TeardownWhileAFlushWaits(Mode mode) {
     Begin(mode);
     auto recorder = MakeActive(mode);
@@ -1254,8 +1267,19 @@ void TeardownWhileAFlushWaits(Mode mode) {
 }
 #endif
 
-int main() {
+int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv) {
     try {
+#ifdef _WIN32
+        if (argc == 2 && std::string_view(argv[1]) == "--no-sync-through") {
+            for (const auto mode : {Mode::Fenceless, Mode::Fenced}) FlushWithoutSyncThroughTakesTheMutex(mode);
+            if (failures != 0) {
+                std::fprintf(stderr, "%d recorder batch fence checks failed\n", failures);
+                return 1;
+            }
+            std::printf("recorder batch fence tests passed\n");
+            return 0;
+        }
+#endif
         for (const auto mode : Modes) {
             Configuration(mode);
             ReapCost(mode);
