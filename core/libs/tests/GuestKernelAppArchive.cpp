@@ -455,6 +455,22 @@ void Status() {
     Check(sceKernelCheckReachability("/app0/Data/Small.txt/") == SCE_KERNEL_ERROR_ENOTDIR);
     Check(sceKernelCheckReachability("/app0/MaskedFile/") == 0);
     Check(sceKernelCheckReachability("/app0/Data/Missing.txt") == SCE_KERNEL_ERROR_ENOENT);
+
+    *__error_nid_postfix() = 71;
+    Check(lstat_nid_postfix("/app0/Data/Small.txt", &status) == 0 && *__error_nid_postfix() == 71);
+    Check(status.st_mode == (RegularType | 0444) && status.st_size == 3 && status.st_blocks == 1);
+    Check(lstat_nid_postfix("/app0/data/", &status) == 0);
+    Check(status.st_mode == (DirectoryType | 0555) && status.st_blksize == 0x10000);
+    Check(lstat_nid_postfix("/app0/eboot.bin", &status) == 0 && status.st_size == 4);
+    Check(lstat_nid_postfix("/app0/Data/Small.txt/", &status) == -1 && *__error_nid_postfix() == 20);
+    Check(lstat_nid_postfix("/app0/Data/Missing.txt", &status) == -1 && *__error_nid_postfix() == 2);
+    Check(lstat_nid_postfix("/app0/Data/Small.txt", badStatus) == -1 && *__error_nid_postfix() == 14);
+#ifndef _WIN32
+    Check(std::filesystem::create_directory("app0/Data"));
+    std::filesystem::create_symlink("missing.txt", "app0/Data/Small.txt");
+    Check(lstat_nid_postfix("/app0/Data/Small.txt", &status) == 0 && (status.st_mode & TypeMask) == 0120000);
+    Check(std::filesystem::remove("app0/Data/Small.txt") && std::filesystem::remove("app0/Data"));
+#endif
 }
 
 void CheckArchiveStatfs() {
@@ -633,6 +649,19 @@ void WithoutArchive() {
     Check(sceKernelStat("/app0/Data/Small.txt", &status) == SCE_KERNEL_ERROR_ENOENT);
     const int directory = sceKernelOpen("/app0/sce_sys", SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_DIRECTORY, 0);
     Check(directory >= 0 && sceKernelClose(directory) == 0);
+
+    Check(sceKernelOpen("/hostapp/Plain.txt", SCE_KERNEL_O_RDONLY, 0) == SCE_KERNEL_ERROR_ENOENT);
+    Check(std::filesystem::create_directory("hostapp"));
+    { std::ofstream file("hostapp/Host.txt", std::ios::binary); file << "host"; }
+    Check(sceKernelOpen("/hostapp/Plain.txt", SCE_KERNEL_O_RDONLY, 0) == SCE_KERNEL_ERROR_ENOENT);
+    Check(sceKernelStat("/hostapp/Plain.txt", &status) == SCE_KERNEL_ERROR_ENOENT);
+    Check(sceKernelOpen("/app0/Host.txt", SCE_KERNEL_O_RDONLY, 0) == SCE_KERNEL_ERROR_ENOENT);
+    std::filesystem::rename("hostapp/Host.txt", "hostapp/Plain.txt");
+    const int host = sceKernelOpen("/hostapp/Plain.txt", SCE_KERNEL_O_RDONLY, 0);
+    Check(host >= 0);
+    Check(sceKernelRead(host, buffer, sizeof(buffer)) == 4 && std::memcmp(buffer, "host", 4) == 0);
+    Check(sceKernelClose(host) == 0);
+    Check(sceKernelStat("/app0/Plain.txt", &status) == 0 && status.st_size == 5);
 }
 
 void NativeDirectoryIdentity(const std::filesystem::path& root) {

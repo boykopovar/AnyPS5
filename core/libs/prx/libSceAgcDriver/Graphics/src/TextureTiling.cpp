@@ -907,7 +907,7 @@ bool LevelsFitAllocation(const GuestTextureResource& surface, std::uint32_t leve
 
 GuestTextureResource ViewedArrayWindow(const GuestTextureResource& viewed, bool keysReadAsStored) {
     const bool layered = viewed.dimension == TextureDimension::k2DArray || viewed.dimension == TextureDimension::k1DArray || viewed.dimension == TextureDimension::kCube;
-    if (!layered || viewed.baseArray == 0 || viewed.baseArray > viewed.depthOrLastArray || (viewed.dccAddress != 0 && !keysReadAsStored)) return viewed;
+    if (!layered || viewed.baseArray == 0 || viewed.baseArray > viewed.depthOrLastArray || (viewed.dccAddress != 0 && !keysReadAsStored) || IsGcnMacroTiled(viewed.tileMode)) return viewed;
     std::uint32_t sliceMask = 0;
     if (const auto xorMode = XorSwizzleMode(viewed.tileMode); xorMode != 0u) {
         const auto* equation = FindTextureSwizzleEquation(xorMode, BytesPerElement(viewed.format));
@@ -919,7 +919,7 @@ GuestTextureResource ViewedArrayWindow(const GuestTextureResource& viewed, bool 
     const auto first = viewed.baseArray & ~sliceMask;
     if (first == 0) return viewed;
     const auto geometry = DescribeSurface(viewed);
-    if (geometry.thick || geometry.layers != viewed.depthOrLastArray + 1u) return viewed;
+    if (geometry.thick || geometry.levelMajor || geometry.layers != viewed.depthOrLastArray + 1u) return viewed;
     auto window = viewed;
     window.baseAddress = viewed.baseAddress + geometry.GuestLayerOffset(first);
     window.depthOrLastArray = viewed.depthOrLastArray - first;
