@@ -778,6 +778,57 @@ std::string LandedShadowAfterCpuStore(const Scene& scene) {
     return failure;
 }
 
+std::atomic<std::uint64_t> RacedStoreAt{0};
+
+void StoreWhileShadowChecked(std::uint64_t begin, std::uint64_t end, bool copied) {
+    auto address = RacedStoreAt.load(std::memory_order_acquire);
+    if (copied || address < begin || address + 4u > end) return;
+    if (!RacedStoreAt.compare_exchange_strong(address, 0, std::memory_order_acq_rel)) return;
+    std::atomic_ref<std::uint32_t>(*reinterpret_cast<std::uint32_t*>(static_cast<std::uintptr_t>(address))).store(CpuValue, std::memory_order_release);
+    static_cast<void>(AgcDriver::GuestMemory::CollectWrites(begin, static_cast<std::size_t>(end - begin)));
+}
+
+struct RacedStore {
+    explicit RacedStore(const Region& nodes) {
+        RacedStoreAt.store(nodes.Address() + std::size_t{CpuIndex} * 4u, std::memory_order_release);
+        AgcDriver::Graphics::SetResidentCopyHookForTests(StoreWhileShadowChecked);
+    }
+    ~RacedStore() {
+        AgcDriver::Graphics::SetResidentCopyHookForTests(nullptr);
+        RacedStoreAt.store(0, std::memory_order_release);
+    }
+    bool Stored() const { return RacedStoreAt.load(std::memory_order_acquire) == 0; }
+};
+
+std::string LandingRacedByCpuStore(const Scene& scene) {
+    scene.Reset();
+    const Delta delta;
+    std::vector<std::uint32_t> first;
+    AppendDraw(first, scene.targetA.Address(), scene.nodes.Address(), StorePixelCode.data());
+    Submit(first);
+    scene.Settle(delta);
+    std::string failure;
+    bool stored = false;
+    {
+        const RacedStore raced(scene.nodes);
+        failure = LandAndRetire(scene, scene.nodes.Address(), scene.nodes.bytes, delta);
+        stored = raced.Stored();
+    }
+    if (!stored) scene.nodes.Store(std::size_t{CpuIndex} * 4u, CpuValue);
+    if (failure.empty() && scene.CountsChecked() && !stored) failure = "the flush for the CPU did not copy the owed shadow back, so no CPU store raced the copy-back";
+    if (!failure.empty()) return "a flush for the CPU racing a CPU store: " + failure;
+    const Delta later;
+    std::vector<std::uint32_t> second;
+    AppendDraw(second, scene.targetB.Address(), scene.nodes.Address(), MarkedStorePixelCode.data());
+    failure = scene.Wait(second);
+    const auto settled = later.Now();
+    scene.Release();
+    const auto counts = delta.Now();
+    failure = Join({failure, NodeMismatches(scene.nodes, true, true, CpuValue), TargetMismatches(scene.targetA), TargetMismatches(scene.targetB), SwitchOffChecks(scene, counts), NothingLeftOwed()});
+    if (failure.empty() && scene.CountsChecked() && settled.joined != 0) failure = "the draw after a CPU store collected during a copy-back joined the landed shadow instead of copying the range in: " + Describe(settled);
+    return failure;
+}
+
 std::string LandedShadowAfterFill(const Scene& scene) {
     scene.Reset();
     const Delta delta;
@@ -1304,6 +1355,7 @@ void RunAll(const Scene& scene, std::vector<std::string>& failures) {
         {"a flush for the CPU between two submits", FlushHookBetweenSubmits},
         {"draws after each copy-back of an unchanged range", LandedShadowRejoins},
         {"a draw after a CPU store into a copied-back range", LandedShadowAfterCpuStore},
+        {"a draw after a CPU store collected during a copy-back", LandingRacedByCpuStore},
         {"a draw after a fill packet over a copied-back range", LandedShadowAfterFill},
         {"a fill packet over a range a draw stored to", FillOverOwedRange},
         {"a new build binding an owed range with device memory full", NewBuildJoinsWhenFull},
