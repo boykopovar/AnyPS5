@@ -119,6 +119,27 @@ std::uint32_t possibleU32Bits(const IrValue* value) {
     return possibleU32BitsDepth(value, 8u);
 }
 
+bool isBitScanValue(const IrValue* value, std::uint32_t depth) {
+    value = value->Resolve();
+    if (depth == 0u || value->HasImmediate()) return false;
+    switch (value->Opcode()) {
+        case IrOpcode::FindILsb32:
+        case IrOpcode::FindUMsb32:
+            return true;
+        case IrOpcode::ReadFirstLane:
+            return value->ArgumentCount() >= 1u && isBitScanValue(value->Argument(0), depth - 1u);
+        case IrOpcode::SelectU32:
+            return value->ArgumentCount() == 3u && (isBitScanValue(value->Argument(1), depth - 1u) || isBitScanValue(value->Argument(2), depth - 1u));
+        case IrOpcode::Phi:
+            for (std::uint32_t index = 0; index < value->ArgumentCount(); ++index) {
+                if (isBitScanValue(value->Argument(index), depth - 1u)) return true;
+            }
+            return false;
+        default:
+            return false;
+    }
+}
+
 std::uint32_t possibleU32UpperBoundDepth(const IrValue* value, std::uint32_t depth) {
     value = value->Resolve();
     if (value->HasImmediate()) {
@@ -128,9 +149,19 @@ std::uint32_t possibleU32UpperBoundDepth(const IrValue* value, std::uint32_t dep
     const auto add = [](std::uint32_t left, std::uint32_t right) {
         return left > std::numeric_limits<std::uint32_t>::max() - right ? std::numeric_limits<std::uint32_t>::max() : left + right;
     };
+    const auto minUpper = [&](const IrValue* first, const IrValue* second) {
+        const auto left = possibleU32UpperBoundDepth(first, depth - 1u);
+        const auto right = possibleU32UpperBoundDepth(second, depth - 1u);
+        const bool leftScan = isBitScanValue(first, depth - 1u);
+        const bool rightScan = isBitScanValue(second, depth - 1u);
+        if (leftScan && rightScan) return std::numeric_limits<std::uint32_t>::max();
+        if (leftScan && right > 31u) return right;
+        if (rightScan && left > 31u) return left;
+        return std::min(left, right);
+    };
     switch (value->Opcode()) {
         case IrOpcode::BitwiseAnd32:
-            return std::min(possibleU32UpperBoundDepth(value->Argument(0), depth - 1u), possibleU32UpperBoundDepth(value->Argument(1), depth - 1u));
+            return value->ArgumentCount() == 2u ? minUpper(value->Argument(0), value->Argument(1)) : std::numeric_limits<std::uint32_t>::max();
         case IrOpcode::BitwiseOr32:
             return add(possibleU32UpperBoundDepth(value->Argument(0), depth - 1u), possibleU32UpperBoundDepth(value->Argument(1), depth - 1u));
         case IrOpcode::ShiftLeftLogical32: {
@@ -145,7 +176,7 @@ std::uint32_t possibleU32UpperBoundDepth(const IrValue* value, std::uint32_t dep
         case IrOpcode::SelectU32:
             return value->ArgumentCount() == 3u ? (possibleU32UpperBoundDepth(value->Argument(1), depth - 1u) | possibleU32UpperBoundDepth(value->Argument(2), depth - 1u)) : std::numeric_limits<std::uint32_t>::max();
         case IrOpcode::UMin32:
-            return value->ArgumentCount() == 2u ? std::min(possibleU32UpperBoundDepth(value->Argument(0), depth - 1u), possibleU32UpperBoundDepth(value->Argument(1), depth - 1u)) : std::numeric_limits<std::uint32_t>::max();
+            return value->ArgumentCount() == 2u ? minUpper(value->Argument(0), value->Argument(1)) : std::numeric_limits<std::uint32_t>::max();
         case IrOpcode::UMax32:
             return value->ArgumentCount() == 2u ? std::max(possibleU32UpperBoundDepth(value->Argument(0), depth - 1u), possibleU32UpperBoundDepth(value->Argument(1), depth - 1u)) : std::numeric_limits<std::uint32_t>::max();
         case IrOpcode::IAdd32:
@@ -155,6 +186,9 @@ std::uint32_t possibleU32UpperBoundDepth(const IrValue* value, std::uint32_t dep
             for (std::uint32_t index = 0; index < value->ArgumentCount(); ++index) upper |= possibleU32UpperBoundDepth(value->Argument(index), depth - 1u);
             return upper;
         }
+        case IrOpcode::FindILsb32:
+        case IrOpcode::FindUMsb32:
+            return 31u;
         default:
             return std::numeric_limits<std::uint32_t>::max();
     }
