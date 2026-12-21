@@ -3299,7 +3299,17 @@ static int fill_sock_info(int s, NetSockInfo& record) {
     if (::ioctlsocket(socket.native, FIONREAD, &pending) == 0) record.recv_queue_length = static_cast<std::int32_t>(pending);
 #else
     int pending = 0;
-    if (::ioctl(socket.native, FIONREAD, &pending) == 0) record.recv_queue_length = pending;
+    if (::ioctl(socket.native, FIONREAD, &pending) == 0) {
+        record.recv_queue_length = pending;
+#ifdef __linux__
+        if (socket.type == NET_SOCK_DGRAM) {
+            pollfd descriptor{socket.native, POLLIN | POLLRDHUP, 0};
+            const bool datagramQueued = pending > 0 ||
+                (::poll(&descriptor, 1, 0) == 1 && (descriptor.revents & (POLLIN | POLLRDHUP | POLLHUP)) == POLLIN);
+            if (datagramQueued) record.recv_queue_length += static_cast<std::int32_t>(sizeof(sockaddr_in));
+        }
+#endif
+    }
 #endif
     return 0;
 }
