@@ -480,6 +480,15 @@ std::vector<Row> Rows() {
     return rows;
 }
 
+bool CrashesOldLlvmpipe(const AgcDriver::VulkanDevice& device, std::size_t part, std::size_t parts) {
+    if (parts != 14u || (part != 2u && part != 4u && part != 5u) || device.DriverId() != VK_DRIVER_ID_MESA_LLVMPIPE) return false;
+    const std::string info = device.DriverInfo();
+    const auto mesa = info.find("Mesa ");
+    unsigned major = 0, minor = 0;
+    if (mesa == std::string::npos || std::sscanf(info.c_str() + mesa, "Mesa %u.%u", &major, &minor) != 2) return false;
+    return major < 26u || (major == 26u && minor < 2u);
+}
+
 }
 
 int main(int argc, char** argv) {
@@ -496,6 +505,10 @@ int main(int argc, char** argv) {
         if (parts == 0 || part >= parts) throw std::invalid_argument("usage: [--part K/N] with K < N");
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
+        if (CrashesOldLlvmpipe(*device, part, parts)) {
+            std::printf("skipped, unproven on CPU Vulkan (llvmpipe): %s segfaults on this part before Mesa 26.2, which has the fix 63b89856\n", device->DriverInfo().c_str());
+            return VulkanTestSkipped;
+        }
         const bool wave64 = device->Target().subgroupSize >= 32u;
         GuestBlock guest;
         std::size_t checked = 0;
