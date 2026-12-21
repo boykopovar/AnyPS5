@@ -8231,11 +8231,11 @@ VKAPI_ATTR void VKAPI_CALL countedMemoryBudget(VkPhysicalDevice, VkPhysicalDevic
     }
 }
 
-void drawInputMirrorTests(const Device& device) {
-    if (Recorder::DrawInputMirrors() && SkipOnCpuVulkan(device, "a reused draw input came back without its device-local mirror")) return;
+bool drawInputMirrorTests(const Device& device) {
+    if (Recorder::DrawInputMirrors() && SkipOnCpuVulkan(device, "a reused draw input came back without its device-local mirror")) return true;
     if (!DmaBufDeviceOpens()) {
         std::cout << "skipped, host imports are unavailable: /dev/udmabuf cannot be opened; draw input mirrors not tested\n";
-        return;
+        return true;
     }
     using namespace AgcDriver::GuestMemory;
     using Use = Recorder::SnapshotUse;
@@ -8244,7 +8244,7 @@ void drawInputMirrorTests(const Device& device) {
     void* block = WriteWatched() ? AllocateWatched(bytes, 65536) : nullptr;
     if (block == nullptr) {
         std::cout << "write watching unavailable: draw input mirrors not tested\n";
-        return;
+        return true;
     }
     struct Release {
         void* block;
@@ -8284,7 +8284,7 @@ void drawInputMirrorTests(const Device& device) {
         Require(firstMirror == firstHost && reuse(second) == secondHost && use(2 * half + 4096, 0), "a draw input was mirrored with APS5_NO_INPUT_MIRRORS set or on a device whose memory is all device-local");
         Require(drawInputHolds(context, cache, firstMirror, first, held), "a reused draw input lost the bytes of its snapshot");
         cache.Sync();
-        return;
+        return true;
     }
     Require(firstMirror != nullptr && firstMirror != firstHost && !firstMirror->Mapped(), "a reused draw input came back without its device-local mirror");
     const auto firstSized = CopyDrawInput(context, &cache, first, held, 1, Use::Vertex, 0, false, 0, held);
@@ -8343,14 +8343,20 @@ void drawInputMirrorTests(const Device& device) {
     const auto reads = countedBudgetReads.load();
     Require(reads <= allowed, "a refused draw input mirror was tried again on every reuse: " + std::to_string(reads) + " budget reads for " + std::to_string(reuses) + " reuses");
     Require(mirrored(third, held) == smallHost && countedBudgetReads.load() == reads + 1, "a smaller draw input mirror was not tried while a larger one was refused");
-    std::this_thread::sleep_for(Recorder::RefusedMirrorPause + std::chrono::milliseconds(20));
-    countedBudgetDelayMs = static_cast<std::uint32_t>(Recorder::RefusedMirrorPause.count()) + 20u;
-    Require(mirrored(second, large) == largeHost && countedBudgetReads.load() == reads + 2, "a refused draw input mirror was not tried again once its refusal pause had passed");
-    countedBudgetDelayMs = 0;
-    const std::chrono::steady_clock::time_point slowReadReturned{std::chrono::steady_clock::duration{countedBudgetReturned.load()}};
-    Require(mirrored(second, large) == largeHost, "a draw input was mirrored past the device-local headroom after a slow budget read");
-    if (std::chrono::steady_clock::now() - slowReadReturned < Recorder::RefusedMirrorPause) Require(countedBudgetReads.load() == reads + 2, "a draw input mirror refused by a slow budget read was tried again at once: its refusal pause started before the read");
-    else std::cout << "the test thread was held past the refusal pause after the slow budget read; the retry after it was not checked\n";
+    bool slowReadChecked = false;
+    for (std::uint32_t attempt = 0; attempt < 5 && !slowReadChecked; ++attempt) {
+        std::this_thread::sleep_for(Recorder::RefusedMirrorPause + std::chrono::milliseconds(20));
+        const auto before = countedBudgetReads.load();
+        countedBudgetDelayMs = static_cast<std::uint32_t>(Recorder::RefusedMirrorPause.count()) + 20u;
+        Require(mirrored(second, large) == largeHost && countedBudgetReads.load() == before + 1, "a refused draw input mirror was not tried again once its refusal pause had passed");
+        countedBudgetDelayMs = 0;
+        const std::chrono::steady_clock::time_point slowReadReturned{std::chrono::steady_clock::duration{countedBudgetReturned.load()}};
+        Require(mirrored(second, large) == largeHost, "a draw input was mirrored past the device-local headroom after a slow budget read");
+        if (std::chrono::steady_clock::now() - slowReadReturned >= Recorder::RefusedMirrorPause) continue;
+        Require(countedBudgetReads.load() == before + 1, "a draw input mirror refused by a slow budget read was tried again at once: its refusal pause started before the read");
+        slowReadChecked = true;
+    }
+    if (!slowReadChecked) std::cout << "skipped, the test thread was held past the refusal pause after each of 5 slow budget reads, so the retry after one was not checked\n";
     countedBudgetFull = false;
     std::this_thread::sleep_for(Recorder::RefusedMirrorPause + std::chrono::milliseconds(20));
     const auto resumed = mirrored(second, large);
@@ -8363,6 +8369,7 @@ void drawInputMirrorTests(const Device& device) {
     const auto sharedHost = snapshot(fourth);
     shared.KeepDrawSnapshot(fourth, held, generation, registry, sharedHost, Use::Vertex);
     Require(shared.ReusableDrawSnapshot(fourth, held, Use::Vertex, nullptr, 0, nullptr, 0, nullptr, true) == sharedHost && shared.DrawInputBytes().second == 0, "a draw input was mirrored on a device whose memory is all device-local");
+    return slowReadChecked;
 }
 
 void drawInputReuseTests(const Device& device, Recorder& recorder) {
@@ -22779,9 +22786,10 @@ int main(int argc, char** argv) {
                 std::cout << "skipped, the device has no memory type outside its device-local heaps, so draw inputs get no device-local mirror\n";
                 return 77;
             }
-            drawInputMirrorTests(device);
+            const bool checked = drawInputMirrorTests(device);
             if (Recorder::DrawInputMirrors()) vertexWindowMirrorTests(device);
             drawInputReuseTests(device, recorder);
+            if (!checked) return 77;
             std::cout << "Draw input mirror tests passed with mirrors " << (Recorder::DrawInputMirrors() ? "on" : "off") << "\n";
             return 0;
         }
@@ -22856,7 +22864,7 @@ int main(int argc, char** argv) {
         unwrittenSnapshotTests(device);
         drawSnapshotUploadTests(device, recorder);
         drawInputReuseTests(device, recorder);
-        drawInputMirrorTests(device);
+        const bool mirrorRetryChecked = drawInputMirrorTests(device);
         if (AgcDriver::GuestMemory::WriteWatched()) vertexWindowSeriesTests(device, recorder);
         vertexWindowMirrorTests(device);
         drawInputInPlaceTests(device, recorder);
@@ -22931,6 +22939,7 @@ int main(int argc, char** argv) {
         drawSnapshotEpochTests(device);
         gpu.lock();
         recorder.Activate();
+        if (!mirrorRetryChecked) return 77;
         std::cout << "Recorder read tracking and label tests passed\n";
         return 0;
     }
