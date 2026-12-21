@@ -6044,7 +6044,7 @@ void Recorder::Submit() {
         }
         progressWatcher->Submitted(batch->serial);
     }
-    if (activeRecorder == this && UnlockedSettleEnabled()) batch->cpuWork = std::make_shared<std::atomic<bool>>(BatchCpuWork(batch->writeBackCompletionCount, batch->completionStoreCount, batch->completionLabelCount, batch->validationCount));
+    if (activeRecorder == this && UnlockedSettleEnabled()) batch->cpuWork = std::make_shared<std::atomic<bool>>(BatchCpuWork(batch->writeBackCompletionCount, batch->completionStoreCount, batch->completionLabelCount, batch->validationCount) || !batch->completionLabelRanges.empty());
     inFlight.push_back(std::move(batch));
     inFlightKeptBytes += inFlight.back()->keptBytes;
     publishSubmitted(*inFlight.back());

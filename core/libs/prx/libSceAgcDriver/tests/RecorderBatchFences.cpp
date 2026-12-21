@@ -1129,24 +1129,29 @@ void FlushOfBatchGivenCompletionsAfterSubmitTakesTheMutex(Mode mode) {
     }
 }
 
-void FlushOfLabelWrittenBackOverTakesTheMutex(Mode mode) {
+void FlushOfGpuStoredLabelTakesTheMutex(Mode mode) {
     Begin(mode);
     auto recorder = MakeActive(mode);
     {
         std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
         recorder->NotePendingWrite(Address(12), Length);
-        const std::array<std::byte, 4> label{};
+        const std::array<std::byte, 16> label{};
         recorder->AfterCompletions(Address(12), label, 1, 0, true);
         recorder->Submit();
     }
     CompleteAll();
-    Expect(mode, !FlushBlockedByTheMutex(mode, 12, "a GPU-stored label", std::chrono::seconds(2)), "a flush over a GPU-stored label nothing wrote back over took the GPU mutex");
     {
-        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
-        Recorder::NoteWrittenBack(Address(12), 4);
+        Flush flush;
+        {
+            std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+            flush = std::async(std::launch::async, [] {
+                flusherThread = true;
+                AgcDriver::GuestMemory::FlushGpuWrites(Address(12) + 12, 4);
+            });
+            Expect(mode, !Returns(flush, std::chrono::milliseconds(200)), "a flush over the part of a GPU-stored label a later write-back may still re-store returned while another thread held the GPU mutex");
+        }
+        Expect(mode, DriveUntilReturned(flush), "a flush over a GPU-stored label did not return after the GPU mutex was released");
     }
-    CompleteAll();
-    Expect(mode, FlushBlockedByTheMutex(mode, 12, "a label written back over"), "a flush over a GPU-stored label a write-back overlapped returned while another thread held the GPU mutex");
     Retire(recorder);
     ExpectNoLeaks(mode);
 }
@@ -1326,7 +1331,7 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv) {
             FlushOfOpenBatchTakesTheMutex(mode);
             FlushOfBatchWithCompletionsAtSubmitTakesTheMutex(mode);
             FlushOfBatchGivenCompletionsAfterSubmitTakesTheMutex(mode);
-            FlushOfLabelWrittenBackOverTakesTheMutex(mode);
+            FlushOfGpuStoredLabelTakesTheMutex(mode);
             FlushOfRangeAlsoInTheOpenBatchTakesTheMutex(mode);
             FlushWaitsForTheNewestBatchWritingTheRange(mode);
             FlushOfLateLabelOverAnEarlierBatchTakesTheMutex(mode);
