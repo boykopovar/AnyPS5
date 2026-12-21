@@ -1632,8 +1632,13 @@ void frameSegment(
             std::set<Domain::VirtualAddress> lowers;
             std::vector<std::pair<std::size_t, std::size_t>> claimed;
             std::vector<std::pair<std::size_t, std::size_t>> spare;
-            for (const auto& [from, to] : deadNops)
-                if (!targets.contains(from) && !cases.contains(from) && !targetInside(from, to) && entries.lower_bound(from) == entries.lower_bound(to)) spare.emplace_back(from, to);
+            const auto caseInside = [&](const std::size_t begin, const std::size_t end) {
+                const auto hit = cases.lower_bound(begin);
+                return hit != cases.end() && *hit < end;
+            };
+            if (!tables)
+                for (const auto& [from, to] : deadNops)
+                    if (!targets.contains(from) && !cases.contains(from) && !targetInside(from, to) && entries.lower_bound(from) == entries.lower_bound(to)) spare.emplace_back(from, to);
             spare.insert(spare.end(), padding.begin(), padding.end());
             std::size_t stores = 0;
             const auto reached = [&](const std::size_t offset) { return targets.contains(offset) || cases.contains(offset); };
@@ -1695,7 +1700,7 @@ void frameSegment(
                         for (const auto& [begin, end] : spare) {
                             if (end < low + kJumpBytes || begin > from + 127) continue;
                             for (auto candidate = std::max(begin, low); candidate + kJumpBytes <= end && candidate <= from + 127 && !slot; ++candidate)
-                                if (!overlapsExisting(candidate, candidate + kJumpBytes) && !targets.contains(candidate) && !targetInside(candidate, candidate + kJumpBytes) && std::none_of(claimed.begin(), claimed.end(), [&](const auto& range) { return candidate < range.second && range.first < candidate + kJumpBytes; }))
+                                if (!overlapsExisting(candidate, candidate + kJumpBytes) && !targets.contains(candidate) && !targetInside(candidate, candidate + kJumpBytes) && !caseInside(candidate, candidate + kJumpBytes) && std::none_of(claimed.begin(), claimed.end(), [&](const auto& range) { return candidate < range.second && range.first < candidate + kJumpBytes; }))
                                     slot = candidate;
                             if (slot) break;
                         }
