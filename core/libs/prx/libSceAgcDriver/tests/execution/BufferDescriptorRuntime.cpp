@@ -344,6 +344,53 @@ void DiscardedFormattedLoad(AgcDriver::VulkanDevice& device) {
     }
 }
 
+void RuntimeDiscardedLoads(AgcDriver::VulkanDevice& device) {
+    constexpr std::array<std::uint32_t, 8> formattedCode{0x7e0202ffu, 0x12345678u, 0x34040082u, 0xe0000000u, 0x80000100u, 0xe0701000u, 0x80010102u, 0xbf810000u};
+    constexpr std::size_t BlockBytes = 65536;
+    auto* block = static_cast<std::uint8_t*>(std::aligned_alloc(BlockBytes, BlockBytes));
+    Require(block != nullptr, "runtime discarded load: cannot allocate the guest block");
+    std::memset(block, 0, BlockBytes);
+    std::memcpy(block, Input.data(), InputBytes);
+    auto* outputPtr = reinterpret_cast<std::uint32_t*>(block + 16384);
+    GuestAllocations::Mutation().Add(block, BlockBytes, true, true, true, true);
+    std::array<std::uint32_t, 8> userData{};
+    const auto output = BufferDescriptor(outputPtr, Lanes * sizeof(std::uint32_t));
+    std::copy(output.begin(), output.end(), userData.begin() + 4);
+    auto request = Request(userData, device.ComputeTarget(Lanes), {});
+    request.target.runtimeBufferDescriptors = true;
+    request.useCache = false;
+    for (const std::uint32_t type : {0u, 2u}) {
+        request.shader.code = Code;
+        request.shader.codeAddress = reinterpret_cast<std::uintptr_t>(Code.data());
+        auto input = BufferDescriptor(block, InputBytes);
+        if (type != 0u) input[3] = (type << 30u) | (0x16u << 12u) | 0x02acu;
+        std::copy(input.begin(), input.end(), userData.begin());
+        std::fill(outputPtr, outputPtr + Lanes, Fill);
+        const auto result = ShaderRecompiler::Recompile(request);
+        device.Dispatch(result, 1, 1, 1);
+        device.WaitIdle();
+        for (std::uint32_t lane = 0; lane < Lanes; ++lane) {
+            std::uint32_t expected = 0;
+            if (type == 0u) std::memcpy(&expected, Input.data() + lane * 4u, sizeof(expected));
+            Require(outputPtr[lane] == expected, "runtime buffer load through a type-" + std::to_string(type) + " V# returned " + Hex(outputPtr[lane]) + " at lane " + std::to_string(lane) + ", expected " + Hex(expected));
+        }
+    }
+    request.shader.code = formattedCode;
+    request.shader.codeAddress = reinterpret_cast<std::uintptr_t>(formattedCode.data());
+    auto input = BufferDescriptor(block, InputBytes);
+    input[3] = (2u << 30u) | 0x02u;
+    std::copy(input.begin(), input.end(), userData.begin());
+    std::fill(outputPtr, outputPtr + Lanes, Fill);
+    const auto result = ShaderRecompiler::Recompile(request);
+    device.Dispatch(result, 1, 1, 1);
+    device.WaitIdle();
+    for (std::uint32_t lane = 0; lane < Lanes; ++lane) {
+        Require(outputPtr[lane] == 0x12345678u, "runtime formatted load through a type-2 V# returned " + Hex(outputPtr[lane]) + " at lane " + std::to_string(lane) + ", expected the destination value 0x12345678");
+    }
+    GuestAllocations::Mutation().Remove(block);
+    std::free(block);
+}
+
 void DisabledDescriptors(AgcDriver::VulkanDevice& device) {
     constexpr auto Value = StoreValue;
     alignas(256) static constexpr std::array<std::uint32_t, 5> formattedStore{0x7e0202ffu, Value, 0xe0102000u, 0x80000100u, 0xbf810000u};
@@ -476,6 +523,7 @@ int main(int argc, char** argv) {
         Run(*device, true, true);
         ScalarReads(*device);
         DiscardedFormattedLoad(*device);
+        RuntimeDiscardedLoads(*device);
         DisabledDescriptors(*device);
         std::puts("buffer descriptor runtime tests passed");
         return 0;
