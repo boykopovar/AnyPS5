@@ -81,8 +81,6 @@ class BlockerTests(unittest.TestCase):
             with self.subTest(conclusion=conclusion):
                 self.assertEqual(pr_ready.blockers(make(checks=PASSING + [("pr", state, conclusion)])), [])
 
-    @unittest.skipIf((Path(__file__).resolve().parents[2] / ".github/workflows/anykyty.yml").exists(),
-                     "AnyKyty's own workflows also have eligibility jobs, and pr_ready checks only pull requests to main")
     def test_each_bot_check_name_is_a_job_of_its_bot_workflow_only(self):
         owners = {name: set() for name in pr_ready.BOT_CHECKS}
         for workflow in (Path(__file__).resolve().parents[2] / ".github/workflows").glob("*.yml"):
