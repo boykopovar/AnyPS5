@@ -371,6 +371,13 @@ RuntimeAddress address(SpirvValueEmitContext& context, const IrValue& instructio
     return {Binary(state, spv::OpIAdd, TypeScalarU64(state), base, Unary(state, spv::OpUConvert, TypeScalarU64(state), bytesAddress.guest)), bytesAddress.inBounds};
 }
 
+std::uint32_t boundElements(SpirvEmitterState& state, std::uint32_t block, std::uint32_t addressableElements) {
+    const auto length = state.module.AllocateId();
+    state.module.AddFunction(spv::OpArrayLength, TypeU32(state), length, block, 0u);
+    if (!state.exactRobustLoads) return length;
+    return Select(state, TypeU32(state), nonzero(state, length), length, ConstantU32(state, addressableElements));
+}
+
 MemoryResourceAccess directAccess(SpirvValueEmitContext& context, const IrValue& instruction, bool wide = false, bool plainLoad = false) {
     auto& state = context.state;
     const auto& memory = context.Memory(instruction);
@@ -392,8 +399,7 @@ MemoryResourceAccess directAccess(SpirvValueEmitContext& context, const IrValue&
         });
         if (found != state.bufferLengths.end()) access.length = found->length;
         else {
-            access.length = state.module.AllocateId();
-            state.module.AddFunction(spv::OpArrayLength, TypeU32(state), access.length, access.objectPointer, 0u);
+            access.length = boundElements(state, access.objectPointer, wide ? 0x20000000u : 0x40000000u);
             state.bufferLengths.push_back({key, variable, element, state.currentLabel, access.length});
         }
     }
@@ -536,8 +542,7 @@ void writeBuffer(SpirvValueEmitContext& context, const IrValue& instruction, std
         const auto element = ResourceForDescriptor(state, DescriptorBindingKind::Buffers, context.Memory(instruction).resource);
         const auto block = state.module.AllocateId();
         state.module.AddFunction(spv::OpAccessChain, TypeStorageBufferU8Pointer(state), block, bytes, ConstantU32(state, element));
-        const auto length = state.module.AllocateId();
-        state.module.AddFunction(spv::OpArrayLength, u32, length, block, 0u);
+        const auto length = boundElements(state, block, 0xffffffffu);
         const auto base = Binary(state, spv::OpShiftLeftLogical, u32, index, ConstantU32(state, 2u));
         const auto first = EmitAddU32(state, EmitAddU32(state, base, misalignment), EmitAndConstant(state, address, 3u));
         const auto width = ConstantU32(state, bits / 8u);

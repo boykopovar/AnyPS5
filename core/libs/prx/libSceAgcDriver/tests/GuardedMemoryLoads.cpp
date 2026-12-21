@@ -23,6 +23,7 @@ namespace {
 constexpr std::uint32_t PoolDwords = 514u;
 constexpr std::uint32_t SplitLoadDwords = 2048u;
 constexpr std::uint32_t PoolHeader = 2u;
+constexpr std::uint32_t BufferDwords = 16u;
 
 using namespace ShaderRecompiler;
 
@@ -39,6 +40,7 @@ struct LoadCase {
     IrShaderStage stage = IrShaderStage::Compute;
     bool coherent = true;
     bool written = false;
+    bool store = false;
 };
 
 constexpr std::uint32_t FixtureBufferWord3 = 0x30001000u;
@@ -109,7 +111,8 @@ std::vector<std::uint32_t> emitLoad(const LoadCase& test, bool active, std::uint
             auto& global = emit(IrOpcode::GetBuiltin, IrType::U32, {&constant(static_cast<std::uint32_t>(StageInputKind::GlobalInvocationId)), &constant(split->axis)});
             byteOffset = &emit(IrOpcode::IMul32, IrType::U32, {&global, &constant(4u)});
         }
-        emit(test.opcode, test.type, {&handle, &zero, byteOffset, &zero, &enabled});
+        if (test.store) emit(test.opcode, test.type, {&handle, &zero, byteOffset, &zero, &constant(0x12345678u), &enabled});
+        else emit(test.opcode, test.type, {&handle, &zero, byteOffset, &zero, &enabled});
     } else {
         if (test.kind == ResourceKind::Gds) program.Metadata().bindings.descriptors.push_back({DescriptorBindingKind::Gds, {0}});
         emit(test.opcode, test.type, {&address, &enabled});
@@ -142,8 +145,8 @@ std::vector<std::uint32_t> emitLoad(const LoadCase& test, bool active, std::uint
 
 class AccessTrace {
 public:
-    AccessTrace(const std::vector<std::uint32_t>& module, std::uint32_t misalignment = 0, const Invocation* invocation = nullptr)
-        : words(module), misalignment(misalignment), invocation(invocation) {
+    AccessTrace(const std::vector<std::uint32_t>& module, std::uint32_t misalignment = 0, const Invocation* invocation = nullptr, std::uint32_t bufferLength = BufferDwords)
+        : words(module), misalignment(misalignment), invocation(invocation), bufferLength(bufferLength) {
         require(words.size() >= 5, "SPIR-V module header is missing");
         for (std::size_t offset = 5; offset < words.size();) {
             const auto count = words[offset] >> 16;
@@ -204,6 +207,7 @@ public:
                 if (rootName(instruction[3]) == "scratch_pool") require(pointerStorage(instruction[3]) == spv::StorageClassStorageBuffer, "scratch pool accessed outside a storage buffer");
                 if (rootName(instruction[3]).starts_with("buffers")) require(opcode == spv::OpAtomicLoad ? instruction.size() == 6 : instruction.size() == 5 && (instruction[4] & spv::MemoryAccessVolatileMask), "coherent buffer read lost its volatile access");
             }
+            if (opcode == spv::OpStore && isGuestPointer(instruction[1])) reads.push_back(value(definition(instruction[1]).back()));
             if (opcode == spv::OpBranch || opcode == spv::OpBranchConditional) {
                 const auto destination = opcode == spv::OpBranch ? instruction[1] : instruction[value(instruction[1]) ? 2 : 3];
                 previous = current;
@@ -292,6 +296,7 @@ private:
         case spv::OpArrayLength:
             require(isGuestPointer(instruction[3]), "unknown array length in access fixture");
             if (invocation && rootName(instruction[3]).starts_with("buffers")) return SplitLoadDwords;
+            if (rootName(instruction[3]).starts_with("buffers")) return bufferLength;
             return rootName(instruction[3]) == "scratch_pool" ? PoolDwords : 16;
         case spv::OpUMod: return argument(3) % argument(4);
         case spv::OpUDiv: return argument(3) / argument(4);
@@ -313,6 +318,7 @@ private:
     const std::vector<std::uint32_t>& words;
     std::uint32_t misalignment;
     const Invocation* invocation;
+    std::uint32_t bufferLength;
     std::uint32_t entryFunction = 0;
     std::map<std::uint32_t, std::span<const std::uint32_t>> definitions;
     std::map<std::uint32_t, std::string> names;
@@ -321,7 +327,7 @@ private:
     std::map<std::uint32_t, std::uint32_t> phiValues;
 };
 
-constexpr std::uint32_t Unreachable = 0xfffffffeu;
+constexpr std::uint32_t Unreachable = 0xffffffffu;
 
 std::uint32_t ldsLength(const std::vector<std::uint32_t>& words) {
     std::map<std::uint32_t, std::span<const std::uint32_t>> definitions;
@@ -468,6 +474,31 @@ int main() {
         require(compared == 2u * 9u * 3u * 4u * 2u, "exact robust loads: the comparison grid shrank");
         const auto plain = emitLoad(test, true, 8, 64, false, true);
         require(AccessTrace(plain, 0).Run() == std::vector<std::uint32_t>({2}), "exact request without robustBufferAccess2 changed the plain variant");
+    });
+    run("buffer stores where the device reports no length", [] {
+        const LoadCase test{ResourceKind::Buffer, IrOpcode::StoreBufferU32, IrType::Void, 32, 1, IrShaderStage::Compute, false, true, true};
+        const auto expectStore = [&](bool exact, std::uint32_t length, bool active, std::uint32_t offset, std::uint32_t records, std::uint32_t expected) {
+            const auto module = emitLoad(test, active, offset, records, true, exact);
+            const auto actual = AccessTrace(module, 0, nullptr, length).Run();
+            require(actual == std::vector<std::uint32_t>{expected}, "store at offset " + std::to_string(offset) + " of " + std::to_string(records) + " bytes, length " + std::to_string(length) + ", exact " + std::to_string(exact) + ", active " + std::to_string(active) + " reached " + (actual.empty() ? std::string("nothing") : std::to_string(actual.front())) + ", expected " + std::to_string(expected));
+        };
+        for (const bool exact : {false, true}) {
+            expectStore(exact, BufferDwords, true, 8, 64, 2);
+            expectStore(exact, BufferDwords, true, 64, 128, Unreachable);
+            expectStore(exact, BufferDwords, false, 8, 64, Unreachable);
+        }
+        expectStore(false, 0, true, 8, 0xffffffffu, Unreachable);
+        expectStore(true, 0, true, 8, 0xffffffffu, 2);
+        expectStore(true, 0, true, 0x80000000u, 0xffffffffu, 0x20000000u);
+        expectStore(true, 0, true, 0xfffffff8u, 0xffffffffu, 0x3ffffffeu);
+        expectStore(true, 0, true, 64, 64, Unreachable);
+        expectStore(true, 0, false, 8, 0xffffffffu, Unreachable);
+    });
+    run("a masked access stays out of the largest view", [] {
+        constexpr std::uint32_t largestRange = 0xffffffffu & ~3u;
+        const LoadCase test{ResourceKind::Buffer, IrOpcode::StoreBufferU32, IrType::Void, 32, 1, IrShaderStage::Compute, false, true, true};
+        const auto indices = AccessTrace(emitLoad(test, false, 8, 0xffffffffu, true, true), 0, nullptr, largestRange / 4u).Run();
+        require(indices.size() == 1u && indices.front() * 4u >= largestRange, "a masked store wraps to a byte offset inside a 4 GiB view");
     });
     run("read-only pixel robust buffer result", [] {
         const auto selections = [](const std::vector<std::uint32_t>& module) {
