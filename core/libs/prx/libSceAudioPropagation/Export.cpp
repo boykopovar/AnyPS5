@@ -455,10 +455,6 @@ void validateId11Attribute(const Attribute& attribute, std::int32_t& result, std
             result = ErrorNullPointer;
             return;
         }
-        if (entry.count == 0 || entry.count > 36) {
-            result = ErrorInvalidArgument;
-            return;
-        }
         std::array<float, 36> values{};
         if (!copyGuestInBytes(values.data(), entry.values, static_cast<std::size_t>(entry.count) * sizeof(float))) {
             result = ErrorNullPointer;
@@ -581,6 +577,10 @@ void applyId11Attribute(SourceState& sourceState, const Attribute& attribute, st
         AttributeFloatEntry entry{};
         if (!copyGuestIn(entry, entries + index)) {
             result = ErrorNullPointer;
+            return;
+        }
+        if (entry.count == 0 || entry.count > 36) {
+            result = ErrorInvalidArgument;
             return;
         }
         std::array<float, 36> values{};

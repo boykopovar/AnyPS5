@@ -261,7 +261,7 @@ void TestQueryInfo() {
     Require(portalInfo->system == system && portalInfo->rooms[0] == rooms[0] && portalInfo->rooms[1] == rooms[1], "portal info handles");
     Require(std::memcmp(portalInfo->rows[0].data(), row0, sizeof(row0)) == 0 && std::memcmp(portalInfo->rows[1].data(), row3, sizeof(row3)) == 0 &&
             std::memcmp(portalInfo->rows[2].data(), row1, sizeof(row1)) == 0 && std::memcmp(portalInfo->rows[3].data(), row2, sizeof(row2)) == 0,
-            "portal create stores native row order");
+            "measured portal create stores native row order");
     Require(std::all_of(portalBytes.begin() + 0x58, portalBytes.end(), [](std::uint8_t byte) { return byte == 0xCD; }), "portal info wrote past its size");
     const float setRows[4][4]{{4.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 5.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 6.0f, 0.0f}, {1.0f, 2.0f, 3.0f, 1.0f}};
     std::array<AudioPropagationHandle, 2> swappedRooms{rooms[1], rooms[0]};
@@ -272,10 +272,10 @@ void TestQueryInfo() {
         {0x10004, 0, setRows[3], sizeof(setRows[3]), 0, 0},
         {0x10001, 0, swappedRooms.data(), sizeof(swappedRooms), 0, 0},
     };
-    Require(sceAudioPropagationPortalSetAttributes(portal, portalAttrs, 5) == 0, "set portal rows for query info");
+    Require(sceAudioPropagationPortalSetAttributes(portal, portalAttrs, 5) == 0, "measured set portal rows for query info");
     Require(sceAudioPropagationPortalQueryInfo(portal, portalInfo, sizeof(PortalInfo)) == 0, "portal query info after set");
     for (std::size_t row = 0; row < 4; ++row) {
-        Require(std::memcmp(portalInfo->rows[row].data(), setRows[row], sizeof(setRows[row])) == 0, "portal info set row");
+        Require(std::memcmp(portalInfo->rows[row].data(), setRows[row], sizeof(setRows[row])) == 0, "measured portal info set row");
     }
     Require(portalInfo->rooms[0] == rooms[1] && portalInfo->rooms[1] == rooms[0], "portal info set rooms");
     Require(sceAudioPropagationPortalQueryInfo(0x12345678u, portalInfo, sizeof(PortalInfo)) == ErrorInvalidHandle, "portal info unknown handle");
@@ -1312,40 +1312,40 @@ void TestMeasuredRenderExpanded() {
         const float half[6]{0.5f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f};
         Rig rig;
         makeRig(rig, 1024, 16);
-        Require(setAttr12(rig, 1, 1, 1, half) == 0, "expanded attr12 scale");
+        Require(setAttr12(rig, 1, 1, 1, half) == 0, "unmeasured attr12 scale setup");
         FrameResult last;
         for (int frameIndex = 0; frameIndex < 3; ++frameIndex) last = renderFrame(rig, 0, 7, frameIndex == 0);
         Require(within(last.out[187], base0 * 0.5f) && within(last.out[188], base1 * 0.5f) &&
                 within(last.out[1024 + 187], -0.0376049094f * 0.5f),
-                "expanded attr12 scales the path signal");
+                "unmeasured attr12 path scaling from the firmware contract");
         destroyRig(rig);
     }
     {
         const float lowpass[6]{0.5f, 0.0f, 0.0f, 1.0f, 0.5f, 0.0f};
         Rig rig;
         makeRig(rig, 1024, 16);
-        Require(setAttr12(rig, 1, 1, 1, lowpass) == 0, "expanded attr12 first order IIR");
+        Require(setAttr12(rig, 1, 1, 1, lowpass) == 0, "unmeasured attr12 first order setup");
         FrameResult last;
         for (int frameIndex = 0; frameIndex < 3; ++frameIndex) last = renderFrame(rig, 0, 7, frameIndex == 0);
         Require(within(last.out[187], base0 * 0.5f) &&
                 within(last.out[188], base1 * 0.5f + base0 * 0.25f) &&
                 within(last.out[189], base1 * 0.25f + base0 * 0.125f),
-                "expanded attr12 measured biquad recurrence");
+                "unmeasured attr12 biquad recurrence from the firmware contract");
         destroyRig(rig);
     }
     {
         const float lowpass[6]{0.5f, 0.0f, 0.0f, 1.0f, 0.999f, 0.0f};
         Rig rig;
         makeRig(rig, 256, 16);
-        Require(setAttr12(rig, 1, 1, 1, lowpass) == 0, "expanded attr12 reset base");
+        Require(setAttr12(rig, 1, 1, 1, lowpass) == 0, "unmeasured attr12 reset setup");
         FrameResult last;
         for (int frameIndex = 0; frameIndex < 9; ++frameIndex) last = renderFrame(rig, 0, 7, frameIndex == 0);
         Require(std::any_of(last.out.begin(), last.out.begin() + 256, [](float value) { return std::fabs(value) > 1e-6f; }),
-                "expanded attr12 produces tail on impulse frame");
-        Require(setAttr12(rig, 1, 1, 2, lowpass) == 0, "expanded attr12 reset state");
+                "unmeasured attr12 tail on impulse frame from the firmware contract");
+        Require(setAttr12(rig, 1, 1, 2, lowpass) == 0, "unmeasured attr12 state reset setup");
         last = renderFrame(rig, 0, 7, false);
         Require(last.result == 0 && std::all_of(last.out.begin(), last.out.end(), [](float value) { return value == 0.0f; }),
-                "expanded attr12 state reset silences recycled tail");
+                "unmeasured attr12 state reset from the firmware contract");
         destroyRig(rig);
     }
     {
