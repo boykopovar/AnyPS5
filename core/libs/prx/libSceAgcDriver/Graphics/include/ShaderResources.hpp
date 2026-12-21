@@ -377,6 +377,7 @@ public:
     bool HasHostGpuCopies() const { return guestMemory.HasHostGpuCopies(); }
     bool HasStagedCopies() const { return guestMemory.HasStagedCopies(); }
     const void* MemoryOwner() const { return &guestMemory; }
+    std::shared_ptr<DrawBindings> PrepareOwnData(Recorder& recorder, const CompiledShader& shader) const;
     void CopyBacksAfterRun(std::shared_ptr<ShaderResources> self) { afterRunSelf = std::move(self); }
     void RunAccesses(std::vector<std::array<std::uint64_t, 3>>& out, bool dataWritten = true) const;
     bool HoldsLease() const { return guestMemory.HoldsLease(); }

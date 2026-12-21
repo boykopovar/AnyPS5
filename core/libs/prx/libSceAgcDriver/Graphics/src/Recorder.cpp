@@ -2135,7 +2135,7 @@ struct DispatchOrder {
 };
 
 thread_local DispatchOrder nextDispatchOrder;
-std::atomic<std::uint64_t> overlapDeferred{0}, overlapJoined{0}, overlapFlushed{0};
+std::atomic<std::uint64_t> overlapDeferred{0}, overlapJoined{0}, overlapFlushed{0}, overlapOwnData{0};
 
 }
 
@@ -2159,7 +2159,11 @@ std::uint32_t Recorder::TakeDispatchOrder(bool& unordered) {
 }
 
 Recorder::OverlapStatistics Recorder::OverlapCounts() {
-    return OverlapStatistics{overlapDeferred.load(std::memory_order_relaxed), overlapJoined.load(std::memory_order_relaxed), overlapFlushed.load(std::memory_order_relaxed)};
+    return OverlapStatistics{overlapDeferred.load(std::memory_order_relaxed), overlapJoined.load(std::memory_order_relaxed), overlapFlushed.load(std::memory_order_relaxed), overlapOwnData.load(std::memory_order_relaxed)};
+}
+
+void Recorder::CountOwnDispatchData() {
+    overlapOwnData.fetch_add(1, std::memory_order_relaxed);
 }
 
 void Recorder::flushDeferredDispatch() {
@@ -2185,11 +2189,23 @@ void Recorder::flushDeferredDispatch() {
     if (failure != nullptr) std::rethrow_exception(failure);
 }
 
+bool Recorder::WritesMayOverlap() {
+    static const bool enabled = DispatchOverlapEnabled() && std::getenv("APS5_OVERLAP_WRITES") != nullptr;
+    return enabled;
+}
+
+bool Recorder::RunHolds(std::uint32_t queueKey, std::span<const void* const> owners) const {
+    if (queueKey == 0 || open == nullptr || open->deferredDispatchQueue != queueKey) return false;
+    return std::any_of(owners.begin(), owners.end(), [&](const void* owner) { return std::find(open->deferredRun.begin(), open->deferredRun.end(), owner) != open->deferredRun.end(); });
+}
+
 bool Recorder::runConflict(std::span<const RunAccess> accesses) const {
+    const bool writesMeet = WritesMayOverlap();
     for (const auto& access : accesses) {
         for (const auto& member : open->runAccess) {
             if (((access[2] ^ member[2]) & (RunAccessImage | RunAccessBuffer)) != 0) continue;
             if (!(access[0] < member[1] && member[0] < access[1])) continue;
+            if (writesMeet && access[2] == RunAccessWritten && member[2] == RunAccessWritten) continue;
             if (((access[2] | member[2]) & RunAccessWritten) != 0) return true;
         }
     }
@@ -2846,7 +2862,15 @@ void reportBarriers() {
         std::snprintf(text, sizeof(text), " %s %llu", CommandClassNames[i], static_cast<unsigned long long>(mergedCount));
         mergedLine += text;
     }
-    AgcDriver::ProfilePrint_nid_no_patch("[barriers] %llu recorded (10 s) by class:%s; merged %llu:%s", static_cast<unsigned long long>(total), line.c_str(), static_cast<unsigned long long>(merged), mergedLine.c_str());
+    static std::uint64_t lastOverlapDeferred = 0, lastOverlapJoined = 0, lastOverlapFlushed = 0;
+    const auto overlap = Recorder::OverlapCounts();
+    const auto deferredDelta = overlap.deferred - lastOverlapDeferred;
+    const auto joinedDelta = overlap.overlapped - lastOverlapJoined;
+    const auto flushedDelta = overlap.flushed - lastOverlapFlushed;
+    lastOverlapDeferred = overlap.deferred;
+    lastOverlapJoined = overlap.overlapped;
+    lastOverlapFlushed = overlap.flushed;
+    AgcDriver::ProfilePrint_nid_no_patch("[barriers] %llu recorded (10 s) by class:%s; merged %llu:%s; overlap: deferred %llu joined %llu flushed %llu", static_cast<unsigned long long>(total), line.c_str(), static_cast<unsigned long long>(merged), mergedLine.c_str(), static_cast<unsigned long long>(deferredDelta), static_cast<unsigned long long>(joinedDelta), static_cast<unsigned long long>(flushedDelta));
     if (Recorder::BarrierValidate()) {
         std::uint64_t emitted = 0, skipped = 0;
         std::string classes, kinds;
