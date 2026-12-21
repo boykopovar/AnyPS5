@@ -667,16 +667,17 @@ float APS5_VABI asinf_nid_postfix(float x) {
     return hx > 0 ? result : -result;
 }
 float APS5_VABI acosf_nid_postfix(float x) {
-    if (std::isnan(x)) {
+    const std::uint32_t bits = std::bit_cast<std::uint32_t>(x);
+    const std::uint32_t magnitude = bits & 0x7fffffffu;
+    if (magnitude > 0x7f800000u) {
         _Feraise_nid_postfix(0x01);
-        return std::bit_cast<float>(std::bit_cast<std::uint32_t>(x) | 0x00400000u);
+        return std::bit_cast<float>(bits | 0x00400000u);
     }
-    if (std::fabs(x) > 1.0f) {
+    if (magnitude > 0x3f800000u) {
         _Feraise_nid_postfix(0x01);
         return std::bit_cast<float>(0xffc00000u);
     }
     constexpr float Pi = 3.1415925026e+00f, Pio2High = 1.5707962513e+00f;
-    const std::uint32_t magnitude = std::bit_cast<std::uint32_t>(x) & 0x7fffffffu;
     if (magnitude == 0x3f800000u) return std::signbit(x) ? Pi + 2.0f * AcosfPio2Low : 0.0f;
     if (magnitude < 0x3f000000u) {
         if (magnitude <= 0x32800000u) return Pio2High + AcosfPio2Low;
@@ -5620,22 +5621,50 @@ static long double ErfclMsun(long double x) {
  * ====================================================
  */
 double APS5_VABI fmod_nid_postfix(double x, double y) {
-    const std::uint64_t ix = std::bit_cast<std::uint64_t>(x) & 0x7fffffffffffffffull;
-    const std::uint64_t iy = std::bit_cast<std::uint64_t>(y) & 0x7fffffffffffffffull;
-    if (iy == 0 || ix >= 0x7ff0000000000000ull || iy > 0x7ff0000000000000ull) {
+    const std::uint64_t xbits = std::bit_cast<std::uint64_t>(x);
+    const std::uint64_t ybits = std::bit_cast<std::uint64_t>(y);
+    const std::uint64_t sx = xbits & 0x8000000000000000ull;
+    const std::uint64_t ax = xbits & 0x7fffffffffffffffull;
+    const std::uint64_t ay = ybits & 0x7fffffffffffffffull;
+    if (ay == 0 || ax >= 0x7ff0000000000000ull || ay > 0x7ff0000000000000ull) {
         _Feraise_nid_postfix(0x01);
-        if (iy > 0x7ff0000000000000ull) {
+        if (ay > 0x7ff0000000000000ull) {
             return y + y;
         }
-        if (ix > 0x7ff0000000000000ull) {
+        if (ax > 0x7ff0000000000000ull) {
             return x + x;
         }
         return (x * y) / (x * y);
     }
-    const int saved_errno = errno;
-    const double result = std::fmod(x, y);
-    errno = saved_errno;
-    return result;
+    if (ax < ay) return x;
+    if (ax == ay) return std::bit_cast<double>(sx);
+    const bool normalX = ax >= 0x0010000000000000ull;
+    const bool normalY = ay >= 0x0010000000000000ull;
+    const int ix = normalX ? static_cast<int>(ax >> 52) - 1023 : static_cast<int>(std::bit_width(ax)) - 1075;
+    const int iy = normalY ? static_cast<int>(ay >> 52) - 1023 : static_cast<int>(std::bit_width(ay)) - 1075;
+    std::uint64_t mx = normalX ? ((ax & 0x000fffffffffffffull) | 0x0010000000000000ull) : ax << (53 - std::bit_width(ax));
+    const std::uint64_t my = normalY ? ((ay & 0x000fffffffffffffull) | 0x0010000000000000ull) : ay << (53 - std::bit_width(ay));
+    int n = ix - iy;
+    while (n-- > 0) {
+        if (mx >= my) {
+            mx -= my;
+            if (mx == 0) return std::bit_cast<double>(sx);
+        }
+        mx <<= 1;
+    }
+    if (mx >= my) mx -= my;
+    if (mx == 0) return std::bit_cast<double>(sx);
+    int exponent = iy;
+    while (mx < 0x0010000000000000ull) {
+        mx <<= 1;
+        exponent -= 1;
+    }
+    if (exponent >= -1022) {
+        const std::uint64_t bits = sx | (static_cast<std::uint64_t>(exponent + 1023) << 52) | (mx & 0x000fffffffffffffull);
+        return std::bit_cast<double>(bits);
+    }
+    const int shift = -1022 - exponent;
+    return std::bit_cast<double>(sx | (mx >> shift));
 }
 extern "C++" {
 template<typename TFloat, typename TBits, int FractionBits>

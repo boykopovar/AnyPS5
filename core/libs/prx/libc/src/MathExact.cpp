@@ -68,6 +68,7 @@
 #include <type_traits>
 
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestCpu.hpp"
 #include "prx/libc/include/ExtendedPrecisionParts.hpp"
 
 namespace {
@@ -858,6 +859,36 @@ long double FmaScaled(long double xs, long double ys, long double zs, int spread
     return scalbnl_nid_postfix((high + low) - anchor, spread);
 }
 
+double NearbyintSubnormal(double x) {
+    constexpr std::uint64_t Sign = 0x8000000000000000ull;
+    const std::uint64_t bits = std::bit_cast<std::uint64_t>(x);
+    const std::uint32_t csr = GuestCpu::Mxcsr();
+    if ((csr & 0x40u) != 0) return std::bit_cast<double>(bits & Sign);
+    volatile double numerator = 1.0;
+    volatile double denominator = 3.0;
+    const volatile double quotient = numerator / denominator;
+    (void)quotient;
+    const std::uint32_t mode = (csr >> 13) & 3u;
+    if (mode == 1u && (bits & Sign) != 0) return -1.0;
+    if (mode == 2u && (bits & Sign) == 0) return 1.0;
+    return std::bit_cast<double>(bits & Sign);
+}
+
+float NearbyintfSubnormal(float x) {
+    constexpr std::uint32_t Sign = 0x80000000u;
+    const std::uint32_t bits = std::bit_cast<std::uint32_t>(x);
+    const std::uint32_t csr = GuestCpu::Mxcsr();
+    if ((csr & 0x40u) != 0) return std::bit_cast<float>(bits & Sign);
+    volatile float numerator = 1.0f;
+    volatile float denominator = 3.0f;
+    const volatile float quotient = numerator / denominator;
+    (void)quotient;
+    const std::uint32_t mode = (csr >> 13) & 3u;
+    if (mode == 1u && (bits & Sign) != 0) return -1.0f;
+    if (mode == 2u && (bits & Sign) == 0) return 1.0f;
+    return std::bit_cast<float>(bits & Sign);
+}
+
 }
 
 extern "C" {
@@ -1003,8 +1034,20 @@ long double APS5_VABI fmal_nid_postfix(long double x, long double y, long double
 
 double APS5_VABI rint_nid_postfix(double x) { return std::isnan(x) ? x + x : std::rint(x); }
 float APS5_VABI rintf_nid_postfix(float x) { return std::isnan(x) ? x + x : std::rint(x); }
-float APS5_VABI nearbyintf_nid_postfix(float x) { return std::isnan(x) ? x + x : std::rintf(x); }
-double APS5_VABI nearbyint_nid_postfix(double x) { return std::isnan(x) ? x + x : std::rint(x); }
+float APS5_VABI nearbyintf_nid_postfix(float x) {
+    const std::uint32_t bits = std::bit_cast<std::uint32_t>(x);
+    const std::uint32_t magnitude = bits & 0x7fffffffu;
+    if (magnitude > 0x7f800000u) return x + x;
+    if (magnitude != 0 && magnitude < 0x00800000u) return NearbyintfSubnormal(x);
+    return std::rintf(x);
+}
+double APS5_VABI nearbyint_nid_postfix(double x) {
+    const std::uint64_t bits = std::bit_cast<std::uint64_t>(x);
+    const std::uint64_t magnitude = bits & 0x7fffffffffffffffull;
+    if (magnitude > 0x7ff0000000000000ull) return x + x;
+    if (magnitude != 0 && magnitude < 0x0010000000000000ull) return NearbyintSubnormal(x);
+    return std::rint(x);
+}
 
 std::int64_t APS5_VABI lrint_nid_postfix(double x) { return _mm_cvtsd_si64(_mm_set_sd(x)); }
 

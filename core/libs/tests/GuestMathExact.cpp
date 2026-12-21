@@ -1,5 +1,6 @@
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
+#include <bit>
 #include <cerrno>
 #include <cfenv>
 #include <cfloat>
@@ -12,6 +13,7 @@
 #include <limits>
 #include <source_location>
 #include <stdexcept>
+#include <xmmintrin.h>
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -1058,11 +1060,130 @@ static void CheckGuestPointers() {
     Require(*finite == 2.5L && *integralSlot == 2.5L && std::memcmp(words, &mantissa, sizeof(mantissa)) == 0);
 }
 
+struct RestoreFloatingPointState {
+    std::fenv_t environment;
+    int error = errno;
+    RestoreFloatingPointState() { Require(std::fegetenv(&environment) == 0); }
+    ~RestoreFloatingPointState() { Require(std::fesetenv(&environment) == 0); errno = error; }
+};
+
+static void ClearFloatingPointExceptions() {
+    Require(std::feclearexcept(FE_ALL_EXCEPT) == 0);
+    _mm_setcsr(_mm_getcsr() & ~0x3fu);
+}
+
+static bool DenormalOperandRaised() {
+    return (_mm_getcsr() & 0x02u) != 0;
+}
+
+static void CheckAcosfSubnormalFlags() {
+    const RestoreFloatingPointState saved;
+    constexpr std::uint32_t inputs[] = {0x00000001u, 0x80000001u, 0x007fffffu, 0x807fffffu};
+    for (const auto input : inputs) {
+        ClearFloatingPointExceptions();
+        errno = 0;
+        const auto result = std::bit_cast<std::uint32_t>(acosf_nid_postfix(std::bit_cast<float>(input)));
+        Require(result == 0x3fc90fdbu);
+        Require(!DenormalOperandRaised());
+        Require(std::fetestexcept(FE_ALL_EXCEPT) == FE_INEXACT);
+        Require(errno == 0);
+    }
+}
+
+static void CheckNearbyintSubnormalFlags() {
+    const RestoreFloatingPointState saved;
+    const struct {
+        int mode;
+        unsigned rounding;
+        std::uint64_t doubleBits;
+        std::uint32_t floatBits;
+    } cases[] = {
+        {FE_TONEAREST, 0x0000u, 0x0000000000000000ull, 0x00000000u},
+        {FE_DOWNWARD, 0x2000u, 0x0000000000000000ull, 0x00000000u},
+        {FE_UPWARD, 0x4000u, 0x3ff0000000000000ull, 0x3f800000u},
+        {FE_TOWARDZERO, 0x6000u, 0x0000000000000000ull, 0x00000000u},
+    };
+    for (const auto& item : cases) {
+        Require(std::fesetround(item.mode) == 0);
+        _mm_setcsr(0x1f80u | item.rounding);
+        ClearFloatingPointExceptions();
+        errno = 0;
+        const auto doubleResult = std::bit_cast<std::uint64_t>(nearbyint_nid_postfix(std::bit_cast<double>(1ull)));
+        Require(doubleResult == item.doubleBits);
+        Require(!DenormalOperandRaised());
+        Require(std::fetestexcept(FE_ALL_EXCEPT) == FE_INEXACT);
+        Require(errno == 0);
+        _mm_setcsr(0x1f80u | item.rounding);
+        ClearFloatingPointExceptions();
+        errno = 0;
+        const auto floatResult = std::bit_cast<std::uint32_t>(nearbyintf_nid_postfix(std::bit_cast<float>(1u)));
+        Require(floatResult == item.floatBits);
+        Require(!DenormalOperandRaised());
+        Require(std::fetestexcept(FE_ALL_EXCEPT) == FE_INEXACT);
+        Require(errno == 0);
+    }
+}
+
+static void CheckFmodSubnormalFlags() {
+    const RestoreFloatingPointState saved;
+    const struct {
+        std::uint64_t x;
+        std::uint64_t y;
+        std::uint64_t expected;
+    } cases[] = {
+        {0x0000000000000003ull, 0x0000000000000002ull, 0x0000000000000001ull},
+        {0x8000000000000003ull, 0x0000000000000002ull, 0x8000000000000001ull},
+        {0x0000000000000005ull, 0x0000000000000003ull, 0x0000000000000002ull},
+        {0x3ff0000000000000ull, 0x0000000000000003ull, 0x0000000000000001ull},
+        {0x0000000000000003ull, 0x0000000000000003ull, 0x0000000000000000ull},
+        {0x8000000000000003ull, 0x0000000000000003ull, 0x8000000000000000ull},
+    };
+    for (const auto& item : cases) {
+        ClearFloatingPointExceptions();
+        errno = 0;
+        const auto result = std::bit_cast<std::uint64_t>(fmod_nid_postfix(std::bit_cast<double>(item.x), std::bit_cast<double>(item.y)));
+        Require(result == item.expected);
+        Require(!DenormalOperandRaised());
+        Require(std::fetestexcept(FE_ALL_EXCEPT) == 0);
+        Require(errno == 0);
+    }
+}
+
+static void CheckFmodfSubnormalFlags() {
+    const RestoreFloatingPointState saved;
+    const struct {
+        std::uint32_t x;
+        std::uint32_t y;
+    } cases[] = {
+        {0x00000003u, 0x00000002u},
+        {0x80000003u, 0x00000002u},
+        {0x00000005u, 0x00000003u},
+        {0x3f800000u, 0x00000003u},
+        {0x00000003u, 0x00000003u},
+        {0x80000003u, 0x00000003u},
+    };
+    for (const auto& item : cases) {
+        const float x = std::bit_cast<float>(item.x);
+        const float y = std::bit_cast<float>(item.y);
+        const auto expected = std::bit_cast<std::uint32_t>(std::fmod(x, y));
+        ClearFloatingPointExceptions();
+        errno = 0;
+        const auto result = std::bit_cast<std::uint32_t>(fmodf_nid_postfix(x, y));
+        Require(result == expected);
+        Require(!DenormalOperandRaised());
+        Require(errno == 0);
+    }
+}
+
 int main(int argc, char** argv) {
     if (argc == 2 && std::strcmp(argv[1], "sqrtl-negative-flags") == 0) {
         CheckSqrtlNegativeFlags();
         return 0;
     }
+    CheckAcosfSubnormalFlags();
+    CheckNearbyintSubnormalFlags();
+    CheckFmodSubnormalFlags();
+    CheckFmodfSubnormalFlags();
     CheckRoundingAndScaling();
     CheckSqrtlNegativeFlags();
     CheckLogblLroundl();
