@@ -453,8 +453,22 @@ void RunGuestTextureResourceTests() {
     oneD.height = 1;
     result = DecodeTextureResource(pack(oneD));
     Require(result.dimension == TextureDimension::k1D, "1D descriptor did not decode to 1D dimension");
-    oneD.height = 2;
-    rejectFields(oneD, "nonzero height, depth or base array");
+    oneD.baseArray = 1;
+    result = DecodeTextureResource(pack(oneD));
+    Require(result.dimension == TextureDimension::k1D && result.baseArray == 0 && result.depthOrLastArray == 0, "1D descriptor did not ignore its base array");
+    const auto oneDBytes = DescribeSurface(result).guestBytes;
+    oneD.height = 4;
+    oneD.depth = 2;
+    result = DecodeTextureResource(pack(oneD));
+    Require(result.dimension == TextureDimension::k1D && result.height == 1 && result.depthOrLastArray == 0 && DescribeSurface(result).guestBytes == oneDBytes, "1D descriptor did not ignore its height and depth");
+    ShaderRecompiler::SetGcnGuestShaders(true);
+    try {
+        rejectFields(oneD, "nonzero height, depth or base array");
+    } catch (...) {
+        ShaderRecompiler::SetGcnGuestShaders(false);
+        throw;
+    }
+    ShaderRecompiler::SetGcnGuestShaders(false);
 
     Fields twoD = base;
     twoD.depth = 1;
@@ -497,8 +511,11 @@ void RunGuestTextureResourceTests() {
     pitched.lastLevel = 1;
     rejectFields(pitched, "pitch on a block-compressed, mipmapped or base-array surface");
     twoD = base;
-    twoD.baseArray = 1;
-    rejectFields(twoD, "nonzero depth or base array");
+    for (const auto baseArray : {1u, 3u, 0x1fffu}) {
+        twoD.baseArray = baseArray;
+        result = DecodeTextureResource(pack(twoD));
+        Require(result.dimension == TextureDimension::k2D && result.baseArray == 0 && result.depthOrLastArray == 0 && DescribeSurface(result).guestBytes == DescribeSurface(DecodeTextureResource(pack(base))).guestBytes, "2D descriptor did not ignore its base array");
+    }
 
     Fields array = base;
     array.typeRaw = 13;
@@ -680,6 +697,9 @@ void RunGuestTextureResourceTests() {
     rejectFields(offsetLevel, "same sample count");
     Fields multisampledSlice = multisampled;
     multisampledSlice.depth = 1;
+    rejectFields(multisampledSlice, "nonzero depth or base array");
+    multisampledSlice.depth = 0;
+    multisampledSlice.baseArray = 1;
     rejectFields(multisampledSlice, "nonzero depth or base array");
     Fields multisampledArray = multisampled;
     multisampledArray.typeRaw = 15;

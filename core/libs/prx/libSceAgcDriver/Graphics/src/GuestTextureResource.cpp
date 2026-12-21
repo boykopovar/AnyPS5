@@ -233,7 +233,7 @@ GuestTextureResource DecodeTextureResource(std::span<const std::uint32_t> descri
     const auto minLod = (words[1] >> 8u) & 0xfffu;
     const auto format = (words[1] >> 20u) & 0x1ffu;
     const auto width = (((words[1] >> 30u) & 0x3u) | (((words[2] >> 0u) & 0xfffu) << 2u)) + 1u;
-    const auto height = ((words[2] >> 14u) & 0x3fffu) + 1u;
+    auto height = ((words[2] >> 14u) & 0x3fffu) + 1u;
 
     const auto dstSelX = (words[3] >> 0u) & 0x7u;
     const auto dstSelY = (words[3] >> 3u) & 0x7u;
@@ -246,7 +246,7 @@ GuestTextureResource DecodeTextureResource(std::span<const std::uint32_t> descri
     const auto typeRaw = (words[3] >> 28u) & 0xfu;
 
     auto depth = (words[4] >> 0u) & 0x1fffu;
-    const auto baseArray = (words[4] >> 16u) & 0x1fffu;
+    auto baseArray = (words[4] >> 16u) & 0x1fffu;
 
     const auto arrayPitch = (words[5] >> 0u) & 0xfu;
     auto maxMip = (words[5] >> 4u) & 0xfu;
@@ -302,6 +302,11 @@ GuestTextureResource DecodeTextureResource(std::span<const std::uint32_t> descri
     Require(baseLevel <= lastLevel, "guest texture descriptor has a base mip level past its last mip level");
 
     const bool fmask = ShaderRecompiler::IsFmaskTextureFormat(static_cast<ShaderRecompiler::IrBufferFormat>(format));
+    if (!gcn && !fmask && (typeRaw == 8u || typeRaw == 9u)) baseArray = 0;
+    if (!gcn && typeRaw == 8u) {
+        height = 1u;
+        depth = 0u;
+    }
     const auto fmaskLayout = ShaderRecompiler::FmaskLayoutOf(static_cast<ShaderRecompiler::IrBufferFormat>(format));
     if (fmask) {
         Require(fmaskLayout.has_value(), "guest FMASK format is not implemented");
