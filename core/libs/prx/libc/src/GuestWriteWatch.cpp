@@ -129,6 +129,10 @@ public:
         if (!covers(first, first + bytes) || !covers(second, second + bytes)) return false;
         link(first, first + bytes, second);
         link(second, second + bytes, first);
+        for (const auto view : {first, second}) {
+            remove(_fresh, view, view + bytes);
+            insert(_fresh, view, view + bytes);
+        }
         return true;
     }
 
@@ -1254,7 +1258,9 @@ public:
     }
 
     bool HandleFault(std::uintptr_t address) {
-        return _available && record(address);
+        if (!_available) return false;
+        if (readTrapped(address)) return resolveTrap(address, false);
+        return record(address);
     }
 
     enum class Take { All, Armed, Fresh };
@@ -1606,6 +1612,13 @@ private:
         std::uint8_t value = 0;
         mach_vm_size_t copied = 0;
         return mach_vm_read_overwrite(mach_task_self(), address, sizeof(value), reinterpret_cast<mach_vm_address_t>(&value), &copied) == KERN_SUCCESS && copied == sizeof(value);
+    }
+
+    bool readTrapped(std::uintptr_t address) {
+        if (!_trapping.load(std::memory_order_acquire)) return false;
+        const FaultLock lock(_lock);
+        const auto* state = pageState(pageStart(address));
+        return state != nullptr && (*state & ReadTrapped) != 0;
     }
 
     bool resolveTrap(std::uintptr_t address, bool write) {

@@ -228,10 +228,12 @@ void APS5_VABI _ZNSt7num_putIwSt19ostreambuf_iteratorIwSt11char_traitsIwEEEC2ERK
 }
 
 void APS5_VABI _ZNSt7num_putIwSt19ostreambuf_iteratorIwSt11char_traitsIwEEEC1Em_nid_postfix(GuestLocale::Facet* self, std::size_t refs) {
-    if (self == nullptr) throw std::invalid_argument("num_put<wchar_t>::num_put: null object");
-    self->vtable = &g_wideNumPutVtable.facet;
-    self->references = static_cast<std::uint32_t>(refs);
-    self->reserved = static_cast<std::uint32_t>(static_cast<std::uint64_t>(refs) >> 32);
+    const GuestLocale::Facet value{
+        &g_wideNumPutVtable.facet,
+        static_cast<std::uint32_t>(refs),
+        static_cast<std::uint32_t>(static_cast<std::uint64_t>(refs) >> 32),
+    };
+    if (!CopyOut(self, value)) throw std::invalid_argument("num_put<wchar_t>::num_put: null object");
 }
 
 void APS5_VABI _ZNSt7num_putIwSt19ostreambuf_iteratorIwSt11char_traitsIwEEEC2Em_nid_postfix(GuestLocale::Facet* self, std::size_t refs) {

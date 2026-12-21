@@ -54,11 +54,13 @@ struct SystemState {
 };
 
 struct SystemLockState {
+    explicit SystemLockState(std::uint32_t slot) : index(slot) {}
     std::mutex mutex;
     std::condition_variable changed;
     std::thread::id owner;
     std::size_t depth = 0;
     bool destroying = false;
+    std::uint32_t index;
 };
 
 enum class Kind { Room, Portal, Source, Material, Path };
@@ -1051,7 +1053,7 @@ std::int32_t APS5_VABI sceAudioPropagationSystemCreate(const SystemOptions* opti
     state.systems.insert(address);
     state.systemOrder.push_back(address);
     state.systemIndices[index] = true;
-    state.systemLocks.emplace(address, std::make_shared<SystemLockState>());
+    state.systemLocks.emplace(address, std::make_shared<SystemLockState>(index));
     state.systemSourceSlots[address] = std::vector<AudioPropagationHandle>(localOptions.maxSources, 0);
     state.systemMaterialSlots[address] = std::vector<AudioPropagationHandle>(localOptions.maxMaterials, 0);
     state.systemRoomSlots[address] = std::vector<AudioPropagationHandle>(32, 0);
@@ -1089,8 +1091,7 @@ std::int32_t APS5_VABI sceAudioPropagationSystemDestroy(AudioPropagationHandle s
         if (entry.second.kind == Kind::Portal) state.portalAttrs.erase(entry.first);
         return true;
     });
-    const auto& configuration = *reinterpret_cast<const SystemState*>(system);
-    state.systemIndices[configuration.index] = false;
+    state.systemIndices[systemLock->index] = false;
     std::erase(state.systemOrder, system);
     state.systemLocks.erase(system);
     state.systemAttrs.erase(system);

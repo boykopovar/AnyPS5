@@ -196,6 +196,9 @@ void TestLifecycle() {
     _ZN3sce3Xml3Sax6Parser11setUserDataEPv(&parser, nullptr);
     _ZN3sce3Xml3Sax6Parser16setResolveEntityEb(&parser, true);
     _ZN3sce3Xml3Sax6Parser26setSkipIgnorableWhiteSpaceEb(&parser, false);
+    Handler earlyHandler{&g_handlerVtable};
+    Require(_ZN3sce3Xml3Sax6Parser18setDocumentHandlerEPNS1_15DocumentHandlerE(&parser, &earlyHandler) == 0,
+            "setDocumentHandler before initialize returns without setting a result");
     _ZN3sce3Xml3Sax6ParserD2Ev(&parser);
     Require(f.allocator.log.empty(), "nothing is allocated before initialize");
 
