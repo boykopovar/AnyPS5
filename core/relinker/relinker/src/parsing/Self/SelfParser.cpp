@@ -17,7 +17,7 @@ T Read(Bytes data, std::size_t at) {
     return value;
 }
 
-Image ParseInner(Bytes data, std::size_t inner) {
+Image ParseInner(Bytes data, std::size_t inner, std::size_t& remaining) {
     const auto elf = data.subspan(inner);
     if (elf.size() < HeaderSize) throw RelinkerException("Truncated inner ELF header");
     if (elf[4] != 2 || elf[5] != 1 || elf[6] != 1 || Read<std::uint32_t>(elf, 20) != 1 ||
@@ -30,6 +30,11 @@ Image ParseInner(Bytes data, std::size_t inner) {
     if (!count || Read<std::uint16_t>(elf, 54) != EntrySize || image.Table < HeaderSize ||
         !Fits(image.Table, count * EntrySize, elf.size()))
         throw RelinkerException("Invalid inner ELF program header table");
+    if (count > remaining) {
+        remaining = 0;
+        throw RelinkerException("SELF program header search limit exceeded");
+    }
+    remaining -= count;
     static_assert(sizeof(ProgramHeader) == EntrySize);
     for (std::size_t i = 0; i < count; ++i) {
         auto& segment = image.Segments.emplace_back();
@@ -55,11 +60,15 @@ Image ParseInner(Bytes data, std::size_t inner) {
 Image FindInner(Bytes data) {
     constexpr std::uint8_t magic[] = {0x7f, 'E', 'L', 'F'};
     std::string firstError;
+    std::size_t remaining = 4 * 65536;
     auto cursor = data.begin();
     while ((cursor = std::search(cursor, data.end(), std::begin(magic), std::end(magic))) != data.end()) {
+        if (!remaining) throw RelinkerException("SELF program header search limit exceeded");
+        --remaining;
         try {
-            return ParseInner(data, cursor - data.begin());
+            return ParseInner(data, cursor - data.begin(), remaining);
         } catch (const RelinkerException& error) {
+            if (!remaining) throw;
             if (firstError.empty()) firstError = error.what();
         }
         ++cursor;

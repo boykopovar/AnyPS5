@@ -12,7 +12,7 @@ namespace {
 constexpr std::uint32_t VersionSegment = 0x6fffff01;
 constexpr std::uint64_t HasSegment = 0x800;
 
-void PlaceRecords(Bytes data, Image& image, const std::vector<std::size_t>& loads) {
+void PlaceRecords(Bytes data, Image& image, const std::vector<std::size_t>& loads, SelfLookupBudget& budget) {
     auto& segments = image.Segments;
     for (const auto& record : image.Records) {
         const auto target = record.Flags >> 20;
@@ -35,6 +35,11 @@ void PlaceRecords(Bytes data, Image& image, const std::vector<std::size_t>& load
         }
         if (!Fits(load.Source, load.FileSize, data.size())) throw RelinkerException("SELF load exceeds input");
     }
+    std::vector<std::size_t> recorded;
+    for (std::size_t i = 0; i < segments.size(); ++i) {
+        const auto& segment = segments[i];
+        if (segment.Recorded && !segment.MappedAddress && segment.Type != PT_LOAD) recorded.push_back(i);
+    }
     const Segment* last = nullptr;
     for (auto& segment : segments) {
         if (segment.MappedAddress || segment.Type == PT_LOAD || !segment.FileSize) continue;
@@ -44,9 +49,9 @@ void PlaceRecords(Bytes data, Image& image, const std::vector<std::size_t>& load
         }
         if (segment.Type != PT_INTERP && segment.Type != PT_DYNAMIC) continue;
         const Segment* parent = nullptr;
-        for (const auto& other : segments) {
-            if (segment.Type == PT_INTERP ? other.Type != PT_LOAD :
-                (!other.Recorded || other.MappedAddress || other.Type == PT_LOAD)) continue;
+        for (auto index : segment.Type == PT_INTERP ? loads : recorded) {
+            budget.ConsumeLookup();
+            const auto& other = segments[index];
             if (segment.Offset < other.Offset || !Fits(segment.Offset - other.Offset, segment.FileSize, other.FileSize)) continue;
             if (!parent || other.FileSize < parent->FileSize) parent = &other;
         }
@@ -79,7 +84,7 @@ void PlaceRecords(Bytes data, Image& image, const std::vector<std::size_t>& load
     }
 }
 
-void MapLoads(Bytes data, Image& image, const std::vector<std::size_t>& loads) {
+void MapLoads(Bytes data, Image& image, const std::vector<std::size_t>& loads, SelfLookupBudget& budget) {
     const Segment* tail = nullptr;
     ByteCount extra = 0;
     for (auto& segment : image.Segments) {
@@ -104,11 +109,16 @@ void MapLoads(Bytes data, Image& image, const std::vector<std::size_t>& loads) {
             continue;
         }
         std::optional<std::size_t> host;
-        for (auto index : loads) {
+        for (auto it = loads.rbegin(); it != loads.rend(); ++it) {
+            budget.ConsumeLookup();
+            const auto index = *it;
             const auto& load = image.Segments[index];
             if (!load.MemorySize || segment.MappedAddress < load.MappedAddress) continue;
             const auto delta = segment.MappedAddress - load.MappedAddress;
-            if (delta < load.MemorySize || (!segment.FileSize && delta == load.MemorySize)) host = index;
+            if (delta < load.MemorySize || (!segment.FileSize && delta == load.MemorySize)) {
+                host = index;
+                break;
+            }
         }
         if (!host && !segment.Placed) {
             if (segment.FileSize) throw RelinkerException("SELF segment is outside PT_LOAD");
@@ -182,8 +192,9 @@ void PlaceSelfSegments(Bytes data, Image& image) {
     std::vector<std::size_t> loads;
     for (std::size_t i = 0; i < image.Segments.size(); ++i)
         if (image.Segments[i].Type == PT_LOAD) loads.push_back(i);
-    PlaceRecords(data, image, loads);
-    MapLoads(data, image, loads);
+    SelfLookupBudget budget;
+    PlaceRecords(data, image, loads, budget);
+    MapLoads(data, image, loads, budget);
     for (const auto& segment : image.Segments) {
         if (segment.ZeroFill || (segment.Type == PT_LOAD && !segment.FileSize)) continue;
         if (!Fits(segment.Source, segment.FileSize, data.size())) throw RelinkerException("SELF segment exceeds input");

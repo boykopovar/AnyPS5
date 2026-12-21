@@ -17,8 +17,9 @@ bool Empty(const Segment& segment) {
     return !segment.FileSize && (segment.Type == Elfpatcher::PT_LOAD || !segment.Source);
 }
 
-Region* CoveringRegion(std::vector<Region>& regions, const Segment& segment) {
+Region* CoveringRegion(std::vector<Region>& regions, const Segment& segment, SelfLookupBudget& budget) {
     for (auto& region : regions) {
+        budget.ConsumeLookup();
         const auto start = region.Owner->Source;
         if (segment.Source >= start && Fits(segment.Source - start, segment.FileSize, region.Owner->FileSize))
             return &region;
@@ -26,7 +27,7 @@ Region* CoveringRegion(std::vector<Region>& regions, const Segment& segment) {
     return nullptr;
 }
 
-std::vector<Region> FindRegions(const Image& image) {
+std::vector<Region> FindRegions(const Image& image, SelfLookupBudget& budget) {
     std::vector<Region> regions;
     for (const auto& segment : image.Segments) {
         if (segment.Type == Elfpatcher::PT_LOAD && segment.FileSize)
@@ -34,7 +35,7 @@ std::vector<Region> FindRegions(const Image& image) {
     }
     for (const auto& segment : image.Segments) {
         if (segment.Type == Elfpatcher::PT_LOAD || !segment.FileSize || segment.Contained) continue;
-        if (!CoveringRegion(regions, segment))
+        if (!CoveringRegion(regions, segment, budget))
             regions.push_back({&segment, segment.MappedAddress, segment.Alignment});
     }
     std::stable_sort(regions.begin(), regions.end(), [](const Region& a, const Region& b) {
@@ -43,7 +44,7 @@ std::vector<Region> FindRegions(const Image& image) {
     return regions;
 }
 
-std::vector<Region*> BindRegions(const Image& image, std::vector<Region>& regions) {
+std::vector<Region*> BindRegions(const Image& image, std::vector<Region>& regions, SelfLookupBudget& budget) {
     std::vector<Region*> bound(image.Segments.size());
     for (auto& region : regions) {
         if (region.Owner->Type == Elfpatcher::PT_LOAD) bound[region.Owner - image.Segments.data()] = &region;
@@ -53,7 +54,7 @@ std::vector<Region*> BindRegions(const Image& image, std::vector<Region>& region
         if (Empty(segment)) continue;
         auto& region = bound[i];
         if (segment.Host) region = bound[*segment.Host];
-        if (!region) region = CoveringRegion(regions, segment);
+        if (!region) region = CoveringRegion(regions, segment, budget);
         if (!region || segment.Alignment <= 1) continue;
         const auto address = segment.MappedAddress - (segment.Source - region->Owner->Source);
         const auto current = std::max<ByteCount>(region->Alignment, 1);
@@ -96,8 +97,9 @@ ByteCount PlaceRegions(const Image& image, std::vector<Region>& regions, ByteCou
 }
 
 std::vector<std::uint8_t> BuildSelfElf(Bytes data, const Image& image, std::size_t limit) {
-    auto regions = FindRegions(image);
-    const auto bound = BindRegions(image, regions);
+    SelfLookupBudget budget;
+    auto regions = FindRegions(image, budget);
+    const auto bound = BindRegions(image, regions, budget);
     std::vector<std::uint8_t> output(PlaceRegions(image, regions, std::min<ByteCount>(limit, OutputLimit(data))));
     for (const auto& region : regions) {
         const auto& segment = *region.Owner;

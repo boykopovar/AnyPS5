@@ -13,6 +13,15 @@ inline constexpr std::size_t HeaderArea = 0x400;
 inline constexpr std::size_t HeaderSize = 64;
 inline constexpr std::size_t EntrySize = 56;
 
+struct SelfLookupBudget {
+    std::size_t Remaining = 1u << 22;
+
+    void ConsumeLookup() {
+        if (!Remaining) throw RelinkerException("SELF segment lookup limit exceeded");
+        --Remaining;
+    }
+};
+
 struct Record {
     std::uint64_t Flags;
     FileByteOffset Source;

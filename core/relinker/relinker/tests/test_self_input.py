@@ -51,6 +51,10 @@ def main():
         executable = wrap(image)
         module = wrap(module_with_symbol(True), unwrap_self.SELF_MAGIC_KERNEL)
         plain_executable = check_reader(work, reader, executable)
+        decoy = bytearray(executable)
+        decoy[0x100:0x104] = b"\x7fELF"
+        (work / "decoy.self").write_bytes(decoy)
+        run(work, reader, "decoy.self", "reference.elf")
         plain_module = check_reader(work, reader, module)
         malformed = []
         for offset, value in ((0x48, len(executable) - 16), (0x1a0, 2**64 - 1),
