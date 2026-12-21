@@ -2,7 +2,7 @@
 
 ## change [statfs and futimesat]
 
-- [statfs and futimesat](../../../core/libs/prx/libkernel_sys/Export.Discovery.cpp) are not console-verified. `statfs` shares libkernel's host-volume statistics and incomplete guest mount identity fields with `_fstatfs`. On Linux, FIFO and socket paths report their containing filesystem. `futimesat` shares the existing timestamp implementation. Descriptor-relative paths use the same host directory paths and guest-root limitations as `openat`, including Windows rename-after-open limits. A null path is `EFAULT` as in FreeBSD 11.4 `kern_utimesat`.
+- [statfs and futimesat](../../../core/libs/prx/libkernel_sys/Export.Discovery.cpp) are not console-verified. `statfs` shares libkernel's host-volume statistics and incomplete guest mount identity fields with `_fstatfs`. On Linux, FIFO and socket paths report their containing filesystem. `futimesat` shares the existing timestamp implementation; a descriptor-relative path resolves against the descriptor's guest directory through `ResolvePathInDirectory_nid_no_patch`, so `..` stops at the guest root while `openat` and the other `*at` exports keep the host directory join and guest-root limitations above and Windows rename-after-open limits still apply. A null path is `EFAULT` as in FreeBSD 11.4 `kern_utimesat`.
 
 # libkernel
 

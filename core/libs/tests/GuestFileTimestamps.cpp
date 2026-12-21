@@ -1,5 +1,8 @@
 #include "prx/libkernel/include/Api.hpp"
+#include "prx/libkernel_sys/include/Api.hpp"
 #include "prx/libc/include/Api.hpp"
+#include "prx/libkernel/File/include/File.hpp"
+#include "prx/libkernel/File/include/FileFlags.hpp"
 #include "SceTypes.hpp"
 #include <chrono>
 #include <cstdint>
@@ -318,5 +321,30 @@ int main() {
 #ifdef _WIN32
     DeleteFileW(std::filesystem::path(linkPath).c_str());
 #endif
+    const auto escapePath = std::filesystem::path("..") / (root.filename().string() + "-escape.txt");
+    {
+        std::ofstream escape(escapePath);
+        escape << "escape fixture";
+    }
+    const auto escapeTime = std::filesystem::last_write_time(escapePath);
+    const auto inRootPath = std::filesystem::path(root.filename().string() + "-inroot.txt");
+    {
+        std::ofstream inroot(inRootPath);
+        inroot << "in-root fixture";
+    }
+    const int descriptor = sceKernelOpen(root.string().c_str(), SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_DIRECTORY, 0);
+    Require(descriptor >= 0, "open guest directory descriptor");
+    const KernelTimeval escapeTimes[2]{{1600000000, 0}, {1600000001, 0}};
+    const auto escapeName = "../../" + escapePath.filename().string();
+    const int escaped = futimesat_nid_postfix(descriptor, escapeName.c_str(), escapeTimes);
+    Require(std::filesystem::last_write_time(escapePath) == escapeTime, "dirfd-relative .. does not leave the guest root");
+    Require(escaped == -1 && *__error_nid_postfix() == 2, "dirfd-relative .. reports ENOENT for the clamped target");
+    const KernelTimeval inRootTimes[2]{{1700000000, 0}, {1700000001, 0}};
+    Require(futimesat_nid_postfix(descriptor, ("../../" + inRootPath.filename().string()).c_str(), inRootTimes) == 0, "dirfd-relative .. reaches the guest root");
+    FileStat inRootStatus{};
+    Require(stat_nid_postfix(inRootPath.string().c_str(), &inRootStatus) == 0 && Same(inRootStatus.st_mtim, inRootTimes[1]),
+        "dirfd-relative .. updates the in-root target");
+    Require(close_nid_postfix(descriptor) == 0, "close guest directory descriptor");
+    Require(std::filesystem::remove(escapePath), "remove escape fixture");
     std::filesystem::remove_all(root);
 }
