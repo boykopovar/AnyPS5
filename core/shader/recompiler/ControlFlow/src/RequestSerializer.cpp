@@ -997,6 +997,7 @@ std::string RequestSerializer::Serialize(const RecompileRequest& request) const 
     writer.WriteBool(request.target.meshInlineFunctions);
     writer.WriteBool(request.target.splitWaveGroups);
     writer.WriteBool(request.target.meshSpannedWaves);
+    writer.WriteBool(request.target.spannedShuffleThroughMemory);
     if (request.graphics.has_value() && request.graphics->emulateBarycentrics) writer.WriteBool(true);
     return base64Encode(buffer);
 }
@@ -1101,7 +1102,10 @@ DeserializedRequest RequestSerializer::Deserialize(std::string_view text) const 
         result.request.target.meshInlineFunctions = reader.ReadBool();
     }
     if (version >= 68u) result.request.target.splitWaveGroups = reader.ReadBool();
-    if (version >= 69u) result.request.target.meshSpannedWaves = reader.ReadBool();
+    if (version >= 69u) {
+        result.request.target.meshSpannedWaves = reader.ReadBool();
+        result.request.target.spannedShuffleThroughMemory = reader.ReadBool();
+    }
     if (version >= 63u && reader.Remaining() != 0u) {
         if (!reader.ReadBool()) throw std::runtime_error("RequestSerializer: a written emulated barycentrics flag is clear");
         if (!result.request.graphics.has_value()) throw std::runtime_error("RequestSerializer: emulated barycentrics without a graphics context");
