@@ -8342,7 +8342,21 @@ bool drawInputMirrorTests(const Device& device) {
     const auto allowed = 1 + static_cast<std::uint32_t>((std::chrono::steady_clock::now() - refusedAt) / Recorder::RefusedMirrorPause);
     const auto reads = countedBudgetReads.load();
     Require(reads <= allowed, "a refused draw input mirror was tried again on every reuse: " + std::to_string(reads) + " budget reads for " + std::to_string(reuses) + " reuses");
-    Require(mirrored(third, held) == smallHost && countedBudgetReads.load() == reads + 1, "a smaller draw input mirror was not tried while a larger one was refused");
+    bool smallRetryChecked = false;
+    for (std::uint32_t attempt = 0; attempt < 5 && !smallRetryChecked; ++attempt) {
+        auto refusalStart = refusedAt;
+        if (attempt != 0) {
+            std::this_thread::sleep_for(Recorder::RefusedMirrorPause + std::chrono::milliseconds(20));
+            refusalStart = std::chrono::steady_clock::now();
+            Require(mirrored(second, large) == largeHost, "a draw input was mirrored past the device-local headroom");
+        }
+        const auto before = countedBudgetReads.load();
+        const bool smallTried = mirrored(third, held) == smallHost && countedBudgetReads.load() == before + 1;
+        if (std::chrono::steady_clock::now() - refusalStart >= Recorder::RefusedMirrorPause) continue;
+        Require(smallTried, "a smaller draw input mirror was not tried while a larger one was refused");
+        smallRetryChecked = true;
+    }
+    if (!smallRetryChecked) std::cout << "skipped, the test thread was held past the refusal pause in each of 5 tries, so a smaller draw input was not checked while a larger one was refused\n";
     bool slowReadChecked = false;
     for (std::uint32_t attempt = 0; attempt < 5 && !slowReadChecked; ++attempt) {
         std::this_thread::sleep_for(Recorder::RefusedMirrorPause + std::chrono::milliseconds(20));
@@ -8369,7 +8383,7 @@ bool drawInputMirrorTests(const Device& device) {
     const auto sharedHost = snapshot(fourth);
     shared.KeepDrawSnapshot(fourth, held, generation, registry, sharedHost, Use::Vertex);
     Require(shared.ReusableDrawSnapshot(fourth, held, Use::Vertex, nullptr, 0, nullptr, 0, nullptr, true) == sharedHost && shared.DrawInputBytes().second == 0, "a draw input was mirrored on a device whose memory is all device-local");
-    return slowReadChecked;
+    return slowReadChecked && smallRetryChecked;
 }
 
 void drawInputReuseTests(const Device& device, Recorder& recorder) {
