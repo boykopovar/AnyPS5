@@ -594,7 +594,7 @@ When a dump has neither `sce_sys/playgo-chunk.dat` nor `sce_sys/playgo-scenario.
 
 An explicit list also works when a dump has only scenario, FICM or hash-table metadata. A valid `playgo-chunk.dat` or `playgo-chunkdefs.xml` takes precedence over the list. With only `sce_sys/playgo-scenario.json` and no explicit list, IDs 0 to 999 are listed. For IDs from 1000 up, `installed` reports the chunk as installed and `absent` returns `SCE_PLAYGO_ERROR_BAD_CHUNK_ID`. An unset or empty value stops with an error for those chunks.
 
-A list holds decimal chunk IDs from 0 to 65535 and is added to chunk 0. Other values stop with an error when used. If `app0/playgo-chunkdefs.xml` or a readable `sce_sys/playgo-chunk.dat` supplies the chunk list, the variable has no effect. These title-specific results come from emulator runs and have not been verified against a console.
+A list holds decimal chunk IDs from 0 to 65535 and is added to chunk 0. Other values stop with an error when used. If `playgo-chunkdefs.xml` at the root of `app0/` or `app0.zar` supplies the chunk list, the variable has no effect. A loose copy takes precedence over the archived copy. A readable `sce_sys/playgo-chunk.dat` also supplies the list. These title-specific results come from emulator runs and have not been verified against a console.
 
 ### Screenshots
 
