@@ -746,13 +746,17 @@ int APS5_VABI sceHttpDbgShowMemoryPoolStat(void) {
 }
 
 int APS5_VABI sceHttpDbgGetConnectionStat(std::int32_t connectionId, HttpConnectionStat* stat) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    if (!stat) NotImplemented_nid_no_patch("sceHttpDbgGetConnectionStat (null stat)");
+    if (connectionId != -1) NotImplemented_nid_no_patch("sceHttpDbgGetConnectionStat (connectionId other than -1)");
+    if (HttpInitialised()) NotImplemented_nid_no_patch("sceHttpDbgGetConnectionStat (initialized library)");
+    return ERROR_INVALID_ID;
 }
 
 int APS5_VABI sceHttpDbgGetRequestStat(std::int32_t requestId, HttpRequestStat* stat) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    if (!stat) NotImplemented_nid_no_patch("sceHttpDbgGetRequestStat (null stat)");
+    if (requestId != -1) NotImplemented_nid_no_patch("sceHttpDbgGetRequestStat (requestId other than -1)");
+    if (HttpInitialised()) NotImplemented_nid_no_patch("sceHttpDbgGetRequestStat (initialized library)");
+    return ERROR_INVALID_ID;
 }
 
 int APS5_VABI sceHttpAddRequestHeaderRaw(int id, const char* header, int mode) {
@@ -827,8 +831,13 @@ int APS5_VABI sceHttpSetPolicyOption(int id, int policy) {
 }
 
 int APS5_VABI sceHttpRequestGetAllHeaders(int requestId, HttpRequestHeader* headers, std::uint32_t* headerCount, char* contentLength, std::size_t* contentLengthSize) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    if (!headers) NotImplemented_nid_no_patch("sceHttpRequestGetAllHeaders (null headers)");
+    if (!headerCount) NotImplemented_nid_no_patch("sceHttpRequestGetAllHeaders (null headerCount)");
+    if (!contentLength) NotImplemented_nid_no_patch("sceHttpRequestGetAllHeaders (null contentLength)");
+    if (!contentLengthSize) NotImplemented_nid_no_patch("sceHttpRequestGetAllHeaders (null contentLengthSize)");
+    if (requestId != 0) NotImplemented_nid_no_patch("sceHttpRequestGetAllHeaders (requestId other than 0)");
+    if (HttpInitialised()) NotImplemented_nid_no_patch("sceHttpRequestGetAllHeaders (initialized library)");
+    return ERROR_INVALID_ID;
 }
 
 int APS5_VABI sceHttpSetDefaultAcceptEncodingGZIPEnabled(int http_ctx_id, int enable) {
