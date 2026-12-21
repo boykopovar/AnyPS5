@@ -7,7 +7,7 @@ import { register } from "node:module";
 register("./cdn-loader.mjs", import.meta.url, { data: { url: process.env.ANYPS5_TEST_ZIP_URL, path: process.env.ANYPS5_TEST_ZIP_PATH } });
 
 const site = name => pathToFileURL(path.join(process.argv[2], name)).href;
-const { Archive, memoryEstimate, MEMORY_LIMIT, CONVERSION_LIMIT, ICON_LIMIT, packageArchive } = await import(site("archive.mjs"));
+const { Archive, batchMemoryEstimate, memoryEstimate, MEMORY_LIMIT, CONVERSION_LIMIT, ICON_LIMIT, packageArchive } = await import(site("archive.mjs"));
 const { BlobReader, BlobWriter, Uint8ArrayReader, Uint8ArrayWriter, ZipReader, ZipWriter } = await import(process.env.ANYPS5_TEST_ZIP_URL);
 await import("./archive-reserved.test.mjs");
 const { default: createRelinker } = await import(site("native/relinker_wasm.mjs"));
@@ -68,7 +68,7 @@ for (const target of ["windows", "linux"]) {
       try {
         const summary = await archive.inspect(() => {});
         assert.equal(summary.modules, 1);
-        assert.equal(summary.selectedBytes, main.length + library.length);
+        assert.equal(summary.selectedBytes, Math.max(main.length + library.length, plainExecutable.length + plainModule.length));
         const input = await archive.conversionInput(target, false, () => {});
         const result = native.Convert(input, () => {});
         assert.equal(result.ok, true, result.error);
@@ -84,11 +84,31 @@ try {
   assert.equal((await both.inspect(() => {})).name, "eboot.elf");
 } finally { await both.close(); }
 
-const source = await zip([["title/", null, { directory: true }], ["title/program.dat", executable], ["title/sce_module/library.prx.esbak", module], ["title/sce_module/library.prx", new Uint8Array([79, 21, 61, 29])], ["title/sce_module/library.prx.esbak.guest.prx", new Uint8Array([77, 90, 0, 0])], ["title/sce_sys/param.json", new TextEncoder().encode("{}")], ["title/sce_module/assets/helper.elf", executable], ["title/shaders/example.frag", executable], ["title/content/resource.bin", resource]]);
+const unsupported = new Uint8Array(0x400);
+unsupported.set(wrappedModule.subarray(0, 4));
+const invalidMain = new Archive(await zip([["eboot.bin", unsupported]]));
+try { await assert.rejects(invalidMain.inspect(() => {}), /inner ELF/u); }
+finally { await invalidMain.close(); }
+
+const aligned = wrappedModule.slice();
+const view = new DataView(aligned.buffer);
+view.setUint16(0x180 + 56, 1, true);
+view.setUint32(0x1c0, 1, true);
+for (const [offset, value] of [[8, 0x400], [16, 0], [32, 16], [40, 16], [48, 64 << 20]]) {
+  view.setBigUint64(0x1c0 + offset, BigInt(value), true);
+}
+const padded = new Archive(await zip([["eboot.bin", aligned]]));
+try {
+  const summary = await padded.inspect(() => {});
+  assert.equal(summary.selectedBytes, (64 << 20) + 16);
+  assert(batchMemoryEstimate([summary], "linux", 0) > MEMORY_LIMIT);
+} finally { await padded.close(); }
+
+const source = await zip([["title/", null, { directory: true }], ["title/program.dat", executable], ["title/sce_module/library.prx.esbak", module], ["title/sce_module/library.prx", unsupported], ["title/sce_module/library.prx.esbak.guest.prx", new Uint8Array([77, 90, 0, 0])], ["title/sce_sys/param.json", new TextEncoder().encode("{}")], ["title/sce_module/assets/helper.elf", executable], ["title/shaders/example.frag", executable], ["title/content/resource.bin", resource]]);
 const folder = [
   { path: "title/program.dat", file: new Blob([executable]) },
   { path: "title/sce_module/library.prx.esbak", file: new Blob([module]) },
-  { path: "title/sce_module/library.prx", file: new Blob([new Uint8Array([79, 21, 61, 29])]) },
+  { path: "title/sce_module/library.prx", file: new Blob([unsupported]) },
   { path: "title/sce_module/library.prx.esbak.guest.prx", file: new Blob([new Uint8Array([77, 90, 0, 0])]) },
   { path: "title/sce_sys/param.json", file: new Blob(["{}"]) },
   { path: "title/sce_module/assets/helper.elf", file: new Blob([executable]) },
@@ -115,6 +135,7 @@ for (const target of ["windows", "linux"]) {
   const archive = new Archive(selected);
   const summary = await archive.inspect(() => {});
   assert.equal(summary.name, "program.dat");
+  assert(summary.warnings.some(warning => warning.key === "warnSelfModuleSkipped"));
   assert.equal(summary.root, "title/");
   assert.equal(summary.modules, 1);
   assert.equal(summary.selectedBytes, executable.length + module.length);
@@ -180,7 +201,7 @@ for (const target of ["windows", "linux"]) {
   }
   assert.deepEqual(await byName.get("app0/shaders/example.frag").getData(new Uint8ArrayWriter(), { checkSignature: true }), executable);
   assert.deepEqual(await byName.get("app0/sce_module/library.prx.esbak.guest.prx").getData(new Uint8ArrayWriter(), { checkSignature: true }), converted.modules[0].bytes);
-  assert.deepEqual(await byName.get("app0/sce_module/library.prx").getData(new Uint8ArrayWriter(), { checkSignature: true }), new Uint8Array([79, 21, 61, 29]));
+  assert.deepEqual(await byName.get("app0/sce_module/library.prx").getData(new Uint8ArrayWriter(), { checkSignature: true }), unsupported);
   assert.deepEqual(await byName.get("app0/program.dat").getData(new Uint8ArrayWriter(), { checkSignature: true }), executable);
   assert.deepEqual(await byName.get("app0/sce_module/assets/helper.elf").getData(new Uint8ArrayWriter(), { checkSignature: true }), executable);
   assert.deepEqual(await byName.get("app0/content/resource.bin").getData(new Uint8ArrayWriter(), { checkSignature: true }), resource);

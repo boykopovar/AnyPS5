@@ -10,6 +10,16 @@ const MAX_ENTRIES = 100000;
 const moduleDirs = ["sce_module", "sce_modules", "prx"];
 const unityDirs = ["Media/Modules", "Media/Plugins"];
 
+let relinker;
+
+export async function loadRelinker() {
+  if (!relinker) {
+    const { default: createRelinker } = await import("./native/relinker_wasm.mjs");
+    relinker = await createRelinker();
+  }
+  return relinker;
+}
+
 function isModulePath(name) {
   const parent = name.substring(0, name.lastIndexOf("/"));
   return moduleDirs.includes(parent) || unityDirs.includes(parent);
@@ -254,12 +264,13 @@ export class Archive {
       if (!module && item.name.includes("/")) continue;
       if (module && item.name.endsWith(".guest.prx")) continue;
       const header = await headerBytes(item.entry);
+      item.self = isSelfInput(header, item.entry);
       if (module) {
-        if (isElf(header) || isSelfInput(header, item.entry)) this.modules.push(item);
+        if (isElf(header) || item.self) this.modules.push(item);
         else if (isSelf(header)) selfModules.push(item.name);
       } else if (isElf(header)) {
         executables.push(item);
-      } else if (isSelfInput(header, item.entry)) {
+      } else if (item.self) {
         wrapped.push(item);
       } else if (isSelf(header)) {
         selfContainers.push(item.name);
@@ -275,7 +286,31 @@ export class Archive {
     this.executable = executables[0];
     if (this.executable.name.includes("/")) throw new Error(translate(locale, "executableNested"));
     this.icon = this.files.find(item => item.name === "sce_sys/icon0.png" && !item.entry.directory);
-    this.selectedBytes = [this.executable, ...this.modules].reduce((sum, item) => sum + item.entry.uncompressedSize, 0);
+    let raw = 0;
+    let expanded = 0;
+    let skipped = 0;
+    const selected = [];
+    for (const item of [this.executable, ...this.modules]) {
+      const size = item.entry.uncompressedSize;
+      raw += size;
+      if (raw > CONVERSION_LIMIT) throw new Error(translate(locale, "conversionTooLargeStatic"));
+      if (item.self) {
+        const native = await loadRelinker();
+        const measured = native.InspectSelf(await boundedBytes(item.entry, size, locale));
+        if (typeof measured === "string") {
+          if (item === this.executable) throw new Error(measured);
+          selfModules.push(item.name);
+          skipped += size;
+          continue;
+        }
+        expanded += measured;
+      } else {
+        expanded += size;
+      }
+      if (item !== this.executable) selected.push(item);
+    }
+    this.modules = selected;
+    this.selectedBytes = Math.max(raw - skipped, expanded);
     this.windowsSelectedBytes = this.selectedBytes + (this.icon?.entry.uncompressedSize ?? 0);
     if (this.selectedBytes > CONVERSION_LIMIT) throw new Error(translate(locale, "conversionTooLargeStatic"));
     const warnings = [];

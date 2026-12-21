@@ -44,6 +44,16 @@ emscripten::val CopyBytes(const std::vector<std::uint8_t>& bytes) {
     return emscripten::val::global("Uint8Array").new_(emscripten::val(emscripten::typed_memory_view(bytes.size(), bytes.data())));
 }
 
+emscripten::val InspectSelf(const emscripten::val& bytes) {
+    std::size_t remaining = 512 * 1024 * 1024;
+    const auto data = ReadBytes(bytes, remaining);
+    try {
+        return emscripten::val(Relinker::SelfReader::Measure(data));
+    } catch (const Domain::RelinkerException& error) {
+        return emscripten::val(std::string(error.what()));
+    }
+}
+
 emscripten::val Convert(const emscripten::val& request, const emscripten::val& callback) {
     auto result = emscripten::val::object();
     try {
@@ -123,5 +133,6 @@ emscripten::val Convert(const emscripten::val& request, const emscripten::val& c
 }
 
 EMSCRIPTEN_BINDINGS(relinker) {
+    emscripten::function("InspectSelf", &InspectSelf);
     emscripten::function("Convert", &Convert);
 }

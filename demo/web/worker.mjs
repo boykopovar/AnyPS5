@@ -1,5 +1,5 @@
 import { batchMemoryEstimate, batchOutputDirectory, MEMORY_LIMIT, PATCH_LIMIT } from "./batch.mjs";
-import { Archive, CONVERSION_LIMIT, createPackageWriter, packageArchive } from "./archive.mjs";
+import { Archive, CONVERSION_LIMIT, createPackageWriter, loadRelinker, packageArchive } from "./archive.mjs";
 import { translate } from "./i18n.mjs";
 
 let archive;
@@ -168,8 +168,7 @@ self.onmessage = async ({ data }) => {
       const libraries = await downloadLibraries(data.target, locale);
       if (data.mode === "memory" && batchMemoryEstimate(summaries, data.target, libraries.expandedBytes, locale) > MEMORY_LIMIT) throw new Error(translate(locale, "memoryBudgetExceeded"));
       report({ phase: translate(locale, "phaseLoadingConverter"), phaseKey: "phaseLoadingConverter" });
-      const { default: createRelinker } = await import("./native/relinker_wasm.mjs");
-      const native = await createRelinker();
+      const native = await loadRelinker();
       const chunks = [];
       let size = 0;
       let outputName = "anyps5-apps";
