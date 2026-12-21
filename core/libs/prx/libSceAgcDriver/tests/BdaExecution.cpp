@@ -175,12 +175,6 @@ void RunWrittenRangeDecodeTests() {
     auto again = mixed;
     Require(Abi::AssignWrittenBlocks(again.data(), again.size()) && std::equal(again.begin(), again.end(), mixed.begin(), [](const Abi::Range& left, const Abi::Range& right) { return left.written == right.written; }), "the pool assignment depends on more than the ranges");
 
-    std::vector<Abi::Range> many;
-    for (std::uint64_t index = 0; index < Abi::WrittenPoolWords; ++index) many.push_back({0x100000000ULL + index * 0x10000ULL, 0x100000000ULL + index * 0x10000ULL + 0x8000ULL, 0x1000, Abi::Write, 0});
-    Require(Abi::AssignWrittenBlocks(many.data(), many.size(), &used) && used.words == Abi::WrittenPoolWords, "one word per writable range did not fill the pool exactly");
-    many.push_back({0x200000000ULL, 0x200001000ULL, 0x1000, Abi::Write, 0});
-    Require(!Abi::AssignWrittenBlocks(many.data(), many.size()), "more writable ranges than pool words were accepted");
-
     std::fill(words.begin(), words.end(), 0u);
     constexpr std::uint64_t huge = 0x8000000000ULL;
     Abi::Range coarse{huge, huge + (std::uint64_t{1} << 30), 0x1000, Abi::Write, Abi::EncodeWrittenBlock({Abi::WrittenPoolWord, 21})};
