@@ -278,7 +278,7 @@ int main(int argc, char** argv) {
             Require(sem_trywait_nid_postfix(&cancelSem) == 0, "trywait after canceled waiter must consume token");
             Require(sem_destroy_nid_postfix(&cancelSem) == 0, "destroy after canceled waiter must succeed");
         }
-        for (int round = 0; round < 512; ++round) {
+        for (int round = 0; round < 2000; ++round) {
             std::uintptr_t raceSem = 0;
             Require(sem_init_nid_postfix(&raceSem, 0, 0) == 0, "cancel-destroy race semaphore must initialize");
             CancelWaitArg first{&raceSem, (round & 1) != 0};
@@ -290,8 +290,17 @@ int main(int argc, char** argv) {
             while (!first.started.load(std::memory_order_acquire) || !second.started.load(std::memory_order_acquire)) {
                 std::this_thread::yield();
             }
-            std::this_thread::sleep_for(std::chrono::microseconds(250));
-            std::thread poster([&] { Require(sem_post_nid_postfix(&raceSem) == 0, "post to race semaphore"); });
+            std::atomic<int> go{0};
+            std::thread poster([&] {
+                go.store(1, std::memory_order_release);
+                while (go.load(std::memory_order_acquire) != 2) {}
+                Require(sem_post_nid_postfix(&raceSem) == 0, "post to race semaphore");
+            });
+            while (go.load(std::memory_order_acquire) != 1) std::this_thread::yield();
+            std::this_thread::sleep_for(std::chrono::microseconds(100));
+            go.store(2, std::memory_order_release);
+            const auto until = std::chrono::steady_clock::now() + std::chrono::nanoseconds((round % 200) * 250);
+            while (std::chrono::steady_clock::now() < until) {}
             Require(scePthreadCancel(t1) == 0, "cancel first race waiter");
             poster.join();
             void* j1 = nullptr;
@@ -299,6 +308,11 @@ int main(int argc, char** argv) {
             if (j1 == &first) {
                 Require(sem_post_nid_postfix(&raceSem) == 0, "post for surviving waiter after first acquired");
             }
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(300);
+            while (!second.acquired.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < deadline) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            Require(second.acquired.load(std::memory_order_acquire), "surviving race waiter lost wakeup after canceled waiter");
             void* j2 = nullptr;
             Require(scePthreadJoin(t2, &j2) == 0 && j2 == &second, "join surviving race waiter");
             Require(sem_destroy_nid_postfix(&raceSem) == 0, "destroy after both waiters finish");
