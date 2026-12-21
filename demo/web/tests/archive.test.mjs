@@ -88,6 +88,24 @@ try {
 
 const unsupported = new Uint8Array(0x400);
 unsupported.set(wrappedModule.subarray(0, 4));
+const emptyBlock = new Blob([new Uint8Array(1024 * 1024)]);
+const oversizedSelf = new Blob([unsupported, ...Array(512).fill(emptyBlock)]);
+const optionalArchive = new Archive([
+  { path: "app/eboot.elf", file: new Blob([executable]) },
+  { path: "app/prx/extra.prx", file: oversizedSelf }
+]);
+try {
+  assert.equal((await optionalArchive.inspect(() => {})).pendingModules, true);
+  const reports = [];
+  const input = await optionalArchive.conversionInput("linux", false, event => reports.push(event));
+  assert.deepEqual(input.unavailableModules, ["extra.prx"]);
+  assert.equal(input.selectedBytes, executable.length);
+  assert.equal(input.modules.length, 0);
+  assert(reports.some(event => event.message?.includes("extra.prx")));
+  const result = native.Convert(input, () => {});
+  assert.equal(result.ok, true, result.error);
+} finally { await optionalArchive.close(); }
+
 const invalidMain = new Archive(await zip([["eboot.bin", unsupported]]));
 try {
   assert.equal((await invalidMain.inspect(() => {})).pendingSelf, true);

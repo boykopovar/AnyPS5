@@ -44,15 +44,36 @@ emscripten::val CopyBytes(const std::vector<std::uint8_t>& bytes) {
     return emscripten::val::global("Uint8Array").new_(emscripten::val(emscripten::typed_memory_view(bytes.size(), bytes.data())));
 }
 
-emscripten::val InspectSelf(const emscripten::val& bytes) {
-    std::size_t remaining = 512 * 1024 * 1024;
-    const auto data = ReadBytes(bytes, remaining);
-    try {
-        return emscripten::val(Relinker::SelfReader::Measure(data));
-    } catch (const Domain::RelinkerException& error) {
-        return emscripten::val(std::string(error.what()));
+class SelfInputBuffer {
+public:
+    explicit SelfInputBuffer(std::size_t length) {
+        if (length && length <= 512u * 1024 * 1024) {
+            try {
+                data.resize(length);
+            } catch (const std::bad_alloc&) {
+                data.clear();
+            }
+        }
     }
-}
+
+    emscripten::val View() {
+        if (data.empty()) return emscripten::val::null();
+        return emscripten::val(emscripten::typed_memory_view(data.size(), data.data()));
+    }
+
+    emscripten::val Measure() const {
+        try {
+            return emscripten::val(Relinker::SelfReader::Measure(data));
+        } catch (const Domain::RelinkerException& error) {
+            return emscripten::val(std::string(error.what()));
+        } catch (const std::bad_alloc&) {
+            return emscripten::val::null();
+        }
+    }
+
+private:
+    std::vector<std::uint8_t> data;
+};
 
 emscripten::val Convert(const emscripten::val& request, const emscripten::val& callback) {
     auto result = emscripten::val::object();
@@ -89,6 +110,9 @@ emscripten::val Convert(const emscripten::val& request, const emscripten::val& c
                  std::ranges::find(input.RuntimeDirectories, parent) == input.RuntimeDirectories.end())) throw std::invalid_argument("Invalid module path");
             input.Modules.push_back({Io::NativePath("/input") / path, readImage(module["bytes"])});
         }
+        const auto unavailable = request["unavailableModules"];
+        if (!unavailable.isUndefined())
+            input.UnavailableModules = emscripten::vecFromJSArray<std::string>(unavailable);
         remaining = std::min(remaining, expanded);
         if (!request["icon"].isNull()) input.Icon = ReadBytes(request["icon"], remaining);
         Relinker::ConversionOptions options;
@@ -133,6 +157,9 @@ emscripten::val Convert(const emscripten::val& request, const emscripten::val& c
 }
 
 EMSCRIPTEN_BINDINGS(relinker) {
-    emscripten::function("InspectSelf", &InspectSelf);
+    emscripten::class_<SelfInputBuffer>("SelfInputBuffer")
+        .constructor<std::size_t>()
+        .function("View", &SelfInputBuffer::View)
+        .function("Measure", &SelfInputBuffer::Measure);
     emscripten::function("Convert", &Convert);
 }

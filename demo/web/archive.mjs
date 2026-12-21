@@ -116,15 +116,15 @@ function isSelfInput(header, entry) {
   return isSelf(header) && entry.uncompressedSize >= 0x400;
 }
 
-async function boundedBytes(entry, limit, locale) {
+async function boundedBytes(entry, limit, locale, buffer = null) {
   if (entry.uncompressedSize > limit) throw new Error(translate(locale, "memoryLimitExceeded", { name: entry.filename }));
   let size = 0;
-  const bytes = new Uint8Array(entry.uncompressedSize);
+  const bytes = buffer ? null : new Uint8Array(entry.uncompressedSize);
   await entry.getData(new WritableStream({
     write(chunk) {
       size += chunk.byteLength;
       if (size > limit || size > entry.uncompressedSize) throw new Error(translate(locale, "unexpectedSize", { name: entry.filename }));
-      bytes.set(chunk, size - chunk.byteLength);
+      (buffer ? buffer.View() : bytes).set(chunk, size - chunk.byteLength);
     }
   }), { checkSignature: true });
   if (size !== entry.uncompressedSize) throw new Error(translate(locale, "incorrectSize", { name: entry.filename }));
@@ -293,7 +293,8 @@ export class Archive {
     if (!this.modules.length && !moduleDirs.some(present)) warnings.push({ key: "warnModulesMissing" });
     if (selfModules.length > 0) warnings.push({ key: "warnSelfModuleSkipped", values: { names: selfModules.join(", ") } });
     this.totalBytes = total;
-    return { pendingSelf: this.executable.self || confirmed.length !== this.modules.length, name: this.executable.name, files: files.length, modules: confirmed.length, totalBytes: total, selectedBytes: this.selectedBytes, windowsSelectedBytes: this.windowsSelectedBytes, windowsIconTooLarge: (this.icon?.entry.uncompressedSize ?? 0) > ICON_LIMIT, root: prefix, warnings };
+    const pendingModules = confirmed.length !== this.modules.length;
+    return { pendingSelf: this.executable.self || pendingModules, pendingModules, name: this.executable.name, files: files.length, modules: confirmed.length, totalBytes: total, selectedBytes: this.selectedBytes, windowsSelectedBytes: this.windowsSelectedBytes, windowsIconTooLarge: (this.icon?.entry.uncompressedSize ?? 0) > ICON_LIMIT, root: prefix, warnings };
   }
 
   selectedBytesForTarget(target) {
@@ -308,24 +309,39 @@ export class Archive {
     if (selectedBytes > CONVERSION_LIMIT) throw new Error(translate(locale, "selectedTooLarge", { target }));
     let raw = 0;
     let expanded = 0;
+    const unavailableModules = [];
     const read = async item => {
       report({ phase: translate(locale, "phaseReadingInput"), phaseKey: "phaseReadingInput", input: item.name });
-      const optional = item.self && item !== this.executable;
-      const bytes = await boundedBytes(item.entry, optional ? CONVERSION_LIMIT : CONVERSION_LIMIT - raw, locale);
-      let size = bytes.length;
-      if (item.self) {
-        const native = await loadRelinker();
-        size = native.InspectSelf(bytes);
-        if (typeof size === "string") {
-          if (!optional) throw new Error(size);
-          report({ message: translate(locale, "warnSelfModuleSkipped", { names: item.name }) });
+      const remaining = CONVERSION_LIMIT - raw;
+      if (!item.self) {
+        const bytes = await boundedBytes(item.entry, remaining, locale);
+        raw += bytes.length;
+        expanded += bytes.length;
+        if (expanded > CONVERSION_LIMIT) throw new Error(translate(locale, "selectedTooLarge", { target }));
+        return bytes;
+      }
+      const optional = item !== this.executable;
+      const length = item.entry.uncompressedSize;
+      const native = await loadRelinker();
+      const buffer = length <= remaining ? new native.SelfInputBuffer(length) : null;
+      try {
+        const view = buffer?.View();
+        if (view) await boundedBytes(item.entry, remaining, locale, buffer);
+        const size = view ? buffer.Measure() : null;
+        if (typeof size !== "number") {
+          const reason = size ?? translate(locale, "memoryLimitExceeded", { name: item.name });
+          if (!optional) throw new Error(reason);
+          if (size === null) unavailableModules.push(item.name.split("/").at(-1));
+          report({ message: size === null ? reason : translate(locale, "warnSelfModuleSkipped", { names: item.name }) });
           return null;
         }
+        raw += length;
+        expanded += size;
+        if (expanded > CONVERSION_LIMIT) throw new Error(translate(locale, "selectedTooLarge", { target }));
+        return buffer.View().slice();
+      } finally {
+        buffer?.delete();
       }
-      raw += bytes.length;
-      expanded += size;
-      if (Math.max(raw, expanded) > CONVERSION_LIMIT) throw new Error(translate(locale, "selectedTooLarge", { target }));
-      return bytes;
     };
     const name = this.executable.name;
     const stem = name.includes(".") ? name.slice(0, name.lastIndexOf(".")) : name;
@@ -337,6 +353,7 @@ export class Archive {
     }
     if (this.icon && target === "windows") input.icon = await read(this.icon);
     input.selectedBytes = Math.max(raw, expanded);
+    input.unavailableModules = unavailableModules;
     return input;
   }
 
