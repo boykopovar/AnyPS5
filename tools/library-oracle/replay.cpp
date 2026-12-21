@@ -372,6 +372,8 @@ int main(int argc, char** argv) {
             if (!difference.str().empty()) {
                 ++mismatched;
                 std::printf("DIFF\t%s\t%s(%s)%s\n", id.c_str(), function.c_str(), spec.c_str(), difference.str().c_str());
+            } else {
+                std::printf("MATCH\t%s\n", id.c_str());
             }
             ran[id] = std::move(arguments);
         }

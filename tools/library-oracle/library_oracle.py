@@ -60,8 +60,8 @@ def load_known(path):
     return known
 
 
-def write_known(path, known, findings, ran_cases):
-    rows = {key: value for key, value in known.items() if value[0] == "skip" or key not in ran_cases}
+def write_known(path, known, findings, matches):
+    rows = {key: value for key, value in known.items() if value[0] == "skip" or key not in matches}
     for case, (kind, _) in findings.items():
         rows[case] = (kind, known.get(case, (kind, ""))[1])
     lines = [f"{case}\t{kind}\t{reason}".rstrip("\t") for case, (kind, reason) in sorted(rows.items())]
@@ -92,7 +92,7 @@ def environment(modules):
     return copy
 
 
-def replay(binary, modules, golden, skip, timeout, run=subprocess.run):
+def replay(binary, modules, golden, skip, timeout, run=subprocess.run, *, case_count=None):
     skipped = set(skip)
     failures = {}
     while True:
@@ -104,16 +104,33 @@ def replay(binary, modules, golden, skip, timeout, run=subprocess.run):
         except subprocess.TimeoutExpired as expired:
             code, output, errors, hung = None, text(expired.stdout), text(expired.stderr), True
         findings = dict(failures)
+        matches = set()
+        differences = 0
         summary = None
-        for line in output.splitlines():
+        for line in output.splitlines() if code == 0 else ():
             fields = line.split("\t")
-            if fields[0] in ("DIFF", "MISSING", "BADSPEC") and len(fields) > 2:
+            if fields[0] in ("MATCH", "DIFF", "MISSING", "BADSPEC"):
+                if len(fields) < 2 or fields[1] in matches or fields[1] in findings or fields[1] in skipped:
+                    raise SystemExit(f"{golden}: invalid or repeated result: {line}")
+                if fields[0] == "MATCH" and len(fields) == 2:
+                    matches.add(fields[1])
+                    continue
+                if fields[0] == "MATCH" or len(fields) < 3:
+                    raise SystemExit(f"{golden}: malformed result: {line}")
+                differences += fields[0] == "DIFF"
                 detail = "\t".join(fields[2:])
                 findings[fields[1]] = ("throw" if fields[0] == "DIFF" and " threw '" in detail else fields[0].lower(), detail)
             elif fields[0] == "SUMMARY":
-                summary = " ".join(fields[1:])
-        if not hung and code == 0 and summary is not None:
-            return findings, summary
+                if summary is not None:
+                    raise SystemExit(f"{golden}: repeated summary")
+                summary = fields[1:]
+        if code == 0:
+            compared = len(matches) + differences
+            if not summary or len(summary) != 3 or summary[:2] != [f"compared {compared}", f"mismatched {differences}"]:
+                raise SystemExit(f"{golden}: inconsistent comparison results; rebuild library_oracle_replay")
+            if case_count is not None and (compared > case_count or summary[2] != f"skipped {case_count - compared}"):
+                raise SystemExit(f"{golden}: inconsistent skipped count")
+            return findings, matches, " ".join(summary)
         started = [line.split("\t", 1)[1] for line in errors.splitlines() if line.startswith("RUN\t")]
         if not started or started[-1] in skipped:
             tail = errors.strip().splitlines()[-1:] or ["no output"]
@@ -128,13 +145,13 @@ def replay(binary, modules, golden, skip, timeout, run=subprocess.run):
         skipped.add(started[-1])
 
 
-def classify(known, findings, ran_cases):
+def classify(known, findings, matches):
     new, expected, stale = [], [], []
     for case, (kind, detail) in sorted(findings.items()):
         entry = known.get(case)
         (expected if entry and FAULTS.get(entry[0], entry[0]) == FAULTS.get(kind, kind) else new).append((case, kind, detail, entry[1] if entry else ""))
     for case, (kind, reason) in sorted(known.items()):
-        if kind != "skip" and case not in findings and case in ran_cases:
+        if kind != "skip" and case not in findings and case in matches:
             stale.append((case, kind, reason))
     return new, expected, stale
 
@@ -143,7 +160,10 @@ def case_ids(golden):
     ids = set()
     for line in Path(golden).read_text(encoding="utf-8", errors="replace").splitlines():
         if line and not line.startswith("#"):
-            ids.add(line.split("\t", 1)[0])
+            fields = line.split("\t")
+            if len(fields) < 8 or not fields[0] or fields[0] in ids:
+                raise SystemExit(f"{golden}: malformed or repeated case: {fields[0]}")
+            ids.add(fields[0])
     return ids
 
 
@@ -215,21 +235,28 @@ def main(argv=None):
     known = load_known(args.known)
     skip = {case for case, (kind, _) in known.items() if kind == "skip"}
     cache = cache_directory(os.environ)
-    findings, ran_cases, failed = {}, set(), False
-    for family in families:
+    findings, matches, failed = {}, set(), False
+    seen = set()
+    for family in dict.fromkeys(families):
         golden = fetch(family, cache)
-        found, summary = replay(binary, modules, golden, skip, args.timeout)
+        ids = case_ids(golden)
+        if ids & seen:
+            raise SystemExit(f"{golden}: repeated case across families")
+        seen.update(ids)
+        found, matched, summary = replay(binary, modules, golden, skip, args.timeout, case_count=len(ids))
+        if not (matched | found.keys()) <= ids:
+            raise SystemExit(f"{golden}: unknown replay case")
         print(f"{family}: {summary}")
         findings.update(found)
-        ran_cases |= case_ids(golden) - skip
+        matches.update(matched)
     note = missing_warning(binary, modules, findings)
     if note:
         print(note)
     if args.write_known:
-        write_known(args.known, known, findings, ran_cases)
+        write_known(args.known, known, findings, matches)
         print(f"wrote {len(findings)} findings to {args.known}")
         return 0
-    new, expected, stale = classify(known, findings, ran_cases)
+    new, expected, stale = classify(known, findings, matches)
     for case, kind, detail, reason in new:
         failed = True
         print(f"NEW {kind}\t{case}\t{detail}" + (f"\t(known as something else: {reason})" if reason else ""))

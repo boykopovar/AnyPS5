@@ -30,10 +30,43 @@ class Script:
 
 
 class ReplayTests(unittest.TestCase):
+    def test_only_confirmed_matches_retire_known_findings(self):
+        run = Script(Done(0, "MATCH\ta\nDIFF\tb\tf() ret\nSUMMARY\tcompared 2\tmismatched 1\tskipped 3\n", "RUN\ta\nRUN\tb\n"))
+        findings, matches, _ = library_oracle.replay("replay", "modules", "x", set(), 5, run)
+        known = {case: ("diff", "prior") for case in "acde"}
+        new, _, stale = library_oracle.classify(known, findings, matches)
+        self.assertEqual(stale, [("a", "diff", "prior")])
+        self.assertEqual([case for case, *_ in new], ["b"])
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "scratch.tsv"
+            library_oracle.write_known(path, known, findings, matches)
+            self.assertEqual(set(library_oracle.load_known(path)), set("bcde"))
+
+    def test_a_failed_attempt_cannot_confirm_a_match(self):
+        run = Script(Done(3, "MATCH\ta\n", "RUN\ta\nRUN\tb\n"),
+                     Done(0, "SUMMARY\tcompared 0\tmismatched 0\tskipped 2\n", ""))
+        findings, matches, _ = library_oracle.replay("replay", "modules", "x", set(), 5, run)
+        self.assertFalse(matches)
+        self.assertEqual(set(findings), {"b"})
+
+    def test_incomplete_or_conflicting_comparisons_stop(self):
+        for records in ("", "MATCH\ta\nMATCH\ta\n", "MATCH\ta\nDIFF\ta\tf() ret\n"):
+            run = Script(Done(0, records + "SUMMARY\tcompared 1\tmismatched 0\tskipped 0\n", "RUN\ta\n"))
+            with self.subTest(records=records), self.assertRaises(SystemExit):
+                library_oracle.replay("replay", "modules", "x", set(), 5, run)
+
+    def test_short_and_repeated_rows_stop_before_replay(self):
+        with tempfile.TemporaryDirectory() as directory:
+            golden = Path(directory) / "x"
+            for rows in ("a\tshort\n", "a\tlib\tf\t-\tret\tok\t1\t-\n" * 2):
+                golden.write_text(rows, encoding="utf-8")
+                with self.assertRaises(SystemExit):
+                    library_oracle.case_ids(golden)
+
     def test_a_crash_is_recorded_and_the_case_skipped_on_the_next_run(self):
         run = Script(Done(3, "DIFF\ta\tf(i:1) ret console=0x1 anyps5=0x0\n", "RUN\ta\nRUN\tb\n"),
                      Done(0, "DIFF\ta\tf(i:1) ret console=0x1 anyps5=0x0\nSUMMARY\tcompared 1\tmismatched 1\tskipped 1\n", "RUN\ta\n"))
-        findings, summary = library_oracle.replay("replay", "modules", "x.golden.tsv", {"s"}, 5, run)
+        findings, _, summary = library_oracle.replay("replay", "modules", "x.golden.tsv", {"s"}, 5, run)
         self.assertEqual(findings, {"a": ("diff", "f(i:1) ret console=0x1 anyps5=0x0"), "b": ("crash", "exit code 3")})
         self.assertEqual(summary, "compared 1 mismatched 1 skipped 1")
         self.assertEqual(run.commands[0][2:4], ["--skip", "s"])
@@ -42,7 +75,7 @@ class ReplayTests(unittest.TestCase):
     def test_a_hang_is_recorded_from_the_last_started_case(self):
         run = Script(subprocess.TimeoutExpired("replay", 5, output=b"", stderr=b"RUN\tc\n"),
                      Done(0, "MISSING\td\tsceMissing\nSUMMARY\tcompared 0\tmismatched 0\tskipped 2\n", ""))
-        findings, _ = library_oracle.replay("replay", "modules", "x.golden.tsv", set(), 5, run)
+        findings, _, _ = library_oracle.replay("replay", "modules", "x.golden.tsv", set(), 5, run)
         self.assertEqual(findings, {"c": ("hang", "timed out after 5 s"), "d": ("missing", "sceMissing")})
 
     def test_the_timeout_must_be_a_positive_finite_number(self):
@@ -60,12 +93,12 @@ class ReplayTests(unittest.TestCase):
     def test_an_escaping_exception_is_recorded_with_its_message(self):
         run = Script(Done(3, "", "RUN\te\nterminate called after throwing an instance of 'std::runtime_error'\n  what():  bad packet\n"),
                      Done(0, "SUMMARY\tcompared 0\tmismatched 0\tskipped 1\n", ""))
-        findings, _ = library_oracle.replay("replay", "modules", "x.golden.tsv", set(), 5, run)
+        findings, _, _ = library_oracle.replay("replay", "modules", "x.golden.tsv", set(), 5, run)
         self.assertEqual(findings, {"e": ("throw", "bad packet")})
 
     def test_a_caught_exception_is_recorded_as_a_throw(self):
         run = Script(Done(0, "DIFF\tg\tsceAgcCbBranch(dcb:1024) threw 'reserved bits are set'\nSUMMARY\tcompared 1\tmismatched 1\tskipped 0\n", "RUN\tg\n"))
-        findings, _ = library_oracle.replay("replay", "modules", "x.golden.tsv", set(), 5, run)
+        findings, _, _ = library_oracle.replay("replay", "modules", "x.golden.tsv", set(), 5, run)
         self.assertEqual(findings, {"g": ("throw", "sceAgcCbBranch(dcb:1024) threw 'reserved bits are set'")})
 
     def test_a_failure_before_any_case_stops(self):
@@ -113,10 +146,10 @@ class KnownTests(unittest.TestCase):
             path.write_text("libc-pass\tdiff\tnow matches\nlibc-change\tdiff\tkeep reason\nkernel-case\tcrash\tunrun reason\nskipped-case\tskip\tenvironment\n",
                             encoding="utf-8")
             golden = Path(directory) / "libc.golden.tsv"
-            golden.write_text("libc-pass\tcase\nlibc-change\tcase\nlibc-new\tcase\nskipped-case\tcase\n", encoding="utf-8")
+            golden.write_text("".join(f"{case}\tlib\tf\t-\tret\tok\t1\t-\n" for case in ("libc-pass", "libc-change", "libc-new", "skipped-case")), encoding="utf-8")
             findings = {"libc-change": ("throw", "new detail"), "libc-new": ("diff", "new finding")}
             with mock.patch.object(library_oracle, "fetch", return_value=golden) as fetch, \
-                 mock.patch.object(library_oracle, "replay", return_value=(findings, "compared 3")) as replay, \
+                 mock.patch.object(library_oracle, "replay", return_value=(findings, {"libc-pass"}, "compared 3")) as replay, \
                  mock.patch("sys.stdout", new_callable=io.StringIO):
                 result = library_oracle.main(["libc", "--known", str(path), "--replay", "unused", "--write-known"])
             self.assertEqual(result, 0)
@@ -248,7 +281,7 @@ class OutputTests(unittest.TestCase):
             replay.write_bytes(b"")
             stdout = io.TextIOWrapper(io.BytesIO(), encoding="cp1252")
             with patch.object(library_oracle, "fetch", return_value=Path(directory) / "rtc.golden.tsv"), \
-                    patch.object(library_oracle, "replay", return_value=({"rtc_case": ("diff", "ret 0x1")}, "compared 1")), \
+                    patch.object(library_oracle, "replay", return_value=({"rtc_case": ("diff", "ret 0x1")}, set(), "compared 1")), \
                     patch.object(library_oracle, "case_ids", return_value={"rtc_case"}), redirect_stdout(stdout):
                 result = library_oracle.main(["rtc", "--replay", str(replay), "--known", str(known), "--write-known"])
                 stdout.flush()
