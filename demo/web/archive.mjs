@@ -119,18 +119,15 @@ function isSelfInput(header, entry) {
 async function boundedBytes(entry, limit, locale) {
   if (entry.uncompressedSize > limit) throw new Error(translate(locale, "memoryLimitExceeded", { name: entry.filename }));
   let size = 0;
-  const chunks = [];
+  const bytes = new Uint8Array(entry.uncompressedSize);
   await entry.getData(new WritableStream({
     write(chunk) {
       size += chunk.byteLength;
       if (size > limit || size > entry.uncompressedSize) throw new Error(translate(locale, "unexpectedSize", { name: entry.filename }));
-      chunks.push(chunk);
+      bytes.set(chunk, size - chunk.byteLength);
     }
   }), { checkSignature: true });
   if (size !== entry.uncompressedSize) throw new Error(translate(locale, "incorrectSize", { name: entry.filename }));
-  const bytes = new Uint8Array(size);
-  let offset = 0;
-  for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.length; }
   return bytes;
 }
 
@@ -286,31 +283,8 @@ export class Archive {
     this.executable = executables[0];
     if (this.executable.name.includes("/")) throw new Error(translate(locale, "executableNested"));
     this.icon = this.files.find(item => item.name === "sce_sys/icon0.png" && !item.entry.directory);
-    let raw = 0;
-    let expanded = 0;
-    let skipped = 0;
-    const selected = [];
-    for (const item of [this.executable, ...this.modules]) {
-      const size = item.entry.uncompressedSize;
-      raw += size;
-      if (raw > CONVERSION_LIMIT) throw new Error(translate(locale, "conversionTooLargeStatic"));
-      if (item.self) {
-        const native = await loadRelinker();
-        const measured = native.InspectSelf(await boundedBytes(item.entry, size, locale));
-        if (typeof measured === "string") {
-          if (item === this.executable) throw new Error(measured);
-          selfModules.push(item.name);
-          skipped += size;
-          continue;
-        }
-        expanded += measured;
-      } else {
-        expanded += size;
-      }
-      if (item !== this.executable) selected.push(item);
-    }
-    this.modules = selected;
-    this.selectedBytes = Math.max(raw - skipped, expanded);
+    const confirmed = this.modules.filter(item => !item.self);
+    this.selectedBytes = confirmed.reduce((total, item) => total + item.entry.uncompressedSize, this.executable.entry.uncompressedSize);
     this.windowsSelectedBytes = this.selectedBytes + (this.icon?.entry.uncompressedSize ?? 0);
     if (this.selectedBytes > CONVERSION_LIMIT) throw new Error(translate(locale, "conversionTooLargeStatic"));
     const warnings = [];
@@ -319,7 +293,7 @@ export class Archive {
     if (!this.modules.length && !moduleDirs.some(present)) warnings.push({ key: "warnModulesMissing" });
     if (selfModules.length > 0) warnings.push({ key: "warnSelfModuleSkipped", values: { names: selfModules.join(", ") } });
     this.totalBytes = total;
-    return { name: this.executable.name, files: files.length, modules: this.modules.length, totalBytes: total, selectedBytes: this.selectedBytes, windowsSelectedBytes: this.windowsSelectedBytes, windowsIconTooLarge: (this.icon?.entry.uncompressedSize ?? 0) > ICON_LIMIT, root: prefix, warnings };
+    return { pendingSelf: this.executable.self || confirmed.length !== this.modules.length, name: this.executable.name, files: files.length, modules: confirmed.length, totalBytes: total, selectedBytes: this.selectedBytes, windowsSelectedBytes: this.windowsSelectedBytes, windowsIconTooLarge: (this.icon?.entry.uncompressedSize ?? 0) > ICON_LIMIT, root: prefix, warnings };
   }
 
   selectedBytesForTarget(target) {
@@ -330,21 +304,39 @@ export class Archive {
 
   async conversionInput(target, toIntel, report) {
     const locale = this.locale;
-    let remaining = CONVERSION_LIMIT;
     const selectedBytes = this.selectedBytesForTarget(target);
     if (selectedBytes > CONVERSION_LIMIT) throw new Error(translate(locale, "selectedTooLarge", { target }));
+    let raw = 0;
+    let expanded = 0;
     const read = async item => {
       report({ phase: translate(locale, "phaseReadingInput"), phaseKey: "phaseReadingInput", input: item.name });
-      const bytes = await boundedBytes(item.entry, remaining, locale);
-      remaining -= bytes.length;
+      const optional = item.self && item !== this.executable;
+      const bytes = await boundedBytes(item.entry, optional ? CONVERSION_LIMIT : CONVERSION_LIMIT - raw, locale);
+      let size = bytes.length;
+      if (item.self) {
+        const native = await loadRelinker();
+        size = native.InspectSelf(bytes);
+        if (typeof size === "string") {
+          if (!optional) throw new Error(size);
+          report({ message: translate(locale, "warnSelfModuleSkipped", { names: item.name }) });
+          return null;
+        }
+      }
+      raw += bytes.length;
+      expanded += size;
+      if (Math.max(raw, expanded) > CONVERSION_LIMIT) throw new Error(translate(locale, "selectedTooLarge", { target }));
       return bytes;
     };
     const name = this.executable.name;
     const stem = name.includes(".") ? name.slice(0, name.lastIndexOf(".")) : name;
     const outputName = (stem || "app") + (target === "windows" ? ".exe" : ".elf");
     const input = { name, outputName, target, toIntel, executable: await read(this.executable), modules: [], icon: null };
-    for (const item of this.modules) input.modules.push({ name: item.name, bytes: await read(item) });
+    for (const item of this.modules) {
+      const bytes = await read(item);
+      if (bytes) input.modules.push({ name: item.name, bytes });
+    }
     if (this.icon && target === "windows") input.icon = await read(this.icon);
+    input.selectedBytes = Math.max(raw, expanded);
     return input;
   }
 

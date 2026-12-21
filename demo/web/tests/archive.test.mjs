@@ -67,9 +67,11 @@ for (const target of ["windows", "linux"]) {
       const archive = new Archive(files);
       try {
         const summary = await archive.inspect(() => {});
-        assert.equal(summary.modules, 1);
-        assert.equal(summary.selectedBytes, Math.max(main.length + library.length, plainExecutable.length + plainModule.length));
+        assert.equal(summary.pendingSelf, true);
+        assert.equal(summary.modules, library === wrappedModule ? 0 : 1);
+        assert.equal(summary.selectedBytes, main.length + (library === wrappedModule ? 0 : library.length));
         const input = await archive.conversionInput(target, false, () => {});
+        assert.equal(input.selectedBytes, Math.max(main.length + library.length, plainExecutable.length + plainModule.length));
         const result = native.Convert(input, () => {});
         assert.equal(result.ok, true, result.error);
         assert.deepEqual(result.executable, reference.executable);
@@ -87,7 +89,10 @@ try {
 const unsupported = new Uint8Array(0x400);
 unsupported.set(wrappedModule.subarray(0, 4));
 const invalidMain = new Archive(await zip([["eboot.bin", unsupported]]));
-try { await assert.rejects(invalidMain.inspect(() => {}), /inner ELF/u); }
+try {
+  assert.equal((await invalidMain.inspect(() => {})).pendingSelf, true);
+  await assert.rejects(invalidMain.conversionInput("linux", false, () => {}), /inner ELF/u);
+}
 finally { await invalidMain.close(); }
 
 const aligned = wrappedModule.slice();
@@ -100,8 +105,10 @@ for (const [offset, value] of [[8, 0x400], [16, 0], [32, 16], [40, 16], [48, 64 
 const padded = new Archive(await zip([["eboot.bin", aligned]]));
 try {
   const summary = await padded.inspect(() => {});
-  assert.equal(summary.selectedBytes, (64 << 20) + 16);
-  assert(batchMemoryEstimate([summary], "linux", 0) > MEMORY_LIMIT);
+  assert.equal(summary.selectedBytes, aligned.length);
+  const input = await padded.conversionInput("linux", false, () => {});
+  assert.equal(input.selectedBytes, (64 << 20) + 16);
+  assert(batchMemoryEstimate([{ ...summary, selectedBytes: input.selectedBytes }], "linux", 0) > MEMORY_LIMIT);
 } finally { await padded.close(); }
 
 const source = await zip([["title/", null, { directory: true }], ["title/program.dat", executable], ["title/sce_module/library.prx.esbak", module], ["title/sce_module/library.prx", unsupported], ["title/sce_module/library.prx.esbak.guest.prx", new Uint8Array([77, 90, 0, 0])], ["title/sce_sys/param.json", new TextEncoder().encode("{}")], ["title/sce_module/assets/helper.elf", executable], ["title/shaders/example.frag", executable], ["title/content/resource.bin", resource]]);
@@ -135,11 +142,14 @@ for (const target of ["windows", "linux"]) {
   const archive = new Archive(selected);
   const summary = await archive.inspect(() => {});
   assert.equal(summary.name, "program.dat");
-  assert(summary.warnings.some(warning => warning.key === "warnSelfModuleSkipped"));
+  assert.equal(summary.pendingSelf, true);
   assert.equal(summary.root, "title/");
   assert.equal(summary.modules, 1);
   assert.equal(summary.selectedBytes, executable.length + module.length);
-  const input = await archive.conversionInput(target, false, () => {});
+  const reports = [];
+  const input = await archive.conversionInput(target, false, event => reports.push(event));
+  assert(reports.some(event => event.message?.includes("sce_module/library.prx")));
+  assert.equal(input.selectedBytes, executable.length + module.length);
   assert.equal(input.modules.length, 1);
   assert.deepEqual(input.executable, executable);
   assert.equal(input.modules[0].name, "sce_module/library.prx.esbak");
@@ -386,6 +396,12 @@ globalThis.fetch = async url => {
   throw new Error(`Unexpected fetch: ${url}`);
 };
 try {
+  await self.onmessage({ data: { type: "inspect", file: await zip([["eboot.bin", aligned]]) } });
+  assert(workerMessages.some(message => message.type === "inspection-complete"));
+  await self.onmessage({ data: { type: "convert", target: "windows", mode: "memory" } });
+  assert.match(workerMessages.find(message => message.type === "error")?.message, /memory-download budget/u);
+  workerMessages.length = 0;
+  latestResponse = new Response(null, { status: 403, headers: { "X-RateLimit-Remaining": "0" } });
   const downloaded = await worker.downloadLibraries("windows");
   assert.equal(downloaded.release.tag, release.tag);
   assert.deepEqual(new Uint8Array(await downloaded.file.arrayBuffer()), libraryBytes);
