@@ -1002,7 +1002,7 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
     phaseTiming.Phase(PhaseSnapshots);
 
     bool plain = false;
-    if ((pipelined && DispatchMissItemsEnabled()) || lateItem || recipeLess) {
+    if (pipelined || lateItem || recipeLess) {
         plain = compiledResult != nullptr && !htileClearCompletion.has_value() && htileMask.bytes == 0u;
         if (plain && !partialLastGroup && MatchSgprPatternFill(packet, std::span(snapshot.code).subspan(codeOffset), userData, compute)) plain = false;
         if (plain && !partialLastGroup) {
@@ -1012,7 +1012,7 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
             }
         }
     }
-    if (pipelined && DispatchMissItemsEnabled() && !plain) {
+    if (pipelined && !plain) {
         pipelined = false;
         itemWrites.clear();
         itemNotPlain.fetch_add(1, std::memory_order_relaxed);

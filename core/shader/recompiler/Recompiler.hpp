@@ -412,6 +412,7 @@ struct SpirvTarget {
     bool spannedUnreachableVerify = false;
     bool bindlessImages = false;
     bool twoLaneSpanReadInline = false;
+    bool runtimeBufferDescriptors = false;
     bool allowBdaLookupUnroll = false;
 };
 
