@@ -302,10 +302,15 @@ GuestTextureResource DecodeTextureResource(std::span<const std::uint32_t> descri
     Require(baseLevel <= lastLevel, "guest texture descriptor has a base mip level past its last mip level");
 
     const bool fmask = ShaderRecompiler::IsFmaskTextureFormat(static_cast<ShaderRecompiler::IrBufferFormat>(format));
-    if (!gcn && !fmask && (typeRaw == 8u || typeRaw == 9u)) baseArray = 0;
+    if (!gcn && !fmask && (typeRaw == 8u || typeRaw == 9u)) {
+        baseArray = 0;
+        local[4] &= ~(0x1fffu << 16u);
+    }
     if (!gcn && typeRaw == 8u) {
         height = 1u;
         depth = 0u;
+        local[2] &= ~(0x3fffu << 14u);
+        local[4] &= ~0x1fffu;
     }
     const auto fmaskLayout = ShaderRecompiler::FmaskLayoutOf(static_cast<ShaderRecompiler::IrBufferFormat>(format));
     if (fmask) {

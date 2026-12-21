@@ -143,6 +143,22 @@ static void RunR128TextureTests() {
     const auto view = DecodeTextureResource(streamed);
     Require(view.baseAddress == 0xa0c1880000ull && view.format == 173u && view.tileMode == TextureTileMode::kStandard4KB && view.width == 512u && view.height == 512u && view.baseLevel == 0u && view.lastLevel == 9u && view.mipCount == 10u && view.allocatedMipCount == 10u && view.minLod == 0u,
         "a 128-bit BC3 T# (2048x2048, levels 2..11, words 4-7 zero) must read as the 512x512 chain of its 10 resident levels, got " + std::to_string(view.width) + "x" + std::to_string(view.height) + " levels " + std::to_string(view.baseLevel) + ".." + std::to_string(view.lastLevel) + " of " + std::to_string(view.mipCount));
+    for (const auto ignored : {0x00010000u, 0x1fff0000u}) {
+        auto layered = streamed;
+        layered[4] = ignored;
+        const auto layeredView = DecodeTextureResource(layered);
+        Require(layeredView.baseAddress == view.baseAddress && layeredView.width == view.width && layeredView.height == view.height && layeredView.baseLevel == view.baseLevel && layeredView.lastLevel == view.lastLevel && layeredView.mipCount == view.mipCount && layeredView.baseArray == 0u,
+            "BASE_ARRAY on the streamed 2D T# must still read as its 512x512 chain of resident levels");
+        auto oneD = layered;
+        oneD[3] = (oneD[3] & ~(0xfu << 28u)) | (8u << 28u);
+        oneD[4] |= 2u;
+        auto oneDPlain = streamed;
+        oneDPlain[3] = oneD[3];
+        const auto oneDView = DecodeTextureResource(oneD);
+        const auto oneDPlainView = DecodeTextureResource(oneDPlain);
+        Require(oneDView.dimension == TextureDimension::k1D && oneDView.width == oneDPlainView.width && oneDView.height == 1u && oneDView.baseLevel == oneDPlainView.baseLevel && oneDView.mipCount == oneDPlainView.mipCount && oneDView.baseAddress == oneDPlainView.baseAddress,
+            "BASE_ARRAY, DEPTH and HEIGHT on a streamed 1D T# must decode as the same T# without them");
+    }
     auto pitched = streamed;
     pitched[5] = 1u;
     const auto pitchedView = DecodeTextureResource(pitched);
