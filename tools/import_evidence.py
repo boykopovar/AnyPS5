@@ -4,9 +4,12 @@ import re
 import subprocess
 import sys
 from pathlib import Path
+from urllib.parse import quote
 
 
 TEST = "guest_import_audit"
+CHECK = "Import resolution evidence"
+API_ERRORS = (subprocess.CalledProcessError, subprocess.TimeoutExpired, json.JSONDecodeError)
 SOURCES = (
     "core/libs/nid/include/", "core/libs/nid/src/",
     "core/relinker/cli/src/NativeModules.",
@@ -97,7 +100,7 @@ def observation(job, base, members):
         return "unconfirmed job or merge"
     try:
         lines = api(f"actions/jobs/{job['id']}/logs")
-    except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+    except API_ERRORS:
         return "log unavailable"
     fields = {"ref": base, "PR_NUMBER": " ".join(n for n, _ in members), "PR_HEAD": " ".join(h for _, h in members)}
     for key, value in fields.items():
@@ -107,20 +110,23 @@ def observation(job, base, members):
     return audit_result(lines) if base in lines else "checkout unconfirmed"
 
 
-def candidate(pr):
-    count = pr["changed_files"]
-    if not 0 < count < 3000:
-        return "Incomplete file list"
-    pages = api(f"pulls/{pr['number']}/files?per_page=100", pages=True)
-    files = [item for page in pages for item in page]
-    if len(files) != count or any(f["status"] == "renamed" and not f.get("previous_filename") for f in files):
-        return "Incomplete file list"
+def candidate(base, head, pr):
+    comparison = api(f"compare/{base}...{head}?per_page=1")
+    files = comparison.get("files")
+    if (not files or len(files) >= 300 or len(files) != pr["changed_files"]
+            or any(f["status"] == "renamed" and not f.get("previous_filename") for f in files)):
+        return True, "Incomplete file list"
     paths = {f[key] for f in files for key in ("filename", "previous_filename") if key in f}
-    if not any(p.startswith(SOURCES) or p in ("tools/import_audit.py", "tools/nid_names.py") for p in paths):
-        return None
-    if paths & WIRING:
-        return "Review changes to the build or test definition"
-    return "Import resolution candidate"
+    selected = any(p.startswith(SOURCES) or p in ("tools/import_audit.py", "tools/nid_names.py") for p in paths)
+    return selected, "Review changes to the build or test definition" if paths & WIRING else None
+
+
+def already_reported(head, external_id):
+    pages = api(f"commits/{head}/check-runs?check_name={quote(CHECK)}&filter=all&per_page=100", pages=True)
+    return any(check["head_sha"] == head and check["external_id"] == external_id
+               and check["name"] == CHECK and (check["app"] or {}).get("slug") == "github-actions"
+               and check["status"] == "completed" and check["conclusion"] == "neutral"
+               for page in pages for check in page["check_runs"])
 
 
 def current(pr, head, run):
@@ -160,14 +166,21 @@ def report_imports(run, publish):
     if event == "pull_request" and (len(members) != 1 or members[0][1] != run["head_sha"]):
         return
     targets = []
+    warnings = []
+    failed = []
     for number, head in members:
-        pr = api(f"pulls/{number}")
-        if not current(pr, head, run):
+        try:
+            pr = api(f"pulls/{number}")
+            selected, warning = candidate(base, head, pr)
+        except API_ERRORS:
+            warnings.append(f"#{number} · Could not verify changed files")
+            failed.append(number)
             continue
-        scope = candidate(pr)
-        if scope:
-            targets.append((number, head, scope))
-    if not targets:
+        if warning:
+            warnings.append(f"#{number} · {warning}")
+        if selected and current(pr, head, run):
+            targets.append((number, head))
+    if not targets and not failed:
         print("No current PR matched the import audit paths.")
         return
 
@@ -184,6 +197,7 @@ def report_imports(run, publish):
                "In merge order: " + ", ".join(f"#{n} at {sha}" for n, sha in members)]
     if len(members) > 1:
         summary.append("Combined build. Results cannot be attributed to an individual PR.")
+    summary.extend(warnings)
     for platform, records in results.items():
         summary.extend(["", f"**{platform}**"])
         active = [result for job, result in records if job["conclusion"] != "skipped"]
@@ -195,17 +209,24 @@ def report_imports(run, publish):
             summary.append(f"- [{job['name']}]({link}/job/{job['id']}) · job {job['conclusion']} · {TEST} {result}")
     summary.extend(["", "Advisory log observations only. Check applicability and test wiring before relying on them.",
                     "For missing results, use a maintainer Build including this head. Skips do not count."])
-    for number, head, scope in targets:
-        if not current(api(f"pulls/{number}"), head, run):
-            continue
-        title = "Both platforms observed" if paired and scope == "Import resolution candidate" else "Review needed"
-        body = f"PR #{number} · {head} · {scope}.\n\n" + "\n".join(summary)
-        print(title, body, sep="\n")
-        if publish:
-            api("check-runs", data={"name": "Import resolution evidence", "head_sha": head,
-                                    "external_id": f"{number}:{run_id}:{attempt}", "details_url": link,
-                                    "status": "completed", "conclusion": "neutral",
-                                    "output": {"title": title, "summary": body}})
+    title = "Both platforms observed" if paired and not warnings else "Review needed"
+    for number, head in targets:
+        external_id = f"{number}:{run_id}:{attempt}"
+        try:
+            if publish and already_reported(head, external_id):
+                continue
+            if not current(api(f"pulls/{number}"), head, run):
+                continue
+            body = f"PR #{number} · {head}\n\n" + "\n".join(summary)
+            print(title, body, sep="\n")
+            if publish:
+                api("check-runs", data={"name": CHECK, "head_sha": head, "external_id": external_id,
+                                        "details_url": link, "status": "completed", "conclusion": "neutral",
+                                        "output": {"title": title, "summary": body}})
+        except API_ERRORS:
+            failed.append(number)
+    if failed:
+        raise RuntimeError("Could not process PRs: " + ", ".join(failed))
 
 
 if __name__ == "__main__":

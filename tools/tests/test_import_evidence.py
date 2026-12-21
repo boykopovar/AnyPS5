@@ -25,7 +25,11 @@ class ImportEvidenceTests(unittest.TestCase):
         self.pr = dict(number=4, state="open", changed_files=1, base={"ref": "main"},
                        head={"sha": HEAD, "ref": "feature", "repo": {"id": 9}})
         self.final = self.pr
-        self.files = [[dict(filename="core/relinker/cli/src/NativeModules.cpp", status="modified")]]
+        self.files = [dict(filename="core/relinker/cli/src/NativeModules.cpp", status="modified")]
+        self.other = self.pr | {"number": 8, "state": "closed", "head": {"sha": OTHER}}
+        self.other_files = [dict(filename="README.md", status="modified")]
+        self.delivered = []
+        self.fail_head = None
         self.gate = [f"PR #4 at {HEAD} merged into main at {BASE}"]
         self.jobs = []
         self.logs = {1: self.gate}
@@ -44,6 +48,8 @@ class ImportEvidenceTests(unittest.TestCase):
 
         def api(path, *, data=None, pages=False):
             if path == "check-runs":
+                if data["head_sha"] == self.fail_head:
+                    raise subprocess.CalledProcessError(1, "gh")
                 writes.append(data)
             elif path == "actions/workflows/build.yml":
                 return {"id": 7}
@@ -52,9 +58,15 @@ class ImportEvidenceTests(unittest.TestCase):
             elif path == "pulls/4":
                 return next(reads)
             elif path == "pulls/8":
-                return self.pr | {"state": "closed"}
-            elif path == "pulls/4/files?per_page=100" and pages:
-                return self.files
+                return self.other
+            elif path == f"compare/{BASE}...{HEAD}?per_page=1":
+                return {"files": self.files}
+            elif path == f"compare/{BASE}...{OTHER}?per_page=1":
+                if self.other_files is None:
+                    raise subprocess.CalledProcessError(1, "gh", stderr=b"HTTP 404")
+                return {"files": self.other_files}
+            elif path.startswith("commits/") and pages:
+                return [{"check_runs": []}, {"check_runs": self.delivered}]
             elif path.endswith("/logs"):
                 return self.logs[int(path.split("/")[2])]
             else:
@@ -62,14 +74,16 @@ class ImportEvidenceTests(unittest.TestCase):
 
         with patch.dict(os.environ, GITHUB_REPOSITORY="example/project"), patch.object(evidence, "api", api), \
                 contextlib.redirect_stdout(io.StringIO()):
+            self.writes = writes
             evidence.report_imports(self.run, publish)
         for write in writes:
-            self.assertEqual((write["head_sha"], write["conclusion"], write["status"]), (HEAD, "neutral", "completed"))
+            self.assertEqual((write["conclusion"], write["status"]), ("neutral", "completed"))
         return [w["output"] for w in writes]
 
     def test_exact_fork_head_and_skipped_full_job(self):
         self.assertEqual(self.render(False), [])
         result, = self.render()
+        self.assertEqual(self.writes[0]["head_sha"], HEAD)
         self.assertEqual(result["title"], "Both platforms observed")
         self.assertEqual(result["summary"].count("guest_import_audit passed"), 2)
         self.assertIn("job skipped", result["summary"])
@@ -82,20 +96,23 @@ class ImportEvidenceTests(unittest.TestCase):
         self.final = self.pr | {"head": self.pr["head"] | {"sha": OTHER}}
         self.assertEqual(self.render(), [])
         self.final = self.pr
-        self.files = [[dict(filename="core/relinker/codegen/src/x86/RedZoneFramer.cpp", status="modified")]]
+        self.files = [dict(filename="core/relinker/codegen/src/x86/RedZoneFramer.cpp", status="modified")]
         self.assertEqual(self.render(), [])
-        self.files[0][0].update(status="renamed", previous_filename="tools/import_audit.py")
+        self.files[0].update(status="renamed", previous_filename="tools/import_audit.py")
         self.assertEqual(len(self.render()), 1)
         self.pr["changed_files"] = 2
         self.assertEqual(self.render()[0]["title"], "Review needed")
 
-    def test_dispatch_checks_the_ordered_batch(self):
+    def dispatch(self):
         self.run.update(event="workflow_dispatch", head_sha=BASE, head_branch="main", head_repository=self.repo)
         for job in self.jobs:
             job["head_sha"] = BASE
         self.gate.append(f"PR #8 at {OTHER} merged into main at {BASE}")
         for i in (2, 3):
             self.logs[i][2:4] = ["PR_NUMBER: 4 8", f"PR_HEAD: {HEAD} {OTHER}"]
+
+    def test_dispatch_checks_the_ordered_batch(self):
+        self.dispatch()
         result, = self.render()
         self.assertIn("Combined build", result["summary"])
         self.assertEqual(result["title"], "Both platforms observed")
@@ -103,6 +120,50 @@ class ImportEvidenceTests(unittest.TestCase):
         self.assertIn("checkout mismatch", self.render()[0]["summary"])
         self.gate.append(self.gate[0])
         self.assertEqual(self.render(), [])
+
+    def test_batch_wiring_on_a_non_target(self):
+        self.dispatch()
+        self.other_files = [dict(filename="core/relinker/CMakeLists.txt", status="modified")]
+        for state in ("closed", "open"):
+            self.other["state"] = state
+            result, = self.render()
+            self.assertEqual(result["title"], "Review needed")
+            self.assertIn("#8 · Review changes", result["summary"])
+            self.assertEqual(self.writes[0]["head_sha"], HEAD)
+        self.other["head"] = {"sha": "d" * 40}
+        self.assertIn("#8 · Review changes", self.render()[0]["summary"])
+        self.other_files = []
+        self.assertIn("#8 · Incomplete file list", self.render()[0]["summary"])
+
+    def test_missing_comparison_warns_remaining_targets(self):
+        self.dispatch()
+        self.other_files = None
+        with self.assertRaisesRegex(RuntimeError, "PRs: 8"):
+            self.render()
+        delivered, = self.writes
+        self.assertEqual(delivered["output"]["title"], "Review needed")
+        self.assertIn("#8 · Could not verify", delivered["output"]["summary"])
+
+    def test_compare_file_limit(self):
+        self.files *= 300
+        self.pr["changed_files"] = len(self.files)
+        self.assertEqual(self.render()[0]["title"], "Review needed")
+
+    def test_partial_delivery_resumes_per_head_and_attempt(self):
+        self.dispatch()
+        self.other["state"] = "open"
+        self.other_files = self.files
+        self.fail_head = HEAD
+        with self.assertRaisesRegex(RuntimeError, "PRs: 4"):
+            self.render()
+        delivered, = self.writes
+        self.assertEqual(delivered["head_sha"], OTHER)
+        self.fail_head = None
+        self.delivered = [delivered | {"app": {"slug": "github-actions"}}]
+        self.render()
+        self.assertEqual([w["head_sha"] for w in self.writes], [HEAD])
+        self.delivered[0]["external_id"] = "8:14:2"
+        self.assertEqual(len(self.render()), 2)
 
     def test_no_clean_pair_for_a_failed_job_or_missing_test(self):
         for change in (dict(conclusion="failure"), dict(conclusion="cancelled"), dict(conclusion="skipped"),
@@ -118,7 +179,7 @@ class ImportEvidenceTests(unittest.TestCase):
 
     def test_changed_wiring_or_untrusted_job(self):
         self.pr["changed_files"] = 2
-        self.files[0].append(dict(filename=".github/workflows/build.yml", status="modified"))
+        self.files.append(dict(filename=".github/workflows/build.yml", status="modified"))
         self.assertIn("Review changes", self.render()[0]["summary"])
         self.assertEqual(self.render()[0]["title"], "Review needed")
         for change in (dict(run_attempt=2), dict(run_id=15), dict(head_sha=OTHER)):
