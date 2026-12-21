@@ -155,6 +155,45 @@ def main():
             entries = json.loads(output.with_suffix(".registry.json").read_text(encoding="utf-8"))
             if len(entries) != 1 or entries[0]["relocationType"] != type_name:
                 raise AssertionError((relocation_type, type_name, entries))
+        for relocation_type, type_name in ((2, "R_X86_64_PC32"), (10, "R_X86_64_32")):
+            for target_address, narrow_sites, slot_sites in (
+                (0x2FC, ["0x200"], []),
+                (0x2FF, ["0x200"], []),
+                (0x300, [], ["0x200"]),
+                (0x303, [], ["0x200"]),
+                (0x304, [], ["0x200"]),
+            ):
+                image = make_image(b"\0lib.so\0narrow\0slot\0")
+                code = b"\xff\x25" + struct.pack("<i", target_address - 0x206) + b"\xc3"
+                image[0x200:0x200 + len(code)] = code
+                struct.pack_into("<Q", image, 0x458, 72)
+                struct.pack_into("<Q", image, 0x478, 48)
+                struct.pack_into("<IBBHQQ", image, 0x638, 8, 0x10, 0, 0, 0, 0)
+                struct.pack_into("<IBBHQQ", image, 0x650, 15, 0x12, 0, 0, 0, 0)
+                struct.pack_into("<QQq", image, 0x700, 0x2FC, (1 << 32) | relocation_type, 0)
+                struct.pack_into("<QQq", image, 0x718, 0x300, (2 << 32) | 6, 0)
+                label = f"width-{relocation_type}-{target_address:x}"
+                source = work / f"{label}.elf"
+                source.write_bytes(image)
+                for mode, extra in (("eager", []), ("lazy", ["--lazy-binding"])):
+                    output = work / f"{label}-{mode}.out"
+                    result = subprocess.run([str(relinker), "--skip-sce-module", "--registry", *extra,
+                                             str(source), str(output)], capture_output=True, timeout=20)
+                    if result.returncode != 0 or not output.exists():
+                        raise AssertionError((label, mode, result.returncode, result.stdout, result.stderr))
+                    entries = json.loads(output.with_suffix(".registry.json").read_text(encoding="utf-8"))
+                    expected = [
+                        {"nid": "narrow", "library": "", "relocationType": type_name,
+                         "linuxLookup": "narrow", "relocationOffset": "0x700", "targetSection": ".got",
+                         "targetOffset": "0x2FC", "callSites": narrow_sites,
+                         "callSitesResolved": bool(narrow_sites), "weak": False},
+                        {"nid": "slot", "library": "", "relocationType": "R_X86_64_GLOB_DAT",
+                         "linuxLookup": "slot", "relocationOffset": "0x718", "targetSection": ".got",
+                         "targetOffset": "0x300", "callSites": slot_sites,
+                         "callSitesResolved": bool(slot_sites), "weak": False},
+                    ]
+                    if entries != expected:
+                        raise AssertionError((label, mode, entries, expected))
         strings = b"\0lib.so\0" + names[0].encode("utf-8") + b"\0"
         image = make_image(strings)
         image[0x63C] = 0x20

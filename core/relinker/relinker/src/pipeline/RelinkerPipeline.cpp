@@ -1179,6 +1179,8 @@ RelinkResult RelinkerPipeline::Relink() {
 
     std::vector<CallRegistryEntry> entries;
     entries.reserve(nidRefs.size());
+    std::vector<CallSiteTargetRange> callSiteTargets;
+    callSiteTargets.reserve(nidRefs.size());
     for (const auto& ref : nidRefs) {
         if (ref.Nid.empty()) continue;
         CallRegistryEntry entry;
@@ -1191,12 +1193,8 @@ RelinkResult RelinkerPipeline::Relink() {
         entry.CallSitesResolved = false;
         entry.Weak = ref.Weak;
         entries.push_back(std::move(entry));
+        callSiteTargets.push_back({ref.RelocationAddress, RelocationWidth(ref.RelocationTypeValue)});
     }
-
-    std::vector<CallSiteTargetRange> callSiteTargets;
-    callSiteTargets.reserve(entries.size());
-    for (const auto& entry : entries)
-        callSiteTargets.push_back({entry.TargetOffset, 8});
 
     for (std::size_t index = 0; index < executableSegments.size(); ++index) {
         const auto& segmentVAddr = std::get<1>(executableSegments[index]);
