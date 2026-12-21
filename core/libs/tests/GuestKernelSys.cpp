@@ -71,6 +71,18 @@ int Error() {
     return *__error_nid_postfix();
 }
 
+template <typename Callable>
+bool Faults(const char* function, Callable&& callable) {
+    try {
+        callable();
+    } catch (const std::runtime_error& error) {
+        const char* message = error.what();
+        const std::size_t length = std::strlen(function);
+        return std::strncmp(message, function, length) == 0 && std::strstr(message, "faults on") != nullptr;
+    }
+    return false;
+}
+
 void ThreadAndSessionTests(int descriptor) {
     PthreadMutex mutex = nullptr;
     Require(scePthreadMutexIsowned(&mutex) == 0);
@@ -910,6 +922,67 @@ void CheckAmmCommandWriters() {
     CheckRejectedCommand([&](void* dst, std::uint64_t* size) { return sceKernelWriteEventQueueOnCompletionCommand(dst, (std::uint64_t{1} << 48u) + 1, 1, 2, size); });
 }
 
+template<class TCall>
+bool CommandFaults(const std::string& name, TCall call) {
+    try {
+        call();
+    } catch (const GuestFaultError& error) {
+        return std::string(error.what()).starts_with(name + " called with an input the console module faults on");
+    }
+    return false;
+}
+
+void CheckAmmCommandWriterFaults() {
+    constexpr std::uint64_t page = 0x4000;
+    constexpr std::uint64_t wide = std::uint64_t{1} << 32 | 0x33;
+    std::uint64_t start = 0;
+    std::uint64_t end = 0;
+    std::uint64_t multimapStart = 0;
+    std::uint64_t multimapEnd = 0;
+    Require(sceAmprAmmGetVirtualAddressRanges(&start, &end, &multimapStart, &multimapEnd) == 0);
+    const std::uint64_t address = start + 0x400000;
+    const std::uint64_t other = address + 0x400000;
+    const GuardedPaths guarded;
+    void* unwritable = guarded.Unreadable();
+    auto* unwritableSize = reinterpret_cast<std::uint64_t*>(guarded.Unreadable());
+    const auto check = [&](const std::string& name, auto write) {
+        std::array<std::uint8_t, 64> expected{};
+        std::array<std::uint8_t, 64> written{};
+        expected.fill(0xCC);
+        written.fill(0xCC);
+        std::uint64_t reported = ~std::uint64_t{0};
+        Require(CommandFaults(name, [&] { write(unwritable, &reported); }) && reported == ~std::uint64_t{0});
+        Require(CommandFaults(name, [&] { write(nullptr, unwritableSize); }));
+        Require(CommandFaults(name, [&] { write(written.data(), unwritableSize); }));
+        Require(write(expected.data(), nullptr) == 0 && written == expected);
+        Require(write(nullptr, nullptr) == 0);
+    };
+#define CHECK_WRITER(function, ...) check(#function, [&](void* dst, std::uint64_t* size) { return function(dst, __VA_ARGS__, size); })
+    CHECK_WRITER(sceKernelWriteEventQueueOnCompletionCommand, 0x1234, 1, 2);
+    CHECK_WRITER(sceKernelWriteMapCommand, address, page, 0, 0x03);
+    CHECK_WRITER(sceKernelWriteMapCommand2, address, page, 0, 0x03, 0);
+    CHECK_WRITER(sceKernelWriteMapCommand2, address, page, 0, 0, 1);
+    CHECK_WRITER(sceKernelWriteMapDirectCommand, address, 0, page, 0, 0x03);
+    CHECK_WRITER(sceKernelWriteMapDirectWithGpuMaskIdCommand, address, 0, page, 0, 0x03, 0);
+    CHECK_WRITER(sceKernelWriteMapWithGpuMaskIdCommand, address, page, 0, 0x03, 0);
+    CHECK_WRITER(sceKernelWriteModifyMtypeProtectWithGpuMaskIdCommand, address, page, 0, 0x03, 0x03, 0);
+    CHECK_WRITER(sceKernelWriteModifyProtectCommand, address, page, 0x03, 0x03);
+    CHECK_WRITER(sceKernelWriteModifyProtectWithGpuMaskIdCommand, address, page, 0x03, 0x03, 0);
+    CHECK_WRITER(sceKernelWriteMultiMapCommand, address, other, page, 0x03);
+    CHECK_WRITER(sceKernelWriteMultiMapWithGpuMaskIdCommand, address, other, page, 0x03, 0);
+    CHECK_WRITER(sceKernelWriteRemapCommand, address, other, page, 0x03);
+    CHECK_WRITER(sceKernelWriteRemapWithGpuMaskIdCommand, address, other, page, 0x03, 0);
+    CHECK_WRITER(sceKernelWriteUnmapCommand, address, page);
+    CHECK_WRITER(sceKernelWriteUnmapToPrtCommand, address, page);
+    CHECK_WRITER(sceKernelWriteWaitOnAddressCommand, address, 42, 2, 0);
+    CHECK_WRITER(sceKernelWriteWaitOnCounterCommand, 9, 100, 3, 0);
+    CHECK_WRITER(sceKernelWriteWriteAddressCommand, address, 42);
+    CHECK_WRITER(sceKernelWriteWriteCounterCommand, 7, 1);
+#undef CHECK_WRITER
+    Require(sceKernelWriteMapCommand(unwritable, address, page, 3, wide, unwritableSize) == SCE_KERNEL_ERROR_EINVAL);
+    Require(sceKernelWriteWaitOnCounterCommand(unwritable, 9, 100, 4, 0, unwritableSize) == SCE_KERNEL_ERROR_EINVAL);
+}
+
 void CheckAmmWrittenWaitsRun() {
     alignas(8) static std::uint64_t ready = 5;
     alignas(8) static std::uint64_t done = 0;
@@ -962,7 +1035,7 @@ void CheckAmmMapperCalls() {
     std::array<std::uint64_t, 8> param{};
     param.fill(0xAAAAAAAAAAAAAAAAull);
     Require(sceKernelMapperGetParam(nullptr) == SCE_KERNEL_ERROR_EINVAL);
-    Require(sceKernelMapperGetParam(reinterpret_cast<std::uint64_t*>(0x10)) == SCE_KERNEL_ERROR_EFAULT);
+    Require(Faults("sceKernelMapperGetParam", [] { sceKernelMapperGetParam(reinterpret_cast<std::uint64_t*>(0x10)); }));
     param[0] = 0x39;
     Require(sceKernelMapperGetParam(param.data()) == SCE_KERNEL_ERROR_EINVAL && param[0] == 0x39 && param[1] == 0xAAAAAAAAAAAAAAAAull);
     param[0] = 0x28;
@@ -1293,9 +1366,9 @@ static void CheckKqueueFromEqueue() {
     const KernelEvent change{9, -11, 0x0001, 0, 0, nullptr};
     Require(kevent_nid_postfix(kq, &change, 1, nullptr, 0, nullptr) == 0);
     Require(sceKernelGetKqueueFromEqueue(eq, nullptr) == static_cast<int>(0x80020016));
-    errno = 71;
-    Require(sceKernelGetKqueueFromEqueue(eq, reinterpret_cast<int*>(0x10)) == static_cast<int>(0x80020016));
-    Require(errno == 71);
+    bool unwritableFaulted = false;
+    try { sceKernelGetKqueueFromEqueue(eq, reinterpret_cast<int*>(0x10)); } catch (const std::runtime_error& error) { unwritableFaulted = std::strstr(error.what(), "called with an input the console module faults on") != nullptr; }
+    Require(unwritableFaulted);
     Require(sceKernelDeleteEqueue(eq) == 0);
 }
 
@@ -1706,6 +1779,7 @@ int main() {
     CheckAmmWriteCommands();
     CheckAmmWaitCompletion();
     CheckAmmCommandWriters();
+    CheckAmmCommandWriterFaults();
     CheckAmmWrittenWaitsRun();
     CheckAmmMapperCalls();
     CheckAmmWaitConcurrentSubmits();

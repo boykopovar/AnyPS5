@@ -293,6 +293,7 @@ void CountLeaseOutcome(bool synced, std::uint64_t batchSerial, bool writes);
 void FinishLeaseWork();
 void FinishLeaseWrites();
 bool LeaseWorkPending();
+bool LeaseWritesPending();
 bool LeaseWritesMayBePending();
 struct LeaseStats {
     std::uint64_t deferred = 0;
@@ -374,6 +375,14 @@ void ClearSnapshotCopies(VkDevice device);
 std::vector<std::uint64_t> AddressTableKey(std::span<const std::pair<std::uint64_t, std::uint64_t>> writes, std::span<const ShaderRecompiler::BdaAbi::Range> own);
 void ClearImageMirrors(VkDevice device);
 void ClearHostImports(VkDevice device, bool retiringDevice = false);
+void ClearResidentRanges(VkDevice device);
+struct ResidentStatistics {
+    std::size_t resident = 0;
+    std::uint64_t promoted = 0, bound = 0, skipped = 0, copied = 0, invalidated = 0;
+};
+ResidentStatistics ResidentCounts();
+using ResidentCopyHook = void (*)(std::uint64_t begin, std::uint64_t end, bool copied);
+void SetResidentCopyHookForTests(ResidentCopyHook hook);
 
 struct RetainedAddressSpace {
     std::shared_ptr<const void> space;
@@ -419,6 +428,7 @@ public:
     explicit GuestBufferMemory(const Context& context);
     ~GuestBufferMemory();
     void AcquireRegistered();
+    bool AcquireRegisteredCached();
     // APS5_PROFILE_DRAW: the parts of one address-based build ([address] line every 10 s): the
     // registry lease, the imports pass, the mirror preparation and the mirror compare (blocks and
     // copied blocks) are timed by AcquireRegistered on the calling thread; the caller adds the
@@ -449,7 +459,7 @@ public:
     void AllowShadowOverlay() { shadowOverlayAllowed = true; }
     bool HasShadowOverlays() const { return !shadowOverlays.empty(); }
     void FilterShadowOverlayWrites(std::span<const std::pair<std::uint64_t, std::uint64_t>> pages) const;
-    void NoteAddressStores(std::vector<std::pair<std::uint64_t, std::uint64_t>> pages, std::uint64_t generation = 0, bool complete = true);
+    void NoteAddressStores(std::vector<std::pair<std::uint64_t, std::uint64_t>> pages, std::vector<std::pair<std::uint64_t, std::uint64_t>> coarse = {}, std::uint64_t generation = 0, bool complete = true);
     struct StoreSpan {
         std::uint64_t begin = 0;
         std::uint64_t end = 0;
@@ -506,7 +516,7 @@ public:
     bool HasCopiedWrites() const;
     // Reports writes into host-imported memory (made by the GPU in place, or copied back into it by
     // RecordCopyBacks) to the write tracking now.
-    void MarkDirectWrites() const;
+    void MarkDirectWrites(const Recorder& recorder) const;
     // Records, into the recorder's open batch, the copy of every written sub-range of a region the
     // GPU copied out of a host import (see Region::gpuCopy) back into the import: what the shader
     // wrote lands in guest memory by the GPU, ordered after the recorded work, so the region needs
@@ -643,6 +653,7 @@ private:
         // The device refused the shadow (memory or allocations exhausted): the region takes the
         // path it would take without staging, in both upload stages.
         bool unstaged = false;
+        bool resident = false;
         bool overlay = false;
         bool adaptiveInPlace = false;
         bool sharedShadow = false;
@@ -721,6 +732,7 @@ private:
     std::vector<ShadowBdaOverlay> shadowOverlays;
     std::size_t declaredWrites = 0;
     std::optional<std::vector<std::pair<std::uint64_t, std::uint64_t>>> storedPages;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> coarseStoredPages;
     std::vector<StorePage> storePageEntries;
     GuestAllocations::Lease lease;
     // The cached address space this build maps through (its lease pins the ranges); `regions` then
@@ -759,6 +771,7 @@ private:
     // regions follow the registry's order), so AddSnapshot can search instead of scanning.
     bool regionsSorted = false;
     bool regionsOverlap = false;
+    bool offLockSpace = false;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> writes;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> reads;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> readsOverBase;

@@ -23,7 +23,7 @@ MODE_LIMITS = {"ieee": 2, "denorm32": 4, "denorm16": 4, "dx10_clamp": 2,
                "round32": 4, "round16": 4, "fp16_overflow": 2}
 PROBE_KEYS = {"id", "instruction", "description", "body", "output_registers", "wave_size",
               "floating_point_modes", "lds_bytes", "memory", "rows"}
-OPTIONAL_PROBE_KEYS = {"default", "extra_words"}
+OPTIONAL_PROBE_KEYS = {"default", "extra_words", "gfx12_body"}
 CATALOG_KEYS = {"schema_version", "probes"}
 ROW_KEYS = {"name", "input"}
 PS5_CHIP_ID = 0x13fc
@@ -48,6 +48,15 @@ def parse_word(value, context):
     if number < 0 or number > 0xffffffff:
         raise ValueError(f"{context} must be an unsigned 32-bit integer")
     return number
+
+
+def validate_body(body, instruction, context):
+    body_lines = [line.strip() for line in body.splitlines() if line.strip()] if isinstance(body, str) else []
+    mnemonics = [line.split()[0] for line in body_lines if not LOCAL_LABEL.fullmatch(line)]
+    if not body_lines or mnemonics.count(instruction) != 1 or any(
+            not INSTRUCTION.fullmatch(mnemonic) or mnemonic == "s_endpgm" for mnemonic in mnemonics) or any(
+            marker in line for line in body_lines for marker in ("#", ";")):
+        raise ValueError(f"{context} body must contain exactly one uncommented declared instruction and explicit support instructions")
 
 
 def validate_probe(probe, index):
@@ -75,13 +84,9 @@ def validate_probe(probe, index):
     description = probe["description"]
     if not isinstance(description, str) or not description.strip():
         raise ValueError(f"probe {probe_id} description must be nonempty text")
-    body = probe["body"]
-    body_lines = [line.strip() for line in body.splitlines() if line.strip()] if isinstance(body, str) else []
-    mnemonics = [line.split()[0] for line in body_lines if not LOCAL_LABEL.fullmatch(line)]
-    if not body_lines or mnemonics.count(instruction) != 1 or any(
-            not INSTRUCTION.fullmatch(mnemonic) or mnemonic == "s_endpgm" for mnemonic in mnemonics) or any(
-            marker in line for line in body_lines for marker in ("#", ";")):
-        raise ValueError(f"probe {probe_id} body must contain exactly one uncommented declared instruction and explicit support instructions")
+    validate_body(probe["body"], instruction, f"probe {probe_id}")
+    if "gfx12_body" in probe:
+        validate_body(probe["gfx12_body"], instruction, f"probe {probe_id} gfx12")
     output_registers = probe["output_registers"]
     if type(output_registers) is not int or output_registers not in range(1, 17):
         raise ValueError(f"probe {probe_id} output_registers must be from 1 to 16")
@@ -229,6 +234,7 @@ def render_probe_metadata(probe, catalog_digest):
 
 
 def probe_digest(probe):
+    probe = {key: value for key, value in probe.items() if key != "gfx12_body"}
     encoded = json.dumps(probe, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
 
@@ -323,6 +329,25 @@ def make_result(probe, digest, device_label, target, runtime, outputs, hardware_
     return result
 
 
+def gfx12_probe(probe):
+    if "gfx12_body" not in probe:
+        raise ValueError(f"{probe['id']} has no gfx12 body")
+    modes = dict(probe["floating_point_modes"])
+    for name in hw_oracle.GFX12_REMOVED_MODES:
+        modes[name] = None
+    return {**probe, "body": probe["gfx12_body"], "floating_point_modes": modes}
+
+
+def gfx12_defaults(probes):
+    selected = [probe for probe in probes if "gfx12_body" in probe]
+    if not selected:
+        raise ValueError("no default probes support gfx12")
+    for probe in probes:
+        if "gfx12_body" not in probe:
+            print(f"Skipping {probe['id']}: no gfx12 body", file=sys.stderr)
+    return selected
+
+
 def run_probes(probes, digest, output_dir, device_label, hardware_identity=None,
                runtime_name=None, assembly_target=None):
     device_label = validate_device_label(device_label)
@@ -334,6 +359,8 @@ def run_probes(probes, digest, output_dir, device_label, hardware_identity=None,
     directory.mkdir(parents=True, exist_ok=True)
     runtime = hw_oracle.runtime() if runtime_name is None else runtime_name
     target = hw_oracle.target() if assembly_target is None else assembly_target
+    if hw_oracle.is_gfx12(target):
+        probes = [gfx12_probe(probe) for probe in probes]
     reports = []
     for probe, destination in zip(probes, destinations):
         rows = [tuple(row["input"]) for row in probe["rows"]]
@@ -391,9 +418,13 @@ def run_ps5_probes(probes, digest, output_dir, device_label):
     return run_probes(probes, digest, output_dir, device_label, verified, runtime, target)
 
 
-def read_measurement(path, probe, device_label):
+def read_measurement(path, probe, device_label, *, gfx12=False):
     try:
         report = compare_results.read_report(path)
+        if hw_oracle.is_gfx12(report["assembly_target"]):
+            probe = gfx12_probe(probe)
+        elif gfx12:
+            return "invalid", "expected a gfx12 assembly target"
     except (OSError, UnicodeError, ValueError) as error:
         return "invalid", str(error)
     if report.get("probe_sha256") != probe_digest(probe):
@@ -427,7 +458,7 @@ def read_measurement(path, probe, device_label):
     return "measured", ""
 
 
-def coverage(probes, digest, results_dir, device_label):
+def coverage(probes, digest, results_dir, device_label, *, gfx12=False):
     device_label = validate_device_label(device_label)
     result = []
     for probe in probes:
@@ -435,7 +466,7 @@ def coverage(probes, digest, results_dir, device_label):
         if not path.exists():
             result.append({"id": probe["id"], "status": "missing", "detail": "no report"})
             continue
-        status, detail = read_measurement(path, probe, device_label)
+        status, detail = read_measurement(path, probe, device_label, gfx12=gfx12)
         result.append({"id": probe["id"], "status": status, "detail": detail})
     return result
 
@@ -482,6 +513,7 @@ def build_parser():
             command.add_argument("--device-label", required=True,
                                  help="user label for the measurement set; not checked against physical hardware")
             if name == "coverage":
+                command.add_argument("--gfx12", action="store_true", help="check the gfx12 default probe set")
                 command.add_argument("--json", action="store_true", help="print machine-readable coverage data")
     return parser
 
@@ -504,12 +536,17 @@ def main(argv=None):
                 print(path)
             return 0
         if args.command == "run":
-            run_probes(selected, digest, args.results_dir, args.device_label)
+            target = hw_oracle.target()
+            if hw_oracle.is_gfx12(target) and not args.probe_ids:
+                selected = gfx12_defaults(selected)
+            run_probes(selected, digest, args.results_dir, args.device_label, assembly_target=target)
             return 0
         if args.command == "run-ps5-linux":
             run_ps5_probes(selected, digest, args.results_dir, args.device_label)
             return 0
-        states = coverage(selected, digest, args.results_dir, args.device_label)
+        if args.gfx12 and not args.probe_ids:
+            selected = gfx12_defaults(selected)
+        states = coverage(selected, digest, args.results_dir, args.device_label, gfx12=args.gfx12)
         print_coverage(selected, digest, states, args.device_label, as_json=args.json)
         return int(any(item["status"] != "measured" for item in states))
     except subprocess.CalledProcessError as error:
