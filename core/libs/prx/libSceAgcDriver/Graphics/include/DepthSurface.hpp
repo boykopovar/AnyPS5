@@ -4,6 +4,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/GuestTextureResource.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/SampleOrder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/State.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/UnitShadow.hpp"
 #include <array>
 #include <atomic>
 #include <cstdint>
@@ -28,8 +29,10 @@ const char* DepthTargetObligation(const Context& context, const DepthTarget& tar
 SampleOrderTarget DepthSurfaceOrderTarget(const Context& context, const DepthTarget& target);
 SampleOrderTarget DepthSurfaceMaskedTarget(const Context& context, const DepthTarget& target);
 DepthSampleLocations DepthSurfaceSampleLocations(const Context& context, const DepthTarget& target);
+SampleOrderTarget DepthSurfaceAnchorSource(const Context& context, const DepthTarget& target, std::optional<RenderedSampleLocations>& rendered);
+SampleOrderTarget DepthSurfaceAnchorTwin(const Context& context, const DepthTarget& target, std::uint32_t samples);
 enum class DepthPlaneScope { Overlapped, Whole };
-std::vector<std::pair<std::uint64_t, std::uint64_t>> FlushDepthPlanes(std::uint64_t address, std::size_t bytes, DepthPlaneScope scope = DepthPlaneScope::Overlapped);
+std::vector<std::pair<std::uint64_t, std::uint64_t>> FlushDepthPlanes(std::uint64_t address, std::size_t bytes, DepthPlaneScope scope = DepthPlaneScope::Overlapped, PublishScope publish = PublishScope::Whole);
 bool DepthPlanesStale();
 std::uint64_t NextRecordOrder();
 std::uint64_t KeepNewerDepthUnits(std::uint64_t address, std::size_t bytes, std::uint64_t recorded, const std::function<std::uint64_t()>& stamp);
@@ -41,12 +44,14 @@ struct DepthPlaneStoreStatistics {
 };
 DepthPlaneStoreStatistics DepthPlaneStoreCounts();
 void NoteDepthSurfaceWrite(const Context& context, const DepthTarget& target);
+void NoteDepthSurfaceRendered(const Context& context, const DepthTarget& target, const RenderedSampleLocations& rendered);
 bool SampleLocationsCompatibleDepth(const Context& context, VkFormat format, std::uint32_t samples);
 std::uint64_t DepthSurfacesSerial();
 std::uint64_t DepthSurfaceStorageScans();
 std::uint64_t DepthSurfacesReleased();
 std::uint64_t DepthSliceBytes(VkExtent2D extent, std::uint32_t bytesPerTexel);
 std::uint64_t DepthPlaneBytes(const DepthTarget& target, std::uint32_t bytesPerTexel);
+bool MultisampleDepthCopyWorks(const Context& context, VkFormat format, std::uint32_t samples);
 bool DirectDepthCopy(const Context& context, VkFormat depthFormat, VkImageAspectFlagBits aspect, VkFormat colorFormat);
 void SetDirectDepthCopy(bool enabled);
 bool DepthUploadImage(const Context& context);
@@ -91,6 +96,28 @@ bool DepthSurfaceAt(const Context& context, std::span<const std::uint32_t> words
 std::uint64_t HtileDepthClearAddress(std::span<const std::uint32_t> code, std::span<const std::uint32_t> userData, const std::array<std::uint32_t, 3>& numThreads);
 std::size_t HtileDepthClearBytes_nid_no_patch(std::span<const std::uint32_t> code, std::span<const std::uint32_t> userData, const ShaderRecompiler::ShaderComputeStageInfo& compute, std::span<const std::uint32_t> packet, std::uint64_t indirectArguments);
 bool NoteHtileDepthClear(std::uint64_t htileAddress, std::size_t bytes, std::size_t nativeBytes = 0u);
+struct HtileFillNote {
+    std::uint64_t address = 0u;
+    std::uint64_t serial = 0u;
+    std::optional<std::size_t> previousBytes;
+    std::uint64_t previousSerial = 0u;
+    bool previousPending = false;
+};
+bool NoteHtileDepthClear(std::uint64_t htileAddress, std::size_t bytes, std::size_t nativeBytes, HtileFillNote& pending);
+void CommitHtileFill(HtileFillNote& note);
+void DropHtileFill(HtileFillNote& note) noexcept;
+std::size_t RegisteredHtileFillCount();
+class PendingHtileFill {
+public:
+    PendingHtileFill() = default;
+    PendingHtileFill(const PendingHtileFill&) = delete;
+    PendingHtileFill& operator=(const PendingHtileFill&) = delete;
+    ~PendingHtileFill() { DropHtileFill(note); }
+    void Commit() { CommitHtileFill(note); }
+    HtileFillNote note;
+};
+enum class HtileSample { Unknown, Stored, ClearZero, ClearOne };
+HtileSample SampledHtileClear(const GuestTextureResource& resource);
 void NoteCopyDestination(std::uint64_t address, std::size_t bytes);
 void ArmHtileDepthClear(std::uint64_t htileAddress, std::size_t bytes);
 struct HtileClearDispatch {

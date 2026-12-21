@@ -23,4 +23,10 @@ if(BUILD_TESTING)
         set_tests_properties(agc_driver_bda_store_heap_mirror_store_pages_default PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
+    add_test(NAME agc_driver_bda_store_heap_mirror_alias COMMAND agc_driver_bda_store_heap_mirror_tests --alias)
+    set_tests_properties(agc_driver_bda_store_heap_mirror_alias PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30)
+    if(WIN32)
+        set_tests_properties(agc_driver_bda_store_heap_mirror_alias PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
 endif()

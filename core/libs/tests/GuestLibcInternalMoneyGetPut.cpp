@@ -275,6 +275,13 @@ void CheckWidePutHelperEdges() {
         threw = true;
     }
     Require(threw, "_Put rejects a null source with a nonzero count");
+    bool unreadable = false;
+    try {
+        put(GuestLocale::OutputIterator{false, &stream.buffer}, reinterpret_cast<const std::uint16_t*>(std::uintptr_t{0x10}), 1);
+    } catch (const std::invalid_argument&) {
+        unreadable = true;
+    }
+    Require(unreadable, "_Put rejects an unreadable source");
 }
 
 void CheckWideFacetLifecycle(GuestLocale::Facet& facet, std::uint32_t references) {

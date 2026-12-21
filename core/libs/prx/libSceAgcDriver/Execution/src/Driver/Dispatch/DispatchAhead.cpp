@@ -338,6 +338,12 @@ void Driver::resolveGroupAhead(const Submission& submission, const QueueState& l
                 ++stats.unknownWrites;
                 break;
             }
+        } else if (opcode == 0x37 && Pm4::WriteDataToRegister(packet)) {
+            try {
+                Pm4::Execute(packet, scratch);
+            } catch (const std::exception&) {
+                break;
+            }
         } else if (opcode == 0x37 || opcode == 0x49) {
             const auto label = Pm4::DecodeLabelWrite(packet);
             if (!label) break;
