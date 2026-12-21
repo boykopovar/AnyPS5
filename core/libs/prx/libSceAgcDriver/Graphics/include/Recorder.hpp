@@ -263,6 +263,7 @@ public:
     static constexpr std::size_t DrawInputBudget = std::size_t{1024} << 20u;
     static constexpr std::size_t DrawInputEntries = 16384;
     static constexpr std::size_t DrawInputMirrorBudget = std::size_t{512} << 20u;
+    static constexpr std::chrono::milliseconds RefusedMirrorPause{100};
     static bool DrawInputMirrors();
     std::pair<std::size_t, std::size_t> DrawInputBytes() const;
     std::shared_ptr<Buffer> UnwrittenDrawSnapshot(std::uint64_t address, std::size_t bytes, const std::array<std::uint64_t, 3>& stamp, VkDeviceSize* offset = nullptr);
@@ -1271,6 +1272,8 @@ private:
     std::size_t ownedDrawInputs = 0;
     void eraseDrawSnapshot(std::map<DrawSnapshotKey, DrawSnapshot>::iterator entry);
     std::size_t drawInputMirrorBytes = 0;
+    std::chrono::steady_clock::time_point mirrorsRefusedUntil{};
+    std::size_t mirrorsRefusedFrom = 0;
     void dropDrawInputMirror(std::map<DrawSnapshotKey, DrawSnapshot>::iterator entry);
     std::shared_ptr<Buffer> mirrorDrawInput(std::map<DrawSnapshotKey, DrawSnapshot>::iterator entry);
     struct IndexRange {
