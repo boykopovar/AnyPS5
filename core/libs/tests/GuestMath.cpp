@@ -379,6 +379,36 @@ static void CheckSincosErrno() {
     Require(sineFloat == 0.0f && cosineFloat == 1.0f && errno == 0);
 }
 
+static void CheckSincosGuestPointers() {
+    const auto rejectsFaultingInput = [](auto call) {
+        bool caught = false;
+        try { call(); }
+        catch (const std::runtime_error& error) {
+            caught = std::strstr(error.what(), "called with an input the console module faults on") != nullptr;
+        }
+        return caught;
+    };
+    static const double readOnlySine = 7.0;
+    static const double readOnlyCosine = 9.0;
+    auto* const unmappedDouble = reinterpret_cast<double*>(std::uintptr_t{0x10});
+    auto* const unmappedFloat = reinterpret_cast<float*>(std::uintptr_t{0x10});
+    double sine = 5.0;
+    double cosine = 5.0;
+    float sineFloat = 5.0f;
+    float cosineFloat = 5.0f;
+    Require(rejectsFaultingInput([&] { sincos_nid_postfix(7.0, unmappedDouble, &cosine); }));
+    Require(rejectsFaultingInput([&] { sincos_nid_postfix(7.0, &sine, unmappedDouble); }));
+    Require(rejectsFaultingInput([&] { sincosf_nid_postfix(7.0f, unmappedFloat, &cosineFloat); }));
+    Require(rejectsFaultingInput([&] { sincosf_nid_postfix(7.0f, &sineFloat, unmappedFloat); }));
+    Require(rejectsFaultingInput([&] { sincos_nid_postfix(7.0, nullptr, &cosine); }));
+    Require(rejectsFaultingInput([&] { sincosf_nid_postfix(7.0f, &sineFloat, nullptr); }));
+    Require(rejectsFaultingInput([&] { sincos_nid_postfix(INFINITY, unmappedDouble, &cosine); }));
+    Require(rejectsFaultingInput([&] { sincosf_nid_postfix(INFINITY, unmappedFloat, &cosineFloat); }));
+    Require(rejectsFaultingInput([&] { sincos_nid_postfix(7.0, const_cast<double*>(&readOnlySine), &cosine); }));
+    Require(rejectsFaultingInput([&] { sincos_nid_postfix(7.0, &sine, const_cast<double*>(&readOnlyCosine)); }));
+    Require(readOnlySine == 7.0 && readOnlyCosine == 9.0);
+}
+
 template<typename Bits>
 struct ModfCase { Bits input, fraction, integral; unsigned flags; };
 
@@ -5588,6 +5618,8 @@ static void CheckFrexpModfGuestPointers() {
     Require(RejectsKeepingErrno([&] { frexp_nid_postfix(0.0, lockedExponent); }));
     Require(RejectsKeepingErrno([&] { frexpf_nid_postfix(12.0f, unmappedExponent); }));
     Require(RejectsKeepingErrno([&] { frexpf_nid_postfix(INFINITY, lockedExponent); }));
+    Require(RejectsKeepingErrno([&] { frexpl_nid_postfix(12.0L, unmappedExponent); }));
+    Require(RejectsKeepingErrno([&] { frexpl_nid_postfix(0.375L, lockedExponent); }));
     Require(RejectsKeepingErrno([&] { modf_nid_postfix(2.5, reinterpret_cast<double*>(std::uintptr_t{0x10})); }));
     Require(RejectsKeepingErrno([&] { modf_nid_postfix(0.5, const_cast<double*>(&readOnlyDouble)); }));
     Require(RejectsKeepingErrno([&] { modff_nid_postfix(2.5f, reinterpret_cast<float*>(std::uintptr_t{0x10})); }));
@@ -5604,6 +5636,7 @@ static void CheckFrexpModfGuestPointers() {
     int exponent = 0;
     Require(frexp_nid_postfix(12.0, &exponent) == 0.75 && exponent == 4);
     Require(frexpf_nid_postfix(12.0f, &exponent) == 0.75f && exponent == 4);
+    Require(frexpl_nid_postfix(12.0L, &exponent) == 0.75L && exponent == 4);
     double whole = 0.0;
     Require(modf_nid_postfix(-2.5, &whole) == -0.5 && whole == -2.0);
     float wholeFloat = 0.0f;
@@ -5968,6 +6001,7 @@ int main() {
     CheckFegetenv();
     CheckRemquoGuestPointers();
     CheckSincosErrno();
+    CheckSincosGuestPointers();
     CheckLongDouble();
     CheckScalbnErrno();
     CheckAtanConsoleBits();
