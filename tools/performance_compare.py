@@ -1,10 +1,12 @@
 import argparse
 import errno
+from fractions import Fraction
 import io
 import json
 import math
 import os
 import re
+import struct
 import sys
 from pathlib import Path
 
@@ -260,9 +262,6 @@ def compare(baseline, candidate):
             "graphics_track": graphics, "notes": notes}
 
 
-import struct
-
-
 def load_frame_intervals(path):
     text = Path(path).read_text(encoding="utf-8-sig")
     stripped = text.strip()
@@ -343,10 +342,10 @@ def summarize_frame_intervals(intervals_ms):
     mean_ms = total_ms / count
 
     def pct(p):
-        rank = min(count - 1, max(0, math.ceil(p / 100.0 * count) - 1))
+        rank = min(count - 1, max(0, math.ceil(Fraction(str(p)) * count / 100) - 1))
         return ordered[rank]
 
-    one_pct_count = max(1, math.ceil(count * 0.01))
+    one_pct_count = max(1, (count + 99) // 100)
     slowest_mean_ms = math.fsum(ordered[-one_pct_count:]) / one_pct_count
     hitches_50ms = sum(1 for val in ordered if val >= 50.0)
     hitches_100ms = sum(1 for val in ordered if val >= 100.0)
@@ -480,6 +479,7 @@ def compare_images_tiles(img_a, img_b, tile_size=16):
     tiles_y = math.ceil(height_a / tile_size)
     max_tile_mean = -1.0
     worst_tile_xy = [0, 0]
+    tile_means = []
     row_bytes = width_a * 3
     for ty in range(tiles_y):
         y0 = ty * tile_size
@@ -497,6 +497,7 @@ def compare_images_tiles(img_a, img_b, tile_size=16):
                     vb = bytes_b[idx]
                     tile_sum += va - vb if va >= vb else vb - va
             tile_mean = tile_sum / ((x1 - x0) * (y1 - y0) * 3)
+            tile_means.append(tile_mean)
             if tile_mean > max_tile_mean:
                 max_tile_mean = tile_mean
                 worst_tile_xy = [tx, ty]
@@ -505,12 +506,14 @@ def compare_images_tiles(img_a, img_b, tile_size=16):
         "height": height_a,
         "tile_size": tile_size,
         "tile_count": tiles_x * tiles_y,
+        "tiles_x": tiles_x,
         "identical": identical,
         "mean_abs_diff": mean_abs_diff,
         "max_abs_diff": max_abs,
         "psnr_db": psnr_db,
         "max_tile_mean_abs_diff": max_tile_mean,
         "worst_tile_xy": worst_tile_xy,
+        "tile_means": tile_means,
     }
 
 
@@ -526,14 +529,31 @@ def evaluate_visual_triplet(baseline_a, baseline_a2, candidate_b, *, tile_size=1
     img_b = _resolve_image(candidate_b)
     aa2 = compare_images_tiles(img_a, img_a2, tile_size=tile_size)
     ab = compare_images_tiles(img_a, img_b, tile_size=tile_size)
-    threshold_tile = max(aa2["max_tile_mean_abs_diff"] * noise_multiplier, float(min_floor_diff))
-    threshold_frame = max(aa2["mean_abs_diff"] * noise_multiplier, float(min_floor_diff))
-    passed = ab["max_tile_mean_abs_diff"] <= threshold_tile and ab["mean_abs_diff"] <= threshold_frame
+    floor = float(min_floor_diff)
+    tiles_x = aa2["tiles_x"]
+    tile_passed = True
+    worst_tile_threshold = floor
+    worst_tile_diff = -1.0
+    failed_tile_xy = None
+    for index, (noise_mean, cand_mean) in enumerate(zip(aa2["tile_means"], ab["tile_means"])):
+        limit = max(noise_mean * noise_multiplier, floor)
+        if cand_mean > limit:
+            tile_passed = False
+            if cand_mean - limit > worst_tile_diff - worst_tile_threshold or failed_tile_xy is None:
+                worst_tile_diff = cand_mean
+                worst_tile_threshold = limit
+                failed_tile_xy = [index % tiles_x, index // tiles_x]
+        elif failed_tile_xy is None and cand_mean > worst_tile_diff:
+            worst_tile_diff = cand_mean
+            worst_tile_threshold = limit
+    threshold_frame = max(aa2["mean_abs_diff"] * noise_multiplier, floor)
+    passed = tile_passed and ab["mean_abs_diff"] <= threshold_frame
     return {
         "passed": passed,
         "tile_size": tile_size,
-        "threshold_tile_diff": threshold_tile,
+        "threshold_tile_diff": worst_tile_threshold,
         "threshold_frame_diff": threshold_frame,
+        "failed_tile_xy": failed_tile_xy,
         "baseline_noise": aa2,
         "candidate_diff": ab,
     }
@@ -675,6 +695,8 @@ def main(argv=None):
     except (OSError, ValueError, OverflowError, RecursionError) as error:
         parser.exit(2, f"{parser.prog}: {error}\n")
     write_stdout(output)
+    if report.get("visual_triplet") and not report["visual_triplet"]["passed"]:
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":
