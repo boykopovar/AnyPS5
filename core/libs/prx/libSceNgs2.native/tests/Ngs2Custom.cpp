@@ -1636,6 +1636,82 @@ static void TestCustomFilterCodes() {
     calls = {};
 }
 
+#ifndef APS5_NGS2_PS4_LIBRARY
+static void TestCustomPitchShiftState() {
+    const auto system = CreateSystem();
+    const Ngs2BufferAllocator allocator{CountAlloc, CountFree, 0};
+    const ModuleOptionWords pitchShift{SCE_NGS2_CUSTOM_PITCH_SHIFT_OPTION_SIZE, {0}};
+    const ModuleOptionWords pitchShiftSize{16, {0}};
+    const ModuleOptionWords pitchShiftWord{SCE_NGS2_CUSTOM_PITCH_SHIFT_OPTION_SIZE, {1}};
+    const auto check = [&](std::uint32_t rackId, Ngs2CustomRackOption& custom) {
+        for (const auto index : {0u, 1u}) {
+            custom.num_modules = index + 1;
+            if (index != 0) {
+                custom.module[0] = {};
+                custom.module[0].module_id = SCE_NGS2_CUSTOM_MODULE_ID_GAIN;
+            }
+            auto& module = custom.module[index];
+            module = {};
+            module.module_id = SCE_NGS2_CUSTOM_MODULE_ID_PITCH_SHIFT;
+            if (index != 0) module.option = reinterpret_cast<const Ngs2CustomModuleOption*>(&pitchShift);
+
+            Ngs2ContextBufferInfo query{};
+            Require(sceNgs2RackQueryBufferSize(rackId, &custom.rack_option, &query) == SCE_NGS2_OK && query.host_buffer_size != 0);
+            const auto info = Buffer(query);
+
+            for (const auto stateSize : {SCE_NGS2_CUSTOM_PITCH_SHIFT_STATE_SIZE, 16u, 32u, 64u}) {
+                module.state_size = stateSize;
+                if (stateSize == SCE_NGS2_CUSTOM_PITCH_SHIFT_STATE_SIZE) {
+                    Ngs2ContextBufferInfo sizedQuery{};
+                    Require(sceNgs2RackQueryBufferSize(rackId, &custom.rack_option, &sizedQuery) == SCE_NGS2_OK && sizedQuery.host_buffer_size != 0);
+                }
+                allocCalls = 0;
+                uintptr_t rack = 0x1234;
+                Require(sceNgs2RackCreate(system, rackId, &custom.rack_option, &info, &rack) == SCE_NGS2_ERROR_INVALID_STATE_SIZE);
+                Require(rack == 0x1234);
+                Require(sceNgs2RackCreateWithAllocator(system, rackId, &custom.rack_option, &allocator, &rack) == SCE_NGS2_ERROR_INVALID_STATE_SIZE);
+                Require(rack == 0x1234 && allocCalls == 0);
+            }
+
+            module.state_size = SCE_NGS2_CUSTOM_PITCH_SHIFT_STATE_SIZE;
+            for (const auto [badOption, expected] : {
+                     std::pair{&pitchShiftSize, SCE_NGS2_ERROR_INVALID_OPTION_SIZE},
+                     std::pair{&pitchShiftWord, SCE_NGS2_ERROR_INVALID_PITCH_SHIFT_OPTION},
+                 }) {
+                module.option = reinterpret_cast<const Ngs2CustomModuleOption*>(badOption);
+                allocCalls = 0;
+                uintptr_t rack = 0x1234;
+                Require(sceNgs2RackCreate(system, rackId, &custom.rack_option, &info, &rack) == expected);
+                Require(rack == 0x1234);
+                Require(sceNgs2RackCreateWithAllocator(system, rackId, &custom.rack_option, &allocator, &rack) == expected);
+                Require(rack == 0x1234 && allocCalls == 0);
+            }
+
+            module.option = index != 0 ? reinterpret_cast<const Ngs2CustomModuleOption*>(&pitchShift) : nullptr;
+            module.state_size = 0;
+            allocCalls = 0;
+            uintptr_t rack = 0;
+            Require(sceNgs2RackCreate(system, rackId, &custom.rack_option, &info, &rack) == SCE_NGS2_OK && rack != 0);
+            Require(sceNgs2RackDestroy(rack, nullptr) == SCE_NGS2_OK);
+            rack = 0;
+            Require(sceNgs2RackCreateWithAllocator(system, rackId, &custom.rack_option, &allocator, &rack) == SCE_NGS2_OK && rack != 0);
+            Require(allocCalls == 1);
+            Require(sceNgs2RackDestroy(rack, nullptr) == SCE_NGS2_OK);
+        }
+    };
+
+    auto submixer = RackOption(nullptr, 0);
+    submixer.custom_rack_option.rack_option.max_voices = 1;
+    check(SCE_NGS2_RACK_ID_CUSTOM_SUBMIXER, submixer.custom_rack_option);
+
+    auto sampler = CustomSamplerOption(1, 1);
+    sampler.custom_rack_option.rack_option.max_voices = 1;
+    check(SCE_NGS2_RACK_ID_CUSTOM_SAMPLER, sampler.custom_rack_option);
+
+    Require(sceNgs2SystemDestroy(system, nullptr) == SCE_NGS2_OK);
+}
+#endif
+
 static void TestCustomMastering() {
     const auto system = CreateSystem();
     const auto good = MasteringRackOption(2, 1);
@@ -2230,6 +2306,7 @@ int main() {
 #ifndef APS5_NGS2_PS4_LIBRARY
     TestCustomModuleQuery();
     TestCustomFilterCodes();
+    TestCustomPitchShiftState();
 #endif
     TestCustomMastering();
 #ifdef APS5_NGS2_PS4_LIBRARY
