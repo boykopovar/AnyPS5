@@ -1000,17 +1000,27 @@ void APS5_VABI _ZNSt8time_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEEC2ER
 }
 
 std::size_t APS5_VABI _ZNSt8time_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEE7_GetcatEPPKNSt6locale5facetEPKS5__nid_postfix(GuestLocale::Facet** facet, const GuestLocale::Implementation* const* locale) {
-    if (facet != nullptr && *facet == nullptr) {
-        if (locale == nullptr) GuestFault_nid_no_patch(__func__);
-        struct FacetGuard {
-            void* ptr;
-            ~FacetGuard() {
-                if (ptr != nullptr) _ZdlPv_nid_postfix(ptr);
+    if (facet != nullptr) {
+        GuestLocale::Facet* existing = Load<GuestLocale::Facet*>(facet, __func__, "facet pointer");
+        if (existing == nullptr) {
+            if (locale == nullptr) GuestFault_nid_no_patch(__func__);
+            const GuestLocale::Implementation* implementation = Load<const GuestLocale::Implementation*>(locale, __func__, "locale pointer");
+            const char* name = "";
+            if (implementation != nullptr) {
+                name = Load<const char*>(&implementation->name, __func__, "locale name");
+                if (name == nullptr) name = "";
             }
-        } guard{_Znwm_nid_postfix(sizeof(GuestTimeGetWideFacet))};
-        ConstructWideTimeGetFacet(static_cast<GuestLocale::Facet*>(guard.ptr), *locale != nullptr ? (*locale)->name : "", 0, __func__);
-        *facet = static_cast<GuestLocale::Facet*>(guard.ptr);
-        guard.ptr = nullptr;
+            struct FacetGuard {
+                void* ptr;
+                ~FacetGuard() {
+                    if (ptr != nullptr) _ZdlPv_nid_postfix(ptr);
+                }
+            } guard{_Znwm_nid_postfix(sizeof(GuestTimeGetWideFacet))};
+            ConstructWideTimeGetFacet(static_cast<GuestLocale::Facet*>(guard.ptr), name, 0, __func__);
+            auto* object = static_cast<GuestLocale::Facet*>(guard.ptr);
+            Store(facet, object, __func__, "facet pointer");
+            guard.ptr = nullptr;
+        }
     }
     return 5;
 }

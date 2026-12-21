@@ -239,6 +239,23 @@ void CheckB2AdditionalCtorsAndGetcat(bool hasLibrary) {
         const std::size_t freesBefore = g_freeCount;
         Require(Throws([&] { _ZNSt8time_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEE7_GetcatEPPKNSt6locale5facetEPKS5__nid_postfix(&badFacet, &badPtr); }), "wide time_get _Getcat rejects non-C locale");
         Require(badFacet == nullptr && g_freeCount == freesBefore + 1, "wide time_get _Getcat frees allocation on error without writing output");
+        GuestLocale::Facet* unreadableSlot = nullptr;
+        Require(Throws([&] {
+            _ZNSt8time_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEE7_GetcatEPPKNSt6locale5facetEPKS5__nid_postfix(
+                reinterpret_cast<GuestLocale::Facet**>(std::uintptr_t{0x10}), &classicPtr);
+        }), "wide time_get _Getcat rejects an unreadable facet slot");
+        Require(Throws([&] {
+            _ZNSt8time_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEE7_GetcatEPPKNSt6locale5facetEPKS5__nid_postfix(
+                &unreadableSlot, reinterpret_cast<const GuestLocale::Implementation* const*>(std::uintptr_t{0x10}));
+        }), "wide time_get _Getcat rejects an unreadable locale pointer");
+        const GuestLocale::Implementation* unreadableLocale =
+            reinterpret_cast<const GuestLocale::Implementation*>(std::uintptr_t{0x10});
+        Require(Throws([&] {
+            _ZNSt8time_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEE7_GetcatEPPKNSt6locale5facetEPKS5__nid_postfix(
+                &unreadableSlot, &unreadableLocale);
+        }), "wide time_get _Getcat rejects an unreadable locale implementation");
+        Require(unreadableSlot == nullptr && g_freeCount == freesBefore + 1,
+            "wide time_get _Getcat leaves the slot untouched on unreadable pointers");
     }
 
     {
