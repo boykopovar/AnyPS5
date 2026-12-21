@@ -143,10 +143,12 @@ class KnownTests(unittest.TestCase):
     def test_write_known_after_one_family_preserves_unrun_findings(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "known.tsv"
-            path.write_text("libc-pass\tdiff\tnow matches\nlibc-change\tdiff\tkeep reason\nkernel-case\tcrash\tunrun reason\nskipped-case\tskip\tenvironment\n",
+            path.write_text("libc-unobserved\tdiff\tpreserve\nlibc-pass\tdiff\tnow matches\nlibc-change\tdiff\tkeep reason\nkernel-case\tcrash\tunrun reason\nskipped-case\tskip\tenvironment\n",
                             encoding="utf-8")
             golden = Path(directory) / "libc.golden.tsv"
-            golden.write_text("".join(f"{case}\tlib\tf\t-\tret\tok\t1\t-\n" for case in ("libc-pass", "libc-change", "libc-new", "skipped-case")), encoding="utf-8")
+            cases = ("libc-pass", "libc-change", "libc-new", "skipped-case")
+            rows = "".join(f"{case}\tlib\tf\t-\tret\tok\t1\t-\n" for case in cases)
+            golden.write_text(rows + "libc-unobserved\tlib\tf\t-\tnone\tok\t0\t-\n", encoding="utf-8")
             findings = {"libc-change": ("throw", "new detail"), "libc-new": ("diff", "new finding")}
             with mock.patch.object(library_oracle, "fetch", return_value=golden) as fetch, \
                  mock.patch.object(library_oracle, "replay", return_value=(findings, {"libc-pass"}, "compared 3")) as replay, \
@@ -157,6 +159,7 @@ class KnownTests(unittest.TestCase):
             self.assertEqual(replay.call_args.args[3], {"skipped-case"})
             self.assertEqual(library_oracle.load_known(path), {
                 "kernel-case": ("crash", "unrun reason"),
+                "libc-unobserved": ("diff", "preserve"),
                 "libc-change": ("throw", "keep reason"),
                 "libc-new": ("diff", ""),
                 "skipped-case": ("skip", "environment"),
