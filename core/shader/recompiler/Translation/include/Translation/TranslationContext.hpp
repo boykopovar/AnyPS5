@@ -97,7 +97,7 @@ private:
     void trackInactiveExecHalves(const RdnaInstruction& inst);
     IrF32 applyF32ResultModifiers(const RdnaOperand& operand, IrF32 value);
     IrValue& f32OverflowBits(IrValue& sign);
-    IrF32 scaleF32Result(std::uint32_t omod, IrF32 value);
+    IrF32 scaleF32Result(std::uint32_t omod, IrF32 value, bool followsRoundMode);
     IrU32 scaleF16Bits(std::uint32_t omod, IrU32 bits, bool followsRoundMode);
     IrValue& scaleF64Result(std::uint32_t omod, IrValue& value);
     bool outputModifierApplies(std::uint32_t denormalShift) const;
@@ -140,8 +140,10 @@ private:
     IrValue& invalidOperationF32(std::initializer_list<IrValue*> sources, IrValue& invalidProduct);
     std::array<IrU32, 2> quietNan64(const std::array<IrU32, 2>& bits);
     IrValue& ldexpF64(const std::array<IrU32, 2>& argument, IrValue& exponent);
+    std::array<IrU32, 2> flushTinyLdexpF64(const std::array<IrU32, 2>& argument, IrValue& exponent, std::array<IrU32, 2> result);
     std::array<IrU32, 2> readU32Pair(const RdnaOperand& operand);
     IrU64 readU64(const RdnaOperand& operand);
+    IrU64 readSignModifiedU64(const RdnaOperand& operand);
     std::array<IrU32, 2> readF64Bits(const RdnaOperand& operand);
     std::array<IrU32, 2> flushF64Bits(const std::array<IrU32, 2>& bits, std::uint32_t keepBit);
     IrValue& flushTinyF64Result(IrOpcode opcode, IrValue& lhs, IrValue& rhs, IrValue* addend, IrValue& result, std::uint32_t rounding);
