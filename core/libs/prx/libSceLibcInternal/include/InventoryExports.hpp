@@ -34,7 +34,6 @@ int APS5_VABI libSceLibcInternalInventory_034_nid_no_patch();
 int APS5_VABI libSceLibcInternalInventory_035_nid_no_patch();
 int APS5_VABI libSceLibcInternalInventory_036_nid_no_patch();
 int APS5_VABI libSceLibcInternalInventory_037_nid_no_patch();
-int APS5_VABI libSceLibcInternalInventory_038_nid_no_patch();
 int APS5_VABI libSceLibcInternalInventory_040_nid_no_patch();
 int APS5_VABI libSceLibcInternalInventory_041_nid_no_patch();
 std::streamsize APS5_VABI libSceLibcInternalInventory_047_nid_no_patch(std::basic_streambuf<char>*);

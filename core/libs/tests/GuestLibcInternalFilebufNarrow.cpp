@@ -495,6 +495,16 @@ void CheckEndwriteWritesShiftSequence() {
         "unshift receives the filebuf conversion state and an 8-byte buffer");
     Require(SameBytes(object, expected), "a completed unshift clears only the pending flag");
     Require(ReadWholeFile(stream) == "end", "_Endwrite writes the shift sequence to the file");
+
+    for (const unsigned char flag : {2, 0xff}) {
+        ResetProbes();
+        object = MakeWriter(&stream);
+        object.wroteSome = flag;
+        unshiftSteps = {{0, 0, "", -1}};
+        Require(_ZNSt13basic_filebufIcSt11char_traitsIcEE9_EndwriteEv_nid_postfix(&object) && object.wroteSome == 0 &&
+            calls == std::vector<std::string>({"overflow -1", "always_noconv", "unshift"}),
+            "_Endwrite starts for any pending flag that is not zero");
+    }
 }
 
 void CheckEndwritePartialSteps() {

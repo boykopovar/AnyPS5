@@ -1453,6 +1453,25 @@ if(BUILD_TESTING)
 endif()
 
 if(BUILD_TESTING)
+    add_test_executable(guest_libc_internal_filebuf_wide_tests ${LIBS_INCLUDE_DIR}/tests/GuestLibcInternalFilebufWide.cpp)
+    target_include_directories(guest_libc_internal_filebuf_wide_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_libc_internal_filebuf_wide_tests PRIVATE libSceLibcInternal libkernel libc)
+    configure_windows_unwind(guest_libc_internal_filebuf_wide_tests)
+    add_test(NAME guest_libc_internal_filebuf_wide COMMAND guest_libc_internal_filebuf_wide_tests)
+    add_test(NAME guest_libc_internal_filebuf_wide_terminate_unshift COMMAND guest_libc_internal_filebuf_wide_tests --terminate-unshift)
+    add_test(NAME guest_libc_internal_filebuf_wide_terminate_release COMMAND guest_libc_internal_filebuf_wide_tests --terminate-release)
+    add_test(NAME guest_libc_internal_filebuf_wide_terminate_missing COMMAND guest_libc_internal_filebuf_wide_tests --terminate-missing)
+    set_tests_properties(guest_libc_internal_filebuf_wide guest_libc_internal_filebuf_wide_terminate_unshift
+        guest_libc_internal_filebuf_wide_terminate_release guest_libc_internal_filebuf_wide_terminate_missing PROPERTIES TIMEOUT 20)
+    if(WIN32)
+        set_tests_properties(guest_libc_internal_filebuf_wide guest_libc_internal_filebuf_wide_terminate_unshift
+            guest_libc_internal_filebuf_wide_terminate_release guest_libc_internal_filebuf_wide_terminate_missing
+            PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceLibcInternal>")
+    endif()
+endif()
+
+if(BUILD_TESTING)
     add_test_executable(guest_libc_internal_streambuf_transfer_tests ${LIBS_INCLUDE_DIR}/tests/GuestLibcInternalStreambufTransfer.cpp)
     target_include_directories(guest_libc_internal_streambuf_transfer_tests PRIVATE ${LIBS_INCLUDE_DIR})
     target_link_libraries(guest_libc_internal_streambuf_transfer_tests PRIVATE libSceLibcInternal libkernel libc)

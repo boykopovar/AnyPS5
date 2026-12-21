@@ -131,11 +131,6 @@ int APS5_VABI libSceLibcInternalInventory_037_nid_no_patch() {
 }
 APS5_EXPORT("NeiFvKblpZM", libSceLibcInternalInventory_037_nid_no_patch);
 
-int APS5_VABI libSceLibcInternalInventory_038_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-}
-APS5_EXPORT("JJ-mkOhdook", libSceLibcInternalInventory_038_nid_no_patch);
-
 int APS5_VABI libSceLibcInternalInventory_040_nid_no_patch() {
     NotImplemented_nid_no_patch(__func__);
 }
