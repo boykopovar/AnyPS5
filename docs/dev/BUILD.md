@@ -310,14 +310,14 @@ The AGC driver's hot paths (the queue worker, the draw finisher and the draw com
 
 ## Save transaction restart check
 
-When changing save preparation, commit or unmount, run this optional check from the repository root with a full Linux build configured with `BUILD_TESTING=ON`:
+When changing save preparation, commit or unmount, run this check from the repository root with a full Linux build configured with `BUILD_TESTING=ON`:
 
 ```sh
 cmake --build build --target guest_savedata_backup_recovery_tests
 build/tests/guest_savedata_backup_recovery_tests transactions
 ```
 
-Each case writes two temporary saves and reopens them in a fresh process. The output shows which version survived in each slot. For example, `commit-a: first-0 old-1` means that committing A left B unchanged and invalidating both mounts discarded later writes. The check also covers a shared resource, committing B, and skipping commit with both ordinary and invalidating unmounts. It checks the current mode-zero transaction rules and runs outside the default CTest suite.
+Each case writes two temporary saves and reopens them in a fresh process. The output shows which version survived in each slot. For example, `commit-a: first-0 old-1` means that committing A left B unchanged and invalidating both mounts discarded later writes. The check also covers a shared resource, committing B, and skipping commit with both ordinary and invalidating unmounts. It checks the current mode-zero transaction rules. CTest runs it as `guest_savedata_backup_recovery_transactions`.
 
 ## HTTP locale tests
 
