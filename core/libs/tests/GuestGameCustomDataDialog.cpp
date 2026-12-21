@@ -1,6 +1,8 @@
 #include "prx/libSceGameCustomDataDialog/include/Api.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceUserService/UserService.hpp"
+#include "prx/libSceCommonDialog/include/Api.hpp"
+#include "prx/libSceCommonDialog/include/DialogUse.hpp"
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
@@ -16,6 +18,8 @@ void Require(bool value) { if (!value) std::abort(); }
 constexpr int kStatusNone = 0;
 constexpr int kStatusInitialized = 1;
 constexpr int kStatusFinished = 3;
+constexpr int kErrNotSystemInitialized = static_cast<int>(0x80B80001);
+constexpr int kErrBusy = static_cast<int>(0x80B80008);
 constexpr int kErrNotInitialized = static_cast<int>(0x80B80003);
 constexpr int kErrAlreadyInitialized = static_cast<int>(0x80B80004);
 constexpr int kErrNotFinished = static_cast<int>(0x80B80005);
@@ -281,7 +285,9 @@ void RequireVariant(OpenFn open, GetResultFn getResult, const void* ids, const v
     Require(getResult(&result) == kErrNotInitialized);
 
     Require(sceGameCustomDataDialogInitialize() == 0);
+    Require(sceCommonDialogIsUsed());
     Require(sceGameCustomDataDialogInitialize() == kErrAlreadyInitialized);
+    Require(sceCommonDialogIsUsed());
     Require(sceGameCustomDataDialogClose() == kErrNotRunning);
     Require(getResult(&result) == kErrNotFinished);
     result.reserved[31] = 1;
@@ -348,6 +354,22 @@ void RequireVariant(OpenFn open, GetResultFn getResult, const void* ids, const v
     Require(sceGameCustomDataDialogUpdateStatus() == kStatusNone);
 }
 
+void RequireCommonDialogPreconditions() {
+    Require(sceGameCustomDataDialogInitialize() == kErrNotSystemInitialized);
+    Require(sceGameCustomDataDialogGetStatus() == kStatusNone && !sceCommonDialogIsUsed());
+    Require(sceCommonDialogInitialize() == 0);
+
+    Require(CommonDialogAcquire_nid_no_patch());
+    Require(sceGameCustomDataDialogInitialize() == kErrBusy);
+    Require(sceCommonDialogIsUsed());
+    Require(sceGameCustomDataDialogGetStatus() == kStatusNone);
+    CommonDialogRelease_nid_no_patch();
+
+    Require(sceGameCustomDataDialogInitialize() == 0 && sceCommonDialogIsUsed());
+    Require(!CommonDialogAcquire_nid_no_patch());
+    Require(sceGameCustomDataDialogTerminate() == 0 && !sceCommonDialogIsUsed());
+}
+
 }
 
 int main() {
@@ -355,6 +377,7 @@ int main() {
     Require(sceGameCustomDataDialogClose() == kErrNotInitialized);
     Require(sceGameCustomDataDialogGetStatus() == kStatusNone);
     Require(sceGameCustomDataDialogUpdateStatus() == kStatusNone);
+    RequireCommonDialogPreconditions();
 
     Require(sceUserServiceInitialize(nullptr) == 0);
     RequireVariant(sceGameCustomDataDialogOpenA, sceGameCustomDataDialogGetResultA, kAccountIds, kOnlineIds, kAccountSentListBytes);

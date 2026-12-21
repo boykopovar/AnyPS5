@@ -8,10 +8,12 @@
 #include <cstddef>
 #include <cstdint>
 #include <iterator>
+#include <mutex>
 #include <string>
 #include "SceTypes.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libSceCommonDialog/CommonDialog.hpp"
+#include "prx/libSceCommonDialog/include/DialogUse.hpp"
 #include "prx/libSceUserService/UserService.hpp"
 
 namespace {
@@ -146,6 +148,7 @@ struct OnlineIdRecipients {
 
 std::atomic<int> g_status{COMMON_DIALOG_STATUS_NONE};
 std::atomic<void*> g_callbackArg{nullptr};
+std::mutex g_mutex;
 
 template <typename T>
 bool CopyIn(T& destination, const void* source) {
@@ -261,11 +264,10 @@ int Open(const void* guestParam) {
     if (g_status.load() == COMMON_DIALOG_STATUS_NONE) return COMMON_DIALOG_ERROR_NOT_INITIALIZED;
     GameCustomDataDialogParam param{};
     if (const int error = CheckParam<Recipients>(guestParam, param); error != COMMON_DIALOG_OK) return error;
+    std::lock_guard lock(g_mutex);
+    if (g_status.load() == COMMON_DIALOG_STATUS_NONE) return COMMON_DIALOG_ERROR_NOT_INITIALIZED;
     g_callbackArg = param.callbackArg;
-    int status = g_status.load();
-    do {
-        if (status == COMMON_DIALOG_STATUS_NONE) return COMMON_DIALOG_ERROR_NOT_INITIALIZED;
-    } while (!g_status.compare_exchange_weak(status, COMMON_DIALOG_STATUS_FINISHED));
+    g_status.store(COMMON_DIALOG_STATUS_FINISHED);
     return COMMON_DIALOG_OK;
 }
 
@@ -292,8 +294,11 @@ int GetResult(void* guestResult) {
 extern "C" {
 
 int APS5_VABI sceGameCustomDataDialogInitialize(void) {
-    int expected = COMMON_DIALOG_STATUS_NONE;
-    if (!g_status.compare_exchange_strong(expected, COMMON_DIALOG_STATUS_INITIALIZED)) return COMMON_DIALOG_ERROR_ALREADY_INITIALIZED;
+    std::lock_guard lock(g_mutex);
+    if (!CommonDialogSystemInitialized_nid_no_patch()) return COMMON_DIALOG_ERROR_NOT_SYSTEM_INITIALIZED;
+    if (g_status.load() != COMMON_DIALOG_STATUS_NONE) return COMMON_DIALOG_ERROR_ALREADY_INITIALIZED;
+    if (!CommonDialogAcquire_nid_no_patch()) return COMMON_DIALOG_ERROR_BUSY;
+    g_status.store(COMMON_DIALOG_STATUS_INITIALIZED);
     return 0;
 }
 
@@ -319,7 +324,10 @@ int APS5_VABI sceGameCustomDataDialogClose(void) {
 }
 
 int APS5_VABI sceGameCustomDataDialogTerminate(void) {
-    if (g_status.exchange(COMMON_DIALOG_STATUS_NONE) == COMMON_DIALOG_STATUS_NONE) return COMMON_DIALOG_ERROR_NOT_INITIALIZED;
+    std::lock_guard lock(g_mutex);
+    if (g_status.load() == COMMON_DIALOG_STATUS_NONE) return COMMON_DIALOG_ERROR_NOT_INITIALIZED;
+    g_status.store(COMMON_DIALOG_STATUS_NONE);
+    CommonDialogRelease_nid_no_patch();
     return 0;
 }
 
