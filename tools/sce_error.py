@@ -153,7 +153,8 @@ def scan_file(path, prx_root, repo_root):
     for line_no, line in enumerate(text.splitlines(), 1):
         if not any(token in line for token in ("0x8", "0X8", "-", "SCE_KERNEL_ERROR_")):
             continue
-        match = CONST_DECL.match(line) or DEFINE_DECL.match(line) or ENUM_DECL.match(line)
+        declaration = line.partition("//")[0]
+        match = CONST_DECL.match(declaration) or DEFINE_DECL.match(declaration) or ENUM_DECL.match(declaration)
         if match is None:
             continue
         name = match.group("name")

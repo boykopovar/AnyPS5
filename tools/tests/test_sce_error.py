@@ -144,6 +144,24 @@ class SceErrorScanAndCliTests(unittest.TestCase):
             self.assertEqual(item["decoded"]["code"], "0x80AA0001")
             self.assertEqual(item["matches"][0]["name"], "SCE_ALPHA_ERROR_INVALID")
 
+    def test_cli_finds_declarations_with_line_comments(self):
+        path = self.root / "libSceAlpha" / "Comments.hpp"
+        path.write_text(
+            "constexpr int SAVE_DATA_ERROR_ALREADY_INITIALIZED = -2137063419;  // 0x809F0005\n"
+            "#define SCE_ALPHA_ERROR_IO (0x80AA0011) // I/O error\n"
+            "enum Errors {\n"
+            "    SCE_ALPHA_ERROR_TIMEOUT = 0x80AA0012, // timeout\n"
+            "    // SCE_ALPHA_ERROR_IGNORED = 0x80AA0012,\n"
+            "};\n",
+            encoding="utf-8",
+        )
+        result = json.loads(self.run_cli("--json", "0x809F0005", "0x80AA0011", "0x80AA0012"))
+        self.assertEqual(
+            [[(match["name"], match["line"]) for match in row["matches"]] for row in result],
+            [[("SAVE_DATA_ERROR_ALREADY_INITIALIZED", 1)], [("SCE_ALPHA_ERROR_IO", 2)],
+             [("SCE_ALPHA_ERROR_TIMEOUT", 4)]],
+        )
+
     def test_cli_reports_facility_owner_when_subcode_missing(self):
         text = self.run_cli("0x80AA00FF")
         self.assertIn("facility 0x0AA", text)
