@@ -2227,7 +2227,7 @@ std::string splitRegisterName(std::uint32_t reg) {
     }
 }
 
-std::optional<std::uint32_t> calleeRegisterReadAfterCall(const RdnaProgram& program, std::uint32_t callIndex, const SplitRegisters& written, std::uint32_t waveSize) {
+std::vector<SplitRegisters> splitLiveIn(const RdnaProgram& program, std::uint32_t waveSize, std::span<const std::uint32_t> sccReaders = {}) {
     const auto size = static_cast<std::uint32_t>(program.instructions.size());
     std::vector<SplitRegisters> reads(size), kills(size), live(size);
     std::vector<std::array<std::uint32_t, 2>> next(size, {size, size});
@@ -2235,6 +2235,7 @@ std::optional<std::uint32_t> calleeRegisterReadAfterCall(const RdnaProgram& prog
         const auto& instruction = program.instructions[index];
         reads[index] = splitReads(instruction, waveSize);
         kills[index] = splitKills(instruction, waveSize);
+        if (std::find(sccReaders.begin(), sccReaders.end(), index) != sccReaders.end()) reads[index][SplitScc] = true;
         if (instruction.op == RdnaOpcode::SEndpgm || instruction.op == RdnaOpcode::SCodeEnd) continue;
         if (IsDirectBranchOpcode(instruction.op)) {
             const auto target = instructionIndexOfProgramCounter(program, instruction.branchTarget);
@@ -2259,6 +2260,12 @@ std::optional<std::uint32_t> calleeRegisterReadAfterCall(const RdnaProgram& prog
             }
         }
     }
+    return live;
+}
+
+std::optional<std::uint32_t> calleeRegisterReadAfterCall(const RdnaProgram& program, std::uint32_t callIndex, const SplitRegisters& written, std::uint32_t waveSize) {
+    const auto size = static_cast<std::uint32_t>(program.instructions.size());
+    const auto live = splitLiveIn(program, waveSize);
     if (callIndex + 1u >= size) return std::nullopt;
     const auto clobbered = live[callIndex + 1u] & written;
     for (std::uint32_t reg = 0; reg < clobbered.size(); ++reg) {
@@ -2708,6 +2715,22 @@ std::optional<MergedTableCalls> MergeTableCalls(const RdnaProgram& program, std:
         return std::nullopt;
     };
     if (!TableCallSitesMergeable(program, calls, refusal)) return std::nullopt;
+    const bool calleeReadsScc = std::any_of(callees.begin(), callees.end(), [](const TableCallee& callee) {
+        RdnaProgram calleeProgram{callee.code, {}};
+        for (std::uint32_t word = 0; word < callee.code.size();) {
+            calleeProgram.instructions.push_back(DecodeRdnaInstruction(word * 4u, callee.code, word));
+            word += std::max(calleeProgram.instructions.back().wordCount, 1u);
+        }
+        return !calleeProgram.instructions.empty() && splitLiveIn(calleeProgram, 64u)[0][SplitScc];
+    });
+    if (calleeReadsScc) {
+        std::vector<std::uint32_t> callIndices;
+        for (const auto& call : calls) callIndices.push_back(instructionIndexOfProgramCounter(program, call.programCounter));
+        const auto live = splitLiveIn(program, 64u, callIndices);
+        for (std::size_t site = 0; site < calls.size(); ++site) {
+            if (callIndices[site] + 1u < live.size() && live[callIndices[site] + 1u][SplitScc]) return refuse("a callee reads SCC on entry and SCC reaches a table call unwritten from the return of the call at program counter " + toHexString(calls[site].programCounter) + ", but the merged return compares overwrite it");
+        }
+    }
     const auto end = instructionEndProgramCounter(program.instructions.back()) / 4u;
     std::vector<std::uint32_t> sites;
     for (const auto& call : calls) sites.push_back(call.programCounter / 4u);

@@ -221,6 +221,19 @@ void CheckMergedTableCalls() {
         if (written) Check(sccMerged.has_value(), "table calls whose SCC is written before the s_cbranch_scc1 do not merge: " + refusal);
         else Check(!sccMerged.has_value() && refusal.find("SCC is read after the table call") != std::string::npos, "table calls followed by an SCC read merged: " + refusal);
     }
+    const std::vector<TableCallee> sccCallees{{0x1000u, {0x85000201u, 0x4a020285u, 0xbe80200eu}}, callees[1]};
+    auto openLoop = loop;
+    std::replace(openLoop.begin(), openLoop.end(), 0x8f148414u, 0xbf800000u);
+    std::replace(openLoop.begin(), openLoop.end(), 0x28000000u, 0xfa000000u);
+    auto open = openLoop;
+    open.insert(open.end(), openLoop.begin(), openLoop.end());
+    open.push_back(0xbf810000u);
+    const auto openProgram = RdnaInstructionDecoder{}.Decode(open);
+    const auto openCalls = FindTableCalls(openProgram, SwappcInfo{false, 0u, 16u});
+    Check(openCalls.size() == 2u, "the caller whose loops read a fixed table entry holds " + std::to_string(openCalls.size()) + " table calls, not 2");
+    Check(MergeTableCalls(program, calls, sccCallees, false, refusal).has_value(), "a callee reading SCC on entry blocks the merge although each loop writes SCC before its call: " + refusal);
+    Check(!MergeTableCalls(openProgram, openCalls, sccCallees, false, refusal).has_value() && refusal.find("a callee reads SCC on entry") != std::string::npos, "a callee reading SCC on entry merged although SCC reaches a call unwritten: " + refusal);
+    Check(MergeTableCalls(openProgram, openCalls, callees, false, refusal).has_value(), "callees that write SCC before reading it do not merge: " + refusal);
     auto far = loop;
     far.insert(far.end(), 0x8000u, 0xbf800000u);
     far.insert(far.end(), loop.begin(), loop.end());
