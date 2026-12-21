@@ -182,6 +182,7 @@ TextureKey MakeTextureKey(VkDevice device, std::span<const std::uint32_t> words,
     std::copy(words.begin(), words.end(), key.words.begin());
     key.words[5] &= ~((0xfffu << 8u) | (1u << 25u));
     key.words[6] &= ~0xffu;
+    ClearIgnoredTextureFields(key.words);
     return key;
 }
 

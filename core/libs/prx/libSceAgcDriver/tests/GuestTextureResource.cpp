@@ -1048,6 +1048,23 @@ void RunGuestTextureResourceTests() {
         one.*field = 1;
         Require(SampledTexturesShareEntry(pack(base), pack(one)), "a T# differing in one streaming-feedback field must share a sampled texture entry");
     }
+    Fields layeredTwoD = base;
+    layeredTwoD.baseArray = 1;
+    Require(SampledTexturesShareEntry(pack(base), pack(layeredTwoD)), "2D T#s differing only in the ignored BASE_ARRAY must share a sampled texture entry");
+    Fields line = base;
+    line.typeRaw = 8;
+    line.height = 1;
+    Fields tallLine = line;
+    tallLine.height = 4;
+    tallLine.depth = 2;
+    tallLine.baseArray = 1;
+    Require(SampledTexturesShareEntry(pack(line), pack(tallLine)), "1D T#s differing only in the ignored HEIGHT, DEPTH and BASE_ARRAY must share a sampled texture entry");
+    Fields slices = base;
+    slices.typeRaw = 13;
+    slices.depth = 2;
+    Fields laterSlice = slices;
+    laterSlice.baseArray = 1;
+    Require(!SampledTexturesShareEntry(pack(slices), pack(laterSlice)), "2D array T#s with different BASE_ARRAY must not share a sampled texture entry");
     Fields moved = streamed;
     moved.base40 = base.base40 + 1;
     Require(!SampledTexturesShareEntry(pack(base), pack(moved)), "T#s with different base addresses must not share a sampled texture entry");

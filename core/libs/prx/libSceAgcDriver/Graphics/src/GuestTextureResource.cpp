@@ -218,6 +218,16 @@ bool IsNullSampledTextureResource(std::span<const std::uint32_t> words) {
     return format == 0u || format == 0x1ffu;
 }
 
+void ClearIgnoredTextureFields(std::span<std::uint32_t, 8> words) {
+    const auto typeRaw = (words[3] >> 28u) & 0xfu;
+    const auto format = (words[1] >> 20u) & 0x1ffu;
+    if (ShaderRecompiler::GcnGuestShaders() || (typeRaw != 8u && typeRaw != 9u) || ShaderRecompiler::IsFmaskTextureFormat(static_cast<ShaderRecompiler::IrBufferFormat>(format))) return;
+    words[4] &= ~(0x1fffu << 16u);
+    if (typeRaw != 8u) return;
+    words[2] &= ~(0x3fffu << 14u);
+    words[4] &= ~0x1fffu;
+}
+
 GuestTextureResource DecodeTextureResource(std::span<const std::uint32_t> descriptor) {
     Require(descriptor.size() == 8, "guest texture descriptor must contain 8 dwords");
     const bool gcn = ShaderRecompiler::GcnGuestShaders();
@@ -225,6 +235,7 @@ GuestTextureResource DecodeTextureResource(std::span<const std::uint32_t> descri
     std::copy(descriptor.begin(), descriptor.end(), local.begin());
     const auto gcnTiling = gcn ? local[7] : 0u;
     if (gcn) local[6] = local[7] = 0u;
+    ClearIgnoredTextureFields(local);
     const std::span<const std::uint32_t> words(local);
 
     auto baseAddress = descriptorBase(words) << 8u;
@@ -233,7 +244,7 @@ GuestTextureResource DecodeTextureResource(std::span<const std::uint32_t> descri
     const auto minLod = (words[1] >> 8u) & 0xfffu;
     const auto format = (words[1] >> 20u) & 0x1ffu;
     const auto width = (((words[1] >> 30u) & 0x3u) | (((words[2] >> 0u) & 0xfffu) << 2u)) + 1u;
-    auto height = ((words[2] >> 14u) & 0x3fffu) + 1u;
+    const auto height = ((words[2] >> 14u) & 0x3fffu) + 1u;
 
     const auto dstSelX = (words[3] >> 0u) & 0x7u;
     const auto dstSelY = (words[3] >> 3u) & 0x7u;
@@ -246,7 +257,7 @@ GuestTextureResource DecodeTextureResource(std::span<const std::uint32_t> descri
     const auto typeRaw = (words[3] >> 28u) & 0xfu;
 
     auto depth = (words[4] >> 0u) & 0x1fffu;
-    auto baseArray = (words[4] >> 16u) & 0x1fffu;
+    const auto baseArray = (words[4] >> 16u) & 0x1fffu;
 
     const auto arrayPitch = (words[5] >> 0u) & 0xfu;
     auto maxMip = (words[5] >> 4u) & 0xfu;
@@ -302,16 +313,6 @@ GuestTextureResource DecodeTextureResource(std::span<const std::uint32_t> descri
     Require(baseLevel <= lastLevel, "guest texture descriptor has a base mip level past its last mip level");
 
     const bool fmask = ShaderRecompiler::IsFmaskTextureFormat(static_cast<ShaderRecompiler::IrBufferFormat>(format));
-    if (!gcn && !fmask && (typeRaw == 8u || typeRaw == 9u)) {
-        baseArray = 0;
-        local[4] &= ~(0x1fffu << 16u);
-    }
-    if (!gcn && typeRaw == 8u) {
-        height = 1u;
-        depth = 0u;
-        local[2] &= ~(0x3fffu << 14u);
-        local[4] &= ~0x1fffu;
-    }
     const auto fmaskLayout = ShaderRecompiler::FmaskLayoutOf(static_cast<ShaderRecompiler::IrBufferFormat>(format));
     if (fmask) {
         Require(fmaskLayout.has_value(), "guest FMASK format is not implemented");
