@@ -816,7 +816,6 @@ int APS5_VABI sceGnmDingDong(std::uint32_t id, std::uint32_t nextOffsetInDwords)
 }
 
 int APS5_VABI sceGnmDisableMipStatsReport() {
-    NotImplemented_nid_no_patch(__func__);
     return 0;
 }
 
@@ -855,9 +854,28 @@ int APS5_VABI sceGnmRequestFlipAndSubmitDone() {
     return 0;
 }
 
-int APS5_VABI sceGnmRequestMipStatsReportAndReset() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+namespace {
+
+constexpr int MipStatsReportUnaligned = static_cast<int>(0x80000001u);
+constexpr int MipStatsReportWrongSize = static_cast<int>(0x80000002u);
+constexpr std::uint32_t MipStatsReportBytes = 0x1040;
+constexpr std::uint32_t MipStatsShortReportBytes = 0x1000;
+
+std::atomic<bool> g_mipStatsReportSetUp{false};
+
+int MipStatsReport(const void* reportBuffer, std::uint32_t reportSize) {
+    if (!reportBuffer) NotImplemented_nid_no_patch("sceGnmSetupMipStatsReport and sceGnmRequestMipStatsReportAndReset for a report buffer that is missing");
+    const bool aligned = reinterpret_cast<std::uintptr_t>(reportBuffer) % 64 == 0;
+    if (reportSize == MipStatsReportBytes) return aligned ? 0 : MipStatsReportUnaligned;
+    if (aligned && reportSize == MipStatsShortReportBytes) return MipStatsReportWrongSize;
+    NotImplemented_nid_no_patch("sceGnmSetupMipStatsReport and sceGnmRequestMipStatsReportAndReset for a size other than 0x1040 and 0x1000, or an address that is not 64-byte aligned with a size other than 0x1040");
+}
+
+}
+
+int APS5_VABI sceGnmRequestMipStatsReportAndReset(void* reportBuffer, std::uint32_t reportSize) {
+    if (!g_mipStatsReportSetUp.load()) NotImplemented_nid_no_patch("sceGnmRequestMipStatsReportAndReset before a setup");
+    return MipStatsReport(reportBuffer, reportSize);
 }
 
 int APS5_VABI sceGnmSetGsRingSizes(std::uint32_t esgsRingSize, std::uint32_t gsvsRingSize) {
@@ -870,9 +888,10 @@ int APS5_VABI sceGnmSetGsRingSizes(std::uint32_t esgsRingSize, std::uint32_t gsv
     return 0;
 }
 
-int APS5_VABI sceGnmSetupMipStatsReport() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceGnmSetupMipStatsReport(void* reportBuffer, std::uint32_t reportSize) {
+    const int result = MipStatsReport(reportBuffer, reportSize);
+    if (result == 0) g_mipStatsReportSetUp.store(true);
+    return result;
 }
 
 int APS5_VABI sceGnmUnmapComputeQueue(std::uint32_t id) {
