@@ -2535,6 +2535,48 @@ static void CheckEpollIdent() {
     Require(sceNetSocketClose(sender) == 0 && sceNetSocketClose(receiver) == 0);
 }
 
+static void CheckUrgentStreamSend() {
+    constexpr int Urgent = 1;
+    constexpr int DontWait = 0x80;
+    const int listener = sceNetSocket("urgent-listener", 2, 1, 6);
+    const int client = sceNetSocket("urgent-client", 2, 1, 6);
+    Require(listener >= 0 && client >= 0);
+    Require(Failed(sceNetSend(client, "!", 1, Urgent), 57));
+    std::array<std::uint8_t, 16> address{16, 2, 0, 0, 127, 0, 0, 1};
+    std::uint32_t size = address.size();
+    Require(sceNetBind_nid_postfix(listener, address.data(), address.size()) == 0 && sceNetListen(listener, 1) == 0);
+    Require(sceNetGetsockname(listener, address.data(), &size) == 0 && sceNetConnect(client, address.data(), size) == 0);
+    const int accepted = sceNetAccept(listener, nullptr, nullptr);
+    Require(accepted >= 0);
+    std::shared_ptr<void> owner;
+    std::uintptr_t native = 0;
+    Require(KernelFindSocketNative_nid_no_patch(accepted, &owner, &native));
+    const auto host = static_cast<decltype(::socket(0, 0, 0))>(native);
+    for (const int flags : {Urgent, Urgent | DontWait}) {
+        char urgent = '!';
+        Require(sceNetSend(client, &urgent, 1, flags) == 1);
+        fd_set exceptional;
+        FD_ZERO(&exceptional);
+        FD_SET(host, &exceptional);
+        timeval timeout{2, 0};
+#ifdef _WIN32
+        Require(::select(0, nullptr, nullptr, &exceptional, &timeout) == 1);
+#else
+        Require(::select(host + 1, nullptr, nullptr, &exceptional, &timeout) == 1);
+#endif
+        char received = 0;
+        Require(::recv(host, &received, 1, MSG_OOB) == 1 && received == urgent);
+        Require(sceNetSend(client, "a", 1, 0) == 1);
+        Require(sceNetRecv(accepted, &received, 1, 0) == 1 && received == 'a');
+    }
+    owner.reset();
+    for (const int socket : {accepted, client, listener}) Require(sceNetSocketClose(socket) == 0);
+    const int datagram = sceNetSocket("urgent-datagram", 2, 2, 17);
+    Require(datagram >= 0);
+    Require(Failed(sceNetSend(datagram, "!", 1, Urgent), 45));
+    Require(sceNetSocketClose(datagram) == 0);
+}
+
 static void CheckConnectedStreamSendto() {
     const int listener = sceNetSocket("ignored-listener", 2, 1, 6);
     const int client = sceNetSocket("ignored-client", 2, 1, 6);
@@ -4216,6 +4258,7 @@ int main(int argc, char** argv) {
     CheckEmptyDatagramReceive();
     CheckEpollClosedStream();
     CheckConnectedStreamSendto();
+    CheckUrgentStreamSend();
     CheckTcpNoDelay();
     CheckTcpFlagOptions();
     CheckLinkLocalAllNodesIpv6();

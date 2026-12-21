@@ -230,6 +230,7 @@ constexpr int NET_SO_SCE_RCVTIMEO = 0x1106;
 constexpr int NET_SO_SCE_CONNECTTIMEO = 0x1109;
 constexpr int NET_SO_TYPE = 0x1008;
 constexpr int NET_SO_ACCEPTCONN = 0x2;
+constexpr int NET_MSG_OOB = 0x1;
 constexpr int NET_MSG_PEEK = 0x2;
 constexpr int NET_MSG_TRUNC = 0x10;
 constexpr int NET_MSG_WAITALL = 0x40;
@@ -2398,7 +2399,7 @@ static int send_error(const Sock& socket) {
 }
 
 int64_t APS5_VABI sceNetSend(int s, const void* buf, size_t len, int flags) {
-    if (!message_flags_supported(flags, NET_MSG_DONTWAIT | NET_MSG_NOSIGNAL)) return fail(NET_EOPNOTSUPP);
+    if (!message_flags_supported(flags, NET_MSG_DONTWAIT | NET_MSG_NOSIGNAL | NET_MSG_OOB)) return fail(NET_EOPNOTSUPP);
     if (!buf && len) return fail(NET_EINVAL);
     if (len > INT_MAX) return fail(NET_EMSGSIZE);
     Sock socket;
@@ -2408,19 +2409,23 @@ int64_t APS5_VABI sceNetSend(int s, const void* buf, size_t len, int flags) {
         if (it == g_socks.end()) return fail(NET_EBADF);
         socket = it->second;
     }
+    const bool urgent = (flags & NET_MSG_OOB) != 0;
+    if (urgent && socket.type != NET_SOCK_STREAM) return fail(NET_EOPNOTSUPP);
     if (IsPeerSocket(socket)) NotImplemented_nid_no_patch(__func__);
     if (socket.type == NET_SOCK_STREAM && !socket.connectAttempted) return fail(NET_ENOTCONN);
 #ifdef __linux__
     if (send_before_connect(s, socket)) return fail(NET_ENOTCONN);
 #endif
+    const int nativeFlags = NATIVE_SEND_FLAGS | native_message_flags(flags) | (urgent ? MSG_OOB : 0);
 #ifdef __APPLE__
-    const auto result = send_stream_in_chunks(*socket.native, flags, static_cast<const char*>(buf), len, [&](const char* data, std::size_t size) {
-        return ::send(socket.native->value, data, size, NATIVE_SEND_FLAGS | native_message_flags(flags));
-    });
+    const auto result = urgent ? ::send(socket.native->value, static_cast<const char*>(buf), len, nativeFlags)
+        : send_stream_in_chunks(*socket.native, flags, static_cast<const char*>(buf), len, [&](const char* data, std::size_t size) {
+            return ::send(socket.native->value, data, size, nativeFlags);
+        });
 #else
     const int result = native_transfer(*socket.native, flags, true, [&](int offset) {
-        return ::send(socket.native->value, offset ? static_cast<const char*>(buf) + offset : static_cast<const char*>(buf), static_cast<int>(len) - offset, NATIVE_SEND_FLAGS | native_message_flags(flags));
-    }, true, static_cast<int>(len));
+        return ::send(socket.native->value, offset ? static_cast<const char*>(buf) + offset : static_cast<const char*>(buf), static_cast<int>(len) - offset, nativeFlags);
+    }, true, urgent ? 0 : static_cast<int>(len));
 #endif
     return result >= 0 ? result : fail(send_error(socket));
 }
