@@ -243,6 +243,25 @@ int IndexProvenanceAdmission() {
             prefixRejected("wave32 lane mask bitfield at wave64", {0x927e8002u});
         }
         prefixRejected("partial EXEC mask before offset adds", {0x87fe027eu});
+        const auto widenedAfterAdds = [&](std::uint32_t narrow, std::uint32_t widen) {
+            std::vector<std::uint32_t> code{narrow};
+            code.insert(code.end(), baseline.begin(), baseline.end());
+            code.insert(code.begin() + 3u, widen);
+            return code;
+        };
+        const auto widenedAfterSnapshot = [&](std::uint32_t narrow, std::uint32_t widen) {
+            std::vector<std::uint32_t> code{narrow};
+            code.insert(code.end(), baseline.begin() + 2, baseline.end());
+            code.insert(code.begin() + 4u, widen);
+            return code;
+        };
+        if (wave == 32u) {
+            rejected("wave32 entry lane mask widened after offset adds", widenedAfterAdds(0x907e02c1u, 0xbefe04c1u));
+            rejected("wave32 entry lane mask widened after raw snapshot", widenedAfterSnapshot(0x907e02c1u, 0xbefe04c1u));
+        } else {
+            rejected("wave64 entry lane mask widened after offset adds", widenedAfterAdds(0x90fe02c1u, 0xbefe04c1u));
+            rejected("wave64 entry lane mask widened after raw snapshot", widenedAfterSnapshot(0x90fe02c1u, 0xbefe04c1u));
+        }
         auto carryAdds = baseline;
         carryAdds.erase(carryAdds.begin(), carryAdds.begin() + 2);
         carryAdds.insert(carryAdds.begin(), {0xd70f7d05u, 0x00020a10u, 0xd70f7d08u, 0x00021011u});

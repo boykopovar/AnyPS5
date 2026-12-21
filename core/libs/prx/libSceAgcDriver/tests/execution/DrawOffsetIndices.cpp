@@ -275,6 +275,17 @@ alignas(256) constexpr auto EntryLaneBitfieldCode = [] {
     return code;
 }();
 
+alignas(256) constexpr auto WidenedMaskCode = [] {
+    std::array<std::uint32_t, 34> code{};
+    code[0] = 0xbe9403ffu;
+    code[1] = 31u;
+    code[2] = 0x907e02c1u;
+    std::copy(PostAddCode.begin(), PostAddCode.begin() + 6, code.begin() + 3);
+    code[9] = 0xbefe04c1u;
+    std::copy(PostAddCode.begin() + 6, PostAddCode.end(), code.begin() + 10);
+    return code;
+}();
+
 alignas(256) constexpr std::array<std::uint32_t, 34> ReloadCode{
     0x7e020280, 0x7e040280,
     0xd70f7d05, 0x00020a10,
@@ -589,7 +600,7 @@ std::string Analysis(Fixture& fixture) {
         bool instance;
         bool folded = true;
     };
-    const std::array<Case, 16> cases{{
+    const std::array<Case, 17> cases{{
         {"a program that copies v5 and v8 before its fetch adds", VertexCode, true, true},
         {"a program whose fetch adds are the only readers of v5, v8, s16 and s17", PostAddCode, false, false},
         {"a program that reads the instance add's carry", CarryCode, false, true},
@@ -599,6 +610,7 @@ std::string Analysis(Fixture& fixture) {
         {"a program that masks EXEC with s_and_b64 before its fetch adds", PartialExecCode, false, false, false},
         {"a program that sets its wave32 entry lane count with s_lshr_b32 exec_lo before its fetch adds", EntryLaneShiftCode, false, false},
         {"a program that sets its wave32 entry lane count with s_bfm_b32 exec_lo before its fetch adds", EntryLaneBitfieldCode, false, false},
+        {"a program that widens EXEC after its wave32 fetch adds", WidenedMaskCode, false, false, false},
         {"a program that writes another add's carry to s17 before its fetch adds", CarryWriteCode, false, false, false},
         {"a program whose s16 add writes v0, not v5", OtherVgprCode, false, false, false},
         {"a program whose vertex add is an unclamped v_sad_u32", SadCode, false, false},

@@ -477,10 +477,19 @@ bool hasInitialEmbeddedIndices(const RdnaProgram& program, const EmbeddedFetchPl
     const auto unmodified = [](const RdnaOperand& operand) {
         return !operand.clamp && !operand.negate && !operand.negateHi && !operand.absolute && !operand.opSel && !operand.opSelHi && !operand.dpp && !operand.dpp8 && !operand.explicitSdwaDst && !operand.sdwaSext && operand.sdwaSel == 6u && operand.omod == 0u;
     };
+    const auto touchesOrigin = [&](const RdnaOperand& operand) {
+        if (!isVectorOperand(operand) || operand.reg >= origins.size()) return false;
+        const auto& origin = origins[operand.reg];
+        return origin.vertex || origin.instance || origin.vertexOffset >= 0 || origin.instanceOffset >= 0;
+    };
+    bool entryLaneMaskOpen = true;
     for (const auto& inst : program.instructions) {
         if (inst.programCounter > lastLoad) break;
         if (leavesStraightLine(inst)) return false;
-        if (writesExec(inst) && !(provenLoads == 0u && setsEntryLaneMask(inst, waveSize))) return false;
+        const bool vertexAdd = std::find(vertexAddPcs.begin(), vertexAddPcs.end(), inst.programCounter) != vertexAddPcs.end();
+        const bool instanceAdd = std::find(instanceAddPcs.begin(), instanceAddPcs.end(), inst.programCounter) != instanceAddPcs.end();
+        if (writesExec(inst) && !(entryLaneMaskOpen && provenLoads == 0u && setsEntryLaneMask(inst, waveSize))) return false;
+        if (vertexAdd || instanceAdd || touchesOrigin(inst.source0) || touchesOrigin(inst.source1) || touchesOrigin(inst.source2) || touchesOrigin(inst.source3) || touchesOrigin(inst.destination) || touchesOrigin(inst.destination2)) entryLaneMaskOpen = false;
         if (inst.family == RdnaInstructionFamily::MIMG && (inst.rawWords[0] & 0x00030000u) != 0u) return false;
         if ((inst.family == RdnaInstructionFamily::MUBUF || inst.family == RdnaInstructionFamily::MTBUF) && (inst.rawWords[1] & 0x00800000u) != 0u) return false;
         const auto load = std::find_if(plan.loads.begin(), plan.loads.end(), [&](const auto& item) { return item.programCounter == inst.programCounter; });
@@ -491,8 +500,6 @@ bool hasInitialEmbeddedIndices(const RdnaProgram& program, const EmbeddedFetchPl
             provenLoads++;
         }
         EmbeddedIndexOrigin next;
-        const bool vertexAdd = std::find(vertexAddPcs.begin(), vertexAddPcs.end(), inst.programCounter) != vertexAddPcs.end();
-        const bool instanceAdd = std::find(instanceAddPcs.begin(), instanceAddPcs.end(), inst.programCounter) != instanceAddPcs.end();
         if ((vertexAdd || instanceAdd) && isVectorOperand(inst.destination) && inst.destination.reg < origins.size() && isScalarOperand(inst.source0) && scalarSlot(inst.source0) < initialUserData.size() && initialUserData[scalarSlot(inst.source0)] && !inst.clampResult && unmodified(inst.destination) && unmodified(inst.source0) && unmodified(inst.source1) && unmodified(inst.source2)) {
             const auto& previous = origins[inst.destination.reg];
             if (vertexAdd && inst.destination.reg == kVertexIndexVgpr && previous.vertex && !previous.instance && previous.vertexOffset == -1) {
