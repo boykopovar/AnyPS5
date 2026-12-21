@@ -96,20 +96,27 @@ ByteCount PlaceRegions(const Image& image, std::vector<Region>& regions, ByteCou
 
 }
 
-std::vector<std::uint8_t> BuildSelfElf(Bytes data, const Image& image, std::size_t limit) {
+std::size_t BuildSelfElf(Bytes data, const Image& image, std::size_t limit, std::vector<std::uint8_t>* result) {
     SelfLookupBudget budget;
     auto regions = FindRegions(image, budget);
     const auto bound = BindRegions(image, regions, budget);
-    std::vector<std::uint8_t> output(PlaceRegions(image, regions, std::min<ByteCount>(limit, OutputLimit(data))));
+    const auto size = PlaceRegions(image, regions, std::min<ByteCount>(limit, OutputLimit(data)));
+    auto table = image.Table;
+    if (image.Phdr) table = OutputOffset(image.Segments[*image.Phdr], bound[*image.Phdr]);
+    if (table < HeaderSize || !Fits(table, image.Segments.size() * EntrySize, size))
+        throw RelinkerException("Invalid rebuilt SELF program header table");
+    for (std::size_t i = 0; i < image.Segments.size(); ++i) {
+        const auto& segment = image.Segments[i];
+        if (!Fits(OutputOffset(segment, bound[i]), segment.FileSize, size)) throw RelinkerException("SELF segment exceeds output");
+    }
+    if (!result) return size;
+    auto& output = *result;
+    output.resize(size);
     for (const auto& region : regions) {
         const auto& segment = *region.Owner;
         const auto source = segment.ZeroFill ? segment.BackedSource : segment.Source;
         std::memcpy(output.data() + region.Output, data.data() + source, segment.FileSize - segment.ZeroFill);
     }
-    auto table = image.Table;
-    if (image.Phdr) table = OutputOffset(image.Segments[*image.Phdr], bound[*image.Phdr]);
-    if (table < HeaderSize || !Fits(table, image.Segments.size() * EntrySize, output.size()))
-        throw RelinkerException("Invalid rebuilt SELF program header table");
     std::memcpy(output.data(), data.data() + image.Inner, HeaderSize);
     std::memcpy(output.data() + 32, &table, sizeof(table));
     std::fill_n(output.data() + 40, 8, 0);
@@ -119,10 +126,9 @@ std::vector<std::uint8_t> BuildSelfElf(Bytes data, const Image& image, std::size
         ProgramHeader header = segment;
         header.Offset = OutputOffset(segment, bound[i]);
         header.PhysicalAddress = header.MappedAddress;
-        if (!Fits(header.Offset, header.FileSize, output.size())) throw RelinkerException("SELF segment exceeds output");
         std::memcpy(output.data() + table + i * EntrySize, &header, EntrySize);
     }
-    return output;
+    return size;
 }
 
 }

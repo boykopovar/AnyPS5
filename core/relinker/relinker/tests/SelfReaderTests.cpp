@@ -19,7 +19,7 @@ int main(int argc, char** argv) {
     const auto input = Read(argv[1]);
     try {
         const auto elf = Relinker::SelfReader::Unwrap(input);
-        if (argc == 3 && elf == Read(argv[2])) return 0;
+        if (argc == 3 && Relinker::SelfReader::Measure(input) == elf.size() && elf == Read(argv[2])) return 0;
         std::cerr << "Unexpected ELF output of " << elf.size() << " bytes\n";
     } catch (const Domain::RelinkerException& error) {
         if (argc == 2) return 0;

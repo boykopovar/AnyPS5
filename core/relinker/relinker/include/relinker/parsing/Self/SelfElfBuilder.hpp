@@ -4,6 +4,6 @@
 
 namespace Relinker::Self {
 
-std::vector<std::uint8_t> BuildSelfElf(Bytes data, const Image& image, std::size_t limit);
+std::size_t BuildSelfElf(Bytes data, const Image& image, std::size_t limit, std::vector<std::uint8_t>* result);
 
 }
