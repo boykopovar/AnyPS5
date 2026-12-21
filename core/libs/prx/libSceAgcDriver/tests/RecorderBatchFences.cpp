@@ -1233,6 +1233,22 @@ void FlushWithoutTimelineTakesTheMutex() {
     ExpectNoLeaks(mode);
 }
 
+void FlushOfLateLabelOverAnEarlierBatchTakesTheMutex(Mode mode) {
+    Begin(mode);
+    auto recorder = MakeActive(mode);
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        Batch(*recorder, 23);
+        Batch(*recorder, 24);
+        const std::array<std::byte, 4> label{};
+        recorder->AfterCompletions(Address(23), label, 1, 0, false);
+    }
+    CompleteAll();
+    Expect(mode, FlushBlockedByTheMutex(mode, 23, "a late label"), "a flush over an earlier batch's range that a later batch was given a completion label for after its submit returned while another thread held the GPU mutex");
+    Retire(recorder);
+    ExpectNoLeaks(mode);
+}
+
 void FlushWithoutSyncThroughTakesTheMutex(Mode mode) {
     Begin(mode);
     auto recorder = MakeActive(mode);
@@ -1313,6 +1329,7 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv) {
             FlushOfLabelWrittenBackOverTakesTheMutex(mode);
             FlushOfRangeAlsoInTheOpenBatchTakesTheMutex(mode);
             FlushWaitsForTheNewestBatchWritingTheRange(mode);
+            FlushOfLateLabelOverAnEarlierBatchTakesTheMutex(mode);
             TeardownWhileAFlushWaits(mode);
             FlushUnderTheMutexReapsTheBatch(mode);
         }
