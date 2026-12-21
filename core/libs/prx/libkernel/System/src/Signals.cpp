@@ -1419,8 +1419,8 @@ int APS5_VABI sigrelse_nid_postfix(int guest) {
 }
 
 int APS5_VABI sigignore_nid_postfix(int guest) {
-    const auto ignore = reinterpret_cast<GuestHandler>(static_cast<std::uintptr_t>(1));
-    return signal_nid_postfix(guest, ignore) == reinterpret_cast<GuestHandler>(static_cast<std::uintptr_t>(-1)) ? -1 : 0;
+    const GuestSigaction ignore{1, 0, {}};
+    return sigaction_nid_postfix(guest, &ignore, nullptr);
 }
 
 int APS5_VABI pthread_sigmask_nid_postfix(int how, const GuestSignalSet* set, GuestSignalSet* previousSet) {
