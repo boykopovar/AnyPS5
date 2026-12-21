@@ -26,6 +26,15 @@ if(BUILD_TESTING)
         set_tests_properties(mouse_queries PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceMouse>")
     endif()
+    add_test_executable(mouse_virtual_device_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/MouseVirtualDevice.cpp)
+    target_include_directories(mouse_virtual_device_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(mouse_virtual_device_tests PRIVATE libSceMouse libkernel libc)
+    configure_windows_unwind(mouse_virtual_device_tests)
+    add_test(NAME mouse_virtual_device COMMAND mouse_virtual_device_tests)
+    if(WIN32)
+        set_tests_properties(mouse_virtual_device PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceMouse>")
+    endif()
 endif()
 
 if(BUILD_TESTING)
