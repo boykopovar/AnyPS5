@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawPipeline.hpp"
+#include "prx/libSceAgcDriver/Execution/include/HostStall.hpp"
 #include "prx/libc/include/HostThread.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Queues/WorkerAffinity.hpp"
@@ -418,6 +419,15 @@ std::size_t DrawPipeline::ResumeDepth() {
     return Depth() / 2;
 }
 
+bool DrawPipeline::DueCheckQueuedBehindCommit() {
+    auto& pipeline = Queue0();
+    if (committerPipeline != &pipeline) return false;
+    std::lock_guard lock(pipeline.mutex);
+    if (pipeline.items.size() < 2) return false;
+    const auto next = pipeline.items[1].kind;
+    return next == CommitKind::Draw || next == CommitKind::IndirectDraw || next == CommitKind::EndOfPipe;
+}
+
 std::size_t DrawPipeline::QueuedItems() {
     auto& pipeline = Queue0();
     std::lock_guard lock(pipeline.mutex);
@@ -635,6 +645,7 @@ void DrawPipeline::report(std::chrono::steady_clock::time_point now) {
 void DrawPipeline::run() {
     committerThread.store(CurrentThreadId(), std::memory_order_release);
     NameDriverThread("draw-commit");
+    HostStall::MarkGuestBlockingThread();
     struct CommitterScope {
         explicit CommitterScope(DrawPipeline* self) { committerPipeline = self; }
         ~CommitterScope() { committerPipeline = nullptr; }
@@ -662,7 +673,7 @@ void DrawPipeline::run() {
         bool shutdown = false;
         try {
             if (commit != nullptr) (*commit)();
-            if (!isDraw) GuestMemory::BreakProofs();
+            if (!isDraw) GuestMemory::BreakProofs(GuestMemory::StoreSite::NonDraw);
         } catch (const std::exception&) {
             failed = true;
             fatal = std::current_exception();

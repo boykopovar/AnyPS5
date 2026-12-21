@@ -14,6 +14,7 @@
 #include <map>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <string_view>
 
 namespace AgcDriver::Graphics {
@@ -47,6 +48,7 @@ struct DeviceLibraries {
     std::vector<VkShaderModule> modules;
     std::map<Key, VkPipelineLayout> layouts;
     std::array<std::map<Key, VkPipeline>, 4> parts;
+    std::array<std::set<Key>, 4> building;
     PipelineLibraryCounters counters;
 };
 
@@ -111,6 +113,36 @@ Key Combined(const Key& part, const Key& context) {
 
 }
 
+std::string_view PipelineLibraryPathName(PipelineLibraryPath path) {
+    constexpr std::array<std::string_view, static_cast<std::size_t>(PipelineLibraryPath::Count)> names{
+        "library",
+        "unsupported",
+        "rasterizer-discard",
+        "executable-info",
+        "tessellation-without-cache",
+        "depth-bias-per-face",
+        "rect-list",
+        "barycentric-patches",
+        "alternate-alpha",
+        "function-lds-buffer",
+        "mesh-window",
+        "interlock-epilog",
+        "geometry-stage",
+        "empty-identity",
+    };
+    const auto index = static_cast<std::size_t>(path);
+    Require(index < names.size(), "unknown pipeline library path");
+    return names[index];
+}
+
+void CountPipelineLibraryPath(VkDevice device, PipelineLibraryPath path) {
+    const auto index = static_cast<std::size_t>(path);
+    Require(index < static_cast<std::size_t>(PipelineLibraryPath::Count), "unknown pipeline library path");
+    auto& store = Libraries();
+    std::lock_guard lock(store.mutex);
+    ++store.devices[device].counters.paths[index];
+}
+
 std::span<const VkDynamicState> PipelineLibraryDynamicStates() {
     return dynamicStates;
 }
@@ -118,7 +150,8 @@ std::span<const VkDynamicState> PipelineLibraryDynamicStates() {
 VkPipeline LinkPipelineFromLibraries(const Context& context, const VkGraphicsPipelineCreateInfo& info, const VkPipelineRenderingCreateInfoKHR& rendering, const VkPipelineLayoutCreateInfo& layout, const PipelineLibraryKeys& keys, std::shared_ptr<OptimizedPipeline>* optimized, bool partsOnly, std::span<VkShaderModule> modules) {
     Require(info.renderPass == VK_NULL_HANDLE && info.pDynamicState != nullptr, "pipeline library parts need dynamic rendering and the library dynamic states");
     const bool split = (layout.flags & VK_PIPELINE_LAYOUT_CREATE_INDEPENDENT_SETS_BIT_EXT) != 0;
-    Require(!split || (layout.setLayoutCount == 2u && layout.pSetLayouts != nullptr && ((keys.preRasterizationSets | keys.fragmentSets) & ~3u) == 0u), "split pipeline library layout requires two descriptor set slots and a valid mask");
+    const auto librarySets = keys.preRasterizationSets | keys.fragmentSets;
+    Require(!split || (layout.setLayoutCount >= 2u && layout.setLayoutCount < 32u && layout.pSetLayouts != nullptr && librarySets == (1u << layout.setLayoutCount) - 1u), "split pipeline library layout requires at least two descriptor set slots, each declared by a library");
     auto& store = Libraries();
     std::unique_lock lock(store.mutex);
     ++store.activeBuilds[context.device];
@@ -141,9 +174,10 @@ VkPipeline LinkPipelineFromLibraries(const Context& context, const VkGraphicsPip
         auto found = device.layouts.find(key);
         if (found != device.layouts.end()) return found->second;
         auto info = layout;
-        std::array<VkDescriptorSetLayout, 2> sets{VK_NULL_HANDLE, VK_NULL_HANDLE};
+        std::vector<VkDescriptorSetLayout> sets;
         if (mask.has_value()) {
-            for (std::uint32_t set = 0; set < sets.size(); ++set) {
+            sets.assign(info.setLayoutCount, VK_NULL_HANDLE);
+            for (std::uint32_t set = 0; set < info.setLayoutCount; ++set) {
                 if ((*mask & (1u << set)) != 0u) sets[set] = layout.pSetLayouts[set];
             }
             info.pSetLayouts = sets.data();
@@ -193,10 +227,24 @@ VkPipeline LinkPipelineFromLibraries(const Context& context, const VkGraphicsPip
         auto key = Combined(*partKeys[part], *contextKeys[part]);
         key.push_back(static_cast<std::byte>(optimize));
         auto& cache = device.parts[part];
+        auto& building = device.building[part];
+        store.idle.wait(lock, [&] { return !building.contains(key); });
         if (const auto found = cache.find(key); found != cache.end()) {
             libraries.push_back(found->second);
             continue;
         }
+        building.insert(key);
+        struct PartBuild {
+            std::set<Key>& building;
+            const Key& key;
+            std::unique_lock<std::mutex>& lock;
+            std::condition_variable& idle;
+            ~PartBuild() {
+                if (!lock.owns_lock()) lock.lock();
+                building.erase(key);
+                idle.notify_all();
+            }
+        } partBuild{building, key, lock, store.idle};
         PerformanceTimer timing("Vulkan.GraphicsPipelineLibrary");
         VkGraphicsPipelineLibraryCreateInfoEXT library{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_LIBRARY_CREATE_INFO_EXT, flags[part] == VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_OUTPUT_INTERFACE_BIT_EXT ? &rendering : &shaderRendering};
         library.flags = flags[part];
@@ -243,9 +291,6 @@ VkPipeline LinkPipelineFromLibraries(const Context& context, const VkGraphicsPip
             break;
         }
         VkPipeline handle = VK_NULL_HANDLE;
-        // Built without the store's mutex: a draw whose parts are resident is not held behind
-        // another thread's build, and builds from several threads (the registration prebuild, the
-        // journal replay) run at once; a part another thread built meanwhile is kept, this one dropped.
         lock.unlock();
         VkResult created;
         {
@@ -254,11 +299,6 @@ VkPipeline LinkPipelineFromLibraries(const Context& context, const VkGraphicsPip
         }
         lock.lock();
         Check(created, "vkCreateGraphicsPipelines library");
-        if (const auto raced = cache.find(key); raced != cache.end()) {
-            device.destroyPipeline(context.device, handle, nullptr);
-            libraries.push_back(raced->second);
-            continue;
-        }
         cache.emplace(key, handle);
         if (optimize) {
             for (std::uint32_t stage = 0; stage < create.stageCount; ++stage) {

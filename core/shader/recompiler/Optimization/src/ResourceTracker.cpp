@@ -176,9 +176,10 @@ std::uint32_t byteExtent(const MemoryInfo& memory) {
 
 class Tracker {
 public:
-    Tracker(IrProgram& program, bool bindlessHandles) : m_program(program), m_info(program.Resources().info), m_builder(program), m_bindlessHandles(bindlessHandles) {
+    Tracker(IrProgram& program, bool bindlessHandles, bool runtimeBufferDescriptors) : m_program(program), m_info(program.Resources().info), m_builder(program), m_bindlessHandles(bindlessHandles), m_runtimeBufferDescriptors(runtimeBufferDescriptors) {
         m_info.buffers.clear();
         m_info.images.clear();
+        m_pairedStoresOnly.clear();
         m_info.samplers.clear();
         m_info.sampledPairs.clear();
         m_info.usesDma = false;
@@ -1144,37 +1145,199 @@ private:
         return true;
     }
 
-    bool PointerRecordPairs(IrValue* low, IrValue* high, std::vector<IrValue*>& lowReads, std::vector<IrValue*>& highReads) const {
-        std::vector<std::pair<IrValue*, IrValue*>> pending{{low, high}};
-        std::set<std::pair<const IrValue*, const IrValue*>> seen;
-        while (!pending.empty()) {
-            auto* lowWord = pending.back().first->Resolve();
-            auto* highWord = pending.back().second->Resolve();
-            pending.pop_back();
-            if (!seen.emplace(lowWord, highWord).second || PointerFreeWord(*lowWord)) continue;
-            if (lowWord->IsPhi()) {
-                const bool paired = highWord->IsPhi() && highWord->Parent() == lowWord->Parent();
-                for (std::size_t index = 0; index < lowWord->ArgumentCount(); ++index) {
-                    IrValue* edge = paired ? PhiIncoming(*highWord, lowWord->PhiBlock(index)) : highWord;
-                    if (edge == nullptr) return false;
-                    if (paired && lowWord->Argument(index)->Resolve()->HasImmediate() && edge->Resolve()->HasImmediate()) return false;
-                    pending.emplace_back(lowWord->Argument(index), edge);
-                }
-                continue;
-            }
-            if (IrValue* word = MaskedRecordWord(*lowWord)) {
-                pending.emplace_back(word, highWord);
-                continue;
-            }
-            if (!PointerRecordRead(*lowWord, lowReads)) return false;
-            if (highWord->IsPhi()) {
-                for (std::size_t index = 0; index < highWord->ArgumentCount(); ++index) pending.emplace_back(lowWord, highWord->Argument(index));
-            } else if (IrValue* word = MaskedRecordWord(*highWord)) {
-                pending.emplace_back(lowWord, word);
-            } else if (!PointerFreeWord(*highWord) && !PointerRecordRead(*highWord, highReads)) {
+    struct ChaseSite {
+        IrValue* handle = nullptr;
+        IrValue* pointer = nullptr;
+        PointerChase chase;
+        std::vector<std::size_t> inner;
+    };
+
+    bool ChaseRead(IrValue& read, IrValue*& handle, std::uint32_t& readOffset, std::uint32_t& readImmediate) const {
+        std::uint32_t memory = 0;
+        const MemoryInfo* info = ScalarReadMemory(read, memory);
+        if (info == nullptr || !MemoryIndexBelongsTo(memory, read) || !immediateU32(read.Argument(1), readOffset)) return false;
+        handle = read.Argument(0)->Resolve();
+        readImmediate = info->offset;
+        return handle->Opcode() == IrOpcode::GetBufferResource && handle->ArgumentCount() == 4u;
+    }
+
+    static IrValue* EditedWord(IrValue* word, DescriptorWordEdit& edit) {
+        word = word->Resolve();
+        std::uint32_t operand = 0;
+        if (word->ArgumentCount() != 2u) return word;
+        if (word->Opcode() == IrOpcode::ShiftLeftLogical32) {
+            if (!immediateU32(word->Argument(1), operand) || operand > 31u) return word;
+            edit.shift = operand;
+            return word->Argument(0)->Resolve();
+        }
+        if (word->Opcode() != IrOpcode::BitwiseAnd32 && word->Opcode() != IrOpcode::BitwiseOr32) return word;
+        const bool left = immediateU32(word->Argument(0), operand);
+        if (!left && !immediateU32(word->Argument(1), operand)) return word;
+        (word->Opcode() == IrOpcode::BitwiseAnd32 ? edit.mask : edit.bits) = operand;
+        return word->Argument(left ? 1u : 0u)->Resolve();
+    }
+
+    bool ChaseVsharp(IrValue& handle, IrValue*& pointer, PointerChase& chase) const {
+        for (std::uint32_t dword = 0; dword < 4u; dword++) {
+            IrValue* word = EditedWord(handle.Argument(dword), chase.edits[dword]);
+            std::uint32_t memoryIndex = 0;
+            const MemoryInfo* memory = ScalarAddressMemory(*word, memoryIndex);
+            std::uint32_t offset = 0;
+            if (memory == nullptr || !MemoryIndexBelongsTo(memoryIndex, *word) || !immediateU32(word->Argument(1), offset)) return false;
+            IrValue* address = word->Argument(0)->Resolve();
+            if (address->Opcode() != IrOpcode::GetAddressResource || address->ArgumentCount() != 2u) return false;
+            if (dword == 0u) {
+                pointer = address;
+                chase.offset = offset;
+                chase.immediate = memory->offset;
+            } else if (offset != chase.offset || memory->offset != chase.immediate + dword * static_cast<std::uint32_t>(sizeof(std::uint32_t)) || (address != pointer && !EquivalentValue(m_program.Resources(), pointer, address))) {
                 return false;
             }
         }
+        return true;
+    }
+
+    bool DirectChaseRead(IrValue& read, IrValue*& pointer, std::uint32_t& offset, std::uint32_t& immediate) const {
+        std::uint32_t memoryIndex = 0;
+        const MemoryInfo* memory = ScalarAddressMemory(read, memoryIndex);
+        if (memory == nullptr || !MemoryIndexBelongsTo(memoryIndex, read) || !immediateU32(read.Argument(1), offset)) return false;
+        pointer = read.Argument(0)->Resolve();
+        immediate = memory->offset;
+        return pointer->Opcode() == IrOpcode::GetAddressResource && pointer->ArgumentCount() == 2u && immediate % sizeof(std::uint32_t) == 0u;
+    }
+
+    std::optional<std::uint32_t> DirectChaseHighRead(IrValue& read, const IrValue& pointer, std::uint32_t offset, std::uint32_t immediate) const {
+        IrValue* highPointer = nullptr;
+        std::uint32_t highOffset = 0;
+        std::uint32_t highImmediate = 0;
+        if (!DirectChaseRead(read, highPointer, highOffset, highImmediate) || (highPointer != &pointer && !EquivalentValue(m_program.Resources(), &pointer, highPointer))) return std::nullopt;
+        if (highOffset != offset || highImmediate == immediate) return std::nullopt;
+        return highImmediate;
+    }
+
+    std::optional<std::uint32_t> ChaseHighRead(IrValue& read, const IrValue& handle, std::uint32_t readOffset, std::uint32_t readImmediate) const {
+        IrValue* highHandle = nullptr;
+        std::uint32_t highOffset = 0;
+        std::uint32_t highImmediate = 0;
+        if (!ChaseRead(read, highHandle, highOffset, highImmediate) || (highHandle != &handle && !EquivalentValue(m_program.Resources(), &handle, highHandle))) return std::nullopt;
+        if (highOffset != readOffset || highImmediate % sizeof(std::uint32_t) != 0u || highImmediate == readImmediate) return std::nullopt;
+        return highImmediate;
+    }
+
+    bool PointerRecordPairs(IrValue* low, IrValue* high, std::vector<IrValue*>& lowReads, std::vector<IrValue*>& highReads, std::vector<PointerChase>& chases, std::uint32_t& chaseDepth) const {
+        std::vector<ChaseSite> sites;
+        std::vector<const IrValue*> looseHandles;
+        const auto site = [&](IrValue& handle, IrValue& pointer, const PointerChase& chase) {
+            const auto found = std::ranges::find_if(sites, [&](const ChaseSite& known) { return known.chase == chase && (known.handle == &handle || EquivalentValue(m_program.Resources(), known.handle, &handle)); });
+            if (found != sites.end()) return static_cast<std::size_t>(found - sites.begin());
+            sites.push_back(ChaseSite{&handle, &pointer, chase, {}});
+            return sites.size() - 1u;
+        };
+        const auto walk = [&](IrValue* rootLow, IrValue* rootHigh, std::vector<std::size_t>& reached) {
+            std::vector<std::pair<IrValue*, IrValue*>> pending{{rootLow, rootHigh}};
+            std::set<std::pair<const IrValue*, const IrValue*>> seen;
+            while (!pending.empty()) {
+                auto* lowWord = pending.back().first->Resolve();
+                auto* highWord = pending.back().second->Resolve();
+                pending.pop_back();
+                if (!seen.emplace(lowWord, highWord).second || PointerFreeWord(*lowWord)) continue;
+                if (lowWord->IsPhi()) {
+                    const bool paired = highWord->IsPhi() && highWord->Parent() == lowWord->Parent();
+                    for (std::size_t index = 0; index < lowWord->ArgumentCount(); ++index) {
+                        IrValue* edge = paired ? PhiIncoming(*highWord, lowWord->PhiBlock(index)) : highWord;
+                        if (edge == nullptr) return false;
+                        if (paired && lowWord->Argument(index)->Resolve()->HasImmediate() && edge->Resolve()->HasImmediate()) return false;
+                        pending.emplace_back(lowWord->Argument(index), edge);
+                    }
+                    continue;
+                }
+                if (IrValue* word = MaskedRecordWord(*lowWord)) {
+                    pending.emplace_back(word, highWord);
+                    continue;
+                }
+                IrValue* handle = nullptr;
+                IrValue* pointer = nullptr;
+                PointerChase chase;
+                std::uint32_t looseOffset = 0;
+                std::uint32_t looseImmediate = 0;
+                if (DirectChaseRead(*lowWord, pointer, chase.offset, chase.immediate)) {
+                    if (highWord->IsPhi()) {
+                        for (std::size_t index = 0; index < highWord->ArgumentCount(); ++index) pending.emplace_back(lowWord, highWord->Argument(index));
+                        continue;
+                    }
+                    const auto highImmediate = DirectChaseHighRead(*highWord, *pointer, chase.offset, chase.immediate);
+                    if (!highImmediate.has_value()) return false;
+                    chase.readHighImmediate = *highImmediate;
+                    chase.direct = true;
+                    const auto index = site(*pointer, *pointer, chase);
+                    if (std::ranges::find(reached, index) == reached.end()) reached.push_back(index);
+                    continue;
+                }
+                if (ChaseRead(*lowWord, handle, chase.readOffset, chase.readImmediate) && ChaseVsharp(*handle, pointer, chase)) {
+                    if (highWord->IsPhi()) {
+                        for (std::size_t index = 0; index < highWord->ArgumentCount(); ++index) pending.emplace_back(lowWord, highWord->Argument(index));
+                        continue;
+                    }
+                    const auto highImmediate = ChaseHighRead(*highWord, *handle, chase.readOffset, chase.readImmediate);
+                    if (!highImmediate.has_value()) return false;
+                    chase.readHighImmediate = *highImmediate;
+                    const auto index = site(*handle, *pointer, chase);
+                    if (std::ranges::find(reached, index) == reached.end()) reached.push_back(index);
+                    continue;
+                }
+                if (!PointerRecordRead(*lowWord, lowReads)) return false;
+                if (highWord->IsPhi()) {
+                    for (std::size_t index = 0; index < highWord->ArgumentCount(); ++index) pending.emplace_back(lowWord, highWord->Argument(index));
+                } else if (IrValue* word = MaskedRecordWord(*highWord)) {
+                    pending.emplace_back(lowWord, word);
+                } else if (PointerFreeWord(*highWord) || PointerRecordRead(*highWord, highReads)) {
+                    continue;
+                } else if (IrValue* highHandle = nullptr; ChaseRead(*highWord, highHandle, looseOffset, looseImmediate)) {
+                    looseHandles.push_back(highHandle);
+                } else {
+                    return false;
+                }
+            }
+            return true;
+        };
+        std::vector<std::size_t> roots;
+        if (!walk(low, high, roots)) return false;
+        for (std::size_t index = 0; index < sites.size(); ++index) {
+            std::vector<std::size_t> inner;
+            if (!walk(sites[index].pointer->Argument(0), sites[index].pointer->Argument(1), inner)) return false;
+            sites[index].inner = std::move(inner);
+        }
+        if (!std::ranges::all_of(looseHandles, [&](const IrValue* handle) {
+            return std::ranges::any_of(sites, [&](const ChaseSite& known) { return known.handle == handle || EquivalentValue(m_program.Resources(), known.handle, handle); });
+        })) return false;
+        std::vector<std::uint32_t> depths(sites.size(), 0u);
+        std::vector<std::uint8_t> states(sites.size(), 0u);
+        const auto depthOf = [&](const auto& self, std::size_t index) -> std::optional<std::uint32_t> {
+            if (states[index] == 2u) return depths[index];
+            if (states[index] == 1u) return std::nullopt;
+            states[index] = 1u;
+            std::uint32_t deepest = 0;
+            for (const auto inner : sites[index].inner) {
+                const auto depth = self(self, inner);
+                if (!depth.has_value()) return std::nullopt;
+                deepest = std::max(deepest, *depth);
+            }
+            states[index] = 2u;
+            depths[index] = deepest + 1u;
+            return depths[index];
+        };
+        chaseDepth = 0;
+        for (const auto root : roots) {
+            const auto depth = depthOf(depthOf, root);
+            if (!depth.has_value()) return false;
+            chaseDepth = std::max(chaseDepth, *depth);
+        }
+        if (chaseDepth > MaxPointerChaseDepth) return false;
+        chases.clear();
+        for (const auto& known : sites) {
+            if (std::ranges::find(chases, known.chase) == chases.end()) chases.push_back(known.chase);
+        }
+        if (chaseDepth == 0u) chases.clear();
         return !lowReads.empty() && !highReads.empty();
     }
 
@@ -1443,7 +1606,9 @@ private:
         if (!hops.empty() && buffer) return false;
         std::vector<IrValue*> lowReads;
         std::vector<IrValue*> highReads;
-        if (pointerKeyed ? !PointerRecordPairs(pointer->Argument(0), pointer->Argument(1), lowReads, highReads) : merged && !PointerRecordReads(pointer->Argument(0), lowReads)) return false;
+        std::vector<PointerChase> chases;
+        std::uint32_t chaseDepth = 0;
+        if (pointerKeyed ? !PointerRecordPairs(pointer->Argument(0), pointer->Argument(1), lowReads, highReads, chases, chaseDepth) : merged && !PointerRecordReads(pointer->Argument(0), lowReads)) return false;
         auto* low = merged ? lowReads.back() : UnwrapTableRead(pointer->Argument(0));
         if (low == nullptr) return false;
         auto* high = pointerKeyed ? pointer->Argument(1)->Resolve() : UnwrapTableRead(pointer->Argument(1));
@@ -1529,6 +1694,8 @@ private:
         column.indirectImmediate = descriptorImmediate;
         column.pointerKeyed = pointerKeyed;
         column.pointerHops = std::move(hops);
+        column.pointerChases = std::move(chases);
+        column.pointerChaseDepth = chaseDepth;
         const auto domain = merged ? std::optional<KeyDomain>{} : MatchKeyDomain(key);
         DescriptorSource columnSource = heapSource;
         columnSource.tableColumn = column;
@@ -1602,6 +1769,7 @@ private:
     }
 
     static constexpr std::uint32_t phiSearchDepth = 8u;
+    static constexpr std::uint32_t descriptorDwordDepth = 16u;
     static constexpr std::uint32_t firstLaneMultipleDepth = 32u;
 
     static bool SplittableImageRead(const IrValue& inst) {
@@ -1791,7 +1959,7 @@ private:
         }
         if (value->IsPhi()) {
             IrValue* incoming = PhiIncoming(*value, predecessor);
-            return incoming == nullptr ? nullptr : Rematerialize(incoming, position, emit, phiSearchDepth);
+            return incoming == nullptr ? nullptr : Rematerialize(incoming, position, emit, descriptorDwordDepth);
         }
         std::vector<IrValue*> arguments;
         for (std::size_t index = 0; index < value->ArgumentCount(); index++) {
@@ -1895,7 +2063,7 @@ private:
         for (const IrBlock* arm : arms) {
             for (std::uint32_t slot = 0; slot < handleCount; slot++) {
                 for (std::size_t dword = 0; split[slot] && dword < handles[slot]->ArgumentCount(); dword++) {
-                    if (SubstituteEdge(handles[slot]->Argument(dword), arm, inst, false, phiSearchDepth) == nullptr) {
+                    if (SubstituteEdge(handles[slot]->Argument(dword), arm, inst, false, descriptorDwordDepth) == nullptr) {
                         return false;
                     }
                 }
@@ -1911,7 +2079,7 @@ private:
             conditions.push_back(&EdgeSelector(*block, edges));
         }
         ReplaceWithArmCopies(inst, handles, split, handleCount, conditions, false, [&](std::uint32_t arm, std::uint32_t slot, std::size_t dword) {
-            return SubstituteEdge(handles[slot]->Argument(dword), arms[arm], inst, true, phiSearchDepth);
+            return SubstituteEdge(handles[slot]->Argument(dword), arms[arm], inst, true, descriptorDwordDepth);
         });
         return true;
     }
@@ -2100,7 +2268,7 @@ private:
                 return &m_builder.Constant(DescriptorWeb::foldedArm);
             }
             for (IrValue* value : tuple) {
-                if (Rematerialize(value, position, false, phiSearchDepth) == nullptr) {
+                if (Rematerialize(value, position, false, descriptorDwordDepth) == nullptr) {
                     if (StrictDescriptorWebs()) {
                         return GiveUp(web, "a descriptor dword is not rebuilt from user data, the SRT and uniform operations before the read (" + RebuildBlocker(value, phiSearchDepth) + ")");
                     }
@@ -2138,7 +2306,7 @@ private:
         if (block == nullptr) {
             return GiveUp(web, "a descriptor Phi has no block");
         }
-        if (web.selectors.size() == DescriptorWeb::maxStates) {
+        if (web.selectors.size() >= DescriptorWeb::maxStates) {
             return GiveUp(web, "more than 512 descriptor states");
         }
         const auto& predecessors = block->Predecessors();
@@ -2171,6 +2339,14 @@ private:
         return &selector;
     }
 
+    bool LaneInvariantDword(const IrValue& value) const {
+        if (value.Type() != IrType::U32) {
+            return false;
+        }
+        constexpr SrtWalker walker;
+        return walker.ValidateRuntimeValue(m_program.Resources(), &value);
+    }
+
     static bool EarlierPhi(const IrValue& value, const IrBlock* block, const DescriptorWeb& web) {
         if (!value.IsPhi()) {
             return false;
@@ -2187,7 +2363,7 @@ private:
         if (block == nullptr || first.ArgumentCount() != (select ? 3u : 2u)) {
             return GiveUp(web, "a per-lane descriptor selection has an unexpected form");
         }
-        if (web.selectors.size() == DescriptorWeb::maxStates) {
+        if (web.selectors.size() >= DescriptorWeb::maxStates) {
             return GiveUp(web, "more than 512 descriptor states");
         }
         IrValue* shared = first.Argument(select ? 0u : 1u);
@@ -2199,7 +2375,7 @@ private:
                 if (select) {
                     right.push_back(value->Argument(2u));
                 }
-            } else if (value->HasImmediate() || (select && !value->IsPhi() && value->Opcode() != IrOpcode::ReadFirstLane) || EarlierPhi(*value, block, web)) {
+            } else if (value->HasImmediate() || LaneInvariantDword(*value) || (select && !value->IsPhi() && value->Opcode() != IrOpcode::ReadFirstLane) || EarlierPhi(*value, block, web)) {
                 left.push_back(value);
                 if (select) {
                     right.push_back(value);
@@ -2224,11 +2400,17 @@ private:
             return nullptr;
         }
         IrValue& node = m_program.CreateValue(op, IrType::U32, first.Flags<std::uint64_t>());
+        IrValue* rightSelector = nullptr;
         if (select) {
-            IrValue* rightSelector = WebSelector(std::move(right), web, position);
+            rightSelector = WebSelector(std::move(right), web, position);
             if (rightSelector == nullptr) {
                 return nullptr;
             }
+        }
+        if (web.selectors.size() >= DescriptorWeb::maxStates) {
+            return GiveUp(web, "more than 512 descriptor states");
+        }
+        if (select) {
             node.AddArgument(shared);
             node.AddArgument(leftSelector);
             node.AddArgument(rightSelector);
@@ -2306,7 +2488,7 @@ private:
             conditions.push_back(EmitBefore(inst, IrOpcode::IEqual32, IrType::Bool, compare));
         }
         ReplaceWithArmCopies(inst, handles, split, handleCount, conditions, true, [&](std::uint32_t arm, std::uint32_t slot, std::size_t dword) {
-            return Rematerialize(web.arms[arm][offsets[slot] + dword], inst, true, phiSearchDepth);
+            return Rematerialize(web.arms[arm][offsets[slot] + dword], inst, true, descriptorDwordDepth);
         });
     }
 
@@ -2651,7 +2833,8 @@ private:
             }
             auto& column = *source.tableColumn;
             const bool written = std::any_of(column.keyDomains.begin(), column.keyDomains.end(), [&](const KeyDomain& domain) {
-                return std::any_of(m_info.buffers.begin(), m_info.buffers.end(), [&](const auto& buffer) { return (buffer.written || buffer.atomic) && buffer.source == domain.source; });
+                return std::any_of(m_info.buffers.begin(), m_info.buffers.end(), [&](const auto& buffer) { return (buffer.written || buffer.atomic) && buffer.source == domain.source; }) ||
+                       std::any_of(m_runtimeWrittenBuffers.begin(), m_runtimeWrittenBuffers.end(), [&](const IrValue* handle) { return SameBufferSource(*handle, domain.source); });
             });
             if (written) {
                 column.keyDomains.clear();
@@ -2755,9 +2938,9 @@ private:
         std::uint32_t badDword = 0;
         auto& memory = m_program.Resources().memoryInfo[memoryIndex];
         const auto access = BufferAccessOf(inst.Opcode());
-        if (ValidateSource(descriptor, badDword)) {
+        if (!m_runtimeBufferDescriptors && ValidateSource(descriptor, badDword)) {
             const auto source = InternSource(descriptor);
-            const auto resource = AddBuffer(source, memory, inst.Opcode(), inst.Flags<MemoryFlags>().pc);
+            const auto resource = AddBuffer(source, memory, inst, inst.Flags<MemoryFlags>().pc);
             if (resource == std::numeric_limits<std::uint32_t>::max()) fail("buffer resource limit exceeded");
             AddMemoryPatch(memoryIndex, resource, 0u, false);
             memory.gpuDescriptor = false;
@@ -2767,6 +2950,7 @@ private:
         memory.gpuDescriptor = true;
         m_info.usesDma = true;
         m_info.bdaWrites = m_info.bdaWrites || access == BufferAccess::Write || access == BufferAccess::Atomic;
+        if (m_runtimeBufferDescriptors && (access == BufferAccess::Write || access == BufferAccess::Atomic)) m_runtimeWrittenBuffers.push_back(handle);
         return true;
     }
 
@@ -2780,25 +2964,68 @@ private:
         }
     }
 
-    std::uint32_t AddBuffer(std::uint32_t source, const MemoryInfo& memory, IrOpcode op, std::uint32_t pc) {
+    static std::uint32_t StaticReadEnd(const IrValue& inst, const MemoryInfo& memory) {
+        if (inst.Opcode() != IrOpcode::ReadConstBuffer || inst.ArgumentCount() != 2u) return 0u;
+        const IrValue* offset = inst.Argument(1)->Resolve();
+        if (!offset->HasImmediate()) return 0u;
+        const auto end = static_cast<std::uint64_t>(offset->ImmediateU32()) + memory.offset + 4u;
+        return end > std::numeric_limits<std::uint32_t>::max() ? 0u : static_cast<std::uint32_t>(end);
+    }
+
+    std::uint32_t AddBuffer(std::uint32_t source, const MemoryInfo& memory, const IrValue& inst, std::uint32_t pc) {
         for (std::uint32_t i = 0; i < m_info.buffers.size(); i++) {
             if (m_info.buffers[i].source == source) {
-                Merge(m_info.buffers[i], memory, op, pc);
+                Merge(m_info.buffers[i], memory, inst, pc);
                 return i;
             }
         }
         BufferResource resource;
         resource.source = source;
         resource.firstUsePc = pc;
-        Merge(resource, memory, op, pc);
+        resource.baseFormattedReads = true;
+        Merge(resource, memory, inst, pc);
         m_info.buffers.push_back(resource);
         return static_cast<std::uint32_t>(m_info.buffers.size() - 1);
     }
 
-    static void Merge(BufferResource& resource, const MemoryInfo& memory, IrOpcode op, std::uint32_t pc) {
+    bool ZeroReadOffset(BufferResource& resource, const IrValue* value) const {
+        value = value->Resolve();
+        if (value->Type() != IrType::U32) return false;
+        if (value->HasImmediate()) return value->ImmediateU32() == 0u;
+        std::uint32_t mask = ~0u;
+        if (value->Opcode() == IrOpcode::BitwiseAnd32 && value->ArgumentCount() == 2u) {
+            const auto* left = value->Argument(0u)->Resolve();
+            const auto* right = value->Argument(1u)->Resolve();
+            if (left->Type() == IrType::U32 && left->HasImmediate()) std::swap(left, right);
+            if (right->Type() != IrType::U32 || !right->HasImmediate()) return false;
+            mask = right->ImmediateU32();
+            value = left;
+        }
+        if (value->Opcode() == IrOpcode::ShiftRightLogical32 && value->ArgumentCount() == 2u) {
+            const auto* shift = value->Argument(1u)->Resolve();
+            if (shift->Type() != IrType::U32 || !shift->HasImmediate() || shift->ImmediateU32() >= 32u) return false;
+            mask <<= shift->ImmediateU32();
+            value = value->Argument(0u)->Resolve();
+        }
+        if (value->Type() != IrType::U32 || value->Opcode() != IrOpcode::ReadConst || value->ArgumentCount() != 2u || value->Argument(0u)->Resolve()->Opcode() != IrOpcode::GetSrtResource) return false;
+        const auto* slot = value->Argument(1u)->Resolve();
+        if (slot->Type() != IrType::U32 || !slot->HasImmediate() || slot->ImmediateU32() >= m_program.Resources().srtReads.size()) return false;
+        const auto found = std::ranges::find_if(resource.baseReadZeroMasks, [&](const auto& proof) { return proof.slot == slot->ImmediateU32(); });
+        if (found == resource.baseReadZeroMasks.end()) resource.baseReadZeroMasks.push_back({slot->ImmediateU32(), mask});
+        else found->mask |= mask;
+        return true;
+    }
+
+    void Merge(BufferResource& resource, const MemoryInfo& memory, const IrValue& inst, std::uint32_t pc) {
+        const auto op = inst.Opcode();
+        const auto staticEnd = StaticReadEnd(inst, memory);
+        resource.dynamicAccess = resource.dynamicAccess || staticEnd == 0u;
+        resource.staticReadExtent = std::max(resource.staticReadExtent, staticEnd);
         const auto access = BufferAccessOf(op);
         const bool atomic = access == BufferAccess::Atomic;
         const bool write = access == BufferAccess::Write || atomic;
+        resource.baseFormattedReads = resource.baseFormattedReads && memory.kind == ResourceKind::Buffer && access == BufferAccess::Read && memory.formatted && !memory.typed && memory.dataBits == 32u && memory.offset == 0u && inst.ArgumentCount() == 5u && ZeroReadOffset(resource, inst.Argument(2u)) && ZeroReadOffset(resource, inst.Argument(3u));
+        if (!resource.baseFormattedReads) resource.baseReadZeroMasks.clear();
         resource.firstUsePc = std::min(resource.firstUsePc, pc);
         resource.maxByteExtent = std::max(resource.maxByteExtent, byteExtent(memory));
         resource.read = resource.read || !write || atomic;
@@ -2841,7 +3068,9 @@ private:
         for (std::uint32_t i = 0; i < m_info.images.size(); i++) {
             auto& image = m_info.images[i];
             if (SameImageKey(image, key)) {
-                Merge(image, memory, op, pc);
+                bool pairedStoresOnly = m_pairedStoresOnly[i];
+                Merge(image, memory, op, pc, pairedStoresOnly);
+                m_pairedStoresOnly[i] = pairedStoresOnly;
                 return i;
             }
         }
@@ -2853,22 +3082,27 @@ private:
         image.volumeArraySampleCompatible = true;
         image.firstUsePc = pc;
         image.optionalDescriptor = memory.descriptorWebArm;
-        Merge(image, memory, op, pc);
+        bool pairedStoresOnly = false;
+        Merge(image, memory, op, pc, pairedStoresOnly);
         m_info.images.push_back(image);
+        m_pairedStoresOnly.push_back(pairedStoresOnly);
         return static_cast<std::uint32_t>(m_info.images.size() - 1);
     }
 
-    static void Merge(ImageResource& image, const MemoryInfo& memory, IrOpcode op, std::uint32_t pc) {
+    static void Merge(ImageResource& image, const MemoryInfo& memory, IrOpcode op, std::uint32_t pc, bool& pairedStoresOnly) {
         image.optionalDescriptor = image.optionalDescriptor && memory.descriptorWebArm;
         const auto access = ImageOpcodeInfoOf(op).access;
         if (memory.imagePacked && op != IrOpcode::ImageRead && op != IrOpcode::ImageWrite) image.tableOperation = TableOperation::Unsupported;
         const bool atomic = access == ImageAccess::Atomic;
         const bool write = access == ImageAccess::Write || atomic;
         const bool atomic64 = IsImageAtomic64Opcode(op);
-        if ((image.read || image.written) && image.atomic64 != atomic64) {
+        const bool pairedStore = op == IrOpcode::ImageWrite && memory.dmask == 3u && memory.dataBits == 32u && !memory.imagePacked && memory.imageByElements == 0u;
+        const bool first = !image.read && !image.written;
+        if (!first && image.atomic64 != atomic64 && !(image.atomic64 ? pairedStore : pairedStoresOnly)) {
             throw std::runtime_error("an image accessed by 64-bit atomics is also accessed in another way");
         }
-        image.atomic64 = atomic64;
+        pairedStoresOnly = (first || pairedStoresOnly) && pairedStore;
+        image.atomic64 = image.atomic64 || atomic64;
         image.firstUsePc = std::min(image.firstUsePc, pc);
         image.read = image.read || !write || atomic;
         image.written = image.written || write;
@@ -2886,23 +3120,25 @@ private:
         const bool cubeFaceStore = op == IrOpcode::ImageWrite && !memory.imageHasMip;
         const bool cubeFaceGather = op == IrOpcode::ImageGatherRaw && (memory.imageSampleFlags == 0u || memory.imageSampleFlags == RdnaImageSampleFlagLevelZero);
         image.cubeFaceCompatible = image.cubeFaceCompatible && (cubeFaceLoad || cubeFaceSample || cubeFaceStore || cubeFaceGather) && !memory.imagePacked && memory.imageByElements == 0u;
+        const bool shortCubeLoad = op == IrOpcode::ImageRead && !memory.imageHasMip && memory.imageSampleFlags == 0u;
+        const bool shortCubeAccess = shortCubeLoad || op == IrOpcode::ImageQueryDimensions || ImageOpcodeInfoOf(op).needsSampler;
+        image.shortCubeCompatible = image.shortCubeCompatible && shortCubeAccess && !memory.imagePacked && memory.imageByElements == 0u;
         image.volumeArraySampleCompatible = image.volumeArraySampleCompatible && cubeFaceSample && !memory.imageR128 && !memory.imagePacked && memory.imageByElements == 0u;
         const bool flatVolumeLoad = op == IrOpcode::ImageRead && memory.imageSampleFlags == 0u;
         const bool flatVolumeSample = op == IrOpcode::ImageSampleRaw && (memory.imageSampleFlags & ~(RdnaImageSampleFlagLevelZero | RdnaImageSampleFlagLod | RdnaImageSampleFlagBias | RdnaImageSampleFlagOffset)) == 0u;
         const bool flatVolumeQuery = op == IrOpcode::ImageQueryDimensions;
         image.volumeGather = image.volumeGather || (op == IrOpcode::ImageGatherRaw && image.dimension == RdnaImageDimension::Dim3D);
         image.flatVolumeCompatible = image.flatVolumeCompatible && (flatVolumeLoad || flatVolumeSample || flatVolumeQuery) && !memory.imagePacked && memory.imageByElements == 0u;
-        const bool flatLineLoad = op == IrOpcode::ImageRead && !memory.imageHasMip && memory.imageSampleFlags == 0u;
+        const bool flatLineLoad = op == IrOpcode::ImageRead && memory.imageSampleFlags == 0u;
         const auto lineSampleFlags = memory.imageSampleFlags & ~RdnaImageSampleFlagCompare;
         const bool flatLineSample = op == IrOpcode::ImageSampleRaw && (lineSampleFlags == RdnaImageSampleFlagLevelZero || lineSampleFlags == 0u);
         const bool flatLineExplicitLod = op == IrOpcode::ImageSampleRaw && memory.imageSampleFlags == RdnaImageSampleFlagLod;
         const bool flatLineLevelZero = op == IrOpcode::ImageSampleRaw && memory.imageSampleFlags == RdnaImageSampleFlagLevelZero;
         const bool flatLineGather = op == IrOpcode::ImageGatherRaw && memory.imageSampleFlags == RdnaImageSampleFlagLevelZero;
         const bool flatLineBiasOrOffset = op == IrOpcode::ImageSampleRaw && (memory.imageSampleFlags & (RdnaImageSampleFlagBias | RdnaImageSampleFlagOffset)) != 0u && (memory.imageSampleFlags & ~(RdnaImageSampleFlagLevelZero | RdnaImageSampleFlagLod | RdnaImageSampleFlagBias | RdnaImageSampleFlagOffset)) == 0u;
-        const bool flatLineMipLoad = op == IrOpcode::ImageRead && memory.imageHasMip && memory.imageSampleFlags == 0u;
-        const bool flatLineAccess = image.dimension == RdnaImageDimension::Dim2DArray ? flatLineLevelZero || flatLineExplicitLod : flatLineLoad || flatLineMipLoad || flatLineSample || flatLineExplicitLod || flatLineGather || flatLineBiasOrOffset;
+        const bool flatLineAccess = image.dimension == RdnaImageDimension::Dim2DArray ? flatLineLevelZero || flatLineExplicitLod : flatLineLoad || flatLineSample || flatLineExplicitLod || flatLineGather || flatLineBiasOrOffset;
         image.flatLineCompatible = image.flatLineCompatible && flatLineAccess && !memory.imagePacked && memory.imageByElements == 0u;
-        image.flatVolumeLineCompatible = image.flatVolumeLineCompatible && (flatLineLoad || flatLineSample) && !memory.imagePacked && memory.imageByElements == 0u;
+        image.flatVolumeLineCompatible = image.flatVolumeLineCompatible && (flatLineLoad || flatLineSample || flatLineExplicitLod) && !memory.imagePacked && memory.imageByElements == 0u;
         const bool layerRowsSample = op == IrOpcode::ImageSampleRaw && (memory.imageSampleFlags == RdnaImageSampleFlagLevelZero || memory.imageSampleFlags == RdnaImageSampleFlagLod);
         image.layerRowsCompatible = image.layerRowsCompatible && layerRowsSample && !memory.imageR128 && !memory.imagePacked && memory.imageByElements == 0u;
         image.dimensionQueryOnly = image.dimensionQueryOnly && op == IrOpcode::ImageQueryDimensions;
@@ -3118,8 +3354,11 @@ private:
 
     IrProgram& m_program;
     ShaderInfo m_info;
+    std::vector<bool> m_pairedStoresOnly;
     IrBuilder m_builder;
     bool m_bindlessHandles = false;
+    bool m_runtimeBufferDescriptors = false;
+    std::vector<const IrValue*> m_runtimeWrittenBuffers;
     std::map<IrValue*, std::vector<IrValue*>> m_directSamplerWords;
     std::vector<DescriptorSource> m_sources;
     std::unordered_map<const IrValue*, const IrBlock*> m_readOrigins;
@@ -3149,8 +3388,8 @@ private:
 
 }
 
-void ResourceTracker::Track(IrProgram& program, bool bindlessHandles) const {
-    Tracker(program, bindlessHandles).Run();
+void ResourceTracker::Track(IrProgram& program, bool bindlessHandles, bool runtimeBufferDescriptors) const {
+    Tracker(program, bindlessHandles, runtimeBufferDescriptors).Run();
 }
 
 }

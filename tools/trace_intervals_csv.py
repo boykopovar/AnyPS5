@@ -1,6 +1,8 @@
 import argparse
 import csv
+import errno
 import io
+import os
 from pathlib import Path
 import sys
 
@@ -72,7 +74,14 @@ def main(argv=None):
         text = render(result, args.spreadsheet_safe)
     except (EOFError, OSError, ValueError, KeyError, TypeError, RecursionError) as error:
         parser.error(str(error))
-    sys.stdout.write(text)
+    try:
+        sys.stdout.write(text)
+        sys.stdout.flush()
+    except OSError as error:
+        if not (isinstance(error, BrokenPipeError) or (sys.platform == "win32" and error.errno == errno.EINVAL)):
+            raise
+        with open(os.devnull, "wb") as sink:
+            os.dup2(sink.fileno(), sys.stdout.fileno())
     return 0
 
 

@@ -19,6 +19,7 @@ MAX_XML_DEPTH = 64
 MAX_XML_NODES = 200000
 MAX_CASES = 50000
 STATES = ("passed", "failed", "error", "skipped", "disabled", "notrun", "unknown")
+CTEST_RUNTIME_SKIP = re.compile(r"SKIP_RETURN_CODE=\d+|SKIP_REGULAR_EXPRESSION_MATCHED", re.IGNORECASE)
 NOTES = [
     "These are recorded observations; matching names, states or diagnostics do not establish test equivalence or causality.",
     "The bundle format records checkout provenance and configured settings, not a per-test command/environment inventory or proof of the executed binaries or hardware.",
@@ -239,10 +240,23 @@ def _case_state(status, details):
                       "skipped": (None, "run", "skipped", "notrun")}
         if status not in compatible[kind]:
             return "unknown", "JUnit status contradicts outcome element"
+        if kind == "skipped" and status == "notrun":
+            skipped = all(CTEST_RUNTIME_SKIP.fullmatch((detail["message"] or "").strip()) for detail in details)
+            return ("skipped" if skipped else "notrun"), None
         if kind == "failure" and status == "fail":
             messages = {detail["message"] for detail in details}
-            if messages == {"Timeout"}:
-                return "error", None
+            if len(messages) == 1:
+                message = next(iter(messages))
+                numbered_exception = re.fullmatch(r"Exit code 0xc[0-9a-f]{7}|Signal [1-9][0-9]*", message or "")
+                if numbered_exception or message in {
+                        "Timeout", "SEGFAULT", "ILLEGAL", "INTERRUPT", "NUMERICAL", "BAD_COMMAND",
+                        "Bus error", "Subprocess aborted", "Subprocess killed", "Subprocess terminated",
+                        "SIGHUP", "SIGQUIT", "SIGTRAP", "SIGIOT", "SIGUSR1", "SIGUSR2", "SIGPIPE", "SIGALRM",
+                        "SIGSTKFLT", "SIGCHLD", "SIGCLD", "SIGCONT", "SIGSTOP", "SIGTSTP", "SIGTTIN", "SIGTTOU",
+                        "SIGURG", "SIGXCPU", "SIGXFSZ", "SIGVTALRM", "SIGPROF", "SIGWINCH", "SIGPOLL", "SIGIO",
+                        "SIGPWR", "SIGSYS", "SIGUNUSED",
+                }:
+                    return "error", None
             if messages.difference({None, "", "Failed"}):
                 return "unknown", "unrecognized CTest failure termination"
         return {"failure": "failed", "error": "error", "skipped": "skipped"}[kind], None
@@ -265,6 +279,7 @@ def parse_bundle_junit(raw):
     if root.tag not in ("testsuite", "testsuites"):
         raise ValueError("expected a JUnit testsuite or testsuites root")
     cases, gaps, declared_counters = {}, [], []
+    supported_suites, supported_cases = {root}, set()
     for suite in root.iter():
         if suite.tag not in ("testsuite", "testsuites"):
             continue
@@ -273,6 +288,11 @@ def parse_bundle_junit(raw):
         for child in suite:
             if child.tag not in allowed:
                 gaps.append(_gap("unknown_junit_structure", "unsupported suite child", tag=child.tag))
+            elif suite in supported_suites:
+                if child.tag in ("testsuite", "testsuites"):
+                    supported_suites.add(child)
+                elif child.tag == "testcase":
+                    supported_cases.add(child)
         observed = list(suite.iter("testcase"))
         skipped = sum(any(child.tag == "skipped" for child in case) for case in observed)
         disabled = sum(case.get("status") == "disabled" for case in observed)
@@ -306,8 +326,10 @@ def parse_bundle_junit(raw):
                   for channel, tag in (("system_out", "system-out"), ("system_err", "system-err"))}
         status = element.get("status")
         state, reason = _case_state(status, details)
-        if any(child.tag not in ("properties", "failure", "error", "skipped", "system-out", "system-err")
-               for child in element):
+        if element not in supported_cases:
+            state, reason = "unknown", "unsupported testcase ancestry"
+        elif any(child.tag not in ("properties", "failure", "error", "skipped", "system-out", "system-err")
+                 for child in element):
             state, reason = "unknown", "unsupported testcase child structure"
         duration = None
         if element.get("time") is not None:
@@ -438,8 +460,13 @@ def compare_ctest_bundles(baseline, candidate):
     context = ctest_bundle_context(baseline, candidate)
     left, right = baseline["cases"], candidate["cases"]
     cases, transitions = {}, collections.Counter()
-    for name in sorted(set(left) | set(right)):
+    added, missing = [], []
+    for name in sorted(left.keys() | right.keys()):
         before, after = left.get(name), right.get(name)
+        if before is None:
+            added.append(name)
+        elif after is None:
+            missing.append(name)
         states = [case["state"] if case is not None else "missing" for case in (before, after)]
         transition = " -> ".join(states)
         transitions[transition] += 1
@@ -452,7 +479,6 @@ def compare_ctest_bundles(baseline, candidate):
         cases[name] = record
     gaps = [dict(gap, side=side) for side, bundle in (("baseline", baseline), ("candidate", candidate))
             for gap in bundle["gaps"]]
-    added, missing = sorted(set(right) - set(left)), sorted(set(left) - set(right))
     if added or missing:
         gaps.append(_gap("unpaired_cases", "the observed testcase name sets differ"))
     if context["differences"]:
@@ -479,13 +505,21 @@ def compare_ctest_bundles(baseline, candidate):
     return {"format": FORMAT, "baseline": _arm_summary(baseline), "candidate": _arm_summary(candidate),
             "context": context, "cases": cases,
             "summary": {"baseline_cases": len(left), "candidate_cases": len(right),
-                        "shared_cases": len(set(left) & set(right)), "added_cases": added, "missing_cases": missing,
+                        "shared_cases": len(left) - len(missing), "added_cases": added, "missing_cases": missing,
                         "state_counts": {side: dict(sorted(collections.Counter(case["state"] for case in bundle["cases"].values()).items()))
                                          for side, bundle in (("baseline", baseline), ("candidate", candidate))},
                         "transitions": dict(sorted(transitions.items())), "paired_observations_complete": complete,
                         "observed_execution_complete": execution, "expected_plan_coverage": "unknown",
                         "execution_coverage_complete": False},
             "gaps": gaps, "notes": list(NOTES)}
+
+
+def observation_priority(item):
+    name, row = item
+    candidate = row["candidate"]
+    if candidate is not None and candidate["state"] in ("failed", "error"):
+        return (1 if row["state_equal"] else 0, name)
+    return (3 if row["state_equal"] else 2, name)
 
 
 def render_ctest_bundle_comparison(report):
@@ -511,6 +545,7 @@ def render_ctest_bundle_comparison(report):
                   if row["transition"] != "passed -> passed" or row["diagnostics_equal"] is not True]
     if noteworthy:
         lines += ["", f"Case observations (showing {min(50, len(noteworthy))} of {len(noteworthy)}; JSON retains all):"]
+        noteworthy.sort(key=observation_priority)
         for name, row in noteworthy[:50]:
             lines.append(f"  {json.dumps(name, ensure_ascii=False)}: {row['transition']}; "
                          f"retained diagnostics equal: {row['diagnostics_equal']}")
@@ -540,9 +575,15 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if (args.expect_baseline_head is None) != (args.expect_candidate_head is None):
         parser.error("expected source heads must be supplied together")
+    def load(path, expected_head):
+        try:
+            return load_ctest_bundle(path, expected_head)
+        except (OSError, ValueError, TypeError, RecursionError) as error:
+            raise ValueError(f"{path}: {error}") from error
+
     try:
-        baseline = load_ctest_bundle(args.baseline, args.expect_baseline_head)
-        candidate = load_ctest_bundle(args.candidate, args.expect_candidate_head)
+        baseline = load(args.baseline, args.expect_baseline_head)
+        candidate = load(args.candidate, args.expect_candidate_head)
         report = compare_ctest_bundles(baseline, candidate)
         print(json.dumps(report, ensure_ascii=False, sort_keys=True, allow_nan=False) if args.json else
               render_ctest_bundle_comparison(report))

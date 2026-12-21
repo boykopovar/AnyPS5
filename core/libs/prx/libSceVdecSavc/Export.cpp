@@ -113,7 +113,10 @@ void APS5_VABI sceSdecGetVersionSw(std::uint32_t* version) {
     if (version == nullptr) return;
     const std::uint32_t value = 0u;
     const auto preserved = errno;
-    GuestCopyOut_nid_no_patch(version, &value, sizeof(value));
+    if (!GuestCopyOut_nid_no_patch(version, &value, sizeof(value))) {
+        errno = preserved;
+        GuestFault_nid_no_patch(__func__);
+    }
     errno = preserved;
 }
 

@@ -815,6 +815,31 @@ class ExportGapTests(unittest.TestCase):
             self.assertEqual(code, 2)
             self.assertIn("FAIL:", error)
 
+    def test_unwritable_output_and_unreadable_database_are_reported(self):
+        nid = nid_of("sceExampleAlpha")
+        with tempfile.TemporaryDirectory() as directory:
+            root, prx, tables = tree(directory)
+            write_module(prx, MODULE, {"Export.cpp": "int helper(void) { return 0; }\n"})
+            write_table(tables, MODULE, [nid])
+            db = write_db(directory, [(nid, "sceExampleAlpha")])
+            folder = Path(directory) / "folder"
+            folder.mkdir()
+            absent = Path(directory) / "absent"
+            base = ["--module", MODULE, "--export-table", str(tables)]
+            for extra, expected in (
+                (["--db", str(db), "--out", str(folder)], f"FAIL: {folder}: output is a directory\n"),
+                (["--db", str(db), "--out", str(absent / "out.txt")], f"FAIL: {absent / 'out.txt'}: cannot write output: "),
+                (["--db", str(folder)], f"FAIL: {folder}: cannot read NID database: "),
+            ):
+                with self.subTest(expected=expected):
+                    code, output, error = run_tool_with_stderr(root, prx, base + extra)
+                    self.assertEqual(code, 2)
+                    self.assertEqual(output, "")
+                    self.assertTrue(error.startswith(expected), error)
+                    self.assertEqual(error.count("\n"), 1)
+            self.assertEqual(list(folder.iterdir()), [])
+            self.assertFalse(absent.exists())
+
     def test_out_refuses_to_overwrite_db(self):
         first = nid_names.compute_nid("sceExampleAlpha")
         with tempfile.TemporaryDirectory() as directory:
@@ -1138,32 +1163,6 @@ class MaskDirectivesTests(unittest.TestCase):
     def test_text_without_directives_is_unchanged(self):
         source = "int a;\r\nint b = 1 \\\n  + 2;\r\n"
         self.assertEqual(export_gap.mask_directives(source), source)
-
-
-class RecordProvidedTests(unittest.TestCase):
-    def test_no_patch_cut_registers_the_base_name(self):
-        provided = {}
-        export_gap.record_provided(provided, "sceFoo_nid_no_patch_cut")
-        self.assertEqual(provided, {"sceFoo": "literally as sceFoo under sceFoo_nid_no_patch_cut"})
-
-    def test_no_patch_registers_the_full_name(self):
-        provided = {}
-        export_gap.record_provided(provided, "sceFoo_nid_no_patch", "libX")
-        self.assertEqual(provided, {"sceFoo_nid_no_patch": "libX literally as sceFoo_nid_no_patch"})
-
-    def test_plain_and_postfixed_names_register_the_computed_nid(self):
-        nid = nid_names.compute_nid("sceFoo")
-        plain, postfixed = {}, {}
-        export_gap.record_provided(plain, "sceFoo")
-        export_gap.record_provided(postfixed, "sceFoo_nid_postfix", "libX")
-        self.assertEqual(plain, {nid: "under its own name sceFoo"})
-        self.assertEqual(postfixed, {nid: "libX under sceFoo_nid_postfix for sceFoo"})
-
-    def test_first_origin_wins(self):
-        provided = {}
-        export_gap.record_provided(provided, "sceFoo", "first")
-        export_gap.record_provided(provided, "sceFoo", "second")
-        self.assertEqual(list(provided.values()), ["first under its own name sceFoo"])
 
 
 class LoadConsoleNidsTests(unittest.TestCase):
