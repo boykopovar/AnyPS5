@@ -53,7 +53,8 @@ class FoldTests(unittest.TestCase):
         with contextlib.redirect_stderr(errors):
             status = debt_fold.main(["--root", str(self.root), "--check"])
         self.assertEqual(status, 1)
-        self.assertIn(f"{path}:{BASE.count(chr(10)) + 1}:", errors.getvalue())
+        self.assertIn(f"{DEBT}:{BASE.count(chr(10)) + 1}:", errors.getvalue())
+        self.assertNotIn(str(self.root), errors.getvalue())
         self.assertIn("utf-8", errors.getvalue())
         self.assertNotIn("Traceback", errors.getvalue())
 
@@ -64,7 +65,8 @@ class FoldTests(unittest.TestCase):
         with contextlib.redirect_stderr(errors):
             status = debt_fold.main(["--root", str(self.root), "--show", "libSceExample"])
         self.assertEqual(status, 1)
-        self.assertIn(f"{path}:{BASE.count(chr(10)) + 1}:", errors.getvalue())
+        self.assertIn(f"{DEBT}:{BASE.count(chr(10)) + 1}:", errors.getvalue())
+        self.assertNotIn(str(self.root), errors.getvalue())
         self.assertIn("utf-8", errors.getvalue())
         self.assertNotIn("Traceback", errors.getvalue())
 
@@ -77,7 +79,8 @@ class FoldTests(unittest.TestCase):
                 with contextlib.redirect_stderr(errors):
                     status = debt_fold.main(["--root", str(self.root), "--show", "libSceExample"])
                 self.assertEqual(status, 1)
-                self.assertIn(f"{path}:{line}:", errors.getvalue())
+                self.assertIn(f"{DEBT}:{line}:", errors.getvalue())
+                self.assertNotIn(str(self.root), errors.getvalue())
 
     def write(self, name, text):
         path = self.root / name
