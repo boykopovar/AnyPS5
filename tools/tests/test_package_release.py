@@ -669,6 +669,9 @@ class ReleasePackageTests(unittest.TestCase):
         self.compression_license = self.source / "3rdparty/zstd/LICENSE"
         self.compression_license.parent.mkdir(parents=True)
         self.compression_license.write_bytes(b"compression license")
+        self.tracy_license = self.source / "3rdparty/tracy/LICENSE"
+        self.tracy_license.parent.mkdir(parents=True)
+        self.tracy_license.write_bytes(b"Tracy notice")
         self.winpthreads_notice = self.source / "core/libs/Winpthreads-COPYING.txt"
         self.winpthreads_notice.write_bytes(b"winpthreads notice\n")
         (libraries / "unpatched").mkdir()
@@ -1355,14 +1358,15 @@ class ReleasePackageTests(unittest.TestCase):
         (self.build / "CMakeCache.txt").write_bytes(b"\xef\xbb\xbfAPS5_ENABLE_TRACY:BOOL=ON\n")
         self.assertEqual(package_release.tracy_runtime("windows", self.build), [client])
 
-    def test_tracy_packages_include_only_the_target_platform_client(self):
+    def test_tracy_packages_include_the_target_platform_client_and_notice(self):
         directory = self.build / "core/libs/libs"
         for platform, name in (("linux", "libTracyClient.so.0.14.1"), ("windows", "libTracyClient.dll")):
             with self.subTest(platform=platform):
                 client = directory / name
                 client.write_bytes(platform.encode() + b" Tracy client")
                 cache = "APS5_ENABLE_TRACY:BOOL=ON\n"
-                expected = {"libs/libc.prx", "libs/" + name, "libs/licenses/mimalloc.txt", "libs/licenses/zstd.txt"}
+                notice = "libs/licenses/tracy.txt"
+                expected = {"libs/libc.prx", "libs/" + name, "libs/licenses/mimalloc.txt", "libs/licenses/zstd.txt", notice}
                 if platform == "linux":
                     expected.add("libs/libmimalloc.so")
                 if platform == "windows":
@@ -1379,12 +1383,32 @@ class ReleasePackageTests(unittest.TestCase):
                     (self.build / "core/relinker/relinker.exe").write_bytes(b"Windows executable")
                 (self.build / "CMakeCache.txt").write_text(cache, encoding="utf-8")
                 package_release.package(platform, self.build, self.output, "v1")
-                with zipfile.ZipFile(self.output / f"prx-{platform}-v1.zip") as archive:
-                    self.assertEqual(set(archive.namelist()), expected)
-                    self.assertEqual(archive.read("libs/" + name), client.read_bytes())
-                with tarfile.open(self.output / f"prx-{platform}-v1.tar.gz") as archive:
-                    self.assertEqual(set(archive.getnames()), expected)
-                    self.assertEqual(archive.extractfile("libs/" + name).read(), client.read_bytes())
+                for variant in ("", "-unpatched"):
+                    stem = self.output / f"prx-{platform}{variant}-v1"
+                    members = expected | {"libs/implib/libc.dll.a"} if platform == "windows" and variant else expected
+                    with zipfile.ZipFile(str(stem) + ".zip") as archive:
+                        self.assertEqual(set(archive.namelist()), members)
+                        self.assertEqual(archive.read("libs/" + name), client.read_bytes())
+                        self.assertEqual(archive.read(notice), self.tracy_license.read_bytes())
+                    with tarfile.open(str(stem) + ".tar.gz") as archive:
+                        self.assertEqual(set(archive.getnames()), members)
+                        self.assertEqual(archive.extractfile("libs/" + name).read(), client.read_bytes())
+                        self.assertEqual(archive.extractfile(notice).read(), self.tracy_license.read_bytes())
+
+    def test_missing_tracy_notice_preserves_existing_assets(self):
+        (self.library.parent / "libTracyClient.so.0.14.1").write_bytes(b"client")
+        (self.build / "CMakeCache.txt").write_text("APS5_ENABLE_TRACY:BOOL=ON\n", encoding="utf-8")
+        package_release.package("linux", self.build, self.output, "v1")
+        previous = {file.name: file.read_bytes() for file in self.output.iterdir()}
+        for empty in (False, True):
+            with self.subTest(empty=empty):
+                if empty:
+                    self.tracy_license.touch()
+                else:
+                    self.tracy_license.unlink()
+                with self.assertRaisesRegex(RuntimeError, r"Missing or empty release file: .*tracy[/\\]LICENSE"):
+                    package_release.package("linux", self.build, self.output, "v1")
+                self.assertEqual({file.name: file.read_bytes() for file in self.output.iterdir()}, previous)
 
     def test_disabled_tracy_does_not_publish_stale_clients(self):
         for name in ("libTracyClient.dll", "libTracyClient.so.0.14.1"):

@@ -1,9 +1,23 @@
+#include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/general/AtomicSharedPtr.hpp"
 
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <memory>
+#include <string>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <csignal>
+#include <sys/resource.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -94,9 +108,191 @@ bool test_unlock_before_destroy_on_cas_failure() {
     return true;
 }
 
+void Require(bool condition, const char* message, int line) {
+    if (condition) return;
+    std::fprintf(stderr, "%s (line %d)\n", message, line);
+    std::exit(EXIT_FAILURE);
 }
 
-int main() {
+#define REQUIRE_MSG(condition, message) Require((condition), (message), __LINE__)
+
+struct ChildResult {
+    bool exitedCleanly {};
+    int exitCode {};
+    bool aborted {};
+    std::string stderrText {};
+};
+
+void CustomExitTerminateHandler() {
+    if (_ZSt13get_terminatev_nid_postfix() != &CustomExitTerminateHandler) std::_Exit(91);
+    std::_Exit(42);
+}
+
+void ReturningTerminateHandler() {
+    std::fputs("returning-handler-ran\n", stderr);
+    std::fflush(stderr);
+}
+
+void ThrowingTerminateHandler() {
+    std::fputs("throwing-handler-ran\n", stderr);
+    std::fflush(stderr);
+    throw 42;
+}
+
+[[noreturn]] void RunDeletedVirtualChild(const char* mode) {
+#ifdef _WIN32
+    SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
+    _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
+#else
+    struct rlimit limit {};
+    if (getrlimit(RLIMIT_CORE, &limit) == 0) {
+        limit.rlim_cur = (limit.rlim_max == RLIM_INFINITY || limit.rlim_max >= 1) ? 1 : 0;
+        setrlimit(RLIMIT_CORE, &limit);
+    }
+#endif
+    if (std::strcmp(mode, "--deleted-virtual-custom") == 0) {
+        const auto previous = _ZSt13set_terminatePFvvE_nid_postfix(&CustomExitTerminateHandler);
+        if (previous == nullptr || _ZSt13get_terminatev_nid_postfix() != &CustomExitTerminateHandler) std::_Exit(92);
+        __cxa_deleted_virtual_nid_postfix();
+    }
+    if (std::strcmp(mode, "--deleted-virtual-returning") == 0) {
+        _ZSt13set_terminatePFvvE_nid_postfix(&ReturningTerminateHandler);
+        __cxa_deleted_virtual_nid_postfix();
+    }
+    if (std::strcmp(mode, "--deleted-virtual-throwing") == 0) {
+        _ZSt13set_terminatePFvvE_nid_postfix(&ThrowingTerminateHandler);
+        __cxa_deleted_virtual_nid_postfix();
+    }
+    if (std::strcmp(mode, "--deleted-virtual-null") == 0) {
+        _ZSt13set_terminatePFvvE_nid_postfix(&ReturningTerminateHandler);
+        const auto previous = _ZSt13set_terminatePFvvE_nid_postfix(nullptr);
+        const auto current = _ZSt13get_terminatev_nid_postfix();
+        if (previous != &ReturningTerminateHandler || current == nullptr || current == &ReturningTerminateHandler) {
+            std::_Exit(93);
+        }
+        __cxa_deleted_virtual_nid_postfix();
+    }
+    if (std::strcmp(mode, "--deleted-virtual-default") == 0) {
+        if (_ZSt13get_terminatev_nid_postfix() == nullptr) std::_Exit(94);
+        __cxa_deleted_virtual_nid_postfix();
+    }
+    std::_Exit(95);
+}
+
+ChildResult SpawnDeletedVirtualChild(const char* mode) {
+    ChildResult outcome {};
+#ifdef _WIN32
+    char executablePath[MAX_PATH] {};
+    const DWORD pathLength = GetModuleFileNameA(nullptr, executablePath, MAX_PATH);
+    REQUIRE_MSG(pathLength > 0 && pathLength < MAX_PATH, "GetModuleFileNameA failed");
+
+    SECURITY_ATTRIBUTES security {sizeof(security), nullptr, TRUE};
+    HANDLE readPipe = nullptr;
+    HANDLE writePipe = nullptr;
+    REQUIRE_MSG(CreatePipe(&readPipe, &writePipe, &security, 0) != FALSE, "CreatePipe failed");
+    REQUIRE_MSG(SetHandleInformation(readPipe, HANDLE_FLAG_INHERIT, 0) != FALSE, "SetHandleInformation failed");
+
+    STARTUPINFOA startup {};
+    startup.cb = sizeof(startup);
+    startup.dwFlags = STARTF_USESTDHANDLES;
+    startup.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+    startup.hStdOutput = GetStdHandle(STD_OUTPUT_HANDLE);
+    startup.hStdError = writePipe;
+
+    std::string commandLine = std::string("\"") + executablePath + "\" " + mode;
+    PROCESS_INFORMATION process {};
+    const BOOL created = CreateProcessA(
+        executablePath,
+        commandLine.data(),
+        nullptr,
+        nullptr,
+        TRUE,
+        CREATE_NO_WINDOW,
+        nullptr,
+        nullptr,
+        &startup,
+        &process);
+    CloseHandle(writePipe);
+    REQUIRE_MSG(created != FALSE, "CreateProcessA failed");
+
+    char buffer[1024] {};
+    DWORD bytesRead = 0;
+    while (ReadFile(readPipe, buffer, sizeof(buffer), &bytesRead, nullptr) && bytesRead > 0) {
+        outcome.stderrText.append(buffer, bytesRead);
+    }
+    CloseHandle(readPipe);
+
+    REQUIRE_MSG(WaitForSingleObject(process.hProcess, 10000) == WAIT_OBJECT_0, "child process wait failed");
+    DWORD rawCode = 0;
+    REQUIRE_MSG(GetExitCodeProcess(process.hProcess, &rawCode) != FALSE, "GetExitCodeProcess failed");
+    CloseHandle(process.hThread);
+    CloseHandle(process.hProcess);
+    outcome.exitedCleanly = true;
+    outcome.exitCode = static_cast<int>(rawCode);
+    outcome.aborted = rawCode == 3;
+#else
+    int descriptors[2] {};
+    REQUIRE_MSG(pipe(descriptors) == 0, "pipe failed");
+    const pid_t child = fork();
+    REQUIRE_MSG(child >= 0, "fork failed");
+    if (child == 0) {
+        close(descriptors[0]);
+        dup2(descriptors[1], STDERR_FILENO);
+        close(descriptors[1]);
+        RunDeletedVirtualChild(mode);
+    }
+    close(descriptors[1]);
+    char buffer[1024] {};
+    for (ssize_t count = 0; (count = read(descriptors[0], buffer, sizeof(buffer))) > 0;) {
+        outcome.stderrText.append(buffer, static_cast<std::size_t>(count));
+    }
+    close(descriptors[0]);
+
+    int status = 0;
+    REQUIRE_MSG(waitpid(child, &status, 0) == child, "waitpid failed");
+    if (WIFEXITED(status)) {
+        outcome.exitedCleanly = true;
+        outcome.exitCode = WEXITSTATUS(status);
+    }
+    outcome.aborted = WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT;
+#endif
+    return outcome;
+}
+
+void test_cxa_deleted_virtual() {
+    const auto custom = SpawnDeletedVirtualChild("--deleted-virtual-custom");
+    REQUIRE_MSG(custom.exitedCleanly && custom.exitCode == 42, "__cxa_deleted_virtual must invoke custom terminate handler");
+
+    const auto returning = SpawnDeletedVirtualChild("--deleted-virtual-returning");
+    REQUIRE_MSG(returning.aborted, "__cxa_deleted_virtual must abort when custom terminate handler returns");
+    REQUIRE_MSG(returning.stderrText.find("returning-handler-ran") != std::string::npos, "returning handler output missing");
+
+    const auto throwing = SpawnDeletedVirtualChild("--deleted-virtual-throwing");
+    REQUIRE_MSG(throwing.aborted, "__cxa_deleted_virtual must abort when custom terminate handler throws");
+    REQUIRE_MSG(throwing.stderrText.find("throwing-handler-ran") != std::string::npos, "throwing handler output missing");
+
+    const auto nullHandler = SpawnDeletedVirtualChild("--deleted-virtual-null");
+    REQUIRE_MSG(nullHandler.aborted, "__cxa_deleted_virtual must abort after null terminate handler reset");
+    REQUIRE_MSG(
+        nullHandler.stderrText.find("returning-handler-ran") == std::string::npos,
+        "returning handler must not run after null terminate handler reset");
+    REQUIRE_MSG(
+        nullHandler.stderrText.find("terminate called without an active exception") == std::string::npos,
+        "default terminate diagnostic must not run after null terminate handler reset");
+
+    const auto defaultHandler = SpawnDeletedVirtualChild("--deleted-virtual-default");
+    REQUIRE_MSG(defaultHandler.aborted, "__cxa_deleted_virtual must abort under default terminate handler");
+    REQUIRE_MSG(
+        defaultHandler.stderrText.find("terminate called without an active exception") != std::string::npos,
+        "default terminate diagnostic missing");
+}
+
+}
+
+int main(int argc, char** argv) {
+    if (argc == 2) {
+        RunDeletedVirtualChild(argv[1]);
+    }
     if (!test_ownership_and_overloads<AtomicSharedPtrFallback<int>>() || !test_ownership_and_overloads<AtomicSharedPtr<int>>()) {
         std::fputs("AtomicSharedPtr ownership equivalence or CAS overload check failed\n", stderr);
         return EXIT_FAILURE;
@@ -105,6 +301,7 @@ int main() {
         std::fputs("AtomicSharedPtrFallback unlock-before-destroy CAS failure check failed\n", stderr);
         return EXIT_FAILURE;
     }
+    test_cxa_deleted_virtual();
     std::puts("libc AtomicSharedPtr tests PASS");
     return EXIT_SUCCESS;
 }
