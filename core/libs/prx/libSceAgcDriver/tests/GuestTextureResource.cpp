@@ -154,6 +154,7 @@ static void RunR128TextureTests() {
         oneD[4] |= 2u;
         auto oneDPlain = streamed;
         oneDPlain[3] = oneD[3];
+        oneDPlain[2] &= ~(0x3fffu << 14u);
         const auto oneDView = DecodeTextureResource(oneD);
         const auto oneDPlainView = DecodeTextureResource(oneDPlain);
         Require(oneDView.dimension == TextureDimension::k1D && oneDView.width == oneDPlainView.width && oneDView.height == 1u && oneDView.baseLevel == oneDPlainView.baseLevel && oneDView.mipCount == oneDPlainView.mipCount && oneDView.baseAddress == oneDPlainView.baseAddress,
