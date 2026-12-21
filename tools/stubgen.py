@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import argparse
 import errno
+import io
 import os
 import re
 import shutil
@@ -307,6 +308,32 @@ def write_outputs(outputs):
                     backup.unlink(missing_ok=True)
 
 
+def write_stdout(text):
+    if sys.stdout is None:
+        return
+    try:
+        sys.stdout.write(text)
+        sys.stdout.flush()
+    except OSError as error:
+        if not (isinstance(error, BrokenPipeError) or (sys.platform == "win32" and error.errno == errno.EINVAL)):
+            raise
+        redirected = False
+        try:
+            devnull = os.open(os.devnull, os.O_WRONLY)
+        except OSError:
+            devnull = None
+        if devnull is not None:
+            try:
+                os.dup2(devnull, sys.stdout.fileno())
+                redirected = True
+            except (AttributeError, OSError, ValueError):
+                pass
+            finally:
+                os.close(devnull)
+        if not redirected:
+            sys.stdout = io.StringIO()
+
+
 def main(argv=None):
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
@@ -342,12 +369,15 @@ def main(argv=None):
         ap.error(str(error))
     if args.td_only:
         if not args.td_out:
-            sys.stdout.write(td)
+            write_stdout(td)
         return 0
     if not args.out:
-        sys.stdout.write(code)
+        write_stdout(code)
     if not args.td_out:
-        (sys.stdout if args.out else sys.stderr).write(td)
+        if args.out:
+            write_stdout(td)
+        else:
+            sys.stderr.write(td)
     return 0
 
 
