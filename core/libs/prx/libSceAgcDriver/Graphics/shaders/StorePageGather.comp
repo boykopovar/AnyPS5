@@ -83,13 +83,14 @@ void main() {
                 uint written = uint(parameters.targets.targets[2u * target + 1u].x);
                 if (span.y <= span.x) continue;
                 uint block = written & ((1u << parameters.writtenBlockBits) - 1u);
-                uint shift = written >> parameters.writtenBlockBits;
+                uint shift = (written >> parameters.writtenBlockBits) & 63u;
+                uint offset = written >> (parameters.writtenBlockBits + 6u);
                 uint64_t firstPage = span.x >> PageShift;
                 uint64_t lastPage = (span.y - 1u) >> PageShift;
                 for (uint64_t page = firstPage + (residue + period - firstPage % period) % period; page <= lastPage; page += period) {
                     uint64_t address = page << PageShift;
                     if (written != 0u) {
-                        uint64_t granule = (max(address, span.x) >> shift) - (span.w >> shift);
+                        uint64_t granule = uint64_t(offset) + (max(address, span.x) >> shift) - (span.w >> shift);
                         if (((parameters.fault.words[block + uint(granule >> 5u)] >> uint(granule & 31u)) & 1u) == 0u) continue;
                     }
                     gatherPage(address);

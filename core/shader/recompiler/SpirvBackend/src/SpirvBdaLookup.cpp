@@ -25,9 +25,10 @@ void EmitBdaMarkWritten(SpirvEmitterState& state, std::uint32_t written, std::ui
     const auto scope = constant(spv::ScopeDevice);
     const auto relaxed = constant(spv::MemorySemanticsMaskNone);
     const auto block = binary(spv::OpBitwiseAnd, u32, written, constant((1u << BdaAbi::WrittenBlockBits) - 1u));
-    const auto shift = Unary(state, spv::OpUConvert, u64, binary(spv::OpShiftRightLogical, u32, written, constant(BdaAbi::WrittenBlockBits)));
+    const auto shift = Unary(state, spv::OpUConvert, u64, binary(spv::OpBitwiseAnd, u32, binary(spv::OpShiftRightLogical, u32, written, constant(BdaAbi::WrittenBlockBits)), constant((1u << BdaAbi::WrittenShiftBits) - 1u)));
+    const auto offset = binary(spv::OpShiftRightLogical, u32, written, constant(BdaAbi::WrittenOffsetShift));
     const auto origin = binary(spv::OpShiftRightLogical, u64, begin, shift);
-    const auto granule = [&](std::uint32_t at) { return Unary(state, spv::OpUConvert, u32, binary(spv::OpISub, u64, binary(spv::OpShiftRightLogical, u64, at, shift), origin)); };
+    const auto granule = [&](std::uint32_t at) { return binary(spv::OpIAdd, u32, offset, Unary(state, spv::OpUConvert, u32, binary(spv::OpISub, u64, binary(spv::OpShiftRightLogical, u64, at, shift), origin))); };
     const auto first = granule(address);
     const auto last = granule(binary(spv::OpISub, u64, end, BdaConstant(state, 1u)));
     const auto maskOf = [&](std::uint32_t bit) { return binary(spv::OpShiftLeftLogical, u32, constant(1u), binary(spv::OpBitwiseAnd, u32, bit, constant(31u))); };

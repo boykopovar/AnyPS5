@@ -128,7 +128,8 @@ void RunWrittenRangeDecodeTests() {
     };
     const auto set = [&](const Abi::Range& range, std::uint64_t granule) {
         const auto block = Abi::DecodeWrittenBlock(range.written);
-        words[block.word + granule / 32u] |= 1u << (granule % 32u);
+        const auto bit = block.bit + granule;
+        words[block.word + bit / 32u] |= 1u << (bit % 32u);
     };
     constexpr std::uint64_t page = std::uint64_t{1} << Abi::WrittenPageShift;
     constexpr std::uint64_t top = 0x7ffffffe0000ULL;
@@ -163,23 +164,59 @@ void RunWrittenRangeDecodeTests() {
     Abi::WrittenAssignment used{};
     Require(Abi::AssignWrittenBlocks(mixed.data(), mixed.size(), &used), "64 small ranges and one 1 TiB range did not fit the pool");
     Require(used.writable == 65 && used.coarse == 1 && used.words <= Abi::WrittenPoolWords && mixed.back().written == 0, "the pool assignment counts are wrong");
-    auto next = Abi::WrittenPoolWord;
+    std::uint64_t next = 0;
     for (const auto& range : mixed) {
         if (range.written == 0) continue;
         const auto block = Abi::DecodeWrittenBlock(range.written);
-        Require(block.word == next, "written-page blocks overlap or leave gaps");
+        Require(std::uint64_t{block.word - Abi::WrittenPoolWord} * 32u + block.bit == next, "written-page blocks overlap or leave gaps");
         Require(block.shift == (range.end - range.begin > 0x40000ULL ? used.maxShift : Abi::WrittenPageShift), "a range was coarsened that fits at 4 KiB");
-        next += static_cast<std::uint32_t>(Abi::WrittenBlockWords(range.begin, range.end, block.shift));
+        next += Abi::WrittenGranules(range.begin, range.end, block.shift);
     }
-    Require(next - Abi::WrittenPoolWord == used.words && used.maxShift > Abi::WrittenPageShift, "the 1 TiB range kept 4 KiB granules");
+    Require((next + 31u) / 32u == used.words && used.maxShift > Abi::WrittenPageShift && used.shared == 0, "the 1 TiB range kept 4 KiB granules");
     auto again = mixed;
     Require(Abi::AssignWrittenBlocks(again.data(), again.size()) && std::equal(again.begin(), again.end(), mixed.begin(), [](const Abi::Range& left, const Abi::Range& right) { return left.written == right.written; }), "the pool assignment depends on more than the ranges");
 
+    std::fill(words.begin(), words.end(), 0u);
+    std::array<Abi::Range, 3> packed{{
+        {0x100000000ULL, 0x100000000ULL + 30 * page, 0x1000, Abi::Write, 0},
+        {0x100100000ULL, 0x100100000ULL + 4 * page, 0x1000, Abi::Write, 0},
+        {0x100200000ULL, 0x100200000ULL + page, 0x1000, Abi::Write, 0},
+    }};
+    Require(Abi::AssignWrittenBlocks(packed.data(), packed.size(), &used) && used.words == 2 && used.coarse == 0, "three small ranges were not packed into two pool words");
+    const auto straddling = Abi::DecodeWrittenBlock(packed[1].written);
+    Require(straddling.word == Abi::WrittenPoolWord && straddling.bit == 30 && Abi::DecodeWrittenBlock(packed[2].written).bit == 2, "a range was not packed after the previous range's last granule");
+    set(packed[1], 1);
+    set(packed[1], 2);
+    Require(decode(packed[1]) && marked == Marks{{packed[1].begin + page, 2 * page}}, "granules across a pool word boundary were not decoded");
+    Require(decode(packed[0]) && marked.empty() && decode(packed[2]) && marked.empty(), "a neighbour's granules marked a range packed in the same pool word");
+    set(packed[0], 29);
+    set(packed[2], 0);
+    Require(decode(packed[0]) && marked == Marks{{packed[0].begin + 29 * page, page}} && decode(packed[2]) && marked == Marks{{packed[2].begin, page}}, "the granules next to a packed range were not its own");
+
     std::vector<Abi::Range> many;
-    for (std::uint64_t index = 0; index < Abi::WrittenPoolWords; ++index) many.push_back({0x100000000ULL + index * 0x10000ULL, 0x100000000ULL + index * 0x10000ULL + 0x8000ULL, 0x1000, Abi::Write, 0});
-    Require(Abi::AssignWrittenBlocks(many.data(), many.size(), &used) && used.words == Abi::WrittenPoolWords, "one word per writable range did not fill the pool exactly");
-    many.push_back({0x200000000ULL, 0x200001000ULL, 0x1000, Abi::Write, 0});
-    Require(!Abi::AssignWrittenBlocks(many.data(), many.size()), "more writable ranges than pool words were accepted");
+    for (std::uint64_t index = 0; index <= Abi::WrittenPoolWords; ++index) many.push_back({0x100000000ULL + index * 0x10000ULL, 0x100000000ULL + index * 0x10000ULL + 0x8000ULL, 0x1000, Abi::Write, 0});
+    Require(Abi::AssignWrittenBlocks(many.data(), many.size(), &used) && used.writable == Abi::WrittenPoolWords + 1 && used.coarse == 0 && used.shared == 0, "more writable ranges than pool words did not keep 4 KiB granules");
+    many.clear();
+    for (std::uint64_t index = 0; index < Abi::WrittenPoolBits; ++index) many.push_back({0x100000000ULL + index * 0x2000ULL, 0x100000000ULL + index * 0x2000ULL + 0x1000ULL, 0x1000, Abi::Write, 0});
+    Require(Abi::AssignWrittenBlocks(many.data(), many.size(), &used) && used.words == Abi::WrittenPoolWords && used.coarse == 0 && used.shared == 0, "one granule per writable range did not fill the pool exactly");
+    many.push_back({0x900000000ULL, 0x900001000ULL, 0x1000, Abi::Write, 0});
+    many.push_back({0x900002000ULL, 0x900003000ULL, 0x1000, Abi::Read, 0});
+    many.push_back({0x900004000ULL, 0x900005000ULL, 0x1000, Abi::Write, 0});
+    Require(Abi::AssignWrittenBlocks(many.data(), many.size(), &used), "more writable ranges than pool bits were refused");
+    Require(used.writable == Abi::WrittenPoolBits + 2 && used.shared == used.writable && used.coarse == used.writable && used.maxShift == Abi::WrittenMaxShift && used.words <= Abi::WrittenPoolWords, "ranges past the pool bits did not share whole-range bits");
+    Require(many[many.size() - 2].written == 0, "a read-only range among shared ranges was given a written-page block");
+    std::fill(words.begin(), words.end(), 0u);
+    set(many[0], 0);
+    Require(decode(many[0]) && marked == Marks{{many[0].begin, page}} && decode(many[1]) && marked == Marks{{many[1].begin, page}} && decode(many[2]) && marked == Marks{{many[2].begin, page}}, "a store did not mark the ranges that share its bits");
+    Require(decode(many[3]) && marked.empty() && decode(many.back()) && marked.empty(), "a store marked a range that does not share its bits");
+    std::vector<std::uint64_t> blocks;
+    for (const auto& range : many) {
+        if (range.written == 0) continue;
+        const auto block = Abi::DecodeWrittenBlock(range.written);
+        blocks.push_back(std::uint64_t{block.word - Abi::WrittenPoolWord} * 32u + block.bit);
+    }
+    Require(std::adjacent_find(blocks.begin(), blocks.end(), std::greater<>{}) == blocks.end() && std::count(blocks.begin(), blocks.end(), blocks.front()) == 3, "shared bits were not given to neighbouring ranges in threes");
+    std::fill(words.begin(), words.end(), 0u);
 
     std::fill(words.begin(), words.end(), 0u);
     constexpr std::uint64_t huge = 0x8000000000ULL;
@@ -929,6 +966,49 @@ static void RunStorePageGatherTests(const Context& context) {
     release();
 }
 
+static void RunBdaSharedBitsStoreTests(const Context& context) {
+    namespace Abi = ShaderRecompiler::BdaAbi;
+    constexpr std::uint64_t base = 0x100000000ULL;
+    constexpr std::uint64_t stride = 0x2000ULL;
+    const auto count = Abi::WrittenPoolBits + 2u;
+    Buffer target(context, 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT);
+    std::vector<Abi::Range> ranges;
+    ranges.reserve(count);
+    for (std::uint64_t index = 0; index < count; ++index) ranges.push_back({base + index * stride, base + index * stride + 0x1000ULL, target.DeviceAddress(), Abi::Read | Abi::Write, 0});
+    Abi::WrittenAssignment used{};
+    Require(Abi::AssignWrittenBlocks(ranges.data(), ranges.size(), &used) && used.shared == count, "BDA store with shared written-page bits: the ranges past the pool bits were not shared");
+    const auto stored = ranges[count / 2u + 1u];
+    std::size_t mates = 0;
+    for (const auto& range : ranges) mates += range.written == stored.written ? 1u : 0u;
+    Require(mates > 1u, "BDA store with shared written-page bits: the stored range shares its bits with no other range");
+    Buffer table(context, sizeof(Abi::Header) + ranges.size() * sizeof(Abi::Range), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+    Buffer fault(context, Abi::FaultBufferBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+    Buffer output(context, 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+    const Abi::Header header{Abi::Version, static_cast<std::uint32_t>(ranges.size()), sizeof(Abi::Range), 0};
+    std::memcpy(table.Bytes().data(), &header, sizeof(header));
+    std::memcpy(table.Bytes().data() + sizeof(header), ranges.data(), ranges.size() * sizeof(Abi::Range));
+    std::memset(fault.Bytes().data(), 0, fault.Bytes().size());
+    std::memset(output.Bytes().data(), 0, output.Bytes().size());
+    std::memset(target.Bytes().data(), 0xcd, target.Bytes().size());
+    Pipeline pipeline(context, MakeBdaStoreTestShader(stored.begin + 1u, 0xa1b2c3d4u, 8, false), {&table, &fault, &output});
+    pipeline.Run(1);
+    Require(target.Bytes()[1] == std::byte{0xd4} && target.Bytes()[0] == std::byte{0xcd} && target.Bytes()[2] == std::byte{0xcd}, "BDA store with shared written-page bits: the byte was not stored through the shared range");
+    Abi::Fault report{};
+    std::memcpy(&report, fault.Bytes().data(), sizeof(report));
+    Require(report.state == Abi::FaultState::Empty, "BDA store with shared written-page bits: a mapped store published a fault");
+    std::vector<std::uint32_t> words(Abi::FaultBufferBytes / sizeof(std::uint32_t));
+    std::memcpy(words.data(), fault.Bytes().data(), words.size() * sizeof(std::uint32_t));
+    std::set<std::uint64_t> recorded;
+    std::set<std::uint64_t> granted;
+    for (const auto& range : ranges) {
+        Require(Abi::ForEachWrittenPage(words.data(), words.size(), range, [&](std::uint64_t address, std::size_t bytes) {
+            for (auto page = address >> Abi::WrittenPageShift; page <= (address + bytes - 1u) >> Abi::WrittenPageShift; ++page) recorded.insert(page);
+        }, [&](std::uint64_t address, std::size_t) { granted.insert(address); }), "BDA store with shared written-page bits: invalid written-page record");
+    }
+    Require(granted.size() == mates && granted.contains(stored.begin), "BDA store with shared written-page bits: the shared granule was not granted to each range that shares it");
+    Require(recorded == std::set<std::uint64_t>{stored.begin >> Abi::WrittenPageShift}, "BDA store with shared written-page bits: the page map did not narrow the shared granule to the stored page (" + std::to_string(recorded.size()) + " pages)");
+}
+
 void RunBdaStoreExecutionTests(const Context& context) {
     RunBdaStorePageTests(context);
     RunStorePageGatherTests(context);
@@ -999,6 +1079,7 @@ void RunBdaStoreExecutionTests(const Context& context) {
         run("split aligned dword", guest + 3, 32, coherent, {0xcd, 0xcd, 0xcd, 0xcd, 0xcd}, {}, Abi::FaultReason::Unmapped, guest + 3, 4);
     }
     RunBdaCoarseStoreTests(context);
+    RunBdaSharedBitsStoreTests(context);
 }
 
 void RunBdaFaultSlotExecutionTests(const Context& context) {

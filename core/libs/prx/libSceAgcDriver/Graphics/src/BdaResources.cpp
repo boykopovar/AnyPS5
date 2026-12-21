@@ -196,6 +196,7 @@ struct WriteStats {
     std::uint32_t maxWords = 0;
     std::uint32_t maxCoarse = 0;
     std::uint32_t maxShift = 0;
+    std::uint32_t maxShared = 0;
     std::uint64_t dispatches = 0;
     WriteCounts total;
     std::uint64_t coarseDispatchLines = 0;
@@ -212,16 +213,17 @@ void noteTableAssignment(std::size_t ranges, const ShaderRecompiler::BdaAbi::Wri
     std::lock_guard lock(stats.mutex);
     ++stats.tables;
     if (used.coarse != 0) ++stats.coarseTables;
-    const bool larger = ranges > stats.maxRanges || used.writable > stats.maxWritable || used.words > stats.maxWords || used.coarse > stats.maxCoarse || used.maxShift > stats.maxShift;
+    const bool larger = ranges > stats.maxRanges || used.writable > stats.maxWritable || used.words > stats.maxWords || used.coarse > stats.maxCoarse || used.maxShift > stats.maxShift || used.shared > stats.maxShared;
     stats.maxRanges = std::max(stats.maxRanges, static_cast<std::uint32_t>(ranges));
     stats.maxWritable = std::max(stats.maxWritable, used.writable);
     stats.maxWords = std::max(stats.maxWords, used.words);
     stats.maxCoarse = std::max(stats.maxCoarse, used.coarse);
     stats.maxShift = std::max(stats.maxShift, used.maxShift);
+    stats.maxShared = std::max(stats.maxShared, used.shared);
     if (larger || stats.tables % 1024 == 0) {
-        std::fprintf(stderr, "[bda-written] table #%llu ranges=%zu writable=%u words=%u/%u coarse=%u maxShift=%u | max ranges=%u writable=%u words=%u coarse=%u shift=%u, tables with coarse=%llu\n",
-            static_cast<unsigned long long>(stats.tables), ranges, used.writable, used.words, ShaderRecompiler::BdaAbi::WrittenPoolWords, used.coarse, used.maxShift,
-            stats.maxRanges, stats.maxWritable, stats.maxWords, stats.maxCoarse, stats.maxShift, static_cast<unsigned long long>(stats.coarseTables));
+        std::fprintf(stderr, "[bda-written] table #%llu ranges=%zu writable=%u words=%u/%u coarse=%u maxShift=%u shared=%u | max ranges=%u writable=%u words=%u coarse=%u shift=%u shared=%u, tables with coarse=%llu\n",
+            static_cast<unsigned long long>(stats.tables), ranges, used.writable, used.words, ShaderRecompiler::BdaAbi::WrittenPoolWords, used.coarse, used.maxShift, used.shared,
+            stats.maxRanges, stats.maxWritable, stats.maxWords, stats.maxCoarse, stats.maxShift, stats.maxShared, static_cast<unsigned long long>(stats.coarseTables));
     }
 }
 
@@ -549,7 +551,7 @@ void BdaResources::takeTable(const Context& context, const GuestBufferMemory& me
     Require(ShaderRecompiler::BdaAbi::RangesOrdered(ranges.data(), ranges.size()), "BDA table ranges do not ascend by begin");
     std::vector<ShaderRecompiler::BdaAbi::Range> annotated(ranges.begin(), ranges.end());
     ShaderRecompiler::BdaAbi::WrittenAssignment assignment{};
-    Require(ShaderRecompiler::BdaAbi::AssignWrittenBlocks(annotated.data(), annotated.size(), &assignment), "more than " + std::to_string(ShaderRecompiler::BdaAbi::WrittenPoolWords) + " writable BDA ranges in one table are not implemented");
+    Require(ShaderRecompiler::BdaAbi::AssignWrittenBlocks(annotated.data(), annotated.size(), &assignment), "the written-page pool cannot hold " + std::to_string(annotated.size()) + " BDA ranges");
     noteTableAssignment(annotated.size(), assignment);
     table = std::make_shared<Buffer>(context, tableBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
     const ShaderRecompiler::BdaAbi::Header header{ShaderRecompiler::BdaAbi::Version, static_cast<std::uint32_t>(ranges.size()), sizeof(ShaderRecompiler::BdaAbi::Range), 0};
@@ -849,6 +851,7 @@ void BdaResources::markWrittenPages(const BdaResources& record, const GuestBuffe
         collected.clear();
     };
     const auto pagesOf = [](std::uint64_t begin, std::size_t size) { return ((begin + size - 1) >> Abi::WrittenPageShift) - (begin >> Abi::WrittenPageShift) + 1; };
+    std::uint32_t usedEnd = Abi::WrittenPoolWord;
     for (std::uint32_t index = 0; index < header.count; ++index) {
         Abi::Range range{};
         std::memcpy(&range, tableBytes.data() + sizeof(header) + index * sizeof(range), sizeof(range));
@@ -862,7 +865,7 @@ void BdaResources::markWrittenPages(const BdaResources& record, const GuestBuffe
                     commitCollected();
                     std::ostringstream message;
                     message << "image table at 0x" << std::hex << base << " is written by its own dispatch";
-                    if (coarse) message << " (or a page-map alias in a coarse written-page granule marks it)";
+                    if (coarse) message << " (or a page-map alias in a coarse written-page granule, or a neighbouring range sharing its written-page bits, marks it)";
                     Require(false, message.str());
                 }
             }
@@ -878,9 +881,9 @@ void BdaResources::markWrittenPages(const BdaResources& record, const GuestBuffe
             counts.grantedPages += inside;
             if (coarse) counts.coarseGrantedPages += inside;
         }), "invalid BDA written-page record");
-        const auto count = Abi::WrittenBlockWords(range.begin, range.end, block.shift);
-        std::memset(words + block.word, 0, static_cast<std::size_t>(count) * sizeof(std::uint32_t));
+        usedEnd = std::max(usedEnd, static_cast<std::uint32_t>(block.word + Abi::WrittenBlockWords(range.begin, range.end, block)));
     }
+    std::memset(words + Abi::WrittenPoolWord, 0, static_cast<std::size_t>(usedEnd - Abi::WrittenPoolWord) * sizeof(std::uint32_t));
     commitCollected();
     writtenPagesComplete = true;
     for (const auto& [begin, size] : granted) Abi::ClearWrittenPageMap(words, begin, size);
