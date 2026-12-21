@@ -654,7 +654,7 @@ DepthSamplingState prepareDepthSampling(const Context& context, const DepthTarge
     if (stencil != (target.stencilAddress != 0u) || (!stencil && target.htileStencil)) return refuse("native multisample stencil import is not implemented");
     if (stencil && !stencilPlane && (!target.htileStencil || target.htileDepthOnly)) return refuse("native multisample stencil import requires HTILE stencil metadata");
     if (stencil && !target.gcn && (target.stencilAddress & 65535u) != 0u) return refuse("native multisample stencil base is not aligned");
-    if (target.htileAddress == 0u || (target.htileAddress & 255u) != 0u || (!target.gcn && !target.htilePipeAligned && !target.htileDepthOnly) || (target.htileVrsEncoding != 0u && (target.htileVrsEncoding != 1u || target.htileDepthOnly))) return refuse("native multisample depth initial import requires pipe-aligned or depth-only HTILE without VRS or with the two-bit VRS encoding");
+    if (target.htileAddress == 0u || (target.htileAddress & 255u) != 0u || (target.htileVrsEncoding != 0u && (target.htileVrsEncoding != 1u || target.htileDepthOnly))) return refuse("native multisample depth initial import requires HTILE without VRS or with the two-bit VRS encoding");
     if (target.clearDepth != 0.0f && target.clearDepth != 1.0f) return refuse("native multisample depth initial clear value is not implemented");
     if (target.gcn) {
         if (target.format != VK_FORMAT_D32_SFLOAT_S8_UINT) return refuse("PS4 native multisample depth import is only implemented for D32 S8 targets with HTILE");

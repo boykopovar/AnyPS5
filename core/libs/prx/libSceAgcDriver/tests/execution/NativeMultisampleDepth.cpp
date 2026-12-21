@@ -2540,9 +2540,9 @@ void CheckHtileRouting(Context context, VkFormat format, std::uint32_t fragments
     std::printf("Native depth format=%u samples=%u: binds over the owner's HTILE left its words alone\n", static_cast<std::uint32_t>(format), fragments);
 }
 
-enum class StencilFault { None, DepthWord, StencilWord, PartialStencil, MixedDepth, UnwatchedStencil, StencilWrite, StencilQueued, FillPartial, FillDepthWord, FillStencilWord, FillPartialStore, FillCpuWrite, FillStencilWrite, FillOverlap, MaskClear };
+enum class StencilFault { None, DepthWord, StencilWord, PartialStencil, MixedDepth, UnwatchedStencil, StencilWrite, StencilQueued, FillPartial, FillDepthWord, FillStencilWord, FillPartialStore, FillCpuWrite, FillStencilWrite, FillOverlap, MaskClear, HtileWord };
 
-void CheckStencilTarget(Context context, std::uint32_t fragments, bool one, bool filling, StencilFault fault = StencilFault::None) {
+void CheckStencilTarget(Context context, std::uint32_t fragments, bool one, bool filling, StencilFault fault = StencilFault::None, bool pipeAligned = true) {
     const VkExtent2D extent{5u, 3u};
     const auto bytes = static_cast<std::size_t>(MultisampledDepthBytes_nid_no_patch(extent, 4u, fragments));
     const auto stencilBytes = static_cast<std::size_t>(MultisampledDepthBytes_nid_no_patch(extent, 1u, fragments));
@@ -2556,11 +2556,12 @@ void CheckStencilTarget(Context context, std::uint32_t fragments, bool one, bool
     if (fault == StencilFault::StencilWord) setWord(0u, clearWord(one) | 0x300u);
     if (fault == StencilFault::PartialStencil) setWord(metadataBytes - 4u, clearWord(one) | 0x100u);
     if (fault == StencilFault::MixedDepth) setWord(metadataBytes - 4u, clearWord(!one));
+    if (fault == StencilFault::HtileWord) setWord(metadataBytes - 4u, clearWord(one) ^ 0x10u);
     if (fault == StencilFault::UnwatchedStencil) AgcDriver::GuestMemory::Unwatch(stencil.Address(), stencilBytes);
     DepthTarget target{memory.Address(), stencil.Address(), extent, VK_FORMAT_D32_SFLOAT_S8_UINT, one ? 1.0f : 0.0f, 0x5au, metadata.Address(), true, fragments};
     target.depthSwizzle = 24u;
     target.pipeBankXor = one ? 0x8c00u : 0u;
-    target.iterate256 = target.htilePipeAligned = true;
+    target.iterate256 = target.htilePipeAligned = pipeAligned;
     Recorder recorder(context);
     recorder.Activate();
     struct Cleanup {
@@ -3467,7 +3468,7 @@ void CheckEligibility(Context context) {
             case 3u: invalid.pipeBankXor = 0x10u; reason = "XOR"; break;
             case 4u: invalid.htileAddress = 0u; reason = "HTILE"; break;
             case 5u: invalid.htileAddress += 16u; reason = "HTILE"; break;
-            case 6u: invalid.htilePipeAligned = false; reason = "HTILE"; break;
+            case 6u: invalid.htilePipeAligned = false; metadata.Data()[0] = std::byte{0x10}; reason = "holds more than one word"; break;
             case 7u: invalid.htileVrsEncoding = 2u; reason = "VRS"; break;
             case 8u: invalid.clearDepth = 0.5f; reason = "clear value"; break;
             case 9u: invalid.htileAddress = invalid.address; reason = "overlap"; break;
@@ -7405,9 +7406,11 @@ int main(int argc, char** argv) {
             Require(supported(4u), "the native depth-stencil regression requires sampled D32S8 with four samples");
             std::uint32_t checked = 0u, unavailable = 0u;
             for (const auto samples : {2u, 4u, 8u}) {
-                if (!supported(samples)) { unavailable += 4u; continue; }
+                if (!supported(samples)) { unavailable += 8u; continue; }
                 for (const bool one : {false, true}) {
-                    for (const bool filling : {false, true}) { CheckStencilTarget(context, samples, one, filling); ++checked; }
+                    for (const bool filling : {false, true}) {
+                        for (const bool pipeAligned : {true, false}) { CheckStencilTarget(context, samples, one, filling, StencilFault::None, pipeAligned); ++checked; }
+                    }
                 }
             }
             for (const auto& [fault, filling, expected] : std::array{
@@ -7428,6 +7431,8 @@ int main(int argc, char** argv) {
                 TargetRefuses([&] { CheckStencilTarget(context, 4u, false, filling, fault); }, expected);
                 std::printf("Native depth-stencil fault=%u refused: %s\n", static_cast<std::uint32_t>(fault), expected);
             }
+            TargetRefuses([&] { CheckStencilTarget(context, 4u, false, false, StencilFault::HtileWord, false); }, "native multisample depth HTILE that is not pipe-aligned holds more than one word");
+            CheckStencilTarget(context, 4u, false, true, StencilFault::HtileWord);
             CheckStencilTarget(context, 4u, false, true, StencilFault::FillOverlap);
             std::puts("Native depth-stencil superseding repeated HTILE fill was accepted");
             std::printf("Native depth-stencil cases checked=%u unavailable=%u\n", checked, unavailable);
