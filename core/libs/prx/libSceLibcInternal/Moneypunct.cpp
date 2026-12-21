@@ -225,11 +225,18 @@ template<typename Text, bool International> std::size_t GetcatMpunct(GuestLocale
                 _ZdlPv_nid_postfix(object);
                 throw;
             }
+            struct FacetGuard {
+                MpunctFacet<Text>* object;
+                ~FacetGuard() {
+                    if (object != nullptr) {
+                        TidyMpunct(object);
+                        _ZdlPv_nid_postfix(object);
+                    }
+                }
+            } guard{object};
             GuestLocale::Facet* pointer = &object->base;
-            if (!CopyOut(facet, pointer)) {
-                _ZdlPv_nid_postfix(pointer);
-                throw std::invalid_argument("moneypunct::_Getcat: unwritable facet pointer");
-            }
+            if (!CopyOut(facet, pointer)) throw std::invalid_argument("moneypunct::_Getcat: unwritable facet pointer");
+            guard.object = nullptr;
         }
     }
     return MonetaryCategory;
