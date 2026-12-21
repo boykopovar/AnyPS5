@@ -10,6 +10,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -384,6 +385,38 @@ ResidentStatistics ResidentCounts();
 using ResidentCopyHook = void (*)(std::uint64_t begin, std::uint64_t end, bool copied);
 void SetResidentCopyHookForTests(ResidentCopyHook hook);
 
+bool ResidentBufferShadowsEnabled();
+std::size_t PublishResidentBufferShadows(std::uint64_t address, std::size_t bytes, PublishScope scope, PublishReason reason, bool waited = false);
+bool ResidentBufferShadowsClear(std::uint64_t address, std::size_t bytes);
+bool AnyResidentBufferShadowOverlaps(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges);
+bool AnyResidentBufferShadowPublishInProgress();
+std::vector<std::pair<std::uint64_t, std::uint64_t>> LiveResidentBufferShadowRanges(std::uint64_t address, std::size_t bytes);
+void RetireResidentBufferShadows(VkDevice device, const HostImport& import, const std::function<bool(std::uint64_t, std::uint64_t)>& registered);
+bool RetireResidentBufferShadowsReadsRegistered(const HostImport& import);
+void PublishAllResidentBufferShadows(const Context& context, PublishReason reason);
+void TrapOrPublishResidentBufferShadowsBeforeLabel(VkDevice device, bool trap, std::uint64_t trapPage);
+void NoteStorageReadTrap(std::uintptr_t address, std::size_t bytes);
+void ReleaseStorageReadTrap(std::uintptr_t address, std::size_t bytes);
+void DestroyResidentBufferShadows(VkDevice device);
+void SetResidentBufferShadowBudgetForTests(std::uint64_t bytes);
+
+struct ResidentBufferShadowStats {
+    std::uint64_t hits = 0;
+    std::uint64_t misses = 0;
+    std::uint64_t publishes = 0;
+    std::uint64_t evictions = 0;
+    std::uint64_t liveBytes = 0;
+};
+ResidentBufferShadowStats ResidentBufferShadowCounters();
+
+struct SkipResidentBufferShadowPublishScope {
+    explicit SkipResidentBufferShadowPublishScope(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges);
+    ~SkipResidentBufferShadowPublishScope();
+    SkipResidentBufferShadowPublishScope(const SkipResidentBufferShadowPublishScope&) = delete;
+    SkipResidentBufferShadowPublishScope& operator=(const SkipResidentBufferShadowPublishScope&) = delete;
+    std::span<const std::pair<std::uint64_t, std::uint64_t>> previous;
+};
+
 struct RetainedAddressSpace {
     std::shared_ptr<const void> space;
     VkDevice device = VK_NULL_HANDLE;
@@ -448,6 +481,7 @@ public:
     // calls RecordCopyBacks (a dispatch or a recorded draw), since a staged region's results reach
     // guest memory by that copy alone. Call before Upload.
     void AllowDeviceStaging() { stagingAllowed = true; }
+    void AllowResidentStaging() { residentStaging = true; }
     void AllowPassStaging() { passStaging = true; }
     void DisallowAddressStaging() { addressStaging = false; }
     void AllowAdjustedRegions() { adjustedRegions = true; }
@@ -538,6 +572,12 @@ public:
         for (const auto& region : regions) if (region.gpuCopy) return true;
         return false;
     }
+    bool HasPendingCopyBacks() const {
+        for (const auto& region : regions) if (region.gpuCopy && !region.copiedBack) return true;
+        return false;
+    }
+    void StagedRanges(std::vector<std::pair<std::uint64_t, std::uint64_t>>& out) const;
+    void NoteResidentShadows(const Recorder& recorder);
     void RunAccesses(std::vector<std::array<std::uint64_t, 3>>& out) const;
     bool HasHostGpuCopies() const {
         for (const auto& region : regions) if (region.gpuCopy && !region.deviceLocal) return true;
@@ -657,7 +697,10 @@ private:
         bool overlay = false;
         bool adaptiveInPlace = false;
         bool sharedShadow = false;
+        bool residentShared = false;
+        bool residentOwned = false;
         std::shared_ptr<void> passShadow;
+        std::shared_ptr<void> residentShadow;
     };
 
     // How [begin, end) lies against the space's base regions.
@@ -712,7 +755,7 @@ private:
     bool bindableInPlace(std::uint64_t offset, bool addressable) const;
     // Records the import-to-buffer copies of the given gpuCopy regions into the open batch, with
     // the barriers that order them after earlier recorded writes and before the shaders reading them.
-    void recordGpuCopies(std::span<Region* const> copies, bool addressable);
+    void recordGpuCopies(std::span<Region* const> copies, bool addressable, bool fresh);
     void addAddressStoreSpans();
     bool joinPassShadows(Recorder& recorder, std::span<Region* const> copies);
     std::shared_ptr<Buffer> regionShadow(Region& region, bool addressable) const;
@@ -724,6 +767,7 @@ private:
     std::vector<MirrorPublishEntry> mirrorPublishes;
     Context context;
     bool stagingAllowed = false;
+    bool residentStaging = false;
     bool passStaging = false;
     bool addressStaging = true;
     bool adjustedRegions = false;

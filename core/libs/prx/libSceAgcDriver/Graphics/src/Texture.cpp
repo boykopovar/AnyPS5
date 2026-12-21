@@ -6431,7 +6431,7 @@ bool StorageTexture::FlushPending(std::uint64_t address, std::size_t bytes, cons
         std::lock_guard lock(pending.mutex);
         for (const auto* texture : failed) {
             if (!texture->dirty || texture->readTrapped.load(std::memory_order_acquire) || !GuestWriteWatch::GuestWriteWatchTrapReads_nid_postfix(static_cast<std::uintptr_t>(texture->descriptor.baseAddress), static_cast<std::size_t>(texture->guestBytes))) continue;
-            texture->readTrapped.store(true, std::memory_order_release);
+            if (!texture->readTrapped.exchange(true, std::memory_order_acq_rel)) NoteStorageReadTrap(static_cast<std::uintptr_t>(texture->descriptor.baseAddress), static_cast<std::size_t>(texture->guestBytes));
             texture->readTrapGeneration = GuestWriteWatch::GuestWriteWatchReadTrapGeneration_nid_postfix();
         }
     }
@@ -6974,7 +6974,7 @@ bool StorageTexture::trapReadsAtLabel(const StorageTexture* texture) {
     const auto bytes = static_cast<std::size_t>(texture->guestBytes);
     if (!texture->readTrapped.load(std::memory_order_acquire) && DirectMemoryAliased_nid_postfix(address, bytes)) return false;
     if (!GuestWriteWatch::GuestWriteWatchTrapReads_nid_postfix(address, bytes)) return false;
-    texture->readTrapped.store(true, std::memory_order_release);
+    if (!texture->readTrapped.exchange(true, std::memory_order_acq_rel)) NoteStorageReadTrap(address, bytes);
     return true;
 }
 #endif
@@ -7062,7 +7062,7 @@ void StorageTexture::StoreReadbackBeforeLabel(const char* reason, VkDevice devic
                 const bool blocks = blocksImport(texture);
                 if (trapped && !blocks && pending.labelSettled && texture->readTrapGeneration == generation) continue;
                 if (!blocks && !sharesPage(texture) && (trapped || (storesOverImport(texture) && !DirectMemoryAliased_nid_postfix(static_cast<std::uintptr_t>(texture->descriptor.baseAddress), static_cast<std::size_t>(texture->guestBytes)))) && GuestWriteWatch::GuestWriteWatchTrapReads_nid_postfix(static_cast<std::uintptr_t>(texture->descriptor.baseAddress), static_cast<std::size_t>(texture->guestBytes))) {
-                    texture->readTrapped.store(true, std::memory_order_release);
+                    if (!texture->readTrapped.exchange(true, std::memory_order_acq_rel)) NoteStorageReadTrap(static_cast<std::uintptr_t>(texture->descriptor.baseAddress), static_cast<std::size_t>(texture->guestBytes));
                     texture->readTrapGeneration = generation;
                     continue;
                 }
@@ -7089,6 +7089,11 @@ void StorageTexture::StoreReadbackBeforeLabel(const char* reason, VkDevice devic
     }
     for (const auto& [address, bytes] : ranges) static_cast<void>(FlushPending(address, bytes, nullptr, reason));
     for (const auto& [address, bytes] : occasional) static_cast<void>(FlushPending(address, bytes, nullptr, reason, PublishScope::Whole, nullptr, false, device));
+#if defined(__APPLE__) || defined(__linux__) || defined(_WIN32)
+    TrapOrPublishResidentBufferShadowsBeforeLabel(device, LabelTrapsEnabled(), TrapPage());
+#else
+    TrapOrPublishResidentBufferShadowsBeforeLabel(device, false, 4096);
+#endif
 }
 
 std::size_t StorageTexture::StoreDrawnLinear(const char* reason) {
@@ -9121,7 +9126,7 @@ void StorageTexture::releaseReadTraps(bool sharingPages) {
 #if defined(__APPLE__) || defined(__linux__) || defined(_WIN32)
     if (!labelTrapsSet.load(std::memory_order_relaxed)) return;
     const auto release = [](const StorageTexture* texture) {
-        if (texture->readTrapped.exchange(false, std::memory_order_acq_rel)) GuestWriteWatch::GuestWriteWatchReleaseReads_nid_postfix(static_cast<std::uintptr_t>(texture->descriptor.baseAddress), static_cast<std::size_t>(texture->guestBytes));
+        if (texture->readTrapped.exchange(false, std::memory_order_acq_rel)) ReleaseStorageReadTrap(static_cast<std::uintptr_t>(texture->descriptor.baseAddress), static_cast<std::size_t>(texture->guestBytes));
     };
     auto& pending = Pending();
     std::lock_guard lock(pending.mutex);
@@ -9850,6 +9855,7 @@ StorageTexture::~StorageTexture() {
             if (reports.fetch_add(1) < 4) std::fprintf(stderr, "[gpu] storage image 0x%llx destroyed with GPU results pending\n", static_cast<unsigned long long>(descriptor.baseAddress));
         }
     }
+    if (readTrapped.exchange(false, std::memory_order_acq_rel)) ReleaseStorageReadTrap(static_cast<std::uintptr_t>(descriptor.baseAddress), static_cast<std::size_t>(guestBytes));
     release();
 }
 

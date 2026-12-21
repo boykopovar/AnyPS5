@@ -3817,9 +3817,19 @@ bool Recorder::RecordMeshArguments(VkCommandBuffer commands, VkDeviceAddress rec
     return true;
 }
 
-bool Recorder::RecordChangedCopy(VkCommandBuffer commands, VkDeviceAddress result, VkDeviceAddress snapshot, VkDeviceAddress target, std::uint32_t dwords, VkDeviceAddress counter) {
-    constexpr std::uint32_t PushBytes = 40;
-    constexpr std::uint32_t GroupSize = 64;
+constexpr std::uint32_t ChangedCopyPushBytes = 40;
+
+struct BoundChangedCopyParameters {
+    std::uint32_t resultBase;
+    std::uint32_t snapshotBase;
+    std::uint32_t targetBase;
+    std::uint32_t count;
+    std::uint32_t always;
+    std::uint32_t counting;
+};
+
+bool Recorder::ensureChangedCopyPipeline() {
+    constexpr std::uint32_t PushBytes = ChangedCopyPushBytes;
     if (changedCopyState == 0) {
         changedCopyState = -1;
         VkShaderModule module = VK_NULL_HANDLE;
@@ -3844,7 +3854,13 @@ bool Recorder::RecordChangedCopy(VkCommandBuffer commands, VkDeviceAddress resul
             std::fprintf(stderr, "[gpu] staged write-backs copy their whole ranges: %s\n", error.what());
         }
     }
-    if (changedCopyState < 0) return false;
+    return changedCopyState > 0;
+}
+
+bool Recorder::RecordChangedCopy(VkCommandBuffer commands, VkDeviceAddress result, VkDeviceAddress snapshot, VkDeviceAddress target, std::uint32_t dwords, VkDeviceAddress counter) {
+    constexpr std::uint32_t PushBytes = ChangedCopyPushBytes;
+    constexpr std::uint32_t GroupSize = 64;
+    if (!ensureChangedCopyPipeline()) return false;
     static const bool alwaysCopy = std::getenv("APS5_CHANGED_COPY_ALWAYS") != nullptr;
     context.BindComputePipeline(commands, changedCopyPipeline);
     const auto dispatchLimit = static_cast<std::uint32_t>(std::min<std::uint64_t>(std::uint64_t{context.limits.maxComputeWorkGroupCount[0]} * GroupSize, std::numeric_limits<std::uint32_t>::max() - GroupSize));
@@ -3867,16 +3883,7 @@ bool Recorder::RecordChangedCopy(VkCommandBuffer commands, VkDeviceAddress resul
     return true;
 }
 
-bool Recorder::RecordBoundChangedCopy(VkCommandBuffer commands, BoundWords result, BoundWords snapshot, BoundWords target, std::uint32_t dwords, VkBuffer counter) {
-    constexpr std::uint32_t GroupSize = 64;
-    struct Parameters {
-        std::uint32_t resultBase;
-        std::uint32_t snapshotBase;
-        std::uint32_t targetBase;
-        std::uint32_t count;
-        std::uint32_t always;
-        std::uint32_t counting;
-    };
+bool Recorder::ensureBoundChangedCopyPipeline() {
     if (!context.pushDescriptors) return false;
     if (boundChangedCopyState == 0) {
         boundChangedCopyState = -1;
@@ -3890,7 +3897,7 @@ bool Recorder::RecordBoundChangedCopy(VkCommandBuffer commands, BoundWords resul
             setInfo.bindingCount = static_cast<std::uint32_t>(bindings.size());
             setInfo.pBindings = bindings.data();
             Check(context.Function<PFN_vkCreateDescriptorSetLayout>("vkCreateDescriptorSetLayout")(context.device, &setInfo, nullptr, &boundChangedCopySetLayout), "vkCreateDescriptorSetLayout bound changed copy");
-            const VkPushConstantRange push{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(Parameters)};
+            const VkPushConstantRange push{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(BoundChangedCopyParameters)};
             VkPipelineLayoutCreateInfo layoutInfo{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
             layoutInfo.setLayoutCount = 1;
             layoutInfo.pSetLayouts = &boundChangedCopySetLayout;
@@ -3917,7 +3924,18 @@ bool Recorder::RecordBoundChangedCopy(VkCommandBuffer commands, BoundWords resul
     }
     if (boundChangedCopyState < 0) return false;
     const auto alignment = std::max<VkDeviceSize>(context.limits.minStorageBufferOffsetAlignment, sizeof(std::uint32_t));
-    if (context.limits.maxStorageBufferRange <= alignment) return false;
+    return context.limits.maxStorageBufferRange > alignment;
+}
+
+bool Recorder::ChangedCopyReady(bool addressed) {
+    return addressed ? ensureChangedCopyPipeline() : ensureBoundChangedCopyPipeline();
+}
+
+bool Recorder::RecordBoundChangedCopy(VkCommandBuffer commands, BoundWords result, BoundWords snapshot, BoundWords target, std::uint32_t dwords, VkBuffer counter) {
+    constexpr std::uint32_t GroupSize = 64;
+    using Parameters = BoundChangedCopyParameters;
+    if (!ensureBoundChangedCopyPipeline()) return false;
+    const auto alignment = std::max<VkDeviceSize>(context.limits.minStorageBufferOffsetAlignment, sizeof(std::uint32_t));
     static const bool alwaysCopy = std::getenv("APS5_CHANGED_COPY_ALWAYS") != nullptr;
     const auto dispatchLimit = static_cast<std::uint32_t>(std::min<std::uint64_t>({std::uint64_t{context.limits.maxComputeWorkGroupCount[0]} * GroupSize, (context.limits.maxStorageBufferRange - alignment) / sizeof(std::uint32_t), std::numeric_limits<std::uint32_t>::max() - GroupSize}));
     const auto perDispatch = dispatchLimit >= GroupSize ? dispatchLimit - dispatchLimit % GroupSize : dispatchLimit;
@@ -4815,6 +4833,20 @@ bool Recorder::PendingStoreOverlaps(std::uint64_t address, std::size_t bytes) co
     };
     if (open != nullptr && stores(*open)) return true;
     return std::any_of(inFlight.begin(), inFlight.end(), [&](const auto& batch) { return stores(*batch); });
+}
+
+bool Recorder::PendingReachOverlaps(std::uint64_t address, std::size_t bytes) const {
+    if (bytes == 0) return false;
+    if (published != nullptr && !SnapshotOverlaps(published.get(), address, bytes)) return false;
+    const auto end = address + bytes;
+    const auto reaches = [&](const Batch& batch) {
+        for (std::size_t index = 0; index < batch.writes.size(); ++index) {
+            if (batch.writeValues[index] == ReachValue && address < batch.writes[index].second && batch.writes[index].first < end) return true;
+        }
+        return false;
+    };
+    if (open != nullptr && reaches(*open)) return true;
+    return std::any_of(inFlight.begin(), inFlight.end(), [&](const auto& batch) { return reaches(*batch); });
 }
 
 bool Recorder::OpenWriteOverlaps(std::uint64_t address, std::size_t bytes) const {
