@@ -1457,6 +1457,7 @@ private:
         const auto run = std::prev(residentRuns.upper_bound(address));
         if (observed) run->second.writeObserved = true;
         forgetClean(run->first, run->second.end);
+        auto spanFirst = views.end();
         std::uintptr_t spanBegin = 0;
         std::uintptr_t spanEnd = 0;
         DWORD spanProtection = 0;
@@ -1464,11 +1465,14 @@ private:
             if (spanBegin == spanEnd) return;
             DWORD previous;
             if (!VirtualProtect(reinterpret_cast<void*>(spanBegin), spanEnd - spanBegin, spanProtection, &previous)) fail("resume resident guest writes");
+            for (auto clear = spanFirst; clear != views.end() && clear->first < spanEnd; ++clear) {
+                clear->second.armed &= static_cast<std::uint8_t>(~subpagesOf(clear->first, spanBegin, spanEnd));
+            }
+            spanFirst = views.end();
             spanBegin = spanEnd = 0;
         };
         for (auto it = views.lower_bound(run->first); it != views.end() && it->first < run->second.end; ++it) {
             const std::uint8_t armedMask = it->second.armed;
-            it->second.armed = 0;
             if (armedMask == 0) {
                 flush();
                 continue;
@@ -1483,6 +1487,7 @@ private:
                         spanEnd = subEnd;
                     } else {
                         flush();
+                        spanFirst = it;
                         spanBegin = subAddr;
                         spanEnd = subEnd;
                         spanProtection = protection;
