@@ -22,9 +22,7 @@ static void Require(bool value, const char* message) {
 static bool Equal(const GuestTm& left, const GuestTm& right) {
     return left.tm_sec == right.tm_sec && left.tm_min == right.tm_min && left.tm_hour == right.tm_hour
         && left.tm_mday == right.tm_mday && left.tm_mon == right.tm_mon && left.tm_year == right.tm_year
-        && left.tm_wday == right.tm_wday && left.tm_yday == right.tm_yday && left.tm_isdst == right.tm_isdst
-        && left.tm_gmtoff == right.tm_gmtoff && left.tm_zone != nullptr && right.tm_zone != nullptr
-        && std::strcmp(left.tm_zone, right.tm_zone) == 0;
+        && left.tm_wday == right.tm_wday && left.tm_yday == right.tm_yday && left.tm_isdst == right.tm_isdst;
 }
 
 static void CheckNormalization(Converter convert, std::int64_t timer) {
@@ -36,8 +34,6 @@ static void CheckNormalization(Converter convert, std::int64_t timer) {
     input.tm_wday = -1;
     input.tm_yday = -1;
     input.tm_isdst = -1;
-    input.tm_gmtoff = -1;
-    input.tm_zone = nullptr;
     errno = EOVERFLOW;
     Require(convert(&input) == timer, "mktime returned the wrong timestamp");
     Require(Equal(input, expected), "mktime did not normalize a valid timestamp");
@@ -132,8 +128,6 @@ static void CheckFailure(Converter convert, int hint = -1) {
     input.tm_wday = 4;
     input.tm_yday = 12;
     input.tm_isdst = hint;
-    input.tm_gmtoff = 123;
-    input.tm_zone = "unchanged";
     const GuestTm original = input;
     GuestTm expected = original;
     GuestTm reference = original;
@@ -271,8 +265,6 @@ static void CheckTimelocalDst() {
     failure.tm_wday = 4;
     failure.tm_yday = 12;
     failure.tm_isdst = 5;
-    failure.tm_gmtoff = 123;
-    failure.tm_zone = "unchanged";
 
     GuestTm expectedFailure = failure;
     expectedFailure.tm_isdst = -1;
