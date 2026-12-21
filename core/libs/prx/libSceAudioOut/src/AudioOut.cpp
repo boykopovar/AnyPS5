@@ -138,6 +138,7 @@ struct Port {
     std::uint64_t nextDeviceRetry = 0;
     std::uint64_t generation = 0;
     bool opening = false;
+    bool hasVirtualHaptics = false;
     AudioOut2PadLayout padLayout;
     SDL_AudioDeviceID device = 0;
     SDL_AudioSpec spec = {};
@@ -206,6 +207,7 @@ static std::string selectedOutputDevice(const char* requested) {
 }
 
 struct DeviceSettings {
+    int type = 0;
     std::uint32_t freq = 0;
     Format format = Format::Unknown;
     int channels = 0;
@@ -213,7 +215,7 @@ struct DeviceSettings {
 };
 
 static DeviceSettings deviceSettings(const Port& port) {
-    return {port.freq, port.format, port.channels, port.samplesNum};
+    return {port.type, port.freq, port.format, port.channels, port.samplesNum};
 }
 
 static SDL_AudioDeviceID openOutputDevice(const DeviceSettings& settings, SDL_AudioSpec& obtained, std::string& defaultOutput) {
@@ -242,8 +244,7 @@ static bool openDevice(Port& port) {
     return true;
 }
 
-static bool openVibrationDevice(Port& port) {
-    if (!ensureSdlAudio()) throw std::runtime_error(std::string("AudioOut: could not initialize controller audio: ") + SDL_GetError());
+static SDL_AudioDeviceID openVibrationDevice(const DeviceSettings& settings, SDL_AudioSpec& obtained, AudioOut2PadLayout& padLayout) {
     const int count = SDL_GetNumAudioDevices(0);
     if (count < 0) throw std::runtime_error(std::string("AudioOut: could not enumerate controller sound cards: ") + SDL_GetError());
     for (int index = 0; index < count; ++index) {
@@ -252,18 +253,18 @@ static bool openVibrationDevice(Port& port) {
         const std::string controllerName(name);
         SDL_AudioSpec native{};
         if (SDL_GetAudioDeviceSpec(index, 0, &native) == 0 && native.channels != 0 && native.channels != AUDIO_OUT2_PAD_CHANNELS) continue;
-        port.padLayout = AudioOut2PadLayoutForDriver(SDL_GetCurrentAudioDriver());
+        padLayout = AudioOut2PadLayoutForDriver(SDL_GetCurrentAudioDriver());
         SDL_AudioSpec desired{};
-        desired.freq = static_cast<int>(port.freq);
+        desired.freq = static_cast<int>(settings.freq);
         desired.format = AUDIO_F32SYS;
-        desired.channels = static_cast<Uint8>(port.padLayout.channels);
-        desired.samples = static_cast<Uint16>(port.samplesNum);
-        port.device = SDL_OpenAudioDevice(controllerName.c_str(), 0, &desired, &port.spec, 0);
-        if (port.device == 0) throw std::runtime_error(std::string("AudioOut: could not open the controller sound card: ") + SDL_GetError());
-        SDL_PauseAudioDevice(port.device, 0);
-        return true;
+        desired.channels = static_cast<Uint8>(padLayout.channels);
+        desired.samples = static_cast<Uint16>(settings.samplesNum);
+        const auto device = SDL_OpenAudioDevice(controllerName.c_str(), 0, &desired, &obtained, 0);
+        if (device == 0) throw std::runtime_error(std::string("AudioOut: could not open the controller sound card: ") + SDL_GetError());
+        SDL_PauseAudioDevice(device, 0);
+        return device;
     }
-    return false;
+    return 0;
 }
 
 static void closeHostDevice(SDL_AudioDeviceID device) {
@@ -293,7 +294,18 @@ static void replaceDeviceInBackground(std::size_t index, std::uint64_t generatio
     closeHostDevice(stopped);
     SDL_AudioSpec obtained{};
     std::string defaultOutput;
-    const SDL_AudioDeviceID device = openOutputDevice(settings, obtained, defaultOutput);
+    AudioOut2PadLayout padLayout{};
+    SDL_AudioDeviceID device = 0;
+    std::string failure;
+    if (settings.type == PORT_TYPE_VIBRATION) {
+        try {
+            device = openVibrationDevice(settings, obtained, padLayout);
+        } catch (const std::runtime_error& error) {
+            failure = error.what();
+        }
+    } else {
+        device = openOutputDevice(settings, obtained, defaultOutput);
+    }
     bool installed = false;
     {
         std::lock_guard<std::mutex> lock(Ports().mutex);
@@ -302,13 +314,14 @@ static void replaceDeviceInBackground(std::size_t index, std::uint64_t generatio
             port.opening = false;
             port.device = device;
             port.spec = device != 0 ? obtained : SDL_AudioSpec{};
+            port.padLayout = padLayout;
             port.nextDeviceRetry = device == 0 ? sceKernelGetProcessTime() + DEVICE_RETRY_US : 0;
             port.defaultOutput = std::move(defaultOutput);
             port.nextDefaultOutputCheck = sceKernelGetProcessTime() + DEFAULT_OUTPUT_CHECK_US;
             installed = true;
             static std::atomic<std::uint64_t> failures{0};
             if (const auto occurrence = device == 0 ? AudioOutTraceOccurrence(failures) : 0)
-                std::fprintf(stderr, "[audioout] port %zu: the host device did not reopen (%s); output is paced and discarded until the retry in %llu ms (failure %llu)\n", index + 1, SDL_GetError(), static_cast<unsigned long long>(DEVICE_RETRY_US / 1000), static_cast<unsigned long long>(occurrence));
+                std::fprintf(stderr, "[audioout] port %zu: the host device did not reopen (%s); using virtual output until the retry in %llu ms (failure %llu)\n", index + 1, failure.empty() ? SDL_GetError() : failure.c_str(), static_cast<unsigned long long>(DEVICE_RETRY_US / 1000), static_cast<unsigned long long>(occurrence));
         }
     }
     Ports().deviceOpened.notify_all();
@@ -322,26 +335,10 @@ static void reopenStoppedDevice(Port& port, std::unique_lock<std::mutex>& lock, 
         if (port.nextDeviceRetry == 0 || sceKernelGetProcessTime() < port.nextDeviceRetry) return;
     } else {
         if (SDL_GetAudioDeviceStatus(port.device) != SDL_AUDIO_STOPPED && !defaultOutputChanged(port)) return;
-        if (port.type == PORT_TYPE_VIBRATION) {
-            closeDevice(port);
-        } else {
-            stopped = port.device;
-            port.device = 0;
-            port.spec = {};
-            port.defaultOutput.clear();
-        }
-    }
-    if (port.type == PORT_TYPE_VIBRATION) {
-        try {
-            openVibrationDevice(port);
-        } catch (const std::runtime_error& error) {
-            port.device = 0;
-            port.spec = {};
-            static std::atomic<std::uint64_t> failures{0};
-            if (const auto occurrence = AudioOutTraceOccurrence(failures))
-                std::fprintf(stderr, "[audioout] port %d: the controller sound card did not reopen (%s); the port runs without a device (failure %llu)\n", portHandle(port), error.what(), static_cast<unsigned long long>(occurrence));
-        }
-        return;
+        stopped = port.device;
+        port.device = 0;
+        port.spec = {};
+        port.defaultOutput.clear();
     }
     if (!ensureSdlAudio()) {
         port.nextDeviceRetry = sceKernelGetProcessTime() + DEVICE_RETRY_US;
@@ -511,6 +508,10 @@ static void clearStalledQueue(const Port& port) {
 }
 
 static void queueAudio(Port& port, const void* data, std::unique_lock<std::mutex>& lock) {
+    if (port.hasVirtualHaptics) {
+        PadClearLegacyAudioHaptics_nid_postfix(portHandle(port));
+        port.hasVirtualHaptics = false;
+    }
     if (data == nullptr) {
         const std::uint64_t waitStart = sceKernelGetProcessTime();
         while (SDL_GetQueuedAudioSize(port.device) > 0) {
@@ -588,11 +589,15 @@ static void outputVirtualPort(Port& port, const void* data, std::unique_lock<std
     }
     paceVirtualPort(port, data != nullptr, lock);
     const auto source = portHandle(port);
-    if (port.type == PORT_TYPE_VIBRATION && data == nullptr) PadClearLegacyAudioHaptics_nid_postfix(source);
+    if (port.type == PORT_TYPE_VIBRATION && data == nullptr) {
+        PadClearLegacyAudioHaptics_nid_postfix(source);
+        port.hasVirtualHaptics = false;
+    }
     const float* pad = hasPad ? vibrationScratch.buf.data() : nullptr;
     if (pad != nullptr && PadHapticStreamOpen_nid_postfix()) {
         PadSubmitHapticFrames_nid_postfix(pad + AUDIO_OUT2_PAD_VIBRATION_LEFT, pad + AUDIO_OUT2_PAD_VIBRATION_RIGHT, AUDIO_OUT2_PAD_CHANNELS, port.samplesNum, port.freq);
     } else if (pad != nullptr) {
+        port.hasVirtualHaptics = true;
         constexpr std::uint32_t grainFrames = 256;
         const auto begin = port.virtualQueueEnd - (1000000ULL * port.samplesNum) / port.freq;
         for (std::uint32_t frame = 0; frame < port.samplesNum;) {
@@ -647,7 +652,9 @@ static int allocatePort(int type, std::uint32_t len, std::uint32_t freq, Format 
             port.mixLevel = type == PORT_TYPE_PADSPK ? DEFAULT_PADSPK_MIX_LEVEL : DEFAULT_VOLUME;
             if (type == PORT_TYPE_VIBRATION) {
                 try {
-                    openVibrationDevice(port);
+                    if (!ensureSdlAudio()) throw std::runtime_error(std::string("AudioOut: could not initialize controller audio: ") + SDL_GetError());
+                    port.device = openVibrationDevice(deviceSettings(port), port.spec, port.padLayout);
+                    if (port.device == 0) port.nextDeviceRetry = sceKernelGetProcessTime() + DEVICE_RETRY_US;
                 } catch (...) {
                     port = Port{};
                     throw;
