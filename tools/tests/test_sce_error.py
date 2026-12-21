@@ -100,6 +100,12 @@ class SceErrorScanAndCliTests(unittest.TestCase):
                 sce_error.main(["--root", str(root), "--conflicts"])
             self.assertEqual(error.exception.code, 2)
 
+    def test_scan_finds_scekernelerror_values_with_non_kernel_names(self):
+        path = self.root / "libSceAlpha" / "Kernel.hpp"
+        path.write_text("inline constexpr int SCE_FOO_ERROR_BAR = SceKernelError(5);\n", encoding="utf-8")
+        codes = {item.name: item.code for item in sce_error.scan_definitions(self.root)}
+        self.assertEqual(codes["SCE_FOO_ERROR_BAR"], 0x80020005)
+
     def test_missing_root_error_names_the_root(self):
         from contextlib import redirect_stderr
 
