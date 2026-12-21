@@ -119,83 +119,78 @@ std::uint32_t possibleU32Bits(const IrValue* value) {
     return possibleU32BitsDepth(value, 8u);
 }
 
-bool isBitScanValue(const IrValue* value, std::uint32_t depth) {
-    value = value->Resolve();
-    if (depth == 0u || value->HasImmediate()) return false;
-    switch (value->Opcode()) {
-        case IrOpcode::FindILsb32:
-        case IrOpcode::FindUMsb32:
-            return true;
-        case IrOpcode::ReadFirstLane:
-            return value->ArgumentCount() >= 1u && isBitScanValue(value->Argument(0), depth - 1u);
-        case IrOpcode::SelectU32:
-            return value->ArgumentCount() == 3u && (isBitScanValue(value->Argument(1), depth - 1u) || isBitScanValue(value->Argument(2), depth - 1u));
-        case IrOpcode::Phi:
-            for (std::uint32_t index = 0; index < value->ArgumentCount(); ++index) {
-                if (isBitScanValue(value->Argument(index), depth - 1u)) return true;
-            }
-            return false;
-        default:
-            return false;
-    }
-}
+struct U32UpperBound {
+    std::uint32_t value;
+    bool sentinel;
+};
 
-std::uint32_t possibleU32UpperBoundDepth(const IrValue* value, std::uint32_t depth) {
+U32UpperBound possibleU32UpperBoundDepth(const IrValue* value, std::uint32_t depth) {
     value = value->Resolve();
     if (value->HasImmediate()) {
-        return value->Type() == IrType::U32 ? value->ImmediateU32() : std::numeric_limits<std::uint32_t>::max();
+        return {value->Type() == IrType::U32 ? value->ImmediateU32() : std::numeric_limits<std::uint32_t>::max(), false};
     }
-    if (depth == 0u) return std::numeric_limits<std::uint32_t>::max();
+    if (depth == 0u) return {std::numeric_limits<std::uint32_t>::max(), false};
     const auto add = [](std::uint32_t left, std::uint32_t right) {
         return left > std::numeric_limits<std::uint32_t>::max() - right ? std::numeric_limits<std::uint32_t>::max() : left + right;
     };
-    const auto minUpper = [&](const IrValue* first, const IrValue* second) {
+    const auto minUpper = [&](const IrValue* first, const IrValue* second) -> U32UpperBound {
         const auto left = possibleU32UpperBoundDepth(first, depth - 1u);
         const auto right = possibleU32UpperBoundDepth(second, depth - 1u);
-        const bool leftScan = isBitScanValue(first, depth - 1u);
-        const bool rightScan = isBitScanValue(second, depth - 1u);
-        if (leftScan && rightScan) return std::numeric_limits<std::uint32_t>::max();
-        if (leftScan && right > 31u) return right;
-        if (rightScan && left > 31u) return left;
-        return std::min(left, right);
+        if (left.sentinel && right.sentinel) return {std::max(left.value, right.value), true};
+        if (left.sentinel) return {right.value, false};
+        if (right.sentinel) return {left.value, false};
+        return {std::min(left.value, right.value), false};
     };
     switch (value->Opcode()) {
         case IrOpcode::BitwiseAnd32:
-            return value->ArgumentCount() == 2u ? minUpper(value->Argument(0), value->Argument(1)) : std::numeric_limits<std::uint32_t>::max();
+            return value->ArgumentCount() == 2u ? minUpper(value->Argument(0), value->Argument(1)) : U32UpperBound{std::numeric_limits<std::uint32_t>::max(), false};
         case IrOpcode::BitwiseOr32:
-            return add(possibleU32UpperBoundDepth(value->Argument(0), depth - 1u), possibleU32UpperBoundDepth(value->Argument(1), depth - 1u));
+            return {add(possibleU32UpperBoundDepth(value->Argument(0), depth - 1u).value, possibleU32UpperBoundDepth(value->Argument(1), depth - 1u).value), false};
         case IrOpcode::ShiftLeftLogical32: {
             const IrValue* shift = value->Argument(1)->Resolve();
-            if (!shift->HasImmediate() || shift->Type() != IrType::U32) return std::numeric_limits<std::uint32_t>::max();
+            if (!shift->HasImmediate() || shift->Type() != IrType::U32) return {std::numeric_limits<std::uint32_t>::max(), false};
             const auto bits = shift->ImmediateU32() & 31u;
-            const auto upper = possibleU32UpperBoundDepth(value->Argument(0), depth - 1u);
-            return bits != 0u && upper > (std::numeric_limits<std::uint32_t>::max() >> bits) ? std::numeric_limits<std::uint32_t>::max() : upper << bits;
+            const auto upper = possibleU32UpperBoundDepth(value->Argument(0), depth - 1u).value;
+            return {bits != 0u && upper > (std::numeric_limits<std::uint32_t>::max() >> bits) ? std::numeric_limits<std::uint32_t>::max() : upper << bits, false};
         }
         case IrOpcode::ReadFirstLane:
-            return value->ArgumentCount() >= 1u ? possibleU32UpperBoundDepth(value->Argument(0), depth - 1u) : std::numeric_limits<std::uint32_t>::max();
-        case IrOpcode::SelectU32:
-            return value->ArgumentCount() == 3u ? (possibleU32UpperBoundDepth(value->Argument(1), depth - 1u) | possibleU32UpperBoundDepth(value->Argument(2), depth - 1u)) : std::numeric_limits<std::uint32_t>::max();
+            return value->ArgumentCount() >= 1u ? possibleU32UpperBoundDepth(value->Argument(0), depth - 1u) : U32UpperBound{std::numeric_limits<std::uint32_t>::max(), false};
+        case IrOpcode::SelectU32: {
+            if (value->ArgumentCount() != 3u) return {std::numeric_limits<std::uint32_t>::max(), false};
+            const auto whenTrue = possibleU32UpperBoundDepth(value->Argument(1), depth - 1u);
+            const auto whenFalse = possibleU32UpperBoundDepth(value->Argument(2), depth - 1u);
+            return {whenTrue.value | whenFalse.value, whenTrue.sentinel || whenFalse.sentinel};
+        }
         case IrOpcode::UMin32:
-            return value->ArgumentCount() == 2u ? minUpper(value->Argument(0), value->Argument(1)) : std::numeric_limits<std::uint32_t>::max();
-        case IrOpcode::UMax32:
-            return value->ArgumentCount() == 2u ? std::max(possibleU32UpperBoundDepth(value->Argument(0), depth - 1u), possibleU32UpperBoundDepth(value->Argument(1), depth - 1u)) : std::numeric_limits<std::uint32_t>::max();
+            return value->ArgumentCount() == 2u ? minUpper(value->Argument(0), value->Argument(1)) : U32UpperBound{std::numeric_limits<std::uint32_t>::max(), false};
+        case IrOpcode::UMax32: {
+            if (value->ArgumentCount() != 2u) return {std::numeric_limits<std::uint32_t>::max(), false};
+            const auto left = possibleU32UpperBoundDepth(value->Argument(0), depth - 1u);
+            const auto right = possibleU32UpperBoundDepth(value->Argument(1), depth - 1u);
+            return {std::max(left.value, right.value), left.sentinel || right.sentinel};
+        }
         case IrOpcode::IAdd32:
-            return value->ArgumentCount() == 2u ? add(possibleU32UpperBoundDepth(value->Argument(0), depth - 1u), possibleU32UpperBoundDepth(value->Argument(1), depth - 1u)) : std::numeric_limits<std::uint32_t>::max();
+            return value->ArgumentCount() == 2u ? U32UpperBound{add(possibleU32UpperBoundDepth(value->Argument(0), depth - 1u).value, possibleU32UpperBoundDepth(value->Argument(1), depth - 1u).value), false} : U32UpperBound{std::numeric_limits<std::uint32_t>::max(), false};
         case IrOpcode::Phi: {
             std::uint32_t upper = 0;
-            for (std::uint32_t index = 0; index < value->ArgumentCount(); ++index) upper |= possibleU32UpperBoundDepth(value->Argument(index), depth - 1u);
-            return upper;
+            bool sentinel = false;
+            for (std::uint32_t index = 0; index < value->ArgumentCount(); ++index) {
+                const auto branch = possibleU32UpperBoundDepth(value->Argument(index), depth - 1u);
+                upper |= branch.value;
+                sentinel = sentinel || branch.sentinel;
+            }
+            return {upper, sentinel};
         }
         case IrOpcode::FindILsb32:
         case IrOpcode::FindUMsb32:
-            return 31u;
+            return {31u, true};
         default:
-            return std::numeric_limits<std::uint32_t>::max();
+            return {std::numeric_limits<std::uint32_t>::max(), false};
     }
 }
 
 std::uint32_t possibleU32UpperBound(const IrValue* value) {
-    return possibleU32UpperBoundDepth(value, 8u);
+    return possibleU32UpperBoundDepth(value, 8u).value;
 }
 
 std::uint32_t byteExtent(const MemoryInfo& memory) {
