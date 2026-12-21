@@ -1464,6 +1464,8 @@ def audit(imports, exports, stubs, libraries, modules, module_imports=None, modu
 
     def system_library(name):
         if name:
+            if name == "libSceUsbd.so":
+                name = "libSceUsbd.prx"
             if name in tuple("libSceGnmDriver_padebug" + suffix for suffix in (".prx", ".sprx", ".suprx", ".debug_prx")):
                 name = "libSceGnmDriver.prx"
             if name in tuple("libSceSsl2" + suffix for suffix in (".prx", ".sprx", ".suprx", ".debug_prx")):
@@ -1491,6 +1493,8 @@ def audit(imports, exports, stubs, libraries, modules, module_imports=None, modu
         return name in modules or system_library(name) in libraries
 
     def needed_name(name):
+        if name == "libSceUsbd.so":
+            return "libSceUsbd.prx"
         for suffix in (".sprx", ".suprx", ".debug_prx"):
             if name.endswith(suffix):
                 return name[:-len(suffix)] + ".prx"
