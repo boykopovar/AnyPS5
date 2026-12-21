@@ -20,6 +20,8 @@ def run(executable, affinity, scale, select):
         if len(words) < 2 or "=" not in words[1]:
             continue
         rows[words[0]] = {key: float(value) for key, value in (word.split("=", 1) for word in words[1:])}
+    if not rows:
+        raise ValueError(f"{executable}: no benchmark scenarios matched {select!r}")
     return rows
 
 
@@ -40,23 +42,35 @@ def main():
     if args.runs < 1:
         parser.error("use at least one run")
     samples = {"base": [], "change": []}
+    expected = None
     for pair in range(args.runs):
         arms = ("base", "change") if pair % 2 == 0 else ("change", "base")
         for arm in arms:
-            samples[arm].append(run(getattr(args, arm).resolve(), args.affinity, args.scale, args.filter))
+            executable = getattr(args, arm).resolve()
+            try:
+                rows = run(executable, args.affinity, args.scale, args.filter)
+                shape = {name: set(metrics) for name, metrics in rows.items()}
+                if expected is None:
+                    expected = shape
+                elif shape != expected:
+                    raise ValueError(f"{executable}: scenario or metric set differs from the first baseline run")
+            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
+                parser.exit(2, f"run {pair + 1}/{args.runs} {arm}: {error}\n")
+            samples[arm].append(rows)
             print(f"run {pair + 1}/{args.runs} {arm} done", file=sys.stderr, flush=True)
     names = list(samples["base"][0])
     cpu = next(key for key in samples["base"][0][names[0]] if key.startswith("cpu_"))
     print(f"{'scenario':26} {'metric':12} {'base':>12} {'spread%':>8} {'change':>12} {'spread%':>8} {'change/base':>11}")
     for name in names:
-        for metric in ("wall_ns", cpu, "late_us_p50"):
+        for metric in ("wall_ns", cpu, "late_us_p50", "late_us_p99", "early"):
             if metric not in samples["base"][0][name]:
                 continue
             before = [run[name][metric] for run in samples["base"]]
             after = [run[name][metric] for run in samples["change"]]
-            ratios = [b and a / b for a, b in zip(after, before)]
+            ratios = [a / b for a, b in zip(after, before) if b]
+            ratio = f"{statistics.median(ratios):11.3f}" if ratios else f"{'-':>11}"
             print(f"{name:26} {metric:12} {statistics.median(before):12.1f} {spread(before):8.1f} "
-                  f"{statistics.median(after):12.1f} {spread(after):8.1f} {statistics.median(ratios):11.3f}")
+                  f"{statistics.median(after):12.1f} {spread(after):8.1f} {ratio}")
 
 
 if __name__ == "__main__":

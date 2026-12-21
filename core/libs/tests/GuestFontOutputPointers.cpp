@@ -12,6 +12,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <new>
+#include <stdexcept>
 #include <string_view>
 #include <vector>
 #ifdef _WIN32
@@ -42,13 +43,23 @@ static void Check(bool value, int line) {
 }
 #define Require(value) Check((value), __LINE__)
 
+template<typename TCall>
+static bool Faults(TCall call) {
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        return std::string_view(error.what()).find("faults on") != std::string_view::npos;
+    }
+    return false;
+}
+
 static int liveAllocations = 0;
-#ifdef __linux__
+#if defined(__linux__) || defined(__APPLE__)
 static void* lockOnAllocate = nullptr;
 #endif
 
 static void* APS5_VABI Allocate(void*, std::uint32_t size) {
-#ifdef __linux__
+#if defined(__linux__) || defined(__APPLE__)
     if (lockOnAllocate) {
         Require(mprotect(lockOnAllocate, static_cast<std::size_t>(sysconf(_SC_PAGESIZE)), PROT_READ) == 0);
         lockOnAllocate = nullptr;
@@ -259,42 +270,27 @@ int main(int argc, char** argv) {
 
     auto* const unmappedCount = reinterpret_cast<std::uint32_t*>(0x10);
 
-    errno = 71;
-    Require(sceFontRendererGetOutlineBufferSize(renderer, unmappedCount) == SCE_FONT_ERROR_INVALID_PARAMETER);
-    Require(errno == 71);
-    errno = 71;
-    Require(sceFontRendererGetOutlineBufferSize(nullptr, unmappedCount) == SCE_FONT_ERROR_INVALID_PARAMETER);
-    Require(errno == 71);
-
-    errno = 71;
-    Require(sceFontGetPixelResolution(library, unmappedCount) == SCE_FONT_ERROR_INVALID_PARAMETER);
-    Require(errno == 71);
-    errno = 71;
-    Require(sceFontGetPixelResolution(nullptr, unmappedCount) == SCE_FONT_ERROR_INVALID_LIBRARY);
-    Require(errno == 71);
-
-    errno = 71;
-    Require(sceFontGetLibrary(nullptr, unmappedLibrary) == SCE_FONT_ERROR_INVALID_PARAMETER);
-    Require(errno == 71);
-
-    errno = 71;
-    Require(sceFontGetFontGlyphsCount(nullptr, unmappedCount) == SCE_FONT_ERROR_INVALID_FONT_HANDLE);
-    Require(errno == 71);
+    Require(Faults([&] { sceFontRendererGetOutlineBufferSize(renderer, unmappedCount); }));
+    Require(Faults([&] { sceFontRendererGetOutlineBufferSize(nullptr, unmappedCount); }));
+    Require(Faults([&] { sceFontGetPixelResolution(library, unmappedCount); }));
+    Require(Faults([&] { sceFontGetPixelResolution(nullptr, unmappedCount); }));
+    Require(Faults([&] { sceFontGetLibrary(nullptr, unmappedLibrary); }));
+    Require(Faults([&] { sceFontGetFontGlyphsCount(nullptr, unmappedCount); }));
 
     std::uint32_t zeroProbe = 7;
     Require(sceFontRendererGetOutlineBufferSize(nullptr, &zeroProbe) == SCE_FONT_ERROR_INVALID_RENDERER && zeroProbe == 0);
     Require(sceFontRendererGetOutlineBufferSize(nullptr, nullptr) == SCE_FONT_ERROR_INVALID_RENDERER);
-    Require(sceFontRendererGetOutlineBufferSize(renderer, nullptr) == sceFontRendererGetOutlineBufferSize(renderer, unmappedCount));
+    Require(sceFontRendererGetOutlineBufferSize(renderer, nullptr) == SCE_FONT_ERROR_INVALID_PARAMETER);
     zeroProbe = 7;
     Require(sceFontGetPixelResolution(nullptr, &zeroProbe) == SCE_FONT_ERROR_INVALID_LIBRARY && zeroProbe == 0);
-    Require(sceFontGetPixelResolution(library, nullptr) == sceFontGetPixelResolution(library, unmappedCount));
-    Require(sceFontGetPixelResolution(nullptr, nullptr) == sceFontGetPixelResolution(nullptr, unmappedCount));
+    Require(sceFontGetPixelResolution(library, nullptr) == SCE_FONT_ERROR_INVALID_PARAMETER);
+    Require(sceFontGetPixelResolution(nullptr, nullptr) == SCE_FONT_ERROR_INVALID_LIBRARY);
     FontLibrary libraryProbe = reinterpret_cast<FontLibrary>(0x1);
     Require(sceFontGetLibrary(nullptr, &libraryProbe) == SCE_FONT_ERROR_INVALID_FONT_HANDLE && libraryProbe == nullptr);
     Require(sceFontGetLibrary(nullptr, nullptr) == SCE_FONT_ERROR_INVALID_FONT_HANDLE);
     zeroProbe = 7;
     Require(sceFontGetFontGlyphsCount(nullptr, &zeroProbe) == SCE_FONT_ERROR_INVALID_FONT_HANDLE && zeroProbe == 0);
-    Require(sceFontGetFontGlyphsCount(nullptr, nullptr) == sceFontGetFontGlyphsCount(nullptr, unmappedCount));
+    Require(sceFontGetFontGlyphsCount(nullptr, nullptr) == SCE_FONT_ERROR_INVALID_FONT_HANDLE);
 
     std::uint32_t size = 7;
     Require(sceFontRendererGetOutlineBufferSize(renderer, &size) == SCE_FONT_OK && size == 0x4000);
@@ -306,6 +302,8 @@ int main(int argc, char** argv) {
     const std::vector<unsigned char> fontData = BuildCharacterFont();
     FontHandle font = nullptr;
     Require(sceFontOpenFontMemory(library, fontData.data(), static_cast<std::uint32_t>(fontData.size()), nullptr, &font) == SCE_FONT_OK);
+    Require(Faults([&] { sceFontGetLibrary(font, unmappedLibrary); }));
+    Require(Faults([&] { sceFontGetFontGlyphsCount(font, unmappedCount); }));
     Require(sceFontSetScalePixel(font, 100.0f, 100.0f) == SCE_FONT_OK);
     auto* const unmappedHandle = reinterpret_cast<FontHandle*>(0x10);
     const auto fontSize = static_cast<std::uint32_t>(fontData.size());
@@ -317,7 +315,7 @@ int main(int argc, char** argv) {
     Require(sceFontOpenFontInstance(font, nullptr, unmappedHandle) == SCE_FONT_ERROR_INVALID_PARAMETER);
     Require(sceFontOpenFontSet(library, 0, 1, nullptr, unmappedHandle) == SCE_FONT_ERROR_INVALID_PARAMETER);
     Require(errno == 71);
-#ifdef __linux__
+#if defined(__linux__) || defined(__APPLE__)
     const auto page = static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
     void* const slotPage = mmap(nullptr, page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     Require(slotPage != MAP_FAILED);

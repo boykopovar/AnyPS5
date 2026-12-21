@@ -15,6 +15,7 @@ struct ConversionOptions {
     std::uint32_t UnusedFilterLevel = 0;
     bool ToIntel = false;
     bool ToRosetta = false;
+    bool ToRosettaReportHostFeatures = false;
     bool ToAvx = false;
     bool FrameRedZone = false;
     bool SkipSyscallCheck = false;
@@ -27,6 +28,7 @@ struct ConversionOptions {
     std::optional<std::uint64_t> WindowsFixedBase;
     bool WindowsDiagnostics = false;
     std::optional<std::uint64_t> LinuxFixedBase;
+    bool LinuxPageZeroAlias = false;
     std::optional<std::uint64_t> MacosFixedBase;
     std::string RunPath = "$ORIGIN/libs";
     std::set<std::string> ExcludedModules;

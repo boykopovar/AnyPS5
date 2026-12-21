@@ -110,6 +110,23 @@ class OwnBranchTests(unittest.TestCase):
         self.assertEqual(result, 0)
         self.assertEqual(set(seen), {0, 8, 9})
 
+    def test_the_branch_check_fetches_only_the_heads_the_repository_lacks(self):
+        with patch.object(pr_overlap, "open_prs", return_value={8: {"branch": "contrib/other", "head_repo": "other/project"}}), \
+                patch.object(pr_overlap, "resolve_branch", return_value="a" * 40), \
+                patch.object(pr_overlap, "base_commit", return_value="refs/pr/base"), \
+                patch.object(pr_overlap, "fetch_heads") as fetch, \
+                patch.object(pr_overlap, "own", side_effect=lambda rows, sha: rows), \
+                patch.object(pr_overlap, "scan_all"), \
+                patch.object(pr_overlap, "base_exports", return_value={}), \
+                patch.object(pr_overlap, "main_export_findings", return_value={}), \
+                patch.object(pr_overlap, "overlaps", return_value=None), \
+                patch.object(pr_overlap, "report", return_value=""), \
+                patch.object(pr_overlap, "progress"), \
+                patch("builtins.print"):
+            self.assertEqual(pr_overlap.main(["--repo", "owner/project", "--branch", "contrib/topic", "--head-repo", "mine/project"]), 0)
+        fetch.assert_called_once()
+        self.assertIs(fetch.call_args.kwargs["check_existing"], True)
+
     def test_explicit_head_repo_requires_branch_and_owner_repo(self):
         for args in (["--names", "a", "--head-repo", "mine/project"],
                      ["--out", "unused", "--head-repo", "mine/project"],

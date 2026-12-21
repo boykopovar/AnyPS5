@@ -23,6 +23,9 @@ const char* Usage() {
            "  --windows-gui                  Select the Windows GUI subsystem. Requires --windows.\n"
            "  --to-intel                     Convert supported AMD-only instructions for Intel CPUs.\n"
            "  --to-rosetta                   Convert as --to-intel and lower what Rosetta lacks too. Implies --to-intel.\n"
+           "  --rosetta-report-host-features With --to-rosetta, make CPUID report the features Rosetta executes although it\n"
+           "                                 reports them clear. Output assumes a tested Rosetta host and can fault on older\n"
+           "                                 ones.\n"
            "  --to-avx                       Convert as --to-intel and lower BMI1, BMI2, LZCNT, MOVBE, CLWB and RDPID for\n"
            "                                 CPUs with AVX but without AVX2. Implies --to-intel. Requires --macos.\n"
            "  --frame-red-zone               Windows: give leaf functions a frame so an exception on a guest thread can unwind.\n"
@@ -40,6 +43,8 @@ const char* Usage() {
            "  --executable <path>            Also convert another executable of the title. Repeatable.\n"
            "  --windows-fixed-base <address> Map the lowest load page at a fixed Windows address instead of 0x400000.\n"
            "  --linux-fixed-base <address>   Load the Linux executable at a fixed address instead of 0x400000.\n"
+           "  --linux-page-zero-alias        Linux: when the input's lowest PT_LOAD has p_vaddr 0 and the image is\n"
+           "                                 rebased to a non-zero fixed base, map one page of it at address 0 too.\n"
            "  --macos-fixed-base <address>   Map the lowest load page of the macOS executable at a fixed address instead of 0x400000.\n"
            "\n"
            "Patches:\n"
@@ -75,8 +80,9 @@ namespace {
 
 constexpr std::string_view kVerifyRejectedOptions[] = {
     "--dry-run", "--dry-run-json",
-    "--windows", "--macos", "--windows-gui", "--windows-diagnostics", "--windows-fixed-base", "--trace-imports", "--linux-fixed-base", "--macos-fixed-base",
+    "--windows", "--macos", "--windows-gui", "--windows-diagnostics", "--windows-fixed-base", "--trace-imports", "--linux-fixed-base", "--linux-page-zero-alias", "--macos-fixed-base",
     "--to-intel", "--to-rosetta", "--to-avx", "--frame-red-zone", "--skip-syscall-check", "--trap-sdk-syscall-stubs", "--function-symbol-roots", "unused-filter=",
+    "--rosetta-report-host-features",
     "--rpath", "--registry", "--omit-unavailable-dependencies", "--executable-module", "--lazy-binding", "--autorun", "--patches", "--no-patches",
 };
 
@@ -141,6 +147,8 @@ Args ParseArgs(int argc, char* argv[]) {
             if (i + 1 >= argc || std::string_view(argv[i + 1]).empty() || std::string_view(argv[i + 1]).starts_with("--"))
                 throw std::runtime_error("--linux-fixed-base requires an address");
             args.linuxFixedBase = ParseFixedBase(argv[++i], 0x10000, "--linux-fixed-base requires a 64 KiB-aligned address from 0x10000 through 0x7fffffff0000");
+        } else if (arg == "--linux-page-zero-alias") {
+            args.linuxPageZeroAlias = true;
         } else if (arg == "--macos-fixed-base") {
             if (args.macosFixedBase) throw std::runtime_error("--macos-fixed-base cannot be repeated");
             if (i + 1 >= argc || std::string_view(argv[i + 1]).empty() || std::string_view(argv[i + 1]).starts_with("--"))
@@ -164,7 +172,9 @@ Args ParseArgs(int argc, char* argv[]) {
                 throw std::runtime_error("--exclude-sce-module requires a file name");
             args.excludedSceModules.insert(argv[++i]);
         } else if (arg == "--executable-module") {
-            if (i + 1 >= argc || std::string_view(argv[i + 1]).empty() || std::string_view(argv[i + 1]).find_first_of("/\\:$\r\n") != std::string_view::npos)
+            const std::string_view name = i + 1 < argc ? argv[i + 1] : "";
+            if (name.empty() || name.starts_with("--") || name == "unused-filter" || name.starts_with("unused-filter=") ||
+                name.find_first_of("/\\:$\r\n") != std::string_view::npos)
                 throw std::runtime_error("--executable-module requires a module name");
             args.executableModules.insert(argv[++i]);
         } else if (arg == "--module-dir") {
@@ -181,6 +191,8 @@ Args ParseArgs(int argc, char* argv[]) {
         } else if (arg == "--to-rosetta") {
             args.toRosetta = true;
             args.toIntel = true;
+        } else if (arg == "--rosetta-report-host-features") {
+            args.toRosettaReportHostFeatures = true;
         } else if (arg == "--to-avx") {
             args.toAvx = true;
             args.toIntel = true;
@@ -274,6 +286,10 @@ Args ParseArgs(int argc, char* argv[]) {
         throw std::runtime_error("--windows conflicts with --macos");
     if (args.toRosetta && args.toWindows)
         throw std::runtime_error("--to-rosetta conflicts with --windows");
+    if (args.toRosettaReportHostFeatures && !args.toRosetta)
+        throw std::runtime_error("--rosetta-report-host-features requires --to-rosetta");
+    if (args.toRosettaReportHostFeatures && args.toAvx)
+        throw std::runtime_error("--rosetta-report-host-features conflicts with --to-avx");
     if (args.toAvx && !args.toMacos)
         throw std::runtime_error("--to-avx requires --macos");
     if (args.windowsDiagnostics && !args.toWindows)
@@ -292,6 +308,8 @@ Args ParseArgs(int argc, char* argv[]) {
         throw std::runtime_error("--linux-fixed-base cannot be used with --windows or --macos");
     if (args.linuxFixedBase && args.lazyBinding)
         throw std::runtime_error("--linux-fixed-base conflicts with --lazy-binding");
+    if (args.linuxPageZeroAlias && (args.toWindows || args.toMacos))
+        throw std::runtime_error("--linux-page-zero-alias cannot be used with --windows or --macos");
     if (args.omitUnavailableDependencies && (args.toWindows || args.toMacos))
         throw std::runtime_error("--omit-unavailable-dependencies cannot be used with --windows or --macos");
     if (args.macosFixedBase && !args.toMacos)
@@ -301,7 +319,7 @@ Args ParseArgs(int argc, char* argv[]) {
         throw std::runtime_error(Usage());
 
 
-    if (!sceModulePathSpecified && !args.skipSceModule && !args.inputPath.empty() && !args.verifyOutput) args.sceModulePath = Io::Utf8Path(std::filesystem::absolute(Io::NativePath(args.inputPath)).parent_path());
+    if (!sceModulePathSpecified && !args.skipSceModule && !args.inputPath.empty() && !args.verifyOutput) args.sceModulePath = Io::Utf8Path(Io::AbsolutePath(Io::NativePath(args.inputPath)).parent_path());
 
     return args;
 }
