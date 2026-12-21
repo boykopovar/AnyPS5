@@ -268,6 +268,17 @@ class SanitizerReportTests(unittest.TestCase):
         self.assertEqual(stdout, "")
         self.assertTrue(stderr.startswith("sanitizer_report: "))
 
+    def test_undecodable_known_file_names_the_file(self):
+        known = Path(self.directory.name) / "known.txt"
+        known.write_bytes(b"\xff\xfe fiber address stack switch\n")
+        junit = self.write(suite(case("fiber")))
+        code, stdout, stderr = self.run_main(junit, "--known", known, "--sanitizer", "address")
+        self.assertEqual(code, 2)
+        self.assertEqual(stdout, "")
+        self.assertIn(str(known), stderr)
+        self.assertTrue(stderr.startswith("sanitizer_report: "))
+        self.assertNotIn("Traceback", stderr)
+
     def write_known(self, *lines):
         return self.write("\n".join(lines) + "\n", "known.txt")
 

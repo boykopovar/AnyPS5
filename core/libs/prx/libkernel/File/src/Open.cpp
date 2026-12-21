@@ -137,7 +137,7 @@ static std::int64_t NativeRead(int fd, void* buf, std::size_t n) {
     std::size_t done = 0;
     do {
         const auto part = parts ? File::TransferPartBytes(n, done) : n;
-        const int result = ::_read(fd, static_cast<char*>(buf) + done, static_cast<unsigned int>(part));
+        const int result = File::TransferDescriptor(handle, [&] { return ::_read(fd, static_cast<char*>(buf) + done, static_cast<unsigned int>(part)); });
         if (result < 0) {
             if (done != 0) break;
             if (_doserrno == ERROR_NO_DATA) errno = EAGAIN;
@@ -177,7 +177,7 @@ static std::int64_t NativeWrite(int fd, const void* buf, std::size_t n) {
     std::size_t done = 0;
     do {
         const auto part = parts ? File::TransferPartBytes(n, done) : n;
-        const int result = ::_write(fd, static_cast<const char*>(buf) + done, static_cast<unsigned int>(part));
+        const int result = File::TransferDescriptor(handle, [&] { return ::_write(fd, static_cast<const char*>(buf) + done, static_cast<unsigned int>(part)); });
         if (result < 0) {
             if (done != 0) break;
             if (errno == ENOSPC && _doserrno == 0 && ::GetFileType(handle) == FILE_TYPE_PIPE) errno = EAGAIN;
