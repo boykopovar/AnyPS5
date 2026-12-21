@@ -325,14 +325,14 @@ The Linux HTTP URI locale regression needs an ISO-8859-1 locale. With tests enab
 
 ## FIOS overlay reads
 
-When changing overlay selection, run this optional check from the repository root with a full Linux build configured with `BUILD_TESTING=ON`:
+When changing overlay selection, run this check from the repository root with a full build configured with `BUILD_TESTING=ON`:
 
 ```sh
 cmake --build build --target guest_fios2_tests
-build/tests/guest_fios2_tests --overlay-reads
+ctest --test-dir build -R '^guest_fios2_overlay_reads$' --no-tests=error --output-on-failure
 ```
 
-The check registers two conditional overlays in both orders. Adding and removing a file in the higher-priority source should change the resolved path and the bytes read through FIOS. A direct kernel read should keep returning the original file. The check prints `guest_fios2 overlay reads ok` on success and removes its temporary directory. It runs outside the default CTest suite.
+The check registers two conditional overlays in both orders. Adding and removing a file in the higher-priority source should change the resolved path and the bytes read through FIOS. A direct kernel read should keep returning the original file. The check removes its temporary directory and is part of the default CTest suite.
 
 ## ThreadSanitizer
 
