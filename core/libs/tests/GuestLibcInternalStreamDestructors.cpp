@@ -55,12 +55,15 @@ bool Throws(Function function) {
 }
 
 template <typename Function>
-bool ThrowsGuestFault(Function function) {
+bool ThrowsGuestFault(Function function, const char* functionName) {
+    constexpr const char* suffix = " called with an input the console module faults on";
     try {
         function();
     } catch (const std::runtime_error& error) {
         const char* message = error.what();
-        return std::strncmp(message, "sceLibcInternal", std::strlen("sceLibcInternal")) == 0 && std::strstr(message, "faults on") != nullptr;
+        const std::size_t length = std::strlen(functionName);
+        return std::strncmp(message, functionName, length) == 0
+            && std::strncmp(message + length, suffix, std::strlen(suffix)) == 0;
     }
     return false;
 }
@@ -112,6 +115,10 @@ struct Exports {
     Destructor deleting;
     Destructor completeThunk;
     Destructor deletingThunk;
+    const char* completeName;
+    const char* deletingName;
+    const char* completeThunkName;
+    const char* deletingThunkName;
 };
 
 template <typename TStream>
@@ -203,17 +210,28 @@ void CheckStream(const Exports& exports) {
     unreadableVtable.stream.vtable = reinterpret_cast<const void*>(std::uintptr_t{0x28});
     unreadableVtable.stream.ios.base.vtable = reinterpret_cast<const void*>(std::uintptr_t{0x28});
     releases = 0;
-    for (const Destructor destructor : {exports.complete, exports.deleting}) {
-        Require(ThrowsGuestFault([&] { destructor(nullptr); }), "a null stream is rejected");
-        Require(ThrowsGuestFault([&] { destructor(unmapped); }), "an unmapped stream is rejected");
-        Require(ThrowsGuestFault([&] { destructor(&broken.stream); }), "a stream without a vtable is rejected");
-        Require(ThrowsGuestFault([&] { destructor(&unreadableVtable.stream); }), "a stream whose vtable cannot be read is rejected");
+    struct Rejection { Destructor destructor; const char* function; };
+    const Rejection destructors[] = {
+        {exports.complete, exports.completeName},
+        {exports.deleting, exports.deletingName},
+    };
+    for (const Rejection& item : destructors) {
+        const Destructor destructor = item.destructor;
+        Require(ThrowsGuestFault([&] { destructor(nullptr); }, item.function), "a null stream faults under the called export's own name");
+        Require(ThrowsGuestFault([&] { destructor(unmapped); }, item.function), "an unmapped stream faults under the called export's own name");
+        Require(ThrowsGuestFault([&] { destructor(&broken.stream); }, item.function), "a stream without a vtable faults under the called export's own name");
+        Require(ThrowsGuestFault([&] { destructor(&unreadableVtable.stream); }, item.function), "a stream whose vtable cannot be read faults under the called export's own name");
     }
-    for (const Destructor destructor : {exports.completeThunk, exports.deletingThunk}) {
-        Require(ThrowsGuestFault([&] { destructor(nullptr); }), "a null virtual base is rejected");
-        Require(ThrowsGuestFault([&] { destructor(unmapped); }), "an unmapped virtual base is rejected");
-        Require(ThrowsGuestFault([&] { destructor(&broken.stream.ios); }), "a virtual base without a vtable is rejected");
-        Require(ThrowsGuestFault([&] { destructor(&unreadableVtable.stream.ios); }), "a virtual base whose vtable cannot be read is rejected");
+    const Rejection thunks[] = {
+        {exports.completeThunk, exports.completeThunkName},
+        {exports.deletingThunk, exports.deletingThunkName},
+    };
+    for (const Rejection& item : thunks) {
+        const Destructor destructor = item.destructor;
+        Require(ThrowsGuestFault([&] { destructor(nullptr); }, item.function), "a null virtual base faults under the thunk's own name");
+        Require(ThrowsGuestFault([&] { destructor(unmapped); }, item.function), "an unmapped virtual base faults under the thunk's own name");
+        Require(ThrowsGuestFault([&] { destructor(&broken.stream.ios); }, item.function), "a virtual base without a vtable faults under the thunk's own name");
+        Require(ThrowsGuestFault([&] { destructor(&unreadableVtable.stream.ios); }, item.function), "a virtual base whose vtable cannot be read faults under the thunk's own name");
     }
     Require(releases == 0, "a rejected stream is not freed");
     Require(broken.stream.ios.base.locale == &_ZSt21_sceLibcClassicLocale_nid_postfix && unreadableVtable.stream.ios.base.locale == &_ZSt21_sceLibcClassicLocale_nid_postfix,
@@ -232,16 +250,24 @@ int main() {
 
     CheckStream<GuestIstream<char>>({"basic_istream<char>", &sceLibcInternalIstreamCompleteDestructor_nid_no_patch,
         &sceLibcInternalIstreamDeletingDestructor_nid_no_patch, &sceLibcInternalIstreamCompleteDestructorThunk_nid_no_patch,
-        &sceLibcInternalIstreamDeletingDestructorThunk_nid_no_patch});
+        &sceLibcInternalIstreamDeletingDestructorThunk_nid_no_patch,
+        "sceLibcInternalIstreamCompleteDestructor_nid_no_patch", "sceLibcInternalIstreamDeletingDestructor_nid_no_patch",
+        "sceLibcInternalIstreamCompleteDestructorThunk_nid_no_patch", "sceLibcInternalIstreamDeletingDestructorThunk_nid_no_patch"});
     CheckStream<GuestOstream<char>>({"basic_ostream<char>", &sceLibcInternalOstreamCompleteDestructor_nid_no_patch,
         &sceLibcInternalOstreamDeletingDestructor_nid_no_patch, &sceLibcInternalOstreamCompleteDestructorThunk_nid_no_patch,
-        &sceLibcInternalOstreamDeletingDestructorThunk_nid_no_patch});
+        &sceLibcInternalOstreamDeletingDestructorThunk_nid_no_patch,
+        "sceLibcInternalOstreamCompleteDestructor_nid_no_patch", "sceLibcInternalOstreamDeletingDestructor_nid_no_patch",
+        "sceLibcInternalOstreamCompleteDestructorThunk_nid_no_patch", "sceLibcInternalOstreamDeletingDestructorThunk_nid_no_patch"});
     CheckStream<GuestIstream<std::uint16_t>>({"basic_istream<wchar_t>", &sceLibcInternalWideIstreamCompleteDestructor_nid_no_patch,
         &sceLibcInternalWideIstreamDeletingDestructor_nid_no_patch, &sceLibcInternalWideIstreamCompleteDestructorThunk_nid_no_patch,
-        &sceLibcInternalWideIstreamDeletingDestructorThunk_nid_no_patch});
+        &sceLibcInternalWideIstreamDeletingDestructorThunk_nid_no_patch,
+        "sceLibcInternalWideIstreamCompleteDestructor_nid_no_patch", "sceLibcInternalWideIstreamDeletingDestructor_nid_no_patch",
+        "sceLibcInternalWideIstreamCompleteDestructorThunk_nid_no_patch", "sceLibcInternalWideIstreamDeletingDestructorThunk_nid_no_patch"});
     CheckStream<GuestOstream<std::uint16_t>>({"basic_ostream<wchar_t>", &sceLibcInternalWideOstreamCompleteDestructor_nid_no_patch,
         &sceLibcInternalWideOstreamDeletingDestructor_nid_no_patch, &sceLibcInternalWideOstreamCompleteDestructorThunk_nid_no_patch,
-        &sceLibcInternalWideOstreamDeletingDestructorThunk_nid_no_patch});
+        &sceLibcInternalWideOstreamDeletingDestructorThunk_nid_no_patch,
+        "sceLibcInternalWideOstreamCompleteDestructor_nid_no_patch", "sceLibcInternalWideOstreamDeletingDestructor_nid_no_patch",
+        "sceLibcInternalWideOstreamCompleteDestructorThunk_nid_no_patch", "sceLibcInternalWideOstreamDeletingDestructorThunk_nid_no_patch"});
 
     std::puts("libc internal stream destructor checks passed");
     return 0;
