@@ -274,6 +274,15 @@ class InvalidSummaries(CaptureFixture):
                 self.write_summary({**self.summary, field: value})
                 self.assertEqual(self.capture_fixture()["state"], "invalid")
 
+    def test_invalid_utf8_and_json_errors_name_the_summary(self):
+        self.write_trace()
+        for raw in (b"\xff\n", b"{not json\n"):
+            with self.subTest(raw=raw):
+                self.write_summary(raw=raw)
+                result = self.capture_fixture()
+                self.assertEqual(result["state"], "invalid")
+                self.assertIn("aps5-summary.jsonl: ", result["reason"])
+
     def test_duplicate_summary_and_trace(self):
         raw = self.write_summary()
         self.write_trace()
@@ -299,6 +308,15 @@ class InvalidTraces(CaptureFixture):
                 trace["traceEvents"][0][field] = value
                 self.write_trace(trace)
                 self.assertEqual(self.capture_fixture()["state"], "invalid")
+
+    def test_invalid_utf8_and_json_errors_name_the_trace(self):
+        self.write_summary()
+        for raw in (gzip.compress(b"\xff"), gzip.compress(b"{not json")):
+            with self.subTest(raw=raw):
+                self.write_trace(raw=raw)
+                result = self.capture_fixture()
+                self.assertEqual(result["state"], "invalid")
+                self.assertIn(self.summary["trace"] + ": ", result["reason"])
 
     def test_pair_present_identity(self):
         self.write_summary()

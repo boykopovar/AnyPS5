@@ -81,7 +81,10 @@ def clean_environment(base_env, extra_env, trace_dir, window_kind, window):
 
 
 def strict_json(raw, label):
-    value = json.loads(raw.decode("utf-8-sig"), object_pairs_hook=performance_compare.unique_json_object)
+    try:
+        value = json.loads(raw.decode("utf-8-sig"), object_pairs_hook=performance_compare.unique_json_object)
+    except (UnicodeDecodeError, ValueError, RecursionError) as error:
+        raise ValueError(f"{label}: {error}") from error
     pending = [value]
     while pending:
         node = pending.pop()
@@ -171,7 +174,7 @@ def validate_trace(raw, summary, process):
         raise CapturePending("native gzip trace is incomplete")
     if decoder.unused_data:
         raise ValueError("native trace has trailing gzip members or data")
-    document = strict_json(decoded, "native trace")
+    document = strict_json(decoded, summary["trace"])
     if not isinstance(document, dict) or not isinstance(document.get("traceEvents"), list):
         raise ValueError("native trace must contain a traceEvents array")
     events = document["traceEvents"]
@@ -273,7 +276,7 @@ def inspect_capture(run_dir, window_kind, window, title_id, content_version=None
             raise ValueError("capture requires exactly one native summary line")
         if not raw.endswith(b"\n"):
             raise CapturePending("native summary line is incomplete")
-        summary = validate_summary(strict_json(raw, "native summary"), window_kind, window, title_id, content_version)
+        summary = validate_summary(strict_json(raw, "aps5-summary.jsonl"), window_kind, window, title_id, content_version)
         name = summary["trace"]
         if any(character in name for character in "/\\:\r\n\x00") or len(name) > 2048:
             raise ValueError("native trace must be a basename inside the capture directory")
