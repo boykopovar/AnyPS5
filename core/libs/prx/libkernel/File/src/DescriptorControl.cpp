@@ -403,12 +403,13 @@ Entry& Materialize(int fd) {
     return g_entries.emplace(fd, InitialEntry(fd)).first->second;
 }
 
-int ChangeStatus(int fd, Kind kind, int mask, int value, const char* function) {
+int ChangeStatus(int fd, Kind kind, int mask, int value, const char* function, bool ioctlRequest) {
     std::lock_guard lock(g_mutex);
     auto& status = *Materialize(fd).status;
     const int next = (status & ~mask) | (value & mask);
     const int changed = status ^ next;
-    if ((changed & Asynchronous) && (kind == Kind::Pipe || kind == Kind::Socket || kind == Kind::Device)) Unsupported(function, "O_ASYNC", kind, fd);
+    if ((changed & Asynchronous) && (kind == Kind::Socket || kind == Kind::Device || (kind == Kind::Pipe && !ioctlRequest)))
+        Unsupported(function, "O_ASYNC", kind, fd);
     ApplyHostStatus(fd, kind, changed, next, function);
     status = next;
     return 0;
@@ -587,7 +588,7 @@ int Fcntl(int fd, int command, std::intptr_t argument) {
             const auto kind = Classify(fd, "fcntl");
             if (!kind) return Fail(GuestEbadf);
             if (IsKqueueDescriptor_nid_no_patch(fd) || IsKsemDescriptor(fd)) return RecordStatusThenFail(fd, static_cast<int>(argument), GuestEnotty);
-            return ChangeStatus(fd, *kind, SettableStatusFlags, static_cast<int>(argument), "fcntl");
+            return ChangeStatus(fd, *kind, SettableStatusFlags, static_cast<int>(argument), "fcntl", false);
         }
         case GetOwner:
         case SetOwner: {
@@ -655,7 +656,7 @@ int Ioctl(int fd, std::uint64_t request, void* argument) {
         int enable = 0;
         std::memcpy(&enable, input.data(), sizeof(enable));
         const int flag = command == NonblockingRequest ? Nonblocking : Asynchronous;
-        return ChangeStatus(fd, *kind, flag, enable != 0 ? flag : 0, "ioctl");
+        return ChangeStatus(fd, *kind, flag, enable != 0 ? flag : 0, "ioctl", command == AsynchronousRequest);
     }
     if (command == ReadableRequest) {
         if (*kind == Kind::RandomDevice) return Fail(GuestEnotty);

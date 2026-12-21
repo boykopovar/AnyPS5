@@ -695,9 +695,16 @@ static void AsyncRequestSetsTheStatusFlag() {
     }
     int pipe[2];
     Require(pipe_nid_postfix(pipe) == 0);
-    int off = 0;
-    Require(ioctl_nid_postfix(pipe[0], AsyncRequest, &off) == 0);
-    Require(ThrowsWith([&pipe] { int on = 1; ioctl_nid_postfix(pipe[0], AsyncRequest, &on); }, "ioctl: O_ASYNC on a pipe is not implemented"));
+    for (const int end : pipe) {
+        int on = 1;
+        int off = 0;
+        Require((fcntl_nid_postfix(end, GetFlags) & AsyncFlag) == 0);
+        Require(ioctl_nid_postfix(end, AsyncRequest, &on) == 0);
+        Require((fcntl_nid_postfix(end, GetFlags) & AsyncFlag) != 0);
+        Require(ioctl_nid_postfix(end, AsyncRequest, &off) == 0);
+        Require((fcntl_nid_postfix(end, GetFlags) & AsyncFlag) == 0);
+        Require(ioctl_nid_postfix(end, AsyncRequest, &off) == 0);
+    }
     for (const int descriptor : pipe) Require(close_nid_postfix(descriptor) == 0);
     std::remove("kernel_fcntl_async.bin");
     std::filesystem::remove("kernel_fcntl_async_dir");

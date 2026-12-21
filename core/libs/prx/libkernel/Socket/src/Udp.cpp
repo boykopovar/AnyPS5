@@ -101,7 +101,8 @@ constexpr int GuestDontWait = 0x80;
 constexpr int GuestNoSignal = 0x20000;
 constexpr int GuestSendFlags = GuestNoSignal | GuestDontWait;
 constexpr int GuestReceiveFlags = GuestPeek | GuestWaitAll | GuestDontWait;
-constexpr int GuestKeptStatusFlags = 0x8 | 0x40 | 0x80 | 0x200 | 0x10000;
+constexpr int GuestAsynchronousFlag = 0x40;
+constexpr int GuestKeptStatusFlags = 0x8 | GuestAsynchronousFlag | 0x80 | 0x200 | 0x10000;
 constexpr int GuestPosixSharedMemoryFlag = 0x100;
 int NativeSendFlags(int flags) {
 #ifdef _WIN32
@@ -2868,13 +2869,20 @@ int APS5_VABI ioctl_nid_postfix(int descriptor, std::uint64_t request, void* arg
         if (mark < 0) return -1;
         return GuestCopyOut_nid_no_patch(argument, &mark, sizeof(mark)) ? 0 : Fail(14);
     }
-    if (request != 0x8004667e && request != 0x4004667f) {
+    if (request != 0x8004667e && request != 0x8004667d && request != 0x4004667f) {
         const char group = static_cast<char>((request >> 8) & 0xff);
         if (group == 'i' || group == 'r' || group == 'f') return Fail(25);
         if (AnsweredBeforeInterfaceCheck(socket->family, command)) return Fail(socket->family == 2 || socket->family == 28 ? 49 : 25);
         return Fail(socket->family == 2 ? 49 : 45);
     }
     std::lock_guard lock(socket->modeMutex);
+    if (request == 0x8004667d) {
+        int enable = 0;
+        std::memcpy(&enable, input.data(), sizeof(enable));
+        if (enable != 0) socket->statusFlags |= GuestAsynchronousFlag;
+        else socket->statusFlags &= ~GuestAsynchronousFlag;
+        return 0;
+    }
     if (request == 0x4004667f && socket->receiveShut) {
         const int zero = 0;
         return GuestCopyOut_nid_no_patch(argument, &zero, sizeof(zero)) ? 0 : Fail(14);

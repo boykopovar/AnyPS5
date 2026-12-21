@@ -1,0 +1,10 @@
+add_test_executable(guest_kernel_ioctl_fioasync_tests ${LIBS_INCLUDE_DIR}/tests/GuestKernelIoctlFioasync.cpp)
+target_include_directories(guest_kernel_ioctl_fioasync_tests PRIVATE ${LIBS_INCLUDE_DIR})
+target_link_libraries(guest_kernel_ioctl_fioasync_tests PRIVATE libkernel libc)
+configure_windows_unwind(guest_kernel_ioctl_fioasync_tests)
+add_test(NAME guest_kernel_ioctl_fioasync COMMAND guest_kernel_ioctl_fioasync_tests)
+set_tests_properties(guest_kernel_ioctl_fioasync PROPERTIES TIMEOUT 15)
+if(WIN32)
+    set_tests_properties(guest_kernel_ioctl_fioasync PROPERTIES ENVIRONMENT_MODIFICATION
+        "PATH=path_list_prepend:$<TARGET_FILE_DIR:libkernel>")
+endif()
