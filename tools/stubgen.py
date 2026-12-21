@@ -308,12 +308,13 @@ def write_outputs(outputs):
                     backup.unlink(missing_ok=True)
 
 
-def write_stdout(text):
-    if sys.stdout is None:
+def write_stream(stream_name, text):
+    stream = getattr(sys, stream_name)
+    if stream is None:
         return
     try:
-        sys.stdout.write(text)
-        sys.stdout.flush()
+        stream.write(text)
+        stream.flush()
     except OSError as error:
         if not (isinstance(error, BrokenPipeError) or (sys.platform == "win32" and error.errno == errno.EINVAL)):
             raise
@@ -324,14 +325,14 @@ def write_stdout(text):
             devnull = None
         if devnull is not None:
             try:
-                os.dup2(devnull, sys.stdout.fileno())
+                os.dup2(devnull, stream.fileno())
                 redirected = True
             except (AttributeError, OSError, ValueError):
                 pass
             finally:
                 os.close(devnull)
         if not redirected:
-            sys.stdout = io.StringIO()
+            setattr(sys, stream_name, io.StringIO())
 
 
 def main(argv=None):
@@ -369,15 +370,15 @@ def main(argv=None):
         ap.error(str(error))
     if args.td_only:
         if not args.td_out:
-            write_stdout(td)
+            write_stream("stdout", td)
         return 0
     if not args.out:
-        write_stdout(code)
+        write_stream("stdout", code)
     if not args.td_out:
         if args.out:
-            write_stdout(td)
+            write_stream("stdout", td)
         else:
-            sys.stderr.write(td)
+            write_stream("stderr", td)
     return 0
 
 
