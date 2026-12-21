@@ -192,6 +192,49 @@ void CheckGuestPointerSafety() {
     delete reinterpret_cast<PatternState*>(pattern);
 }
 
+void CheckObjectSetNamePointers() {
+    auto* unmapped = reinterpret_cast<const char*>(std::uintptr_t{0x10});
+    EXPECT_REJECTED(FcObjectSetBuild(unmapped, nullptr));
+    EXPECT_REJECTED(FcObjectSetBuild("family", unmapped, nullptr));
+
+    std::size_t pageSize = 0;
+    void* guardedPages = nullptr;
+#ifdef _WIN32
+    SYSTEM_INFO info{};
+    GetSystemInfo(&info);
+    pageSize = info.dwPageSize;
+    guardedPages = VirtualAlloc(nullptr, pageSize * 2, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    assert(guardedPages);
+    DWORD previous = 0;
+    assert(VirtualProtect(static_cast<char*>(guardedPages) + pageSize, pageSize, PAGE_NOACCESS, &previous) != 0);
+#else
+    const long size = sysconf(_SC_PAGESIZE);
+    assert(size > 0);
+    pageSize = static_cast<std::size_t>(size);
+    guardedPages = mmap(nullptr, pageSize * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    assert(guardedPages != MAP_FAILED);
+    assert(mprotect(static_cast<char*>(guardedPages) + pageSize, pageSize, PROT_NONE) == 0);
+#endif
+    auto* noAccessPage = static_cast<char*>(guardedPages) + pageSize;
+    char* validBoundary = noAccessPage - 7;
+    std::memcpy(validBoundary, "family", 7);
+    FcObjectSet* boundary = FcObjectSetBuild(validBoundary, nullptr);
+    assert(boundary && boundary->nobject == 1);
+    assert(std::strcmp(boundary->objects[0], "family") == 0);
+    FcObjectSetDestroy(boundary);
+
+    char* unterminated = noAccessPage - 4;
+    std::memcpy(unterminated, "fami", 4);
+    EXPECT_REJECTED(FcObjectSetBuild(unterminated, nullptr));
+    EXPECT_REJECTED(FcObjectSetBuild("family", unterminated, nullptr));
+    EXPECT_REJECTED(FcObjectSetBuild(noAccessPage, nullptr));
+#ifdef _WIN32
+    VirtualFree(guardedPages, 0, MEM_RELEASE);
+#else
+    munmap(guardedPages, pageSize * 2);
+#endif
+}
+
 void CheckGrowthCommitFailure() {
     const int duplicatesBefore = destroyed;
     const int duplicatesSumBefore = destroyedSum;
@@ -272,5 +315,6 @@ int main() {
     CheckFonts();
     CheckObjects();
     CheckGuestPointerSafety();
+    CheckObjectSetNamePointers();
     CheckGrowthCommitFailure();
 }

@@ -6781,6 +6781,14 @@ std::span<const double, 5> VulkanDevice::PreparePhaseMs(const PreparedDispatch& 
     return std::span<const double, 5>(prepared.phaseMs);
 }
 
+bool VulkanDevice::PreparedUnlockedAddress(const PreparedDispatch& prepared) {
+    return prepared.resources != nullptr && prepared.resources->UnlockedAddressPrepare();
+}
+
+bool VulkanDevice::PreparedStaleUnlockedAddress(const PreparedDispatch& prepared) {
+    return prepared.resources != nullptr && prepared.resources->StaleUnlockedAddress();
+}
+
 std::shared_ptr<RecipeHit> VulkanDevice::PrepareRecipe(const std::shared_ptr<const Recipe>& recipe, bool indirect) {
     static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
     auto& counters = Recipes().kinds[indirect ? 1 : 0];
@@ -7675,6 +7683,7 @@ VulkanDevice::IndirectOutcome VulkanDevice::dispatch(const ShaderRecompiler::Rec
             if (arguments != 0) d.indirectHold.phaseCounts[PhaseResourcesInsert] += evicted.size();
         }
     };
+    if (prepared != nullptr && prepared->resources != nullptr && prepared->resources->StaleUnlockedAddress()) prepared->resources.reset();
     if (prepared != nullptr && prepared->resources != nullptr) {
         // Stage A ran without the mutex (PrepareDispatch); stage B completes the build here.
         resources = std::move(prepared->resources);
