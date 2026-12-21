@@ -48,6 +48,13 @@ class FrameTimingReportTest(unittest.TestCase):
         self.assertEqual(frames, 0)
         self.assertEqual(rows, [])
 
+    def test_zero_call_stage_reports_zero_us_per_call(self):
+        frames, rows = frame_timing_report.summarize([frame(1000.0, [('Idle.Stage.total', '(0,0.000,0.000)')])], 0.0, None)
+        self.assertEqual(frames, 1)
+        by_name = {row['stage']: row for row in rows}
+        self.assertEqual(by_name['Idle.Stage.total']['calls_per_frame'], 0.0)
+        self.assertEqual(by_name['Idle.Stage.total']['us_per_call'], 0.0)
+
     def test_closed_output_preserves_frame_status(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / 'frame-timing.log'
