@@ -200,6 +200,19 @@ HostImportSettleCounts HostImportSettles();
 // Tests: how many imports settleImport has used on the settle queue.
 std::uint64_t HostImportsSettled();
 bool ImportMappedRanges(const Context& context, const GuestAllocations::Mapped& ranges, std::uint64_t generation, bool adoptDevice, bool queued = false);
+struct PreparedJoinCounts {
+    std::uint64_t requested = 0;
+    std::uint64_t prepared = 0;
+    std::uint64_t published = 0;
+    std::uint64_t dropped = 0;
+    std::uint64_t declined = 0;
+    std::uint64_t inPlace = 0;
+};
+PreparedJoinCounts PreparedJoinCounters();
+void SetJoinPreparer(bool (*preparer)(std::uint64_t key, std::uint64_t begin, std::uint64_t end, bool straddling));
+std::uint64_t PrepareJoinedImport(const Context& context, std::uint64_t key, std::uint64_t begin, std::uint64_t end, bool straddling);
+bool PublishPreparedJoin(const Context& context, std::uint64_t base);
+void ForgetJoinRequests();
 // Whether an existing import covers [address, address + bytes), without reconciling the imports
 // with the registry or making one (HostImportFor may take a registry lease): a hint for choices
 // made outside the device lock (a sampled texture's path, a dispatch's pre-sync); the path taken

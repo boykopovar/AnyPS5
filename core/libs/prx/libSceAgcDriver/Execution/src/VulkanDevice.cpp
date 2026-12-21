@@ -3813,6 +3813,15 @@ bool VulkanDevice::ImportGuestMemory(const GuestAllocations::Mapped& ranges, std
     return Graphics::ImportMappedRanges(graphicsContext(), ranges, generation, adoptDevice, queued);
 }
 
+std::uint64_t VulkanDevice::PrepareJoinedImport(std::uint64_t key, std::uint64_t begin, std::uint64_t end, bool straddling) {
+    return Graphics::PrepareJoinedImport(graphicsContext(), key, begin, end, straddling);
+}
+
+bool VulkanDevice::PublishJoinedImport(std::uint64_t base) {
+    GuestMemory::AssertGpuLockHeld("VulkanDevice::PublishJoinedImport");
+    return Graphics::PublishPreparedJoin(graphicsContext(), base);
+}
+
 void VulkanDevice::PrepareForReplacement() {
     GuestMemory::AssertGpuLockHeld("VulkanDevice::PrepareForReplacement");
     require(state->recorder != nullptr && Graphics::Recorder::Active() == state->recorder.get(), "device replacement requires its active recorder");

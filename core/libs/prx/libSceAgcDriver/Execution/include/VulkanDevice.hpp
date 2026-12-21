@@ -169,6 +169,8 @@ public:
     void DropGraphicsPipelines();
     void startJournalReplay();
     bool ImportGuestMemory(const GuestAllocations::Mapped& ranges, std::uint64_t generation, bool adoptDevice, bool queued = false);
+    std::uint64_t PrepareJoinedImport(std::uint64_t key, std::uint64_t begin, std::uint64_t end, bool straddling);
+    bool PublishJoinedImport(std::uint64_t base);
     // Sends recorded work to the GPU without waiting for it. With `reapFirst` it first retires batches
     // that already finished, so the in-flight list stays short (APS5_NO_OPPORTUNISTIC_REAP=1 skips
     // that). A reap runs completion actions, and a write-back can wait for a later batch under the
