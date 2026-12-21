@@ -23,11 +23,12 @@ int APS5_VABI sceVrServiceDialogInitialize(void) {
 }
 
 int APS5_VABI sceVrServiceDialogOpen(const void* param) {
-    const int status = g_status.load();
-    if (status == COMMON_DIALOG_STATUS_NONE) return COMMON_DIALOG_ERROR_NOT_INITIALIZED;
-    if (status == COMMON_DIALOG_STATUS_RUNNING) return COMMON_DIALOG_ERROR_INVALID_STATE;
-    if (param == nullptr) return COMMON_DIALOG_ERROR_ARG_NULL;
-    g_status = COMMON_DIALOG_STATUS_FINISHED;
+    int status = g_status.load();
+    do {
+        if (status == COMMON_DIALOG_STATUS_NONE) return COMMON_DIALOG_ERROR_NOT_INITIALIZED;
+        if (status == COMMON_DIALOG_STATUS_RUNNING) return COMMON_DIALOG_ERROR_INVALID_STATE;
+        if (param == nullptr) return COMMON_DIALOG_ERROR_ARG_NULL;
+    } while (!g_status.compare_exchange_weak(status, COMMON_DIALOG_STATUS_FINISHED));
     return 0;
 }
 
@@ -53,8 +54,10 @@ int APS5_VABI sceVrServiceDialogGetResult(void* result) {
 }
 
 int APS5_VABI sceVrServiceDialogClose(void) {
-    if (g_status.load() == COMMON_DIALOG_STATUS_NONE) return COMMON_DIALOG_ERROR_NOT_INITIALIZED;
-    g_status = COMMON_DIALOG_STATUS_FINISHED;
+    int status = g_status.load();
+    do {
+        if (status == COMMON_DIALOG_STATUS_NONE) return COMMON_DIALOG_ERROR_NOT_INITIALIZED;
+    } while (!g_status.compare_exchange_weak(status, COMMON_DIALOG_STATUS_FINISHED));
     return 0;
 }
 
