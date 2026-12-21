@@ -103,7 +103,7 @@ and check the graph's configuration and age. An exact input match does not estab
 
 Use [`tools/ctest_bundle.py`](../../tools/ctest_bundle.py) to collect a CTest invocation's original JUnit and text reports. Run `prepare` from the checkout before testing and give each invocation a fresh directory outside the build cache. Direct CTest's `--output-junit` and `--output-log` to `ctest.xml` and `ctest.log` in that directory. Call `finish --directory <dir> --outcome <success|failure|skipped|cancelled>` with the actual step outcome. Keep CTest's exit status independently.
 
-`finish` creates `published/manifest.json` with version 1 provenance, including the actual checked-out Git commit and tree, tracked-change state, and any allowlisted CI context. Included reports retain their original bytes and SHA-256 hashes. Missing, linked, and oversized reports have explicit manifest states. The recorded outcome belongs to the invoking step. Test execution and verdict attribution require the original reports.
+`finish` creates `published/manifest.json` with version 1 provenance, including the actual checked-out Git commit and tree, tracked-change state, and any allowlisted CI context. Included reports retain their original bytes and SHA-256 hashes. Missing, linked, and oversized reports have explicit manifest states. The recorded outcome belongs to the invoking step. Test execution and verdict attribution require the original reports. To compare two local collections, pass their `published/` directories to the [CTest bundle comparator](#ctest-bundle-comparison).
 
 ## Requirements
 
@@ -256,6 +256,17 @@ The producer writes JSON even when it exits 1 for unexpected failures. The compa
 
 The comparison exits 1 if a test is newly unexpected, including when a failing test loses its known-failure exemption. It exits 0 when there are no newly unexpected tests and 2 for invalid or unreadable input. Use `sanitizer_report.py` to check for any unexpected failure in a single run.
 
+To keep a CI summary alongside the comparison input, request both formats in one run:
+
+```sh
+python tools/sanitizer_report.py current.xml --title "Current ASan" --json --summary summary.md > current.json
+```
+
+This example checks all failures without a known-failure list. The shell replaces `current.json` and the
+tool appends a Markdown section to `summary.md`. Use a fresh summary path for a standalone report.
+If the command exits 1, keep both files for diagnosis. In CI, make sure the artifact upload also runs
+after a failed step.
+
 Build configuration parameters:
 
 | Flag                                   | Value                                                              |
@@ -296,6 +307,17 @@ The AGC driver's hot paths (the queue worker, the draw finisher and the draw com
 3. Configure the same directory with `-DAPS5_AGC_PROFILE=use` and build `libs` again. Functions changed after the recording lose their profile (`-Wno-coverage-mismatch`), so record again after large changes.
 
 `-DCMAKE_CXX_FLAGS="-march=x86-64-v3"` adds a further small gain on CPUs that have AVX2; such a build does not run on older CPUs. libc keeps `-ffp-contract=off` either way.
+
+## Save transaction restart check
+
+When changing save preparation, commit or unmount, run this optional check from the repository root with a full Linux build configured with `BUILD_TESTING=ON`:
+
+```sh
+cmake --build build --target guest_savedata_backup_recovery_tests
+build/tests/guest_savedata_backup_recovery_tests transactions
+```
+
+Each case writes two temporary saves and reopens them in a fresh process. The output shows which version survived in each slot. For example, `commit-a: first-0 old-1` means that committing A left B unchanged and invalidating both mounts discarded later writes. The check also covers a shared resource, committing B, and skipping commit with both ordinary and invalidating unmounts. It checks the current mode-zero transaction rules and runs outside the default CTest suite.
 
 ## HTTP locale tests
 
@@ -338,6 +360,21 @@ with this syntax checker.
 
 `tools/compile_database_inventory.py` reads a saved compilation database and prints JSON that groups its records by source directory and file, with the number of variants of each file. Each database entry counts as one variant, including identical commands.
 The JSON keeps each entry's `arguments` or `command` and its `output` field when present. It does not invoke a compiler or a build tool.
+
+To add compile timings, pass the saved Ninja log and the original directory where Ninja ran. For example,
+if Ninja ran in `/original/build` and the two files have since been copied to the current directory, run:
+
+```sh
+python tools/compile_database_inventory.py compile_commands.json --ninja-log .ninja_log --ninja-build-dir /original/build
+```
+
+Relative log outputs resolve from that directory. Relative compilation outputs resolve from each entry's
+`directory`. A matching record gets `ninja_duration_ms` from the last log entry for that output. Check
+`entries_without_output` under `ninja_timings` first. An entry without an explicit `output` gets no timing,
+even if its command contains `-o`. Such entries are excluded from `compile_outputs`, so matching all known
+outputs can still leave gaps. Compare `matched_compile_outputs` with `compile_outputs` for the remaining entries.
+`summed_compile_duration_ms` counts each matched output once. Parallel commands can overlap, so the sum
+can exceed the elapsed build time.
 
 ## Pinned frame replay comparisons
 
@@ -724,11 +761,11 @@ Changed-test selection uses the configured CMake target sources. Windows CI repl
 
 ## CTest bundle comparison
 
-[`tools/ctest_bundle_compare.py`](../../tools/ctest_bundle_compare.py) reads two extracted `anyps5-ctest-bundle/1` artifact directories from the [CTest bundle publisher](https://github.com/boykopovar/AnyPS5/pull/22004). Point each directory at its collected `manifest.json` and allowlisted `ctest.xml` and `ctest.log`, rather than the publisher's prepared directory. The reader makes no network requests and runs no tests or commands from the reports.
+[`tools/ctest_bundle_compare.py`](../../tools/ctest_bundle_compare.py) reads two extracted `anyps5-ctest-bundle/1` artifact directories from the [CTest bundle publisher](https://github.com/boykopovar/AnyPS5/pull/22004). Each argument is the directory containing `manifest.json` directly, together with any retained reports. For local runs use the `published/` directory created by `finish`, not the directory passed to `prepare`. For downloaded CI artifacts use the corresponding directory after extraction. The reader makes no network requests and runs no tests or commands from the reports.
 
 ```sh
-python tools/ctest_bundle_compare.py --baseline baseline-bundle --candidate candidate-bundle
-python tools/ctest_bundle_compare.py --baseline baseline-bundle --candidate candidate-bundle --json
+python3 tools/ctest_bundle_compare.py --baseline baseline-run/published --candidate candidate-run/published
+python3 tools/ctest_bundle_compare.py --baseline baseline-run/published --candidate candidate-run/published --json
 ```
 
 `--expect-baseline-head` and `--expect-candidate-head` can be supplied together with full Git commit IDs. These refer to the manifest's actual checked-out source heads, which can differ from its PR, event and workflow SHAs. The requested identities must be recorded consistently with a clean, unchanged source. Without expected heads the report shows the bundle's recorded identities and their verification gaps.

@@ -587,7 +587,7 @@ public:
     DccKeyProof& KeyProof() const { return keyProof; }
     DccRangeProof& TargetKeyProof() const { return targetKeyProof; }
     DccKeys ProvedKeys() const;
-    bool ServesKeysAt(std::uint64_t dccAddress) const;
+    bool ServesKeysAt(std::uint64_t dccAddress, bool alphaOnMsb) const;
     // Brings the image up to date with guest memory before another use; returns whether its content
     // was still current (nothing uploaded).
     // Keeps the image current with guest memory (see GuestMemory::CollectWrites).
@@ -808,6 +808,9 @@ private:
     std::pair<std::uint32_t, std::uint32_t> refreshUnits(std::uint32_t first, std::uint32_t count) const;
     bool keysReplacedByClear() const;
     void takeRefreshProof(bool aliased);
+    std::uint64_t oldestGeneration(std::uint32_t firstLayer, std::uint32_t lastLayer) const;
+    bool layersProved(std::uint32_t firstLayer, std::uint32_t lastLayer);
+    void takeLayersProof(std::uint32_t firstLayer, std::uint32_t lastLayer);
     bool otherPendingOverlaps() const;
     bool otherPendingInside(std::uint64_t address, std::size_t bytes) const;
     // Marks `count` tracked layers from `first` pending and registers the image (MarkDirty's
@@ -939,6 +942,13 @@ private:
         DccKeys keys = DccKeys::Uncompressed;
     };
     RefreshProof refreshProof;
+    struct LayersProof {
+        std::uint64_t generation = 0;
+        std::uint64_t pendingSerial = 0;
+        std::uint32_t firstLayer = 0;
+        std::uint32_t lastLayer = 0;
+    };
+    LayersProof layersProof;
     struct ForeignKeyProof {
         std::uint64_t dccAddress = 0;
         DccKeyProof proof;

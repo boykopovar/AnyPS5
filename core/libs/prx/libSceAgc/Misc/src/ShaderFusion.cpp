@@ -339,6 +339,18 @@ FusedProgram BuildFusedProgram(const char* fn, const Shader* front, const Shader
     return program;
 }
 
+void StoreFusedShader(const char* fn, Shader* fused_result, void* scratch_mem, const Shader& fused, const ShaderRegister* registers, std::size_t registerCount) {
+    const std::size_t registerBytes = registerCount * sizeof(ShaderRegister);
+    const GuestArena::HostWrite registerGuard(scratch_mem, registerBytes);
+    const GuestArena::HostWrite outputGuard(fused_result, sizeof(Shader));
+    if (!registerGuard.Open() || !outputGuard.Open() || !GuestWritable_nid_no_patch(scratch_mem, registerBytes) ||
+        !GuestWritable_nid_no_patch(fused_result, sizeof(Shader))) {
+        throw std::invalid_argument(std::string(fn) + ": invalid argument");
+    }
+    std::memcpy(scratch_mem, registers, registerBytes);
+    std::memcpy(fused_result, &fused, sizeof(Shader));
+}
+
 int FuseGeometryHalves(Shader* fused_result, const Shader* front, const Shader* back, void* scratch_mem) {
     constexpr auto fn = "sceAgcFuseShaderHalves_0200";
     if (scratch_mem == nullptr) Fail(fn, "geometry halves need fused shader memory");
@@ -348,9 +360,9 @@ int FuseGeometryHalves(Shader* fused_result, const Shader* front, const Shader* 
     auto found = FusedPrograms.find(key);
     if (found == FusedPrograms.end()) found = FusedPrograms.emplace(std::move(key), BuildFusedProgram(fn, front, back, layout)).first;
     Shader fused = *found->second.header;
-    std::memcpy(scratch_mem, fused.sh_registers, std::size_t{fused.num_sh_registers} * sizeof(ShaderRegister));
+    const ShaderRegister* const cachedRegisters = fused.sh_registers;
     fused.sh_registers = static_cast<ShaderRegister*>(scratch_mem);
-    *fused_result = fused;
+    StoreFusedShader(fn, fused_result, scratch_mem, fused, cachedRegisters, fused.num_sh_registers);
     return 0;
 }
 
@@ -360,30 +372,30 @@ extern "C" {
 
 int APS5_VABI sceAgcFuseShaderHalves_0200(Shader* fused_result, const Shader* front, const Shader* back, void* scratch_mem) {
     if (fused_result == nullptr || front == nullptr || back == nullptr) APS5_INVALID_ARG_EX;
-    if (!ValidHalves(front, back)) return GRAPHICS5_ERROR_INVALID_SHADER_HALVES;
-    if (front->specials == nullptr || back->specials == nullptr) Fail("sceAgcFuseShaderHalves_0200", "shader half has no special registers");
-    const bool isGs = GeometryHalves(front);
+    Shader frontHeader;
+    Shader backHeader;
+    if (!CopyHalfHeaders(front, back, frontHeader, backHeader)) APS5_INVALID_ARG_EX;
+    if (!ValidHalves(&frontHeader, &backHeader)) return GRAPHICS5_ERROR_INVALID_SHADER_HALVES;
+    if (frontHeader.specials == nullptr || backHeader.specials == nullptr) Fail("sceAgcFuseShaderHalves_0200", "shader half has no special registers");
+    const bool isGs = GeometryHalves(&frontHeader);
     const std::uint32_t stageBit = isGs ? (1u << 22u) : (1u << 21u);
-    if (((front->specials->vgt_shader_stages_en.value ^ back->specials->vgt_shader_stages_en.value) & stageBit) != 0) {
+    if (((frontHeader.specials->vgt_shader_stages_en.value ^ backHeader.specials->vgt_shader_stages_en.value) & stageBit) != 0) {
         return GRAPHICS5_ERROR_INVALID_SHADER_HALVES;
     }
-    if (isGs) return FuseGeometryHalves(fused_result, front, back, scratch_mem);
+    if (isGs) return FuseGeometryHalves(fused_result, &frontHeader, &backHeader, scratch_mem);
     if (scratch_mem == nullptr) Fail("sceAgcFuseShaderHalves_0200", "hull halves need fused shader memory");
-    *fused_result = *back;
-    fused_result->type = static_cast<std::uint8_t>(ShaderBinaryType::Hs);
-    if (scratch_mem != nullptr) {
-        auto* regs = static_cast<ShaderRegister*>(scratch_mem);
-        std::memcpy(regs, back->sh_registers, std::size_t{back->num_sh_registers} * sizeof(ShaderRegister));
-        fused_result->sh_registers = regs;
-    }
-    ShaderRegister* fused = fused_result->sh_registers;
-    const std::uint32_t fusedCount = fused_result->num_sh_registers;
-    const std::uint32_t frontCount = front->num_sh_registers;
+    Shader fusedHeader = backHeader;
+    fusedHeader.type = static_cast<std::uint8_t>(ShaderBinaryType::Hs);
+    std::vector<ShaderRegister> registers(backHeader.sh_registers, backHeader.sh_registers + backHeader.num_sh_registers);
+    fusedHeader.sh_registers = static_cast<ShaderRegister*>(scratch_mem);
+    ShaderRegister* fused = registers.data();
+    const std::uint32_t fusedCount = fusedHeader.num_sh_registers;
+    const std::uint32_t frontCount = frontHeader.num_sh_registers;
     for (std::uint32_t occurrence = 0; occurrence < 2; ++occurrence) {
-        FindRegister(fused, fusedCount, SPI_SHADER_PGM_CHKSUM_HS, occurrence).value = FindRegister(front->sh_registers, frontCount, SPI_SHADER_PGM_CHKSUM_HS, occurrence).value;
+        FindRegister(fused, fusedCount, SPI_SHADER_PGM_CHKSUM_HS, occurrence).value = FindRegister(frontHeader.sh_registers, frontCount, SPI_SHADER_PGM_CHKSUM_HS, occurrence).value;
     }
-    const auto& frontRsrc1 = FindRegister(front->sh_registers, frontCount, SPI_SHADER_PGM_RSRC1_HS);
-    const auto& frontRsrc2 = FindRegister(front->sh_registers, frontCount, SPI_SHADER_PGM_RSRC2_HS);
+    const auto& frontRsrc1 = FindRegister(frontHeader.sh_registers, frontCount, SPI_SHADER_PGM_RSRC1_HS);
+    const auto& frontRsrc2 = FindRegister(frontHeader.sh_registers, frontCount, SPI_SHADER_PGM_RSRC2_HS);
     auto& fusedRsrc1 = FindRegister(fused, fusedCount, SPI_SHADER_PGM_RSRC1_HS);
     auto& fusedRsrc2 = FindRegister(fused, fusedCount, SPI_SHADER_PGM_RSRC2_HS);
     const std::uint32_t frontVgprs = ((frontRsrc1.value & 0x3fu) + 1u) * 4u;
@@ -398,10 +410,11 @@ int APS5_VABI sceAgcFuseShaderHalves_0200(Shader* fused_result, const Shader* fr
     fusedRsrc2.value = (fusedRsrc2.value & 0xf7ffffc1u) | (frontRsrc2.value & 0x0800003eu);
     auto& loRegister = FindRegister(fused, fusedCount, SPI_SHADER_PGM_LO_LS);
     auto& hiRegister = FindRegister(fused, fusedCount, SPI_SHADER_PGM_LO_LS + 1u);
-    const auto address = reinterpret_cast<std::uint64_t>(front->code);
+    const auto address = reinterpret_cast<std::uint64_t>(frontHeader.code);
     loRegister.value = static_cast<std::uint32_t>(address >> 8u);
     hiRegister.value = (hiRegister.value & 0xffffff00u) | static_cast<std::uint32_t>((address >> 40u) & 0xffu);
-    fused_result->user_data = nullptr;
+    fusedHeader.user_data = nullptr;
+    StoreFusedShader("sceAgcFuseShaderHalves_0200", fused_result, scratch_mem, fusedHeader, registers.data(), registers.size());
     return 0;
 }
 

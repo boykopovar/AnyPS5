@@ -263,6 +263,15 @@ std::uint32_t StoreField(std::uint32_t bits, std::uint32_t maximum) {
     return static_cast<std::uint32_t>(std::nearbyint(static_cast<double>(value) * maximum));
 }
 
+std::uint32_t Packed16StoreField(std::uint32_t bits, std::uint32_t maximum) {
+    const auto value = std::bit_cast<float>(bits);
+    if (!(value > 0.0f)) return 0u;
+    if (value >= 1.0f) return maximum;
+    const auto product = static_cast<double>(value) * static_cast<double>(maximum);
+    const auto floored = std::floor(product);
+    return static_cast<std::uint32_t>(floored) + (product - floored >= 0.5 ? 1u : 0u);
+}
+
 void Run(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> code, const std::array<std::uint32_t, 8>& texture, const std::array<std::uint32_t, 4>& extra, std::uint32_t groups, const std::array<std::uint32_t, 8>& target = {}) {
     Output.fill(0xdeadbeefu);
     std::vector<std::uint32_t> userData(24, 0u);
@@ -850,8 +859,10 @@ void CheckPacked16(AgcDriver::VulkanDevice& device, std::uint8_t* texels, std::u
     alignas(256) static constexpr auto store = StoreCode(0xfu, 0u);
     auto* written = texels + StoreOffset;
     alignas(256) static constexpr auto storeHalf = StoreCode(0xfu, D16);
-    constexpr std::array halfValues{0x0000u, 0x3c00u, 0x3800u, 0x3400u, 0xbc00u, 0x4000u, 0x7c00u, 0x7e00u};
-    constexpr std::array halfFloats{0.0f, 1.0f, 0.5f, 0.25f, -1.0f, 2.0f, INFINITY, NAN};
+    const bool tiesUp = format == 133u || format == 134u || format == 136u;
+    const std::array halfwayInputs{std::nextafter(0.5f, 0.0f), 0.5f, std::nextafter(0.5f, 1.0f)};
+    constexpr std::array halfValues{0x0000u, 0x3c00u, 0x3800u, 0x3400u, 0xbc00u, 0x4000u, 0x7c00u, 0x7e00u, 0x37ffu, 0x3801u};
+    constexpr std::array halfFloats{0.0f, 1.0f, 0.5f, 0.25f, -1.0f, 2.0f, INFINITY, NAN, 0.499755859375f, 0.50048828125f};
     for (std::uint32_t pass = 0; pass < 5u; ++pass) {
         std::fill_n(written - 16, Threads * 2u + 32u, std::uint8_t{0xa5});
         const auto swizzle = pass == 3u ? SwizzleZYX1 : SwizzleXYZW;
@@ -864,6 +875,9 @@ void CheckPacked16(AgcDriver::VulkanDevice& device, std::uint8_t* texels, std::u
                 if (((dmask >> component) & 1u) == 0u) continue;
                 auto value = StoreValues[(tid + component * 3u + pass * 4u) % StoreValues.size()];
                 if (tid == 0u) value = std::bit_cast<std::uint32_t>(pass == 0u ? std::array{1.0f, 0.5f, 0.25f, 1.0f}[component] : std::array{0.25f, 1.0f, 0.5f, 0.0f}[component]);
+                if (pass == 0u && tid > 0u && tid <= halfwayInputs.size() && widths[component] == 1u) {
+                    value = std::bit_cast<std::uint32_t>(halfwayInputs[tid - 1u]);
+                }
                 if (pass == 2u) {
                     const auto index = (tid + component * 3u) % halfValues.size();
                     value = std::bit_cast<std::uint32_t>(halfFloats[index]);
@@ -873,7 +887,12 @@ void CheckPacked16(AgcDriver::VulkanDevice& device, std::uint8_t* texels, std::u
                 }
                 ++slot;
                 const auto selected = (swizzle >> (component * 3u)) & 7u;
-                if (selected >= 4u && widths[selected - 4u] != 0u) expected[tid] |= static_cast<std::uint16_t>(StoreField(value, (1u << widths[selected - 4u]) - 1u) << offsets[selected - 4u]);
+                if (selected >= 4u && widths[selected - 4u] != 0u) {
+                    const auto field = selected - 4u;
+                    const auto maximum = (1u << widths[field]) - 1u;
+                    const auto stored = tiesUp ? Packed16StoreField(value, maximum) : StoreField(value, maximum);
+                    expected[tid] |= static_cast<std::uint16_t>(stored << offsets[field]);
+                }
             }
         }
         auto* reference = texels + FloatOffset;
@@ -890,7 +909,13 @@ void CheckPacked16(AgcDriver::VulkanDevice& device, std::uint8_t* texels, std::u
         AgcDriver::Graphics::StorageTexture::FlushPending(reinterpret_cast<std::uintptr_t>(written), Threads * 2u, nullptr, "test");
         device.WaitIdle();
         Require(std::all_of(written - 16, written, [](auto byte) { return byte == 0xa5; }) && std::all_of(written + Threads * 2u, written + Threads * 2u + 16u, [](auto byte) { return byte == 0xa5; }), "packed image_store changed guard bytes");
-        Require(std::memcmp(written, expected.data(), Threads * 2u) == 0, "packed image_store write-back differs for format " + std::to_string(format));
+        for (std::uint32_t tid = 0; tid < Threads; ++tid) {
+            std::uint16_t actual = 0;
+            std::memcpy(&actual, written + tid * 2u, sizeof(actual));
+            Require(actual == expected[tid], "packed image_store write-back differs for format " + std::to_string(format) +
+                        ", pass " + std::to_string(pass) + ", lane " + std::to_string(tid) +
+                        ": got " + std::to_string(actual) + ", expected " + std::to_string(expected[tid]));
+        }
     }
 }
 
