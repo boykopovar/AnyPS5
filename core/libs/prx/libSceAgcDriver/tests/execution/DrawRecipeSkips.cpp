@@ -46,7 +46,14 @@ using ShaderRecompiler::ShaderStage;
 constexpr std::size_t BlockBytes = 65536;
 constexpr std::uint32_t Samples = 4;
 
-alignas(BlockBytes) std::array<std::byte, 4 * BlockBytes> Multisampled{};
+// MinGW rejects static objects aligned above 8192 bytes, so align a block inside a larger buffer at run time.
+constexpr std::size_t MultisampledBytes = 4 * BlockBytes;
+std::array<std::byte, MultisampledBytes + BlockBytes> MultisampledStorage{};
+
+std::byte* MultisampledData() {
+    const auto address = reinterpret_cast<std::uintptr_t>(MultisampledStorage.data());
+    return MultisampledStorage.data() + (((address + BlockBytes - 1u) & ~(BlockBytes - 1u)) - address);
+}
 
 void Expect(bool condition, const std::string& what) {
     if (!condition) throw std::runtime_error("draw recipe skips: " + what);
@@ -109,14 +116,14 @@ ColorTarget ResidentTarget(const GuestBlock& block) {
 }
 
 ColorTarget MultisampledTarget() {
-    ColorTarget color{reinterpret_cast<std::uintptr_t>(Multisampled.data()), {Width, Height}, VK_FORMAT_R8G8B8A8_UNORM, 0, 0xe4u};
+    ColorTarget color{reinterpret_cast<std::uintptr_t>(MultisampledData()), {Width, Height}, VK_FORMAT_R8G8B8A8_UNORM, 0, 0xe4u};
     color.surfaceAddress = color.address;
     color.surfaceExtent = color.extent;
     color.tileMode = ColorTileMode::RenderTarget;
     color.elementBytes = 4u;
     color.samples = Samples;
     color.bytes = AgcDriver::Graphics::MultisampledColorBytes(color);
-    Expect(color.bytes != 0u && color.bytes <= Multisampled.size(), "the multisampled target does not fit its guest memory");
+    Expect(color.bytes != 0u && color.bytes <= MultisampledBytes, "the multisampled target does not fit its guest memory");
     return color;
 }
 
