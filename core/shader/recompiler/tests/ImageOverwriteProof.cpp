@@ -273,6 +273,25 @@ void FullGroupsPartialDispatch() {
     Require(!ImageOverwriteCovers(proof, partial, 1600, 900), "a dispatch whose last group on x is partial covers the image");
 }
 
+void SpecializedPartialGroupGuard() {
+    Kernel kernel;
+    const auto image = kernel.Image(ImageResourceClass::Storage, true, false);
+    auto& inBounds = kernel.Emit(IrOpcode::ULessThan32, IrType::Bool, {&kernel.Builtin(StageInputKind::GlobalInvocationId, 0), &kernel.Builtin(StageInputKind::DispatchThreadLimit, 0)});
+    auto& inY = kernel.Emit(IrOpcode::ULessThan32, IrType::Bool, {&kernel.Builtin(StageInputKind::GlobalInvocationId, 1), &kernel.Builtin(StageInputKind::DispatchThreadLimit, 1)});
+    auto& inZ = kernel.Emit(IrOpcode::ULessThan32, IrType::Bool, {&kernel.Builtin(StageInputKind::GlobalInvocationId, 2), &kernel.Builtin(StageInputKind::DispatchThreadLimit, 2)});
+    auto& inXY = kernel.Emit(IrOpcode::LogicalAnd, IrType::Bool, {&inBounds, &inY});
+    auto& inXYZ = kernel.Emit(IrOpcode::LogicalAnd, IrType::Bool, {&inXY, &inZ});
+    auto& fullGroups = kernel.Emit(IrOpcode::IEqual32, IrType::Bool, {&kernel.Builtin(StageInputKind::PartialGroups, 0), &kernel.Immediate(0)});
+    auto& exec = kernel.Emit(IrOpcode::LogicalOr, IrType::Bool, {&fullGroups, &inXYZ});
+    kernel.Store(image, kernel.Tiled(0, 3), kernel.Tiled(1, 3), exec);
+    const auto& proof = kernel.Prove(image);
+    Require(proof.proved && proof.fullGroups == 7u, "a store under the specialized partial-group guard is not proved for full groups");
+    Require(ImageOverwriteCovers(proof, Grid(200, 113), 1600, 900), "a full-group dispatch under the specialized partial-group guard is refused");
+    auto partial = Grid(200, 113);
+    partial.partialThreads = {1600, 900, 1};
+    Require(!ImageOverwriteCovers(proof, partial, 1600, 900), "a partial-group dispatch under the specialized partial-group guard covers the image");
+}
+
 void WrappedTruncation() {
     Kernel kernel;
     const auto image = kernel.Image(ImageResourceClass::Storage, true, false);
@@ -367,6 +386,7 @@ int main() {
         EmptyGrid();
         FullGroupsPartialDispatch();
         ThreadLimitOnEveryAxis();
+        SpecializedPartialGroupGuard();
     } catch (const std::exception& error) {
         std::fprintf(stderr, "image overwrite proof: %s\n", error.what());
         return 1;

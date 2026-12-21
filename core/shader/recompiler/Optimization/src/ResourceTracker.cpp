@@ -91,7 +91,7 @@ std::string describeValueChain(const IrValue* value, std::uint32_t depth) {
     return text;
 }
 
-std::uint32_t possibleU32BitsDepth(const IrValue* value, std::uint32_t depth) {
+std::uint32_t possibleU32BitsDepth(const IrResourcePlan& resources, const IrValue* value, std::uint32_t depth, const IrValue* activeMask = nullptr) {
     value = value->Resolve();
     if (value->HasImmediate()) {
         return value->Type() == IrType::U32 ? value->ImmediateU32() : std::numeric_limits<std::uint32_t>::max();
@@ -99,27 +99,30 @@ std::uint32_t possibleU32BitsDepth(const IrValue* value, std::uint32_t depth) {
     if (depth == 0u) return std::numeric_limits<std::uint32_t>::max();
     switch (value->Opcode()) {
         case IrOpcode::BitwiseAnd32:
-            return possibleU32BitsDepth(value->Argument(0), depth - 1u) & possibleU32BitsDepth(value->Argument(1), depth - 1u);
+            return possibleU32BitsDepth(resources, value->Argument(0), depth - 1u, activeMask) & possibleU32BitsDepth(resources, value->Argument(1), depth - 1u, activeMask);
         case IrOpcode::BitwiseOr32:
-            return possibleU32BitsDepth(value->Argument(0), depth - 1u) | possibleU32BitsDepth(value->Argument(1), depth - 1u);
+            return possibleU32BitsDepth(resources, value->Argument(0), depth - 1u, activeMask) | possibleU32BitsDepth(resources, value->Argument(1), depth - 1u, activeMask);
         case IrOpcode::ShiftLeftLogical32: {
             const IrValue* shift = value->Argument(1)->Resolve();
-            return shift->HasImmediate() && shift->Type() == IrType::U32 ? possibleU32BitsDepth(value->Argument(0), depth - 1u) << (shift->ImmediateU32() & 31u) : std::numeric_limits<std::uint32_t>::max();
+            return shift->HasImmediate() && shift->Type() == IrType::U32 ? possibleU32BitsDepth(resources, value->Argument(0), depth - 1u, activeMask) << (shift->ImmediateU32() & 31u) : std::numeric_limits<std::uint32_t>::max();
         }
         case IrOpcode::ReadFirstLane:
-            return value->ArgumentCount() >= 1u ? possibleU32BitsDepth(value->Argument(0), depth - 1u) : std::numeric_limits<std::uint32_t>::max();
+            if (value->ArgumentCount() < 1u) return std::numeric_limits<std::uint32_t>::max();
+            return possibleU32BitsDepth(resources, value->Argument(0), depth - 1u, value->ArgumentCount() >= 2u ? value->Argument(1)->Resolve() : activeMask);
         case IrOpcode::SelectU32:
-            return value->ArgumentCount() == 3u ? (possibleU32BitsDepth(value->Argument(1), depth - 1u) | possibleU32BitsDepth(value->Argument(2), depth - 1u)) : std::numeric_limits<std::uint32_t>::max();
+            if (value->ArgumentCount() != 3u) return std::numeric_limits<std::uint32_t>::max();
+            if (activeMask != nullptr && Detail::ActiveMaskImplies(resources, activeMask, value->Argument(0))) return possibleU32BitsDepth(resources, value->Argument(1), depth - 1u, activeMask);
+            return possibleU32BitsDepth(resources, value->Argument(1), depth - 1u, activeMask) | possibleU32BitsDepth(resources, value->Argument(2), depth - 1u, activeMask);
         default:
             return std::numeric_limits<std::uint32_t>::max();
     }
 }
 
-std::uint32_t possibleU32Bits(const IrValue* value) {
-    return possibleU32BitsDepth(value, 8u);
+std::uint32_t possibleU32Bits(const IrResourcePlan& resources, const IrValue* value) {
+    return possibleU32BitsDepth(resources, value, 8u);
 }
 
-std::uint32_t possibleU32UpperBoundDepth(const IrValue* value, std::uint32_t depth) {
+std::uint32_t possibleU32UpperBoundDepth(const IrResourcePlan& resources, const IrValue* value, std::uint32_t depth, const IrValue* activeMask = nullptr) {
     value = value->Resolve();
     if (value->HasImmediate()) {
         return value->Type() == IrType::U32 ? value->ImmediateU32() : std::numeric_limits<std::uint32_t>::max();
@@ -130,29 +133,32 @@ std::uint32_t possibleU32UpperBoundDepth(const IrValue* value, std::uint32_t dep
     };
     switch (value->Opcode()) {
         case IrOpcode::BitwiseAnd32:
-            return std::min(possibleU32UpperBoundDepth(value->Argument(0), depth - 1u), possibleU32UpperBoundDepth(value->Argument(1), depth - 1u));
+            return std::min(possibleU32UpperBoundDepth(resources, value->Argument(0), depth - 1u, activeMask), possibleU32UpperBoundDepth(resources, value->Argument(1), depth - 1u, activeMask));
         case IrOpcode::BitwiseOr32:
-            return add(possibleU32UpperBoundDepth(value->Argument(0), depth - 1u), possibleU32UpperBoundDepth(value->Argument(1), depth - 1u));
+            return add(possibleU32UpperBoundDepth(resources, value->Argument(0), depth - 1u, activeMask), possibleU32UpperBoundDepth(resources, value->Argument(1), depth - 1u, activeMask));
         case IrOpcode::ShiftLeftLogical32: {
             const IrValue* shift = value->Argument(1)->Resolve();
             if (!shift->HasImmediate() || shift->Type() != IrType::U32) return std::numeric_limits<std::uint32_t>::max();
             const auto bits = shift->ImmediateU32() & 31u;
-            const auto upper = possibleU32UpperBoundDepth(value->Argument(0), depth - 1u);
+            const auto upper = possibleU32UpperBoundDepth(resources, value->Argument(0), depth - 1u, activeMask);
             return bits != 0u && upper > (std::numeric_limits<std::uint32_t>::max() >> bits) ? std::numeric_limits<std::uint32_t>::max() : upper << bits;
         }
         case IrOpcode::ReadFirstLane:
-            return value->ArgumentCount() >= 1u ? possibleU32UpperBoundDepth(value->Argument(0), depth - 1u) : std::numeric_limits<std::uint32_t>::max();
+            if (value->ArgumentCount() < 1u) return std::numeric_limits<std::uint32_t>::max();
+            return possibleU32UpperBoundDepth(resources, value->Argument(0), depth - 1u, value->ArgumentCount() >= 2u ? value->Argument(1)->Resolve() : activeMask);
         case IrOpcode::SelectU32:
-            return value->ArgumentCount() == 3u ? (possibleU32UpperBoundDepth(value->Argument(1), depth - 1u) | possibleU32UpperBoundDepth(value->Argument(2), depth - 1u)) : std::numeric_limits<std::uint32_t>::max();
+            if (value->ArgumentCount() != 3u) return std::numeric_limits<std::uint32_t>::max();
+            if (activeMask != nullptr && Detail::ActiveMaskImplies(resources, activeMask, value->Argument(0))) return possibleU32UpperBoundDepth(resources, value->Argument(1), depth - 1u, activeMask);
+            return possibleU32UpperBoundDepth(resources, value->Argument(1), depth - 1u, activeMask) | possibleU32UpperBoundDepth(resources, value->Argument(2), depth - 1u, activeMask);
         case IrOpcode::UMin32:
-            return value->ArgumentCount() == 2u ? std::min(possibleU32UpperBoundDepth(value->Argument(0), depth - 1u), possibleU32UpperBoundDepth(value->Argument(1), depth - 1u)) : std::numeric_limits<std::uint32_t>::max();
+            return value->ArgumentCount() == 2u ? std::min(possibleU32UpperBoundDepth(resources, value->Argument(0), depth - 1u, activeMask), possibleU32UpperBoundDepth(resources, value->Argument(1), depth - 1u, activeMask)) : std::numeric_limits<std::uint32_t>::max();
         case IrOpcode::UMax32:
-            return value->ArgumentCount() == 2u ? std::max(possibleU32UpperBoundDepth(value->Argument(0), depth - 1u), possibleU32UpperBoundDepth(value->Argument(1), depth - 1u)) : std::numeric_limits<std::uint32_t>::max();
+            return value->ArgumentCount() == 2u ? std::max(possibleU32UpperBoundDepth(resources, value->Argument(0), depth - 1u, activeMask), possibleU32UpperBoundDepth(resources, value->Argument(1), depth - 1u, activeMask)) : std::numeric_limits<std::uint32_t>::max();
         case IrOpcode::IAdd32:
-            return value->ArgumentCount() == 2u ? add(possibleU32UpperBoundDepth(value->Argument(0), depth - 1u), possibleU32UpperBoundDepth(value->Argument(1), depth - 1u)) : std::numeric_limits<std::uint32_t>::max();
+            return value->ArgumentCount() == 2u ? add(possibleU32UpperBoundDepth(resources, value->Argument(0), depth - 1u, activeMask), possibleU32UpperBoundDepth(resources, value->Argument(1), depth - 1u, activeMask)) : std::numeric_limits<std::uint32_t>::max();
         case IrOpcode::Phi: {
             std::uint32_t upper = 0;
-            for (std::uint32_t index = 0; index < value->ArgumentCount(); ++index) upper |= possibleU32UpperBoundDepth(value->Argument(index), depth - 1u);
+            for (std::uint32_t index = 0; index < value->ArgumentCount(); ++index) upper |= possibleU32UpperBoundDepth(resources, value->Argument(index), depth - 1u, activeMask);
             return upper;
         }
         case IrOpcode::FindILsb32:
@@ -163,8 +169,8 @@ std::uint32_t possibleU32UpperBoundDepth(const IrValue* value, std::uint32_t dep
     }
 }
 
-std::uint32_t possibleU32UpperBound(const IrValue* value) {
-    return possibleU32UpperBoundDepth(value, 8u);
+std::uint32_t possibleU32UpperBound(const IrResourcePlan& resources, const IrValue* value) {
+    return possibleU32UpperBoundDepth(resources, value, 8u);
 }
 
 std::uint32_t byteExtent(const MemoryInfo& memory) {
@@ -322,7 +328,7 @@ private:
     IrValue* canonicalizeSampleAdjustDword3(IrValue* value) {
         for (;;) {
             value = value->Resolve();
-            if ((possibleU32Bits(value) & ~samplerDword3ReservedMask) == 0u) {
+            if ((possibleU32Bits(m_program.Resources(), value) & ~samplerDword3ReservedMask) == 0u) {
                 return &m_builder.Constant(0u);
             }
             if (value->Opcode() != IrOpcode::BitwiseOr32) {
@@ -330,8 +336,8 @@ private:
             }
             IrValue* left = value->Argument(0)->Resolve();
             IrValue* right = value->Argument(1)->Resolve();
-            const bool leftReserved = (possibleU32Bits(left) & ~samplerDword3ReservedMask) == 0u;
-            const bool rightReserved = (possibleU32Bits(right) & ~samplerDword3ReservedMask) == 0u;
+            const bool leftReserved = (possibleU32Bits(m_program.Resources(), left) & ~samplerDword3ReservedMask) == 0u;
+            const bool rightReserved = (possibleU32Bits(m_program.Resources(), right) & ~samplerDword3ReservedMask) == 0u;
             if (leftReserved) {
                 value = right;
             } else if (rightReserved) {
@@ -794,7 +800,7 @@ private:
         if (MatchAffineOffset(key->Argument(1), selector, stride, addend)) {
             return KeyDomain{sourceIndex, memory->offset + addend, stride};
         }
-        const auto bits = possibleU32Bits(key->Argument(1));
+        const auto bits = possibleU32Bits(m_program.Resources(), key->Argument(1));
         const auto zeros = bits == 0u ? 31u : std::min<std::uint32_t>(static_cast<std::uint32_t>(std::countr_zero(bits)), 31u);
         return KeyDomain{sourceIndex, memory->offset, std::max(4u, 1u << zeros)};
     }
@@ -995,7 +1001,7 @@ private:
         column.addend = addend;
         column.offset = first;
         column.dwordCount = words;
-        column.maxKey = possibleU32UpperBound(key);
+        column.maxKey = possibleU32UpperBound(m_program.Resources(), key);
         column.sampler = sampler;
         column.address = address;
         column.buffer = buffer;
@@ -1686,7 +1692,7 @@ private:
         column.addend = addend;
         column.offset = first;
         column.dwordCount = words;
-        column.maxKey = merged ? 0xffffffffu : possibleU32UpperBound(key);
+        column.maxKey = merged ? 0xffffffffu : possibleU32UpperBound(m_program.Resources(), key);
         column.sampler = sampler;
         column.indirect = true;
         column.buffer = buffer;
@@ -2159,7 +2165,7 @@ private:
         std::string failure;
         bool foldedValue = false;
         std::vector<std::vector<IrValue*>> arms;
-        std::map<std::vector<IrValue*>, IrValue*> selectors;
+        std::map<std::pair<const IrValue*, std::vector<IrValue*>>, IrValue*> selectors;
         std::vector<std::pair<IrBlock*, IrValue*>> phis;
         std::vector<std::tuple<IrBlock*, IrValue*, IrValue*>> lanes;
         std::unordered_map<IrValue*, IrValue*> resolved;
@@ -2212,7 +2218,7 @@ private:
         return {};
     }
 
-    IrValue* WebSelector(std::vector<IrValue*> tuple, DescriptorWeb& web, IrValue& position) {
+    IrValue* WebSelector(std::vector<IrValue*> tuple, DescriptorWeb& web, IrValue& position, const IrValue* activeMask = nullptr) {
         for (IrValue*& value : tuple) {
             value = value->Resolve();
             if (!value->IsPhi()) {
@@ -2225,7 +2231,8 @@ private:
             }
             value = entry->second;
         }
-        if (const auto known = web.selectors.find(tuple); known != web.selectors.end()) {
+        const auto selectorKey = std::pair{activeMask, tuple};
+        if (const auto known = web.selectors.find(selectorKey); known != web.selectors.end()) {
             return known->second;
         }
         if (web.order.empty()) {
@@ -2257,7 +2264,7 @@ private:
             phiOrder = std::max(phiOrder, found == web.order.end() ? 0u : found->second);
         }
         if (lane != nullptr && (phi == tuple.end() || laneOrder > phiOrder)) {
-            return LaneSelector(tuple, *lane, web, position);
+            return LaneSelector(tuple, *lane, web, position, activeMask);
         }
         if (phi == tuple.end()) {
             if (std::ranges::any_of(tuple, [](IrValue* value) { return Detail::HoldsFoldableValue(value, phiSearchDepth); })) {
@@ -2319,7 +2326,7 @@ private:
             }
         }
         IrValue& selector = m_program.CreateValue(IrOpcode::Phi, IrType::U32);
-        web.selectors.emplace(tuple, &selector);
+        web.selectors.emplace(selectorKey, &selector);
         web.phis.emplace_back(block, &selector);
         for (IrBlock* predecessor : predecessors) {
             std::vector<IrValue*> incoming;
@@ -2330,7 +2337,7 @@ private:
                 }
                 incoming.push_back(edge);
             }
-            IrValue* edgeSelector = WebSelector(std::move(incoming), web, position);
+            IrValue* edgeSelector = WebSelector(std::move(incoming), web, position, activeMask);
             if (edgeSelector == nullptr) {
                 return nullptr;
             }
@@ -2356,7 +2363,7 @@ private:
         return phiBlock != web.order.end() && laneBlock != web.order.end() && phiBlock->second < laneBlock->second;
     }
 
-    IrValue* LaneSelector(const std::vector<IrValue*>& tuple, IrValue& first, DescriptorWeb& web, IrValue& position) {
+    IrValue* LaneSelector(const std::vector<IrValue*>& tuple, IrValue& first, DescriptorWeb& web, IrValue& position, const IrValue* activeMask) {
         IrBlock* block = first.Parent();
         const auto op = first.Opcode();
         const bool select = op == IrOpcode::SelectU32;
@@ -2384,6 +2391,11 @@ private:
                 return GiveUp(web, "a per-lane descriptor selection mixes dwords selected differently");
             }
         }
+        if (select && activeMask != nullptr && Detail::ActiveMaskImplies(m_program.Resources(), activeMask, shared)) {
+            IrValue* leftSelector = WebSelector(std::move(left), web, position, activeMask);
+            if (leftSelector != nullptr) web.selectors.emplace(std::pair{activeMask, tuple}, leftSelector);
+            return leftSelector;
+        }
         auto& instructions = block->Instructions();
         auto latest = instructions.end();
         for (auto it = instructions.begin(); it != instructions.end(); ++it) {
@@ -2395,14 +2407,14 @@ private:
             return GiveUp(web, "a per-lane descriptor selection is not in its block");
         }
         IrValue* before = std::next(latest) == instructions.end() ? nullptr : *std::next(latest);
-        IrValue* leftSelector = WebSelector(std::move(left), web, position);
+        IrValue* leftSelector = WebSelector(std::move(left), web, position, select ? activeMask : shared);
         if (leftSelector == nullptr) {
             return nullptr;
         }
         IrValue& node = m_program.CreateValue(op, IrType::U32, first.Flags<std::uint64_t>());
         IrValue* rightSelector = nullptr;
         if (select) {
-            rightSelector = WebSelector(std::move(right), web, position);
+            rightSelector = WebSelector(std::move(right), web, position, activeMask);
             if (rightSelector == nullptr) {
                 return nullptr;
             }
@@ -2418,7 +2430,7 @@ private:
             node.AddArgument(leftSelector);
             node.AddArgument(shared);
         }
-        web.selectors.emplace(tuple, &node);
+        web.selectors.emplace(std::pair{activeMask, tuple}, &node);
         web.lanes.emplace_back(block, before, &node);
         return &node;
     }

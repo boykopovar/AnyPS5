@@ -233,7 +233,7 @@ bool readsOnlyWhereActive(IrOpcode opcode) {
         case IrOpcode::ImageWrite:
             return true;
         default:
-            return false;
+            return ImageOpcodeInfoOf(opcode).access == ImageAccess::Atomic;
     }
 }
 

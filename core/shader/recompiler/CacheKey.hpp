@@ -52,6 +52,7 @@ public:
         append(key, request.context.userDataBaseRegister);
         append(key, request.context.userData.size());
         append(key, request.context.compute);
+        if (request.target.splitWaveGroups && request.context.compute) append(key, request.context.compute->PartialGroups());
         append(key, request.context.pixel);
         append(key, request.context.vertex);
         append(key, request.context.floatMode);
@@ -98,6 +99,7 @@ private:
         append(key, request.context.userDataBaseRegister);
         append(key, request.context.userData.size());
         append(key, request.context.compute);
+        if (request.target.splitWaveGroups && request.context.compute) append(key, request.context.compute->PartialGroups());
         append(key, request.context.pixel);
         append(key, request.context.vertex);
         append(key, request.context.floatMode);
@@ -202,7 +204,6 @@ private:
         append(key, value.groupIdEnable);
         append(key, value.tgSizeEnable);
         append(key, value.threadIdComponentCount);
-        append(key, value.PartialGroups());
         append(key, value.scratchDwords);
         append(key, value.granulatedVgprCount);
         append(key, value.sharedVgprBlocks);
