@@ -1435,6 +1435,24 @@ if(BUILD_TESTING)
 endif()
 
 if(BUILD_TESTING)
+    add_test_executable(guest_libc_internal_filebuf_narrow_tests ${LIBS_INCLUDE_DIR}/tests/GuestLibcInternalFilebufNarrow.cpp)
+    target_include_directories(guest_libc_internal_filebuf_narrow_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_libc_internal_filebuf_narrow_tests PRIVATE libSceLibcInternal libkernel libc)
+    configure_windows_unwind(guest_libc_internal_filebuf_narrow_tests)
+    add_test(NAME guest_libc_internal_filebuf_narrow COMMAND guest_libc_internal_filebuf_narrow_tests)
+    add_test(NAME guest_libc_internal_filebuf_narrow_lock_order COMMAND guest_libc_internal_filebuf_narrow_tests --lock-order)
+    add_test(NAME guest_libc_internal_filebuf_narrow_creation_race COMMAND guest_libc_internal_filebuf_narrow_tests --creation-race)
+    set_tests_properties(guest_libc_internal_filebuf_narrow guest_libc_internal_filebuf_narrow_lock_order
+        guest_libc_internal_filebuf_narrow_creation_race PROPERTIES TIMEOUT 20)
+    set_tests_properties(guest_libc_internal_filebuf_narrow_lock_order PROPERTIES SKIP_RETURN_CODE 77)
+    if(WIN32)
+        set_tests_properties(guest_libc_internal_filebuf_narrow guest_libc_internal_filebuf_narrow_lock_order
+            guest_libc_internal_filebuf_narrow_creation_race PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceLibcInternal>")
+    endif()
+endif()
+
+if(BUILD_TESTING)
     add_test_executable(guest_libc_internal_streambuf_transfer_tests ${LIBS_INCLUDE_DIR}/tests/GuestLibcInternalStreambufTransfer.cpp)
     target_include_directories(guest_libc_internal_streambuf_transfer_tests PRIVATE ${LIBS_INCLUDE_DIR})
     target_link_libraries(guest_libc_internal_streambuf_transfer_tests PRIVATE libSceLibcInternal libkernel libc)

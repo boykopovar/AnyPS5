@@ -103,7 +103,7 @@ and check the graph's configuration and age. An exact input match does not estab
 
 Use [`tools/ctest_bundle.py`](../../tools/ctest_bundle.py) to collect a CTest invocation's original JUnit and text reports. Run `prepare` from the checkout before testing and give each invocation a fresh directory outside the build cache. Direct CTest's `--output-junit` and `--output-log` to `ctest.xml` and `ctest.log` in that directory. Call `finish --directory <dir> --outcome <success|failure|skipped|cancelled>` with the actual step outcome. Keep CTest's exit status independently.
 
-`finish` creates `published/manifest.json` with version 1 provenance, including the actual checked-out Git commit and tree, tracked-change state, and any allowlisted CI context. Included reports retain their original bytes and SHA-256 hashes. Missing, linked, and oversized reports have explicit manifest states. The recorded outcome belongs to the invoking step. Test execution and verdict attribution require the original reports.
+`finish` creates `published/manifest.json` with version 1 provenance, including the actual checked-out Git commit and tree, tracked-change state, and any allowlisted CI context. Included reports retain their original bytes and SHA-256 hashes. Missing, linked, and oversized reports have explicit manifest states. The recorded outcome belongs to the invoking step. Test execution and verdict attribution require the original reports. To compare two local collections, pass their `published/` directories to the [CTest bundle comparator](#ctest-bundle-comparison).
 
 ## Requirements
 
@@ -308,9 +308,31 @@ The AGC driver's hot paths (the queue worker, the draw finisher and the draw com
 
 `-DCMAKE_CXX_FLAGS="-march=x86-64-v3"` adds a further small gain on CPUs that have AVX2; such a build does not run on older CPUs. libc keeps `-ffp-contract=off` either way.
 
+## Save transaction restart check
+
+When changing save preparation, commit or unmount, run this optional check from the repository root with a full Linux build configured with `BUILD_TESTING=ON`:
+
+```sh
+cmake --build build --target guest_savedata_backup_recovery_tests
+build/tests/guest_savedata_backup_recovery_tests transactions
+```
+
+Each case writes two temporary saves and reopens them in a fresh process. The output shows which version survived in each slot. For example, `commit-a: first-0 old-1` means that committing A left B unchanged and invalidating both mounts discarded later writes. The check also covers a shared resource, committing B, and skipping commit with both ordinary and invalidating unmounts. It checks the current mode-zero transaction rules and runs outside the default CTest suite.
+
 ## HTTP locale tests
 
 The Linux HTTP URI locale regression needs an ISO-8859-1 locale. With tests enabled, CMake uses host `localedef` and installed locale sources (`locales` on Debian/Ubuntu; `glibc-locale-source` on Fedora) to generate a private `en_US.ISO8859-1` under the HTTP build directory. This runs from the checked-out PR tree, including when CI dispatches the workflow from `main`, and changes no system locales. `-DANYPS5_HTTP_TEST_LOCALE_DIR=<directory>` overrides generation. Only `guest_http_uri_locale` receives the private directory through `LOCPATH`. If `localedef` or its source data is unavailable, configuration reports it and leaves the test to probe installed locales. Without an effective Latin-1 locale the test explicitly skips; the CI skip audit rejects that loss of coverage. Windows requires `.1252`.
+
+## FIOS overlay reads
+
+When changing overlay selection, run this optional check from the repository root with a full Linux build configured with `BUILD_TESTING=ON`:
+
+```sh
+cmake --build build --target guest_fios2_tests
+build/tests/guest_fios2_tests --overlay-reads
+```
+
+The check registers two conditional overlays in both orders. Adding and removing a file in the higher-priority source should change the resolved path and the bytes read through FIOS. A direct kernel read should keep returning the original file. The check prints `guest_fios2 overlay reads ok` on success and removes its temporary directory. It runs outside the default CTest suite.
 
 ## ThreadSanitizer
 
@@ -608,7 +630,8 @@ Every drain of queue 0's pipelined draws that has to wait for queued items is a 
   - `split_table_call`: a dispatch that calls through a table reads the table and runs after the queued items.
   - `item_refused`: the capture of a dispatch that missed the dispatch cache was refused while items were queued; the dispatch is captured again after them.
   - `writes_unbounded` and `no_recipe`.
-  - `not_plain`, `item_not_plain`, `item_reads_queued` and `item_writes_unbounded`: a dispatch that `APS5_PIPELINE_DISPATCH_MISSES` would have queued.
+  - `not_plain`: a cache hit that is an HTILE clear or mask, a key fill or a depth plane clear, whose fix-up the commit item does not run.
+  - `item_not_plain`, `item_reads_queued` and `item_writes_unbounded`: a dispatch that `APS5_PIPELINE_DISPATCH_MISSES` would have queued.
 - `packet`, elsewhere: `group_ahead` (group capture ahead of the packet), `metadata_pass`, `depth_render_control`, `indirect_buffer_written` and `indirect_buffer_changed`.
 - `flush`: `record`, `capped` or `submit`. `labels`: `draw_capture`.
 - `capture`: `variant_runs`, `decode_reads`, `fill_inputs`, `known_value_verify`, `unknown_write` and `shader_code`.
@@ -750,11 +773,11 @@ Changed-test selection uses the configured CMake target sources. Windows CI repl
 
 ## CTest bundle comparison
 
-[`tools/ctest_bundle_compare.py`](../../tools/ctest_bundle_compare.py) reads two extracted `anyps5-ctest-bundle/1` artifact directories from the [CTest bundle publisher](https://github.com/boykopovar/AnyPS5/pull/22004). Point each directory at its collected `manifest.json` and allowlisted `ctest.xml` and `ctest.log`, rather than the publisher's prepared directory. The reader makes no network requests and runs no tests or commands from the reports.
+[`tools/ctest_bundle_compare.py`](../../tools/ctest_bundle_compare.py) reads two extracted `anyps5-ctest-bundle/1` artifact directories from the [CTest bundle publisher](https://github.com/boykopovar/AnyPS5/pull/22004). Each argument is the directory containing `manifest.json` directly, together with any retained reports. For local runs use the `published/` directory created by `finish`, not the directory passed to `prepare`. For downloaded CI artifacts use the corresponding directory after extraction. The reader makes no network requests and runs no tests or commands from the reports.
 
 ```sh
-python tools/ctest_bundle_compare.py --baseline baseline-bundle --candidate candidate-bundle
-python tools/ctest_bundle_compare.py --baseline baseline-bundle --candidate candidate-bundle --json
+python3 tools/ctest_bundle_compare.py --baseline baseline-run/published --candidate candidate-run/published
+python3 tools/ctest_bundle_compare.py --baseline baseline-run/published --candidate candidate-run/published --json
 ```
 
 `--expect-baseline-head` and `--expect-candidate-head` can be supplied together with full Git commit IDs. These refer to the manifest's actual checked-out source heads, which can differ from its PR, event and workflow SHAs. The requested identities must be recorded consistently with a clean, unchanged source. Without expected heads the report shows the bundle's recorded identities and their verification gaps.

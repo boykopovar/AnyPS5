@@ -92,6 +92,59 @@ private:
     std::size_t consumed = 0;
 };
 
+enum class GuestCurlCopy { Ok, Unreadable, NoMemory };
+
+GuestCurlCopy CopyGuestCurlInput(const char* string, int length, std::string& copied) {
+    try {
+        copied.clear();
+        constexpr std::uintptr_t pageSize = 4096;
+        auto address = reinterpret_cast<std::uintptr_t>(string);
+        if (length > 0) {
+            std::size_t remaining = static_cast<std::size_t>(length);
+            while (remaining > 0) {
+                char piece[256];
+                const std::size_t count = (std::min)(remaining, (std::min)(sizeof(piece), static_cast<std::size_t>(pageSize - address % pageSize)));
+                if (!GuestCopyIn_nid_no_patch(piece, reinterpret_cast<const void*>(address), count)) return GuestCurlCopy::Unreadable;
+                copied.append(piece, count);
+                remaining -= count;
+                if (remaining > 0 && address > std::numeric_limits<std::uintptr_t>::max() - count) return GuestCurlCopy::Unreadable;
+                address += count;
+            }
+            return GuestCurlCopy::Ok;
+        }
+        for (;;) {
+            char piece[256];
+            const std::size_t count = (std::min)(sizeof(piece), static_cast<std::size_t>(pageSize - address % pageSize));
+            if (!GuestCopyIn_nid_no_patch(piece, reinterpret_cast<const void*>(address), count)) return GuestCurlCopy::Unreadable;
+            if (const char* end = static_cast<const char*>(std::memchr(piece, 0, count))) {
+                copied.append(piece, static_cast<std::size_t>(end - piece));
+                return GuestCurlCopy::Ok;
+            }
+            copied.append(piece, count);
+            if (address > std::numeric_limits<std::uintptr_t>::max() - count) return GuestCurlCopy::Unreadable;
+            address += count;
+        }
+    } catch (const std::bad_alloc&) {
+        copied.clear();
+        return GuestCurlCopy::NoMemory;
+    }
+}
+
+struct CurlDecodedGuard {
+    char* pointer;
+    explicit CurlDecodedGuard(char* value) : pointer(value) {}
+    ~CurlDecodedGuard() {
+        if (pointer) ::host_curl_free(pointer);
+    }
+    CurlDecodedGuard(const CurlDecodedGuard&) = delete;
+    CurlDecodedGuard& operator=(const CurlDecodedGuard&) = delete;
+    char* Release() {
+        char* const value = pointer;
+        pointer = nullptr;
+        return value;
+    }
+};
+
 extern "C" {
 extern curl_malloc_callback Curl_cmalloc;
 extern curl_free_callback Curl_cfree;
@@ -2206,7 +2259,11 @@ char* APS5_VABI curl_escape(const char* string, int length) {
 char* APS5_VABI curl_easy_escape(void* handle, const char* string, int length) {
     if (length < 0) return nullptr;
     if (!string) throw std::runtime_error(__func__);
-    return ::host_curl_easy_escape(static_cast<CURL*>(handle), string, length);
+    std::string copied;
+    const auto status = CopyGuestCurlInput(string, length, copied);
+    if (status == GuestCurlCopy::Unreadable) GuestFault_nid_no_patch(__func__);
+    if (status == GuestCurlCopy::NoMemory) return nullptr;
+    return ::host_curl_easy_escape(static_cast<CURL*>(handle), copied.c_str(), length);
 }
 
 void APS5_VABI curl_free(void* pointer) {
@@ -2262,7 +2319,17 @@ void APS5_VABI curl_slist_free_all(CurlSlist* list) {
 char* APS5_VABI curl_easy_unescape(void* handle, const char* string, int length, int* outputLength) {
     if (length < 0) return nullptr;
     if (!string) throw std::runtime_error(__func__);
-    return ::host_curl_easy_unescape(static_cast<CURL*>(handle), string, length, outputLength);
+    if (outputLength && !GuestWritable_nid_no_patch(outputLength, sizeof(*outputLength))) GuestFault_nid_no_patch(__func__);
+    std::string copied;
+    const auto status = CopyGuestCurlInput(string, length, copied);
+    if (status == GuestCurlCopy::Unreadable) GuestFault_nid_no_patch(__func__);
+    if (status == GuestCurlCopy::NoMemory) return nullptr;
+    int hostLength = 0;
+    CurlDecodedGuard decoded(::host_curl_easy_unescape(static_cast<CURL*>(handle), copied.c_str(), length, outputLength ? &hostLength : nullptr));
+    if (decoded.pointer && outputLength && !GuestCopyOut_nid_no_patch(outputLength, &hostLength, sizeof(hostLength))) {
+        GuestFault_nid_no_patch(__func__);
+    }
+    return decoded.Release();
 }
 
 }
