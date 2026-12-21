@@ -6813,7 +6813,7 @@ std::shared_ptr<HostImport> UnregisteredHostImport(const Context& context, std::
     return std::shared_ptr<HostImport>(holder, &holder->node.mapped());
 }
 
-bool ImportMappedRanges(const Context& context, const GuestAllocations::Mapped& ranges, std::uint64_t generation, bool adoptDevice) {
+bool ImportMappedRanges(const Context& context, const GuestAllocations::Mapped& ranges, std::uint64_t generation, bool adoptDevice, bool queued) {
     if (context.hostImportAlignment == 0) return true;
     ensurePinWaiter();
     const bool withoutGpu = !GuestMemory::GpuMutex().HeldByThisThread();
@@ -6825,7 +6825,7 @@ bool ImportMappedRanges(const Context& context, const GuestAllocations::Mapped& 
     if (adopting) {
         current = GuestAllocations::GuestAllocationsAcquire_nid_postfix();
         refreshImports(context, state, current);
-    } else if (state.refreshedGeneration > generation) {
+    } else if (!queued && state.refreshedGeneration > generation) {
         return true;
     }
     for (const auto& mapped : ranges) {
@@ -6846,7 +6846,7 @@ bool ImportMappedRanges(const Context& context, const GuestAllocations::Mapped& 
                     MapImportGate::RunUnlockedHookForTest();
                     lock.lock();
                     if (state.device != context.device || state.watchDevice != context.device) return false;
-                    if (state.refreshedGeneration > generation) return true;
+                    if (!queued && state.refreshedGeneration > generation) return true;
                     current = GuestAllocations::GuestAllocationsAcquireMapped_nid_no_patch(ranges);
                     owned = leasedRangeOwner(current, range->address) == range;
                     if (!owned) break;

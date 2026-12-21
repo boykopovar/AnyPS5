@@ -193,14 +193,14 @@ void importMapped(MapImportWorker& worker, const MapImport& entry) {
             worker.skipped.fetch_add(1, std::memory_order_relaxed);
             return;
         }
-        if (!current->ImportGuestMemory(entry.ranges, entry.generation, false)) {
+        if (!current->ImportGuestMemory(entry.ranges, entry.generation, false, true)) {
             locked = true;
             std::lock_guard gpuLock(GuestMemory::GpuMutex());
             if (worker.device() != current) {
                 worker.skipped.fetch_add(1, std::memory_order_relaxed);
                 return;
             }
-            current->ImportGuestMemory(entry.ranges, entry.generation, true);
+            current->ImportGuestMemory(entry.ranges, entry.generation, true, true);
             worker.underLock.fetch_add(1, std::memory_order_relaxed);
         }
         worker.imported.fetch_add(1, std::memory_order_relaxed);
