@@ -1475,6 +1475,52 @@ static void CheckReceiveTimeout(int receiver, int sender, const std::array<std::
     Require(sceNetSetsockopt(receiver, 0xffff, 0x1006, &disabled, sizeof(disabled)) == 0);
 }
 
+static void CheckUrgentStreamReceive() {
+    constexpr int Urgent = 1;
+    constexpr int Peek = 2;
+    constexpr int WaitAll = 0x40;
+    constexpr int DontWait = 0x80;
+    const int listener = sceNetSocket("urgent-recv-listener", 2, 1, 6);
+    const int client = sceNetSocket("urgent-recv-client", 2, 1, 6);
+    Require(listener >= 0 && client >= 0);
+    std::array<std::uint8_t, 16> address{16, 2, 0, 0, 127, 0, 0, 1};
+    std::uint32_t size = address.size();
+    Require(sceNetBind_nid_postfix(listener, address.data(), address.size()) == 0 && sceNetListen(listener, 1) == 0);
+    Require(sceNetGetsockname(listener, address.data(), &size) == 0 && sceNetConnect(client, address.data(), size) == 0);
+    const int accepted = sceNetAccept(listener, nullptr, nullptr);
+    Require(accepted >= 0);
+    std::shared_ptr<void> senderOwner, receiverOwner;
+    std::uintptr_t senderNative = 0, receiverNative = 0;
+    Require(KernelFindSocketNative_nid_no_patch(client, &senderOwner, &senderNative));
+    Require(KernelFindSocketNative_nid_no_patch(accepted, &receiverOwner, &receiverNative));
+    const auto sender = static_cast<decltype(::socket(0, 0, 0))>(senderNative);
+    const auto receiver = static_cast<decltype(::socket(0, 0, 0))>(receiverNative);
+    char received[4]{};
+    Require(Failed(sceNetRecv(accepted, received, sizeof(received), Urgent), 22));
+    for (const int flags : {Urgent, Urgent | DontWait, Urgent | WaitAll}) {
+        Require(::send(sender, "!", 1, MSG_OOB) == 1);
+        fd_set exceptional;
+        FD_ZERO(&exceptional);
+        FD_SET(receiver, &exceptional);
+        timeval timeout{2, 0};
+#ifdef _WIN32
+        Require(::select(0, nullptr, nullptr, &exceptional, &timeout) == 1);
+#else
+        Require(::select(receiver + 1, nullptr, nullptr, &exceptional, &timeout) == 1);
+#endif
+#ifndef __APPLE__
+        Require(sceNetRecv(accepted, received, sizeof(received), Urgent | Peek) == 1 && received[0] == '!');
+#endif
+        Require(sceNetRecv(accepted, received, sizeof(received), flags) == 1 && received[0] == '!');
+        Require(Failed(sceNetRecv(accepted, received, sizeof(received), Urgent), 22));
+        Require(sceNetSend(client, "a", 1, 0) == 1);
+        Require(sceNetRecv(accepted, received, 1, 0) == 1 && received[0] == 'a');
+    }
+    senderOwner.reset();
+    receiverOwner.reset();
+    for (const int socket : {accepted, client, listener}) Require(sceNetSocketClose(socket) == 0);
+}
+
 static void CheckStreamReceiveTimeout() {
     const int listener = sceNetSocket("stream-timeout", 2, 1, 6);
     Require(listener >= 0);
@@ -4452,6 +4498,7 @@ int main(int argc, char** argv) {
     Require(stdio_readable[0] <= 1 && stdin_ready == static_cast<int>(stdio_readable[0]));
     CheckReceiveTimeout(udp_receiver, udp_sender, address);
     CheckStreamReceiveTimeout();
+    CheckUrgentStreamReceive();
     CheckConnectTimeout();
     CheckMicrosecondTimeouts(udp_receiver);
     CheckMessages(udp_receiver, udp_sender, address);

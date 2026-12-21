@@ -230,6 +230,7 @@ constexpr int NET_SO_SCE_RCVTIMEO = 0x1106;
 constexpr int NET_SO_SCE_CONNECTTIMEO = 0x1109;
 constexpr int NET_SO_TYPE = 0x1008;
 constexpr int NET_SO_ACCEPTCONN = 0x2;
+constexpr int NET_MSG_OOB = 0x1;
 constexpr int NET_MSG_PEEK = 0x2;
 constexpr int NET_MSG_TRUNC = 0x10;
 constexpr int NET_MSG_WAITALL = 0x40;
@@ -2272,7 +2273,9 @@ static bool datagram_queue_empty(const Sock& socket) {
 }
 
 static int64_t ReceiveStream(int s, void* buf, size_t len, int flags) {
-    if (!message_flags_supported(flags, NET_MSG_PEEK | NET_MSG_DONTWAIT)) return fail(NET_EOPNOTSUPP);
+    const bool urgent = (flags & NET_MSG_OOB) != 0;
+    if (urgent) flags &= ~NET_MSG_WAITALL;
+    if (!message_flags_supported(flags, NET_MSG_PEEK | NET_MSG_DONTWAIT | NET_MSG_OOB)) return fail(NET_EOPNOTSUPP);
     if (!buf && len) return fail(NET_EINVAL);
     if (len > INT_MAX) return fail(NET_EMSGSIZE);
     Sock socket;
@@ -2282,11 +2285,22 @@ static int64_t ReceiveStream(int s, void* buf, size_t len, int flags) {
         if (it == g_socks.end()) return fail(NET_EBADF);
         socket = it->second;
     }
+    if (urgent && socket.type != NET_SOCK_STREAM) return fail(NET_EOPNOTSUPP);
     if (const int wait = wait_for_local_address(s, socket, len == 0, flags)) return wait == RECEIVE_NOTHING ? 0 : fail(wait);
     const GuestArena::HostWrite destination(len == 0 ? nullptr : buf, len);
     if (!destination.Open()) return fail(NET_EFAULT);
     if (len == 0 && datagram_queue_empty(socket)) return 0;
     const int native_flags = native_message_flags(flags);
+    if (urgent) {
+#ifdef __APPLE__
+        if (flags & NET_MSG_PEEK) NotImplemented_nid_no_patch("sceNetRecv (MSG_OOB with MSG_PEEK on macOS)");
+#endif
+        const auto result = ::recv(socket.native->value, static_cast<char*>(buf), static_cast<int>(len), native_flags | MSG_OOB);
+#ifdef _WIN32
+        if (result < 0 && WSAGetLastError() == WSAEWOULDBLOCK) return fail(NET_EINVAL);
+#endif
+        return result >= 0 ? result : fail(native_error());
+    }
     const int result = native_transfer(*socket.native, flags, false, [&](int) {
         return ::recv(socket.native->value, static_cast<char*>(buf), static_cast<int>(len), native_flags);
     });
@@ -2298,7 +2312,7 @@ static int64_t ReceiveStream(int s, void* buf, size_t len, int flags) {
 }
 
 int64_t APS5_VABI sceNetRecv(int s, void* buf, size_t len, int flags) {
-    if ((flags & NET_MSG_WAITALL) != 0) return sceNetRecvfrom(s, buf, len, flags, nullptr, nullptr);
+    if ((flags & NET_MSG_WAITALL) != 0 && (flags & NET_MSG_OOB) == 0) return sceNetRecvfrom(s, buf, len, flags, nullptr, nullptr);
     const int64_t result = ReceiveStream(s, buf, len, flags);
     if (result >= 0 && IsPeerDescriptor(s)) NotImplemented_nid_no_patch(__func__);
     return result;

@@ -1,0 +1,5 @@
+# libSceNet
+
+## add Functional
+
+- [sceNetRecv](../../../core/libs/prx/libSceNet/Export.cpp) - connected TCP sockets support the `MSG_OOB` flag (`0x1`) as one immediate protocol receive, even with `MSG_WAITALL`. FreeBSD 11.4 [`soreceive_rcvoob`](https://github.com/freebsd/freebsd-src/blob/releng/11.4/sys/kern/uipc_socket.c) passes only `MSG_PEEK` to [`tcp_usr_rcvoob`](https://github.com/freebsd/freebsd-src/blob/releng/11.4/sys/netinet/tcp_usrreq.c); with no urgent byte it returns `EINVAL` or `EWOULDBLOCK`. The `EINVAL` no-data result was measured on PS5 12.40 for libkernel, not libSceNet. Windows returns WSAEWOULDBLOCK without a queued urgent byte; this maps to EINVAL, and the race where an urgent mark has arrived but its byte has not remains unmodeled. macOS urgent peek throws because XNU consumes the byte with `MSG_PEEK`; libSceNet recvfrom/recvmsg still reject MSG_OOB. Other host and console urgent-pointer/zero-length semantics remain unverified. PPSA38500 imports this export ([#27523](https://github.com/boykopovar/AnyPS5/discussions/27523)).
