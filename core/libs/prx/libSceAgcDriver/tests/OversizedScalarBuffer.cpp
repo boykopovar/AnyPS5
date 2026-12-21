@@ -62,7 +62,8 @@ int main() {
         Check(0u, 0xffffffffu, true, false, false);
         Check(16u, 16u, true, false, false);
         Check(16u, 0xffffffffu, true, true, false);
-        Check(16u, 0xffffffffu, false, false, false);
+        Check(16u, 0xffffffffu, false, false, true);
+        Check(16u, 16u, false, false, false);
         std::puts("oversized scalar buffer path tests passed");
         return 0;
     } catch (const std::exception& error) {
