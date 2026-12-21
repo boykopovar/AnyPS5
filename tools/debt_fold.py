@@ -267,9 +267,16 @@ def fold(root, write):
     states, claimed, problems = {}, {}, []
     for operation in operations:
         if operation.library not in states:
-            text = read_debt(root / debt_file(operation.library), debt_file(operation.library))
+            try:
+                text = read_debt(root / debt_file(operation.library), debt_file(operation.library))
+            except FoldError as error:
+                problems.append(str(error))
+                states[operation.library] = None
+                continue
             found, lines = spans(text)
             states[operation.library] = [lines, found]
+        if states[operation.library] is None:
+            continue
         if operation.kind != "add":
             try:
                 key = (operation.library, find(states[operation.library][1], operation))

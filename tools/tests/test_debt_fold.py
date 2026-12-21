@@ -82,6 +82,15 @@ class FoldTests(unittest.TestCase):
                 self.assertIn(f"{DEBT}:{line}:", errors.getvalue())
                 self.assertNotIn(str(self.root), errors.getvalue())
 
+    def test_fold_reports_decode_and_other_applicability_problems_together(self):
+        (self.root / "docs/dev/debt/libc.md").write_bytes(b"# libc technical debt\n\n\xff\n")
+        self.fragment("a", "# libc\n\n## add Silent stubs\n\n- [sceNew](link) (libc) - new\n")
+        self.fragment("b", "# libSceExample\n\n## remove ZZZ_NOT_THERE\n")
+        code, _, error = self.run_fold("--check")
+        self.assertEqual(code, 1)
+        self.assertIn("docs/dev/debt/libc.md:3:", error)
+        self.assertIn("docs/dev/debt/changes/b.md:", error)
+
     def write(self, name, text):
         path = self.root / name
         path.parent.mkdir(parents=True, exist_ok=True)
