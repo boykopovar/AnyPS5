@@ -6665,9 +6665,10 @@ bool StorageTexture::FlushPending(std::uint64_t address, std::size_t bytes, cons
         if (texture->readTrapped.load(std::memory_order_acquire)) trapped.push_back(texture.get());
     }
     const auto previousReason = std::exchange(flushReason, reason);
-    // An ordered skip only records the stores: nothing waits for them here, so a read-trapped
-    // image keeps its pages trapped until the resolver waits for the recorded store.
-    const auto previousUnwaited = std::exchange(unwaitedStore, unwaitedStore || orderedSkip);
+    // A refresh's ordered skip only records the stores: nothing waits for them here, so a
+    // read-trapped image keeps its pages trapped until the resolver waits for the recorded store.
+    // A label's ordered store lands before the label the CPU waits for, and releases the trap.
+    const auto previousUnwaited = std::exchange(unwaitedStore, unwaitedStore || (orderedSkip && Refreshing::Get() != nullptr));
     for (const auto& texture : flush) {
         try {
             // Only the pending layers the access overlaps are stored; the others stay pending (the
@@ -9806,10 +9807,11 @@ void StorageTexture::storeLayers(const std::vector<bool>& layers) {
     // A read-trapped image's results go to the import itself (after the shadowed units over the
     // span are published), never into a unit shadow nothing would publish before the CPU reads
     // the import. A store no access waits for (an eviction, a refresh, an explicit write-back, a
-    // FlushPending under an ordered skip) that is only recorded leaves the pages trapped: the next
-    // access resolves the trap, and the resolver waits for the pending writes before the pages become
-    // readable. Any other FlushPending store is waited for by the access that asked for it (the batch
-    // holding it is synced) and releases the trap.
+    // refresh's FlushPending under an ordered skip) that is only recorded leaves the pages trapped:
+    // the next access resolves the trap, and the resolver waits for the pending writes before the
+    // pages become readable. Any other FlushPending store is waited for by the access that asked for
+    // it (the batch holding it is synced) or lands before the label the CPU waits for, and releases
+    // the trap.
     const bool trapped = readTrapped.load(std::memory_order_acquire);
     struct ReleaseReadTrap {
         StorageTexture& texture;
