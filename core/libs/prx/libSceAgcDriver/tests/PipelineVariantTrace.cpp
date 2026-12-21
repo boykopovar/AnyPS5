@@ -792,6 +792,20 @@ void CheckBootModuleCap() {
     Require(fourth.OpenBootFile(file.path).find(" holds 5 modules of 1 program ") != std::string::npos, "a file of 5 modules was not read under the default limit");
 }
 
+void CheckRangeNames() {
+    Tracker tracker;
+    const std::uint64_t program = 0x30u;
+    const Constants first{{S::PackedStoreSwizzleModeBase, 0u}, {S::HalfBorderUnnormalizedBase + 1u, 0u}, {S::CompareReferenceFormatBase + 2u, 0u}};
+    const Constants second{{S::PackedStoreSwizzleModeBase, 1u}, {S::HalfBorderUnnormalizedBase + 1u, 1u}, {S::CompareReferenceFormatBase + 2u, 3u}};
+    RequireLine(tracker.Next(program, {1u, 100u, first}), "", "the first pipeline of the range-name program");
+    const auto line = tracker.Next(program, {1u, 100u, second});
+    Require(line.find("in 3 of 3 values:") != std::string::npos, "three differing range values were counted as: " + line);
+    for (const char* part : {" half-border-unnormalized[1] 0->0x1", " packed-store-swizzle-mode[0] 0->0x1", " compare-reference-format[2] 0->0x3"}) {
+        Require(line.find(part) != std::string::npos, std::string("the trace line did not name \"") + part + "\": " + line);
+    }
+    Require(line.find("mip-count") == std::string::npos, "a range value was traced as a mip count: " + line);
+}
+
 void CheckNamedValuesCap() {
     Tracker tracker;
     Constants first;
@@ -891,6 +905,7 @@ int main() {
         CheckBootLineCap();
         CheckBootMemory();
         CheckBootModuleCap();
+        CheckRangeNames();
         CheckNamedValuesCap();
         CheckLineCaps();
         CheckSmallModules();
