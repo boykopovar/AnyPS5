@@ -907,6 +907,25 @@ class ProgressTests(unittest.TestCase):
             code = progress.main(argv)
         return code, stdout.getvalue()
 
+    def test_shader_source_failure_names_the_scanned_root(self):
+        libraries, shaders = self.library_snapshot()
+        failure = progress.shader_scan.ScanError("no RdnaOpcode cases in the translator")
+        for arguments, expected_code in ((["--json", "--require-shader-source"], 2), (["--json"], 0)):
+            with self.subTest(arguments=arguments):
+                stderr = io.StringIO()
+                stdout = io.StringIO()
+                with patch.object(progress, "collect_libraries", return_value=libraries), \
+                        patch.object(progress, "collect_shaders", return_value=shaders), \
+                        patch.object(progress, "collect_shader_source", side_effect=failure), \
+                        patch("sys.stderr", stderr), patch("sys.stdout", stdout):
+                    try:
+                        code = progress.main(arguments)
+                    except SystemExit as error:
+                        code = error.code
+                self.assertEqual(code, expected_code)
+                self.assertIn(str(progress.ROOT), stderr.getvalue())
+                self.assertIn("no RdnaOpcode cases in the translator", stderr.getvalue())
+
     def test_module_filter_recomputes_library_totals(self):
         libraries, shaders = self.library_snapshot()
         selected = progress.select_libraries(libraries, ["libSceVideoOut", "libScePad", "libScePad"])

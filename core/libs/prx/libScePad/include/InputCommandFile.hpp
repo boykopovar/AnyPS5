@@ -115,6 +115,7 @@ public:
     const Input& Reported() const { return reported; }
 
     std::uint32_t Buttons(std::uint64_t now) { return Poll(now).buttons; }
+    bool Empty() const { return path.empty(); }
 
     std::uint32_t HeldThrough(std::uint64_t since, std::uint64_t now) const {
         if (events.empty() || since < started || now < since) return 0;
