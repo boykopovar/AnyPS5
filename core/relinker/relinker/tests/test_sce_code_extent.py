@@ -244,7 +244,7 @@ def root_rip_relative_jmp_after_code_fixture(root_tags):
     root = FUNCTION + FUNCTION_SIZE
     image[root:root + 0x30] = b"\x90" * 0x30
     image[root:root + len(RIP_REL_JMP_ENTRY)] = RIP_REL_JMP_ENTRY
-    image[root + 0x20:root + 0x20 + len(UNDECODABLE)] = UNDECODABLE
+    image[root + 0x20:root + 0x20 + len(TRAILING_DATA)] = TRAILING_DATA
     struct.pack_into("<Q", image, ROOT_ARRAY, root)
     tags = root_tags(root)
     count = struct.unpack_from("<Q", image, 120 + 32)[0] // 16
@@ -341,7 +341,7 @@ def main():
                 assert EXTRQ_ENTRY not in output and UNDECODABLE in output, name
             name = "sce-fini-rip-rel-jmp-after-code-" + system
             run(relinker, work, name, root_rip_relative_jmp_after_code_fixture(ROOT_TAGS["fini"]), flags=flags)
-            assert UNDECODABLE in (work / (name + ".out")).read_bytes(), name
+            assert TRAILING_DATA in (work / (name + ".out")).read_bytes(), name
             for name, sce_block in (("sce", True), ("sysv", False)):
                 built = fixture(sce_block=sce_block, gap_embedded_data=True)
                 run(relinker, work, name + "-gap-embedded-data-" + system, built, flags=flags)
