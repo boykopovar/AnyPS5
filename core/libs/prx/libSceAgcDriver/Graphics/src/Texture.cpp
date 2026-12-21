@@ -3923,6 +3923,33 @@ StorageTexture::BaselineMiss StorageTexture::baselineMiss(std::uint32_t unit) co
     return BaselineMiss::NoUnwatchHash;
 }
 
+namespace {
+
+std::vector<std::pair<std::uint64_t, std::uint64_t>> guestWritableRanges(std::uint64_t address, std::size_t bytes) {
+#if defined(__linux__) || defined(_WIN32)
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> trapped;
+    GuestWriteWatch::GuestWriteWatchReadTraps_nid_postfix(static_cast<std::uintptr_t>(address), bytes, +[](void* context, std::uintptr_t begin, std::uintptr_t end) { static_cast<std::vector<std::pair<std::uint64_t, std::uint64_t>>*>(context)->emplace_back(begin, end); }, &trapped);
+    auto ranges = GuestMemory::CommittedRanges(address, bytes, true);
+    if (trapped.empty()) return ranges;
+    for (const auto& [begin, end] : trapped) {
+        const auto low = std::max(begin, address);
+        const auto high = std::min(end, address + bytes);
+        if (low < high) ranges.emplace_back(low, high);
+    }
+    std::sort(ranges.begin(), ranges.end());
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> merged;
+    for (const auto& range : ranges) {
+        if (!merged.empty() && range.first <= merged.back().second) merged.back().second = std::max(merged.back().second, range.second);
+        else merged.push_back(range);
+    }
+    return merged;
+#else
+    return GuestMemory::CommittedRanges(address, bytes, true);
+#endif
+}
+
+}
+
 std::uint64_t StorageTexture::writableBytes(std::span<const std::pair<std::uint64_t, std::uint64_t>> writable, std::uint32_t unit) const {
     const auto from = layerBegin(unit);
     const auto to = from + layerBytes(unit);
@@ -3938,7 +3965,7 @@ std::uint64_t StorageTexture::writableBytes(std::span<const std::pair<std::uint6
 std::vector<StorageTexture::StoreDiscard> StorageTexture::discardedStores(std::uint32_t first, std::uint32_t last) const {
     if (first >= last || !discardingUnits.AnyIn(first, last - first)) return {};
     const auto begin = layerBegin(first);
-    const auto kept = withoutDiscarded(GuestMemory::CommittedRanges(begin, static_cast<std::size_t>(layerBegin(last - 1) + layerBytes(last - 1) - begin), true));
+    const auto kept = withoutDiscarded(guestWritableRanges(begin, static_cast<std::size_t>(layerBegin(last - 1) + layerBytes(last - 1) - begin)));
     std::vector<StoreDiscard> discards(trackedLayers, StoreDiscard::None);
     for (auto unit = first; unit < last; ++unit) {
         if (discardingUnits[unit]) discards[unit] = writableBytes(kept, unit) == 0 ? StoreDiscard::Whole : StoreDiscard::Partial;
@@ -5782,7 +5809,7 @@ void StorageTexture::markLayersPending(std::uint32_t first, std::uint32_t count)
         const auto begin = layerBegin(first);
         const auto bytes = static_cast<std::size_t>(layerBegin(first + count - 1) + layerBytes(first + count - 1) - begin);
         if (!GuestMemory::Accessible(reinterpret_cast<const void*>(begin), bytes, true)) {
-            const auto writable = GuestMemory::CommittedRanges(begin, bytes, true);
+            const auto writable = guestWritableRanges(begin, bytes);
             for (auto unit = first; unit < first + count; ++unit) {
                 if (writableBytes(writable, unit) == layerBytes(unit)) continue;
                 noteDiscarded(unit, writable);
