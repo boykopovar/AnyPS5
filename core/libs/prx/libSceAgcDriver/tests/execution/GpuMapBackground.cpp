@@ -294,6 +294,34 @@ void Joined(AgcDriver::VulkanDevice& device) {
     Unmap(first);
 }
 
+void Superseded(AgcDriver::VulkanDevice& device) {
+    const auto handle = device.Device();
+    Memory pool(8 * MappingBytes);
+    auto* held = pool.At(0);
+    auto* waiting = pool.At(4 * MappingBytes);
+    Memory used(MappingBytes);
+    const auto mapBefore = Made(ImportRequester::Map).made;
+    const auto countsBefore = Driver::MapImportCounters();
+    ArmHook();
+    Map(held, MappingBytes);
+    Require(WaitForHook(), "mapping passed by a refresh: the first import never started");
+    Map(waiting, MappingBytes);
+    Register(used.At(0), MappingBytes);
+    const bool filled = Fill(device, used.At(0), BlockBytes);
+    hookRelease = true;
+    Driver::DrainMapImports();
+    Require(!hookTimedOut, "mapping passed by a refresh: the first import was held past its limit");
+    Require(filled, "mapping passed by a refresh: the use that refreshes the imports failed");
+    Require(Imported(handle, held, MappingBytes), "mapping passed by a refresh: the mapping whose import a refresh passed was not imported");
+    Require(Imported(handle, waiting, MappingBytes), "mapping passed by a refresh: the queued mapping a refresh passed was not imported");
+    Require(Made(ImportRequester::Map).made == mapBefore + 2, "mapping passed by a refresh: the worker made " + std::to_string(Made(ImportRequester::Map).made - mapBefore) + " map imports instead of two");
+    const auto counts = Driver::MapImportCounters();
+    Require(counts.imported == countsBefore.imported + 2 && counts.skipped == countsBefore.skipped, "mapping passed by a refresh: the worker did not import both entries");
+    Unmap(used.At(0));
+    Unmap(waiting);
+    Unmap(held);
+}
+
 void Budget(AgcDriver::VulkanDevice& device) {
     const auto handle = device.Device();
     Memory memory(MappingBytes);
@@ -396,6 +424,7 @@ int main(int argc, char** argv) {
         if (mode == "--queued") Queued(*device);
         else if (mode == "--retire") Retire(*device);
         else if (mode == "--joined") Joined(*device);
+        else if (mode == "--superseded") Superseded(*device);
         else if (mode == "--budget") Budget(*device);
         else if (mode == "--synchronous") Synchronous(*device);
         else if (mode == "--shutdown") Shutdown();
