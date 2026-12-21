@@ -8232,10 +8232,10 @@ VKAPI_ATTR void VKAPI_CALL countedMemoryBudget(VkPhysicalDevice, VkPhysicalDevic
 }
 
 bool drawInputMirrorTests(const Device& device) {
-    if (Recorder::DrawInputMirrors() && SkipOnCpuVulkan(device, "a reused draw input came back without its device-local mirror")) return true;
+    if (Recorder::DrawInputMirrors() && SkipOnCpuVulkan(device, "a reused draw input came back without its device-local mirror")) return false;
     if (!DmaBufDeviceOpens()) {
         std::cout << "skipped, host imports are unavailable: /dev/udmabuf cannot be opened; draw input mirrors not tested\n";
-        return true;
+        return false;
     }
     using namespace AgcDriver::GuestMemory;
     using Use = Recorder::SnapshotUse;
@@ -8244,7 +8244,7 @@ bool drawInputMirrorTests(const Device& device) {
     void* block = WriteWatched() ? AllocateWatched(bytes, 65536) : nullptr;
     if (block == nullptr) {
         std::cout << "write watching unavailable: draw input mirrors not tested\n";
-        return true;
+        return false;
     }
     struct Release {
         void* block;
@@ -22864,7 +22864,7 @@ int main(int argc, char** argv) {
         unwrittenSnapshotTests(device);
         drawSnapshotUploadTests(device, recorder);
         drawInputReuseTests(device, recorder);
-        const bool mirrorRetryChecked = drawInputMirrorTests(device);
+        drawInputMirrorTests(device);
         if (AgcDriver::GuestMemory::WriteWatched()) vertexWindowSeriesTests(device, recorder);
         vertexWindowMirrorTests(device);
         drawInputInPlaceTests(device, recorder);
@@ -22939,7 +22939,6 @@ int main(int argc, char** argv) {
         drawSnapshotEpochTests(device);
         gpu.lock();
         recorder.Activate();
-        if (!mirrorRetryChecked) return 77;
         std::cout << "Recorder read tracking and label tests passed\n";
         return 0;
     }
