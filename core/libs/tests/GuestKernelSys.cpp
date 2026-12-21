@@ -71,6 +71,18 @@ int Error() {
     return *__error_nid_postfix();
 }
 
+template <typename Callable>
+bool Faults(const char* function, Callable&& callable) {
+    try {
+        callable();
+    } catch (const std::runtime_error& error) {
+        const char* message = error.what();
+        const std::size_t length = std::strlen(function);
+        return std::strncmp(message, function, length) == 0 && std::strstr(message, "faults on") != nullptr;
+    }
+    return false;
+}
+
 void ThreadAndSessionTests(int descriptor) {
     PthreadMutex mutex = nullptr;
     Require(scePthreadMutexIsowned(&mutex) == 0);
@@ -718,10 +730,12 @@ void CheckCondattrClock() {
     Require(scePthreadCondattrGetclock(&attr, &clock) == 0 && clock == Realtime);
     Require(scePthreadCondattrSetclock(&attr, Monotonic) == 0);
     Require(scePthreadCondattrGetclock(&attr, &clock) == 0 && clock == Monotonic);
-    Require(scePthreadCondattrGetclock(&attr, reinterpret_cast<KernelClockid*>(0x10)) == SCE_KERNEL_ERROR_EFAULT);
-    bool getclockThrew = false;
-    try { scePthreadCondattrGetclock(&attr, nullptr); } catch (const std::invalid_argument&) { getclockThrew = true; }
-    Require(getclockThrew);
+    bool unwritableFaulted = false;
+    try { scePthreadCondattrGetclock(&attr, reinterpret_cast<KernelClockid*>(0x10)); } catch (const std::runtime_error& error) { unwritableFaulted = std::strstr(error.what(), "called with an input the console module faults on") != nullptr; }
+    Require(unwritableFaulted);
+    bool nullFaulted = false;
+    try { scePthreadCondattrGetclock(&attr, nullptr); } catch (const std::runtime_error& error) { nullFaulted = std::strstr(error.what(), "called with an input the console module faults on") != nullptr; }
+    Require(nullFaulted);
     Require(scePthreadCondattrDestroy(&attr) == 0 && attr == nullptr);
     clock = -1;
     Require(scePthreadCondattrGetclock(&attr, &clock) == SCE_KERNEL_ERROR_EINVAL && clock == -1);
@@ -960,7 +974,7 @@ void CheckAmmMapperCalls() {
     std::array<std::uint64_t, 8> param{};
     param.fill(0xAAAAAAAAAAAAAAAAull);
     Require(sceKernelMapperGetParam(nullptr) == SCE_KERNEL_ERROR_EINVAL);
-    Require(sceKernelMapperGetParam(reinterpret_cast<std::uint64_t*>(0x10)) == SCE_KERNEL_ERROR_EFAULT);
+    Require(Faults("sceKernelMapperGetParam", [] { sceKernelMapperGetParam(reinterpret_cast<std::uint64_t*>(0x10)); }));
     param[0] = 0x39;
     Require(sceKernelMapperGetParam(param.data()) == SCE_KERNEL_ERROR_EINVAL && param[0] == 0x39 && param[1] == 0xAAAAAAAAAAAAAAAAull);
     param[0] = 0x28;
@@ -1194,6 +1208,10 @@ void DirectoryRenameTests(const std::filesystem::path& parent) {
     Require(fchdir_nid_postfix(target) == 0 && readMarker(-100) == 'o');
     Require(chdir_nid_postfix(previous) == 0);
     Require(mkdirat_nid_postfix(target, "created", 0755) == 0);
+#ifndef _WIN32
+    Require(mkfifoat_nid_postfix(-100, (moved / "pipe").string().c_str(), 0600) == 0 && std::filesystem::is_fifo(moved / "pipe"));
+    Require(std::filesystem::remove(moved / "pipe"));
+#endif
     Require(std::filesystem::is_directory(moved / "created") && !std::filesystem::exists(original / "created"));
     Require(unlinkat_nid_postfix(duplicate, "created", 0x800) == 0);
     Require(sceKernelRename(moved.string().c_str(), twice.string().c_str()) == 0);
@@ -1287,9 +1305,9 @@ static void CheckKqueueFromEqueue() {
     const KernelEvent change{9, -11, 0x0001, 0, 0, nullptr};
     Require(kevent_nid_postfix(kq, &change, 1, nullptr, 0, nullptr) == 0);
     Require(sceKernelGetKqueueFromEqueue(eq, nullptr) == static_cast<int>(0x80020016));
-    errno = 71;
-    Require(sceKernelGetKqueueFromEqueue(eq, reinterpret_cast<int*>(0x10)) == static_cast<int>(0x80020016));
-    Require(errno == 71);
+    bool unwritableFaulted = false;
+    try { sceKernelGetKqueueFromEqueue(eq, reinterpret_cast<int*>(0x10)); } catch (const std::runtime_error& error) { unwritableFaulted = std::strstr(error.what(), "called with an input the console module faults on") != nullptr; }
+    Require(unwritableFaulted);
     Require(sceKernelDeleteEqueue(eq) == 0);
 }
 

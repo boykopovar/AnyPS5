@@ -3,6 +3,7 @@
 #include <array>
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstddef>
@@ -10,8 +11,6 @@
 #include <limits>
 #include <mutex>
 #include <stdexcept>
-#include <unordered_map>
-#include <unordered_set>
 #include <utility>
 #include <vector>
 #include "SceTypes.hpp"
@@ -48,6 +47,7 @@ constexpr int RUDP_ERROR_NO_EVENT_HANDLER = static_cast<int>(0x80770022u);
 constexpr uint8_t RUDP_MUXMODE_P2P = 1;
 constexpr uint8_t RUDP_MUXMODE_SERVER = 2;
 constexpr uint16_t RUDP_AUTO_VPORT_BASE = 0x2710;
+constexpr int RUDP_EVENT_SOCKET_RELEASED = 2;
 constexpr std::size_t RUDP_AUTO_VPORT_COUNT = 0x10000 - RUDP_AUTO_VPORT_BASE;
 constexpr int RUDP_MAX_BACKLOG = 0x80;
 constexpr std::uint32_t RUDP_GETSOCKNAME_LENGTH = 0x10;
@@ -56,6 +56,10 @@ constexpr int RUDP_POLL_OP_ADD = 1;
 constexpr int RUDP_POLL_OP_MODIFY = 2;
 constexpr int RUDP_POLL_OP_REMOVE = 3;
 constexpr uint64_t RUDP_POLL_WAIT_MAX_USEC = static_cast<uint64_t>(std::numeric_limits<int64_t>::max() / 2000);
+constexpr uint64_t RUDP_PROCESS_EVENTS_SLACK_USEC = 125;
+constexpr uint64_t RUDP_PROCESS_EVENTS_SLEEP_USEC = 1000000;
+constexpr uint64_t RUDP_PROCESS_EVENTS_MAX_DEADLINE_USEC =
+    static_cast<uint64_t>(std::numeric_limits<uint32_t>::max()) + RUDP_PROCESS_EVENTS_SLACK_USEC;
 
 constexpr int RUDP_POOL_MIN_SIZE = 0xC58;
 constexpr std::uintptr_t RUDP_POOL_ALIGNMENT = 8;
@@ -117,6 +121,118 @@ constexpr std::array<uint32_t, 21> DefaultContextOptions() {
 
 std::mutex g_mutex;
 bool g_inited = false;
+template <typename K, typename V>
+class FlatSortedMap {
+public:
+    using Entry = std::pair<K, V>;
+    using iterator = typename std::vector<Entry>::iterator;
+    using const_iterator = typename std::vector<Entry>::const_iterator;
+
+    bool empty() const noexcept { return items_.empty(); }
+    std::size_t size() const noexcept { return items_.size(); }
+    void clear() noexcept { items_.clear(); }
+    iterator begin() noexcept { return items_.begin(); }
+    iterator end() noexcept { return items_.end(); }
+    const_iterator begin() const noexcept { return items_.begin(); }
+    const_iterator end() const noexcept { return items_.end(); }
+
+    iterator find(const K& key) noexcept {
+        if (items_.size() <= 16) {
+            for (auto it = items_.begin(); it != items_.end(); ++it) {
+                if (it->first == key) return it;
+                if (it->first > key) return items_.end();
+            }
+            return items_.end();
+        }
+        auto it = std::lower_bound(items_.begin(), items_.end(), key, [](const Entry& a, const K& b) { return a.first < b; });
+        return (it != items_.end() && it->first == key) ? it : items_.end();
+    }
+
+    const_iterator find(const K& key) const noexcept {
+        if (items_.size() <= 16) {
+            for (auto it = items_.begin(); it != items_.end(); ++it) {
+                if (it->first == key) return it;
+                if (it->first > key) return items_.end();
+            }
+            return items_.end();
+        }
+        auto it = std::lower_bound(items_.begin(), items_.end(), key, [](const Entry& a, const K& b) { return a.first < b; });
+        return (it != items_.end() && it->first == key) ? it : items_.end();
+    }
+
+    std::size_t count(const K& key) const noexcept { return find(key) != items_.end() ? 1u : 0u; }
+    bool contains(const K& key) const noexcept { return find(key) != items_.end(); }
+
+    template <typename... Args>
+    std::pair<iterator, bool> emplace(const K& key, Args&&... args) {
+        auto it = std::lower_bound(items_.begin(), items_.end(), key, [](const Entry& a, const K& b) { return a.first < b; });
+        if (it != items_.end() && it->first == key) return {it, false};
+        it = items_.emplace(it, key, V(std::forward<Args>(args)...));
+        return {it, true};
+    }
+
+    V& operator[](const K& key) {
+        auto it = std::lower_bound(items_.begin(), items_.end(), key, [](const Entry& a, const K& b) { return a.first < b; });
+        if (it == items_.end() || it->first != key) it = items_.emplace(it, key, V{});
+        return it->second;
+    }
+
+    iterator erase(const_iterator it) { return items_.erase(it); }
+
+    std::size_t erase(const K& key) {
+        auto it = find(key);
+        if (it == items_.end()) return 0u;
+        items_.erase(it);
+        return 1u;
+    }
+
+    void merge(FlatSortedMap& src) {
+        for (auto it = src.items_.begin(); it != src.items_.end();) {
+            if (emplace(it->first, std::move(it->second)).second) {
+                it = src.items_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+
+private:
+    std::vector<Entry> items_;
+};
+
+template <typename K>
+class FlatSortedSet {
+public:
+    bool empty() const noexcept { return items_.empty(); }
+    void clear() noexcept { items_.clear(); }
+
+    std::size_t count(const K& key) const noexcept {
+        if (items_.size() <= 16) {
+            for (const K& item : items_) {
+                if (item == key) return 1u;
+                if (item > key) return 0u;
+            }
+            return 0u;
+        }
+        return std::binary_search(items_.begin(), items_.end(), key) ? 1u : 0u;
+    }
+
+    void insert(const K& key) {
+        auto it = std::lower_bound(items_.begin(), items_.end(), key);
+        if (it == items_.end() || *it != key) items_.insert(it, key);
+    }
+
+    std::size_t erase(const K& key) {
+        auto it = std::lower_bound(items_.begin(), items_.end(), key);
+        if (it == items_.end() || *it != key) return 0u;
+        items_.erase(it);
+        return 1u;
+    }
+
+private:
+    std::vector<K> items_;
+};
+
 bool g_internal_io_thread_enabled = false;
 uint16_t g_max_segment_size = RUDP_MAX_SEGMENT_SIZE;
 int g_next_ctx = 0;
@@ -130,24 +246,26 @@ struct RudpContext {
     int backlog = 0;
     std::array<uint32_t, 21> options = DefaultContextOptions();
 };
-std::unordered_map<int, RudpContext> g_ctx;
-GuestRudpEventHandler g_handler = nullptr;
+FlatSortedMap<int, RudpContext> g_ctx;
+GuestRudpSocketEventHandler g_handler = nullptr;
 void* g_handler_arg = nullptr;
+std::uint64_t g_handler_registration = 0;
 struct RudpSocket {
     uint8_t muxMode = 0;
     int contexts = 0;
-    std::unordered_set<uint16_t> vports;
+    FlatSortedSet<uint16_t> vports;
     uint16_t lastVport = RUDP_AUTO_VPORT_BASE;
 };
-std::unordered_map<int, RudpSocket> g_sockets;
+FlatSortedMap<int, RudpSocket> g_sockets;
 std::vector<std::pair<int, uint16_t>> g_held_bindings;
+std::vector<int> g_released_sockets;
 TimedWait::Condition g_accept_changed;
 int g_accept_waiters = 0;
 bool g_ending = false;
 
 struct RudpPoll {
     std::size_t capacity;
-    std::unordered_map<int, uint16_t> entries;
+    FlatSortedMap<int, uint16_t> entries;
     int waiters = 0;
     int draining = 0;
     uint64_t cancels = 0;
@@ -155,8 +273,8 @@ struct RudpPoll {
 };
 
 int g_next_poll = 1;
-std::unordered_map<int, RudpPoll> g_polls;
-std::unordered_map<int, int> g_polls_leaving;
+FlatSortedMap<int, RudpPoll> g_polls;
+FlatSortedMap<int, int> g_polls_leaving;
 TimedWait::Condition g_polls_changed;
 
 struct RudpPollWaitRegistration {
@@ -214,6 +332,7 @@ void release_binding(int socketId, uint16_t vport) {
     socket->second.vports.erase(vport);
     if (--socket->second.contexts == 0) {
         g_sockets.erase(socket);
+        if (std::find(g_released_sockets.begin(), g_released_sockets.end(), socketId) == g_released_sockets.end()) g_released_sockets.push_back(socketId);
     }
 }
 
@@ -285,7 +404,7 @@ int APS5_VABI sceRudpEnd(void) {
     if (!g_inited) {
         return RUDP_ERROR_NOT_INITIALIZED;
     }
-    std::unordered_map<int, int> leaving;
+    FlatSortedMap<int, int> leaving;
     for (const auto& [id, poll] : g_polls) {
         if (const int inside = waiters_inside(poll)) leaving.emplace(id, inside);
     }
@@ -295,8 +414,10 @@ int APS5_VABI sceRudpEnd(void) {
     g_polls.clear();
     g_handler = nullptr;
     g_handler_arg = nullptr;
+    ++g_handler_registration;
     g_sockets.clear();
     g_held_bindings.clear();
+    g_released_sockets.clear();
     g_polls_leaving.merge(leaving);
     g_polls_changed.NotifyAll();
     g_accept_changed.NotifyAll();
@@ -342,7 +463,7 @@ int APS5_VABI sceRudpEnableInternalIOThread2(uint32_t stack_size, uint32_t prior
     return enable_internal_io_thread();
 }
 
-int APS5_VABI sceRudpSetEventHandler(GuestRudpEventHandler handler, void* arg) {
+int APS5_VABI sceRudpSetEventHandler(GuestRudpSocketEventHandler handler, void* arg) {
     std::lock_guard<std::mutex> lk(g_mutex);
     if (!g_inited) {
         return RUDP_ERROR_NOT_INITIALIZED;
@@ -352,6 +473,7 @@ int APS5_VABI sceRudpSetEventHandler(GuestRudpEventHandler handler, void* arg) {
     }
     g_handler = handler;
     g_handler_arg = arg;
+    ++g_handler_registration;
     return 0;
 }
 
@@ -609,18 +731,50 @@ int APS5_VABI sceRudpNetFlush(void) {
 }
 
 int APS5_VABI sceRudpProcessEvents(std::uint64_t timeout) {
-    std::lock_guard<std::mutex> lk(g_mutex);
+    std::unique_lock<std::mutex> lk(g_mutex);
     if (!g_inited) {
         return RUDP_ERROR_NOT_INITIALIZED;
     }
     if (g_internal_io_thread_enabled) {
         return RUDP_ERROR_INTERNAL_IO_THREAD_ENABLED;
     }
+    const auto start = std::chrono::steady_clock::now();
     for (const auto& [socketId, vport] : g_held_bindings) {
         release_binding(socketId, vport);
     }
     g_held_bindings.clear();
-    return 0;
+    std::vector<int> released;
+    for (const int socketId : g_released_sockets) {
+        if (!g_sockets.contains(socketId)) released.push_back(socketId);
+    }
+    g_released_sockets.clear();
+    const auto handler = g_handler;
+    void* const arg = g_handler_arg;
+    const std::uint64_t registration = g_handler_registration;
+    for (const int socketId : released) {
+        if (handler == nullptr || g_handler_registration != registration) break;
+        lk.unlock();
+        handler(RUDP_EVENT_SOCKET_RELEASED, socketId, nullptr, 0, nullptr, 0, arg);
+        lk.lock();
+    }
+    if (timeout == 0) {
+        return 0;
+    }
+    for (;;) {
+        const auto elapsed = static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start).count());
+        const std::uint64_t counted = timeout <= RUDP_PROCESS_EVENTS_MAX_DEADLINE_USEC
+            ? elapsed
+            : static_cast<std::uint32_t>(elapsed);
+        if (counted + RUDP_PROCESS_EVENTS_SLACK_USEC >= timeout) {
+            return 0;
+        }
+        const std::uint64_t remaining = timeout - counted - RUDP_PROCESS_EVENTS_SLACK_USEC;
+        const std::uint64_t sleepUsec = std::min(remaining, RUDP_PROCESS_EVENTS_SLEEP_USEC);
+        lk.unlock();
+        TimedWait::SleepNanos(sleepUsec * 1000u);
+        lk.lock();
+    }
 }
 
 int APS5_VABI sceRudpNetReceived(int socketId, const void* data, std::size_t dataSize, const void* sourceAddress, std::uint32_t sourceAddressSize) {

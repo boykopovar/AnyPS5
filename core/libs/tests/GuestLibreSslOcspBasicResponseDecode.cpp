@@ -11,6 +11,7 @@
 #include <initializer_list>
 #include <source_location>
 #include <stdexcept>
+#include <string>
 #include <type_traits>
 #include <unordered_map>
 #include <vector>
@@ -660,7 +661,10 @@ void TestAllocationFailures() {
 template<typename TAction> void RequireRejected(TAction action, std::source_location location = std::source_location::current()) {
     errno = 71;
     bool rejected = false;
-    try { action(); } catch (const std::runtime_error&) { rejected = errno == 71; }
+    try { action(); } catch (const std::runtime_error& error) {
+        const std::string message = error.what();
+        rejected = message.starts_with("OCSP_response_get1_basic_nid_postfix") && message.find("faults on") != std::string::npos && errno == 71;
+    }
     Require(rejected, location);
 }
 
@@ -704,6 +708,7 @@ private:
 void TestUnreadablePointers() {
     auto* const unmapped = reinterpret_cast<void*>(0x10);
     RequireRejected([&] { OCSP_response_get1_basic_nid_postfix(static_cast<LibreSslOcspResponse*>(unmapped)); });
+    RequireRejected([] { OCSP_response_get1_basic_nid_postfix(nullptr); });
     auto* response = Decode(Raw(GoodEc, sizeof(GoodEc)));
     auto* bytes = static_cast<LibreSslOcspResponseBytes*>(response->responseBytes);
     void* const savedBytes = response->responseBytes;
@@ -720,6 +725,13 @@ void TestUnreadablePointers() {
     bytes->response = static_cast<Asn1String*>(unmapped);
     RequireRejected([&] { OCSP_response_get1_basic_nid_postfix(response); });
     bytes->response = savedOctets;
+    bytes->response = nullptr;
+    RequireRejected([&] { OCSP_response_get1_basic_nid_postfix(response); });
+    bytes->response = savedOctets;
+    unsigned char* const savedOctetData = savedOctets->data;
+    savedOctets->data = nullptr;
+    RequireRejected([&] { OCSP_response_get1_basic_nid_postfix(response); });
+    savedOctets->data = savedOctetData;
     Require(live.size() == before);
 
     GuardedPage typePage;
