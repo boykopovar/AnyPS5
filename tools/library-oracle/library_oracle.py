@@ -205,11 +205,17 @@ def main(argv=None):
     parser.add_argument("--known", type=Path, default=HERE / "known.tsv")
     parser.add_argument("--timeout", type=positive_seconds, default=60)
     parser.add_argument("--write-known", action="store_true", help="record every current finding in the known file, keeping existing reasons")
+    parser.add_argument("--fetch-only", action="store_true", help="download and verify the measurements without replaying them")
     args = parser.parse_args(argv)
     unknown = sorted(set(args.families) - set(FAMILIES))
     if unknown:
         parser.error(f"unknown families: {', '.join(unknown)}")
     families = args.families or sorted(FAMILIES)
+    if args.fetch_only:
+        cache = cache_directory(os.environ)
+        for family in families:
+            print(fetch(family, cache))
+        return 0
     modules = args.modules or args.build / "core" / "libs" / "libs" / "unpatched"
     binary = args.replay or default_replay(args.build)
     known = load_known(args.known)
