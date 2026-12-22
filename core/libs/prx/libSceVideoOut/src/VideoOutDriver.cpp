@@ -87,7 +87,7 @@ bool paceFlip(FlipRequest& req) {
 }
 
 std::uint32_t resolutionIndex(std::uint32_t width, std::uint32_t height) {
-    return (width >= 3840 || height >= 2160) ? VIDEO_OUT_RESOLUTION_2160P : VIDEO_OUT_RESOLUTION_1080P;
+    return (width >= 2560 && height >= 1440) ? VIDEO_OUT_RESOLUTION_2160P : VIDEO_OUT_RESOLUTION_1080P;
 }
 
 std::optional<std::uint32_t> configuredResolution() {
@@ -499,7 +499,7 @@ int VideoOutDriver::Open(int busType) {
         }
         if (previous == settled) break;
         lock.unlock();
-        AgcDriverWaitIdle_nid_postfix();
+        AgcDriverWaitForVideoOutReopen_nid_no_patch(static_cast<std::uint32_t>(handle), reinterpret_cast<std::uint64_t>(previous->bufferLabels.data()), sizeof(previous->bufferLabels));
         lock.lock();
     }
     uint64_t generation = 1;
@@ -958,7 +958,11 @@ void VideoOutDriver::presentLoop(std::stop_token token, std::promise<void>& star
             }
             ModalDialogSetPresenter_nid_postfix(window.Handle() != nullptr);
             pollHostHdr();
-            OnMainThread([&] { mouseInput->UpdateCapture(!padInput->MouseModeEnabled()); });
+            OnMainThread([&] {
+                const auto handle = window.Handle();
+                const bool windowFocused = handle != nullptr && (SDL_GetWindowFlags(handle) & SDL_WINDOW_INPUT_FOCUS) != 0;
+                mouseInput->UpdateCapture(!padInput->MouseModeEnabled(), windowFocused);
+            });
             if (current) {
                 require(current->timing != nullptr, "missing presentation timing");
                 const auto dequeued = AgcDriver::FrameTiming::Clock::now();
