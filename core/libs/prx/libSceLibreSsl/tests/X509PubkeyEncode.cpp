@@ -9,6 +9,10 @@
 #include <cstring>
 #include <stdexcept>
 #include <vector>
+#ifndef _WIN32
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -99,6 +103,23 @@ void Run() {
     Require(allocated != nullptr, "allocated encoding");
     Require(std::memcmp(allocated, Expected.data(), Expected.size()) == 0, "allocated encoding matches");
     free_nid_postfix(allocated);
+#ifndef _WIN32
+    const auto pageSize = static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
+    void* mapped = mmap(nullptr, pageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    Require(mapped != MAP_FAILED, "a mapped output pointer slot");
+    auto* outputSlot = static_cast<unsigned char**>(mapped);
+    *outputSlot = nullptr;
+    Require(mprotect(mapped, pageSize, PROT_READ) == 0, "a read-only output pointer slot");
+    bool refused = false;
+    try {
+        i2d_X509_PUBKEY_nid_postfix(&key, outputSlot);
+    } catch (const std::exception&) {
+        refused = true;
+    }
+    Require(refused, "an unwritable output pointer throws");
+    Require(allocations == baseline, "a failed output pointer publication frees the new output");
+    munmap(mapped, pageSize);
+#endif
 
     std::array<unsigned char, 32> buffer{};
     unsigned char* cursor = buffer.data();

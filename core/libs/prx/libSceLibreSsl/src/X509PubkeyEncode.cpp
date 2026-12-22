@@ -195,18 +195,21 @@ int APS5_VABI i2d_X509_PUBKEY_nid_postfix(const LibreSslX509Pubkey* guestKey, un
     errno = savedErrno;
     if (!readable) throw std::invalid_argument("i2d_X509_PUBKEY: unreadable output pointer");
     unsigned char* next = nullptr;
+    unsigned char* allocated = nullptr;
     if (target) {
         if (!GuestCopyOut_nid_no_patch(target, encoded.data(), encoded.size()))
             throw std::invalid_argument("i2d_X509_PUBKEY: unwritable output buffer");
         next = target + encoded.size();
     } else {
-        auto* allocated = static_cast<unsigned char*>(malloc_nid_postfix(encoded.size()));
+        allocated = static_cast<unsigned char*>(malloc_nid_postfix(encoded.size()));
         if (!allocated) return -1;
         std::memcpy(allocated, encoded.data(), encoded.size());
         next = allocated;
     }
-    if (!GuestCopyOut_nid_no_patch(output, &next, sizeof(next)))
+    if (!GuestCopyOut_nid_no_patch(output, &next, sizeof(next))) {
+        if (allocated) free_nid_postfix(allocated);
         throw std::invalid_argument("i2d_X509_PUBKEY: unwritable output pointer");
+    }
     return length;
 }
 
