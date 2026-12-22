@@ -1,6 +1,6 @@
 # Kumanda, klavye ve fare girdisi
 
-AnyPS5, yerleşik klavye ve fare bağlamalarının yanı sıra SDL ile eşlenmiş oyun kumandalarını kabul eder. Aynı anda en fazla 4 kumanda desteklenir. İlk bağlanan kumanda Oyuncu 1'e atanır ve klavye ve fare girdisiyle birleştirilir; ek kumandalar sırayla Oyuncu 2, 3 ve 4'e atanır (`libSceUserService` kullanıcılarıyla eşleşir). SDL'nin tanıdığı Xbox tarzı kumandalar ve PlayStation kumandaları standart PS düğme yerleşimini kullanır; çubuklar ve analog tetikler olduğu gibi aktarılır ve kumandalar oyun çalışırken dinamik olarak takılıp çıkarılabilir. AnyPS5, hiçbir yapılandırma dosyası yokken yerleşik girdi bağlamalarını kullanır. Girdi bağlamalarını değiştirmek için, oluşturulan oyun çalıştırılabilir dosyasının yanında `anyps5-input.ini` oluşturun. Başka bir yoldaki dosyayı kullanmak için `ANYPS5_INPUT_CONFIG` ayarlayın. Hem oyun dizini hem de bu yol `ü` veya `日本` gibi her türlü karakteri içerebilir. `ANYPS5_PAD_PORT0_STATE=controller` ile klavye ve fare girdisi oyuna yalnızca Oyuncu 1'e bir kumanda bağlıyken ulaşır; bkz. [Kumanda bağlantısı ve kullanıcı 0](USAGE.tr.md#kumanda-bağlantısı-ve-kullanıcı-0).
+AnyPS5, yerleşik klavye ve fare bağlamalarının yanı sıra SDL ile eşlenmiş oyun kumandalarını kabul eder. Aynı anda en fazla 4 kumanda desteklenir. Varsayılan olarak kumandalar algılanma sırasıyla 1 ile 4 arasındaki oyuncu yuvalarına atanır (`libSceUserService` kullanıcıları). Yalnızca Oyuncu 1'in girdisi klavye ve fareyle birleştirilir. Seri numarasına göre yuva ayırmak için [kararlı oyuncu atamasına](#kararlı-oyuncu-ataması) bakın. SDL'nin tanıdığı Xbox tarzı kumandalar ve PlayStation kumandaları standart PS düğme yerleşimini kullanır; çubuklar ve analog tetikler olduğu gibi aktarılır ve kumandalar oyun çalışırken dinamik olarak takılıp çıkarılabilir. AnyPS5, hiçbir yapılandırma dosyası yokken yerleşik girdi bağlamalarını kullanır. Girdi bağlamalarını değiştirmek için, oluşturulan oyun çalıştırılabilir dosyasının yanında `anyps5-input.ini` oluşturun. Başka bir yoldaki dosyayı kullanmak için `ANYPS5_INPUT_CONFIG` ayarlayın. Hem oyun dizini hem de bu yol `ü` veya `日本` gibi her türlü karakteri içerebilir. `ANYPS5_PAD_PORT0_STATE=controller` ile klavye ve fare girdisi oyuna yalnızca Oyuncu 1'e bir kumanda bağlıyken ulaşır; bkz. [Kumanda bağlantısı ve kullanıcı 0](USAGE.md#kumanda-bağlantısı-ve-kullanıcı-0).
 
 Xbox yerleşimli bir kumanda için A/B/X/Y düğmeleri Cross/Circle/Square/Triangle'a, LB/RB düğmeleri L1/R1'e ve LT/RT düğmeleri analog L2/R2'ye eşlenir. Start, Options'a eşlenir. Yön tuşu (D-pad) ve çubuğa basma düğmeleri desteklenir. Bir PlayStation kumandasında dokunmatik yüzey tıklamaları ve dokunmatik yüzeydeki en fazla iki parmağın konumları iletilir. Diğer kumandalarda View (Back), dokunmatik yüzeye tam ortasından basar.
 
@@ -19,7 +19,7 @@ Pencere kısayol tuşları (`ToggleFullscreen`, `TogglePerformanceOverlay`, `Scr
 
 Oyun kumandası bağlamaları otomatik olarak etkinleştirilir. Klavye ve fare geçersiz kılmaları, [kumanda düğmesi yeniden eşlemeden](#kumanda-düğmesi-yeniden-eşleme) bağımsız olarak uygulanır.
 
-Desteklenen eylemler `Cross`, `Circle`, `Triangle`, `Square`, `L1`, `R1`, `L2`, `R2`, `L3`, `R3`, `Options`, `Up`, `Right`, `Down`, `Left`, `LeftStickLeft`, `LeftStickRight`, `LeftStickUp`, `LeftStickDown`, `RightStickLeft`, `RightStickRight`, `RightStickUp`, `RightStickDown`, `TouchLeft`, `TouchRight`, `StickModifier`, `Shake`, `ToggleMouse`, `ToggleFullscreen` (F11), `TogglePerformanceOverlay` (F10, [performans katmanı](USAGE.tr.md#performans-katmanı-overlay)), `Screenshot` (F12, bir sonraki görüntülenen kareyi [ekran görüntüleri](USAGE.tr.md#ekran-görüntüleri) bölümünde açıklandığı gibi kaydeder) ve `ShowPadStatus`'tür (F9, [kumanda durum panelini](USAGE.tr.md#kumanda-durum-paneli) birkaç saniye gösterir). `ToggleFullscreen`, `TogglePerformanceOverlay`, `Screenshot` ve `ShowPadStatus` ayrıca `PAD:` akorlarını kabul eder.
+Desteklenen eylemler `Cross`, `Circle`, `Triangle`, `Square`, `L1`, `R1`, `L2`, `R2`, `L3`, `R3`, `Options`, `Up`, `Right`, `Down`, `Left`, `LeftStickLeft`, `LeftStickRight`, `LeftStickUp`, `LeftStickDown`, `RightStickLeft`, `RightStickRight`, `RightStickUp`, `RightStickDown`, `TouchLeft`, `TouchRight`, `StickModifier`, `Shake`, `ToggleMouse`, `ToggleFullscreen` (F11), `ToggleBorderless` (F2, [USAGE](USAGE.md) belgesinde açıklandığı gibi normal ve kenarlıksız pencere arasında geçiş yapar), `TogglePerformanceOverlay` (F10, [performans katmanı](USAGE.md#performans-katmanı-overlay)), `Screenshot` (F12, bir sonraki görüntülenen kareyi [ekran görüntüleri](USAGE.md#ekran-görüntüleri) bölümünde açıklandığı gibi kaydeder) ve `ShowPadStatus`'tür (F9, [kumanda durum panelini](USAGE.md#kumanda-durum-paneli) birkaç saniye gösterir). `ToggleFullscreen`, `TogglePerformanceOverlay`, `Screenshot` ve `ShowPadStatus` ayrıca `PAD:` akorlarını kabul eder. `ToggleBorderless` yalnızca klavye tuşlarını kabul eder.
 
 ### SDL kumanda algılama ve düzeni
 
@@ -38,7 +38,7 @@ Linux'ta değişkeni oyun işlemi için ayarlayın.
 SDL_GAMECONTROLLERCONFIG_FILE="$PWD/gamecontrollerdb.txt" ./app.elf
 ```
 
-[Kumanda durum panelini](USAGE.tr.md#kumanda-durum-paneli) denetlemek için F9'a basın. SDL dosyayı açılışta yükler. Eşleşen bir dosya girdisi SDL'nin yerleşik eşlemesinin yerini alır ve doğrudan `SDL_GAMECONTROLLERCONFIG` içinde ayarlanan bir eşleme dosyadan önceliklidir. `anyps5-input.ini` içindeki `SDLButton:` girdileri sonra ortaya çıkan SDL düğmelerini PlayStation düğmelerine atar.
+[Kumanda durum panelini](USAGE.md#kumanda-durum-paneli) denetlemek için F9'a basın. SDL dosyayı açılışta yükler. Eşleşen bir dosya girdisi SDL'nin yerleşik eşlemesinin yerini alır ve doğrudan `SDL_GAMECONTROLLERCONFIG` içinde ayarlanan bir eşleme dosyadan önceliklidir. `anyps5-input.ini` içindeki `SDLButton:` girdileri sonra ortaya çıkan SDL düğmelerini PlayStation düğmelerine atar.
 
 ### Kumanda düğmesi yeniden eşleme
 
@@ -60,11 +60,11 @@ Dosya ya da oyunun profili değiştiğinde otomatik olarak yeniden yüklemek iç
 
 `ShowPadStatus`'e ve başka bir eyleme bağlanmış bir tuş, diğer her eylemde olduğu gibi ikisini de tetikler. F9, `ShowPadStatus`'ün yerleşik tuşudur: `Screenshot`'ı, `TogglePerformanceOverlay`'i ya da başka bir eylemi F9'a taşıdıysanız, `ShowPadStatus`'ü de kullanmadığınız bir tuşa bağlayın; aksi halde her basış kumanda durum panelini de gösterir. [Web yapılandırıcı](#web-yapılandırıcı), iki eylemin paylaştığı bir tuş için uyarır.
 
-Üç eylem daha ana bilgisayarın çıkış ses düzeyini kontrol eder: `VolumeDown` (F5), `VolumeUp` (F6) ve `ToggleMute` (F8); [ana bilgisayar ses düzeyi ve sessize alma](USAGE.tr.md#ana-bilgisayar-ses-düzeyi-ve-sessize-alma) bölümünde açıklanmıştır. Bunlar da `PAD:` akorlarını kabul eder.
+Üç eylem daha ana bilgisayarın çıkış ses düzeyini kontrol eder: `VolumeDown` (F5), `VolumeUp` (F6) ve `ToggleMute` (F8); [ana bilgisayar ses düzeyi ve sessize alma](USAGE.md#ana-bilgisayar-ses-düzeyi-ve-sessize-alma) bölümünde açıklanmıştır. Bunlar da `PAD:` akorlarını kabul eder.
 
 ### Varsayılan bağlamalar
 
-`anyps5-input.ini` olmadan ya da dosyanın anmadığı eylemler için bu bağlamalar geçerlidir:
+Paylaşılan dosya veya geçerli uygulamanın [profili](#oyun-başına-profiller) bir eylemi değiştirmedikçe yerleşik bağlamalar geçerlidir.
 
 | Eylem | Klavye ve fare |
 |--------|--------------------|
@@ -86,6 +86,7 @@ Dosya ya da oyunun profili değiştiğinde otomatik olarak yeniden yüklemek iç
 | `Shake` | X (basılı tutulduğu sürece sallanan bir ivme ve açısal hız bildirir) |
 | `ToggleMouse` | Orta fare düğmesi, F7 |
 | `ToggleFullscreen` | F11 |
+| `ToggleBorderless` | F2 |
 | `TogglePerformanceOverlay` | F10 |
 | `Screenshot` | F12 |
 | `ShowPadStatus` | F9 |
@@ -119,11 +120,12 @@ Aynı dosya, her biri en fazla bir kez ve `Setting = Value` biçiminde şu ayarl
 | `MouseCurve` | 0,2 ile 5 arasında bir sayı, yanıt üssü. 1'in üstü düşük hızda daha ince kontrol verir; 1'in altı büyük eğimlere daha erken ulaşır. | `1` |
 | `MouseDeadzoneOffset` | 0 ile 0,9 arasında bir sayı; herhangi bir hareketin ürettiği, tam eğimin kesri olarak en küçük eğim. Oyunun kendi ölü bölgesinin hemen üstüne ayarlayın: yavaş hareket kamerayı oynatmıyorsa artırın, küçük hareketler sıçrıyorsa azaltın. | `0.2` |
 | `MouseMaxSpeed` | 0,1 ile 10 arasında bir sayı; izlenen en yüksek hız, tam eğim hızının katı olarak. 1'in üstünde, hızlı bir savuruş, fare durduktan sonra çubuğu biraz daha uzun süre tam eğimde tutar. | `1` |
-| `MouseSmoothingMs` | 0 ile 500 arasında bir sayı; milisaniye cinsinden yumuşatma zaman sabiti. Saniyede 300'den az bildiren bir fare, örneğin 125 ya da 250 Hz'lik bir fare, en az üç rapor aralığı boyunca, en fazla 30 ms'ye kadar yumuşatılır; rapor hızı hareketin kendisinden ölçülür. 0 her fare raporunu doğrudan izler ve bunu da kapatır. | `10` |
+| `MouseSmoothingMs` | Milisaniye cinsinden yumuşatma zaman sabiti, 0 ile 500 arası. Raporlama hızı ölçülebiliyorsa pozitif bir değer en az üç rapor aralığına çıkarılır. Bu otomatik alt sınır en çok 30 ms olur. 0 yumuşatmayı kapatır. | `10` |
 | `MouseDecayMs` | 1 ile 1000 arasında bir sayı; hareketsiz geçen, ardından çubuğun ortalandığı milisaniye. | `30` |
 | `StickModifierScale` | 0,05 ile 1 arasında bir sayı; bir `StickModifier` bağlaması basılıyken klavye çubuk bağlamalarının eğimi. | `0.5` |
 | `KeyboardRampMs` | 0 ile 2000 arasında bir sayı; bir klavye çubuk bağlamasının çubuğu merkezden tam eğime taşıması için gereken milisaniye. 0 hemen yatırır. | `0` |
 | `TriggerRampMs` | 0 ile 2000 arasında bir sayı; `L2` veya `R2`'ye bağlı bir tuşun ya da fare düğmesinin tetiği 0'dan tama basması için gereken milisaniye. 0 onu hemen tamamen basar. | `0` |
+| `TurboRateHz` | `TURBO` bağlamasının saniyedeki darbe sayısı, 1 ile 30 arasında tam sayı. Bkz. [Turbo düğmeleri](#turbo-düğmeleri). | `10` |
 | `ToggleActions` | Virgülle ayrılmış kumanda düğmeleri (`Cross`, `Circle`, `Triangle`, `Square`, `L1`, `R1`, `L2`, `R2`, `L3`, `R3`, `Options`, `Up`, `Right`, `Down`, `Left`); her biri ona bağlı tuşlar ve fare düğmeleriyle açılıp kapatılır. Çubuk yönleri ve emülatör eylemleri reddedilir. Bkz. [Geçişli düğmeler](#geçişli-düğmeler). | yok |
 
 ```ini
@@ -134,7 +136,7 @@ MouseSensitivity = 2.5
 
 ## Kumanda zaman çizelgeleri
 
-[Test çalıştırmaları için kumanda girdisi](USAGE.tr.md#test-çalıştırmaları-için-kumanda-girdisi) bölümünde açıklandığı gibi `APS5_PAD_INPUT_FILE` ayarlayın, ardından uygulama kumandasını okumaya başladıktan sonra tam bir düğme dizisini kuyruğa alın. `menu.json` gibi bir JSON dosyası kaydedin:
+[Test çalıştırmaları için kumanda girdisi](USAGE.md#test-çalıştırmaları-için-kumanda-girdisi) bölümünde açıklandığı gibi `APS5_PAD_INPUT_FILE` ayarlayın, ardından uygulama kumandasını okumaya başladıktan sonra tam bir düğme dizisini kuyruğa alın. `menu.json` gibi bir JSON dosyası kaydedin:
 
 ```json
 {"version":1,"events":[{"at_ms":200,"hold_ms":300,"buttons":["cross","r1"]},{"at_ms":1000,"hold_ms":300,"buttons":["down"]}]}
@@ -144,13 +146,17 @@ MouseSensitivity = 2.5
 python3 tools/pad_timeline.py menu.json /tmp/anyps5-pad --repeat 3 --gap-ms 500
 ```
 
-Olaylar, uygulamanın yeni komutu ilk gözlemlediği ana göre başlar. Düğme listeleri `pad_input.py` içindeki her adı destekler; eşzamanlı adlar birleştirilir. Boş bir liste ya da `["release"]` hiçbir düğme enjekte etmez. Bir olay ayrıca `left_stick` ve `right_stick` konumlarını 0 ile 255 arasında `[x, y]` olarak (128 ortadır) içerebilir; bir olayın adlandırdığı ama diğerinin dışarıda bıraktığı bir çubuk o olay için ortada kalır ve ikisini de içermeyen bir olay fiziksel çubukları korur; örneğin sol çubuğu sağa itmek için `{"at_ms":0,"hold_ms":400,"buttons":[],"left_stick":[255,128]}`. Olaylar sıralı ve çakışmayan olmalı, 1–5000 ms boyunca tutmalı ve bir saat içinde bitmelidir. Tekrar, son olaydan sonra belirtilen boşluğu ekler; tekrardan sonra en fazla 4096 olay kabul edilir ve ürettikleri komut dosyası, çalışma zamanının okuduğu 64 KiB'ı aşmamalıdır. Yardımcı araç, komut dosyasını atomik olarak değiştirmeden önce tüm diziyi doğrular.
+Olaylar, uygulama yeni komutu ilk gördüğü anda başlayan süreye göre zamanlanır. `pad_input.py` düğme adlarını kullanın. Aynı olaydaki farklı düğmelere birlikte basılır. Boş liste veya `["release"]` hiçbir düğmeye basmaz. Her ad yalnızca bir kez kullanılabilir ve `release` tek başına olmalıdır. `left_stick` ve `right_stick` konumlarını 0 ile 255 arasında `[x, y]` olarak belirtin (merkez 128). Tek çubuk belirtilirse diğeri ortalanır. İkisi de belirtilmezse iki fiziksel konum da korunur. Örneğin `{"at_ms":0,"hold_ms":400,"buttons":[],"left_stick":[255,128]}` sol çubuğu sağa iter ve sağ çubuğu ortalar. Olaylar sıralı olmalı, çakışmamalı, 1–5000 ms sürmeli ve bir saat içinde bitmelidir. Her tekrar son olayın bitiş süresi artı `--gap-ms` (varsayılan 200 ms) kadar ilerler. İlk olay 100 ms’de başlayıp sonuncu 900 ms’de biterse 200 ms arayla sonraki ilk olay 1200 ms’de başlar. Tekrarlar dahil dizi bir saat içinde bitmeli, en fazla 4096 olay içermeli ve 64 KiB içine sığmalıdır. Araç tüm diziyi doğruladıktan sonra komut dosyasını atomik olarak değiştirir.
 
-Çalışma zamanı, zamanlanmış olayları, otomatik bırakmaları dahil, her kumanda okumasında değerlendirir. Yeni bir darbe ya da zaman çizelgesi kalan dizinin yerini alır. Fiziksel kumanda düğmeleri enjekte edilen düğmelere eklenmeye devam eder. Uygulamanın ilk kumanda okumasında var olan komutlar yok sayılır. Bu, duvar saati zamanlı girdiyi zamanlar: uygulama kumandasını okumuyorken olaylar kaçırılabilir ve kare zamanlamasını ya da oyun durumunu yeniden üretmez. Oyunun girdi döngüsüne yetecek kadar uzun boşluklar ve tutmalar kullanın.
+Çalışma zamanı her kumanda okumasında otomatik bırakmalar dahil zamanlanmış olayları işler. Yeni darbe veya zaman çizelgesi kalan dizinin yerini alır. Fiziksel düğmeler eklenen girdiye katılır. İlk okumadan önce dosyada bulunan komutlar yok sayılır. Bu zamanlama gerçek zamana dayanır, kare sürelerini veya oyun durumunu yeniden oluşturmaz. `scePadRead`, önceki çağrıdan beri komut dosyasından gelen her basma ve bırakmayı eskiden yeniye ayrı örnekler olarak döndürür. Yeni komutla değiştirilen darbelerin ve dizilerin önceki değişiklikleri de dahildir. İstenenden fazla örnek varsa en eskileri atılır. Bekleyen fiziksel girdiler de varsa iki kaynak zaman sırasına göre birleştirilir. Her örnek o andaki iki durumu içerir. Sığmayan değişiklikler bir sonraki çağrıya kadar tamponda kalır ve aynı kuralla en eskileri atılır. Sistem iletişim kutusu veya IME girdiyi yakalamaya başladığında bekleyen fiziksel örnekler atılır. Bekleyen ek girdiler yakalanmış ve düğmesiz olarak döner. `scePadReadState` ve çağrı başına tek örnek okuyan uygulamalar yalnızca o anki durumu görür. Aradaki olayları kaçırmamak için basma ve bekleme sürelerini okuma döngüsüne göre ayarlayın.
+
+### Otomatik çalıştırmalar
+
+`tools/title_run.py`, zaman çizelgesini ancak `after_s` süresi geçip 0 numaralı kumanda portundan yeni bir kayıt örneği geldikten sonra kuyruğa alır. Böylece ilk okumada komut eski sayılıp atılmaz. Betikli girdide `APS5_PAD_RECORD` boşsa veya yoksa iz dizininde `pad-record.txt` kullanılır. Diğer değerler korunur. Göreli yollar uygulamanın çalışma dizinine göredir. Isınma ve kayıt ayrı ayrı yeni örnek bekler. İşlem hazır olmadan sonlanırsa `pad_queued_s` null kalır.
 
 ## Kumanda girdisini kaydetme ve yeniden oynatma
 
-Siz oynarken bir oyunun kumanda port 0'dan okuduğunu kaydetmek için `APS5_PAD_RECORD` değerini bir dosya yoluna ayarlayın: hangi aygıt üretmiş olursa olsun, düğmelerinin, çubuklarının ve analog tetiklerinin her değişikliği, oyunun ilk kumanda okumasından itibaren milisaniye olarak zamanlanmış. Aynı durumları, o çalıştırmanın ilk okumasından itibaren aynı zamanlarda, hiçbir aygıt olmadan geri beslemek için sonraki bir çalıştırmada `APS5_PAD_REPLAY` değerini o dosyaya ayarlayın. Yeniden oynatma, port 0'ın düğmelerinin, çubuklarının ve analog tetiklerinin yerini her okumada alır; son kaydedilen değişiklikten sonra son durumu korur. Yazılamayan bir kayıt yolu ya da okunamayan veya aşağıdaki biçimde olmayan bir yeniden oynatma dosyası, oyunu ilk kumanda okumasında değişkeni adlandıran bir hatayla durdurur.
+Siz oynarken bir oyunun kumanda port 0'dan okuduğunu kaydetmek için `APS5_PAD_RECORD` değerini bir dosya yoluna ayarlayın: hangi aygıt üretmiş olursa olsun, düğmelerinin, çubuklarının ve analog tetiklerinin her değişikliği, oyunun ilk kumanda okumasından itibaren milisaniye olarak zamanlanmış. Aynı durumları, o çalıştırmanın ilk okumasından itibaren aynı zamanlarda, hiçbir aygıt olmadan geri beslemek için sonraki bir çalıştırmada `APS5_PAD_REPLAY` değerini o dosyaya ayarlayın. Yeniden oynatma, port 0'ın düğmelerinin, çubuklarının ve analog tetiklerinin yerini normal okumalarda alır; son kaydedilen değişiklikten sonra son durumu korur. Sistem iletişim kutusu veya IME girdiyi yakaladığında uygulama yakalanan durumu alır. Oynatma süresi ilerlemeye devam eder. Yazılamayan bir kayıt yolu ya da okunamayan veya aşağıdaki biçimde olmayan bir yeniden oynatma dosyası, oyunu ilk kumanda okumasında değişkeni adlandıran bir hatayla durdurur.
 
 ```sh
 APS5_PAD_RECORD=/tmp/fight.txt ./app.elf
@@ -161,9 +167,9 @@ Dosya `APS5_PAD_RECORDING 1` satırıyla başlar, ardından değişiklik başın
 
 ## Kumanda titreşim gücü
 
-Titreşim, girdi eşleme dosyasının parçası değildir. Bir kumandanın titreşiminin ana bilgisayar tarafındaki gücü, [Kumanda titreşim gücü](USAGE.tr.md#kumanda-titreşim-gücü) bölümünde açıklanan `ANYPS5_RUMBLE` ile ayarlanır; `0` onu bağlı her kumanda için kapatır. Titreşim ayrıca, `ANYPS5_RUMBLE_ON_FOCUS_LOSS=0` ayarlanmadıkça pencere odakta değilken duraklar; bkz. [Pencere odakta değilken titreşim](USAGE.tr.md#pencere-odakta-değilken-titreşim).
+Titreşim, girdi eşleme dosyasının parçası değildir. Bir kumandanın titreşiminin ana bilgisayar tarafındaki gücü, [Kumanda titreşim gücü](USAGE.md#kumanda-titreşim-gücü) bölümünde açıklanan `ANYPS5_RUMBLE` ile ayarlanır; `0` onu bağlı her kumanda için kapatır. Titreşim ayrıca, `ANYPS5_RUMBLE_ON_FOCUS_LOSS=0` ayarlanmadıkça pencere odakta değilken duraklar; bkz. [Pencere odakta değilken titreşim](USAGE.md#pencere-odakta-değilken-titreşim).
 
-Oyuncuların kumandalarını birbirinden ayıran tanımlama darbesi, [Kumanda tanımlama darbesi](USAGE.tr.md#kumanda-tanımlama-darbesi) bölümünde açıklanan `ANYPS5_PAD_IDENTIFY` ile ayarlanır.
+Oyuncuların kumandalarını birbirinden ayıran tanımlama darbesi, [Kumanda tanımlama darbesi](USAGE.md#kumanda-tanımlama-darbesi) bölümünde açıklanan `ANYPS5_PAD_IDENTIFY` ile ayarlanır.
 
 ## Kararlı oyuncu ataması
 
@@ -172,7 +178,7 @@ Varsayılan olarak bağlı kumandalar, SDL'nin keşif sırasına göre ilk boş 
 Örneğin iki kumandayı bağlamak ve diğer oyuncu yuvalarını otomatik bırakmak için:
 
 ```sh
-ANYPS5_PAD_PLAYER_1_SERIAL=ABC123 ANYPS5_PAD_PLAYER_2_SERIAL=XYZ789 ./AnyPS5
+ANYPS5_PAD_PLAYER_1_SERIAL=ABC123 ANYPS5_PAD_PLAYER_2_SERIAL=XYZ789 ./app.elf
 ```
 
 Bir kumanda başka bir aktarım yoluyla bağlandığında ya da farklı bir SDL arka ucu tarafından sunulduğunda seri numaraları farklı olabilir. Geçerli ana bilgisayarın bildirdiği tam değer için bağlantı günlüğüne bakın.
@@ -203,13 +209,24 @@ R2 = KEY:Z
 
 Burada Z ilk basışta R2'ye basar, ikincide bırakır ve Q (varsayılan olarak L1'e bağlı) L1 için aynısını yapar. Bağlaması olmayan listelenmiş bir eylem yok sayılır. `ToggleActions` ayarlayan oyun başına bir profil, paylaşılan dosyadaki listenin yerini alır; boş bir değer ya da bilinmeyen bir eylem hatadır.
 
+## Turbo düğmeleri
+
+`TURBO KEY:V` veya `TURBO MOUSE:Right` tuş basılıyken her dönemin ilk yarısında kumanda düğmesine basar ve ikinci yarısında bırakır. Her basış açık evreden başlar. `TurboRateHz` saniyede 1 ile 30 arasında tam sayı olmalıdır. Varsayılan değer 10’dur.
+
+```ini
+TurboRateHz = 8
+Cross = TURBO KEY:V
+```
+
+`TURBO` yalnızca `Cross` veya `R2` gibi kumanda düğmelerinde çalışır. Diğer eylemler, fare tekerleği ve `PAD:` kaynakları geçersizdir. Darbeler yalnızca tuş basılıyken üretilir ve `ToggleActions` listesindeki düğmelerin durumunu değiştirmez. Odak kaybolunca tüm darbeler durur.
+
 ## Sallama (Shake)
 
 `Shake` girdisi basılı tutulduğu sürece (varsayılan olarak X), kumanda ivmesini ve açısal hızını her 50 ms'de ileri geri sallanıyormuş gibi bildirir; oyuncudan kumandayı sallamasını isteyen oyunlar için. Aksi halde kumandanın kendi hareket sensörleri kullanılır.
 
 ## Oyun başına profiller
 
-`anyps5-input.ini` yanında (ya da `ANYPS5_INPUT_CONFIG`'in adlandırdığı dosyanın yanında) `anyps5-input.<TITLEID>.ini` adlı bir dosya, çalışan oyunun o kimliği olduğunda, ondan sonra okunur; örneğin `anyps5-input.PPSA00001.ini`. Profil aynı biçime sahiptir ve yalnızca listelediği eylemleri, ayarları ve SDL kumanda düğmelerini geçersiz kılar. Diğer oyunlar onu okumaz. Bir oyun kimliği harf, rakam, `_` ve `-` içerebilir. Bir profildeki geçersiz satır, profilin dosyasını ve satır numarasını bildirir.
+`anyps5-input.ini` yanında (ya da `ANYPS5_INPUT_CONFIG`'in adlandırdığı dosyanın yanında) `anyps5-input.<TITLEID>.ini` adlı bir dosya, çalışan oyunun o kimliği olduğunda, ondan sonra okunur; örneğin `anyps5-input.PPSA00001.ini`. `ANYPS5_INPUT_CONFIG` ayarlı değilse `anyps5-input.ini` oluşturmadan profili uygulamanın yanına koyabilirsiniz. Profil aynı biçime sahiptir ve yalnızca listelediği eylemleri, ayarları ve SDL kumanda düğmelerini geçersiz kılar. Diğer oyunlar onu okumaz. Bir oyun kimliği harf, rakam, `_` ve `-` içerebilir ve en fazla 32 karakter olabilir (`MaxTitleIdLength`). Daha uzun veya başka karakterler içeren kimlikler için profil seçilmez ve ileti kaydedilmez. Bir profildeki geçersiz satır, profilin dosyasını ve satır numarasını bildirir.
 
 Bu profil, tek bir oyun için fare hassasiyetini düşürür ve Cross eylemini V tuşuna atar.
 
@@ -221,6 +238,8 @@ Cross = KEY:V
 ## Fare analog çubuk olarak
 
 `ToggleMouse` (varsayılan olarak orta fare düğmesi ya da F7; orta düğmesi olmayan bir fare F7'yi kullanabilir), fareyi yakalar ve `MouseStickTarget`'in seçtiği analog çubuğu (varsayılan olarak `Right`) farenin ne kadar hızlı hareket ettiğine göre sürer. Yakalama ham göreli girdi kullanır, bu yüzden işletim sisteminde ayarlanan imleç hızı ve hızlanma uygulanmaz. Fareyi bırakmak için yeniden basın. Pencere odağı kaybettiğinde de yakalama biter ve basılı her tuş bırakılır.
+
+Fareyi çubuk olarak kullanma durumu ve kullanılabilir bir `ToggleMouse` bağlaması geçişten sonra dört saniye gösterilir. Odak kaybı fareyi serbest bırakırsa uygulama yeniden odaklandığında bildirim tekrar görünür. Fareyi yeniden yakalamak için gösterilen tuşa basın.
 
 Çubuk, farenin hareket ettiği yöne ve ne kadar hızlı hareket ederse o kadar öteye eğilir. Hız, güncellemeler arasındaki süre boyunca saniyedeki sayım cinsinden ölçülür, bu yüzden aynı el hızı her kare hızında aynı eğimi verir. Herhangi bir hareket çubuğu en az `MouseDeadzoneOffset` kadar eğer, böylece yavaş hareket oyunun kendi ölü bölgesinde kaybolmaz. Fare durduğunda çubuk geri yumuşar ve son hareketten `MouseDecayMs` sonra ortalanır.
 
@@ -244,13 +263,15 @@ Geçersiz bir satır, video çıkışı başladığında oyunu, dosyayı ve sat�
 
 ## Web yapılandırıcı
 
-[Girdi eşleyici](../../tools/input-mapper/index.html), klavye, fare, tekerlek ve kumanda akoru bağlamalarını tarayıcıda düzenler. Alternatif bağlamaları, fiziksel tuş yakalamayı, aramayı, INI içe aktarmayı, önizlemeyi, kopyalamayı ve indirmeyi destekler. Eylem ya da grup adına, `F7` gibi tuş adına ya da `MOUSE:Left` gibi tam girdiye göre arayın. Girdi aramaları, yapılandırılmış bağlamaları ve geçersiz kılması olmayan eylemler için yerleşik bağlamaları içerir. Geçersiz içe aktarmalar geçerli yapılandırmayı korur. Geçersiz bağlamalar dışa aktarmayı engeller; yinelenen ve paylaşılan girdiler, korunan yerleşik bağlamalar dahil, uyarı üretir. Bir eylemin tüm bağlamalarını kaldırmak yerleşik girdilerini geri yükler.
+[Girdi eşleyici](https://boykopovar.github.io/AnyPS5/input-mapper/), klavye, fare, tekerlek ve kumanda akoru bağlamalarını tarayıcıda düzenler. Alternatif bağlamaları, fiziksel tuş yakalamayı, aramayı, INI içe aktarmayı, önizlemeyi, kopyalamayı ve indirmeyi destekler. Eylem ya da grup adına, `F7` gibi tuş adına ya da `MOUSE:Left` gibi tam girdiye göre arayın. Girdi aramaları, yapılandırılmış bağlamaları ve geçersiz kılması olmayan eylemler için yerleşik bağlamaları içerir. Geçersiz içe aktarmalar geçerli yapılandırmayı korur. Geçersiz bağlamalar dışa aktarmayı engeller; yinelenen ve paylaşılan girdiler, korunan yerleşik bağlamalar dahil, uyarı üretir. Bir eylemin tüm bağlamalarını kaldırmak eylemi dışa aktarılan INI dosyasından çıkarır ve düzenleyicide yerleşik girdileri gösterir. Uygulama profilinde eksik olan eylemler önce paylaşılan dosyadaki, yoksa yerleşik bağlamaları kullanır. Web sürümü `main` dalını izler. Son sürümden sonra eklenen ayarlar daha yeni bir derleme gerektirir.
 
 `ToggleFullscreen` gibi bir emülatör eylemi için bir bağlama ekleyin, girdi türü olarak `PAD`'i seçin ve bağlama değerinde bir ya da daha fazla kumanda düğmesi seçin. İçe aktarılmış bir `PAD:` bağlamasını düğmelerini düzenlemek için aynı şekilde açın.
 
-Yapılandırma sayfasında, [oyun başına profili](#oyun-başına-profiller), örneğin `anyps5-input.PPSA00001.ini`, indirmek için oyunun tam kimliğini girin. Paylaşılan `anyps5-input.ini` dosyasını indirmek için alanı boş bırakın.
+Yapılandırma sayfasında, [oyun başına profili](#oyun-başına-profiller), örneğin `anyps5-input.PPSA00001.ini`, indirmek için oyunun tam kimliğini girin. Paylaşılan `anyps5-input.ini` dosyasını indirmek için alanı boş bırakın. `anyps5-input.<TITLEID>.ini` içe aktarıldığında alan dosya adından doldurulur. `anyps5-input.ini` içe aktarıldığında temizlenir.
 
-`MouseSensitivity` ya da `ToggleActions` gibi ayarları ve `SDLButton:` satırlarını elle ekleyin. Yapılandırıcı bunları içe aktarmada doğrular ve INI önizlemesinde, kopyalanan metinde ve indirilen dosyada korur. Geçersiz veya yinelenen ayarlar ve kumanda girdileri satır numaralarıyla bildirilir.
+Yapılandırma sayfasındaki **Controller buttons** bölümünde bir SDL düğmesini PlayStation düğmesine atayın. Devre dışı bırakmak için `None`, `SDLButton:` satırını atlayıp devralınan eşlemeyi korumak için **No override** seçin. Atamalar tüm bağlı kumandalara uygulanır.
+
+Native settings bölümünde `MouseSensitivity` ve `ToggleActions` gibi ayarları düzenleyin. Değeri devralmak için alanı boş bırakın. Yapılandırıcı ayarları ve düğme atamalarını doğrulayıp önizlemeye, panoya ve indirilen dosyaya ekler. Geçersiz veya yinelenen girdiler satır numarasıyla bildirilir.
 
 Depo kökünden, Node.js 22 veya daha yenisiyle:
 
@@ -266,13 +287,16 @@ npm --prefix tools/input-mapper test
 
 Kontroller, Yapılandırma ve Yardım ayrı görünümlerdir; görünümleri değiştirmek bağlamaları korur. Arama tüm kontrol gruplarını kapsar. Grup seçici ok tuşlarını, Home ve End'i destekler. Girdi ve dil menüleri aramayı, ok tuşlarını ve Enter'ı destekler; Escape seçimi iptal eder. Menüler büyük ekranlarda alanlarının yanında, telefonlarda alt sayfa olarak açılır. Arayüz sistem yazı tiplerini kullanır ve azaltılmış hareket tercihlerine uyar.
 
-Çeviri düğmesi, 22 arayüz ve SSS dilinden birini seçer. İlk ziyaretler İngilizce kullanır; kaydedilmiş bir dil seçimi önceliklidir. Mısır Arapçası dil listesinde ilk sırada görünür. Arapça, Urduca ve Farsça sağdan sola yerleşimleri kullanır. Yalnızca dil tercihi kalıcıdır; yeniden yüklemeden önce girdi değişikliklerini kopyalayın ya da indirin.
+Çeviri düğmesi, 24 arayüz ve SSS dilinden birini seçer. İlk ziyaretler İngilizce kullanır; kaydedilmiş bir dil seçimi önceliklidir. Mısır Arapçası dil listesinde ilk sırada görünür. Arapça, Urduca ve Farsça sağdan sola yerleşimleri kullanır. Yalnızca dil tercihi kalıcıdır; yeniden yüklemeden önce girdi değişikliklerini kopyalayın ya da indirin.
 
-Klavye yakalama, fiziksel tarayıcı tuş kodlarını SDL scancode adlarına dönüştürür. Escape yakalamayı iptal eder; atamak için Escape'i elle seçin. Birleştirme (composition), belirsiz tuşlar ve bazı tarayıcı ya da sistem kısayolları elle seçim gerektirir. `#` veya `;` içeren adlar dışa aktarılamaz, çünkü bu karakterler INI yorumlarını başlatır. Tuş kataloğu SDL commit `4b69833bc54abf3dd3288d4aa7afbba527775e5b`'yi izler. Kaynak-sözleşme testleri eylemleri, kısıtlamaları ve varsayılanları geçerli yerel girdi koduyla karşılaştırır.
+Klavye yakalama, fiziksel tarayıcı tuş kodlarını SDL scancode adlarına dönüştürür. Escape yakalamayı iptal eder; atamak için Escape'i elle seçin. Birleştirme (composition), belirsiz tuşlar ve bazı tarayıcı ya da sistem kısayolları elle seçim gerektirir. `#` veya `;` içeren adlar dışa aktarılamaz, çünkü bu karakterler INI yorumlarını başlatır. Tuş kataloğu `3rdparty/SDL2` için sabitlenen `74be4c2836da0940f0144d0d97852606f9ab11e9` sürümünü izler. Kaynak-sözleşme testleri eylemleri, kısıtlamaları ve varsayılanları geçerli yerel girdi koduyla karşılaştırır.
 
-Statik barındırma için `index.html`, `styles.css`, `app.js`, `mapping.js`, `keys.js`, `capture.js`, `validation.js`, `i18n.js` ve `dropdown.js` dosyalarını tek bir dizinden sunun. Yapılandırıcı henüz projenin GitHub Pages sitesinde yayımlanmamıştır.
+Statik barındırma için `index.html`, `styles.css`, `app.js`, `mapping.js`, `keys.js`, `capture.js`, `validation.js`, `i18n.js` ve `dropdown.js` dosyalarını tek bir dizinden sunun.
 
 ## Bir kumanda olmadan zaman çizelgesini denetleme
 
-- `tools/preview_pad_timeline.py <timeline> [--repeat N] [--gap-ms MS] [--json]`, bir kumanda zaman çizelgesini doğrular ve bir kumanda komut dosyasına dokunmadan önizler. `--json` önizlemeyi JSON olarak yazdırır.
+- `tools/preview_pad_timeline.py <timeline> [--repeat N] [--gap-ms MS] [--json]`, bir kumanda zaman çizelgesini doğrular ve bir kumanda komut dosyasına dokunmadan önizler. `--json` genişletilmiş olayları ve son olayın bırakılmasına kadar geçen süreyi JSON olarak yazdırır.
+  `--repeat` ile `--gap-ms`, son bırakma ile sonraki tekrarın sıfır noktası arasındaki gecikmeyi belirler.
 - `tools/preview_pad_input.py <path> <button> [--hold-ms MS] [--left-stick X Y] [--right-stick X Y] [--touch X Y ID ACTIVE]`, `<path>` konumundaki komut dosyasını değiştirmeden tek bir kumanda darbesini yazdırır.
+  Önizleme için önceki komutun sıra numarasını ve monoton saati kullanır. Bu sıra numarasını ayırmaz.
+  Geçerli sıra numarasıyla darbe göndermek için `tools/pad_input.py` çalıştırın.
