@@ -12658,7 +12658,7 @@ void verifyUnnormalizedSamplers() {
     };
     const std::array<std::uint32_t, 3> capabilities{1u, static_cast<std::uint32_t>(spv::CapabilityImageGatherExtended), static_cast<std::uint32_t>(spv::CapabilityMinLod)};
     std::uint64_t nextAddress = 0x40000u;
-    const auto recompile = [&](std::span<const std::uint32_t> code, const std::array<std::uint32_t, 16>& data, std::uint64_t address = 0u, bool offsets = false) {
+    const auto recompile = [&](std::span<const std::uint32_t> code, const std::array<std::uint32_t, 16>& data, std::uint64_t address = 0u, bool offsets = false, bool nullDescriptor = false) {
         RecompileRequest request{};
         request.shader = {ShaderStage::Compute, address != 0u ? address : (nextAddress += 0x1000u), code, 0, {}};
         request.context.waveSize = 32;
@@ -12671,6 +12671,7 @@ void verifyUnnormalizedSamplers() {
         request.target.supportedCapabilities = capabilities;
         request.target.fragmentShaderBarycentricEnabled = false;
         request.target.nonConstantImageOffsets = offsets;
+        request.target.nullDescriptor = nullDescriptor;
         request.layout.pushConstantSizeBytes = 128;
         AgcDriver::ShaderMemory memory({});
         static_cast<void>(memory.Capture(request));
@@ -12831,6 +12832,11 @@ void verifyUnnormalizedSamplers() {
     const auto cube = recompile(cubeSample, imageData(normalized, TypeCube, Format8888UNorm, 5u));
     const auto [cubeAccesses, cubeOffsets] = offsetOperands(cube.spirv.Words());
     require(cubeAccesses != 0u && cubeOffsets == 0u, "cube texel offsets: a computed offset through a cube T# was not dropped without maintenance8");
+    auto nullCube = imageData(normalized, TypeCube, Format8888UNorm, 5u);
+    nullCube[0] = 0u;
+    nullCube[1] &= ~0xffu;
+    const auto [nullAccesses, nullOffsets] = offsetOperands(recompile(cubeSample, nullCube, 0u, false, true).spirv.Words());
+    require(nullAccesses != 0u && nullOffsets == 0u, "cube texel offsets: a computed offset through a null cube T# decoded as bound was not dropped without maintenance8");
     expectFailure([&] { static_cast<void>(recompile(cubeSample, imageData(normalized, Type2DArray, Format8888UNorm, 5u))); }, "takes only images an unnormalized S# can sample or cube images", "cube texel offsets: a computed offset through a normalized S# and a 2D-array T# was accepted without maintenance8");
     auto lineSampleGather = offsetProgram(0xf0dc0f00u, 0x100u, 0u);
     lineSampleGather.insert(lineSampleGather.begin() + 8, {0xf15c0100u, 0x00400c01u, 0xe0700010u, 0x80030c00u});
@@ -15002,6 +15008,32 @@ void verifyGcnSampleThroughVolume() {
     }
 }
 
+void verifyNullImageAsBoundGuestRoute() {
+    using namespace ShaderRecompiler;
+    const DescriptorValue volume{{0x02466600u, 0x01400000u, 0u, 0xa0500204u, 1u, 0x00700000u, 0u, 0u}, 8u};
+    auto null = volume;
+    null.dwords[0] = 0u;
+    null.dwords[1] &= ~0xffu;
+    ImageResource image{};
+    image.resourceClass = ImageResourceClass::Sampled;
+    image.dimension = RdnaImageDimension::Dim2DArray;
+    require(!ResourceMaterializer::NullImageDescriptor(image, volume) && ResourceMaterializer::NullImageDescriptor(image, null), "null T# as bound: the probe T#s are not one bound and one null");
+    {
+        const auto modes = ResourceMaterializer::RuntimeImageModes(image);
+        const auto bound = ResourceMaterializer::RuntimeImageMode(image, volume, modes);
+        require(modes[bound].dimension == RdnaImageDimension::Dim3D && bound != 0u, "null T# as bound: a PS5 2D-array image on a 3D T# did not select a volume mode other than mode 0");
+        require(ResourceMaterializer::TryRuntimeImageMode(image, null, modes).mode == std::optional<std::uint32_t>(0u), "null T# as bound: a PS5 null 3D T# did not take mode 0 when not decoded as bound");
+        require(ResourceMaterializer::TryRuntimeImageMode(image, null, modes, true).mode == std::optional<std::uint32_t>(bound), "null T# as bound: a PS5 null 3D T# decoded as bound did not take the bound T#'s volume mode");
+    }
+    GcnGuestShaderScope gcn;
+    const auto modes = ResourceMaterializer::RuntimeImageModes(image);
+    const auto bound = ResourceMaterializer::TryRuntimeImageMode(image, volume, modes);
+    require(!bound.mode.has_value() && bound.reason == ImageTableAbi::PoisonReason::Dimension, "null T# as bound: a GCN image with DA accepted a bound 3D T#");
+    require(ResourceMaterializer::TryRuntimeImageMode(image, null, modes).mode == std::optional<std::uint32_t>(0u), "null T# as bound: a GCN null 3D T# did not take mode 0 when not decoded as bound");
+    const auto asBound = ResourceMaterializer::TryRuntimeImageMode(image, null, modes, true);
+    require(!asBound.mode.has_value() && asBound.reason == ImageTableAbi::PoisonReason::Dimension, "null T# as bound: a GCN null 3D T# decoded as bound skipped the GCN dimension check of a bound T#");
+}
+
 void verifyGcnTableImageConversion() {
     using namespace ShaderRecompiler;
     namespace Abi = ImageTableAbi;
@@ -16861,6 +16893,7 @@ int main(int argc, char** argv) {
         verifyGcnMultisampleLoadAddress();
         verifyGcnDimensionQueries();
         verifyGcnTableImageConversion();
+        verifyNullImageAsBoundGuestRoute();
         verifySrgbDepthCompareModes();
         verifyRuntimeImageSwitchDeduplication();
         verifyQuadMaskNeighbourReads();
@@ -17004,6 +17037,11 @@ int main(int argc, char** argv) {
         std::vector<std::uint64_t> anySubgroupKey;
         RecompileCacheKey::Build(anySubgroup, anySubgroupKey);
         require(plainKey != anySubgroupKey, "spanned waves of any subgroup size did not change the cache key");
+        auto nullDescriptor = uncached;
+        nullDescriptor.target.nullDescriptor = !uncached.target.nullDescriptor;
+        std::vector<std::uint64_t> nullDescriptorKey;
+        RecompileCacheKey::Build(nullDescriptor, nullDescriptorKey);
+        require(plainKey != nullDescriptorKey, "nullDescriptor did not change the cache key");
         auto changedLayout = request;
         changedLayout.layout.pushConstantSizeBytes = 64;
         require(!Recompile(changedLayout).cacheHit, "binding layout change reused an incompatible variant");
