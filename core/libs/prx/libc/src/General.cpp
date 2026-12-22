@@ -609,7 +609,7 @@ struct GuestSpelling {
 };
 static std::optional<GuestSpelling> GuestPathOfHost(WorkingDirectory& state, const std::filesystem::path& host, const AliasState& aliases) {
     std::optional<std::string> rootGuest;
-    if (const auto relative = HostRelative(host, state.root)) rootGuest = relative->empty() ? std::string() : relative->generic_string();
+    if (const auto relative = HostRelative(host, state.root)) { const auto spelling = relative->generic_string(); if (spelling.find('\\') == std::string::npos) rootGuest = spelling; }
     const auto shadowed = [&aliases](const std::string& guest) {
         const auto path = TrimSlashes(guest.c_str());
         for (const auto& prefix : aliases.blocked) if (HasPrefix(path, prefix)) return true;
@@ -629,7 +629,7 @@ static std::optional<GuestSpelling> GuestPathOfHost(WorkingDirectory& state, con
         if (guest && aliasRoot.native().size() <= longest) continue;
         const auto candidate = relative->empty() ? prefix : prefix + "/" + relative->generic_string();
         const auto forward = selected(candidate);
-        if (!forward || *forward != prefix) continue;
+        if (!forward || *forward != prefix || candidate.find('\\') != std::string::npos) continue;
         longest = aliasRoot.native().size();
         guest = candidate;
     }
@@ -652,10 +652,11 @@ std::optional<SymlinkParentTarget> SymlinkParent(WorkingDirectory& state, const 
     if (!std::filesystem::is_symlink(host, error)) return std::nullopt;
     const auto physical = std::filesystem::weakly_canonical(host, error);
     if (error) return std::nullopt;
-    const auto guest = GuestPathOfHost(state, physical.parent_path(), aliases);
+    const auto guest = GuestPathOfHost(state, physical, aliases);
     if (!guest) return std::nullopt;
     std::vector<std::string> parent;
     for (const auto& part : SplitNames(guest->path)) if (!part.empty()) parent.push_back(part);
+    if (!parent.empty()) parent.pop_back();
     return SymlinkParentTarget{std::move(parent), guest->anchoredRoot};
 }
 std::optional<std::vector<std::string>> PhysicalParent(WorkingDirectory& state, const std::vector<std::string>& names) {
@@ -664,10 +665,11 @@ std::optional<std::vector<std::string>> PhysicalParent(WorkingDirectory& state, 
     if (!std::filesystem::is_symlink(host, error)) return std::nullopt;
     const auto physical = std::filesystem::weakly_canonical(host, error);
     if (error) return std::nullopt;
-    const auto relative = HostRelative(physical.parent_path(), state.root);
+    const auto relative = HostRelative(physical, state.root);
     if (!relative) return std::nullopt;
     std::vector<std::string> parent;
     for (const auto& part : *relative) if (!part.empty()) parent.push_back(part.generic_string());
+    if (!parent.empty()) parent.pop_back();
     return parent;
 }
 static std::filesystem::path ResolveAnchored(WorkingDirectory& state, const std::string& guestDirectory, const char* path, bool archived) {
@@ -702,11 +704,11 @@ static std::filesystem::path ResolveAnchored(WorkingDirectory& state, const std:
     if (directoryTarget) RejectNonDirectory(resolved, archived);
     return resolved;
 }
-std::filesystem::path Resolve(WorkingDirectory& state, const char* path, const AliasState& aliases, ModuleLookup module = ModuleLookup::None, bool archived = false, bool symlinkParent = false) {
+std::filesystem::path Resolve(WorkingDirectory& state, const char* path, const AliasState& aliases, ModuleLookup module = ModuleLookup::None, bool archived = false, bool symlinkParent = false, std::size_t baseLength = 0) {
     std::string text(path);
     constexpr std::size_t MaxPath = 1024;
     constexpr std::size_t MaxName = 255;
-    if (text.size() >= MaxPath) throw std::filesystem::filesystem_error("Guest path is too long", std::make_error_code(std::errc::filename_too_long));
+    if (text.size() - baseLength >= MaxPath) throw std::filesystem::filesystem_error("Guest path is too long", std::make_error_code(std::errc::filename_too_long));
     std::size_t name = 0;
     for (std::size_t index = 0; index < text.size(); ++index) {
         name = text[index] == '/' || text[index] == '\\' ? 0 : name + 1;
@@ -1278,6 +1280,23 @@ extern "C" std::filesystem::path ResolveDiskPath_nid_no_patch(const char* path) 
     return ResolveLocked(path, ModuleLookup::None, false);
 }
 
+static bool GuestRelativePath(const char* path, std::string& text) {
+    text.assign(path);
+    for (auto& character : text) if (character == '\\') character = '/';
+    const std::filesystem::path native(text);
+    if (native.has_root_name() || native.has_root_directory()) return false;
+    std::size_t depth = 0;
+    for (const auto& name : SplitNames(text)) {
+        if (name.empty() || name == ".") continue;
+        if (name == "..") {
+            if (depth == 0) return false;
+            --depth;
+            continue;
+        }
+        ++depth;
+    }
+    return true;
+}
 extern "C" int ResolvePathInDirectory_nid_no_patch(const std::filesystem::path& directory, const char* path, std::filesystem::path& resolved) {
     const RestoreErrno restore;
     try {
@@ -1292,15 +1311,18 @@ extern "C" int ResolvePathInDirectory_nid_no_patch(const std::filesystem::path& 
         }
         const auto guestDirectory = GuestPathOfHost(state, directory, aliases);
         if (!guestDirectory) {
-            resolved = directory / std::filesystem::path(reinterpret_cast<const char8_t*>(path));
+            std::string relative;
+            if (!GuestRelativePath(path, relative)) return 2;
+            resolved = directory / std::filesystem::path(reinterpret_cast<const char8_t*>(relative.c_str()));
             return 0;
         }
         if (guestDirectory->anchoredRoot) {
             resolved = ResolveAnchored(state, guestDirectory->path, path, true);
             return 0;
         }
-        const std::string guest = (guestDirectory->path.empty() ? std::string("/") : "/" + guestDirectory->path + "/") + path;
-        resolved = Resolve(state, guest.c_str(), aliases, ModuleLookup::None, true, true);
+        const auto prefix = guestDirectory->path.empty() ? std::string("/") : "/" + guestDirectory->path + "/";
+        const std::string guest = prefix + path;
+        resolved = Resolve(state, guest.c_str(), aliases, ModuleLookup::None, true, true, prefix.size());
         return 0;
     } catch (const GuestPathAmbiguityError&) {
         return 2;
