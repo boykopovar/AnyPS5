@@ -5,6 +5,7 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Diagnostics.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Shaders/ShaderRegistry.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Pm4.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Synchronization/DeferredLabels.hpp"
@@ -140,6 +141,7 @@ std::optional<DrawVerdict> Driver::precheckDraw(const QueueState& queue, const S
                     const auto& target = current != nullptr ? current : localDevice;
                     recordLabelsForPacket(target.get(), queueId);
                     target->ColorMetadataPass(pass);
+                    Graphics::Recorder::NoteCommittedWork();
                 }, std::move(writes));
                 DrawPipeline::CountPipelinedMetadataPass();
                 return DrawVerdict::Drawn;
