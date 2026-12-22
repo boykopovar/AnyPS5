@@ -15127,6 +15127,9 @@ void validationTests() {
             livePastRecords.resource.fields[3] |= 1u << 28u;
             Require(ZeroFetchAllZeroPadded(std::array{zeroPadded, zeroPadded}), "OOB_SELECT 0 attributes were not treated as zero-padded");
             Require(!ZeroFetchAllZeroPadded(std::array{zeroPadded, livePastRecords}), "an OOB_SELECT 1 attribute was taken as zero-padded");
+            using AgcDriver::Graphics::ZeroFetchBaseRecord;
+            Require(ZeroFetchBaseRecord(9u, 0u, 10u) == 9u && ZeroFetchBaseRecord(9u, 3u, 6u) == 9u, "a base vertex past the zero record did not select the zero record");
+            Require(!ZeroFetchBaseRecord(9u, 0u, 8u).has_value() && !ZeroFetchBaseRecord(9u, 3u, 5u).has_value() && !ZeroFetchBaseRecord(0u, 0u, 10u).has_value() && !ZeroFetchBaseRecord(9u, 0u, 0xffffffffu).has_value(), "a reachable index or no zero record was treated as past every record");
             using AgcDriver::Graphics::ZeroFetchClampFor;
             const auto beyondZero = ZeroFetchClampFor(6776u, 0u, 456u, 137585888u);
             Require(beyondZero && beyondZero->limit == 0u && beyondZero->vertexOffset == 6776u, "a base vertex past every record did not clamp to the zero record");

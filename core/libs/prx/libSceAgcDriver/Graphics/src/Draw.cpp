@@ -2603,7 +2603,16 @@ DrawInputs prepareDrawInputs(const Context& context, const State& state, const P
                 }
             };
             expand(readIndex);
-            const auto offset = static_cast<std::int64_t>(static_cast<std::int32_t>(draw.firstVertex));
+            const auto& expandedAttributes = shaders.front().program->vertexAttributes;
+            if (!state.stages.mesh && !state.primitiveRestart && !expandedAttributes.empty() && ZeroFetchAllZeroPadded(expandedAttributes)) {
+                if (const auto record = ZeroFetchBaseRecord(ZeroFetchVertex(expandedAttributes), minIdx, draw.firstVertex)) {
+                    std::fill(outIndices, outIndices + outputIndexCount, 0u);
+                    minIdx = 0u;
+                    maxIdx = 0u;
+                    inputs.vertexOffset = *record;
+                }
+            }
+            const auto offset = static_cast<std::int64_t>(static_cast<std::int32_t>(inputs.vertexOffset));
             Require(static_cast<std::int64_t>(minIdx) + offset >= 0 && static_cast<std::int64_t>(maxIdx) + offset <= std::numeric_limits<std::uint32_t>::max(), "indexed draw vertex range overflow");
         } else {
             const std::uint32_t lastVertex = state.quadList ? primitives * 4u - 1u : primitives + 1u;
