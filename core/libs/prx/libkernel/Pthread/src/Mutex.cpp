@@ -30,7 +30,6 @@ constexpr int sceNotPermitted = static_cast<int>(0x80020001u);
 constexpr int sceDeadlock = static_cast<int>(0x8002000bu);
 constexpr int sceBusy = static_cast<int>(0x80020010u);
 constexpr int sceTimedOut = static_cast<int>(0x8002003cu);
-constexpr std::int32_t posixFailure = -1;
 constexpr int posixAgain = 35;
 constexpr int posixInvalid = 22;
 constexpr std::size_t MaxObjectNameBytes = 32;
@@ -173,6 +172,7 @@ int MutexOperations::Timedlock(PthreadMutex* mutex, const KernelTimespec* abstim
         }
 #else
         static_cast<void>(current);
+        const TimedWait::SuspendSafeWait safe;
         return native.try_lock_until(deadline);
 #endif
     }, sceTimedOut, false);
@@ -205,7 +205,7 @@ int APS5_VABI scePthreadMutexattrSetkind(PthreadMutexattr* attr, int kind) {
 }
 
 int APS5_VABI scePthreadMutexattrGetkind(PthreadMutexattr attr) {
-    return sceKernelError(attr ? static_cast<std::int32_t>(attr->type) : posixFailure);
+    return sceKernelError(pthread_mutexattr_getkind_np_nid_postfix(attr));
 }
 
 int APS5_VABI scePthreadMutexattrSettype(PthreadMutexattr* attr, int type) {
@@ -278,6 +278,7 @@ int APS5_VABI scePthreadMutexLock(PthreadMutex* mutex) {
         return TimedWait::ParkAcquire(current, [&] { return native.try_lock(); }, nullptr);
 #else
         static_cast<void>(current);
+        const TimedWait::SuspendSafeWait safe;
         native.lock();
         return true;
 #endif
@@ -362,7 +363,12 @@ int APS5_VABI scePthreadMutexTimedlock(PthreadMutex* mutex, KernelUseconds usec)
         return sceTimedOut;
     }
     return acquireMutex(current, [=](auto& native) {
-        return TimedWait::AcquireUntil(current, deadline, [&] { return native.try_lock(); }, [&](std::uint64_t micros) { return native.try_lock_for(std::chrono::microseconds(micros)); });
+        return TimedWait::AcquireUntil(current, deadline, [&] { return native.try_lock(); }, [&](std::uint64_t micros) {
+#ifndef _WIN32
+            const TimedWait::SuspendSafeWait safe;
+#endif
+            return native.try_lock_for(std::chrono::microseconds(micros));
+        });
     }, sceTimedOut, false);
 }
 
@@ -386,11 +392,10 @@ int APS5_VABI scePthreadMutexGetspinloops(PthreadMutex* mutex, int* count) {
 }
 
 int APS5_VABI scePthreadMutexSetspinloops(PthreadMutex* mutex, int count) {
-    if (mutex) {
-        PthreadMutex probe = nullptr;
-        if (!GuestCopyIn_nid_no_patch(&probe, mutex, sizeof(probe)))
-            return SCE_KERNEL_ERROR_EFAULT;
-    }
+    if (!mutex) GuestFault_nid_no_patch(__func__);
+    PthreadMutex probe = nullptr;
+    if (!GuestCopyIn_nid_no_patch(&probe, mutex, sizeof(probe)))
+        return SCE_KERNEL_ERROR_EFAULT;
     auto* current = resolveMutex(mutex, true);
     if (!current)
         return SCE_KERNEL_ERROR_EINVAL;
