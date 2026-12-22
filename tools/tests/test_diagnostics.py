@@ -121,15 +121,15 @@ class DiagnosticsTests(unittest.TestCase):
         plain.write_bytes(gzip.decompress(self.trace.read_bytes()))
         self.trace.unlink()
 
-        def trace_item(*rows):
+        def trace_item(*rows, code=0):
             path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf8")
-            return next(item for item in self.cli("analyze", self.folder)["artifacts"] if item["kind"] == "trace")
+            return next(item for item in self.cli("analyze", self.folder, code=code)["artifacts"] if item["kind"] == "trace")
 
         self.assertEqual(trace_item(SUMMARY)["performance"]["frames"], 3)
         exact = dict(SUMMARY, trace=plain.name, commit="exact")
         self.assertEqual(trace_item(exact, SUMMARY)["metadata"]["summary"], exact)
-        self.assertIsNone(trace_item(exact, exact, SUMMARY)["metadata"]["summary"])
-        self.assertIsNone(trace_item(SUMMARY, SUMMARY)["metadata"]["summary"])
+        self.assertIsNone(trace_item(exact, exact, SUMMARY, code=7)["metadata"]["summary"])
+        self.assertIsNone(trace_item(SUMMARY, SUMMARY, code=7)["metadata"]["summary"])
         self.trace.write_bytes(gzip.compress(plain.read_bytes()))
         path.write_text(json.dumps(SUMMARY), encoding="utf8")
         traces = {item["artifact"]: item for item in self.cli("analyze", self.folder)["artifacts"] if item["kind"] == "trace"}
