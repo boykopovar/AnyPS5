@@ -101,6 +101,17 @@ int32_t APS5_VABI StripXFilter(char16_t* outText, uint32_t* outTextLength, const
     return 0;
 }
 
+char16_t g_strippedUnit = u'\0';
+
+int32_t APS5_VABI StripUnitFilter(char16_t* outText, uint32_t* outTextLength, const char16_t* sourceText, uint32_t sourceTextLength) {
+    uint32_t length = 0;
+    for (uint32_t i = 0; i < sourceTextLength; ++i) {
+        if (sourceText[i] != g_strippedUnit) outText[length++] = sourceText[i];
+    }
+    *outTextLength = length;
+    return 0;
+}
+
 int32_t APS5_VABI InvalidOutputFilter(char16_t* outText, uint32_t* outTextLength, const char16_t*, uint32_t) {
     outText[0] = 0xdc00;
     *outTextLength = 1;
@@ -889,6 +900,18 @@ std::u16string SelectedLabel() {
     return {};
 }
 
+ImeKeySymbol ShiftSymbol() {
+    ImeKeyboardView view;
+    Require(ImeReadKeyboardView_nid_postfix(view), "keyboard view for shift");
+    for (const auto& key : view.keys) {
+        if (key.symbol == ImeKeySymbol::ShiftOutline || key.symbol == ImeKeySymbol::ShiftFilled || key.symbol == ImeKeySymbol::CapsLock) {
+            return key.symbol;
+        }
+    }
+    Require(false, "no shift key");
+    return ImeKeySymbol::None;
+}
+
 void CheckPadKeyboard() {
     Buffers buffers;
     Param param = MakeParam(buffers, 8);
@@ -1008,6 +1031,110 @@ void CheckPadKeyboardForeignSink() {
     ImeSetHostPadSink_nid_no_patch(nullptr);
 }
 
+void CheckPadKeyboardOneShotShift() {
+    Buffers buffers;
+    Param param = MakeParam(buffers, 8);
+    Require(sceImeOpen_nid_postfix(&param, nullptr) == 0, "one-shot shift open");
+    Drain();
+
+    Pad(0);
+    const std::u16string lower = SelectedLabel();
+    Press(PadL2);
+    const std::u16string upper = SelectedLabel();
+    Require(upper != lower && ShiftSymbol() == ImeKeySymbol::ShiftFilled, "one-shot shift activates");
+
+    Press(PadCross);
+    Require(SelectedLabel() == lower && ShiftSymbol() == ImeKeySymbol::ShiftOutline, "one-shot shift ends before update");
+    Press(PadCross);
+    auto events = Drain();
+    Require(events.size() == 2, "two keys between updates deliver two events");
+    RequireText(events[0], EventUpdateText, upper, 1, 0, 1);
+    RequireText(events[1], EventUpdateText, upper + lower, 2, 1, 1);
+    Require(std::u16string(buffers.text) == upper + lower, "second key between updates is lower case");
+
+    Press(PadL2);
+    Press(PadL2);
+    Require(SelectedLabel() == upper && ShiftSymbol() == ImeKeySymbol::CapsLock, "caps lock activates");
+    Press(PadCross);
+    Press(PadCross);
+    events = Drain();
+    Require(events.size() == 2, "caps lock delivers two events");
+    RequireText(events[0], EventUpdateText, upper + lower + upper, 3, 2, 1);
+    RequireText(events[1], EventUpdateText, upper + lower + upper + upper, 4, 3, 1);
+    Require(SelectedLabel() == upper && ShiftSymbol() == ImeKeySymbol::CapsLock, "caps lock stays active");
+    Require(sceImeClose_nid_postfix() == 0, "one-shot shift close");
+
+    buffers = Buffers{};
+    param = MakeParam(buffers, 1);
+    Require(sceImeOpen_nid_postfix(&param, nullptr) == 0, "full-buffer shift open");
+    Drain();
+    Pad(0);
+    Press(PadL2);
+    Press(PadCross);
+    Require(SelectedLabel() == lower && ShiftSymbol() == ImeKeySymbol::ShiftOutline, "shift ends when the queued key fits");
+    Press(PadL2);
+    Press(PadCross);
+    Require(SelectedLabel() == upper && ShiftSymbol() == ImeKeySymbol::ShiftFilled, "shift stays active when queued input fills the limit");
+    events = Drain();
+    Require(events.size() == 1, "only the fitting key produces an event");
+    RequireText(events[0], EventUpdateText, upper, 1, 0, 1);
+    Require(SelectedLabel() == upper && ShiftSymbol() == ImeKeySymbol::ShiftFilled, "shift stays active after draining full buffer");
+    Require(sceImeClose_nid_postfix() == 0, "full-buffer shift close");
+
+    buffers = Buffers{};
+    param = MakeParam(buffers, 8);
+    Require(sceImeOpen_nid_postfix(&param, nullptr) == 0, "composing shift open");
+    Drain();
+    Pad(0);
+    Publish(ImeHostInputKind::Preedit, "ni");
+    Press(PadL2);
+    Press(PadCross);
+    Require(SelectedLabel() == upper && ShiftSymbol() == ImeKeySymbol::ShiftFilled, "shift stays active while a preedit is queued");
+    Require(Drain().empty() && buffers.text[0] == u'\0', "queued preedit swallows controller key");
+    Require(SelectedLabel() == upper && ShiftSymbol() == ImeKeySymbol::ShiftFilled, "shift stays active after swallowed key");
+    Publish(ImeHostInputKind::Preedit, "");
+    Press(PadCross);
+    Require(SelectedLabel() == lower && ShiftSymbol() == ImeKeySymbol::ShiftOutline, "shift ends once composition clears");
+    events = Drain();
+    Require(events.size() == 1, "key after composition clears produces one event");
+    RequireText(events[0], EventUpdateText, upper, 1, 0, 1);
+    Require(sceImeClose_nid_postfix() == 0, "composing shift close");
+
+    buffers = Buffers{};
+    param = MakeParam(buffers, 8);
+    g_strippedUnit = upper[0];
+    param.filter = reinterpret_cast<ImeTextFilter>(&StripUnitFilter);
+    Require(sceImeOpen_nid_postfix(&param, nullptr) == 0, "filtered shift open");
+    Drain();
+    Pad(0);
+    Press(PadL2);
+    Press(PadCross);
+    Require(SelectedLabel() == lower && ShiftSymbol() == ImeKeySymbol::ShiftOutline, "shift drops tentatively before filter");
+    Require(Drain().empty() && buffers.text[0] == u'\0', "filter strips the shifted key");
+    Require(SelectedLabel() == upper && ShiftSymbol() == ImeKeySymbol::ShiftFilled, "rejected filtered key restores one-shot shift");
+    Require(sceImeClose_nid_postfix() == 0, "filtered shift close");
+
+    buffers = Buffers{};
+    param = MakeParam(buffers, 2);
+    param.filter = reinterpret_cast<ImeTextFilter>(&StripXFilter);
+    Require(sceImeOpen_nid_postfix(&param, nullptr) == 0, "freed-capacity shift open");
+    Drain();
+    Pad(0);
+    Publish(ImeHostInputKind::Text, "xx");
+    Press(PadL2);
+    Press(PadCross);
+    Require(SelectedLabel() == upper && ShiftSymbol() == ImeKeySymbol::ShiftFilled, "projected full buffer keeps shift before filter frees room");
+    events = Drain();
+    Require(events.size() == 1, "shifted key commits once filter frees capacity");
+    RequireText(events[0], EventUpdateText, upper, 1, 0, 1);
+    Require(SelectedLabel() == lower && ShiftSymbol() == ImeKeySymbol::ShiftOutline, "committed shifted key consumes one-shot shift");
+    Press(PadCross);
+    events = Drain();
+    Require(events.size() == 1, "next key after reconciled shift is lower case");
+    RequireText(events[0], EventUpdateText, upper + lower, 2, 1, 1);
+    Require(sceImeClose_nid_postfix() == 0, "freed-capacity shift close");
+}
+
 }
 
 int main() {
@@ -1023,6 +1150,7 @@ int main() {
     CheckMultilineHostNavigation();
     CheckMalformedHostText();
     CheckPadKeyboard();
+    CheckPadKeyboardOneShotShift();
     CheckPadKeyboardMultiline();
     CheckPadKeyboardDisabled();
     CheckPadKeyboardForeignSink();

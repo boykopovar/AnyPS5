@@ -39,26 +39,17 @@ APS5_EXPORT("2XXc6yOFres", OCSP_cert_status_str_nid_no_patch);
 __asm__(APS5_ASM_FUNCTION("SSL_set_verify_nid_no_patch") "jmp *__imp_SSL_set_verify_nid_postfix(%rip)\n");
 APS5_EXPORT("2k3RoQK8h0c", SSL_set_verify_nid_no_patch);
 
-__asm__(APS5_ASM_FUNCTION("SSL_CTX_get_ex_new_index_nid_no_patch") "jmp *__imp_SSL_CTX_get_ex_new_index_nid_postfix(%rip)\n");
-APS5_EXPORT("2k6m8dF7sPc", SSL_CTX_get_ex_new_index_nid_no_patch);
-
 __asm__(APS5_ASM_FUNCTION("EVP_CIPHER_CTX_free_nid_no_patch") "jmp *__imp_EVP_CIPHER_CTX_free_nid_postfix(%rip)\n");
 APS5_EXPORT("2q1DC47z1JM", EVP_CIPHER_CTX_free_nid_no_patch);
 
 __asm__(APS5_ASM_FUNCTION("SSL_CTX_set_next_proto_select_cb_nid_no_patch") "jmp *__imp_SSL_CTX_set_next_proto_select_cb_nid_postfix(%rip)\n");
 APS5_EXPORT("2zQOpCZREJk", SSL_CTX_set_next_proto_select_cb_nid_no_patch);
 
-__asm__(APS5_ASM_FUNCTION("SSL_CTX_set_cipher_list_nid_no_patch") "jmp *__imp_SSL_CTX_set_cipher_list_nid_postfix(%rip)\n");
-APS5_EXPORT("3-QFdzPv6W0", SSL_CTX_set_cipher_list_nid_no_patch);
-
 __asm__(APS5_ASM_FUNCTION("SSL_CTX_load_verify_mem_nid_no_patch") "jmp *__imp_SSL_CTX_load_verify_mem_nid_postfix(%rip)\n");
 APS5_EXPORT("3Tmjg+pNxC4", SSL_CTX_load_verify_mem_nid_no_patch);
 
 __asm__(APS5_ASM_FUNCTION("SSL_CTX_use_certificate_chain_file_nid_no_patch") "jmp *__imp_SSL_CTX_use_certificate_chain_file_nid_postfix(%rip)\n");
 APS5_EXPORT("3c6eyS3Jx4Q", SSL_CTX_use_certificate_chain_file_nid_no_patch);
-
-__asm__(APS5_ASM_FUNCTION("CRYPTO_THREADID_set_callback_nid_no_patch") "jmp *__imp_CRYPTO_THREADID_set_callback_nid_postfix(%rip)\n");
-APS5_EXPORT("3enOTWb1NUo", CRYPTO_THREADID_set_callback_nid_no_patch);
 
 __asm__(APS5_ASM_FUNCTION("AES_decrypt_nid_no_patch") "jmp *__imp_AES_decrypt_nid_postfix(%rip)\n");
 APS5_EXPORT("3qGbMaLVgxY", AES_decrypt_nid_no_patch);
@@ -126,9 +117,6 @@ APS5_EXPORT("7Xaz7BxcERA", SSLv23_server_method_nid_no_patch);
 __asm__(APS5_ASM_FUNCTION("X509_load_crl_file_nid_no_patch") "jmp *__imp_X509_load_crl_file_nid_postfix(%rip)\n");
 APS5_EXPORT("7fES7D9wiJk", X509_load_crl_file_nid_no_patch);
 
-__asm__(APS5_ASM_FUNCTION("CONF_modules_load_file_nid_no_patch") "jmp *__imp_CONF_modules_load_file_nid_postfix(%rip)\n");
-APS5_EXPORT("88QdTuQS0oc", CONF_modules_load_file_nid_no_patch);
-
 __asm__(APS5_ASM_FUNCTION("SSL_library_init_nid_no_patch") "jmp *__imp_SSL_library_init_nid_postfix(%rip)\n");
 APS5_EXPORT("8Ad6pf9G7cY", SSL_library_init_nid_no_patch);
 
@@ -192,9 +180,6 @@ APS5_EXPORT("BZCFjYmSXCg", EVP_CIPHER_CTX_new_nid_no_patch);
 __asm__(APS5_ASM_FUNCTION("RAND_add_nid_no_patch") "jmp *__imp_RAND_add_nid_postfix(%rip)\n");
 APS5_EXPORT("BxZOkd4o1U8", RAND_add_nid_no_patch);
 
-__asm__(APS5_ASM_FUNCTION("X509_print_ex_nid_no_patch") "jmp *__imp_X509_print_ex_nid_postfix(%rip)\n");
-APS5_EXPORT("CSQDgq2Ziug", X509_print_ex_nid_no_patch);
-
 __asm__(APS5_ASM_FUNCTION("BN_bin2bn_nid_no_patch") "jmp *__imp_BN_bin2bn_nid_postfix(%rip)\n");
 APS5_EXPORT("ChQ8saJ2j+E", BN_bin2bn_nid_no_patch);
 
@@ -224,9 +209,6 @@ APS5_EXPORT("Dcze1nqtPC8", UI_method_get_writer_nid_no_patch);
 
 __asm__(APS5_ASM_FUNCTION("X509_get_subject_name_nid_no_patch") "jmp *__imp_X509_get_subject_name_nid_postfix(%rip)\n");
 APS5_EXPORT("DxjJR-ixiNE", X509_get_subject_name_nid_no_patch);
-
-__asm__(APS5_ASM_FUNCTION("CRYPTO_num_locks_nid_no_patch") "jmp *__imp_CRYPTO_num_locks_nid_postfix(%rip)\n");
-APS5_EXPORT("E4lrM+EnUjA", CRYPTO_num_locks_nid_no_patch);
 
 __asm__(APS5_ASM_FUNCTION("SSL_get_ex_data_X509_STORE_CTX_idx_nid_no_patch") "jmp *__imp_SSL_get_ex_data_X509_STORE_CTX_idx_nid_postfix(%rip)\n");
 APS5_EXPORT("E5opvIVafTc", SSL_get_ex_data_X509_STORE_CTX_idx_nid_no_patch);
@@ -309,9 +291,6 @@ APS5_EXPORT("Kd9s4dhbip8", UI_get_string_type_nid_no_patch);
 __asm__(APS5_ASM_FUNCTION("ERR_error_string_nid_no_patch") "jmp *__imp_ERR_error_string_nid_postfix(%rip)\n");
 APS5_EXPORT("KjA4JEfO6zA", ERR_error_string_nid_no_patch);
 
-__asm__(APS5_ASM_FUNCTION("EVP_PKEY_type_nid_no_patch") "jmp *__imp_EVP_PKEY_type_nid_postfix(%rip)\n");
-APS5_EXPORT("Ky8m3qWEwjE", EVP_PKEY_type_nid_no_patch);
-
 __asm__(APS5_ASM_FUNCTION("UI_destroy_method_nid_no_patch") "jmp *__imp_UI_destroy_method_nid_postfix(%rip)\n");
 APS5_EXPORT("L6H3T7sBP5U", UI_destroy_method_nid_no_patch);
 
@@ -374,9 +353,6 @@ APS5_EXPORT("P+cIOdeN6ig", X509_VERIFY_PARAM_set1_ip_asc_nid_no_patch);
 
 __asm__(APS5_ASM_FUNCTION("SSL_get_shutdown_nid_no_patch") "jmp *__imp_SSL_get_shutdown_nid_postfix(%rip)\n");
 APS5_EXPORT("P9c-vF6a-hc", SSL_get_shutdown_nid_no_patch);
-
-__asm__(APS5_ASM_FUNCTION("SSL_get_ex_new_index_nid_no_patch") "jmp *__imp_SSL_get_ex_new_index_nid_postfix(%rip)\n");
-APS5_EXPORT("PGsWNnS7CE8", SSL_get_ex_new_index_nid_no_patch);
 
 __asm__(APS5_ASM_FUNCTION("EC_KEY_get0_private_key_nid_no_patch") "jmp *__imp_EC_KEY_get0_private_key_nid_postfix(%rip)\n");
 APS5_EXPORT("PZSrBx2jITw", EC_KEY_get0_private_key_nid_no_patch);
@@ -479,9 +455,6 @@ APS5_EXPORT("VpW3ZH9ZKxY", BN_num_bits_nid_no_patch);
 
 __asm__(APS5_ASM_FUNCTION("SSL_CTX_set_quiet_shutdown_nid_no_patch") "jmp *__imp_SSL_CTX_set_quiet_shutdown_nid_postfix(%rip)\n");
 APS5_EXPORT("VtLCmCa4-IQ", SSL_CTX_set_quiet_shutdown_nid_no_patch);
-
-__asm__(APS5_ASM_FUNCTION("OBJ_create_nid_no_patch") "jmp *__imp_OBJ_create_nid_postfix(%rip)\n");
-APS5_EXPORT("VvDiRHz3WQk", OBJ_create_nid_no_patch);
 
 __asm__(APS5_ASM_FUNCTION("EC_KEY_generate_key_nid_no_patch") "jmp *__imp_EC_KEY_generate_key_nid_postfix(%rip)\n");
 APS5_EXPORT("WVDyhysv8q4", EC_KEY_generate_key_nid_no_patch);
@@ -597,9 +570,6 @@ APS5_EXPORT("d95AS8gZm4w", EVP_Digest_nid_no_patch);
 __asm__(APS5_ASM_FUNCTION("X509_VERIFY_PARAM_set1_host_nid_no_patch") "jmp *__imp_X509_VERIFY_PARAM_set1_host_nid_postfix(%rip)\n");
 APS5_EXPORT("dE6EbLNjC3A", X509_VERIFY_PARAM_set1_host_nid_no_patch);
 
-__asm__(APS5_ASM_FUNCTION("X509_verify_cert_error_string_nid_no_patch") "jmp *__imp_X509_verify_cert_error_string_nid_postfix(%rip)\n");
-APS5_EXPORT("dKG2qYSn0Sc", X509_verify_cert_error_string_nid_no_patch);
-
 __asm__(APS5_ASM_FUNCTION("ENGINE_finish_nid_no_patch") "jmp *__imp_ENGINE_finish_nid_postfix(%rip)\n");
 APS5_EXPORT("dMbPuG5+zI4", ENGINE_finish_nid_no_patch);
 
@@ -669,9 +639,6 @@ APS5_EXPORT("h1xWU1RxIG4", EVP_md5_nid_no_patch);
 __asm__(APS5_ASM_FUNCTION("X509_NAME_print_ex_nid_no_patch") "jmp *__imp_X509_NAME_print_ex_nid_postfix(%rip)\n");
 APS5_EXPORT("hA5cY8jRKVE", X509_NAME_print_ex_nid_no_patch);
 
-__asm__(APS5_ASM_FUNCTION("SSL_alert_desc_string_long_nid_no_patch") "jmp *__imp_SSL_alert_desc_string_long_nid_postfix(%rip)\n");
-APS5_EXPORT("hGwz-8X0XO8", SSL_alert_desc_string_long_nid_no_patch);
-
 __asm__(APS5_ASM_FUNCTION("EC_GROUP_free_nid_no_patch") "jmp *__imp_EC_GROUP_free_nid_postfix(%rip)\n");
 APS5_EXPORT("hMV6sxdqoCE", EC_GROUP_free_nid_no_patch);
 
@@ -701,9 +668,6 @@ APS5_EXPORT("iM-jh22O6cI", RAND_bytes_nid_no_patch);
 
 __asm__(APS5_ASM_FUNCTION("X509_STORE_CTX_get_current_cert_nid_no_patch") "jmp *__imp_X509_STORE_CTX_get_current_cert_nid_postfix(%rip)\n");
 APS5_EXPORT("iYXf-uzLKL0", X509_STORE_CTX_get_current_cert_nid_no_patch);
-
-__asm__(APS5_ASM_FUNCTION("X509_NAME_get_index_by_NID_nid_no_patch") "jmp *__imp_X509_NAME_get_index_by_NID_nid_postfix(%rip)\n");
-APS5_EXPORT("irG0C95la6g", X509_NAME_get_index_by_NID_nid_no_patch);
 
 __asm__(APS5_ASM_FUNCTION("SSL_get_fd_nid_no_patch") "jmp *__imp_SSL_get_fd_nid_postfix(%rip)\n");
 APS5_EXPORT("irGidH1uj1g", SSL_get_fd_nid_no_patch);
@@ -762,9 +726,6 @@ APS5_EXPORT("lg5Z+eVXA-A", SSL_read_nid_no_patch);
 __asm__(APS5_ASM_FUNCTION("OCSP_basic_verify_nid_no_patch") "jmp *__imp_OCSP_basic_verify_nid_postfix(%rip)\n");
 APS5_EXPORT("lgmXPGgPjUY", OCSP_basic_verify_nid_no_patch);
 
-__asm__(APS5_ASM_FUNCTION("CRYPTO_THREADID_set_numeric_nid_no_patch") "jmp *__imp_CRYPTO_THREADID_set_numeric_nid_postfix(%rip)\n");
-APS5_EXPORT("ln23C1hwb5o", CRYPTO_THREADID_set_numeric_nid_no_patch);
-
 __asm__(APS5_ASM_FUNCTION("EVP_CIPHER_CTX_ctrl_nid_no_patch") "jmp *__imp_EVP_CIPHER_CTX_ctrl_nid_postfix(%rip)\n");
 APS5_EXPORT("loEDv3wwKmc", EVP_CIPHER_CTX_ctrl_nid_no_patch);
 
@@ -806,9 +767,6 @@ APS5_EXPORT("nPlaotGlNnk", ENGINE_set_default_nid_no_patch);
 
 __asm__(APS5_ASM_FUNCTION("EVP_sha384_nid_no_patch") "jmp *__imp_EVP_sha384_nid_postfix(%rip)\n");
 APS5_EXPORT("nRYvlfcejis", EVP_sha384_nid_no_patch);
-
-__asm__(APS5_ASM_FUNCTION("X509_NAME_get_text_by_NID_nid_no_patch") "jmp *__imp_X509_NAME_get_text_by_NID_nid_postfix(%rip)\n");
-APS5_EXPORT("nfHwXQKYceU", X509_NAME_get_text_by_NID_nid_no_patch);
 
 __asm__(APS5_ASM_FUNCTION("GENERAL_NAME_free_nid_no_patch") "jmp *__imp_GENERAL_NAME_free_nid_postfix(%rip)\n");
 APS5_EXPORT("nizs7hXvioQ", GENERAL_NAME_free_nid_no_patch);
@@ -936,9 +894,6 @@ APS5_EXPORT("tVJpWGFi-+M", SSL_set_ex_data_nid_no_patch);
 __asm__(APS5_ASM_FUNCTION("UI_create_method_nid_no_patch") "jmp *__imp_UI_create_method_nid_postfix(%rip)\n");
 APS5_EXPORT("tq1e1kFa2s8", UI_create_method_nid_no_patch);
 
-__asm__(APS5_ASM_FUNCTION("ENGINE_by_id_nid_no_patch") "jmp *__imp_ENGINE_by_id_nid_postfix(%rip)\n");
-APS5_EXPORT("uIV7vlecUPo", ENGINE_by_id_nid_no_patch);
-
 __asm__(APS5_ASM_FUNCTION("UI_method_set_writer_nid_no_patch") "jmp *__imp_UI_method_set_writer_nid_postfix(%rip)\n");
 APS5_EXPORT("uQ4HFlHUJy0", UI_method_set_writer_nid_no_patch);
 
@@ -947,9 +902,6 @@ APS5_EXPORT("uVxaUTCMBiI", PKCS12_free_nid_no_patch);
 
 __asm__(APS5_ASM_FUNCTION("EVP_DigestFinal_ex_nid_no_patch") "jmp *__imp_EVP_DigestFinal_ex_nid_postfix(%rip)\n");
 APS5_EXPORT("uVzufRohxCU", EVP_DigestFinal_ex_nid_no_patch);
-
-__asm__(APS5_ASM_FUNCTION("OBJ_cleanup_nid_no_patch") "jmp *__imp_OBJ_cleanup_nid_postfix(%rip)\n");
-APS5_EXPORT("ufDDnJvofro", OBJ_cleanup_nid_no_patch);
 
 __asm__(APS5_ASM_FUNCTION("SHA1_Final_nid_no_patch") "jmp *__imp_SHA1_Final_nid_postfix(%rip)\n");
 APS5_EXPORT("ukPQnpBeU2k", SHA1_Final_nid_no_patch);

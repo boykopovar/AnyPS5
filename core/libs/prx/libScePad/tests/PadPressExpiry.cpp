@@ -1,0 +1,171 @@
+#include "prx/libScePad/include/Pad.hpp"
+#include "prx/libScePad/include/PadInputTypes.hpp"
+#include "prx/libScePad/include/PadState.hpp"
+#include "prx/libc/include/RunReport.hpp"
+#include "prx/libc/include/general/VabiMacros.hpp"
+#include "prx/libkernel/Time/include/Time.hpp"
+#include <cstdint>
+#include <cstdio>
+
+namespace {
+constexpr auto L2 = static_cast<std::uint32_t>(Pad::PadButton::L2);
+constexpr auto R2 = static_cast<std::uint32_t>(Pad::PadButton::R2);
+constexpr auto Cross = static_cast<std::uint32_t>(Pad::PadButton::Cross);
+constexpr auto Circle = static_cast<std::uint32_t>(Pad::PadButton::Circle);
+constexpr std::uint32_t HighestLatched = 0x40000000;
+
+struct ExpiryCase {
+    std::uint64_t interval;
+    std::uint64_t expiry;
+};
+
+constexpr ExpiryCase Cases[] = {
+    {1000, 100000}, {66666, 100000}, {66667, 100000}, {66668, 100002},
+    {99999, 149998}, {100000, 150000}, {100001, 150001}, {200000, 300000},
+    {333332, 499998}, {333333, 499999}, {333334, 500000}, {333335, 500000},
+    {500000, 500000}, {2000000, 500000}
+};
+
+std::uint64_t nowUs = 1000000;
+unsigned failures = 0;
+
+void Publish(std::uint32_t buttons, std::uint8_t r2 = 0, std::uint8_t l2 = 0, bool intercepted = false, int port = 0) {
+    PadInputState state;
+    state.buttons = buttons;
+    state.analogButtonsR2 = r2;
+    state.analogButtonsL2 = l2;
+    state.intercepted = intercepted;
+    PadPublishInputForPort_nid_postfix(port, state);
+}
+
+void Tap(std::uint32_t buttons, std::uint8_t r2 = 0, std::uint8_t l2 = 0, int port = 0) {
+    Publish(buttons, r2, l2, false, port);
+    Publish(0, 0, 0, false, port);
+}
+
+void Expect(const char* name, std::uint32_t buttons, unsigned r2 = 0, unsigned l2 = 0, int port = 0) {
+    const auto data = Pad::ReadState(port);
+    if (data.buttons == buttons && data.analog_buttons_r2 == r2 && data.analog_buttons_l2 == l2) return;
+    ++failures;
+    std::fprintf(stderr, "%s: expected buttons %x, R2 %u, L2 %u; got %x, %u, %u\n", name, buttons, r2, l2,
+        data.buttons, data.analog_buttons_r2, data.analog_buttons_l2);
+}
+
+void Begin(std::uint64_t interval = 1000) {
+    nowUs += 1000000;
+    Publish(0);
+    PadData drained[64]{};
+    Pad::Read(drained, 64);
+    Pad::ReadState();
+    nowUs += interval;
+    Pad::ReadState();
+}
+
+void CheckBoundaries() {
+    for (const auto& [interval, expiry] : Cases) {
+        for (const std::uint64_t late : {0, 1}) {
+            const auto before = failures;
+            Begin(interval);
+            Tap(R2 | L2, 201, 87);
+            nowUs += expiry / 2;
+            Tap(Cross);
+            nowUs += expiry - expiry / 2 + late;
+            Expect("trigger press at its expiry", late ? Cross : Cross | R2 | L2, late ? 0 : 201, late ? 0 : 87);
+            Expect("trigger press after it was read", 0);
+
+            Begin(interval);
+            Tap(Cross);
+            nowUs += expiry / 2;
+            Tap(L2, 0, 124);
+            nowUs += expiry - expiry / 2 + late;
+            Expect("button press at its expiry", late ? L2 : L2 | Cross, 0, 124);
+            if (failures != before) {
+                std::fprintf(stderr, "read interval %llu us, %llu us after the press\n",
+                    static_cast<unsigned long long>(interval), static_cast<unsigned long long>(expiry + late));
+            }
+        }
+    }
+}
+
+void CheckInteractions() {
+    Tap(R2, 189);
+    nowUs += 100001;
+    Expect("expired before the first read", 0);
+
+    Begin();
+    Tap(R2, 225);
+    nowUs += 60000;
+    Tap(Cross);
+    nowUs += 60000;
+    Publish(0, 8);
+    Expect("live trigger pressure after the latched press expired", Cross, 8);
+
+    Begin();
+    Tap(HighestLatched);
+    nowUs += 60000;
+    Tap(Cross);
+    nowUs += 60000;
+    Expect("highest latched button", Cross);
+
+    Begin();
+    Tap(R2, 200);
+    nowUs += (std::uint64_t{1} << 32) + 1;
+    Expect("idle time over 32 bits", 0);
+
+    Begin();
+    Tap(R2, 222);
+    nowUs += 80000;
+    Tap(Cross);
+    nowUs += 45000;
+    Tap(R2, 39);
+    Expect("trigger pressed again after expiry", R2 | Cross, 39);
+
+    Begin();
+    Publish(R2, 210);
+    nowUs += 80000;
+    Publish(R2 | Cross, 73);
+    nowUs += 60000;
+    Publish(R2, 73);
+    Expect("held trigger", R2 | Cross, 73);
+
+    Begin();
+    Tap(R2, 222);
+    nowUs += 70000;
+    Tap(Cross);
+    Publish(0, 0, 0, true);
+    Publish(0);
+    Expect("intercepted input", 0);
+
+    Begin();
+    Tap(R2, 224);
+    nowUs += 77000;
+    Tap(Cross);
+    PadData samples[64]{};
+    const int count = Pad::Read(samples, 64);
+    if (count != 4 || samples[0].buttons != R2 || samples[0].analog_buttons_r2 != 224 || samples[1].buttons != 0 ||
+        samples[2].buttons != Cross || samples[3].buttons != 0) {
+        ++failures;
+        std::fprintf(stderr, "buffered read: got %d samples\n", count);
+    }
+    Expect("press already returned by a buffered read", 0);
+
+    Begin();
+    Tap(R2, 199);
+    nowUs += 70000;
+    Tap(Circle, 0, 0, 1);
+    nowUs += 49000;
+    Expect("expired press on port 0", 0);
+    Expect("recent press on port 1", Circle, 0, 0, 1);
+}
+}
+
+extern "C" std::uint64_t APS5_VABI sceKernelGetProcessTime() { return nowUs; }
+extern "C" bool LibcRunReportEnabled_nid_no_patch() noexcept { return false; }
+extern "C" void LibcRunReportPadInput_nid_no_patch(const char*, unsigned long long) noexcept {}
+
+int main() {
+    Pad::Initialize();
+    CheckInteractions();
+    CheckBoundaries();
+    return failures == 0 ? 0 : 1;
+}
