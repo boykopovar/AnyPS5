@@ -404,14 +404,17 @@ void frameSegment(
         const auto table = std::upper_bound(dataRanges.begin(), dataRanges.end(), begin, byEnd);
         return table == dataRanges.end() || table->Begin >= end ? end : static_cast<std::size_t>(std::max<std::uint64_t>(table->Begin, begin));
     };
-    std::vector<std::pair<std::size_t, std::size_t>> taken;
+    std::vector<bool> taken(segSize);
+    const auto take = [&](const std::size_t begin, const std::size_t length) {
+        std::fill_n(taken.begin() + static_cast<std::ptrdiff_t>(begin), std::min(length, segSize - begin), true);
+    };
     for (const auto& site : existing) {
         if (site.Address < ph.MappedAddress || site.Address - ph.MappedAddress >= segSize) continue;
-        const auto at = static_cast<std::size_t>(site.Address - ph.MappedAddress);
-        taken.emplace_back(at, at + site.Length);
+        take(static_cast<std::size_t>(site.Address - ph.MappedAddress), site.Length);
     }
     const auto overlapsExisting = [&](const std::size_t begin, const std::size_t end) {
-        return std::any_of(taken.begin(), taken.end(), [&](const auto& range) { return begin < range.second && range.first < end; });
+        const auto last = taken.begin() + static_cast<std::ptrdiff_t>(end);
+        return std::find(taken.begin() + static_cast<std::ptrdiff_t>(begin), last, true) != last;
     };
     const auto targetInside = [&](const std::size_t begin, const std::size_t end) {
         const auto hit = targets.upper_bound(begin);
@@ -642,7 +645,7 @@ void frameSegment(
             site.ReturnBranchOffset = code.size();
             code.insert(code.end(), std::begin(kJumpBack), std::end(kJumpBack));
             site.Body = std::move(code);
-            taken.emplace_back(begin, end);
+            take(begin, end - begin);
             sites.push_back(std::move(site));
         };
         const auto original = [&](const std::size_t begin, const std::size_t end) { return std::vector<std::uint8_t>(seg.begin() + static_cast<std::ptrdiff_t>(begin), seg.begin() + static_cast<std::ptrdiff_t>(end)); };
