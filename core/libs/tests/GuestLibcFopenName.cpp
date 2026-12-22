@@ -108,6 +108,14 @@ int main(int argc, char** argv) {
         Require(errno == 14);
         fclose_nid_postfix(stream);
     }
+    if (selected(6)) {
+        FileStream* stream = OpenableStream();
+        const std::string longName(1100, 'n');
+        errno = 777;
+        Require(freopen_nid_postfix(longName.c_str(), "r", stream) == nullptr);
+        Require(errno == 63);
+        Require(fgetc_nid_postfix(stream) == -1);
+    }
     ReleasePages(pages);
     return 0;
 }
