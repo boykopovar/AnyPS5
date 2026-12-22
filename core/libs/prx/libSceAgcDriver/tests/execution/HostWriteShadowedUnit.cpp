@@ -224,7 +224,10 @@ int main() {
         backing = memfd_create("anyps5-host-write-shadowed-unit", MFD_CLOEXEC | MFD_ALLOW_SEALING);
         Require(backing >= 0 && ftruncate(backing, static_cast<off_t>(MappingBytes)) == 0, "host write over a shadowed unit: cannot make the backing file");
         Require(fcntl(backing, F_ADD_SEALS, F_SEAL_SHRINK) == 0, "host write over a shadowed unit: cannot seal the backing file");
-        void* mapped = mmap(nullptr, MappingBytes, PROT_READ | PROT_WRITE, MAP_SHARED, backing, 0);
+        void* const reserved = mmap(nullptr, 2 * MappingBytes, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        Require(reserved != MAP_FAILED, "host write over a shadowed unit: cannot reserve an aligned range");
+        void* const aligned = reinterpret_cast<void*>((reinterpret_cast<std::uintptr_t>(reserved) + MappingBytes - 1) & ~(MappingBytes - 1));
+        void* mapped = mmap(aligned, MappingBytes, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, backing, 0);
         Require(mapped != MAP_FAILED, "host write over a shadowed unit: cannot map the backing file");
         mapping = static_cast<std::uint8_t*>(mapped);
         GuestArena::GuestArenaSetSharedBacking_nid_postfix(Resolve);
@@ -240,7 +243,9 @@ int main() {
         }
         Require(ranges.size() == 1, "host write over a shadowed unit: the allocation is not registered");
         Require(device->ImportGuestMemory(ranges, GuestAllocations::GuestAllocationsGeneration_nid_postfix(), false), "host write over a shadowed unit: the import made without the GPU lock was refused");
-        Require(HostImportCovers(context, address, MappingBytes), "host write over a shadowed unit: the mapping was not imported when it was mapped");
+        const bool importedAtMap = HostImportCovers(context, address, MappingBytes);
+        if (!importedAtMap && !context.dmaBufImport) return Skip("the device imports neither the mapping's host pointer nor dma-bufs");
+        Require(importedAtMap, "host write over a shadowed unit: the mapping was not imported when it was mapped");
         GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(mapping, MappingBytes);
 
         const auto firstUnit = (address + Unit - 1) & ~(Unit - 1);
