@@ -15,9 +15,10 @@ if(BUILD_TESTING AND Python3_Interpreter_FOUND)
     set_tests_properties(library_oracle PROPERTIES TIMEOUT 60)
 
     if(NOT APPLE)
-        set(libraryOracleFamilies kernel kernelx libc posix rtc)
+        set(libraryOracleFamilies agc agcbuild kernel kernelx libc nethttp posix rtc userservice)
         set_target_properties(library_oracle_replay PROPERTIES EXCLUDE_FROM_ALL OFF)
-        add_dependencies(library_oracle_replay libc libkernel libkernel_sys libSceLibcInternal libSceRtc)
+        add_dependencies(library_oracle_replay libc libkernel libkernel_sys libSceAgc libSceHttp libSceLibcInternal libSceNet libSceRtc
+            libSceSystemService libSceUserService)
         foreach(family IN LISTS libraryOracleFamilies)
             add_test(NAME library_oracle_${family}
                 COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/library_oracle.py ${family}
