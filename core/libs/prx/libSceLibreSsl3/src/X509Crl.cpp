@@ -1968,7 +1968,15 @@ bool ReencodeName(LibreSslX509Name* name) {
         return false;
     }
     const auto canonical = CanonicalName(name);
-    if (!canonical) return false;
+    auto* buffer = static_cast<NameBuffer*>(name->bytes);
+    if (!canonical) {
+        if (!GrowNameBuffer(buffer, encoding->size())) return false;
+        std::memcpy(buffer->data, encoding->data(), encoding->size());
+        name->modified = 0;
+        free_nid_postfix(name->canonEnc);
+        name->canonEnc = nullptr;
+        return true;
+    }
     if (canonical->size() > static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max())) {
         PutError(TooLong);
         return false;
@@ -1982,7 +1990,6 @@ bool ReencodeName(LibreSslX509Name* name) {
         }
         std::memcpy(copy, canonical->data(), canonical->size());
     }
-    auto* buffer = static_cast<NameBuffer*>(name->bytes);
     if (!GrowNameBuffer(buffer, encoding->size())) {
         free_nid_postfix(copy);
         return false;
