@@ -1,6 +1,7 @@
 #ifndef CORE_SHADER_RECOMPILIER_SPIRVBACKEND_INCLUDE_SPIRVBACKEND_SPIRVMODULE_HPP
 #define CORE_SHADER_RECOMPILIER_SPIRVBACKEND_INCLUDE_SPIRVBACKEND_SPIRVMODULE_HPP
 
+#include "SpirvBackend/SpirvIdTable.hpp"
 #include <algorithm>
 #include <array>
 #include <cstddef>
@@ -15,7 +16,6 @@
 #include <string>
 #include <type_traits>
 #include <unordered_map>
-#include <unordered_set>
 #include <vector>
 
 namespace ShaderRecompiler {
@@ -64,22 +64,21 @@ public:
     void EndHelperFunction();
     [[nodiscard]] bool InHelperFunction() const { return inHelperFunction; }
     void BeginCapture();
-    [[nodiscard]] std::vector<std::uint32_t> EndCapture();
+    void EndCapture(std::vector<std::uint32_t>& words);
     [[nodiscard]] bool Capturing() const { return capturing; }
     [[nodiscard]] std::span<const std::uint32_t> ExtInstImportWords() const { return extInstImports; }
     void AppendCaptured(std::span<const std::uint32_t> words);
     void AbandonCapture() noexcept;
     void AppendHelperFunction(std::span<const std::uint32_t> words);
-    [[nodiscard]] const std::unordered_set<std::uint32_t>& ModuleScopeResults() const;
+    [[nodiscard]] const std::vector<bool>& ModuleScopeResults() const;
     [[nodiscard]] std::optional<std::uint32_t> FunctionResultType(std::uint32_t id) const;
-    [[nodiscard]] bool FunctionLabel(std::uint32_t id) const;
     [[nodiscard]] bool Decorated(std::uint32_t target, std::uint32_t decoration) const;
-    [[nodiscard]] std::vector<std::uint32_t> DecorationKey(std::uint32_t target) const;
+    void AppendDecorationKey(std::uint32_t target, std::vector<std::uint32_t>& key) const;
     [[nodiscard]] bool ValueType(std::uint32_t type) const;
-    void RemoveDecorationsAndNames(const std::unordered_set<std::uint32_t>& targets);
+    void RemoveDecorationsAndNames(std::span<const std::uint32_t> targets);
     void AllowInliningSingleCalls(std::span<const std::uint32_t> functions);
     [[nodiscard]] std::size_t FunctionSize() const;
-    void ReplaceFunctionRange(std::size_t offset, std::size_t words, std::vector<std::uint32_t> replacement, std::unordered_set<std::uint32_t> removed);
+    void ReplaceFunctionRange(std::size_t offset, std::size_t words, std::vector<std::uint32_t> replacement, std::vector<std::uint32_t> removed);
     void ApplyFunctionReplacements();
     [[nodiscard]] std::size_t PendingDeferredPhis() const { return pendingDeferredPhis.size() + unpatchedPhiIncomings; }
     void InlineFunctions();
@@ -297,27 +296,33 @@ private:
     std::vector<std::uint32_t> capturedInstructions;
     BlockBallots capturedBallots;
     void scanBallots();
+    struct Decoration {
+        std::size_t offset = 0;
+        std::size_t previous = 0;
+    };
     struct ResultIndex {
         std::array<std::size_t, 6> scanned{};
-        std::unordered_set<std::uint32_t> moduleScope;
-        std::unordered_map<std::uint32_t, std::uint32_t> functionTypes;
-        std::unordered_set<std::uint32_t> functionLabels;
+        std::vector<bool> moduleScope;
+        std::vector<std::uint32_t> functionTypes;
         std::size_t annotationsScanned = 0;
-        std::unordered_map<std::uint32_t, std::vector<std::uint32_t>> decorations;
-        std::unordered_map<std::uint32_t, std::vector<std::vector<std::uint32_t>>> decorationWords;
-        std::unordered_map<std::uint32_t, bool> valueTypes;
+        std::vector<Decoration> decorations;
+        SpirvIdTable<std::size_t> lastDecoration;
+        std::vector<std::size_t> keyOffsets;
+        SpirvIdTable<bool> valueTypes;
     };
     mutable ResultIndex resultIndex;
-    std::unordered_set<std::uint32_t> droppedTargets;
+    SpirvIdTable<bool> droppedTargets;
     struct FunctionReplacement {
         std::size_t offset = 0;
         std::size_t words = 0;
         std::vector<std::uint32_t> replacement;
-        std::unordered_set<std::uint32_t> removed;
+        std::vector<std::uint32_t> removed;
     };
     std::vector<FunctionReplacement> functionReplacements;
     void indexResults() const;
     void indexAnnotations() const;
+    template<typename TVisitor>
+    void visitDecorations(std::uint32_t target, const TVisitor& visit) const;
     bool computeValueType(std::uint32_t type) const;
     bool capturing = false;
     bool inHelperFunction = false;
