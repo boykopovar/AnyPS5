@@ -369,6 +369,8 @@ class OutputTests(unittest.TestCase):
             self.assertIn("NEW diff\ta\tx", output)
         self.assertEqual(self.run_main(["libc", "rtc"], (matches, None), ["--skip-offline"])[0], 77)
         self.assertEqual(self.run_main(["libc", "rtc"], (matches, matches), ["--skip-offline"])[0], 0)
+        self.assertEqual(self.run_main(["libc", "rtc"], (matches, None), ["--skip-offline", "--write-known"])[0], 77)
+        self.assertEqual(self.run_main(["libc", "rtc"], (matches, matches), ["--skip-offline", "--write-known"])[0], 0)
 
     def test_comparing_no_case_fails(self):
         for found in ({}, {"known": ("missing", "sceMissing")}):
@@ -386,7 +388,7 @@ class OutputTests(unittest.TestCase):
                 self.assertRaises(SystemExit) as raised:
             (Path(directory) / f"libc-{library_oracle.FAMILIES['libc'][:12]}.golden.tsv").write_bytes(b"damaged")
             library_oracle.main(["libc", "--replay", "replay", "--skip-offline"])
-        self.assertIn("does not match the pinned digest and could not be downloaded again", str(raised.exception))
+        self.assertIn("cannot be read or does not match the pinned digest, and could not be downloaded again", str(raised.exception))
 
 
 if __name__ == "__main__":

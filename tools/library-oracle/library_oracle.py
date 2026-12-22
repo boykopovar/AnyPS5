@@ -81,7 +81,7 @@ def fetch(family, cache, opener=urllib.request.urlopen):
         if cached(family, path):
             return path
         if path.is_file():
-            raise SystemExit(f"{family}: {path} does not match the pinned digest and could not be downloaded again: {error}") from error
+            raise SystemExit(f"{family}: {path} cannot be read or does not match the pinned digest, and could not be downloaded again: {error}") from error
         raise
     if hashlib.sha256(data).hexdigest() != FAMILIES[family]:
         raise SystemExit(f"{family}: the downloaded measurements do not match the pinned digest")
@@ -283,7 +283,7 @@ def main(argv=None):
     if args.write_known and not idle:
         write_known(args.known, known, findings, ran_cases)
         print(f"wrote {len(findings)} findings to {args.known}")
-        return 0
+        return SKIPPED if offline else 0
     new, expected, stale = classify(known, findings, ran_cases)
     for case, kind, detail, reason in new:
         print(f"NEW {kind}\t{case}\t{detail}" + (f"\t(known as something else: {reason})" if reason else ""))
