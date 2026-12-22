@@ -1,4 +1,7 @@
 #include "prx/libkernel/include/Api.hpp"
+#include "prx/libc/include/Api.hpp"
+#include "prx/libc/include/GuestDirectory.hpp"
+#include "AppArchiveFixture.hpp"
 #include "prx/libkernel/File/include/File.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libkernel/File/include/FileFlags.hpp"
@@ -46,7 +49,18 @@ static std::map<std::string, std::uint8_t> Types(const char* path) {
     return types;
 }
 
-int main() {
+static std::map<std::string, std::uint8_t> StreamTypes(const char* path) {
+    void* directory = opendir_nid_postfix(path);
+    Require(directory != nullptr);
+    std::map<std::string, std::uint8_t> types;
+    while (const auto* entry = readdir_nid_postfix(directory)) types[entry->name] = entry->type;
+    Require(closedir_nid_postfix(directory) == 0);
+    return types;
+}
+
+int main(int argc, char** argv) {
+    const bool archive = argc == 2 && std::strcmp(argv[1], "archive") == 0;
+    Require(argc == 1 || archive);
     const auto root = std::filesystem::temp_directory_path() /
         ("anyps5-directory-link-types-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     Require(std::filesystem::create_directories(root / "app0" / "real"));
@@ -57,16 +71,20 @@ int main() {
     std::filesystem::create_symlink(root / "dump" / "eboot.bin", root / "app0" / "eboot.bin");
     std::filesystem::create_symlink(root / "dump" / "missing", root / "app0" / "dangling");
     std::filesystem::create_directory_symlink(root / "dump" / "packed", root / "data" / "saved");
+    if (archive) AppArchiveFixture::WriteArchive(root / "app0.zar", {{"archived.txt", {'z'}}});
     std::filesystem::current_path(root);
 
-    auto app0 = Types("/app0");
-    Require(app0.contains("real") && app0["real"] == TypeDirectory);
-    Require(app0.contains("packed") && app0["packed"] == TypeDirectory);
-    Require(app0.contains("eboot.bin") && app0["eboot.bin"] == TypeRegular);
-    Require(app0.contains("dangling") && app0["dangling"] == TypeLink);
+    for (const auto list : {&Types, &StreamTypes}) {
+        auto app0 = list("/app0");
+        Require(app0.contains("archived.txt") == archive);
+        Require(app0.contains("real") && app0["real"] == TypeDirectory);
+        Require(app0.contains("packed") && app0["packed"] == TypeDirectory);
+        Require(app0.contains("eboot.bin") && app0["eboot.bin"] == TypeRegular);
+        Require(app0.contains("dangling") && app0["dangling"] == TypeLink);
 
-    auto data = Types("/data");
-    Require(data.contains("saved") && data["saved"] == TypeLink);
+        auto data = list("/data");
+        Require(data.contains("saved") && data["saved"] == TypeLink);
+    }
 
     std::error_code error;
     std::filesystem::current_path(std::filesystem::temp_directory_path(), error);
