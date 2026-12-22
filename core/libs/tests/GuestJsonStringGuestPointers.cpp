@@ -241,6 +241,81 @@ int main() {
     SetPageWritable(pages.ReadOnly(), pages.pageSize, true);
     _ZN3sce4Json6StringD1Ev(roValue);
 
+#ifdef _WIN32
+    SYSTEM_INFO info{};
+    GetSystemInfo(&info);
+    const std::size_t pageSize = info.dwPageSize;
+    auto* span = static_cast<char*>(VirtualAlloc(nullptr, pageSize * 3, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    CHECK(span != nullptr);
+    std::memset(span, 'a', pageSize * 3);
+    span[pageSize * 2] = 0;
+    DWORD oldProtect = 0;
+    CHECK(VirtualProtect(span + pageSize, pageSize, PAGE_NOACCESS, &oldProtect) != 0);
+#else
+    const std::size_t pageSize = static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
+    auto* span = static_cast<char*>(mmap(nullptr, pageSize * 3, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    CHECK(span != MAP_FAILED);
+    std::memset(span, 'a', pageSize * 3);
+    span[pageSize * 2] = 0;
+    CHECK(mprotect(span + pageSize, pageSize, PROT_NONE) == 0);
+#endif
+    Text holeText{span, static_cast<std::uint32_t>(pageSize * 2), static_cast<std::uint32_t>(pageSize * 2 + 1), 0};
+    String hole{&holeText};
+    CHECK(_ZNK3sce4Json6String6lengthEv(&hole) == pageSize * 2);
+    CHECK_THROWS(_ZNK3sce4Json6String2atEm(&hole, pageSize));
+    CHECK_THROWS(_ZNK3sce4Json6String4findEcm(&hole, 'a', 0));
+    CHECK_THROWS(_ZNK3sce4Json6String7compareEPKc(&hole, "a"));
+#ifdef _WIN32
+    VirtualFree(span, 0, MEM_RELEASE);
+#else
+    munmap(span, pageSize * 3);
+#endif
+
+#ifdef _WIN32
+    auto* charPage = static_cast<char*>(VirtualAlloc(nullptr, pageSize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    auto* textPage = static_cast<Text*>(VirtualAlloc(nullptr, pageSize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    CHECK(charPage != nullptr && textPage != nullptr);
+#else
+    auto* charPage = static_cast<char*>(mmap(nullptr, pageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    auto* textPage = static_cast<Text*>(mmap(nullptr, pageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    CHECK(charPage != MAP_FAILED && textPage != MAP_FAILED);
+#endif
+    charPage[0] = 'a';
+    charPage[1] = 'b';
+    charPage[2] = 0;
+    textPage->characters = charPage;
+    textPage->length = 2;
+    textPage->capacity = 3;
+    textPage->reserved = 0;
+    String mutated{textPage};
+#ifdef _WIN32
+    DWORD mutationProtect = 0;
+    CHECK(VirtualProtect(charPage, pageSize, PAGE_READONLY, &mutationProtect) != 0);
+#else
+    CHECK(mprotect(charPage, pageSize, PROT_READ) == 0);
+#endif
+    CHECK(_ZNK3sce4Json6String2atEm(&mutated, 0) == 'a');
+    CHECK_THROWS(_ZN3sce4Json6String6resizeEm(&mutated, 1));
+#ifdef _WIN32
+    CHECK(VirtualProtect(charPage, pageSize, PAGE_READWRITE, &mutationProtect) != 0);
+    CHECK(VirtualProtect(textPage, pageSize, PAGE_READONLY, &mutationProtect) != 0);
+#else
+    CHECK(mprotect(charPage, pageSize, PROT_READ | PROT_WRITE) == 0);
+    CHECK(mprotect(textPage, pageSize, PROT_READ) == 0);
+#endif
+    CHECK(_ZNK3sce4Json6String6lengthEv(&mutated) == 2);
+    CHECK_THROWS(_ZN3sce4Json6String5clearEv(&mutated));
+    CHECK_THROWS(_ZN3sce4Json6String6appendEPKc(&mutated, "c"));
+#ifdef _WIN32
+    CHECK(VirtualProtect(textPage, pageSize, PAGE_READWRITE, &mutationProtect) != 0);
+    VirtualFree(charPage, 0, MEM_RELEASE);
+    VirtualFree(textPage, 0, MEM_RELEASE);
+#else
+    CHECK(mprotect(textPage, pageSize, PROT_READ | PROT_WRITE) == 0);
+    munmap(charPage, pageSize);
+    munmap(textPage, pageSize);
+#endif
+
     CHECK(std::strcmp(_ZNK3sce4Json6String5c_strEv(&valid), "hello") == 0);
     CHECK(_ZN3sce4Json6StringaSERKS1_(&valid, &valid) == &valid);
     _ZN3sce4Json6String6appendEPKc(&valid, "!");
