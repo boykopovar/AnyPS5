@@ -1092,6 +1092,7 @@ void VideoOutDriver::presentLoop(std::stop_token token, std::promise<void>& star
     try {
         OnMainThread([&] {
             window.Ensure(VIDEO_OUT_DEFAULT_WIDTH, VIDEO_OUT_DEFAULT_HEIGHT);
+            if (!HeadlessMode() && LibcRunReportEnabled_nid_no_patch()) window.SetShaderStatusSource(AgcDriverShaderPreparationPending_nid_no_patch);
             updateDisplayRefreshRate();
         });
         hdrProbe.Poll(window.Handle());
@@ -1135,8 +1136,6 @@ void VideoOutDriver::presentLoop(std::stop_token token, std::promise<void>& star
             ImeSetHostClipboardSink_nid_no_patch(&copyHostClipboard);
         });
         bool windowCloseSeen = false;
-        const bool pollShaders = !HeadlessMode() && LibcRunReportEnabled_nid_no_patch();
-        auto nextShaderPoll = std::chrono::steady_clock::time_point::min();
         while (!token.stop_requested()) {
             {
                 std::unique_lock lock(flipQueue->mutex);
@@ -1169,14 +1168,6 @@ void VideoOutDriver::presentLoop(std::stop_token token, std::promise<void>& star
                     }
                 }
                 padInput->Update(window);
-                if (pollShaders) {
-                    const auto now = std::chrono::steady_clock::now();
-                    if (now >= nextShaderPoll) {
-                        nextShaderPoll = now + std::chrono::seconds(2);
-                        bool pending;
-                        if (AgcDriverShaderPreparationPending_nid_no_patch(pending)) window.SetCompilingShaders(pending);
-                    }
-                }
                 updateDisplayRefreshRate();
                 window.RefreshTitle();
                 return false;
