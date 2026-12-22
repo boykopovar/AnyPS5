@@ -247,10 +247,14 @@ def _case_state(status, details):
             messages = {detail["message"] for detail in details}
             if len(messages) == 1:
                 message = next(iter(messages))
-                windows_exception = re.fullmatch(r"Exit code 0xc[0-9a-f]{7}", message or "")
-                if windows_exception or message in {
-                        "Timeout", "SEGFAULT", "ILLEGAL", "INTERRUPT", "NUMERICAL",
-                        "Subprocess aborted", "BAD_COMMAND",
+                numbered_exception = re.fullmatch(r"Exit code 0xc[0-9a-f]{7}|Signal [1-9][0-9]*", message or "")
+                if numbered_exception or message in {
+                        "Timeout", "SEGFAULT", "ILLEGAL", "INTERRUPT", "NUMERICAL", "BAD_COMMAND",
+                        "Bus error", "Subprocess aborted", "Subprocess killed", "Subprocess terminated",
+                        "SIGHUP", "SIGQUIT", "SIGTRAP", "SIGIOT", "SIGUSR1", "SIGUSR2", "SIGPIPE", "SIGALRM",
+                        "SIGSTKFLT", "SIGCHLD", "SIGCLD", "SIGCONT", "SIGSTOP", "SIGTSTP", "SIGTTIN", "SIGTTOU",
+                        "SIGURG", "SIGXCPU", "SIGXFSZ", "SIGVTALRM", "SIGPROF", "SIGWINCH", "SIGPOLL", "SIGIO",
+                        "SIGPWR", "SIGSYS", "SIGUNUSED",
                 }:
                     return "error", None
             if messages.difference({None, "", "Failed"}):

@@ -57,6 +57,9 @@ bool IsUserLoggedIn(int userId) {
 }
 
 int ReportAccessibilitySetting(int user_id, int32_t* setting, int32_t value) {
+ if (!initialized.load()) {
+  return USER_SERVICE_ERROR_NOT_INITIALIZED;
+ }
  if (!IsUserLoggedIn(user_id)) {
   return USER_SERVICE_ERROR_NOT_LOGGED_IN;
  }
@@ -84,6 +87,7 @@ void PopulateInitialLoginEvents() {
    eventQueue.push_back({EventTypeLogin, USER_SERVICE_INITIAL_USER_ID + i});
   }
  }
+ initialized.store(true);
 }
 
 
@@ -317,11 +321,14 @@ int APS5_VABI sceUserServiceGetAccessibilityChatTranscription(int user_id, int32
 }
 
 int APS5_VABI sceUserServiceGetAccessibilityKeyremapEnable(std::int32_t userId, std::int32_t* enabled) {
- if (!IsUserLoggedIn(userId)) {
-  return USER_SERVICE_ERROR_NOT_LOGGED_IN;
+ if (!initialized.load()) {
+  return USER_SERVICE_ERROR_NOT_INITIALIZED;
  }
  if (enabled == nullptr) {
   return USER_SERVICE_ERROR_INVALID_ARGUMENT;
+ }
+ if (!IsUserLoggedIn(userId)) {
+  return USER_SERVICE_ERROR_NOT_LOGGED_IN;
  }
  NotImplemented_nid_no_patch(__func__);
  return 0;
@@ -340,11 +347,14 @@ int APS5_VABI sceUserServiceGetAccessibilityVibration(int user_id, int32_t* vibr
 }
 
 int APS5_VABI sceUserServiceGetAccessibilityZoom(std::int32_t userId, std::int32_t* zoom) {
- if (!IsUserLoggedIn(userId)) {
-  return USER_SERVICE_ERROR_NOT_LOGGED_IN;
+ if (!initialized.load()) {
+  return USER_SERVICE_ERROR_NOT_INITIALIZED;
  }
  if (zoom == nullptr) {
   return USER_SERVICE_ERROR_INVALID_ARGUMENT;
+ }
+ if (!IsUserLoggedIn(userId)) {
+  return USER_SERVICE_ERROR_NOT_LOGGED_IN;
  }
  NotImplemented_nid_no_patch(__func__);
  return 0;
@@ -380,13 +390,13 @@ int APS5_VABI sceUserServiceGetAgeLevel(int user_id, uint32_t* age_level) {
 
 // The initial user is reported as logging in once per initialization; afterwards there are no user events.
 int APS5_VABI sceUserServiceGetEvent(SceUserServiceEvent* event) {
+ std::lock_guard lock(userMutex);
  if (!initialized.load()) {
   return USER_SERVICE_ERROR_NOT_INITIALIZED;
  }
  if (event == nullptr) {
   return USER_SERVICE_ERROR_INVALID_ARGUMENT;
  }
- std::lock_guard lock(userMutex);
  if (eventQueue.empty()) {
   return USER_SERVICE_ERROR_NO_EVENT;
  }
@@ -462,6 +472,9 @@ int APS5_VABI sceUserServiceGetLoginUserIdList(UserServiceLoginUserIdList* user_
 }
 
 int APS5_VABI sceUserServiceGetUserName(int user_id, char* name, size_t size) {
+ if (!initialized.load()) {
+  return USER_SERVICE_ERROR_NOT_INITIALIZED;
+ }
  if (name == nullptr) {
   return USER_SERVICE_ERROR_INVALID_ARGUMENT;
  }
@@ -527,7 +540,7 @@ static bool ValidThreadPriority(int priority) {
 
 static int MarkInitialized() {
  std::unique_lock lock(eventCallbacksMutex);
- if (terminating || initialized.exchange(true)) {
+ if (terminating || initialized.load()) {
   return USER_SERVICE_ERROR_ALREADY_INITIALIZED;
  }
  PopulateInitialLoginEvents();
@@ -657,10 +670,16 @@ int APS5_VABI sceUserServiceGetKeyboardType(int user_id, int32_t* type) {
 }
 
 int APS5_VABI sceUserServiceGetJapaneseInputType(int user_id, int32_t* type) {
+ if (!initialized.load()) {
+  return USER_SERVICE_ERROR_NOT_INITIALIZED;
+ }
  return ReportKeyboardSetting(user_id, type, NoInputVariant);
 }
 
 int APS5_VABI sceUserServiceGetTraditionalChineseInputType(int user_id, int32_t* type) {
+ if (!initialized.load()) {
+  return USER_SERVICE_ERROR_NOT_INITIALIZED;
+ }
  return ReportKeyboardSetting(user_id, type, NoInputVariant);
 }
 
@@ -2544,8 +2563,20 @@ int APS5_VABI sceUserServiceGetPbtcTuesdayDuration(void) {
 }
 
 int APS5_VABI sceUserServiceGetUserWithHearingAssist(std::int32_t* userId) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+ if (!initialized.load()) {
+  return USER_SERVICE_ERROR_NOT_INITIALIZED;
+ }
+ if (userId == nullptr) {
+  return USER_SERVICE_ERROR_INVALID_ARGUMENT;
+ }
+ const std::int32_t no_user = -1;
+ const int savedErrno = errno;
+ const bool copied = GuestCopyOut_nid_no_patch(userId, &no_user, sizeof(no_user));
+ errno = savedErrno;
+ if (!copied) {
+  return USER_SERVICE_ERROR_INVALID_ARGUMENT;
+ }
+ return USER_SERVICE_OK;
 }
 
 int APS5_VABI sceUserServiceGetNpOnlineId(void) {

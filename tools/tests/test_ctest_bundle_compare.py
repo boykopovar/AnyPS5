@@ -351,6 +351,14 @@ class OutcomeTests(BundleFixture, unittest.TestCase):
                           "ordinary": "failed", "mixed": "unknown", "unrecognized": "unknown",
                           "partial exception": "unknown", "extra text": "unknown"})
 
+    def test_ctest_posix_signal_terminations_are_errors(self):
+        emitted = ("Bus error", "Subprocess killed", "Subprocess terminated", "SIGHUP", "SIGPIPE", "Signal 34")
+        unknown = ("SIGUNKNOWN", "Signal 0", "Signal 34 extra")
+        cases = [failure(message, message=message) for message in (*emitted, *unknown)]
+        parsed = subject.parse_bundle_junit(junit(cases))
+        self.assertEqual({name: case["state"] for name, case in parsed["cases"].items()},
+                         {**dict.fromkeys(emitted, "error"), **dict.fromkeys(unknown, "unknown")})
+
     def test_duplicate_and_missing_case_names_are_invalid(self):
         for raw in (junit([{"name": "same"}, {"name": "same"}]),
                     b'<testsuite><testcase status="run"/></testsuite>',

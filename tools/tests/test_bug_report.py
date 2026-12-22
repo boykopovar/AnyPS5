@@ -501,6 +501,23 @@ class MainTests(unittest.TestCase):
         self.assertIn("bug_report:", err)
         self.assertFalse((self.root / "b.zip").exists())
 
+    def test_closed_output_pipe_keeps_the_exit_status_without_a_traceback(self):
+        target = self.root / "closed-pipe.zip"
+        command = [sys.executable, bug_report.__file__, "--report", str(self.report), "--log", "",
+                   "--input-config", "", "--out", str(target)]
+        for options in ([], ["--preview"]):
+            with self.subTest(options=options):
+                if target.exists():
+                    target.unlink()
+                read_fd, write_fd = os.pipe()
+                os.close(read_fd)
+                try:
+                    result = subprocess.run([*command, *options], stdout=write_fd, stderr=subprocess.PIPE)
+                finally:
+                    os.close(write_fd)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stderr, b"")
+
     def test_report_errors_name_the_rejected_report(self):
         for document in ("not json", "[]"):
             with self.subTest(document=document):
@@ -581,6 +598,54 @@ class HostTextTests(unittest.TestCase):
                 patch.object(bug_report.os, "cpu_count", return_value=8):
             text = bug_report.host_text()
         self.assertEqual(text.splitlines(), ["os: Linux 6.1.0", "machine: x86_64", "processor: unknown", "logical cpus: 8", f"python: {bug_report.platform.python_version()}"])
+
+
+class WriteStdoutTests(unittest.TestCase):
+    def test_write_stdout_ignores_absent_stdout(self):
+        original = bug_report.sys.stdout
+        try:
+            bug_report.sys.stdout = None
+            bug_report.write_stdout("output")
+        finally:
+            bug_report.sys.stdout = original
+
+    def test_write_stdout_discards_pending_output_when_the_null_device_open_fails(self):
+        class BrokenPipe:
+            def write(self, text):
+                raise BrokenPipeError(32, "broken pipe")
+
+        original = bug_report.sys.stdout
+        try:
+            broken = BrokenPipe()
+            bug_report.sys.stdout = broken
+            with patch.object(bug_report.os, "open", side_effect=OSError(24, "too many open files")):
+                bug_report.write_stdout("output")
+            self.assertIsNot(bug_report.sys.stdout, broken)
+            bug_report.sys.stdout.flush()
+        finally:
+            bug_report.sys.stdout = original
+
+    def test_write_stdout_discards_pending_output_when_the_redirect_fails(self):
+        class BrokenPipe:
+            def write(self, text):
+                raise BrokenPipeError(32, "broken pipe")
+
+            def fileno(self):
+                return 1
+
+        original = bug_report.sys.stdout
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        try:
+            broken = BrokenPipe()
+            bug_report.sys.stdout = broken
+            with patch.object(bug_report.os, "open", return_value=devnull), \
+                    patch.object(bug_report.os, "dup2", side_effect=OSError(22, "invalid argument")) as dup2:
+                bug_report.write_stdout("output")
+            dup2.assert_called_once_with(devnull, 1)
+            self.assertIsNot(bug_report.sys.stdout, broken)
+            bug_report.sys.stdout.flush()
+        finally:
+            bug_report.sys.stdout = original
 
 
 if __name__ == "__main__":

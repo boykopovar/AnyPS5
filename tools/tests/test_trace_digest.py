@@ -73,6 +73,16 @@ class FrameDiagnosticTests(unittest.TestCase):
         self.assertEqual(result["hitches"], [{"first": 5, "last": 6, "at_ms": 0, "frames": 2,
                                              "peak_ms": 14, "excess_ms": 6}])
 
+    def test_fractional_timestamps_at_the_frame_budget(self):
+        trace = trace_digest.Trace([dict(ph="i", name="present", ts=t, args=dict(present=i))
+                                    for i, t in enumerate([16101.014, 32768.014, 49435.015])] +
+                                   [complete(1, "draw", 20000, 500)])
+        result = trace_digest.frame_diagnostics(trace, None, 16.667, 10)
+        self.assertEqual(result["over_budget"], 1)
+        self.assertEqual(result["hitches"][0]["first"], 1)
+        self.assertEqual(result["phases"][0]["within_ms"], 0.5)
+        self.assertEqual(result["phases"][0]["over_ms"], 0)
+
     def test_phase_deltas(self):
         trace = trace_digest.Trace(EVENTS + [complete(3, "outer", -500, 32000), complete(3, "inner", 9000, 3000)])
         result = trace_digest.frame_diagnostics(trace, None, 10, 20)
@@ -1217,6 +1227,15 @@ class TraceDigestTests(unittest.TestCase):
         result = self.result()
         self.assertEqual(result["frames"], 3)
         self.assertAlmostEqual(result["window_ms"], 40.0)
+
+    def test_matching_summary_preserves_the_precise_window_end(self):
+        for marker, summary_ms in [(31667.25, 31.667), (31667.75, 31.668)]:
+            trace = trace_digest.Trace([EVENTS[-3], {"name": "present window end", "ph": "i", "ts": marker}])
+            result = trace_digest.digest(trace, {"window": {"ms": summary_ms}})
+            self.assertEqual(result["window_ms"], marker / 1000)
+            self.assertEqual(trace.frames(summary_ms * 1000)[0][2], summary_ms * 1000)
+            clipped = trace_digest.digest(trace, {"window": {"ms": 30}})
+            self.assertEqual(clipped["window_ms"], 30)
 
     def test_frames_clip_at_a_window_end_before_the_last_present(self):
         trace = trace_digest.Trace([])

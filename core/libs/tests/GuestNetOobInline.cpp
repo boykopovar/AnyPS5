@@ -28,11 +28,12 @@ static int NativeAtMark(std::uintptr_t socket) {
 #ifdef _WIN32
     unsigned long mark = 0;
     Require(::ioctlsocket(static_cast<SOCKET>(socket), SIOCATMARK, &mark) == 0);
+    return mark == 0;
 #else
     int mark = 0;
     Require(::ioctl(static_cast<int>(socket), SIOCATMARK, &mark) == 0);
-#endif
     return mark != 0;
+#endif
 }
 
 static void RequireNativeMark(int descriptor, std::uintptr_t native, std::source_location location = std::source_location::current()) {

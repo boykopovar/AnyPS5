@@ -195,7 +195,7 @@ void CheckEventQueue(GuardedPage& guard) {
 
 void CheckAccessibilityAndPresets(GuardedPage& guard) {
     std::int32_t value = -1;
-    Require(sceUserServiceGetAccessibilityKeyremapEnable(USER_SERVICE_USER_ID_INVALID, nullptr) == USER_SERVICE_ERROR_NOT_LOGGED_IN, "Keyremap invalid user");
+    Require(sceUserServiceGetAccessibilityKeyremapEnable(USER_SERVICE_USER_ID_INVALID, nullptr) == USER_SERVICE_ERROR_INVALID_ARGUMENT, "Keyremap null before user");
     Require(sceUserServiceGetAccessibilityKeyremapEnable(USER_SERVICE_INITIAL_USER_ID, nullptr) == USER_SERVICE_ERROR_INVALID_ARGUMENT, "Keyremap null");
     RequireThrows([&] {
         sceUserServiceGetAccessibilityKeyremapEnable(USER_SERVICE_INITIAL_USER_ID, &value);

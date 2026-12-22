@@ -67,6 +67,29 @@ class DiagnosticsTests(unittest.TestCase):
         self.assertNotIn("cpu", self.cli("summary", self.trace)["artifacts"][0])
         self.cli("analyze", self.trace, "--thread", "absent", code=3)
 
+    def test_trace_summary_compression_alias(self):
+        path = self.folder / "aps5-summary.jsonl"
+        plain = self.trace.with_suffix("")
+        plain.write_bytes(gzip.decompress(self.trace.read_bytes()))
+        self.trace.unlink()
+
+        def trace_item(*rows):
+            path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf8")
+            return next(item for item in self.cli("analyze", self.folder)["artifacts"] if item["kind"] == "trace")
+
+        self.assertEqual(trace_item(SUMMARY)["performance"]["frames"], 3)
+        exact = dict(SUMMARY, trace=plain.name, commit="exact")
+        self.assertEqual(trace_item(exact, SUMMARY)["metadata"]["summary"], exact)
+        self.assertIsNone(trace_item(exact, exact, SUMMARY)["metadata"]["summary"])
+        self.assertIsNone(trace_item(SUMMARY, SUMMARY)["metadata"]["summary"])
+        self.trace.write_bytes(gzip.compress(plain.read_bytes()))
+        path.write_text(json.dumps(SUMMARY), encoding="utf8")
+        traces = {item["artifact"]: item for item in self.cli("analyze", self.folder)["artifacts"] if item["kind"] == "trace"}
+        self.assertIsNone(traces[plain.name]["metadata"]["summary"])
+        self.assertEqual(traces[self.trace.name]["metadata"]["summary"], SUMMARY)
+        plain.unlink()
+        self.assertEqual(trace_item(exact)["performance"]["frames"], 3)
+
     def test_read_limit(self):
         import tracemalloc
         tracemalloc.start()
@@ -124,6 +147,30 @@ class DiagnosticsTests(unittest.TestCase):
         self.assertEqual(row["configuration_differences"], {"resolution": [SUMMARY["resolution"]], "scene": ["intro"]})
         self.assertEqual(report["omitted"]["/comparisons/0/configuration_differences/resolution"], 1)
 
+    def test_report_gpu_sections_follow_independent_coverage(self):
+        data = json.loads((FIXTURES / "stop-unsupported-shader.json").read_text(encoding="utf8"))
+        path = self.folder / "report.json"
+        shaders = {"unsupported": data["shaders"]["unsupported"], "imageFormats": [], "descriptors": [],
+                   "compiled": 0, "failed": 0}
+        data["shaders"] = shaders
+        data["coverage"].update(shaders=False, descriptors=False)
+        path.write_text(json.dumps(data), encoding="utf8")
+        item = self.cli("analyze", path, "--section", "gpu")["artifacts"][0]
+        self.assertEqual(item["gpu"], {key: shaders[key] for key in ("unsupported", "imageFormats")})
+
+        data["coverage"].update(shaders=True, unsupported=False, imageFormats=False)
+        shaders.update(compiled=2, unsupported=[])
+        path.write_text(json.dumps(data), encoding="utf8")
+        item = self.cli("analyze", path)["artifacts"][0]
+        self.assertEqual(item["gpu"], {"compiled": 2, "failed": 0})
+        self.assertEqual(item["additional"]["shaders"], shaders)
+
+        data["coverage"].update(shaders=False, descriptors=True)
+        shaders["compiled"] = 0
+        path.write_text(json.dumps(data), encoding="utf8")
+        item = self.cli("analyze", path, "--section", "gpu")["artifacts"][0]
+        self.assertEqual(item["gpu"], {"descriptors": []})
+
     def test_reports(self):
         path = FIXTURES / "stop-missing-function.json"
         data = json.loads(path.read_text(encoding="utf8"))
@@ -141,6 +188,19 @@ class DiagnosticsTests(unittest.TestCase):
         self.assertEqual(result["findings"][1]["evidence"]["calls"], 2)
         self.assertEqual(len(self.cli("findings", path, "--severity", "high")["findings"]), 1)
         self.assertTrue(self.cli("compare", FIXTURES / "stop-none.json", path)["comparisons"][0]["new"])
+
+    def test_timeline_thread_filter_preserves_capture_window(self):
+        events = [
+            {"ph": "M", "tid": 1, "name": "thread_name", "args": {"name": "worker"}},
+            {"ph": "M", "tid": 3, "name": "thread_name", "args": {"name": "idle"}},
+            {"ph": "X", "tid": 1, "name": "work", "ts": 0, "dur": 2000},
+            {"ph": "X", "tid": 2, "name": "later", "ts": 8000, "dur": 2000},
+        ]
+        self.trace.write_bytes(gzip.compress(json.dumps(events).encode()))
+        output = self.folder / "worker.html"
+        self.assertEqual(self.cli("timeline", self.trace, "--thread", "worker", "--output", output)["bars"], 1)
+        self.assertIn('width="200.00"', output.read_text(encoding="utf8"))
+        self.assertEqual(self.cli("timeline", self.trace, "--thread", "idle", "--output", self.folder / "idle.html")["bars"], 0)
 
     def test_timeline(self):
         output = self.folder / "page.html"

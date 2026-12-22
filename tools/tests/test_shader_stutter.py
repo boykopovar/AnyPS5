@@ -60,6 +60,14 @@ class StutterTests(unittest.TestCase):
         self.assertEqual(subject.category("Vulkan.ComputePipeline.pipeline_create"), "create")
         self.assertIsNone(subject.category("unrelated.create"))
 
+    def test_exact_budget_excludes_shader_work_at_fractional_timestamps(self):
+        trace = Trace([dict(ph="i", name="present", ts=t, args=dict(present=i))
+                       for i, t in enumerate([16101.014, 32768.014, 49435.015])] + [
+                           dict(ph="X", tid=1, ts=20000, dur=500, name="Shader.PrepareArtifact")])
+        result = subject.analyze_stutter(trace, 16.667)
+        self.assertEqual([row["present"] for row in result["slow"]], [1])
+        self.assertEqual(result["slow_overlap_ms"], 0)
+
     def test_clipping(self):
         result = subject.analyze_stutter(self.trace(), 16)
         self.assertEqual(result["slow_overlap_ms"], 10)
