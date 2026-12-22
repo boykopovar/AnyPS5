@@ -151,9 +151,7 @@ inline ProfileOutput& ProfileOutput_nid_no_patch() {
     return output;
 }
 
-inline void StopProfileOutput_nid_no_patch() {
-    if (auto* output = createdProfileOutput.load(std::memory_order_acquire)) output->Stop();
-}
+void StopProfileOutput_nid_no_patch();
 
 template<typename... TArgs>
 void ProfilePrint_nid_no_patch(const char* format, TArgs... args) {
