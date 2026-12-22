@@ -169,6 +169,62 @@ class FetchTests(unittest.TestCase):
             library_oracle.FAMILIES.update(original)
 
 
+    def store(self, stored, rename):
+        data = b"# console-oracle golden v1\n"
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(library_oracle.time, "sleep"), \
+                mock.patch.dict(library_oracle.FAMILIES, rtc=hashlib.sha256(data).hexdigest()):
+            target = Path(directory) / "rtc.golden.tsv"
+            if stored is not None:
+                target.write_bytes(stored)
+            with mock.patch.object(Path, "rename", lambda partial, path: rename(partial, path, data)):
+                library_oracle.store("rtc", target, data)
+            self.assertEqual([path.name for path in Path(directory).iterdir()], ["rtc.golden.tsv"])
+            self.assertEqual(target.read_bytes(), data)
+
+    def test_the_cache_only_ever_holds_a_complete_file(self):
+        rename = Path.rename
+
+        def publish(partial, path, data):
+            self.assertEqual(partial.read_bytes(), data)
+            rename(partial, path)
+
+        for stored in (None, b"", b"older measurements"):
+            with self.subTest(stored=stored):
+                self.store(stored, publish)
+
+    def test_a_file_from_another_run_is_kept_only_when_complete(self):
+        def lose(partial, path, data):
+            path.write_bytes(self.other)
+            raise FileExistsError(str(path))
+
+        for other, replaced in ((b"# console-oracle golden v1\n", 0), (b"older measurements", 1)):
+            self.other = other
+            with self.subTest(other=other), mock.patch.object(Path, "replace", autospec=True, side_effect=Path.replace) as replace:
+                self.store(None, lose)
+                self.assertEqual(replace.call_count, replaced)
+
+    def test_a_refused_rename_without_a_complete_file_fails(self):
+        def refuse(partial, path, data):
+            raise PermissionError("denied")
+
+        with self.assertRaises(PermissionError):
+            self.store(None, refuse)
+
+    def test_a_new_pin_leaves_the_file_of_the_old_one_in_place(self):
+        with tempfile.TemporaryDirectory() as directory:
+            paths = []
+            for data in (b"older measurements", b"newer measurements"):
+                with mock.patch.dict(library_oracle.FAMILIES, rtc=hashlib.sha256(data).hexdigest()):
+                    paths.append(library_oracle.fetch("rtc", Path(directory), lambda url, timeout: io.BytesIO(data)))
+            self.assertEqual([path.read_bytes() for path in paths], [b"older measurements", b"newer measurements"])
+
+    def test_a_busy_cache_file_is_read_again(self):
+        data = b"# console-oracle golden v1\n"
+        with mock.patch.dict(library_oracle.FAMILIES, rtc=hashlib.sha256(data).hexdigest()), mock.patch.object(library_oracle.time, "sleep"), \
+                mock.patch.object(Path, "read_bytes", side_effect=[PermissionError("in use"), data]):
+            self.assertTrue(library_oracle.cached("rtc", Path("rtc.golden.tsv")))
+
+
 class ModuleTests(unittest.TestCase):
     def test_required_modules_asks_the_replay_for_the_chain_it_resolves_through(self):
         run = Script(Done(0, "MODULE\tlibc.prx\nMODULE\tlibkernel.prx\nUNLOADABLE\tlibkernel.prx\tlibstdc++-6.dll not found\n", ""))
@@ -256,14 +312,32 @@ class OutputTests(unittest.TestCase):
             self.assertEqual(known.read_text(encoding="utf-8"), "rtc_case\tdiff\n")
             self.assertIn(f"wrote 1 findings to {known}", stdout.buffer.getvalue().decode("utf-8"))
 
-    def test_fetch_only_replays_nothing(self):
-        with mock.patch.object(library_oracle, "fetch", side_effect=lambda family, cache: Path(family)) as fetch, \
-                mock.patch.object(library_oracle, "replay") as replay, \
+    def test_an_unavailable_download_skips_only_when_asked(self):
+        error = library_oracle.urllib.error.URLError("timed out")
+        with mock.patch.object(library_oracle, "fetch", side_effect=error), mock.patch.object(library_oracle, "replay") as replay, \
                 mock.patch("sys.stdout", new_callable=io.StringIO) as stdout:
-            self.assertEqual(library_oracle.main(["rtc", "libc", "--fetch-only"]), 0)
-        self.assertEqual([call.args[0] for call in fetch.call_args_list], ["rtc", "libc"])
-        self.assertEqual(stdout.getvalue().split(), ["rtc", "libc"])
-        replay.assert_not_called()
+            self.assertEqual(library_oracle.main(["libc", "--replay", "replay", "--skip-offline"]), 77)
+            self.assertEqual(stdout.getvalue(), "skipped, the libc measurements are not cached and could not be downloaded: <urlopen error timed out>\n")
+            with self.assertRaises(library_oracle.urllib.error.URLError):
+                library_oracle.main(["libc", "--replay", "replay"])
+            replay.assert_not_called()
+
+    def test_a_wrong_digest_fails_even_when_offline_skips(self):
+        with tempfile.TemporaryDirectory() as directory, mock.patch.dict(library_oracle.os.environ, LIBRARY_ORACLE_CACHE=directory), \
+                mock.patch.object(library_oracle.fetch, "__defaults__", (lambda url, timeout: io.BytesIO(b"changed"),)), \
+                self.assertRaises(SystemExit) as raised:
+            library_oracle.main(["libc", "--replay", "replay", "--skip-offline"])
+        self.assertIn("do not match the pinned digest", str(raised.exception))
+
+    def test_comparing_no_case_fails(self):
+        with tempfile.TemporaryDirectory() as directory:
+            golden = Path(directory) / "libc.golden.tsv"
+            golden.write_text("", encoding="utf-8")
+            with mock.patch.object(library_oracle, "fetch", return_value=golden), \
+                    mock.patch.object(library_oracle, "replay", return_value=({}, "compared 0 mismatched 0 skipped 0")), \
+                    self.assertRaises(SystemExit) as raised:
+                library_oracle.main(["libc", "--replay", "replay"])
+        self.assertEqual(str(raised.exception), "libc: no case was compared")
 
 
 if __name__ == "__main__":
