@@ -133,10 +133,24 @@ struct SpirvOutlinedRegion {
     std::vector<SpirvInlineSite> sites;
 };
 
+struct SpirvOutlineScratch {
+    std::vector<std::uint32_t> words;
+    std::vector<std::size_t> instructions;
+    std::vector<std::size_t> idWords;
+    std::vector<std::uint32_t> results;
+    std::vector<std::uint32_t> arguments;
+    std::vector<std::uint32_t> parameterTypes;
+    std::vector<std::uint32_t> key;
+    SpirvIdTable<bool> defined;
+    SpirvIdTable<std::uint32_t> numbers;
+    SpirvIdTable<std::uint32_t> renames;
+};
+
 struct SpirvEmitterState {
     const ImageResource* runtimeImage = nullptr;
     SpirvTableAccess tableAccess;
     std::map<std::vector<std::uint32_t>, SpirvOutlinedRegion> outlinedRegions;
+    SpirvOutlineScratch outlineScratch;
     SpirvEmitterState(const IrProgram& program, const ShaderStageInputInfo& inputInfo);
 
     SpirvModule module;
@@ -152,6 +166,8 @@ struct SpirvEmitterState {
     bool splitSubgroup = false;
     bool spannedWave = false;
     bool narrowWave = false;
+    bool narrowWaveExchange = false;
+    bool usedNarrowWaveExchange = false;
     bool spannedAnySubgroup = false;
     bool spannedShuffleThroughMemory = false;
     bool narrowReadFirstLaneExchange = false;
@@ -240,7 +256,6 @@ struct SpirvEmitterState {
     std::uint32_t bdaWritePointerFunction = 0;
     std::uint32_t bdaWriteProbeFunction = 0;
     std::uint32_t bdaAtomicPointerFunction = 0;
-    std::uint32_t bdaNoteWriteFunction = 0;
     std::uint32_t bdaStorePageFunction = 0;
     std::uint32_t bdaStorePageSpecialization = 0;
     std::array<std::uint32_t, 2> bdaByteWriteFunctions {};
@@ -248,7 +263,7 @@ struct SpirvEmitterState {
     bool nativeF16ModesEmitted = false;
     bool f16DenormPreserveEmitted = false;
     std::uint32_t dot2F32F16Function = 0;
-    std::uint32_t fmaScaleF32Function = 0;
+    std::array<std::uint32_t, 8> fmaScaleF32Functions{};
     std::array<std::uint32_t, 3> datapathTables {};
     std::array<std::uint32_t, 3> transcendentalTables {};
     std::array<std::uint32_t, 4> transcendentalFunctions {};

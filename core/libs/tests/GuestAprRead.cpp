@@ -208,6 +208,24 @@ void TestResolve() {
         CheckResolved(casedIds[0], 13);
         CheckResolved(casedIds[1], 17);
     }
+    const auto upperDirectory = directory / "Assets";
+    const auto lowerDirectory = directory / "assets";
+    std::filesystem::create_directories(upperDirectory);
+    std::filesystem::create_directories(lowerDirectory);
+    if (!std::filesystem::equivalent(upperDirectory, lowerDirectory)) {
+        WriteBytes(upperDirectory / "data.bin", 19);
+        WriteBytes(lowerDirectory / "data.bin", 23);
+        std::array<const char*, 2> cased{"/apr_resolve/Assets/data.bin", "/apr_resolve/assets/data.bin"};
+        std::array<std::uint32_t, 2> casedIds{};
+        std::array<std::uint64_t, 2> casedSizes{};
+        Require(sceKernelAprResolveFilepathsToIdsAndFileSizes(cased.data(), 2, casedIds.data(), casedSizes.data(), &failed) == 0,
+            "APR did not resolve files in case-distinct directories");
+        Require(casedIds[0] != casedIds[1] && casedSizes == std::array<std::uint64_t, 2>{19, 23},
+            "APR mixed up file sizes from case-distinct directories");
+        Require(sceKernelAprGetFileSize(casedIds[1], &size) == 0 && size == 23, "APR stored the other directory's file size");
+        CheckResolved(casedIds[0], 19);
+        CheckResolved(casedIds[1], 23);
+    }
     std::filesystem::create_directories(directory / "first");
     std::filesystem::create_directories(directory / "second");
     WriteBytes(directory / "first" / "x.bin", 3);
