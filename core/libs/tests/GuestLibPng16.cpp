@@ -183,9 +183,14 @@ Stream Encode() {
     return stream;
 }
 
-void Decode(Stream stream) {
+void Decode(Stream stream, bool setLimits = false) {
     png_structp png = png_create_read_struct_nid_postfix(PNG_LIBPNG_VER_STRING, nullptr, OnError, OnWarning);
     png_infop info = png_create_info_struct_nid_postfix(png);
+    if (setLimits) {
+        png_set_user_limits_nid_postfix(png, Width, Height);
+        Require(png_get_user_width_max_nid_postfix(png) == Width, "user width limit");
+        Require(png_get_user_height_max_nid_postfix(png) == Height, "user height limit");
+    }
     png_set_read_fn_nid_postfix(png, &stream, ReadBytes);
     png_read_info_nid_postfix(png, info);
     CheckHeader(png, info);
@@ -526,6 +531,7 @@ int main() {
     const Stream stream = Encode();
     Require(stream.flushes > 0, "guest flush");
     Decode(stream);
+    Decode(stream, true);
     DecodeTruncated(stream);
     JumpRecordsAreReleased();
     TeardownError();
