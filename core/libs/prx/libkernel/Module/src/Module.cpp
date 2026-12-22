@@ -133,6 +133,7 @@ extern "C" void ForgetUnloadedUnwindImages_nid_no_patch() {
 namespace {
 struct ImageSearch {
   std::uint64_t address;
+  bool found;
   bool relinked;
 };
 
@@ -146,14 +147,15 @@ int FindRelinkedImage(dl_phdr_info* image, std::size_t, void* data) {
   }
   if (!contains) return 0;
   const std::string_view name = image->dlpi_name != nullptr ? image->dlpi_name : "";
+  search.found = true;
   search.relinked = name.empty() || name.ends_with(".guest.prx");
   return 1;
 }
 
-bool IsRelinkedImage(std::uint64_t address) {
-  ImageSearch search{address, false};
+ImageSearch FindLoadedImage(std::uint64_t address) {
+  ImageSearch search{address, false, false};
   dl_iterate_phdr(FindRelinkedImage, &search);
-  return search.relinked;
+  return search;
 }
 
 void FillGuestUnwindInfo(std::uint64_t address, ModuleInfoForUnwind* info) {
@@ -190,19 +192,17 @@ int FindModuleInfoForUnwind(uint64_t addr, ModuleInfoForUnwind* info) {
 #if defined(_WIN32)
   if (FillKnownUnwindImage(addr, info)) return 0;
   MEMORY_BASIC_INFORMATION mbi{};
-  if (!VirtualQuery(reinterpret_cast<LPCVOID>(addr), &mbi, sizeof(mbi))) return SCE_KERNEL_ERROR_ESRCH;
+  if (!VirtualQuery(reinterpret_cast<LPCVOID>(addr), &mbi, sizeof(mbi)) || mbi.Type != MEM_IMAGE) return SCE_KERNEL_ERROR_ESRCH;
+  HMODULE module = nullptr;
+  if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+      reinterpret_cast<LPCWSTR>(addr), &module) || module != mbi.AllocationBase) return SCE_KERNEL_ERROR_ESRCH;
   info->st_size = sizeof(ModuleInfoForUnwind);
   info->eh_frame_hdr_addr = 0;
   info->eh_frame_addr = 0;
   info->eh_frame_size = 0;
   info->seg0_addr = reinterpret_cast<std::uint64_t>(mbi.BaseAddress);
   info->seg0_size = mbi.RegionSize;
-  if (mbi.Type == MEM_IMAGE) {
-    FillUnwindImage(mbi.AllocationBase, info);
-    return 0;
-  }
-  std::strncpy(info->name, MappedFileName(mbi.BaseAddress).c_str(), sizeof(info->name) - 1);
-  info->name[sizeof(info->name) - 1] = '\0';
+  FillUnwindImage(mbi.AllocationBase, info);
   return 0;
 #elif defined(__APPLE__)
   struct Search {
@@ -263,6 +263,8 @@ int FindModuleInfoForUnwind(uint64_t addr, ModuleInfoForUnwind* info) {
   info->seg0_size = textSize;
   return 0;
 #else
+  const auto image = FindLoadedImage(addr);
+  if (!image.found) return SCE_KERNEL_ERROR_ESRCH;
   const auto mapping = HostMapping::Find(addr, "sceKernelGetModuleInfoForUnwind");
   if (!mapping) return SCE_KERNEL_ERROR_ESRCH;
   info->st_size = sizeof(ModuleInfoForUnwind);
@@ -273,7 +275,7 @@ int FindModuleInfoForUnwind(uint64_t addr, ModuleInfoForUnwind* info) {
   info->eh_frame_size = 0;
   info->seg0_addr = mapping->start;
   info->seg0_size = mapping->end - mapping->start;
-  if (IsRelinkedImage(addr)) FillGuestUnwindInfo(addr, info);
+  if (image.relinked) FillGuestUnwindInfo(addr, info);
   return 0;
 #endif
 }
