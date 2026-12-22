@@ -685,6 +685,9 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
     }
 
     key = mixDispatchKey(key, reinterpret_cast<std::uintptr_t>(registeredShader.get()));
+    const bool relocating = !noDispatchCache && !stampValidate() && dispatchRelocationEnabled();
+    const std::uint64_t identity = relocating ? mixDispatchKey(dispatchKey(address, packet[4], compute.partialThreads, {}, queue.shader, request.target.windowSelects, request.target.splitWaveGroups), reinterpret_cast<std::uintptr_t>(registeredShader.get())) : 0;
+    if (relocating && !fromAhead) relocateDispatchEntry(identity, key, userData);
     if (fromAhead && key != ahead.key) {
         fromAhead = false;
         ++groupStats.keyMismatches;
@@ -869,7 +872,7 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
         }
         if (profile) recompileMs.fetch_add(phaseTiming.Elapsed(), std::memory_order_relaxed);
         phaseTiming.Phase(PhaseRecompile);
-        if (!resolving) insertDispatch(address, key, noDispatchCache || stagedPlain || !CacheableResult(*compiledResult), profile, registeredShader, forgetAtCapture, memory, shaderMemory, captured, capture, compiledResult, missedEntry, missedDiffering, attachVariant, phaseTiming, linking);
+        if (!resolving) insertDispatch(address, key, noDispatchCache || stagedPlain || !CacheableResult(*compiledResult), profile, registeredShader, forgetAtCapture, memory, shaderMemory, captured, capture, compiledResult, missedEntry, missedDiffering, attachVariant, phaseTiming, linking, relocating ? identity : 0, userData);
         if (linking != nullptr) linking->AppendRegions(captured);
     }
     const auto* registeredViews = capture != nullptr ? &capture->snapshot.registeredImages : keepVariant != nullptr && keepVariant->registeredViews != nullptr ? keepVariant->registeredViews.get() : nullptr;
@@ -879,6 +882,8 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
         parked = ResolvedDispatch{};
         parked.address = address;
         parked.key = key;
+        parked.identity = relocating ? identity : 0;
+        parked.userData = userData;
         parked.indirectArguments = indirectArguments;
         parked.forgetAtCapture = forgetAtCapture;
         std::copy_n(packet.begin(), std::min(packet.size(), parked.packet.size()), parked.packet.begin());
@@ -1005,7 +1010,7 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
     phaseTiming.Phase(PhaseSnapshots);
 
     bool plain = false;
-    if ((pipelined && DispatchMissItemsEnabled()) || lateItem || recipeLess) {
+    if (pipelined || lateItem || recipeLess) {
         plain = compiledResult != nullptr && !htileClearCompletion.has_value() && htileMask.bytes == 0u;
         if (plain && !partialLastGroup && MatchSgprPatternFill(packet, std::span(snapshot.code).subspan(codeOffset), userData, compute)) plain = false;
         if (plain && !partialLastGroup) {
@@ -1015,7 +1020,7 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
             }
         }
     }
-    if (pipelined && DispatchMissItemsEnabled() && !plain) {
+    if (pipelined && !plain) {
         pipelined = false;
         itemWrites.clear();
         itemNotPlain.fetch_add(1, std::memory_order_relaxed);
