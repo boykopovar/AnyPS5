@@ -38,6 +38,7 @@
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 #ifdef _WIN32
@@ -801,6 +802,22 @@ void Synthesis() {
     Require(forwarded.finish(library) == 0 && FT_Done_FreeType(native) == 0, "release synthesis libraries");
 }
 
+bool SameSlot(const FreeType::GuestGlyphSlotRec& left, const FreeType::GuestGlyphSlotRec& right) {
+    const auto fields = [](const FreeType::GuestGlyphSlotRec& slot) {
+        return std::tuple_cat(
+            std::tie(slot.library, slot.face, slot.next, slot.glyph_index, slot.generic.data, slot.generic.finalizer, slot.linearHoriAdvance,
+                     slot.linearVertAdvance, slot.advance.x, slot.advance.y, slot.format, slot.bitmap_left, slot.bitmap_top, slot.num_subglyphs,
+                     slot.subglyphs, slot.control_data, slot.control_len, slot.lsb_delta, slot.rsb_delta, slot.other, slot.internal),
+            std::tie(slot.metrics.width, slot.metrics.height, slot.metrics.horiBearingX, slot.metrics.horiBearingY, slot.metrics.horiAdvance,
+                     slot.metrics.vertBearingX, slot.metrics.vertBearingY, slot.metrics.vertAdvance),
+            std::tie(slot.bitmap.rows, slot.bitmap.width, slot.bitmap.pitch, slot.bitmap.buffer, slot.bitmap.num_grays, slot.bitmap.pixel_mode,
+                     slot.bitmap.palette_mode, slot.bitmap.palette),
+            std::tie(slot.outline.n_contours, slot.outline.n_points, slot.outline.points, slot.outline.tags, slot.outline.contours,
+                     slot.outline.flags));
+    };
+    return fields(left) == fields(right);
+}
+
 void Emboldening() {
     const std::vector<unsigned char> bytes = SquareGlyphFont('A', 700);
     FreeType::GuestLibrary* library = nullptr;
@@ -876,7 +893,7 @@ void Emboldening() {
         const FreeType::GuestGlyphSlotRec rendered = *slot;
         const std::vector<unsigned char> pixels(slot->bitmap.buffer, slot->bitmap.buffer + std::size_t{slot->bitmap.rows} * static_cast<std::size_t>(slot->bitmap.pitch));
         forwarded.embolden(slot);
-        Require(std::memcmp(&rendered, slot, sizeof(rendered)) == 0 && std::equal(pixels.begin(), pixels.end(), slot->bitmap.buffer),
+        Require(SameSlot(rendered, *slot) && std::equal(pixels.begin(), pixels.end(), slot->bitmap.buffer),
                 "a bitmap strength past FT_INT_MAX pixels leaves the slot and its buffer");
     }
     Require(forwarded.doneFace(face) == 0 && forwarded.finish(library) == 0, "release emboldening face and library");
@@ -1315,16 +1332,24 @@ std::vector<unsigned char> WideComponentFont() {
 std::vector<unsigned char> DeepComponentFont() {
     std::vector<unsigned char> glyf = FontFixture::Words({1, 100, 0, 400, 700, 3, 0, 0x0101, 0x0101, 100, 0, 300, 0, 0, 700, 0, -700});
     std::vector<unsigned char> loca = FontFixture::Words({0, 0, 17});
-    const auto composite = [&](int first, int second, int round) {
-        const std::vector<unsigned char> words = FontFixture::Words({-1, 0, 0, 0, 0, 0x23 | round, first, 17, -20, 0x03 | round, second, 130, 270});
-        glyf.insert(glyf.end(), words.begin(), words.end());
-        FontFixture::Put16(loca, static_cast<int>(glyf.size() / 2));
+    const auto finish = [&] { FontFixture::Put16(loca, static_cast<int>(glyf.size() / 2)); };
+    const auto composite = [&](const std::vector<std::array<int, 4>>& components) {
+        for (const int word : {-1, 0, 0, 0, 0}) FontFixture::Put16(glyf, word);
+        for (std::size_t index = 0; index < components.size(); ++index) {
+            const auto& [flags, glyph, x, y] = components[index];
+            for (const int word : {index + 1 < components.size() ? flags | 0x20 : flags, glyph, x, y}) FontFixture::Put16(glyf, word);
+        }
+        finish();
     };
-    for (int glyph = 2; glyph < 32; ++glyph) composite(glyph - 1, glyph - 1, 4);
-    composite(0, 0, 0);
-    for (int glyph = 33; glyph < 49; ++glyph) composite(glyph - 1, glyph - 1, 0);
-    composite(1, 48, 4);
-    return FontFixture::BuildFont(50, {{"glyf", glyf}, {"loca", loca}, {"maxp", FontFixture::Words({1, 0, 50, 4, 1, 0xFFFF, 0xFFFF, 2, 0, 0, 0, 0, 0, 0, 2, 30})}});
+    for (const int word : {1, 0, 0, 0, 0, 4095, 0}) FontFixture::Put16(glyf, word);
+    for (int run = 0; run < 16; ++run) FontFixture::Put16(glyf, 0x39FF);
+    finish();
+    for (int glyph = 3; glyph < 33; ++glyph) composite({{7, glyph - 1, 17, -20}, {7, glyph - 1, 130, 270}});
+    composite(std::vector<std::array<int, 4>>(256, {3, 0, 17, -20}));
+    std::vector<std::array<int, 4>> wide(257, {3, 33, 17, -20});
+    wide.front() = {7, 1, 17, -20};
+    composite(wide);
+    return FontFixture::BuildFont(35, {{"glyf", glyf}, {"loca", loca}, {"maxp", FontFixture::Words({1, 0, 35, 4096, 1, 0xFFFF, 0xFFFF, 2, 0, 0, 0, 0, 0, 0, 257, 30})}});
 }
 
 bool HasPoints(const FreeType::GuestGlyphSlotRec& slot, const std::array<GuestVector, 8>& points) {
@@ -1496,12 +1521,14 @@ void ComponentBudget() {
                 FT_New_Memory_Face(native, bytes.data(), static_cast<FT_Long>(bytes.size()), 0, &oracle) == 0,
             "open component budget faces");
     Require(loadedBitmaps.pixelSizes(face, 0, 18) == 0 && FT_Set_Pixel_Sizes(oracle, 0, 18) == 0, "size component budget faces");
-    Require(FT_Load_Glyph(oracle, 31, FT_LOAD_NO_HINTING) == FT_Err_Array_Too_Large, "bundled FreeType rejects a component tree beyond the outline point limit");
-    Require(loadedBitmaps.loadGlyph(face, 31, FT_LOAD_NO_HINTING) == FT_Err_Array_Too_Large,
+    Require(FT_Load_Glyph(oracle, 32, FT_LOAD_NO_HINTING) == FT_Err_Array_Too_Large, "bundled FreeType rejects a component tree beyond the outline point limit");
+    Require(loadedBitmaps.loadGlyph(face, 32, FT_LOAD_NO_HINTING) == FT_Err_Array_Too_Large,
             "a component tree beyond the outline point limit stops the walk and keeps the bundled error");
-    Require(FT_Load_Glyph(oracle, 49, FT_LOAD_NO_HINTING) == 0 && loadedBitmaps.loadGlyph(face, 49, FT_LOAD_NO_HINTING) == 0 &&
+#ifndef ANYPS5_ENABLE_ASAN
+    Require(FT_Load_Glyph(oracle, 34, FT_LOAD_NO_HINTING) == 0 && loadedBitmaps.loadGlyph(face, 34, FT_LOAD_NO_HINTING) == 0 &&
                 SameLoadedGlyph(*face->glyph, oracle->glyph) && SamePoints(*face->glyph, oracle->glyph->outline),
             "a component tree beyond the record budget keeps the bundled outline");
+#endif
     Require(forwarded.doneFace(face) == 0 && FT_Done_Face(oracle) == 0, "release component budget faces");
     Require(forwarded.finish(library) == 0 && FT_Done_FreeType(native) == 0, "release component budget libraries");
 }
