@@ -309,6 +309,7 @@ void Draw(AgcDriver::VulkanDevice& device, const AgcDriver::Graphics::ColorTarge
         device.Draw(state, draw, shaders);
         const bool kept = RunOnPipelineJournalWriter([] {}, reserve);
         release.set_value();
+        FlushPipelineInputs();
         Require(kept, "a repeated draw queued a duplicate graphics recipe");
     }
     if (probeChangedOutput) {
