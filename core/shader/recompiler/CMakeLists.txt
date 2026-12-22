@@ -365,6 +365,8 @@ function(add_shader_recompiler target runtimeTarget)
             ShaderDiskCache::EncodeResult
             ShaderDiskCache::EntryDirectory
             ShaderDiskCache::MappedBytes
+            ShaderDiskCache::PipelineCacheFileName
+            ShaderDiskCache::SeedMarker
             ShaderDiskCache::SourceVersion
             ShaderDiskCache::ValidateCachedSpirv
             SrgbDecodeBit
