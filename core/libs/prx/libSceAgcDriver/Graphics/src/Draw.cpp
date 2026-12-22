@@ -470,6 +470,10 @@ bool writesDepthTarget(const State& state) {
     return state.depthWrite || writesStencilTarget(state);
 }
 
+bool rendersDepthTarget(const State& state) {
+    return !state.rasterizerDiscard && writesDepthTarget(state);
+}
+
 std::optional<std::uint8_t> overwrittenStencil(const State& state) {
     const auto replaces = [](const VkStencilOpState& face) { return face.compareOp == VK_COMPARE_OP_ALWAYS && face.passOp == VK_STENCIL_OP_REPLACE && face.writeMask == 0xffu; };
     if (!state.depthTest || !state.depthWrite || state.depthCompare != VK_COMPARE_OP_ALWAYS || state.depthBoundsTest || !state.stencilTest) return std::nullopt;
@@ -4109,9 +4113,15 @@ void recordDraw(const Context& context, const State& state, const Pm4::DrawParam
     auto checkRecords = indirectRecordCheck(record.indirect);
     APS5_LOG_CHARS_OUT_DEBUG("Draw recorded");
     std::function<void(CommandState&)> storeProxies;
-    if (!continued && (!record.proxies.empty() || !record.reordered.empty() || record.depthLocations || record.maskedDepth)) {
-        storeProxies = [proxies = record.proxies, reordered = record.reordered, reorderPass = record.reorderPass, depthLocations = record.depthLocations, maskedDepth = record.maskedDepth, savedDepth, context, recorder](CommandState& passRecording) {
+    const bool collapses = record.anchor != nullptr && record.anchor->collapse;
+    if (!continued && (!record.proxies.empty() || !record.reordered.empty() || record.depthLocations || collapses || record.maskedDepth)) {
+        storeProxies = [proxies = record.proxies, reordered = record.reordered, reorderPass = record.reorderPass, depthLocations = record.depthLocations, collapse = collapses ? std::optional<DepthAnchorExpand>(*record.anchor) : std::nullopt, maskedDepth = record.maskedDepth, savedDepth, context, recorder](CommandState& passRecording) {
             const auto passCommands = passRecording.Commands();
+            if (collapse) {
+                std::vector<std::shared_ptr<void>> kept;
+                RecordDepthAnchorCollapse(context, passRecording, *collapse, kept);
+                for (auto& object : kept) recorder->Keep(std::move(object));
+            }
             if (maskedDepth) {
                 std::vector<std::shared_ptr<void>> kept;
                 RecordMaskedDepthRestore(context, passRecording, maskedDepth->target, maskedDepth->extent, maskedDepth->quadPixelMask, savedDepth, kept);
@@ -4170,7 +4180,7 @@ std::optional<State> maskedState(const State& state, std::uint32_t fragmentOutpu
 }
 
 void noteDepthRendered(const Context& context, const State& state, const Pipeline& pipeline) {
-    if (!state.depth || state.depth->samples <= 1u || state.depthAnchorSamples != 0) return;
+    if (!state.depth || state.depth->samples <= 1u || state.depthAnchorSamples != 0 || !rendersDepthTarget(state)) return;
     NoteDepthSurfaceRendered(context, *state.depth, {state.samples, pipeline.SampleLocationsEnabled(), pipeline.HostSampleLocationGrid(), SampleLocations(state)});
 }
 
@@ -5333,7 +5343,16 @@ bool prepareDraw(const Context& context, const State& state, const Pm4::DrawPara
             }
         }
     }
-    if (state.depth && writesDepthTarget(state)) NoteDepthSurfaceWrite(context, *state.depth);
+    std::optional<RenderedSampleLocations> unwrittenRendered;
+    if (state.depth && writesDepthTarget(state)) {
+        unwrittenRendered = NoteDepthSurfaceWrite(context, *state.depth);
+        if (state.rasterizerDiscard && unwrittenRendered) NoteDepthSurfaceRendered(context, *state.depth, *unwrittenRendered);
+        else if (!state.rasterizerDiscard && prepared.anchor && prepared.anchor->sourceRendered) NoteDepthSurfaceRendered(context, *state.depth, *prepared.anchor->sourceRendered);
+    }
+    const auto skipDraw = [&] {
+        if (unwrittenRendered) NoteDepthSurfaceRendered(context, *state.depth, *unwrittenRendered);
+        return false;
+    };
     // A draw whose only completion work is a BDA fault check (the rect-list stages carry a fault
     // buffer, so every rect-list draw needed one) is recorded too, with the check as a completion
     // action like a dispatch's write-back: its own batch would first wait for everything recorded
@@ -5458,7 +5477,7 @@ bool prepareDraw(const Context& context, const State& state, const Pm4::DrawPara
             pipeline = ResidentPipelineOrDeferredBuild(context, pipelineState, inputs.VertexLayout(), layouts, shaders, attachmentLayout, &storeHash);
             if (pipeline == nullptr) {
                 report(" pipeline building in the background");
-                return false;
+                return skipDraw();
             }
         }
         if (!repeated && pipeline == nullptr) pipeline = CachedPipeline(context, pipelineState, inputs.VertexLayout(), layouts, shaders, attachmentLayout, nullptr, &storeHash);
@@ -5494,6 +5513,8 @@ bool prepareDraw(const Context& context, const State& state, const Pm4::DrawPara
         anchor.region = {std::min({pipelineState.renderExtent.width, anchor.source.extent.width, anchor.twin.extent.width}), std::min({pipelineState.renderExtent.height, anchor.source.extent.height, anchor.twin.extent.height})};
         anchor.sourcePass = DepthAnchorSourcePass(anchor.sourceRendered, anchor.source.samples, anchor.region);
         anchor.twinPass = {SampleOrder{}, anchor.region, SampleLocations(pipelineState), pipeline->SampleLocationsEnabled()};
+        anchor.collapse = rendersDepthTarget(state);
+        if (anchor.collapse) Require(anchor.sourcePass.grid.width == 1u && anchor.sourcePass.grid.height == 1u, "a depth target with fewer samples than the rasterizer is unsupported for color-writing draws that write stencil when its stored samples were rendered at sample locations that vary between pixels: they are written back at one pixel's locations");
     }
     prepared.depthLocations = passDepthLocations(context, pipelineState, *pipeline);
     noteDepthRendered(context, pipelineState, *pipeline);
@@ -5787,6 +5808,7 @@ void recordDrawWork(const Context& context, const State& state, const Pm4::DrawP
     APS5_LOG_CHARS_OUT_DEBUG("Draw recorded");
     if (recorded) recorder->EndPassSamples();
     EndRenderPass(context, commands);
+    if (prepared.anchor && prepared.anchor->collapse) RecordDepthAnchorCollapse(context, recording, *prepared.anchor, reorderKept);
     if (prepared.maskedDepth) RecordMaskedDepthRestore(context, recording, prepared.maskedDepth->target, prepared.maskedDepth->extent, prepared.maskedDepth->quadPixelMask, savedDepth, reorderKept);
     RecordSampleOrder(context, recording, reorderPass, reordered, false, reorderKept);
     if (depthLocations) {
@@ -6282,7 +6304,6 @@ DrawRecipeOutcome DrawWithRecipe(const Context& context, const State& state, con
         if (state.depth) RequireNoNativeDepthFeedback_nid_no_patch(context, *state.depth, resources->SampledTextures());
     }
     CheckBufferAliases(shaders, state.color, draw.indexAddress, inputs.indexBytes);
-    if (recipe.hasDepth && writesDepthTarget(state)) NoteDepthSurfaceWrite(context, *state.depth);
     SharedResourceCache().Touch(recipe.key);
     countCache(&DrawProfile::cacheHits);
     timer.phase(PhaseLookup);
@@ -6294,6 +6315,10 @@ DrawRecipeOutcome DrawWithRecipe(const Context& context, const State& state, con
     // same objects), so AcquireFramebuffer only runs when the list evicted it.
     auto pipeline = recipe.pipeline.lock();
     if (pipeline == nullptr) return miss(DrawRecipeMiss::ObjectsGone);
+    if (recipe.hasDepth && writesDepthTarget(state)) {
+        const auto unwrittenRendered = NoteDepthSurfaceWrite(context, *state.depth);
+        if (state.rasterizerDiscard && unwrittenRendered) NoteDepthSurfaceRendered(context, *state.depth, *unwrittenRendered);
+    }
     auto framebuffer = recipe.framebuffer.lock();
     if (framebuffer == nullptr) {
         const auto stored = targets.Span();
