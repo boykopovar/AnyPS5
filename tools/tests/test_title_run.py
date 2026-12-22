@@ -142,7 +142,7 @@ class TitlesTests(unittest.TestCase):
                 title_run.load_titles(path)
 
     def test_files_refuse_colons_in_every_path_component(self):
-        cases = [{f"{root}/asset.bin:note": {"text": ""}} for root in ("app0", "data", "download0")]
+        cases = [{f"{root}/asset.bin:note": {"text": ""}} for root in ("app0", "data", "download0", "_sd")]
         cases += [
             {"app0/nested/asset.bin:note:$DATA": {"text": ""}},
             {"app0/nested/C:asset.bin": {"text": ""}},
@@ -1626,6 +1626,21 @@ class PreparationTests(unittest.TestCase):
         self.assertEqual((source / "id1/pak0.pak").read_bytes(), b"bundled data")
         self.assertFalse((work / "data/media/clip.mp4").exists())
 
+    def test_save_files_are_staged_beside_the_executable(self):
+        work = self.root / "work"
+        work.mkdir()
+        content = self.root / "content"
+        (content / "save/SaveData1").mkdir(parents=True)
+        (content / "save/SaveData1/slot_0.sav").write_bytes(b"\x00save\xff")
+        (content / "save/SaveData1.param").write_bytes(b"param")
+        files = {"_sd/SaveData1/slot_0.sav": {"content": "save/SaveData1/slot_0.sav"}, "_sd/SaveData1.param": {"content": "save/SaveData1.param"}}
+        title_run.check_files(files)
+
+        self.assertEqual(title_run.stage_files(files, work, content), [])
+
+        self.assertEqual((work / "_sd/SaveData1/slot_0.sav").read_bytes(), b"\x00save\xff")
+        self.assertEqual((work / "_sd/SaveData1.param").read_bytes(), b"param")
+
     def test_files_override_read_only_bundled_assets(self):
         source = package(self.root / "pkg", "PPSA00001")
         content = self.root / "content"
@@ -2839,6 +2854,7 @@ class PadTextTests(unittest.TestCase):
 class CheckFilesTests(unittest.TestCase):
     def test_valid_text_and_content_entries_pass(self):
         title_run.check_files({"app0/a.txt": {"text": "hello"}, "data/b.bin": {"content": "sub/b.bin"}})
+        title_run.check_files({"_sd/SaveData1/slot_0.sav": {"content": "save/SaveData1/slot_0.sav"}, "_sd/SaveData1.param": {"content": "save/SaveData1.param"}})
         title_run.check_files({})
 
     def test_destination_must_be_a_relative_path_under_a_file_root(self):
