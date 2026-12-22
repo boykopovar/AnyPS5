@@ -306,6 +306,9 @@ ImageDecode inspectImageDescriptor(const DescriptorValue& descriptor, const Imag
     if (!validImageDescriptor(descriptor, base.r128)) {
         return rejectImage(invalidImageReason(descriptor), "image descriptor is invalid");
     }
+    if (rawImageType(descriptor) == ImageType::Color2DMsaaArray && (descriptor.dwords[4] & 0x1fffu) < ((descriptor.dwords[4] >> 16u) & 0x1fffu)) {
+        return rejectImage(PoisonReason::Dimension, "multisampled array base slice exceeds its last slice");
+    }
     const bool queryLayers = base.dimension == RdnaImageDimension::Dim1D && base.dimensionQueryOnly && rawImageType(descriptor) == ImageType::Color2DArray;
     decoded.dimension = descriptorDimension(descriptor, queryLayers ? RdnaImageDimension::Dim2DArray : base.dimension);
     if (oneFragmentImage(descriptor) && multisampledDimension(decoded.dimension)) {
@@ -407,7 +410,7 @@ ImageDecode inspectImageDescriptor(const DescriptorValue& descriptor, const Imag
     }
     const bool wideSint = format == IrBufferFormat::Format32SInt || format == IrBufferFormat::Format32_32SInt || format == IrBufferFormat::Format32_32_32_32SInt;
     const bool narrowSint = format == IrBufferFormat::Format8SInt || format == IrBufferFormat::Format16SInt || format == IrBufferFormat::Format8_8SInt || format == IrBufferFormat::Format16_16SInt || format == IrBufferFormat::Format8_8_8_8SInt || format == IrBufferFormat::Format16_16_16_16SInt;
-    const bool packedNarrowSint = format == IrBufferFormat::Format16SInt || format == IrBufferFormat::Format8_8SInt || format == IrBufferFormat::Format16_16SInt;
+    const bool packedNarrowSint = format == IrBufferFormat::Format16SInt || format == IrBufferFormat::Format8_8SInt || format == IrBufferFormat::Format16_16SInt || format == IrBufferFormat::Format8SInt || format == IrBufferFormat::Format8_8_8_8SInt || format == IrBufferFormat::Format16_16_16_16SInt;
     const bool rawSintStorage = storage && (wideSint || (narrowSint && (!base.packed || packedNarrowSint))) && base.written && !base.read && !base.atomic;
     const bool rawPackedStorage = storage && base.packed && base.written && !base.read && !base.atomic && (format == IrBufferFormat::Format8UNorm || format == IrBufferFormat::Format8SNorm || format == IrBufferFormat::Format16UNorm || format == IrBufferFormat::Format16SNorm || format == IrBufferFormat::Format16Float || format == IrBufferFormat::Format8_8UNorm || format == IrBufferFormat::Format8_8SNorm || format == IrBufferFormat::Format16_16UNorm || format == IrBufferFormat::Format16_16SNorm || format == IrBufferFormat::Format16_16Float || format == IrBufferFormat::Format8_8_8_8UNorm || format == IrBufferFormat::Format8_8_8_8SNorm || format == IrBufferFormat::Format16_16_16_16UNorm || format == IrBufferFormat::Format16_16_16_16SNorm || format == IrBufferFormat::Format16_16_16_16Float);
     const bool rawFloat16Storage = storage && base.written && !base.read && !base.atomic &&
@@ -2775,6 +2778,9 @@ ResolvedImageTables resolveImageTables(const ShaderInfo& info, const ResourceSna
                         case IrBufferFormat::Format16SInt: viewFormat = IrBufferFormat::Format16UInt; break;
                         case IrBufferFormat::Format8_8SInt: viewFormat = IrBufferFormat::Format8_8UInt; break;
                         case IrBufferFormat::Format16_16SInt: viewFormat = IrBufferFormat::Format16_16UInt; break;
+                        case IrBufferFormat::Format8SInt: viewFormat = IrBufferFormat::Format8UInt; break;
+                        case IrBufferFormat::Format8_8_8_8SInt: viewFormat = IrBufferFormat::Format8_8_8_8UInt; break;
+                        case IrBufferFormat::Format16_16_16_16SInt: viewFormat = IrBufferFormat::Format16_16_16_16UInt; break;
                         case IrBufferFormat::Format32SInt: viewFormat = IrBufferFormat::Format32UInt; break;
                         case IrBufferFormat::Format32_32SInt: viewFormat = IrBufferFormat::Format32_32UInt; break;
                         case IrBufferFormat::Format32_32_32_32SInt: viewFormat = IrBufferFormat::Format32_32_32_32UInt; break;
@@ -2975,6 +2981,57 @@ ResolvedImageTables resolveImageTables(const ShaderInfo& info, const ResourceSna
 
 ResolvedImageTables ResourceMaterializer::ResolveImageTables(const ShaderInfo& info, const ResourceSnapshot& snapshot, std::uint64_t memoKey) {
     return resolveImageTables(info, snapshot, memoKey, GcnGuestShaders());
+}
+
+std::shared_ptr<const ResolvedImageTables> ResourceMaterializer::UnboundImageTables(const ShaderInfo& info, const ResourceSnapshot& snapshot) {
+    namespace Abi = ImageTableAbi;
+    const auto count = imageTableCount(info);
+    if (count == 0u) return ResolveImageTablesShared(info, snapshot, 0u);
+    checkImageTables(info, snapshot, count);
+    const auto reasonBit = [](std::uint32_t code) {
+        const auto reason = code & ~Abi::PoisonFlag;
+        if (reason >= static_cast<std::uint32_t>(PoisonReason::Count)) throw std::runtime_error("image table snapshot has an unknown poison code");
+        return std::uint64_t{1} << reason;
+    };
+    const auto captured = [&](const ImageTableColumnSnapshot& column) {
+        if (column.codes.size() != column.keys) throw std::runtime_error("image table snapshot has a truncated map");
+        const bool byPointer = column.nested || column.pointerKeyed;
+        if (byPointer && column.pointers.size() != column.keys) throw std::runtime_error("pointer-keyed image table snapshot has no pointer for each record");
+        std::uint64_t reasons = column.fault != 0u ? reasonBit(column.fault) : 0u;
+        if (byPointer) reasons |= std::uint64_t{1} << static_cast<std::uint32_t>(PoisonReason::Unmapped);
+        std::uint32_t flags = 0;
+        for (const auto code : column.codes) flags |= code;
+        if ((flags & Abi::PoisonFlag) == 0u) return reasons;
+        for (std::uint32_t key = 0; key < column.keys; key++) {
+            if ((column.codes[key] & Abi::PoisonFlag) != 0u && !(byPointer && column.pointers[key] == Abi::UncapturedPointer)) reasons |= reasonBit(column.codes[key]);
+        }
+        return reasons;
+    };
+    std::uint64_t nested = 0;
+    for (const auto& column : snapshot.tables.nested) nested |= captured(column);
+    auto out = std::make_shared<ResolvedImageTables>();
+    out->poison.push_back({{}, 0u, NoTable, PoisonReason::OutsideSnapshot});
+    out->poison.push_back({{}, 0u, NoTable, PoisonReason::OutsideDomain});
+    const auto append = [&](std::uint32_t resource, std::uint32_t table) {
+        const auto& column = snapshot.tables.tables.at(table);
+        auto reasons = captured(column) | (column.nested && column.fault == 0u ? nested : 0u);
+        reasons &= ~(std::uint64_t{1} << static_cast<std::uint32_t>(PoisonReason::OutsideDomain));
+        for (; reasons != 0u; reasons &= reasons - 1u) out->poison.push_back({{}, 0u, resource, static_cast<PoisonReason>(std::countr_zero(reasons))});
+    };
+    for (std::uint32_t resource = 0; resource < info.images.size(); resource++) {
+        if (info.images[resource].table != NoTable) append(resource, info.images[resource].table);
+    }
+    for (std::uint32_t resource = 0; resource < info.samplers.size(); resource++) {
+        if (info.samplers[resource].table != NoTable) append(resource, info.samplers[resource].table);
+    }
+    if (VerifyTableResolutionReuse()) {
+        const auto resolved = resolveImageTables(info, snapshot, 0u, GcnGuestShaders());
+        for (const auto reason : {PoisonReason::Unmapped, PoisonReason::Inactive}) {
+            const auto holds = [&](const ResolvedImageTables& tables) { return std::ranges::any_of(tables.poison, [&](const ImageTablePoisonRecord& record) { return record.reason == reason; }); };
+            if (holds(resolved) != holds(*out)) throw std::runtime_error("an unbound image table reports other unmapped or inactive entries than resolving it");
+        }
+    }
+    return out;
 }
 
 std::uint32_t ResourceMaterializer::ImageTableCount(const ShaderInfo& info) {
@@ -3449,7 +3506,7 @@ std::vector<ImageResource> runtimeImageModes(const ImageResource& image, bool gc
             if (info.packedBitfield || info.componentCount == 0u || (storage && info.byteSize == 12u)) continue;
             if (image.byElements != 0u && info.byteSize * 8u * image.byElements > 32u) continue;
             const bool rawPacked = format == IrBufferFormat::Format8UNorm || format == IrBufferFormat::Format8SNorm || format == IrBufferFormat::Format16UNorm || format == IrBufferFormat::Format16SNorm || format == IrBufferFormat::Format16Float || format == IrBufferFormat::Format8_8UNorm || format == IrBufferFormat::Format8_8SNorm || format == IrBufferFormat::Format16_16UNorm || format == IrBufferFormat::Format16_16SNorm || format == IrBufferFormat::Format16_16Float || format == IrBufferFormat::Format8_8_8_8UNorm || format == IrBufferFormat::Format8_8_8_8SNorm || format == IrBufferFormat::Format16_16_16_16UNorm || format == IrBufferFormat::Format16_16_16_16SNorm || format == IrBufferFormat::Format16_16_16_16Float;
-            const bool rawSint = format == IrBufferFormat::Format32SInt || format == IrBufferFormat::Format32_32SInt || format == IrBufferFormat::Format32_32_32_32SInt || format == IrBufferFormat::Format16SInt || format == IrBufferFormat::Format8_8SInt || format == IrBufferFormat::Format16_16SInt;
+            const bool rawSint = format == IrBufferFormat::Format32SInt || format == IrBufferFormat::Format32_32SInt || format == IrBufferFormat::Format32_32_32_32SInt || format == IrBufferFormat::Format16SInt || format == IrBufferFormat::Format8_8SInt || format == IrBufferFormat::Format16_16SInt || format == IrBufferFormat::Format8SInt || format == IrBufferFormat::Format8_8_8_8SInt || format == IrBufferFormat::Format16_16_16_16SInt;
             const auto numeric = storage && (rawSint || rawPacked) ? IrTextureNumericClass::Uint : SampledTextureNumericClass(format);
             bool supported = numeric != IrTextureNumericClass::Unsupported && (!storage || numeric != IrTextureNumericClass::Sint);
             for (std::uint32_t component = 0u; component < info.componentCount; ++component) {
@@ -3734,6 +3791,10 @@ std::uint32_t ResourceMaterializer::VolumeGatherState(const ShaderInfo& info, co
 
 std::uint32_t ResourceMaterializer::EmulatedCompareState(const ShaderInfo& info, const ResourceSnapshot& snapshot, std::uint32_t index) {
     return emulatedCompareState(info, snapshot, index);
+}
+
+bool ResourceMaterializer::DescriptorOnlyMsaaArray(const ImageResource& image) {
+    return !GcnGuestShaders() && image.dimension == RdnaImageDimension::Dim2DMsaaArray && image.dimensionQueryOnly && image.table == NoTable && image.resourceClass == ImageResourceClass::Sampled && !image.written && !image.atomic && !image.depthCompare;
 }
 
 std::uint32_t ResourceMaterializer::ShortCubeFaceLimit(const DescriptorValue& descriptor) {

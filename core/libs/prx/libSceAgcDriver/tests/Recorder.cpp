@@ -5623,29 +5623,34 @@ bool carriedShadowTests(const Device& device, Recorder& recorder) {
                 recorder.Sync();
                 kept.clear();
             }
-            {
-                AgcDriver::GuestMemory::BumpCollectEpoch();
-                use(recorder);
-                recorder.Sync();
-                kept.clear();
-                recorder.OpenBatch();
-                const int owner = 0;
-                const std::array<const void*, 1> owners{&owner};
-                const std::array<Recorder::RunAccess, 1> written{Recorder::RunAccess{viewAddress + 8192, viewAddress + 12288, Recorder::RunAccessWritten}};
-                recorder.DeferDispatchBarrier(1, owners, written);
-                Require(recorder.RunOpen(), "the test dispatch run did not open");
-                Recorder::SetDispatchOrder(1, true);
-                auto& staged = *kept.emplace_back(std::make_unique<GuestBufferMemory>(context));
-                staged.AllowDeviceStaging();
-                staged.AddWritable(element, elementBytes, false, true);
-                staged.Upload(false);
-                Recorder::SetDispatchOrder(0, false);
-                Require(!recorder.RunOpen(), "a staging copy-in joined an unordered dispatch run that wrote another guest view of its range");
-                staged.RecordCopyBacks(recorder);
-                recorder.NotePendingWrites(staged.Writes());
-                staged.MarkDirectWrites(recorder);
-                recorder.Sync();
-                kept.clear();
+            if (Recorder::DispatchOverlapEnabled()) {
+                for (const bool aliases : {false, true}) {
+                    AgcDriver::GuestMemory::BumpCollectEpoch();
+                    use(recorder);
+                    recorder.Sync();
+                    kept.clear();
+                    recorder.OpenBatch();
+                    const int owner = 0;
+                    const std::array<const void*, 1> owners{&owner};
+                    const auto writeBegin = aliases ? viewAddress + 8192u : element + elementBytes;
+                    const std::array<Recorder::RunAccess, 1> written{Recorder::RunAccess{writeBegin, writeBegin + 4096u, Recorder::RunAccessWritten}};
+                    recorder.DeferDispatchBarrier(1, owners, written);
+                    Require(recorder.RunOpen(), "the test dispatch run did not open");
+                    Recorder::SetDispatchOrder(1, true);
+                    auto& staged = *kept.emplace_back(std::make_unique<GuestBufferMemory>(context));
+                    staged.AllowDeviceStaging();
+                    staged.AddWritable(element, elementBytes, false, true);
+                    staged.Upload(false);
+                    Recorder::SetDispatchOrder(0, false);
+                    Require(recorder.RunOpen() != aliases, aliases ? "a staging copy-in joined an unordered dispatch run that wrote an alias" : "a disjoint write closed the unordered dispatch run");
+                    staged.RecordCopyBacks(recorder);
+                    recorder.NotePendingWrites(staged.Writes());
+                    staged.MarkDirectWrites(recorder);
+                    recorder.Sync();
+                    kept.clear();
+                }
+            } else {
+                std::cout << "dispatch run conflict not tested: overlap is disabled\n";
             }
             {
                 const auto readAt = element + 4;
@@ -5685,6 +5690,7 @@ bool carriedShadowTests(const Device& device, Recorder& recorder) {
                     behind.AddReadable(readAt, 64);
                     behind.Upload(false);
                     if (trackReads) Require(recorder.PendingReadOverlaps(viewAddress + 4, 64), "a copy-in behind a pending writer at its own range did not note its import read over another guest view of its range");
+                    if (trackReads) Require(recorder.PendingReadOverlaps(viewAddress + 64, 4), "a copy-in behind a pending writer did not note the final DWORD of its import read through an alias");
                     recorder.Sync();
                     kept.clear();
                 }
@@ -6181,6 +6187,249 @@ bool residentPendingWriterTests(const Device& device, Recorder& recorder) {
     return true;
 }
 
+enum class ResidentOnlyCase { Promoted, Refused, Small, Snapshot };
+
+bool residentOnlyStagingTests(const Device& device, Recorder& recorder, ResidentOnlyCase tested) {
+    const bool refused = tested == ResidentOnlyCase::Refused;
+    const bool small = tested == ResidentOnlyCase::Small;
+    const auto& context = device.GetContext();
+    if (context.hostImportAlignment == 0) {
+        std::cout << "host imports unavailable: resident-only staging not tested\n";
+        return false;
+    }
+    if (RuntimeSwitches::Set(RuntimeSwitch::NoResidentRanges)) {
+        std::cout << "resident ranges are disabled: resident-only staging not tested\n";
+        return false;
+    }
+    if (!small && (!(context.pushDescriptors || context.bufferDeviceAddress) || std::getenv("APS5_NO_CHANGED_COPY_BACK") != nullptr)) {
+        std::cout << "changed copy-backs are unavailable: resident-only staging not tested\n";
+        return false;
+    }
+    constexpr std::size_t bytes = 24u << 20u;
+#ifdef _WIN32
+    void* block = VirtualAlloc(nullptr, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+#else
+    void* block = std::aligned_alloc(65536, bytes);
+#endif
+    Require(block != nullptr, "cannot allocate the test block");
+    struct Cleanup {
+        const Context& context;
+        void* block;
+        ~Cleanup() {
+            ClearResidentRanges(context.device);
+            {
+                GuestAllocations::Mutation mutation;
+                mutation.Remove(block);
+            }
+            HostImportFor(context, reinterpret_cast<std::uint64_t>(block), bytes);
+#ifdef _WIN32
+            VirtualFree(block, 0, MEM_RELEASE);
+#else
+            std::free(block);
+#endif
+        }
+    };
+    std::memset(block, 0x11, bytes);
+    const auto address = reinterpret_cast<std::uint64_t>(block);
+    {
+        GuestAllocations::Mutation mutation;
+        mutation.Add(block, bytes, true, true, true);
+    }
+    const Cleanup cleanup{context, block};
+    if (HostImportFor(context, address, bytes) == nullptr) {
+        std::cout << "host import of the test block refused: resident-only staging not tested\n";
+        return false;
+    }
+    auto discrete = context;
+    discrete.discreteGpu = true;
+    auto integrated = context;
+    integrated.discreteGpu = false;
+    const auto element = address + 65536;
+    const std::size_t elementBytes = small ? 32u << 10u : 12u << 20u;
+    constexpr std::uint32_t promoteAfter = 8;
+    std::vector<std::unique_ptr<GuestBufferMemory>> kept;
+    const auto build = [&](const Context& gpu) -> GuestBufferMemory& {
+        auto& memory = *kept.emplace_back(std::make_unique<GuestBufferMemory>(gpu));
+        memory.AllowDeviceStaging();
+        if (RuntimeSwitches::Set(RuntimeSwitch::PassStaging)) memory.AllowPassStaging();
+        memory.AddWritable(element, elementBytes, false, false);
+        memory.Upload(false);
+        return memory;
+    };
+    const auto inPlace = [&](const GuestBufferMemory& memory) {
+        const auto reads = memory.InPlaceReads();
+        const bool direct = reads.size() == 1 && reads[0].first == element && reads[0].second == element + elementBytes;
+        Require(direct || reads.empty(), "the element was bound neither in place nor staged");
+        return direct;
+    };
+    const auto finish = [&](GuestBufferMemory& memory) {
+        memory.RecordCopyBacks(recorder);
+        recorder.NotePendingWrites(memory.Writes());
+        memory.MarkDirectWrites(recorder);
+        memory.NoteCarriedShadows(recorder);
+        recorder.Sync();
+    };
+    const auto use = [&](const Context& gpu) {
+        auto& memory = build(gpu);
+        const bool direct = inPlace(memory);
+        finish(memory);
+        return direct;
+    };
+    const auto unchanged = [&] {
+        return std::all_of(static_cast<const std::byte*>(block), static_cast<const std::byte*>(block) + bytes, [](std::byte value) { return value == std::byte{0x11}; });
+    };
+    const auto grew = [](std::uint64_t before, std::uint64_t after) { return after >= before ? after - before : after; };
+
+    ClearResidentRanges(context.device);
+    if (small) {
+        auto& cached = build(discrete);
+        Require(inPlace(cached), "a 32 KiB element above a 16 KiB written staging window was staged on a discrete GPU");
+        finish(cached);
+        for (std::uint32_t round = 2; round <= 4 * promoteAfter; ++round) {
+            Require(cached.StagingDecisionsCurrent(), "a cached in-place build of a 32 KiB element, below the smallest resident range, was refused at use " + std::to_string(round));
+        }
+        Require(use(discrete), "a 32 KiB element above a 16 KiB written staging window was staged on a discrete GPU after 32 uses");
+        Require(ResidentCounts().resident == 0, "a 32 KiB element became a resident range");
+        Require(unchanged(), "in-place builds of a 32 KiB element changed the guest bytes");
+        return true;
+    }
+    for (std::uint32_t round = 0; round < 2 * promoteAfter; ++round) {
+        Require(use(integrated), "a written-only 12 MiB element was staged on a GPU without separate VRAM");
+    }
+    Require(ResidentCounts().resident == 0, "a written-only 12 MiB element became a resident range on a GPU without separate VRAM");
+    kept.clear();
+
+    ClearResidentRanges(context.device);
+    if (refused) {
+        for (std::uint32_t round = 0; round < 3 * promoteAfter; ++round) {
+            Require(use(discrete), "a written-only 12 MiB element was staged with staging shadows disabled");
+        }
+        Require(ResidentCounts().resident == 0, "a written-only 12 MiB element became a resident range with staging shadows disabled");
+        ClearResidentRanges(context.device);
+        auto* cached = &build(discrete);
+        finish(*cached);
+        std::uint32_t rebuilds = 0;
+        for (std::uint32_t round = 0; round < 4 * promoteAfter; ++round) {
+            if (cached->StagingDecisionsCurrent()) continue;
+            ++rebuilds;
+            cached = &build(discrete);
+            Require(inPlace(*cached), "the rebuild of an element refused as a resident range was staged");
+            finish(*cached);
+        }
+        Require(rebuilds >= 1 && rebuilds <= 2, "a cached build of an element refused as a resident range was rebuilt " + std::to_string(rebuilds) + " times in 32 uses, expected once per refusal");
+        Require(unchanged(), "builds of an element refused as a resident range changed the guest bytes");
+        return true;
+    }
+    if (tested == ResidentOnlyCase::Snapshot) {
+        const auto holder = element + elementBytes + 65536;
+        constexpr std::size_t holderBytes = 6u << 20u;
+        auto* word = reinterpret_cast<std::uint32_t*>(element + 4096);
+        const auto store = [&](std::uint32_t value) {
+            std::atomic_ref<std::uint32_t>(*word).store(value, std::memory_order_release);
+            AgcDriver::GuestMemory::BumpCollectEpoch();
+        };
+        const auto stored = [&] { return std::atomic_ref<std::uint32_t>(*word).load(std::memory_order_acquire); };
+        const auto promote = [&]() -> GuestBufferMemory& {
+            kept.clear();
+            ClearResidentRanges(context.device);
+            for (std::uint32_t round = 0; round < promoteAfter; ++round) {
+                Require(use(discrete), "a written-only 12 MiB element was staged before its eighth use under a 16 MiB live-shadow limit");
+            }
+            auto& staged = build(discrete);
+            Require(!inPlace(staged) && ResidentCounts().resident == 1, "a written-only 12 MiB element with room for its copy-back snapshot was not staged as a resident range");
+            return staged;
+        };
+        const auto hold = [&] {
+            auto& held = *kept.emplace_back(std::make_unique<GuestBufferMemory>(discrete));
+            held.AllowDeviceStaging();
+            held.AddWritable(holder, holderBytes, false, false);
+            held.Upload(false);
+            Require(held.InPlaceReads().empty(), "the 6 MiB element that fills the live-shadow limit was not staged");
+            held.RecordCopyBacks(recorder);
+            recorder.NotePendingWrites(held.Writes());
+            held.MarkDirectWrites(recorder);
+            recorder.Sync();
+        };
+        const auto storeDuring = [&](GuestBufferMemory& memory, std::uint32_t value, const std::string& what) {
+            recorder.Sync();
+            store(value);
+            finish(memory);
+            Require(stored() == value, what + " rolled back a CPU store made between its copy-in and its copy-back");
+            store(0x11111111u);
+        };
+
+        auto* staged = &promote();
+        storeDuring(*staged, 0x22222222u, "the changed copy-back of a resident range");
+        Require(staged->StagingDecisionsCurrent(), "a build holding the current resident range and room for its snapshot was not reusable");
+        staged->RecordStagingCopies(recorder);
+        storeDuring(*staged, 0x33333333u, "the changed copy-back of a reused build over a resident range");
+
+        hold();
+        auto refusedBefore = StagingShadowsRefused();
+        const bool reusable = staged->StagingDecisionsCurrent();
+        auto* direct = staged;
+        if (reusable) staged->RecordStagingCopies(recorder);
+        else direct = &build(discrete);
+        const bool rebuiltInPlace = !reusable && inPlace(*direct);
+        storeDuring(*direct, 0x44444444u, "the reuse of a build over a resident range without room for its copy-back snapshot");
+        Require(!reusable, "a build over a resident range stayed reusable without room for its copy-back snapshot");
+        Require(StagingShadowsRefused() > refusedBefore, "the copy-back snapshot of a reused build was not refused by the live-shadow limit");
+        Require(rebuiltInPlace, "the rebuild of a build refused its copy-back snapshot was staged");
+        Require(ResidentCounts().resident == 0, "a refused copy-back snapshot left the range resident");
+        for (std::uint32_t round = 2; round < promoteAfter / 2; ++round) {
+            Require(direct->StagingDecisionsCurrent(), "a cached in-place build of a range refused its copy-back snapshot was refused at use " + std::to_string(round));
+        }
+
+        staged = &promote();
+        finish(*staged);
+        hold();
+        refusedBefore = StagingShadowsRefused();
+        direct = &build(discrete);
+        const bool builtInPlace = inPlace(*direct);
+        storeDuring(*direct, 0x55555555u, "a new build over a resident range without room for its copy-back snapshot");
+        Require(StagingShadowsRefused() > refusedBefore, "the copy-back snapshot of a new build was not refused by the live-shadow limit");
+        Require(builtInPlace, "a new build over a resident range was staged without room for its copy-back snapshot");
+        Require(ResidentCounts().resident == 0, "a copy-back snapshot refused to a new build left the range resident");
+        Require(!staged->StagingDecisionsCurrent(), "a build holding a range dropped for a refused snapshot stayed reusable");
+
+        staged = &promote();
+        finish(*staged);
+        Require(unchanged(), "resident-only staging under a live-shadow limit changed the guest bytes");
+        return true;
+    }
+    for (std::uint32_t round = 0; round < promoteAfter; ++round) {
+        Require(use(discrete), "a written-only 12 MiB element was staged on a discrete GPU at use " + std::to_string(round + 1) + " of " + std::to_string(promoteAfter));
+        Require(ResidentCounts().resident == 0, "a written-only 12 MiB element became a resident range before its eighth use");
+    }
+    const auto promotedBefore = ResidentCounts().promoted;
+    Require(!use(discrete), "a written-only 12 MiB element stayed in place on a discrete GPU after eight uses");
+    Require(ResidentCounts().resident == 1 && grew(promotedBefore, ResidentCounts().promoted) == 1, "the ninth use of a written-only 12 MiB element did not make it one resident range");
+    const auto boundBefore = ResidentCounts().bound;
+    Require(!use(discrete) && !use(discrete), "a written-only 12 MiB element left its resident range");
+    Require(ResidentCounts().resident == 1 && grew(boundBefore, ResidentCounts().bound) == 2, "later builds of a written-only 12 MiB element did not bind its one resident range");
+    Require(unchanged(), "the copy-backs of a resident written-only 12 MiB element changed the guest bytes");
+
+    auto& staged = build(discrete);
+    Require(!inPlace(staged), "a build over the resident range was bound in place");
+    finish(staged);
+    Require(staged.StagingDecisionsCurrent(), "a build holding the current resident range was not reusable");
+    ClearResidentRanges(context.device);
+    Require(!staged.StagingDecisionsCurrent(), "a build holding a dropped resident range stayed reusable");
+    kept.clear();
+
+    auto& cached = build(discrete);
+    Require(inPlace(cached), "the first build after the resident ranges were cleared was staged");
+    finish(cached);
+    for (std::uint32_t round = 2; round < promoteAfter; ++round) {
+        Require(cached.StagingDecisionsCurrent(), "a cached in-place build was refused at use " + std::to_string(round) + " of " + std::to_string(promoteAfter));
+    }
+    Require(!cached.StagingDecisionsCurrent(), "a cached in-place build stayed reusable at its eighth use");
+    Require(!use(discrete), "the build after eight uses of a cached in-place build was not staged");
+    Require(ResidentCounts().resident == 1, "eight uses of a cached in-place build did not make its element a resident range");
+    Require(unchanged(), "resident-only staging changed the guest bytes");
+    return true;
+}
+
 bool readWrittenStagingTests(const Device& device, Recorder& recorder) {
     const auto& context = device.GetContext();
     if (context.hostImportAlignment == 0) {
@@ -6205,6 +6454,7 @@ bool readWrittenStagingTests(const Device& device, Recorder& recorder) {
         return false;
     }
     const auto boundInPlace = [&](std::uint64_t element, std::size_t elementBytes, bool read) {
+        ClearResidentRanges(context.device);
         GuestBufferMemory memory(context);
         memory.AllowDeviceStaging();
         memory.AddWritable(element, elementBytes, false, read);
@@ -6223,6 +6473,7 @@ bool readWrittenStagingTests(const Device& device, Recorder& recorder) {
     const auto buildInPlace = [&](std::uint64_t dispatchThreads, bool read, std::uint32_t stride, std::uint32_t extent, std::uint32_t elementBytes = 12u << 20u) {
         const auto element = address + 4096;
         const std::uint32_t records = stride != 0 ? elementBytes / stride : elementBytes;
+        ClearResidentRanges(context.device);
         ShaderRecompiler::RecompileResult program;
         ShaderRecompiler::DescriptorBinding binding;
         binding.kind = ShaderRecompiler::DescriptorKind::StorageBuffer;
@@ -7497,11 +7748,30 @@ void drawSnapshotCapTests(const Device& device, Recorder& recorder) {
         ShaderResources largeResources(snapshotContext, largeCompute);
         const auto largeMovedProgram = movedProgram(largeProgram, 0u - static_cast<std::uint64_t>(1024 * 1024 + 4096));
         const std::array largeMoved{CompiledShader{ShaderRecompiler::ShaderStage::Compute, &largeMovedProgram, 0}};
-        Require(!largeResources.MovedReadOnlyBuffers(largeMoved, snapshotRecorder, nullptr).has_value(), "a moved input exceeding the draw snapshot cap was moved and would be snapshotted");
+        const auto largeMovedAddress = largeAddress - (1024 * 1024 + 4096);
+        const auto largeMove = largeResources.MovedReadOnlyBuffers(largeMoved, snapshotRecorder, nullptr);
+        const bool movedInPlace = std::getenv("APS5_NO_MOVED_BUFFERS_IN_PLACE") == nullptr;
+        if (movedInPlace) {
+            Require(largeMove.has_value() && largeMove->size() == 1 && largeMove->front().address == largeMovedAddress, "a moved input exceeding the draw snapshot cap was not moved");
+            Require(largeMove->front().inPlace != VK_NULL_HANDLE, "a moved input exceeding the draw snapshot cap was not bound in place");
+            const auto largeBindings = largeResources.PrepareDrawBindings(snapshotRecorder, *largeMove);
+            Require(largeBindings != nullptr && largeBindings->snapshots.size() == 1 && largeBindings->snapshots[0].address == largeMovedAddress, "a moved input exceeding the draw snapshot cap was not bound at its new address");
+            Require(largeBindings->snapshots[0].buffer == nullptr && largeBindings->snapshots[0].handle != VK_NULL_HANDLE, "a moved input exceeding the draw snapshot cap was copied");
+            Require(snapshotRecorder.ReusableDrawSnapshot(largeMovedAddress, largeBytes) == nullptr, "a moved input exceeding the draw snapshot cap was kept in the snapshot cache");
+        } else {
+            Require(!largeMove.has_value(), "a moved input exceeding the draw snapshot cap was moved without in-place binding");
+        }
         ShaderResources cumulativeResources(snapshotContext, cumulativeCompute);
         const auto cumulativeMovedProgram = movedProgram(cumulativeProgram, 4096);
         const std::array cumulativeMoved{CompiledShader{ShaderRecompiler::ShaderStage::Compute, &cumulativeMovedProgram, 0}};
-        Require(!cumulativeResources.MovedReadOnlyBuffers(cumulativeMoved, snapshotRecorder, nullptr).has_value(), "moved inputs exceeding the draw snapshot cap together were moved and would be snapshotted");
+        const auto cumulativeMove = cumulativeResources.MovedReadOnlyBuffers(cumulativeMoved, snapshotRecorder, nullptr);
+        if (movedInPlace) {
+            Require(cumulativeMove.has_value() && cumulativeMove->size() == 2, "moved inputs exceeding the draw snapshot cap together were not moved");
+            Require((*cumulativeMove)[0].address == firstAddress + 4096 && (*cumulativeMove)[0].inPlace == VK_NULL_HANDLE, "the earlier moved input in the layout was not kept for the snapshot budget");
+            Require((*cumulativeMove)[1].address == secondAddress + 4096 && (*cumulativeMove)[1].inPlace != VK_NULL_HANDLE, "a moved input past the cumulative draw snapshot cap was not bound in place");
+        } else {
+            Require(!cumulativeMove.has_value(), "moved inputs exceeding the draw snapshot cap together were moved without in-place binding");
+        }
         snapshotRecorder.Sync();
     }
     recorder.Activate();
@@ -8166,7 +8436,8 @@ void vertexWindowMirrorTests(const Device& device) {
     const auto first = CopyDrawInput(context, &cache, window, 16384, 1, Use::Vertex, 8192);
     Require(first.reused && !first.buffer->Mapped() && deviceHolds(first.buffer, 8192, 16384) && cache.DrawInputBytes().second == 16384, "a kept vertex window was not mirrored");
     const auto lower = CopyDrawInput(context, &cache, window, 16384, 1, Use::Vertex, 4096);
-    Require(lower.reused && lower.buffer != first.buffer && !lower.buffer->Mapped() && cache.DrawInputBytes().second == 16384, "filling in a mirrored vertex window kept its old mirror");
+    if (Recorder::KeepInputMirrors() && !DrawPipelineEnabled()) Require(lower.reused && lower.buffer == first.buffer && cache.DrawInputBytes().second == 16384, "filling in a mirrored vertex window with input mirrors kept across stores dropped its mirror");
+    else Require(lower.reused && lower.buffer != first.buffer && !lower.buffer->Mapped() && cache.DrawInputBytes().second == 16384, "filling in a mirrored vertex window kept its old mirror");
     Require(deviceHolds(lower.buffer, 4096, 16384), "the mirror of a filled-in vertex window misses the filled bytes");
     cache.Sync();
 }
@@ -8284,6 +8555,245 @@ void drawInputMirrorTests(const Device& device) {
     Require(shared.ReusableDrawSnapshot(fourth, held, Use::Vertex, nullptr, 0, nullptr, 0, nullptr, true) == sharedHost && shared.DrawInputBytes().second == 0, "a draw input was mirrored on a device whose memory is all device-local");
 }
 
+bool keptInputMirrorTests(const Device& device) {
+    using namespace AgcDriver::GuestMemory;
+    using Use = Recorder::SnapshotUse;
+    using Drop = Recorder::MirrorDrop;
+    const auto& context = device.GetContext();
+    if (SkipOnCpuVulkan(device, "a kept draw input mirror was not refreshed in device memory")) return false;
+    constexpr std::size_t block = 65536;
+    constexpr std::size_t bytes = 4 * block;
+    void* watched = WriteWatched() ? AllocateWatched(bytes, block) : nullptr;
+    void* other = WriteWatched() ? AllocateWatched(block, block) : nullptr;
+    struct Release {
+        void* block;
+        std::size_t bytes;
+        ~Release() {
+            if (block != nullptr) ReleaseWatched(block, bytes);
+        }
+    } release{watched, bytes}, releaseOther{other, block};
+    if (watched == nullptr || other == nullptr) {
+        std::cout << "write watching unavailable: kept draw input mirrors not tested\n";
+        return false;
+    }
+    auto* words = static_cast<std::uint32_t*>(watched);
+    for (std::uint32_t i = 0; i < bytes / sizeof(std::uint32_t); ++i) words[i] = i * 7u + 1u;
+    const auto address = reinterpret_cast<std::uint64_t>(watched);
+    Recorder cache(context);
+    const auto settle = [&] {
+        cache.Sync();
+        Recorder::ReleaseFinishedKeeps();
+        cache.FlushDeferredReleases();
+    };
+    const auto totals = [] { return Recorder::InputMirrorTotals(); };
+    const auto dropped = [](const Recorder::InputMirrorCounts& now, const Recorder::InputMirrorCounts& before, Drop reason) { return now.drops[static_cast<std::size_t>(reason)] - before.drops[static_cast<std::size_t>(reason)]; };
+    const auto draw = [&] { return CopyDrawInput(context, &cache, address, bytes, 1, Use::Vertex); };
+
+    auto first = draw();
+    Require(!first.reused && first.forgetStamp.has_value() == ForgetTracked(), "the first copy of a kept draw input is wrong or carries no mapping stamp");
+    KeepDrawInput(&cache, address, first, Use::Vertex, 0);
+    first.buffer.reset();
+    const auto beforeMirror = totals();
+    const auto mirrored = draw();
+    auto mirror = mirrored.buffer;
+    Require(mirrored.reused && !mirror->Mapped() && totals().made == beforeMirror.made + 1, "the first reuse of a kept draw input was not mirrored in device memory");
+    settle();
+
+    const auto beforeFrame = totals();
+    const auto nextFrame = draw();
+    Require(nextFrame.reused && nextFrame.buffer == mirror && totals().made == beforeFrame.made && totals().refreshed == beforeFrame.refreshed && totals().refreshedBytes == beforeFrame.refreshedBytes, "a mirrored draw input drawn again in the next frame without a store was copied again");
+    settle();
+
+    const auto beforeStore = totals();
+    words[(2 * block + 64) / sizeof(std::uint32_t)] ^= 0x5a5a5a5au;
+    const auto stored = draw();
+    const auto afterStore = totals();
+    Require(stored.reused && stored.buffer == mirror, "a CPU store into a mirrored draw input dropped its mirror instead of refreshing it");
+    Require(afterStore.refreshed == beforeStore.refreshed + 1 && afterStore.refreshedSpans == beforeStore.refreshedSpans + 1 && afterStore.refreshedBytes - beforeStore.refreshedBytes == block && afterStore.made == beforeStore.made, "a CPU store into one block of a mirrored draw input re-copied more than that block");
+    Require(drawInputHolds(context, cache, mirror, address, bytes), "a refreshed draw input mirror does not hold the guest bytes after a CPU store");
+    settle();
+
+    const auto beforeDiscard = totals();
+    words[(block + 256) / sizeof(std::uint32_t)] ^= 0x1234u;
+    const auto patched = draw();
+    Require(patched.reused && patched.buffer == mirror && totals().refreshed == beforeDiscard.refreshed + 1, "a CPU store before a failed submit did not refresh the mirror");
+    Recorder::FailNextSubmitsForTest(1);
+    std::string submitError;
+    try {
+        cache.Submit();
+    } catch (const std::runtime_error& error) {
+        submitError = error.what();
+    }
+    Recorder::FailNextSubmitsForTest(0);
+    Require(!submitError.empty(), "the injected submit failure did not fail the submit");
+    const auto afterDiscard = draw();
+    Require(afterDiscard.reused && afterDiscard.buffer != mirror && dropped(totals(), beforeDiscard, Drop::Failed) == 1, "a mirror whose patch was discarded with its batch was reused");
+    Require(drawInputHolds(context, cache, afterDiscard.buffer, address, bytes), "a mirror made again after a discarded patch does not hold the guest bytes");
+    mirror = afterDiscard.buffer;
+    settle();
+
+    const auto beforeEqual = totals();
+    const auto unchanged = words[block / sizeof(std::uint32_t)];
+    static_cast<volatile std::uint32_t*>(words)[block / sizeof(std::uint32_t)] = unchanged;
+    const auto equal = draw();
+    Require(equal.reused && equal.buffer == mirror && totals().unchangedRefreshes == beforeEqual.unchangedRefreshes + 1 && totals().refreshedBytes == beforeEqual.refreshedBytes, "a CPU store of equal bytes into a mirrored draw input was copied");
+    settle();
+
+    const auto beforeDriverOnly = totals();
+    MarkWritten(address + 3 * block, 16);
+    const auto driverOnly = draw();
+    Require(driverOnly.reused && driverOnly.buffer == mirror && totals().unchangedRefreshes == beforeDriverOnly.unchangedRefreshes + 1, "a driver store into a mirrored draw input did not make its blocks be checked again");
+    settle();
+
+    const auto beforeDriver = totals();
+    words[(3 * block + 128) / sizeof(std::uint32_t)] += 3u;
+#ifdef _WIN32
+    Require(ResetWriteWatch(reinterpret_cast<void*>(address + 3 * block), block) == 0, "the CPU report of a store could not be cleared");
+#endif
+    const auto hidden = draw();
+    Require(hidden.reused && hidden.buffer == mirror && totals().refreshed == beforeDriver.refreshed && totals().unchangedRefreshes == beforeDriver.unchangedRefreshes, "a store whose CPU report was cleared still reached the write tracker, so the driver store below is not tested alone");
+    MarkWritten(address + 3 * block + 128, sizeof(std::uint32_t));
+    const auto driver = draw();
+    Require(driver.reused && driver.buffer == mirror && totals().refreshed == beforeDriver.refreshed + 1 && totals().refreshedBytes - beforeDriver.refreshedBytes == block, "a driver store into a mirrored draw input did not re-copy its block");
+    Require(drawInputHolds(context, cache, mirror, address, bytes), "a mirror refreshed after a driver store does not hold the guest bytes");
+    Require(drawInputHolds(context, cache, mirror, address, bytes), "a refreshed draw input mirror does not hold the guest bytes after a driver store");
+    settle();
+
+    const auto readback = [&](std::shared_ptr<Buffer>& into) {
+        into = std::make_shared<Buffer>(context, bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+        const auto commands = cache.Commands();
+        RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+        CopyBuffer(context, commands, mirror->Handle(), 0, into->Handle(), 0, bytes);
+        RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT);
+        cache.Keep(mirror);
+        cache.Keep(into);
+    };
+    std::vector<std::byte> before(bytes);
+    std::memcpy(before.data(), watched, bytes);
+    std::shared_ptr<Buffer> earlier;
+    std::shared_ptr<Buffer> later;
+    readback(earlier);
+    words[64] ^= 0xffffffffu;
+    const auto ordered = draw();
+    readback(later);
+    settle();
+    Require(ordered.reused && ordered.buffer == mirror, "a store between two uses in one batch dropped the mirror");
+    Require(std::memcmp(earlier->Bytes().data(), before.data(), bytes) == 0, "a use recorded before a mirror refresh in the same batch saw the refreshed bytes");
+    Require(std::memcmp(later->Bytes().data(), watched, bytes) == 0, "a use recorded after a mirror refresh in the same batch missed the refreshed bytes");
+
+    {
+        const auto pinned = cache.ReusableDrawSnapshot(address, bytes, Use::Vertex);
+        Require(pinned != nullptr && pinned->Mapped(), "the host snapshot of a mirrored draw input is gone");
+        const auto beforePinned = totals();
+        words[8] += 1u;
+        const auto busy = draw();
+        Require(!busy.reused && dropped(totals(), beforePinned, Drop::NotSole) == 1, "a mirrored draw input whose host snapshot was still in use was refreshed in place");
+        KeepDrawInput(&cache, address, busy, Use::Vertex, 0);
+    }
+    settle();
+    const auto again = draw();
+    Require(again.reused && !again.buffer->Mapped(), "a draw input kept again after a refused refresh was not mirrored again");
+    const auto remirrored = again.buffer;
+    settle();
+
+    if (!ForgetTracked()) {
+        std::cout << "allocation changes are not reported per range on this host: mapping stamps not tested\n";
+    } else {
+        const auto beforeUnrelated = totals();
+        {
+            GuestAllocations::Mutation mutation;
+            mutation.Add(other, block, true, true, false);
+        }
+        {
+            GuestAllocations::Mutation mutation;
+            mutation.Remove(other);
+        }
+        const auto unrelated = draw();
+        Require(unrelated.reused && unrelated.buffer == remirrored && totals().made == beforeUnrelated.made && dropped(totals(), beforeUnrelated, Drop::Registry) == 0, "an allocation change of another range dropped a mirrored draw input");
+        settle();
+
+        const auto beforeRemap = totals();
+        {
+            GuestAllocations::Mutation mutation;
+            mutation.Add(reinterpret_cast<void*>(address + block), block, true, true, false);
+        }
+        {
+            GuestAllocations::Mutation mutation;
+            mutation.Remove(reinterpret_cast<void*>(address + block));
+        }
+        const auto remapped = draw();
+        Require(!remapped.reused && dropped(totals(), beforeRemap, Drop::Remap) == 1, "a remap of a mirrored draw input's range kept the mirror");
+        KeepDrawInput(&cache, address, remapped, Use::Vertex, 0);
+        settle();
+
+        {
+            GuestAllocations::Mutation mutation;
+            mutation.Add(reinterpret_cast<void*>(address + block), block, true, true, false);
+        }
+        const auto registered = draw();
+        KeepDrawInput(&cache, address, registered, Use::Vertex, 0);
+        const auto registeredMirror = draw();
+        Require(registeredMirror.reused && !registeredMirror.buffer->Mapped(), "a draw input over a mapped block was not mirrored");
+        settle();
+        const auto beforeUnmap = totals();
+        {
+            GuestAllocations::Mutation mutation;
+            mutation.Unmap(reinterpret_cast<void*>(address + block), block, [](const void*, std::size_t, const void*, bool) {});
+        }
+        const auto unmapped = draw();
+        Require(!unmapped.reused && dropped(totals(), beforeUnmap, Drop::Remap) == 1, "a guest unmap inside a mirrored draw input's range kept the mirror");
+        KeepDrawInput(&cache, address, unmapped, Use::Vertex, 0);
+        settle();
+    }
+
+    constexpr std::size_t indexBytes = block;
+    const auto indexAt = address + 2 * block;
+    auto* indices = reinterpret_cast<std::uint32_t*>(indexAt);
+    for (std::uint32_t i = 0; i < indexBytes / sizeof(std::uint32_t); ++i) indices[i] = 10u + i % 1000u;
+    indices[100] = 5000u;
+    const auto drawIndices = [&] { return CopyDrawInput(context, &cache, indexAt, indexBytes, 4, Use::Index32); };
+    auto indexFirst = drawIndices();
+    Require(!indexFirst.reused, "the first index copy was reused");
+    KeepDrawInput(&cache, indexAt, indexFirst, Use::Index32, 5000u, 10u);
+    indexFirst.buffer.reset();
+    const auto indexMirrored = drawIndices();
+    Require(indexMirrored.reused && !indexMirrored.buffer->Mapped() && indexMirrored.derived == 5000u && indexMirrored.lowest == 10u, "a reused index input was not mirrored with its index range");
+    settle();
+    indices[100] = 17u;
+    indices[200] = 3u;
+    indices[300] = 9000u;
+    const auto indexRefreshed = drawIndices();
+    Require(indexRefreshed.reused && indexRefreshed.buffer == indexMirrored.buffer && indexRefreshed.derived == 9000u && indexRefreshed.lowest == 3u, "a refreshed index input kept its old index range");
+    Require(drawInputHolds(context, cache, indexRefreshed.buffer, indexAt, indexBytes), "a refreshed index mirror does not hold the guest indices");
+    settle();
+    indices[300] = 1u;
+    const auto indexLowered = drawIndices();
+    Require(indexLowered.reused && indexLowered.derived == 1009u, "a refreshed index input did not lower its highest index when the highest one was overwritten");
+    settle();
+
+    constexpr std::size_t restartBytes = block;
+    const auto restartAt = address + 3 * block;
+    auto* shorts = reinterpret_cast<std::uint16_t*>(restartAt);
+    for (std::uint32_t i = 0; i < restartBytes / sizeof(std::uint16_t); ++i) shorts[i] = static_cast<std::uint16_t>(20u + i % 500u);
+    shorts[50] = 0xffffu;
+    const auto drawRestart = [&] { return CopyDrawInput(context, &cache, restartAt, restartBytes, 2, Use::Index16Restart); };
+    auto restartFirst = drawRestart();
+    Require(!restartFirst.reused, "the first restart index copy was reused");
+    KeepDrawInput(&cache, restartAt, restartFirst, Use::Index16Restart, 520u, 20u);
+    restartFirst.buffer.reset();
+    const auto restartMirrored = drawRestart();
+    Require(restartMirrored.reused && !restartMirrored.buffer->Mapped() && restartMirrored.derived == 520u, "a reused restart index input was not mirrored with its index range");
+    settle();
+    shorts[60] = 0xffffu;
+    shorts[70] = 700u;
+    shorts[80] = 5u;
+    const auto restartRefreshed = drawRestart();
+    Require(restartRefreshed.reused && restartRefreshed.buffer == restartMirrored.buffer && restartRefreshed.derived == 701u && restartRefreshed.lowest == 5u, "a refreshed restart index input has the wrong index range (the restart value counted, or the old range kept)");
+    Require(drawInputHolds(context, cache, restartRefreshed.buffer, restartAt, restartBytes), "a refreshed restart index mirror does not hold the guest indices");
+    settle();
+    return true;
+}
+
 void drawInputReuseTests(const Device& device, Recorder& recorder) {
     if (SkipOnCpuVulkan(device, "an unchanged draw input was copied again (draw input reuse)")) return;
     if (!DmaBufDeviceOpens()) {
@@ -8338,7 +8848,8 @@ void drawInputReuseTests(const Device& device, Recorder& recorder) {
     Require(CopyDrawInput(context, &recorder, address, size, 4, Use::Index32).derived == 0xdead, "the new copy was not kept");
     MarkWritten(address + 128, 4);
     const auto marked = CopyDrawInput(context, &recorder, address, size, 4, Use::Index32);
-    Require(!marked.reused && equalsGuest(marked), "a draw input outlived a stamped GPU store");
+    const bool keptMirrors = Recorder::KeepInputMirrors() && !DrawPipelineEnabled();
+    Require(marked.reused == keptMirrors && (keptMirrors ? drawInputHolds(context, recorder, marked.buffer, address, size) : equalsGuest(marked)), "a draw input outlived a stamped GPU store, or a kept one was not reused after a stamp that changed no bytes");
     KeepDrawInput(&recorder, address, marked, Use::Index32, 1);
     Require(CopyDrawInput(context, &recorder, address, size, 4, Use::Index32).reused, "the copy after the GPU store was not kept");
     alignas(64) static std::byte other[64];
@@ -8350,7 +8861,9 @@ void drawInputReuseTests(const Device& device, Recorder& recorder) {
         GuestAllocations::Mutation mutation;
         mutation.Remove(other);
     }
-    Require(!CopyDrawInput(context, &recorder, address, size, 4, Use::Index32).reused, "a draw input outlived a registry mutation");
+    const auto elsewhere = CopyDrawInput(context, &recorder, address, size, 4, Use::Index32);
+    const bool keptElsewhere = keptMirrors && AgcDriver::GuestMemory::ForgetTracked();
+    Require(elsewhere.reused == keptElsewhere && (keptElsewhere ? drawInputHolds(context, recorder, elsewhere.buffer, address, size) : equalsGuest(elsewhere)), "a draw input outlived a registry mutation of another range, or a kept one was dropped by it");
     const auto pool = address + 8192;
     const auto whole = CopyDrawInput(context, &recorder, pool, 12288, 1, Use::Vertex);
     Require(!whole.reused && std::memcmp(whole.buffer->Bytes().data(), reinterpret_cast<const void*>(pool), 12288) == 0, "the vertex pool copy is wrong");
@@ -11535,6 +12048,224 @@ bool pendingUnitPartUnmapTests(const Device& device, Recorder& recorder) {
     return true;
 }
 
+bool pendingDueUnitTests(const Device& device, Recorder& recorder) {
+    const auto& base = device.GetContext();
+    if (base.hostImportAlignment == 0) {
+        std::cout << "host imports unavailable: results pending over a unit whose upload copy is due not tested\n";
+        return false;
+    }
+    constexpr std::size_t unit = 65536;
+    constexpr std::uint32_t side = 256;
+    constexpr std::size_t surfaceBytes = static_cast<std::size_t>(side) * side * 4;
+    constexpr std::size_t units = surfaceBytes / unit;
+    constexpr std::size_t lastUnit = units - 1;
+    const auto decided = PrepareImportWatch(base);
+#ifndef _WIN32
+    if (decided == ImportWatch::Unwatch) {
+        std::cout << "skipped, host imports are compared, not watched: results pending over a unit whose upload copy is due not tested\n";
+        return false;
+    }
+#endif
+    SetImportWatch(base, ImportWatch::Watch);
+    struct Restore {
+        const Context& context;
+        ImportWatch decided;
+        ~Restore() { SetImportWatch(context, decided); }
+    } restore{base, decided};
+    for (const bool matching : {false, true}) {
+        const std::string what = matching ? "a unit outside the watch holding the bytes of its previous upload copy" : "a unit outside the watch holding the bytes of the previous store";
+        void* block = AllocateWatched(surfaceBytes, unit);
+        if (block == nullptr) {
+            std::cout << "no write watching: results pending over a unit whose upload copy is due not tested\n";
+            return false;
+        }
+        auto* memory = static_cast<std::uint8_t*>(block);
+        std::memset(memory, 0x5a, surfaceBytes);
+        const auto address = reinterpret_cast<std::uint64_t>(block);
+        {
+            GuestAllocations::Mutation mutation;
+            mutation.Add(block, surfaceBytes, true, true, true);
+        }
+        struct Unregister {
+            const Context& context;
+            void* block;
+            std::uint64_t address;
+            std::size_t surfaceBytes;
+            ~Unregister() {
+                {
+                    GuestAllocations::Mutation mutation;
+                    mutation.Remove(block);
+                }
+                HostImportFor(context, address, surfaceBytes);
+                ReleaseWatched(block, surfaceBytes);
+            }
+        } unregister{base, block, address, surfaceBytes};
+        AgcDriver::GuestMemory::CollectWritesUncached(address, surfaceBytes);
+        TextureDetiler detiler(base);
+        auto context = base;
+        context.detiler = &detiler;
+        GuestTextureResource resource{};
+        resource.baseAddress = address;
+        resource.width = side;
+        resource.height = side;
+        resource.mipCount = 1;
+        resource.tileMode = TextureTileMode::kR64KBX;
+        resource.dimension = TextureDimension::k2D;
+        resource.format = 56;
+        resource.dstSelX = 4;
+        resource.dstSelY = 5;
+        resource.dstSelZ = 6;
+        resource.dstSelW = 7;
+        Require(DescribeSurface(resource).guestBytes == surfaceBytes, "(d) unexpected surface size");
+        {
+            auto image = StorageTexture::Create(context, detiler, resource, 0);
+            recorder.Keep(image);
+            if (!AgcDriver::GuestMemory::Watched(address, surfaceBytes) || HostImportFor(context, address, surfaceBytes) == nullptr) {
+                std::cout << "the image's host import left its memory unwatched: results pending over a unit whose upload copy is due not tested\n";
+                return false;
+            }
+            const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            const auto clear = [&](const VkClearColorValue& value) {
+                const auto commands = recorder.Commands();
+                RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+                context.Function<PFN_vkCmdClearColorImage>("vkCmdClearColorImage")(commands, image->Image(), VK_IMAGE_LAYOUT_GENERAL, &value, 1, &range);
+                RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
+                image->MarkDirty();
+            };
+            const auto store = [&] {
+                image->WriteBack();
+                recorder.Submit();
+                device.WaitQueue();
+                recorder.Sync();
+            };
+            clear(VkClearColorValue{{1.0f, 0.0f, 0.0f, 1.0f}});
+            store();
+            std::vector<std::byte> first(unit);
+            AgcDriver::GuestMemory::Read(address + lastUnit * unit, first);
+            Require(std::none_of(first.begin(), first.end(), [](std::byte byte) { return byte == std::byte{0x5a}; }), "(d) " + what + ": the first store did not reach the last unit");
+            {
+                struct Rehook {
+                    ~Rehook() { AgcDriver::GuestMemory::SetUnwatchHook(&StorageTexture::SaveBeforeUnwatch); }
+                } rehook;
+                AgcDriver::GuestMemory::SetUnwatchHook(nullptr);
+                AgcDriver::GuestMemory::Unwatch(address + lastUnit * unit, unit);
+            }
+            Require(!AgcDriver::GuestMemory::Watched(address + lastUnit * unit, unit) && AgcDriver::GuestMemory::Watched(address, lastUnit * unit), "(d) " + what + ": the last block did not leave the watch alone");
+            if (matching) std::memset(memory + lastUnit * unit, 0x5a, unit);
+            Require(image->ChangedOutsideWatch(), "(d) " + what + ": the unit whose upload copy is due is not reported changed outside the watch");
+            const std::vector<std::uint8_t> before(memory + lastUnit * unit, memory + surfaceBytes);
+            clear(VkClearColorValue{{0.0f, 1.0f, 0.0f, 1.0f}});
+            std::string refusal;
+            try {
+                store();
+            } catch (const std::exception& error) {
+                try {
+                    recorder.Submit();
+                    device.WaitQueue();
+                    recorder.Sync();
+                } catch (...) {
+                }
+                refusal = error.what();
+                static_cast<void>(StorageTexture::DiscardPendingInside(address, surfaceBytes));
+            }
+            const std::string cause = "(unit " + std::to_string(lastUnit) + " of " + std::to_string(units) + ": no copy of its bytes was taken at its upload)";
+            Require(!refusal.empty(), "(d) " + what + ": results stored over a unit whose upload copy was due were not refused");
+            Require(refusal.find(cause) != std::string::npos, "(d) " + what + ": the refusal does not name the cause '" + cause + "': " + refusal);
+            Require(std::equal(before.begin(), before.end(), memory + lastUnit * unit), "(d) " + what + ": the refused store changed the unit's bytes");
+        }
+        recorder.Sync();
+    }
+    {
+        const std::string what = "a watched due unit rewritten with its stale upload copy";
+        void* block = AllocateWatched(surfaceBytes, unit);
+        if (block == nullptr) {
+            std::cout << "no write watching: results pending over a unit whose upload copy is due not tested\n";
+            return false;
+        }
+        auto* memory = static_cast<std::uint8_t*>(block);
+        std::memset(memory, 0x5a, surfaceBytes);
+        const auto address = reinterpret_cast<std::uint64_t>(block);
+        {
+            GuestAllocations::Mutation mutation;
+            mutation.Add(block, surfaceBytes, true, true, true);
+        }
+        struct Unregister {
+            const Context& context;
+            void* block;
+            std::uint64_t address;
+            std::size_t surfaceBytes;
+            ~Unregister() {
+                {
+                    GuestAllocations::Mutation mutation;
+                    mutation.Remove(block);
+                }
+                HostImportFor(context, address, surfaceBytes);
+                ReleaseWatched(block, surfaceBytes);
+            }
+        } unregister{base, block, address, surfaceBytes};
+        AgcDriver::GuestMemory::CollectWritesUncached(address, surfaceBytes);
+        TextureDetiler detiler(base);
+        auto context = base;
+        context.detiler = &detiler;
+        GuestTextureResource resource{};
+        resource.baseAddress = address;
+        resource.width = side;
+        resource.height = side;
+        resource.mipCount = 1;
+        resource.tileMode = TextureTileMode::kR64KBX;
+        resource.dimension = TextureDimension::k2D;
+        resource.format = 56;
+        resource.dstSelX = 4;
+        resource.dstSelY = 5;
+        resource.dstSelZ = 6;
+        resource.dstSelW = 7;
+        Require(DescribeSurface(resource).guestBytes == surfaceBytes, "(d) unexpected surface size");
+        {
+            auto image = StorageTexture::Create(context, detiler, resource, 0);
+            recorder.Keep(image);
+            if (!AgcDriver::GuestMemory::Watched(address, surfaceBytes) || HostImportFor(context, address, surfaceBytes) == nullptr) {
+                std::cout << "the image's host import left its memory unwatched: results pending over a unit whose upload copy is due not tested\n";
+                return false;
+            }
+            const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            const auto clear = [&](const VkClearColorValue& value) {
+                const auto commands = recorder.Commands();
+                RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+                context.Function<PFN_vkCmdClearColorImage>("vkCmdClearColorImage")(commands, image->Image(), VK_IMAGE_LAYOUT_GENERAL, &value, 1, &range);
+                RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
+                image->MarkDirty();
+            };
+            const auto store = [&] {
+                image->WriteBack();
+                recorder.Submit();
+                device.WaitQueue();
+                recorder.Sync();
+            };
+            clear(VkClearColorValue{{1.0f, 0.0f, 0.0f, 1.0f}});
+            store();
+            std::vector<std::byte> first(unit);
+            AgcDriver::GuestMemory::Read(address + lastUnit * unit, first);
+            Require(std::none_of(first.begin(), first.end(), [](std::byte byte) { return byte == std::byte{0x5a}; }), "(d) " + what + ": the first store did not reach the last unit");
+            std::memset(memory + lastUnit * unit, 0x5a, unit);
+            AgcDriver::GuestMemory::CollectWritesUncached(address + lastUnit * unit, unit);
+            clear(VkClearColorValue{{0.0f, 1.0f, 0.0f, 1.0f}});
+            store();
+            std::vector<std::byte> kept(unit);
+            AgcDriver::GuestMemory::Read(address + lastUnit * unit, kept);
+            Require(std::all_of(kept.begin(), kept.end(), [](std::byte byte) { return byte == std::byte{0x5a}; }), "(d) " + what + ": the store overwrote the CPU's bytes");
+            std::vector<std::byte> rest(lastUnit * unit);
+            AgcDriver::GuestMemory::Read(address, rest);
+            for (std::size_t at = 0; at < lastUnit * unit; at += 4) {
+                const bool green = std::to_integer<std::uint8_t>(rest[at]) == 0 && std::to_integer<std::uint8_t>(rest[at + 1]) == 255 && std::to_integer<std::uint8_t>(rest[at + 2]) == 0 && std::to_integer<std::uint8_t>(rest[at + 3]) == 255;
+                Require(green, "(d) " + what + ": the untouched watched units did not take the GPU result at +0x" + std::to_string(at));
+            }
+        }
+        recorder.Sync();
+    }
+    std::cout << "results pending over a unit whose upload copy is due: ok\n";
+    return true;
+}
+
 struct GateBlock {
     void* block = nullptr;
     std::size_t bytes = 0;
@@ -12646,6 +13377,131 @@ void dccMipWriteBackTests(const Device& device, Recorder& recorder) {
     }
     if (!failures.empty()) throw std::runtime_error("DCC mip chain write-back:\n" + failures);
     std::cout << "DCC mip chain write-back: ok\n";
+}
+
+void unitPendingScanTests(const Device& device, Recorder& recorder) {
+    const auto& base = device.GetContext();
+    const auto settle = [&] {
+        recorder.Submit();
+        device.WaitQueue();
+        recorder.Sync();
+    };
+    const auto clearAllMips = [&](const Context& context, const std::shared_ptr<StorageTexture>& image, std::uint32_t mips) {
+        const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, mips, 0, 1};
+        const auto commands = recorder.Commands();
+        recorder.Keep(image);
+        RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+        const VkClearColorValue red{{1.0f, 0.0f, 0.0f, 1.0f}};
+        context.Function<PFN_vkCmdClearColorImage>("vkCmdClearColorImage")(commands, image->Image(), VK_IMAGE_LAYOUT_GENERAL, &red, 1, &range);
+        RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
+        image->MarkDirty();
+        settle();
+    };
+    struct Case {
+        const char* name;
+        std::uint32_t side;
+        std::uint32_t mips;
+        bool dcc;
+    };
+    const std::array<Case, 2> cases{{
+        {"uncompressed", 256, 1, false},
+        {"dcc-whole", 512, 3, true},
+    }};
+    for (const auto& test : cases) {
+        GuestTextureResource resource{};
+        resource.width = test.side;
+        resource.height = test.side;
+        resource.mipCount = test.mips;
+        resource.tileMode = TextureTileMode::kR64KBX;
+        resource.dimension = TextureDimension::k2D;
+        resource.format = 56;
+        resource.dstSelX = 4;
+        resource.dstSelY = 5;
+        resource.dstSelZ = 6;
+        resource.dstSelW = 7;
+        const auto geometry = DescribeSurface(resource);
+        const auto surfaceBytes = static_cast<std::size_t>(geometry.guestBytes);
+        Require(surfaceBytes > 65536, std::string(test.name) + ": the surface fits one unit");
+        const auto keysOffset = (surfaceBytes + 65535) / 65536 * 65536;
+        const auto keyBytes = test.dcc ? DccKeyBytes(surfaceBytes) : 0;
+        const auto bytes = (keysOffset + keyBytes + 65535) / 65536 * 65536;
+#ifdef _WIN32
+        void* block = VirtualAlloc(nullptr, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+#else
+        void* block = std::aligned_alloc(65536, bytes);
+#endif
+        Require(block != nullptr, "cannot allocate the unit pending scan block");
+        auto* memory = static_cast<std::uint8_t*>(block);
+        std::memset(memory, 0x11, bytes);
+        if (test.dcc) std::memset(memory + keysOffset, 0xff, keyBytes);
+        const auto address = reinterpret_cast<std::uint64_t>(block);
+        {
+            GuestAllocations::Mutation mutation;
+            mutation.Add(block, bytes, true, true, true);
+        }
+        struct Unregister {
+            const Context& context;
+            void* block;
+            std::size_t bytes;
+            ~Unregister() {
+                {
+                    GuestAllocations::Mutation mutation;
+                    mutation.Remove(block);
+                }
+                HostImportFor(context, reinterpret_cast<std::uint64_t>(block), bytes);
+#ifdef _WIN32
+                VirtualFree(block, 0, MEM_RELEASE);
+#else
+                std::free(block);
+#endif
+            }
+        } unregister{base, block, bytes};
+        TextureDetiler detiler(base);
+        auto context = base;
+        context.detiler = &detiler;
+        resource.baseAddress = address;
+        resource.dccAddress = test.dcc ? address + keysOffset : 0;
+        const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> reused{{{address, address + bytes}}};
+        recorder.FlushDeferredReleases();
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (StorageTexture::AnyLiveOverlaps(reused)) {
+            Require(std::chrono::steady_clock::now() < deadline, std::string(test.name) + ": prior live image still overlaps");
+            recorder.Reap();
+            std::this_thread::yield();
+        }
+        {
+            auto image = StorageTexture::Create(context, detiler, resource, 0);
+            clearAllMips(context, image, resource.mipCount);
+            Require(StorageTexture::FlushPending(address, 65536, nullptr, "unit pending scan test"), std::string(test.name) + ": lower unit did not flush");
+            settle();
+            Require(StorageTexture::FindPending(address, 65536) == nullptr, std::string(test.name) + ": FindPending matched non-pending lower unit");
+            Require(!AgcDriver::Graphics::PendingStorageOverlaps(address, 65536, nullptr), std::string(test.name) + ": PendingStorageOverlaps matched non-pending lower unit");
+            StorageTexture::PendingQuery lower{address, address + 65536, nullptr, nullptr};
+            Require(StorageTexture::ScanPending(std::span(&lower, 1)) && !lower.overlaps && lower.found == nullptr, std::string(test.name) + ": ScanPending matched non-pending lower unit");
+            StorageTexture::PendingQuery upper{address + 65536, address + surfaceBytes, nullptr, nullptr};
+            Require(StorageTexture::ScanPending(std::span(&upper, 1)) && upper.overlaps && upper.found == nullptr, std::string(test.name) + ": ScanPending missed pending upper units");
+            Require(StorageTexture::FindPending(address, surfaceBytes) == image, std::string(test.name) + ": FindPending missed whole surface with pending upper units");
+            StorageTexture::PendingQuery whole{address, address + surfaceBytes, nullptr, image.get()};
+            Require(StorageTexture::ScanPending(std::span(&whole, 1)) && whole.overlaps && whole.found == image.get(), std::string(test.name) + ": ScanPending missed whole surface identity");
+            if (test.dcc) {
+                auto single = resource;
+                single.mipCount = 1;
+                single.dccAddress = 0;
+                auto alias = StorageTexture::Create(context, detiler, single, 0);
+                recorder.Keep(alias);
+                Require(AgcDriver::Graphics::PendingStorageOverlaps(address, 65536, nullptr), std::string(test.name) + ": whole-stored aliased DCC missed PendingStorageOverlaps");
+                Require(StorageTexture::FindPending(address, 65536) == image, std::string(test.name) + ": whole-stored aliased DCC missed FindPending");
+                StorageTexture::PendingQuery lowerWhole{address, address + 65536, nullptr, image.get()};
+                Require(StorageTexture::ScanPending(std::span(&lowerWhole, 1)) && lowerWhole.overlaps && lowerWhole.found == image.get(), std::string(test.name) + ": whole-stored aliased DCC missed ScanPending");
+                alias.reset();
+            }
+            StorageTexture::FlushPending(address, surfaceBytes, nullptr, "unit pending scan test");
+            settle();
+            Require(StorageTexture::FindPending(address, surfaceBytes) == nullptr, std::string(test.name) + ": surface stayed pending after final flush");
+        }
+        recorder.Sync();
+    }
+    std::cout << "Unit pending scan tests: ok\n";
 }
 
 void writeBackBlockTests(const Device& device, Recorder& recorder) {
@@ -15690,12 +16546,14 @@ void passShadowAliasTest(const Context& context, Recorder& recorder, std::uint64
     const auto afterJoin = GuestBufferMemory::PassStagingTotals();
     const auto accepted = AgcDriver::GuestMemory::TrackerGeneration();
     AgcDriver::GuestMemory::MarkWritten(alias + 8192, 4096);
-    Require(!AgcDriver::GuestMemory::UnchangedSince(alias + 8192, 4096, accepted), "the fixture did not publish an alias write to the tracker");
-    Require(AgcDriver::GuestMemory::UnchangedSince(element + 8192, 4096, accepted), "the fixture also stamped the pass shadow's own view");
+    const bool aliasStamped = !AgcDriver::GuestMemory::UnchangedSince(alias + 8192, 4096, accepted);
+    const bool viewKept = AgcDriver::GuestMemory::UnchangedSince(element + 8192, 4096, accepted);
     publish(*joined);
     auto next = upload();
     const auto afterWrite = GuestBufferMemory::PassStagingTotals();
     recorder.Sync();
+    Require(aliasStamped, "the fixture did not publish an alias write to the tracker");
+    Require(viewKept, "the fixture also stamped the pass shadow's own view");
     Require(afterJoin.deferred == before.deferred + 1 && afterJoin.joined == before.joined + 1, "the pass shadow alias fixture did not join the resident staging buffer");
     Require(afterWrite.joined == afterJoin.joined, "a pass shadow accepted an alias store collected between joining and publication");
     std::cout << "pass shadow late alias write checked\n";
@@ -22087,6 +22945,7 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "--partly-unmapped-pending-only") return pendingPartialUnmapTests(device, recorder) ? 0 : 77;
         if (argc == 2 && std::string_view(argv[1]) == "--unit-part-unmapped-pending-only") return pendingUnitPartUnmapTests(device, recorder) ? 0 : 77;
         if (argc == 2 && std::string_view(argv[1]) == "--refresh-after-unwatched-cpu-write-only") return refreshAfterUnwatchedCpuWriteTests(device, recorder) ? 0 : 77;
+        if (argc == 2 && std::string_view(argv[1]) == "--pending-due-unit-only") return pendingDueUnitTests(device, recorder) ? 0 : 77;
         if (argc == 2 && std::string_view(argv[1]) == "--unwatch-lock-order-only") return unwatchHookLockOrderTests(device, recorder) ? 0 : 77;
         if (argc == 2 && std::string_view(argv[1]) == "--map-gate-publication-only") return mapGatePublicationTests(device, recorder) ? 0 : 77;
         if (argc == 2 && std::string_view(argv[1]) == "--map-gate-pending-only") return mapGatePendingTests(device, recorder) ? 0 : 77;
@@ -22131,6 +22990,12 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "--resident-pending-writer-only") {
             if (!residentPendingWriterTests(device, recorder)) return 77;
             std::cout << "resident pending writer tests passed\n";
+            return 0;
+        }
+        if (argc == 2 && (std::string_view(argv[1]) == "--resident-only-staging-only" || std::string_view(argv[1]) == "--resident-only-staging-refused-only" || std::string_view(argv[1]) == "--resident-only-staging-small-only" || std::string_view(argv[1]) == "--resident-only-staging-snapshot-only")) {
+            const auto tested = std::string_view(argv[1]) == "--resident-only-staging-refused-only" ? ResidentOnlyCase::Refused : std::string_view(argv[1]) == "--resident-only-staging-small-only" ? ResidentOnlyCase::Small : std::string_view(argv[1]) == "--resident-only-staging-snapshot-only" ? ResidentOnlyCase::Snapshot : ResidentOnlyCase::Promoted;
+            if (!residentOnlyStagingTests(device, recorder, tested)) return 77;
+            std::cout << "resident-only staging tests passed\n";
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--read-written-staging-only") {
@@ -22245,6 +23110,10 @@ int main(int argc, char** argv) {
         }
         if (argc == 2 && std::string_view(argv[1]) == "--completion-store-shadow-only") {
             return completionStoreShadowTests(device, recorder) ? 0 : 77;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--unit-pending-scan-only") {
+            unitPendingScanTests(device, recorder);
+            return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--split-writeback-only") {
             if (device.GetContext().hostImportAlignment == 0) {
@@ -22468,6 +23337,23 @@ int main(int argc, char** argv) {
             drawSnapshotEpochTests(device);
             return 0;
         }
+        if (argc == 2 && std::string_view(argv[1]) == "--kept-input-mirrors-only") {
+            if (!Recorder::KeepInputMirrors() || !Recorder::DrawInputMirrors() || DrawPipelineEnabled()) {
+                std::cout << "skipped, APS5_KEEP_INPUT_MIRRORS is not set, is not built for this platform, mirrors are off or APS5_DRAW_PIPELINE is set\n";
+                return 77;
+            }
+            if (!device.GetContext().HostMemoryType(~0u)) {
+                std::cout << "skipped, the device has no memory type outside its device-local heaps, so draw inputs get no device-local mirror\n";
+                return 77;
+            }
+            if (!AgcDriver::GuestMemory::WriteWatched() || !keptInputMirrorTests(device)) {
+                std::cout << "skipped, write watching or a device-local GPU is unavailable, so kept draw input mirrors were not tested\n";
+                return 77;
+            }
+            vertexWindowMirrorTests(device);
+            std::cout << "Kept draw input mirror tests passed\n";
+            return 0;
+        }
         if (argc == 2 && std::string_view(argv[1]) == "--draw-input-mirrors-only") {
             if (!DmaBufDeviceOpens()) {
                 std::cout << "skipped, host imports are unavailable: /dev/udmabuf cannot be opened\n";
@@ -22582,6 +23468,7 @@ int main(int argc, char** argv) {
         splitWriteBackTests(device, recorder);
         writeBackBlockTests(device, recorder);
         dccMipWriteBackTests(device, recorder);
+        unitPendingScanTests(device, recorder);
         importSegmentMemoTests(device, recorder);
         flushWaitMipChainTests(device, recorder);
         uploadBlockTests(device, recorder);

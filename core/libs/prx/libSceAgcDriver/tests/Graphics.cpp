@@ -40,6 +40,7 @@
 #include "ImageTableAbi.hpp"
 #include "SpirvBackend/SpirvSpecialization.hpp"
 #include "SpirvBackend/SpirvVertexLayer.hpp"
+#include "AllocationCounter.hpp"
 #include <spirv/unified1/GLSL.std.450.h>
 #include <limits>
 #include "RdnaDecoder/RdnaInstructionDecoder.hpp"
@@ -3866,6 +3867,40 @@ void DepthBoundsBiasTests() {
     };
     Require(polygonMode(0x8u) == VK_POLYGON_MODE_POINT, "POLY_MODE with point fronts and backs did not decode to the point polygon mode");
     Require(polygonMode(0x128u) == VK_POLYGON_MODE_LINE, "POLY_MODE with line fronts and backs did not decode to the line polygon mode");
+    queue.context[0x000] = 1u;
+    for (const auto mode : {0x0100192cu, 0x00001a48u}) {
+        queue.context[0x205] = mode;
+        state = AgcDriver::Graphics::DecodeState(queue);
+        Require(!state.depthBias && !state.depthBiasPerFace, "a depth clear retained a face split");
+    }
+    queue.context[0x000] = 0u;
+    Require(AgcDriver::Graphics::DecodeState(queue).depthBiasPerFace, "a depth clear suppressed per-face bias on the next filled draw");
+    expectFailure([&] { polygonMode(0x0100192cu); }, "per-face depth bias in line polygon mode");
+    Require(polygonMode(0x192au) == VK_POLYGON_MODE_LINE, "a culled back face forced a wireframe split");
+    for (const auto mode : {0x928u, 0x1128u}) {
+        auto zeroBias = queue;
+        zeroBias.context[0x205] = mode;
+        const auto scale = mode == 0x928u ? 0x2e0u : 0x2e2u;
+        zeroBias.context[scale] = bits(-0.0f);
+        zeroBias.context[scale + 1u] = 0u;
+        state = AgcDriver::Graphics::DecodeState(zeroBias);
+        Require(!state.depthBiasPerFace && state.depthBiasSlope == 0.0f && state.depthBiasConstant == 0.0f, "a disabled face forced a split against zero wireframe bias");
+        for (const auto offset : {scale, scale + 1u}) {
+            zeroBias.context[offset] = bits(1.0f);
+            expectFailure([&] { AgcDriver::Graphics::DecodeState(zeroBias); }, "per-face depth bias in line polygon mode");
+            zeroBias.context[offset] = 0u;
+        }
+    }
+    auto wireframe = queue;
+    wireframe.context[0x2e2] = bits(32.0f);
+    wireframe.context[0x2e3] = bits(4.0f);
+    for (const auto mode : {0x0100192cu, 0x0100392cu}) {
+        wireframe.context[0x205] = mode;
+        state = AgcDriver::Graphics::DecodeState(wireframe);
+        Require(state.polygonMode == VK_POLYGON_MODE_LINE && state.lineWidth == 1.0f && state.frontFace == VK_FRONT_FACE_CLOCKWISE, "biased wireframe changed polygon mode, width or winding");
+        Require(state.depthBias && !state.depthBiasPerFace && state.depthBiasSlope == 2.0f && state.depthBiasConstant == 4.0f, "wireframe lost the shared depth bias");
+    }
+    expectFailure([&] { polygonMode(0x2128u); }, "depth bias or nonstandard rasterization");
     Require(polygonMode(0x248u) == VK_POLYGON_MODE_FILL, "POLY_MODE with filled fronts and backs did not decode to the fill polygon mode");
     Require(polygonMode(0x20u) == VK_POLYGON_MODE_FILL, "polygon types without POLY_MODE did not keep the triangles filled");
     Require(polygonMode(0x4au) == VK_POLYGON_MODE_FILL, "the point type of culled back faces changed the filled front faces");
@@ -4425,6 +4460,27 @@ void cmaskTests() {
     largeSliced.context[0x31b] = (1u << 13u) | 1u;
     const auto largeSliceTarget = DecodeColorBuffer(largeSliced.context, 0);
     Require(largeSliceTarget.cmaskFastClear && largeSliceTarget.cmaskAddress == largeCmaskChainBase + 2u * CmaskLayout::Alignment && largeSliceTarget.cmaskBytes == 2u * CmaskLayout::Alignment && largeSliceTarget.cmaskSlice == 1u, "a slice of a multiblock fast-clear target did not step by the CMASK of a whole slice");
+    auto mipmappedArray = mipmapped;
+    mipmappedArray.context[0x3b8] = 0x0dc6c000u | 3u;
+    const auto mipmappedArrayFirst = DecodeColorBuffer(mipmappedArray.context, 0);
+    Require(mipmappedArrayFirst.cmaskFastClear && mipmappedArrayFirst.cmaskAddress == cmaskChainBase + 0x2000 && mipmappedArrayFirst.cmaskSliceBytes == 3u * CmaskLayout::Alignment && mipmappedArrayFirst.arrayLastSlice == 3u, "slice 0 of a mipmapped fast-clear array did not take the CMASK of its whole mip chain per slice");
+    mipmappedArray.context[0x31b] = (2u << 13u) | 2u;
+    const auto mipmappedArrayThird = DecodeColorBuffer(mipmappedArray.context, 0);
+    Require(mipmappedArrayThird.cmaskFastClear && mipmappedArrayThird.cmaskAddress == cmaskChainBase + 2u * 3u * CmaskLayout::Alignment + 0x2000 && mipmappedArrayThird.cmaskBytes == 4096 && mipmappedArrayThird.cmaskSlice == 2u && mipmappedArrayThird.layers == 1u && mipmappedArrayThird.address > mipmappedArrayFirst.address, "slice 2 of a mipmapped fast-clear array did not decode at addrlib's slice size and base mip 0 offset");
+    mipmappedArray.context[0x31b] = 1u << 13u;
+    mipmappedArray.context[0x207] = 1u << 18u;
+    expectFailure([&] { DecodeColorBuffer(mipmappedArray.context, 0); }, "layered view of a mipmapped color target");
+    auto tailMipmappedArray = tailMipmapped;
+    tailMipmappedArray.context[0x3b8] |= 1u;
+    expectFailure([&] { DecodeColorBuffer(tailMipmappedArray.context, 0); }, "whose mip 0 is in the packed mip tail");
+    auto oneDimensionalMipmappedSlice = mipmapped;
+    oneDimensionalMipmappedSlice.context[0x3b8] &= ~0x03000000u;
+    oneDimensionalMipmappedSlice.context[0x3b0] = (4u << 28u) | (255u << 14u);
+    oneDimensionalMipmappedSlice.context[0x31b] = (2u << 13u) | 2u;
+    expectFailure([&] { DecodeColorBuffer(oneDimensionalMipmappedSlice.context, 0); }, "mipmapped 1D color target");
+    auto dccMipmappedArray = mipmappedArray;
+    dccMipmappedArray.context[0x31c] |= 0x10000000u;
+    expectFailure([&] { DecodeColorBuffer(dccMipmappedArray.context, 0); }, "mipmapped DCC color target");
     auto smallBppMipmapped = mipmapped;
     smallBppMipmapped.context[0x31c] = (mipmapped.context[0x31c] & ~0x7cu) | 4u;
     expectFailure([&] { DecodeColorBuffer(smallBppMipmapped.context, 0); }, "8 or 16 bpp");
@@ -11380,7 +11436,7 @@ void barycentricEmulationTests() {
     for (std::uint32_t location = 0; location < 11u; ++location) crowded.push_back({location, location, false, true});
     expectFailure([&] { static_cast<void>(LayoutBarycentricEmulation(crowded, {true, false, false})); }, "exceed 32 locations");
 
-    const auto compile = [&](std::span<const std::uint32_t> code, bool barycentric, std::uint32_t secondInput = 0xffffffffu, bool builtins = false) {
+    const auto compile = [&](std::span<const std::uint32_t> code, bool barycentric, std::uint32_t secondInput = 0xffffffffu, bool builtins = false, bool runtimeBuffers = false) {
         auto queue = makeState();
         queue.context[0x1b3] = 0x2u;
         queue.context[0x1b4] = 0x2u;
@@ -11396,6 +11452,7 @@ void barycentricEmulationTests() {
         request.target.subgroupSize = 64;
         request.target.fragmentShaderBarycentricEnabled = barycentric;
         request.target.fragmentBarycentricBuiltins = builtins;
+        request.target.runtimeBufferDescriptors = runtimeBuffers;
         request.layout.pushConstantSizeBytes = 128;
         request.useCache = false;
         return Recompile(request);
@@ -11430,6 +11487,7 @@ void barycentricEmulationTests() {
     Require(decorations(fragment, spv::DecorationLocation) == std::vector<std::uint32_t>{0u}, "the emulated barycentrics were not read from location 0");
     Require(!compile(readsIj, true).barycentricEmulation.active, "a device with the extension emulated barycentrics");
     Require(!compile(interpolates, false).barycentricEmulation.active, "plain v_interp_p1/p2 lost host interpolation");
+    Require(!compile(interpolates, false, 0xffffffffu, false, true).barycentricEmulation.active, "plain v_interp_p1/p2 with run-time buffer descriptors lost host interpolation");
     Require(compile(shiftsIj, false).barycentricEmulation.active, "v_interp_p1/p2 through a changed I lost exact barycentrics");
     static constexpr std::array<std::uint32_t, 6> overwritesI{0xc8080000u, 0xc8090001u, 0x7e0002f2u, 0xf800180fu, 0x02020002u, 0xbf810000u};
     static constexpr std::array<std::uint32_t, 5> accumulatesInI{0xc8000000u, 0xc8010001u, 0xf800180fu, 0x00000000u, 0xbf810000u};
@@ -14777,6 +14835,58 @@ void ReversedBlendShaderTests() {
     expectFailure([&] { static_cast<void>(ShaderRecompiler::Recompile(both)); }, "reversed-order blending cannot be combined with dual-source blending");
 }
 
+void RunShaderValidationMessageTests() {
+#ifdef APS5_AGC_ALLOCATION_COUNT
+    AgcDriver::Graphics::State state{};
+    state.stages.path = AgcDriver::Graphics::ShaderPath::Vertex;
+    VkPhysicalDeviceSubgroupProperties subgroup{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES};
+    subgroup.supportedStages = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
+    subgroup.supportedOperations = VK_SUBGROUP_FEATURE_BASIC_BIT;
+    ShaderRecompiler::RecompileResult fragment;
+    fragment.spirv = makeModule({.fragment = true});
+    const auto count = [](auto&& action) {
+        BeginAllocationCount_nid_no_patch();
+        action();
+        return EndAllocationCount_nid_no_patch();
+    };
+    const auto countFailure = [](auto&& action) {
+        BeginAllocationCount_nid_no_patch();
+        try {
+            action();
+        } catch (const std::runtime_error&) {
+        }
+        return EndAllocationCount_nid_no_patch();
+    };
+    const auto validate = [&](ShaderRecompiler::RecompileResult& vertex, bool clip) {
+        const std::array<AgcDriver::Graphics::CompiledShader, 2> shaders{{{ShaderRecompiler::ShaderStage::Vertex, &vertex, 0}, {ShaderRecompiler::ShaderStage::Fragment, &fragment, 0}}};
+        return AgcDriver::Graphics::ValidateShaders(shaders, state, subgroup, false, false, false, false, false, false, clip);
+    };
+    const auto withCapability = [](std::vector<std::uint32_t> words, spv::Capability capability) {
+        const std::uint32_t instruction[2]{(2u << 16u) | static_cast<std::uint32_t>(spv::OpCapability), static_cast<std::uint32_t>(capability)};
+        words.insert(words.begin() + 5, std::begin(instruction), std::end(instruction));
+        return words;
+    };
+    const auto baseWords = makeModule({.parameterOutput = true});
+    ShaderRecompiler::RecompileResult vertex;
+    vertex.spirv = baseWords;
+    ShaderRecompiler::RecompileResult subgroupVertex;
+    subgroupVertex.spirv = withCapability(baseWords, spv::CapabilityGroupNonUniform);
+    ShaderRecompiler::RecompileResult clippedVertex;
+    clippedVertex.spirv = withCapability(baseWords, spv::CapabilityClipDistance);
+    ShaderRecompiler::RecompileResult memoryVertex;
+    memoryVertex.spirv = {spv::MagicNumber, 0x10300, 0, 64, 0, (2u << 16u) | static_cast<std::uint32_t>(spv::OpCapability), static_cast<std::uint32_t>(spv::CapabilityShader), (3u << 16u) | static_cast<std::uint32_t>(spv::OpMemoryModel), spv::AddressingModelLogical, spv::MemoryModelGLSL450, (5u << 16u) | static_cast<std::uint32_t>(spv::OpEntryPoint), spv::ExecutionModelFragment, 1, 0x6e69616du, 0};
+    const auto baseline = count([&] { static_cast<void>(validate(vertex, false)); });
+    const auto subgroupCount = count([&] { static_cast<void>(validate(subgroupVertex, false)); });
+    const auto clipCount = count([&] { static_cast<void>(validate(clippedVertex, true)); });
+    const std::array<AgcDriver::Graphics::CompiledShader, 2> controlShaders{{{ShaderRecompiler::ShaderStage::Fragment, &vertex, 0}, {ShaderRecompiler::ShaderStage::Fragment, &fragment, 0}}};
+    const auto rejectionBaseline = countFailure([&] { static_cast<void>(AgcDriver::Graphics::ValidateShaders(controlShaders, state, subgroup, false, false, false, false, false, false, false)); });
+    const auto memoryCount = countFailure([&] { static_cast<void>(validate(memoryVertex, false)); });
+    Require(subgroupCount == baseline, "a subgroup capability that validates built failure messages: " + std::to_string(subgroupCount) + " allocations against " + std::to_string(baseline) + " baseline allocations");
+    Require(clipCount == baseline, "a clip distance capability that validates built failure messages: " + std::to_string(clipCount) + " allocations against " + std::to_string(baseline) + " baseline allocations");
+    Require(memoryCount == rejectionBaseline, "a valid header, capability and memory model built failure messages before a later rejection: " + std::to_string(memoryCount) + " allocations against " + std::to_string(rejectionBaseline) + " rejection baseline allocations");
+#endif
+}
+
 void validationTests() {
     AgcDriver::Graphics::State state{};
     state.stages.path = AgcDriver::Graphics::ShaderPath::Vertex;
@@ -17475,6 +17585,145 @@ void commandStateTests() {
     statePipelines.clear();
 }
 
+std::atomic<bool> g_watchOptimizedAfterClear{false};
+std::atomic<std::uint32_t> g_optimizedAfterClear{0};
+
+void deferredRelinkAfterClearTests() {
+    using namespace AgcDriver::Graphics;
+    const auto saveEnv = [](const char* name) -> std::optional<std::string> {
+        if (const char* value = std::getenv(name); value != nullptr) return std::string(value);
+        return std::nullopt;
+    };
+    const auto prevNoCache = saveEnv("ANYPS5_NO_SHADER_CACHE");
+    const auto prevCacheDir = saveEnv("ANYPS5_SHADER_CACHE_DIR");
+    const auto prevJournalThreads = saveEnv("APS5_PIPELINE_JOURNAL_THREADS");
+    const auto prevJournalEntries = saveEnv("APS5_PIPELINE_JOURNAL_ENTRIES");
+    const auto prevJournalComputeEntries = saveEnv("APS5_PIPELINE_JOURNAL_COMPUTE_ENTRIES");
+    const auto prevNoJournal = saveEnv("APS5_NO_PIPELINE_JOURNAL");
+    const auto prevNoPipelineCache = saveEnv("APS5_NO_PIPELINE_CACHE");
+    const auto prevNoPipelineLto = saveEnv("APS5_NO_PIPELINE_LTO");
+    const auto root = std::filesystem::temp_directory_path() / ("aps5-deferred-relink-" + std::to_string(std::random_device{}()));
+    std::filesystem::create_directories(root);
+    struct Cleanup {
+        std::filesystem::path directory;
+        std::optional<std::string> noCache;
+        std::optional<std::string> cacheDir;
+        std::optional<std::string> journalThreads;
+        std::optional<std::string> journalEntries;
+        std::optional<std::string> journalComputeEntries;
+        std::optional<std::string> noJournal;
+        std::optional<std::string> noPipelineCache;
+        std::optional<std::string> noPipelineLto;
+        ~Cleanup() {
+            g_watchOptimizedAfterClear.store(false);
+            ShaderRecompiler::ShaderDiskCache::Shutdown();
+            const auto restore = [](const char* name, const std::optional<std::string>& value) {
+#ifdef _WIN32
+                _putenv_s(name, value ? value->c_str() : "");
+#else
+                if (value) setenv(name, value->c_str(), 1);
+                else unsetenv(name);
+#endif
+            };
+            restore("ANYPS5_NO_SHADER_CACHE", noCache);
+            restore("ANYPS5_SHADER_CACHE_DIR", cacheDir);
+            restore("APS5_PIPELINE_JOURNAL_THREADS", journalThreads);
+            restore("APS5_PIPELINE_JOURNAL_ENTRIES", journalEntries);
+            restore("APS5_PIPELINE_JOURNAL_COMPUTE_ENTRIES", journalComputeEntries);
+            restore("APS5_NO_PIPELINE_JOURNAL", noJournal);
+            restore("APS5_NO_PIPELINE_CACHE", noPipelineCache);
+            restore("APS5_NO_PIPELINE_LTO", noPipelineLto);
+            std::error_code error;
+            std::filesystem::remove_all(directory, error);
+        }
+    } cleanup{root, prevNoCache, prevCacheDir, prevJournalThreads, prevJournalEntries, prevJournalComputeEntries, prevNoJournal, prevNoPipelineCache, prevNoPipelineLto};
+#ifdef _WIN32
+    _putenv_s("ANYPS5_NO_SHADER_CACHE", "0");
+    _wputenv_s(L"ANYPS5_SHADER_CACHE_DIR", root.c_str());
+    _putenv_s("APS5_PIPELINE_JOURNAL_THREADS", "1");
+    _putenv_s("APS5_PIPELINE_JOURNAL_ENTRIES", "1");
+    _putenv_s("APS5_PIPELINE_JOURNAL_COMPUTE_ENTRIES", "1");
+    _putenv_s("APS5_NO_PIPELINE_JOURNAL", "0");
+    _putenv_s("APS5_NO_PIPELINE_CACHE", "");
+    _putenv_s("APS5_NO_PIPELINE_LTO", "");
+#else
+    setenv("ANYPS5_NO_SHADER_CACHE", "0", 1);
+    setenv("ANYPS5_SHADER_CACHE_DIR", root.string().c_str(), 1);
+    setenv("APS5_PIPELINE_JOURNAL_THREADS", "1", 1);
+    setenv("APS5_PIPELINE_JOURNAL_ENTRIES", "1", 1);
+    setenv("APS5_PIPELINE_JOURNAL_COMPUTE_ENTRIES", "1", 1);
+    setenv("APS5_NO_PIPELINE_JOURNAL", "0", 1);
+    unsetenv("APS5_NO_PIPELINE_CACHE");
+    unsetenv("APS5_NO_PIPELINE_LTO");
+#endif
+    Require(PipelineJournalEnabled(), "the journal is disabled for the deferred relink test");
+    g_watchOptimizedAfterClear.store(false);
+    g_optimizedAfterClear.store(0);
+    mock = MockVulkan{};
+    const auto functions = CommandStateLog::stateFunctions();
+    auto context = mockContext();
+    context.device = makeHandle<VkDevice>();
+    context.functions = &functions;
+    context.graphicsPipelineLibrary = true;
+    context.pipelineLinkTimeOptimization = true;
+    context.limits.framebufferNoAttachmentsSampleCounts = VK_SAMPLE_COUNT_1_BIT;
+    context.deviceProc = +[](VkDevice device, const char* name) -> PFN_vkVoidFunction {
+        if (std::strcmp(name, "vkCreateGraphicsPipelines") == 0) {
+            return reinterpret_cast<PFN_vkVoidFunction>(+[](VkDevice device, VkPipelineCache cache, std::uint32_t count, const VkGraphicsPipelineCreateInfo* infos, const VkAllocationCallbacks* allocator, VkPipeline* pipelines) -> VkResult {
+                if (g_watchOptimizedAfterClear.load(std::memory_order_acquire) && count != 0 && (infos[0].flags & VK_PIPELINE_CREATE_LINK_TIME_OPTIMIZATION_BIT_EXT) != 0) {
+                    g_optimizedAfterClear.fetch_add(1u, std::memory_order_relaxed);
+                }
+                return mockCreateGraphicsPipelines(device, cache, count, infos, allocator, pipelines);
+            });
+        }
+        return mockProc(device, name);
+    };
+    ShaderRecompiler::RecompileResult vertex, fragment;
+    vertex.spirv = makeModule({});
+    fragment.spirv = makeModule({.fragment = true});
+    vertex.variantId = 601;
+    fragment.variantId = 602;
+    const std::array<CompiledShader, 2> shaders{{{ShaderRecompiler::ShaderStage::Vertex, &vertex, 0}, {ShaderRecompiler::ShaderStage::Fragment, &fragment, PipelinePushSlotBytes}}};
+    auto cache = std::make_unique<DescriptorCache>(context);
+    context.descriptorCache = cache.get();
+    const auto layouts = DescribeSetLayouts(context, shaders);
+    const auto resources = layouts.View();
+    constexpr std::uint64_t fingerprint = 0x5eed'0000'0000'0009ull;
+    {
+        auto absent = StartPipelineJournalReplay(context, fingerprint, {});
+        Require(absent != nullptr, "the initial deferred relink replay did not start");
+        absent->Wait();
+    }
+    static_cast<void>(CachedPipeline(context, State{}, VertexInputLayout{}, resources, shaders));
+    FlushPipelineJournal();
+    WaitForOptimizedPipelines(context.device);
+    Require(PipelineLibraryCountersOf(context.device).optimized == 1u, "deferred relink test requires pipeline link-time optimization enabled");
+    ClearCachedPipelines(context.device);
+    auto replay = StartPipelineJournalReplay(context, fingerprint, {});
+    Require(replay != nullptr, "the deferred relink replay did not start");
+    replay->Wait();
+    Require(PipelineJournalTotals().replayedGraphics == 1u, "the deferred relink test did not replay the recorded graphics pipeline");
+    const auto storeBefore = PipelineStoreTotals();
+    auto replayed = CachedPipeline(context, State{}, VertexInputLayout{}, resources, shaders);
+    const auto storeAfter = PipelineStoreTotals();
+    Require(replayed != nullptr && storeAfter.hits == storeBefore.hits + 1u && !replayed->Optimized(), "the replayed pipeline did not hit the cache with a deferred optimized relink");
+    ClearCachedPipelines(context.device);
+    g_watchOptimizedAfterClear.store(true, std::memory_order_release);
+    CommandState tracker;
+    tracker.Begin(makeHandle<VkCommandBuffer>());
+    replayed->Continue(tracker, State{});
+    WaitForOptimizedPipelines(context.device);
+    const auto lateLinks = g_optimizedAfterClear.load(std::memory_order_acquire);
+    replayed.reset();
+    ClearPipelineLibraries(context.device);
+    context.descriptorCache = nullptr;
+    cache.reset();
+    CommandStateLog::stateLog.clear();
+    CommandStateLog::statePipelines.clear();
+    Require(lateLinks == 0u, "a deferred optimized relink ran after ClearPipelineLibraries destroyed its libraries");
+    Require(mock.live == 0, "deferred relink after clear leaked Vulkan objects");
+}
+
 int main(int argc, char** argv) {
 #ifdef _WIN32
     _putenv_s("APS5_PIN_WAIT_MS", "200");
@@ -17514,9 +17763,27 @@ int main(int argc, char** argv) {
             return 77;
 #endif
         }
+        if (argc == 2 && std::string_view(argv[1]) == "--shader-validation-message-free") {
+#ifdef APS5_AGC_ALLOCATION_COUNT
+            RunShaderValidationMessageTests();
+            return 0;
+#else
+            std::fputs("the allocation counter is not built into this binary\n", stderr);
+            return 77;
+#endif
+        }
         if (argc == 2 && std::string_view(argv[1]) == "--texture-descriptor-message-free") {
 #ifdef APS5_AGC_ALLOCATION_COUNT
             RunGuestTextureResourceMessageTests();
+            return 0;
+#else
+            std::fputs("the allocation counter is not built into this binary\n", stderr);
+            return 77;
+#endif
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--texture-tiling-message-free") {
+#ifdef APS5_AGC_ALLOCATION_COUNT
+            RunTextureTilingMessageTests();
             return 0;
 #else
             std::fputs("the allocation counter is not built into this binary\n", stderr);
@@ -17588,6 +17855,11 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "--pipeline-library-clear-waits-for-build") {
             pipelineLibraryClearWaitsForBuildTests();
             std::cout << "pipeline library clear waits for active part builds\n";
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--pipeline-library-deferred-relink-after-clear") {
+            deferredRelinkAfterClearTests();
+            std::cout << "deferred optimized relink is skipped after pipeline libraries are cleared\n";
             return 0;
         }
 #if defined(_WIN32) || defined(__APPLE__)

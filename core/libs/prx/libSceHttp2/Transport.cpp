@@ -506,7 +506,7 @@ struct Request::State {
         const int decision = state.InvokeCallback(*state.callbackLock, [&] {
             return state.settings.sslCallback(context, errors, certificates, count, state.settings.sslArgument);
         });
-        return decision == 0 ? 0 : -1;
+        return decision;
     }
 
     void ReceiveCookie(std::string_view value) {
