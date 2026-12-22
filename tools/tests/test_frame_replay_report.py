@@ -175,6 +175,22 @@ class WarmPassSummaryTests(unittest.TestCase):
                 self.assertEqual(report.main([str(result)]), 2)
             self.assertIn("native replay result has no passes", errors.getvalue())
 
+    def test_command_line_names_the_replay_file_in_decode_errors(self):
+        with tempfile.TemporaryDirectory() as directory:
+            result = Path(directory) / "replay.json"
+            cases = (
+                (b"{x}", "invalid replay JSON: Expecting property name enclosed in double quotes"),
+                (b"\xff\x00\x01", "'utf-8' codec can't decode"),
+            )
+            for contents, message in cases:
+                with self.subTest(contents=contents):
+                    result.write_bytes(contents)
+                    errors = io.StringIO()
+                    with contextlib.redirect_stderr(errors):
+                        self.assertEqual(report.main([str(result)]), 2)
+                    self.assertIn(str(result), errors.getvalue())
+                    self.assertIn(message, errors.getvalue())
+
 
 class FrameReplayReportTests(unittest.TestCase):
     def test_bad_saved_metrics_do_not_break_other_observations(self):

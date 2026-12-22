@@ -672,8 +672,11 @@ def main(argv=None):
             raise ValueError("native replay result must be one JSON object")
         print(json.dumps(warm_pass_summary(native)) if args.json else warm_pass_summary_line(native))
         return 0
-    except (OSError, ValueError) as error:
+    except OSError as error:
         print(f"frame_replay_report: {error}", file=sys.stderr)
+        return 2
+    except ValueError as error:
+        print(f"frame_replay_report: {args.result}: {error}", file=sys.stderr)
         return 2
 
 
