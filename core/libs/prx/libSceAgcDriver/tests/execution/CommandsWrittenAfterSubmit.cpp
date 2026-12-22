@@ -36,6 +36,7 @@ constexpr std::size_t GateOffset = 0;
 constexpr std::size_t RootOffset = 0x4000;
 constexpr std::size_t GraphicsGateOffset = 0x5000;
 constexpr std::size_t GraphicsOffset = 0x6000;
+constexpr std::size_t NestedOffset = 0x7000;
 constexpr std::size_t LabelOffset = 0x8000;
 constexpr std::size_t AwaitedOffset = 0x8100;
 constexpr std::uint32_t ComputeQueue = 0x20;
@@ -265,10 +266,76 @@ void RunLaterWait(StoreProgram& program, const GuestBlock& memory, bool submitte
     std::printf("%s: correct\n", name.c_str());
 }
 
+enum class FinishedStore { BeforeRewind, RewrittenBeforeRewind, RewrittenNested };
+
+void RunWaitAfterFinished(StoreProgram* program, const GuestBlock& memory, FinishedStore kind) {
+    const std::string name = kind == FinishedStore::BeforeRewind ? "a wait after a finished store ahead of a REWIND"
+        : kind == FinishedStore::RewrittenBeforeRewind ? "a wait after a finished store of rewritten commands ahead of a REWIND"
+                                                       : "a wait after a finished store of a changed buffer inside rewritten commands";
+    const std::atomic_ref<std::uint32_t> passed(*memory.Dwords(LabelOffset));
+    const std::atomic_ref<std::uint32_t> awaited(*memory.Dwords(AwaitedOffset));
+    const std::atomic_ref<std::uint32_t> control(memory.Dwords(GateOffset)[1]);
+    passed.store(0);
+    awaited.store(0);
+    Words gate;
+    Append(gate, 0x59, {0u});
+    memory.Put(GateOffset, gate);
+    const auto unwritten = [](Words packet) {
+        packet[0] = 0xc0031000u;
+        return packet;
+    };
+    const auto store = WriteWord(memory.At(AwaitedOffset), 1u);
+    Words root;
+    std::size_t storeAt = 0;
+    auto stored = store;
+    if (kind == FinishedStore::RewrittenNested) {
+        memory.Put(NestedOffset, unwritten(store));
+        root = WriteWord(memory.At(NestedOffset), store[0]);
+        storeAt = root.size();
+        stored = WriteWord(memory.At(LabelOffset + 32), 1u);
+        const auto changed = unwritten(stored);
+        root.insert(root.end(), changed.begin(), changed.end());
+        Append(root, 0x3f, {Low(memory.At(NestedOffset)), High(memory.At(NestedOffset)), static_cast<std::uint32_t>(store.size())});
+    } else {
+        root = kind == FinishedStore::BeforeRewind ? store : unwritten(store);
+        Append(root, 0x59, {RewindValid});
+    }
+    const auto after = WriteWord(memory.At(LabelOffset), After);
+    root.insert(root.end(), after.begin(), after.end());
+    memory.Put(RootOffset, root);
+    if (program == nullptr) {
+        SubmitGraphics(memory.Dwords(RootOffset), root.size());
+    } else {
+        BuildStore(*program, {stored[0], stored[1], stored[2], stored[3]});
+        SubmitGraphics(memory.Dwords(GateOffset), gate.size());
+        SubmitGraphics(memory.Dwords(RootOffset), root.size());
+        SubmitStoreThenRelease(*program, memory.At(RootOffset) + storeAt * sizeof(std::uint32_t), memory.At(GateOffset) + sizeof(std::uint32_t));
+    }
+    const bool finished = AwaitLabel(memory.Dwords(LabelOffset)) == After;
+    AgcDriverWaitIdle_nid_postfix();
+    if (!finished || awaited.load() != 1u) throw std::runtime_error(name + ": the store did not run");
+
+    passed.store(0);
+    control.store(0);
+    Words later;
+    Append(later, 0x3c, {0x13u, Low(memory.At(AwaitedOffset)), High(memory.At(AwaitedOffset)), 1u, 0xffffffffu, 10u});
+    later.insert(later.end(), after.begin(), after.end());
+    memory.Put(GraphicsOffset, later);
+    SubmitGraphics(memory.Dwords(GateOffset), gate.size());
+    SubmitGraphics(memory.Dwords(GraphicsOffset), later.size());
+    awaited.store(0);
+    control.store(RewindValid);
+    const auto seen = AwaitLabel(memory.Dwords(LabelOffset));
+    awaited.store(1u);
+    AgcDriverWaitIdle_nid_postfix();
+    if (seen != After) throw std::runtime_error(name + ": the wait was satisfied at its submission but did not pass, as the finished store still counted");
+    std::printf("%s: correct\n", name.c_str());
+}
+
 int RunAll() {
     if (!OpenVulkanTestDevice()) return VulkanTestSkipped;
     const GuestBlock memory;
-    static std::array<StoreProgram, 6> programs;
+    static std::array<StoreProgram, 8> programs;
     const auto label = memory.At(LabelOffset);
     const auto before = WriteWord(label, Before);
     const auto after = WriteWord(label, After);
@@ -295,10 +362,13 @@ int RunAll() {
             AgcDriverWaitIdle_nid_postfix();
         }
     }
-    const std::array<std::function<void()>, 3> waits{
+    const std::array<std::function<void()>, 6> waits{
         [&] { RunComputeWait(programs[cases.size()], memory); },
         [&] { RunLaterWait(programs[cases.size() + 1], memory, false); },
         [&] { RunLaterWait(programs[cases.size() + 2], memory, true); },
+        [&] { RunWaitAfterFinished(nullptr, memory, FinishedStore::BeforeRewind); },
+        [&] { RunWaitAfterFinished(&programs[cases.size() + 3], memory, FinishedStore::RewrittenBeforeRewind); },
+        [&] { RunWaitAfterFinished(&programs[cases.size() + 4], memory, FinishedStore::RewrittenNested); },
     };
     for (const auto& run : waits) {
         try {
