@@ -15,6 +15,7 @@
 #include <source_location>
 #include <stdexcept>
 #include <unordered_map>
+#include <vector>
 
 namespace {
 
@@ -157,6 +158,34 @@ void FirstArcTwoAcceptsAnySecondArc() {
     Require(allocations.empty());
 }
 
+void RegisteredFieldKeepsOwnedObject() {
+    OBJ_cleanup_nid_disambig1_nid_postfix();
+    const int nid = OBJ_create_nid_disambig1_nid_postfix("1.3.6.1.4.1.99999.77", "aps5-name-own", nullptr);
+    Require(nid >= LibreSsl3::ObjectCount);
+    LibreSslX509Name* name = MakeName();
+    Require(Add(name, "aps5-name-own", Asn1Utf8String, "x", -1, -1) == 1);
+    Require(ObjectOf(name, 0)->nid == nid);
+    const int length = ObjectOf(name, 0)->length;
+    const std::vector<unsigned char> encoding(ObjectOf(name, 0)->data, ObjectOf(name, 0)->data + length);
+    OBJ_cleanup_nid_disambig1_nid_postfix();
+    Require(ObjectOf(name, 0)->nid == nid);
+    Require(ObjectOf(name, 0)->length == length);
+    Require(std::memcmp(ObjectOf(name, 0)->data, encoding.data(), static_cast<std::size_t>(length)) == 0);
+    FreeName(name);
+    Require(allocations.empty());
+}
+
+void ArbitraryPrecisionArcExtension() {
+    LibreSslX509Name* name = MakeName();
+    Require(Add(name, "2.5.18446744073709551616", Asn1Utf8String, "x", -1, -1) == 1);
+    Require(ObjectOf(name, 0)->length == 11);
+    Require(ObjectOf(name, 0)->data[0] == 0x55);
+    Require(ObjectOf(name, 0)->data[10] == 0x00);
+    Require((ObjectOf(name, 0)->data[1] & 0x80) == 0x80);
+    FreeName(name);
+    Require(allocations.empty());
+}
+
 void SetIncrementIsFailureAtomic() {
     LibreSslX509Name* name = MakeName();
     Require(Add(name, "CN", MbstringUtf8, "a", -1, 0) == 1);
@@ -215,6 +244,8 @@ int main() {
     ApplicationHeapRegister_nid_no_patch(api.data());
     SetIncrementIsFailureAtomic();
     FirstArcTwoAcceptsAnySecondArc();
+    RegisteredFieldKeepsOwnedObject();
+    ArbitraryPrecisionArcExtension();
 
     Require(X509_NAME_add_entry_by_txt_nid_postfix(nullptr, "CN", MbstringUtf8,
         reinterpret_cast<const unsigned char*>("x"), 1, -1, -1) == 0);
@@ -226,7 +257,7 @@ int main() {
         Require(false);
     } catch (const std::invalid_argument&) {
     }
-    for (const char* field : {"", "3.1", "1", "bogus", "1.2.x"}) {
+    for (const char* field : {"", "3.1", "1", "bogus", "1.2.x", "1.2.", "1..2", "1.2 3", "1 2.3"}) {
         Require(X509_NAME_add_entry_by_txt_nid_postfix(name, field, Asn1Utf8String,
             reinterpret_cast<const unsigned char*>("x"), 1, -1, -1) == 0);
         Require(name->entries->num == 0);
@@ -349,6 +380,18 @@ int main() {
     FreeName(name);
 
     name = MakeName();
+    Require(Add(name, "C", MbstringUtf8, "US", -1, -1) == 1);
+    Require(ValueOf(name, 0)->type == Asn1PrintableString);
+    Require(SameBytes(ValueOf(name, 0), "US", 2));
+    const unsigned char embeddedNul[] = {'U', 0};
+    Require(X509_NAME_add_entry_by_txt_nid_postfix(name, "C", MbstringAsc, embeddedNul, 2, -1, -1) == 0);
+    Require(X509_NAME_add_entry_by_txt_nid_postfix(name, "CN", Asn1AppChoose,
+        reinterpret_cast<const unsigned char*>("@"), 0, -1, -1) == 1);
+    Require(ValueOf(name, 1)->type == Asn1PrintableString);
+    Require(ValueOf(name, 1)->length == 0);
+    FreeName(name);
+
+    name = MakeName();
     Require(Add(name, "CN", Asn1Ia5String, "abc", -1, -1) == 1);
     Require(ValueOf(name, 0)->type == Asn1Ia5String);
     Require(SameBytes(ValueOf(name, 0), "abc", 3));
@@ -405,11 +448,6 @@ int main() {
     static const unsigned char hugeData[] = {0x55, 0x90, 0x80, 0x80, 0x80, 0x00};
     Require(ObjectOf(name, 3)->length == static_cast<std::int32_t>(sizeof(hugeData)));
     Require(std::memcmp(ObjectOf(name, 3)->data, hugeData, sizeof(hugeData)) == 0);
-    Require(Add(name, "2.5.18446744073709551616", Asn1Utf8String, "x", -1, -1) == 1);
-    Require(ObjectOf(name, 4)->length == 11);
-    Require(ObjectOf(name, 4)->data[0] == 0x55);
-    Require(ObjectOf(name, 4)->data[10] == 0x00);
-    Require((ObjectOf(name, 4)->data[1] & 0x80) == 0x80);
     Require(Add(name, "3.1", Asn1Utf8String, "x", -1, -1) == 0);
     Require(Add(name, "1.40", Asn1Utf8String, "x", -1, -1) == 0);
     FreeName(name);

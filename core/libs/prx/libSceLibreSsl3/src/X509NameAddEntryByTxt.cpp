@@ -1,5 +1,6 @@
 #include "prx/libSceLibreSsl3/libSceLibreSsl3.hpp"
 #include "prx/libSceLibreSsl3/include/Objects.hpp"
+#include "prx/libSceLibreSsl3/include/X509.hpp"
 #include "prx/libSceLibreSsl/include/Error.hpp"
 #include "prx/libSceLibreSsl/include/ObjectTable.hpp"
 #include "prx/libc/include/Api.hpp"
@@ -10,6 +11,7 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <new>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -223,6 +225,7 @@ int Utf8Putc(unsigned char* text, int length, unsigned long value) {
 bool IsPrintable(unsigned long value) {
     if (value > 0x7f) return false;
     const auto character = static_cast<int>(value);
+    if (character == 0) return false;
     if (character >= 'a' && character <= 'z') return true;
     if (character >= 'A' && character <= 'Z') return true;
     if (character >= '0' && character <= '9') return true;
@@ -275,11 +278,11 @@ const StringType* FindStringType(int nid) {
 }
 
 int PrintableType(const unsigned char* bytes, int length) {
-    if (length <= 0) length = -1;
+    if (length < 0) length = -1;
     if (!bytes) return Asn1PrintableString;
     bool ia5 = false;
     bool t61 = false;
-    while (*bytes && length-- != 0) {
+    while (length-- != 0 && *bytes) {
         const int character = *bytes++;
         if (!((character >= 'a' && character <= 'z') || (character >= 'A' && character <= 'Z') ||
               (character >= '0' && character <= '9') || character == ' ' || character == '\'' ||
@@ -400,9 +403,12 @@ bool SetByNid(Asn1String* value, int nid, const unsigned char* bytes, int len, i
     }
     value->type = outputType;
     if (input == output) return ASN1_STRING_set_nid_postfix(value, bytes, len) != 0;
+    std::vector<unsigned char> inputCopy;
+    if (len > 0) inputCopy.assign(bytes, bytes + len);
+    const unsigned char* stable = inputCopy.empty() ? bytes : inputCopy.data();
     int outputLength = 0;
     if (output == Format::Utf8) {
-        if (Traverse(bytes, len, input, [&outputLength](unsigned long character) {
+        if (Traverse(stable, len, input, [&outputLength](unsigned long character) {
                 const int size = Utf8Putc(nullptr, 0, character);
                 if (size < 0 || outputLength > std::numeric_limits<int>::max() - size) return false;
                 outputLength += size;
@@ -412,7 +418,7 @@ bool SetByNid(Asn1String* value, int nid, const unsigned char* bytes, int len, i
             return false;
         }
     } else {
-        const std::int64_t width = output == Format::Bmp ? 2 : 4;
+        const std::int64_t width = output == Format::Bmp ? 2 : output == Format::Universal ? 4 : 1;
         const std::int64_t total = static_cast<std::int64_t>(characters) * width;
         if (total > std::numeric_limits<int>::max()) {
             PutAsn1Error(AllocationFailure);
@@ -430,7 +436,7 @@ bool SetByNid(Asn1String* value, int nid, const unsigned char* bytes, int len, i
     data[outputLength] = 0;
     auto* cursor = data;
     auto* const end = data + outputLength;
-    Traverse(bytes, len, input, [&cursor, end, output](unsigned long character) {
+    const int converted = Traverse(stable, len, input, [&cursor, end, output](unsigned long character) {
         switch (output) {
         case Format::Ascii:
             *cursor++ = static_cast<unsigned char>(character);
@@ -451,6 +457,13 @@ bool SetByNid(Asn1String* value, int nid, const unsigned char* bytes, int len, i
         }
         return true;
     });
+    if (converted < 0 || cursor != end) {
+        free_nid_postfix(data);
+        value->data = nullptr;
+        value->length = 0;
+        PutAsn1Error(IllegalCharacters);
+        return false;
+    }
     return true;
 }
 
@@ -520,37 +533,42 @@ private:
 
 std::vector<unsigned char> TextContent(const char* text) {
     std::vector<unsigned char> content;
-    std::size_t remaining = std::strlen(text);
-    if (remaining == 0) return content;
     const char* next = text;
-    int character = static_cast<signed char>(*next++);
-    if (character < '0' || character > '2') {
+    const char* const end = text + std::strlen(text);
+    if (next == end) return content;
+    const int first = static_cast<signed char>(*next++) - '0';
+    if (first < 0 || first > 2) {
         PutAsn1Error(FirstNumberTooLarge);
         return {};
     }
-    --remaining;
-    const int first = character - '0';
-    if (remaining == 0) {
+    if (next == end) {
         PutAsn1Error(MissingSecondNumber);
         return {};
     }
-    character = static_cast<signed char>(*next++);
-    --remaining;
-    while (remaining > 0) {
-        if (character != '.' && character != ' ') {
-            PutAsn1Error(InvalidSeparator);
+    const char separator = *next++;
+    if (separator != '.' && separator != ' ') {
+        PutAsn1Error(InvalidSeparator);
+        return {};
+    }
+    for (;;) {
+        if (next == end) {
+            PutAsn1Error(InvalidDigit);
             return {};
         }
         Number number(0);
-        while (remaining > 0) {
-            --remaining;
-            character = static_cast<signed char>(*next++);
-            if (character == ' ' || character == '.') break;
+        bool digits = false;
+        while (next != end && *next != separator) {
+            const char character = *next++;
             if (character < '0' || character > '9') {
                 PutAsn1Error(InvalidDigit);
                 return {};
             }
+            digits = true;
             number.MultiplyAdd(10, static_cast<std::uint32_t>(character - '0'));
+        }
+        if (!digits) {
+            PutAsn1Error(InvalidDigit);
+            return {};
         }
         if (content.empty()) {
             if (first < 2 && number.Small() >= 40) {
@@ -575,6 +593,8 @@ std::vector<unsigned char> TextContent(const char* text) {
         }
         for (std::size_t index = groups.size(); index-- > 1;) content.push_back(groups[index] | 0x80);
         content.push_back(groups[0]);
+        if (next == end) break;
+        ++next;
     }
     return content;
 }
@@ -648,8 +668,15 @@ ResolvedObject ResolveField(const char* field) {
     int nid = OBJ_sn2nid_nid_postfix(field);
     const LibreSslAsn1Object* object = nullptr;
     if (nid != 0) {
-        object = LibreSslAddedObjectByNid_nid_no_patch(nid);
-        if (!object) object = TableObject(nid);
+        if (nid >= LibreSsl3::ObjectCount) {
+            Asn1Object_nid_no_patch* copy = LibreSsl3::DuplicateRegisteredObject(nid);
+            if (!copy) return resolved;
+            resolved.object = reinterpret_cast<const LibreSslAsn1Object*>(copy);
+            resolved.nid = nid;
+            resolved.owned = true;
+            return resolved;
+        }
+        object = TableObject(nid);
     } else {
         nid = LookupName(field);
         if (nid != 0) object = TableObject(nid);
@@ -783,10 +810,15 @@ int AddEntry(LibreSslX509Name* name, LibreSslX509NameEntry* entry, int loc, int 
     }
     std::vector<std::pair<LibreSslX509NameEntry*, int>> staged;
     if (increment) {
-        staged.reserve(static_cast<std::size_t>(count - loc));
-        for (int index = loc; index < count; ++index) {
-            LibreSslX509NameEntry* following = EntryAt(stack, index, function);
-            staged.emplace_back(following, Increment(following->set, function));
+        try {
+            staged.reserve(static_cast<std::size_t>(count - loc));
+            for (int index = loc; index < count; ++index) {
+                LibreSslX509NameEntry* following = EntryAt(stack, index, function);
+                staged.emplace_back(following, Increment(following->set, function));
+            }
+        } catch (const std::bad_alloc&) {
+            PutX509Error(AllocationFailure);
+            return 0;
         }
     }
     if (!InsertEntry(stack, entry, loc, function)) {
@@ -797,6 +829,7 @@ int AddEntry(LibreSslX509Name* name, LibreSslX509NameEntry* entry, int loc, int 
     ReleaseCanonical(name);
     entry->set = set;
     for (const auto& [following, value] : staged) following->set = value;
+    if (name->bytes) LibreSsl3ReencodeX509Name_nid_no_patch(name);
     return 1;
 }
 
