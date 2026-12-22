@@ -7365,6 +7365,51 @@ void verifyImageTableKeyBounds() {
         require(snapshot.keys == 64u && snapshot.records == 64u && !snapshot.outside && snapshot.codes.size() == 64u && std::none_of(snapshot.codes.begin(), snapshot.codes.end(), [](std::uint32_t code) { return (code & Abi::PoisonFlag) != 0u; }), "image table key bounds: masking UMax32(FindILsb32, 40) by 63 did not capture key 63");
         require(TableCovered(compiled.regions, heap[63].data(), sizeof(heap[63])), "image table key bounds: masked UMax32(FindILsb32, 40) key 63 record was not captured");
     }
+    {
+        FillTableSrt(guest, heap.data(), 32u, 128u);
+        const auto bareOrPlan = GetResourcePlan(TableRequest(wholeWith({0x7e007500u, 0x380000a1u}), userData));
+        const auto bareOrColumn = columnOf(*bareOrPlan);
+        require(bareOrColumn.maxKey == 64u && Abi::KeyRecords(bareOrColumn.maxKey, bareOrColumn.stride) == 65u, "image table key bounds: bare FindILsb32 OR 33 must stay bounded to 64");
+        const auto clampedOrCode = wholeWith({0x7e007500u, 0x380000a1u, 0x260000ffu, 95u});
+        const auto clampedOrRequest = TableRequest(clampedOrCode, userData);
+        const auto clampedOrPlan = GetResourcePlan(clampedOrRequest);
+        const auto clampedOrColumn = columnOf(*clampedOrPlan);
+        require(clampedOrColumn.maxKey == 95u && Abi::KeyRecords(clampedOrColumn.maxKey, clampedOrColumn.stride) == 96u, "image table key bounds: clamping FindILsb32 OR 33 by 95 must keep key 95 reachable");
+        const auto compiledOr = CompileTable(clampedOrRequest);
+        const auto& orSnapshot = compiledOr.capture->snapshot.tables.tables.at(0);
+        require(orSnapshot.keys == 96u && orSnapshot.records == 96u && !orSnapshot.outside && orSnapshot.codes.size() == 96u && std::none_of(orSnapshot.codes.begin(), orSnapshot.codes.end(), [](std::uint32_t code) { return (code & Abi::PoisonFlag) != 0u; }), "image table key bounds: clamping FindILsb32 OR 33 by 95 did not capture key 95");
+        require(TableCovered(compiledOr.regions, heap[95].data(), sizeof(heap[95])), "image table key bounds: clamped FindILsb32 OR 33 key 95 record was not captured");
+    }
+    {
+        FillTableSrt(guest, heap.data(), 32u, 128u);
+        const auto code = wholeWith({0x7d8a0080u, 0x7e007500u, 0x360000c0u, 0x7e027501u, 0x380202a1u, 0x02000300u, 0x260000ffu, 95u});
+        const auto request = TableRequest(code, userData);
+        const auto plan = GetResourcePlan(request);
+        const auto column = columnOf(*plan);
+        require(column.maxKey == 95u && Abi::KeyRecords(column.maxKey, column.stride) == 96u, "image table key bounds: clamping SelectU32(FindILsb32 & 64, FindILsb32 | 33) by 95 must keep key 95 reachable");
+        const auto compiled = CompileTable(request);
+        const auto& snapshot = compiled.capture->snapshot.tables.tables.at(0);
+        require(snapshot.keys == 96u && snapshot.records == 96u && !snapshot.outside && snapshot.codes.size() == 96u && std::none_of(snapshot.codes.begin(), snapshot.codes.end(), [](std::uint32_t code) { return (code & Abi::PoisonFlag) != 0u; }), "image table key bounds: clamping SelectU32(FindILsb32 & 64, FindILsb32 | 33) by 95 did not capture key 95");
+        require(TableCovered(compiled.regions, heap[95].data(), sizeof(heap[95])), "image table key bounds: clamped SelectU32 key 95 record was not captured");
+    }
+    {
+        FillTableSrt(guest, heap.data(), 32u, 128u);
+        const auto bareShiftPlan = GetResourcePlan(TableRequest(wholeWith({0x7e007500u, 0x34000081u}), userData));
+        const auto bareShiftColumn = columnOf(*bareShiftPlan);
+        require(bareShiftColumn.maxKey == 62u && Abi::KeyRecords(bareShiftColumn.maxKey, bareShiftColumn.stride) == 63u, "image table key bounds: bare FindILsb32 shifted left by 1 must stay bounded to 62");
+        const auto clampedShiftPlan = GetResourcePlan(TableRequest(wholeWith({0x7e007500u, 0x34000081u, 0x260000ffu, 95u}), userData));
+        const auto clampedShiftColumn = columnOf(*clampedShiftPlan);
+        require(clampedShiftColumn.maxKey == 95u && Abi::KeyRecords(clampedShiftColumn.maxKey, clampedShiftColumn.stride) == 96u, "image table key bounds: clamping FindILsb32 << 1 by 95 must keep key 95 reachable");
+        const auto shiftedAddPlan = GetResourcePlan(TableRequest(wholeWith({0x7e007500u, 0x34000081u, 0x4a000081u, 0x260000ffu, 95u}), userData));
+        const auto shiftedAddColumn = columnOf(*shiftedAddPlan);
+        require(shiftedAddColumn.maxKey == 95u && Abi::KeyRecords(shiftedAddColumn.maxKey, shiftedAddColumn.stride) == 96u, "image table key bounds: clamping (FindILsb32 << 1) + 1 by 95 must keep key 95 reachable");
+        const auto sumClampedPlan = GetResourcePlan(TableRequest(wholeWith({0x7e007500u, 0x7e027501u, 0x4a000101u, 0x260000ffu, 95u}), userData));
+        const auto sumClampedColumn = columnOf(*sumClampedPlan);
+        require(sumClampedColumn.maxKey == 95u && Abi::KeyRecords(sumClampedColumn.maxKey, sumClampedColumn.stride) == 96u, "image table key bounds: clamping FindILsb32 + FindILsb32 by 95 must keep key 95 reachable");
+        const auto addOneClampedPlan = GetResourcePlan(TableRequest(wholeWith({0x7e007500u, 0x4a000081u, 0x260000c0u}), userData));
+        const auto addOneClampedColumn = columnOf(*addOneClampedPlan);
+        require(addOneClampedColumn.maxKey == 32u && Abi::KeyRecords(addOneClampedColumn.maxKey, addOneClampedColumn.stride) == 33u, "image table key bounds: clamping FindILsb32 + 1 by 64 must stay bounded to 32");
+    }
 }
 
 void verifyImageTableRegistrationResult() {
