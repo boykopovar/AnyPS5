@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #ifndef PNGCBAPI
 #define PNGCBAPI APS5_VABI
 #endif
@@ -524,6 +525,31 @@ void BenignError() {
     Require(writePng == nullptr && GuestPngJumpCount_nid_no_patch() == 0, "benign write destroy releases jump record");
 }
 
+void ConvertFromTimeT() {
+    struct Case {
+        time_t seconds;
+        png_time expected;
+    };
+    const std::array<Case, 3> cases{{
+        {0, {1970, 1, 1, 0, 0, 0}},
+        {1709210096, {2024, 2, 29, 12, 34, 56}},
+        {2223417599, {2040, 6, 15, 23, 59, 59}},
+    }};
+    for (const auto& item : cases) {
+        png_time actual{};
+        png_convert_from_time_t_nid_postfix(&actual, item.seconds);
+        Require(actual.year == item.expected.year, "convert from time_t year");
+        Require(actual.month == item.expected.month, "convert from time_t month");
+        Require(actual.day == item.expected.day, "convert from time_t day");
+        Require(actual.hour == item.expected.hour, "convert from time_t hour");
+        Require(actual.minute == item.expected.minute, "convert from time_t minute");
+        Require(actual.second == item.expected.second, "convert from time_t second");
+    }
+    png_time sentinel{2000, 7, 4, 5, 6, 7};
+    png_convert_from_time_t_nid_postfix(&sentinel, 0);
+    Require(sentinel.year == 1970 && sentinel.month == 1 && sentinel.day == 1 && sentinel.hour == 0 && sentinel.minute == 0 && sentinel.second == 0, "convert from time_t overwrites every field");
+}
+
 }
 
 int main() {
@@ -544,5 +570,6 @@ int main() {
     ChunkWarning();
     ChunkBenignError();
     BenignError();
+    ConvertFromTimeT();
     return 0;
 }
