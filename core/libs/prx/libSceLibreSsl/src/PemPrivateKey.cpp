@@ -173,7 +173,14 @@ void* Pkcs8ToKey(const LibreSsl::Pkcs8Key& info, const char* function) {
     }
     EVP_PKEY_set1_RSA_nid_postfix(pkey, nullptr);
     const unsigned char* key = info.key;
-    if (!DecodeOldRsaKey(pkey, &key, info.keyLength, function)) {
+    bool decoded = false;
+    try {
+        decoded = DecodeOldRsaKey(pkey, &key, info.keyLength, function);
+    } catch (...) {
+        EVP_PKEY_free_nid_postfix(pkey);
+        throw;
+    }
+    if (!decoded) {
         PutError(EvpLibrary, ReasonPrivateKeyDecodeError);
         EVP_PKEY_free_nid_postfix(pkey);
         return nullptr;

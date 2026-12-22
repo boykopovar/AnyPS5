@@ -179,6 +179,7 @@ int ReadHeader(std::span<const unsigned char> input, Header& header) {
     std::uint64_t length = first & 0x7f;
     if (first & 0x80) {
         std::size_t count = first & 0x7f;
+        if (count == 0x7f) return BadObjectHeader;
         if (input.size() - header.headerLength < count) return HeaderTooLong;
         while (count != 0 && input[header.headerLength] == 0) {
             ++header.headerLength;

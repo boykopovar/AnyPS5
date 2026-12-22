@@ -295,7 +295,12 @@ int APS5_VABI pthread_mutexattr_getkind_np_nid_postfix(PthreadMutexattr attr) {
         *__error_nid_postfix() = POSIX_EINVAL;
         return -1;
     }
-    return static_cast<int>(attr->type);
+    MutexType type{};
+    if (!GuestCopyIn_nid_no_patch(&type, &attr->type, sizeof(type))) {
+        *__error_nid_postfix() = PosixThread::GUEST_EFAULT;
+        return -1;
+    }
+    return static_cast<int>(type);
 }
 
 int APS5_VABI scePthreadMutexattrGettype(const PthreadMutexattr* attr, int* type) {
