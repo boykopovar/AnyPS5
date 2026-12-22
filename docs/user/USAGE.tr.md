@@ -25,21 +25,19 @@ Bir tarayıcı veya antivirüs indirmeyi engellerse, engelli bırakın. Sürüm 
 
 ## Girdi ve dönüştürme
 
-Relinker paket dosyalarını çıkarmaz ve şifrelerini çözmez. Çıkarılmış, şifresi çözülmüş bir ELF çalıştırılabilir dosyasına ve onunla gelen modüllere ihtiyaç duyar.
+Relinker, hem çalıştırılabilir dosyaları (`eboot.bin`) hem de PRX modüllerini ELF veya fSELF biçiminde doğrudan okur. İki biçimi birlikte kullanabilirsiniz. Biçim dosya içeriğinden belirlenir. Relinker paketleri açmaz ve şifre çözmez.
 
-### SELF boyut sınırı
+### fSELF boyut sınırı
 
-SELF açıcı, toplamda 64 MiB'tan fazla hizalama dolgusu gerektiren bir kapsayıcıyı reddeder. Bunu çıktı arabelleğini ayırmadan önce kontrol eder. Sınır, segment verisini değil, dosyaya bağlı ve boş segmentlerdeki dolguyu sayar. Reddederse girdiniz ve var olan çıktı dosyası olduğu gibi kalır.
+Relinker, segmentleri hizalamak için toplam 64 MiB’tan fazla dolgu gerektiren fSELF dosyalarını reddeder. Segment verileri bu sınıra dahil değildir.
 
 ### Dosyaları nereye koymalı
 
-Temiz bir ELF çalıştırılabilir dosyası kullanın. Onunla gelen ELF modüllerini girdi çalıştırılabilir dosyasının yanındaki `sce_module/`, `sce_modules/` veya `prx/` klasörüne ya da `--sce-module-path <path>` ile seçilen üst dizinin altına koyun.
+Birlikte gelen PRX modüllerini girdi çalıştırılabilir dosyasının yanındaki `sce_module/`, `sce_modules/` veya `prx/` klasörüne ya da `--sce-module-path <path>` ile seçilen üst dizinin altına koyun.
 
 - `--sce-module-path` mutlak yolları ve geçerli çalışma dizinine göre göreli yolları kabul eder. `sce_module` dizininin kendisini değil, üst dizini verin.
 - Yalnızca modül dizinlerinin doğrudan içindeki dosyalar işlenir.
-- SELF/fSELF kapsayıcıları bir uyarıyla atlanır. Dahil edilmeleri gerekiyorsa relink etmeden önce açın.
-  - `tools/unwrap_self.py <input.self> <output.elf>` şifresi çözülmüş bir kapsayıcı için bunu yapar. Segmentleri SELF segment kayıtlarının ofsetlerine yerleştirir ve `p_offset % p_align == p_vaddr % p_align` koşulunu geri yükler. Yükleme segmentlerinin hepsi şifreli görünen bir kapsayıcıyı reddeder.
-- Yedek kopyalar, hem komut satırında hem de çevrimiçi dönüştürücüde bir mesajla atlanır. Bir ELF modülünün dosya adı aynı dizindeki başka bir ELF modülünün adını uzatıyorsa ve ikisinin SONAME'i aynıysa yedek sayılır. Örnek: bir dump aracının, ELF `libX.prx` dosyasının yanına bıraktığı `libX.prx.esbak` veya `libX.prxbak`. Bir SELF kapsayıcısının yanındaki tek bir yedek ise yine relink edilir.
+- Yedek kopyalar, hem komut satırında hem de çevrimiçi dönüştürücüde bir mesajla atlanır. Bir modülün dosya adı aynı dizindeki başka bir modülün adını uzatıyorsa ve ikisinin SONAME'i aynıysa yedek sayılır. Örnek: bir dump aracının, ELF `libX.prx` dosyasının yanına bıraktığı `libX.prx.esbak` veya `libX.prxbak`.
 - `prx/`, `sce_module/` ya da `sce_modules/` ile birlikte bulunabilir.
 - Hem `sce_module/` hem `sce_modules/` bulunması bir hatadır.
 - Üçünün de bulunmaması, açık bir `--module-dir` vermediğiniz sürece hatadır.
@@ -54,16 +52,16 @@ Temiz bir ELF çalıştırılabilir dosyası kullanın. Onunla gelen ELF modüll
 source/
     input.elf
     sce_module/
-        <bundled ELF modules>
+        <bundled PRX modules>
 ```
 
 ```text
-relinker [options] <input.elf> <output>
+relinker [options] <input> <output>
 ```
 
 ### Deneme çalıştırması (dry run)
 
-`relinker --dry-run [options] <input.elf> <output>`, paketle gelen modüller, ek çalıştırılabilir dosyalar, import analizi ve bayt yamaları dahil dönüştürmeyi bellekte çalıştırır.
+`relinker --dry-run [options] <input> <output>`, paketle gelen modüller, ek çalıştırılabilir dosyalar, import analizi ve bayt yamaları dahil dönüştürmeyi bellekte çalıştırır.
 
 - Planlanan her çıktıyı listeler: registry dosyaları, gerekli kütüphane dosyaları, yama manifestoları, Windows tanılama dosyaları ve Linux masaüstü meta verileri.
 - Hiçbir dizin oluşturmaz, hiçbir dosya yazmaz ve hiçbir izni değiştirmez. Var olan çıktılar korunur.
@@ -78,7 +76,7 @@ Modül üst dizininde `sce_module`, `sce_modules` veya `prx` dizini yoksa da aç
 
 ### Dönüştürülmemiş gerekli modüller
 
-Çalıştırılabilir dosyanın ihtiyaç duyduğu ama dönüştürülmeyen bir modül, modül dizinlerinin dışında, modül üst dizininin altında aranır. Bir dosya, SELF kapsayıcısıysa ya da adı `.prx`, `.sprx`, `.suprx` veya `.debug_prx` uzantısına kadar eşleşen bir `ET_SCE_DYNAMIC` ELF'iyse eşleşme sayılır. `--windows` ile büyük/küçük harf yok sayılır; guest modül eşleştirmesinde de böyledir.
+Çalıştırılabilir dosyanın ihtiyaç duyduğu ama dönüştürülmeyen bir modül, modül dizinlerinin dışında, modül üst dizininin altında aranır. Bir dosya, fSELF kapsayıcısıysa ya da adı `.prx`, `.sprx`, `.suprx` veya `.debug_prx` uzantısına kadar eşleşen bir `ET_SCE_DYNAMIC` ELF'iyse eşleşme sayılır. `--windows` ile büyük/küçük harf yok sayılır; guest modül eşleştirmesinde de böyledir.
 
 - Her eşleşme, dönüştürmeden sonra onu dahil edecek `--module-dir` ile birlikte bildirilir.
 - Çıktı yine o adı taşıyan bir host kütüphanesine başvurur.
@@ -163,8 +161,8 @@ Tüm anahtarlar varsayılan olarak kapalıdır. `unused-filter` varsayılanı `0
 | `--rpath <path>` | Sistem kütüphanesi arama yolunu ayarlar. Kabuğun genişletmesini önlemek için `$ORIGIN`'i tırnak içine alın; örneğin Bash veya PowerShell'de `--rpath '$ORIGIN/libs'`. Linux ve macOS'ta iki nokta üst üste ile ayrılmış her girdi boş olmamalıdır ve guest modüllerle her biri mutlak olmalı ya da `$ORIGIN` ile başlamalıdır. Windows boş olmayan bir ASCII yolu gerektirir ve `$ORIGIN`'i çalıştırılabilir dosyanın dizini olarak destekler. |
 | `--omit-unavailable-dependencies` | Linux çıktısı: hiçbir dönüştürülmüş modülün sağlamadığı, modülün hiçbir şey import etmediği ve dönüştürme sırasında hiçbir `--rpath` dizininin barındırmadığı bir paket modülü bağımlılığını dışarıda bırakır. O sırada her çalışma yolu dizini mevcut olmalıdır. Anahtar olmadan böyle bir bağımlılık korunur ve dönüştürme onu adlandıran bir not yazdırır. Yalnızca çalışma yolu her sistem kütüphanesini barındırıyorsa kullanın: daha sonra `LD_LIBRARY_PATH` ile bulunan bir kütüphane artık yüklenmez. `--windows` veya `--macos` ile kullanılamaz. |
 | `--autorun` | Dönüştürmeden sonra çıktıyı çalıştırır, çıkış kodunu yazdırır ve Enter'a basılmasını bekler. Beklemeyi atlamak için `ANYPS5_AUTORUN_NO_PAUSE=1` ayarlayın. Hedef işletim sistemini ve hazırlanmış çalışma zamanı yerleşimini gerektirir. |
-| `--sce-module-path <path>` | Modül dizinlerinin üst dizini; modül dizininin kendisi değil. Varsayılan: girdi ELF'inin üst dizini; göreli girdi yolları işlemin çalışma dizininden çözülür. Açık mutlak yol: doğrudan kullanılır. Açık göreli yol (`.` ve `..` dahil): işlemin çalışma dizinine görelidir. Çıktı yolunun etkisi yoktur. Boş olmayan tek bir değer gerektirir; tekrarlar, var olmayan veya dizin olmayan yollar, erişim hataları ve `--skip-sce-module` ile birleştirme hatadır. |
-| `--module-dir <dir>` | Modül üst dizininin altındaki bir dizinin ELF modüllerini, `sce_module`/`sce_modules`/`prx`'e ek olarak relink eder; çıktılar göreli yolu korur. Gerekli modüller açılışta eşlenir. Linux'ta bu ek dizinlerdeki modüller yalnızca açıkça yüklendiğinde, `sceKernelLoadStartModule`'den gelen argümanlarla başlatılır (örneğin `Media/Plugins` içindeki Unity eklentileri). Windows'ta böyle bir modül, açıkça yüklendiğinde, aynı şekilde başlatılan ve ihtiyaç duyduğu modüllerden sonra başlatılır (aynı başlatma argümanlarını alırlar); ancak bu dizinlerin dışındaki bir modül ona doğrudan ya da başka modüller aracılığıyla ihtiyaç duyuyorsa açılışta başlatılır; böyle bir modülün ilk açık yüklemesi, bir modülün bağımlı olduğu diğerlerini de elinden geldiğince başlatır. macOS'ta, başka bir modülün ya da çalıştırılabilir dosyanın ihtiyaç duyduğu bir modül açılışta başlatılır. Diğer modüller yüklendiğinde başlatılır. Tekrarlanabilir; `.`, girdi ELF'i olmadan üst dizinin kendisidir. `--skip-sce-module` ile çakışır. |
+| `--sce-module-path <path>` | Modül dizinlerinin üst dizini; modül dizininin kendisi değil. Varsayılan: girdi dosyasının üst dizini; göreli girdi yolları işlemin çalışma dizininden çözülür. Açık mutlak yol: doğrudan kullanılır. Açık göreli yol (`.` ve `..` dahil): işlemin çalışma dizinine görelidir. Çıktı yolunun etkisi yoktur. Boş olmayan tek bir değer gerektirir; tekrarlar, var olmayan veya dizin olmayan yollar, erişim hataları ve `--skip-sce-module` ile birleştirme hatadır. |
+| `--module-dir <dir>` | Modül üst dizininin altındaki bir dizinin ELF veya fSELF modüllerini, `sce_module`/`sce_modules`/`prx`'e ek olarak relink eder; çıktılar göreli yolu korur. Gerekli modüller açılışta eşlenir. Linux'ta bu ek dizinlerdeki modüller yalnızca açıkça yüklendiğinde, `sceKernelLoadStartModule`'den gelen argümanlarla başlatılır (örneğin `Media/Plugins` içindeki Unity eklentileri). Windows'ta böyle bir modül, açıkça yüklendiğinde, aynı şekilde başlatılan ve ihtiyaç duyduğu modüllerden sonra başlatılır (aynı başlatma argümanlarını alırlar); ancak bu dizinlerin dışındaki bir modül ona doğrudan ya da başka modüller aracılığıyla ihtiyaç duyuyorsa açılışta başlatılır; böyle bir modülün ilk açık yüklemesi, bir modülün bağımlı olduğu diğerlerini de elinden geldiğince başlatır. macOS'ta, başka bir modülün ya da çalıştırılabilir dosyanın ihtiyaç duyduğu bir modül açılışta başlatılır. Diğer modüller yüklendiğinde başlatılır. Tekrarlanabilir; `.`, girdi ELF'i olmadan üst dizinin kendisidir. `--skip-sce-module` ile çakışır. |
 | `--executable <path>` | Oyunun, `sceSystemServiceLoadExec` ile başlattığı başka bir çalıştırılabilir dosyasını da dönüştürür; yol, modül üst dizinine görelidir, örneğin `picker/picker.bin`. Çıktının yanına, yolun `/` karakterleri `.` ile değiştirilmiş ve çıktının uzantısı verilmiş adıyla (`picker.picker.bin.exe`) yazılır ve aynı `libs/`, `app0/` ve guest modüllerini kullanır. Bir guest modül onun için farklı dönüşüyorsa hatadır. Tekrarlanabilir. `--skip-sce-module` ile çakışır. |
 | `--patches <file>` | Bu dosyadaki bayt yamalarını dönüştürme sırasında uygular, bkz. [oyun yamaları](#oyun-yamaları). `relinker-patches.toml` keşfini geçersiz kılar. `--no-patches` ile çakışır. |
 | `--no-patches` | Yama uygulamaz ve girdi dizininden `relinker-patches.toml` yüklemez. |
@@ -858,7 +856,7 @@ Bir kütüphaneyi adlandıran bir import, birebir export adını gerektirir. Uyg
 
 Modül kayıtları ELF zayıf (weak) import'larını `"weak": true` ile işaretler; bu, denetimin mevcut-duruş seçiminin onları atlamasına izin verir. Güçlü import'lar alanı çıkarır. Eski modül kayıtları zayıf bağlamaları korumaz; isteğe bağlı import'ları ayırt etmek için bunları yeniden üretin.
 
-`--modules` içindeki ELF modülleri dosya adından bağımsız olarak denetlenir: tanımsız sembolleri derlenmiş kütüphanelere ve diğer modüllerin export'larına karşı sınıflandırılır, modül dosyası raporda adlandırılır ve ihtiyaç duydukları kütüphanelerin `--libs` ya da `--modules` içinde bir dosyası olmalıdır. Kaydı çalıştırılabilir dosyanın kaydıyla birlikte verilen bir modülün import'ları onun yerine o kayıttan sayılır ve dosya adıyla işaretlenmez; ihtiyaç duyduğu kütüphaneler yine dosyasından okunur. Sıradan modül olmayan yan dosyalar yok sayılır; hatalı biçimlendirilmiş ELF, SELF kapsayıcıları ve modül uzantılı ELF olmayan dosyalar hata olarak kalır; bir Windows derlemesinin dönüştürülmüş `*.guest.prx` PE modülleri kabul edilir ve başka herhangi bir PE dosyası hatadır. Denetim, dinamik tabloları ELF bölüm başlıklarından ya da bölümsüz dosyalar için `PT_DYNAMIC` ve bir SysV ya da GNU karma tablosundan okur. Her iki görünüm de mevcut olduğunda, import, export ve bağımlılık envanterleri uyuşmalıdır; çelişkili meta veri bir hatadır. Bir PS4 modülünün `DT_STRTAB` ya da `DT_SYMTAB`'ı yoktur: SCE etiketleri `0x61000035` ve `0x61000039`, dize ve sembol tablolarının SCE dinamik kütüphane veri segmentindeki (`0x61000000`) ofsetlerini verir, `0x61000037` ve `0x6100003b` dize tablosu boyutunu ve sembol girdisi boyutunu verir ve `0x6100003f` sembol tablosu boyutunu verir. Hem standart hem SCE tablolarını adlandıran bir modül hatadır; PS5 modüllerinin standart tablolarının yanında taşıdığı `0x6100003f`, onların nasıl okunduğunu değiştirmez.
+`--modules` içindeki ELF modülleri dosya adından bağımsız olarak denetlenir: tanımsız sembolleri derlenmiş kütüphanelere ve diğer modüllerin export'larına karşı sınıflandırılır, modül dosyası raporda adlandırılır ve ihtiyaç duydukları kütüphanelerin `--libs` ya da `--modules` içinde bir dosyası olmalıdır. Kaydı çalıştırılabilir dosyanın kaydıyla birlikte verilen bir modülün import'ları onun yerine o kayıttan sayılır ve dosya adıyla işaretlenmez; ihtiyaç duyduğu kütüphaneler yine dosyasından okunur. Sıradan modül olmayan yan dosyalar yok sayılır; hatalı biçimlendirilmiş ELF, fSELF kapsayıcıları ve modül uzantılı ELF olmayan dosyalar hata olarak kalır; bir Windows derlemesinin dönüştürülmüş `*.guest.prx` PE modülleri kabul edilir ve başka herhangi bir PE dosyası hatadır. Denetim, dinamik tabloları ELF bölüm başlıklarından ya da bölümsüz dosyalar için `PT_DYNAMIC` ve bir SysV ya da GNU karma tablosundan okur. Her iki görünüm de mevcut olduğunda, import, export ve bağımlılık envanterleri uyuşmalıdır; çelişkili meta veri bir hatadır. Bir PS4 modülünün `DT_STRTAB` ya da `DT_SYMTAB`'ı yoktur: SCE etiketleri `0x61000035` ve `0x61000039`, dize ve sembol tablolarının SCE dinamik kütüphane veri segmentindeki (`0x61000000`) ofsetlerini verir, `0x61000037` ve `0x6100003b` dize tablosu boyutunu ve sembol girdisi boyutunu verir ve `0x6100003f` sembol tablosu boyutunu verir. Hem standart hem SCE tablolarını adlandıran bir modül hatadır; PS5 modüllerinin standart tablolarının yanında taşıdığı `0x6100003f`, onların nasıl okunduğunu değiştirmez.
 
 Her kaydın, aynı önek ve `.needed.json` sonekiyle, ana bilgisayar kütüphane bağımlılıklarını, import'sız bildirilmiş `DT_NEEDED` girdileri dahil, listeleyen bir eşlikçisi vardır. Dönüştürülmüş paket modülleri tarafından sağlanan bağımlılıklar, takma adları dahil, çıkarılır. Çalıştırılabilir dosyanın eşlikçisi, paket modüllerinin ana bilgisayar bağımlılıklarını içerir. Denetim bu eşlikçileri otomatik olarak okur; onları kayıtların yanında tutun. Eşlikçisiz eski kayıtlar yine çalışır, ancak import'ı olmayan bağımlılıkları bildiremez; bu bağımlılıkları dahil etmek için `--registry` ile yeniden üretin.
 
