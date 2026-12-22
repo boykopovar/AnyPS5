@@ -165,6 +165,7 @@ struct Socket : KernelSocketPoll::NativeOwner {
     bool connecting = false;
     int connectFailure = 0;
     std::mutex sendOrder;
+    std::atomic<bool> peerClosing{false};
     std::mutex passageMutex;
     std::deque<Passage> passages;
     std::uint64_t sentUnits = 0;
@@ -199,6 +200,7 @@ struct Socket : KernelSocketPoll::NativeOwner {
         WSAPOLLFD unread{};
         unread.fd = value;
         unread.events = POLLRDNORM;
+        sender->peerClosing = true;
         std::unique_lock order(sender->sendOrder, std::try_to_lock);
         while (!order) {
             if (WSAPoll(&unread, 1, 1) > 0 && ::recv(value, discarded.data(), static_cast<int>(discarded.size()), 0) <= 0) return;
@@ -1472,6 +1474,10 @@ int LedgerSend(Socket& socket, const char* data, int length, int hostFlags, int 
         order.lock();
     } else if (!order.try_lock()) {
         WSASetLastError(WSAEWOULDBLOCK);
+        return -1;
+    }
+    if (socket.peerClosing) {
+        WSASetLastError(WSAESHUTDOWN);
         return -1;
     }
     const bool passing = rights != nullptr && !rights->empty();

@@ -529,6 +529,32 @@ static void CheckStreamClosedWithUnreadData() {
     Require(EndsAfter(pair[0], "reply"));
     Require(close_nid_postfix(pair[0]) == 0);
 
+    const std::vector<char> large(1 << 20, 'q');
+    for (int round = 0; round < 10; ++round) {
+        constexpr int Writers = 8;
+        Require(socketpair_nid_postfix(Unix, Stream, 0, pair) == 0);
+        while (send_nid_postfix(pair[0], block.data(), block.size(), NoSignal | DontWait) > 0) {}
+        std::atomic<int> entered{0};
+        std::atomic<int> finished{0};
+        std::atomic<int> refusals{0};
+        std::vector<std::thread> writers;
+        for (int index = 0; index < Writers; ++index) writers.emplace_back([&] {
+            ++entered;
+            std::int64_t written = 0;
+            while ((written = send_nid_postfix(pair[0], large.data(), large.size(), NoSignal)) > 0) ++finished;
+            if (FailsWith(written, 32)) ++refusals;
+        });
+        while (entered != Writers) std::this_thread::yield();
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        Require(send_nid_postfix(pair[1], "reply", 5, NoSignal) == 5);
+        const int finishedBefore = finished;
+        Require(close_nid_postfix(pair[1]) == 0);
+        for (auto& writer : writers) writer.join();
+        Require(refusals == Writers && finished <= finishedBefore + 1);
+        Require(EndsAfter(pair[0], "reply"));
+        Require(close_nid_postfix(pair[0]) == 0);
+    }
+
     for (int round = 0; round < 50; ++round) {
         Require(socketpair_nid_postfix(Unix, Stream, 0, pair) == 0);
         std::atomic<bool> writing{false};
