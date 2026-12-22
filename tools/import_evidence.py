@@ -23,7 +23,11 @@ SOURCES = (
     "core/relinker/relinker/src/guest/GuestModuleBuilder.",
 )
 WIRING = {".github/workflows/build.yml", "CMakeLists.txt", "core/relinker/CMakeLists.txt",
-          "core/relinker/relinker/tests/test_guest_import_audit.py"}
+          "tools/tests/test_import_audit.py",
+          *(f"core/relinker/relinker/tests/{name}.py" for name in (
+              "guest_import_fixtures", "test_guest_deferred_dependencies", "test_guest_import_audit",
+              "test_guest_intel_trampolines", "test_guest_module_directories", "test_guest_module_identity",
+              "test_linux_guest_qualified_imports", "test_linux_load_alignment", "test_windows_import_modules"))}
 JOBS = {
     "linux": ("Linux", "linux"),
     "windows": ("Windows", "windows-latest"),

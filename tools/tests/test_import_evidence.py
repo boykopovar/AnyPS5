@@ -135,6 +135,19 @@ class ImportEvidenceTests(unittest.TestCase):
         self.other_files = []
         self.assertIn("#8 · Incomplete file list", self.render()[0]["summary"])
 
+    def test_batch_fixture_builder_on_a_non_target(self):
+        self.dispatch()
+        for path in ("core/relinker/relinker/tests/guest_import_fixtures.py",
+                     "core/relinker/relinker/tests/test_guest_intel_trampolines.py",
+                     "tools/tests/test_import_audit.py"):
+            self.other_files = [dict(filename=path, status="modified")]
+            result, = self.render()
+            self.assertEqual(result["title"], "Review needed")
+            self.assertIn("#8 · Review changes", result["summary"])
+            self.assertEqual(self.writes[0]["head_sha"], HEAD)
+        self.files = self.other_files
+        self.assertEqual(self.render(), [])
+
     def test_missing_comparison_warns_remaining_targets(self):
         self.dispatch()
         self.other_files = None
