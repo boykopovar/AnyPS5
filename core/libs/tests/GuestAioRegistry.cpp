@@ -195,7 +195,7 @@ static void HoldAioSource(std::uintptr_t address, std::size_t) {
 static void CheckAioProcessingOwnership(bool fail) {
     g_aioGateFails = fail;
     const auto maximum = std::numeric_limits<std::int32_t>::max();
-    AioAdvanceIdentityForTest_nid_no_patch(maximum - 2);
+    AioAdvanceIdentityForTest_nid_no_patch(maximum - 4);
     const auto completed = SubmitEmptyAio();
     const auto pending = completed + 1;
     KernelAioResult result{-7, 7};
@@ -219,19 +219,6 @@ static void CheckAioProcessingOwnership(bool fail) {
     }
     std::int32_t state = -7;
     Check(sceKernelAioPollRequest(pending, &state) == 0 && state == 2);
-    for (const auto operation : {sceKernelAioCancelRequest, sceKernelAioDeleteRequest}) {
-        state = -7;
-        bool refused = false;
-        try { operation(pending, &state); } catch (const std::runtime_error&) { refused = true; }
-        Check(refused && state == -7);
-    }
-    for (const auto operation : {sceKernelAioCancelRequests, sceKernelAioDeleteRequests}) {
-        std::int32_t ids[2]{completed, pending};
-        std::int32_t states[2]{-7, -7};
-        bool refused = false;
-        try { operation(ids, 2, states); } catch (const std::runtime_error&) { refused = true; }
-        Check(refused && states[0] == -7 && states[1] == -7);
-    }
     Check(sceKernelAioPollRequest(completed, &state) == 0 && state == 0x10003);
     Check(sceKernelAioPollRequest(pending, &state) == 0 && state == 2);
     std::int32_t waitOrIds[]{completed, pending};
@@ -270,14 +257,49 @@ static void CheckAioProcessingOwnership(bool fail) {
     Check(!waiterDone.load() && result.state == 7);
     Check(sceKernelClose(fd) == 0);
     Check(dup2_nid_postfix(replacementFd, fd) == fd);
+    KernelAioResult deleteSingleResult{-7, 7};
+    KernelAioRwRequest deleteSingleRequest{0, 0, nullptr, &deleteSingleResult, -1};
+    std::int32_t deleteSingle = -7;
+    Check(sceKernelAioSubmitReadCommands(&deleteSingleRequest, 1, 1, &deleteSingle) == 0 && deleteSingle > concurrent);
+    KernelAioResult deleteMultiResult{-7, 7};
+    KernelAioRwRequest deleteMultiRequest{0, 0, nullptr, &deleteMultiResult, -1};
+    std::int32_t deleteMulti = -7;
+    Check(sceKernelAioSubmitReadCommands(&deleteMultiRequest, 1, 1, &deleteMulti) == 0 && deleteMulti > deleteSingle);
+    std::atomic<bool> cancelDone{false};
+    std::int32_t cancelState = -7;
+    std::thread cancelThread([&] {
+        Check(sceKernelAioCancelRequest(pending, &cancelState) == 0);
+        cancelDone.store(true);
+    });
+    std::atomic<bool> cancelMultiDone{false};
+    std::int32_t cancelMultiIds[]{completed, pending};
+    std::int32_t cancelMultiStates[]{-7, -7};
+    std::thread cancelMultiThread([&] {
+        Check(sceKernelAioCancelRequests(cancelMultiIds, 2, cancelMultiStates) == 0);
+        cancelMultiDone.store(true);
+    });
+    std::atomic<bool> deleteDone{false};
+    std::int32_t deleteState = -7;
+    std::thread deleteThread([&] {
+        Check(sceKernelAioDeleteRequest(deleteSingle, &deleteState) == 0);
+        deleteDone.store(true);
+    });
+    std::atomic<bool> deleteMultiDone{false};
+    std::int32_t deleteMultiIds[]{deleteMulti};
+    std::int32_t deleteMultiStates[]{-7};
+    std::thread deleteMultiThread([&] {
+        Check(sceKernelAioDeleteRequests(deleteMultiIds, 1, deleteMultiStates) == 0);
+        deleteMultiDone.store(true);
+    });
     std::int32_t waitAllIds[]{completed, concurrent};
     std::int32_t waitAllStates[]{-7, -7};
     std::thread multiWaiter([&] {
         Check(sceKernelAioWaitRequests(waitAllIds, 2, waitAllStates, 1, nullptr) == 0);
     });
     const auto multiWaiterDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-    while (AioProcessingWaitersForTest_nid_no_patch() < 2 && std::chrono::steady_clock::now() < multiWaiterDeadline) std::this_thread::yield();
-    Check(AioProcessingWaitersForTest_nid_no_patch() == 2);
+    while (AioProcessingWaitersForTest_nid_no_patch() < 6 && std::chrono::steady_clock::now() < multiWaiterDeadline) std::this_thread::yield();
+    Check(AioProcessingWaitersForTest_nid_no_patch() == 6);
+    Check(!cancelDone.load() && !cancelMultiDone.load() && !deleteDone.load() && !deleteMultiDone.load());
     {
         std::lock_guard lock(g_aioGateMutex);
         g_aioGateReleased = true;
@@ -285,7 +307,17 @@ static void CheckAioProcessingOwnership(bool fail) {
     }
     waiter.join();
     multiWaiter.join();
+    cancelThread.join();
+    cancelMultiThread.join();
+    deleteThread.join();
+    deleteMultiThread.join();
     Check(waitAllStates[0] == 0x10003 && waitAllStates[1] == 3);
+    Check(cancelDone.load() && cancelState == 3);
+    Check(cancelMultiDone.load() && cancelMultiStates[0] == 3 && cancelMultiStates[1] == 3);
+    Check(deleteDone.load() && deleteState == 0);
+    Check(deleteMultiDone.load() && deleteMultiStates[0] == 0);
+    Check(sceKernelAioPollRequest(deleteSingle, &state) == 0 && state == SCE_KERNEL_ERROR_ESRCH);
+    Check(sceKernelAioPollRequest(deleteMulti, &state) == 0 && state == SCE_KERNEL_ERROR_ESRCH);
     GuestArena::GuestArenaSetHostReadHook_nid_no_patch(nullptr);
     Check(waiterDone.load() && waited == 3 && submittedId == pending);
     Check(AioProcessingWaitersForTest_nid_no_patch() == 0);

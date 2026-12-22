@@ -215,10 +215,6 @@ std::int32_t DeleteLocked(std::int32_t id) {
     return 0;
 }
 
-void RequireFinishedLocked(std::int32_t id, const char* function) {
-    if (StateLocked(id) == AioProcessing) NotImplemented_nid_no_patch(function);
-}
-
 std::int64_t NativePread(std::int32_t fd, void* buf, std::size_t nbyte, std::int64_t offset) {
     if (File::IsVirtualDirectoryDescriptor(fd)) { errno = EISDIR; return -1; }
     const GuestArena::HostWrite destination(buf, nbyte);
@@ -394,17 +390,30 @@ int WaitTimeout(const std::uint32_t* usec, std::optional<std::uint32_t>& limit, 
     return elapsed >= static_cast<std::int64_t>(*limit) ? SCE_KERNEL_ERROR_ETIMEDOUT : 0;
 }
 
-int ApplyToIds(const std::int32_t* guestIds, std::int32_t num, std::int32_t* out, const char* function, bool requireFinished,
+int ApplyToIds(const std::int32_t* guestIds, std::int32_t num, std::int32_t* out, bool waitFinished,
     std::int32_t (*operation)(std::int32_t)) {
     const int error = ValidateIds(guestIds, num, out);
     if (error != 0) return error;
     IdArray ids{};
     if (!CopyIdsIn(ids, guestIds, num)) return SCE_KERNEL_ERROR_EFAULT;
     IdArray states{};
+#ifdef ANYPS5_AIO_TESTING
+    ProcessingWaiter waiter;
+#endif
     {
-        std::lock_guard<std::mutex> lock(Aio().mutex);
-        if (requireFinished) {
-            for (std::int32_t i = 0; i < num; ++i) RequireFinishedLocked(ids[i], function);
+        std::unique_lock<std::mutex> lock(Aio().mutex);
+        if (waitFinished) {
+            Aio().completed.wait(lock, [&] {
+                for (std::int32_t i = 0; i < num; ++i) {
+                    if (StateLocked(ids[i]) == AioProcessing) {
+#ifdef ANYPS5_AIO_TESTING
+                        waiter.Observe();
+#endif
+                        return false;
+                    }
+                }
+                return true;
+            });
         }
         for (std::int32_t i = 0; i < num; ++i) states[i] = operation(ids[i]);
     }
@@ -431,31 +440,49 @@ void AioAdvanceIdentityForTest_nid_no_patch(std::int64_t next) {
 int APS5_VABI sceKernelAioDeleteRequest(int32_t id, int32_t* ret) {
     if (ret == nullptr) return SCE_KERNEL_ERROR_EFAULT;
     std::int32_t result;
+#ifdef ANYPS5_AIO_TESTING
+    ProcessingWaiter waiter;
+#endif
     {
-        std::lock_guard<std::mutex> lock(Aio().mutex);
-        RequireFinishedLocked(id, __func__);
+        std::unique_lock<std::mutex> lock(Aio().mutex);
+        Aio().completed.wait(lock, [&] {
+            if (StateLocked(id) != AioProcessing) return true;
+#ifdef ANYPS5_AIO_TESTING
+            waiter.Observe();
+#endif
+            return false;
+        });
         result = DeleteLocked(id);
     }
     return CopyStateOut(ret, result);
 }
 
 int APS5_VABI sceKernelAioDeleteRequests(int32_t* id, int32_t num, int32_t* ret) {
-    return ApplyToIds(id, num, ret, __func__, true, DeleteLocked);
+    return ApplyToIds(id, num, ret, true, DeleteLocked);
 }
 
 int APS5_VABI sceKernelAioCancelRequest(int32_t id, int32_t* state) {
     if (state == nullptr) return SCE_KERNEL_ERROR_EFAULT;
     std::int32_t result;
+#ifdef ANYPS5_AIO_TESTING
+    ProcessingWaiter waiter;
+#endif
     {
-        std::lock_guard<std::mutex> lock(Aio().mutex);
-        RequireFinishedLocked(id, __func__);
+        std::unique_lock<std::mutex> lock(Aio().mutex);
+        Aio().completed.wait(lock, [&] {
+            if (StateLocked(id) != AioProcessing) return true;
+#ifdef ANYPS5_AIO_TESTING
+            waiter.Observe();
+#endif
+            return false;
+        });
         result = CancelLocked(id);
     }
     return CopyStateOut(state, result);
 }
 
 int APS5_VABI sceKernelAioCancelRequests(int32_t* id, int32_t num, int32_t* state) {
-    return ApplyToIds(id, num, state, __func__, true, CancelLocked);
+    return ApplyToIds(id, num, state, true, CancelLocked);
 }
 
 int APS5_VABI sceKernelAioInitializeImpl(void* param, int32_t size) {
@@ -582,7 +609,7 @@ int APS5_VABI sceKernelAioWaitRequest(int32_t id, int32_t* state, uint32_t* usec
 }
 
 int APS5_VABI sceKernelAioPollRequests(int32_t* id, int32_t num, int32_t* state) {
-    return ApplyToIds(id, num, state, __func__, false, ReportLocked);
+    return ApplyToIds(id, num, state, false, ReportLocked);
 }
 
 }
