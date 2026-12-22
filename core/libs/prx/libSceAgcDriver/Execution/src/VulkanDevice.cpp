@@ -3180,7 +3180,9 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly) :
         std::unique_lock gpuLock(GuestMemory::GpuMutex(), std::defer_lock);
         if (!GuestMemory::GpuMutex().HeldByThisThread()) gpuLock.lock();
         const auto probeStart = std::chrono::steady_clock::now();
-        const auto probe = Graphics::TextureDetiler::ProbeWordGroups(graphicsContext());
+        auto probeContext = graphicsContext();
+        if (state->presentQueue != VK_NULL_HANDLE) probeContext.queue = state->presentQueue;
+        const auto probe = Graphics::TextureDetiler::ProbeWordGroups(probeContext);
         state->detileWordGroupsFaulty = probe.mismatches != 0u;
         std::fprintf(stderr, "[detile] word groups: %s (%u of %u probe bytes came out wrong through workgroup shared memory, %.0f ms)\n", state->detileWordGroupsFaulty ? "off, 1- and 2-byte elements move one at a time" : "on", probe.mismatches, probe.compared, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - probeStart).count());
     }
