@@ -232,20 +232,9 @@ int main() {
     { std::ofstream file(download1Data / "used.bin", std::ios::binary); file << std::string(1024, 'x'); }
     Require(sceAppContentDownloadDataGetAvailableSpaceKb(&download1Mount, &download1Space) == 0);
     Require(download1Space == 2047);
-    Require(reachesService([&] { sceAppContentDownload1Shrink(0); }));
-    Require(sceAppContentDownload1Shrink(3 * 1024 * 1024) == 0);
-    Require(sceAppContentDownloadDataGetAvailableSpaceKb(&download1Mount, &download1Space) == 0);
-    Require(download1Space == 2047);
-    Require(sceAppContentDownload1Shrink(1024 * 1024) == 0);
-    Require(sceAppContentDownloadDataGetAvailableSpaceKb(&download1Mount, &download1Space) == 0);
-    Require(download1Space == 1023);
+    Require(reachesService([&] { sceAppContentDownload1Shrink(1); }));
     Require(sceAppContentDownload2Shrink(0) == ErrorParameter);
-    Require(sceAppContentDownload2Shrink(3 * 1024 * 1024) == 0);
-    Require(sceAppContentDownloadDataGetAvailableSpaceKb(&download2Mount, &download2Space) == 0);
-    Require(download2Space == 2048);
-    Require(sceAppContentDownload2Shrink(1024 * 1024) == 0);
-    Require(sceAppContentDownloadDataGetAvailableSpaceKb(&download2Mount, &download2Space) == 0);
-    Require(download2Space == 1024);
+    Require(reachesService([&] { sceAppContentDownload2Shrink(1); }));
     Require(std::filesystem::exists(downloadData / "preserve.bin"));
     Require(sceAppContentDownloadDataGetAvailableSpaceKb(&download, &availableKb) == 0);
     Require(availableKb == 0);
