@@ -3,6 +3,7 @@
 #include "prx/libkernel/include/Api.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libkernel/Time/include/Time.hpp"
+#include "prx/libkernel/Time/include/TimeScaleConfig.hpp"
 #include "prx/libkernel/Time/include/TimedWait.hpp"
 #include "prx/libkernel/Time/include/SleepWake.hpp"
 #include "prx/libkernel/Pthread/include/Cancel.hpp"
@@ -110,9 +111,9 @@ static std::uint64_t RawMonotonicNanos() {
 // title running far below its frame rate sees plausible frame times. Sleeps still take real time.
 static double TimeScale() {
     static const double scale = [] {
-        const char* value = std::getenv("APS5_TIME_SCALE");
-        const double parsed = value ? std::strtod(value, nullptr) : 1.0;
-        return parsed > 0.0 ? parsed : 1.0;
+        const auto parsed = KernelTime::ParseTimeScale(std::getenv("APS5_TIME_SCALE"));
+        if (!parsed.warning.empty()) std::fprintf(stderr, "%s\n", parsed.warning.c_str());
+        return parsed.scale;
     }();
     return scale;
 }
