@@ -414,6 +414,17 @@ void TestEmbeddedShaders() {
     check(words[17] == 0xc00a1000u && words[18] == 0, "the fullscreen embedded vertex shader does not end with the NOP packet");
 }
 
+void TestUnwritableBuffers() {
+    static constexpr std::array<std::uint32_t, 0x100> readOnly{0xdeadbeefu};
+    for (auto* cmd : {reinterpret_cast<std::uint32_t*>(0x10), const_cast<std::uint32_t*>(readOnly.data())}) {
+        check(sceGnmInsertPopMarker(cmd, 6) == -1, "an unwritable pop marker buffer was accepted");
+        check(sceGnmInsertDingDongMarker_nid_disambig1(cmd, 4) == -1, "an unwritable ding dong marker buffer was accepted");
+        check(sceGnmSetEmbeddedPsShader_nid_disambig1(cmd, 0x100, 0, 0) == -1, "an unwritable embedded pixel shader buffer was accepted");
+        check(sceGnmSetEmbeddedVsShader_nid_disambig1(cmd, 0x100, 0, 0) == -1, "an unwritable embedded vertex shader buffer was accepted");
+    }
+    check(readOnly[0] == 0xdeadbeefu, "a read-only command buffer was written");
+}
+
 }
 
 int main() {
@@ -421,6 +432,7 @@ int main() {
         TestQueries();
         TestWriters();
         TestEmbeddedShaders();
+        TestUnwritableBuffers();
         TestResourceRegistration();
         TestSubmitValidation();
         TestWorkloads();

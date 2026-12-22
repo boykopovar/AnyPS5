@@ -8,6 +8,7 @@
 #include "AllocationCounter.hpp"
 #endif
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libSceAgcDriver/Execution/include/CompileBudget.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Memory/DrawWriteRanges.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Resources.hpp"
@@ -20,6 +21,8 @@
 #include "prx/libSceAgcDriver/Graphics/include/VertexInput.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/BufferPool.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
+#include "prx/libSceAgcDriver/Execution/include/PerformanceOverlay.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
 #include "ShaderDiskCache.hpp"
 #include "ShaderCacheDirectory.hpp"
@@ -71,6 +74,7 @@
 #include <exception>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <random>
 #include <initializer_list>
 #include <iostream>
@@ -6953,6 +6957,7 @@ struct MockVulkan {
     std::vector<bool> fragmentLibraryMultisample;
     std::vector<bool> preRasterizationBiasEnableDynamic;
     std::uint32_t pipelineCreateCount = 0;
+    std::uint64_t buildingAtCreate = 0;
     struct DiscardPipeline {
         std::size_t fragmentStages = 0;
         std::uint32_t colorAttachments = ~0u;
@@ -7212,6 +7217,7 @@ VKAPI_ATTR VkResult VKAPI_CALL mockCreateGraphicsPipelines(VkDevice, VkPipelineC
         }
         if (blockOptimizedLink && (infos[0].flags & VK_PIPELINE_CREATE_LINK_TIME_OPTIMIZATION_BIT_EXT) != 0) pipelineCreateCondition.wait(lock, [] { return releaseOptimizedLink; });
     }
+    mock.buildingAtCreate = AgcDriver::PerformanceCounters::PipelinesBuilding();
     Require(count == 1, "mock expects exactly one graphics pipeline per call");
     if ((infos[0].flags & VK_PIPELINE_CREATE_LIBRARY_BIT_KHR) == 0) {
         MockVulkan::DiscardPipeline discarding;
@@ -11271,6 +11277,117 @@ void pipelineLibraryDynamicDepthBiasTests() {
     RuntimeSwitches::Assign(RuntimeSwitch::WideLibraryKeys, false);
 }
 
+struct PipelineCacheCompileProbe {
+    ShaderRecompiler::RecompileResult* privateShader = nullptr;
+    ShaderRecompiler::SharedSpirv moduleForPrivateBuild;
+    bool failFirst = false;
+    unsigned attempts = 0;
+};
+
+PipelineCacheCompileProbe pipelineCacheCompileProbe;
+
+void pipelineCacheCompileLockTests() {
+    using namespace AgcDriver::Graphics;
+    using namespace std::chrono_literals;
+    mock = MockVulkan{};
+    pipelineCacheCompileProbe = {};
+    AgcDriver::CompileMemory memory([] { return std::optional<std::uint64_t>{std::uint64_t{1} << 30u}; }, 500ms, 0, {}, 60s);
+    auto context = mockContext();
+    context.compileMemory = &memory;
+    context.limits.framebufferNoAttachmentsSampleCounts = VK_SAMPLE_COUNT_1_BIT;
+    context.deviceProc = +[](VkDevice device, const char* name) -> PFN_vkVoidFunction {
+        if (std::strcmp(name, "vkCreateShaderModule") == 0) {
+            return reinterpret_cast<PFN_vkVoidFunction>(+[](VkDevice device, const VkShaderModuleCreateInfo* info, const VkAllocationCallbacks* allocator, VkShaderModule* module) -> VkResult {
+                if (info->codeSize == 0 && pipelineCacheCompileProbe.privateShader != nullptr) {
+                    pipelineCacheCompileProbe.privateShader->spirv = pipelineCacheCompileProbe.moduleForPrivateBuild;
+                    pipelineCacheCompileProbe.privateShader = nullptr;
+                }
+                return mockCreateShaderModule(device, info, allocator, module);
+            });
+        }
+        if (std::strcmp(name, "vkCreateGraphicsPipelines") == 0) {
+            return reinterpret_cast<PFN_vkVoidFunction>(+[](VkDevice, VkPipelineCache, std::uint32_t, const VkGraphicsPipelineCreateInfo*, const VkAllocationCallbacks*, VkPipeline* pipeline) -> VkResult {
+                if (pipelineCacheCompileProbe.failFirst && ++pipelineCacheCompileProbe.attempts == 1) return VK_ERROR_OUT_OF_HOST_MEMORY;
+                *pipeline = makeHandle<VkPipeline>();
+                ++mock.live;
+                return VK_SUCCESS;
+            });
+        }
+        return sampleLocationProc(device, name);
+    };
+    ShaderRecompiler::RecompileResult vertex, fragment;
+    vertex.spirv = makeModule({});
+    fragment.spirv = makeModule({.fragment = true});
+    vertex.variantId = 101;
+    fragment.variantId = 102;
+    const std::array<CompiledShader, 2> shaders{{{ShaderRecompiler::ShaderStage::Vertex, &vertex, 0}, {ShaderRecompiler::ShaderStage::Fragment, &fragment, PipelinePushSlotBytes}}};
+    const PipelineSetLayouts resources{makeHandle<VkDescriptorSetLayout>(), VK_NULL_HANDLE, false, {}, {}};
+    auto resident = CachedPipeline(context, State{}, VertexInputLayout{}, resources, shaders);
+    auto privateVertex = vertex;
+    privateVertex.spirv = ShaderRecompiler::SharedSpirv{};
+    auto privateShaders = shaders;
+    privateShaders.front().program = &privateVertex;
+
+    const auto retries = memory.Retries();
+    std::promise<bool> admitted;
+    auto admissionReady = admitted.get_future();
+    auto background = std::async(std::launch::async, [&] {
+        const AgcDriver::CompileMemory::Background admission(memory, (vertex.spirv.size() + fragment.spirv.size()) * sizeof(std::uint32_t));
+        admitted.set_value(admission.Admitted());
+        if (!admission.Admitted()) return false;
+        const auto deadline = std::chrono::steady_clock::now() + 5s;
+        while (memory.Retries() == retries) {
+            if (std::chrono::steady_clock::now() >= deadline) return false;
+            std::this_thread::sleep_for(1ms);
+        }
+        return CachedPipeline(context, State{}, VertexInputLayout{}, resources, shaders) == resident;
+    });
+    Require(admissionReady.get(), "the background pipeline was not admitted");
+    pipelineCacheCompileProbe.privateShader = &privateVertex;
+    pipelineCacheCompileProbe.moduleForPrivateBuild = vertex.spirv;
+    pipelineCacheCompileProbe.failFirst = true;
+    auto foreground = CachedPipeline(context, State{}, VertexInputLayout{}, resources, privateShaders);
+    Require(background.get(), "the admitted background pipeline could not reach the store");
+    Require(pipelineCacheCompileProbe.attempts == 2 && memory.DrainedRetries() == 1 && memory.ExpiredRetries() == 0, "the foreground retry ran before the background pipeline could leave the store");
+    ClearCachedPipelines(context.device);
+    foreground.reset();
+    resident.reset();
+    Require(mock.live == 0, "pipeline cache compile lock test leaked Vulkan objects");
+}
+
+std::vector<std::uint64_t> libraryCompileEstimates;
+
+void pipelineLibraryCompileMemoryTests() {
+    using namespace AgcDriver::Graphics;
+    using AgcDriver::CompileMemory;
+    mock = MockVulkan{};
+    libraryCompileEstimates.clear();
+    auto context = mockContext();
+    context.graphicsPipelineLibrary = true;
+    context.deviceProc = +[](VkDevice device, const char* name) -> PFN_vkVoidFunction {
+        if (std::string_view(name) == "vkCreateGraphicsPipelines") {
+            return reinterpret_cast<PFN_vkVoidFunction>(+[](VkDevice device, VkPipelineCache cache, std::uint32_t count, const VkGraphicsPipelineCreateInfo* infos, const VkAllocationCallbacks* allocator, VkPipeline* pipelines) -> VkResult {
+                libraryCompileEstimates.push_back(AgcDriver::PipelineCompileMemory().ForegroundBytes());
+                return mockCreateGraphicsPipelines(device, cache, count, infos, allocator, pipelines);
+            });
+        }
+        return mockProc(device, name);
+    };
+    context.limits.framebufferNoAttachmentsSampleCounts = VK_SAMPLE_COUNT_1_BIT;
+    ShaderRecompiler::RecompileResult vertex, fragment;
+    vertex.spirv = makeModule({});
+    fragment.spirv = makeModule({.fragment = true});
+    vertex.variantId = 101;
+    fragment.variantId = 102;
+    const std::array<CompiledShader, 2> shaders{{{ShaderRecompiler::ShaderStage::Vertex, &vertex, 0}, {ShaderRecompiler::ShaderStage::Fragment, &fragment, PipelinePushSlotBytes}}};
+    const PipelineSetLayouts resources{makeHandle<VkDescriptorSetLayout>(), VK_NULL_HANDLE, false, {}, {}};
+    Require(Pipeline::Prebuild(context, State{}, VertexInputLayout{}, resources, shaders), "graphics pipeline library prebuild was skipped");
+    const std::array expected{std::uint64_t{0}, CompileMemory::EstimateHostBytes(vertex.spirv.size() * sizeof(std::uint32_t)), CompileMemory::EstimateHostBytes(fragment.spirv.size() * sizeof(std::uint32_t)), std::uint64_t{0}};
+    Require(std::ranges::equal(libraryCompileEstimates, expected), "graphics library parts did not reserve the memory of their shader stages");
+    ClearPipelineLibraries(context.device);
+    Require(mock.live == 0, "pipeline library compile memory test leaked Vulkan objects");
+}
+
 void pipelineLibraryClearWaitsForBuildTests() {
     using namespace AgcDriver::Graphics;
     mock = MockVulkan{};
@@ -13920,6 +14037,58 @@ void uintTargetTests() {
     Require(AgcDriver::Graphics::DecodeState(unorm).color.packing == ColorExportPacking::None, "a 32-bit float target got the unsigned integer export packing");
 }
 
+void sintTargetTests() {
+    using ShaderRecompiler::ColorExportPacking;
+    auto queue = makeState();
+    queue.context[0x31c] = (queue.context.at(0x31c) & ~0x1f7cu) | (4u << 2u) | (5u << 8u);
+    queue.context[0x1e0] = 1u << 30u;
+    for (std::uint32_t i = 0; i < 4; ++i) queue.context[0x105 + i] = 0;
+    const auto state = AgcDriver::Graphics::DecodeState(queue);
+    Require(state.color.format == VK_FORMAT_R32_SINT && state.color.elementBytes == 4 && state.color.bytes == colorMemory.size() && state.color.packing == ColorExportPacking::Sint, "a 32-bit SINT target did not get the signed integer export packing");
+    const auto packings = AgcDriver::Graphics::ExportPackings(state);
+    Require(packings[0] == ColorExportPacking::Sint && std::all_of(packings.begin() + 1, packings.end(), [](ColorExportPacking packing) { return packing == ColorExportPacking::None; }), "export 0 did not carry the signed integer packing");
+    Require(!state.blends.at(0).blendEnable && state.blends.at(0).colorWriteMask != 0, "blending into a SINT target was not dropped");
+    for (const auto exportFormat : {1u, 2u, 3u, 9u}) {
+        queue.context[0x1c5] = exportFormat;
+        const auto exported = AgcDriver::Graphics::DecodeState(queue);
+        Require(exported.color.packing == ColorExportPacking::Sint && AgcDriver::Graphics::ExportPackings(exported)[0] == ColorExportPacking::Sint, "a raw 32-bit export into a SINT target did not get the signed integer packing");
+    }
+    queue.context[0x1c5] = 4u;
+    expectFailure([&] { AgcDriver::Graphics::DecodeState(queue); }, "signed integer target");
+    queue.context[0x1c5] = 5u;
+    expectFailure([&] { AgcDriver::Graphics::DecodeState(queue); }, "signed integer target");
+    queue.context[0x1c5] = 7u;
+    expectFailure([&] { AgcDriver::Graphics::DecodeState(queue); }, "not unsigned integer");
+    auto pair = makeState();
+    pair.context[0x31c] = (pair.context.at(0x31c) & ~0x1f7cu) | (4u << 2u) | (5u << 8u);
+    for (const auto offset : {0x318u, 0x31bu, 0x31cu, 0x31du}) pair.context[offset + 0xfu] = pair.context.at(offset);
+    for (const auto offset : {0x390u, 0x3b0u, 0x3b8u}) pair.context[offset + 1u] = pair.context.at(offset);
+    pair.context[0x31c + 0xfu] = (pair.context.at(0x31c + 0xfu) & ~0x1f7cu) | (12u << 2u) | (7u << 8u) | (1u << 11u);
+    pair.context[0x1c5] = 0x99u;
+    pair.context[0x8e] = pair.context[0x8f] = 0xffu;
+    pair.context[0x1e0] = pair.context[0x1e1] = (1u << 30u) | 13u;
+    for (std::uint32_t i = 0; i < 4; ++i) pair.context[0x105 + i] = std::bit_cast<std::uint32_t>(float(i + 1) / 8.0f);
+    const auto both = AgcDriver::Graphics::DecodeState(pair);
+    Require(both.colors.size() == 2 && !both.blends.at(0).blendEnable && both.blends.at(1).blendEnable && both.blendConstants == std::array<float, 4>{0.375f, 0.25f, 0.125f, 0.5f}, "blending into a SINT target constrained the blend constants of the float target beside it");
+    auto compressedQueue = makeState();
+    compressedQueue.context[0x31c] = (compressedQueue.context.at(0x31c) & ~0x1f7cu) | (4u << 2u) | (5u << 8u);
+    compressedQueue.context[0x1c5] = 1u;
+    compressedQueue.context[0x1b3] = compressedQueue.context[0x1b4] = 0;
+    const auto compressedState = AgcDriver::Graphics::DecodeState(compressedQueue);
+    constexpr std::array<std::uint32_t, 3> compressedCode{0xf8001c0fu, 0x00000504u, 0xbf810000u};
+    const auto compressedRequest = packedExportRequest(compressedQueue, compressedState, compressedCode);
+    auto floatRequest = compressedRequest;
+    floatRequest.context.pixel->targetExportPacking.fill(ColorExportPacking::None);
+    static_cast<void>(ShaderRecompiler::Recompile(floatRequest));
+    expectFailure([&] { static_cast<void>(ShaderRecompiler::Recompile(compressedRequest)); }, "signed integer");
+    constexpr std::array<std::uint32_t, 3> compressedCodeOther{0xf8001c0fu, 0x00000505u, 0xbf810000u};
+    const auto compressedRequestOther = packedExportRequest(compressedQueue, compressedState, compressedCodeOther);
+    expectFailure([&] { static_cast<void>(ShaderRecompiler::Recompile(compressedRequestOther)); }, "signed integer");
+    auto floatRequestOther = compressedRequestOther;
+    floatRequestOther.context.pixel->targetExportPacking.fill(ColorExportPacking::None);
+    static_cast<void>(ShaderRecompiler::Recompile(floatRequestOther));
+}
+
 void unorm10_11_11TargetTests() {
     using ShaderRecompiler::ColorExportPacking;
     auto queue = makeState();
@@ -14614,7 +14783,7 @@ void float11_11_10TargetTests() {
     const std::array<AgcDriver::Graphics::CompiledShader, 2> shaders{{{ShaderRecompiler::ShaderStage::Vertex, &vertex, 0}, {ShaderRecompiler::ShaderStage::Fragment, &packed, 0}}};
     Require(AgcDriver::Graphics::ValidateShaders(shaders, state, subgroup, false) == std::set<std::uint32_t>{0u}, "the packed float export did not reach attachment 0");
     auto invalid = request;
-    invalid.context.pixel->targetExportPacking[0] = static_cast<ColorExportPacking>(static_cast<std::uint8_t>(ColorExportPacking::UintMask10_10_10_2) + 1u);
+    invalid.context.pixel->targetExportPacking[0] = static_cast<ColorExportPacking>(static_cast<std::uint8_t>(ColorExportPacking::Sint) + 1u);
     expectFailure([&] { static_cast<void>(ShaderRecompiler::Recompile(invalid)); }, "invalid prepared fragment export packing");
 }
 
@@ -16012,6 +16181,39 @@ void ResourceContentKeyTests(bool benchmark) {
 // into a second device) rebuilds the recorded graphics pipeline so the same configuration hits the
 // store, hands the compute result to its hook, recovers a tail torn inside a record's padding and
 // stops when cancelled.
+void pipelineBuildProgressTests() {
+    using namespace AgcDriver::Graphics;
+    mock = MockVulkan{};
+    auto context = mockContext();
+    context.device = makeHandle<VkDevice>();
+    context.graphicsPipelineLibrary = true;
+    context.pipelineLinkTimeOptimization = false;
+    context.limits.framebufferNoAttachmentsSampleCounts = VK_SAMPLE_COUNT_1_BIT;
+    ShaderRecompiler::RecompileResult vertex, fragment;
+    vertex.spirv = makeModule({});
+    fragment.spirv = makeModule({.fragment = true});
+    vertex.variantId = 211;
+    fragment.variantId = 212;
+    const std::array<CompiledShader, 2> shaders{{{ShaderRecompiler::ShaderStage::Vertex, &vertex, 0}, {ShaderRecompiler::ShaderStage::Fragment, &fragment, PipelinePushSlotBytes}}};
+    std::array<std::uint32_t, 1> mainKey{41}, fragmentKey{42};
+    const PipelineSetLayouts resources{makeHandle<VkDescriptorSetLayout>(), makeHandle<VkDescriptorSetLayout>(), true, mainKey, fragmentKey};
+    std::uint64_t building = ~0ull, built = 0, replayDone = ~0ull, replayTotal = ~0ull;
+    AgcDriverPipelineBuildProgress_nid_no_patch(&building, &built, &replayDone, &replayTotal);
+    Require(building == 0 && replayDone == 0 && replayTotal == 0, "an idle driver reported pipelines in flight or a replay");
+    const auto before = built;
+    auto pipeline = CachedPipeline(context, State{}, VertexInputLayout{}, resources, shaders);
+    Require(mock.pipelineCreateCount != 0 && mock.buildingAtCreate == 1, "the driver did not count its pipeline build in flight while creating it");
+    AgcDriverPipelineBuildProgress_nid_no_patch(&building, &built, &replayDone, &replayTotal);
+    Require(building == 0 && built == before + 1, "a finished pipeline build stayed in flight or was not counted as built");
+    const auto created = mock.pipelineCreateCount;
+    auto again = CachedPipeline(context, State{}, VertexInputLayout{}, resources, shaders);
+    AgcDriverPipelineBuildProgress_nid_no_patch(&building, &built, &replayDone, &replayTotal);
+    Require(again == pipeline && mock.pipelineCreateCount == created && building == 0 && built == before + 1, "a pipeline served from the store was counted as a build");
+    ClearCachedPipelines(context.device);
+    again.reset();
+    pipeline.reset();
+}
+
 void pipelineStoreLazyBufferPoolTests() {
     using namespace AgcDriver::Graphics;
     mock = MockVulkan{};
@@ -16124,7 +16326,7 @@ void pipelineLibraryPathFailureTests() {
     Require(mock.live == 0, "the library path failure tests leaked Vulkan objects");
 }
 
-void pipelineDeferredBuildTests() {
+void pipelineDeferredBuildTests(bool refuseBackground) {
     using namespace AgcDriver::Graphics;
     mock = MockVulkan{};
     auto context = mockContext();
@@ -16167,10 +16369,19 @@ void pipelineDeferredBuildTests() {
         Require(DefersDrawPipelineBuild(context, masked, maskedShaders), "the draw with read-only depth did not defer its build");
     }
     const auto created = mock.pipelineCreateCount;
+    const auto skipped = AgcDriver::PipelineCompileMemory().Skipped();
     std::uint64_t hash = 1;
     {
         const PipelineSetLayouts resources{mainLayout, fragmentLayout, true, *mainKey, fragmentKey};
         Require(ResidentPipelineOrDeferredBuild(context, State{}, VertexInputLayout{}, resources, shaders, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, &hash) == nullptr && hash == 0, "a cold deferred pipeline was returned before its build");
+    }
+    if (refuseBackground) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (AgcDriver::PipelineCompileMemory().Skipped() == skipped) {
+            Require(std::chrono::steady_clock::now() < deadline, "the deferred pipeline did not honor the compile reserve");
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        Require(mock.pipelineCreateCount == created, "Vulkan built the deferred pipeline despite the compile reserve");
     }
     const auto copiedVertex = *vertex;
     vertex.reset();
@@ -16874,6 +17085,7 @@ void pipelineJournalTests(bool longPath = false, bool extended = false) {
         Require(repeated.recordedGraphics == recorded.recordedGraphics && repeated.recordedCompute == recorded.recordedCompute && repeated.recordedModules == recorded.recordedModules, "a repeated pipeline was recorded again");
         Require(std::filesystem::file_size(journalFile) > 0, "the journal file is empty");
         const auto storeBefore = PipelineStoreTotals();
+        const auto progressBefore = PipelineJournalReplayed();
         std::vector<std::byte> receivedWords;
         ShaderRecompiler::RecompileResult received;
         bool receivedPush = false;
@@ -16884,12 +17096,14 @@ void pipelineJournalTests(bool longPath = false, bool extended = false) {
             ++computeCalls;
             received = shader;
             receivedPush = pushConstants;
-            return true;
+            return ComputePipelineReplayStatus::Built;
         }};
         auto replay = StartPipelineJournalReplay(context, fingerprint, hooks);
         Require(replay != nullptr, "the replay did not start");
         replay->Wait();
         Require(replay->Done(), "the replay did not finish");
+        const auto progress = PipelineJournalReplayed();
+        Require(progress.running == 0 && progress.total == progressBefore.total + 2 && progress.done == progressBefore.done + 2, "the replay did not count its two entries as its total and as done");
         const auto totals = PipelineJournalTotals();
         Require(totals.loadedRecipes == 2 && totals.loadedModules == 3 && totals.droppedRecords == 0, "the replay did not load the two recorded pipelines and three modules");
         Require(totals.replayedGraphics == 1 && totals.replayedCompute == 1 && totals.replayRejected == 0 && totals.replayFailed == 0, "the replay did not build one graphics and one compute pipeline");
@@ -16975,6 +17189,8 @@ void pipelineJournalTests(bool longPath = false, bool extended = false) {
             Require(cancelled != nullptr, "the third replay did not start");
             cancelled->Cancel();
             cancelled->Wait();
+            const auto cancelledProgress = PipelineJournalReplayed();
+            Require(cancelledProgress.running == 0 && cancelledProgress.done == cancelledProgress.total, "a cancelled replay left entries it never took counted as pending");
             const auto after = PipelineJournalTotals();
             Require(cancelled->Done() && after.replayFailed == 0 && after.replayRejected == 0 && after.replayedGraphics + after.replayPresent <= before.replayedGraphics + before.replayPresent + 1, "a cancelled replay did not stop cleanly");
         }
@@ -17895,6 +18111,15 @@ int main(int argc, char** argv) {
             std::cout << "pipeline library clear waits for active part builds\n";
             return 0;
         }
+        if (argc == 2 && std::string_view(argv[1]) == "--pipeline-library-compile-memory") {
+            pipelineLibraryCompileMemoryTests();
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--pipeline-cache-compile-lock") {
+            pipelineCacheCompileLockTests();
+            std::cout << "a cached background pipeline completed during a foreground compile retry\n";
+            return 0;
+        }
         if (argc == 2 && std::string_view(argv[1]) == "--pipeline-library-deferred-relink-after-clear") {
             deferredRelinkAfterClearTests();
             std::cout << "deferred optimized relink is skipped after pipeline libraries are cleared\n";
@@ -17927,14 +18152,20 @@ int main(int argc, char** argv) {
             std::cout << "a graphics pipeline is counted under its library path only once it is created\n";
             return 0;
         }
-        if (argc == 2 && std::string_view(argv[1]) == "--pipeline-deferred-build") {
-            pipelineDeferredBuildTests();
+        if (argc == 2 && (std::string_view(argv[1]) == "--pipeline-deferred-build" ||
+                          std::string_view(argv[1]) == "--pipeline-deferred-build-reserve")) {
+            pipelineDeferredBuildTests(std::string_view(argv[1]) == "--pipeline-deferred-build-reserve");
             std::cout << "deferred pipeline builds skip cold draws and store the draw's pipeline\n";
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--pipeline-store-touch") {
             pipelineStoreTouchTests();
             std::cout << "a touched pipeline is returned as a hit and stays recently used\n";
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--pipeline-build-progress") {
+            pipelineBuildProgressTests();
+            std::cout << "pipeline builds are counted in flight while created and as built once done\n";
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--pipeline-store-lazy-buffer-pool") {
@@ -18070,6 +18301,33 @@ int main(int argc, char** argv) {
             Require(mock.live == 0, "the heap mirror run unwatch test leaked Vulkan objects");
             return 0;
         }
+        if (argc == 2 && std::string_view(argv[1]) == "--address-copy-last-resort") {
+#ifdef _WIN32
+            _putenv_s("APS5_ADDRESS_COPY_MAX_MIB", "1");
+            _putenv_s("APS5_NO_LEASE_MIRROR", "1");
+#else
+            setenv("APS5_ADDRESS_COPY_MAX_MIB", "1", 1);
+            setenv("APS5_NO_LEASE_MIRROR", "1", 1);
+#endif
+            mock = MockVulkan{};
+            auto context = mockContext();
+            context.bufferDeviceAddress = true;
+            context.limits.maxStorageBufferRange = 1u << 27;
+            const BdaTestAccess access{
+                [](VkBuffer buffer) -> std::span<std::byte> { return mockBufferMemory(buffer); },
+                {},
+                [](VkDeviceAddress address) {
+                    const auto offset = address - 0x100000000000ULL;
+                    const auto buffer = reinterpret_cast<VkBuffer>(offset / 0x10000);
+                    return mockBufferMemory(buffer).subspan(offset % 0x10000);
+                },
+                {},
+                {}
+            };
+            const bool tested = RunAddressCopyLastResortTests(context, access);
+            Require(mock.live == 0, "the last-resort import test leaked Vulkan objects");
+            return tested ? 0 : 77;
+        }
         if (argc == 2 && (std::string_view(argv[1]) == "--address-copy-cap" || std::string_view(argv[1]) == "--address-copy-cap-remembered" || std::string_view(argv[1]) == "--address-copy-cap-mirror" || std::string_view(argv[1]) == "--unwatched-mirror-import")) {
 #ifdef _WIN32
             _putenv_s("APS5_ADDRESS_COPY_MAX_MIB", "1");
@@ -18097,6 +18355,21 @@ int main(int argc, char** argv) {
                 else RunAddressCopyCapTests(context, access, std::string_view(argv[1]) == "--address-copy-cap-remembered", frames);
                 Require(mock.live == 0, "the address copy cap test leaked Vulkan objects");
             }
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--host-import-idle") {
+#ifdef _WIN32
+            _putenv_s("APS5_HOST_IMPORT_IDLE_MS", "0");
+#else
+            setenv("APS5_HOST_IMPORT_IDLE_MS", "0", 1);
+#endif
+            mock = MockVulkan{};
+            auto context = mockContext();
+            context.bufferDeviceAddress = true;
+            context.limits.maxStorageBufferRange = 1u << 27;
+            RunHostImportIdleTests(context);
+            AgcDriver::Graphics::ClearHostImports(context.device);
+            Require(mock.live == 0, "the host import idle test leaked Vulkan objects");
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--host-import-validity") {
@@ -18268,6 +18541,7 @@ int main(int argc, char** argv) {
         pipelineLibraryDynamicDepthBiasTests();
         staticDiscardPipelineTests();
         pipelineLibraryClearWaitsForBuildTests();
+        pipelineLibraryCompileMemoryTests();
         tessellationPipelineLibraryCacheTests();
         framebufferOwnerTests();
         hdrComponentSwapTests();
@@ -18293,6 +18567,7 @@ int main(int argc, char** argv) {
         float11_11_10TargetTests();
         unorm4_4_4_4TargetTests();
         uintTargetTests();
+        sintTargetTests();
         DepthBoundsBiasTests();
         conservativeZExportTests();
         interpolatorSettingsPastCountTests();
