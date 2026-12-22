@@ -1,6 +1,8 @@
+import json
 import os
 from pathlib import Path
 import platform
+import struct
 import subprocess
 import sys
 import tempfile
@@ -11,6 +13,7 @@ from guest_import_fixtures import executable
 from nid import nid
 from test_guest_module_directories import module_with_symbol, needed_libraries
 from test_guest_symbol_names import imported_symbols
+from test_linux_guest_qualified_imports import relocation_bindings
 
 
 def library(work, name, symbol, value):
@@ -23,7 +26,7 @@ def library(work, name, symbol, value):
     return output.read_bytes()
 
 
-def convert(relinker, case, image, module=None):
+def convert(relinker, case, image, module=None, flags=()):
     case.mkdir()
     if module is not None:
         (case / "sce_module").mkdir()
@@ -32,7 +35,7 @@ def convert(relinker, case, image, module=None):
     source.write_bytes(image)
     output = case / "output.elf"
     options = [] if module is not None else ["--skip-sce-module"]
-    result = subprocess.run([str(relinker), *options, str(source), str(output)], capture_output=True, text=True, timeout=30)
+    result = subprocess.run([str(relinker), "--registry", *options, *flags, str(source), str(output)], capture_output=True, text=True, timeout=30)
     assert result.returncode == 0, (case.name, result.stdout, result.stderr)
     return output
 
@@ -59,6 +62,22 @@ def main():
             "padebug": convert(relinker, work / "padebug", executable("libSceGnmDriver_padebug.prx", "shared")),
             "ssl2": convert(relinker, work / "ssl2", executable("libSceSsl2.prx", "shared")),
         }
+        for label, output in cases.items():
+            entry, = json.loads(output.with_suffix(".registry.json").read_text())
+            if label in ("guest", "qualified"):
+                assert "linuxLookup" not in entry, entry
+            else:
+                assert entry["nid"] == "shared", entry
+                assert {entry["linuxLookup"]} == imported_symbols(output.read_bytes()), entry
+        multiple = executable("available.sprx", "shared", extra_symbols=("second",))
+        struct.pack_into("<Q", multiple, 0x4918, 0x4a20)
+        base = 0x400000000
+        output = convert(relinker, work / "same-target", multiple, flags=("--linux-fixed-base", hex(base)))
+        entries = json.loads(output.with_suffix(".registry.json").read_text())
+        assert len(entries) == 2 and entries[0]["targetOffset"] == entries[1]["targetOffset"], entries
+        expected = sorted((base + int(entry["targetOffset"], 16), entry["linuxLookup"], 6) for entry in entries)
+        assert relocation_bindings(output.read_bytes()) == expected, entries
+        assert all(entry["linuxLookup"] == nid(entry["nid"]) for entry in entries), entries
         image = cases["padebug"].read_bytes()
         assert imported_symbols(image) == {"shared"}, imported_symbols(image)
         assert needed_libraries(image) == ["libSceGnmDriver.prx"], needed_libraries(image)
