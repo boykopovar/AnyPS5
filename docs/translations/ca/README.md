@@ -1,4 +1,4 @@
-[English](../../README.md) | [Português (Brasil)](README.pt-BR.md) | [Español](README.es.md) | **Català** | [Français](README.fr.md) | [Italiano](README.it.md) | [简体中文](README.zh-CN.md) | [Русский](README.ru.md) | [Bahasa Indonesia](README.id.md) | [Polski](README.pl.md) | [日本語](README.ja.md) | [தமிழ்](README.ta.md) | [العربية](README.ar.md) | [Ελληνικά](README.el.md) | [Türkçe](README.tr.md) | [עברית](README.he.md) | [Deutsch](README.de.md) | [Română](README.ro.md)
+[English](../../../README.md) | [Português (Brasil)](../pt-BR/README.md) | [Español](../es/README.md) | **Català** | [Français](../fr/README.md) | [Italiano](../it/README.md) | [简体中文](../zh-CN/README.md) | [Русский](../ru/README.md) | [Bahasa Indonesia](../id/README.md) | [Polski](../pl/README.md) | [日本語](../ja/README.md) | [தமிழ்](../ta/README.md) | [العربية](../ar/README.md) | [Ελληνικά](../el/README.md) | [Türkçe](../tr/README.md) | [עברית](../he/README.md) | [Deutsch](../de/README.md) | [Română](../ro/README.md)
 
 # Sobre
 
@@ -8,9 +8,9 @@ La compilació que només inclou el relinker funciona a macOS, inclòs Apple sil
 
 [**Convertidor web**](https://boykopovar.github.io/AnyPS5/) - els fitxers es queden al teu dispositiu.
 
-Inclou un [relinker](../../core/relinker) que converteix l'executable al format natiu del sistema de destinació i implementacions de les [biblioteques prx del sistema](../../core/libs/prx) aptes per a l'enllaçament dinàmic. Sense emulació ni un procés a part en temps d'execució.
+Inclou un [relinker](../../../core/relinker) que converteix l'executable al format natiu del sistema de destinació i implementacions de les [biblioteques prx del sistema](../../../core/libs/prx) aptes per a l'enllaçament dinàmic. Sense emulació ni un procés a part en temps d'execució.
 
-[**Discord**](https://discord.gg/x9naWVzC6A), [Ús](USAGE.md), [Instruccions de compilació](../dev/BUILD.md), [Arquitectura](../dev/ARCHITECTURE.md), [Deute tècnic del projecte](../dev/TechnicalDebt.md), [convencions d'estil de codi](../dev/CONVENTIONS.md), [com contribuir](../../CONTRIBUTING.md)
+[**Discord**](https://discord.gg/x9naWVzC6A), [Ús](../../user/USAGE.md), [Instruccions de compilació](../../dev/BUILD.md), [Arquitectura](../../dev/ARCHITECTURE.md), [Deute tècnic del projecte](../../dev/TechnicalDebt.md), [convencions d'estil de codi](../../dev/CONVENTIONS.md), [com contribuir](../../../CONTRIBUTING.md)
 
 ## Estat
 
@@ -20,11 +20,11 @@ Inclou un [relinker](../../core/relinker) que converteix l'executable al format 
 
 [Historial de progrés](https://boykopovar.github.io/AnyPS5/history.html)
 
-<sub>* Biblioteques del sistema: percentatge de les funcions que el projecte coneix fins ara (declarades a [core/libs/prx](../../core/libs/prx)), no de totes les funcions del sistema de la PS5. El total creix a mesura que es declaren més funcions.</sub>
+<sub>* Biblioteques del sistema: percentatge de les funcions que el projecte coneix fins ara (declarades a [core/libs/prx](../../../core/libs/prx)), no de totes les funcions del sistema de la PS5. El total creix a mesura que es declaren més funcions.</sub>
 
 Les situacions no suportades o inesperades llancen una excepció de C++, normalment `std::runtime_error`. Una excepció que no es captura imprimeix el seu `what()` a stderr i acaba el procés.
 
-El [recompilador de shaders](../../core/shader/recompiler/Recompiler.cpp) genera SPIR-V correctament (validat amb [Spirv-Tools](../../3rdparty/SPIRV-Tools) quan es compila amb `ANYPS5_ENABLE_SPIRV_TOOLS`).
+El [recompilador de shaders](../../../core/shader/recompiler/Recompiler.cpp) genera SPIR-V correctament (validat amb [Spirv-Tools](../../../3rdparty/SPIRV-Tools) quan es compila amb `ANYPS5_ENABLE_SPIRV_TOOLS`).
 
 ## Compatibilitat
 
@@ -32,7 +32,7 @@ L'estat de cada joc i els informes de proves són a les discussions de [Game bri
 
 ## Assignació de controls
 
-S'admeten els comandaments assignats per SDL, inclosos els sticks analògics i els gatells. Els controls de teclat i ratolí es poden configurar amb un fitxer `anyps5-input.ini`. Consulta [assignació de controls](INPUT_MAPPING.md) per veure els dispositius admesos i el format de configuració.
+S'admeten els comandaments assignats per SDL, inclosos els sticks analògics i els gatells. Els controls de teclat i ratolí es poden configurar amb un fitxer `anyps5-input.ini`. Consulta [assignació de controls](../../user/INPUT_MAPPING.md) per veure els dispositius admesos i el format de configuració.
 
 ## Avís legal
 

@@ -1,4 +1,4 @@
-[English](../../README.md) | [Português (Brasil)](README.pt-BR.md) | [Español](README.es.md) | [Català](README.ca.md) | [Français](README.fr.md) | [Italiano](README.it.md) | [简体中文](README.zh-CN.md) | [Русский](README.ru.md) | [Bahasa Indonesia](README.id.md) | [Polski](README.pl.md) | [日本語](README.ja.md) | [தமிழ்](README.ta.md) | [العربية](README.ar.md) | **Ελληνικά** | [Türkçe](README.tr.md) | [עברית](README.he.md) | [Deutsch](README.de.md) | [Română](README.ro.md)
+[English](../../../README.md) | [Português (Brasil)](../pt-BR/README.md) | [Español](../es/README.md) | [Català](../ca/README.md) | [Français](../fr/README.md) | [Italiano](../it/README.md) | [简体中文](../zh-CN/README.md) | [Русский](../ru/README.md) | [Bahasa Indonesia](../id/README.md) | [Polski](../pl/README.md) | [日本語](../ja/README.md) | [தமிழ்](../ta/README.md) | [العربية](../ar/README.md) | **Ελληνικά** | [Türkçe](../tr/README.md) | [עברית](../he/README.md) | [Deutsch](../de/README.md) | [Română](../ro/README.md)
 
 # Σχετικά
 
@@ -8,9 +8,9 @@
 
 [**Μετατροπέας Web**](https://boykopovar.github.io/AnyPS5/) – τα αρχεία παραμένουν στη συσκευή σας.
 
-Περιλαμβάνει έναν [relinker](../../core/relinker) που μετατρέπει το εκτελέσιμο αρχείο στη εγγενή (native) μορφή του συστήματος-στόχου, καθώς και υλοποιήσεις των [βιβλιοθηκών συστήματος prx](../../core/libs/prx) κατάλληλες για δυναμική σύνδεση (dynamic linking). Χωρίς εξομοίωση (emulation) ή ξεχωριστή διεργασία κατά τον χρόνο εκτέλεσης.
+Περιλαμβάνει έναν [relinker](../../../core/relinker) που μετατρέπει το εκτελέσιμο αρχείο στη εγγενή (native) μορφή του συστήματος-στόχου, καθώς και υλοποιήσεις των [βιβλιοθηκών συστήματος prx](../../../core/libs/prx) κατάλληλες για δυναμική σύνδεση (dynamic linking). Χωρίς εξομοίωση (emulation) ή ξεχωριστή διεργασία κατά τον χρόνο εκτέλεσης.
 
-[**Discord**](https://discord.gg/x9naWVzC6A), [Χρήση](USAGE.md), [Οδηγίες μεταγλώττισης (Build)](../dev/BUILD.md), [Αρχιτεκτονική](../dev/ARCHITECTURE.md), [Τεχνικό χρέος του έργου](../dev/TechnicalDebt.md), [Κανόνες στυλ κώδικα](../dev/CONVENTIONS.md), [Πώς να συνεισφέρετε](../../CONTRIBUTING.md)
+[**Discord**](https://discord.gg/x9naWVzC6A), [Χρήση](../../user/USAGE.md), [Οδηγίες μεταγλώττισης (Build)](../../dev/BUILD.md), [Αρχιτεκτονική](../../dev/ARCHITECTURE.md), [Τεχνικό χρέος του έργου](../../dev/TechnicalDebt.md), [Κανόνες στυλ κώδικα](../../dev/CONVENTIONS.md), [Πώς να συνεισφέρετε](../../../CONTRIBUTING.md)
 
 ## Κατάσταση
 
@@ -20,11 +20,11 @@
 
 [Ιστορικό προόδου](https://boykopovar.github.io/AnyPS5/history.html)
 
-<sub>* Βιβλιοθήκες συστήματος: ποσοστό των συναρτήσεων που είναι γνωστές στο έργο μέχρι στιγμής (δηλωμένες στο [core/libs/prx](../../core/libs/prx)), και όχι του συνόλου των συναρτήσεων συστήματος του PS5. Το σύνολο αυξάνεται καθώς δηλώνονται περισσότερες συναρτήσεις.</sub>
+<sub>* Βιβλιοθήκες συστήματος: ποσοστό των συναρτήσεων που είναι γνωστές στο έργο μέχρι στιγμής (δηλωμένες στο [core/libs/prx](../../../core/libs/prx)), και όχι του συνόλου των συναρτήσεων συστήματος του PS5. Το σύνολο αυξάνεται καθώς δηλώνονται περισσότερες συναρτήσεις.</sub>
 
 Οι μη υποστηριζόμενες ή απροσδόκητες καταστάσεις προκαλούν μια εξαίρεση (exception) της C++, συνήθως std::runtime_error. Μια εξαίρεση που δεν συλλαμβάνεται εκτυπώνει το what() της στο stderr και τερματίζει τη διεργασία.
 
-Ο [αναμεταγλωττιστής shaders (shader recompiler)](../../core/shader/recompiler/Recompiler.cpp) παράγει επιτυχώς SPIR-V (επικυρωμένο μέσω [Spirv-Tools](../../3rdparty/SPIRV-Tools)) όταν χτίζεται με το ANYPS5_ENABLE_SPIRV_TOOLS.
+Ο [αναμεταγλωττιστής shaders (shader recompiler)](../../../core/shader/recompiler/Recompiler.cpp) παράγει επιτυχώς SPIR-V (επικυρωμένο μέσω [Spirv-Tools](../../../3rdparty/SPIRV-Tools)) όταν χτίζεται με το ANYPS5_ENABLE_SPIRV_TOOLS.
 
 ## Συμβατότητα
 
@@ -32,7 +32,7 @@
 
 ## Αντιστοίχιση εισόδου (Input mapping)
 
-Υποστηρίζονται χειριστήρια παιχνιδιών με αντιστοίχιση SDL, συμπεριλαμβανομένων των αναλογικών μοχλών και των σκανδαλών. Ο έλεγχος με πληκτρολόγιο και ποντίκι μπορεί να ρυθμιστεί μέσω ενός αρχείου `anyps5-input.ini`. Δείτε την [αντιστοίχιση εισόδου](INPUT_MAPPING.md) για τις υποστηριζόμενες συσκευές και τη μορφή ρύθμισης.
+Υποστηρίζονται χειριστήρια παιχνιδιών με αντιστοίχιση SDL, συμπεριλαμβανομένων των αναλογικών μοχλών και των σκανδαλών. Ο έλεγχος με πληκτρολόγιο και ποντίκι μπορεί να ρυθμιστεί μέσω ενός αρχείου `anyps5-input.ini`. Δείτε την [αντιστοίχιση εισόδου](../../user/INPUT_MAPPING.md) για τις υποστηριζόμενες συσκευές και τη μορφή ρύθμισης.
 
 ## Αποποίηση ευθυνών
 

@@ -1,4 +1,4 @@
-[English](../../README.md) | [Português (Brasil)](README.pt-BR.md) | [Español](README.es.md) | [Català](README.ca.md) | [Français](README.fr.md) | [Italiano](README.it.md) | [简体中文](README.zh-CN.md) | [Русский](README.ru.md) | [Bahasa Indonesia](README.id.md) | [Polski](README.pl.md) | [日本語](README.ja.md) | [தமிழ்](README.ta.md) | [العربية](README.ar.md) | [Ελληνικά](README.el.md) | [Türkçe](README.tr.md) | **עברית** | [Deutsch](README.de.md) | [Română](README.ro.md)
+[English](../../../README.md) | [Português (Brasil)](../pt-BR/README.md) | [Español](../es/README.md) | [Català](../ca/README.md) | [Français](../fr/README.md) | [Italiano](../it/README.md) | [简体中文](../zh-CN/README.md) | [Русский](../ru/README.md) | [Bahasa Indonesia](../id/README.md) | [Polski](../pl/README.md) | [日本語](../ja/README.md) | [தமிழ்](../ta/README.md) | [العربية](../ar/README.md) | [Ελληνικά](../el/README.md) | [Türkçe](../tr/README.md) | **עברית** | [Deutsch](../de/README.md) | [Română](../ro/README.md)
 
 # אודות
 
@@ -8,9 +8,9 @@
 
 [**ממיר הרשת**](https://boykopovar.github.io/AnyPS5/) - הקבצים נשארים במכשיר שלך.
 
-כולל [relinker](../../core/relinker) שממיר את קובץ ההרצה לפורמט המקורי של מערכת היעד, ומימושים של [ספריות ה-prx של המערכת](../../core/libs/prx) המתאימים לקישור דינמי. אין אמולציה ואין תהליך runtime נפרד.
+כולל [relinker](../../../core/relinker) שממיר את קובץ ההרצה לפורמט המקורי של מערכת היעד, ומימושים של [ספריות ה-prx של המערכת](../../../core/libs/prx) המתאימים לקישור דינמי. אין אמולציה ואין תהליך runtime נפרד.
 
-[**Discord**](https://discord.gg/x9naWVzC6A), [שימוש](USAGE.md), [הוראות בנייה](../dev/BUILD.md), [ארכיטקטורה](../dev/ARCHITECTURE.md), [החוב הטכני של הפרויקט](../dev/TechnicalDebt.md), [מוסכמות סגנון הקוד](../dev/CONVENTIONS.md), [תרומה לפרויקט](../../CONTRIBUTING.md)
+[**Discord**](https://discord.gg/x9naWVzC6A), [שימוש](../../user/USAGE.md), [הוראות בנייה](../../dev/BUILD.md), [ארכיטקטורה](../../dev/ARCHITECTURE.md), [החוב הטכני של הפרויקט](../../dev/TechnicalDebt.md), [מוסכמות סגנון הקוד](../../dev/CONVENTIONS.md), [תרומה לפרויקט](../../../CONTRIBUTING.md)
 
 ## מצב
 
@@ -20,11 +20,11 @@
 
 [היסטוריית ההתקדמות](https://boykopovar.github.io/AnyPS5/history.html)
 
-<sub>* ספריות מערכת: אחוז הפונקציות המוכרות לפרויקט עד כה (המוצהרות ב-[core/libs/prx](../../core/libs/prx)), ולא מכלל פונקציות המערכת של PS5. הסך הכולל גדל ככל שמוצהרות פונקציות נוספות.</sub>
+<sub>* ספריות מערכת: אחוז הפונקציות המוכרות לפרויקט עד כה (המוצהרות ב-[core/libs/prx](../../../core/libs/prx)), ולא מכלל פונקציות המערכת של PS5. הסך הכולל גדל ככל שמוצהרות פונקציות נוספות.</sub>
 
 מצבים שאינם נתמכים או שאינם צפויים זורקים חריגת C++, בדרך כלל `std::runtime_error`. חריגה שאיש אינו תופס מדפיסה את ה-`what()` שלה ל-stderr ומסיימת את התהליך.
 
-[מהדר ה-shaders מחדש](../../core/shader/recompiler/Recompiler.cpp) מפיק SPIR-V בהצלחה (מאומת באמצעות [Spirv-Tools](../../3rdparty/SPIRV-Tools) בבנייה עם `ANYPS5_ENABLE_SPIRV_TOOLS`).
+[מהדר ה-shaders מחדש](../../../core/shader/recompiler/Recompiler.cpp) מפיק SPIR-V בהצלחה (מאומת באמצעות [Spirv-Tools](../../../3rdparty/SPIRV-Tools) בבנייה עם `ANYPS5_ENABLE_SPIRV_TOOLS`).
 
 ## תאימות
 
@@ -32,7 +32,7 @@
 
 ## מיפוי קלט
 
-בקרי משחק הממופים דרך SDL נתמכים, כולל ג'ויסטיקים אנלוגיים והדקים. אפשר להגדיר שליטה במקלדת ובעכבר באמצעות קובץ `anyps5-input.ini`. ראו [מיפוי קלט](INPUT_MAPPING.md) לרשימת ההתקנים הנתמכים ולפורמט ההגדרות.
+בקרי משחק הממופים דרך SDL נתמכים, כולל ג'ויסטיקים אנלוגיים והדקים. אפשר להגדיר שליטה במקלדת ובעכבר באמצעות קובץ `anyps5-input.ini`. ראו [מיפוי קלט](../../user/INPUT_MAPPING.md) לרשימת ההתקנים הנתמכים ולפורמט ההגדרות.
 
 ## הבהרה
 

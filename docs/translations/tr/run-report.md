@@ -1,6 +1,6 @@
 # Çalıştırma raporu
 
-`anyps5-report.json`, tek bir çalıştırmanın yapılandırılmış özetidir. [`run-report.schema.json`](../run-report.schema.json) biçiminin tek doğruluk kaynağıdır; [`run-report-fixtures/`](../run-report-fixtures/) içindeki örnek raporların hepsi ona göre doğrulanır. Bu sürüm 1'dir. Bir alan eklemek sürüm 1'i korur; bir alanı yeniden adlandırmak ya da kaldırmak veya anlamını değiştirmek sürüm 2'dir.
+`anyps5-report.json`, tek bir çalıştırmanın yapılandırılmış özetidir. [`run-report.schema.json`](../../run-report.schema.json) biçiminin tek doğruluk kaynağıdır; [`run-report-fixtures/`](../../run-report-fixtures/) içindeki örnek raporların hepsi ona göre doğrulanır. Bu sürüm 1'dir. Bir alan eklemek sürüm 1'i korur; bir alanı yeniden adlandırmak ya da kaldırmak veya anlamını değiştirmek sürüm 2'dir.
 
 Bir raporun okunabilir özetini şununla yazdırın:
 

@@ -1,4 +1,4 @@
-[English](../../README.md) | [Português (Brasil)](README.pt-BR.md) | [Español](README.es.md) | [Català](README.ca.md) | **Français** | [Italiano](README.it.md) | [简体中文](README.zh-CN.md) | [Русский](README.ru.md) | [Bahasa Indonesia](README.id.md) | [Polski](README.pl.md) | [日本語](README.ja.md) | [தமிழ்](README.ta.md) | [العربية](README.ar.md) | [Ελληνικά](README.el.md) | [Türkçe](README.tr.md) | [עברית](README.he.md) | [Deutsch](README.de.md) | [Română](README.ro.md)
+[English](../../../README.md) | [Português (Brasil)](../pt-BR/README.md) | [Español](../es/README.md) | [Català](../ca/README.md) | **Français** | [Italiano](../it/README.md) | [简体中文](../zh-CN/README.md) | [Русский](../ru/README.md) | [Bahasa Indonesia](../id/README.md) | [Polski](../pl/README.md) | [日本語](../ja/README.md) | [தமிழ்](../ta/README.md) | [العربية](../ar/README.md) | [Ελληνικά](../el/README.md) | [Türkçe](../tr/README.md) | [עברית](../he/README.md) | [Deutsch](../de/README.md) | [Română](../ro/README.md)
 
 # À propos
 
@@ -8,9 +8,9 @@ La compilation en mode relinker seul fonctionne sur macOS, y compris sur Apple s
 
 [**Convertisseur web**](https://boykopovar.github.io/AnyPS5/) - les fichiers restent sur votre appareil.
 
-Inclut un [relinker](../../core/relinker) qui convertit l'exécutable au format natif du système cible ainsi que des implémentations des [bibliothèques prx système](../../core/libs/prx) adaptées à l'édition de liens dynamique. Aucune émulation ni processus d'exécution séparé.
+Inclut un [relinker](../../../core/relinker) qui convertit l'exécutable au format natif du système cible ainsi que des implémentations des [bibliothèques prx système](../../../core/libs/prx) adaptées à l'édition de liens dynamique. Aucune émulation ni processus d'exécution séparé.
 
-[**Discord**](https://discord.gg/x9naWVzC6A), [Utilisation](USAGE.md), [Instructions de compilation](../dev/BUILD.md), [Architecture](../dev/ARCHITECTURE.md), [Dette technique du projet](../dev/TechnicalDebt.md), [conventions de style de code](../dev/CONVENTIONS.md), [contribuer](../../CONTRIBUTING.md)
+[**Discord**](https://discord.gg/x9naWVzC6A), [Utilisation](../../user/USAGE.md), [Instructions de compilation](../../dev/BUILD.md), [Architecture](../../dev/ARCHITECTURE.md), [Dette technique du projet](../../dev/TechnicalDebt.md), [conventions de style de code](../../dev/CONVENTIONS.md), [contribuer](../../../CONTRIBUTING.md)
 
 ## État
 
@@ -20,11 +20,11 @@ Inclut un [relinker](../../core/relinker) qui convertit l'exécutable au format 
 
 [Historique de progression](https://boykopovar.github.io/AnyPS5/history.html)
 
-<sub>* Bibliothèques système : pourcentage des fonctions connues du projet jusqu'à présent (déclarées dans [core/libs/prx](../../core/libs/prx)), et non de toutes les fonctions système de la PS5. Le total augmente à mesure que de nouvelles fonctions sont déclarées.</sub>
+<sub>* Bibliothèques système : pourcentage des fonctions connues du projet jusqu'à présent (déclarées dans [core/libs/prx](../../../core/libs/prx)), et non de toutes les fonctions système de la PS5. Le total augmente à mesure que de nouvelles fonctions sont déclarées.</sub>
 
 Les états non pris en charge ou inattendus lèvent une exception C++, généralement `std::runtime_error`. Une exception non interceptée affiche son `what()` sur `stderr` et termine le processus.
 
-Le [recompilateur de shaders](../../core/shader/recompiler/Recompiler.cpp) produit avec succès du SPIR-V (validé via [Spirv-Tools](../../3rdparty/SPIRV-Tools) lors d'une compilation avec `ANYPS5_ENABLE_SPIRV_TOOLS`).
+Le [recompilateur de shaders](../../../core/shader/recompiler/Recompiler.cpp) produit avec succès du SPIR-V (validé via [Spirv-Tools](../../../3rdparty/SPIRV-Tools) lors d'une compilation avec `ANYPS5_ENABLE_SPIRV_TOOLS`).
 
 ## Compatibilité
 
@@ -32,7 +32,7 @@ L'état par jeu et les rapports de test se trouvent dans les discussions [Game b
 
 ## Mappage des entrées
 
-Les manettes mappées par SDL sont prises en charge, y compris les sticks analogiques et les gâchettes. Les contrôles clavier et souris peuvent être configurés avec un fichier `anyps5-input.ini`. Consultez [mappage des entrées](INPUT_MAPPING.md) pour connaître les périphériques pris en charge et le format de configuration.
+Les manettes mappées par SDL sont prises en charge, y compris les sticks analogiques et les gâchettes. Les contrôles clavier et souris peuvent être configurés avec un fichier `anyps5-input.ini`. Consultez [mappage des entrées](../../user/INPUT_MAPPING.md) pour connaître les périphériques pris en charge et le format de configuration.
 
 ## Avertissement
 

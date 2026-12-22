@@ -1,6 +1,6 @@
 # Kumanda, klavye ve fare girdisi
 
-AnyPS5, yerleşik klavye ve fare bağlamalarının yanı sıra SDL ile eşlenmiş oyun kumandalarını kabul eder. Aynı anda en fazla 4 kumanda desteklenir. İlk bağlanan kumanda Oyuncu 1'e atanır ve klavye ve fare girdisiyle birleştirilir; ek kumandalar sırayla Oyuncu 2, 3 ve 4'e atanır (`libSceUserService` kullanıcılarıyla eşleşir). SDL'nin tanıdığı Xbox tarzı kumandalar ve PlayStation kumandaları standart PS düğme yerleşimini kullanır; çubuklar ve analog tetikler olduğu gibi aktarılır ve kumandalar oyun çalışırken dinamik olarak takılıp çıkarılabilir. AnyPS5, hiçbir yapılandırma dosyası yokken yerleşik girdi bağlamalarını kullanır. Girdi bağlamalarını değiştirmek için, oluşturulan oyun çalıştırılabilir dosyasının yanında `anyps5-input.ini` oluşturun. Başka bir yoldaki dosyayı kullanmak için `ANYPS5_INPUT_CONFIG` ayarlayın. Hem oyun dizini hem de bu yol `ü` veya `日本` gibi her türlü karakteri içerebilir. `ANYPS5_PAD_PORT0_STATE=controller` ile klavye ve fare girdisi oyuna yalnızca Oyuncu 1'e bir kumanda bağlıyken ulaşır; bkz. [Kumanda bağlantısı ve kullanıcı 0](USAGE.tr.md#kumanda-bağlantısı-ve-kullanıcı-0).
+AnyPS5, yerleşik klavye ve fare bağlamalarının yanı sıra SDL ile eşlenmiş oyun kumandalarını kabul eder. Aynı anda en fazla 4 kumanda desteklenir. İlk bağlanan kumanda Oyuncu 1'e atanır ve klavye ve fare girdisiyle birleştirilir; ek kumandalar sırayla Oyuncu 2, 3 ve 4'e atanır (`libSceUserService` kullanıcılarıyla eşleşir). SDL'nin tanıdığı Xbox tarzı kumandalar ve PlayStation kumandaları standart PS düğme yerleşimini kullanır; çubuklar ve analog tetikler olduğu gibi aktarılır ve kumandalar oyun çalışırken dinamik olarak takılıp çıkarılabilir. AnyPS5, hiçbir yapılandırma dosyası yokken yerleşik girdi bağlamalarını kullanır. Girdi bağlamalarını değiştirmek için, oluşturulan oyun çalıştırılabilir dosyasının yanında `anyps5-input.ini` oluşturun. Başka bir yoldaki dosyayı kullanmak için `ANYPS5_INPUT_CONFIG` ayarlayın. Hem oyun dizini hem de bu yol `ü` veya `日本` gibi her türlü karakteri içerebilir. `ANYPS5_PAD_PORT0_STATE=controller` ile klavye ve fare girdisi oyuna yalnızca Oyuncu 1'e bir kumanda bağlıyken ulaşır; bkz. [Kumanda bağlantısı ve kullanıcı 0](USAGE.md#kumanda-bağlantısı-ve-kullanıcı-0).
 
 Xbox yerleşimli bir kumanda için A/B/X/Y düğmeleri Cross/Circle/Square/Triangle'a, LB/RB düğmeleri L1/R1'e ve LT/RT düğmeleri analog L2/R2'ye eşlenir. Start, Options'a eşlenir. Yön tuşu (D-pad) ve çubuğa basma düğmeleri desteklenir. Bir PlayStation kumandasında dokunmatik yüzey tıklamaları ve dokunmatik yüzeydeki en fazla iki parmağın konumları iletilir. Diğer kumandalarda View (Back), dokunmatik yüzeye tam ortasından basar.
 
@@ -19,7 +19,7 @@ Pencere kısayol tuşları (`ToggleFullscreen`, `TogglePerformanceOverlay`, `Scr
 
 Oyun kumandası bağlamaları otomatik olarak etkinleştirilir. Klavye ve fare geçersiz kılmaları, [kumanda düğmesi yeniden eşlemeden](#kumanda-düğmesi-yeniden-eşleme) bağımsız olarak uygulanır.
 
-Desteklenen eylemler `Cross`, `Circle`, `Triangle`, `Square`, `L1`, `R1`, `L2`, `R2`, `L3`, `R3`, `Options`, `Up`, `Right`, `Down`, `Left`, `LeftStickLeft`, `LeftStickRight`, `LeftStickUp`, `LeftStickDown`, `RightStickLeft`, `RightStickRight`, `RightStickUp`, `RightStickDown`, `TouchLeft`, `TouchRight`, `StickModifier`, `Shake`, `ToggleMouse`, `ToggleFullscreen` (F11), `TogglePerformanceOverlay` (F10, [performans katmanı](USAGE.tr.md#performans-katmanı-overlay)), `Screenshot` (F12, bir sonraki görüntülenen kareyi [ekran görüntüleri](USAGE.tr.md#ekran-görüntüleri) bölümünde açıklandığı gibi kaydeder) ve `ShowPadStatus`'tür (F9, [kumanda durum panelini](USAGE.tr.md#kumanda-durum-paneli) birkaç saniye gösterir). `ToggleFullscreen`, `TogglePerformanceOverlay`, `Screenshot` ve `ShowPadStatus` ayrıca `PAD:` akorlarını kabul eder.
+Desteklenen eylemler `Cross`, `Circle`, `Triangle`, `Square`, `L1`, `R1`, `L2`, `R2`, `L3`, `R3`, `Options`, `Up`, `Right`, `Down`, `Left`, `LeftStickLeft`, `LeftStickRight`, `LeftStickUp`, `LeftStickDown`, `RightStickLeft`, `RightStickRight`, `RightStickUp`, `RightStickDown`, `TouchLeft`, `TouchRight`, `StickModifier`, `Shake`, `ToggleMouse`, `ToggleFullscreen` (F11), `TogglePerformanceOverlay` (F10, [performans katmanı](USAGE.md#performans-katmanı-overlay)), `Screenshot` (F12, bir sonraki görüntülenen kareyi [ekran görüntüleri](USAGE.md#ekran-görüntüleri) bölümünde açıklandığı gibi kaydeder) ve `ShowPadStatus`'tür (F9, [kumanda durum panelini](USAGE.md#kumanda-durum-paneli) birkaç saniye gösterir). `ToggleFullscreen`, `TogglePerformanceOverlay`, `Screenshot` ve `ShowPadStatus` ayrıca `PAD:` akorlarını kabul eder.
 
 ### SDL kumanda algılama ve düzeni
 
@@ -38,7 +38,7 @@ Linux'ta değişkeni oyun işlemi için ayarlayın.
 SDL_GAMECONTROLLERCONFIG_FILE="$PWD/gamecontrollerdb.txt" ./app.elf
 ```
 
-[Kumanda durum panelini](USAGE.tr.md#kumanda-durum-paneli) denetlemek için F9'a basın. SDL dosyayı açılışta yükler. Eşleşen bir dosya girdisi SDL'nin yerleşik eşlemesinin yerini alır ve doğrudan `SDL_GAMECONTROLLERCONFIG` içinde ayarlanan bir eşleme dosyadan önceliklidir. `anyps5-input.ini` içindeki `SDLButton:` girdileri sonra ortaya çıkan SDL düğmelerini PlayStation düğmelerine atar.
+[Kumanda durum panelini](USAGE.md#kumanda-durum-paneli) denetlemek için F9'a basın. SDL dosyayı açılışta yükler. Eşleşen bir dosya girdisi SDL'nin yerleşik eşlemesinin yerini alır ve doğrudan `SDL_GAMECONTROLLERCONFIG` içinde ayarlanan bir eşleme dosyadan önceliklidir. `anyps5-input.ini` içindeki `SDLButton:` girdileri sonra ortaya çıkan SDL düğmelerini PlayStation düğmelerine atar.
 
 ### Kumanda düğmesi yeniden eşleme
 
@@ -60,7 +60,7 @@ Dosya ya da oyunun profili değiştiğinde otomatik olarak yeniden yüklemek iç
 
 `ShowPadStatus`'e ve başka bir eyleme bağlanmış bir tuş, diğer her eylemde olduğu gibi ikisini de tetikler. F9, `ShowPadStatus`'ün yerleşik tuşudur: `Screenshot`'ı, `TogglePerformanceOverlay`'i ya da başka bir eylemi F9'a taşıdıysanız, `ShowPadStatus`'ü de kullanmadığınız bir tuşa bağlayın; aksi halde her basış kumanda durum panelini de gösterir. [Web yapılandırıcı](#web-yapılandırıcı), iki eylemin paylaştığı bir tuş için uyarır.
 
-Üç eylem daha ana bilgisayarın çıkış ses düzeyini kontrol eder: `VolumeDown` (F5), `VolumeUp` (F6) ve `ToggleMute` (F8); [ana bilgisayar ses düzeyi ve sessize alma](USAGE.tr.md#ana-bilgisayar-ses-düzeyi-ve-sessize-alma) bölümünde açıklanmıştır. Bunlar da `PAD:` akorlarını kabul eder.
+Üç eylem daha ana bilgisayarın çıkış ses düzeyini kontrol eder: `VolumeDown` (F5), `VolumeUp` (F6) ve `ToggleMute` (F8); [ana bilgisayar ses düzeyi ve sessize alma](USAGE.md#ana-bilgisayar-ses-düzeyi-ve-sessize-alma) bölümünde açıklanmıştır. Bunlar da `PAD:` akorlarını kabul eder.
 
 ### Varsayılan bağlamalar
 
@@ -134,7 +134,7 @@ MouseSensitivity = 2.5
 
 ## Kumanda zaman çizelgeleri
 
-[Test çalıştırmaları için kumanda girdisi](USAGE.tr.md#test-çalıştırmaları-için-kumanda-girdisi) bölümünde açıklandığı gibi `APS5_PAD_INPUT_FILE` ayarlayın, ardından uygulama kumandasını okumaya başladıktan sonra tam bir düğme dizisini kuyruğa alın. `menu.json` gibi bir JSON dosyası kaydedin:
+[Test çalıştırmaları için kumanda girdisi](USAGE.md#test-çalıştırmaları-için-kumanda-girdisi) bölümünde açıklandığı gibi `APS5_PAD_INPUT_FILE` ayarlayın, ardından uygulama kumandasını okumaya başladıktan sonra tam bir düğme dizisini kuyruğa alın. `menu.json` gibi bir JSON dosyası kaydedin:
 
 ```json
 {"version":1,"events":[{"at_ms":200,"hold_ms":300,"buttons":["cross","r1"]},{"at_ms":1000,"hold_ms":300,"buttons":["down"]}]}
@@ -161,9 +161,9 @@ Dosya `APS5_PAD_RECORDING 1` satırıyla başlar, ardından değişiklik başın
 
 ## Kumanda titreşim gücü
 
-Titreşim, girdi eşleme dosyasının parçası değildir. Bir kumandanın titreşiminin ana bilgisayar tarafındaki gücü, [Kumanda titreşim gücü](USAGE.tr.md#kumanda-titreşim-gücü) bölümünde açıklanan `ANYPS5_RUMBLE` ile ayarlanır; `0` onu bağlı her kumanda için kapatır. Titreşim ayrıca, `ANYPS5_RUMBLE_ON_FOCUS_LOSS=0` ayarlanmadıkça pencere odakta değilken duraklar; bkz. [Pencere odakta değilken titreşim](USAGE.tr.md#pencere-odakta-değilken-titreşim).
+Titreşim, girdi eşleme dosyasının parçası değildir. Bir kumandanın titreşiminin ana bilgisayar tarafındaki gücü, [Kumanda titreşim gücü](USAGE.md#kumanda-titreşim-gücü) bölümünde açıklanan `ANYPS5_RUMBLE` ile ayarlanır; `0` onu bağlı her kumanda için kapatır. Titreşim ayrıca, `ANYPS5_RUMBLE_ON_FOCUS_LOSS=0` ayarlanmadıkça pencere odakta değilken duraklar; bkz. [Pencere odakta değilken titreşim](USAGE.md#pencere-odakta-değilken-titreşim).
 
-Oyuncuların kumandalarını birbirinden ayıran tanımlama darbesi, [Kumanda tanımlama darbesi](USAGE.tr.md#kumanda-tanımlama-darbesi) bölümünde açıklanan `ANYPS5_PAD_IDENTIFY` ile ayarlanır.
+Oyuncuların kumandalarını birbirinden ayıran tanımlama darbesi, [Kumanda tanımlama darbesi](USAGE.md#kumanda-tanımlama-darbesi) bölümünde açıklanan `ANYPS5_PAD_IDENTIFY` ile ayarlanır.
 
 ## Kararlı oyuncu ataması
 
@@ -244,7 +244,7 @@ Geçersiz bir satır, video çıkışı başladığında oyunu, dosyayı ve sat�
 
 ## Web yapılandırıcı
 
-[Girdi eşleyici](../../tools/input-mapper/index.html), klavye, fare, tekerlek ve kumanda akoru bağlamalarını tarayıcıda düzenler. Alternatif bağlamaları, fiziksel tuş yakalamayı, aramayı, INI içe aktarmayı, önizlemeyi, kopyalamayı ve indirmeyi destekler. Eylem ya da grup adına, `F7` gibi tuş adına ya da `MOUSE:Left` gibi tam girdiye göre arayın. Girdi aramaları, yapılandırılmış bağlamaları ve geçersiz kılması olmayan eylemler için yerleşik bağlamaları içerir. Geçersiz içe aktarmalar geçerli yapılandırmayı korur. Geçersiz bağlamalar dışa aktarmayı engeller; yinelenen ve paylaşılan girdiler, korunan yerleşik bağlamalar dahil, uyarı üretir. Bir eylemin tüm bağlamalarını kaldırmak yerleşik girdilerini geri yükler.
+[Girdi eşleyici](../../../tools/input-mapper/index.html), klavye, fare, tekerlek ve kumanda akoru bağlamalarını tarayıcıda düzenler. Alternatif bağlamaları, fiziksel tuş yakalamayı, aramayı, INI içe aktarmayı, önizlemeyi, kopyalamayı ve indirmeyi destekler. Eylem ya da grup adına, `F7` gibi tuş adına ya da `MOUSE:Left` gibi tam girdiye göre arayın. Girdi aramaları, yapılandırılmış bağlamaları ve geçersiz kılması olmayan eylemler için yerleşik bağlamaları içerir. Geçersiz içe aktarmalar geçerli yapılandırmayı korur. Geçersiz bağlamalar dışa aktarmayı engeller; yinelenen ve paylaşılan girdiler, korunan yerleşik bağlamalar dahil, uyarı üretir. Bir eylemin tüm bağlamalarını kaldırmak yerleşik girdilerini geri yükler.
 
 `ToggleFullscreen` gibi bir emülatör eylemi için bir bağlama ekleyin, girdi türü olarak `PAD`'i seçin ve bağlama değerinde bir ya da daha fazla kumanda düğmesi seçin. İçe aktarılmış bir `PAD:` bağlamasını düğmelerini düzenlemek için aynı şekilde açın.
 

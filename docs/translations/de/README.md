@@ -1,4 +1,4 @@
-[English](../../README.md) | [Português (Brasil)](README.pt-BR.md) | [Español](README.es.md) | [Català](README.ca.md) | [Français](README.fr.md) | [Italiano](README.it.md) | [简体中文](README.zh-CN.md) | [Русский](README.ru.md) | [Bahasa Indonesia](README.id.md) | [Polski](README.pl.md) | [日本語](README.ja.md) | [தமிழ்](README.ta.md) | [العربية](README.ar.md) | [Ελληνικά](README.el.md) | [Türkçe](README.tr.md) | [עברית](README.he.md) | **Deutsch** | [Română](README.ro.md)
+[English](../../../README.md) | [Português (Brasil)](../pt-BR/README.md) | [Español](../es/README.md) | [Català](../ca/README.md) | [Français](../fr/README.md) | [Italiano](../it/README.md) | [简体中文](../zh-CN/README.md) | [Русский](../ru/README.md) | [Bahasa Indonesia](../id/README.md) | [Polski](../pl/README.md) | [日本語](../ja/README.md) | [தமிழ்](../ta/README.md) | [العربية](../ar/README.md) | [Ελληνικά](../el/README.md) | [Türkçe](../tr/README.md) | [עברית](../he/README.md) | **Deutsch** | [Română](../ro/README.md)
 
 # Über das Projekt
 
@@ -8,9 +8,9 @@ Der Build, der nur den Relinker enthält, läuft auch unter macOS, einschließli
 
 [**Web-Konverter**](https://boykopovar.github.io/AnyPS5/) - die Dateien bleiben auf deinem Gerät.
 
-Enthält einen [Relinker](../../core/relinker), der die ausführbare Datei in das native Format des Zielsystems umwandelt, sowie Implementierungen der [System-prx-Bibliotheken](../../core/libs/prx), die sich für dynamisches Linken eignen. Keine Emulation und kein separater Laufzeitprozess.
+Enthält einen [Relinker](../../../core/relinker), der die ausführbare Datei in das native Format des Zielsystems umwandelt, sowie Implementierungen der [System-prx-Bibliotheken](../../../core/libs/prx), die sich für dynamisches Linken eignen. Keine Emulation und kein separater Laufzeitprozess.
 
-[**Discord**](https://discord.gg/x9naWVzC6A), [Verwendung](USAGE.md), [Build-Anleitung](../dev/BUILD.md), [Architektur](../dev/ARCHITECTURE.md), [Technische Schulden des Projekts](../dev/TechnicalDebt.md), [Code-Stil-Konventionen](../dev/CONVENTIONS.md), [Mitwirken](../../CONTRIBUTING.md)
+[**Discord**](https://discord.gg/x9naWVzC6A), [Verwendung](../../user/USAGE.md), [Build-Anleitung](../../dev/BUILD.md), [Architektur](../../dev/ARCHITECTURE.md), [Technische Schulden des Projekts](../../dev/TechnicalDebt.md), [Code-Stil-Konventionen](../../dev/CONVENTIONS.md), [Mitwirken](../../../CONTRIBUTING.md)
 
 ## Stand
 
@@ -20,11 +20,11 @@ Enthält einen [Relinker](../../core/relinker), der die ausführbare Datei in da
 
 [Fortschrittsverlauf](https://boykopovar.github.io/AnyPS5/history.html)
 
-<sub>* Systembibliotheken: Anteil der Funktionen, die dem Projekt bisher bekannt sind (deklariert in [core/libs/prx](../../core/libs/prx)), nicht aller PS5-Systemfunktionen. Die Gesamtzahl wächst, je mehr Funktionen deklariert werden.</sub>
+<sub>* Systembibliotheken: Anteil der Funktionen, die dem Projekt bisher bekannt sind (deklariert in [core/libs/prx](../../../core/libs/prx)), nicht aller PS5-Systemfunktionen. Die Gesamtzahl wächst, je mehr Funktionen deklariert werden.</sub>
 
 Nicht unterstützte oder unerwartete Zustände lösen eine C++-Ausnahme aus, meist `std::runtime_error`. Eine Ausnahme, die nicht abgefangen wird, gibt ihr `what()` auf stderr aus und beendet den Prozess.
 
-Der [Shader-Recompiler](../../core/shader/recompiler/Recompiler.cpp) erzeugt erfolgreich SPIR-V (validiert mit [Spirv-Tools](../../3rdparty/SPIRV-Tools), wenn mit `ANYPS5_ENABLE_SPIRV_TOOLS` gebaut wird).
+Der [Shader-Recompiler](../../../core/shader/recompiler/Recompiler.cpp) erzeugt erfolgreich SPIR-V (validiert mit [Spirv-Tools](../../../3rdparty/SPIRV-Tools), wenn mit `ANYPS5_ENABLE_SPIRV_TOOLS` gebaut wird).
 
 ## Kompatibilität
 
@@ -32,7 +32,7 @@ Status und Testberichte einzelner Spiele finden sich in den Diskussionen unter [
 
 ## Eingabezuordnung
 
-Von SDL zugeordnete Gamecontroller werden unterstützt, einschließlich Analogsticks und Trigger. Tastatur- und Maussteuerung lassen sich über eine Datei `anyps5-input.ini` konfigurieren. Die unterstützten Geräte und das Konfigurationsformat sind unter [Eingabezuordnung](INPUT_MAPPING.md) beschrieben.
+Von SDL zugeordnete Gamecontroller werden unterstützt, einschließlich Analogsticks und Trigger. Tastatur- und Maussteuerung lassen sich über eine Datei `anyps5-input.ini` konfigurieren. Die unterstützten Geräte und das Konfigurationsformat sind unter [Eingabezuordnung](../../user/INPUT_MAPPING.md) beschrieben.
 
 ## Haftungsausschluss
 

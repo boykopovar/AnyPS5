@@ -1,4 +1,4 @@
-[English](../../README.md) | [Português (Brasil)](README.pt-BR.md) | [Español](README.es.md) | [Català](README.ca.md) | [Français](README.fr.md) | [Italiano](README.it.md) | [简体中文](README.zh-CN.md) | [Русский](README.ru.md) | [Bahasa Indonesia](README.id.md) | [Polski](README.pl.md) | [日本語](README.ja.md) | [தமிழ்](README.ta.md) | [العربية](README.ar.md) | [Ελληνικά](README.el.md) | **Türkçe** | [עברית](README.he.md) | [Deutsch](README.de.md) | [Română](README.ro.md)
+[English](../../../README.md) | [Português (Brasil)](../pt-BR/README.md) | [Español](../es/README.md) | [Català](../ca/README.md) | [Français](../fr/README.md) | [Italiano](../it/README.md) | [简体中文](../zh-CN/README.md) | [Русский](../ru/README.md) | [Bahasa Indonesia](../id/README.md) | [Polski](../pl/README.md) | [日本語](../ja/README.md) | [தமிழ்](../ta/README.md) | [العربية](../ar/README.md) | [Ελληνικά](../el/README.md) | **Türkçe** | [עברית](../he/README.md) | [Deutsch](../de/README.md) | [Română](../ro/README.md)
 
 # Hakkında
 
@@ -8,9 +8,9 @@ Yalnızca relinker'dan oluşan derleme macOS'ta da çalışır, Apple silicon da
 
 [**Web dönüştürücü**](https://boykopovar.github.io/AnyPS5/) - dosyalar cihazınızda kalır.
 
-Projede, çalıştırılabilir dosyayı hedef sistemin kendi formatına dönüştüren bir [relinker](../../core/relinker) ve [sistem prx kütüphanelerinin](../../core/libs/prx) dinamik bağlamaya uygun implementasyonları bulunur. Emülasyon ya da ayrı bir çalışma zamanı süreci kullanılmaz.
+Projede, çalıştırılabilir dosyayı hedef sistemin kendi formatına dönüştüren bir [relinker](../../../core/relinker) ve [sistem prx kütüphanelerinin](../../../core/libs/prx) dinamik bağlamaya uygun implementasyonları bulunur. Emülasyon ya da ayrı bir çalışma zamanı süreci kullanılmaz.
 
-[**Discord**](https://discord.gg/x9naWVzC6A), [Kullanım](USAGE.tr.md), [Derleme talimatları](../dev/BUILD.md), [Mimari](../dev/ARCHITECTURE.md), [Projenin teknik borcu](../dev/TechnicalDebt.md), [kod stili kuralları](../dev/CONVENTIONS.md), [katkıda bulunma](../../CONTRIBUTING.md)
+[**Discord**](https://discord.gg/x9naWVzC6A), [Kullanım](USAGE.md), [Derleme talimatları](../../dev/BUILD.md), [Mimari](../../dev/ARCHITECTURE.md), [Projenin teknik borcu](../../dev/TechnicalDebt.md), [kod stili kuralları](../../dev/CONVENTIONS.md), [katkıda bulunma](../../../CONTRIBUTING.md)
 
 ## Durum
 
@@ -20,11 +20,11 @@ Projede, çalıştırılabilir dosyayı hedef sistemin kendi formatına dönüş
 
 [İlerleme geçmişi](https://boykopovar.github.io/AnyPS5/history.html)
 
-<sub>* Sistem kütüphaneleri: Oran, PS5'teki tüm sistem fonksiyonlarına göre değil, projenin şu ana kadar bildiği fonksiyonlara ([core/libs/prx](../../core/libs/prx) içinde deklare edilenler) göre hesaplanır. Daha fazla fonksiyon deklare edildikçe toplam sayı artar.</sub>
+<sub>* Sistem kütüphaneleri: Oran, PS5'teki tüm sistem fonksiyonlarına göre değil, projenin şu ana kadar bildiği fonksiyonlara ([core/libs/prx](../../../core/libs/prx) içinde deklare edilenler) göre hesaplanır. Daha fazla fonksiyon deklare edildikçe toplam sayı artar.</sub>
 
 Desteklenmeyen ya da beklenmeyen bir durumda C++ istisnası (genellikle `std::runtime_error`) fırlatılır. Hiçbir yerde yakalanmayan bir istisna `what()` mesajını stderr'e yazdırır ve programı sonlandırır.
 
-[Shader recompiler](../../core/shader/recompiler/Recompiler.cpp) başarıyla SPIR-V üretir (`ANYPS5_ENABLE_SPIRV_TOOLS` ile derlendiğinde [Spirv-Tools](../../3rdparty/SPIRV-Tools) ile doğrulanır).
+[Shader recompiler](../../../core/shader/recompiler/Recompiler.cpp) başarıyla SPIR-V üretir (`ANYPS5_ENABLE_SPIRV_TOOLS` ile derlendiğinde [Spirv-Tools](../../../3rdparty/SPIRV-Tools) ile doğrulanır).
 
 ## Uyumluluk
 
@@ -32,7 +32,7 @@ Oyunların tek tek durumu ve test raporları [Game bring-up](https://github.com/
 
 ## Kontrol eşleme
 
-SDL eşlemesi bulunan oyun kontrolcüleri, analog çubuklar ve tetik tuşları dahil, desteklenir. Klavye ve fare kontrolleri `anyps5-input.ini` dosyasıyla yapılandırılabilir. Desteklenen cihazlar ve yapılandırma formatı için [kontrol eşleme](INPUT_MAPPING.tr.md) sayfasına bakın.
+SDL eşlemesi bulunan oyun kontrolcüleri, analog çubuklar ve tetik tuşları dahil, desteklenir. Klavye ve fare kontrolleri `anyps5-input.ini` dosyasıyla yapılandırılabilir. Desteklenen cihazlar ve yapılandırma formatı için [kontrol eşleme](INPUT_MAPPING.md) sayfasına bakın.
 
 ## Yasal Uyarı
 
