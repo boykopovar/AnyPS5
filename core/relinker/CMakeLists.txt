@@ -71,6 +71,10 @@ add_library(relinker_core STATIC
         ${CMAKE_CURRENT_SOURCE_DIR}/codegen/src/x86/WidenBroadcastLowering.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/codegen/src/x86/F16cLowering.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/relinker/src/parsing/ElfReader.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/relinker/src/parsing/Self/SelfParser.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/relinker/src/parsing/Self/SelfElfBuilder.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/relinker/src/parsing/Self/SelfReader.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/relinker/src/parsing/Self/SelfSegmentLayout.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/relinker/src/parsing/RelrRelocations.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/relinker/src/analysis/SyscallScanner.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/relinker/src/analysis/CallSiteResolver.cpp
@@ -399,6 +403,9 @@ endif()
 
 
 if(BUILD_TESTING)
+    add_test_executable(self_reader_tests ${CMAKE_CURRENT_SOURCE_DIR}/relinker/tests/SelfReaderTests.cpp)
+    target_link_libraries(self_reader_tests PRIVATE relinker_core)
+
     add_test_executable(elf_reader_bounds_tests
         ${CMAKE_CURRENT_SOURCE_DIR}/relinker/tests/ElfReaderBoundsTests.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/relinker/src/parsing/ElfReader.cpp)
@@ -1204,6 +1211,8 @@ if(BUILD_TESTING)
         add_test(NAME input_magic COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/relinker/tests/test_input_magic.py $<TARGET_FILE:relinker>)
         add_asan_test_options(input_magic max_allocation_size_mb=512)
+        add_test(NAME self_input COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/relinker/tests/test_self_input.py $<TARGET_FILE:relinker> $<TARGET_FILE:self_reader_tests>)
         add_test(NAME input_preservation COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/relinker/tests/test_input_preservation.py $<TARGET_FILE:relinker>)
         foreach(mode linux windows controls)
