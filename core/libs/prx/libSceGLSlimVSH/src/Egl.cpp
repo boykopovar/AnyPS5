@@ -1,18 +1,52 @@
 #include "State.hpp"
+#include <bit>
+#include <optional>
+#include <string_view>
 
 using namespace Slim;
 
 namespace {
 
-const std::map<EGLint, EGLint> configAttributes{
-    {0x3020, 32}, {0x3021, 8}, {0x3022, 8}, {0x3023, 8}, {0x3024, 8},
-    {0x3025, 16}, {0x3026, 8}, {0x3027, 0x3051}, {0x3028, 1},
-    {0x3029, 0}, {0x302a, 2048}, {0x302b, 4194304}, {0x302c, 2048},
-    {0x302d, 0}, {0x302e, 0}, {0x302f, 0}, {0x3031, 0}, {0x3032, 0},
-    {0x3033, 1}, {0x3034, 0x3038}, {0x3035, 0}, {0x3036, 0}, {0x3037, 0},
-    {0x3039, 0}, {0x303a, 0}, {0x303b, 0}, {0x303c, 0},
-    {0x303d, 0}, {0x303e, 0}, {0x303f, 0x308e}, {0x3040, 4}, {0x3042, 0}
-};
+constexpr EGLint ConfigCriteriaBase = 0x3020;
+constexpr std::size_t ConfigCriteriaSlots = 0x3042 - ConfigCriteriaBase + 1;
+
+constexpr std::optional<EGLint> ConfigAttribute(EGLint attribute) {
+    switch (attribute) {
+    case 0x3020: return 32;
+    case 0x3021: return 8;
+    case 0x3022: return 8;
+    case 0x3023: return 8;
+    case 0x3024: return 8;
+    case 0x3025: return 16;
+    case 0x3026: return 8;
+    case 0x3027: return 0x3051;
+    case 0x3028: return 1;
+    case 0x3029: return 0;
+    case 0x302a: return 2048;
+    case 0x302b: return 4194304;
+    case 0x302c: return 2048;
+    case 0x302d: return 0;
+    case 0x302e: return 0;
+    case 0x302f: return 0;
+    case 0x3031: return 0;
+    case 0x3032: return 0;
+    case 0x3033: return 1;
+    case 0x3034: return 0x3038;
+    case 0x3035: return 0;
+    case 0x3036: return 0;
+    case 0x3037: return 0;
+    case 0x3039: return 0;
+    case 0x303a: return 0;
+    case 0x303b: return 0;
+    case 0x303c: return 0;
+    case 0x303d: return 0;
+    case 0x303e: return 0;
+    case 0x303f: return 0x308e;
+    case 0x3040: return 4;
+    case 0x3042: return 0;
+    default: return std::nullopt;
+    }
+}
 
 std::shared_ptr<Surface> SurfaceFor(EGLSurface handle) {
     auto it = surfaces.find(handle);
@@ -113,10 +147,10 @@ EGLBoolean APS5_VABI eglGetConfigs_nid_postfix(EGLDisplay display, EGLConfig* co
 EGLBoolean APS5_VABI eglGetConfigAttrib_nid_postfix(EGLDisplay display, EGLConfig config, EGLint attribute, EGLint* value) {
     std::lock_guard lock(mutex);
     if (!Display_nid_no_patch(display) || !Config_nid_no_patch(config)) return 0;
-    auto it = configAttributes.find(attribute);
-    if (it == configAttributes.end()) return EglError_nid_no_patch(0x3004);
+    const auto found = ConfigAttribute(attribute);
+    if (!found) return EglError_nid_no_patch(0x3004);
     if (!value) return EglError_nid_no_patch(0x300c);
-    const EGLint result = it->second;
+    const EGLint result = *found;
     const bool copied = GuestCopyOut_nid_no_patch(value, &result, sizeof(result));
     if (!copied) return EglError_nid_no_patch(0x300c);
     return 1;
@@ -126,31 +160,49 @@ EGLBoolean APS5_VABI eglChooseConfig_nid_postfix(EGLDisplay display, const EGLin
     std::lock_guard lock(mutex);
     if (!Display_nid_no_patch(display)) return 0;
     if (!count || (configs && size < 0)) return EglError_nid_no_patch(0x300c);
-    std::map<EGLint, EGLint> criteria{{0x3033, 4}, {0x3040, 1}, {0x303f, 0x308e}, {0x3034, 0x3038}, {0x3029, 0}};
+    std::array<EGLint, ConfigCriteriaSlots> criteria{};
+    std::uint64_t present = 0;
+    const auto setCriterion = [&](EGLint key, EGLint value) {
+        const auto slot = static_cast<unsigned>(key - ConfigCriteriaBase);
+        criteria[slot] = value;
+        present |= std::uint64_t{1} << slot;
+    };
+    setCriterion(0x3033, 4);
+    setCriterion(0x3040, 1);
+    setCriterion(0x303f, 0x308e);
+    setCriterion(0x3034, 0x3038);
+    setCriterion(0x3029, 0);
     if (attributes) {
         Attributes list(attributes);
         for (EGLint key = 0, value = 0;;) {
             if (!list.Next(key)) return EglError_nid_no_patch(0x300c);
             if (key == 0x3038) break;
-            if (!configAttributes.contains(key) && key != 0x3041) return EglError_nid_no_patch(0x3004);
+            if (!ConfigAttribute(key) && key != 0x3041) return EglError_nid_no_patch(0x3004);
             if (!list.Next(value)) return EglError_nid_no_patch(0x300c);
             if (value < 0 && value != -1 && key != 0x3029 && key != 0x3041) return EglError_nid_no_patch(0x3004);
             if (key == 0x3027 && value != -1 && value != 0x3038 && value != 0x3050 && value != 0x3051) return EglError_nid_no_patch(0x3004);
             if (key == 0x3034 && value != -1 && value != 0x3038 && value != 0x3052) return EglError_nid_no_patch(0x3004);
             if (key == 0x303f && value != -1 && value != 0x308e && value != 0x308f) return EglError_nid_no_patch(0x3004);
             if ((key == 0x3039 || key == 0x303a || key == 0x302d) && value != -1 && value > 1) return EglError_nid_no_patch(0x3004);
-            criteria[key] = value;
+            setCriterion(key, value);
         }
     }
     bool match = true;
-    if (criteria.contains(0x3028) && criteria[0x3028] != -1) match = criteria[0x3028] == 1;
-    else for (auto [key, value] : criteria) {
-        if ((value == -1 && key != 0x3029 && key != 0x3041) || key == 0x302a || key == 0x302b || key == 0x302c || key == 0x302e || key == 0x302f) continue;
-        if (key == 0x3041) { if (value != 0x3038) match = false; continue; }
-        EGLint actual = configAttributes.at(key);
-        if (key == 0x3033 || key == 0x3040 || key == 0x3042) match &= (actual & value) == value;
-        else if ((key >= 0x3020 && key <= 0x3026) || key == 0x3031 || key == 0x3032 || key == 0x303d || key == 0x303e) match &= actual >= value;
-        else if (key != 0x3035 && key != 0x3036 && key != 0x3037) match &= actual == value;
+    constexpr unsigned configIdSlot = 0x3028 - ConfigCriteriaBase;
+    if ((present & (std::uint64_t{1} << configIdSlot)) != 0 && criteria[configIdSlot] != -1) {
+        match = criteria[configIdSlot] == 1;
+    } else {
+        for (std::uint64_t bits = present; bits != 0; bits &= bits - 1) {
+            const unsigned slot = static_cast<unsigned>(std::countr_zero(bits));
+            const EGLint key = ConfigCriteriaBase + static_cast<EGLint>(slot);
+            const EGLint value = criteria[slot];
+            if ((value == -1 && key != 0x3029 && key != 0x3041) || key == 0x302a || key == 0x302b || key == 0x302c || key == 0x302e || key == 0x302f) continue;
+            if (key == 0x3041) { if (value != 0x3038) match = false; continue; }
+            const EGLint actual = *ConfigAttribute(key);
+            if (key == 0x3033 || key == 0x3040 || key == 0x3042) match &= (actual & value) == value;
+            else if ((key >= 0x3020 && key <= 0x3026) || key == 0x3031 || key == 0x3032 || key == 0x303d || key == 0x303e) match &= actual >= value;
+            else if (key != 0x3035 && key != 0x3036 && key != 0x3037) match &= actual == value;
+        }
     }
     const EGLint countValue = match && (!configs || size > 0) ? 1 : 0;
     const bool countCopied = GuestCopyOut_nid_no_patch(count, &countValue, sizeof(countValue));
@@ -602,7 +654,14 @@ __eglMustCastToProperFunctionPointerType APS5_VABI eglGetProcAddress_nid_postfix
         {"glVertexAttribPointer", reinterpret_cast<__eglMustCastToProperFunctionPointerType>(&glVertexAttribPointer_nid_postfix)},
         {"glViewport", reinterpret_cast<__eglMustCastToProperFunctionPointerType>(&glViewport_nid_postfix)},
     };
-    for (auto& entry : functions) if (procName == entry.first) return entry.second;
+    const auto it = std::lower_bound(
+        std::begin(functions),
+        std::end(functions),
+        std::string_view(procName),
+        [](const auto& entry, std::string_view target) {
+            return std::string_view(entry.first) < target;
+        });
+    if (it != std::end(functions) && std::string_view(it->first) == procName) return it->second;
     return nullptr;
 }
 
