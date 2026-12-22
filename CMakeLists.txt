@@ -602,6 +602,12 @@ if(BUILD_TESTING)
         add_test(NAME base_ref_resolve COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_base_ref.py)
         set_tests_properties(base_ref_resolve PROPERTIES TIMEOUT 60)
+        add_test(NAME package_headers_package COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_package_headers_package.py)
+        set_tests_properties(package_headers_package PROPERTIES TIMEOUT 60)
+        add_test(NAME run_job_manager_cli_path COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_run_job_manager_reference.py)
+        set_tests_properties(run_job_manager_cli_path PROPERTIES TIMEOUT 60)
         add_test(NAME unwrap_self COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_unwrap_self.py)
         add_test(NAME tools_compile_plan COMMAND ${Python3_EXECUTABLE}
@@ -851,6 +857,15 @@ if(BUILD_TESTING)
         add_test(NAME configure_seed_parsing COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_configure_seed.py ChecksParsingTests)
         set_tests_properties(configure_seed_parsing PROPERTIES TIMEOUT 20)
+        add_test(NAME configure_seed_selection COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_configure_seed.py SelectionTests)
+        set_tests_properties(configure_seed_selection PROPERTIES TIMEOUT 20)
+        add_test(NAME configure_seed_render_line COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_configure_seed.py RenderLineTests)
+        set_tests_properties(configure_seed_render_line PROPERTIES TIMEOUT 20)
+        add_test(NAME configure_seed_write_seed COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_configure_seed.py WriteSeedTests)
+        set_tests_properties(configure_seed_write_seed PROPERTIES TIMEOUT 20)
         add_test(NAME vulkan_validation_gate_reports COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_vulkan_validation_gate.py ReportTests)
         add_test(NAME vulkan_validation_gate_encoding COMMAND ${Python3_EXECUTABLE}
