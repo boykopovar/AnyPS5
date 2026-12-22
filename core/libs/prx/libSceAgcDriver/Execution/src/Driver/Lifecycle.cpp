@@ -277,6 +277,7 @@ bool queueMapImport(MapImport entry) {
 }
 
 bool queueJoin(std::uint64_t key, std::uint64_t begin, std::uint64_t end, bool straddling) {
+    if (Graphics::RuntimeSwitches::Set(Graphics::RuntimeSwitch::NoMapImportThread)) return false;
     MapImport entry;
     entry.join = true;
     entry.key = key;
@@ -480,7 +481,7 @@ Driver::Driver() {
     GuestArena::GuestArenaSetArmGate_nid_no_patch([] { return Graphics::RuntimeSwitches::Set(Graphics::RuntimeSwitch::ArmBlocks); });
 #ifdef _WIN32
     mapImports().device = [] { return Driver::Get().device.Load(); };
-    if (!Graphics::RuntimeSwitches::Set(Graphics::RuntimeSwitch::NoMapImportThread)) Graphics::SetJoinPreparer(&queueJoin);
+    Graphics::SetJoinPreparer(&queueJoin);
 #endif
     GuestAllocations::GuestAllocationsSetGpuMapObserver_nid_postfix([](const GuestAllocations::Mapped& ranges, std::uint64_t generation) {
 #ifdef _WIN32

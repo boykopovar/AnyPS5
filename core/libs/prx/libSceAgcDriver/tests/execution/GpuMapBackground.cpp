@@ -4,6 +4,7 @@
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/MapImportGate.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "VulkanTestDevice.hpp"
 #ifndef NOMINMAX
@@ -557,6 +558,16 @@ void PreparedBudget(AgcDriver::VulkanDevice& device) {
     Require(joined == laterUse && after.inPlace == declined.inPlace + (joined ? 1 : 0), "join over the import budget: the join tried after the decline does not serve the use");
 }
 
+void JoinedInPlace(AgcDriver::VulkanDevice& device, const std::string& name) {
+    Seam seam(device, name.c_str());
+    const auto before = PreparedJoinCounters();
+    const auto joinBefore = Made(ImportRequester::Join).made;
+    Require(Fill(device, seam.Across(), 2 * BlockBytes), name + ": the first use across the seam failed");
+    const auto after = PreparedJoinCounters();
+    Require(after.requested == before.requested && after.prepared == before.prepared, name + ": the first use handed the join to the map import thread");
+    Require(after.inPlace == before.inPlace + 1 && Made(ImportRequester::Join).made == joinBefore + 1 && seam.Joined(), name + ": the first use did not join the imports on the GPU lock");
+}
+
 void Synchronous(AgcDriver::VulkanDevice& device) {
     const auto handle = device.Device();
     Memory memory(MappingBytes);
@@ -566,13 +577,16 @@ void Synchronous(AgcDriver::VulkanDevice& device) {
     Require(Made(ImportRequester::Map).made == mapBefore + 1 && Imported(handle, memory.At(0), MappingBytes), "GPU mapping with APS5_NO_MAP_IMPORT_THREAD: the mapping was not imported when the mapping call returned");
     Require(Driver::MapImportCounters().queued == queuedBefore, "GPU mapping with APS5_NO_MAP_IMPORT_THREAD: the mapping was queued to the map import thread");
     Unmap(memory.At(0));
-    Seam seam(device, "join with APS5_NO_MAP_IMPORT_THREAD");
-    const auto before = PreparedJoinCounters();
-    const auto joinBefore = Made(ImportRequester::Join).made;
-    Require(Fill(device, seam.Across(), 2 * BlockBytes), "join with APS5_NO_MAP_IMPORT_THREAD: the first use across the seam failed");
-    const auto after = PreparedJoinCounters();
-    Require(after.requested == before.requested && after.prepared == before.prepared, "join with APS5_NO_MAP_IMPORT_THREAD: the first use handed the join to the map import thread");
-    Require(after.inPlace == before.inPlace + 1 && Made(ImportRequester::Join).made == joinBefore + 1 && seam.Joined(), "join with APS5_NO_MAP_IMPORT_THREAD: the first use did not join the imports on the GPU lock");
+    JoinedInPlace(device, "join with APS5_NO_MAP_IMPORT_THREAD");
+}
+
+void Switched(AgcDriver::VulkanDevice& device) {
+    using AgcDriver::Graphics::RuntimeSwitch;
+    namespace RuntimeSwitches = AgcDriver::Graphics::RuntimeSwitches;
+    const bool synchronous = !RuntimeSwitches::Set(RuntimeSwitch::NoMapImportThread);
+    RuntimeSwitches::Assign(RuntimeSwitch::NoMapImportThread, synchronous);
+    if (synchronous) JoinedInPlace(device, "join after APS5_AB set APS5_NO_MAP_IMPORT_THREAD");
+    else Prepared(device);
 }
 
 }
@@ -608,6 +622,7 @@ int main(int argc, char** argv) {
         else if (mode == "--superseded") Superseded(*device);
         else if (mode == "--budget") Budget(*device);
         else if (mode == "--synchronous") Synchronous(*device);
+        else if (mode == "--switched") Switched(*device);
         else if (mode == "--prepared") Prepared(*device);
         else if (mode == "--prepared_unmap") PreparedDropped(*device, false);
         else if (mode == "--prepared_protect") PreparedDropped(*device, true);
