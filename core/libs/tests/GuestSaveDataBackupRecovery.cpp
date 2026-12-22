@@ -145,13 +145,73 @@ void CheckBackup(const char* expected) {
     }
 }
 
+void WriteTransaction(const std::string& scenario) {
+    const bool shared = scenario == "shared";
+    SaveDataPrepareParam prepare[2]{};
+    SaveDataMountResult mounted[2]{};
+    for (int i : {0, 1}) {
+        SceSaveDataDirName name{};
+        std::strcpy(name.data, i == 0 ? "slotA" : "slotB");
+        prepare[i].resource = shared && i == 1 ? prepare[0].resource : sceSaveDataCreateTransactionResource(0);
+        Require(prepare[i].resource > 0);
+        SaveDataMount3 request{};
+        request.user_id = 7;
+        request.dir_name = &name;
+        request.mount_mode = 2 | 32;
+        request.blocks = 96;
+        request.resource = prepare[i].resource;
+        Require(sceSaveDataMount3(&request, &mounted[i]) == 0);
+        const auto& point = mounted[i].mount_point;
+        Write(ResolveDiskPath_nid_no_patch(point.data) / "state", "old-" + std::to_string(i));
+        Require(sceSaveDataPrepare(&point, &prepare[i]) == 0);
+        Write(ResolveDiskPath_nid_no_patch(point.data) / "state", "first-" + std::to_string(i));
+        Require(Read(std::filesystem::path("_sd") / name.data / "state") == "old-" + std::to_string(i));
+    }
+    Require((prepare[0].resource == prepare[1].resource) == shared);
+    if (shared || scenario == "commit-a" || scenario == "commit-b") {
+        SaveDataCommitParam commit{};
+        commit.resource = prepare[scenario == "commit-b" ? 1 : 0].resource;
+        Require(sceSaveDataCommit(&commit) == 0);
+    }
+    for (int i : {0, 1}) {
+        const auto path = ResolveDiskPath_nid_no_patch(mounted[i].mount_point.data) / "state";
+        Require(Read(path) == "first-" + std::to_string(i));
+        Write(path, "late-" + std::to_string(i));
+        Require(Read(path) == "late-" + std::to_string(i));
+    }
+    for (int i : {1, 0}) {
+        Require(sceSaveDataUmount2(scenario == "unmount" ? 0 : 2, &mounted[i].mount_point) == 0);
+    }
+}
+
+void ReadTransaction(const char* a, const char* b) {
+    for (int i : {0, 1}) {
+        SceSaveDataDirName name{};
+        std::strcpy(name.data, i == 0 ? "slotA" : "slotB");
+        SaveDataMount3 request{};
+        request.user_id = 7;
+        request.dir_name = &name;
+        request.mount_mode = 1;
+        SaveDataMountResult mounted{};
+        Require(sceSaveDataMount3(&request, &mounted) == 0);
+        Require(Read(ResolveDiskPath_nid_no_patch(mounted.mount_point.data) / "state") == (i == 0 ? a : b));
+        Require(sceSaveDataUmount2(0, &mounted.mount_point) == 0);
+    }
+}
+
 int Child(int argc, char** argv) {
+    const std::string operation = argv[2];
+    if (operation == "write-transaction") Require(std::filesystem::is_empty(std::filesystem::current_path()));
     AddPathAlias_nid_no_patch("/app0", std::filesystem::current_path().string().c_str());
     Require(sceSaveDataInitialize3(nullptr) == 0);
-    const std::string operation = argv[2];
     if (argc > 7) rollbackCall = std::stoi(argv[7]);
-    if (argc > 4) SetStep(argv[4], argc > 5 ? argv[5] : nullptr, argc > 6 ? std::stoi(argv[6]) : 1);
-    if (operation == "backup") {
+    if (argc > 4 && operation != "read-transaction") SetStep(argv[4], argc > 5 ? argv[5] : nullptr, argc > 6 ? std::stoi(argv[6]) : 1);
+    if (operation == "write-transaction") {
+        WriteTransaction(argv[3]);
+    } else if (operation == "read-transaction") {
+        Require(argc == 5);
+        ReadTransaction(argv[3], argv[4]);
+    } else if (operation == "backup") {
         BackUp(argv[3]);
     } else if (operation == "check") {
         CheckBackup(argv[3]);
@@ -204,6 +264,28 @@ int Run(const std::filesystem::path& executable, std::initializer_list<const cha
     Require(WIFEXITED(status));
     return WEXITSTATUS(status);
 #endif
+}
+
+void CheckTransactionRestart(const std::filesystem::path& executable) {
+    const auto root = std::filesystem::current_path();
+    const auto check = [&](const char* scenario, const char* a, const char* b) {
+        Require(std::filesystem::create_directory(root / scenario));
+        std::filesystem::current_path(root / scenario);
+        Require(Run(executable, {"write-transaction", scenario}) == 0);
+        const auto first = Read("_sd/slotA/state");
+        const auto second = Read("_sd/slotB/state");
+        if (first != a || second != b) {
+            throw std::runtime_error(std::string(scenario) + ": expected " + a + " " + b + ", got " + first + " " + second);
+        }
+        Require(Run(executable, {"read-transaction", a, b}) == 0);
+        std::printf("%s: %s %s\n", scenario, a, b);
+    };
+    check("shared", "first-0", "first-1");
+    check("commit-a", "first-0", "old-1");
+    check("commit-b", "old-0", "first-1");
+    check("discard", "old-0", "old-1");
+    check("unmount", "late-0", "late-1");
+    std::filesystem::current_path(root);
 }
 
 void Clean() {
@@ -576,7 +658,8 @@ int main(int argc, char** argv) {
         Write("sce_sys/param.json", "{\"titleId\":\"PPSA00000\",\"localizedParameters\":{\"en-US\":{\"titleName\":\"Recovery fixture\"}}}");
         const std::string operation = argv[1];
         int result = 0;
-        if (operation == "replacement") InterruptedReplacement(executable);
+        if (operation == "transactions") CheckTransactionRestart(executable);
+        else if (operation == "replacement") InterruptedReplacement(executable);
         else if (operation == "recovery") InterruptedRecovery(executable);
         else if (operation == "failure") RecoveryFailure(executable);
         else if (operation == "retry") Retry(executable);

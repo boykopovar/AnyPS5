@@ -387,6 +387,7 @@ PipelineCacheSaveOutcome PipelineCache::save(bool final, bool waitForPipelines, 
     using enum PipelineCacheSaveOutcome;
     if (path.empty() || readOnly || !saving) return Failed;
     if (!verifyUnchanged && sealed.load(std::memory_order_acquire)) return Failed;
+    copiedBytes.store(0, std::memory_order_relaxed);
     const bool retried = skippedSave.exchange(false, std::memory_order_acq_rel);
     const auto skipped = [&] {
         if (waitForPipelines) return;
@@ -562,6 +563,7 @@ PipelineCacheSaveOutcome PipelineCache::save(bool final, bool waitForPipelines, 
         putOffInARow = 0;
         const auto result = getData(context.device, source, &size, contents + sizeof(FileHeader));
         if (result != VK_SUCCESS && (verifyUnchanged || result != VK_INCOMPLETE)) return Failed;
+        copiedBytes.store(size, std::memory_order_relaxed);
     }
     destroyMerged.Reset();
     if (const auto problem = payloadProblem(std::span<const std::byte>(contents + sizeof(FileHeader), size), properties); problem != nullptr) {
@@ -661,21 +663,21 @@ void PipelineCache::SaveUnlessBusy() {
     save(false, false);
 }
 
-std::chrono::seconds PipelineCache::SaveInterval() {
+std::chrono::seconds PipelineCache::SaveInterval(std::uint64_t lastSaveBytes) {
     constexpr auto name = "APS5_PIPELINE_CACHE_SAVE_INTERVAL_S";
     constexpr std::uint64_t longestSeconds = 100ull * 365u * 24u * 60u * 60u;
-    const auto value = setting(name, std::getenv(name), 0u, 4u).value_or(SaveIntervalSeconds);
-    return std::chrono::seconds(std::min(value, longestSeconds));
+    if (const auto value = setting(name, std::getenv(name), 0u, 4u); value.has_value()) return std::chrono::seconds(std::min(*value, longestSeconds));
+    return std::chrono::seconds(std::clamp<std::uint64_t>(lastSaveBytes / PeriodicSaveBytesPerSecond, SaveIntervalSeconds, LongestSaveIntervalSeconds));
 }
 
 void PipelineCache::run() {
     std::unique_lock lock(mutex);
-    const auto interval = SaveInterval();
     const auto woken = [&] { return stopping || skippedSave.load(std::memory_order_acquire); };
     for (;;) {
         if (skippedSave.load(std::memory_order_acquire)) {
             static_cast<void>(wake.wait_for(lock, std::chrono::milliseconds(SkippedSaveRetryMilliseconds), [&] { return stopping; }));
         } else {
+            const auto interval = SaveInterval(copiedBytes.load(std::memory_order_relaxed));
             bool interrupted = true;
             if (interval.count() == 0) wake.wait(lock, woken);
             else interrupted = wake.wait_for(lock, interval, woken);
