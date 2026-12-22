@@ -2,7 +2,9 @@
 
 ## Open discussions
 
-### AnyKyty integration
+### [AnyKyty integration](https://github.com/boykopovar/AnyPS5/discussions/32077)
+
+#### Related discussions
 
 - [Kyty as a second AGC backend](https://github.com/boykopovar/AnyPS5/discussions/22713)
 - [Benchmark comparing the default, AnyKyty and unified backends](https://github.com/boykopovar/AnyPS5/discussions/31511)
