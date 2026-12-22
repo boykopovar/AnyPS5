@@ -7090,7 +7090,10 @@ void StorageTexture::StoreReadbackBeforeLabel(const char* reason, VkDevice devic
         std::lock_guard lock(pending.mutex);
 #if defined(__APPLE__) || defined(__linux__) || defined(_WIN32)
         const bool trap = LabelTrapsEnabled();
-        if (trap) labelTrapsSet.store(true, std::memory_order_relaxed);
+        if (trap) {
+            labelTrapsSet.store(true, std::memory_order_relaxed);
+            GuestWriteWatch::GuestWriteWatchRearmReadTraps_nid_postfix();
+        }
         const auto generation = trap ? GuestWriteWatch::GuestWriteWatchReadTrapGeneration_nid_postfix() : 0;
         auto& spans = pending.labelSpans;
         auto& reach = pending.labelReach;
@@ -7176,7 +7179,10 @@ std::size_t StorageTexture::StoreDrawnLinear(const char* reason) {
     std::vector<std::pair<std::uint64_t, std::size_t>> ranges;
 #if defined(__APPLE__) || defined(_WIN32)
     const bool trap = (std::strcmp(reason, "label") == 0 || std::strcmp(reason, "interrupt") == 0) && LabelTrapsEnabled();
-    if (trap) labelTrapsSet.store(true, std::memory_order_relaxed);
+    if (trap) {
+        labelTrapsSet.store(true, std::memory_order_relaxed);
+        GuestWriteWatch::GuestWriteWatchRearmReadTraps_nid_postfix();
+    }
     std::vector<std::shared_ptr<StorageTexture>> linear;
 #endif
     {
