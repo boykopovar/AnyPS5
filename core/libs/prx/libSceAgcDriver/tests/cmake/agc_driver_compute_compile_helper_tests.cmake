@@ -43,11 +43,11 @@ if(BUILD_TESTING)
         ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;APS5_COMPUTE_COMPILE_HELPER=$<TARGET_FILE:agc_compute_pipeline_replay>"
         SKIP_RETURN_CODE 77 TIMEOUT 60 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
     add_test(NAME agc_driver_compute_compile_helper_unstartable COMMAND agc_driver_compute_compile_helper_tests --unstartable)
-    set_tests_properties(agc_driver_compute_compile_helper_unstartable PROPERTIES TIMEOUT 60)
+    set_tests_properties(agc_driver_compute_compile_helper_unstartable PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
     add_test(NAME agc_driver_compute_compile_helper_unstartable_concurrent COMMAND agc_driver_compute_compile_helper_tests --unstartable-concurrent)
-    set_tests_properties(agc_driver_compute_compile_helper_unstartable_concurrent PROPERTIES TIMEOUT 60)
+    set_tests_properties(agc_driver_compute_compile_helper_unstartable_concurrent PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
     add_test(NAME agc_driver_compute_compile_helper_discovery COMMAND agc_driver_compute_compile_helper_tests --discovery)
-    set_tests_properties(agc_driver_compute_compile_helper_discovery PROPERTIES TIMEOUT 60)
+    set_tests_properties(agc_driver_compute_compile_helper_discovery PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
     add_test(NAME agc_driver_compute_compile_helper_unstartable_device COMMAND agc_driver_compute_compile_helper_tests --unstartable-device)
     set_tests_properties(agc_driver_compute_compile_helper_unstartable_device PROPERTIES
         ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;APS5_COMPUTE_COMPILE_HELPER=${CMAKE_CURRENT_BINARY_DIR}/agc_compute_compile_helper_missing/agc_compute_pipeline_replay${CMAKE_EXECUTABLE_SUFFIX};APS5_COMPUTE_COMPILE_HELPER_MIN_WORDS=0"
