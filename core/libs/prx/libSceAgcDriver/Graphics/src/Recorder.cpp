@@ -560,6 +560,7 @@ constexpr BarrierMask PassEndBarrier{VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPE
 constexpr BarrierMask LabelLeadingBarrier{VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT};
 std::atomic<std::int64_t> pendingLabelSince{NoPendingLabel};
 std::atomic<std::int64_t> pendingUncoveredLabelSince{NoPendingLabel};
+std::mutex pendingLabelMutex;
 std::atomic<std::uint64_t> writeGeneration{0};
 std::atomic<std::uint64_t> publishGeneration{0};
 std::atomic<std::uint64_t> completionLabels{0};
@@ -577,9 +578,16 @@ std::atomic<std::uint64_t> writeBacksOverLabels{0};
 std::atomic<std::uint64_t> completionLabelsCountedLate{0};
 
 void notePendingLabel(bool covered) {
+    std::lock_guard lock(pendingLabelMutex);
     const auto now = std::chrono::steady_clock::now().time_since_epoch().count();
     if (pendingLabelSince.load(std::memory_order_relaxed) == NoPendingLabel) pendingLabelSince.store(now, std::memory_order_release);
     if (!covered && pendingUncoveredLabelSince.load(std::memory_order_relaxed) == NoPendingLabel) pendingUncoveredLabelSince.store(now, std::memory_order_release);
+}
+
+void resetPendingLabels() {
+    std::lock_guard lock(pendingLabelMutex);
+    pendingLabelSince.store(NoPendingLabel, std::memory_order_release);
+    pendingUncoveredLabelSince.store(NoPendingLabel, std::memory_order_release);
 }
 
 void SubtractCount(std::atomic<std::uint64_t>& counter, std::uint64_t count) {
@@ -1594,8 +1602,7 @@ Recorder::~Recorder() {
         activeRecorder = nullptr;
         pendingWrites.store(nullptr, std::memory_order_release);
         publishGeneration.fetch_add(1, std::memory_order_release);
-        pendingLabelSince.store(NoPendingLabel, std::memory_order_release);
-        pendingUncoveredLabelSince.store(NoPendingLabel, std::memory_order_release);
+        resetPendingLabels();
         LabelDemand::ReleaseAll();
         completionLabels.store(0, std::memory_order_release);
         completionStores.store(0, std::memory_order_release);
@@ -1674,12 +1681,11 @@ std::optional<std::chrono::steady_clock::time_point> Recorder::PendingUncoveredL
 }
 
 bool Recorder::UncoverPendingLabels() {
+    std::lock_guard lock(pendingLabelMutex);
     const auto since = pendingLabelSince.load(std::memory_order_acquire);
     if (since == NoPendingLabel) return false;
-    auto current = pendingUncoveredLabelSince.load(std::memory_order_acquire);
-    while (current == NoPendingLabel || current > since) {
-        if (pendingUncoveredLabelSince.compare_exchange_weak(current, since, std::memory_order_acq_rel)) break;
-    }
+    const auto current = pendingUncoveredLabelSince.load(std::memory_order_acquire);
+    if (current == NoPendingLabel || current > since) pendingUncoveredLabelSince.store(since, std::memory_order_release);
     return true;
 }
 
@@ -5910,8 +5916,7 @@ void Recorder::Submit() {
     inFlight.push_back(std::move(batch));
     inFlightKeptBytes += inFlight.back()->keptBytes;
     if (activeRecorder == this) {
-        pendingLabelSince.store(NoPendingLabel, std::memory_order_release);
-        pendingUncoveredLabelSince.store(NoPendingLabel, std::memory_order_release);
+        resetPendingLabels();
         LabelDemand::ReleaseSubmitted(*this);
     }
 }
@@ -6655,8 +6660,7 @@ void Recorder::discard(std::unique_ptr<Batch> batch) noexcept {
     if (batch->writeBackCompletionCount != 0) SubtractCount(writeBackCompletions, batch->writeBackCompletionCount);
     if (batch->validationCount != 0) SubtractCount(validationCompletions, batch->validationCount);
     if (activeRecorder == this) {
-        pendingLabelSince.store(NoPendingLabel, std::memory_order_release);
-        pendingUncoveredLabelSince.store(NoPendingLabel, std::memory_order_release);
+        resetPendingLabels();
         LabelDemand::ReleaseAll();
     }
     release(*batch);

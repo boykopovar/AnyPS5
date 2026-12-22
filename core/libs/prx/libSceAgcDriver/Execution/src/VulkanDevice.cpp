@@ -4094,6 +4094,7 @@ int VulkanDevice::WriteLabelOnGpu(std::uint64_t address, std::span<const std::by
     recordStore();
     const bool covered = Graphics::LabelDemand::Arm(context, address, bytes.size());
     recorder.NoteLabel(address, bytes, stamp, queue, covered);
+    if (covered) Graphics::LabelDemand::ConfirmCovered(address);
     GuestMemory::MarkWritten(address, bytes.size());
     static const bool submitNow = std::getenv("APS5_LABEL_SUBMIT_NOW") != nullptr;
     if (submitNow) recorder.Submit();

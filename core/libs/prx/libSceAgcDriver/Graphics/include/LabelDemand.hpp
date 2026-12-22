@@ -14,6 +14,7 @@ namespace LabelDemand {
 bool Enabled();
 bool Arm(const Context& context, std::uint64_t address, std::size_t bytes);
 bool Owns(std::uintptr_t begin, std::uintptr_t end);
+void ConfirmCovered(std::uint64_t address);
 bool NoteImage(std::uintptr_t begin, std::uintptr_t end);
 void Resolve(std::uintptr_t begin, std::uintptr_t end);
 void Resolved(std::uintptr_t begin, std::uintptr_t end);

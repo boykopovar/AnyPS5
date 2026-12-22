@@ -18,6 +18,7 @@
 #include <windows.h>
 #endif
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstddef>
@@ -244,6 +245,31 @@ bool Run(AgcDriver::VulkanDevice& device) {
     Require(returnedAfterRelease, Text("a demand read returned while another thread held the GPU mutex over a pending image write-back"));
     Require(holds(0x8D), Text("a demand read over a busy GPU mutex returned before the image write-back reached the page"));
     LabelDemand::ReleaseAll();
+
+    Require(LabelDemand::Arm(context, resource.baseAddress + 16, 4), Text("the label page was not armed before a direct image store"));
+    write(0x91);
+    image->Flush("label demand texture page direct store");
+    recorder.Submit();
+    Require(LabelDemand::Owns(page, page + PageBytes), Text("an image stored outside a label read trap was not marked on its demand page"));
+    read();
+    Require(holds(0x91), Text("a demand read returned before the write-back of an image stored outside a label read trap"));
+    LabelDemand::ReleaseAll();
+    recorder.Sync();
+
+    const std::array<std::byte, 4> value{std::byte{1}, std::byte{0}, std::byte{0}, std::byte{0}};
+    Require(LabelDemand::Arm(context, resource.baseAddress + 16, 4), Text("the label page was not armed before an early read"));
+    recorder.NoteLabel(resource.baseAddress + 16, value, 1, 0, true);
+    LabelDemand::ConfirmCovered(resource.baseAddress + 16);
+    Require(!Recorder::PendingUncoveredLabelSince().has_value(), Text("a label on an armed page was counted as uncovered"));
+    recorder.Submit();
+    recorder.Sync();
+    Require(LabelDemand::Arm(context, resource.baseAddress + 16, 4), Text("the label page was not armed before a read ahead of its label"));
+    read();
+    recorder.NoteLabel(resource.baseAddress + 16, value, 2, 0, true);
+    LabelDemand::ConfirmCovered(resource.baseAddress + 16);
+    Require(Recorder::PendingUncoveredLabelSince().has_value(), Text("a label whose page was read before the label was noted stayed covered"));
+    recorder.Submit();
+    recorder.Sync();
 
     auto wide = resource;
     wide.baseAddress = address;

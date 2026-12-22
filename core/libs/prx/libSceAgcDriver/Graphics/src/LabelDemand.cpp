@@ -99,6 +99,11 @@ bool Owns(std::uintptr_t begin, std::uintptr_t end) {
     return std::find(state.pages.begin(), state.pages.end(), static_cast<std::uint64_t>(begin)) != state.pages.end();
 }
 
+void ConfirmCovered(std::uint64_t address) {
+    const auto page = static_cast<std::uintptr_t>(address & ~(PageBytes - 1));
+    if (!Owns(page, page + PageBytes)) Recorder::UncoverPendingLabels();
+}
+
 namespace {
 
 void SubmitOpenBatch(std::uintptr_t begin, std::uintptr_t end) {
@@ -161,6 +166,7 @@ void Resolved(std::uintptr_t begin, std::uintptr_t end) {
     static_cast<void>(end);
     auto& state = State();
     bool held = false;
+    bool leftPending = false;
     {
         std::lock_guard lock(state.mutex);
         const auto found = std::find(state.pages.begin(), state.pages.end(), static_cast<std::uint64_t>(begin));
@@ -169,11 +175,12 @@ void Resolved(std::uintptr_t begin, std::uintptr_t end) {
             std::erase(state.imagePages, static_cast<std::uint64_t>(begin));
             state.armed.store(state.pages.size(), std::memory_order_release);
             held = true;
+            leftPending = Recorder::UncoverPendingLabels();
         }
     }
     if (!held) return;
     Count("Graphics.LabelDemand.read");
-    if (Recorder::UncoverPendingLabels()) Count("Graphics.LabelDemand.read_left_pending");
+    if (leftPending) Count("Graphics.LabelDemand.read_left_pending");
 }
 
 namespace {
@@ -263,6 +270,9 @@ bool Owns(std::uintptr_t, std::uintptr_t) {
 
 bool NoteImage(std::uintptr_t, std::uintptr_t) {
     return false;
+}
+
+void ConfirmCovered(std::uint64_t) {
 }
 
 void Resolved(std::uintptr_t, std::uintptr_t) {

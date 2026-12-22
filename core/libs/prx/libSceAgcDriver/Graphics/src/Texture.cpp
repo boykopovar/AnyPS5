@@ -9605,6 +9605,7 @@ std::optional<std::vector<bool>> StorageTexture::withoutUnmapped(const std::vect
 }
 
 void StorageTexture::writeBackLayers(const std::vector<bool>& layers) {
+    static_cast<void>(LabelDemand::NoteImage(static_cast<std::uintptr_t>(descriptor.baseAddress), static_cast<std::uintptr_t>(descriptor.baseAddress + guestBytes)));
     if (const auto kept = withoutUnmapped(layers)) {
         writeBackLayers(*kept);
         return;
