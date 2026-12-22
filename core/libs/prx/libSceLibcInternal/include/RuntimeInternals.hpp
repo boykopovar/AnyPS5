@@ -2,6 +2,7 @@
 
 #include "SceTypes.hpp"
 #include "prx/libc/include/FileStream.hpp"
+#include "prx/libc/include/GuestLocale.hpp"
 #include "prx/libc/include/GuestTime.hpp"
 #include <cstddef>
 #include <cstdint>
@@ -18,7 +19,7 @@ extern "C" {
 
 int APS5_VABI _Atqexit_nid_postfix(void (APS5_VABI *func)());
 int APS5_VABI _Atthreadexit_nid_postfix(void (APS5_VABI *func)());
-size_t APS5_VABI _CStrftime_nid_postfix(char* destination, size_t count, const char* format, const GuestTm* time);
+size_t APS5_VABI _CStrftime_nid_postfix(char* destination, size_t count, const char* format, const GuestTm* time, const GuestLocale::TimeInfo* names);
 size_t APS5_VABI _CStrxfrm_nid_postfix(char* destination, const char* source, size_t count);
 size_t APS5_VABI _CWcsxfrm_nid_postfix(char16_t* destination, const char16_t* source, size_t count);
 void APS5_VABI _Call_onceEx_nid_postfix(std::int32_t* flag,
@@ -73,5 +74,9 @@ int APS5_VABI _Putfld_nid_postfix();
 int APS5_VABI _Putstr_nid_postfix();
 int APS5_VABI _Puttxt_nid_postfix();
 int APS5_VABI _Readloc_nid_postfix();
+int APS5_VABI iswctype_nid_disambig1_nid_postfix(std::uint32_t character, std::uint64_t descriptor);
+std::uint32_t APS5_VABI towctrans_nid_disambig1_nid_postfix(std::uint32_t character, std::uint64_t descriptor);
+std::uint64_t APS5_VABI wctrans_nid_disambig1_nid_postfix(const char* property);
+std::uint64_t APS5_VABI wctype_nid_disambig1_nid_postfix(const char* property);
 
 }

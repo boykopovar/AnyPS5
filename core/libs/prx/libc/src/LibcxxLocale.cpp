@@ -1,3 +1,4 @@
+#include "prx/libc/include/CodecvtUtf.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestLocale.hpp"
@@ -17,6 +18,7 @@
 
 namespace GuestLocale {
 LibcxxFacet* LibcxxClassicCtype_nid_no_patch();
+LibcxxFacet* LibcxxClassicFacet_nid_no_patch(LibcxxLocaleId* id);
 }
 
 struct GuestLocale::LibcxxLocaleImp {
@@ -124,18 +126,24 @@ LibcxxLocaleImp* MakeClassic() {
     for (LibcxxLocaleId* id : classicFacetIds) {
         const auto index = static_cast<std::size_t>(_ZNSt3__16locale2id5__getEv_nid_postfix(id));
         if (index >= imp->facets.size()) imp->facets.resize(index + 1);
-        if (id == &_ZNSt3__15ctypeIcE2idE_nid_postfix)
+        if (id == &_ZNSt3__15ctypeIcE2idE_nid_postfix) {
             imp->facets[index] = GuestLocale::LibcxxClassicCtype_nid_no_patch();
-        else if (id == &_ZNSt3__18time_putIcNS_19ostreambuf_iteratorIcNS_11char_traitsIcEEEEE2idE_nid_postfix)
+        } else if (id == &_ZNSt3__18time_putIcNS_19ostreambuf_iteratorIcNS_11char_traitsIcEEEEE2idE_nid_postfix) {
             imp->facets[index] = ClassicTimePut();
-        else if (id == &_ZNSt3__17num_putIcNS_19ostreambuf_iteratorIcNS_11char_traitsIcEEEEE2idE_nid_postfix)
+        } else if (id == &_ZNSt3__17num_putIcNS_19ostreambuf_iteratorIcNS_11char_traitsIcEEEEE2idE_nid_postfix) {
             imp->facets[index] = LibcxxNumPutFacet_nid_no_patch();
-        else
+        } else if (LibcxxFacet* provided = GuestLocale::LibcxxClassicFacet_nid_no_patch(id)) {
+            imp->facets[index] = provided;
+        } else {
             imp->facets[index] = &unprovidedFacet;
+        }
     }
     const auto codecvtIndex = static_cast<std::size_t>(
         _ZNSt3__16locale2id5__getEv_nid_postfix(&_ZNSt3__17codecvtIcc11__mbstate_tE2idE_nid_postfix));
     imp->facets[codecvtIndex] = ClassicCharCodecvt();
+    const auto utf32CodecvtIndex = static_cast<std::size_t>(
+        _ZNSt3__16locale2id5__getEv_nid_postfix(&_ZNSt3__17codecvtIDic11__mbstate_tE2idE_nid_postfix));
+    imp->facets[utf32CodecvtIndex] = GuestLocale::LibcxxClassicUtf32Codecvt_nid_no_patch();
     return imp.release();
 }
 
