@@ -2,7 +2,7 @@
 
 ## change [sceConvertKeycodeGetCharacter, sceConvertKeycodeGetCharacterFromKeyboardData, sceConvertKeycodeGetVirtualKeycode](../../../core/libs/prx/libSceConvertKeycode/Export.cpp)
 
-- [sceConvertKeycodeGetCharacter, sceConvertKeycodeGetCharacterFromKeyboardData, sceConvertKeycodeGetVirtualKeycode](../../../core/libs/prx/libSceConvertKeycode/Export.cpp) - returning `0x80BC0031` for unwritable output pointers is a host-safety fallback; measured on a PS5 Pro payload process (13.60): `sceConvertKeycodeGetCharacter` writing to an unwritable non-null output pointer faults the calling process - the module stores through it directly - so the returned error code here deviates from the console on purpose.
+- [sceConvertKeycodeGetCharacter, sceConvertKeycodeGetCharacterFromKeyboardData, sceConvertKeycodeGetVirtualKeycode](../../../core/libs/prx/libSceConvertKeycode/Export.cpp) - an unwritable non-null output pointer calls `GuestFault_nid_no_patch`, as it faulted the calling process in a PS5 Pro payload process (13.60); a title process was not measured.
 
 ## change [sceConvertKeycodeGetCharacter](../../../core/libs/prx/libSceConvertKeycode/Export.cpp): a PS5 payload process
 
