@@ -25,13 +25,13 @@ def main():
     except OSError as error:
         parser.error(str(error))
     if hashlib.sha256(source).hexdigest() != ICU_68_2_SHA256:
-        parser.error("expected icu4c/source/common/unicode/uscript.h from ICU release-68-2")
+        parser.error(f"expected icu4c/source/common/unicode/uscript.h from ICU release-68-2: {args.header}")
     entries = sorted(
         (int(code), name)
         for code, name in re.findall(rb"USCRIPT_\w+\s*=\s*(\d+),\s*/\*\s*([A-Za-z]{4})\s*\*/", source)
     )
     if [code for code, _ in entries] != list(range(193)):
-        parser.error("expected one ISO 15924 name for every ICU 68.2 script code")
+        parser.error(f"expected one ISO 15924 name for every ICU 68.2 script code: {args.header}")
     names = ['"' + name.decode('ascii') + '"' for _, name in entries]
     lines = ["#pragma once", "", "#include <array>", "#include <string_view>", "", "namespace HarfBuzz {", "",
              f"constexpr std::array<std::string_view, {len(names)}> IcuScriptNames{{"]

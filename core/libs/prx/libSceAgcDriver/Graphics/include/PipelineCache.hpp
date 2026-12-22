@@ -20,6 +20,8 @@ namespace AgcDriver::Graphics {
 class PipelineCache {
 public:
     static constexpr int SaveIntervalSeconds = 10;
+    static constexpr int LongestSaveIntervalSeconds = 300;
+    static constexpr std::uint64_t PeriodicSaveBytesPerSecond = std::uint64_t{16} << 20u;
     static constexpr int SkippedSaveRetryMilliseconds = 100;
     static constexpr std::uint64_t PutOffsBeforeForcedSave = 6;
 
@@ -62,7 +64,7 @@ private:
     std::optional<FileHeader> readHeader() const;
     void load(std::vector<std::byte>& initialData);
     void save(bool final, bool waitForPipelines);
-    static std::chrono::seconds SaveInterval();
+    static std::chrono::seconds SaveInterval(std::uint64_t lastSaveBytes);
     void run();
 
     Context context;
@@ -76,6 +78,7 @@ private:
     std::size_t settledBytes = 0;
     std::optional<FileHeader> settledFile;
     std::uint64_t putOffInARow = 0;
+    std::atomic<std::uint64_t> copiedBytes{0};
     std::mutex mutex;
     std::condition_variable wake;
     bool stopping = false;
@@ -84,8 +87,11 @@ private:
 };
 
 struct PipelineCacheTestAccess {
-    static std::chrono::seconds SaveInterval() {
-        return PipelineCache::SaveInterval();
+    static std::chrono::seconds SaveInterval(std::uint64_t lastSaveBytes) {
+        return PipelineCache::SaveInterval(lastSaveBytes);
+    }
+    static std::uint64_t LastSaveBytes(const PipelineCache& cache) {
+        return cache.copiedBytes.load(std::memory_order_relaxed);
     }
     static bool HasHeader(const PipelineCache& cache) {
         return cache.readHeader().has_value();
