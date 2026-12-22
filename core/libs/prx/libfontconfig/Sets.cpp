@@ -1,6 +1,7 @@
 #include "prx/libfontconfig/include/Sets.hpp"
 #include "prx/libc/include/General.hpp"
 
+#include <algorithm>
 #include <cstdarg>
 #include <cerrno>
 #include <cstddef>
@@ -74,23 +75,28 @@ int APS5_VABI FcFontSetAdd(FcFontSet* set, FcPattern* pattern) {
     if (!ReadGuestBytes(&record, set, sizeof(record))) GuestFault_nid_no_patch(__func__);
     if (record.nfont < 0 || record.sfont < 0 || record.nfont >= 1024)
         return 0;
-    const bool grows = record.nfont >= record.sfont / static_cast<int>(sizeof(FcPattern*));
+    if (record.nfont > 0 && !record.fonts) return 0;
+    const auto existing = static_cast<std::size_t>(record.nfont) * sizeof(FcPattern*);
+    const auto required = existing + sizeof(FcPattern*);
+    const bool grows = required > static_cast<std::size_t>(record.sfont);
     FcFontSet updated = record;
     void* grown = nullptr;
     if (grows) {
-        if (record.sfont >= 8192) return 0;
-        constexpr int increment = 16 * sizeof(FcPattern*);
-        if (record.sfont > std::numeric_limits<int>::max() - increment) return 0;
-        const auto next = static_cast<std::size_t>(record.sfont + increment);
+        if (record.sfont >= 8192 || required > 8192) return 0;
+        constexpr std::size_t increment = 16 * sizeof(FcPattern*);
+        const auto base = std::max(static_cast<std::size_t>(record.sfont), existing);
+        const auto next = std::min<std::size_t>(8192, base + increment);
+        if (next < required) return 0;
         grown = std::malloc(next);
         if (!grown) return 0;
-        const auto existing = static_cast<std::size_t>(record.nfont) * sizeof(FcPattern*);
         if (existing && !ReadGuestBytes(grown, record.fonts, existing)) {
             std::free(grown);
             GuestFault_nid_no_patch(__func__);
         }
         updated.fonts = static_cast<FcPattern**>(grown);
         updated.sfont = static_cast<int>(next);
+    } else if (!record.fonts) {
+        return 0;
     }
     FcPattern* duplicate = FcPatternDuplicate_nid_postfix(pattern);
     if (!duplicate) {
