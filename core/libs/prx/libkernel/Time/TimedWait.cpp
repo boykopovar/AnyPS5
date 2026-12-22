@@ -206,6 +206,42 @@ void SleepNanosCoarse(std::uint64_t nanos) {
 
 }  // namespace
 
+namespace {
+
+thread_local ThreadExitCleanupNode* threadExitCleanupHead = nullptr;
+
+}  // namespace
+
+void RegisterThreadExitCleanup(ThreadExitCleanupNode* node, void (*run)(void*), void* argument) {
+    node->run = run;
+    node->argument = argument;
+    node->next = threadExitCleanupHead;
+    threadExitCleanupHead = node;
+}
+
+void UnregisterThreadExitCleanup(ThreadExitCleanupNode* node) {
+    ThreadExitCleanupNode** link = &threadExitCleanupHead;
+    while (*link) {
+        if (*link == node) {
+            *link = node->next;
+            node->next = nullptr;
+            return;
+        }
+        link = &(*link)->next;
+    }
+}
+
+void RunThreadExitCleanup() {
+    ThreadExitCleanupNode* node = threadExitCleanupHead;
+    threadExitCleanupHead = nullptr;
+    while (node) {
+        auto* const next = node->next;
+        node->next = nullptr;
+        node->run(node->argument);
+        node = next;
+    }
+}
+
 #ifdef _WIN32
 
 struct Waiter {

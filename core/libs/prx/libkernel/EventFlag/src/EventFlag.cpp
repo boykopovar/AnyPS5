@@ -204,6 +204,19 @@ static bool Consume(KernelEventFlagPrivate* flag, uint64_t bitPattern, uint32_t 
     return true;
 }
 
+struct EventFlagWaiterExit {
+    KernelEventFlagPrivate* flag;
+    WaiterNode* node;
+};
+
+void ReleaseEventFlagWaiterOnThreadExit(void* raw) {
+    auto* context = static_cast<EventFlagWaiterExit*>(raw);
+    std::lock_guard lock(context->flag->_mutex);
+    if (context->node->outcome == WaiterNode::Outcome::Pending) context->flag->removeWaiter(context->node);
+    --context->flag->_waiters;
+    if (context->flag->_deleted) context->flag->_changed.NotifyAll();
+}
+
 extern "C" {
 
 int APS5_VABI sceKernelCreateEventFlag(KernelEventFlag* ef, const char* name, uint32_t attr, uint64_t init_pattern, const void* param) {
@@ -392,6 +405,9 @@ int APS5_VABI sceKernelWaitEventFlag(KernelEventFlag ef, uint64_t bit_pattern, u
             if (flag->_deleted) flag->_changed.NotifyAll();
         }
     } waiterGuard{flag, &waiter};
+    EventFlagWaiterExit exitContext{flag, &waiter};
+    TimedWait::ThreadExitCleanup exitCleanup;
+    exitCleanup.Register(ReleaseEventFlagWaiterOnThreadExit, &exitContext);
     const auto released = [&] { return waiter.outcome != WaiterNode::Outcome::Pending; };
     bool timedOut = false;
     bool remainingStored = true;
@@ -400,9 +416,11 @@ int APS5_VABI sceKernelWaitEventFlag(KernelEventFlag ef, uint64_t bit_pattern, u
     if (timeout) {
         const std::uint64_t deadline = TimedWait::DeadlineNanos(limit);
         timedOut = !waiter.wake.WaitUntil(lock, deadline, released);
+        exitCleanup.Unregister();
         remainingStored = StoreGuest(timeout, static_cast<KernelUseconds>(TimedWait::RemainingMicros(deadline)));
     } else {
         waiter.wake.Wait(lock, released);
+        exitCleanup.Unregister();
     }
     if (traceWaits) KernelTraceWait_nid_postfix("evf", __builtin_return_address(0), static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - waitStart).count()), timedOut);
     int result = SCE_OK;

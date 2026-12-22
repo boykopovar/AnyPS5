@@ -47,6 +47,23 @@ std::shared_ptr<KernelSemaPrivate> KernelSemaObjectForTests_nid_no_patch(KernelS
  return FindSema(handle);
 }
 
+namespace {
+
+struct SemaWaiterExit {
+ KernelSemaPrivate* sem;
+ KernelSemaWaiter* waiter;
+};
+
+void ReleaseSemaWaiterOnThreadExit(void* raw) {
+ auto* context = static_cast<SemaWaiterExit*>(raw);
+ std::lock_guard<std::mutex> lock(context->sem->mutex);
+ --context->sem->waiterCount;
+ if (!context->waiter->released) context->sem->queue.remove(context->waiter);
+ if (context->sem->deleted) context->sem->condition.NotifyAll();
+}
+
+}  // namespace
+
 extern "C" {
 
 int APS5_VABI sceKernelCreateSema(KernelSema* sem, const char* name, uint32_t attr, int init, int max, void* opt) {
@@ -217,6 +234,9 @@ int APS5_VABI sceKernelWaitSema(KernelSema handle, int need, KernelUseconds* tim
    if (sem->deleted) sem->condition.NotifyAll();
   }
  } waiterGuard{sem.get(), &waiter};
+ SemaWaiterExit exitContext{sem.get(), &waiter};
+ TimedWait::ThreadExitCleanup exitCleanup;
+ exitCleanup.Register(ReleaseSemaWaiterOnThreadExit, &exitContext);
 
  const bool traceWaits = KernelTraceWaitEnabled();
  const auto waitStart = traceWaits ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
@@ -227,9 +247,11 @@ int APS5_VABI sceKernelWaitSema(KernelSema handle, int need, KernelUseconds* tim
  bool acquired = true;
  if (time == nullptr) {
   waiter.wake.Wait(lock, released);
+  exitCleanup.Unregister();
  } else {
   const std::uint64_t deadline = TimedWait::DeadlineNanos(requestedTime);
   acquired = waiter.wake.WaitUntil(lock, deadline, released);
+  exitCleanup.Unregister();
   const auto remaining = static_cast<KernelUseconds>(TimedWait::RemainingMicros(deadline));
   if (!GuestCopyOut_nid_no_patch(time, &remaining, sizeof(remaining))) {
    traceWait(!acquired);
