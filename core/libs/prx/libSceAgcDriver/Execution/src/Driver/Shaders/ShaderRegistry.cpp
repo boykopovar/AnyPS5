@@ -2589,13 +2589,18 @@ public:
         moveToFront(prepared);
     }
 
-    void AwaitOwned(const PreparedShaders& prepared) {
+    void AwaitOwned(const PreparedShaders& prepared, const std::function<void()>& beforeWait) {
         std::unique_lock lock(mutex);
         const auto [first, last] = owned.equal_range(&prepared);
         if (first == last) return;
         std::vector<std::uint64_t> sequences;
         for (auto entry = first; entry != last; ++entry) sequences.push_back(entry->second);
         moveToFront(prepared);
+        if (beforeWait) {
+            lock.unlock();
+            beforeWait();
+            lock.lock();
+        }
         idle.wait(lock, [&] { return std::ranges::none_of(sequences, [&](const auto sequence) { return unfinished.contains(sequence); }); });
     }
 
@@ -2875,7 +2880,7 @@ void AwaitRegistrationPreparation() {
     if (auto* pool = RegistrationPreparePool::Existing()) pool->AwaitSubmitted();
 }
 
-void AwaitReferencedPreparations(const ShaderRegistry& registry, std::span<const std::uint64_t> addresses) {
+void AwaitReferencedPreparations(const ShaderRegistry& registry, std::span<const std::uint64_t> addresses, const std::function<void()>& beforeWait) {
     for (const auto address : addresses) {
         auto found = registry.upper_bound(address);
         if (found == registry.begin()) continue;
@@ -2889,7 +2894,7 @@ void AwaitReferencedPreparations(const ShaderRegistry& registry, std::span<const
             }
             prepared.demanded.store(true);
             const HostStall::Scope stall;
-            if (auto* pool = RegistrationPreparePool::Existing()) pool->AwaitOwned(prepared);
+            if (auto* pool = RegistrationPreparePool::Existing()) pool->AwaitOwned(prepared, beforeWait);
         }
     }
 }

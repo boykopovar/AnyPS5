@@ -29,6 +29,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <functional>
 #include <optional>
 
 namespace AgcDriver::DriverDetail {
@@ -961,7 +962,7 @@ void Driver::executeRewindTail(Submission& stalled, bool continueBatch) {
         std::lock_guard lock(mutex);
         registry = shaders;
     }
-    if (registry != nullptr) AwaitReferencedPreparations(*registry, scan.addresses);
+    if (registry != nullptr) AwaitReferencedPreparations(*registry, scan.addresses, std::cref(submitPrefix));
     if (LibraryPrebuildsWaiting()) PrioritizeLibraryPrebuilds(BoundGraphicsPrograms(tail));
     if (APS5_ENABLE_TIMING_LOG) tail.validatedAt = std::chrono::steady_clock::now();
     waitForFlipRoom(tail, submitPrefix);
