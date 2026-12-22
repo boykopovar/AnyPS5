@@ -386,6 +386,78 @@ void CheckLoopExitDescriptorGuard(bool header) {
     require(image.Argument(0)->Resolve() == &dword, "a descriptor Phi arm used past a loop was dropped although the loop guard can take the loop exit");
 }
 
+void CheckGuardChangingInInnerLoop() {
+    Graph graph;
+    MakeBlocks(graph, 8u);
+    IrBlock* first = graph.blocks[1];
+    IrBlock* skipped = graph.blocks[2];
+    IrBlock* junction = graph.blocks[3];
+    IrBlock* header = graph.blocks[4];
+    IrBlock* latch = graph.blocks[5];
+    IrBlock* below = graph.blocks[6];
+    IrBuilder builder(graph.program);
+    builder.SetInsertionPoint(*graph.blocks[0]);
+    auto& lane = builder.Emit(IrOpcode::LaneId, IrType::U32, {});
+    auto& split = builder.Emit(IrOpcode::ULessThan32, IrType::Bool, {&lane, &builder.Constant(16u)});
+    auto& leave = builder.Emit(IrOpcode::ULessThan32, IrType::Bool, {&lane, &builder.Constant(8u)});
+    auto& firstValue = builder.Emit(IrOpcode::IAdd32, IrType::U32, {&lane, &builder.Constant(1u)});
+    auto& skippedValue = builder.Emit(IrOpcode::IAdd32, IrType::U32, {&lane, &builder.Constant(2u)});
+    auto& yes = builder.ConstantBool(true);
+    auto& no = builder.ConstantBool(false);
+    BranchIf(graph, 0u, split, 1u, 2u);
+    Branch(graph, 1u, 3u);
+    Branch(graph, 2u, 3u);
+    auto& guard = Phi(builder, *junction, IrType::Bool, {{first, &yes}, {skipped, &no}});
+    auto& dword = Phi(builder, *junction, IrType::U32, {{first, &firstValue}, {skipped, &skippedValue}});
+    Branch(graph, 3u, 4u);
+    auto& carried = Phi(builder, *header, IrType::Bool, {{junction, &guard}});
+    BranchIf(graph, 4u, carried, 6u, 5u);
+    BranchIf(graph, 5u, leave, 7u, 4u);
+    carried.AddPhiOperand(latch, &yes);
+    builder.SetInsertionPoint(*below);
+    auto& zero = builder.Constant(0u);
+    auto& image = builder.Emit(IrOpcode::GetImageResource, IrType::ImageResource, {&dword, &zero, &zero, &zero, &zero, &zero, &zero, &zero});
+    Refine(graph);
+    require(image.Argument(0)->Resolve() == &dword, "a descriptor Phi arm was dropped although its false guard turns true in a later iteration of the inner loop");
+}
+
+void CheckFeasibilityBudget(std::uint32_t arms, std::uint32_t chain, bool exhausted) {
+    Graph graph;
+    const std::uint32_t junctionIndex = 2u * arms;
+    MakeBlocks(graph, junctionIndex + chain + 3u);
+    IrBuilder builder(graph.program);
+    builder.SetInsertionPoint(*graph.blocks[0]);
+    auto& lane = builder.Emit(IrOpcode::LaneId, IrType::U32, {});
+    auto& stale = builder.Emit(IrOpcode::IAdd32, IrType::U32, {&lane, &builder.Constant(3u)});
+    auto& even = builder.Emit(IrOpcode::IAdd32, IrType::U32, {&lane, &builder.Constant(1u)});
+    auto& odd = builder.Emit(IrOpcode::IAdd32, IrType::U32, {&lane, &builder.Constant(2u)});
+    auto& yes = builder.ConstantBool(true);
+    auto& no = builder.ConstantBool(false);
+    std::vector<IrValue*> splits;
+    for (std::uint32_t arm = 0; arm + 1u < arms; ++arm) splits.push_back(&builder.Emit(IrOpcode::ULessThan32, IrType::Bool, {&lane, &builder.Constant(arm + 1u)}));
+    for (std::uint32_t arm = 0; arm < arms; ++arm) {
+        if (arm + 1u < arms) BranchIf(graph, 2u * arm, *splits[arm], 2u * arm + 1u, 2u * arm + 2u);
+        else Branch(graph, 2u * arm, 2u * arm + 1u);
+        Branch(graph, 2u * arm + 1u, junctionIndex);
+    }
+    IrBlock* junction = graph.blocks[junctionIndex];
+    auto& guard = Phi(builder, *junction, IrType::Bool, {});
+    auto& dword = Phi(builder, *junction, IrType::U32, {});
+    for (std::uint32_t arm = 0; arm < arms; ++arm) {
+        guard.AddPhiOperand(graph.blocks[2u * arm + 1u], arm == 0u ? &no : &yes);
+        dword.AddPhiOperand(graph.blocks[2u * arm + 1u], arm == 0u ? &stale : arm % 2u == 0u ? &even : &odd);
+    }
+    for (std::uint32_t link = 0; link < chain; ++link) Branch(graph, junctionIndex + link, junctionIndex + link + 1u);
+    const std::uint32_t test = junctionIndex + chain;
+    BranchIf(graph, test, guard, test + 1u, test + 2u);
+    builder.SetInsertionPoint(*graph.blocks[test + 1u]);
+    auto& zero = builder.Constant(0u);
+    auto& image = builder.Emit(IrOpcode::GetImageResource, IrType::ImageResource, {&dword, &zero, &zero, &zero, &zero, &zero, &zero, &zero});
+    Refine(graph);
+    const bool kept = image.Argument(0)->Resolve() == &dword;
+    require(kept == exhausted, exhausted ? "a descriptor Phi was narrowed after the feasibility work ran out" : "a descriptor Phi was not narrowed within the feasibility work");
+}
+
 }
 
 int main() {
@@ -407,6 +479,9 @@ int main() {
         {"self-looping descriptor Phi behind a guard", [] { CheckLoopHeaderDescriptorGuard(true); }},
         {"descriptor Phi used past a loop-header exit", [] { CheckLoopExitDescriptorGuard(true); }},
         {"descriptor Phi used past a loop-body exit", [] { CheckLoopExitDescriptorGuard(false); }},
+        {"descriptor Phi guard changing in an inner loop", CheckGuardChangingInInnerLoop},
+        {"descriptor Phi within the feasibility work", [] { CheckFeasibilityBudget(4u, 8u, false); }},
+        {"descriptor Phi past the feasibility work", [] { CheckFeasibilityBudget(64u, 4096u, true); }},
     };
     int failures = 0;
     for (const auto& [name, check] : checks) {

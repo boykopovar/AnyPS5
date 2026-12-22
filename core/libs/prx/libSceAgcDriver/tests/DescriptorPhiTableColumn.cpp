@@ -1,7 +1,11 @@
 #include "IntermediateRepresentation/IrProgram.hpp"
 #include "IntermediateRepresentation/IrBuilder.hpp"
 #include "Optimization/DeadCodeEliminator.hpp"
+#include "Optimization/ResourceMaterializer.hpp"
 #include "Optimization/ResourceTracker.hpp"
+#include "Optimization/SrtWalker.hpp"
+#include "Optimization/SrtWalker/SrtEvaluator.hpp"
+#include "Optimization/SrtWalker/SrtInstructionPredicates.hpp"
 #include <array>
 #include <cstdint>
 #include <cstdio>
@@ -304,16 +308,117 @@ void CheckSelectorPhiCycle() {
     RunDescriptorPhiCycle(true);
 }
 
+constexpr std::uint32_t PointerSlot = 0x10u;
+constexpr std::uint32_t PointerWord = 0x00345600u;
+
+bool ReadPointerWord(void*, std::uint64_t address, std::uint32_t* value) {
+    *value = address == 0x10000u + PointerSlot ? PointerWord : 0u;
+    return true;
+}
+
+void CheckUndefinedArmSource(bool undefinedFirst) {
+    Fixture fixture(4u);
+    auto& undefined = fixture.At(0u, IrOpcode::UndefU32, IrType::U32, {});
+    fixture.BranchIf(0u, fixture.Condition(5u), 1u, 2u);
+    auto& loaded = fixture.Read(1u, *fixture.heap, fixture.builder.Constant(PointerSlot));
+    fixture.Branch(1u, 3u);
+    fixture.Branch(2u, 3u);
+    auto& word = undefinedFirst ? fixture.Phi(3u, {{2u, &undefined}, {1u, &loaded}}) : fixture.Phi(3u, {{1u, &loaded}, {2u, &undefined}});
+    auto& zero = fixture.builder.Constant(0u);
+    auto& buffer = fixture.At(3u, IrOpcode::GetBufferResource, IrType::BufferResource, {&word, &fixture.builder.Constant(16u << 16u), &fixture.builder.Constant(4u), &fixture.builder.Constant(0x00005204u)});
+    MemoryInfo memory;
+    memory.kind = ResourceKind::Buffer;
+    const auto index = static_cast<std::uint32_t>(fixture.program.Resources().memoryInfo.size());
+    fixture.program.Resources().memoryInfo.push_back(memory);
+    auto& load = fixture.At(3u, IrOpcode::LoadBufferU32, IrType::U32, {&buffer, &zero, &zero, &zero, &fixture.builder.ConstantBool(true)});
+    load.SetFlags(MemoryFlags{index, 0u});
+    fixture.At(3u, IrOpcode::ReferenceU32, IrType::Void, {&load});
+    ResourceTracker{}.Track(fixture.program);
+    const auto& tracked = fixture.program.Resources();
+    const auto resource = tracked.memoryInfo[index].resource;
+    require(resource < tracked.info.buffers.size(), "the buffer behind an undefined Phi arm was not tracked");
+    const auto source = tracked.info.buffers[resource].source;
+    require(!tracked.descriptorSources.at(source).tableColumn.has_value() && SrtWalker{}.ValidateRuntimeValue(tracked, &word), "the V# word with an undefined Phi arm did not pass source validation");
+    const std::array<std::uint32_t, 8> userData{0x10000u, 16u << 16u, 0x100u, 0x00005204u, 0u, 0u, 0u, 0u};
+    SrtRuntime runtime;
+    runtime.userData = userData;
+    runtime.readMemory = &ReadPointerWord;
+    runtime.readSpecializationMemory = &ReadPointerWord;
+    const auto evaluated = [&](const char* how, const std::function<std::uint32_t()>& run) {
+        std::uint32_t value = 0;
+        try {
+            value = run();
+        } catch (const std::exception& error) {
+            throw std::runtime_error(std::string("source validation accepted a V# word with an undefined Phi arm, but ") + how + " refused it: " + error.what());
+        }
+        require(value == PointerWord, std::string(how) + " read " + std::to_string(value) + " for a V# word with an undefined Phi arm");
+    };
+    evaluated("the evaluator", [&] {
+        DescriptorValue value;
+        SrtWalker{}.EvaluateDescriptorSource(tracked, source, runtime, value);
+        return value.dwords[0];
+    });
+    const auto plan = ResourceMaterializer{}.ExtractPlan(fixture.program);
+    evaluated("the compact evaluator", [&] {
+        const auto sources = plan.materializationSources;
+        std::vector<DescriptorValue> values;
+        std::vector<std::uint32_t> flat;
+        std::vector<std::uint8_t> active;
+        SrtWalker{}.EvaluateRuntimeSources(plan, sources, runtime, values, flat, plan.cleanFlatSlots, active);
+        return values.at(resource).dwords[0];
+    });
+    evaluated("the tape", [&] {
+        std::vector<DescriptorValue> values;
+        std::vector<std::uint32_t> flat;
+        std::vector<std::uint8_t> active;
+        SrtWalker{}.EvaluateRuntimeSources(plan, plan.materializationSources, runtime, values, flat, plan.cleanFlatSlots, active);
+        return values.at(resource).dwords[0];
+    });
+    evaluated("materialization", [&] {
+        ResourceSnapshot snapshot;
+        ResourceMaterializer{}.Materialize(plan, runtime, snapshot);
+        return snapshot.buffers.at(resource).dwords[0];
+    });
+}
+
+void CheckInvariantPhiVersionsAgree() {
+    Fixture fixture(4u);
+    fixture.BranchIf(0u, fixture.Condition(5u), 1u, 2u);
+    fixture.Branch(1u, 3u);
+    fixture.Branch(2u, 3u);
+    auto& undefined = fixture.At(0u, IrOpcode::UndefU32, IrType::U32, {});
+    auto& other = fixture.At(0u, IrOpcode::UndefU32, IrType::U32, {});
+    IrValue* defined = fixture.user[0];
+    auto& nested = fixture.Phi(3u, {{1u, &undefined}, {2u, defined}});
+    const auto check = [&](const char* shape, IrValue& phi, bool resolves, bool definedValue) {
+        const auto& plan = fixture.program.Resources();
+        IrValue* resolved = ResolveInvariantPhi(plan, &phi);
+        Detail::IrNode node;
+        const bool found = Detail::ResolveInvariantPhiNode(plan, Detail::IrNode(&phi), node);
+        require(found == (resolved != nullptr) && (!found || node.Value() == resolved), std::string("the value and node resolvers disagree on a Phi of ") + shape);
+        require(found == resolves, std::string("a Phi of ") + shape + (resolves ? " was not invariant" : " was invariant"));
+        if (resolves) require((resolved == defined) == definedValue && (definedValue || resolved->Opcode() == IrOpcode::UndefU32), std::string("a Phi of ") + shape + " resolved to the wrong arm");
+    };
+    check("a value and an undefined arm", fixture.Phi(3u, {{1u, defined}, {2u, &undefined}}), true, true);
+    check("an undefined arm and a value", fixture.Phi(3u, {{1u, &undefined}, {2u, defined}}), true, true);
+    check("a value and a Phi with an undefined arm", fixture.Phi(3u, {{1u, defined}, {2u, &nested}}), true, true);
+    check("two undefined arms", fixture.Phi(3u, {{1u, &undefined}, {2u, &other}}), true, false);
+    check("two values", fixture.Phi(3u, {{1u, defined}, {2u, fixture.user[1]}}), false, false);
+}
+
 }
 
 int main() {
-    const std::array<std::pair<const char*, std::function<void()>>, 6> checks{{
+    const std::array<std::pair<const char*, std::function<void()>>, 9> checks{{
         {"second key on a live Phi arm", CheckLiveArmKeys},
         {"first-lane select guard", CheckSelectGuard},
         {"carried first-lane select guards", CheckCarriedSelectGuards},
         {"first-lane lane guard", CheckLaneGuard},
         {"dead descriptor Phi cycle", CheckDeadPhiCycle},
         {"descriptor Phi read as a branch selector", CheckSelectorPhiCycle},
+        {"V# word with an undefined last arm", [] { CheckUndefinedArmSource(false); }},
+        {"V# word with an undefined first arm", [] { CheckUndefinedArmSource(true); }},
+        {"invariant Phi versions", CheckInvariantPhiVersionsAgree},
     }};
     int failures = 0;
     for (const auto& [name, check] : checks) {
