@@ -386,6 +386,10 @@ void BackgroundCreateFallback(AgcDriver::VulkanDevice& device) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
     Require(backgroundCreateEntered.load(std::memory_order_acquire), "the background pipeline did not reach creation");
+    const auto inFlight = device.ComputeBuildsInFlight();
+    Require(inFlight.size() == 1, "the device listed " + std::to_string(inFlight.size()) + " compute pipeline builds in flight instead of the blocked one");
+    Require(inFlight[0].words == shader.spirv.size() && inFlight[0].program == address && inFlight[0].ahead && inFlight[0].started <= std::chrono::steady_clock::now(),
+            "the compute pipeline build in flight does not name the blocked build's SPIR-V size, program and origin");
     Require(device.PrebuildComputePipeline(shader, address) == VulkanDevice::ComputePrebuildOutcome::Pending, "an in-progress build was reported as a resident pipeline");
     device.Dispatch(shader, 1, 1, 1, {}, address);
     device.WaitIdle();
@@ -394,6 +398,7 @@ void BackgroundCreateFallback(AgcDriver::VulkanDevice& device) {
     const auto after = VulkanDevice::ComputePipelineCounts();
     Require(after.joined == before.joined + 1 && after.backgroundFallbacks == before.backgroundFallbacks + 1 && after.ahead == before.ahead, "the dispatch did not join and fall back after the background build failed");
     Require(foregroundCreateCalls.load(std::memory_order_relaxed) == 1 && device.HasComputePipeline(shader), "the fallback did not build exactly one foreground base pipeline");
+    Require(device.ComputeBuildsInFlight().empty(), "a compute pipeline build was still listed in flight after the dispatch created its pipeline");
 }
 
 void CompileReserveTest(AgcDriver::VulkanDevice& device) {

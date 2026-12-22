@@ -262,7 +262,7 @@ int APS5_VABI sceKernelGetSocSensorTemperature(int sensorId, int* outCelsius) {
 }
 
 int APS5_VABI sceKernelGetSocPowerConsumption(void* consumption) {
-    if (consumption == nullptr) return SCE_KERNEL_ERROR_EFAULT;
+    if (consumption == nullptr) GuestFault_nid_no_patch(__func__);
     return SCE_KERNEL_ERROR_EINVAL;
 }
 
