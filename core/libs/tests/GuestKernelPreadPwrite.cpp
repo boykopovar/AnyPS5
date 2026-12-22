@@ -12,6 +12,10 @@
 #include <fstream>
 #include <limits>
 #include <string>
+#ifdef _WIN32
+#define NOMINMAX
+#include <windows.h>
+#endif
 
 namespace {
 
@@ -322,7 +326,8 @@ void AuditWritesPastHostFileLimit(int descriptor, const std::filesystem::path& f
             "sceKernelPwritev past the largest file size must return SCE_KERNEL_ERROR_EFBIG");
     }
     constexpr std::int64_t beyondFreeSpace = std::int64_t{1} << 43;
-    if (std::filesystem::space(file.parent_path()).free < static_cast<std::uintmax_t>(beyondFreeSpace)) {
+    const bool allocatesGaps = (GetFileAttributesW(file.c_str()) & (FILE_ATTRIBUTE_COMPRESSED | FILE_ATTRIBUTE_SPARSE_FILE)) == 0;
+    if (allocatesGaps && std::filesystem::space(file.parent_path()).free < static_cast<std::uintmax_t>(beyondFreeSpace)) {
         Require(pwrite_nid_disambig1_nid_postfix(descriptor, &byte, 1, beyondFreeSpace) == -1 && *__error_nid_postfix() == PosixEnospc,
             "pwrite that needs more than the free space must fail with ENOSPC (28)");
     }
