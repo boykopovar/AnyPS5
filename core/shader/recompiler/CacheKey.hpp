@@ -402,6 +402,7 @@ private:
         append(key, value.meshWindowBuffer);
         append(key, value.hostInterpolationFirst);
         append(key, value.shaderImageMinLod);
+        append(key, value.nullDescriptor);
         append(key, value.float16WidenNans);
         append(key, value.float16NarrowNans);
         append(key, value.float16HostNans);
@@ -412,6 +413,7 @@ private:
         append(key, value.bindlessImages);
         append(key, value.bindlessFragmentSubgroups);
         append(key, value.twoLaneSpanReadInline);
+        if (value.runtimeBufferDescriptors) append(key, 0x72746276ull);
         append(key, value.allowBdaLookupUnroll);
     }
 };
