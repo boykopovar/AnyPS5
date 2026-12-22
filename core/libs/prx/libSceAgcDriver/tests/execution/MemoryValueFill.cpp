@@ -20,7 +20,9 @@ using AgcDriver::DriverDetail::KeysFillMemo;
 using AgcDriver::DriverDetail::MatchMemoryValueBufferFill;
 
 alignas(256) constexpr std::array<std::uint32_t, 9> Code{0xd7460000u, 0x04010c08u, 0xf4201a82u, 0xfa000000u, 0xbf8cc07fu, 0x7e02026au, 0xe0102000u, 0x80000100u, 0xbf810000u};
+alignas(256) constexpr std::array<std::uint32_t, 13> GcnCode{0xbeeb03ffu, 0x00000009u, 0xc2020500u, 0x936ac008u, 0xd2ba0000u, 0x0401006au, 0xbf8c007fu, 0x7e020204u, 0xd1a80004u, 0x00020002u, 0xe0102000u, 0x80000100u, 0xbf810000u};
 constexpr std::uint32_t Untouched = 0xcafebabeu;
+constexpr std::uint32_t GcnFormat32Uint = 0x00024facu;
 constexpr std::uint32_t Format32Uint = 0x00014004u;
 alignas(256) std::array<std::uint32_t, 4> Value{};
 alignas(256) std::array<std::uint32_t, 1028> Output{};
@@ -83,6 +85,55 @@ void MatchTests() {
     Require(!MatchMemoryValueBufferFill(packet, altered, data, compute), "a different shader matched");
     const auto clamped = MatchMemoryValueBufferFill(packet, Code, UserData(Output.data(), 64), compute);
     Require(clamped && clamped->bytes == 256, "the fill exceeded the output descriptor's records");
+}
+
+constexpr std::uint64_t GcnOutput = 0x240a00000ull;
+constexpr std::uint64_t GcnValue = 0x280600830ull;
+
+std::vector<std::uint32_t> GcnUserData(std::uint64_t output, std::uint32_t records, std::uint32_t valueRecords = 16, std::uint32_t valueStride = 0, std::uint32_t format = GcnFormat32Uint, std::uint32_t stride = 4) {
+    return {static_cast<std::uint32_t>(output), static_cast<std::uint32_t>((output >> 32u) & 0xfffu) | (stride << 16u), records, format, static_cast<std::uint32_t>(GcnValue), static_cast<std::uint32_t>((GcnValue >> 32u) & 0xfffu) | (valueStride << 16u), valueRecords, GcnFormat32Uint};
+}
+
+void GcnMatchTests() {
+    const ShaderRecompiler::ShaderComputeStageInfo compute{{64, 1, 1}, 0, {true, false, false}, false, 1};
+    const std::array<std::uint32_t, 5> packet{0xc0031500u, 4, 1, 1, 0x41u};
+    const auto data = GcnUserData(GcnOutput, 1024);
+    const auto fill = MatchMemoryValueBufferFill(packet, GcnCode, data, compute);
+    Require(fill && fill->address == GcnOutput && fill->bytes == 1024 && fill->valueAddress == GcnValue, "the GCN memory-value fill kernel was not taken as a fill of 256 dwords");
+    auto highBits = data;
+    highBits[1] |= 0xf000u;
+    highBits[5] |= 0xf000u;
+    const auto masked = MatchMemoryValueBufferFill(packet, GcnCode, highBits, compute);
+    Require(masked && masked->address == GcnOutput && masked->valueAddress == GcnValue, "the GCN descriptor bits above the 44-bit base were taken into the fill's addresses");
+    for (const std::uint32_t format : {0x00025facu, 0x00027facu}) {
+        Require(MatchMemoryValueBufferFill(packet, GcnCode, GcnUserData(GcnOutput, 1024, 16, 0, format), compute).has_value(), "a GCN 32-bit output format was refused");
+    }
+    for (const std::uint32_t format : {0x0000cfacu, 0x00014facu, 0x00064facu, 0x40024facu, 0x00824facu}) {
+        Require(!MatchMemoryValueBufferFill(packet, GcnCode, GcnUserData(GcnOutput, 1024, 16, 0, format), compute), "a GCN output descriptor whose elements are not one 32-bit value, or that adds the thread id or is not a buffer, matched");
+    }
+    Require(!MatchMemoryValueBufferFill(packet, GcnCode, GcnUserData(GcnOutput, 1024, 16, 0, GcnFormat32Uint, 16), compute), "a GCN output stride other than 4 bytes matched");
+    Require(MatchMemoryValueBufferFill(packet, GcnCode, GcnUserData(GcnOutput, 1024, 1, 4), compute).has_value(), "a GCN value descriptor of one 4-byte element was refused");
+    Require(!MatchMemoryValueBufferFill(packet, GcnCode, GcnUserData(GcnOutput, 1024, 3), compute), "a GCN value descriptor shorter than the loaded dword matched");
+    Require(!MatchMemoryValueBufferFill(packet, GcnCode, GcnUserData(GcnOutput + 4u, 1024), compute), "an unaligned GCN destination matched");
+    auto swizzled = data;
+    swizzled[1] |= 1u << 31u;
+    Require(!MatchMemoryValueBufferFill(packet, GcnCode, swizzled, compute), "a swizzled GCN output descriptor matched");
+    auto extra = data;
+    extra.push_back(0);
+    Require(!MatchMemoryValueBufferFill(packet, GcnCode, extra, compute), "a different GCN user SGPR count matched (the group id moves)");
+    auto partial = packet;
+    partial[4] |= 0x20u;
+    Require(!MatchMemoryValueBufferFill(partial, GcnCode, data, compute), "a partial GCN dispatch matched");
+    auto rows = packet;
+    rows[2] = 2;
+    Require(!MatchMemoryValueBufferFill(rows, GcnCode, data, compute), "a GCN dispatch of more than one row of groups matched");
+    for (std::size_t word = 0; word < GcnCode.size(); ++word) {
+        auto altered = GcnCode;
+        altered[word] ^= 1u;
+        Require(!MatchMemoryValueBufferFill(packet, altered, data, compute), "a different GCN shader matched");
+    }
+    const auto clamped = MatchMemoryValueBufferFill(packet, GcnCode, GcnUserData(GcnOutput, 64), compute);
+    Require(clamped && clamped->bytes == 256, "the GCN fill exceeded the output descriptor's records");
 }
 
 std::vector<std::uint32_t> Commands(const std::vector<std::uint32_t>& data, std::uint32_t groups, std::uint32_t wave) {
@@ -163,7 +214,10 @@ void ExecuteTests() {
 int main() {
     try {
         KeysFillMemoTests();
-        if (std::getenv("APS5_NO_FILL_HLE") == nullptr) MatchTests();
+        if (std::getenv("APS5_NO_FILL_HLE") == nullptr) {
+            MatchTests();
+            GcnMatchTests();
+        }
         {
             const auto device = OpenVulkanTestDevice();
             if (!device) return VulkanTestSkipped;

@@ -259,7 +259,7 @@ void LibreSslFreeBioChain_nid_no_patch(LibreSsl::Bio* bio) {
 int LibreSslBioDescriptor_nid_no_patch(const LibreSsl::Bio* bio) {
     for (const Bio* current = bio; current; current = current->next) {
         if (!current->method || !(current->method->type & SslLayout::BioTypeDescriptor)) continue;
-        if (current->method != &socketMethod) NotImplemented_nid_no_patch("BIO_get_fd: BIO type other than a socket");
+        if (current->method != &socketMethod && !LibreSslIsNewSocketBio_nid_no_patch(current)) NotImplemented_nid_no_patch("BIO_get_fd: BIO type other than a socket");
         return current->initialized ? current->number : -1;
     }
     return -1;
