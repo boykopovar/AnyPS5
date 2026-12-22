@@ -1102,7 +1102,14 @@ bool readTrappedAccessible(std::uintptr_t begin, std::uintptr_t end) {
             continue;
         }
         MEMORY_BASIC_INFORMATION memory{};
-        if (VirtualQuery(reinterpret_cast<const void*>(cursor), &memory, sizeof(memory)) != sizeof(memory) || memory.State != MEM_COMMIT || memory.Protect != PAGE_READWRITE) return false;
+        if (VirtualQuery(reinterpret_cast<const void*>(cursor), &memory, sizeof(memory)) != sizeof(memory) || memory.State != MEM_COMMIT) return false;
+        if (memory.Protect == PAGE_NOACCESS) {
+            const auto [installedBegin, installedEnd] = firstTrappedRun(cursor, end);
+            if (installedBegin > cursor) return false;
+            cursor = installedEnd;
+            continue;
+        }
+        if (memory.Protect != PAGE_READWRITE) return false;
         std::uint32_t logical = memory.Protect;
         GuestArena::GuestArenaProtection_nid_postfix(cursor, &logical);
         if (logical != PAGE_READWRITE) return false;
@@ -1163,15 +1170,7 @@ bool describePages(std::uintptr_t address, std::size_t bytes, Emit&& emit) {
         const bool readable = committed && readableProtection(protection);
         const bool writable = readable && writableProtection(protection);
         const auto next = std::min(end, regionEnd);
-        if (memory.State == MEM_COMMIT && memory.Protect == PAGE_NOACCESS) {
-            if (firstTrappedRun(cursor, next).first == next) {
-                MEMORY_BASIC_INFORMATION again{};
-                if (VirtualQuery(reinterpret_cast<const void*>(cursor), &again, sizeof(again)) != sizeof(again)) return false;
-                if (again.State != MEM_COMMIT || again.Protect != PAGE_NOACCESS) continue;
-                constexpr auto mask = static_cast<std::uintptr_t>(PageBytes - 1);
-                pages.record(cursor & ~mask, (next + mask) & ~mask, false, false, generation, access);
-            }
-        } else if ((memory.Protect & PAGE_GUARD) == 0) {
+        if ((memory.Protect & PAGE_GUARD) == 0 && !(memory.State == MEM_COMMIT && memory.Protect == PAGE_NOACCESS)) {
             pages.record(base, regionEnd, readable, writable, generation, access);
         }
         if (!emit(PageRun{cursor, next, readable, writable})) return true;
