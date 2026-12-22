@@ -219,6 +219,21 @@ endif()
 target_sources(libSceIcu PRIVATE TerminateBuffer.cpp)
 target_sources(libSceIcu PRIVATE CodePointTrie.cpp UTrie2.cpp)
 target_sources(libSceIcu PRIVATE LanguageTag.cpp)
+target_sources(libSceIcu PRIVATE UnicodeStringConstructors.cpp)
+
+if(BUILD_TESTING)
+    add_test_executable(guest_icu_unicode_string_constructors_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/UnicodeStringConstructors.cpp)
+    target_include_directories(guest_icu_unicode_string_constructors_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_icu_unicode_string_constructors_tests PRIVATE libSceIcu libc)
+    configure_windows_unwind(guest_icu_unicode_string_constructors_tests)
+    add_test(NAME guest_icu_unicode_string_constructors COMMAND guest_icu_unicode_string_constructors_tests)
+    set_tests_properties(guest_icu_unicode_string_constructors PROPERTIES TIMEOUT 20)
+    if(WIN32)
+        set_tests_properties(guest_icu_unicode_string_constructors PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceIcu>")
+    endif()
+endif()
+
 target_sources(libSceIcu PRIVATE Script.cpp ScriptCode.cpp SupplementalRegion.cpp)
 
 if(BUILD_TESTING)
