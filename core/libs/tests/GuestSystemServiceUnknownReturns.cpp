@@ -20,4 +20,14 @@ int main() {
     if (sceSystemServiceLoadExecVideoServiceWebApp() != unavailable) std::abort();
     if (sceSystemServiceLaunchUdsApp() != rejected) std::abort();
     if (sceSystemServiceRequestToChangeRenderingMode() != rejected) std::abort();
+    if (sceSystemServiceChangeAcpClock() != 0) std::abort();
+    if (sceSystemServiceChangeCpuClock() != 0) std::abort();
+    if (sceSystemServiceChangeGpuClock() != 0) std::abort();
+    if (sceSystemServiceChangeMemoryClockToBaseMode() != 0) std::abort();
+    if (sceSystemServiceChangeMemoryClockToDefault() != 0) std::abort();
+    if (sceSystemServiceChangeNumberOfGpuCu() != 0) std::abort();
+    if (sceSystemServiceChangeSamuClock() != 0) std::abort();
+    if (sceSystemServiceChangeUvdClock() != 0) std::abort();
+    if (sceSystemServiceChangeVceClock() != 0) std::abort();
+    if (sceSystemServiceSetOutOfVrPlayZoneWarning() != 0) std::abort();
 }
