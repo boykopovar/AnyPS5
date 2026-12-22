@@ -1,4 +1,5 @@
 #include "prx/libkernel_sys/include/Api.hpp"
+#include "prx/libkernel_sys/include/AdditionalExports.hpp"
 #include "prx/libkernel/include/Api.hpp"
 #include "prx/libSceNet/include/Net.hpp"
 #include "prx/libkernel/Apr/include/AprCommandBuffer.hpp"
@@ -1062,6 +1063,29 @@ void CheckAmmMapperCalls() {
     Require(sceKernelMapperGetParam(param.data()) == 0 && param[5] == 0 && param[6] == 0xAAAAAAAAAAAAAAAAull);
     param[0] = 0x38;
     Require(sceKernelMapperGetParam(param.data()) == 0 && param[5] == 0 && param[6] == 0);
+
+    AmmUsageStatsData stats{};
+    Require(sceKernelMapperGetUsageStatsData(nullptr) == SCE_KERNEL_ERROR_EINVAL);
+    Require(sceKernelMapperGetUsageStatsData(reinterpret_cast<std::uint64_t*>(0x10)) == SCE_KERNEL_ERROR_EFAULT);
+    stats.sizeInBytes = sizeof(stats) + 1;
+    Require(sceKernelMapperGetUsageStatsData(reinterpret_cast<std::uint64_t*>(&stats)) == SCE_KERNEL_ERROR_EINVAL);
+    std::memset(&stats, 0xaa, sizeof(stats));
+    stats.sizeInBytes = sizeof(stats);
+    Require(sceKernelMapperGetUsageStatsData(reinterpret_cast<std::uint64_t*>(&stats)) == 0);
+    Require(stats.sizeInBytes == sizeof(stats) && stats.numPageTablePoolEntries == 512 &&
+            stats.allocatedPageTablePoolEntries == 0 && stats.highWatermarkAllocatedEntries == 0 &&
+            stats.reserved == 0 && stats.ringIdleFlags == 7);
+    AmmUsageStatsData ampr{};
+    ampr.sizeInBytes = sizeof(ampr);
+    Require(sceAmprAmmGetUsageStatsData(&ampr) == 0);
+    Require(std::memcmp(&stats, &ampr, sizeof(stats)) == 0);
+    AmmUsageStatsData partial{};
+    std::memset(&partial, 0xaa, sizeof(partial));
+    partial.sizeInBytes = 8;
+    Require(sceKernelMapperGetUsageStatsData(reinterpret_cast<std::uint64_t*>(&partial)) == 0);
+    Require(partial.sizeInBytes == 8 && partial.numPageTablePoolEntries == 0xaaaa &&
+            partial.allocatedPageTablePoolEntries == 0xaaaa && partial.highWatermarkAllocatedEntries == 0xaaaa &&
+            partial.reserved == 0xaaaa && partial.ringIdleFlags == 0xaaaaaaaa);
 
     std::array<std::uint8_t, 64> commands{};
     std::uint64_t bytes = 0;

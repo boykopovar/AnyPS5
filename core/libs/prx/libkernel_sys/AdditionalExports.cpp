@@ -33,6 +33,20 @@ namespace {
 
 std::atomic<std::uint8_t> g_flag1WXQlxMpnNA{0};
 
+constexpr std::uint16_t MapperPageTablePoolEntries = 512;
+constexpr std::uint32_t MapperRingIdleFlags = 0x7;
+
+struct MapperUsageStatsData {
+    std::uint64_t sizeInBytes;
+    std::uint16_t numPageTablePoolEntries;
+    std::uint16_t allocatedPageTablePoolEntries;
+    std::uint16_t highWatermarkAllocatedEntries;
+    std::uint16_t reserved;
+    std::uint32_t ringIdleFlags;
+};
+
+static_assert(sizeof(MapperUsageStatsData) == 24);
+
 }
 
 extern "C" {
@@ -1918,8 +1932,17 @@ int APS5_VABI sceKernelMapperGetIndirectBufferInfo() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI sceKernelMapperGetUsageStatsData() {
-    NotImplemented_nid_no_patch(__func__);
+int APS5_VABI sceKernelMapperGetUsageStatsData(std::uint64_t* stats) {
+    if (!stats) return SCE_KERNEL_ERROR_EINVAL;
+    std::uint64_t sizeInBytes = 0;
+    if (!GuestCopyIn_nid_no_patch(&sizeInBytes, stats, sizeof(sizeInBytes))) return SCE_KERNEL_ERROR_EFAULT;
+    if (sizeInBytes > sizeof(MapperUsageStatsData)) return SCE_KERNEL_ERROR_EINVAL;
+    MapperUsageStatsData out{};
+    out.sizeInBytes = sizeInBytes;
+    out.numPageTablePoolEntries = MapperPageTablePoolEntries;
+    out.ringIdleFlags = MapperRingIdleFlags;
+    if (!GuestCopyOut_nid_no_patch(stats, &out, static_cast<std::size_t>(sizeInBytes))) return SCE_KERNEL_ERROR_EFAULT;
+    return 0;
 }
 
 int APS5_VABI sceKernelMapperSetPageTablePoolOccupancyNotificationThreshold() {
@@ -3063,8 +3086,8 @@ int APS5_VABI sceKernelMapperGetParam_nid_no_patch(std::uint64_t* param) {
     return sceKernelMapperGetParam(param);
 }
 
-int APS5_VABI sceKernelMapperGetUsageStatsData_nid_no_patch(void) {
-    return sceKernelMapperGetUsageStatsData();
+int APS5_VABI sceKernelMapperGetUsageStatsData_nid_no_patch(std::uint64_t* stats) {
+    return sceKernelMapperGetUsageStatsData(stats);
 }
 
 int APS5_VABI sceKernelMapperSetPageTablePoolOccupancyNotificationThreshold_nid_no_patch(void) {

@@ -2778,8 +2778,8 @@ int APS5_VABI sceKernelMapperGetParam_nid_disambig1_nid_postfix(std::uint64_t* p
     return sceKernelMapperGetParam_nid_no_patch(param);
 }
 
-int APS5_VABI sceKernelMapperGetUsageStatsData_nid_disambig1_nid_postfix(void) {
-    return sceKernelMapperGetUsageStatsData_nid_no_patch();
+int APS5_VABI sceKernelMapperGetUsageStatsData_nid_disambig1_nid_postfix(std::uint64_t* stats) {
+    return sceKernelMapperGetUsageStatsData_nid_no_patch(stats);
 }
 
 int APS5_VABI sceKernelMapperSetPageTablePoolOccupancyNotificationThreshold_nid_disambig1_nid_postfix(void) {

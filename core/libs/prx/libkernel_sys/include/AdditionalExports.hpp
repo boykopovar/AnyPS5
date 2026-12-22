@@ -325,7 +325,7 @@ int APS5_VABI sceKernelMapFlexibleMemoryInternal2();
 int APS5_VABI sceKernelMapNamedFlexibleMemoryInternal2();
 int APS5_VABI sceKernelMapNamedSystemFlexibleMemory2();
 int APS5_VABI sceKernelMapperGetIndirectBufferInfo();
-int APS5_VABI sceKernelMapperGetUsageStatsData();
+int APS5_VABI sceKernelMapperGetUsageStatsData(std::uint64_t* stats);
 int APS5_VABI sceKernelMapperSetPageTablePoolOccupancyNotificationThreshold();
 int APS5_VABI sceKernelPltTrap();
 int APS5_VABI sceKernelSetAcKeyRegResult();
@@ -613,7 +613,7 @@ int APS5_VABI sceKernelMapToolMemory_nid_no_patch(void** addr, size_t len, int p
 int APS5_VABI sceKernelMapTraceMemory_nid_no_patch(void);
 int APS5_VABI sceKernelMapperGetIndirectBufferInfo_nid_no_patch(void);
 int APS5_VABI sceKernelMapperGetParam_nid_no_patch(std::uint64_t* param);
-int APS5_VABI sceKernelMapperGetUsageStatsData_nid_no_patch(void);
+int APS5_VABI sceKernelMapperGetUsageStatsData_nid_no_patch(std::uint64_t* stats);
 int APS5_VABI sceKernelMapperSetPageTablePoolOccupancyNotificationThreshold_nid_no_patch(void);
 int APS5_VABI sceKernelMemoryPoolMove_nid_no_patch(void);
 int APS5_VABI sceKernelMlockall_nid_no_patch(void);
