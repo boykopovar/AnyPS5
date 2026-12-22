@@ -19,12 +19,6 @@ namespace {
     throw std::runtime_error(message);
 }
 
-bool IsUndefined(const IrValue& value) {
-    if (value.HasImmediate()) return false;
-    const auto opcode = value.Opcode();
-    return opcode == IrOpcode::UndefU1 || opcode == IrOpcode::UndefU8 || opcode == IrOpcode::UndefU16 || opcode == IrOpcode::UndefU32 || opcode == IrOpcode::UndefU64;
-}
-
 template<typename TNode>
 class IdIndex {
 public:
@@ -944,7 +938,7 @@ IrValue* ResolveInvariantPhi(const IrResourcePlan& program, IrValue* value) {
             }
             continue;
         }
-        if (IsUndefined(*current)) {
+        if (!current->HasImmediate() && IsUndefinedOpcode(current->Opcode())) {
             undefined = undefined == nullptr ? current : undefined;
             continue;
         }
