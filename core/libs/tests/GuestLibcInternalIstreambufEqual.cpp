@@ -214,6 +214,15 @@ void CheckEqual(EqualFunction equal, const std::basic_string<TChar>& text) {
     }
     {
         FakeStreambuf<TChar> stream;
+        stream.Setup(text, true);
+        GuestLocale::InputIterator iterator = stream.Begin();
+        stream.buffer.reserved[6] = reinterpret_cast<void*>(std::uintptr_t{0x10});
+        GuestLocale::InputIterator endIterator{};
+        Require(ThrowsInvalidArgument([&] { equal(&iterator, &endIterator); }),
+            "an unreadable get-area pointer throws std::invalid_argument");
+    }
+    {
+        FakeStreambuf<TChar> stream;
         stream.Setup({}, false);
         GuestLocale::InputIterator first = stream.Begin();
         GuestLocale::InputIterator last{};

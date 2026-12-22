@@ -193,9 +193,11 @@ TChar Peek(GuestLocale::InputIterator& it) {
     char** getEnd = reinterpret_cast<char**>(const_cast<void*>(local.reservedCounts[2]));
     char* next = nullptr;
     char* end = nullptr;
-    const bool hasNext = getNext != nullptr && GuestCopyIn_nid_no_patch(&next, getNext, sizeof(next));
-    const bool hasEnd = getEnd != nullptr && GuestCopyIn_nid_no_patch(&end, getEnd, sizeof(end));
-    if (hasNext && next != nullptr && hasEnd && end != nullptr && (end - next) >= static_cast<std::ptrdiff_t>(sizeof(TChar))) {
+    if ((getNext != nullptr && !GuestCopyIn_nid_no_patch(&next, getNext, sizeof(next))) ||
+        (getEnd != nullptr && !GuestCopyIn_nid_no_patch(&end, getEnd, sizeof(end))))
+        throw std::invalid_argument("std::istreambuf_iterator: unreadable get area");
+    if (getNext != nullptr && next != nullptr && getEnd != nullptr && end != nullptr &&
+        (end - next) >= static_cast<std::ptrdiff_t>(sizeof(TChar))) {
         TChar value{};
         if (!GuestCopyIn_nid_no_patch(&value, next, sizeof(TChar)))
             throw std::invalid_argument("std::istreambuf_iterator: unreadable buffer");
