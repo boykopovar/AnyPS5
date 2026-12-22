@@ -17,8 +17,12 @@
 #define STBI_NO_STDIO
 #include "stb_image.h"
 
+static std::size_t allocationLimit = INT_MAX;
+static std::size_t largestAllocation = 0;
+
 void* operator new(std::size_t size) {
-    if (size <= INT_MAX) {
+    largestAllocation = std::max(largestAllocation, size);
+    if (size <= allocationLimit) {
         if (void* memory = std::malloc(size != 0 ? size : 1)) return memory;
     }
     throw std::bad_alloc();
@@ -98,12 +102,32 @@ static void RequireOversizedHalfWidthChromaRefused(std::vector<std::uint8_t> jpe
     Require(jpeg.end() - header > 9);
     const std::uint8_t size[]{40000 >> 8, 40000 & 0xFF, 40000 >> 8, 40000 & 0xFF};
     std::copy(std::begin(size), std::end(size), header + std::size(frame));
-    Require(!Decoder::Jpeg::Decode(jpeg).has_value());
     std::vector<std::uint8_t> output(4096);
     std::uint32_t width = 0;
     std::uint32_t height = 0;
     std::uint32_t channels = 0;
+    largestAllocation = 0;
+    Require(!Decoder::Jpeg::Decode(jpeg).has_value());
     Require(!Decoder::Jpeg::DecodeInto(jpeg, 1, Decoder::Jpeg::PixelFormat::Rgb, output, 0, width, height, channels));
+    Require(largestAllocation <= INT_MAX);
+}
+
+static void RequireHalfWidthChromaWithoutMemoryMatchesStbi(const std::vector<std::uint8_t>& jpeg) {
+    int stbiWidth = 0;
+    int stbiHeight = 0;
+    int stbiChannels = 0;
+    const std::unique_ptr<stbi_uc, decltype(&stbi_image_free)> expected(
+        stbi_load_from_memory(jpeg.data(), static_cast<int>(jpeg.size()), &stbiWidth, &stbiHeight, &stbiChannels, 0),
+        stbi_image_free);
+    Require(expected && stbiChannels == 3);
+    std::vector<std::uint8_t> output(static_cast<std::size_t>(stbiWidth) * stbiHeight * 3);
+    std::uint32_t width = 0;
+    std::uint32_t height = 0;
+    std::uint32_t channels = 0;
+    allocationLimit = output.size() - 1;
+    const bool decoded = Decoder::Jpeg::DecodeInto(jpeg, 1, Decoder::Jpeg::PixelFormat::Rgb, output, 0, width, height, channels);
+    allocationLimit = INT_MAX;
+    Require(decoded && std::equal(output.begin(), output.end(), expected.get()));
 }
 
 static void RequireHalfWidthChromaInterpolation() {
@@ -275,6 +299,7 @@ int main() {
     Require(boxError(odd, 31, 23, 3, *image422, 1) < 4);
     Require(IsJpeg(jpeg422));
     RequireOversizedHalfWidthChromaRefused(jpeg422);
+    RequireHalfWidthChromaWithoutMemoryMatchesStbi(jpeg422);
     jpeg422.resize(jpeg422.size() - 2);
     RequireFullScaleMatchesStbi(jpeg422, 31, 23, 3);
 

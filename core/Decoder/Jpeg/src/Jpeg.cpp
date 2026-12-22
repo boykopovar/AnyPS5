@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstring>
 #include <memory>
+#include <new>
 #include <stdexcept>
 
 #define STB_IMAGE_STATIC
@@ -178,7 +179,11 @@ std::optional<Image> decodeHalfWidthChroma(std::span<const std::uint8_t> jpeg) {
         return std::nullopt;
     }
     if (width <= 0 || height <= 0 || static_cast<std::int64_t>(width) * height > INT_MAX / 3) return std::nullopt;
-    return DecodeScaled(jpeg, 1);
+    try {
+        return DecodeScaled(jpeg, 1);
+    } catch (const std::bad_alloc&) {
+        return std::nullopt;
+    }
 }
 
 }  // namespace
