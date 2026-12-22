@@ -234,19 +234,16 @@ int main() {
                     churnMapped = false;
                     const auto removedAt = std::chrono::steady_clock::now();
                     if (removedAt >= removeBy || removedAt - removingAt > RegistryRemovalLimit) return;
-                    const auto checkAt = removingAt + RegistryChurnWindow;
-                    auto lastQuietAt = std::chrono::steady_clock::time_point{};
+                    const auto checkAt = removedAt + RegistryChurnWindow;
                     for (;;) {
                         const auto sampledAt = std::chrono::steady_clock::now();
                         if (gpuMutex.Waiters() == 0) {
-                            lastQuietAt = sampledAt;
                             quietWindowObserved = sampledAt >= checkAt;
                             if (quietWindowObserved) return;
                             continue;
                         }
-                        if (AgcDriver::DriverDetail::DrawPipeline::Queue0().Outstanding() != 0) return;
-                        resumedTooEarly = std::chrono::steady_clock::now() < checkAt;
-                        quietWindowObserved = !resumedTooEarly && checkAt - lastQuietAt <= std::chrono::microseconds(100);
+                        const auto waiterSeenAt = std::chrono::steady_clock::now();
+                        resumedTooEarly = AgcDriver::DriverDetail::DrawPipeline::Queue0().Outstanding() == 0 && waiterSeenAt < checkAt;
                         return;
                     }
                 });
