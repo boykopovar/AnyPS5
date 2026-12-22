@@ -3992,7 +3992,6 @@ void RunPointerSharedVsharpTests(AgcDriver::VulkanDevice& device, bool reuse, bo
         const auto inputPalettes = palettes;
         const auto inputBehind = behind;
         if (raw) {
-            // The T# at the byte offset is a dynamic plan, served through the miss ring: the first dispatch only reports it.
             Require(BindlessHeap(), name + ": needs APS5_BINDLESS_IMAGES=1, as only the bindless heap reads a T# at a byte offset from memory");
             expectBindlessTables = false;
             static_cast<void>(Execute(device, code, Srt.data(), memory, 4u, Lanes, 64u));
