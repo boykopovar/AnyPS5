@@ -1898,9 +1898,10 @@ def main(argv=None):
         try:
             shader_source = collect_shader_source(args.root)
         except shader_scan.ScanError as error:
+            source_root = args.root or ROOT
             if args.require_shader_source:
-                parser.error(str(error))
-            print(f"warning: {error}; the shader source numbers are left out", file=sys.stderr)
+                parser.error(f"{source_root}: {error}")
+            print(f"warning: {source_root}: {error}; the shader source numbers are left out", file=sys.stderr)
             shader_source = None
         try:
             libraries = select_libraries(libraries, args.module or [])

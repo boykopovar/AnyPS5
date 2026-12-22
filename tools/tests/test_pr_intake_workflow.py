@@ -17,7 +17,16 @@ async function one(scenario) {
   const calls = [];
   const rest = {
     pulls: {
-      get: async () => ({ data: { state: 'open', base: { ref: 'main' }, user: { login: 'author' } } }),
+      get: async () => {
+        if (scenario.getError) {
+          const error = new Error('Service Unavailable');
+          error.status = scenario.getError;
+          error.request = { method: 'GET', url: 'https://api.github.com/repos/boykopovar/AnyPS5/pulls/14000' };
+          error.response = { status: scenario.getError, data: { message: 'Service Unavailable' } };
+          throw error;
+        }
+        return { data: { state: 'open', base: { ref: 'main' }, user: { login: 'author' } } };
+      },
       list: async () => [],
       update: async () => { calls.push('close'); return { data: {} }; },
     },
@@ -97,6 +106,9 @@ SCENARIOS = [
      "others": 0, "removeError": 404, "label_removed": True, "closed": False, "warned": False},
     {"name": "reopened when label removal fails", "action": "reopened", "permission": "read", "merged": 1,
      "others": 0, "removeError": 500, "label_removed": True, "closed": False, "warned": True},
+    {"name": "persistent API failure reports a machine-readable code", "action": "opened", "permission": "read",
+     "merged": 0, "others": 0, "getError": 503, "label_removed": False, "closed": False, "warned": False,
+     "failure": "PR_INTAKE_API_HTTP_503"},
 ]
 
 
@@ -133,11 +145,24 @@ class PrIntakeReopenTests(unittest.TestCase):
         for scenario in SCENARIOS:
             with self.subTest(scenario=scenario["name"]):
                 calls = self.results[scenario["name"]]
-                self.assertFalse([call for call in calls if call.startswith("THREW")], calls)
+                thrown = [call for call in calls if call.startswith("THREW")]
+                if "failure" in scenario:
+                    self.assertTrue(any(scenario["failure"] in call for call in thrown), calls)
+                else:
+                    self.assertFalse(thrown, calls)
                 self.assertEqual("removeLabel" in calls, scenario["label_removed"], calls)
                 self.assertEqual("close" in calls, scenario["closed"], calls)
                 self.assertEqual("addLabels" in calls, scenario["closed"], calls)
                 self.assertEqual("warning" in calls, scenario["warned"], calls)
+
+    def test_persistent_api_failure_names_the_status_request_and_reason(self):
+        calls = self.results["persistent API failure reports a machine-readable code"]
+        thrown = [call for call in calls if call.startswith("THREW:")]
+        self.assertEqual(len(thrown), 1, calls)
+        message = thrown[0].removeprefix("THREW:")
+        self.assertIn("PR_INTAKE_API_HTTP_503:", message)
+        self.assertIn("GET https://api.github.com/repos/boykopovar/AnyPS5/pulls/14000", message)
+        self.assertIn("Service Unavailable", message)
 
 
 if __name__ == "__main__":
