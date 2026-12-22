@@ -28,6 +28,17 @@ int main() {
         }
     }
 
+    for (const std::uint32_t value : {0u, 1u, 0x01020304u, 0x12345678u, 0x7f000001u, 0x7fffffffu}) {
+        bytes[0] = static_cast<std::uint8_t>(value >> 24);
+        bytes[1] = static_cast<std::uint8_t>(value >> 16);
+        bytes[2] = static_cast<std::uint8_t>(value >> 8);
+        bytes[3] = static_cast<std::uint8_t>(value);
+        if (png_get_uint_31_nid_postfix(nullptr, bytes) != value) {
+            std::fputs("31-bit PNG integer mismatch\n", stderr);
+            return 1;
+        }
+    }
+
     constexpr std::uint8_t Sentinel = 0xa5;
     alignas(4) std::array<std::uint8_t, 6> output{};
     auto* saved = output.data() + 1;
