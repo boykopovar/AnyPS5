@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #ifndef PNGCBAPI
 #define PNGCBAPI APS5_VABI
 #endif
@@ -524,6 +525,43 @@ void BenignError() {
     Require(writePng == nullptr && GuestPngJumpCount_nid_no_patch() == 0, "benign write destroy releases jump record");
 }
 
+std::tm MakeTm(int year, int month, int day, int hour, int minute, int second) {
+    std::tm time{};
+    time.tm_year = year - 1900;
+    time.tm_mon = month - 1;
+    time.tm_mday = day;
+    time.tm_hour = hour;
+    time.tm_min = minute;
+    time.tm_sec = second;
+    return time;
+}
+
+void ConvertFromStructTm() {
+    struct Case {
+        std::tm input;
+        png_time expected;
+    };
+    const std::array<Case, 4> cases{{
+        {MakeTm(1970, 1, 1, 0, 0, 0), {1970, 1, 1, 0, 0, 0}},
+        {MakeTm(2024, 2, 29, 12, 34, 56), {2024, 2, 29, 12, 34, 56}},
+        {MakeTm(2040, 6, 15, 23, 59, 59), {2040, 6, 15, 23, 59, 59}},
+        {MakeTm(2016, 12, 31, 23, 59, 60), {2016, 12, 31, 23, 59, 60}},
+    }};
+    for (const auto& item : cases) {
+        png_time actual{};
+        png_convert_from_struct_tm_nid_postfix(&actual, &item.input);
+        Require(actual.year == item.expected.year, "convert from struct tm year");
+        Require(actual.month == item.expected.month, "convert from struct tm month");
+        Require(actual.day == item.expected.day, "convert from struct tm day");
+        Require(actual.hour == item.expected.hour, "convert from struct tm hour");
+        Require(actual.minute == item.expected.minute, "convert from struct tm minute");
+        Require(actual.second == item.expected.second, "convert from struct tm second");
+    }
+    png_time sentinel{2000, 7, 4, 5, 6, 7};
+    png_convert_from_struct_tm_nid_postfix(&sentinel, &cases[0].input);
+    Require(sentinel.year == 1970 && sentinel.month == 1 && sentinel.day == 1 && sentinel.hour == 0 && sentinel.minute == 0 && sentinel.second == 0, "convert from struct tm overwrites every field");
+}
+
 }
 
 int main() {
@@ -544,5 +582,6 @@ int main() {
     ChunkWarning();
     ChunkBenignError();
     BenignError();
+    ConvertFromStructTm();
     return 0;
 }
