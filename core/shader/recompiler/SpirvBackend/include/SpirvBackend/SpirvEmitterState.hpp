@@ -213,6 +213,7 @@ struct SpirvEmitterState {
     bool deviceScopeLdsMemoryBarriers = false;
     bool ldsLockFences = false;
     bool deviceAtomicWorkgroupMemoryBarriers = false;
+    bool coherentLoopLoadBarriers = false;
     bool float16WidenNans = false;
     bool float16NarrowNans = false;
     std::unordered_set<const IrValue*> sharedLaneValues;
@@ -389,6 +390,7 @@ struct SpirvEmitterState {
     std::uint32_t f32NanSourceLabel = 0;
     std::unordered_map<std::uint32_t, F32NanSource> f32NanSources;
     const IrBlock* currentBlock = nullptr;
+    std::unordered_map<const IrBlock*, bool> loopBlocks;
     std::uint32_t pixelValidMaskVariable = 0;
     std::vector<std::uint32_t> mergeValueVariables;
     std::vector<std::uint32_t> mergePendingVariables;

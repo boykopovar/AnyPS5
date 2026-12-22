@@ -26,6 +26,10 @@ inline bool DeviceAtomicWorkgroupMemoryBarriersRequired(VkDriverId driver, std::
     return driver == VK_DRIVER_ID_AMD_PROPRIETARY && driverInfo.find("LLPC") == std::string_view::npos;
 }
 
+inline bool CoherentLoopLoadBarriersRequired(VkDriverId driver) {
+    return driver == VK_DRIVER_ID_AMD_PROPRIETARY;
+}
+
 }
 
 #endif
