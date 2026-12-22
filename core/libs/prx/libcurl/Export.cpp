@@ -481,6 +481,30 @@ long HostLong(int64_t value) {
     return static_cast<long>(value);
 }
 
+long SaturatedLong(int64_t value) {
+    return static_cast<long>(std::clamp<int64_t>(value, LONG_MIN, LONG_MAX));
+}
+
+CURLcode SetEasyLong(CURL* handle, CURLoption option, int64_t value) {
+    if (std::in_range<long>(value)) return ::curl_easy_setopt(handle, option, static_cast<long>(value));
+    const auto large = static_cast<curl_off_t>(value);
+    switch (option) {
+    case CURLOPT_INFILESIZE: return ::curl_easy_setopt(handle, CURLOPT_INFILESIZE_LARGE, large);
+    case CURLOPT_MAXFILESIZE: return ::curl_easy_setopt(handle, CURLOPT_MAXFILESIZE_LARGE, large);
+    case CURLOPT_POSTFIELDSIZE: return ::curl_easy_setopt(handle, CURLOPT_POSTFIELDSIZE_LARGE, large);
+    case CURLOPT_RESUME_FROM: return ::curl_easy_setopt(handle, CURLOPT_RESUME_FROM_LARGE, large);
+    case CURLOPT_TIMEVALUE: return ::curl_easy_setopt(handle, CURLOPT_TIMEVALUE_LARGE, large);
+    case CURLOPT_ADDRESS_SCOPE:
+        if (!std::in_range<std::uint32_t>(value)) return CURLE_BAD_FUNCTION_ARGUMENT;
+        [[fallthrough]];
+    case CURLOPT_HTTPAUTH:
+    case CURLOPT_PROXYAUTH:
+    case CURLOPT_PROTOCOLS:
+    case CURLOPT_REDIR_PROTOCOLS: return ::curl_easy_setopt(handle, option, static_cast<long>(value));
+    default: return ::curl_easy_setopt(handle, option, SaturatedLong(value));
+    }
+}
+
 struct HostForm {
     std::deque<curl_httppost> nodes;
     std::unordered_set<const guest_curl_httppost*> visited;
@@ -1787,7 +1811,7 @@ std::int32_t APS5_VABI curl_easy_setopt_nid_postfix(CURL* handle, std::int32_t g
     case 0: {
         auto value = CURL_ARG(int64_t);
         CURL_ARGS_END();
-        return ::curl_easy_setopt(handle, option, HostLong(value));
+        return SetEasyLong(handle, option, value);
     }
     case 3: result = ::curl_easy_setopt(handle, option, CURL_ARG(curl_off_t)); break;
     case 1:
@@ -2091,7 +2115,7 @@ std::int32_t APS5_VABI curl_multi_setopt_nid_postfix(CURLM* multi_handle, std::i
     } else if (static_cast<int>(option) / 10000 == 0) {
         auto value = CURL_ARG(int64_t);
         CURL_ARGS_END();
-        return ::curl_multi_setopt(multi_handle, option, HostLong(value));
+        return ::curl_multi_setopt(multi_handle, option, SaturatedLong(value));
     } else if (static_cast<int>(option) / 10000 == 3) {
         result = ::curl_multi_setopt(multi_handle, option, CURL_ARG(curl_off_t));
     } else if (static_cast<int>(option) / 10000 == 1) {

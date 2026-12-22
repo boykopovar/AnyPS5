@@ -342,6 +342,52 @@ static std::string ReadGuestFile(const std::string& path) {
     return text;
 }
 
+static void TestLongOptionsPastInt32(const std::string& url, const std::string& content) {
+    constexpr std::int64_t allBits = 0xffffffff;
+    constexpr std::int64_t past32Bits = std::int64_t{1} << 32;
+    std::string body;
+    auto* easy = curl_easy_init_nid_postfix();
+    Require(easy != nullptr);
+    Require(curl_easy_setopt_nid_postfix(easy, CURLOPT_URL, url.c_str()) == CURLE_OK);
+    Require(curl_easy_setopt_nid_postfix(easy, CURLOPT_WRITEFUNCTION, Write) == CURLE_OK);
+    Require(curl_easy_setopt_nid_postfix(easy, CURLOPT_WRITEDATA, &body) == CURLE_OK);
+
+    Require(curl_easy_setopt_nid_postfix(easy, CURLOPT_PROTOCOLS, allBits & ~std::int64_t{CURLPROTO_FILE}) == CURLE_OK);
+    Require(curl_easy_perform_nid_postfix(easy) == CURLE_UNSUPPORTED_PROTOCOL);
+    for (const auto option : {CURLOPT_PROTOCOLS, CURLOPT_REDIR_PROTOCOLS, CURLOPT_MAXREDIRS, CURLOPT_DNS_CACHE_TIMEOUT,
+                              CURLOPT_MAXCONNECTS, CURLOPT_LOW_SPEED_TIME, CURLOPT_ADDRESS_SCOPE}) {
+        Require(curl_easy_setopt_nid_postfix(easy, option, allBits) == CURLE_OK);
+    }
+    Require(curl_easy_perform_nid_postfix(easy) == CURLE_OK && body == content);
+
+    for (const auto option : {CURLOPT_HTTPAUTH, CURLOPT_PROXYAUTH}) {
+        Require(curl_easy_setopt_nid_postfix(easy, option, std::int64_t{CURLAUTH_ONLY | CURLAUTH_BASIC}) == CURLE_OK);
+        Require(curl_easy_setopt_nid_postfix(easy, option, std::int64_t{CURLAUTH_ONLY}) == CURLE_NOT_BUILT_IN);
+    }
+    for (const auto option : {CURLOPT_ADDRESS_SCOPE, CURLOPT_TIMEOUT, CURLOPT_PORT}) {
+        Require(curl_easy_setopt_nid_postfix(easy, option, past32Bits) == CURLE_BAD_FUNCTION_ARGUMENT);
+    }
+
+    body.clear();
+    Require(curl_easy_setopt_nid_postfix(easy, CURLOPT_TIMECONDITION, std::int64_t{CURL_TIMECOND_IFMODSINCE}) == CURLE_OK);
+    Require(curl_easy_setopt_nid_postfix(easy, CURLOPT_TIMEVALUE, past32Bits) == CURLE_OK);
+    Require(curl_easy_perform_nid_postfix(easy) == CURLE_OK && body.empty());
+
+    for (const auto option : {CURLOPT_INFILESIZE, CURLOPT_MAXFILESIZE, CURLOPT_POSTFIELDSIZE, CURLOPT_RESUME_FROM, CURLOPT_MAXREDIRS}) {
+        Require(curl_easy_setopt_nid_postfix(easy, option, -past32Bits) == CURLE_BAD_FUNCTION_ARGUMENT);
+        Require(curl_easy_setopt_nid_postfix(easy, option, past32Bits) == CURLE_OK);
+    }
+    Require(curl_easy_perform_nid_postfix(easy) == CURLE_BAD_DOWNLOAD_RESUME && body.empty());
+    curl_easy_cleanup_nid_postfix(easy);
+
+    auto* multi = curl_multi_init_nid_postfix();
+    Require(multi != nullptr);
+    for (const auto option : {CURLMOPT_MAXCONNECTS, CURLMOPT_MAX_TOTAL_CONNECTIONS, CURLMOPT_MAX_CONCURRENT_STREAMS, CURLMOPT_PIPELINING}) {
+        Require(curl_multi_setopt_nid_postfix(multi, option, allBits) == CURLM_OK);
+    }
+    Require(curl_multi_cleanup_nid_postfix(multi) == CURLM_OK);
+}
+
 static CURLcode PerformTlsWithCaFile(const std::string& caFile) {
     auto* easy = curl_easy_init_nid_postfix();
     Require(easy != nullptr);
@@ -762,6 +808,7 @@ int main() {
     }
     auto url = FileUrl(path);
     TestHstsThroughDuplicates(url);
+    TestLongOptionsPastInt32(url, bytes);
     TestGuestFileOptions();
 #ifndef _WIN32
     TestInternalLookupsReadGuestEnvironment();
