@@ -554,6 +554,7 @@ public:
     // build's own lease, or by the cached address space it holds.
     bool HoldsLease() const { return !lease.empty() || space != nullptr; }
     bool SpaceOnly() const;
+    void SetShadowReadsInPlace(bool readOnly) { shadowReadsInPlace = readOnly; }
     std::shared_ptr<const void> ReleaseSpace();
     bool RetakeSpace();
     bool RebaseSpace();
@@ -779,6 +780,8 @@ private:
     bool regionsOverlap = false;
     bool offLockSpace = false;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> writes;
+    bool shadowReadsInPlace = false;
+    bool redirectShadowReads(std::uint64_t begin, std::uint64_t end, Recorder& recorder);
     std::vector<std::pair<std::uint64_t, std::uint64_t>> reads;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> readsOverBase;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> servedInsideBase;
