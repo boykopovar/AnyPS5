@@ -271,12 +271,16 @@ helper.ctest_tests = lambda *args: [
     for i in range(1, 6)
 ]
 helper.registered_test_commands = lambda *args: {}
-helper.run(Path("build"), ["fixture"], {"fixture": "fixture", "extra": "extra"})
+if sys.argv[3] == "second":
+    helper.build_targets(Path("build"), [["a", "b"], ["second"]], "selected test targets")
+else:
+    helper.run(Path("build"), ["fixture"], {"fixture": "fixture", "extra": "extra"})
 """
         tools = Path(build_changed_guest_tests.__file__).parent
         phases = (
             ("libs", "build libs (requested_targets=1)"),
             ("fixture", "build selected test targets (requested_targets=1, batches=1)"),
+            ("second", "selected test targets batch 2/2 (requested_targets=1)"),
             ("extra", "build additional test owners (requested_targets=1, batches=1)"),
             ("ctest", "ctest (scheduled_tests=5, selected_indices=3)"),
         )
@@ -296,6 +300,9 @@ helper.run(Path("build"), ["fixture"], {"fixture": "fixture", "extra": "extra"})
                         stdout, stderr = child.communicate(timeout=10)
                     self.assertTrue(ready.exists(), stderr)
                 self.assertEqual(stdout.splitlines()[-1:], [f"[ci-timing] starting {expected}"])
+                if target == "second":
+                    self.assertRegex(stdout.splitlines()[-2],
+                                     r"^\[ci-timing\] selected test targets batch 1/2: \d+\.\d s \(requested_targets=2\)$")
 
 
 class CompilerCacheReport(unittest.TestCase):
