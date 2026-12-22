@@ -56,7 +56,7 @@ struct WaiterNode {
     uint32_t waitMode = 0;
     uint64_t resultPattern = 0;
     Outcome outcome = Outcome::Pending;
-    TimedWait::Condition wake;
+    TimedWait::SingleWaiterCondition wake;
     WaiterNode* prev = nullptr;
     WaiterNode* next = nullptr;
 };
@@ -204,6 +204,22 @@ static bool Consume(KernelEventFlagPrivate* flag, uint64_t bitPattern, uint32_t 
     return true;
 }
 
+void WakeSatisfiedWaiters(KernelEventFlagPrivate* flag) {
+    for (auto* waiter = flag->_waiterHead; waiter != nullptr;) {
+        auto* const next = waiter->next;
+        if (IsSatisfied(flag->_pattern, waiter->bitPattern, waiter->waitMode)) {
+            waiter->resultPattern = flag->_pattern;
+            if (waiter->waitMode & EVF_WAITMODE_CLEAR_ALL) {
+                flag->_pattern = 0;
+            } else if (waiter->waitMode & EVF_WAITMODE_CLEAR_PAT) {
+                flag->_pattern &= ~waiter->bitPattern;
+            }
+            flag->releaseWaiter(waiter, WaiterNode::Outcome::Satisfied);
+        }
+        waiter = next;
+    }
+}
+
 struct EventFlagWaiterExit {
     KernelEventFlagPrivate* flag;
     WaiterNode* node;
@@ -211,10 +227,22 @@ struct EventFlagWaiterExit {
 
 void ReleaseEventFlagWaiterOnThreadExit(void* raw) {
     auto* context = static_cast<EventFlagWaiterExit*>(raw);
-    std::lock_guard lock(context->flag->_mutex);
-    if (context->node->outcome == WaiterNode::Outcome::Pending) context->flag->removeWaiter(context->node);
-    --context->flag->_waiters;
-    if (context->flag->_deleted) context->flag->_changed.NotifyAll();
+    KernelEventFlagPrivate* flag = context->flag;
+    WaiterNode* node = context->node;
+    std::lock_guard lock(flag->_mutex);
+    --flag->_waiters;
+    if (node->outcome == WaiterNode::Outcome::Pending) {
+        flag->removeWaiter(node);
+    } else if (node->outcome == WaiterNode::Outcome::Satisfied && !flag->_deleted) {
+        uint64_t restored = 0;
+        if (node->waitMode & EVF_WAITMODE_CLEAR_ALL) restored = node->resultPattern;
+        else if (node->waitMode & EVF_WAITMODE_CLEAR_PAT) restored = node->resultPattern & node->bitPattern;
+        if (restored != 0) {
+            flag->_pattern |= restored;
+            WakeSatisfiedWaiters(flag);
+        }
+    }
+    if (flag->_deleted) flag->_changed.NotifyAll();
 }
 
 extern "C" {
@@ -307,19 +335,7 @@ int APS5_VABI sceKernelSetEventFlag(KernelEventFlag ef, uint64_t bit_pattern) {
     if (flag->_deleted) return entry->opened ? SCE_OK : SCE_KERNEL_ERROR_ESRCH;
     flag->_pattern |= bit_pattern;
     if (TraceSync()) std::fprintf(stderr, "[evf] set %p '%s' |=0x%llx -> 0x%llx\n", static_cast<void*>(ef), flag->_name.c_str(), static_cast<unsigned long long>(bit_pattern), static_cast<unsigned long long>(flag->_pattern));
-    for (auto* waiter = flag->_waiterHead; waiter != nullptr;) {
-        auto* const next = waiter->next;
-        if (IsSatisfied(flag->_pattern, waiter->bitPattern, waiter->waitMode)) {
-            waiter->resultPattern = flag->_pattern;
-            if (waiter->waitMode & EVF_WAITMODE_CLEAR_ALL) {
-                flag->_pattern = 0;
-            } else if (waiter->waitMode & EVF_WAITMODE_CLEAR_PAT) {
-                flag->_pattern &= ~waiter->bitPattern;
-            }
-            flag->releaseWaiter(waiter, WaiterNode::Outcome::Satisfied);
-        }
-        waiter = next;
-    }
+    WakeSatisfiedWaiters(flag);
     return SCE_OK;
 }
 
@@ -372,6 +388,12 @@ int APS5_VABI sceKernelWaitEventFlag(KernelEventFlag ef, uint64_t bit_pattern, u
     if (!entry) return SCE_KERNEL_ERROR_ESRCH;
     if (bit_pattern == 0 || !IsValidWaitMode(wait_mode)) return SCE_KERNEL_ERROR_EINVAL;
     KernelEventFlagPrivate* flag = entry->flag.get();
+#ifndef _WIN32
+    struct DeliverAfterUnlock {
+        ~DeliverAfterUnlock() { TimedWait::DeliverDeferred(); }
+    } deliverAfterUnlock;
+    TimedWait::DeliveryDeferral deferral;
+#endif
     std::unique_lock lock(flag->_mutex);
     if (flag->_deleted) {
         if (!entry->opened) return SCE_KERNEL_ERROR_ESRCH;

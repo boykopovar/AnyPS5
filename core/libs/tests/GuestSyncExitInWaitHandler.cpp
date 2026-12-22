@@ -32,6 +32,7 @@ struct Worker {
     WaitKind kind = WaitKind::Sema;
     KernelSema sema = nullptr;
     KernelEventFlag flag = nullptr;
+    std::uint32_t waitMode = 2;
     std::uint32_t* address = nullptr;
     std::atomic<bool> started{false};
     std::atomic<bool> woke{false};
@@ -61,7 +62,7 @@ static void* APS5_VABI Waiter(void* opaque) {
     if (worker.kind == WaitKind::Sema) {
         Check(sceKernelWaitSema(worker.sema, 1, nullptr) == 0, "semaphore wait");
     } else if (worker.kind == WaitKind::EventFlag) {
-        Check(sceKernelWaitEventFlag(worker.flag, 1, 2, nullptr, nullptr) == 0, "event flag wait");
+        Check(sceKernelWaitEventFlag(worker.flag, 1, worker.waitMode, nullptr, nullptr) == 0, "event flag wait");
     } else {
         const int result = sceKernelSyncOnAddressWait(worker.address, 0, nullptr, nullptr);
         Check(result == 0 || result == SCE_KERNEL_ERROR_EAGAIN, "sync-on-address wait");
@@ -147,6 +148,62 @@ static void SyncOnAddressQueued() {
     Join(exiting);
 }
 
+static void SemaSignaled() {
+    KernelSema sem = nullptr;
+    Check(sceKernelCreateSema(&sem, "sema", 0, 0, 1, nullptr) == 0, "create semaphore");
+    Worker exiting, waiting;
+    exiting.kind = waiting.kind = WaitKind::Sema;
+    exiting.sema = waiting.sema = sem;
+    Start(exiting);
+    std::this_thread::sleep_for(Settle);
+    EnterHandler(exiting);
+    Check(sceKernelSignalSema(sem, 1) == 0, "signal semaphore");
+    Start(waiting);
+    std::this_thread::sleep_for(Settle);
+    ExitFromHandler(exiting);
+    Await(waiting.woke, "the signal taken by the exiting waiter was lost");
+    Join(waiting);
+    Join(exiting);
+    Check(sceKernelDeleteSema(sem) == 0, "delete semaphore");
+}
+
+static void EventFlagSignaled() {
+    KernelEventFlag flag = nullptr;
+    Check(sceKernelCreateEventFlag(&flag, "flag", 0x20, 0, nullptr) == 0, "create event flag");
+    Worker exiting, waiting;
+    exiting.kind = waiting.kind = WaitKind::EventFlag;
+    exiting.flag = waiting.flag = flag;
+    exiting.waitMode = waiting.waitMode = 0x22;
+    Start(exiting);
+    std::this_thread::sleep_for(Settle);
+    EnterHandler(exiting);
+    Check(sceKernelSetEventFlag(flag, 1) == 0, "set event flag");
+    Start(waiting);
+    std::this_thread::sleep_for(Settle);
+    ExitFromHandler(exiting);
+    Await(waiting.woke, "the event flag bits taken by the exiting waiter were lost");
+    Join(waiting);
+    Join(exiting);
+    Check(sceKernelDeleteEventFlag(flag) == 0, "delete event flag");
+}
+
+static void SyncOnAddressWoken() {
+    syncWord = 0;
+    Worker exiting, waiting;
+    exiting.kind = waiting.kind = WaitKind::SyncOnAddress;
+    exiting.address = waiting.address = &syncWord;
+    Start(exiting);
+    std::this_thread::sleep_for(Settle);
+    EnterHandler(exiting);
+    Start(waiting);
+    std::this_thread::sleep_for(Settle);
+    Check(sceKernelSyncOnAddressWake(&syncWord, 1) == 1, "wake sync-on-address");
+    ExitFromHandler(exiting);
+    Await(waiting.woke, "the wake taken by the exiting waiter was lost");
+    Join(waiting);
+    Join(exiting);
+}
+
 int main(int argc, char** argv) {
     Check(argc == 2, "one case name");
     Check(sceKernelInstallExceptionHandler(SigUsr1, reinterpret_cast<void*>(&ExitingHandler)) == 0, "install the handler");
@@ -154,6 +211,9 @@ int main(int argc, char** argv) {
     if (name == "sema_queued") SemaQueued();
     else if (name == "evf_queued") EventFlagQueued();
     else if (name == "sync_queued") SyncOnAddressQueued();
+    else if (name == "sema_signaled") SemaSignaled();
+    else if (name == "evf_signaled") EventFlagSignaled();
+    else if (name == "sync_woken") SyncOnAddressWoken();
     else Check(false, "a known case name");
     return 0;
 }

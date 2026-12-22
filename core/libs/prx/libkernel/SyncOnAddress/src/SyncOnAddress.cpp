@@ -213,7 +213,20 @@ struct AddressWaiterExit {
 void RemoveAddressWaiterOnThreadExit(void* raw) {
     auto* context = static_cast<AddressWaiterExit*>(raw);
     std::lock_guard<std::mutex> lock(context->bucket->mutex);
-    if (context->waiter->woken) return;
+    if (context->waiter->woken) {
+        const auto entry = context->bucket->waiters.find(context->key);
+        if (entry == context->bucket->waiters.end() || entry->second.empty()) return;
+        auto& queue = entry->second;
+        AddressWaiter* next = queue.front();
+        queue.pop_front();
+        next->woken = true;
+        next->condition.NotifyOne();
+        if (queue.empty()) {
+            context->bucket->waiters.erase(entry);
+            if (context->condition) std::atomic_ref<std::uint32_t>(context->condition->hasWaiters).store(0);
+        }
+        return;
+    }
     context->queue->erase(context->position);
     if (!context->queue->empty()) return;
     context->bucket->waiters.erase(context->key);
