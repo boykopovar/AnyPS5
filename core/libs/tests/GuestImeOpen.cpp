@@ -164,6 +164,21 @@ int32_t APS5_VABI SetInsideFilter(char16_t* outText, uint32_t* outTextLength, co
     return 0;
 }
 
+bool g_setSameInsideFirstCall = true;
+
+int32_t APS5_VABI SetSameTextInsideFilter(char16_t* outText, uint32_t* outTextLength, const char16_t* sourceText,
+                                          uint32_t sourceTextLength) {
+    if (g_setSameInsideFirstCall) {
+        g_setSameInsideFirstCall = false;
+        g_setInsideRc = sceImeSetText(sourceText, sourceTextLength);
+    }
+    for (uint32_t i = 0; i < sourceTextLength; ++i) {
+        outText[i] = sourceText[i];
+    }
+    *outTextLength = sourceTextLength;
+    return 0;
+}
+
 bool g_caretInsideFirstCall = true;
 int g_caretInsideRc = -1;
 
@@ -739,6 +754,7 @@ void CheckTextFilter() {
     param.filter = reinterpret_cast<ImeTextFilter>(&SetInsideFilter);
     Require(sceImeOpen_nid_postfix(&param, nullptr) == 0, "open with a filter that sets the text");
     Drain();
+    g_setSameInsideFirstCall = true;
     g_setInsideRc = -1;
     Publish(ImeHostInputKind::Text, "c");
     Require(Drain().empty(), "an edit whose filter set the text sends no event");
@@ -746,6 +762,27 @@ void CheckTextFilter() {
     Require(std::u16string(buffers.text) == u"zz", "the setText inside the filter wins");
     Require(std::u16string(reinterpret_cast<const char16_t*>(buffers.work)) == u"zz", "the setText inside the filter wins in the work copy");
     Require(sceImeClose_nid_postfix() == 0, "close the set-inside session");
+
+    buffers = Buffers{};
+    param = MakeParam(buffers, 8);
+    std::memcpy(buffers.text, u"ab", sizeof(u"ab"));
+    param.filter = reinterpret_cast<ImeTextFilter>(&SetSameTextInsideFilter);
+    Require(sceImeOpen_nid_postfix(&param, nullptr) == 0, "open with a filter that commits filterText");
+    Drain();
+    g_setSameInsideFirstCall = true;
+    g_setInsideRc = -1;
+    Publish(ImeHostInputKind::Text, "c");
+    Require(Drain().empty(), "an edit whose filter committed filterText sends no update event");
+    Require(g_setInsideRc == 0, "sceImeSetText with filterText inside the filter returns 0");
+    Require(std::u16string(buffers.text) == u"abc", "same-text setText inside the filter stays in input buffer");
+    Require(std::u16string(reinterpret_cast<const char16_t*>(buffers.work)) == u"abc",
+            "same-text setText inside the filter stays in work copy");
+    ImeKeyboardView sameView;
+    Require(ImeReadKeyboardView_nid_postfix(sameView) && sameView.text == u"abc" && sameView.caret == 3,
+            "same-text setText inside the filter keeps session text");
+    Publish(ImeHostInputKind::Text, "d");
+    RequireText(Drain().at(0), EventUpdateText, u"abcd", 4, 3, 1);
+    Require(sceImeClose_nid_postfix() == 0, "close the same-text set-inside session");
 
     buffers = Buffers{};
     param = MakeParam(buffers, 8);
@@ -1152,8 +1189,15 @@ int32_t APS5_VABI ExpandFilter(char16_t* outText, uint32_t* outTextLength, const
 }
 
 GuestPage* g_reprotectPage = nullptr;
+int g_nestedUpdateRc = -1;
 
 int32_t APS5_VABI ReprotectAndRejectFilter(char16_t*, uint32_t*, const char16_t*, uint32_t) {
+    if (g_reprotectPage != nullptr) g_reprotectPage->MakeReadOnly();
+    return 1;
+}
+
+int32_t APS5_VABI NavigateReprotectAndRejectFilter(char16_t*, uint32_t*, const char16_t*, uint32_t) {
+    g_nestedUpdateRc = sceImeUpdate(Record);
     if (g_reprotectPage != nullptr) g_reprotectPage->MakeReadOnly();
     return 1;
 }
@@ -1250,6 +1294,54 @@ void CheckGuardedFilteredEditCaretRollback() {
     Require(ImeReadKeyboardView_nid_postfix(view) && view.text == u"ab" && view.caret == 0,
             "reprotected work restored session text and caret");
     Require(sceImeClose_nid_postfix() == 0, "close after reprotecting filter");
+
+    GuestPage navDeleteWorkPage;
+    char16_t navDeleteText[2049] = {u'a', u'b', u'c', u'd', u'\0'};
+    param = MakeParam(buffers, 8);
+    param.input_text_buffer = navDeleteText;
+    param.work = navDeleteWorkPage.base;
+    param.filter = reinterpret_cast<ImeTextFilter>(&NavigateReprotectAndRejectFilter);
+    Require(sceImeOpen_nid_postfix(&param, nullptr) == 0, "open for navigation during refused filtered delete");
+    Drain();
+    Require(sceImeSetCaret(&caretTwo) == 0, "set caret to two before navigated refused delete");
+    g_reprotectPage = &navDeleteWorkPage;
+    g_nestedUpdateRc = -1;
+    Publish(ImeHostInputKind::Delete);
+    Publish(ImeHostInputKind::Left);
+    g_events.clear();
+    errno = 91;
+    Require(sceImeUpdate(Record) == InvalidAddress, "refused filtered delete after delivered caret move");
+    g_reprotectPage = nullptr;
+    Require(errno == 91 && g_nestedUpdateRc == 0, "preserve errno on refused delete with nested navigation");
+    RequireCaretSteps(g_events, 1, 1);
+    Require(std::u16string(navDeleteText) == u"abcd", "refused delete with nested navigation kept input buffer");
+    Require(ImeReadKeyboardView_nid_postfix(view) && view.text == u"abcd" && view.caret == 1,
+            "refused delete preserved caret move already delivered during filter");
+    Require(sceImeClose_nid_postfix() == 0, "close after refused delete with nested navigation");
+
+    GuestPage navInsertWorkPage;
+    char16_t navInsertText[2049] = {u'a', u'b', u'c', u'd', u'\0'};
+    param = MakeParam(buffers, 8);
+    param.input_text_buffer = navInsertText;
+    param.work = navInsertWorkPage.base;
+    param.filter = reinterpret_cast<ImeTextFilter>(&NavigateReprotectAndRejectFilter);
+    Require(sceImeOpen_nid_postfix(&param, nullptr) == 0, "open for navigation during refused filtered insert");
+    Drain();
+    Require(sceImeSetCaret(&caretTwo) == 0, "set caret to two before navigated refused insert");
+    g_reprotectPage = &navInsertWorkPage;
+    g_nestedUpdateRc = -1;
+    Publish(ImeHostInputKind::Text, "xy");
+    Publish(ImeHostInputKind::Left);
+    g_events.clear();
+    errno = 97;
+    Require(sceImeUpdate(Record) == InvalidAddress, "refused filtered insert after delivered caret move");
+    g_reprotectPage = nullptr;
+    Require(errno == 97 && g_nestedUpdateRc == 0, "preserve errno on refused insert with nested navigation");
+    RequireCaretSteps(g_events, 1, 1);
+    Require(std::u16string(navInsertText) == u"abcd", "refused insert with nested navigation kept input buffer");
+    Require(ImeReadKeyboardView_nid_postfix(view) && view.text == u"abcd" && view.caret == 1,
+            "refused insert preserved relative caret move already delivered during filter");
+    Require(sceImeClose_nid_postfix() == 0, "close after refused insert with nested navigation");
     g_events.clear();
 }
 

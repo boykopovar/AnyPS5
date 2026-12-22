@@ -123,6 +123,7 @@ struct Session {
     std::uint64_t keyboardCaseEpoch = 0;
     std::uint64_t id = 0;
     std::uint64_t revision = 0;
+    std::uint64_t committedRevision = 0;
 };
 
 struct DeferredFilter {
@@ -254,6 +255,7 @@ bool SyncBuffers(Session& session, const std::u16string& text) {
     }
     session.committedText = text;
     session.hasCommittedText = true;
+    ++session.committedRevision;
     errno = savedErrno;
     return true;
 }
@@ -323,13 +325,23 @@ bool RunTextFilter(ImeTextFilter filter, const std::u16string& text, std::uint32
     return true;
 }
 
+void RestoreRefusedFilteredEdit(Session& session, const std::u16string& oldText, std::uint32_t oldCaret,
+                                std::uint32_t tentativeCaret, std::uint32_t currentCaret) {
+    const std::int64_t navigated =
+        static_cast<std::int64_t>(currentCaret) - static_cast<std::int64_t>(tentativeCaret);
+    const std::int64_t restored = std::clamp<std::int64_t>(
+        static_cast<std::int64_t>(oldCaret) + navigated, 0, static_cast<std::int64_t>(oldText.size()));
+    session.text = oldText;
+    session.caret = static_cast<std::uint32_t>(restored);
+    NormalizeCaret(session);
+}
+
 bool CommitFilteredEdit(Session& session, const std::u16string* filtered, const std::u16string& oldText,
-                        std::uint32_t oldCaret) {
+                        std::uint32_t oldCaret, std::uint32_t tentativeCaret) {
+    const std::uint32_t currentCaret = session.caret;
     if (filtered) {
         if (!TextDestinationsWritable(session, filtered->size() + 1)) {
-            session.text = oldText;
-            session.caret = oldCaret;
-            NormalizeCaret(session);
+            RestoreRefusedFilteredEdit(session, oldText, oldCaret, tentativeCaret, currentCaret);
             return false;
         }
         session.text = *filtered;
@@ -337,9 +349,7 @@ bool CommitFilteredEdit(Session& session, const std::u16string* filtered, const 
     }
     if (session.text == oldText) return true;
     if (!SyncBuffers(session)) {
-        session.text = oldText;
-        session.caret = oldCaret;
-        NormalizeCaret(session);
+        RestoreRefusedFilteredEdit(session, oldText, oldCaret, tentativeCaret, currentCaret);
         return false;
     }
     const EditDelta edit = ComputeEditDelta(oldText, session.text);
@@ -1182,10 +1192,12 @@ int APS5_VABI sceImeUpdate(EventHandler handler) {
         std::u16string filterText;
         std::u16string filterOldText;
         std::uint32_t filterOldCaret = 0;
+        std::uint32_t filterTentativeCaret = 0;
         std::uint32_t filterMaxLength = 0;
         bool filterMultiline = false;
         std::uint64_t sessionId = 0;
         std::uint64_t sessionRevision = 0;
+        std::uint64_t sessionCommittedRevision = 0;
         PendingOneShotShift filterOneShotShift = PendingOneShotShift::None;
         std::uint64_t filterShiftEpoch = 0;
         {
@@ -1210,10 +1222,12 @@ int APS5_VABI sceImeUpdate(EventHandler handler) {
                     filterText = g_session->text;
                     filterOldText = outcome.deferred->oldText;
                     filterOldCaret = outcome.deferred->oldCaret;
+                    filterTentativeCaret = g_session->caret;
                     filterMaxLength = g_session->param.max_text_length;
                     filterMultiline = (g_session->param.option & OptionMultiline) != 0;
                     sessionId = g_session->id;
                     sessionRevision = g_session->revision;
+                    sessionCommittedRevision = g_session->committedRevision;
                     filterOneShotShift = pending.oneShotShift;
                     filterShiftEpoch = pending.shiftEpoch;
                 } else {
@@ -1229,14 +1243,15 @@ int APS5_VABI sceImeUpdate(EventHandler handler) {
             std::lock_guard lock(g_imeMutex);
             if (g_session && g_session->id == sessionId) {
                 if (g_session->revision == sessionRevision) {
-                    if (!CommitFilteredEdit(*g_session, accepted ? &filtered : nullptr, filterOldText, filterOldCaret)) {
+                    if (!CommitFilteredEdit(*g_session, accepted ? &filtered : nullptr, filterOldText, filterOldCaret,
+                                            filterTentativeCaret)) {
                         ReconcileOneShotShift(*g_session, filterOneShotShift, filterShiftEpoch, false);
                         RefreshProjectedAfterMutation(*g_session);
                         return ErrorInvalidAddress;
                     }
                     ReconcileOneShotShift(*g_session, filterOneShotShift, filterShiftEpoch, g_session->text != filterOldText);
                 } else {
-                    if (g_session->text == filterText) {
+                    if (g_session->committedRevision == sessionCommittedRevision && g_session->text == filterText) {
                         g_session->text = filterOldText;
                         NormalizeCaret(*g_session);
                     }
