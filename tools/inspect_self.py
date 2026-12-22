@@ -29,7 +29,7 @@ def main(argv=None):
                 inner, _, headers = parse_elf(data)
                 size = len(data)
     except (OSError, ValueError, Refused, struct.error) as error:
-        parser.error(str(error))
+        parser.error(f"{error} (input: {args.input})")
     fields = ("index", "type", "flags", "offset", "vaddr", "size", "memory", "align")
     output = json.dumps({"size": size, "magic": magic, "inner_elf": inner,
                          "records": [{"flags": flags, "offset": offset, "size": size} for flags, offset, size in records],

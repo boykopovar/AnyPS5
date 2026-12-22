@@ -368,7 +368,7 @@ RuntimeAddress address(SpirvValueEmitContext& context, const IrValue& instructio
     const auto bytesAddress = byteAddress(context, instruction, resource, offset, ConstantU32(state, bytes));
     if (!context.Memory(instruction).gpuDescriptor) return bytesAddress;
     const auto base = AlignsRawDwordAddress(context, instruction) ? Binary(state, spv::OpBitwiseAnd, TypeScalarU64(state), resource.base, BdaConstant(state, ~3ull)) : resource.base;
-    return {AddBdaAddress(context, instruction, base, Unary(state, spv::OpUConvert, TypeScalarU64(state), bytesAddress.guest), false), bytesAddress.inBounds};
+    return {Binary(state, spv::OpIAdd, TypeScalarU64(state), base, Unary(state, spv::OpUConvert, TypeScalarU64(state), bytesAddress.guest)), bytesAddress.inBounds};
 }
 
 MemoryResourceAccess directAccess(SpirvValueEmitContext& context, const IrValue& instruction, bool wide = false, bool plainLoad = false) {
@@ -518,7 +518,7 @@ std::uint32_t byteBuffers(SpirvEmitterState& state) {
     return variable;
 }
 
-void writeBuffer(SpirvValueEmitContext& context, const IrValue& instruction, std::uint32_t address, std::uint32_t value, std::uint32_t bits = 32u) {
+void writeBuffer(SpirvValueEmitContext& context, const IrValue& instruction, std::uint32_t address, std::uint32_t value, std::uint32_t bits = 32u, std::uint32_t enable = 0u) {
     if (context.Memory(instruction).gpuDescriptor) {
         EmitBdaWrite(context, instruction, address, value, bits);
         return;
@@ -582,15 +582,24 @@ void writeBuffer(SpirvValueEmitContext& context, const IrValue& instruction, std
         });
         return;
     }
-    EmitIfCondition(state, EmitMemoryElementInBounds(state, access, last), [&] {
+    const auto store = [&](std::uint32_t word) {
+        const auto pointer = EmitMemoryElementPointer(state, access, word);
+        if (access.memoryAccess != 0u) state.module.AddFunction(spv::OpStore, pointer, value, access.memoryAccess);
+        else state.module.AddFunction(spv::OpStore, pointer, value);
+    };
+    const auto unalignedStore = [&] { split(index, next, Binary(state, spv::OpShiftLeftLogical, u32, misalignment, ConstantU32(state, 3u)), ConstantU32(state, 0xffffffffu), value); };
+    if (enable != 0u) {
+        const auto inBounds = both(state, enable, EmitMemoryElementInBounds(state, access, last));
         EmitIfCondition(state, Unary(state, spv::OpLogicalNot, TypeBool(state), unaligned), [&] {
-            const auto pointer = EmitMemoryElementPointer(state, access, index);
-            if (access.memoryAccess != 0u) state.module.AddFunction(spv::OpStore, pointer, value, access.memoryAccess);
-            else state.module.AddFunction(spv::OpStore, pointer, value);
+            if (LoadsSelectable(state, access)) store(GuardedElementIndex(state, access, inBounds, index));
+            else EmitIfCondition(state, inBounds, [&] { store(index); });
         });
-        EmitIfCondition(state, unaligned, [&] {
-            split(index, next, Binary(state, spv::OpShiftLeftLogical, u32, misalignment, ConstantU32(state, 3u)), ConstantU32(state, 0xffffffffu), value);
-        });
+        EmitIfCondition(state, unaligned, [&] { EmitIfCondition(state, inBounds, unalignedStore); });
+        return;
+    }
+    EmitIfCondition(state, EmitMemoryElementInBounds(state, access, last), [&] {
+        EmitIfCondition(state, Unary(state, spv::OpLogicalNot, TypeBool(state), unaligned), [&] { store(index); });
+        EmitIfCondition(state, unaligned, unalignedStore);
     });
 }
 
@@ -773,7 +782,7 @@ std::uint32_t genericFormattedStore(SpirvValueEmitContext& context, const IrValu
         addresses[component] = byteAddress(context, instruction, resource, offset, bytes);
         const auto relative = addresses[component].guest;
         addresses[component].guest = EmitValueIfElse(state, active, u64, [&] {
-            return AddBdaAddress(context, instruction, resource.base, Unary(state, spv::OpUConvert, u64, relative), false);
+            return Binary(state, spv::OpIAdd, u64, resource.base, Unary(state, spv::OpUConvert, u64, relative));
         }, [&] { return BdaConstant(state, 0u); });
         inBounds = Select(state, boolean, active, both(state, inBounds, addresses[component].inBounds), inBounds);
     }
@@ -884,11 +893,7 @@ std::uint32_t genericFormattedLoad(SpirvValueEmitContext& context, const IrValue
         addresses[component] = byteAddress(context, instruction, resource, offset, bytes);
         if (memory.gpuDescriptor) {
             const auto u64 = TypeScalarU64(state);
-            const auto guest = Binary(state, spv::OpIAdd, u64, resource.base, Unary(state, spv::OpUConvert, u64, addresses[component].guest));
-            const auto overflow = Select(state, boolean, active[component], Binary(state, spv::OpULessThan, boolean, guest, resource.base), ConstantBool(state, false));
-            EmitIfCondition(state, overflow, [&] { RecordBdaFault(state, resource.base, constant(0u), BdaInstructionPc(state, instruction), BdaAbi::FaultReason::Overflow); });
-            StopBdaInvocationIf(state, overflow);
-            addresses[component].guest = guest;
+            addresses[component].guest = Binary(state, spv::OpIAdd, u64, resource.base, Unary(state, spv::OpUConvert, u64, addresses[component].guest));
         }
         inBounds = Select(state, boolean, required[component], both(state, inBounds, addresses[component].inBounds), inBounds);
     }
@@ -1246,6 +1251,7 @@ void PrepareRuntimeBufferFields(SpirvValueEmitContext& context, const IrValue& h
 
 void PlanFaultCheckDominators(SpirvEmitterState& state, const IrProgram& program) {
     state.faultChecks.clear();
+    state.checkedSrtGuards.clear();
     state.faultDominators.clear();
     state.faultCheckDedup = std::getenv("APS5_NO_FAULT_CHECK_DEDUP") == nullptr;
     if (!state.faultCheckDedup) return;
@@ -1345,8 +1351,19 @@ std::uint32_t EmitRuntimeBufferLoad(SpirvValueEmitContext& context, const IrValu
 void EmitRuntimeBufferStore(SpirvValueEmitContext& context, const IrValue& instruction, std::uint32_t components) {
     auto& state = context.state;
     const auto& memory = context.Memory(instruction);
-    EmitIfCondition(state, context.Arg(instruction, instruction.ArgumentCount() - 1u), [&] {
-        const auto resource = descriptor(context, instruction, context.Arg(instruction, instruction.ArgumentCount() - 1u));
+    const auto active = context.Arg(instruction, instruction.ArgumentCount() - 1u);
+    const bool pairable = components == 2u && memory.coherent && state.storageBufferU64Variable != 0u;
+    if (!memory.gpuDescriptor && !memory.formatted && memory.dataBits == 32u && !pairable) {
+        const auto resource = descriptor(context, instruction, active);
+        const auto values = storeValues(state, storeData(context, instruction), components);
+        for (std::uint32_t component = 0; component < components; ++component) {
+            const auto access = address(context, instruction, resource, component * 4u, 4u);
+            writeBuffer(context, instruction, access.guest, values[component], 32u, both(state, active, access.inBounds));
+        }
+        return;
+    }
+    EmitIfCondition(state, active, [&] {
+        const auto resource = descriptor(context, instruction, active);
         if (memory.formatted) {
             EmitIfCondition(state, resource.valid, [&] { static_cast<void>(formattedDispatch(context, instruction, resource, components, true, storeData(context, instruction))); });
             return;
@@ -1405,7 +1422,7 @@ std::uint32_t EmitRuntimeScalarBufferLoad(SpirvValueEmitContext& context, const 
 static std::uint32_t RuntimeBufferAtomic(SpirvValueEmitContext& context, const IrValue& instruction, std::uint32_t bits, bool split, std::uint32_t active, const std::function<std::uint32_t(std::uint32_t, std::uint32_t)>& operation) {
     auto& state = context.state;
     if (bits != 32u && bits != 64u) context.Fail(instruction, "unsupported runtime buffer atomic width");
-    if (context.Memory(instruction).gpuDescriptor && (state.bdaAtomicPointerFunction == 0u || state.bdaNoteWriteFunction == 0u)) context.Fail(instruction, "BDA atomic functions are missing");
+    if (context.Memory(instruction).gpuDescriptor && (state.bdaAtomicPointerFunction == 0u)) context.Fail(instruction, "BDA atomic functions are missing");
     if (!context.Memory(instruction).gpuDescriptor) {
         if (state.program.Resources().stage == IrShaderStage::TessellationControl) context.Fail(instruction, "BDA fault termination requires a barrier-safe tessellation-control execution protocol");
         if (std::ranges::find(state.supportedCapabilities, spv::CapabilityInt64) == state.supportedCapabilities.end()) context.Fail(instruction, "buffer atomic fault addresses require shaderInt64");
@@ -1415,6 +1432,24 @@ static std::uint32_t RuntimeBufferAtomic(SpirvValueEmitContext& context, const I
     const auto type = wide ? TypeU64(state) : TypeU32(state);
     const auto scalar = wide ? TypeScalarU64(state) : TypeU32(state);
     const auto zero = wide ? ConstantU64(state, 0u) : ConstantU32(state, 0u);
+    if (!context.Memory(instruction).gpuDescriptor && bits == 32u) {
+        const auto resource = descriptor(context, instruction, active);
+        const auto access = address(context, instruction, resource, 0u, 4u);
+        const auto storage = directAccess(context, instruction);
+        const auto index = Binary(state, spv::OpShiftRightLogical, TypeU32(state), EmitAddU32(state, access.guest, storage.byteOffset), ConstantU32(state, 2u));
+        const auto guard = both(state, active, both(state, access.inBounds, EmitMemoryElementInBounds(state, storage, index)));
+        const auto apply = [&] {
+            const auto pointer = EmitStorageBufferElementPointer(state, storage, index, TypeStorageBufferElementPointer(state));
+            if (state.requirements.bufferAtomicLocks) {
+                const auto guest = Binary(state, spv::OpIAdd, TypeScalarU64(state), resource.base, Unary(state, spv::OpUConvert, TypeScalarU64(state), access.guest));
+                return lockedAtQword(state, guest, type, zero, [&] { return operation(pointer, 0u); });
+            }
+            return operation(pointer, 0u);
+        };
+        if (instruction.HasUses()) return EmitValueOrDefaultIfCondition(state, guard, type, zero, apply);
+        EmitIfCondition(state, guard, [&] { static_cast<void>(apply()); });
+        return zero;
+    }
     return EmitValueOrDefaultIfCondition(state, active, type, zero, [&] {
         const auto resource = descriptor(context, instruction, active);
         const auto access = address(context, instruction, resource, 0u, bits / 8u);
@@ -1461,7 +1496,6 @@ static std::uint32_t RuntimeBufferAtomic(SpirvValueEmitContext& context, const I
                         state.module.AddFunction(spv::OpConvertUToPtr, TypePointer(state, spv::StorageClassPhysicalStorageBuffer, scalar), highPointer, high);
                         result = operation(highPointer, 1u);
                     }
-                    state.module.AddFunction(spv::OpFunctionCall, state.module.Type(spv::OpTypeVoid), state.module.AllocateId(), state.bdaNoteWriteFunction, guest);
                     return result;
                 });
             };
@@ -1486,7 +1520,7 @@ void EmitRuntimeBufferAtomicHalves(SpirvValueEmitContext& context, const IrValue
 
 std::uint32_t EmitRuntimeBufferAtomicPair(SpirvValueEmitContext& context, const IrValue& instruction, std::uint32_t active, const std::function<std::uint32_t(std::uint32_t, std::uint32_t)>& operation) {
     auto& state = context.state;
-    if (context.Memory(instruction).gpuDescriptor && (state.bdaAtomicPointerFunction == 0u || state.bdaNoteWriteFunction == 0u)) context.Fail(instruction, "BDA atomic functions are missing");
+    if (context.Memory(instruction).gpuDescriptor && (state.bdaAtomicPointerFunction == 0u)) context.Fail(instruction, "BDA atomic functions are missing");
     if (!context.Memory(instruction).gpuDescriptor && state.program.Resources().stage == IrShaderStage::TessellationControl) context.Fail(instruction, "BDA fault termination requires a barrier-safe tessellation-control execution protocol");
     const auto type = TypeU64(state);
     const auto zero = ConstantU64(state, 0u);
@@ -1526,7 +1560,6 @@ std::uint32_t EmitRuntimeBufferAtomicPair(SpirvValueEmitContext& context, const 
                     const auto highPointer = state.module.AllocateId();
                     state.module.AddFunction(spv::OpConvertUToPtr, TypePhysicalU32Pointer(state), highPointer, Binary(state, spv::OpIAdd, u64, physical, BdaConstant(state, 4u)));
                     const auto result = lockedAtQword(state, access.guest, type, zero, [&] { return operation(lowPointer, highPointer); });
-                    state.module.AddFunction(spv::OpFunctionCall, state.module.Type(spv::OpTypeVoid), state.module.AllocateId(), state.bdaNoteWriteFunction, access.guest);
                     return result;
                 });
             });

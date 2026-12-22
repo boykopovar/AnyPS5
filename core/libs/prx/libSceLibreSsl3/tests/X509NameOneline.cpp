@@ -211,6 +211,55 @@ void CheckGuestPointers() {
     Require(Allocated(nullptr) == "NO X509_NAME", "a null name");
 }
 
+void CheckModuleDynamicObjects() {
+    OBJ_cleanup_nid_disambig1_nid_postfix();
+    const int created = OBJ_create_nid_disambig1_nid_postfix("1.3.6.1.4.1.99999.31", "aps5-oneline-sn", "AnyPS5 Oneline Long");
+    Require(created >= 1056, "module OBJ_create assigns dynamic NID");
+    const int longOnly = OBJ_create_nid_disambig1_nid_postfix("1.3.6.1.4.1.99999.32", nullptr, "AnyPS5 Oneline Long Only");
+    Require(longOnly == created + 1, "long-only OBJ_create assigns next dynamic NID");
+    const int nameless = OBJ_create_nid_disambig1_nid_postfix("1.3.6.1.4.1.99999.33", nullptr, nullptr);
+    Require(nameless == longOnly + 1, "nameless OBJ_create assigns next dynamic NID");
+
+    const unsigned char oidDynamicBoth[] = {0x2b, 0x06, 0x01, 0x04, 0x01, 0x86, 0x8d, 0x1f, 0x1f};
+    const unsigned char oidDynamicLongOnly[] = {0x2b, 0x06, 0x01, 0x04, 0x01, 0x86, 0x8d, 0x1f, 0x20};
+    const unsigned char oidDynamicNameless[] = {0x2b, 0x06, 0x01, 0x04, 0x01, 0x86, 0x8d, 0x1f, 0x21};
+    const LibreSslAsn1Object dynamicBoth = Decoded(oidDynamicBoth);
+    const LibreSslAsn1Object dynamicLongOnly = Decoded(oidDynamicLongOnly);
+    const LibreSslAsn1Object dynamicNameless = Decoded(oidDynamicNameless);
+
+    Builder subject;
+    subject.Add(&dynamicBoth, "a").Add(&dynamicLongOnly, "b").Add(&dynamicNameless, "c");
+    Require(Allocated(subject.Build()) == "/aps5-oneline-sn=a/AnyPS5 Oneline Long Only=b/1.3.6.1.4.1.99999.33=c",
+        "X509_NAME_oneline formats uncached dynamic OIDs using short name first, then formatter fallback");
+
+    const LibreSslAsn1Object cachedBoth {nullptr, nullptr, created, sizeof(oidDynamicBoth), oidDynamicBoth, 0};
+    Builder cachedSubject;
+    cachedSubject.Add(&cachedBoth, "d");
+    Require(Allocated(cachedSubject.Build()) == "/aps5-oneline-sn=d",
+        "a cached dynamic NID matching its OID bytes uses its short name");
+
+    const LibreSslAsn1Object mismatchedCached {nullptr, nullptr, created, sizeof(oidDynamicNameless), oidDynamicNameless, 0};
+    Builder mismatchedSubject;
+    mismatchedSubject.Add(&mismatchedCached, "e");
+    Require(Allocated(mismatchedSubject.Build()) == "/1.3.6.1.4.1.99999.33=e",
+        "a cached dynamic NID does not match a different OID encoding");
+
+    Require(OBJ_create_nid_disambig1_nid_postfix("1.3.6.1.4.1.99999.34", "", "With empty short name") > nameless,
+        "an empty short name can be registered");
+    const unsigned char oidEmptyShortName[] = {0x2b, 0x06, 0x01, 0x04, 0x01, 0x86, 0x8d, 0x1f, 0x22};
+    const LibreSslAsn1Object emptyShortName = Decoded(oidEmptyShortName);
+    Builder emptySubject;
+    emptySubject.Add(&emptyShortName, "z");
+    Require(Allocated(emptySubject.Build()) == "/=z", "the supplied empty short name takes precedence");
+
+    OBJ_cleanup_nid_disambig1_nid_postfix();
+    Require(Allocated(subject.Build()) == "/1.3.6.1.4.1.99999.31=a/1.3.6.1.4.1.99999.32=b/1.3.6.1.4.1.99999.33=c",
+        "uncached dynamic OIDs fall back to dotted form after module OBJ_cleanup");
+    Require(Allocated(cachedSubject.Build()) == "/1.3.6.1.4.1.99999.31=d",
+        "cached dynamic OIDs fall back to dotted form after module OBJ_cleanup");
+
+}
+
 } // namespace
 
 int main() {
@@ -222,6 +271,7 @@ int main() {
     CheckDottedFallback();
     CheckAddedObjectsLongOid();
     CheckGuestPointers();
+    CheckModuleDynamicObjects();
     Require(liveBlocks == 0, "every guest allocation is released");
     std::printf("X509_NAME_oneline checks passed\n");
     return 0;
