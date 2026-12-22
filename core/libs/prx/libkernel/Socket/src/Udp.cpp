@@ -40,6 +40,7 @@
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/PreciseWait.hpp"
+#include "prx/libc/include/Shutdown.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libc/include/HostThreadLocal.hpp"
 #include "prx/libkernel/Socket/include/SocketError.hpp"
@@ -148,7 +149,7 @@ struct Passage {
     std::uint64_t at = 0;
     PassedGroups groups;
 };
-constexpr int StreamEndArrivalMilliseconds = 1000;
+constexpr int DrainIdleMilliseconds = 1000;
 #endif
 struct Socket : KernelSocketPoll::NativeOwner {
     NativeSocket value;
@@ -195,19 +196,25 @@ struct Socket : KernelSocketPoll::NativeOwner {
 #ifdef _WIN32
     void DiscardUnread() {
         const auto sender = peer.lock();
-        if (!sender) return;
+        if (!sender || LibcExitStarted_nid_no_patch()) return;
         std::array<char, 4096> discarded;
         WSAPOLLFD unread{};
         unread.fd = value;
         unread.events = POLLRDNORM;
         sender->peerClosing = true;
         std::unique_lock order(sender->sendOrder, std::try_to_lock);
+        auto lastReceived = std::chrono::steady_clock::now();
         while (!order) {
-            if (WSAPoll(&unread, 1, 1) > 0 && ::recv(value, discarded.data(), static_cast<int>(discarded.size()), 0) <= 0) return;
+            if (WSAPoll(&unread, 1, 1) > 0) {
+                if (::recv(value, discarded.data(), static_cast<int>(discarded.size()), 0) <= 0) return;
+                lastReceived = std::chrono::steady_clock::now();
+            } else if (std::chrono::steady_clock::now() - lastReceived > std::chrono::milliseconds(DrainIdleMilliseconds)) {
+                return;
+            }
             static_cast<void>(order.try_lock());
         }
         ::shutdown(sender->value, SD_SEND);
-        while (WSAPoll(&unread, 1, StreamEndArrivalMilliseconds) > 0 && ::recv(value, discarded.data(), static_cast<int>(discarded.size()), 0) > 0) {}
+        while (WSAPoll(&unread, 1, DrainIdleMilliseconds) > 0 && ::recv(value, discarded.data(), static_cast<int>(discarded.size()), 0) > 0) {}
     }
 #endif
 };
