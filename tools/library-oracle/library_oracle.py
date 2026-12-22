@@ -29,6 +29,7 @@ FAMILIES = {
 KINDS = ("skip", "diff", "throw", "crash", "hang", "missing", "badspec")
 FAULTS = {"hang": "crash"}
 SKIPPED = 77
+UNAVAILABLE = (urllib.error.URLError, http.client.HTTPException, TimeoutError, ConnectionError)
 
 
 def cache_directory(environment):
@@ -52,10 +53,11 @@ def cached(family, path):
 
 def store(family, path, data):
     path.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile(dir=path.parent, prefix=f"{family}.", suffix=".part", delete=False) as output:
-        partial = Path(output.name)
-        output.write(data)
+    output = tempfile.NamedTemporaryFile(dir=path.parent, prefix=f"{family}.", suffix=".part", delete=False)
+    partial = Path(output.name)
     try:
+        with output:
+            output.write(data)
         try:
             partial.rename(path)
         except FileExistsError:
@@ -72,8 +74,15 @@ def fetch(family, cache, opener=urllib.request.urlopen):
     path = cache / f"{family}-{FAMILIES[family][:12]}.golden.tsv"
     if cached(family, path):
         return path
-    with opener(SOURCE.format(family), timeout=20) as response:
-        data = response.read()
+    try:
+        with opener(SOURCE.format(family), timeout=20) as response:
+            data = response.read()
+    except UNAVAILABLE as error:
+        if cached(family, path):
+            return path
+        if path.is_file():
+            raise SystemExit(f"{family}: {path} does not match the pinned digest and could not be downloaded again: {error}") from error
+        raise
     if hashlib.sha256(data).hexdigest() != FAMILIES[family]:
         raise SystemExit(f"{family}: the downloaded measurements do not match the pinned digest")
     store(family, path, data)
@@ -250,36 +259,42 @@ def main(argv=None):
     known = load_known(args.known)
     skip = {case for case, (kind, _) in known.items() if kind == "skip"}
     cache = cache_directory(os.environ)
-    findings, ran_cases, failed = {}, set(), False
+    findings, ran_cases, offline, idle = {}, set(), [], []
     for family in families:
         try:
             golden = fetch(family, cache)
-        except (urllib.error.URLError, http.client.HTTPException, TimeoutError, ConnectionError) as error:
+        except UNAVAILABLE as error:
             if not args.skip_offline:
                 raise
             print(f"skipped, the {family} measurements are not cached and could not be downloaded: {error}")
-            return SKIPPED
+            offline.append(family)
+            continue
         found, summary = replay(binary, modules, golden, skip, args.timeout)
         print(f"{family}: {summary}")
-        if not found and re.search(r"\bcompared 0\b", summary):
-            raise SystemExit(f"{family}: no case was compared")
+        if re.search(r"\bcompared 0\b", summary):
+            idle.append(family)
         findings.update(found)
         ran_cases |= case_ids(golden) - skip
+    if len(offline) == len(families):
+        return SKIPPED
     note = missing_warning(binary, modules, findings)
     if note:
         print(note)
-    if args.write_known:
+    if args.write_known and not idle:
         write_known(args.known, known, findings, ran_cases)
         print(f"wrote {len(findings)} findings to {args.known}")
         return 0
     new, expected, stale = classify(known, findings, ran_cases)
     for case, kind, detail, reason in new:
-        failed = True
         print(f"NEW {kind}\t{case}\t{detail}" + (f"\t(known as something else: {reason})" if reason else ""))
     for case, kind, reason in stale:
         print(f"NOW MATCHES\t{case}\t(known {kind}: {reason}); remove it from {args.known.name}")
     print(f"{len(expected)} known findings, {len(new)} new, {len(stale)} now matching")
-    return 1 if failed else 0
+    for family in idle:
+        print(f"{family}: no case was compared")
+    if new or idle:
+        return 1
+    return SKIPPED if offline else 0
 
 
 if __name__ == "__main__":

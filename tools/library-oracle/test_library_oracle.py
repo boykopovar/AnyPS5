@@ -210,6 +210,23 @@ class FetchTests(unittest.TestCase):
         with self.assertRaises(PermissionError):
             self.store(None, refuse)
 
+    def test_a_failed_write_leaves_no_partial_file(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "libc.golden.tsv"
+            with self.assertRaises(TypeError):
+                library_oracle.store("libc", path, "text instead of bytes")
+            self.assertEqual(list(Path(directory).iterdir()), [])
+
+    def test_a_file_another_run_stores_during_a_failed_download_is_used(self):
+        with tempfile.TemporaryDirectory() as directory, mock.patch.dict(library_oracle.FAMILIES, libc=hashlib.sha256(b"good").hexdigest()):
+            path = Path(directory) / f"libc-{library_oracle.FAMILIES['libc'][:12]}.golden.tsv"
+
+            def opener(url, timeout):
+                path.write_bytes(b"good")
+                raise library_oracle.urllib.error.URLError("timed out")
+
+            self.assertEqual(library_oracle.fetch("libc", Path(directory), opener), path)
+
     def test_a_new_pin_leaves_the_file_of_the_old_one_in_place(self):
         with tempfile.TemporaryDirectory() as directory:
             paths = []
@@ -329,15 +346,47 @@ class OutputTests(unittest.TestCase):
             library_oracle.main(["libc", "--replay", "replay", "--skip-offline"])
         self.assertIn("do not match the pinned digest", str(raised.exception))
 
-    def test_comparing_no_case_fails(self):
+    def run_main(self, families, replies, arguments=()):
         with tempfile.TemporaryDirectory() as directory:
-            golden = Path(directory) / "libc.golden.tsv"
-            golden.write_text("", encoding="utf-8")
-            with mock.patch.object(library_oracle, "fetch", return_value=golden), \
-                    mock.patch.object(library_oracle, "replay", return_value=({}, "compared 0 mismatched 0 skipped 0")), \
-                    self.assertRaises(SystemExit) as raised:
-                library_oracle.main(["libc", "--replay", "replay"])
-        self.assertEqual(str(raised.exception), "libc: no case was compared")
+            golden = Path(directory) / "x.golden.tsv"
+            golden.write_text("a\tcall\n", encoding="utf-8")
+            known = Path(directory) / "known.tsv"
+            known.write_text("known\tmissing\treason\n", encoding="utf-8")
+            fetched = [golden if reply else library_oracle.urllib.error.URLError("timed out") for reply in replies]
+            with mock.patch.object(library_oracle, "fetch", side_effect=fetched), \
+                    mock.patch.object(library_oracle, "replay", side_effect=[reply for reply in replies if reply]), \
+                    mock.patch.object(library_oracle, "missing_warning", return_value=None), \
+                    mock.patch("sys.stdout", new_callable=io.StringIO) as stdout:
+                status = library_oracle.main([*families, "--replay", "replay", "--known", str(known), *arguments])
+        return status, stdout.getvalue()
+
+    def test_a_family_that_cannot_be_downloaded_does_not_hide_a_mismatch(self):
+        differs = ({"a": ("diff", "x")}, "compared 1 mismatched 1 skipped 0")
+        matches = ({}, "compared 1 mismatched 0 skipped 0")
+        for replies in ((differs, None), (None, differs)):
+            status, output = self.run_main(["libc", "rtc"], replies, ["--skip-offline"])
+            self.assertEqual(status, 1)
+            self.assertIn("NEW diff\ta\tx", output)
+        self.assertEqual(self.run_main(["libc", "rtc"], (matches, None), ["--skip-offline"])[0], 77)
+        self.assertEqual(self.run_main(["libc", "rtc"], (matches, matches), ["--skip-offline"])[0], 0)
+
+    def test_comparing_no_case_fails(self):
+        for found in ({}, {"known": ("missing", "sceMissing")}):
+            status, output = self.run_main(["libc"], ((found, "compared 0 mismatched 0 skipped 0"),))
+            self.assertEqual(status, 1)
+            self.assertIn("libc: no case was compared", output)
+        with mock.patch.object(library_oracle, "write_known") as write:
+            self.assertEqual(self.run_main(["libc"], (({}, "compared 0 mismatched 0 skipped 0"),), ["--write-known"])[0], 1)
+            write.assert_not_called()
+        self.assertEqual(self.run_main(["libc"], (({"known": ("missing", "sceMissing")}, "compared 1 mismatched 0 skipped 0"),))[0], 0)
+
+    def test_a_damaged_cache_file_that_cannot_be_replaced_fails(self):
+        with tempfile.TemporaryDirectory() as directory, mock.patch.dict(library_oracle.os.environ, LIBRARY_ORACLE_CACHE=directory), \
+                mock.patch.object(library_oracle.fetch, "__defaults__", (mock.Mock(side_effect=library_oracle.urllib.error.URLError("timed out")),)), \
+                self.assertRaises(SystemExit) as raised:
+            (Path(directory) / f"libc-{library_oracle.FAMILIES['libc'][:12]}.golden.tsv").write_bytes(b"damaged")
+            library_oracle.main(["libc", "--replay", "replay", "--skip-offline"])
+        self.assertIn("does not match the pinned digest and could not be downloaded again", str(raised.exception))
 
 
 if __name__ == "__main__":
