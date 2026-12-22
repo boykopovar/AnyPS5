@@ -41,6 +41,25 @@ bool matchesDwordPatternFillKernel(std::span<const std::uint32_t> code) {
     return std::equal(compares.begin(), compares.end(), kernel.begin() + comparesAt) || std::equal(compares.begin(), compares.end(), comparesSwapped.begin());
 }
 
+std::optional<Graphics::MemoryValueFill> matchGcnMemoryValueFill(std::span<const std::uint32_t> packet, std::span<const std::uint32_t> code, const std::vector<std::uint32_t>& userData, const ShaderRecompiler::ShaderComputeStageInfo& compute) {
+    static constexpr std::array<std::uint32_t, 13> kernel{0xbeeb03ffu, 0x00000009u, 0xc2020500u, 0x936ac008u, 0xd2ba0000u, 0x0401006au, 0xbf8c007fu, 0x7e020204u, 0xd1a80004u, 0x00020002u, 0xe0102000u, 0x80000100u, 0xbf810000u};
+    if (compute.numThreads != std::array<std::uint32_t, 3>{64u, 1u, 1u} || compute.threadIdComponentCount == 0u || packet[2] != 1u || packet[3] != 1u) return std::nullopt;
+    if (code.size() < kernel.size() || !std::equal(kernel.begin(), kernel.end(), code.begin())) return std::nullopt;
+    const auto stride = (userData[1] >> 16u) & 0x3fffu;
+    const bool swizzled = ((userData[1] >> 31u) & 1u) != 0;
+    const bool addTid = ((userData[3] >> 23u) & 1u) != 0;
+    const auto type = userData[3] >> 30u;
+    const auto dataFormat = (userData[3] >> 15u) & 0xfu;
+    const auto valueStride = (userData[5] >> 16u) & 0x3fffu;
+    const auto valueBytes = valueStride == 0 ? static_cast<std::uint64_t>(userData[6]) : static_cast<std::uint64_t>(userData[6]) * valueStride;
+    if (type != 0 || stride != 4 || swizzled || addTid || dataFormat != 4u || valueBytes < 4u) return std::nullopt;
+    const auto dwords = std::min<std::uint64_t>(static_cast<std::uint64_t>(packet[1]) * 64u, userData[2]);
+    const auto address = userData[0] | (static_cast<std::uint64_t>(userData[1] & 0xfffu) << 32u);
+    const auto valueAddress = userData[4] | (static_cast<std::uint64_t>(userData[5] & 0xfffu) << 32u);
+    if (dwords == 0 || valueAddress == 0 || (valueAddress & 3u) != 0) return std::nullopt;
+    return Graphics::MemoryValueFill{address, static_cast<std::size_t>(dwords * 4u), valueAddress};
+}
+
 }
 
 bool MatchesBufferPatternFillKernel(std::span<const std::uint32_t> code) {
@@ -138,7 +157,8 @@ std::optional<DwordPatternFill> MatchClampedGlobalFill(std::span<const std::uint
 std::optional<Graphics::MemoryValueFill> MatchMemoryValueBufferFill(std::span<const std::uint32_t> packet, std::span<const std::uint32_t> code, const std::vector<std::uint32_t>& userData, const ShaderRecompiler::ShaderComputeStageInfo& compute) {
     static const bool enabled = std::getenv("APS5_NO_FILL_HLE") == nullptr;
     if (!enabled || userData.size() != 8 || packet.size() < 5 || (packet[4] & 0x20u) != 0 || !compute.groupIdEnable[0]) return std::nullopt;
-    const auto fill = Graphics::MatchMemoryValueFill(code, userData, compute.numThreads, {packet[1], packet[2], packet[3]});
+    auto fill = Graphics::MatchMemoryValueFill(code, userData, compute.numThreads, {packet[1], packet[2], packet[3]});
+    if (!fill) fill = matchGcnMemoryValueFill(packet, code, userData, compute);
     if (!fill) return std::nullopt;
     if (fill->address % 16u != 0 || fill->bytes % 16u != 0) return std::nullopt;
     return fill;

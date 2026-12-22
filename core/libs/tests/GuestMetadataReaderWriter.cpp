@@ -53,6 +53,8 @@ bool ThrowsGuestFault(Callable&& callable, const char* function) {
 
 constexpr const char* ParserInterfaceC1 = "_ZN23sceMetadataReaderWriter15ParserInterfaceC1ERKS0_";
 constexpr const char* ParserInterfaceC2 = "_ZN23sceMetadataReaderWriter15ParserInterfaceC2ERKS0_";
+constexpr const char* GetFieldCount = "_ZNK23sceMetadataReaderWriter8Metadata13getFieldCountEv";
+constexpr const char* ValueAssign = "_ZN23sceMetadataReaderWriter5ValueaSERS0_";
 
 struct Fields {
     std::uint32_t reserved;
@@ -84,7 +86,7 @@ int main() {
     Require(_ZNK23sceMetadataReaderWriter8Metadata13getFieldCountEv(metadata.data()) == 7);
     fields.count = 0;
     Require(_ZNK23sceMetadataReaderWriter8Metadata13getFieldCountEv(metadata.data()) == 0);
-    Require(ThrowsInvalidArgument([] { _ZNK23sceMetadataReaderWriter8Metadata13getFieldCountEv(nullptr); }));
+    Require(ThrowsGuestFault([] { _ZNK23sceMetadataReaderWriter8Metadata13getFieldCountEv(nullptr); }, GetFieldCount));
 
     std::array<std::byte, 0x38> source;
     for (std::size_t index = 0; index < source.size(); ++index) source[index] = static_cast<std::byte>(index + 1u);
@@ -132,12 +134,12 @@ int main() {
     Require(wideTarget.type == 0xFFFFFFFFu && wideTarget.word == wideType.word && wideTarget.payload == 0u);
 
     Value readFailure{};
-    Require(ThrowsInvalidArgument([&] { _ZN23sceMetadataReaderWriter5ValueaSERS0_(&readFailure, reinterpret_cast<const void*>(1)); }));
+    Require(ThrowsGuestFault([&] { _ZN23sceMetadataReaderWriter5ValueaSERS0_(&readFailure, reinterpret_cast<const void*>(1)); }, ValueAssign));
     Require(readFailure.type == 0u && readFailure.word == 0u && readFailure.payload == 0u);
-    Require(ThrowsInvalidArgument([&] { _ZN23sceMetadataReaderWriter5ValueaSERS0_(reinterpret_cast<void*>(1), &original); }));
-    Require(ThrowsInvalidArgument([&] { _ZN23sceMetadataReaderWriter5ValueaSERS0_(&assigned, nullptr); }));
-    Require(ThrowsInvalidArgument([&] { _ZN23sceMetadataReaderWriter5ValueaSERS0_(nullptr, &original); }));
-    Require(ThrowsInvalidArgument([] { _ZN23sceMetadataReaderWriter5ValueaSERS0_(nullptr, nullptr); }));
+    Require(ThrowsGuestFault([&] { _ZN23sceMetadataReaderWriter5ValueaSERS0_(reinterpret_cast<void*>(1), &original); }, ValueAssign));
+    Require(ThrowsGuestFault([&] { _ZN23sceMetadataReaderWriter5ValueaSERS0_(&assigned, nullptr); }, ValueAssign));
+    Require(ThrowsGuestFault([&] { _ZN23sceMetadataReaderWriter5ValueaSERS0_(nullptr, &original); }, ValueAssign));
+    Require(ThrowsGuestFault([] { _ZN23sceMetadataReaderWriter5ValueaSERS0_(nullptr, nullptr); }, ValueAssign));
 
     Require(ThrowsGuestFault([&] { _ZN23sceMetadataReaderWriter15ParserInterfaceC2ERKS0_(nullptr, source.data()); }, ParserInterfaceC2));
     Require(ThrowsGuestFault([&] { _ZN23sceMetadataReaderWriter15ParserInterfaceC2ERKS0_(destination.data(), nullptr); }, ParserInterfaceC2));
@@ -180,11 +182,11 @@ int main() {
     pointer = 1u;
     std::memcpy(metadata.data() + 0x28, &pointer, sizeof(pointer));
     errno = 5678;
-    Require(ThrowsInvalidArgument([&] { _ZNK23sceMetadataReaderWriter8Metadata13getFieldCountEv(metadata.data()); }));
+    Require(ThrowsGuestFault([&] { _ZNK23sceMetadataReaderWriter8Metadata13getFieldCountEv(metadata.data()); }, GetFieldCount));
     Require(errno == 5678);
     pointer = UINTPTR_MAX - 2u;
     std::memcpy(metadata.data() + 0x28, &pointer, sizeof(pointer));
-    Require(ThrowsInvalidArgumentWith([&] { _ZNK23sceMetadataReaderWriter8Metadata13getFieldCountEv(metadata.data()); }, "overflows"));
+    Require(ThrowsGuestFault([&] { _ZNK23sceMetadataReaderWriter8Metadata13getFieldCountEv(metadata.data()); }, GetFieldCount));
 
     errno = 2468;
     _ZN23sceMetadataReaderWriter15ParserInterfaceC1ERKS0_(destination.data(), source.data());
@@ -199,7 +201,7 @@ int main() {
     _ZN23sceMetadataReaderWriter5ValueaSERS0_(&errnoTarget, &errnoValue);
     Require(errno == 9999);
     errno = 1111;
-    Require(ThrowsInvalidArgument([&] { _ZN23sceMetadataReaderWriter5ValueaSERS0_(nullptr, &errnoValue); }));
+    Require(ThrowsGuestFault([&] { _ZN23sceMetadataReaderWriter5ValueaSERS0_(nullptr, &errnoValue); }, ValueAssign));
     Require(errno == 1111);
     return 0;
 }
