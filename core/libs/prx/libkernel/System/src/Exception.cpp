@@ -546,6 +546,33 @@ void*** UnwindGuard() {
     __builtin_longjmp(*UnwindGuard(), 1);
 }
 
+bool InGuestImage(DWORD64 address) {
+    const auto& images = Images();
+    const auto count = std::min(images.count.load(std::memory_order_acquire), ImageKinds::Capacity);
+    for (std::size_t index = 0; index < count; ++index) {
+        const auto base = images.bases[index].load(std::memory_order_acquire);
+        if (base == 0 || address < base || static_cast<CodeKind>(images.kinds[index].load(std::memory_order_acquire)) != CodeKind::Guest) continue;
+        const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+        const auto* headers = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + static_cast<DWORD64>(dos->e_lfanew));
+        if (address - base < headers->OptionalHeader.SizeOfImage) return true;
+    }
+    return false;
+}
+
+bool ScanForGuestReturn(DWORD64 stack, DWORD64& at) {
+    constexpr DWORD64 ScanBytes = 4096;
+    MEMORY_BASIC_INFORMATION info{};
+    if (VirtualQuery(reinterpret_cast<const void*>(stack), &info, sizeof(info)) != sizeof(info)) return false;
+    const auto end = std::min(stack + ScanBytes, reinterpret_cast<DWORD64>(info.BaseAddress) + info.RegionSize);
+    for (; stack + sizeof(DWORD64) <= end; stack += sizeof(DWORD64)) {
+        const auto value = *reinterpret_cast<const DWORD64*>(stack);
+        if (!InGuestImage(value) || !ReturnSite(value)) continue;
+        at = value;
+        return true;
+    }
+    return false;
+}
+
 bool UnwindToGuest(CONTEXT& context, DWORD64& at, DWORD64& unknown) {
     for (int depth = 0; depth < 64; ++depth) {
         const auto image = ImageBase(context.Rip);
@@ -565,8 +592,9 @@ bool UnwindToGuest(CONTEXT& context, DWORD64& at, DWORD64& unknown) {
             RtlVirtualUnwind(UNW_FLAG_NHANDLER, image, context.Rip, const_cast<RUNTIME_FUNCTION*>(function), &context, &handlerData, &establisher, nullptr);
             if (context.Rsp <= rsp) return false;
         } else {
-            if (!StackWritable(context.Rsp, context.Rsp + sizeof(DWORD64))) return false;
-            context.Rip = *reinterpret_cast<const DWORD64*>(context.Rsp);
+            const auto caller = *reinterpret_cast<const DWORD64*>(rsp);
+            if (!ReturnSite(caller)) return ScanForGuestReturn(rsp, at);
+            context.Rip = caller;
             context.Rsp += sizeof(DWORD64);
         }
     }
@@ -672,6 +700,13 @@ QueuedDelivery* ClaimOwnReturn(ReturnBreak& entry, DWORD self) {
     Aps5RedirectedExit(&context, nullptr, RtlRestoreContext);
 }
 
+void ClearReturnBreak(CONTEXT& context) {
+    context.Dr0 = 0;
+    context.Dr6 = 0;
+    context.Dr7 &= ~ReturnBreakBits;
+    context.ContextFlags |= CONTEXT_DEBUG_REGISTERS;
+}
+
 LONG CALLBACK ReturnBreakHandler(EXCEPTION_POINTERS* info) {
     if (GuestArena::GuestArenaRecoverRead_nid_no_patch(info)) return EXCEPTION_CONTINUE_EXECUTION;
     auto* context = info->ContextRecord;
@@ -691,10 +726,7 @@ LONG CALLBACK ReturnBreakHandler(EXCEPTION_POINTERS* info) {
         if (queued != nullptr) break;
     }
     if (queued == nullptr && !ArmedOnThread(self, at)) return EXCEPTION_CONTINUE_SEARCH;
-    context->Dr0 = 0;
-    context->Dr6 = 0;
-    context->Dr7 &= ~ReturnBreakBits;
-    context->ContextFlags |= CONTEXT_DEBUG_REGISTERS;
+    ClearReturnBreak(*context);
     if (queued == nullptr) return EXCEPTION_CONTINUE_EXECUTION;
     if (context->Rip == at && !queued->taken.exchange(true, std::memory_order_acq_rel)) {
         auto* stored = new Delivery{queued->handler, queued->signum, *context, {}, 0};
@@ -1146,7 +1178,7 @@ LONG CALLBACK FaultReturnHandler(EXCEPTION_POINTERS* info) {
     auto& context = *info->ContextRecord;
     const DWORD self = GetCurrentThreadId();
     for (auto& entry : ReturnBreaks()) {
-        if (entry.thread.load(std::memory_order_acquire) != self || entry.at.load(std::memory_order_acquire) != FaultReturn) continue;
+        if (entry.thread.load(std::memory_order_acquire) != self) continue;
         if ((context.EFlags & TrapFlag) != 0) break;
         const DWORD64 image = ImageBase(context.Rip);
         const auto kind = CachedKind(image);
@@ -1156,6 +1188,7 @@ LONG CALLBACK FaultReturnHandler(EXCEPTION_POINTERS* info) {
         if (pending.handler != nullptr || pending.siginfo) break;
         auto* queued = ClaimOwnReturn(entry, self);
         if (queued == nullptr) continue;
+        ClearReturnBreak(context);
         const bool claimed = !queued->taken.exchange(true, std::memory_order_acq_rel);
         if (claimed) {
             pending.handler = queued->handler;
