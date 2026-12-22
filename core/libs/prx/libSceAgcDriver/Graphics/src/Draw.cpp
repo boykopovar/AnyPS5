@@ -820,6 +820,7 @@ bool materializeCmaskClearOf(const Context& context, const ColorTarget& color, c
 bool materializeCmaskClear(const Context& context, const ColorTarget& color, const std::shared_ptr<StorageTexture>& resident) {
     if (color.cmaskAddress == 0 || color.arrayLastSlice == 0 || color.samples > 1 || ColorTileModeIsGcn(color.tileMode)) return materializeCmaskClearOf(context, color, resident);
     const auto sliceBytes = ComputeSurfaceSize(ComputeElementMipLayout(ColorTextureTileMode(color.tileMode), color.elementBytes, color.surfaceExtent.width, color.surfaceExtent.height, color.mipCount), 1);
+    GuestMemory::CheckRange(reinterpret_cast<const void*>(color.address), sliceBytes * (color.layers - 1u) + color.bytes, 1, true);
     bool filled = false;
     for (std::uint32_t layer = 0; layer < color.layers; ++layer) {
         auto one = color;
@@ -1049,6 +1050,20 @@ DrawProfile& Profile() {
     return profile;
 }
 
+void reportInputMirrors() {
+    if (!Recorder::KeepInputMirrors()) return;
+    static Recorder::InputMirrorCounts seen{};
+    const auto now = Recorder::InputMirrorTotals();
+    const auto delta = [](std::uint64_t current, std::uint64_t previous) { return static_cast<unsigned long long>(current - previous); };
+    char line[512];
+    int n = std::snprintf(line, sizeof(line), "[draw] input mirrors (10 s): made %llu (%.1f MiB), refused %llu, refreshed %llu in %llu spans (%.1f MiB), unchanged after a store %llu; dropped:", delta(now.made, seen.made), static_cast<double>(now.madeBytes - seen.madeBytes) / 1048576.0, delta(now.refused, seen.refused), delta(now.refreshed, seen.refreshed), delta(now.refreshedSpans, seen.refreshedSpans), static_cast<double>(now.refreshedBytes - seen.refreshedBytes) / 1048576.0, delta(now.unchangedRefreshes, seen.unchangedRefreshes));
+    for (std::size_t i = 0; i < now.drops.size() && n > 0 && static_cast<std::size_t>(n) < sizeof(line); ++i) {
+        n += std::snprintf(line + n, sizeof(line) - static_cast<std::size_t>(n), "%s %s %llu", i == 0 ? "" : ",", Recorder::MirrorDropName(static_cast<Recorder::MirrorDrop>(i)), delta(now.drops[i], seen.drops[i]));
+    }
+    AgcDriver::ProfilePrint_nid_no_patch("%s\n", line);
+    seen = now;
+}
+
 // Adds one draw's phases to the totals and prints the [draws] and [rescache] lines every 10 s.
 void reportDraw(const std::array<double, PhaseCount>& us, const ShaderResources::BuildTiming* built, const DrawOutcome& outcome) {
     auto& profile = Profile();
@@ -1174,6 +1189,7 @@ void reportDraw(const std::array<double, PhaseCount>& us, const ShaderResources:
         AgcDriver::ProfilePrint_nid_no_patch("%s\n", reuse);
         profile.addressSeen = address;
     }
+    reportInputMirrors();
     profile.totalsUs.fill(0);
     profile.maxUs.fill(0);
     profile.maxDrawUs = profile.hookWaitUs = profile.maxHookWaitUs = profile.ownSyncUs = 0;
@@ -1829,9 +1845,11 @@ DrawInputCopy CopyDrawInput(const Context& context, Recorder* recorder, std::uin
             copy.reused = true;
             return copy;
         }
+        const bool keepMirrors = Recorder::KeepInputMirrors() && !DrawPipelineEnabled();
         copy.registryGeneration = GuestAllocations::GuestAllocationsGeneration_nid_postfix();
+        if (keepMirrors && GuestMemory::ForgetTracked()) copy.forgetStamp = GuestMemory::ForgetStamp(address, bytes);
         copy.generation = GuestMemory::CollectWrites(address, bytes);
-        if (copy.generation != 0) copy.buffer = recorder->ReusableDrawSnapshot(address, bytes, use, &copy.derived, 0, nullptr, from, &copy.lowest, !hostOnly);
+        if (copy.generation != 0) copy.buffer = recorder->ReusableDrawSnapshot(address, bytes, use, &copy.derived, keepMirrors ? copy.generation : 0, nullptr, from, &copy.lowest, !hostOnly);
         else if (owned) copy.owned = recorder->ArmOwnedDrawInput(address, bytes);
         if (copy.buffer != nullptr && copy.buffer->Size() < bindingBytes) copy.buffer.reset();
         if (copy.buffer != nullptr) {
@@ -1839,8 +1857,10 @@ DrawInputCopy CopyDrawInput(const Context& context, Recorder* recorder, std::uin
             return copy;
         }
         if (const auto grown = GrownVertexCopyBytes(bytes, growLimit); copy.generation != 0 && use == Recorder::SnapshotUse::Vertex && grown > bytes && recorder->ShorterDrawSnapshotKept(address, bytes, use) && vertexCopyTailReadable(*recorder, address, bytes, grown)) {
+            const auto forget = copy.forgetStamp.has_value() ? std::optional<std::uint64_t>(GuestMemory::ForgetStamp(address, grown)) : std::nullopt;
             if (const auto generation = GuestMemory::CollectWrites(address, grown); generation != 0) {
                 copy.generation = generation;
+                copy.forgetStamp = forget;
                 copied = grown;
             }
         }
@@ -1894,7 +1914,7 @@ void KeepDrawInput(Recorder* recorder, std::uint64_t address, const DrawInputCop
         if (!copy.owned.words.empty() && !RuntimeSwitches::Set(RuntimeSwitch::NoOwnedDrawInputs)) recorder->KeepOwnedDrawInput(address, guestBytes, copy.owned, copy.buffer, use, derived, copy.from, lowest);
         return;
     }
-    recorder->KeepDrawSnapshot(address, guestBytes, copy.generation, copy.registryGeneration, copy.buffer, use, derived, copy.from, lowest);
+    recorder->KeepDrawSnapshot(address, guestBytes, copy.generation, copy.registryGeneration, copy.buffer, use, derived, copy.from, lowest, false, copy.forgetStamp);
 }
 
 const HostImport* InPlaceDrawInput(const Context& context, std::uint64_t address, std::size_t bytes, std::size_t alignment, bool* behindGpuWrite, std::size_t fetched, std::uint64_t reads, std::size_t bindingBytes) {
@@ -3430,7 +3450,7 @@ void keepRecordedDraw(Recorder& recorder, const std::shared_ptr<ShaderResources>
         });
         recorder.OnDiscard([resources, writers] { writers->erase(std::remove(writers->begin(), writers->end(), resources), writers->end()); });
         writers->push_back(resources);
-        GuestMemory::BreakProofs();
+        GuestMemory::BreakProofs(GuestMemory::StoreSite::CopiedWriters);
     } else if (completion) {
         if (use != nullptr) recorder.OnComplete([resources, use] { resources->CompleteDrawUse(*use); });
         else if (resources->Reusable()) recorder.OnComplete([resources] { resources->CheckFaults(); });
@@ -5028,11 +5048,11 @@ bool prepareDraw(const Context& context, const State& state, const Pm4::DrawPara
                 }
                 binding.resident.reset();
             }
+            Require(color.layers == 1, "layered rendering into a 2D array color target needs the resident image of its array");
+            Require(color.arraySlice == 0 || !ColorTileModeIsXor(color.tileMode), "rendering into a slice of a 2D array color target with an XOR tile mode needs the resident image of its array");
             materializeCmaskClear(context, color, nullptr);
             Require(!color.mipTail || binding.gpuTiling, "rendering into a packed mip tail requires the GPU tiled fallback");
             Require(color.depth == 1 && (!color.volume || (color.mipCount == 1 && color.tileMode == ColorTileMode::Linear)), "rendering into a 3D color target needs the resident image of its surface");
-            Require(color.layers == 1, "layered rendering into a 2D array color target needs the resident image of its array");
-            Require(color.arraySlice == 0 || !ColorTileModeIsXor(color.tileMode), "rendering into a slice of a 2D array color target with an XOR tile mode needs the resident image of its array");
             if (binding.gpuTiling) {
                 binding.mip = color.mipTail ? ComputeColorTargetMipLayout(color.tileMode, color.elementBytes, color.surfaceExtent.width, color.surfaceExtent.height, color.mipCount, color.mip) : ColorTargetMip(color, colorLayout);
                 binding.tiled = std::make_unique<Buffer>(context, colorLayout.Bytes(), copies);

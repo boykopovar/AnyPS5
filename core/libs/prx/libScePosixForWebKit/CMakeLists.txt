@@ -95,8 +95,16 @@ if(BUILD_TESTING)
     configure_windows_unwind(guest_resolver_access_tests)
     add_test(NAME guest_resolver_access COMMAND guest_resolver_access_tests)
     set_tests_properties(guest_resolver_access PROPERTIES TIMEOUT 20)
+    add_test_executable(guest_getnameinfo_access_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/GetnameinfoGuestAccess.cpp)
+    target_include_directories(guest_getnameinfo_access_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_getnameinfo_access_tests PRIVATE libScePosixForWebKit libc)
+    configure_windows_unwind(guest_getnameinfo_access_tests)
+    add_test(NAME guest_getnameinfo_access COMMAND guest_getnameinfo_access_tests)
+    set_tests_properties(guest_getnameinfo_access PROPERTIES TIMEOUT 20)
     if(WIN32)
         set_tests_properties(guest_resolver_access PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libScePosixForWebKit>")
+        set_tests_properties(guest_getnameinfo_access PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libScePosixForWebKit>")
     endif()
 
