@@ -390,7 +390,7 @@ void Driver::resolveGroupAhead(const Submission& submission, const QueueState& l
                     std::array<double, DriverPhaseCount> phaseMs{};
                     auto phaseLap = lap;
                     DispatchPhaseTiming phaseTiming{profile, lap, phaseMs, phaseLap};
-                    insertDispatch(found->second.address, found->second.key, found->second.noDispatchCache, profile, found->second.registeredShader, found->second.forgetAtCapture, memory, found->second.shaderMemory, found->second.captured, found->second.capture, found->second.compiledResult, found->second.missedEntry, found->second.missedDiffering, found->second.attachVariant, phaseTiming, found->second.linking);
+                    insertDispatch(found->second.address, found->second.key, found->second.noDispatchCache, profile, found->second.registeredShader, found->second.forgetAtCapture, memory, found->second.shaderMemory, found->second.captured, found->second.capture, found->second.compiledResult, found->second.missedEntry, found->second.missedDiffering, found->second.attachVariant, phaseTiming, found->second.linking, found->second.identity, found->second.userData);
                 }
                 bool bounded = false;
                 const auto itemWrites = DispatchWriteRanges(*found->second.compiledResult, bounded);
@@ -407,6 +407,12 @@ void Driver::resolveGroupAhead(const Submission& submission, const QueueState& l
             const auto* found = submission.registerLists.find(cursor);
             if (count != 5 || found == nullptr || found->size() != static_cast<std::size_t>(packet[4]) * 2 || !Pm4::IndirectRegistersValid(*found)) break;
             Pm4::ExecuteIndirectRegisters(packet, *found, scratch);
+        } else if (opcode == 0x37 && Pm4::WriteDataToRegister(packet)) {
+            try {
+                Pm4::Execute(packet, scratch);
+            } catch (const std::exception&) {
+                break;
+            }
         } else if (opcode == 0x37 || opcode == 0x49) {
             const auto label = Pm4::DecodeLabelWrite(packet);
             if (!label && prebuildOnly) {

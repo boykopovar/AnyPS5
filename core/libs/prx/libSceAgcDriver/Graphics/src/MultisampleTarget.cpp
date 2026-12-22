@@ -192,6 +192,8 @@ std::uint64_t guardedColorBytes(const ColorTarget& target) {
 
 std::atomic<void (*)()> dccPublishHookForTest{nullptr};
 std::atomic<void (*)()> dccCopyHookForTest{nullptr};
+std::atomic<void (*)()> dccMaterializeHookForTest{nullptr};
+std::atomic<void (*)()> dccRecreateHookForTest{nullptr};
 
 class DccPublication {
 public:
@@ -1205,7 +1207,10 @@ private:
             }
             Require(GuestMemory::Watched(range.address, range.bytes), "initial multisampled DCC contents require watched guest memory");
             GuestMemory::MaterializeKnownZero(range.address, range.bytes);
-            if (index != 0u) GuestMemory::MaterializeKnownZero(range.address, range.bytes);
+            if (index == 0) {
+                if (const auto hook = dccMaterializeHookForTest.load(std::memory_order_acquire)) hook();
+                GuestMemory::MaterializeCommitted_nid_no_patch(range.address, range.bytes);
+            }
             range.generation = collectBlocks(range.address, range.bytes);
             Require(range.generation != 0, "initial multisampled DCC contents have no write generation");
             watched.push_back(range);
@@ -1405,6 +1410,13 @@ bool mayOverlapGuarded(std::uint64_t address, std::uint64_t bytes) {
 
 void guardReads(std::uint64_t address, std::size_t bytes) {
     SynchronizeMultisampleTargetRead_nid_no_patch(address, bytes);
+}
+
+void checkMultisampleColorRead(std::uint64_t address, std::size_t bytes, const char* access, bool retire);
+
+void guardObservation(std::uint64_t address, std::size_t bytes) {
+    RequireNoResidentDepthRead_nid_no_patch(address, bytes);
+    checkMultisampleColorRead(address, bytes, "a depth baseline read", false);
 }
 
 struct RecordedSingleClear {
@@ -1627,13 +1639,24 @@ MultisampleTarget* acquireExisting(const Context& context, const ColorTarget& re
             {
                 std::unique_lock lock(guardedMutex());
                 if (!target->active->load(std::memory_order_acquire)) continue;
-                std::erase_if(guarded(), [&](const auto& range) { return range.active == target->active; });
+                if (std::erase_if(guarded(), [&](const auto& range) { return range.active == target->active; }) != 0u) {
+                    guardedGeneration().fetch_add(1, std::memory_order_release);
+                    moveGuardSpans();
+                }
                 anyGuarded().store(!guarded().empty(), std::memory_order_release);
             }
-            target->Recreate(use);
-            target->use->hostOnly.store(true, std::memory_order_release);
-            guard(context, use, target->active, target->metadataValid, target->use, target);
-            target->ApplyFastClear(use);
+            try {
+                target->Keep();
+                target->Recreate(use);
+                if (const auto hook = dccRecreateHookForTest.load(std::memory_order_acquire)) hook();
+                target->use->hostOnly.store(true, std::memory_order_release);
+                guard(context, use, target->active, target->metadataValid, target->use, target);
+                target->ApplyFastClear(use);
+            } catch (...) {
+                RetireMultisampleColorTarget(target->active);
+                UpdateResidentImageUnmapObserver_nid_no_patch();
+                throw;
+            }
             return target.get();
         }
         {
@@ -1685,6 +1708,24 @@ void flushDepthPlanesUnder(const GuestTextureResource& resource) {
     if (!DepthPlanesStale()) return;
     const auto bytes = SurfaceGuestBytes(resource);
     if (bytes != 0u) static_cast<void>(FlushDepthPlanes(resource.baseAddress, static_cast<std::size_t>(bytes)));
+}
+
+enum class HtileRead { Stored, Zero, One };
+
+std::optional<HtileRead> htileRead(std::uint32_t word, std::uint32_t elementBytes) {
+    if ((word & 15u) == 15u) return HtileRead::Stored;
+    if (word == 0u) return HtileRead::Zero;
+    if ((word & 15u) != 0u || elementBytes == 1u) return std::nullopt;
+    return (word >> 31u) != 0u ? HtileRead::One : HtileRead::Zero;
+}
+
+std::optional<std::uint32_t> htileClearFill(const ColorTarget& target, std::optional<HtileRead> read) {
+    if (read == HtileRead::Zero) return 0u;
+    if (read != HtileRead::One) return std::nullopt;
+    std::array<std::uint32_t, 4> texels{};
+    if (!FillDccClear(target.format, DccKeys::Clear1111, false, std::as_writable_bytes(std::span(texels)))) return std::nullopt;
+    if (std::ranges::any_of(texels, [&](std::uint32_t word) { return word != texels.front(); })) return std::nullopt;
+    return texels.front();
 }
 
 MultisampleTarget& createFilled(const Context& context, const GuestTextureResource& resource, VkFormat format, const char* access, bool written) {
@@ -1741,7 +1782,7 @@ MultisampleTarget& createFilled(const Context& context, const GuestTextureResour
         return created;
     }
     std::uint64_t htileBytes = 0;
-    bool htileCleared = false;
+    auto htile = HtileRead::Stored;
     if (resource.dccAddress != 0) {
         if (use.tileMode != ColorTileMode::Z64KBX) refuse("whose compression metadata over a tile mode " + std::to_string(static_cast<int>(resource.tileMode)) + " surface is not modeled");
         htileBytes = HtileMetadataBytes(use.extent);
@@ -1751,17 +1792,25 @@ MultisampleTarget& createFilled(const Context& context, const GuestTextureResour
         if (!GuestMemory::Accessible(reinterpret_cast<const void*>(resource.dccAddress), static_cast<std::size_t>(htileBytes))) refuse(std::string("whose HTILE ") + htileRange + " is not mapped");
         std::vector<std::uint32_t> words(static_cast<std::size_t>(htileBytes / sizeof(std::uint32_t)));
         std::memcpy(words.data(), reinterpret_cast<const void*>(resource.dccAddress), words.size() * sizeof(std::uint32_t));
-        htileCleared = words.front() == 0u;
-        const auto mixed = std::find_if(words.begin(), words.end(), [&](std::uint32_t word) { return htileCleared ? word != 0u : (word & 15u) != 15u; });
+        const auto first = htileRead(words.front(), use.elementBytes);
+        const auto mixed = std::find_if(words.begin(), words.end(), [&](std::uint32_t word) { return !first || htileRead(word, use.elementBytes) != first; });
         if (mixed != words.end()) {
             char text[96];
             std::snprintf(text, sizeof(text), " holds 0x%08x at +0x%llx after 0x%08x", *mixed, static_cast<unsigned long long>((mixed - words.begin()) * sizeof(std::uint32_t)), words.front());
-            refuse(std::string("whose HTILE ") + htileRange + text + ", which is neither all cleared to 0.0 nor all expanded");
+            refuse(std::string("whose HTILE ") + htileRange + text + ", which is neither all cleared to 0.0, all cleared to 1.0 nor all expanded");
         }
+        htile = *first;
     }
     const auto* memory = reinterpret_cast<const std::byte*>(use.address);
+    const bool htileCleared = htile != HtileRead::Stored;
     std::uint32_t value = 0;
-    if (!htileCleared) std::memcpy(&value, memory, sizeof(value));
+    if (htileCleared) {
+        const auto fill = htileClearFill(use, htile);
+        if (!fill) refuse("whose HTILE is cleared to 1.0, which has no exact clear value in its format");
+        value = *fill;
+    } else {
+        std::memcpy(&value, memory, sizeof(value));
+    }
     char held[16];
     std::snprintf(held, sizeof(held), "0x%08x", value);
     const bool uniform = htileCleared || std::equal(memory + sizeof(value), memory + bytes, memory);
@@ -1796,7 +1845,7 @@ std::shared_ptr<MultisampleTarget> snapshotTarget(const Context& context, const 
 
 void InstallResidentImageReadGuard_nid_no_patch() {
     static std::once_flag installed;
-    std::call_once(installed, [] { GuestMemory::SetReadGuard(&guardReads); });
+    std::call_once(installed, [] { GuestMemory::SetReadGuards(&guardReads, &guardObservation); });
     UpdateResidentImageUnmapObserver_nid_no_patch();
 }
 
@@ -2570,9 +2619,10 @@ void NoteColorMetadataFill(std::uint64_t address, std::size_t bytes, std::uint32
         if (!target->active->load(std::memory_order_acquire)) continue;
         target->NoteFill(address, bytes, pattern);
         if (target->htileBytes != 0 && address < target->htileAddress + target->htileBytes && target->htileAddress < address + bytes) {
-            if (pattern == 0u && address <= target->htileAddress && address + bytes >= target->htileAddress + target->htileBytes) {
+            const auto clear = htileClearFill(target->target, htileRead(pattern, target->target.elementBytes));
+            if (clear && address <= target->htileAddress && address + bytes >= target->htileAddress + target->htileBytes) {
                 target->htileRefusal.clear();
-                target->NoteFill(target->target.address, static_cast<std::size_t>(MultisampledColorBytes(target->target)), 0u);
+                target->NoteFill(target->target.address, static_cast<std::size_t>(MultisampledColorBytes(target->target)), *clear);
             } else {
                 char text[224];
                 std::snprintf(text, sizeof(text), "a fill of 0x%llx+0x%zx with 0x%08x over the HTILE 0x%llx+0x%llx of a sampled multisampled depth-layout texture is not modeled", static_cast<unsigned long long>(address), bytes, pattern, static_cast<unsigned long long>(target->htileAddress), static_cast<unsigned long long>(target->htileBytes));
@@ -2652,6 +2702,14 @@ void SetMultisampleDccPublishHookForTest(void (*hook)()) {
 
 void SetMultisampleDccCopyHookForTest(void (*hook)()) {
     dccCopyHookForTest.store(hook, std::memory_order_release);
+}
+
+void SetMultisampleDccMaterializeHookForTest(void (*hook)()) {
+    dccMaterializeHookForTest.store(hook, std::memory_order_release);
+}
+
+void SetMultisampleDccRecreateHookForTest(void (*hook)()) {
+    dccRecreateHookForTest.store(hook, std::memory_order_release);
 }
 
 void ClaimMultisampleTargetMemory(std::uint64_t address, std::uint64_t bytes) {
@@ -2816,7 +2874,9 @@ void ReportGuardSpanMiss(const char* list, std::uint64_t address, std::uint64_t 
     NoteGuardSpans(GuardSpanEvent::Missed);
 }
 
-void RequireNoMultisampleColorTarget(std::uint64_t address, std::size_t bytes, const char* access) {
+namespace {
+
+void checkMultisampleColorRead(std::uint64_t address, std::size_t bytes, const char* access, bool retire) {
     if (bytes == 0 || !anyGuarded().load(std::memory_order_acquire) || !mayOverlapGuarded(address, bytes)) return;
     const auto overlaps = [&](const GuardedRange& range) { return address < range.address + range.bytes && range.address < address + bytes; };
     const auto refuse = [&](const GuardedRange& range) {
@@ -2844,7 +2904,7 @@ void RequireNoMultisampleColorTarget(std::uint64_t address, std::size_t bytes, c
             if (!canRetire(range)) refuse(range);
             retirable = true;
         }
-        if (!retirable) return;
+        if (!retirable || !retire) return;
     }
     std::unique_lock lock(guardedMutex());
     std::vector<std::shared_ptr<std::atomic<bool>>> retired;
@@ -2859,6 +2919,12 @@ void RequireNoMultisampleColorTarget(std::uint64_t address, std::size_t bytes, c
     anyGuarded().store(!guarded().empty(), std::memory_order_release);
 }
 
+}
+
+void RequireNoMultisampleColorTarget(std::uint64_t address, std::size_t bytes, const char* access) {
+    checkMultisampleColorRead(address, bytes, access, true);
+}
+
 void RetireMultisampleColorTarget(const std::shared_ptr<std::atomic<bool>>& active) {
     std::unique_lock lock(guardedMutex());
     active->store(false, std::memory_order_release);
@@ -2869,7 +2935,6 @@ void RetireMultisampleColorTarget(const std::shared_ptr<std::atomic<bool>>& acti
 void RetireMultisampleColorTargetsOnFmaskWrite(std::uint64_t address, std::size_t bytes) {
     if (bytes == 0 || !anyGuarded().load(std::memory_order_acquire)) return;
     std::unique_lock lock(guardedMutex());
-    bool changed = false;
     std::vector<std::shared_ptr<std::atomic<bool>>> retired;
     for (const auto& range : guarded()) {
         if (!range.fmask && range.plane != fmaskPlane) continue;
