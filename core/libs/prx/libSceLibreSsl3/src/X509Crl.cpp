@@ -1963,7 +1963,10 @@ bool GrowNameBuffer(NameBuffer* buffer, std::size_t length) {
 
 bool ReencodeName(LibreSslX509Name* name) {
     const auto encoding = NameEncoding(name);
-    if (!encoding) return false;
+    if (!encoding) {
+        PutError(MallocFailure);
+        return false;
+    }
     const auto canonical = CanonicalName(name);
     if (!canonical) return false;
     if (canonical->size() > static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max())) {
