@@ -2081,15 +2081,15 @@ public:
         if (end <= begin || _resolver.load(std::memory_order_acquire) == nullptr) return false;
         const auto first = pageStart(begin);
         const auto last = pageEnd(end);
-        const auto held = [&] { return std::any_of(_traps.begin(), _traps.end(), [&](const Trap& trap) { return trap.owner == 0 && trap.begin == begin && trap.end == end; }); };
+        const auto held = [&] { return std::find_if(_traps.begin(), _traps.end(), [&](const Trap& trap) { return trap.owner == 0 && trap.begin == begin && trap.end == end; }); };
         {
             const std::lock_guard lock(_lock);
-            if (held()) return true;
+            if (const auto found = held(); found != _traps.end()) return closeOpened(*found);
         }
         if (!GuestArena::GuestArenaContains_nid_postfix(reinterpret_cast<const void*>(first), last - first) || GuestArena::GuestArenaHostRegionOverlaps_nid_postfix(first, last - first) || GuestArena::WindowsMappings::Get().ProtectsItself(first, last - first)) return false;
         Trap trap{begin, end, first, last, 0, 0, std::vector<std::uint8_t>((last - first) / PageBytes, 0)};
         const std::lock_guard lock(_lock);
-        if (held()) return true;
+        if (const auto found = held(); found != _traps.end()) return closeOpened(*found);
         for (const auto& [hostBegin, hostEnd] : _hostWrites)
             if (hostBegin < last && first < hostEnd) return false;
         if (std::any_of(_traps.begin(), _traps.end(), [&](const Trap& other) { return other.first < last && first < other.last; })) return false;
@@ -2131,6 +2131,7 @@ public:
                 for (auto& trap : _traps)
                     if (trap.first <= page && page < trap.last) trap.open[(page - trap.first) / PageBytes] = 1;
                 ++_generation;
+                _dropped.fetch_add(1, std::memory_order_release);
                 return protect(page, page + PageBytes, PAGE_READWRITE);
             }
         }
@@ -2356,6 +2357,23 @@ private:
             ++it;
         }
         ++_generation;
+    }
+
+    bool closeOpened(Trap& trap) {
+        bool all = true;
+        bool changed = false;
+        for (std::size_t page = 0; page < trap.open.size(); ++page) {
+            if (trap.open[page] == 0) continue;
+            const auto at = trap.first + page * PageBytes;
+            if (!protect(at, at + PageBytes, PAGE_NOACCESS)) {
+                all = false;
+                continue;
+            }
+            trap.open[page] = 0;
+            changed = true;
+        }
+        if (changed) ++_generation;
+        return all;
     }
 
     static void closeAgain(std::uintptr_t page) noexcept {

@@ -286,6 +286,23 @@ void CheckBypassOnly() {
     Require(Protection(region.base + Page) == PAGE_READWRITE, "a resolved trap did not give back the page a bypass left trapped");
 }
 
+void CheckRearm() {
+    GuestWriteWatchSetReadTrapBypass_nid_postfix(+[] { return bypassing; });
+    Region region(Block);
+    Require(GuestWriteWatchTrapReads_nid_postfix(region.Address(), 2 * Page), "a read-write range was not trapped");
+    const auto held = GuestWriteWatchReadTrapGeneration_nid_postfix();
+    std::thread reader([&] {
+        bypassing = true;
+        static_cast<void>(static_cast<volatile std::uint8_t*>(region.base)[3]);
+    });
+    reader.join();
+    Require(Protection(region.base) == PAGE_READWRITE, "a read by a bypassing thread did not open its page");
+    Require(GuestWriteWatchReadTrapGeneration_nid_postfix() != held, "a bypass that opened a page kept the generation");
+    Require(GuestWriteWatchTrapReads_nid_postfix(region.Address(), 2 * Page), "setting a held trap again failed");
+    Require(Protection(region.base) == PAGE_NOACCESS, "setting a held trap again left the page a bypass opened accessible");
+    Require(region.ReadFromThread(3) == Stored, "a read after the trap was set again did not see the resolver's store");
+}
+
 std::vector<std::uintptr_t> Written(const Region& region, std::size_t pages) {
     std::vector<void*> written(pages);
     ULONG_PTR count = written.size();
@@ -456,6 +473,7 @@ int main(int argc, char** argv) {
         else if (mode == "store") CheckStore();
         else if (mode == "bypassonly") CheckBypassOnly();
         else if (mode == "releasewatch") CheckReleaseWatch();
+        else if (mode == "rearm") CheckRearm();
         else throw std::runtime_error("unknown mode");
         return 0;
     } catch (const std::exception& error) {
