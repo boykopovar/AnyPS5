@@ -21,7 +21,7 @@
 #include <mutex>
 #include <unordered_map>
 #include <windows.h>
-#include <psapi.h>
+#include <winternl.h>
 #elif defined(__APPLE__)
 #include <dlfcn.h>
 #include <mach-o/getsect.h>
@@ -44,6 +44,22 @@ std::mutex unwindImagesMutex;
 std::unordered_map<std::uintptr_t, UnwindImage>& UnwindImages() {
   static auto& images = *new std::unordered_map<std::uintptr_t, UnwindImage>();
   return images;
+}
+
+std::string MappedFileName(const void* address) {
+  using QueryFunction = LONG(NTAPI*)(HANDLE, PVOID, int, PVOID, SIZE_T, SIZE_T*);
+  static const auto query = reinterpret_cast<QueryFunction>(reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQueryVirtualMemory")));
+  if (query == nullptr) throw std::runtime_error("sceKernelGetModuleInfoForUnwind: ntdll.dll has no NtQueryVirtualMemory");
+  constexpr int memoryMappedFilenameInformation = 2;
+  std::vector<std::uint64_t> buffer((sizeof(UNICODE_STRING) + 32768 * sizeof(wchar_t)) / sizeof(std::uint64_t) + 1);
+  if (query(GetCurrentProcess(), const_cast<void*>(address), memoryMappedFilenameInformation, buffer.data(), buffer.size() * sizeof(std::uint64_t), nullptr) < 0) return {};
+  const auto* name = reinterpret_cast<const UNICODE_STRING*>(buffer.data());
+  const int characters = name->Length / sizeof(wchar_t);
+  if (characters == 0) return {};
+  const int bytes = WideCharToMultiByte(CP_ACP, 0, name->Buffer, characters, nullptr, 0, nullptr, nullptr);
+  std::string result(static_cast<std::size_t>(bytes), '\0');
+  if (bytes == 0 || WideCharToMultiByte(CP_ACP, 0, name->Buffer, characters, result.data(), bytes, nullptr, nullptr) != bytes) return {};
+  return result;
 }
 
 void WriteUnwindInfo(const UnwindImage& image, const std::uint8_t* base, ModuleInfoForUnwind* info) {
@@ -76,9 +92,7 @@ void FillUnwindImage(void* allocationBase, ModuleInfoForUnwind* info) {
   UnwindImage fresh;
   fresh.size = nt->OptionalHeader.SizeOfImage;
   fresh.hasTables = EhFrame::ReadEhmeta(key, *nt, "sceKernelGetModuleInfoForUnwind", fresh.tables);
-  char path[4096] = {};
-  const DWORD length = GetMappedFileNameA(GetCurrentProcess(), allocationBase, path, sizeof(path) - 1);
-  fresh.name.assign(path, length);
+  fresh.name = MappedFileName(allocationBase);
   std::lock_guard lock(unwindImagesMutex);
   const auto& image = UnwindImages().insert_or_assign(key, std::move(fresh)).first->second;
   WriteUnwindInfo(image, base, info);
@@ -119,6 +133,7 @@ extern "C" void ForgetUnloadedUnwindImages_nid_no_patch() {
 namespace {
 struct ImageSearch {
   std::uint64_t address;
+  bool found;
   bool relinked;
 };
 
@@ -132,14 +147,15 @@ int FindRelinkedImage(dl_phdr_info* image, std::size_t, void* data) {
   }
   if (!contains) return 0;
   const std::string_view name = image->dlpi_name != nullptr ? image->dlpi_name : "";
+  search.found = true;
   search.relinked = name.empty() || name.ends_with(".guest.prx");
   return 1;
 }
 
-bool IsRelinkedImage(std::uint64_t address) {
-  ImageSearch search{address, false};
+ImageSearch FindLoadedImage(std::uint64_t address) {
+  ImageSearch search{address, false, false};
   dl_iterate_phdr(FindRelinkedImage, &search);
-  return search.relinked;
+  return search;
 }
 
 void FillGuestUnwindInfo(std::uint64_t address, ModuleInfoForUnwind* info) {
@@ -176,22 +192,17 @@ int FindModuleInfoForUnwind(uint64_t addr, ModuleInfoForUnwind* info) {
 #if defined(_WIN32)
   if (FillKnownUnwindImage(addr, info)) return 0;
   MEMORY_BASIC_INFORMATION mbi{};
-  if (!VirtualQuery(reinterpret_cast<LPCVOID>(addr), &mbi, sizeof(mbi))) return SCE_KERNEL_ERROR_ESRCH;
+  if (!VirtualQuery(reinterpret_cast<LPCVOID>(addr), &mbi, sizeof(mbi)) || mbi.Type != MEM_IMAGE) return SCE_KERNEL_ERROR_ESRCH;
+  HMODULE module = nullptr;
+  if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+      reinterpret_cast<LPCWSTR>(addr), &module) || module != mbi.AllocationBase) return SCE_KERNEL_ERROR_ESRCH;
   info->st_size = sizeof(ModuleInfoForUnwind);
   info->eh_frame_hdr_addr = 0;
   info->eh_frame_addr = 0;
   info->eh_frame_size = 0;
   info->seg0_addr = reinterpret_cast<std::uint64_t>(mbi.BaseAddress);
   info->seg0_size = mbi.RegionSize;
-  if (mbi.Type == MEM_IMAGE) {
-    FillUnwindImage(mbi.AllocationBase, info);
-    return 0;
-  }
-  char path[4096] = {};
-  const DWORD len = GetMappedFileNameA(GetCurrentProcess(), mbi.BaseAddress, path, sizeof(path) - 1);
-  path[len] = '\0';
-  std::strncpy(info->name, path, sizeof(info->name) - 1);
-  info->name[sizeof(info->name) - 1] = '\0';
+  FillUnwindImage(mbi.AllocationBase, info);
   return 0;
 #elif defined(__APPLE__)
   struct Search {
@@ -252,6 +263,8 @@ int FindModuleInfoForUnwind(uint64_t addr, ModuleInfoForUnwind* info) {
   info->seg0_size = textSize;
   return 0;
 #else
+  const auto image = FindLoadedImage(addr);
+  if (!image.found) return SCE_KERNEL_ERROR_ESRCH;
   const auto mapping = HostMapping::Find(addr, "sceKernelGetModuleInfoForUnwind");
   if (!mapping) return SCE_KERNEL_ERROR_ESRCH;
   info->st_size = sizeof(ModuleInfoForUnwind);
@@ -262,7 +275,7 @@ int FindModuleInfoForUnwind(uint64_t addr, ModuleInfoForUnwind* info) {
   info->eh_frame_size = 0;
   info->seg0_addr = mapping->start;
   info->seg0_size = mapping->end - mapping->start;
-  if (IsRelinkedImage(addr)) FillGuestUnwindInfo(addr, info);
+  if (image.relinked) FillGuestUnwindInfo(addr, info);
   return 0;
 #endif
 }
