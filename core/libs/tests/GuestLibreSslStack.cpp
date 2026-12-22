@@ -10,6 +10,7 @@
 #include <cstring>
 #include <source_location>
 #include <stdexcept>
+#include <string_view>
 #include <vector>
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -30,9 +31,10 @@ static void Require(bool condition, std::source_location location = std::source_
     std::abort();
 }
 
-template<typename TAction> static void RequireThrows(TAction action, std::source_location location = std::source_location::current()) {
-    try { action(); } catch (const std::exception&) { return; }
-    Require(false, location);
+template<typename TAction> static void RequireFaults(TAction action, std::source_location location = std::source_location::current()) {
+    bool faulted = false;
+    try { action(); } catch (const std::runtime_error& error) { faulted = std::string_view(error.what()).find("faults on") != std::string_view::npos; }
+    Require(faulted, location);
 }
 
 static std::vector<void*> freed;
@@ -89,7 +91,7 @@ static void TestValue() {
     Require(sk_value_nid_postfix(&stack, 0) == nullptr);
     LibreSslStack detached {2, nullptr, 0, 0, nullptr};
     Require(sk_value_nid_postfix(&detached, 2) == nullptr);
-    RequireThrows([&] { sk_value_nid_postfix(&detached, 1); });
+    RequireFaults([&] { sk_value_nid_postfix(&detached, 1); });
 }
 
 static void TestPop() {
@@ -107,7 +109,7 @@ static void TestPop() {
     stack.num = -2;
     Require(sk_pop_nid_postfix(&stack) == nullptr && sk_num_nid_postfix(&stack) == -2);
     LibreSslStack detached {2, nullptr, 0, 0, nullptr};
-    RequireThrows([&] { sk_pop_nid_postfix(&detached); });
+    RequireFaults([&] { sk_pop_nid_postfix(&detached); });
     Require(detached.num == 2);
 }
 
@@ -156,7 +158,7 @@ static void TestPopFree() {
     Require(released.empty());
 
     stack = NewStack({&first, &second}, 2);
-    RequireThrows([&] { sk_pop_free_nid_postfix(stack, nullptr); });
+    RequireFaults([&] { sk_pop_free_nid_postfix(stack, nullptr); });
     stack->data[0] = nullptr;
     stack->data[1] = nullptr;
     sk_pop_free_nid_postfix(stack, nullptr);

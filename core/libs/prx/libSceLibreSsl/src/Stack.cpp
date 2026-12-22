@@ -2,8 +2,6 @@
 #include "prx/libc/include/Api.hpp"
 #include <cerrno>
 #include <cstddef>
-#include <stdexcept>
-#include <string>
 #include "prx/libc/include/General.hpp"
 
 static_assert(sizeof(LibreSslStack) == 32);
@@ -33,7 +31,7 @@ void StoreCountPreservingErrno(LibreSslStack* stack, int count, const char* func
 }
 
 char** Elements(const LibreSslStack& stack, const char* function) {
-    if (!stack.data) throw std::invalid_argument(std::string(function) + ": null element array");
+    if (!stack.data) GuestFault_nid_no_patch(function);
     return stack.data;
 }
 
@@ -69,7 +67,7 @@ void APS5_VABI sk_pop_free_nid_postfix(LibreSslStack* stack, StackElementFree re
         for (int index = 0; index < CopyGuestInPreservingErrno(stack, __func__).num; ++index) {
             char* const element = CopyGuestInPreservingErrno(elements + index, __func__);
             if (!element) continue;
-            if (!release) throw std::invalid_argument(std::string(__func__) + ": null free function");
+            if (!release) GuestFault_nid_no_patch(__func__);
             release(element);
         }
     }
