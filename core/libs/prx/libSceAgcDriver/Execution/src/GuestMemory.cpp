@@ -3837,9 +3837,10 @@ bool WrittenSince(std::uint64_t address, std::size_t bytes, std::uint64_t genera
     return false;
 }
 
-bool ChangedBlocks(std::uint64_t address, std::size_t bytes, std::span<const std::uint64_t> generations, std::span<std::uint8_t> changed, std::span<std::uint8_t> cpu) {
+bool ChangedBlocks(std::uint64_t address, std::size_t bytes, std::span<const std::uint64_t> generations, std::span<std::uint8_t> changed, std::span<std::uint8_t> cpu, std::uint64_t* observedGeneration) {
     std::fill(changed.begin(), changed.end(), BlockWritten);
     std::fill(cpu.begin(), cpu.end(), std::uint8_t{1});
+    if (observedGeneration != nullptr) *observedGeneration = 0;
     auto& tracker = Tracker();
     const auto lock = lockTracker(tracker);
     tracker.initialize();
@@ -3853,7 +3854,23 @@ bool ChangedBlocks(std::uint64_t address, std::size_t bytes, std::span<const std
         changed[k] = generation == 0 || tracker.stampOf(block) > generation ? BlockWritten : BlockUnchanged;
         if (k < cpu.size()) cpu[k] = generation == 0 || tracker.cpuStampOf(block) > generation ? 1 : 0;
     }
+    if (observedGeneration != nullptr) *observedGeneration = tracker.generation.load(std::memory_order_relaxed);
     return true;
+}
+
+void BlocksUnchangedSince(std::span<const UnchangedQuery> queries, std::span<std::uint8_t> unchanged) {
+    std::fill(unchanged.begin(), unchanged.end(), std::uint8_t{0});
+    if (queries.empty()) return;
+    auto& tracker = Tracker();
+    const auto lock = lockTracker(tracker);
+    tracker.initialize();
+    if (!tracker.watched) return;
+    const auto n = std::min(queries.size(), unchanged.size());
+    for (std::size_t i = 0; i < n; ++i) {
+        const auto& [address, bytes, generation] = queries[i];
+        if (generation == 0 || bytes == 0 || !tracker.covers(address, bytes)) continue;
+        unchanged[i] = tracker.unchanged(tracker.blockOf(address), tracker.blockOf(address + bytes - 1), generation) ? 1 : 0;
+    }
 }
 
 namespace {
