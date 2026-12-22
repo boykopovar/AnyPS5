@@ -1349,7 +1349,8 @@ std::uint64_t validTail(const std::filesystem::path& path, std::uint64_t from, s
 struct ReplayCounters {
     std::atomic<std::uint64_t> graphics{0}, compute{0}, present{0}, skipped{0}, rejected{0}, failed{0};
     std::atomic<std::uint64_t> held{0}, heldPeak{0};
-    std::atomic<std::uint32_t> threads{0};
+    std::atomic<std::uint64_t> total{0}, done{0};
+    std::atomic<std::uint32_t> threads{0}, running{0};
     std::atomic<double> ms{0};
 };
 
@@ -1370,6 +1371,7 @@ public:
         started = std::chrono::steady_clock::now();
         replayCounters().threads.store(threads, std::memory_order_relaxed);
         replayCounters().heldPeak.store(0, std::memory_order_relaxed);
+        replayCounters().running.fetch_add(1, std::memory_order_relaxed);
         workers.reserve(threads);
         for (unsigned index = 0; index < threads; ++index) workers.push_back(Libc::StartHostThread([this] { run(); }));
     }
@@ -1421,6 +1423,8 @@ private:
                     journal.entries = std::move(kept);
                 }
                 loaded = std::move(journal);
+                loadedEntries = loaded.entries.size();
+                replayCounters().total.fetch_add(loadedEntries, std::memory_order_relaxed);
             } catch (const std::exception& error) {
                 std::fprintf(stderr, "[pipeline-journal] cannot load %s: %s\n", Journal::Instance().Path().string().c_str(), error.what());
             }
@@ -1436,11 +1440,15 @@ private:
                 static std::atomic<std::uint64_t> reported{0};
                 if (reported.fetch_add(1) < 8) std::fprintf(stderr, "[pipeline-journal] replay failed: %s\n", error.what());
             }
+            processed.fetch_add(1, std::memory_order_relaxed);
+            replayCounters().done.fetch_add(1, std::memory_order_relaxed);
         }
         if (active.fetch_sub(1, std::memory_order_acq_rel) == 1) {
             loaded = LoadedJournal{};
             const auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
             replayCounters().ms.store(ms, std::memory_order_relaxed);
+            replayCounters().done.fetch_add(loadedEntries - processed.load(std::memory_order_relaxed), std::memory_order_relaxed);
+            replayCounters().running.fetch_sub(1, std::memory_order_relaxed);
             finished.store(true, std::memory_order_release);
             ReportPipelineJournal();
         }
@@ -1542,6 +1550,8 @@ private:
     std::once_flag loadOnce;
     LoadedJournal loaded;
     std::atomic<std::size_t> cursor{0};
+    std::atomic<std::size_t> processed{0};
+    std::size_t loadedEntries = 0;
     std::atomic<unsigned> active{0};
     std::atomic<bool> finished{false};
     std::atomic<bool> cancelled{false};
@@ -1672,6 +1682,11 @@ std::filesystem::path PipelineJournalPath() {
     return Journal::Instance().Path();
 }
 
+PipelineJournalReplayProgress PipelineJournalReplayed() {
+    const auto& replay = replayCounters();
+    return {replay.done.load(std::memory_order_relaxed), replay.total.load(std::memory_order_relaxed), replay.running.load(std::memory_order_relaxed)};
+}
+
 PipelineJournalCounters PipelineJournalTotals() {
     auto totals = Journal::Instance().Totals();
     const auto& replay = replayCounters();
@@ -1702,8 +1717,15 @@ static std::filesystem::path NativeJournalPath(const std::filesystem::path& path
 #endif
 }
 
-std::vector<JournalComputePipeline> ReadJournalComputePipelines(const std::filesystem::path& requested) {
-    const auto path = NativeJournalPath(requested);
+namespace {
+
+struct ComputeJournalScan {
+    std::uint64_t sourceVersion = 0;
+    bool complete = false;
+    std::vector<JournalComputePipeline> pipelines;
+};
+
+ComputeJournalScan readComputeJournal(const std::filesystem::path& path, bool sameSourceVersion) {
     Require(std::filesystem::is_regular_file(path), "the pipeline journal is not a regular file");
     std::ifstream file(path, std::ios::binary | std::ios::ate);
     Require(file.good(), "cannot open the pipeline journal");
@@ -1714,10 +1736,11 @@ std::vector<JournalComputePipeline> ReadJournalComputePipelines(const std::files
     FileHeader header{};
     file.read(reinterpret_cast<char*>(&header), sizeof(header));
     Require(file.gcount() == sizeof(header) && header.magic == FileMagic, "not a pipeline journal");
-    Require(header.format == FileFormat && header.runtimeAbi == ShaderRecompiler::RuntimeAbi::Version && header.sourceVersion == ShaderRecompiler::ShaderDiskCache::SourceVersion(), "the pipeline journal was written by another build");
+    Require(header.format == FileFormat && header.runtimeAbi == ShaderRecompiler::RuntimeAbi::Version && (!sameSourceVersion || header.sourceVersion == ShaderRecompiler::ShaderDiskCache::SourceVersion()), "the pipeline journal was written by another build");
     std::map<ShaderRecompiler::PipelineIdentity, JournalComputePipeline> modules;
     std::set<std::pair<ShaderRecompiler::PipelineIdentity, bool>> finished;
     auto cursor = padded(sizeof(FileHeader));
+    bool validRecords = true;
     for (; cursor <= size && size - cursor >= sizeof(RecordHeader);) {
         RecordHeader record{};
         file.seekg(static_cast<std::streamoff>(cursor), std::ios::beg);
@@ -1741,22 +1764,55 @@ std::vector<JournalComputePipeline> ReadJournalComputePipelines(const std::files
                 modules.try_emplace(identity, JournalComputePipeline{identity, false, payloadOffset, record.payloadBytes, record.payloadHash, bytes, header.device});
             }
         } else if (record.kind == ComputeRecord && record.payloadBytes == 17u) {
+            validRecords &= std::to_integer<std::uint8_t>(payload[16]) <= 1u;
             Reader reader(payload);
             const ShaderRecompiler::PipelineIdentity identity{reader.U64(), reader.U64()};
             const bool pushConstants = reader.Bool();
             if (reader.Done()) finished.emplace(identity, pushConstants);
+        } else if (record.kind == ComputeRecord) {
+            validRecords = false;
         }
         cursor = padded(payloadOffset + record.payloadBytes);
     }
-    Require(cursor == size, "the pipeline journal scan was incomplete");
-    std::vector<JournalComputePipeline> result;
+    ComputeJournalScan result{header.sourceVersion, validRecords && cursor == size, {}};
     for (const auto& [identity, pushConstants] : finished) {
         const auto module = modules.find(identity);
-        Require(module != modules.end(), "a recorded compute pipeline has no module");
-        result.push_back(module->second);
-        result.back().pushConstants = pushConstants;
+        if (module == modules.end()) {
+            result.complete = false;
+            continue;
+        }
+        result.pipelines.push_back(module->second);
+        result.pipelines.back().pushConstants = pushConstants;
     }
     return result;
+}
+
+}
+
+std::vector<JournalComputePipeline> ReadJournalComputePipelines(const std::filesystem::path& path) {
+    auto scan = readComputeJournal(NativeJournalPath(path), true);
+    Require(scan.complete, "the pipeline journal scan was incomplete");
+    return std::move(scan.pipelines);
+}
+
+std::optional<JournalComputeRecipes> ReadJournalComputeRecipes(const std::filesystem::path& path) {
+    try {
+#ifdef _WIN32
+        std::error_code error;
+        const auto native = ShaderRecompiler::NativeCachePath_nid_no_patch(path, error);
+        if (error) return std::nullopt;
+#else
+        const auto& native = path;
+#endif
+        const auto scan = readComputeJournal(native, false);
+        if (!scan.complete) return std::nullopt;
+        JournalComputeRecipes recipes{scan.sourceVersion, {}};
+        recipes.keys.reserve(scan.pipelines.size());
+        for (const auto& pipeline : scan.pipelines) recipes.keys.emplace_back(pipeline.identity, pipeline.pushConstants);
+        return recipes;
+    } catch (const std::exception&) {
+        return std::nullopt;
+    }
 }
 
 std::shared_ptr<const ShaderRecompiler::RecompileResult> ReadJournalComputeModule(const std::filesystem::path& requested, const JournalComputePipeline& pipeline) {

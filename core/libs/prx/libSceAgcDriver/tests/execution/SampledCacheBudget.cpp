@@ -2234,12 +2234,13 @@ int main(int argc, char** argv) {
         const bool disableStorageImageMultisample = mode == "without-storage-image-multisample";
         const bool recover = mode == "recover-sampled" || mode == "recover-storage" || mode == "recover-srgb" || mode == "recover-repack";
         const bool largeSurfaces = recover || mode == "surface-import";
+        const char* auditInterval = mode == "collect-refusals" ? "0" : "250";
 #ifdef _WIN32
         if (!memory && mode != "budget-report-age") _putenv_s("APS5_TEXTURE_CACHE_MIB", largeSurfaces ? "16" : "1");
-        if (std::getenv("APS5_TEMPLATE_AUDIT_MS") == nullptr) _putenv_s("APS5_TEMPLATE_AUDIT_MS", "250");
+        if (std::getenv("APS5_TEMPLATE_AUDIT_MS") == nullptr) _putenv_s("APS5_TEMPLATE_AUDIT_MS", auditInterval);
 #else
         if (!memory && mode != "budget-report-age") setenv("APS5_TEXTURE_CACHE_MIB", largeSurfaces ? "16" : "1", 1);
-        setenv("APS5_TEMPLATE_AUDIT_MS", "250", 0);
+        setenv("APS5_TEMPLATE_AUDIT_MS", auditInterval, 0);
 #endif
         std::unique_ptr<Device> device;
         try {

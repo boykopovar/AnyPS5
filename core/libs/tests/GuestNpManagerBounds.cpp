@@ -10,6 +10,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <source_location>
+#include <stdexcept>
+#include <string>
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -322,6 +324,77 @@ void TestPremiumParameterAndUriBounds(const GuardSpan& guard, const GuardSpan& m
     Require(sceNpDeleteRequest(reqId) == 0);
 }
 
+struct ContentRestrictionFields {
+    std::uint64_t size;
+    std::int8_t defaultAgeRestriction;
+    std::uint8_t padding[3];
+    std::int32_t ageRestrictionCount;
+    const void* ageRestrictions;
+};
+static_assert(sizeof(ContentRestrictionFields) == 0x18);
+
+bool FaultsAsGuestFault(const NpContentRestriction* restriction) {
+    try {
+        static_cast<void>(sceNpSetContentRestriction(restriction));
+    } catch (const std::runtime_error& error) {
+        return std::string(error.what()).starts_with("sceNpSetContentRestriction called with an input the console module faults on");
+    }
+    return false;
+}
+
+void TestContentRestrictionGuestReads(const GuardSpan& guard) {
+    const std::uint8_t ages[8]{};
+    ContentRestrictionFields valid{sizeof(ContentRestrictionFields), 12, {}, 2, ages};
+
+    guard.FillWritable();
+    auto* exact = guard.ExactEnd<ContentRestrictionFields>();
+    *exact = valid;
+    Require(sceNpSetContentRestriction(reinterpret_cast<const NpContentRestriction*>(exact)) == 0);
+
+    errno = 71;
+    Require(FaultsAsGuestFault(reinterpret_cast<const NpContentRestriction*>(0x10)));
+    Require(errno == 71);
+
+    errno = 71;
+    Require(FaultsAsGuestFault(reinterpret_cast<const NpContentRestriction*>(guard.base + guard.WritableBytes())));
+    Require(errno == 71);
+
+    guard.FillWritable();
+    auto* crossing = guard.CrossingGuard<ContentRestrictionFields>();
+    std::memcpy(crossing, &valid, sizeof(valid) - 1);
+    errno = 71;
+    Require(FaultsAsGuestFault(reinterpret_cast<const NpContentRestriction*>(crossing)));
+    Require(errno == 71);
+
+    guard.FillWritable();
+    auto* sizeOnly = reinterpret_cast<std::uint64_t*>(guard.base + guard.WritableBytes() - sizeof(std::uint64_t));
+    *sizeOnly = sizeof(ContentRestrictionFields) + 8;
+    Require(sceNpSetContentRestriction(reinterpret_cast<const NpContentRestriction*>(sizeOnly)) == InvalidSize);
+
+    *sizeOnly = sizeof(ContentRestrictionFields);
+    errno = 71;
+    Require(FaultsAsGuestFault(reinterpret_cast<const NpContentRestriction*>(sizeOnly)));
+    Require(errno == 71);
+
+    guard.FillWritable();
+    auto* readOnlyFields = guard.ExactEnd<ContentRestrictionFields>();
+    *readOnlyFields = valid;
+#ifdef _WIN32
+    DWORD previous = 0;
+    Require(VirtualProtect(guard.base, guard.WritableBytes(), PAGE_READONLY, &previous) != 0);
+#else
+    Require(mprotect(guard.base, guard.WritableBytes(), PROT_READ) == 0);
+#endif
+    errno = 71;
+    Require(sceNpSetContentRestriction(reinterpret_cast<const NpContentRestriction*>(readOnlyFields)) == 0);
+    Require(errno == 71);
+#ifdef _WIN32
+    Require(VirtualProtect(guard.base, guard.WritableBytes(), PAGE_READWRITE, &previous) != 0);
+#else
+    Require(mprotect(guard.base, guard.WritableBytes(), PROT_READ | PROT_WRITE) == 0);
+#endif
+}
+
 }
 
 int main() {
@@ -331,5 +404,6 @@ int main() {
     TestScalarOutputBounds(guard, ro);
     TestStructAndFixedBufferBounds(guard, ro);
     TestPremiumParameterAndUriBounds(guard, multiGuard, ro);
+    TestContentRestrictionGuestReads(guard);
     return 0;
 }
