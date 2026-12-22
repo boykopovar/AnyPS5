@@ -34,6 +34,7 @@ struct TableEntry {
     std::vector<ShaderRecompiler::BdaAbi::Range> ranges;
     std::weak_ptr<Buffer> buffer;
     std::uint32_t writtenWords;
+    bool trackWrites;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> spaceKeys;
 };
 
@@ -471,6 +472,7 @@ void BdaResources::Retable(const Context& context, const GuestBufferMemory& memo
 }
 
 void BdaResources::takeTable(const Context& context, const GuestBufferMemory& memory) {
+    const bool trackWrites = memory.AllowsAddressStores();
     const auto cached = memory.CachedAddressTable();
     std::vector<ShaderRecompiler::BdaAbi::Range> built;
     if (!cached.has_value()) built = memory.AddressRanges();
@@ -486,7 +488,7 @@ void BdaResources::takeTable(const Context& context, const GuestBufferMemory& me
         }
         for (auto it = cache.entries.begin(); it != cache.entries.end(); ++it) {
             const auto key = std::pair{serial, guardSerial};
-            if (std::find(it->spaceKeys.begin(), it->spaceKeys.end(), key) == it->spaceKeys.end()) continue;
+            if (it->trackWrites != trackWrites || std::find(it->spaceKeys.begin(), it->spaceKeys.end(), key) == it->spaceKeys.end()) continue;
             if (auto shared = it->buffer.lock(); shared != nullptr) {
                 tableBytes = shared->Bytes().size();
                 tableGuardSerial = guardSerial;
@@ -523,7 +525,7 @@ void BdaResources::takeTable(const Context& context, const GuestBufferMemory& me
             // Compare the hash before taking a strong reference: locking a non-matching entry's
             // buffer could make this thread its last owner (a concurrent reap releasing it) and
             // run the pool release under the cache mutex; expired() takes no reference.
-            if (it->hash != hash) {
+            if (it->trackWrites != trackWrites || it->hash != hash) {
                 if (it->buffer.expired()) {
                     it = cache.entries.erase(it);
                 } else {
@@ -555,15 +557,20 @@ void BdaResources::takeTable(const Context& context, const GuestBufferMemory& me
         }
     }
     Require(ShaderRecompiler::BdaAbi::RangesOrdered(ranges.data(), ranges.size()), "BDA table ranges do not ascend by begin");
-    std::vector<ShaderRecompiler::BdaAbi::Range> annotated(ranges.begin(), ranges.end());
-    ShaderRecompiler::BdaAbi::WrittenAssignment assignment{};
-    Require(ShaderRecompiler::BdaAbi::AssignWrittenBlocks(annotated.data(), annotated.size(), &assignment), "BDA written-page record exceeds the Vulkan storage buffer range");
-    writtenWords = assignment.words;
-    noteTableAssignment(annotated.size(), assignment);
+    std::vector<ShaderRecompiler::BdaAbi::Range> annotated;
+    writtenWords = 0;
+    if (trackWrites) {
+        annotated.assign(ranges.begin(), ranges.end());
+        ShaderRecompiler::BdaAbi::WrittenAssignment assignment{};
+        Require(ShaderRecompiler::BdaAbi::AssignWrittenBlocks(annotated.data(), annotated.size(), &assignment), "BDA written-page record exceeds the Vulkan storage buffer range");
+        writtenWords = assignment.words;
+        noteTableAssignment(annotated.size(), assignment);
+    }
+    const auto& uploaded = trackWrites ? annotated : ranges;
     table = std::make_shared<Buffer>(context, tableBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
     const ShaderRecompiler::BdaAbi::Header header{ShaderRecompiler::BdaAbi::Version, static_cast<std::uint32_t>(ranges.size()), sizeof(ShaderRecompiler::BdaAbi::Range), 0};
     std::memcpy(table->Bytes().data(), &header, sizeof(header));
-    if (!annotated.empty()) std::memcpy(table->Bytes().data() + sizeof(header), annotated.data(), annotated.size() * sizeof(annotated.front()));
+    if (!uploaded.empty()) std::memcpy(table->Bytes().data() + sizeof(header), uploaded.data(), uploaded.size() * sizeof(uploaded.front()));
     if (tableCacheEnabled()) {
         std::lock_guard lock(cache.mutex);
         ++cache.misses;
@@ -572,7 +579,7 @@ void BdaResources::takeTable(const Context& context, const GuestBufferMemory& me
             cache.device = context.device;
         }
         auto cachedRanges = filtered.has_value() ? std::move(*filtered) : cached.has_value() ? *cached->ranges : std::move(built);
-        cache.entries.push_front({hash, std::move(cachedRanges), table, writtenWords, {}});
+        cache.entries.push_front({hash, std::move(cachedRanges), table, writtenWords, trackWrites, {}});
         if (serial != 0) cache.entries.front().spaceKeys.emplace_back(serial, guardSerial);
         while (cache.entries.size() > tableCacheEntries()) cache.entries.pop_back();
     }

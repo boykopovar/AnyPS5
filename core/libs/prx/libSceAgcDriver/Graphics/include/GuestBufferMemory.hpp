@@ -467,6 +467,7 @@ public:
     bool WasEvicted(std::uint64_t address) const;
     void RecordEvicted(std::uint64_t address);
     void AllowAddressStores() { addressStores = true; }
+    bool AllowsAddressStores() const { return addressStores; }
     void AllowShadowOverlay() { shadowOverlayAllowed = true; }
     bool HasShadowOverlays() const { return !shadowOverlays.empty(); }
     void FilterShadowOverlayWrites(std::span<const std::pair<std::uint64_t, std::uint64_t>> pages) const;

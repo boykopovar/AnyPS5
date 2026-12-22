@@ -543,6 +543,33 @@ void spaceWritableWritesTests(const Context& context) {
         if (range.begin == writableBegin) Require((range.permissions & ShaderRecompiler::BdaAbi::Write) != 0u, "the writable import lost its write permission");
         if (range.begin == readOnlyBegin) Require((range.permissions & ShaderRecompiler::BdaAbi::Write) == 0u, "the read-only import gained write permission");
     }
+    const auto bind = [&](bool stores) {
+        namespace Abi = ShaderRecompiler::BdaAbi;
+        GuestBufferMemory leased(importing);
+        if (stores) leased.AllowAddressStores();
+        leased.AcquireRegistered();
+        leased.Upload(true);
+        auto resources = std::make_unique<BdaResources>(importing, leased);
+        const auto bytes = resources->TableBytes();
+        bool found = false;
+        for (auto offset = sizeof(Abi::Header); offset + sizeof(Abi::Range) <= bytes.size(); offset += sizeof(Abi::Range)) {
+            Abi::Range range{};
+            std::memcpy(&range, bytes.data() + offset, sizeof(range));
+            if (range.begin != writableBegin) continue;
+            Require((range.permissions & Abi::Write) != 0, "BDA table dropped the writable import's permission");
+            Require((range.written != 0) == stores, "BDA write tracking does not match the shader's address stores");
+            found = true;
+        }
+        Require(found, "BDA table lost the writable import");
+        Require(resources->Fault().range >= Abi::FaultBufferBytes, "BDA fault slot lost its guard fields");
+        leased.WriteBack();
+        return resources;
+    };
+    {
+        const auto reader = bind(false);
+        const auto writer = bind(true);
+        bind(false);
+    }
     change(writable, false, true);
     change(readOnly, false, false);
     ::operator delete(writable, std::align_val_t{piece});
