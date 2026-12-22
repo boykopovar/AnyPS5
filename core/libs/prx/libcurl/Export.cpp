@@ -486,7 +486,14 @@ long SaturatedLong(int64_t value) {
 }
 
 long MaskLong(int64_t value) {
-    return static_cast<long>((value & LONG_MAX) | (value < 0 ? LONG_MIN : 0));
+    constexpr long unassignedBit = 1L << 30;
+    const auto mask = static_cast<long>((value & LONG_MAX) | (value < 0 ? LONG_MIN : 0));
+    return mask == 0 && value != 0 ? unassignedBit : mask;
+}
+
+long AuthLong(int64_t value) {
+    const auto mask = static_cast<std::uint32_t>(value);
+    return static_cast<long>(mask == 0 && value != 0 ? CURLAUTH_ONLY : mask);
 }
 
 CURLcode SetEasyLong(CURL* handle, CURLoption option, int64_t value) {
@@ -501,12 +508,12 @@ CURLcode SetEasyLong(CURL* handle, CURLoption option, int64_t value) {
     case CURLOPT_ADDRESS_SCOPE:
         if (!std::in_range<std::uint32_t>(value)) return CURLE_BAD_FUNCTION_ARGUMENT;
         [[fallthrough]];
-    case CURLOPT_HTTPAUTH:
-    case CURLOPT_PROXYAUTH:
     case CURLOPT_PROTOCOLS:
     case CURLOPT_REDIR_PROTOCOLS:
     case CURLOPT_SSLVERSION:
     case CURLOPT_PROXY_SSLVERSION: return ::curl_easy_setopt(handle, option, static_cast<long>(value));
+    case CURLOPT_HTTPAUTH:
+    case CURLOPT_PROXYAUTH: return ::curl_easy_setopt(handle, option, AuthLong(value));
     case CURLOPT_ALTSVC_CTRL:
     case CURLOPT_GSSAPI_DELEGATION:
     case CURLOPT_HEADEROPT:

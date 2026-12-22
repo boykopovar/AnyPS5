@@ -433,15 +433,17 @@ static void TestMaskOptionsPastInt32(const std::string& url) {
     }
 
     const std::string cache = "/anyps5-curl-altsvc-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
-    for (const bool readOnly : {true, false}) {
+    for (const std::int64_t mask : {allBits, allBits & ~std::int64_t{CURLALTSVC_READONLYFILE}, past32Bits}) {
+        const bool readOnly = (mask & CURLALTSVC_READONLYFILE) != 0;
         auto* easy = curl_easy_init_nid_postfix();
         Require(easy != nullptr);
         Require(curl_easy_setopt_nid_postfix(easy, CURLOPT_ALTSVC, cache.c_str()) == CURLE_OK);
-        Require(curl_easy_setopt_nid_postfix(easy, CURLOPT_ALTSVC_CTRL, readOnly ? allBits : allBits & ~std::int64_t{CURLALTSVC_READONLYFILE}) == CURLE_OK);
+        Require(curl_easy_setopt_nid_postfix(easy, CURLOPT_ALTSVC_CTRL, std::int64_t{CURLALTSVC_READONLYFILE}) == CURLE_OK);
+        Require(curl_easy_setopt_nid_postfix(easy, CURLOPT_ALTSVC_CTRL, mask) == CURLE_OK);
         curl_easy_cleanup_nid_postfix(easy);
         Require(ReadGuestFile(cache).empty() == readOnly);
+        if (!readOnly) Require(remove_nid_postfix(cache.c_str()) == 0);
     }
-    Require(remove_nid_postfix(cache.c_str()) == 0);
 
     auto* easy = curl_easy_init_nid_postfix();
     Require(easy != nullptr);
@@ -449,6 +451,12 @@ static void TestMaskOptionsPastInt32(const std::string& url) {
         Require(curl_easy_setopt_nid_postfix(easy, option, past32Bits | CURL_SSLVERSION_TLSv1_2) == CURLE_OK);
         Require(curl_easy_setopt_nid_postfix(easy, option, allBits & ~std::int64_t{0xffff} | CURL_SSLVERSION_TLSv1_2) == CURLE_BAD_FUNCTION_ARGUMENT);
     }
+    for (const auto option : {CURLOPT_HTTPAUTH, CURLOPT_PROXYAUTH}) {
+        Require(curl_easy_setopt_nid_postfix(easy, option, past32Bits) == CURLE_NOT_BUILT_IN);
+        Require(curl_easy_setopt_nid_postfix(easy, option, past32Bits | CURLAUTH_BASIC) == CURLE_OK);
+        Require(curl_easy_setopt_nid_postfix(easy, option, std::int64_t{CURLAUTH_NONE}) == CURLE_OK);
+    }
+    Require(curl_easy_setopt_nid_postfix(easy, CURLOPT_ALTSVC_CTRL, std::int64_t{0}) == CURLE_BAD_FUNCTION_ARGUMENT);
     for (const auto option : {CURLOPT_POSTREDIR, CURLOPT_GSSAPI_DELEGATION}) {
         Require(curl_easy_setopt_nid_postfix(easy, option, -past32Bits) == CURLE_BAD_FUNCTION_ARGUMENT);
     }
