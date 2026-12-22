@@ -4301,10 +4301,6 @@ int main(int argc, char** argv) {
     CheckEpollIdent();
     CheckEmptyDatagramReceive();
     CheckEpollClosedStream();
-    for (const bool kernel : {false, true}) {
-        CheckEpollUnconnectedStream(2, kernel);
-        if (!ipv6Unavailable) CheckEpollUnconnectedStream(28, kernel);
-    }
     CheckConnectedStreamSendto();
     CheckTcpNoDelay();
     CheckTcpFlagOptions();
@@ -4325,6 +4321,10 @@ int main(int argc, char** argv) {
     CheckUnboundDatagramTimeoutAfterAddress();
     CheckUnspecifiedIpv6();
     if (!ipv6Unavailable) CheckIpv6SocketsAreIpv6Only();
+    for (const bool kernel : {false, true}) {
+        CheckEpollUnconnectedStream(2, kernel);
+        if (!ipv6Unavailable) CheckEpollUnconnectedStream(28, kernel);
+    }
     for (const int family : {2, 28}) {
         if (family == 28 && ipv6Unavailable) continue;
         CheckAcceptedNonblocking(family, false);
