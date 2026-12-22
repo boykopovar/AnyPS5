@@ -2,6 +2,7 @@
 #include "prx/libSceIcu/tests/RecoveredSignatureChecks.hpp"
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <cstdint>
 #include <stdexcept>
 #include <string>
@@ -21,6 +22,8 @@ using IcuRecoveredTest::Require;
 using Append = void (APS5_VABI*)(Icu::LocaleByteSink*, const char*, std::int32_t);
 
 constexpr std::int32_t IllegalArgument = 1;
+constexpr std::int32_t BufferOverflow = 15;
+constexpr std::int32_t NotTerminated = -124;
 constexpr std::int32_t ErrorWarningStart = -128;
 
 void APS5_VABI AppendBytes(Icu::LocaleByteSink* sink, const char* data, std::int32_t size);
@@ -186,6 +189,91 @@ void CheckEdges() {
     Require(status == 0);
 }
 
+void CheckToLanguageTagFailureStatus() {
+    const auto* unreadable = reinterpret_cast<const char*>(std::uintptr_t{1});
+    auto* unwritableError = reinterpret_cast<std::int32_t*>(std::uintptr_t{1});
+
+    for (const char* locale : {"@x=abc", "x-abc"}) {
+        for (const std::int8_t strict : {std::int8_t{0}, std::int8_t{1}}) {
+            for (const std::int32_t incoming : {IllegalArgument, BufferOverflow}) {
+                Sink sink;
+                std::int32_t status = incoming;
+                ulocimp_toLanguageTag_nid_postfix(locale, sink.Guest(), strict, &status);
+                Require(status == incoming && sink.bytes == "prefix:x-abc" && sink.appends == 1);
+            }
+        }
+    }
+
+    Sink nullStatusPrivateUse;
+    ulocimp_toLanguageTag_nid_postfix("@x=abc", nullStatusPrivateUse.Guest(), 1, nullptr);
+    Require(nullStatusPrivateUse.bytes == "prefix:x-abc" && nullStatusPrivateUse.appends == 1);
+
+    std::int32_t failure = IllegalArgument;
+    RequireGuestFault([&] { ulocimp_toLanguageTag_nid_postfix("@x=abc", nullptr, 0, &failure); });
+    Require(failure == IllegalArgument);
+
+    Sink invalidStrictPrivateUse;
+    std::int32_t status = BufferOverflow;
+    ulocimp_toLanguageTag_nid_postfix("@x=123456789", invalidStrictPrivateUse.Guest(), 1, &status);
+    Require(status == IllegalArgument && invalidStrictPrivateUse.bytes == "prefix:" &&
+            invalidStrictPrivateUse.appends == 0);
+    RequireGuestFault([&] { ulocimp_toLanguageTag_nid_postfix("@x=123456789", invalidStrictPrivateUse.Guest(), 1, nullptr); });
+    RequireGuestFault([&] {
+        ulocimp_toLanguageTag_nid_postfix("@x=123456789", invalidStrictPrivateUse.Guest(), 1, unwritableError);
+    });
+
+    Sink invalidLoosePrivateUse;
+    status = BufferOverflow;
+    ulocimp_toLanguageTag_nid_postfix("@x=123456789", invalidLoosePrivateUse.Guest(), 0, &status);
+    Require(status == BufferOverflow && invalidLoosePrivateUse.bytes == "prefix:" &&
+            invalidLoosePrivateUse.appends == 0);
+
+    for (const std::int8_t strict : {std::int8_t{0}, std::int8_t{1}}) {
+        Sink malformedValue;
+        status = BufferOverflow;
+        ulocimp_toLanguageTag_nid_postfix("@x=a b", malformedValue.Guest(), strict, &status);
+        Require(status == IllegalArgument && malformedValue.bytes == "prefix:" && malformedValue.appends == 0);
+    }
+
+    Sink emptyPrivateUseValue;
+    status = BufferOverflow;
+    ulocimp_toLanguageTag_nid_postfix("@x=", emptyPrivateUseValue.Guest(), 1, &status);
+    Require(status == BufferOverflow && emptyPrivateUseValue.bytes == "prefix:" && emptyPrivateUseValue.appends == 0);
+
+    std::string overlongTypeTag = "en-u-ca";
+    for (int index = 0; index < 26; ++index) overlongTypeTag += "-abcd";
+    Sink failedCanonical;
+    status = BufferOverflow;
+    ulocimp_toLanguageTag_nid_postfix(overlongTypeTag.c_str(), failedCanonical.Guest(), 0, &status);
+    Require(status == IllegalArgument && failedCanonical.bytes == "prefix:" && failedCanonical.appends == 0);
+    RequireGuestFault([&] {
+        ulocimp_toLanguageTag_nid_postfix(overlongTypeTag.c_str(), failedCanonical.Guest(), 0, nullptr);
+    });
+
+    for (const char* locale : {"en_US", "", "de_DE@collation=phonebook", "@colcaselevel=yes;x=abc"}) {
+        for (const std::int8_t strict : {std::int8_t{0}, std::int8_t{1}}) {
+            Sink skipped;
+            status = BufferOverflow;
+            ulocimp_toLanguageTag_nid_postfix(locale, skipped.Guest(), strict, &status);
+            Require(status == BufferOverflow && skipped.bytes == "prefix:" && skipped.appends == 0);
+        }
+    }
+
+    for (const char* locale : {"en_US", "@x=abc"}) {
+        Sink warningSink;
+        status = NotTerminated;
+        ulocimp_toLanguageTag_nid_postfix(locale, warningSink.Guest(), 0, &status);
+        Require(status == NotTerminated && warningSink.appends == 1);
+    }
+
+    errno = 42;
+    failure = IllegalArgument;
+    RequireGuestFault([&] { ulocimp_toLanguageTag_nid_postfix(unreadable, nullptr, 0, &failure); });
+    Require(errno == 42 && failure == IllegalArgument);
+    RequireGuestFault([&] { ulocimp_toLanguageTag_nid_postfix(unreadable, nullptr, 0, nullptr); });
+    Require(errno == 42);
+}
+
 }
 
 int main() {
@@ -194,4 +282,5 @@ int main() {
     CompareKeywordValue();
     CheckValues();
     CheckEdges();
+    CheckToLanguageTagFailureStatus();
 }

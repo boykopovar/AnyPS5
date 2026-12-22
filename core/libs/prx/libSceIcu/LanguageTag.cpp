@@ -9,6 +9,7 @@
 */
 
 #include "prx/libSceIcu/include/InventoryExports.hpp"
+#include "prx/libSceIcu/LanguageTag.hpp"
 #include "prx/libSceIcu/Status.hpp"
 #include <algorithm>
 #include <cerrno>
@@ -1194,19 +1195,10 @@ bool PrivateUseOnly(const std::string& source, const std::string& canonical, boo
 }
 
 std::string ToLanguageTag(const char* localeID, bool strict, std::int32_t& status) {
+    std::string canonical;
     std::string sink;
-    const std::string source = SourceLocale(localeID, status);
-    if (status > 0) return sink;
-    const std::string canonical = Canonical(source, status);
-    if (status > 0) return sink;
-    if (PrivateUseOnly(source, canonical, strict, sink, status)) return sink;
-    ToTag tag{canonical, strict, sink, status};
-    tag.Language();
-    tag.Script();
-    tag.Region();
-    tag.Variants();
-    tag.Keywords();
-    tag.PrivateUse();
+    if (Icu::PrepareLanguageTag(localeID, strict, canonical, sink, status)) return sink;
+    Icu::ConvertLanguageTag(canonical, strict, sink, status);
     return sink;
 }
 
@@ -1265,6 +1257,31 @@ std::int32_t Deliver(const std::string& text, char* destination, std::int32_t ca
     if (outgoing != incoming && !GuestWrite(status, &outgoing, sizeof(outgoing)))
         throw std::invalid_argument("libSceIcu: unwritable UErrorCode");
     return length;
+}
+
+}
+
+namespace Icu {
+
+bool PrepareLanguageTag(const char* locale, bool strict, std::string& canonical, std::string& output,
+                        std::int32_t& error) {
+    output.clear();
+    error = 0;
+    const std::string source = SourceLocale(locale, error);
+    if (error > 0) return true;
+    canonical = Canonical(source, error);
+    if (error > 0) return true;
+    return PrivateUseOnly(source, canonical, strict, output, error);
+}
+
+void ConvertLanguageTag(const std::string& canonical, bool strict, std::string& output, std::int32_t& status) {
+    ToTag tag{canonical, strict, output, status};
+    tag.Language();
+    tag.Script();
+    tag.Region();
+    tag.Variants();
+    tag.Keywords();
+    tag.PrivateUse();
 }
 
 }
