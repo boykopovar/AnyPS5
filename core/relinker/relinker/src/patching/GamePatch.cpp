@@ -183,6 +183,7 @@ RawValue ParseValue(const std::string_view text, const std::size_t line, const s
     if (text == "true" || text == "false") FailLine(line, "booleans are not supported", whole);
     if (text == "inf" || text == "nan" || text.front() == '+') FailLine(line, "unsupported value", whole);
     value.Number = ParseInteger(text, line, whole);
+    value.Text = std::string(text);
     return value;
 }
 

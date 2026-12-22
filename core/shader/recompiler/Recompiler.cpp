@@ -196,6 +196,15 @@ std::uint32_t NarrowReadFirstLaneExchangeBytes(const RecompileRequest& request, 
     return static_cast<std::uint32_t>((threads + waves) * 4u);
 }
 
+std::uint32_t NarrowWaveExchangeBytes(const RecompileRequest& request, const ShaderWorkgroupInputInfo& workgroup, bool computeDerivatives) {
+    const auto waveSize = request.context.waveSize;
+    const auto subgroupSize = request.target.subgroupSize;
+    if (computeDerivatives || (waveSize != 32u && waveSize != 64u) || subgroupSize <= 1u || subgroupSize >= 32u) return 0u;
+    const auto size = WorkgroupLocalSize(workgroup, false, false, 1u);
+    const std::uint64_t threads = static_cast<std::uint64_t>(size[0]) * size[1] * size[2];
+    return threads > subgroupSize && threads <= waveSize ? 64u * 4u : 0u;
+}
+
 bool BindlessLowering(const RecompileRequest& request) {
     return request.target.bindlessImages && !(request.graphics && request.graphics->mesh);
 }
@@ -408,7 +417,7 @@ IrProgram PrepareResourceProgram(const RecompileRequest& request, ShaderPreparat
             computeDerivatives = computeDerivatives || value->Opcode() == IrOpcode::ImageQueryLod;
         }
     }
-    const auto exchangeBytes = inputInfo.compute != nullptr && liveReadFirstLane ? NarrowReadFirstLaneExchangeBytes(request, *inputInfo.compute, computeDerivatives) : 0u;
+    const auto exchangeBytes = inputInfo.compute == nullptr ? 0u : (liveReadFirstLane ? NarrowReadFirstLaneExchangeBytes(request, *inputInfo.compute, computeDerivatives) : 0u) + NarrowWaveExchangeBytes(request, *inputInfo.compute, computeDerivatives);
     if (translateOptions.sharedMemoryBytes == 0u && exchangeBytes != 0u && DeviceMemoryLdsBytes(request, exchangeBytes) != 0u) {
         translateOptions.sharedMemoryBytes = DeviceMemoryLdsBytes(request, exchangeBytes);
         program = translator.Translate(decoded, cfg, translateOptions);
@@ -462,8 +471,15 @@ IrProgram PrepareResourceProgram(const RecompileRequest& request, ShaderPreparat
     deadCodeEliminator.Eliminate(program);
     dumpIr("srt");
 
+    if (request.target.runtimeBufferDescriptors) {
+        for (const IrBlock* block : program.BlockOrder()) {
+            for (const IrValue* value : block->Instructions()) {
+                if (value->Opcode() == IrOpcode::GetAttribute && value->Flags<std::uint32_t>() == 1u) throw std::runtime_error("run-time buffer descriptors: a vertex attribute is fetched through the host vertex input state, which reads its V# outside the shader");
+            }
+        }
+    }
     constexpr ResourceTracker resourceTracker;
-    resourceTracker.Track(program, BindlessLowering(request));
+    resourceTracker.Track(program, BindlessLowering(request), request.target.runtimeBufferDescriptors);
     deadCodeEliminator.Eliminate(program);
     dumpIr("resources");
     if (inputInfo.compute != nullptr) ProveImageOverwrites(program, {inputInfo.compute->threadsNum[0], inputInfo.compute->threadsNum[1], inputInfo.compute->threadsNum[2]});
@@ -993,6 +1009,16 @@ CompiledVariant emitVariant(const RecompileRequest& request, IrProgram& program)
     SpirvEmitInfo emitted;
     try {
         result.spirv = spirvEmitter.Emit(program, inputInfo, bindings, targetOptions, &emitted);
+    } catch (const NarrowWaveExchangeUnsupported& error) {
+        std::fprintf(stderr, "[wave-exchange] 0x%llx keeps ballots and lane reads in the host subgroup: %s\n", static_cast<unsigned long long>(request.shader.codeAddress), error.what());
+        targetOptions.narrowWaveExchange = false;
+        try {
+            result.spirv = spirvEmitter.Emit(program, inputInfo, bindings, targetOptions, &emitted);
+        } catch (const NarrowReadFirstLaneUnsupported& fallback) {
+            std::fprintf(stderr, "[wave-readfirstlane] 0x%llx falls back to subgroup-local shuffle: %s\n", static_cast<unsigned long long>(request.shader.codeAddress), fallback.what());
+            targetOptions.narrowReadFirstLaneExchange = false;
+            result.spirv = spirvEmitter.Emit(program, inputInfo, bindings, targetOptions, &emitted);
+        }
     } catch (const NarrowReadFirstLaneUnsupported& error) {
         std::fprintf(stderr, "[wave-readfirstlane] 0x%llx falls back to subgroup-local shuffle: %s\n", static_cast<unsigned long long>(request.shader.codeAddress), error.what());
         targetOptions.narrowReadFirstLaneExchange = false;
@@ -2826,6 +2852,7 @@ void requireCaptureLowering(const RecompileRequest& request, const ResourceCaptu
 }
 
 std::shared_ptr<const RecompileResult> RecompileImpl(const RecompileRequest& request, const ResourceCapture& capture, bool* memoHit) {
+    if (capture.runtimeBufferDescriptors != request.target.runtimeBufferDescriptors) throw std::runtime_error("ShaderRecompiler: resource capture was made with the other buffer descriptor mode");
     if (!request.useCache || capture.source == nullptr) {
         auto program = PrepareResourceProgram(request);
         const auto variant = CountedCompile([&] { return compileVariant(request, std::move(program)); });
@@ -2895,7 +2922,8 @@ auto recompileReporting(const RecompileRequest& request, Impl&& impl) -> decltyp
     } catch (const std::exception& e) {
         NoteFailureOnce();
         constexpr auto requestSerializer = RequestSerializer{};
-        throw std::runtime_error(std::string("ShaderRecompiler::Recompile: ") + e.what() + "\nRecompileRequest:\n" + requestSerializer.Serialize(request));
+        const char* requestHeader = request.target.runtimeBufferDescriptors ? "\nRecompileRequest (without SpirvTarget::runtimeBufferDescriptors, which it does not record: a replay compiles specialized buffers):\n" : "\nRecompileRequest:\n";
+        throw std::runtime_error(std::string("ShaderRecompiler::Recompile: ") + e.what() + requestHeader + requestSerializer.Serialize(request));
     } catch (...) {
         throw std::runtime_error("ShaderRecompiler::Recompile: unknown exception");
     }
@@ -2958,6 +2986,7 @@ static std::shared_ptr<const ResourceCapture> captureResources(const RecompileRe
     // Validates the stage inputs once per request, as GetResourcePlan and Recompile(request) do.
     static_cast<void>(RequestInputInfo(request));
     auto capture = std::make_shared<ResourceCapture>();
+    capture->runtimeBufferDescriptors = request.target.runtimeBufferDescriptors;
     if (request.useCache) {
         capture->source = getSource(request);
         capture->plan = acquirePlan(request, capture->source, true);
@@ -3051,6 +3080,7 @@ std::shared_ptr<const ResourceCapture> PreparedShaderInvocation::Capture(const S
     return retryWithoutNanSpeculation(request, [&] {
         throwInjectedNanFailure(request);
         auto capture = std::make_shared<ResourceCapture>();
+        capture->runtimeBufferDescriptors = request.target.runtimeBufferDescriptors;
         capture->source = handle->source;
         capture->plan = acquirePlan(request, handle->source, true, handle.get());
         trimResourcePlansOverBudget();
@@ -3129,6 +3159,7 @@ std::shared_ptr<const ResourceCapture> CaptureResources(const RecompileRequest& 
     return retryWithoutNanSpeculation(request, [&] {
         throwInjectedNanFailure(request);
         auto capture = std::make_shared<ResourceCapture>();
+        capture->runtimeBufferDescriptors = request.target.runtimeBufferDescriptors;
         capture->source = handle.source;
         capture->plan = acquirePlan(request, handle.source, true, &handle);
         trimResourcePlansOverBudget();

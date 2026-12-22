@@ -86,11 +86,25 @@ constexpr bool kAppleBuild = false;
 constexpr uint32_t CaretMoveLeft = 1;
 constexpr uint32_t CaretMoveRight = 2;
 
+enum class PendingOneShotShift {
+    None,
+    Dropped,
+    Kept,
+};
+
 struct PendingInput {
     ImeHostInput input;
     std::u16string paste;
     bool pad = false;
     bool clear = false;
+    PendingOneShotShift oneShotShift = PendingOneShotShift::None;
+    std::uint64_t shiftEpoch = 0;
+};
+
+struct ProjectedSession {
+    std::u16string text;
+    std::uint32_t caret = 0;
+    ImeComposition composition;
 };
 
 struct Session {
@@ -101,7 +115,10 @@ struct Session {
     std::deque<ImeEvent> events;
     std::deque<PendingInput> hostInputs;
     ImeComposition composition;
+    ProjectedSession projected;
+    bool projectedDirty = false;
     ImeDialog::PadKeyboardState keyboard;
+    std::uint64_t keyboardCaseEpoch = 0;
     std::uint64_t id = 0;
     std::uint64_t revision = 0;
 };
@@ -297,35 +314,168 @@ EditOutcome CommitEdit(Session& session, const std::u16string& oldText, std::uin
     return {std::nullopt, false};
 }
 
-EditOutcome Insert(Session& session, std::u16string units) {
-    const bool multiline = (session.param.option & OptionMultiline) != 0;
+std::u16string AcceptedInsertUnits(const std::u16string& units, std::size_t currentLength,
+                                   std::uint32_t maxTextLength, bool multiline) {
     std::u16string accepted;
     for (const char16_t unit : units) {
         if (!multiline && (unit == u'\n' || unit == u'\r')) continue;
         accepted.push_back(unit);
     }
-    const std::size_t room = session.param.max_text_length - session.text.size();
+    const std::size_t room = currentLength < maxTextLength ? maxTextLength - currentLength : 0;
     std::size_t count = std::min(accepted.size(), room);
     if (count > 0 && count < accepted.size() && IsHighSurrogate(accepted[count - 1])) --count;
-    if (count == 0) return {};
-    if (!TextDestinationsWritable(session, session.text.size() + count + 1)) return {std::nullopt, true};
+    accepted.resize(count);
+    return accepted;
+}
+
+EditOutcome Insert(Session& session, std::u16string units) {
+    const bool multiline = (session.param.option & OptionMultiline) != 0;
+    const std::u16string accepted = AcceptedInsertUnits(units, session.text.size(), session.param.max_text_length, multiline);
+    if (accepted.empty()) return {};
+    if (!TextDestinationsWritable(session, session.text.size() + accepted.size() + 1)) return {std::nullopt, true};
     const uint32_t index = session.caret;
     const std::u16string oldText = session.text;
-    session.text.insert(index, accepted, 0, count);
-    session.caret += static_cast<uint32_t>(count);
-    return CommitEdit(session, oldText, index, static_cast<int32_t>(count));
+    session.text.insert(index, accepted);
+    session.caret += static_cast<uint32_t>(accepted.size());
+    return CommitEdit(session, oldText, index, static_cast<int32_t>(accepted.size()));
+}
+
+std::size_t UnitsBefore(const std::u16string& text, uint32_t caret) {
+    if (caret == 0) return 0;
+    return caret >= 2 && IsLowSurrogate(text[caret - 1]) && IsHighSurrogate(text[caret - 2]) ? 2 : 1;
 }
 
 std::size_t UnitsBefore(const Session& session) {
-    const uint32_t caret = session.caret;
-    if (caret == 0) return 0;
-    return caret >= 2 && IsLowSurrogate(session.text[caret - 1]) && IsHighSurrogate(session.text[caret - 2]) ? 2 : 1;
+    return UnitsBefore(session.text, session.caret);
+}
+
+std::size_t UnitsAfter(const std::u16string& text, uint32_t caret) {
+    if (caret >= text.size()) return 0;
+    return caret + 1 < text.size() && IsHighSurrogate(text[caret]) && IsLowSurrogate(text[caret + 1]) ? 2 : 1;
 }
 
 std::size_t UnitsAfter(const Session& session) {
-    const uint32_t caret = session.caret;
-    if (caret >= session.text.size()) return 0;
-    return caret + 1 < session.text.size() && IsHighSurrogate(session.text[caret]) && IsLowSurrogate(session.text[caret + 1]) ? 2 : 1;
+    return UnitsAfter(session.text, session.caret);
+}
+
+void StepProjected(ProjectedSession& state, const PendingInput& pending, std::uint32_t maxTextLength, bool multiline) {
+    const ImeHostInput& input = pending.input;
+    if (input.kind == ImeHostInputKind::Preedit) {
+        state.composition.Set(pending.paste, input.start, input.length);
+        return;
+    }
+    if (ImeRouteWhileComposing(state.composition, input.kind) == ImeCompositionRoute::Swallow) return;
+    if (pending.clear) {
+        state.text.clear();
+        state.caret = 0;
+        return;
+    }
+    const auto insertUnits = [&](const std::u16string& units) {
+        const std::u16string accepted = AcceptedInsertUnits(units, state.text.size(), maxTextLength, multiline);
+        if (accepted.empty()) return;
+        state.text.insert(state.caret, accepted);
+        state.caret += static_cast<std::uint32_t>(accepted.size());
+    };
+    switch (input.kind) {
+        case ImeHostInputKind::Text: {
+            std::size_t size = 0;
+            while (size < sizeof(input.text) && input.text[size] != '\0') ++size;
+            insertUnits(DecodeUtf8(input.text, size));
+            return;
+        }
+        case ImeHostInputKind::Backspace: {
+            const std::size_t units = UnitsBefore(state.text, state.caret);
+            if (units == 0) return;
+            state.caret -= static_cast<std::uint32_t>(units);
+            state.text.erase(state.caret, units);
+            return;
+        }
+        case ImeHostInputKind::Delete: {
+            const std::size_t units = UnitsAfter(state.text, state.caret);
+            if (units == 0) return;
+            state.text.erase(state.caret, units);
+            return;
+        }
+        case ImeHostInputKind::Left:
+            state.caret -= static_cast<std::uint32_t>(UnitsBefore(state.text, state.caret));
+            return;
+        case ImeHostInputKind::Right:
+            state.caret += static_cast<std::uint32_t>(UnitsAfter(state.text, state.caret));
+            return;
+        case ImeHostInputKind::Home: {
+            std::size_t target = 0;
+            if (input.moveToLineBoundary && multiline && state.caret > 0) {
+                const std::size_t previous = state.text.find_last_of(u"\r\n", state.caret - 1);
+                if (previous != std::u16string::npos) target = previous + 1;
+            }
+            state.caret = static_cast<std::uint32_t>(target);
+            return;
+        }
+        case ImeHostInputKind::End: {
+            std::size_t target = state.text.size();
+            if (input.moveToLineBoundary && multiline) {
+                const std::size_t next = state.text.find_first_of(u"\r\n", state.caret);
+                if (next != std::u16string::npos) target = next;
+            }
+            state.caret = static_cast<std::uint32_t>(target);
+            return;
+        }
+        case ImeHostInputKind::Enter:
+            if (!pending.pad && multiline) insertUnits(u"\n");
+            return;
+        case ImeHostInputKind::Escape:
+        case ImeHostInputKind::Preedit:
+            return;
+        case ImeHostInputKind::Paste:
+            insertUnits(pending.paste);
+            return;
+    }
+}
+
+const ProjectedSession& EnsureProjected(Session& session) {
+    if (session.projectedDirty) {
+        session.projected = {session.text, session.caret, session.composition};
+        const bool multiline = (session.param.option & OptionMultiline) != 0;
+        for (const PendingInput& pending : session.hostInputs) {
+            StepProjected(session.projected, pending, session.param.max_text_length, multiline);
+        }
+        session.projectedDirty = false;
+    }
+    return session.projected;
+}
+
+void QueueHostInput(Session& session, PendingInput pending) {
+    if (!session.projectedDirty) {
+        const bool multiline = (session.param.option & OptionMultiline) != 0;
+        StepProjected(session.projected, pending, session.param.max_text_length, multiline);
+    }
+    session.hostInputs.push_back(std::move(pending));
+}
+
+void RefreshProjectedAfterMutation(Session& session) {
+    if (session.hostInputs.empty()) {
+        session.projected = {session.text, session.caret, session.composition};
+        session.projectedDirty = false;
+    } else {
+        session.projectedDirty = true;
+    }
+}
+
+void ReconcileOneShotShift(Session& session, PendingOneShotShift shift, std::uint64_t shiftEpoch, bool inserted) {
+    if (shift == PendingOneShotShift::None) return;
+    if (session.keyboardCaseEpoch != shiftEpoch) return;
+    if (session.keyboard.family == ImeDialog::PadKeyboardFamily::Symbols) return;
+    if (shift == PendingOneShotShift::Dropped && !inserted &&
+        session.keyboard.caseState == ImeDialog::PadKeyboardCase::Lower) {
+        session.keyboard.caseState = ImeDialog::PadKeyboardCase::Upper;
+        session.keyboard.wrapHold = false;
+        ++session.keyboardCaseEpoch;
+    } else if (shift == PendingOneShotShift::Kept && inserted &&
+               session.keyboard.caseState == ImeDialog::PadKeyboardCase::Upper) {
+        session.keyboard.caseState = ImeDialog::PadKeyboardCase::Lower;
+        session.keyboard.wrapHold = false;
+        ++session.keyboardCaseEpoch;
+    }
 }
 
 EditOutcome Apply(Session& session, const PendingInput& pending) {
@@ -335,7 +485,7 @@ EditOutcome Apply(Session& session, const PendingInput& pending) {
         return {};
     }
     if (ImeRouteWhileComposing(session.composition, input.kind) == ImeCompositionRoute::Swallow) {
-        if (pending.pad) ImeDialog::PadKeyboardNoteInsert(session.keyboard, false);
+        ReconcileOneShotShift(session, pending.oneShotShift, pending.shiftEpoch, false);
         return {};
     }
     if (pending.clear) {
@@ -419,7 +569,9 @@ EditOutcome Apply(Session& session, const PendingInput& pending) {
         case ImeHostInputKind::Paste: {
             const std::size_t before = session.text.size();
             const EditOutcome outcome = Insert(session, pending.paste);
-            if (pending.pad) ImeDialog::PadKeyboardNoteInsert(session.keyboard, session.text.size() != before);
+            if (!outcome.deferred) {
+                ReconcileOneShotShift(session, pending.oneShotShift, pending.shiftEpoch, session.text.size() != before);
+            }
             return outcome;
         }
         case ImeHostInputKind::Preedit:
@@ -428,26 +580,49 @@ EditOutcome Apply(Session& session, const PendingInput& pending) {
     throw std::invalid_argument("IME host input: unknown input kind");
 }
 
-void QueuePad(Session& session, ImeHostInputKind kind, std::u16string text = {}, bool clear = false) {
+void QueuePad(Session& session, ImeHostInputKind kind, std::u16string text = {}, bool clear = false,
+              PendingOneShotShift oneShotShift = PendingOneShotShift::None, std::uint64_t shiftEpoch = 0) {
     PendingInput pending;
     pending.input.kind = kind;
     pending.paste = std::move(text);
     pending.pad = true;
     pending.clear = clear;
-    session.hostInputs.push_back(std::move(pending));
+    pending.oneShotShift = oneShotShift;
+    pending.shiftEpoch = shiftEpoch;
+    QueueHostInput(session, std::move(pending));
 }
 
 void ReceivePad(const ImeHostPad& pad) {
     std::lock_guard lock(g_imeMutex);
     if (!g_session) return;
     Session& session = *g_session;
+    const auto familyBefore = session.keyboard.family;
+    const auto caseBefore = session.keyboard.caseState;
     ImeDialog::PadKeyboardResult result = ImeDialog::PadKeyboardStep(session.keyboard, {pad.buttons, pad.leftX, pad.leftY, pad.l2}, ImeDialog::PadKeyboardState::Clock::now());
+    if (session.keyboard.family != familyBefore || session.keyboard.caseState != caseBefore) {
+        ++session.keyboardCaseEpoch;
+    }
     switch (result.edit) {
         case ImeDialog::PadEdit::None:
             break;
-        case ImeDialog::PadEdit::Insert:
-            QueuePad(session, ImeHostInputKind::Paste, std::move(result.text));
+        case ImeDialog::PadEdit::Insert: {
+            const bool typedCharacter = session.keyboard.awaitingInsert;
+            const bool wasUpper = session.keyboard.caseState == ImeDialog::PadKeyboardCase::Upper;
+            const ProjectedSession& projected = EnsureProjected(session);
+            const bool multiline = (session.param.option & OptionMultiline) != 0;
+            const bool inserted = !projected.composition.Active() &&
+                                  !AcceptedInsertUnits(result.text, projected.text.size(), session.param.max_text_length, multiline).empty();
+            ImeDialog::PadKeyboardNoteInsert(session.keyboard, inserted);
+            if (typedCharacter) ++session.keyboardCaseEpoch;
+            PendingOneShotShift shift = PendingOneShotShift::None;
+            if (typedCharacter && wasUpper) {
+                shift = session.keyboard.caseState == ImeDialog::PadKeyboardCase::Lower
+                            ? PendingOneShotShift::Dropped
+                            : PendingOneShotShift::Kept;
+            }
+            QueuePad(session, ImeHostInputKind::Paste, std::move(result.text), false, shift, session.keyboardCaseEpoch);
             break;
+        }
         case ImeDialog::PadEdit::Backspace:
             QueuePad(session, ImeHostInputKind::Backspace);
             break;
@@ -658,7 +833,7 @@ void ImePublishInput_nid_postfix(const ImeHostInput& input) {
     {
         std::lock_guard lock(g_imeMutex);
         if (g_session) {
-            g_session->hostInputs.push_back({input, {}});
+            QueueHostInput(*g_session, {input, {}});
             return;
         }
     }
@@ -683,7 +858,7 @@ void ImePublishPreedit_nid_postfix(const char* text, std::size_t size, std::int3
             input.kind = ImeHostInputKind::Preedit;
             input.start = start;
             input.length = length;
-            g_session->hostInputs.push_back({input, std::move(units)});
+            QueueHostInput(*g_session, {input, std::move(units)});
             return;
         }
     }
@@ -700,7 +875,7 @@ void ImePublishPaste_nid_postfix(const char* text, std::size_t size) {
             if (units.empty()) return;
             ImeHostInput input;
             input.kind = ImeHostInputKind::Paste;
-            g_session->hostInputs.push_back({input, std::move(units)});
+            QueueHostInput(*g_session, {input, std::move(units)});
             return;
         }
     }
@@ -766,6 +941,7 @@ int APS5_VABI sceImeOpen_nid_postfix(const Param* param, const ExtendedParam* ex
     session.extKeyboardFilter = extended ? localExt.ext_keyboard_filter : nullptr;
     session.text = std::move(localText);
     session.caret = static_cast<uint32_t>(session.text.size());
+    session.projected = {session.text, session.caret, session.composition};
     if (!SyncBuffers(session)) return ErrorInvalidAddress;
     session.keyboard = ImeDialog::PadKeyboardOpen(KeyboardOptions(localParam, extended ? &localExt : nullptr));
     ImeEvent open{};
@@ -897,6 +1073,7 @@ int APS5_VABI sceImeSetCaret(const Caret* caret) {
     if (localCaret.index > g_session->text.size()) return ErrorInvalidParam;
     g_session->caret = localCaret.index;
     NormalizeCaret(*g_session);
+    RefreshProjectedAfterMutation(*g_session);
     ++g_session->revision;
     return 0;
 }
@@ -922,6 +1099,7 @@ int APS5_VABI sceImeSetText(const char16_t* text, uint32_t length) {
     session.text = std::move(localText);
     ++session.revision;
     NormalizeCaret(session);
+    RefreshProjectedAfterMutation(session);
     return 0;
 }
 
@@ -956,6 +1134,8 @@ int APS5_VABI sceImeUpdate(EventHandler handler) {
         bool filterMultiline = false;
         std::uint64_t sessionId = 0;
         std::uint64_t sessionRevision = 0;
+        PendingOneShotShift filterOneShotShift = PendingOneShotShift::None;
+        std::uint64_t filterShiftEpoch = 0;
         {
             std::lock_guard lock(g_imeMutex);
             if (!g_session || g_session->param.handler != handler) return 0;
@@ -968,7 +1148,10 @@ int APS5_VABI sceImeUpdate(EventHandler handler) {
                 const PendingInput pending = std::move(g_session->hostInputs.front());
                 g_session->hostInputs.pop_front();
                 const EditOutcome outcome = Apply(*g_session, pending);
-                if (outcome.invalidAddress) return ErrorInvalidAddress;
+                if (outcome.invalidAddress) {
+                    RefreshProjectedAfterMutation(*g_session);
+                    return ErrorInvalidAddress;
+                }
                 if (outcome.deferred) {
                     runFilter = true;
                     filter = g_session->param.filter;
@@ -978,6 +1161,10 @@ int APS5_VABI sceImeUpdate(EventHandler handler) {
                     filterMultiline = (g_session->param.option & OptionMultiline) != 0;
                     sessionId = g_session->id;
                     sessionRevision = g_session->revision;
+                    filterOneShotShift = pending.oneShotShift;
+                    filterShiftEpoch = pending.shiftEpoch;
+                } else {
+                    RefreshProjectedAfterMutation(*g_session);
                 }
             } else {
                 return 0;
@@ -989,11 +1176,20 @@ int APS5_VABI sceImeUpdate(EventHandler handler) {
             std::lock_guard lock(g_imeMutex);
             if (g_session && g_session->id == sessionId) {
                 if (g_session->revision == sessionRevision) {
-                    if (!CommitFilteredEdit(*g_session, accepted ? &filtered : nullptr, filterOldText)) return ErrorInvalidAddress;
-                } else if (g_session->text == filterText) {
-                    g_session->text = filterOldText;
-                    NormalizeCaret(*g_session);
+                    if (!CommitFilteredEdit(*g_session, accepted ? &filtered : nullptr, filterOldText)) {
+                        ReconcileOneShotShift(*g_session, filterOneShotShift, filterShiftEpoch, false);
+                        RefreshProjectedAfterMutation(*g_session);
+                        return ErrorInvalidAddress;
+                    }
+                    ReconcileOneShotShift(*g_session, filterOneShotShift, filterShiftEpoch, g_session->text != filterOldText);
+                } else {
+                    if (g_session->text == filterText) {
+                        g_session->text = filterOldText;
+                        NormalizeCaret(*g_session);
+                    }
+                    ReconcileOneShotShift(*g_session, filterOneShotShift, filterShiftEpoch, false);
                 }
+                RefreshProjectedAfterMutation(*g_session);
             }
             continue;
         }
