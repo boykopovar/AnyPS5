@@ -1,4 +1,4 @@
-[English](../../README.md) | [Português (Brasil)](README.pt-BR.md) | [Español](README.es.md) | **Català** | [Italiano](README.it.md) | [简体中文](README.zh-CN.md) | [Русский](README.ru.md) | [Bahasa Indonesia](README.id.md) | [Polski](README.pl.md) | [日本語](README.ja.md) | [العربية](README.ar.md) | [Ελληνικά](README.el.md) | [Türkçe](README.tr.md) | [עברית](README.he.md) | [Deutsch](README.de.md)
+[English](../../README.md) | [Português (Brasil)](README.pt-BR.md) | [Español](README.es.md) | **Català** | [Français](README.fr.md) | [Italiano](README.it.md) | [简体中文](README.zh-CN.md) | [Русский](README.ru.md) | [Bahasa Indonesia](README.id.md) | [Polski](README.pl.md) | [日本語](README.ja.md) | [தமிழ்](README.ta.md) | [العربية](README.ar.md) | [Ελληνικά](README.el.md) | [Türkçe](README.tr.md) | [עברית](README.he.md) | [Deutsch](README.de.md) | [Română](README.ro.md)
 
 # Sobre
 
@@ -7,8 +7,6 @@ Eina per portar executables automàticament a Linux i Windows.
 La compilació que només inclou el relinker funciona a macOS, inclòs Apple silicon.
 
 [**Convertidor web**](https://boykopovar.github.io/AnyPS5/) - els fitxers es queden al teu dispositiu.
-
-![anyps5_collage1](https://github.com/user-attachments/assets/ed2f0b2d-33d3-46d7-ab88-767ca872fc99)
 
 Inclou un [relinker](../../core/relinker) que converteix l'executable al format natiu del sistema de destinació i implementacions de les [biblioteques prx del sistema](../../core/libs/prx) aptes per a l'enllaçament dinàmic. Sense emulació ni un procés a part en temps d'execució.
 

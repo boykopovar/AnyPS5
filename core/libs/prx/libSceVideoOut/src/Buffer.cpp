@@ -121,7 +121,7 @@ int APS5_VABI sceVideoOutGetBufferLabelAddress(int handle, uintptr_t* address) t
     cfg->CheckAlive();
     if (cfg->Closed()) return VIDEO_OUT_ERROR_INVALID_HANDLE;
     const auto labels = reinterpret_cast<uintptr_t>(cfg->bufferLabels.data());
-    if (!GuestPtr<uintptr_t>(address).CopyOut(labels)) return VIDEO_OUT_ERROR_INVALID_ADDRESS;
+    if (!GuestPtr<uintptr_t>(address).CopyOut(labels)) GuestFault_nid_no_patch(__func__);
     return VIDEO_OUT_BUFFER_NUM_MAX;
 } catch (const ProcessShutdown&) {
     LibcAwaitExit_nid_postfix();
@@ -393,6 +393,7 @@ int APS5_VABI sceVideoOutUnregisterBuffers(int handle, int setIndex) try {
     for (int i = 0; i < VIDEO_OUT_BUFFER_NUM_MAX; ++i) {
         if (cfg->buffers[i].groupIndex == setIndex && cfg->bufferPending[i] != 0) throw std::runtime_error("VideoOut: cannot unregister a buffer with a pending flip");
     }
+    if (shown >= 0 && shown < VIDEO_OUT_BUFFER_NUM_MAX && cfg->buffers[shown].groupIndex == setIndex) cfg->shownBufferUnregistered = true;
     cfg->groups[setIndex] = BufferAttributeGroup{};
     for (auto& buf : cfg->buffers) {
         if (buf.groupIndex == setIndex) {

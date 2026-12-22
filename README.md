@@ -1,4 +1,4 @@
-**English** | [Português (Brasil)](docs/user/README.pt-BR.md) | [Español](docs/user/README.es.md) | [Català](docs/user/README.ca.md) | [Italiano](docs/user/README.it.md) | [简体中文](docs/user/README.zh-CN.md) | [Русский](docs/user/README.ru.md) | [Bahasa Indonesia](docs/user/README.id.md) | [Polski](docs/user/README.pl.md) | [日本語](docs/user/README.ja.md) | [العربية](docs/user/README.ar.md) | [Ελληνικά](docs/user/README.el.md) | [Türkçe](docs/user/README.tr.md) | [עברית](docs/user/README.he.md) | [Deutsch](docs/user/README.de.md)
+**English** | [Português (Brasil)](docs/user/README.pt-BR.md) | [Español](docs/user/README.es.md) | [Català](docs/user/README.ca.md) | [Français](docs/user/README.fr.md) | [Italiano](docs/user/README.it.md) | [简体中文](docs/user/README.zh-CN.md) | [Русский](docs/user/README.ru.md) | [Bahasa Indonesia](docs/user/README.id.md) | [Polski](docs/user/README.pl.md) | [日本語](docs/user/README.ja.md) | [தமிழ்](docs/user/README.ta.md) | [العربية](docs/user/README.ar.md) | [Ελληνικά](docs/user/README.el.md) | [Türkçe](docs/user/README.tr.md) | [עברית](docs/user/README.he.md) | [Deutsch](docs/user/README.de.md) | [Română](docs/user/README.ro.md)
 
 # About
 
@@ -29,6 +29,20 @@ The [shader recompiler](core/shader/recompiler/Recompiler.cpp) successfully prod
 ## Compatibility
 
 Per-game status and test reports live in the [Game bring-up](https://github.com/boykopovar/AnyPS5/discussions/categories/game-bring-up) discussions, one thread per title.
+
+## AnyPS5 Diagnostics
+
+Inspect run reports and performance traces locally with Python 3.10 or newer. From the repository root,
+try the included report without building AnyPS5 or running a game.
+
+```sh
+python tools/diagnostics.py summary docs/run-report-fixtures/stop-missing-function.json --json
+```
+
+The sample records an abort before the first frame. To inspect it visually, run
+`python tools/diagnostics.py gui` and choose **Open file**. Only the GUI needs Tkinter and a display.
+See the [diagnostics guide](docs/dev/TRACING.md#anyps5-diagnostics) for the walkthrough,
+automation examples and capture instructions.
 
 ## Input mapping
 

@@ -13,6 +13,8 @@ struct String;
 
 namespace Jsc {
 
+using WeakMapDestroyedCallback = void (APS5_VABI*)(void* map, void* privateData);
+
 struct ApiBridge {
     const void* (*makeString)(const void* context, const GuestJSString* string);
     bool (*hasPropertyForKey)(const void* context, const void* object, const void* key, const void** exception);
@@ -22,6 +24,7 @@ struct ApiBridge {
     void (*appendNumberRespectingIntegers)(WtfAbi::TextStream* stream, double value);
     void (*constructUrl)(WtfAbi::URL* url, const WtfAbi::URL* base, const WtfAbi::String* relative, const void* encoding);
     void (*setUrlPassword)(WtfAbi::URL* url, WtfAbi::StringView password);
+    void* (*createWeakObjectMap)(const void* context, void* privateData, WeakMapDestroyedCallback callback);
 };
 
 }
@@ -30,6 +33,7 @@ extern "C" {
 
 const void* APS5_VABI JSValueMakeString(const void* context, const GuestJSString* string);
 bool APS5_VABI JSObjectHasPropertyForKey(const void* context, const void* object, const void* key, const void** exception);
+void* APS5_VABI JSWeakObjectMapCreate(const void* context, void* privateData, Jsc::WeakMapDestroyedCallback callback);
 void APS5_VABI _ZN3WTF13StringBuilder6resizeEj(Jsc::WtfAbi::StringBuilder* self, unsigned newSize);
 void APS5_VABI _ZN3WTF3URL24removeFragmentIdentifierEv(Jsc::WtfAbi::URL* self);
 void APS5_VABI _ZN3WTF11writeIndentERNS_10TextStreamEi(Jsc::WtfAbi::TextStream* stream, int indent);

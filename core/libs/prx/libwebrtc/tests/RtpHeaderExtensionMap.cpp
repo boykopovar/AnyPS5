@@ -2,6 +2,7 @@
 #include "prx/libc/GuestStringStorage.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 
 #include <array>
 #include <cerrno>
@@ -110,6 +111,64 @@ struct ReadOnlyPage {
     }
 };
 
+template<typename T>
+class MappedObject {
+public:
+    MappedObject() {
+#ifdef _WIN32
+        SYSTEM_INFO info{};
+        GetSystemInfo(&info);
+        const std::size_t page = info.dwPageSize;
+        size_ = ((sizeof(T) + page - 1) / page) * page;
+        base_ = VirtualAlloc(nullptr, size_, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        Require(base_ != nullptr);
+#else
+        const std::size_t page = static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
+        size_ = ((sizeof(T) + page - 1) / page) * page;
+        base_ = mmap(nullptr, size_, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        Require(base_ != MAP_FAILED);
+#endif
+        new (base_) T{};
+    }
+    ~MappedObject() {
+        if (!base_)
+            return;
+        get()->~T();
+#ifdef _WIN32
+        VirtualFree(base_, 0, MEM_RELEASE);
+#else
+        munmap(base_, size_);
+#endif
+    }
+    MappedObject(const MappedObject&) = delete;
+    MappedObject& operator=(const MappedObject&) = delete;
+    T* get() const { return static_cast<T*>(base_); }
+    T& ref() const { return *get(); }
+
+private:
+    void* base_ = nullptr;
+    std::size_t size_ = 0;
+};
+
+std::uintptr_t g_expectedHostWriteAddress = 0;
+std::size_t g_expectedHostWriteSize = 0;
+std::size_t g_expectedHostWriteHits = 0;
+
+void ClobberErrnoHostWriteHook(std::uintptr_t address, std::size_t bytes) {
+    if (address == g_expectedHostWriteAddress && bytes == g_expectedHostWriteSize)
+        ++g_expectedHostWriteHits;
+    errno = EIO;
+}
+
+struct ScopedHostWriteHook {
+    ScopedHostWriteHook() {
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&ClobberErrnoHostWriteHook);
+    }
+    ~ScopedHostWriteHook() {
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+    }
+};
+
 void InitGuestString(WebRtcGuestString& target, std::string_view text) {
     target.reserved = 0;
     target.size = text.size();
@@ -143,7 +202,8 @@ void DestroyExtensions(std::vector<WebRtcRtpExtension>& extensions) {
 }
 
 void TestEmptyAndAllKnownExtensions() {
-    WebRtcRtpHeaderExtensionMap map;
+    MappedObject<WebRtcRtpHeaderExtensionMap> mapObj;
+    auto& map = mapObj.ref();
     std::memset(&map, 0xAA, sizeof(map));
     errno = 51;
     _ZN6webrtc21RtpHeaderExtensionMapC1EN3rtc9ArrayViewIKNS_12RtpExtensionELln4711EEE_nid_postfix(&map, WebRtcRtpExtensionView{nullptr, 0});
@@ -209,7 +269,8 @@ void TestFilteringAndConflicts() {
     extensions.push_back(MakeExtension("urn:ietf:params:rtp-hdrext:sdes:mid", 1));
     extensions.push_back(MakeExtension("urn:ietf:params:rtp-hdrext:sdes:mid", 255));
 
-    WebRtcRtpHeaderExtensionMap map;
+    MappedObject<WebRtcRtpHeaderExtensionMap> mapObj;
+    auto& map = mapObj.ref();
     std::memset(&map, 0xCC, sizeof(map));
     _ZN6webrtc21RtpHeaderExtensionMapC1EN3rtc9ArrayViewIKNS_12RtpExtensionELln4711EEE_nid_postfix(
         &map, WebRtcRtpExtensionView{extensions.data(), extensions.size()});
@@ -226,7 +287,8 @@ void TestFilteringAndConflicts() {
 }
 
 void TestInvalidGuestInputs() {
-    WebRtcRtpHeaderExtensionMap map;
+    MappedObject<WebRtcRtpHeaderExtensionMap> mapObj;
+    auto& map = mapObj.ref();
     std::memset(&map, 0x77, sizeof(map));
     const WebRtcRtpHeaderExtensionMap preserved = map;
     ReadOnlyPage readOnly;
@@ -241,11 +303,19 @@ void TestInvalidGuestInputs() {
             reinterpret_cast<WebRtcRtpHeaderExtensionMap*>(static_cast<std::uintptr_t>(0x10)),
             WebRtcRtpExtensionView{nullptr, 0});
     }));
-    Require(ThrowsInvalid([&] {
-        _ZN6webrtc21RtpHeaderExtensionMapC1EN3rtc9ArrayViewIKNS_12RtpExtensionELln4711EEE_nid_postfix(
-            static_cast<WebRtcRtpHeaderExtensionMap*>(readOnly.address),
-            WebRtcRtpExtensionView{nullptr, 0});
-    }));
+    {
+        const ScopedHostWriteHook hook;
+        g_expectedHostWriteAddress = reinterpret_cast<std::uintptr_t>(readOnly.address);
+        g_expectedHostWriteSize = sizeof(WebRtcRtpHeaderExtensionMap);
+        g_expectedHostWriteHits = 0;
+        errno = 53;
+        Require(ThrowsInvalid([&] {
+            _ZN6webrtc21RtpHeaderExtensionMapC1EN3rtc9ArrayViewIKNS_12RtpExtensionELln4711EEE_nid_postfix(
+                static_cast<WebRtcRtpHeaderExtensionMap*>(readOnly.address),
+                WebRtcRtpExtensionView{nullptr, 0});
+        }));
+        Require(g_expectedHostWriteHits == 1 && errno == 53);
+    }
     Require(ThrowsInvalid([&] {
         _ZN6webrtc21RtpHeaderExtensionMapC1EN3rtc9ArrayViewIKNS_12RtpExtensionELln4711EEE_nid_postfix(
             &map, WebRtcRtpExtensionView{nullptr, 1});

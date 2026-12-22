@@ -478,6 +478,45 @@ void testToggleLatch() {
     check(!latch.Held(cross) && !latch.Held(square), "clearing releases every toggled button");
 }
 
+void testTurboBindings() {
+    const auto cross = static_cast<std::uint32_t>(Pad::PadButton::Cross);
+    const auto start = Pad::KeyboardMouse::Clock::now();
+    const auto turboKey = Pad::InputBinding{SDL_SCANCODE_J, Pad::MouseButton::None, Pad::InputControl::Button, Pad::PadButton::Cross, 0, 0, 0, Pad::InputMode::Turbo};
+    auto turbo = defaults();
+    turbo.bindings.push_back(turboKey);
+    Pad::KeyboardMouse keyboardMouse(turbo);
+    const auto buttonsAt = [&keyboardMouse](Pad::KeyboardMouse::Clock::time_point when) {
+        keyboardMouse.Advance(when);
+        return keyboardMouse.Compose(PadInputState{}).buttons;
+    };
+
+    keyboardMouse.HandleEvent(KeyEvent(SDL_SCANCODE_J, true), start);
+    check((buttonsAt(start + std::chrono::milliseconds(10)) & cross) != 0, "a turbo key holds the button on in the first half of the period");
+    check((buttonsAt(start + std::chrono::milliseconds(60)) & cross) == 0, "a turbo key lets the button off in the second half");
+    check((buttonsAt(start + std::chrono::milliseconds(110)) & cross) != 0, "a turbo key pulses again at 10 Hz by default");
+    keyboardMouse.HandleEvent(KeyEvent(SDL_SCANCODE_J, false), start + std::chrono::milliseconds(120));
+    check((buttonsAt(start + std::chrono::milliseconds(130)) & cross) == 0, "releasing a turbo key stops the pulse");
+
+    auto slow = defaults();
+    slow.settings.turboRateHz = 2;
+    slow.bindings.push_back(turboKey);
+    Pad::KeyboardMouse slowMouse(slow);
+    slowMouse.HandleEvent(KeyEvent(SDL_SCANCODE_J, true), start);
+    slowMouse.Advance(start + std::chrono::milliseconds(200));
+    check((slowMouse.Compose(PadInputState{}).buttons & cross) != 0, "TurboRateHz 2 keeps the button on for the first 250 ms");
+    slowMouse.Advance(start + std::chrono::milliseconds(300));
+    check((slowMouse.Compose(PadInputState{}).buttons & cross) == 0, "TurboRateHz 2 lets the button off for the next 250 ms");
+
+    auto mixed = defaults();
+    mixed.toggleButtons = cross;
+    mixed.bindings.push_back(turboKey);
+    Pad::KeyboardMouse mixedMouse(mixed);
+    mixedMouse.HandleEvent(KeyEvent(SDL_SCANCODE_J, true), start);
+    mixedMouse.HandleEvent(KeyEvent(SDL_SCANCODE_J, false), start + std::chrono::milliseconds(10));
+    mixedMouse.Advance(start + std::chrono::milliseconds(200));
+    check((mixedMouse.Compose(PadInputState{}).buttons & cross) == 0, "a turbo key does not toggle the latch of a listed action");
+}
+
 void testToggleActions() {
     const auto cross = static_cast<std::uint32_t>(Pad::PadButton::Cross);
     const auto circle = static_cast<std::uint32_t>(Pad::PadButton::Circle);
@@ -748,7 +787,14 @@ void testTitleReadsMouse() {
     check((keyboardMouse.Compose(PadInputState{}).buttons & down) != 0, "wheel down in mouse mode did not press Down while the title reads the mouse");
     check(keyboardMouse.HandleEvent(PadSimulation::ButtonEvent(SDL_BUTTON_MIDDLE, true), now).toggleMouse, "a middle click in mouse mode did not ask to leave mouse mode while the title reads the mouse");
     keyboardMouse.HandleEvent(PadSimulation::ButtonEvent(SDL_BUTTON_MIDDLE, false), now);
+    keyboardMouse.HandleEvent(PadSimulation::ButtonEvent(SDL_BUTTON_LEFT, true), now);
+    keyboardMouse.SetMouseMode(false);
+    const auto handedOff = keyboardMouse.Compose(PadInputState{});
+    check((handedOff.buttons & square) == 0, "returning mouse control to the title left a pad button held");
+    check((handedOff.buttons & wheelDirections) == 0, "returning mouse control to the title left a wheel pulse active");
+    check(handedOff.sticks[1] == 0, "returning mouse control to the title released the held keyboard stick binding");
     keyboardMouse.SetTitleReadsMouse(false);
+    keyboardMouse.SetMouseMode(true);
     keyboardMouse.HandleEvent(PadSimulation::WheelEvent(1), now);
     check((keyboardMouse.Compose(PadInputState{}).buttons & up) != 0, "wheel bindings did not resume after the title stopped reading the mouse");
     for (int step = 1; step <= 40; ++step) {
@@ -871,6 +917,59 @@ void testMouseTouchpad() {
     check(!keyboard.Compose(idle).touch[0].active, "losing the window focus lifts a touch point the mouse holds");
 }
 
+void testMouseTouchpadDragAdvances() {
+    Pad::KeyboardMouse keyboard(defaults());
+    keyboard.SetViewport(960, 540);
+    keyboard.SetMouseTouchpad(true);
+    const PadInputState idle{};
+    const auto start = Pad::KeyboardMouse::Clock::now();
+    const auto at = [&](int ms) { return start + std::chrono::milliseconds(ms); };
+    auto button = [&](Uint32 type, int x, int y, int ms) {
+        SDL_Event event{};
+        event.type = type;
+        event.button.button = SDL_BUTTON_LEFT;
+        event.button.x = x;
+        event.button.y = y;
+        keyboard.HandleEvent(event, at(ms));
+    };
+    auto move = [&](int x, int y, int ms) {
+        SDL_Event event{};
+        event.type = SDL_MOUSEMOTION;
+        event.motion.x = x;
+        event.motion.y = y;
+        event.motion.xrel = 1;
+        keyboard.HandleEvent(event, at(ms));
+    };
+    keyboard.Advance(at(0));
+    move(100, 100, 1);
+    check(!keyboard.Advance(at(10)), "a cursor moved without a press asks for no new state");
+    button(SDL_MOUSEBUTTONDOWN, 480, 270, 11);
+    check(keyboard.Advance(at(20)), "a press that touches the pad asks for a new state");
+    check(!keyboard.Advance(at(30)), "a touch that stays still asks for no new state");
+    const std::uint16_t expected[] = {1080, 1200, 1320, 1440};
+    for (int step = 0; step < 4; ++step) {
+        move(540 + step * 60, 270, 31 + step * 10);
+        check(keyboard.Advance(at(40 + step * 10)), "each frame of a drag asks for a new state");
+        const auto point = keyboard.Compose(idle).touch[0];
+        check(point.active && point.x == expected[step] && point.y == 540, "each frame of a drag gives the cursor's place on the pad");
+    }
+    move(720, 270, 71);
+    check(!keyboard.Advance(at(80)), "motion that keeps the touch point in place asks for no new state");
+    button(SDL_MOUSEBUTTONUP, 720, 270, 81);
+    check(keyboard.Advance(at(90)), "lifting the touch asks for a new state");
+    check(!keyboard.Compose(idle).touch[0].active, "the lifted touch is gone");
+    move(10, 10, 91);
+    check(!keyboard.Advance(at(100)), "a cursor moved after the lift asks for no new state");
+    button(SDL_MOUSEBUTTONDOWN, 0, 0, 101);
+    keyboard.Advance(at(110));
+    keyboard.HandleEvent(PadSimulation::FocusLostEvent(), at(111));
+    check(keyboard.Advance(at(120)), "a touch lifted by a focus loss asks for a new state");
+    keyboard.SetMouseTouchpad(false);
+    button(SDL_MOUSEBUTTONDOWN, 480, 270, 121);
+    move(600, 300, 122);
+    check(!keyboard.Advance(at(130)), "with the touchpad option off a drag asks for no new state");
+}
+
 void testMouseGyro() {
     Pad::KeyboardMouse keyboard(defaults());
     const auto start = std::chrono::steady_clock::now();
@@ -908,6 +1007,7 @@ int main() {
             {"poll rate independence", testPollRateIndependence},
             {"vertical scale", testVerticalScale},
             {"mouse touchpad", testMouseTouchpad},
+            {"mouse touchpad drag advances", testMouseTouchpadDragAdvances},
             {"mouse gyro", testMouseGyro},
             {"mouse mode off", testMouseModeOff},
             {"keyboard sticks unchanged", testKeyboardSticksUnchanged},
@@ -921,6 +1021,7 @@ int main() {
             {"focus loss releases the mouse", testFocusLossReleasesMouse},
             {"toggle latch", testToggleLatch},
             {"toggle actions", testToggleActions},
+            {"turbo bindings", testTurboBindings},
             {"shake", testShake},
             {"toggle requests", testToggleRequests},
             {"mouse mode shortcut", testMouseModeShortcut},

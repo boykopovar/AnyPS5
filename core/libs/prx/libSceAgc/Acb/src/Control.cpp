@@ -73,6 +73,7 @@ std::uint32_t APS5_VABI sceAgcAcbRewindGetSize() {
 }
 
 std::uint32_t* APS5_VABI sceAgcAcbWaitUntilSafeForRendering(CommandBuffer* buf, std::uint32_t videoOutHandle, std::uint32_t displayBufferIndex) {
+    if (buf != nullptr && !AgcDriverVideoOutputRegistered_nid_postfix(videoOutHandle)) return nullptr;
     auto* packet = Agc::Command::Allocate(buf, AgcDriver::RenderingWaitPacketWords, __func__);
     packet[0] = AgcDriver::RenderingWaitPacketHeader;
     packet[1] = videoOutHandle;
@@ -82,6 +83,7 @@ std::uint32_t* APS5_VABI sceAgcAcbWaitUntilSafeForRendering(CommandBuffer* buf, 
 }
 
 std::uint32_t* APS5_VABI sceAgcAcbSetFlip(CommandBuffer* buf, std::uint32_t videoOutHandle, std::int32_t displayBufferIndex, std::uint32_t flipMode, std::int64_t flipArg) {
+    if (buf != nullptr && !AgcDriverVideoOutputRegistered_nid_postfix(videoOutHandle)) return nullptr;
     auto* packet = Agc::Command::Allocate(buf, AgcDriver::FlipPacketWords, __func__);
     packet[0] = AgcDriver::FlipPacketHeader;
     packet[1] = videoOutHandle;
@@ -130,20 +132,15 @@ std::uint32_t* APS5_VABI sceAgcAcbSetWorkloadStreamInactive(CommandBuffer* buf, 
 }
 
 uint32_t* APS5_VABI sceAgcAcbPushMarker(CommandBuffer* buf, const char* str, uint32_t color) {
-    (void)color;
-    return Agc::Marker::Push(buf, str, __func__);
+    return Agc::Marker::Push(buf, str, color, 0u, __func__);
 }
 
 uint32_t* APS5_VABI sceAgcAcbPushMarkerSpan(CommandBuffer* buf, const char* str, uint32_t length, uint32_t color) {
-    (void)color;
-    return Agc::Marker::PushSpan(buf, str, length, __func__);
+    return Agc::Marker::PushSpan(buf, str, length, color, 0u, __func__);
 }
 
 uint32_t* APS5_VABI sceAgcAcbSetMarkerSpan(CommandBuffer* buf, const char* str, uint32_t length, uint32_t color) {
-    (void)color;
-    auto* packet = Agc::Marker::PushSpan(buf, str, length, __func__);
-    Agc::Marker::Pop(buf, __func__);
-    return packet;
+    return Agc::Marker::SetSpan(buf, str, length, color, 0u, __func__);
 }
 
 uint32_t* APS5_VABI sceAgcAcbPopMarker(CommandBuffer* buf) {
@@ -151,10 +148,7 @@ uint32_t* APS5_VABI sceAgcAcbPopMarker(CommandBuffer* buf) {
 }
 
 uint32_t* APS5_VABI sceAgcAcbSetMarker(CommandBuffer* buf, const char* str, uint32_t color) {
-    (void)color;
-    auto* packet = Agc::Marker::Push(buf, str, __func__);
-    Agc::Marker::Pop(buf, __func__);
-    return packet;
+    return Agc::Marker::Set(buf, str, color, 0u, __func__);
 }
 
 std::uint32_t* APS5_VABI sceAgcAcbAtomicGds(CommandBuffer* buf, std::uint32_t control, std::uint32_t mode, std::uint32_t gdsOp, std::uint32_t src, std::uint16_t offset, std::uint16_t index, std::uint32_t mask, std::uint32_t data, std::uint64_t compareData, std::uint64_t extraData) {

@@ -12,6 +12,7 @@
 #include <vector>
 #include "SceTypes.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/PageZeroAlias.hpp"
 #include "prx/libkernel/DirectMemory/DirectMemory.hpp"
 #include "prx/libkernel/KernelErrors.hpp"
 #include "prx/libkernel/Module/EhFrame.hpp"
@@ -38,6 +39,8 @@
 #endif
 
 extern "C" std::int32_t ModuleIdForImage_nid_no_patch(const void* native);
+
+extern "C" bool ModuleHandleNamesImage_nid_no_patch(std::int32_t handle, const void* native);
 
 namespace {
 
@@ -286,7 +289,7 @@ void Fill(const dl_phdr_info& image, TInfo& info) {
     for (std::uint16_t i = 0; i < image.dlpi_phnum; ++i) {
         const auto& header = image.dlpi_phdr[i];
         const std::uintptr_t address = image.dlpi_addr + header.p_vaddr;
-        if (header.p_type == PT_LOAD && info.segment_count < std::size(info.segments)) {
+        if (header.p_type == PT_LOAD && !IsPageZeroAlias(image, header) && info.segment_count < std::size(info.segments)) {
             auto& segment = info.segments[info.segment_count++];
             segment.address = address;
             segment.size = ToU32(header.p_memsz, "segment size");
@@ -328,7 +331,7 @@ int CollectGuestImage(dl_phdr_info* image, std::size_t, void* data) {
     if (!name.empty() && !name.ends_with(".prx")) return 0;
     for (std::uint16_t i = 0; i < image->dlpi_phnum; ++i) {
         const auto& header = image->dlpi_phdr[i];
-        if (header.p_type != PT_LOAD) continue;
+        if (header.p_type != PT_LOAD || IsPageZeroAlias(*image, header)) continue;
         static_cast<std::vector<std::uintptr_t>*>(data)->push_back(image->dlpi_addr + header.p_vaddr);
         return 0;
     }
@@ -355,7 +358,7 @@ int AddGuestSegmentBytes(dl_phdr_info* image, std::size_t, void* data) {
     constexpr auto allAccess = PF_R | PF_W | PF_X;
     for (std::uint16_t i = 0; i < image->dlpi_phnum; ++i) {
         const auto& header = image->dlpi_phdr[i];
-        if (header.p_type != PT_LOAD || header.p_offset == 0 || (header.p_flags & allAccess) == allAccess) continue;
+        if (header.p_type != PT_LOAD || header.p_offset == 0 || IsPageZeroAlias(*image, header) || (header.p_flags & allAccess) == allAccess) continue;
         *static_cast<std::uint64_t*>(data) += PageSpan(header.p_vaddr, header.p_memsz);
     }
     return 0;
@@ -524,12 +527,13 @@ int FillModuleInfo(KernelModule handle, TInfo* info, bool titleOnly) {
     if (!GuestCopyIn_nid_no_patch(&size, &info->st_size, sizeof(size))) return SCE_KERNEL_ERROR_EFAULT;
     if (size != sizeof(TInfo)) return SCE_KERNEL_ERROR_EINVAL;
     for (const auto& image : GuestImages()) {
-        if (ModuleIdForImage_nid_no_patch(image.native) != handle) continue;
+        if (!ModuleHandleNamesImage_nid_no_patch(handle, image.native)) continue;
         if (titleOnly && SystemImage(image)) return SCE_KERNEL_ERROR_EPERM;
         TInfo result{};
         result.st_size = sizeof(TInfo);
 #if defined(_WIN32) || defined(__APPLE__)
         if (!Fill(image.address, result)) return SCE_KERNEL_ERROR_ESRCH;
+        if constexpr (std::is_same_v<TInfo, ModuleInfoEx>) result.id = handle;
 #else
         ImageSearch<TInfo> search{image.address, &result, false};
         dl_iterate_phdr(FindImage<TInfo>, &search);
@@ -627,7 +631,7 @@ int GetModuleInfoExByHandle_nid_no_patch(KernelModule handle, ModuleInfoEx* info
 }
 
 std::int32_t APS5_VABI sceKernelGetLibkernelTextLocation_nid_postfix(void** address, std::size_t* size) {
-    if (!address || !size) throw std::invalid_argument("sceKernelGetLibkernelTextLocation: null argument");
+    if (!address || !size) GuestFault_nid_no_patch(__func__);
     const auto images = GuestImages();
     if (images.empty()) throw std::runtime_error("sceKernelGetLibkernelTextLocation: the main program is not loaded");
     ModuleInfo info{};

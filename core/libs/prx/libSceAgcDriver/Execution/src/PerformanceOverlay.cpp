@@ -12,6 +12,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/ShaderResources.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libkernel/System/include/ThermalSensors.hpp"
+#include "prx/libc/include/HostThread.hpp"
 #include "prx/libc/include/HostThreadLocal.hpp"
 #include "prx/libkernel/AppMetadata/include/AppMetadata.hpp"
 #include <algorithm>
@@ -27,6 +28,7 @@
 #include <mutex>
 #include <stdexcept>
 #include <string_view>
+#include <system_error>
 #ifndef _WIN32
 #include <unistd.h>
 #endif
@@ -60,6 +62,8 @@ std::atomic<std::uint32_t> currentPage{0};
 std::atomic<std::uint64_t> gpuTotal{0};
 std::atomic<std::uint64_t> driverTotal{0};
 std::atomic<std::uint64_t> pipelineTotal{0};
+std::atomic<std::uint64_t> drawPacketTotal{0};
+std::atomic<std::uint64_t> dispatchPacketTotal{0};
 std::atomic<OverlayDriverCounters (*)()> driverCounters{nullptr};
 
 struct PacketCounterRegistry {
@@ -177,6 +181,18 @@ void PerformanceCounters::AddDriverNanoseconds(std::uint64_t nanoseconds) {
 
 void PerformanceCounters::CountPipeline() {
     pipelineTotal.fetch_add(1, std::memory_order_relaxed);
+}
+
+void PerformanceCounters::AddPacketNanoseconds(bool draw, std::uint64_t nanoseconds) {
+    (draw ? drawPacketTotal : dispatchPacketTotal).fetch_add(nanoseconds, std::memory_order_relaxed);
+}
+
+std::uint64_t PerformanceCounters::DrawPacketNanoseconds() {
+    return drawPacketTotal.load(std::memory_order_relaxed);
+}
+
+std::uint64_t PerformanceCounters::DispatchPacketNanoseconds() {
+    return dispatchPacketTotal.load(std::memory_order_relaxed);
 }
 
 std::uint64_t PerformanceCounters::GpuNanoseconds() {
@@ -619,13 +635,36 @@ std::optional<int> ReadOverlayCpuCelsius() {
     return celsius[0];
 }
 
+OverlayCpuTemperature::OverlayCpuTemperature(Source source) : state(std::make_shared<State>()) {
+    state->source = std::move(source);
+}
+
+std::optional<int> OverlayCpuTemperature::Sample() {
+    if (!state->reading.exchange(true, std::memory_order_acq_rel)) {
+        try {
+            Libc::StartHostThread([shared = state] {
+                std::optional<int> read;
+                try {
+                    read = shared->source();
+                } catch (const std::exception&) {
+                }
+                shared->celsius.store(read.value_or(-1), std::memory_order_relaxed);
+                shared->reading.store(false, std::memory_order_release);
+            }).detach();
+        } catch (const std::system_error&) {
+            state->reading.store(false, std::memory_order_release);
+        }
+    }
+    const int celsius = state->celsius.load(std::memory_order_relaxed);
+    if (celsius < 0) return std::nullopt;
+    return celsius;
+}
+
 std::optional<OverlayMemory> ReadVramBudget(const Graphics::Context& context) {
     if (context.memoryProperties2 == nullptr || context.physical == VK_NULL_HANDLE) return std::nullopt;
     const auto heap = Graphics::LargestDeviceLocalHeap(context.memory);
     if (!heap) return std::nullopt;
-    VkPhysicalDeviceMemoryBudgetPropertiesEXT reported{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
-    VkPhysicalDeviceMemoryProperties2 properties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2, &reported};
-    context.memoryProperties2(context.physical, &properties);
+    const auto reported = context.ReportedBudget();
     if (reported.heapBudget[*heap] == 0) return std::nullopt;
     return OverlayMemory{reported.heapUsage[*heap], reported.heapBudget[*heap]};
 }
@@ -846,7 +885,7 @@ std::array<std::array<float, 4>, OverlayColorCount> OverlayPalette(VkFormat form
     return palette;
 }
 
-PerformanceOverlay::PerformanceOverlay(const Graphics::Context& context, std::size_t slotCount) : context(context), slots(slotCount) {
+PerformanceOverlay::PerformanceOverlay(const Graphics::Context& context, std::size_t slotCount) : context(context), slots(slotCount), cpuTemperature(ReadOverlayCpuCelsius) {
     Graphics::Require(slotCount != 0, "the performance overlay needs at least one slot");
     try {
         const VkPushConstantRange push{VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(OverlayParameters)};
@@ -932,7 +971,9 @@ void PerformanceOverlay::NotePresent(OverlayStatistics::Clock::time_point at, Vk
     if (OverlaySampleDue(sampledAt, at)) {
         details.vram = ReadVramBudget(context);
         details.ram = ReadProcessPrivateBytes();
-        details.cpuCelsius = ReadOverlayCpuCelsius();
+#ifdef __linux__
+        details.cpuCelsius = cpuTemperature.Sample();
+#endif
         sampledAt = at;
     }
     details.display = display;
