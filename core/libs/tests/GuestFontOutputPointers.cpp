@@ -272,6 +272,11 @@ int main(int argc, char** argv) {
 
     Require(Faults([&] { sceFontRendererGetOutlineBufferSize(renderer, unmappedCount); }));
     Require(Faults([&] { sceFontRendererGetOutlineBufferSize(nullptr, unmappedCount); }));
+    std::uint32_t clearedBeforeFault = 7;
+    Require(Faults([&] { sceFontRendererGetOutlineBufferSize(reinterpret_cast<FontRenderer>(0x10), &clearedBeforeFault); }));
+    Require(clearedBeforeFault == 0);
+    Require(Faults([] { sceFontRendererGetOutlineBufferSize(reinterpret_cast<FontRenderer>(0x10), nullptr); }));
+    Require(Faults([] { sceFontRendererResetOutlineBuffer(reinterpret_cast<FontRenderer>(0x10)); }));
     Require(Faults([&] { sceFontGetPixelResolution(library, unmappedCount); }));
     Require(Faults([&] { sceFontGetPixelResolution(nullptr, unmappedCount); }));
     Require(Faults([&] { sceFontGetLibrary(nullptr, unmappedLibrary); }));
