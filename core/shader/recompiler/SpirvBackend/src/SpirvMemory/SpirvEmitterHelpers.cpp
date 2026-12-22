@@ -223,7 +223,7 @@ void DefineInputs(SpirvEmitterState& state) {
             }
         }
     }
-    if (state.requirements.orderedLdsLanes) {
+    if (state.requirements.orderedLdsLanes && OrderedLdsLanesActive(state)) {
         addBuiltin(StageInputKind::LocalInvocationIndex, 1u, "gl_LocalInvocationIndex");
     }
     if (state.laneCount == 2u || state.spannedWave || state.narrowReadFirstLaneExchange || state.narrowWave) {

@@ -2038,7 +2038,7 @@ void EmitProgram(SpirvEmitterState& state) {
         state.labels.emplace(block, label);
     }
     std::uint32_t orderedScratchDwords = 0u;
-    if (state.requirements.orderedLdsLanes) {
+    if (state.requirements.orderedLdsLanes && OrderedLdsLanesActive(state)) {
         const auto* workgroup = ShaderWorkgroupInput(state);
         if (workgroup == nullptr) FailEmit("ordered shared atomic needs a compute workgroup");
         const auto localSize = WorkgroupLocalSize(state, *workgroup);
@@ -2111,7 +2111,7 @@ void EmitProgram(SpirvEmitterState& state) {
             state.module.AddFunction(spv::OpVariable, TypePointer(state, spv::StorageClassFunction, TypeU32(state)), lane.scratchU32Variable, spv::StorageClassFunction);
         }
     }
-    if (state.requirements.orderedLdsLanes) {
+    if (state.requirements.orderedLdsLanes && OrderedLdsLanesActive(state)) {
         const auto firstInvocation = state.module.AllocateId();
         state.module.AddFunction(spv::OpIEqual, TypeBool(state), firstInvocation, EmitLocalInvocationIndex(state), ConstantU32(state, 0u));
         EmitIfCondition(state, firstInvocation, [&] {

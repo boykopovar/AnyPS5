@@ -44,6 +44,15 @@ auto Code(std::uint32_t waveSize, std::uint32_t offset, std::uint32_t destinatio
     });
 }
 
+bool OrderedExact(const ShaderRecompiler::SpirvTarget& target, std::uint32_t waveSize, std::uint32_t threads) {
+    const std::uint32_t hostSubgroup = target.subgroupSize == 0u ? waveSize : target.subgroupSize;
+    const bool halfHost = waveSize == 64u && hostSubgroup == 32u;
+    const bool spannedWave = halfHost && target.spannedWaves && threads == 64u;
+    const std::uint32_t laneCount = halfHost && !spannedWave ? 2u : 1u;
+    const std::uint32_t hostPerWave = std::max(1u, waveSize / laneCount);
+    return hostSubgroup >= hostPerWave && hostSubgroup % hostPerWave == 0u;
+}
+
 template<typename TUse>
 void Translate(std::span<const std::uint32_t> code, std::uint32_t waveSize, const ShaderRecompiler::SpirvTarget& target, TUse&& use, std::uint32_t threads = 0u) {
     std::vector<std::uint32_t> userData(8, 0u);
@@ -78,6 +87,82 @@ void ExpectError(TCheck&& check, const std::string& reason) {
         error = exception.what();
     }
     Require(error.find(reason) != std::string::npos, "lds condxchg: expected \"" + reason + "\", got \"" + error + "\"");
+}
+
+std::vector<std::uint32_t> BranchCode(std::uint32_t waveSize, std::uint32_t offset, std::uint32_t destination) {
+    const std::uint32_t saveExec = waveSize == 32u ? 0xbe943c6au : 0xbe94246au;
+    const std::uint32_t restoreExec = waveSize == 32u ? 0xbefe0314u : 0xbefe0414u;
+    std::vector<std::uint32_t> words{
+        0x34020085u, 0xe0381000u, 0x80000201u, 0xe0381010u, 0x80000601u, 0xbf8c3f70u,
+        0x7e160304u, 0x7e180305u, 0x7e1a02ffu, Sentinel, 0x7e140280u,
+        0x7d841480u, saveExec,
+        0xd9340000u, 0x00000206u, 0xd9340008u, 0x00000806u, 0xd9340010u, 0x00000806u,
+        0xbf8cc07fu, restoreExec, 0xbf8a0000u,
+        0x7e140280u, 0x7d841480u, saveExec,
+        0x36140088u, 0x7da41480u,
+    };
+    const std::uint32_t branch = static_cast<std::uint32_t>(words.size());
+    words.push_back(0u);
+    words.push_back(0xd9f80000u | offset);
+    words.push_back((destination << 24u) | 0x00000b07u);
+    words.push_back(0xbf8cc07fu);
+    const std::uint32_t target = static_cast<std::uint32_t>(words.size());
+    words.push_back(restoreExec);
+    words.push_back(0xbf8a0000u);
+    words.push_back(0x7e280300u | destination);
+    words.push_back(0x7e2a0300u | (destination + 1u));
+    words.push_back(0xd9d80000u);
+    words.push_back(0x16000006u);
+    words.push_back(0xd9d80008u);
+    words.push_back(0x18000006u);
+    words.push_back(0xd9d80010u);
+    words.push_back(0x1a000006u);
+    words.push_back(0xbf8cc07fu);
+    words.push_back(0xe0781000u);
+    words.push_back(0x80011401u);
+    words.push_back(0xe0781010u);
+    words.push_back(0x80011801u);
+    words.push_back(0xbf810000u);
+    words[branch] = 0xbf880000u | (target - branch - 1u);
+    return words;
+}
+
+void RunBranch(AgcDriver::VulkanDevice& device, const ShaderRecompiler::SpirvTarget& target) {
+    if (OrderedExact(target, 32u, 128u)) return;
+    constexpr std::uint32_t waveSize = 32u;
+    constexpr std::uint32_t threads = 128u;
+    constexpr std::uint32_t offset = 0x120u;
+    for (std::uint32_t tid = 0u; tid < threads; ++tid) {
+        auto* in = &Input[tid * Words];
+        const std::uint32_t wave = tid / waveSize;
+        const std::uint32_t lane = tid % waveSize;
+        const std::uint32_t base = wave * 0x400u;
+        in[0] = 0xffffffffu;
+        in[1] = 0xfffffffeu;
+        in[2] = Sign | (lane + 1u);
+        in[3] = Sign | (lane + 1u);
+        in[4] = base;
+        in[5] = base - offset;
+        in[6] = 0xa5a5a5a5u;
+        in[7] = 0x5a5a5a5au;
+    }
+    Output.fill(Sentinel);
+    auto code = BranchCode(waveSize, offset, 12u);
+    Translate(code, waveSize, target, [&](const auto& result) {
+        device.Dispatch(result, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(code.data()));
+        device.WaitIdle();
+    }, threads);
+    for (std::uint32_t tid = 0u; tid < threads; ++tid) {
+        const std::uint32_t lane = tid % waveSize;
+        const auto* in = &Input[tid * Words];
+        if (lane < 8u || (lane >= 16u && lane < 24u)) {
+            Require(Output[tid * Words + 1u] != Sentinel, "lds condxchg: branching lane did not exchange");
+        } else {
+            Expect(tid, 0u, in[3]);
+            Expect(tid, 1u, Sentinel);
+        }
+        for (std::uint32_t index = 4u; index < Words; ++index) Expect(tid, index, in[6u + index % 2u]);
+    }
 }
 
 void CheckRejections(AgcDriver::VulkanDevice& device) {
@@ -145,24 +230,55 @@ void FillPattern(std::uint32_t threads, std::uint32_t offset, Pattern pattern) {
     }
 }
 
-void CheckPattern(std::uint32_t threads) {
-    std::array<std::uint32_t, 2> state{0x13579bdfu, 0x2468ace0u};
-    for (std::uint32_t tid = 0u; tid < threads; ++tid) {
-        const auto* in = &Input[tid * Words];
-        Expect(tid, 0u, state[0]);
-        Expect(tid, 1u, state[1]);
-        if ((in[2] & Sign) != 0u) state[0] = in[2] & ~Sign;
-        if ((in[3] & Sign) != 0u) state[1] = in[3] & ~Sign;
+void CheckPattern(std::uint32_t threads, bool ordered) {
+    if (ordered) {
+        std::array<std::uint32_t, 2> state{0x13579bdfu, 0x2468ace0u};
+        for (std::uint32_t tid = 0u; tid < threads; ++tid) {
+            const auto* in = &Input[tid * Words];
+            Expect(tid, 0u, state[0]);
+            Expect(tid, 1u, state[1]);
+            if ((in[2] & Sign) != 0u) state[0] = in[2] & ~Sign;
+            if ((in[3] & Sign) != 0u) state[1] = in[3] & ~Sign;
+        }
+        for (std::uint32_t tid = 0u; tid < threads; ++tid) {
+            const auto* in = &Input[tid * Words];
+            Expect(tid, 2u, state[0]);
+            Expect(tid, 3u, state[1]);
+            for (std::uint32_t index = 4u; index < Words; ++index) Expect(tid, index, in[6u + index % 2u]);
+        }
+        return;
+    }
+    for (std::uint32_t word = 0u; word < 2u; ++word) {
+        const std::uint32_t initial = Input[word];
+        std::vector<std::uint32_t> sources;
+        for (std::uint32_t tid = 0u; tid < threads; ++tid) {
+            const auto mask = Input[tid * Words + 2u + word];
+            if ((mask & Sign) != 0u) sources.push_back(mask & ~Sign);
+        }
+        const auto legal = [&](std::uint32_t value) {
+            return value == initial || std::find(sources.begin(), sources.end(), value) != sources.end();
+        };
+        const std::uint32_t finalValue = Output[2u + word];
+        Require(legal(finalValue), "lds condxchg: pattern final dword is not a written value");
+        std::vector<std::uint32_t> returned;
+        for (std::uint32_t tid = 0u; tid < threads; ++tid) {
+            Expect(tid, 2u + word, finalValue);
+            const auto old = Output[tid * Words + word];
+            Require(legal(old), "lds condxchg: pattern returned dword is not a written value");
+            returned.push_back(old);
+        }
+        Require(std::find(returned.begin(), returned.end(), initial) != returned.end(), "lds condxchg: pattern lost the initial dword");
+        for (const auto source : sources) {
+            if (source != finalValue) Require(std::find(returned.begin(), returned.end(), source) != returned.end(), "lds condxchg: pattern lost an exchanged dword");
+        }
     }
     for (std::uint32_t tid = 0u; tid < threads; ++tid) {
         const auto* in = &Input[tid * Words];
-        Expect(tid, 2u, state[0]);
-        Expect(tid, 3u, state[1]);
         for (std::uint32_t index = 4u; index < Words; ++index) Expect(tid, index, in[6u + index % 2u]);
     }
 }
 
-void CheckContention(std::uint32_t threads) {
+void CheckContention(std::uint32_t threads, bool ordered) {
     for (std::uint32_t word = 0u; word < 2u; ++word) {
         const auto finalValue = Output[2u + word];
         Require(finalValue >= 1u && finalValue <= threads, "lds condxchg: invalid final contended dword");
@@ -173,10 +289,10 @@ void CheckContention(std::uint32_t threads) {
             const auto index = old == Input[word] ? 0u : old;
             Require(index <= threads && index != tid + 1u && !seen[index], "lds condxchg: invalid or duplicate returned contended dword");
             seen[index] = true;
-            Expect(tid, word, tid == 0u ? Input[word] : tid);
+            if (ordered) Expect(tid, word, tid == 0u ? Input[word] : tid);
         }
         Require(seen[0] && !seen[finalValue], "lds condxchg: contended dword returns lost an exchange");
-        Expect(0u, 2u + word, threads);
+        if (ordered) Expect(0u, 2u + word, threads);
     }
 }
 
@@ -200,7 +316,7 @@ void Run(AgcDriver::VulkanDevice& device, std::uint32_t waveSize, const ShaderRe
         }
         for (std::uint32_t index = 4u; index < Words; ++index) Expect(tid, index, in[6u + index % 2u]);
     }
-    if (contended) CheckContention(waveSize);
+    if (contended) CheckContention(waveSize, OrderedExact(target, waveSize, waveSize));
 }
 
 void RunPattern(AgcDriver::VulkanDevice& device, std::uint32_t waveSize, const ShaderRecompiler::SpirvTarget& target, Pattern pattern) {
@@ -212,7 +328,7 @@ void RunPattern(AgcDriver::VulkanDevice& device, std::uint32_t waveSize, const S
         device.Dispatch(result, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(code.data()));
         device.WaitIdle();
     });
-    CheckPattern(waveSize);
+    CheckPattern(waveSize, OrderedExact(target, waveSize, waveSize));
 }
 
 void FillWaveContended(std::uint32_t threads, std::uint32_t waveSize, std::uint32_t offset) {
@@ -232,16 +348,42 @@ void FillWaveContended(std::uint32_t threads, std::uint32_t waveSize, std::uint3
     }
 }
 
-void CheckWaveContended(std::uint32_t threads, std::uint32_t waveSize) {
+void CheckWaveContended(std::uint32_t threads, std::uint32_t waveSize, bool ordered) {
     const std::uint32_t waves = (threads + waveSize - 1u) / waveSize;
     for (std::uint32_t wave = 0u; wave < waves; ++wave) {
         const std::uint32_t present = std::min(waveSize, threads - wave * waveSize);
         for (std::uint32_t word = 0u; word < 2u; ++word) {
             const std::uint32_t initial = word == 0u ? 0xffffffffu : 0xfffffffeu;
-            for (std::uint32_t lane = 0u; lane < present; ++lane) {
-                const std::uint32_t tid = wave * waveSize + lane;
-                Expect(tid, 2u + word, present);
-                Expect(tid, word, lane == 0u ? initial : lane);
+            if (ordered) {
+                for (std::uint32_t lane = 0u; lane < present; ++lane) {
+                    const std::uint32_t tid = wave * waveSize + lane;
+                    Expect(tid, 2u + word, present);
+                    Expect(tid, word, lane == 0u ? initial : lane);
+                }
+            } else {
+                std::array<bool, MaxThreads + 2u> seen{};
+                for (std::uint32_t lane = 0u; lane < present; ++lane) {
+                    const std::uint32_t tid = wave * waveSize + lane;
+                    const auto old = Output[tid * Words + word];
+                    const auto index = old == initial ? 0u : old;
+                    Require(index <= present && !seen[index], "lds condxchg: invalid or duplicate returned contended dword");
+                    seen[index] = true;
+                }
+                Require(seen[0], "lds condxchg: contended dword returns lost an exchange");
+                std::uint32_t missing = 0u;
+                std::uint32_t missingCount = 0u;
+                for (std::uint32_t value = 1u; value <= present; ++value) {
+                    if (!seen[value]) {
+                        missing = value;
+                        ++missingCount;
+                    }
+                }
+                Require(missingCount == 1u && missing >= 1u, "lds condxchg: contended dword returns lost an exchange");
+                for (std::uint32_t lane = 0u; lane < present; ++lane) {
+                    const std::uint32_t tid = wave * waveSize + lane;
+                    const auto readback = Output[tid * Words + 2u + word];
+                    Require(readback >= 1u && readback <= present, "lds condxchg: invalid final contended dword");
+                }
             }
         }
         for (std::uint32_t lane = 0u; lane < present; ++lane) {
@@ -260,7 +402,7 @@ void RunWaveContention(AgcDriver::VulkanDevice& device, std::uint32_t waveSize, 
         device.Dispatch(result, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(code.data()));
         device.WaitIdle();
     }, threads);
-    CheckWaveContended(threads, waveSize);
+    CheckWaveContended(threads, waveSize, OrderedExact(target, waveSize, threads));
 }
 
 std::vector<std::uint32_t> LoopCode(std::uint32_t waveSize, std::uint32_t offset, std::uint32_t destination, std::uint32_t iterations) {
@@ -304,10 +446,19 @@ void RunLoop(AgcDriver::VulkanDevice& device, std::uint32_t waveSize, const Shad
         device.Dispatch(result, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(code.data()));
         device.WaitIdle();
     });
+    const bool ordered = OrderedExact(target, waveSize, waveSize);
     for (std::uint32_t tid = 0u; tid < waveSize; ++tid) {
         for (std::uint32_t word = 0u; word < 2u; ++word) {
-            Expect(tid, 2u + word, waveSize);
-            Expect(tid, word, tid == 0u ? waveSize : tid);
+            if (ordered) {
+                Expect(tid, 2u + word, waveSize);
+                Expect(tid, word, tid == 0u ? waveSize : tid);
+            } else {
+                const auto finalValue = Output[2u + word];
+                Require(finalValue >= 1u && finalValue <= waveSize, "lds condxchg: invalid loop final dword");
+                Expect(tid, 2u + word, finalValue);
+                const auto old = Output[tid * Words + word];
+                Require(old >= 1u && old <= waveSize, "lds condxchg: invalid loop returned dword");
+            }
         }
         for (std::uint32_t index = 4u; index < Words; ++index) Expect(tid, index, Input[tid * Words + 6u + index % 2u]);
     }
@@ -331,6 +482,7 @@ int main() {
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
         CheckRejections(*device);
+        RunBranch(*device, device->Target());
         CheckExecution(*device, 32u, device->Target());
         CheckExecution(*device, 64u, device->Target());
         CheckExecution(*device, 64u, device->ComputeTarget(32u));
