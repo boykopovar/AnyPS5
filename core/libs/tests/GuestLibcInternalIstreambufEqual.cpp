@@ -5,8 +5,15 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <stdexcept>
 #include <string>
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#endif
 
 namespace {
 
@@ -24,6 +31,31 @@ bool ThrowsInvalidArgument(TCall&& call) {
     } catch (const std::invalid_argument&) {
         return true;
     }
+}
+
+unsigned char* ReadOnlyPage() {
+#ifdef _WIN32
+    auto* page = static_cast<unsigned char*>(VirtualAlloc(nullptr, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    Require(page != nullptr, "read-only page allocation");
+    std::memset(page, 0, 4096);
+    DWORD previous = 0;
+    Require(VirtualProtect(page, 4096, PAGE_READONLY, &previous) != 0, "read-only page protection");
+#else
+    void* mapped = mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+    Require(mapped != MAP_FAILED, "read-only page mapping");
+    auto* page = static_cast<unsigned char*>(mapped);
+    std::memset(page, 0, 4096);
+    Require(mprotect(page, 4096, PROT_READ) == 0, "read-only page protection");
+#endif
+    return page;
+}
+
+void UnmapPage(unsigned char* page) {
+#ifdef _WIN32
+    Require(VirtualFree(page, 0, MEM_RELEASE) != 0, "read-only page release");
+#else
+    Require(munmap(page, 4096) == 0, "read-only page release");
+#endif
 }
 
 template<typename TChar>
@@ -134,6 +166,14 @@ void CheckEqual(EqualFunction equal, const std::basic_string<TChar>& text) {
     {
         GuestLocale::InputIterator valid{};
         Require(ThrowsInvalidArgument([&] { equal(nullptr, &valid); }) && ThrowsInvalidArgument([&] { equal(&valid, nullptr); }), "a null iterator throws std::invalid_argument");
+        Require(ThrowsInvalidArgument([&] { equal(reinterpret_cast<GuestLocale::InputIterator*>(std::uintptr_t{0x10}), &valid); }) &&
+            ThrowsInvalidArgument([&] { equal(&valid, reinterpret_cast<GuestLocale::InputIterator*>(std::uintptr_t{0x10})); }),
+            "an unreadable iterator throws std::invalid_argument");
+        unsigned char* page = ReadOnlyPage();
+        auto* readOnly = reinterpret_cast<GuestLocale::InputIterator*>(page);
+        Require(ThrowsInvalidArgument([&] { equal(readOnly, &valid); }) && page[0] == 0 && page[8] == 0,
+            "a read-only iterator throws std::invalid_argument without writing the iterator back");
+        UnmapPage(page);
     }
 }
 
