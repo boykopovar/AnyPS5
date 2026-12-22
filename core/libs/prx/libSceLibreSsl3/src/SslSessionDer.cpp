@@ -511,4 +511,19 @@ LibreSsl3SslSession* APS5_VABI d2i_SSL_SESSION_nid_postfix(
     return decoded;
 }
 
+void APS5_VABI SSL_SESSION_free_nid_disambig1_nid_postfix(LibreSsl3SslSession* session) {
+    if (!session) return;
+    LibreSsl3SslSession copy{};
+    if (!GuestCopyIn_nid_no_patch(&copy, session, sizeof(copy))) GuestFault_nid_no_patch(__func__);
+    {
+        const GuestArena::HostWrite write(&session->references, sizeof(session->references));
+        if (!write.Open() || !GuestWritable_nid_no_patch(&session->references, sizeof(session->references)))
+            GuestFault_nid_no_patch(__func__);
+        std::atomic_ref<std::int32_t> references(session->references);
+        if (references.fetch_sub(1, std::memory_order_acq_rel) > 1) return;
+    }
+    ReleaseFields(copy);
+    free_nid_postfix(session);
+}
+
 }
