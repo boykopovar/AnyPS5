@@ -4966,13 +4966,13 @@ int main(int argc, char** argv) {
             RunNestedRecordTests(*device, NestedCase::SharedScan);
             return 0;
         }
-        if (argc == 2 && std::strcmp(argv[1], "--pointer-record-back") == 0) {
-            RunPointerRecordBackTests(*device);
-            return 0;
-        }
         if (argc == 2 && std::strcmp(argv[1], "--runtime-capture") == 0) {
             RunRuntimeAddressTests(*device);
             RunRuntimeCaptureStorageTableTest(*device);
+            return 0;
+        }
+        if (argc == 2 && std::strcmp(argv[1], "--pointer-record-back") == 0) {
+            RunPointerRecordBackTests(*device);
             return 0;
         }
         if (argc == 2 && std::strcmp(argv[1], "--layout-only") == 0) {
