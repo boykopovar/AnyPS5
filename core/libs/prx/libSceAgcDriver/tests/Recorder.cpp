@@ -8191,7 +8191,8 @@ void vertexWindowMirrorTests(const Device& device) {
     const auto first = CopyDrawInput(context, &cache, window, 16384, 1, Use::Vertex, 8192);
     Require(first.reused && !first.buffer->Mapped() && deviceHolds(first.buffer, 8192, 16384) && cache.DrawInputBytes().second == 16384, "a kept vertex window was not mirrored");
     const auto lower = CopyDrawInput(context, &cache, window, 16384, 1, Use::Vertex, 4096);
-    Require(lower.reused && lower.buffer != first.buffer && !lower.buffer->Mapped() && cache.DrawInputBytes().second == 16384, "filling in a mirrored vertex window kept its old mirror");
+    if (Recorder::KeepInputMirrors() && !DrawPipelineEnabled()) Require(lower.reused && lower.buffer == first.buffer && cache.DrawInputBytes().second == 16384, "filling in a mirrored vertex window with input mirrors kept across stores dropped its mirror");
+    else Require(lower.reused && lower.buffer != first.buffer && !lower.buffer->Mapped() && cache.DrawInputBytes().second == 16384, "filling in a mirrored vertex window kept its old mirror");
     Require(deviceHolds(lower.buffer, 4096, 16384), "the mirror of a filled-in vertex window misses the filled bytes");
     cache.Sync();
 }
@@ -8337,11 +8338,13 @@ bool drawInputMirrorTests(const Device& device) {
     countedBudgetFull = true;
     countedBudgetReads = 0;
     constexpr std::uint32_t reuses = 200;
+    const auto refusedBefore = Recorder::InputMirrorTotals().refused;
     const auto refusedAt = std::chrono::steady_clock::now();
     for (std::uint32_t i = 0; i < reuses; ++i) Require(mirrored(second, large) == largeHost, "a draw input was mirrored past the device-local headroom");
     const auto allowed = 1 + static_cast<std::uint32_t>((std::chrono::steady_clock::now() - refusedAt) / Recorder::RefusedMirrorPause);
     const auto reads = countedBudgetReads.load();
     Require(reads <= allowed, "a refused draw input mirror was tried again on every reuse: " + std::to_string(reads) + " budget reads for " + std::to_string(reuses) + " reuses");
+    Require(Recorder::InputMirrorTotals().refused - refusedBefore == reuses, "the reuses during a refusal pause were not counted as refused mirrors");
     bool smallRetryChecked = false;
     for (std::uint32_t attempt = 0; attempt < 5 && !smallRetryChecked; ++attempt) {
         auto refusalStart = refusedAt;
@@ -8384,6 +8387,245 @@ bool drawInputMirrorTests(const Device& device) {
     shared.KeepDrawSnapshot(fourth, held, generation, registry, sharedHost, Use::Vertex);
     Require(shared.ReusableDrawSnapshot(fourth, held, Use::Vertex, nullptr, 0, nullptr, 0, nullptr, true) == sharedHost && shared.DrawInputBytes().second == 0, "a draw input was mirrored on a device whose memory is all device-local");
     return slowReadChecked && smallRetryChecked;
+}
+
+bool keptInputMirrorTests(const Device& device) {
+    using namespace AgcDriver::GuestMemory;
+    using Use = Recorder::SnapshotUse;
+    using Drop = Recorder::MirrorDrop;
+    const auto& context = device.GetContext();
+    if (SkipOnCpuVulkan(device, "a kept draw input mirror was not refreshed in device memory")) return false;
+    constexpr std::size_t block = 65536;
+    constexpr std::size_t bytes = 4 * block;
+    void* watched = WriteWatched() ? AllocateWatched(bytes, block) : nullptr;
+    void* other = WriteWatched() ? AllocateWatched(block, block) : nullptr;
+    struct Release {
+        void* block;
+        std::size_t bytes;
+        ~Release() {
+            if (block != nullptr) ReleaseWatched(block, bytes);
+        }
+    } release{watched, bytes}, releaseOther{other, block};
+    if (watched == nullptr || other == nullptr) {
+        std::cout << "write watching unavailable: kept draw input mirrors not tested\n";
+        return false;
+    }
+    auto* words = static_cast<std::uint32_t*>(watched);
+    for (std::uint32_t i = 0; i < bytes / sizeof(std::uint32_t); ++i) words[i] = i * 7u + 1u;
+    const auto address = reinterpret_cast<std::uint64_t>(watched);
+    Recorder cache(context);
+    const auto settle = [&] {
+        cache.Sync();
+        Recorder::ReleaseFinishedKeeps();
+        cache.FlushDeferredReleases();
+    };
+    const auto totals = [] { return Recorder::InputMirrorTotals(); };
+    const auto dropped = [](const Recorder::InputMirrorCounts& now, const Recorder::InputMirrorCounts& before, Drop reason) { return now.drops[static_cast<std::size_t>(reason)] - before.drops[static_cast<std::size_t>(reason)]; };
+    const auto draw = [&] { return CopyDrawInput(context, &cache, address, bytes, 1, Use::Vertex); };
+
+    auto first = draw();
+    Require(!first.reused && first.forgetStamp.has_value() == ForgetTracked(), "the first copy of a kept draw input is wrong or carries no mapping stamp");
+    KeepDrawInput(&cache, address, first, Use::Vertex, 0);
+    first.buffer.reset();
+    const auto beforeMirror = totals();
+    const auto mirrored = draw();
+    auto mirror = mirrored.buffer;
+    Require(mirrored.reused && !mirror->Mapped() && totals().made == beforeMirror.made + 1, "the first reuse of a kept draw input was not mirrored in device memory");
+    settle();
+
+    const auto beforeFrame = totals();
+    const auto nextFrame = draw();
+    Require(nextFrame.reused && nextFrame.buffer == mirror && totals().made == beforeFrame.made && totals().refreshed == beforeFrame.refreshed && totals().refreshedBytes == beforeFrame.refreshedBytes, "a mirrored draw input drawn again in the next frame without a store was copied again");
+    settle();
+
+    const auto beforeStore = totals();
+    words[(2 * block + 64) / sizeof(std::uint32_t)] ^= 0x5a5a5a5au;
+    const auto stored = draw();
+    const auto afterStore = totals();
+    Require(stored.reused && stored.buffer == mirror, "a CPU store into a mirrored draw input dropped its mirror instead of refreshing it");
+    Require(afterStore.refreshed == beforeStore.refreshed + 1 && afterStore.refreshedSpans == beforeStore.refreshedSpans + 1 && afterStore.refreshedBytes - beforeStore.refreshedBytes == block && afterStore.made == beforeStore.made, "a CPU store into one block of a mirrored draw input re-copied more than that block");
+    Require(drawInputHolds(context, cache, mirror, address, bytes), "a refreshed draw input mirror does not hold the guest bytes after a CPU store");
+    settle();
+
+    const auto beforeDiscard = totals();
+    words[(block + 256) / sizeof(std::uint32_t)] ^= 0x1234u;
+    const auto patched = draw();
+    Require(patched.reused && patched.buffer == mirror && totals().refreshed == beforeDiscard.refreshed + 1, "a CPU store before a failed submit did not refresh the mirror");
+    Recorder::FailNextSubmitsForTest(1);
+    std::string submitError;
+    try {
+        cache.Submit();
+    } catch (const std::runtime_error& error) {
+        submitError = error.what();
+    }
+    Recorder::FailNextSubmitsForTest(0);
+    Require(!submitError.empty(), "the injected submit failure did not fail the submit");
+    const auto afterDiscard = draw();
+    Require(afterDiscard.reused && afterDiscard.buffer != mirror && dropped(totals(), beforeDiscard, Drop::Failed) == 1, "a mirror whose patch was discarded with its batch was reused");
+    Require(drawInputHolds(context, cache, afterDiscard.buffer, address, bytes), "a mirror made again after a discarded patch does not hold the guest bytes");
+    mirror = afterDiscard.buffer;
+    settle();
+
+    const auto beforeEqual = totals();
+    const auto unchanged = words[block / sizeof(std::uint32_t)];
+    static_cast<volatile std::uint32_t*>(words)[block / sizeof(std::uint32_t)] = unchanged;
+    const auto equal = draw();
+    Require(equal.reused && equal.buffer == mirror && totals().unchangedRefreshes == beforeEqual.unchangedRefreshes + 1 && totals().refreshedBytes == beforeEqual.refreshedBytes, "a CPU store of equal bytes into a mirrored draw input was copied");
+    settle();
+
+    const auto beforeDriverOnly = totals();
+    MarkWritten(address + 3 * block, 16);
+    const auto driverOnly = draw();
+    Require(driverOnly.reused && driverOnly.buffer == mirror && totals().unchangedRefreshes == beforeDriverOnly.unchangedRefreshes + 1, "a driver store into a mirrored draw input did not make its blocks be checked again");
+    settle();
+
+    const auto beforeDriver = totals();
+    words[(3 * block + 128) / sizeof(std::uint32_t)] += 3u;
+#ifdef _WIN32
+    Require(ResetWriteWatch(reinterpret_cast<void*>(address + 3 * block), block) == 0, "the CPU report of a store could not be cleared");
+#endif
+    const auto hidden = draw();
+    Require(hidden.reused && hidden.buffer == mirror && totals().refreshed == beforeDriver.refreshed && totals().unchangedRefreshes == beforeDriver.unchangedRefreshes, "a store whose CPU report was cleared still reached the write tracker, so the driver store below is not tested alone");
+    MarkWritten(address + 3 * block + 128, sizeof(std::uint32_t));
+    const auto driver = draw();
+    Require(driver.reused && driver.buffer == mirror && totals().refreshed == beforeDriver.refreshed + 1 && totals().refreshedBytes - beforeDriver.refreshedBytes == block, "a driver store into a mirrored draw input did not re-copy its block");
+    Require(drawInputHolds(context, cache, mirror, address, bytes), "a mirror refreshed after a driver store does not hold the guest bytes");
+    Require(drawInputHolds(context, cache, mirror, address, bytes), "a refreshed draw input mirror does not hold the guest bytes after a driver store");
+    settle();
+
+    const auto readback = [&](std::shared_ptr<Buffer>& into) {
+        into = std::make_shared<Buffer>(context, bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+        const auto commands = cache.Commands();
+        RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+        CopyBuffer(context, commands, mirror->Handle(), 0, into->Handle(), 0, bytes);
+        RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT);
+        cache.Keep(mirror);
+        cache.Keep(into);
+    };
+    std::vector<std::byte> before(bytes);
+    std::memcpy(before.data(), watched, bytes);
+    std::shared_ptr<Buffer> earlier;
+    std::shared_ptr<Buffer> later;
+    readback(earlier);
+    words[64] ^= 0xffffffffu;
+    const auto ordered = draw();
+    readback(later);
+    settle();
+    Require(ordered.reused && ordered.buffer == mirror, "a store between two uses in one batch dropped the mirror");
+    Require(std::memcmp(earlier->Bytes().data(), before.data(), bytes) == 0, "a use recorded before a mirror refresh in the same batch saw the refreshed bytes");
+    Require(std::memcmp(later->Bytes().data(), watched, bytes) == 0, "a use recorded after a mirror refresh in the same batch missed the refreshed bytes");
+
+    {
+        const auto pinned = cache.ReusableDrawSnapshot(address, bytes, Use::Vertex);
+        Require(pinned != nullptr && pinned->Mapped(), "the host snapshot of a mirrored draw input is gone");
+        const auto beforePinned = totals();
+        words[8] += 1u;
+        const auto busy = draw();
+        Require(!busy.reused && dropped(totals(), beforePinned, Drop::NotSole) == 1, "a mirrored draw input whose host snapshot was still in use was refreshed in place");
+        KeepDrawInput(&cache, address, busy, Use::Vertex, 0);
+    }
+    settle();
+    const auto again = draw();
+    Require(again.reused && !again.buffer->Mapped(), "a draw input kept again after a refused refresh was not mirrored again");
+    const auto remirrored = again.buffer;
+    settle();
+
+    if (!ForgetTracked()) {
+        std::cout << "allocation changes are not reported per range on this host: mapping stamps not tested\n";
+    } else {
+        const auto beforeUnrelated = totals();
+        {
+            GuestAllocations::Mutation mutation;
+            mutation.Add(other, block, true, true, false);
+        }
+        {
+            GuestAllocations::Mutation mutation;
+            mutation.Remove(other);
+        }
+        const auto unrelated = draw();
+        Require(unrelated.reused && unrelated.buffer == remirrored && totals().made == beforeUnrelated.made && dropped(totals(), beforeUnrelated, Drop::Registry) == 0, "an allocation change of another range dropped a mirrored draw input");
+        settle();
+
+        const auto beforeRemap = totals();
+        {
+            GuestAllocations::Mutation mutation;
+            mutation.Add(reinterpret_cast<void*>(address + block), block, true, true, false);
+        }
+        {
+            GuestAllocations::Mutation mutation;
+            mutation.Remove(reinterpret_cast<void*>(address + block));
+        }
+        const auto remapped = draw();
+        Require(!remapped.reused && dropped(totals(), beforeRemap, Drop::Remap) == 1, "a remap of a mirrored draw input's range kept the mirror");
+        KeepDrawInput(&cache, address, remapped, Use::Vertex, 0);
+        settle();
+
+        {
+            GuestAllocations::Mutation mutation;
+            mutation.Add(reinterpret_cast<void*>(address + block), block, true, true, false);
+        }
+        const auto registered = draw();
+        KeepDrawInput(&cache, address, registered, Use::Vertex, 0);
+        const auto registeredMirror = draw();
+        Require(registeredMirror.reused && !registeredMirror.buffer->Mapped(), "a draw input over a mapped block was not mirrored");
+        settle();
+        const auto beforeUnmap = totals();
+        {
+            GuestAllocations::Mutation mutation;
+            mutation.Unmap(reinterpret_cast<void*>(address + block), block, [](const void*, std::size_t, const void*, bool) {});
+        }
+        const auto unmapped = draw();
+        Require(!unmapped.reused && dropped(totals(), beforeUnmap, Drop::Remap) == 1, "a guest unmap inside a mirrored draw input's range kept the mirror");
+        KeepDrawInput(&cache, address, unmapped, Use::Vertex, 0);
+        settle();
+    }
+
+    constexpr std::size_t indexBytes = block;
+    const auto indexAt = address + 2 * block;
+    auto* indices = reinterpret_cast<std::uint32_t*>(indexAt);
+    for (std::uint32_t i = 0; i < indexBytes / sizeof(std::uint32_t); ++i) indices[i] = 10u + i % 1000u;
+    indices[100] = 5000u;
+    const auto drawIndices = [&] { return CopyDrawInput(context, &cache, indexAt, indexBytes, 4, Use::Index32); };
+    auto indexFirst = drawIndices();
+    Require(!indexFirst.reused, "the first index copy was reused");
+    KeepDrawInput(&cache, indexAt, indexFirst, Use::Index32, 5000u, 10u);
+    indexFirst.buffer.reset();
+    const auto indexMirrored = drawIndices();
+    Require(indexMirrored.reused && !indexMirrored.buffer->Mapped() && indexMirrored.derived == 5000u && indexMirrored.lowest == 10u, "a reused index input was not mirrored with its index range");
+    settle();
+    indices[100] = 17u;
+    indices[200] = 3u;
+    indices[300] = 9000u;
+    const auto indexRefreshed = drawIndices();
+    Require(indexRefreshed.reused && indexRefreshed.buffer == indexMirrored.buffer && indexRefreshed.derived == 9000u && indexRefreshed.lowest == 3u, "a refreshed index input kept its old index range");
+    Require(drawInputHolds(context, cache, indexRefreshed.buffer, indexAt, indexBytes), "a refreshed index mirror does not hold the guest indices");
+    settle();
+    indices[300] = 1u;
+    const auto indexLowered = drawIndices();
+    Require(indexLowered.reused && indexLowered.derived == 1009u, "a refreshed index input did not lower its highest index when the highest one was overwritten");
+    settle();
+
+    constexpr std::size_t restartBytes = block;
+    const auto restartAt = address + 3 * block;
+    auto* shorts = reinterpret_cast<std::uint16_t*>(restartAt);
+    for (std::uint32_t i = 0; i < restartBytes / sizeof(std::uint16_t); ++i) shorts[i] = static_cast<std::uint16_t>(20u + i % 500u);
+    shorts[50] = 0xffffu;
+    const auto drawRestart = [&] { return CopyDrawInput(context, &cache, restartAt, restartBytes, 2, Use::Index16Restart); };
+    auto restartFirst = drawRestart();
+    Require(!restartFirst.reused, "the first restart index copy was reused");
+    KeepDrawInput(&cache, restartAt, restartFirst, Use::Index16Restart, 520u, 20u);
+    restartFirst.buffer.reset();
+    const auto restartMirrored = drawRestart();
+    Require(restartMirrored.reused && !restartMirrored.buffer->Mapped() && restartMirrored.derived == 520u, "a reused restart index input was not mirrored with its index range");
+    settle();
+    shorts[60] = 0xffffu;
+    shorts[70] = 700u;
+    shorts[80] = 5u;
+    const auto restartRefreshed = drawRestart();
+    Require(restartRefreshed.reused && restartRefreshed.buffer == restartMirrored.buffer && restartRefreshed.derived == 701u && restartRefreshed.lowest == 5u, "a refreshed restart index input has the wrong index range (the restart value counted, or the old range kept)");
+    Require(drawInputHolds(context, cache, restartRefreshed.buffer, restartAt, restartBytes), "a refreshed restart index mirror does not hold the guest indices");
+    settle();
+    return true;
 }
 
 void drawInputReuseTests(const Device& device, Recorder& recorder) {
@@ -8440,7 +8682,8 @@ void drawInputReuseTests(const Device& device, Recorder& recorder) {
     Require(CopyDrawInput(context, &recorder, address, size, 4, Use::Index32).derived == 0xdead, "the new copy was not kept");
     MarkWritten(address + 128, 4);
     const auto marked = CopyDrawInput(context, &recorder, address, size, 4, Use::Index32);
-    Require(!marked.reused && equalsGuest(marked), "a draw input outlived a stamped GPU store");
+    const bool keptMirrors = Recorder::KeepInputMirrors() && !DrawPipelineEnabled();
+    Require(marked.reused == keptMirrors && (keptMirrors ? drawInputHolds(context, recorder, marked.buffer, address, size) : equalsGuest(marked)), "a draw input outlived a stamped GPU store, or a kept one was not reused after a stamp that changed no bytes");
     KeepDrawInput(&recorder, address, marked, Use::Index32, 1);
     Require(CopyDrawInput(context, &recorder, address, size, 4, Use::Index32).reused, "the copy after the GPU store was not kept");
     alignas(64) static std::byte other[64];
@@ -8452,7 +8695,9 @@ void drawInputReuseTests(const Device& device, Recorder& recorder) {
         GuestAllocations::Mutation mutation;
         mutation.Remove(other);
     }
-    Require(!CopyDrawInput(context, &recorder, address, size, 4, Use::Index32).reused, "a draw input outlived a registry mutation");
+    const auto elsewhere = CopyDrawInput(context, &recorder, address, size, 4, Use::Index32);
+    const bool keptElsewhere = keptMirrors && AgcDriver::GuestMemory::ForgetTracked();
+    Require(elsewhere.reused == keptElsewhere && (keptElsewhere ? drawInputHolds(context, recorder, elsewhere.buffer, address, size) : equalsGuest(elsewhere)), "a draw input outlived a registry mutation of another range, or a kept one was dropped by it");
     const auto pool = address + 8192;
     const auto whole = CopyDrawInput(context, &recorder, pool, 12288, 1, Use::Vertex);
     Require(!whole.reused && std::memcmp(whole.buffer->Bytes().data(), reinterpret_cast<const void*>(pool), 12288) == 0, "the vertex pool copy is wrong");
@@ -22789,6 +23034,23 @@ int main(int argc, char** argv) {
         }
         if (argc == 2 && std::string_view(argv[1]) == "--draw-snapshot-epoch-only") {
             drawSnapshotEpochTests(device);
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--kept-input-mirrors-only") {
+            if (!Recorder::KeepInputMirrors() || !Recorder::DrawInputMirrors() || DrawPipelineEnabled()) {
+                std::cout << "skipped, APS5_KEEP_INPUT_MIRRORS is not set, is not built for this platform, mirrors are off or APS5_DRAW_PIPELINE is set\n";
+                return 77;
+            }
+            if (!device.GetContext().HostMemoryType(~0u)) {
+                std::cout << "skipped, the device has no memory type outside its device-local heaps, so draw inputs get no device-local mirror\n";
+                return 77;
+            }
+            if (!AgcDriver::GuestMemory::WriteWatched() || !keptInputMirrorTests(device)) {
+                std::cout << "skipped, write watching or a device-local GPU is unavailable, so kept draw input mirrors were not tested\n";
+                return 77;
+            }
+            vertexWindowMirrorTests(device);
+            std::cout << "Kept draw input mirror tests passed\n";
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--draw-input-mirrors-only") {

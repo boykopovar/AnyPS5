@@ -319,6 +319,7 @@ constexpr std::size_t ForgetSlotCount = 65536;
 constexpr std::uint64_t ForgetBlockBytes = 65536;
 std::array<std::atomic<std::uint64_t>, ForgetSlotCount> forgetSlots{};
 std::atomic<std::uint64_t> wideForget{0};
+std::atomic<bool> forgetTracked{false};
 
 void raiseForgetSlot(std::atomic<std::uint64_t>& slot, std::uint64_t serial) {
     auto current = slot.load(std::memory_order_relaxed);
@@ -979,7 +980,10 @@ void PageStates::initialize() {
         const auto overlaps = [&](const PageSpan& other) { return other.size != 0 && window.base < other.base + other.size && other.base < window.base + window.size; };
         if (overlaps(arena) || overlaps(image)) window = {};
         const bool windowCached = window.allocate(true);
-        if (arenaCached || imageCached || windowCached || WriteIndexEnabled()) GuestAllocations::GuestAllocationsSetInvalidator_nid_postfix(&ForgetPages);
+        if (arenaCached || imageCached || windowCached || WriteIndexEnabled()) {
+            GuestAllocations::GuestAllocationsSetInvalidator_nid_postfix(&ForgetPages);
+            forgetTracked.store(true, std::memory_order_release);
+        }
         if (arenaCached || imageCached || windowCached) GuestArena::GuestArenaSetAccessObserver_nid_postfix(&ForgetInaccessiblePages);
     });
     ready.store(true, std::memory_order_release);
@@ -1365,6 +1369,11 @@ bool PageStateCachedForTest(std::uintptr_t address, std::size_t bytes) {
 
 std::uint64_t ForgetSerial() {
     return forgetSerial.load(std::memory_order_acquire);
+}
+
+bool ForgetTracked() {
+    Pages().initialize();
+    return forgetTracked.load(std::memory_order_acquire);
 }
 
 std::uint64_t ForgetStamp(std::uint64_t address, std::size_t bytes) {
@@ -2315,11 +2324,12 @@ bool collectWindowsWrites(StampRuns& runs, std::uint64_t first, std::uint64_t st
         auto cursor = first;
         while (cursor < stop) {
             std::size_t count = tracker.pages.size();
-            if (!collect(cursor, static_cast<std::size_t>(stop - cursor), tracker.pages.data(), &count, clear)) return false;
+            const bool collected = collect(cursor, static_cast<std::size_t>(stop - cursor), tracker.pages.data(), &count, clear);
             for (std::size_t i = 0; i < count; ++i) {
                 const auto page = reinterpret_cast<std::uintptr_t>(tracker.pages[i]);
                 stampWrittenRun(&runs, page, page + WritePageBytes);
             }
+            if (!collected) return false;
             if (count < tracker.pages.size()) break;
             cursor = reinterpret_cast<std::uintptr_t>(tracker.pages[count - 1]) + WritePageBytes;
         }
@@ -2330,7 +2340,7 @@ bool collectWindowsWrites(StampRuns& runs, std::uint64_t first, std::uint64_t st
     return fresh || singlePass || runs.stamped == 0 || walk(true);
 }
 
-void noteRefusedWalk(WriteTracker& tracker, std::uint64_t first, std::uint64_t stop) {
+void noteRefusedWalk(WriteTracker& tracker, std::uint64_t first, std::uint64_t stop, bool everyWrite) {
     const auto pagesOf = [&](auto list, auto&& each) {
         auto cursor = first;
         while (cursor < stop) {
@@ -2342,6 +2352,7 @@ void noteRefusedWalk(WriteTracker& tracker, std::uint64_t first, std::uint64_t s
         }
     };
     StampRuns runs{tracker, StampKind::Cpu};
+    if (everyWrite) pagesOf(&GuestArena::GuestArenaCollectWritesSkippingRefused_nid_no_patch, [&](std::uintptr_t page) { stampWrittenRun(&runs, page, page + WritePageBytes); });
     pagesOf(&GuestArena::GuestArenaTakeUnreportedPages_nid_no_patch, [&](std::uintptr_t page) { stampWrittenRun(&runs, page, page + WritePageBytes); });
     const auto generation = tracker.generation.load(std::memory_order_relaxed);
     pagesOf(&GuestArena::GuestArenaComparedPages_nid_no_patch, [&](std::uintptr_t page) { tracker.refused[tracker.blockOf(page)] = generation; });
@@ -2362,7 +2373,7 @@ bool walkWrites(WriteTracker& tracker, std::uint64_t first, std::uint64_t stop, 
 #endif
     if (window != nullptr) stampWindowRuns(runs);
 #ifdef _WIN32
-    if (!complete) noteRefusedWalk(tracker, first, stop);
+    if (!complete) noteRefusedWalk(tracker, first, stop, kind == StampKind::Cpu && !armedOnly);
 #endif
     return complete;
 }
@@ -2651,7 +2662,8 @@ std::uint64_t ChangedSince(std::uint64_t address, std::size_t bytes, std::uint64
         const auto cut = first + (((stop - first) / 2) & ~std::uint64_t{WritePageBytes - 1});
         if (cut > first) walkWrites(tracker, first, cut, StampKind::Cpu);
 #ifdef _WIN32
-        noteRefusedWalk(tracker, cut, stop);
+        else ++tracker.generation;
+        noteRefusedWalk(tracker, cut, stop, true);
 #endif
         walked[index] = false;
     }
@@ -3447,6 +3459,11 @@ private:
 };
 
 static std::atomic<bool> ownStoreCompare{false};
+static thread_local void (*storeGuard)(std::uint64_t, std::size_t) = nullptr;
+
+void SetStoreGuard(void (*guard)(std::uint64_t address, std::size_t bytes)) {
+    storeGuard = guard;
+}
 
 void SetOwnStoreCompare(bool compare) {
     ownStoreCompare.store(compare, std::memory_order_release);
@@ -3469,6 +3486,7 @@ using OwnStoreRanges = std::span<const OwnStoreRange>;
 
 std::uint64_t storeOwn(std::uint64_t address, std::size_t bytes, bool imaged, const std::function<OwnStoreRanges(std::span<std::byte>)>& store, bool complete = true) {
     if (bytes == 0) return 0;
+    if (storeGuard != nullptr) storeGuard(address, bytes);
     const auto pinned = pinStoreRanges(address, bytes);
     const OpenStore openStore{address, bytes, true};
     const auto stampStored = [complete](WriteTracker& tracker, OwnStoreRanges stored) -> std::uint64_t {
@@ -4222,7 +4240,8 @@ std::atomic<bool> flushHookRetired{false};
 std::atomic<std::uint32_t> flushHooksRunning{0};
 std::atomic<std::uint64_t> flushHookGeneration{0};
 thread_local std::uint64_t flushHookRetiringGeneration = 0;
-std::atomic<void (*)(std::uint64_t, std::size_t)> readGuard{nullptr};
+std::atomic<ReadGuard> readGuard{nullptr};
+std::atomic<ReadGuard> observationGuard{nullptr};
 std::atomic<bool (*)(std::uint64_t, std::size_t)> queuedWriteRecorder{nullptr};
 std::atomic<void (*)()> queuedWriteSubmitter{nullptr};
 
@@ -4260,8 +4279,15 @@ auto CurrentFlushHook() -> void (*)(std::uint64_t, std::size_t) {
     return flushHook.load(std::memory_order_acquire);
 }
 
-void SetReadGuard(void (*guard)(std::uint64_t address, std::size_t bytes)) {
-    readGuard.store(guard, std::memory_order_release);
+void SetReadGuard(ReadGuard guard) {
+    SetReadGuards(guard, guard);
+}
+
+void SetReadGuards(ReadGuard access, ReadGuard observation) {
+    static std::mutex registration;
+    const std::lock_guard lock(registration);
+    observationGuard.store(observation, std::memory_order_release);
+    readGuard.store(access, std::memory_order_release);
     GuestArena::GuestArenaSetHostReadHook_nid_no_patch(&PrepareHostRead);
 }
 
@@ -4314,6 +4340,10 @@ void MaterializeCommitted_nid_no_patch(std::uint64_t address, std::size_t bytes)
 
 void FlushGpuWrites(std::uint64_t address, std::size_t bytes) {
     if (flushHook.load(std::memory_order_relaxed) == nullptr) return;
+    struct Pause {
+        void (*guard)(std::uint64_t, std::size_t) = std::exchange(storeGuard, nullptr);
+        ~Pause() { storeGuard = guard; }
+    } pause;
     if (flushHookRetiringGeneration != 0 && flushHookRetiringGeneration == flushHookGeneration.load(std::memory_order_seq_cst)) {
         if (const auto hook = flushHook.load(std::memory_order_acquire)) hook(address, bytes);
         return;
@@ -4702,6 +4732,42 @@ void ReadCommittedUnsynced(std::uint64_t address, std::span<std::byte> destinati
     const TimedAccess timed(CounterRead, destination.size());
     CountReadCaller(__builtin_return_address(0));
     copyCommitted(address, destination);
+}
+
+void ReadCommittedCheckedUnsynced(std::uint64_t address, std::span<std::byte> destination) {
+    if (destination.empty()) return;
+    require(address <= std::numeric_limits<std::uintptr_t>::max() && destination.size() <= std::numeric_limits<std::uintptr_t>::max() - address, "address range overflow");
+    if (const auto guard = observationGuard.load(std::memory_order_acquire)) guard(address, destination.size());
+    const TimedAccess timed(CounterRead, destination.size());
+    CountReadCaller(__builtin_return_address(0));
+#if defined(_WIN32) || defined(__linux__) || defined(__APPLE__)
+    const auto copy = [](std::uint64_t source, std::span<std::byte> out) {
+#ifdef _WIN32
+        return readPages(out.data(), source, out.size());
+#elif defined(__APPLE__)
+        mach_vm_size_t copied = 0;
+        const auto result = mach_vm_read_overwrite(mach_task_self(), source, out.size(), reinterpret_cast<mach_vm_address_t>(out.data()), &copied);
+        if (result == KERN_SUCCESS) {
+            require(copied == out.size(), "short committed guest memory read");
+            return true;
+        }
+        require(result == KERN_INVALID_ADDRESS || result == KERN_PROTECTION_FAILURE, "cannot read committed guest memory");
+        return false;
+#else
+        return CopyMapped(source, out) == Compare::Equal;
+#endif
+    };
+    if (copy(address, destination)) return;
+    for (std::size_t offset = 0; offset < destination.size();) {
+        const auto cursor = address + offset;
+        const auto length = std::min<std::size_t>(destination.size() - offset, PageBytes - cursor % PageBytes);
+        const auto part = destination.subspan(offset, length);
+        if (!copy(cursor, part)) std::memset(part.data(), 0, part.size());
+        offset += length;
+    }
+#else
+    copyCommitted(address, destination);
+#endif
 }
 
 bool EqualsCommitted(std::uint64_t address, std::span<const std::byte> bytes) {

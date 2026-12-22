@@ -183,9 +183,14 @@ Stream Encode() {
     return stream;
 }
 
-void Decode(Stream stream) {
+void Decode(Stream stream, bool setLimits = false) {
     png_structp png = png_create_read_struct_nid_postfix(PNG_LIBPNG_VER_STRING, nullptr, OnError, OnWarning);
     png_infop info = png_create_info_struct_nid_postfix(png);
+    if (setLimits) {
+        png_set_user_limits_nid_postfix(png, Width, Height);
+        Require(png_get_user_width_max_nid_postfix(png) == Width, "user width limit");
+        Require(png_get_user_height_max_nid_postfix(png) == Height, "user height limit");
+    }
     png_set_read_fn_nid_postfix(png, &stream, ReadBytes);
     png_read_info_nid_postfix(png, info);
     CheckHeader(png, info);
@@ -519,6 +524,33 @@ void BenignError() {
     Require(writePng == nullptr && GuestPngJumpCount_nid_no_patch() == 0, "benign write destroy releases jump record");
 }
 
+void BuildGrayscalePalette() {
+    const png_color sentinel{0xaa, 0xbb, 0xcc};
+    struct Case {
+        int bitDepth;
+        std::size_t count;
+        int step;
+    };
+    const std::array<Case, 4> cases{{
+        {1, 2, 0xff},
+        {2, 4, 0x55},
+        {4, 16, 0x11},
+        {8, 256, 1},
+    }};
+    for (const auto& item : cases) {
+        std::array<png_color, 257> palette{};
+        palette.fill(sentinel);
+        png_build_grayscale_palette_nid_postfix(item.bitDepth, palette.data());
+        for (std::size_t i = 0; i < item.count; ++i) {
+            const png_byte expected = static_cast<png_byte>(i * item.step);
+            Require(palette[i].red == expected && palette[i].green == expected && palette[i].blue == expected, "grayscale palette entry");
+        }
+        for (std::size_t i = item.count; i < palette.size(); ++i)
+            Require(palette[i].red == sentinel.red && palette[i].green == sentinel.green && palette[i].blue == sentinel.blue, "grayscale palette canary");
+    }
+    png_build_grayscale_palette_nid_postfix(8, nullptr);
+}
+
 }
 
 int main() {
@@ -526,6 +558,7 @@ int main() {
     const Stream stream = Encode();
     Require(stream.flushes > 0, "guest flush");
     Decode(stream);
+    Decode(stream, true);
     DecodeTruncated(stream);
     JumpRecordsAreReleased();
     TeardownError();
@@ -538,5 +571,6 @@ int main() {
     ChunkWarning();
     ChunkBenignError();
     BenignError();
+    BuildGrayscalePalette();
     return 0;
 }

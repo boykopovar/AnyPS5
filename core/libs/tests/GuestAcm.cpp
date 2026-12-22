@@ -26,6 +26,18 @@ static void Require(bool value) {
     if (!value) std::abort();
 }
 
+template <typename Callable>
+bool Faults(const char* function, Callable&& callable) {
+    try {
+        callable();
+    } catch (const std::runtime_error& error) {
+        const char* message = error.what();
+        const std::size_t length = std::strlen(function);
+        return std::strncmp(message, function, length) == 0 && std::strstr(message, "faults on") != nullptr;
+    }
+    return false;
+}
+
 static void TestForwardTransformExecution() {
     std::uint32_t context = 0;
     Require(sceAcmContextCreate(&context) == 0);
@@ -1125,17 +1137,14 @@ int main() {
     std::memset(commands, 0xCC, sizeof(commands));
     commandBatch = {commands, 0, sizeof(commands)};
     Require(sceAcmBatchJobNotification(nullptr, 1, notification) == BadPointer);
-    errno = 71;
-    Require(sceAcmBatchJobNotification(reinterpret_cast<AcmBatchInfo*>(0x10), 1, notification) == BadPointer);
-    Require(errno == 71 && notification[0] == std::byte{0xAB});
+    Require(Faults("sceAcmBatchJobNotification", [&] { sceAcmBatchJobNotification(reinterpret_cast<AcmBatchInfo*>(0x10), 1, notification); }));
+    Require(notification[0] == std::byte{0xAB});
     commandBatch = {reinterpret_cast<void*>(0x10), 0, sizeof(commands)};
-    errno = 71;
-    Require(sceAcmBatchJobNotification(&commandBatch, 1, notification) == BadPointer);
-    Require(errno == 71 && commandBatch.offset == 0 && notification[0] == std::byte{0xAB});
+    Require(Faults("sceAcmBatchJobNotification", [&] { sceAcmBatchJobNotification(&commandBatch, 1, notification); }));
+    Require(commandBatch.offset == 0 && notification[0] == std::byte{0xAB});
     commandBatch = {commands, 0, sizeof(commands)};
-    errno = 71;
-    Require(sceAcmBatchJobNotification(&commandBatch, 1, reinterpret_cast<void*>(0x80)) == BadPointer);
-    Require(errno == 71 && commandBatch.offset == 0 && commands[0] == std::byte{0xCC});
+    Require(Faults("sceAcmBatchJobNotification", [&] { sceAcmBatchJobNotification(&commandBatch, 1, reinterpret_cast<void*>(0x80)); }));
+    Require(commandBatch.offset == 0 && commands[0] == std::byte{0xCC});
     Require(sceAcmBatchJobNotification(&commandBatch, 0, notification) == BadPointer && commandBatch.offset == 0);
     Require(sceAcmBatchJobNotification(&commandBatch, 1, nullptr) == BadPointer && commandBatch.offset == 0);
     Require(sceAcmBatchJobNotification(&commandBatch, 1, notification + 0x40) == static_cast<int>(0x8194000A) && commandBatch.offset == 0);
