@@ -204,7 +204,7 @@ def check_unavailable_unused(relinker, work):
         case = work / f"unavailable-{label}"
         (case / "prx").mkdir(parents=True)
         if files is not None:
-            (case / "libs").mkdir()
+            (case / "libs").mkdir(exist_ok=True)
             for name in files:
                 (case / "libs" / name).write_bytes(b"")
         source = case / "input.elf"
@@ -221,11 +221,20 @@ def check_unavailable_unused(relinker, work):
     unused = module_with_needed((kernel, plugin), (0, 1))
     both = [kernel.decode(), plugin.decode()]
     omit = ["--omit-unavailable-dependencies"]
-    for label, files, options, expected, message in (
-            ("absent", ("libkernel.prx",), omit, [kernel.decode()], "it is left out of the needed libraries"),
-            ("absent-default", ("libkernel.prx",), [], both, "--omit-unavailable-dependencies leaves it out"),
-            ("present", ("libkernel.prx", "missingPlugin.prx"), omit, both, None),
-            ("no-directory", None, omit, both, None)):
+    (work / "unavailable-library-directory" / "libs" / plugin.decode()).mkdir(parents=True)
+    cases = [
+        ("absent", ("libkernel.prx",), omit, [kernel.decode()], "it is left out of the needed libraries"),
+        ("absent-default", ("libkernel.prx",), [], both, "--omit-unavailable-dependencies leaves it out"),
+        ("library-directory", ("libkernel.prx",), omit, [kernel.decode()], "it is left out of the needed libraries"),
+        ("present", ("libkernel.prx", "missingPlugin.prx"), omit, both, None),
+        ("no-directory", None, omit, both, None),
+    ]
+    if os.name != "nt":
+        libraries = work / "unavailable-library-symlink" / "libs"
+        libraries.mkdir(parents=True)
+        (libraries / plugin.decode()).symlink_to("realPlugin.prx")
+        cases.append(("library-symlink", ("libkernel.prx", "realPlugin.prx"), omit, both, None))
+    for label, files, options, expected, message in cases:
         artifact, hosts, output = convert(label, files, options, unused)
         assert artifact == expected and hosts == expected, (label, artifact, hosts)
         assert (message is not None and message in output) or (message is None and "missingPlugin.prx, which" not in output), (label, output)

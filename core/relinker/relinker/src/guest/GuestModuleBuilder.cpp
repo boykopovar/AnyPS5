@@ -493,6 +493,9 @@ std::vector<GuestArtifact> GuestModuleBuilder::Build(const std::filesystem::path
     const auto deferred = [&](const std::size_t index) {
         return !required[index] && isRuntime(index);
     };
+    const auto deferredLinuxStart = [&](const std::size_t index) {
+        return isRuntime(index) && (!standardDirectory(index) || (executableLoadsModules && !required[index]));
+    };
     std::vector<std::string> deferredSweep;
     if (windows) {
         std::set<std::size_t> dependedOn;
@@ -561,8 +564,9 @@ std::vector<GuestArtifact> GuestModuleBuilder::Build(const std::filesystem::path
         const auto file = hostLibrary(dependency);
         for (const auto& directory : runDirectories) {
             std::error_code error;
-            const bool exists = std::filesystem::exists(directory / file, error);
-            if (exists || error) return false;
+            const auto status = std::filesystem::status(directory / file, error);
+            if (std::filesystem::is_regular_file(status) || !std::filesystem::status_known(status) ||
+                status.type() == std::filesystem::file_type::unknown) return false;
         }
         if (reportedDependencies.emplace(index, dependency).second) {
             const auto subject = Io::Utf8Path(images[index].SourcePath) + " needs " + dependency + ", which no module or run path library provides and from which it imports nothing";
@@ -764,14 +768,17 @@ std::vector<GuestArtifact> GuestModuleBuilder::Build(const std::filesystem::path
                 guestRunPath.insert(position, "/" + relativeRoot);
                 position += relativeRoot.size() + 1;
             }
+            const bool deferLinuxStart = deferredLinuxStart(index);
             std::vector<std::string> needed;
+            std::vector<std::string> deferredNeeded;
             for (const auto dependency : dependencies[index]) {
                 const auto dependencyPath = images[dependency].SourcePath.parent_path() / images[dependency].OutputName;
-                needed.push_back("$ORIGIN/" + dependencyPath.lexically_relative(image.SourcePath.parent_path()).generic_string());
+                const auto relative = dependencyPath.lexically_relative(image.SourcePath.parent_path()).generic_string();
+                needed.push_back("$ORIGIN/" + relative);
+                if (deferLinuxStart && deferredLinuxStart(dependency)) deferredNeeded.push_back(relative);
             }
             needed.insert(needed.end(), moduleHostLibraries[index].begin(), moduleHostLibraries[index].end());
-            const bool deferLinuxStart = isRuntime(index) && (!standardDirectory(index) || (executableLoadsModules && !required[index]));
-            output = macos ? Elfpatcher::GuestModuleWriter().WriteMacOs(image, needed, guestRunPath, message) : Elfpatcher::GuestModuleWriter().WriteLinux(image, needed, guestRunPath, deferLinuxStart);
+            output = macos ? Elfpatcher::GuestModuleWriter().WriteMacOs(image, needed, guestRunPath, message) : Elfpatcher::GuestModuleWriter().WriteLinux(image, needed, guestRunPath, deferLinuxStart, deferredNeeded);
         }
         if (windows) {
             for (const auto& [name, provider] : guestNames) {
