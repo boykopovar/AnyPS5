@@ -2,7 +2,7 @@
 
 ## Open discussions
 
-### [GPU backend selection](https://github.com/boykopovar/AnyPS5/discussions/32098)
+### [GPU backend comparison](https://github.com/boykopovar/AnyPS5/discussions/32098)
 
 The current AGC driver remains the default. Performance PRs for it are welcome while we follow
 [AnyKyty](https://github.com/simnJS/AnyPS5/tree/AnyKyty) and [XatiX's Recode](https://github.com/XatiX/AnyPS5/tree/recode/main).
