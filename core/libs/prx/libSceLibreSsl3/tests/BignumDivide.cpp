@@ -1,5 +1,9 @@
 #include "prx/libSceLibreSsl3/libSceLibreSsl3.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
+#include "prx/libc/include/GuestArena.hpp"
+#ifndef _WIN32
+#include "prx/libc/include/GuestWriteWatch.hpp"
+#endif
 #include "prx/libc/include/general/VabiMacros.hpp"
 
 #include <algorithm>
@@ -100,6 +104,7 @@ public:
     }
 
     void* Get() const { return base; }
+    std::size_t PageSize() const { return size; }
 
     void MakeReadOnly() {
 #ifdef _WIN32
@@ -114,6 +119,14 @@ private:
     void* base = nullptr;
     std::size_t size = 0;
 };
+
+std::uintptr_t g_bnDivHostWriteAddr = 0;
+std::size_t g_bnDivHostWriteHits = 0;
+
+void BnDivHostWriteHook(std::uintptr_t address, std::size_t bytes) {
+    if (address == g_bnDivHostWriteAddr && bytes == sizeof(Bignum)) ++g_bnDivHostWriteHits;
+    errno = EIO;
+}
 
 template<class TAction>
 bool Throws(TAction action) {
@@ -248,11 +261,15 @@ int main() {
         Require(BN_div_nid_postfix(quotient, remainder, numerator, divisor, context) == 1);
         Require(ERR_get_error_nid_postfix() == MallocFailure && ERR_get_error_nid_postfix() == 0);
         Require(Hex(quotient) == "124924924998D0E9A1F8700B8417F46E" && remainder->top == 0 && remainder->neg == 0);
-        std::uint64_t words[2] {};
-        Bignum fixed {words, 0, 2, 0, 0x02};
-        Require(BN_div_nid_postfix(nullptr, &fixed, numerator, divisor, context) == 1 && fixed.d == words);
-        Require(Hex(&fixed) == "10CE387");
-        Require(BN_div_nid_postfix(&fixed, nullptr, numerator, divisor, context) == 0 && fixed.d == words);
+        GuardedPage fixedPage;
+        auto* words = static_cast<std::uint64_t*>(fixedPage.Get());
+        words[0] = 0;
+        words[1] = 0;
+        auto* fixed = reinterpret_cast<Bignum*>(static_cast<unsigned char*>(fixedPage.Get()) + 64);
+        *fixed = Bignum{words, 0, 2, 0, 0x02};
+        Require(BN_div_nid_postfix(nullptr, fixed, numerator, divisor, context) == 1 && fixed->d == words);
+        Require(Hex(fixed) == "10CE387");
+        Require(BN_div_nid_postfix(fixed, nullptr, numerator, divisor, context) == 0 && fixed->d == words);
         Require(ERR_get_error_nid_postfix() == ExpandOnStaticData && ERR_get_error_nid_postfix() == 0);
         for (auto* value : {numerator, divisor, quotient, remainder}) BN_free_nid_postfix(value);
     }
@@ -287,23 +304,64 @@ int main() {
         std::memcpy(readOnlyPage.Get(), &fixed, sizeof(fixed));
         readOnlyPage.MakeReadOnly();
         auto* readOnly = static_cast<Bignum*>(readOnlyPage.Get());
+        g_bnDivHostWriteAddr = reinterpret_cast<std::uintptr_t>(readOnly);
+        g_bnDivHostWriteHits = 0;
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&BnDivHostWriteHook);
+        errno = 71;
         Require(Throws([&] { BN_div_nid_postfix(readOnly, nullptr, numerator, divisor, context); }));
+        Require(errno == 71 && g_bnDivHostWriteHits == 1);
+        g_bnDivHostWriteHits = 0;
+        errno = 71;
         Require(Throws([&] { BN_div_nid_postfix(nullptr, readOnly, numerator, divisor, context); }));
+        Require(errno == 71 && g_bnDivHostWriteHits == 1);
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
         Require(std::memcmp(readOnly, &fixed, sizeof(fixed)) == 0);
         Require(std::all_of(std::begin(storage), std::end(storage), [](std::uint64_t word) { return word == 0; }));
         Require(errno == 71 && liveBlocks == blocks);
 
         GuardedPage readOnlyWords;
         readOnlyWords.MakeReadOnly();
-        Bignum target{static_cast<std::uint64_t*>(readOnlyWords.Get()), 0, 8, 0, 0x02};
-        const Bignum before = target;
-        Require(Throws([&] { BN_div_nid_postfix(&target, nullptr, numerator, divisor, context); }));
-        Require(std::memcmp(&target, &before, sizeof(target)) == 0);
-        Bignum unreadableStorage{reinterpret_cast<std::uint64_t*>(std::uintptr_t{0x10}), 0, 1, 0, 0};
-        const Bignum unreadableBefore = unreadableStorage;
-        Require(Throws([&] { BN_div_nid_postfix(&unreadableStorage, nullptr, numerator, divisor, context); }));
-        Require(std::memcmp(&unreadableStorage, &unreadableBefore, sizeof(unreadableStorage)) == 0);
+        GuardedPage writableTargetPage;
+        auto* target = static_cast<Bignum*>(writableTargetPage.Get());
+        *target = Bignum{static_cast<std::uint64_t*>(readOnlyWords.Get()), 0, 8, 0, 0x02};
+        const Bignum before = *target;
+        Require(Throws([&] { BN_div_nid_postfix(target, nullptr, numerator, divisor, context); }));
+        Require(std::memcmp(target, &before, sizeof(*target)) == 0);
+        auto* unreadableStorage = target + 1;
+        *unreadableStorage = Bignum{reinterpret_cast<std::uint64_t*>(std::uintptr_t{0x10}), 0, 1, 0, 0};
+        const Bignum unreadableBefore = *unreadableStorage;
+        Require(Throws([&] { BN_div_nid_postfix(unreadableStorage, nullptr, numerator, divisor, context); }));
+        Require(std::memcmp(unreadableStorage, &unreadableBefore, sizeof(*unreadableStorage)) == 0);
         Require(errno == 71 && liveBlocks == blocks);
+
+        GuardedPage trackedPage;
+        auto* trackedWords = static_cast<std::uint64_t*>(trackedPage.Get());
+        std::memset(trackedWords, 0, 8 * sizeof(std::uint64_t));
+        auto* trackedQuotient = reinterpret_cast<Bignum*>(static_cast<unsigned char*>(trackedPage.Get()) + 128);
+        *trackedQuotient = Bignum{trackedWords, 0, 8, 0, 0x02};
+        g_bnDivHostWriteAddr = reinterpret_cast<std::uintptr_t>(trackedQuotient);
+        g_bnDivHostWriteHits = 0;
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&BnDivHostWriteHook);
+        errno = 71;
+        Require(BN_div_nid_postfix(trackedQuotient, nullptr, numerator, divisor, context) == 1);
+        Require(errno == 71 && g_bnDivHostWriteHits == 4);
+        Require(Hex(trackedQuotient) == "124924924998D0E9A1F8700B8417F46E");
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+#ifndef _WIN32
+        if (GuestWriteWatch::GuestWriteWatchAvailable_nid_postfix()) {
+            *trackedQuotient = Bignum{trackedWords, 0, 8, 0, 0x02};
+            std::memset(trackedWords, 0, 8 * sizeof(std::uint64_t));
+            GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(trackedPage.Get(), trackedPage.PageSize());
+            if (GuestWriteWatch::GuestWriteWatchCovers_nid_postfix(reinterpret_cast<std::uintptr_t>(trackedPage.Get()), trackedPage.PageSize())) {
+                const auto ignore = [](void*, std::uintptr_t, std::uintptr_t) {};
+                GuestWriteWatch::GuestWriteWatchCollect_nid_postfix(reinterpret_cast<std::uintptr_t>(trackedPage.Get()), trackedPage.PageSize(), ignore, nullptr);
+                GuestWriteWatch::GuestWriteWatchCollect_nid_postfix(reinterpret_cast<std::uintptr_t>(trackedPage.Get()), trackedPage.PageSize(), ignore, nullptr);
+                Require(BN_div_nid_postfix(trackedQuotient, nullptr, numerator, divisor, context) == 1);
+                Require(Hex(trackedQuotient) == "124924924998D0E9A1F8700B8417F46E");
+            }
+            GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(trackedPage.Get(), trackedPage.PageSize());
+        }
+#endif
         Require(BN_div_nid_postfix(quotient, remainder, numerator, divisor, context) == 1);
         Require(Hex(quotient) == "124924924998D0E9A1F8700B8417F46E" && Hex(remainder) == "10CE387");
         Require(errno == 71 && ERR_get_error_nid_postfix() == 0);

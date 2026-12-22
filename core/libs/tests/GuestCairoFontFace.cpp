@@ -6,6 +6,7 @@
 #include <cassert>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <stdexcept>
 #include <vector>
 
@@ -79,15 +80,26 @@ void CheckCache() {
     cairo_font_face_destroy(nullptr);
 }
 
-void CheckUnreadableFace() {
-    auto* face = reinterpret_cast<FreeType::GuestFaceRec*>(std::uintptr_t{0x10});
-    bool rejected = false;
+template <typename Function>
+void RequireGuestFault(Function function) {
+    bool faulted = false;
     try {
-        cairo_ft_font_face_create_for_ft_face(face, 0);
-    } catch (const std::runtime_error&) {
-        rejected = true;
+        function();
+    } catch (const std::runtime_error& error) {
+        faulted = std::strstr(error.what(), "called with an input the console module faults on") != nullptr;
     }
-    assert(rejected);
+    assert(faulted);
+}
+
+void CheckGuestFaults() {
+    RequireGuestFault([] { cairo_ft_font_face_create_for_ft_face(nullptr, 0); });
+    RequireGuestFault([] {
+        cairo_ft_font_face_create_for_ft_face(reinterpret_cast<FreeType::GuestFaceRec*>(std::uintptr_t{0x10}), 0);
+    });
+    RequireGuestFault([] { cairo_font_face_get_user_data(nullptr, &firstKey); });
+    int value = 1;
+    RequireGuestFault([&] { cairo_font_face_set_user_data(nullptr, &firstKey, &value, Record); });
+    assert(destroyed.empty());
 }
 
 void CheckUserData() {
@@ -144,7 +156,7 @@ void CheckReentrantFinalizer() {
 
 int main() {
     CheckCache();
-    CheckUnreadableFace();
+    CheckGuestFaults();
     CheckUserData();
     CheckReentrantFinalizer();
     std::puts("cairo FreeType font face tests passed");

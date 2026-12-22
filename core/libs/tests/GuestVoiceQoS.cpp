@@ -293,6 +293,16 @@ int main(int argc, char** argv) {
     Require(sceVoiceQoSSetRemoteEndpointAttribute(remote, 7, &remoteUnmuted, sizeof(remoteUnmuted)) == 0);
     Require(sceVoiceQoSGetRemoteEndpointAttribute(remote, 7, &remoteMute, sizeof(remoteMute)) == 0 && remoteMute == 0);
 
+    std::int32_t statusBefore = -1;
+    Require(sceVoiceQoSGetStatus(connection, 2, &statusBefore, 4) == 0);
+    std::vector<std::uint8_t> rejectedPacket(1024, 0);
+    std::uint32_t rejectedSize = static_cast<std::uint32_t>(rejectedPacket.size());
+    Require(sceVoiceQoSReadPacket(connection, nullptr, &rejectedSize) == argumentInvalid);
+    Require(sceVoiceQoSWritePacket(connection, nullptr, &rejectedSize) == argumentInvalid);
+    Require(sceVoiceQoSReadPacket(connection + 100, rejectedPacket.data(), &rejectedSize) == argumentInvalid);
+    Require(sceVoiceQoSGetStatus(connection, 2, &statusBefore, 4) == 0);
+    Require(sceVoiceQoSDebugGetStatus(connection, 200, &statusBefore, 4) == 0);
+
     std::vector<std::uint8_t> packet(1024, 0);
     std::uint32_t packetSize = static_cast<std::uint32_t>(packet.size());
     Require(sceVoiceQoSReadPacket(connection, packet.data(), &packetSize) == 0 && packetSize == 0);

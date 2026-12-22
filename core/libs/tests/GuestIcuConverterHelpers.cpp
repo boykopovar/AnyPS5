@@ -1,4 +1,5 @@
 #include "prx/libSceIcu/libSceIcu.hpp"
+#include "prx/libc/include/General.hpp"
 #include "unicode/ucnv.h"
 #include <algorithm>
 #include <array>
@@ -10,6 +11,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -21,6 +23,9 @@
 #endif
 
 namespace {
+
+static_assert(std::is_same_v<decltype(&ucnv_enableCleanup_nid_postfix), void (APS5_VABI*)()>);
+static_assert(std::is_same_v<decltype(&ucnv_flushCache_nid_postfix), std::int32_t (APS5_VABI*)()>);
 
 void Require(bool condition, const char* message) {
     if (condition) return;
@@ -38,10 +43,22 @@ void RequiresInvalidArgument(TCall call, const char* message = "null normalizati
     Require(false, message);
 }
 
+template<class TCall>
+void RequiresRuntimeErrorKeepingErrno(TCall call, const char* message) {
+    errno = 71;
+    const auto notImplemented = NotImplementedCalls_nid_no_patch();
+    bool faulted = false;
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        faulted = std::strstr(error.what(), " called with an input the console module faults on") != nullptr;
+    }
+    Require(faulted && errno == 71 && NotImplementedCalls_nid_no_patch() == notImplemented, message);
+}
+
 void DefaultConverterLifecycle() {
     u_flushDefaultConverter_nid_postfix();
     u_releaseDefaultConverter_nid_postfix(nullptr);
-    RequiresInvalidArgument([] { u_getDefaultConverter_nid_postfix(nullptr); }, "null acquire status must throw");
     std::uint64_t foreign = 0;
     RequiresInvalidArgument([&] { u_releaseDefaultConverter_nid_postfix(reinterpret_cast<UConverter*>(&foreign)); },
                             "release must reject a pointer that acquire did not issue");
@@ -82,6 +99,23 @@ void DefaultConverterLifecycle() {
     u_flushDefaultConverter_nid_postfix();
     status = 1;
     Require(!u_getDefaultConverter_nid_postfix(&status) && status == 1, "an incoming failure opens no converter after a flush");
+    auto* const unmappedStatus = reinterpret_cast<std::int32_t*>(std::uintptr_t{0x10});
+    RequiresRuntimeErrorKeepingErrno([] { u_getDefaultConverter_nid_postfix(nullptr); },
+                                     "a null status faults while the cache is empty");
+    RequiresRuntimeErrorKeepingErrno([&] { u_getDefaultConverter_nid_postfix(unmappedStatus); },
+                                     "an unreadable status faults while the cache is empty");
+    status = 0;
+    auto* const cachedSource = u_getDefaultConverter_nid_postfix(&status);
+    Require(cachedSource && status <= 0, "acquire a converter to cache");
+    u_releaseDefaultConverter_nid_postfix(cachedSource);
+    errno = 71;
+    auto* const cachedForNull = u_getDefaultConverter_nid_postfix(nullptr);
+    Require(cachedForNull == cachedSource && errno == 71, "a null status still takes the cached converter");
+    u_releaseDefaultConverter_nid_postfix(cachedForNull);
+    auto* const cachedForUnmapped = u_getDefaultConverter_nid_postfix(unmappedStatus);
+    Require(cachedForUnmapped == cachedSource && errno == 71, "an unreadable status still takes the cached converter");
+    u_releaseDefaultConverter_nid_postfix(cachedForUnmapped);
+    u_flushDefaultConverter_nid_postfix();
 }
 
 UConverter* AcquireDefaultConverter() {
@@ -89,6 +123,33 @@ UConverter* AcquireDefaultConverter() {
     auto* converter = u_getDefaultConverter_nid_postfix(&status);
     Require(converter && status <= 0, "acquire the configured default converter");
     return converter;
+}
+
+void ConverterCache() {
+    ucnv_enableCleanup_nid_postfix();
+    Require(ucnv_flushCache_nid_postfix() == 0, "empty converter cache reports no shared tables removed");
+
+    auto* checkedOut = AcquireDefaultConverter();
+    const auto expectedType = ucnv_getType(checkedOut);
+    auto* idle = AcquireDefaultConverter();
+    u_releaseDefaultConverter_nid_postfix(idle);
+    ucnv_enableCleanup_nid_postfix();
+
+    std::int32_t status = U_ILLEGAL_ARGUMENT_ERROR;
+    auto* cached = u_getDefaultConverter_nid_postfix(&status);
+    Require(cached == idle && status == U_ILLEGAL_ARGUMENT_ERROR, "cleanup registration preserves the idle converter");
+    u_releaseDefaultConverter_nid_postfix(cached);
+
+    Require(ucnv_flushCache_nid_postfix() == 0, "checked-out converter retains its shared data");
+    Require(!u_getDefaultConverter_nid_postfix(&status) && status == U_ILLEGAL_ARGUMENT_ERROR,
+            "cache flush discards the idle converter");
+    Require(ucnv_getType(checkedOut) == expectedType, "checked-out converter remains usable");
+    u_releaseDefaultConverter_nid_postfix(checkedOut);
+    auto* reopened = AcquireDefaultConverter();
+    Require(ucnv_getType(reopened) == expectedType, "default converter can be reacquired");
+    u_releaseDefaultConverter_nid_postfix(reopened);
+    ucnv_flushCache_nid_postfix();
+    Require(ucnv_flushCache_nid_postfix() == 0, "repeated flush reports an empty cache");
 }
 
 void DefaultConverterNames() {
@@ -136,6 +197,45 @@ void DefaultConverterNames() {
     Require(platformName == ucnv_getDefaultName_nid_postfix(), "reset restores the platform default name");
     u_releaseDefaultConverter_nid_postfix(reset);
     u_flushDefaultConverter_nid_postfix();
+}
+
+void DefaultEncodingCopies() {
+    ucnv_setDefaultName_nid_postfix("UTF-8");
+    std::array<char, 12> bytes;
+    bytes.fill('@');
+    Require(u_austrcpy_nid_postfix(bytes.data(), u"\u00e9\U0001f600") == bytes.data(), "unbounded copy returns the destination");
+    Require(std::string_view(bytes.data(), 7) == std::string_view("\xc3\xa9\xf0\x9f\x98\x80", 7) && bytes[7] == '@',
+            "UTF-8 copy writes multibyte characters and one terminator");
+
+    for (std::int32_t count : {1, 2, 3, 10}) {
+        bytes.fill('@');
+        Require(u_austrncpy_nid_postfix(bytes.data(), u"\u00e9", count) == bytes.data(), "bounded copy returns the destination");
+        const auto payload = std::min<std::int32_t>(count, 2);
+        Require(std::memcmp(bytes.data(), "\xc3\xa9", payload) == 0, "bounded copy retains the converted bytes that fit");
+        if (count > payload) Require(bytes[payload] == '\0', "bounded copy terminates when there is space");
+        Require(bytes[std::min<std::int32_t>(count, 3)] == '@', "bounded copy leaves the rest of the destination intact");
+    }
+
+    const std::array<char16_t, 1> noTerminator{u'\u00e9'};
+    bytes.fill('@');
+    u_austrncpy_nid_postfix(bytes.data(), noTerminator.data(), 1);
+    Require(static_cast<unsigned char>(bytes[0]) == 0xc3 && bytes[1] == '@', "UTF-16 input may end at the count");
+
+    const std::u16string longText(3000, u'\u00e9');
+    std::string longResult(6002, '@');
+    u_austrcpy_nid_postfix(longResult.data(), longText.c_str());
+    for (std::size_t offset = 0; offset < 6000; offset += 2)
+        Require(std::memcmp(longResult.data() + offset, "\xc3\xa9", 2) == 0, "multiple chunks retain every character");
+    Require(longResult[6000] == '\0' && longResult[6001] == '@', "multiple chunks end with one terminator");
+
+    if constexpr (!U_CHARSET_IS_UTF8) {
+        ucnv_setDefaultName_nid_postfix("ISO-8859-1");
+        bytes.fill('@');
+        u_austrncpy_nid_postfix(bytes.data(), u"\u00e9", 3);
+        Require(static_cast<unsigned char>(bytes[0]) == 0xe9 && bytes[1] == '\0' && bytes[2] == '@',
+                "the copy follows a newly selected default encoding");
+    }
+    ucnv_setDefaultName_nid_postfix(nullptr);
 }
 
 char Ebcdic(unsigned char value) {
@@ -283,18 +383,6 @@ void Signatures() {
         Require(!ucnv_detectUnicodeSignature_nid_postfix(nullptr, size, &length, &status), "null source is rejected even when empty");
         Require(status == 1 && length == 123, "null source changes only status");
     }
-}
-
-template<class TCall>
-void RequiresRuntimeErrorKeepingErrno(TCall call, const char* message) {
-    errno = 71;
-    bool threw = false;
-    try {
-        call();
-    } catch (const std::runtime_error&) {
-        threw = true;
-    }
-    Require(threw && errno == 71, message);
 }
 
 void SignatureGuestPointers() {
@@ -528,8 +616,10 @@ void NameMatchingGuestPointers() {
 }
 
 int main() {
+    ConverterCache();
     DefaultConverterLifecycle();
     DefaultConverterNames();
+    DefaultEncodingCopies();
     NameMatching();
     NameMatchingGuestPointers();
     Signatures();

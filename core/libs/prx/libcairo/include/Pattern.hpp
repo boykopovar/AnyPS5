@@ -14,6 +14,7 @@ void APS5_VABI cairo_pattern_add_color_stop_rgba(CairoPattern* pattern, double o
 void APS5_VABI cairo_pattern_set_extend(CairoPattern* pattern, int extend);
 void APS5_VABI cairo_pattern_set_filter(CairoPattern* pattern, int filter);
 void APS5_VABI cairo_pattern_set_matrix(CairoPattern* pattern, const CairoMatrix* matrix);
+CairoPattern* APS5_VABI cairo_pattern_reference(CairoPattern* pattern);
 void APS5_VABI cairo_pattern_destroy(CairoPattern* pattern);
 
 }

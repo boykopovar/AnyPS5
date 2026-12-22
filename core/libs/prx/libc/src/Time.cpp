@@ -178,6 +178,20 @@ bool utcCalendarFields(std::int64_t time, GuestTm& result) {
     return true;
 }
 
+bool copyTimerIn(const int64_t* timer, std::int64_t& value) {
+    const int savedErrno = errno;
+    const bool copied = GuestCopyIn_nid_no_patch(&value, timer, sizeof(value));
+    errno = copied ? savedErrno : EFAULT;
+    return copied;
+}
+
+GuestTm* copyTmOut(GuestTm* result, const GuestTm& value) {
+    const int savedErrno = errno;
+    const bool copied = GuestCopyOut_nid_no_patch(result, &value, sizeof(value));
+    errno = copied ? savedErrno : EFAULT;
+    return copied ? result : nullptr;
+}
+
 }
 
 #ifdef __linux__
@@ -668,6 +682,12 @@ int64_t APS5_VABI _Xtime_get_ticks_nid_postfix() {
     return micros;
 }
 
+std::int64_t APS5_VABI _ZNSt8__sce_v26chrono12steady_clock13now_v1_compatEv_nid_postfix() {
+    std::int64_t micros{};
+    if (!ReadRealtimeMicroseconds(micros)) throw std::runtime_error("steady_clock::now_v1_compat: host realtime read failed");
+    return micros;
+}
+
 std::int64_t APS5_VABI _ZNSt3__16chrono12system_clock3nowEv_nid_postfix() noexcept {
     std::int64_t micros{};
     if (!ReadRealtimeMicroseconds(micros)) std::terminate();
@@ -733,13 +753,16 @@ GuestTm* APS5_VABI localtime_s_nid_postfix(const int64_t* timer, GuestTm* result
         SonyInvokeConstraintHandler("localtime_s: bad argument", nullptr, EINVAL);
         return nullptr;
     }
+    std::int64_t seconds = 0;
+    if (!copyTimerIn(timer, seconds)) return nullptr;
+    GuestTm local{};
+    const int callerError = errno;
     const ZoneScope zone;
     std::tm host{};
-    const int callerError = errno;
 #ifdef _WIN32
-    const std::int64_t cycles = *timer >= 0 && *timer <= HOST_LAST_SECOND ? 0 : calendarCycles(*timer, CALENDAR_CYCLE_SECONDS);
-    const std::int64_t offset = *timer % CALENDAR_CYCLE_SECONDS;
-    const std::time_t t = static_cast<std::time_t>(cycles == 0 ? *timer : offset < 0 ? offset + CALENDAR_CYCLE_SECONDS : offset);
+    const std::int64_t cycles = seconds >= 0 && seconds <= HOST_LAST_SECOND ? 0 : calendarCycles(seconds, CALENDAR_CYCLE_SECONDS);
+    const std::int64_t offset = seconds % CALENDAR_CYCLE_SECONDS;
+    const std::time_t t = static_cast<std::time_t>(cycles == 0 ? seconds : offset < 0 ? offset + CALENDAR_CYCLE_SECONDS : offset);
     if (localtime_s(&host, &t) != 0) {
         errno = callerError;
         return nullptr;
@@ -750,25 +773,26 @@ GuestTm* APS5_VABI localtime_s_nid_postfix(const int64_t* timer, GuestTm* result
         return nullptr;
     }
     host.tm_year = static_cast<int>(year);
-    copyCalendarFields(host, *result);
+    copyCalendarFields(host, local);
     long standardBias = 0;
     long daylightBias = 0;
     _get_timezone(&standardBias);
     _get_dstbias(&daylightBias);
     const bool daylight = host.tm_isdst > 0;
-    result->tm_gmtoff = -static_cast<std::int64_t>(standardBias + (daylight ? daylightBias : 0));
-    result->tm_zone = GuestZoneName(daylight ? 1 : 0);
+    local.tm_gmtoff = -static_cast<std::int64_t>(standardBias + (daylight ? daylightBias : 0));
+    local.tm_zone = GuestZoneName(daylight ? 1 : 0);
 #else
-    const std::time_t t = static_cast<std::time_t>(*timer);
+    const std::time_t t = static_cast<std::time_t>(seconds);
     if (localtime_r(&t, &host) == nullptr) {
         errno = callerError;
         return nullptr;
     }
-    copyCalendarFields(host, *result);
-    result->tm_gmtoff = host.tm_gmtoff;
-    result->tm_zone = host.tm_zone;
+    copyCalendarFields(host, local);
+    local.tm_gmtoff = host.tm_gmtoff;
+    local.tm_zone = host.tm_zone;
 #endif
-    return result;
+    errno = callerError;
+    return copyTmOut(result, local);
 }
 
 GuestTm* APS5_VABI gmtime_s_nid_postfix(const int64_t* timer, GuestTm* result) {
@@ -776,11 +800,14 @@ GuestTm* APS5_VABI gmtime_s_nid_postfix(const int64_t* timer, GuestTm* result) {
         SonyInvokeConstraintHandler("gmtime_s: bad argument", nullptr, EINVAL);
         return nullptr;
     }
-    if (!utcCalendarFields(*timer, *result)) return nullptr;
-    result->tm_isdst = -1;
-    result->tm_gmtoff = 0;
-    result->tm_zone = "UTC";
-    return result;
+    std::int64_t seconds = 0;
+    if (!copyTimerIn(timer, seconds)) return nullptr;
+    GuestTm local{};
+    if (!utcCalendarFields(seconds, local)) return nullptr;
+    local.tm_isdst = -1;
+    local.tm_gmtoff = 0;
+    local.tm_zone = "UTC";
+    return copyTmOut(result, local);
 }
 
 GuestTm* APS5_VABI gmtime_nid_postfix(const int64_t* timer) {
