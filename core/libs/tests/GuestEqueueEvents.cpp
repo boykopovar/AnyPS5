@@ -543,7 +543,9 @@ static void VerifyFailedWaitClearsCount() {
     count = -1;
     Require(sceKernelWaitEqueue(eq, nullptr, 2, &count, &poll) == SCE_KERNEL_ERROR_EFAULT && count == 0);
     count = -1;
+    events[0].ident = UINTPTR_MAX;
     Require(sceKernelWaitEqueue(eq, events, 2, &count, &poll) == SCE_KERNEL_ERROR_ETIMEDOUT && count == 0);
+    Require(events[0].ident == UINTPTR_MAX);
     count = -1;
     Require(sceKernelWaitEqueue(eq, events, 2, &count, reinterpret_cast<const KernelUseconds*>(1)) == SCE_KERNEL_ERROR_EFAULT && count == 0);
     Require(sceKernelWaitEqueue(eq, events, 2, reinterpret_cast<int*>(1), &poll) == SCE_KERNEL_ERROR_EFAULT);

@@ -196,11 +196,11 @@ Module Inspect(const CompiledShader& compiled, const State& state, const VkPhysi
     const auto model = mesh ? spv::ExecutionModelMeshEXT : control ? spv::ExecutionModelTessellationControl : evaluation ? spv::ExecutionModelTessellationEvaluation : geometry ? spv::ExecutionModelGeometry : vertex ? spv::ExecutionModelVertex : spv::ExecutionModelFragment;
     const std::span<const std::uint32_t> words = overrideWords.empty() ? shader.spirv.Words() : overrideWords;
 
-    Require(words.size() >= 5, "SPIR-V header is truncated: " + std::to_string(words.size()) + " words");
-    Require(words[0] == spv::MagicNumber, "invalid SPIR-V magic number: " + std::to_string(words[0]));
-    Require(words[1] >= 0x10000u && words[1] <= 0x10400u, "unsupported SPIR-V version: " + std::to_string(words[1]));
+    if (words.size() < 5) Require(false, "SPIR-V header is truncated: " + std::to_string(words.size()) + " words");
+    if (words[0] != spv::MagicNumber) Require(false, "invalid SPIR-V magic number: " + std::to_string(words[0]));
+    if (words[1] < 0x10000u || words[1] > 0x10400u) Require(false, "unsupported SPIR-V version: " + std::to_string(words[1]));
     Require(words[3] != 0, "invalid SPIR-V bound: 0");
-    Require(words[4] == 0, "unsupported SPIR-V schema: " + std::to_string(words[4]));
+    if (words[4] != 0) Require(false, "unsupported SPIR-V schema: " + std::to_string(words[4]));
 
     Module module;
     module.pointSizeOutput = (state.vertexPoints && stage == Stage::Vertex) || (mesh && state.stages.mesh.has_value() && state.stages.mesh->outputPrimitiveSize == 1u);
@@ -244,8 +244,8 @@ Module Inspect(const CompiledShader& compiled, const State& state, const VkPhysi
                 }
                 const bool isSubgroupCapability = subgroupOperations != 0;
                 if (isSubgroupCapability) {
-                    Require((subgroup.supportedStages & VulkanStage(stage)) != 0, "subgroup capability " + std::to_string(instruction[1]) + " is unsupported for shader stage " + std::to_string(VulkanStage(stage)));
-                    Require((subgroup.supportedOperations & subgroupOperations) == subgroupOperations, "device lacks operations for subgroup capability " + std::to_string(instruction[1]));
+                    if ((subgroup.supportedStages & VulkanStage(stage)) == 0) Require(false, "subgroup capability " + std::to_string(instruction[1]) + " is unsupported for shader stage " + std::to_string(VulkanStage(stage)));
+                    if ((subgroup.supportedOperations & subgroupOperations) != subgroupOperations) Require(false, "device lacks operations for subgroup capability " + std::to_string(instruction[1]));
                 }
 
                 const bool isBaseCapability =
@@ -282,9 +282,11 @@ Module Inspect(const CompiledShader& compiled, const State& state, const VkPhysi
                     capability == spv::CapabilityStencilExportEXT;
 
                 if ((vertex || control || evaluation || mesh) && (capability == spv::CapabilityClipDistance || capability == spv::CapabilityCullDistance)) {
-                    char word[16];
-                    std::snprintf(word, sizeof(word), "0x%08x", state.paClVsOutCntl);
-                    Require(capability == spv::CapabilityClipDistance ? shaderClipDistance : (vertex || evaluation || mesh) && shaderCullDistance, std::string("vertex clip or cull distance needs shaderClipDistance or shaderCullDistance, which the device lacks (PA_CL_VS_OUT_CNTL=") + word + ")");
+                    if (!(capability == spv::CapabilityClipDistance ? shaderClipDistance : (vertex || evaluation || mesh) && shaderCullDistance)) {
+                        char word[16];
+                        std::snprintf(word, sizeof(word), "0x%08x", state.paClVsOutCntl);
+                        Require(false, std::string("vertex clip or cull distance needs shaderClipDistance or shaderCullDistance, which the device lacks (PA_CL_VS_OUT_CNTL=") + word + ")");
+                    }
                 }
 
                 // Enabled unconditionally or by the device setup in VulkanDevice.
@@ -329,7 +331,7 @@ Module Inspect(const CompiledShader& compiled, const State& state, const VkPhysi
                      capability == spv::CapabilityStorageImageArrayNonUniformIndexing)) ||
                     (runtimeDescriptorArray && capability == spv::CapabilityRuntimeDescriptorArray);
 
-                Require(
+                if (!(
                     isBaseCapability ||
                     isBarycentricCapability ||
                     isSubgroupCapability ||
@@ -343,9 +345,10 @@ Module Inspect(const CompiledShader& compiled, const State& state, const VkPhysi
                     isDescriptorIndexingCapability ||
                     ((imageInt64Atomics || bufferInt64Atomics) && capability == spv::CapabilityInt64Atomics) ||
                     (imageInt64Atomics && capability == spv::CapabilityInt64ImageEXT) ||
-                    isLayerCapability,
-                    std::string("SPIR-V requires unsupported device capability ") +
+                    isLayerCapability)) {
+                    Require(false, std::string("SPIR-V requires unsupported device capability ") +
                         std::to_string(static_cast<std::uint32_t>(capability)));
+                }
 
                 break;
             }
@@ -393,9 +396,9 @@ Module Inspect(const CompiledShader& compiled, const State& state, const VkPhysi
             case spv::OpMemoryModel: {
                 // Address-based shaders use PhysicalStorageBuffer64; everything else (including the
                 // generated rect-list stages) is Logical.
-                Require(count == 3, "invalid SPIR-V OpMemoryModel word count: " + std::to_string(count));
-                Require(instruction[1] == spv::AddressingModelPhysicalStorageBuffer64 || instruction[1] == spv::AddressingModelLogical, "unsupported SPIR-V addressing model: " + std::to_string(instruction[1]));
-                Require(instruction[2] == spv::MemoryModelGLSL450, "unsupported SPIR-V memory model: " + std::to_string(instruction[2]));
+                if (count != 3) Require(false, "invalid SPIR-V OpMemoryModel word count: " + std::to_string(count));
+                if (instruction[1] != spv::AddressingModelPhysicalStorageBuffer64 && instruction[1] != spv::AddressingModelLogical) Require(false, "unsupported SPIR-V addressing model: " + std::to_string(instruction[1]));
+                if (instruction[2] != spv::MemoryModelGLSL450) Require(false, "unsupported SPIR-V memory model: " + std::to_string(instruction[2]));
                 ++memoryModels;
                 break;
             }
