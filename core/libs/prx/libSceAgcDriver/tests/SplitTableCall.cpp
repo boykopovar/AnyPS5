@@ -4,6 +4,7 @@
 #include "Recompiler.hpp"
 #include "SpirvBackend/SpirvAnalysis.hpp"
 #include "SplitStateAbi.hpp"
+#include <algorithm>
 #include <array>
 #include <cstdio>
 #include <exception>
@@ -12,6 +13,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 #if ANYPS5_ENABLE_SPIRV_TOOLS
 #include <spirv-tools/libspirv.hpp>
@@ -109,6 +111,61 @@ void CheckSplitPrograms() {
     CheckSplitModule(RecompileSplit(programs.resume, userData, 0x730000u), "resume");
 }
 
+std::vector<std::uint32_t> ContinuedCaller() {
+    std::vector<std::uint32_t> code{0x8f15850eu, 0x4a060015u, 0x34040682u, 0xe0301000u, 0x80000102u, 0xbf8c3f70u, 0xbeaa047eu, 0xbe960380u, 0x36080087u, 0x4a080881u};
+    const auto loop = static_cast<std::int32_t>(code.size());
+    code.insert(code.end(), {0x8f148416u, 0xf4080406u, 0xfa000270u, 0xbf8cc07fu, 0xf4280208u, 0x28000000u, 0xbf8cc07fu, 0xbe8e0308u, 0xbe8f0309u, 0xbe8e210eu, 0x80168116u, 0x7da20816u});
+    code.push_back(0xbf890000u | (static_cast<std::uint32_t>(loop - static_cast<std::int32_t>(code.size() + 1u)) & 0xffffu));
+    code.insert(code.end(), {0xbefe042au, 0xe0701000u, 0x80010102u, 0xbf810000u});
+    return code;
+}
+
+void CheckSamePart(const SplitTableCallProgram& lazy, const SplitTableCallProgram& eager, const std::string& name) {
+    Check(lazy.code == eager.code, name + ": the lazily built code differs from the eager build");
+    Check(lazy.plan == eager.plan, name + ": the lazily built state plan differs from the eager build");
+}
+
+void CheckLazyContinuationMatches() {
+    std::vector<TableCallee> callees{{0x10000u, {0xbf068000u, 0x4a020285u, 0xbe80200eu}}, {0x20000u, {0x4a0202c0u, 0xbe80200eu}}, {0x30000u, {0x34020281u, 0xbe80200eu}}, {0x40000u, {0xbe8c0380u, 0xbe80200eu}}};
+    for (std::uint64_t target = 0x50000u; target < 0x50000u + 64u * 0x10u; target += 0x10u) callees.push_back({target, {0xbe80200eu}});
+    const auto caller = ContinuedCaller();
+    const auto program = RdnaInstructionDecoder{}.Decode(caller);
+    const auto calls = FindTableCalls(program, SwappcInfo{false, 0u, 14u, 32u});
+    Check(calls.size() == 1u, "the continued caller holds no table call");
+    std::string refusal;
+    const auto continuation = ContinueTableCall(program, calls[0], callees, 56u, refusal);
+    Check(continuation.has_value(), "the continued caller cannot continue: " + refusal);
+    const auto eager = BuildTableCallContinuation(program, calls[0], callees, *continuation);
+    Check(eager.callees.size() == callees.size(), "the eager build holds " + std::to_string(eager.callees.size()) + " callee parts for " + std::to_string(callees.size()) + " callees");
+    TableCallContinuationFrame frame;
+    {
+        auto ownCaller = ContinuedCaller();
+        const auto ownProgram = RdnaInstructionDecoder{}.Decode(ownCaller);
+        const auto ownCalls = FindTableCalls(ownProgram, SwappcInfo{false, 0u, 14u, 32u});
+        Check(ownCalls.size() == 1u, "the continued caller copy holds no table call");
+        std::string ownRefusal;
+        const auto ownContinuation = ContinueTableCall(ownProgram, ownCalls[0], callees, 56u, ownRefusal);
+        Check(ownContinuation.has_value(), "the continued caller copy cannot continue: " + ownRefusal);
+        frame = PrepareTableCallContinuation(ownProgram, ownCalls[0], *ownContinuation);
+        std::ranges::fill(ownCaller, 0u);
+    }
+    TableCallContinuationFrame moved(std::move(frame));
+    TableCallContinuationFrame assigned;
+    assigned = std::move(moved);
+    Check(assigned.slots == eager.stateVectors, "the continuation frame holds " + std::to_string(assigned.slots) + " state slots, the eager build " + std::to_string(eager.stateVectors));
+    CheckSamePart(assigned.entry, eager.entry, "entry");
+    CheckSamePart(assigned.resume, eager.resume, "resume");
+    const std::array<std::uint32_t, 16> userData{};
+    for (std::size_t index = 0; index < callees.size(); ++index) {
+        const auto name = "callee " + std::to_string(index);
+        const auto lazy = BuildTableCallContinuationCallee(assigned, callees[index]);
+        CheckSamePart(lazy, eager.callees[index], name);
+        if (index < 5u) CheckSplitModule(RecompileSplit(lazy, userData, 0x720000u + index * 0x1000u), name);
+    }
+    CheckSplitModule(RecompileSplit(assigned.entry, userData, 0x710000u), "continued entry");
+    CheckSplitModule(RecompileSplit(assigned.resume, userData, 0x730000u), "continued resume");
+}
+
 struct Interpolation {
     std::string_view name;
     std::vector<std::uint32_t> code;
@@ -141,6 +198,7 @@ int main() {
         CheckBufferLdsLoadAfterCallReadsM0();
         CheckSplitPrograms();
         CheckInterpolationAfterCallReadsM0();
+        CheckLazyContinuationMatches();
     } catch (const std::exception& error) {
         std::fprintf(stderr, "split table call: %s\n", error.what());
         return 1;

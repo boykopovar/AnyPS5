@@ -24,6 +24,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <future>
 #include <initializer_list>
 #include <string>
 #include <limits>
@@ -56,13 +57,20 @@ class Gate final : public AgcDriver::IVideoOutput, public AgcDriver::IFlipReques
 public:
     std::mutex mutex;
     std::condition_variable changed;
+    bool entered = false;
     bool released = false;
     std::shared_ptr<AgcDriver::IFlipRequest> Reserve(const AgcDriver::FlipInfo&) override { return shared_from_this(); }
     void GpuReady(const std::shared_ptr<AgcDriver::FrameTiming>&) override {
         std::unique_lock lock(mutex);
+        entered = true;
+        changed.notify_all();
         if (!changed.wait_for(lock, std::chrono::seconds(10), [&] { return released; })) throw std::runtime_error("test gate timed out");
     }
     void Fail(std::exception_ptr error) noexcept override { if (!error) std::terminate(); }
+    bool WaitForEntry() {
+        std::unique_lock lock(mutex);
+        return changed.wait_for(lock, std::chrono::seconds(3), [&] { return entered; });
+    }
     void Release() {
         std::lock_guard lock(mutex);
         released = true;
@@ -151,9 +159,93 @@ void testLifetime(bool reopen) {
         std::lock_guard lock(replacement->mutex);
         check(replacement->flipStatus.flipPendingNum == 0 && replacement->flipStatus.count == 0, "old request changed new port counters");
     } else {
-        check(expectFailure([&] { sceVideoOutWaitVblank(handle); }).find("closed") != std::string::npos, "closed port accepted a vblank wait");
+        check(sceVideoOutWaitVblank(handle) == VIDEO_OUT_ERROR_INVALID_HANDLE, "closed port accepted a vblank wait");
     }
     if (reopen) sceVideoOutClose(handle);
+    LibcRunShutdown_nid_postfix();
+}
+
+void testReopenUnrelated() {
+    const int handle = sceVideoOutOpen(255, 0, 0, nullptr);
+    auto oldConfig = VideoOutDriver::Get().GetConfig(handle);
+    std::uintptr_t oldLabels = 0;
+    check(sceVideoOutGetBufferLabelAddress(handle, &oldLabels) == VIDEO_OUT_BUFFER_NUM_MAX && oldLabels != 0, "could not expose the old buffer labels");
+    sceVideoOutClose(handle);
+
+    auto gate = std::make_shared<Gate>();
+    AgcDriverRegisterVideoOutput_nid_postfix(7, gate);
+    std::array<std::uint32_t, 6> words{0xc004105c, 7, 0xfffffffeu, 1, 0, 0};
+    Packet packet{words.data(), static_cast<std::uint32_t>(words.size()), 0, {}};
+    check(sceAgcDriverSubmitDcb(&packet) == 0, "unrelated gated submission was not queued");
+    if (!gate->WaitForEntry()) {
+        gate->Release();
+        throw std::runtime_error("unrelated submission did not reach its gate");
+    }
+
+    std::packaged_task<int()> open([] { return sceVideoOutOpen(255, 0, 0, nullptr); });
+    auto result = open.get_future();
+    std::thread opener(std::move(open));
+    const bool returnedBeforeRelease = result.wait_for(std::chrono::seconds(2)) == std::future_status::ready;
+    gate->Release();
+    opener.join();
+    const int reopened = result.get();
+    check(reopened == handle, "reopen changed handle");
+    auto newConfig = VideoOutDriver::Get().GetConfig(reopened);
+    check(newConfig != oldConfig && newConfig->generation > oldConfig->generation, "reopen reused old port state");
+    sceVideoOutClose(reopened);
+    check(returnedBeforeRelease, "reopen waited for an unrelated GPU submission");
+    LibcRunShutdown_nid_postfix();
+}
+
+void testReopenMemoryWait(bool overlaps) {
+    const int handle = sceVideoOutOpen(255, 0, 0, nullptr);
+    const auto oldConfig = VideoOutDriver::Get().GetConfig(handle);
+    std::uintptr_t oldLabels = 0;
+    check(sceVideoOutGetBufferLabelAddress(handle, &oldLabels) == VIDEO_OUT_BUFFER_NUM_MAX && oldLabels != 0, "could not expose the old buffer labels");
+    sceVideoOutClose(handle);
+
+    alignas(std::atomic_ref<std::uint32_t>::required_alignment) std::uint32_t unrelated = 0;
+    const auto address = overlaps ? static_cast<std::uint64_t>(oldLabels) : reinterpret_cast<std::uint64_t>(&unrelated);
+    const auto low = static_cast<std::uint32_t>(address);
+    const auto high = static_cast<std::uint32_t>(address >> 32u);
+    std::array<std::uint32_t, 9> wait64{0xc0079300u, 0x13u, low, high, 1u, 0u, 0xffffffffu, 0xffffffffu, 0x19u};
+    std::array<std::uint32_t, 7> wait32{0xc0053c00u, 0x13u, low, high, 1u, 0xffffffffu, 0x19u};
+    Packet packet{overlaps ? wait64.data() : wait32.data(), overlaps ? 9u : 7u, 0, {}};
+    check(sceAgcDriverSubmitDcb(&packet) == 0, "memory wait was not submitted");
+
+    const auto release = [&] {
+        if (overlaps) std::atomic_ref(oldConfig->bufferLabels.front()).store(1, std::memory_order_release);
+        else std::atomic_ref(unrelated).store(1, std::memory_order_release);
+    };
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    bool waiting = false;
+    do {
+        AgcDriver::AwaitedWait wait{};
+        waiting = AgcDriverAwaitedWaits_nid_postfix(&wait, 1) == 1 && wait.address == address;
+        if (!waiting) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    } while (!waiting && std::chrono::steady_clock::now() < deadline);
+    if (!waiting) {
+        release();
+        AgcDriverWaitIdle_nid_postfix();
+        throw std::runtime_error("graphics worker did not reach the submitted memory wait");
+    }
+
+    std::packaged_task<int()> open([] { return sceVideoOutOpen(255, 0, 0, nullptr); });
+    auto result = open.get_future();
+    std::thread opener(std::move(open));
+    const auto timeout = overlaps ? std::chrono::milliseconds(500) : std::chrono::milliseconds(2000);
+    const bool returnedBeforeRelease = result.wait_for(timeout) == std::future_status::ready;
+    release();
+    opener.join();
+    AgcDriverWaitIdle_nid_postfix();
+
+    const int reopened = result.get();
+    check(reopened == handle, "reopen changed handle");
+    const auto newConfig = VideoOutDriver::Get().GetConfig(reopened);
+    check(newConfig != oldConfig && newConfig->generation > oldConfig->generation, "reopen reused old port state");
+    sceVideoOutClose(reopened);
+    if (overlaps) check(!returnedBeforeRelease, "reopen skipped a memory wait reading an old buffer label");
+    else check(returnedBeforeRelease, "reopen waited for an unrelated memory wait");
     LibcRunShutdown_nid_postfix();
 }
 
@@ -677,6 +769,20 @@ void testControls() {
     check(sceVideoOutIsOutputSupported(handle, 0xd000000aull, nullptr, nullptr, 0) == VIDEO_OUT_ERROR_UNKNOWN_OUTPUT_MODE, "unknown output mode is supported");
     check(sceVideoOutConfigureOutput(handle, 0xd000000aull, nullptr, nullptr, 0) == VIDEO_OUT_ERROR_UNKNOWN_OUTPUT_MODE, "unknown output mode was configured");
     check(sceVideoOutConfigureOutput(handle, VIDEO_OUT_OUTPUT_MODE_DEFAULT, nullptr, nullptr, 0) == 0, "default output mode was rejected");
+#ifdef _WIN32
+    check(_putenv_s("APS5_FLIP_RATE", "") == 0, "APS5_FLIP_RATE was not cleared");
+#else
+    check(unsetenv("APS5_FLIP_RATE") == 0 || std::getenv("APS5_FLIP_RATE") == nullptr, "APS5_FLIP_RATE was not cleared");
+#endif
+    for (const int unopened : {-1, 99}) {
+        check(sceVideoOutSetWindowModeMargins(unopened, 0, 0) == VIDEO_OUT_ERROR_INVALID_HANDLE, "window mode margins on an invalid handle were not refused");
+    }
+    for (const std::pair<int, int> margins : {std::pair{0, 0}, std::pair{100, 100}, std::pair{2000, 2000}, std::pair{2160, 2160}, std::pair{4095, 0}, std::pair{0, 4095}}) {
+        check(sceVideoOutSetWindowModeMargins(handle, margins.first, margins.second) == 0, "window mode margins within the measured range were refused");
+    }
+    for (const std::pair<int, int> margins : {std::pair{-1, -1}, std::pair{4096, 0}, std::pair{0, 4096}, std::pair{65536, 0}, std::pair{0, 65536}, std::pair{100000, 0}, std::pair{0, 100000}}) {
+        check(sceVideoOutSetWindowModeMargins(handle, margins.first, margins.second) == VIDEO_OUT_ERROR_INVALID_VALUE, "window mode margins outside the measured range were accepted");
+    }
     for (int rate = 0; rate <= 2; ++rate) {
         check(sceVideoOutSetFlipRate(handle, rate) == 0 && cfg->flipRate == rate, "flip rate was not applied");
     }
@@ -821,6 +927,7 @@ void testControls() {
     sceVideoOutClose(handle);
     expectFailure([&] { sceVideoOutVrrPegToFixedRate(handle, 0, 0); });
     expectFailure([&] { sceVideoOutVrrUnpegFromFixedRate(handle); });
+    check(sceVideoOutSetWindowModeMargins(handle, 0, 0) == VIDEO_OUT_ERROR_INVALID_HANDLE, "window mode margins on a closed handle were not refused");
     check(owner->GetTriggeredEvents(&event, 1) == 0, "closed port retained pending events");
     check(sceKernelDeleteEqueue(queue) == 0, "event queue deletion failed");
     LibcRunShutdown_nid_postfix();
@@ -984,9 +1091,17 @@ void testOverlay() {
     flip(mainHandle, mainCfg, 8);
     const auto afterUnregister = presentsAfter(afterBlack);
     check(afterUnregister > afterBlack && planes() == planesAtStart + 1, "an unregistered overlay buffer was composited");
-    sceVideoOutClose(overlayHandle);
+    check(sceVideoOutRegisterBuffers2(overlayHandle, 0, 0, &overlayBuffer, 1, &attribute, 0, nullptr) == 0, "overlay buffer re-registration failed");
     flip(mainHandle, mainCfg, 9);
-    check(presentsAfter(afterUnregister) > afterUnregister && planes() == planesAtStart + 1, "a closed overlay port was composited");
+    const auto afterReregister = presentsAfter(afterUnregister);
+    check(afterReregister > afterUnregister && planes() == planesAtStart + 1, "a re-registered overlay buffer that never flipped was composited");
+    flip(overlayHandle, overlayCfg, 10);
+    flip(mainHandle, mainCfg, 11);
+    const auto afterReflip = presentsAfter(afterReregister);
+    check(afterReflip > afterReregister && planes() == planesAtStart + 2, "a re-registered overlay buffer was not composited after its flip");
+    sceVideoOutClose(overlayHandle);
+    flip(mainHandle, mainCfg, 12);
+    check(presentsAfter(afterReflip) > afterReflip && planes() == planesAtStart + 2, "a closed overlay port was composited");
     sceVideoOutUnregisterBuffers(mainHandle, 0);
     sceVideoOutClose(mainHandle);
     LibcRunShutdown_nid_postfix();
@@ -1406,6 +1521,11 @@ void testEop(bool overlay) {
     attribute.height = 64;
     attribute.pixel_format = 0x8000000000000000ull;
     check(sceVideoOutRegisterBuffers2(handle, 0, 0, &buffer, 1, &attribute, 0, nullptr) == 0, "EOP-test buffer failed to register");
+    VideoOutFlipStatus tokenStatus{};
+    check(sceVideoOutGetFlipStatus(handle, &tokenStatus) == 0 && tokenStatus.flipPendingNum == 0, "the EOP test started with a reserved flip");
+    check(sceVideoOutSubmitEopFlip(handle, VIDEO_OUT_BUFFER_INDEX_BLACK, 1, 0, reinterpret_cast<std::uint32_t*>(1)) == VIDEO_OUT_ERROR_INVALID_ADDRESS, "an EOP flip accepted an unwritable token output");
+    check(sceVideoOutSubmitEopFlip(handle, VIDEO_OUT_BUFFER_INDEX_BLACK, 1, 0, reinterpret_cast<std::uint32_t*>(UINTPTR_MAX - 2)) == VIDEO_OUT_ERROR_INVALID_ADDRESS, "an EOP flip accepted a wrapping token output");
+    check(sceVideoOutGetFlipStatus(handle, &tokenStatus) == 0 && tokenStatus.flipPendingNum == 0, "an EOP flip with an unwritable token reserved a flip");
     alignas(std::uint32_t) std::array<std::byte, 10> output;
     output.fill(std::byte{0x5a});
     constexpr std::int64_t argument = -0x1234567890abcdefLL;
@@ -1588,7 +1708,7 @@ void testOutputResolution() {
     auto cfg = VideoOutDriver::Get().GetConfig(handle);
     SDL_DisplayMode mode{};
     check(SDL_GetCurrentDisplayMode(0, &mode) == 0, "the display mode could not be read");
-    const std::uint32_t expected = (mode.w >= 3840 || mode.h >= 2160) ? 2u : 1u;
+    const std::uint32_t expected = (mode.w >= 2560 && mode.h >= 1440) ? 2u : 1u;
     VideoOutOutputStatus status{};
     check(sceVideoOutGetOutputStatus(handle, &status) == 0 && status.resolution == expected, "a port without buffers did not report the display's resolution");
     const std::uint32_t width = expected == 2u ? 1920u : 3840u;
@@ -1629,7 +1749,7 @@ void testOutputResolutionOverride() {
     const int handle = sceVideoOutOpen(255, 0, 0, nullptr);
     SDL_DisplayMode mode{};
     check(SDL_GetCurrentDisplayMode(0, &mode) == 0, "the display mode could not be read");
-    const std::uint32_t following = (mode.w >= 3840 || mode.h >= 2160) ? 2u : 1u;
+    const std::uint32_t following = (mode.w >= 2560 && mode.h >= 1440) ? 2u : 1u;
     std::array<std::byte, 80> fresh{};
     check(sceVideoOutGetOutputStatusWithVrr(handle, fresh.data()) == static_cast<int>(0x8029001Cu), "the VRR status of a handle without buffers was not refused");
     std::vector<std::byte> allocation(65536 + 65535);
@@ -1647,7 +1767,7 @@ void testOutputResolutionOverride() {
     };
     setOutputResolution("");
     check(reported() == following, "an unset override changed the display's resolution");
-    const std::pair<const char*, std::uint32_t> overrides[] = {{"1920x1080", 1u}, {"1280x720", 1u}, {"3840x2160", 2u}, {"2560x2160", 2u}, {"3840X1", 2u}};
+    const std::pair<const char*, std::uint32_t> overrides[] = {{"1920x1080", 1u}, {"1280x720", 1u}, {"3840x2160", 2u}, {"2560x1440", 2u}, {"2560x2160", 2u}, {"3840X1", 1u}};
     for (const auto& [value, expected] : overrides) {
         setOutputResolution(value);
         check(reported() == expected, (std::string("the override ") + value + " did not set the reported resolution").c_str());
@@ -1704,6 +1824,9 @@ int runTests(int argc, char** argv) {
         else if (argc == 2 && std::string(argv[1]) == "unavailable") testUnavailable();
         else if (argc == 2 && std::string(argv[1]) == "labels") testLabels(true);
         else if (argc == 2 && std::string(argv[1]) == "labels_main") testLabels(false);
+        else if (argc == 2 && std::string(argv[1]) == "reopen_unrelated") testReopenUnrelated();
+        else if (argc == 2 && std::string(argv[1]) == "reopen_wait_unrelated") testReopenMemoryWait(false);
+        else if (argc == 2 && std::string(argv[1]) == "reopen_wait_label") testReopenMemoryWait(true);
         else if (argc == 2 && std::string(argv[1]) == "onedevice") testOneDevice();
         else if (argc == 2 && std::string(argv[1]) == "unopened") testUnopenedEventRegistration();
         else if (argc == 2 && std::string(argv[1]) == "eop_aftergpu") testFlipAfterGpuWork(true);

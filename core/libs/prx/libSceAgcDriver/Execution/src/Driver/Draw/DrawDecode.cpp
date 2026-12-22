@@ -55,7 +55,7 @@ ShaderRecompiler::ShaderVertexStageInfo DecodeOrderedVertexStageInfo(std::span<c
     for (const auto& read : reads) ranges.emplace_back(read.address, read.address + read.size);
     if (!queue.WrittenSince(watch, ranges)) return info;
     queue.NoteDecodeDrain();
-    queue.Drain(DrawPipeline::DrainReason::Capture);
+    queue.Drain(DrawPipeline::DrainReason::Capture, 0x100, "decode_reads");
     return decode();
 }
 
@@ -219,6 +219,7 @@ std::shared_ptr<DrawDecode> Driver::decodeDraw(const QueueState& queue, const Su
         return value != nullptr && std::string_view(value) == "1";
     }();
     Graphics::ApplyReadOnlyDepthBoundsComparison(product->state, product->pixel, readOnlyDepthBoundsCompare);
+    Graphics::ApplyNativeRasterDepthClamp(context, queue.context, product->state, product->pixel);
     product->pixel.targetExportPacking = Graphics::ExportPackings(product->state);
     product->pixel.dualSourceBlend = product->state.dualSourceBlend;
     product->pixel.reversedBlend = product->state.reversedBlend;

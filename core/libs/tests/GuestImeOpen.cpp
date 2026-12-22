@@ -101,6 +101,17 @@ int32_t APS5_VABI StripXFilter(char16_t* outText, uint32_t* outTextLength, const
     return 0;
 }
 
+char16_t g_strippedUnit = u'\0';
+
+int32_t APS5_VABI StripUnitFilter(char16_t* outText, uint32_t* outTextLength, const char16_t* sourceText, uint32_t sourceTextLength) {
+    uint32_t length = 0;
+    for (uint32_t i = 0; i < sourceTextLength; ++i) {
+        if (sourceText[i] != g_strippedUnit) outText[length++] = sourceText[i];
+    }
+    *outTextLength = length;
+    return 0;
+}
+
 int32_t APS5_VABI InvalidOutputFilter(char16_t* outText, uint32_t* outTextLength, const char16_t*, uint32_t) {
     outText[0] = 0xdc00;
     *outTextLength = 1;
@@ -367,6 +378,105 @@ void CheckGuardedSetText(Buffers& buffers) {
     Require(sceImeSetText(u"hello", 5) == 0, "restore text after guarded set text checks");
 }
 
+struct GuestPage {
+    std::uint8_t* base = nullptr;
+    std::size_t pageSize = 0;
+
+    GuestPage() {
+#ifdef _WIN32
+        SYSTEM_INFO info{};
+        GetSystemInfo(&info);
+        pageSize = info.dwPageSize;
+        base = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, pageSize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        Require(base != nullptr, "page VirtualAlloc failed");
+#else
+        const long page = sysconf(_SC_PAGESIZE);
+        Require(page > 0, "sysconf page size failed");
+        pageSize = static_cast<std::size_t>(page);
+        void* mapping = mmap(nullptr, pageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        Require(mapping != MAP_FAILED, "page mmap failed");
+        base = static_cast<std::uint8_t*>(mapping);
+#endif
+    }
+
+    void MakeReadOnly() {
+#ifdef _WIN32
+        DWORD previous = 0;
+        Require(VirtualProtect(base, pageSize, PAGE_READONLY, &previous) != 0, "read-only VirtualProtect failed");
+#else
+        Require(mprotect(base, pageSize, PROT_READ) == 0, "read-only mprotect failed");
+#endif
+    }
+
+    ~GuestPage() {
+        if (!base) return;
+#ifdef _WIN32
+        VirtualFree(base, 0, MEM_RELEASE);
+#else
+        munmap(base, pageSize);
+#endif
+    }
+};
+
+void CheckGuardedOpen() {
+    GuardedTextPages guarded;
+    Buffers buffers;
+    Param param = MakeParam(buffers, 16);
+    param.work = guarded.base + guarded.pageSize;
+    errno = 71;
+    Require(sceImeOpen_nid_postfix(&param, nullptr) == InvalidAddress, "unmapped work");
+    Require(errno == 71, "preserve errno on unmapped work");
+    Require(std::u16string(buffers.text).empty(), "unmapped work left input buffer");
+    Require(!ImeCapturesKeyboard_nid_postfix(), "unmapped work claimed the keyboard");
+
+    GuestPage readOnlyText;
+    readOnlyText.MakeReadOnly();
+    param = MakeParam(buffers, 16);
+    param.input_text_buffer = reinterpret_cast<char16_t*>(readOnlyText.base);
+    errno = 71;
+    Require(sceImeOpen_nid_postfix(&param, nullptr) == InvalidAddress, "unwritable input text buffer");
+    Require(errno == 71, "preserve errno on unwritable input text buffer");
+    Require(!ImeCapturesKeyboard_nid_postfix(), "unwritable input text buffer claimed the keyboard");
+    Require(sceImeSetText(u"a", 1) == NotOpened, "set text after a refused open");
+}
+
+void CheckGuardedSetTextDestination() {
+    GuestPage workPage;
+    char16_t text[2049] = {};
+    Buffers buffers;
+    Param param = MakeParam(buffers, 16);
+    param.input_text_buffer = text;
+    param.work = workPage.base;
+    Require(sceImeOpen_nid_postfix(&param, nullptr) == 0, "open with a writable work page");
+    workPage.MakeReadOnly();
+    errno = 71;
+    Require(sceImeSetText(u"abc", 3) == InvalidAddress, "unwritable work on set text");
+    Require(errno == 71, "preserve errno on unwritable work set text");
+    Require(text[0] == u'\0', "unwritable work left input buffer");
+    Require(sceImeClose_nid_postfix() == 0, "close after a refused set text");
+}
+
+void CheckGuardedEdit() {
+    GuestPage workPage;
+    char16_t text[2049] = {};
+    Buffers buffers;
+    Param param = MakeParam(buffers, 16);
+    param.input_text_buffer = text;
+    param.work = workPage.base;
+    Require(sceImeOpen_nid_postfix(&param, nullptr) == 0, "open for a guarded edit");
+    Drain();
+    g_events.clear();
+    workPage.MakeReadOnly();
+    Publish(ImeHostInputKind::Text, "a");
+    errno = 71;
+    Require(sceImeUpdate(Record) == InvalidAddress, "unwritable work on a host edit");
+    Require(errno == 71, "preserve errno on unwritable work edit");
+    Require(text[0] == u'\0', "unwritable edit left input buffer");
+    ImeKeyboardView view;
+    Require(ImeReadKeyboardView_nid_postfix(view) && view.text.empty(), "unwritable edit changed the session text");
+    Require(sceImeClose_nid_postfix() == 0, "close after a refused edit");
+}
+
 void CheckEditing() {
     Buffers buffers;
     std::memcpy(buffers.text, u"ab", sizeof(u"ab"));
@@ -485,7 +595,8 @@ void CheckMultiline() {
     Publish(ImeHostInputKind::Text, "b\nc");
     const auto events = Drain();
     Require(events.size() == 3, "multiline events");
-    RequireText(events[1], EventUpdateText, u"a\nb\nc", 2, 1, 1);
+    RequireText(events[0], EventUpdateText, u"a", 1, 0, 1);
+    RequireText(events[1], EventUpdateText, u"a\n", 2, 1, 1);
     RequireText(events[2], EventUpdateText, u"a\nb\nc", 5, 2, 3);
     Require(sceImeSetText(u"x\ny", 3) == 0, "multiline set text");
     Require(sceImeClose_nid_postfix() == 0, "multiline close");
@@ -684,7 +795,7 @@ void CheckHostEvents() {
     input.HandleEvent(event, 7);
     const auto events = Drain();
     Require(events.size() == 3, "host event count");
-    RequireText(events[0], EventUpdateText, u"h", 2, 0, 2);
+    RequireText(events[0], EventUpdateText, u"hi", 2, 0, 2);
     RequireText(events[1], EventUpdateText, u"h", 1, 1, -1);
     Require(events[2].id == EventPressEnter, "host enter");
     Require(sceImeClose_nid_postfix() == 0, "host events close");
@@ -787,6 +898,18 @@ std::u16string SelectedLabel() {
     }
     Require(false, "no selected key");
     return {};
+}
+
+ImeKeySymbol ShiftSymbol() {
+    ImeKeyboardView view;
+    Require(ImeReadKeyboardView_nid_postfix(view), "keyboard view for shift");
+    for (const auto& key : view.keys) {
+        if (key.symbol == ImeKeySymbol::ShiftOutline || key.symbol == ImeKeySymbol::ShiftFilled || key.symbol == ImeKeySymbol::CapsLock) {
+            return key.symbol;
+        }
+    }
+    Require(false, "no shift key");
+    return ImeKeySymbol::None;
 }
 
 void CheckPadKeyboard() {
@@ -908,10 +1031,117 @@ void CheckPadKeyboardForeignSink() {
     ImeSetHostPadSink_nid_no_patch(nullptr);
 }
 
+void CheckPadKeyboardOneShotShift() {
+    Buffers buffers;
+    Param param = MakeParam(buffers, 8);
+    Require(sceImeOpen_nid_postfix(&param, nullptr) == 0, "one-shot shift open");
+    Drain();
+
+    Pad(0);
+    const std::u16string lower = SelectedLabel();
+    Press(PadL2);
+    const std::u16string upper = SelectedLabel();
+    Require(upper != lower && ShiftSymbol() == ImeKeySymbol::ShiftFilled, "one-shot shift activates");
+
+    Press(PadCross);
+    Require(SelectedLabel() == lower && ShiftSymbol() == ImeKeySymbol::ShiftOutline, "one-shot shift ends before update");
+    Press(PadCross);
+    auto events = Drain();
+    Require(events.size() == 2, "two keys between updates deliver two events");
+    RequireText(events[0], EventUpdateText, upper, 1, 0, 1);
+    RequireText(events[1], EventUpdateText, upper + lower, 2, 1, 1);
+    Require(std::u16string(buffers.text) == upper + lower, "second key between updates is lower case");
+
+    Press(PadL2);
+    Press(PadL2);
+    Require(SelectedLabel() == upper && ShiftSymbol() == ImeKeySymbol::CapsLock, "caps lock activates");
+    Press(PadCross);
+    Press(PadCross);
+    events = Drain();
+    Require(events.size() == 2, "caps lock delivers two events");
+    RequireText(events[0], EventUpdateText, upper + lower + upper, 3, 2, 1);
+    RequireText(events[1], EventUpdateText, upper + lower + upper + upper, 4, 3, 1);
+    Require(SelectedLabel() == upper && ShiftSymbol() == ImeKeySymbol::CapsLock, "caps lock stays active");
+    Require(sceImeClose_nid_postfix() == 0, "one-shot shift close");
+
+    buffers = Buffers{};
+    param = MakeParam(buffers, 1);
+    Require(sceImeOpen_nid_postfix(&param, nullptr) == 0, "full-buffer shift open");
+    Drain();
+    Pad(0);
+    Press(PadL2);
+    Press(PadCross);
+    Require(SelectedLabel() == lower && ShiftSymbol() == ImeKeySymbol::ShiftOutline, "shift ends when the queued key fits");
+    Press(PadL2);
+    Press(PadCross);
+    Require(SelectedLabel() == upper && ShiftSymbol() == ImeKeySymbol::ShiftFilled, "shift stays active when queued input fills the limit");
+    events = Drain();
+    Require(events.size() == 1, "only the fitting key produces an event");
+    RequireText(events[0], EventUpdateText, upper, 1, 0, 1);
+    Require(SelectedLabel() == upper && ShiftSymbol() == ImeKeySymbol::ShiftFilled, "shift stays active after draining full buffer");
+    Require(sceImeClose_nid_postfix() == 0, "full-buffer shift close");
+
+    buffers = Buffers{};
+    param = MakeParam(buffers, 8);
+    Require(sceImeOpen_nid_postfix(&param, nullptr) == 0, "composing shift open");
+    Drain();
+    Pad(0);
+    Publish(ImeHostInputKind::Preedit, "ni");
+    Press(PadL2);
+    Press(PadCross);
+    Require(SelectedLabel() == upper && ShiftSymbol() == ImeKeySymbol::ShiftFilled, "shift stays active while a preedit is queued");
+    Require(Drain().empty() && buffers.text[0] == u'\0', "queued preedit swallows controller key");
+    Require(SelectedLabel() == upper && ShiftSymbol() == ImeKeySymbol::ShiftFilled, "shift stays active after swallowed key");
+    Publish(ImeHostInputKind::Preedit, "");
+    Press(PadCross);
+    Require(SelectedLabel() == lower && ShiftSymbol() == ImeKeySymbol::ShiftOutline, "shift ends once composition clears");
+    events = Drain();
+    Require(events.size() == 1, "key after composition clears produces one event");
+    RequireText(events[0], EventUpdateText, upper, 1, 0, 1);
+    Require(sceImeClose_nid_postfix() == 0, "composing shift close");
+
+    buffers = Buffers{};
+    param = MakeParam(buffers, 8);
+    g_strippedUnit = upper[0];
+    param.filter = reinterpret_cast<ImeTextFilter>(&StripUnitFilter);
+    Require(sceImeOpen_nid_postfix(&param, nullptr) == 0, "filtered shift open");
+    Drain();
+    Pad(0);
+    Press(PadL2);
+    Press(PadCross);
+    Require(SelectedLabel() == lower && ShiftSymbol() == ImeKeySymbol::ShiftOutline, "shift drops tentatively before filter");
+    Require(Drain().empty() && buffers.text[0] == u'\0', "filter strips the shifted key");
+    Require(SelectedLabel() == upper && ShiftSymbol() == ImeKeySymbol::ShiftFilled, "rejected filtered key restores one-shot shift");
+    Require(sceImeClose_nid_postfix() == 0, "filtered shift close");
+
+    buffers = Buffers{};
+    param = MakeParam(buffers, 2);
+    param.filter = reinterpret_cast<ImeTextFilter>(&StripXFilter);
+    Require(sceImeOpen_nid_postfix(&param, nullptr) == 0, "freed-capacity shift open");
+    Drain();
+    Pad(0);
+    Publish(ImeHostInputKind::Text, "xx");
+    Press(PadL2);
+    Press(PadCross);
+    Require(SelectedLabel() == upper && ShiftSymbol() == ImeKeySymbol::ShiftFilled, "projected full buffer keeps shift before filter frees room");
+    events = Drain();
+    Require(events.size() == 1, "shifted key commits once filter frees capacity");
+    RequireText(events[0], EventUpdateText, upper, 1, 0, 1);
+    Require(SelectedLabel() == lower && ShiftSymbol() == ImeKeySymbol::ShiftOutline, "committed shifted key consumes one-shot shift");
+    Press(PadCross);
+    events = Drain();
+    Require(events.size() == 1, "next key after reconciled shift is lower case");
+    RequireText(events[0], EventUpdateText, upper + lower, 2, 1, 1);
+    Require(sceImeClose_nid_postfix() == 0, "freed-capacity shift close");
+}
+
 }
 
 int main() {
     CheckValidation();
+    CheckGuardedOpen();
+    CheckGuardedSetTextDestination();
+    CheckGuardedEdit();
     CheckEditing();
     CheckMultiline();
     CheckCaretSurrogateBoundary();
@@ -920,6 +1150,7 @@ int main() {
     CheckMultilineHostNavigation();
     CheckMalformedHostText();
     CheckPadKeyboard();
+    CheckPadKeyboardOneShotShift();
     CheckPadKeyboardMultiline();
     CheckPadKeyboardDisabled();
     CheckPadKeyboardForeignSink();
