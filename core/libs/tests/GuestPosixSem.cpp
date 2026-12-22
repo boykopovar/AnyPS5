@@ -297,7 +297,8 @@ int main(int argc, char** argv) {
                 Require(sem_post_nid_postfix(&raceSem) == 0, "post to race semaphore");
             });
             while (go.load(std::memory_order_acquire) != 1) std::this_thread::yield();
-            std::this_thread::sleep_for(std::chrono::microseconds(100));
+            const auto parkUntil = std::chrono::steady_clock::now() + std::chrono::microseconds(100);
+            while (std::chrono::steady_clock::now() < parkUntil) std::this_thread::yield();
             go.store(2, std::memory_order_release);
             const auto until = std::chrono::steady_clock::now() + std::chrono::nanoseconds((round % 200) * 250);
             while (std::chrono::steady_clock::now() < until) {}
@@ -308,9 +309,14 @@ int main(int argc, char** argv) {
             if (j1 == &first) {
                 Require(sem_post_nid_postfix(&raceSem) == 0, "post for surviving waiter after first acquired");
             }
-            const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(300);
-            while (!second.acquired.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < deadline) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            const auto waitStart = std::chrono::steady_clock::now();
+            const auto spinUntil = waitStart + std::chrono::milliseconds(5);
+            const auto deadline = waitStart + std::chrono::milliseconds(300);
+            while (!second.acquired.load(std::memory_order_acquire)) {
+                const auto now = std::chrono::steady_clock::now();
+                if (now >= deadline) break;
+                if (now < spinUntil) std::this_thread::yield();
+                else std::this_thread::sleep_for(std::chrono::milliseconds(1));
             }
             Require(second.acquired.load(std::memory_order_acquire), "surviving race waiter lost wakeup after canceled waiter");
             void* j2 = nullptr;
