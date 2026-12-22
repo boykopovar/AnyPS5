@@ -15120,6 +15120,18 @@ void validationTests() {
             clamped.resource.fields[3] |= 2u << 28u;
             const std::array selective{attribute, clamped};
             Require(!AgcDriver::Graphics::ZeroFetchVertex(selective).has_value(), "an attribute with out-of-bounds select 2 was taken to read zeros past its records");
+            using AgcDriver::Graphics::ZeroFetchClampFor;
+            const auto beyondZero = ZeroFetchClampFor(6776u, 0u, 456u, 137585888u);
+            Require(beyondZero && beyondZero->limit == 0u && beyondZero->vertexOffset == 6776u, "a base vertex past every record did not clamp to the zero record");
+            const auto clampedPast = ZeroFetchClampFor(100u, 150u, 200u, 0u);
+            Require(clampedPast && clampedPast->limit == 0u && clampedPast->vertexOffset == 100u, "indices already past every record did not clamp to the zero record");
+            const auto allHigh = ZeroFetchClampFor(9u, 0xffffffffu, 0xffffffffu, 0u);
+            Require(allHigh && allHigh->limit == 0u && allHigh->vertexOffset == 9u, "indices far past every record did not keep the zero record as their effective vertex");
+            const auto trimmedFetch = ZeroFetchClampFor(9u, 2u, 0x30000u, 0u);
+            Require(trimmedFetch && trimmedFetch->limit == 9u && trimmedFetch->vertexOffset == 0u, "a large index past the zero record did not keep the existing clamp");
+            Require(!ZeroFetchClampFor(9u, 2u, 9u, 0u).has_value() && !ZeroFetchClampFor(std::nullopt, 0u, 0x30000u, 0u).has_value(), "a small index past the zero record or no zero record was clamped");
+            Require(!ZeroFetchClampFor(0u, 0u, 200u, 0u).has_value() && !ZeroFetchClampFor(0x80000000u, 0x80000000u, 0x80000000u, 0u).has_value(), "a zero or unreachable zero record clamped every index");
+            Require(!ZeroFetchClampFor(6776u, 0u, 456u, 137585888u, 0x10000u, false).has_value(), "an indirect draw whose base vertex puts every fetch past the zero record was clamped");
             std::array<std::uint32_t, 4> indices{0xffffffffu, 2u, 0x12345u, 0xffffffffu};
             const auto clampedTo = [](const auto& bounds, std::uint32_t lowest, std::uint32_t highest) { return bounds.has_value() && bounds->lowest == lowest && bounds->highest == highest; };
             Require(clampedTo(AgcDriver::Graphics::ClampDrawIndices(std::as_writable_bytes(std::span(indices)), 4, true, 9u), 2u, 9u) && indices == std::array<std::uint32_t, 4>{0xffffffffu, 2u, 9u, 0xffffffffu}, "clamping kept an index past the limit or moved a restart index");

@@ -451,6 +451,21 @@ inline std::optional<std::uint32_t> ZeroFetchVertex(std::span<const ShaderRecomp
     return zeroFrom;
 }
 
+struct ZeroFetchClamp {
+    std::uint32_t limit;
+    std::uint32_t vertexOffset;
+};
+
+inline std::optional<ZeroFetchClamp> ZeroFetchClampFor(std::optional<std::uint32_t> zeroFrom, std::uint32_t lowest, std::uint32_t highest, std::uint32_t firstVertex, std::uint32_t slack = 0x10000u, bool allowBaseClamp = true) {
+    if (!zeroFrom) return std::nullopt;
+    const auto base = static_cast<std::int64_t>(static_cast<std::int32_t>(firstVertex));
+    const bool reachable = *zeroFrom != 0u && *zeroFrom <= static_cast<std::uint32_t>(std::numeric_limits<std::int32_t>::max());
+    if (allowBaseClamp && reachable && static_cast<std::int64_t>(lowest) + base >= static_cast<std::int64_t>(*zeroFrom)) return ZeroFetchClamp{0u, *zeroFrom};
+    const auto limit = static_cast<std::uint32_t>(std::clamp<std::int64_t>(static_cast<std::int64_t>(*zeroFrom) - base, 0, std::numeric_limits<std::uint32_t>::max()));
+    if (highest >= limit && highest - limit >= slack) return ZeroFetchClamp{limit, firstVertex};
+    return std::nullopt;
+}
+
 struct DrawIndexBounds {
     std::uint32_t lowest;
     std::uint32_t highest;
