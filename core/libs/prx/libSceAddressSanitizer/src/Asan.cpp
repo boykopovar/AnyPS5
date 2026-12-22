@@ -377,19 +377,16 @@ void SetReportPath(const char* path) {
     Require(path != nullptr, "guest AddressSanitizer: null report path");
     std::string text;
     if (CopyGuestString_nid_no_patch(path, GuestStringMaximum, text) != 0) throw std::invalid_argument("guest AddressSanitizer: report path is not readable");
+    const bool standard = text == "stdout" || text == "stderr";
+    std::filesystem::path host = standard ? std::filesystem::path() : ResolvePath_nid_no_patch(text.c_str());
     std::lock_guard lock(reportPathMutex);
     reportFd = -1;
     if (reportFile != nullptr) std::fclose(reportFile);
     reportFile = nullptr;
     reportFullPath.clear();
     reportToStdout = text == "stdout";
-    if (text == "stdout" || text == "stderr") {
-        reportPrefix.clear();
-        reportHostPrefix.clear();
-        return;
-    }
-    reportPrefix = text;
-    reportHostPrefix = ResolvePath_nid_no_patch(text.c_str());
+    reportPrefix = standard ? std::string() : std::move(text);
+    reportHostPrefix = std::move(host);
 }
 
 const char* GetReportPath() {
@@ -415,7 +412,7 @@ std::array<std::atomic<uptr>, BuggyPcPoolSize> buggyPcs{};
 
 [[noreturn]] void Die() {
     if (const DeathCallback callback = deathCallback.load(std::memory_order_acquire)) callback();
-    DumpGuardCoverage();
+    DumpGuardCoverageAtExit();
     LibcExitWithoutHandlers_nid_no_patch(GetFlags().exitCode);
 }
 

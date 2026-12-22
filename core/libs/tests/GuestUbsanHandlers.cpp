@@ -598,9 +598,18 @@ void DynamicTypes() {
 
 void FunctionTypes() {
     FunctionTypeMismatchData call{{"c.c", 2, 3}, &Int};
-    const std::uintptr_t first = reinterpret_cast<std::uintptr_t>(&Int);
-    const std::uintptr_t second = reinterpret_cast<std::uintptr_t>(&UInt);
+    const std::uintptr_t first = Address(&typeid(void()));
+    const std::uintptr_t second = Address(&typeid(int()));
+    static const std::string copiedName = typeid(void()).name();
+    static const std::uintptr_t copiedTypeInfo[2] = {0, Address(copiedName.c_str())};
     Expect(Run([&] { __ubsan_handle_function_type_mismatch_v1(&call, 0x4000, first, first); }), 0, "", "equal rtti stays silent");
+    Expect(Run([&] { __ubsan_handle_function_type_mismatch_v1(&call, 0x4000, first, Address(copiedTypeInfo)); }), 0, "", "another module's record of the same type stays silent");
+    Expect(Run([&] {
+                __ubsan_handle_function_type_mismatch_v1_abort(&call, 0x4000, first, first);
+                __ubsan_handle_function_type_mismatch_v1_abort(&call, 0x4000, first, Address(copiedTypeInfo));
+                std::fputs("returned\n", stderr);
+            }),
+            0, "returned\n", "a matching function abort check returns");
     FunctionTypeMismatchData mismatch{{"c.c", 3, 3}, &Int};
     Expect(Run([&] { __ubsan_handle_function_type_mismatch_v1(&mismatch, 0x4000, first, second); }), 0,
            "c.c:3:3: runtime error: call to function (unknown) through pointer to incorrect function type 'int'\n"

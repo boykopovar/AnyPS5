@@ -336,15 +336,19 @@ extern "C" {
 
 void APS5_VABI __sanitizer_symbolize_pc(std::uintptr_t pc, const char* format, char* buffer, std::uintptr_t size) {
     if (size == 0) return;
-    CopyToGuestBuffer(SymbolizePcWith(pc, GuestFormat(format).c_str()), buffer, size);
+    std::string text = SymbolizePcWith(pc, GuestFormat(format).c_str());
+    if (!text.empty()) text.push_back('\0');
+    CopyToGuestBuffer(text, buffer, size);
 }
 
 void APS5_VABI __sanitizer_symbolize_global(std::uintptr_t address, const char* format, char* buffer, std::uintptr_t size) {
     if (size == 0) return;
     CopyToGuestBuffer("", buffer, size);
     bool found = false;
-    const std::string text = RenderGlobalData(address, GuestFormat(format).c_str(), &found);
-    if (found) CopyToGuestBuffer(text, buffer, size);
+    std::string text = RenderGlobalData(address, GuestFormat(format).c_str(), &found);
+    if (!found) return;
+    text.resize(size - 1);
+    CopyToGuestBuffer(text, buffer, size);
 }
 
 }

@@ -155,6 +155,7 @@ FrameInfo SymbolizePc(uptr pc);
 std::string RenderFrame(const char* format, unsigned number, const FrameInfo& info);
 void InitializeCoverage();
 void DumpGuardCoverage();
+void DumpGuardCoverageAtExit() noexcept;
 inline constexpr uptr StackTraceMax = 255;
 uptr CurrentPc();
 

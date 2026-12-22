@@ -612,6 +612,14 @@ void Reports() {
         __sanitizer_set_report_path(prefix.c_str());
         const std::string path = __sanitizer_get_report_path();
         Require(path == prefix + "." + std::to_string(::getpid()), "report path names the file by pid");
+        const std::string tooLong = "/" + std::string(1100, 'x');
+        bool rejected = false;
+        try {
+            __sanitizer_set_report_path(tooLong.c_str());
+        } catch (const std::filesystem::filesystem_error&) {
+            rejected = true;
+        }
+        Require(rejected && path == __sanitizer_get_report_path(), "a rejected report path keeps the previous one");
         __asan_describe_address(reinterpret_cast<std::uintptr_t>(storage));
         __sanitizer_set_report_path("stderr");
         Require(std::strcmp(__sanitizer_get_report_path(), "") == 0, "stderr has no report path");

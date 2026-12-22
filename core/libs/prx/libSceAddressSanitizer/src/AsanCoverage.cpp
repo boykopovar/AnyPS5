@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <cstring>
 #include <deque>
+#include <exception>
 #include <filesystem>
 #include <mutex>
 #include <shared_mutex>
@@ -65,9 +66,16 @@ void WriteModuleCoverage(const std::string& module, const std::vector<uptr>& off
         Emit(ReportLine(Format("SanitizerCoverage: failed to open %s for writing (reason: %d)\n", guestPath.c_str(), errno)));
         return;
     }
-    std::fwrite(&Magic64, sizeof(Magic64), 1, file);
-    if (!offsets.empty()) std::fwrite(offsets.data(), sizeof(uptr), offsets.size(), file);
-    std::fclose(file);
+    bool written = std::fwrite(&Magic64, sizeof(Magic64), 1, file) == 1 && std::fwrite(offsets.data(), sizeof(uptr), offsets.size(), file) == offsets.size();
+    int reason = errno;
+    if (std::fclose(file) != 0 && written) {
+        written = false;
+        reason = errno;
+    }
+    if (!written) {
+        Emit(ReportLine(Format("SanitizerCoverage: failed to write %s (reason: %d)\n", guestPath.c_str(), reason)));
+        return;
+    }
     Emit(Format("SanitizerCoverage: %s: %zd PCs written\n", guestPath.c_str(), static_cast<std::ptrdiff_t>(offsets.size())));
 }
 
@@ -78,17 +86,26 @@ void DumpCoverage(std::vector<uptr> pcs) {
     uptr lastBase = 0;
     std::string moduleName;
     std::vector<uptr> offsets;
+    std::exception_ptr failure;
+    const auto attempt = [&failure](const auto& step) {
+        try {
+            step();
+        } catch (...) {
+            if (!failure) failure = std::current_exception();
+        }
+    };
+    const auto writeModule = [&] { WriteModuleCoverage(moduleName, offsets); };
     for (const uptr pc : pcs) {
         if (pc == 0) continue;
         std::string name;
         uptr offset = 0;
         if (!ModuleAndOffsetForPc(pc, &name, &offset)) {
-            Emit(Format("ERROR: unknown pc 0x%zx (may happen if dlclose is used)\n", static_cast<std::size_t>(pc)));
+            attempt([pc] { Emit(Format("ERROR: unknown pc 0x%zx (may happen if dlclose is used)\n", static_cast<std::size_t>(pc))); });
             continue;
         }
         const uptr base = pc - offset;
         if (base != lastBase || !moduleFound) {
-            if (moduleFound) WriteModuleCoverage(moduleName, offsets);
+            if (moduleFound) attempt(writeModule);
             offsets.clear();
             lastBase = base;
             moduleFound = true;
@@ -96,7 +113,8 @@ void DumpCoverage(std::vector<uptr> pcs) {
         }
         offsets.push_back(offset);
     }
-    if (moduleFound) WriteModuleCoverage(moduleName, offsets);
+    if (moduleFound) attempt(writeModule);
+    if (failure) std::rethrow_exception(failure);
 }
 
 std::vector<uptr> GuardSnapshot() {
@@ -115,12 +133,20 @@ void DumpGuardCoverage() {
     DumpCoverage(GuardSnapshot());
 }
 
+void DumpGuardCoverageAtExit() noexcept {
+    try {
+        DumpGuardCoverage();
+    } catch (const std::exception& error) {
+        std::fprintf(stderr, "SanitizerCoverage: the dump at exit failed: %s\n", error.what());
+    }
+}
+
 void InitializeCoverage() {
     static std::once_flag once;
     std::call_once(once, [] {
         if (!GetFlags().coverage) return;
         Controller();
-        std::atexit([] { DumpGuardCoverage(); });
+        std::atexit([] { DumpGuardCoverageAtExit(); });
     });
 }
 

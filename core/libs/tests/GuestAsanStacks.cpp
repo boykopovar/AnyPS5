@@ -16,6 +16,7 @@
 #include <sstream>
 #include <string>
 #include <system_error>
+#include <sys/resource.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #include <vector>
@@ -294,6 +295,10 @@ void Symbolize() {
                     char tiny[6] = {};
                     __sanitizer_symbolize_pc(leaf + 2, "%f", tiny, sizeof(tiny));
                     Require(std::strcmp(tiny, "AsanS") == 0, "symbolize_pc truncates");
+                    char list[17];
+                    std::memset(list, 'x', sizeof(list));
+                    __sanitizer_symbolize_pc(leaf + 2, "%f", list, sizeof(list));
+                    Require(std::memcmp(list, "AsanStacksLeaf\0", 16) == 0 && list[16] == 'x', "symbolize_pc ends the list with an empty string");
                     char untouched[4] = {'x', 'y', 'z', 0};
                     __sanitizer_symbolize_pc(leaf + 2, "%f", untouched, 0);
                     Require(untouched[0] == 'x', "a zero-size buffer is left alone");
@@ -303,6 +308,9 @@ void Symbolize() {
                     char global[64] = "stale";
                     __sanitizer_symbolize_global(reinterpret_cast<std::uintptr_t>(AsanStacksData), "%g:%l", global, sizeof(global));
                     Require(std::strcmp(global, "AsanStacksData:0") == 0, "symbolize_global from the symbol table");
+                    std::memset(global, 'x', sizeof(global));
+                    __sanitizer_symbolize_global(reinterpret_cast<std::uintptr_t>(AsanStacksData), "%g", global, sizeof(global));
+                    Require(std::string(global, sizeof(global)) == "AsanStacksData" + std::string(sizeof(global) - 14, '\0'), "symbolize_global clears the rest of the buffer");
                     __sanitizer_symbolize_global(reinterpret_cast<std::uintptr_t>(AsanStacksData), "100%% %g", global, sizeof(global));
                     Require(std::strcmp(global, "100% AsanStacksData") == 0, "symbolize_global prints %% as one percent sign");
                     struct GlobalDescriptor {
@@ -343,9 +351,15 @@ std::uint64_t Word(const std::string& bytes, std::size_t index) {
 
 std::string coverageDirectory;
 constexpr char CoverageAtExitArgument[] = "coverage-at-exit";
+constexpr char CoverageAtExitBrokenArgument[] = "coverage-at-exit-broken-report";
 
-int CoverageAtExit() {
+void APS5_VABI BreakReportDescriptor() {
+    __sanitizer_set_report_fd(reinterpret_cast<void*>(std::uintptr_t{1000}));
+}
+
+int CoverageAtExit(bool brokenReport) {
     __asan_init();
+    if (brokenReport) BreakReportDescriptor();
     __sanitizer_cov_trace_pc_guard_init(AsanStacksGuards, AsanStacksGuards + 3);
     AsanStacksCovered();
     return 0;
@@ -419,6 +433,30 @@ void Coverage() {
         ::_exit(71);
     });
     Expect(atExit, 0, {"SanitizerCoverage: " + coverageDirectory + "/" + ProgramName() + ".", ".sancov: 1 PCs written\n"}, "a normal exit dumps coverage");
+    const auto brokenAtExit = Run(options.c_str(), [] {
+        const std::string program = ProgramPath();
+        ::execl(program.c_str(), program.c_str(), CoverageAtExitBrokenArgument, static_cast<char*>(nullptr));
+        ::_exit(71);
+    });
+    Expect(brokenAtExit, 0, {"SanitizerCoverage: the dump at exit failed: "}, "a failed dump keeps a normal exit status");
+    const auto brokenOnDeath = Run(options.c_str(), [] {
+        __sanitizer_cov_trace_pc_guard_init(AsanStacksGuards, AsanStacksGuards + 3);
+        AsanStacksCovered();
+        __sanitizer_set_death_callback(BreakReportDescriptor);
+        PoisonTarget();
+        AsanStacksOuter();
+    });
+    Expect(brokenOnDeath, 1, {"ABORTING\n", "SanitizerCoverage: the dump at exit failed: "}, "a failed dump keeps the fatal exit code");
+    const auto full = Run(options.c_str(), [] {
+        __sanitizer_cov_trace_pc_guard_init(AsanStacksGuards, AsanStacksGuards + 3);
+        AsanStacksCovered();
+        Require(std::signal(SIGXFSZ, SIG_IGN) != SIG_ERR, "ignore SIGXFSZ");
+        const rlimit limit{0, 0};
+        Require(::setrlimit(RLIMIT_FSIZE, &limit) == 0, "setrlimit");
+        __sanitizer_cov_dump();
+    });
+    Expect(full, 0, {"SanitizerCoverage: failed to write " + coverageDirectory + "/" + ProgramName() + "."}, "a coverage write failure is reported");
+    ExpectAbsent(full, "PCs written", "a failed coverage write is not announced as written");
     std::error_code removed;
     std::filesystem::remove_all(hostDirectory, removed);
 }
@@ -434,7 +472,8 @@ int main(int argc, char** argv) {
     std::fputs("skipped: the host AddressSanitizer shadow covers the PS guest shadow range at 1 << 40\n", stderr);
     return 77;
 #endif
-    if (argc == 2 && std::strcmp(argv[1], CoverageAtExitArgument) == 0) return CoverageAtExit();
+    if (argc == 2 && std::strcmp(argv[1], CoverageAtExitArgument) == 0) return CoverageAtExit(false);
+    if (argc == 2 && std::strcmp(argv[1], CoverageAtExitBrokenArgument) == 0) return CoverageAtExit(true);
     Unwinding();
     CraftedFrames();
     Formatting();

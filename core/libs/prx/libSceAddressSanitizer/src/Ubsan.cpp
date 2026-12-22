@@ -555,8 +555,7 @@ bool DynamicTypeCacheMiss(const void* data, std::uintptr_t pointer, std::uintptr
     return true;
 }
 
-void FunctionTypeMismatch(const void* data, std::uintptr_t function, bool rttiMismatch, bool unrecoverable, std::uintptr_t pc) {
-    if (!rttiMismatch) return;
+void FunctionTypeMismatch(const void* data, std::uintptr_t function, bool unrecoverable, std::uintptr_t pc) {
     const SourceLocation at = AcquireLocation(Field(data, 0));
     const TypeDescriptor type = ReadTypeAt(Field(data, 16));
     if (Ignore(at, unrecoverable)) return;
@@ -843,12 +842,13 @@ void APS5_VABI __ubsan_handle_dynamic_type_cache_miss_abort(const void* data, st
 }
 
 void APS5_VABI __ubsan_handle_function_type_mismatch_v1(const void* data, std::uintptr_t function, std::uintptr_t calleeRtti, std::uintptr_t fnRtti) {
-    FunctionTypeMismatch(data, function, calleeRtti != fnRtti, false, APS5_CALLER_PC);
+    if (calleeRtti != fnRtti && !SameType(calleeRtti, fnRtti)) FunctionTypeMismatch(data, function, false, APS5_CALLER_PC);
 }
 
 void APS5_VABI __ubsan_handle_function_type_mismatch_v1_abort(const void* data, std::uintptr_t function, std::uintptr_t calleeRtti,
                                                               std::uintptr_t fnRtti) {
-    FunctionTypeMismatch(data, function, calleeRtti != fnRtti, true, APS5_CALLER_PC);
+    if (calleeRtti == fnRtti || SameType(calleeRtti, fnRtti)) return;
+    FunctionTypeMismatch(data, function, true, APS5_CALLER_PC);
     Die();
 }
 
@@ -862,11 +862,11 @@ void APS5_VABI __ubsan_handle_type_mismatch_abort(const void* data, std::uintptr
 }
 
 void APS5_VABI __ubsan_handle_function_type_mismatch(const void* data, std::uintptr_t function) {
-    FunctionTypeMismatch(data, function, true, false, APS5_CALLER_PC);
+    FunctionTypeMismatch(data, function, false, APS5_CALLER_PC);
 }
 
 void APS5_VABI __ubsan_handle_function_type_mismatch_abort(const void* data, std::uintptr_t function) {
-    FunctionTypeMismatch(data, function, true, true, APS5_CALLER_PC);
+    FunctionTypeMismatch(data, function, true, APS5_CALLER_PC);
     Die();
 }
 
