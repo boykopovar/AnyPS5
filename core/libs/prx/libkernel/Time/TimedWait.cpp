@@ -739,10 +739,17 @@ SingleWaiterCondition::~SingleWaiterCondition() {
 }
 
 void SingleWaiterCondition::NotifyOne() {
+    const int savedErrno = errno;
     dispatch_semaphore_signal(semaphore);
+    errno = savedErrno;
 }
 
 bool SingleWaiterCondition::waitSignal(const std::uint64_t* deadlineNanos) {
+    const int savedErrno = errno;
+    struct RestoreErrno {
+        int saved;
+        ~RestoreErrno() { errno = saved; }
+    } restore{savedErrno};
     DeliveryAllowance allowance;
     if (deadlineNanos == nullptr) return dispatch_semaphore_wait(semaphore, DISPATCH_TIME_FOREVER) == 0;
     const std::uint64_t now = NowNanos();
@@ -760,10 +767,17 @@ SingleWaiterCondition::~SingleWaiterCondition() {
 }
 
 void SingleWaiterCondition::NotifyOne() {
+    const int savedErrno = errno;
     sem_post(&semaphore);
+    errno = savedErrno;
 }
 
 bool SingleWaiterCondition::waitSignal(const std::uint64_t* deadlineNanos) {
+    const int savedErrno = errno;
+    struct RestoreErrno {
+        int saved;
+        ~RestoreErrno() { errno = saved; }
+    } restore{savedErrno};
     DeliveryAllowance allowance;
     timespec deadline{};
     if (deadlineNanos != nullptr) deadline = {static_cast<time_t>(*deadlineNanos / 1000000000ULL), static_cast<long>(*deadlineNanos % 1000000000ULL)};

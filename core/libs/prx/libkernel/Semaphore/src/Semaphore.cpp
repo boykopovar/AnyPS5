@@ -74,7 +74,8 @@ void ReleaseSemaWaiterOnThreadExit(void* raw) {
  if (!waiter->released) {
   sem->queue.remove(waiter);
  } else if (!sem->deleted) {
-  sem->tokenCount += waiter->need;
+  if (sem->tokenCount <= sem->maxCount - waiter->need) sem->tokenCount += waiter->need;
+  else sem->tokenCount = sem->maxCount;
   WakeSatisfiedWaiters(sem);
  }
  if (sem->deleted) sem->condition.NotifyAll();
