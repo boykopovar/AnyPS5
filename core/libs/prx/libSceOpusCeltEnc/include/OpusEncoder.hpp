@@ -5,7 +5,6 @@
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
-#include <cstring>
 #include <memory>
 #include <mutex>
 #include <new>
@@ -214,6 +213,8 @@ public:
         {
             std::lock_guard lock(mutex);
             if (!hasMarker(state)) return error(codes.destroyStateErrorOffset);
+            if (!GuestWritable_nid_no_patch(static_cast<std::uint8_t*>(state) + codes.stateMagicOffset, sizeof(std::uint32_t)))
+                GuestFault_nid_no_patch(__func__);
             const auto found = encoders.find(stateWord(state, codes.stateInstanceOffset));
             if (found != encoders.end()) {
                 encoder = std::move(found->second);
@@ -239,6 +240,7 @@ private:
     };
 
     std::shared_ptr<Encoder> Make(void* state, std::uint32_t context, int sampleRate, int channels) {
+        if (!GuestWritable_nid_no_patch(state, codes.stateSize)) GuestFault_nid_no_patch(__func__);
         std::shared_ptr<Encoder> replaced;
         if (hasMarker(state)) {
             const auto found = encoders.find(stateWord(state, codes.stateInstanceOffset));
@@ -248,8 +250,9 @@ private:
             }
         }
         const auto instanceId = nextInstanceId++;
-        std::memset(state, 0, codes.stateSize);
-        codes.setupState(state, instanceId, sampleRate, channels);
+        std::vector<std::uint8_t> prepared(codes.stateSize);
+        codes.setupState(prepared.data(), instanceId, sampleRate, channels);
+        if (!GuestCopyOut_nid_no_patch(state, prepared.data(), codes.stateSize)) GuestFault_nid_no_patch(__func__);
         auto encoder = std::make_shared<Encoder>();
         encoder->context = context;
         encoder->channels = channels;
@@ -257,11 +260,13 @@ private:
         int opusError = OPUS_OK;
         encoder->codec.reset(opus_encoder_create(sampleRate, channels, application, &opusError));
         if (opusError == OPUS_ALLOC_FAIL) {
-            std::memset(state, 0, codes.stateSize);
+            const std::vector<std::uint8_t> zeros(codes.stateSize);
+            if (!GuestCopyOut_nid_no_patch(state, zeros.data(), codes.stateSize)) GuestFault_nid_no_patch(__func__);
             throw std::bad_alloc();
         }
         if (!encoder->codec || opusError != OPUS_OK) {
-            std::memset(state, 0, codes.stateSize);
+            const std::vector<std::uint8_t> zeros(codes.stateSize);
+            if (!GuestCopyOut_nid_no_patch(state, zeros.data(), codes.stateSize)) GuestFault_nid_no_patch(__func__);
             fail("cannot create libopus encoder");
         }
         encoders.emplace(instanceId, std::move(encoder));
@@ -281,12 +286,12 @@ private:
 
     std::uint32_t stateWord(const void* state, std::size_t offset) const {
         std::uint32_t word = 0;
-        std::memcpy(&word, static_cast<const std::uint8_t*>(state) + offset, sizeof word);
+        if (!GuestCopyIn_nid_no_patch(&word, static_cast<const std::uint8_t*>(state) + offset, sizeof word)) GuestFault_nid_no_patch(__func__);
         return word;
     }
 
     void setWord(void* state, std::size_t offset, std::uint32_t value) const {
-        std::memcpy(static_cast<std::uint8_t*>(state) + offset, &value, sizeof value);
+        if (!GuestCopyOut_nid_no_patch(static_cast<std::uint8_t*>(state) + offset, &value, sizeof value)) GuestFault_nid_no_patch(__func__);
     }
 
     int stateRate(void* state) const {
