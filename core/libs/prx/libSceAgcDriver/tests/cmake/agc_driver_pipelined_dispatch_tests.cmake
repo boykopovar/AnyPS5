@@ -17,4 +17,5 @@ if(BUILD_TESTING)
         set_tests_properties(agc_driver_pipelined_dispatch_misses PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
+    set_property(TEST agc_driver_pipelined_dispatch_misses APPEND PROPERTY ENVIRONMENT_MODIFICATION "APS5_PIPELINE_DISPATCH=unset:" "APS5_NO_PIPELINE_DISPATCH_MISSES=unset:")
 endif()
