@@ -112,6 +112,13 @@ class TitlesTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "PPSA00001: timeline command file .*runtime reads at most 65536"):
             title_run.load_titles(self.write(catalog))
 
+    def test_hostapp_from_app0_requires_a_boolean(self):
+        for enabled in (True, False):
+            catalog = {"PPSA00001": {"hostapp_from_app0": enabled}}
+            self.assertEqual(title_run.load_titles(self.write(catalog)), catalog)
+        with self.assertRaisesRegex(ValueError, "hostapp_from_app0 must be bool"):
+            title_run.load_titles(self.write({"PPSA00001": {"hostapp_from_app0": "false"}}))
+
     def test_files_are_checked(self):
         files = {"app0/id1/autoexec.cfg": {"text": "r_rtshadows 0\n"}, "data/x/y.mp4": {"content": "media/y.mp4"}}
         self.assertEqual(title_run.load_titles(self.write({"PPSA00001": {"files": files}}))["PPSA00001"]["files"], files)
@@ -1303,12 +1310,14 @@ class PreparationTests(unittest.TestCase):
         build = self.root / "build"
         (build / "core/libs/libs").mkdir(parents=True)
         (build / "core/libs/libs/libkernel.prx").write_bytes(b"host runtime")
+        (build / "core/libs/libs/libkernel_sys.prx").write_bytes(b"split kernel")
         (build / "core/libs/libs/libmimalloc.so").write_bytes(b"allocator runtime")
         work = self.root / "work"
         work.mkdir()
         entry = {"relink": ["--module-dir", "Media/Plugins"]}
 
         def convert(command, **kwargs):
+            self.assertEqual((work / "libs/libkernel_sys.prx").read_bytes(), b"split kernel")
             Path(command[-1]).write_bytes(b"converted executable")
             return subprocess.CompletedProcess(command, 0)
 
@@ -1397,6 +1406,28 @@ class PreparationTests(unittest.TestCase):
             (source / name).write_bytes(elf)
         return source
 
+    def test_prepare_leaves_hostapp_absent_by_default(self):
+        _, _, _, work = self.prepare_with_relinker_report("")
+        self.assertFalse((work / "hostapp").exists())
+
+    def test_hostapp_shares_only_the_staged_assets_when_requested(self):
+        source = self.other_modules_package()
+        try:
+            _, _, _, work = self.prepare_with_relinker_report("", {"hostapp_from_app0": True}, source)
+        except OSError as error:
+            if getattr(error, "winerror", None) == 1314:
+                self.skipTest("directory symlinks require Windows Developer Mode or permission")
+            raise
+        self.assertTrue((work / "hostapp").samefile(work / "app0"))
+        self.assertFalse((work / "hostapp/sce_module").exists())
+        title_run.stage_files({"app0/modules/readme.txt": {"text": "override"}}, work, None)
+        asset = work / "hostapp/modules/readme.txt"
+        self.assertEqual(asset.read_bytes(), b"override")
+        asset.write_bytes(b"changed")
+        self.assertEqual((work / "app0/modules/readme.txt").read_bytes(), b"changed")
+        title_run.reset_work(work)
+        self.assertEqual((source / "modules/readme.txt").read_bytes(), b"text")
+
     def test_prepare_converts_a_needed_module_the_relinker_reports(self):
         report = "Needed module not converted: libPlugin.prx at modules/libPlugin.prx; add --module-dir modules\n"
         executable, commands, staged, work = self.prepare_with_relinker_report(report, {"relink": ["--registry"]})
@@ -1421,6 +1452,30 @@ class PreparationTests(unittest.TestCase):
         self.assertEqual(commands[1][1:-2], ["--module-dir", "modules"])
         self.assertEqual(staged, ["eboot.elf", "modules/libPlugin.prx", "sce_module/libc.prx"])
         self.assertEqual((work / "libs/libShipped.prx").read_bytes(), b"shipped library")
+
+    def test_prepare_discovers_before_omitting_unavailable_dependencies(self):
+        def report(command, work, number):
+            if (work / "libs").exists():
+                return 0, "", b"final"
+            return 0, "Needed module not converted: libPlugin.prx at modules/libPlugin.prx; add --module-dir modules\n", b"scan"
+
+        entry = {"relink": ["--omit-unavailable-dependencies"]}
+        executable, commands, staged, work = self.prepare_with_relinker_report(report, entry)
+        self.assertEqual(executable.read_bytes(), b"final")
+        self.assertEqual(commands[-1][1:-2], ["--module-dir", "modules", "--omit-unavailable-dependencies"])
+        self.assertIn("modules/libPlugin.prx", staged)
+        self.assertEqual(len(commands), 3)
+
+    def test_prepare_only_autoruns_with_staged_libraries(self):
+        flags = ["--exclude-sce-module", "--autorun", "--omit-unavailable-dependencies"]
+        entry = {"relink": [*flags, "--autorun"]}
+        _, commands, _, _ = self.prepare_with_relinker_report("", entry)
+        self.assertEqual([command[1:-2] for command in commands], [flags, [*flags, "--autorun"]])
+
+    def test_prepare_does_not_defer_for_an_option_value(self):
+        entry = {"relink": ["--exclude-sce-module", "--omit-unavailable-dependencies"]}
+        _, commands, _, _ = self.prepare_with_relinker_report("", entry)
+        self.assertEqual(len(commands), 1)
 
     def test_prepare_relinks_once_when_no_other_module_is_needed(self):
         report = "Needed module not converted: libGone.prx at gone/libGone.prx; add --module-dir gone\n"
@@ -2508,6 +2563,13 @@ class DiagnosticComparisonTests(unittest.TestCase):
         text = self.render(before, now)
         self.assertIn("unsupported instructions occurrences:", text)
         self.assertIn("V_EXAMPLE (VOP3, opcode value 4): 7 -> 1000", text)
+
+    def test_instruction_comparison_keeps_modifiers_visible(self):
+        before = self.run_summary(instructions=[dict(self.instruction(2), modifiers=["clamp"])])
+        now = self.run_summary(instructions=[dict(self.instruction(2), modifiers=[])])
+        text = self.render(before, now)
+        self.assertIn('only before: V_EXAMPLE (VOP3, opcode value 4, modifiers ["clamp"]): 2', text)
+        self.assertIn("only now: V_EXAMPLE (VOP3, opcode value 4, modifiers []): 2", text)
 
     def test_partial_function_lists_show_retained_and_omitted_counts(self):
         before = self.run_summary([self.missing("old", 1)], functions_omitted=3)

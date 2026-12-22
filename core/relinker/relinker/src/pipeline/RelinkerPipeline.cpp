@@ -30,6 +30,10 @@ constexpr std::uint16_t kEtCore = 4;
 constexpr std::uint16_t kEtSceDynExec = 0xfe10;
 constexpr std::uint16_t kEtSceDynamic = 0xfe18;
 
+constexpr std::uint64_t RelocationWidth(const std::uint32_t type) {
+    return type == R_X86_64_PC32 || type == R_X86_64_32 ? 4 : 8;
+}
+
 const NidReference* FindPathconfImport(const std::vector<NidReference>& nidRefs) {
     const NidReference* candidate = nullptr;
     for (const auto& ref : nidRefs) {
@@ -637,7 +641,7 @@ RelinkResult RelinkerPipeline::Relink() {
 
             if (relType != R_X86_64_NONE && !relrRelocations.empty()) {
                 const auto nextRelr = relrRelocations.lower_bound(rOffset);
-                if ((nextRelr != relrRelocations.end() && nextRelr->first - rOffset < 8)
+                if ((nextRelr != relrRelocations.end() && nextRelr->first - rOffset < RelocationWidth(relType))
                     || (nextRelr != relrRelocations.begin() && rOffset - std::prev(nextRelr)->first < 8))
                     throw RelinkerException("RELR target overlaps RELA relocation", rOffset);
             }
@@ -1115,7 +1119,7 @@ RelinkResult RelinkerPipeline::Relink() {
         };
         const auto insertRelocation = [&insertRange, &relocatedRanges](const std::uint64_t target, const std::uint32_t type) {
             if (type == R_X86_64_NONE) return;
-            const std::uint64_t width = (type == R_X86_64_PC32 || type == R_X86_64_32) ? 4 : 8;
+            const std::uint64_t width = RelocationWidth(type);
             const auto end = target <= std::numeric_limits<std::uint64_t>::max() - width
                 ? target + width
                 : std::numeric_limits<std::uint64_t>::max();
