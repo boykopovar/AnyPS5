@@ -485,6 +485,10 @@ long SaturatedLong(int64_t value) {
     return static_cast<long>(std::clamp<int64_t>(value, LONG_MIN, LONG_MAX));
 }
 
+long MaskLong(int64_t value) {
+    return static_cast<long>((value & LONG_MAX) | (value < 0 ? LONG_MIN : 0));
+}
+
 CURLcode SetEasyLong(CURL* handle, CURLoption option, int64_t value) {
     if (std::in_range<long>(value)) return ::curl_easy_setopt(handle, option, static_cast<long>(value));
     const auto large = static_cast<curl_off_t>(value);
@@ -500,7 +504,20 @@ CURLcode SetEasyLong(CURL* handle, CURLoption option, int64_t value) {
     case CURLOPT_HTTPAUTH:
     case CURLOPT_PROXYAUTH:
     case CURLOPT_PROTOCOLS:
-    case CURLOPT_REDIR_PROTOCOLS: return ::curl_easy_setopt(handle, option, static_cast<long>(value));
+    case CURLOPT_REDIR_PROTOCOLS:
+    case CURLOPT_SSLVERSION:
+    case CURLOPT_PROXY_SSLVERSION: return ::curl_easy_setopt(handle, option, static_cast<long>(value));
+    case CURLOPT_ALTSVC_CTRL:
+    case CURLOPT_GSSAPI_DELEGATION:
+    case CURLOPT_HEADEROPT:
+    case CURLOPT_HSTS_CTRL:
+    case CURLOPT_MIME_OPTIONS:
+    case CURLOPT_POSTREDIR:
+    case CURLOPT_SSL_OPTIONS:
+    case CURLOPT_PROXY_SSL_OPTIONS:
+    case CURLOPT_SSL_VERIFYHOST:
+    case CURLOPT_DOH_SSL_VERIFYHOST:
+    case CURLOPT_PROXY_SSL_VERIFYHOST: return ::curl_easy_setopt(handle, option, MaskLong(value));
     default: return ::curl_easy_setopt(handle, option, SaturatedLong(value));
     }
 }
@@ -2115,7 +2132,7 @@ std::int32_t APS5_VABI curl_multi_setopt_nid_postfix(CURLM* multi_handle, std::i
     } else if (static_cast<int>(option) / 10000 == 0) {
         auto value = CURL_ARG(int64_t);
         CURL_ARGS_END();
-        return ::curl_multi_setopt(multi_handle, option, SaturatedLong(value));
+        return ::curl_multi_setopt(multi_handle, option, option == CURLMOPT_PIPELINING ? MaskLong(value) : SaturatedLong(value));
     } else if (static_cast<int>(option) / 10000 == 3) {
         result = ::curl_multi_setopt(multi_handle, option, CURL_ARG(curl_off_t));
     } else if (static_cast<int>(option) / 10000 == 1) {
