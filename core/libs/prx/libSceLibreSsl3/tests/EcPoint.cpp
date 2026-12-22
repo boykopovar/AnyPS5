@@ -101,20 +101,23 @@ void RequireGenerated(int nid) {
 
 void RequireClearFree() {
     EC_POINT_clear_free_nid_postfix(nullptr);
-    EcGroup* group = EC_GROUP_new_by_curve_name_nid_postfix(415);
-    Require(group != nullptr);
-    EcPoint* point = EC_POINT_new_nid_postfix(group);
-    Require(point != nullptr);
-    constexpr unsigned char infinity = 0;
-    Require(EC_POINT_oct2point_nid_postfix(group, point, &infinity, 1, nullptr) == 1);
+    EcKey* key = EC_KEY_new_by_curve_name_nid_postfix(415);
+    Require(key != nullptr && EC_KEY_generate_key_nid_postfix(key) == 1);
+    const EcGroup* group = EC_KEY_get0_group_nid_postfix(key);
+    const EcPoint* publicKey = EC_KEY_get0_public_key_nid_postfix(key);
+    Require(group != nullptr && publicKey != nullptr);
+    EcPoint* point = EC_POINT_dup_nid_postfix(publicKey, group);
+    Require(point != nullptr && point != publicKey);
     EcPoint* copy = EC_POINT_dup_nid_postfix(point, group);
     Require(copy != nullptr && copy != point);
+    const std::vector<unsigned char> encoded = Encode(group, copy, Uncompressed);
     EC_POINT_clear_free_nid_postfix(point);
     EcPoint* second = EC_POINT_dup_nid_postfix(copy, group);
     Require(second != nullptr && second != copy);
+    Require(Encode(group, second, Uncompressed) == encoded);
     EC_POINT_clear_free_nid_postfix(copy);
-    EC_POINT_free_nid_postfix(second);
-    EC_GROUP_free_nid_postfix(group);
+    EC_POINT_clear_free_nid_postfix(second);
+    EC_KEY_free_nid_postfix(key);
 }
 
 } // namespace
