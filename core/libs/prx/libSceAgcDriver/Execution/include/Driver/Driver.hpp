@@ -216,6 +216,10 @@ private:
     void reportQueueCensus(const char* reason, bool failing);
     void reserveOutputs(Submission& submission);
     void executeRewindTail(const Submission& stalled);
+    void executeCommandsAt(const Submission& source, PerformanceTimer& timing);
+    bool executeRewrittenRoot(Submission& submission);
+    bool rootRewritten(const Submission& submission);
+    bool queueBusy(std::uint32_t queue);
     void enqueue(Submission submission);
     void noteHeldAtSubmit(Submission& submission, std::size_t cursor);
     static void forgetUnfinishedWrites(QueueWorker& worker, const Submission& submission);
