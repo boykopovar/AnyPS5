@@ -2211,6 +2211,7 @@ void materializeTables(const IrResourcePlan& plan, ResourceSnapshot& snapshot) {
             throw std::runtime_error(std::string("buffer descriptor uses an unsupported type") + detail);
         }
         if (plan.stage == IrShaderStage::TessellationControl && decoded.AddTid()) throw std::runtime_error("buffer ADD_TID is not implemented in hull shaders");
+        if (!plan.addTidLanes && decoded.AddTid() && std::ranges::any_of(plan.memoryInfo, [i](const MemoryInfo& memory) { return memory.kind == ResourceKind::Buffer && !memory.gpuDescriptor && !memory.planningOnly && !memory.idxen && memory.resource == i; })) throw std::runtime_error("buffer ADD_TID in a pixel shader needs fragment-stage subgroups");
     }
     if (snapshot.flattenedSrt.size() != plan.srtReads.size()) throw std::runtime_error("runtime SRT size differs from the static interface");
     for (std::uint32_t i = 0u; i < plan.info.images.size(); ++i) {
@@ -4167,6 +4168,7 @@ IrResourcePlan ResourceMaterializer::ExtractPlan(const IrProgram& program) const
     plan.userDataCount = source.userDataCount;
     plan.srgbDecodeFormats = source.srgbDecodeFormats;
     plan.maxImageArrayLayers = source.maxImageArrayLayers;
+    plan.addTidLanes = source.addTidLanes;
     plan.memoryInfo = source.memoryInfo;
     plan.descriptorSources = source.descriptorSources;
     plan.controlFlow = source.controlFlow;

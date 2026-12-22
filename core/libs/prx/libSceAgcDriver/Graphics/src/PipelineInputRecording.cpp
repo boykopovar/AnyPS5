@@ -29,7 +29,8 @@ struct TargetFlag {
     bool ShaderRecompiler::SpirvTarget::*member;
 };
 
-constexpr std::array<TargetFlag, 14> targetFlags{{
+constexpr std::array<TargetFlag, 15> targetFlags{{
+    {"fragmentSubgroups", &ShaderRecompiler::SpirvTarget::fragmentSubgroups},
     {"pixelWave32Subgroups", &ShaderRecompiler::SpirvTarget::pixelWave32Subgroups},
     {"robustBufferAccess2", &ShaderRecompiler::SpirvTarget::robustBufferAccess2},
     {"exactRobustLoads", &ShaderRecompiler::SpirvTarget::exactRobustLoads},

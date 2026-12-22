@@ -223,7 +223,7 @@ RuntimeDescriptor descriptor(SpirvValueEmitContext& context, const IrValue& inst
         const auto addTid = cachedWord3 ? known(&RuntimeBufferFields::addTid) : nonzero(state, field(state, word3, 23u, 1u));
         if (!memory.idxen) swizzled = both(state, swizzled, addTid);
         const auto stage = state.program.Resources().stage;
-        if (stage != IrShaderStage::TessellationControl) {
+        if (stage != IrShaderStage::TessellationControl && (memory.idxen || state.program.Resources().addTidLanes)) {
             if (!memory.idxen) {
                 const auto lane = stage == IrShaderStage::Compute && state.laneCount == 1u && state.hostSubgroupSize < state.program.WaveSize() ?
                     Binary(state, spv::OpBitwiseAnd, u32, EmitLocalInvocationIndex(state), ConstantU32(state, state.program.WaveSize() - 1u)) : EmitSubgroupLocalInvocationId(state);

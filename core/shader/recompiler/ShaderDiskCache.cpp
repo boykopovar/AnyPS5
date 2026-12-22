@@ -1266,6 +1266,7 @@ bool encodePlan(Writer& writer, const IrResourcePlan& plan) {
     writer.Value(plan.userDataCount);
     writer.Value(plan.srgbDecodeFormats);
     writer.Value(plan.maxImageArrayLayers);
+    writer.Value(plan.addTidLanes);
     if (fromCompact) {
         writer.Values(std::span<const std::uint32_t>(compact.phiBlockIds));
         writer.Value<std::uint64_t>(compact.values.size());
@@ -1440,6 +1441,7 @@ bool decodePlan(Reader& reader, IrResourcePlan& plan) {
     reader.Value(plan.userDataCount);
     reader.Value(plan.srgbDecodeFormats);
     reader.Value(plan.maxImageArrayLayers);
+    reader.Value(plan.addTidLanes);
     std::vector<std::uint32_t> blockIds;
     reader.Values(blockIds);
     std::vector<PlanValueRecord> records;
