@@ -64,6 +64,7 @@ std::atomic<unsigned> fills{0};
 std::atomic<bool> truncateData{false};
 std::size_t initialBytes = 64;
 unsigned incompleteSnapshots = 0;
+std::size_t incompleteGrowth = 0;
 constexpr std::size_t TruncatedHeaderBytes = 20;
 
 std::vector<std::byte> Payload() {
@@ -121,7 +122,7 @@ void WaitForWriter(const char* marker) {
 
 VKAPI_ATTR VkResult VKAPI_CALL Data(VkDevice, VkPipelineCache cache, std::size_t* size, void* output) {
     std::lock_guard lock(mutex);
-    const auto& bytes = caches.at(cache);
+    auto& bytes = caches.at(cache);
     const auto returned = output != nullptr && truncateData ? std::min(bytes.size(), TruncatedHeaderBytes) : bytes.size();
     if (output != nullptr) {
         ++snapshots;
@@ -130,6 +131,8 @@ VKAPI_ATTR VkResult VKAPI_CALL Data(VkDevice, VkPipelineCache cache, std::size_t
         ++fills;
         if (incompleteSnapshots != 0) {
             --incompleteSnapshots;
+            *size = returned;
+            bytes.resize(bytes.size() + incompleteGrowth);
             return VK_INCOMPLETE;
         }
     } else {
@@ -503,7 +506,7 @@ int main(int argc, char** argv) {
     const std::string_view writer = concurrentSave ? argv[2] : "";
     if (concurrentSave) Check(writer == "first" || writer == "second", "expected first or second cache writer");
     const std::string_view mode(argv[1]);
-    Check(mode == "startup" || mode == "now" || mode == "busy" || mode == "destructor" || mode == "worker" || mode == "interval-on" || mode == "interval-off" || mode == "interval-size" || mode == "interval-bytes" || mode == "read-retry" || mode == "same-size" || mode == "incomplete" || mode == "periodic" || mode == "first-save" || mode == "external-merge" || mode == "unloadable-data" || mode == "mapped" || mode == "mapped-low-memory" || mode == "mapped-sweep-retry" || mode == "mapped-default" || mode == "mapped-no-slot" || mode == "mapped-no-protection" || mode == "mapped-no-helper" || mode == "mapped-working-set" || mode == "mapped-stress" || mode == "mapped-starved" || mode == "put-off" || mode == "setting", "unknown mode");
+    Check(mode == "startup" || mode == "now" || mode == "busy" || mode == "destructor" || mode == "worker" || mode == "interval-on" || mode == "interval-off" || mode == "interval-size" || mode == "interval-bytes" || mode == "read-retry" || mode == "same-size" || mode == "incomplete" || mode == "incomplete-bytes" || mode == "incomplete-put-off" || mode == "periodic" || mode == "first-save" || mode == "external-merge" || mode == "unloadable-data" || mode == "mapped" || mode == "mapped-low-memory" || mode == "mapped-sweep-retry" || mode == "mapped-default" || mode == "mapped-no-slot" || mode == "mapped-no-protection" || mode == "mapped-no-helper" || mode == "mapped-working-set" || mode == "mapped-stress" || mode == "mapped-starved" || mode == "put-off" || mode == "setting", "unknown mode");
     if (mode == "put-off") {
         const std::uint64_t mib = std::uint64_t{1} << 20u;
         const auto limit = PipelineCache::PutOffsBeforeForcedSave;
@@ -526,7 +529,7 @@ int main(int argc, char** argv) {
         return 0;
     }
 #ifndef _WIN32
-    if (mode == "read-retry" || mode.starts_with("mapped")) return 77;
+    if (mode == "read-retry" || mode == "incomplete-put-off" || mode.starts_with("mapped")) return 77;
 #endif
     const auto root = concurrentSave ? std::filesystem::current_path() / "cache" :
         std::filesystem::temp_directory_path() / ("aps5-cache-allocation-" + std::to_string(std::random_device{}()));
@@ -632,6 +635,23 @@ int main(int argc, char** argv) {
         }
         Check(caches.empty(), "the save size test leaked Vulkan objects");
         std::puts("interval-bytes: each save records the bytes it copied");
+        return 0;
+    }
+    if (mode == "incomplete-bytes") {
+        {
+            PipelineCache cache(context, properties);
+            incompleteGrowth = 32;
+            for (const unsigned incomplete : {1u, 2u, 3u}) {
+                Grow(cache.Handle(), 64);
+                incompleteSnapshots = incomplete;
+                cache.SaveNow();
+                Check(PipelineCacheTestAccess::LastSaveBytes(cache) == (incomplete == 1 ? 160u : 288u), "growing incomplete retries did not charge every copy");
+            }
+            incompleteGrowth = 0;
+            incompleteSnapshots = 0;
+        }
+        Check(caches.empty(), "the incomplete save size test leaked Vulkan objects");
+        std::puts("incomplete-bytes: completed and exhausted retries charge all the bytes copied");
         return 0;
     }
     if (mode == "unloadable-data") {
@@ -796,6 +816,42 @@ int main(int argc, char** argv) {
         return 0;
     }
 #ifdef _WIN32
+    if (mode == "incomplete-put-off") {
+        constexpr std::size_t large = std::size_t{64} << 20u;
+        const auto small = Read(file);
+        Check(FreeMebibytes() > 256, "the host has too little free memory for this test");
+        _putenv_s("APS5_PIPELINE_CACHE_MAPPED_SAVE_MB", "off");
+        _putenv_s("APS5_PIPELINE_CACHE_SAVE_FREE_MB", "100000000");
+        const auto postponedBefore = PipelineCache::PostponedSaves();
+        for (std::uint64_t attempt = 0; attempt < PipelineCache::PutOffsBeforeForcedSave; ++attempt) {
+            Grow(cache->Handle(), 64);
+            incompleteSnapshots = 1;
+            incompleteGrowth = large - 64;
+            const auto filled = fills.load();
+            cache->SaveNow();
+            Check(fills == filled + 1 && PipelineCacheTestAccess::LastSaveBytes(*cache) == 64, "a later-attempt refusal lost the earlier copy charge");
+            Check(Read(file) == small, "a later-attempt refusal replaced the cache file");
+            Check(PipelineCache::PostponedSaves() == postponedBefore + attempt + 1, "a later-attempt refusal did not count exactly one put-off save");
+        }
+        incompleteSnapshots = 1;
+        incompleteGrowth = 32;
+        const auto filled = fills.load();
+        cache->SaveNow();
+        Check(fills == filled + 2, "a save forced after later-attempt refusals lost its retry permission");
+        Check(PipelineCacheTestAccess::LastSaveBytes(*cache) == 2 * large + 32, "a forced save did not charge both copies");
+        Check(PipelineCache::PostponedSaves() == postponedBefore + PipelineCache::PutOffsBeforeForcedSave, "a forced retry was counted as a put-off save");
+        Check(std::filesystem::file_size(file) == 24 + large + 32, "a forced retry did not save the complete cache");
+        Grow(cache->Handle(), large + 64);
+        cache->SaveNow();
+        Check(PipelineCache::PostponedSaves() == postponedBefore + PipelineCache::PutOffsBeforeForcedSave + 1 && PipelineCacheTestAccess::LastSaveBytes(*cache) == 0, "a complete retry did not reset the put-off streak");
+        Check(std::filesystem::file_size(file) == 24 + large + 32, "the save after a complete retry was not put off");
+        incompleteGrowth = 0;
+        _putenv_s("APS5_PIPELINE_CACHE_SAVE_FREE_MB", "0");
+        cache.reset();
+        Check(caches.empty(), "the incomplete put-off test leaked Vulkan objects");
+        std::puts("incomplete-put-off: later refusals keep the streak and forced retries keep their permission");
+        return 0;
+    }
     if (mode == "mapped-no-slot" || mode == "mapped-no-protection") return RunUnthrottled(mode == "mapped-no-slot", std::move(cache), file, root, context, properties);
     if (mode == "mapped-sweep-retry") {
         _putenv_s("APS5_PIPELINE_CACHE_MAPPED_SAVE_MB", "1");

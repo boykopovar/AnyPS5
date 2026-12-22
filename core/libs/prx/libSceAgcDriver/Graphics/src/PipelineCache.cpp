@@ -423,16 +423,17 @@ void PipelineCache::save(bool final, bool waitForPipelines) try {
             return;
         }
         if (getData(context.device, source, &size, nullptr) != VK_SUCCESS || size == 0) return;
+        const auto previousPutOffs = putOffInARow;
         const auto affordable = [&](std::uint64_t held) {
             if (final || size < CheckedSaveBytes) return true;
             const auto memory = hostMemory();
             const auto reserve = saveReserveBytes(memory);
             if (AffordsSave(memory.available, held, reserve, 0)) return true;
-            if (AffordsSave(memory.available, held, reserve, putOffInARow)) {
-                std::fprintf(stderr, "[pipeline-cache] saving %.1f KiB with %.0f MiB of host memory free, under the %.0f MiB that are to stay free (APS5_PIPELINE_CACHE_SAVE_FREE_MB): %llu saves in a row were put off\n", static_cast<double>(size) / 1024.0, static_cast<double>(memory.available) / 1048576.0, static_cast<double>(reserve) / 1048576.0, static_cast<unsigned long long>(putOffInARow));
+            if (AffordsSave(memory.available, held, reserve, previousPutOffs)) {
+                std::fprintf(stderr, "[pipeline-cache] saving %.1f KiB with %.0f MiB of host memory free, under the %.0f MiB that are to stay free (APS5_PIPELINE_CACHE_SAVE_FREE_MB): %llu saves in a row were put off\n", static_cast<double>(size) / 1024.0, static_cast<double>(memory.available) / 1048576.0, static_cast<double>(reserve) / 1048576.0, static_cast<unsigned long long>(previousPutOffs));
                 return true;
             }
-            ++putOffInARow;
+            putOffInARow = previousPutOffs + 1;
             const auto postponed = postponedSaves.fetch_add(1, std::memory_order_relaxed) + 1;
             static std::atomic<std::int64_t> nextReport{0};
             const auto now = static_cast<std::int64_t>(std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
@@ -468,7 +469,7 @@ void PipelineCache::save(bool final, bool waitForPipelines) try {
             const auto capacity = size;
             const auto result = getData(context.device, source, &size, contents + sizeof(FileHeader));
             if (result != VK_SUCCESS && result != VK_INCOMPLETE) return;
-            copiedBytes.store(size, std::memory_order_relaxed);
+            copiedBytes.fetch_add(size, std::memory_order_relaxed);
             if (result == VK_SUCCESS && size <= capacity) {
                 complete = true;
                 break;
