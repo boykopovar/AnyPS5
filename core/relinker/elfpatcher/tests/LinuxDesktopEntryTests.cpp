@@ -118,7 +118,11 @@ void run(const std::filesystem::path& root) {
     write(untitledSceSys, untitled);
     const auto untitledFields = readEntry(untitled.string() + ".desktop");
     requireField(untitledFields, "Name", "100% $HOME");
-    requireField(untitledFields, "Exec", "\"" + (root / "untitled" / "out").string() + "/100%% \\\\$HOME\"");
+    requireField(untitledFields, "Exec", R"xxx(sh -c "exec \\"\\$1\\"" sh ")xxx" + (root / "untitled" / "out").string() + "/100%% \\\\$HOME\"");
+
+    const auto equals = root / "untitled" / "out" / "game=edition";
+    write(untitledSceSys, equals);
+    requireField(readEntry(equals.string() + ".desktop"), "Exec", R"xxx(sh -c "exec \\"\\$1\\"" sh ")xxx" + equals.string() + "\"");
 
     const auto leadingSpace = root / "untitled" / "out" / "  game";
     for (const bool emptyTitle : {false, true}) {
