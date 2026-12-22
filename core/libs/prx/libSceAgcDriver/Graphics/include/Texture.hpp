@@ -17,6 +17,7 @@
 #include <bit>
 #include <chrono>
 #include <cstddef>
+#include <deque>
 #include <functional>
 #include <map>
 #include <memory>
@@ -253,6 +254,27 @@ VkFormat SrgbTwinFormat(const Context& context, VkFormat format);
 // either at once (WriteBack) or deferred: MarkDirty keeps them on the GPU until something reads that
 // memory (FlushPending, through the GuestMemory flush hook), the image is refreshed after a CPU write,
 // or it leaves the cache. Dispatches reusing the image meanwhile skip the round trip entirely.
+class TextureWriteBackObserver : public std::enable_shared_from_this<TextureWriteBackObserver> {
+public:
+    using Sink = std::function<void(std::uint64_t, std::span<const std::byte>)>;
+    using Report = std::function<void(const Sink&)>;
+    explicit TextureWriteBackObserver(Sink sink) : sink(std::move(sink)) {}
+    void Record(Recorder* recorder, Report report);
+    void Store(std::uint64_t address, std::span<const std::byte> bytes);
+    bool Await();
+
+private:
+    struct Write {
+        Recorder* recorder;
+        std::weak_ptr<Report> scheduled;
+        Report ready;
+    };
+    void drain();
+    Sink sink;
+    std::deque<Write> writes;
+    bool failed = false;
+};
+
 class StorageTexture : public std::enable_shared_from_this<StorageTexture> {
 public:
     struct CreationHandOver {
@@ -325,7 +347,7 @@ public:
     static constexpr std::uint64_t OccasionalStoreBytes = 1024 * 1024;
     static constexpr std::uint64_t OccasionalWriteFlips = 8;
     static std::size_t StoreSmallPending(const char* reason);
-    static void StoreReadbackBeforeLabel(const char* reason, VkDevice device = VK_NULL_HANDLE);
+    static void StoreReadbackBeforeLabel(const char* reason, VkDevice device = VK_NULL_HANDLE, bool completionLabel = false);
     static std::size_t StoreDrawnLinear(const char* reason);
     static void NoteFlip();
     static std::uint64_t FlipSerial();
@@ -341,6 +363,7 @@ public:
     // any of the [begin, end) ranges: one acquisition of the registry's mutex.
     static bool AnyPendingOverlaps(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges);
     static bool AnyPendingInside(std::uint64_t address, std::size_t bytes, const StorageTexture* except);
+    static bool AnyPendingInside(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges);
     static void AppendPendingRanges(std::uint64_t address, std::size_t bytes, std::vector<std::pair<std::uint64_t, std::uint64_t>>& ranges);
     static bool AnyPendingUnitsOverlap(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges);
     static bool AnyLiveOverlaps(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges);
@@ -478,6 +501,7 @@ public:
     // contains a descriptor of its first mips), if any; the caller decides whether the geometry fits
     // (Texture::CanCopyFrom, ResidentPresentable).
     static std::shared_ptr<StorageTexture> FindPending(std::uint64_t address, std::uint64_t bytes);
+    bool PendingOverlapsRange(std::uint64_t address, std::size_t bytes) const;
     bool IsPendingAlias(const StorageTexture& pending) const;
     VkDevice Device() const;
     static std::uint64_t EightBitWrites();
@@ -584,6 +608,12 @@ public:
     DccKeys UploadedKeys() const { return uploadedKeys; }
     DccKeys FilledKeys() const { return filledKeys; }
     bool GuestSnapshotValid() const { return originalHolds(descriptor.baseAddress, static_cast<std::size_t>(guestBytes)); }
+    void ShareWriteBackObserver(std::shared_ptr<TextureWriteBackObserver> observer) { writeBackObserver = std::move(observer); }
+    void SetWriteBackObserver(TextureWriteBackObserver::Sink sink) { writeBackObserver = sink ? std::make_shared<TextureWriteBackObserver>(std::move(sink)) : nullptr; }
+    bool AwaitWriteBackSnapshot() {
+        const auto observer = writeBackObserver;
+        return !observer || observer->Await();
+    }
     DccKeyProof& KeyProof() const { return keyProof; }
     DccRangeProof& TargetKeyProof() const { return targetKeyProof; }
     DccKeys ProvedKeys() const;
@@ -611,6 +641,7 @@ public:
     static std::uint64_t RewatchedConfirms();
     static std::uint64_t GuestSnapshots();
     static std::uint64_t OccasionalLabelStores();
+    static std::uint64_t CompletionLabelStores();
     std::uint64_t GuestBytes() const;
     std::uint64_t BudgetBytes() const;
     std::size_t OriginalSnapshotBytes() const { return original.capacity(); }
@@ -694,8 +725,8 @@ private:
     // the batch completed (`savedTicket` names that write-back per unit; anything that replaces or
     // drops a unit's saved bytes first clears it).
     std::vector<std::uint32_t> prepareStoredSave(const std::vector<bool>& layers, const std::vector<bool>& skippedLayer);
-    void commitStoredSave(const std::vector<std::uint32_t>& units);
-    void applyStoredSave(std::uint64_t ticket, const std::vector<std::uint32_t>& units);
+    void commitStoredSave(const std::vector<std::uint32_t>& units, const std::vector<std::pair<std::uint64_t, std::uint64_t>>& stored);
+    void applyStoredSave(std::uint64_t ticket, const std::vector<std::uint32_t>& units, const std::shared_ptr<Buffer>& bytes);
     void cancelStoredSave(std::uint32_t unit);
     void cancelStoredSaves();
     void releaseUnheldOriginal();
@@ -808,14 +839,12 @@ private:
     std::pair<std::uint32_t, std::uint32_t> refreshUnits(std::uint32_t first, std::uint32_t count) const;
     bool keysReplacedByClear() const;
     void takeRefreshProof(bool aliased);
-    std::uint64_t oldestGeneration(std::uint32_t firstLayer, std::uint32_t lastLayer) const;
-    bool layersProved(std::uint32_t firstLayer, std::uint32_t lastLayer);
-    void takeLayersProof(std::uint32_t firstLayer, std::uint32_t lastLayer);
     bool otherPendingOverlaps() const;
     bool otherPendingInside(std::uint64_t address, std::size_t bytes) const;
     // Marks `count` tracked layers from `first` pending and registers the image (MarkDirty's
     // registration; APS5_EAGER_WRITEBACK=1 stores at once instead).
-    void markLayersPending(std::uint32_t first, std::uint32_t count);
+    void markLayersPending(std::uint32_t first, std::uint32_t count, bool countForFlip = true);
+    bool hasTiledReadbackEdges() const;
     std::optional<std::vector<bool>> withoutUnmapped(const std::vector<bool>& layers);
     // Registers or unregisters the image as its pending layers say (after a write-back).
     void reconcilePending();
@@ -874,6 +903,7 @@ private:
     bool clearByKeysFill(DccKeys keys, std::uint8_t key);
     bool overlaps(std::uint64_t address, std::size_t bytes) const;
     bool pendingUnitsOverlap(std::uint64_t address, std::size_t bytes) const;
+    bool pendingOverlapsRange(std::uint64_t address, std::size_t bytes) const;
     static bool trapReadsAtLabel(const StorageTexture* texture);
     // Whether the image is live (not released) and overlaps the fill: the test that gives ClassifyFill
     // its overlapping images, and that NoteKeysFill and ClearByKeysFill use to bound the key match.
@@ -942,13 +972,6 @@ private:
         DccKeys keys = DccKeys::Uncompressed;
     };
     RefreshProof refreshProof;
-    struct LayersProof {
-        std::uint64_t generation = 0;
-        std::uint64_t pendingSerial = 0;
-        std::uint32_t firstLayer = 0;
-        std::uint32_t lastLayer = 0;
-    };
-    LayersProof layersProof;
     struct ForeignKeyProof {
         std::uint64_t dccAddress = 0;
         DccKeyProof proof;
@@ -1026,6 +1049,7 @@ private:
     std::vector<std::uint64_t> flushNotes;
     std::uint64_t writtenFlip = 0;
     std::atomic<bool> writtenOccasionally{false};
+    std::atomic<bool> repeatedWriteThisFlip{false};
     std::uint64_t version = 0;
     std::uint64_t writes = 0;
     std::uint64_t zeroForgetMarks = 0;
@@ -1043,6 +1067,7 @@ private:
     std::atomic<bool> anyBaselineDue{false};
     std::vector<std::uint64_t> rebaseTicket;
     std::uint64_t lastRebaseTicket = 0;
+    std::shared_ptr<TextureWriteBackObserver> writeBackObserver;
     // The storage cache let the image go (Flush): a lookup makes a new image of the surface, so
     // no fill may put results into this one (guarded by the live-image registry lock).
     bool released = false;

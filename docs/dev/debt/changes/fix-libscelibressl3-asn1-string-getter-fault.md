@@ -1,0 +1,5 @@
+# libSceLibreSsl3
+
+## change [ASN1_STRING_get0_data, ASN1_INTEGER_free]
+
+- [ASN1_STRING_get0_data, ASN1_INTEGER_free](../../../core/libs/prx/libSceLibreSsl3/src/Asn1.cpp) (libSceLibreSsl3) - nothing is checked on the console. The 24-byte `ASN1_STRING` layout and the results follow [LibreSSL 4.0.0](https://github.com/libressl/openbsd/tree/ce488b78e0bd994780569df718596b9776ff681a/src/lib/libcrypto/asn1) `asn1.h`, `a_string.c`, `a_int.c` and `tasn_fre.c`, the version in the [firmware 13.40 measurements](https://github.com/boykopovar/AnyPS5/discussions/8981#discussioncomment-19111214). No export of this module creates a string yet, so only strings the caller builds reach them. `ASN1_INTEGER_free` zeroes and frees the data unless `ASN1_STRING_FLAG_NDEF` is set, then frees the string, through the guest `free` as the module would through libc. A null or unreadable string in `ASN1_STRING_get0_data`, which LibreSSL dereferences, calls `GuestFault_nid_no_patch`; a negative length with data in `ASN1_INTEGER_free`, which `freezero` would take as a huge size, throws

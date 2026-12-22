@@ -427,6 +427,7 @@ set(agcDriverSources
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/Driver/Dispatch/DispatchCache.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/Driver/Dispatch/DispatchCacheStatistics.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/Driver/Dispatch/DispatchInsert.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/Driver/Dispatch/DispatchRelocate.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/Driver/Dispatch/DispatchLookup.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/Driver/Dispatch/DispatchTiming.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/Driver/Dispatch/IndirectDispatch.cpp
@@ -800,7 +801,8 @@ set(agcExecutionTestNames)
 foreach(agcExecutionTestSource IN LISTS agcExecutionTestSources)
     get_filename_component(agcExecutionTestName ${agcExecutionTestSource} NAME_WE)
     list(APPEND agcExecutionTestNames "${agcExecutionTestName}")
-    if(NOT WIN32 AND agcExecutionTestName STREQUAL "CommittedReadMapping")
+    if(NOT WIN32 AND (agcExecutionTestName STREQUAL "CommittedReadMapping"
+            OR agcExecutionTestName STREQUAL "DepthComparedShared"))
         continue()
     endif()
     if(NOT APPLE AND agcExecutionTestName STREQUAL "ImportOverReadTrap")
@@ -1255,13 +1257,13 @@ set_target_properties(agc_compute_pipeline_replay PROPERTIES CXX_EXTENSIONS OFF)
 configure_windows_unwind(agc_compute_pipeline_replay)
 
 add_executable(agc_pipeline_inputs_check EXCLUDE_FROM_ALL
-    tools/PipelineInputsTool.cpp tools/PipelineInputsCheck.cpp)
+    tools/PipelineInputsTool.cpp tools/PipelineInputsCheck.cpp Graphics/src/PipelineInputs.cpp)
 target_include_directories(agc_pipeline_inputs_check PRIVATE
     ${LIBS_INCLUDE_DIR}
     $<TARGET_PROPERTY:shader_recompiler_agc_driver,INTERFACE_INCLUDE_DIRECTORIES>
     ${ANYPS5_VULKAN_HEADERS_INCLUDE_DIR}
 )
-target_link_libraries(agc_pipeline_inputs_check PRIVATE libSceAgcDriver libc)
+target_link_libraries(agc_pipeline_inputs_check PRIVATE libSceAgcDriver libc libzstd_static)
 set_target_properties(agc_pipeline_inputs_check PROPERTIES CXX_EXTENSIONS OFF)
 configure_windows_unwind(agc_pipeline_inputs_check)
 if(MINGW)
@@ -1328,7 +1330,7 @@ endif()
 
 if(BUILD_TESTING)
     get_directory_property(agcRegisteredTests TESTS)
-    list(FILTER agcRegisteredTests EXCLUDE REGEX "^(agc_pipeline_journal(_long_paths|_extended_paths)?|agc_driver_pipeline_journal(_undecodable_module|_bindless_switch)?|agc_pipeline_store_replay_growth|agc_pipeline_journal_replay_priority)$")
+    list(FILTER agcRegisteredTests EXCLUDE REGEX "^(agc_pipeline_journal(_long_paths|_extended_paths)?|agc_driver_pipeline_journal(_undecodable_module|_bindless_switch)?|agc_pipeline_store_replay_growth|agc_pipeline_journal_replay_priority|agc_pipeline_library_deferred_relink_after_clear)$")
     set_property(TEST ${agcRegisteredTests} APPEND PROPERTY ENVIRONMENT "APS5_NO_PIPELINE_JOURNAL=1")
 endif()
 

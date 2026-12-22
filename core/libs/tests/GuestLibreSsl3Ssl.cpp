@@ -561,6 +561,7 @@ void CheckClientRandom() {
     std::memcpy(&state, stateBytes.data(), sizeof(state));
     LibreSsl3Ssl ssl;
     std::memset(&ssl, 0x5A, sizeof(ssl));
+    ssl.method = TLS_method_nid_postfix();
     ssl.s3 = &state;
     const std::size_t limits[] = {0, 1, 10, 31, 32, 33, 64, std::numeric_limits<std::size_t>::max()};
     for (std::size_t limit : limits) {

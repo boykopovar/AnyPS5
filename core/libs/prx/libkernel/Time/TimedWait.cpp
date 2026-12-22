@@ -216,10 +216,12 @@ struct Waiter {
     Waiter* next = nullptr;
     Waiter* nested = nullptr;
     const void* key = nullptr;
+    Condition* condition = nullptr;
     HANDLE wake = nullptr;
     std::uint64_t shortSleepRunStartNanos = 0;
     std::uint64_t shortSleepEndNanos = 0;
     bool queued = false;
+    bool broadcast = false;
     bool busy = false;
 
     ~Waiter() {
@@ -360,6 +362,8 @@ void QueueLock::unlock() noexcept {
 Waiter* Condition::enqueue() {
     Waiter* waiter = AcquireWaiter();
     std::lock_guard lock(queueLock);
+    waiter->condition = this;
+    waiter->broadcast = false;
     waiter->queued = true;
     waiter->next = nullptr;
     waiter->previous = tail;
@@ -418,9 +422,20 @@ void Condition::NotifyAll() {
     }
     std::lock_guard lock(queueLock);
     while (Waiter* waiter = head) {
+        waiter->broadcast = true;
         unlink(waiter);
         SetEvent(waiter->event);
     }
+}
+
+void Condition::abandon(Waiter* waiter) {
+    bool passOn;
+    {
+        std::lock_guard lock(queueLock);
+        passOn = !waiter->queued && !waiter->broadcast;
+        if (waiter->queued) unlink(waiter);
+    }
+    if (passOn) NotifyOne();
 }
 
 DeliveryDeferral::DeliveryDeferral() {
@@ -472,6 +487,25 @@ bool LeavePark(ParkBucket& bucket, Waiter* waiter) {
     return signaled;
 }
 
+void WakeParked(ParkBucket& bucket, const void* key) {
+    for (Waiter* waiter = bucket.head; waiter; waiter = waiter->next) {
+        if (waiter->key != key) continue;
+        UnlinkParked(bucket, waiter);
+        SetEvent(waiter->event);
+        return;
+    }
+}
+
+void AbandonPark(Waiter* waiter) {
+    auto& bucket = ParkBucketFor(waiter->key);
+    {
+        std::lock_guard lock(bucket.lock);
+        if (waiter->queued) UnlinkParked(bucket, waiter);
+        else WakeParked(bucket, waiter->key);
+    }
+    bucket.parked.fetch_sub(1, std::memory_order_seq_cst);
+}
+
 void ReleaseParked(ParkBucket& bucket, Waiter* waiter) {
     bucket.parked.fetch_sub(1, std::memory_order_seq_cst);
     waiter->busy = false;
@@ -491,6 +525,7 @@ Waiter* BeginPark(const void* key) {
         DeliveryDeferral deferral;
         waiter = AcquireWaiter();
         waiter->key = key;
+        waiter->condition = nullptr;
         bucket.parked.fetch_add(1, std::memory_order_seq_cst);
         std::lock_guard lock(bucket.lock);
         waiter->queued = true;
@@ -525,14 +560,20 @@ void Unpark(const void* key) {
     {
         DeliveryDeferral deferral;
         std::lock_guard lock(bucket.lock);
-        for (Waiter* waiter = bucket.head; waiter; waiter = waiter->next) {
-            if (waiter->key != key) continue;
-            UnlinkParked(bucket, waiter);
-            SetEvent(waiter->event);
-            break;
-        }
+        WakeParked(bucket, key);
     }
     DrainApcs();
+}
+
+void ReleaseAbandonedWaits() {
+    DeliveryDeferral deferral;
+    for (Waiter* waiter = WindowsThreadLocal<Waiter>::Find(); waiter; waiter = waiter->nested) {
+        if (!waiter->busy) continue;
+        if (waiter->condition) waiter->condition->abandon(waiter);
+        else AbandonPark(waiter);
+        WaitForSingleObject(waiter->event, 0);
+        waiter->busy = false;
+    }
 }
 
 #else
